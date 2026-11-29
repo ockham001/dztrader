@@ -256,6 +256,20 @@ public:
     /// 过滤器基准、order_ref），没有它们就没有可失败的断言——用「状态机没变」断言的话，
     /// 无论有没有守卫都会绿（docs/unit-test-standard.md §1.1 的失效测试形态）。
     int32_t trading_day_for_test() const noexcept { return trading_day_; }
+    /// 测试夹具专用：把一条 `order_ref → order_id` 登记进 `order_ref_map_`。
+    /// 存在的唯一理由：**下单被拒的两路**（`on_rsp_order_insert` /
+    /// `on_err_rtn_order_insert`）先按 OrderRef 查本地单，查不到就直接返回、不写回报也不
+    /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入，而
+    /// `place_order()` 走到那一步需要 `api_`（只能由 `open()` 连柜台创建）。没有本注入口，
+    /// 「下单被拒进消息中心」在真会话上无法驱动——正是 #522 AC4「新增单测覆盖」落空的原因
+    /// （#539 B3）。
+    ///
+    /// **撤单被拒的两路不查表**（`on_rsp_order_action` / `on_err_rtn_order_action` 只看
+    /// `rsp_info->ErrorID`，因为撤单通知不构建委托回报、不需要 order_id），它们的用例
+    /// 无需调用本函数。
+    void seed_order_ref_for_test(const std::string& order_ref, DzOrderId order_id) {
+        order_ref_map_.insert_by_order_ref(order_ref, order_id);
+    }
     /// 合约查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInstrument` 返回码。
     /// 与 `set_settlement_send_hook` 同形态，让「发送被拒」与 `on_rsp_error` 两条失败出口
     /// 在真会话上可驱动（否则只有 `api_` 非空的真机路径能到，测试无法证伪）。

@@ -181,15 +181,18 @@ async function toggleEnabled(): Promise<void> {
 
     <Modal :open="modalOpen" title="添加自动登录登出时段" @close="modalOpen = false">
       <div class="td-auto-login__form">
-        <!-- 用 div 而非 label：TimePicker 的根不是原生表单控件（内部是 button），
-             label 的 for 关联不成立。可见文案 + 组件自带 aria-label 已足够。 -->
+        <!-- 每个 TimePicker 各配一个程序化关联的 <label for> + 独立 fieldId
+             （docs/development-checklist.md A9；形态与 marketSources/ScheduleManager.vue 一致）。
+             TimePicker 的根不是原生控件（内部是 button），所以组件显式接收 `id` 并绑到那个
+             button 上——`for` 才能解析到可标注元素（#233）。两个控件**必须**用不同 slug，
+             否则同一弹窗里两个 label 指向同一个 button（第二个控件没有名字）。 -->
         <div class="td-auto-login__field">
-          <span>登录时间</span>
-          <TimePicker :id="fieldId('td-auto-login-time')" v-model="loginTime" />
+          <label class="td-auto-login__label" :for="fieldId('td-auto-login-login-time')">登录时间</label>
+          <TimePicker :id="fieldId('td-auto-login-login-time')" v-model="loginTime" />
         </div>
         <div class="td-auto-login__field">
-          <span>登出时间</span>
-          <TimePicker v-model="logoutTime" />
+          <label class="td-auto-login__label" :for="fieldId('td-auto-login-logout-time')">登出时间</label>
+          <TimePicker :id="fieldId('td-auto-login-logout-time')" v-model="logoutTime" />
         </div>
         <div v-if="modalError" class="td-auto-login__error" role="alert">{{ modalError }}</div>
         <div class="td-auto-login__form-actions">
@@ -283,6 +286,12 @@ async function toggleEnabled(): Promise<void> {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-4);
+  font-size: var(--body-sm-font-size);
+  color: var(--text-secondary);
+}
+
+/* label 是块级文本标签，不带任何视觉差异（形态与 ScheduleManager 的 .dialog-row__label 一致） */
+.td-auto-login__label {
   font-size: var(--body-sm-font-size);
   color: var(--text-secondary);
 }

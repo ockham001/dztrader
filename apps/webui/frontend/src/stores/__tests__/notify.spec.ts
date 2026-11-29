@@ -224,7 +224,7 @@ describe('useNotifyStore', () => {
     store.push('旧消息', undefined, 'info') // 制造脏状态
     store.applyBaseline([
       { source: 'dztd_ctp', level: 'error', message: '历史错误', timestamp: 1700000000, popup: false },
-      { source: 'dzmd_ctp', level: 'warning', message: '历史警告', timestamp: 1700000100, count: 5 },
+      { source: 'dzmd_ctp', level: 'warning', message: '历史警告', timestamp: 1700000100, popup: false, count: 5 },
     ])
     expect(store.items).toHaveLength(2)
     expect(store.items[0].message).toBe('历史错误')

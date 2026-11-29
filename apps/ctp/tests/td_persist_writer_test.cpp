@@ -739,6 +739,10 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     ASSERT_GE(errors.size(), 2u);
     EXPECT_EQ(errors[0].message, errors[1].message)
         << "same event must be foldable (identical text)";
+    // #539 M5 / review-checklist §2.6：通知正文是给用户看的**纯 prose**，不得内嵌日志形态
+    // （`| path=… error="…"`）。路径与底层错误只留在日志行，正文只说明发生了什么。
+    EXPECT_EQ(errors[0].message.find(" | "), std::string::npos)
+        << "notification body must not embed log k=v fields: " << errors[0].message;
 
     // 首报 + 至少一次持续期重申（ADR 0060：持续期不降级，全部 ERROR）。
     ASSERT_GE(recorder_.count(DZ_NOTIFY_ERROR), 2u);
@@ -763,6 +767,8 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
     const std::vector<PersistNotification> infos = recorder_.notifications_at(DZ_NOTIFY_INFO);
     ASSERT_EQ(infos.size(), 1u);
     EXPECT_FALSE(infos.front().popup);
+    EXPECT_EQ(infos.front().message.find(" | "), std::string::npos)
+        << "recovered notification body must be prose: " << infos.front().message;
     // 恢复后 ERROR 不再新增（failing_ 已复位；新增即状态机 bug）。
     // 取 INFO 到达后的基线，再等超过一个通知节拍（fast_policy=50ms）确认不再增长——
     // 避免「恢复与下一个 50ms 节拍竞争」造成的假红（#530 审查：unit-test §1.5）。
@@ -820,6 +826,9 @@ TEST_F(TdPersistWriterTest, BacklogThresholdWarnsOnce) {
     ASSERT_EQ(warns.size(), 1u);
     EXPECT_FALSE(warns.front().popup);
     EXPECT_FALSE(warns.front().message.empty());
+    // #539 M5：积压告警同样是给用户看的 prose，不带 `| queued>=N` 这类日志字段。
+    EXPECT_EQ(warns.front().message.find(" | "), std::string::npos)
+        << "backlog notification body must be prose: " << warns.front().message;
 
     // 积压期内继续入队不再重复告警.
     for (int i = 9; i <= 20; ++i) {
@@ -853,6 +862,11 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
     // 重建事件 ERROR 通知 (ADR 0042 §3/§4: 坏库改名重建记 ERROR).
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
     EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
+    // #539 M5：坏库重建也是用户可见通知，正文必须是纯 prose（路径/原因/备份名留日志）。
+    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message.find(" | "),
+              std::string::npos)
+        << "rebuilt notification body must be prose: "
+        << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
     // 新库 schema 完整.
     EXPECT_EQ(
         scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "

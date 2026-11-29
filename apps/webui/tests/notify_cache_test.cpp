@@ -1,9 +1,9 @@
-// NotifyCache 去重折叠单测（契约 notify-ui / ADR 0060 决策 4）。
+// NotifyCache 去重折叠单测（契约 notify-ui / ADR 0060 决策 4 / ADR 0064）。
 //
 // 覆盖口径：
 // - 指纹归一化：订单号 / 时间戳 / 价格不影响指纹（这是「同一事件」的判据）
-// - 窗口内合并计数、不新增条目
-// - 窗口外、冷却内仍合并（同一故障的延续，避免窗口边界抖出两条）
+// - 冷却内合并计数、不新增条目
+// - 冷却没到就仍合并（同一故障的延续——只有冷却一个时间判据，无窗口边界）
 // - 冷却外作为新事件重现（重置计数）
 // - 不同 source / level / 文本 不合并
 // - max_size 环形淘汰、count 自动补 1
@@ -77,7 +77,7 @@ TEST(NotifyFingerprintTest, EmptyPayloadReturnsEmptyFingerprint) {
 // === 折叠 ===
 
 TEST(NotifyCacheFoldTest, FirstOccurrenceIsNotFolded) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     const auto p = make_payload("dztd_ctp", "warning", "平今仓位不足 1", 1000);
     EXPECT_FALSE(cache.try_fold(p, 1000).has_value());
     cache.add(p);
@@ -85,8 +85,8 @@ TEST(NotifyCacheFoldTest, FirstOccurrenceIsNotFolded) {
     EXPECT_EQ(cache.get_all()[0].value("count", 0), 1);
 }
 
-TEST(NotifyCacheFoldTest, WithinWindowMergesAndIncrementsCount) {
-    NotifyCache cache(100, 60, 300);
+TEST(NotifyCacheFoldTest, WithinCooldownMergesAndIncrementsCount) {
+    NotifyCache cache(100, 300);
     const auto p1 = make_payload("dztd_ctp", "warning", "平今仓位不足 1", 1000);
     cache.add(p1);
     // 30 秒后同一事件（订单号不同）→ 命中折叠
@@ -98,8 +98,8 @@ TEST(NotifyCacheFoldTest, WithinWindowMergesAndIncrementsCount) {
     EXPECT_EQ(cache.get_all().size(), 1U);                                 // 不新增条目
 }
 
-TEST(NotifyCacheFoldTest, WithinWindowDoesNotAddNewEntry) {
-    NotifyCache cache(100, 60, 300);
+TEST(NotifyCacheFoldTest, WithinCooldownDoesNotAddNewEntry) {
+    NotifyCache cache(100, 300);
     cache.add(make_payload("dztd_ctp", "warning", "错误 1", 1000));
     const auto folded = cache.try_fold(make_payload("dztd_ctp", "warning", "错误 2", 1030), 1030);
     ASSERT_TRUE(folded.has_value());  // 命中折叠：调用方不应再 add
@@ -107,9 +107,9 @@ TEST(NotifyCacheFoldTest, WithinWindowDoesNotAddNewEntry) {
     EXPECT_EQ(cache.get_all()[0].value("count", 0), 2);
 }
 
-TEST(NotifyCacheFoldTest, BeyondWindowButWithinCooldownStillMerges) {
-    // 窗口 60s 已过、冷却 300s 未到：同一故障的延续，仍合并（避免窗口边界抖出两条）
-    NotifyCache cache(100, 60, 300);
+TEST(NotifyCacheFoldTest, MidCooldownStillMerges) {
+    // 冷却未到（+200s / 冷却 300s）：同一故障的延续，仍合并（只有一个时间判据，无窗口边界）
+    NotifyCache cache(100, 300);
     cache.add(make_payload("dztd_ctp", "error", "持久化失败 1", 1000));
     const auto folded =
         cache.try_fold(make_payload("dztd_ctp", "error", "持久化失败 2", 1200), 1200);
@@ -122,10 +122,11 @@ TEST(NotifyCacheFoldTest, SustainedFailureCadenceFoldsAndAccumulatesCount) {
     // #530 M1 回归：生产配置 = 持续通知间隔 5 分钟（300s）、去重冷却 10 分钟（600s）。
     // 每 5 分钟一条同文案必须折叠成一条并累加 count；旧默认配置 300/300 时 age>=300
     // 每次都被判成新条目，count 永远为 1、缓存被同一故障刷满（这条测试锁住新关系）。
-    NotifyCache cache(100, 60, 600);
+    // 文案是 prose（#539 M5）：正文里不再有 `| path=…`，fold 只依赖 source+level+归一化文本。
+    NotifyCache cache(100, 600);
     const auto payload = [](int64_t ts) {
-        return make_payload("dztd_ctp", "error",
-                            "trade db persist failed | path=/x error=\"disk full\"", ts);
+        return make_payload("dztd_ctp", "error", "交易库持久化失败，数据暂未落盘；正在自动重试",
+                            ts);
     };
     cache.add(payload(1000));
     for (int i = 1; i <= 5; ++i) {
@@ -140,7 +141,7 @@ TEST(NotifyCacheFoldTest, SustainedFailureCadenceFoldsAndAccumulatesCount) {
 
 TEST(NotifyCacheFoldTest, BeyondCooldownBecomesNewEvent) {
     // 冷却 300s 已过：允许作为新条目重现，计数重置
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     cache.add(make_payload("dztd_ctp", "error", "持久化失败 1", 1000));
     const auto folded =
         cache.try_fold(make_payload("dztd_ctp", "error", "持久化失败 2", 1400), 1400);
@@ -151,7 +152,7 @@ TEST(NotifyCacheFoldTest, BeyondCooldownBecomesNewEvent) {
 }
 
 TEST(NotifyCacheFoldTest, DifferentEventsDoNotMerge) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     cache.add(make_payload("dztd_ctp", "warning", "下单被拒", 1000));
     const auto folded = cache.try_fold(make_payload("dztd_ctp", "warning", "撤单被拒", 1010), 1010);
     EXPECT_FALSE(folded.has_value());
@@ -159,7 +160,7 @@ TEST(NotifyCacheFoldTest, DifferentEventsDoNotMerge) {
 
 TEST(NotifyCacheFoldTest, EmptySourceStillFoldsOnText) {
     // source 缺失但文本相同：仍按消息内容折叠（剥掉空 source 后的指纹一致）
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     cache.add(make_payload("", "error", "未知错误 1", 1000));
     const auto folded = cache.try_fold(make_payload("", "error", "未知错误 2", 1010), 1010);
     ASSERT_TRUE(folded.has_value());
@@ -168,22 +169,22 @@ TEST(NotifyCacheFoldTest, EmptySourceStillFoldsOnText) {
 
 // === 开关与上限 ===
 
-TEST(NotifyCacheFoldTest, DisabledWhenWindowNonPositive) {
-    NotifyCache cache(100, 0, 300);  // 去重关闭
+TEST(NotifyCacheFoldTest, DisabledWhenCooldownNonPositive) {
+    NotifyCache cache(100, 0);  // 去重关闭（唯一开关：冷却 <= 0，ADR 0064）
     cache.add(make_payload("dztd_ctp", "warning", "错误 1", 1000));
     EXPECT_FALSE(
         cache.try_fold(make_payload("dztd_ctp", "warning", "错误 2", 1010), 1010).has_value());
 }
 
 TEST(NotifyCacheFoldTest, DisabledWhenMaxSizeZero) {
-    NotifyCache cache(0, 60, 300);  // 缓存禁用
+    NotifyCache cache(0, 300);  // 缓存禁用
     EXPECT_FALSE(cache.try_fold(make_payload("a", "error", "x 1", 1), 1).has_value());
     cache.add(make_payload("a", "error", "x 1", 1));
     EXPECT_TRUE(cache.get_all().empty());
 }
 
 TEST(NotifyCacheFoldTest, MaxSizeEvictsOldest) {
-    NotifyCache cache(2, 60, 300);
+    NotifyCache cache(2, 300);
     cache.add(make_payload("s", "info", "消息 1", 1000));
     cache.add(make_payload("s", "info", "消息 2", 1001));
     cache.add(make_payload("s", "info", "消息 3", 1002));
@@ -192,12 +193,20 @@ TEST(NotifyCacheFoldTest, MaxSizeEvictsOldest) {
     EXPECT_EQ(cache.get_all()[1].value("message", ""), "消息 3");
 }
 
-TEST(NotifyCacheFoldTest, SetDedupUpdatesParameters) {
-    NotifyCache cache(100, 60, 300);
+// #539 M1 / ADR 0064：去重不再有「窗口」参数——历史实现里它从未参与判定（只有 `<=0`
+// 开关作用），填 60 还是 600 行为完全相同。本用例锁住「冷却就是唯一时间判据」：
+// 冷却内的间隔无论多大都折叠，冷却一到（`age >= cooldown`）就成为新条目。
+TEST(NotifyCacheFoldTest, CooldownIsTheOnlyTimeCriterion) {
+    NotifyCache cache(100, 300);
     cache.add(make_payload("s", "error", "故障 1", 1000));
-    // 关闭去重后不再折叠
-    cache.set_dedup(0, 300);
-    EXPECT_FALSE(cache.try_fold(make_payload("s", "error", "故障 2", 1010), 1010).has_value());
+    // 冷却内（289s）合并；折叠把 timestamp 推到 1289
+    ASSERT_TRUE(cache.try_fold(make_payload("s", "error", "故障 2", 1289), 1289).has_value());
+    EXPECT_EQ(cache.get_all()[0].value("count", 0), 2);
+    // 距最后发生恰好 cooldown（1289 + 300 = 1589）→ 新条目（边界是 >=，不是 >）
+    EXPECT_FALSE(cache.try_fold(make_payload("s", "error", "故障 3", 1589), 1589).has_value())
+        << "age == cooldown must start a new entry (ADR 0061 boundary)";
+    // 距最后发生 cooldown - 1s → 仍合并（沿用 1289 的时间戳，上面的未命中不更新它）
+    EXPECT_TRUE(cache.try_fold(make_payload("s", "error", "故障 4", 1588), 1588).has_value());
 }
 
 }  // namespace

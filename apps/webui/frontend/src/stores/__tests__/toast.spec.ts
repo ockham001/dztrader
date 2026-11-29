@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import { useToastStore, TOAST_MAX_VISIBLE, TOAST_DURATION } from '../toast'
+import { useToastStore, TOAST_MAX_VISIBLE, TOAST_MAX_PERSISTENT, TOAST_DURATION } from '../toast'
 
 describe('useToastStore', () => {
   beforeEach(() => {
@@ -137,7 +137,8 @@ describe('useToastStore', () => {
     })
 
     // 审查发现：常驻若计入 3 条配额，3 条常驻就能把后续瞬态提示永久堵在队列里
-    it('常驻条目不占「同时最多 3 条」的配额', () => {
+    // （ADR 0063 决策：保留独立计数，但常驻自己另有上限）
+    it('常驻条目不占「同时最多 3 条」的瞬态配额', () => {
       const store = useToastStore()
       store.persistent('常驻 A', 'error')
       store.persistent('常驻 B', 'error')
@@ -150,6 +151,32 @@ describe('useToastStore', () => {
       expect(store.items).toHaveLength(4)
       expect(store.queue).toHaveLength(0)
       expect(store.items[3].message).toBe('瞬态信息')
+    })
+
+    // #539 M8 / ADR 0063 决策 2：常驻以前**完全无上限**，多账户+多网关同时故障能堆满一屏。
+    it(`常驻最多 ${TOAST_MAX_PERSISTENT} 条，超出关闭最旧的一条（不排队）`, () => {
+      const store = useToastStore()
+      for (let i = 1; i <= TOAST_MAX_PERSISTENT; i++) store.persistent(`故障 ${i}`, 'error')
+      expect(store.items).toHaveLength(TOAST_MAX_PERSISTENT)
+
+      store.persistent('故障 新', 'error')
+      // 不是 4 条：最旧的那条被关掉，屏幕上的常驻数恒定在上限
+      expect(store.items).toHaveLength(TOAST_MAX_PERSISTENT)
+      expect(store.queue).toHaveLength(0)  // 常驻超限不排队（排队等于永不显示）
+      const messages = store.items.map(t => t.message)
+      expect(messages).not.toContain('故障 1')  // 最旧被裁
+      expect(messages).toContain('故障 新')
+      expect(messages).toContain('故障 2')      // 其余保留
+      expect(store.items.every(t => t.duration === 0)).toBe(true)
+    })
+
+    it('裁掉最旧常驻后，瞬态配额不受影响', () => {
+      const store = useToastStore()
+      store.info('瞬态 A')
+      for (let i = 1; i <= TOAST_MAX_PERSISTENT + 1; i++) store.persistent(`故障 ${i}`, 'error')
+      // 1 瞬态 + 3 常驻：两套配额独立
+      expect(store.items.filter(t => t.duration > 0)).toHaveLength(1)
+      expect(store.items.filter(t => t.duration === 0)).toHaveLength(TOAST_MAX_PERSISTENT)
     })
 
     it('瞬态条目最多 3 条，与常驻数量无关', () => {

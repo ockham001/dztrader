@@ -11,6 +11,7 @@ import {
   formatFrequencyParts,
   formatLatency,
   formatAge,
+  formatAgeAgo,
   formatCompactSignedMilliseconds,
   formatMilliseconds,
   formatNumberAuto,
@@ -182,6 +183,24 @@ describe('formatAge：「多久以前」口径（页文件年龄 / 时钟上次�
     expect(formatAge(-1)).toBe(UNAVAILABLE_TEXT)
     expect(formatAge(null)).toBe(UNAVAILABLE_TEXT)
     expect(formatAge(Number.NaN)).toBe(UNAVAILABLE_TEXT)
+  })
+})
+
+// #539 M6：带「前」后缀的展示串单列一层，视图层不再各拼一遍。
+describe('formatAgeAgo：formatAge + 「前」后缀（仪表盘消息面板）', () => {
+  it('取值部分与 formatAge 完全一致，只多一个后缀', () => {
+    for (const sec of [0, 30, 59.9, 60, 899, 3_600, 86_399, 86_400, 90_000]) {
+      expect(formatAgeAgo(sec)).toBe(`${formatAge(sec)}前`)
+    }
+    expect(formatAgeAgo(30)).toBe('30 秒前')
+    expect(formatAgeAgo(899)).toBe('14 分钟前')  // 取整口径不在这里重写一份
+  })
+
+  it('不可用值透传占位，不拼出「不可用前」', () => {
+    expect(formatAgeAgo(-1)).toBe(UNAVAILABLE_TEXT)
+    expect(formatAgeAgo(null)).toBe(UNAVAILABLE_TEXT)
+    expect(formatAgeAgo(Number.NaN)).toBe(UNAVAILABLE_TEXT)
+    expect(formatAgeAgo(undefined)).toBe(UNAVAILABLE_TEXT)
   })
 })
 

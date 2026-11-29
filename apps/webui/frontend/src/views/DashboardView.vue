@@ -22,7 +22,8 @@ import {
   tdAccountStatusView,
   type TdAccountStatusView,
 } from '@/composables/tdAccountSession'
-import { formatTdAvgPrice, formatTdPrice, formatTdTime } from '@/composables/tdOrderView'
+import { formatAgeAgo } from '@/composables/format'
+import { formatTdAvgPrice, formatTdPrice, formatTdTime, tdOrderStatusText } from '@/composables/tdOrderView'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
@@ -319,29 +320,34 @@ async function onRefreshFunds(accountId: string): Promise<void> {
 // 报表字段按契约 §2.9.3：价格用行内 `price_decimals`、时间用距午夜秒数（不做时区转换）。
 const ordersStore = useTdOrdersStore()
 
-/** 状态 → 文案 + tag 类 + 行类（沿用面板既有视觉词汇） */
-interface OrderStatusView {
+/**
+ * 状态 → **视觉**映射（icon / tag 类 / 行类）。
+ *
+ * 文案**不在这里**：契约枚举 → 文案的唯一实现是 `tdOrderStatusText`（composables/tdOrderView，
+ * 与「交易数据」页共用）。本视图只补面板自己的视觉词汇，否则同一枚举会出现两套词
+ * （旧实现把 Submitting 叫「未成交」、Rejected 叫「废单」，与单源「提交中」/「已拒绝」冲突）。
+ */
+interface OrderStatusVisual {
   icon: 'pending' | 'filled' | 'cancelled' | 'rejected'
-  tagText: string
   tagClass: string
   rowClass: string
 }
 
-function orderStatusView(status: TdOrderRow['status']): OrderStatusView {
+function orderStatusVisual(status: TdOrderRow['status']): OrderStatusVisual {
   switch (status) {
     case 'AllTraded':
-      return { icon: 'filled', tagText: '全部成交', tagClass: 'ds-tag--success', rowClass: '' }
+      return { icon: 'filled', tagClass: 'ds-tag--success', rowClass: '' }
     case 'PartTraded':
-      return { icon: 'pending', tagText: '部分成交', tagClass: 'ds-tag--alert', rowClass: '' }
+      return { icon: 'pending', tagClass: 'ds-tag--alert', rowClass: '' }
     case 'NotTraded':
     case 'Submitting':
-      return { icon: 'pending', tagText: '未成交', tagClass: '', rowClass: '' }
+      return { icon: 'pending', tagClass: '', rowClass: '' }
     case 'Cancelled':
-      return { icon: 'cancelled', tagText: '已撤单', tagClass: '', rowClass: 'order-row--cancelled' }
+      return { icon: 'cancelled', tagClass: '', rowClass: 'order-row--cancelled' }
     case 'Rejected':
-      return { icon: 'rejected', tagText: '废单', tagClass: 'ds-tag--danger', rowClass: 'order-row--rejected' }
+      return { icon: 'rejected', tagClass: 'ds-tag--danger', rowClass: 'order-row--rejected' }
     default:
-      return { icon: 'pending', tagText: '未知', tagClass: '', rowClass: '' }
+      return { icon: 'pending', tagClass: '', rowClass: '' }
   }
 }
 
@@ -352,7 +358,7 @@ function orderStatusView(status: TdOrderRow['status']): OrderStatusView {
 interface OrderPanelRow {
   orderId: number
   contract: string
-  icon: OrderStatusView['icon']
+  icon: OrderStatusVisual['icon']
   source: string
   account: string
   direction: 'buy' | 'sell' | 'none'
@@ -369,13 +375,13 @@ const PLACEHOLDER = '—'
 
 const orderRows = computed<OrderPanelRow[]>(() =>
   ordersStore.rows.slice(0, 200).map((row) => {
-    const view = orderStatusView(row.status)
+    const visual = orderStatusVisual(row.status)
     const direction: OrderPanelRow['direction'] =
       row.direction === 'Long' ? 'buy' : row.direction === 'Short' ? 'sell' : 'none'
     return {
       orderId: row.order_id,
       contract: row.instrument_id || PLACEHOLDER,
-      icon: view.icon,
+      icon: visual.icon,
       source: row.strategy_id || PLACEHOLDER,
       account: row.account_id || PLACEHOLDER,
       direction,
@@ -383,9 +389,9 @@ const orderRows = computed<OrderPanelRow[]>(() =>
       price: formatTdPrice(row.price, row.price_decimals),
       avgPrice: formatTdAvgPrice(row.avg_price, row.avg_price_decimals),
       time: formatTdTime(row.time),
-      tagText: view.tagText,
-      tagClass: view.tagClass,
-      rowClass: view.rowClass,
+      tagText: tdOrderStatusText(row.status),
+      tagClass: visual.tagClass,
+      rowClass: visual.rowClass,
     }
   }),
 )
@@ -436,15 +442,13 @@ const strategyList: StrategyRow[] = [
 const notifyStore = useNotifyStore()
 const notifyRows = computed(() => notifyStore.recent)
 
-/** 相对时间（「3 分钟前」）——面板空间有限，绝对时间留给「查看全部」抽屉 */
+/**
+ * 相对时间（「3 分钟前」）——面板空间有限，绝对时间留给「查看全部」抽屉。
+ * 取整与单位档只有 `formatAgeAgo` 一份（composables/format）；本视图只把毫秒时间戳
+ * 换算成秒，不复制第二套「多久以前」口径（#539 M6）。
+ */
 function relativeTime(ts: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-  if (diffSec < 60) return `${diffSec} 秒前`
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin} 分钟前`
-  const diffHour = Math.floor(diffMin / 60)
-  if (diffHour < 24) return `${diffHour} 小时前`
-  return `${Math.floor(diffHour / 24)} 天前`
+  return formatAgeAgo(Math.max(0, Math.floor((Date.now() - ts) / 1000)))
 }
 
 // === 面板聚合数：一律由行数据计算（issue #200）===

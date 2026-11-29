@@ -18,8 +18,19 @@ export interface ToastItem {
   paused: boolean
 }
 
-/** 同时可见的条数上限（ADR 0060：超出排队，不丢弃） */
+/** 同时可见的**瞬态**条数上限（ADR 0060 决策 6：超出排队，不丢弃） */
 export const TOAST_MAX_VISIBLE = 3
+
+/**
+ * 同时可见的**常驻**条数上限（ADR 0063 决策 2）。
+ *
+ * 常驻条目不占瞬态的 3 条配额（否则 3 条常驻会把所有瞬态永久堵在队列里），但它们自己
+ * 必须有上限：常驻只能手动关闭，没有上限时「每类连接失败各一条」能无限堆在屏幕右下角
+ * （多账户 + 多网关同时故障即可堆满一屏）。超过上限时**最旧的常驻条目被关闭**——
+ * 与瞬态的「排队等待」不同：常驻是「持续态」的提醒，同屏超过 3 条就说明用户已经无法
+ * 逐条处理，留最新的 3 条比留最旧的更有用（旧条目的事实仍在消息中心留档）。
+ */
+export const TOAST_MAX_PERSISTENT = 3
 
 /** 分级自动消失时长（ADR 0060 决策：info 4s / warning 6s / error 10s） */
 export const TOAST_DURATION: Record<ToastLevel, number> = {
@@ -32,7 +43,7 @@ export const TOAST_DURATION: Record<ToastLevel, number> = {
 let nextId = 1
 
 export const useToastStore = defineStore('toast', () => {
-  /** 正在显示的条目（最多 TOAST_MAX_VISIBLE 条） */
+  /** 正在显示的条目（瞬态最多 TOAST_MAX_VISIBLE 条 + 常驻最多 TOAST_MAX_PERSISTENT 条） */
   const items = ref<ToastItem[]>([])
   /** 等待补位的条目（可见区满时暂存，队首关闭后依次补位） */
   const queue = ref<ToastItem[]>([])
@@ -43,7 +54,11 @@ export const useToastStore = defineStore('toast', () => {
     item.timer = setTimeout(() => dismiss(item.id), item.remaining)
   }
 
-  /** 从等待队列补位到可见区（只统计**瞬态**条目，常驻条目不占配额） */
+  /**
+   * 从等待队列补位到可见区。
+   *
+   * 配额只按**瞬态**计算：常驻条目不占瞬态的 3 条配额（ADR 0063 决策 1）。
+   */
   function promoteFromQueue(): void {
     while (transientCount() < TOAST_MAX_VISIBLE && queue.value.length > 0) {
       const next = queue.value.shift()!
@@ -52,9 +67,24 @@ export const useToastStore = defineStore('toast', () => {
     }
   }
 
-  /** 当前可见的瞬态（会自动消失的）条目数；常驻条目不占 3 条配额 */
+  /** 当前可见的瞬态（会自动消失的）条目数；常驻条目不占该配额（ADR 0063 决策 1） */
   function transientCount(): number {
     return items.value.filter(t => t.duration > 0).length
+  }
+
+  /** 当前可见的常驻条目（按入列顺序，最旧在前） */
+  function persistentItems(): ToastItem[] {
+    return items.value.filter(t => t.duration <= 0)
+  }
+
+  /** 常驻超上限时关闭最旧的一条（ADR 0063 决策 2：常驻无上限会堆满一屏） */
+  function trimPersistent(): void {
+    const persistent = persistentItems()
+    for (let i = 0; i < persistent.length - TOAST_MAX_PERSISTENT; i++) {
+      const victim = persistent[i]
+      if (victim.timer) clearTimeout(victim.timer)
+      items.value.splice(items.value.indexOf(victim), 1)
+    }
   }
 
   function show(message: string, level: ToastLevel = 'success', duration?: number): number {
@@ -70,12 +100,14 @@ export const useToastStore = defineStore('toast', () => {
       startedAt: 0,
       paused: false,
     }
-    // 常驻条目（duration=0）永不自动消失，不占「同时最多 3 条」的配额——
+    // 常驻条目（duration=0）永不自动消失，因此**不占**瞬态的「同时最多 3 条」配额——
     // 否则 3 条常驻就能把后续所有瞬态提示永久堵在队列里（审查实测）。
+    // 它们另有自己的上限 TOAST_MAX_PERSISTENT（ADR 0063 决策 2）：超了关最旧的一条。
     const isPersistent = effectiveDuration <= 0
     if (isPersistent || transientCount() < TOAST_MAX_VISIBLE) {
       items.value.push(item)
       scheduleDismiss(item)
+      if (isPersistent) trimPersistent()
     } else {
       // 可见区已满：排队等待补位（不丢弃，ADR 0060「超出排队」）
       queue.value.push(item)
