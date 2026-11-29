@@ -340,7 +340,8 @@ private:
         } catch (const std::exception& e) {
             SPDLOG_ERROR("history unavailable, continue realtime only | path={} error=\"{}\"",
                          db_path.string(), e.what());
-            notify_ui_->error(std::format("sysmon history unavailable | error=\"{}\"", e.what()));
+            // 正文纯 prose（review-checklist §2.6）：具体错误留在上面那行日志里。
+            notify_ui_->error("监控历史库不可用，已降级为仅实时模式");
         }
     }
 
@@ -1382,9 +1383,9 @@ private:
                         config_.sampling.measure_interval_ms, config_.realtime.push_interval_sec);
         } catch (const std::exception& e) {
             // 四件套（契约 sysmon §3.3）：内存回滚由 set_patch 保证 → 日志 → NOTIFY_UI →
-            // 回推旧值
+            // 回推旧值。正文纯 prose（review-checklist §2.6）：错误详情留在日志里。
             SPDLOG_ERROR("set sysmon config failed | error=\"{}\"", e.what());
-            notify_ui_->error(std::format("sysmon config update failed | error=\"{}\"", e.what()));
+            notify_ui_->error("监控配置未能生效，已保留原有配置");
         }
         push_sysmon_config();
         if (applied) {
@@ -1398,7 +1399,8 @@ private:
             log_config_->set_log_config(shm::decode_ext_inst_json<nlohmann::json>(view));
         } catch (const std::exception& e) {
             SPDLOG_ERROR("set log config failed | error=\"{}\"", e.what());
-            notify_ui_->error(std::format("log config update failed | error=\"{}\"", e.what()));
+            // 正文纯 prose（review-checklist §2.6）：错误详情留在上面那行日志里。
+            notify_ui_->error("日志配置未能生效，已保留原有配置");
         }
         log_config_->rtn_log_config(*event_writer_);
     }

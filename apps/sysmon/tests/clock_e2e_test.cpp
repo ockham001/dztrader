@@ -832,11 +832,12 @@ TEST_F(ClockE2ETest, OffsetOverErrorThresholdLogsErrorAndSendsPopup) {
     EXPECT_EQ(notification->at("level"), "error");
     EXPECT_EQ(notification->at("popup"), true)
         << "clock offset error tier is a popup-class fault (ADR 0047)";
-    EXPECT_NE(notification->at("message").get<std::string>().find("clock offset exceeds error"),
-              std::string::npos);
+    // #543 / review-checklist §2.6：弹窗正文是给用户读的一句话，不是日志行。
+    const std::string body = notification->at("message").get<std::string>();
+    EXPECT_EQ(body.find(" | "), std::string::npos) << "clock popup body must be prose: " << body;
     // 弹窗正文带当前偏差与 error 阈值（事后能从通知本身判断严重程度）。
-    EXPECT_NE(notification->at("message").get<std::string>().find("offset_ms=" + expected_offset),
-              std::string::npos);
+    EXPECT_NE(body.find(expected_offset), std::string::npos);
+    EXPECT_NE(body.find("1000"), std::string::npos);
 
     // 日志：error 级别 + 判定对象 + 两档阈值。
     EXPECT_EQ(wait_for_log("clock offset threshold exceeded", 1, 2s), 1U);

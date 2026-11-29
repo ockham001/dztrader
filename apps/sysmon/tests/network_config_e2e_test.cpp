@@ -355,8 +355,10 @@ TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapsho
     EXPECT_EQ(notify->value("level", std::string()), "error");
     EXPECT_TRUE(notify->value("popup", false));
     // 通知必须能归因到本次配置失败，而不是任意一条 dzsysmon error（否则断言对别的故障也成立）。
-    EXPECT_NE(notify->value("message", std::string()).find("sysmon config update failed"),
-              std::string::npos);
+    const std::string body = notify->value("message", std::string());
+    EXPECT_NE(body.find("监控配置未能生效"), std::string::npos);
+    // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | error="..."` 那行日志。
+    EXPECT_EQ(body.find(" | "), std::string::npos) << "config failure body must be prose: " << body;
 
     const auto config = wait_for_frame(DZ_FRAME_RTN_SYSMON_CONFIG, 5s);
     ASSERT_TRUE(config.has_value()) << "failure path must still push the effective config";

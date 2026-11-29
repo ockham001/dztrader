@@ -105,7 +105,9 @@ void ShmManager::handle_frame(const std::byte* frame) {
                     event_shm_config_.set_shm_config(shm::decode_ext_json<nlohmann::json>(view));
                 } catch (const std::exception& e) {
                     SPDLOG_ERROR("set event shm config failed | error=\"{}\"", e.what());
-                    notify_ui_.error(std::string("事件通道配置更新失败: ") + e.what());
+                    // 正文纯 prose（review-checklist §2.6）：e.what() 是日志形态
+                    // （`prose | k=v`），拼进正文等于把日志行端给用户。
+                    notify_ui_.error("事件通道配置更新失败，已保留原有配置");
                 }
                 event_shm_config_.rtn_shm_config();
                 reschedule_event_shm_maintenance();
@@ -128,7 +130,8 @@ void ShmManager::handle_frame(const std::byte* frame) {
                     log_config_.set_log_config(shm::decode_ext_inst_json<nlohmann::json>(view));
                 } catch (const std::exception& e) {
                     SPDLOG_ERROR("set log config failed | error=\"{}\"", e.what());
-                    notify_ui_.error(std::format("日志配置更新失败: {}", e.what()));
+                    // 同上：e.what() 带 `| k=v`，不能进用户正文。
+                    notify_ui_.error("日志配置更新失败，已保留原有配置");
                 }
                 log_config_.rtn_log_config(event_writer_);
                 return;
@@ -251,7 +254,8 @@ void ShmManager::handle_process_control(const shm::FrameView& view) {
         // 无法配对 event（action/target 未知），仅日志 + NOTIFY_UI 弹窗；
         // 前端 pending 按总则 §7 超时兜底
         SPDLOG_ERROR("process control decode failed | error=\"{}\"", e.what());
-        notify_ui_.error(std::format("进程控制请求无效: {}", e.what()));
+        // 正文纯 prose（review-checklist §2.6）：e.what() 是日志形态，详情留在日志里。
+        notify_ui_.error("进程控制请求无效，已忽略");
         return;
     }
     SPDLOG_INFO("process control received | action={} target={}", magic_enum::enum_name(req.action),
@@ -287,7 +291,8 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
         const std::string err =
             std::format("start rejected, full shutdown in progress | target={}", req.target);
         SPDLOG_WARN("{}", err);
-        notify_ui_.error(err);
+        // 正文纯 prose（review-checklist §2.6）：`err` 仍按日志形态进日志与 status。
+        notify_ui_.error(std::format("正在关闭，无法启动进程 {}", req.target));
         supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                          platform::ProcessEvent::StartFailed);
         return;
@@ -302,7 +307,7 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             const std::string err =
                 std::format("target not registered and exe not found | target={}", req.target);
             SPDLOG_WARN("{}", err);
-            notify_ui_.error(err);
+            notify_ui_.error(std::format("未注册的进程 {} 找不到对应的可执行文件", req.target));
             supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                              platform::ProcessEvent::StartFailed);
             return;
@@ -312,7 +317,7 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             const std::string err =
                 std::format("target not registered and not a gateway | target={}", req.target);
             SPDLOG_WARN("{}", err);
-            notify_ui_.error(err);
+            notify_ui_.error(std::format("{} 不是网关进程，不能从进程控制启动", req.target));
             supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                              platform::ProcessEvent::StartFailed);
             return;
@@ -324,7 +329,7 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             const std::string err = std::format("dynamic register failed | target={} error=\"{}\"",
                                                 req.target, e.what());
             SPDLOG_ERROR("{}", err);
-            notify_ui_.error(err);
+            notify_ui_.error(std::format("进程 {} 注册失败，请检查配置文件", req.target));
             supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                              platform::ProcessEvent::StartFailed);
             return;
@@ -339,7 +344,7 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
             const std::string err = std::format(
                 "start config apply failed | target={} error=\"{}\"", req.target, e.what());
             SPDLOG_ERROR("{}", err);
-            notify_ui_.error(err);
+            notify_ui_.error(std::format("进程 {} 的配置未能应用，启动已取消", req.target));
             process_config_store_->rtn_process_config();  // 回滚旧值（store 强保证内部不变）
             supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                              platform::ProcessEvent::StartFailed);
@@ -393,14 +398,16 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
         // spawn 失败：配置保留（契约 process；118 已推新值）
         const std::string err = std::format("start_process returned false | target={}", req.target);
         SPDLOG_WARN("{}", err);
-        notify_ui_.error(err);
+        // 与下面 catch 分支是同一件事（启动没成），措辞保持一致（复审 finding：同一文件里
+        // 「未能启动」/「启动失败」两种说法并存）。
+        notify_ui_.error(std::format("进程 {} 启动失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                          platform::ProcessEvent::StartFailed);
     } catch (const std::exception& e) {
         const std::string err =
             std::format("start failed | target={} error=\"{}\"", req.target, e.what());
         SPDLOG_ERROR("{}", err);
-        notify_ui_.error(err);
+        notify_ui_.error(std::format("进程 {} 启动失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                          platform::ProcessEvent::StartFailed);
     }
@@ -410,7 +417,7 @@ void ShmManager::handle_process_stop(const platform::ProcessControlReq& req) {
     if (!supervisor_->find_registry_entry(req.target)) {
         const std::string err = std::format("target not registered | target={}", req.target);
         SPDLOG_WARN("{}", err);
-        notify_ui_.error(err);
+        notify_ui_.error(std::format("未注册的进程 {} 无法停止", req.target));
         supervisor_->send_process_status(req.target, ChildState::Stopped, 0, err,
                                          platform::ProcessEvent::StopFailed);
         return;
@@ -433,7 +440,7 @@ void ShmManager::handle_process_stop(const platform::ProcessControlReq& req) {
         const std::string err =
             std::format("stop failed | target={} error=\"{}\"", req.target, e.what());
         SPDLOG_ERROR("{}", err);
-        notify_ui_.error(err);
+        notify_ui_.error(std::format("进程 {} 停止失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(req.target, ChildState::Stopping, 0, err,
                                          platform::ProcessEvent::StopFailed);
     }
@@ -446,7 +453,8 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
         const std::string err = std::format("target not found | name={}", req.target);
         SPDLOG_WARN("{}", err);
         // 契约 process: Remove 对未注册 target 必须 NOTIFY_UI 错误级别弹窗 (popup=true)
-        notify_ui_.error(err);
+        // 正文纯 prose（review-checklist §2.6）：err 仍按日志形态进日志与 status。
+        notify_ui_.error(std::format("未注册的进程 {} 无法移除", req.target));
         supervisor_->send_process_status(
             req.target, ChildState::Stopped, 0, err,
             platform::ProcessEvent::RemoveFailed);  // 不幂等（契约 process）
@@ -462,7 +470,7 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
         const std::string err =
             std::format("remove config failed | target={} error=\"{}\"", req.target, e.what());
         SPDLOG_ERROR("{}", err);
-        notify_ui_.error(err);
+        notify_ui_.error(std::format("进程 {} 的配置未能删除，移除已取消", req.target));
         supervisor_->send_process_status(req.target, ChildState::Stopped, 0, err,
                                          platform::ProcessEvent::RemoveFailed);
         return;
@@ -484,7 +492,7 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
         const std::string err =
             std::format("remove stop failed | target={} error=\"{}\"", req.target, e.what());
         SPDLOG_ERROR("{}", err);
-        notify_ui_.error(err);
+        notify_ui_.error(std::format("进程 {} 移除过程中停止失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(
             req.target, child ? ChildState::Stopping : ChildState::Stopped,
             child ? static_cast<int>(child->pid()) : 0, err, platform::ProcessEvent::RemoveFailed);
@@ -499,7 +507,10 @@ void ShmManager::handle_set_process_config(const shm::FrameView& view) {
         // 坏 payload（config 缺失/null、target 缺失/非字符串）：四件套
         // （日志 + NOTIFY_UI 弹窗 + 回 RTN_PROCESS_CONFIG 旧值，store 镜像不变）
         SPDLOG_ERROR("set process config decode failed | error=\"{}\"", e.what());
-        notify_ui_.error(std::format("进程配置更新失败: {}", e.what()));
+        // 正文纯 prose（review-checklist §2.6）：e.what() 自身是 `prose | k=v` 形态
+        // （如 "invalid process config patch | target=… error=…"），直接拼进正文就是
+        // 把日志行原样端给用户。错误详情留在上面那行日志里。
+        notify_ui_.error("进程配置更新失败，请求内容无法解析");
         if (process_config_store_) {
             process_config_store_->rtn_process_config();
         }
@@ -514,7 +525,8 @@ void ShmManager::handle_set_process_config(const shm::FrameView& view) {
         SPDLOG_INFO("process config updated | target={}", req.target);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("set process config failed | target={} error=\"{}\"", req.target, e.what());
-        notify_ui_.error(std::format("进程配置更新失败: {}", e.what()));
+        // 同上：e.what() 带 `| k=v`，不能拼进用户正文；告知「哪件事失败了 + 配置已回滚」。
+        notify_ui_.error(std::format("进程 {} 的配置更新失败，已保留原有配置", req.target));
         // store 强保证：内部不变，推 118 为回滚旧值
     }
     process_config_store_->rtn_process_config();  // 成功推新值 / 失败推旧值（契约 process）

@@ -13,6 +13,7 @@
 #include <spdlog/spdlog.h>
 
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -236,9 +237,9 @@ void ShmManager::destroy_md_channel(std::string_view source_name) {
         if (ec) {
             SPDLOG_ERROR("md channel dir remove failed | source={} error=\"{}\"", source_name,
                          ec.message());
+            // 正文纯 prose（review-checklist §2.6）：源名写成句子成分，错误留日志。
             notify_ui_.warn(
-                std::string("md channel dir remove failed, residual on disk | source=") +
-                std::string(source_name));
+                std::format("行情源 {} 的共享内存目录未能删除，磁盘上仍留有残留文件", source_name));
         } else if (removed > 0) {
             SPDLOG_INFO("md channel residual dir removed | source={} entries={}", source_name,
                         removed);
@@ -255,8 +256,9 @@ void ShmManager::destroy_md_channel(std::string_view source_name) {
     if (ec) {
         SPDLOG_ERROR("md channel dir remove failed | source={} error=\"{}\"", source_name,
                      ec.message());
-        notify_ui_.warn(std::string("md channel dir remove failed, residual on disk | source=") +
-                        std::string(source_name));
+        // 正文纯 prose（review-checklist §2.6）：源名写成句子成分，错误留日志。
+        notify_ui_.warn(
+            std::format("行情源 {} 的共享内存目录未能删除，磁盘上仍留有残留文件", source_name));
     } else {
         SPDLOG_INFO("md channel destroyed | source={} entries={}", source_name, removed);
     }

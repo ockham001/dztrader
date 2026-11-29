@@ -17,6 +17,36 @@ namespace dztrader::ctp {
 
 using namespace dztrader::shm;
 
+namespace {
+
+/// 配置操作的用户可读名。用于把「哪类操作失败」写进通知正文——
+/// `apply_config_op` 抛的是 `prose | k=v` 日志形态（`addaccount duplicate | account_id=…`），
+/// 不能原样进正文（review-checklist §2.6），但契约 td-config 要求失败原因经 NOTIFY_UI
+/// 传达，所以正文至少要说明**在做什么时失败了**，用户才知道去改哪里。
+const char* config_op_label(TdConfigOp op) {
+    switch (op) {
+        case TdConfigOp::AddAccount:
+            return "添加账户";
+        case TdConfigOp::RemoveAccount:
+            return "移除账户";
+        case TdConfigOp::SetExt:
+            return "修改柜台连接参数";
+        case TdConfigOp::SetQryIntervals:
+            return "修改查询间隔";
+        case TdConfigOp::UpdateAccount:
+            return "修改账户";
+        case TdConfigOp::SetAccountEnabled:
+            return "启用或禁用账户";
+        case TdConfigOp::SetAccountRiskControl:
+            return "修改账户风控开关";
+        case TdConfigOp::SetAccountCurrency:
+            return "修改账户币种";
+    }
+    return "交易配置变更";
+}
+
+}  // namespace
+
 // ============================================================================
 // td_api_config.cpp: 配置热更新编排 (设计 §5.9 日志配置热更新, §3.3 op-based 变更)
 // - apply_config_change: TD_REQ_MODIFY_CONFIG op-based 变更 (副本 + 校验 + 持久化 + 回滚)
@@ -38,7 +68,11 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
         apply_config_op(new_config, req);
     } catch (const std::invalid_argument& e) {
         SPDLOG_WARN("td config op rejected | reason=\"invalid_argument\" msg=\"{}\"", e.what());
-        notify_ui_.error(std::format("配置变更参数非法: {}", e.what()));
+        // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
+        // （review-checklist §2.6）：e.what() 是 `prose | k=v` 日志形态，原样拼进去等于把
+        // 日志行端给用户。正文说明**在做什么时失败了**（用户据此知道改哪里），
+        // 具体哪个字段非法留在上面那行日志里。
+        notify_ui_.error(std::format("{}失败，已保留原有配置", config_op_label(req.op)));
         report_config();  // 上报当前旧值, 清前端 pending
         return;
     }
@@ -47,7 +81,11 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
     //    控制字符/展平唯一, broker_id 非空, intervals > 0 等；契约 td-config §7)
     if (auto err = validate(new_config)) {
         SPDLOG_WARN("td config change rejected | reason=\"validate_error\" msg=\"{}\"", *err);
-        notify_ui_.error(std::format("配置校验失败: {}", *err));
+        // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
+        // （review-checklist §2.6）：`*err` 是 `prose | k=v` 日志形态（如
+        // `account_id charset invalid | account_id="x"`），拼进正文等于把日志行端给用户。
+        // 正文点名**校验范围**（用户据此知道去查哪些字段），具体哪条规则不过留在日志行。
+        notify_ui_.error("交易配置校验未通过，请检查账户与连接参数后重试");
         report_config();
         return;
     }
@@ -80,7 +118,8 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
         SPDLOG_ERROR("failed to persist td config, rolling back | path={} error=\"{}\"",
                      config_path_.string(), e.what());
         config_ = old_config;
-        notify_ui_.error(std::format("配置保存失败, 已回滚: {}", e.what()));
+        // 同上：e.what() 不进程正文；路径与错误留在上面那行日志里。
+        notify_ui_.error("交易配置保存失败，已回滚为原有配置");
         report_config();
         return;
     }

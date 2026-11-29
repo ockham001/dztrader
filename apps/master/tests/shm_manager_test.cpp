@@ -702,6 +702,16 @@ protected:
         return frames;
     }
 
+    /// #543 / review-checklist §2.6：NOTIFY_UI 正文是给用户读的一句话（进消息中心 /
+    /// 常驻 toast），不得内嵌 `| k=v` 日志字段——那会让用户读到一行日志。
+    /// 与 `level` / `popup` 的既有断言配套使用，不替代它们。
+    static void expect_prose_notify(const nlohmann::json& notification) {
+        const std::string message = notification.value("message", std::string{});
+        EXPECT_FALSE(message.empty()) << "notification body must not be empty";
+        EXPECT_EQ(message.find(" | "), std::string::npos)
+            << "notification body must be prose, not a log line: " << message;
+    }
+
     std::filesystem::path tmp_dir_;
     std::filesystem::path cfg_path_;
     std::optional<std::string> orig_home_;
@@ -734,6 +744,8 @@ TEST_F(ProcessControlFrameTest, StartUnknownTargetPushesStartFailed) {
     auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
+    // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
+    expect_prose_notify(nit->second.back());
 }
 
 // 2. 已注册但未启动 -> Stop 幂等成功 (契约 process)
@@ -778,6 +790,8 @@ TEST_F(ProcessControlFrameTest, RemoveUnknownTargetPushesRemoveFailed) {
     auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
+    // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
+    expect_prose_notify(nit->second.back());
 }
 
 // 4. SET_PROCESS_CONFIG 合法 patch: 118 全量 map 含新值 (RFC 7386 覆盖)
@@ -912,6 +926,8 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigInvalidPushesOldMapAndNotify) {
     auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
     ASSERT_NE(nit, frames.end());
     EXPECT_EQ(nit->second.back()["level"], "error");
+    // #543 / review-checklist §2.6：正文是纯 prose，不是 `... | target=xxx` 那行日志。
+    expect_prose_notify(nit->second.back());
 }
 
 // 6. QUERY_FULL_SNAPSHOT: 118 全量配置 + 每条注册进程一条 116 (event 缺失 = 自发)

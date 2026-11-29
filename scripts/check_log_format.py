@@ -30,8 +30,13 @@ prose** —— 它是异常兜底日志格式串的 prose 部分；第二实参 
 #493 的结算确认 / 合约加载 / 连接超时三处「prose 在下一行」也被覆盖，且续行上闭合后的
 其它调用字面量不会被误取。
 
-不在本 lint 范围：UI 通知（notify_ui_*）与策略输出等**面向用户的展示文案**允许中文，
-不按日志/错误文本规范检查；需要时由 review 按契约单独裁决。
+**UI 通知正文只禁一件事**（R7，见下）：`notify_ui_*.{error,warn,info,notify}` 的正文是
+`DZ_FRAME_NOTIFY_UI` 的 `message`，直接进消息中心 / 常驻 toast，是给用户读的一句话
+（`docs/agents/review-checklist.md` §2.6）。它**不走** R1–R6：UI 文案允许中文、允许句号，
+按日志文本规范检查只会产出误报。唯一禁止的是**内嵌 `| k=v` 日志字段**——那会让用户读到
+一行日志而不是一句人话（#543，#539 M5 的同型存量）。
+
+不在本 lint 范围的其余部分：策略输出等面向用户的展示文案。
 
 用法:
   python scripts/check_log_format.py apps/ libs/
@@ -80,6 +85,42 @@ OTHER_CALL_RES = (
 )
 
 CALL_RES = (SPDLOG_CALL_RE, *OTHER_CALL_RES)
+
+# R7（#543）：UI 通知正文不得内嵌 `| k=v` 日志字段。
+#
+# 与 CALL_RES 是**两套**规则，不能合并：CALL_RES 的文本按日志规范检查（禁中文、小写开头、
+# 无句号），而通知正文是给用户读的一句话（允许中文、允许句号）。唯一共通的禁令是
+# 「不许把日志 k=v 塞进正文」——`docs/agents/review-checklist.md` §2.6。
+#
+# 匹配 `notify_ui_` 成员与 `notify_ui_` 指针两种形态（`.error(` / `->error(`）。
+# 四个便捷出口 `error/warn/info/notify` 的**第 1 实参**是正文；通用出口 `notify()`
+# 的第 1 实参是**级别**、第 2 实参才是正文（`notify(DZ_NOTIFY_ERROR, "…", false)`），
+# 所以它要取第 2 实参——用 `NOTIFY_UI_LEVEL_FIRST_METHODS` 标记这一类。
+NOTIFY_UI_CALL_RE = re.compile(
+    r'\bnotify_ui_\s*(?:\.|->)\s*(?P<method>error|warn|info|notify)\s*\('
+)
+
+# `notify()` 的第 1 实参是级别枚举，正文在第 2 实参（从 0 起算的下标）。
+NOTIFY_UI_LEVEL_FIRST_METHODS = frozenset({"notify"})
+
+# 正文里的日志字段形态：`| k=v` 或 `| k={}`。key 按 AGENTS 命名（小写 + 下划线），
+# 避免把 `a | b` 这种正常中文/英文竖线误判。`=` 后面必须是值或 `{}` 占位符。
+NOTIFY_UI_PIPE_RE = re.compile(r'\|\s*[a-z][a-z0-9_]*\s*=\s*(?:\{\}|[^\s|])')
+
+# 另一类正文污染：把 `e.what()` / `ec.message()` 直接拼进正文。它**在调用点看不见**
+# k=v——异常消息自身才是 `prose | k=v`（如 "open failed | path=…"、"invalid process
+# config patch | target=… error=…"），静态无从得知。可证明的形态只有「拼了异常文本」，
+# 于是规则收紧为：正文里**不得出现** `what()` / `message()` 的插值（#543 复审实测：
+# `notify_ui_.error(std::format("事件通道配置更新失败: {}", e.what()))` 会被漏检，
+# 而它正是本票要修的形态）。
+NOTIFY_UI_EXC_TEXT_RE = re.compile(r'\b(?:e|ex|err|error|ec)\.(?:what|message)\s*\(\s*\)')
+
+# 标识符实参的回溯解析上限（行）：超过这个距离视为「静态不可判定」，不报（避免误报）。
+# 本仓最长的一段是赋值到调用之间夹着若干注释行，实测 < 20 行，200 留足余量。
+MAX_NOTIFY_VAR_LOOKBACK_LINES = 200
+
+# 单条赋值语句的跨行上限（行）：与 lookback 同理，防未闭合语句把扫描拖远。
+MAX_NOTIFY_VAR_STATEMENT_LINES = 12
 
 # 跨行 lookahead 上限：调用实参表最多向后看这么多行（扫描窗 = 调用行 + 后续该数行）。
 # 有上限是为了防「括号永不闭合」的宏/语法错误把扫描拖到很远、误抓无关字面量；#493/#506
@@ -168,15 +209,21 @@ class Violation:
     suggestion: str = ""
 
 
-def _argument_span(lines: list[str], idx: int, start: int) -> str | None:
+def _argument_span(lines: list[str], idx: int, start: int,
+                   max_lines: int = MAX_CALL_LOOKAHEAD_LINES) -> str | None:
     """收集第 idx 行 start 列起、跨行到配对 ')' 之前的调用实参表文本。
 
-    返回 None 表示实参表在 MAX_CALL_LOOKAHEAD_LINES 行内没闭合（更长的跨行调用属已知
-    漏检边界）。只在**实参表区间**内取字面量，所以续行上「调用闭合之后」的别的调用 /
-    语句的字面量不会被误当成本调用的文案（#506 审查 finding 1）。
+    返回 None 表示实参表在 max_lines 行内没闭合（更长的跨行调用属已知漏检边界）。
+    只在**实参表区间**内取字面量，所以续行上「调用闭合之后」的别的调用 / 语句的字面量
+    不会被误当成本调用的文案（#506 审查 finding 1）。
     字符串字面量内部的括号不参与计数；调用自己的 '(' 已被调用正则匹配吃掉，从 1 起算。
+
+    `max_lines` 由调用方给：日志站点的字面量总在调用起始行或紧邻下一行（#493/#506 实测
+    只跨一行，2 行留重排余量）；通知正文可以是 `std::string("...") + a + b` 这类长表达式
+    （`shm_manager.cpp` 的多行形态），要更宽的窗。两处共用同一份实现——body 逐行相同、
+    只有这个常数不同，分别维护必然分叉（review-checklist §2.4）。
     """
-    text = "\n".join(lines[idx:idx + MAX_CALL_LOOKAHEAD_LINES + 1])
+    text = "\n".join(lines[idx:idx + max_lines + 1])
     depth = 1
     i = start
     while i < len(text):
@@ -319,6 +366,111 @@ def check_string(content: str) -> list[tuple[str, str, str]]:
     return violations
 
 
+def _split_arguments(span: str) -> list[str]:
+    """把实参表切成顶层实参（逗号分隔，跳过括号 / 字符串内部的逗号）。"""
+    args: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(span):
+        ch = span[i]
+        if ch == '"':
+            i += 1
+            while i < len(span) and span[i] != '"':
+                i += 2 if span[i] == '\\' else 1
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == ',' and depth == 0:
+            args.append(span[start:i])
+            start = i + 1
+        i += 1
+    args.append(span[start:])
+    return args
+
+
+def _message_argument(span: str, method: str) -> str:
+    """从实参表里取出**正文**那一段。
+
+    `notify_ui_.error(err_msg, false)` 的 span 是 `err_msg, false`——只有第一段是正文，
+    第二段是 popup。不切分会让「实参是裸标识符」的判定 `fullmatch` 永远失配，从而漏掉
+    双实参形态（#543 复审实测：`notify_ui_.error(err_msg, false)` 曾整类漏检）。
+
+    通用出口 `notify(level, msg, popup)` 的正文在**第 2 实参**（第 1 个是级别枚举）；
+    按第 1 实参判会把 `DZ_NOTIFY_ERROR` 当正文，正文反而从不被检查（复审 finding：
+    这一度让 `notify()` 形态整个掉出 R7 覆盖）。
+    """
+    args = _split_arguments(span)
+    index = 1 if method in NOTIFY_UI_LEVEL_FIRST_METHODS else 0
+    if index >= len(args):
+        return ""
+    return args[index]
+
+
+def _resolve_identifier_argument(lines: list[str], idx: int, arg: str) -> str | None:
+    """实参是裸标识符时，回溯它在本函数内的最近一次赋值，返回赋值语句文本。
+
+    返回 None 表示无法静态定位（成员变量 / 参数 / 超出回溯窗 / 已越过函数边界）。
+
+    **这是近似，不是证明**：只看「行首 `}`」判函数边界，且回溯到最近一次赋值为止，因此
+    「同名变量在外层声明、内层花括号里又遮蔽一次」的情形会取到内层那次（复审实测的
+    误报形态）。取舍是**宁可误报不漏报**——正文里出现日志形态的代价是用户读到一行日志，
+    而误报的代价只是让人把那次赋值的名字改掉或换一句 prose。误报可用行尾
+    `// NOLINT(log-format)` 豁免。
+
+    函数边界用「行首 `}`」近似：本仓风格是 namespace 内函数以列 0 的 `}` 收尾，
+    变量不可跨该行引用（成员变量与全局量本来就不会在函数内赋值，回溯不到）。
+    """
+    m = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*", arg)
+    if not m:
+        return None
+    var = m.group(1)
+    assign_re = re.compile(rf"\b{re.escape(var)}\b\s*(?<![=!<>])=(?!=)")
+    for k in range(idx - 1, max(-1, idx - 1 - MAX_NOTIFY_VAR_LOOKBACK_LINES), -1):
+        line = lines[k]
+        if line.startswith("}"):
+            return None  # 出了当前函数/命名空间块
+        if not assign_re.search(line):
+            continue
+        # 命中赋值：把该语句拼到分号为止（跨行赋值）
+        buf = line
+        n = k + 1
+        while ";" not in buf and n < len(lines) and n - k <= MAX_NOTIFY_VAR_STATEMENT_LINES:
+            buf += " " + lines[n]
+            n += 1
+        return " ".join(buf.split())
+    return None
+
+
+def check_notify_body(content: str) -> bool:
+    """R7 判定：通知正文是否内嵌了 `| k=v` 日志字段，或拼了异常文本。"""
+    return (NOTIFY_UI_PIPE_RE.search(content) is not None or
+            NOTIFY_UI_EXC_TEXT_RE.search(content) is not None)
+
+
+def check_notify_ui_line(lines: list[str], idx: int) -> tuple[int, str] | None:
+    """检查第 idx 行（0-based）的 notify_ui_* 调用正文。
+
+    返回 `(报告行号 1-based, 命中文本)`；无违规返回 None。报告行固定是**调用起始行**——
+    修法是给该调用换一句 prose，而不是改别处的赋值（同一变量仍要按日志规范供日志使用）。
+    """
+    m = NOTIFY_UI_CALL_RE.search(lines[idx])
+    if not m:
+        return None
+    span = _argument_span(lines, idx, m.end(), MAX_NOTIFY_VAR_STATEMENT_LINES)
+    if span is None:
+        return None
+    # 只取正文那一段；popup 是 bool 字面量，不是正文。
+    body_span = _message_argument(span, m.group("method"))
+    if check_notify_body(body_span):
+        return idx + 1, " ".join(body_span.split())
+    resolved = _resolve_identifier_argument(lines, idx, body_span)
+    if resolved is not None and check_notify_body(resolved):
+        return idx + 1, resolved
+    return None
+
+
 def check_file(path: Path) -> list[Violation]:
     """检查单个文件，返回违规列表。"""
     try:
@@ -345,24 +497,42 @@ def check_file(path: Path) -> list[Violation]:
         if in_nolint_block:
             continue
 
-        result = extract_log_string(lines, idx - 1)
-        if not result:
+        # 注释行不做任何检查：行注释里的示例代码不是调用站点（复审实测：把历史形态
+        # 写成 `// notify_ui_.error(std::string("failed | name=") + name);` 会误报 R7）。
+        # 只判 `//`——块注释内的行通常不以 `//` 开头，但那种情形下整行是散文，
+        # 也命中不了 R7 的调用正则之外的东西，风险与收益相称。
+        if stripped.startswith("//"):
             continue
 
-        content, line_offset, column = result
-        # 跨行的 prose 报在字面量所在行（= 修复动作所在行）；NOLINT 写该行或调用起始行
-        # 都能豁免 —— 调用起始行在循环里已被跳过，该行在下面显式判定。
-        report_line = idx + line_offset
-        if line_offset and "NOLINT(log-format)" in lines[report_line - 1]:
-            continue
-        for rule, msg, suggestion in check_string(content):
+        result = extract_log_string(lines, idx - 1)
+        if result:
+            content, line_offset, column = result
+            # 跨行的 prose 报在字面量所在行（= 修复动作所在行）；NOLINT 写该行或调用起始行
+            # 都能豁免 —— 调用起始行在循环里已被跳过，该行在下面显式判定。
+            report_line = idx + line_offset
+            if line_offset and "NOLINT(log-format)" in lines[report_line - 1]:
+                continue
+            for rule, msg, suggestion in check_string(content):
+                violations.append(Violation(
+                    file=path,
+                    line=report_line,
+                    column=column,
+                    rule=rule,
+                    message=msg,
+                    suggestion=suggestion,
+                ))
+
+        # R7 是独立的第二条规则：通知正文不走 R1–R6（允许中文/句号），只禁内嵌 `| k=v`。
+        # 同一行可能既是受检日志站点又是 notify_ui 调用，故不放在 else 分支。
+        notify_hit = check_notify_ui_line(lines, idx - 1)
+        if notify_hit is not None:
             violations.append(Violation(
                 file=path,
-                line=report_line,
-                column=column,
-                rule=rule,
-                message=msg,
-                suggestion=suggestion,
+                line=notify_hit[0],
+                column=1,
+                rule="log-format/notify-ui-body",
+                message="ui notification body is a log line, not prose: contains '| k=v'",
+                suggestion=notify_hit[1],
             ))
 
     return violations
