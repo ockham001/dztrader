@@ -398,7 +398,9 @@ void ShmManager::handle_process_start(const platform::ProcessControlReq& req) {
         // spawn 失败：配置保留（契约 process；118 已推新值）
         const std::string err = std::format("start_process returned false | target={}", req.target);
         SPDLOG_WARN("{}", err);
-        notify_ui_.error(std::format("进程 {} 未能启动，请查看日志了解原因", req.target));
+        // 与下面 catch 分支是同一件事（启动没成），措辞保持一致（复审 finding：同一文件里
+        // 「未能启动」/「启动失败」两种说法并存）。
+        notify_ui_.error(std::format("进程 {} 启动失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(req.target, ChildState::Crashed, 0, err,
                                          platform::ProcessEvent::StartFailed);
     } catch (const std::exception& e) {
@@ -490,7 +492,7 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
         const std::string err =
             std::format("remove stop failed | target={} error=\"{}\"", req.target, e.what());
         SPDLOG_ERROR("{}", err);
-        notify_ui_.error(std::format("进程 {} 移除过程中停止失败，请查看日志", req.target));
+        notify_ui_.error(std::format("进程 {} 移除过程中停止失败，请查看日志了解原因", req.target));
         supervisor_->send_process_status(
             req.target, child ? ChildState::Stopping : ChildState::Stopped,
             child ? static_cast<int>(child->pid()) : 0, err, platform::ProcessEvent::RemoveFailed);

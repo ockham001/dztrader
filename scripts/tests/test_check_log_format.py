@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""test_check_log_format.py — `scripts/check_log_format.py` 的调用形态用例（#506）
+"""test_check_log_format.py — `scripts/check_log_format.py` 的调用形态与规则边界用例
+
+本文件覆盖检查器的**两套独立规则**：
+
+## R1–R6 + push_notification 的 prose 提取形态（#506）
 
 为什么需要：#493 把登录链失败助手的日志 prose 从 `SPDLOG_*` 字面量改成
 `push_notification(notif, message, prose)` 的**第三实参**，而检查器只扫 `CALL_RES`
@@ -8,20 +12,39 @@
 **跨行调用的下一行**（第二个实参是嵌套调用，形状见下），旧提取逻辑只看调用起始行，
 连「同行有字面量」这条都抓不到。
 
-本文件锁三件事：
+锁三件事：
 1. `push_notification` 的 prose 字面量进了扫描面（同行 + 跨行两种形态）；
 2. 跨行 lookahead 有边界：只在**实参表区间内**取字面量 —— 调用在本行闭合、或续行闭合后
    同一行还有别的调用字面量时，都不能把别人当 prose；超出扫描窗（`MAX_CALL_LOOKAHEAD_LINES`）
    则明确漏检。否则「覆盖扩了」会变成「误报多了」；
 3. 违规行号指向 prose 所在行（跨行时是下一行），NOLINT 写在该行或调用起始行都能豁免。
 
+## R7 — UI 通知正文不得内嵌日志字段（#543）
+
+`notify_ui_*.{error,warn,info,notify}` 的正文进消息中心 / 常驻 toast，是给用户读的
+一句话（review-checklist §2.6）。它**不走** R1–R6（允许中文、允许句号），唯一禁令是
+不许把 `| k=v` 或异常文本（`e.what()`，其内容本身是日志形态）塞进正文。
+
+锁四件事（夹具在 `NOTIFY_UI_SAMPLES`）：
+1. 直写 `| k=v`、多行续行、以及**经变量传入**（票面 grep 看不见的形态）都报；
+2. `->` 形态与 `.` 形态同等对待；
+3. 正文里正常的竖线（`"A | B 均未就绪"`）、中文、句号不报 —— R7 不是日志规范；
+4. 静态不可判定（成员变量）不报；NOLINT 行尾豁免仍生效。
+
+## 夹具与驱动
+
 夹具是临时目录里的 mini `.cpp`，进程级跑真实脚本（与 test_ci_scope / test_push_ticket
 同一驱动方式），断言退出码 / 行号 / 规则名；不碰真实工作区、不联网。
 
-反向验证：把 `OTHER_CALL_RES` 里的 `push_notification` 删掉，规则组与跨行组立刻红（合规
-正样本组本就不报）；把字面量提取改成「调用起始行之后任意行的首个字面量」，则
-`test_closed_call_does_not_borrow_next_line_literal` 与
+反向验证（R1–R6）：把 `OTHER_CALL_RES` 里的 `push_notification` 删掉，规则组与跨行组
+立刻红（合规正样本组本就不报）；把字面量提取改成「调用起始行之后任意行的首个字面量」，
+则 `test_closed_call_does_not_borrow_next_line_literal` 与
 `test_closed_continuation_does_not_borrow_following_literal` 红。
+
+反向验证（R7）：把 `NOTIFY_UI_CALL_RE` 的 `(?:\.|->)` 改成只认 `.`，
+`test_arrow_kv_reported` 红；把 `_first_argument` 换成直接传整个 span，
+`test_two_argument_form_is_reported` 红；删掉 `NOTIFY_UI_EXC_TEXT_RE`，
+`test_exception_text_is_reported` 红。
 
 跑法（被 preflight 的 unittest discovery 自动执行）：
     python3 -m unittest discover -s scripts/tests -k check_log_format
@@ -208,6 +231,45 @@ void f() {
     notify_ui_.error(err);  // NOLINT(log-format)
 }
 """,
+    # 反例：双实参形态（正文 + popup）。span 是 `err_msg, false`，不切分第一个实参
+    # 就永远 fullmatch 不上裸标识符 —— 复审实测这个形态曾整类漏检。
+    "two_argument_kv": """\
+void f() {
+    std::string err_msg = "process already running | name=" + entry.name;
+    notify_ui_.error(err_msg, false);
+}
+""",
+    # 反例：正文拼 e.what()。异常消息本身是 `prose | k=v`，调用点看不见 k=v，
+    # 只能按「拼了异常文本」判 —— 这正是本票要修的形态之一。
+    "exception_text": """\
+void f() {
+    try { work(); } catch (const std::exception& e) {
+        notify_ui_.error(std::format("事件通道配置更新失败: {}", e.what()));
+    }
+}
+""",
+    # 反例：ec.message() 同理（系统错误文本）。
+    "ec_message": """\
+void f() {
+    notify_ui_.error(std::format("流目录创建失败: {}", ec.message()));
+}
+""",
+    # 合规：异常已经变成日志行，正文另写 prose（本票修完后的正确形态）。
+    "exception_log_only": """\
+void f() {
+    try { work(); } catch (const std::exception& e) {
+        SPDLOG_ERROR("set log config failed | error=\\"{}\\"", e.what());
+        notify_ui_.error("日志配置更新失败，已保留原有配置");
+    }
+}
+""",
+    # 合规：行注释里的历史形态不是调用站点（复审 finding：曾在注释行误报）。
+    "commented_out_call": """\
+void f() {
+    // 历史形态: notify_ui_.error(std::string("failed | name=") + name);
+    notify_ui_.error("正常文案");
+}
+""",
 }
 
 
@@ -324,6 +386,8 @@ class NotifyUiBodyProseTest(unittest.TestCase):
             "arrow_prose",
             "unresolvable_identifier",
             "nolint",
+            "exception_log_only",
+            "commented_out_call",
         ):
             with self.subTest(name=name):
                 result = run_checker(NOTIFY_UI_SAMPLES[name])
@@ -352,6 +416,27 @@ class NotifyUiBodyProseTest(unittest.TestCase):
 
     def test_arrow_kv_reported(self) -> None:
         result = run_checker(NOTIFY_UI_SAMPLES["arrow_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:2:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_two_argument_form_is_reported(self) -> None:
+        # `notify_ui_.error(err_msg, false)`：正文是第一实参。不切分会让裸标识符判定
+        # 永远失配（复审实测的整类漏检）。
+        result = run_checker(NOTIFY_UI_SAMPLES["two_argument_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:3:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_exception_text_is_reported(self) -> None:
+        # e.what() 的内容在调用点看不出来，只能按「拼了异常文本」判。
+        result = run_checker(NOTIFY_UI_SAMPLES["exception_text"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:3:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_ec_message_is_reported(self) -> None:
+        result = run_checker(NOTIFY_UI_SAMPLES["ec_message"])
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("mini.cpp:2:", result.stdout)
         self.assertIn("log-format/notify-ui-body", result.stdout)

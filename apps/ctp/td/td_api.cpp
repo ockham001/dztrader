@@ -365,7 +365,9 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
                 apply_config_change(decode_ext_inst_json<TdConfigOpReq>(view));
             } catch (const std::exception& e) {
                 SPDLOG_WARN("td config op decode rejected | error=\"{}\"", e.what());
-                notify_ui_.error(std::format("交易配置解码失败: {}", e.what()));
+                // 正文纯 prose（review-checklist §2.6）：e.what() 是 `prose | k=v` 日志形态，
+                // 拼进正文等于把日志行端给用户；详情留在上面那行日志里。
+                notify_ui_.error("交易配置变更请求无效，已忽略");
             }
             return;
         }
@@ -382,7 +384,8 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
                 log_config_.set_log_config(decode_ext_inst_json<nlohmann::json>(view));
             } catch (const std::exception& e) {
                 SPDLOG_ERROR("set log config failed | error=\"{}\"", e.what());
-                notify_ui_.error(std::format("日志配置更新失败: {}", e.what()));
+                // 同上：e.what() 带 `| k=v`，不能进用户正文。
+                notify_ui_.error("日志配置更新失败，已保留原有配置");
             }
             log_config_.rtn_log_config(event_writer_);
             return;
@@ -395,7 +398,8 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
                 auto_login_config_.set_auto_login(decode_ext_inst_json<nlohmann::json>(view));
             } catch (const std::exception& e) {
                 SPDLOG_ERROR("set auto login failed | error=\"{}\"", e.what());
-                notify_ui_.error(std::format("自动登录配置更新失败: {}", e.what()));
+                // 同上：e.what() 带 `| k=v`，不能进用户正文。
+                notify_ui_.error("自动登录配置更新失败，已保留原有配置");
             }
             auto_login_config_.rtn_auto_login();
             return;
@@ -663,7 +667,9 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         SPDLOG_ERROR("td connect flow dir create failed | account={} path={} error=\"{}\"",
                      account_id, session_flow_dir.string(), ec.message());
         if (user_initiated) {
-            notify_ui_.error(std::format("流目录创建失败: {}", ec.message()));
+            // 正文纯 prose（review-checklist §2.6）：ec.message() 是系统错误文本，
+            // 在正文里像日志字段；具体路径与错误留在上面那行日志。
+            notify_ui_.error("账户登录所需的流目录创建失败，无法连接柜台");
         }
         return;
     }
@@ -701,7 +707,8 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td connect failed | account={} error=\"{}\"", account_id, e.what());
         if (user_initiated) {
-            notify_ui_.error(std::format("账户连接失败: {}", e.what()));
+            // 同上：e.what() 不进程正文；失败原因由账户卡片的上次失败态承载。
+            notify_ui_.error("账户连接失败，请查看日志或账户卡片的上次失败原因");
         }
     }
 }

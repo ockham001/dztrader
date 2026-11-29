@@ -105,8 +105,18 @@ TEST(ClockThresholdEvaluatorTest, OffsetAtErrorThresholdLogsErrorAndPopsUp) {
     EXPECT_EQ(record.notify_message.find(" | "), std::string::npos)
         << "clock popup body must be prose: " << record.notify_message;
     // 数值仍在正文里（事后能从通知本身判断严重程度），只是不再是 k=v 形态。
-    EXPECT_NE(record.notify_message.find("-1000.0"), std::string::npos);
-    EXPECT_NE(record.notify_message.find("1000"), std::string::npos);
+    // 本用例是「恰好等于 error 阈值」，偏差与阈值天然同值（-1000.0 / 1000），单查
+    // `find("1000")` 时即便阈值从正文里丢掉也仍然通过（复审 finding：`"1000"` 是
+    // `"-1000.0"` 的子串，恒真）。改为按**出现次数**断言：偏差一处 + 阈值一处 = 2。
+    EXPECT_NE(record.notify_message.find("-1000.0"), std::string::npos)
+        << "body must carry the measured offset: " << record.notify_message;
+    std::size_t threshold_hits = 0;
+    for (std::size_t pos = record.notify_message.find("1000"); pos != std::string::npos;
+         pos = record.notify_message.find("1000", pos + 1)) {
+        ++threshold_hits;
+    }
+    EXPECT_EQ(threshold_hits, 2U) << "body must carry both the offset and the error threshold: "
+                                  << record.notify_message;
     EXPECT_NE(record.message.find("state=entered"), std::string::npos);
 }
 

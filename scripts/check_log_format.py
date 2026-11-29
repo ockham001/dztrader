@@ -102,6 +102,14 @@ NOTIFY_UI_CALL_RE = re.compile(
 # 避免把 `a | b` 这种正常中文/英文竖线误判。`=` 后面必须是值或 `{}` 占位符。
 NOTIFY_UI_PIPE_RE = re.compile(r'\|\s*[a-z][a-z0-9_]*\s*=\s*(?:\{\}|[^\s|])')
 
+# 另一类正文污染：把 `e.what()` / `ec.message()` 直接拼进正文。它**在调用点看不见**
+# k=v——异常消息自身才是 `prose | k=v`（如 "open failed | path=…"、"invalid process
+# config patch | target=… error=…"），静态无从得知。可证明的形态只有「拼了异常文本」，
+# 于是规则收紧为：正文里**不得出现** `what()` / `message()` 的插值（#543 复审实测：
+# `notify_ui_.error(std::format("事件通道配置更新失败: {}", e.what()))` 会被漏检，
+# 而它正是本票要修的形态）。
+NOTIFY_UI_EXC_TEXT_RE = re.compile(r'\b(?:e|ex|err|error|ec)\.(?:what|message)\s*\(\s*\)')
+
 # 标识符实参的回溯解析上限（行）：超过这个距离视为「静态不可判定」，不报（避免误报）。
 # 本仓最长的一段是赋值到调用之间夹着若干注释行，实测 < 20 行，200 留足余量。
 MAX_NOTIFY_VAR_LOOKBACK_LINES = 200
@@ -196,15 +204,21 @@ class Violation:
     suggestion: str = ""
 
 
-def _argument_span(lines: list[str], idx: int, start: int) -> str | None:
+def _argument_span(lines: list[str], idx: int, start: int,
+                   max_lines: int = MAX_CALL_LOOKAHEAD_LINES) -> str | None:
     """收集第 idx 行 start 列起、跨行到配对 ')' 之前的调用实参表文本。
 
-    返回 None 表示实参表在 MAX_CALL_LOOKAHEAD_LINES 行内没闭合（更长的跨行调用属已知
-    漏检边界）。只在**实参表区间**内取字面量，所以续行上「调用闭合之后」的别的调用 /
-    语句的字面量不会被误当成本调用的文案（#506 审查 finding 1）。
+    返回 None 表示实参表在 max_lines 行内没闭合（更长的跨行调用属已知漏检边界）。
+    只在**实参表区间**内取字面量，所以续行上「调用闭合之后」的别的调用 / 语句的字面量
+    不会被误当成本调用的文案（#506 审查 finding 1）。
     字符串字面量内部的括号不参与计数；调用自己的 '(' 已被调用正则匹配吃掉，从 1 起算。
+
+    `max_lines` 由调用方给：日志站点的字面量总在调用起始行或紧邻下一行（#493/#506 实测
+    只跨一行，2 行留重排余量）；通知正文可以是 `std::string("...") + a + b` 这类长表达式
+    （`shm_manager.cpp` 的多行形态），要更宽的窗。两处共用同一份实现——body 逐行相同、
+    只有这个常数不同，分别维护必然分叉（review-checklist §2.4）。
     """
-    text = "\n".join(lines[idx:idx + MAX_CALL_LOOKAHEAD_LINES + 1])
+    text = "\n".join(lines[idx:idx + max_lines + 1])
     depth = 1
     i = start
     while i < len(text):
@@ -347,37 +361,41 @@ def check_string(content: str) -> list[tuple[str, str, str]]:
     return violations
 
 
-def _notify_ui_argument_span(lines: list[str], idx: int, start: int) -> str | None:
-    """收集 notify_ui_* 调用实参表（跨行；上限 MAX_NOTIFY_VAR_STATEMENT_LINES 行）。
+def _first_argument(span: str) -> str:
+    """取实参表的第一个顶层实参（逗号分隔，跳过括号/字符串内部的逗号）。
 
-    与 `_argument_span` 分开是因为上限不同：日志站点的字面量总在调用起始行或紧邻下一行，
-    而通知正文可以是 `std::string("...") + a + b` 这类长表达式（`shm_manager.cpp` 的多行
-    形态），3 行的窗不够。字符串字面量内部的括号同样不参与计数。
+    `notify_ui_.error(err_msg, false)` 的 span 是 `err_msg, false`——只有第一段是正文，
+    第二段是 popup。不切分会让「实参是裸标识符」的判定 `fullmatch` 永远失配，从而漏掉
+    双实参形态（#543 复审实测：`notify_ui_.error(err_msg, false)` 曾整类漏检）。
     """
-    text = "\n".join(lines[idx:idx + MAX_NOTIFY_VAR_STATEMENT_LINES + 1])
-    depth = 1
-    i = start
-    while i < len(text):
-        ch = text[i]
+    depth = 0
+    i = 0
+    while i < len(span):
+        ch = span[i]
         if ch == '"':
             i += 1
-            while i < len(text) and text[i] != '"':
-                i += 2 if text[i] == '\\' else 1
-        elif ch == '(':
+            while i < len(span) and span[i] != '"':
+                i += 2 if span[i] == '\\' else 1
+        elif ch in "({[":
             depth += 1
-        elif ch == ')':
+        elif ch in ")}]":
             depth -= 1
-            if depth == 0:
-                return text[start:i]
+        elif ch == ',' and depth == 0:
+            return span[:i]
         i += 1
-    return None
+    return span
 
 
 def _resolve_identifier_argument(lines: list[str], idx: int, arg: str) -> str | None:
     """实参是裸标识符时，回溯它在本函数内的最近一次赋值，返回赋值语句文本。
 
-    返回 None 表示静态不可判定（成员变量 / 参数 / 超出回溯窗 / 已越过函数边界）——
-    这种情况**不报**：R7 只对能证明是日志形态的正文报错，宁可漏报不误报。
+    返回 None 表示无法静态定位（成员变量 / 参数 / 超出回溯窗 / 已越过函数边界）。
+
+    **这是近似，不是证明**：只看「行首 `}`」判函数边界，且回溯到最近一次赋值为止，因此
+    「同名变量在外层声明、内层花括号里又遮蔽一次」的情形会取到内层那次（复审实测的
+    误报形态）。取舍是**宁可误报不漏报**——正文里出现日志形态的代价是用户读到一行日志，
+    而误报的代价只是让人把那次赋值的名字改掉或换一句 prose。误报可用行尾
+    `// NOLINT(log-format)` 豁免。
 
     函数边界用「行首 `}`」近似：本仓风格是 namespace 内函数以列 0 的 `}` 收尾，
     变量不可跨该行引用（成员变量与全局量本来就不会在函数内赋值，回溯不到）。
@@ -404,8 +422,9 @@ def _resolve_identifier_argument(lines: list[str], idx: int, arg: str) -> str | 
 
 
 def check_notify_body(content: str) -> bool:
-    """R7 判定：通知正文是否内嵌了 `| k=v` 日志字段。"""
-    return NOTIFY_UI_PIPE_RE.search(content) is not None
+    """R7 判定：通知正文是否内嵌了 `| k=v` 日志字段，或拼了异常文本。"""
+    return (NOTIFY_UI_PIPE_RE.search(content) is not None or
+            NOTIFY_UI_EXC_TEXT_RE.search(content) is not None)
 
 
 def check_notify_ui_line(lines: list[str], idx: int) -> tuple[int, str] | None:
@@ -417,12 +436,14 @@ def check_notify_ui_line(lines: list[str], idx: int) -> tuple[int, str] | None:
     m = NOTIFY_UI_CALL_RE.search(lines[idx])
     if not m:
         return None
-    span = _notify_ui_argument_span(lines, idx, m.end())
+    span = _argument_span(lines, idx, m.end(), MAX_NOTIFY_VAR_STATEMENT_LINES)
     if span is None:
         return None
-    if check_notify_body(span):
-        return idx + 1, " ".join(span.split())
-    resolved = _resolve_identifier_argument(lines, idx, span)
+    # 只看第一个实参（正文）；后面的 popup 是 bool 字面量，不是正文。
+    body_span = _first_argument(span)
+    if check_notify_body(body_span):
+        return idx + 1, " ".join(body_span.split())
+    resolved = _resolve_identifier_argument(lines, idx, body_span)
     if resolved is not None and check_notify_body(resolved):
         return idx + 1, resolved
     return None
@@ -452,6 +473,13 @@ def check_file(path: Path) -> list[Violation]:
         if "NOLINT(log-format)" in stripped:
             continue
         if in_nolint_block:
+            continue
+
+        # 注释行不做任何检查：行注释里的示例代码不是调用站点（复审实测：把历史形态
+        # 写成 `// notify_ui_.error(std::string("failed | name=") + name);` 会误报 R7）。
+        # 只判 `//`——块注释内的行通常不以 `//` 开头，但那种情形下整行是散文，
+        # 也命中不了 R7 的调用正则之外的东西，风险与收益相称。
+        if stripped.startswith("//"):
             continue
 
         result = extract_log_string(lines, idx - 1)

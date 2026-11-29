@@ -261,7 +261,9 @@ SubscribeActionResult SubscriptionManager::handle_subscribe_req(const shm::Frame
         req = shm::decode_ext_inst_json<SubscribeReq>(view);
     } catch (const nlohmann::json::exception& e) {
         SPDLOG_ERROR("subscribe decode failed | error=\"{}\"", e.what());
-        notify_ui_.warn(std::format("订阅请求格式错误: {}", e.what()));
+        // 正文纯 prose（review-checklist §2.6）：e.what() 是 JSON 解析器的原始错误文本，
+        // 进消息中心会变成一行诊断而不是一句人话；详情留在上面那行日志里。
+        notify_ui_.warn("订阅请求格式错误，本次订阅未生效");
         return {};
     }
     SubscribeActionResult result;

@@ -23,6 +23,33 @@ namespace dztrader::ctp {
 
 using namespace dztrader::shm;
 
+namespace {
+
+/// 配置操作的用户可读名。用于把「哪类操作失败」写进通知正文——
+/// 平台库抛的是 `prose | k=v` 日志形态，不能原样进正文（review-checklist §2.6），
+/// 但契约 md-config 要求失败原因经 NOTIFY_UI 传达，所以正文至少要说明
+/// **在做什么时失败了**，用户才知道去改哪里。
+const char* md_config_op_label(dztrader::platform::CtpMdConfigOp op) {
+    using dztrader::platform::CtpMdConfigOp;
+    switch (op) {
+        case CtpMdConfigOp::AddBroker:
+            return "添加经纪商";
+        case CtpMdConfigOp::RemoveBroker:
+            return "移除经纪商";
+        case CtpMdConfigOp::UpdateBroker:
+            return "修改经纪商";
+        case CtpMdConfigOp::SetFrontends:
+            return "修改前置地址";
+        case CtpMdConfigOp::SetCurrentBroker:
+            return "切换当前经纪商";
+        case CtpMdConfigOp::SetSubscribeParams:
+            return "修改订阅参数";
+    }
+    return "行情源配置变更";
+}
+
+}  // namespace
+
 MdApi::MdApi(const std::string& name,
              const std::filesystem::path& ch_md_shm_dir,
              const std::shared_ptr<shm::ChannelMeta>& ch_event_meta,
@@ -231,7 +258,9 @@ void MdApi::handle_set_log_config(const shm::FrameView& view) {
         log_config_.set_log_config(decode_ext_inst_json<nlohmann::json>(view));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("set log config failed | error=\"{}\"", e.what());
-        notify_ui_.error(std::format("日志配置更新失败: {}", e.what()));
+        // 正文纯 prose（review-checklist §2.6）：e.what() 是 `prose | k=v` 日志形态，
+        // 拼进正文等于把日志行端给用户；详情留在上面那行日志里。
+        notify_ui_.error("日志配置更新失败，已保留原有配置");
     }
     log_config_.rtn_log_config(event_writer_);
 }
@@ -244,7 +273,8 @@ void MdApi::handle_set_md_shm_config(const shm::FrameView& view) {
         md_shm_config_.set_shm_config(decode_ext_inst_json<nlohmann::json>(view));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("set md shm config failed | error=\"{}\"", e.what());
-        notify_ui_.error(std::format("行情通道配置更新失败: {}", e.what()));
+        // 同上：e.what() 带 `| k=v`，不能进用户正文。
+        notify_ui_.error("行情通道配置更新失败，已保留原有配置");
     }
     md_shm_config_.rtn_shm_config();
     schedule_md_shm_maintenance();
@@ -261,21 +291,35 @@ void MdApi::handle_set_auto_login(const shm::FrameView& view) {
                     auto_login_config_.config()["schedules"].size());
     } catch (const std::exception& e) {
         SPDLOG_ERROR("set auto login failed | error=\"{}\"", e.what());
-        notify_ui_.error(std::format("自动登录配置更新失败: {}", e.what()));
+        // 同上：e.what() 带 `| k=v`，不能进用户正文。
+        notify_ui_.error("自动登录配置更新失败，已保留原有配置");
     }
     auto_login_config_.rtn_auto_login();
 }
 
 void MdApi::handle_set_md_config(const shm::FrameView& view) {
+    // 两段 try: decode 与 apply 分开，是因为失败正文要说明「在做什么时失败了」——
+    // decode 失败时拿不到 op，只能说请求无效；apply 失败时能点名操作。
+    dztrader::platform::CtpMdConfigOpReq req;
+    try {
+        req = decode_ext_inst_json<dztrader::platform::CtpMdConfigOpReq>(view);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("md config op decode failed | error=\"{}\"", e.what());
+        // 正文纯 prose（review-checklist §2.6）：e.what() 是日志形态，详情留在日志里。
+        notify_ui_.error("行情源配置变更请求无效，已保留原有配置");
+        report_config();
+        return;
+    }
     // catch 范围 std::exception: set_md_config 可能抛 std::runtime_error,
     // 统一回 RTN (旧值, 无 error 字段) + notify_ui 错误级别弹窗
     try {
-        auto req = decode_ext_inst_json<dztrader::platform::CtpMdConfigOpReq>(view);
         apply_config_change(req);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("config op failed | error=\"{}\"", e.what());
-        // 契约 md-config: 失败原因由 NOTIFY_UI (错误级别弹窗) 传达, RTN 回旧值 (无 error 字段)
-        notify_ui_.error("配置处理失败: " + std::string(e.what()));
+        // 契约 md-config: 失败原因由 NOTIFY_UI (错误级别弹窗) 传达, RTN 回旧值 (无 error 字段)。
+        // 正文纯 prose（review-checklist §2.6）：e.what() 是日志形态，原样拼进去等于把日志行
+        // 端给用户。正文说明**在做什么时失败了**，具体哪个字段非法留在上面那行日志里。
+        notify_ui_.error(std::format("{}失败，已保留原有配置", md_config_op_label(req.op)));
         report_config();
     }
 }

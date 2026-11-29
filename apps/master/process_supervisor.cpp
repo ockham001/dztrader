@@ -29,6 +29,20 @@ std::string make_subscriber_name(const ProcessEntry& entry) {
     return entry.name;
 }
 
+/// 用户可见通知正文（review-checklist §2.6：纯 prose，不得内嵌 `| k=v` 日志字段）。
+/// 「进程 X 的可执行文件找不到」有两条触发路径（start_process 的扫描未命中、launch_child
+/// 的 exe 为空时扫描未命中），文案必须只有一处定义——两处各写一遍，改一句漏一句就会
+/// 出现同一件事两种说法。
+std::string notify_text_exe_not_found(std::string_view name) {
+    return std::format("找不到进程 {} 的可执行文件，无法启动", name);
+}
+
+/// 同 `notify_text_exe_not_found`：配置段删除失败在两条路径上（remove 兜底 / on_child_exit）
+/// 触发，文案单源。
+std::string notify_text_config_remove_failed(std::string_view name) {
+    return std::format("进程 {} 的配置未能从配置文件中删除，请检查配置文件", name);
+}
+
 }  // namespace
 
 std::vector<std::vector<std::string>> build_shutdown_batches(
@@ -512,7 +526,7 @@ bool ProcessSupervisor::start_process(std::string_view name) {
         SPDLOG_ERROR("{}", err);
         send_process_status(std::string(name), ChildState::Crashed, 0, err);
         // 正文纯 prose（review-checklist §2.6）：同一个 err 仍按日志形态进 status/日志。
-        notify_ui_.error(std::format("找不到进程 {} 的可执行文件，无法启动", name));
+        notify_ui_.error(notify_text_exe_not_found(name));
         restart_counts_.erase(std::string(name));
         return false;
     }
@@ -746,7 +760,7 @@ void ProcessSupervisor::notify_removed_for_inactive(const std::string& name, Cat
         // 契约 process: json 操作失败必须打 ERROR 日志并通知 UI
         SPDLOG_ERROR("failed to remove gateway section | name={} error=\"{}\"", name, e.what());
         // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，具体错误留在日志。
-        notify_ui_.error(std::format("进程 {} 的配置未能从配置文件中删除，请检查配置文件", name));
+        notify_ui_.error(notify_text_config_remove_failed(name));
     }
     // Remove 流程: 对 md 源标记 tombstone (契约 4.7: 不删文件、不清空 readers 表,
     // 保留 meta 供 PageCleaner 清理与同源重加复用)。不再 destroy_md_channel。
@@ -808,7 +822,7 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
             SPDLOG_ERROR("{}", err_msg);
             send_process_status(entry.name, ChildState::Crashed, 0, err_msg);
             // 正文纯 prose（review-checklist §2.6）：err_msg 仍按日志形态进 status/日志。
-            notify_ui_.error(std::format("找不到进程 {} 的可执行文件，无法启动", entry.name));
+            notify_ui_.error(notify_text_exe_not_found(entry.name));
             restart_counts_.erase(entry.name);
             return false;
         }
@@ -965,8 +979,7 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
                 SPDLOG_ERROR("failed to remove gateway section | name={} error=\"{}\"", name,
                              e.what());
                 // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，错误留日志。
-                notify_ui_.error(
-                    std::format("进程 {} 的配置未能从配置文件中删除，请检查配置文件", name));
+                notify_ui_.error(notify_text_config_remove_failed(name));
             }
             if (category == Category::GatewayTd) {
                 // 契约 account-status: remove 流程统一走 notify_td_stopped ——
