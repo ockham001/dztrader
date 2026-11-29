@@ -42,10 +42,20 @@
   `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 
+**标准源清单（必须全部带上，缺一份就少一个判据）**——上游 `code-review` 要求 `CONTRIBUTING.md` / `CODING_STANDARDS.md` 一定在 Standards 轴的输入里，本仓对应的是这五份 + 本票触达的契约：
+- `AGENTS.md`（硬门禁 / 架构不变量 / 第四节代码约定）
+- `CONTRIBUTING.md`
+- `docs/development-checklist.md`（A 段前端 token 与 stylelint、B 段后台、C 段门禁）
+- `docs/unit-test-standard.md`（测试有效性判据）
+- `docs/agents/review-checklist.md` §2（本仓高频 finding 分类，按 2.1–2.8 逐类主动搜）
+- 本票触及的 `docs/frame_contracts/<topic>.md`（用 `contract_slice.py` 按节取，不要整份读）
+
+步骤如下。
+
 步骤（照做即可，不要扩展）：
 0. T+8min 先 send_message 一条进度 interim：**已完成哪些检查 / 正在查什么**（进度信号，与是否超时无关）
 1. 跑一次、且只跑一次 `git diff <base>...<HEAD>`
-2. 读 <只读锚点文件>；对每条 finding 只做定向查询（**不通读未改动文件**，每条 finding 的验证命令 ≤2 条）
+2. 读上面**标准源清单**（缺的一并读）+ 本票 touched 的契约节；对每条 finding 只做定向查询（**不通读未改动文件**，每条 finding 的验证命令 ≤2 条）
 3. 直接输出报告
 
 禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由 Lead 跑），不用

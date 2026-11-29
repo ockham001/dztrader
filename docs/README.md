@@ -30,10 +30,14 @@
 |------|------|
 | 仓库根 [AGENTS.md](../AGENTS.md) | 硬门禁（md 生产锁定、`DZTRADER_HOME`、编译期门禁、4 命令工作流、禁 `npm run build`）、架构不变量、方案收敛规则、代码约定、工作方式 |
 | [agents/build-appendix.md](agents/build-appendix.md) | 构建外围细节：工具链、MSVC 激活、clangd、预设、输出布局、单测约定、**性能基准与基线记录**、install、conan、前端机制、部署产物分析、跨平台 `#error` 模板、沙箱缓存/临时目录 |
+| [agents/issue-tracker.md](agents/issue-tracker.md) | issue 载体（GitHub）：`gh` 操作、原生 sub-issue 与阻塞边、关闭纪律、拆票规则、ADR 决策引用规范、wayfinder 操作、台账检查 |
+| [agents/triage-labels.md](agents/triage-labels.md) | 分诊五标签的角色↔实际标签映射，以及「拍板闭环」（`ready-for-agent` 的前置条件与 `## 拍板记录` 模板） |
+| [agents/domain.md](agents/domain.md) | 域文档规则：技能的域文档消费约定 + 本仓 ADR 现行模板与编号规则 |
 | [agents/ticket-closeout.md](agents/ticket-closeout.md) | 每票收尾流程：冻结审查 / 门禁 / push scope / PR 与合并 / CI 等待 / 关 issue / 清理与工作区交还 |
+| [agents/verifier-prompt.md](agents/verifier-prompt.md) | verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序 |
 | [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动），每类附本波实例 |
 | [agents/retro-evidence.md](agents/retro-evidence.md) | 复盘取证：本项目 DSH 会话日志位置、事件格式、按票号映射会话与提取命令 |
-| [agents/dev-loop.md](agents/dev-loop.md) | 标准开发循环：七步全序列（设计定稿 → 立 spec → 拆票 → 实现 → 审查 → 收尾 → 交接）、上下文纪律、`to-tickets` 停点与被跳过的根因、停点失守的机制根因（5 个技能不可自调用）、备选入口、维护节奏 |
+| [agents/dev-loop.md](agents/dev-loop.md) | 标准开发循环：七步全序列（设计定稿 → 立 spec → 拆票 → 实现 → 审查 → 收尾 → 交接）、上下文纪律、`to-tickets` 停点与被跳过的根因、停点失守的机制根因（5 个技能不可自调用）、备选入口、维护节奏（含技能升级后如何同步派生文档） |
 
 与 [development-checklist.md](development-checklist.md) 的分工：checklist 是**门禁清单的权威来源**（前端/后台/提交前三段），AGENTS.md 是硬门禁与工作方式的权威来源。
 

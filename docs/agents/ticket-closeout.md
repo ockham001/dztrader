@@ -29,7 +29,7 @@
 1. `git add <本票路径>`（显式路径，禁止 `git add -A`）→ `git commit`（WIP 提交也可）→ **`git status` 必须干净**，并把 `git rev-parse --short HEAD` 写进 verifier prompt。
 2. `/code-review since <base>`，即审 `git diff <base>...HEAD`。
 3. **冻结纪律**：从 spawn verifier 到最后一个 verifier 返回，**不改任何文件、不 amend、不 push**。审查期间继续改代码会让 findings 对旧 commit 作废，整轮白跑（本波 #93：HEAD 在审查中前移 4 次，审阅者只能对旧 commit 出结论并重跑；#164 的 Standards verifier 自己声明「working tree moved during review」，findings 只能对旧快照负责）。
-4. **verifier 按宿主派（#424 AC6）**：`code-review` 技能写的是「并行 sub-agent」，两种宿主各有正确形态——**opencode** 用 `spawn_teammate`：那里 `subagent` 的 id **不可寻址**（`send_message` 报 `TEAM_MEMBER_NOT_FOUND`、`wait_agent` 报 `no-active-peer`），跑完报告也容易整份丢失（#165 两个 review 轴的结果全丢，只能重派一轮；本波四张票共 15 次此类失败）；**DSH** 用 `subagent`，`wait_agent` 阻塞或等 `subagent-settled` 通知，#411–#416 六票实测报告正常到达（同一票的两个轴并行派也正常）。两种宿主都是**两条到齐再动代码**。
+4. **verifier 按宿主派（#424 AC6）**：`code-review` 技能写的是「并行 sub-agent」，两种宿主各有正确形态——**opencode** 用 `spawn_teammate`：那里 `subagent` 的 id **不可寻址**（`send_message` 报 `TEAM_MEMBER_NOT_FOUND`、`wait_agent` 报 `no-active-peer`），跑完报告也容易整份丢失（#165 两个 review 轴的结果全丢，只能重派一轮；本波四张票共 15 次此类失败）；**DSH** 用 `subagent`，`wait_agent` 阻塞或等 `subagent-settled` 通知，#411–#416 六票实测报告正常到达（同一票的两个轴并行派也正常）。两种宿主都是**两条到齐再动代码**。**DSH 上不要用 `subagent_fork` 派 verifier**：fork 会把主会话上下文整份种进子会话，恰好毁掉 verifier 存在的理由（干净上下文、只对 diff 负责）；v1.3.2 起上游 8 个派子代理的技能都写明了「fresh context window, not a fork」。
 5. **verifier prompt 用模板，不要临场写**：**成本封套与 prompt 骨架见 [verifier-prompt.md](verifier-prompt.md)**（Standards / Spec / 只读验证三个可复制块 + 为什么必须写步骤序）。带齐固定点与 `HEAD`、`git diff <base>...HEAD` 命令、上一轮 findings（贴全，避免重复审查与相反结论）、只读约束。**先复制模板再填占位符**——只写「预算 ≤N 分钟」是已知失效形态（#216 首轮两个 verifier 19.4 / 14.4 min 零产出；换步骤序后 4.8 / 0.7 min 交付）。
 6. **一个会话总共只能派 8 个 teammate**（`spawn_teammate` 第 9 个报 `Team member limit 8 reached`，本宿主硬上限）。**这是会话生命周期内的累计上限，不是并发上限**：成员跑完变成 `inactive` 后**仍占着名额**，`interrupt_agent` 也不释放，且没有工具能把成员移出花名册——#233 派满 8 个后第 9 个被拒；#237 同样（8 个历史成员全 inactive，第 9 个仍被拒）。**所以名额是稀缺资源，派之前先规划**：一次审查只派必要的那几个（Standards + Spec，验证轮能复用上下文就不新开轴）；机械工单（如 #233 的 97 条 lint）别按文件数拆——按文件群拆到 3–5 个就给验证轮留够余量。名额耗尽后只能 Lead 自己代轴（见 §1 第 10 条的 failed 恢复协议第 ③ 步）。
 
@@ -221,7 +221,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 0. **先跑台账体检**：`./scripts/gate.sh ledger`（默认 `--strict`，error 级即退出 1），按报告清掉悬空承诺（docs 里指向已关闭票的「后续票」）与过期的 `needs-triage`，再开始收口。
 1. **清点差异**：逐条核对 spec 的用户故事 / 实现决策，分成三类——已交付（给出票号）、已被后续决策推翻或收窄（引用 ADR / spec / PR，并在母票留评论）、不跟踪（写明理由，遵守 §0「不跟踪的写明不跟踪理由」）。
 2. **写收口评论**：沿用 §6 模板（交付 / 已知限制 / 提交 / CI / PR / 验证 / 审查），另加「spec 逐条符合性」与差异清单；参考 #120 的关闭评论。
-3. **关闭母票**：`gh issue close <spec> --comment "<收口评论>"`。母票不作为长期真相源留在 backlog——真相源是契约 / ADR / 文档；遗留的 `ready-for-agent` 等标签会让后续 agent 把已完成的 spec 当成待实现任务。
+3. **关闭母票**：**两步走**——先 `gh issue comment <spec> --body-file <收口评论文件>`，再 `gh issue close <spec>`（与 §6 同一理由：`gh issue close --comment` 在 issue 已被 auto-close 时静默丢评论）。母票不作为长期真相源留在 backlog——真相源是契约 / ADR / 文档；遗留的 `ready-for-agent` 等标签会让后续 agent 把已完成的 spec 当成待实现任务。
 4. **先有票再关**：仍想做的事必须先有票（或明确的 out-of-scope 记录），否则不允许关闭母票。
 
 #### 决策逐条符合性表 + 差异清单（#424 AC4）
