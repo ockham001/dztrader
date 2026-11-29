@@ -138,6 +138,78 @@ void f() {
 """,
 }
 
+# R7（#543）：UI 通知正文不得内嵌 `| k=v` 日志字段。与上面的 SAMPLES 分开维护——
+# 那组验的是「日志文本规范」的提取形态，这组验的是「通知正文」这一条独立规则。
+NOTIFY_UI_SAMPLES = {
+    # 合规：纯 prose（中文），带句号、带进程名都不算问题 —— R7 不管这两件事
+    "prose_cn": """\
+void f() {
+    notify_ui_.warn("行情源 dzmd_ctp 停止超时，已强制结束");
+}
+""",
+    # 反例：直写 k=v（票面表格形态）
+    "inline_kv": """\
+void f() {
+    notify_ui_.warn(std::string("shutdown batch timeout, force killing | name=") + name);
+}
+""",
+    # 反例：多行调用，续行才出现 k=v（票面 grep 看不见的形态）
+    "multiline_kv": """\
+void f() {
+    notify_ui_.warn(
+        std::string("md channel dir remove failed, residual on disk | source=") +
+        std::string(source_name));
+}
+""",
+    # 反例：正文经变量传入（票面 grep 看不见的形态）
+    "variable_kv": """\
+void f() {
+    std::string err = std::format("process exe not found | name={}", name);
+    SPDLOG_ERROR("{}", err);
+    notify_ui_.error(err);
+}
+""",
+    # 合规：同一变量只喂日志，不动 notify（否则「变量含 k=v」的粗口径会误报）
+    "variable_log_only": """\
+void f() {
+    std::string err = std::format("process exe not found | name={}", name);
+    SPDLOG_ERROR("{}", err);
+    notify_ui_.error("进程不存在，无法启动");
+}
+""",
+    # 合规：正常中文句子里有竖线，但不是 k=v 字段（防「凡是竖线就报」的退化）
+    "pipe_without_kv": """\
+void f() {
+    notify_ui_.warn("行情源 A | 行情源 B 均未就绪");
+}
+""",
+    # 反例：-> 形态（unique_ptr 持有）同样受检
+    "arrow_kv": """\
+void f() {
+    notify_ui_->error(std::format("sysmon history unavailable | error=\\"{}\\"", e.what()));
+}
+""",
+    # 合规：arrow 形态的纯 prose
+    "arrow_prose": """\
+void f() {
+    notify_ui_->error("监控历史库不可用，已降级为仅实时模式");
+}
+""",
+    # 合规：静态不可判定（实参是成员变量）不报 —— 宁可漏报不误报
+    "unresolvable_identifier": """\
+void f() {
+    notify_ui_->error(record.notify_message);
+}
+""",
+    # 合规：NOLINT 单行豁免仍生效（变量**确实**含 k=v，靠行尾豁免放行）
+    "nolint": """\
+void f() {
+    std::string err = std::format("process exe not found | name={}", name);
+    notify_ui_.error(err);  // NOLINT(log-format)
+}
+""",
+}
+
 
 def run_checker(source: str) -> subprocess.CompletedProcess[str]:
     """把 source 写成临时目录里的 mini.cpp，进程级跑真实检查器。"""
@@ -235,6 +307,62 @@ class PushNotificationProseTest(unittest.TestCase):
         self.assertIn("log-format/non-english", result.stdout)
         self.assertIn("mini.cpp:4:", result.stdout)  # throw 跨行
         self.assertIn("log-format/prose-case", result.stdout)
+
+
+class NotifyUiBodyProseTest(unittest.TestCase):
+    """R7（#543）：`notify_ui_*` 正文不得内嵌 `| k=v`，其余措辞不受日志规范约束。"""
+
+    def setUp(self) -> None:
+        if not CHECKER.is_file():
+            self.fail(f"check_log_format.py not found: {CHECKER}")
+
+    def test_prose_bodies_pass(self) -> None:
+        for name in (
+            "prose_cn",
+            "variable_log_only",
+            "pipe_without_kv",
+            "arrow_prose",
+            "unresolvable_identifier",
+            "nolint",
+        ):
+            with self.subTest(name=name):
+                result = run_checker(NOTIFY_UI_SAMPLES[name])
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_inline_kv_reported_on_call_line(self) -> None:
+        result = run_checker(NOTIFY_UI_SAMPLES["inline_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:2:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_multiline_kv_reported_on_call_line(self) -> None:
+        # 正文在续行，但报在**调用起始行**（修法是换那句 prose，不是改别处）
+        result = run_checker(NOTIFY_UI_SAMPLES["multiline_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:2:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_variable_kv_is_resolved_and_reported(self) -> None:
+        # 票面 grep（`notify_ui_.*|`）抓不到的形态：正文是变量，赋值处才含 k=v。
+        # 夹具里 notify 在第 4 行（赋值第 2 行），报告点仍是 **notify 调用行**。
+        result = run_checker(NOTIFY_UI_SAMPLES["variable_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:4:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_arrow_kv_reported(self) -> None:
+        result = run_checker(NOTIFY_UI_SAMPLES["arrow_kv"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:2:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_ui_copy_is_not_subject_to_log_rules(self) -> None:
+        # R7 只禁 k=v；中文、句号、大写开头在 UI 正文里都合法（R3/R5 不作用于 notify_ui_*）
+        result = run_checker(NOTIFY_UI_SAMPLES["prose_cn"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("log-format/non-english", result.stdout)
+        self.assertNotIn("log-format/prose-case", result.stdout)
+        self.assertNotIn("log-format/prose-period", result.stdout)
 
 
 if __name__ == "__main__":

@@ -243,9 +243,11 @@ ClockThresholdLogRecord ClockThresholdEvaluator::make_offset_record(
             verb, record.key.kind, state_text, fields, active_sec);
     }
     if (notify_popup) {
-        // 弹窗正文与日志同源生成：两处各拼一套文本口径必然漂移。
+        // 弹窗正文是给用户读的一句话（review-checklist §2.6）：`| offset_ms=…` 是日志
+        // 形态，进消息中心会变成一行日志。数值仍写进正文（事后能从通知判断严重程度），
+        // 但以句子成分表达；与 `message` 用同一对格式化助手，两处口径不各自漂移。
         record.notify_message =
-            std::format("clock offset exceeds error threshold | offset_ms={} error_ms={}",
+            std::format("本机时钟偏差 {} 毫秒，已超过 {} 毫秒的告警阈值，请检查时间同步",
                         format_signed_ms(offset_ms), format_limit_ms(config.offset_error_ms));
     }
     return record;

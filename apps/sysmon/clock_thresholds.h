@@ -122,8 +122,9 @@ struct ClockThresholdLogRecord {
     int64_t active_sec = 0;      ///< 活动期已持续秒数（进入时为 0）
     int64_t since_unix_sec = 0;  ///< 本次活动期起点（墙钟 Unix 秒；进入记录里带上它）
     std::string message;         ///< 组装好的英文单行日志文本（`prose | k=v`）
-    /// `notify_popup = true` 时要发给 UI 的通知正文（英文、小写开头、无句号、`prose | k=v`）。
-    /// 与 `message` 在同一处生成：两处各拼一套文本口径必然漂移（review-checklist §2.4）。
+    /// `notify_popup = true` 时要发给 UI 的通知正文（中文、纯 prose）。
+    /// **不得内嵌 `| k=v` 日志字段**（review-checklist §2.6 / #543）：它进消息中心与常驻
+    /// toast，用户读到的必须是一句人话；偏差值与阈值写在正文里，但以句子成分表达。
     std::string notify_message;
 };
 

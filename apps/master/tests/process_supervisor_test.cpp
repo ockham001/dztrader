@@ -131,7 +131,10 @@ protected:
     }
 
     /// 排空事件通道, 只保留进程控制相关帧 (其余帧如订阅者更新直接丢弃)。
-    static std::vector<ProcessFrame> drain_process_frames(shm::Reader& reader) {
+    /// `notify_bodies` 非空时顺带收集同一批里的 NOTIFY_UI 正文（#543）：两者共用
+    /// 一个 reader，分两次排空会让先调用的那次把通知帧吃掉。
+    static std::vector<ProcessFrame> drain_process_frames(
+        shm::Reader& reader, std::vector<std::string>* notify_bodies = nullptr) {
         std::vector<ProcessFrame> frames;
         for (int i = 0; i < 256; ++i) {
             const auto* raw = reader.next_frame();
@@ -139,6 +142,15 @@ protected:
                 break;
             }
             shm::FrameView view(raw);
+            if (view.type() == DZ_FRAME_NOTIFY_UI) {
+                if (notify_bodies != nullptr && view.ext_payload_size() > 0) {
+                    const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+                    notify_bodies->push_back(
+                        nlohmann::json::parse(payload, payload + view.ext_payload_size())
+                            .value("message", std::string{}));
+                }
+                continue;
+            }
             if (view.type() == DZ_FRAME_SHUTDOWN) {
                 ProcessFrame frame;
                 frame.type = view.type();
@@ -173,6 +185,16 @@ protected:
         return std::any_of(frames.begin(), frames.end(), [&](const ProcessFrame& frame) {
             return frame.type == DZ_FRAME_SHUTDOWN && frame.target == name;
         });
+    }
+
+    /// #543 / review-checklist §2.6：通知正文是纯 prose，不得内嵌 `| k=v` 日志字段。
+    /// 进程名仍要出现在正文里（用户得知道是哪个进程），但它必须是句子的一部分。
+    static void expect_prose_notify(const std::vector<std::string>& bodies) {
+        ASSERT_FALSE(bodies.empty()) << "expected at least one NOTIFY_UI frame";
+        for (const auto& body : bodies) {
+            EXPECT_EQ(body.find(" | "), std::string::npos)
+                << "notification body must be prose, not a log line: " << body;
+        }
     }
 
     /// 条件等待: 驱动 io_context 直到 pred 成立或超时（#335 收敛到共享实现，
@@ -289,7 +311,8 @@ TEST_F(ProcessSupervisorTest, RestartAfterCrashSpawnsNewChild) {
     // 首次启动崩溃 (exit 7): 推送 Crashed 并挂起 1s 退避重启
     ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
                             [&] { return supervisor.children().empty(); }));
-    auto observed = drain_process_frames(reader);
+    std::vector<std::string> notify_bodies;
+    auto observed = drain_process_frames(reader, &notify_bodies);
     ASSERT_TRUE(has_status(observed, "stg_crash", ChildState::Crashed));
 
     // 退避窗口内自动重启: 新 pid 的 Running 出现 (契约: 重启成功推 Running, event 缺失)
@@ -318,6 +341,14 @@ TEST_F(ProcessSupervisorTest, RestartAfterCrashSpawnsNewChild) {
     }
     ASSERT_EQ(running_pids.size(), 2u);
     EXPECT_NE(running_pids[0], running_pids[1]);
+
+    // #543 / review-checklist §2.6：崩溃弹窗正文是给用户读的一句话（含进程名），
+    // 不是 `child crashed | name=... pid=... exit_code=...` 那一行日志。
+    expect_prose_notify(notify_bodies);
+    ASSERT_TRUE(std::any_of(
+        notify_bodies.begin(), notify_bodies.end(),
+        [](const std::string& body) { return body.find("stg_crash") != std::string::npos; }))
+        << "crash notification must still name the process";
 
     supervisor.shutdown();
     // 等关闭批次完成（超时只是上限）
@@ -507,7 +538,8 @@ TEST_F(ProcessSupervisorTest, RestartSpawnFailureStopsRetryLoop) {
 
     ioc_.restart();
     ioc_.run_for(std::chrono::seconds(3));
-    auto after = drain_process_frames(reader);
+    std::vector<std::string> notify_bodies;
+    auto after = drain_process_frames(reader, &notify_bodies);
     observed.insert(observed.end(), after.begin(), after.end());
 
     const bool saw_spawn_failure =
@@ -525,6 +557,9 @@ TEST_F(ProcessSupervisorTest, RestartSpawnFailureStopsRetryLoop) {
                    frame.status.state == ChildState::Running;
         });
     EXPECT_EQ(running_frames, 1);
+
+    // #543：spawn 失败与随后崩溃两条通知（都在本轮 reader 窗口内）正文必须是 prose。
+    expect_prose_notify(notify_bodies);
 
     orphan_guard_.cleanup();
 }
@@ -601,7 +636,8 @@ TEST_F(ProcessSupervisorTest, StopRunningChildForceKilledOnTimeout) {
     ASSERT_TRUE(wait_for_io(std::chrono::milliseconds(5000),
                             [&] { return supervisor.children().empty(); }));
 
-    const auto exited = drain_process_frames(reader);
+    std::vector<std::string> notify_bodies;
+    const auto exited = drain_process_frames(reader, &notify_bodies);
     const auto crashed = std::find_if(exited.rbegin(), exited.rend(), [](const ProcessFrame& f) {
         return f.type == DZ_FRAME_RTN_PROCESS_STATUS && f.status.name == "longrun";
     });
@@ -609,6 +645,14 @@ TEST_F(ProcessSupervisorTest, StopRunningChildForceKilledOnTimeout) {
     EXPECT_EQ(crashed->status.state, ChildState::Crashed);  // 强杀 exit_code != 0
     EXPECT_NE(crashed->status.message.find("exit_code="), std::string::npos);
     EXPECT_EQ(supervisor.children().size(), 0u);
+
+    // #543 / review-checklist §2.6：强杀 toast 的正文是给用户读的一句话，
+    // 不得内嵌 `| name=...` 这类日志字段；进程名本身仍在正文里。
+    expect_prose_notify(notify_bodies);
+    ASSERT_TRUE(std::any_of(
+        notify_bodies.begin(), notify_bodies.end(),
+        [](const std::string& body) { return body.find("longrun") != std::string::npos; }))
+        << "forced-kill notification must still name the process";
 
     orphan_guard_.cleanup();
 }
@@ -693,6 +737,7 @@ TEST_F(ProcessSupervisorTest, ShutdownStopsAllCategoriesSequentially) {
     // single_stop_timeout_sec=1: 每批 1s 超时, 5 批最坏 5s, 测试可控
     ProcessSupervisor supervisor(ioc_, registry_, *shm_mgr_, orphan_guard_,
                                  /*single_stop_timeout_sec=*/1);
+    auto reader = make_event_reader("shutdown_batches_probe");
     supervisor.start_all();
     ASSERT_EQ(supervisor.children().size(), 5u);  // 证明五类进程均 spawn
 
@@ -703,6 +748,13 @@ TEST_F(ProcessSupervisorTest, ShutdownStopsAllCategoriesSequentially) {
     // 每批 1s, 5 批最坏 5s; 条件等待的预算留足负载余量（超时只是上限）
     EXPECT_TRUE(wait_for_io(std::chrono::milliseconds(20000),
                             [&] { return supervisor.children().empty(); }));
+
+    // #543：五批各超时一次 → 五条「批超时，已强制结束」通知。正文必须纯 prose
+    // （`shutdown batch timeout, force killing | name=...` 那版会让用户读到一行日志）。
+    std::vector<std::string> notify_bodies;
+    (void)drain_process_frames(reader, &notify_bodies);
+    expect_prose_notify(notify_bodies);
+    EXPECT_EQ(notify_bodies.size(), 5u) << "one forced-kill toast per timed-out batch";
 
     orphan_guard_.cleanup();
 }

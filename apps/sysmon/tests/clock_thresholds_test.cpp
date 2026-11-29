@@ -101,10 +101,12 @@ TEST(ClockThresholdEvaluatorTest, OffsetAtErrorThresholdLogsErrorAndPopsUp) {
     EXPECT_EQ(record.level, spdlog::level::err);
     ASSERT_TRUE(record.notify_popup) << "error tier is the only popup source (ADR 0047)";
     EXPECT_FALSE(record.notify_message.empty());
-    EXPECT_NE(record.notify_message.find("clock offset exceeds error threshold"),
-              std::string::npos);
-    EXPECT_NE(record.notify_message.find("offset_ms=-1000.0"), std::string::npos);
-    EXPECT_NE(record.notify_message.find("error_ms=1000"), std::string::npos);
+    // #543 / review-checklist §2.6：弹窗正文是给用户读的一句话，不得内嵌 `| k=v` 日志字段。
+    EXPECT_EQ(record.notify_message.find(" | "), std::string::npos)
+        << "clock popup body must be prose: " << record.notify_message;
+    // 数值仍在正文里（事后能从通知本身判断严重程度），只是不再是 k=v 形态。
+    EXPECT_NE(record.notify_message.find("-1000.0"), std::string::npos);
+    EXPECT_NE(record.notify_message.find("1000"), std::string::npos);
     EXPECT_NE(record.message.find("state=entered"), std::string::npos);
 }
 

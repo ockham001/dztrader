@@ -147,8 +147,9 @@ void ProcessSupervisor::on_md_ready_timeout(const std::string& source,
                      source);
         auto child = find_child(source);
         if (child) {
-            notify_ui_.error(
-                std::string("market source failed to become ready, restarting | source=") + source);
+            // 正文是给用户读的一句话（review-checklist §2.6）：`| source=` 是日志形态，
+            // 源名留在上面那行 ERROR 日志里，正文只说明发生了什么、影响是什么。
+            notify_ui_.error(std::format("行情源 {} 启动后未能就绪，已终止并重试", source));
             force_killed_names_.insert(source);  // 不按 crash 弹窗
             child->terminate();
         }
@@ -433,7 +434,8 @@ void ProcessSupervisor::force_terminate_batch(size_t armed_index) {
             SPDLOG_WARN("shutdown batch timeout, force terminating | name={}", name);
             // 通过 notify_ui 反馈用户 (popup=false: 警告级别, 不弹窗只 toast)
             // 与单进程停止路径 on_single_stop_timeout 的强杀反馈对称 (自检 A-偏离1)
-            notify_ui_.warn(std::string("shutdown batch timeout, force killing | name=") + name);
+            // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，不拼 `| name=`。
+            notify_ui_.warn(std::format("进程 {} 未在关闭超时内退出，已强制结束", name));
             force_killed_names_.insert(name);  // 跳过退出时的 crash 弹窗
             try {
                 child->terminate();
@@ -509,7 +511,8 @@ bool ProcessSupervisor::start_process(std::string_view name) {
         std::string err = std::format("process exe not found | name={}", name);
         SPDLOG_ERROR("{}", err);
         send_process_status(std::string(name), ChildState::Crashed, 0, err);
-        notify_ui_.error(err);
+        // 正文纯 prose（review-checklist §2.6）：同一个 err 仍按日志形态进 status/日志。
+        notify_ui_.error(std::format("找不到进程 {} 的可执行文件，无法启动", name));
         restart_counts_.erase(std::string(name));
         return false;
     }
@@ -630,7 +633,8 @@ void ProcessSupervisor::on_single_stop_timeout(std::shared_ptr<ChildProcess> chi
     if (child->state() != ChildState::Stopped) {
         SPDLOG_WARN("single stop timeout, force terminating | name={}", child->name());
         // 通过 notify_ui 反馈用户 (popup=false: 警告级别, 不弹窗只 toast)
-        notify_ui_.warn(std::string("process stop timeout, force killing | name=") + child->name());
+        // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，不拼 `| name=`。
+        notify_ui_.warn(std::format("进程 {} 停止超时，已强制结束", child->name()));
         // 标记 force_killed, 让随后触发的 on_child_exit 跳过 crash 分支的 notify_ui
         // (避免双弹窗: "force killed" + "crashed" — 第二个文案与实际场景不符)
         // 注意: 不跳过 send_process_status / unregister_subscriber / remove_gateway_section
@@ -741,8 +745,8 @@ void ProcessSupervisor::notify_removed_for_inactive(const std::string& name, Cat
         // 契约要求: 继续完成订阅者清理, 不重启子进程 (删除是用户意图)
         // 契约 process: json 操作失败必须打 ERROR 日志并通知 UI
         SPDLOG_ERROR("failed to remove gateway section | name={} error=\"{}\"", name, e.what());
-        notify_ui_.error(std::string("failed to remove gateway config | name=") + name +
-                         " error=" + e.what());
+        // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，具体错误留在日志。
+        notify_ui_.error(std::format("进程 {} 的配置未能从配置文件中删除，请检查配置文件", name));
     }
     // Remove 流程: 对 md 源标记 tombstone (契约 4.7: 不删文件、不清空 readers 表,
     // 保留 meta 供 PageCleaner 清理与同源重加复用)。不再 destroy_md_channel。
@@ -788,7 +792,8 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
         const std::string err_msg = "process already running | name=" + entry.name;
         send_process_status(entry.name, ChildState::Running, static_cast<int>(existing->pid()),
                             err_msg);
-        notify_ui_.error(err_msg, false);
+        // 正文纯 prose（review-checklist §2.6）：err_msg 仍按日志形态进 status/日志。
+        notify_ui_.error(std::format("进程 {} 已在运行，本次启动未执行", entry.name), false);
         return false;
     }
 
@@ -802,7 +807,8 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
             std::string err_msg = std::format("process exe not found | name={}", entry.name);
             SPDLOG_ERROR("{}", err_msg);
             send_process_status(entry.name, ChildState::Crashed, 0, err_msg);
-            notify_ui_.error(err_msg);
+            // 正文纯 prose（review-checklist §2.6）：err_msg 仍按日志形态进 status/日志。
+            notify_ui_.error(std::format("找不到进程 {} 的可执行文件，无法启动", entry.name));
             restart_counts_.erase(entry.name);
             return false;
         }
@@ -839,12 +845,12 @@ bool ProcessSupervisor::launch_child(const ProcessEntry& entry) {
         // 失败路径 D: spawn 失败
         // 通过 PROCESS_STATUS state=crashed 反馈给前端 (setProcessStatus 会清 startPending)
         // 通过 notify_ui 给出具体错误信息 (setNotifyUi 兜底清 startPending + 弹 toast)
-        // 内部 SPDLOG 与对外 notify_ui 共用同一 err_msg, 便于日志检索与关联
+        // 日志与 status 共用同一 err_msg（便于检索与关联）；通知正文另写 prose（§2.6）。
         std::string err_msg = std::format("spawn child failed | name={} error=\"{}\"", entry.name,
                                           dztrader::to_utf8_from_system(ec.message()));
         SPDLOG_ERROR("{}", err_msg);
         send_process_status(entry.name, ChildState::Crashed, 0, err_msg);
-        notify_ui_.error(err_msg);
+        notify_ui_.error(std::format("进程 {} 启动失败，请检查可执行文件与启动参数", entry.name));
         // I1 修复: spawn 失败时不安排 restart 定时器
         // (避免持续重试已知无法启动的进程, 浪费资源并产生噪声日志;
         //  仅 on_child_exit 路径才走 restart 策略, 因此时子进程已成功 spawn 过)
@@ -958,8 +964,9 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
                 // (删除是用户意图) 契约 process: json 操作失败必须打 ERROR 日志并通知 UI
                 SPDLOG_ERROR("failed to remove gateway section | name={} error=\"{}\"", name,
                              e.what());
-                notify_ui_.error(std::string("failed to remove gateway config | name=") + name +
-                                 " error=" + e.what());
+                // 正文纯 prose（review-checklist §2.6）：进程名写成句子成分，错误留日志。
+                notify_ui_.error(
+                    std::format("进程 {} 的配置未能从配置文件中删除，请检查配置文件", name));
             }
             if (category == Category::GatewayTd) {
                 // 契约 account-status: remove 流程统一走 notify_td_stopped ——
@@ -1050,9 +1057,10 @@ void ProcessSupervisor::on_child_exit(std::shared_ptr<ChildProcess> child,
         // 此处再发 "crashed" 会造成双弹窗且文案不符 (实为 master 强制 kill, 非崩溃)
         bool was_force_killed = force_killed_names_.count(name) > 0;
         if (exit_code != 0 && !shutting_down_ && !was_force_killed) {
-            std::string crash_msg =
-                std::format("child crashed | name={} pid={} exit_code={}", name, pid, exit_code);
-            notify_ui_.error(crash_msg);
+            // 正文纯 prose（review-checklist §2.6）：`| name=… pid=… exit_code=…` 是日志
+            // 形态（status.message 仍按日志形态带 exit_code，供排障与日志检索）。
+            // 退出码写进括号，用户读得出来；是否重启由下面的策略决定，这里不断言。
+            notify_ui_.error(std::format("进程 {} 意外退出（退出码 {}）", name, exit_code));
         }
         // 清理 force_killed 标记 (此处之后该 name 不再需要 force_killed 状态)
         // erase 对不存在的 key 是 no-op, 故所有路径 (force_killed/crash/正常退出) 均安全
