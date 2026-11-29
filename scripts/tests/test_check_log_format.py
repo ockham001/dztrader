@@ -301,6 +301,40 @@ def run_checker(source: str) -> subprocess.CompletedProcess[str]:
         )
 
 
+class ScanScopeTest(unittest.TestCase):
+    """扫描面必须含 strategies/（#215）：策略代码的 stderr 诊断与 libs/strategy_api 同属一个面。
+
+    只扫 `apps/` + `libs/` 时，`strategies/demo` 的 `std::cerr` 文案整片掉出门禁——这是
+    #215 重审后**唯一仍然真实**的残留缺口（规则本体已由 #266 落地）。这里断言 preflight
+    与 pre-commit 的调用参数，别让后人「收窄扫描面」时无声无息地把它退回去。
+    """
+
+    def test_preflight_scans_strategies(self) -> None:
+        text = (REPO_ROOT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
+        calls = [line for line in text.splitlines()
+                 if "check_log_format.py apps/" in line and "--selftest" not in line]
+        self.assertTrue(calls, "preflight.sh 里找不到 check_log_format.py 的扫描调用")
+        for line in calls:
+            self.assertIn("strategies/", line,
+                          f"preflight 的 log format 扫描面漏了 strategies/: {line.strip()}")
+
+    def test_pre_commit_hook_scans_strategies(self) -> None:
+        text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+        calls = [line for line in text.splitlines()
+                 if "check_log_format.py apps/" in line]
+        self.assertTrue(calls, "pre-commit 里找不到 check_log_format.py 的扫描调用")
+        for line in calls:
+            self.assertIn("strategies/", line,
+                          f"pre-commit 的 log format 扫描面漏了 strategies/: {line.strip()}")
+
+    def test_pre_commit_triggers_on_strategies_paths(self) -> None:
+        # 光把参数写对不够：hook 按 staged 路径决定**是否**跑，`strategies/*` 不触发时
+        # 参数里写什么都不执行。这一条锁住触发侧。
+        text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+        self.assertIn("strategies/*) need_log=1", text,
+                      "pre-commit 未在 strategies/ 的 staged 文件上触发日志检查")
+
+
 class PushNotificationProseTest(unittest.TestCase):
     def setUp(self) -> None:
         if not CHECKER.is_file():
