@@ -59,7 +59,8 @@ WebuiConfig load_webui_config(const std::filesystem::path& json_path) {
 
     if (data.contains("notify") && data["notify"].is_object()) {
         cfg.notify_cache_size = data["notify"].value("cache_size", 100u);
-        cfg.notify_dedup_window_sec = data["notify"].value("dedup_window_sec", 60);
+        // `dedup_window_sec` 已删除（#539 M1 / ADR 0064）：它从未参与折叠判定，读进来也
+        // 不影响行为。旧配置文件里残留该键会被 nlohmann 静默忽略，不需要迁移。
         cfg.notify_dedup_cooldown_sec = data["notify"].value("dedup_cooldown_sec", 600);
     }
 
@@ -183,7 +184,8 @@ void generate_default_config(const std::filesystem::path& json_path) {
          {
              {"username", "admin"}  // password 缺省: 使用默认密码 88888888, 请修改
          }},
-        {"notify", {{"cache_size", 100}, {"dedup_window_sec", 60}, {"dedup_cooldown_sec", 600}}}};
+        // 去重只有一个可配时间参数（#539 M1 / ADR 0064）：旧的 dedup_window_sec 从未参与判定
+        {"notify", {{"cache_size", 100}, {"dedup_cooldown_sec", 600}}}};
 
     std::ofstream ofs(json_path);
     if (!ofs) {

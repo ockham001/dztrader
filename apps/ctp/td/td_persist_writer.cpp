@@ -229,9 +229,8 @@ void PersistWriter::enqueue(PersistTask task) {
         // 积压只告警一次/积压期 (ADR 0042 §1: 队列不设上限, 内存兜底 + 阈值告警).
         SPDLOG_WARN("trade db persist backlog | path={} queued={} threshold={}", db_path_, queued,
                     policy_.backlog_warn_threshold);
-        emit_notify(DZ_NOTIFY_WARN,
-                    std::format("trade db persist backlog | path={} queued>={}", db_path_,
-                                policy_.backlog_warn_threshold),
+        // 正文是纯 prose（review-checklist §2.6）：队列深度是日志字段，不是用户要读的正文。
+        emit_notify(DZ_NOTIFY_WARN, "交易库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
                     false);
     }
 }
@@ -528,12 +527,11 @@ bool PersistWriter::try_open() {
                          report.rebuild_reason, report.backup_path);
             // 重建即本轮失败事件: 首次失败发 ERROR 弹窗一次, 后续失败按"持续"分级限频
             // (同一事件不得两次 ERROR 弹窗); 首个批提交成功时 note_recovered() 发恢复 INFO.
+            // 正文用纯 prose（review-checklist §2.6）：路径/原因/备份名都留在上面的日志里。
             if (!failing_) {
                 failing_ = true;
                 last_notify_ = std::chrono::steady_clock::now();
-                emit_notify(DZ_NOTIFY_ERROR,
-                            std::format("trade db rebuilt | path={} reason={} backup={}", db_path_,
-                                        report.rebuild_reason, report.backup_path),
+                emit_notify(DZ_NOTIFY_ERROR, "交易库损坏已重建，旧库已备份保留；数据正常落盘",
                             true);
             }
         }
@@ -655,19 +653,22 @@ void PersistWriter::note_failure(const std::string& message) {
     // 首报与持续期用**同一句** notify 文案，dzweb 才能按指纹把它折叠成一条并累计 count；
     // 「首次 / 持续」这个区别靠日志（首次 ERROR、持续 ERROR 带 still failing）表达，
     // 不进通知正文——正文一旦不同，指纹就不同，折叠必然失效。
-    const std::string notify_text =
-        std::format("trade db persist failed | path={} error=\"{}\"", db_path_, message);
+    //
+    // 正文是**纯 prose**（review-checklist §2.6）：`| k=v` 是日志形态，直接进消息中心会让
+    // 用户看到一行日志而不是一句人话。路径与底层错误留在日志里，正文只说明发生了什么。
+    // 指纹稳定性由固定 prose 保证（不含会变的路径/错误串，归一化后必定同指纹）。
+    constexpr const char* kNotifyText = "交易库持久化失败，数据暂未落盘；正在自动重试";
     if (!failing_) {
         failing_ = true;
         last_notify_ = now;
         SPDLOG_ERROR("trade db persist failed | path={} error=\"{}\"", db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
+        emit_notify(DZ_NOTIFY_ERROR, kNotifyText, true);
         return;
     }
     if (now - last_notify_ >= policy_.sustained_notify_interval) {
         last_notify_ = now;
         SPDLOG_ERROR("trade db persist still failing | path={} error=\"{}\"", db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
+        emit_notify(DZ_NOTIFY_ERROR, kNotifyText, true);
         return;
     }
     // 首次 ERROR / 每 5 分钟 ERROR 之外不刷屏: 只留 DEBUG 轨迹.
@@ -681,8 +682,7 @@ void PersistWriter::note_recovered() {
     }
     failing_ = false;
     SPDLOG_INFO("trade db persist recovered | path={}", db_path_);
-    emit_notify(DZ_NOTIFY_INFO, std::format("trade db persist recovered | path={}", db_path_),
-                false);
+    emit_notify(DZ_NOTIFY_INFO, "交易库持久化已恢复，数据正常落盘", false);
 }
 
 void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const {

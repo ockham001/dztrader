@@ -157,7 +157,6 @@ TEST_F(WebuiConfigTest, NotifyDedupCooldownDefaultExceedsSustainedNotifyInterval
     // #530 M1 / ADR 0061：去重冷却默认值必须大于 td 持久化持续故障通知间隔（5 分钟，
     // ADR 0042 决策 4 / 契约 td-data-sync §4）；相等时每条通知都跨冷却成新条目、count 不折叠。
     const dztrader::webui::WebuiConfig cfg{};
-    EXPECT_EQ(cfg.notify_dedup_window_sec, 60);
     EXPECT_GT(cfg.notify_dedup_cooldown_sec, 5 * 60);
 
     // 生成默认配置文件里的值必须与结构体默认值一致，否则升级后行为随「是否生成过配置」漂移
@@ -167,4 +166,9 @@ TEST_F(WebuiConfigTest, NotifyDedupCooldownDefaultExceedsSustainedNotifyInterval
     nlohmann::json data;
     ifs >> data;
     EXPECT_EQ(data["notify"]["dedup_cooldown_sec"].get<int>(), cfg.notify_dedup_cooldown_sec);
+
+    // #539 M1 / ADR 0064：`dedup_window_sec` 已删除（它从未参与折叠判定），默认配置里
+    // 不得再生成这个键——否则用户以为它有用、改它却毫无效果。
+    EXPECT_FALSE(data["notify"].contains("dedup_window_sec"))
+        << "dead config key must not be generated";
 }

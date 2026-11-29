@@ -14,6 +14,7 @@
  * 时长（秒 → 可读时长）于 #142 迁入本模块：sparkline 的「实际覆盖时长」与历史视图的
  * 「实际覆盖最近 X」是同一个换算，两处各写一份必然在改口径时漂移。
  * 「多久以前」口径由 {@link formatAge} 承担（页文件年龄与顶栏时钟偏差徽章的上次探测时间共用），
+ * 带「前」后缀的展示串由 {@link formatAgeAgo} 提供（仪表盘消息面板与顶栏共用同一份取整），
  * 与覆盖时长不是同一件事（前者向下取整到整档，后者带小数）。
  *
  * 单位与精度（写在契约外的展示约定，改这里就是改全部页面）：
@@ -169,6 +170,20 @@ export function formatAge(seconds: number | null | undefined): string {
   if (total < 3_600) return `${Math.floor(total / 60)} 分钟`
   if (total < 86_400) return `${Math.floor(total / 3_600)} 小时`
   return `${Math.floor(total / 86_400)} 天`
+}
+
+/**
+ * 「多久以前」的完整展示串：`{@link formatAge} 的取值 + 「前」后缀`（`30 秒前` / `8 分钟前`）。
+ *
+ * 为什么单独一层而不是各视图自己拼：后缀与取整口径是同一件事的两位面——视图里各写一份
+ * `… + '前'` 时，总有一处会顺手改成「分钟前」这类另一套词（#539 M6 前的
+ * `DashboardView.relativeTime` 就是四档各写一遍）。取整/单位档仍只有 `formatAge` 一份，
+ * 本函数只负责后缀与不可用的透传。
+ */
+export function formatAgeAgo(seconds: number | null | undefined): string {
+  const age = formatAge(seconds)
+  if (age === UNAVAILABLE_TEXT) return age
+  return `${age}前`
 }
 
 

@@ -10,6 +10,7 @@ import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
+import { tdOrderStatusText } from '@/composables/tdOrderView'
 import DashboardView from '../DashboardView.vue'
 import type { TdPositionRow, TdTradingAccountRow, TdTradingAccountsResponse } from '@/types/api'
 import type { TdOrderRow } from '@/types/generated'
@@ -599,7 +600,29 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('委托状态 5 类映射到既有视觉词汇（成交/部分/未成交/撤单/废单）', async () => {
+  it('委托状态文案取自契约单源（tdOrderStatusText），本视图不另建映射', async () => {
+    // #539 B1：旧实现在视图里自建 status→文案映射，Submitting 显示「未成交」、Rejected 显示
+    // 「废单」，与「交易数据」页共用的 `tdOrderStatusText`（「提交中」/「已拒绝」）冲突。
+    // 这里把两个最容易分叉的枚举单独钉住，并断言与单源同字——新增枚举时本用例会先红。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 1, status: 'Submitting', sort_key: '002' }),
+      order({ order_id: 2, status: 'Rejected', sort_key: '001' }),
+    ]))
+    const w = await mountDashboard()
+    const rows = w.findAll('.dashboard-panel--orders tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain(tdOrderStatusText('Submitting'))
+    expect(rows[0].text()).toContain('提交中')
+    expect(rows[0].text()).not.toContain('未成交')
+    expect(rows[1].text()).toContain(tdOrderStatusText('Rejected'))
+    expect(rows[1].text()).toContain('已拒绝')
+    expect(rows[1].text()).not.toContain('废单')
+    // 视觉词汇（行类）仍由本视图负责：Rejected 行仍要整行标红
+    expect(rows[1].classes()).toContain('order-row--rejected')
+    w.unmount()
+  })
+
+  it('委托状态 5 类映射到既有视觉词汇（成交/部分/未成交/撤单/已拒绝）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
       order({ order_id: 1, status: 'AllTraded', volume_traded: 10, sort_key: '005' }),
       order({ order_id: 2, status: 'PartTraded', volume_traded: 3, sort_key: '004' }),
@@ -608,14 +631,14 @@ describe('DashboardView', () => {
       order({ order_id: 5, status: 'Rejected', sort_key: '001' }),
     ]))
     const w = await mountDashboard()
-    // sort_key 降序 → 顺序与上表一致
+    // sort_key 降序 → 顺序与上表一致；文案一律来自 tdOrderStatusText（#539 B1）
     const rows = w.findAll('.dashboard-panel--orders tbody tr')
     expect(rows[0].text()).toContain('全部成交')
     expect(rows[1].text()).toContain('部分成交')
     expect(rows[2].text()).toContain('未成交')
     expect(rows[3].text()).toContain('已撤单')
     expect(rows[3].classes()).toContain('order-row--cancelled')
-    expect(rows[4].text()).toContain('废单')
+    expect(rows[4].text()).toContain('已拒绝')
     expect(rows[4].classes()).toContain('order-row--rejected')
     w.unmount()
   })

@@ -52,7 +52,7 @@ nlohmann::json make_payload(std::string_view source,
 }
 
 TEST(NotifyDomainServiceTest, BroadcastsNotifyUiTypeWithEmptyInstanceId) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     FakeBroadcaster ws;
     NotifyDomainService svc(cache, ws);
 
@@ -67,7 +67,7 @@ TEST(NotifyDomainServiceTest, BroadcastsNotifyUiTypeWithEmptyInstanceId) {
 }
 
 TEST(NotifyDomainServiceTest, FirstOccurrenceIsCached) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     FakeBroadcaster ws;
     NotifyDomainService svc(cache, ws);
 
@@ -78,7 +78,7 @@ TEST(NotifyDomainServiceTest, FirstOccurrenceIsCached) {
 }
 
 TEST(NotifyDomainServiceTest, FoldedOccurrenceDoesNotAddCacheEntryButBroadcastsCount) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     FakeBroadcaster ws;
     NotifyDomainService svc(cache, ws);
 
@@ -95,7 +95,7 @@ TEST(NotifyDomainServiceTest, FoldedOccurrenceDoesNotAddCacheEntryButBroadcastsC
 }
 
 TEST(NotifyDomainServiceTest, DifferentLevelsAreNotFolded) {
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     FakeBroadcaster ws;
     NotifyDomainService svc(cache, ws);
 
@@ -118,7 +118,7 @@ TEST(NotifyDomainServiceTest, ForwardingLogIsNotWarnOrError) {
     auto previous = spdlog::default_logger();
     spdlog::set_default_logger(logger);
 
-    NotifyCache cache(100, 60, 300);
+    NotifyCache cache(100, 300);
     FakeBroadcaster ws;
     NotifyDomainService svc(cache, ws);
     svc.on_notify_ui(make_payload("dztd_ctp", "error", "交易登录失败", 1000));

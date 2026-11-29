@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { useToastStore } from '@/stores/toast'
+import type { NotifyUiPayload } from '@/types/mirror'
 
 export type NotifyLevel = 'info' | 'warning' | 'error'
 
@@ -128,11 +129,18 @@ export const useNotifyStore = defineStore('notify', () => {
     }
   }
 
-  /** 用 GET /api/notifications 的返回值重建列表（历史基线，刷新后仍有内容） */
-  function applyBaseline(payloads: Array<Record<string, unknown>>): void {
+  /**
+   * 用 GET /api/notifications 的返回值重建列表（历史基线，刷新后仍有内容）。
+   *
+   * 入参是契约单源的 `NotifyUiPayload`（与 WS `notify_ui` 同形，契约 rest §2.6），
+   * 类型经 `types/generated.ts` 提供——**不再**用裸 `Record<string, unknown>` 承接后再
+   * 逐字段 `typeof` 猜测（#539 M7 / checklist A7）。字段仍做最小防御：跨版本升级时后端
+   * 可能先于前端部署，缺字段不得让消息中心整块崩掉。
+   */
+  function applyBaseline(payloads: NotifyUiPayload[]): void {
     items.value = []
     for (const p of payloads) {
-      const rawLevel = p.level
+      const rawLevel: unknown = p.level
       const level: NotifyLevel =
         rawLevel === 'info' ? 'info' : rawLevel === 'warning' ? 'warning' : 'error'
       const ts = typeof p.timestamp === 'number' ? p.timestamp * 1000 : Date.now()

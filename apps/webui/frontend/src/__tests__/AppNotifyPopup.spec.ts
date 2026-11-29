@@ -7,6 +7,9 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useNotifyStore } from '@/stores/notify'
 import { useToastStore } from '@/stores/toast'
+import { useMarketSourcesStore } from '@/stores/marketSources'
+import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useSysmonStore } from '@/stores/sysmon'
 import App from '../App.vue'
 
 vi.mock('vue-router', () => ({
@@ -80,12 +83,26 @@ describe('App 通知呈现（ADR 0060）', () => {
     expect(toast.items[0].timer).not.toBeNull()
   })
 
-  it('不写任何 store 的 error.value（双通道互斥）', async () => {
+  // #539 M2：原断言只查 `.popup-overlay` 不存在，而这个元素在 ADR 0060 决策 3 里已被**整段删除**
+  // —— 全仓零生产引用，断言恒真。本用例真正要钉的是「双通道互斥」：`notify_ui` 只走 toast，
+  // 绝不写任何 store 的 `error.value`（否则同一次失败会既有 HTTP 错误行又有通知 toast）。
+  it('notify_ui 不写任何 store 的 error.value（双通道互斥）', async () => {
     const notify = useNotifyStore()
+    const marketSources = useMarketSourcesStore()
+    const tdAccounts = useTdAccountsStore()
+    const sysmon = useSysmonStore()
+    expect(marketSources.error).toBeNull()
+    expect(tdAccounts.error).toBeNull()
+    expect(sysmon.error).toBeNull()
+
     wrapper = mount(App, { global: { stubs }, attachTo: document.body })
     notify.push('订阅失败', 'dzmd_ctp', 'error', true)
     await flushPromises()
-    // notify_ui 只走 toast，不污染 HTTP 失败链路
-    expect(wrapper.find('.popup-overlay').exists()).toBe(false)
+
+    expect(marketSources.error).toBeNull()
+    expect(tdAccounts.error).toBeNull()
+    expect(sysmon.error).toBeNull()
+    // 互斥的另一半：只产出一条通知，不因「写 store」再触发第二条 toast
+    expect(useNotifyStore().items).toHaveLength(1)
   })
 })

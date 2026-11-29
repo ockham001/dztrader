@@ -2368,5 +2368,155 @@ TEST_F(TdPositionLifecycleTest, LastErrorSurvivesDisconnectForReview) {
         << "disconnect must keep the last failure for review";
 }
 
+// ============================================================================
+// AC(#522 决策 1 / #539 B3): 柜台拒单进消息中心（4 路接线）
+//
+// #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI，但当时**一条单测都没有**（`git grep
+// notify_order_rejected` 在测试目录 0 命中）。四路接线本身在，可是没有任何用例构造拒单
+// 回报走通 notify 路径——接线被删掉测试也全绿，这正是本票要补的。
+//
+// 四路（契约 notify-ui「dzweb 处理」+ ADR 0060 决策 1 白名单）:
+//   1. on_rsp_order_insert        下单被拒（柜台同步拒绝）
+//   2. on_err_rtn_order_insert    下单被拒（交易所错误回报）
+//   3. on_rsp_order_action        撤单被拒（柜台同步拒绝）
+//   4. on_err_rtn_order_action    撤单被拒（错误回报）
+//
+// 断言口径: 级别 **WARN**（单笔拒单不是系统故障）、`popup=false`（**不常驻**——策略试探/
+// 套利会高频触发同类拒单，常驻会把界面堆满）。正文用纯 prose + 关键字段（合约/错误码），
+// 不带日志 `| k=v`。
+//
+// 驱动方式: 四个回调都**先按 OrderRef 查本地单**，查不到就 return（既不写回报也不通知）。
+// 生产里映射由 place_order() 在 ReqOrderInsert 前写入，而那一步需要真 TdApi；本夹具用
+// `seed_order_ref_for_test` 直接注入同一条映射，把会话摆到「下单已发出、柜台拒单回来」
+// 那一刻。这正是生产时序（映射先于回报），不是绕过被测逻辑。
+// ============================================================================
+
+/// 一条 CTP 输入委托（`.OrderRef` 与 seed 的 order_ref 一致才走得到通知路径）。
+static CThostFtdcInputOrderField rejected_input_order(const std::string& instrument,
+                                                      const char* order_ref) {
+    CThostFtdcInputOrderField o{};
+    std::strcpy(o.InstrumentID, instrument.c_str());
+    std::strcpy(o.ExchangeID, "CFFEX");
+    std::strcpy(o.OrderRef, order_ref);
+    o.Direction = THOST_FTDC_D_Buy;
+    o.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    o.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    o.LimitPrice = 3900.0;
+    o.VolumeTotalOriginal = 1;
+    return o;
+}
+
+/// 一条带 ErrorID 的 rsp_info（CTP 错误串是 GBK，夹具直接用 ASCII 便于断言）。
+static CThostFtdcRspInfoField rsp_error(int error_id, const char* message) {
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = error_id;
+    std::strcpy(info.ErrorMsg, message);
+    return info;
+}
+
+TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) {
+    // 路径 1: OnRspOrderInsert（柜台同步拒绝，如「平今仓位不足」）。
+    constexpr const char* kOrderRef = "000000000042";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/42);
+
+    OnRspOrderInsertField f{};
+    f.input_order = rejected_input_order("cu2412", kOrderRef);
+    f.rsp_info = rsp_error(30, "close today position insufficient");
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u) << "a rejected order must reach the message center";
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN) << "a single rejection is not a system failure";
+    EXPECT_FALSE(n.popup) << "rejections must not be persistent (they are high-frequency)";
+    // 正文要能让用户认出是哪笔单、为什么被拒（纯 prose + 关键字段，无日志 k=v）。
+    EXPECT_NE(n.message.find("下单被拒"), std::string::npos) << n.message;
+    EXPECT_NE(n.message.find("cu2412"), std::string::npos) << n.message;
+    EXPECT_NE(n.message.find("30"), std::string::npos) << n.message;
+    EXPECT_EQ(n.message.find(" | "), std::string::npos)
+        << "notification body must be prose, not a log line: " << n.message;
+
+    // 拒单仍要落成 REJECTED 委托（通知是**附加**通道，不是替代写路径）。
+    EXPECT_EQ(
+        scalar_int("SELECT COUNT(*) FROM orders WHERE status=" + std::to_string(DZ_ORDER_REJECTED)),
+        1);
+}
+
+TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesAsNonPersistentWarn) {
+    // 路径 2: OnErrRtnOrderInsert（交易所拒单，设计 §11.1）。
+    constexpr const char* kOrderRef = "000000000043";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/43);
+
+    OnErrRtnOrderInsertField f{};
+    f.input_order = rejected_input_order("ag2602", kOrderRef);
+    f.rsp_info = rsp_error(31, "exchange rejected");
+    f.account_id = "acc1";
+    session_->on_err_rtn_order_insert(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(n.popup);
+    EXPECT_NE(n.message.find("下单被拒"), std::string::npos) << n.message;
+    EXPECT_NE(n.message.find("ag2602"), std::string::npos) << n.message;
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+}
+
+TEST_F(TdPositionLifecycleTest, RejectedOrderActionNotifiesAsNonPersistentWarn) {
+    // 路径 3: OnRspOrderAction（撤单同步拒绝）。撤单被拒不改订单状态，但必须让用户看到。
+    OnRspOrderActionField f{};
+    CThostFtdcInputOrderActionField action{};
+    std::strcpy(action.OrderRef, "000000000044");
+    f.input_order_action = action;
+    f.rsp_info = rsp_error(25, "cancel rejected");
+    f.account_id = "acc1";
+    session_->on_rsp_order_action(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(n.popup);
+    EXPECT_NE(n.message.find("撤单被拒"), std::string::npos) << n.message;
+    EXPECT_NE(n.message.find("25"), std::string::npos) << n.message;
+    // 撤单被拒不写委托回报（订单状态由 CTP 的 OnRtnOrder 推 CANCELLED）。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderActionNotifiesAsNonPersistentWarn) {
+    // 路径 4: OnErrRtnOrderAction（撤单错误回报）。
+    OnErrRtnOrderActionField f{};
+    CThostFtdcOrderActionField action{};
+    std::strcpy(action.OrderRef, "000000000045");
+    f.order_action = action;
+    f.rsp_info = rsp_error(26, "cancel err rtn");
+    f.account_id = "acc1";
+    session_->on_err_rtn_order_action(f);
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    const auto& n = notifications_.front();
+    EXPECT_EQ(n.level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(n.popup);
+    EXPECT_NE(n.message.find("撤单被拒"), std::string::npos) << n.message;
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionIsNotNotified) {
+    // 反向自证（避免「通知恒发」的弱断言）：OrderRef 查不到本地单时，回调在查表处就
+    // return，既不写回报也不通知。若哪天有人把通知提到查表之前，本用例会红。
+    OnRspOrderInsertField f{};
+    f.input_order = rejected_input_order("cu2412", "000000009999");
+    f.rsp_info = rsp_error(30, "unknown order ref");
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    flush_persist();
+
+    EXPECT_TRUE(notifications_.empty()) << "unmapped OrderRef is not a local order";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

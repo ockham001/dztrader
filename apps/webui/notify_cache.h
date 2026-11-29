@@ -16,37 +16,31 @@ namespace dztrader::webui {
 /// - 指纹 = `source + "\x1f" + level + "\x1f" + 归一化文本`；
 /// - 归一化文本 = 把连续数字、`HH:MM:SS` 类时间串、价格类小数替换为占位符，
 ///   使「同一事件、不同订单号/时间戳」落成同一指纹；
-/// - 同指纹在 `window` 秒内**合并为一条**：`count++`、就地更新 `timestamp`（最后发生时间），
-///   返回该条目的索引供调用方广播；窗口内**不新增条目**；
-/// - 超过 `window` 但未超 `cooldown`：仍合并计数（避免同一故障在窗口边界处抖出两条），
-///   就地更新时间戳；
+/// - 同指纹在该指纹**最后一次出现**之后 `cooldown` 秒内**合并为一条**：`count++`、
+///   就地更新 `timestamp`（最后发生时间），返回该条目供调用方广播；**不新增条目**；
 /// - 超过 `cooldown`：视为新事件，新增条目并重置计数。冷却判定依据是**该指纹最后一次
 ///   出现的时间**（不是条目的创建时间），符合「持续故障」与「已恢复后再次发生」两种情况。
+///
+/// **只有一个时间参数**（#539 M1 / ADR 0064）：历史实现另有一个 `dedup_window_sec`，
+/// 但它只参与 `<=0` 的开关判定、从未参与 `age` 比较——填 60 还是 600 行为完全相同，
+/// 实际折叠只由冷却约束。该参数与 `set_dedup()` 已删除，契约同步改为「仅冷却可配」。
 ///
 /// 线程安全: 依赖 dzweb 固定单线程事件循环(thread_num=1), 所有访问均发生在主循环串行执行,
 /// 故不加锁。若未来引入多线程必须重新评估加锁。
 class NotifyCache {
 public:
     /// @param max_size 环形缓存上限，0 = 禁用写入
-    /// @param dedup_window_sec 去重窗口（秒），<=0 表示关闭去重
-    /// @param dedup_cooldown_sec 冷却（秒），<=0 表示不设冷却（永不作为新条目重现）。
+    /// @param dedup_cooldown_sec 去重冷却（秒），<=0 表示**关闭去重**（不折叠，每条都作为新条目）。
     ///        默认 600（ADR 0061）：必须大于产生侧持续故障通知间隔（td 持久化 5 分钟），
     ///        否则持续故障每条通知都跨冷却成为新条目、`count` 无法累加。
-    explicit NotifyCache(size_t max_size, int dedup_window_sec = 60, int dedup_cooldown_sec = 600)
+    explicit NotifyCache(size_t max_size, int dedup_cooldown_sec = 600)
         : max_size_(max_size),
-          dedup_window_sec_(dedup_window_sec),
           dedup_cooldown_sec_(dedup_cooldown_sec) {}
 
     /// 运行时调整缓存上限。设为 0 表示禁用写入(不清空已有缓存)；
     /// 缩小到小于当前条数时,由后续 add() 逐条 pop_front 自然收敛。
     /// 依赖 dzweb 单线程事件循环串行执行,不加锁。
     void set_max_size(size_t max_size) { max_size_ = max_size; }
-
-    /// 运行时调整去重参数（配置热更新用；<=0 分别关闭去重/不设冷却）。
-    void set_dedup(int window_sec, int cooldown_sec) {
-        dedup_window_sec_ = window_sec;
-        dedup_cooldown_sec_ = cooldown_sec;
-    }
 
     /// 判断是否需要把一条 payload 折叠到已有条目上。
     ///
@@ -59,7 +53,7 @@ public:
     /// 未命中时调用方应调 add()（它会补 `count=1` 并遵守 max_size）。
     [[nodiscard]] std::optional<nlohmann::json> try_fold(const nlohmann::json& payload,
                                                          int64_t now_sec) {
-        if (max_size_ == 0 || dedup_window_sec_ <= 0) {
+        if (max_size_ == 0 || dedup_cooldown_sec_ <= 0) {
             return std::nullopt;
         }
         const std::string fp = fingerprint(payload);
@@ -75,10 +69,10 @@ public:
             const int64_t last_seen = entry.value("timestamp", static_cast<int64_t>(0));
             const int64_t age = now_sec - last_seen;
             // 冷却已过：视为新事件，交给调用方 add()（不在这里返回命中）。
-            if (dedup_cooldown_sec_ > 0 && age >= dedup_cooldown_sec_) {
+            if (age >= dedup_cooldown_sec_) {
                 return std::nullopt;
             }
-            // 窗口内外都合并计数：窗口内是同一事件；窗口外、冷却内是同一故障的延续。
+            // 冷却内一律合并计数：是同一事件，或同一故障的延续。
             const int prev_count = entry.value("count", 1);
             entry["count"] = prev_count + 1;
             entry["timestamp"] = now_sec;
@@ -146,7 +140,6 @@ public:
 
 private:
     size_t max_size_;
-    int dedup_window_sec_;
     int dedup_cooldown_sec_;
     std::deque<nlohmann::json> messages_;
 };

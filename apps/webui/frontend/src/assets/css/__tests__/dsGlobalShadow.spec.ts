@@ -16,7 +16,10 @@ import stylelint from 'stylelint'
 //   1. **拦截**：属性交集非空（全局有 display，scoped 也声明 display）→ 必须报；
 //   2. **放行**：只是追加全局没有的布局属性（全局 display，scoped 只写 width）→ 不报，
 //      否则 shared 组件的合法追加会被误伤；
-//   3. **放行**：后代消费 / 全局不存在的 .ds-* 不报。
+//   3. **放行**：后代消费 / 全局不存在的 .ds-* / 精确属性名不同（padding vs padding-top）不报。
+//
+// 口径：本文件 1 例拦截 + 5 例放行（#539 M3 修正了原先「拦截 2」的误记——标「拦截」的
+// 第二例断言是 `toHaveLength(0)`，实际锁的是「不做前缀匹配」这条放行行为）。
 
 const SPEC_DIR = dirname(fileURLToPath(import.meta.url))
 const FRONTEND_ROOT = join(SPEC_DIR, '..', '..', '..', '..')
@@ -43,7 +46,10 @@ describe('dz/no-global-ds-shadow：scoped 与全局同名 .ds-* 的属性冲突'
     expect(warnings[0].text).toContain('display')
   })
 
-  it('拦截：全局 .ds-alert 有 padding，scoped 也声明 padding-top → 报出', async () => {
+  // 标题写「不报（精确属性名，不做前缀匹配）」而不是「报出」：断言是
+  // `toHaveLength(0)`，旧标题与断言相反，会误导后来者以为该规则做前缀匹配
+  // （#539 M3；#528 AC7 的「拦截 2 / 放行 4」口径据此改为「拦截 1 / 放行 5」）。
+  it('放行：全局 .ds-alert 只有 shorthand padding，scoped 写 padding-top → 不报（精确属性名，不做前缀匹配）', async () => {
     // 交集判定按属性名精确匹配：padding-top 与 padding 是不同键。
     // 这里用全局确实声明过的 padding-top 形态验证「精确属性名」而非「前缀」匹配。
     const warnings = await shadowWarnings('.ds-alert { padding-top: var(--spacer-8); }')

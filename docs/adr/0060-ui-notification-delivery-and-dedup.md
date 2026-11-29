@@ -61,4 +61,4 @@ Superseded-in-part：[ADR 0061](0061-notify-dedup-cooldown-default.md) 取代本
 - 仪表盘「消息」面板从演示数据切为真实数据后，`DashboardView.vue` 的「演示数据」横幅只剩「策略」一项（委托面板由 T2 接入），横幅文案需同步改写。
 - 拒单进消息中心后，**用户会看到策略反复触发同一拒单**——靠去重折叠成一条 `×N` 控制噪音；若实际仍吵，说明白名单该收窄，而不是加更多去重规则。
 - 遮罩弹窗删除后，`layout.css:45` 那段实测叠层注释（9000 banner / 9500 skip link / 9999 toast / 10000 遮罩）需改写：toast 成为最高层。
-- 顺带发现但**不在本 ADR 范围**的两处历史遗留（只记录不处理）：`components.css:163-196` 的 `.ds-notif` 整套零消费方；`UserManagementView.vue:398` 的局部 toast 与全局 `ToastContainer` 是两套独立实现。
+- 顺带发现但**不在本 ADR 范围**的历史遗留（只记录不处理）：`components.css:163-196` 的 `.ds-notif` 整套零消费方。

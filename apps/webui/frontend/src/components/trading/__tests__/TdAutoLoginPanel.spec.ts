@@ -5,7 +5,8 @@
 // - 非乐观提交：HTTP 成功后仍 pending，直到 `RTN_AUTO_LOGIN`（WS auto_login）到达；
 // - `source=unavailable`（网关未运行/镜像未到）时如实说「当前值未知」，不假装空排程；
 // - 非 admin 只读：开关与增删按钮禁用并给原因；
-// - 提交前挡「登录时间 == 登出时间」（契约：会话区间必须非空），后端仍会权威校验。
+// - 提交前挡「登录时间 == 登出时间」（契约：会话区间必须非空），后端仍会权威校验；
+// - 添加弹窗两个 TimePicker 各有一个程序化关联的 <label for>（#539 B2 / checklist A9）。
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
@@ -37,11 +38,12 @@ const stubs = {
     props: ['open', 'title'],
     template: '<div v-if="open" class="modal-stub"><slot /></div>',
   },
-  // TimePicker 用原生 input 模拟：暴露 v-model
+  // TimePicker 用原生 input 模拟：暴露 v-model；`id` 必须落到内部可标注元素上
+  // （真实组件把外部传入的 id 显式绑到内部 `<button>`，见 TimePicker.vue 的 props 注释）。
   TimePicker: {
     props: ['modelValue', 'id'],
     emits: ['update:modelValue'],
-    template: '<input class="time-picker-stub" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
+    template: '<input class="time-picker-stub" :id="id" :value="modelValue" @input="$emit(\'update:modelValue\', $event.target.value)" />',
   },
 }
 
@@ -183,6 +185,32 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
     const empty = w.get('[data-test="td-auto-login-empty"]').text()
     expect(empty).toContain('内置默认排程')
     expect(empty).not.toContain('不会自动登录')
+  })
+
+  // #539 B2：两个 TimePicker 必须各有 <label for> 且各自独立 fieldId。
+  // 旧实现用 <span> 且登出那个连 id 都没传——`form-control-has-label` 是 eslint error，
+  // 注释里「组件自带 aria-label 已足够」更是与 TimePicker.vue（零个 aria-label）矛盾。
+  it('添加弹窗：两个时间控件各有一个程序化关联的 label（for/id 配对且互不相同）', async () => {
+    seedAutoLogin({ schedules: [] })
+    const w = mountPanel()
+    await w.get('[data-test="td-auto-login-add"]').trigger('click')
+
+    const labels = w.findAll('.td-auto-login__label')
+    expect(labels).toHaveLength(2)
+    expect(labels.map(l => l.text())).toEqual(['登录时间', '登出时间'])
+
+    const forIds = labels.map(l => l.attributes('for'))
+    expect(forIds.every(Boolean), 'label 缺少 for').toBe(true)
+    expect(new Set(forIds).size, '两个 label 指向同一个控件').toBe(2)
+
+    // 每个 for 都真的解析到弹窗内的一个可标注元素（不只断言属性存在）
+    const pickers = w.findAll('.time-picker-stub')
+    expect(pickers).toHaveLength(2)
+    for (const [i, id] of forIds.entries()) {
+      const target = w.find(`#${id}`)
+      expect(target.exists(), `label for=${id} 解析不到元素`).toBe(true)
+      expect(target.element).toBe(pickers[i].element)
+    }
   })
 
   it('添加时段：登录时间等于登出时间被前端挡住，不发请求', async () => {

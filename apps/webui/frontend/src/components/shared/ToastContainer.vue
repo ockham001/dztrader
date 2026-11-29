@@ -14,7 +14,8 @@ const ICON_MAP: Record<string, string> = {
 // 概要（ADR 0060 决策 3/6；视觉规格见 DESIGN.md「Notifications (toasts)」）：
 // - `duration=0` 的条目 = 常驻（不自动消失、可手动关），但**不遮挡、不阻断操作**
 //   （旧的全屏遮罩居中弹窗已删除）；常驻与瞬态**外观完全一致**——时长不是视觉属性
-// - 同时最多 3 条，超出排队（stores/toast.ts 的 TOAST_MAX_VISIBLE）
+// - 两套独立配额（ADR 0060 决策 6 + ADR 0063）：瞬态最多 3 条、超出排队不丢弃；
+//   常驻最多 3 条、超出关闭最旧的一条（不排队——常驻只有手动关闭才出列，排队等于永不显示）
 // - hover / 键盘聚焦暂停倒计时
 // - 中性浮层：--bg-elevated / --border-neutral-l2 / --shadow-overlay / --radius-12；
 //   级别**只由图标表达**（形状 + 状态色），卡片本体、描边、文字不随级别变化
