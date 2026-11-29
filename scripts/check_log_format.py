@@ -92,11 +92,16 @@ CALL_RES = (SPDLOG_CALL_RE, *OTHER_CALL_RES)
 # 无句号），而通知正文是给用户读的一句话（允许中文、允许句号）。唯一共通的禁令是
 # 「不许把日志 k=v 塞进正文」——`docs/agents/review-checklist.md` §2.6。
 #
-# 匹配 `notify_ui_` 成员与 `notify_ui_` 指针两种形态（`.error(` / `->error(`），只认
-# `error/warn/info/notify` 四个出口（`notify()` 是通用出口，td_api 用它转发已验收正文）。
+# 匹配 `notify_ui_` 成员与 `notify_ui_` 指针两种形态（`.error(` / `->error(`）。
+# 四个便捷出口 `error/warn/info/notify` 的**第 1 实参**是正文；通用出口 `notify()`
+# 的第 1 实参是**级别**、第 2 实参才是正文（`notify(DZ_NOTIFY_ERROR, "…", false)`），
+# 所以它要取第 2 实参——用 `NOTIFY_UI_LEVEL_FIRST_METHODS` 标记这一类。
 NOTIFY_UI_CALL_RE = re.compile(
     r'\bnotify_ui_\s*(?:\.|->)\s*(?P<method>error|warn|info|notify)\s*\('
 )
+
+# `notify()` 的第 1 实参是级别枚举，正文在第 2 实参（从 0 起算的下标）。
+NOTIFY_UI_LEVEL_FIRST_METHODS = frozenset({"notify"})
 
 # 正文里的日志字段形态：`| k=v` 或 `| k={}`。key 按 AGENTS 命名（小写 + 下划线），
 # 避免把 `a | b` 这种正常中文/英文竖线误判。`=` 后面必须是值或 `{}` 占位符。
@@ -361,14 +366,11 @@ def check_string(content: str) -> list[tuple[str, str, str]]:
     return violations
 
 
-def _first_argument(span: str) -> str:
-    """取实参表的第一个顶层实参（逗号分隔，跳过括号/字符串内部的逗号）。
-
-    `notify_ui_.error(err_msg, false)` 的 span 是 `err_msg, false`——只有第一段是正文，
-    第二段是 popup。不切分会让「实参是裸标识符」的判定 `fullmatch` 永远失配，从而漏掉
-    双实参形态（#543 复审实测：`notify_ui_.error(err_msg, false)` 曾整类漏检）。
-    """
+def _split_arguments(span: str) -> list[str]:
+    """把实参表切成顶层实参（逗号分隔，跳过括号 / 字符串内部的逗号）。"""
+    args: list[str] = []
     depth = 0
+    start = 0
     i = 0
     while i < len(span):
         ch = span[i]
@@ -381,9 +383,29 @@ def _first_argument(span: str) -> str:
         elif ch in ")}]":
             depth -= 1
         elif ch == ',' and depth == 0:
-            return span[:i]
+            args.append(span[start:i])
+            start = i + 1
         i += 1
-    return span
+    args.append(span[start:])
+    return args
+
+
+def _message_argument(span: str, method: str) -> str:
+    """从实参表里取出**正文**那一段。
+
+    `notify_ui_.error(err_msg, false)` 的 span 是 `err_msg, false`——只有第一段是正文，
+    第二段是 popup。不切分会让「实参是裸标识符」的判定 `fullmatch` 永远失配，从而漏掉
+    双实参形态（#543 复审实测：`notify_ui_.error(err_msg, false)` 曾整类漏检）。
+
+    通用出口 `notify(level, msg, popup)` 的正文在**第 2 实参**（第 1 个是级别枚举）；
+    按第 1 实参判会把 `DZ_NOTIFY_ERROR` 当正文，正文反而从不被检查（复审 finding：
+    这一度让 `notify()` 形态整个掉出 R7 覆盖）。
+    """
+    args = _split_arguments(span)
+    index = 1 if method in NOTIFY_UI_LEVEL_FIRST_METHODS else 0
+    if index >= len(args):
+        return ""
+    return args[index]
 
 
 def _resolve_identifier_argument(lines: list[str], idx: int, arg: str) -> str | None:
@@ -439,8 +461,8 @@ def check_notify_ui_line(lines: list[str], idx: int) -> tuple[int, str] | None:
     span = _argument_span(lines, idx, m.end(), MAX_NOTIFY_VAR_STATEMENT_LINES)
     if span is None:
         return None
-    # 只看第一个实参（正文）；后面的 popup 是 bool 字面量，不是正文。
-    body_span = _first_argument(span)
+    # 只取正文那一段；popup 是 bool 字面量，不是正文。
+    body_span = _message_argument(span, m.group("method"))
     if check_notify_body(body_span):
         return idx + 1, " ".join(body_span.split())
     resolved = _resolve_identifier_argument(lines, idx, body_span)

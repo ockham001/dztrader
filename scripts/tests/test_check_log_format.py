@@ -42,9 +42,10 @@
 `test_closed_continuation_does_not_borrow_following_literal` 红。
 
 反向验证（R7）：把 `NOTIFY_UI_CALL_RE` 的 `(?:\.|->)` 改成只认 `.`，
-`test_arrow_kv_reported` 红；把 `_first_argument` 换成直接传整个 span，
+`test_arrow_kv_reported` 红；把 `_message_argument` 换成直接传整个 span，
 `test_two_argument_form_is_reported` 红；删掉 `NOTIFY_UI_EXC_TEXT_RE`，
-`test_exception_text_is_reported` 红。
+`test_exception_text_is_reported` 红；把 `NOTIFY_UI_LEVEL_FIRST_METHODS` 清空
+（对所有出口都取第 1 实参），`test_notify_level_first_form_inspects_second_argument` 红。
 
 跑法（被 preflight 的 unittest discovery 自动执行）：
     python3 -m unittest discover -s scripts/tests -k check_log_format
@@ -254,6 +255,20 @@ void f() {
     notify_ui_.error(std::format("流目录创建失败: {}", ec.message()));
 }
 """,
+    # 反例：通用出口 notify(level, msg, popup) —— 正文在**第 2 实参**，第 1 个是级别
+    # 枚举。按第 1 实参判会把 DZ_NOTIFY_ERROR 当正文，正文反而从不被检查
+    # （复审 finding：这一度让 notify() 形态整个掉出 R7 覆盖）。
+    "notify_level_first_kv": """\
+void f() {
+    notify_ui_.notify(DZ_NOTIFY_ERROR, "failed | name=x", false);
+}
+""",
+    # 合规：同一形态的纯 prose 正文（确认没有因为改取第 2 实参而误报级别枚举）
+    "notify_level_first_prose": """\
+void f() {
+    notify_ui_.notify(DZ_NOTIFY_ERROR, "交易库写入失败，正在自动重试", false);
+}
+""",
     # 合规：异常已经变成日志行，正文另写 prose（本票修完后的正确形态）。
     "exception_log_only": """\
 void f() {
@@ -388,6 +403,7 @@ class NotifyUiBodyProseTest(unittest.TestCase):
             "nolint",
             "exception_log_only",
             "commented_out_call",
+            "notify_level_first_prose",
         ):
             with self.subTest(name=name):
                 result = run_checker(NOTIFY_UI_SAMPLES[name])
@@ -437,6 +453,13 @@ class NotifyUiBodyProseTest(unittest.TestCase):
 
     def test_ec_message_is_reported(self) -> None:
         result = run_checker(NOTIFY_UI_SAMPLES["ec_message"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("mini.cpp:2:", result.stdout)
+        self.assertIn("log-format/notify-ui-body", result.stdout)
+
+    def test_notify_level_first_form_inspects_second_argument(self) -> None:
+        # notify(level, msg, popup)：正文是第 2 实参。取错实参会让这个出口整个漏检。
+        result = run_checker(NOTIFY_UI_SAMPLES["notify_level_first_kv"])
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("mini.cpp:2:", result.stdout)
         self.assertIn("log-format/notify-ui-body", result.stdout)

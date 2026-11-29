@@ -81,7 +81,11 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
     //    控制字符/展平唯一, broker_id 非空, intervals > 0 等；契约 td-config §7)
     if (auto err = validate(new_config)) {
         SPDLOG_WARN("td config change rejected | reason=\"validate_error\" msg=\"{}\"", *err);
-        notify_ui_.error(std::format("配置校验失败: {}", *err));
+        // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
+        // （review-checklist §2.6）：`*err` 是 `prose | k=v` 日志形态（如
+        // `account_id charset invalid | account_id="x"`），拼进正文等于把日志行端给用户。
+        // 正文点名**校验范围**（用户据此知道去查哪些字段），具体哪条规则不过留在日志行。
+        notify_ui_.error("交易配置校验未通过，请检查账户与连接参数后重试");
         report_config();
         return;
     }
