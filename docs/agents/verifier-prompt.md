@@ -32,10 +32,18 @@
 审查对象：**已冻结的 commit**，固定点 <base 短 hash>，HEAD = `<HEAD 短 hash>`。
 
 工具路由（本仓读取约定对子代理同样生效）：
-- 文件内容用 `read` 工具（大文件用 offset/limit 分段）；**不要**用 bash 的 `cat` / `sed -n` / `head` / `tail` 读文件；
+- 文件内容用 `read` 工具（大文件用 offset/limit 分段）；
 - 搜内容用 `grep` 工具（或一条 `git grep -n` 扫全仓）；契约与大文档用 `python3 scripts/contract_slice.py`；
 - bash 只用于 `git` / `gh` / `ls` / `python3 scripts/...`；
 - **全量 `git diff <base>...<HEAD>` 只跑一次**（禁止逐文件 `git diff <base> -- <file>`，会成倍放大调用数）；`git diff --stat` 允许一次（确认范围）；怀疑某文件被截断才允许 `git show <sha>:<path>` 一次。
+
+**正例：一次 bash 拿全机械上下文**（比逐条翻文件便宜，也不违反上面任何一条）——把这三件事合成**一条**命令，之后再只做定向查询：
+
+```bash
+git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '===='; gh issue view <N> --json title,body
+```
+
+实测（#541）：两个 verifier 各 135 次工具调用，其中 standards 轴把「全量 diff 只跑一次」跑成了 **8 次**、sed/grep 逐文件翻读 30/62 次——它要的信息一次复合 bash 就能拿全。**先一条命令拿全，再按条定向验证**，是这类只读审查的最省形态；不要用「一条命令做一件事」的方式逐文件推进。
 
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
 - 允许：`git diff` / `git show` / `git log` / `git status` / `git grep` / `gh issue view` / `ls` /
@@ -77,6 +85,7 @@
 
 工具路由（同 §1）：文件用 `read` 工具、搜内容用 `grep` 工具、契约用 `contract_slice.py`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...`；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次）。
+**先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
 
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
@@ -109,6 +118,7 @@
 
 工具路由（同 §1）：文件用 `read` 工具、搜内容用 `grep` 工具、契约用 `contract_slice.py`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...`；`git diff <fixbase>...<fixhead>` 只跑一次。
+**先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
 
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：

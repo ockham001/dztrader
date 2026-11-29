@@ -215,7 +215,7 @@
 - **每个 bash 调用是独立 PID namespace**：跨调用 `ps`/`pgrep` 看不到宿主栈与兄弟调用的进程（为空 ≠ 没在跑）。验证栈用 `run_in_background` 作业持有生命周期、收尾 `job_kill`；杀本沙箱进程用 **`pgrep -x`**（`pgrep -f` 会命中自身命令行）。细节与隔离栈 recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（唯一详述处）。
 - **仓内搜索用 `git grep`**（只扫版本控制内的文件，天然跳过 `build/`、`install/`、`.cache/`）：`grep -rn --include=*` 全仓跑会扫到编译产物与缓存（#253 实测单次 131.8s、`find .cache` 94.2s）。要搜运行产物再显式指定 `.cache/` 路径。
 - **门禁判绿看 `gate: OK` 行或分命令槽**，不要只看 shell 退出码（`wait-ci.sh` 例外：退出码即 CI 结论，别接管道）；管道口径见 [ticket-closeout](docs/agents/ticket-closeout.md) §2、槽位读法见 §8（各自唯一详述处）。
-- 跨调用 `/tmp` 隔离、缓存回退、权限 preset、`.cache/handoff/` 约定见 [ticket-closeout](docs/agents/ticket-closeout.md) §2/§4/§8。
+- **`/tmp` 不跨 bash 调用**：每次调用是独立命名空间，上一调用写的 `/tmp/xxx` 下一次读不到（#541 实测写两张 issue 正文到 `/tmp/*.md`，紧接着 `gh issue create --body-file` 报 `no such file`，只能整份重写 159 行）。**跨调用要用的临时文件一律写仓内 `.cache/` 子树**（gitignore、可跨调用、可跨会话）；`/tmp` 只用于「本次调用内用完即弃」。缓存回退、权限 preset、`.cache/handoff/` 约定见 [ticket-closeout](docs/agents/ticket-closeout.md) §2/§4/§8。
 
 ---
 
