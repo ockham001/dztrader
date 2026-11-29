@@ -43,7 +43,7 @@ export const TOAST_DURATION: Record<ToastLevel, number> = {
 let nextId = 1
 
 export const useToastStore = defineStore('toast', () => {
-  /** 正在显示的条目（最多 TOAST_MAX_VISIBLE 条） */
+  /** 正在显示的条目（瞬态最多 TOAST_MAX_VISIBLE 条 + 常驻最多 TOAST_MAX_PERSISTENT 条） */
   const items = ref<ToastItem[]>([])
   /** 等待补位的条目（可见区满时暂存，队首关闭后依次补位） */
   const queue = ref<ToastItem[]>([])

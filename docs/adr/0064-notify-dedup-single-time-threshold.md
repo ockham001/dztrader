@@ -41,7 +41,7 @@ if (dedup_cooldown_sec_ > 0 && age >= dedup_cooldown_sec_) return std::nullopt; 
 **删除 `dedup_window_sec` 参数与 `set_dedup()`，去重只保留冷却一个时间阈值。**
 
 - `NotifyCache(size_t max_size, int dedup_cooldown_sec = 600)`；
-- `dedup_cooldown_sec <= 0` 表示关闭去重（与原「窗口 `<=0`」的开关语义合并到唯一参数上）；
+- `dedup_cooldown_sec <= 0` 表示**关闭去重**（每条都作为新条目，不折叠）；
 - `WebuiConfig` 删除 `notify_dedup_window_sec`，不再读、不再生成 `notify.dedup_window_sec`；
 - 契约 `notify-ui` 的「dzweb 处理」段改写为单一冷却阈值，并注明该参数已删除；
 - 旧 `webui.json` 里残留的 `dedup_window_sec` 键被 nlohmann 静默忽略，不需要迁移。
@@ -62,6 +62,11 @@ if (dedup_cooldown_sec_ > 0 && age >= dedup_cooldown_sec_) return std::nullopt; 
 - `webui.json` 少一个配置项。已部署实例的旧文件里多出的键被忽略，无需迁移脚本。
 - 契约 `notify-ui` 的「窗口与冷却可配」改为「冷却可配」，判据描述从「窗口内 / 窗口外冷却内」
   两段合并为一段，边界统一为 `age >= cooldown`。
-- ADR 0060 决策 4 的双阈值表述由本 ADR 收敛；ADR 0060/0061 正文一字不改（ADR 一经 Accepted
-  不修改）。
-- 去重开关从「窗口 `<=0`」改为「冷却 `<=0`」——开关能力不变，只是落在唯一参数上。
+- ADR 0060 决策 4 的双阈值表述由本 ADR 收敛；0060/0061 的 **Decision 正文**不修改（ADR 一经
+  Accepted 不修改），由两者的 Status 段 Superseded-in-part 列表反向指向本 ADR。
+- **显式配 `dedup_cooldown_sec <= 0` 的语义变了，升级时需注意**：旧实现的开关在
+  `dedup_window_sec`（`<=0` = 关去重），而 `dedup_cooldown_sec <= 0` 在当时意味着
+  「不设冷却 = 永不作为新条目重现」（即**永远折叠**）；新实现把开关落在唯一参数上，
+  `dedup_cooldown_sec <= 0` = **关闭去重**（每条都是新条目）。默认 600 不受影响，
+  只有显式把冷却配成 0 的实例行为反转；这类配置本就与「持续故障必须能折叠」相悖，属
+  修正而非回退。

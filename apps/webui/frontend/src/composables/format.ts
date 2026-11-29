@@ -14,8 +14,13 @@
  * 时长（秒 → 可读时长）于 #142 迁入本模块：sparkline 的「实际覆盖时长」与历史视图的
  * 「实际覆盖最近 X」是同一个换算，两处各写一份必然在改口径时漂移。
  * 「多久以前」口径由 {@link formatAge} 承担（页文件年龄与顶栏时钟偏差徽章的上次探测时间共用），
- * 带「前」后缀的展示串由 {@link formatAgeAgo} 提供（仪表盘消息面板与顶栏共用同一份取整），
+ * 带「前」后缀的完整展示串由 {@link formatAgeAgo} 提供（仪表盘消息面板用它）；
  * 与覆盖时长不是同一件事（前者向下取整到整档，后者带小数）。
+ *
+ * 注：顶栏 / 监控页仍有各自拼「前」的两处（`topbarNtp.ts` / `MonitorView.vue`），它们复用的是
+ * 同一份取整（`formatAge`），只是后缀没有走 `formatAgeAgo`——后缀是三字常量的重复，不是口径
+ * 重复，故未在本票顺手改（#539 M6 只要求消除视图里的**取整**复制）。
+ * 新代码请直接用 `formatAgeAgo`。
  *
  * 单位与精度（写在契约外的展示约定，改这里就是改全部页面）：
  * - 字节：IEC 1024 进制 `B` / `KiB` / `MiB` / `GiB` / `TiB`；`B` 档取整、其余档固定 1 位小数。
@@ -161,7 +166,8 @@ export function formatCompactSignedMilliseconds(milliseconds: number | null | un
  *
  * 向下取整的整档口径，**不给小数**：它回答的是「大致多久之前」，不是精确时长；四舍五入会
  * 把 14 分 59 秒说成「15 分钟」（与 {@link formatDuration} 的分钟向下取整同一理由）。
- * 由监控页（页文件年龄）与顶栏时钟偏差徽章（上次探测时间）共用，**不得**在视图里各写一份。
+ * 由监控页（页文件年龄）与顶栏时钟偏差徽章（上次探测时间）共用，仪表盘消息面板经
+ * {@link formatAgeAgo} 间接复用同一份取整，**不得**在视图里各写一份。
  */
 export function formatAge(seconds: number | null | undefined): string {
   if (!isFiniteNumber(seconds) || seconds < 0) return UNAVAILABLE_TEXT

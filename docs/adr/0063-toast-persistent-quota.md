@@ -25,10 +25,9 @@ ADR 0060 决策 6 把 toast 定为**即时面**，并给出容量约束「最多
 
 ## Decision
 
-**常驻条目保留独立计数，不占瞬态的 3 条上限；但常驻自身有 3 条上限，超出时关闭最旧的。**
-
-- 瞬态配额：`TOAST_MAX_VISIBLE = 3`，语义不变（超了排队不丢弃）；
-- 常驻配额：`TOAST_MAX_PERSISTENT = 3`，超出时**关闭最旧的一条**（不排队）。
+1. **常驻条目保留独立计数，不占瞬态的 3 条上限。** 瞬态配额 `TOAST_MAX_VISIBLE = 3`，语义不变
+   （超了排队不丢弃）；常驻条目**不**占用这 3 条配额。
+2. **常驻自身有 3 条上限，超出时关闭最旧的一条**（`TOAST_MAX_PERSISTENT = 3`，**不排队**）。
 
 **为什么不用其他方案**：
 
@@ -45,7 +44,9 @@ ADR 0060 决策 6 把 toast 定为**即时面**，并给出容量约束「最多
 - `stores/toast.ts` 新增 `TOAST_MAX_PERSISTENT` / `trimPersistent`；`show()` 在写入常驻
   条目后裁剪，`promoteFromQueue` 的瞬态配额判定不变。
 - ADR 0060 决策 6 的「最多同时 3 条」按本 ADR 补充为「瞬态 3 条 + 常驻 3 条，两个独立配额」；
-  ADR 0060 一字不改（ADR 一经 Accepted 不修改），以本 ADR 为口径补充。
+  0060 的 **Decision 正文**不修改（ADR 一经 Accepted 不修改），由 0060 的 Status 段 Superseded-in-part
+  列表反向指向本 ADR。另：0060 的 Consequences 里一处失效描述已按 #539 M4 修正
+  （`UserManagementView` 的局部 toast 已改走全局 store），属「修正失效描述」例外，非决策变更。
 - 屏幕右下角最坏情况是 6 条卡片（3 瞬态 + 3 常驻），仍是固定上界。
 - 关闭最旧常驻不产生额外通知/日志：它是呈现层的容量裁剪，不是状态变化（契约 notify-ui
   不因此改变 `count`，消息中心也不删条目）。

@@ -862,6 +862,11 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
     // 重建事件 ERROR 通知 (ADR 0042 §3/§4: 坏库改名重建记 ERROR).
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
     EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
+    // #539 M5：坏库重建也是用户可见通知，正文必须是纯 prose（路径/原因/备份名留日志）。
+    EXPECT_EQ(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message.find(" | "),
+              std::string::npos)
+        << "rebuilt notification body must be prose: "
+        << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
     // 新库 schema 完整.
     EXPECT_EQ(
         scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "

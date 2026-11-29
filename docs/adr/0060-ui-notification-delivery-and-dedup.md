@@ -4,7 +4,9 @@
 
 Accepted（2026-11-27，用户当面拍板，承接 5 条 UI 反馈中的第 4、5 条）
 
-Superseded-in-part：[ADR 0061](0061-notify-dedup-cooldown-default.md) 取代本 ADR 决策 4 的「5 分钟冷却」**默认数值**（改为 10 分钟，折叠语义不变）。本 ADR 决策 1/2/3/5/6 与决策 4 的其它内容继续有效。
+Superseded-in-part：[ADR 0061](0061-notify-dedup-cooldown-default.md) 取代本 ADR 决策 4 的「5 分钟冷却」**默认数值**（改为 10 分钟，折叠语义不变）；[ADR 0064](0064-notify-dedup-single-time-threshold.md) 收敛决策 4 余下的「窗口 + 冷却」双阈值结构为单一冷却阈值（删除从未参与判定的窗口参数）；[ADR 0063](0063-toast-persistent-quota.md) 补充决策 6 的「最多同时 3 条」容量口径（瞬态 / 常驻两套独立配额）。本 ADR 决策 1/2/3/5 与决策 4 的其它内容继续有效。
+
+> 本 ADR 正文按「Accepted 不修改」原则保持原样（含决策 4 的双阈值表述与决策 6 的单配额表述）——以上三条后继 ADR 是对应部分的现行口径。另：Consequences 中的一处失效描述已按 #539 M4 修正（`UserManagementView` 的局部 toast 已改走全局 store），属 AGENTS §三「修正失效链接指向与错别字」的例外，未触碰决策内容。
 
 契约同步：《帧契约：UI 通知》payload 追加可选 `count` 字段、「前端义务」改写（阻断式展示 → 常驻展示）；`GLOSSARY.md` 新增「消息中心」「即时提示」「常驻通知」「通知去重」，改写「UI 通知」词条。实现票：通知体系票（T3）。
 

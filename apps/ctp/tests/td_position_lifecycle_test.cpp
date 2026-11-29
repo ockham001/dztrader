@@ -2385,10 +2385,13 @@ TEST_F(TdPositionLifecycleTest, LastErrorSurvivesDisconnectForReview) {
 // 套利会高频触发同类拒单，常驻会把界面堆满）。正文用纯 prose + 关键字段（合约/错误码），
 // 不带日志 `| k=v`。
 //
-// 驱动方式: 四个回调都**先按 OrderRef 查本地单**，查不到就 return（既不写回报也不通知）。
-// 生产里映射由 place_order() 在 ReqOrderInsert 前写入，而那一步需要真 TdApi；本夹具用
-// `seed_order_ref_for_test` 直接注入同一条映射，把会话摆到「下单已发出、柜台拒单回来」
-// 那一刻。这正是生产时序（映射先于回报），不是绕过被测逻辑。
+// 驱动方式（两条路径的入口条件不同，不要混为一谈）:
+// - **下单被拒的两路**（1/2）先按 OrderRef 查本地单，查不到就 return（既不写回报也不通知）。
+//   生产里这条映射由 place_order() 在 ReqOrderInsert 前写入，而那一步需要真 TdApi；本夹具用
+//   `seed_order_ref_for_test` 直接注入同一条映射，把会话摆到「下单已发出、柜台拒单回来」
+//   那一刻。这正是生产时序（映射先于回报），不是绕过被测逻辑。
+// - **撤单被拒的两路**（3/4）不查表：它们不构建委托回报、不需要 order_id，只看
+//   `rsp_info->ErrorID != 0` 就通知，所以用例无需 seed。
 // ============================================================================
 
 /// 一条 CTP 输入委托（`.OrderRef` 与 seed 的 order_ref 一致才走得到通知路径）。
