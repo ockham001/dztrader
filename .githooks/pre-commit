@@ -3,7 +3,7 @@
 #
 # 按 staged 文件触发（目标 <5 秒）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
-#   - apps/ 或 libs/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
+#   - apps/、libs/ 或 strategies/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
 #   - docs/ 与根文档：scripts/check_docs_links.py（工作区全仓扫描）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
@@ -44,6 +44,10 @@ for f in "${staged[@]}"; do
                 *.h|*.hpp|*.c|*.cc|*.cpp) cpp+=("$f") ;;
             esac
             ;;
+        # strategies/ 只触发日志格式检查（#215）：策略代码与 libs/strategy_api 同属
+        # 一个 std::cerr 诊断面。clang-format 的覆盖范围仍是 apps+libs（preflight 的
+        # find 也未含 strategies），两者口径不同是有意的。
+        strategies/*) need_log=1 ;;
     esac
     case "$f" in
         docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
@@ -87,9 +91,9 @@ fi
 
 if [ "$need_log" = 1 ]; then
     if [ -n "$PY" ] && [ -f scripts/check_log_format.py ]; then
-        "$PY" scripts/check_log_format.py apps/ libs/ >/dev/null 2>&1 ||
+        "$PY" scripts/check_log_format.py apps/ libs/ strategies/ >/dev/null 2>&1 ||
             {
-                detail "log format violation (run: python3 scripts/check_log_format.py apps/ libs/)"
+                detail "log format violation (run: python3 scripts/check_log_format.py apps/ libs/ strategies/)"
                 fail=1
             }
     else

@@ -126,7 +126,9 @@ check_log_format() {
     # 直接让 8 个 bar_strategy 测试变红。selftest 用正/反样本锁住这条边界，
     # 防止后续有人「顺手把 reason 加回去」。显式串联：`set -u -o pipefail` 没有 -e。
     "$PYTHON" scripts/check_log_format.py --selftest || return $?
-    "$PYTHON" scripts/check_log_format.py apps/ libs/
+    # 扫描面含 strategies/（#215）：策略代码与 libs/strategy_api 同属一个诊断面，
+    # 原先只扫 apps/ libs/ 会让策略自己的 stderr 文案整片掉出门禁。
+    "$PYTHON" scripts/check_log_format.py apps/ libs/ strategies/
 }
 
 check_clang_format() {
@@ -424,7 +426,7 @@ check_frontend() {
 # ---- 执行 ----------------------------------------------------------------
 
 echo "preflight: python=$PYTHON clang-format=$CF ($CF_VERSION)"
-run_step "log format (apps/ libs/)" check_log_format
+run_step "log format (apps/ libs/ strategies/)" check_log_format
 run_step "clang-format 21.x dry-run (libs apps)" check_clang_format
 run_step "docs links" check_docs_links
 run_step "test portability + temp-dir isolation" check_test_portability

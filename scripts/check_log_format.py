@@ -38,8 +38,15 @@ prose** —— 它是异常兜底日志格式串的 prose 部分；第二实参 
 
 不在本 lint 范围的其余部分：策略输出等面向用户的展示文案。
 
+**扫描范围**（#215）：`apps/` + `libs/` + `strategies/`。`strategies/` 是策略实现的落地处
+（当前只有 `strategies/demo`），与 `libs/strategy_api`（header-only 框架）同属策略面的
+`std::cerr` 诊断出口——只扫前两者时，策略自己写的 stderr 文案不在门禁内（现状 2 处，均已
+合规；扩面是防回归，不是清债）。`strategies/demo/tests/` 同为扫描对象，但那里目前只有
+对输出文本的**断言**（`any_line("[error] ", "reason=…")`），不含日志调用站点，所以这层
+覆盖是「形态上在范围内」，不等于测试断言本身被校验。
+
 用法:
-  python scripts/check_log_format.py apps/ libs/
+  python scripts/check_log_format.py apps/ libs/ strategies/
   python scripts/check_log_format.py --selftest     # 只跑规则自测（正/反样本）
   python scripts/check_log_format.py --help
 
@@ -148,7 +155,23 @@ BANNER_RE = re.compile(r'^={5,}|^-{5,}|\*{5,}')
 #     `reason=negative_volume` 锁定这一点。
 #   - `name/path/target/value/message=` 同理：可能是标识符也可能是自由文本，排除。
 #     （`message=` 在本仓多为 UI 文案/结构化消息字段，不按日志 k=v 规则强制引号。）
-# 纳入规则的 key，其全部现存站点在启用时都已核对过取值来源（见 #266 issue 的 AC）。
+#
+# **`value=` 为何仍排除（#215 重审）**：#215 的 AC 曾要求「合成一个 `value={}` 用例变红」，
+# 但把它加进本规则会让**全部 19 处现存站点误报**，故维持排除：
+#   - 15 处实参是**数字**（`dt_formatter.h` ×7、`td_row_json.cpp` ×4、
+#     `md_api_subscribe.cpp` ×2、`series_internal.h` ×1、`config_file.h` ×1）——
+#     AGENTS §四「ID/数字/枚举不加引号」，加引号才是违规；
+#   - 4 处**运行期已经加过引号**（`config.h` 的 `throw_*` 传 `describe_value` /
+#     `describe_string` 的产物 ×3、`manager.h` 的 `run_param_set` 传 `quote_log_value()`
+#     的结果 ×1）。其中字符串实参最典型：`describe_string("a b")` 已返回 `"a b"`（含引号），
+#     静态再加一层会打出 `value=""a b""`，与 #162 的 HARD 命中（`value={}` 打出
+#     `value=a=b`）是同一类 JSON/日志解析破坏。`bar_strategy_config_test.cpp` 的
+#     `value="a/b"` / `value=[]` 断言锁定了运行期这一层的实际输出。
+# 即 #215「为什么必须做」举的 `param set tag a=b` 场景，**已由 `manager.h` 的
+# `quote_log_value()` 在运行期修好**，静态规则是多余的、且必然误报。
+# 同 `reason=` 一样，`value=` 的引号仍需人工判断——这正是 AGENTS §四「两类用法混用的 key
+# 不在机械规则内」的既定口径。纳入规则的 key，其全部现存站点在启用时都已核对过取值来源
+# （见 #266 issue 的 AC）。
 FREE_TEXT_KEYS = ("error", "err", "detail", "msg", "exception", "what", "text")
 UNQUOTED_FREE_TEXT_RE = re.compile(r'(?<![\w"])(' + "|".join(FREE_TEXT_KEYS) + r')=\{\}')
 
@@ -168,6 +191,11 @@ SELFTEST_CASES: list[tuple[str, set[str]]] = [
     ("intent rejected | instrument={} intent={} reason={}", set()),
     ("db rebuilt | path={} reason={} backup={}", set()),
     ("changed | name={} target={} value={} message={}", set()),
+    # `value=` 单独锁一道（#215 重审）：数字实参（`dt_formatter.h` / `td_row_json.cpp` 等
+    # 15 处）与「运行期已加引号」的 helper 产物（describe_value/describe_string/
+    # quote_log_value，共 4 处）都不能被静态规则要求再加引号。见 FREE_TEXT_KEYS 上方注释。
+    ("invalid config | field={} value={} range={}", set()),
+    ("param changed | name={} value={} instruments={}", set()),
     # 不相关 key：ID/数字/枚举
     ("placed | order_id={} error_id={}", set()),
     ("frame | type={} state={} ret={} count={}", set()),
@@ -556,7 +584,7 @@ def main() -> int:
         "paths",
         nargs="*",
         type=Path,
-        help="待扫描的目录或文件（如 apps/ libs/）；--selftest 时可省略",
+        help="待扫描的目录或文件（如 apps/ libs/ strategies/）；--selftest 时可省略",
     )
     parser.add_argument(
         "--extensions",
