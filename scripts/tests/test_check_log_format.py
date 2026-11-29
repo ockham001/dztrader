@@ -47,6 +47,17 @@
 `test_exception_text_is_reported` 红；把 `NOTIFY_UI_LEVEL_FIRST_METHODS` 清空
 （对所有出口都取第 1 实参），`test_notify_level_first_form_inspects_second_argument` 红。
 
+## 扫描面（#215，`ScanScopeTest`）
+
+锁 preflight 与 pre-commit 的扫描面含 `strategies/`。两条断言都必须**能失败**
+（`docs/unit-test-standard.md` §1.1）：hook 侧真实跑一次 hook 进程、用桩检查器记录
+「有没有被调用、传了什么」；preflight 侧按 shell 词法切实参表。**不要退回子串匹配源码**——
+把实参改成 `"apps/" "libs/"` 真正丢掉 strategies/ 时，子串口径仍会全绿（#215 审查实测）。
+
+反向验证（扫描面）：把 preflight / pre-commit 的 `strategies/` 实参删掉，
+`test_preflight_passes_strategies_to_log_check` / `test_hook_runs_log_check_for_staged_strategies_file`
+各自红；删掉 hook 的 `strategies/*) need_log=1` 触发行，hook 组同样红。
+
 跑法（被 preflight 的 unittest discovery 自动执行）：
     python3 -m unittest discover -s scripts/tests -k check_log_format
     python3 scripts/tests/test_check_log_format.py -v
@@ -56,6 +67,8 @@
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -301,38 +314,106 @@ def run_checker(source: str) -> subprocess.CompletedProcess[str]:
         )
 
 
+def log_check_paths(script_text: str) -> list[list[str]]:
+    """从 shell 脚本里切出 `check_log_format.py` 的扫描实参表（每个调用一项）。
+
+    按**词法**处理引号，而不是对源码做子串匹配：`... apps/ libs/` 与
+    `... "apps/" "libs/"` 是同一个行为的两份写法，子串口径会给后者判红（误报）；
+    而真正的收窄（删掉 `strategies/`）在子串口径下又可能静默通过（漏报）。
+    返回的每一项是该调用的路径实参列表；`--selftest` 那种不带路径的调用返回空表。
+    """
+    calls: list[list[str]] = []
+    for raw in script_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("#") or "check_log_format.py" not in stripped:
+            continue
+        # 从脚本名之后切到行尾，按空白/引号分词；`>...` 与 `||` 之后的部分不算实参。
+        tail = stripped.split("check_log_format.py", 1)[1]
+        tail = re.split(r">|\|\||2>", tail, maxsplit=1)[0]
+        tokens = re.findall(r'"([^"]*)"' + r"|'([^']*)'" + r"|(\S+)", tail)
+        args = [a or b or c for a, b, c in tokens]
+        calls.append([a for a in args if a.endswith("/") or "/" in a])
+    return calls
+
+
+def run_hook(staged: list[str]) -> list[str]:
+    """真实跑一次 `.githooks/pre-commit`，返回它调用检查器时传的路径实参。
+
+    桩检查器把实参写进文件，因此断言的是**hook 的行为**（是否调用、传了什么），
+    而不是 hook 源码里写没写某段字符串——后者在调用形态变化后会静默失效
+    （`docs/unit-test-standard.md` §1.1「断言能失败」）。
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        hook_dir = repo / ".githooks"
+        hook_dir.mkdir()
+        shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit", hook_dir / "pre-commit")
+        (repo / "scripts").mkdir()
+        record = repo / "args.txt"
+        # 桩：被调用时把路径实参追加记录。realpath 取的名字就叫 check_log_format.py。
+        stub = repo / "scripts" / "check_log_format.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, pathlib\n"
+            f"p = pathlib.Path({str(record)!r})\n"
+            "prev = p.read_text() if p.exists() else ''\n"
+            "p.write_text(prev + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        # staged 文件必须真实存在才能进 index（`git add -N` 不认不存在的路径）。
+        # 内容无关紧要：日志段只看名字，clang-format 段对 strategies/ 不触发。
+        for name in staged:
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("void f() {}\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(repo)], capture_output=True, check=False)
+        subprocess.run(["git", "-C", str(repo), "add"] + staged,
+                       capture_output=True, check=False)
+        # hook 只做诊断输出；失败与否由「桩检查器有没有被调用」体现，不看退出码。
+        subprocess.run(
+            ["bash", str(hook_dir / "pre-commit")],
+            capture_output=True, text=True, cwd=str(repo),
+        )
+        self_record = record.read_text(encoding="utf-8") if record.exists() else ""
+        if not self_record:
+            return []
+        return [" ".join(line.split()) for line in self_record.splitlines() if line.strip()]
+
+
 class ScanScopeTest(unittest.TestCase):
     """扫描面必须含 strategies/（#215）：策略代码的 stderr 诊断与 libs/strategy_api 同属一个面。
 
-    只扫 `apps/` + `libs/` 时，`strategies/demo` 的 `std::cerr` 文案整片掉出门禁——这是
-    #215 重审后**唯一仍然真实**的残留缺口（规则本体已由 #266 落地）。这里断言 preflight
-    与 pre-commit 的调用参数，别让后人「收窄扫描面」时无声无息地把它退回去。
+    只扫 `apps/` + `libs/` 时，`strategies/demo` 的 `std::cerr` 文案掉出门禁——这是 #215
+    重审后**唯一仍然真实**的残留缺口（规则本体已由 #266 落地）。
+
+    两条断言都必须**能失败**（`docs/unit-test-standard.md` §1.1）：
+    - hook 侧跑真实 hook 进程，用桩检查器记录它是否被调用 —— 断言行为，不是断言脚本文本；
+    - preflight 侧按 shell 词法切出实参表再判，而不是对源码做子串匹配：子串口径既会被
+      空白/引号变化误伤，也会在调用形态变了之后静默通过（#215 审查实测：把实参改成
+      `"apps/" "libs/"` 真正丢掉了 strategies/，子串版仍全绿）。
     """
 
-    def test_preflight_scans_strategies(self) -> None:
+    def test_hook_runs_log_check_for_staged_strategies_file(self) -> None:
+        self.assertEqual(
+            run_hook(["strategies/demo/stg_demo_strategy.cpp"]),
+            ["apps/ libs/ strategies/"],
+            "pre-commit 未在 strategies/ 的 staged 文件上触发日志检查",
+        )
+
+    def test_hook_does_not_run_log_check_for_docs_only_change(self) -> None:
+        # 反例（防「恒真」）：只有文档改动时日志检查不该被拉起来。少了这条，上面那条
+        # 在 hook 无条件跑检查的退化实现下也会通过。
+        self.assertEqual(run_hook(["docs/agents/review-checklist.md"]), [])
+
+    def test_preflight_passes_strategies_to_log_check(self) -> None:
         text = (REPO_ROOT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
-        calls = [line for line in text.splitlines()
-                 if "check_log_format.py apps/" in line and "--selftest" not in line]
-        self.assertTrue(calls, "preflight.sh 里找不到 check_log_format.py 的扫描调用")
-        for line in calls:
-            self.assertIn("strategies/", line,
-                          f"preflight 的 log format 扫描面漏了 strategies/: {line.strip()}")
-
-    def test_pre_commit_hook_scans_strategies(self) -> None:
-        text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
-        calls = [line for line in text.splitlines()
-                 if "check_log_format.py apps/" in line]
-        self.assertTrue(calls, "pre-commit 里找不到 check_log_format.py 的扫描调用")
-        for line in calls:
-            self.assertIn("strategies/", line,
-                          f"pre-commit 的 log format 扫描面漏了 strategies/: {line.strip()}")
-
-    def test_pre_commit_triggers_on_strategies_paths(self) -> None:
-        # 光把参数写对不够：hook 按 staged 路径决定**是否**跑，`strategies/*` 不触发时
-        # 参数里写什么都不执行。这一条锁住触发侧。
-        text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
-        self.assertIn("strategies/*) need_log=1", text,
-                      "pre-commit 未在 strategies/ 的 staged 文件上触发日志检查")
+        invocations = [paths for paths in log_check_paths(text) if paths]
+        self.assertTrue(invocations, "preflight.sh 里找不到 check_log_format.py 的扫描调用")
+        for paths in invocations:
+            self.assertIn("strategies/", paths,
+                          f"preflight 的 log format 扫描面漏了 strategies/: {paths}")
 
 
 class PushNotificationProseTest(unittest.TestCase):
