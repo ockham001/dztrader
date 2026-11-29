@@ -61,8 +61,19 @@
 
 ## 备选入口
 
-`diagnosing-bugs`（疑难 bug）｜`research`（后台调研成文）｜`prototype`（设计探查，经 `handoff` 双向桥接）｜`triage`（外部 issue 分诊）。
+`diagnosing-bugs`（疑难 bug）｜`research`（后台调研成文）｜`prototype`（设计探查，经 `handoff` 双向桥接）｜`triage`（外部 issue 分诊）｜`improve-codebase-architecture`（代码库健康巡检：扫 deepening 候选 → 出 HTML 报告 → 选定后进 `grilling`）。**没有新业务要开发、只想让代码库让 agent 更好操作时走这条**，它是主线之外的 upkeep 路径，不产出 spec 也不产出票。
 
 ## 维护节奏
 
 技能用 `npx skills@latest update` 更新（新增技能需重跑 `add`）；opencode 版本对比 [changelog](https://opencode.ai/changelog)；`doctor` 子代理体检；clang-format / conan 为固定版本，本地与 CI 保持一致（升级时同一次提交改两边）。
+
+**技能版本是隐式依赖**：`docs/agents/` 下 `issue-tracker.md` / `triage-labels.md` / `domain.md` 是 `/setup-matt-pocock-skills` 输出的**派生文档**，技能升级后要按上游模板的 delta 手工补，**不要重跑那个技能**（它会拿几百行的 seed 模板覆盖本仓已定制的长篇——`ticket-closeout.md` 54 KB、`issue-tracker.md` 7 KB；它是"从零配置"入口，不是"升级同步"入口）。
+
+升级后核对步骤：
+
+1. `npx skills@latest update` → 记下新 `ref` 与 `commit`（`~/.agents/.skill-lock.json`）；
+2. 拉上游同版本 tag 的 `skills/engineering/setup-matt-pocock-skills/` 目录，与本仓三份派生文档逐节比对；
+3. 只把**行为口径变化**（命令、判据、模板结构）抄进本仓文档，措辞/示例不抄；
+4. 记住本仓的派生文档常**领先于**上游模板：`ticket-closeout.md` / `verifier-prompt.md` 的规则大多来自本仓实测复盘（#265/#289/#309/#424/#465 等），上游没有。冲突时以本仓实测为准，把上游 delta 里确实更优的部分吸收进来。
+
+版本锚（升级时更新此处）：**当前 `mattpocock/skills` v1.3.2，commit `d1478fc`，27 个技能**。
