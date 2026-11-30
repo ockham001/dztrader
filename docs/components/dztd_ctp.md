@@ -75,7 +75,7 @@
 - **主线程同步装载**：登录频率低、当日行量级小，同步装载消除"装载 / 重放"竞态；热路径不查库（读连接归装载与只读查询方，写归 Writer 线程）。
 - **内存只保留当日**：订单最新态、成交去重键、**每单成交累计（均价）**、OrderRef 映射、当前持仓 / 资金。历史增长不影响进程内存。
 - **均价基准重建**：装载当日成交后按 `order_id` 聚合 `Σ价×量 / Σ量` 播种 `OrderTradeAvgTracker`，并用该聚合值覆盖装载委托的 `avg_price`（当日无成交的委托保留库内值），见下节「成交均价」。
-- **OrderRef / 撤单定位重建（#553）**：`OrderRefMap` 是进程内内存映射，td 进程重启后为空。装载时从当日委托行重建（`seed_order_ref_map`）：`order_ref` / `OrderSysID` → 既有 `order_id` 的映射（CTP 重放旧委托时复用原 `order_id`，不再被误判为外部单）、策略标识回填，以及**撤单定位上下文**（`OrderRef` / `OrderSysID` / `ExchangeID` / `InstrumentID`；`FrontID`/`SessionID` 会话级字段不持久化，留 0）。因此重启前的挂单仍可撤——定位走与会话无关的方式 A。只重建本地单：外部单不属于本系统发出的委托，不参与撤单映射。
+- **OrderRef / 撤单定位重建（#553）**：`OrderRefMap` 是进程内内存映射，td 进程重启后为空。装载时从当日委托行重建（`rebuild_order_mappings`）：`order_ref` / `OrderSysID` → 既有 `order_id` 的映射（CTP 重放旧委托时复用原 `order_id`，不再被误判为外部单）、策略标识回填，以及**撤单定位上下文**（`OrderRef` / `OrderSysID` / `ExchangeID` / `InstrumentID`；`FrontID`/`SessionID` 会话级字段不持久化，留 0）。因此重启前的挂单仍可撤——定位走与会话无关的方式 A。只重建本地单：外部单不属于本系统发出的委托，不参与撤单映射。重建只在内存映射为空（进程重启）时执行：盘中重连的映射被保留且比异步持久化的库行新，不得被旧行覆盖。
 
 ### 成交均价
 

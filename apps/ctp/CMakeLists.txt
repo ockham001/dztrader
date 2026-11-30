@@ -282,7 +282,7 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_report_filter.cpp)
     endif()
     # td_day_load_test 需要 td_day_load.cpp + dztdstore (schema migration, 独立只读连接)
-    # + td_account_session_pure.cpp (#553: seed_order_ref_map 重建 OrderRefMap/CancelContext)
+    # + td_account_session_pure.cpp (#553: rebuild_order_mappings 重建 OrderRefMap/CancelContext)
     if(testname STREQUAL "td_day_load_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_day_load.cpp
             td/td_account_session_pure.cpp)
@@ -303,7 +303,7 @@ foreach(testfile ${TD_CTP_TESTS})
     # + td_report_filter.cpp + td_day_load.cpp (进程内组装: PersistWriter 真线程 + ReportFilter
     # + TdIngestGate) + 链 dztdstore
     # TdIngestGate 由 dztrading 库提供（SDK 与 dzweb 共用的纯逻辑组件）。
-    # td_account_session_pure.cpp: td_day_load.cpp 的 seed_order_ref_map (#553) 调 OrderRefMap.
+    # td_account_session_pure.cpp: td_day_load.cpp 的 rebuild_order_mappings (#553) 调 OrderRefMap.
     if(testname STREQUAL "td_data_sync_integration_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_persist_writer.cpp td/td_persist_rows.cpp td/td_report_filter.cpp
