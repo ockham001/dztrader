@@ -9,6 +9,7 @@ import stylelint from 'stylelint'
 import { readFileSync } from 'node:fs'
 
 import { scanInlineStyleViolations } from './scripts/inline-style-scan.mjs'
+import { focusRingExemption, killsFocusRing } from './scripts/focus-ring-scan.mjs'
 
 const { report: utilsReport } = stylelint.utils
 
@@ -298,4 +299,61 @@ const ruleNoGlobalDsShadow = {
   },
 }
 
-export default [ruleTokenLiteral, ruleNoDsNamespace, ruleNoInlineStyleLiteral, ruleNoGlobalDsShadow]
+/* ===== dz/focus-ring =====
+   拦「把键盘焦点指示关掉、却没有替代环」的规则（#332）。
+
+   背景（#324 22 条复核推翻前提后发现的真实缺口）：全仓曾有 10 处 `outline: none`，只把
+   边框换成 `--border-neutral-l1`（12% 灰）/ `--border-neutral-l2`（18% 灰）——压在页面/
+   卡片底上实测 1.16–1.57:1，对键盘用户几乎不可见（WCAG 2.4.7 可见焦点、1.4.11 非文字
+   指示 ≥3:1）。而没被这些规则命中的元素仍是浏览器 UA 环，两个主题下都清晰 —— 桥面坏、
+   河好，于是缺陷一直没人发现：**「焦点环坏了」在 22 条评审里被写成全局问题，实际是局部**。
+
+   判据（逐条规则）：
+     - 规则里出现 `outline: none|0|<0 ...>` / `outline-style: none|hidden` /
+       `outline-width: 0` → 视为「关掉焦点环」；
+     - 除非同一条规则或**紧邻的前置注释块**里写了 `dz-focus-ring-ok: <非空理由>`。
+       实现上沿 `rule.prev()` 连续走注释节点，遇到任何非注释节点（下一条规则、at-rule）
+       即停：不给「几十行之外的注释」误发豁免。postcss 不把空行当节点，所以空行断开
+       不算边界——这条规则不需要那个额外概念。
+     - 注释里的 `outline: none` 不算（postcss 把注释当独立节点，天然跳过）。
+
+   **为什么必须要求「理由」而不是只要求「有替代」**：`.ds-input input { outline: none }`
+   的替代环画在**父级** `.ds-input` 上，任何逐规则的机械判定都看不到这层关系；而放行
+   一条「看起来有替代」的规则，等于给所有嵌套组件开一个静默豁免口。所以口径是：
+   要么删掉（全站 `:focus-visible` 环接管），要么写明为什么这里必须抑制 + 环在哪。
+   豁免集合由 `focusRing.spec.ts` 逐条 pin 住（新增豁免会让 spec 红）。
+
+   已知边界：只看 `outline` 一族，不看 `box-shadow`——本项目禁止用 box-shadow 冒充焦点环
+   （componentsCss.spec.ts 有断言），故不需要在插件里重复。 */
+const ruleFocusRing = {
+  ruleName: 'dz/focus-ring',
+  rule: (primary) => {
+    return (root, result) => {
+      if (primary !== true) return
+      root.walkRules((rule) => {
+        if (!killsFocusRing(rule)) return
+        if (focusRingExemption(rule) !== null) return
+        const selectors = (rule.selectors ?? []).join(', ')
+        utilsReport({
+          result,
+          ruleName: 'dz/focus-ring',
+          message:
+            `关掉了键盘焦点指示（outline: none/0）却没有替代环 —— 全站 :focus-visible 环` +
+            `（layout.css）本该接管，删掉这条声明即可；若环确由外层绘制，写 ` +
+            `\`/* dz-focus-ring-ok: <环画在哪>*/\` 显式豁免` +
+            (selectors ? ` [${selectors}]` : ''),
+          node: rule,
+        })
+      })
+    }
+  },
+}
+
+export default [
+  ruleTokenLiteral,
+  ruleNoDsNamespace,
+  ruleNoInlineStyleLiteral,
+  ruleNoGlobalDsShadow,
+  ruleFocusRing,
+]
+

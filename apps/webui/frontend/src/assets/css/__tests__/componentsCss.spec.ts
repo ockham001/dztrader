@@ -153,21 +153,33 @@ describe('#379 隐藏控件：input 不得被 display: none 摘出无障碍树',
   })
 })
 
-describe('#379 焦点环：画在视觉控件上，且不依赖 :has()', () => {
+describe('#379 焦点环：画在视觉控件上，且 :has() 使用受控', () => {
   it('三处焦点环都走相邻兄弟选择器（Firefox 78 可用），并给出可见 outline', () => {
     for (const { input, visual } of CONTROLS) {
       const selector = `${input}:focus-visible + ${visual}`
       const rules = rulesDeclaring(selector, 'outline')
       expect(rules, `${selector} 缺少 outline 规则`).toHaveLength(1)
-      expect(decl(rules[0], 'outline')).toBe('auto')
-      expect(decl(rules[0], 'outline-offset')).toBe('var(--spacer-2)')
+      // #332：这里只锁**结构**（环由相邻兄弟选择器 + outline 画出，Firefox 78 可用）
+      // 与「已从 UA 的 `auto` 转向作者态环」。token 名、宽度、offset 的具体取值由
+      // focusRing.spec.ts 的 RING_* 常量单点守 —— 两处都断言同一串值时，改法要改两遍，
+      // 漏改一处还会给出互相矛盾的失败信息，所以这里只断言「不是 auto」。
+      expect(decl(rules[0], 'outline'), `${selector} 的环必须从 UA auto 转为作者态环（#332）`).not.toBe(
+        'auto',
+      )
+      expect(decl(rules[0], 'outline'), `${selector} 的环必须用 token`).toMatch(/var\(--[a-z0-9-]+\)/)
     }
   })
 
-  it('焦点指示不得依赖 :has()：任何 :focus-visible 选择器里都不出现 :has(', () => {
+  it('焦点指示不得**只**依赖 :has()：唯一例外逐条列出，新增会让本条立刻红', () => {
     // 本仓无 browserslist，Vite 5 默认 target 到 firefox78，而 :has() 需要 121+。
     // 用 :has() 做焦点环 = 在老 Firefox 上焦点完全不可见，且**没有任何报错**。
     // （`:has(input:checked)` 用于选中态不在此限：那条降级后只是少个配色，控件仍可操作。）
+    //
+    // #332 的唯一例外：`.ds-input:has(input:focus-visible)` 的环画在**不可聚焦的包裹层**
+    // 上，兄弟选择器够不到这层关系，所以用 :has + @supports 双写降级
+    // （`@supports not selector(:has(*))` 里用 :focus-within，老浏览器仍画环）。
+    // 该例外逐条列出，新增 :has 焦点规则会让本条立刻红。
+    const ALLOWED_HAS_FOCUS = ['.ds-input:has(input:focus-visible)']
     const offenders: string[] = []
     let focusRules = 0
     root.walkRules((rule) => {
@@ -175,15 +187,18 @@ describe('#379 焦点环：画在视觉控件上，且不依赖 :has()', () => {
         const selector = raw.trim()
         if (!selector.includes(':focus-visible')) continue
         focusRules++
-        if (selector.includes(':has(')) offenders.push(selector)
+        if (selector.includes(':has(') && !ALLOWED_HAS_FOCUS.includes(selector)) {
+          offenders.push(selector)
+        }
       }
     })
     expect(focusRules, '没有任何 :focus-visible 规则，本段护栏已失效').toBeGreaterThanOrEqual(3)
     expect(offenders).toEqual([])
   })
 
-  it('焦点环不自造第二套颜色：不写 outline-color / box-shadow（#332 定稿后再统一收敛）', () => {
-    // 写死颜色会与 #332 的 token 化方案打架，也会在浅色主题下退化成不可见的近色描边
+  it('焦点环不自造第二套颜色：不写 outline-color / box-shadow', () => {
+    // 写死颜色会与全站焦点环 token（--border-focus）打架，也会在某个主题下退化成
+    // 不可见的近色描边。这条在 #332 落地后从「等 #332 定稿」变成永久不变量。
     for (const { input, visual } of CONTROLS) {
       const selector = `${input}:focus-visible + ${visual}`
       for (const rule of rulesWithSelector(selector)) {
@@ -193,15 +208,21 @@ describe('#379 焦点环：画在视觉控件上，且不依赖 :has()', () => {
     }
   })
 
-  it('.ds-check 的焦点态恢复 color 继承：否则 UA 的 auto 环取 --text-onbrand 的白，浅色主题看不见', () => {
-    // 浏览器实测：.ds-check__box 的 color 是 #FFFFFF（为画白勾），outline: auto 的环色跟着
-    // color 走 → 白底白环，等于没有焦点指示。这一条锁住修复不被「精简掉看起来没用的一行」。
+  it('.ds-check 的焦点态不再需要 color: inherit（环色与 color 解耦）', () => {
+    // #379 的原始缺陷：UA 的 `outline: auto` 按 `color` 着色，而 .ds-check__box 为了画白勾
+    // 把 color 定成了 --text-onbrand（#FFFFFF）→ 浅色主题下白底白环。
+    // #332 把环改成显式 token（--border-focus）后，环色不再取决于 color，补丁可以删掉。
+    // 本条锁「补丁不要回来」：回来意味着又出现了依赖 color 的环。
+    // 断言**全部**匹配规则都不改 color，而不是只看第一条：只看第一条时，再追加一条
+    // `color: inherit` 的规则会让本条依旧绿（层叠里它生效），"锁住补丁不要回来"就失效了。
     const selector = '.ds-check input:focus-visible + .ds-check__box'
-    const colored = rulesDeclaring(selector, 'color')
-    expect(colored.length, `${selector} 缺少 color: inherit`).toBeGreaterThan(0)
-    expect(decl(colored[colored.length - 1], 'color')).toBe('inherit')
-    // 单选圆点不需要：.ds-radio__dot 的 color 未被改写，本就继承 --text-default
-    expect(decl(rulesWithSelector('.ds-radio input:focus-visible + .ds-radio__dot')[0], 'color')).toBeUndefined()
+    const checkColor = rulesWithSelector(selector).map((rule) => decl(rule, 'color')).filter(Boolean)
+    expect(checkColor, `${selector} 不应再改 color（环色已与 color 解耦）`).toEqual([])
+    // 单选圆点同理
+    const radioColor = rulesWithSelector('.ds-radio input:focus-visible + .ds-radio__dot')
+      .map((rule) => decl(rule, 'color'))
+      .filter(Boolean)
+    expect(radioColor, '.ds-radio__dot 不应改 color').toEqual([])
   })
 
   it('开关的环画在 __track 上，且该 track 焦点态是胶囊形（否则 36×20 的胶囊开关套一圈直角框）', () => {

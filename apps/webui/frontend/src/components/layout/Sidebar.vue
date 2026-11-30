@@ -394,6 +394,16 @@ function openAbout(): void {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-4);
+  /* #332：键盘焦点环画在元素**外**（2px outline + 2px offset = 外扩 4px），而本容器是
+     `overflow-y: auto` 的滚动区——零 padding 时它会把 nav-link 左/右/上三段环直接切掉
+     （真机实测：全站 99 处被裁的焦点位里 96 处都在这里）。把 padding 补到 ≥ 外扩量
+     就能让环完整落在滚动区的 padding box 里；负 margin 抵消 padding 占的布局空间，
+     所以**视觉零位移**（padding 4px + margin -4px：内容盒位置与尺寸都不变）。
+     用 --spacer-4（=4px）而不是 --spacer-2：环外扩 = offset(2px) + outline-width(2px)，
+     恰好 4px。这两个值任一变大，这里也要跟着变大——focusRing.spec.ts 有断言钉住
+     「padding ≥ 环外扩量」这层关系。 */
+  padding: var(--spacer-4);
+  margin: calc(-1 * var(--spacer-4));
 }
 
 .sidebar-nav {

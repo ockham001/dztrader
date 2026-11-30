@@ -65,8 +65,7 @@
   box-shadow: var(--shadow-lg);
   text-decoration: none;
   white-space: nowrap;
-  /* #332 未落地前，全站没有 :focus-visible 体系；这里只给 skip link 自己一条可见的
-     聚焦态（它本来就只在聚焦时出现，这是它的全部存在方式），不铺开到其它控件。 */
+  /* 聚焦态由下方全站 :focus-visible 环规则负责（#332），这里只负责「出现」。 */
   transform: translateY(-200%);
   transition: transform 120ms ease;
 }
@@ -75,6 +74,56 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .ds-skip-link { transition: none; }
+}
+
+/* ===== 全站键盘焦点环（#332）=====
+   `:focus-visible` 而非 `:focus`：鼠标点击按钮/输入框**不**画环，只有键盘导航（Tab、
+   方向键）和程序化聚焦才画——这是 #332 AC4「不改变鼠标点击时的观感」的机械实现。
+
+   为什么需要它：`components.css` 曾有 6 处把 UA 环 `outline: none` 关掉，只把 1px 边框
+   换成 `--border-neutral-l1/--border-neutral-l2`（12%/18% 灰）。对键盘用户来说那不是
+   「焦点位置」，是「边框略微变了一下」；WCAG 2.4.7 要求可见焦点指示、1.4.11 要求非文字
+   指示对比度 ≥3:1，而这两档灰压在页面/卡片底上实测只有 1.16–1.57:1（浅色 1.16–1.25、
+   深色 1.28–1.57）。没被这些规则命中的元素则仍是 UA 默认环——桥面是坏的、河是好的，
+   属局部缺陷而非全局缺陷。
+
+   `outline` 而非 `box-shadow` / `border`：outline 不占盒模型、不触发重排，且跟随元素的
+   border-radius（Chrome 94+）。不用 `border` 的实质理由：加粗边框会让元素尺寸变化
+   （除非用负 margin 抵消），焦点一出现就重排；不用 `box-shadow` 的理由是本仓阴影
+   已有独立 token 语义（--shadow-overlay 等），拿它表达焦点等于复用一套无关的视觉语言。
+
+   **offset 取正（2px）：环画在元素**外**面。** 这一条是真机复核改出来的，两个方向都试过，
+   结论是「外环 + 修掉裁切源」，不是「内环规避裁切」：
+
+   1. **内环（负 offset）不可接受**：环落在元素自己的填充色上。实测本仓的填充控件——
+      浅色 `.ds-btn--primary`（--bg-invert #262626）上 ink 环只有 **1.18:1**、深色同款
+      **1.00:1**（完全消失）、`.ds-btn--brand` 2.66:1、勾选态 `.ds-check__box` 2.66:1、
+      深色勾选态开关 2.42:1。这比本票要修的原始缺陷（12%/18% 灰边框 1.16–1.57:1）还差，
+      等于把问题从「边框太淡」换成「焦点环贴着色块看不见」。负 offset 的唯一好处是躲开
+      祖先裁切——用错的代价换来的好处不值得。
+   2. **外环的观测底是页面**（--bg-base-default / --bg-card / 三级底），实测 14.23–17.93:1
+      （浅）与 8.23–14.23:1（深），全程远超 4.5:1；被 `tokenContrast.spec.ts` 的
+      `focus-ring-on-*` 三条钉住。
+   3. **外环的唯一失败面是 `overflow` 祖先裁切**，本仓只有两处需要处理，两处都在
+      Playwright 逐页 Tab 扫描里定位到、修复后复扫确认：
+      · `.sidebar-nav-scroll`：零 padding 的滚动容器，修前单主题 6 页扫描里 99 个被裁
+        焦点位中 96 个都在这里（侧栏导航 = 键盘用户的主路径）。修法是给它补 padding
+        到环外扩量、再用负 margin 抵消布局空间（视觉零位移）。
+      · 顶栏 `.topbar__notify` / `.topbar__theme`：28px 按钮居中在 32px 顶栏里，上沿
+        距视口 1.5px，外环上半圈被 workspace 的 overflow 切掉，真机上是开口的「[」形。
+        这两枚单独内缩（背景 transparent，环压在顶栏底色上，无对比度代价）。
+      修复后按 9 页 × 浅/深两主题共 654 个焦点位复扫：剩 14 处，全部位于滚动内容区
+      内部——那是滚动语义本身（内容滚出视口即不可见），不是环的缺陷。
+
+   与 `tabindex="-1"` 的可编程聚焦容器（skip link 落点 `<main>`、Modal 焦点陷阱）的关系：
+   它们不在 Tab 序列里，只有脚本/锚点会聚焦，本条不排除它们——排除等于把「可编程聚焦
+   的容器要不要可见意图」这个判断藏进选择器里。AppShell 的 `.app-shell__main` 另外声明了
+   `outline-offset: -2px`（scoped 类选择器特异性更高）：正文整块被聚焦时，外环会把整个
+   视口框起来，内缩后读作「正文区获得了焦点」——它只改 offset，颜色/宽度仍走本条，
+   属「焦点环内缩」的第三处，由 AppShellLandmarks.spec.ts 单独守着。 */
+:focus-visible {
+  outline: var(--border-width-focus) solid var(--border-focus);
+  outline-offset: var(--spacer-2);
 }
 
 /* ===== Global reset ===== */
@@ -433,6 +482,14 @@ body {
   flex-shrink: 0;
 }
 .topbar__theme:active { background: var(--bg-overlay-l2); }
+
+/* #332：与 `.topbar__notify` 同因（贴视口顶，外环上半圈被 overflow 切掉）；
+   该按钮的样式定义在这里（非 scoped），故内缩规则也放这里。
+   内缩无对比度代价：背景 transparent，环压在顶栏底色上（浅 17.93:1 / 深 14.23:1）。
+   这是全仓「刻意内缩」例外的第二处，focusRing.spec.ts 逐条 pin 住。 */
+.topbar__theme:focus-visible {
+  outline-offset: calc(-1 * var(--spacer-2));
+}
 
 /* ===== Topbar responsive ===== */
 /* <md：顶栏切紧凑形态 —— 抽屉按钮出现；资源区间距 / 左右内边距收紧，

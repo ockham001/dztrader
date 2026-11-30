@@ -362,6 +362,18 @@ const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(agg
   color: var(--icon-default);
 }
 
+/* #332：这两枚图标按钮贴着视口顶（28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px），
+   全站外环需要 4px 净空（2px offset + 2px 环宽），上半圈会被 `.app-shell__workspace`
+   的 overflow 切掉——真机上表现为一个开口的「[」形，比没有环更难看。
+   故这里单独把环内缩：offset 取 -环宽，环画在按钮内侧。内缩在这里**没有对比度代价**
+   —— 按钮背景是 transparent，环的观测底就是顶栏底色（浅色 #fff 上 17.93:1、
+   深色 #171717 上 14.23:1），不像 `.ds-btn--primary` 那样压在深色填充上。
+   全仓「刻意内缩」的例外只有两处（本按钮与 layout.css 的 `.topbar__theme`）；
+   `focusRing.spec.ts` 把清单逐条 pin 住，新增会让该条变红。 */
+.topbar__notify:focus-visible {
+  outline-offset: calc(-1 * var(--spacer-2));
+}
+
 /* 未读徽标：右上角数字，红底白字（错误色，因为「有未读」是需处理信号） */
 .topbar__notify-badge {
   position: absolute;

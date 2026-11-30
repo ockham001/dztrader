@@ -602,7 +602,7 @@ function onSubParamBlur(s: MarketSourceView, key: SubParamKey, event: Event): vo
   color: var(--text-secondary); background: transparent;
   border: 1px solid transparent; border-radius: var(--radius-4);
 }
-.shm-num-input:focus { outline: none; border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
+.shm-num-input:focus { border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
 .shm-num-input:disabled { opacity: 0.6; }
 .preload-list { margin-top: var(--spacer-4); }
 .preload-item { display: flex; align-items: center; gap: var(--spacer-8); height: 30px; padding: 0 var(--spacer-4); border-radius: var(--radius-6); }

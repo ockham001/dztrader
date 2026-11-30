@@ -405,7 +405,37 @@ pre {
 /* ===== Input / Search ===== */
     .ds-input { display: flex; align-items: center; gap: var(--spacer-8); min-height: 32px; padding: 0 var(--spacer-12); background: var(--bg-overlay-l1); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); color: var(--text-default); width: 100%; font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); }
     .ds-input:focus-within { border-color: var(--border-neutral-l3); background: var(--bg-overlay-l1); border-width: 2px; }
+    /* #332 焦点环画在**包裹层**上：内层 input 的行高只覆盖文字区，环贴着文字会看起来像
+       双重描边；包裹层才是视觉上的「输入框」。包裹层不是可聚焦元素，环由子 input 的
+       焦点态驱动（见下方两条 @supports 规则）。offset 与全站一致取正（环在外侧，
+       观测底是页面/卡片而非控件填充，见 layout.css 的说明）。 */
+    /* dz-focus-ring-ok: 环由 .ds-input 包裹层按子 input 的 :focus-visible 绘制（见下两条规则） */
     .ds-input input { flex: 1; background: transparent; border: none; outline: none; color: var(--text-default); font: inherit; min-width: 0; }
+    /* #332：`.ds-input` 是 div（不可聚焦），环只能按子 input 的焦点态画。
+       用 `:has(input:focus-visible)` 而**不是** `:focus-within`：包裹层里除 input 外还有
+       图标与按钮（如 LoginView 的显示密码眼睛），`focus-within` 会在**点按钮**时也给输入框
+       画一圈环——那时焦点在按钮上，环指的却不是它。
+       `:has()` 需要 Firefox 121+（本仓无 browserslist，Vite 5 默认 target 到 firefox78），
+       故用 @supports 守卫 + `:focus-within` 降级。**覆盖矩阵（浏览器实测）**：
+         · Chrome ≥105 / Safari ≥15.4 / Firefox ≥121（支持 `selector()` 与 `:has()`）：
+           `:has` 分支生效，只有 input 本身聚焦才画环；
+         · Firefox 78–120、Safari 14.1–15.3、Chrome 83–104（支持 `selector()` 不支持 `:has()`）：
+           `not` 分支生效，包裹层内任何子元素聚焦都画环——牺牲「环指错对象」，换焦点永远可见；
+         · 更老的浏览器（不支持 `@supports selector()`）：两块都被丢弃，只剩包裹层原有的
+           `:focus-within` 边框加粗（2px + --border-neutral-l3）作为降级指示。
+       两个分支画的是同一个 token 环，不存在两套视觉。
+
+       **注意 `:focus-visible` 对文本输入框在鼠标点击时也为 true**——这是 HTML 规范的规定
+       （「输入框接受文本，点击后用户要看到插入点，故始终显示焦点」），不是我的选择。所以
+       「鼠标点输入框没有环」做不到也不该做：那不是回归，是浏览器的基础行为（实测：无任何
+       作者样式时 UA 同样画 1px auto 环）。真正被 `:focus-visible` 排除的是按钮、链接这类
+       离散控件，本仓实测点击它们时 outline-style 仍是 none。 */
+    @supports selector(:has(*)) {
+      .ds-input:has(input:focus-visible) { outline: var(--border-width-focus) solid var(--border-focus); outline-offset: var(--spacer-2); }
+    }
+    @supports not selector(:has(*)) {
+      .ds-input:focus-within { outline: var(--border-width-focus) solid var(--border-focus); outline-offset: var(--spacer-2); }
+    }
     .ds-input input::selection { background: var(--bg-base-tertiary); color: var(--text-default); }
     .ds-input input[type="number"] { appearance: textfield; -moz-appearance: textfield; }
     .ds-input input[type="number"]::-webkit-outer-spin-button,
@@ -420,7 +450,7 @@ pre {
     .ds-input__icon { color: var(--icon-secondary); display: inline-flex; align-items: center; }
     .ds-search { position: relative; }
     .ds-select { width: 100%; height: 32px; padding: 0 var(--spacer-32) 0 var(--spacer-12); background-color: var(--bg-overlay-l1); color: var(--text-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); appearance: none; -webkit-appearance: none; font: inherit; font-size: var(--body-base-font-size); }
-    .ds-select:focus { border-color: var(--border-neutral-l2); background-color: var(--bg-overlay-l1); outline: none; }
+    .ds-select:focus { border-color: var(--border-neutral-l2); background-color: var(--bg-overlay-l1); }
     .ds-select:disabled { background-color: var(--bg-base-secondary); color: var(--text-disabled); cursor: not-allowed; opacity: 1; }
     .ds-select-wrap { position: relative; width: 100%; }
     .ds-select-wrap .ds-select { padding-right: var(--spacer-32); }
@@ -440,7 +470,7 @@ pre {
       transition: border-color .12s ease, background .12s ease;
     }
     .ds-dropdown__trigger:hover { border-color: var(--border-neutral-l2); }
-    .ds-dropdown__trigger:focus { border-color: var(--border-neutral-l2); outline: none; }
+    .ds-dropdown__trigger:focus { border-color: var(--border-neutral-l2); }
     .ds-dropdown__trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .ds-dropdown__trigger-dot {
       width: 6px; height: 6px; border-radius: var(--radius-full);
@@ -506,9 +536,9 @@ pre {
     .icon-img--12 { width: 12px; height: 12px; flex-basis: 12px; }
     .icon-img--14 { width: 14px; height: 14px; flex-basis: 14px; }
     .ds-textarea { width: 100%; min-height: 96px; padding: var(--spacer-8) var(--spacer-12); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l1); border-radius: var(--radius-8); color: var(--text-default); font-family: var(--body-base-font-family); font-size: var(--body-base-font-size); line-height: var(--body-base-line-height); resize: none; }
-    .ds-textarea:focus { outline: none; border-color: var(--border-contrast); background: var(--bg-base-default); }
+    .ds-textarea:focus { border-color: var(--border-contrast); background: var(--bg-base-default); }
     .ds-textarea.is-error { border-color: var(--status-error-default); }
-    .ds-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); outline: none; }
+    .ds-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
     .ds-slider--progress { background: var(--bg-overlay-l3); }
     .ds-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; border-radius: var(--radius-full); background: var(--bg-base-default); border: 1px solid var(--border-neutral-l3); box-shadow: none; cursor: pointer; }
     .ds-slider::-moz-range-track { height: 4px; background: var(--bg-overlay-l3); border-radius: var(--radius-full); }
@@ -536,32 +566,32 @@ pre {
       border: 0;
     }
     /* #379 焦点环画在**视觉控件**上：隐藏后的 input 只有 1×1 且被 clip-path 裁掉，
-       UA 画在它身上的 ring 看不见。
+       环画在它身上看不见。
        用**相邻兄弟选择器**而不是 `:has()`：三处控件的视觉块都是 input 的紧邻下一兄弟
        （19 个 <label> 调用点逐一核过），兄弟选择器在 Firefox 78 这种 Vite 5 默认 target
        就够；`:has()` 需要 Firefox 121+，本仓没有 browserslist 兜底。
-       写法：`outline: auto` + offset，**不写 outline-color** —— #332 的全站 token 化焦点环
-       尚未落地，此处复用浏览器默认环，避免自造第二套。
-       唯一要补的一行在 .ds-check：UA 的 auto 环按 `color` 着色，而 .ds-check__box 为了画勾
-       把 color 定成了 --text-onbrand（#FFFFFF），浅色主题下会在白底上画出**白环**（实测
-       rgb(255,255,255) 对 rgb(255,255,255)，等于没有焦点指示）。焦点态恢复继承即可
-       （.ds-check 的 color 是 --text-default，深浅主题各自可读）；盒内没有 currentColor
-       消费（勾用显式 --text-onbrand），不影响勾的观感。
+       写法（#332）：环走全站同一对 token（--border-width-focus / --border-focus），
+       不再用 UA 的 `outline: auto`——后者按 `color` 着色，于是需要「焦点态把
+       .ds-check__box 的 color 改回 inherit」这类补丁（盒子为了画白勾把 color 定成了
+       --text-onbrand，浅色下 UA 环会画成白环）。token 化之后环色与 color 解耦，补丁
+       一并删除，深浅主题都读得出环。
        注意 .ds-switch 的环画在 __track 上（label 本身无法用兄弟选择器选中自己）：
        track 是 label 的内容盒（1px 边框内），offset 2px 的环正好贴住 36×20 的外沿；
-       但 track 自身没有圆角，UA 的 auto 环会画成**直角框**，与胶囊形的轨道不协调，
-       故焦点态单独给它补 --radius-full（track 无背景/边框，这条只在画环时可见）。 */
+       但 track 自身没有圆角，环会画成**直角框**，与胶囊形的轨道不协调，
+       故焦点态单独给它补 --radius-full（track 无背景/边框，这条只在画环时可见）。
+
+       offset 取**正**（环在控件外）：勾选态 .ds-check__box 的填充是 --bg-brand、
+       开关打开时 track 是 --status-success-default，ink 色的环压在这些色块上只有
+       2.66:1 / 2.42:1（浅/深），低于 WCAG 1.4.11 的 3:1；环画在外面时观测底是
+       页面/卡片（14–18:1）。真机复核确认了这两个比值，见 focusRing.spec.ts 的 offset 断言。 */
     .ds-switch input:focus-visible + .ds-switch__track,
     .ds-check input:focus-visible + .ds-check__box,
     .ds-radio input:focus-visible + .ds-radio__dot {
-      outline: auto;
+      outline: var(--border-width-focus) solid var(--border-focus);
       outline-offset: var(--spacer-2);
     }
     .ds-switch input:focus-visible + .ds-switch__track {
       border-radius: var(--radius-full);
-    }
-    .ds-check input:focus-visible + .ds-check__box {
-      color: inherit;
     }
     .ds-check input:checked + .ds-check__box { background: var(--bg-brand); border-color: var(--bg-brand); }
     .ds-check input:checked + .ds-check__box::after { content: ''; width: 8px; height: 4px; border-left: 2px solid var(--text-onbrand); border-bottom: 2px solid var(--text-onbrand); transform: rotate(-45deg) translate(1px, -1px); }
@@ -602,7 +632,7 @@ pre {
       transition: border-color .12s ease, background .12s ease;
     }
     .ds-datepicker__trigger:hover { border-color: var(--border-neutral-l2); }
-    .ds-datepicker__trigger:focus { border-color: var(--border-neutral-l2); outline: none; }
+    .ds-datepicker__trigger:focus { border-color: var(--border-neutral-l2); }
     .ds-datepicker.is-open .ds-datepicker__trigger { border-color: var(--border-neutral-l3); }
     .ds-datepicker__trigger-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-variant-numeric: tabular-nums; }
     .ds-datepicker__trigger-icon { color: var(--icon-secondary); flex-shrink: 0; display: flex; align-items: center; transition: color .12s ease; }

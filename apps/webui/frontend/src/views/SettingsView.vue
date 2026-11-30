@@ -354,7 +354,7 @@ async function saveWebui(): Promise<void> {
   color: var(--text-secondary); background: transparent;
   border: 1px solid transparent; border-radius: var(--radius-4);
 }
-.shm-num-input:focus { outline: none; border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
+.shm-num-input:focus { border-color: var(--border-neutral-l1); background: var(--bg-base-secondary); }
 .shm-num-input:disabled { opacity: 0.6; }
 
 /* 添加预加载点对话框 */

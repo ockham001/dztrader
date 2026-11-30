@@ -17,6 +17,9 @@ export default {
     'dz/token-literal': [true, { severity: 'error' }],
     // #346：关闭模板 :style 旁路。存量已清零，直接 error（不走 #233 的 warning 过渡）。
     'dz/no-inline-style-literal': [true, { severity: 'error' }],
+    // #332：拦「关掉键盘焦点指示却没有替代环」的规则（`outline: none/0`）。
+    // 豁免必须写成 `/* dz-focus-ring-ok: <理由> */`，理由不能为空。
+    'dz/focus-ring': [true, { severity: 'error' }],
     // 组件三层（P4 T4）：dz/no-ds-namespace 仅对 domain 目录生效（见底部 overrides）
 
     // ----- 标准规则收敛 -----
