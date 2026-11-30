@@ -103,7 +103,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 - 委托 / 成交回报（`OnRtnOrder` / `OnRtnTrade`）经 event 通道广播（`ORDER_REPORT` / `TRADE_REPORT`），供策略与前端消费；每笔状态变化按业务键 upsert 交易库，帧与 DB 行同 `seq`（《帧契约：TD 数据同步》§1）。
 - **成交去重键**：`(account_id, date, exchange_id, trade_id)`——`trade_id` 仅交易所内唯一，含 `exchange_id` 才不丢多交易所同号成交。
 - **成交均价刷新**：每笔成交更新的累计均价若变化，同一委托会额外产生一条 `ORDER_REPORT`（新 `seq`、委托行同 `seq`）；消费方按业务键 + `seq` 合并即为幂等（见上节「成交均价」）。
-- **撤单定位（#553）**：`TD_ORDER_CANCEL_REQ` 只有 `order_id`，网关按 `CancelContext` 构造 CTP 撤单请求：**方式 A（`OrderSysID` + `ExchangeID`，与会话无关）优先**，该字段不可用（刚提交、回报未到）才退方式 B（`OrderRef` + `FrontID` + `SessionID`）。公共必填字段（`BrokerID`/`InvestorID`/`UserID`/`InstrumentID`/`ExchangeID`/`ActionFlag`/`OrderActionRef` 递增）与定位语义见《帧契约：交易委托请求》「撤单定位语义与必填字段义务」。两种定位方式都不可用、或缺公共必填字段 → **本地失败**（记 ERROR 含现场、不发半填请求、不产生 `ORDER_REPORT`）。定位上下文由下单 / 柜台回报 / 登录日装载三处登记，因此 td 重连与进程重启后重启前的挂单仍可撤。
+- **撤单定位（#553）**：`TD_ORDER_CANCEL_REQ` 的 payload 是 `account_id` + `order_id`（前者路由、后者定位），网关按 `CancelContext` 构造 CTP 撤单请求：**方式 A（`OrderSysID` + `ExchangeID`，与会话无关）优先**，该字段不可用（刚提交、回报未到）才退方式 B（`OrderRef` + `FrontID` + `SessionID`）。公共必填字段（`BrokerID`/`InvestorID`/`UserID`/`InstrumentID`/`ExchangeID`/`ActionFlag`/`OrderActionRef` 递增）与定位语义见《帧契约：交易委托请求》「撤单定位语义与必填字段义务」。两种定位方式都不可用、或缺公共必填字段 → **本地失败**（记 ERROR 含现场、不发半填请求、不产生 `ORDER_REPORT`）。定位上下文三个来源：下单成功（`OrderRef` + 本会话 `FrontID`/`SessionID` + `ExchangeID`/`InstrumentID`）、柜台回报（按回报原样覆盖并补 `OrderSysID`）、登录日装载（进程重启后从当日委托行重建，见上节）。因此 td 重连与进程重启后重启前的挂单仍可撤。
 - **无会话拒单**（#13）：账户已配置但当前无运行会话（从未连接 / 连接前窗口）时下单，仍分配账户级 `seq`、落库并推 `ORDER_REPORT`（`REJECTED`），否则 `seq=0` 会被消费端水位当作"快照已含"静默吞掉。**已知限制**：此时没有会话交易日可用，`date` 取本地自然日、`time` 取本地时钟秒——与真实交易日可能相差一天（夜盘跨越午夜时），且该行不参与当日登录日装载；后续由 `ReqQryOrder` 对账或历史回看页校正。
 
 ## 持仓维护与偏移转换

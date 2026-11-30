@@ -90,9 +90,13 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// front_id / session_id 留 0 —— 会话级字段不持久化, 旧会话值对当前会话无意义;
 /// 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据
 /// (契约 td-order「撤单定位语义」)。
+///
+/// 归属说明: 本函数放在登录日装载模块而不是 `OrderRefMap` 的成员——它编码的是**装载策略**
+/// (只装本地单、跳过未回报/终态无关字段、把库列翻译成 RunTime 状态), 而 `OrderRefMap` 只应
+/// 负责内存映射的机械行为; 放进 pure 头也会把它拖成「必须认识持久化记录」的模块。
 /// @param map 目标映射表 (登录日装载须在首条重放回报之前调用, 避免重放先于重建误判)
 /// @param orders 当日委托行 (load_trading_day 的结果)
-void seed_order_ref_map(OrderRefMap& map, const std::vector<OrderRecord>& orders);
+void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& orders);
 
 /// 无会话账户的账户级 seq 分配器（#13）：主循环线程独占，按账户从 DB MAX(seq) 播种。
 /// 已分配值只增不减（不因 DB 未提交回退），且每次分配取 max(已分配值, DB MAX(seq))：

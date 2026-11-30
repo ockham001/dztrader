@@ -12,10 +12,23 @@
  * 撤单定位上下文。因此夹具是那两处的子集（真 SQLite + 真 `PersistWriter` + 真
  * `AccountSession`），不读 SHM 帧、不连柜台。
  *
+ * 为什么不把夹具抽成共享头（`docs/unit-test-standard.md` §5.2）：另外两处夹具还带 SHM 帧
+ * 读取 / 查询钩子 / 通知记录等本目标不用的成员，抽公共基类要同时改两个 460 / 2900 行目标
+ * 的夹具，风险高于收益。**收敛方向**（登记，留给下一次动这两个目标的票）：把公共部分
+ * （临时库 + PersistWriter + 会话工厂 + 发送钩子捕获）抽成 `td_account_session_fixture.h`
+ * 并登记到共享测试头索引，三处继承。本票只新增第三个目标，不改两处既有夹具。
+ *
  * 边界（诚实声明）：`open()` 才会创建真实 `CThostFtdcTraderApi`，本目标不调它。因此：
  * - `place_order()` 走不到（`ReqOrderInsert` 解引用 `api_`），撤单上下文用
  *   `seed_cancel_context_for_test` 注入 —— 与生产 `place_order()` 写入的是同一结构
- *   （该注入口存在的理由见 td_account_session.h）；
+ *   （该注入口存在的理由见 td_account_session.h）。**代价**：`place_order()` 那段登记
+ *   （order_ref 补零 + 登录响应的 FrontID/SessionID）没有会话级用例；纯函数层由
+ *   `td_ctp_mapping_test` 断言请求字段，登记链的输入（登录响应两字段）由 login 链既有用例
+ *   覆盖。
+ * - `broker_id_` 只在 `open()` 里赋值，因此会话级请求的 `BrokerID` 在本夹具里为空；该字段
+ *   的填充由纯函数测试
+ * `ToInputOrderActionFieldTest.MethodAFillsAllRequiredFieldsAndOmitsSessionTriple`
+ *   以配置值断言，本文件只断言其余六个必填字段。
  * - 登录链走不到 Ready（基准持仓查询解引用 `api_`），重启场景用
  *   `load_trading_day_baseline_for_test()` 驱动生产装载函数，再 `enter_ready_for_test()`。
  */
@@ -225,7 +238,8 @@ TEST_F(TdCancelOrderTest, CancelUsesOrderSysIdLocatorAndFillsRequiredFields) {
 
     // 公共必填（CTP 原文）：BrokerID / InvestorID / UserID / InstrumentID / ExchangeID /
     // ActionFlag / OrderActionRef。其中 UserID / InstrumentID / ExchangeID / OrderActionRef
-    // 正是 #553 之前缺失的四个字段。
+    // 正是 #553 之前缺失的四个字段。BrokerID 由 open() 从配置填入（本夹具不调 open，故此处
+    // 不断言；该字段的填充由纯函数测试 ToInputOrderActionFieldTest 以配置值断言）。
     EXPECT_STREQ(f.InvestorID, "acc1");
     EXPECT_STREQ(f.UserID, "acc1");
     EXPECT_STREQ(f.InstrumentID, "IF2506");
@@ -291,6 +305,59 @@ TEST_F(TdCancelOrderTest, ReportFillsOrderSysIdThenCancelUsesMethodA) {
     const auto& f = sent_.front().field;
     EXPECT_STREQ(f.OrderSysID, "    900009") << "the report's OrderSysID must be adopted verbatim";
     EXPECT_STREQ(f.OrderRef, "") << "method A must win once the report carries an OrderSysID";
+    EXPECT_EQ(f.FrontID, 0);
+    EXPECT_EQ(f.SessionID, 0);
+}
+
+TEST_F(TdCancelOrderTest, EarlyReportFillsSessionTripleThenCancelUsesMethodB) {
+    // 柜台回报早于 OrderSysID 可用：回报只带 FrontID/SessionID（尚未被交易所接受）。
+    // 撤单上下文按回报覆盖后，三元组齐 → 走方式 B。这条钉住「回报也是方式 B 定位字段的来源」，
+    // 不只下单登记那一路。
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/12, CancelContext{.order_ref = "000000000001",
+                                       .order_sys_id = {},
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506"});
+    session_->seed_order_ref_for_test("000000000001", 12);
+    session_->on_rtn_order(make_rtn_order("000000000001", /*order_sys_id=*/"", 5, 1234));
+    session_->enter_ready_for_test();
+
+    ASSERT_TRUE(session_->cancel_order(12));
+    ASSERT_EQ(sent_.size(), 1u);
+    const auto& f = sent_.front().field;
+    EXPECT_STREQ(f.OrderSysID, "");
+    EXPECT_STREQ(f.OrderRef, "000000000001");
+    EXPECT_EQ(f.FrontID, 5) << "the session triple learned from the report must be used";
+    EXPECT_EQ(f.SessionID, 1234);
+}
+
+TEST_F(TdCancelOrderTest, CancelAfterReconnectStillUsesSessionIndependentLocator) {
+    // 直接覆盖 AC3：连接前建立的挂单（上下文已在 map 里）在断线后仍然可撤。
+    // 设计 §9.4 要求断线保留 order_ref_map_（重放去重 / 撤单定位都靠它）；本用例在会话级
+    // 钉住「断线 → 重连进入 Ready → 撤单仍按回报告的 OrderSysID 走方式 A」，
+    // 不把「旧会话 FrontID/SessionID 还能用」当假设。
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/51, CancelContext{.order_ref = "000000000051",
+                                       .order_sys_id = "    900051",
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506",
+                                       .front_id = 5,  // 断线前的会话值
+                                       .session_id = 1234});
+    session_->seed_order_ref_for_test("000000000051", 51);
+    session_->enter_ready_for_test();
+
+    session_->on_front_disconnected(/*reason=*/0);
+    ASSERT_NE(session_->state(), TdState::Ready) << "premise: disconnect leaves Ready";
+    // 重连后的登录链由 on_rsp_user_login → 收尾链驱动（本目标不驱动它，见文件头边界）；
+    // 这里直接重放登录链到 Ready，被验证的是「映射保留 + 定位与会话无关」。
+    session_->enter_ready_for_test();
+
+    ASSERT_TRUE(session_->cancel_order(51))
+        << "an order created before the reconnect must stay cancellable";
+    ASSERT_EQ(sent_.size(), 1u);
+    const auto& f = sent_.front().field;
+    EXPECT_STREQ(f.OrderSysID, "    900051");
+    EXPECT_STREQ(f.OrderRef, "") << "the stale session triple must not be sent as method B";
     EXPECT_EQ(f.FrontID, 0);
     EXPECT_EQ(f.SessionID, 0);
 }

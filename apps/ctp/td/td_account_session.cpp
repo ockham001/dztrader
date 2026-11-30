@@ -468,7 +468,7 @@ bool AccountSession::load_trading_day_baseline() {
     // 持久化是异步的, 库可能落后于刚收到的回报, 用旧行覆盖会把刚拿到的 OrderSysID 抹掉.
     // 次序在首条重放回报之前 (本函数由 on_rsp_user_login 在 Ready 前调用).
     if (order_ref_map_.size() == 0) {
-        seed_order_ref_map(order_ref_map_, day.orders);
+        rebuild_order_mappings(order_ref_map_, day.orders);
     }
     SPDLOG_INFO("td login day loaded | account={} day={} orders={} trades={} seq={}", account_id_,
                 day_text, day.orders.size(), day.trades.size(), seq_counter_);
@@ -929,8 +929,9 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         report_unknown_enums(unknown);
 
         // ① 现有 order_ref_map_ 识别: 本地单/外部单, order_id 赋值, is_external 判定 (设计 §9.3).
-        //    必须先于过滤器 check (过滤器按 order_id 定位基准; kSkip 命中时 replay_hit_order
-        //    用 DB 行回填 order_ref->order_id/strategy_id, 此时 rec 已带正确 order_id 才有效).
+        //    必须先于过滤器 check (过滤器按 order_id 定位基准). 重启后本地单能命中本映射, 靠的是
+        //    登录日装载从当日委托行重建 (rebuild_order_mappings, #553); 命中后过滤器同样按
+        //    order_id 找到基准行 → kSkip 吞掉重复重放.
         // OrderRef 在映射表中 = 本地发出, 否则外部订单
         const DzOrderId* local = order_ref_map_.find_by_order_ref(f.order.OrderRef);
         if (local != nullptr) {
@@ -971,11 +972,10 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         bool outdated = false;
         if (report_filter_ &&
             report_filter_->check_order(rpt, &outdated) == ReportFilter::Verdict::kSkip) {
-            // 对比命中: 回填 order_ref_map_ (重启后本地单误判修复, spec §4.1).
-            // rec 已带正确 order_id, 用 DB 行含的 order_ref->order_id/strategy_id 信息回填.
             report_filter_->replay_hit_order(rpt);
-            // 修复: 该 order_ref 已由识别块判为外部单时, 用基准行 order_ref 覆盖映射,
-            // 使后续回报 (含成交) 正确关联本地 order_id.
+            // 防御分支 (正常路径到不了): 重启后本地单的 order_ref->order_id 映射已由登录日装载
+            // 重建 (#553), 不会走进「生成新 id 后又被基准命中」这条组合. 保留它是为了覆盖
+            // 「order_ref 映射缺失而 order_id 恰好撞上基准行」的防御场景: 用基准行信息补齐映射.
             if (rpt.is_external && rpt.order_ref[0] != '\0') {
                 order_ref_map_.insert_by_order_ref(rpt.order_ref, rpt.base.order_id);
                 if (rpt.base.strategy_id[0] != '\0') {
@@ -1323,16 +1323,19 @@ bool AccountSession::cancel_order(DzOrderId order_id) {
     std::optional<CThostFtdcInputOrderActionField> built =
         to_input_order_action_field(*ctx, build_ctx);
     if (!built.has_value()) {
-        // 无可用定位字段 (两种方式都不齐) 或缺公共必填 (ExchangeID / InstrumentID):
         // 本地失败 + 明确记录, **不发半填请求** —— 半填请求只会被柜台拒绝, 还白占流控配额;
         // 且现场 (各定位字段与来源) 留在日志里, 否则用户只看到「点了没反应」.
+        // reason 区分两种不可构造: 公共必填字段缺失 (两条定位方式都救不了) /
+        // 两种定位方式的定位字段都不齐 (没东西可定位)。
+        const bool missing_common_field = ctx->exchange_id.empty() || ctx->instrument_id.empty();
         SPDLOG_ERROR(
-            "td cancel_order rejected: incomplete locator | account={} order_id={} locator={} "
-            "order_ref=\"{}\" order_sys_id=\"{}\" exchange_id=\"{}\" instrument_id=\"{}\" "
+            "td cancel_order rejected | account={} order_id={} reason={} locator={} "
+            "order_ref={} order_sys_id=\"{}\" exchange_id={} instrument_id={} "
             "front_id={} session_id={}",
-            account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
-            ctx->order_ref, ctx->order_sys_id, ctx->exchange_id, ctx->instrument_id, ctx->front_id,
-            ctx->session_id);
+            account_id_, order_id,
+            missing_common_field ? "missing_common_field" : "no_usable_locator",
+            magic_enum::enum_name(choose_cancel_locator(*ctx)), ctx->order_ref, ctx->order_sys_id,
+            ctx->exchange_id, ctx->instrument_id, ctx->front_id, ctx->session_id);
         return false;
     }
     CThostFtdcInputOrderActionField& action = *built;
@@ -1348,7 +1351,7 @@ bool AccountSession::cancel_order(DzOrderId order_id) {
     // 落日志时把「用了哪种定位」写清楚: 重连后撤单是否走了方式 A 是排查本缺陷的唯一证据.
     SPDLOG_INFO(
         "td cancel submitted | account={} order_id={} locator={} order_sys_id=\"{}\" "
-        "order_ref=\"{}\" front={} session={} order_action_ref={}",
+        "order_ref={} front={} session={} order_action_ref={}",
         account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
         ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
         build_ctx.order_action_ref);

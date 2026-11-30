@@ -261,7 +261,7 @@ DayLoadData load_trading_day(SQLite::Database& db,
 // #553: 登录日装载重建撤单定位信息 (进程重启后, 重启前的挂单仍可撤)
 // ============================================================================
 
-void seed_order_ref_map(OrderRefMap& map, const std::vector<OrderRecord>& orders) {
+void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& orders) {
     for (const auto& order : orders) {
         // 外部单不属于本系统发出的委托: 不建映射 (见头文件注释).
         if (order.is_external != 0) {

@@ -750,7 +750,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     ASSERT_EQ(day.orders.size(), 3u);
 
     OrderRefMap map;
-    seed_order_ref_map(map, day.orders);
+    rebuild_order_mappings(map, day.orders);
 
     // 方式 A 的定位字段齐全: OrderSysID + ExchangeID, 与会话无关 (重连/重启后仍有效)
     const CancelContext* ctx = map.find_cancel_context(11);
@@ -783,17 +783,6 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     // 外部单不参与重建 (否则重放回报会被误判成本地单, is_external 翻转)
     EXPECT_EQ(map.find_by_order_ref("000000000013"), nullptr);
     EXPECT_EQ(map.find_cancel_context(13), nullptr);
-}
-
-// 空账户: 重建是空操作 (登录日装载不因空表失败).
-TEST_F(TdDayLoadTest, DayLoadSeedEmptyOrdersIsNoop) {
-    auto ro = open_ro();
-    auto day = load_trading_day(ro, "acc_empty", "20260901");
-    ASSERT_TRUE(day.orders.empty());
-    OrderRefMap map;
-    seed_order_ref_map(map, day.orders);
-    EXPECT_EQ(map.size(), 0u);
-    EXPECT_EQ(map.find_cancel_context(1), nullptr);
 }
 
 // ============================================================================

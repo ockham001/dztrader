@@ -25,8 +25,10 @@ namespace dztrader::ctp {
 /// 1. `place_order()` 成功发单后登记: order_ref / exchange_id / instrument_id +
 ///    当前会话的 front_id/session_id (登录响应给的是本会话值, 方式 B 用);
 /// 2. `on_rtn_order()` 收到柜台回报: `order_sys_id` 只有回报才有, 各字段按回报原样覆盖;
-/// 3. 登录日装载从当日委托行重建 (进程重启后): 方式 A 的字段都能恢复, front/session 留 0
-///    (会话级字段不持久化, 且旧会话值不能用于判断当前会话)。
+/// 3. 登录日装载从当日委托行重建 (进程重启后): **已回报过的单**恢复方式 A 需要的
+///    order_sys_id / exchange_id / instrument_id; 回报未到就重启的单只剩 order_ref,
+///    没有可用定位字段 (由 cancel_order 本地失败并记录). front/session 一律留 0 ——
+///    会话级字段不持久化, 旧会话值不能用于当前会话。
 struct CancelContext {
     std::string order_ref;      ///< CTP OrderRef (按回报原样; 未回报时是下单的 12 位补零值)
     std::string order_sys_id;   ///< CTP OrderSysID (方式 A 定位; 回报到达前为空)
