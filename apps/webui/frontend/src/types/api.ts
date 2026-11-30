@@ -129,7 +129,6 @@ export interface TdUpdateAccountBody {
   account_name?: string
   enabled?: boolean
   risk_control_enabled?: boolean
-  currency_id?: string
   /** 账户级 ext（字段级 merge；`password` 缺失/空串/`"****"` 保留旧值） */
   ext?: Partial<TdCtpAccountExt>
 }

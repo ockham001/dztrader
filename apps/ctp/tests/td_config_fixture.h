@@ -44,7 +44,6 @@ struct TdConfigSeed {
     std::string account_name{};              ///< 展示名，空 = 回落 account_id
     bool enabled = true;
     bool risk_control_enabled = false;
-    std::string currency_id = "CNY";
 
     // --- 账户 `ext`（契约 td-config §2.3）---
     std::string broker_id = "9999";
@@ -74,7 +73,6 @@ struct TdConfigSeed {
         account.account_name = seed.account_name;
         account.enabled = seed.enabled;
         account.risk_control_enabled = seed.risk_control_enabled;
-        account.currency_id = seed.currency_id;
         account.ext.broker_id = seed.broker_id;
         account.ext.password = seed.password;
         account.ext.product_info = seed.product_info;

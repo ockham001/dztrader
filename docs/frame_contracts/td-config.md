@@ -35,7 +35,7 @@
 
 ### 双侧约定
 
-- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`risk_control_enabled`/`currency_id`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
+- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`risk_control_enabled`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
 - **dzweb**：请求 payload 透传到目标进程（不解析、不校验柜台特有 `ext`），按 `instance_id` 路由；但**账户唯一性校验**读取通用层 `op`/`account_id`（§5）。收到回报后按 `instance_id` 定位进程，更新配置镜像并按网关整组 reconcile 账户注册表。
 
 ---
@@ -48,16 +48,17 @@
 
 | op | params 字段 | 状态保护 | 说明 |
 |---|---|---|---|
-| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`risk_control_enabled`、`currency_id`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
+| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`risk_control_enabled`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
 | `RemoveAccount` | `account_id`\* | 否 | 删除账户配置；**不删除交易数据**（ADR 0045）；若该账户有活跃会话，执行时销毁会话并推 Offline（ADR 0045 决策 5） |
 | `UpdateAccount` | `account_id`\* + 以下通用字段/`ext` 的任意子集 | 见下文 | 字段级 merge：通用字段缺失保留旧值；`ext` 内字段缺失保留旧值，`password` 缺失/空串/`"****"` 保留旧值；`frontends` 提供则整体替换。**`account_name` 不受状态保护**（纯展示字段，任意会话状态可改）；仅当请求触及连接参数（`ext` 内任何键）时才要求目标账户 `Idle` |
 | `SetAccountEnabled` | `account_id`\*、`enabled`\* | 否 | 启用/禁用只影响后续连接请求（禁用后连接被拒），不强制断开已有会话（断开由连接控制帧负责） |
 | `SetAccountRiskControl` | `account_id`\*、`enabled`\* | 否 | 账户级风控开关（`enabled` = 是否启用风控） |
-| `SetAccountCurrency` | `account_id`\*、`currency_id`\* | 否 | 账户币种 |
 | `SetQryIntervals` | `qry_min_interval_ms` | 否 | 查询通道最小发送间隔（毫秒）；缺失字段保留旧值，提供值必须 > 0（默认 1100）。同一账户任意两笔 CTP 查询请求的最小间隔，登录链与运行期资金刷新共用，热更新立即作用于后续调度（契约 td-data-sync §4.1 / [ADR 0055](../adr/0055-td-query-channel-event-driven-fund-refresh.md)）。**无周期查询**（[ADR 0049](../adr/0049-position-pure-incremental-no-periodic-query.md)） |
 | `SetExt` | `ext`\* | 否 | 进程级柜台特有配置的字段级补丁（缺失字段保留旧值） |
 
 > `*` 标注的字段为必填，缺失或类型不匹配为校验失败。
+
+> **已删除的 op**：`SetAccountCurrency` 已随 [ADR 0065](../adr/0065-account-currency-not-platform-config.md) 删除——**平台不持有账户币种**（资金回报的 `CurrencyID` 当前未映射，币种为未知）。该 op 从无生产方，残留值属**非法枚举**：payload 解码即失败，走「日志 + `NOTIFY_UI` 错误弹窗」，**不排 RTN**（前端以 pending 超时兜底）——这是解码失败路径，与 params 校验失败的四件套不同（§3）。
 
 > **状态保护**：`UpdateAccount` 触及**连接参数**（`ext` 内任何键）时，目标账户存在活跃会话（登录中/已登录/断线重连中）即拒绝，仅 `Idle` 允许（连接参数不可热改）；只改通用层字段（`account_name` 等）时不要求 `Idle`——展示名不是连接参数，改名不该逼用户先登出。`RemoveAccount` 不受状态保护，删除时销毁会话并推 Offline。拒绝走总则 §8 四件套（回滚 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
 
@@ -69,8 +70,9 @@
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
 | `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒 |
 | `risk_control_enabled` | bool | 账户级风控开关，默认 `false` |
-| `currency_id` | string | 账户币种，默认 `CNY` |
 | `ext` | object | 该接口类型的连接参数（CTP schema 见 2.3） |
+
+> **账户币种不在本层**：平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）。资金回报自带的 `CurrencyID` **当前未映射**，因此平台内币种是**未知**——不展示、不猜。旧配置 / 旧请求里残留的 `currency_id` 键按《帧契约：通用规则》§8「未知字段忽略」丢弃，无需迁移（启动只解码不写回，下一次配置 op 落盘时消失）。
 
 ### 2.3 CTP `ext`
 
@@ -118,7 +120,6 @@
     "account_name": "我的主账户",
     "enabled": true,
     "risk_control_enabled": false,
-    "currency_id": "CNY",
     "ext": {
       "broker_id": "9999",
       "password": "****",
@@ -154,13 +155,14 @@
 {"op": "SetExt", "params": {"ext": {"enable_lock_mode": false}}}
 ```
 
-**时序**：前端提交触发 → 必回 `RTN_TD_CONFIG`（总则 §7 兜底适用）
+**时序**：前端提交触发 → 必回 `RTN_TD_CONFIG`（总则 §7 兜底适用）；**例外**是 payload 解码即失败（解析失败 / `op` 非法枚举），此时无 `TdConfigOpReq` 可执行，只走日志 + `NOTIFY_UI`，不排 RTN（见下「解码失败场景」）。
 
 **约束**：
 
 - op-based 语义：每个 op 仅修改自身语义范围内的字段；`account_id` 是不可变 key（真实账户号变了就是另一个账户）。
 - **`null` 语义**：`params` 内任何位置出现 `null` 均为校验失败（总则 §8）。
-- 校验失败场景：payload JSON 解析失败；`op` 缺失或非合法枚举值；`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
+- 校验失败场景（**params 级**，走四件套）：`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
+- **解码失败场景（payload 级，不排 RTN）**：payload JSON 解析失败；`op` 缺失或非合法枚举值（含已删除的 `SetAccountCurrency`）。此时整帧无法构成 `TdConfigOpReq`，只有日志 + `NOTIFY_UI` 错误弹窗，前端以 pending 超时兜底——**没有可回滚的旧值，也不存在「回 RTN」的语义**。
 - 失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
 - 持久化必须先于回报（§6）。
 

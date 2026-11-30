@@ -19,7 +19,7 @@ struct InstrumentRecord {
     int32_t product_class = 0;            ///< DZ_PRODUCT_* (UNKNOWN=0)
     std::string product_code;             ///< 品种代码 (CTP ProductID)
     int32_t settle_cycle = -1;            ///< -1=不适用, 0=T+0, 1=T+1, 2=T+2
-    std::string currency;                 ///< 计价/结算货币 (空=账户本币)
+    std::string currency;                 ///< 计价/结算货币 (空=未知, 勿解析成 CNY)
     std::string base_asset;               ///< 基础资产 (空=不适用)
     int32_t is_inverse = 0;               ///< 0=线性, 1=反向
     double volume_multiple = 0;           ///< 价值乘数 (>0)

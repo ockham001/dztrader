@@ -44,8 +44,8 @@ import type { ProgressView } from '@/stores/progress'
  *   也是唯一性预检的依据。注册表是投影（`account_id → gateway` + 最近一次配置帧的 `enabled`），
  *   单网关的配置镜像拼不出全集，所以列表必须以它为准。
  * - **配置细节 = 配置镜像**（WS `td_rtn_config`，契约 td-config §4/§8）：按网关全量覆盖
- *   （`configs[gateway]`）。提供 `ext`（密码恒为 `"****"`）、`risk_control_enabled`、
- *   `currency_id` 与三个查询间隔——注册表不携带这些字段。
+ *   （`configs[gateway]`）。提供 `ext`（密码恒为 `"****"`）、`risk_control_enabled`
+ *   与查询间隔（`qry_min_interval_ms`）——注册表不携带这些字段。
  * - **细状态 = 状态镜像**（WS `td_rtn_status`，契约 td-status §3）：按 `instance_id` = **账户 ID**
  *   全量覆盖。登录态/交易日/登录时间只从它取，**不从 `td_rtn_config` 推导**（契约 rest §4 前端义务）。
  * - **展示名 = 解析层**（ADR 0056 决策 9、契约 td-config §8）：`account_id → account_name`
@@ -288,7 +288,6 @@ export interface TdAccountRow {
   /** 是否启用（注册表权威；注册表不含该账户时回落配置镜像） */
   enabled: boolean
   riskControlEnabled: boolean
-  currencyId: string
   /** 该账户的配置（含脱敏 ext）；配置镜像未到达为 null */
   config: TdAccountConfig | null
   /** 账户级细状态（WS td_rtn_status）；未到达为 null */
@@ -536,7 +535,6 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       interfaceType: tdInterfaceType(gateway),
       enabled: true,
       riskControlEnabled: false,
-      currencyId: 'CNY',
       config: null,
       status: null,
       lastError: null,
@@ -554,7 +552,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       }
     }
 
-    // 2) 配置镜像：补全 ext/风控/币种/enabled，并为降级态提供骨架
+    // 2) 配置镜像：补全 ext/风控/enabled，并为降级态提供骨架
     for (const [gateway, config] of Object.entries(configs.value)) {
       for (const account of config.accounts ?? []) {
         if (!account || typeof account.account_id !== 'string') continue
@@ -568,7 +566,6 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
         row.enabled = account.enabled !== false
         row.config = account
         row.riskControlEnabled = account.risk_control_enabled === true
-        row.currencyId = account.currency_id ?? 'CNY'
         merged.set(account.account_id, row)
       }
     }

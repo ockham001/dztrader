@@ -177,7 +177,6 @@ protected:
         nlohmann::json account = {{"account_id", account_id},
                                   {"enabled", true},
                                   {"risk_control_enabled", false},
-                                  {"currency_id", "CNY"},
                                   {"ext", {{"broker_id", "9999"}, {"password", "p"}}}};
         if (!account_name.empty()) {
             account["account_name"] = account_name;
@@ -529,7 +528,6 @@ TEST_F(TdAccountControllerTest, CreateDispatchesAddAccountFrame) {
     const auto& params = cap.payload.at("params");
     EXPECT_EQ(params.at("account_id").get<std::string>(), "acc_a");
     EXPECT_EQ(params.at("enabled").get<bool>(), true);
-    EXPECT_EQ(params.at("currency_id").get<std::string>(), "CNY");
     EXPECT_EQ(params.at("ext").at("broker_id").get<std::string>(), "9999");
 }
 
@@ -559,8 +557,8 @@ TEST_F(TdAccountControllerTest, UpdateResolvesGatewayFromRegistry) {
     use_ready_shm(shm);
     seed_account("dztd_ctp_2", "acc_a");
 
-    auto resp =
-        invoke(&TdAccountCtrl::update, admin_req(R"({"currency_id":"USD"})"), std::string("acc_a"));
+    auto resp = invoke(&TdAccountCtrl::update, admin_req(R"({"risk_control_enabled":true})"),
+                       std::string("acc_a"));
     ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
 
     const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp_2");
@@ -584,9 +582,9 @@ TEST_F(TdAccountControllerTest, UpdateRejectsAccountIdInBody) {
     // 契约 rest §2.9.7：路径是 account_id 的唯一来源，body 出现即 400。
     prime_gateway("dztd_ctp");
     seed_account("dztd_ctp", "acc_a");
-    auto resp =
-        invoke(&TdAccountCtrl::update, admin_req(R"({"account_id":"acc_b","currency_id":"USD"})"),
-               std::string("acc_a"));
+    auto resp = invoke(&TdAccountCtrl::update,
+                       admin_req(R"({"account_id":"acc_b","risk_control_enabled":true})"),
+                       std::string("acc_a"));
     EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
 }
 

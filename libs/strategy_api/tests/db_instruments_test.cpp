@@ -80,7 +80,8 @@ protected:
         return r;
     }
 
-    /// 哨兵记录: 0=DZ_DATE_NA、<=0=未提供/无限制、空=跟随账户本币、-1=不适用 (契约 instrument §4)。
+    /// 哨兵记录: 0=DZ_DATE_NA、<=0=未提供/无限制、空=未知(CTP 恒为空)、-1=不适用
+    /// (契约 instrument §4)。
     static dztrader::tdstore::InstrumentRecord make_sentinel_record(
         const std::string& instrument_id) {
         dztrader::tdstore::InstrumentRecord r = make_record(instrument_id);
@@ -181,7 +182,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllFields) {
     EXPECT_STREQ("20260915", dz_resultset_get_string(rs, update_day));
     EXPECT_EQ(1757923200000, dz_resultset_get_int64(rs, updated_at));
 
-    // 哨兵行: 0=DZ_DATE_NA、<=0=未提供/无限制、空=跟随账户本币、-1=不适用。
+    // 哨兵行: 0=DZ_DATE_NA、<=0=未提供/无限制、空=未知（CTP 恒为空）、-1=不适用。
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("rb2605", dz_resultset_get_string(rs, instrument_id));
     EXPECT_EQ(-1, dz_resultset_get_int64(rs, settle_cycle));

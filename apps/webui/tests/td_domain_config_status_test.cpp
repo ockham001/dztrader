@@ -51,7 +51,6 @@ nlohmann::json config_payload(std::vector<std::pair<std::string, bool>> accounts
                                       {"account_name", ""},
                                       {"enabled", enabled},
                                       {"risk_control_enabled", false},
-                                      {"currency_id", "CNY"},
                                       {"ext",
                                        {{"broker_id", "9999"},
                                         {"password", "****"},

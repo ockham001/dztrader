@@ -429,7 +429,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **请求体**：
 
-- POST：`{"gateway": "dztd_ctp", "account": { ... }}`——`gateway` 为目标交易网关进程名；`account` 为契约 td-config §2.2 的账户配置（`account_id` 必填 = 柜台真实投资者代码；`account_name` 选填 = 展示名；`enabled`/`risk_control_enabled`/`currency_id`/`ext` 按该节默认与语义；`ext` 由目标网关按接口类型校验）。
+- POST：`{"gateway": "dztd_ctp", "account": { ... }}`——`gateway` 为目标交易网关进程名；`account` 为契约 td-config §2.2 的账户配置（`account_id` 必填 = 柜台真实投资者代码；`account_name` 选填 = 展示名；`enabled`/`risk_control_enabled`/`ext` 按该节默认与语义；`ext` 由目标网关按接口类型校验）。**无币种字段**：平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）。
 - PUT：body 为契约 td-config §2.1 `UpdateAccount` 的 params 子集（字段级 merge，缺失字段保留旧值）；**不得包含 account_id**（出现即 400 bad request，路径是唯一来源）。允许空对象 `{}`。dzweb 转发前以路径值**注入** `params.account_id` 后写帧（`{}` → `{"op":"UpdateAccount","params":{"account_id":<路径>}}`）。改名（`account_name`）走这个端点；改名不要求账户 `Idle`（契约 td-config §2.1 状态保护只作用于连接参数）。
 - DELETE：无 body（忽略请求体）；dzweb 写 `{"op":"RemoveAccount","params":{"account_id":<路径>}}`。
 

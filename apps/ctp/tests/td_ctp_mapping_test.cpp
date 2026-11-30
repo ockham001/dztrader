@@ -740,7 +740,9 @@ TEST(ToInstrumentRecordTest, Futures) {
     EXPECT_EQ(r.min_market_order_volume, 1);
     EXPECT_EQ(r.max_market_order_volume, 500);
     EXPECT_DOUBLE_EQ(r.volume_step, 1.0);
-    EXPECT_EQ(r.currency, "CNY");
+    // 空 = 未知（契约 instrument §4：CTP 恒为空）；InstrumentField 无币种字段，
+    // 不硬编码 CNY（ADR 0065）
+    EXPECT_TRUE(r.currency.empty());
     EXPECT_EQ(r.settle_cycle, -1);
     EXPECT_EQ(r.is_inverse, 0);
     EXPECT_EQ(r.listed_date, parse_ctp_date("20260119"));    // OpenDate
@@ -855,8 +857,8 @@ TEST(ToInstrumentRecordTest, ProductCodeAndUnderlyingMultiple) {
 TEST(ToInstrumentRecordTest, MoneyDefaults) {
     auto f = make_instrument_field();
     auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.settle_cycle, -1);  // CTP 衍生品语义: 不适用
-    EXPECT_EQ(r.currency, "CNY");
+    EXPECT_EQ(r.settle_cycle, -1);    // CTP 衍生品语义: 不适用
+    EXPECT_TRUE(r.currency.empty());  // 空 = 未知（契约 instrument §4：CTP 恒为空，ADR 0065）
     EXPECT_DOUBLE_EQ(r.volume_step, 1.0);
     EXPECT_EQ(r.base_asset, "");
     EXPECT_EQ(r.is_inverse, 0);

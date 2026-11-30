@@ -44,7 +44,7 @@
 | 分类 | `product_class` | INTEGER | 0=`DZ_PRODUCT_UNKNOWN` 兜底 | CTP `ProductClass` → `DzProductClass`（§6） |
 | | `product_code` | TEXT | | CTP `ProductID` |
 | | `settle_cycle` | INTEGER | -1=不适用；0=T+0；1=T+1；2=T+2 | CTP 固定 -1（衍生品） |
-| 货币 | `currency` | TEXT | 空=跟随账户本币 | CTP 固定 `"CNY"` |
+| 货币 | `currency` | TEXT | 空=未知（**当前 CTP 恒为空**；「跟随账户本币」是接入多币种柜台后的语义，读端不得把空解析成 `"CNY"`——[ADR 0065](../adr/0065-account-currency-not-platform-config.md)） | CTP 空（`CThostFtdcInstrumentField` 无币种字段，不硬编码 `"CNY"`） |
 | | `base_asset` | TEXT | 空=不适用 | CTP 空 |
 | | `is_inverse` | INTEGER | 0=线性；1=反向 | CTP 固定 0 |
 | 量价 | `volume_multiple` | REAL | >0 | CTP `VolumeMultiple` |
@@ -75,7 +75,13 @@
 - **`volume_step <= 0` 视为 1**（换算工具已收敛此哨兵，见 `libs/core/include/dztrader/instrument_util.h`）。
 - **`settle_cycle`**：-1=不适用（衍生品），0=T+0；网关必须显式填值，不得依赖零初始化。历史 POD 零初始化陷阱
   已随合约结构体退役消除（`InstrumentRecord` 默认 -1、DB 列 `DEFAULT -1`）。
-- **`currency`** 空=跟随账户本币；**`base_asset`** 空=不适用；`is_inverse` 0=线性、1=反向（反向合约币种取 `base_asset`）。
+- **`currency`** 空=未知（**CTP 恒为空**，见下）；**`base_asset`** 空=不适用；`is_inverse` 0=线性、1=反向（反向合约币种取 `base_asset`）。
+  **为什么空=未知而不是「跟随账户本币」**：该哨兵原本的语义是「跟随账户本币」，但平台不持有账户币种
+  （[ADR 0065](../adr/0065-account-currency-not-platform-config.md)），资金行 / `trade.db` / 策略 SDK 均无币种字段，
+  **当前没有可「跟随」的数据源**。因此 CTP 下该列恒为空，读端应视为**未知/不适用**
+  （[PRODUCT.md](../../PRODUCT.md) 原则 2：宁可未知也不猜），**不得解析成 `"CNY"`**。
+  等接入真实多币种柜台（外盘）时该哨兵才获得「账户本币」这一指称对象。CTP 写端不填值而不是替柜台猜
+  （`CThostFtdcInstrumentField` 没有币种字段）。
 - **`underlying_multiple <= 0`** = NA（语义核对项 §11）。
 - 非承诺物理列 `settlement_method`/`option_exercise_style`/`option_series` **保留但不承诺、不可查询**（§8）；
   upsert SQL 不写这 3 列，`INSERT OR REPLACE` 的整行替换语义使其在**任意 upsert 后被重置为列默认值**

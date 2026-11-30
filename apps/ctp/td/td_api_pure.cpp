@@ -42,7 +42,7 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
             }
             acct.enabled = req.params.value("enabled", true);
             acct.risk_control_enabled = req.params.value("risk_control_enabled", false);
-            acct.currency_id = req.params.value("currency_id", "CNY");
+            // 不读 currency_id：账户币种不属平台配置（ADR 0065），旧请求里的该键按总则 §8 忽略。
             cfg.accounts.push_back(std::move(acct));
             break;
         }
@@ -66,7 +66,7 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                     a.enabled = req.params.value("enabled", a.enabled);
                     a.risk_control_enabled =
                         req.params.value("risk_control_enabled", a.risk_control_enabled);
-                    a.currency_id = req.params.value("currency_id", a.currency_id);
+                    // 不读 currency_id：账户币种不属平台配置（ADR 0065）
                     if (req.params.contains("ext")) {
                         const auto& ej = req.params["ext"];
                         a.ext.broker_id = ej.value("broker_id", a.ext.broker_id);
@@ -111,16 +111,6 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
             for (auto& a : cfg.accounts) {
                 if (a.account_id == id) {
                     a.risk_control_enabled = req.params.value("enabled", a.risk_control_enabled);
-                    break;
-                }
-            }
-            break;
-        }
-        case TdConfigOp::SetAccountCurrency: {
-            auto id = req.params.value("account_id", "");
-            for (auto& a : cfg.accounts) {
-                if (a.account_id == id) {
-                    a.currency_id = req.params.value("currency_id", a.currency_id);
                     break;
                 }
             }

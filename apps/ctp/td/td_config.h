@@ -33,7 +33,9 @@ enum class TdConfigOp {
     UpdateAccount,          // 修改账户配置 (触及连接参数时需 state==Idle)
     SetAccountEnabled,      // 启用/禁用
     SetAccountRiskControl,  // 账户级风控开关
-    SetAccountCurrency,
+    // 注: SetAccountCurrency 已删除 (ADR 0065)——账户币种不属平台配置; 资金回报自带的
+    // CurrencyID 当前也**未映射** (ADR 0065 决策「不做」), 故平台内币种为未知, 不展示。
+    // 该 op 从无生产方 (前端从不发), 留着会让「币种可人工指认」这一错误模型继续存在。
 };
 
 /// 基于 magic_enum 自动派生 TdConfigOp 的 JSON 序列化。
@@ -63,7 +65,6 @@ inline bool requires_idle(TdConfigOp op, const nlohmann::json& params) {
         case TdConfigOp::SetQryIntervals:
         case TdConfigOp::SetAccountEnabled:
         case TdConfigOp::SetAccountRiskControl:
-        case TdConfigOp::SetAccountCurrency:
             return false;
     }
     return false;  // 兜底
@@ -121,11 +122,13 @@ struct AccountConfig {
     std::string account_name;
     bool enabled = true;
     bool risk_control_enabled = false;  // 账户级风控开关 (单层)
-    std::string currency_id = "CNY";
+    // 账户币种不在这里：平台不持有账户币种（ADR 0065），且资金回报的 CurrencyID 当前未映射，
+    // 故平台内币种=未知。旧配置里的 currency_id 按总则 §8 未知字段忽略；启动只解码不写回，
+    // 下一次配置 op 全量 save() 时消失。
     CtpAccountExt ext;  // 该接口类型的连接参数 (interface_type = ctp)
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
-        AccountConfig, account_id, account_name, enabled, risk_control_enabled, currency_id, ext)
+        AccountConfig, account_id, account_name, enabled, risk_control_enabled, ext)
 };
 
 /// CTP 进程级 `ext`（契约 td-config §2.3）：`SetExt` 的补丁目标。

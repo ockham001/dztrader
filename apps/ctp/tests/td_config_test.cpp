@@ -68,7 +68,6 @@ TEST_F(TdConfigTest, LoadFullConfig) {
     EXPECT_EQ(cfg.accounts[0].ext.password, "123456");
     ASSERT_EQ(cfg.accounts[0].ext.frontends.size(), 1u);
     EXPECT_EQ(cfg.accounts[0].ext.frontends[0].address, "tcp://180.168.146.187:10130");
-    EXPECT_EQ(cfg.accounts[0].currency_id, "CNY");
     EXPECT_FALSE(cfg.accounts[0].risk_control_enabled);
 }
 
@@ -88,6 +87,32 @@ TEST_F(TdConfigTest, LoadIgnoresRemovedLegacyQryIntervalFields) {
     auto cfg = TdConfig::load(path_, "td");
     EXPECT_EQ(cfg.qry_min_interval_ms, 1100);
     EXPECT_TRUE(cfg.accounts.empty());
+}
+
+TEST_F(TdConfigTest, LoadIgnoresRemovedLegacyAccountCurrency) {
+    // ADR 0065 / 契约 td-config §2.2：账户通用层的 currency_id 已删除（平台不持有账户币种，
+    // 资金回报的 CurrencyID 当前也未映射）。旧配置文件里的该键按《帧契约：通用规则》§8
+    // 「未知字段忽略」继续可加载——不抛、不致命退出，
+    // 其余通用层字段照常解析，validate() 通过。这是本票「无需迁移」承诺的回归锁。
+    write_json(R"json({"accounts": [{
+        "account_id": "account_001",
+        "account_name": "主账户",
+        "enabled": false,
+        "risk_control_enabled": true,
+        "currency_id": "USD",
+        "ext": {"broker_id": "9999", "password": "123456"}
+    }]})json");
+    TdConfig cfg;
+    ASSERT_NO_THROW(cfg = TdConfig::load(path_, "td"));
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_EQ(cfg.accounts[0].account_id, "account_001");
+    EXPECT_EQ(cfg.accounts[0].account_name, "主账户");
+    EXPECT_FALSE(cfg.accounts[0].enabled);
+    EXPECT_TRUE(cfg.accounts[0].risk_control_enabled);
+    EXPECT_EQ(cfg.accounts[0].ext.broker_id, "9999");
+    EXPECT_EQ(validate(cfg), std::nullopt);
+    // 上报 payload 里不再有该键（旧键既不解释、也不回显）
+    EXPECT_FALSE(cfg.to_safe_json()["accounts"][0].contains("currency_id"));
 }
 
 TEST_F(TdConfigTest, LoadFileNotExistsReturnsDefaults) {
@@ -349,7 +374,6 @@ TEST_F(TdConfigTest, ToSafeJsonMatchesContractFullShape) {
     acct.account_name = "主账户";
     acct.enabled = true;
     acct.risk_control_enabled = true;
-    acct.currency_id = "CNY";
     acct.ext.broker_id = "9999";
     acct.ext.password = "123456";
     acct.ext.product_info = "prod";
@@ -374,7 +398,8 @@ TEST_F(TdConfigTest, ToSafeJsonMatchesContractFullShape) {
     EXPECT_EQ(a["account_name"], "主账户");
     EXPECT_TRUE(a["enabled"].get<bool>());
     EXPECT_TRUE(a["risk_control_enabled"].get<bool>());
-    EXPECT_EQ(a["currency_id"], "CNY");
+    // ADR 0065：账户币种不属平台配置，回报 payload 里不再有该键
+    EXPECT_FALSE(a.contains("currency_id"));
 
     // 契约 §2.3 账户 ext：连接参数在 ext 内，且密码脱敏；已删除的 user_id 不再出现
     ASSERT_TRUE(a["ext"].is_object());
