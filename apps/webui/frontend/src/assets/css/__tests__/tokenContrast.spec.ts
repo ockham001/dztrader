@@ -280,6 +280,16 @@ const CONTRAST_PAIRS: readonly ContrastPair[] = [
   // 各自独立登记，任一处改走别的 token 都会被单独立即发现）。
   { id: 'row-separator-on-card', usage: '表格行分隔线 on 卡片底', fg: '--border-neutral-l1', bg: '--bg-card', base: '--bg-card', min: 1.1 },
   { id: 'border-on-card', usage: '通用描边 on 卡片底（#349 的目标 token，不得与背景同值）', fg: '--border-neutral-l1', bg: '--bg-card', base: '--bg-card', min: 1.1 },
+
+  // #332：键盘焦点环。这里是**文字档 4.5:1**，不是 WCAG 1.4.11 的 3:1——理由：环只有
+  // 2px（宽度上限受设计系统约束），3:1 的细环在密集表格/浅色底上仍容易被忽略；而焦点环
+  // 的颜色是一个纯中性值（ink-strongest），不承载任何品牌/状态语义，压暗到 4.5:1 没有
+  // 任何设计代价（取 --text-default 本身就是 14:1 以上）。用文字档意味着它连「细线与
+  // 低视力」的场景也一起覆盖，且不需要在两档之间争论。
+  // 三种底色都登记：页面（登录页）、卡片（面板）、三级底（dialog 表单的 dialog-form 段）。
+  { id: 'focus-ring-on-base', usage: '键盘焦点环 on 页面底色', fg: '--border-focus', bg: '--bg-base-default', base: '--bg-base-default', min: 4.5 },
+  { id: 'focus-ring-on-card', usage: '键盘焦点环 on 卡片/面板底', fg: '--border-focus', bg: '--bg-card', base: '--bg-card', min: 4.5 },
+  { id: 'focus-ring-on-tertiary', usage: '键盘焦点环 on 三级底（dialog-form 段）', fg: '--border-focus', bg: '--bg-base-tertiary', base: '--bg-base-tertiary', min: 4.5 },
 ]
 
 interface ContrastViolation {
@@ -593,16 +603,11 @@ const KNOWN_DANGLING: Record<string, { files: string[]; ticket: number | null; w
     ticket: null,
     why: '#349 未覆盖（原登记号已失效，改派待定）：「关于」弹窗 48px 标题色，无 fallback → 颜色退化为继承值（应改 --text-brand）',
   },
-  '--bg-base-primary': {
-    files: ['components/marketSources/FrontendTable.vue'],
-    ticket: null,
-    why: '#349 未覆盖（原登记号已失效，改派待定）：输入框 focus 背景；该 token 从未定义（疑为 --bg-base-default 笔误）',
-  },
-  '--border-focus-l1': {
-    files: ['components/marketSources/FrontendTable.vue'],
-    ticket: null,
-    why: '#349 未覆盖（原登记号已失效，改派待定）：focus 边框色，靠 fallback 落到 --status-success-default（绿色焦点环，与全站不一致）',
-  },
+  // #332 已修并删除的登记：
+  //   --bg-base-primary（FrontendTable 输入框 focus 背景；从未定义 → 改走 --bg-base-default）
+  //   --border-focus-l1（focus 边框色；从未定义、fallback 落到绿色 --status-success-default
+  //     → 该处改走 --border-neutral-l3，焦点指示本身由全站 :focus-visible 环负责，
+  //     见 assets/css/layout.css 与 focusRing.spec.ts）
   '--icon-quaternary': {
     files: ['assets/css/dashboard.css'],
     ticket: null,
@@ -812,8 +817,10 @@ describe('#348 检查 2：token 引用完整性', () => {
     expect(problems, problems.join('\n')).toEqual([])
   })
 
-  it('AC3：4 处取证点名的悬空引用全部在基线内', () => {
-    const required = ['--brand-primary', '--bg-base-primary', '--border-focus-l1', '--icon-quaternary']
+  it('AC3：取证点名、且至今未修的悬空引用全部在基线内', () => {
+    // #332 修掉了其中 2 处（--bg-base-primary / --border-focus-l1，见 KNOWN_DANGLING 的
+    // 「已修并删除」段）。基线只会收缩：这里只 pin 剩下 2 处，修掉任何一处都要回来删。
+    const required = ['--brand-primary', '--icon-quaternary']
     const actual = danglingRefs(varRefs, definedTokens, RUNTIME_INJECTED)
     const missing = required.filter((token) => !actual.has(token))
     expect(missing, `未被检出：${missing.join(', ')}`).toEqual([])

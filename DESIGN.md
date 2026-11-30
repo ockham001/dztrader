@@ -36,6 +36,8 @@ colors:
   status-warning: "#E27900"
   status-error: "#E8463A"
   status-primary: "#2F74FF"
+  focus-ring: "#171717"
+  focus-ring-dark: "#E5E5E5"
   contract-gold: "#B8860B"
   contract-gold-dark: "#D4A017"
 typography:
@@ -291,6 +293,26 @@ Corners are soft but restrained: the workhorse radius is 8px on every control (b
 Borders are 1px and almost always `--border-neutral-l1` — a 12% grey that is visible on paper-secondary but nearly invisible on paper-base. Focused inputs thicken to 2px and shift to `--border-neutral-l3` (36%), which is the system's one border-weight change.
 
 The `1px → 2px` focus and the 8/12 pairing are the entire form language. There is no clipping, no cut corners, no asymmetric geometry, no decorative border.
+
+### Focus Rings
+
+Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
+
+```
+:focus-visible {
+  outline: var(--border-width-focus) solid var(--border-focus);
+  outline-offset: calc(-1 * var(--spacer-2));
+}
+```
+
+- **`:focus-visible`, never `:focus`.** `:focus-visible` is what keeps mouse clicks on buttons and links from drawing a ring (measured: after clicking any button, `outline-style` stays `none`). `:focus` remains free for *non-ring* feedback — a field's border stepping to a darker border token — which is exactly the difference the two pseudo-classes are for. Note that text inputs, textareas and selects match `:focus-visible` even on a mouse click: the spec defines it that way because a clicked text field always needs its caret visible, and the UA draws a ring there too on a page with no author styles. Clicking into a field showing its ring is baseline browser behaviour, not a regression.
+- **2px solid ink, not a tinted border.** `--border-focus` is the ink-strongest colour (`#171717` light / `#e5e5e5` dark), not a border token: the 12%/18% greys used for hairlines score 1.16–1.57:1 against paper, far below the 3:1 WCAG 1.4.11 asks of non-text indicators. The ring is held to the text minimum (4.5:1) instead, and is contrast-tested in `tokenContrast.spec.ts` (`focus-ring-on-*`).
+- **`outline`, not `box-shadow` or `border`.** Outline takes no space in the box model, so drawing it cannot move layout, and it follows the element's radius (Chrome 94+).
+- **`outline-offset: -2px` — the ring sits *inside* the box.** This is not a stylistic preference: a positive offset pushes the ring outside the element, where any `overflow: hidden/auto` ancestor clips it. Measured in-browser by tabbing through all eight pages (264 focus stops): with `+2px`, 37 of them lost part of their ring — the sidebar nav (its scroll container has zero padding, so both side segments and the top segment vanished), the topbar icon buttons (1.5px from the viewport top, so the upper arc fell under the workspace's `overflow: hidden`), and the dashboard panel scroll areas. The sidebar nav is the keyboard user's main path, so losing the ring there would have defeated the whole exercise. A negative offset cannot be clipped short of the element itself being clipped, and it keeps the established language: focus *thickens the border inward*, it does not add a halo.
+- **Two places draw their own copy, and they use the same tokens:** the self-drawn check/radio/switch controls paint the ring on their *visual box* via the adjacent-sibling selector (the real `<input>` is a 1×1 clipped proxy), and `.ds-input` paints it on its wrapper via `:has(input:focus-visible)` (with a `:focus-within` fallback behind `@supports`). Neither invents a colour.
+- **Never `outline: none` without a replacement.** `dz/focus-ring` (stylelint, error) fails any rule that kills the ring unless it carries `/* dz-focus-ring-ok: <reason> */`. The only standing exemption is `.ds-input input`, whose ring lives on the wrapper one line above.
+- **Inset is the exception, and it is pinned.** The ring is drawn *outside* because inward it would sit on the control's own fill — measured 1.18:1 on `.ds-btn--primary` in light and 1.00:1 in dark (the ring disappears entirely), 2.66:1 on a checked `.ds-check__box`. Outward, the ring's background is paper, at 14.23–17.93:1. Two icon buttons in the topbar invert this (`outline-offset: calc(-1 * var(--spacer-2))`): they sit 1.5px from the viewport top, so an outward ring's upper arc falls under the workspace's `overflow: hidden` and renders as an open `[`. Inset costs them nothing because their background is transparent, so the ring still reads against the topbar's paper ground. `focusRing.spec.ts` pins this list to exactly those two selectors — adding a third inset ring (for instance on a dark-filled control) fails the suite.
+- **Focusable containers** that are only reachable programmatically (`<main tabindex="-1">`, modal focus traps) keep the global ring. `.app-shell__main` declares `outline-offset: -2px` so the ring hugs the viewport edge instead of framing the whole page.
 
 ### Named Rules
 

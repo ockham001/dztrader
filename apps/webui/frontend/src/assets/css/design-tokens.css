@@ -41,6 +41,9 @@
   --radius-lg: var(--radius-8);
   --radius-xl: var(--radius-10);
   --border-width-default: 1px;
+  /* #332：键盘焦点环宽度。≥2px 是「明显可见」的下限（1px 是 UA 环尺寸，没有再粗于
+     普通描边就只是把近色边换成另一种近色边）。颜色 token 按主题翻转，在 theme.css。 */
+  --border-width-focus: 2px;
 
   /* spacers */
   --spacer-0: 0px;

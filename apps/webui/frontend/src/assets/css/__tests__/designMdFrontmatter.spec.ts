@@ -148,6 +148,9 @@ const COLOR_TO_TOKEN: Record<string, { token: string; scope: 'light' | 'dark' | 
   'status-warning': { token: 'status-warning-default', scope: 'both' },
   'status-error': { token: 'status-error-default', scope: 'both' },
   'status-primary': { token: 'status-primary-default', scope: 'both' },
+  // #332：键盘焦点环颜色，随主题翻转（浅 ink-strongest / 深 darkest-paper 上的 ink）
+  'focus-ring': { token: 'border-focus', scope: 'light' },
+  'focus-ring-dark': { token: 'border-focus', scope: 'dark' },
   // contract gold 定义在 design-tokens.css（其末段是 `.dark` 覆盖块），不在 theme.css
   'contract-gold': { token: 'bg-contract-main', scope: 'light' },
   'contract-gold-dark': { token: 'bg-contract-main', scope: 'tokens-dark' },

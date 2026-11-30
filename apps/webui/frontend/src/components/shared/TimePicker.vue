@@ -258,7 +258,6 @@ onUnmounted(() => {
 
 .ds-timepicker__trigger:focus {
   border-color: var(--border-neutral-l2);
-  outline: none;
 }
 
 .ds-timepicker.is-open .ds-timepicker__trigger {

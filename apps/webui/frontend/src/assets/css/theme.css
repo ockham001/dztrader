@@ -137,6 +137,11 @@
   --border-neutral-l3: rgba(115, 115, 115, 0.36);
   --border-contrast: #000000;
   --border-brand: #4B3FE3;
+  /* #332：键盘焦点环颜色（不是描边——描边档 l1/l2 是 12%/18% 灰，当焦点指示只有
+     1.16–1.57:1，低于 WCAG 1.4.11 对非文字指示的 3:1）。取 ink-strongest 的语义位置：
+     与正文同族（--text-default），压在页面/卡片/三级底上均 ≥14:1，见 tokenContrast 的
+     focus-ring-* 对。宽度 token 在 design-tokens.css（--border-width-focus）。 */
+  --border-focus: #171717;
   --color-border: var(--border-neutral-l1);
   --color-border-strong: var(--border-neutral-l2);
   --color-border-stronger: var(--border-neutral-l3);
@@ -213,6 +218,9 @@
   --border-neutral-l3: #e5e5e533;
   --border-brand: #6a6fff;
   --border-contrast: #ffffff;
+  /* #332：深色焦点环取 ink-strongest 的深色值（#171717 上 14.2:1、#202020 面板上 12.9:1、
+     #404040 三级底上 8.2:1 —— 都是「开箱即达标」，不需要为深色另调色） */
+  --border-focus: #e5e5e5;
 
   /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — Dark+ 主题配色 === */
   --log-kv-key:     #9CDCFE;  /* variable.other */
@@ -293,6 +301,8 @@
     --border-neutral-l3: #e5e5e533;
     --border-brand: #6a6fff;
     --border-contrast: #ffffff;
+    /* #332：system 深色与 .dark 同值（同一个主题，不画两种环） */
+    --border-focus: #e5e5e5;
 
     /* === LOG VIEWER HIGHLIGHT TOKENS (可整体删除) — Dark+ 主题配色 === */
     --log-kv-key:     #9CDCFE;
