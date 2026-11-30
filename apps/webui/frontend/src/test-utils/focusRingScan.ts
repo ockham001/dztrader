@@ -6,8 +6,4 @@
 //
 // 共用而不是各写一份的理由见 AGENTS.md §三.1，以及 focus-ring-scan.mjs 的头注释
 // （两份拷贝曾对豁免注释给出不同正则）。
-export {
-  FOCUS_EXEMPT_PATTERN,
-  focusRingExemption,
-  killsFocusRing,
-} from '../../scripts/focus-ring-scan.mjs'
+export { focusRingExemption, killsFocusRing } from '../../scripts/focus-ring-scan.mjs'

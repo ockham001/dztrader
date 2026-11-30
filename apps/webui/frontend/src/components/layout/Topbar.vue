@@ -368,7 +368,8 @@ const serviceBadges = computed<ServiceBadge[]>(() => SERVICE_DEFINITIONS.map(agg
    故这里单独把环内缩：offset 取 -环宽，环画在按钮内侧。内缩在这里**没有对比度代价**
    —— 按钮背景是 transparent，环的观测底就是顶栏底色（浅色 #fff 上 17.93:1、
    深色 #171717 上 14.23:1），不像 `.ds-btn--primary` 那样压在深色填充上。
-   这是全仓唯一的「刻意内缩」例外；`focusRing.spec.ts` 把它逐条列出，新增会让该条变红。 */
+   全仓「刻意内缩」的例外只有两处（本按钮与 layout.css 的 `.topbar__theme`）；
+   `focusRing.spec.ts` 把清单逐条 pin 住，新增会让该条变红。 */
 .topbar__notify:focus-visible {
   outline-offset: calc(-1 * var(--spacer-2));
 }

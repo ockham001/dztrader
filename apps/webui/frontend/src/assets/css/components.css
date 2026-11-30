@@ -407,8 +407,8 @@ pre {
     .ds-input:focus-within { border-color: var(--border-neutral-l3); background: var(--bg-overlay-l1); border-width: 2px; }
     /* #332 焦点环画在**包裹层**上：内层 input 的行高只覆盖文字区，环贴着文字会看起来像
        双重描边；包裹层才是视觉上的「输入框」。包裹层不是可聚焦元素，环由子 input 的
-       焦点态驱动（见下方两条 @supports 规则）。offset 与全站一致取负（环在内侧，
-       不会被任何 overflow 祖先切掉，见 layout.css 的说明）。 */
+       焦点态驱动（见下方两条 @supports 规则）。offset 与全站一致取正（环在外侧，
+       观测底是页面/卡片而非控件填充，见 layout.css 的说明）。 */
     /* dz-focus-ring-ok: 环由 .ds-input 包裹层按子 input 的 :focus-visible 绘制（见下两条规则） */
     .ds-input input { flex: 1; background: transparent; border: none; outline: none; color: var(--text-default); font: inherit; min-width: 0; }
     /* #332：`.ds-input` 是 div（不可聚焦），环只能按子 input 的焦点态画。

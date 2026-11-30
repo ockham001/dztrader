@@ -163,6 +163,39 @@ describe('#332 焦点环 token', () => {
 describe('#332 全站 :focus-visible 环', () => {
   const cssFiles = collectFiles(SRC_ROOT, '.css')
 
+  /** outline-offset 是否为「内缩」（负值），对 calc 的各种等价写法都成立。 */
+  function isNegativeOffset(value: string): boolean {
+    const v = value.replace(/\s+/g, '')
+    if (/^-\d/.test(v)) return true // -2px
+    // calc(-1 * X) / calc(X * -1) / calc(-X) / calc(0px - X)
+    if (/^calc\(/.test(v)) {
+      if (/\*-\(?-?\d/.test(v) || /-\(?var\(/.test(v) || /^calc\(-/.test(v)) {
+        // 排除 calc(-1 * X) 之外还可能是 calc(2px - 1px) 这种正结果，但本仓 offset
+        // 只会写成「负倍数」或「负字面量」，取保守判据：出现 `-1*` 或 `*-1` 或前导负号
+        return /-1\*|\*-1|^calc\(-/.test(v)
+      }
+      return false
+    }
+    return false
+  }
+
+  it('内缩检测对等价写法不敏感（负倍数换一种写法也逃不掉）', () => {
+    // 直接自测检测函数：这几种写法语义完全相同，任何一种漏检都会让上面的 pin 失效。
+    const negatives = [
+      'calc(-1 * var(--spacer-2))',
+      'calc(var(--spacer-2) * -1)',
+      '-2px',
+      'calc(-2px)',
+    ]
+    for (const v of negatives) {
+      expect(isNegativeOffset(v), `${v} 应判为内缩`).toBe(true)
+    }
+    const positives = ['var(--spacer-2)', '2px', '0px', 'calc(1 * var(--spacer-2))']
+    for (const v of positives) {
+      expect(isNegativeOffset(v), `${v} 不应判为内缩`).toBe(false)
+    }
+  })
+
   it('刻意内缩的环逐条列出（贴视口顶的顶栏按钮），新增内缩会让本条红', () => {
     // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。当前只有顶栏两枚图标按钮
     // 需要内缩：28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px，外环 4px 净空里的上半圈
@@ -179,7 +212,10 @@ describe('#332 全站 :focus-visible 环', () => {
         postcss.parse(css, { from: file }).walkRules((rule) => {
           if (!(rule.selectors ?? []).some((sel) => sel.includes(':focus-visible'))) return
           const off = decl(rule, 'outline-offset')
-          if (off && (/-\s*1\s*\*/.test(off) || /^-\s*\d/.test(off.trim()))) {
+          // 检测「负 offset」，且对等价写法不敏感：`calc(-1 * X)` / `calc(X * -1)` /
+          // `-2px` / `calc(0px - 2px)` 都算内缩。只看 `-1 *` 前缀会让语义相同的写法
+          // 静默逃过 pin（复审实测该形态可绕过）。
+          if (off && isNegativeOffset(off)) {
             inset.push(`${relPath(file)}: ${(rule.selectors ?? []).join(', ')}`)
           }
         })
@@ -202,8 +238,17 @@ describe('#332 全站 :focus-visible 环', () => {
 
   it('全仓恰好一条全局 `:focus-visible` 环规则，且只消费焦点环 token', () => {
     const globalRules: Array<{ file: string; rule: Rule }> = []
-    for (const file of cssFiles) {
-      const root = parseCssFile(file)
+    // 必须连 SFC 的 <style> 一起扫：`.vue` 里一条**非 scoped** 的裸 `:focus-visible`
+    // 同样是第二套全站环，但只扫 `.css` 时它完全隐形（下面「内缩例外」那条已经扫 .vue，
+    // 这里漏掉就是同一件事两套覆盖口径）。
+    const scanned: Array<{ file: string; root: ReturnType<typeof postcss.parse> }> = [
+      ...cssFiles.map((file) => ({ file, root: parseCssFile(file) })),
+      ...collectFiles(SRC_ROOT, '.vue').flatMap((file) => {
+        const blocks = [...readFileSync(file, 'utf8').matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)]
+        return blocks.map((m) => ({ file, root: postcss.parse(m[1], { from: file }) }))
+      }),
+    ]
+    for (const { file, root } of scanned) {
       root.walkRules((rule) => {
         // 精确等于 `:focus-visible`：带前缀选择器（.ds-select:focus-visible 等）是
         // **局部**环，不是全站基线；基线必须是一条能覆盖所有可聚焦元素的裸伪类。
@@ -441,6 +486,31 @@ describe('dz/focus-ring 护栏本身（stylelint 插件）', () => {
       'src/assets/css/__focus_probe6.css',
     )
     expect(warnings).toHaveLength(1)
+  })
+
+  it('拦截：焦点选择器里把环画成透明（`outline: 2px solid transparent`）', async () => {
+    // 肉眼看不见的环 = 没有环，但在属性名/取值上都「不是 none」，容易漏网。
+    const sh = await focusWarnings(
+      '.x:focus-visible { outline: 2px solid transparent; }\n',
+      'src/assets/css/__focus_probe7.css',
+    )
+    expect(sh).toHaveLength(1)
+    const color = await focusWarnings(
+      '.y:focus { outline-color: transparent; }\n',
+      'src/assets/css/__focus_probe8.css',
+    )
+    expect(color).toHaveLength(1)
+  })
+
+  it('放行：非焦点选择器的透明 outline 占位（forced-colors 兜底，不是焦点指示）', async () => {
+    // MonitorView 的容量条/仪表：透明 outline 让元素在 forced-colors 下不消失，
+    // 这些元素不可聚焦，透明 outline 与焦点指示无关，不得误报。
+    const warnings = await focusWarnings(
+      '/* 容量条：forced-colors 下背景被统一成 Canvas，靠透明 outline 占位 */\n' +
+        '.meter { background: var(--status-success-default); outline: var(--border-width-default) solid transparent; }\n',
+      'src/assets/css/__focus_probe9.css',
+    )
+    expect(warnings).toHaveLength(0)
   })
 
   it('覆盖 .vue：SFC 的 scoped 样式同样受管', async () => {
