@@ -252,6 +252,57 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
 }
 
 // ============================================================================
+// 撤单请求: CancelContext + CancelBuildContext -> CThostFtdcInputOrderActionField
+// (#553 / 契约 td-order「撤单定位语义」)
+// ============================================================================
+
+CancelLocator choose_cancel_locator(const CancelContext& ctx) noexcept {
+    // 方式 A (优先): 订单编号 + 交易所, 与会话无关 —— 重连 / 进程重启后仍然有效.
+    if (!ctx.order_sys_id.empty()) {
+        return CancelLocator::OrderSysId;
+    }
+    // 方式 B (兜底): 报单引用 + 前置/会话编号. 三个都齐才算可用 (拆开缺一个柜台就拒).
+    if (!ctx.order_ref.empty() && ctx.front_id != 0 && ctx.session_id != 0) {
+        return CancelLocator::OrderRef;
+    }
+    return CancelLocator::None;
+}
+
+std::optional<CThostFtdcInputOrderActionField> to_input_order_action_field(
+    const CancelContext& ctx, const CancelBuildContext& build_ctx) noexcept {
+    // 公共必填字段 (两条定位方式都要): 缺任何一个柜台都会拒, 本地先失败并记录,
+    // 不发半填请求 (省柜台流控配额, 也让失败原因留在本地日志而不是柜台错误串里).
+    if (ctx.exchange_id.empty() || ctx.instrument_id.empty()) {
+        return std::nullopt;
+    }
+    const CancelLocator locator = choose_cancel_locator(ctx);
+    if (locator == CancelLocator::None) {
+        return std::nullopt;
+    }
+
+    CThostFtdcInputOrderActionField f{};
+    fill_account_id(f.InvestorID, sizeof(f.InvestorID), build_ctx.account_id);
+    fill_account_id(f.UserID, sizeof(f.UserID), build_ctx.account_id);
+    copy_to_dz(f.BrokerID, build_ctx.broker_id.c_str());
+    copy_to_dz(f.InstrumentID, ctx.instrument_id.c_str());
+    copy_to_dz(f.ExchangeID, ctx.exchange_id.c_str());
+    f.ActionFlag = THOST_FTDC_AF_Delete;  // CTP 撤单只支持删除 (不支持改价/激活/挂起)
+    f.OrderActionRef = build_ctx.order_action_ref;
+    f.RequestID = build_ctx.request_id;
+
+    if (locator == CancelLocator::OrderSysId) {
+        // 方式 A: OrderSysID 按回报**原样**拷贝 (含空格, 契约"不可增减"), 不重新格式化.
+        copy_to_dz(f.OrderSysID, ctx.order_sys_id.c_str());
+        // OrderRef / FrontID / SessionID 保持 0: 会话级值不得混进方式 A 的请求.
+    } else {
+        copy_to_dz(f.OrderRef, ctx.order_ref.c_str());
+        f.FrontID = ctx.front_id;
+        f.SessionID = ctx.session_id;
+    }
+    return f;
+}
+
+// ============================================================================
 // to_order_record: CTP OrderField -> OrderRecord
 // ============================================================================
 

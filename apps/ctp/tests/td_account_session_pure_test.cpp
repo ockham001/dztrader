@@ -198,6 +198,10 @@ TEST(OrderRefMapTest, StrategyEraseMissingNoOp) {
 
 // ============================================================================
 // CancelContext (C4: cancel_order 反向查找)
+//
+// 两条定位方式（契约 td-order「撤单定位语义」）:
+// - 方式 A: OrderSysID + ExchangeID（与会话无关, 重连 / 进程重启后仍有效）
+// - 方式 B: FrontID + SessionID + OrderRef（回报未到时的兜底）
 // ============================================================================
 
 TEST(OrderRefMapTest, CancelContextEmptyReturnsNullptr) {
@@ -207,43 +211,73 @@ TEST(OrderRefMapTest, CancelContextEmptyReturnsNullptr) {
 
 TEST(OrderRefMapTest, InsertAndFindCancelContext) {
     OrderRefMap m;
-    CancelContext ctx{.order_ref = "000000000001", .front_id = 0, .session_id = 0};
+    // 下单时登记: 只有 order_ref / exchange / instrument + 当前会话三元组, 还没有 OrderSysID
+    CancelContext ctx{.order_ref = "000000000001",
+                      .exchange_id = "CFFEX",
+                      .instrument_id = "IF2506",
+                      .front_id = 5,
+                      .session_id = 1234};
     m.insert_cancel_context(100, ctx);
     const CancelContext* p = m.find_cancel_context(100);
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(p->order_ref, "000000000001");
-    EXPECT_EQ(p->front_id, 0);
-    EXPECT_EQ(p->session_id, 0);
-}
-
-TEST(OrderRefMapTest, UpdateCancelContextFrontSessionId) {
-    OrderRefMap m;
-    CancelContext ctx{.order_ref = "000000000001", .front_id = 0, .session_id = 0};
-    m.insert_cancel_context(100, ctx);
-    // 模拟 on_rtn_order 收到 CTP 回报后更新 front_id/session_id
-    m.update_cancel_context(100, 5, 1234);
-    const CancelContext* p = m.find_cancel_context(100);
-    ASSERT_NE(p, nullptr);
+    EXPECT_TRUE(p->order_sys_id.empty()) << "no report yet, method A is not available";
+    EXPECT_EQ(p->exchange_id, "CFFEX");
+    EXPECT_EQ(p->instrument_id, "IF2506");
     EXPECT_EQ(p->front_id, 5);
     EXPECT_EQ(p->session_id, 1234);
 }
 
-TEST(OrderRefMapTest, UpdateCancelContextZeroIgnored) {
+TEST(OrderRefMapTest, UpdateCancelContextFillsAllReportLocatorFields) {
     OrderRefMap m;
-    CancelContext ctx{.order_ref = "000000000001", .front_id = 5, .session_id = 1234};
+    CancelContext ctx{.order_ref = "000000000001",
+                      .exchange_id = "CFFEX",
+                      .instrument_id = "IF2506",
+                      .front_id = 0,
+                      .session_id = 0};
     m.insert_cancel_context(100, ctx);
-    // 0 值应被忽略, 不覆盖已有有效值
-    m.update_cancel_context(100, 0, 0);
+    // 模拟 on_rtn_order 收到 CTP 回报: 定位字段一律按回报原样覆盖
+    CancelContext from_report{.order_ref = "000000000001",
+                              .order_sys_id = "    123456",
+                              .exchange_id = "CFFEX",
+                              .instrument_id = "IF2506",
+                              .front_id = 5,
+                              .session_id = 1234};
+    m.update_cancel_context(100, from_report);
     const CancelContext* p = m.find_cancel_context(100);
     ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->order_sys_id, "    123456")
+        << "OrderSysID must be copied verbatim from the report";
+    EXPECT_EQ(p->front_id, 5);
+    EXPECT_EQ(p->session_id, 1234);
+}
+
+TEST(OrderRefMapTest, UpdateCancelContextEmptyFieldsIgnored) {
+    OrderRefMap m;
+    CancelContext ctx{.order_ref = "000000000001",
+                      .order_sys_id = "123456",
+                      .exchange_id = "CFFEX",
+                      .instrument_id = "IF2506",
+                      .front_id = 5,
+                      .session_id = 1234};
+    m.insert_cancel_context(100, ctx);
+    // CTP 早期回报可能缺字段 (空串 / 0): 不得把已登记的有效值擦掉
+    m.update_cancel_context(100, CancelContext{});
+    const CancelContext* p = m.find_cancel_context(100);
+    ASSERT_NE(p, nullptr);
+    EXPECT_EQ(p->order_ref, "000000000001");
+    EXPECT_EQ(p->order_sys_id, "123456");
+    EXPECT_EQ(p->exchange_id, "CFFEX");
+    EXPECT_EQ(p->instrument_id, "IF2506");
     EXPECT_EQ(p->front_id, 5);
     EXPECT_EQ(p->session_id, 1234);
 }
 
 TEST(OrderRefMapTest, UpdateCancelContextNotFoundIgnored) {
     OrderRefMap m;
-    // 未 insert 的 order_id, update 应 no-op
-    m.update_cancel_context(999, 5, 1234);
+    // 未 insert 的 order_id (外部单), update 应 no-op 且不凭空造出条目
+    CancelContext from_report{.order_sys_id = "123456", .front_id = 5, .session_id = 1234};
+    m.update_cancel_context(999, from_report);
     EXPECT_EQ(m.find_cancel_context(999), nullptr);
 }
 

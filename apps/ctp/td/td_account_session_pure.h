@@ -12,12 +12,28 @@
 
 namespace dztrader::ctp {
 
-/// 撤单上下文 (C4: cancel_order 反向查找所需).
-/// 主线程在 place_order 成功后 insert, on_rtn_order 收到 CTP 回报时 update front_id/session_id.
+/// 撤单定位上下文: 撤销一笔本系统登记的委托所需的全部柜台字段 (契约 td-order「撤单定位语义」).
+///
+/// CTP 要求两条定位方式二选一 (#553):
+/// - **方式 A（优先, 与会话无关）**: `OrderSysID` + `ExchangeID` —— 重连 / 进程重启后
+///   仍然有效, 这是推荐路径;
+/// - **方式 B（兜底）**: `FrontID` + `SessionID` + `OrderRef` —— 下单后柜台回报未到时
+///   `OrderSysID` 还没有, 只能用会话三元组定位。
+/// `ExchangeID` / `InstrumentID` 是两条路共同必填的字段, 因此也在本结构里。
+///
+/// 三个来源 (后写覆盖前写, 只覆盖非空字段):
+/// 1. `place_order()` 成功发单后登记: order_ref / exchange_id / instrument_id +
+///    当前会话的 front_id/session_id (登录响应给的是本会话值, 方式 B 用);
+/// 2. `on_rtn_order()` 收到柜台回报: `order_sys_id` 只有回报才有, 各字段按回报原样覆盖;
+/// 3. 登录日装载从当日委托行重建 (进程重启后): 方式 A 的字段都能恢复, front/session 留 0
+///    (会话级字段不持久化, 且旧会话值不能用于判断当前会话)。
 struct CancelContext {
-    std::string order_ref;   ///< CTP OrderRef (12 位补零格式)
-    int32_t front_id = 0;    ///< CTP FrontID (OnRtnOrder 回报填充)
-    int32_t session_id = 0;  ///< CTP SessionID (OnRtnOrder 回报填充)
+    std::string order_ref;      ///< CTP OrderRef (按回报原样; 未回报时是下单的 12 位补零值)
+    std::string order_sys_id;   ///< CTP OrderSysID (方式 A 定位; 回报到达前为空)
+    std::string exchange_id;    ///< CTP ExchangeID (两条定位方式都必填)
+    std::string instrument_id;  ///< CTP InstrumentID (撤单请求公共必填)
+    int32_t front_id = 0;       ///< CTP FrontID (方式 B; 会话级, 旧会话值不可用于新会话)
+    int32_t session_id = 0;     ///< CTP SessionID (方式 B)
 };
 
 /// order_ref / OrderSysID -> DzOrderId 映射表 (设计 §9.3)
@@ -40,11 +56,11 @@ public:
     void insert_by_sys_id(const std::string& sys_id, DzOrderId order_id);
     void erase_by_order_ref(const std::string& order_ref);
 
-    /// C4: 登记 DzOrderId -> CancelContext (place_order 成功后调用)
+    /// C4: 登记 DzOrderId -> CancelContext (place_order 成功后 / 登录日装载重建时调用)
     void insert_cancel_context(DzOrderId order_id, const CancelContext& ctx);
-    /// C4: 更新已有 CancelContext 的 front_id/session_id (on_rtn_order 收到回报时调用)
-    /// 仅在 ctx 存在且新值非 0 时更新, 避免覆盖有效值.
-    void update_cancel_context(DzOrderId order_id, int32_t front_id, int32_t session_id);
+    /// C4: 用柜台回报里的定位字段更新已登记的 CancelContext (on_rtn_order 调用).
+    /// 只覆盖非空串 / 非 0 字段: CTP 早期回报可能缺字段, 空值不得擦掉已登记的有效值.
+    void update_cancel_context(DzOrderId order_id, const CancelContext& from_report);
 
     /// 登记 DzOrderId -> 裸策略名 (place_order 时记录, 回报回填 strategy_id 用)
     void insert_strategy(DzOrderId order_id, const std::string& strategy_id);

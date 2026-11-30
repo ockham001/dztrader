@@ -156,8 +156,13 @@ public:
     /// 失败 (非 Ready / 风控拒绝 / instrument 未就绪 / CTP 返回非 0) 记日志, 不抛异常.
     void place_order(const DzOrderReq& req);
 
-    /// 撤单: 反向查找 CancelContext (order_ref + front_id + session_id 三元组) 后 ReqOrderAction.
-    /// 返回 false 表示未就绪 / 订单未登记 / CTP 返回非 0, 调用方应感知并通知策略进程.
+    /// 撤单: 反向查找 CancelContext 后按 CTP 要求构造 ReqOrderAction (契约
+    /// td-order「撤单定位语义」). 定位方式 = **方式 A 优先**（`OrderSysID` +
+    /// `ExchangeID`，与会话无关，重连/重启后仍有效）， 该字段不可用（刚提交、回报未到）时退回方式
+    /// B（`OrderRef` + `FrontID` + `SessionID`）。 两种都不可用 → 本地失败并记
+    /// ERROR（不发半填请求，不静默）。
+    /// @return false = 未就绪 / 订单未登记 / 无可用定位字段 / CTP 返回非 0；
+    ///   调用方（TdApi）只记 WARN 并让消息中心承接柜台侧拒绝，本地失败原因在此处的 ERROR 日志。
     bool cancel_order(DzOrderId order_id);
 
     // === 状态 ===
@@ -291,6 +296,31 @@ public:
     /// 测试夹具专用：缩短资金查询看门狗时长（默认 5 分钟）。
     /// 与 `set_instruments_load_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
     void set_trading_account_query_timeout_for_test(std::chrono::seconds timeout);
+    /// 撤单请求发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqOrderAction` 返回码。
+    ///
+    /// 为什么需要（#553）：`cancel_order()` 的判据全是**请求字段本身**——两条定位方式各自的
+    /// 必填字段是否齐全、方式 A 下是否混进了会话级旧值、`OrderActionRef` 是否递增。没有这个
+    /// 钩子，`api_` 只能由 `open()` 连柜台创建，这些字段**全仓无法被断言** —— 缺陷正是这样
+    /// 长期存在而门禁全绿（撤单字段缺 `UserID`/`InstrumentID`/`ExchangeID`/`OrderActionRef`，
+    /// 定位用会话三元组）。与其它六个发送钩子同形态。
+    using OrderActionSendFn = std::function<int(CThostFtdcInputOrderActionField&, int)>;
+    void set_order_action_send_hook(OrderActionSendFn hook);
+    /// 测试夹具专用：把一条撤单定位上下文登记进 `order_ref_map_`。
+    ///
+    /// 存在的唯一理由：生产里这条上下文由 `place_order()` 登记，而它解引用 `api_`
+    /// （`ReqOrderInsert` 只能由 `open()` 连柜台创建）。没有本注入口，`cancel_order()` 在真
+    /// 会话上只能测到「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造与
+    /// 定位方式选择。注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
+    void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
+        order_ref_map_.insert_cancel_context(order_id, ctx);
+    }
+    /// 测试夹具专用：驱动生产 `load_trading_day_baseline()`（会话须先 `set_trading_day`）。
+    ///
+    /// 存在的唯一理由（#553）：重启后重建撤单定位信息的逻辑只在登录链里执行，而登录链在
+    /// 无柜台环境走不到 Ready（基准持仓查询解引用 `api_`）。本函数不碰 `api_`，用它才能在
+    /// 真会话上验「进程重启 → 登录日装载重建 → 重启前的挂单仍可撤」。装载失败返回 false
+    /// （生产由 `on_rsp_user_login` 按登录失败处理）。
+    bool load_trading_day_baseline_for_test() { return load_trading_day_baseline(); }
 
     /// 手动刷新请求（契约 td-refresh）：Ready 时置脏一次并返回 true；
     /// 非 Ready / 已离开会话返回 false（调用方记 WARN，不改变账户状态）。
@@ -666,6 +696,14 @@ private:
     OrderRefMap order_ref_map_;
     int64_t order_ref_ = 0;
     int32_t request_id_ = 0;
+    /// 登录响应给出的本会话 FrontID / SessionID（撤单方式 B 兜底定位用）.
+    /// 二者是**会话级**字段（重连 / 进程重启后重新分配）, 因此只用于「本会话刚提交、
+    /// 柜台回报未到」的委托; 已回报的委托优先走方式 A（OrderSysID + ExchangeID）.
+    int32_t session_front_id_ = 0;
+    int32_t session_session_id_ = 0;
+    /// 撤单请求的报单操作引用 (`OrderActionRef`): 会话内递增, 与 order_ref_ / request_id_ 同形态.
+    /// CTP 必填且要求递增; 它标识「这一次撤单操作」, 与要撤的那笔委托的 OrderRef 无关.
+    int32_t order_action_ref_ = 0;
     int32_t trading_day_ = 0;  ///< 当前交易日 (DzDate, 距纪元天数)
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
@@ -821,6 +859,7 @@ private:
     TradingAccountSendFn trading_account_send_hook_;
     AuthSendFn auth_send_hook_;
     LoginSendFn login_send_hook_;
+    OrderActionSendFn order_action_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。

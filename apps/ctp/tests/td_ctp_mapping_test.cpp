@@ -1070,3 +1070,128 @@ TEST(TdAccountIdentityTest, OverlongAccountIdFillsEmptyInsteadOfTruncating) {
     fill_account_id(action.InvestorID, sizeof(action.InvestorID), "1234567890123");  // 13 字节
     EXPECT_STREQ(action.InvestorID, "");
 }
+
+// ============================================================================
+// 撤单请求构造 (#553 / 契约 td-order「撤单定位语义」)
+//
+// 缺陷背景: `cancel_order()` 原先用 `FrontID + SessionID + OrderRef` 三元组定位 (前两者
+// 是会话级字段, 重连后作废), 且缺 `UserID` / `InstrumentID` / `ExchangeID` /
+// `OrderActionRef` 四个必填字段 —— **全仓没有任何测试断言过这些字段**, 所以缺陷一直在而
+// 门禁全绿。本组把「构造出的请求长什么样」钉成契约: 方式 A 优先、方式 B 兜底、都没有则
+// 本地失败 (返回空, 不发请求).
+// ============================================================================
+
+namespace {
+
+/// 已拿到柜台回报的委托: 方式 A 的定位字段齐全 (OrderSysID 按回报原样, 含前导空格).
+CancelContext cancel_ctx_with_sys_id() {
+    return CancelContext{.order_ref = "000000000001",
+                         .order_sys_id = "    900001",
+                         .exchange_id = "CFFEX",
+                         .instrument_id = "IF2506",
+                         .front_id = 0,
+                         .session_id = 0};
+}
+
+/// 刚提交、回报未到的委托: 只有方式 B 的定位字段.
+CancelContext cancel_ctx_with_order_ref() {
+    return CancelContext{.order_ref = "000000000002",
+                         .order_sys_id = {},
+                         .exchange_id = "SHFE",
+                         .instrument_id = "rb2510",
+                         .front_id = 5,
+                         .session_id = 1234};
+}
+
+CancelBuildContext cancel_build_ctx() {
+    CancelBuildContext b;
+    b.account_id = "1000001";
+    b.broker_id = "9999";
+    b.order_action_ref = 7;
+    b.request_id = 9;
+    return b;
+}
+
+}  // namespace
+
+TEST(ChooseCancelLocatorTest, PrefersOrderSysIdOverSessionTriple) {
+    // 两个定位方式的字段同时齐: 必须选与会话无关的方式 A (#553 缺陷 A 的修法).
+    CancelContext ctx = cancel_ctx_with_sys_id();
+    ctx.front_id = 11;  // 旧会话值: 即便存在也不得让方式 B 抢先
+    ctx.session_id = 222;
+    EXPECT_EQ(choose_cancel_locator(ctx), CancelLocator::OrderSysId);
+}
+
+TEST(ChooseCancelLocatorTest, FallsBackToOrderRefWithoutOrderSysId) {
+    EXPECT_EQ(choose_cancel_locator(cancel_ctx_with_order_ref()), CancelLocator::OrderRef);
+}
+
+TEST(ChooseCancelLocatorTest, OrderRefNeedsFrontAndSessionId) {
+    // 方式 B 三个字段缺一不可 (CTP 原文), 缺了就退化成 None -> 本地失败.
+    CancelContext no_front = cancel_ctx_with_order_ref();
+    no_front.front_id = 0;
+    EXPECT_EQ(choose_cancel_locator(no_front), CancelLocator::None);
+    CancelContext no_session = cancel_ctx_with_order_ref();
+    no_session.session_id = 0;
+    EXPECT_EQ(choose_cancel_locator(no_session), CancelLocator::None);
+    CancelContext no_ref = cancel_ctx_with_order_ref();
+    no_ref.order_ref.clear();
+    EXPECT_EQ(choose_cancel_locator(no_ref), CancelLocator::None);
+}
+
+TEST(ToInputOrderActionFieldTest, MethodAFillsAllRequiredFieldsAndOmitsSessionTriple) {
+    const auto f = to_input_order_action_field(cancel_ctx_with_sys_id(), cancel_build_ctx());
+    ASSERT_TRUE(f.has_value());
+    // 公共必填 (CTP 原文): BrokerID / InvestorID / UserID / InstrumentID / ExchangeID /
+    // ActionFlag / OrderActionRef
+    EXPECT_STREQ(f->BrokerID, "9999");
+    EXPECT_STREQ(f->InvestorID, "1000001");
+    EXPECT_STREQ(f->UserID, "1000001") << "UserID was missing before #553";
+    EXPECT_STREQ(f->InstrumentID, "IF2506");
+    EXPECT_STREQ(f->ExchangeID, "CFFEX");
+    EXPECT_EQ(f->ActionFlag, THOST_FTDC_AF_Delete);
+    EXPECT_EQ(f->OrderActionRef, 7);
+    EXPECT_EQ(f->RequestID, 9);
+    // 方式 A 定位字段: OrderSysID 原样 (含空格)
+    EXPECT_STREQ(f->OrderSysID, "    900001");
+    // 会话级字段不得混进方式 A 的请求 (重连后已作废)
+    EXPECT_STREQ(f->OrderRef, "");
+    EXPECT_EQ(f->FrontID, 0);
+    EXPECT_EQ(f->SessionID, 0);
+}
+
+TEST(ToInputOrderActionFieldTest, MethodBFillsOrderRefFrontAndSessionId) {
+    const auto f = to_input_order_action_field(cancel_ctx_with_order_ref(), cancel_build_ctx());
+    ASSERT_TRUE(f.has_value());
+    EXPECT_STREQ(f->BrokerID, "9999");
+    EXPECT_STREQ(f->InvestorID, "1000001");
+    EXPECT_STREQ(f->UserID, "1000001");
+    EXPECT_STREQ(f->InstrumentID, "rb2510");
+    EXPECT_STREQ(f->ExchangeID, "SHFE");
+    EXPECT_EQ(f->ActionFlag, THOST_FTDC_AF_Delete);
+    EXPECT_EQ(f->OrderActionRef, 7);
+    // 方式 B 定位字段
+    EXPECT_STREQ(f->OrderRef, "000000000002");
+    EXPECT_EQ(f->FrontID, 5);
+    EXPECT_EQ(f->SessionID, 1234);
+    EXPECT_STREQ(f->OrderSysID, "");
+}
+
+TEST(ToInputOrderActionFieldTest, FailsWithoutAnyLocator) {
+    // 回报未到 (无 OrderSysID) 且会话三元组不齐: 本地失败, 不发半填请求.
+    CancelContext ctx = cancel_ctx_with_order_ref();
+    ctx.front_id = 0;
+    ctx.session_id = 0;
+    EXPECT_FALSE(to_input_order_action_field(ctx, cancel_build_ctx()).has_value());
+}
+
+TEST(ToInputOrderActionFieldTest, FailsWhenCommonRequiredFieldsMissing) {
+    // ExchangeID / InstrumentID 是两条定位方式共同的必填字段, 缺了柜台必拒.
+    CancelContext no_exchange = cancel_ctx_with_sys_id();
+    no_exchange.exchange_id.clear();
+    EXPECT_FALSE(to_input_order_action_field(no_exchange, cancel_build_ctx()).has_value());
+
+    CancelContext no_instrument = cancel_ctx_with_sys_id();
+    no_instrument.instrument_id.clear();
+    EXPECT_FALSE(to_input_order_action_field(no_instrument, cancel_build_ctx()).has_value());
+}

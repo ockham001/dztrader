@@ -357,6 +357,11 @@ void AccountSession::set_trading_account_send_hook(TradingAccountSendFn hook) {
     trading_account_send_hook_ = std::move(hook);
 }
 
+// === 撤单请求发送钩子 (#553) ===
+void AccountSession::set_order_action_send_hook(OrderActionSendFn hook) {
+    order_action_send_hook_ = std::move(hook);
+}
+
 void AccountSession::set_instruments_load_timeout_for_test(std::chrono::seconds timeout) {
     instruments_load_timeout_ = timeout;
 }
@@ -457,6 +462,14 @@ bool AccountSession::load_trading_day_baseline() {
     *report_filter_ = std::move(filter);
     // 每单成交累计基准 = 当日成交按 order_id 聚合 (契约 §3 重启后重建均价).
     order_avgs_ = day.order_avgs;
+    // #553: 撤单定位与 order_ref 映射必须从当日委托行重建 —— 进程重启后内存映射为空,
+    // 不重建则重启前的挂单撤不掉, 且 CTP 重放的旧委托会被当成外部单分到新 order_id.
+    // 只在映射为空（进程重启）时重建: 盘中重连的映射被保留（设计 §9.4）且比库内行新 ——
+    // 持久化是异步的, 库可能落后于刚收到的回报, 用旧行覆盖会把刚拿到的 OrderSysID 抹掉.
+    // 次序在首条重放回报之前 (本函数由 on_rsp_user_login 在 Ready 前调用).
+    if (order_ref_map_.size() == 0) {
+        seed_order_ref_map(order_ref_map_, day.orders);
+    }
     SPDLOG_INFO("td login day loaded | account={} day={} orders={} trades={} seq={}", account_id_,
                 day_text, day.orders.size(), day.trades.size(), seq_counter_);
     return true;
@@ -708,6 +721,11 @@ void AccountSession::on_rsp_user_login(const OnRspTdUserLoginField& f) {
     if (f.rsp_user_login) {
         int64_t ctp_max = parse_max_order_ref(f.rsp_user_login->MaxOrderRef);
         order_ref_ = sync_order_ref(order_ref_, ctp_max);
+        // 撤单方式 B 的兜底定位字段: 本会话的 FrontID / SessionID 由登录响应给出.
+        // 刚提交、柜台回报未到的委托只能靠 (FrontID, SessionID, OrderRef) 定位,
+        // 这时回报还没到, 只能取登录响应的会话值 (契约 td-order「撤单定位语义」).
+        session_front_id_ = f.rsp_user_login->FrontID;
+        session_session_id_ = f.rsp_user_login->SessionID;
     }
     // 同步 trading_day. 解析失败按登录失败处理, 不进 LoggedIn (对齐 md 的
     // LoginParseError 分支): 会话交易日是本会话全部业务数据的时间锚, 它缺失时若继续登录,
@@ -922,9 +940,17 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             if (const std::string* sid = order_ref_map_.find_strategy(*local)) {
                 copy_string(rpt.base.strategy_id, sid->c_str(), true);
             }
-            // C4: 收到 CTP 回报后更新 CancelContext 的 front_id/session_id
-            // (place_order 时初始为 0, 这里填充实际值供后续 cancel_order 使用)
-            order_ref_map_.update_cancel_context(*local, f.order.FrontID, f.order.SessionID);
+            // C4: 收到 CTP 回报后按回报原样覆盖撤单定位字段 —— OrderSysID 只有回报才有,
+            // 拿到后撤单即可走方式 A (与会话无关); front_id/session_id 也以回报为准
+            // (方式 B 兜底用, 回报未到时 place_order 登记的是登录响应的会话值).
+            CancelContext from_report{};
+            from_report.order_ref = f.order.OrderRef;
+            from_report.order_sys_id = f.order.OrderSysID;
+            from_report.exchange_id = f.order.ExchangeID;
+            from_report.instrument_id = f.order.InstrumentID;
+            from_report.front_id = f.order.FrontID;
+            from_report.session_id = f.order.SessionID;
+            order_ref_map_.update_cancel_context(*local, from_report);
         } else {
             rpt.base.order_id = order_id_meta_.generate();
             rpt.is_external = 1;
@@ -1252,10 +1278,16 @@ void AccountSession::place_order(const DzOrderReq& req) {
     }
 
     // C4: 登记 DzOrderId -> CancelContext, 供 cancel_order 反向查找.
-    // front_id/session_id 初始为 0, on_rtn_order 收到 CTP 回报后 update.
-    // order_ref 用 12 位补零格式, 与 to_input_order_field 下单格式一致 (CTP 按字符串比较 OrderRef)
-    std::string cancel_order_ref = std::format("{:012}", order_ref_);
-    CancelContext cancel_ctx{.order_ref = cancel_order_ref, .front_id = 0, .session_id = 0};
+    // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
+    // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
+    // （登录响应值 —— 刚提交、回报未到时只能靠它们定位）。回报到达后 on_rtn_order 按回报
+    // 原样覆盖并补上 OrderSysID, 后续撤单改走与会话无关的方式 A。
+    CancelContext cancel_ctx{.order_ref = std::format("{:012}", order_ref_),
+                             .order_sys_id = {},
+                             .exchange_id = it->second.exchange_id,
+                             .instrument_id = req.instrument_id,
+                             .front_id = session_front_id_,
+                             .session_id = session_session_id_};
     order_ref_map_.insert_cancel_context(req.order_id, cancel_ctx);
 
     SPDLOG_INFO("td order submitted | account={} order_id={} order_ref={} instrument={} volume={}",
@@ -1268,36 +1300,58 @@ bool AccountSession::cancel_order(DzOrderId order_id) {
                     account_id_, magic_enum::enum_name(state_machine_.state()), order_id);
         return false;
     }
-    // C4: 反向查找 order_ref + front_id + session_id
+    // C4: 反向查找撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源登记)
     const CancelContext* ctx = order_ref_map_.find_cancel_context(order_id);
     if (ctx == nullptr) {
         SPDLOG_WARN("td cancel_order rejected: order_id not found | account={} order_id={}",
                     account_id_, order_id);
         return false;
     }
-    if (api_ == nullptr) {
+    if (api_ == nullptr && !order_action_send_hook_) {
         SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={}", account_id_,
                      order_id);
         return false;
     }
 
-    CThostFtdcInputOrderActionField action{};
-    copy_string(action.BrokerID, broker_id_.c_str(), true);
-    fill_account_id(action.InvestorID, sizeof(action.InvestorID), account_id_);
-    // OrderRef + FrontID + SessionID 三元组定位订单 (CTP 撤单要求)
-    copy_string(action.OrderRef, ctx->order_ref.c_str(), true);
-    action.FrontID = ctx->front_id;
-    action.SessionID = ctx->session_id;
-    action.ActionFlag = THOST_FTDC_AF_Delete;
+    // 定位方式选择与请求构造在纯函数里 (td_ctp_mapping.h), 便于对字段完整性逐项断言。
+    // 先递增计数器再构造: 构造失败 (本地失败) 只留下计数器空档 —— CTP 只要求 OrderActionRef
+    // 递增, 不要求连续, 因此失败尝试不占用柜台语义。
+    CancelBuildContext build_ctx{.account_id = account_id_,
+                                 .broker_id = broker_id_,
+                                 .order_action_ref = ++order_action_ref_,
+                                 .request_id = ++request_id_};
+    std::optional<CThostFtdcInputOrderActionField> built =
+        to_input_order_action_field(*ctx, build_ctx);
+    if (!built.has_value()) {
+        // 无可用定位字段 (两种方式都不齐) 或缺公共必填 (ExchangeID / InstrumentID):
+        // 本地失败 + 明确记录, **不发半填请求** —— 半填请求只会被柜台拒绝, 还白占流控配额;
+        // 且现场 (各定位字段与来源) 留在日志里, 否则用户只看到「点了没反应」.
+        SPDLOG_ERROR(
+            "td cancel_order rejected: incomplete locator | account={} order_id={} locator={} "
+            "order_ref=\"{}\" order_sys_id=\"{}\" exchange_id=\"{}\" instrument_id=\"{}\" "
+            "front_id={} session_id={}",
+            account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
+            ctx->order_ref, ctx->order_sys_id, ctx->exchange_id, ctx->instrument_id, ctx->front_id,
+            ctx->session_id);
+        return false;
+    }
+    CThostFtdcInputOrderActionField& action = *built;
 
-    int ret = api_->ReqOrderAction(&action, ++request_id_);
+    // 请求编号传参 = 结构体 RequestID (同一编号; CTP 用结构体字段, nRequestID 供 OnRspError 路由)
+    int ret = order_action_send_hook_ ? order_action_send_hook_(action, build_ctx.request_id)
+                                      : api_->ReqOrderAction(&action, build_ctx.request_id);
     if (ret != 0) {
         SPDLOG_ERROR("td req order action failed | account={} ret={} order_id={} order_ref={}",
                      account_id_, ret, order_id, ctx->order_ref);
         return false;
     }
-    SPDLOG_INFO("td cancel submitted | account={} order_id={} order_ref={} front={} session={}",
-                account_id_, order_id, ctx->order_ref, ctx->front_id, ctx->session_id);
+    // 落日志时把「用了哪种定位」写清楚: 重连后撤单是否走了方式 A 是排查本缺陷的唯一证据.
+    SPDLOG_INFO(
+        "td cancel submitted | account={} order_id={} locator={} order_sys_id=\"{}\" "
+        "order_ref=\"{}\" front={} session={} order_action_ref={}",
+        account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
+        ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
+        build_ctx.order_action_ref);
     return true;
 }
 

@@ -13,7 +13,8 @@
 #include <dztrader/struct.h>            // DzTradingAccount
 #include <dztrader/tdstore/records.h>   // tdstore::InstrumentRecord
 
-#include "td/td_persist_records.h"  // OrderRecord/TradeRecord (组合扩展 strategy_api POD)
+#include "td/td_account_session_pure.h"  // CancelContext (撤单定位字段)
+#include "td/td_persist_records.h"       // OrderRecord/TradeRecord (组合扩展 strategy_api POD)
 
 namespace dztrader::ctp {
 
@@ -33,6 +34,37 @@ struct OrderBuildContext {
     int32_t request_id = 0;   ///< CTP RequestID
     std::string exchange_id;  ///< 交易所代码 (CFFEX/SHFE/...)
 };
+
+/// 撤单请求构建上下文: 账户身份 + 报单操作引用 + 请求编号.
+/// 定位字段（OrderSysID / OrderRef / FrontID / SessionID / ExchangeID / InstrumentID）
+/// 在 `CancelContext` 里（td_account_session_pure.h），由下单 / 回报 / 登录日装载登记.
+struct CancelBuildContext {
+    std::string account_id;        ///< 柜台 InvestorID 与 UserID 同值 (ADR 0056)
+    std::string broker_id;         ///< 经纪商代码
+    int32_t order_action_ref = 0;  ///< 报单操作引用 (会话内递增; CTP 必填)
+    int32_t request_id = 0;        ///< 请求编号 (nRequestID 同值写进结构体)
+};
+
+/// 撤单定位方式 (契约 td-order「撤单定位语义」).
+enum class CancelLocator : uint8_t {
+    None = 0,        ///< 两条路都不可用: 本地失败, 不发请求 (调用方记 ERROR, 不静默)
+    OrderSysId = 1,  ///< 方式 A: OrderSysID + ExchangeID (与会话无关, 重连/重启后仍有效)
+    OrderRef = 2,    ///< 方式 B: FrontID + SessionID + OrderRef (会话级兜底)
+};
+
+/// 该上下文可用的定位方式: 方式 A 优先, 否则方式 B, 都没有 = None.
+CancelLocator choose_cancel_locator(const CancelContext& ctx) noexcept;
+
+/// 构造 CTP 撤单请求 (全部公共必填字段 + 选中的定位字段).
+///
+/// 公共必填 (CTP 原文): BrokerID / InvestorID / UserID / InstrumentID / ExchangeID /
+/// ActionFlag / OrderActionRef。方式 A 下**不填** OrderRef / FrontID / SessionID ——
+/// 那两个是会话级字段, 重连后已作废, 混进请求只会让柜台按方式 B 理解.
+///
+/// @return nullopt = 无可用定位方式, 或 ExchangeID / InstrumentID 缺失; 调用方本地失败并
+///   记录, 不发请求 —— 半填的撤单请求只会被柜台拒绝, 还白占柜台流控配额.
+std::optional<CThostFtdcInputOrderActionField> to_input_order_action_field(
+    const CancelContext& ctx, const CancelBuildContext& build_ctx) noexcept;
 
 // ============================================================================
 // 账户身份字段 (ADR 0056)

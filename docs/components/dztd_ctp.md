@@ -75,7 +75,7 @@
 - **主线程同步装载**：登录频率低、当日行量级小，同步装载消除"装载 / 重放"竞态；热路径不查库（读连接归装载与只读查询方，写归 Writer 线程）。
 - **内存只保留当日**：订单最新态、成交去重键、**每单成交累计（均价）**、OrderRef 映射、当前持仓 / 资金。历史增长不影响进程内存。
 - **均价基准重建**：装载当日成交后按 `order_id` 聚合 `Σ价×量 / Σ量` 播种 `OrderTradeAvgTracker`，并用该聚合值覆盖装载委托的 `avg_price`（当日无成交的委托保留库内值），见下节「成交均价」。
-- 重放过滤器对比命中时回填 `order_ref` / OrderSysID 映射（重启后内存表为空，老本地单若不回填会被误判为外部单）。
+- **OrderRef / 撤单定位重建（#553）**：`OrderRefMap` 是进程内内存映射，td 进程重启后为空。装载时从当日委托行重建（`seed_order_ref_map`）：`order_ref` / `OrderSysID` → 既有 `order_id` 的映射（CTP 重放旧委托时复用原 `order_id`，不再被误判为外部单）、策略标识回填，以及**撤单定位上下文**（`OrderRef` / `OrderSysID` / `ExchangeID` / `InstrumentID`；`FrontID`/`SessionID` 会话级字段不持久化，留 0）。因此重启前的挂单仍可撤——定位走与会话无关的方式 A。只重建本地单：外部单不属于本系统发出的委托，不参与撤单映射。
 
 ### 成交均价
 
@@ -103,6 +103,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 - 委托 / 成交回报（`OnRtnOrder` / `OnRtnTrade`）经 event 通道广播（`ORDER_REPORT` / `TRADE_REPORT`），供策略与前端消费；每笔状态变化按业务键 upsert 交易库，帧与 DB 行同 `seq`（《帧契约：TD 数据同步》§1）。
 - **成交去重键**：`(account_id, date, exchange_id, trade_id)`——`trade_id` 仅交易所内唯一，含 `exchange_id` 才不丢多交易所同号成交。
 - **成交均价刷新**：每笔成交更新的累计均价若变化，同一委托会额外产生一条 `ORDER_REPORT`（新 `seq`、委托行同 `seq`）；消费方按业务键 + `seq` 合并即为幂等（见上节「成交均价」）。
+- **撤单定位（#553）**：`TD_ORDER_CANCEL_REQ` 只有 `order_id`，网关按 `CancelContext` 构造 CTP 撤单请求：**方式 A（`OrderSysID` + `ExchangeID`，与会话无关）优先**，该字段不可用（刚提交、回报未到）才退方式 B（`OrderRef` + `FrontID` + `SessionID`）。公共必填字段（`BrokerID`/`InvestorID`/`UserID`/`InstrumentID`/`ExchangeID`/`ActionFlag`/`OrderActionRef` 递增）与定位语义见《帧契约：交易委托请求》「撤单定位语义与必填字段义务」。两种定位方式都不可用、或缺公共必填字段 → **本地失败**（记 ERROR 含现场、不发半填请求、不产生 `ORDER_REPORT`）。定位上下文由下单 / 柜台回报 / 登录日装载三处登记，因此 td 重连与进程重启后重启前的挂单仍可撤。
 - **无会话拒单**（#13）：账户已配置但当前无运行会话（从未连接 / 连接前窗口）时下单，仍分配账户级 `seq`、落库并推 `ORDER_REPORT`（`REJECTED`），否则 `seq=0` 会被消费端水位当作"快照已含"静默吞掉。**已知限制**：此时没有会话交易日可用，`date` 取本地自然日、`time` 取本地时钟秒——与真实交易日可能相差一天（夜盘跨越午夜时），且该行不参与当日登录日装载；后续由 `ReqQryOrder` 对账或历史回看页校正。
 
 ## 持仓维护与偏移转换

@@ -257,6 +257,43 @@ DayLoadData load_trading_day(SQLite::Database& db,
     return data;
 }
 
+// ============================================================================
+// #553: 登录日装载重建撤单定位信息 (进程重启后, 重启前的挂单仍可撤)
+// ============================================================================
+
+void seed_order_ref_map(OrderRefMap& map, const std::vector<OrderRecord>& orders) {
+    for (const auto& order : orders) {
+        // 外部单不属于本系统发出的委托: 不建映射 (见头文件注释).
+        if (order.is_external != 0) {
+            continue;
+        }
+        const std::string order_ref(order.order_ref);
+        const std::string order_sys_id(order.external_order_id);
+
+        // CTP 重放旧委托时按 OrderRef 查回原 order_id (不 generate 新号);
+        // OrderSysID 反向映射同样恢复, 供外部单识别与撤单定位使用.
+        if (!order_ref.empty()) {
+            map.insert_by_order_ref(order_ref, order.base.order_id);
+        }
+        if (!order_sys_id.empty()) {
+            map.insert_by_sys_id(order_sys_id, order.base.order_id);
+        }
+        if (order.base.strategy_id[0] != '\0') {
+            // 重放回报的 strategy_id 回填依赖它; 不重建会让重启后的回报丢掉策略归因.
+            map.insert_strategy(order.base.order_id, order.base.strategy_id);
+        }
+
+        // 撤单定位上下文: 方式 A 需要的 OrderSysID + ExchangeID 从当日委托行恢复;
+        // front_id / session_id 留 0 (会话级字段不持久化, 撤单优先走方式 A).
+        CancelContext ctx{};
+        ctx.order_ref = order_ref;
+        ctx.order_sys_id = order_sys_id;
+        ctx.exchange_id = order.base.exchange_id;
+        ctx.instrument_id = order.base.instrument_id;
+        map.insert_cancel_context(order.base.order_id, ctx);
+    }
+}
+
 void AccountSeqAllocator::set_db_provider(std::function<SQLite::Database*()> provider) {
     db_provider_ = std::move(provider);
 }

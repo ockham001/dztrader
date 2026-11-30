@@ -210,7 +210,8 @@ foreach(testfile ${TD_CTP_TESTS})
     # add_custom_command 会排在 gtest_discover_tests 之后，等于没修。
     set(_ctp_test_extra_args "")
     if((testname STREQUAL "td_position_lifecycle_test" OR
-        testname STREQUAL "td_place_order_validation_test") AND WIN32)
+        testname STREQUAL "td_place_order_validation_test" OR
+        testname STREQUAL "td_cancel_order_test") AND WIN32)
         set(_ctp_test_extra_args
             POST_BUILD_COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CTP_TD_DLL}" "${DZ_TESTS_DIR}"
             POST_BUILD_COMMENT "Copying CTP TD DLL next to ${testname}.exe")
@@ -281,8 +282,10 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_report_filter.cpp)
     endif()
     # td_day_load_test 需要 td_day_load.cpp + dztdstore (schema migration, 独立只读连接)
+    # + td_account_session_pure.cpp (#553: seed_order_ref_map 重建 OrderRefMap/CancelContext)
     if(testname STREQUAL "td_day_load_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_day_load.cpp)
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_day_load.cpp
+            td/td_account_session_pure.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
     # td_login_finalize_test 需要 td_login_finalize.cpp (登录收尾状态机纯逻辑, 无 CTP 依赖)
@@ -300,17 +303,21 @@ foreach(testfile ${TD_CTP_TESTS})
     # + td_report_filter.cpp + td_day_load.cpp (进程内组装: PersistWriter 真线程 + ReportFilter
     # + TdIngestGate) + 链 dztdstore
     # TdIngestGate 由 dztrading 库提供（SDK 与 dzweb 共用的纯逻辑组件）。
+    # td_account_session_pure.cpp: td_day_load.cpp 的 seed_order_ref_map (#553) 调 OrderRefMap.
     if(testname STREQUAL "td_data_sync_integration_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_persist_writer.cpp td/td_persist_rows.cpp td/td_report_filter.cpp
-            td/td_day_load.cpp)
+            td/td_day_load.cpp td/td_account_session_pure.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dztrading)
     endif()
     # td_position_lifecycle_test 需要**真实的 AccountSession**：持仓快照生命周期的决策点
     # 在 on_rsp_qry_investor_position → apply_position_query 里，只链 Writer 的目标测不到。
     # 不连柜台（不调 open()），只喂查询响应分支；登录链本身由 td_login_finalize_test 覆盖。
+    # td_cancel_order_test 同理：撤单请求构造与登录日装载重建的判据都在 AccountSession 内
+    # （#553），钩子捕获真正构造出的请求。
     if(testname STREQUAL "td_position_lifecycle_test" OR
-       testname STREQUAL "td_place_order_validation_test")
+       testname STREQUAL "td_place_order_validation_test" OR
+       testname STREQUAL "td_cancel_order_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
             td/td_ctp_mapping.cpp td/td_risk_gate.cpp td/td_offset_converter.cpp

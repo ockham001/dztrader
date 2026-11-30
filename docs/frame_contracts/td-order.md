@@ -36,6 +36,32 @@ struct 引用（不抄写字段表，字段定义见 `libs/core/include/dztrader
 3. `account_id` 不在本进程配置 → 忽略（DEBUG），不报错、不回报
 4. 账户无运行中 session → 拒绝（WARN）
 
+## 撤单定位语义与必填字段义务（发送侧：td 网关 → 柜台）
+
+`DZ_FRAME_TD_ORDER_CANCEL_REQ` 只携带 `account_id` + `order_id`；网关必须把它翻译成 CTP 撤单请求
+（`CThostFtdcInputOrderActionField` → `ReqOrderAction`），而定位一笔委托有**两种互斥方式**
+（CTP 原文「必填*1 / 必填*2」）：
+
+| 方式 | 定位字段 | 语义 |
+|---|---|---|
+| **A（优先）** | `OrderSysID` + `ExchangeID` | 与会话无关：td 重连、td 进程重启后**仍然有效** |
+| **B（兜底）** | `FrontID` + `SessionID` + `OrderRef` | **会话级**字段（重连后由柜台重新分配）；只在「本会话刚提交、柜台回报未到」时用——此刻还没有 `OrderSysID` |
+
+- **选择规则**：方式 A 可用（`OrderSysID` 与 `ExchangeID` 都有）即走 A；A 不可用才退方式 B；
+  两者都不可用 → 网关**本地失败**：不发柜台请求、记 ERROR（含各定位字段现场），**不产生
+  `ORDER_REPORT`**，也不进消息中心（消息中心只承接柜台侧拒绝，见《帧契约：通知 UI》）。
+- **按回报原样拷贝**：`OrderSysID` / `OrderRef` 必须与柜台回报的字符串**逐字节一致**（含前导空格），
+  不可增减、不可重新格式化；否则柜台定位不到该笔委托。
+- **必填字段义务**（两条定位方式共同的「公共必填」）：`BrokerID` / `InvestorID` / `UserID` /
+  `InstrumentID` / `ExchangeID` / `ActionFlag`（撤单只支持删除）/ `OrderActionRef`（会话内递增）。
+  其中 `InvestorID` 与 `UserID` 同取账户 ID（ADR 0056）；缺任一字段柜台必拒，因此网关在发送前
+  本地校验，缺字段按「无可用定位」处置（本地失败，不发半填请求）。
+- **定位信息来源**（实现注记，不是契约字段）：下单成功时登记 `OrderRef` + 本会话
+  `FrontID`/`SessionID` + `ExchangeID`/`InstrumentID`；柜台回报到达后按回报覆盖并补上
+  `OrderSysID`；td 进程重启后由**登录日装载**从当日委托行重建（`order_ref` / `order_sys_id`
+  已在 `orders.ext` 持久化，见《帧契约：TD 数据同步》§3）。因此重启前的挂单仍可撤。
+- **撤单结果**不产生独立确认帧：由既有 `ORDER_REPORT`（状态转 `CANCELLED`）体现，见下一节。
+
 ## 时序与触发
 
 - **响应**：无同步响应帧。下单/撤单结果由 `DZ_FRAME_ORDER_REPORT`（含 `REJECTED` 状态）异步推送，该帧契约见《帧契约：TD 数据同步》。`ORDER_REPORT`/`TRADE_REPORT` 的 `strategy_id` 由 td 网关按下单 `DzOrderReq.strategy_id` 回填（td 侧 OrderRefMap 按 `DzOrderId` 关联）。
