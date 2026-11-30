@@ -16,7 +16,8 @@
  *
  * 字段按接口类型选择（契约 rest §4 前端义务）：本期只有 `ctp`，`ext` 字段集由
  * {@link CTP_FIELD_KEYS} 单一登记；未来新增接口类型时在这里按 interfaceType 分派，
- * 通用层字段（account_id/enabled/risk_control_enabled/currency_id）不动。
+ * 通用层字段（account_id/enabled/risk_control_enabled）不动。账户币种不在这里——
+ * 平台不持有账户币种（ADR 0065），表单也没有该字段。
  *
  * 组件只负责**收集与校验**，不发起请求、不碰 store：提交由父组件（交易接口卡片）调 store（单一写入点）。
  */
@@ -33,7 +34,6 @@ export interface TdAccountFormValue {
   gateway: string
   enabled: boolean
   risk_control_enabled: boolean
-  currency_id: string
   /** CTP ext（契约 td-config §2.3）；CTP 的 UserID/InvestorID 都取 account_id，无独立字段（ADR 0056） */
   broker_id: string
   /** 空串 = 不修改（编辑）/ 未填（添加）；永远不会是 `****`（那表示保留旧值） */
@@ -65,9 +65,7 @@ const emit = defineEmits<{
 
 const fieldId = useFieldId()
 
-/** 空白表单（添加态的初值：默认启用、无前置）。
- *  `currency_id` 不在表单暴露：币种应由账户/柜台回报决定（见模板注释），协议字段暂按契约
- *  默认 CNY 提交，等「柜台回报推导币种」落地后改由网关填充。 */
+/** 空白表单（添加态的初值：默认启用、无前置）。 */
 function emptyForm(gateway: string): TdAccountFormValue {
   return {
     account_id: '',
@@ -75,7 +73,6 @@ function emptyForm(gateway: string): TdAccountFormValue {
     gateway,
     enabled: true,
     risk_control_enabled: false,
-    currency_id: 'CNY',
     broker_id: '',
     password: '',
     product_info: '',
@@ -106,7 +103,6 @@ function formFromRow(row: TdAccountRow): TdAccountFormValue {
     account_name: props.editingAccountName ?? '',
     enabled: config?.enabled ?? row.enabled,
     risk_control_enabled: config?.risk_control_enabled ?? row.riskControlEnabled,
-    currency_id: config?.currency_id ?? row.currencyId,
     broker_id: ext?.broker_id ?? '',
     password: '',
     product_info: ext?.product_info ?? '',
@@ -320,9 +316,8 @@ const hasFrontendWarning = computed(() => isCtp.value && activeFrontendCount.val
         </label>
       </div>
 
-      <!-- 账户币种：不做用户配置。币种应由账户/柜台给出（CTP 资金账户查询回报自带
-           CurrencyID），平台侧人工填写没有消费者且会引入错配；协议字段 currency_id
-           暂保留（契约 td-config §2.2 通用层，默认 CNY），推导落地前由网关按 CNY 处理。 -->
+      <!-- 账户币种：不在表单、也不在协议里。平台不持有账户币种（ADR 0065），
+           资金回报的 CurrencyID 当前未映射（币种=未知）；没有任何消费者，因此不展示、不提交。 -->
 
       <!-- ===== CTP ext（interface_type = ctp，契约 td-config §2.3） ===== -->
       <template v-if="isCtp">

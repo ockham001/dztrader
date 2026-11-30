@@ -998,7 +998,7 @@ describe('useTdAccountsStore · 会话控制（ADR 0051 / 契约 td-connection�
 
     store.applyTdConfig('dztd_ctp', configPayload([
       {
-        account_id: 'account_001', enabled: true, risk_control_enabled: false, currency_id: 'CNY',
+        account_id: 'account_001', enabled: true, risk_control_enabled: false,
         ext: { broker_id: '9999', password: '****' },
       },
     ]))

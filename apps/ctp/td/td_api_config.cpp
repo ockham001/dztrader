@@ -39,8 +39,6 @@ const char* config_op_label(TdConfigOp op) {
             return "启用或禁用账户";
         case TdConfigOp::SetAccountRiskControl:
             return "修改账户风控开关";
-        case TdConfigOp::SetAccountCurrency:
-            return "修改账户币种";
     }
     return "交易配置变更";
 }

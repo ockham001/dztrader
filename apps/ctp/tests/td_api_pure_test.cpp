@@ -40,7 +40,6 @@ TEST(ApplyConfigOpTest, AddAccount) {
                                                  {"account_name", "主账户"},
                                                  {"enabled", true},
                                                  {"risk_control_enabled", false},
-                                                 {"currency_id", "CNY"},
                                                  {"ext",
                                                   {{"broker_id", "9999"},
                                                    {"password", "123456"},
@@ -54,7 +53,6 @@ TEST(ApplyConfigOpTest, AddAccount) {
     EXPECT_EQ(cfg.accounts[0].ext.password, "123456");
     EXPECT_EQ(cfg.accounts[0].ext.auth_code, "auth");
     EXPECT_EQ(cfg.accounts[0].ext.app_id, "app");
-    EXPECT_EQ(cfg.accounts[0].currency_id, "CNY");
 }
 
 /// account_name 是选填通用层字段（契约 td-config §2.2）：AddAccount 缺失时存空串。
@@ -66,14 +64,28 @@ TEST(ApplyConfigOpTest, AddAccountWithoutNameStoresEmpty) {
     EXPECT_TRUE(cfg.accounts[0].account_name.empty());
 }
 
+/// 旧请求里残留的 `currency_id` 按《帧契约：通用规则》§8 忽略，不影响其余字段
+/// （ADR 0065：该键已从 AddAccount/UpdateAccount 的 params 删除，无需迁移）。
+TEST(ApplyConfigOpTest, AddAccountIgnoresLegacyCurrencyId) {
+    TdConfig cfg;
+    auto req = make_req(TdConfigOp::AddAccount, {{"account_id", "a1"},
+                                                 {"enabled", false},
+                                                 {"currency_id", "USD"},
+                                                 {"ext", {{"broker_id", "9999"}}}});
+    EXPECT_NO_THROW(apply_config_op(cfg, req));
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_EQ(cfg.accounts[0].account_id, "a1");
+    EXPECT_FALSE(cfg.accounts[0].enabled);  // 其余通用层字段照常生效
+    EXPECT_EQ(cfg.accounts[0].ext.broker_id, "9999");
+}
+
 TEST(ApplyConfigOpTest, AddAccountWithMissingFields) {
     TdConfig cfg;
     auto req = make_req(TdConfigOp::AddAccount, nlohmann::json::object());
     apply_config_op(cfg, req);
     ASSERT_EQ(cfg.accounts.size(), 1u);
     EXPECT_TRUE(cfg.accounts[0].account_id.empty());
-    // 通用层默认值按契约 td-config §2.2：currency_id 默认 CNY、enabled 默认 true
-    EXPECT_EQ(cfg.accounts[0].currency_id, "CNY");
+    // 通用层默认值按契约 td-config §2.2：enabled 默认 true
     EXPECT_TRUE(cfg.accounts[0].enabled);
 }
 
@@ -215,7 +227,6 @@ TEST(ApplyConfigOpTest, UpdateAccountUpdatesExtAndCommonFields) {
     acct.ext.auth_code = "old_auth";
     acct.ext.app_id = "old_app";
     acct.ext.flow_dir = "old_flow";
-    acct.currency_id = "CNY";
     acct.enabled = true;
     acct.risk_control_enabled = false;
     BrokerFrontend old_fe;
@@ -231,7 +242,6 @@ TEST(ApplyConfigOpTest, UpdateAccountUpdatesExtAndCommonFields) {
                                                     {"account_name", "新名字"},
                                                     {"enabled", false},
                                                     {"risk_control_enabled", true},
-                                                    {"currency_id", "USD"},
                                                     {"ext",
                                                      {{"broker_id", "new_broker"},
                                                       {"product_info", "new_product"},
@@ -251,7 +261,6 @@ TEST(ApplyConfigOpTest, UpdateAccountUpdatesExtAndCommonFields) {
     EXPECT_EQ(cfg.accounts[0].ext.flow_dir, "new_flow");
     EXPECT_FALSE(cfg.accounts[0].enabled);
     EXPECT_TRUE(cfg.accounts[0].risk_control_enabled);
-    EXPECT_EQ(cfg.accounts[0].currency_id, "USD");
     // frontends 提供时整体替换 (旧条目被丢弃)
     ASSERT_EQ(cfg.accounts[0].ext.frontends.size(), 1u);
     EXPECT_EQ(cfg.accounts[0].ext.frontends[0].address, "new_addr");
@@ -267,7 +276,6 @@ TEST(ApplyConfigOpTest, UpdateAccountOmittedFieldsPreserved) {
     acct.ext.auth_code = "auth";
     acct.ext.app_id = "app";
     acct.ext.flow_dir = "flow";
-    acct.currency_id = "USD";
     acct.enabled = false;
     acct.risk_control_enabled = true;
     BrokerFrontend fe;
@@ -289,11 +297,22 @@ TEST(ApplyConfigOpTest, UpdateAccountOmittedFieldsPreserved) {
     EXPECT_EQ(cfg.accounts[0].ext.auth_code, "auth");
     EXPECT_EQ(cfg.accounts[0].ext.app_id, "app");
     EXPECT_EQ(cfg.accounts[0].ext.flow_dir, "flow");
-    EXPECT_EQ(cfg.accounts[0].currency_id, "USD");
     EXPECT_FALSE(cfg.accounts[0].enabled);
     EXPECT_TRUE(cfg.accounts[0].risk_control_enabled);
     ASSERT_EQ(cfg.accounts[0].ext.frontends.size(), 1u);
     EXPECT_EQ(cfg.accounts[0].ext.frontends[0].address, "addr1");
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountIgnoresLegacyCurrencyId) {
+    // 旧请求里的 currency_id 按总则 §8 忽略；其余字段级的 merge 语义不受影响（ADR 0065）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1", "broker1", "pass1"));
+    auto req =
+        make_req(TdConfigOp::UpdateAccount,
+                 {{"account_id", "a1"}, {"risk_control_enabled", true}, {"currency_id", "USD"}});
+    EXPECT_NO_THROW(apply_config_op(cfg, req));
+    EXPECT_TRUE(cfg.accounts[0].risk_control_enabled);
+    EXPECT_EQ(cfg.accounts[0].ext.broker_id, "broker1");  // 未触及的字段保留
 }
 
 TEST(ApplyConfigOpTest, UpdateAccountEmptyParamsIsNoOp) {
@@ -361,15 +380,6 @@ TEST(ApplyConfigOpTest, SetAccountRiskControl) {
     EXPECT_TRUE(cfg.accounts[0].risk_control_enabled);
 }
 
-TEST(ApplyConfigOpTest, SetAccountCurrency) {
-    TdConfig cfg;
-    cfg.accounts.push_back(make_account("a1"));
-    auto req =
-        make_req(TdConfigOp::SetAccountCurrency, {{"account_id", "a1"}, {"currency_id", "USD"}});
-    apply_config_op(cfg, req);
-    EXPECT_EQ(cfg.accounts[0].currency_id, "USD");
-}
-
 TEST(ApplyConfigOpTest, SetAccountEnabledUnknownIdLeavesAllAccountsUnchanged) {
     // 目标不存在时静默 no-op: 不得误改首个/任一账户
     TdConfig cfg;
@@ -395,20 +405,9 @@ TEST(ApplyConfigOpTest, SetAccountRiskControlUnknownIdLeavesAllAccountsUnchanged
     EXPECT_FALSE(cfg.accounts[1].risk_control_enabled);
 }
 
-TEST(ApplyConfigOpTest, SetAccountCurrencyUnknownIdLeavesAllAccountsUnchanged) {
-    TdConfig cfg;
-    cfg.accounts.push_back(make_account("a1"));
-    cfg.accounts.push_back(make_account("a2"));
-    auto req = make_req(TdConfigOp::SetAccountCurrency,
-                        {{"account_id", "missing"}, {"currency_id", "USD"}});
-    EXPECT_NO_THROW(apply_config_op(cfg, req));
-    EXPECT_EQ(cfg.accounts.size(), 2u);
-    EXPECT_EQ(cfg.accounts[0].currency_id, "CNY");
-    EXPECT_EQ(cfg.accounts[1].currency_id, "CNY");
-}
-
 // 契约 auto-login 迁移完成: AddSchedule/RemoveSchedule/SetAutoLogin op 已移除,
 // 排程单一真相源为 SET/RTN_AUTO_LOGIN 帧 (见 td_api_scheduled.cpp / auto_login_config_)
+// ADR 0065: SetAccountCurrency op 已删除——账户币种不属平台配置，无该 op 可测。
 
 // 契约 td-config §2.1：进程级柜台特有配置改用 SetExt（旧 SetLockMode 已删除，不留双实现）
 TEST(ApplyConfigOpTest, SetExtLockMode) {
@@ -559,7 +558,6 @@ TEST(RequiresIdleTest, OtherOpsDoNotRequireIdle) {
     EXPECT_FALSE(requires_idle(TdConfigOp::SetQryIntervals, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountEnabled, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountRiskControl, nlohmann::json::object()));
-    EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountCurrency, nlohmann::json::object()));
 }
 
 }  // namespace

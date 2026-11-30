@@ -488,7 +488,9 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
     r.product_class = product_class_from_ctp(f.ProductClass);
     r.product_code = f.ProductID;
     r.settle_cycle = -1;  // CTP 衍生品语义
-    r.currency = "CNY";
+    // 空 = 未知（契约 instrument §4：CTP 恒为空）。不写 "CNY"：CTP 的 InstrumentField 没有
+    // 币种字段，写死常量等于平台替柜台猜（ADR 0065）。
+    r.currency = "";
     r.volume_multiple = static_cast<double>(f.VolumeMultiple);
     r.volume_step = 1.0;
     r.price_tick = f.PriceTick;

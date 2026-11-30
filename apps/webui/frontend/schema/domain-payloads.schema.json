@@ -847,7 +847,6 @@
         "account_name": { "type": "string", "description": "展示名，选填；留空 = 显示时回落 account_id（不做写入时规范化，ADR 0056）。纯展示字段，不参与路由、不进交易库" },
         "enabled": { "type": "boolean", "description": "是否启用，默认 true；禁用后连接请求被拒" },
         "risk_control_enabled": { "type": "boolean", "description": "账户级风控开关，默认 false" },
-        "currency_id": { "type": "string", "description": "账户币种，默认 CNY" },
         "ext": { "$ref": "#/$defs/TdCtpAccountExt", "description": "该接口类型的连接参数（本期只有 ctp；未知字段忽略，契约 td-config §8）" }
       }
     },

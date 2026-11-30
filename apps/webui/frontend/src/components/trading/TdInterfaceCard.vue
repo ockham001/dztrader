@@ -161,7 +161,6 @@ async function submitForm(value: TdAccountFormValue): Promise<void> {
         account_name: value.account_name,
         enabled: value.enabled,
         risk_control_enabled: value.risk_control_enabled,
-        currency_id: value.currency_id,
         ext: {
           broker_id: value.broker_id,
           password: value.password,
@@ -245,8 +244,7 @@ function buildUpdatePatch(value: TdAccountFormValue, row: TdAccountRow): TdUpdat
     account_name: value.account_name,
     enabled: value.enabled,
     risk_control_enabled: value.risk_control_enabled,
-    // currency_id 不下发：缺失=保留旧值（契约 td-config §2.1）。币种不做人工配置，
-    // 后续由柜台回报推导（#446）；避免注册表骨架行编辑时把非 CNY 账户静默重置为 CNY。
+    // 币种不在 patch 里：平台不持有账户币种（ADR 0065），协议已无该字段。
   }
   // 只有连接参数真的变化才带 ext：纯改名/改启用的 patch 因此不触发网关的 Idle 状态保护
   if (Object.keys(extPatch).length > 0) patch.ext = extPatch

@@ -826,8 +826,6 @@ export interface TdAccountConfig {
     enabled?: boolean
     /** 账户级风控开关，默认 false */
     risk_control_enabled?: boolean
-    /** 账户币种，默认 CNY */
-    currency_id?: string
     /** 该接口类型的连接参数（本期只有 ctp；未知字段忽略，契约 td-config §8） */
     ext?: TdCtpAccountExt
 }
