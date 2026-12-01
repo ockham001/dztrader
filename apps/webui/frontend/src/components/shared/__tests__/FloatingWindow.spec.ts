@@ -190,6 +190,50 @@ describe('FloatingWindow 非模态语义（#552 AC：无遮罩 / 不锁滚动 / 
     elsewhere.remove()
   })
 
+  it('曾进入浮窗、但关闭前焦点已移出 → 不把焦点抢回进入前的元素', async () => {
+    // 这条才咬得住 `focusIsInside` 守卫：`focusBeforeEntry` 此时**非 null**（用户确实进过浮窗），
+    // 若去掉「焦点仍在浮窗内」这个前置判断，焦点会被无条件抢回 trigger。
+    // 上一条用例在该场景下 focusBeforeEntry 为 null，删掉守卫也照样绿（审查实测）。
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    trigger.focus()
+
+    wrapper = mountWindow()
+    await nextTick()
+
+    // 用户进入浮窗 → 又用别的途径把焦点移到外部另一个控件
+    document.querySelector<HTMLElement>('[data-test="floating-window-close"]')!.focus()
+    await nextTick()
+    const elsewhere = document.createElement('input')
+    document.body.appendChild(elsewhere)
+    elsewhere.focus()
+
+    await wrapper.setProps({ open: false })
+    await nextTick()
+
+    // 焦点必须留在用户当前所在的 elsewhere，不能被「归还」逻辑抢回 trigger
+    expect(document.activeElement).toBe(elsewhere)
+    trigger.remove()
+    elsewhere.remove()
+  })
+
+  it('进入前的元素已从 DOM 移除 → 关闭时不抛异常、也不指回脱离文档的元素', async () => {
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    trigger.focus()
+
+    wrapper = mountWindow()
+    await nextTick()
+    document.querySelector<HTMLElement>('[data-test="floating-window-close"]')!.focus()
+    await nextTick()
+
+    trigger.remove() // 触发元素被销毁（如它所在的页面区被换掉）
+    await wrapper.setProps({ open: false })
+    await nextTick()
+
+    expect(document.activeElement).not.toBe(trigger)
+  })
+
   it('打开时 body 上的滚动锁计数不受影响（不与 useScrollLock 交互）', async () => {
     wrapper = mountWindow(false)
     const before = document.body.style.overflow
@@ -369,12 +413,35 @@ describe('FloatingWindow 拖动（#552 AC：pointer capture，快速拖动不丢
 })
 
 describe('FloatingWindow 键盘可达（#552：键盘用户不被只能鼠标拖动的窗口困住）', () => {
-  it('把手上方向键微调位置', async () => {
+  it('拖动把手真实可聚焦（裸 div 不可聚焦 → 方向键在浏览器里收不到）', async () => {
+    wrapper = mountWindow()
+    await nextTick()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    // tabindex 不是可选的修饰：没有它 keydown 只能从内部按钮冒泡上来，
+    // 「按方向键移动浮窗」对纯键盘用户不可达（审查实测删掉该绑定全绿 = 无守点）。
+    expect(handle.getAttribute('tabindex')).toBe('0')
+    handle.focus()
+    expect(document.activeElement).toBe(handle)
+  })
+
+  it('底部面板形态下把手不可聚焦（不可自由拖动时不该进 Tab 序列）', async () => {
+    setViewport(600)
+    wrapper = mountWindow()
+    await nextTick()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    expect(handle.hasAttribute('tabindex')).toBe(false)
+    handle.focus()
+    expect(document.activeElement).not.toBe(handle)
+  })
+
+  it('把手上方向键微调位置（焦点在把手上）', async () => {
     wrapper = mountWindow()
     await nextTick()
     const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
     const beforeLeft = parseFloat(pane(wrapper).style.left || '0')
 
+    // 先真的聚焦，再派发——模拟键盘用户的真实路径
+    handle.focus()
     handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
     await nextTick()
 

@@ -113,8 +113,13 @@ watch([viewport, form], () => {
 })
 
 // ---- 关闭顺序登记：让 Esc 只关最上层（模态与浮窗共用一条栈）----
+//
+// 同一条 watch 兼任**焦点归还**：焦点归还必须在 `open` 真的变 false 时做，而不是只在
+// `requestClose()` 里做——父组件也可以直接关闭（宿主收到 `update:open`、或侧栏再点一次入口
+// 走 `toggle()`），那条路径不经过 `requestClose()`，只挂在那里会让焦点照样掉到 body
+// （审查实测）。这里统一成一个关闭入口。
 let overlayHandle: OverlayHandle | null = null
-watch(() => props.open, (isOpen) => {
+watch(() => props.open, (isOpen, wasOpen) => {
   if (isOpen) {
     overlayHandle?.unregister()
     overlayHandle = registerOverlay()
@@ -122,6 +127,9 @@ watch(() => props.open, (isOpen) => {
   }
   overlayHandle?.unregister()
   overlayHandle = null
+  // 只在 true→false 的真实转换上归还焦点：immediate 首跑时 wasOpen 是 undefined，
+  // 若无条件调用，挂载即「关闭」的实例会去动一次焦点（打开时不抢焦点的定义就破了）。
+  if (wasOpen === true) restoreFocusOnClose()
 }, { immediate: true })
 
 // ---- Esc：只在本层是最上层时关闭自己 ----
@@ -192,7 +200,8 @@ function restoreFocusOnClose(): void {
 }
 
 function requestClose(): void {
-  restoreFocusOnClose()
+  // 焦点归还不在这里做：`open` 变 false 的 watch 是唯一关闭入口（父组件也可能直接关），
+  // 两处都做会在同一次关闭里跑两遍、且第一遍看到的是「浮窗还没卸载」的中间态。
   emit('update:open', false)
   emit('close')
 }

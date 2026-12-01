@@ -253,9 +253,6 @@ function openAbout(): void {
 
       <!-- 浮窗常驻入口（#552）：侧栏底部常驻，折叠成图标栏时由 layout.css 的
            .sidebar-collapsed 规则隐藏文字、只剩图标——`aria-label` 保证此时仍有可访问名
-           （折叠态下可见文字被 display:none 摘出无障碍树，没有它读屏只会念「按钮」）。 -->
-      <!-- 浮窗常驻入口（#552）：侧栏底部常驻，折叠成图标栏时由 layout.css 的
-           .sidebar-collapsed 规则隐藏文字、只剩图标——`aria-label` 保证此时仍有可访问名
            （折叠态下可见文字被 display:none 摘出无障碍树，没有它读屏只会念「按钮」）。
            不加 aria-expanded：它需要 aria-controls 指向受控元素才有意义，而浮窗 Teleport
            到 body 且只在一处挂载、并无稳定 id 可指向；开关状态已由 label 在
