@@ -14,6 +14,7 @@
 #include "td_session_guard.h"
 
 #include "td_account_registry.h"
+#include "td_write_endpoint_fixture.h"
 
 #include <drogon/HttpTypes.h>
 #include <dztrader/platform/process.h>
@@ -37,28 +38,14 @@ protected:
         process_mirror_ = std::make_shared<ProcessMirror>();
     }
 
-    /// 目标网关注册 + Running。
+    /// 目标网关注册 + Running（共享实现见 td_write_endpoint_fixture.h）。
     void prime_gateway(const std::string& gateway) {
-        nlohmann::json configs = nlohmann::json::object();
-        configs[gateway] = nlohmann::json{
-            {"args", nlohmann::json::array()},
-            {"env", nlohmann::json::object()},
-            {"restart",
-             nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
-        process_mirror_->update_process_configs(configs);
-        dztrader::platform::ProcessStatus status;
-        status.name = gateway;
-        status.state = dztrader::platform::ChildState::Running;
-        process_mirror_->update_status(gateway, status);
+        test::prime_td_gateway_running(*process_mirror_, gateway);
     }
 
     /// 账户写进注册表并标记「收到过配置帧」（= 注册表可用）。
     void seed_account(const std::string& gateway, const std::string& account_id) {
-        registry_->reconcile_gateway(gateway, {TdAccountRegistryEntry{.account_id = account_id,
-                                                                      .gateway = gateway,
-                                                                      .account_name = "",
-                                                                      .enabled = true}});
-        registry_->note_config_frame_received();
+        test::seed_td_registry_account(*registry_, gateway, account_id);
     }
 
     /// 全部通过的场景：网关 Running + 账户已登记 + 在线 + 写通道就绪。
@@ -123,16 +110,8 @@ TEST_F(TdAccountOnlineGuardTest, UnregisteredGatewayIsNotRunning) {
 // 网关已注册但镜像状态非 Running（Stopped）→ GatewayNotRunning
 TEST_F(TdAccountOnlineGuardTest, StoppedGatewayIsNotRunning) {
     seed_account("dztd_ctp", "acc_a");
-    nlohmann::json configs = nlohmann::json::object();
-    configs["dztd_ctp"] = nlohmann::json{
-        {"args", nlohmann::json::array()},
-        {"env", nlohmann::json::object()},
-        {"restart", nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
-    process_mirror_->update_process_configs(configs);
-    dztrader::platform::ProcessStatus status;
-    status.name = "dztd_ctp";
-    status.state = dztrader::platform::ChildState::Stopped;
-    process_mirror_->update_status("dztd_ctp", status);
+    // 已注册但镜像状态非 Running（共享构造见 td_write_endpoint_fixture.h）
+    test::prime_td_gateway_stopped(*process_mirror_, "dztd_ctp");
 
     EXPECT_EQ(evaluate_td_account_online_guard(registry_.get(), process_mirror_.get(), "acc_a",
                                                true, true),

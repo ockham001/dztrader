@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "controller_base.h"
 #include "repository.h"
@@ -18,6 +19,7 @@
 
 #include "process_mirror.h"
 #include "shm_writer.h"
+#include "td_session_guard.h"
 #include "td_trades_query.h"
 
 namespace dztrader::webui {
@@ -140,6 +142,15 @@ public:
                      std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
 private:
+    /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。
+    /// **唯一实现**：资金刷新（§2.9.11）与手工下单（§2.9.12）共用，两处各写一份会让
+    /// 日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。
+    /// @param action 日志 prose 前缀（如 `td place order rejected`），保持各端点可辨识
+    /// @param account_id 日志上下文
+    /// @return nullptr = 守卫通过（无可回应）
+    static drogon::HttpResponsePtr account_online_guard_error_response(
+        TdAccountOnlineGuard guard, std::string_view action, const std::string& account_id);
+
     /// 账户注册表账户集合（契约 rest §2.9.1 第三源）；未装配 = 空集合（两源兜底）。
     [[nodiscard]] std::vector<std::string> registry_accounts() const {
         return registry_ ? registry_->account_ids() : std::vector<std::string>{};

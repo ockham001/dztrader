@@ -1,10 +1,7 @@
 #include "td_data_controller.h"
 
 #include <algorithm>
-#include <array>
-#include <charconv>
 #include <cmath>
-#include <cstdint>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -147,6 +144,24 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
 
 }  // namespace
 
+drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,
+                                                                    std::string_view action,
+                                                                    const std::string& account_id) {
+    const auto err = td_account_online_guard_error(guard);
+    if (!err.has_value()) {
+        return nullptr;
+    }
+    // 写通道不可用是基础设施故障（ERROR），其余是客户端可修正的预检拒绝（WARN）。
+    if (guard == TdAccountOnlineGuard::ChannelUnavailable) {
+        SPDLOG_ERROR("{}: shm writer not available | account={}", action, account_id);
+    } else {
+        SPDLOG_WARN("{} | account={} reason=\"{}\"", action, account_id, err->error);
+    }
+    return err->code.empty()
+               ? error_response(err->status, std::string(err->error))
+               : error_with_code(err->status, std::string(err->error), std::string(err->code));
+}
+
 void TdCtrl::get_orders(const drogon::HttpRequestPtr& req,
                         std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
@@ -282,23 +297,15 @@ void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
     }
     const auto online = domain_->online_accounts();
     const bool account_online = std::find(online.begin(), online.end(), account_id) != online.end();
-    // 预检唯一实现见 td_session_guard.h（注册表 → 网关 → 在线 → 写通道），错误映射同样
-    // 只有一份（td_account_online_guard_error），与手工下单端点共用。
+    // 预检唯一实现见 td_session_guard.h（注册表 → 网关 → 在线 → 写通道），错误回应同样
+    // 只有一份（account_online_guard_error_response），与手工下单端点共用。
     const auto guard = evaluate_td_account_online_guard(
         registry_.get(), process_mirror_.get(), account_id, account_online,
         shm_writer_ != nullptr && shm_writer_->is_ready());
-    if (const auto err = td_account_online_guard_error(guard); err.has_value()) {
-        if (guard == TdAccountOnlineGuard::ChannelUnavailable) {
-            SPDLOG_ERROR(
-                "td refresh trading account rejected: shm writer not available | account={}",
-                account_id);
-        } else {
-            SPDLOG_WARN("td refresh trading account rejected | account={} reason=\"{}\"",
-                        account_id, err->error);
-        }
-        callback(err->code.empty() ? error_response(err->status, std::string(err->error))
-                                   : error_with_code(err->status, std::string(err->error),
-                                                     std::string(err->code)));
+    if (auto err = account_online_guard_error_response(guard, "td refresh trading account rejected",
+                                                       account_id);
+        err != nullptr) {
+        callback(err);
         return;
     }
     if (!shm_writer_->write_td_refresh_req(account_id, /*request_id=*/0)) {
@@ -349,17 +356,10 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     const auto guard = evaluate_td_account_online_guard(
         registry_.get(), process_mirror_.get(), input->account_id, account_online,
         shm_writer_ != nullptr && shm_writer_->is_ready());
-    if (const auto err = td_account_online_guard_error(guard); err.has_value()) {
-        if (guard == TdAccountOnlineGuard::ChannelUnavailable) {
-            SPDLOG_ERROR("td place order rejected: shm writer not available | account={}",
-                         input->account_id);
-        } else {
-            SPDLOG_WARN("td place order rejected | account={} reason=\"{}\"", input->account_id,
-                        err->error);
-        }
-        callback(err->code.empty() ? error_response(err->status, std::string(err->error))
-                                   : error_with_code(err->status, std::string(err->error),
-                                                     std::string(err->code)));
+    if (auto err = account_online_guard_error_response(guard, "td place order rejected",
+                                                       input->account_id);
+        err != nullptr) {
+        callback(err);
         return;
     }
     // 预检 4：委托编号。跨进程共享计数器（master 按交易库 MAX(order_id)+1 播种）。

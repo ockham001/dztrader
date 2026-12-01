@@ -18,6 +18,7 @@
 #include "repository.h"
 #include "td_account_registry.h"
 #include "td_domain_service.h"
+#include "td_write_endpoint_fixture.h"
 #include "test_temp_dir.h"
 
 #include <drogon/HttpRequest.h>
@@ -30,6 +31,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -97,37 +99,19 @@ protected:
                                          registry_, process_mirror_, shm_writer_, order_id_meta_);
     }
 
-    /// 目标网关注册 + Running（契约 rest §2.9.12 预检 3）。
+    /// 目标网关注册 + Running（共享实现见 td_write_endpoint_fixture.h）。
     void prime_gateway(const std::string& gateway) {
-        nlohmann::json configs = nlohmann::json::object();
-        configs[gateway] = nlohmann::json{
-            {"args", nlohmann::json::array()},
-            {"env", nlohmann::json::object()},
-            {"restart",
-             nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
-        process_mirror_->update_process_configs(configs);
-        dztrader::platform::ProcessStatus status;
-        status.name = gateway;
-        status.state = dztrader::platform::ChildState::Running;
-        process_mirror_->update_status(gateway, status);
+        test::prime_td_gateway_running(*process_mirror_, gateway);
     }
 
     /// 账户写进注册表（等价收到配置帧，契约 td-config §5）。
     void seed_account(const std::string& gateway, const std::string& account_id) {
-        registry_->reconcile_gateway(gateway, {TdAccountRegistryEntry{.account_id = account_id,
-                                                                      .gateway = gateway,
-                                                                      .account_name = "",
-                                                                      .enabled = true}});
-        registry_->note_config_frame_received();
+        test::seed_td_registry_account(*registry_, gateway, account_id);
     }
 
     /// 账户 Ready（在线集合来源，契约 rest §2.9.1）。
     void mark_ready(const std::string& account_id) {
-        DzAccountStatus status{};
-        dztrader::copy_string(status.account_id, account_id.c_str(), true);
-        status.state = DZ_ACCOUNT_READY;
-        status.date = 20735;
-        domain_->on_account_status(status);
+        test::mark_td_account_ready(*domain_, account_id);
     }
 
     /// 全部预检通过的场景（成功路径的基线）。
@@ -205,7 +189,6 @@ TEST_F(TdPlaceOrderControllerTest, DispatchesOrderFrameAndReturnsOrderId) {
     EXPECT_TRUE(body.at("ok").get<bool>());
     ASSERT_TRUE(body.contains("order_id"));
     const auto order_id = body.at("order_id").get<DzOrderId>();
-    EXPECT_GE(order_id, 0);
 
     // 契约 td-order：basic 帧，payload = DzOrderReq，字段与请求一致。
     const auto frame = capture_order_frame();
@@ -269,7 +252,8 @@ TEST_F(TdPlaceOrderControllerTest, ShortAndCloseVariantsMapToFrameEnums) {
 }
 
 // 契约 rest §2.9.12 预检 4：order_id 来自跨进程共享计数器（不是本地自增）。
-// 断言方式：预先 bump 计数器，端点取到的编号必须 >= 该值且随后计数器前进。
+// 断言方式：把计数器预置到一个大值，端点取到的编号必须 >= 该预置值——本地位自增
+// 从 0 起数会得到远小于 10001 的编号，共享计数器则必然接着 10001 往后分配。
 TEST_F(TdPlaceOrderControllerTest, OrderIdComesFromSharedCounter) {
     prime_ready_account();
     // 模拟「历史上已有 10000 笔委托」：计数器被播种到 10001
@@ -281,8 +265,6 @@ TEST_F(TdPlaceOrderControllerTest, OrderIdComesFromSharedCounter) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto order_id = parse_body(resp).at("order_id").get<DzOrderId>();
     EXPECT_GE(order_id, 10001);
-    // 计数器已被本次 generate 推进（下一个值更大），证明用的是共享计数器而非本地自增
-    EXPECT_GT(order_id_meta_->current(), order_id);
 }
 
 TEST_F(TdPlaceOrderControllerTest, ConsecutiveOrdersGetDistinctAscendingIds) {

@@ -62,11 +62,11 @@ WebUI 存在的理由**不是**提供交易终端——**不做行情展示、�
 
 ## Capabilities and Constraints
 
-**已实现的关键能力**：多进程架构（一策略 / 一行情源 / 一交易接口各一进程）、共享内存帧通道、CTP 行情与交易接入、C 与 C++ 策略接口、WebUI（Vue 3 + dzweb 托管，REST / WS）、内部资源监控（dzsysmon）、JWT 会话与 admin/user 权限、日志查看与级别控制、交易数据（委托 / 成交 / 持仓 / 资金）直查。**WebUI 的交易面以查询为主**：运维类写操作已实现（账户配置 / 登录登出 / 资金刷新），外加**手工下单端点**（`POST /api/td/orders`，admin，仅后端；前端下单板与撤销入口尚未实现，见下条）。
+**已实现的关键能力**：多进程架构（一策略 / 一行情源 / 一交易接口各一进程）、共享内存帧通道、CTP 行情与交易接入、C 与 C++ 策略接口、WebUI（Vue 3 + dzweb 托管，REST / WS）、内部资源监控（dzsysmon）、JWT 会话与 admin/user 权限、日志查看与级别控制、交易数据（委托 / 成交 / 持仓 / 资金）直查。**WebUI 的交易面以查询为主**：运维类写操作已实现（账户配置 / 登录登出 / 资金刷新），外加**手工下单端点**（`POST /api/td/orders`，admin；仅后端，前端下单板与撤销入口尚未实现，见下条）。
 
 **规划中或未实现（设计不得假设其存在）**：
 
-- **运维态手工单**：产品边界已由 [ADR 0066](docs/adr/0066-webui-product-boundary-ops-manual-orders.md) 调整为「允许极少数运维态手工单」。后端报单链路已通（`POST /api/td/orders` 写 `TD_ORDER_REQ` 帧并发往柜台，委托回报进委托列表，`/manual` 落库），但**撤单端点与前端下单板 / 撤单入口尚未实现**——今天操作者在 UI 上仍无法下单或撤单，只能直接调用 REST 端点；在别的终端下的单仍落为外部单（`/external`）
+- **运维态手工单**：产品边界已由 [ADR 0066](docs/adr/0066-webui-product-boundary-ops-manual-orders.md) 调整为「允许极少数运维态手工单」。**后端报单链路已实现**（`POST /api/td/orders` 写 `TD_ORDER_REQ` 帧，经 td 网关发往柜台；委托回报进委托列表，`/manual` 落库），但**撤单端点与前端下单板 / 撤单入口尚未实现**——今天操作者在 UI 上仍无法下单或撤单，只能直接调用 REST 端点；在别的终端下的单仍落为外部单（`/external`）
 - Python 策略绑定（pybind11）
 - Qt 前端（WebUI 是当前唯一前端实现）
 - XTP 等 20+ 券商 API
