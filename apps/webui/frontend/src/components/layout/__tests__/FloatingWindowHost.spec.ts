@@ -202,6 +202,15 @@ describe('宿主装配下单板（#554：浮窗内容 = 下单板）', () => {
     }
   })
 
+  it('浮窗使用下单板的紧凑宽度（360px），不套用通用默认尺寸', async () => {
+    setRole('admin')
+    const sidebar = mountSidebar()
+    mountHost()
+    await openFromSidebar(sidebar)
+    const dialog = document.querySelector<HTMLElement>('[data-test="floating-window"]')
+    expect(dialog!.style.width).toBe('360px')
+  })
+
   it('双击持仓行的预填经模块状态交接给面板（方向/手数/开平已填、价格留空）', async () => {
     setRole('admin')
     mountHost()

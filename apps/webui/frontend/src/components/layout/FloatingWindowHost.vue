@@ -15,7 +15,7 @@
  * 那一个模块，宿主只负责把它渲染出来。
  *
  * 浮窗内部 `v-if="open"`：关闭时面板整体卸载，因此「关闭再打开」是一次新的会话（草稿重置、
- * 重新拉持仓截面），而「切换路由」不会卸载宿主，面板内容照常保留（#554 AC）。
+ * 重新拉一次合约/委托候选），而「切换路由」不会卸载宿主，面板内容照常保留（#554 AC）。
  */
 import FloatingWindow from '@/components/shared/FloatingWindow.vue'
 import OrderTicketPanel from '@/components/trading/OrderTicketPanel.vue'

@@ -26,10 +26,14 @@ import type { Size } from './floatingWindow'
 import { useFloatingWindow } from './useFloatingWindow'
 
 /**
- * 下单板的浮窗尺寸（#554 用户 8080 验收反馈「不要很大」）：内容只有 7 行字段 + 一行行情占位，
- * 通用默认尺寸（420×520）会留下大量空白。手机形态（底部面板）不使用该尺寸，由停靠态决定。
+ * 下单板的浮窗尺寸（#554 用户 8080 验收反馈「不要很大」）。
+ *
+ * `width` 是**实际生效**的宽度（`FloatingWindow` 桌面形态写进内联样式）：420 → 360 是紧凑度的
+ * 主要来源。`height` 只是**几何夹紧用的标称高度**（浮窗高度仍由内容决定，`FloatingWindow`
+ * 不写死 height）——所以这里取实测内容高度 490，而不是更小的数字：夹紧值小于实际高度会让
+ * 「窗口永远不离屏」在底边失效。手机形态（底部面板）不使用该尺寸，由停靠态决定。
  */
-export const ORDER_TICKET_WINDOW_SIZE: Size = { width: 360, height: 420 }
+export const ORDER_TICKET_WINDOW_SIZE: Size = { width: 360, height: 490 }
 
 /**
  * 预填草稿：非 null = 最近一次"带预填打开"的请求，由面板挂载时消费。

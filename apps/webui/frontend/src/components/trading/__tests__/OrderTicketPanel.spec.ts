@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
@@ -346,10 +349,23 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
     expect(wrapper.get('[data-test="order-ticket-strategy"]').element.parentElement!.getAttribute('title'))
       .toContain('会让该策略进程收到这笔它没下的委托回报')
   })
+
+  it('提示对键盘/读屏可达：aria-describedby 指向视觉隐藏文案，不只靠 title', async () => {
+    const wrapper = await mountPanel()
+    const strategy = wrapper.get('[data-test="order-ticket-strategy"]')
+    const describedBy = strategy.attributes('aria-describedby')!
+    expect(describedBy).toBeTruthy()
+    expect(wrapper.get(`#${describedBy}`).text()).toContain('会让该策略进程收到这笔它没下的委托回报')
+
+    const quotes = wrapper.get('[data-test="order-ticket-quotes"]')
+    const quotesHintId = quotes.attributes('aria-describedby')!
+    expect(quotesHintId).toBeTruthy()
+    expect(wrapper.get(`#${quotesHintId}`).text()).toContain('本系统未接入行情数据')
+  })
 })
 
 describe('方向红绿单选与提交按钮（用户 8080 验收要求）', () => {
-  it('买入 = 红色、卖出 = 绿色：单选切换后提交按钮的配色类跟随方向', async () => {
+  it('提交按钮的配色类跟随方向（买/卖两类互斥）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper)
     expect(submitButton(wrapper).classes()).toContain('order-ticket__submit--buy')
@@ -365,6 +381,26 @@ describe('方向红绿单选与提交按钮（用户 8080 验收要求）', () =
     const sellLabel = wrapper.get('[data-test="order-ticket-direction-sell"]').element.closest('label')!
     expect(buyLabel.className).toContain('order-ticket__direction--buy')
     expect(sellLabel.className).toContain('order-ticket__direction--sell')
+  })
+
+  it('源文本守卫：买=rise、卖=fall 的色值映射（jsdom 不算层叠，只能钉源文本）', () => {
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'OrderTicketPanel.vue'),
+      'utf8',
+    )
+    const block = (selector: string): string => {
+      const start = source.indexOf(selector)
+      expect(start, selector).toBeGreaterThan(-1)
+      return source.slice(start, source.indexOf('}', start))
+    }
+    // 方向标签常驻红绿
+    expect(block('.order-ticket__direction--buy .order-ticket__direction-label'))
+      .toContain('var(--color-rise)')
+    expect(block('.order-ticket__direction--sell .order-ticket__direction-label'))
+      .toContain('var(--color-fall)')
+    // 提交按钮实心底跟随方向
+    expect(block('.order-ticket__submit--buy {')).toContain('var(--color-rise)')
+    expect(block('.order-ticket__submit--sell {')).toContain('var(--color-fall)')
   })
 })
 

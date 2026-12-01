@@ -369,7 +369,7 @@ function onFormKeydown(event: KeyboardEvent): void {
       </div>
       <div class="order-ticket__field order-ticket__field--exchange">
         <span class="order-ticket__label">交易所</span>
-        <span class="order-ticket__exchange" data-test="order-ticket-exchange">{{ exchange ?? '—' }}</span>
+        <span class="ds-input order-ticket__exchange" data-test="order-ticket-exchange">{{ exchange ?? '—' }}</span>
       </div>
     </div>
 
@@ -378,6 +378,7 @@ function onFormKeydown(event: KeyboardEvent): void {
       class="order-ticket__quotes"
       data-test="order-ticket-quotes"
       :title="QUOTES_PLACEHOLDER_HINT"
+      :aria-describedby="fieldId('quotes-hint')"
     >
       <div class="order-ticket__quote">
         <span class="order-ticket__quote-label">涨停</span>
@@ -406,6 +407,8 @@ function onFormKeydown(event: KeyboardEvent): void {
         >—</span>
       </div>
     </div>
+
+    <span :id="fieldId('quotes-hint')" class="order-ticket__sr-only">{{ QUOTES_PLACEHOLDER_HINT }}</span>
 
     <!-- 账户：就绪可选；未就绪一并列出（禁用 + 原因） -->
     <div class="order-ticket__field">
@@ -507,11 +510,13 @@ function onFormKeydown(event: KeyboardEvent): void {
           :placeholder="MANUAL_STRATEGY_ID"
           autocomplete="off"
           :list="fieldId('strategy-candidates')"
+          :aria-describedby="fieldId('strategy-hint')"
         >
         <datalist :id="fieldId('strategy-candidates')">
           <option v-for="candidate in strategyCandidates" :key="candidate" :value="candidate" />
         </datalist>
       </div>
+      <span :id="fieldId('strategy-hint')" class="order-ticket__sr-only">{{ STRATEGY_SIDE_EFFECT_HINT }}</span>
     </div>
 
     <p
@@ -558,7 +563,7 @@ function onFormKeydown(event: KeyboardEvent): void {
 }
 
 .order-ticket__label {
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }
@@ -583,7 +588,7 @@ function onFormKeydown(event: KeyboardEvent): void {
 }
 
 .order-ticket__quote-label {
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
 }
@@ -609,16 +614,10 @@ function onFormKeydown(event: KeyboardEvent): void {
   align-items: center;
 }
 
-.order-ticket__exchange {
-  display: inline-flex;
-  align-items: center;
+.order-ticket .order-ticket__exchange {
   justify-content: center;
   width: 100%;
-  min-height: var(--spacer-32);
   padding: 0 var(--spacer-4);
-  border: var(--border-width-default) solid var(--border-neutral-l1);
-  border-radius: var(--radius-8);
-  background: var(--bg-overlay-l1);
   color: var(--text-secondary);
   font-family: var(--font-family-metric);
   font-size: var(--body-xs-font-size);
@@ -626,6 +625,18 @@ function onFormKeydown(event: KeyboardEvent): void {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* 视觉隐藏但可被读屏/键盘感知（行情占位与策略副作用的说明文案）：不占版面，不丢信息 */
+.order-ticket__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* ===== 方向（红买 / 绿卖）+ 开平 ===== */
@@ -636,12 +647,27 @@ function onFormKeydown(event: KeyboardEvent): void {
   min-height: var(--spacer-32);
 }
 
-/* 紧凑行内单选：ds-radio 默认 40px 触摸高度留给移动端，桌面表单行里回到 32px。
-   平板/手机形态由 components.css 的 44px 档位统一兜底，本覆盖只影响桌面密度。 */
+/* 紧凑行内单选：只在精确指针（鼠标/触控板）下压缩行高；触摸端必须保留
+   components.css 的 44px 触摸目标——scoped 选择器特异性高于那里的媒体查询规则，
+   所以密度覆盖本身也要包进 pointer: fine，否则粗指针会被静默压到 36px。 */
+@media (pointer: fine) {
+  .order-ticket .ds-radio.order-ticket__direction {
+    min-height: var(--spacer-32);
+  }
+}
+
 .order-ticket .ds-radio.order-ticket__direction {
-  min-height: var(--spacer-32);
   font-size: var(--body-base-font-size);
   font-weight: var(--font-weight-strong);
+}
+
+/* 买卖两侧标签**常驻**红绿（市场惯例：红色=买、绿色=卖），不只在选中时染色 */
+.order-ticket__direction--buy .order-ticket__direction-label {
+  color: var(--color-rise);
+}
+
+.order-ticket__direction--sell .order-ticket__direction-label {
+  color: var(--color-fall);
 }
 
 .order-ticket__direction--buy input:checked + .ds-radio__dot {
@@ -652,20 +678,12 @@ function onFormKeydown(event: KeyboardEvent): void {
   background: var(--color-rise);
 }
 
-.order-ticket__direction--buy input:checked ~ .order-ticket__direction-label {
-  color: var(--color-rise);
-}
-
 .order-ticket__direction--sell input:checked + .ds-radio__dot {
   border-color: var(--color-fall);
 }
 
 .order-ticket__direction--sell input:checked + .ds-radio__dot::after {
   background: var(--color-fall);
-}
-
-.order-ticket__direction--sell input:checked ~ .order-ticket__direction-label {
-  color: var(--color-fall);
 }
 
 /* ===== 校验原因（只在动过表单后出现；不是解释性文案，是提交被拦住的原因）===== */
@@ -679,6 +697,12 @@ function onFormKeydown(event: KeyboardEvent): void {
 /* ===== 提交按钮：跟随买卖方向用红/绿 ===== */
 .order-ticket__submit {
   width: 100%;
+  height: var(--spacer-40);
+  /* 20px + 600 = WCAG 大字号（18.66px bold 起），红/绿实心底上的白字按 3:1 口径达标
+     （--color-rise 4.09:1、--color-fall 3.46:1）；正文档 4.5:1 会要求重设涨跌色相，
+     那属于涨跌色专项，不在本票。 */
+  font-size: var(--body-lg-font-size);
+  line-height: var(--body-lg-line-height);
   font-weight: var(--font-weight-strong);
   border: var(--border-width-default) solid transparent;
 }
