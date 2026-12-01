@@ -1,10 +1,17 @@
 /**
  * 下单板的**纯函数层**（#554；契约 rest §2.9.12、契约 td-order、契约 webui-ws §5 第 17 条）。
  *
- * 全部是无状态纯函数：平仓预填、字段校验、账户可用性、提交按钮的动作摘要、上期所/能源中心
- * 的「平仓等同平昨」提示、提交失败文案、候选来源与价格小数位。组件只负责渲染与把用户输入
- * 拼成 `OrderTicketDraft`，所有判定都在这里——这样预填规则（净持仓正/负/0/锁仓）、非法输入
- * （空价格、小数手数、超长策略标识）这类只在特定数据下复现的分支都能在 jsdom 里逐条断言。
+ * 全部是无状态纯函数：平仓预填、字段校验、账户可用性、提交按钮的动作摘要、提交失败文案、
+ * 合约/策略候选与交易所推断。组件只负责渲染与把用户输入拼成 `OrderTicketDraft`，所有判定都在
+ * 这里——这样预填规则（净持仓正/负/0/锁仓）、非法输入（空价格、小数手数、超长策略标识）这类
+ * 只在特定数据下复现的分支都能在 jsdom 里逐条断言。
+ *
+ * ## 与用户 8080 验收反馈的关系（2026-12-01）
+ *
+ * 用户验收后收敛了表单信息密度：账户下拉**同时列出不可用账户**（禁用项 + 原因）、去掉平昨/
+ * 价格小数位/持仓截面等解释性文字与只读区块，最新价/对手盘/涨跌停只留**占位**（本系统未接入
+ * 行情）。因此本模块不再有「持仓截面展示」「小数位参考」「平昨提示」相关函数——被删的能力
+ * 不是遗漏，是用户当场拍板去掉的（见 issue #554 的验收反馈评论）。
  *
  * ## 为什么草稿里价格/手数是 string
  *
@@ -29,8 +36,7 @@ import type {
 import type { ProgressView } from '@/stores/progress'
 import { ACCOUNT_ID_MAX_BYTES, utf8Bytes } from './byteLength'
 import { processCategory } from './processNaming'
-import { groupPositionRows, type TdPositionSide } from './tdPositionView'
-import { tdOrderStatusText, tdPositionEffectText } from './tdOrderView'
+import { tdPositionEffectText } from './tdOrderView'
 import { tdSessionState, type TdSessionState } from './tdAccountSession'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
 
@@ -157,9 +163,10 @@ export function parseTicketVolume(raw: string): number | null {
 /**
  * 表单校验：返回**第一条**不合法原因（空串 = 可提交）。
  *
- * `ready_account_ids` 是当前就绪账户集合：账户下拉只列就绪账户（#554 AC），预填进来的账户
- * 可能已经离线/被停用，必须在提交前再问一次——否则用户会拿到一个服务器 409 而不是表单里
- * 的说明。账号可用性本身由 {@link orderTicketAccountAvailability} 判定（同一事实只有一处）。
+ * `ready_account_ids` 是当前就绪账户集合：下拉会把未就绪账户也列出来（禁用项 + 原因，
+ * 用户 8080 验收要求），但提交前仍必须拦住「选中一个不可用账户」的路径——否则用户会拿到
+ * 一个服务器 409 而不是表单里的说明。账号可用性本身由 {@link orderTicketAccountAvailability}
+ * 判定（同一事实只有一处）。
  */
 export function orderTicketValidationError(
   draft: OrderTicketDraft,
@@ -197,7 +204,7 @@ export function orderTicketValidationError(
 }
 
 /**
- * 下单动作里的方向词：`买入` / `卖出`（票面示例「买入开仓 3 手」）。
+ * 成交方向词：`买入` / `卖出`（票面示例「买入开仓 3 手」）。
  *
  * 刻意**不**复用 `tdOrderView.tdDirectionText`（那里返回表格列标签「买 / 卖」）：列标签与
  * 动作短语是两个语义，合并会让委托表的「买」列某天变成「买入」。开平词直接复用
@@ -243,7 +250,7 @@ export function toPlaceOrderBody(draft: OrderTicketDraft): TdPlaceOrderBody {
   }
 }
 
-// ===== 账户下拉（#554 AC：只列 Ready 账户；不可用账户给出原因）=====
+// ===== 账户下拉（就绪账户可选；未就绪账户一并列出并标原因，禁用不可选）=====
 
 /**
  * 账户可用性判定的输入：结构类型而非 `TdAccountRow`，避免纯函数层被 store 的类型图绑住
@@ -290,90 +297,7 @@ export function orderTicketAccountAvailability(
   return { usable: false, reason: '未登录' }
 }
 
-// ===== 持仓截面（打开时/点刷新时拉一次，不订阅推送）=====
-
-/** 选定 (账户, 合约) 的持仓截面（快照的展示形态） */
-export interface TicketPositionView {
-  exchange_id: string
-  /** 多空今仓合计：大于 0 时「平仓」在上期所/能源中心会被柜台当成平昨而拒（见下方提示） */
-  today_volume: number
-  /** 多/空方向明细（类型即持仓面板的 `TdPositionSide`，不另立一份） */
-  long: TdPositionSide | null
-  short: TdPositionSide | null
-}
-
-/**
- * 从持仓快照里取选定 (账户, 合约) 的截面；快照内没有该组合 → null（=「该账户此合约无持仓」，
- * 不是「数据不可用」——后者是快照本身没拉到，由调用方的降级文案表达）。
- *
- * 分组**复用持仓面板的 `groupPositionRows`**（#554 票面只禁页面级 store，不禁纯函数）：
- * 那个函数已经定义了「同 (账户, 合约, 方向) 取 seq 大者、`Net` 不计入多空、`Unknown` 不参与
- * 轧差」这些口径。下单板再造一份 `newerRow`/`toSide` 会让同一条合并规则出现两个实现，
- * 某天改动一处、另一处静默用旧口径。
- */
-export function orderTicketPositionView(
-  rows: readonly TdPositionRow[],
-  accountId: string,
-  instrumentId: string,
-): TicketPositionView | null {
-  const account = accountId.trim()
-  const instrument = instrumentId.trim()
-  if (account === '' || instrument === '') return null
-  const group = groupPositionRows(rows).find(
-    item => item.account_id === account && item.instrument_id === instrument,
-  )
-  if (group === undefined) return null
-  // 今仓合计只统计多/空明细（`Net`/`Unknown` 方向行已被 groupPositionRows 排除在 long/short
-  // 之外；契约 rest §2.9.3：未知值不得映射到其他取值，猜成任一边都会凭空造出可平量）
-  return {
-    exchange_id: group.exchange_id,
-    today_volume: (group.long?.today_volume ?? 0) + (group.short?.today_volume ?? 0),
-    long: group.long,
-    short: group.short,
-  }
-}
-
-/**
- * 「平仓等同平昨」适用的交易所（上期所 SHFE / 能源中心 INE）。
- * 依据：这两个交易所区分平今/平昨，而 CTP 的「平仓」标志在它们那里等价于平昨；
- * 今仓必须先平今。其余交易所（如郑商所/大商所）的「平仓」在 CTP 语义下即可平今。
- */
-export const CLOSE_EQUALS_CLOSE_YESTERDAY_EXCHANGES: readonly string[] = ['SHFE', 'INE']
-
-/** 开平旁的那句说明（#554 AC 逐字；**只说明，不自动改写用户选择**） */
-export const CLOSE_EQUALS_CLOSE_YESTERDAY_HINT = '该交易所的平仓等同平昨，今仓需改为平今'
-
-/**
- * 是否显示「平仓等同平昨」说明：该合约属上期所/能源中心 **且** 快照里今仓 > 0。
- *
- * 只说明不改写（#554 票面硬约束）：CTP 的平今/平昨语义因交易所而异，自动改写会让用户
- * 以为系统替他做了决定；被拒时柜台原因会经 `td_order_report.remark` 呈现。
- */
-export function shouldWarnCloseEqualsCloseYesterday(view: TicketPositionView | null): boolean {
-  if (view === null) return false
-  if (view.today_volume <= 0) return false
-  return CLOSE_EQUALS_CLOSE_YESTERDAY_EXCHANGES.includes(view.exchange_id)
-}
-
-/**
- * 价格小数位参考（#554 AC「价格旁显示该合约价格小数位作参考」）。
- *
- * 本系统不提供行情，唯一能拿到的精度来源就是该合约**已有的行**：持仓行优先（当前仓的
- * 均价精度），委托行兜底（当天报过的单）。两者都没有 → null（不猜、不硬编码交易所精度）。
- */
-export function orderTicketPriceDecimals(
-  instrumentId: string,
-  positions: readonly TdPositionRow[],
-  orders: readonly TdOrderRow[],
-): number | null {
-  for (const row of positions) {
-    if (row.instrument_id === instrumentId) return row.price_decimals
-  }
-  for (const row of orders) {
-    if (row.instrument_id === instrumentId) return row.price_decimals
-  }
-  return null
-}
+// ===== 候选来源（合约 / 交易所 / 运行中策略）=====
 
 /** 合约候选（#554 AC：持仓与委托中出现过的合约，去重后按名字升序给出） */
 export function orderTicketInstrumentCandidates(
@@ -388,6 +312,29 @@ export function orderTicketInstrumentCandidates(
     if (row.instrument_id !== '') seen.add(row.instrument_id)
   }
   return [...seen].sort()
+}
+
+/**
+ * 合约所属交易所（展示用，与 K 线终端「合约 + 交易所」并排的信息位一致）。
+ *
+ * 本系统不提供行情，交易所只能从该合约**已有的行**推断（持仓行优先、委托行兜底）；
+ * 手输一个从未出现过的合约时返回 null，界面显示占位「—」，不猜（猜错会让用户按错误的
+ * 交易所语义理解平今/平昨）。开平语义最终仍由柜台裁决，不依赖这个展示值。
+ */
+export function orderTicketExchangeFor(
+  instrumentId: string,
+  positions: readonly TdPositionRow[],
+  orders: readonly TdOrderRow[],
+): string | null {
+  const instrument = instrumentId.trim()
+  if (instrument === '') return null
+  for (const row of positions) {
+    if (row.instrument_id === instrument && row.exchange_id !== '') return row.exchange_id
+  }
+  for (const row of orders) {
+    if (row.instrument_id === instrument && row.exchange_id !== '') return row.exchange_id
+  }
+  return null
 }
 
 /** 进程状态帧里本模块关心的两个字段（结构类型，避免纯函数层依赖 process store 的类型图） */
@@ -417,9 +364,6 @@ export function orderTicketStrategyCandidates(
 
 // ===== 提交与回报文案（契约 webui-ws §5 第 17 条）=====
 
-/** 回报未到时的兜底提示（票面：超时**不得**判定下单失败，请求已写入事件通道） */
-export const ORDER_TICKET_REPORT_TIMEOUT_TEXT = '委托回报未到，稍后在委托列表确认'
-
 /**
  * 等待回报的兜底超时（契约 webui-ws §5 第 1 条建议值 5s）。
  *
@@ -428,23 +372,19 @@ export const ORDER_TICKET_REPORT_TIMEOUT_TEXT = '委托回报未到，稍后在�
  */
 export const ORDER_TICKET_REPORT_TIMEOUT_MS = 5_000
 
-/** 下单请求已发出、等待柜台回报时的说明（user story 35：请求成功要有即时反馈） */
-export function orderTicketSubmittedText(orderId: number): string {
-  return `已提交，委托编号 ${orderId}（等待回报…）`
-}
+/** 回报超时的提示（走 toast：面板不再有常驻状态行，见 issue #554 验收反馈） */
+export const ORDER_TICKET_REPORT_TIMEOUT_TEXT = '委托回报未到，稍后在委托列表确认'
 
 /**
- * 收到该 `order_id` 的回报后的说明。
+ * 拒单回报的用户可读文案；**非拒单返回空串**（不打扰：等待态自行退出，委托列表是权威）。
  *
- * 拒单文案按契约 rest §2.9.12「前端无法区分柜台拒单与网关本地拒单」：只说「委托被拒：
- * <remark 原因>」，不标注拒单来源，也不得只盯消息中心（本地拒单不进消息中心）。
+ * 文案按契约 rest §2.9.12「前端无法区分柜台拒单与网关本地拒单」：只说「委托被拒：<remark
+ * 原因>」，不标注拒单来源，也不得只盯消息中心（本地拒单不进消息中心）。
  */
-export function orderTicketReportText(row: TdOrderRow): string {
-  if (row.status === 'Rejected') {
-    const reason = row.remark.trim()
-    return `委托被拒：${reason === '' ? '柜台未给出原因' : reason}`
-  }
-  return `已收到回报：${tdOrderStatusText(row.status)}（委托编号 ${row.order_id}）`
+export function orderTicketRejectedText(row: TdOrderRow): string {
+  if (row.status !== 'Rejected') return ''
+  const reason = row.remark.trim()
+  return `委托被拒：${reason === '' ? '柜台未给出原因' : reason}`
 }
 
 /**
@@ -479,15 +419,4 @@ export function orderTicketPlaceErrorText(error: unknown): string {
     case 503: return '交易通道不可用（服务未能写入事件通道）'
     default: return `提交失败（HTTP ${status}）`
   }
-}
-
-/**
- * 持仓截面时间戳（#554 AC「标注截至 HH:MM:SS」）。
- *
- * 这是**拉取完成的那一刻**，不是交易库的数据日期——票面要求读者知道这份截面有多新。
- * 用本地时钟（用户看到的 HH:MM:SS 与自己的表一致）；不做时区转换，与 `formatTdTime` 同口径。
- */
-export function orderTicketSnapshotLabel(at: Date): string {
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `截至 ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`
 }

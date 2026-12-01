@@ -19,7 +19,7 @@
  */
 import FloatingWindow from '@/components/shared/FloatingWindow.vue'
 import OrderTicketPanel from '@/components/trading/OrderTicketPanel.vue'
-import { useOrderTicket } from '@/composables/useOrderTicket'
+import { ORDER_TICKET_WINDOW_SIZE, useOrderTicket } from '@/composables/useOrderTicket'
 
 const ticket = useOrderTicket()
 
@@ -31,6 +31,7 @@ const TITLE = '下单'
   <FloatingWindow
     :open="ticket.isOpen.value"
     :title="TITLE"
+    :size="ORDER_TICKET_WINDOW_SIZE"
     @update:open="ticket.close()"
   >
     <OrderTicketPanel />

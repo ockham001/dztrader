@@ -22,7 +22,14 @@ import { ref } from 'vue'
 import type { Ref } from 'vue'
 import type { TdOrderRow } from '@/types/api'
 import type { OrderTicketDraft } from './orderTicket'
+import type { Size } from './floatingWindow'
 import { useFloatingWindow } from './useFloatingWindow'
+
+/**
+ * 下单板的浮窗尺寸（#554 用户 8080 验收反馈「不要很大」）：内容只有 7 行字段 + 一行行情占位，
+ * 通用默认尺寸（420×520）会留下大量空白。手机形态（底部面板）不使用该尺寸，由停靠态决定。
+ */
+export const ORDER_TICKET_WINDOW_SIZE: Size = { width: 360, height: 420 }
 
 /**
  * 预填草稿：非 null = 最近一次"带预填打开"的请求，由面板挂载时消费。

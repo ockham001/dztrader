@@ -6,6 +6,11 @@ export interface DropdownItem {
   label: string
   /** Optional status dot color (any CSS color, e.g. 'var(--status-error-default)') */
   dot?: string
+  /**
+   * 不可选条目（仍展示，供用户看到「为什么它不在可选集合里」，如未就绪账户）。
+   * 点击不选中、不关闭菜单；渲染为原生 `disabled` + `aria-disabled`。
+   */
+  disabled?: boolean
 }
 
 const props = withDefaults(defineProps<{
@@ -52,6 +57,8 @@ function close(): void {
 }
 
 function select(item: DropdownItem): void {
+  // 不可选条目：只让用户看到原因，点击不产生选中（#554 账户下拉把未就绪账户一并列出）
+  if (item.disabled) return
   if (item.value === props.modelValue) {
     close()
     return
@@ -92,9 +99,11 @@ onUnmounted(() => {
         v-for="item in items"
         :key="item.value"
         class="ds-dropdown__item"
-        :class="{ 'is-selected': item.value === modelValue }"
+        :class="{ 'is-selected': item.value === modelValue, 'is-disabled': item.disabled }"
         type="button"
         role="menuitem"
+        :disabled="item.disabled === true"
+        :aria-disabled="item.disabled === true ? 'true' : undefined"
         @click="select(item)"
       >
         <span

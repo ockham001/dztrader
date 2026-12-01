@@ -9,6 +9,7 @@ import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
+import { useToastStore } from '@/stores/toast'
 import {
   ORDER_TICKET_REPORT_TIMEOUT_MS,
   ORDER_TICKET_REPORT_TIMEOUT_TEXT,
@@ -29,10 +30,11 @@ import type {
   TdStatusPayload,
 } from '@/types/api'
 
-// 下单板组件（#554）：字段完整性、账户/合约/策略候选、开平口径提示、校验与提交等待态、
-// 真实提交请求体、回报/超时/失败三条退出路径、持仓截面与刷新、预填只填不提交。
+// 下单板组件（#554，用户 8080 验收后的紧凑形态）：字段完整性、账户下拉（就绪可选 + 未就绪
+// 禁用并标原因）、合约/策略候选、行情占位、方向红绿单选、开平四选、校验与提交等待态、真实
+// 提交请求体、回报/超时/失败三条退出路径（走 toast 反馈）、预填只填不提交。
 //
-// 断言的是 DOM 与 emit/网络边界（`tdApi.placeOrder` 的入参），不断言组件内部实现。
+// 断言的是 DOM 与网络边界（`tdApi.placeOrder` 的入参）与 toast 文案，不断言组件内部实现。
 
 vi.mock('@/api/td', () => ({
   tdApi: {
@@ -96,7 +98,7 @@ function statusPayload(accountId: string, state: TdStatusPayload['state']): TdSt
     progress_desc: '',
     progress_min: 0,
     progress_max: 10,
-    progress_current: 10,
+    progress_current: state === 'Ready' ? 10 : 0,
     last_error: null,
     ext: {},
   }
@@ -119,21 +121,23 @@ const ordersResponse: TdOrdersResponse = {
 
 // ===== 账户/进程镜像夹具（组件只读这些 store，不 init/dispose）=====
 
-/** 一个「网关运行 + 会话就绪」的账户 */
-function addReadyAccount(accountId = 'acc_a', accountName = '主账户'): void {
+function runGateway(): void {
+  useProcessStore().statuses = {
+    dztd_ctp: { name: 'dztd_ctp', state: 'Running', pid: 100 },
+  }
+}
+
+/** 登记一个账户并给会话状态：Ready = 就绪可选；Idle = 未登录（下拉里的禁用项） */
+function addAccount(accountId: string, accountName: string, state: TdStatusPayload['state']): void {
   const accounts = useTdAccountsStore()
   accounts.registry = [
     ...accounts.registry,
     { account_id: accountId, account_name: accountName, gateway: 'dztd_ctp', enabled: true },
   ]
-  accounts.statuses = { ...accounts.statuses, [accountId]: statusPayload(accountId, 'Ready') }
-  useProgressStore().applyProgress(accountId, { min: 0, max: 10, current: 10 })
-}
-
-function runGateway(): void {
-  useProcessStore().statuses = {
-    dztd_ctp: { name: 'dztd_ctp', state: 'Running', pid: 100 },
-  }
+  accounts.statuses = { ...accounts.statuses, [accountId]: statusPayload(accountId, state) }
+  useProgressStore().applyProgress(accountId, state === 'Ready'
+    ? { min: 0, max: 10, current: 10 }
+    : { min: 0, max: 10, current: 0 })
 }
 
 let wrappers: VueWrapper[] = []
@@ -145,10 +149,61 @@ async function mountPanel(): Promise<VueWrapper> {
   return wrapper
 }
 
+/** 打开 Dropdown 菜单并点选一条目（找不到则抛出，避免静默跳过） */
+async function selectDropdown(
+  wrapper: VueWrapper,
+  testId: string,
+  itemText: string,
+): Promise<void> {
+  const root = wrapper.get(`[data-test="${testId}"]`)
+  await root.get('button.ds-dropdown__trigger').trigger('click')
+  const item = root.findAll('.ds-dropdown__item').find(node => node.text().includes(itemText))
+  if (!item) throw new Error(`dropdown item not found | testId=${testId} text=${itemText}`)
+  await item.trigger('click')
+}
+
+const EFFECT_LABEL: Record<string, string> = {
+  Open: '开仓',
+  Close: '平仓',
+  CloseToday: '平今',
+  CloseYesterday: '平昨',
+}
+
+/** 选中卖出方向（单选按钮：置 checked 后派发 change，触发 v-model） */
+async function checkDirection(wrapper: VueWrapper, direction: 'buy' | 'sell'): Promise<void> {
+  const radio = wrapper.get(`[data-test="order-ticket-direction-${direction}"]`)
+  const input = radio.element as HTMLInputElement
+  input.checked = true
+  await radio.trigger('change')
+}
+
+/** 填一张合法的单（默认与快照里的 acc_a/rb2701 对齐） */
+async function fillValidOrder(
+  wrapper: VueWrapper,
+  values: { price?: string; volume?: string; direction?: 'buy' | 'sell'; effect?: string } = {},
+): Promise<void> {
+  await selectDropdown(wrapper, 'order-ticket-account', '主账户')
+  await wrapper.get('[data-test="order-ticket-instrument"]').setValue('rb2701')
+  if (values.direction === 'sell') await checkDirection(wrapper, 'sell')
+  if (values.effect) {
+    await selectDropdown(wrapper, 'order-ticket-position-effect', EFFECT_LABEL[values.effect])
+  }
+  await wrapper.get('[data-test="order-ticket-price"]').setValue(values.price ?? '3512.5')
+  await wrapper.get('[data-test="order-ticket-volume"]').setValue(values.volume ?? '2')
+}
+
+function submitButton(wrapper: VueWrapper) {
+  return wrapper.get('[data-test="order-ticket-submit"]')
+}
+
+function toastMessages(): string[] {
+  return useToastStore().items.map(item => item.message)
+}
+
 beforeEach(() => {
   setActivePinia(createPinia())
   runGateway()
-  addReadyAccount()
+  addAccount('acc_a', '主账户', 'Ready')
   vi.mocked(tdApi.getPositions).mockResolvedValue(positionsResponse)
   vi.mocked(tdApi.getOrders).mockResolvedValue(ordersResponse)
   vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 42 })
@@ -163,104 +218,108 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-/** 填一张合法的单（默认与快照里的 acc_a/rb2701 对齐） */
-async function fillValidOrder(
-  wrapper: VueWrapper,
-  values: { price?: string; volume?: string; direction?: 'Long' | 'Short'; effect?: string } = {},
-): Promise<void> {
-  await wrapper.get('[data-test="order-ticket-account"]').setValue('acc_a')
-  await wrapper.get('[data-test="order-ticket-instrument"]').setValue('rb2701')
-  if (values.direction) {
-    await wrapper.get('[data-test="order-ticket-direction"]').setValue(values.direction)
-  }
-  if (values.effect) {
-    await wrapper.get('[data-test="order-ticket-position-effect"]').setValue(values.effect)
-  }
-  await wrapper.get('[data-test="order-ticket-price"]').setValue(values.price ?? '3512.5')
-  await wrapper.get('[data-test="order-ticket-volume"]').setValue(values.volume ?? '2')
-}
-
-function submitButton(wrapper: VueWrapper) {
-  return wrapper.get('[data-test="order-ticket-submit"]')
-}
-
-describe('订单表单字段（#554 AC：字段完整、默认值、无自动提交）', () => {
-  it('七个字段齐全，方向默认买、开平默认开仓、策略标识默认 /manual、价格与手数为空', async () => {
+describe('表单字段与默认值（#554 AC：字段完整、默认值、无自动提交）', () => {
+  it('七个字段齐全，方向默认买、开平默认开仓、策略标识默认 /manual、价格与数量为空', async () => {
     const wrapper = await mountPanel()
-    for (const field of ['account', 'instrument', 'direction', 'position-effect', 'price', 'volume', 'strategy']) {
+    for (const field of ['account', 'instrument', 'direction-buy', 'direction-sell',
+      'position-effect', 'price', 'volume', 'strategy']) {
       expect(wrapper.find(`[data-test="order-ticket-${field}"]`).exists(), field).toBe(true)
     }
-    expect((wrapper.get('[data-test="order-ticket-direction"]').element as HTMLSelectElement).value)
-      .toBe('Long')
-    expect((wrapper.get('[data-test="order-ticket-position-effect"]').element as HTMLSelectElement).value)
-      .toBe('Open')
+    expect((wrapper.get('[data-test="order-ticket-direction-buy"]').element as HTMLInputElement).checked)
+      .toBe(true)
+    expect(wrapper.get('[data-test="order-ticket-position-effect"]').text()).toContain('开仓')
     expect((wrapper.get('[data-test="order-ticket-strategy"]').element as HTMLInputElement).value)
       .toBe('/manual')
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('')
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('')
   })
 
-  it('开平是显式四选：开仓/平仓/平今/平昨，且没有「自动」', async () => {
-    const wrapper = await mountPanel()
-    const optionTexts = wrapper
-      .get('[data-test="order-ticket-position-effect"]')
-      .findAll('option')
-      .map(option => option.text())
-    expect(optionTexts).toEqual(['开仓', '平仓', '平今', '平昨'])
-    expect(optionTexts).not.toContain('自动')
-  })
-
   it('打开面板不自动提交（没有任何请求）', async () => {
     await mountPanel()
     expect(tdApi.placeOrder).not.toHaveBeenCalled()
   })
-})
 
-describe('账户下拉（#554 AC：只列 Ready 账户；不可用账户给出原因）', () => {
-  it('只列就绪账户，并在下方说明不可用账户的原因', async () => {
-    const accounts = useTdAccountsStore()
-    accounts.registry = [
-      ...accounts.registry,
-      { account_id: 'acc_b', account_name: '备用账户', gateway: 'dztd_ctp', enabled: true },
-    ]
-    // acc_b 网关在跑但从未登录 → 不可用；原因应出现在提示里
+  it('开平是显式四选（开仓/平仓/平今/平昨），且没有「自动」', async () => {
     const wrapper = await mountPanel()
-
-    const options = wrapper
-      .get('[data-test="order-ticket-account"]')
-      .findAll('option')
-      .map(option => option.text())
-    expect(options).toContain('主账户')
-    expect(options).not.toContain('备用账户')
-    expect(wrapper.get('[data-test="order-ticket-accounts-hint"]').text())
-      .toContain('备用账户（未登录）')
+    const root = wrapper.get('[data-test="order-ticket-position-effect"]')
+    await root.get('button.ds-dropdown__trigger').trigger('click')
+    const labels = root.findAll('.ds-dropdown__item').map(item => item.text())
+    expect(labels).toEqual(['开仓', '平仓', '平今', '平昨'])
+    expect(labels).not.toContain('自动')
   })
 
-  it('没有就绪账户时下拉禁用、不可提交', async () => {
-    // 清掉账户镜像：既不应有可选账户，也不应出现「全部不可用」的误导
+  it('行情数据未接入：涨停/卖一/最新/买一/跌停五格都是占位「—」，不编造数值', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.find('[data-test="order-ticket-quotes"]').exists()).toBe(true)
+    for (const key of ['limit-up', 'ask', 'last', 'bid', 'limit-down']) {
+      expect(wrapper.get(`[data-test="order-ticket-quote-${key}"]`).text(), key).toBe('—')
+    }
+    // 占位说明只在 title 里（不占版面）
+    expect(wrapper.get('[data-test="order-ticket-quotes"]').attributes('title')).toBeTruthy()
+  })
+})
+
+describe('账户下拉（#554 AC + 用户验收：未就绪账户一并列出、标原因、不可选）', () => {
+  it('就绪账户可选；未就绪账户作为禁用项展示并带原因', async () => {
+    addAccount('acc_b', '备用账户', 'Idle')
+    const wrapper = await mountPanel()
+
+    const root = wrapper.get('[data-test="order-ticket-account"]')
+    await root.get('button.ds-dropdown__trigger').trigger('click')
+    const items = root.findAll('.ds-dropdown__item')
+    const labels = items.map(item => item.text())
+    expect(labels).toContain('主账户')
+    expect(labels).toContain('备用账户（未登录）')
+
+    const unavailable = items.find(item => item.text().includes('备用账户'))!
+    expect(unavailable.attributes('disabled')).toBeDefined()
+    expect(unavailable.attributes('aria-disabled')).toBe('true')
+  })
+
+  it('点击未就绪账户不产生选中（仍是「请选择账户」）；点击就绪账户才选中', async () => {
+    addAccount('acc_b', '备用账户', 'Idle')
+    const wrapper = await mountPanel()
+    const root = wrapper.get('[data-test="order-ticket-account"]')
+
+    await root.get('button.ds-dropdown__trigger').trigger('click')
+    await root.findAll('.ds-dropdown__item').find(item => item.text().includes('备用账户'))!.trigger('click')
+    expect(root.text()).toContain('请选择账户')
+
+    await root.get('button.ds-dropdown__trigger').trigger('click')
+    await root.findAll('.ds-dropdown__item').find(item => item.text().includes('主账户'))!.trigger('click')
+    expect(root.text()).toContain('主账户')
+  })
+
+  it('没有就绪账户时不可提交（下拉仍列出账户及其原因）', async () => {
     const accounts = useTdAccountsStore()
     accounts.registry = []
     accounts.statuses = {}
     const wrapper = await mountPanel()
-    expect((wrapper.get('[data-test="order-ticket-account"]').element as HTMLSelectElement).disabled)
-      .toBe(true)
     expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-test="order-ticket-no-accounts"]').text())
-      .toContain('暂无已登记交易账户')
   })
 })
 
-describe('合约与策略候选（#554 AC）', () => {
+describe('合约/交易所/策略候选（#554 AC）', () => {
   it('合约可手输，候选来自持仓与委托中出现过的合约', async () => {
     const wrapper = await mountPanel()
     const input = wrapper.get('[data-test="order-ticket-instrument"]')
-    // 必须是可自由输入的文本框（要能对没有持仓的合约建仓）
     expect(input.element.tagName).toBe('INPUT')
     expect(input.attributes('type')).toBe('text')
 
     const datalistId = input.attributes('list')
     const candidates = wrapper.find(`#${datalistId}`).findAll('option').map(option => option.attributes('value'))
     expect(candidates).toEqual(['ag2701', 'cu2701', 'rb2701'])
+  })
+
+  it('合约旁展示交易所（由持仓/委托行推断；未知合约显示占位「—」）', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('—')
+
+    await wrapper.get('[data-test="order-ticket-instrument"]').setValue('rb2701')
+    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('SHFE')
+
+    await wrapper.get('[data-test="order-ticket-instrument"]').setValue('zz9999')
+    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('—')
   })
 
   it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {
@@ -282,27 +341,40 @@ describe('合约与策略候选（#554 AC）', () => {
     expect(vi.mocked(tdApi.placeOrder).mock.calls[0][0].strategy_id).toBe('stg_demo')
   })
 
-  it('策略标识旁必须提示「该策略会收到它没下的回报」的副作用', async () => {
+  it('策略标识的副作用提示保留在 title（用户验收要求去掉常驻小字）', async () => {
     const wrapper = await mountPanel()
-    expect(wrapper.get('[data-test="order-ticket-strategy-hint"]').text())
+    expect(wrapper.get('[data-test="order-ticket-strategy"]').element.parentElement!.getAttribute('title'))
       .toContain('会让该策略进程收到这笔它没下的委托回报')
   })
 })
 
-describe('价格与手数（#554 AC：价格小数位参考、非法价格/手数不可提交）', () => {
-  it('显示该合约价格小数位参考；无持仓/委托记录时说明未知', async () => {
+describe('方向红绿单选与提交按钮（用户 8080 验收要求）', () => {
+  it('买入 = 红色、卖出 = 绿色：单选切换后提交按钮的配色类跟随方向', async () => {
     const wrapper = await mountPanel()
-    const instrument = wrapper.get('[data-test="order-ticket-instrument"]')
+    await fillValidOrder(wrapper)
+    expect(submitButton(wrapper).classes()).toContain('order-ticket__submit--buy')
 
-    await instrument.setValue('rb2701')
-    expect(wrapper.get('[data-test="order-ticket-decimals"]').text()).toBe('该合约价格小数位参考：1 位')
-
-    await instrument.setValue('zz9999')
-    expect(wrapper.get('[data-test="order-ticket-decimals"]').text())
-      .toContain('价格小数位未知')
+    await checkDirection(wrapper, 'sell')
+    expect(submitButton(wrapper).classes()).toContain('order-ticket__submit--sell')
+    expect(submitButton(wrapper).text()).toBe('卖出开仓 2 手')
   })
 
-  it('价格为空/非法、手数为空/非正整数时提交按钮禁用并给出原因', async () => {
+  it('买入/卖出单选按钮带方向修饰类（颜色由 scoped 样式挂在这两个类上）', async () => {
+    const wrapper = await mountPanel()
+    const buyLabel = wrapper.get('[data-test="order-ticket-direction-buy"]').element.closest('label')!
+    const sellLabel = wrapper.get('[data-test="order-ticket-direction-sell"]').element.closest('label')!
+    expect(buyLabel.className).toContain('order-ticket__direction--buy')
+    expect(sellLabel.className).toContain('order-ticket__direction--sell')
+  })
+})
+
+describe('字段校验（#554 AC：价格/手数非法不可提交）', () => {
+  it('空表单提交按钮禁用', async () => {
+    const wrapper = await mountPanel()
+    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
+  })
+
+  it('价格非法或手数非正整数 → 按钮禁用并给出原因（只在动过表单后显示）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper)
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
@@ -318,62 +390,15 @@ describe('价格与手数（#554 AC：价格小数位参考、非法价格/手�
     expect(wrapper.get('[data-test="order-ticket-validation"]').text()).toBe('手数必须是正整数')
   })
 
-  it('字段内按 Enter 不会隐式提交（真实委托只能走按钮）', async () => {
+  it('提交按钮文案 = 动作摘要（方向+开平+手数）', async () => {
     const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-
-    const price = wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement
-    // 模拟键盘 Enter 的默认行为：若未被 preventDefault，浏览器会对 form 做隐式提交
-    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
-    price.dispatchEvent(enter)
-
-    expect(enter.defaultPrevented).toBe(true)
-    expect(tdApi.placeOrder).not.toHaveBeenCalled()
-  })
-
-  it('价格与手数合法时提交按钮文案 = 动作摘要（方向+开平+手数）', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper, { direction: 'Short', effect: 'CloseToday', volume: '5' })
+    await fillValidOrder(wrapper, { direction: 'sell', effect: 'CloseToday', volume: '5' })
     expect(submitButton(wrapper).text()).toBe('卖出平今 5 手')
   })
 })
 
-describe('开平旁的「平仓等同平昨」说明（#554 AC：只说明、不自动改写）', () => {
-  it('上期所且今仓 > 0 → 显示说明，且用户选择的开平不被改写', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    expect(wrapper.find('[data-test="order-ticket-close-hint"]').exists()).toBe(true)
-    expect(wrapper.get('[data-test="order-ticket-close-hint"]').text())
-      .toBe('该交易所的平仓等同平昨，今仓需改为平今')
-    // 说明出现不改变用户的选择：仍是默认的开仓
-    expect((wrapper.get('[data-test="order-ticket-position-effect"]').element as HTMLSelectElement).value)
-      .toBe('Open')
-  })
-
-  it('非上期所/能源中心且今仓 > 0 → 不显示说明', async () => {
-    vi.mocked(tdApi.getPositions).mockResolvedValue({
-      ...positionsResponse,
-      items: [position({ exchange_id: 'DCE' })],
-    })
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    expect(wrapper.find('[data-test="order-ticket-close-hint"]').exists()).toBe(false)
-  })
-
-  it('今仓为 0 → 不显示说明（平仓不会被当作平昨拒单）', async () => {
-    vi.mocked(tdApi.getPositions).mockResolvedValue({
-      ...positionsResponse,
-      items: [position({ today_volume: 0, yd_volume: 2 })],
-    })
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    expect(wrapper.find('[data-test="order-ticket-close-hint"]').exists()).toBe(false)
-  })
-})
-
 describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () => {
-  it('提交请求体符合契约，成功后进入等待态且表单内容保留', async () => {
+  it('提交请求体符合契约，成功后进入等待态、toast 即时反馈、表单内容保留', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper, { volume: '3' })
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
@@ -389,17 +414,16 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
       volume: 3,
       strategy_id: '/manual',
     })
-    // 等待态：按钮禁用且不再是动作摘要
     expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
     expect(submitButton(wrapper).text()).toBe('提交中…')
-    expect(wrapper.get('[data-test="order-ticket-status"]').text())
-      .toBe('已提交，委托编号 42（等待回报…）')
+    // 即时反馈走瞬态 toast（面板不再有常驻状态行）
+    expect(toastMessages()).toContain('已提交，委托编号 42')
     // 表单内容保留（便于连续下几笔相似的单）
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('3512.5')
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('3')
   })
 
-  it('收到同一 order_id 的回报后退出等待态', async () => {
+  it('收到同一 order_id 的回报后退出等待态（非拒单不打扰）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper)
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
@@ -410,7 +434,59 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await nextTick()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-test="order-ticket-status"]').text()).toBe('已收到回报：未成交（委托编号 42）')
+    expect(toastMessages().some(message => message.includes('委托被拒'))).toBe(false)
+  })
+
+  it('别的 order_id 的回报不清等待态（只关联自己那笔）', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+
+    notifyOrderTicketReport(order({ order_id: 7, status: 'NotTraded' }))
+    await nextTick()
+
+    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
+  })
+
+  it('等待中重复提交不会发出第二笔单', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(tdApi.placeOrder).toHaveBeenCalledTimes(1)
+  })
+
+  it('超时退出等待并提示未确认，不得判定为失败，表单保留', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
+
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(toastMessages()).toContain(ORDER_TICKET_REPORT_TIMEOUT_TEXT)
+    expect(toastMessages().some(message => message.includes('失败'))).toBe(false)
+    expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('2')
+  })
+
+  it('柜台/网关拒单的回报给出 remark 原因（toast，不标注拒单来源）', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
+    await flushPromises()
+
+    notifyOrderTicketReport(order({ order_id: 42, status: 'Rejected', remark: '平今仓位不足' }))
+    await nextTick()
+
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+    expect(toastMessages()).toContain('委托被拒：平今仓位不足')
   })
 
   it('回报先于 HTTP 响应到达时也直接收口，不白等到超时（fire-and-forget 的竞态）', async () => {
@@ -429,67 +505,11 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await flushPromises()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-test="order-ticket-status"]').text())
-      .toBe('已收到回报：未成交（委托编号 42）')
+    // 结果已拿到：不再展示「已提交…等待回报」的 toast（只可能在收口前发出，这里断言不出现）
+    expect(toastMessages().some(message => message.includes('已提交'))).toBe(false)
   })
 
-  it('别的 order_id 的回报不清等待态（只关联自己那笔）', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    await flushPromises()
-
-    notifyOrderTicketReport(order({ order_id: 7, status: 'NotTraded' }))
-    await nextTick()
-
-    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
-    expect(wrapper.get('[data-test="order-ticket-status"]').text())
-      .toBe('已提交，委托编号 42（等待回报…）')
-  })
-
-  it('等待中重复提交不会发出第二笔单', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    await flushPromises()
-    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    await flushPromises()
-    expect(tdApi.placeOrder).toHaveBeenCalledTimes(1)
-  })
-
-  it('超时只退出等待并提示未确认，不得判定为失败，表单保留', async () => {
-    vi.useFakeTimers()
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    await flushPromises()
-    expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
-
-    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
-    await nextTick()
-
-    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-test="order-ticket-status"]').text())
-      .toBe(ORDER_TICKET_REPORT_TIMEOUT_TEXT)
-    // 不是失败：错误区不出现
-    expect(wrapper.find('[data-test="order-ticket-error"]').exists()).toBe(false)
-    expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('2')
-  })
-
-  it('柜台/网关拒单的回报显示 remark 原因', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    await wrapper.get('[data-test="order-ticket"]').trigger('submit')
-    await flushPromises()
-
-    notifyOrderTicketReport(order({ order_id: 42, status: 'Rejected', remark: '平今仓位不足' }))
-    await nextTick()
-
-    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-test="order-ticket-error"]').text()).toBe('委托被拒：平今仓位不足')
-  })
-
-  it('提交失败（账户离线）立刻退出等待并给出可读原因', async () => {
+  it('提交失败（账户离线）立刻退出等待并给出可读原因（toast）', async () => {
     vi.mocked(tdApi.placeOrder).mockRejectedValue(
       new ApiError(409, { error: 'account offline', code: 'account_offline' }),
     )
@@ -499,86 +519,27 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await flushPromises()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    expect(wrapper.get('[data-test="order-ticket-error"]').text())
-      .toBe('交易账户未就绪（未登录或离线）')
+    expect(toastMessages()).toContain('交易账户未就绪（未登录或离线）')
     // 失败不清空用户输入
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('3512.5')
   })
-})
 
-describe('持仓截面（#554 AC：打开时拉取、标注截至时刻、手动刷新、不订阅推送）', () => {
-  it('打开时拉一次持仓与委托端点，并标注「截至 HH:MM:SS」', async () => {
+  it('字段内按 Enter 不会隐式提交（真实委托只能走按钮）', async () => {
     const wrapper = await mountPanel()
-    expect(tdApi.getPositions).toHaveBeenCalledTimes(1)
-    expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-test="order-ticket-snapshot-at"]').text())
-      .toMatch(/^截至 \d{2}:\d{2}:\d{2}$/)
-  })
-
-  it('选定账户与合约后展示该组合的持仓明细（多/空两行；无该方向显示占位）', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-
-    const cells = wrapper
-      .get('[data-test="order-ticket-position-long"]')
-      .findAll('td')
-      .map(cell => cell.text())
-    expect(cells).toEqual(['多', '2', '1', '1', '0', '3512.5'])
-
-    const shortCells = wrapper
-      .get('[data-test="order-ticket-position-short"]')
-      .findAll('td')
-      .map(cell => cell.text())
-    expect(shortCells).toEqual(['空', '—', '—', '—', '—', '—'])
-  })
-
-  it('未选齐账户与合约时提示先选择', async () => {
-    const wrapper = await mountPanel()
-    expect(wrapper.get('[data-test="order-ticket-position-empty"]').text())
-      .toBe('选择账户与合约后显示持仓截面')
-  })
-
-  it('持仓截面只用自己拉的快照：页面级持仓 store 的推送不改变面板显示', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    expect(wrapper.get('[data-test="order-ticket-position-long"]').findAll('td')[1].text()).toBe('2')
-
-    // 页面级 store 收到一条“更新”（模拟 WS 推送）：面板若复用它，这里就会变成 99
-    useTdPositionsStore().applyPositionEvent(position({ volume: 99, seq: 99 }))
-    await nextTick()
-    expect(useTdPositionsStore().rows).toHaveLength(1)
-    expect(wrapper.get('[data-test="order-ticket-position-long"]').findAll('td')[1].text()).toBe('2')
-  })
-
-  it('快照内该组合无持仓时明确说「快照内无持仓」，不是「交易数据不可用」', async () => {
-    const wrapper = await mountPanel()
-    await fillValidOrder(wrapper)
-    await wrapper.get('[data-test="order-ticket-instrument"]').setValue('zz9999')
-    expect(wrapper.get('[data-test="order-ticket-position-empty"]').text())
-      .toBe('该账户此合约在快照内无持仓')
-  })
-
-  it('点刷新重新拉一次快照', async () => {
-    const wrapper = await mountPanel()
-    expect(tdApi.getPositions).toHaveBeenCalledTimes(1)
-    await wrapper.get('[data-test="order-ticket-refresh"]').trigger('click')
-    await flushPromises()
-    expect(tdApi.getPositions).toHaveBeenCalledTimes(2)
-  })
-
-  it('持仓快照降级时说明原因且不阻止下单（截面只是参考）', async () => {
-    vi.mocked(tdApi.getPositions).mockResolvedValue({ available: false, reason: 'not_found' })
-    const wrapper = await mountPanel()
-    expect(wrapper.get('[data-test="order-ticket-snapshot-error"]').text())
-      .toContain('持仓截面暂不可用')
-
     await fillValidOrder(wrapper)
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+
+    const price = wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    price.dispatchEvent(enter)
+
+    expect(enter.defaultPrevented).toBe(true)
+    expect(tdApi.placeOrder).not.toHaveBeenCalled()
   })
 })
 
 describe('预填（#554 AC：双击持仓行只填表、不自动提交）', () => {
-  it('预填方向/手数/开平/合约，价格留空，且不自动提交', async () => {
+  it('预填方向/数量/开平/合约，价格留空，且不自动提交', async () => {
     useOrderTicket().openWith({
       account_id: 'acc_a',
       instrument_id: 'ag2701',
@@ -592,10 +553,9 @@ describe('预填（#554 AC：双击持仓行只填表、不自动提交）', () 
 
     expect((wrapper.get('[data-test="order-ticket-instrument"]').element as HTMLInputElement).value)
       .toBe('ag2701')
-    expect((wrapper.get('[data-test="order-ticket-direction"]').element as HTMLSelectElement).value)
-      .toBe('Short')
-    expect((wrapper.get('[data-test="order-ticket-position-effect"]').element as HTMLSelectElement).value)
-      .toBe('Close')
+    expect((wrapper.get('[data-test="order-ticket-direction-sell"]').element as HTMLInputElement).checked)
+      .toBe(true)
+    expect(wrapper.get('[data-test="order-ticket-position-effect"]').text()).toContain('平仓')
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value)
       .toBe('1')
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('')
@@ -620,5 +580,21 @@ describe('预填（#554 AC：双击持仓行只填表、不自动提交）', () 
     expect((wrapper.get('[data-test="order-ticket-instrument"]').element as HTMLInputElement).value)
       .toBe('cu2701')
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('')
+  })
+})
+
+describe('候选来源不依赖页面级 store（#554 AC：不订阅交易推送、不复用页面级 store）', () => {
+  it('页面级持仓 store 收到推送不改变面板候选（候选只来自自己的 REST 拉取）', async () => {
+    const wrapper = await mountPanel()
+    const listId = wrapper.get('[data-test="order-ticket-instrument"]').attributes('list')
+    expect(wrapper.find(`#${listId}`).findAll('option').map(option => option.attributes('value')))
+      .toEqual(['ag2701', 'cu2701', 'rb2701'])
+
+    // 页面级 store 收到一条 WS 推送（新合约）：面板若复用它，候选里就会多出 zz9999
+    useTdPositionsStore().applyPositionEvent(position({ instrument_id: 'zz9999', seq: 99 }))
+    await nextTick()
+    expect(useTdPositionsStore().rows).toHaveLength(1)
+    expect(wrapper.find(`#${listId}`).findAll('option').map(option => option.attributes('value')))
+      .toEqual(['ag2701', 'cu2701', 'rb2701'])
   })
 })

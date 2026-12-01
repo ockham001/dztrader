@@ -195,8 +195,9 @@ describe('宿主装配下单板（#554：浮窗内容 = 下单板）', () => {
     // role=dialog 的可访问名来自浮窗 title
     expect(dialog!.getAttribute('aria-label')).toBe('下单')
     expect(document.querySelector('[data-test="order-ticket"]')).not.toBeNull()
-    // 完整表单字段（#554 AC：账户、合约、方向、开平、价格、手数、策略标识）
-    for (const field of ['account', 'instrument', 'direction', 'position-effect', 'price', 'volume', 'strategy']) {
+    // 完整表单字段（#554 AC：账户、合约、方向（红绿单选）、开平、价格、数量、策略标识）
+    for (const field of ['account', 'instrument', 'direction-buy', 'direction-sell',
+      'position-effect', 'price', 'volume', 'strategy']) {
       expect(document.querySelector(`[data-test="order-ticket-${field}"]`), field).not.toBeNull()
     }
   })
@@ -218,10 +219,10 @@ describe('宿主装配下单板（#554：浮窗内容 = 下单板）', () => {
 
     expect(document.querySelector<HTMLInputElement>('[data-test="order-ticket-instrument"]')!.value)
       .toBe('rb2701')
-    expect(document.querySelector<HTMLSelectElement>('[data-test="order-ticket-direction"]')!.value)
-      .toBe('Short')
-    expect(document.querySelector<HTMLSelectElement>('[data-test="order-ticket-position-effect"]')!.value)
-      .toBe('Close')
+    expect(document.querySelector<HTMLInputElement>('[data-test="order-ticket-direction-sell"]')!.checked)
+      .toBe(true)
+    expect(document.querySelector('[data-test="order-ticket-position-effect"]')!.textContent)
+      .toContain('平仓')
     expect(document.querySelector<HTMLInputElement>('[data-test="order-ticket-volume"]')!.value)
       .toBe('3')
     // 价格必须留空：系统不提供行情，不替用户猜价（#554 AC）

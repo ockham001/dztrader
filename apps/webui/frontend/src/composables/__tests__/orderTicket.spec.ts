@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { ApiError } from '@/api/client'
 import {
-  CLOSE_EQUALS_CLOSE_YESTERDAY_EXCHANGES,
   INSTRUMENT_ID_MAX_BYTES,
   MANUAL_STRATEGY_ID,
   ORDER_TICKET_REPORT_TIMEOUT_TEXT,
@@ -11,26 +10,26 @@ import {
   emptyOrderTicketDraft,
   orderTicketAccountAvailability,
   orderTicketActionSummary,
+  orderTicketDirectionText,
+  orderTicketExchangeFor,
   orderTicketInstrumentCandidates,
   orderTicketPlaceErrorText,
-  orderTicketPositionView,
-  orderTicketPriceDecimals,
-  orderTicketReportText,
-  orderTicketSnapshotLabel,
+  orderTicketRejectedText,
   orderTicketStrategyCandidates,
-  orderTicketSubmittedText,
   orderTicketValidationError,
   parseTicketPrice,
   parseTicketVolume,
-  shouldWarnCloseEqualsCloseYesterday,
   toPlaceOrderBody,
 } from '../orderTicket'
 import { ACCOUNT_ID_MAX_BYTES } from '../byteLength'
 import type { OrderTicketDraft } from '../orderTicket'
 import type { TdOrderRow, TdPositionRow } from '@/types/api'
 
-// 下单板纯函数层（#554）：预填四条规则、字段校验、账户可用性、动作摘要、交易所提示、
-// 候选来源、提交/回报文案。全部断言**输入 → 输出**，不碰组件与网络。
+// 下单板纯函数层（#554）：预填四条规则、字段校验、账户可用性、动作摘要、候选/交易所推断、
+// 提交/回报文案。全部断言**输入 → 输出**，不碰组件与网络。
+//
+// 注：持仓截面展示、价格小数位、平昨提示三组函数已按用户 8080 验收反馈删除（不是遗漏），
+// 因此本文件不再有对应 describe。
 
 function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
   return {
@@ -188,7 +187,7 @@ describe('orderTicketValidationError（字段校验）', () => {
       .toBe('请选择交易账户')
   })
 
-  it('账户不在就绪集合（预填后账户离线/停用）→ 不可提交', () => {
+  it('账户不在就绪集合（下拉里的禁用项 / 预填后账户离线）→ 不可提交', () => {
     expect(orderTicketValidationError(draft({ account_id: 'acc_offline' }), ready(['acc_a'])))
       .toBe('所选交易账户当前不可下单，请重新选择')
   })
@@ -274,6 +273,11 @@ describe('orderTicketActionSummary（提交按钮的动作摘要）', () => {
     expect(orderTicketActionSummary(draft({ volume: '1.5' }))).toBe('买入开仓（手数待填）')
     expect(orderTicketActionSummary(draft({ volume: '0' }))).toBe('买入开仓（手数待填）')
   })
+
+  it('方向词是动作短语（买入/卖出），与表格列标签（买/卖）区分', () => {
+    expect(orderTicketDirectionText('Long')).toBe('买入')
+    expect(orderTicketDirectionText('Short')).toBe('卖出')
+  })
 })
 
 describe('toPlaceOrderBody（草稿 → 契约请求体）', () => {
@@ -309,7 +313,7 @@ describe('toPlaceOrderBody（草稿 → 契约请求体）', () => {
   })
 })
 
-describe('orderTicketAccountAvailability（账户下拉：Ready 才可用 + 原因）', () => {
+describe('orderTicketAccountAvailability（账户下拉：可选 / 禁用 + 原因）', () => {
   const readyProgress = { min: 0, max: 10, current: 10 }
 
   function row(overrides: Partial<Parameters<typeof orderTicketAccountAvailability>[0]> = {}) {
@@ -365,112 +369,23 @@ describe('orderTicketAccountAvailability（账户下拉：Ready 才可用 + 原�
   })
 })
 
-describe('orderTicketPositionView（(账户, 合约) 持仓截面）', () => {
-  it('快照内没有该组合 → null（= 无持仓，不是数据不可用）', () => {
-    expect(orderTicketPositionView([], 'acc_a', 'rb2701')).toBeNull()
-    expect(orderTicketPositionView([position()], 'acc_b', 'rb2701')).toBeNull()
-    expect(orderTicketPositionView([position()], 'acc_a', 'ag2701')).toBeNull()
-  })
-
-  it('账户或合约未选（空串/空白）→ null（不把"未选"当成某个空键的持仓）', () => {
-    expect(orderTicketPositionView([position()], '', 'rb2701')).toBeNull()
-    expect(orderTicketPositionView([position()], 'acc_a', '  ')).toBeNull()
-  })
-
-  it('只持多仓 → 多方明细 + 今仓合计 + 交易所', () => {
-    const view = orderTicketPositionView([position()], 'acc_a', 'rb2701')
-    expect(view).not.toBeNull()
-    expect(view!.exchange_id).toBe('SHFE')
-    expect(view!.today_volume).toBe(1)
-    expect(view!.long).toEqual({
-      volume: 2,
-      today_volume: 1,
-      yd_volume: 1,
-      frozen_volume: 0,
-      price: 3512.5,
-      price_decimals: 1,
-    })
-    expect(view!.short).toBeNull()
-  })
-
-  it('多空双持（锁仓）→ 两条明细各自呈现，今仓为两侧合计', () => {
-    const view = orderTicketPositionView([
-      position({ direction: 'Long', volume: 2, today_volume: 1, yd_volume: 1, seq: 10 }),
-      position({ direction: 'Short', volume: 3, today_volume: 2, yd_volume: 1, seq: 11 }),
-    ], 'acc_a', 'rb2701')
-    expect(view!.long?.volume).toBe(2)
-    expect(view!.short?.volume).toBe(3)
-    expect(view!.today_volume).toBe(3)
-  })
-
-  it('同方向重复行取 seq 较大者（与持仓合并规则同口径）', () => {
-    const view = orderTicketPositionView([
-      position({ volume: 2, seq: 5 }),
-      position({ volume: 7, seq: 9 }),
-    ], 'acc_a', 'rb2701')
-    expect(view!.long?.volume).toBe(7)
-  })
-
-  it('Net / Unknown 方向行不计入今仓合计（未知值不得映射到多/空）', () => {
-    const view = orderTicketPositionView([
-      position({ direction: 'Long', today_volume: 1 }),
-      position({ direction: 'Net', today_volume: 5, seq: 11 }),
-      position({ direction: 'Unknown', today_volume: 3, seq: 12 }),
-    ], 'acc_a', 'rb2701')
-    expect(view!.today_volume).toBe(1)
-    expect(view!.long?.today_volume).toBe(1)
-    expect(view!.short).toBeNull()
-  })
-
-  it('只按 (账户, 合约) 过滤，别的账户/合约的行不混入', () => {
-    const view = orderTicketPositionView([
-      position({ account_id: 'acc_b', volume: 9 }),
-      position({ instrument_id: 'ag2701', volume: 8 }),
-      position({ volume: 2 }),
-    ], 'acc_a', 'rb2701')
-    expect(view!.long?.volume).toBe(2)
-  })
-})
-
-describe('shouldWarnCloseEqualsCloseYesterday（上期所/能源中心 + 今仓 > 0）', () => {
-  const base = {
-    exchange_id: 'SHFE',
-    today_volume: 1,
-    long: null,
-    short: null,
-  }
-
-  it('上期所/能源中心 + 今仓 > 0 → 显示说明', () => {
-    expect(CLOSE_EQUALS_CLOSE_YESTERDAY_EXCHANGES).toEqual(['SHFE', 'INE'])
-    expect(shouldWarnCloseEqualsCloseYesterday(base)).toBe(true)
-    expect(shouldWarnCloseEqualsCloseYesterday({ ...base, exchange_id: 'INE' })).toBe(true)
-  })
-
-  it('其他交易所不显示（那里的「平仓」在 CTP 语义下即可平今）', () => {
-    expect(shouldWarnCloseEqualsCloseYesterday({ ...base, exchange_id: 'CZCE' })).toBe(false)
-    expect(shouldWarnCloseEqualsCloseYesterday({ ...base, exchange_id: 'DCE' })).toBe(false)
-  })
-
-  it('今仓为 0 或没有持仓快照 → 不显示', () => {
-    expect(shouldWarnCloseEqualsCloseYesterday({ ...base, today_volume: 0 })).toBe(false)
-    expect(shouldWarnCloseEqualsCloseYesterday(null)).toBe(false)
-  })
-})
-
-describe('orderTicketPriceDecimals / orderTicketInstrumentCandidates（候选与精度参考）', () => {
-  it('小数位：持仓行优先，委托行兜底，都没有 → null（不猜）', () => {
-    expect(orderTicketPriceDecimals('rb2701', [position({ price_decimals: 0 })], [])).toBe(0)
-    expect(orderTicketPriceDecimals('ag2701', [], [order({ instrument_id: 'ag2701', price_decimals: 3 })]))
-      .toBe(3)
-    expect(orderTicketPriceDecimals('none', [], [])).toBeNull()
-  })
-
+describe('orderTicketInstrumentCandidates / orderTicketExchangeFor（候选与交易所推断）', () => {
   it('合约候选 = 持仓 ∪ 委托，去重排序，跳过空合约', () => {
     const candidates = orderTicketInstrumentCandidates(
       [position({ instrument_id: 'rb2701' }), position({ instrument_id: 'ag2701' })],
       [order({ instrument_id: 'rb2701' }), order({ instrument_id: 'cu2701' }), order({ instrument_id: '' })],
     )
     expect(candidates).toEqual(['ag2701', 'cu2701', 'rb2701'])
+  })
+
+  it('交易所：持仓行优先、委托行兜底；未知合约 → null（显示占位，不猜）', () => {
+    expect(orderTicketExchangeFor('rb2701', [position({ exchange_id: 'SHFE' })], []))
+      .toBe('SHFE')
+    expect(orderTicketExchangeFor('cu2701', [], [order({ instrument_id: 'cu2701', exchange_id: 'INE' })]))
+      .toBe('INE')
+    expect(orderTicketExchangeFor('none', [], [])).toBeNull()
+    // 空合约直接 null，不去匹配一个空键
+    expect(orderTicketExchangeFor('  ', [position()], [order()])).toBeNull()
   })
 })
 
@@ -492,23 +407,18 @@ describe('orderTicketStrategyCandidates（运行中策略候选）', () => {
   })
 })
 
-describe('提交与回报文案（契约 webui-ws §5 第 17 条）', () => {
-  it('请求成功先给「已提交」即时反馈（user story 35）', () => {
-    expect(orderTicketSubmittedText(42)).toBe('已提交，委托编号 42（等待回报…）')
-  })
-
-  it('收到回报：非拒单显示状态与编号', () => {
-    expect(orderTicketReportText(order({ status: 'NotTraded', order_id: 42 })))
-      .toBe('已收到回报：未成交（委托编号 42）')
-    expect(orderTicketReportText(order({ status: 'AllTraded', order_id: 7 })))
-      .toBe('已收到回报：全部成交（委托编号 7）')
-  })
-
-  it('收到拒单回报：显示柜台/网关给出的 remark 原因', () => {
-    expect(orderTicketReportText(order({ status: 'Rejected', remark: '平今仓位不足' })))
+describe('回报与失败文案（契约 webui-ws §5 第 17 条）', () => {
+  it('拒单回报 → 显示柜台/网关给出的 remark 原因（不标注拒单来源）', () => {
+    expect(orderTicketRejectedText(order({ status: 'Rejected', remark: '平今仓位不足' })))
       .toBe('委托被拒：平今仓位不足')
-    expect(orderTicketReportText(order({ status: 'Rejected', remark: '' })))
+    expect(orderTicketRejectedText(order({ status: 'Rejected', remark: '' })))
       .toBe('委托被拒：柜台未给出原因')
+  })
+
+  it('非拒单回报 → 空串（不打扰：等待态退出，委托列表是权威）', () => {
+    for (const status of ['Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled'] as const) {
+      expect(orderTicketRejectedText(order({ status }))).toBe('')
+    }
   })
 
   it('超时文案不得说成失败（请求已写入事件通道，柜台结果可能只是晚到）', () => {
@@ -545,14 +455,5 @@ describe('orderTicketPlaceErrorText（提交失败的可读原因）', () => {
     expect(orderTicketPlaceErrorText(new TypeError('Failed to fetch')))
       .toBe('提交失败：无法连接服务')
     expect(orderTicketPlaceErrorText(undefined)).toBe('提交失败：无法连接服务')
-  })
-})
-
-describe('orderTicketSnapshotLabel（持仓截面时间戳）', () => {
-  it('本地时钟 HH:MM:SS，个位补零', () => {
-    expect(orderTicketSnapshotLabel(new Date(2026, 11, 1, 9, 5, 7)))
-      .toBe('截至 09:05:07')
-    expect(orderTicketSnapshotLabel(new Date(2026, 11, 1, 23, 59, 59)))
-      .toBe('截至 23:59:59')
   })
 })
