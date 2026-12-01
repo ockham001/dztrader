@@ -157,10 +157,19 @@ void f() {
                       "Td connect timeout notify failed.");
 }
 """,
-    "multiline_offset3_unchecked": """\
+    "multiline_offset3_bad": """\
 void f() {
     push_notification(notif,
                       connect_timeout_message(std::string(kConnectTimeoutReason)),
+                      std::string(kSecondReason),
+                      "Td connect timeout notify failed.");
+}
+""",
+    "multiline_offset4_unchecked": """\
+void f() {
+    push_notification(notif,
+                      connect_timeout_message(std::string(kConnectTimeoutReason)),
+                      std::string(kFirstReason),
                       std::string(kSecondReason),
                       "Td connect timeout notify failed.");
 }
@@ -480,10 +489,17 @@ class PushNotificationProseTest(unittest.TestCase):
         self.assertIn("mini.cpp:4:", result.stdout)
         self.assertIn("log-format/prose-case", result.stdout)
 
+    def test_multiline_prose_at_lookahead_third_continuation(self) -> None:
+        # 上限边界（正）：第 3 个续行的 prose 仍在扫描窗内（#561 把窗口 2 行提到 3 行，
+        # 因为 clang-format 会把长 fprintf 排成「调用行 / 字体串行 / 实参行」三行形态）。
+        result = run_checker(SAMPLES["multiline_offset3_bad"])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("log-format/prose-case", result.stdout)
+
     def test_multiline_prose_beyond_lookahead_window_is_known_gap(self) -> None:
-        # 上限边界（已知漏检）：第 3 个续行在 MAX_CALL_LOOKAHEAD_LINES 窗外 —— 钉住边界，
-        # 扩窗时同步改本用例与脚本注释
-        result = run_checker(SAMPLES["multiline_offset3_unchecked"])
+        # 上限边界（已知漏检）：第 4 个续行在 MAX_CALL_LOOKAHEAD_LINES 窗外 —— 钉住边界，
+        # 扩窗时同步改本用例与脚本注释（#561 就是这样把 2 提到 3 的）
+        result = run_checker(SAMPLES["multiline_offset4_unchecked"])
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("no log-format violations", result.stderr)
 

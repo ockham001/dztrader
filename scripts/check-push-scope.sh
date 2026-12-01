@@ -224,11 +224,18 @@ FAKE_GH
         git -C "$merged_tmp" merge -q --no-edit --no-ff main
     ) >/dev/null 2>&1
 
-    _st_merged_case() {  # <名称> <main-ref 环境值> <期望 rc> <期望输出片段>
+    _st_merged_case() {  # <名称> <main-ref 环境值|""=不设env走默认路径> <期望 rc> <期望输出片段>
         local name="$1" mainref="$2" want_rc="$3" want_frag="$4" got_rc got_out
-        got_out="$( cd "$merged_tmp" && PUSH_SCOPE_ALLOW_CI_BUSY=1 DZ_PUSH_SCOPE_MAIN_REF="$mainref" \
-            bash "$merged_tmp/scripts/check-push-scope.sh" 999 \
-            --base refs/remotes/feat/issue-999-x --head HEAD 2>&1 )"
+        if [ -z "$mainref" ]; then
+            # 不设 DZ_PUSH_SCOPE_MAIN_REF：走生产默认路径（只认 refs/remotes/origin/main）
+            got_out="$( cd "$merged_tmp" && PUSH_SCOPE_ALLOW_CI_BUSY=1 \
+                bash "$merged_tmp/scripts/check-push-scope.sh" 999 \
+                --base refs/remotes/feat/issue-999-x --head HEAD 2>&1 )"
+        else
+            got_out="$( cd "$merged_tmp" && PUSH_SCOPE_ALLOW_CI_BUSY=1 DZ_PUSH_SCOPE_MAIN_REF="$mainref" \
+                bash "$merged_tmp/scripts/check-push-scope.sh" 999 \
+                --base refs/remotes/feat/issue-999-x --head HEAD 2>&1 )"
+        fi
         got_rc=$?
         if [ "$got_rc" != "$want_rc" ]; then
             echo "selftest FAIL merged-$name: expected rc=$want_rc, got rc=$got_rc" >&2
@@ -252,15 +259,15 @@ FAKE_GH
     # 用一个确实不存在的 ref -> MAIN_REF 留空 -> #246 不再被跳过 -> 应以「missing #999」拦截。
     _st_merged_case "no-main-ref-falls-back-to-strict" "refs/heads/definitely-absent" 1 "missing #999"
 
-    # 另一条性质：**本地 main 不得被当成「已发布」**。临时仓库里本地 main 指向含 #246 的
-    # 提交，但 origin/main 若不存在，那些 commit 就没发布过 -> 必须拦截（不得跳过）。
+    # 另一条性质（**必须走默认路径**，不能靠 env 指定不存在的 ref 来模拟）：
+    # **本地 main 不得被当成「已发布」**。删掉 origin/main 后，本地 main 上那笔 #246
+    # 从未发布过 -> 默认路径必须拦截。这条用例与上一条的区别正是「是否设 env」：
+    # 上一条测「显式给了个坏 ref」，这条测「生产默认路径在没有 origin/main 时的行为」。
     (
         cd "$merged_tmp" || exit 1
-        # 只保留本地 main 分支（origin/main 已在上面用例里被显式指定为别的 ref，
-        # 这里确保默认路径下 origin/main 真的不可解析）
         git update-ref -d refs/remotes/origin/main 2>/dev/null || true
     ) >/dev/null 2>&1
-    _st_merged_case "local-main-is-not-published" "refs/heads/definitely-absent" 1 "missing #999"
+    _st_merged_case "local-main-is-not-published" "" 1 "missing #999"
 
     rm -rf "${merged_tmp:?}"
 

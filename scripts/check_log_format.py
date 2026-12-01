@@ -136,7 +136,11 @@ MAX_NOTIFY_VAR_STATEMENT_LINES = 12
 # 跨行 lookahead 上限：调用实参表最多向后看这么多行（扫描窗 = 调用行 + 后续该数行）。
 # 有上限是为了防「括号永不闭合」的宏/语法错误把扫描拖到很远、误抓无关字面量；#493/#506
 # 的站点都只跨一行，上限 2 行留了重排余量。
-MAX_CALL_LOOKAHEAD_LINES = 2
+# 跨行上限（#561）：日志站点的字面量通常在起始行或紧邻下一行（#493/#506 实测只跨一行），
+# 但 `clang-format` 对长 fprintf 会排成「调用行 / 字体串行 / 实参行」三行形态——
+# `std::fprintf(stderr,` 后面换行再写格式串，2 行窗口就抽不到字面量、整条漏检。
+# 3 行覆盖该形态，仍远小于「把下一行别的语句字面量当成本调用」的风险距离。
+MAX_CALL_LOOKAHEAD_LINES = 3
 
 # 字符串字面量提取：从调用起始处找第一个 "..." （支持转义）
 STRING_LITERAL_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
@@ -177,7 +181,16 @@ BANNER_RE = re.compile(r'^={5,}|^-{5,}|\*{5,}')
 # 不在机械规则内」的既定口径。纳入规则的 key，其全部现存站点在启用时都已核对过取值来源
 # （见 #266 issue 的 AC）。
 FREE_TEXT_KEYS = ("error", "err", "detail", "msg", "exception", "what", "text")
-UNQUOTED_FREE_TEXT_RE = re.compile(r'(?<![\w"])(' + "|".join(FREE_TEXT_KEYS) + r')=\{\}')
+# 两种占位符形态都要抓：spdlog/std::format 用 `{}`，printf 系用 `%s`（#561）。
+# 只抓 `{}` 时，`std::fprintf(stderr, "... msg=%s", ...)` 的同类违规会零命中——
+# 本票审查实测：改了 `msg=%s` 的引号，但 R6 对 `%s` 形态根本不报，等于规则没生效。
+UNQUOTED_FREE_TEXT_RE = re.compile(r'(?<![\w"])(' + "|".join(FREE_TEXT_KEYS) + r')=(?:\{\}|%s)')
+
+# printf 系调用可能跨行（`std::fprintf(stderr,\n "..."`），而通用实参抽取只看
+# MAX_CALL_LOOKAHEAD_LINES 行——`std::fprintf(stderr, ` 后换行再写字体串的形态会漏抽。
+# 用一条专用正则直接取「fprintf(stderr, 之后的首个字符串字面量」，跨行也成立。
+FPRINTF_FMT_RE = re.compile(
+    r'\bstd::fprintf\s*\(\s*stderr\s*,\s*"((?:[^"\\]|\\.)*)"', re.S)
 
 # selftest 样本：(文本, 期望违规规则集合)。精确集合相等——既挡漏报，也挡「塌缩成永远报
 # 同一条」的退化（与 check_json_vendor_version.py 同一套做法）。
@@ -187,9 +200,14 @@ SELFTEST_CASES: list[tuple[str, set[str]]] = [
     ("query failed | error={}", {"log-format/unquoted-free-text"}),
     ("io failed | detail={} msg={}", {"log-format/unquoted-free-text"}),
     ("cerr path | err={}", {"log-format/unquoted-free-text"}),
+    # printf 系（#561）：`%s` 与 `{}` 是同一条 R6 的两种占位符形态。
+    # 只认 `{}` 时 `std::fprintf(stderr, "... msg=%s", ...)` 零命中，等于规则没生效。
+    ("fprintf path | msg=%s", {"log-format/unquoted-free-text"}),
+    ("fprintf path | error=%s detail=%s", {"log-format/unquoted-free-text"}),
     # 已经合规
     ('db open failed | path={} error="{}"', set()),
     ('failed | error="{}" detail="{}"', set()),
+    ('fprintf path | msg="%s"', set()),
     # **排除**的 key：枚举标识符与自由文本混用，静态不可判定 —— 现实证据见
     # bar_strategy_position_test.cpp 的 `reason=negative_volume` 断言
     ("intent rejected | instrument={} intent={} reason={}", set()),
@@ -250,10 +268,11 @@ def _argument_span(lines: list[str], idx: int, start: int,
     不会被误当成本调用的文案（#506 审查 finding 1）。
     字符串字面量内部的括号不参与计数；调用自己的 '(' 已被调用正则匹配吃掉，从 1 起算。
 
-    `max_lines` 由调用方给：日志站点的字面量总在调用起始行或紧邻下一行（#493/#506 实测
-    只跨一行，2 行留重排余量）；通知正文可以是 `std::string("...") + a + b` 这类长表达式
-    （`shm_manager.cpp` 的多行形态），要更宽的窗。两处共用同一份实现——body 逐行相同、
-    只有这个常数不同，分别维护必然分叉（review-checklist §2.4）。
+    `max_lines` 由调用方给。默认 `MAX_CALL_LOOKAHEAD_LINES`（3）覆盖 #493/#506 的实测
+    形态与 clang-format 的长 fprintf 三行排布（调用行 / 字体串行 / 实参行，见该常数注释）；
+    通知正文可以是 `std::string("...") + a + b` 这类长表达式（`shm_manager.cpp` 的多行
+    形态），要更宽的窗。两处共用同一份实现——body 逐行相同、只有这个常数不同，分别维护
+    必然分叉（review-checklist §2.4）。
     """
     text = "\n".join(lines[idx:idx + max_lines + 1])
     depth = 1
