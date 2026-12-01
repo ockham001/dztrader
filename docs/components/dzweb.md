@@ -89,6 +89,7 @@ master 是唯一发起方（周期 `check_interval_min` tick / `preload_points` 
 - **已知限制**：`td_recent` 有界（300 条/账户，四类事件共享），dzweb 重启后为空——记录基线以 REST 为准，补发只是收敛窗口内的加速；帧可能先于库提交到达（异步持久化），同一记录由前端按 `seq` 合并（契约 webui-ws §5）。持仓/资金帧只在账户 Ready 之后转发——登录查询阶段（Ready 前）产生的快照帧不进补发环，前端靠 Ready 后的 REST 基线拿到同一批数据；资金快照由 td 按事件 / UI 手动刷新更新（ADR 0055；每行刷新按钮见契约 rest §2.9.11），经既有 `td_trading_account` 推送，dzweb 不参与查询调度。
 
 - **手动刷新（ADR 0055）**：`POST /api/td/trading_accounts/{account_id}/refresh` 写 `DZ_FRAME_TD_REFRESH_REQ`（契约 rest §2.9.11 / td-refresh）；dzweb 只做预检与写帧，不查库、不返回数据；结果经 WS `td_trading_account` 到达。
+- **手工下单（ADR 0066 / #551）**：`POST /api/td/orders` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，payload `DzOrderReq`，契约 rest §2.9.12 / td-order）。这是 dzweb 作为**第二个合法报单发送方**（此前只有策略进程）——按 payload `account_id` 归属路由，不需要知道网关进程名。`order_id` 由跨进程共享计数器 `shm::OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`，master 启动按交易库 `MAX(order_id)+1` 播种）分配，dzweb 只 `generate()`、不自建计数器（主进程 `main.cpp` 与策略 SDK 同一份计数器实例）。预检与资金刷新共用一个纯函数守卫（`td_session_guard.h` 的 `evaluate_td_account_online_guard`：注册表 → 网关已注册且 Running → 账户在线 → 写通道就绪），错误码与刷新端点完全一致——**不存在第二套判定**。响应只表示已写入事件通道，柜台接受/拒绝都经 WS `td_order_report` 异步到达并落交易库；dzweb 不等待、不查库、不返回委托行。
 
 ### 统计计数器（#247，契约 rest §2.9.5）
 

@@ -12,6 +12,7 @@
 #include "ready_shm_fixture.h"
 #include "td_account_registry.h"
 #include "td_domain_service.h"
+#include "td_write_endpoint_fixture.h"
 
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
@@ -73,37 +74,19 @@ protected:
                                          shm_writer_);
     }
 
-    /// 目标网关注册 + Running（契约 rest §2.9.11 预检 3）。
+    /// 目标网关注册 + Running（共享实现见 td_write_endpoint_fixture.h）。
     void prime_gateway(const std::string& gateway) {
-        nlohmann::json configs = nlohmann::json::object();
-        configs[gateway] = nlohmann::json{
-            {"args", nlohmann::json::array()},
-            {"env", nlohmann::json::object()},
-            {"restart",
-             nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
-        process_mirror_->update_process_configs(configs);
-        dztrader::platform::ProcessStatus status;
-        status.name = gateway;
-        status.state = dztrader::platform::ChildState::Running;
-        process_mirror_->update_status(gateway, status);
+        test::prime_td_gateway_running(*process_mirror_, gateway);
     }
 
     /// 账户写进注册表（等价收到配置帧，契约 td-config §5）。
     void seed_account(const std::string& gateway, const std::string& account_id) {
-        registry_->reconcile_gateway(gateway, {TdAccountRegistryEntry{.account_id = account_id,
-                                                                      .gateway = gateway,
-                                                                      .account_name = "",
-                                                                      .enabled = true}});
-        registry_->note_config_frame_received();
+        test::seed_td_registry_account(*registry_, gateway, account_id);
     }
 
     /// 账户 Ready（在线集合来源，契约 rest §2.9.1）。
     void mark_ready(const std::string& account_id) {
-        DzAccountStatus status{};
-        dztrader::copy_string(status.account_id, account_id.c_str(), true);
-        status.state = DZ_ACCOUNT_READY;
-        status.date = 20735;
-        domain_->on_account_status(status);
+        test::mark_td_account_ready(*domain_, account_id);
     }
 
     /// 任意已认证用户（非 admin）请求：认证由 JWT advice 层负责，这里只注入 user_id。

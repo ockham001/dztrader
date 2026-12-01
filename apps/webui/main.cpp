@@ -7,6 +7,7 @@
 #include <dztrader/log/log.h>
 #include <dztrader/platform/log_config.h>
 #include <dztrader/shm/channel_meta.h>
+#include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
@@ -450,10 +451,23 @@ int main(int argc, char* argv[]) {
     // 注入后立即触发一次重算（此时无在线账户 → 全 0 且 ready，stats 不返回 not_ready）。
     auto td_stats_query = std::make_shared<dztrader::webui::TdStatsQuery>(trade_db_path_cb);
     td_domain->set_stats_query(td_stats_query);
+    // 手工下单的委托编号（契约 rest §2.9.12 预检 4）：跨进程共享计数器，master 启动时已按
+    // 交易库 MAX(order_id)+1 播种（ADR 0041 §6）。dzweb 只 open_or_create + generate，
+    // **不自建计数器**。打开失败 → 空 shared_ptr，下单端点回 503（不降级本地分配）。
+    std::shared_ptr<dztrader::shm::OrderIdMeta> order_id_meta;
+    try {
+        order_id_meta = std::make_shared<dztrader::shm::OrderIdMeta>(
+            dztrader::shm::OrderIdMeta::open_or_create(dztrader::CHANNEL_NAME_ORDER_ID, shm_dir));
+        SPDLOG_INFO("order id counter opened | channel={} current={}",
+                    dztrader::CHANNEL_NAME_ORDER_ID, order_id_meta->current());
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("order id counter open failed, manual orders disabled | error=\"{}\"",
+                     e.what());
+    }
     // 账户注册表参与持仓/资金的账户全集（契约 rest §2.9.1 第三源）
     drogon::app().registerController(std::make_shared<dztrader::webui::TdCtrl>(
         repo, td_domain, td_query, td_trades_query, td_positions_query, td_trading_accounts_query,
-        td_account_registry, process_mirror, shm_writer));
+        td_account_registry, process_mirror, shm_writer, order_id_meta));
     // 账户注册表读端点 + 账户配置写端点（契约 rest §2.9.7/§2.9.9）
     drogon::app().registerController(std::make_shared<dztrader::webui::TdAccountCtrl>(
         repo, td_account_registry, process_mirror, shm_writer));
