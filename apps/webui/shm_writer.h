@@ -5,7 +5,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <dztrader/core/core_struct.h>  // DzOrderReq（TD_ORDER_REQ basic 帧 payload）
+#include <dztrader/core/core_struct.h>  // DzOrderReq / DzOrderCancelReq（basic 帧 payload）
 #include <dztrader/shm/writer.h>
 #include <dztrader/platform/process.h>
 

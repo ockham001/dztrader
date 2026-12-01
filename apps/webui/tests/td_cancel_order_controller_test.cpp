@@ -6,8 +6,19 @@
  * 真账户注册表 + 进程镜像做预检，真 platform.db 做 admin 判定。
  *
  * 断言 HTTP 语义（200/400/403/404/409/503）、**写出的撤单帧 payload 与路径/请求体一致**、
- * 预检失败时一帧不写，以及契约 §2.9.13「未知委托编号」的取舍 —— 不查库、不校验委托存在，
- * 未知编号同样 200 + 写帧（静默由 td 侧承担）。
+ * 预检失败时一帧不写，以及契约 §2.9.13「不可撤 / 未知委托编号」的取舍 —— 不查库、不校验
+ * 委托存在，未知编号同样 200 + 写帧（静默由 td 侧承担）。
+ *
+ * fixture 骨架与 `td_place_order_controller_test` 有重叠但**不抽公共基类**（unit-test-standard
+ * §5.2/§5.4 要求注明不抽理由）：真正共享的预检播种已抽在 `td_write_endpoint_fixture.h`
+ * （见其顶注「自由函数而非 fixture 基类」的既有决策）；两个用例的成员与断言对象不同——
+ * 下单用例需要 `OrderIdMeta` 与编号断言，撤单用例刻意**不装配**它（撤单不分配/不消耗编号），
+ * 抽成基类只会把 `OrderIdMeta` 耦合进撤单用例。`NullBroadcaster` / `capture_*_frame` 沿用
+ * 本目录既有 controller 测试的 TU 内局部写法。
+ *
+ * 未覆盖分支：写帧失败 503（`{"error":"shm write failed"}`）无用例——定长 struct 帧无法像
+ * JSON 帧那样用超大 payload 撑爆 page_size 构造失败；写通道不可用的 503 由
+ * `ShmWriterNotReadyReturns503` 覆盖。与下单端点同一已知缺口。
  */
 
 #include "td_data_controller.h"
@@ -89,7 +100,9 @@ protected:
 
     void rebuild_ctrl() { ctrl_ = make_ctrl(domain_); }
 
-    /// 撤单端点只依赖前半段依赖（不装配委托编号计数器：撤单不分配编号）。
+    /// 撤单端点只依赖前半段依赖（**不装配委托编号计数器**：撤单不分配编号）。本文件所有用例
+    /// 都经此构造（`order_id_meta` 恒为 nullptr），因此 200 用例同时证明撤单项不依赖、也不
+    /// 消耗编号计数器。
     std::shared_ptr<TdCtrl> make_ctrl(std::shared_ptr<TdDomainService> domain) {
         return std::make_shared<TdCtrl>(repo_, std::move(domain), /*orders=*/nullptr,
                                         /*trades=*/nullptr, /*positions=*/nullptr,
@@ -203,8 +216,8 @@ TEST_F(TdCancelOrderControllerTest, LargeOrderIdIsCarriedVerbatim) {
     EXPECT_STREQ(frame.payload.account_id, "acc_a");
 }
 
-// 契约 §2.9.13「未知委托编号」：端点不查库、不校验委托存在与归属 —— 未知编号也 200 + 写帧，
-// 静默由 td 侧承担（无定位上下文 → WARN，不回报、不进消息中心）。
+// 契约 §2.9.13「不可撤 / 未知委托编号」：端点不查库、不校验委托存在与归属 —— 未知编号也 200 +
+// 写帧， 静默由 td 侧承担（无定位上下文 → WARN，不回报、不进消息中心）。
 TEST_F(TdCancelOrderControllerTest, UnknownOrderIdIsAcceptedWithoutPreQuery) {
     prime_ready_account();
 

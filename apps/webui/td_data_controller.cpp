@@ -158,15 +158,6 @@ std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
     return value;
 }
 
-/// 契约 rest §2.9.13 请求体解析：只接受 object 且 `account_id` 存在、是 string、非空、
-/// ≤ `DzAccountId` 容量 − 1。撤单帧只需要账户 + 既有委托编号，`account_id` 只用于路由/预检。
-std::optional<std::string> parse_cancel_order_body(const nlohmann::json& body) {
-    if (!body.is_object()) {
-        return std::nullopt;
-    }
-    return read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
-}
-
 }  // namespace
 
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,
@@ -185,6 +176,17 @@ drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnl
     return err->code.empty()
                ? error_response(err->status, std::string(err->error))
                : error_with_code(err->status, std::string(err->error), std::string(err->code));
+}
+
+drogon::HttpResponsePtr TdCtrl::check_account_online(std::string_view account_id,
+                                                     std::string_view action) {
+    // 前置：domain_ 非空（三个调用点都在装配判空之后调用）。
+    const auto online = domain_->online_accounts();
+    const bool account_online = std::find(online.begin(), online.end(), account_id) != online.end();
+    const auto guard = evaluate_td_account_online_guard(
+        registry_.get(), process_mirror_.get(), account_id, account_online,
+        shm_writer_ != nullptr && shm_writer_->is_ready());
+    return account_online_guard_error_response(guard, action, std::string(account_id));
 }
 
 void TdCtrl::get_orders(const drogon::HttpRequestPtr& req,
@@ -320,15 +322,9 @@ void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
         return;
     }
-    const auto online = domain_->online_accounts();
-    const bool account_online = std::find(online.begin(), online.end(), account_id) != online.end();
-    // 预检唯一实现见 td_session_guard.h（注册表 → 网关 → 在线 → 写通道），错误回应同样
-    // 只有一份（account_online_guard_error_response），与手工下单端点共用。
-    const auto guard = evaluate_td_account_online_guard(
-        registry_.get(), process_mirror_.get(), account_id, account_online,
-        shm_writer_ != nullptr && shm_writer_->is_ready());
-    if (auto err = account_online_guard_error_response(guard, "td refresh trading account rejected",
-                                                       account_id);
+    // 预检 2–5（§2.9.11）：账户在线守卫。唯一实现在 td_session_guard.h；调用与错误回应同样
+    // 只有一份（check_account_online），与手工下单 / 手工撤单端点共用。
+    if (auto err = check_account_online(account_id, "td refresh trading account rejected");
         err != nullptr) {
         callback(err);
         return;
@@ -373,21 +369,14 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
         return;
     }
-    // 预检 3：账户在线守卫（与资金刷新端点**同一实现** + 同一套错误映射，
+    // 预检 4（§2.9.12）：账户在线守卫（与资金刷新端点**同一实现** + 同一套错误映射，
     // 契约 rest §2.9.11 与 §2.9.12 明确要求不得出现第二套判定）。
-    const auto online = domain_->online_accounts();
-    const bool account_online =
-        std::find(online.begin(), online.end(), input->account_id) != online.end();
-    const auto guard = evaluate_td_account_online_guard(
-        registry_.get(), process_mirror_.get(), input->account_id, account_online,
-        shm_writer_ != nullptr && shm_writer_->is_ready());
-    if (auto err = account_online_guard_error_response(guard, "td place order rejected",
-                                                       input->account_id);
+    if (auto err = check_account_online(input->account_id, "td place order rejected");
         err != nullptr) {
         callback(err);
         return;
     }
-    // 预检 4：委托编号。跨进程共享计数器（master 按交易库 MAX(order_id)+1 播种）。
+    // 预检 5：委托编号。跨进程共享计数器（master 按交易库 MAX(order_id)+1 播种）。
     // 计数器未装配即视同写通道不可用：**503，不降级到本地分配**（契约 rest §2.9.12）。
     if (!order_id_meta_) {
         SPDLOG_ERROR("td place order rejected: order id meta not available | account={}",
@@ -411,7 +400,7 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
     order_req.price_type = DZ_PRICE_LIMIT;
     order_req.position_effect = input->position_effect;
 
-    // 预检 5：写帧失败 → 503（不带 code）。order_id 已消耗，不回收——计数器只增不减
+    // 预检 6：写帧失败 → 503（不带 code）。order_id 已消耗，不回收——计数器只增不减
     // 是既有语义（ADR 0041 §6），空洞无害。
     if (!shm_writer_->write_td_order_req(order_req)) {
         SPDLOG_ERROR("td place order dispatch failed | account={} order_id={}", input->account_id,
@@ -442,9 +431,12 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
     std::optional<std::string> account_id;
     if (order_id.has_value()) {
         try {
-            account_id = parse_cancel_order_body(nlohmann::json::parse(req->getBody()));
+            const auto body = nlohmann::json::parse(req->getBody());
+            if (body.is_object()) {
+                account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+            }
         } catch (const std::exception&) {
-            account_id.reset();
+            // 非法 JSON → account_id 保持 nullopt（400）
         }
     }
     if (!order_id.has_value() || !account_id.has_value()) {
@@ -458,17 +450,9 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
         return;
     }
-    // 预检 3：账户在线守卫（与资金刷新 / 手工下单**同一实现** + 同一套错误映射，
+    // 预检 4（§2.9.13）：账户在线守卫（与资金刷新 / 手工下单**同一实现** + 同一套错误映射，
     // 契约 rest §2.9.13 明确要求不得出现第二套判定）。
-    const auto online = domain_->online_accounts();
-    const bool account_online =
-        std::find(online.begin(), online.end(), *account_id) != online.end();
-    const auto guard = evaluate_td_account_online_guard(
-        registry_.get(), process_mirror_.get(), *account_id, account_online,
-        shm_writer_ != nullptr && shm_writer_->is_ready());
-    if (auto err =
-            account_online_guard_error_response(guard, "td cancel order rejected", *account_id);
-        err != nullptr) {
+    if (auto err = check_account_online(*account_id, "td cancel order rejected"); err != nullptr) {
         callback(err);
         return;
     }
@@ -478,7 +462,7 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
     cancel_req.order_id = *order_id;
     copy_string(cancel_req.account_id, account_id->c_str(), true);
 
-    // 预检 4：写帧失败 → 503（不带 code）。
+    // 预检 5：写帧失败 → 503（不带 code）。
     if (!shm_writer_->write_td_order_cancel_req(cancel_req)) {
         SPDLOG_ERROR("td cancel order dispatch failed | account={} order_id={}", *account_id,
                      *order_id);

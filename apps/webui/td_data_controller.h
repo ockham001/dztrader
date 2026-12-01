@@ -149,7 +149,7 @@ public:
     /// 预检：admin(403 `admin_required`) → 路径/body(400) → 账户在线守卫（404/409/503，与
     /// 下单/刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true}` 只表示已写入事件通道，
     /// 结果经 WS `td_order_report` 状态转已撤异步到达（**无独立确认帧**）；不查库、不校验
-    /// 委托存在与归属（未知编号由 td 本地失败，契约 §2.9.13「未知委托编号」）。
+    /// 委托存在与归属（未知编号与外部单由 td 本地失败，契约 §2.9.13「不可撤 / 未知委托编号」）。
     void cancel_order(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                       const std::string& order_id);
@@ -163,6 +163,14 @@ private:
     /// @return nullptr = 守卫通过（无可回应）
     static drogon::HttpResponsePtr account_online_guard_error_response(
         TdAccountOnlineGuard guard, std::string_view action, const std::string& account_id);
+
+    /// 账户在线守卫的**调用 + 失败回应**（三个写端点共用）：返回 nullptr = 通过。
+    /// 把「查在线集合 → 纯函数判定 → 错误映射」串在这里，避免 refresh / orders / cancel
+    /// 三个 handler 各抄一遍同形块（守卫本身与错误映射的唯一实现在 `td_session_guard.h`）。
+    /// 前置：`domain_` 非空（调用方先判装配）。
+    /// @param action 日志 prose 前缀（如 `td cancel order rejected`），保持各端点可辨识
+    drogon::HttpResponsePtr check_account_online(std::string_view account_id,
+                                                 std::string_view action);
 
     /// 账户注册表账户集合（契约 rest §2.9.1 第三源）；未装配 = 空集合（两源兜底）。
     [[nodiscard]] std::vector<std::string> registry_accounts() const {
