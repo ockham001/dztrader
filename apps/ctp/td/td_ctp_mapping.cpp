@@ -144,9 +144,10 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
         case DZ_PRICE_LIMIT:
             // GFD 只支持「任何数量」(#559): 「当日有效 + 最小数量(MV)」不是交易所支持的
             // 组合, 会让每一笔限价单被交易所拒绝 (`79:已撤单报单被拒绝SHFE:不被支持的报单
-            // 类型`, 委托直接落成已撤、且没有 OrderSysID). 四种价格类型的组合已在
-            // simnow 实盘逐一对过四个交易所: GFD+AV / IOC+AV / IOC+MV / IOC+CV 全部可用,
-            // GFD+MV 与 GFD+CV 被拒. CTP 原文限价单示例同样是 GFD+AV.
+            // 类型`), 委托直接落成已撤、且没有 OrderSysID.
+            // 实盘证据 (2026-12-01 simnow): GFD+AV / GFD+MV / GFD+CV / IOC+AV / IOC+MV /
+            // IOC+CV 六种组合在 SHFE 上逐一试过, 只有 GFD+MV 与 GFD+CV 被拒; GFD+AV 另在
+            // CFFEX / DCE / CZCE 上确认可挂. 详见 td_ctp_mapping_test 的组合矩阵用例.
             r.limit_price_type = THOST_FTDC_OPT_LimitPrice;
             r.time_condition = THOST_FTDC_TC_GFD;
             r.volume_condition = THOST_FTDC_VC_AV;  // 任何数量 (允许部分成交)

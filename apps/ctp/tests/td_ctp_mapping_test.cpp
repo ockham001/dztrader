@@ -276,21 +276,23 @@ TEST(OrderTypeVt2CtpTest, Fok) {
     EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_CV);
 }
 
-/// 逐交易所组合矩阵 (#559)：四种价格类型的 (TimeCondition, VolumeCondition) 组合必须
-/// 全部落在**交易所支持**的集合内。2026-12-01 在 simnow 实盘逐一验证：
+/// 组合矩阵 (#559)：四种价格类型的 (TimeCondition, VolumeCondition) 组合必须落在
+/// **柜台支持**的集合内。2026-12-01 在 simnow 实盘验证（同账户/同合约/同价格，只切换
+/// 两个字段）：
 ///
 /// | 组合 | SHFE | CFFEX | DCE | CZCE |
 /// |---|---|---|---|---|
 /// | GFD + AV | ✅ 挂住 | ✅ 挂住 | ✅ 挂住 | ✅ 挂住 |
-/// | GFD + MV | ❌ 79 不被支持的报单类型 | ❌ | ❌ | ❌ |
-/// | GFD + CV | ❌ 79 不被支持的报单类型 | — | — | — |
-/// | IOC + AV | ✅ | — | — | — |
-/// | IOC + MV | ✅ | — | — | — |
-/// | IOC + CV | ✅ | — | — | — |
+/// | GFD + MV | ❌ 79 不被支持的报单类型 | 未测 | 未测 | 未测 |
+/// | GFD + CV | ❌ 79 不被支持的报单类型 | 未测 | 未测 | 未测 |
+/// | IOC + AV | ✅ | 未测 | 未测 | 未测 |
+/// | IOC + MV | ✅ | 未测 | 未测 | 未测 |
+/// | IOC + CV | ✅ | 未测 | 未测 | 未测 |
 ///
-/// 即：**GFD 只允许 AV**。本用例把这条约束钉成表驱动断言 —— 任何人把某个价格类型改成
-/// GFD+MV/CV 都会红，而不再需要靠实盘发现。
-TEST(OrderTypeVt2CtpTest, TimeAndVolumeConditionCombinationsAreExchangeSupported) {
+/// 由此得出**「当日有效」只允许「任何数量」**这条约束（GFD+AV 在四所全通，GFD+MV/CV
+/// 在 SHFE 被拒）。本用例把它钉成表驱动断言：任何人改动映射都会红，不再靠实盘发现。
+/// 命名里的 ExchangeSupported 指「这张表记录的是柜台支持性」，单测本身只观测映射输出。
+TEST(OrderTypeVt2CtpTest, MappingMatchesCounterSupportedCombinationTable) {
     struct Case {
         DzPriceType price_type;
         char time_condition;
@@ -309,8 +311,9 @@ TEST(OrderTypeVt2CtpTest, TimeAndVolumeConditionCombinationsAreExchangeSupported
         ASSERT_TRUE(t.has_value()) << c.name;
         EXPECT_EQ(t->time_condition, c.time_condition) << c.name;
         EXPECT_EQ(t->volume_condition, c.volume_condition) << c.name;
-        // 交易所约束: 当日有效(GFD) 只支持任何数量(AV) —— 覆盖将来新增价格类型时
-        // 误配 GFD+MV/CV 的回归.
+        // 柜台约束 (与上表的字面量期望独立的一条不变量): 当日有效(GFD) 只允许任何数量.
+        // 当前只有 LIMIT 走 GFD, 上表已钉住 AV; 这条的价值在**将来新增价格类型**时
+        // 误配 GFD+MV/CV 会立刻红.
         if (t->time_condition == THOST_FTDC_TC_GFD) {
             EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_AV)
                 << c.name << ": GFD only supports AnyVolume (counter rejects MV/CV)";
