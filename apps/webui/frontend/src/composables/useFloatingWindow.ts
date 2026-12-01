@@ -31,7 +31,7 @@ import {
   type Size,
 } from './floatingWindow'
 
-/** 默认位置（右上角）；`resetPosition` 用它——重置必须忽略记忆位置，理由见调用点 */
+/** 默认位置（居中偏上）；`resetPosition` 用它——重置必须忽略记忆位置，理由见调用点 */
 export { defaultPosition }
 
 /** localStorage 键前缀。改它会静默丢掉所有用户位置，因此只在语义变化时改。 */
@@ -81,7 +81,7 @@ function writeStoredPosition(tier: FloatingTier, point: Point): void {
 /**
  * 首次打开时的位置：优先记忆位置，否则默认位置。
  *
- * 调用方传入当前尺寸与视口，因为「默认位置」依赖二者（右上角）；记忆位置则由
+ * 调用方传入当前尺寸与视口，因为「默认位置」依赖二者（居中偏上）；记忆位置则由
  * `clampToViewport` 在应用时兜住（窗口变小后旧位置可能越界）。
  */
 export function initialPosition(tier: FloatingTier, size: Size, viewport: Size): Point {

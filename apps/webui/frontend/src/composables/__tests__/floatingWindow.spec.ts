@@ -179,19 +179,34 @@ describe('位置记忆（#552 AC「关闭再打开，位置恢复」）', () => 
   })
 })
 
-describe('defaultPosition', () => {
-  it('落在右上角且不越界', () => {
+describe('defaultPosition（首次打开的位置，用户 2026-12-01 选定居中偏上）', () => {
+  it('水平居中', () => {
     const p = defaultPosition(SIZE, VIEWPORT)
-    expect(p.x).toBeGreaterThan(0)
-    expect(p.x + SIZE.width).toBeLessThanOrEqual(VIEWPORT.width)
-    expect(p.y).toBeGreaterThanOrEqual(0)
-    // 不能贴着标题栏（y 不能是 0，否则与浏览器 chrome 打架）
-    expect(p.y).toBeLessThan(VIEWPORT.height / 2)
+    // 左右留白相等（允许 1px 取整误差）
+    const left = p.x
+    const right = VIEWPORT.width - (p.x + SIZE.width)
+    expect(Math.abs(left - right)).toBeLessThanOrEqual(1)
   })
 
-  it('小视口下不会给出负 x（Math.max 兜底）', () => {
+  it('靠上但不是贴顶（y 是视口高度的一小段）', () => {
+    const p = defaultPosition(SIZE, VIEWPORT)
+    expect(p.y).toBeGreaterThan(0)
+    expect(p.y).toBeLessThan(VIEWPORT.height / 2)
+    // 落在上 1/4 区域内：够显眼但不挡主体内容中段
+    expect(p.y).toBeLessThan(VIEWPORT.height / 4)
+  })
+
+  it('不越出视口右/下边界', () => {
+    const p = defaultPosition(SIZE, VIEWPORT)
+    expect(p.x + SIZE.width).toBeLessThanOrEqual(VIEWPORT.width)
+    expect(p.y + SIZE.height).toBeLessThanOrEqual(VIEWPORT.height)
+  })
+
+  it('小视口下不会给出负 x，也不会贴到 0', () => {
     const p = defaultPosition(SIZE, { width: 300, height: 400 })
     expect(p.x).toBeGreaterThanOrEqual(0)
+    // y 的下限是 FLOATING_MARGIN，不能是 0（会被顶栏/浏览器 chrome 吃掉）
+    expect(p.y).toBeGreaterThan(0)
   })
 })
 

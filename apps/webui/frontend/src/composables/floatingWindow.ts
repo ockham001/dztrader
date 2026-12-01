@@ -182,14 +182,19 @@ export function serializePosition(point: StoredPosition): string {
 }
 
 /**
- * 默认位置：右上角偏内一点，避开侧栏（左侧）与 toast（右下角）与标题栏。
- * 单位仍是视口坐标，最终由 `clampToViewport` 兜住小视口。
+ * 默认位置：**水平居中、靠上**（用户 2026-12-01 在 8081 验收时选定）。
+ *
+ * 为什么不是右上角：默认位置只在**第一次**打开时可见（之后由位置记忆接管），它的作用是
+ * 让用户第一眼看到浮窗并知道它能拖。右上角贴着顶栏与滚动条，容易与 toast（右下）争位置；
+ * 居中偏上落在页面主体上方，最容易被注意到，也不挡左下角的操作区。
+ *
+ * `y` 取视口高度的 12%（而非固定像素）：小视口下不会被顶栏吃掉，大屏下也不会显空旷。
+ * 单位是视口坐标，最终仍由 `clampToViewport` 兜住「浮窗比视口还大」的情形。
  */
 export function defaultPosition(rect: Size, viewport: Size): Point {
-  const margin = 2 * FLOATING_MARGIN + FLOATING_MARGIN
   return {
-    x: Math.max(0, viewport.width - rect.width - margin),
-    y: margin,
+    x: Math.max(0, (viewport.width - rect.width) / 2),
+    y: Math.max(FLOATING_MARGIN, Math.round(viewport.height * 0.12)),
   }
 }
 
