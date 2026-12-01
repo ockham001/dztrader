@@ -354,6 +354,22 @@ Keyboard focus is drawn by exactly **one** rule, in `layout.css`:
 - **Elevation:** the dialog shadow step (24px/64px ink at 14%, plus a 4px/16px contact shadow).
 - **Structure:** header and footer are separated by spacing only — neither gets a `border-bottom`/`border-top`, which is why the dialog reads as one surface rather than three stacked bands.
 - **Scrim:** `.modal-overlay` is a `color-mix()` tint of the page ground at 60% plus `backdrop-filter: blur(4px)`, so the page dissolves rather than simply dimming.
+- **Modal by definition, and it shows:** `aria-modal="true"`, focus moves into the panel on open and returns to the trigger on close, Tab cycles inside the panel, `body` scrolling is locked, and Esc closes only the topmost modal. These five are the definition of a modal here — a floating layer that skips them is not a modal, it is the next section's component.
+
+### Non-modal floating window
+
+The one **non-modal** floating layer in the system (#552). It is a generic container — a title bar, a body slot, and nothing else; what goes inside is the caller's business (the order ticket is the first user, #554).
+
+- **Not a modal, and the three negatives are the definition, not options:** no scrim, no `body` scroll lock, no focus stealing on open. It declares `role="dialog"` **without** `aria-modal` — assistive technology then knows the region exists while the page behind it stays operable. It must not be built on `Modal.vue`: that component owns a singleton focus-trap stack, and wiring a floating layer into it would make one Esc close two layers and would hand focus restoration to the wrong element.
+- **Elevation:** `--shadow-overlay`, never `--shadow-sm/lg/xl`. It floats over dense, variable-brightness tables and must keep a readable edge; the legacy shadow utilities are hardcoded black and were explicitly retired for new floating layers (see Elevation & Depth).
+- **Layer:** `z-index: 600` — above the sidebar (300), topbar (90) and dropdowns (200–210), below the modal scrim (1000) and the toasts (9999). The full band table lives in one place, the header comment of `assets/css/layout.css`; that comment is the registry, and a new floating layer adds its value there rather than inventing a literal. The rule itself: **modal work wins over background chrome, and notifications are always visible** — hence the window sits under both.
+- **Close order ≠ layer order:** "Esc closes the topmost layer" is ordered by *when a layer opened*, not by its z-index, because this window is persistent — it can sit on screen for minutes and a modal may open and close above it. Ordering by z-index would make the next Esc close the window the user is already looking at. The single source for close order is `composables/overlayStack.ts`; modals and this window both register there.
+- **Drag:** Pointer Events with **pointer capture**, not global `mousemove`/`mouseup`. With capture the events stay directed at the handle even when the pointer leaves the window or the browser chrome, so `pointerup` always arrives and a fast drag cannot strand the window mid-flight. The splitter drags elsewhere in the app use global listeners; this component deliberately does not copy them.
+- **Keyboard:** the handle takes focus and arrow keys nudge the window (10px, 50px with Shift), and a reset-position button is always present. A window that can only be moved by mouse would trap keyboard users.
+- **Three forms, one component:** desktop (≥1024) free drag with remembered position; tablet (768–1023) the same window snapping to the left/right edge with ≥44px touch targets; phone (<768) a **bottom sheet** that cannot be dragged freely — it pulls up toward full screen and slides down to collapse. Position memory is keyed by form, not synced across devices: a phone sheet and a desktop window have nothing to share.
+- **Never off-screen:** every move is clamped so at least 48px of the window stays in the viewport, the top edge never goes negative (the title bar is the only drag handle and holds the close button), and a resize re-clamps — otherwise shrinking the window loses the floating layer with no way to bring it back.
+- **Structure:** the title bar holds the title plus reset and close; controls on the handle carry `data-no-drag` so clicking them does not start a drag. On the handle the gutter is `--spacer-8`, the bar is 40px tall, and buttons are 40px square (`--spacer-40`). Content padding is `--spacer-12`. All values are tokens.
+
 
 ### Notifications (toasts)
 

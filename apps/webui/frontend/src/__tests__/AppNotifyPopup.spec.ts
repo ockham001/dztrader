@@ -3,6 +3,8 @@
 // 原先的 alertdialog + 焦点陷阱 + 滚动锁实现随遮罩弹窗一并删除——它阻挡行情/持仓，
 // 与盯盘场景冲突；焦点口径改由 ToastContainer 的普通可关闭卡片承担。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useNotifyStore } from '@/stores/notify'
@@ -32,6 +34,9 @@ vi.mock('@/api/notifications', () => ({
 const stubs = {
   AppShell: { template: '<div class="shell-stub"><slot /></div>' },
   ToastContainer: { template: '<div class="toast-stub" />' },
+  // #552：浮窗宿主与本 spec 的通知语义无关；且它内部用 useBreakpoint（需 matchMedia 桩），
+  // 与本文件既有的「壳层/容器一律 stub」口径一致。
+  FloatingWindowHost: { template: '<div class="floating-host-stub" />' },
   ChangePasswordModal: { props: ['open', 'forced'], template: '<div class="chpwd-stub" />' },
   Icon: { props: ['name', 'size'], template: '<span class="icon" />' },
   RouterView: { template: '<div class="route-stub" />' },
@@ -104,5 +109,31 @@ describe('App 通知呈现（ADR 0060）', () => {
     expect(sysmon.error).toBeNull()
     // 互斥的另一半：只产出一条通知，不因「写 store」再触发第二条 toast
     expect(useNotifyStore().items).toHaveLength(1)
+  })
+})
+
+// #552：浮窗宿主必须挂在**壳层之外**，否则路由切换（AppShell 内的 router-view 换页）
+// 会连带重建它，浮窗内容丢失。
+//
+// 为什么只能做源码断言：本 spec 的 route 桩是 `meta.public = true`，App.vue 对 public 路由
+// **整块跳过 AppShell**（只渲染 router-view），所以 DOM 里根本没有壳层可供比较「兄弟 vs 后代」。
+// 而这条性质的载体就是模板结构本身——宿主写在 `<AppShell>` 标签对之内还是之外。
+describe('#552 浮窗宿主挂载位置（壳层之外 → 跨路由常驻）', () => {
+  it('源码护栏：FloatingWindowHost 不写在 <AppShell> 的默认 slot 里', () => {
+    const source = readFileSync(join(__dirname, '..', 'App.vue'), 'utf8')
+    const shellOpen = source.indexOf('<AppShell')
+    const shellClose = source.indexOf('</AppShell>')
+    const hostAt = source.indexOf('<FloatingWindowHost')
+    expect(shellOpen).toBeGreaterThan(-1)
+    expect(shellClose).toBeGreaterThan(shellOpen)
+    expect(hostAt).toBeGreaterThan(-1)
+    // 宿主在 AppShell 标签对之外 —— 挪进 slot 会静默毁掉跨路由常驻
+    expect(hostAt > shellClose || hostAt < shellOpen).toBe(true)
+  })
+
+  it('宿主已挂载：App 渲染时不抛错（需 matchMedia 桩的组件已被 stub）', async () => {
+    wrapper = mount(App, { global: { stubs }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('.floating-host-stub').exists()).toBe(true)
   })
 })

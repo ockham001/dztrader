@@ -1,0 +1,253 @@
+import { describe, it, expect } from 'vitest'
+import {
+  MIN_VISIBLE_EDGE,
+  SNAP_DISTANCE,
+  clampToViewport,
+  defaultPosition,
+  dragOffset,
+  formForTier,
+  parseStoredPosition,
+  positionKeyFor,
+  serializePosition,
+  SHEET_CLOSE_OVERSHOOT,
+  sheetDropAction,
+  sheetHeightFor,
+  sheetSnapFor,
+  shouldCloseSheet,
+  snapToEdges,
+  type Rect,
+} from '../floatingWindow'
+
+// 非模态浮窗的纯逻辑层（#552）。全部断言「输入 → 输出」，不挂组件、不碰 DOM：
+// 票面要求「拖动与夹紧为纯函数或可测逻辑」，这些缺陷在真机上只在特定窗口尺寸下复现
+// （缩小窗口后浮窗跑到视口外 → 用户找不到它），纯函数是唯一能逐条钉住它们的接缝。
+
+const VIEWPORT = { width: 1280, height: 800 }
+const SIZE = { width: 420, height: 520 }
+
+function rect(x: number, y: number, size = SIZE): Rect {
+  return { x, y, ...size }
+}
+
+describe('clampToViewport × 拖到视口外（#552 AC）', () => {
+  it('完全在视口内时原样返回', () => {
+    expect(clampToViewport(rect(100, 100), VIEWPORT)).toMatchObject({ x: 100, y: 100 })
+  })
+
+  it('拖到右侧之外 → 夹回，且仍留有可抓取的最小可见宽度', () => {
+    const out = clampToViewport(rect(5000, 100), VIEWPORT)
+    // 不能整块出去：至少 MIN_VISIBLE_EDGE 宽留在视口内
+    expect(out.x).toBe(VIEWPORT.width - MIN_VISIBLE_EDGE)
+    expect(out.x).toBeLessThan(VIEWPORT.width)
+  })
+
+  it('拖到左侧之外 → 夹回，右侧仍露出可抓取宽度', () => {
+    const out = clampToViewport(rect(-5000, 100), VIEWPORT)
+    expect(out.x).toBe(-SIZE.width + MIN_VISIBLE_EDGE)
+    // 浮窗右边缘必须仍在视口内（否则关闭按钮与标题栏都点不到）
+    expect(out.x + SIZE.width).toBeGreaterThan(0)
+  })
+
+  it('拖到视口上方之外 → y 不小于 0（标题栏是唯一把手与关闭按钮所在）', () => {
+    const out = clampToViewport(rect(100, -5000), VIEWPORT)
+    expect(out.y).toBe(0)
+  })
+
+  it('拖到视口下方之外 → 至少留出最小可见高度', () => {
+    const out = clampToViewport(rect(100, 5000), VIEWPORT)
+    expect(out.y).toBe(VIEWPORT.height - MIN_VISIBLE_EDGE)
+  })
+
+  it('浮窗比视口还高时，标题栏不会被推出视口上沿', () => {
+    // 窗口高 2000 > 视口 800：此时 maxY < minY 的常规夹紧会失效，必须由 minY=0 兜住。
+    // 期望 y=0（贴顶）：标题栏必须在视口内，剩余内容向下溢出是可以接受的。
+    const tall = rect(10, -5000, { width: 420, height: 2000 })
+    const out = clampToViewport(tall, { width: 1280, height: 800 })
+    expect(out.y).toBe(0)
+  })
+
+  it('浮窗比视口还宽时，至少留出可抓取宽度（不会整块消失）', () => {
+    const wide = rect(-5000, 10, { width: 2000, height: 520 })
+    const out = clampToViewport(wide, { width: 1280, height: 800 })
+    expect(out.x).toBe(-2000 + MIN_VISIBLE_EDGE)
+    // 右边缘必须落在视口内（关闭按钮在标题栏右端，否则点不到）
+    expect(out.x + 2000).toBeGreaterThan(0)
+  })
+
+  it('尺寸原样透传（夹紧只动位置）', () => {
+    const out = clampToViewport(rect(-999, -999), VIEWPORT)
+    expect({ width: out.width, height: out.height }).toEqual(SIZE)
+  })
+
+  it('NaN 坐标不会产出 NaN（脏输入回落到左/上边界）', () => {
+    const out = clampToViewport(rect(Number.NaN, Number.NaN), VIEWPORT)
+    expect(Number.isFinite(out.x)).toBe(true)
+    expect(Number.isFinite(out.y)).toBe(true)
+  })
+})
+
+describe('snapToEdges × 平板贴边吸附（#552 AC「平板宽度下贴边吸附」）', () => {
+  const TABLET = { width: 800, height: 1024 }
+
+  it('靠近左边缘 → 吸到左侧（留 margin）', () => {
+    const out = snapToEdges(rect(4, 200), TABLET)
+    expect(out.x).toBe(8)
+  })
+
+  it('靠近右边缘 → 吸到右侧（留 margin）', () => {
+    const nearRight = rect(TABLET.width - 420 - 4, 200)
+    const out = snapToEdges(nearRight, TABLET)
+    expect(out.x).toBe(TABLET.width - 420 - 8)
+  })
+
+  it('远离两侧 → 不吸附，位置保持（只夹紧）', () => {
+    const center = rect(200, 200)
+    const out = snapToEdges(center, TABLET)
+    expect(out.x).toBe(200)
+  })
+
+  it('吸附距离边界：恰好等于 SNAP_DISTANCE 仍吸附，超过则不吸附', () => {
+    expect(snapToEdges(rect(SNAP_DISTANCE, 100), TABLET).x).toBe(8)
+    expect(snapToEdges(rect(SNAP_DISTANCE + 1, 100), TABLET).x).toBe(SNAP_DISTANCE + 1)
+  })
+
+  it('吸附结果不会越过右边界（浮窗比视口宽时夹到 0）', () => {
+    const out = snapToEdges(rect(10, 10, { width: 5000, height: 300 }), TABLET)
+    expect(out.x).toBeLessThanOrEqual(0)
+  })
+
+  it('吸附也夹紧纵向（不能因为吸附绕过夹紧）', () => {
+    const out = snapToEdges(rect(4, -900), TABLET)
+    expect(out.y).toBe(0)
+  })
+})
+
+describe('formForTier × 三端形态（#552 AC）', () => {
+  it('桌面档（lg/xl）→ 自由拖动浮窗', () => {
+    expect(formForTier('lg')).toBe('floating')
+    expect(formForTier('xl')).toBe('floating')
+  })
+
+  it('平板档（md，768–1023）→ 贴边吸附', () => {
+    expect(formForTier('md')).toBe('edge-snapped')
+  })
+
+  it('窄屏（base/sm，<768）→ 底部面板', () => {
+    expect(formForTier('base')).toBe('bottom-sheet')
+    expect(formForTier('sm')).toBe('bottom-sheet')
+  })
+
+  it('md 以下全部是面板、md 及以上全部是浮窗（无未覆盖档位）', () => {
+    const tiers = ['base', 'sm', 'md', 'lg', 'xl'] as const
+    const sheet = tiers.filter(t => formForTier(t) === 'bottom-sheet')
+    expect(sheet).toEqual(['base', 'sm'])
+  })
+})
+
+describe('位置记忆（#552 AC「关闭再打开，位置恢复」）', () => {
+  it('按形态分键：三种形态互不覆盖', () => {
+    const keys = new Set([
+      positionKeyFor('floating', 'dz'),
+      positionKeyFor('edge-snapped', 'dz'),
+      positionKeyFor('bottom-sheet', 'dz'),
+    ])
+    expect(keys.size).toBe(3)
+  })
+
+  it('序列化 → 解析往返保真（取整像素）', () => {
+    const raw = serializePosition({ x: 12.4, y: 99.6 })
+    expect(parseStoredPosition(raw)).toEqual({ x: 12, y: 100 })
+  })
+
+  it('空值 / 脏值 / 手改的 localStorage 内容都返回 null，不抛异常', () => {
+    // 抛错会让浮窗**打不开**（DevTools 手改 localStorage 是很常见的调试动作）
+    expect(parseStoredPosition(null)).toBeNull()
+    expect(parseStoredPosition('')).toBeNull()
+    expect(parseStoredPosition('not json')).toBeNull()
+    expect(parseStoredPosition('null')).toBeNull()
+    expect(parseStoredPosition('[1,2]')).toBeNull()
+    expect(parseStoredPosition('{"x":"10","y":20}')).toBeNull()
+    expect(parseStoredPosition('{"y":20}')).toBeNull()
+  })
+
+  it('非有限数（Infinity / NaN 经 JSON 变成 null）不算有效位置', () => {
+    expect(parseStoredPosition('{"x":null,"y":20}')).toBeNull()
+    expect(parseStoredPosition('{"x":1e999,"y":20}')).toBeNull()
+  })
+})
+
+describe('defaultPosition', () => {
+  it('落在右上角且不越界', () => {
+    const p = defaultPosition(SIZE, VIEWPORT)
+    expect(p.x).toBeGreaterThan(0)
+    expect(p.x + SIZE.width).toBeLessThanOrEqual(VIEWPORT.width)
+    expect(p.y).toBeGreaterThanOrEqual(0)
+    // 不能贴着标题栏（y 不能是 0，否则与浏览器 chrome 打架）
+    expect(p.y).toBeLessThan(VIEWPORT.height / 2)
+  })
+
+  it('小视口下不会给出负 x（Math.max 兜底）', () => {
+    const p = defaultPosition(SIZE, { width: 300, height: 400 })
+    expect(p.x).toBeGreaterThanOrEqual(0)
+  })
+})
+
+describe('dragOffset', () => {
+  it('保持「抓住的那一点」不动', () => {
+    // 浮窗在 (100,200)，指针按在 (120,230) → 偏移 (20,30)
+    expect(dragOffset({ x: 120, y: 230 }, { x: 100, y: 200 })).toEqual({ x: 20, y: 30 })
+  })
+})
+
+describe('底部面板停靠（#552 AC「可上拉全屏、下滑关闭」）', () => {
+  it('高度按进度线性插值', () => {
+    expect(sheetHeightFor(0, 400, 800)).toBe(400)
+    expect(sheetHeightFor(1, 400, 800)).toBe(800)
+    expect(sheetHeightFor(0.5, 400, 800)).toBe(600)
+  })
+
+  it('进度超出 0..1 被夹紧（拖动过量不会算出荒谬高度）', () => {
+    expect(sheetHeightFor(-3, 400, 800)).toBe(400)
+    expect(sheetHeightFor(9, 400, 800)).toBe(800)
+  })
+
+  it('过中点吸附到展开，否则收起', () => {
+    expect(sheetSnapFor(0.5)).toBe('expanded')
+    expect(sheetSnapFor(0.51)).toBe('expanded')
+    expect(sheetSnapFor(0.49)).toBe('collapsed')
+    expect(sheetSnapFor(0)).toBe('collapsed')
+  })
+})
+
+describe('底部面板下滑关闭（#552 AC「下滑关闭」）', () => {
+  it('收起态之下继续下滑超过阈值 → 关闭', () => {
+    // 进度变负 = 已在收起态之下继续下滑
+    expect(shouldCloseSheet(-SHEET_CLOSE_OVERSHOOT)).toBe(true)
+    expect(shouldCloseSheet(-0.6)).toBe(true)
+  })
+
+  it('收起态附近（未超阈值）→ 不关闭，只是收起', () => {
+    expect(shouldCloseSheet(0)).toBe(false)
+    expect(shouldCloseSheet(-0.1)).toBe(false)
+    // 差一点点不够
+    expect(shouldCloseSheet(-SHEET_CLOSE_OVERSHOOT + 0.01)).toBe(false)
+  })
+
+  it('从展开态往下拖（进度降到 0 以上）= 收起，不是关闭', () => {
+    // 这条是本文件「收起 ≠ 关闭」的核心：用户想收回去继续看背后的表，不能被误关
+    expect(shouldCloseSheet(0.9)).toBe(false)
+    expect(shouldCloseSheet(0.4)).toBe(false)
+    expect(shouldCloseSheet(0.01)).toBe(false)
+  })
+
+  it('sheetDropAction 三态：展开 / 收起 / 关闭', () => {
+    expect(sheetDropAction(0.9)).toBe('expanded')
+    expect(sheetDropAction(0.3)).toBe('collapsed')
+    expect(sheetDropAction(-0.5)).toBe('close')
+  })
+
+  it('阈值是显式常量而非魔数（改动它会连带改行为，测试钉住量级）', () => {
+    expect(SHEET_CLOSE_OVERSHOOT).toBeGreaterThan(0)
+    expect(SHEET_CLOSE_OVERSHOOT).toBeLessThan(0.5)
+  })
+})

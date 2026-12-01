@@ -5,6 +5,7 @@ import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useSystemStore } from '@/stores/system'
+import { useFloatingWindow } from '@/composables/useFloatingWindow'
 import ChangePasswordModal from '@/components/shared/ChangePasswordModal.vue'
 import { navItems } from '@/router/routes'
 
@@ -35,6 +36,11 @@ const changePwdOpen = ref(false)
 
 // About modal state
 const aboutOpen = ref(false)
+
+// 浮窗入口（#552）：状态在 composable 单例里，侧栏只是开关；浮窗本体挂在 App.vue 顶层
+// （壳层之外），因此这里点开之后路由切换不会销毁它。
+const floating = useFloatingWindow()
+const floatingOpen = computed(() => floating.isOpen.value)
 
 const displayName = computed(() => auth.user?.display_name || auth.user?.username || 'Admin')
 const avatarLetter = computed(() => displayName.value.charAt(0).toUpperCase())
@@ -244,6 +250,27 @@ function openAbout(): void {
           </button>
         </div>
       </div>
+
+      <!-- 浮窗常驻入口（#552）：侧栏底部常驻，折叠成图标栏时由 layout.css 的
+           .sidebar-collapsed 规则隐藏文字、只剩图标——`aria-label` 保证此时仍有可访问名
+           （折叠态下可见文字被 display:none 摘出无障碍树，没有它读屏只会念「按钮」）。 -->
+      <button type="button"
+        class="floating-entry-btn"
+        :aria-label="floatingOpen ? '关闭浮窗' : '打开浮窗'"
+        :aria-expanded="floatingOpen"
+        data-test="sidebar-floating-entry"
+        @click="floating.toggle()"
+      >
+        <span
+          class="icon"
+          aria-hidden="true"
+        >
+          <Icon name="Dock" :size="20" />
+        </span>
+        <span
+          class="sidebar-brand-text sidebar-floating-label"
+        >浮窗</span>
+      </button>
 
       <!-- About button -->
       <button type="button"
@@ -533,8 +560,13 @@ function openAbout(): void {
   height: var(--icon-size-16);
 }
 
-/* 关于按钮：折叠态与 <md 的 layout.css 规则非 !important，原先被内联压住，继续压住 */
-.sidebar-panel .about-btn {
+/* 浮窗入口（#552）：与「关于」同形态（同一列底部常驻按钮），所以样式成组声明而不是
+   复制一份——两份逐行相同的声明必然漂移。`.about-btn` 的选择器保留原名（既有引用与
+   layout.css 的折叠态规则都按它写），本组只是把它与 `.floating-entry-btn` 并列。
+   折叠态（.sidebar-collapsed）与 <md 的 layout.css 规则非 !important，故这里继续用
+   `.sidebar-panel` 祖先提高特异性压住它们。 */
+.sidebar-panel .about-btn,
+.sidebar-panel .floating-entry-btn {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
@@ -551,7 +583,8 @@ function openAbout(): void {
   transition: background-color 120ms cubic-bezier(.2,0,0,1);
 }
 
-.sidebar-panel .about-btn .icon {
+.sidebar-panel .about-btn .icon,
+.sidebar-panel .floating-entry-btn .icon {
   width: var(--icon-size-24);
   height: var(--icon-size-24);
   color: var(--icon-tertiary);
@@ -561,7 +594,8 @@ function openAbout(): void {
   justify-content: center;
 }
 
-.sidebar-about-label {
+.sidebar-about-label,
+.sidebar-floating-label {
   flex: 1;
   font-size: var(--body-base-font-size);
   color: var(--text-secondary);

@@ -35,10 +35,16 @@
    - `translateY(-200%)` 而非 `top: -<像素>`：自身高度的两倍必定完全推出视口上沿，
      不依赖某个魔数，也不给 token 体系塞一个「必须小于元素负高度」的假 token。
    - z-index 9500：skip link 聚焦时必须压在**任何**会在它上面落地的浮层之上。
-     实测叠层（全仓 grep）：顶栏 90 / 抽屉 150 / 下拉 200–210 / 侧栏 300 /
-     业务 Modal 遮罩 1000 / **默认口令 banner 9000**（App.vue 的 .default-password-banner，
-     fixed + top:16px）/ toast 9999（ToastContainer 单容器；ADR 0060 删除了原 10000 的
-     阻断式遮罩弹窗，toast 现为最高层）。
+     实测叠层（全仓 grep，**本段即层级登记处**，改任何一档必须同步这里）：
+       顶栏 90 / 抽屉 150 / 下拉 200–210 / 侧栏 300 /
+       **非模态浮窗 600（#552）** / 业务 Modal 遮罩 1000 /
+       默认口令 banner 9000（App.vue 的 .default-password-banner，fixed + top:16px）/
+       toast 9999（ToastContainer 单容器；ADR 0060 删除了原 10000 的阻断式遮罩弹窗，
+       toast 现为最高层）。
+     **#552 新增的浮窗档（600）**：必须高于侧栏 300 / 顶栏 90 / 下拉 200–210（否则浮窗会被
+     这些常驻 chrome 盖住），必须低于模态遮罩 1000 与 toast 9999（模态以外的内容让位于模态，
+     提示条永远可见）。600 与两侧都留了余量，将来插一档不必重排。规则见 DESIGN.md
+     「Non-modal floating window」，关闭顺序（Esc 只关最上层）见 `composables/overlayStack.ts`。
      9000 那一层是硬冲突：390 宽时 banner 的 min-width 360px 几乎横满视口、
      正好压住左上的 skip link —— 聚焦后读屏已宣读、键盘用户却看不见（#380 复核实测
      elementFromPoint 命中 banner）。所以取 9500：**高于口令 banner、低于 toast**。
@@ -253,7 +259,8 @@ body {
 }
 .sidebar-collapsed .user-section-btn,
 .sidebar-collapsed .settings-btn,
-.sidebar-collapsed .about-btn {
+.sidebar-collapsed .about-btn,
+.sidebar-collapsed .floating-entry-btn {
   justify-content: center;
   padding: var(--spacer-6) 0;
 }
@@ -261,7 +268,8 @@ body {
   margin: 0 auto;
 }
 .sidebar-collapsed .settings-btn .icon,
-.sidebar-collapsed .about-btn .icon {
+.sidebar-collapsed .about-btn .icon,
+.sidebar-collapsed .floating-entry-btn .icon {
   margin: 0 auto;
 }
 
@@ -545,7 +553,8 @@ body {
   }
   .sidebar-panel .user-section-btn,
   .sidebar-panel .settings-btn,
-  .sidebar-panel .about-btn {
+  .sidebar-panel .about-btn,
+  .sidebar-panel .floating-entry-btn {
     min-height: 44px;
     padding: var(--spacer-10) var(--spacer-12);
   }
@@ -596,5 +605,55 @@ body {
   .sidebar-panel .user-dropdown {
     left: 0; right: 0; min-width: 0; width: 100%;
     bottom: calc(100% + 4px);
+  }
+}
+
+/* ===== 非模态浮窗（#552）=====
+   定位/层叠归 CSS（与 .sidebar-panel / .app-shell 同口径：#346 起静态样式不留在模板 inline）；
+   逐实例的位置（left/top/height）由组件按拖动结果写内联——那是纯动态值，不属于本段。
+
+   层级 600：高于侧栏 300 / 顶栏 90 / 下拉 200–210，低于模态遮罩 1000 与 toast 9999
+   （登记处见本文件头部的叠层注释；规则说明见 DESIGN.md「Non-modal floating window」）。
+
+   形态只由宽度断点决定（档位值与本文件其它 @media 同源于 Tailwind 档，白名单测试强制）：
+     ≥768  : 自由浮窗（position: fixed + 组件给 left/top），md 档另有左右贴边吸附
+     <768  : 底部面板——横向通栏、贴视口底，高度由组件按停靠态给（上拉全屏 / 下滑收起）
+   非模态的定义（无遮罩 / 不锁滚动 / 不抢焦点）在组件与 DESIGN.md，CSS 这里没有任何遮罩层。 */
+.ds-floating-window {
+  position: fixed;
+  z-index: 600;
+  /* 拖动时浮窗要跟手：只对位置变化禁用过渡，出现/消失另由 transition 类控制 */
+  will-change: left, top;
+}
+
+/* 桌面与平板（≥md）：右下角起算的浮窗；具体 left/top 由组件写内联 */
+@media (min-width: 768px) {
+  .ds-floating-window--floating,
+  .ds-floating-window--edge-snapped {
+    max-width: calc(100vw - 2 * var(--spacer-20));
+  }
+}
+
+/* 平板形态：贴边吸附后不应超出视口右侧（组件已夹紧，这里兜住亚像素误差） */
+@media (min-width: 768px) and (max-width: 1023.98px) {
+  .ds-floating-window--edge-snapped {
+    max-width: calc(100vw - var(--spacer-20));
+  }
+}
+
+/* 手机形态（<md）：底部面板——横向通栏贴底，高度由组件按停靠态给。
+   不给 max-height：上拉全屏是预期行为（票面「可上拉全屏」）。 */
+@media (max-width: 767.98px) {
+  .ds-floating-window--bottom-sheet {
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-width: 100%;
+    /* 底部面板只圆上面两角：贴底的两个角留直角，才读得出「从底部升起」 */
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+    /* 底部安全区（iOS 主屏横条）：面板内容不贴到系统手势区 */
+    padding-bottom: env(safe-area-inset-bottom, 0);
   }
 }
