@@ -24,11 +24,14 @@ import {
 } from '@/composables/tdAccountSession'
 import { formatAgeAgo } from '@/composables/format'
 import { formatTdAvgPrice, formatTdPrice, formatTdTime, tdOrderStatusText } from '@/composables/tdOrderView'
+import { closePrefillFromPosition } from '@/composables/orderTicket'
+import { useOrderTicket } from '@/composables/useOrderTicket'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
+import { useAuthStore } from '@/stores/auth'
 import { useNotifyStore } from '@/stores/notify'
 import type { TdOrderRow } from '@/types/generated'
 
@@ -36,6 +39,14 @@ const marketSourcesStore = useMarketSourcesStore()
 const positionsStore = useTdPositionsStore()
 const fundsStore = useTdTradingAccountsStore()
 const tdAccountsStore = useTdAccountsStore()
+const authStore = useAuthStore()
+/** 下单板控制器：打开状态与预填走模块单例（浮窗本体挂在 App.vue 顶层、壳层之外，#552/#554） */
+const ticket = useOrderTicket()
+/**
+ * 仅管理员可下单（#549 user story 40/41：普通用户能看交易数据但看不到下单入口）。
+ * 这是**界面层**边界；权威边界在服务端（契约 rest §2.9.12 预检 1 回 403 admin_required）。
+ */
+const isAdmin = computed(() => authStore.user?.role === 'admin')
 
 // 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：持仓分组与资金行的账户列在模板里
 // 按 `account_id` 现查 `tdAccountsStore.displayName`（空则回落 id）。持仓/资金行来自 REST
@@ -109,6 +120,24 @@ const visiblePositionGroups = computed(() => {
     group => group.netVolume !== 0 || group.hasUnknownDirection,
   )
 })
+
+/**
+ * 双击持仓行 → 下单板（#554）：**只预填、不自动提交**（票面明确）。
+ *
+ * 预填规则在纯函数 `closePrefillFromPosition`（方向取净仓反向、手数取绝对值、开平为平仓、
+ * 价格留空；净仓为 0/锁仓退化为新建单）。这里传的是面板口径的净仓 `group.netVolume`——
+ * 与用户在这一行看到的「账户净仓」是同一个数，避免「双击后的手数」与「屏幕上的净仓」对不上。
+ *
+ * 仅 admin：普通用户看不到下单入口（#549 user story 41）；服务端仍是权威边界（403）。
+ */
+function openPositionOrderTicket(group: TdPositionGroup): void {
+  if (!isAdmin.value) return
+  ticket.openWith(closePrefillFromPosition({
+    account_id: group.account_id,
+    instrument_id: group.instrument_id,
+    net_volume: group.netVolume,
+  }))
+}
 
 /** 面板级数据日期标签：各行锚点日可能不同（多账户），只标一个日期会说谎 */
 const positionDateLabel = computed<string>(() => {
@@ -191,9 +220,13 @@ function selectAllPositionAccounts(): void {
   void positionsStore.selectAllAccounts()
 }
 
-/** 空态行的 colspan：固定列（合约/差值/净仓/策略净仓/账户/日期）+ 策略列 + 详情列 */
+/**
+ * 空态行的 colspan：固定列（合约/差值/净仓/策略净仓/账户/日期）+ 操作列（仅 admin）+
+ * 策略列 + 详情列。「操作」列是 #554 加的（持仓行内「下单」入口）。
+ */
 const positionColumnCount = computed(
-  () => 6 + strategyNames.length + (showPositionDetail.value ? positionDetailColumns.length : 0),
+  () => 6 + (isAdmin.value ? 1 : 0) + strategyNames.length
+    + (showPositionDetail.value ? positionDetailColumns.length : 0),
 )
 
 // === 资金面板：真实数据（#250，契约 rest §2.9.1/§2.9.4 / 契约 webui-ws §2.5/§5）===
@@ -753,10 +786,25 @@ onUnmounted(() => {
                   <template v-if="showPositionDetail">
                     <th v-for="name in positionDetailColumns" :key="name" class="position-detail-col">{{ name }}</th>
                   </template>
+                  <!-- 行内「下单」入口：双击不可键盘化（#549 user story 18），除 tabindex+Enter 外
+                       另给一个可被发现的按钮路径（票面「行内另有可发现的『下单』入口」） -->
+                  <th v-if="isAdmin">操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="group in visiblePositionGroups" :key="group.key" :data-account-id="group.account_id">
+                <!-- 双击 / 选中后 Enter = 快速平仓预填（#554）。行本身不是控件，双击是便捷路径；
+                     键盘等效由 tabindex + Enter 提供，另有无障碍按钮（行内「下单」）。 -->
+                <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「下单」按钮共同提供（#549 user story 18） -->
+                <tr
+                  v-for="group in visiblePositionGroups"
+                  :key="group.key"
+                  :data-account-id="group.account_id"
+                  :tabindex="isAdmin ? 0 : undefined"
+                  :title="isAdmin ? '双击或按 Enter 打开下单板（预填平仓单）' : undefined"
+                  data-test="position-row"
+                  @dblclick="openPositionOrderTicket(group)"
+                  @keydown.enter.self="openPositionOrderTicket(group)"
+                >
                   <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">{{ group.instrument_id }}</td>
                   <!-- 策略维度持仓归属尚未建立（策略记账在策略进程内）：保留列位置显示占位，
                        不拿账户净仓冒充策略净仓（契约 strategy §「策略逻辑持仓」）。 -->
@@ -778,6 +826,16 @@ onUnmounted(() => {
                       class="cell-num position-detail-col"
                     >{{ text }}</td>
                   </template>
+                  <td v-if="isAdmin" class="cell-center">
+                    <button
+                      type="button"
+                      class="ds-btn ds-btn--ghost ds-btn--sm"
+                      data-test="position-order-entry"
+                      :aria-label="`对 ${group.instrument_id} 下单（预填平仓单）`"
+                      title="打开下单板（预填平仓单）"
+                      @click="openPositionOrderTicket(group)"
+                    >下单</button>
+                  </td>
                 </tr>
                 <!-- 空态：五态互斥（#358）——降级 / 加载中 / 加载失败 / 持仓未知 / 暂无持仓。
                      原先 `v-if="!loading"` 把「加载中」分支变成死代码（tbody 空白），

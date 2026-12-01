@@ -4,6 +4,8 @@ import type {
   TdAccountsResponse,
   TdAddAccountBody,
   TdOrdersResponse,
+  TdPlaceOrderBody,
+  TdPlaceOrderResponse,
   TdPositionsResponse,
   TdStatsResponse,
   TdTradesResponse,
@@ -105,6 +107,17 @@ export const tdApi = {
   refreshTradingAccount: (accountId: string) =>
     api.post<TdWriteOkResponse>(
       `/api/td/trading_accounts/${encodeURIComponent(accountId)}/refresh`, {}),
+  /**
+   * 手工下单（契约 rest §2.9.12，admin）：写端点，fire-and-forget——200 `{ok:true, order_id}`
+   * 只表示 dzweb 已把 `DZ_FRAME_TD_ORDER_REQ` 写入事件通道，**不代表柜台已接受**。
+   * 生效信号 = 同 `order_id` 的 WS `td_order_report`（契约 webui-ws §5 第 17 条：
+   * 前端据此 `order_id` 设 pending，回报到达或超时后退出等待，超时不得判定为失败）。
+   *
+   * 预检失败由服务端返回 404/409/503（`account_not_found` / `gateway_not_running` /
+   * `account_offline` 带 `code`；400 与写通道类 503 不带 `code`——契约 rest §1 登记清单）。
+   */
+  placeOrder: (body: TdPlaceOrderBody) =>
+    api.post<TdPlaceOrderResponse>('/api/td/orders', body),
   /**
    * 统计计数器（契约 rest §2.9.5）：**无参数**——stats 是全局口径（全部在线账户 + 当前交易日），
    * 不接受 accounts 过滤，也不是列表（无 limit/cursor）。降级同样是 200 + available:false

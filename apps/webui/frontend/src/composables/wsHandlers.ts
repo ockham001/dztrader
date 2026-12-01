@@ -4,6 +4,7 @@
 import { registerHandler } from './wsClient'
 import { LOG_TAIL_SEND_FAILURES_TEXT, SELF_LOG_TAIL_DISABLED_TEXT } from './logTailNotice'
 import { clearByPrefix } from './marketSourcePending'
+import { notifyOrderTicketReport } from './useOrderTicket'
 import { useUserManagementStore } from '@/stores/userManagement'
 import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
@@ -74,6 +75,9 @@ registerHandler('td_order_report', (payload) => {
   // store 内部约 10Hz 批量合并（业务键去重 + seq 大者胜 + sort_key 降序插入），
   // 这里只入队，不逐条触发重渲染（ADR 0043 决策 7）。
   useTdOrdersStore().applyOrderEvent(payload)
+  // 下单板的等待态清除信号（契约 webui-ws §5 第 17 条：同 order_id 的回报到达即退出
+  // 「提交中」）。面板自己按 order_id 过滤，这里不做任何判断——本模块不知道谁在等哪一笔。
+  notifyOrderTicketReport(payload)
 })
 
 registerHandler('td_trade_report', (payload) => {

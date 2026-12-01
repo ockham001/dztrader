@@ -8,9 +8,12 @@ import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
+import { useAuthStore } from '@/stores/auth'
 import { marketSourcesApi } from '@/api/marketSources'
 import { tdApi } from '@/api/td'
 import { tdOrderStatusText } from '@/composables/tdOrderView'
+import { useOrderTicket, resetOrderTicketForTest } from '@/composables/useOrderTicket'
+import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import DashboardView from '../DashboardView.vue'
 import type { TdPositionRow, TdTradingAccountRow, TdTradingAccountsResponse } from '@/types/api'
 import type { TdOrderRow } from '@/types/generated'
@@ -224,6 +227,10 @@ describe('DashboardView', () => {
     useTdTradingAccountsStore().dispose()
     useTdOrdersStore().dispose()
     useTdAccountsStore().dispose()
+    // 下单板/浮窗是模块级单例（#552/#554）：用例之间必须复位，否则「已打开的浮窗」
+    // 会泄漏到下一条用例
+    resetOrderTicketForTest()
+    resetFloatingWindowForTest()
   })
 
   it('无行情源时展示在线/总数 0/0', async () => {
@@ -1051,4 +1058,109 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
+  // ===== 持仓行 → 下单板（#554）=====
+  //
+  // 仪表盘是「快速平仓」的入口：双击 / 选中后 Enter / 行内「下单」按钮三条路径都只
+  // **预填**一张平仓单，不提交（票面：双击只把表单填好）。真正的表单行为由
+  // `OrderTicketPanel.spec.ts` 覆盖，这里断言的是「入口把正确的草稿交给下单板」。
+
+  describe('持仓行 → 下单板（#554）', () => {
+    function setRole(role: 'admin' | 'user'): void {
+      useAuthStore().user = {
+        id: 1,
+        username: role,
+        display_name: role,
+        email: `${role}@x.com`,
+        role,
+        status: 'online',
+        created_at: '2026-08-01',
+      }
+    }
+
+    /** 期望的平仓预填草稿（与纯函数同口径，便于逐字段核对交接结果） */
+    function prefillOf(
+      instrumentId: string,
+      direction: 'Long' | 'Short',
+      effect: 'Open' | 'Close',
+      volume: string,
+    ) {
+      return {
+        account_id: 'acc_a',
+        instrument_id: instrumentId,
+        direction,
+        position_effect: effect,
+        price: '',
+        volume,
+        strategy_id: '/manual',
+      }
+    }
+
+    it('非 admin 没有行内下单入口，双击也不打开下单板（#549 user story 41）', async () => {
+      setRole('user')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position()]))
+      const w = await mountDashboard()
+      expect(w.find('[data-test="position-order-entry"]').exists()).toBe(false)
+
+      await w.get('[data-test="position-row"]').trigger('dblclick')
+      const ticket = useOrderTicket()
+      expect(ticket.isOpen.value).toBe(false)
+      expect(ticket.prefill.value).toBeNull()
+      w.unmount()
+    })
+
+    it('admin 双击多仓行：方向取净仓反向、手数取绝对值、开平为平仓、价格留空', async () => {
+      setRole('admin')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position({ volume: 3 })]))
+      const w = await mountDashboard()
+
+      await w.get('[data-test="position-row"]').trigger('dblclick')
+
+      const ticket = useOrderTicket()
+      expect(ticket.isOpen.value).toBe(true)
+      expect(ticket.prefill.value).toEqual(prefillOf('rb2601', 'Short', 'Close', '3'))
+      w.unmount()
+    })
+
+    it('admin 双击空仓（多空锁仓轧差为 0）行：退化为新建单（买 1 手开仓）', async () => {
+      setRole('admin')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+        position({ direction: 'Long', volume: 2 }),
+        position({ direction: 'Short', volume: 2, seq: 11 }),
+      ]))
+      const w = await mountDashboard()
+      // 两行轧差后是一行（面板口径按 (账户, 合约) 分组），净仓 0
+      const row = w.get('[data-test="position-row"]')
+      expect(row.attributes('data-account-id')).toBe('acc_a')
+
+      await row.trigger('dblclick')
+      expect(useOrderTicket().prefill.value).toEqual(prefillOf('rb2601', 'Long', 'Open', '1'))
+      w.unmount()
+    })
+
+    it('admin 选中行按 Enter 与双击等效（双击不可键盘化）', async () => {
+      setRole('admin')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position({ volume: 2 })]))
+      const w = await mountDashboard()
+      const row = w.get('[data-test="position-row"]')
+      // 行本身可获得焦点（tabindex=0），这是 Enter 路径的前提
+      expect(row.attributes('tabindex')).toBe('0')
+
+      await row.trigger('keydown', { key: 'Enter' })
+      expect(useOrderTicket().prefill.value).toEqual(prefillOf('rb2601', 'Short', 'Close', '2'))
+      w.unmount()
+    })
+
+    it('admin 行内「下单」按钮是可发现入口，点击等同双击', async () => {
+      setRole('admin')
+      vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([position({ volume: 5 })]))
+      const w = await mountDashboard()
+      const entry = w.get('[data-test="position-order-entry"]')
+      expect(entry.text()).toBe('下单')
+
+      await entry.trigger('click')
+      expect(useOrderTicket().isOpen.value).toBe(true)
+      expect(useOrderTicket().prefill.value).toEqual(prefillOf('rb2601', 'Short', 'Close', '5'))
+      w.unmount()
+    })
+  })
 })

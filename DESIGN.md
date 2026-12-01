@@ -372,6 +372,18 @@ The one **non-modal** floating layer in the system (#552). It is a generic conta
 - **Structure:** the title bar holds the title plus reset and close; controls on the handle carry `data-no-drag` so clicking them does not start a drag. The gutter is `--spacer-8`, the bar is `--spacer-40` tall (44px — the token name is the design-tool's suffix, not the pixel value; see Navigation for the same trap), buttons are `--spacer-40` square, and content padding is `--spacer-12`. All values are tokens.
 
 
+### Order ticket (下单板)
+
+The floating window's first content (#554): a form for the rare **operational manual order** (ADR 0066). It is not a trading terminal — no quotes, no charts, no market data; the price is typed by hand. Entry points are admin-only in the UI, but the server is the authority (403 `admin_required`).
+
+- **No second confirmation dialog.** The submit button's label *is* the order's action summary — `买入开仓 3 手` — and the form itself is the review surface. A confirmation popup after a reviewed form buys a click and loses a check: it degrades into muscle memory.
+- **Prefill, never submit.** Double-clicking a position row — or its inline 「下单」 button, or Enter on the focused row — fills a **closing** order: side opposite the net position, volume `|net|`, effect 平仓, price left empty. Nothing is sent until the button is pressed. The blank price is deliberate: with no market data, a guessed price would be worse than asking the user to type one.
+- **Explicit close semantics.** Open/close is a four-way select (开仓 / 平仓 / 平今 / 平昨) defaulting to 开仓; `Auto` is never sent (the gateway rejects it). On SHFE/INE with a positive today position a hint says 平仓 means 平昨 and today's volume needs 平今 — the user's selection is **never** rewritten for them.
+- **Submitting is a wait, not a verdict.** After a successful POST the button is disabled until the matching `order_id` report arrives, with a 5 s timeout that says 「委托回报未到，稍后在委托列表确认」. The request is already in the event channel, so reporting failure would be a lie; the form keeps its values so the next similar order is one edit away.
+- **The position snapshot is pulled, not streamed.** It is fetched when the panel opens and when the refresh control is pressed, stamped 「截至 HH:MM:SS」, and never subscribes to trade pushes: a floating panel that outlives route changes must not inherit a page-scoped store's init/dispose lifecycle.
+- **Typography and colour stay boring.** Fields use the standard Inputs styling; the result line is plain body text in `--status-error-default` for failures and neutral otherwise (submitted / received / timeout). No new tokens and no new elevation step — this is a form, not a new surface class.
+
+
 ### Notifications (toasts)
 
 - **Nature:** A bottom-right stack that never blocks input — `z-index: 9999`, pointer events only on the cards themselves. Entries with `duration = 0` are *persistent* (no auto-dismiss) but are **visually identical** to transient ones: how long a card stays is not a visual property (ADR 0060 决策 3). Two independent capacity quotas (ADR 0063): up to 3 transient cards (extra ones queue), and up to 3 persistent cards (a fourth closes the oldest — persistent cards only leave on manual close, so queueing them would mean never showing them).
