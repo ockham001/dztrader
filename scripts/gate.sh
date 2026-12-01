@@ -18,6 +18,7 @@
 #   ./scripts/gate.sh preflight [--tail N] [preflight.sh 参数...]
 #   ./scripts/gate.sh ledger [check_ledger.py 参数...]  # 台账体检（只读；spec 母票/悬空承诺/triage/拍板记录）
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
+#   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
 #   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定自测（不碰工作区）
 #
 # 行为:
@@ -322,6 +323,13 @@ run_and_report() {
 }
 
 case "$CMD" in
+    smoke-live)
+        # 真柜台冒烟（#561）：不在 CI / preflight 里，因为它要真交易所账号 + 交易时段。
+        # 前置不满足时 SKIP（退出码 0），DZ_SMOKE_LIVE_STRICT=1 时改为硬失败。
+        # 不进分命令槽（gate_status）：它永不是推送放行条件。
+        dz_export_ccache_env "$ROOT"
+        run_and_report smoke-live "$ROOT/scripts/smoke-live.sh" "${ARGS[@]}"
+        ;;
     ledger)
         # 台账体检：只读、不碰构建树，但同样落日志 + 返回真实退出码。
         # 独立分支是因为它不在 scripts/<cmd>.sh 的命名约定里（脚本叫 check_ledger.py）。
@@ -345,7 +353,7 @@ case "$CMD" in
         run_and_report "$CMD" "$ROOT/scripts/$CMD.sh" "${ARGS[@]}"
         ;;
     *)
-        echo "error: unknown gate command: $CMD (build|test|preflight|ledger|wait-ci)" >&2
+        echo "error: unknown gate command: $CMD (build|test|preflight|ledger|wait-ci|smoke-live)" >&2
         exit 2
         ;;
 esac

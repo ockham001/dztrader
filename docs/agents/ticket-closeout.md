@@ -289,6 +289,28 @@ AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，�
 - **不要自建后台进程**：DSH 在工具调用结束时回收直接 fork 的孙进程（实测 `setsid` 子进程也活不过调用边界），后台等待一律用 `run_in_background`。
 - **每个 bash 调用是独立 PID namespace（#509 实测）**：跨调用 `ps` / `pgrep` 看不到宿主栈与兄弟调用起的进程，「查不到」不等于「没在跑」；因此（a）验证栈必须用 `run_in_background` 作业持有生命周期、收尾 `job_kill`（作业 id 在会话里可寻址）；（b）杀本沙箱进程用 `pgrep -x <exe>`，`pgrep -f` 会命中自身命令行；`kill $(pgrep -f …)` 实测误杀沙箱内 PID 1（#509）；（c）宿主栈（如用户自己在跑的 8080）agent 既停不了也重启不了——需要它的二进制更新时，隔离验证栈自己从 `build/` 取，别指望 `run-dev --stop` 跨调用生效。
 - **隔离验证栈 recipe（宿主占着 `install/` 时，唯一可用的实机验证路径；#509）**：宿主 dev 栈运行时不要覆盖 `install/`（运行中的 ELF 不可替换、且会新旧混用）；改为从 `build/<plat>/<arch>/<cfg>/` 把 `dztraderd` / `dzweb` / `dztd_*` / `dzsysmon` 与 `web/` 暂存到 `.cache/verify_run/`（gitignore），用 `DZTRADER_HOME=<项目根>/.cache/verify_home`（项目内，硬门禁 2 允许的隔离 home）；configs 从 `.dztrader_dev/configs/` 复制后改三项：端口（如 8081）、`admin.password` 设为非默认值（留在默认口令 `88888888` 时 webui 启动会把该账户置 `must_change_password=1`，`apps/webui/main.cpp`，Playwright 登录会被强制改密弹窗拦住）、`auto_login.enabled=false`（删 section 会恢复默认自动登录），去掉不需要的子进程；再以 `DZTRADER_HOME=$PWD/.cache/verify_home .cache/verify_run/dztraderd` 启动（用 `run_in_background` 持有）；前端验证用 Playwright/curl 打独立端口，深浅色与失败态都实测；收尾 `rm -rf .cache/verify_run .cache/verify_home` 并确认端口不再监听。**注意 install/ 产物可能落后于 HEAD**——见 #515，先用 `sha256sum` 对比 build/install 再决定是否需重建。
+- **实机下单/撤单验证前先确认交易时段**（#561）：交易所休市时柜台回的是
+  `26:当前状态禁止此项操作`，与「字段填错」的报错（如 `79:不被支持的报单类型`）完全两回事——
+  把时段问题误判成代码缺陷会白绕一整轮。各交易所时段不齐（商品期货 10:15–10:30 休市，
+  金融期货连续交易），**优先选当时确实在交易的品种**；判定逻辑见
+  `apps/ctp/common/trading_calendar`，不得只看「今天是不是交易日」。验证栈实测流程与
+  帧注入工具见下一节。
+- **实机链路的 send/recv 两侧都要有工具，别每次现写探针**（#561）：本仓的下单/撤单发送端
+  在生产里只有策略 SDK（`dz_place_order` / `dz_cancel_order`）与 dzweb REST 端点，而两者都
+  需要完整的策略上下文或端点接线；只做「td 网关 → 柜台」这一段验证时，用
+  `scripts/live/` 下的帧注入工具直接写契约帧（`TD_ORDER_REQ` / `TD_ORDER_CANCEL_REQ`，与 SDK
+  同形同字段、同样 `notify_subscribers`）与行情查询（选一个不会立刻成交的限价）。这样一次实测
+  是几条命令，而不是花半小时写一次性探针再调链接——#553 实测时为这两件事各写了一个探针，
+  链接试错 4 轮，全部成本都花在重复发明上。工具用法见 `scripts/live/README.md`。
+- **真柜台冒烟是唯一能拦「配置组合被柜台拒绝」的门禁**（#561 / #559 教训）：
+  `./scripts/gate.sh smoke-live` 跑一遍「下单 → 确认挂住 → 撤单」往返。**它不在 CI 与
+  preflight 里**（要真账号 + 交易时段），前置不满足时 SKIP（退出码 0），
+  `DZ_SMOKE_LIVE_STRICT=1` 改为硬失败。判据是「委托真的挂住且有 OrderSysID」这个
+  **柜台侧事实**，不是「下单命令返回 0」——#559 的 `GFD+MV` 缺陷让每笔限价单都被交易所
+  拒，而所有单测全绿（它们把错误的期望值钉死了）。单测只能证明「代码符合我的预期」，
+  永远证明不了「柜台接受这个请求」；凡是改报单/撤单字段组合的票，收尾都该跑一次。
+  它需要 `DZ_SMOKE_ACCOUNT` / `DZ_SMOKE_INSTRUMENT` / `DZ_SMOKE_PRICE`，且**必须与
+  栈在同一 shell / IPC 命名空间**（脚本自带该前置检查）。
 - **读写守卫**：宿主文件守卫按「读过才可改」判定，批量重写后直接改会报 stale；此时重新读取再改，不要反复重试同一改动。
 - **全量 ctest rc=8 的两种形态要分开看（#516）**：`Subprocess aborted` 既可能是**真失败**（断言失败），也可能是**退出期 abort**——用例 gtest 输出已是 `[ OK ]` / `[ PASSED ]`，进程却在退出阶段 `terminate called after throwing ... std::bad_alloc` 之类崩掉。二者同为 rc=8，处置完全不同：前者要修代码，后者是退出期 UB（曾经的一次实例是 `test_temp_dir.h` 的 `atexit` 回调跑在静态 vector 析构之后）。判据命令（看用例是否已 PASSED 再看退出期输出）：
   ```bash

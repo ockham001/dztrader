@@ -1,0 +1,47 @@
+#ifndef DZTRADER_CTP_TOOLS_LIVE_FRAME_BUILD_H_
+#define DZTRADER_CTP_TOOLS_LIVE_FRAME_BUILD_H_
+
+// 实机验证用的契约帧构造（#561）。
+//
+// 为什么做成纯函数: 帧内容必须与策略 SDK 的 `dz_place_order` / `dz_cancel_order`
+// **完全同形**（同帧类型、同 payload 字段、同策略标识语义），否则实机验证证明的不是
+// 生产路径。构造逻辑一旦和 CLI 的 argparse / SHM 写入混在一起就只能靠实机试，
+// 而实机一次往返是分钟级；抽成纯函数后字段可直接单测（`td_live_frame_build_test`）。
+//
+// 与生产发送端的差异**只有一处**: 策略标识。验证工具用保留值 `DZ_STRATEGY_ID_MANUAL`
+// （平台手工单，ADR 0041），因为验证动作由人触发、不属于任何策略；生产路径由策略上下文
+// 填自己的裸名。
+
+#include <cstdint>
+#include <string>
+
+#include <dztrader/core/core_struct.h>
+#include <dztrader/data_type.h>
+
+namespace dztrader::ctp::live {
+
+/// 下单请求的输入（CLI 参数 → 结构体字段的唯一映射点）。
+struct OrderInput {
+    std::string account_id;
+    std::string instrument_id;
+    double price = 0.0;
+    int32_t volume = 0;
+    bool short_side = false;  ///< false = 买开多, true = 卖开空
+};
+
+/// 构造 `DZ_FRAME_TD_ORDER_REQ` 的 payload。
+///
+/// 固定为「限价 + 开仓 + GFD/AV」——与 td 网关对 `DZ_PRICE_LIMIT` 的映射一致
+/// （tn_ctp_mapping 的 ORDERTYPE_VT2CTP）。验证时最常用的就是「挂一张不会成交的
+/// 远价限价单」，所以不暴露 price_type / position_effect 参数：多一个可调旋钮，
+/// 就多一次「验证的到底是哪条路径」的歧义。
+/// @param input  账户/合约/价格/手数/方向
+/// @param order_id 由全平台共享计数器分配的订单号（生产同源，不得本地自造）
+DzOrderReq build_order_req(const OrderInput& input, DzOrderId order_id);
+
+/// 构造 `DZ_FRAME_TD_ORDER_CANCEL_REQ` 的 payload（路由 account_id + 定位 order_id）。
+DzOrderCancelReq build_cancel_req(const std::string& account_id, DzOrderId order_id);
+
+}  // namespace dztrader::ctp::live
+
+#endif  // DZTRADER_CTP_TOOLS_LIVE_FRAME_BUILD_H_
