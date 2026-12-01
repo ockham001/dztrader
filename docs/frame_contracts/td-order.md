@@ -11,11 +11,11 @@
 | 帧 | 逻辑方向 | 路由方式 |
 |---|---|---|
 | `DZ_FRAME_TD_ORDER_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
-| `DZ_FRAME_TD_ORDER_CANCEL_REQ` | 策略进程 → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `DZ_FRAME_TD_ORDER_CANCEL_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
 
 - **数据流**：形态 5（总则 §4.2）——发送方广播写入，交易网关按 payload `account_id` 归属自取（无 `instance_id` 路由）。
-- **发送方**：策略进程（`libs/strategy_api` 的 `dz_place_order` / `dz_cancel_order`）；`DZ_FRAME_TD_ORDER_REQ` 另有**第二个合法发送方 dzweb**（`POST /api/td/orders` 手工单，契约 rest §2.9.12，自 ADR 0066 起）。写入后唤醒事件通道订阅者，所有进程可见。
-- **dzweb 作为发送方**（手工单）：走同一 basic 帧布局，`ShmWriter` 直接写 `DzOrderReq`；`order_id` 由跨进程共享计数器 `OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`）分配——与策略进程同源，**不自建计数器**（契约 rest §2.9.12 预检 4）。dzweb 同样**不需要知道网关进程名**：按 payload `account_id` 归属路由，网关重命名 / 多实例共存不影响。策略标识缺省为保留值 `/manual`（下单板可改写为任意文本，包括运行中策略名——那会让该策略收到它没下的回报，已知限制见 ADR 0066）；`price_type` 恒为 `DZ_PRICE_LIMIT`（v1 只发限价单）。
+- **发送方**：策略进程（`libs/strategy_api` 的 `dz_place_order` / `dz_cancel_order`）；**dzweb 是两个帧的第二个合法发送方**——`DZ_FRAME_TD_ORDER_REQ` 走 `POST /api/td/orders` 手工单（契约 rest §2.9.12，自 ADR 0066 起），`DZ_FRAME_TD_ORDER_CANCEL_REQ` 走 `POST /api/td/orders/{order_id}/cancel` 手工撤单（契约 rest §2.9.13，自 #555 起）。写入后唤醒事件通道订阅者，所有进程可见。
+- **dzweb 作为发送方**（手工单 / 手工撤单）：走同一 basic 帧布局，`ShmWriter` 直接写 payload 结构体。下单的 `order_id` 由跨进程共享计数器 `OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`）分配——与策略进程同源，**不自建计数器**（契约 rest §2.9.12 预检 4）；撤单直接复用既有平台 `order_id`，**不分配新编号**（契约 rest §2.9.13）。dzweb 同样**不需要知道网关进程名**：按 payload `account_id` 归属路由，网关重命名 / 多实例共存不影响。策略标识缺省为保留值 `/manual`（下单板可改写为任意文本，包括运行中策略名——那会让该策略收到它没下的回报，已知限制见 ADR 0066）；`price_type` 恒为 `DZ_PRICE_LIMIT`（v1 只发限价单）。
 - **接收方**：每个交易网关进程（`dztd_*`）读所有这类帧，只处理 `account_id` 存在于本进程配置 `config_.accounts` 中的请求；其余忽略（DEBUG 日志），不产生任何响应。
 - **不使用** `DzExtInstFrameHeader`：网关对这两个帧一律按 basic 布局解析。
 - 发送方无需知道网关进程名：网关重命名（如 `dztd_ctp_2`）不影响策略下单；多网关实例共存时各实例按自身配置独立过滤。

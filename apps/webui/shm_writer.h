@@ -113,6 +113,13 @@ public:
     /// 返回 true = 已写入事件通道（不表示柜台已接受；结果 = 异步 `ORDER_REPORT`）。
     bool write_td_order_req(const DzOrderReq& req);
 
+    /// 写撤单请求帧 `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order / rest §2.9.13）：basic 帧、
+    /// **无 instance_id**（事件通道广播，td 网关按 payload `account_id` 归属过滤）。
+    /// req 只含**既有**平台 `order_id` + `account_id`；本方法不分配编号、不查委托。
+    /// 返回 true = 已写入事件通道（不表示柜台已接受撤单；结果 = 异步 `ORDER_REPORT` 转已撤，
+    /// 无独立确认帧）。
+    bool write_td_order_cancel_req(const DzOrderCancelReq& req);
+
     bool is_ready() const { return event_writer_ != nullptr; }
 
 private:

@@ -1,6 +1,7 @@
 #include "td_data_controller.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -140,6 +141,30 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
         input.strategy_id = *value;
     }
     return input;
+}
+
+/// 契约 rest §2.9.13 路径参数 `order_id`：平台委托编号，必须是正整数（值域 `DzOrderId` =
+/// int64）。只接受纯十进制数字——符号 / 空白 / 小数 / 前后缀都是「请求无法解释」→ 400；
+/// 与 §2.9.12 请求体的校验口径一致（不合法不带 `code`）。
+std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    DzOrderId value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size() || value <= 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// 契约 rest §2.9.13 请求体解析：只接受 object 且 `account_id` 存在、是 string、非空、
+/// ≤ `DzAccountId` 容量 − 1。撤单帧只需要账户 + 既有委托编号，`account_id` 只用于路由/预检。
+std::optional<std::string> parse_cancel_order_body(const nlohmann::json& body) {
+    if (!body.is_object()) {
+        return std::nullopt;
+    }
+    return read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
 }
 
 }  // namespace
@@ -400,6 +425,68 @@ void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
         input->account_id, order_id, input->instrument_id, static_cast<int>(input->direction),
         static_cast<int>(input->position_effect), input->price, input->volume, input->strategy_id);
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"order_id", order_id}}));
+}
+
+// 契约 rest §2.9.13：手工撤单（写端点，fire-and-forget，仅 admin）。
+void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                          const std::string& order_id_text) {
+    // 预检 1：admin（契约 rest §2.9.13；与 §2.9.12 一致）。code 用契约登记的 admin_required。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 预检 2：路径 + 请求体校验（契约 rest §2.9.13）。不合法 → 400 不带 code：
+    // 这是「请求无法解释」，不是业务预检拒绝。order_id 不是合法编号时不再解析 body。
+    const auto order_id = parse_order_id_path(order_id_text);
+    std::optional<std::string> account_id;
+    if (order_id.has_value()) {
+        try {
+            account_id = parse_cancel_order_body(nlohmann::json::parse(req->getBody()));
+        } catch (const std::exception&) {
+            account_id.reset();
+        }
+    }
+    if (!order_id.has_value() || !account_id.has_value()) {
+        SPDLOG_WARN("td cancel order rejected: bad request");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
+        SPDLOG_ERROR("td cancel order rejected: td domain not wired | account={}", *account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 3：账户在线守卫（与资金刷新 / 手工下单**同一实现** + 同一套错误映射，
+    // 契约 rest §2.9.13 明确要求不得出现第二套判定）。
+    const auto online = domain_->online_accounts();
+    const bool account_online =
+        std::find(online.begin(), online.end(), *account_id) != online.end();
+    const auto guard = evaluate_td_account_online_guard(
+        registry_.get(), process_mirror_.get(), *account_id, account_online,
+        shm_writer_ != nullptr && shm_writer_->is_ready());
+    if (auto err =
+            account_online_guard_error_response(guard, "td cancel order rejected", *account_id);
+        err != nullptr) {
+        callback(err);
+        return;
+    }
+    // 帧 payload：契约 td-order 的 DzOrderCancelReq（既有 order_id + 路由 account_id）。
+    // **不分配新编号**、不查库、不校验委托存在与归属（契约 rest §2.9.13）。
+    DzOrderCancelReq cancel_req{};
+    cancel_req.order_id = *order_id;
+    copy_string(cancel_req.account_id, account_id->c_str(), true);
+
+    // 预检 4：写帧失败 → 503（不带 code）。
+    if (!shm_writer_->write_td_order_cancel_req(cancel_req)) {
+        SPDLOG_ERROR("td cancel order dispatch failed | account={} order_id={}", *account_id,
+                     *order_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO("td cancel order dispatched | account={} order_id={}", *account_id, *order_id);
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
 }
 
 }  // namespace dztrader::webui

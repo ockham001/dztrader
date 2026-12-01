@@ -122,6 +122,23 @@ bool ShmWriter::write_td_order_req(const DzOrderReq& req) {
     return ok;
 }
 
+bool ShmWriter::write_td_order_cancel_req(const DzOrderCancelReq& req) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 契约 td-order / rest §2.9.13：与下单同一 basic 帧布局（无 instance_id，事件通道广播），
+    // td 网关按 payload account_id 归属过滤。order_id 是既有平台编号，本方法不再分配。
+    const bool ok = platform::write_struct(*event_writer_, DZ_FRAME_TD_ORDER_CANCEL_REQ, req);
+    if (ok) {
+        spdlog::debug("td order cancel req written | account={} order_id={}", req.account_id,
+                      req.order_id);
+    } else {
+        spdlog::error("write td order cancel req failed | account={} order_id={}", req.account_id,
+                      req.order_id);
+    }
+    return ok;
+}
+
 bool ShmWriter::write_process_control(platform::ProcessAction action,
                                       const std::string& target,
                                       std::optional<nlohmann::json> config) {
