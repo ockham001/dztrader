@@ -1,0 +1,527 @@
+<script setup lang="ts">
+/**
+ * 非模态浮窗（#552）——**基础设施组件**，不含任何业务内容：内容由调用方经默认 slot 传入。
+ *
+ * ## 非模态的定义（票面明确的三条，都是可选项里的必需品）
+ *
+ * 1. **无遮罩**：背后页面照常可见可点，不渲染任何覆盖层；
+ * 2. **不锁 body 滚动**：不调用 `useScrollLock`（那是模态的语义）；
+ * 3. **打开时不抢焦点**：不调用 `useFocusTrap`，不 `focus()` 任何元素。
+ *
+ * 因此语义上是 `role="dialog"` 但**不带** `aria-modal`——读屏软件据此知道「这是一个对话区，
+ * 但背后的东西仍可操作」（票面 AC）。刻意不复用 `Modal.vue`：它的焦点陷阱是模态栈的单例，
+ * 浮窗接进去会污染 Esc 语义（按一次关两层）与关闭时的焦点恢复。
+ *
+ * ## 形状（三端）
+ *
+ * 形态由 `useBreakpoint()` 的档位决定（`formForTier`）：
+ *   - ≥lg：自由拖动浮窗，位置记忆；
+ *   - md：浮窗 + 左右贴边吸附；
+ *   - <md：底部面板，可上拉全屏 / 下滑收起，**不可自由拖动**。
+ *
+ * ## 层级
+ *
+ * `.ds-floating-window` 的 z-index 登记在 `layout.css`（600）——高于侧栏 300 / 顶栏 90 /
+ * 下拉 200–210，低于模态遮罩 1000 与 toast 9999。见 `DESIGN.md`「Non-modal floating window」。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import Icon from '@/components/shared/Icon.vue'
+import { useBreakpoint } from '@/composables/useBreakpoint'
+import { useDrag } from '@/composables/useDrag'
+import {
+  FLOATING_WINDOW_DEFAULT_SIZE,
+  defaultPosition,
+  initialPosition,
+  rememberPosition,
+} from '@/composables/useFloatingWindow'
+import { useViewportSize } from '@/composables/useViewportSize'
+import { registerOverlay, type OverlayHandle } from '@/composables/overlayStack'
+import {
+  clampToViewport,
+  dragOffset,
+  formForTier,
+  sheetDropAction,
+  sheetHeightFor,
+  snapToEdges,
+  type Point,
+  type Rect,
+} from '@/composables/floatingWindow'
+
+const props = withDefaults(defineProps<{
+  /**
+   * 浮窗标题（可访问名来源）。`role="dialog"` 必须有可访问名，否则读屏只报「对话区」——
+   * 用户不知道打开的是什么。
+   */
+  title: string
+  /** 是否打开（v-model 由父组件持有，便于将来多个入口共用） */
+  open: boolean
+}>(), {})
+
+const emit = defineEmits<{
+  'update:open': [value: boolean]
+  close: []
+}>()
+
+const { tier } = useBreakpoint()
+const viewport = useViewportSize()
+
+/** 形态：三端各自成立（桌面自由拖动 / 平板贴边 / 手机底部面板） */
+const form = computed(() => formForTier(tier.value))
+
+/** 手机形态禁止自由拖动（票面：底部面板不可自由拖动） */
+const draggable = computed(() => form.value !== 'bottom-sheet')
+
+/** 浮窗自身尺寸：桌面/平板取默认；手机由面板高度驱动 */
+const selfSize = FLOATING_WINDOW_DEFAULT_SIZE
+
+/** 当前左上角（视口坐标）。null = 还没定位（首帧），由 `ensurePosition` 补上 */
+const pos = ref<Point | null>(null)
+
+/** 底部面板停靠态（手机） */
+const sheetSnap = ref<'collapsed' | 'expanded'>('collapsed')
+/** 底部面板拖动中的进度（0=收起 1=展开）；null = 未在拖动 */
+const sheetProgress = ref<number | null>(null)
+
+/** 把当前位置按形态规则收敛到合法范围 */
+function normalize(point: Point): Point {
+  const rect: Rect = { ...point, ...selfSize }
+  const clamped = clampToViewport(rect, viewport.value)
+  if (form.value === 'edge-snapped') {
+    const snapped = snapToEdges(rect, viewport.value)
+    return { x: snapped.x, y: snapped.y }
+  }
+  return { x: clamped.x, y: clamped.y }
+}
+
+/** 首次定位：记忆位置优先，否则默认位置；再按当前形态收敛一次 */
+function ensurePosition(): void {
+  if (pos.value === null) {
+    pos.value = normalize(initialPosition(tier.value, selfSize, viewport.value))
+    return
+  }
+  pos.value = normalize(pos.value)
+}
+
+// 打开时定位（含「关闭再打开，位置恢复」：pos 保留在上一次，normalize 只做夹紧）
+watch(() => props.open, (isOpen) => {
+  if (isOpen) ensurePosition()
+}, { immediate: true })
+
+// 窗口尺寸变化 / 跨断点换形态后重新夹紧：否则缩小窗口后浮窗可能整块落在视口外
+watch([viewport, form], () => {
+  if (props.open) ensurePosition()
+})
+
+// ---- 关闭顺序登记：让 Esc 只关最上层（模态与浮窗共用一条栈）----
+//
+// 同一条 watch 兼任**焦点归还**：焦点归还必须在 `open` 真的变 false 时做，而不是只在
+// `requestClose()` 里做——父组件也可以直接关闭（宿主收到 `update:open`、或侧栏再点一次入口
+// 走 `toggle()`），那条路径不经过 `requestClose()`，只挂在那里会让焦点照样掉到 body
+// （审查实测）。这里统一成一个关闭入口。
+let overlayHandle: OverlayHandle | null = null
+watch(() => props.open, (isOpen, wasOpen) => {
+  if (isOpen) {
+    overlayHandle?.unregister()
+    overlayHandle = registerOverlay()
+    return
+  }
+  overlayHandle?.unregister()
+  overlayHandle = null
+  // 只在 true→false 的真实转换上归还焦点：immediate 首跑时 wasOpen 是 undefined，
+  // 若无条件调用，挂载即「关闭」的实例会去动一次焦点（打开时不抢焦点的定义就破了）。
+  if (wasOpen === true) restoreFocusOnClose()
+}, { immediate: true })
+
+// ---- Esc：只在本层是最上层时关闭自己 ----
+//
+// 监听挂在 **document** 上而不是浮窗根节点的 `@keydown`：浮窗是**非模态**的，打开时不抢
+// 焦点（票面三条定义之一），因此焦点通常还在背后的页面里——挂在根节点上的处理器根本收不到
+// 按键（事件冒泡的目标不是浮窗）。这不是「更保守的写法」，而是非模态语义的必然结果：
+// 想听到 Esc 就必须在文档级听。
+//
+// 与 `Modal.vue` 同一形态（它也在 document 上听并用 isTopmost 判作用域），差别只在：
+// 浮窗不进焦点陷阱栈，所以读的是 `overlayStack` 的会话顺序（见该文件「为什么顺序不按
+// z-index 排」）。
+function onKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'Escape') return
+  if (!props.open) return
+  if (!overlayHandle?.isTopmost()) return
+  requestClose()
+}
+
+onMounted(() => {
+  document.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKeydown)
+  // 卸载即关闭：漏掉这一步会让死令牌压在栈顶，下层浮层的 Esc 永久失效
+  // （见 overlayStack 的调用方义务）。watch 的关闭分支不会在卸载时触发。
+  overlayHandle?.unregister()
+  overlayHandle = null
+})
+
+/**
+ * 关闭前的焦点归属（#552 AC「关闭后焦点回到触发元素」）。
+ *
+ * 非模态不抢焦点，但用户**可能主动点进浮窗**（占位输入框、关闭按钮、重置按钮）。
+ * 此时浮窗被 `v-if` 卸载，浏览器会把焦点丢给 `document.body`——键盘用户被抛回文档开头，
+ * 要重按十几次 Tab 才能回侧栏入口。所以关闭时：焦点若仍在浮窗内，就归还给打开它的
+ * 触发元素（没记录到就退回面板本身所在的宿主容器）。
+ *
+ * 与 `useFocusTrap.restoreFocus()` 是同一件事实的两种情形，但不共用一个实现：焦点陷阱的
+ * 触发器捕获时机是「active 翻 true 的那一刻移动焦点」，而浮窗从不动焦点、无从捕获，
+ * 只能在**用户真的把焦点放进来之后**记住来源（见 `onFocusIn`）。两者语义不同，不要合并。
+ */
+const rootEl = ref<HTMLElement | null>(null)
+/** 焦点最近一次落在「浮窗外」的元素；浮窗内关闭时归还到这里 */
+let focusBeforeEntry: HTMLElement | null = null
+
+function onFocusIn(event: FocusEvent): void {
+  const related = event.relatedTarget
+  // 只有「从外部进入浮窗」才记来源；浮窗内部互相 Tab 不覆盖
+  if (!(related instanceof HTMLElement) || rootEl.value?.contains(related)) return
+  focusBeforeEntry = related
+}
+
+/** 若关闭时焦点在浮窗内，把它归还给进入前的元素（不可用时退回 body 上的首个可聚焦元素） */
+function restoreFocusOnClose(): void {
+  const active = document.activeElement
+  const focusIsInside = active instanceof HTMLElement && rootEl.value?.contains(active) === true
+  if (!focusIsInside) return
+
+  const target = focusBeforeEntry
+  focusBeforeEntry = null
+  if (target && target.isConnected) {
+    target.focus()
+  }
+  // 目标已不可用时不强行聚焦（避免把焦点胡乱丢给别的控件）：焦点落回 body，
+  // 由用户下一次 Tab 从文档开头开始——这是浏览器默认行为，不算回归。
+}
+
+function requestClose(): void {
+  // 焦点归还不在这里做：`open` 变 false 的 watch 是唯一关闭入口（父组件也可能直接关），
+  // 两处都做会在同一次关闭里跑两遍、且第一遍看到的是「浮窗还没卸载」的中间态。
+  emit('update:open', false)
+  emit('close')
+}
+
+// ---- 拖动（桌面/平板）----
+const dragOrigin = ref<Point | null>(null)
+const dragStart = ref<Point | null>(null)
+
+const drag = useDrag({
+  onStart(event) {
+    if (!pos.value) return
+    dragOrigin.value = { x: event.clientX, y: event.clientY }
+    dragStart.value = { ...pos.value }
+  },
+  onMove(pointer) {
+    if (!dragOrigin.value || !dragStart.value) return
+    // 用纯函数算偏移，与 floatingWindow.spec 断言的是同一份实现
+    const offset = dragOffset(pointer, dragOrigin.value)
+    const next: Point = {
+      x: dragStart.value.x + offset.x,
+      y: dragStart.value.y + offset.y,
+    }
+    // 拖动中实时夹紧：不允许把标题栏拖出视口（否则松手后用户找不到把手）
+    const rect: Rect = { ...next, ...selfSize }
+    const clamped = clampToViewport(rect, viewport.value)
+    pos.value = { x: clamped.x, y: clamped.y }
+  },
+  onEnd() {
+    dragOrigin.value = null
+    dragStart.value = null
+    if (!pos.value) return
+    // 松手时按形态收敛并**记住位置**（票面：关闭再打开，位置恢复）
+    const finalPoint = normalize(pos.value)
+    pos.value = finalPoint
+    if (draggable.value) {
+      rememberPosition(tier.value, finalPoint)
+    }
+  },
+}, draggable)
+
+// ---- 底部面板拖动（手机）：上拉展开 / 下滑收起 ----
+const sheetDragOrigin = ref<number | null>(null)
+const sheetDragStartProgress = ref(0)
+
+/** 面板收起态高度（视口的一小部分，留出背后页面可见） */
+const sheetCollapsedHeight = computed(() => Math.round(viewport.value.height * 0.45))
+/** 面板展开态高度（几乎全屏，留出顶栏位置以便知道自己在哪个页面） */
+const sheetExpandedHeight = computed(() => Math.round(viewport.value.height * 0.92))
+
+/** 当前面板高度：拖动中用进度算，否则用停靠态 */
+const sheetHeight = computed(() => {
+  if (sheetProgress.value !== null) {
+    return sheetHeightFor(sheetProgress.value, sheetCollapsedHeight.value, sheetExpandedHeight.value)
+  }
+  return sheetSnap.value === 'expanded' ? sheetExpandedHeight.value : sheetCollapsedHeight.value
+})
+
+const sheetDrag = useDrag({
+  onStart(event) {
+    sheetDragOrigin.value = event.clientY
+    sheetDragStartProgress.value = sheetSnap.value === 'expanded' ? 1 : 0
+  },
+  onMove(pointer) {
+    if (sheetDragOrigin.value === null) return
+    // 向上拖动（clientY 减小）→ 面板变高 → 进度增大
+    const delta = sheetDragOrigin.value - pointer.y
+    const range = sheetExpandedHeight.value - sheetCollapsedHeight.value
+    if (range <= 0) return
+    // 进度**不夹到 0**：从收起态继续下滑时进度会变负，那一段正是「下滑关闭」的判据
+    // （见 shouldCloseSheet）。夹到 0 会让关闭手势无法表达。
+    sheetProgress.value = Math.min(1, sheetDragStartProgress.value + delta / range)
+  },
+  onEnd() {
+    if (sheetProgress.value !== null) {
+      const action = sheetDropAction(sheetProgress.value)
+      if (action === 'close') {
+        requestClose()
+      } else {
+        sheetSnap.value = action
+      }
+    }
+    sheetProgress.value = null
+    sheetDragOrigin.value = null
+  },
+}, computed(() => form.value === 'bottom-sheet'))
+
+// ---- 键盘可达：纯键盘用户不能被一个只能鼠标拖动的窗口困住 ----
+// 依据是**父票 #549 的 user story 70**（「拖动把手可以用键盘操作，**或至少提供位置重置入口**」），
+// 不在 #552 票面正文里——本票把它当无障碍底线一并做掉。
+// 两条都做：方向键微调（每次 10px，Shift 50px）满足前者，独立的重置按钮满足后者。
+// 不引入全局快捷键：#549 拍板记录明确反对（浏览器可用的组合键有限，误触代价是真钱）。
+const KEYBOARD_STEP = 10
+const KEYBOARD_STEP_LARGE = 50
+
+function onHandleKeydown(event: KeyboardEvent): void {
+  if (!draggable.value || !pos.value) return
+  const step = event.shiftKey ? KEYBOARD_STEP_LARGE : KEYBOARD_STEP
+  let next: Point | null = null
+  if (event.key === 'ArrowLeft') next = { x: pos.value.x - step, y: pos.value.y }
+  else if (event.key === 'ArrowRight') next = { x: pos.value.x + step, y: pos.value.y }
+  else if (event.key === 'ArrowUp') next = { x: pos.value.x, y: pos.value.y - step }
+  else if (event.key === 'ArrowDown') next = { x: pos.value.x, y: pos.value.y + step }
+  if (!next) return
+  // 阻止方向键滚动背后的页面——焦点在把手上时方向键属于浮窗
+  event.preventDefault()
+  const rect: Rect = { ...next, ...selfSize }
+  const clamped = clampToViewport(rect, viewport.value)
+  pos.value = { x: clamped.x, y: clamped.y }
+  rememberPosition(tier.value, pos.value)
+}
+
+/** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
+function resetPosition(): void {
+  // 重置必须回到**默认位置**，不能走 initialPosition()——它优先读记忆位置，
+  // 于是「重置」会还原到最后一次拖到的位置，等于什么都没做（审查实测）。
+  const fallback = defaultPosition(selfSize, viewport.value)
+  pos.value = normalize(fallback)
+  if (draggable.value && pos.value) {
+    // 把默认位置也写回记忆：用户显式重置过，下次打开就该在这里
+    rememberPosition(tier.value, pos.value)
+  }
+}
+
+/** 浮窗的行内样式：位置与尺寸必须逐实例计算（不受 token 红线约束，见豁免注释） */
+const paneStyle = computed(() => {
+  if (form.value === 'bottom-sheet') {
+    return { height: `${sheetHeight.value}px` }
+  }
+  if (!pos.value) return {}
+  return { left: `${pos.value.x}px`, top: `${pos.value.y}px`, width: `${selfSize.width}px` }
+})
+
+const rootClass = computed(() => [
+  'ds-floating-window',
+  `ds-floating-window--${form.value}`,
+  {
+    'is-open': props.open,
+    'is-dragging': drag.isDragging(),
+    'is-sheet-dragging': sheetProgress.value !== null,
+  },
+])
+</script>
+
+<template>
+  <!-- Teleport 到 body（#530 B1 同一口径）：浮窗必须脱离任何带 `backdrop-filter` / `transform`
+       的祖先，否则 `position: fixed` 会以该祖先为包含块、被裁成一条窄带。挂到 body 也让
+       它天然跨路由常驻（路由切换只换 #app 内的 router-view）。 -->
+  <!-- 浮窗的位置/尺寸必须逐实例计算（拖动结果），因此是动态内联样式而非静态类。
+       扫描器放行纯动态值（`:style="paneStyle"` 整体绑定），见 #346 的口径。 -->
+  <Teleport to="body">
+    <div
+      v-if="open"
+      ref="rootEl"
+      :class="rootClass"
+      :style="paneStyle"
+      role="dialog"
+      :aria-label="title"
+      data-test="floating-window"
+      @focusin="onFocusIn"
+    >
+      <!-- 标题栏是拖动把手：Pointer Events + pointer capture（见 useDrag 文件头）。
+           键盘等效：把手本身可聚焦（tabindex=0）并响应方向键微调（onHandleKeydown）。
+           `tabindex="0"` 不是装饰：裸 div 不可聚焦，keydown 只会从内部按钮冒泡上来，
+           于是「按方向键移动浮窗」在真实浏览器里对纯键盘用户永远不可达（审查实测）。 -->
+      <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 拖动把手不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）+ 独立的位置重置按钮提供 -->
+      <div
+        class="ds-floating-window__handle"
+        :class="{ 'is-draggable': draggable }"
+        :tabindex="draggable ? 0 : undefined"
+        :aria-label="draggable ? '拖动浮窗（方向键移动）' : undefined"
+        @pointerdown="drag.onPointerDown"
+        @keydown="onHandleKeydown"
+      >
+        <span class="ds-floating-window__title">{{ title }}</span>
+        <!-- data-no-drag：把手上的控件不启动拖动（useDrag 按这个属性跳过），
+             否则点「关闭」会先被当成拖动起点、松手才触发 click，手感像卡住。 -->
+        <button
+          type="button"
+          class="ds-floating-window__btn"
+          aria-label="重置浮窗位置"
+          title="重置位置"
+          data-no-drag
+          data-test="floating-window-reset"
+          @click="resetPosition"
+        >
+          <Icon name="Refresh-2" :size="14" />
+        </button>
+        <button
+          type="button"
+          class="ds-floating-window__btn"
+          aria-label="关闭浮窗"
+          data-no-drag
+          data-test="floating-window-close"
+          @click="requestClose"
+        >
+          <Icon name="Close" :size="14" />
+        </button>
+      </div>
+
+      <div class="ds-floating-window__body">
+        <slot />
+      </div>
+
+      <!-- 手机形态的拖动条：上拉展开 / 下滑收起（不可自由拖动）。
+           桌面/平板不渲染它——形态切换是唯一的入口，不给用户两个把手。 -->
+      <div
+        v-if="form === 'bottom-sheet'"
+        class="ds-floating-window__sheet-grip"
+        :class="{ 'is-expanded': sheetSnap === 'expanded' }"
+        data-test="floating-window-grip"
+        @pointerdown="sheetDrag.onPointerDown"
+      >
+        <span class="ds-floating-window__grip-bar" aria-hidden="true"></span>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+/* 浮窗本体：非模态——无遮罩、不锁滚动、打开不抢焦点（见文件头）。
+   层级 600 高于侧栏 300 / 顶栏 90 / 下拉 200–210，低于模态遮罩 1000 与 toast 9999。
+   position/inset/z-index 等**静态**定位声明在 assets/css/layout.css 的
+   `.ds-floating-window`（布局属性归 CSS）；本 scoped 块只管视觉。 */
+.ds-floating-window {
+  display: flex;
+  flex-direction: column;
+  /* 浮层阴影走 --shadow-overlay（DESIGN.md：新浮层不跟随 --shadow-sm/lg/xl 三个遗留 token） */
+  box-shadow: var(--shadow-overlay);
+  background: var(--bg-elevated);
+  border: var(--border-width-default) solid var(--border-neutral-l2);
+  border-radius: var(--radius-12);
+  color: var(--text-default);
+  overflow: hidden;
+}
+
+/* 拖动中禁用内部文本选择与过渡，避免「跟手」被 transition 拖慢 */
+.ds-floating-window.is-dragging {
+  transition: none;
+  user-select: none;
+}
+
+.ds-floating-window__handle {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border-bottom: var(--border-width-default) solid var(--border-neutral-l1);
+  /* 触摸目标 ≥44px（平板形态要求）：高度不足时由 min-height 撑住 */
+  min-height: var(--spacer-40);
+  flex-shrink: 0;
+}
+
+.ds-floating-window__handle.is-draggable {
+  cursor: move;
+  /* 拖动时整页不反蓝；Pointer Events 已 preventDefault 掉选择，这条兜住双击等路径 */
+  touch-action: none;
+}
+
+.ds-floating-window__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  font-weight: var(--font-weight-medium);
+}
+
+.ds-floating-window__btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 44px 触摸目标（平板/手机形态）；桌面看起来偏大但保证三端一致可点 */
+  width: var(--spacer-40);
+  height: var(--spacer-40);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-8);
+  color: var(--icon-secondary);
+  cursor: pointer;
+  transition: background-color 120ms cubic-bezier(.2, 0, 0, 1), color 120ms cubic-bezier(.2, 0, 0, 1);
+}
+
+.ds-floating-window__btn:hover {
+  background: var(--bg-overlay-l2);
+  color: var(--icon-default);
+}
+
+.ds-floating-window__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--spacer-12);
+}
+
+/* 手机形态的拖动条（只在底部面板渲染） */
+.ds-floating-window__sheet-grip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--spacer-40);
+  cursor: grab;
+  touch-action: none;
+}
+
+.ds-floating-window__sheet-grip:active {
+  cursor: grabbing;
+}
+
+.ds-floating-window__grip-bar {
+  width: var(--spacer-32);
+  height: var(--border-width-focus);
+  border-radius: var(--radius-full);
+  background: var(--border-neutral-l3);
+}
+
+.is-sheet-dragging .ds-floating-window__sheet-grip {
+  cursor: grabbing;
+}
+</style>

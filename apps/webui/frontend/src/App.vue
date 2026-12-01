@@ -3,6 +3,7 @@ import { watch, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
 import ToastContainer from '@/components/shared/ToastContainer.vue'
 import AppShell from '@/components/layout/AppShell.vue'
+import FloatingWindowHost from '@/components/layout/FloatingWindowHost.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useSystemStore } from '@/stores/system'
 import { useNotifyStore } from '@/stores/notify'
@@ -109,6 +110,10 @@ onUnmounted(() => {
   <!-- 契约 rest §1「强制改密」：被管理员重置口令的账户登录后必须改密才能用系统；
        后端同时拦接口（403 password_change_required），前端这一层只是让路径可走完 -->
   <ChangePasswordModal :open="auth.mustChangePassword" forced />
+  <!-- 非模态浮窗（#552）：宿主挂在**壳层之外**，因此路由切换只换 AppShell 里的 router-view，
+       浮窗不重建、内容不丢。它自身 Teleport 到 body（脱离壳层溢出/层叠上下文）。
+       层级 600（layout.css 登记）：高于侧栏/顶栏/下拉，低于模态遮罩与 toast。 -->
+  <FloatingWindowHost />
   <!-- 契约 notify-ui 前端义务（ADR 0060 决策 3）: popup=true 必须**常驻**呈现，
        但不得以全屏遮罩等阻断操作的形态。由 ToastContainer 渲染为右下角常驻卡片。 -->
   <ToastContainer />

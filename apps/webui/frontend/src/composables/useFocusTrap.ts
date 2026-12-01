@@ -4,7 +4,13 @@
 // 为什么不自引第三方 focus-trap：本仓只有 Modal 与 App.vue 通知弹窗两处需要，
 // 且两处调用方对「打开时聚焦哪里」的需求已由 slot 内容决定，接入完整库的
 // 依赖与配置成本高于这套实现。（刻意不写行数：它随迭代漂移，此前写过两次都不准。）
+//
+// #552：本 composable 只管**焦点**（Tab 循环 / 打开移入 / 关闭还原）；它同时把打开中的模态
+// 登记进 `overlayStack`，让模态与**非模态浮窗**共用同一条「Esc 只关最上层」的关闭顺序。
+// 两个栈刻意分开：浮窗不抢焦点，因此不能进 Tab 栈；模态不因浮窗打开而失去 Tab 陷阱
+// （模态的语义是背景 inert，浮窗改变不了这一点）。
 import { nextTick, onUnmounted, watch, type Ref } from 'vue'
+import { registerOverlay, type OverlayHandle } from './overlayStack'
 
 // 可聚焦候选：覆盖常见 Tab 序列成员。**不等于**浏览器的完整 Tab 算法——
 // 浏览器还会按视觉顺序跳过 hidden/不可见元素，这里由 isVisible() 兜住显隐，
@@ -53,15 +59,18 @@ export interface FocusTrapHandle {
   /** 手动把焦点移入容器（打开后由 watch 自动调用；测试可直接调用） */
   focusInitial: () => void
   /**
-   * 本陷阱是否为当前最上层（最后打开的）对话框。
+   * 本陷阱是否为当前最上层的**浮层**（模态或非模态浮窗）。
    *
-   * 供调用方给 Esc 等「一次只该关一层」的快捷键做作用域判断：多个模态同时打开时，
+   * 供调用方给 Esc 等「一次只该关一层」的快捷键做作用域判断：多个浮层同时打开时，
    * 若每个实例都无条件响应 Esc，按一次会同时关掉多层，键盘用户无法预期。
    *
+   * 判定读的是 `overlayStack`（会话顺序），**不是**本文件的 Tab 栈：非模态浮窗不抢焦点、
+   * 不进 Tab 栈，但它同样可被 Esc 关闭，必须参与排序（#552）。若只看 Tab 栈，模态打开时
+   * 浮窗永远「不最上层」、模态关闭瞬间浮窗又抢不到这一层，Esc 语义会错位。
+   *
    * **调用方义务**：只要用本 composable 打开了模态，就必须提供一个「Esc 关闭自己」
-   * 的通道，并在其中用 isTopmost() 做作用域判断。否则该模态压栈期间，下层模态的
+   * 的通道，并在其中用 isTopmost() 做作用域判断。否则该模态压栈期间，下层浮层的
    * Esc 会因 isTopmost() 为 false 而静默失效——形成「按 Esc 什么都不发生」的死窗口。
-   * 栈里不只 Modal：App.vue 的 notify alertdialog 也在同一栈上。
    */
   isTopmost: () => boolean
 }
@@ -77,6 +86,8 @@ export function useFocusTrap(options: FocusTrapOptions): FocusTrapHandle {
   const { active, container, initialFocus } = options
   const token = Symbol('focus-trap')
   let trigger: HTMLElement | null = null
+  /** 本陷阱在 **关闭顺序** 登记表里的句柄（与下面的 Tab 栈是两件事，见文件头） */
+  let overlay: OverlayHandle | null = null
 
   function focusInitial(): void {
     const box = container.value
@@ -131,6 +142,7 @@ export function useFocusTrap(options: FocusTrapOptions): FocusTrapHandle {
       // body 作 activeElement 时没有可还原目标，置空避免焦点丢回 body
       trigger = el instanceof HTMLElement && el !== document.body ? el : null
       activeTraps.push(token)
+      overlay = registerOverlay()
       await nextTick()
       document.addEventListener('keydown', trapTab, true)
       focusInitial()
@@ -138,6 +150,8 @@ export function useFocusTrap(options: FocusTrapOptions): FocusTrapHandle {
     }
     const idx = activeTraps.indexOf(token)
     if (idx !== -1) activeTraps.splice(idx, 1)
+    overlay?.unregister()
+    overlay = null
     document.removeEventListener('keydown', trapTab, true)
     await nextTick()
     restoreFocus()
@@ -146,11 +160,14 @@ export function useFocusTrap(options: FocusTrapOptions): FocusTrapHandle {
   onUnmounted(() => {
     const idx = activeTraps.indexOf(token)
     if (idx !== -1) activeTraps.splice(idx, 1)
+    // 卸载即关闭：漏掉这一步会让死令牌压在栈顶，下层浮层的 Esc 永久失效（见 overlayStack 注释）
+    overlay?.unregister()
+    overlay = null
     document.removeEventListener('keydown', trapTab, true)
   })
 
   function isTopmost(): boolean {
-    return activeTraps[activeTraps.length - 1] === token
+    return overlay !== null && overlay.isTopmost()
   }
 
   return { focusInitial, isTopmost }
