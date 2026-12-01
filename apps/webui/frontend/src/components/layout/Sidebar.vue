@@ -10,7 +10,7 @@ import ChangePasswordModal from '@/components/shared/ChangePasswordModal.vue'
 import { navItems } from '@/router/routes'
 
 const visibleNavItems = computed(() => {
-  if (auth.user?.role === 'admin') return navItems
+  if (auth.isAdmin) return navItems
   return navItems.filter(item => !item.adminOnly)
 })
 

@@ -25,7 +25,8 @@
  * 这两类事实的**唯一真相源**就是 WS 镜像（契约 rest §4 前端义务：登录态只从 `td_rtn_status`
  * 与 progress 取，不从 REST 推导）。本组件只做**只读**消费（`tdAccounts.rows` /
  * `process.statuses`），不调用任何 store 的 `init()` / `dispose()`——因此不参与、也不会打断
- * 页面级 store 的生命周期；镜像由 WS 帧持续填充，面板打开时data 已就绪。
+ * 页面级 store 的生命周期；镜像由 WS 帧持续填充，WS 快照到达后即可用（未到达时表单自己
+ * 有「账户镜像尚未到达」的兜底文案，不把「还没收到」说成「没有账户」）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
