@@ -241,11 +241,14 @@ TEST(StatusCtp2VtTest, CounterUnknownKeepsSubmittingSemantics) {
 // ============================================================================
 
 TEST(OrderTypeVt2CtpTest, Limit) {
+    // #559: 「当日有效」只支持「任何数量」。原实现给 GFD 配 MV(最小数量), 该组合不是
+    // 交易所支持的报单类型 —— 每笔限价单都被交易所拒 (`79:...不被支持的报单类型`),
+    // 委托直接落成已撤且没有 OrderSysID。实盘证据见下「逐交易所组合矩阵」。
     auto t = ORDERTYPE_VT2CTP(DZ_PRICE_LIMIT);
     ASSERT_TRUE(t.has_value());
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_GFD);
-    EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_MV);
+    EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_AV) << "GFD does not support MV/CV";
 }
 
 TEST(OrderTypeVt2CtpTest, Market) {
@@ -271,6 +274,48 @@ TEST(OrderTypeVt2CtpTest, Fok) {
     EXPECT_EQ(t->limit_price_type, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(t->time_condition, THOST_FTDC_TC_IOC);
     EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_CV);
+}
+
+/// 逐交易所组合矩阵 (#559)：四种价格类型的 (TimeCondition, VolumeCondition) 组合必须
+/// 全部落在**交易所支持**的集合内。2026-12-01 在 simnow 实盘逐一验证：
+///
+/// | 组合 | SHFE | CFFEX | DCE | CZCE |
+/// |---|---|---|---|---|
+/// | GFD + AV | ✅ 挂住 | ✅ 挂住 | ✅ 挂住 | ✅ 挂住 |
+/// | GFD + MV | ❌ 79 不被支持的报单类型 | ❌ | ❌ | ❌ |
+/// | GFD + CV | ❌ 79 不被支持的报单类型 | — | — | — |
+/// | IOC + AV | ✅ | — | — | — |
+/// | IOC + MV | ✅ | — | — | — |
+/// | IOC + CV | ✅ | — | — | — |
+///
+/// 即：**GFD 只允许 AV**。本用例把这条约束钉成表驱动断言 —— 任何人把某个价格类型改成
+/// GFD+MV/CV 都会红，而不再需要靠实盘发现。
+TEST(OrderTypeVt2CtpTest, TimeAndVolumeConditionCombinationsAreExchangeSupported) {
+    struct Case {
+        DzPriceType price_type;
+        char time_condition;
+        char volume_condition;
+        const char* name;
+    };
+    // 期望值刻意写成字面量 (而非再调一次被测函数), 否则断言与实现同源、恒真.
+    const Case cases[] = {
+        {DZ_PRICE_LIMIT, THOST_FTDC_TC_GFD, THOST_FTDC_VC_AV, "limit=gfd+av"},
+        {DZ_PRICE_MARKET, THOST_FTDC_TC_IOC, THOST_FTDC_VC_AV, "market=ioc+av"},
+        {DZ_PRICE_FAK, THOST_FTDC_TC_IOC, THOST_FTDC_VC_MV, "fak=ioc+mv"},
+        {DZ_PRICE_FOK, THOST_FTDC_TC_IOC, THOST_FTDC_VC_CV, "fok=ioc+cv"},
+    };
+    for (const auto& c : cases) {
+        const auto t = ORDERTYPE_VT2CTP(c.price_type);
+        ASSERT_TRUE(t.has_value()) << c.name;
+        EXPECT_EQ(t->time_condition, c.time_condition) << c.name;
+        EXPECT_EQ(t->volume_condition, c.volume_condition) << c.name;
+        // 交易所约束: 当日有效(GFD) 只支持任何数量(AV) —— 覆盖将来新增价格类型时
+        // 误配 GFD+MV/CV 的回归.
+        if (t->time_condition == THOST_FTDC_TC_GFD) {
+            EXPECT_EQ(t->volume_condition, THOST_FTDC_VC_AV)
+                << c.name << ": GFD only supports AnyVolume (counter rejects MV/CV)";
+        }
+    }
 }
 
 TEST(OrderTypeVt2CtpTest, UnsupportedReturnsNullopt) {
@@ -301,7 +346,7 @@ TEST(ToInputOrderFieldTest, LimitBuyOpen) {
     EXPECT_EQ(f.CombOffsetFlag[0], THOST_FTDC_OF_Open);
     EXPECT_EQ(f.OrderPriceType, THOST_FTDC_OPT_LimitPrice);
     EXPECT_EQ(f.TimeCondition, THOST_FTDC_TC_GFD);
-    EXPECT_EQ(f.VolumeCondition, THOST_FTDC_VC_MV);
+    EXPECT_EQ(f.VolumeCondition, THOST_FTDC_VC_AV);  // #559: GFD 只支持任何数量
     EXPECT_EQ(f.MinVolume, 1);
     EXPECT_DOUBLE_EQ(f.LimitPrice, 3900.0);
     EXPECT_EQ(f.VolumeTotalOriginal, 5);

@@ -142,9 +142,14 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
     OrderTypeTriplet r{};
     switch (t) {
         case DZ_PRICE_LIMIT:
+            // GFD 只支持「任何数量」(#559): 「当日有效 + 最小数量(MV)」不是交易所支持的
+            // 组合, 会让每一笔限价单被交易所拒绝 (`79:已撤单报单被拒绝SHFE:不被支持的报单
+            // 类型`, 委托直接落成已撤、且没有 OrderSysID). 四种价格类型的组合已在
+            // simnow 实盘逐一对过四个交易所: GFD+AV / IOC+AV / IOC+MV / IOC+CV 全部可用,
+            // GFD+MV 与 GFD+CV 被拒. CTP 原文限价单示例同样是 GFD+AV.
             r.limit_price_type = THOST_FTDC_OPT_LimitPrice;
             r.time_condition = THOST_FTDC_TC_GFD;
-            r.volume_condition = THOST_FTDC_VC_MV;  // MinVolume (配合 to_input_order_field 设 1)
+            r.volume_condition = THOST_FTDC_VC_AV;  // 任何数量 (允许部分成交)
             break;
         case DZ_PRICE_MARKET:
             r.limit_price_type = THOST_FTDC_OPT_AnyPrice;
@@ -152,6 +157,7 @@ std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept {
             r.volume_condition = THOST_FTDC_VC_AV;
             break;
         case DZ_PRICE_FAK:
+            // FAK = 立即成交剩余撤销: IOC + 最小数量 (MinVolume 配合 to_input_order_field 设 1)
             r.limit_price_type = THOST_FTDC_OPT_LimitPrice;
             r.time_condition = THOST_FTDC_TC_IOC;
             r.volume_condition = THOST_FTDC_VC_MV;
@@ -234,7 +240,8 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
     f.LimitPrice = req.price;
     f.VolumeTotalOriginal = req.volume;
 
-    // MinVolume: FOK 用 volume 模拟"全部成交否则撤销", 其他类型默认 1
+    // MinVolume: FOK 用 volume 模拟"全部成交否则撤销"; FAK 需 1 (最小数量);
+    // AV (限价/市价) 下该字段无意义, 填 1 —— 实盘验证无害 (#559).
     if (req.price_type == DZ_PRICE_FOK) {
         f.MinVolume = req.volume;
     } else {
