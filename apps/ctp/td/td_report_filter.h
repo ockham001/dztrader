@@ -82,8 +82,9 @@ public:
     /// 成交均价刷新 (#248) 据此取基准行, 只覆盖 avg_price 派生列后重新 accept.
     [[nodiscard]] const OrderRecord* find_order(int64_t order_id) const noexcept;
 
-    /// 对比命中 (kSkip) 时回填钩子 (Task 5 据此转发给 order_ref_map_ 修复).
-    /// 本任务内为占位: kSkip 时 rec 已带正确 order_id, 无对外状态变更.
+    /// 对比命中 (kSkip) 时的钩子: 调用方在此按基准行补齐运行期映射.
+    /// 当前为占位 (无对外状态变更): 重启后本地单的映射由**登录日装载**从当日委托行重建
+    /// (`rebuild_order_mappings`, #553), 重放回报在识别块就命中本地单, 不再依赖本钩子回填.
     void replay_hit_order(const OrderRecord& rec);
 
     const std::string& account_id() const noexcept { return account_id_; }

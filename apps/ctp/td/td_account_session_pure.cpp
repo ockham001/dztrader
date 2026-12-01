@@ -126,17 +126,31 @@ void OrderRefMap::insert_cancel_context(DzOrderId order_id, const CancelContext&
     id_to_ctx_[order_id] = ctx;
 }
 
-void OrderRefMap::update_cancel_context(DzOrderId order_id, int32_t front_id, int32_t session_id) {
+void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext& from_report) {
     auto it = id_to_ctx_.find(order_id);
     if (it == id_to_ctx_.end()) {
         return;  // 未找到, 忽略 (外部订单无 ctx)
     }
-    // 仅在非 0 时更新, 避免覆盖已填的有效值 (CTP 早期回报 front_id/session_id 可能为 0)
-    if (front_id != 0) {
-        it->second.front_id = front_id;
+    CancelContext& ctx = it->second;
+    // 仅在非空 / 非 0 时覆盖, 避免把已登记的有效值擦掉 (CTP 早期回报 front_id/session_id
+    // 可能为 0, OrderSysID 也可能尚未分配).
+    if (!from_report.order_ref.empty()) {
+        ctx.order_ref = from_report.order_ref;
     }
-    if (session_id != 0) {
-        it->second.session_id = session_id;
+    if (!from_report.order_sys_id.empty()) {
+        ctx.order_sys_id = from_report.order_sys_id;
+    }
+    if (!from_report.exchange_id.empty()) {
+        ctx.exchange_id = from_report.exchange_id;
+    }
+    if (!from_report.instrument_id.empty()) {
+        ctx.instrument_id = from_report.instrument_id;
+    }
+    if (from_report.front_id != 0) {
+        ctx.front_id = from_report.front_id;
+    }
+    if (from_report.session_id != 0) {
+        ctx.session_id = from_report.session_id;
     }
 }
 

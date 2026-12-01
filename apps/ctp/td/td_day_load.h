@@ -13,7 +13,8 @@
 
 #include <dztrader/core/core_struct.h>  // DzOrderReq
 
-#include "td/td_persist_records.h"  // OrderRecord / TradeRecord
+#include "td/td_account_session_pure.h"  // OrderRefMap / CancelContext (撤单定位重建)
+#include "td/td_persist_records.h"       // OrderRecord / TradeRecord
 
 namespace dztrader::ctp {
 
@@ -72,6 +73,30 @@ std::string format_day_text(int32_t day);
 DayLoadData load_trading_day(SQLite::Database& db,
                              const std::string& account_id,
                              const std::string& day);
+
+/// 登录日装载: 从当日委托行重建 order_ref 映射与撤单定位上下文 (#553).
+///
+/// 为什么必须重建: `OrderRefMap` 是进程内内存映射, td 进程重启后为空。只重建重放过滤器
+/// (去重基准) 而不重建本映射, 会有两个后果:
+/// 1. CTP 重放的旧委托被当成外部单、`generate()` 一个新 order_id —— 同一笔柜台委托在库里
+///    有两行, 策略按原 order_id 查不到最终状态;
+/// 2. 重启前的挂单没有撤单定位上下文, 撤不掉 (cancel_order 只记一条 WARN)。
+///
+/// 只重建本地单 (`is_external == 0`): 外部单不是本系统发出的委托, 本系统不替它撤单;
+/// 且把外部单塞进 `OrderRef -> order_id` 映射会让重放回报走本地单分支 (is_external 翻转)。
+///
+/// 每行重建: order_ref / OrderSysID -> order_id, 策略标识 (重放回报回填用), 以及
+/// CancelContext (order_ref / OrderSysID / ExchangeID / InstrumentID)。
+/// front_id / session_id 留 0 —— 会话级字段不持久化, 旧会话值对当前会话无意义;
+/// 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据
+/// (契约 td-order「撤单定位语义」)。
+///
+/// 归属说明: 本函数放在登录日装载模块而不是 `OrderRefMap` 的成员——它编码的是**装载策略**
+/// (只装本地单、跳过未回报/终态无关字段、把库列翻译成 RunTime 状态), 而 `OrderRefMap` 只应
+/// 负责内存映射的机械行为; 放进 pure 头也会把它拖成「必须认识持久化记录」的模块。
+/// @param map 目标映射表 (登录日装载须在首条重放回报之前调用, 避免重放先于重建误判)
+/// @param orders 当日委托行 (load_trading_day 的结果)
+void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& orders);
 
 /// 无会话账户的账户级 seq 分配器（#13）：主循环线程独占，按账户从 DB MAX(seq) 播种。
 /// 已分配值只增不减（不因 DB 未提交回退），且每次分配取 max(已分配值, DB MAX(seq))：

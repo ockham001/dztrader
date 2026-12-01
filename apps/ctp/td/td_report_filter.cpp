@@ -93,8 +93,8 @@ const OrderRecord* ReportFilter::find_order(int64_t order_id) const noexcept {
 }
 
 void ReportFilter::replay_hit_order(const OrderRecord& rec) {
-    // Task 4 内仅作命中追踪占位 (本类无对外状态变更);
-    // Task 5 在此转发给 order_ref_map_ 修复 (kSkip 时 rec 已带正确 order_id).
+    // 占位 (本类无对外状态变更): 重启后本地单的映射由登录日装载重建 (rebuild_order_mappings,
+    // #553), kSkip 命中时调用方已用基准行 order_id, 无需在此回填 order_ref_map_.
     (void)rec;
 }
 

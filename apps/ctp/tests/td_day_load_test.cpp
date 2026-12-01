@@ -711,7 +711,82 @@ TEST_F(TdDayLoadTest, DayLoadEmptyAccountHasEmptyAvgTracker) {
 }
 
 // ============================================================================
-// 9. avg_price_unchanged: 均价「变化」判定的浮点容差 (契约 §3)
+// 9. #553: 登录日装载重建撤单定位信息 (进程重启后, 重启前的挂单仍可撤)
+//
+// 缺陷之所以存在: CancelContext 原先只在 place_order() 里登记, 进程重启后内存映射为空,
+// 而登录日装载只重建了重放过滤器 (去重基准) —— 重启前的挂单撤不掉, 只有一条 WARN.
+// 本组用真交易库 schema + 带 ext 的当日委托行, 断言重建出的:
+// - order_ref / OrderSysID -> order_id 映射 (CTP 重放旧委托时复用原 order_id, 不 generate 新号);
+// - CancelContext: 方式 A 定位字段 (OrderSysID + ExchangeID) + 公共必填 InstrumentID;
+// - 外部单 (/external) 不参与重建: 本系统不替外部单撤单, 且塞进映射会让重放误判成本地单.
+// ============================================================================
+
+TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
+    {
+        auto db = open_rw();
+        // 已回报的本地挂单: order_ref 与 OrderSysID 都在 ext 里 (OrderSysID 按回报原样)
+        nlohmann::json ext = nlohmann::json::object();
+        ext["order_sys_id"] = "    900011";
+        insert_order(db, "acc1", "20260901", 11, "000000000011", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_LONG, ext);
+        // 刚提交就重启的本地单: 回报未到, ext 里没有 OrderSysID, 只有 order_ref
+        insert_order(db, "acc1", "20260901", 12, "000000000012", 11, DZ_ORDER_SUBMITTING, 0, 0, 0,
+                     DZ_DIRECTION_LONG);
+        // 外部单: 策略标识 /external, 不属于本系统发出的委托
+        insert_order(db, "acc1", "20260901", 13, "000000000013", 12, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_LONG);
+        SQLite::Statement s(
+            db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=13");
+        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.exec();
+        // 本地单的策略标识同样在列里: 重建撤单映射时一并带回 (重放回报的 strategy_id 回填依赖它)
+        SQLite::Statement s2(
+            db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=11");
+        s2.bind(1, "demo_strategy");
+        s2.exec();
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 3u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    // 方式 A 的定位字段齐全: OrderSysID + ExchangeID, 与会话无关 (重连/重启后仍有效)
+    const CancelContext* ctx = map.find_cancel_context(11);
+    ASSERT_NE(ctx, nullptr);
+    EXPECT_EQ(ctx->order_ref, "000000000011");
+    EXPECT_EQ(ctx->order_sys_id, "    900011") << "OrderSysID must be restored verbatim from ext";
+    EXPECT_EQ(ctx->exchange_id, "CFFEX");
+    EXPECT_EQ(ctx->instrument_id, "IF2506");
+    EXPECT_EQ(ctx->front_id, 0) << "session-scoped fields are not persisted";
+    EXPECT_EQ(ctx->session_id, 0);
+
+    // 回报未到的单: 只有 order_ref; 方式 A 不可用 → cancel_order 本地失败并记录 (不静默)
+    const CancelContext* pending = map.find_cancel_context(12);
+    ASSERT_NE(pending, nullptr);
+    EXPECT_EQ(pending->order_ref, "000000000012");
+    EXPECT_TRUE(pending->order_sys_id.empty());
+
+    // order_ref / OrderSysID -> order_id: CTP 重放旧委托时复用原 order_id
+    const DzOrderId* by_ref = map.find_by_order_ref("000000000011");
+    ASSERT_NE(by_ref, nullptr);
+    EXPECT_EQ(*by_ref, 11);
+    const DzOrderId* by_sys = map.find_by_sys_id("    900011");
+    ASSERT_NE(by_sys, nullptr);
+    EXPECT_EQ(*by_sys, 11);
+    // 策略标识随映射重建: 重启后重放回报仍能按策略归因 (不落成空串)
+    const std::string* strategy = map.find_strategy(11);
+    ASSERT_NE(strategy, nullptr);
+    EXPECT_EQ(*strategy, "demo_strategy");
+
+    // 外部单不参与重建 (否则重放回报会被误判成本地单, is_external 翻转)
+    EXPECT_EQ(map.find_by_order_ref("000000000013"), nullptr);
+    EXPECT_EQ(map.find_cancel_context(13), nullptr);
+}
+
+// ============================================================================
+// 10. avg_price_unchanged: 均价「变化」判定的浮点容差 (契约 §3)
 //    累计值每次全量重算, 同价多笔有 1 ULP 级漂移; 裸 == 会误判成变化 → 多推 ORDER_REPORT.
 // ============================================================================
 
