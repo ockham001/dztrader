@@ -105,11 +105,14 @@ DzOrderStatus STATUS_CTP2VT(char ctp_status, UnknownEnumSink* unknown = nullptr)
 
 /// DzPriceType -> CTP 价格类型三元组. 不支持的类型返回 nullopt —— **绝不兜底**:
 /// 兜底等于把一张止损/询价单当普通限价单发给交易所.
-/// DZ_PRICE_LIMIT  -> LimitPrice + GFD + MinVolume
+/// DZ_PRICE_LIMIT  -> LimitPrice + GFD + AnyVolume
 /// DZ_PRICE_MARKET -> AnyPrice  + IOC + AnyVolume
 /// DZ_PRICE_FAK    -> LimitPrice + IOC + MinVolume
 /// DZ_PRICE_FOK    -> LimitPrice + IOC + CV (MinVolume=VolumeTotalOriginal, 由 to_input_order_field
 /// 填)
+///
+/// **「当日有效」只允许「任何数量」**：GFD + MinVolume/CV 不是交易所支持的报单类型，
+/// 会让每一笔单被拒（`79:...不被支持的报单类型`）且没有 OrderSysID（#559）。
 std::optional<OrderTypeTriplet> ORDERTYPE_VT2CTP(DzPriceType t) noexcept;
 
 // ============================================================================
