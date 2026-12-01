@@ -328,3 +328,41 @@ foreach(testfile ${TD_CTP_TESTS})
             dztdstore dzshm dzshm_test_support dztd_ctp_api)
     endif()
 endforeach()
+
+# ============================================================
+# dz_live_cli: 实机验证用的帧注入工具（#561）
+#
+# **不是生产进程**，不进 install/。用途: 「td 网关 → 柜台」这一段真机验证时直接写
+# 契约帧（与策略 SDK 同形），免去每张票现写一次性探针；另带一个行情子命令用于选
+# 「不会立刻成交」的限价。详见 apps/ctp/tools/ 与 docs/agents/ticket-closeout.md §8。
+# 单独 target 而非 install 产物: 它只该由验证者从 build 树手动取用。
+# ============================================================
+add_executable(dz_live_cli
+    tools/dz_live_cli.cpp
+    tools/live_frame_build.cpp
+)
+target_include_directories(dz_live_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# 同时链交易库（place/cancel 走 td 帧）与行情库（quote 子命令用 CThostFtdcMdApi）
+target_link_libraries(dz_live_cli PRIVATE
+    dzcore dzshm dzplatform_headers dztd_ctp_api dzmd_ctp_api
+    spdlog::spdlog nlohmann_json::nlohmann_json
+)
+if(WIN32)
+    target_compile_definitions(dz_live_cli PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0602)
+endif()
+set_target_properties(dz_live_cli PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${DZ_OUTPUT_DIR})
+if(UNIX)
+    set_target_properties(dz_live_cli PROPERTIES BUILD_RPATH "$ORIGIN")
+endif()
+
+# 帧构造单测: 纯函数, 不需要 SHM / CTP 运行环境
+dz_add_test(dzctp_td_live_frame_build_test
+    SOURCES
+        tests/live_frame_build_test.cpp
+        tests/test_main.cpp
+    LABELS fast)
+target_sources(dzctp_td_live_frame_build_test PRIVATE tools/live_frame_build.cpp)
+target_include_directories(dzctp_td_live_frame_build_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# 只链实际用到的: 纯函数 + gtest。不复制 glob 循环里的 spdlog/nlohmann/magic_enum，
+# 也不需要 -Wno-missing-field-initializers（本文件无指定初始化器）。
+target_link_libraries(dzctp_td_live_frame_build_test PRIVATE dzcore GTest::gtest)

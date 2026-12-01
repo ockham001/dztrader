@@ -18,6 +18,7 @@
 #   ./scripts/gate.sh preflight [--tail N] [preflight.sh 参数...]
 #   ./scripts/gate.sh ledger [check_ledger.py 参数...]  # 台账体检（只读；spec 母票/悬空承诺/triage/拍板记录）
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
+#   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
 #   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定自测（不碰工作区）
 #
 # 行为:
@@ -293,6 +294,13 @@ run_and_report() {
     if [ "$fail_tail" -lt 30 ]; then
         fail_tail=30
     fi
+    if [ "$rc" -eq 3 ] && [ "$cmd" = "smoke-live" ] && grep -q 'smoke-live: SKIP' "$LOG"; then
+        # smoke-live 用退出码 3 表示 SKIP；但 gate.sh 的 run_and_report 只有 0/非 0 两态，
+        # 这里特判：SKIP 既不是通过也不是失败，单独给一个不会被误读成绿的 verdict。
+        tail -n "$ok_tail" "$LOG"
+        echo "gate: SKIPPED $cmd — nothing was verified (preconditions unmet)"
+        return 0
+    fi
     if [ "$rc" -eq 0 ]; then
         tail -n "$ok_tail" "$LOG"
         # verdict 行固定打在**末尾**：`./scripts/gate.sh ... 2>&1 | tail -2` 也必须看得见。
@@ -322,6 +330,16 @@ run_and_report() {
 }
 
 case "$CMD" in
+    smoke-live)
+        # 真柜台冒烟（#561）：不在 CI / preflight 里，因为它要真交易所账号 + 交易时段。
+        # 前置不满足时 SKIP（脚本退出码 3），DZ_SMOKE_LIVE_STRICT=1 时改为硬失败。
+        #
+        # **SKIP 必须与通过区分**：本仓最忌讳的失败形态就是「什么都没验却被读成绿」。
+        # 因此这里单独判定 rc=3，打 `gate: SKIPPED` 而不是 `gate: OK`。
+        # 不进分命令槽（gate_status）：它永不是推送放行条件。
+        dz_export_ccache_env "$ROOT"
+        run_and_report smoke-live "$ROOT/scripts/smoke-live.sh" "${ARGS[@]}"
+        ;;
     ledger)
         # 台账体检：只读、不碰构建树，但同样落日志 + 返回真实退出码。
         # 独立分支是因为它不在 scripts/<cmd>.sh 的命名约定里（脚本叫 check_ledger.py）。
@@ -345,7 +363,7 @@ case "$CMD" in
         run_and_report "$CMD" "$ROOT/scripts/$CMD.sh" "${ARGS[@]}"
         ;;
     *)
-        echo "error: unknown gate command: $CMD (build|test|preflight|ledger|wait-ci)" >&2
+        echo "error: unknown gate command: $CMD (build|test|preflight|ledger|wait-ci|smoke-live)" >&2
         exit 2
         ;;
 esac
