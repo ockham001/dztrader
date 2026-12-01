@@ -45,8 +45,9 @@ const ticket = useOrderTicket()
 /**
  * 仅管理员可下单（#549 user story 40/41：普通用户能看交易数据但看不到下单入口）。
  * 这是**界面层**边界；权威边界在服务端（契约 rest §2.9.12 预检 1 回 403 admin_required）。
+ * 判定复用 store 的 `isAdmin`（唯一判定源），不在这里重写 `role === 'admin'`。
  */
-const isAdmin = computed(() => authStore.user?.role === 'admin')
+const isAdmin = computed(() => authStore.isAdmin)
 
 // 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：持仓分组与资金行的账户列在模板里
 // 按 `account_id` 现查 `tdAccountsStore.displayName`（空则回落 id）。持仓/资金行来自 REST

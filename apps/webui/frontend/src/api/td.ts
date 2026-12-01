@@ -113,8 +113,12 @@ export const tdApi = {
    * 生效信号 = 同 `order_id` 的 WS `td_order_report`（契约 webui-ws §5 第 17 条：
    * 前端据此 `order_id` 设 pending，回报到达或超时后退出等待，超时不得判定为失败）。
    *
-   * 预检失败由服务端返回 404/409/503（`account_not_found` / `gateway_not_running` /
-   * `account_offline` 带 `code`；400 与写通道类 503 不带 `code`——契约 rest §1 登记清单）。
+   * 预检失败的错误面（契约 rest §2.9.12 预检 1–6，前端按 `code` / HTTP 状态分支）：
+   * - 403 `admin_required`（只读用户 / 非 admin）；
+   * - 400（请求体字段不合法，**不带** `code`；正常情况下应在表单里被拦住）；
+   * - 503（dzweb 未装配 TD 域 / 账户注册表不可用 / 写通道不可用 / 委托编号计数器不可用，
+   *   均**不带** `code`）；
+   * - 404 `account_not_found`、409 `gateway_not_running` / `account_offline`（带 `code`）。
    */
   placeOrder: (body: TdPlaceOrderBody) =>
     api.post<TdPlaceOrderResponse>('/api/td/orders', body),

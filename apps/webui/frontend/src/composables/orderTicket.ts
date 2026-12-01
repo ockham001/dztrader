@@ -19,12 +19,20 @@
  * 不做 tick / 最小变动价位 / 涨跌停校验，不做今昨可平量校验，未知合约也照样提交——
  * 这些全部由柜台裁决（被拒经 `td_order_report` 的 `Rejected` 回报呈现）。
  */
-import { ApiError } from '@/api/client'
-import type { TdDirection, TdOrderRow, TdPositionEffect, TdPositionRow } from '@/types/api'
+import type {
+  TdDirection,
+  TdOrderRow,
+  TdPlaceOrderBody,
+  TdPositionEffect,
+  TdPositionRow,
+} from '@/types/api'
 import type { ProgressView } from '@/stores/progress'
+import { ACCOUNT_ID_MAX_BYTES, utf8Bytes } from './byteLength'
 import { processCategory } from './processNaming'
+import { groupPositionRows, type TdPositionSide } from './tdPositionView'
 import { tdOrderStatusText, tdPositionEffectText } from './tdOrderView'
 import { tdSessionState, type TdSessionState } from './tdAccountSession'
+import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
 
 /**
  * 手工单默认策略标识（契约 td-order「来源标识」；`DZ_STRATEGY_ID_MANUAL` 的前端对照）。
@@ -113,9 +121,10 @@ export function closePrefillFromPosition(input: PositionPrefillInput): OrderTick
 }
 
 // ===== 字节上限（契约 rest §2.9.12 请求体：超长一律 400，不静默截断）=====
+//
+// `account_id` 的 31 字节与 `utf8Bytes` 与账户表单（#233）是同一事实，单源在
+// `composables/byteLength`；其余上限只服务本端点，留在这里。
 
-/** 账户 ID 上限 = `sizeof(DzAccountId) - 1` */
-export const ACCOUNT_ID_MAX_BYTES = 31
 /** 合约代码上限 = `sizeof(DzInstrumentId) - 1` */
 export const INSTRUMENT_ID_MAX_BYTES = 87
 /** 策略标识上限 = `sizeof(DzStrategyId) - 1` */
@@ -126,11 +135,6 @@ export const STRATEGY_ID_MAX_BYTES = 63
  * 前端提前拦住，避免一个必然 400 的请求走一趟网络。
  */
 export const VOLUME_MAX = 2_147_483_647
-
-/** UTF-8 字节数：上限是**字节**不是字符（中文策略名 3 字节/字） */
-export function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length
-}
 
 /** 解析委托价格：只接受十进制正数（接收 `' 3512.5 '`，拒绝 `'1e3'` / `'.5'` / `'1.'` / `'-1'`） */
 export function parseTicketPrice(raw: string): number | null {
@@ -215,22 +219,14 @@ export function orderTicketActionSummary(draft: OrderTicketDraft): string {
   return volume === null ? `${action}（手数待填）` : `${action} ${volume} 手`
 }
 
-/** 提交请求体（契约 rest §2.9.12）：字段去首尾空白；策略标识空串回落 `/manual` */
-export interface PlaceOrderBody {
-  account_id: string
-  instrument_id: string
-  direction: TicketDirection
-  position_effect: TicketPositionEffect
-  price: number
-  volume: number
-  strategy_id: string
-}
-
 /**
- * 草稿 → 请求体。**只在 {@link orderTicketValidationError} 返回空串后调用**：解析失败时
- * 抛异常而不是静默塞 0（把非法价格当 0 报给柜台等于凭空造一笔废单）。
+ * 草稿 → 请求体（wire 类型即 `types/api.TdPlaceOrderBody`，不另立一份结构化副本：两份定义
+ * 会被 TS 的结构化类型掩盖漂移，而这份对象直接上线到 REST 端点）。
+ *
+ * **只在 {@link orderTicketValidationError} 返回空串后调用**：解析失败时抛异常而不是静默
+ * 塞 0（把非法价格当 0 报给柜台等于凭空造一笔废单）。
  */
-export function toPlaceOrderBody(draft: OrderTicketDraft): PlaceOrderBody {
+export function toPlaceOrderBody(draft: OrderTicketDraft): TdPlaceOrderBody {
   const price = parseTicketPrice(draft.price)
   const volume = parseTicketVolume(draft.volume)
   if (price === null) throw new Error('invalid order ticket price')
@@ -296,72 +292,44 @@ export function orderTicketAccountAvailability(
 
 // ===== 持仓截面（打开时/点刷新时拉一次，不订阅推送）=====
 
-/** 单方向持仓明细（展示用；口径同 `tdPositionView.TdPositionSide`） */
-export interface TicketPositionSide {
-  volume: number
-  today_volume: number
-  yd_volume: number
-  frozen_volume: number
-  price: number
-  price_decimals: number
-}
-
 /** 选定 (账户, 合约) 的持仓截面（快照的展示形态） */
 export interface TicketPositionView {
   exchange_id: string
   /** 多空今仓合计：大于 0 时「平仓」在上期所/能源中心会被柜台当成平昨而拒（见下方提示） */
   today_volume: number
-  long: TicketPositionSide | null
-  short: TicketPositionSide | null
-  /** 价格小数位参考（取自该合约的持仓行；无持仓时由委托行兜底，见 `orderTicketPriceDecimals`） */
-  price_decimals: number
-}
-
-function toTicketSide(row: TdPositionRow): TicketPositionSide {
-  return {
-    volume: row.volume,
-    today_volume: row.today_volume,
-    yd_volume: row.yd_volume,
-    frozen_volume: row.frozen_volume,
-    price: row.price,
-    price_decimals: row.price_decimals,
-  }
-}
-
-/** 同方向出现多行时取 `seq` 较大者（与持仓合并规则一致：`seq` 大者胜） */
-function newerRow(current: TdPositionRow | undefined, candidate: TdPositionRow): TdPositionRow {
-  if (current === undefined || candidate.seq > current.seq) return candidate
-  return current
+  /** 多/空方向明细（类型即持仓面板的 `TdPositionSide`，不另立一份） */
+  long: TdPositionSide | null
+  short: TdPositionSide | null
 }
 
 /**
  * 从持仓快照里取选定 (账户, 合约) 的截面；快照内没有该组合 → null（=「该账户此合约无持仓」，
  * 不是「数据不可用」——后者是快照本身没拉到，由调用方的降级文案表达）。
+ *
+ * 分组**复用持仓面板的 `groupPositionRows`**（#554 票面只禁页面级 store，不禁纯函数）：
+ * 那个函数已经定义了「同 (账户, 合约, 方向) 取 seq 大者、`Net` 不计入多空、`Unknown` 不参与
+ * 轧差」这些口径。下单板再造一份 `newerRow`/`toSide` 会让同一条合并规则出现两个实现，
+ * 某天改动一处、另一处静默用旧口径。
  */
 export function orderTicketPositionView(
   rows: readonly TdPositionRow[],
   accountId: string,
   instrumentId: string,
 ): TicketPositionView | null {
-  let long: TdPositionRow | undefined
-  let short: TdPositionRow | undefined
-  let first: TdPositionRow | undefined
-  for (const row of rows) {
-    if (row.account_id !== accountId || row.instrument_id !== instrumentId) continue
-    if (first === undefined) first = row
-    if (row.direction === 'Long') long = newerRow(long, row)
-    else if (row.direction === 'Short') short = newerRow(short, row)
-  }
-  if (first === undefined) return null
-  // 今仓合计只统计多/空明细；`Net`/`Unknown` 方向行不计入（契约 rest §2.9.3：
-  // 未知值不得映射到其他取值，猜成任一边都会凭空造出今天的可平量）
-  const todayVolume = (long?.today_volume ?? 0) + (short?.today_volume ?? 0)
+  const account = accountId.trim()
+  const instrument = instrumentId.trim()
+  if (account === '' || instrument === '') return null
+  const group = groupPositionRows(rows).find(
+    item => item.account_id === account && item.instrument_id === instrument,
+  )
+  if (group === undefined) return null
+  // 今仓合计只统计多/空明细（`Net`/`Unknown` 方向行已被 groupPositionRows 排除在 long/short
+  // 之外；契约 rest §2.9.3：未知值不得映射到其他取值，猜成任一边都会凭空造出可平量）
   return {
-    exchange_id: first.exchange_id,
-    today_volume: todayVolume,
-    long: long === undefined ? null : toTicketSide(long),
-    short: short === undefined ? null : toTicketSide(short),
-    price_decimals: (long ?? short ?? first).price_decimals,
+    exchange_id: group.exchange_id,
+    today_volume: (group.long?.today_volume ?? 0) + (group.short?.today_volume ?? 0),
+    long: group.long,
+    short: group.short,
   }
 }
 
@@ -407,7 +375,7 @@ export function orderTicketPriceDecimals(
   return null
 }
 
-/** 合约候选（#554 AC：持仓与委托中出现过的合约；契约 webui-ws §5 第 12 条的口径来源） */
+/** 合约候选（#554 AC：持仓与委托中出现过的合约，去重后按名字升序给出） */
 export function orderTicketInstrumentCandidates(
   positions: readonly TdPositionRow[],
   orders: readonly TdOrderRow[],
@@ -485,27 +453,32 @@ export function orderTicketReportText(row: TdOrderRow): string {
  * 分支只认契约 rest §1 登记的 `code`（禁止解析 `error` 文本）与 HTTP 状态码：
  * - `admin_required`（403）/ `account_not_found`（404）/ `gateway_not_running`（409）/
  *   `account_offline`（409）是预检拒绝；
+ * - `password_change_required`（403）是强制改密门禁（契约 rest §1），与权限无关——不单列
+ *   就会落进「需要管理员权限」这条错误结论；
  * - 400 是请求无法解释（本应在表单里被拦住，走到这里说明前后端校验漂移）；
  * - 503 是基础设施不可用（装配 / 注册表 / 写通道 / 委托编号计数器，均不带 `code`）。
  */
 export function orderTicketPlaceErrorText(error: unknown): string {
-  if (error instanceof ApiError) {
-    const code = typeof error.body?.code === 'string' ? error.body.code : ''
-    if (code === 'admin_required') return '需要管理员权限才能下单'
-    if (code === 'account_not_found') return '交易账户不存在（可能已被删除）'
-    if (code === 'gateway_not_running') return '交易网关未运行'
-    if (code === 'account_offline') return '交易账户未就绪（未登录或离线）'
-    switch (error.status) {
-      case 400: return '请求参数不合法（已阻止，请检查表单）'
-      case 401: return '登录状态已失效，请重新登录'
-      case 403: return '需要管理员权限才能下单'
-      case 404: return '交易账户不存在（可能已被删除）'
-      case 409: return '交易账户当前不可下单'
-      case 503: return '交易通道不可用（服务未能写入事件通道）'
-      default: return `提交失败（HTTP ${error.status}）`
-    }
+  // 提取器复用 `tdAccountErrors` 的既有实现（运行时不可信的任意 Error → code / status），
+  // 不在本模块重写一份 `error.body?.code` 的形状假设。
+  const code = tdAccountErrorCodeOf(error)
+  const status = tdAccountErrorStatusOf(error)
+  if (code === 'admin_required') return '需要管理员权限才能下单'
+  // 强制改密门禁（契约 rest §1）：被重置口令的账户在改密前所有接口 403，与权限无关
+  if (code === 'password_change_required') return '需要先完成强制修改密码'
+  if (code === 'account_not_found') return '交易账户不存在（可能已被删除）'
+  if (code === 'gateway_not_running') return '交易网关未运行'
+  if (code === 'account_offline') return '交易账户未就绪（未登录或离线）'
+  if (status === undefined) return '提交失败：无法连接服务'
+  switch (status) {
+    case 400: return '请求参数不合法（已阻止，请检查表单）'
+    case 401: return '登录状态已失效，请重新登录'
+    case 403: return '需要管理员权限才能下单'
+    case 404: return '交易账户不存在（可能已被删除）'
+    case 409: return '交易账户当前不可下单'
+    case 503: return '交易通道不可用（服务未能写入事件通道）'
+    default: return `提交失败（HTTP ${status}）`
   }
-  return '提交失败：无法连接服务'
 }
 
 /**

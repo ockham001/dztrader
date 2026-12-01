@@ -9,7 +9,8 @@
  * ## 关键行为（票面硬约束，逐条落点）
  *
  * - **无二次确认弹窗**：提交按钮的文案就是动作摘要（`买入开仓 3 手`），参数核对由表单承担；
- * - **不自动提交**：双击持仓行只预填（见 `closePrefillFromPosition`），提交永远是用户点按钮；
+ * - **不自动提交**：双击持仓行只预填（见 `closePrefillFromPosition`），提交只走按钮——
+ *   字段内按 Enter 被显式拦下（见 `onFormKeydown`），不让「输入法候选确认」变成一笔真单；
  * - **不自动改写开平**：上期所/能源中心 + 今仓 > 0 时只在开平旁说明「平仓等同平昨」；
  * - **不做 tick / 最小变动价位校验**：价格与手数只做「能不能构成一笔合法请求」的校验，
  *   业务合法性交柜台裁决（被拒经回报 `remark` 呈现）；
@@ -135,6 +136,23 @@ function onAccountChange(event: Event): void {
   touched.value = true
   const value = (event.target as HTMLSelectElement).value
   if (value !== '') draft.value.account_id = value
+}
+
+/**
+ * 阻止**输入框内的 Enter 隐式提交**（原生 form 的默认行为）。
+ *
+ * 为什么必须拦：提交就是真金白银的真实委托，而「无二次确认弹窗」的设计把核对责任交给了
+ * 按钮文案。输入框里按 Enter 触发的是同一个 submit——键盘用户以为在换行/选候选（中文输入法
+ * 的候选确认也是 Enter），结果直接发单，与 DESIGN.md「Nothing is sent until the button is
+ * pressed」矛盾。因此：字段内的 Enter 一律不提交；提交只走按钮（按钮聚焦时 Enter/Space
+ * 由浏览器转成 click，不经过这里）。
+ */
+function onFormKeydown(event: KeyboardEvent): void {
+  const target = event.target
+  if (!(target instanceof HTMLElement)) return
+  if (target.tagName === 'BUTTON') return
+  if (event.key !== 'Enter') return
+  event.preventDefault()
 }
 
 // ===== 合约 / 价格小数位 / 候选（来自本次快照）=====
@@ -369,11 +387,13 @@ function sideVolume(value: number | null | undefined): string {
 </script>
 
 <template>
+  <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- form 不是控件：这里用**事件委托**拦下字段内的 Enter 隐式提交（真实委托只能走按钮），交互目标本身是 input/select -->
   <form
     class="order-ticket"
     data-test="order-ticket"
     novalidate
     @submit.prevent="submit"
+    @keydown="onFormKeydown"
     @input="touched = true"
   >
     <!-- 账户：只列就绪账户（#554 AC）；不可用账户在下方给原因 -->
@@ -426,9 +446,6 @@ function sideVolume(value: number | null | undefined): string {
           <option v-for="candidate in instrumentCandidates" :key="candidate" :value="candidate" />
         </datalist>
       </div>
-      <p v-if="priceDecimalsHint" class="order-ticket__hint" data-test="order-ticket-decimals">
-        {{ priceDecimalsHint }}
-      </p>
     </div>
 
     <div class="order-ticket__row">
@@ -493,6 +510,11 @@ function sideVolume(value: number | null | undefined): string {
             autocomplete="off"
           >
         </div>
+        <!-- 价格小数位参考紧挨价格输入框（#554 AC「价格旁」）：来源只有持仓/委托行的
+             price_decimals（系统不提供行情），没有记录时如实说未知、不猜交易所精度。 -->
+        <p v-if="priceDecimalsHint" class="order-ticket__hint" data-test="order-ticket-decimals">
+          {{ priceDecimalsHint }}
+        </p>
       </div>
 
       <!-- 手数：只接受正整数 -->
@@ -565,7 +587,7 @@ function sideVolume(value: number | null | undefined): string {
         </p>
         <table
           v-if="positionView"
-          class="ds-table ds-table--dense order-ticket__positions"
+          class="ds-table order-ticket__positions"
           data-test="order-ticket-position-table"
         >
           <thead>
@@ -581,21 +603,21 @@ function sideVolume(value: number | null | undefined): string {
           <tbody>
             <tr data-test="order-ticket-position-long">
               <td>多</td>
-              <td class="cell-num">{{ sideVolume(positionView.long?.volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.long?.today_volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.long?.yd_volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.long?.frozen_volume) }}</td>
-              <td class="cell-num">
+              <td class="num">{{ sideVolume(positionView.long?.volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.long?.today_volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.long?.yd_volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.long?.frozen_volume) }}</td>
+              <td class="num">
                 {{ positionView.long ? formatTdPrice(positionView.long.price, positionView.long.price_decimals) : '—' }}
               </td>
             </tr>
             <tr data-test="order-ticket-position-short">
               <td>空</td>
-              <td class="cell-num">{{ sideVolume(positionView.short?.volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.short?.today_volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.short?.yd_volume) }}</td>
-              <td class="cell-num">{{ sideVolume(positionView.short?.frozen_volume) }}</td>
-              <td class="cell-num">
+              <td class="num">{{ sideVolume(positionView.short?.volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.short?.today_volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.short?.yd_volume) }}</td>
+              <td class="num">{{ sideVolume(positionView.short?.frozen_volume) }}</td>
+              <td class="num">
                 {{ positionView.short ? formatTdPrice(positionView.short.price, positionView.short.price_decimals) : '—' }}
               </td>
             </tr>
@@ -705,8 +727,19 @@ function sideVolume(value: number | null | undefined): string {
   flex-shrink: 0;
 }
 
-.order-ticket__positions {
-  width: 100%;
+/* 浮窗里的迷你持仓表：复用全局 `.ds-table` 排版与 `.num` 的右对齐等宽数字，
+   只把单元格内边距压到浮窗尺度。刻意**不**用 `.cell-num` / `.ds-table--dense`：
+   那两个类定义在 `dashboard.css` 的 `.dashboard-panel` 作用域下，而浮窗 Teleport 到
+   body、没有该祖先 —— 用了不会报错，只会静默不生效（审查实测）。 */
+.order-ticket .order-ticket__positions th,
+.order-ticket .order-ticket__positions td {
+  padding: var(--spacer-4) var(--spacer-8);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+.order-ticket .order-ticket__positions th {
+  font-size: var(--body-xs-font-size);
 }
 
 .order-ticket__error {

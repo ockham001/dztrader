@@ -6,6 +6,7 @@ import OrderTicketPanel from '../OrderTicketPanel.vue'
 import { ApiError } from '@/api/client'
 import { tdApi } from '@/api/td'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
 import {
@@ -317,6 +318,20 @@ describe('价格与手数（#554 AC：价格小数位参考、非法价格/手�
     expect(wrapper.get('[data-test="order-ticket-validation"]').text()).toBe('手数必须是正整数')
   })
 
+  it('字段内按 Enter 不会隐式提交（真实委托只能走按钮）', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
+
+    const price = wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement
+    // 模拟键盘 Enter 的默认行为：若未被 preventDefault，浏览器会对 form 做隐式提交
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    price.dispatchEvent(enter)
+
+    expect(enter.defaultPrevented).toBe(true)
+    expect(tdApi.placeOrder).not.toHaveBeenCalled()
+  })
+
   it('价格与手数合法时提交按钮文案 = 动作摘要（方向+开平+手数）', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper, { direction: 'Short', effect: 'CloseToday', volume: '5' })
@@ -521,6 +536,18 @@ describe('持仓截面（#554 AC：打开时拉取、标注截至时刻、手动
     const wrapper = await mountPanel()
     expect(wrapper.get('[data-test="order-ticket-position-empty"]').text())
       .toBe('选择账户与合约后显示持仓截面')
+  })
+
+  it('持仓截面只用自己拉的快照：页面级持仓 store 的推送不改变面板显示', async () => {
+    const wrapper = await mountPanel()
+    await fillValidOrder(wrapper)
+    expect(wrapper.get('[data-test="order-ticket-position-long"]').findAll('td')[1].text()).toBe('2')
+
+    // 页面级 store 收到一条“更新”（模拟 WS 推送）：面板若复用它，这里就会变成 99
+    useTdPositionsStore().applyPositionEvent(position({ volume: 99, seq: 99 }))
+    await nextTick()
+    expect(useTdPositionsStore().rows).toHaveLength(1)
+    expect(wrapper.get('[data-test="order-ticket-position-long"]').findAll('td')[1].text()).toBe('2')
   })
 
   it('快照内该组合无持仓时明确说「快照内无持仓」，不是「交易数据不可用」', async () => {

@@ -43,7 +43,8 @@ const aboutOpen = ref(false)
 // 界面层的边界，真正的权限边界在服务端（契约 rest §2.9.12 预检 1 回 403 admin_required）。
 const ticket = useOrderTicket()
 const ticketOpen = computed(() => ticket.isOpen.value)
-const isAdmin = computed(() => auth.user?.role === 'admin')
+/** 复用 store 的 `isAdmin`（唯一判定源），不在这里重写 `role === 'admin'` */
+const isAdmin = computed(() => auth.isAdmin)
 
 const displayName = computed(() => auth.user?.display_name || auth.user?.username || 'Admin')
 const avatarLetter = computed(() => displayName.value.charAt(0).toUpperCase())

@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { ApiError } from '@/api/client'
 import {
-  ACCOUNT_ID_MAX_BYTES,
   CLOSE_EQUALS_CLOSE_YESTERDAY_EXCHANGES,
   INSTRUMENT_ID_MAX_BYTES,
   MANUAL_STRATEGY_ID,
@@ -26,6 +25,7 @@ import {
   shouldWarnCloseEqualsCloseYesterday,
   toPlaceOrderBody,
 } from '../orderTicket'
+import { ACCOUNT_ID_MAX_BYTES } from '../byteLength'
 import type { OrderTicketDraft } from '../orderTicket'
 import type { TdOrderRow, TdPositionRow } from '@/types/api'
 
@@ -146,15 +146,6 @@ describe('closePrefillFromPosition（平仓预填：净持仓正/负/0/锁仓）
     expect(result.position_effect).toBe('Open')
     expect(result.volume).toBe('1')
     expect(result.price).toBe('')
-  })
-
-  it('预填不自动提交：函数只产出草稿，没有任何副作用可触发提交', () => {
-    // 预填是纯函数——「不自动提交」由调用方（仪表盘只调 openWith）保证，这里断言纯函数
-    // 不返回任何提交标记/不修改入参（票面：双击只把表单填好）
-    const input = { account_id: 'acc_a', instrument_id: 'rb2701', net_volume: 3 }
-    const snapshot = { ...input }
-    closePrefillFromPosition(input)
-    expect(input).toEqual(snapshot)
   })
 })
 
@@ -381,7 +372,12 @@ describe('orderTicketPositionView（(账户, 合约) 持仓截面）', () => {
     expect(orderTicketPositionView([position()], 'acc_a', 'ag2701')).toBeNull()
   })
 
-  it('只持多仓 → 多方明细 + 今仓合计 + 交易所 + 小数位', () => {
+  it('账户或合约未选（空串/空白）→ null（不把"未选"当成某个空键的持仓）', () => {
+    expect(orderTicketPositionView([position()], '', 'rb2701')).toBeNull()
+    expect(orderTicketPositionView([position()], 'acc_a', '  ')).toBeNull()
+  })
+
+  it('只持多仓 → 多方明细 + 今仓合计 + 交易所', () => {
     const view = orderTicketPositionView([position()], 'acc_a', 'rb2701')
     expect(view).not.toBeNull()
     expect(view!.exchange_id).toBe('SHFE')
@@ -395,7 +391,6 @@ describe('orderTicketPositionView（(账户, 合约) 持仓截面）', () => {
       price_decimals: 1,
     })
     expect(view!.short).toBeNull()
-    expect(view!.price_decimals).toBe(1)
   })
 
   it('多空双持（锁仓）→ 两条明细各自呈现，今仓为两侧合计', () => {
@@ -443,7 +438,6 @@ describe('shouldWarnCloseEqualsCloseYesterday（上期所/能源中心 + 今仓 
     today_volume: 1,
     long: null,
     short: null,
-    price_decimals: 1,
   }
 
   it('上期所/能源中心 + 今仓 > 0 → 显示说明', () => {
@@ -533,6 +527,9 @@ describe('orderTicketPlaceErrorText（提交失败的可读原因）', () => {
       .toBe('交易网关未运行')
     expect(orderTicketPlaceErrorText(new ApiError(409, { error: 'account offline', code: 'account_offline' })))
       .toBe('交易账户未就绪（未登录或离线）')
+    // 强制改密门禁也是 403：不按 code 单列会被误说成「需要管理员权限」
+    expect(orderTicketPlaceErrorText(new ApiError(403, { error: 'password change required', code: 'password_change_required' })))
+      .toBe('需要先完成强制修改密码')
   })
 
   it('不带 code 的基础设施失败按 HTTP 状态给出可读原因', () => {
