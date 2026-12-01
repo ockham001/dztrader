@@ -82,7 +82,8 @@ const CANDIDATES_LIMIT = 1000
 
 /**
  * 策略标识的副作用提示（ADR 0066 已知限制 / 票面 AC）。用户验收要求去掉常驻小字，因此
- * 只保留为输入框的 `title` 提示：信息仍可发现，但不占版面。
+ * 不做可见文案，改为 `title`（鼠标悬浮）+ `aria-describedby` 指向的视觉隐藏文案（键盘/
+ * 读屏）：信息仍可发现，但不占版面。
  */
 const STRATEGY_SIDE_EFFECT_HINT = '以某个策略名下单，会让该策略进程收到这笔它没下的委托回报'
 
@@ -498,7 +499,7 @@ function onFormKeydown(event: KeyboardEvent): void {
       </div>
     </div>
 
-    <!-- 策略标识：默认平台保留值 /manual，可改写任意文本（副作用提示走 title，不占版面） -->
+    <!-- 策略标识：默认平台保留值 /manual，可改写任意文本（副作用提示走 title + aria-describedby，不占版面） -->
     <div class="order-ticket__field">
       <label class="order-ticket__label" :for="fieldId('strategy')">策略标识</label>
       <div class="ds-input" :title="STRATEGY_SIDE_EFFECT_HINT">
@@ -622,6 +623,7 @@ function onFormKeydown(event: KeyboardEvent): void {
   font-family: var(--font-family-metric);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
