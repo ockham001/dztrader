@@ -246,28 +246,22 @@ FAKE_GH
     }
 
     # 已发布的 #246 被跳过 -> 放行。
-    _st_merged_case "already-in-main-skipped" "origin/main" 0 "already merged into"
-    # main ref 解析不出时退化为旧行为 -> 拦截（绝不放宽判定）。
-    # 用一个**确实不存在**的 ref 名，且临时仓库里没有本地 main 分支可回退 —— 用 detached
-    # 环境太绕，改为验证「无从判定时 bad 计数照旧生效」：把本票提交也改成别人的票号。
-    _st_merged_case_strict() {
-        local got_rc got_out
-        got_out="$( cd "$merged_tmp" && PUSH_SCOPE_ALLOW_CI_BUSY=1 \
-            DZ_PUSH_SCOPE_MAIN_REF="refs/heads/definitely-absent" \
-            bash "$merged_tmp/scripts/check-push-scope.sh" 999 \
-            --base refs/remotes/feat/issue-999-x --head HEAD 2>&1 )"
-        got_rc=$?
-        # 本地 main 仍在（可作为回退参照），因此 #246 仍被跳过；这条用例锁的是
-        # 「跳过逻辑不会把本票自己的提交也跳掉」——把票号换成 #999 之外的值来验证 bad 计数。
-        if printf '%s' "$got_out" | grep -q "ok: push range contains only #999"; then
-            echo "selftest ok merged-mainref-fallback -> rc=$got_rc"
-        else
-            echo "selftest FAIL merged-mainref-fallback: unexpected output" >&2
-            printf '  output: %s\n' "$got_out" >&2
-            fails=$((fails + 1))
-        fi
-    }
-    _st_merged_case_strict
+    _st_merged_case "already-in-main-skipped" "refs/remotes/origin/main" 0 "already merged into"
+
+    # 核心性质（#561 审查）：**参照点解析不出时必须退化为严格判定，不得放宽**。
+    # 用一个确实不存在的 ref -> MAIN_REF 留空 -> #246 不再被跳过 -> 应以「missing #999」拦截。
+    _st_merged_case "no-main-ref-falls-back-to-strict" "refs/heads/definitely-absent" 1 "missing #999"
+
+    # 另一条性质：**本地 main 不得被当成「已发布」**。临时仓库里本地 main 指向含 #246 的
+    # 提交，但 origin/main 若不存在，那些 commit 就没发布过 -> 必须拦截（不得跳过）。
+    (
+        cd "$merged_tmp" || exit 1
+        # 只保留本地 main 分支（origin/main 已在上面用例里被显式指定为别的 ref，
+        # 这里确保默认路径下 origin/main 真的不可解析）
+        git update-ref -d refs/remotes/origin/main 2>/dev/null || true
+    ) >/dev/null 2>&1
+    _st_merged_case "local-main-is-not-published" "refs/heads/definitely-absent" 1 "missing #999"
+
     rm -rf "${merged_tmp:?}"
 
     if [ "$fails" -ne 0 ]; then
@@ -295,17 +289,24 @@ if [ -z "$BASE" ]; then
     BASE="$(resolve_base)"
 fi
 
-# 「已发布」参照点：范围里落在这里面的 commit 视为已发布（见下方跳过逻辑）。
-# 默认 origin/main；可用 DZ_PUSH_SCOPE_MAIN_REF 覆盖（selftest 与非常规仓库布局用）。
-# 解析不出时留空 = 不跳过任何 commit（退化为旧行为，不会放宽判定）。
+# 「已发布」参照点：范围里落在这里面的 commit 视为**已发布**（见下方跳过逻辑）。
+#
+# 必须用**远端跟踪分支** origin/main，绝不能回退到本地 main：
+# 本地 main 可能领先 origin（本地合了但没推），把它的 commit 当「已发布」跳过，
+# 等于让一个未发布的别人的票混过本守卫——正好是本守卫要防的事故（#561 审查实测复现）。
+# 解析不出时留空 = 不跳过任何 commit（退化为严格行为，绝不放宽）。
+#
+# DZ_PUSH_SCOPE_MAIN_REF 只给 selftest / 非常规仓库布局用；它接受任意 ref，因此
+# 调用方不得把它当作放宽判定的一般旋钮——生产路径只有 push-ticket.sh 调，不设该变量。
 MAIN_REF=""
-for _cand in "${DZ_PUSH_SCOPE_MAIN_REF:-origin/main}" main; do
-    [ -n "$_cand" ] || continue
-    if git rev-parse --verify --quiet "${_cand}^{commit}" >/dev/null 2>&1; then
-        MAIN_REF="$_cand"
-        break
-    fi
-done
+if [ -n "${DZ_PUSH_SCOPE_MAIN_REF:-}" ]; then
+    MAIN_REF_CAND="${DZ_PUSH_SCOPE_MAIN_REF}"
+else
+    MAIN_REF_CAND="refs/remotes/origin/main"
+fi
+if git rev-parse --verify --quiet "${MAIN_REF_CAND}^{commit}" >/dev/null 2>&1; then
+    MAIN_REF="${MAIN_REF_CAND}"
+fi
 
 if [ -z "$HEAD_SHA" ]; then
     HEAD_SHA="$(git rev-parse HEAD)"

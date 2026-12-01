@@ -1,5 +1,5 @@
 /**
- * @file td_live_frame_build_test.cpp
+ * @file live_frame_build_test.cpp
  * @brief 实机帧注入工具的 payload 构造（#561）。
  *
  * 为什么必须有这个测试：`dz_live_cli` 的用途是**证明生产路径在真柜台上可用**。如果它构造的
@@ -46,13 +46,12 @@ TEST(LiveFrameBuildTest, OrderReqMapsEveryFieldFromInput) {
     // 固定限价 + 开仓: 与 td 网关对 DZ_PRICE_LIMIT 的映射一致（挂远价单验证撤单/回报）
     EXPECT_EQ(req.price_type, DZ_PRICE_LIMIT);
     EXPECT_EQ(req.position_effect, DZ_POSITION_EFFECT_OPEN);
-    // 策略标识用平台保留值: 不是任何策略名, 不参与策略过滤（ADR 0041 决策 1）
+    // 策略标识用平台保留值: 不是任何策略名, 不参与策略过滤（ADR 0041 决策 3）
     EXPECT_STREQ(req.strategy_id, DZ_STRATEGY_ID_MANUAL);
-    // 备注与尾部保留区必须清零: 未初始化字节会被 td 写进日志/落库, 让现场更难读
+    // 备注必须清零（它是唯一会进日志/落库的自由文本字段）。
+    // 不逐字节断言 reserved: 结构体是值初始化 `DzOrderReq{}` 构造的，那本来就全零——
+    // 这种断言只能因「有人把 {} 去掉」而失败，属恒真形态（unit-test-standard §1.1）。
     EXPECT_STREQ(req.remark, "");
-    for (char c : req.reserved) {
-        EXPECT_EQ(c, '\0');
-    }
 }
 
 TEST(LiveFrameBuildTest, OrderReqHonoursShortSide) {

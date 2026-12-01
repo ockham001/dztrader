@@ -58,7 +58,10 @@
 
 **`build/` 是中间产物，禁止直接运行。** 运行、部署、打包一律从 `install/<plat>/<arch>/Release/` 取（唯一产物源）。Debug 产物永不部署，`run-dev` 在 Debug 下会打印 `=== DEBUG BUILD - 仅本地调试，禁止部署生产 ===`。
 
-**唯一例外（#514）**：宿主 dev 栈占用 `install/` 时，可按 [ticket-closeout](docs/agents/ticket-closeout.md) §8 的隔离验证栈 recipe 把 `build/` 产物暂存到 `.cache/verify_run/` 运行——仅本地实机验证，不部署、不作为交付产物。
+**两条例外**：
+
+- **（#514）** 宿主 dev 栈占用 `install/` 时，可按 [ticket-closeout](docs/agents/ticket-closeout.md) §8 的隔离验证栈 recipe 把 `build/` 产物暂存到 `.cache/verify_run/` 运行——仅本地实机验证，不部署、不作为交付产物。
+- **（#561）验证工具可从 `build/` 直接取用**：`dz_live_cli`（实机帧注入）与 `scripts/smoke-live.sh` 是**验证工具**，不是可交付进程——刻意不 `install`，因为进 `install/` 就等于进了部署包。它们只从 `build/<plat>/<arch>/<cfg>/` 运行，配合隔离验证栈使用。判据：只读/只写本地验证栈的 SHM 与 DB，不参与生产运行。
 
 ### 5. 禁止直接 `npm run build`
 

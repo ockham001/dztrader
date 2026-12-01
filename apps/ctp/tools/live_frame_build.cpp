@@ -7,7 +7,7 @@ namespace dztrader::ctp::live {
 DzOrderReq build_order_req(const OrderInput& input, DzOrderId order_id) {
     DzOrderReq req{};
     req.order_id = order_id;
-    // 平台保留策略标识: 验证动作由人触发, 不属于任何策略 (ADR 0041 决策 1).
+    // 平台保留策略标识: 验证动作由人触发, 不属于任何策略 (ADR 0041 决策 3).
     copy_string(req.strategy_id, DZ_STRATEGY_ID_MANUAL, true);
     copy_string(req.account_id, input.account_id.c_str(), true);
     copy_string(req.instrument_id, input.instrument_id.c_str(), true);

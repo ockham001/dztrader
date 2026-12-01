@@ -25,7 +25,10 @@
 #   2. 该委托拿到 OrderSysID（柜台给了交易所编号）
 #   3. 撤单后委托状态变为 CANCELED
 #
-# 退出码: 0=通过或 SKIP；1=冒烟失败；2=用法/环境错误
+# 退出码: 0=通过；3=SKIP（前置不满足，未验证任何东西）；1=冒烟失败；2=用法/环境错误
+#
+# **SKIP 必须有独立退出码**：若用 0 表示，`gate.sh` 会打 `gate: OK smoke-live`，与本仓
+# 最忌讳的「假绿」同形——什么都没验，却被读成通过。
 
 set -uo pipefail
 
@@ -33,6 +36,22 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STRICT="${DZ_SMOKE_LIVE_STRICT:-0}"
 EXIT_FAIL=1
 EXIT_ENV=2
+EXIT_SKIP=3
+
+# 未知参数视为用法错误（EXIT_ENV），而不是静默忽略——静默忽略会让「本想覆盖某参数却没生效」
+# 变成一次假验证。
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            sed -n '2,/^$/p' "$0"
+            exit 0
+            ;;
+        *)
+            printf 'smoke-live: error: unknown argument: %s\n' "$1" >&2
+            exit "$EXIT_ENV"
+            ;;
+    esac
+done
 
 say() { printf 'smoke-live: %s\n' "$*"; }
 skip_or_fail() {
@@ -43,7 +62,7 @@ skip_or_fail() {
     fi
     printf 'smoke-live: SKIP: %s\n' "$reason"
     printf 'smoke-live: set DZ_SMOKE_LIVE_STRICT=1 to make preconditions hard failures\n'
-    exit 0
+    exit "$EXIT_SKIP"
 }
 
 # ---- 前置 1: 栈在跑、event 通道可达 -----------------------------------------
@@ -55,6 +74,7 @@ ACCOUNT="${DZ_SMOKE_ACCOUNT:-}"
 INSTRUMENT="${DZ_SMOKE_INSTRUMENT:-}"
 PRICE="${DZ_SMOKE_PRICE:-}"
 VOLUME="${DZ_SMOKE_VOLUME:-1}"
+
 [ -n "$ACCOUNT" ] || skip_or_fail "DZ_SMOKE_ACCOUNT not set"
 [ -n "$INSTRUMENT" ] || skip_or_fail "DZ_SMOKE_INSTRUMENT not set"
 [ -n "$PRICE" ] || skip_or_fail "DZ_SMOKE_PRICE not set"
@@ -132,6 +152,17 @@ case "$status" in
             "$ORDER_ID" "$status" >&2
         printf 'smoke-live:   hint: check the td log for StatusMsg; a recurrent "不被支持的报单类型"\n' >&2
         printf 'smoke-live:   or "当前状态禁止此项操作" means a field/combination bug or a closed session\n' >&2
+        exit "$EXIT_FAIL"
+        ;;
+    4)
+        printf 'smoke-live: FAIL: order %s was FULLY FILLED (status=4); pick a price further from\n' \
+            "$ORDER_ID" >&2
+        printf 'smoke-live:   the market so the order rests instead of trading (see dz_live_cli quote)\n' >&2
+        exit "$EXIT_FAIL"
+        ;;
+    1)
+        printf 'smoke-live: FAIL: order %s stuck in SUBMITTING (status=1); no counter ack after 20s\n' \
+            "$ORDER_ID" >&2
         exit "$EXIT_FAIL"
         ;;
     *)

@@ -89,6 +89,10 @@ OTHER_CALL_RES = (
     # `std::cerr << "..."` 与 `std::cerr << std::format("...")`：两个形态都要抓
     # （前者是预先拼好的字符串，后者是格式化串）。
     re.compile(r'\bstd::cerr\s*<<\s*(?:std::format\s*\(\s*)?'),
+    # `std::fprintf(stderr, "fmt", ...)`：AGENTS §四 的文本规范同样约束它（"所有错误描述 /
+    # 异常消息 / 日志文本"），此前不在扫描正则里 → 15 处站点全靠人眼（#561 审查实测漏了
+    # 一处 `msg=%s` 未加引号）。按第一个字符串字面量取 fmt（第 2 实参），与 spdlog 同口径。
+    re.compile(r'\bstd::fprintf\s*\(\s*stderr\s*,\s*'),
 )
 
 CALL_RES = (SPDLOG_CALL_RE, *OTHER_CALL_RES)

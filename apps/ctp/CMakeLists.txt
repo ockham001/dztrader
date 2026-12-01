@@ -363,9 +363,6 @@ dz_add_test(dzctp_td_live_frame_build_test
     LABELS fast)
 target_sources(dzctp_td_live_frame_build_test PRIVATE tools/live_frame_build.cpp)
 target_include_directories(dzctp_td_live_frame_build_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(dzctp_td_live_frame_build_test PRIVATE
-    dzcore GTest::gtest dzplatform_headers
-    spdlog::spdlog magic_enum::magic_enum nlohmann_json::nlohmann_json)
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    target_compile_options(dzctp_td_live_frame_build_test PRIVATE -Wno-missing-field-initializers)
-endif()
+# 只链实际用到的: 纯函数 + gtest。不复制 glob 循环里的 spdlog/nlohmann/magic_enum，
+# 也不需要 -Wno-missing-field-initializers（本文件无指定初始化器）。
+target_link_libraries(dzctp_td_live_frame_build_test PRIVATE dzcore GTest::gtest)

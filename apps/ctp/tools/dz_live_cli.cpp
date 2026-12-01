@@ -79,10 +79,7 @@ struct EventWriter {
 };
 
 std::optional<EventWriter> open_event_writer() {
-    if (env_or_empty("DZTRADER_HOME").empty()) {
-        std::fprintf(stderr, "error: DZTRADER_HOME is not set (point it at the running stack)\n");
-        return std::nullopt;
-    }
+    // DZTRADER_HOME 的守卫在 main()（对所有子命令统一），这里只负责打开通道。
     const auto shm_dir = dztrader::paths::shm();
     try {
         auto meta = std::make_shared<dztrader::shm::ChannelMeta>(
@@ -192,8 +189,8 @@ public:
                         int,
                         bool) override {
         if (info != nullptr && info->ErrorID != 0) {
-            std::fprintf(stderr, "error: md login rejected | error_id=%d msg=%s\n", info->ErrorID,
-                         info->ErrorMsg);
+            std::fprintf(stderr, "error: md login rejected | error_id=%d msg=\"%s\"\n",
+                         info->ErrorID, info->ErrorMsg);
             return;
         }
         char* instruments[1] = {instrument_.data()};
@@ -298,6 +295,15 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         usage();
         return kExitUsage;
+    }
+    // AGENTS §一.2 硬门禁: 任何 dz* 可执行文件都不得在未设 DZTRADER_HOME 时运行——
+    // paths::*() 会在真实 home 下建 shm/ db/ cache/，难以清理。所有子命令统一在此守卫
+    // （quote 也用到 paths::cache()，此前只守了 place/cancel，是个真实缺口）。
+    if (env_or_empty("DZTRADER_HOME").empty()) {
+        std::fprintf(stderr,
+                     "error: DZTRADER_HOME is not set | advice=\"point it at the project "
+                     ".cache/verify_home or .dztrader_dev\"\n");
+        return kExitNoChannel;
     }
     const std::string cmd(argv[1]);
     if (cmd == "-h" || cmd == "--help") {
