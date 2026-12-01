@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）复用 account_not_found / gateway_not_running / account_offline，**不新增** `code`（字段校验与通道失败都不带 `code`）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -122,7 +122,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ### 2.9 交易数据
 
-交易数据端点直查交易库（`$DZTRADER_HOME/db/trade.db`，ADR 0041/0043）：每请求独立只读连接、`busy_timeout` 200ms，游标分页、禁止 OFFSET 深翻页；dzweb 不保留委托/成交/持仓/资金记录镜像。端点分四类：只读直查（委托/成交/持仓/资金）、内存计数器（统计）、账户配置写、交易数据刷新（后两类转发 SHM 帧）；不读任何记录镜像。
+交易数据端点直查交易库（`$DZTRADER_HOME/db/trade.db`，ADR 0041/0043）：每请求独立只读连接、`busy_timeout` 200ms，游标分页、禁止 OFFSET 深翻页；dzweb 不保留委托/成交/持仓/资金记录镜像。端点分四类：只读直查（委托/成交/持仓/资金）、内存计数器（统计）、账户配置写与会话控制、交易动作（资金刷新 / 下单）——后两类转发 SHM 帧；不读任何记录镜像。
 
 | 方法/路径 | 语义 | 帧/镜像联动 |
 |---|---|---|
@@ -131,6 +131,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/td/positions` | 持仓列表（全部已登记账户，各账户锚点日，游标分页） | 直查交易库 |
 | GET `/api/td/trading_accounts` | 资金列表（全部已登记账户，各账户锚点日，不分页） | 直查交易库 |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
+| POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5） |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
 | POST `/api/td/accounts` | 添加交易账户配置（admin） | → `TD_REQ_MODIFY_CONFIG{AddAccount}`（契约 td-config §2.1/§3）；生效信号 = `RTN_TD_CONFIG` |
@@ -558,6 +559,59 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 本端点不改变账户配置、不读交易库、不受 §2.9.8 降级影响；重复点击 / 多客户端并发在 td 侧按最小间隔合并，不放大查询次数。
 - 每行一个刷新入口，不做「全部账户刷新」；账户行是否可点由在线状态决定（前端义务，契约 webui-ws §5）。
 
+#### 2.9.12 手工下单
+
+写端点，把一笔**运维态手工单**（契约 td-order 的 `DZ_FRAME_TD_ORDER_REQ`）写入事件通道，由目标交易网关按 payload `account_id` 归属自取并发往柜台。与 §2.9.10/§2.9.11 同属「写帧 + 异步生效」形态：响应只表示已写入事件通道，**不等待柜台结果**。
+
+| 方法/路径 | 语义 | 帧/生效信号 |
+|---|---|---|
+| POST `/api/td/orders` | 手工下单（admin），返回平台分配的 `order_id` | → `TD_ORDER_REQ`（basic 帧，payload `DzOrderReq`，契约 td-order）；生效信号 = WS `td_order_report`（同 `order_id`，契约 webui-ws §2.5） |
+
+**请求体**（JSON object，字段缺失/类型不符/取值不在枚举集合 → 400 `{"error":"bad request"}`，不带 `code`）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
+| instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`DzInstrumentId` 容量 − 1）；合法性由柜台裁决，见「约束」 |
+| direction | string | 是 | `Long` / `Short`（§2.9.3 枚举名前两个；`Net` / `Unknown` 不是合法出账方向） |
+| position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**不接受** `Auto` / `Unknown`：td 侧当前硬拒 AUTO） |
+| price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |
+| volume | number | 是 | 手数，正整数（≤ `DzVolume` 上限） |
+| strategy_id | string | 否 | 策略标识 = 订单**归属**，≤ 63 字节（`DzStrategyId` 容量 − 1）；缺省/空串 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）。任意文本（含不存在的策略名），见「约束」 |
+
+字段超长**一律 400，不静默截断**（截断会静默改掉订单归属或合约，属于把错误数据当正确数据）。
+
+`price_type` **不接受客户端指定**：本端点只发限价单（`DZ_PRICE_LIMIT`）。市价单不在运维态手工单范围内（ADR 0066），需要时另立端点。
+
+**预检**（失败时不写帧）：
+
+1. admin 角色；否则 403 `{"error":"admin required","code":"admin_required"}`。
+2. 请求体形状与字段校验（见上表）；不合法 → 400 `{"error":"bad request"}`（不带 `code`——与 §2.9.7 的字段级 `code` 不同，本端点的字段校验是「请求无法解释」，不是业务唯一性冲突）。
+3. **账户在线守卫**（与 §2.9.11 同一实现，唯一真相源 `td_session_guard.h`）：
+   - `account_id` 由账户注册表解析网关；注册表降级（`available:false`）→ 503 `{"error":"account registry unavailable"}`；注册表无该账户 → 404 `{"error":"account not found","code":"account_not_found"}`。
+   - 目标网关必须是已注册的 `dztd_*` 进程且当前 Running；否则 409 `{"error":"td gateway not running","code":"gateway_not_running"}`。
+   - 账户必须在线（`ACCOUNT_STATUS` Ready）；否则 409 `{"error":"account offline","code":"account_offline"}`。
+   - 写通道不可用：503 `{"error":"shm writer not available"}`（不带 `code`）。
+4. **委托编号分配**：`order_id` 由跨进程共享计数器（`OrderIdMeta`，`CHANNEL_NAME_ORDER_ID`）分配；master 启动时已按交易库 `MAX(order_id)+1` 播种（ADR 0041 §6）。dzweb **只打开并 `generate()`**，不自建计数器、不降级到本地分配——计数器不可用即视同写通道不可用：503 `{"error":"shm writer not available"}`（**不写帧**，见「响应」）。
+5. 写帧失败：503 `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
+
+**响应**：200 `{"ok":true,"order_id":<平台分配的委托编号>}`——`order_id` 是该笔委托的平台身份，前端据此把随后到达的 `td_order_report` 与本次提交关联。响应**只表示已写入事件通道**，不代表柜台已接受：接受/拒绝都经 WS `td_order_report` 异步到达（`status=Rejected`，原因在 `remark`）。
+
+**拒单的两条路径**（前端须区别对待）：
+
+- **柜台拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，如「平今仓位不足」「未知合约」由柜台判定的情形）→ 除 `ORDER_REPORT` 外还写 `NOTIFY_UI` 进消息中心（`status=Rejected` 且 `error_id != -1`，契约 notify-ui，既有链路，本端点不新增通知）。
+- **网关本地拒单**（`place_order` 出账前校验：AUTO 开平、不支持的枚举、未就绪、未知合约、风控）→ 只推 `ORDER_REPORT`（`status=Rejected`，`error_id = -1`，原因在 `remark`），**不进消息中心**（`reject_order` 不写 `NOTIFY_UI`）。前端若只盯消息中心会漏看这一类，因此「提交后该单变为已拒」必须以委托列表/回报为准，消息中心只是补充。
+
+**约束**：
+
+- **不等待柜台结果、不查库、不返回新鲜委托行**（避免 REST 长挂）。委托出现在委托列表（§2.9.3）的时机 = 回报落库后，即前端下次拉基线或 WS 增量到达时。
+- **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，被拒进消息中心；郑商所对价格按 tick 静默截取是已知限制。
+- **未知合约**由 td 网关在发单前本地拒单（`status=Rejected`，`remark` 含「未知合约」，`error_id = -1`）——那是网关侧的业务拒单，不是平台预检失败，不进消息中心（见「拒单的两条路径」）。
+- **策略标识表达归属，不表达来源**：以某个运行中策略名下单时，该策略进程会收到这笔它没下的 `ORDER_REPORT`（SDK 按 `strategy_id` 精确匹配投递）。BarStrategy v1 忽略全部回报；自定义策略若把 `order_report` 当「我的单确认」处理会误判——已知限制，记录于 ADR 0066。
+- **不写 `SET_LOGICAL_POSITION`、不调用任何策略接口**：手工单是真实柜台单，只改变账户实际持仓，不推进策略虚拟台账。
+- 本端点是**唯一**的手工报单入口；dzweb 是 `TD_ORDER_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
+- 与 §2.9.8 降级无关（不读交易库）；重复提交产生两笔独立委托（平台不做幂等去重——`order_id` 每次新分配）。
+
 ---
 
 ### 2.10 交易接口进程
@@ -647,3 +701,4 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 账户表单字段按网关的 `interface_type`（从 `instance_id` 派生，契约 td-config §1）选择；不展示明文密码（回报中恒为 `"****"`）。
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
+  - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。

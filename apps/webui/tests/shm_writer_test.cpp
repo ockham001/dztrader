@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/core/this_process.h>
+#include <dztrader/core/core_struct.h>
 #include <dztrader/data_type.h>
 #include <dztrader/core/core_data_type.h>
+#include <dztrader/core/string_util.h>
 #include <dztrader/platform/process.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_codec.h>
@@ -305,6 +307,45 @@ TEST_F(WebuiShmWriterTest, WriteTdSessionNullWriterReturnsFalse) {
     ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
     EXPECT_FALSE(writer.write_td_connect("dztd_ctp", "acc_a"));
     EXPECT_FALSE(writer.write_td_disconnect("dztd_ctp", "acc_a"));
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdOrderReqWritesBasicFramePayload) {
+    // 契约 td-order / rest §2.9.12：basic 帧（无 instance_id），payload = DzOrderReq。
+    DzOrderReq req{};
+    req.order_id = 4242;
+    dztrader::copy_string(req.strategy_id, DZ_STRATEGY_ID_MANUAL, true);
+    dztrader::copy_string(req.account_id, "acc_a", true);
+    dztrader::copy_string(req.instrument_id, "rb2601", true);
+    req.price = 3512.5;
+    req.volume = 2;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_CLOSE;
+
+    ASSERT_TRUE(shm_writer_->write_td_order_req(req));
+
+    auto view = next_frame_view(DZ_FRAME_TD_ORDER_REQ);
+    ASSERT_TRUE(view.has_value());
+    // basic 帧：帧长恰为头 + 结构体（无 DzExtInstFrameHeader），payload 逐字段一致
+    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderReq));
+    const auto& payload = view->payload<DzOrderReq>();
+    EXPECT_EQ(payload.order_id, 4242);
+    EXPECT_STREQ(payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(payload.account_id, "acc_a");
+    EXPECT_STREQ(payload.instrument_id, "rb2601");
+    EXPECT_DOUBLE_EQ(payload.price, 3512.5);
+    EXPECT_EQ(payload.volume, 2);
+    EXPECT_EQ(payload.direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(payload.price_type, DZ_PRICE_LIMIT);
+    EXPECT_EQ(payload.position_effect, DZ_POSITION_EFFECT_CLOSE);
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdOrderReqNullWriterReturnsFalseAndWritesNothing) {
+    ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
+    DzOrderReq req{};
+    req.order_id = 1;
+    EXPECT_FALSE(writer.write_td_order_req(req));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
 }
 
 TEST_F(WebuiShmWriterTest, WriteNotifiesRegisteredReaders) {

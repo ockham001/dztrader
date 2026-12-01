@@ -5,6 +5,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <dztrader/core/core_struct.h>  // DzOrderReq（TD_ORDER_REQ basic 帧 payload）
 #include <dztrader/shm/writer.h>
 #include <dztrader/platform/process.h>
 
@@ -105,6 +106,12 @@ public:
     /// （事件通道广播，td 按 payload `account_id` 过滤）；payload `{account_id, request_id}`。
     /// 返回 true = 已写入事件通道（不表示查询已完成；生效信号 = 新 `TRADING_ACCOUNT` 帧）。
     bool write_td_refresh_req(const std::string& account_id, int64_t request_id);
+
+    /// 写下单请求帧 `DZ_FRAME_TD_ORDER_REQ`（契约 td-order / rest §2.9.12）：basic 帧、
+    /// **无 instance_id**（事件通道广播，td 网关按 payload `account_id` 归属过滤）。
+    /// req 由调用方填满（含已分配的 `order_id`）；本方法只负责写帧 + 唤醒订阅者。
+    /// 返回 true = 已写入事件通道（不表示柜台已接受；结果 = 异步 `ORDER_REPORT`）。
+    bool write_td_order_req(const DzOrderReq& req);
 
     bool is_ready() const { return event_writer_ != nullptr; }
 

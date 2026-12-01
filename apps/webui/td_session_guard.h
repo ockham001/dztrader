@@ -1,8 +1,10 @@
 #ifndef DZTRADER_WEBUI_TD_SESSION_GUARD_H_
 #define DZTRADER_WEBUI_TD_SESSION_GUARD_H_
 
+#include <drogon/HttpTypes.h>
 #include <dztrader/platform/process.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -57,9 +59,12 @@ inline bool td_gateway_running(const ProcessMirror& process_mirror, const std::s
     return status.has_value() && status->state == platform::ChildState::Running;
 }
 
-/// 资金手动刷新（契约 rest §2.9.11）的守卫结果：无 admin 区分（任意已认证用户），
-/// 但「注册表 → 网关 Running → 账户在线 → 写通道」顺序与错误映射与 session guard 同源。
-enum class TdRefreshGuard {
+/// 资金手动刷新（契约 rest §2.9.11）与手工下单（§2.9.12）共用的**账户在线守卫**结果：
+/// 两者都要求「账户已登记 → 网关 Running → 账户在线 → 写通道就绪」，且错误码完全一致，
+/// 因此判定与错误映射都只有这一处实现（后续撤单端点同样接入，不另写第二套）。
+/// 与 session guard 的差异：**无 admin 区分**——admin 由各端点自己先判（§2.9.11 任意已认证
+/// 用户、§2.9.12 仅 admin），守卫只管账户与通道侧的可用性。
+enum class TdAccountOnlineGuard {
     Ok,
     RegistryUnavailable,  ///< 注册表未装配 / 降级 → REST 503 account registry unavailable
     AccountInvalid,       ///< 账户未登记 → REST 404 account_not_found
@@ -68,32 +73,70 @@ enum class TdRefreshGuard {
     ChannelUnavailable,   ///< 事件通道 writer 不可用 → REST 503 shm writer not available
 };
 
-/// 资金刷新守卫纯函数（唯一实现；`td_data_controller` 的 POST refresh 端点消费）。
+/// 账户在线守卫的 REST 错误映射（**唯一实现**，见 {@link td_account_online_guard_error}）。
+struct TdAccountOnlineGuardError {
+    drogon::HttpStatusCode status;
+    std::string_view error;  ///< 人类可读消息（小写英文、无句号）
+    std::string_view code;   ///< 机器码；空 = 不带 `code`（基础设施失败，契约 rest §1）
+};
+
+/// 账户在线守卫纯函数（唯一实现；`td_data_controller` 的 POST refresh 与 POST orders 消费）。
 /// @param writer_ready 事件通道 writer 是否就绪
 /// @param account_online 账户是否在 dzweb 在线（Ready）集合
-inline TdRefreshGuard evaluate_td_refresh_guard(TdAccountRegistry* registry,
-                                                ProcessMirror* process_mirror,
-                                                std::string_view account_id,
-                                                bool account_online,
-                                                bool writer_ready) {
+inline TdAccountOnlineGuard evaluate_td_account_online_guard(TdAccountRegistry* registry,
+                                                             ProcessMirror* process_mirror,
+                                                             std::string_view account_id,
+                                                             bool account_online,
+                                                             bool writer_ready) {
     if (registry == nullptr || !registry->available()) {
-        return TdRefreshGuard::RegistryUnavailable;
+        return TdAccountOnlineGuard::RegistryUnavailable;
     }
     if (account_id.empty() || !registry->find(std::string(account_id)).has_value()) {
-        return TdRefreshGuard::AccountInvalid;
+        return TdAccountOnlineGuard::AccountInvalid;
     }
     const auto entry = registry->find(std::string(account_id));
     if (process_mirror == nullptr || !td_gateway_registered(*process_mirror, entry->gateway) ||
         !td_gateway_running(*process_mirror, entry->gateway)) {
-        return TdRefreshGuard::GatewayNotRunning;
+        return TdAccountOnlineGuard::GatewayNotRunning;
     }
     if (!account_online) {
-        return TdRefreshGuard::AccountOffline;
+        return TdAccountOnlineGuard::AccountOffline;
     }
     if (!writer_ready) {
-        return TdRefreshGuard::ChannelUnavailable;
+        return TdAccountOnlineGuard::ChannelUnavailable;
     }
-    return TdRefreshGuard::Ok;
+    return TdAccountOnlineGuard::Ok;
+}
+
+/// 守卫结果 → REST 错误（状态码 + `error` + 可选 `code`）的**唯一映射**。
+/// 资金刷新（§2.9.11）与手工下单（§2.9.12）的错误码因此不可能分叉；`Ok` 无映射。
+inline std::optional<TdAccountOnlineGuardError> td_account_online_guard_error(
+    TdAccountOnlineGuard guard) {
+    switch (guard) {
+        case TdAccountOnlineGuard::RegistryUnavailable:
+            return TdAccountOnlineGuardError{.status = drogon::k503ServiceUnavailable,
+                                             .error = "account registry unavailable",
+                                             .code = {}};
+        case TdAccountOnlineGuard::AccountInvalid:
+            return TdAccountOnlineGuardError{.status = drogon::k404NotFound,
+                                             .error = "account not found",
+                                             .code = "account_not_found"};
+        case TdAccountOnlineGuard::GatewayNotRunning:
+            return TdAccountOnlineGuardError{.status = drogon::k409Conflict,
+                                             .error = "td gateway not running",
+                                             .code = "gateway_not_running"};
+        case TdAccountOnlineGuard::AccountOffline:
+            return TdAccountOnlineGuardError{.status = drogon::k409Conflict,
+                                             .error = "account offline",
+                                             .code = "account_offline"};
+        case TdAccountOnlineGuard::ChannelUnavailable:
+            return TdAccountOnlineGuardError{.status = drogon::k503ServiceUnavailable,
+                                             .error = "shm writer not available",
+                                             .code = {}};
+        case TdAccountOnlineGuard::Ok:
+            break;
+    }
+    return std::nullopt;
 }
 
 /// 统一守卫纯函数。

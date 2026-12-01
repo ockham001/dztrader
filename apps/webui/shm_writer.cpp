@@ -104,6 +104,24 @@ bool ShmWriter::write_td_refresh_req(const std::string& account_id, int64_t requ
     return ok;
 }
 
+bool ShmWriter::write_td_order_req(const DzOrderReq& req) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 契约 td-order：basic 帧（无 instance_id，事件通道广播），td 网关按 payload
+    // account_id 归属过滤。order_id 已由调用方从跨进程共享计数器取得（rest §2.9.12），
+    // 本方法不再分配。
+    const bool ok = platform::write_struct(*event_writer_, DZ_FRAME_TD_ORDER_REQ, req);
+    if (ok) {
+        spdlog::debug("td order req written | account={} order_id={} instrument={} volume={}",
+                      req.account_id, req.order_id, req.instrument_id, req.volume);
+    } else {
+        spdlog::error("write td order req failed | account={} order_id={}", req.account_id,
+                      req.order_id);
+    }
+    return ok;
+}
+
 bool ShmWriter::write_process_control(platform::ProcessAction action,
                                       const std::string& target,
                                       std::optional<nlohmann::json> config) {

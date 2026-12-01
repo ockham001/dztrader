@@ -1,16 +1,151 @@
 #include "td_data_controller.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string_view>
 
 #include "td_read_db.h"
 #include "td_session_guard.h"
 
+#include <dztrader/core/core_struct.h>
+#include <dztrader/core/string_util.h>
+#include <dztrader/data_type.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <utility>
 
 namespace dztrader::webui {
+
+namespace {
+
+/// 契约 rest §2.9.12 请求体的**解析结果**：字段校验通过后的订单参数。
+/// 枚举在这里已转成帧取值（而不是在写帧时再转），让「校验」与「构造帧」之间没有第二处
+/// 字符串映射——值域与契约 §2.9.3 一致（出账方向 / 开平不接受 Unknown / Auto）。
+struct TdPlaceOrderInput {
+    std::string account_id;
+    std::string instrument_id;
+    DzDirection direction = DZ_DIRECTION_LONG;
+    DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;
+    double price = 0.0;
+    DzVolume volume = 0;
+    std::string strategy_id;  ///< 已按缺省规则填好（空串 → `/manual`）
+};
+
+/// 契约 §2.9.3 的 PascalCase 出账方向 → `DzDirection`。
+/// 只接受 `Long` / `Short`：`Net` 是持仓侧内部标签、`Unknown` 是回报侧状态，都不能出账
+/// （td 网关同样本地拒单，这里提前到 REST 层给出明确 400 而不是写一帧注定被拒的数据）。
+std::optional<DzDirection> parse_order_direction(std::string_view text) {
+    if (text == "Long") return DZ_DIRECTION_LONG;
+    if (text == "Short") return DZ_DIRECTION_SHORT;
+    return std::nullopt;
+}
+
+/// 契约 §2.9.3 的 PascalCase 开平标志 → `DzPositionEffect`。
+/// 只接受四个真实开平：`Auto`（td 侧硬拒）与 `Unknown` 不是合法出账取值。
+std::optional<DzPositionEffect> parse_order_position_effect(std::string_view text) {
+    if (text == "Open") return DZ_POSITION_EFFECT_OPEN;
+    if (text == "Close") return DZ_POSITION_EFFECT_CLOSE;
+    if (text == "CloseToday") return DZ_POSITION_EFFECT_CLOSE_TODAY;
+    if (text == "CloseYesterday") return DZ_POSITION_EFFECT_CLOSE_YESTDAY;
+    return std::nullopt;
+}
+
+/// 字符串字段校验：存在、是 string、非空、≤ `capacity - 1` 字节（`Dz*` 定长数组容量）。
+/// **超长一律拒绝，不静默截断**（契约 rest §2.9.12：截断会静默改掉订单归属或合约）。
+std::optional<std::string> read_bounded_string(const nlohmann::json& body,
+                                               const char* key,
+                                               size_t max_bytes) {
+    const auto it = body.find(key);
+    if (it == body.end() || !it->is_string()) {
+        return std::nullopt;
+    }
+    std::string value = it->get<std::string>();
+    if (value.empty() || value.size() > max_bytes) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// 契约 rest §2.9.12 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
+/// `strategy_id` 选填，缺失或空串 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）。
+std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& body) {
+    if (!body.is_object()) {
+        return std::nullopt;
+    }
+    TdPlaceOrderInput input;
+    const auto account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+    const auto instrument_id =
+        read_bounded_string(body, "instrument_id", sizeof(DzInstrumentId) - 1);
+    if (!account_id.has_value() || !instrument_id.has_value()) {
+        return std::nullopt;
+    }
+    input.account_id = *account_id;
+    input.instrument_id = *instrument_id;
+
+    const auto direction_it = body.find("direction");
+    const auto effect_it = body.find("position_effect");
+    if (direction_it == body.end() || !direction_it->is_string() || effect_it == body.end() ||
+        !effect_it->is_string()) {
+        return std::nullopt;
+    }
+    const auto direction = parse_order_direction(direction_it->get<std::string>());
+    const auto position_effect = parse_order_position_effect(effect_it->get<std::string>());
+    if (!direction.has_value() || !position_effect.has_value()) {
+        return std::nullopt;
+    }
+    input.direction = *direction;
+    input.position_effect = *position_effect;
+
+    // price：必须是有限数字（NaN / Inf 无法序列化进帧，也不是合法委托价）
+    const auto price_it = body.find("price");
+    if (price_it == body.end() || !price_it->is_number()) {
+        return std::nullopt;
+    }
+    input.price = price_it->get<double>();
+    if (!std::isfinite(input.price)) {
+        return std::nullopt;
+    }
+
+    // volume：正整数（0 手与负数手都是废单），且不超过 `DzVolume` 上限。
+    // 接受数学意义上的整数（`2` 与 `2.0` 都收，`2.5` 拒）——契约说的是「正整数」，
+    // 不是「JSON 整数类型」；按类型拒会让 `2.0` 这种等价写法得到莫名其妙的 400。
+    const auto volume_it = body.find("volume");
+    if (volume_it == body.end() || !volume_it->is_number()) {
+        return std::nullopt;
+    }
+    const double volume_value = volume_it->get<double>();
+    if (!std::isfinite(volume_value) || volume_value <= 0.0 ||
+        std::floor(volume_value) != volume_value ||
+        volume_value > static_cast<double>(std::numeric_limits<DzVolume>::max())) {
+        return std::nullopt;
+    }
+    input.volume = static_cast<DzVolume>(volume_value);
+
+    // strategy_id：选填；缺失 / 空串 → 保留值 `/manual`；非 string 或超长 → 400
+    const auto strategy_it = body.find("strategy_id");
+    if (strategy_it == body.end() ||
+        (strategy_it->is_string() && strategy_it->get<std::string>().empty())) {
+        input.strategy_id = DZ_STRATEGY_ID_MANUAL;
+    } else {
+        if (!strategy_it->is_string()) {
+            return std::nullopt;
+        }
+        auto value = read_bounded_string(body, "strategy_id", sizeof(DzStrategyId) - 1);
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        input.strategy_id = *value;
+    }
+    return input;
+}
+
+}  // namespace
 
 void TdCtrl::get_orders(const drogon::HttpRequestPtr& req,
                         std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
@@ -147,42 +282,24 @@ void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
     }
     const auto online = domain_->online_accounts();
     const bool account_online = std::find(online.begin(), online.end(), account_id) != online.end();
-    // 预检唯一实现见 td_session_guard.h（注册表 → 网关 → 在线 → 写通道）。
-    const auto guard = evaluate_td_refresh_guard(registry_.get(), process_mirror_.get(), account_id,
-                                                 account_online,
-                                                 shm_writer_ != nullptr && shm_writer_->is_ready());
-    switch (guard) {
-        case TdRefreshGuard::RegistryUnavailable:
-            SPDLOG_WARN("td refresh trading account rejected: registry unavailable | account={}",
-                        account_id);
-            callback(
-                error_response(drogon::k503ServiceUnavailable, "account registry unavailable"));
-            return;
-        case TdRefreshGuard::AccountInvalid:
-            SPDLOG_WARN("td refresh trading account rejected: account not found | account={}",
-                        account_id);
-            callback(
-                error_with_code(drogon::k404NotFound, "account not found", "account_not_found"));
-            return;
-        case TdRefreshGuard::GatewayNotRunning:
-            SPDLOG_WARN("td refresh trading account rejected: gateway not running | account={}",
-                        account_id);
-            callback(error_with_code(drogon::k409Conflict, "td gateway not running",
-                                     "gateway_not_running"));
-            return;
-        case TdRefreshGuard::AccountOffline:
-            SPDLOG_WARN("td refresh trading account rejected: account offline | account={}",
-                        account_id);
-            callback(error_with_code(drogon::k409Conflict, "account offline", "account_offline"));
-            return;
-        case TdRefreshGuard::ChannelUnavailable:
+    // 预检唯一实现见 td_session_guard.h（注册表 → 网关 → 在线 → 写通道），错误映射同样
+    // 只有一份（td_account_online_guard_error），与手工下单端点共用。
+    const auto guard = evaluate_td_account_online_guard(
+        registry_.get(), process_mirror_.get(), account_id, account_online,
+        shm_writer_ != nullptr && shm_writer_->is_ready());
+    if (const auto err = td_account_online_guard_error(guard); err.has_value()) {
+        if (guard == TdAccountOnlineGuard::ChannelUnavailable) {
             SPDLOG_ERROR(
                 "td refresh trading account rejected: shm writer not available | account={}",
                 account_id);
-            callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
-            return;
-        case TdRefreshGuard::Ok:
-            break;
+        } else {
+            SPDLOG_WARN("td refresh trading account rejected | account={} reason=\"{}\"",
+                        account_id, err->error);
+        }
+        callback(err->code.empty() ? error_response(err->status, std::string(err->error))
+                                   : error_with_code(err->status, std::string(err->error),
+                                                     std::string(err->code)));
+        return;
     }
     if (!shm_writer_->write_td_refresh_req(account_id, /*request_id=*/0)) {
         SPDLOG_ERROR("td refresh trading account dispatch failed | account={}", account_id);
@@ -191,6 +308,98 @@ void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
     }
     SPDLOG_INFO("td refresh trading account dispatched | account={}", account_id);
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
+}
+
+// 契约 rest §2.9.12：手工下单（写端点，fire-and-forget，仅 admin）。
+void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
+                         std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 预检 1：admin（契约 rest §2.9.12；动用真实资金，仅管理员）。code 用契约登记的
+    // admin_required，不用其它端点的遗留形态（rest §1 明确新代码不得以它们为先例）。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    // 预检 2：请求体形状与字段校验（契约 rest §2.9.12 字段表）。不合法 → 400 不带 code：
+    // 这是「请求无法解释」，不是业务预检拒绝。
+    const auto input = parse_place_order_body(body);
+    if (!input.has_value()) {
+        SPDLOG_WARN("td place order rejected: bad request body");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
+        SPDLOG_ERROR("td place order rejected: td domain not wired | account={}",
+                     input->account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 3：账户在线守卫（与资金刷新端点**同一实现** + 同一套错误映射，
+    // 契约 rest §2.9.11 与 §2.9.12 明确要求不得出现第二套判定）。
+    const auto online = domain_->online_accounts();
+    const bool account_online =
+        std::find(online.begin(), online.end(), input->account_id) != online.end();
+    const auto guard = evaluate_td_account_online_guard(
+        registry_.get(), process_mirror_.get(), input->account_id, account_online,
+        shm_writer_ != nullptr && shm_writer_->is_ready());
+    if (const auto err = td_account_online_guard_error(guard); err.has_value()) {
+        if (guard == TdAccountOnlineGuard::ChannelUnavailable) {
+            SPDLOG_ERROR("td place order rejected: shm writer not available | account={}",
+                         input->account_id);
+        } else {
+            SPDLOG_WARN("td place order rejected | account={} reason=\"{}\"", input->account_id,
+                        err->error);
+        }
+        callback(err->code.empty() ? error_response(err->status, std::string(err->error))
+                                   : error_with_code(err->status, std::string(err->error),
+                                                     std::string(err->code)));
+        return;
+    }
+    // 预检 4：委托编号。跨进程共享计数器（master 按交易库 MAX(order_id)+1 播种）。
+    // 计数器未装配即视同写通道不可用：**503，不降级到本地分配**（契约 rest §2.9.12）。
+    if (!order_id_meta_) {
+        SPDLOG_ERROR("td place order rejected: order id meta not available | account={}",
+                     input->account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+    const DzOrderId order_id = order_id_meta_->generate();
+
+    // 帧 payload：契约 td-order 的 DzOrderReq。仅发限价单（v1 只做限价，ADR 0066），
+    // remark 留空（产品明确不要备注字段）。
+    DzOrderReq order_req{};
+    order_req.order_id = order_id;
+    copy_string(order_req.strategy_id, input->strategy_id.c_str(), true);
+    copy_string(order_req.account_id, input->account_id.c_str(), true);
+    copy_string(order_req.instrument_id, input->instrument_id.c_str(), true);
+    order_req.remark[0] = '\0';
+    order_req.price = input->price;
+    order_req.volume = input->volume;
+    order_req.direction = input->direction;
+    order_req.price_type = DZ_PRICE_LIMIT;
+    order_req.position_effect = input->position_effect;
+
+    // 预检 5：写帧失败 → 503（不带 code）。order_id 已消耗，不回收——计数器只增不减
+    // 是既有语义（ADR 0041 §6），空洞无害。
+    if (!shm_writer_->write_td_order_req(order_req)) {
+        SPDLOG_ERROR("td place order dispatch failed | account={} order_id={}", input->account_id,
+                     order_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO(
+        "td place order dispatched | account={} order_id={} instrument={} direction={} "
+        "position_effect={} price={} volume={} strategy={}",
+        input->account_id, order_id, input->instrument_id, static_cast<int>(input->direction),
+        static_cast<int>(input->position_effect), input->price, input->volume, input->strategy_id);
+    callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"order_id", order_id}}));
 }
 
 }  // namespace dztrader::webui

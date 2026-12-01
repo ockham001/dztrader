@@ -3,6 +3,8 @@
 
 #include <drogon/HttpController.h>
 
+#include <dztrader/shm/order_id_meta.h>
+
 #include <memory>
 #include <string>
 
@@ -34,7 +36,9 @@ namespace dztrader::webui {
 /// 不接受 `accounts` 过滤；未装配 / 未就绪 → 200 `{"available":false,"reason":"not_ready"}`。
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
-/// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）。
+/// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；
+/// `POST /api/td/orders`（§2.9.12，仅 admin）同一套账户在线预检，再从跨进程共享计数器取
+/// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）。
 ///
 /// 线程：drogon 固定单 IO 线程且查询为同步只读 + 200ms busy_timeout（§2.9），
 /// 与 SysmonCtrl 的历史查询同型；无共享可变状态。
@@ -49,7 +53,10 @@ public:
     /// @param registry 账户注册表（持仓/资金的账户全集**第三源**，契约 rest §2.9.1；
     ///        nullptr = 未装配，此时两源兜底，行为与接入注册表前一致）
     /// @param process_mirror 进程镜像（刷新端点预检：网关是否已注册且 Running）
-    /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`；nullptr = 未装配 → 503）
+    /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
+    ///        `TD_ORDER_REQ`；nullptr = 未装配 → 503）
+    /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
+    ///        未装配/打开失败 → 下单端点 503 `shm writer not available`，**不降级本地分配**）
     TdCtrl(std::shared_ptr<Repository> repo,
            std::shared_ptr<TdDomainService> domain,
            std::shared_ptr<TdOrdersQuery> orders,
@@ -58,7 +65,8 @@ public:
            std::shared_ptr<TdTradingAccountsQuery> trading_accounts,
            std::shared_ptr<TdAccountRegistry> registry = nullptr,
            std::shared_ptr<ProcessMirror> process_mirror = nullptr,
-           std::shared_ptr<ShmWriter> shm_writer = nullptr)
+           std::shared_ptr<ShmWriter> shm_writer = nullptr,
+           std::shared_ptr<shm::OrderIdMeta> order_id_meta = nullptr)
         : ControllerBase(std::move(repo)),
           domain_(std::move(domain)),
           orders_(std::move(orders)),
@@ -67,7 +75,8 @@ public:
           trading_accounts_(std::move(trading_accounts)),
           registry_(std::move(registry)),
           process_mirror_(std::move(process_mirror)),
-          shm_writer_(std::move(shm_writer)) {}
+          shm_writer_(std::move(shm_writer)),
+          order_id_meta_(std::move(order_id_meta)) {}
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(TdCtrl::get_orders, "/api/td/orders", drogon::Get);
@@ -78,6 +87,7 @@ public:
     ADD_METHOD_TO(TdCtrl::refresh_trading_account,
                   "/api/td/trading_accounts/{1}/refresh",
                   drogon::Post);
+    ADD_METHOD_TO(TdCtrl::place_order, "/api/td/orders", drogon::Post);
     METHOD_LIST_END
 
     /// GET `/api/td/orders`：参数 `limit`（默认 200，1..1000）、`cursor`、`accounts`（逗号）。
@@ -120,6 +130,15 @@ public:
                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                  const std::string& account_id);
 
+    /// POST `/api/td/orders`（契约 rest §2.9.12）：手工下单（**仅 admin**），只发限价单。
+    /// body `{account_id, instrument_id, direction, position_effect, price, volume,
+    /// strategy_id?}`；`strategy_id` 缺省/空串 = `/manual`。
+    /// 预检：admin(403 `admin_required`) → body/字段(400) → 账户在线守卫（404/409/503，与
+    /// 刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true,"order_id":…}` 只表示已写入
+    /// 事件通道，柜台接受/拒绝经 WS `td_order_report` 异步到达。
+    void place_order(const drogon::HttpRequestPtr& req,
+                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
 private:
     /// 账户注册表账户集合（契约 rest §2.9.1 第三源）；未装配 = 空集合（两源兜底）。
     [[nodiscard]] std::vector<std::string> registry_accounts() const {
@@ -134,6 +153,7 @@ private:
     std::shared_ptr<TdAccountRegistry> registry_;
     std::shared_ptr<ProcessMirror> process_mirror_;
     std::shared_ptr<ShmWriter> shm_writer_;
+    std::shared_ptr<shm::OrderIdMeta> order_id_meta_;
 };
 
 }  // namespace dztrader::webui
