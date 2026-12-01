@@ -15,7 +15,14 @@
 /** 浮窗形态：桌面自由拖动 / 平板贴边吸附 / 手机底部面板 */
 export type FloatingForm = 'floating' | 'edge-snapped' | 'bottom-sheet'
 
-/** 与 `useBreakpoint` 的 `ViewportTier` 同名同序（此处不复用该类型，避免循环依赖） */
+/**
+ * 与 `useBreakpoint` 的 `ViewportTier` 同名同序。
+ *
+ * 刻意**不** import 那份类型：本文件的定位是「不依赖任何 Vue/组件模块的纯逻辑层」，
+ * 引入 `useBreakpoint` 的类型会把 Vue 拖进本模块的类型图。同一事实的漂移由编译器兜住——
+ * 调用点是 `formForTier(tier.value)`，若 `BREAKPOINTS` 新增档位，`ViewportTier` 就不再可赋给
+ * 本类型，`vue-tsc` 立刻报错。所以这里不需要运行时断言，也不需要注释里的「防漂移」承诺。
+ */
 export type FloatingTier = 'base' | 'sm' | 'md' | 'lg' | 'xl'
 
 /** 浮窗左上角坐标（视口坐标系，CSS px） */
@@ -132,12 +139,16 @@ export function formForTier(tier: FloatingTier): FloatingForm {
 /**
  * 位置记忆的**档位键**。
  *
- * 按窗口尺寸档位存，不做跨设备同步（票面要求）：手机面板与桌面浮窗的位置语义完全不同，
- * 共用一条记录会让「在桌面拖到右下」变成「在手机上底部面板出现偏移」。档位直接取
- * `formForTier` 的三态——形态不同的两种尺寸没有可复用的位置。
+ * 票面要求「按窗口尺寸档位存，不做跨设备同步」。这里存的是**档位**（`base`/`sm`/`md`/`lg`/`xl`），
+ * 不是折叠成三态形态——两者看似等价，但档位是更细也更忠实的一档：浮窗的合法坐标范围由
+ * 视口尺寸决定，`lg` 与 `xl` 的记忆位置在窄屏下必须靠夹紧兜住而不是靠「共用一条记录」；
+ * 分开存则每个档位都记得自己那档的合法位置，换档回去时手感是连续的。
+ *
+ * 手机面板（`base`/`sm`）实际上不落位置（面板高度由停靠态决定，没有 free 坐标可记），
+ * 键照样给全，读不到就走默认值——不为此加分支。
  */
-export function positionKeyFor(form: FloatingForm, storageKeyPrefix: string): string {
-  return `${storageKeyPrefix}:${form}`
+export function positionKeyFor(tier: FloatingTier, storageKeyPrefix: string): string {
+  return `${storageKeyPrefix}:${tier}`
 }
 
 /** localStorage 里存的原始形态（可能是历史版本残留 / 手改过的脏值） */
@@ -216,14 +227,12 @@ export function sheetSnapFor(progress: number): SheetSnap {
  * 用户从展开态往下拖是「想收回去」，只有已经处于收起态、还继续下滑超过阈值才表达
  * 「不要了、关掉」。混为一谈会让「收回去继续看背后的表」变成误关，丢掉面板里正在填的内容。
  *
- * @param progress 当前拖动进度（0=收起态 1=展开态）
- * @param collapsedProgress 收起态对应的进度——拖动从收起态起算时为 0；从展开态往下拖时
- *   进度会降到 0 仍继续为负，调用方需传入未夹紧的原始比值
+ * 进度以「收起态 = 0」为基线：从收起态起拖时进度一旦为负，负得越多就是下滑得越远。
+ * 展开态起拖的基线偏移由调用方在拖动开始时吸收（`sheetDragStartProgress` 取 0 或 1），
+ * 因此本函数只需一个参数。
  */
-export function shouldCloseSheet(progress: number, collapsedProgress = 0): boolean {
-  // 进度低于收起态基线即为「已在收起态之下继续下滑」，下滑量 = 基线 - 当前
-  const overshoot = collapsedProgress - progress
-  return overshoot >= SHEET_CLOSE_OVERSHOOT
+export function shouldCloseSheet(progress: number): boolean {
+  return -progress >= SHEET_CLOSE_OVERSHOOT
 }
 
 /**

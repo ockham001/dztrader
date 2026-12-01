@@ -27,9 +27,9 @@
  *
  * ## 与 CSS 层级的对应
  *
- * 视觉次序登记在 `assets/css/layout.css` 头部注释与 `components.css` 里，两处必须共同满足
- * 「浮窗高于侧栏/顶栏/下拉，低于模态遮罩与 toast」（`DESIGN.md`「Non-modal floating window」段）。
- * 关闭次序即本文件。两者不必逐值相同。
+ * 视觉次序的**唯一登记处**是 `assets/css/layout.css` 头部那段叠层注释（它列全每一档，
+ * 并指向实现位置）；`DESIGN.md`「Non-modal floating window」段给规则与理由。两处必须共同满足
+ * 「浮窗高于侧栏/顶栏/下拉，低于模态遮罩与 toast」。关闭次序即本文件。两者不必逐值相同。
  */
 
 const stack: symbol[] = []

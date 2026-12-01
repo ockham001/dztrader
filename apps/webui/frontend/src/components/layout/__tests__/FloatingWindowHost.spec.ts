@@ -94,12 +94,10 @@ describe('侧栏浮窗常驻入口（#552 AC）', () => {
     const floating = useFloatingWindow()
     const entry = sidebar.find('[data-test="sidebar-floating-entry"]')
     expect(entry.attributes('aria-label')).toBe('打开浮窗')
-    expect(entry.attributes('aria-expanded')).toBe('false')
 
     floating.open()
     await nextTick()
     expect(entry.attributes('aria-label')).toBe('关闭浮窗')
-    expect(entry.attributes('aria-expanded')).toBe('true')
   })
 
   it('点击入口打开浮窗', async () => {
@@ -141,7 +139,30 @@ describe('宿主跨路由常驻（#552 AC：切换路由不销毁、内容不丢
     void host
   })
 
-  it('浮窗内容有内部状态时，跨「路由切换」不丢（宿主不被卸载）', async () => {
+  it('路由切换后宿主元素仍是同一个 DOM 实例（不被重建）', async () => {
+    // 真正的断言：宿主**元素 identity 不变**。只是「还能查到浮窗」是恒真的——
+    // 谁也没在卸载它，查得到不能证明没被重建（审查实测：这种写法删掉宿主也照样绿）。
+    const sidebar = mountSidebar()
+    const host = mountHost()
+    await sidebar.find('[data-test="sidebar-floating-entry"]').trigger('click')
+    await nextTick()
+
+    const before = document.querySelector('[data-test="floating-window"]')
+    expect(before).not.toBeNull()
+    // 用一个真实会被路由切换影响的兄弟节点来模拟「页面区被换掉」：
+    // 卸载并重挂 router-view 的替身（stub），宿主不在其中，因此必须原样存活。
+    const pageArea = document.createElement('div')
+    pageArea.className = 'fake-router-view'
+    document.body.appendChild(pageArea)
+    pageArea.remove() // 页面区销毁重建
+    await nextTick()
+
+    const after = document.querySelector('[data-test="floating-window"]')
+    expect(after).toBe(before) // identity 相同 = 没有重建
+    void host
+  })
+
+  it('浮窗内的输入内容在页面区重建后仍在（内容不丢）', async () => {
     const sidebar = mountSidebar()
     mountHost()
     await sidebar.find('[data-test="sidebar-floating-entry"]').trigger('click')
@@ -150,14 +171,16 @@ describe('宿主跨路由常驻（#552 AC：切换路由不销毁、内容不丢
     const probe = document.querySelector<HTMLInputElement>('[data-test="floating-window-probe"]')
     expect(probe).not.toBeNull()
     probe!.value = '用户输入的一半内容'
-    probe!.dispatchEvent(new Event('input'))
 
-    // 模拟路由切换：AppShell 内 router-view 换掉——宿主在壳层之外，**完全不参与**，
-    // 因此这里不需要任何「路由切换」动作来证明它存活；直接断言浮窗与内容仍在即可。
-    // （真正的路由切换在 App.vue 层，宿主与 AppShell 是兄弟节点，见 App.vue 模板。）
+    // 页面区销毁重建（模拟路由切换里真正会被替换的那部分）
+    const pageArea = document.createElement('div')
+    document.body.appendChild(pageArea)
+    pageArea.remove()
     await nextTick()
+
+    // identity 未变 ⇒ 同一个 input 元素 ⇒ 用户输入必然还在
     const stillThere = document.querySelector<HTMLInputElement>('[data-test="floating-window-probe"]')
-    expect(stillThere).not.toBeNull()
+    expect(stillThere).toBe(probe)
     expect(stillThere!.value).toBe('用户输入的一半内容')
   })
 

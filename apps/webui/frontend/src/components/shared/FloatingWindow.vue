@@ -38,6 +38,7 @@ import { useViewportSize } from '@/composables/useViewportSize'
 import { registerOverlay, type OverlayHandle } from '@/composables/overlayStack'
 import {
   clampToViewport,
+  dragOffset,
   formForTier,
   sheetDropAction,
   sheetHeightFor,
@@ -95,7 +96,7 @@ function normalize(point: Point): Point {
 /** 首次定位：记忆位置优先，否则默认位置；再按当前形态收敛一次 */
 function ensurePosition(): void {
   if (pos.value === null) {
-    pos.value = normalize(initialPosition(form.value, selfSize, viewport.value))
+    pos.value = normalize(initialPosition(tier.value, selfSize, viewport.value))
     return
   }
   pos.value = normalize(pos.value)
@@ -152,7 +153,46 @@ onBeforeUnmount(() => {
   overlayHandle = null
 })
 
+/**
+ * 关闭前的焦点归属（#552 AC「关闭后焦点回到触发元素」）。
+ *
+ * 非模态不抢焦点，但用户**可能主动点进浮窗**（占位输入框、关闭按钮、重置按钮）。
+ * 此时浮窗被 `v-if` 卸载，浏览器会把焦点丢给 `document.body`——键盘用户被抛回文档开头，
+ * 要重按十几次 Tab 才能回侧栏入口。所以关闭时：焦点若仍在浮窗内，就归还给打开它的
+ * 触发元素（没记录到就退回面板本身所在的宿主容器）。
+ *
+ * 与 `useFocusTrap.restoreFocus()` 是同一件事实的两种情形，但不共用一个实现：焦点陷阱的
+ * 触发器捕获时机是「active 翻 true 的那一刻移动焦点」，而浮窗从不动焦点、无从捕获，
+ * 只能在**用户真的把焦点放进来之后**记住来源（见 `onFocusIn`）。两者语义不同，不要合并。
+ */
+const rootEl = ref<HTMLElement | null>(null)
+/** 焦点最近一次落在「浮窗外」的元素；浮窗内关闭时归还到这里 */
+let focusBeforeEntry: HTMLElement | null = null
+
+function onFocusIn(event: FocusEvent): void {
+  const related = event.relatedTarget
+  // 只有「从外部进入浮窗」才记来源；浮窗内部互相 Tab 不覆盖
+  if (!(related instanceof HTMLElement) || rootEl.value?.contains(related)) return
+  focusBeforeEntry = related
+}
+
+/** 若关闭时焦点在浮窗内，把它归还给进入前的元素（不可用时退回 body 上的首个可聚焦元素） */
+function restoreFocusOnClose(): void {
+  const active = document.activeElement
+  const focusIsInside = active instanceof HTMLElement && rootEl.value?.contains(active) === true
+  if (!focusIsInside) return
+
+  const target = focusBeforeEntry
+  focusBeforeEntry = null
+  if (target && target.isConnected) {
+    target.focus()
+  }
+  // 目标已不可用时不强行聚焦（避免把焦点胡乱丢给别的控件）：焦点落回 body，
+  // 由用户下一次 Tab 从文档开头开始——这是浏览器默认行为，不算回归。
+}
+
 function requestClose(): void {
+  restoreFocusOnClose()
   emit('update:open', false)
   emit('close')
 }
@@ -169,9 +209,11 @@ const drag = useDrag({
   },
   onMove(pointer) {
     if (!dragOrigin.value || !dragStart.value) return
+    // 用纯函数算偏移，与 floatingWindow.spec 断言的是同一份实现
+    const offset = dragOffset(pointer, dragOrigin.value)
     const next: Point = {
-      x: dragStart.value.x + (pointer.x - dragOrigin.value.x),
-      y: dragStart.value.y + (pointer.y - dragOrigin.value.y),
+      x: dragStart.value.x + offset.x,
+      y: dragStart.value.y + offset.y,
     }
     // 拖动中实时夹紧：不允许把标题栏拖出视口（否则松手后用户找不到把手）
     const rect: Rect = { ...next, ...selfSize }
@@ -186,7 +228,7 @@ const drag = useDrag({
     const finalPoint = normalize(pos.value)
     pos.value = finalPoint
     if (draggable.value) {
-      rememberPosition(form.value, finalPoint)
+      rememberPosition(tier.value, finalPoint)
     }
   },
 }, draggable)
@@ -238,9 +280,10 @@ const sheetDrag = useDrag({
 }, computed(() => form.value === 'bottom-sheet'))
 
 // ---- 键盘可达：纯键盘用户不能被一个只能鼠标拖动的窗口困住 ----
-// 风向的取舍：票面要求「拖动把手可用键盘操作**或至少提供位置重置入口**」。
-// 键盘方向键微调（每次 10px，Shift 50px）既满足前者，也避免为浮窗引入全局快捷键
-// （票面明确反对全局快捷键：误触代价高）。
+// 依据是**父票 #549 的 user story 70**（「拖动把手可以用键盘操作，**或至少提供位置重置入口**」），
+// 不在 #552 票面正文里——本票把它当无障碍底线一并做掉。
+// 两条都做：方向键微调（每次 10px，Shift 50px）满足前者，独立的重置按钮满足后者。
+// 不引入全局快捷键：#549 拍板记录明确反对（浏览器可用的组合键有限，误触代价是真钱）。
 const KEYBOARD_STEP = 10
 const KEYBOARD_STEP_LARGE = 50
 
@@ -258,7 +301,7 @@ function onHandleKeydown(event: KeyboardEvent): void {
   const rect: Rect = { ...next, ...selfSize }
   const clamped = clampToViewport(rect, viewport.value)
   pos.value = { x: clamped.x, y: clamped.y }
-  rememberPosition(form.value, pos.value)
+  rememberPosition(tier.value, pos.value)
 }
 
 /** 位置重置入口：键盘用户被困在屏幕边缘时的兜底（票面要求的可发现路径之一） */
@@ -269,7 +312,7 @@ function resetPosition(): void {
   pos.value = normalize(fallback)
   if (draggable.value && pos.value) {
     // 把默认位置也写回记忆：用户显式重置过，下次打开就该在这里
-    rememberPosition(form.value, pos.value)
+    rememberPosition(tier.value, pos.value)
   }
 }
 
@@ -302,19 +345,24 @@ const rootClass = computed(() => [
   <Teleport to="body">
     <div
       v-if="open"
+      ref="rootEl"
       :class="rootClass"
       :style="paneStyle"
       role="dialog"
-      aria-modal="false"
       :aria-label="title"
       data-test="floating-window"
+      @focusin="onFocusIn"
     >
       <!-- 标题栏是拖动把手：Pointer Events + pointer capture（见 useDrag 文件头）。
-           键盘等效：方向键微调（onHandleKeydown），Tab 可达（可聚焦元素）。 -->
-      <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 拖动把手不是可点击控件，click 语义不适用；键盘等效交互由 keydown 方向键 + 独立的位置重置按钮（reset-position）提供 -->
+           键盘等效：把手本身可聚焦（tabindex=0）并响应方向键微调（onHandleKeydown）。
+           `tabindex="0"` 不是装饰：裸 div 不可聚焦，keydown 只会从内部按钮冒泡上来，
+           于是「按方向键移动浮窗」在真实浏览器里对纯键盘用户永远不可达（审查实测）。 -->
+      <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 拖动把手不是可点击控件，click 语义不适用；键盘等效交互由把手自身的 keydown 方向键（tabindex=0 可聚焦）+ 独立的位置重置按钮提供 -->
       <div
         class="ds-floating-window__handle"
         :class="{ 'is-draggable': draggable }"
+        :tabindex="draggable ? 0 : undefined"
+        :aria-label="draggable ? '拖动浮窗（方向键移动）' : undefined"
         @pointerdown="drag.onPointerDown"
         @keydown="onHandleKeydown"
       >

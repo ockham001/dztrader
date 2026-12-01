@@ -109,8 +109,10 @@ describe('FloatingWindow 非模态语义（#552 AC：无遮罩 / 不锁滚动 / 
     await nextTick()
     const dialog = pane(wrapper)
     expect(dialog.getAttribute('role')).toBe('dialog')
-    // 关键断言：非模态不得声明 aria-modal="true"
-    expect(dialog.getAttribute('aria-modal')).not.toBe('true')
+    // 字面要求：属性必须**不存在**。断言 `!== 'true'` 区分不出「缺失 / ="false" / ="no"」
+    // 三种实现，等于没守（审查实测：删掉整行照样全绿）。
+    expect(dialog.hasAttribute('aria-modal')).toBe(false)
+    expect(dialog.getAttribute('aria-modal')).toBeNull()
   })
 
   it('有可访问名（role=dialog 必须有名字，否则读屏只报「对话区」）', async () => {
@@ -146,6 +148,46 @@ describe('FloatingWindow 非模态语义（#552 AC：无遮罩 / 不锁滚动 / 
 
     // 与 Modal.spec 的「打开时把焦点移入对话框」正好相反——这是非模态的定义
     expect(document.activeElement).toBe(trigger)
+  })
+
+  it('关闭时焦点在浮窗内 → 焦点归还给进入前的触发元素（#552 AC）', async () => {
+    // 非模态不抢焦点，但用户可以**主动点进**浮窗。此时若直接卸载，焦点会掉到 body
+    // （键盘用户被抛回文档开头）。这条断言在修复前是红的。
+    const trigger = document.createElement('button')
+    trigger.textContent = '打开浮窗'
+    document.body.appendChild(trigger)
+    trigger.focus()
+
+    wrapper = mountWindow()
+    await nextTick()
+
+    // 用户把焦点移进浮窗（点关闭按钮）
+    const closeBtn = document.querySelector<HTMLElement>('[data-test="floating-window-close"]')!
+    closeBtn.focus()
+    expect(document.activeElement).toBe(closeBtn)
+
+    closeBtn.click()
+    await nextTick()
+    // 组件只 emit，真正卸载由父组件把 open 置 false
+    await wrapper.setProps({ open: false })
+    await nextTick()
+
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
+
+  it('关闭时焦点不在浮窗内 → 不动焦点（不抢用户的当前位置）', async () => {
+    const elsewhere = document.createElement('input')
+    document.body.appendChild(elsewhere)
+    elsewhere.focus()
+
+    wrapper = mountWindow()
+    await nextTick()
+    await wrapper.setProps({ open: false })
+    await nextTick()
+
+    expect(document.activeElement).toBe(elsewhere)
+    elsewhere.remove()
   })
 
   it('打开时 body 上的滚动锁计数不受影响（不与 useScrollLock 交互）', async () => {
@@ -384,6 +426,34 @@ describe('FloatingWindow Esc 顶层语义（#552 AC：与业务模态共存时�
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
   }
 
+  it('模态先开、浮窗后开：按 Esc 只关浮窗，模态仍在（会话顺序，不是层级顺序）', async () => {
+    // 这是「关闭顺序 ≠ 层级顺序」的关键分叉点：浮窗 z-index 600 < 模态 1000，
+    // 但它是**后打开**的，所以应当先被 Esc 关掉。
+    // 若 isTopmost 退回按 Tab 栈判定（#552 之前的实现），浮窗永远不会是最上层，
+    // 这条用例会红——它守住了本次对 useFocusTrap 的语义改写。
+    const modal = mount(Modal, {
+      props: { open: true, title: '业务对话框' },
+      slots: { default: '<button type="button">动作</button>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+    wrapper = mount(FloatingWindow, {
+      props: { open: true, title: '浮窗' },
+      slots: { default: '<div>内容</div>' },
+      global: { stubs },
+      attachTo: document.body,
+    })
+    await nextTick()
+    await nextTick()
+
+    pressEsc()
+    await nextTick()
+
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(modal.emitted('close')).toBeUndefined()
+    modal.unmount()
+  })
+
   it('浮窗先开、模态后开：按 Esc 只关模态，浮窗仍在', async () => {
     const modal = mountBoth()
     await nextTick()
@@ -542,8 +612,8 @@ describe('FloatingWindow 位置记忆（#552 AC：关闭再打开，位置恢复
     expect(pane(wrapper).style.left).toBe(saved)
   })
 
-  it('窗口缩小后重新打开，位置被夹回可见区域（不会消失）', async () => {
-    // 先在宽屏把浮窗拖到右侧
+  it('窗口缩小后位置被夹回可见区域（不会消失）', async () => {
+    // 先在宽屏把浮窗拖到右侧极限
     setViewport(1600, 900)
     wrapper = mountWindow()
     await nextTick()
@@ -553,12 +623,40 @@ describe('FloatingWindow 位置记忆（#552 AC：关闭再打开，位置恢复
     pointer(window, 'pointerup', { pointerId: 41 })
     await nextTick()
 
-    // 缩到很小的窗口：位置必须被夹回，left 不能超过新视口宽
-    setViewport(500, 700)
+    // 关键：缩到 1100 而不是 500——1100 仍是 lg 档（≥1024），形态仍是**自由浮窗**，
+    // 因此 `paneStyle` 依然产出 `left`，夹紧才有可观测的量。
+    // 缩到 <768 会切到 bottom-sheet、`left` 根本不再输出，断言会退化成 `0 < 500` 恒真
+    // （审查实测：删掉整段 resize 重夹逻辑，那种写法照样全绿）。
+    const beforeShrink = parseFloat(pane(wrapper).style.left || '0')
+    expect(beforeShrink).toBeGreaterThan(1100 - 48) // 确实在旧视口的右侧外面
+
+    setViewport(1100, 900)
     await nextTick()
     await nextTick()
 
     const left = parseFloat(pane(wrapper).style.left || '0')
-    expect(left).toBeLessThan(500)
+    // 至少 MIN_VISIBLE_EDGE 宽留在新视口内
+    expect(left).toBeLessThanOrEqual(1100 - 48)
+    expect(left + 420).toBeGreaterThan(0)
+  })
+
+  it('跨断点换形态后位置也被重新收敛（与上一条同一段逻辑、不同分支）', async () => {
+    // 桌面拖到右下 → 切到 md（贴边吸附）：x 必须变成「贴右边缘」而不是停在旧坐标
+    setViewport(1280, 900)
+    wrapper = mountWindow()
+    await nextTick()
+    const handle = document.querySelector<HTMLElement>('.ds-floating-window__handle')!
+    pointer(handle, 'pointerdown', { pointerId: 43, clientX: 700, clientY: 100 })
+    pointer(window, 'pointermove', { pointerId: 43, clientX: 900, clientY: 400 })
+    pointer(window, 'pointerup', { pointerId: 43 })
+    await nextTick()
+
+    setViewport(900, 900)
+    await nextTick()
+    await nextTick()
+
+    const left = parseFloat(pane(wrapper).style.left || '0')
+    // 900 宽下贴右吸附：900 - 420 - 8 = 472
+    expect(left).toBe(900 - 420 - 8)
   })
 })

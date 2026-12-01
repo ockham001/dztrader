@@ -145,13 +145,16 @@ describe('formForTier × 三端形态（#552 AC）', () => {
 })
 
 describe('位置记忆（#552 AC「关闭再打开，位置恢复」）', () => {
-  it('按形态分键：三种形态互不覆盖', () => {
-    const keys = new Set([
-      positionKeyFor('floating', 'dz'),
-      positionKeyFor('edge-snapped', 'dz'),
-      positionKeyFor('bottom-sheet', 'dz'),
-    ])
-    expect(keys.size).toBe(3)
+  it('按窗口尺寸档位分键：五个档位互不覆盖（票面「按窗口尺寸档位存」）', () => {
+    const tiers = ['base', 'sm', 'md', 'lg', 'xl'] as const
+    const keys = new Set(tiers.map(t => positionKeyFor(t, 'dz')))
+    expect(keys.size).toBe(tiers.length)
+  })
+
+  it('lg 与 xl 分开记（不是三态形态折叠）', () => {
+    // 票面要求按「档位」而不是按「形态」：两个档位的合法坐标范围不同，
+    // 共用一条记录会让换档回来时的位置依赖夹紧结果而非用户上次的选择。
+    expect(positionKeyFor('lg', 'dz')).not.toBe(positionKeyFor('xl', 'dz'))
   })
 
   it('序列化 → 解析往返保真（取整像素）', () => {
