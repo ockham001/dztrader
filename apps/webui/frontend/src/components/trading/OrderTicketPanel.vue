@@ -349,11 +349,44 @@ function onFormKeydown(event: KeyboardEvent): void {
     @keydown="onFormKeydown"
     @input="touched = true"
   >
-    <!-- 合约 + 交易所（行情终端惯例：合约与所属交易所并排） -->
-    <div class="order-ticket__row order-ticket__row--instrument">
-      <div class="order-ticket__field order-ticket__field--grow">
-        <label class="order-ticket__label" :for="fieldId('instrument')">合约</label>
-        <div class="ds-input">
+    <!-- 逐行「左标签 + 右控件」，右列从「合约」行起挂行情梯（用户参考的交易终端布局）。
+         行情数据本系统尚未接入：五格恒为占位「—」，位置留给后续接入，不编造数据。 -->
+    <div class="order-ticket__grid">
+      <label class="order-ticket__label" :for="fieldId('account')">账户</label>
+      <div class="order-ticket__control">
+        <Dropdown
+          :id="fieldId('account')"
+          data-test="order-ticket-account"
+          :items="accountItems"
+          :model-value="draft.account_id"
+          placeholder="请选择账户"
+          @update:model-value="onAccountSelect"
+        />
+      </div>
+
+      <label class="order-ticket__label" :for="fieldId('strategy')">策略</label>
+      <div class="order-ticket__control">
+        <div class="ds-input" :title="STRATEGY_SIDE_EFFECT_HINT">
+          <input
+            :id="fieldId('strategy')"
+            v-model="draft.strategy_id"
+            type="text"
+            data-test="order-ticket-strategy"
+            :placeholder="MANUAL_STRATEGY_ID"
+            autocomplete="off"
+            :list="fieldId('strategy-candidates')"
+            :aria-describedby="fieldId('strategy-hint')"
+          >
+          <datalist :id="fieldId('strategy-candidates')">
+            <option v-for="candidate in strategyCandidates" :key="candidate" :value="candidate" />
+          </datalist>
+        </div>
+        <span :id="fieldId('strategy-hint')" class="order-ticket__sr-only">{{ STRATEGY_SIDE_EFFECT_HINT }}</span>
+      </div>
+
+      <label class="order-ticket__label" :for="fieldId('instrument')">合约</label>
+      <div class="order-ticket__control order-ticket__control--instrument">
+        <div class="ds-input order-ticket__instrument">
           <input
             :id="fieldId('instrument')"
             v-model="draft.instrument_id"
@@ -367,67 +400,12 @@ function onFormKeydown(event: KeyboardEvent): void {
             <option v-for="candidate in instrumentCandidates" :key="candidate" :value="candidate" />
           </datalist>
         </div>
-      </div>
-      <div class="order-ticket__field order-ticket__field--exchange">
-        <span class="order-ticket__label">交易所</span>
+        <!-- 交易所从持仓/委托行推断；未知合约显示占位「—」，不猜 -->
         <span class="ds-input order-ticket__exchange" data-test="order-ticket-exchange">{{ exchange ?? '—' }}</span>
       </div>
-    </div>
 
-    <!-- 行情占位：本系统未接入行情，位置保留（用户验收要求），绝不编造数据 -->
-    <div
-      class="order-ticket__quotes"
-      data-test="order-ticket-quotes"
-      :title="QUOTES_PLACEHOLDER_HINT"
-      :aria-describedby="fieldId('quotes-hint')"
-    >
-      <div class="order-ticket__quote">
-        <span class="order-ticket__quote-label">涨停</span>
-        <span
-          class="order-ticket__quote-value order-ticket__quote-value--rise"
-          data-test="order-ticket-quote-limit-up"
-        >—</span>
-      </div>
-      <div class="order-ticket__quote">
-        <span class="order-ticket__quote-label">卖一</span>
-        <span class="order-ticket__quote-value" data-test="order-ticket-quote-ask">—</span>
-      </div>
-      <div class="order-ticket__quote">
-        <span class="order-ticket__quote-label">最新</span>
-        <span class="order-ticket__quote-value" data-test="order-ticket-quote-last">—</span>
-      </div>
-      <div class="order-ticket__quote">
-        <span class="order-ticket__quote-label">买一</span>
-        <span class="order-ticket__quote-value" data-test="order-ticket-quote-bid">—</span>
-      </div>
-      <div class="order-ticket__quote">
-        <span class="order-ticket__quote-label">跌停</span>
-        <span
-          class="order-ticket__quote-value order-ticket__quote-value--fall"
-          data-test="order-ticket-quote-limit-down"
-        >—</span>
-      </div>
-    </div>
-
-    <span :id="fieldId('quotes-hint')" class="order-ticket__sr-only">{{ QUOTES_PLACEHOLDER_HINT }}</span>
-
-    <!-- 账户：就绪可选；未就绪一并列出（禁用 + 原因） -->
-    <div class="order-ticket__field">
-      <label class="order-ticket__label" :for="fieldId('account')">账户</label>
-      <Dropdown
-        :id="fieldId('account')"
-        data-test="order-ticket-account"
-        :items="accountItems"
-        :model-value="draft.account_id"
-        placeholder="请选择账户"
-        @update:model-value="onAccountSelect"
-      />
-    </div>
-
-    <div class="order-ticket__row">
-      <!-- 方向：红=买入、绿=卖出（单选按钮） -->
-      <div class="order-ticket__field">
-        <span :id="fieldId('direction-label')" class="order-ticket__label">方向</span>
+      <span :id="fieldId('direction-label')" class="order-ticket__label">买卖</span>
+      <div class="order-ticket__control">
         <div
           class="order-ticket__directions"
           role="radiogroup"
@@ -452,9 +430,8 @@ function onFormKeydown(event: KeyboardEvent): void {
         </div>
       </div>
 
-      <!-- 开平：显式四选、默认开仓、绝不发自动开平 -->
-      <div class="order-ticket__field">
-        <label class="order-ticket__label" :for="fieldId('position-effect')">开平</label>
+      <label class="order-ticket__label" :for="fieldId('position-effect')">开平</label>
+      <div class="order-ticket__control">
         <Dropdown
           :id="fieldId('position-effect')"
           data-test="order-ticket-position-effect"
@@ -463,12 +440,24 @@ function onFormKeydown(event: KeyboardEvent): void {
           @update:model-value="onPositionEffectSelect"
         />
       </div>
-    </div>
 
-    <div class="order-ticket__row">
-      <!-- 价格：纯手输（系统不提供行情） -->
-      <div class="order-ticket__field">
-        <label class="order-ticket__label" :for="fieldId('price')">价格</label>
+      <label class="order-ticket__label" :for="fieldId('volume')">数量</label>
+      <div class="order-ticket__control">
+        <div class="ds-input">
+          <input
+            :id="fieldId('volume')"
+            v-model="draft.volume"
+            type="text"
+            inputmode="numeric"
+            data-test="order-ticket-volume"
+            placeholder="正整数"
+            autocomplete="off"
+          >
+        </div>
+      </div>
+
+      <label class="order-ticket__label" :for="fieldId('price')">价格</label>
+      <div class="order-ticket__control">
         <div class="ds-input">
           <input
             :id="fieldId('price')"
@@ -482,42 +471,47 @@ function onFormKeydown(event: KeyboardEvent): void {
         </div>
       </div>
 
-      <!-- 数量：只接受正整数 -->
-      <div class="order-ticket__field">
-        <label class="order-ticket__label" :for="fieldId('volume')">数量</label>
-        <div class="ds-input">
-          <input
-            :id="fieldId('volume')"
-            v-model="draft.volume"
-            type="text"
-            inputmode="numeric"
-            data-test="order-ticket-volume"
-            placeholder="正整数"
-            autocomplete="off"
-          >
+      <!-- 行情梯：与「合约」到「价格」五行对齐（占位，不编造数据） -->
+      <div
+        class="order-ticket__quotes"
+        data-test="order-ticket-quotes"
+        :title="QUOTES_PLACEHOLDER_HINT"
+        :aria-describedby="fieldId('quotes-hint')"
+      >
+        <div class="order-ticket__quote">
+          <span class="order-ticket__quote-label">涨停</span>
+          <span
+            class="order-ticket__quote-value order-ticket__quote-value--rise"
+            data-test="order-ticket-quote-limit-up"
+          >—</span>
+        </div>
+        <div class="order-ticket__quote">
+          <span class="order-ticket__quote-label">卖一</span>
+          <span
+            class="order-ticket__quote-value order-ticket__quote-value--fall"
+            data-test="order-ticket-quote-ask"
+          >—</span>
+        </div>
+        <div class="order-ticket__quote">
+          <span class="order-ticket__quote-label">最新</span>
+          <span class="order-ticket__quote-value" data-test="order-ticket-quote-last">—</span>
+        </div>
+        <div class="order-ticket__quote">
+          <span class="order-ticket__quote-label">买一</span>
+          <span
+            class="order-ticket__quote-value order-ticket__quote-value--rise"
+            data-test="order-ticket-quote-bid"
+          >—</span>
+        </div>
+        <div class="order-ticket__quote">
+          <span class="order-ticket__quote-label">跌停</span>
+          <span
+            class="order-ticket__quote-value order-ticket__quote-value--fall"
+            data-test="order-ticket-quote-limit-down"
+          >—</span>
         </div>
       </div>
-    </div>
-
-    <!-- 策略标识：默认平台保留值 /manual，可改写任意文本（副作用提示走 title + aria-describedby，不占版面） -->
-    <div class="order-ticket__field">
-      <label class="order-ticket__label" :for="fieldId('strategy')">策略标识</label>
-      <div class="ds-input" :title="STRATEGY_SIDE_EFFECT_HINT">
-        <input
-          :id="fieldId('strategy')"
-          v-model="draft.strategy_id"
-          type="text"
-          data-test="order-ticket-strategy"
-          :placeholder="MANUAL_STRATEGY_ID"
-          autocomplete="off"
-          :list="fieldId('strategy-candidates')"
-          :aria-describedby="fieldId('strategy-hint')"
-        >
-        <datalist :id="fieldId('strategy-candidates')">
-          <option v-for="candidate in strategyCandidates" :key="candidate" :value="candidate" />
-        </datalist>
-      </div>
-      <span :id="fieldId('strategy-hint')" class="order-ticket__sr-only">{{ STRATEGY_SIDE_EFFECT_HINT }}</span>
+      <span :id="fieldId('quotes-hint')" class="order-ticket__sr-only">{{ QUOTES_PLACEHOLDER_HINT }}</span>
     </div>
 
     <p
@@ -538,54 +532,79 @@ function onFormKeydown(event: KeyboardEvent): void {
 </template>
 
 <style scoped>
-/* 非模态浮窗的内边距已由宿主的 __body 提供（--spacer-12），这里只管字段排布。
-   整体走紧凑档：行距 8、字段内标签 11px、输入框沿用 ds-input 的 32px 高度。 */
+/* 交易终端式逐行布局（#554 用户第二轮验收：参考截图的「左标签 + 右控件 + 右侧行情梯」）。
+   行高统一 32px（ds-input / Dropdown 的既有高度），行距 8px；标签列宽自适应、控件列吃掉
+   剩余宽度、行情列按内容收窄。所有值走 token。 */
 .order-ticket {
   display: flex;
   flex-direction: column;
   gap: var(--spacer-8);
 }
 
-.order-ticket__row {
+.order-ticket__grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--spacer-8);
-}
-
-.order-ticket__row--instrument {
-  grid-template-columns: minmax(0, 1fr) var(--spacer-40);
-}
-
-.order-ticket__field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--spacer-2);
-  min-width: 0;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  column-gap: var(--spacer-8);
+  row-gap: var(--spacer-6);
+  align-items: center;
 }
 
 .order-ticket__label {
+  /* 显式列位：标签列 + 控件列成对占一行；行情梯（第三列）自己按行跨（见 __quotes）。
+     不写显式列时会退化成「按 3 列顺排」，控件会漂到行情列去。 */
+  grid-column: 1;
   color: var(--text-secondary);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  white-space: nowrap;
 }
 
-/* ===== 行情占位条（涨停 / 卖一 / 最新 / 买一 / 跌停）===== */
+.order-ticket__control {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-6);
+  min-width: 0;
+}
+
+/* 合约输入框吃掉控件列，交易所 chip 用固定窄宽（换行逃避：交易所代码最多 4 字符） */
+.order-ticket__instrument {
+  flex: 1;
+  min-width: 0;
+}
+
+.order-ticket .order-ticket__exchange {
+  flex: 0 0 auto;
+  justify-content: center;
+  width: var(--spacer-40);
+  padding: 0 var(--spacer-4);
+  color: var(--text-secondary);
+  font-family: var(--font-family-metric);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 行情梯：网格第三列，从「合约」行跨到「价格」行（五行一一对齐） */
 .order-ticket__quotes {
+  grid-column: 3;
+  grid-row: 3 / span 5;
+  /* 父网格 align-items:center 会把跨行元素缩到内容高，行情梯就和五行对不齐了——
+     显式拉伸到跨行区域，内部 5 个 1fr 行才与「合约…价格」五行逐一对应。 */
+  align-self: stretch;
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: var(--spacer-4);
-  padding: var(--spacer-4) var(--spacer-8);
-  background: var(--bg-overlay-l1);
-  border: var(--border-width-default) solid var(--border-neutral-l1);
-  border-radius: var(--radius-8);
+  grid-template-rows: repeat(5, 1fr);
+  row-gap: var(--spacer-6);
+  min-width: 0;
 }
 
 .order-ticket__quote {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: var(--spacer-2);
-  min-width: 0;
+  justify-content: space-between;
+  gap: var(--spacer-6);
+  white-space: nowrap;
 }
 
 .order-ticket__quote-label {
@@ -595,10 +614,10 @@ function onFormKeydown(event: KeyboardEvent): void {
 }
 
 .order-ticket__quote-value {
-  color: var(--text-secondary);
+  color: var(--text-default);
   font-family: var(--font-family-metric);
-  font-size: var(--body-sm-font-size);
-  line-height: var(--body-sm-line-height);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
   font-variant-numeric: tabular-nums;
 }
 
@@ -610,42 +629,11 @@ function onFormKeydown(event: KeyboardEvent): void {
   color: var(--color-fall);
 }
 
-/* ===== 合约旁的交易所 ===== */
-.order-ticket__field--exchange {
-  align-items: center;
-}
-
-.order-ticket .order-ticket__exchange {
-  justify-content: center;
-  width: 100%;
-  padding: 0 var(--spacer-4);
-  color: var(--text-secondary);
-  font-family: var(--font-family-metric);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* 视觉隐藏但可被读屏/键盘感知（行情占位与策略副作用的说明文案）：不占版面，不丢信息 */
-.order-ticket__sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-  border: 0;
-}
-
-/* ===== 方向（红买 / 绿卖）+ 开平 ===== */
+/* ===== 买卖（红买 / 绿卖）===== */
 .order-ticket__directions {
   display: flex;
   align-items: center;
-  gap: var(--spacer-12);
+  gap: var(--spacer-16);
   min-height: var(--spacer-32);
 }
 
@@ -736,5 +724,17 @@ function onFormKeydown(event: KeyboardEvent): void {
   border-color: transparent;
   color: var(--text-oninvert-disabled);
   cursor: not-allowed;
+}
+
+/* 视觉隐藏但可被读屏/键盘感知（行情占位与策略副作用的说明文案）：不占版面，不丢信息 */
+.order-ticket__sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 </style>

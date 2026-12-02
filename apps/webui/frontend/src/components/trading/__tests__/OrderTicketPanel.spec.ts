@@ -262,6 +262,17 @@ describe('表单字段与默认值（#554 AC：字段完整、默认值、无自
   })
 })
 
+describe('终端式逐行布局（#554 用户第二轮验收：参考交易终端截图）', () => {
+  it('行序为 账户/策略/合约/买卖/开平/数量/价格（左标签 + 右控件），行情梯同序五行', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.findAll('.order-ticket__label').map(node => node.text()))
+      .toEqual(['账户', '策略', '合约', '买卖', '开平', '数量', '价格'])
+    // 行情梯五格与「合约…价格」五行一一对应（顺序即视觉顺序）
+    expect(wrapper.get('[data-test="order-ticket-quotes"]').findAll('.order-ticket__quote-label')
+      .map(node => node.text())).toEqual(['涨停', '卖一', '最新', '买一', '跌停'])
+  })
+})
+
 describe('账户下拉（#554 AC + 用户验收：未就绪账户一并列出、标原因、不可选）', () => {
   it('就绪账户可选；未就绪账户作为禁用项展示并带原因', async () => {
     addAccount('acc_b', '备用账户', 'Idle')
