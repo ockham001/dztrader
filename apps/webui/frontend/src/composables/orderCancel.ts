@@ -24,6 +24,7 @@
  * （只记日志、不发柜台、不回报、不进消息中心）——**用户会看到「点了没反应」**。这是产品边界
  * （ADR 0066），前端据此**不给入口**，而不是发一个注定静默的请求（契约 td-order「撤单定位语义」）。
  */
+import { ApiTimeoutError } from '@/api/client'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
 import type { TdOrderRow } from '@/types/api'
 
@@ -141,6 +142,12 @@ export function orderCancelErrorText(error: unknown): string {
   if (code === 'account_not_found') return '交易账户不存在（可能已被删除）'
   if (code === 'gateway_not_running') return '交易网关未运行'
   if (code === 'account_offline') return '交易账户未就绪（未登录或离线）'
+  // **超时单独一档**（#572）：请求已发出但没等到响应，服务端**可能已经受理**这笔撤单。
+  // 说成「失败」会让操作者以为单还挂着而去下第二笔——那是双敞口。契约 webui-ws §5
+  // 第 18/19 条：写端点的超时语义只能是「结果不明」，不得判定失败。
+  if (error instanceof ApiTimeoutError) {
+    return '撤单请求未返回结果，账上状态不确定，请到委托列表确认后再决定'
+  }
   if (status === undefined) return '撤单失败：无法连接服务'
   switch (status) {
     case 400: return '撤单请求参数不合法（已阻止）'

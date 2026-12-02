@@ -1,5 +1,26 @@
 const BASE_URL = ''  // Same-origin, no baseURL needed
 
+/**
+ * 统一请求超时（#572）。
+ *
+ * 为什么必须有：浏览器的 `fetch` 在**网络层真的挂住**时（连接被黑洞、代理不响应、
+ * Wi-Fi 切换）不会自行失败，Promise 一直 pending。而全站每个操作都是
+ * `await api.xxx()` 之后在 `finally` 里复位 pending 标志——那一步就永远不执行，
+ * UI 永久停在 pending 态（#556 撤单对话框实测：撤单/改价两个按钮永久禁用）。
+ *
+ * 10s 的依据：dzweb 是本地/内网服务，正常响应在毫秒级。
+ * **例外**：日志的全文件扫描端点（stats / aggregate / timeline）在服务端做无界扫描，
+ * 7×24 运行下可能远超 10s——它们在 `api/logs.ts` 用 `timeoutMs` 显式放宽
+ * （{@link RequestOptions}），不要以为默认值对一切都够。
+ */
+export const API_TIMEOUT_MS = 10_000
+
+/** 单次请求的可选项（在 `RequestInit` 之上只加超时覆盖） */
+export interface RequestOptions extends RequestInit {
+  /** 覆盖本次请求的超时（ms）；不传用 {@link API_TIMEOUT_MS} */
+  timeoutMs?: number
+}
+
 export interface ApiErrorBody {
   error: string
   [key: string]: unknown
@@ -9,6 +30,30 @@ export class ApiError extends Error {
   constructor(public status: number, public body: ApiErrorBody | null) {
     super(body?.error || `HTTP ${status}`)
     this.name = 'ApiError'
+  }
+}
+
+/**
+ * 请求超时（#572）：与 {@link ApiError} **刻意分开**，且**不带数字 `status`**。
+ *
+ * 这不是风格问题，是安全要求。契约 webui-ws §5 第 19 条 / `orderReprice.isFrameNotWrittenStatus`
+ * 的对账判据是：
+ *
+ * > 「账上原封不动」只能由**预检拒绝**断言（400/401/403/404/409/503，契约 rest §2.9.13
+ * > 预检 1–5 明文不写帧）；网络中断与 5xx 一律只说「结果不明」。
+ *
+ * 超时的请求**可能已经到达服务端**（写端点尤其：下单/撤单可能已被受理）。若给它编一个
+ * HTTP 状态码——哪怕是语义上很接近的 408——它会落进那张白名单，UI 就能据此断言
+ * 「原委托还挂着」，操作者照此重下 → **双敞口**。
+ *
+ * 因此超时错误**没有 `status` 字段**：`tdAccountErrorStatusOf()` 对它自然返回 `undefined`，
+ * 所有按状态码分支的代码都会落进「结果不明」这一保守分支。这是唯一正确的形状。
+ */
+export class ApiTimeoutError extends Error {
+  /** 本次请求等待了多久才被判超时（ms），只用于提示与日志，不参与分支判定 */
+  constructor(public readonly timeoutMs: number) {
+    super(`request timed out after ${timeoutMs}ms`)
+    this.name = 'ApiTimeoutError'
   }
 }
 
@@ -42,7 +87,7 @@ async function parse_error_body(resp: Response): Promise<ApiErrorBody | null> {
 
 async function request<T>(
   path: string,
-  options: RequestInit = {}
+  options: RequestOptions = {}
 ): Promise<T> {
   const token = localStorage.getItem('jwt_token')
   const headers: Record<string, string> = {
@@ -53,36 +98,76 @@ async function request<T>(
     headers['Authorization'] = `Bearer ${token}`
   }
 
-  const resp = await fetch(`${BASE_URL}${path}`, { ...options, headers })
+  const { timeoutMs = API_TIMEOUT_MS, ...init } = options
+  const controller = new AbortController()
+  /**
+   * 本次判定**是否由我们的定时器触发**。
+   *
+   * 不能只看 `controller.signal.aborted`：调用方传的 `signal` 触发 abort 时它同样是 true，
+   * 那时抛 `ApiTimeoutError("timed out")` 是对操作者的谎报（他没超时，是他自己取消的）。
+   */
+  let timedOut = false
+  const timeoutError = new ApiTimeoutError(timeoutMs)
 
-  if (resp.status === 401) {
-    // 401 的响应体是凭据错误（契约 rest §1/§2.1：{"error": <message>, "code": <machine code>}），
-    // 必须原样交给调用方按 `code` 分支处理，否则登录表单只能看到笼统的 unauthorized
-    const body = await parse_error_body(resp)
-    // 登录接口的 401 是凭据错误而非会话失效：不清会话、不跳转
-    if (path !== LOGIN_PATH) {
-      localStorage.removeItem('jwt_token')
-      localStorage.removeItem('user_info')
-      redirectToLogin()  // 已在登录页时 no-op（断掉整页刷新循环）
+  // 超时与调用方 signal 合并：任一 abort 都取消底层请求。
+  const externalSignal = init.signal
+  const onExternalAbort = (): void => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort()
+    else externalSignal.addEventListener('abort', onExternalAbort)
+  }
+
+  // **定时器必须覆盖响应体读取**，不能只覆盖 `fetch` resolve。
+  // 只包 fetch 时，一个 200 但 body 永不结束的响应（服务端卡在写一半、代理缓冲异常）
+  // 会让 `resp.json()` 永久 pending——而那正是本票要消灭的「UI 永久 pending」，
+  // 只是换了个位置（实测：60s 虚拟时间后仍未 settle）。因此 abort/timer 的生命周期
+  // 罩住整个请求（含 body 解析），在最外层 finally 统一清理。
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  try {
+    const resp = await fetch(`${BASE_URL}${path}`, { ...init, headers, signal: controller.signal })
+
+    if (resp.status === 401) {
+      // 401 的响应体是凭据错误（契约 rest §1/§2.1：{"error": <message>, "code": <machine code>}），
+      // 必须原样交给调用方按 `code` 分支处理，否则登录表单只能看到笼统的 unauthorized
+      const body = await parse_error_body(resp)
+      // 登录接口的 401 是凭据错误而非会话失效：不清会话、不跳转
+      if (path !== LOGIN_PATH) {
+        localStorage.removeItem('jwt_token')
+        localStorage.removeItem('user_info')
+        redirectToLogin()  // 已在登录页时 no-op（断掉整页刷新循环）
+      }
+      throw new ApiError(401, body ?? { error: 'unauthorized' })
     }
-    throw new ApiError(401, body ?? { error: 'unauthorized' })
-  }
 
-  if (!resp.ok) {
-    throw new ApiError(resp.status, await parse_error_body(resp))
-  }
+    if (!resp.ok) {
+      throw new ApiError(resp.status, await parse_error_body(resp))
+    }
 
-  // 204 No Content
-  if (resp.status === 204) return undefined as T
-  return resp.json() as Promise<T>
+    // 204 No Content
+    if (resp.status === 204) return undefined as T
+    return await (resp.json() as Promise<T>)
+  } catch (error) {
+    // 自己的超时已 abort 过：把底层各种 abort 形态（`AbortError` / `AbortSignal` 取消）
+    // 统一成有语义的 ApiTimeoutError，否则调用点只会看到 "The operation was aborted"。
+    if (timedOut) throw timeoutError
+    // 调用方主动取消：原样透出 AbortError（不是超时，不得谎报）
+    throw error
+  } finally {
+    clearTimeout(timer)
+    externalSignal?.removeEventListener('abort', onExternalAbort)
+  }
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>(path),
-  post: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined }),
-  put: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'PUT', body: body ? JSON.stringify(body) : undefined }),
-  del: <T>(path: string, body?: unknown) =>
-    request<T>(path, { method: 'DELETE', body: body ? JSON.stringify(body) : undefined }),
+  get: <T>(path: string, options?: RequestOptions) => request<T>(path, options),
+  post: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'POST', body: body ? JSON.stringify(body) : undefined }),
+  put: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'PUT', body: body ? JSON.stringify(body) : undefined }),
+  del: <T>(path: string, body?: unknown, options?: RequestOptions) =>
+    request<T>(path, { ...options, method: 'DELETE', body: body ? JSON.stringify(body) : undefined }),
 }

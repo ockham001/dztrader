@@ -6,6 +6,7 @@ import CancelOrderDialog from '../CancelOrderDialog.vue'
 import { ORDER_CANCEL_REPORT_TIMEOUT_MS } from '@/composables/orderCancel'
 import { resetOverlayStackForTest, overlayStackDepth } from '@/composables/overlayStack'
 import { tdApi } from '@/api/td'
+import { ApiTimeoutError, API_TIMEOUT_MS } from '@/api/client'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { makeTdOrderRow } from '@/test-utils/tdOrderRow'
 import type { TdOrderRow } from '@/types/api'
@@ -172,6 +173,31 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     expect(error.text()).toContain('交易账户未就绪')
     // 退出等待态：按钮回到可点（失败不是「已发出」）
     expect(wrapper.find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('撤单请求挂死时由请求超时复位（#572）：按钮不会永久禁用', async () => {
+    vi.useFakeTimers()
+    // 网络层黑洞：fetch 永不 settle（_previous_#556 的缺陷形态）
+    vi.mocked(tdApi.cancelOrder).mockRejectedValue(
+      new ApiTimeoutError(API_TIMEOUT_MS),
+    )
+    const wrapper = mountDialog()
+
+    await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(10)
+    await nextTick()
+
+    // 请求失败（超时）→ submitting 复位 → 按钮恢复可点
+    const submit = wrapper.find('[data-test="cancel-order-submit"]')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="cancel-order-error"]').exists()).toBe(true)
+    // **超时必须说「结果不明」，不能说「失败」**（#572 / 契约 webui-ws §5 第 18 条）：
+    // 请求可能已被柜台受理，说成失败会让操作者再撤/再下一笔。
+    const text = wrapper.find('[data-test="cancel-order-error"]').text()
+    expect(text).toContain('账上状态不确定')
+    expect(text).not.toContain('失败')
     wrapper.unmount()
   })
 
