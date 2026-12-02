@@ -127,6 +127,24 @@ export function validateRepricePrice(raw: string): string {
 }
 
 /**
+ * 失败是否**确定没有写帧**（决定 UI 敢不敢断言「账上原封不动」）。
+ *
+ * 判据是 HTTP 状态码而不是 `code`：契约 rest §1 的 `code` 只覆盖预检的一部分（路径/请求体
+ * 校验与装配/通道失败都不带 `code`），而「dzweb 有没有把帧写进事件通道」是**预检步骤**的
+ * 性质——契约 rest §2.9.13 预检 1–5 明确「失败时不写帧」，这组状态码就是那五步会产生的全部。
+ *
+ * 其余失败（无 `status` 的网络中断、500/502/504 的网关/代理故障、任何未登记状态）都可能
+ * 已经把帧写出去：单可能真的撤了、新单可能真的挂着。**说成「原封不动」就是编造事实**，
+ * 操作者照此重做就会双敞口。因此撤单与重报两处共用这一份判定。
+ */
+export const FRAME_NOT_WRITTEN_STATUSES: readonly number[] = [400, 401, 403, 404, 409, 503]
+
+/** 该失败是否确定没有写帧（见 {@link FRAME_NOT_WRITTEN_STATUSES}） */
+export function isFrameNotWrittenStatus(status: number | undefined): boolean {
+  return status !== undefined && FRAME_NOT_WRITTEN_STATUSES.includes(status)
+}
+
+/**
  * 新单请求体：**其余字段沿用原委托，只有价格是新填的，手数是未成交余量**（票面逐字）。
  *
  * 余量为 0 时抛错而不是报一笔 0 手单：`volume: 0` 没有任何合法的限价单语义（柜台必然拒），

@@ -32,6 +32,7 @@ import {
 } from './orderCancel'
 import { tdAccountErrorStatusOf } from './tdAccountErrors'
 import {
+  isFrameNotWrittenStatus,
   orderRepriceAvailability,
   orderRepriceRemainingVolume,
   repriceCancelOutcome,
@@ -174,14 +175,23 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       dispatch({ type: 'report_accepted', new_order_id: response.order_id })
     } catch (error) {
       if (!stillTargets(targetId, token)) return
-      // 与下单板共用同一套失败文案（同一个端点、同一套预检与错误码）
-      dispatch({
-        type: 'report_failed',
-        detail: orderTicketPlaceErrorText(error),
-        // 余量没挂出去：按已撤那一刻的行算（此刻状态是 `Cancelled`，同样过不了
-        // `orderRepriceAvailability` 的可改价门，因此直接算余量）
-        remaining_volume: orderRepriceRemainingVolume(order),
-      })
+      // 与下单板共用同一套失败文案（同一个端点、同一套预检与错误码）。
+      // **但账上事实的判据与撤单同源**：只有预检拒绝能说「余量没有挂出」。网络中断与
+      // 5xx 意味着请求可能已写入事件通道、新单可能真的存在——那种情况说成「没挂出」
+      // 会让操作者再下一笔，变成两笔新单。
+      const detail = orderTicketPlaceErrorText(error)
+      if (isFrameNotWrittenStatus(tdAccountErrorStatusOf(error))) {
+        dispatch({
+          type: 'report_failed',
+          detail,
+          // 余量没挂出去：按已撤那一刻的行算（此刻状态是 `Cancelled`，同样过不了
+          // `orderRepriceAvailability` 的可改价门，因此直接算余量）
+          remaining_volume: orderRepriceRemainingVolume(order),
+        })
+        return
+      }
+      // 结果不明：不得断言余量没有挂出（与撤单的不明失败同一口径）
+      dispatch({ type: 'report_timeout', remaining_volume: lastRemainingVolume.value })
     }
   }
 
@@ -246,14 +256,10 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    */
   function cancelFailureEvent(error: unknown): RepriceEvent {
     const detail = orderCancelErrorText(error)
-    const status = tdAccountErrorStatusOf(error)
-    // 契约 rest §2.9.13 预检 1–5：确定未写帧 → 原委托原封不动
-    if (status === 400 || status === 401 || status === 403
-      || status === 404 || status === 409 || status === 503) {
-      return { type: 'cancel_rejected', detail }
-    }
-    // 其余（无 status 的网络中断 / 5xx 网关故障 / 未登记状态）：帧可能已写出，不编造账上事实
-    return { type: 'cancel_unconfirmed', detail }
+    // 契约 rest §2.9.13 预检 1–5：确定未写帧 → 原委托原封不动；其余帧可能已写出，不编造账上事实
+    return isFrameNotWrittenStatus(tdAccountErrorStatusOf(error))
+      ? { type: 'cancel_rejected', detail }
+      : { type: 'cancel_unconfirmed', detail }
   }
 
   /**
@@ -320,6 +326,9 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    */
   function applyNewOrderReport(row: TdOrderRow): void {
     const stage = state.value.stage
+    // `reported_unconfirmed`（超时之后）同样要认：契约 webui-ws §5 第 19 条要求
+    // 「超时之后迟到的拒单回报仍须改判」，否则面板会一直停在「回报未到」而事实上
+    // 这笔新单已经废了。
     if (stage !== 'reported' && stage !== 'reported_unconfirmed') return
     if (row.order_id !== state.value.new_order_id) return
     // 任何回报都收掉超时兜底（否则迟到的「未确认」会盖住已经到达的结果）

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  isFrameNotWrittenStatus,
   orderRepriceAvailability,
   orderRepriceRemainingVolume,
   repriceCancelOutcome,
@@ -38,6 +39,19 @@ describe('未成交余量（#557 票面：重报数量取委托量减已成交�
   it('脏数据（已成交 > 委托量）按 0 处理，不产出负手数', () => {
     expect(orderRepriceRemainingVolume(makeTdOrderRow({ volume: 2, volume_traded: 5 }))).toBe(0)
   })
+})
+
+describe('「确定没写帧」的判据（撤单与重报共用一份）', () => {
+  it.each([400, 401, 403, 404, 409, 503])('%s 是预检拒绝，确定未写帧', (status) => {
+    expect(isFrameNotWrittenStatus(status)).toBe(true)
+  })
+
+  it.each([undefined, 500, 502, 504, 418] as const)(
+    '%s 无法确定帧是否写出（不得断言账上原封不动）',
+    (status) => {
+      expect(isFrameNotWrittenStatus(status)).toBe(false)
+    },
+  )
 })
 
 describe('改价入口判定（票面 AC：已撤 / 全部成交 / 废单 / 未知不提供改价入口）', () => {

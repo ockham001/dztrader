@@ -222,6 +222,30 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     wrapper.unmount()
   })
 
+  it.each([undefined, 500, 502, 504])(
+    '下单请求失败但 HTTP 状态为 %s（结果不明）→ 不得断言余量没有挂出',
+    async (status) => {
+      vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+      vi.mocked(tdApi.placeOrder).mockRejectedValue(
+        status === undefined
+          ? new Error('network down')
+          : { status, body: { error: 'bad gateway' } },
+      )
+      const wrapper = mountDialog(makeTdOrderRow({ order_id: 42, volume: 5, volume_traded: 2 }))
+
+      await repriceWith(wrapper, '3600.5')
+      await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+      await flushPromises()
+
+      const stage = wrapper.find('[data-test="reprice-stage"]')
+      expect(stage.text()).toContain('账上状态不确定')
+      // 新单可能真的挂着：「没有挂出」会让操作者再下一笔
+      expect(stage.text()).not.toContain('没有挂出')
+      expect(stage.text()).not.toContain('重报失败')
+      wrapper.unmount()
+    },
+  )
+
   it('重报失败：停在「已撤销、重报失败」，与撤单被拒的文案不同', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     vi.mocked(tdApi.placeOrder).mockRejectedValue({
@@ -555,6 +579,30 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
   })
 
   it('新单回报在超时之后才是拒单：仍改判为拒单（迟到的结果不丢）', async () => {
+    vi.useFakeTimers()
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('回报未到')
+
+    notifyOrderTicketReport(makeTdOrderRow({
+      order_id: 88,
+      status: 'Rejected',
+      remark: '资金不足',
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('资金不足')
+    wrapper.unmount()
+  })
+
+  it('超时之后才到的拒单回报：仍须改判为拒单（面板不能一直说「回报未到」）', async () => {
     vi.useFakeTimers()
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
     vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
