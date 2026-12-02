@@ -1170,7 +1170,8 @@ void AccountSession::place_order(const DzOrderReq& req) {
             "td place_order rejected: auto offset unimplemented | account={} order_id={} "
             "instrument={}",
             account_id_, req.order_id, req.instrument_id);
-        reject_order(req, "AUTO 开平未实现");
+        // 文案与 plan_order 的 AutoNotImplemented 共用同一份（td_order_plan.cpp 的文案表）。
+        reject_order(req, plan_error_remark(PlanError::AutoNotImplemented));
         return;
     }
     // 出账前枚举校验 (issue #367 §三): 不认识的枚举绝不能发往交易所. 兜底映射的
@@ -1225,12 +1226,14 @@ void AccountSession::place_order(const DzOrderReq& req) {
         reject_order(req, std::format("未知合约: {}", req.instrument_id));
         return;
     }
+    // 持仓快照只查一次: 风控上下文与拆单规划共用同一份 (#576 不新增热路径查找).
+    const auto holding_it = holdings_.find(req.instrument_id);
     AccountContext ctx;
     ctx.account_id = account_id_;
     ctx.price_tick = it->second.price_tick;
-    if (auto hit = holdings_.find(req.instrument_id); hit != holdings_.end()) {
-        ctx.long_pos = hit->second.side(DZ_DIRECTION_LONG).volume();
-        ctx.short_pos = hit->second.side(DZ_DIRECTION_SHORT).volume();
+    if (holding_it != holdings_.end()) {
+        ctx.long_pos = holding_it->second.side(DZ_DIRECTION_LONG).volume();
+        ctx.short_pos = holding_it->second.side(DZ_DIRECTION_SHORT).volume();
     }
     if (auto rej = risk_gate_.check_order(req, ctx)) {
         SPDLOG_WARN("td place_order rejected by risk gate | account={} rule={} reason={}",
@@ -1243,10 +1246,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
     // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。本票只有「显式开平标志
     // 直通」一条路径（恒 1 leg），AUTO 解析由 #580/#581 接入。规则表暂为空：AUTO 委托在入口
     // 已被拒（本票不动那个分支），显式标志不读规则（ADR 0069 决策 12）。
-    const PositionHolding* holding = nullptr;
-    if (auto hit = holdings_.find(req.instrument_id); hit != holdings_.end()) {
-        holding = &hit->second;
-    }
+    const PositionHolding* holding = holding_it != holdings_.end() ? &holding_it->second : nullptr;
     const OrderPlan plan = plan_order(req, holding, OrderPlanRules{});
     if (plan.plan_error != PlanError::None) {
         SPDLOG_WARN("td place_order rejected: order plan failed | account={} order_id={} reason={}",

@@ -12,7 +12,8 @@
  *   失效测试形态。
  * - AUTO 开平解析（#580 单 leg tracer bullet / #581 完整拆单）要往这里落规则。先建本层是为了
  *   让后续票不必各自在 `place_order` 里重造一套拆单结构——那会违反「同一能力不允许两套实现
- *   并存」。
+ *   并存」。**现存旧实现 `td_offset_converter.{h,cpp}` 同样在拆开平（零生产调用，ADR 0069
+ *   Consequences 已判删除）**：#581 落 AUTO 时连同其测试一起删除，收敛方向不得变成「两份都留」。
  *
  * 与 `to_input_order_field`（td_ctp_mapping.h）的分工：本层决定「发几笔、每笔什么开平/方向/
  * 量/价」，映射层只负责把一笔 leg 变成 CTP 字段。两层都是纯函数；发单层（`place_order`）只做
@@ -22,6 +23,12 @@
  * 本票只建骨架：显式开平标志（`Open` / `Close` / `CloseToday` / `CloseYesterday`）直通为单
  * leg（ADR 0069 决策 12：AUTO 规则完全不介入显式标志）；AUTO 解析尚未接入，先由
  * `PlanError::AutoNotImplemented` **fail-closed** 拒单，绝不静默空转。
+ *
+ * **可达性（骨架期）**：`place_order` 入口仍先硬拒 `AUTO`（#580 才换掉那个分支），因此
+ * `plan_order` 的 AUTO 分支当前只由纯函数用例驱动；`place_order` 侧的规划失败/空规划路径是
+ * 防御性收口（正常路径到不了），不是第二套 AUTO 判定逻辑。
+ *
+ * 决策来源 ADR 0069 当前是 `Proposed`（#575 定稿），本实现按它落地。
  */
 
 #include <array>
@@ -31,9 +38,10 @@
 #include <dztrader/core/core_struct.h>  // DzOrderReq
 #include <dztrader/data_type.h>         // DzDirection/DzPositionEffect/DzVolume
 
-#include "td/td_position.h"  // PositionHolding (本地持仓快照)
-
 namespace dztrader::ctp {
+
+/// 本地持仓快照（td_position.h）。头文件只用指针，前向声明避免把持仓模型拖进规划层。
+class PositionHolding;
 
 // ============================================================================
 // 规划结果
@@ -52,9 +60,10 @@ struct PlannedLeg {
 
 /// 规划失败原因（**原因面**：调用方据此生成 ORDER_REPORT.remark / 日志，不按列号猜文案）。
 ///
-/// 本票实际产出 `UnsupportedRequest` / `InvalidRules` / `AutoNotImplemented` 三个：
-/// 其余值是为返回类型定型预留的原因面，由 #581 的 AUTO 解析产出（现在定型是为了让票 6/7
-/// 不必改 `plan_order` 的签名与返回类型，避免调用方各自重造一套错误面）：
+/// 本票在纯函数层产出 `UnsupportedRequest` / `InvalidRules` / `AutoNotImplemented` 三个
+/// （骨架期 `place_order` 入口已先拒 AUTO，后两个只在纯函数用例里可达）。其余值是为返回类型
+/// 定型预留的原因面，由 #581 的 AUTO 解析产出（现在定型是为了让票 6/7 不必改 `plan_order`
+/// 的签名与返回类型，避免调用方各自重造一套错误面）：
 /// - `NoPosition`：AUTO 有平仓元素但找不到可平量（可达性取决于 #581 的最终拆分语义）
 /// - `UnsupportedInstrument`：组合/套利合约、期权、TAS、未识别产品类型 →
 ///   AUTO 本地拒单（fail-closed 白名单，ADR 0069 决策 11）
@@ -106,9 +115,14 @@ struct AutoSequence {
 /// 校验 AUTO 顺序表（ADR 0069 决策 3）：非空、以开仓结尾、`开仓` 之前只允许平今 / 平昨且
 /// 不允许重复、`开仓` 不得出现在非末尾（`[开仓, 平今]` 非法）。
 ///
-/// 这是**配置写入期**校验的纯函数实现：票 5 落配置 op（#579 / #581）时必须复用本函数，
-/// 不得另写一套判定（同一规则两处定义 → 配置放行而运行时拒单的裂开形态）。规划层也用它做
-/// 防御性 fail-closed：非法表在运行时只会拆出错单。
+/// **`[开仓]`（空前缀）按本节规则合法**：决策 3 逐字列出「`开仓` 之前只能是 `{}` / `{平今}` /
+/// `{平昨}` / `{平今,平昨}` / `{平昨,平今}` 五种」。决策 2 的「四种合法配置，穷举完毕」只枚举
+/// 了含平仓元素的四张表，与决策 3 的措辞不一致 —— 本实现按**可执行的校验规则**（决策 3）落地；
+/// 该歧义留给 #575（ADR 定稿）与 #581（配置校验接入）定调，不在本票静默增删合法配置。
+///
+/// 这是**配置写入期**校验的纯函数实现：票 5/#581 落配置 op 时必须复用本函数，不得另写一套
+/// 判定（同一规则两处定义 → 配置放行而运行时拒单的裂开形态）。规划层也用它做防御性
+/// fail-closed：非法表在运行时只会拆出错单。
 [[nodiscard]] bool is_valid_auto_sequence(const AutoSequence& sequence) noexcept;
 
 /// 下单规划规则（`ResolvedRules` 的下单子集；三层配置拍平后按合约提供一份，#579）。

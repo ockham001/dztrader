@@ -9,15 +9,17 @@
  * - AUTO 完整拆单（四种顺序 × 今昨 × 补开仓）在 #581 往本文件扩；本票只钉骨架：显式开平
  *   标志直通 + AUTO 顺序表校验 + 原因面可区分。
  *
- * **手工变异基线**（本仓 C++ 侧无变异测试工具，按 #576 验收要求登记本目标能证伪的已知错误
- * 版本；C++ 侧没有自动变异探针，这是最低成本的独立证伪手段）：
+ * **手工变异基线**（本仓 C++ 侧无变异测试工具 —— `scripts/mutation_probe.py` 只驱动前端
+ * vitest，#576 验收要求的替代手段就是手工构造「已知错误版本」并确认本目标能区分）：
  * 1) 把显式 leg 的开平改成固定值 `DZ_POSITION_EFFECT_CLOSE`（模拟「兜底成某个开平」）→
- *    `ExplicitOffsetsPassThroughAsSingleLeg` / `ExplicitLegYieldsSameCombOffsetFlagAsRequest` 红。
- * 2) 删掉 `is_valid_auto_sequence` 的「必须以开仓结尾」判据 →
- *    `AutoRejectsInvalidSequences` / `AutoSequenceValidationTable` 红。
- * 3) 删掉 `is_valid_auto_sequence` 的重复元素检测 →
- *    `AutoRejectsInvalidSequences` / `AutoSequenceValidationTable` 红。
- * （实测记录见 #576 收尾评论。）
+ *    实测 3 例红：`ExplicitOffsetsPassThroughAsSingleLeg` /
+ *    `ExplicitLegYieldsSameCombOffsetFlagAsRequest` / `ExplicitPassthroughIgnoresAutoRules`。
+ * 2) 删掉 `is_valid_auto_sequence` 的「必须以开仓结尾」判据 → 实测 2 例红：
+ *    `AutoSequenceValidationTable` / `AutoRejectsInvalidSequencesBeforePlanning`。
+ * 3) 删掉 `is_valid_auto_sequence` 的重复元素检测 → 实测 2 例红（同上两例）。
+ * 每次变异都只改 `td_order_plan.cpp`、重建后跑本目标，确认红后还原（未提交任何变异版本）。
+ * 另外两个纯函数的判别力验证：状态融合由 #581 在其票内做同样形态验证；tick 判定已在 #577
+ * 用「已知误拒点 + 真非法价」双向样本钉住。
  */
 
 #include <gtest/gtest.h>
@@ -96,22 +98,13 @@ OrderPlanRules rules_with(std::initializer_list<DzPositionEffect> effects) {
 
 int error_of(const OrderPlan& plan) { return static_cast<int>(plan.plan_error); }
 
-/// 原请求 + leg 决策 → 映射层输入（与 `place_order` 逐 leg 构造报文的方式一致）。
-DzOrderReq to_leg_request(const DzOrderReq& req, const PlannedLeg& leg) {
-    DzOrderReq leg_req = req;
-    leg_req.direction = leg.direction;
-    leg_req.position_effect = leg.position_effect;
-    leg_req.volume = leg.volume;
-    leg_req.price = leg.price;
-    return leg_req;
-}
-
 // ============================================================================
 // 显式开平标志：直通单 leg（本票唯一能工作的情形）
 // ============================================================================
 
 TEST(OrderPlanTest, ExplicitOffsetsPassThroughAsSingleLeg) {
-    for (const auto& [effect, expected_flag] : kExplicitCases) {
+    for (const auto& explicit_case : kExplicitCases) {
+        const DzPositionEffect effect = explicit_case.first;
         SCOPED_TRACE(static_cast<int>(effect));
         const DzOrderReq req = make_req(effect, DZ_DIRECTION_SHORT, /*volume=*/3,
                                         /*price=*/3500.0);
@@ -124,7 +117,6 @@ TEST(OrderPlanTest, ExplicitOffsetsPassThroughAsSingleLeg) {
         EXPECT_EQ(plan.legs[0].direction, req.direction);
         EXPECT_EQ(plan.legs[0].volume, req.volume);
         EXPECT_DOUBLE_EQ(plan.legs[0].price, req.price);
-        (void)expected_flag;  // 映射断言在下一个用例（本用例只钉规划层字段）
     }
 }
 
@@ -137,14 +129,17 @@ TEST(OrderPlanTest, ExplicitLegYieldsSameCombOffsetFlagAsRequest) {
         ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
         ASSERT_EQ(plan.leg_count, 1u);
 
+        // 映射层唯一消费的 leg 字段是开平（其余路由/量价字段原样来自请求）。
+        DzOrderReq leg_req = req;
+        leg_req.position_effect = plan.legs[0].position_effect;
         const auto direct = to_input_order_field(req, ctx);
-        const auto planned = to_input_order_field(to_leg_request(req, plan.legs[0]), ctx);
+        const auto planned = to_input_order_field(leg_req, ctx);
         ASSERT_TRUE(direct.has_value());
         ASSERT_TRUE(planned.has_value());
         // 显式标志经规划 + 映射后，报文开平必须与「不经规划」完全一致（ADR 0069 决策 12）。
         EXPECT_EQ(planned->CombOffsetFlag[0], direct->CombOffsetFlag[0]);
         EXPECT_EQ(planned->CombOffsetFlag[0], expected_flag);
-        EXPECT_EQ(planned->VolumeTotalOriginal, req.volume);
+        EXPECT_EQ(planned->VolumeTotalOriginal, plan.legs[0].volume);
         EXPECT_EQ(planned->Direction, direct->Direction);
     }
 }
@@ -175,6 +170,8 @@ TEST(OrderPlanTest, ExplicitPassthroughIgnoresAutoRules) {
 TEST(OrderPlanTest, AutoSequenceValidationTable) {
     // 合法：开仓之前只能是 {} / {平今} / {平昨} / {平今,平昨} / {平昨,平今}
     // （ADR 0069 决策 3 逐字列出，允许空前缀；表必须以开仓结尾）。
+    // 注意 `[开仓]`（空前缀）因此合法 —— 与决策 2 的「四种合法配置，穷举完毕」措辞冲突，
+    // 本票按可执行的校验规则（决策 3）落地，歧义留给 #575（ADR 定稿）与 #581（配置校验）定调。
     for (const auto& legal : std::array<AutoSequence, 5>{
              sequence({DZ_POSITION_EFFECT_OPEN}),
              sequence({DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}),

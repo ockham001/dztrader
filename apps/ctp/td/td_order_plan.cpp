@@ -9,6 +9,33 @@ bool is_close_element(DzPositionEffect effect) noexcept {
     return effect == DZ_POSITION_EFFECT_CLOSE_TODAY || effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY;
 }
 
+/// `PlanError` 的**唯一**文案表（机读码 + 用户文案同表、按枚举值索引）：两个访问器共用，
+/// 避免「新增枚举值只补了一处 switch」的漂移——这类不匹配编译器抓不到。
+struct PlanErrorInfo {
+    const char* code;    ///< 日志 k=v 用的机读码
+    const char* remark;  ///< ORDER_REPORT.remark 用的用户文案（None 为空串）
+};
+
+constexpr std::array<PlanErrorInfo, 6> kPlanErrorInfos = {{
+    {"none", ""},
+    {"no_position", "无可平量"},
+    {"invalid_rules", "AUTO 顺序表非法"},
+    {"unsupported_instrument", "该合约不支持 AUTO"},
+    {"unsupported_request", "无法规划的委托"},
+    {"auto_not_implemented", "AUTO 开平未实现"},
+}};
+
+static_assert(kPlanErrorInfos.size() == static_cast<std::size_t>(PlanError::AutoNotImplemented) + 1,
+              "a new PlanError value must also get a kPlanErrorInfos row (code + remark)");
+
+const PlanErrorInfo* plan_error_info(PlanError error) noexcept {
+    const auto index = static_cast<std::size_t>(error);
+    if (index >= kPlanErrorInfos.size()) {
+        return nullptr;
+    }
+    return &kPlanErrorInfos[index];
+}
+
 }  // namespace
 
 bool is_valid_auto_sequence(const AutoSequence& sequence) noexcept {
@@ -36,39 +63,13 @@ bool is_valid_auto_sequence(const AutoSequence& sequence) noexcept {
 }
 
 const char* plan_error_code(PlanError error) noexcept {
-    switch (error) {
-        case PlanError::None:
-            return "none";
-        case PlanError::NoPosition:
-            return "no_position";
-        case PlanError::InvalidRules:
-            return "invalid_rules";
-        case PlanError::UnsupportedInstrument:
-            return "unsupported_instrument";
-        case PlanError::UnsupportedRequest:
-            return "unsupported_request";
-        case PlanError::AutoNotImplemented:
-            return "auto_not_implemented";
-    }
-    return "unknown";
+    const PlanErrorInfo* info = plan_error_info(error);
+    return info != nullptr ? info->code : "unknown";
 }
 
 const char* plan_error_remark(PlanError error) noexcept {
-    switch (error) {
-        case PlanError::None:
-            return "";
-        case PlanError::NoPosition:
-            return "无可平量";
-        case PlanError::InvalidRules:
-            return "AUTO 顺序表非法";
-        case PlanError::UnsupportedInstrument:
-            return "该合约不支持 AUTO";
-        case PlanError::UnsupportedRequest:
-            return "无法规划的委托";
-        case PlanError::AutoNotImplemented:
-            return "AUTO 开平未实现";
-    }
-    return "未知的规划失败原因";
+    const PlanErrorInfo* info = plan_error_info(error);
+    return info != nullptr ? info->remark : "未知的规划失败原因";
 }
 
 OrderPlan plan_order(const DzOrderReq& req,

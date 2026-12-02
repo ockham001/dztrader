@@ -608,9 +608,17 @@ TEST_F(TdPlaceOrderValidationTest, EachExplicitOffsetIsSentAsItsOwnLeg) {
 
     ASSERT_EQ(sent_orders_.size(), cases.size());
     std::set<std::string> order_refs;
+    int last_request_id = 0;
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        EXPECT_EQ(sent_orders_[i].field.CombOffsetFlag[0], cases[i].second);
-        order_refs.insert(sent_orders_[i].field.OrderRef);
+        const SentOrder& sent = sent_orders_[i];
+        EXPECT_EQ(sent.field.CombOffsetFlag[0], cases[i].second);
+        order_refs.insert(sent.field.OrderRef);
+        // RequestID 与 OrderRef 都必须逐 leg 递增（ADR 0067 决策 3）。
+        EXPECT_EQ(sent.request_id, sent.field.RequestID)
+            << "nRequestID and the struct RequestID must be the same request";
+        EXPECT_GT(sent.request_id, last_request_id)
+            << "every leg must consume a fresh, increasing RequestID";
+        last_request_id = sent.request_id;
     }
     // 每个 leg 独立 OrderRef（ADR 0067 决策 3）：CTP 要求会话内唯一递增，串号会被拒错误码 22。
     EXPECT_EQ(order_refs.size(), cases.size())
@@ -698,7 +706,8 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiWithoutHookRejectsInsteadOfDerefere
 
 TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     // 负向用例（#576 AC）：会话在 Idle 时下单，拒单必须是「交易未就绪」，**不是**任何风控规则。
-    // 这条钉住的混淆：钩子未被调用 ≠ 被风控拦截——place_order 有 8 条早退分支，任何一条都满足
+    // 这条钉住的混淆：钩子未被调用 ≠ 被风控拦截——place_order 在发单点前有多条早退分支
+    // （AUTO / 枚举校验 / 未就绪 / 未知合约 / 风控 / 规划失败 / 空规划 / 接口缺失），任何一条都满足
     // 「钩子没被调用」这个弱断言，所以拒单断言必须走原因面。
     ASSERT_EQ(session_->state(), TdState::Idle);
     session_->place_order(
