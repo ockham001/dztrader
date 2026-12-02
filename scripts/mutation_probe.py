@@ -66,6 +66,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -152,6 +153,11 @@ def find_mutations(source: str) -> list[Mutation]:
         is_type_position = bool(
             re.search(r"\bPick<|: *[A-Z]\w*<|<[A-Z]\w*(?:,|>)", line)
             or (stripped.startswith(("row:", "const ", "let ")) and "=" not in stripped)
+            # 泛型实参：`api.get<LogFile[]>(...)`、`new Map<K, V>()`、`Array<T>`。
+            # 这类行里的 `<`/`>` 翻转后是语法错误（`get<=LogFile[]>=(...)`），实测是
+            # 剩余非法变异的主源（104 个非 spec 文件里 64 个）。
+            or bool(re.search(r"\.\w+<[^<>]*>(?=\s*\()", line))
+            or bool(re.search(r"\b(?:Array|Map|Set|Promise|Record|Partial|Readonly)<", line))
         )
         # 箭头函数的 `=>` 里也有 `>`——把它翻成 `=>=` 是语法错误，不是行为变异（实测占
         # 20%：104 个真实文件里 1811 个候选有 376 个是这种垃圾）。同理排除 `<=`/`>=` 之外的
@@ -187,21 +193,42 @@ def find_mutations(source: str) -> list[Mutation]:
                     f"{m.group(1)}return ({expr}) && false;",
                     "return-shortcircuit",
                 ))
-    # 最后一道闸：变异必须**语法上还是一段合法的 TypeScript 表达式行**。
-    # 判据刻意保守（只挡已知的垃圾形态），因为完整的语法校验要起编译器。
+    # 最后一道闸：变异后整个文件必须仍能通过 **TypeScript 解析器**的语法检查。
+    #
+    # 为什么不能靠正则黑名单：首版用「排除 `=>=` + 排除注释」两条正则，实测仍放过
+    # **3.16%** 的非法变异（2844 个候选里 90 个，其中 61 个落在真实源码文件上）：
+    #   - 泛型实参的 `>` 被翻成 `>=`：`api.get<LogFile[]>(...)` → `api.get<=LogFile[]>(...)`
+    #   - 跨行的 return 表达式被短路：`return (points.split(' ').map(pair => {) && false;`
+    # 这些变异会让测试"红"在**编译失败**上而不是行为错上，被计成「被杀死」——
+    # **假的好消息，比漏报更危险**。判据交给真解析器（scripts/ts_syntax_check.mjs，
+    # 复用前端工程已装的 typescript，不新增依赖）。
     cleaned: list[Mutation] = []
     for mut in out:
-        if mut.mutated == mut.original:
-            continue
-        # `=>` 被破坏
-        if "=>=" in mut.mutated:
+        if mut.mutated == mut.original or "=>=" in mut.mutated:
             continue
         # 注释吞掉短路的后半截：`return x  // note` → `return (x  // note) && false;`
-        code_part = mut.mutated.split("//", 1)[0]
-        if mut.kind == "return-shortcircuit" and "&& false" not in code_part:
-            continue
+        # ——右括号被注释掉，但**解析器看不出来**（那行本身是合法的残缺表达式，
+        # 真正的断裂在下一行）。这类必须在这里挡，解析器闸兜不住。
+        if mut.kind == "return-shortcircuit":
+            if "&& false" not in mut.mutated.split("//", 1)[0]:
+                continue
         cleaned.append(mut)
     return cleaned
+
+
+def _is_syntactically_valid(source: str) -> bool | None:
+    """整份源码能否通过 TS 解析器。`None` = 校验器不可用（无 node/typescript）。"""
+    node = shutil.which("node")
+    checker = REPO_ROOT / "scripts" / "ts_syntax_check.mjs"
+    if node is None or not checker.is_file():
+        return None
+    result = subprocess.run(
+        [node, str(checker)], input=source, capture_output=True, text=True,
+        timeout=60, check=False,
+    )
+    if result.returncode == 2:
+        return None  # 校验器自身故障（找不到 typescript 等）
+    return result.returncode == 0
 
 
 # 崩溃/中断时也要把源文件还原。`try/finally` 挡不住 SIGINT/SIGTERM（KeyboardInterrupt 从
@@ -294,12 +321,27 @@ def main() -> int:
     killed = 0
     tried = mutations[: args.max]
 
+    syntax_checked = 0
+    syntax_skipped = 0
     for i, mut in enumerate(tried, start=1):
-        mutated_lines = original_text.splitlines(keepends=True)
+        original_lines = original_text.splitlines(keepends=True)
+        mutated_lines = list(original_lines)
         mutated_lines[mut.lineno - 1] = mut.mutated + (
-            "\n" if original_text.splitlines(keepends=True)[mut.lineno - 1].endswith("\n") else ""
+            "\n" if original_lines[mut.lineno - 1].endswith("\n") else ""
         )
-        src.write_text("".join(mutated_lines), encoding="utf-8")
+        mutated_text = "".join(mutated_lines)
+
+        # 语法闸：变异后整份文件解析不过 → 这不是「行为变异」，跳过且**不计入分母**
+        # （把它算成「被杀死」会虚高判别力；算成「存活」会虚低）。
+        verdict_syntax = _is_syntactically_valid(mutated_text)
+        if verdict_syntax is False:
+            syntax_skipped += 1
+            print(f"  [{i}/{len(tried)}] L{mut.lineno} {mut.kind}: skipped (invalid syntax)")
+            continue
+        if verdict_syntax is True:
+            syntax_checked += 1
+
+        src.write_text(mutated_text, encoding="utf-8")
         try:
             green = run_suite(args.test, args.per_test_timeout)
         except subprocess.TimeoutExpired:
@@ -317,9 +359,12 @@ def main() -> int:
     src.write_text(original_text, encoding="utf-8")
     _RESTORE.pop(str(src), None)
 
-    total = len(tried)
+    total = killed + len(survived)
     print()
-    print(f"== 结果：{total} 个变异，{killed} 被杀死，{len(survived)} 存活 / {total} ==")
+    if syntax_skipped:
+        print(f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母——那些不是行为变异；"
+              f"语法校验{'已启用' if syntax_checked else '不可用'}）")
+    print(f"== 结果：{total} 个有效变异，{killed} 被杀死，{len(survived)} 存活 / {total} ==")
     if survived:
         print("\n存活变异（这些改动**没有**任何测试变红 —— 测试对它们没有判别力）：")
         for mut in survived:

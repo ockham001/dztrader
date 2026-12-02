@@ -194,6 +194,54 @@ class MutationsMustStaySyntacticallyValid(unittest.TestCase):
             self.assertNotEqual(mut.mutated, mut.original, f"L{mut.lineno} 未改变文本")
 
 
+class SyntaxGateExcludesNonBehaviourMutants(unittest.TestCase):
+    """变异后解析不过的候选**不是**行为变异——必须跳过且不计入分母。
+
+    这是本探针最危险的一类错误：把它算成「被杀死」会**虚高判别力**（假的好消息），
+    比漏报更糟。首版用正则近似判断，实测仍放过 3.16%（2844 个候选 90 个非法）。
+    """
+
+    def test_ts_syntax_checker_available(self):
+        """回归保护：校验器脚本必须存在且可用（不可用时应返回 None 而非 False）。"""
+        checker = REPO_ROOT / "scripts" / "ts_syntax_check.mjs"
+        self.assertTrue(checker.is_file(), "ts_syntax_check.mjs 缺失，语法闸会退化为不校验")
+        self.assertIsNotNone(
+            mutation_probe._is_syntactically_valid("const a = 1\n"),
+            "校验器不可用（缺 node 或 typescript）",
+        )
+
+    def test_valid_source_passes(self):
+        self.assertIs(
+            mutation_probe._is_syntactically_valid("export function f(): number { return 1 }\n"),
+            True,
+        )
+
+    def test_broken_source_fails(self):
+        self.assertIs(mutation_probe._is_syntactically_valid("const a = 1 = ;\n"), False)
+
+    def test_generic_type_args_not_mutated(self):
+        """`api.get<LogFile[]>(...)` 里翻 `>` 得 `get<=LogFile[]>=(...)`——语法错误。"""
+        src = "export function f() {\n  return api.get<LogFile[]>(`/x`)\n}\n"
+        for mut in mutation_probe.find_mutations(src):
+            self.assertNotIn("get<=", mut.mutated, f"L{mut.lineno} 破坏了泛型实参")
+
+    def test_every_candidate_parses_on_a_real_shaped_file(self):
+        """对一段真实形状的代码，每个候选变异后都必须仍能解析（或根本没有候选）。"""
+        src = (
+            "export function f(x: number, row: Pick<Row, 'a'>): boolean {\n"
+            "  if (x > 1) return true\n"
+            "  return row.a !== 0\n"
+            "}\n"
+        )
+        for mut in mutation_probe.find_mutations(src):
+            lines = src.splitlines(keepends=True)
+            lines[mut.lineno - 1] = mut.mutated + "\n"
+            self.assertIsNot(
+                mutation_probe._is_syntactically_valid("".join(lines)), False,
+                f"L{mut.lineno} [{mut.kind}] 变异后语法非法：{mut.mutated.strip()}",
+            )
+
+
 class NoCandidatesIsDetectable(unittest.TestCase):
     def test_blank_and_types_only_yields_no_mutations(self):
         """纯类型文件选不出变异——调用方据此报错而不是静默跑 0 个。"""
