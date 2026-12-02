@@ -152,8 +152,9 @@ public:
     void on_rsp_error(const OnRspErrorTdField& f);
 
     // === 业务接口 ===
-    /// 下单. 内部: 风控 -> order_ref 递增 -> 映射表登记 -> ReqOrderInsert.
-    /// 失败 (非 Ready / 风控拒绝 / instrument 未就绪 / CTP 返回非 0) 记日志, 不抛异常.
+    /// 下单. 内部: 枚举校验 -> 就绪/合约/风控 -> 拆单规划 (`plan_order`) -> 逐 leg
+    /// (order_ref 递增 -> 映射表登记 -> 发送钩子 / `ReqOrderInsert` -> 撤单定位登记).
+    /// 失败 (非 Ready / 风控拒绝 / instrument 未就绪 / 规划失败 / CTP 返回非 0) 记日志, 不抛异常.
     void place_order(const DzOrderReq& req);
 
     /// 撤单: 反向查找 CancelContext 后按 CTP 要求构造 ReqOrderAction (契约
@@ -264,10 +265,11 @@ public:
     /// 测试夹具专用：把一条 `order_ref → order_id` 登记进 `order_ref_map_`。
     /// 存在的唯一理由：**下单被拒的两路**（`on_rsp_order_insert` /
     /// `on_err_rtn_order_insert`）先按 OrderRef 查本地单，查不到就直接返回、不写回报也不
-    /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入，而
-    /// `place_order()` 走到那一步需要 `api_`（只能由 `open()` 连柜台创建）。没有本注入口，
-    /// 「下单被拒进消息中心」在真会话上无法驱动——正是 #522 AC4「新增单测覆盖」落空的原因
-    /// （#539 B3）。
+    /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入；#576 起
+    /// `place_order()` 可用报单发送钩子在无柜台环境驱动，但只验「柜台拒单回来以后」这段的
+    /// 夹具不必先造一笔已发委托，直接注入同一条映射（生产时序不变：映射先于回报）。
+    /// 没有本注入口，「下单被拒进消息中心」在真会话上无法驱动——正是 #522 AC4「新增单测覆盖」
+    /// 落空的原因（#539 B3）。
     ///
     /// **撤单被拒的两路不查表**（`on_rsp_order_action` / `on_err_rtn_order_action` 只看
     /// `rsp_info->ErrorID`，因为撤单通知不构建委托回报、不需要 order_id），它们的用例
@@ -302,15 +304,25 @@ public:
     /// 必填字段是否齐全、方式 A 下是否混进了会话级旧值、`OrderActionRef` 是否递增。没有这个
     /// 钩子，`api_` 只能由 `open()` 连柜台创建，这些字段**全仓无法被断言** —— 缺陷正是这样
     /// 长期存在而门禁全绿（撤单字段缺 `UserID`/`InstrumentID`/`ExchangeID`/`OrderActionRef`，
-    /// 定位用会话三元组）。与其它六个发送钩子同形态。
+    /// 定位用会话三元组）。与其它七个发送钩子同形态。
     using OrderActionSendFn = std::function<int(CThostFtdcInputOrderActionField&, int)>;
     void set_order_action_send_hook(OrderActionSendFn hook);
+    /// 报单录入发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqOrderInsert` 返回码。
+    ///
+    /// 为什么需要（#576）：`place_order()` 的判据全在**发单点前后**——规划出的 leg 序列是否
+    /// 按要求发出、每笔 leg 的 `CombOffsetFlag` / `VolumeTotalOriginal` / `OrderRef` 是否独立、
+    /// 发单失败是否回滚、本地预冻结是否建立。而 `api_` 只能由 `open()` 创建（需连柜台），
+    /// 没有钩子时 `place_order` 只能测到「未就绪 / 校验拒单」为止，AUTO 拆单、风控拦截、
+    /// 预冻结三块行为无法证伪（`docs/unit-test-standard.md` §1.1 判定的失效测试形态）。
+    /// 与其余七个发送钩子完全同形态：空 = 生产走 `api_`，注入后走钩子。
+    using OrderInsertSendFn = std::function<int(CThostFtdcInputOrderField&, int)>;
+    void set_order_insert_send_hook(OrderInsertSendFn hook);
     /// 测试夹具专用：把一条撤单定位上下文登记进 `order_ref_map_`。
     ///
-    /// 存在的唯一理由：生产里这条上下文由 `place_order()` 登记，而它解引用 `api_`
-    /// （`ReqOrderInsert` 只能由 `open()` 连柜台创建）。没有本注入口，`cancel_order()` 在真
-    /// 会话上只能测到「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造与
-    /// 定位方式选择。注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
+    /// 存在的唯一理由：生产里这条上下文由 `place_order()` 在发单成功后登记；撤单夹具不需要
+    /// 先发一笔真委托，直接用本入口注入同一结构。没有它，`cancel_order()` 在真会话上只能测到
+    /// 「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造与定位方式选择。
+    /// 注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
     void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
         order_ref_map_.insert_cancel_context(order_id, ctx);
     }
@@ -860,6 +872,7 @@ private:
     AuthSendFn auth_send_hook_;
     LoginSendFn login_send_hook_;
     OrderActionSendFn order_action_send_hook_;
+    OrderInsertSendFn order_insert_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。

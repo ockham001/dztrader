@@ -19,12 +19,12 @@
  * 并登记到共享测试头索引，三处继承。本票只新增第三个目标，不改两处既有夹具。
  *
  * 边界（诚实声明）：`open()` 才会创建真实 `CThostFtdcTraderApi`，本目标不调它。因此：
- * - `place_order()` 走不到（`ReqOrderInsert` 解引用 `api_`），撤单上下文用
- *   `seed_cancel_context_for_test` 注入 —— 与生产 `place_order()` 写入的是同一结构
- *   （该注入口存在的理由见 td_account_session.h）。**代价**：`place_order()` 那段登记
- *   （order_ref 补零 + 登录响应的 FrontID/SessionID）没有会话级用例；纯函数层由
- *   `td_ctp_mapping_test` 断言请求字段，登记链的输入（登录响应两字段）由 login 链既有用例
- *   覆盖。
+ * - 本目标不注入报单发送钩子（#576 新增的第 8 个钩子），订单不经 `place_order()` 建立；
+ *   撤单上下文用 `seed_cancel_context_for_test` 注入 —— 与生产 `place_order()` 写入的是同一
+ *   结构（该注入口存在的理由见 td_account_session.h）。**代价**：`place_order()` 那段登记
+ *   （order_ref 补零 + 登录响应的 FrontID/SessionID）在本目标没有会话级用例；纯函数层由
+ *   `td_ctp_mapping_test` 断言请求字段，登记链本身由 `td_place_order_validation_test` 的
+ *   发单点钩子用例（#576）覆盖。
  * - `broker_id_` 只在 `open()` 里赋值，因此会话级请求的 `BrokerID` 在本夹具里为空；该字段
  *   的填充由纯函数测试
  * `ToInputOrderActionFieldTest.MethodAFillsAllRequiredFieldsAndOmitsSessionTriple`

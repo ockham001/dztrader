@@ -10,9 +10,13 @@
  * - `td_position_lifecycle_test` 覆盖持仓快照生命周期；本文件覆盖委托准入与未知回报，
  *   两者共用同一套「真 SQLite + 真 `PersistWriter` + 真 `AccountSession`」基建。
  *
- * 边界（诚实声明）：本目标不覆盖登录链（`open()` 需要连柜台）。因此会话停在 `Idle`，
- * 校验必然先于就绪检查命中——这恰好是本票要钉的顺序（永久缺陷优先于暂态未就绪），
- * 「已知枚举穿过校验」的用例据「是否变成未就绪拒单」间接证明。
+ * 边界（诚实声明）：本目标不覆盖登录链（`open()` 需要连柜台）。
+ * - 校验类用例停在 `Idle`：校验必然先于就绪检查命中——这恰好是本文件要钉的顺序（永久缺陷优先于
+ *   暂态未就绪），「已知枚举穿过校验」的用例据「是否变成未就绪拒单」间接证明。
+ * - 发单点用例（#576 起）用 `set_order_insert_send_hook` 注入发送钩子 +
+ * `enter_ready_with_instrument()` 把会话摆到 Ready，从而在无柜台环境驱动 `place_order`
+ * 的完整准入链（规划 → 逐 leg 发送）。 这是本文件与 `td_ctp_mapping_test`（纯函数）/
+ * `td_cancel_order_test`（撤单字段）的分工边界。
  *
  * SHM 帧用真 `Reader` 读同一条通道：断言的是「写进去了什么」，不是「某函数被调过」。
  */
@@ -24,11 +28,14 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
+
+#include <nlohmann/json.hpp>
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/date_time/date.h>
@@ -43,6 +50,7 @@
 #include "common/ctp_events.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
+#include "td/td_order_plan.h"
 #include "td/td_position.h"
 #include "td/td_persist_writer.h"
 #include "shm_frame_reader.h"
@@ -78,7 +86,17 @@ protected:
     };
     std::vector<Notification> notifications_;
 
+    /// 报单发送钩子捕获到的请求（**真正构造出的 CTP 报文**）。#576 起 place_order 的发单点
+    /// 不再依赖真柜台：规划结果是否真的发出去、字段是否正确由它断言。
+    struct SentOrder {
+        CThostFtdcInputOrderField field{};
+        int request_id = -1;
+    };
+    std::vector<SentOrder> sent_orders_;
+    int order_insert_ret_ = 0;  ///< 发送钩子返回码（0 = 成功；非 0 构造发单失败路径）
+
     static constexpr int32_t kDay = 20735;  ///< 20261009
+    static constexpr const char* kTradingDayText = "20261009";
 
     void SetUp() override {
         ASSERT_EQ(kDay, day(2026, 10, 9)) << "kDay constant drifted from 2026-10-09";
@@ -114,6 +132,15 @@ protected:
                 notifications_.push_back(Notification{level, message, popup});
             });
         session_->set_trading_day(kDay);
+        // 空钩子 = 走生产 api_（本夹具没有 api_，未注入时 place_order 会在发单点前拒单）；
+        // 注入后走钩子（#576）。
+        session_->set_order_insert_send_hook([this](CThostFtdcInputOrderField& f, int req_id) {
+            SentOrder captured{};
+            captured.field = f;
+            captured.request_id = req_id;
+            sent_orders_.push_back(captured);
+            return order_insert_ret_;
+        });
         // Reader 从创建时刻的写位置起读, 必须在第一条帧产生之前建好.
         reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "val_reader"));
     }
@@ -148,6 +175,16 @@ protected:
         return 0;
     }
 
+    std::string scalar_text(const std::string& sql) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getString();
+        }
+        return {};
+    }
+
     /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
     void flush_persist() {
         const uint64_t token = persist_->enqueue_flush_signal();
@@ -175,6 +212,66 @@ protected:
         r.price_type = price_type;
         r.position_effect = effect;
         return r;
+    }
+
+    /// 一条合约查询响应行：未登录会话里数据行也会写进合约映射表（is_last 才要求状态），
+    /// 用它给 `place_order` 准备可查到的合约。`request_id` 必须匹配会话在途 id（未登录时 = 0）
+    /// —— 不匹配的响应会被整条丢弃，`place_order` 就退化成「未知合约」拒单（恒真陷阱）。
+    static OnRspQryInstrumentField instrument_row(const std::string& instrument,
+                                                  const char* exchange_id,
+                                                  double price_tick) {
+        OnRspQryInstrumentField f{};
+        CThostFtdcInstrumentField inst{};
+        std::strcpy(inst.InstrumentID, instrument.c_str());
+        std::strcpy(inst.ExchangeID, exchange_id);
+        std::strcpy(inst.ProductID, "IF");
+        inst.ProductClass = THOST_FTDC_PC_Futures;
+        inst.VolumeMultiple = 300;
+        inst.PriceTick = price_tick;
+        f.instrument = inst;
+        f.is_last = false;
+        f.request_id = 0;
+        f.account_id = "acc1";
+        return f;
+    }
+
+    /// 把会话摆到 Ready 并登记 `IF2506`（CFFEX，tick 可指定）—— `place_order` 完整准入链的
+    /// 前置（就绪 / 合约存在 / 风控上下文）。注册合约必须先于 Ready：数据行只要求
+    /// `query_gen_` 与 `request_id` 匹配，与状态机状态无关。
+    void enter_ready_with_instrument(double price_tick = 0.2) {
+        session_->on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", price_tick));
+        session_->enter_ready_for_test();
+    }
+
+    /// 解出 `DZ_FRAME_TD_RISK_REJECT` 的 JSON payload（契约 td-risk-reject）。
+    static nlohmann::json risk_reject_payload(const shm::FrameView& view) {
+        const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
+        return nlohmann::json::parse(begin, begin + view.ext_payload_size());
+    }
+
+    /// 一条柜台委托回报：字段取自**真正发出的报文**，这样回报与本地单的对应关系只由
+    /// `OrderRef` 决定（映射登记链的判据）。TradingDay 必须等于会话交易日，否则 #423 按
+    /// 跨日回报处理、整条丢弃（断言会退化成恒真）。
+    static OnRtnOrderField order_report_for(const CThostFtdcInputOrderField& input,
+                                            const char* order_sys_id = "    900540") {
+        OnRtnOrderField f{};
+        std::strcpy(f.order.BrokerID, "9999");
+        std::strcpy(f.order.InvestorID, input.InvestorID);
+        std::strcpy(f.order.InstrumentID, input.InstrumentID);
+        std::strcpy(f.order.ExchangeID, input.ExchangeID);
+        std::strcpy(f.order.OrderRef, input.OrderRef);
+        std::strcpy(f.order.OrderSysID, order_sys_id);
+        std::strcpy(f.order.TradingDay, kTradingDayText);
+        f.order.Direction = input.Direction;
+        f.order.CombOffsetFlag[0] = input.CombOffsetFlag[0];
+        f.order.OrderPriceType = input.OrderPriceType;
+        f.order.LimitPrice = input.LimitPrice;
+        f.order.VolumeTotalOriginal = input.VolumeTotalOriginal;
+        f.order.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
+        std::strcpy(f.order.InsertTime, "09:30:45");
+        std::strcpy(f.order.UpdateTime, "09:30:45");
+        f.account_id = "acc1";
+        return f;
     }
 
     /// 一条持仓查询响应行（`volume` 为总持仓、`yd` 为**当前**昨仓；`cost` 为持仓成本金额）。
@@ -454,6 +551,214 @@ TEST_F(TdPlaceOrderValidationTest, LoginFailureOutsideLoggingInPushesNoNotificat
         << "a login failure arriving outside LoggingIn must not raise a notification";
     EXPECT_EQ(session_->state(), TdState::Idle)
         << "state machine must not move on a rejected transition";
+}
+
+// ============================================================================
+// 发单点端到端 (#576): 规划结果真的经发送钩子发出去了
+//
+// 这些用例的存在理由：`place_order → ReqOrderInsert` 此前完全无法在无柜台环境执行（`api_`
+// 只能由 `open()` 创建）。钩子让「规划出几笔、每笔报文对不对」变成可断言事实；纯函数的判据
+// 在 `td_order_plan_test`，这里只钉「规划结果发出去」与「拒单原因面」两条。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughHook) {
+    enter_ready_with_instrument();
+    const DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                 /*order_id=*/501);
+    session_->place_order(req);
+    flush_persist();
+
+    // 防静默空转（#576 AC）：钩子必须真的被调用，且次数 == 规划的 leg 数。
+    // 只断言「产生了 REJECTED 回报」是恒真断言——钩子缺失时同样成立。
+    const OrderPlan plan = plan_order(req, /*holding=*/nullptr, OrderPlanRules{});
+    ASSERT_EQ(static_cast<int>(plan.plan_error), static_cast<int>(PlanError::None));
+    ASSERT_EQ(sent_orders_.size(), plan.leg_count)
+        << "the planned legs must be exactly the legs actually sent";
+    ASSERT_EQ(sent_orders_.size(), 1u) << "an explicit offset must plan exactly one leg";
+
+    const SentOrder& sent = sent_orders_.front();
+    EXPECT_EQ(sent.field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
+    EXPECT_EQ(sent.field.Direction, THOST_FTDC_D_Sell);
+    EXPECT_EQ(sent.field.VolumeTotalOriginal, req.volume);
+    EXPECT_DOUBLE_EQ(sent.field.LimitPrice, req.price);
+    EXPECT_STREQ(sent.field.InstrumentID, req.instrument_id);
+    EXPECT_STREQ(sent.field.InvestorID, "acc1");
+    EXPECT_EQ(sent.request_id, sent.field.RequestID)
+        << "the nRequestID argument and the struct RequestID must be the same request";
+
+    // 发出去了就不该再写一条拒单回报（两者同时出现说明收口写了两遍）。
+    EXPECT_TRUE(read_frames().empty())
+        << "a successfully sent order must not also emit a reject report";
+}
+
+TEST_F(TdPlaceOrderValidationTest, EachExplicitOffsetIsSentAsItsOwnLeg) {
+    enter_ready_with_instrument();
+    const std::vector<std::pair<DzPositionEffect, char>> cases = {
+        {DZ_POSITION_EFFECT_OPEN, THOST_FTDC_OF_Open},
+        {DZ_POSITION_EFFECT_CLOSE, THOST_FTDC_OF_Close},
+        {DZ_POSITION_EFFECT_CLOSE_TODAY, THOST_FTDC_OF_CloseToday},
+        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, THOST_FTDC_OF_CloseYesterday},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, cases[i].first,
+                                       /*order_id=*/510 + static_cast<DzOrderId>(i)));
+    }
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), cases.size());
+    std::set<std::string> order_refs;
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        EXPECT_EQ(sent_orders_[i].field.CombOffsetFlag[0], cases[i].second);
+        order_refs.insert(sent_orders_[i].field.OrderRef);
+    }
+    // 每个 leg 独立 OrderRef（ADR 0067 决策 3）：CTP 要求会话内唯一递增，串号会被拒错误码 22。
+    EXPECT_EQ(order_refs.size(), cases.size())
+        << "every leg must carry its own OrderRef, never a shared one";
+}
+
+TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMapping) {
+    enter_ready_with_instrument();
+    const DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/540);
+    session_->place_order(req);
+    ASSERT_EQ(sent_orders_.size(), 1u);
+
+    // 柜台回报按发出的 OrderRef 回来：映射登记若缺失/写错，回报会被归成外部单。
+    session_->on_rtn_order(order_report_for(sent_orders_.front().field));
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id)
+        << "the report must be attributed to the local order_id (order_ref -> order_id mapping)";
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), "strat1")
+        << "strategy_id must be back-filled from the mapping, not the external placeholder";
+}
+
+TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
+    enter_ready_with_instrument();
+    // -1 = 网络失败：请求是否已到柜台不确定（不是「确定没发出去」的本地拒绝），所以映射必须
+    // 回滚 —— 迟到的柜台回报要按外部单处理，绝不能错认成本地这笔已拒的委托。
+    order_insert_ret_ = -1;
+    const DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, /*order_id=*/520);
+    session_->place_order(req);
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the request was attempted; only the send result failed";
+    // 模拟柜台仍接受了这笔单并回报（网络失败时可能发生）。
+    session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900520"));
+    flush_persist();
+
+    bool saw_reject = false;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<DzOrderReport>();
+        if (rpt.order_id == req.order_id) {
+            ASSERT_EQ(rpt.status, DZ_ORDER_REJECTED);
+            EXPECT_EQ(std::string(rpt.remark).rfind("CTP 下单失败", 0), 0u);
+            saw_reject = true;
+        }
+    }
+    EXPECT_TRUE(saw_reject) << "a failed send must surface as a reject report";
+
+    // 回滚证据（可证伪）：映射未清理时，迟到的回报会被归到 order_id=520 / strategy=strat1。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '" +
+                         std::string(DZ_STRATEGY_ID_EXTERNAL) + "'"),
+              1)
+        << "a report for a send-failed order_ref must be treated as an external order";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id = " +
+                         std::to_string(req.order_id) + " AND strategy_id = 'strat1'"),
+              1)
+        << "the only local row for this order_id must be the local reject report";
+}
+
+TEST_F(TdPlaceOrderValidationTest, MissingApiWithoutHookRejectsInsteadOfDereferencingNull) {
+    // 生产 Ready 必带 api_（由 open() 创建）；这里是环境异常：既没有 api_ 也没有测试钩子。
+    // 判据 = 记 ERROR 并拒单，绝不解引用空指针（取消钩子即模拟「钩子缺失」）。
+    enter_ready_with_instrument();
+    session_->set_order_insert_send_hook(nullptr);
+    const DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/530);
+    session_->place_order(req);
+    flush_persist();
+
+    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_text("SELECT remark FROM orders"), "交易接口未初始化")
+        << "the null-api guard must reject with its own reason, not crash or mislabel";
+
+    const auto frames = read_frames();
+    ASSERT_EQ(frames.size(), 1u);
+    const shm::FrameView view(frames.front().get());
+    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+    const auto& rpt = view.payload<DzOrderReport>();
+    EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(std::string(rpt.remark), "交易接口未初始化");
+}
+
+TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
+    // 负向用例（#576 AC）：会话在 Idle 时下单，拒单必须是「交易未就绪」，**不是**任何风控规则。
+    // 这条钉住的混淆：钩子未被调用 ≠ 被风控拦截——place_order 有 8 条早退分支，任何一条都满足
+    // 「钩子没被调用」这个弱断言，所以拒单断言必须走原因面。
+    ASSERT_EQ(session_->state(), TdState::Idle);
+    session_->place_order(
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/601));
+    flush_persist();
+
+    EXPECT_TRUE(sent_orders_.empty());
+    bool saw_risk_reject_frame = false;
+    const auto frames = read_frames();
+    ASSERT_FALSE(frames.empty()) << "rejection must surface as a report frame";
+    for (const auto& frame : frames) {
+        const shm::FrameView view(frame.get());
+        if (view.type() == DZ_FRAME_TD_RISK_REJECT) {
+            saw_risk_reject_frame = true;
+            continue;
+        }
+        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<DzOrderReport>();
+        EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+        const std::string remark = rpt.remark;
+        EXPECT_EQ(remark.rfind("交易未就绪", 0), 0u) << "actual remark: " << remark;
+        EXPECT_EQ(remark.find("风控"), std::string::npos)
+            << "a not-ready rejection must never be attributed to a risk rule";
+    }
+    EXPECT_FALSE(saw_risk_reject_frame)
+        << "no risk-reject frame may be written when the session is simply not ready";
+}
+
+TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
+    // 风控拦截类用例的断言口径（#576 AC）：一律断言原因面（`DZ_FRAME_TD_RISK_REJECT.rule_name`
+    // + `ORDER_REPORT.remark`），不断言「钩子没被调用」——后者是弱断言。
+    // 打开风控 + tick=0.3：3900.05 不在整数倍网格上，触发 price_tick 规则。
+    enter_ready_with_instrument(/*price_tick=*/0.3);
+    session_->risk_gate().set_enabled(true);
+    DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/610);
+    req.price = 3900.05;
+    session_->place_order(req);
+    flush_persist();
+
+    EXPECT_TRUE(sent_orders_.empty()) << "a risk-rejected order must never reach the counter";
+    bool saw_risk_reject_frame = false;
+    bool saw_reject_report = false;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() == DZ_FRAME_TD_RISK_REJECT) {
+            saw_risk_reject_frame = true;
+            const nlohmann::json payload = risk_reject_payload(view);
+            EXPECT_EQ(payload["rule_name"], "price_tick");
+            EXPECT_EQ(payload["account_id"], "acc1");
+            continue;
+        }
+        ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+        const auto& rpt = view.payload<DzOrderReport>();
+        EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+        EXPECT_EQ(std::string(rpt.remark).rfind("风控拒绝: ", 0), 0u) << "actual: " << rpt.remark;
+        saw_reject_report = true;
+    }
+    EXPECT_TRUE(saw_risk_reject_frame) << "the risk rule name is the reason face to assert";
+    EXPECT_TRUE(saw_reject_report) << "the strategy must also see the order rejected";
 }
 
 }  // namespace

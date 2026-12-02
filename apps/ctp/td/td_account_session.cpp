@@ -22,6 +22,7 @@
 #include <dztrader/struct.h>
 #include <dztrader/tdstore/records.h>
 
+#include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
 #include "td/td_position.h"
 
@@ -360,6 +361,11 @@ void AccountSession::set_trading_account_send_hook(TradingAccountSendFn hook) {
 // === 撤单请求发送钩子 (#553) ===
 void AccountSession::set_order_action_send_hook(OrderActionSendFn hook) {
     order_action_send_hook_ = std::move(hook);
+}
+
+// === 报单录入发送钩子 (#576) ===
+void AccountSession::set_order_insert_send_hook(OrderInsertSendFn hook) {
+    order_insert_send_hook_ = std::move(hook);
 }
 
 void AccountSession::set_instruments_load_timeout_for_test(std::chrono::seconds timeout) {
@@ -1234,64 +1240,110 @@ void AccountSession::place_order(const DzOrderReq& req) {
         return;
     }
 
-    // order_ref 递增 (设计 §9.4)
-    ++order_ref_;
-    OrderBuildContext build_ctx{};
-    build_ctx.account_id = account_id_;  // CTP InvestorID 与 UserID 同值 (ADR 0056)
-    build_ctx.order_ref = order_ref_;
-    build_ctx.request_id = ++request_id_;
-    build_ctx.exchange_id = it->second.exchange_id;
-
-    CThostFtdcInputOrderField input{};
-    if (auto mapped = to_input_order_field(req, build_ctx); mapped.has_value()) {
-        input = *mapped;
-    } else {
-        // 前置校验已挡住不支持的枚举; 走到这里说明映射层与校验集合漂移了 —— 仍然拒单,
-        // 绝不退回「兜底成限价/开仓」把错误指令发给交易所.
-        SPDLOG_ERROR(
-            "td place_order rejected: unmappable order | account={} order_id={} "
-            "price_type={} position_effect={}",
-            account_id_, req.order_id, static_cast<int>(req.price_type),
-            static_cast<int>(req.position_effect));
-        reject_order(req, "无法映射为柜台委托");
+    // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。本票只有「显式开平标志
+    // 直通」一条路径（恒 1 leg），AUTO 解析由 #580/#581 接入。规则表暂为空：AUTO 委托在入口
+    // 已被拒（本票不动那个分支），显式标志不读规则（ADR 0069 决策 12）。
+    const PositionHolding* holding = nullptr;
+    if (auto hit = holdings_.find(req.instrument_id); hit != holdings_.end()) {
+        holding = &hit->second;
+    }
+    const OrderPlan plan = plan_order(req, holding, OrderPlanRules{});
+    if (plan.plan_error != PlanError::None) {
+        SPDLOG_WARN("td place_order rejected: order plan failed | account={} order_id={} reason={}",
+                    account_id_, req.order_id, plan_error_code(plan.plan_error));
+        reject_order(req, std::format("下单规划失败: {}", plan_error_remark(plan.plan_error)));
         return;
     }
-    // BrokerID 单独填 (CTP 要求, to_input_order_field 不填)
-    copy_string(input.BrokerID, broker_id_.c_str(), true);
-
-    // 映射表登记: order_ref -> DzOrderId (发单前登记, 防止 OnRtnOrder 先到)
-    // C1: OrderRefMap 内部归一化为 12 位补零格式, 与 CTP 回传格式一致
-    std::string order_ref_str = std::to_string(order_ref_);
-    order_ref_map_.insert_by_order_ref(order_ref_str, req.order_id);
-    // 回报回填: DzOrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
-    order_ref_map_.insert_strategy(req.order_id, req.strategy_id);
-
-    int ret = api_->ReqOrderInsert(&input, build_ctx.request_id);
-    if (ret != 0) {
-        SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
-                     account_id_, ret, req.order_id, order_ref_);
-        // 失败回滚映射
-        order_ref_map_.erase_by_order_ref(order_ref_str);
-        order_ref_map_.erase_strategy(req.order_id);
-        reject_order(req, std::format("CTP 下单失败: ret={}", ret));
+    if (plan.leg_count == 0) {
+        // 契约违例（plan_error == None 却没有 leg）= 规划层与发单层漂移。拒单而不是静默空转：
+        // 静默空转会让调用方看到「委托被接受」而柜台一笔都没收到。
+        SPDLOG_ERROR("td place_order rejected: empty order plan | account={} order_id={}",
+                     account_id_, req.order_id);
+        reject_order(req, "下单规划为空");
+        return;
+    }
+    // 发单点前判空（与 cancel_order 同形态）：api_ 只能由 open() 创建；缺 api_ 且无测试钩子时
+    // 记 ERROR 并拒单，绝不解引用空指针。生产 Ready 态必有 api_，走到这里是环境异常。
+    if (api_ == nullptr && !order_insert_send_hook_) {
+        SPDLOG_ERROR("td place_order failed: api is null | account={} order_id={}", account_id_,
+                     req.order_id);
+        reject_order(req, "交易接口未初始化");
         return;
     }
 
-    // C4: 登记 DzOrderId -> CancelContext, 供 cancel_order 反向查找.
-    // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
-    // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
-    // （登录响应值 —— 刚提交、回报未到时只能靠它们定位）。回报到达后 on_rtn_order 按回报
-    // 原样覆盖并补上 OrderSysID, 后续撤单改走与会话无关的方式 A。
-    CancelContext cancel_ctx{.order_ref = std::format("{:012}", order_ref_),
-                             .order_sys_id = {},
-                             .exchange_id = it->second.exchange_id,
-                             .instrument_id = req.instrument_id,
-                             .front_id = session_front_id_,
-                             .session_id = session_session_id_};
-    order_ref_map_.insert_cancel_context(req.order_id, cancel_ctx);
+    // 逐 leg 发送 (设计 §9.4)：每个 leg 独立 order_ref / request_id / 撤单定位（ADR 0067
+    // 决策 3）。本票 leg 数恒 1；多 leg 的失败回滚 / 预冻结由 #580/#581/#582 扩展。
+    for (std::size_t i = 0; i < plan.leg_count; ++i) {
+        const PlannedLeg& leg = plan.legs[i];
+        // order_ref 递增 (设计 §9.4)
+        ++order_ref_;
+        OrderBuildContext build_ctx{};
+        build_ctx.account_id = account_id_;  // CTP InvestorID 与 UserID 同值 (ADR 0056)
+        build_ctx.order_ref = order_ref_;
+        build_ctx.request_id = ++request_id_;
+        build_ctx.exchange_id = it->second.exchange_id;
 
-    SPDLOG_INFO("td order submitted | account={} order_id={} order_ref={} instrument={} volume={}",
-                account_id_, req.order_id, order_ref_, req.instrument_id, req.volume);
+        // leg 只承载拆单决策；路由字段仍取原请求，映射层按一笔完整委托构造报文。
+        DzOrderReq leg_req = req;
+        leg_req.direction = leg.direction;
+        leg_req.position_effect = leg.position_effect;
+        leg_req.volume = leg.volume;
+        leg_req.price = leg.price;
+        CThostFtdcInputOrderField input{};
+        if (auto mapped = to_input_order_field(leg_req, build_ctx); mapped.has_value()) {
+            input = *mapped;
+        } else {
+            // 前置校验已挡住不支持的枚举; 走到这里说明映射层与校验集合漂移了 —— 仍然拒单,
+            // 绝不退回「兜底成限价/开仓」把错误指令发给交易所.
+            SPDLOG_ERROR(
+                "td place_order rejected: unmappable order | account={} order_id={} "
+                "price_type={} position_effect={}",
+                account_id_, req.order_id, static_cast<int>(leg_req.price_type),
+                static_cast<int>(leg_req.position_effect));
+            reject_order(req, "无法映射为柜台委托");
+            return;
+        }
+        // BrokerID 单独填 (CTP 要求, to_input_order_field 不填)
+        copy_string(input.BrokerID, broker_id_.c_str(), true);
+
+        // 映射表登记: order_ref -> DzOrderId (发单前登记, 防止 OnRtnOrder 先到)
+        // C1: OrderRefMap 内部归一化为 12 位补零格式, 与 CTP 回传格式一致
+        std::string order_ref_str = std::to_string(order_ref_);
+        order_ref_map_.insert_by_order_ref(order_ref_str, req.order_id);
+        // 回报回填: DzOrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
+        order_ref_map_.insert_strategy(req.order_id, req.strategy_id);
+
+        // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_order_action_send_hook 同形态.
+        int ret = order_insert_send_hook_ ? order_insert_send_hook_(input, build_ctx.request_id)
+                                          : api_->ReqOrderInsert(&input, build_ctx.request_id);
+        if (ret != 0) {
+            SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
+                         account_id_, ret, req.order_id, order_ref_);
+            // 失败回滚映射
+            order_ref_map_.erase_by_order_ref(order_ref_str);
+            order_ref_map_.erase_strategy(req.order_id);
+            reject_order(req, std::format("CTP 下单失败: ret={}", ret));
+            return;
+        }
+
+        // C4: 登记 DzOrderId -> CancelContext, 供 cancel_order 反向查找.
+        // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
+        // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
+        // （登录响应值 —— 刚提交、回报未到时只能靠它们定位）。回报到达后 on_rtn_order 按回报
+        // 原样覆盖并补上 OrderSysID, 后续撤单改走与会话无关的方式 A。
+        // 单 leg 与旧实现等价；多 leg 共用同一 order_id 的定位槽是 #583 的改造点。
+        CancelContext cancel_ctx{.order_ref = std::format("{:012}", order_ref_),
+                                 .order_sys_id = {},
+                                 .exchange_id = it->second.exchange_id,
+                                 .instrument_id = req.instrument_id,
+                                 .front_id = session_front_id_,
+                                 .session_id = session_session_id_};
+        order_ref_map_.insert_cancel_context(req.order_id, cancel_ctx);
+
+        SPDLOG_INFO(
+            "td order submitted | account={} order_id={} order_ref={} instrument={} volume={}",
+            account_id_, req.order_id, order_ref_, req.instrument_id, leg.volume);
+    }
 }
 
 bool AccountSession::cancel_order(DzOrderId order_id) {

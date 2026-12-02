@@ -117,6 +117,7 @@ add_executable(dztd_ctp
     td/td_offset_converter.cpp
     td/td_position.cpp
     td/td_ctp_mapping.cpp
+    td/td_order_plan.cpp
     td/td_risk_gate.cpp
     td/td_account_session_pure.cpp
     td/td_account_session.cpp
@@ -269,6 +270,13 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_ctp_mapping.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
+    # td_order_plan_test 需要 td_order_plan.cpp (拆单规划纯函数, #576) + td_ctp_mapping.cpp
+    # (断言 leg 的开平经映射层产出预期的 CombOffsetFlag)。与 mapping 测试同型: 只用 CTP 头
+    # struct 定义、不调 API; tdstore 记录需链 dztdstore。
+    if(testname STREQUAL "td_order_plan_test")
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_ctp_mapping.cpp)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dztd_ctp_api)
+    endif()
     # td_risk_gate_test 需要 td_risk_gate.cpp (纯逻辑, 不依赖 CTP)
     if(testname STREQUAL "td_risk_gate_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_risk_gate.cpp)
@@ -320,7 +328,8 @@ foreach(testfile ${TD_CTP_TESTS})
        testname STREQUAL "td_cancel_order_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
-            td/td_ctp_mapping.cpp td/td_risk_gate.cpp td/td_offset_converter.cpp
+            td/td_ctp_mapping.cpp td/td_order_plan.cpp td/td_risk_gate.cpp
+            td/td_offset_converter.cpp
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
             td/td_report_filter.cpp td/td_day_load.cpp td/td_login_finalize.cpp
             td/td_query_pacer.cpp td/td_query_lane.cpp)
