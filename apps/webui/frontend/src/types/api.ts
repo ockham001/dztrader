@@ -139,6 +139,42 @@ export interface TdWriteOkResponse {
 }
 
 /**
+ * `POST /api/td/orders` 请求体（契约 rest §2.9.12）：**运维态手工限价单**。
+ *
+ * 端点只发限价单（`price_type` 恒为 `DZ_PRICE_LIMIT`），因此这里没有 `price_type` 字段——
+ * 契约明确它「不接受客户端指定」，市价单不在手工单范围内（ADR 0066）。
+ *
+ * - `direction` 只允许 `Long` / `Short`（`Net` / `Unknown` 不是出账方向）；
+ * - `position_effect` 只允许四个真实开平（`Auto` 被 td 网关硬拒，`Unknown` 非法）；
+ * - 字符串字段超长服务端一律 400（不静默截断），前端提交前按字节校验；
+ * - `strategy_id` 表达**归属**而非来源：缺省/空串由服务端回落保留值 `/manual`，
+ *   任意文本（含不存在的策略名）都合法，副作用见契约 §2.9.12「约束」。
+ */
+export interface TdPlaceOrderBody {
+  account_id: string
+  instrument_id: string
+  direction: 'Long' | 'Short'
+  position_effect: 'Open' | 'Close' | 'CloseToday' | 'CloseYesterday'
+  /** 委托价：有限数字（不做 tick / 涨跌停校验，由柜台裁决） */
+  price: number
+  /** 手数：正整数（≤ `DzVolume` 上限） */
+  volume: number
+  strategy_id?: string
+}
+
+/**
+ * `POST /api/td/orders` 成功响应（契约 rest §2.9.12）：`200 {"ok":true,"order_id":<编号>}`。
+ *
+ * 响应**只表示已写入事件通道**，不代表柜台已接受；接受/拒绝都经 WS `td_order_report`
+ * 异步到达（前端以该 `order_id` 关联 pending，契约 webui-ws §5 第 17 条）。
+ */
+export interface TdPlaceOrderResponse {
+  ok: boolean
+  /** 平台分配的委托编号（全局唯一；前端据此把随后到达的回报与本次提交关联） */
+  order_id: number
+}
+
+/**
  * `POST /api/td/orders/{order_id}/cancel` 请求体（契约 rest §2.9.13）：**只有** `account_id`，
  * 用作帧的路由与归属键。`order_id` 在路径里（既有平台编号，不分配新编号），因此不出现在 body。
  *

@@ -25,6 +25,7 @@ import { computed, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import Icon from '@/components/shared/Icon.vue'
 import { useFieldId } from '@/composables/useFieldId'
+import { ACCOUNT_ID_MAX_BYTES, utf8Bytes } from '@/composables/byteLength'
 import type { TdAccountRow } from '@/stores/tdAccounts'
 
 export interface TdAccountFormValue {
@@ -146,17 +147,11 @@ const isCtp = computed(() => {
   return (underscore < 0 ? tail : tail.slice(0, underscore)) === 'ctp'
 })
 
-/** account_id 长度上限：`DzAccountId` 容量 31 字节（契约 rest §2.9.7 预检 4 / ADR 0056 决策 6） */
-const ACCOUNT_ID_MAX_BYTES = 31
 /** account_name trim 后字节上限（契约 td-config §2.2 / §7） */
 const ACCOUNT_NAME_MAX_BYTES = 64
 /** account_id 字符集：ASCII 可见字符 `0x21`–`0x7E`，不含 `:`、`/`、`\`、`.`（契约 td-config
  *  §2.2 / §7、ADR 0057：后三者会破坏网关按 account_id 构造的 CTP 流文件目录） */
 const ACCOUNT_ID_CHARSET = /^[\x21-\x2D\x30-\x39\x3B-\x5B\x5D-\x7E]*$/
-/** UTF-8 字节数：长度上限是**字节**不是字符（中文名 3 字节/字），必须按字节拦 */
-function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length
-}
 
 /**
  * 是否含控制字符（契约 td-config §2.2）：ASCII < 0x20（含 `\t\r\n`）、DEL 0x7F、

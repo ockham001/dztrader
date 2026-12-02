@@ -77,7 +77,7 @@ _避免_：登录、登出
 _避免_：算法、机器人、bot
 
 **保留策略标识**：
-策略标识中预留的、以 `/` 开头的取值，表示订单**归属**不在任何策略名下：`/external` 外部单、`/manual` 平台手工单、`/sync` 一键同步单（SDK 公开常量 `DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）。`/manual` 自 ADR 0066 起由 WebUI 手工单产生（自 #551 起 dzweb 的 `POST /api/td/orders` 已是真实生产者，此前只有实机验证工具写出；下单板 UI 尚未实现，见 [PRODUCT.md](PRODUCT.md)）。`/` 在所有受支持的文件系统中都不是合法文件名字符，因此与策略可执行文件名天然不冲突。
+策略标识中预留的、以 `/` 开头的取值，表示订单**归属**不在任何策略名下：`/external` 外部单、`/manual` 平台手工单、`/sync` 一键同步单（SDK 公开常量 `DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）。`/manual` 自 ADR 0066 起由 WebUI 手工单产生（自 #551 起 dzweb 的 `POST /api/td/orders` 已是真实生产者，此前只有实机验证工具写出；自 #554 起非模态「下单板」是该端点的用户入口，见 [PRODUCT.md](PRODUCT.md)）。`/` 在所有受支持的文件系统中都不是合法文件名字符，因此与策略可执行文件名天然不冲突。
 _避免_：来源字段、特殊策略
 
 **主进程**：

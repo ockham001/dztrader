@@ -5,6 +5,8 @@ import type {
   TdAddAccountBody,
   TdCancelOrderBody,
   TdOrdersResponse,
+  TdPlaceOrderBody,
+  TdPlaceOrderResponse,
   TdPositionsResponse,
   TdStatsResponse,
   TdTradesResponse,
@@ -107,6 +109,21 @@ export const tdApi = {
     api.post<TdWriteOkResponse>(
       `/api/td/trading_accounts/${encodeURIComponent(accountId)}/refresh`, {}),
   /**
+   * 手工下单（契约 rest §2.9.12，admin）：写端点，fire-and-forget——200 `{ok:true, order_id}`
+   * 只表示 dzweb 已把 `DZ_FRAME_TD_ORDER_REQ` 写入事件通道，**不代表柜台已接受**。
+   * 生效信号 = 同 `order_id` 的 WS `td_order_report`（契约 webui-ws §5 第 17 条：
+   * 前端据此 `order_id` 设 pending，回报到达或超时后退出等待，超时不得判定为失败）。
+   *
+   * 预检失败的错误面（契约 rest §2.9.12 预检 1–6，前端按 `code` / HTTP 状态分支）：
+   * - 403 `admin_required`（只读用户 / 非 admin）；
+   * - 400（请求体字段不合法，**不带** `code`；正常情况下应在表单里被拦住）；
+   * - 503（dzweb 未装配 TD 域 / 账户注册表不可用 / 写通道不可用 / 委托编号计数器不可用，
+   *   均**不带** `code`）；
+   * - 404 `account_not_found`、409 `gateway_not_running` / `account_offline`（带 `code`）。
+   */
+  placeOrder: (body: TdPlaceOrderBody) =>
+    api.post<TdPlaceOrderResponse>('/api/td/orders', body),
+  /**
    * 手工撤单（契约 rest §2.9.13，admin）：写端点，fire-and-forget——200 `{ok:true}` 只表示
    * dzweb 已把 `DZ_FRAME_TD_ORDER_CANCEL_REQ` 写入事件通道，**不代表柜台已接受撤单**。
    *
@@ -115,7 +132,8 @@ export const tdApi = {
    * - 请求体只有路由用的 `account_id`——它**不与委托归属交叉校验**（服务端不查库）；
    * - 响应**不带** `order_id`（没有新编号可返回）。
    *
-   * 生效信号 = 同 `order_id` 的 WS `td_order_report` 状态转 `Cancelled`（契约 webui-ws §5 第 18 条）；
+   * 生效信号 = 同 `order_id` 的 WS `td_order_report` 让它**离开可撤集合**（正常转 `Cancelled`；
+   * 撤单在途被成交吃掉则转 `AllTraded`，两者都表示已无未成交余量，契约 webui-ws §5 第 18 条）；
    * **无独立确认帧**（契约 td-data-sync §7）。柜台拒撤时**不推** `td_order_report`（只进消息中心），
    * 该路径只能由前端等待超时收口。
    *
