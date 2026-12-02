@@ -367,8 +367,13 @@ def main() -> int:
     total = killed + len(survived)
     print()
     if syntax_skipped:
-        print(f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母——那些不是行为变异；"
-              f"语法校验{'已启用' if syntax_checked else '不可用'}）")
+        print(f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母——那些不是行为变异）")
+    if not syntax_checked:
+        # 校验器不可用（无 node / 缺 typescript）时**必须独立告警**：此时"被杀死"里
+        # 混有"编译失败"，读数偏高。不能只在有跳过项时才提——那会让「一个都没跳过」
+        # 与「根本没校验」看起来一样。
+        print("⚠️ 语法校验不可用（无 node 或缺 typescript）：被杀死数可能虚高，"
+              "本次读数不区分「行为错」与「编译失败」。装上前端依赖再跑更可信。")
     print(f"== 结果：{total} 个有效变异，{killed} 被杀死，{len(survived)} 存活 / {total} ==")
     if survived:
         print("\n存活变异（这些改动**没有**任何测试变红 —— 测试对它们没有判别力）：")
