@@ -62,11 +62,11 @@ WebUI 存在的理由**不是**提供交易终端——**不做行情展示、�
 
 ## Capabilities and Constraints
 
-**已实现的关键能力**：多进程架构（一策略 / 一行情源 / 一交易接口各一进程）、共享内存帧通道、CTP 行情与交易接入、C 与 C++ 策略接口、WebUI（Vue 3 + dzweb 托管，REST / WS）、内部资源监控（dzsysmon）、JWT 会话与 admin/user 权限、日志查看与级别控制、交易数据（委托 / 成交 / 持仓 / 资金）直查。**WebUI 的交易面以查询为主**：运维类写操作已实现（账户配置 / 登录登出 / 资金刷新），外加**手工下单与撤单端点**（`POST /api/td/orders` 与 `POST /api/td/orders/{order_id}/cancel`，admin；前端下单板已实现，撤单入口尚未实现，见下条）。
+**已实现的关键能力**：多进程架构（一策略 / 一行情源 / 一交易接口各一进程）、共享内存帧通道、CTP 行情与交易接入、C 与 C++ 策略接口、WebUI（Vue 3 + dzweb 托管，REST / WS）、内部资源监控（dzsysmon）、JWT 会话与 admin/user 权限、日志查看与级别控制、交易数据（委托 / 成交 / 持仓 / 资金）直查。**WebUI 的交易面以查询为主**：运维类写操作已实现（账户配置 / 登录登出 / 资金刷新），外加**运维态手工单**（下单板 + 撤单 / 改价对话框，端点 `POST /api/td/orders` 与 `POST /api/td/orders/{order_id}/cancel`，admin；见下条）。
 
 **规划中或未实现（设计不得假设其存在）**：
 
-- **运维态手工单**：产品边界已由 [ADR 0066](docs/adr/0066-webui-product-boundary-ops-manual-orders.md) 调整为「允许极少数运维态手工单」。**后端报单与撤单链路已实现**（`POST /api/td/orders` 写 `TD_ORDER_REQ` 帧、`POST /api/td/orders/{order_id}/cancel` 写 `TD_ORDER_CANCEL_REQ` 帧，均经 td 网关发往柜台；委托回报进委托列表，`/manual` 落库；撤单结果由委托回报状态转已撤体现）。**前端下单板已实现**（跨页面常驻的非模态浮窗：完整表单、双击持仓行只预填平仓单不自动提交、委托回报进委托列表），但**前端撤单入口尚未实现**——操作者今天能在本系统内下单、不能在界面里撤单；在别的终端下的单仍落为外部单（`/external`，本系统不能撤）
+- **运维态手工单**：产品边界已由 [ADR 0066](docs/adr/0066-webui-product-boundary-ops-manual-orders.md) 调整为「允许极少数运维态手工单」。**后端报单与撤单链路已实现**（`POST /api/td/orders` 写 `TD_ORDER_REQ` 帧、`POST /api/td/orders/{order_id}/cancel` 写 `TD_ORDER_CANCEL_REQ` 帧，均经 td 网关发往柜台；委托回报进委托列表，`/manual` 落库；撤单结果由委托回报状态转已撤体现）。**前端已实现**下单板（跨页面常驻的非模态浮窗：完整表单、双击持仓行只预填平仓单不自动提交、委托回报进委托列表）与撤单 / 改价对话框（双击委托行：可撤状态撤单；未成交或部分成交可按新价「撤单并重报」——柜台不支持改价，因此是串行编排，超时绝不自动重报）。**在别的终端下的单仍落为外部单**（`/external`），本系统不提供撤单 / 改价入口
 - Python 策略绑定（pybind11）
 - Qt 前端（WebUI 是当前唯一前端实现）
 - XTP 等 20+ 券商 API
