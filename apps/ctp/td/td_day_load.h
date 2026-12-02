@@ -48,8 +48,7 @@ OrderRecord order_record_with_avg(const OrderRecord& base, double avg_price);
 
 /// 均价是否可视为未变化（浮点容差）：累计值每次全量重算，同价多笔会有 1 ULP 级漂移，
 /// 裸相等会把「未变化」误判成变化并多推一条 ORDER_REPORT（契约 td-data-sync §3）。
-/// 容差口径与最小变动价位判定共用 `td_price_tolerance.h` 的 `prices_within_tolerance`
-/// （价格空间相对容差 `max(|lhs|, |rhs|, 1.0) × 1e-12`；实现与失效边界只在该头文件维护，#577）。
+/// 容差语义、公式与失效边界见 `td_price_tolerance.h`（唯一实现，#577，与最小变动价位判定共用）。
 /// 只用于「要不要刷新」的判定，不得用于舍入或落库值。
 [[nodiscard]] bool avg_price_unchanged(double lhs, double rhs);
 

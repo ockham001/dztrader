@@ -1,6 +1,7 @@
 #include "td/td_day_load.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <format>
 #include <optional>

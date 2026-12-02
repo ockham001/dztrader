@@ -52,9 +52,8 @@ std::optional<RiskReject> RiskGate::check_order(const DzOrderReq& req,
     // 规则 2: 价格必须是 price_tick 整数倍
     if (config_.check_price_tick && ctx.price_tick > 0.0) {
         // 容差判在价格空间（#577）：旧实现把 1e-9 绝对容差施加在 price/tick 的比率空间，
-        // 等效价格空间容差只有 1e-9×tick 且随 ratio 增大而相对收紧（ratio≈1e4 时约 450 ULP，
-        // ratio>4.5e6 时不足 1 ULP），合法价被误拒。口径与均价未变判定共用
-        // prices_within_tolerance（td_price_tolerance.h，含适用域与失效边界）。
+        // 等效价格空间容差随 ratio 增大而收紧，合法价被误拒。口径与均价未变判定共用
+        // prices_within_tolerance（机制、公式与失效边界见 td_price_tolerance.h）。
         const double units = req.price / ctx.price_tick;
         // llround 的定义域是 [LLONG_MIN, LLONG_MAX]；NaN/±inf 与越界比率不可能落在网格上，
         // 显式判非法（实盘 price/tick <= ~1e8，走不到这个分支）。

@@ -142,13 +142,14 @@ TEST(RiskGateTest, PriceTickCheckDisabled) {
 // ============================================================================
 // price_tick 浮点容差 (#577)
 //
-// 旧判据把 1e-9 绝对容差施加在 price/tick 的比率空间: tick=0.01 时 ratio≈10000,
-// 该容差小于比率空间的 1 ULP, 合法价被误拒。容差改到价格空间后 (与均价未变判定共用
-// prices_within_tolerance), 下列用例同时锁定「合法价不误拒」与「真非法价仍拒」。
+// 旧判据把 1e-9 绝对容差施加在 price/tick 的比率空间, 换算回价格空间后等效容差
+// 随 ratio 增大而收紧, 合法价被误拒 (机制与失效边界见 td_price_tolerance.h)。
+// 容差改到价格空间后 (与均价未变判定共用 prices_within_tolerance), 下列用例同时
+// 锁定「合法价不误拒」与「真非法价仍拒」。
 // ============================================================================
 
 TEST(RiskGatePriceTickTest, KnownFalseRejectsAreAccepted) {
-    // #574 spec 审计复现的两组误拒样本 (旧判据 ratio≈10000 时 |ratio-round|≈1.4e-9 > 1e-9)
+    // #577 正文的两个已知误拒样本 (旧判据 ratio≈10000 时 |ratio-round|≈1.4e-9 > 1e-9)
     EXPECT_TRUE(tick_check_passes(100.00000000001425, 0.01));
     EXPECT_TRUE(tick_check_passes(2000.0000000003176, 0.20));
 }
@@ -158,13 +159,14 @@ TEST(RiskGatePriceTickTest, NonMultiplesAreRejected) {
         double price;
         double tick;
     };
-    // 明显不在网格上 (含半个 tick、1 个 tick 的偏差与负价)
+    // 不在网格上的价格 (含半个 tick、1 个 tick 的偏差、负价, 以及只差 1e-9 的紧邻偏差)
     const Case cases[] = {
-        {100.01, 0.02},   // ratio 5000.5
-        {3501.23, 0.2},   // ratio 17506.15
-        {0.005, 0.01},    // 半个 tick
-        {3900.3, 0.5},    // 0.3 不是 0.5 的整数倍
-        {-100.01, 0.02},  // 负价同样要落在网格上 (WTI 2020 出现过负价)
+        {100.01, 0.02},         // ratio 5000.5
+        {3501.23, 0.2},         // ratio 17506.15
+        {0.005, 0.01},          // 半个 tick
+        {3900.3, 0.5},          // 0.3 不是 0.5 的整数倍
+        {-100.01, 0.02},        // 负价同样要落在网格上 (WTI 2020 出现过负价)
+        {100.000000001, 0.01},  // 偏离 1e-9, 是容差 1e-10 的 10 倍: 容差不得放宽到吞掉真实偏差
     };
     for (const auto& c : cases) {
         RiskConfig cfg;
