@@ -467,10 +467,69 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
     await nextTick()
 
-    // 收口到失败（不是永久「正在重报」），且给出可读原因
+    // 收口（不是永久「正在重报」），且**不得**说成重报失败：请求可能已写入事件通道，
+    // 柜台可能真有一笔新单挂着（契约 webui-ws §5 第 17/19 条）
     const stage = wrapper.find('[data-test="reprice-stage"]')
     expect(stage.text()).not.toContain('正在按余量重报')
-    expect(stage.text()).toContain('超时')
+    expect(stage.text()).toContain('账上状态不确定')
+    expect(stage.text()).not.toContain('余量 0 手')
+    expect(stage.text()).not.toContain('重报失败')
+    wrapper.unmount()
+  })
+
+  it('撤单响应在已转已撤之后才失败：不得清掉重报守卫（否则永久卡在「正在重报」）', async () => {
+    vi.useFakeTimers()
+    let rejectCancel: (e: unknown) => void = () => {}
+    vi.mocked(tdApi.cancelOrder).mockImplementation(() => new Promise((_resolve, reject) => {
+      rejectCancel = reject
+    }))
+    // 下单请求悬着，靠超时收口
+    vi.mocked(tdApi.placeOrder).mockImplementation(() => new Promise<never>(() => {}))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42, volume: 5, volume_traded: 2 }))
+
+    await wrapper.find('[data-test="reprice-price"]').setValue('3600.5')
+    await wrapper.find('[data-test="reprice-submit"]').trigger('click')
+    await nextTick()
+
+    // 撤单推送先到：阶段推进到重报，重报守卫此时武装
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('重报')
+
+    // 撤单的 HTTP 这时才失败返回——它只对撤单阶段有意义，不能动重报的守卫
+    rejectCancel({ status: 503, body: { error: 'shm write failed' } })
+    await flushPromises()
+
+    // 守卫仍在：超时照样收口，按钮不会永久禁用
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+    const stage = wrapper.find('[data-test="reprice-stage"]')
+    expect(stage.text()).not.toContain('正在按余量重报')
+    wrapper.unmount()
+  })
+
+  it('下单请求超时之后才成功返回：新委托编号仍要补上（新单确实存在）', async () => {
+    vi.useFakeTimers()
+    let resolvePlace: (v: { ok: boolean; order_id: number }) => void = () => {}
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.placeOrder).mockImplementation(() => new Promise((resolve) => {
+      resolvePlace = resolve
+    }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('不确定')
+
+    // 请求其实被受理了
+    resolvePlace({ ok: true, order_id: 88 })
+    await flushPromises()
+
+    const stage = wrapper.find('[data-test="reprice-stage"]')
+    expect(stage.text()).toContain('88')
     wrapper.unmount()
   })
 

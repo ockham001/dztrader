@@ -420,6 +420,35 @@ describe('新单被拒（撤单成功、新单废单：两条不同的失败轴�
   })
 })
 
+describe('重报阶段没等到结果（不得说成重报失败）', () => {
+  it('report_timeout → failed(report_unconfirmed)，带真实余量，文案不说失败', () => {
+    let state = repriceReduce(repriceInitialState(), { type: 'start' })
+    state = repriceReduce(state, { type: 'cancel_confirmed' })
+    state = repriceReduce(state, { type: 'begin_report' })
+    state = repriceReduce(state, { type: 'report_timeout', remaining_volume: 3 })
+
+    const failed = failedOf(state)
+    expect(failed.fail_stage).toBe('report_unconfirmed')
+    // 余量必须说真话：硬编码 0 会让操作者以为什么都不在账上
+    expect(failed.remaining_volume).toBe(3)
+    const text = repriceStageText(state)
+    expect(text).toContain('不确定')
+    expect(text).not.toContain('重报失败')
+    expect(text).not.toContain('余量 0 手')
+  })
+
+  it('超时之后迟到的成功响应：补上编号并回到「回报未到」', () => {
+    let state = repriceReduce(repriceInitialState(), { type: 'start' })
+    state = repriceReduce(state, { type: 'cancel_confirmed' })
+    state = repriceReduce(state, { type: 'begin_report' })
+    state = repriceReduce(state, { type: 'report_timeout', remaining_volume: 3 })
+    state = repriceReduce(state, { type: 'report_accepted_late', new_order_id: 88 })
+
+    expect(state).toEqual({ stage: 'reported_unconfirmed', new_order_id: 88 })
+    expect(repriceStageText(state)).toContain('88')
+  })
+})
+
 describe('超时之后迟到的已撤回报（唯一允许离开 failed 的转移）', () => {
   it('超时 → 迟到的 Cancelled：升级为「已确认、已错过自动重报」，并带上余量', () => {
     const timedOut = repriceReduce(repriceReduce(repriceInitialState(), { type: 'start' }), {

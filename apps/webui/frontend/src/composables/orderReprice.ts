@@ -197,6 +197,14 @@ export type RepriceFailStage =
   | 'cancel_unconfirmed'
   | 'cancel_filled'
   | 'cancel_lapsed'
+  /**
+   * 下单请求**没有返回结果**（HTTP 超时 / 网络中断）。
+   *
+   * 不是「重报失败」：请求可能已经写入事件通道，柜台可能真有一笔新单在挂着。说成失败并
+   * 附上「余量没有挂出」会让操作者再下一笔——那才是双敞口。按契约 webui-ws §5 第 17/19 条，
+   * 这种情况只能说「未确认」。
+   */
+  | 'report_unconfirmed'
   | 'report_failed'
 
 /**
@@ -261,6 +269,8 @@ export type RepriceEvent =
   | { type: 'report_accepted'; new_order_id: number }
   | { type: 'report_rejected'; detail: string }
   | { type: 'report_unconfirmed' }
+  | { type: 'report_timeout'; remaining_volume: number }
+  | { type: 'report_accepted_late'; new_order_id: number }
   | { type: 'report_failed'; detail: string; remaining_volume: number }
 
 function failedState(
@@ -316,6 +326,8 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
           return { stage: 'reported', new_order_id: event.new_order_id }
         case 'report_failed':
           return failedState('report_failed', event.detail, event.remaining_volume)
+        case 'report_timeout':
+          return failedState('report_unconfirmed', '下单请求未返回结果', event.remaining_volume)
         default:
           return state
       }
@@ -328,16 +340,13 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
         default:
           return state
       }
-    case 'reported_unconfirmed':
-      // 超时之后迟到的回报仍能改判：被拒就该如实说被拒，其余（接受/成交）维持未确认即可。
-      return event.type === 'report_rejected'
-        ? { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
-        : state
-    case 'reported_rejected':
-      return state
     case 'failed':
-      // 超时之后回报才到：它能把「状态不确定」升级成确定的事实——这是唯一允许离开 failed
-      // 的转移。其余迟到事件一律 no-op，避免一个已收口的失败被后来的噪音改写。
+      // 超时之后迟到的下单成功响应：请求其实被受理了，新单**真的存在**。把编号补上并回到
+      // `reported_unconfirmed`（回执已知、回报仍未到），比让操作者以为「没有新单」安全得多——
+      // 后者会让他再下一笔，变成两笔新单。
+      if (event.type === 'report_accepted_late') {
+        return { stage: 'reported_unconfirmed', new_order_id: event.new_order_id }
+      }
       if (state.fail_stage === 'cancel_timeout' && event.type === 'cancel_confirmed_late') {
         return failedState(
           'cancel_timeout_confirmed',
@@ -345,6 +354,13 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
           event.remaining_volume,
         )
       }
+      return state
+    case 'reported_unconfirmed':
+      // 超时之后迟到的回报仍能改判：被拒就该如实说被拒，其余（接受/成交）维持未确认即可。
+      return event.type === 'report_rejected'
+        ? { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
+        : state
+    case 'reported_rejected':
       return state
     default:
       return state
@@ -441,6 +457,10 @@ export function repriceStageText(state: RepriceState): string {
           return `未报新单：${state.fail_detail}`
         case 'cancel_lapsed':
           return `未重报：${state.fail_detail}，请到委托列表确认这一笔的最终状态`
+        case 'report_unconfirmed':
+          return '下单请求未返回结果，已停止：新单可能已写入事件通道（也可能没有），'
+            + '账上状态不确定，请到委托列表确认后再决定——不要直接重下，'
+            + '否则可能同时存在两笔新单'
         case 'report_failed':
           return `已撤销、重报失败：${state.fail_detail}。原委托已不在账上，`
             + `余量 ${state.remaining_volume} 手没有挂出，需要时请重下一笔`

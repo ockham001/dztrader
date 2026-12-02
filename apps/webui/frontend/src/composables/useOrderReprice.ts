@@ -97,6 +97,14 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    */
   let attemptToken = 0
 
+  /**
+   * 最近一次重报时算出的余量（「余量有没有挂出去」要说实话，不能硬编码 0）。
+   *
+   * `runReport` 在发单前记下它，超时/失败的文案据此说明还剩多少——说成 0 手会让操作者以为
+   * 什么都不在账上，而实际可能有一笔按余量报出的新单。
+   */
+  const lastRemainingVolume = ref(0)
+
   const inProgress = computed<boolean>(() => repriceInProgressOf(state.value))
   const stageText = computed<string>(() => repriceStageText(state.value))
 
@@ -143,6 +151,7 @@ export function useOrderReprice(): UseOrderRepriceReturn {
     // 反过来说，若在 `cancelled` 阶段就 dispatch `report_failed`，状态机的 `cancelled` 分支
     // 只认 `begin_report`（其余一律 no-op），编排会永久停在「进行中」而两个按钮都被禁用。
     dispatch({ type: 'begin_report' })
+    lastRemainingVolume.value = orderRepriceRemainingVolume(order)
     const reportPrice = parseTicketPrice(price.value)
     if (reportPrice === null) {
       // 走不到：价格在 `submit` 里已校验，且编排期间输入框禁用
@@ -156,6 +165,12 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       armReportTimeout(token)
       const response = await tdApi.placeOrder(toRepriceOrderBody(order, reportPrice))
       if (!stillTargets(targetId, token)) return
+      // 超时已经裁定过（阶段落到 failed）时，这个迟到的成功响应仍然有价值：新单确实存在，
+      // 编号必须补上，否则操作者以为没有新单。其余情况按正常路径推进。
+      if (state.value.stage === 'failed') {
+        dispatch({ type: 'report_accepted_late', new_order_id: response.order_id })
+        return
+      }
       dispatch({ type: 'report_accepted', new_order_id: response.order_id })
     } catch (error) {
       if (!stillTargets(targetId, token)) return
@@ -209,6 +224,10 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       // 此时不做任何事——尤其不要重新武装定时器。
     } catch (error) {
       if (!stillTargets(order.order_id, token)) return
+      // **必须**同时检查阶段：该行可能已经由 `Cancelled` 推送推进到 `reporting`，此时
+      // `runReport` 的重报守卫已经武装——这里无条件 `clearTimer()` 会把它清掉，阶段永远停在
+      // `reporting`、两个按钮永久禁用（而新单可能已经在路上）。撤单的响应只对撤单阶段有意义。
+      if (currentStage() !== 'cancelling') return
       clearTimer()
       // 撤单请求失败：**只有预检拒绝**才能说成「确定未撤」。
       // 契约 rest §2.9.13 预检 1–5 明确「失败时不写帧」，因此 400/401/403/404/409/503 这组
@@ -283,8 +302,9 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       const stage = state.value.stage
       // 挂在 `reporting`：下单请求一直不返回（上面的 `await` 永不 resolve），这也是
       // 「没等到结果」，必须同样由超时收口，否则按钮永久禁用。
+      // 但**不得**说成「重报失败」：请求可能已经写入事件通道，柜台可能真有一笔新单挂着。
       if (stage === 'reporting') {
-        dispatch({ type: 'report_failed', detail: '下单请求超时未返回', remaining_volume: 0 })
+        dispatch({ type: 'report_timeout', remaining_volume: lastRemainingVolume.value })
         return
       }
       if (stage !== 'reported') return
