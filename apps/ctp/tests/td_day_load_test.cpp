@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -832,6 +833,22 @@ TEST(TdDayLoadAvgPriceUnchangedTest, ZeroAndNegativeValues) {
     // 近零但真实变化: 容差下界 1.0 保证不会因相对误差塌成 0
     EXPECT_FALSE(avg_price_unchanged(0.0, 1e-6));
     EXPECT_TRUE(avg_price_unchanged(-3512.3, -3512.3000000000006));  // 负价对称
+}
+
+TEST(TdDayLoadAvgPriceUnchangedTest, ToleranceScalesWithPriceMagnitude) {
+    // 共享容差 (td_price_tolerance.h) 是相对量级: 大价格处仍能吸收 1 ULP 漂移 (#577)
+    EXPECT_TRUE(avg_price_unchanged(1e6, std::nextafter(1e6, 1e7)));
+    // 失效边界也随量级放大: P=1e6 时容差约 1e-6, 超过它仍是真实变化
+    EXPECT_FALSE(avg_price_unchanged(1e6, 1e6 + 2e-6));
+}
+
+TEST(TdDayLoadAvgPriceUnchangedTest, NonFiniteValues) {
+    // 非有限值只认同号无限的精确相等; NaN 与任何值都判不同. add_trade 已过滤非有限价,
+    // 这里锁定共享实现的语义, 避免 inf vs 有限值因 scale=inf 被误判成「未变化」
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    EXPECT_TRUE(avg_price_unchanged(kInf, kInf));
+    EXPECT_FALSE(avg_price_unchanged(kInf, 1e308));
+    EXPECT_FALSE(avg_price_unchanged(std::numeric_limits<double>::quiet_NaN(), 0.0));
 }
 
 }  // namespace
