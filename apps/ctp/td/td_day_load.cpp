@@ -1,7 +1,6 @@
 #include "td/td_day_load.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <format>
 #include <optional>
@@ -16,6 +15,8 @@
 
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
+
+#include "td/td_price_tolerance.h"
 
 namespace dztrader::ctp {
 
@@ -201,12 +202,9 @@ OrderRecord order_record_with_avg(const OrderRecord& base, double avg_price) {
 bool avg_price_unchanged(double lhs, double rhs) {
     // 同价多笔的 Σ(p×v)/Σv 全量重算有 1 ULP 级漂移 (如 3512.3×3 → 3512.3000000000006),
     // 裸相等会把它误判成「均价变化」→ 新 seq + 多推一条 ORDER_REPORT (契约 §3 违约)。
-    // 容差取绝对量级下界 1.0, 使 0 vs 0 与近零价也不因相对误差塌成 0.
-    if (lhs == rhs) {
-        return true;  // 精确相等 (含同号零) 直接判未变化, 免去容差计算
-    }
-    const double scale = std::max({std::abs(lhs), std::abs(rhs), 1.0});
-    return std::abs(lhs - rhs) <= scale * 1e-12;
+    // 容差口径与最小变动价位判定共用同一实现 (#577): 两处都是「价格空间相对容差」,
+    // 公式、下界与失效边界见 td_price_tolerance.h, 改一处即两条路径同时生效.
+    return prices_within_tolerance(lhs, rhs);
 }
 
 std::string format_day_text(int32_t day) {
