@@ -435,6 +435,16 @@ Order rows open the cancel dialog (#556). Four rules, and the third is what keep
 - **The row is clickable even when the action is not available.** Rows that cannot be cancelled still open the dialog, which explains *why* — settled, cancelled, rejected, unknown status, or an order this platform never placed. A disabled button explains nothing; a row that silently does nothing is worse.
 - **Focus ring on rows is inset** (`outline-offset: -2px`), not the global outer ring: rows sit inside `overflow: hidden` scroll containers, so an outer ring is clipped into an open bracket. The ring's colour and width still come from the single global `:focus-visible` rule — only the offset is redeclared. Both rows are pinned in the inset-exception registry in `assets/css/__tests__/focusRing.spec.ts`.
 
+#### Multi-step destructive action: reprice (#557)
+
+The dialog's second action — "cancel and re-report at a new price" — is the one place in the product where a single click starts a sequence of two separate writes to the ledger. The design rules that follow from that:
+
+- **Stage, don't spin.** The sequence has named stages ("正在撤单" → "已撤销，正在按余量重报" → "新单已提交，委托编号 N") rendered as one status line that is replaced in place. A perpetual spinner would hide the fact that there are two distinct steps, each of which can fail on its own.
+- **Never say "failed" when the truth is "unknown".** A cancel that times out is a *warning*-coloured line reading 撤单未确认 and nothing else — the platform genuinely does not know whether the order is gone. The same discipline applies to a request that failed *ambiguously* (network drop, 5xx): the frame may already be written, so that line says 账上状态不确定 rather than claiming the old order is still hanging. Only a pre-flight rejection — where the server guarantees nothing was written — earns the definite 撤单未成功，未重报 (the original order is still there at the old price).
+- **Each remaining outcome gets its own sentence,** because the book consequence differs each time: 已无未成交余量 (nothing left to re-report), 未重报 with the actual terminal status (the order became a rejection or an unknown status — never call that "filled"), 已撤销、重报失败 (the quantity is on no order at all), 撤单已确认但已错过自动重报 (the cancel did succeed, late — the remainder still needs a manual order), and a rejected *new* order shown with its own order id instead of leaving the panel claiming 新单已提交 forever.
+- **The blocking reason is only repeated where it adds something.** Terminal states (settled / cancelled / rejected / unknown / external) already explain themselves in the cancel block, so the reprice block does not restate them — the first step of a reprice *is* a cancel. The one state worth its own sentence is `Submitting`: cancellable, but not yet repricable, because computing a re-report quantity from unreported fills is a guess.
+- **The quantity is shown, not inferred.** The input carries a line stating the exact volume to be re-reported (the unfilled remainder, not the original volume). It is the one number a user cannot verify by eye, and getting it wrong is the difference between repricing and doubling a position.
+
 ## Do's and Don'ts
 
 ### Do:

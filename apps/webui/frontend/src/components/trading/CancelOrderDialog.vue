@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /**
- * 撤单对话框（#556；契约 rest §2.9.13、契约 webui-ws §5 第 18 条、契约 td-order，ADR 0066）。
+ * 撤单对话框（#556 / 改价 #557；契约 rest §2.9.13、契约 webui-ws §5 第 18 条撤单与第 19 条改价、
+ * 契约 td-order，ADR 0066）。
  *
  * 操作者排查挂单时的**主入口**：在仪表盘的委托面板或「交易数据」页的委托表上双击一行（或选中
  * 后按 Enter），弹出这一单的完整信息；可撤的单给出撤单按钮，不可撤的单说明原因。
@@ -22,6 +23,15 @@
  * td-data-sync §7），那条路径也只能由超时收口（契约 webui-ws §5 第 18 条）。说成「撤单失败」
  * 会让操作者以为单还在挂着然后去下第二笔。
  *
+ * ## 改价 = 串行编排（#557）
+ *
+ * CTP 不支持改价，所以「撤单并重报」是两步改变账目的动作，**没有事务**。编排本身是纯函数状态机
+ * （`composables/orderReprice`）加一个运行器（`composables/useOrderReprice`）；本组件只渲染阶段
+ * 文案、把点击转给 `submit`、把委托行推送转给 `applyReport`。
+ *
+ * 关键约束都在状态机里，组件这边不重写一份：**超时绝不自动重报**、**只有 `Cancelled` 才继续
+ * 报新单**（`AllTraded` 等表示余量已归零，此时报新单就是凭空造敞口）。
+ *
  * ## 本组件不持有委托数据
  *
  * `order` 是 prop 而不是组件内部快照：WS 增量由页面级 store 合并，对话框跟着 prop 重渲染，
@@ -39,6 +49,10 @@ import {
   orderCancelFilledText,
 } from '@/composables/orderCancel'
 import type { OrderCancelAvailability } from '@/composables/orderCancel'
+import { orderRepriceAvailability } from '@/composables/orderReprice'
+import { useOrderReprice } from '@/composables/useOrderReprice'
+import { subscribeOrderTicketReport } from '@/composables/useOrderTicket'
+import { useFieldId } from '@/composables/useFieldId'
 import {
   formatTdPrice,
   formatTdTime,
@@ -82,6 +96,65 @@ const title = computed<string>(() => (
   props.order === null ? '撤单' : `撤单：${props.order.instrument_id || '未知合约'}`
 ))
 
+/**
+ * 改价可用性（#557 票面 AC）：判定在纯函数 `orderRepriceAvailability` 里。
+ *
+ * 与 `availability` 一样，关闭态的占位不可达（模板两处都在 `v-if="order"` 之内）。
+ */
+const repriceAvailability = computed(() => (
+  props.order === null
+    ? { repriceable: false as const, reason: '' }
+    : orderRepriceAvailability(props.order)
+))
+
+// ===== 改价串行编排（#557）=====
+
+/**
+ * 编排状态与副作用全在 `useOrderReprice`：状态转移由纯函数 reducer 决定（`orderReprice`），
+ * 定时器清理与迟到响应的归属判定收在那一个模块里。本组件只做三件薄事——
+ * 渲染阶段文案、把点击转给 `submit`、把委托行的推送转给 `applyReport`。
+ */
+const reprice = useOrderReprice()
+
+/**
+ * 新单自己的回报订阅。
+ *
+ * 必须走 `td_order_report` 的分发而不是 `props.order`：对话框的 `order` 指向**原委托**，
+ * 新单的行不会从那里到达。订阅只在挂载期间有效（面板关闭即摘除），与下单板同一手法。
+ */
+const unsubscribeRepriceReport = subscribeOrderTicketReport(row => reprice.applyNewOrderReport(row))
+
+/**
+ * 字段 id 生成器（#233 约定）：「新价格」是本组件唯一的表单字段，`label for` ↔ `input id`
+ * 走统一生成器而不是手写静态 id——同一页面若同时挂载多个对话框实例（两个页面各一个），
+ * 静态 id 会撞，`<label for>` 只关联文档里第一个匹配项。
+ */
+const fieldId = useFieldId()
+
+/** 新价格输入（绑定到 composable 的 ref） */
+const repricePrice = reprice.price
+
+/** 新价格校验原因 */
+const repriceValidation = reprice.validationError
+
+/** 编排进行中：两个动作按钮都禁用（票面 AC） */
+const repriceInProgress = reprice.inProgress
+
+/** 阶段文案（`draft` 为空串：未开始时不该有常驻版面） */
+const repriceStageMsg = reprice.stageText
+
+/**
+ * 点「撤单并重报」：本组件只做「拦截明显不该发的情形」，编排全交给 `useOrderReprice`。
+ *
+ * `pending` 也算进来：普通撤单在途时，同一笔单不该再走改价路径（两条路径各自等各自的回报，
+ * 后到的那个必然拿到与假设不符的状态）。
+ */
+async function submitReprice(): Promise<void> {
+  const order = props.order
+  if (order === null || pending.value || repriceInProgress.value) return
+  await reprice.submit(order)
+}
+
 // ===== 提交与等待态 =====
 
 /** HTTP 在途（很短）与「等回报」是两个阶段，但对用户都是「这一笔撤单还没完」 */
@@ -121,7 +194,11 @@ function resetTransientState(): void {
 
 /** 换单 / 关闭 → 清掉上一笔的瞬时状态（等待态只属于它自己那一笔） */
 watch(() => props.order?.order_id ?? null, (next, prev) => {
-  if (next !== prev) resetTransientState()
+  if (next === prev) return
+  resetTransientState()
+  // 改价的编排同样只属于它自己那一笔：否则上一笔的「撤单中」会挂在新单上，新单随后转
+  // `Cancelled` 时会被当成「撤单已确认」去报一笔没经过用户确认的新单。
+  reprice.reset()
 })
 
 /**
@@ -138,9 +215,16 @@ watch(() => props.order?.order_id ?? null, (next, prev) => {
  * 走出可撤集合，因此这个判据与「不存在可撤集合」等价。
  */
 watch(() => props.order?.status ?? null, () => {
+  const order = props.order
+  if (order === null) return
+
+  // 改价编排：把这一行的现状交给运行器（仍是同一份推送，不轮询）。
+  // 转 `Cancelled` 后按余量重报也发生在它内部——组件不判断「哪一步可以继续」。
+  reprice.applyReport(order)
+
   if (waitingOrderId.value === null) return
-  if (props.order === null || props.order.order_id !== waitingOrderId.value) return
-  if (orderCancelAvailability(props.order).cancellable) return
+  if (order.order_id !== waitingOrderId.value) return
+  if (orderCancelAvailability(order).cancellable) return
   clearReportTimer()
   waitingOrderId.value = null
 })
@@ -175,11 +259,13 @@ async function submit(): Promise<void> {
 /** 关闭：清掉瞬时状态，避免下次打开同一笔时看到上一次的超时提示 */
 function close(): void {
   resetTransientState()
+  reprice.reset()
   emit('close')
 }
 
 onBeforeUnmount(() => {
   clearReportTimer()
+  unsubscribeRepriceReport()
 })
 </script>
 
@@ -244,6 +330,57 @@ onBeforeUnmount(() => {
         {{ availability.reason }}
       </p>
 
+      <!-- 改价（#557）：撤单 + 按余量重报。只在未成交/部分成交时出现；
+           不出现时说明原因，同样不给灰按钮。
+
+           只在**这条委托本来可撤**时才渲染「不可改价」说明：对已撤/全成交/废单/未知/外部单，
+           上面那条 `cancel-order-blocked` 已经给出了根本原因（改价的第一步就是撤单，撤不了则
+           这一步也谈不上），再摆一条近乎同义的说明只是重复。真正需要单独解释的是 `Submitting`
+           这类「能撤、但还不能改」的中间态。 -->
+      <div v-if="repriceAvailability.repriceable" class="cancel-order__reprice" data-test="reprice">
+        <div class="cancel-order__reprice-head">
+          <label class="cancel-order__key" :for="fieldId('reprice-price')">新价格</label>
+          <span class="cancel-order__remaining" data-test="reprice-remaining">
+            按未成交余量 {{ repriceAvailability.remaining_volume }} 手重报
+          </span>
+        </div>
+        <div class="ds-input">
+          <input
+            :id="fieldId('reprice-price')"
+            v-model="repricePrice"
+            type="text"
+            inputmode="decimal"
+            data-test="reprice-price"
+            placeholder="手输新限价"
+            autocomplete="off"
+            :disabled="repriceInProgress"
+          >
+        </div>
+        <p
+          v-if="repriceValidation"
+          class="cancel-order__error"
+          role="alert"
+          data-test="reprice-validation"
+        >{{ repriceValidation }}</p>
+        <p class="cancel-order__hint" data-test="reprice-hint">
+          柜台不支持改价：先撤掉原委托，确认已撤后再按余量报新单。两步之间可能又有成交，因此不保证改价原子。
+        </p>
+      </div>
+      <p
+        v-else-if="availability.cancellable"
+        class="cancel-order__blocked"
+        data-test="reprice-blocked"
+      >不可改价：{{ repriceAvailability.reason }}</p>
+
+      <!-- 编排阶段进度（票面：分阶段可读反馈；失败要说清是哪一步） -->
+      <p
+        v-if="repriceStageMsg"
+        class="cancel-order__stage"
+        :class="{ 'cancel-order__stage--failed': reprice.state.value.stage === 'failed' }"
+        role="status"
+        data-test="reprice-stage"
+      >{{ repriceStageMsg }}</p>
+
       <!-- 等待态：撤单已发出，等该 order_id 的回报 -->
       <p v-if="pending" class="cancel-order__waiting" role="status" data-test="cancel-order-waiting">
         撤单请求已发出，等待柜台回报…
@@ -267,13 +404,23 @@ onBeforeUnmount(() => {
         data-test="cancel-order-close"
         @click="close"
       >关闭</button>
+      <!-- 改价：编排进行中禁用（票面 AC：按钮在编排进行中禁止再次触发）。
+           `pending` 也要算进来——普通撤单在途时同一笔单不该再走改价路径。 -->
+      <button
+        v-if="repriceAvailability.repriceable"
+        type="button"
+        class="ds-btn ds-btn--danger"
+        data-test="reprice-submit"
+        :disabled="repriceInProgress || pending"
+        @click="submitReprice"
+      >{{ repriceInProgress ? '改价中…' : '撤单并重报' }}</button>
       <!-- 只有可撤时才出现这个按钮；等待态禁用，防止同一笔单被撤两次 -->
       <button
         v-if="availability.cancellable"
         type="button"
         class="ds-btn ds-btn--danger"
         data-test="cancel-order-submit"
-        :disabled="pending"
+        :disabled="pending || repriceInProgress"
         @click="submit"
       >{{ pending ? '撤单中…' : '撤单' }}</button>
     </template>
@@ -360,5 +507,50 @@ onBeforeUnmount(() => {
   color: var(--status-error-default);
   font-size: var(--body-sm-font-size);
   line-height: var(--body-sm-line-height);
+}
+
+/* 改价区块：与信息区同宽的一列（输入框占满，余量说明在标题行右端） */
+.cancel-order__reprice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-6);
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+}
+
+.cancel-order__reprice-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacer-8);
+}
+
+/* 余量说明用次级色：它是这一单的事实，不是操作提示 */
+.cancel-order__remaining {
+  color: var(--text-secondary);
+  font-family: var(--font-family-metric);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  font-variant-numeric: tabular-nums;
+}
+
+.cancel-order__hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+/* 阶段进度：进行中用次级色（等待不是问题），失败态才转告警色 */
+.cancel-order__stage {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+.cancel-order__stage--failed {
+  color: var(--status-warning-default);
 }
 </style>
