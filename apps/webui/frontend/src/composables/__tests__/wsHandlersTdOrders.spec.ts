@@ -22,6 +22,7 @@ vi.mock('@/api/td', () => ({
 await import('@/composables/wsHandlers')
 import { useTdOrdersStore, TD_BATCH_INTERVAL_MS, __resetTdBatchSchedulerForTests } from '@/stores/tdOrders'
 import { tdApi } from '@/api/td'
+import { resetOrderTicketForTest, subscribeOrderTicketReport } from '@/composables/useOrderTicket'
 
 function dispatch<T extends WsServerMessageType>(type: T, payload: WsDataByType[T]): void {
   const handler = registered.get(type)
@@ -89,6 +90,22 @@ describe('wsHandlers · 交易数据（#246 契约 webui-ws §2.5/§5）', () =>
 
     await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
     expect(store.rows.map(r => r.order_id)).toEqual([5])
+  })
+
+  it('td_order_report 同时分发给下单板（等待态清除信号，webui-ws §5 第 17 条）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([]))
+    await useTdOrdersStore().init()
+
+    const listener = vi.fn()
+    const unsubscribe = subscribeOrderTicketReport(listener)
+    try {
+      dispatch('td_order_report', row({ order_id: 42 }))
+      expect(listener).toHaveBeenCalledTimes(1)
+      expect((listener.mock.calls[0][0] as TdOrderRow).order_id).toBe(42)
+    } finally {
+      unsubscribe()
+      resetOrderTicketForTest()
+    }
   })
 
   it('td_order_report 乱序/重复无害：同键 seq 大者胜', async () => {

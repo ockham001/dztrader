@@ -45,6 +45,7 @@ import {
   snapToEdges,
   type Point,
   type Rect,
+  type Size,
 } from '@/composables/floatingWindow'
 
 const props = withDefaults(defineProps<{
@@ -55,6 +56,11 @@ const props = withDefaults(defineProps<{
   title: string
   /** 是否打开（v-model 由父组件持有，便于将来多个入口共用） */
   open: boolean
+  /**
+   * 浮窗尺寸（桌面/平板形态；手机是底部面板，尺寸由停靠态驱动）。
+   * 不传 = 通用默认尺寸（#552）；下单板这类内容密度高的调用方可以传更紧凑的尺寸。
+   */
+  size?: Size // eslint-disable-line vue/require-default-prop -- 可选：不传即通用默认尺寸
 }>(), {})
 
 const emit = defineEmits<{
@@ -71,8 +77,8 @@ const form = computed(() => formForTier(tier.value))
 /** 手机形态禁止自由拖动（票面：底部面板不可自由拖动） */
 const draggable = computed(() => form.value !== 'bottom-sheet')
 
-/** 浮窗自身尺寸：桌面/平板取默认；手机由面板高度驱动 */
-const selfSize = FLOATING_WINDOW_DEFAULT_SIZE
+/** 浮窗自身尺寸：调用方可覆盖（#554 下单板用紧凑尺寸）；手机由面板高度驱动 */
+const selfSize = computed<Size>(() => props.size ?? FLOATING_WINDOW_DEFAULT_SIZE)
 
 /** 当前左上角（视口坐标）。null = 还没定位（首帧），由 `ensurePosition` 补上 */
 const pos = ref<Point | null>(null)
@@ -84,7 +90,7 @@ const sheetProgress = ref<number | null>(null)
 
 /** 把当前位置按形态规则收敛到合法范围 */
 function normalize(point: Point): Point {
-  const rect: Rect = { ...point, ...selfSize }
+  const rect: Rect = { ...point, ...selfSize.value }
   const clamped = clampToViewport(rect, viewport.value)
   if (form.value === 'edge-snapped') {
     const snapped = snapToEdges(rect, viewport.value)
@@ -96,7 +102,7 @@ function normalize(point: Point): Point {
 /** 首次定位：记忆位置优先，否则默认位置；再按当前形态收敛一次 */
 function ensurePosition(): void {
   if (pos.value === null) {
-    pos.value = normalize(initialPosition(tier.value, selfSize, viewport.value))
+    pos.value = normalize(initialPosition(tier.value, selfSize.value, viewport.value))
     return
   }
   pos.value = normalize(pos.value)
@@ -225,7 +231,7 @@ const drag = useDrag({
       y: dragStart.value.y + offset.y,
     }
     // 拖动中实时夹紧：不允许把标题栏拖出视口（否则松手后用户找不到把手）
-    const rect: Rect = { ...next, ...selfSize }
+    const rect: Rect = { ...next, ...selfSize.value }
     const clamped = clampToViewport(rect, viewport.value)
     pos.value = { x: clamped.x, y: clamped.y }
   },
@@ -307,7 +313,7 @@ function onHandleKeydown(event: KeyboardEvent): void {
   if (!next) return
   // 阻止方向键滚动背后的页面——焦点在把手上时方向键属于浮窗
   event.preventDefault()
-  const rect: Rect = { ...next, ...selfSize }
+  const rect: Rect = { ...next, ...selfSize.value }
   const clamped = clampToViewport(rect, viewport.value)
   pos.value = { x: clamped.x, y: clamped.y }
   rememberPosition(tier.value, pos.value)
@@ -317,7 +323,7 @@ function onHandleKeydown(event: KeyboardEvent): void {
 function resetPosition(): void {
   // 重置必须回到**默认位置**，不能走 initialPosition()——它优先读记忆位置，
   // 于是「重置」会还原到最后一次拖到的位置，等于什么都没做（审查实测）。
-  const fallback = defaultPosition(selfSize, viewport.value)
+  const fallback = defaultPosition(selfSize.value, viewport.value)
   pos.value = normalize(fallback)
   if (draggable.value && pos.value) {
     // 把默认位置也写回记忆：用户显式重置过，下次打开就该在这里
@@ -331,7 +337,7 @@ const paneStyle = computed(() => {
     return { height: `${sheetHeight.value}px` }
   }
   if (!pos.value) return {}
-  return { left: `${pos.value.x}px`, top: `${pos.value.y}px`, width: `${selfSize.width}px` }
+  return { left: `${pos.value.x}px`, top: `${pos.value.y}px`, width: `${selfSize.value.width}px` }
 })
 
 const rootClass = computed(() => [

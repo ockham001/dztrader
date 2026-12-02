@@ -496,6 +496,9 @@ pre {
       transition: background .12s ease;
     }
     .ds-dropdown__item:hover { background: var(--bg-overlay-l2); }
+    /* 不可选条目（仍有展示价值，如「为什么这个账户不可用」）：保留可读性、禁止交互 */
+    .ds-dropdown__item[disabled] { opacity: .55; cursor: not-allowed; }
+    .ds-dropdown__item[disabled]:hover { background: transparent; }
     .ds-dropdown__item-dot {
       width: 8px; height: 8px; border-radius: var(--radius-full);
       flex-shrink: 0; display: inline-block;

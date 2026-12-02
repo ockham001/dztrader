@@ -5,12 +5,12 @@ import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useSystemStore } from '@/stores/system'
-import { useFloatingWindow } from '@/composables/useFloatingWindow'
+import { useOrderTicket } from '@/composables/useOrderTicket'
 import ChangePasswordModal from '@/components/shared/ChangePasswordModal.vue'
 import { navItems } from '@/router/routes'
 
 const visibleNavItems = computed(() => {
-  if (auth.user?.role === 'admin') return navItems
+  if (auth.isAdmin) return navItems
   return navItems.filter(item => !item.adminOnly)
 })
 
@@ -37,10 +37,14 @@ const changePwdOpen = ref(false)
 // About modal state
 const aboutOpen = ref(false)
 
-// 浮窗入口（#552）：状态在 composable 单例里，侧栏只是开关；浮窗本体挂在 App.vue 顶层
-// （壳层之外），因此这里点开之后路由切换不会销毁它。
-const floating = useFloatingWindow()
-const floatingOpen = computed(() => floating.isOpen.value)
+// 下单板入口（#554，浮窗 #552）：状态在 composable 单例里，侧栏只是开关；浮窗本体挂在
+// App.vue 顶层（壳层之外），因此这里点开之后路由切换不会销毁它。
+// 仅 admin 可见（#549 user story 40/41：普通用户能看交易数据但看不到下单入口）——这是
+// 界面层的边界，真正的权限边界在服务端（契约 rest §2.9.12 预检 1 回 403 admin_required）。
+const ticket = useOrderTicket()
+const ticketOpen = computed(() => ticket.isOpen.value)
+/** 复用 store 的 `isAdmin`（唯一判定源），不在这里重写 `role === 'admin'` */
+const isAdmin = computed(() => auth.isAdmin)
 
 const displayName = computed(() => auth.user?.display_name || auth.user?.username || 'Admin')
 const avatarLetter = computed(() => displayName.value.charAt(0).toUpperCase())
@@ -251,27 +255,28 @@ function openAbout(): void {
         </div>
       </div>
 
-      <!-- 浮窗常驻入口（#552）：侧栏底部常驻，折叠成图标栏时由 layout.css 的
-           .sidebar-collapsed 规则隐藏文字、只剩图标——`aria-label` 保证此时仍有可访问名
-           （折叠态下可见文字被 display:none 摘出无障碍树，没有它读屏只会念「按钮」）。
+      <!-- 下单板常驻入口（#552 的浮窗基础设施 + #554 的下单板）：侧栏底部常驻，折叠成图标栏时
+           由 layout.css 的 .sidebar-collapsed 规则隐藏文字、只剩图标——`aria-label` 保证此时
+           仍有可访问名（折叠态下可见文字被 display:none 摘出无障碍树，没有它读屏只会念「按钮」）。
            不加 aria-expanded：它需要 aria-controls 指向受控元素才有意义，而浮窗 Teleport
            到 body 且只在一处挂载、并无稳定 id 可指向；开关状态已由 label 在
-           「打开浮窗 / 关闭浮窗」之间翻转表达，再加一个悬空的 expanded 只是冗余状态。 -->
-      <button type="button"
+           「打开下单板 / 关闭下单板」之间翻转表达，再加一个悬空的 expanded 只是冗余状态。
+           仅 admin 渲染（普通用户看不到下单入口，#549 user story 41）。 -->
+      <button v-if="isAdmin" type="button"
         class="floating-entry-btn"
-        :aria-label="floatingOpen ? '关闭浮窗' : '打开浮窗'"
-        data-test="sidebar-floating-entry"
-        @click="floating.toggle()"
+        :aria-label="ticketOpen ? '关闭下单板' : '打开下单板'"
+        data-test="sidebar-order-ticket-entry"
+        @click="ticket.toggle()"
       >
         <span
           class="icon"
           aria-hidden="true"
         >
-          <Icon name="Dock" :size="20" />
+          <Icon name="Send" :size="20" />
         </span>
         <span
           class="sidebar-brand-text sidebar-floating-label"
-        >浮窗</span>
+        >下单</span>
       </button>
 
       <!-- About button -->
