@@ -154,6 +154,27 @@ describe('wsHandlers · 交易数据（#246 契约 webui-ws §2.5/§5）', () =>
     expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
   })
 
+  it('外部单的 td_order_report（strategy_id 空串）不洗掉基线的 /external（§5 第 18 条）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 9, strategy_id: '/external', seq: 5, sort_key: 'k-000009' }),
+    ]))
+    const store = useTdOrdersStore()
+    await store.init()
+    expect(store.rows[0].strategy_id).toBe('/external')
+
+    // WS 回报对外部单不回填该保留值（空串），且 seq 更大 → 会触发覆盖
+    dispatch('td_order_report', row({
+      order_id: 9, strategy_id: '', seq: 6, sort_key: 'k-000009', status: 'PartTraded',
+    }))
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+
+    // 归属仍在：策略列不会变成空白（撤单入口判据与展示都依赖它）
+    expect(store.rows[0].strategy_id).toBe('/external')
+    // 其余字段照常更新（不是整行拒收）
+    expect(store.rows[0].seq).toBe(6)
+    expect(store.rows[0].status).toBe('PartTraded')
+  })
+
   it('data_changed{scope:"td"} 触发清空 + 重拉基线（契约 webui-ws §2.3/§5 第 10 条）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 1, seq: 10 })]))
     const store = useTdOrdersStore()

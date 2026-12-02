@@ -417,6 +417,30 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
     wrapper.unmount()
   })
 
+  it('普通用户（非 admin）：无行内入口、行不可聚焦、双击不打开对话框', async () => {
+    // 与仪表盘委托面板同一判定（composable 提供 canCancel），两页行为必须一致
+    localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
+    useAuthStore().restoreUser()
+    try {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
+      const wrapper = mount(OrdersTab)
+      await flushPromises()
+
+      const rowEl = wrapper.find('.td-order')
+      expect(rowEl.attributes('tabindex')).toBeUndefined()
+      expect(wrapper.find('[data-test="order-cancel-entry"]').exists()).toBe(false)
+      // 表头也不该有「操作」列
+      expect(wrapper.text()).not.toContain('操作')
+
+      await rowEl.trigger('dblclick')
+      await nextTick()
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      seedAdmin()
+    }
+  })
+
   it('不可撤的单也能打开对话框（原因只能在框里说，点了不能没反应）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
       row({ order_id: 42, status: 'AllTraded', volume_traded: 2 }),

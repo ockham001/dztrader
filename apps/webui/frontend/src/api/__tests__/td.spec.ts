@@ -125,11 +125,20 @@ describe('tdApi 手工撤单端点（契约 rest §2.9.13）', () => {
     expect((fetchMock.mock.calls[0][1] as RequestInit).body).toBe('{"account_id":"acc_a"}')
   })
 
-  it('order_id 走路径而非 query，且不做数值格式化（契约：逐字节的平台编号）', async () => {
+  it('order_id 走路径而非 query，且原样拼接（大编号不被截断/格式化）', async () => {
     const fetchMock = stubFetch()
 
     await tdApi.cancelOrder(9007199254, { account_id: 'acc_a' })
 
     expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/9007199254/cancel')
+  })
+
+  it('非法 order_id 原样发出，交服务端 400 裁决——前端不静默规制（否则可能撤错单）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.cancelOrder(42.7, { account_id: 'acc_a' })
+
+    // 不 trunc 成 42：撤回一笔别的单比让请求失败危险得多
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/42.7/cancel')
   })
 })

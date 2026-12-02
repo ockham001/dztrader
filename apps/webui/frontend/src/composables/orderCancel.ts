@@ -65,11 +65,18 @@ export function isExternalOrderRow(row: Pick<TdOrderRow, 'strategy_id'>): boolea
   return strategy === '' || strategy === EXTERNAL_STRATEGY_ID
 }
 
-/** 可撤判定结果：`cancellable = false` 时 `reason` 是一句可直接展示的原因 */
-export interface OrderCancelAvailability {
-  cancellable: boolean
-  reason: string
-}
+/**
+ * 可撤判定结果。
+ *
+ * **可判别联合而不是 `{ cancellable: boolean; reason: string }`**：后者的「可撤但 reason 非空」
+ * 和「不可撤但 reason 为空」都是可表示的非法态，只能靠约定 + 测试去守（用空串当「无原因」
+ * 的哨兵值）。改成联合之后这两种态在类型层面就不存在：可撤的分支**没有** `reason` 字段，
+ * 不可撤的分支**必有** `reason`，组件里的 `v-if="!availability.cancellable"` 一旦成立，
+ * TypeScript 就能保证 `reason` 可读。
+ */
+export type OrderCancelAvailability =
+  | { cancellable: true }
+  | { cancellable: false; reason: string }
 
 /**
  * 一笔委托能否撤单 + 不能撤的原因（契约 webui-ws §5 第 18 条）。
@@ -106,7 +113,7 @@ export function orderCancelAvailability(
       reason: '外部委托（其他交易终端下的单）不可撤单：平台没有这笔委托的撤单定位信息',
     }
   }
-  return { cancellable: true, reason: '' }
+  return { cancellable: true }
 }
 
 /** 「已成交/总量」显示：`已成交 / 总量`（票面要求对话框显示这两个数） */

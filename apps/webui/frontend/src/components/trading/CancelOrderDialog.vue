@@ -38,6 +38,7 @@ import {
   orderCancelErrorText,
   orderCancelFilledText,
 } from '@/composables/orderCancel'
+import type { OrderCancelAvailability } from '@/composables/orderCancel'
 import {
   formatTdPrice,
   formatTdTime,
@@ -62,7 +63,11 @@ const emit = defineEmits<{
  */
 const tdAccounts = useTdAccountsStore()
 
-const availability = computed(() => (
+/**
+ * 可撤判定（契约 webui-ws §5 第 18 条）：判定本身在纯函数 `orderCancelAvailability` 里，
+ * 这里只在 `order === null`（关闭态）时给一个占位——关闭时对话框整块不渲染，该占位不可达。
+ */
+const availability = computed<OrderCancelAvailability>(() => (
   props.order === null
     ? { cancellable: false, reason: '' }
     : orderCancelAvailability(props.order)

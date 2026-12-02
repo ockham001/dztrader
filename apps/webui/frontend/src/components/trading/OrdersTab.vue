@@ -23,7 +23,6 @@ import Icon from '@/components/shared/Icon.vue'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
-import { useAuthStore } from '@/stores/auth'
 import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import {
   formatTdAvgPrice,
@@ -54,9 +53,9 @@ const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
  * 权威边界，服务端 403）；这里只是界面层收敛——普通用户连对话框都不该打开，因为没有他
  * 能执行的动作，而「不可撤原因」讲的是权限之外的事实。
  */
+/** 撤单入口的 admin 条件也由 composable 提供（同一份判定，两页共用；见其文件头） */
 const cancelDialog = useOrderCancelDialog()
-const authStore = useAuthStore()
-const canCancel = computed<boolean>(() => authStore.isAdmin)
+const canCancel = cancelDialog.canCancel
 
 /**
  * 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：模板里按 `account_id` 现查
@@ -582,17 +581,16 @@ watch(accountOptions, options => {
 /* 「操作」列：#556 的行内撤单入口。与其它列一样参与 flex 定宽（表头与行共用同一类），
    宽度够放下 ds-btn--sm 的「撤单」两个字。 */
 .td-order__col--action {
-  flex: 0 0 56px;
+  flex: 0 0 64px;
   display: flex;
   justify-content: flex-end;
 }
 
-/* 行内小按钮不撑高整行（行高由 RecycleScroller 的固定 item-size 决定） */
+/* 行内小按钮不撑高整行（行高由 RecycleScroller 的固定 item-size 决定）。
+   只压高度：字号沿用 `.ds-btn--sm` 的 `--body-sm`，不在这里另设一档。 */
 .td-order__cancel {
   height: 24px;
   padding: 0 var(--spacer-8);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
 }
 
 /* 行可聚焦（键盘 Enter 撤单）：聚焦环的**颜色与宽度**不在这里重复声明——全站

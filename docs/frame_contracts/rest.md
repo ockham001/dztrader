@@ -132,7 +132,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/td/trading_accounts` | 资金列表（全部已登记账户，各账户锚点日，不分页） | 直查交易库 |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态转 `Cancelled`，契约 webui-ws §2.5），见 §2.9.13 |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
 | POST `/api/td/accounts` | 添加交易账户配置（admin） | → `TD_REQ_MODIFY_CONFIG{AddAccount}`（契约 td-config §2.1/§3）；生效信号 = `RTN_TD_CONFIG` |
@@ -621,7 +621,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态转 `Cancelled`，契约 webui-ws §2.5），见契约 td-data-sync §7「撤单」 |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态**离开可撤集合**——正常是转 `Cancelled`，在途成交则转 `AllTraded`；契约 webui-ws §5 第 18 条），见契约 td-data-sync §7「撤单」 |
 
 **路径参数**：`order_id` = 平台委托编号，正整数（值域 `DzOrderId` = int64）；非整数 / 非正 / 超值域 → 400 `{"error":"bad request"}`（不带 `code`）。
 
@@ -645,7 +645,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
    - 写通道不可用：503 `{"error":"shm writer not available"}`（不带 `code`）。
 5. 写帧失败：503 `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态转 `Cancelled`**（异步，无独立确认帧；契约 td-data-sync §7）。
+**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态离开可撤集合**（正常结局是转 `Cancelled`；若撤单在途时该单被成交吃掉则转 `AllTraded`，两者都表示已无未成交余量，前端均据此收口等待态。异步，无独立确认帧；契约 td-data-sync §7、webui-ws §5 第 18 条）。
 
 **不可撤 / 未知委托编号**（`order_id` 不存在 / 不属于该账户 / 不是当日委托 / **外部单**）：
 

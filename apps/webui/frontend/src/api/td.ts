@@ -124,8 +124,12 @@ export const tdApi = {
    * 404 `account_not_found`、409 `gateway_not_running` / `account_offline`（带 `code`）。
    */
   cancelOrder: (orderId: number, body: TdCancelOrderBody) =>
+    // order_id 原样拼进路径，**不做任何数值规整**（不 trunc / 不 toFixed / 不补零）：
+    // 它是平台委托编号，改一位就是另一笔单。非法值（非整数 / 非正 / 超 int64）交给服务端
+    // 回 400 —— 契约 rest §2.9.13 明文规定这条路径校验，前端静默纠正反而会把「撤 A」变成
+    // 「撤 B」。
     api.post<TdWriteOkResponse>(
-      `/api/td/orders/${Math.trunc(orderId)}/cancel`, body),
+      `/api/td/orders/${orderId}/cancel`, body),
   /**
    * 统计计数器（契约 rest §2.9.5）：**无参数**——stats 是全局口径（全部在线账户 + 当前交易日），
    * 不接受 accounts 过滤，也不是列表（无 limit/cursor）。降级同样是 200 + available:false

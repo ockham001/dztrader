@@ -31,7 +31,6 @@ import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useNotifyStore } from '@/stores/notify'
-import { useAuthStore } from '@/stores/auth'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import type { TdOrderRow } from '@/types/generated'
 
@@ -319,7 +318,8 @@ async function onRefreshFunds(accountId: string): Promise<void> {
 // === 委托面板：真实数据（#523；契约 rest §2.9.3 / webui-ws §2.5）===
 // 数据源 = `stores/tdOrders`（REST 基线 + WS `td_order_report` 增量 + 约 10Hz 批量合并），
 // 与「交易数据」页的委托列表是**同一个 store**，不另建链路。
-// 仍是只读展示：不含下单/撤单/改价（那些还缺后端链路，见 #523「明确不做」）。
+// 展示仍是只读；唯一的写动作是**撤单**（#556：双击/Enter/行内按钮 → 撤单对话框）。
+// 下单与改价不在这里：下单是独立的非模态浮窗（#554），改价是撤单对话框上的后续增强（#557）。
 // 报表字段按契约 §2.9.3：价格用行内 `price_decimals`、时间用距午夜秒数（不做时区转换）。
 const ordersStore = useTdOrdersStore()
 
@@ -384,9 +384,9 @@ const PLACEHOLDER = '—'
  * （普通用户没有可执行的动作，「不可撤原因」讲的是权限之外的事实）。
  * 复用 store 的 `isAdmin`（唯一判定源），不在这里重写 `role === 'admin'`。
  */
+/** 撤单入口的 admin 条件也由 composable 提供（同一份判定，两页共用；见其文件头） */
 const cancelDialog = useOrderCancelDialog()
-const authStore = useAuthStore()
-const canCancel = computed<boolean>(() => authStore.isAdmin)
+const canCancel = cancelDialog.canCancel
 
 /**
  * 双击 / Enter / 行内按钮的**唯一入口**。

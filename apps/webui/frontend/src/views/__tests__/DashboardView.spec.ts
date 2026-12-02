@@ -777,19 +777,25 @@ describe('DashboardView', () => {
   })
 
   it('普通用户（非 admin）双击委托行不打开撤单对话框', async () => {
+    // 本用例临时降级角色：结束后立即复原，避免后续用例依赖用例顺序
     localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
     useAuthStore().restoreUser()
-    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
-    const w = await mountDashboard()
+    try {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      const w = await mountDashboard()
 
-    const rowEl = w.get('.dashboard-panel--orders tbody tr')
-    expect(rowEl.attributes('tabindex')).toBeUndefined()
-    expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+      const rowEl = w.get('.dashboard-panel--orders tbody tr')
+      expect(rowEl.attributes('tabindex')).toBeUndefined()
+      expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
 
-    await rowEl.trigger('dblclick')
-    await flushPromises()
-    expect(w.find('[role="dialog"]').exists()).toBe(false)
-    w.unmount()
+      await rowEl.trigger('dblclick')
+      await flushPromises()
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      w.unmount()
+    } finally {
+      localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
+      useAuthStore().restoreUser()
+    }
   })
 
   it('「仅挂单」复选框过滤到未成交/部分成交', async () => {

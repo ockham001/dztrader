@@ -26,10 +26,23 @@
  */
 import { computed, ref } from 'vue'
 import { useTdOrdersStore } from '@/stores/tdOrders'
+import { useAuthStore } from '@/stores/auth'
 import type { TdOrderRow } from '@/types/api'
 
 export function useOrderCancelDialog() {
   const store = useTdOrdersStore()
+  const authStore = useAuthStore()
+
+  /**
+   * 是否提供撤单入口（**仅 admin**）：契约 rest §2.9.13 预检 1 回 403 `admin_required` 是权威
+   * 边界，这里只是界面层收敛——普通用户没有可执行的动作，而「不可撤原因」讲的是权限之外的
+   * 事实。判定复用 store 的 `isAdmin`（唯一判定源），不重写 `role === 'admin'`。
+   *
+   * **放在本 composable 而不是两个页面各写一份**：票面要求「两个页面的委托行行为必须一致」，
+   * 条件本身也是行为的一部分；两份 `computed(() => authStore.isAdmin)` 各写一遍，某天只改
+   * 一处就出现「仪表盘能撤、交易数据页不能」的错位。
+   */
+  const canCancel = computed<boolean>(() => authStore.isAdmin)
 
   /** 当前对话框指向的委托编号；null = 关闭 */
   const selectedOrderId = ref<number | null>(null)
@@ -51,6 +64,7 @@ export function useOrderCancelDialog() {
    * （票面：不给灰按钮让人猜）。过滤掉不可撤行等于让用户点了没反应。
    */
   function open(row: TdOrderRow): void {
+    if (!canCancel.value) return
     selectedOrderId.value = row.order_id
     snapshot.value = { ...row }
   }
@@ -62,7 +76,7 @@ export function useOrderCancelDialog() {
 
   return {
     selectedOrder,
-    isOpen: computed(() => selectedOrderId.value !== null),
+    canCancel,
     open,
     close,
   }

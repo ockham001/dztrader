@@ -318,12 +318,11 @@
 
 /* ===== 委托行内「撤单」入口（#556）=====
    面板行高由 dense table 决定，行内小按钮不得撑高整行（会把面板撑出滚动条）。
-   只压高度与字号；配色沿用 `.ds-btn--ghost`，不在面板里重新定义按钮颜色。 */
+   只压**高度**：字号沿用 `.ds-btn--sm` 的 `--body-sm`（13px）——降到 10px 会越过设计系统的
+   正文档下限（Micro 档只给顶栏 chrome / 时间戳 / 状态徽章，见 DESIGN.md「Typography」）。 */
 .dashboard-panel .ds-table .dashboard-order-cancel {
   height: 20px;
   padding: 0 var(--spacer-6);
-  font-size: var(--font-size-10);
-  line-height: 1;
 }
 
 /* 委托行可聚焦（键盘 Enter 撤单，与「交易数据」页委托 tab 同一语义）：

@@ -6,6 +6,7 @@ import {
   orderCancelAvailability,
   orderCancelErrorText,
   orderCancelFilledText,
+  type OrderCancelAvailability,
 } from '../orderCancel'
 import type { TdOrderRow } from '@/types/api'
 
@@ -37,6 +38,15 @@ function row(overrides: Partial<TdOrderRow> = {}): TdOrderRow {
   }
 }
 
+/**
+ * 取出不可撤原因。类型上是可判别联合，因此断言前必须先收窄——这也让「可撤却说有原因」
+ * 这类非法态不可能写成一条通过的测试。
+ */
+function blockedReason(availability: OrderCancelAvailability): string {
+  if (availability.cancellable) throw new Error('expected non-cancellable, got cancellable')
+  return availability.reason
+}
+
 describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.9.13）', () => {
   it('可撤状态只有三种：Submitting / NotTraded / PartTraded', () => {
     expect([...CANCELLABLE_ORDER_STATUSES])
@@ -48,34 +58,34 @@ describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.
     (status) => {
       const availability = orderCancelAvailability(row({ status }))
       expect(availability.cancellable).toBe(true)
-      // 可撤时不给原因：有动作就不要顺带解释，否则「原因」变成噪音
-      expect(availability.reason).toBe('')
+      // 可撤的分支**没有** reason 字段（联合类型保证）——不存在「可撤却解释了原因」的态
+      expect('reason' in availability).toBe(false)
     },
   )
 
   it('AllTraded 不提供撤单动作，原因说明已全部成交', () => {
     const availability = orderCancelAvailability(row({ status: 'AllTraded', volume_traded: 2 }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toBe('该委托已全部成交，无可撤数量')
+    expect(blockedReason(availability)).toBe('该委托已全部成交，无可撤数量')
   })
 
   it('Cancelled 不提供撤单动作，原因说明已撤', () => {
     const availability = orderCancelAvailability(row({ status: 'Cancelled' }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toBe('该委托已撤单')
+    expect(blockedReason(availability)).toBe('该委托已撤单')
   })
 
   it('Rejected（废单）不提供撤单动作，原因说明已被拒绝', () => {
     const availability = orderCancelAvailability(row({ status: 'Rejected' }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toBe('该委托已被柜台拒绝（废单），不可撤单')
+    expect(blockedReason(availability)).toBe('该委托已被柜台拒绝（废单），不可撤单')
   })
 
   it('Unknown 不提供撤单动作，且原因指出状态无法识别（不能撤一个读不懂状态的单）', () => {
     const availability = orderCancelAvailability(row({ status: 'Unknown' }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toContain('未知')
-    expect(availability.reason).toContain('不可撤单')
+    expect(blockedReason(availability)).toContain('未知')
+    expect(blockedReason(availability)).toContain('不可撤单')
   })
 
   it('七个状态全部有明确判定，不存在「无原因的不可撤」', () => {
@@ -85,9 +95,9 @@ describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.
     for (const status of statuses) {
       const availability = orderCancelAvailability(row({ status }))
       expect(typeof availability.cancellable).toBe('boolean')
-      // 可撤 → 无原因；不可撤 → 必须有一句可展示的原因（票面：不给灰按钮让人猜）
-      if (availability.cancellable) expect(availability.reason).toBe('')
-      else expect(availability.reason.length).toBeGreaterThan(0)
+      // 可撤 → 没有 reason 字段；不可撤 → 必有一句可展示的原因（票面：不给灰按钮让人猜）
+      if (availability.cancellable) expect('reason' in availability).toBe(false)
+      else expect(blockedReason(availability).length).toBeGreaterThan(0)
     }
   })
 })
@@ -106,14 +116,14 @@ describe('外部单不可撤（契约 webui-ws §5 第 18 条 / 契约 td-order�
       strategy_id: '/external',
     }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toContain('外部委托')
-    expect(availability.reason).toContain('不可撤单')
+    expect(blockedReason(availability)).toContain('外部委托')
+    expect(blockedReason(availability)).toContain('不可撤单')
   })
 
   it('空串 strategy_id（外部单回报字段缺失）同样不可撤', () => {
     const availability = orderCancelAvailability(row({ status: 'PartTraded', strategy_id: '' }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toContain('外部委托')
+    expect(blockedReason(availability)).toContain('外部委托')
   })
 
   it('状态本身已终结时给出状态原因（更精确），外部单判定不覆盖它', () => {
@@ -123,7 +133,7 @@ describe('外部单不可撤（契约 webui-ws §5 第 18 条 / 契约 td-order�
       volume_traded: 2,
     }))
     expect(availability.cancellable).toBe(false)
-    expect(availability.reason).toBe('该委托已全部成交，无可撤数量')
+    expect(blockedReason(availability)).toBe('该委托已全部成交，无可撤数量')
   })
 })
 
@@ -156,6 +166,25 @@ describe('撤单失败的可读原因（契约 rest §2.9.13 预检 / §1 code �
   it('account_offline（409）说明账户未就绪', () => {
     expect(orderCancelErrorText({ status: 409, body: { code: 'account_offline' } }))
       .toBe('交易账户未就绪（未登录或离线）')
+  })
+
+  it('password_change_required（403）说明先完成强制改密，不误报成权限问题', () => {
+    // 强制改密门禁（契约 rest §1）：被重置口令的账户在改密前所有接口 403，
+    // 与 admin 角色无关——不单列就会落进「需要管理员权限」这条错误结论。
+    expect(orderCancelErrorText({ status: 403, body: { code: 'password_change_required' } }))
+      .toBe('需要先完成强制修改密码')
+  })
+
+  it('纯 403/401（不带 code）分别给出权限与登录失效原因', () => {
+    expect(orderCancelErrorText({ status: 403, body: { error: 'forbidden' } }))
+      .toBe('需要管理员权限才能撤单')
+    expect(orderCancelErrorText({ status: 401, body: { error: 'unauthorized' } }))
+      .toBe('登录状态已失效，请重新登录')
+  })
+
+  it('409 无 code 时给出通用「当前不可撤单」，不猜测具体原因', () => {
+    expect(orderCancelErrorText({ status: 409, body: { error: 'conflict' } }))
+      .toBe('交易账户当前不可撤单')
   })
 
   it('无状态码（没连上服务）给出网络类原因', () => {

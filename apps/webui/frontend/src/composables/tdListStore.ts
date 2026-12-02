@@ -240,11 +240,41 @@ export function tdDegradedText(reason: TdDegradedReason | null): string {
 }
 
 /**
+ * 覆盖时守住非空 `strategy_id`（契约 webui-ws §5 第 18 条）。
+ *
+ * **为什么要这条**：外部单（其他交易终端下的单）在 REST 基线行里 `strategy_id` 被归一为保留值
+ * `/external`，但 WS `td_order_report` 对外部单**不回填该保留值**（空串）。按第 8 条「同键
+ * `seq` 大者胜」机械覆盖，一条空串增量就会把 `/external` 洗成空串——`策略`列于是显示空白，
+ * 操作者再也看不出这笔单是别的终端下的。
+ *
+ * **为什么不是「空串永远不覆盖」**：只有**新行为空、旧行非空**这一个方向需要拦。反方向必须放行：
+ * 旧行为空而新行有值（首次从回报拿到归属）、以及两边都有值（策略名改写）都要正常覆盖，否则
+ * 归属就永远补不上、也改不掉。
+ *
+ * **为什么改的是合并而不是上报层**：契约把这条义务明确放在前端第 8 条的合并步骤上
+ *（「按第 8 条"同键覆盖"合并时不得用空串覆盖基线已有的非空 `strategy_id`」）——td 侧的回报
+ * 就该是它看到的样子，不替消费端编造值。
+ *
+ * 只在行上真有 `strategy_id` 字段时生效：成交行等没有该字段的形态原样返回（不引入跨域假设）。
+ */
+function keepNonEmptyStrategyId<Row extends TdListRow>(current: Row | undefined, incoming: Row): Row {
+  if (!current) return incoming
+  const previous = (current as { strategy_id?: unknown }).strategy_id
+  const next = (incoming as { strategy_id?: unknown }).strategy_id
+  if (typeof previous !== 'string' || previous === '') return incoming
+  if (typeof next !== 'string' || next !== '') return incoming
+  // 新行空串、旧行非空：保留旧值，其余字段仍取新行
+  return { ...incoming, strategy_id: previous }
+}
+
+/**
  * 有界列表合并（委托与成交的**唯一实现**，契约 webui-ws §5 第 8/9 条 + ADR 0043 决策 7）。
  *
  * 1. 业务键（`keyOf`）去重：同键只在 `seq` **更大**时覆盖（重复/乱序无害）；
- * 2. 新行按 `sort_key` 字符串降序插入——一次排序而非逐行 splice（10Hz 批量合并下更省）；
- * 3. 结果按 `capacity` 截断，丢弃 `sort_key` 最小的行（= 最旧，列表尾部）。
+ * 2. 覆盖时**不得用空串 `strategy_id` 洗掉已有的非空值**（契约 webui-ws §5 第 18 条，
+ *    见 {@link keepNonEmptyStrategyId}）；
+ * 3. 新行按 `sort_key` 字符串降序插入——一次排序而非逐行 splice（10Hz 批量合并下更省）；
+ * 4. 结果按 `capacity` 截断，丢弃 `sort_key` 最小的行（= 最旧，列表尾部）。
  *
  * 业务键的组成是委托与成交**唯一**的合并差异（委托 = order_id，成交 =
  * account|date|exchange|trade_id），因此它只出现在 `keyOf` 里，合并算法本身只有这一份。
@@ -268,7 +298,7 @@ export function mergeTdRows<Row extends TdListRow>(
     const key = keyOf(row)
     const current = byKey.get(key)
     // 同键 seq 大者胜；相等视为重复消息（保留先到的，两者等价）
-    if (!current || row.seq > current.seq) byKey.set(key, row)
+    if (!current || row.seq > current.seq) byKey.set(key, keepNonEmptyStrategyId(current, row))
   }
   const merged = Array.from(byKey.values())
   merged.sort((a, b) => {
