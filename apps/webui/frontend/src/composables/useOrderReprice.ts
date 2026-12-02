@@ -83,13 +83,19 @@ export function useOrderReprice(): UseOrderRepriceReturn {
   const state = ref<RepriceState>(repriceInitialState())
   const price = ref('')
   const validationError = ref('')
-  /**
-   * 本次编排针对的委托编号。null = 没有进行中的编排。
-   *
-   * 不是从 `state` 推出来的：它是「副作用归属」这一独立事实——`await` 返回时要比对它，
-   * 而 `state` 在同一时刻可能已是终态。
-   */
+  /** 本次编排针对的委托编号。null = 没有进行中的编排 */
   const targetOrderId = ref<number | null>(null)
+
+  /**
+   * **编排轮次令牌**：每次 `submit` 自增一次，`await` 返回时比对。
+   *
+   * 为什么不能用 `order_id` 当身份：重试同一笔委托时 `order_id` 完全相同。第一轮的撤单 HTTP
+   * 若在超时（5s 守卫生效、按钮恢复）之后才失败返回，用 `order_id` 判定会认成「属于当前这一轮」，
+   * 于是清掉**第二轮**的守卫、把第一轮的失败文案盖到第二轮上；若第二轮其实已经撤成功，对话框
+   * 会显示「账上状态不确定」且从此不再发新单——一次静默跳过的改价，且第二轮再无超时兜底。
+   * 令牌是唯一能区分「同一笔委托的两次尝试」的东西。
+   */
+  let attemptToken = 0
 
   const inProgress = computed<boolean>(() => repriceInProgressOf(state.value))
   const stageText = computed<string>(() => repriceStageText(state.value))
@@ -118,10 +124,11 @@ export function useOrderReprice(): UseOrderRepriceReturn {
   }
 
   /**
-   * 该响应是否仍属于当前这次编排（迟到响应的归属判定，见文件头第 2 点）。
+   * 该响应是否仍属于**当前这一轮**编排（迟到响应的归属判定，见文件头第 2 点与
+   * {@link attemptToken}）。
    */
-  function stillTargets(orderId: number): boolean {
-    return targetOrderId.value === orderId
+  function stillTargets(orderId: number, token: number): boolean {
+    return targetOrderId.value === orderId && attemptToken === token
   }
 
   /**
@@ -130,7 +137,7 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    * 余量与其余字段取**调用方传入的当前活行**（不是发起时的快照）：撤单期间可能又有成交回报
    * 让 `volume_traded` 前进，用快照会把已成交部分重复下出去。
    */
-  async function runReport(order: TdOrderRow): Promise<void> {
+  async function runReport(order: TdOrderRow, token: number): Promise<void> {
     const targetId = order.order_id
     // 先进入 `reporting`：这样后面任何一种失败都能从 `reporting` 落到 `report_failed`。
     // 反过来说，若在 `cancelled` 阶段就 dispatch `report_failed`，状态机的 `cancelled` 分支
@@ -143,12 +150,15 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       return
     }
     try {
+      // 重报超时**在发请求之前**武装，理由与撤单阶段完全相同：等的是回报，不是 HTTP 返回。
+      // 挂在 `await` 之后会留下一个真实的卡死面——下单请求一直不返回时，阶段永远是
+      // `reporting`，两个动作按钮都禁用，而超时永不触发。
+      armReportTimeout(token)
       const response = await tdApi.placeOrder(toRepriceOrderBody(order, reportPrice))
-      if (!stillTargets(targetId)) return
+      if (!stillTargets(targetId, token)) return
       dispatch({ type: 'report_accepted', new_order_id: response.order_id })
-      armReportTimeout(response.order_id)
     } catch (error) {
-      if (!stillTargets(targetId)) return
+      if (!stillTargets(targetId, token)) return
       // 与下单板共用同一套失败文案（同一个端点、同一套预检与错误码）
       dispatch({
         type: 'report_failed',
@@ -176,24 +186,29 @@ export function useOrderReprice(): UseOrderRepriceReturn {
     state.value = repriceInitialState()
     validationError.value = ''
     targetOrderId.value = order.order_id
+    // 新一轮 = 新令牌：上一轮迟到的响应从此认不出自己属于当前编排（见 attemptToken）
+    attemptToken += 1
+    const token = attemptToken
     dispatch({ type: 'start' })
     // 超时**在发请求之前**就武装：要等的是「柜台回没回终态」，不是「HTTP 多久返回」。
     // 反过来（`await` 之后才武装）会有一个真实的卡死面：撤单请求如果一直挂着不返回，
     // 阶段就永远停在 `cancelling`，两个动作按钮都被禁用，而超时永远不会触发。
     cancelTimer = setTimeout(() => {
       cancelTimer = null
+      if (attemptToken !== token) return
       if (currentStage() !== 'cancelling') return
       // 超时停在「撤单未确认」：状态机里没有任何边从这里通向重报（票面硬约束）
       dispatch({ type: 'cancel_timeout' })
     }, ORDER_CANCEL_REPORT_TIMEOUT_MS)
     try {
       await tdApi.cancelOrder(order.order_id, { account_id: order.account_id })
-      // 等待期间被换单/关闭：这次撤单已不属于任何编排（定时器已由 reset 清掉）
-      if (!stillTargets(order.order_id)) return
+      // 等待期间被换单/关闭，或又发起了新一轮：这次撤单已不属于当前编排
+      // （定时器已由 reset / 新一轮自己管理，这里尤其不能去清它）。
+      if (!stillTargets(order.order_id, token)) return
       // `await` 期间该行可能已经转终态（`applyReport` 推进过阶段，或超时已裁定）：
       // 此时不做任何事——尤其不要重新武装定时器。
     } catch (error) {
-      if (!stillTargets(order.order_id)) return
+      if (!stillTargets(order.order_id, token)) return
       clearTimer()
       // 撤单请求失败：**只有预检拒绝**才能说成「确定未撤」。
       // 契约 rest §2.9.13 预检 1–5 明确「失败时不写帧」，因此 400/401/403/404/409/503 这组
@@ -230,14 +245,14 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    * - 已超时失败之后再来的 `Cancelled`：把「账上状态不确定」升级成确定事实（迟到回报的价值）。
    */
   function applyReport(order: TdOrderRow): void {
-    if (!stillTargets(order.order_id)) return
+    if (targetOrderId.value !== order.order_id) return
 
     if (currentStage() === 'cancelling') {
       const outcome = repriceCancelOutcome(order)
       if (outcome === null) return
       clearTimer()
       dispatch(outcome)
-      if (currentStage() === 'cancelled') void runReport(order)
+      if (currentStage() === 'cancelled') void runReport(order, attemptToken)
       return
     }
 
@@ -259,12 +274,20 @@ export function useOrderReprice(): UseOrderRepriceReturn {
    * 面板会一直说「新单已提交，委托编号 N」而没有任何收口。超时**只提示未确认**，不得说成
    * 下单失败：请求已写入事件通道，柜台结果可能只是晚到。
    */
-  function armReportTimeout(orderId: number): void {
+  function armReportTimeout(token: number): void {
     clearTimer()
     cancelTimer = setTimeout(() => {
       cancelTimer = null
-      if (state.value.stage !== 'reported') return
-      if (state.value.new_order_id !== orderId) return
+      // 令牌已过期（换单 / 关闭 / 又发起了一轮）→ 这一轮不是当前编排，什么都不做
+      if (attemptToken !== token) return
+      const stage = state.value.stage
+      // 挂在 `reporting`：下单请求一直不返回（上面的 `await` 永不 resolve），这也是
+      // 「没等到结果」，必须同样由超时收口，否则按钮永久禁用。
+      if (stage === 'reporting') {
+        dispatch({ type: 'report_failed', detail: '下单请求超时未返回', remaining_volume: 0 })
+        return
+      }
+      if (stage !== 'reported') return
       dispatch({ type: 'report_unconfirmed' })
     }, ORDER_TICKET_REPORT_TIMEOUT_MS)
   }

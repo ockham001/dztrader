@@ -419,6 +419,61 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     wrapper.unmount()
   })
 
+  it('重试同一笔委托：上一轮迟到的失败不得清掉本轮守卫、也不得改判本轮状态', async () => {
+    vi.useFakeTimers()
+    // 第一轮：撤单请求悬着，直到超时
+    let resolveFirst: (v: { ok: boolean }) => void = () => {}
+    vi.mocked(tdApi.cancelOrder).mockImplementationOnce(() => new Promise((resolve) => {
+      resolveFirst = resolve
+    }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await vi.advanceTimersByTimeAsync(ORDER_CANCEL_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('未确认')
+    expect(wrapper.find('[data-test="reprice-submit"]').attributes('disabled')).toBeUndefined()
+
+    // 第二轮：同一笔委托重试，本轮撤单悬着
+    vi.mocked(tdApi.cancelOrder).mockImplementationOnce(() => new Promise<never>(() => {}))
+    await wrapper.find('[data-test="reprice-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('正在撤单')
+
+    // 第一轮的请求这时才失败返回：不得把第二轮的守卫清掉、也不得改判第二轮
+    resolveFirst({ ok: true })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('正在撤单')
+
+    // 第二轮的守卫仍在：超时照样能收口
+    await vi.advanceTimersByTimeAsync(ORDER_CANCEL_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('未确认')
+    wrapper.unmount()
+  })
+
+  it('下单请求一直不返回：重报阶段也有超时兜底，不会永久禁用按钮', async () => {
+    vi.useFakeTimers()
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    // placeOrder 永不 resolve
+    vi.mocked(tdApi.placeOrder).mockImplementation(() => new Promise<never>(() => {}))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('重报')
+
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+
+    // 收口到失败（不是永久「正在重报」），且给出可读原因
+    const stage = wrapper.find('[data-test="reprice-stage"]')
+    expect(stage.text()).not.toContain('正在按余量重报')
+    expect(stage.text()).toContain('超时')
+    wrapper.unmount()
+  })
+
   it('新单回报迟迟不来：超时提示未确认，不得说成下单失败，也不得永远停在「已提交」', async () => {
     vi.useFakeTimers()
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
