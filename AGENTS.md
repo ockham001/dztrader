@@ -5,7 +5,7 @@
 
 **`write`/`edit` 已有文件之前必须先 `read` 打开它一次**——这是宿主的硬性写守卫，不满足就报 `file has not been read` / `file changed since it was read`，无法靠 codegraph 绕过（codegraph 返回的是内容等价的 read，但不满足守卫）。这是本仓最高频的工具失败（三票复盘：#246 11 次、#260 5 次、#258 1 次），批量重写（python/sed）之后尤其要重读一次再改。
 
-**查函数/类的定义及其调用方时用 `codegraph_explore <符号>`**（MCP 工具；shell 兜底 `codegraph explore "<符号>"`）：一次返回源码 + 调用方 + 影响面。**不要用于**配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 会产生大量词法噪声）；单次调用只问一个符号族，不要堆自然语言长 query。其余场景（配置、文档、`.cache/`）用 grep/read。
+**查某符号的定义/调用方、或「这个概念在哪实现/谁在消费」时用 `codegraph_explore <符号或概念>`**（MCP 工具；shell 兜底 `codegraph explore "<符号>"`）：一次返回源码 + 调用方 + 影响面。指向前置词是**概念级**的——找 `strategy_id` 的语义归属、找某状态在哪定义，也算本条（#554 实测：该 session 446 次 bash grep、0 次 codegraph，其中 turn 1 有 13 次连续 grep 才找到目标）。**不要用于**配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 会产生大量词法噪声）；单次调用只问一个符号族，不要堆自然语言长 query。其余场景（配置、文档、`.cache/`）用 grep/read。
 
 
 ---
@@ -49,6 +49,8 @@
 绕开脚本直接 `cmake --build --preset ...` 仍被权限 deny：脚本负责构建锁、ccache 环境与 install，直调会绕过锁（两个 ninja 写同一棵树产出不可信结果）。
 
 **agent 侧构建/测试的唯一入口是 `./scripts/gate.sh build|test`**（日志落盘、退出码正确、分命令槽留证）。人类 4 命令工作流（`setup` / `build` / `run-dev` / `clean`）仍以 [README.md](README.md) 为准，其中 `build`/`test` 由 `gate.sh` 统一驱动。**不要 `./scripts/build.sh 2>&1 | tail -N`**——管道把退出码变成 `tail` 的，构建/测试失败会被记成 exit 0 造成假绿（#465 复盘实测：后台 job 显示 `completed, exit code: 0`，输出里却是 `ninja: build stopped: subcommand failed`）。判绿看 `gate: OK` 行或 `.cache/gate/last-status-<cmd>` 槽。
+
+**只改前端时内循环用 `./scripts/gate.sh frontend`**（~55s，跑前端五件套），不要为一处前端改动跑 `build`+`test`——`gate test` 跑的是 1564 个 ctest 用例，与前端零相关（#557 复盘：一张前端票 5 轮门禁白花 ~23 min）。收尾仍走 `preflight`，它已包含同一份五件套。
 
 三条容易漏的附带事实：
 
@@ -214,6 +216,7 @@
 ### 本机沙箱（DSH）
 
 - **等待一律后台作业**：门禁 / CI / 子代理 / 任何 >60s 命令用 `run_in_background` 启动，需要结果时 `job_output(wait=true)`；不要 `sleep` 轮询、不要前台空等。CI 单次快照用 `./scripts/wait-ci.sh --status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑）；**CI 红用 `./scripts/ci-log.sh <run-id>` 定位**（优先取 `last-test-log` artifact，秒级给出失败用例名；不要 `gh run view --log` / `gh api jobs/logs`——Windows 日志可达数十 MB，#494 实测连续超时 ~25 min）。实测代价与分段方法见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（唯一详述处，此处不重复）。
+- **判定 CI 红是 flaky 后要重跑，用 `./scripts/wait-ci.sh --rerun-failed <target>`**：裸 `gh run rerun --failed` 在 run 仍未结束时报 `cannot be rerun; This workflow is already running`（#557 实测，白等一轮）。该子命令把「等 run 结束 → 只重跑失败 job → 继续等结论」串成一条命令。
 - **`job_output(wait=true)` 有宿主侧等待上限**（上限值随宿主配置，以实际返回文案为准）：等可能超过 10 分钟的作业按分段循环等，**分段方法与「为什么必须分段」只在 [ticket-closeout](docs/agents/ticket-closeout.md) §8**（唯一详述处，此处不重复）；判断是否还值得等用 `wait-ci.sh --status`。
 - **每个 bash 调用是独立 PID namespace**：跨调用 `ps`/`pgrep` 看不到宿主栈与兄弟调用的进程（为空 ≠ 没在跑）。验证栈用 `run_in_background` 作业持有生命周期、收尾 `job_kill`；杀本沙箱进程用 **`pgrep -x`**（`pgrep -f` 会命中自身命令行）。细节与隔离栈 recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（唯一详述处）。
 - **仓内搜索用 `git grep`**（只扫版本控制内的文件，天然跳过 `build/`、`install/`、`.cache/`）：`grep -rn --include=*` 全仓跑会扫到编译产物与缓存（#253 实测单次 131.8s、`find .cache` 94.2s）。要搜运行产物再显式指定 `.cache/` 路径。

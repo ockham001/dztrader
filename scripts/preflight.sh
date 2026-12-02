@@ -355,72 +355,14 @@ check_pr_create() {
 # ---- 前端 ----------------------------------------------------------------
 
 check_frontend() {
-    local fe="$ROOT/apps/webui/frontend"
-    if ! command -v npm >/dev/null 2>&1; then
-        echo "error: npm not found; install Node.js or run --c-only" >&2
-        return 2
-    fi
-    # `-L` 必须先判（R1 finding 9）：`-d` 跟随符号链接，`ln -s <主仓>/node_modules` 会让
-    # `-d` 为真而直接进 type-check/lint/test——AGENTS 却写着「preflight 会硬拒」。符号链接
-    # 在这里不是「能用」，而是危险状态本身：`npm ci` 会清空链接目标（#480 / #471 实测）。
-    if [ -L "$fe/node_modules" ]; then
-        echo "error: $fe/node_modules is a symlink; worktrees must install deps locally (#480)" >&2
-        echo "       npm ci would empty the link target (the main workspace's node_modules)" >&2
-        echo "       fix: rm \"$fe/node_modules\" && cd \"$fe\" && npm ci" >&2
-        return 2
-    fi
-    if [ ! -d "$fe/node_modules" ]; then
-        # worktree 里的前端依赖不能靠 ln -s 共享：npm ci 会清空符号链接的目标目录
-        # （主工作区的 node_modules，见 #480）。给本地安装命令，别让 agent 去猜。
-        echo "error: $fe/node_modules missing" >&2
-        echo "       install locally (worktrees must not share it via symlink, #480):" >&2
-        echo "       cd \"$fe\" && npm ci" >&2
-        return 2
-    fi
-
-    # DSH workspace-write 沙箱下 ~/.npm 可能只读：回退到仓库内 cache（.cache/ 已 gitignore）
-    if [ -z "${npm_config_cache:-}" ]; then
-        local npm_cache_ok=0
-        if mkdir -p "$HOME/.npm" 2>/dev/null &&
-            touch "$HOME/.npm/.dz_preflight_probe" 2>/dev/null; then
-            npm_cache_ok=1
-        fi
-        rm -f "$HOME/.npm/.dz_preflight_probe" 2>/dev/null || true
-        if [ "$npm_cache_ok" -eq 0 ]; then
-            export npm_config_cache="$ROOT/.cache/npm"
-            mkdir -p "$npm_config_cache"
-            echo "    note: ~/.npm is not writable; npm_config_cache=$npm_config_cache"
-        fi
-    fi
-
-    (
-        cd "$fe" || exit 1
-        npm run type-check && npm run lint && npm run lint:css && npm test
-    ) || return 1
-
-    # generated.ts 新鲜度判据 = 「gen:types 是否幂等」，不是工作区与 git 索引/HEAD 的差异。
-    # 收尾流程里门禁在提交之前（closeout §2 → §3）：按 git 比，已正确重生成、只是还没
-    # add/commit 的合法状态会被误报 stale（#251 实测 124 行新内容被判成漂移，白跑 40s +
-    # 一轮诊断）。改比 HEAD 同样不行——`git diff HEAD` 比的是工作区 vs HEAD，暂存与否都
-    # 报差异（#281 实测 rc：未暂存 1 / 已暂存 1 / 干净 0），等于要求先提交才能跑门禁。
-    # 幂等性判据只问「再生成一次会不会改动文件」，与暂存、提交、HEAD 位置全都无关。
-    local types_file="$fe/src/types/generated.ts"
-    if [ ! -f "$types_file" ]; then
-        echo "error: generated.ts missing; run ./scripts/build.sh to restore it" >&2
-        return 1
-    fi
-    local hash_before hash_after
-    hash_before="$(git hash-object -- "$types_file")"
-    (
-        cd "$fe" || exit 1
-        npm run gen:types
-    ) || return 1
-    hash_after="$(git hash-object -- "$types_file")"
-    if [ "$hash_before" != "$hash_after" ]; then
-        echo "error: generated.ts was stale and has just been regenerated; include it in the commit" >&2
-        git diff --stat HEAD -- "$types_file" >&2 || true
-        return 1
-    fi
+    # 五件套的**唯一实现**在 scripts/frontend-check.sh（#557 复盘）：它同时是
+    # `./scripts/gate.sh frontend` 的目标（纯前端票的内循环入口，跳过与前端零相关的
+    # 1564 个 ctest 用例）。这里只做**薄调用**，不重写命令链——两处各写一份，迟早只改
+    # 一处（同 #289「denylist 只定义一处」的理由）。
+    #
+    # 环境前提的全部诊断（缺 npm / 缺 node_modules / node_modules 是符号链接 / ~/.npm
+    # 只读回退）也都在那个脚本里，错误文案与修法只维护一份。
+    "$ROOT/scripts/frontend-check.sh"
 }
 
 # ---- 执行 ----------------------------------------------------------------
