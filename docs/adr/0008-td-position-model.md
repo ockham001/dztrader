@@ -6,6 +6,8 @@ Accepted
 
 > 已被 [ADR 0049](0049-position-pure-incremental-no-periodic-query.md)（2026-11-21，持仓纯增量、取消周期查询）部分取代：决策 4「漂移自愈：Ready 后每 `qry_position_interval_s` 重查一次」整条废止，Consequences 中「均由下轮查询（≤ 一个查询间隔，默认 60s）收敛」「周期查询单次失败不解除」随之失效。本 ADR 其余决策（聚合查询建基准、`PositionHolding` 模型、成交/委托增量、不接入明细查询）全部保留——精确范围见 ADR 0049 的 Supersedes 段。
 
+> 另被 [ADR 0067](0067-td-parent-order-aggregation.md)（2026-12-03，父单聚合）与 [ADR 0069](0069-td-auto-offset-resolution.md)（2026-12-03，AUTO 开平解析）部分取代：决策 5 中「AUTO/父子单聚合回报留待专项」一句与末句「`DZ_POSITION_EFFECT_AUTO` 先 fail-closed 显式拒绝」废止，Consequences 中「AUTO 行为变更」与「`enable_lock_mode` 配置保持休眠，与 OffsetConverter 一并留待 AUTO/拆分专项」两条随之失效（`enable_lock_mode` 由 ADR 0068 决策 10 删除，`OffsetConverter` 由 ADR 0069 Consequences 删除；决策 5 首句「本波不接入 OffsetConverter」的当期结论随之结束）。本 ADR 其余决策与句子全部保留——精确范围见 ADR 0067 / 0069 的 Supersedes 段。
+
 ## Context
 
 td 侧存在两套"持仓计算"的雏形：
