@@ -19,7 +19,10 @@ node_modules，不适合进 preflight 的 unittest discovery）。
 
 from __future__ import annotations
 
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -201,23 +204,46 @@ class SyntaxGateExcludesNonBehaviourMutants(unittest.TestCase):
     比漏报更糟。首版用正则近似判断，实测仍放过 3.16%（2844 个候选 90 个非法）。
     """
 
-    def test_ts_syntax_checker_available(self):
-        """回归保护：校验器脚本必须存在且可用（不可用时应返回 None 而非 False）。"""
+    def test_unavailable_checker_exits_2_not_1(self):
+        """`ts_syntax_check.mjs` 找不到 typescript 时必须 exit 2，不是 1。
+
+        这是 CI 真实红过的缺陷：它以 1 崩溃，而 1 的语义是"语法非法"——于是缺
+        node_modules 的环境（CI 的 `preflight --c-only` 不装前端依赖）把**每个**变异
+        都判成非法，探针静默失效。搭一个假 repo（有 checker、无 frontend/node_modules）验它。
+        """
+        if shutil.which("node") is None:
+            self.skipTest("node 不可用")
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "scripts"))
+            shutil.copy(REPO_ROOT / "scripts" / "ts_syntax_check.mjs",
+                        os.path.join(d, "scripts", "ts_syntax_check.mjs"))
+            original_root = mutation_probe.REPO_ROOT
+            mutation_probe.REPO_ROOT = Path(d)
+            try:
+                verdict = mutation_probe._is_syntactically_valid("const a = 1\n")
+            finally:
+                mutation_probe.REPO_ROOT = original_root
+        self.assertIsNone(verdict, "缺 typescript 时应返回 None（不可用），不能是 False（非法）")
+
+    def test_checker_reports_unavailable_rather_than_false(self):
+        """校验器不可用（无 node 或缺 typescript）时必须返回 None，不是 False。
+
+        为什么这条重要：CI 的 preflight 跑 `--c-only`，**不装前端 node_modules**，
+        因此 typescript 在 CI 上不可用。若把"不可用"当成"语法非法"，所有变异都会被
+        跳过（探针静默失效）；若反向当成"合法"，非法变异会污染分母。
+        `None` 是唯一能区分这两种情况的返回值。
+
+        本用例在**无 node_modules 的环境**（CI）同样必须通过——所以它断言的是
+        「不可用时返回 None」这个契约，而不是「一定可用」。
+        """
         checker = REPO_ROOT / "scripts" / "ts_syntax_check.mjs"
         self.assertTrue(checker.is_file(), "ts_syntax_check.mjs 缺失，语法闸会退化为不校验")
-        self.assertIsNotNone(
-            mutation_probe._is_syntactically_valid("const a = 1\n"),
-            "校验器不可用（缺 node 或 typescript）",
-        )
-
-    def test_valid_source_passes(self):
-        self.assertIs(
-            mutation_probe._is_syntactically_valid("export function f(): number { return 1 }\n"),
-            True,
-        )
-
-    def test_broken_source_fails(self):
-        self.assertIs(mutation_probe._is_syntactically_valid("const a = 1 = ;\n"), False)
+        result = mutation_probe._is_syntactically_valid("const a = 1\n")
+        self.assertIn(result, (True, None),
+                      "不可用时应返回 None；返回 False 说明把环境缺失误判成语法错误")
+        # 只有在 typescript 确实可用时，才进一步断言它能正确判定
+        if result is True:
+            self.assertIs(mutation_probe._is_syntactically_valid("const a = 1 = ;\n"), False)
 
     def test_generic_type_args_not_mutated(self):
         """`api.get<LogFile[]>(...)` 里翻 `>` 得 `get<=LogFile[]>=(...)`——语法错误。"""
@@ -227,6 +253,8 @@ class SyntaxGateExcludesNonBehaviourMutants(unittest.TestCase):
 
     def test_every_candidate_parses_on_a_real_shaped_file(self):
         """对一段真实形状的代码，每个候选变异后都必须仍能解析（或根本没有候选）。"""
+        if mutation_probe._is_syntactically_valid("const a = 1\n") is None:
+            self.skipTest("typescript 不可用（CI 的 --c-only 无 node_modules）")
         src = (
             "export function f(x: number, row: Pick<Row, 'a'>): boolean {\n"
             "  if (x > 1) return true\n"

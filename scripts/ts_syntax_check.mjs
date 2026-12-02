@@ -25,8 +25,18 @@ import { fileURLToPath } from 'node:url'
 // 以本文件的真实位置为锚，去前端工程下解析。这样脚本从任何 cwd 调用都能工作。
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FE = join(HERE, '..', 'apps', 'webui', 'frontend')
-const requireFromFe = createRequire(resolve(FE, 'package.json'))
-const ts = requireFromFe('typescript')
+// 找不到 typescript 时**必须以 2 退出**（= 校验器不可用），不能让它抛成 1——
+// 调用方按「0=合法 / 1=语法非法 / 2=校验器不可用」三分支判定，若这里崩成 1，
+// 缺前端依赖的环境（CI 的 `preflight --c-only` 不装 node_modules）会把**每个变异**
+// 都误判成语法非法，探针静默失效。实测就是这么红的。
+let ts
+try {
+  const requireFromFe = createRequire(resolve(FE, 'package.json'))
+  ts = requireFromFe('typescript')
+} catch (e) {
+  process.stderr.write(`ts_syntax_check: typescript unavailable (${e.code || e.message})\n`)
+  process.exit(2)
+}
 
 function fail(msg) {
   process.stderr.write(msg + '\n')
