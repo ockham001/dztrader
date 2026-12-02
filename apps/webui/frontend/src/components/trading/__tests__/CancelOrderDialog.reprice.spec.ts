@@ -251,7 +251,8 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     await flushPromises()
 
     expect(tdApi.placeOrder).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('成交')
+    // 断言到「被全部成交」而不只是「成交」——后者会被「未成交余量」这个词命中，等于没断言
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('被全部成交')
     wrapper.unmount()
   })
 

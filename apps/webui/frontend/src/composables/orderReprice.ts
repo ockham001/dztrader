@@ -247,7 +247,7 @@ export type RepriceEvent =
   | { type: 'cancel_confirmed_late'; remaining_volume: number }
   | { type: 'cancel_rejected'; detail: string }
   | { type: 'cancel_unconfirmed'; detail: string }
-  | { type: 'cancel_lost_remaining' }
+  | { type: 'cancel_lost_remaining'; detail: string }
   | { type: 'cancel_lapsed'; detail: string }
   | { type: 'begin_report' }
   | { type: 'report_accepted'; new_order_id: number }
@@ -293,7 +293,7 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
         case 'cancel_unconfirmed':
           return failedState('cancel_unconfirmed', event.detail)
         case 'cancel_lost_remaining':
-          return failedState('cancel_filled', '等待撤单期间该委托被成交吃掉，已无余量')
+          return failedState('cancel_filled', event.detail)
         case 'cancel_lapsed':
           return failedState('cancel_lapsed', event.detail)
         default:
@@ -355,9 +355,15 @@ export function repriceCancelOutcome(
     case 'Cancelled':
       return orderRepriceRemainingVolume(row) > 0
         ? { type: 'cancel_confirmed' }
-        : { type: 'cancel_lost_remaining' }
+        : {
+          type: 'cancel_lost_remaining',
+          detail: '撤单已生效，但该委托已无未成交余量（成交与撤单在同一回报里收口）',
+        }
     case 'AllTraded':
-      return { type: 'cancel_lost_remaining' }
+      return {
+        type: 'cancel_lost_remaining',
+        detail: '等待撤单期间该委托被全部成交，已无未成交余量',
+      }
     case 'Rejected':
       return { type: 'cancel_lapsed', detail: '该委托被柜台拒绝（废单），撤单未生效' }
     case 'Unknown':
@@ -385,7 +391,9 @@ export function repriceStageText(state: RepriceState): string {
     case 'cancelling':
       return '正在撤单：已发出撤单请求，等待该委托转为已撤…'
     case 'cancelled':
-      return '已撤销，正在按余量重报…'
+      // 与 `reporting` 分开说：`cancelled` 是「已确认撤掉、还没发出新单」那一瞬间，
+      // 这一步对操作者有意义（他能看出撤单真的生效了，而不是一次跳跃）。
+      return '已撤销，正在提交新单…'
     case 'reporting':
       return '已撤销，正在按余量重报…'
     case 'reported':
@@ -407,8 +415,9 @@ export function repriceStageText(state: RepriceState): string {
           return `撤单请求失败，未重报：${state.fail_detail}。`
             + '账上状态不确定（请求可能已被受理），请到委托列表确认后再决定'
         case 'cancel_filled':
-          // 不说「已被全部成交」：同一分支也承接「已撤但余量为 0」，那一行并没有成交
-          return '该委托已无未成交余量，未报新单'
+          // 原因由事件带进来：这一分支同时承接「被成交吃掉」与「已撤但余量为 0」，
+          // 两者账上事实不同（前者成交了、后者没有），不能共用一句含混的文案
+          return `未报新单：${state.fail_detail}`
         case 'cancel_lapsed':
           return `未重报：${state.fail_detail}，请到委托列表确认这一笔的最终状态`
         case 'report_failed':

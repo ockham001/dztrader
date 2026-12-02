@@ -7,39 +7,14 @@ import { ORDER_CANCEL_REPORT_TIMEOUT_MS } from '@/composables/orderCancel'
 import { resetOverlayStackForTest, overlayStackDepth } from '@/composables/overlayStack'
 import { tdApi } from '@/api/td'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { makeTdOrderRow } from '@/test-utils/tdOrderRow'
 import type { TdOrderRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
   tdApi: { cancelOrder: vi.fn() },
 }))
 
-function row(overrides: Partial<TdOrderRow> = {}): TdOrderRow {
-  return {
-    account_id: 'acc_a',
-    date: '20260808',
-    order_id: 42,
-    strategy_id: '/manual',
-    instrument_id: 'rb2601',
-    exchange_id: 'SHFE',
-    direction: 'Long',
-    position_effect: 'Open',
-    price_type: 'Limit',
-    status: 'NotTraded',
-    price: 3512.5,
-    volume: 3,
-    volume_traded: 0,
-    remark: '',
-    time: 32400,
-    avg_price: null,
-    price_decimals: 1,
-    avg_price_decimals: 3,
-    seq: 1,
-    sort_key: 'k-000042',
-    ...overrides,
-  }
-}
-
-function mountDialog(order: TdOrderRow | null = row()) {
+function mountDialog(order: TdOrderRow | null = makeTdOrderRow()) {
   return mount(CancelOrderDialog, {
     props: { order },
     attachTo: document.body,
@@ -57,7 +32,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
   })
 
   it('显示这一单的完整信息：合约、账户、方向、开平、委托价、已成交/总量、状态、策略、委托编号', () => {
-    const wrapper = mountDialog(row({
+    const wrapper = mountDialog(makeTdOrderRow({
       account_id: 'acc_a',
       instrument_id: 'rb2601',
       direction: 'Long',
@@ -89,7 +64,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
       accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
       ext: {},
     })
-    const wrapper = mountDialog(row({ account_id: 'acc_a' }))
+    const wrapper = mountDialog(makeTdOrderRow({ account_id: 'acc_a' }))
     await nextTick()
 
     const text = wrapper.text()
@@ -101,7 +76,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
   it.each(['Submitting', 'NotTraded', 'PartTraded'] as const)(
     '%s：提供撤单按钮',
     (status) => {
-      const wrapper = mountDialog(row({ status }))
+      const wrapper = mountDialog(makeTdOrderRow({ status }))
       const button = wrapper.find('[data-test="cancel-order-submit"]')
       expect(button.exists()).toBe(true)
       expect(button.text()).toContain('撤单')
@@ -118,7 +93,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     ['Rejected', '废单'],
     ['Unknown', '状态未知'],
   ] as const)('%s：不提供撤单按钮，并说明原因（「%s」）', (status, hint) => {
-    const wrapper = mountDialog(row({ status, volume_traded: 3 }))
+    const wrapper = mountDialog(makeTdOrderRow({ status, volume_traded: 3 }))
     expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
     const blocked = wrapper.find('[data-test="cancel-order-blocked"]')
     expect(blocked.exists()).toBe(true)
@@ -127,7 +102,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
   })
 
   it('外部单不提供撤单按钮并说明是外部委托', () => {
-    const wrapper = mountDialog(row({ status: 'NotTraded', strategy_id: '/external' }))
+    const wrapper = mountDialog(makeTdOrderRow({ status: 'NotTraded', strategy_id: '/external' }))
     expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('外部委托')
     wrapper.unmount()
@@ -154,7 +129,7 @@ describe('CancelOrderDialog · 提交与等待态', () => {
 
   it('点击撤单发出请求（端点取 order.account_id，不是对话框自己猜的账户）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-    const wrapper = mountDialog(row({ order_id: 42, account_id: 'acc_a' }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42, account_id: 'acc_a' }))
 
     await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
@@ -203,7 +178,7 @@ describe('CancelOrderDialog · 提交与等待态', () => {
   it('请求成功后按 order_id 设 pending：超时前一直等待，超时后提示未确认并退出等待态', async () => {
     vi.useFakeTimers()
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-    const wrapper = mountDialog(row({ order_id: 7 }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 7 }))
 
     await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
@@ -224,13 +199,13 @@ describe('CancelOrderDialog · 提交与等待态', () => {
 
   it('同 order_id 的回报转 Cancelled 时退出等待态（不轮询，只认推送）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-    const wrapper = mountDialog(row({ order_id: 7, status: 'NotTraded' }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded' }))
     await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
     // 推送到达：整行改为已撤（父组件通过 prop 更新，store 是唯一数据源）
-    await wrapper.setProps({ order: row({ order_id: 7, status: 'Cancelled' }) })
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 7, status: 'Cancelled' }) })
     await nextTick()
 
     expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(false)
@@ -242,12 +217,12 @@ describe('CancelOrderDialog · 提交与等待态', () => {
 
   it('同一 order_id 的中间状态回报不退出等待态（撤单还没生效）', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-    const wrapper = mountDialog(row({ order_id: 7, status: 'NotTraded', seq: 1 }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded', seq: 1 }))
     await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
 
     // 同一笔单的另一种可撤状态（部分成交）：撤单仍在途，不能提前退出等待
-    await wrapper.setProps({ order: row({ order_id: 7, status: 'PartTraded', volume_traded: 1, seq: 2 }) })
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 7, status: 'PartTraded', volume_traded: 1, seq: 2 }) })
     await nextTick()
 
     expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
@@ -258,13 +233,13 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     '撤单在途时该单转 %s（已无未成交余量）→ 退出等待态，不给误导性的「未确认」',
     async (status) => {
       vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-      const wrapper = mountDialog(row({ order_id: 7, status: 'NotTraded', seq: 1 }))
+      const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded', seq: 1 }))
       await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
       await wrapper.setProps({
-        order: row({ order_id: 7, status, volume_traded: 3, seq: 2 }),
+        order: makeTdOrderRow({ order_id: 7, status, volume_traded: 3, seq: 2 }),
       })
       await nextTick()
 
@@ -275,12 +250,12 @@ describe('CancelOrderDialog · 提交与等待态', () => {
 
   it('换单（父组件切到另一笔委托）时重置等待态，不会把上一笔的状态挂到新单上', async () => {
     vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
-    const wrapper = mountDialog(row({ order_id: 7, status: 'NotTraded' }))
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 7, status: 'NotTraded' }))
     await wrapper.find('[data-test="cancel-order-submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(true)
 
-    await wrapper.setProps({ order: row({ order_id: 8, status: 'NotTraded' }) })
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 8, status: 'NotTraded' }) })
     await nextTick()
 
     expect(wrapper.find('[data-test="cancel-order-waiting"]').exists()).toBe(false)

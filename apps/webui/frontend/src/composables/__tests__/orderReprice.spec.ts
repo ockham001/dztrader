@@ -173,7 +173,10 @@ describe('串行编排状态机（#557 票面状态图逐条）', () => {
 
   it('撤单在途被成交吃掉：cancelling → failed(cancel_filled)，**绝不**重报', () => {
     const cancelling = repriceReduce(repriceInitialState(), { type: 'start' })
-    const state = failedOf(repriceReduce(cancelling, { type: 'cancel_lost_remaining' }))
+    const state = failedOf(repriceReduce(cancelling, {
+      type: 'cancel_lost_remaining',
+      detail: '等待撤单期间该委托被全部成交，已无未成交余量',
+    }))
     expect(state.fail_stage).toBe('cancel_filled')
   })
 
@@ -211,13 +214,27 @@ describe('撤单结果 → 状态机事件（把委托行现状翻译成编排�
   })
 
   it('转 Cancelled 但余量为 0 → 不重报（没有可报的量）', () => {
-    expect(repriceCancelOutcome(makeTdOrderRow({ status: 'Cancelled', volume: 3, volume_traded: 3 })))
-      .toEqual({ type: 'cancel_lost_remaining' })
+    const outcome = repriceCancelOutcome(
+      makeTdOrderRow({ status: 'Cancelled', volume: 3, volume_traded: 3 }),
+    )
+    expect(outcome?.type).toBe('cancel_lost_remaining')
   })
 
   it('转 AllTraded → 已无余量（被成交吃掉），不重报', () => {
-    expect(repriceCancelOutcome(makeTdOrderRow({ status: 'AllTraded' })))
-      .toEqual({ type: 'cancel_lost_remaining' })
+    const outcome = repriceCancelOutcome(makeTdOrderRow({ status: 'AllTraded' }))
+    expect(outcome?.type).toBe('cancel_lost_remaining')
+  })
+
+  it('「被成交吃掉」与「已撤但余量为 0」原因不同——两者账上事实不同，不得共用一句文案', () => {
+    const filled = repriceCancelOutcome(makeTdOrderRow({ status: 'AllTraded' }))
+    const cancelled = repriceCancelOutcome(
+      makeTdOrderRow({ status: 'Cancelled', volume: 3, volume_traded: 3 }),
+    )
+    if (filled?.type !== 'cancel_lost_remaining' || cancelled?.type !== 'cancel_lost_remaining') {
+      throw new Error('expected both cancel_lost_remaining')
+    }
+    expect(filled.detail).toContain('被全部成交')
+    expect(cancelled.detail).not.toContain('被全部成交')
   })
 
   it.each(['Rejected', 'Unknown'] as const)(
@@ -242,8 +259,9 @@ describe('阶段文案（票面 AC：各阶段有可读进度，失败要分清�
     return events.reduce(repriceReduce, repriceInitialState())
   }
 
-  it('撤单中 / 已撤销正在重报 / 已提交（带新编号）各有不同文案', () => {
+  it('撤单中 / 已撤销 / 重报中 / 已提交（带新编号）各有不同文案', () => {
     const cancelling = repriceStageText(stateOf([{ type: 'start' }]))
+    const cancelled = repriceStageText(stateOf([{ type: 'start' }, { type: 'cancel_confirmed' }]))
     const reporting = repriceStageText(stateOf([
       { type: 'start' }, { type: 'cancel_confirmed' }, { type: 'begin_report' },
     ]))
@@ -252,9 +270,11 @@ describe('阶段文案（票面 AC：各阶段有可读进度，失败要分清�
       { type: 'report_accepted', new_order_id: 88 },
     ]))
     expect(cancelling).toContain('撤单')
+    expect(cancelled).toContain('已撤销')
     expect(reporting).toContain('重报')
     expect(reported).toContain('88')
-    expect(new Set([cancelling, reporting, reported]).size).toBe(3)
+    // 四个阶段各说各话：任何两个相同都意味着某个阶段名存实亡
+    expect(new Set([cancelling, cancelled, reporting, reported]).size).toBe(4)
   })
 
   it('撤单超时：说「撤单未确认、未重报」，且不得说成撤单失败', () => {
@@ -287,10 +307,28 @@ describe('阶段文案（票面 AC：各阶段有可读进度，失败要分清�
     expect(text).toContain('通道')
   })
 
-  it('撤单在途被成交吃掉：说明已无余量可重报，且未报新单', () => {
-    const text = repriceStageText(stateOf([{ type: 'start' }, { type: 'cancel_lost_remaining' }]))
-    expect(text).toContain('未成交余量')
+  it('撤单在途被成交吃掉：如实说成「被全部成交」，且未报新单', () => {
+    const text = repriceStageText(stateOf([
+      { type: 'start' },
+      {
+        type: 'cancel_lost_remaining',
+        detail: '等待撤单期间该委托被全部成交，已无未成交余量',
+      },
+    ]))
+    expect(text).toContain('被全部成交')
     expect(text).toContain('未报新单')
+  })
+
+  it('已撤但余量为 0：不得说成「被成交」（那一行并没有成交）', () => {
+    const text = repriceStageText(stateOf([
+      { type: 'start' },
+      {
+        type: 'cancel_lost_remaining',
+        detail: '撤单已生效，但该委托已无未成交余量（成交与撤单在同一回报里收口）',
+      },
+    ]))
+    expect(text).toContain('撤单已生效')
+    expect(text).not.toContain('被全部成交')
   })
 
   it('draft 无文案（未开始编排时不占版面）', () => {
