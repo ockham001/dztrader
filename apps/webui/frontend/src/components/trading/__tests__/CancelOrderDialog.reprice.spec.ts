@@ -7,6 +7,7 @@ import { ORDER_CANCEL_REPORT_TIMEOUT_MS } from '@/composables/orderCancel'
 import { resetOverlayStackForTest } from '@/composables/overlayStack'
 import { tdApi } from '@/api/td'
 import { notifyOrderTicketReport } from '@/composables/useOrderTicket'
+import { ORDER_TICKET_REPORT_TIMEOUT_MS } from '@/composables/orderTicket'
 import { makeTdOrderRow } from '@/test-utils/tdOrderRow'
 import type { TdOrderRow } from '@/types/api'
 
@@ -312,8 +313,10 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     await nextTick()
 
     expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('未确认')
-    // 超时之后按钮恢复可用（否则操作者被永久锁在一个不能重试的对话框里）
-    expect(wrapper.find('[data-test="cancel-order-close"]').exists()).toBe(true)
+    // 超时之后两个动作按钮都恢复可用（否则操作者被永久锁在一个不能重试的对话框里）。
+    // 不能拿「关闭按钮还在」当证据：它只要对话框开着就一直渲染。
+    expect(wrapper.find('[data-test="reprice-submit"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="cancel-order-submit"]').attributes('disabled')).toBeUndefined()
     expect(tdApi.placeOrder).not.toHaveBeenCalled()
     wrapper.unmount()
   })
@@ -413,6 +416,51 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
     expect(stage.text()).toContain('88')
     expect(stage.text()).toContain('平今仓位不足')
     expect(stage.text()).toContain('新单')
+    wrapper.unmount()
+  })
+
+  it('新单回报迟迟不来：超时提示未确认，不得说成下单失败，也不得永远停在「已提交」', async () => {
+    vi.useFakeTimers()
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('88')
+
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+
+    const stage = wrapper.find('[data-test="reprice-stage"]')
+    expect(stage.text()).toContain('回报未到')
+    // 契约 webui-ws §5 第 17 条：超时只提示未确认，不得判定下单失败
+    expect(stage.text()).not.toContain('失败')
+    wrapper.unmount()
+  })
+
+  it('新单回报在超时之后才是拒单：仍改判为拒单（迟到的结果不丢）', async () => {
+    vi.useFakeTimers()
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
+    const wrapper = mountDialog(makeTdOrderRow({ order_id: 42 }))
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: makeTdOrderRow({ order_id: 42, status: 'Cancelled' }) })
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(ORDER_TICKET_REPORT_TIMEOUT_MS)
+    await nextTick()
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('回报未到')
+
+    notifyOrderTicketReport(makeTdOrderRow({
+      order_id: 88,
+      status: 'Rejected',
+      remark: '资金不足',
+    }))
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('资金不足')
     wrapper.unmount()
   })
 

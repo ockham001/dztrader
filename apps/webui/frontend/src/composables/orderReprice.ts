@@ -167,6 +167,7 @@ export type RepriceStage =
   | 'cancelled'
   | 'reporting'
   | 'reported'
+  | 'reported_unconfirmed'
   | 'reported_rejected'
   | 'failed'
 
@@ -219,6 +220,13 @@ export type RepriceState =
    * 新委托编号，此时编号依然要显示——操作者要凭它去消息中心/委托列表追这笔废单。
    */
   | { stage: 'reported_rejected'; new_order_id: number; detail: string }
+  /**
+   * 新单已提交，但**没等到它的委托回报**（契约 webui-ws §5 第 17 条的超时兜底，建议 5s）。
+   *
+   * 与 `reported` 分开是因为说的事不同：`reported` 是「已写入事件通道」，本阶段是
+   * 「连回报都没来」——请求可能只是晚到，**不得**说成下单失败（与下单板同一条口径）。
+   */
+  | { stage: 'reported_unconfirmed'; new_order_id: number }
   | {
     stage: 'failed'
     fail_stage: RepriceFailStage
@@ -252,6 +260,7 @@ export type RepriceEvent =
   | { type: 'begin_report' }
   | { type: 'report_accepted'; new_order_id: number }
   | { type: 'report_rejected'; detail: string }
+  | { type: 'report_unconfirmed' }
   | { type: 'report_failed'; detail: string; remaining_volume: number }
 
 function failedState(
@@ -311,7 +320,16 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
           return state
       }
     case 'reported':
-      // 只有「新单被拒」还能推进；其余事件一律 no-op（换单 / 关闭由调用方重建初始状态）
+      switch (event.type) {
+        case 'report_rejected':
+          return { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
+        case 'report_unconfirmed':
+          return { stage: 'reported_unconfirmed', new_order_id: state.new_order_id }
+        default:
+          return state
+      }
+    case 'reported_unconfirmed':
+      // 超时之后迟到的回报仍能改判：被拒就该如实说被拒，其余（接受/成交）维持未确认即可。
       return event.type === 'report_rejected'
         ? { stage: 'reported_rejected', new_order_id: state.new_order_id, detail: event.detail }
         : state
@@ -401,6 +419,9 @@ export function repriceStageText(state: RepriceState): string {
     case 'reported_rejected':
       return `新单（委托编号 ${state.new_order_id}）被拒：${state.detail}。`
         + '原委托已撤销，余量没有挂出，需要时请重下一笔'
+    case 'reported_unconfirmed':
+      return `新单已提交（委托编号 ${state.new_order_id}），但委托回报未到，`
+        + '请稍后在委托列表确认'
     case 'failed':
       switch (state.fail_stage) {
         case 'cancel_timeout':

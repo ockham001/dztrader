@@ -46,6 +46,7 @@ import {
   type RepriceState,
 } from './orderReprice'
 import {
+  ORDER_TICKET_REPORT_TIMEOUT_MS,
   orderTicketPlaceErrorText,
   orderTicketRejectedText,
   parseTicketPrice,
@@ -74,8 +75,6 @@ export interface UseOrderRepriceReturn {
    * 只关心「被拒」：那是唯一需要告诉操作者、否则面板会一直说「新单已提交」的情况。
    */
   applyNewOrderReport(row: TdOrderRow): void
-  /** 只清编排状态，保留已填价格（重新发起一笔改价） */
-  resetState(): void
   /** 全清（换单 / 关闭对话框） */
   reset(): void
 }
@@ -147,6 +146,7 @@ export function useOrderReprice(): UseOrderRepriceReturn {
       const response = await tdApi.placeOrder(toRepriceOrderBody(order, reportPrice))
       if (!stillTargets(targetId)) return
       dispatch({ type: 'report_accepted', new_order_id: response.order_id })
+      armReportTimeout(response.order_id)
     } catch (error) {
       if (!stillTargets(targetId)) return
       // 与下单板共用同一套失败文案（同一个端点、同一套预检与错误码）
@@ -204,7 +204,7 @@ export function useOrderReprice(): UseOrderRepriceReturn {
   }
 
   /**
-   * 撤单请求失败的分类（决定「账上状态能否确定」，见文件头第 3 点）。
+   * 撤单请求失败的分类——决定「账上状态能否确定」，这直接决定 UI 敢不敢说「原委托还挂着」。
    *
    * 判据是 HTTP 状态码而不是 `code`：`code` 只覆盖预检的一部分（预检 2 的路径/请求体校验与
    * 预检 3/4 的装配/通道失败都不带 `code`，契约 rest §1），而**能否确定未写帧**是状态码的
@@ -253,32 +253,54 @@ export function useOrderReprice(): UseOrderRepriceReturn {
   }
 
   /**
+   * 新单的回报超时兜底（契约 webui-ws §5 第 17 条，与下单板同一条口径：建议 5s）。
+   *
+   * 没有它，`reported` 会是「永久已提交」——回报若因故没来（或该行的推送没有被本对话框看到），
+   * 面板会一直说「新单已提交，委托编号 N」而没有任何收口。超时**只提示未确认**，不得说成
+   * 下单失败：请求已写入事件通道，柜台结果可能只是晚到。
+   */
+  function armReportTimeout(orderId: number): void {
+    clearTimer()
+    cancelTimer = setTimeout(() => {
+      cancelTimer = null
+      if (state.value.stage !== 'reported') return
+      if (state.value.new_order_id !== orderId) return
+      dispatch({ type: 'report_unconfirmed' })
+    }, ORDER_TICKET_REPORT_TIMEOUT_MS)
+  }
+
+  /**
    * 新单自己的回报：只在「已提交」阶段认，且只认那一个 `order_id`。
    *
    * 被拒时把阶段推进到 `reported_rejected`——撤单本身是成功的，因此不能塞进 `failed`；
    * 新委托编号仍要显示，操作者要凭它去委托列表 / 消息中心追这笔废单。
    */
   function applyNewOrderReport(row: TdOrderRow): void {
-    if (state.value.stage !== 'reported') return
+    const stage = state.value.stage
+    if (stage !== 'reported' && stage !== 'reported_unconfirmed') return
     if (row.order_id !== state.value.new_order_id) return
+    // 任何回报都收掉超时兜底（否则迟到的「未确认」会盖住已经到达的结果）
+    clearTimer()
     const rejected = orderTicketRejectedText(row)
     if (rejected === '') return
     dispatch({ type: 'report_rejected', detail: rejected })
   }
 
-  /** 只清编排状态，保留已填价格（重新发起一笔改价时不该抹掉用户输入） */
-  function resetState(): void {
+  /**
+   * 清掉整条编排（换单 / 关闭对话框）。
+   *
+   * 价格也清：它是**这一次改价**的输入，换到另一笔委托时沿用它等于替用户填了一个他没有确认过的
+   * 价格。`submit` 里重新发起时不走这里——那里只调 `repriceInitialState()`，以便连续两次改价
+   * 不必重打价格。
+   */
+  function reset(): void {
     clearTimer()
     state.value = repriceInitialState()
     validationError.value = ''
     targetOrderId.value = null
-  }
-
-  /** 全清（换单 / 关闭对话框） */
-  function reset(): void {
-    resetState()
     price.value = ''
   }
+
 
   onBeforeUnmount(clearTimer)
 
@@ -291,7 +313,6 @@ export function useOrderReprice(): UseOrderRepriceReturn {
     submit,
     applyReport,
     applyNewOrderReport,
-    resetState,
     reset,
   }
 }

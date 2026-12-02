@@ -382,6 +382,35 @@ describe('新单被拒（撤单成功、新单废单：两条不同的失败轴�
     expect(repriceStageText(state)).toContain('平今仓位不足')
   })
 
+  it('reported → reported_unconfirmed（回报未到），文案只说未确认不说失败', () => {
+    let state = repriceReduce(repriceInitialState(), { type: 'start' })
+    state = repriceReduce(state, { type: 'cancel_confirmed' })
+    state = repriceReduce(state, { type: 'begin_report' })
+    state = repriceReduce(state, { type: 'report_accepted', new_order_id: 88 })
+    state = repriceReduce(state, { type: 'report_unconfirmed' })
+
+    expect(state).toEqual({ stage: 'reported_unconfirmed', new_order_id: 88 })
+    const text = repriceStageText(state)
+    expect(text).toContain('88')
+    expect(text).toContain('回报未到')
+    // 契约 webui-ws §5 第 17 条：超时不得判定为失败
+    expect(text).not.toContain('失败')
+  })
+
+  it('reported_unconfirmed 之后迟到的拒单仍能改判', () => {
+    let state = repriceReduce(repriceInitialState(), { type: 'start' })
+    state = repriceReduce(state, { type: 'cancel_confirmed' })
+    state = repriceReduce(state, { type: 'begin_report' })
+    state = repriceReduce(state, { type: 'report_accepted', new_order_id: 88 })
+    state = repriceReduce(state, { type: 'report_unconfirmed' })
+    state = repriceReduce(state, { type: 'report_rejected', detail: '资金不足' })
+    expect(state).toEqual({
+      stage: 'reported_rejected',
+      new_order_id: 88,
+      detail: '资金不足',
+    })
+  })
+
   it('非 reported 阶段的 report_rejected 是 no-op', () => {
     const reporting = repriceReduce(
       repriceReduce(repriceReduce(repriceInitialState(), { type: 'start' }), { type: 'cancel_confirmed' }),
