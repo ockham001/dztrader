@@ -40,7 +40,9 @@ namespace dztrader::webui {
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；
 /// `POST /api/td/orders`（§2.9.12，仅 admin）同一套账户在线预检，再从跨进程共享计数器取
-/// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）。
+/// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）；
+/// `POST /api/td/orders/{order_id}/cancel`（§2.9.13，仅 admin）同一套账户在线预检，写
+/// `DZ_FRAME_TD_ORDER_CANCEL_REQ`（basic 帧，复用既有 `order_id`，不分配编号）。
 ///
 /// 线程：drogon 固定单 IO 线程且查询为同步只读 + 200ms busy_timeout（§2.9），
 /// 与 SysmonCtrl 的历史查询同型；无共享可变状态。
@@ -56,7 +58,7 @@ public:
     ///        nullptr = 未装配，此时两源兜底，行为与接入注册表前一致）
     /// @param process_mirror 进程镜像（刷新端点预检：网关是否已注册且 Running）
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
-    ///        `TD_ORDER_REQ`；nullptr = 未装配 → 503）
+    ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
     ///        未装配/打开失败 → 下单端点 503 `shm writer not available`，**不降级本地分配**）
     TdCtrl(std::shared_ptr<Repository> repo,
@@ -90,6 +92,7 @@ public:
                   "/api/td/trading_accounts/{1}/refresh",
                   drogon::Post);
     ADD_METHOD_TO(TdCtrl::place_order, "/api/td/orders", drogon::Post);
+    ADD_METHOD_TO(TdCtrl::cancel_order, "/api/td/orders/{1}/cancel", drogon::Post);
     METHOD_LIST_END
 
     /// GET `/api/td/orders`：参数 `limit`（默认 200，1..1000）、`cursor`、`accounts`（逗号）。
@@ -141,15 +144,33 @@ public:
     void place_order(const drogon::HttpRequestPtr& req,
                      std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
+    /// POST `/api/td/orders/{order_id}/cancel`（契约 rest §2.9.13）：手工撤单（**仅 admin**）。
+    /// 路径 `order_id` = 既有平台委托编号（正整数，不分配新编号）；body `{account_id}`。
+    /// 预检：admin(403 `admin_required`) → 路径/body(400) → 账户在线守卫（404/409/503，与
+    /// 下单/刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true}` 只表示已写入事件通道，
+    /// 结果经 WS `td_order_report` 状态转已撤异步到达（**无独立确认帧**）；不查库、不校验
+    /// 委托存在与归属（未知编号与外部单由 td 本地失败，契约 §2.9.13「不可撤 / 未知委托编号」）。
+    void cancel_order(const drogon::HttpRequestPtr& req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                      const std::string& order_id);
+
 private:
     /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。
-    /// **唯一实现**：资金刷新（§2.9.11）与手工下单（§2.9.12）共用，两处各写一份会让
-    /// 日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。
+    /// **唯一实现**：资金刷新（§2.9.11）、手工下单（§2.9.12）与手工撤单（§2.9.13）共用，
+    /// 各写一份会让日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。
     /// @param action 日志 prose 前缀（如 `td place order rejected`），保持各端点可辨识
     /// @param account_id 日志上下文
     /// @return nullptr = 守卫通过（无可回应）
     static drogon::HttpResponsePtr account_online_guard_error_response(
         TdAccountOnlineGuard guard, std::string_view action, const std::string& account_id);
+
+    /// 账户在线守卫的**调用 + 失败回应**（三个写端点共用）：返回 nullptr = 通过。
+    /// 把「查在线集合 → 纯函数判定 → 错误映射」串在这里，避免 refresh / orders / cancel
+    /// 三个 handler 各抄一遍同形块（守卫本身与错误映射的唯一实现在 `td_session_guard.h`）。
+    /// 前置：`domain_` 非空（调用方先判装配）。
+    /// @param action 日志 prose 前缀（如 `td cancel order rejected`），保持各端点可辨识
+    drogon::HttpResponsePtr check_account_online(std::string_view account_id,
+                                                 std::string_view action);
 
     /// 账户注册表账户集合（契约 rest §2.9.1 第三源）；未装配 = 空集合（两源兜底）。
     [[nodiscard]] std::vector<std::string> registry_accounts() const {

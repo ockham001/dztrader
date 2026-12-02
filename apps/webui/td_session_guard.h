@@ -59,11 +59,11 @@ inline bool td_gateway_running(const ProcessMirror& process_mirror, const std::s
     return status.has_value() && status->state == platform::ChildState::Running;
 }
 
-/// 资金手动刷新（契约 rest §2.9.11）与手工下单（§2.9.12）共用的**账户在线守卫**结果：
-/// 两者都要求「账户已登记 → 网关 Running → 账户在线 → 写通道就绪」，且错误码完全一致，
-/// 因此判定与错误映射都只有这一处实现（后续撤单端点同样接入，不另写第二套）。
+/// 资金手动刷新（契约 rest §2.9.11）、手工下单（§2.9.12）与手工撤单（§2.9.13）共用的
+/// **账户在线守卫**结果：三者都要求「账户已登记 → 网关 Running → 账户在线 → 写通道就绪」，
+/// 且错误码完全一致，因此判定与错误映射都只有这一处实现。
 /// 与 session guard 的差异：**无 admin 区分**——admin 由各端点自己先判（§2.9.11 任意已认证
-/// 用户、§2.9.12 仅 admin），守卫只管账户与通道侧的可用性。
+/// 用户、§2.9.12/§2.9.13 仅 admin），守卫只管账户与通道侧的可用性。
 enum class TdAccountOnlineGuard {
     Ok,
     RegistryUnavailable,  ///< 注册表未装配 / 降级 → REST 503 account registry unavailable
@@ -80,7 +80,8 @@ struct TdAccountOnlineGuardError {
     std::string_view code;   ///< 机器码；空 = 不带 `code`（基础设施失败，契约 rest §1）
 };
 
-/// 账户在线守卫纯函数（唯一实现；`td_data_controller` 的 POST refresh 与 POST orders 消费）。
+/// 账户在线守卫纯函数（唯一实现；`td_data_controller` 的 POST refresh / POST orders /
+/// POST orders/{id}/cancel 消费）。
 /// @param writer_ready 事件通道 writer 是否就绪
 /// @param account_online 账户是否在 dzweb 在线（Ready）集合
 inline TdAccountOnlineGuard evaluate_td_account_online_guard(TdAccountRegistry* registry,
@@ -109,7 +110,8 @@ inline TdAccountOnlineGuard evaluate_td_account_online_guard(TdAccountRegistry* 
 }
 
 /// 守卫结果 → REST 错误（状态码 + `error` + 可选 `code`）的**唯一映射**。
-/// 资金刷新（§2.9.11）与手工下单（§2.9.12）的错误码因此不可能分叉；`Ok` 无映射。
+/// 资金刷新（§2.9.11）、手工下单（§2.9.12）与手工撤单（§2.9.13）的错误码因此不可能分叉；
+/// `Ok` 无映射。
 inline std::optional<TdAccountOnlineGuardError> td_account_online_guard_error(
     TdAccountOnlineGuard guard) {
     switch (guard) {

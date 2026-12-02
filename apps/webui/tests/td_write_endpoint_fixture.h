@@ -3,16 +3,16 @@
 
 /**
  * @file td_write_endpoint_fixture.h
- * @brief 交易写端点用例（资金刷新 §2.9.11 / 手工下单 §2.9.12）共用的**预检播种**辅助函数
- *        的唯一实现。
+ * @brief 交易写端点用例（资金刷新 §2.9.11 / 手工下单 §2.9.12 / 手工撤单 §2.9.13）共用的
+ *        **预检播种**辅助函数的唯一实现。
  *
- * 为什么必须只有一份（`docs/unit-test-standard.md` §5.2/§5.4）：这三个端点共用同一个账户
+ * 为什么必须只有一份（`docs/unit-test-standard.md` §5.2/§5.4）：三个写端点共用同一个账户
  * 在线守卫（`td_session_guard.h`），而守卫的四个前置条件（注册表可用 / 网关已注册且
  * Running / 账户 Ready / 写通道就绪）要用同一批播种调用才能构造。此前
  * `td_refresh_controller_test` / `td_account_online_guard_test` /
- * `td_place_order_controller_test` 各抄一份 `prime_gateway` / `seed_account` / `mark_ready`
- * ——一旦进程镜像或注册表的接口变化，只修一份的副本会让另一份静默测着旧形状（同 #409
- * 的 `ready_shm_fixture.h` 分叉）。
+ * `td_place_order_controller_test` / `td_cancel_order_controller_test` 各抄一份
+ * `prime_gateway` / `seed_account` / `mark_ready`——一旦进程镜像或注册表的接口变化，只修
+ * 一份的副本会让另一份静默测着旧形状（同 #409 的 `ready_shm_fixture.h` 分叉）。
  *
  * **header-only**：`apps/webui/CMakeLists.txt` 为 `tests/` 下每个测试源文件建一个 target，
  * 没有共享测试库；与 `libs/` 各模块的共享夹具一样用 inline 头。
@@ -42,7 +42,7 @@ inline nlohmann::json td_gateway_process_config_entry() {
         {"restart", nlohmann::json{{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
 }
 
-/// 目标网关注册 + Running（契约 rest §2.9.11 预检 3 / §2.9.12 预检 3）。
+/// 目标网关注册 + Running（契约 rest §2.9.11 预检 3 / §2.9.12 预检 4 / §2.9.13 预检 4）。
 /// 只 priming 单个网关；多次调用会累积（镜像的 process_configs 是全量映射）。
 inline void prime_td_gateway_running(webui::ProcessMirror& process_mirror,
                                      const std::string& gateway) {
