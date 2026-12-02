@@ -20,7 +20,7 @@ Accepted（2026-12-03，来自 #575；用户 2026-12-02 逐条拍板）
 
 两份文档逐字检索后确认：「风控」「风险度」「保证金」「限仓」「自成交」「撤单率」「报撤比」「报单速率」「流控」全部**零命中**。它们是客户端功能符合性指引，不是交易所风控规则书。
 
-仓内现状：`RiskGate` 以 `risk_gate_(false)` 硬编码构造（`td_account_session.cpp:109`），全仓无一处 `set_enabled(true)`；`risk_control_enabled` 配置项、前端 checkbox、`SetAccountRiskControl` 配置 op 全在，但**从未接线**——生产路径风控全程不生效，而界面显示「风控已开启」。
+仓内现状：`RiskGate` 以 `risk_gate_(false)` 硬编码构造（`td_account_session.cpp:110`），全仓无一处 `set_enabled(true)`；`risk_control_enabled` 配置项、前端 checkbox、`SetAccountRiskControl` 配置 op 全在，但**从未接线**——生产路径风控全程不生效，而界面显示「风控已开启」。
 
 ## Decision
 

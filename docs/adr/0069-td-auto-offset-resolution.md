@@ -4,11 +4,11 @@
 
 Accepted（2026-12-03，来自 #575；用户 2026-12-02 逐条拍板）
 
-Supersedes [ADR 0008](0008-td-position-model.md) 决策 5 末句「`DZ_POSITION_EFFECT_AUTO` 先 fail-closed 显式拒绝」——本次实现该能力，硬拒改为按配置解析。
+Supersedes [ADR 0008](0008-td-position-model.md) 决策 5 末句「`DZ_POSITION_EFFECT_AUTO` 先 fail-closed 显式拒绝」及 Consequences 中「AUTO 行为变更」一条（AUTO 由显式拒绝改为按配置解析）——本次实现该能力，硬拒改为按配置解析。
 
 ## Context
 
-策略只表达「买/卖多少手」，不知道自己今仓几手、昨仓几手、目标交易所是否需要区分今昨——这些只有 td 知道。今天 `DZ_POSITION_EFFECT_AUTO` 在 `place_order` 入口被硬拒（`td_account_session.cpp:1162`），策略只能自己猜开平标志，猜错就是错单。
+策略只表达「买/卖多少手」，不知道自己今仓几手、昨仓几手、目标交易所是否需要区分今昨——这些只有 td 知道。今天 `DZ_POSITION_EFFECT_AUTO` 在 `place_order` 入口被硬拒（`td_account_session.cpp:1168`），策略只能自己猜开平标志，猜错就是错单。
 
 `OffsetConverter` 已实现 SHFE 平今/平昨拆分（`td_offset_converter.cpp`，48 个单测里 14 个是 SHFE 拆分类）但**全仓零生产调用**。能力早就在，缺的是「什么顺序」这个决策来源。
 
@@ -83,8 +83,8 @@ Supersedes [ADR 0008](0008-td-position-model.md) 决策 5 末句「`DZ_POSITION_
 
 - **报单流控暴露面 ×N**：一笔 AUTO 单最多占 3 次报单配额。连发 3 笔是否触发柜台「频繁报单」限制，文档未定义，需实盘确认。接受。
 - **`rest.md` §2.9.12 那句「td 侧当前硬拒 AUTO」必须改成条件式表述**（仅当合约类型被 fail-closed 覆盖或配置非法时拒绝），不能直接删——删掉会让读者以为任何合约都能 AUTO。
-- **`DZ_POSITION_EFFECT_AUTO` 的注释要改**：`data_type.h:209` 现写「td 收到 AUTO 委托直接拒单」，改为指向本 ADR 的解析规则。
-- **`OffsetConverter` 必须删除，其测试场景迁移到新解析器**（2026-12-02 拍板）。现状 `OffsetConverter`（`td_offset_converter.cpp`，143 行）+ `OffsetConvertMode`（`None`/`Shfe`/`Lock`/`Net`）是一套写完、有 48 个单测、但**零生产调用**的实现；AUTO 顺序表是第二套拆单实现。按仓规「同一能力不允许两套实现并存超过一个提交周期」，处置如下：
+- **`DZ_POSITION_EFFECT_AUTO` 的注释要改**：`data_type.h:210` 现写「td 收到 AUTO 委托直接拒单」，改为指向本 ADR 的解析规则。
+- **`OffsetConverter` 必须删除，其测试场景迁移到新解析器**（2026-12-02 拍板）。现状 `OffsetConverter`（`td_offset_converter.cpp`，92 行）+ `OffsetConvertMode`（`None`/`Shfe`/`Lock`/`Net`）是一套写完、有 48 个单测、但**零生产调用**的实现；AUTO 顺序表是第二套拆单实现。按仓规「同一能力不允许两套实现并存超过一个提交周期」，处置如下：
 
   **删除**：`td_offset_converter.{h,cpp}`、`OffsetConvertMode`、`OffsetConverterLockTest` / `OffsetConverterNoneTest` / `OffsetConverterNetTest` 三组共 15 个用例（它们测的是被删掉的模式）。
 

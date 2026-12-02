@@ -6,7 +6,7 @@ Accepted（2026-12-03，来自 #575；用户 2026-12-02 逐条拍板）
 
 Supersedes（精确到句）：
 
-- [ADR 0008](0008-td-position-model.md) 决策 5 末句「AUTO/父子单聚合回报留待专项」——本 ADR（与 0069）就是该专项的实现形态；
+- [ADR 0008](0008-td-position-model.md) 决策 5 中「AUTO/父子单聚合回报留待专项」一句——本 ADR（与 0069）就是该专项的实现形态；
 - [ADR 0008](0008-td-position-model.md) Consequences 中「`enable_lock_mode` 配置保持休眠，与 OffsetConverter 一并留待 AUTO/拆分专项」——该专项即本次，`enable_lock_mode` 的处置见 [ADR 0068](0068-trading-rules-tiered-config.md) 决策 10。
 
 ## Context
@@ -49,7 +49,7 @@ AUTO 开平解析要把一笔委托拆成最多 3 笔柜台报单（平今 / 平
 **为什么不用另外三个方案**：
 
 - **(A) 一个 `order_id` 推 N 条 `ORDER_REPORT`**：正面违反 `orders` 唯一键（leg 互相 `ON CONFLICT DO UPDATE` 覆盖，静默丢数据）与「同键 `seq` 大者胜」（契约明文丢弃 N-1 条）；前端 Map 丢行、`pending` 首个回报即清。改动面约 20 文件 / 3 契约，且永久堵死 leg 级撤单。
-- **(B) N 个子单各一个 `order_id`，父单只在 td 内部**：改动量最小，但把拆单复杂度推给不了解持仓的策略层，与用户原话直接冲突。
+- **(B) N 笔报单各一个 `order_id`，父单只在 td 内部**：改动量最小，但把拆单复杂度推给不了解持仓的策略层，与用户原话直接冲突。
 - **(C) 扩 `DzOrderReport` 加 `parent_order_id` / `child_index`**：付了 (A) 的全部 DB/前端代价，再付帧 ABI 代价（`DzOrderId` 是 int64，`reserved[4]` 装不下，`sizeof` 必变），只换来「帧里看得出父子」这点便利。
 
 **(A)/(C) 的真正代价不是文件数，而是让「`order_id` 是什么」在同一套契约里出现两种互斥含义**——此后每一处「同键合并」都要重新裁决。这是不可逆的语义污染。
@@ -68,5 +68,5 @@ AUTO 开平解析要把一笔委托拆成最多 3 笔柜台报单（平今 / 平
 ## References
 
 - 帧契约：[td-order](../frame_contracts/td-order.md)、[td-data-sync](../frame_contracts/td-data-sync.md)、[rest](../frame_contracts/rest.md) §2.9、[webui-ws](../frame_contracts/webui-ws.md) §5
-- 相关 ADR：[0008](0008-td-position-model.md)（被本 ADR supersede 延后结论）、[0045](0045-trading-account-identity-lifecycle-and-accuracy.md)（登录日装载）、[0049](0049-position-pure-incremental-no-periodic-query.md)（持仓模型）、[0068](0068-trading-rules-tiered-config.md)（三层配置——`enable_lock_mode` 由 AUTO 顺序表取代）、[0069](0069-td-auto-offset-resolution.md)（AUTO 解析，本 ADR 的上游）、[0070](0070-td-compliance-risk-control.md)（合规风控；决策 2 的「按 leg 计数」在本 ADR 的 leg 模型上成立）
+- 相关 ADR：[0008](0008-td-position-model.md)（被本 ADR supersede 延后结论）、[0045](0045-trading-account-identity-lifecycle-and-accuracy.md)（登录日装载）、[0049](0049-position-pure-incremental-no-periodic-query.md)（持仓模型）、[0068](0068-trading-rules-tiered-config.md)（三层配置——`enable_lock_mode` 由 AUTO 顺序表取代）、[0069](0069-td-auto-offset-resolution.md)（AUTO 解析，本 ADR 的上游）、[0070](0070-td-compliance-risk-control.md)（合规风控；决策 3 的「按 leg 计数」在本 ADR 的 leg 模型上成立）
 - 落地：[#574](https://github.com/ockham001/dztrader/issues/574)
