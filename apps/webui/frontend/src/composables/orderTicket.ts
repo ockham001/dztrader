@@ -38,6 +38,7 @@ import { ACCOUNT_ID_MAX_BYTES, utf8Bytes } from './byteLength'
 import { processCategory } from './processNaming'
 import { tdPositionEffectText } from './tdOrderView'
 import { tdSessionState, type TdSessionState } from './tdAccountSession'
+import { ApiTimeoutError } from '@/api/client'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
 
 /**
@@ -409,6 +410,11 @@ export function orderTicketPlaceErrorText(error: unknown): string {
   if (code === 'account_not_found') return '交易账户不存在（可能已被删除）'
   if (code === 'gateway_not_running') return '交易网关未运行'
   if (code === 'account_offline') return '交易账户未就绪（未登录或离线）'
+  // **超时单独一档**（#572）：与撤单同一理由——请求已发出，服务端可能已经受理这笔单。
+  // 说成「提交失败」会让操作者再下一笔，变成两笔真实委托。
+  if (error instanceof ApiTimeoutError) {
+    return '下单请求未返回结果，账上状态不确定，请到委托列表确认后再决定'
+  }
   if (status === undefined) return '提交失败：无法连接服务'
   switch (status) {
     case 400: return '请求参数不合法（已阻止，请检查表单）'

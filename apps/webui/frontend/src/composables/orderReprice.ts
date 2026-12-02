@@ -467,8 +467,12 @@ export function repriceStageText(state: RepriceState): string {
         case 'cancel_rejected':
           return `撤单未成功，未重报：${state.fail_detail}（原委托仍按原价挂着）`
         case 'cancel_unconfirmed':
-          return `撤单请求失败，未重报：${state.fail_detail}。`
-            + '账上状态不确定（请求可能已被受理），请到委托列表确认后再决定'
+          // **不得出现「失败」**（契约 webui-ws §5 第 19 条 / #572）：原先这句是
+          // 「撤单请求失败，未重报：…账上状态不确定」，前半句与后半句自相矛盾，
+          // 且「失败」正是要禁的词——操作者读到它会去重下/重撤。
+          // 现在只说两件事：没有重报，以及**账上状态不确定**（这是唯一确定的事实）。
+          return `未重报：${state.fail_detail}。`
+            + '账上状态不确定（撤单可能已被受理），请到委托列表确认后再决定'
         case 'cancel_filled':
           // 原因由事件带进来：这一分支同时承接「被成交吃掉」与「已撤但余量为 0」，
           // 两者账上事实不同（前者成交了、后者没有），不能共用一句含混的文案

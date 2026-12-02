@@ -4,6 +4,16 @@ import type {
   TimelineBucket, SetLevelResult, FlushResult,
 } from '@/types/api'
 
+/**
+ * 日志**全文件扫描**类端点的超时覆盖（#572）。
+ *
+ * `/api/logs/stats|aggregate|timeline` 在服务端做无界全文件扫描（`read_content(...)`），
+ * 7×24 运行下日志可能很大，10s 默认超时会在客户端先放弃而服务端还在扫——既误报失败，
+ * 又让 dzweb 的单一 IO 线程继续背着这次扫描（ADR 0043）。因此这三处显式放宽。
+ * 普通的 `/files`、`/content`、`/tail`（有 offset/limit 上界）仍用默认 10s。
+ */
+export const LOG_SCAN_TIMEOUT_MS = 60_000
+
 export const logsApi = {
   files: (params?: { logger?: string; date?: string; limit?: number; offset?: number }) => {
     const query = new URLSearchParams()
@@ -42,7 +52,7 @@ export const logsApi = {
     if (params.from) query.set('from', params.from)
     if (params.to) query.set('to', params.to)
     if (params.logger) query.set('logger', params.logger)
-    return api.get<LogStats>(`/api/logs/stats?${query.toString()}`)
+    return api.get<LogStats>(`/api/logs/stats?${query.toString()}`, { timeoutMs: LOG_SCAN_TIMEOUT_MS })
   },
 
   aggregate: (params: { file: string; level?: string; limit?: number }) => {
@@ -50,14 +60,14 @@ export const logsApi = {
     query.set('file', params.file)
     query.set('level', params.level ?? 'error')
     query.set('limit', String(params.limit ?? 20))
-    return api.get<LogAggregate[]>(`/api/logs/aggregate?${query.toString()}`)
+    return api.get<LogAggregate[]>(`/api/logs/aggregate?${query.toString()}`, { timeoutMs: LOG_SCAN_TIMEOUT_MS })
   },
 
   timeline: (params: { file: string; bucket?: string }) => {
     const query = new URLSearchParams()
     query.set('file', params.file)
     query.set('bucket', params.bucket ?? 'minute')
-    return api.get<TimelineBucket[]>(`/api/logs/timeline?${query.toString()}`)
+    return api.get<TimelineBucket[]>(`/api/logs/timeline?${query.toString()}`, { timeoutMs: LOG_SCAN_TIMEOUT_MS })
   },
 
   setLevel: (targets: string[], level: string) =>

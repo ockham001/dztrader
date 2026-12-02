@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
+import { ApiTimeoutError } from '@/api/client'
+import { isFrameNotWrittenStatus } from '@/composables/orderReprice'
 import {
   TD_ACCOUNT_ERROR_TEXT,
   TD_ACCOUNT_ERROR_FALLBACK,
   TD_ACCOUNT_NETWORK_ERROR_TEXT,
+  TD_ACCOUNT_REQUEST_TIMEOUT_TEXT,
   tdAccountErrorCodeOf,
   tdAccountErrorStatusOf,
   tdAccountErrorText,
@@ -113,5 +116,29 @@ describe('tdAccountServerErrorText（有响应但不带 code 的基础设施失�
     expect(tdAccountServerErrorText(403)).toBe(TD_ACCOUNT_ERROR_TEXT.admin_required)
     expect(tdAccountServerErrorText(418)).toBe(TD_ACCOUNT_ERROR_FALLBACK)
     expect(tdAccountServerErrorText(undefined)).toBe(TD_ACCOUNT_ERROR_FALLBACK)
+  })
+})
+
+describe('请求超时（#572）：必须落进「结果不明」分支，不得被当成 HTTP 状态', () => {
+  it('ApiTimeoutError 的 status 是 undefined —— #557 的对账判据依赖这一点', () => {
+    // 契约 webui-ws §5 第 19 条 / orderReprice.isFrameNotWrittenStatus：
+    // 「账上原封不动」只能由预检拒绝断言。若超时带一个数字 status（哪怕 408），
+    // 就会被误判成「确定未写帧」→ UI 敢断言原委托还挂着 → 操作者重下 → 双敞口。
+    const error = new ApiTimeoutError(10_000)
+    expect(tdAccountErrorStatusOf(error)).toBeUndefined()
+    expect(tdAccountErrorCodeOf(error)).toBeUndefined()
+  })
+
+  it('账户写操作的超时文案不得说「无法连接服务器」（它可能已被受理）', () => {
+    // status === undefined 原先只意味着「没连上」，重试安全；有了请求超时之后，
+    // 它也意味着「连上了、一直没回」——写端点可能已生效。共用网络文案会诱导重做。
+    expect(TD_ACCOUNT_REQUEST_TIMEOUT_TEXT).not.toBe(TD_ACCOUNT_NETWORK_ERROR_TEXT)
+    expect(TD_ACCOUNT_REQUEST_TIMEOUT_TEXT).toContain('可能已被受理')
+  })
+
+  it('isFrameNotWrittenStatus 对超时不放行', () => {
+    const error = new ApiTimeoutError(10_000)
+    const status = tdAccountErrorStatusOf(error)
+    expect(isFrameNotWrittenStatus(status)).toBe(false)
   })
 })
