@@ -132,7 +132,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/td/trading_accounts` | 资金列表（全部已登记账户，各账户锚点日，不分页） | 直查交易库 |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态转 `Cancelled`，契约 webui-ws §2.5），见 §2.9.13 |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
 | POST `/api/td/accounts` | 添加交易账户配置（admin） | → `TD_REQ_MODIFY_CONFIG{AddAccount}`（契约 td-config §2.1/§3）；生效信号 = `RTN_TD_CONFIG` |
@@ -622,7 +622,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
-| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态转 `Cancelled`，契约 webui-ws §2.5），见契约 td-data-sync §7「撤单」 |
+| POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin）。路径 `order_id` = **既有**平台委托编号（不分配新编号） | → `TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（同 `order_id`，状态**离开可撤集合**——正常是转 `Cancelled`，在途成交则转 `AllTraded`；契约 webui-ws §5 第 18 条），见契约 td-data-sync §7「撤单」 |
 
 **路径参数**：`order_id` = 平台委托编号，正整数（值域 `DzOrderId` = int64）；非整数 / 非正 / 超值域 → 400 `{"error":"bad request"}`（不带 `code`）。
 
@@ -646,7 +646,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
    - 写通道不可用：503 `{"error":"shm writer not available"}`（不带 `code`）。
 5. 写帧失败：503 `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态转 `Cancelled`**（异步，无独立确认帧；契约 td-data-sync §7）。
+**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态离开可撤集合**（正常结局是转 `Cancelled`；若撤单在途时该单被成交吃掉则转 `AllTraded`，两者都表示已无未成交余量，前端均据此收口等待态。异步，无独立确认帧；契约 td-data-sync §7、webui-ws §5 第 18 条）。
 
 **不可撤 / 未知委托编号**（`order_id` 不存在 / 不属于该账户 / 不是当日委托 / **外部单**）：
 
@@ -754,4 +754,4 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
   - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。
-  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` 终态（`Cancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
+  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。

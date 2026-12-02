@@ -89,3 +89,56 @@ describe('tdApi 交易数据端点（契约 rest §2.9）', () => {
       .toBe('/api/td/trading_accounts?accounts=acc_b%2Cacc_a')
   })
 })
+
+// 撤单端点（#556；契约 rest §2.9.13）：路径含**既有** order_id（不分配新编号），
+// 请求体只带路由用的 account_id，成功响应只有 `{ok:true}`（不等柜台结果）。
+describe('tdApi 手工撤单端点（契约 rest §2.9.13）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function stubFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response('{}', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('cancelOrder 打 /api/td/orders/{order_id}/cancel（POST，不是下单端点）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.cancelOrder(42, { account_id: 'acc_a' })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/42/cancel')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST')
+  })
+
+  it('请求体只带 account_id（不重复发送 order_id，也不带状态等会话信息）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.cancelOrder(42, { account_id: 'acc_a' })
+
+    expect((fetchMock.mock.calls[0][1] as RequestInit).body).toBe('{"account_id":"acc_a"}')
+  })
+
+  it('order_id 走路径而非 query，且原样拼接（大编号不被截断/格式化）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.cancelOrder(9007199254, { account_id: 'acc_a' })
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/9007199254/cancel')
+  })
+
+  it('非法 order_id 原样发出，交服务端 400 裁决——前端不静默规制（否则可能撤错单）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.cancelOrder(42.7, { account_id: 'acc_a' })
+
+    // 不 trunc 成 42：撤回一笔别的单比让请求失败危险得多
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/42.7/cancel')
+  })
+})

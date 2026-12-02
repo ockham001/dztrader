@@ -219,6 +219,10 @@ describe('DashboardView', () => {
     // #509 资金状态列读 tdAccounts 行镜像：网关进程按 Running 造镜像，账户才有「会话」
     // （进程没跑时状态列一律「未启动」，与真实页面一致）
     useProcessStore().applyProcessStatus({ name: 'dztd_ctp', state: 'Running', pid: 1 })
+    // 撤单入口仅 admin（契约 rest §2.9.13 预检 1 是权威边界，这里是界面层收敛）：
+    // 默认以 admin 身份跑，撤单相关用例才有入口可断言。
+    localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
+    useAuthStore().restoreUser()
   })
 
   afterEach(() => {
@@ -712,6 +716,92 @@ describe('DashboardView', () => {
     expect(empty).toContain('交易数据暂不可用')
     expect(empty).not.toContain('无挂单')
     w.unmount()
+  })
+
+  // ===== 双击撤单（#556；与「交易数据」页委托 tab 行为一致）=====
+
+  it('双击委托行打开撤单对话框，显示该单完整信息', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 42, instrument_id: 'rb2601', status: 'NotTraded' }),
+    ]))
+    const w = await mountDashboard()
+
+    await w.get('.dashboard-panel--orders tbody tr').trigger('dblclick')
+    await flushPromises()
+
+    const dialog = w.find('[role="dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('rb2601')
+    expect(dialog.text()).toContain('42')
+    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('键盘等效：委托行可聚焦，按 Enter 与双击一致', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 42 }),
+    ]))
+    const w = await mountDashboard()
+
+    const rowEl = w.get('.dashboard-panel--orders tbody tr')
+    expect(rowEl.attributes('tabindex')).toBe('0')
+
+    await rowEl.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+
+    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('行内另有可发现的撤单入口（双击不可键盘化）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+    const w = await mountDashboard()
+
+    const entry = w.find('[data-test="dashboard-order-cancel-entry"]')
+    expect(entry.exists()).toBe(true)
+    expect(entry.element.tagName).toBe('BUTTON')
+
+    await entry.trigger('click')
+    await flushPromises()
+    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('不可撤的单双击也打开对话框并说明原因（不是点了没反应）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 42, status: 'AllTraded', volume_traded: 10 }),
+    ]))
+    const w = await mountDashboard()
+
+    await w.get('.dashboard-panel--orders tbody tr').trigger('dblclick')
+    await flushPromises()
+
+    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    expect(w.find('[data-test="cancel-order-blocked"]').text()).toContain('已全部成交')
+    w.unmount()
+  })
+
+  it('普通用户（非 admin）双击委托行不打开撤单对话框', async () => {
+    // 本用例临时降级角色：结束后立即复原，避免后续用例依赖用例顺序
+    localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
+    useAuthStore().restoreUser()
+    try {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([order({ order_id: 42 })]))
+      const w = await mountDashboard()
+
+      const rowEl = w.get('.dashboard-panel--orders tbody tr')
+      expect(rowEl.attributes('tabindex')).toBeUndefined()
+      expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+
+      await rowEl.trigger('dblclick')
+      await flushPromises()
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      w.unmount()
+    } finally {
+      localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
+      useAuthStore().restoreUser()
+    }
   })
 
   it('「仅挂单」复选框过滤到未成交/部分成交', async () => {

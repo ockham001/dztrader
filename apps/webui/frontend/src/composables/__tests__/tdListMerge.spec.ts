@@ -32,6 +32,57 @@ const numKey = (r: Row): number => r.id
 /** 成交口径：字符串业务键 */
 const strKey = (r: Row): string => r.tag
 
+describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws §5 第 18 条）', () => {
+  /**
+   * 这一条守的是**外部单边界**：外部单的 `strategy_id` 在 REST 行里归一为 `/external`，
+   * 但 WS `td_order_report` 对外部单**不回填该保留值**（空串）。若按第 8 条「同键 seq 大者胜」
+   * 机械覆盖，一条空串的增量就会把基线里的 `/external` 洗成空串——而撤单入口正是按
+   * 「`/external` 或空串」判外部单的，表面上仍不可撤（判据含空串），但**策略列的展示**已经
+   * 变成空白，操作者再也看不出来这笔单是别的终端下的。
+   *
+   * 处理：保留旧的非空 `strategy_id`，其余字段仍按 seq 大者胜。
+   */
+  interface StrategyRow extends Row {
+    strategy_id: string
+  }
+
+  function srow(id: number, strategyId: string, overrides: Partial<StrategyRow> = {}): StrategyRow {
+    return { ...row(id), strategy_id: strategyId, ...overrides }
+  }
+
+  it('新行 strategy_id 为空串时，保留基线已有的非空值', () => {
+    const base = srow(1, '/external', { seq: 10 })
+    const incoming = srow(1, '', { seq: 20 })
+    const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
+
+    expect(merged).toHaveLength(1)
+    expect(merged[0].strategy_id).toBe('/external')
+    // 其余字段仍按 seq 大者胜（不因为保 strategy_id 就把整行丢掉）
+    expect(merged[0].seq).toBe(20)
+  })
+
+  it('新行 strategy_id 非空时正常覆盖（策略名改写要能生效）', () => {
+    const base = srow(1, '/manual', { seq: 10 })
+    const incoming = srow(1, 'stg_demo', { seq: 20 })
+    const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
+
+    expect(merged[0].strategy_id).toBe('stg_demo')
+  })
+
+  it('基线本身是空串时，新行的非空值照常写入（不能把空串当成"要保留"）', () => {
+    const base = srow(1, '', { seq: 10 })
+    const incoming = srow(1, '/manual', { seq: 20 })
+    const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
+
+    expect(merged[0].strategy_id).toBe('/manual')
+  })
+
+  it('行上没有 strategy_id 字段时原样走 seq 大者胜（守卫不引入跨域假设）', () => {
+    const merged = mergeTdRows([row(1, { seq: 10 })], [row(1, { seq: 20, tag: 'new' })], 100, numKey)
+    expect(merged[0].tag).toBe('new')
+  })
+})
+
 describe('mergeTdRows · 去重与 seq 大者胜（契约 webui-ws §5 第 8 条）', () => {
   it('同业务键只在 seq 更大时覆盖，与到达顺序无关', () => {
     const newer = row(1, { seq: 20, tag: 'newer' })

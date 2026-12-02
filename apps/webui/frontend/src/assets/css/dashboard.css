@@ -316,6 +316,22 @@
   color: var(--text-tertiary);
 }
 
+/* ===== 委托行内「撤单」入口（#556）=====
+   面板行高由 dense table 决定，行内小按钮不得撑高整行（会把面板撑出滚动条）。
+   只压**高度**：字号沿用 `.ds-btn--sm` 的 `--body-sm-font-size`（12px）——降到 10px 会越过
+   设计系统的正文档下限（Micro 档只给顶栏 chrome / 时间戳 / 状态徽章，见 DESIGN.md「Typography」）。 */
+.dashboard-panel .ds-table .dashboard-order-cancel {
+  height: 20px;
+  padding: 0 var(--spacer-6);
+}
+
+/* 委托行可聚焦（键盘 Enter 撤单，与「交易数据」页委托 tab 同一语义）：
+   聚焦环的颜色/宽度由全站 `:focus-visible` 规则负责（layout.css，#332），这里只内缩 offset——
+   行在 `overflow: hidden` 的面板滚动容器内，外环会被裁成开口框（同 `.app-shell__main` 先例）。 */
+.dashboard-panel .ds-table tbody tr[tabindex]:focus-visible {
+  outline-offset: -2px;
+}
+
 /* ===== 委托标签药丸（紧凑圆角，仅面板内） ===== */
 /* #349：本段只留**形态**（尺寸/圆角/字重）；**状态色配色交给 components.css 的
    `.ds-tag--*`** —— 它们现在用 `-surface-l1` 底 + `-on-surface` 文字，浅深两套都过 4.5:1。

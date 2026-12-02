@@ -196,11 +196,14 @@ describe('#332 全站 :focus-visible 环', () => {
     }
   })
 
-  it('刻意内缩的环逐条列出（贴视口顶的顶栏按钮），新增内缩会让本条红', () => {
-    // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。当前只有顶栏两枚图标按钮
-    // 需要内缩：28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px，外环 4px 净空里的上半圈
-    // 会被 `.app-shell__workspace` 的 overflow 切掉，真机上是开口的「[」形。
-    // 内缩在这里无对比度代价（背景 transparent，环压在顶栏底色上）。
+  it('刻意内缩的环逐条列出（贴视口顶的顶栏按钮 + 表格内容行），新增内缩会让本条红', () => {
+    // 全站环在外侧；内缩是**例外**，必须逐条列出并可解释。两类共四处：
+    // (1) 顶栏两枚图标按钮：28px 按钮居中在 32px 顶栏里，上沿距视口 1.5px，外环 4px
+    //     净空里的上半圈会被 `.app-shell__workspace` 的 overflow 切掉，真机上是开口的「[」形。
+    //     内缩在这里无对比度代价（背景 transparent，环压在顶栏底色上）。
+    // (2) 两张表的内容行（#556 委托行）：行在 table / 虚拟滚动容器的 overflow: hidden 里，
+    //     外环同样被裁成开口框。行的底色是表格底色，环压在页面底上（14.23–17.93:1 浅 /
+    //     8.23–14.23:1 深），因此内缩同样无对比度代价——与「深色填充控件」那条红线的区别正在于此。
     // 若有人给深色填充的控件也加内缩，本条会红 —— 那正是 1.18:1 那类问题的入口。
     const inset: string[] = []
     for (const file of [...cssFiles, ...collectFiles(SRC_ROOT, '.vue')]) {
@@ -221,18 +224,28 @@ describe('#332 全站 :focus-visible 环', () => {
         })
       }
     }
-    // 逐条精确 pin（含文件）：两处内缩的**作者态焦点环**，都是「贴视口/容器边缘、
-    // 背景 transparent」的图标按钮，内缩没有对比度代价。
+    // 逐条精确 pin（含文件）：内缩是**例外**，必须逐条列出并可解释。
     // 用精确字符串而非 stringContaining，是为了让「新增一处内缩」和「挪动已有内缩」
     // 都必然失败——漏掉后者时，内缩可能被复制到深色填充的控件上而没人发现（那正是
     // 1.18:1 那类问题的入口）。
+    //
+    // 分两类，理由不同：
+    // (a) **贴视口顶的图标按钮**（顶栏两枚）：28px 按钮居中在 32px 顶栏里，外环上半圈被
+    //     overflow 切掉；背景 transparent，内缩无对比度代价。
+    // (b) **表格内容行**（#556 的两处委托行）：行本身是内容而非控件，外环会被表格/虚拟滚动
+    //     容器的 `overflow: hidden` 裁成开口框。与 (a) 的关键差别是：行的背景是表格底色
+    //     （--bg-card / --bg-base-default），环压在**页面底**上（实测 14.23–17.93:1 浅 /
+    //     8.23–14.23:1 深），而不是压在深色填充控件上——所以内缩在这里同样没有对比度代价。
+    //     若将来给深色填充的行内块加内缩，本条依然会红，那正是要拦的情形。
     //
     // 注：`.app-shell__main` 也内缩，但它不是「焦点环」规则——它只改 UA 环的 offset
     // （正文整块聚焦时免得把整页框起来），环的颜色/宽度仍走全站规则。它由
     // AppShellLandmarks.spec.ts 单独守着，不属本清单。
     expect(inset.sort()).toEqual([
+      'assets/css/dashboard.css: .dashboard-panel .ds-table tbody tr[tabindex]:focus-visible',
       'assets/css/layout.css: .topbar__theme:focus-visible',
       'components/layout/Topbar.vue: .topbar__notify:focus-visible',
+      'components/trading/OrdersTab.vue: .td-order:focus-visible',
     ])
   })
 

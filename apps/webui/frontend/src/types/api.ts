@@ -174,6 +174,17 @@ export interface TdPlaceOrderResponse {
   order_id: number
 }
 
+/**
+ * `POST /api/td/orders/{order_id}/cancel` 请求体（契约 rest §2.9.13）：**只有** `account_id`，
+ * 用作帧的路由与归属键。`order_id` 在路径里（既有平台编号，不分配新编号），因此不出现在 body。
+ *
+ * 服务端**不与委托归属交叉校验**这个账户（不查库）：未知/错配由 td 网关本地失败处置，
+ * 可观察结果就是「没有回报」——前端靠等待超时收口（契约 rest §2.9.13「未知委托编号」）。
+ */
+export interface TdCancelOrderBody {
+  account_id: string
+}
+
 // ===== Authentication =====
 export interface LoginRequest {
   username: string

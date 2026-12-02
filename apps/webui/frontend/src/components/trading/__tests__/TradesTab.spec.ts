@@ -334,6 +334,28 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     wrapper.unmount()
   })
 
+  // ===== 双击语义的唯一性（#556）=====
+  // 同一页面（交易数据页）里出现了两张表：委托 tab 双击 = 撤单，成交 tab 双击**不做任何事**。
+  // 成交是既成事实，双击它只能意味着「撤原单」，那是容易误操作的语义，因此刻意不给动作。
+
+  it('双击成交行不做任何动作（不打开撤单对话框，行也不可聚焦）', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 'T1' })]))
+    const wrapper = mount(TradesTab)
+    await flushPromises()
+
+    const rowEl = wrapper.find('.td-trade')
+    expect(rowEl.exists()).toBe(true)
+    // 不可聚焦 = 不存在「按 Enter 也做点什么」的暗示
+    expect(rowEl.attributes('tabindex')).toBeUndefined()
+
+    await rowEl.trigger('dblclick')
+    await nextTick()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('卸载时清理 store 定时器（离开页面后不再请求）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue({ available: false, reason: 'busy' })
     const wrapper = mount(TradesTab)

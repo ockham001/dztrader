@@ -25,6 +25,7 @@ import {
 import { formatAgeAgo } from '@/composables/format'
 import { formatTdAvgPrice, formatTdPrice, formatTdTime, tdOrderStatusText } from '@/composables/tdOrderView'
 import { closePrefillFromPosition } from '@/composables/orderTicket'
+import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import { useOrderTicket } from '@/composables/useOrderTicket'
 import { useMarketSourcesStore } from '@/stores/marketSources'
 import { useTdPositionsStore } from '@/stores/tdPositions'
@@ -33,6 +34,7 @@ import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useAuthStore } from '@/stores/auth'
 import { useNotifyStore } from '@/stores/notify'
+import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import type { TdOrderRow } from '@/types/generated'
 
 const marketSourcesStore = useMarketSourcesStore()
@@ -350,7 +352,8 @@ async function onRefreshFunds(accountId: string): Promise<void> {
 // === 委托面板：真实数据（#523；契约 rest §2.9.3 / webui-ws §2.5）===
 // 数据源 = `stores/tdOrders`（REST 基线 + WS `td_order_report` 增量 + 约 10Hz 批量合并），
 // 与「交易数据」页的委托列表是**同一个 store**，不另建链路。
-// 仍是只读展示：不含下单/撤单/改价（那些还缺后端链路，见 #523「明确不做」）。
+// 展示仍是只读；唯一的写动作是**撤单**（#556：双击/Enter/行内按钮 → 撤单对话框）。
+// 下单与改价不在这里：下单是独立的非模态浮窗（#554），改价是撤单对话框上的后续增强（#557）。
 // 报表字段按契约 §2.9.3：价格用行内 `price_decimals`、时间用距午夜秒数（不做时区转换）。
 const ordersStore = useTdOrdersStore()
 
@@ -406,6 +409,30 @@ interface OrderPanelRow {
 }
 
 const PLACEHOLDER = '—'
+
+/**
+ * 撤单对话框（#556）：与「交易数据」页的委托 tab **共用同一个 composable**，因此两处的
+ * 「哪一行能双击 / 打开哪一笔 / 关掉什么」是同一份语义（票面要求两处行为一致）。
+ *
+ * **仅 admin**（契约 rest §2.9.13 预检 1 回 403 是权威边界，这里只是界面层收敛）：
+ * `canCancel` 也由该 composable 提供，**不在这里另写一份 `authStore.isAdmin`**——两份判定
+ * 迟早只改一处，就会出现「仪表盘能撤、交易数据页不能」的错位。
+ */
+const cancelDialog = useOrderCancelDialog()
+const canCancel = cancelDialog.canCancel
+
+/**
+ * 双击 / Enter / 行内按钮的**唯一入口**。
+ *
+ * 不做可撤过滤：不可撤的单也必须能打开——**「为什么不可撤」只能在对话框里说**
+ * （票面：不给灰按钮让人猜）。参数是 `order_id`，由 composable 从 store 现查活行，
+ * 因此撤单结果经 WS 推送到达时对话框里的状态会自动更新。
+ */
+function openCancelDialog(orderId: number): void {
+  if (!canCancel.value) return
+  const row = ordersStore.rows.find(item => item.order_id === orderId)
+  if (row) cancelDialog.open(row)
+}
 
 const orderRows = computed<OrderPanelRow[]>(() =>
   ordersStore.rows.slice(0, 200).map((row) => {
@@ -1024,10 +1051,26 @@ onUnmounted(() => {
                     <th>均价</th>
                     <th>时间</th>
                     <th>状态</th>
+                    <!-- 行内「撤单」入口（仅 admin）：双击不可键盘化，因此除 tabindex+Enter 外
+                         另给一个可被发现的操作列（票面「行内另有可发现的『撤单』入口」）。 -->
+                    <th v-if="canCancel">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="ord in visibleOrderRows" :key="ord.orderId" :class="ord.rowClass">
+                  <!-- 双击 = 撤单对话框（#556）。行不是控件，双击是便捷路径；键盘等效 =
+                       tabindex + Enter，另由行内「撤单」按钮提供可发现入口。
+                       与「交易数据」页委托 tab 共用 useOrderCancelDialog，语义只有一份。 -->
+                  <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「撤单」按钮共同提供（#549 user story 18） -->
+                  <tr
+                    v-for="ord in visibleOrderRows"
+                    :key="ord.orderId"
+                    :class="ord.rowClass"
+                    :tabindex="canCancel ? 0 : undefined"
+                    :title="canCancel ? '双击或按 Enter 撤单' : undefined"
+                    data-test="dashboard-order-row"
+                    @dblclick="openCancelDialog(ord.orderId)"
+                    @keydown.enter.self="openCancelDialog(ord.orderId)"
+                  >
                     <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">
                       <span class="order-status-icon" :class="`order-status-icon--${ord.icon}`">{{ ord.icon === 'filled' ? '✓' : ord.icon === 'cancelled' ? '✗' : ord.icon === 'rejected' ? '✗' : '◷' }}</span>
                       {{ ord.contract }}
@@ -1043,17 +1086,34 @@ onUnmounted(() => {
                       <span v-if="ord.tagClass" class="ds-tag dashboard-panel__tag" :class="ord.tagClass">{{ ord.tagText }}</span>
                       <span v-else class="ds-tag dashboard-panel__tag dashboard-panel__tag--muted">{{ ord.tagText }}</span>
                     </td>
+                    <td v-if="canCancel" class="cell-center">
+                      <button
+                        type="button"
+                        class="ds-btn ds-btn--ghost ds-btn--sm dashboard-order-cancel"
+                        data-test="dashboard-order-cancel-entry"
+                        :aria-label="`撤单 ${ord.contract}（委托号 ${ord.orderId}）`"
+                        title="打开撤单对话框"
+                        @click.stop="openCancelDialog(ord.orderId)"
+                      >撤单</button>
+                    </td>
                   </tr>
                   <!-- 空态：五态互斥（降级 / 加载中 / 加载失败 / 委托未知 / 暂无委托），
                        与持仓/资金面板同一判定逻辑；不显示假数据（#530 M2）。 -->
                   <tr v-if="visibleOrderRows.length === 0">
-                    <td colspan="9" class="cell-muted cell-center" data-test="orders-empty">
+                    <td :colspan="canCancel ? 10 : 9" class="cell-muted cell-center" data-test="orders-empty">
                       {{ orderEmptySlotText }}
                     </td>
                   </tr>
                 </tbody>
               </table>
             </div>
+
+            <!-- 撤单对话框（#556）：与「交易数据」页委托 tab 是同一组件、同一 composable。
+                 目标行按 order_id 从 store 现查，因此撤单结果经 WS 推送到达时这里自动更新。 -->
+            <CancelOrderDialog
+              :order="cancelDialog.selectedOrder.value"
+              @close="cancelDialog.close()"
+            />
           </div>
         </div>
       </div>
