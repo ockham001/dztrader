@@ -271,6 +271,24 @@ describe('终端式逐行布局（#554 用户第二轮验收：参考交易终�
     expect(wrapper.get('[data-test="order-ticket-quotes"]').findAll('.order-ticket__quote-label')
       .map(node => node.text())).toEqual(['涨停', '卖一', '最新', '买一', '跌停'])
   })
+
+  it('源文本守卫：三列网格与「标签列=1 / 控件列=2 / 行情梯跨 3..7 行」的落位约定', () => {
+    // jsdom 不算样式，只能钉源文本：删掉显式列位或 grid-row 跨行，测试即红（守上一轮
+    // 「控件漂到行情列」的回归）。
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), '..', 'OrderTicketPanel.vue'),
+      'utf8',
+    )
+    const block = (selector: string): string => {
+      const start = source.indexOf(selector)
+      expect(start, selector).toBeGreaterThan(-1)
+      return source.slice(start, source.indexOf('}', start))
+    }
+    expect(block('.order-ticket__grid {')).toContain('grid-template-columns: max-content minmax(0, 1fr) max-content')
+    expect(block('.order-ticket__label {')).toContain('grid-column: 1')
+    expect(block('.order-ticket__control {')).toContain('grid-column: 2')
+    expect(block('.order-ticket__quotes {')).toContain('grid-row: 3 / span 5')
+  })
 })
 
 describe('账户下拉（#554 AC + 用户验收：未就绪账户一并列出、标原因、不可选）', () => {
@@ -327,13 +345,18 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
 
   it('合约旁展示交易所（由持仓/委托行推断；未知合约显示占位「—」）', async () => {
     const wrapper = await mountPanel()
-    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('—')
+    expect(wrapper.get('[data-test="order-ticket-exchange-value"]').text()).toBe('—')
 
     await wrapper.get('[data-test="order-ticket-instrument"]').setValue('rb2701')
-    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('SHFE')
+    expect(wrapper.get('[data-test="order-ticket-exchange-value"]').text()).toBe('SHFE')
 
     await wrapper.get('[data-test="order-ticket-instrument"]').setValue('zz9999')
-    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toBe('—')
+    expect(wrapper.get('[data-test="order-ticket-exchange-value"]').text()).toBe('—')
+  })
+
+  it('交易所 chip 有可访问名（重构后仍需读屏可懂）', async () => {
+    const wrapper = await mountPanel()
+    expect(wrapper.get('[data-test="order-ticket-exchange"]').text()).toContain('交易所')
   })
 
   it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {

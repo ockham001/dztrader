@@ -12,11 +12,12 @@
  * 的常规形态重排：
  * - 账户下拉**同时列出未就绪账户**（禁用项 + 原因），不再有单独的说明段落；
  * - 方向改成**红（买）/ 绿（卖）单选按钮**，提交按钮跟随方向同色；
- * - 加一行**行情占位**（涨停 / 卖一 / 最新 / 买一 / 跌停）：本系统未接入行情，值恒为占位
- *   「—」，位置留给后续行情接入，不编造数据；
+ * - 右列加**行情梯**（涨停 / 卖一 / 最新 / 买一 / 跌停，与「合约…价格」五行对齐）：本系统
+ *   未接入行情，值恒为占位「—」，位置留给后续行情接入，不编造数据；
  * - 去掉平昨提示、价格小数位参考、持仓截面整块与常驻状态行；回报结果走**瞬态 toast**
  *   （成功/拒单/超时），面板本身保持干净；
- * - 浮窗宽度收窄到 360（高度仍由内容决定，`ORDER_TICKET_WINDOW_SIZE` 只提供夹屏标称高度）。
+ * - 布局改为交易终端式「左标签 + 右控件 + 右侧行情梯」；浮窗宽度 400（高度仍由内容决定，
+ *   `ORDER_TICKET_WINDOW_SIZE` 只提供夹屏标称高度）。
  * 决策记录见 issue #554 的验收反馈评论。
  *
  * ## 关键行为（票面硬约束）
@@ -385,7 +386,7 @@ function onFormKeydown(event: KeyboardEvent): void {
       </div>
 
       <label class="order-ticket__label" :for="fieldId('instrument')">合约</label>
-      <div class="order-ticket__control order-ticket__control--instrument">
+      <div class="order-ticket__control">
         <div class="ds-input order-ticket__instrument">
           <input
             :id="fieldId('instrument')"
@@ -400,8 +401,12 @@ function onFormKeydown(event: KeyboardEvent): void {
             <option v-for="candidate in instrumentCandidates" :key="candidate" :value="candidate" />
           </datalist>
         </div>
-        <!-- 交易所从持仓/委托行推断；未知合约显示占位「—」，不猜 -->
-        <span class="ds-input order-ticket__exchange" data-test="order-ticket-exchange">{{ exchange ?? '—' }}</span>
+        <!-- 交易所从持仓/委托行推断；未知合约显示占位「—」，不猜。代码最长 5 字符（CFFEX），
+             chip 按内容取宽（min-width 保证「—」时也有稳定占位宽度），溢出裁剪兜底。 -->
+        <span class="ds-input order-ticket__exchange" data-test="order-ticket-exchange">
+          <span class="order-ticket__sr-only">交易所：</span>
+          <span data-test="order-ticket-exchange-value">{{ exchange ?? '—' }}</span>
+        </span>
       </div>
 
       <span :id="fieldId('direction-label')" class="order-ticket__label">买卖</span>
@@ -533,8 +538,8 @@ function onFormKeydown(event: KeyboardEvent): void {
 
 <style scoped>
 /* 交易终端式逐行布局（#554 用户第二轮验收：参考截图的「左标签 + 右控件 + 右侧行情梯」）。
-   行高统一 32px（ds-input / Dropdown 的既有高度），行距 8px；标签列宽自适应、控件列吃掉
-   剩余宽度、行情列按内容收窄。所有值走 token。 */
+   三列：标签列宽自适应、控件列吃掉剩余宽度、行情列按内容收窄；行间距 spacer-6（6px），
+   控件行高沿用 ds-input / Dropdown 的 32px。所有值走 token。 */
 .order-ticket {
   display: flex;
   flex-direction: column;
@@ -567,7 +572,7 @@ function onFormKeydown(event: KeyboardEvent): void {
   min-width: 0;
 }
 
-/* 合约输入框吃掉控件列，交易所 chip 用固定窄宽（换行逃避：交易所代码最多 4 字符） */
+/* 合约输入框吃掉控件列，交易所 chip 宽度按内容（最长 5 字符 CFFEX），不挤压输入框 */
 .order-ticket__instrument {
   flex: 1;
   min-width: 0;
@@ -576,8 +581,11 @@ function onFormKeydown(event: KeyboardEvent): void {
 .order-ticket .order-ticket__exchange {
   flex: 0 0 auto;
   justify-content: center;
-  width: var(--spacer-40);
+  min-width: var(--spacer-40);
+  max-width: var(--spacer-64);
   padding: 0 var(--spacer-4);
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-secondary);
   font-family: var(--font-family-metric);
   font-size: var(--body-xs-font-size);
@@ -586,7 +594,10 @@ function onFormKeydown(event: KeyboardEvent): void {
   white-space: nowrap;
 }
 
-/* 行情梯：网格第三列，从「合约」行跨到「价格」行（五行一一对齐） */
+/* 行情梯：网格第三列，从「合约」行跨到「价格」行。
+   已知近似：五行按 1fr 等分，而表单「买卖」行因单选框略高（桌面 36px vs 其余 32px），
+   逐行中心误差 ≤2px（光标/粗指针下更大）——桌面视觉可接受，故不引入 subgrid/逐行摆位
+   的复杂度（回归风险高于 2px 收益）。 */
 .order-ticket__quotes {
   grid-column: 3;
   grid-row: 3 / span 5;
