@@ -35,8 +35,8 @@
 只变异「改了就该有测试变红」的位置：
   - 比较运算符翻转：`>` ↔ `>=`、`<` ↔ `<=`、`===` ↔ `!==`、`>` → `<`
   - 布尔字面量翻转：`true` ↔ `false`
-  - return 表达式替换：`return X` → `return X && false`（对布尔）或 `return 0`（对数值）
-  - 早返回短路：`if (...) return` 的条件取反
+  - return 表达式短路：`return X` → `return X && false`（只在 X 读起来像布尔判定时）
+  - 布尔字面量翻转：判定位置的 `true` ↔ `false`
 
 **不做**的变异（会产生大量等价变异，把信号淹掉）：字符串字面量、数字常量的 ±1、
 导入/格式/注释。
@@ -64,7 +64,9 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import re
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -140,12 +142,35 @@ def find_mutations(source: str) -> list[Mutation]:
                     out.append(Mutation(idx, line, line.replace(lit, flipped, 1), "bool-flip"))
                     break
 
-        # 2) 比较运算符翻转（仅在判定行）
-        if DECISION_HINT.search(stripped):
+        # 2) 比较运算符翻转（仅在判定行）。
+        #
+        # **必须排除类型标注与泛型实参**：`row: Pick<TdOrderRow, 'volume' | 'volume_traded'>,`
+        # 这一行含 `>`，把它翻成 `>=` 得到的是**语法错误**——测试"红"是因为代码编译不过，
+        # 不是因为它抓到了行为错。这类假"被杀死"会虚高判别力（首版实测 3 处）。
+        # 判据：签名/类型位置的行（含 `Pick<`、`<>` 泛型、`: SomeType`、参数列表里没有
+        # 判定语境）不参与比较符变异。
+        is_type_position = bool(
+            re.search(r"\bPick<|: *[A-Z]\w*<|<[A-Z]\w*(?:,|>)", line)
+            or (stripped.startswith(("row:", "const ", "let ")) and "=" not in stripped)
+        )
+        # 箭头函数的 `=>` 里也有 `>`——把它翻成 `=>=` 是语法错误，不是行为变异（实测占
+        # 20%：104 个真实文件里 1811 个候选有 376 个是这种垃圾）。同理排除 `<=`/`>=` 之外的
+        # 泛型闭合、以及字符串里的符号。
+        has_arrow = "=>" in line
+        if DECISION_HINT.search(stripped) and not is_type_position:
             for op, flip in COMPARISON_FLIPS:
-                if op in line:
-                    out.append(Mutation(idx, line, line.replace(op, flip, 1), f"cmp {op}->{flip}"))
-                    break  # 每行只取第一处比较符，控制变异总数
+                idx_op = line.find(op)
+                if idx_op < 0:
+                    continue
+                # `=>` 中的 `>`：该位置前面紧邻 `=`
+                if op == ">" and idx_op > 0 and line[idx_op - 1] == "=":
+                    continue
+                # `>=` 若其实是 `=>` 的一部分（`... >=` 不会出现，但 `=>=` 会出现）
+                if has_arrow and line[max(0, idx_op - 1):idx_op + len(op) + 1].startswith("=>"):
+                    continue
+                out.append(Mutation(idx, line, line[:idx_op] + flip + line[idx_op + len(op):],
+                                    f"cmp {op}->{flip}"))
+                break  # 每行只取第一处比较符，控制变异总数
 
         # 3) `return <bool expr>` 短路——只在表达式**读起来像布尔判定**时做，
         #    否则 `return count && false` 会把数值返回变成 false，属于无效变异而非判别力证据。
@@ -162,7 +187,54 @@ def find_mutations(source: str) -> list[Mutation]:
                     f"{m.group(1)}return ({expr}) && false;",
                     "return-shortcircuit",
                 ))
-    return out
+    # 最后一道闸：变异必须**语法上还是一段合法的 TypeScript 表达式行**。
+    # 判据刻意保守（只挡已知的垃圾形态），因为完整的语法校验要起编译器。
+    cleaned: list[Mutation] = []
+    for mut in out:
+        if mut.mutated == mut.original:
+            continue
+        # `=>` 被破坏
+        if "=>=" in mut.mutated:
+            continue
+        # 注释吞掉短路的后半截：`return x  // note` → `return (x  // note) && false;`
+        code_part = mut.mutated.split("//", 1)[0]
+        if mut.kind == "return-shortcircuit" and "&& false" not in code_part:
+            continue
+        cleaned.append(mut)
+    return cleaned
+
+
+# 崩溃/中断时也要把源文件还原。`try/finally` 挡不住 SIGINT/SIGTERM（KeyboardInterrupt 从
+# subprocess 里穿出来时 finally 会跑，但 Ctrl-C 恰好落在 `write_text` 与 `run_suite` 之间
+# 就不会）——被改坏的文件留在工作区而不自知，是比「探针没跑完」严重得多的后果。
+_RESTORE: dict[str, str] = {}
+
+
+def _restore_source() -> None:
+    """把每一份被改写的源文件还原（幂等，可重复调用）。"""
+    for path, text in list(_RESTORE.items()):
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        except OSError:
+            pass
+        _RESTORE.pop(path, None)
+
+
+def _install_restore_guards() -> None:
+    atexit.register(_restore_source)
+
+    def _on_signal(signum, _frame):  # noqa: ANN001 - 信号处理器签名由 signal 模块固定
+        _restore_source()
+        # 用默认处置重发信号，退出码语义仍是「被信号终止」而不是伪装成正常退出
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_signal)
+        except (OSError, ValueError):
+            pass  # 无该信号（如 Windows 部分信号）时跳过
 
 
 def run_suite(test_file: str, timeout: int) -> bool:
@@ -199,6 +271,8 @@ def main() -> int:
         return 3
 
     original_text = src.read_text(encoding="utf-8")
+    _RESTORE[str(src)] = original_text
+    _install_restore_guards()
     mutations = find_mutations(original_text)
     if not mutations:
         print("error: no mutable sites found (unexpected for a logic module)", file=sys.stderr)
@@ -218,7 +292,6 @@ def main() -> int:
 
     survived: list[Mutation] = []
     killed = 0
-    errored = 0
     tried = mutations[: args.max]
 
     for i, mut in enumerate(tried, start=1):
@@ -231,7 +304,6 @@ def main() -> int:
             green = run_suite(args.test, args.per_test_timeout)
         except subprocess.TimeoutExpired:
             green = False
-            errored += 1
         finally:
             src.write_text(original_text, encoding="utf-8")
 
@@ -243,6 +315,7 @@ def main() -> int:
         print(f"  [{i}/{len(tried)}] L{mut.lineno} {mut.kind}: {verdict}")
 
     src.write_text(original_text, encoding="utf-8")
+    _RESTORE.pop(str(src), None)
 
     total = len(tried)
     print()

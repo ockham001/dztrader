@@ -379,34 +379,43 @@ wait_branch() {
 # ---- --rerun-failed：等 run 结束 → 只重跑失败 job → 继续等（#557 复盘） ----
 
 # 解析 target 对应的 run id（--rerun-failed 只支持 pr/sha/branch；run 直接给 id）。
+# 解析 target 对应的 run id。
+#
+# **必须挑「失败的那个 run」，不是最新的那个**：`--rerun-failed` 的语义是「把刚才红掉的那轮
+# 重跑」，而 `run list` 的 `.[0]` 是**最新** run——它可能已经是被新 push 取代的那轮、也可能
+# 全绿（此时重跑毫无意义，只会报 "nothing to rerun"）。因此按 head sha / branch 取 run 时
+# 一律筛出 `conclusion` 是失败类的那个；没有失败 run 就输出空串，让调用方报错而不是瞎重跑。
+#
+# 失败类的口径与 `print_failed_jobs` 一致：failure / cancelled / timed_out。
+
 resolve_run_id() {
     local mode="$1" target="$2" rid="" full_sha
     case "$mode" in
         run) echo "${target##*/}" ;;
         pr)
-            rid="$("$GH_BIN" pr view "$target" --json statusCheckRollup \
-                --jq '[.statusCheckRollup[]? | select(.workflowName != null) | .detailsUrl] | .[0] // empty' 2>/dev/null || true)"
-            # detailsUrl 形如 .../actions/runs/<id>/job/<job>；取不到就退回按 head sha 找 run
-            if [ -n "$rid" ]; then
-                echo "$rid" | sed -n 's#.*/runs/\([0-9]\+\).*#\1#p'
-                return 0
-            fi
+            # 先按 PR 的 head sha 找（比 statusCheckRollup 稳：后者遇到非 Actions 的外部
+            # check 时 detailsUrl 解析不出 run id，会静默给出空串）。
             full_sha="$("$GH_BIN" pr view "$target" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)"
             [ -n "$full_sha" ] || return 0
-            "$GH_BIN" run list --commit "$full_sha" --limit 10 \
-                --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true
+            _newest_failed_run --commit "$full_sha"
             ;;
         sha)
             full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null || true)"
             [ -n "$full_sha" ] || return 0
-            "$GH_BIN" run list --commit "$full_sha" --limit 10 \
-                --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true
+            _newest_failed_run --commit "$full_sha"
             ;;
         branch)
-            "$GH_BIN" run list --branch "$target" --limit 1 \
-                --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true
+            _newest_failed_run --branch "$target"
             ;;
     esac
+}
+
+# 在给定筛选条件下找出**最新的失败 run**；没有则输出空串。
+_newest_failed_run() {
+    "$GH_BIN" run list "$@" --limit 20 \
+        --json databaseId,conclusion,status \
+        --jq "[.[] | select((.conclusion // \"\") as \$c | \$c == \"failure\" or \$c == \"cancelled\" or \$c == \"timed_out\")] | .[0].databaseId // empty" \
+        2>/dev/null || true
 }
 
 rerun_failed() {
@@ -420,7 +429,11 @@ rerun_failed() {
     #    "cannot be rerun; This workflow is already running"（#557 实测），
     #    所以这一步不能省。
     echo "wait-ci: waiting for run $rid to finish before rerunning failed jobs..."
-    wait_run "$rid" >/dev/null 2>&1 || true
+    # **必须放在子 shell 里**：`wait_run` 的每条终态路径用的是 `exit`（不是 `return`），
+    # 直接调用会把本脚本一并终止，后面的 `gh run rerun` 永远走不到——那是死代码。
+    # 子 shell 的 exit 只结束子 shell，父 shell 的 `|| true` 照常吞掉非零码
+    # （这里只关心「等到结束」这个事实，不关心它当时是绿还是红）。
+    ( wait_run "$rid" >/dev/null 2>&1 ) || true
     # 2) 只重跑失败 job（成功的 job 不重跑，省一整轮 CI）。
     if ! "$GH_BIN" run rerun "$rid" --failed 2>&1; then
         echo "wait-ci: rerun failed for run $rid (nothing to rerun, or the run is gone)" >&2

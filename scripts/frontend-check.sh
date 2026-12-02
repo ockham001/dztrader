@@ -17,7 +17,6 @@
 #
 # 用法:
 #   ./scripts/frontend-check.sh           # 五件套全跑（需要 node_modules）
-#   ./scripts/frontend-check.sh --test    # 只跑 vitest（内循环最快的一档）
 #
 # 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺 npm / 缺 node_modules / node_modules 是符号链接）
 #
@@ -29,10 +28,8 @@ set -u -o pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FE="$ROOT/apps/webui/frontend"
 
-ONLY_TEST=0
 case "${1:-}" in
     "") ;;
-    --test) ONLY_TEST=1 ;;
     -h|--help) sed -n '2,/^$/p' "$0"; exit 0 ;;
     *) echo "error: unknown option: $1" >&2; exit 2 ;;
 esac
@@ -73,11 +70,6 @@ if [ -z "${npm_config_cache:-}" ]; then
 fi
 
 cd "$FE" || exit 2
-
-if [ "$ONLY_TEST" -eq 1 ]; then
-    npm test || exit 1
-    exit 0
-fi
 
 npm run type-check && npm run lint && npm run lint:css && npm test || exit 1
 

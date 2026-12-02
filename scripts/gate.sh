@@ -285,7 +285,11 @@ worktree_content_tree() {
 }
 
 # 前端子命令的报告（**不写分命令槽**，理由见 dispatch 处）。
-# 与 run_and_report 的差别只在「不记槽」：输出/退出码/摘录口径完全一致，避免两套日志形态。
+#
+# 与 run_and_report 的**已知差异**（有意，不是遗漏）：本函数不做 #516 的
+# `Subprocess aborted` 特判，也不做 smoke-live 的 SKIP 特判——前者的判据是 ctest 的
+# 退出期 abort（前端测试不经过 ctest），后者只属于 smoke-live。摘录口径相同
+# （同样打 FAILED 两次、同样给错误行与末尾 30 行），免得两套日志形态。
 run_and_report_frontend() {
     "$ROOT/scripts/frontend-check.sh" >"$LOG" 2>&1
     local rc=$?
@@ -293,6 +297,13 @@ run_and_report_frontend() {
     if [ "$rc" -eq 0 ]; then
         tail -n "$ok_tail" "$LOG"
         echo "gate: OK frontend (log: .cache/gate/$(basename "$LOG"))"
+    elif [ "$rc" -eq 2 ]; then
+        # rc=2 是**环境不满足**（缺 npm / 缺 node_modules / node_modules 是符号链接），
+        # 与 "1 = 检查失败" 是两回事：前者要装依赖，后者要改代码。压平成 FAILED 会让读者
+        # 去翻代码，而真正要做的是 `npm ci`。`frontend-check.sh` 的头部定义了这三个码。
+        echo "gate: UNAVAILABLE frontend rc=$rc (environment not met, not a code failure)" >&2
+        tail -n 15 "$LOG" >&2
+        echo "gate: UNAVAILABLE frontend rc=$rc (log: .cache/gate/$(basename "$LOG"))" >&2
     else
         echo "gate: FAILED frontend rc=$rc (log: .cache/gate/$(basename "$LOG"))" >&2
         grep -nE 'error|Error|FAIL|✗|×' "$LOG" | head -n 30 >&2 || true
@@ -375,16 +386,23 @@ case "$CMD" in
         run_and_report ledger "$ROOT/scripts/check_ledger.py" "${ledger_args[@]}"
         ;;
     frontend)
-        # 前端五件套（#557 复盘）：纯前端票的内循环验证面。
+        # 前端五件套（#570 复盘）：纯前端票的内循环验证面。
         #
         # **为什么要这个子命令**：#557 一张票经历了 5 轮「改 → gate build+test+preflight」，
         # 每轮 ~545s，其中 `gate test` 的 158–170s 跑 1564 个 ctest 用例——与前端改动零相关。
         # 5 轮 ≈ 23 分钟纯浪费。本子命令把内循环压到 ~55s，收尾仍走 preflight（它已包含
         # 同一份五件套，见 scripts/preflight.sh 的 check_frontend）。
         #
+        # **不收参数**：它固定跑五件套。多余的参数一律报错而不是静默忽略——静默忽略会让
+        # `gate frontend --c-only` 这类误用"看起来生效了"。
+        #
         # **不写分命令槽**：它既不是代码票的放行条件（build+test），也不是纯文档/脚本票的
         # 放行条件（preflight）。写槽会让 pre-push 的按票型判定读到一份不属于它的记录
         # ——与 #316 AC2 修的「ledger 覆盖 build 红」是同一类闭环漏洞的镜像形态。
+        if [ ${#ARGS[@]} -gt 0 ]; then
+            echo "error: frontend takes no arguments (got: ${ARGS[*]})" >&2
+            exit 2
+        fi
         run_and_report_frontend
         ;;
     build|test|preflight)

@@ -67,6 +67,40 @@ class TypeDeclarationsAreNotMutated(unittest.TestCase):
         self.assertTrue(any("cmp" in k for k in kinds_at(src, 7)))
 
 
+class TypeAnnotationsAreNotMutated(unittest.TestCase):
+    """参数类型标注里的 `>` 不是比较运算符——翻它得到语法错误，是假「被杀死」。
+
+    首版实测：`row: Pick<TdOrderRow, 'volume' | 'volume_traded'>,` 被当成比较运算符变异，
+    测试"红"是因为编译不过而非抓到行为错，虚高判别力计数（orderReprice.ts 有 3 处）。
+    """
+
+    def test_pick_annotation_not_mutated(self):
+        src = (
+            "export function f(\n"
+            "  row: Pick<TdOrderRow, 'volume' | 'volume_traded'>,\n"
+            "): number {\n"
+            "  return row.volume\n"
+            "}\n"
+        )
+        self.assertEqual(kinds_at(src, 2), [])
+
+    def test_generic_annotation_not_mutated(self):
+        src = "export function f(x: Array<string>): number {\n  return x.length\n}\n"
+        self.assertFalse(any("cmp" in k for k in kinds_at(src, 1)))
+
+    def test_real_comparison_still_mutated_next_to_annotation(self):
+        """排除标注不能把真判定一起吃掉——同一函数的 return 行照常变异。"""
+        src = (
+            "export function f(\n"
+            "  row: Pick<TdOrderRow, 'volume'>,\n"
+            "): boolean {\n"
+            "  return row.volume > 0\n"
+            "}\n"
+        )
+        self.assertEqual(kinds_at(src, 2), [])
+        self.assertTrue(any("cmp" in k for k in kinds_at(src, 4)))
+
+
 class CommentsAndImportsAreSkipped(unittest.TestCase):
     def test_comment_line_not_selected(self):
         src = "// return x > 0 是旧写法\nexport function f(x: number): boolean {\n  return x > 1\n}\n"
@@ -116,6 +150,48 @@ class ComparisonFlips(unittest.TestCase):
         for mut in mutation_probe.find_mutations(src):
             self.assertEqual(mut.lineno, 2)
             self.assertTrue(mut.mutated.strip().startswith("return"))
+
+
+class MutationsMustStaySyntacticallyValid(unittest.TestCase):
+    """变异必须仍是一段合法的 TypeScript —— 否则测试"红"是因为编译不过。
+
+    首版实测：104 个真实前端文件里 1811 个候选中 **376 个（20%）** 是垃圾变异，主要是把
+    箭头函数的 `=>` 翻成 `=>=`，以及 `return x  // note` 被短路成
+    `return (x  // note) && false;`（注释吞掉右括号）。这类被计为「被杀死」，
+    直接虚高探针的判别力读数——比存活变异更危险，因为它是假的好消息。
+    """
+
+    def test_arrow_function_not_broken(self):
+        src = "export const f = (x: number): boolean => {\n  return x > 0\n}\n"
+        for mut in mutation_probe.find_mutations(src):
+            self.assertNotIn("=>=", mut.mutated, f"L{mut.lineno} 破坏了箭头函数")
+
+    def test_multiline_arrow_not_broken(self):
+        src = (
+            "const handler = (params?: { a: number }) => {\n"
+            "  return params !== undefined\n"
+            "}\n"
+        )
+        for mut in mutation_probe.find_mutations(src):
+            self.assertNotIn("=>=", mut.mutated)
+
+    def test_trailing_comment_does_not_swallow_shortcircuit(self):
+        """`return true  // 注释` 短路后括号会被注释吃掉——必须整个跳过。"""
+        src = "export function f(): boolean {\n  return true  // 总是真\n}\n"
+        for mut in mutation_probe.find_mutations(src):
+            if mut.kind == "return-shortcircuit":
+                self.assertIn("&& false", mut.mutated.split("//", 1)[0])
+
+    def test_no_mutation_equals_original(self):
+        """变异必须真的改变文本，否则「被杀死」是假的（代码根本没变）。"""
+        src = (
+            "export function f(x: number): boolean {\n"
+            "  if (x > 1) return true\n"
+            "  return x !== 0\n"
+            "}\n"
+        )
+        for mut in mutation_probe.find_mutations(src):
+            self.assertNotEqual(mut.mutated, mut.original, f"L{mut.lineno} 未改变文本")
 
 
 class NoCandidatesIsDetectable(unittest.TestCase):
