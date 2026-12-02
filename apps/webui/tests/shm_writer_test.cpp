@@ -348,6 +348,32 @@ TEST_F(WebuiShmWriterTest, WriteTdOrderReqNullWriterReturnsFalseAndWritesNothing
     EXPECT_EQ(reader_->next_frame(), nullptr);
 }
 
+TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqWritesBasicFramePayload) {
+    // 契约 td-order / rest §2.9.13：basic 帧（无 instance_id），payload = DzOrderCancelReq
+    // （既有 order_id + 路由 account_id，不分配新编号）。
+    DzOrderCancelReq req{};
+    req.order_id = 4242;
+    dztrader::copy_string(req.account_id, "acc_a", true);
+
+    ASSERT_TRUE(shm_writer_->write_td_order_cancel_req(req));
+
+    auto view = next_frame_view(DZ_FRAME_TD_ORDER_CANCEL_REQ);
+    ASSERT_TRUE(view.has_value());
+    // basic 帧：帧长恰为头 + 结构体（无 DzExtInstFrameHeader），payload 逐字段一致
+    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzOrderCancelReq));
+    const auto& payload = view->payload<DzOrderCancelReq>();
+    EXPECT_EQ(payload.order_id, 4242);
+    EXPECT_STREQ(payload.account_id, "acc_a");
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqNullWriterReturnsFalseAndWritesNothing) {
+    ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
+    DzOrderCancelReq req{};
+    req.order_id = 1;
+    EXPECT_FALSE(writer.write_td_order_cancel_req(req));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
+}
+
 TEST_F(WebuiShmWriterTest, WriteNotifiesRegisteredReaders) {
     // 通用规则 §4.1：写帧后必须唤醒等待进程；无 notify 时 wait_for 会超时
     dztrader::shm::NamedSemaphore sem(reader_name_);
