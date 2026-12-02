@@ -49,11 +49,13 @@ const store = useTdOrdersStore()
 const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
 
 /**
- * 撤单对话框（#556）：打开状态 + 目标行。**仅 admin** 可撤（契约 rest §2.9.13 预检 1 是
- * 权威边界，服务端 403）；这里只是界面层收敛——普通用户连对话框都不该打开，因为没有他
- * 能执行的动作，而「不可撤原因」讲的是权限之外的事实。
+ * 撤单对话框（#556）：打开状态 + 目标行，以及**仅 admin** 的入口条件
+ * （契约 rest §2.9.13 预检 1 是权威边界，服务端 403；这里只是界面层收敛）。
+ *
+ * `canCancel` 由 composable 提供而**不在本组件另写一份**：票面要求两个页面的委托行行为
+ * 一致，条件本身也是行为的一部分——两份 `computed(() => authStore.isAdmin)` 各写一遍，
+ * 某天只改一处就出现「仪表盘能撤、交易数据页不能」的错位。
  */
-/** 撤单入口的 admin 条件也由 composable 提供（同一份判定，两页共用；见其文件头） */
 const cancelDialog = useOrderCancelDialog()
 const canCancel = cancelDialog.canCancel
 
@@ -587,7 +589,7 @@ watch(accountOptions, options => {
 }
 
 /* 行内小按钮不撑高整行（行高由 RecycleScroller 的固定 item-size 决定）。
-   只压高度：字号沿用 `.ds-btn--sm` 的 `--body-sm`，不在这里另设一档。 */
+   只压高度：字号沿用 `.ds-btn--sm` 带来的 `--body-sm-font-size`（12px），不在这里另设一档。 */
 .td-order__cancel {
   height: 24px;
   padding: 0 var(--spacer-8);

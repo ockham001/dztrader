@@ -380,11 +380,10 @@ const PLACEHOLDER = '—'
  * 撤单对话框（#556）：与「交易数据」页的委托 tab **共用同一个 composable**，因此两处的
  * 「哪一行能双击 / 打开哪一笔 / 关掉什么」是同一份语义（票面要求两处行为一致）。
  *
- * **仅 admin**：契约 rest §2.9.13 预检 1 回 403 是权威边界，这里的判定只是界面层收敛
- * （普通用户没有可执行的动作，「不可撤原因」讲的是权限之外的事实）。
- * 复用 store 的 `isAdmin`（唯一判定源），不在这里重写 `role === 'admin'`。
+ * **仅 admin**（契约 rest §2.9.13 预检 1 回 403 是权威边界，这里只是界面层收敛）：
+ * `canCancel` 也由该 composable 提供，**不在这里另写一份 `authStore.isAdmin`**——两份判定
+ * 迟早只改一处，就会出现「仪表盘能撤、交易数据页不能」的错位。
  */
-/** 撤单入口的 admin 条件也由 composable 提供（同一份判定，两页共用；见其文件头） */
 const cancelDialog = useOrderCancelDialog()
 const canCancel = cancelDialog.canCancel
 

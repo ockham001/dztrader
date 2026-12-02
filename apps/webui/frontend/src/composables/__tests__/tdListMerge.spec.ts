@@ -77,7 +77,7 @@ describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws
     expect(merged[0].strategy_id).toBe('/manual')
   })
 
-  it('没有 strategy_id 字段的行形态（如成交行）不受影响', () => {
+  it('行上没有 strategy_id 字段时原样走 seq 大者胜（守卫不引入跨域假设）', () => {
     const merged = mergeTdRows([row(1, { seq: 10 })], [row(1, { seq: 20, tag: 'new' })], 100, numKey)
     expect(merged[0].tag).toBe('new')
   })

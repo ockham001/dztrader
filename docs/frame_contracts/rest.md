@@ -753,4 +753,4 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
   - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。
-  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` 终态（`Cancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
+  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。

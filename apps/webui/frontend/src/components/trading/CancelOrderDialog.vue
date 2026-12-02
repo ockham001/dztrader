@@ -64,8 +64,12 @@ const emit = defineEmits<{
 const tdAccounts = useTdAccountsStore()
 
 /**
- * 可撤判定（契约 webui-ws §5 第 18 条）：判定本身在纯函数 `orderCancelAvailability` 里，
- * 这里只在 `order === null`（关闭态）时给一个占位——关闭时对话框整块不渲染，该占位不可达。
+ * 可撤判定（契约 webui-ws §5 第 18 条）：判定本身在纯函数 `orderCancelAvailability` 里。
+ *
+ * 关闭态（`order === null`）的占位**不可达**：模板里读 `availability` 的两处都在
+ * `<div v-if="order">` / `<template v-if="order" #footer>` 之内，而 `Modal` 本身还有一层
+ * `v-if="open"`。它存在只是因为 `computed` 必须有个返回值——**不要**把它当成「可撤但无原因」
+ * 的合法形态（可撤分支在类型上根本没有 `reason` 字段）。
  */
 const availability = computed<OrderCancelAvailability>(() => (
   props.order === null

@@ -318,8 +318,8 @@
 
 /* ===== 委托行内「撤单」入口（#556）=====
    面板行高由 dense table 决定，行内小按钮不得撑高整行（会把面板撑出滚动条）。
-   只压**高度**：字号沿用 `.ds-btn--sm` 的 `--body-sm`（13px）——降到 10px 会越过设计系统的
-   正文档下限（Micro 档只给顶栏 chrome / 时间戳 / 状态徽章，见 DESIGN.md「Typography」）。 */
+   只压**高度**：字号沿用 `.ds-btn--sm` 的 `--body-sm-font-size`（12px）——降到 10px 会越过
+   设计系统的正文档下限（Micro 档只给顶栏 chrome / 时间戳 / 状态徽章，见 DESIGN.md「Typography」）。 */
 .dashboard-panel .ds-table .dashboard-order-cancel {
   height: 20px;
   padding: 0 var(--spacer-6);
