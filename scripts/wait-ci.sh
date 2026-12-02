@@ -13,6 +13,9 @@
 #   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的最新 run（main 合并后用）
 #   以上均可加 --interval <seconds>（默认 60）、--fail-on-cancel（把 cancelled 当失败）
 #
+#   ./scripts/wait-ci.sh --rerun-failed --pr <n>
+#                                             # 等该 PR 的 run 结束后只重跑失败 job，
+#                                             # 然后再等绿色（见下方「为什么需要」）
 #   ./scripts/wait-ci.sh --status --pr <n>    # **单次快照**，立即返回：
 #                                             # 0 绿 / 1 红（打印失败 job）/ 2 无 run 或错误 / 3 仍在跑
 #
@@ -42,6 +45,7 @@ TIMEOUT="${WAIT_CI_TIMEOUT:-3600}"
 APPEAR_TIMEOUT="${WAIT_CI_APPEAR_TIMEOUT:-180}"
 HEARTBEAT="${WAIT_CI_HEARTBEAT:-300}"
 FAIL_ON_CANCEL=0
+RERUN_FAILED=0   # --rerun-failed：等到 run 结束 → 只重跑失败 job → 继续等
 
 usage() {
     sed -n '2,/^$/p' "$0"
@@ -57,6 +61,7 @@ while [ $# -gt 0 ]; do
         --branch) MODE=branch; TARGET="${2:?--branch needs a branch name}"; shift 2 ;;
         --fail-on-cancel) FAIL_ON_CANCEL=1; shift ;;
         --status) STATUS=1; shift ;;
+        --rerun-failed) RERUN_FAILED=1; shift ;;
         -*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
             if [ -z "$MODE" ]; then
@@ -371,6 +376,76 @@ wait_branch() {
     done
 }
 
+# ---- --rerun-failed：等 run 结束 → 只重跑失败 job → 继续等（#557 复盘） ----
+
+# 解析 target 对应的 run id（--rerun-failed 只支持 pr/sha/branch；run 直接给 id）。
+# 解析 target 对应的 run id。
+#
+# **必须挑「失败的那个 run」，不是最新的那个**：`--rerun-failed` 的语义是「把刚才红掉的那轮
+# 重跑」，而 `run list` 的 `.[0]` 是**最新** run——它可能已经是被新 push 取代的那轮、也可能
+# 全绿（此时重跑毫无意义，只会报 "nothing to rerun"）。因此按 head sha / branch 取 run 时
+# 一律筛出 `conclusion` 是失败类的那个；没有失败 run 就输出空串，让调用方报错而不是瞎重跑。
+#
+# 失败类的口径与 `print_failed_jobs` 一致：failure / cancelled / timed_out。
+
+resolve_run_id() {
+    local mode="$1" target="$2" rid="" full_sha
+    case "$mode" in
+        run) echo "${target##*/}" ;;
+        pr)
+            # 先按 PR 的 head sha 找（比 statusCheckRollup 稳：后者遇到非 Actions 的外部
+            # check 时 detailsUrl 解析不出 run id，会静默给出空串）。
+            full_sha="$("$GH_BIN" pr view "$target" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)"
+            [ -n "$full_sha" ] || return 0
+            _newest_failed_run --commit "$full_sha"
+            ;;
+        sha)
+            full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null || true)"
+            [ -n "$full_sha" ] || return 0
+            _newest_failed_run --commit "$full_sha"
+            ;;
+        branch)
+            _newest_failed_run --branch "$target"
+            ;;
+    esac
+}
+
+# 在给定筛选条件下找出**最新的失败 run**；没有则输出空串。
+_newest_failed_run() {
+    "$GH_BIN" run list "$@" --limit 20 \
+        --json databaseId,conclusion,status \
+        --jq "[.[] | select((.conclusion // \"\") as \$c | \$c == \"failure\" or \$c == \"cancelled\" or \$c == \"timed_out\")] | .[0].databaseId // empty" \
+        2>/dev/null || true
+}
+
+rerun_failed() {
+    local rid
+    rid="$(resolve_run_id "$MODE" "$TARGET" | head -1)"
+    if [ -z "$rid" ]; then
+        echo "wait-ci: cannot resolve a run for $MODE $TARGET" >&2
+        return 2
+    fi
+    # 1) 等到 run 结束。裸 `gh run rerun --failed` 在 run 仍在跑时直接报
+    #    "cannot be rerun; This workflow is already running"（#557 实测），
+    #    所以这一步不能省。
+    echo "wait-ci: waiting for run $rid to finish before rerunning failed jobs..."
+    # **必须放在子 shell 里**：`wait_run` 的每条终态路径用的是 `exit`（不是 `return`），
+    # 直接调用会把本脚本一并终止，后面的 `gh run rerun` 永远走不到——那是死代码。
+    # 子 shell 的 exit 只结束子 shell，父 shell 的 `|| true` 照常吞掉非零码
+    # （这里只关心「等到结束」这个事实，不关心它当时是绿还是红）。
+    ( wait_run "$rid" >/dev/null 2>&1 ) || true
+    # 2) 只重跑失败 job（成功的 job 不重跑，省一整轮 CI）。
+    if ! "$GH_BIN" run rerun "$rid" --failed 2>&1; then
+        echo "wait-ci: rerun failed for run $rid (nothing to rerun, or the run is gone)" >&2
+        return 2
+    fi
+    echo "wait-ci: rerun of $rid queued; waiting for the new attempt..."
+    # 3) 重跑是**同一个 run id 的第二次 attempt**，因此继续用 wait_run 等它出结论。
+    #    首次查询可能仍读到旧的 completed 状态，等一小段再开始。
+    sleep "$INTERVAL"
+    wait_run "$rid"
+}
+
 # ---- --status：单次快照（#192；不 fork、不循环、立即返回） ----
 
 # 打印一个 run 的状态并返回 0/1/3（run 维度的单次查询，pr/sha/branch 共用）。
@@ -491,6 +566,11 @@ if [ "$STATUS" = "1" ]; then
         exit 2
     fi
     status_once
+    exit $?
+fi
+
+if [ "$RERUN_FAILED" = "1" ]; then
+    rerun_failed
     exit $?
 fi
 
