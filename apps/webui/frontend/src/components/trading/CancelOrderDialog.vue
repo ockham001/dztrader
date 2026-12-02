@@ -1,0 +1,355 @@
+<script setup lang="ts">
+/**
+ * 撤单对话框（#556；契约 rest §2.9.13、契约 webui-ws §5 第 18 条、契约 td-order，ADR 0066）。
+ *
+ * 操作者排查挂单时的**主入口**：在仪表盘的委托面板或「交易数据」页的委托表上双击一行（或选中
+ * 后按 Enter），弹出这一单的完整信息；可撤的单给出撤单按钮，不可撤的单说明原因。
+ *
+ * ## 复用既有模态，不新造浮层
+ *
+ * 用共享 `Modal`：它已把模态的五件事做全了（`aria-modal`、打开时焦点移入、Tab 在框内循环、
+ * `body` 滚动锁定、Esc 只关最上层）。撤单是一次会改变账目、且需要用户先看清参数再确认的操作，
+ * 正是模态的适用场景（与下单板的**非模态**浮窗相反——那个还要边看行情边填）。
+ *
+ * ## 等待态只认推送，不轮询
+ *
+ * 撤单没有独立确认帧：结果由既有委托回报体现（`td_order_report`，状态转 `Cancelled`，
+ * 契约 td-data-sync §7）。因此对话框在提交成功后进入等待态，**退出信号只有两个**——
+ * - 该 `order_id` 的回报让这一行状态离开可撤集合（父组件经 prop 传下来，store 是唯一数据源）；
+ * - 5s 超时。
+ *
+ * 超时**只提示未确认，绝不判定失败**：柜台拒撤时根本不推回报（只进消息中心，契约
+ * td-data-sync §7），那条路径也只能由超时收口（契约 webui-ws §5 第 18 条）。说成「撤单失败」
+ * 会让操作者以为单还在挂着然后去下第二笔。
+ *
+ * ## 本组件不持有委托数据
+ *
+ * `order` 是 prop 而不是组件内部快照：WS 增量由页面级 store 合并，对话框跟着 prop 重渲染，
+ * 因此「撤单成功后状态当场变已撤」不需要组件自己订阅任何东西。
+ */
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import Modal from '@/components/shared/Modal.vue'
+import { tdApi } from '@/api/td'
+import { useTdAccountsStore } from '@/stores/tdAccounts'
+import {
+  ORDER_CANCEL_REPORT_TIMEOUT_MS,
+  ORDER_CANCEL_REPORT_TIMEOUT_TEXT,
+  orderCancelAvailability,
+  orderCancelErrorText,
+  orderCancelFilledText,
+} from '@/composables/orderCancel'
+import {
+  formatTdPrice,
+  formatTdTime,
+  tdDirectionText,
+  tdOrderStatusText,
+  tdPositionEffectText,
+} from '@/composables/tdOrderView'
+import type { TdOrderRow } from '@/types/api'
+
+const props = defineProps<{
+  /** 要撤的委托；**null = 对话框关闭**。行数据来自页面级 store，随 WS 增量更新 */
+  order: TdOrderRow | null
+}>()
+
+const emit = defineEmits<{
+  close: []
+}>()
+
+/**
+ * 账户展示名解析（ADR 0056 决策 9）：按 `account_id` 现查配置镜像，`account_name` 空则回落 id。
+ * 对话框与委托表用同一个解析器，两处显示同一个名字。
+ */
+const tdAccounts = useTdAccountsStore()
+
+const availability = computed(() => (
+  props.order === null
+    ? { cancellable: false, reason: '' }
+    : orderCancelAvailability(props.order)
+))
+
+/** 对话框标题：带上合约，读屏用户不必先听正文才知道是哪一单 */
+const title = computed<string>(() => (
+  props.order === null ? '撤单' : `撤单：${props.order.instrument_id || '未知合约'}`
+))
+
+// ===== 提交与等待态 =====
+
+/** HTTP 在途（很短）与「等回报」是两个阶段，但对用户都是「这一笔撤单还没完」 */
+const submitting = ref(false)
+/** 已发出撤单、正在等该 order_id 的回报（单值：对话框同一时刻只处理一笔） */
+const waitingOrderId = ref<number | null>(null)
+const pending = computed<boolean>(() => submitting.value || waitingOrderId.value !== null)
+
+/** 请求失败的可读原因（HTTP 层；回报里的失败不存在——拒撤不推回报） */
+const errorText = ref('')
+
+/** 超时提示：只表示未确认（不判定失败，见文件头） */
+const timeoutText = ref('')
+
+let reportTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearReportTimer(): void {
+  if (reportTimer !== null) {
+    clearTimeout(reportTimer)
+    reportTimer = null
+  }
+}
+
+/**
+ * 重置到「可再次发起」的干净状态。
+ *
+ * 换单（父组件把 `order` 换成另一笔）时必须做：否则上一笔的等待态/超时文案会挂在新单上，
+ * 让用户以为那笔新单也已经撤了。
+ */
+function resetTransientState(): void {
+  clearReportTimer()
+  submitting.value = false
+  waitingOrderId.value = null
+  errorText.value = ''
+  timeoutText.value = ''
+}
+
+/** 换单 / 关闭 → 清掉上一笔的瞬时状态（等待态只属于它自己那一笔） */
+watch(() => props.order?.order_id ?? null, (next, prev) => {
+  if (next !== prev) resetTransientState()
+})
+
+/**
+ * 同 order_id 的回报让该行**离开可撤集合** → 这一笔已无未成交余量，退出等待态
+ * （契约 webui-ws §5 第 18 条）。
+ *
+ * 判据用 `orderCancelAvailability` 而不是直接比较 `status === 'Cancelled'`：撤单在途时被成交
+ * 吃掉是真实存在的竞态，此时该单会转 `AllTraded`；也可能转 `Rejected` / `Unknown`。三种情形
+ * 都意味着我方已无事可做，继续等到超时只会给出误导性的「撤单未确认」。反过来，仍在可撤集合里的
+ * 状态（含 `PartTraded` 这种中间态）意味着撤单还没生效——不该提前退出。
+ *
+ * 这也是「等待态与可撤判定共用同一份纯函数」的理由：两条口径一旦各写一份，就会出现
+ * 「按钮已经不可见了但还在等」的错位。`Cancelled` 与上述三种状态之外，没有任何状态能让这一行
+ * 走出可撤集合，因此这个判据与「不存在可撤集合」等价。
+ */
+watch(() => props.order?.status ?? null, () => {
+  if (waitingOrderId.value === null) return
+  if (props.order === null || props.order.order_id !== waitingOrderId.value) return
+  if (orderCancelAvailability(props.order).cancellable) return
+  clearReportTimer()
+  waitingOrderId.value = null
+})
+
+async function submit(): Promise<void> {
+  const order = props.order
+  if (order === null || !availability.value.cancellable || pending.value) return
+  resetTransientState()
+  submitting.value = true
+  try {
+    // 路由账户取**这一行自己的** account_id（契约 rest §2.9.13 请求体只有它）。
+    // 不用任何全局「当前账户」概念：对话框撤的是哪一单，就发哪一单的账户。
+    await tdApi.cancelOrder(order.order_id, { account_id: order.account_id })
+    // 请求已写入事件通道 —— 进入等待态，等该 order_id 的回报（不轮询）
+    waitingOrderId.value = order.order_id
+    clearReportTimer()
+    reportTimer = setTimeout(() => {
+      reportTimer = null
+      if (waitingOrderId.value === null) return
+      // 超时只退出等待并提示未确认：柜台拒撤可能压根不推回报，此时「没有结果」才是标准结局
+      waitingOrderId.value = null
+      timeoutText.value = ORDER_CANCEL_REPORT_TIMEOUT_TEXT
+    }, ORDER_CANCEL_REPORT_TIMEOUT_MS)
+  } catch (error) {
+    // 请求失败（HTTP 非 200）立即退出等待并按 code 分类给原因——这一类是确定的失败
+    errorText.value = orderCancelErrorText(error)
+  } finally {
+    submitting.value = false
+  }
+}
+
+/** 关闭：清掉瞬时状态，避免下次打开同一笔时看到上一次的超时提示 */
+function close(): void {
+  resetTransientState()
+  emit('close')
+}
+
+onBeforeUnmount(() => {
+  clearReportTimer()
+})
+</script>
+
+<template>
+  <Modal :open="order !== null" :title="title" @close="close">
+    <div v-if="order" class="cancel-order">
+      <!-- 这一单的完整信息：判不判撤的依据（票面逐项列出） -->
+      <dl class="cancel-order__facts">
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">合约</dt>
+          <dd class="cancel-order__value" data-test="cancel-order-instrument">
+            {{ order.instrument_id || '—' }}
+            <span class="cancel-order__muted">{{ order.exchange_id || '—' }}</span>
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">账户</dt>
+          <dd class="cancel-order__value" data-test="cancel-order-account" :title="order.account_id">
+            {{ tdAccounts.displayName(order.account_id) }}
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">方向 / 开平</dt>
+          <dd class="cancel-order__value" data-test="cancel-order-direction">
+            {{ tdDirectionText(order.direction) }} · {{ tdPositionEffectText(order.position_effect) }}
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">委托价</dt>
+          <dd class="cancel-order__value cancel-order__value--num" data-test="cancel-order-price">
+            {{ formatTdPrice(order.price, order.price_decimals) }}
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">已成交 / 总量</dt>
+          <dd class="cancel-order__value cancel-order__value--num" data-test="cancel-order-filled">
+            {{ orderCancelFilledText(order) }}
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">状态</dt>
+          <dd class="cancel-order__value" data-test="cancel-order-status">{{ tdOrderStatusText(order.status) }}</dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">策略</dt>
+          <dd class="cancel-order__value" data-test="cancel-order-strategy" :title="order.strategy_id">
+            {{ order.strategy_id || '—' }}
+          </dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">委托编号</dt>
+          <dd class="cancel-order__value cancel-order__value--num" data-test="cancel-order-id">{{ order.order_id }}</dd>
+        </div>
+        <div class="cancel-order__fact">
+          <dt class="cancel-order__key">报单时间</dt>
+          <dd class="cancel-order__value cancel-order__value--num" data-test="cancel-order-time">{{ formatTdTime(order.time) }}</dd>
+        </div>
+      </dl>
+
+      <!-- 不可撤：说明原因，不给灰按钮（票面明确） -->
+      <p v-if="!availability.cancellable" class="cancel-order__blocked" data-test="cancel-order-blocked">
+        {{ availability.reason }}
+      </p>
+
+      <!-- 等待态：撤单已发出，等该 order_id 的回报 -->
+      <p v-if="pending" class="cancel-order__waiting" role="status" data-test="cancel-order-waiting">
+        撤单请求已发出，等待柜台回报…
+      </p>
+
+      <!-- 超时：只表示未确认，不是失败 -->
+      <p v-if="timeoutText" class="cancel-order__timeout" role="status" data-test="cancel-order-timeout">
+        {{ timeoutText }}
+      </p>
+
+      <!-- 请求失败：确定的失败，带可读原因 -->
+      <p v-if="errorText" class="cancel-order__error" role="alert" data-test="cancel-order-error">
+        {{ errorText }}
+      </p>
+    </div>
+
+    <template v-if="order" #footer>
+      <button
+        type="button"
+        class="ds-btn ds-btn--secondary"
+        data-test="cancel-order-close"
+        @click="close"
+      >关闭</button>
+      <!-- 只有可撤时才出现这个按钮；等待态禁用，防止同一笔单被撤两次 -->
+      <button
+        v-if="availability.cancellable"
+        type="button"
+        class="ds-btn ds-btn--danger"
+        data-test="cancel-order-submit"
+        :disabled="pending"
+        @click="submit"
+      >{{ pending ? '撤单中…' : '撤单' }}</button>
+    </template>
+  </Modal>
+</template>
+
+<style scoped>
+.cancel-order {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-12);
+}
+
+/* 键值两列：键固定宽度，值占余量（价格/手数等宽数字） */
+.cancel-order__facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--spacer-8) var(--spacer-16);
+  margin: 0;
+}
+
+.cancel-order__fact {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-2);
+  min-width: 0;
+}
+
+.cancel-order__key {
+  color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+.cancel-order__value {
+  margin: 0;
+  color: var(--text-default);
+  font-size: var(--body-base-font-size);
+  line-height: var(--body-base-line-height);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cancel-order__value--num {
+  font-family: var(--font-family-metric);
+  font-variant-numeric: tabular-nums;
+}
+
+.cancel-order__muted {
+  color: var(--text-tertiary);
+  font-size: var(--body-sm-font-size);
+}
+
+/* 不可撤原因：中性偏警示的说明，不是错误红旗（这不是操作失败，是这一单不该撤） */
+.cancel-order__blocked {
+  margin: 0;
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+  background: var(--bg-overlay-l1);
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+.cancel-order__waiting {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+/* 超时是「未确认」而不是失败：用警示色而不是错误色，避免与 errorText 混淆 */
+.cancel-order__timeout {
+  margin: 0;
+  color: var(--status-warning-default);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+.cancel-order__error {
+  margin: 0;
+  color: var(--status-error-default);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+</style>

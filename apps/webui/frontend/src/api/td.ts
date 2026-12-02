@@ -3,6 +3,7 @@ import type { TdListQuery } from '@/composables/tdListStore'
 import type {
   TdAccountsResponse,
   TdAddAccountBody,
+  TdCancelOrderBody,
   TdOrdersResponse,
   TdPositionsResponse,
   TdStatsResponse,
@@ -105,6 +106,26 @@ export const tdApi = {
   refreshTradingAccount: (accountId: string) =>
     api.post<TdWriteOkResponse>(
       `/api/td/trading_accounts/${encodeURIComponent(accountId)}/refresh`, {}),
+  /**
+   * 手工撤单（契约 rest §2.9.13，admin）：写端点，fire-and-forget——200 `{ok:true}` 只表示
+   * dzweb 已把 `DZ_FRAME_TD_ORDER_CANCEL_REQ` 写入事件通道，**不代表柜台已接受撤单**。
+   *
+   * 与下单端点（§2.9.12）的三处差异：
+   * - `order_id` 走**路径**，是**既有**平台编号（撤单不分配新编号）；
+   * - 请求体只有路由用的 `account_id`——它**不与委托归属交叉校验**（服务端不查库）；
+   * - 响应**不带** `order_id`（没有新编号可返回）。
+   *
+   * 生效信号 = 同 `order_id` 的 WS `td_order_report` 状态转 `Cancelled`（契约 webui-ws §5 第 18 条）；
+   * **无独立确认帧**（契约 td-data-sync §7）。柜台拒撤时**不推** `td_order_report`（只进消息中心），
+   * 该路径只能由前端等待超时收口。
+   *
+   * 预检失败的错误面与下单端点**完全一致**（同一守卫实现）：403 `admin_required`；
+   * 400（路径/请求体不合法，不带 `code`）；503（装配/注册表/写通道不可用，均不带 `code`）；
+   * 404 `account_not_found`、409 `gateway_not_running` / `account_offline`（带 `code`）。
+   */
+  cancelOrder: (orderId: number, body: TdCancelOrderBody) =>
+    api.post<TdWriteOkResponse>(
+      `/api/td/orders/${Math.trunc(orderId)}/cancel`, body),
   /**
    * 统计计数器（契约 rest §2.9.5）：**无参数**——stats 是全局口径（全部在线账户 + 当前交易日），
    * 不接受 accounts 过滤，也不是列表（无 limit/cursor）。降级同样是 200 + available:false

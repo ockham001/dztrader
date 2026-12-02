@@ -9,14 +9,22 @@
  * 虚拟滚动：`RecycleScroller` 只渲染可视行（先例 LogViewerTab.vue），有界窗口 2000 行由 store 保证。
  * 精度：一律 `toFixed(price_decimals / avg_price_decimals)`，`avg_price === null` 显示占位破折号
  * （契约 webui-ws §5 第 12 条，禁止自行推断小数位）。
+ *
+ * 撤单（#556）：行上双击 = 打开撤单对话框（票面「双击语义在同一页面内必须唯一」——本页的
+ * **成交** tab 双击不做任何事，因为成交是既成事实）。双击不可键盘化，因此同时提供
+ * `tabindex` + Enter 等效与行内可发现的「撤单」按钮。打开状态与目标行解析在
+ * `composables/useOrderCancelDialog`——与仪表盘的委托面板**共用同一份语义**。
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
+import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useAuthStore } from '@/stores/auth'
+import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import {
   formatTdAvgPrice,
   formatTdPrice,
@@ -40,6 +48,15 @@ import type { TdOrderRow } from '@/types/api'
 
 const store = useTdOrdersStore()
 const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
+
+/**
+ * 撤单对话框（#556）：打开状态 + 目标行。**仅 admin** 可撤（契约 rest §2.9.13 预检 1 是
+ * 权威边界，服务端 403）；这里只是界面层收敛——普通用户连对话框都不该打开，因为没有他
+ * 能执行的动作，而「不可撤原因」讲的是权限之外的事实。
+ */
+const cancelDialog = useOrderCancelDialog()
+const authStore = useAuthStore()
+const canCancel = computed<boolean>(() => authStore.isAdmin)
 
 /**
  * 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：模板里按 `account_id` 现查
@@ -145,6 +162,35 @@ const COLUMNS: TdListColumn[] = [
   { key: 'strategy', label: '策略', className: 'td-order__col td-order__col--strategy' },
 ]
 
+/**
+ * 表头 = 基础列 + 「操作」列（**仅 admin**，与行内按钮同条件）。
+ *
+ * 表头与行必须同源：列宽类只写在表头上时行不参与定宽，反过来也错位。因此两侧都从
+ * 同一份 `COLUMNS` 派生，`canCancel` 一个开关同时决定表头单元格与行内按钮是否出现。
+ */
+const columnsWithActions = computed<TdListColumn[]>(() => (
+  canCancel.value
+    ? [...COLUMNS, {
+        key: 'cancel',
+        label: '操作',
+        className: 'td-order__col td-order__col--action',
+      }]
+    : COLUMNS
+))
+
+/**
+ * 行内「撤单」入口的**可发现性**理由（#556）：双击是不可键盘化的操作，只给双击等于把
+ * 键盘用户挡在门外。「Enter 等效」需要用户先知道能按，因此两者都要：可聚焦的行（`tabindex`）
+ * 给出 Enter 路径，行内按钮给出一个看得见的入口（票面「行内另有可发现的『撤单』入口」）。
+ *
+ * **不可撤的行也保留按钮**：点了会打开对话框并说明为什么不可撤——这比一个时隐时现的按钮
+ * 更好，因为按钮的消失本身就是没有解释的。真正的不可撤原因由对话框给出。
+ */
+function openCancelDialog(row: TdOrderRow): void {
+  if (!canCancel.value) return
+  cancelDialog.open(row)
+}
+
 onMounted(() => {
   void store.init()
 })
@@ -234,7 +280,7 @@ watch(accountOptions, options => {
     <div class="td-orders__table">
       <div class="td-orders__header">
         <span
-          v-for="column in COLUMNS"
+          v-for="column in columnsWithActions"
           :key="column.key"
           :class="column.className"
         >{{ column.label }}</span>
@@ -266,7 +312,17 @@ watch(accountOptions, options => {
           @update="handleUpdate"
         >
           <template #default="{ item }">
-            <div class="td-order" :data-order-id="item.order_id">
+            <!-- 双击 = 撤单对话框（#556）。行不是控件，双击是便捷路径；键盘等效 = tabindex + Enter，
+                 另由行内「撤单」按钮提供可发现入口。 -->
+            <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「撤单」按钮共同提供（#549 user story 18） -->
+            <div
+              class="td-order"
+              :data-order-id="item.order_id"
+              :tabindex="canCancel ? 0 : undefined"
+              :title="canCancel ? '双击或按 Enter 撤单' : undefined"
+              @dblclick="openCancelDialog(item)"
+              @keydown.enter.self="openCancelDialog(item)"
+            >
               <span class="td-order__col td-order__col--time">{{ formatTdTime(item.time) }}</span>
               <span class="td-order__col td-order__col--account" :title="item.account_id">{{ tdAccounts.displayName(item.account_id) }}</span>
               <span class="td-order__col td-order__col--instrument" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
@@ -281,6 +337,15 @@ watch(accountOptions, options => {
               </span>
               <span class="td-order__col td-order__col--order-id">{{ item.order_id }}</span>
               <span class="td-order__col td-order__col--strategy" :title="item.strategy_id">{{ item.strategy_id }}</span>
+              <button
+                v-if="canCancel"
+                type="button"
+                class="ds-btn ds-btn--ghost ds-btn--sm td-order__cancel"
+                data-test="order-cancel-entry"
+                :aria-label="`撤单 ${item.instrument_id || '未知合约'}（委托号 ${item.order_id}）`"
+                title="打开撤单对话框"
+                @click.stop="openCancelDialog(item)"
+              >撤单</button>
             </div>
           </template>
         </RecycleScroller>
@@ -295,6 +360,13 @@ watch(accountOptions, options => {
       data-test="td-new-rows-bubble"
       @click="jumpToTop"
     >{{ store.newCount }} 条新数据</button>
+
+    <!-- 撤单对话框（#556）：目标行按 order_id 从 store 现查，因此撤单结果经 WS 推送到达时
+         这里的展示会自动跟着变（无需组件自己订阅）。 -->
+    <CancelOrderDialog
+      :order="cancelDialog.selectedOrder.value"
+      @close="cancelDialog.close()"
+    />
   </div>
 </template>
 
@@ -505,5 +577,29 @@ watch(accountOptions, options => {
 
 .td-orders__bubble:hover {
   background: var(--bg-overlay-l1);
+}
+
+/* 「操作」列：#556 的行内撤单入口。与其它列一样参与 flex 定宽（表头与行共用同一类），
+   宽度够放下 ds-btn--sm 的「撤单」两个字。 */
+.td-order__col--action {
+  flex: 0 0 56px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* 行内小按钮不撑高整行（行高由 RecycleScroller 的固定 item-size 决定） */
+.td-order__cancel {
+  height: 24px;
+  padding: 0 var(--spacer-8);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+}
+
+/* 行可聚焦（键盘 Enter 撤单）：聚焦环的**颜色与宽度**不在这里重复声明——全站
+   `:focus-visible` 规则（layout.css，#332）负责，重复声明会让它某天改色时漏掉这里。
+   只声明 offset：本行在虚拟滚动容器（`overflow: hidden`）内，外环会被裁成开口框，
+   因此内缩；这与 `.app-shell__main` 的处理同型（「焦点环内缩」的既有先例）。 */
+.td-order:focus-visible {
+  outline-offset: -2px;
 }
 </style>

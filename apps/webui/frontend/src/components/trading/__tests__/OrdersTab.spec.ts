@@ -9,6 +9,7 @@ import {
   useTdOrdersStore,
 } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useAuthStore } from '@/stores/auth'
 import { tdApi } from '@/api/td'
 import type { TdOrderRow } from '@/types/api'
 
@@ -91,6 +92,17 @@ function listResponse(items: TdOrderRow[], overrides: Record<string, unknown> = 
   }
 }
 
+/**
+ * 以管理员身份登录（撤单入口的界面层条件；服务端 403 才是权威边界）。
+ *
+ * `authStore.isAdmin` 读 `user.role`，而 `user` 由 `localStorage.user_info` 恢复——
+ * 因此在挂载**之前**写 localStorage 再 `restoreUser()`，与真实登录后的状态一致。
+ */
+function seedAdmin(): void {
+  localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
+  useAuthStore().restoreUser()
+}
+
 describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -98,6 +110,9 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
     vi.useFakeTimers()
     vi.resetAllMocks()
     scrollToItem.mockClear()
+    // 撤单入口仅 admin（契约 rest §2.9.13 预检 1 是权威边界，这里是界面层收敛）：
+    // 默认以 admin 身份跑，撤单相关用例才有入口可断言。
+    seedAdmin()
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -349,6 +364,88 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
 
     expect(store.newCount).toBe(0)
     expect(wrapper.find('[data-test="td-new-rows-bubble"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // ===== 双击撤单（#556；契约 webui-ws §5 第 18 条）=====
+
+  it('双击委托行打开撤单对话框，显示这一单（与仪表盘同一行为）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 42, instrument_id: 'rb2601', status: 'NotTraded' }),
+    ]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    await wrapper.find('.td-order').trigger('dblclick')
+    await nextTick()
+
+    const dialog = wrapper.find('[role="dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('rb2601')
+    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('键盘等效：委托行可聚焦，选中后按 Enter 与双击一致', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    const rowEl = wrapper.find('.td-order')
+    expect(rowEl.attributes('tabindex')).toBe('0')
+
+    await rowEl.trigger('keydown', { key: 'Enter' })
+    await nextTick()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('行内另有可发现的撤单入口（双击不可键盘化，纯键盘用户需要按钮路径）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    const entry = wrapper.find('[data-test="order-cancel-entry"]')
+    expect(entry.exists()).toBe(true)
+    expect(entry.element.tagName).toBe('BUTTON')
+    expect(entry.attributes('aria-label')).toContain('rb2601')
+
+    await entry.trigger('click')
+    await nextTick()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('不可撤的单也能打开对话框（原因只能在框里说，点了不能没反应）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 42, status: 'AllTraded', volume_traded: 2 }),
+    ]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    await wrapper.find('.td-order').trigger('dblclick')
+    await nextTick()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('已全部成交')
+    wrapper.unmount()
+  })
+
+  it('对话框关闭后不再渲染（点关闭按钮）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    await wrapper.find('.td-order').trigger('dblclick')
+    await nextTick()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="cancel-order-close"]').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

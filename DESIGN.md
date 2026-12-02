@@ -408,6 +408,15 @@ The system's most-used custom component: a single inline chip that renders one o
 
 Dense by default: 15px cells, 13px headers in ink-tertiary (uppercase outside the dashboard; the dashboard's in-panel headers drop the uppercase and step down to 11px), hairline row separators, first column promoted to ink-strongest. Numeric columns right-align with tabular figures in the mono face. Panel tables compress vertical cell padding to 6px, which lands body rows at 35px (22px line-height + 12px padding + 1px rule); the panel header row is a fixed 28px. A status table that shows 8 rows without scrolling beats one that shows 5 comfortably.
 
+#### Row activation (double-click / Enter)
+
+Order rows open the cancel dialog (#556). Three rules, and the third is what keeps the first two honest:
+
+- **One meaning per table.** Double-click on an order row opens the cancel dialog; double-click on a **trade** row does nothing. A trade is a settled fact — the only thing double-clicking it could mean is cancelling the original order, which is exactly the kind of guess that produces the wrong action. The trade row is therefore not focusable and carries no inline action: if there is no action, there must be no affordance suggesting one.
+- **Double-click is never the only path.** A row is not a control, so `tabindex="0"` + Enter mirrors the double-click, and an inline `撤单` button in an `操作` column makes the action discoverable to someone who has not tried double-clicking. The column exists only where the action does (admin), and header and rows derive from one column list so they cannot drift.
+- **The row is clickable even when the action is not available.** Rows that cannot be cancelled still open the dialog, which explains *why* — settled, cancelled, rejected, unknown status, or an order this platform never placed. A disabled button explains nothing; a row that silently does nothing is worse.
+- **Focus ring on rows is inset** (`outline-offset: -2px`), not the global outer ring: rows sit inside `overflow: hidden` scroll containers, so an outer ring is clipped into an open bracket. The ring's colour and width still come from the single global `:focus-visible` rule — only the offset is redeclared. Both rows are pinned in the inset-exception registry in `assets/css/__tests__/focusRing.spec.ts`.
+
 ## Do's and Don'ts
 
 ### Do:
