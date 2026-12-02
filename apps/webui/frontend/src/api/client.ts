@@ -52,6 +52,9 @@ export class ApiError extends Error {
 export class ApiTimeoutError extends Error {
   /** 本次请求等待了多久才被判超时（ms），只用于提示与日志，不参与分支判定 */
   constructor(public readonly timeoutMs: number) {
+    // message 是**开发者诊断用**的英文串（日志/异常栈）。用户可见文案一律由调用点的
+    // 错误映射给出（如 orderCancelErrorText / orderTicketPlaceErrorText /
+    // TD_ACCOUNT_REQUEST_TIMEOUT_TEXT）——那里必须说「结果不明」，不能直接回显这句。
     super(`request timed out after ${timeoutMs}ms`)
     this.name = 'ApiTimeoutError'
   }

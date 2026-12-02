@@ -46,6 +46,17 @@ export const TD_ACCOUNT_ERROR_FALLBACK = '交易账户操作失败'
 export const TD_ACCOUNT_NETWORK_ERROR_TEXT = '无法连接服务器，请检查网络后重试'
 
 /**
+ * **请求超时**文案（#572）——与 {@link TD_ACCOUNT_NETWORK_ERROR_TEXT} 分开。
+ *
+ * 为什么不能共用：`status === undefined` 原先只意味着「没连上」，重试是安全的。加了
+ * 请求超时之后，它也意味着「连上了、一直没回」——请求**可能已到达服务端并被受理**
+ * （账户配置写、会话控制都是写端点）。此时说「无法连接服务器，请检查网络后重试」
+ * 是在断言「肯定没发生」，会诱导用户重做一次可能已经生效的写操作。
+ */
+export const TD_ACCOUNT_REQUEST_TIMEOUT_TEXT =
+  '请求超时，未收到服务响应；操作可能已被受理，请稍后刷新列表确认' 
+
+/**
  * 预检之外的「基础设施失败」文案（服务端有响应但不带 code）。
  *
  * 具体形态：dzweb 写事件通道失败回 **503 且不带 code**（契约 rest §2.9.7 的预检 code 族之外，

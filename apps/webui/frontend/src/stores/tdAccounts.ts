@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
+import { ApiTimeoutError } from '@/api/client'
 import { tdApi } from '@/api/td'
 import {
   TD_GATEWAY_NETWORK_ERROR_TEXT,
@@ -17,6 +18,7 @@ import { isTdFailureState } from '@/composables/tdAccountSession'
 import {
   TD_ACCOUNT_ERROR_TEXT,
   TD_ACCOUNT_NETWORK_ERROR_TEXT,
+  TD_ACCOUNT_REQUEST_TIMEOUT_TEXT,
   tdAccountErrorCodeOf,
   tdAccountErrorStatusOf,
   tdAccountErrorText,
@@ -994,6 +996,8 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       let message: string
       if (code !== undefined) message = tdAccountErrorText(code)
       else if (status !== undefined) message = tdAccountServerErrorText(status)
+      // 超时单独一档（#572）：它也可能是「已连上、请求被受理」，不能套「无法连接服务器」
+      else if (failure instanceof ApiTimeoutError) message = TD_ACCOUNT_REQUEST_TIMEOUT_TEXT
       else message = TD_ACCOUNT_NETWORK_ERROR_TEXT
       error.value = message
       return { ok: false, kind: 'failed', message }
