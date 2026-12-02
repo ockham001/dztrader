@@ -88,7 +88,7 @@ const CANDIDATES_LIMIT = 1000
  */
 const STRATEGY_SIDE_EFFECT_HINT = '以某个策略名下单，会让该策略进程收到这笔它没下的委托回报'
 
-/** 行情占位条的说明（用户明确「有些数据我们没接入，暂时用占位表示」） */
+/** 行情梯的说明（用户明确「有些数据我们没接入，暂时用占位表示」） */
 const QUOTES_PLACEHOLDER_HINT = '本系统未接入行情数据，以下为占位'
 
 const ticket = useOrderTicket()
@@ -405,7 +405,7 @@ function onFormKeydown(event: KeyboardEvent): void {
              chip 按内容取宽（min-width 保证「—」时也有稳定占位宽度），溢出裁剪兜底。 -->
         <span class="ds-input order-ticket__exchange" data-test="order-ticket-exchange">
           <span class="order-ticket__sr-only">交易所：</span>
-          <span data-test="order-ticket-exchange-value">{{ exchange ?? '—' }}</span>
+          <span class="order-ticket__exchange-value" data-test="order-ticket-exchange-value">{{ exchange ?? '—' }}</span>
         </span>
       </div>
 
@@ -580,17 +580,24 @@ function onFormKeydown(event: KeyboardEvent): void {
 
 .order-ticket .order-ticket__exchange {
   flex: 0 0 auto;
+  /* ds-input 的 width:100% 要复位，否则「按内容取宽」失效；省略号挂到内部文本 span
+     （flex 容器上的 text-overflow 不生效）。 */
+  width: auto;
   justify-content: center;
   min-width: var(--spacer-40);
   max-width: var(--spacer-64);
   padding: 0 var(--spacer-4);
-  overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--text-secondary);
   font-family: var(--font-family-metric);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.order-ticket__exchange-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -737,7 +744,7 @@ function onFormKeydown(event: KeyboardEvent): void {
   cursor: not-allowed;
 }
 
-/* 视觉隐藏但可被读屏/键盘感知（行情占位与策略副作用的说明文案）：不占版面，不丢信息 */
+/* 视觉隐藏但可被读屏/键盘感知（行情梯与策略副作用的说明文案）：不占版面，不丢信息 */
 .order-ticket__sr-only {
   position: absolute;
   width: 1px;
