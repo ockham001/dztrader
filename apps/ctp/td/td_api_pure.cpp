@@ -121,7 +121,67 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
             // 缺失字段保留旧值。旧 SetLockMode 已收敛进这里（ext.enable_lock_mode），不留双实现。
             if (req.params.contains("ext")) {
                 const auto& ej = req.params["ext"];
+                if (!ej.is_object()) {
+                    // 非对象无法做字段级补丁；静默忽略会让调用方以为改成功了。
+                    throw std::invalid_argument("setext ext must be an object");
+                }
                 cfg.ext.enable_lock_mode = ej.value("enable_lock_mode", cfg.ext.enable_lock_mode);
+                // 全局层交易规则（ADR 0068 决策 11）：复用同一条字段级补丁入口，
+                // 补丁语义（缺失保留 / null 清除 / 有值覆盖）由规则层单一实现。
+                if (const auto rules = ej.find("rules"); rules != ej.end()) {
+                    if (rules->is_null()) {
+                        cfg.ext.rules = TradingRulesLayer{};  // 清空全局层 = 回到出厂默认
+                    } else {
+                        apply_trading_rules_patch(&cfg.ext.rules, *rules);
+                    }
+                }
+            }
+            break;
+        }
+        case TdConfigOp::SetProductRules:
+        case TdConfigOp::SetInstrumentRules: {
+            // 品种层 / 合约层规则补丁（契约 td-config §2.1 / ADR 0068 决策 11）。
+            // 两者形态完全同构，只有键字段名与目标 map 不同——因此处理逻辑只写一次。
+            const bool is_product = req.op == TdConfigOp::SetProductRules;
+            const char* key_field = is_product ? "product_id" : "instrument_id";
+            const std::string key = req.params.value(key_field, "");
+            if (key.empty()) {
+                throw std::invalid_argument(
+                    std::format("{} missing | field={}",
+                                is_product ? "setproductrules" : "setinstrumentrules", key_field));
+            }
+            TradingRulesLayerMap& target = is_product ? cfg.product_rules : cfg.instrument_rules;
+            const auto rules = req.params.find("rules");
+            if (rules == req.params.end()) {
+                // 缺 rules 无法表达任何意图：既不 patch 也不清除。静默 no-op 会让调用方
+                // 以为发出去的请求生效了（前端 pending 会被 RTN 清掉，看不出没做事）。
+                throw std::invalid_argument(
+                    std::format("{} missing | field=rules key=\"{}\"",
+                                is_product ? "setproductrules" : "setinstrumentrules", key));
+            }
+            if (rules->is_null()) {
+                // `rules: null` = 删除该层条目（回到继承上层）。没有这条，一旦给某品种配了
+                // 覆盖就永远无法撤销，只能整份配置文件手改。
+                target.erase(key);
+                break;
+            }
+            if (!rules->is_object()) {
+                throw std::invalid_argument(
+                    std::format("{} rules must be an object or null | key=\"{}\"",
+                                is_product ? "setproductrules" : "setinstrumentrules", key));
+            }
+            // 先 patch 到副本、成功后才写回：`apply_trading_rules_patch` 中途抛异常时不得
+            // 留下一个「改了一半」的层（配置写入的原子性从 op 内部就要成立——调用方拿到的
+            // 候选配置会被丢弃，但 `apply_config_op` 也被单测直接调用，语义必须一致）。
+            TradingRulesLayer patched =
+                target.count(key) != 0 ? target.at(key) : TradingRulesLayer{};
+            apply_trading_rules_patch(&patched, *rules);
+            if (patched.empty()) {
+                // 补丁把每个字段都清成「继承」后，空条目与「没配」等价：删掉，避免留一个
+                // `"IF": {}` 让上报 payload 与「显式配置了空层」混淆。
+                target.erase(key);
+            } else {
+                target[key] = std::move(patched);
             }
             break;
         }

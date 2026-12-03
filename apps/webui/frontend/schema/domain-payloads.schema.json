@@ -817,6 +817,20 @@
         "enabled": { "type": "boolean", "description": "是否启用，默认 true；多个启用前置同时注册，由接口库自动故障切换" }
       }
     },
+    "TdAutoSequenceElement": {
+      "type": "string",
+      "enum": ["Open", "CloseToday", "CloseYesterday"],
+      "description": "AUTO 开平顺序表的元素（ADR 0069 决策 1）：只允许开仓 / 平今 / 平昨三种"
+    },
+    "TdTradingRulesLayer": {
+      "type": "object",
+      "description": "三层交易规则的一层（契约 td-config §2.3.1 / ADR 0068）：字段缺失 = 未配置（继承上层）；回报中未配置字段不出现",
+      "properties": {
+        "auto_sequence": { "type": "array", "items": { "$ref": "#/$defs/TdAutoSequenceElement" }, "description": "AUTO 开平顺序表（整表替换）；未配置 = 继承上层，三层都未配置取出厂默认「平昨、平今、开仓」" },
+        "max_order_volume": { "type": "integer", "description": "单笔手数上限，0 = 不检查；未配置 = 继承上层" },
+        "max_order_value": { "type": "number", "description": "单笔金额上限（volume × price × volume_multiple），0 = 不检查；可超 int32（IF 100 手 × 4000 点 × 300 = 1.2 亿）" }
+      }
+    },
     "TdCtpAccountExt": {
       "type": "object",
       "required": ["broker_id", "password"],
@@ -835,7 +849,8 @@
       "type": "object",
       "description": "CTP 进程级 ext（契约 td-config §2.3，SetExt 补丁目标；缺失字段保留旧值）",
       "properties": {
-        "enable_lock_mode": { "type": "boolean", "description": "开平仓转换 LOCK 模式，默认 true" }
+        "enable_lock_mode": { "type": "boolean", "description": "开平仓转换 LOCK 模式，默认 true" },
+        "rules": { "$ref": "#/$defs/TdTradingRulesLayer", "description": "全局层交易规则（契约 td-config §2.3.1）；未配置时不出现" }
       }
     },
     "TdAccountConfig": {
@@ -857,7 +872,9 @@
       "properties": {
         "qry_min_interval_ms": { "type": "integer", "description": "查询通道最小发送间隔（毫秒），> 0，默认 1100（ADR 0055；登录链与运行期资金刷新共用）" },
         "accounts": { "type": "array", "items": { "$ref": "#/$defs/TdAccountConfig" }, "description": "账户配置列表（RTN 全量；每个账户 ext.password 恒为 ****）" },
-        "ext": { "$ref": "#/$defs/TdCtpProcessExt", "description": "进程级柜台特有配置" }
+        "ext": { "$ref": "#/$defs/TdCtpProcessExt", "description": "进程级柜台特有配置（含全局层交易规则）" },
+        "product_rules": { "type": "object", "additionalProperties": { "$ref": "#/$defs/TdTradingRulesLayer" }, "description": "品种层交易规则（契约 td-config §2.3.1），key = CTP ProductID（如 IF）；只出现已配置的品种" },
+        "instrument_rules": { "type": "object", "additionalProperties": { "$ref": "#/$defs/TdTradingRulesLayer" }, "description": "合约层交易规则（契约 td-config §2.3.1），key = CTP InstrumentID（如 IF2606）；只出现已配置的合约" }
       }
     },
     "TdConfigAccountList": {

@@ -12,8 +12,13 @@
 namespace dztrader::ctp {
 
 /// 风控配置 (设计 §8.1, 仅基本规则)
+///
+/// **收敛方向（登记）**：阈值的权威来源是三层配置经 `ResolvedRules` 拍平后的结果
+/// （`td/td_trading_rules.h`，#579 / ADR 0068 决策 9）。本结构里 `max_order_volume` 是
+/// 接线前的过渡载体——#584 把 `RiskGate` 的输入改为读拍平结果时，本字段随之收敛，
+/// 不允许长期存在「配置层一份阈值、风控层另一份阈值」。
 struct RiskConfig {
-    int32_t max_order_volume = 0;  ///< 单笔数量上限, 0=不检查
+    int32_t max_order_volume = 0;  ///< 单笔数量上限, 0=不检查（#584 起由拍平结果喂入）
     bool check_price_tick = true;  ///< 价格必须是 price_tick 整数倍
 };
 

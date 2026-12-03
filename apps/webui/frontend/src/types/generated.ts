@@ -792,6 +792,19 @@ export interface TdCtpFrontend {
     enabled?: boolean
 }
 
+// AUTO 开平顺序表的元素（ADR 0069 决策 1）：只允许开仓 / 平今 / 平昨三种
+export type TdAutoSequenceElement = 'Open' | 'CloseToday' | 'CloseYesterday'
+
+// 三层交易规则的一层（契约 td-config §2.3.1 / ADR 0068）：字段缺失 = 未配置（继承上层）；回报中未配置字段不出现
+export interface TdTradingRulesLayer {
+    /** AUTO 开平顺序表（整表替换）；未配置 = 继承上层，三层都未配置取出厂默认「平昨、平今、开仓」 */
+    auto_sequence?: TdAutoSequenceElement[]
+    /** 单笔手数上限，0 = 不检查；未配置 = 继承上层 */
+    max_order_volume?: number
+    /** 单笔金额上限（volume × price × volume_multiple），0 = 不检查；可超 int32（IF 100 手 × 4000 点 × 300 = 1.2 亿） */
+    max_order_value?: number
+}
+
 // CTP 账户级 ext（契约 td-config §2.3）。回报中 password 恒为 "****"；请求中缺失/空串/"****" 表示保留旧值（字段级 merge）。CTP 的 UserID 与 InvestorID 都取通用层 account_id（ADR 0056），没有独立字段
 export interface TdCtpAccountExt {
     /** 经纪公司代码 */
@@ -814,6 +827,8 @@ export interface TdCtpAccountExt {
 export interface TdCtpProcessExt {
     /** 开平仓转换 LOCK 模式，默认 true */
     enable_lock_mode?: boolean
+    /** 全局层交易规则（契约 td-config §2.3.1）；未配置时不出现 */
+    rules?: TdTradingRulesLayer
 }
 
 // 交易账户配置（契约 td-config §2.2 通用层 + §2.3 接口类型 ext）：通用层字段缺失时按该节默认值，ext 由目标网关按接口类型校验
@@ -836,8 +851,12 @@ export interface TdConfigPayload {
     qry_min_interval_ms: number
     /** 账户配置列表（RTN 全量；每个账户 ext.password 恒为 ****） */
     accounts: TdAccountConfig[]
-    /** 进程级柜台特有配置 */
+    /** 进程级柜台特有配置（含全局层交易规则） */
     ext: TdCtpProcessExt
+    /** 品种层交易规则（契约 td-config §2.3.1），key = CTP ProductID（如 IF）；只出现已配置的品种 */
+    product_rules?: Record<string, TdTradingRulesLayer>
+    /** 合约层交易规则（契约 td-config §2.3.1），key = CTP InstrumentID（如 IF2606）；只出现已配置的合约 */
+    instrument_rules?: Record<string, TdTradingRulesLayer>
 }
 
 // GET /api/td/accounts 的 accounts[] 条目（契约 rest §2.9.9 账户注册表条目）：gateway 是当前已知归属，enabled 来自最近一次配置帧的通用层，account_name 空串 = 未设置

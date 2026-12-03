@@ -56,6 +56,7 @@
 #include "td/td_order_plan.h"
 #include "td/td_position.h"
 #include "td/td_persist_writer.h"
+#include "td/td_trading_rules.h"
 #include "shm_frame_reader.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -883,6 +884,133 @@ TEST_F(TdPlaceOrderValidationTest, InstrumentAndHoldingMapsArePreReserved) {
         << "the instrument table must be reserved to the measured instrument count";
     EXPECT_GE(holding_buckets, kMeasuredInstruments)
         << "the holding table must be reserved to the measured instrument count";
+}
+
+// ============================================================================
+// 三层交易规则：装载期挂指针 + 配置变更后整表重挂（#579 / ADR 0068 决策 3/5/6）
+//
+// 为什么必须在**真会话**上测（而不只在 `td_trading_rules_test` 的纯逻辑里）：
+// 「规则真的落到了下单热路径读到的那张表上」不是纯函数的性质——纯逻辑用例能证明合并
+// 结果对，证明不了 `InstrumentBrief::resolved_rules` 真被挂上、配置变更后真被换掉、
+// 旧块真没被改。本票的消费方（#580/#581/#584）读的正是这个指针。
+// ============================================================================
+
+namespace {
+
+/// 构造一份规则快照：全局层带手数上限，可选地给某个品种单独覆盖。
+std::shared_ptr<const TradingRulesSnapshot> make_snapshot(std::int32_t global_max_volume,
+                                                          const std::string& product,
+                                                          std::int32_t product_max_volume) {
+    TradingRulesLayer global;
+    global.max_order_volume = global_max_volume;
+    TradingRulesLayerMap products;
+    if (!product.empty()) {
+        products[product].max_order_volume = product_max_volume;
+    }
+    return std::make_shared<const TradingRulesSnapshot>(global, products, TradingRulesLayerMap{},
+                                                        /*account_risk_enabled=*/false);
+}
+
+}  // namespace
+
+TEST_F(TdPlaceOrderValidationTest, FlattenedRulesAreAttachedWhenInstrumentsLoad) {
+    // 装载期解析一次：品种层覆盖的合约与继承全局层的合约必须拿到不同的规则块。
+    session_->set_trading_rules(make_snapshot(/*global_max_volume=*/10, "IF", 3));
+
+    session_->on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2, "IF"));
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, "rb"));
+
+    const InstrumentBrief* if_brief = session_->instrument_brief_for_test("IF2506");
+    const InstrumentBrief* rb_brief = session_->instrument_brief_for_test("rb2701");
+    ASSERT_NE(if_brief, nullptr);
+    ASSERT_NE(rb_brief, nullptr);
+    ASSERT_NE(if_brief->resolved_rules, nullptr)
+        << "the session must attach the flattened rules when the instrument loads";
+    ASSERT_NE(rb_brief->resolved_rules, nullptr);
+
+    EXPECT_EQ(if_brief->resolved_rules->max_order_volume, 3) << "品种层覆盖必须生效";
+    EXPECT_EQ(rb_brief->resolved_rules->max_order_volume, 10) << "其余品种继承全局层";
+    EXPECT_NE(if_brief->resolved_rules, rb_brief->resolved_rules)
+        << "不同规则必须挂在不同的（不可变）块上";
+    // 未配置顺序表 → 出厂默认（ADR 0069 决策 4），且已随指针带到热路径。
+    EXPECT_EQ(if_brief->resolved_rules->order_plan_rules.auto_sequence.size, 3u);
+    EXPECT_EQ(if_brief->resolved_rules->order_plan_rules.auto_sequence.elements[0],
+              DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+}
+
+TEST_F(TdPlaceOrderValidationTest, SessionWithoutRulesLeavesPointerNull) {
+    // 会话未注入快照时指针必须是 nullptr（消费方据此 fail-closed），而不是指向一份
+    // 「看起来正常」的默认规则 —— 静默默认会把「配置没装好」变成「按默认顺序交易」。
+    session_->on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2, "IF"));
+    const InstrumentBrief* brief = session_->instrument_brief_for_test("IF2506");
+    ASSERT_NE(brief, nullptr);
+    EXPECT_EQ(brief->resolved_rules, nullptr);
+}
+
+TEST_F(TdPlaceOrderValidationTest, ConfigChangeRebindsLoadedInstrumentsWithoutMutatingOldBlocks) {
+    // 「拍平结果整体替换」：配置变更后已装载的合约全部换到新块，旧块内容保持不变
+    // （因此正在处理的那笔下单读到的是完整的一份旧规则或新规则，不会是半合并状态）。
+    session_->set_trading_rules(make_snapshot(/*global_max_volume=*/10, "", 0));
+    session_->on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2, "IF"));
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, "rb"));
+
+    const ResolvedRules* old_if = session_->instrument_brief_for_test("IF2506")->resolved_rules;
+    const ResolvedRules* old_rb = session_->instrument_brief_for_test("rb2701")->resolved_rules;
+    ASSERT_NE(old_if, nullptr);
+    ASSERT_EQ(old_if, old_rb) << "同内容规则在拍平结果里共用一块";
+    EXPECT_EQ(old_if->max_order_volume, 10);
+
+    // 盘中改配置（保存成功后 TdApi 会做这一步）：整体替换快照。
+    session_->set_trading_rules(make_snapshot(/*global_max_volume=*/99, "", 0));
+
+    const ResolvedRules* new_if = session_->instrument_brief_for_test("IF2506")->resolved_rules;
+    const ResolvedRules* new_rb = session_->instrument_brief_for_test("rb2701")->resolved_rules;
+    ASSERT_NE(new_if, nullptr);
+    EXPECT_EQ(new_if->max_order_volume, 99) << "下一笔下单必须立即读到新规则";
+    EXPECT_EQ(new_if, new_rb);
+    EXPECT_NE(new_if, old_if) << "替换是换指针，不是原地改块";
+
+    // 旧块仍完整（这里直接读旧指针 = 模拟「上一笔下单还在用旧快照」的可见行为）。
+    EXPECT_EQ(old_if->max_order_volume, 10) << "an in-flight order's rule block must not change";
+}
+
+TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings) {
+    // ADR 0068 决策 13：盘中改配置只管下一笔下单，在飞委托的回报与撤单不受影响。
+    // 判据：规则快照替换后，已发出委托的撤单定位信息仍在（否则「改个配置把在飞单变成
+    // 撤不掉」会成为最难查的运维故障）。
+    // 在飞委托 = 已发出、尚待回报的委托。它的撤单定位信息（`CancelContext`）由 place_order
+    // 登记，与规则快照是两套独立状态；这里用生产同款注入口造一条完整定位（`td_cancel_order_test`
+    // 也用这个入口，避免为了造定位去伪造一整条柜台回报链）。
+    // 先进入 Ready 并装载合约（撤单要求 Ready；规则断言要读合约表里的热路径指针）。
+    enter_ready_with_instrument();
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/301, CancelContext{.order_ref = "000000000001",
+                                        .exchange_id = "CFFEX",
+                                        .instrument_id = "IF2506",
+                                        .front_id = 11,
+                                        .session_id = 22});
+    session_->set_trading_rules(make_snapshot(/*global_max_volume=*/10, "", 0));
+
+    int cancel_sent = 0;
+    session_->set_order_action_send_hook([&cancel_sent](CThostFtdcInputOrderActionField&, int) {
+        ++cancel_sent;
+        return 0;
+    });
+
+    // 盘中改配置：整体替换规则快照。
+    session_->set_trading_rules(make_snapshot(/*global_max_volume=*/99, "IF", 5));
+
+    // 「下一笔下单立即读到新规则」的判据：热路径指针已指向新块（AC7 的配置侧）。
+    // 若 set_trading_rules 变成 no-op，这条先红，下面的撤单断言就不会替它背书。
+    const InstrumentBrief* brief = session_->instrument_brief_for_test("IF2506");
+    ASSERT_NE(brief, nullptr);
+    ASSERT_NE(brief->resolved_rules, nullptr);
+    // 品种层 `IF` 覆盖成 5（合约 `IF2506` 没有自己的层）→ 5 是这次替换后该合约的有效值。
+    EXPECT_EQ(brief->resolved_rules->max_order_volume, 5);
+
+    EXPECT_TRUE(session_->cancel_order(301))
+        << "replacing the rules snapshot must not drop in-flight order locators";
+    EXPECT_EQ(cancel_sent, 1);
 }
 
 }  // namespace
