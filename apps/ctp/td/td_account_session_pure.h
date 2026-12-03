@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <dztrader/data_type.h>  // DzOrderId
 
@@ -12,7 +13,7 @@
 
 namespace dztrader::ctp {
 
-/// 撤单定位上下文: 撤销一笔本系统登记的委托所需的全部柜台字段 (契约 td-order「撤单定位语义」).
+/// 撤单定位上下文: 撤销**一条 leg** 所需的全部柜台字段 (契约 td-order「撤单定位语义」).
 ///
 /// CTP 要求两条定位方式二选一 (#553):
 /// - **方式 A（优先, 与会话无关）**: `OrderSysID` + `ExchangeID` —— 重连 / 进程重启后
@@ -21,14 +22,19 @@ namespace dztrader::ctp {
 ///   `OrderSysID` 还没有, 只能用会话三元组定位。
 /// `ExchangeID` / `InstrumentID` 是两条路共同必填的字段, 因此也在本结构里。
 ///
+/// **粒度 = leg**（#583 / ADR 0067 决策 3/5）：AUTO 拆单后一个父单对应 N 条柜台报单，
+/// 每条 leg 有**自己的** `OrderRef` / `OrderSysID`。`OrderRefMap` 按「父单 → 该父单全部
+/// leg 的上下文」存储，撤单时逐 leg 各发一次请求（已终态 leg 跳过）。
+///
 /// 三个来源 (后写覆盖前写, 只覆盖非空字段):
-/// 1. `place_order()` 成功发单后登记: order_ref / exchange_id / instrument_id +
+/// 1. `place_order()` 成功发出一条 leg 后登记: order_ref / exchange_id / instrument_id +
 ///    当前会话的 front_id/session_id (登录响应给的是本会话值, 方式 B 用);
-/// 2. `on_rtn_order()` 收到柜台回报: `order_sys_id` 只有回报才有, 各字段按回报原样覆盖;
-/// 3. 登录日装载从当日委托行重建 (进程重启后): **已回报过的单**恢复方式 A 需要的
-///    order_sys_id / exchange_id / instrument_id; 回报未到就重启的单只剩 order_ref,
-///    没有可用定位字段 (由 cancel_order 本地失败并记录). front/session 一律留 0 ——
-///    会话级字段不持久化, 旧会话值不能用于当前会话。
+/// 2. `on_rtn_order()` 收到柜台回报: 按回报的 `OrderRef` 定位到对应 leg, 覆盖其各字段
+///    (`order_sys_id` 只有回报才有);
+/// 3. 登录日装载从当日委托行的 `orders.ext.legs` 数组重建 (进程重启后): 每个 leg 一条
+///    ——已回报过的 leg 恢复方式 A 需要的 order_sys_id / exchange_id / instrument_id;
+///    回报未到的 leg 只有 order_ref 或为空 (由 cancel_order 对单条 leg 本地失败并记录).
+///    front/session 一律留 0 —— 会话级字段不持久化, 旧会话值不能用于当前会话。
 struct CancelContext {
     std::string order_ref;      ///< CTP OrderRef (按回报原样; 未回报时是下单的 12 位补零值)
     std::string order_sys_id;   ///< CTP OrderSysID (方式 A 定位; 回报到达前为空)
@@ -62,16 +68,32 @@ public:
     const DzOrderId* find_by_order_ref(const std::string& order_ref) const;
     /// 按 OrderSysID 查 DzOrderId, 未找到返回 nullptr
     const DzOrderId* find_by_sys_id(const std::string& sys_id) const;
-    /// 按 DzOrderId 查撤单上下文 (C4), 未找到返回 nullptr
-    const CancelContext* find_cancel_context(DzOrderId order_id) const;
+    /// 按 DzOrderId 查该父单**全部 leg** 的撤单上下文 (登记顺序 = 发单顺序); 未登记返回
+    /// nullptr。
+    ///
+    /// 返回整个 vector 而不是单条：AUTO 拆单后一个父单有 N 条 leg，撤单要对每个未终态
+    /// leg 各发一次请求（#583）。空 vector 不会出现 —— 条目只在登记 leg 时创建。
+    const std::vector<CancelContext>* find_cancel_contexts(DzOrderId order_id) const;
+    /// 按 DzOrderId + `OrderRef` 查**单条 leg** 的撤单上下文; 未找到返回 nullptr。
+    ///
+    /// `order_ref` 内部归一化为 12 位补零形态后匹配（与 `ref_to_id_` 同口径），调用方传
+    /// `"1"` 或 `"000000000001"` 均可。
+    const CancelContext* find_cancel_context(DzOrderId order_id,
+                                             const std::string& order_ref) const;
 
     void insert_by_order_ref(const std::string& order_ref, DzOrderId order_id);
     void insert_by_sys_id(const std::string& sys_id, DzOrderId order_id);
     void erase_by_order_ref(const std::string& order_ref);
 
-    /// C4: 登记 DzOrderId -> CancelContext (place_order 成功后 / 登录日装载重建时调用)
+    /// C4/#583: 登记**一条 leg** 的撤单上下文 (place_order 每条 leg 发送成功后 /
+    /// 登录日装载按 leg 数组重建时调用).
+    ///
+    /// 键 = (父单 `order_id`, 归一化 `order_ref`)：同父单可挂 N 条 leg，互不覆盖；
+    /// 同一 `order_ref` 重复登记只更新该 leg（重连重发同一 leg 的场景）。
     void insert_cancel_context(DzOrderId order_id, const CancelContext& ctx);
-    /// C4: 用柜台回报里的定位字段更新已登记的 CancelContext (on_rtn_order 调用).
+    /// C4/#583: 用柜台回报里的定位字段更新**该 leg** 的 CancelContext (on_rtn_order 调用)。
+    ///
+    /// 按回报的 `OrderRef` 找到对应 leg；找不到（外部单 / 未登记 leg）时 no-op。
     /// 只覆盖非空串 / 非 0 字段: CTP 早期回报可能缺字段, 空值不得擦掉已登记的有效值.
     void update_cancel_context(DzOrderId order_id, const CancelContext& from_report);
 
@@ -103,8 +125,10 @@ public:
 private:
     std::unordered_map<std::string, DzOrderId> ref_to_id_;
     std::unordered_map<std::string, DzOrderId> sys_to_id_;
-    /// C4: DzOrderId -> CancelContext (撤单反向查找)
-    std::unordered_map<DzOrderId, CancelContext> id_to_ctx_;
+    /// C4/#583: DzOrderId -> 该父单**全部 leg** 的 CancelContext (按登记顺序).
+    /// 父单一槽装不下 N 条 leg: 单槽版本下 AUTO 拆 3 leg 只留得下最后一笔的定位,
+    /// 撤单只能撤 1 个 leg（#583 修的就是它）。
+    std::unordered_map<DzOrderId, std::vector<CancelContext>> id_to_ctx_;
     /// DzOrderId -> 裸策略名 (回报回填 strategy_id; 外部单无条目)
     std::unordered_map<DzOrderId, std::string> id_to_strategy_;
     /// DzOrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）

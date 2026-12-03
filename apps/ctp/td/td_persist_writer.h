@@ -29,7 +29,9 @@ class Statement;
 
 namespace dztrader::ctp {
 
-/// 持久化任务 (队列元素, POD payload 避免 SPI 线程 to_json 抛异常).
+/// 持久化任务 (队列元素). `data` 一律**值拷贝**入队（`OrderRecord` 自 #583 起带 leg 明细
+/// vector，深拷贝后与调用方解耦）；JSON 序列化仍在 Writer 线程做，避免 SPI/主线程 to_json
+/// 抛异常。
 /// 注意: data 必须是第二个成员 — td_account_session.cpp 用位置聚合初始化
 /// PersistTask{Kind::X, rec}, 新增成员只能追加在尾部.
 struct PersistTask {

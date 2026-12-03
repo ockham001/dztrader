@@ -1050,6 +1050,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     // 判据在报文层（发送钩子捕获的 `CThostFtdcInputOrderField`），不是读规划结果。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
+    // 会话级 FrontID/SessionID（方式 B 撤单定位）：生产由登录响应写入，本夹具没有柜台。
+    // 不注入的话「刚提交、回报未到就撤单」只能走不到方式 B，多 leg 撤单的会话内路径不可测。
+    session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
@@ -1086,6 +1089,22 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
     EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3);
 
+    // ②-b **刚提交、回报未到就撤单**（#583）：父单的 2 条 leg 各发一次撤单请求。
+    // 这一层钉的是 `place_order()` 真的按 leg 登记了定位上下文 —— 旧单槽实现下第 2 条 leg
+    // 会覆盖第 1 条，这里只会发出 1 条请求。（纯层「N 条互不覆盖」见
+    // td_account_session_pure_test。）
+    std::vector<std::string> cancel_refs;
+    session_->set_order_action_send_hook(
+        [&cancel_refs](CThostFtdcInputOrderActionField& f, int /*request_id*/) {
+            cancel_refs.emplace_back(f.OrderRef);
+            return 0;
+        });
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(req.order_id));
+    ASSERT_EQ(cancel_refs.size(), 2u)
+        << "cancelling the parent must reach every leg registered by place_order";
+    EXPECT_NE(cancel_refs[0], cancel_refs[1])
+        << "each cancel request locates its own leg (distinct OrderRef, method B)";
+
     // ③ 两条 leg 回报到达后，策略侧仍然只看到**一条**父单行（不是两行）。
     // 「已发出、未回报」的委托**不**入 `orders`：落库由回报驱动（#582 的本地预冻结只写
     // 内存里的活动委托表，不落库），因此这里必须先把两条 leg 的回报喂进来。
@@ -1110,6 +1129,15 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     }
     EXPECT_EQ(order_frames, 1)
         << "both legs of one parent changing within a single processing round must push one frame";
+
+    // ④ 全部 leg 的柜台身份落 `orders.ext.legs`（#583 / ADR 0067 决策 4）：
+    // 重启后登录日装载靠它逐 leg 重建撤单定位与重放识别，缺一条就撤不到、还会被当外部单。
+    EXPECT_EQ(scalar_int("SELECT json_array_length(json_extract(ext, '$.legs')) FROM orders"), 2)
+        << "a two-leg parent must persist both leg identities";
+    EXPECT_EQ(scalar_int("SELECT COUNT(DISTINCT json_extract(value, '$.order_ref'))"
+                         " FROM orders, json_each(orders.ext, '$.legs')"),
+              2)
+        << "each leg needs its own OrderRef in the array";
 }
 
 TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrderTime) {
@@ -1151,6 +1179,9 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
               std::string(sent_orders_.front().field.OrderRef));
     // ② OrderSysID 同（撤单方式 A 与会话无关，是重启后仍可撤的依据）。
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_sys_id') FROM orders"), "    900714");
+    // ②-b 单 leg 父单不写 `legs` 数组（#583）：单值键已完整表达该 leg，数组是纯冗余；
+    // 读端（登录日装载）对无数组的行有单值键回落路径。
+    EXPECT_EQ(scalar_text("SELECT COALESCE(json_type(ext, '$.legs'), 'null') FROM orders"), "null");
     // ③ 报单时间来自柜台回报的 InsertTime（09:30:45 = 34245 秒），不是 0。
     EXPECT_EQ(scalar_int("SELECT time FROM orders"), 34245);
     // ④ 行上的 seq 与帧的 seq 相同（契约 td-data-sync §2：同一事件帧与 DB 行同 seq）。
@@ -1755,7 +1786,7 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
     // 品种层 `IF` 覆盖成 5（合约 `IF2506` 没有自己的层）→ 5 是这次替换后该合约的有效值。
     EXPECT_EQ(brief->resolved_rules->max_order_volume, 5);
 
-    EXPECT_TRUE(session_->cancel_order(301))
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
         << "replacing the rules snapshot must not drop in-flight order locators";
     EXPECT_EQ(cancel_sent, 1);
 }

@@ -23,6 +23,7 @@
 
 #include "td/td_day_load.h"
 #include "td/td_persist_records.h"
+#include "td/td_persist_writer.h"
 #include "test_temp_dir.h"
 
 namespace dztrader::ctp {
@@ -175,6 +176,32 @@ void insert_taccount(SQLite::Database& db, const std::string& acct, const char* 
     s.bind(11, static_cast<int64_t>(seq));
     s.bind(12, "dztd_test");
     s.exec();
+}
+
+/// `orders.ext.legs` 数组的一个元素（#583）。只写测试关心的键；未回报 leg 的
+/// `order_sys_id` 留空、计数器留 0。
+nlohmann::json make_leg_ext(const char* order_ref,
+                            const char* order_sys_id,
+                            DzPositionEffect effect,
+                            DzOrderStatus status,
+                            int32_t volume,
+                            int32_t volume_traded) {
+    nlohmann::json leg = nlohmann::json::object();
+    leg[kOrderLegExtOrderRef] = order_ref;
+    if (order_sys_id[0] != '\0') {
+        leg[kOrderLegExtOrderSysId] = order_sys_id;
+    }
+    leg[kOrderLegExtPositionEffect] = static_cast<int>(effect);
+    leg[kOrderLegExtStatus] = static_cast<int>(status);
+    leg[kOrderLegExtVolume] = volume;
+    leg[kOrderLegExtVolumeTraded] = volume_traded;
+    if (status != DZ_ORDER_SUBMITTING) {
+        // 已回报的 leg 带柜台时间（重启后重放去重按 leg 比这几个字段）。
+        leg[kOrderLegExtTime] = 34245;
+        leg[kOrderLegExtInsertTime] = 1720000000;
+        leg[kOrderLegExtUpdateTime] = 1720000100;
+    }
+    return leg;
 }
 
 // ============================================================================
@@ -758,7 +785,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     rebuild_order_mappings(map, day.orders);
 
     // 方式 A 的定位字段齐全: OrderSysID + ExchangeID, 与会话无关 (重连/重启后仍有效)
-    const CancelContext* ctx = map.find_cancel_context(11);
+    const CancelContext* ctx = map.find_cancel_context(11, "000000000011");
     ASSERT_NE(ctx, nullptr);
     EXPECT_EQ(ctx->order_ref, "000000000011");
     EXPECT_EQ(ctx->order_sys_id, "    900011") << "OrderSysID must be restored verbatim from ext";
@@ -768,7 +795,7 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     EXPECT_EQ(ctx->session_id, 0);
 
     // 回报未到的单: 只有 order_ref; 方式 A 不可用 → cancel_order 本地失败并记录 (不静默)
-    const CancelContext* pending = map.find_cancel_context(12);
+    const CancelContext* pending = map.find_cancel_context(12, "000000000012");
     ASSERT_NE(pending, nullptr);
     EXPECT_EQ(pending->order_ref, "000000000012");
     EXPECT_TRUE(pending->order_sys_id.empty());
@@ -787,7 +814,262 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
 
     // 外部单不参与重建 (否则重放回报会被误判成本地单, is_external 翻转)
     EXPECT_EQ(map.find_by_order_ref("000000000013"), nullptr);
-    EXPECT_EQ(map.find_cancel_context(13), nullptr);
+    EXPECT_EQ(map.find_cancel_contexts(13), nullptr);
+}
+
+// ============================================================================
+// #583: 多 leg 父单 —— `orders.ext.legs` 数组逐 leg 重建
+//
+// 旧实现的两个后果（本组用例分别钉住）：
+// 1. 撤单：`CancelContext` 是按父单单槽存的，登录日装载对每个父单只建 1 条 ——
+//    AUTO 拆 3 leg 的父单重启后只能撤 1 个 leg；
+// 2. 重放识别：单值 `order_ref` 只表示主 leg，另外 2 个 leg 的 `OrderRef` 没进映射，
+//    CTP 重放它们时会被当成**外部单**新造 `order_id`（orders 行数虚增、成交挂错）。
+// ============================================================================
+
+TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
+    {
+        auto db = open_rw();
+        // 3-leg AUTO 父单（平昨 + 平今 + 补开仓），3 条 leg 都已回报。
+        // 单值键表示主 leg（第 1 条），legs 数组存全部 3 条。
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900101";
+        ext["leg_position_effect"] = static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+        ext[kOrderExtLegs] = nlohmann::json::array(
+            {make_leg_ext("000000000101", "    900101", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                          DZ_ORDER_NOT_TRADED, 2, 0),
+             make_leg_ext("000000000102", "    900102", DZ_POSITION_EFFECT_CLOSE_TODAY,
+                          DZ_ORDER_NOT_TRADED, 1, 0),
+             make_leg_ext("000000000103", "    900103", DZ_POSITION_EFFECT_OPEN,
+                          DZ_ORDER_NOT_TRADED, 2, 0)});
+        insert_order(db, "acc1", "20260901", 101, "000000000101", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_SHORT, ext, /*avg_price=*/0.0,
+                     DZ_POSITION_EFFECT_AUTO);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+    ASSERT_EQ(day.orders[0].legs.size(), 3u) << "the leg array must be parsed into OrderRecord";
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    // 核心 AC: 父单可挂 N 个撤单定位上下文，不再互相覆盖。
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(101);
+    ASSERT_NE(contexts, nullptr);
+    ASSERT_EQ(contexts->size(), 3u) << "one cancel context per leg, not one per parent";
+    const char* const refs[] = {"000000000101", "000000000102", "000000000103"};
+    const char* const sys_ids[] = {"    900101", "    900102", "    900103"};
+    for (std::size_t i = 0; i < contexts->size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ((*contexts)[i].order_ref, refs[i]) << "registration order = send order";
+        EXPECT_EQ((*contexts)[i].order_sys_id, sys_ids[i]);
+        EXPECT_EQ((*contexts)[i].exchange_id, "CFFEX");
+        EXPECT_EQ((*contexts)[i].instrument_id, "IF2506");
+        EXPECT_EQ((*contexts)[i].front_id, 0) << "session-scoped fields are not persisted";
+        EXPECT_EQ((*contexts)[i].session_id, 0);
+    }
+    // 逐 leg 的 order_ref / OrderSysID -> order_id 映射同样恢复：CTP 重放这 3 条 leg 时
+    // 全部命中本地父单，不会被当成外部单。
+    for (int i = 0; i < 3; ++i) {
+        const DzOrderId* by_ref = map.find_by_order_ref(refs[i]);
+        ASSERT_NE(by_ref, nullptr) << refs[i];
+        EXPECT_EQ(*by_ref, 101);
+        const DzOrderId* by_sys = map.find_by_sys_id(sys_ids[i]);
+        ASSERT_NE(by_sys, nullptr) << sys_ids[i];
+        EXPECT_EQ(*by_sys, 101);
+    }
+}
+
+TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {
+    // 数组缺主 leg（写端损坏 / 混版残留）：单值键仍必须建出映射与撤单上下文 —— 否则主 leg
+    // 撤不掉，且 CTP 重放它会因映射缺失被当成外部单。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900105";
+        ext[kOrderExtLegs] = nlohmann::json::array({make_leg_ext(
+            "000000000106", "    900106", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
+        insert_order(db, "acc1", "20260901", 105, "000000000105", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, ext);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(105);
+    ASSERT_NE(contexts, nullptr);
+    ASSERT_EQ(contexts->size(), 2u) << "array leg + patched primary leg";
+    const CancelContext* primary = map.find_cancel_context(105, "000000000105");
+    ASSERT_NE(primary, nullptr);
+    EXPECT_EQ(primary->order_sys_id, "    900105");
+    EXPECT_NE(map.find_by_order_ref("000000000106"), nullptr);
+    EXPECT_NE(map.find_by_sys_id("    900106"), nullptr);
+}
+
+TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
+    // 兼容性：新数组键与旧单值键并存 —— 数组给出全部 leg，单值键仍是主 leg 的回落；
+    // 未知键（模拟未来写端 / 老读端场景）与坏形状（legs 不是数组、元素不是对象）都不得
+    // 让装载崩溃，按「取零值 / 忽略」处理（ADR 0041 §1）。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900201";
+        ext["future_top_level_key"] = {{"nested", true}, {"count", 3}};
+        nlohmann::json legs = nlohmann::json::array();
+        legs.push_back(make_leg_ext("000000000201", "    900201", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                    DZ_ORDER_NOT_TRADED, 2, 0));
+        // 坏元素：不是对象 → 跳过
+        legs.push_back("not-an-object");
+        // 坏元素：字段类型不符 → 对应字段取零值，元素本身仍可恢复（order_ref 有效）
+        nlohmann::json bad = nlohmann::json::object();
+        bad["order_ref"] = "000000000202";
+        bad["order_sys_id"] = 12345;  // 不是字符串 → 忽略该键
+        bad["effect"] = "close";      // 不是整数 → 忽略该键
+        bad["future_leg_key"] = 7;    // 未知键 → 忽略
+        legs.push_back(bad);
+        ext[kOrderExtLegs] = legs;
+        insert_order(db, "acc1", "20260901", 201, "000000000201", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_SHORT, ext, /*avg_price=*/0.0,
+                     DZ_POSITION_EFFECT_AUTO);
+        // 另一行：legs 键存在但**不是数组**（旧写端 / 损坏数据）→ 忽略，回落单值键。
+        nlohmann::json bad_shape = nlohmann::json::object();
+        bad_shape[kOrderExtOrderSysId] = "    900202";
+        bad_shape[kOrderExtLegs] = "broken";
+        insert_order(db, "acc1", "20260901", 202, "000000000202", 11, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, bad_shape);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 2u);
+    EXPECT_EQ(day.orders[0].legs.size(), 2u)
+        << "malformed array elements are skipped, valid siblings survive";
+    EXPECT_EQ(day.orders[0].legs[0].order_ref, std::string("000000000201"));
+    EXPECT_TRUE(day.orders[0].legs[0].external_order_id[0] != '\0');
+    EXPECT_EQ(day.orders[0].legs[1].order_ref, std::string("000000000202"));
+    EXPECT_EQ(std::string(day.orders[0].legs[1].external_order_id), "")
+        << "wrong-typed order_sys_id is ignored (zero value), not fatal";
+    EXPECT_EQ(static_cast<int>(day.orders[0].legs[1].position_effect),
+              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+        << "wrong-typed effect falls back to the zero value";
+    // 坏形状行：legs 不是数组 → 空数组，回落单值键重建（不崩）。
+    EXPECT_TRUE(day.orders[1].legs.empty());
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(201);
+    ASSERT_NE(contexts, nullptr);
+    EXPECT_EQ(contexts->size(), 2u);
+    const CancelContext* legacy = map.find_cancel_context(202, "000000000202");
+    ASSERT_NE(legacy, nullptr) << "a non-array legs value must fall back to the single-value keys";
+    EXPECT_EQ(legacy->order_sys_id, "    900202");
+}
+
+TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
+    // 写读闭环：生产写端只按 `OrderRecord.legs` 落 `orders.ext.legs`，登录日装载再解析回来
+    // —— 两边共用 `td_persist_records.h` 的键常量，本用例防「写端写 A、读端读 B」的静默漂移。
+    OrderRecord multi{};
+    std::strcpy(multi.base.account_id, "acc1");
+    std::strcpy(multi.base.strategy_id, "strat1");
+    std::strcpy(multi.base.instrument_id, "IF2506");
+    std::strcpy(multi.base.exchange_id, "CFFEX");
+    multi.base.order_id = 301;
+    multi.base.direction = DZ_DIRECTION_SHORT;
+    multi.base.position_effect = DZ_POSITION_EFFECT_AUTO;
+    multi.base.status = DZ_ORDER_PART_TRADED;
+    multi.base.volume = 5;
+    multi.base.volume_traded = 1;
+    multi.base.date = 20260901;
+    multi.base.time = 34245;
+    multi.base.seq = 10;
+    std::strcpy(multi.trading_day, "20260901");
+    std::strcpy(multi.order_ref, "000000000301");
+    std::strcpy(multi.external_order_id, "    900301");
+    multi.is_external = 0;
+    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000301",
+                                        .external_order_id = "    900301",
+                                        .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                        .status = DZ_ORDER_ALL_TRADED,
+                                        .volume = 2,
+                                        .volume_traded = 1,
+                                        .volume_canceled = 0,
+                                        .time = 34245,
+                                        .insert_time = 1720000000,
+                                        .update_time = 1720000100});
+    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000302",
+                                        .external_order_id = "    900302",
+                                        .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                        .status = DZ_ORDER_NOT_TRADED,
+                                        .volume = 1,
+                                        .volume_traded = 0,
+                                        .volume_canceled = 0,
+                                        .time = 34246,
+                                        .insert_time = 1720000001,
+                                        .update_time = 1720000101});
+    multi.legs.push_back(OrderLegRecord{.order_ref = "000000000303",
+                                        .external_order_id = "",
+                                        .position_effect = DZ_POSITION_EFFECT_OPEN,
+                                        .status = DZ_ORDER_SUBMITTING,
+                                        .volume = 2,
+                                        .volume_traded = 0,
+                                        .volume_canceled = 0,
+                                        .time = 0,
+                                        .insert_time = 0,
+                                        .update_time = 0});
+    // 单 leg 父单：写端不落数组（单值键已完整表达），读端回落到单值键。
+    OrderRecord single{};
+    single.base = multi.base;
+    single.base.order_id = 302;
+    single.base.volume = 1;
+    single.base.volume_traded = 0;
+    single.base.status = DZ_ORDER_NOT_TRADED;
+    std::strcpy(single.trading_day, "20260901");
+    std::strcpy(single.order_ref, "000000000302");
+    std::strcpy(single.external_order_id, "    900302");
+    {
+        PersistWriter w(db_path_, "dztd_test");
+        w.open();
+        w.start_writer();
+        w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = multi});
+        w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = single});
+        auto token = w.enqueue_flush_signal();
+        ASSERT_TRUE(w.wait_flush(token, std::chrono::seconds(5)));
+        w.stop();
+    }
+    {
+        auto db = open_ro();
+        auto day = load_trading_day(db, "acc1", "20260901");
+        ASSERT_EQ(day.orders.size(), 2u);
+        const auto& restored = day.orders[0];
+        ASSERT_EQ(restored.legs.size(), 3u);
+        EXPECT_EQ(restored.legs[0].order_ref, std::string("000000000301"));
+        EXPECT_EQ(restored.legs[0].external_order_id, std::string("    900301"));
+        EXPECT_EQ(static_cast<int>(restored.legs[0].position_effect),
+                  static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY));
+        EXPECT_EQ(static_cast<int>(restored.legs[0].status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+        EXPECT_EQ(restored.legs[0].volume, 2);
+        EXPECT_EQ(restored.legs[0].volume_traded, 1);
+        EXPECT_EQ(restored.legs[0].update_time, 1720000100);
+        EXPECT_EQ(restored.legs[2].order_ref, std::string("000000000303"));
+        EXPECT_EQ(static_cast<int>(restored.legs[2].status), static_cast<int>(DZ_ORDER_SUBMITTING))
+            << "a planned leg must survive the round trip (restart replay identification)";
+        EXPECT_EQ(day.orders[1].legs.size(), 0u)
+            << "single-leg parents rely on the single-value keys (no redundant array)";
+    }
+    {
+        // 通过真实 DB 列确认写端形状：多 leg 行有数组，单 leg 行没有。
+        auto db = open_ro();
+        SQLite::Statement stmt(db,
+                               "SELECT json_type(ext, '$.legs') FROM orders WHERE order_id = 301");
+        ASSERT_TRUE(stmt.executeStep());
+        EXPECT_EQ(stmt.getColumn(0).getString(), "array");
+        SQLite::Statement stmt2(db,
+                                "SELECT json_type(ext, '$.legs') FROM orders WHERE order_id = 302");
+        ASSERT_TRUE(stmt2.executeStep());
+        EXPECT_TRUE(stmt2.getColumn(0).isNull());
+    }
 }
 
 // ============================================================================

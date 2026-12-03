@@ -306,9 +306,12 @@ foreach(testfile ${TD_CTP_TESTS})
     endif()
     # td_day_load_test 需要 td_day_load.cpp + dztdstore (schema migration, 独立只读连接)
     # + td_account_session_pure.cpp (#553: rebuild_order_mappings 重建 OrderRefMap/CancelContext)
+    # + td_persist_writer.cpp / td_persist_rows.cpp (#583: `orders.ext.legs` 写读闭环用例 ——
+    #   生产写端落数组、登录日装载读回，两边共用键常量，断开任一端都不能被纯 JSON 断言发现)
     if(testname STREQUAL "td_day_load_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_day_load.cpp
-            td/td_account_session_pure.cpp)
+            td/td_account_session_pure.cpp
+            td/td_persist_writer.cpp td/td_persist_rows.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
     # td_login_finalize_test 需要 td_login_finalize.cpp (登录收尾状态机纯逻辑, 无 CTP 依赖)

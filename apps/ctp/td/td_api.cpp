@@ -871,10 +871,21 @@ void TdApi::on_cancel_req(const shm::FrameView& view) {
         return;
     }
     try {
-        bool ok = session->cancel_order(cancel_req.order_id);
-        if (!ok) {
-            SPDLOG_WARN("td cancel_order returned false | account={} order_id={}",
-                        cancel_req.account_id, cancel_req.order_id);
+        // #583: 内部返回三态（全部发出 / 部分发出 / 无可撤）—— bool 会把「用户点了个已结束
+        // 的单」（正常竞态）与「有 leg 没撤出去」（要排查）混成同一个 false。
+        // 公开 C API 不受影响，柜台是否受理仍由 ORDER_REPORT 体现。
+        const CancelOutcome outcome = session->cancel_order(cancel_req.order_id);
+        switch (outcome) {
+            case CancelOutcome::AllSent:
+                break;  // 逐 leg 的 INFO 日志已在 cancel_order 内落
+            case CancelOutcome::PartiallySent:
+                SPDLOG_WARN("td cancel partially sent | account={} order_id={}",
+                            cancel_req.account_id, cancel_req.order_id);
+                break;
+            case CancelOutcome::NothingToCancel:
+                SPDLOG_INFO("td cancel has nothing to cancel | account={} order_id={}",
+                            cancel_req.account_id, cancel_req.order_id);
+                break;
         }
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td cancel_order failed | account={} order_id={} error=\"{}\"",

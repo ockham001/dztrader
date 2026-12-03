@@ -9,8 +9,9 @@
  *    推进聚合状态；「计划中但未回报」的 leg 按提交中参与（否则 3 leg 只回 1 个且全成会提前
  *    判父单全部成交）。
  *
- * 期望值手写（不经被测实现生成）。`load` 的语义（装载行是父单聚合行 → 只重建主 leg 槽）
- * 也在这里钉住，避免它的行为漂移成「装载后重放全 kForward」。
+ * 期望值手写（不经被测实现生成）。`load` 的语义（装载行是父单聚合行 + `ext.legs` 数组 →
+ * 逐 leg 重建槽，无数组时回落主 leg）也在这里钉住，避免它的行为漂移成「装载后重放全
+ * kForward」或「重启后只剩主 leg」。
  */
 
 #include <gtest/gtest.h>
@@ -93,6 +94,47 @@ ReportFilter make_three_leg_parent() {
                                                   .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
                                                   .volume = 3});
     return f;
+}
+
+/// `orders.ext.legs` 数组的一个元素（#583 登录日装载的输入形态）。
+OrderLegRecord make_leg_ext_row(const char* order_ref,
+                                const char* order_sys_id,
+                                DzPositionEffect effect,
+                                DzOrderStatus status,
+                                int32_t volume,
+                                int32_t volume_traded,
+                                int32_t volume_canceled,
+                                int64_t update_time) {
+    OrderLegRecord leg{};
+    std::strcpy(leg.order_ref, order_ref);
+    std::strcpy(leg.external_order_id, order_sys_id);
+    leg.position_effect = static_cast<int8_t>(effect);
+    leg.status = static_cast<int8_t>(status);
+    leg.volume = volume;
+    leg.volume_traded = volume_traded;
+    leg.volume_canceled = volume_canceled;
+    leg.time = 34245;
+    leg.insert_time = update_time - 100;
+    leg.update_time = update_time;
+    return leg;
+}
+
+/// 一条带 `ext.legs` 数组的多 leg 父单聚合行（装载输入）。
+OrderRecord make_loaded_multi_leg_parent() {
+    OrderRecord parent = make_parent(7, /*volume=*/5);
+    parent.base.status = DZ_ORDER_PART_TRADED;
+    parent.base.volume_traded = 2;
+    parent.base.time = 34245;
+    parent.update_time = 1000;
+    std::strcpy(parent.order_ref, "000000000001");
+    std::strcpy(parent.external_order_id, "    900001");
+    parent.legs.push_back(make_leg_ext_row("000000000001", "    900001",
+                                           DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_ORDER_ALL_TRADED, 2,
+                                           2, 0, 1000));
+    parent.legs.push_back(make_leg_ext_row("000000000002", "    900002",
+                                           DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_ORDER_NOT_TRADED, 3,
+                                           0, 0, 900));
+    return parent;
 }
 
 // ============================================================================
@@ -395,7 +437,7 @@ TEST(ReportFilterTrade, CrossDayAndCrossExchangeSameTradeIdForward) {
 }
 
 // ============================================================================
-// load：装载行是父单聚合行 → 只重建主 leg 槽
+// load：装载行是父单聚合行 → 按 ext.legs 数组逐 leg 重建槽（#583）
 // ============================================================================
 
 TEST(ReportFilterLoad, ReplayingLoadedRowIsSkipped) {
@@ -404,6 +446,118 @@ TEST(ReportFilterLoad, ReplayingLoadedRowIsSkipped) {
     EXPECT_EQ(Verdict::kSkip, f.check_order(row));
     EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001")));
     EXPECT_NE(nullptr, f.find_order(1));
+}
+
+TEST(ReportFilterLoad, RebuildsEveryLegSlotFromLegArray) {
+    // 重启后只重建主 leg 的旧实现会让第 2 个 leg 的槽在装载后为空 —— 冻结重建少种一条、
+    // 撤单候选也少一条（#583）。这条钉「数组里的每条 leg 都变成槽」。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+
+    // 父单聚合行原样保留（装载不重新融合：已落库的聚合状态就是基准）。
+    const OrderRecord* parent = f.find_order(7);
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(parent->base.volume, 5) << "the parent row keeps the original order volume";
+
+    // 冻结重建（apply_position_query 的输入）：按 leg 逐条，已终态的 leg 不出现。
+    const auto active = f.active_orders(20260901);
+    ASSERT_EQ(active.size(), 1u) << "the terminal leg must be excluded, the live leg kept";
+    EXPECT_STREQ(active[0].order_ref, "000000000002");
+    EXPECT_EQ(static_cast<int>(active[0].leg_effect()),
+              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_TODAY));
+    EXPECT_EQ(active[0].base.volume, 3);
+
+    // 撤单候选（cancel_order 的输入）：只剩未终态 leg。
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    ASSERT_EQ(refs->size(), 1u);
+    EXPECT_EQ((*refs)[0], "000000000002");
+
+    // 重放同一批 leg 回报 → 全 kSkip（基准含**每 leg** 的 update_time / 成交量 / 状态）。
+    EXPECT_EQ(Verdict::kSkip,
+              f.check_order(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2)));
+    EXPECT_EQ(Verdict::kSkip,
+              f.check_order(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 900, 3)));
+}
+
+TEST(ReportFilterLoad, LegacyRowWithoutLegArrayStillRestoresPrimaryLeg) {
+    // 老版本写端的行（没有 legs 数组）：回落单值键，行为与 #553 一致。
+    auto row = make_leg(1, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 2000, 5);
+    auto f = ReportFilter::load({row}, {});
+    const auto refs = f.active_leg_refs(1);
+    ASSERT_TRUE(refs.has_value());
+    EXPECT_TRUE(refs->empty()) << "the only leg is terminal";
+    EXPECT_EQ(Verdict::kSkip, f.check_order(row));
+}
+
+TEST(ReportFilterLoad, AddsPrimaryLegSlotWhenLegArrayOmitsIt) {
+    // 数组缺主 leg（写端损坏 / 混版残留）：单值 `order_ref` 必须补出一个槽，
+    // 否则主 leg 的重放回报走「新 leg」路径、聚合少算一条。
+    OrderRecord parent = make_loaded_multi_leg_parent();
+    parent.legs.erase(parent.legs.begin());  // 只剩第 2 条 leg
+    auto f = ReportFilter::load({parent}, {});
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    const std::set<std::string> active(refs->begin(), refs->end());
+    EXPECT_EQ(active, (std::set<std::string>{"000000000001", "000000000002"}))
+        << "the single-value primary leg must be patched back into the slot set";
+    EXPECT_EQ(f.known_leg_refs(7).size(), 2u);
+}
+
+TEST(ReportFilterKnownLegRefs, IncludesTerminalLegsAndEmptyForUnknownParent) {
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    const std::vector<std::string> known = f.known_leg_refs(7);
+    EXPECT_EQ(known, (std::vector<std::string>{"000000000001", "000000000002"}))
+        << "terminal legs are still known: cancel must tell 'skip' from 'missing'";
+    EXPECT_TRUE(f.known_leg_refs(999).empty());
+}
+
+TEST(ReportFilterSeedParent, KeepsLegDetailArrayWhenSeededAgain) {
+    // 重连重发同一父单：seed 只覆盖骨架，leg 明细数组必须保留 —— 否则 seed 与下一次聚合
+    // 刷新之间若落一次库，`orders.ext.legs` 被写空、重启后 N-1 个 leg 坐标丢失。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    ASSERT_NE(f.find_order(7), nullptr);
+    ASSERT_EQ(f.find_order(7)->legs.size(), 2u);
+    f.seed_parent(make_parent(7, /*volume=*/5));
+    EXPECT_EQ(f.find_order(7)->legs.size(), 2u);
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    EXPECT_EQ(refs->size(), 1u) << "slots survive too (leg1 terminal, leg2 live)";
+}
+
+TEST(ReportFilterLocalReject, KeepsLegDetailArrayForReplayIdentification) {
+    // 极端情形：已发 leg 又收到本地拒单。父单行按终态覆盖，但 leg 明细数组必须留下 ——
+    // 重启后 CTP 重放这些 leg 仍要靠它识别成本地单，否则每轮重启多出 N-1 行假外部单。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    ASSERT_NE(f.find_order(7), nullptr);
+    ASSERT_EQ(f.find_order(7)->legs.size(), 2u);
+    OrderRecord reject = make_leg(7, /*order_ref=*/"", DZ_ORDER_REJECTED, 0, 0, 1100, 5);
+    f.accept_local_reject(reject, /*seq=*/5);
+    EXPECT_EQ(f.find_order(7)->legs.size(), 2u);
+}
+
+TEST(ReportFilterActiveLegRefs, UnknownParentReturnsNullopt) {
+    // 「父单不存在」与「父单全部 leg 已终态」必须可区分（前者调用方回退到定位上下文全集，
+    // 后者是正常的无可撤）。
+    ReportFilter f{"acc1"};
+    EXPECT_FALSE(f.active_leg_refs(1).has_value());
+}
+
+TEST(ReportFilterActiveLegRefs, ParentWithoutLegsReturnsEmptyVector) {
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(9, /*volume=*/5));
+    const auto refs = f.active_leg_refs(9);
+    ASSERT_TRUE(refs.has_value());
+    EXPECT_TRUE(refs->empty());
+}
+
+TEST(ReportFilterActiveLegRefs, AllTerminalLegsReturnsEmptyVector) {
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    auto rec1 = make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1500, 3);
+    f.accept_leg_report(rec1, /*seq=*/1);
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    EXPECT_TRUE(refs->empty()) << "all legs are terminal → nothing to cancel";
 }
 
 }  // namespace

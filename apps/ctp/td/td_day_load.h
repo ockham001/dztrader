@@ -74,7 +74,7 @@ DayLoadData load_trading_day(SQLite::Database& db,
                              const std::string& account_id,
                              const std::string& day);
 
-/// 登录日装载: 从当日委托行重建 order_ref 映射与撤单定位上下文 (#553).
+/// 登录日装载: 从当日委托行重建 order_ref 映射与撤单定位上下文 (#553 / #583).
 ///
 /// 为什么必须重建: `OrderRefMap` 是进程内内存映射, td 进程重启后为空。只重建重放过滤器
 /// (去重基准) 而不重建本映射, 会有两个后果:
@@ -86,9 +86,13 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// 且把外部单塞进 `OrderRef -> order_id` 映射会让重放回报走本地单分支 (is_external 翻转)。
 ///
 /// 每行重建: order_ref / OrderSysID -> order_id, 策略标识 (重放回报回填用), 以及
-/// CancelContext (order_ref / OrderSysID / ExchangeID / InstrumentID)。
-/// front_id / session_id 留 0 —— 会话级字段不持久化, 旧会话值对当前会话无意义;
-/// 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据
+/// CancelContext。
+///
+/// **leg 粒度（#583 / ADR 0067 决策 4）**：多 leg 父单的行带 `ext.legs` 数组 ——
+/// 每个 leg 各重建一条 `OrderRef` / OrderSysID 映射与一条 `CancelContext`（撤单要能对
+/// N 个 leg 各发一次请求）；没有数组的老行（单 leg 父单 / 老版本写端）回落到单值键，
+/// 行为与 #553 一致。front_id / session_id 一律留 0 —— 会话级字段不持久化, 旧会话值对
+/// 当前会话无意义; 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据
 /// (契约 td-order「撤单定位语义」)。
 ///
 /// 归属说明: 本函数放在登录日装载模块而不是 `OrderRefMap` 的成员——它编码的是**装载策略**

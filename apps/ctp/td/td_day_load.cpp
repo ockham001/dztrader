@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,6 +30,18 @@ void copy_to_fixed(char (&dest)[N], const std::string& src) {
     const size_t n = std::min(src.size(), N - 1);
     std::memcpy(dest, src.data(), n);
     dest[n] = '\0';
+}
+
+/// `orders.ext.legs` 里的整数读成「量」：负值与超 int32 上界按边界夹取。
+/// 脏 ext 不得让 Σ leg 委托量变小（误判满成而提前释放冻结）或让冻结量变成负数。
+int32_t clamp_leg_count(int64_t value) noexcept {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > std::numeric_limits<int32_t>::max()) {
+        return std::numeric_limits<int32_t>::max();
+    }
+    return static_cast<int32_t>(value);
 }
 
 /// "YYYYMMDD" 文本 -> DzDate (距纪元天数). 非法回落 0.
@@ -81,6 +94,50 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
         if (const auto it = ext.find(kOrderExtLegPositionEffect);
             it != ext.end() && it->is_number_integer()) {
             record.leg_position_effect = static_cast<int8_t>(it->get<int>());
+        }
+        // #583: 多 leg 明细数组（写端只在多 leg 父单上写）。老版本写端的行没有本键 ——
+        // 空数组 = 回落到单值键，正是向后兼容路径；逐元素逐键做类型检查，坏元素按零值跳过
+        // （未知键 / 类型不符不崩，ADR 0041 §1）。
+        const auto leg_int = [](const nlohmann::json& item, const char* key, int64_t* out) {
+            const auto it = item.find(key);
+            if (it != item.end() && it->is_number_integer()) {
+                *out = it->get<int64_t>();
+            }
+        };
+        if (const auto it = ext.find(kOrderExtLegs); it != ext.end() && it->is_array()) {
+            for (const auto& item : *it) {
+                if (!item.is_object()) {
+                    continue;
+                }
+                OrderLegRecord leg{};
+                if (const auto v = item.find(kOrderLegExtOrderRef);
+                    v != item.end() && v->is_string()) {
+                    copy_to_fixed(leg.order_ref, v->get<std::string>());
+                }
+                if (const auto v = item.find(kOrderLegExtOrderSysId);
+                    v != item.end() && v->is_string()) {
+                    copy_to_fixed(leg.external_order_id, v->get<std::string>());
+                }
+                int64_t effect = leg.position_effect;
+                int64_t status = leg.status;
+                int64_t volume = leg.volume;
+                int64_t volume_traded = leg.volume_traded;
+                int64_t volume_canceled = leg.volume_canceled;
+                leg_int(item, kOrderLegExtPositionEffect, &effect);
+                leg_int(item, kOrderLegExtStatus, &status);
+                leg_int(item, kOrderLegExtVolume, &volume);
+                leg_int(item, kOrderLegExtVolumeTraded, &volume_traded);
+                leg_int(item, kOrderLegExtVolumeCanceled, &volume_canceled);
+                leg_int(item, kOrderLegExtTime, &leg.time);
+                leg_int(item, kOrderLegExtInsertTime, &leg.insert_time);
+                leg_int(item, kOrderLegExtUpdateTime, &leg.update_time);
+                leg.position_effect = static_cast<int8_t>(effect);
+                leg.status = static_cast<int8_t>(status);
+                leg.volume = clamp_leg_count(volume);
+                leg.volume_traded = clamp_leg_count(volume_traded);
+                leg.volume_canceled = clamp_leg_count(volume_canceled);
+                record.legs.push_back(leg);
+            }
         }
     } catch (const std::exception&) {
         // 坏 ext: 视为无扩展字段
@@ -292,14 +349,42 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
         // 仍能保留 AUTO。`insert_parent_effect` 内部只在 AUTO 时登记，显式标志是 no-op。
         map.insert_parent_effect(order.base.order_id, order.base.position_effect);
 
-        // 撤单定位上下文: 方式 A 需要的 OrderSysID + ExchangeID 从当日委托行恢复;
-        // front_id / session_id 留 0 (会话级字段不持久化, 撤单优先走方式 A).
-        CancelContext ctx{};
-        ctx.order_ref = order_ref;
-        ctx.order_sys_id = order_sys_id;
-        ctx.exchange_id = order.base.exchange_id;
-        ctx.instrument_id = order.base.instrument_id;
-        map.insert_cancel_context(order.base.order_id, ctx);
+        // 方式 A 的共同必填字段（ExchangeID / InstrumentID）取父单行。
+        const auto insert_leg_context = [&](const std::string& ref, const std::string& sys_id) {
+            CancelContext ctx{};
+            ctx.order_ref = ref;
+            ctx.order_sys_id = sys_id;
+            ctx.exchange_id = order.base.exchange_id;
+            ctx.instrument_id = order.base.instrument_id;
+            map.insert_cancel_context(order.base.order_id, ctx);
+        };
+        // #583: 多 leg 父单按 `orders.ext.legs` 数组逐 leg 重建 —— 每个 leg 一条映射与
+        // 一条撤单定位上下文，不再互相覆盖（旧实现是父单单槽，只留得下最后一条 leg）。
+        if (!order.legs.empty()) {
+            for (const OrderLegRecord& leg : order.legs) {
+                const std::string leg_ref(leg.order_ref);
+                const std::string leg_sys_id(leg.external_order_id);
+                if (!leg_ref.empty()) {
+                    map.insert_by_order_ref(leg_ref, order.base.order_id);
+                }
+                if (!leg_sys_id.empty()) {
+                    map.insert_by_sys_id(leg_sys_id, order.base.order_id);
+                }
+                insert_leg_context(leg_ref, leg_sys_id);
+            }
+            // 防御：主 leg 的单值键若没进数组（写端损坏 / 老版本残留），补一条上下文，
+            // 避免主 leg 反而撤不掉。**已由数组建过的 ref 不再覆盖**（数组里带柜台回报的
+            // OrderSysID，而单值键可能为空 —— 覆盖会把有效定位抹掉）。
+            if (!order_ref.empty() &&
+                map.find_cancel_context(order.base.order_id, order_ref) == nullptr) {
+                insert_leg_context(order_ref, order_sys_id);
+            }
+        } else {
+            // 单值键路径（老版本写端的行 / 单 leg 父单）：方式 A 需要的 OrderSysID 从
+            // 当日委托行恢复; front_id / session_id 留 0（会话级字段不持久化,
+            // 撤单优先走方式 A）。
+            insert_leg_context(order_ref, order_sys_id);
+        }
     }
 }
 

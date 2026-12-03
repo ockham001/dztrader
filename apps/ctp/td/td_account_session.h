@@ -65,6 +65,32 @@ namespace dztrader::ctp {
 /// 别名到进程内唯一类型 TdNotifyFn (td_notify_types.h); 空 = 仅日志 (不通知 UI).
 using AccountNotifyFn = TdNotifyFn;
 
+/// 撤单处置结果（#583 / ADR 0067 决策 5）。
+///
+/// 语义是「td 对这笔撤单请求**做了什么**」，**不是**柜台的受理结果：柜台是否接受由随后的
+/// `ORDER_REPORT` 体现（正常转 `CANCELLED`，撤单在途被成交吃掉则落 `ALL_TRADED` 等，
+/// 契约 td-order「撤单定位语义」）。
+///
+/// 为什么必须是三态：AUTO 拆单后一个父单有 N 条 leg，撤单要对**每条未终态 leg** 各发一次
+/// 请求（ADR 0067 决策 3/5）。bool 把「全部发出」与「部分 leg 本地失败」混成同一个 false，
+/// 调用方无法区分「用户点了个已结束的单」（正常）和「有 leg 没撤出去」（要排查/告警）。
+///
+/// 公开 C API `dz_cancel_order` **不受影响**，仍是 bool —— 它表达「帧是否写入事件通道」，
+/// 与柜台受理和本枚举都无关（策略侧语义不变）。
+enum class CancelOutcome : uint8_t {
+    /// 该父单有未终态 leg，且全部撤单请求都已发出（柜台受理与否见 ORDER_REPORT）。
+    AllSent = 0,
+    /// 该父单有未终态 leg，但**不是全部**请求都发了出去：某条 leg 缺定位上下文 / 定位字段
+    /// 不可用 / `ReqOrderAction` 返回非 0 / 执行环境缺失（`api_` 为空）。含「一条都没发出去」
+    /// ——它同样表示「有可撤的 leg 但没能全部发出去」，需要的运维动作与部分发出相同（查日志），
+    /// 因此不单列第四态。**不要把这类环境故障归进 `NothingToCancel`**：那会把「该撤没撤成」
+    /// 记成「本来就没得撤」，调用方（TdApi）的日志级别与排查信号会一起丢失。
+    PartiallySent = 1,
+    /// 没有可撤的 leg：会话未就绪 / 订单未登记（外部单）/ 全部 leg 已终态 /
+    /// 基准里没有该父单且无任何定位上下文。属正常竞态（用户点撤单时单已成交/已撤）。
+    NothingToCancel = 2,
+};
+
 class AccountSession {
 public:
     /// 构造 (不连接 CTP).
@@ -158,14 +184,19 @@ public:
     /// 失败 (非 Ready / 风控拒绝 / instrument 未就绪 / 规划失败 / CTP 返回非 0) 记日志, 不抛异常.
     void place_order(const DzOrderReq& req);
 
-    /// 撤单: 反向查找 CancelContext 后按 CTP 要求构造 ReqOrderAction (契约
-    /// td-order「撤单定位语义」). 定位方式 = **方式 A 优先**（`OrderSysID` +
-    /// `ExchangeID`，与会话无关，重连/重启后仍有效）， 该字段不可用（刚提交、回报未到）时退回方式
-    /// B（`OrderRef` + `FrontID` + `SessionID`）。 两种都不可用 → 本地失败并记
-    /// ERROR（不发半填请求，不静默）。
-    /// @return false = 未就绪 / 订单未登记 / 无可用定位字段 / CTP 返回非 0；
-    ///   调用方（TdApi）只记 WARN 并让消息中心承接柜台侧拒绝，本地失败原因在此处的 ERROR 日志。
-    bool cancel_order(DzOrderId order_id);
+    /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
+    /// `ReqOrderAction`（契约 td-order「撤单定位语义」）。已终态 leg 跳过（正常路径，不是
+    /// 错误，也不占柜台撤单流控）。定位方式 = **方式 A 优先**（`OrderSysID` +
+    /// `ExchangeID`，与会话无关，重连/重启后仍有效），该字段不可用（刚提交、回报未到）时退回
+    /// 方式 B（`OrderRef` + `FrontID` + `SessionID`）。两种都不可用 → 该 leg 本地失败并记
+    /// ERROR（不发半填请求，不静默）；其余 leg 照常发出。
+    ///
+    /// 候选 leg 来源：重放过滤器里该父单的**未终态** leg（含计划中尚未回报的 leg）；
+    /// 过滤器没有该父单时回退到已登记的定位上下文全集（保守尝试，不因缺状态信息拒撤）。
+    ///
+    /// @return {@link CancelOutcome}：全部发出 / 部分发出 / 无可撤。调用方（TdApi）据此
+    ///   分级日志；柜台的受理结果经 ORDER_REPORT 体现，不在返回值里。
+    CancelOutcome cancel_order(DzOrderId order_id);
 
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
@@ -368,14 +399,42 @@ public:
     /// 与其余八个发送钩子完全同形态。
     using PositionQuerySendFn = std::function<int(CThostFtdcQryInvestorPositionField&, int)>;
     void set_position_query_send_hook(PositionQuerySendFn hook);
-    /// 测试夹具专用：把一条撤单定位上下文登记进 `order_ref_map_`。
+    /// 测试夹具专用：把一条 leg 的撤单定位上下文登记进 `order_ref_map_`（可多次调用以模拟
+    /// 多 leg 父单 —— 每次登记一条 leg，互不覆盖）。
     ///
-    /// 存在的唯一理由：生产里这条上下文由 `place_order()` 在发单成功后登记；撤单夹具不需要
-    /// 先发一笔真委托，直接用本入口注入同一结构。没有它，`cancel_order()` 在真会话上只能测到
-    /// 「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造与定位方式选择。
+    /// 存在的唯一理由：生产里这条上下文由 `place_order()` 在每条 leg 发单成功后登记；撤单夹具
+    /// 不需要先发一笔真委托，直接用本入口注入同一结构。没有它，`cancel_order()` 在真会话上只能
+    /// 测到「未就绪 / 订单未登记」两条早退路径，正好漏掉本票要钉的字段构造、定位方式选择与
+    /// 「N 个 leg 各发一次」。
     /// 注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
     void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
         order_ref_map_.insert_cancel_context(order_id, ctx);
+    }
+    /// 测试夹具专用：该父单已登记的 leg 撤单上下文 `OrderRef` 列表（登记顺序）。
+    ///
+    /// 为什么需要（#583 AC）：重启后 3 leg 的撤单请求走**方式 A**，而方式 A 的请求按契约
+    /// 不带 `OrderRef`（会话级字段不得混进方式 A）——「三条请求的 `OrderRef` 各不相同」这条
+    /// AC 在线上报文层只能表现为「三条 `OrderSysID` 各不相同」。leg 身份的另一半（每条 leg
+    /// 自己的 `OrderRef` 各占一条、互不覆盖）在这一层断言，两层合起来才等于 AC 的本意。
+    std::vector<std::string> cancel_leg_refs_for_test(DzOrderId order_id) const {
+        const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
+        std::vector<std::string> refs;
+        if (contexts != nullptr) {
+            refs.reserve(contexts->size());
+            for (const CancelContext& ctx : *contexts) {
+                refs.push_back(ctx.order_ref);
+            }
+        }
+        return refs;
+    }
+    /// 测试夹具专用：注入会话级 `FrontID` / `SessionID`（方式 B 撤单定位）。
+    ///
+    /// 生产由登录响应写入；无柜台环境的用例要覆盖「刚提交、回报未到 → 方式 B 撤单」只能
+    /// 显式注入——否则 front/session 恒 0，方式 B 永远不可用，多 leg 撤单在**会话内**的
+    /// 「逐 leg 各发一次」就没有可证伪的观察面（只能靠 seed 上下文的旁路）。
+    void set_session_ids_for_test(int32_t front_id, int32_t session_id) {
+        session_front_id_ = front_id;
+        session_session_id_ = session_id;
     }
     /// 测试夹具专用：驱动生产 `load_trading_day_baseline()`（会话须先 `set_trading_day`）。
     ///
