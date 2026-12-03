@@ -345,9 +345,12 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeIsRejectedLocally) {
 TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
     // 显式常量而不是 `100 + pe + 128`: 依赖 UNKNOWN == -128 这个实现细节, 哨兵值一改
     // order_id 就会变负/撞键, 失败现场与真实原因无关 (issue #367 审查 F5).
+    //
+    // **#580 起 AUTO 不在此列**：它是合法出账值（由规划层解析成实际开平）。若把 AUTO 留在
+    // 这里，这条用例会因为「会话未就绪」而照样绿（拒单原因不同），即 §1.1 判定的失效形态。
+    // AUTO 通过枚举闸门由 `AutoOrderIsNoLongerRejectedAndSendsOneLeg` 正向覆盖。
     const std::vector<std::pair<DzPositionEffect, DzOrderId>> cases = {
         {DZ_POSITION_EFFECT_UNKNOWN, 100},
-        {DZ_POSITION_EFFECT_AUTO, 101},
         {static_cast<DzPositionEffect>(99), 102},
     };
     for (const auto& [pe, order_id] : cases) {
@@ -362,7 +365,7 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
         EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
         EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
     }
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 3);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status <> " +
                          std::to_string(DZ_ORDER_REJECTED)),
               0);
@@ -418,6 +421,9 @@ TEST_F(TdPlaceOrderValidationTest, ValidEnumsPassTheEnumerationGate) {
         {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_CLOSE},
         {DZ_PRICE_FAK, DZ_POSITION_EFFECT_CLOSE_TODAY},
         {DZ_PRICE_FOK, DZ_POSITION_EFFECT_CLOSE_YESTDAY},
+        // #580: AUTO 也是合法出账值，必须同样穿到就绪检查（此前它在这一层就被拒，
+        // 这条组合是本票把「AUTO 不再被枚举闸门拦下」钉在下游的唯一纯闸门判据）。
+        {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_AUTO},
     };
     for (size_t i = 0; i < combos.size(); ++i) {
         session_->place_order(make_req(combos[i].first, DZ_DIRECTION_SHORT, combos[i].second,
@@ -817,12 +823,11 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
     flush_persist();
 
     ASSERT_EQ(sent_orders_.size(), 1u) << "an AUTO order must reach the counter";
-    // 非今昨拆分合约 → 塌缩成普通平仓（此时无持仓，量全落到开仓）。判据：报文开平只能是
-    // `Open` 或 `Close`，**绝不能是** CloseToday/CloseYesterday（CFFEX 收不到今昨区分）。
-    const char offset = sent_orders_.front().field.CombOffsetFlag[0];
-    EXPECT_TRUE(offset == THOST_FTDC_OF_Open || offset == THOST_FTDC_OF_Close)
-        << "a non-split instrument must never receive CloseToday/CloseYesterday, got "
-        << static_cast<int>(offset);
+    // 非今昨拆分合约 + **无持仓** → 塌缩后平仓档没有可平量，量全落到表尾开仓，因此报文开平
+    // 唯一确定是 `Open`。断言唯一值而不是 `Open || Close` 析取：后者对「塌缩路径把
+    // CloseToday/CloseYesterday 漏了出来」这类回归无判别力（review #580 finding 7）。
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
+        << "flat position + non-split instrument must resolve to a single Open leg";
     // 不得同时写一条拒单回报。
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
@@ -970,6 +975,10 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
         EXPECT_EQ(payload.position_effect, DZ_POSITION_EFFECT_AUTO)
             << "the parent keeps the caller's AUTO; the leg effect is td-internal (ADR 0069)";
         EXPECT_EQ(payload.volume, 3) << "parent volume is the original order volume";
+        // AC6 的另一半：`volume_traded` 是 Σ leg 成交。单 leg 下它等于该 leg 的成交量，
+        // 断言它就把「父单量口径」钉完整——只断言 volume 会让「volume_traded 被写成父单量」
+        // 或「恒 0」这两类回归漏网（review #580 finding 8）。
+        EXPECT_EQ(payload.volume_traded, 1) << "parent volume_traded is the sum of leg fills";
     }
     EXPECT_EQ(report_count, 1)
         << "a single-leg AUTO order must surface as exactly one ORDER_REPORT";
@@ -1043,6 +1052,51 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsMultiLegUntilSiblingTicketLands) {
     EXPECT_EQ(reject->status, DZ_ORDER_REJECTED);
     EXPECT_NE(std::string(reject->remark).find("多笔"), std::string::npos)
         << "actual remark: " << reject->remark;
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoEffect) {
+    // **回归用例**（review #580 standards BLOCKING finding 1）：父单开平语义的覆写只能作用于
+    // 策略可见面（推帧 / 落库），**绝不能**污染内部冻结推导。
+    //
+    // 缺陷形态：`on_rtn_order` 若把 `rpt.base.position_effect` 覆写成 AUTO 之后又用同一个
+    // `rpt` 构造 `ActiveOrderUpdate`，`PositionHolding::apply_order` 会因
+    // `!is_close_effect(AUTO)` 直接 return（读不懂的开平不进活动委托表）——在飞的平仓腿冻结
+    // 恒为 0，可用量虚高，第二笔 AUTO 会按全量可用算出「够平」，被柜台拒或超平。
+    //
+    // 判据：SHFE 昨仓 5、AUTO 卖 3 → 回报未成交但已挂单 → `frozen_volume` 必须是 3。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0);
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 709;
+    req.price = 3500.0;
+    req.volume = 3;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    // 柜台回报：已挂单、尚未成交。leg 的真实开平是 CloseYesterday（默认顺序表首元素）。
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900709"));
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
+        << "a live AUTO close leg must still freeze its position; overriding the report effect "
+           "must not leak into the internal order book";
+    // 策略可见面仍然是父单语义（AUTO）——两条要求并不冲突，覆写只发生一次且用对地方。
+    const auto* pos = session_->instrument_brief_for_test("rb2701");
+    ASSERT_NE(pos, nullptr);
 }
 
 // ============================================================================

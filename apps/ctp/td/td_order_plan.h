@@ -15,6 +15,13 @@
  *   并存」。**现存旧实现 `td_offset_converter.{h,cpp}` 同样在拆开平（零生产调用，ADR 0069
  *   Consequences 已判删除）**：#581 落 AUTO 时连同其测试一起删除，收敛方向不得变成「两份都留」。
  *
+ *   **收敛登记（#580 审查要求，理由：ADR 0069 的判据是「实现提交后零命中」，本票首轮 AUTO
+ *   实现提交后 `OffsetConverter` 仍在）**：本票只做单 leg，删除旧实现会同时删掉它 14 个 SHFE
+ *   拆分场景测试，而那些场景的迁移判据（按新顺序断言、不许照搬「先平今」）属 #581 的验收范围。
+ *   因此收敛动作整体落在 #581，本票登记「两份实现的现状与生效边界」：`OffsetConverter` 零生产
+ *   调用（`td_account_session.h` 仍 include 但其类型无使用者），AUTO 解析的唯一生效路径是
+ *   本文件的 `plan_order`。**#581 必须先删旧实现再扩多 leg**，不得在其上叠加。
+ *
  * 与 `to_input_order_field`（td_ctp_mapping.h）的分工：本层决定「发几笔、每笔什么开平/方向/
  * 量/价」，映射层只负责把一笔 leg 变成 CTP 字段。两层都是纯函数；发单层（`place_order`）只做
  * 「按 leg 列表逐笔发送 + 登记柜台身份 + 失败收口」。因此发送钩子只需要证明一条：**规划结果
@@ -65,11 +72,14 @@ struct PlannedLeg {
 
 /// 规划失败原因（**原因面**：调用方据此生成 ORDER_REPORT.remark / 日志，不按列号猜文案）。
 ///
-/// 本票（#580）产出 `UnsupportedRequest` / `InvalidRules` / `UnsupportedInstrument` /
-/// `AutoMultiLegNotImplemented` 四个；其余值是为返回类型定型预留的原因面：
-/// - `NoPosition`：AUTO 有平仓元素但找不到可平量（可达性取决于 #581 的最终拆分语义）
-/// - `UnsupportedInstrument`：组合/套利合约、期权、TAS、未识别产品类型 →
-///   AUTO 本地拒单（fail-closed 白名单，ADR 0069 决策 11）
+/// 本票（#580）产出五个：`UnsupportedRequest` / `InvalidRules` / `UnsupportedInstrument` /
+/// `AutoMultiLegNotImplemented`，以及 `None`。`NoPosition` 是**唯一**为后续票定型预留的值
+/// （AUTO 有平仓元素却找不到可平量——其可达性取决于 #581 的最终拆分语义，本票的
+/// `[开仓]` 结尾 + 补开仓语义下通常到不了）。
+///
+/// `UnsupportedInstrument` 的覆盖范围按本票实现：**非期货**产品类型（组合/套利、期权、
+/// 未识别）一律拒单。ADR 0069 决策 11 的完整白名单还含 TAS 与按类区分的原因面，那是 #581
+/// 的扩展（现在把四类压成一条原因，因为本票不需要用户按类处置）。
 enum class PlanError : std::uint8_t {
     None = 0,
     NoPosition = 1,

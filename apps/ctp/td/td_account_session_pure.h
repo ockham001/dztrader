@@ -83,6 +83,8 @@ public:
     void insert_parent_effect(DzOrderId order_id, DzPositionEffect effect);
     /// 按 DzOrderId 查调用方传入的开平标志；未登记（显式标志 / 外部单）返回 nullptr。
     const DzPositionEffect* find_parent_effect(DzOrderId order_id) const;
+    /// 撤掉父单开平登记（发单失败回滚用，与 insert_parent_effect 对称）。
+    void erase_parent_effect(DzOrderId order_id);
 
     size_t size() const noexcept { return ref_to_id_.size(); }
     void clear() noexcept;

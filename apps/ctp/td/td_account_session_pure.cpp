@@ -180,6 +180,8 @@ const DzPositionEffect* OrderRefMap::find_parent_effect(DzOrderId order_id) cons
     return (it != id_to_parent_effect_.end()) ? &it->second : nullptr;
 }
 
+void OrderRefMap::erase_parent_effect(DzOrderId order_id) { id_to_parent_effect_.erase(order_id); }
+
 void OrderRefMap::clear() noexcept {
     ref_to_id_.clear();
     sys_to_id_.clear();

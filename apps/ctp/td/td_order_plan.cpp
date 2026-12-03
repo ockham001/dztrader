@@ -43,39 +43,49 @@ const PlanErrorInfo* plan_error_info(PlanError error) noexcept {
     return &kPlanErrorInfos[index];
 }
 
-/// 按方向取「可平的那个方向」的持仓侧：卖平多（`SHORT` 报单平多头），买平空。
-const PositionSide* closable_side(const PositionHolding* holding, DzDirection direction) noexcept {
-    if (holding == nullptr) {
-        return nullptr;
-    }
-    return &holding->side(direction == DZ_DIRECTION_SHORT ? DZ_DIRECTION_LONG : DZ_DIRECTION_SHORT);
+/// 该方向「可平多空哪一侧」：卖平多（`SHORT` 报单平多头），买平空。
+///
+/// 返回 `DZ_DIRECTION_LONG` / `DZ_DIRECTION_SHORT` 之一——**不复用 `PositionHolding::side`
+/// 去拿 `PositionSide`**，因为可用量的算法必须走 `PositionHolding` 的四个
+/// `*_available_*` 函数（ADR 0069 Consequences 明文要求保留它们供新解析器使用：它们才是
+/// 「可用量 = 持仓 − 冻结」的唯一实现；在这里重写一遍会让两处算法漂移）。
+DzDirection closable_side(DzDirection direction) noexcept {
+    return direction == DZ_DIRECTION_SHORT ? DZ_DIRECTION_LONG : DZ_DIRECTION_SHORT;
 }
 
-/// 一个平仓元素在该方向可平多少手（`min(可平量, 尚未分配的手数)`）。
+/// 一个平仓元素在该方向可平多少手（已扣掉在飞平仓单的冻结）。
 ///
-/// **用可用量而不是总量**：`PositionHolding::*_available_*` 已扣掉在飞平仓单的冻结，直接用
-/// 总量会让两笔并发 AUTO 都算出「够平」，第二笔必然被柜台拒（这正是本地冻结要解决的问题）。
+/// **用可用量而不是总量**：`PlaceHolding` 的 `*_available_*` 已扣冻结，直接用总量会让两笔
+/// 并发 AUTO 都算出「够平」，第二笔必然被柜台拒（这正是本地冻结要解决的问题）。
 std::int64_t closable_for(const PositionHolding* holding,
                           DzDirection direction,
                           DzPositionEffect element) noexcept {
-    const PositionSide* side = closable_side(holding, direction);
-    if (side == nullptr) {
+    if (holding == nullptr) {
         return 0;
     }
+    const DzDirection side = closable_side(direction);
+    if (element == DZ_POSITION_EFFECT_CLOSE) {
+        // 普通平仓（塌缩路径）：可用量 = 该方向全部（今 + 昨）可用。
+        return side == DZ_DIRECTION_LONG
+                   ? holding->long_available_today() + holding->long_available_yesterday()
+                   : holding->short_available_today() + holding->short_available_yesterday();
+    }
     if (element == DZ_POSITION_EFFECT_CLOSE_TODAY) {
-        return side->today - side->frozen_td;
+        return side == DZ_DIRECTION_LONG ? holding->long_available_today()
+                                         : holding->short_available_today();
     }
     if (element == DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
-        return side->yd - side->frozen_yd;
+        return side == DZ_DIRECTION_LONG ? holding->long_available_yesterday()
+                                         : holding->short_available_yesterday();
     }
     return 0;
 }
 
 /// AUTO 解析的**唯一**实现（#580 单 leg 子集）。
 ///
-/// 算法（ADR 0069 决策 2/7/9/10）：按顺序表逐元素消耗委托量；塌缩时把含有平仓元素的表整体
-/// 换成 `[Close, 开仓]`。每个元素消耗 `min(可平量, 剩余量)`（开仓元素吃掉全部剩余量）。
-/// 产出的 leg 序列即柜台报单序列。
+/// 算法（ADR 0069 决策 2/7/9/10）：按顺序表逐元素消耗委托量；`split_today_yd == false` 时
+/// 平仓元素全部塌缩成一个 `Close`。每个元素消耗 `min(可平量, 剩余量)`（开仓元素吃掉全部
+/// 剩余量）。产出的 leg 序列即柜台报单序列。
 ///
 /// **本票的边界**：算出的 leg 数 > 1 时返回 `AutoMultiLegNotImplemented`。绝不只返回第一笔
 /// ——那会让策略以为整笔已委托，未平的量静默消失。
@@ -94,16 +104,26 @@ OrderPlan plan_auto(const DzOrderReq& req,
         ++plan.leg_count;
     };
 
-    // 塌缩（ADR 0069 决策 7）：非法外合约收不到今昨区分，整表换成普通平仓 + 开仓。
-    // 顺序表的尾部 `开仓` 保留原位（它本来就是同方向的市价/限价单），只有平仓元素被并成
-    // 一个 `Close`。这样四种配置在非 SHFE 上产出**完全相同**的 leg 序列（AC 的判据）。
-    constexpr std::array<DzPositionEffect, 2> kCollapsed = {DZ_POSITION_EFFECT_CLOSE,
-                                                            DZ_POSITION_EFFECT_OPEN};
+    // 塌缩（ADR 0069 决策 7）：非法外合约收不到今昨区分，**平仓元素**整并成一个普通 `Close`。
+    // 表尾 `开仓` 保留原位（它本来就是同方向的市价/限价单）。
+    //
+    // **只在该表真含平仓元素时插入 `Close`**：合法配置 `[开仓]`（空前缀，`is_valid_auto_sequence`
+    // 接受）必须原样产出单笔开仓，不能被硬塞一笔平仓——那会让一个「直接开仓」的配置在塌缩后
+    // 凭空多出一笔平仓腿（多 leg → 本票拒单，也是 #581 的正确性问题）。
+    constexpr std::size_t kMaxElements = 2;
+    std::array<DzPositionEffect, kMaxElements> collapsed{};
     const DzPositionEffect* elements = sequence.elements.data();
     std::size_t element_count = sequence.size;
     if (!ctx.split_today_yd) {
-        elements = kCollapsed.data();
-        element_count = kCollapsed.size();
+        const bool has_close_element = std::any_of(
+            sequence.elements.begin(), sequence.elements.begin() + sequence.size, is_close_element);
+        std::size_t count = 0;
+        if (has_close_element) {
+            collapsed[count++] = DZ_POSITION_EFFECT_CLOSE;
+        }
+        collapsed[count++] = DZ_POSITION_EFFECT_OPEN;  // 校验保证表尾是开仓
+        elements = collapsed.data();
+        element_count = count;
     }
 
     std::int64_t remaining = req.volume;
@@ -115,14 +135,7 @@ OrderPlan plan_auto(const DzOrderReq& req,
             remaining = 0;
             break;
         }
-        // 非 SHFE 塌缩后只剩下 `Close`；此时 `closable_for` 不懂 `Close`（它只认今昨两档），
-        // 要按「该方向全部可用量」算——否则塌缩路径永远算不出可平量，全部落成开仓。
-        const std::int64_t closable =
-            element == DZ_POSITION_EFFECT_CLOSE ? ([&]() -> std::int64_t {
-                const PositionSide* side = closable_side(holding, req.direction);
-                return side == nullptr ? 0 : side->volume() - side->frozen();
-            })()
-                                                : closable_for(holding, req.direction, element);
+        const std::int64_t closable = closable_for(holding, req.direction, element);
         const std::int64_t take = std::min<std::int64_t>(closable, remaining);
         if (take <= 0) {
             continue;  // 该档没有可平量：跳过这个元素，落到下一档（不是错误）
@@ -211,6 +224,10 @@ OrderPlan plan_order(const DzOrderReq& req,
             // 注意**不**在这里做持仓量/今昨能力校验——那是柜台权威语义（同上），
             // 本地拦截只做「不发错方向」这一类底线，不做交易意图改写。`holding` 与 `ctx`
             // 因此刻意不参与本分支（决策 12：AUTO 规则完全不介入显式标志）。
+            //
+            // **已知缺口（登记给 #581，本票不做）**：决策 12 还要求「显式 CloseToday 发到不
+            // 支持今昨的合约上仍原样发送，但记 WARN 留痕」。本层是 noexcept 纯函数（不记日志），
+            // 该 WARN 应落在 `place_order` 的显式分支旁；#580 只做 AUTO tracer bullet，未接。
             plan.legs[0] = PlannedLeg{.direction = req.direction,
                                       .position_effect = req.position_effect,
                                       .volume = req.volume,

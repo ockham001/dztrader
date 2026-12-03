@@ -1033,6 +1033,12 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         // 否则「我下了 AUTO、回报却写着平昨」会让策略以为自己下的是显式平仓（ADR 0067 决策 2
         // 规定 payload 字段布局不变、只改语义）。leg 的真实开平留在 td 内部（orders.ext 的
         // leg 数组，由 #583/#581 承载）。显式标志不登记 → 本映射无条目 → 保留回报原值。
+        //
+        // **必须先把 leg 的真实开平留下来**：下面的持仓冻结由 leg 开平驱动
+        // （`PositionHolding::apply_order` 只认 Close/CloseToday/CloseYesterday，AUTO 会被当作
+        // 「读不懂的开平」直接丢弃条目 → 在飞的平仓腿不冻结 → 可用量虚高 → AUTO 可超平）。
+        // 覆写只作用于策略可见面（推帧 / 落库），内部状态继续用 leg 开平。
+        const DzPositionEffect leg_effect = rpt.base.position_effect;
         if (const DzPositionEffect* parent_effect =
                 order_ref_map_.find_parent_effect(rpt.base.order_id);
             parent_effect != nullptr) {
@@ -1112,7 +1118,7 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
                 ActiveOrderUpdate upd{std::string(rpt.base.instrument_id),
                                       std::string(rpt.order_ref),
                                       rpt.base.direction,
-                                      rpt.base.position_effect,
+                                      leg_effect,
                                       rpt.base.status,
                                       rpt.base.volume,
                                       rpt.base.volume_traded};
@@ -1404,9 +1410,11 @@ void AccountSession::place_order(const DzOrderReq& req) {
         if (ret != 0) {
             SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, req.order_id, order_ref_);
-            // 失败回滚映射
+            // 失败回滚映射（与上面三处登记对称：父单开平表也要撤掉，否则迟到的柜台回报
+            // 会被这条已拒委托的 AUTO 覆写污染——见 review #580 standards finding 9）
             order_ref_map_.erase_by_order_ref(order_ref_str);
             order_ref_map_.erase_strategy(req.order_id);
+            order_ref_map_.erase_parent_effect(req.order_id);
             reject_order(req, std::format("CTP 下单失败: ret={}", ret));
             return;
         }
