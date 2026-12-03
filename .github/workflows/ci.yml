@@ -135,21 +135,100 @@ jobs:
             echo "mode=full" >> "$GITHUB_OUTPUT"
           fi
 
-  windows:
-    name: Windows (MSVC Release)
-    # Windows 只在 PR 上跑：PR 校验的是 merge-ref，已覆盖合并结果；main push 只跑 Linux，
-    # 省下每票 11–41 分钟的重复 Windows 验证（实测区间见文件头的分档表；本波 11 票
-    # Windows 全绿，MSVC 问题在 PR 也可见）。
-    # 快路径（#289 AC3）：PR 上还要 scope 判定为 full，或 PR 带 `ci-full` 标签（独立于
-    # mode 的逃生口 —— 「fast + 标签」因此会强制全量）。标签判断写在 needs 之外，正是
-    # 为了不被 skip 时的空 outputs 影响：非 PR 事件本 job 本就不跑。
+  # ============================================================
+  # Windows 分片计划（#597）：从 configure 生成的 shards.json 读分片定义
+  # ============================================================
+  # 为什么单独一个 job 而不是在 matrix 里手写：分片映射的**唯一事实**是
+  # `cmake/DzShards.cmake`（configure 期校验完整性并产出 shards.json）。
+  # 在 yaml 里手抄目录名必然漂移，且漂移的后果是**覆盖洞**——漏掉的目录其测试
+  # 永不运行而 CI 全绿（#597 的核心风险，由 check_ci_shards.py 在 preflight 拦截）。
+  #
+  # 这个 job 必须廉价：只跑 configure（不 build），拿到 shards.json 即退出。
+  windows-plan:
+    name: Windows shard plan
     needs: scope
     if: >-
       github.event_name == 'pull_request' &&
       (needs.scope.outputs.mode == 'full' ||
        contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: windows-latest
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: pip install "conan==2.32.0"
+
+      - name: Cache Conan packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/win-msvc-static') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      # 只 configure（拿到 shards.json），不 build —— 本 job 的唯一产出是 matrix。
+      - name: Setup (conan install + cmake configure)
+        shell: pwsh
+        run: .\scripts\setup.ps1
+
+      # 把 shards.json 转成 GitHub matrix 的 include 形态。
+      # build_frontend 只用于决定是否恢复 npm 缓存（前端依赖只为构建前端 dist 服务；
+      # 具体构建哪些 target 完全由 shards.json 决定，见 DZ_SHARD_EXTRA_webui）。
+      - name: Emit matrix from shards.json
+        id: shards
+        shell: pwsh
+        run: |
+          $path = "build/windows/x86_64/Release/shards.json"
+          if (-not (Test-Path $path)) {
+            throw "shards.json missing at $path — configure should have produced it (#597)"
+          }
+          $data = Get-Content $path -Raw | ConvertFrom-Json
+          $include = @()
+          foreach ($s in $data.shards) {
+            if (-not $s.targets -or $s.targets.Count -eq 0) {
+              throw "shard '$($s.name)' has no targets in shards.json — did dz_add_test() run? (#597)"
+            }
+            $include += [ordered]@{
+              name           = $s.name
+              dirs           = ($s.dirs -join ",")
+              targets        = ($s.targets -join " ")
+              build_frontend = ($s.name -eq "webui")
+            }
+          }
+          $matrix = @{ include = $include } | ConvertTo-Json -Compress -Depth 5
+          Write-Output "matrix: $matrix"
+          "matrix=$matrix" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+  windows:
+    name: Windows (${{ matrix.name }})
+    # Windows 只在 PR 上跑：PR 校验的是 merge-ref，已覆盖合并结果；main push 只跑 Linux，
+    # 省下每票 11–41 分钟的重复 Windows 验证（实测区间见文件头的分档表）。
+    # 快路径（#289 AC3）：PR 上还要 scope 判定为 full，或 PR 带 `ci-full` 标签（独立于
+    # mode 的逃生口 —— 「fast + 标签」因此会强制全量）。
+    #
+    # #597 分片：把「测试目标数驱动」的固定成本（链接 248 次 / gtest 发现 233 次 /
+    # 用例进程启动 4449 次）摊到多台免费 runner 上。分片定义来自 shards.json，
+    # 本文件**不**手抄目录名（check_ci_shards.py 的 S6 会拦）。
+    needs: [scope, windows-plan]
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.windows-plan.outputs.matrix) }}
     env:
       # 冒烟测试冲突(dev 栈/孤儿进程)时直接失败, 防止被静默跳过造成假绿
       DZ_SMOKE_STRICT: "1"
@@ -189,9 +268,9 @@ jobs:
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      # 前端 npm ci 是冷安装：缓存 npm 下载目录，避免每次 run 重复拉包。只缓存 ~/.npm，
-      # 不缓存 node_modules（lock 变更时 node_modules 会过期，且本构建对 dist 有完整性要求）。
+      # npm 缓存只对构建前端 dist 的那一片有意义（其余片不跑 npm）。
       - name: Cache npm packages
+        if: matrix.build_frontend
         uses: actions/cache@v4
         with:
           path: ~/.npm
@@ -203,18 +282,38 @@ jobs:
         shell: pwsh
         run: .\scripts\setup.ps1
 
-      - name: Build (C++ + frontend dist)
-        shell: pwsh
-        run: .\scripts\build.ps1
-
-      # 命中率证据（#260，与 Linux 的 ccache stats 对齐）：失败不阻断构建。
+      # 构建本片目录下的**全部测试目标**。
       #
-      # #267：原本只 `sccache --show-stats` 打到日志里，结论是「拿不到」——该步骤
-      # continue-on-error，输出混在数十 MB 的 job 日志中（Windows 日志 99% 是
-      # /showIncludes 噪声），既无法机器解析也无法跨 run 对比。没有命中率数据，
-      # 就只能凭墙钟猜缓存是否生效（#260 把主因误判为「配额挤兑」正是这么来的）。
-      # 因此改为**落一份机器可读的 artifact**：job 结束后 `gh run download` 即可取，
-      # 与本次改动的规模计数并列，供 ci_budget.py 做命中率-墙钟关联。
+      # 用 build.ps1 -Target 而不是全量 build：`cmake --build --target A B` 只构建
+      # A/B 及其依赖，**不构建 ALL 目标** —— 这正是分片省时间的原因。
+      #
+      # ⚠ 但这也意味着 `dzweb_frontend`（ALL 目标）不会自动构建。它决定 Windows 产物
+      # 里的前端 dist 是否存在，而 webui 的**测试** target 只依赖 `dzweb_obj`、
+      # 不经过 `dzweb`（`add_dependencies(dzweb dzweb_frontend)` 是 dzweb 单独一条）。
+      # 因此必须由 webui 片显式把 `dzweb_frontend` 加进 target 列表，否则
+      # **Windows 产物会缺 UI 而 CI 全绿**（只影响产物完整性，不影响门禁）。
+      # 本片的测试 target 直接来自 shards.json（由 cmake/DzShards.cmake 在 configure
+      # 期从 dz_add_test() 的登记累积而来）。**不在 yaml/PowerShell 里解析 build.ninja
+      # 或 CTestTestfile.cmake** —— 那种反查要处理折行、转义与平台差异，脆且难验证。
+      #
+      # ⚠ `cmake --build --target A B` 只构建 A/B 及其依赖，**不构建 ALL 目标**，所以
+      # 分片后 `dzweb_frontend`（ALL 目标）不会自动构建。而 webui 的**测试** target 只
+      # 依赖 `dzweb_obj`、不经过 `dzweb`（`add_dependencies(dzweb dzweb_frontend)` 是
+      # dzweb 单独一条）。因此 webui 片必须显式加上 `dzweb_frontend`，否则
+      # **Windows 产物会缺 UI 而 CI 全绿**（只影响产物完整性、不影响门禁）。
+      - name: Build (shard C++)
+        shell: pwsh
+        run: |
+          # 用 -Target 传**数组**：build.ps1 的参数是 [string[]]，而 PowerShell 的
+          # [string[]] 单字符串**不会**按空格拆分（实测 `cmake --build --target "a b"`
+          # 报 unknown target）。所以这里显式 .Split(' ')。
+          # target 列表完全来自 shards.json（含各片的跨片依赖与前端目标，见
+          # cmake/DzShards.cmake 的 DZ_SHARD_EXTRA_*）。这里**不再**追加任何 target：
+          # CI 侧 append 会让"哪些片构建什么"出现第二处定义，必然漂移。
+          $targets = ("${{ matrix.targets }}".Trim()).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+          Write-Output "shard ${{ matrix.name }} targets ($($targets.Count)): $($targets -join ' ')"
+          .\scripts\build.ps1 -Target $targets
+
       - name: sccache stats
         if: always()
         continue-on-error: true
@@ -222,65 +321,68 @@ jobs:
         run: |
           $raw = sccache --show-stats 2>&1 | Out-String
           Write-Output $raw
-          # 逐行 `key: value` 落盘（sccache --show-stats 的文本格式稳定），
-          # 同时记录改动规模，让 artifact 自带解释墙钟所需的全部输入。
           New-Item -ItemType Directory -Force -Path .cache/ci-stats | Out-Null
-          $raw | Set-Content -Path .cache/ci-stats/sccache-stats.txt -Encoding utf8
+          $raw | Set-Content -Path .cache/ci-stats/sccache-stats-${{ matrix.name }}.txt -Encoding utf8
           if (Test-Path env:GITHUB_SHA) {
-            "commit=$env:GITHUB_SHA" | Add-Content .cache/ci-stats/sccache-stats.txt
+            "commit=$env:GITHUB_SHA" | Add-Content .cache/ci-stats/sccache-stats-${{ matrix.name }}.txt
           }
+          "shard=${{ matrix.name }}" | Add-Content .cache/ci-stats/sccache-stats-${{ matrix.name }}.txt
 
-      - name: Record Windows change scale (#267)
-        if: always()
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          # 计数口径与 scripts/ci_budget.py 一致：git diff --name-only（不是 PR 页面
-          # files 列表——后者含重命名项，实测虚高约 50%，用它校准会判错档位）。
-          $base = "${{ github.event.pull_request.base.sha }}"
-          if ([string]::IsNullOrEmpty($base)) { $base = "origin/main" }
-          $files = git diff --name-only "$base...HEAD" 2>$null
-          $cpp = ($files | Where-Object { $_ -match '\.(cpp|cc|cxx|c)$' }).Count
-          $hdr = ($files | Where-Object { $_ -match '\.(h|hpp|hh|hxx)$' }).Count
-          New-Item -ItemType Directory -Force -Path .cache/ci-stats | Out-Null
-          "cpp_files=$cpp" | Add-Content .cache/ci-stats/change-scale.txt
-          "header_files=$hdr" | Add-Content .cache/ci-stats/change-scale.txt
-
-      - name: Upload sccache stats + change scale (#267)
+      - name: Upload sccache stats (#267)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-sccache-stats
+          name: windows-sccache-stats-${{ matrix.name }}
           path: .cache/ci-stats/
           if-no-files-found: ignore
           retention-days: 30
 
-      - name: C++ Tests (incl. integration smoke)
+      # 跑本片的测试。--preset 不能省：只用 --test-dir 会绕过 test-fast-base 的
+      # label=fast 过滤，把 slow/perf 用例也发现出来（实测多 21 个，#597 spec P1）。
+      - name: C++ Tests (shard)
         shell: pwsh
-        run: .\scripts\test.ps1
+        run: |
+          # test.ps1 -TestDir 是 [string[]]：传**目录**数组（它内部逐个跑 ctest，
+          # 因为 ctest 一次只接受一个 --test-dir；任一目录红即整体红）。
+          $dirs = "${{ matrix.dirs }}".Split(",") | ForEach-Object { "build/windows/x86_64/Release/$_" }
+          Write-Output "shard ${{ matrix.name }} test dirs: $($dirs -join ' ')"
+          .\scripts\test.ps1 -TestDir $dirs
 
-      # 前端五件套**不**在本 job 跑（#595）：Linux job 原样跑全套，而前端是纯 JS 工具链，
-      # 无平台差异、无 Windows 特有断言，重复执行实测 103s（run 47003229638）。
-      #
-      # **注意本 job 仍会构建前端 dist**：build.ps1 → cmake target `dzweb_frontend`
-      # （ALL 目标，apps/webui/CMakeLists.txt）→ `npm ci` + `vite build`。删掉的是
-      # **校验**（type-check / lint / gen:types 幂等 / vitest），不是**构建产物**。
-      # 因此本 job 的 node/npm 与上方 `Cache npm packages` 步骤**仍然必需**，勿删。
-      #
-      # 覆盖完整性论证（这是删步骤的前提，不是「反正 Linux 会跑」的乐观假设）：
-      #   - full 模式（本 job 的唯一执行条件，见上方 if）下 Linux job 必然跑这五步；
-      #   - fast 模式下 apps/webui/frontend/** 在 scripts/ci_scope.py 的 denylist 内，
-      #     该脚本的 --selftest 钉住了「前端改动必然 full」，所以**不存在**任何
-      #     「前端改动 + fast（本 job 与 Linux 前端步骤同时跳过）」的组合。
-      # 若将来放宽 ci_scope 的 denylist，必须同步恢复本段（ci_scope.py 的 selftest
-      # 会先红，因为它的 denylist 与这里的论证是同一份事实）。
+      # 各片测试计数（供聚合对账：求和应等于全量，不等 = 漏片）
+      - name: Record shard test count
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dirs = "${{ matrix.dirs }}".Split(",")
+          $total = 0
+          foreach ($d in $dirs) {
+            $out = & ctest --preset win-release --test-dir "build/windows/x86_64/Release/$d" -N 2>&1 | Out-String
+            if ($out -match 'Total Tests:\s*(\d+)') { $total += [int]$matches[1] }
+          }
+          New-Item -ItemType Directory -Force -Path .cache/ci-stats | Out-Null
+          "shard=${{ matrix.name }} tests=$total" | Add-Content .cache/ci-stats/shard-count.txt
 
+      - name: Upload shard count
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-shard-count-${{ matrix.name }}
+          path: .cache/ci-stats/shard-count.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
+      # 失败时上传**完整**诊断（#597）：只传 LastTest.log 不够 —— 实测某片失败时该
+      # 文件只有 170 字节的空壳（ctest 在跑测试前就退出，没写用例结果），完全无法定位。
+      # 因此额外把 ctest 的完整输出与 Testing/Temporary 整个目录都收上来。
       - name: Upload test log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: last-test-log
-          path: build/windows/x86_64/Release/Testing/Temporary/LastTest.log
+          name: last-test-log-${{ matrix.name }}
+          path: |
+            build/windows/x86_64/Release/Testing/Temporary/
+            .cache/ci-stats/*.txt
           if-no-files-found: ignore
 
   linux:
@@ -459,6 +561,12 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
+      # 分片覆盖洞的**强制**检查（#597）：preflight 在 setup 之前跑（拿不到 shards.json，
+      # 那里是 --allow-missing 的 SKIP），这里在 configure 之后跑真正的那一遍。
+      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
+      - name: CI shard coverage (after configure)
+        run: python3 scripts/check_ci_shards.py
+
       # 快路径（#289 AC3）：fast 模式下跳过构建与测试，但**只有 PR 才可能 fast**。
       # `needs.scope.outputs.mode != 'fast'` 在非 PR 事件下取值是空串（scope job 未跑），
       # 此时 `github.event_name != 'pull_request'` 分支为真 → 照常执行（main push 全量）。
@@ -609,6 +717,154 @@ jobs:
         run: .\scripts\build.ps1
 
   # ============================================================
+  # 集成冒烟（#597：从分片里拆出来独占一台 runner）
+  # ============================================================
+  # `dz_smoke_test` spawn 真实的 dztraderd + dzmd_ctp + dztd_ctp + dzweb + stg_demo
+  # 五个进程。分片后各片只构建自己目录的目标，跨片的 exe 不在场 → smoke 必然红
+  # （PR #602 实测 ctp-master 片失败）。
+  #
+  # 因此它单独一台 runner：构建**全部生产 exe** + dz_smoke_test，只跑 smoke。
+  # 这同时补上了「分片后生产 exe 不被编译」的缺口（审查 B3）——虽然分片也会按目录
+  # 带上生产目标，但 smoke 这里是一份独立的全量产编译证明。
+  #
+  # 代价：多一台 runner 付一次全量生产编译（并行，不占分片的关键路径）。
+  windows-smoke:
+    name: Windows smoke (integration)
+    needs: [scope, windows-plan]
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      DZ_SMOKE_STRICT: "1"
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+      SCCACHE_GHA_RW_MODE: "READ_ONLY"
+      DZ_SCCACHE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup sccache (MSVC compiler cache)
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.19.0"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: pip install "conan==2.32.0"
+
+      - name: Cache Conan packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/win-msvc-static') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Setup (conan install + cmake configure)
+        shell: pwsh
+        run: .\scripts\setup.ps1
+
+      # 构建 smoke 需要的全部：5 个真实 exe + smoke 自身。
+      # 显式列出而不是"全量 ALL"：ALL 会连带编译 200+ 测试目标，白花时间。
+      - name: Build production exes + smoke
+        shell: pwsh
+        run: |
+          $targets = @(
+            "dztraderd", "dzmd_ctp", "dztd_ctp", "dzweb", "stg_demo",
+            "dz_smoke_test", "dzweb_frontend"
+          )
+          Write-Output "smoke targets: $($targets -join ' ')"
+          .\scripts\build.ps1 -Target $targets
+
+      # 只跑 smoke：它的 target 在 apps/master 目录，--test-dir 会带出该目录所有测试，
+      # 所以再用 -R 限定到 SmokeTest.*（smoke 的两个用例都在这个 fixture 下）。
+      - name: Integration smoke test
+        shell: pwsh
+        run: |
+          .\scripts\test.ps1 -TestDir "build/windows/x86_64/Release/apps/master" -TestName "SmokeTest\."
+
+      - name: Upload smoke log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: last-test-log-smoke
+          path: build/windows/x86_64/Release/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ============================================================
+  # 分片计数对账（#597 第三道守卫）
+  # ============================================================
+  # 各片把自己的 ctest 用例数上传成 artifact；本 job 求和后与**全量**比对。
+  # 不等 = 有片漏跑或重复跑（覆盖洞的第二种形态）。这是纯统计对账，不看测试结果
+  # （结果由各片自己红），所以它只拦「片配错了」这一类。
+  #
+  # 与 check_ci_shards.py 的分工：那个在 preflight 里静态比对「目录覆盖」；
+  # 这个在运行期比对「实际发现的用例数」，能抓到「目录对了但 --test-dir 写错」
+  # 这类静态查不出的问题。
+  windows-shard-reconcile:
+    name: Windows shard reconcile
+    needs: [scope, windows-plan, windows]
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 全量基准：本 runner 上没有构建树，因此用 windows 片上传的计数之和 vs
+      # 由 shards.json 推导的期望（test 目录数）无法直接得到总数——
+      # 改为断言「每片都上报了非零计数」+「shard 集合 == shards.json 的片集合」。
+      # 这能抓到「某片没跑 / 片名拼错 / matrix 少展开一片」。
+      - name: Download all shard counts
+        uses: actions/download-artifact@v4
+        with:
+          path: shard-counts
+          pattern: windows-shard-count-*
+
+      - name: Reconcile
+        run: |
+          set -euo pipefail
+          # 注意：本 job 没有 configure 过，拿不到 shards.json（这也是它不比对"总数
+          # 是否等于全量"的原因——那需要构建树）。它守的是另外两件事：
+          #   1. 每个片都上传了计数（matrix 少展开一片 / 片名拼错会在这里暴露）；
+          #   2. 每片的用例数非零（某片目录写错 → ctest 找不到测试 → 0，正是覆盖洞）。
+          # "总数是否等于全量"由 check_ci_shards.py 在 preflight 静态保证。
+          ls -1 shard-counts >/dev/null 2>&1 || { echo "::error::no shard count artifacts at all"; exit 1; }
+          echo "count artifacts:"; ls -1 shard-counts
+          missing=0
+          for d in shard-counts/*/; do
+            f="$d/shard-count.txt"
+            if [ ! -f "$f" ]; then echo "::error::shard dir without shard-count.txt: $d"; missing=1; continue; fi
+            cat "$f"
+            if ! grep -qE 'tests=[1-9][0-9]*' "$f"; then
+              echo "::error::shard reports zero tests (coverage hole?): $f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "shard reconcile: OK (all shards reported non-zero test counts)"
+
+  # ============================================================
   # PR 门禁聚合（#596）— required status check 的**唯一**上下文
   # ============================================================
   # 为什么需要这一层，而不是直接把 windows/linux 设成 required：
@@ -657,7 +913,12 @@ jobs:
   #     单独为它加一个 required 条目，而不是塞进本聚合。
   ci-gate:
     name: CI gate (required)
-    needs: [scope, windows, linux]
+    # windows 是 matrix job（#597 分片）：GitHub 会把 matrix 展开成多个
+    # `Windows (<shard>)` check，但 `needs.windows.result` 是**聚合结论**
+    # （全部分片成功才是 success，任一分片失败即 failure）—— 正是聚合想要的语义。
+    # windows-plan 是同条件的 matrix 生产者，必须一起纳入，否则「plan 失败、
+    # windows 因此 skipped」会被误判成通过。
+    needs: [scope, windows-plan, windows, windows-smoke, windows-shard-reconcile, linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

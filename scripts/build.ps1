@@ -20,7 +20,11 @@ param(
     [ValidateSet('Release', 'Debug')]
     [string]$Config,
 
-    [string]$Target
+    # 可重复 / 空格分隔的多个 target（#597：CI 分片要一次构建本片的全部测试 target）。
+    # 用 string[] 而非 string：`cmake --build --target` 接受多个值，但把 "a b" 当成
+    # 单个 target 名会失败（无此 target）。传 `-Target "a b"` 时 PowerShell 会按空格
+    # 拆成数组，正好符合 cmake 语义。
+    [string[]]$Target
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,7 +43,8 @@ try {
     $preset = "win-$($Config.ToLower())"
 
     $cmakeArgs = @('--build', '--preset', $preset)
-    if ($Target) { $cmakeArgs += @('--target', $Target) }
+    $targets = @($Target | Where-Object { $_ })
+    if ($targets.Count -gt 0) { $cmakeArgs += @('--target') + $targets }
     & cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }

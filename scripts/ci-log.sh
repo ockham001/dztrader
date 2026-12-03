@@ -16,7 +16,9 @@
 #   3) 同一个 run/job 的日志已落 `.cache/ci/` 时默认复用，不重复下载。
 #
 # 环境变量:
-#   CI_LOG_ARTIFACT     artifact 名（默认 last-test-log）
+#   CI_LOG_ARTIFACT     artifact 名前缀（默认 last-test-log）。#597 起 Windows 分片
+#                       上传 `last-test-log-<shard>`，按前缀匹配可一并取到；无后缀的
+#                       旧名字仍然精确匹配。
 #   CI_LOG_MAX_BYTES    日志下载前提示阈值字节数（默认 20971520 = 20MB）
 #
 # 日志落 .cache/ci/（已 gitignore）。
@@ -254,6 +256,11 @@ fetch_job() {
 }
 
 # 尝试用失败 run 的测试 artifact 定位；成功返回 0（已打印），无 artifact 返回 1。
+#
+# #597：Windows job 按模块分成多个分片，每个分片上传的 artifact 名带 `-<shard>` 后缀
+# （`last-test-log-webui` 等）——`upload-artifact@v4` 在同一 run 内不允许重名，所以
+# 无法沿用无后缀的单一名字。这里按**前缀**匹配并下载所有命中项：一个 run 里可能有
+# 多个分片失败，全部取下来才能定位到真正红的那些。无后缀的旧名字仍然精确匹配。
 fetch_artifact() {
     local run_id="$1"
     local dir="$OUTDIR/run-${run_id}-artifact"
@@ -262,10 +269,22 @@ fetch_artifact() {
     else
         rm -rf "$dir"
         mkdir -p "$dir"
-        if ! "$GH_BIN" run download "$run_id" --name "$ARTIFACT" --dir "$dir" >/dev/null 2>&1; then
+        # 列出该 run 的全部 artifact 名，取匹配前缀的那些
+        local names
+        names="$("$GH_BIN" api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
+            --jq '.artifacts[].name' 2>/dev/null | grep -E "^${ARTIFACT}(-|$)" || true)"
+        if [ -z "$names" ]; then
             return 1
         fi
-        echo "artifact: '$ARTIFACT' -> $dir"
+        local got=0 n
+        while IFS= read -r n; do
+            [ -z "$n" ] && continue
+            if "$GH_BIN" run download "$run_id" --name "$n" --dir "$dir" >/dev/null 2>&1; then
+                echo "artifact: '$n' -> $dir"
+                got=1
+            fi
+        done <<< "$names"
+        [ "$got" -eq 1 ] || return 1
     fi
     local found=0
     local f

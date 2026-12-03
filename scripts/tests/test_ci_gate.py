@@ -81,51 +81,91 @@ class GreenCasesTest(unittest.TestCase):
     def test_pr_full_all_success(self) -> None:
         self.assert_green([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_pr_fast_windows_skipped(self) -> None:
         self.assert_green([
             "--event", "pull_request", "--mode", "fast",
-            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_pr_fast_with_ci_full_label_forces_windows(self) -> None:
         """ci-full 是文档承诺的逃生口；打了标签 windows 必须跑且必须判绿（#596 B2）。"""
         self.assert_green([
             "--event", "pull_request", "--mode", "fast", "--ci-full", "true",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_pr_full_with_ci_full_label(self) -> None:
         self.assert_green([
             "--event", "pull_request", "--mode", "full", "--ci-full", "true",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_push_linux_only(self) -> None:
         self.assert_green([
             "--event", "push",
-            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=success",
+            "--result", "scope=skipped", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_schedule_warms_cache_only(self) -> None:
         """schedule 只为预热 Windows 缓存，linux/skipped 是预期（#596 B1：原先误判为红）。"""
         self.assert_green([
             "--event", "schedule",
-            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=skipped",
+            "--result", "scope=skipped", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
 
     def test_dispatch_default_skips_linux(self) -> None:
         self.assert_green([
             "--event", "workflow_dispatch", "--run-perf", "false",
-            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=skipped",
+            "--result", "scope=skipped", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
 
     def test_dispatch_run_perf_runs_linux(self) -> None:
         self.assert_green([
             "--event", "workflow_dispatch", "--run-perf", "true",
-            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=success",
+            "--result", "scope=skipped", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_needs_json_is_accepted(self) -> None:
@@ -133,7 +173,8 @@ class GreenCasesTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "full",
             "--needs-json",
             '{"scope":{"result":"success","outputs":{"mode":"full"}},'
-            '"windows":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
+            '"windows-plan":{"result":"success","outputs":{}},'
+            '"windows":{"result":"success","outputs":{}},"windows-smoke":{"result":"success","outputs":{}},"windows-shard-reconcile":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
         ])
 
 
@@ -150,32 +191,57 @@ class RedCasesTest(unittest.TestCase):
         """本脚本存在的核心理由：skipped 被 GitHub 算通过，必须由我们主动判红。"""
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ], "windows")
 
     def test_pr_fast_windows_unexpectedly_ran(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "fast",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "windows")
 
     def test_pr_fast_linux_failed(self) -> None:
         """fast 只跳过 linux 内部的步骤；job 本身红必须拦住（preflight 是其验证面）。"""
         self.assert_red([
             "--event", "pull_request", "--mode", "fast",
-            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=failure",
+            "--result", "scope=success", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=failure",
         ], "linux")
 
     def test_pr_full_linux_failed(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=failure",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=failure",
         ], "linux")
 
     def test_scope_failed(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=failure", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=failure", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "scope")
 
     def test_missing_job_result_is_red(self) -> None:
@@ -188,7 +254,12 @@ class RedCasesTest(unittest.TestCase):
     def test_cancelled_is_red(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows=cancelled", "--result", "linux=cancelled",
+            "--result", "scope=success", "--result", "windows-plan=cancelled",
+ "--result", "windows=cancelled",
+
+ "--result", "windows-smoke=cancelled",
+
+ "--result", "windows-shard-reconcile=cancelled", "--result", "linux=cancelled",
         ], "windows")
 
 
@@ -206,7 +277,12 @@ class UsageErrorTest(unittest.TestCase):
     def test_missing_mode_for_pull_request(self) -> None:
         self.assert_usage_error([
             "--event", "pull_request",
-            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_unknown_event(self) -> None:
@@ -216,7 +292,12 @@ class UsageErrorTest(unittest.TestCase):
         """新增上游 job 却忘了更新矩阵 → 必须炸，不能静默忽略。"""
         self.assert_usage_error([
             "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows=success",
+            "--result", "scope=success", "--result", "windows-plan=success",
+ "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
+
+ "--result", "windows-shard-reconcile=success",
             "--result", "linux=success", "--result", "newjob=success",
         ])
 
@@ -246,7 +327,12 @@ class UsageErrorTest(unittest.TestCase):
         """
         self.assert_usage_error([
             "--event", "push",
-            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=succes",
+            "--result", "scope=skipped", "--result", "windows-plan=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=succes",
         ])
 
     def test_unknown_conclusion_in_needs_json(self) -> None:

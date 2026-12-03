@@ -311,6 +311,24 @@ check_ci_gate() {
     "$PYTHON" "$ROOT/scripts/check_ci_gate_wiring.py" || return $?
 }
 
+check_ci_shards() {
+    # Windows 分片覆盖洞守卫（#597）：分片把墙钟从 ~19min 压到 ~9min，但引入一个比慢
+    # 更严重的风险——**漏掉一个目录 = 那些测试永不运行，而 CI 是绿的**。
+    # configure 期 cmake/DzShards.cmake 已做第一道校验（会 FATAL_ERROR）；
+    # 本步是第二道，覆盖 configure 期做不到的部分：
+    #   - 与 CI 消费端对齐（ci.yml 的 matrix 必须从 shards.json 派生，不能手抄目录名）；
+    #   - 用 shards.json 里的 test_source_dirs 全集做**覆盖率交叉验证**
+    #     （configure 期的校验依赖 CMake 变量，改坏那段逻辑后无人发现；这里独立复核）。
+    #
+    # shards.json 是 configure 产物：本步要求先跑过 setup。若缺失，脚本以 exit 2
+    # 报错而不是静默跳过——静默跳过等于这道守卫消失。
+    "$PYTHON" "$ROOT/scripts/check_ci_shards.py" --selftest || return $?
+    # --allow-missing：preflight 在 CI 里跑在 setup/configure **之前**（此时没有
+    # shards.json）。缺产物时明确报 SKIP 而非静默通过；CI 的 linux job 在 setup 之后
+    # 另跑一次不带该 flag 的调用，覆盖检查在那里真正生效。
+    "$PYTHON" "$ROOT/scripts/check_ci_shards.py" --allow-missing || return $?
+}
+
 check_sysmon_metric_keys() {
     # 指标键集合检查器（#309 AC3）：同一份 15 键集合有 4 处数据副本（sysmon.h 的
     # SYSMON_METRIC_KEYS / 契约 sysmon §2.5 键列表 / TS 夹具 / webui 共享测试夹具
@@ -406,6 +424,7 @@ run_step "Windows CI budget bands (#267)" check_ci_budget
 run_step "orphan exports (#274)" check_orphan_exports
 run_step "ci scope fast path (#289)" check_ci_scope
 run_step "ci gate aggregation + wiring (#596)" check_ci_gate
+run_step "ci shards coverage (#597)" check_ci_shards
 run_step "sysmon metric key set (#309)" check_sysmon_metric_keys
 run_step "push ticket discipline (#309)" check_push_ticket
 run_step "build identity (#515)" check_build_info

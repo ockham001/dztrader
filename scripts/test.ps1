@@ -18,8 +18,16 @@
     .\scripts\test.ps1                      # Release；默认 fast 档
     .\scripts\test.ps1 -Config Debug        # Debug（仅本地）
     .\scripts\test.ps1 -Label slow          # 只跑 slow 穷举档
-    .\scripts\test.ps1 -TestName TimeTest   # 只跑 TimeTest
+    .\scripts\test.ps1 -TestName TimeTest   # 只跑 TestName 匹配的用例
+    .\scripts\test.ps1 -TestDir build\windows\x86_64\Release\apps\webui
+                                            # 只跑该目录（CI 分片用，#597）
 #>
+# -TestDir 说明（#597）：Windows 分片需要「只跑本片目录下的测试」。ctest 的
+# `--test-dir` 指向含 CTestTestfile.cmake 的目录时，只会发现该目录（及其 subdirs()）
+# 的测试。**必须同时保留 --preset**：只用 --test-dir 会绕过 test-base 的 label 过滤，
+# 把 slow/perf 用例也发现出来（实测多 21 个）。
+#
+# 可重复传入多个目录（每片可能覆盖多个模块）。
 param(
     [ValidateSet('Release', 'Debug')]
     [string]$Config,
@@ -27,7 +35,10 @@ param(
     [ValidateSet('fast', 'slow', 'perf')]
     [string]$Label = 'fast',
 
-    [string]$TestName
+    [string]$TestName,
+
+    # 只跑给定构建目录下的测试（可重复）；CI 分片用（#597）
+    [string[]]$TestDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,11 +72,19 @@ try {
     # 显式设置该变量的调用方优先，否则默认 4。
     if (-not $env:CTEST_PARALLEL_LEVEL) { $env:CTEST_PARALLEL_LEVEL = '4' }
 
-    $ctestArgs = @('--preset', $preset)
-    if ($TestName) { $ctestArgs += @('-R', $TestName) }
-    Write-Host "ctest $($ctestArgs -join ' ') (CTEST_PARALLEL_LEVEL=$env:CTEST_PARALLEL_LEVEL)"
-    & ctest @ctestArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # ctest 一次只接受一个 --test-dir，因此多目录时要逐个跑，任一红即整体红。
+    # （CI 的一个 shard 可能覆盖多个模块目录，见 cmake/DzShards.cmake。）
+    $dirList = @($TestDir | Where-Object { $_ })
+    if ($dirList.Count -eq 0) { $dirList = @($null) }
+
+    foreach ($dir in $dirList) {
+        $ctestArgs = @('--preset', $preset)
+        if ($dir) { $ctestArgs += @('--test-dir', $dir) }
+        if ($TestName) { $ctestArgs += @('-R', $TestName) }
+        Write-Host "ctest $($ctestArgs -join ' ') (CTEST_PARALLEL_LEVEL=$env:CTEST_PARALLEL_LEVEL)"
+        & ctest @ctestArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
 }
 finally {
     $buildLock.Dispose()
