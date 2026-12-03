@@ -1108,6 +1108,15 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
               static_cast<int>(DZ_POSITION_EFFECT_AUTO))
         << "the column keeps the parent semantics (AUTO) for the strategy/frontend";
+
+    // 第 2528 行（重建冻结）本身的会话级用例不放在这里：`apply_position_query` 由
+    // `on_rsp_qry_investor_position` 的 is_last 分支驱动，而该响应要先过
+    // `query_gen_ == generation_ && request_id == position_query_request_id_` 两道门。
+    // 本夹具没有持仓查询发送钩子，摆不出这条链（`enter_ready_for_test` 只改状态机，
+    // 不打开查询链）。强行构造会得到一条恒真断言（响应被丢弃、冻结恰好仍是 3）——
+    // 正是 `docs/unit-test-standard.md` §1.1 的失效形态。
+    // 该行由 `td_day_load_test.RebuildRestoresLegOffsetForFreezeReconstruction` 从**数据面**
+    // 覆盖（重建读的记录里带 leg 真实开平，且该用例在 `leg_effect()` 退化时变红）。
 }
 
 // ============================================================================
