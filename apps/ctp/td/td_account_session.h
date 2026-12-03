@@ -358,6 +358,16 @@ public:
     /// 与其余七个发送钩子完全同形态：空 = 生产走 `api_`，注入后走钩子。
     using OrderInsertSendFn = std::function<int(CThostFtdcInputOrderField&, int)>;
     void set_order_insert_send_hook(OrderInsertSendFn hook);
+    /// 持仓查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInvestorPosition` 返回码。
+    ///
+    /// 为什么需要（#582）：本票的 AC「断线重连后冻结仍在」要求把会话摆到「已发单、未回报 →
+    /// 断线 → 重连 → `apply_position_query`」。`req_qry_investor_position_once()` 直接解引用
+    /// `api_`，而 `api_` 只能由 `open()` 创建（需连柜台）；没有本钩子，那条链路在无柜台环境
+    /// 走不到 `apply_position_query`，`rebuild_active_orders` 的重连面就无法证伪（而在
+    /// `apply_order` 上再跑一遍同会话断言是恒真的——`position_rebuild_consumed_` 门会挡住）。
+    /// 与其余八个发送钩子完全同形态。
+    using PositionQuerySendFn = std::function<int(CThostFtdcQryInvestorPositionField&, int)>;
+    void set_position_query_send_hook(PositionQuerySendFn hook);
     /// 测试夹具专用：把一条撤单定位上下文登记进 `order_ref_map_`。
     ///
     /// 存在的唯一理由：生产里这条上下文由 `place_order()` 在发单成功后登记；撤单夹具不需要
@@ -658,6 +668,16 @@ private:
     PositionHolding* ensure_holding(const std::string& instrument_id,
                                     const std::string& exchange_hint = {});
 
+    /// 查现有持仓, **不创建**（缺则返回 nullptr）。
+    ///
+    /// 与 `ensure_holding` 的区别在「没有该合约持仓」时的副作用：创建一条 `volume=0` 的
+    /// 空持仓会让 `push_position` 写出/落库一行**幽灵持仓**（`positions` 表按方向 upsert）。
+    /// 只读语义的路径（如「释放一个可能根本不存在的预冻结」）必须走本函数。
+    PositionHolding* find_holding(const std::string& instrument_id) noexcept {
+        const auto it = holdings_.find(instrument_id);
+        return it != holdings_.end() ? &it->second : nullptr;
+    }
+
     /// 该合约是否为套利 / 组合合约 (product_class == DZ_PRODUCT_SPREAD).
     /// 组合合约不参与持仓统计 (ADR 0049 决策 6): 持仓查询行 / 成交 / 委托冻结一律跳过;
     /// 合约表未命中 (未加载) 返回 false —— 按普通合约处理, 不猜.
@@ -687,6 +707,44 @@ private:
 
     /// is_last 收口: 应用本轮查询累加器 (diff 推帧/零帧/活动委托重灌/PositionRebuild).
     void apply_position_query();
+
+    /// **本地预冻结**（#582）：把一条即将发出的 leg 写进该合约的活动委托表。
+    ///
+    /// `place_order` 在 `ReqOrderInsert` **之前**逐 leg 调用它 —— 这一刻柜台可能已受理但
+    /// 回报还没到（可能几十毫秒）。这段窗口里如果不冻，第二个平仓请求查到的可用量还没扣掉
+    /// 第一笔，于是它按偏大的可用量算出 leg 并被柜台以「平仓不足」拒掉（本票要消除的竞态）。
+    /// 放在发送之前而不是 `ret == 0` 之后，是因为等待发送结果本身就在那个窗口里。
+    ///
+    /// 三个前置条件由调用方保证（都不在本函数里重复判断）：
+    /// - 会话 Ready（`place_order` 已门禁）；
+    /// - `position_baseline_ready_`（基准查询前没有可冻的持仓口径，与 `on_rtn_order` 同门）；
+    /// - 非套利/组合合约（持仓行本身不入账，冻结推导只对单腿合约有意义，同 `on_rtn_order`）。
+    ///
+    /// 开仓与未知开平不冻结（由 `PositionHolding::apply_pre_freeze` 决定），因此多笔开仓
+    /// 可以并发提交。
+    ///
+    /// @param holding 该合约的持仓对象（`nullptr` = 会话尚无该合约持仓，无可冻）
+    /// @param order_ref 该 leg 的柜台 `OrderRef`（内部按 CTP 12 位补零形态归一化）
+    /// @param leg 该 leg 的拆单决策（方向 / 真实开平 / 手数 —— 与发往柜台的报文同源）
+    void pre_freeze_leg(PositionHolding* holding,
+                        const std::string& order_ref,
+                        const PlannedLeg& leg);
+
+    /// **撤销预冻结**（#582）：按 `order_ref` 释放该 leg 的冻结。
+    ///
+    /// 两条调用路径，都是「这个 leg 不会有真实委托在柜台上」的情形：
+    /// 1. `ReqOrderInsert` 返回非 0（发送失败）；
+    /// 2. 柜台/交易所拒单（`on_rsp_order_insert` / `on_err_rtn_order_insert`）——
+    ///    拒单不走 `OrderStatus` 状态机（ADR 0067 决策 6），所以 `apply_order` 永远见不到它，
+    ///    必须在这里显式释放，否则冻结永久残留。
+    ///
+    /// 只删该 `order_ref` 一条 —— 同父单其它 leg 已真实发出，它们的冻结必须留着。
+    /// 未登记的 `order_ref` 是无操作（幂等），两条拒单路径先后到达同一条也不会重复释放。
+    void release_pre_freeze(PositionHolding* holding, const std::string& order_ref);
+
+    /// 把一次冻结变更按方向推 `POSITION_INFO`（`apply_pre_freeze` / `release_freeze` 共用）。
+    /// 无变更时什么都不做 —— 契约 §3 要求「未变化不推不落」。
+    void push_freeze_change(PositionHolding& h, const SideChange& change);
 
     /// 登录日装载 (契约 td-data-sync §3 / ADR 0045 决策 5): 只装当前交易日的订单/成交,
     /// 初始化 seq 计数器与重放过滤器基准. 失败按登录失败路径处理 (返回 false).
@@ -974,6 +1032,7 @@ private:
     LoginSendFn login_send_hook_;
     OrderActionSendFn order_action_send_hook_;
     OrderInsertSendFn order_insert_send_hook_;
+    PositionQuerySendFn position_query_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。

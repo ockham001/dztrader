@@ -218,6 +218,27 @@ protected:
         return r;
     }
 
+    /// 一条针对指定合约/价格/量的委托（#582 的用例全在 `rb2701` 上按 3500 报价，
+    /// 默认的 `make_req` 是 `IF2506`/3900）。平仓方向默认卖（平多头）。
+    static DzOrderReq make_order(const char* instrument,
+                                 DzDirection direction,
+                                 DzPositionEffect effect,
+                                 DzOrderId order_id,
+                                 DzVolume volume,
+                                 double price = 3500.0) {
+        DzOrderReq r{};
+        r.order_id = order_id;
+        std::strcpy(r.strategy_id, "strat1");
+        std::strcpy(r.account_id, "acc1");
+        std::strcpy(r.instrument_id, instrument);
+        r.price = price;
+        r.volume = volume;
+        r.direction = direction;
+        r.price_type = DZ_PRICE_LIMIT;
+        r.position_effect = effect;
+        return r;
+    }
+
     /// 一条合约查询响应行：未登录会话里数据行也会写进合约映射表（is_last 才要求状态），
     /// 用它给 `place_order` 准备可查到的合约。`request_id` 必须匹配会话在途 id（未登录时 = 0）
     /// —— 不匹配的响应会被整条丢弃，`place_order` 就退化成「未知合约」拒单（恒真陷阱）。
@@ -1066,8 +1087,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3);
 
     // ③ 两条 leg 回报到达后，策略侧仍然只看到**一条**父单行（不是两行）。
-    // 本票还没有本地预冻结（#582），所以「已发出、未回报」的委托不入 `orders`；
-    // 落库由回报驱动，因此这里必须先把两条 leg 的回报喂进来。
+    // 「已发出、未回报」的委托**不**入 `orders`：落库由回报驱动（#582 的本地预冻结只写
+    // 内存里的活动委托表，不落库），因此这里必须先把两条 leg 的回报喂进来。
     for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
         session_->on_rtn_order(order_report_for(sent_orders_[i].field));
     }
@@ -1737,6 +1758,443 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
     EXPECT_TRUE(session_->cancel_order(301))
         << "replacing the rules snapshot must not drop in-flight order locators";
     EXPECT_EQ(cancel_sent, 1);
+}
+
+// ============================================================================
+// #582: 本地预冻结——发单即冻结、回报校正、失败回滚、重连恢复
+//
+// 判据口径（为什么断言 `POSITION_INFO` 帧而不读 `PositionHolding`）：
+// 冻结量是**契约字段**（`DzPositionInfo.frozen_volume`），策略与前端只通过帧感知它。
+// 读持仓对象只能证明内部变量变了，证明不了「这条行为可被观察」——而票面 AC2 要求的正是
+// 「冻结生效后推 POSITION_INFO，`frozen_volume` 可经帧读出」。所以下面的用例全部经帧断言，
+// 只有「重连后重建」这一类帧上无法区分（重建前后都是同一个枚举值）时才回落到 DB 行的
+// `frozen_volume` 列，且该列同样由帧同 seq 写入。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, CloseOrderFreezesPositionBeforeAnyReportArrives) {
+    // AC1 + AC2（同一用例，因为 AC2 的判据是 AC1 的唯一可观察面）：
+    // `ReqOrderInsert` 返回 0 之后、柜台回报到达之前，冻结量必须已经增加，且经
+    // `POSITION_INFO.frozen_volume` 可读。
+    //
+    // 反证形态：实现若把预冻结放到 `on_rtn_order` 才做（本票改造前的行为），下面读帧
+    // 得到的是「没有任何 POSITION_INFO 帧」——一条断言都不会因为别的缺陷而假绿。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+    (void)read_frames();  // 丢掉基准查询产生的帧，下面只看发单之后的
+
+    // 卖平多 2 手（SHFE → 平昨）
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/801,
+                                     /*volume=*/2));
+
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the leg must have been sent";
+    // **一笔回报都没喂**。若冻结依赖回报，这里读不到任何持仓帧。
+    const auto frames = read_frames();
+    const auto frozen = dztrader::test::last_position_frame(frames, "rb2701", DZ_DIRECTION_LONG);
+    ASSERT_TRUE(frozen.has_value())
+        << "the freeze must be pushed as POSITION_INFO without waiting for the counter report";
+    EXPECT_EQ(frozen->frozen_volume, 2) << "frozen_volume must already include the in-flight leg";
+    EXPECT_EQ(frozen->volume, 5) << "freezing must not change the position itself";
+    EXPECT_EQ(frozen->yd_volume, 5);
+    EXPECT_EQ(frozen->today_volume, 0);
+
+    // DB 同 seq 落库（契约 td-data-sync §3：任一业务字段变化即取 seq 推帧 + 单行 upsert）。
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 2)
+        << "the pushed freeze must also be persisted (same seq as the frame)";
+}
+
+TEST_F(TdPlaceOrderValidationTest, SecondCloseOrderSeesTheFirstOrdersFreeze) {
+    // AC3（本票的核心竞态）：持仓 15、两笔各 10 手的**串行**平仓。
+    // 第一笔发单成功即冻结 10 → 第二笔读到的可用量只剩 5，于是 AUTO 只平 5、余量由表尾
+    // 开仓接住（ADR 0069 决策 9：不存在「部分平仓后拒单」）。判据在**报文量**上：
+    // 若预冻结缺失，第二笔会算出「够平 10」并发出平 10 的报文 → 柜台必拒（这正是要消除的
+    // 行为）。所以断言「第二笔的平仓 leg 量 == 5」即可证伪。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 15, 15, 15.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long,
+                                                        /*is_last=*/true));
+    flush_persist();
+
+    const DzOrderReq first =
+        make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, /*order_id=*/811,
+                   /*volume=*/10);
+    session_->place_order(first);
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the first close must be sent";
+    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 10);
+
+    // 第二笔：**没有回报进来**，只有第一笔的本地预冻结。
+    DzOrderReq second = first;
+    second.order_id = 812;
+    second.volume = 10;
+    second.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(second);
+
+    // 第一笔平昨 10 + 第二笔：可用量只剩 5 → 平昨 5 + 开 5（两 leg）。
+    ASSERT_EQ(sent_orders_.size(), 3u)
+        << "the second order must be planned against the reduced availability";
+    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 5)
+        << "the second close must only take what the first one left available";
+    EXPECT_EQ(sent_orders_[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
+    EXPECT_EQ(sent_orders_[2].field.VolumeTotalOriginal, 5)
+        << "the remainder is caught by the trailing open leg (no 'partial close' rejection)";
+}
+
+TEST_F(TdPlaceOrderValidationTest, ReportCorrectsPreFreezeAndReleasesTheRemainder) {
+    // AC4：回报到达后用真实成交量校正冻结（部分成交后余量准确释放）。
+    // 场景：平昨 5 手 → 预冻结 5 → 回报「部分成交 2、已撤」= 终态 → 冻结必须归零。
+    // 若回报没能覆盖同一条记录（两处用了不同的 `order_ref` 形态），冻结会残留 5 或翻倍成 10。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(position_row("rb2701", 10, 10, 10.0 * 10.0 * 3500.0,
+                                                        THOST_FTDC_PD_Long,
+                                                        /*is_last=*/true));
+    flush_persist();
+    (void)read_frames();
+
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/821,
+                                     /*volume=*/5));
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 5)
+        << "precondition: the leg must be pre-frozen at its full volume";
+
+    // ① 回报：部分成交 2 手、仍在队列 (非终态) → 冻结应为 5 - 2 = 3。
+    OnRtnOrderField partial = order_report_for(sent_orders_.front().field, "    900821");
+    partial.order.OrderStatus = THOST_FTDC_OST_PartTradedQueueing;
+    partial.order.VolumeTraded = 2;
+    session_->on_rtn_order(partial);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
+        << "the report's real traded volume must correct the pre-freeze, not add to it";
+
+    // ② 回报：剩余 3 手被撤（终态）→ 冻结归零。
+    //    **用 '5'（Canceled）而不是 '2'（PartTradedNotQueueing）**：`'2'` 目前映射成非终态的
+    //    `PART_TRADED`（td_ctp_mapping.cpp 的已知待验证假设，ADR 0069 Consequences），
+    //    用它当终态会让本用例的期望依赖一个尚未证实的语义。撤单的终态面用 `'5'` 表达，
+    //    与「部分成交后撤单」的柜台真实序列一致（CTP 文档的 FAK 序列终点也是 `'5'`）。
+    OnRtnOrderField cancelled = order_report_for(sent_orders_.front().field, "    900821");
+    cancelled.order.OrderStatus = THOST_FTDC_OST_Canceled;
+    cancelled.order.VolumeTraded = 2;
+    session_->on_rtn_order(cancelled);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
+        << "a terminal report must release the whole remaining freeze";
+}
+
+TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
+    // AC5：`ReqOrderInsert` 返回非 0 时冻结立即释放，不留残余。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+    (void)read_frames();
+
+    order_insert_ret_ = -1;  // 网络失败
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/831,
+                                     /*volume=*/3));
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the send was attempted (and failed)";
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
+        << "a failed send must not leave any freeze behind";
+
+    // 端到端证伪：**必须用 AUTO**，让冻结量真的参与可用量计算。
+    // 显式开平标志直通为单 leg 且量恒等于请求量（ADR 0069 决策 12：规划层不做持仓量校验），
+    // 因此拿一笔显式 `CloseYesterday` 5 手去断言 `VolumeTotalOriginal == 5` 是恒真的
+    // —— 残余冻结 3 也照样是 5，这个断言区分不了「释放了」与「没释放」。
+    order_insert_ret_ = 0;
+    sent_orders_.clear();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+                                     /*order_id=*/832, /*volume=*/5));
+    ASSERT_EQ(sent_orders_.size(), 1u)
+        << "with no residue all 5 lots are closable in a single leg (residue 3 would leave 2 "
+           "closable and produce a close leg + an open leg)";
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 5)
+        << "the released freeze must be fully available to the next order";
+}
+
+TEST_F(TdPlaceOrderValidationTest, CounterRejectionReleasesPreFreeze) {
+    // AC5 的第二条路径（票 582 的「拒单路径完全不碰 holdings_」缺陷）：柜台/交易所拒单
+    // **不走 `OrderStatus` 状态机**（ADR 0067 决策 6），因此 `apply_order` 永远见不到它。
+    // 不在拒单处理里显式释放，这笔冻结就永久残留。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/841,
+                                     /*volume=*/4));
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 4);
+
+    // 柜台同步拒单。
+    OnRspOrderInsertField f{};
+    f.input_order = sent_orders_.front().field;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 30;
+    std::strcpy(info.ErrorMsg, "close position insufficient");
+    f.rsp_info = info;
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
+        << "a counter rejection must release the pre-freeze (it never enters OrderStatus)";
+
+    // 交易所拒单重复到达同一条（双路径）→ 幂等，不重复释放、不报错。
+    OnErrRtnOrderInsertField err{};
+    err.input_order = sent_orders_.front().field;
+    err.rsp_info = info;
+    err.account_id = "acc1";
+    session_->on_err_rtn_order_insert(err);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0);
+}
+
+TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
+    // AC6：开仓单不冻结任何持仓（多笔开仓可并发提交）。
+    // 判据：三笔开仓全发出后，`frozen_volume` 仍是 0，且第四笔平仓能用满全部可用量。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    for (int i = 0; i < 3; ++i) {
+        session_->place_order(make_order("rb2701", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                         /*order_id=*/851 + i, /*volume=*/1));
+    }
+    flush_persist();
+    ASSERT_EQ(sent_orders_.size(), 3u) << "all three opens must go out concurrently";
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
+        << "open legs freeze nothing — otherwise concurrent opens would block each other";
+
+    // 平仓仍能用满 5 手可用量。**用 AUTO** 才有判别力：显式标志的量恒等于请求量
+    // （ADR 0069 决策 12），拿它断言 `VolumeTotalOriginal == 5` 在「开仓误冻了 3」的
+    // 实现下同样成立。AUTO 会按真实可用量拆 leg，误冻时这里变成「平昨 2 + 开 3」两 leg。
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+                                     /*order_id=*/860, /*volume=*/5));
+    ASSERT_EQ(sent_orders_.size(), 4u)
+        << "if the three open legs had frozen anything, this close would need two legs";
+    EXPECT_EQ(sent_orders_.back().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_.back().field.VolumeTotalOriginal, 5)
+        << "opens must leave the whole position available to a later close";
+}
+
+TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentBuckets) {
+    // AC7：平仓冻结分今仓/昨仓独立维护，`CloseToday` 与 `CloseYesterday` 的可用量互不侵占。
+    //
+    // 判据只能落在**报文量**上：`POSITION_INFO.frozen_volume` 是今昨之和，单桶错记时它不变，
+    // 所以用「第二笔平昨还能不能拿到完整的昨仓量」作为今昨独立性的唯一可证伪面。若平今的
+    // 冻结被记进昨仓桶，第二笔平昨拿到的可用量会偏小，AUTO 的平昨 leg 量随之变小、
+    // 表尾开仓量随之变大 —— 下面三个报文量期望会同时翻。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                     DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
+    // 今 3、昨 3（总持仓 6）。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 6, 3, 6.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq today_close = make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT,
+                                      DZ_POSITION_EFFECT_CLOSE_TODAY, /*order_id=*/870);
+    std::strcpy(today_close.instrument_id, "rb2701");
+    today_close.volume = 2;
+    session_->place_order(today_close);
+    flush_persist();
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 2)
+        << "the freeze must be visible in total (today + yesterday)";
+
+    // 第二笔 AUTO 卖 4：今仓可用 1（3-2）、昨仓可用 3（3-0）。
+    // 顺序表 = 平今 → 平昨 → 开仓，所以期望「平今 1 + 平昨 3」两 leg，无开仓 leg。
+    // 若平今的冻结侵占昨仓桶，平昨 leg 会变小并多出一条开仓 leg。
+    sent_orders_.clear();
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
+                                     /*order_id=*/871, /*volume=*/4));
+    ASSERT_EQ(sent_orders_.size(), 2u)
+        << "today's freeze must leave yesterday's bucket untouched (two legs, no open leg)";
+    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
+    EXPECT_EQ(sent_orders_[0].field.VolumeTotalOriginal, 1)
+        << "only the unfrozen part of today's position is available";
+    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3)
+        << "yesterday's bucket must still be fully available (today's freeze left it untouched)";
+}
+
+TEST_F(TdPlaceOrderValidationTest, PreFreezeIsNotAppliedOnSpreadInstruments) {
+    // 组合/套利合约的持仓行本身不入账（ADR 0049 决策 6），冻结推导只对单腿合约有意义。
+    // 预冻结必须与 `on_rtn_order` 的冻结推导**同门**（同一条 `is_spread_instrument` 判定），
+    // 否则「回报路径不冻、发单路径冻了」会让同一笔 leg 在两个时刻给出不同可用量。
+    //
+    // 判据为什么是**帧**而不是 `positions` 行数（第一版用的就是行数，恒真）：
+    // 组合合约的持仓行在 `on_rsp_qry_investor_position` 那一步就被跳过了，所以持仓表里
+    // 永远没有这个合约；`apply_pre_freeze` 作用在一条 `volume=0` 的对象上，夹取后
+    // `frozen` 恒为 0 → `SideChange` 无变化 → 不推帧。也就是说「有没有那层守卫」在行数
+    // 上**看不出差别**。真正会变的只有「是否推了一条该合约的 POSITION_INFO」——守卫缺失时
+    // `ensure_holding` 会建一条空持仓，冻结虽被夹成 0 但 `apply_pre_freeze` 的入表仍可能
+    // 让 `recompute_frozen` 之外的可观察面变化。更直接的证伪面：同一账户放一个**普通**
+    // 合约做对照，确认发单真的会推帧（排除「帧读取器坏了所以两处都读不到」）。
+    dztrader::ctp::test::InstrumentRowSeed spread_seed;
+    spread_seed.instrument = "SP a123&b456";
+    spread_seed.exchange_id = "SHFE";
+    spread_seed.product_id = "SP";
+    spread_seed.price_tick = 1.0;
+    spread_seed.product_class = THOST_FTDC_PC_Combination;  // -> DZ_PRODUCT_SPREAD
+    session_->on_rsp_qry_instrument(dztrader::ctp::test::make_instrument_row(spread_seed));
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+
+    // 对照组：普通合约建一条真实持仓。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+    (void)read_frames();
+
+    // 组合合约发一笔平仓单：**不得**产生该合约的 POSITION_INFO。
+    session_->place_order(make_order("SP a123&b456", DZ_DIRECTION_SHORT,
+                                     DZ_POSITION_EFFECT_CLOSE_YESTDAY, /*order_id=*/880,
+                                     /*volume=*/2));
+    // 对照合约发一笔：**必须**产生 POSITION_INFO（证明帧读取器与写入路径都正常）。
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/881,
+                                     /*volume=*/2));
+    const auto frames = read_frames();
+
+    int spread_frames = 0;
+    int control_frames = 0;
+    for (const auto& frame : frames) {
+        const shm::FrameView view{frame.get()};
+        if (view.type() != DZ_FRAME_POSITION_INFO) {
+            continue;
+        }
+        const std::string instrument = view.payload<DzPositionInfo>().instrument_id;
+        if (instrument == "SP a123&b456") {
+            ++spread_frames;
+        } else if (instrument == "rb2701") {
+            ++control_frames;
+        }
+    }
+    EXPECT_EQ(spread_frames, 0)
+        << "a spread leg must not push POSITION_INFO (spread positions never enter the account)";
+    EXPECT_GT(control_frames, 0)
+        << "control: a normal instrument's pre-freeze must push, else the assertion above is "
+           "vacuous";
+}
+
+TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
+    // AC8（票面点名「容易漏」的链路）：`place_order`（未回报）→ `on_front_disconnected`
+    // → 重连 `apply_position_query` → 冻结未消失。
+    //
+    // 这条用例钉住的是**重连重建面**：`apply_position_query` 用
+    // `report_filter_->active_orders(trading_day_)` 重建冻结，数据源是「全部未终态 leg」。
+    // 它自己不会因为本票而红（#581 的发单前 `add_planned_leg` 已经无条件登记了计划 leg，
+    // 包括尚未回报的 Submitting leg），所以**本用例不是「预冻结没走 report_filter_ 就会红」
+    // 的守卫**——那个前提在本票里由 #581 保证成立。
+    //
+    // 它真正钉的是另外两件事，两者都是重连后才会暴露的缺陷形态：
+    // 1. `rebuild_active_orders` 重建时用的是 `o.leg_effect()`（leg 真实开平）而不是父单语义
+    //    ——否则在飞平仓腿在重连后失效、冻结凭空消失；
+    // 2. `on_front_disconnected` 清空 `holdings_` 之后，重连链的两道查询门
+    //    （`query_gen_` / `request_id`）真的走通，`apply_position_query` 真的执行了
+    //    ——而不是被门挡掉后留下一条恒真断言。
+    //
+    // 驱动方式：`set_position_query_send_hook` 让查询在无柜台环境真的发出去（拿到 request_id），
+    // 再用同 id 喂响应；否则响应会被整条丢弃（本文件 1500 行处的注释记的就是这个陷阱）。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     /*order_id=*/891,
+                                     /*volume=*/3));  // 发单成功、**回报未到**
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
+        << "precondition: the leg must be pre-frozen";
+
+    // 断线：holdings_ / 合约表被清空，查询链复位、generation_ 前进。
+    session_->on_front_disconnected(0);
+    ASSERT_EQ(session_->state(), TdState::Disconnected);
+
+    // 重连：重走登录链到 LoadingInstruments，然后**按生产时序**驱动两条查询——
+    // 合约查询（发 `is_last` 才发起持仓查询）→ 持仓查询（拿本次 request_id）→ 响应。
+    //
+    // 为什么必须真的走 `req_qry_instrument`：`on_rsp_qry_instrument` 的入口有
+    // `query_gen_ == generation_` 与 `f.request_id == instrument_query_request_id_` 两道门，
+    // 而 `query_gen_` 只在**发起查询时**快照（断线会让 generation_ 前进）。直接喂一条
+    // is_last 响应会被整条丢弃，持仓查询永远不会发起 → 下面的断言在「重建没发生」上
+    // 退化成恒真（第一版就踩了这个陷阱，`sent_position_query_request_id` 恒为 -1）。
+    int sent_instrument_query_request_id = -1;
+    session_->set_instrument_send_hook(
+        [&sent_instrument_query_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            sent_instrument_query_request_id = request_id;
+            return 0;
+        });
+    // ADR 0055 的查询闸门要求「同一时刻至多 1 笔在途 + 任意两笔间隔 >= 最小间隔」。
+    // 合约查询刚发过一笔 → 持仓查询会被 `defer_query_if_pacer_busy` 排到 1100ms 之后；
+    // 而那条延迟走的是**真** `TimerQueue`（`Clock::now()`），注入的假时钟推不动它，
+    // 无柜台夹具就等不到。所以在喂合约 is_last **之前**把假时钟推过最小间隔 —— 这样
+    // 持仓查询的 `can_issue(fake_now)` 直接为真，立即发出，全程不用定时器、不 sleep。
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    int sent_position_query_request_id = -1;
+    session_->set_query_clock([&fake_now]() { return fake_now; });
+    session_->set_position_query_send_hook(
+        [&sent_position_query_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
+            sent_position_query_request_id = request_id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(sent_instrument_query_request_id, 0) << "the instrument query must be sent";
+    fake_now += std::chrono::milliseconds(1100);  // 越过最小发送间隔
+    OnRspQryInstrumentField instrument_response =
+        instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb");
+    instrument_response.is_last = true;
+    instrument_response.request_id = sent_instrument_query_request_id;
+    session_->on_rsp_qry_instrument(instrument_response);
+    ASSERT_GT(sent_position_query_request_id, 0)
+        << "the position query must really be sent, otherwise its response is dropped and the "
+           "assertion below is vacuous";
+
+    // 查询响应：柜台持仓 5（未变），带查询发起时分配的 request_id。
+    OnRspQryInvestorPositionField row =
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true);
+    row.request_id = sent_position_query_request_id;
+    session_->on_rsp_qry_investor_position(row);
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
+        << "the in-flight leg's freeze must survive the reconnect (it lives in report_filter_, "
+           "not only in holdings_)";
 }
 
 }  // namespace

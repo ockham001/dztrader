@@ -17,6 +17,10 @@ bool same_side(const PositionSide& a, const PositionSide& b) noexcept {
 /// 该开平标志是否「平仓」(会冻结/释放对侧持仓).
 /// UNKNOWN 不算平仓: 读不懂的开平标志既不能当开仓 (凭空放大敞口) 也不能当平仓
 /// (平掉对方真实持仓), 两种猜测都是撒谎 (issue #367 方案 §二).
+///
+/// `apply_order` 与 `apply_pre_freeze` 共用本判据 (#582): 前者是回报驱动的入表, 后者是发单
+/// 驱动的入表, 两者必须**同义** —— 判据一旦分叉, 同一笔 leg 在「发单那一刻」和「回报到达时」
+/// 会给出不同的冻结, 可用量随之错账.
 bool is_close_effect(DzPositionEffect effect) noexcept {
     return effect == DZ_POSITION_EFFECT_CLOSE || effect == DZ_POSITION_EFFECT_CLOSE_TODAY ||
            effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY;
@@ -160,6 +164,38 @@ SideChange PositionHolding::apply_order(const ActiveOrderUpdate& order) {
         active_orders_[order.order_ref] =
             ActiveOrder{order.direction, order.effect, order.volume, order.volume_traded};
     }
+    recompute_frozen();
+    return {!same_side(lb, long_), !same_side(sb, short_)};
+}
+
+SideChange PositionHolding::apply_pre_freeze(const ActiveOrderUpdate& order) {
+    if (order.order_ref.empty() || order.instrument_id != instrument_id_) return {};
+    if (order.direction != DZ_DIRECTION_LONG && order.direction != DZ_DIRECTION_SHORT) return {};
+    // 开仓不冻结（#582 AC6）：多笔开仓必须能并发提交，互不占用可用量。这里刻意**不**建
+    // 一条 volume 记录 —— 开仓 leg 在活动委托表里没有语义（`apply_order` 对 OPEN 恒移除）。
+    if (order.effect == DZ_POSITION_EFFECT_OPEN) return {};
+    // 读不懂的开平不得进表，理由同 `apply_order`：进表会按 `direction` 冻结对侧真实持仓，
+    // 等于用猜测的语义占用可用量。预冻结只在**读得懂**的平仓上成立。
+    if (!is_close_effect(order.effect)) return {};
+    // 与 `apply_order` 的非终态分支**同一形状**：键 = order_ref，成交恒 0（尚无回报）。
+    // 已有同键记录时**不覆盖**：那条记录已经带真实成交量（回报先到、预冻结后到，或重连后
+    // 重发同一 leg）。覆盖会把 `traded` 清零 → 剩余量变大 → 多冻（挡住下单）。
+    // 正常路径不会出现（`order_ref` 会话内单调递增），这里是防御。
+    active_orders_.try_emplace(order.order_ref,
+                               ActiveOrder{order.direction, order.effect, order.volume,
+                                           /*traded=*/0});
+    const PositionSide lb = long_;
+    const PositionSide sb = short_;
+    recompute_frozen();
+    return {!same_side(lb, long_), !same_side(sb, short_)};
+}
+
+SideChange PositionHolding::release_freeze(const std::string& order_ref) {
+    if (order_ref.empty()) return {};
+    // 只删这一条：多 leg 拆单里前序 leg 已真实发出，它们的冻结必须留着。
+    if (active_orders_.erase(order_ref) == 0) return {};
+    const PositionSide lb = long_;
+    const PositionSide sb = short_;
     recompute_frozen();
     return {!same_side(lb, long_), !same_side(sb, short_)};
 }

@@ -403,6 +403,11 @@ void AccountSession::set_order_insert_send_hook(OrderInsertSendFn hook) {
     order_insert_send_hook_ = std::move(hook);
 }
 
+// === 持仓查询发送钩子 (#582) ===
+void AccountSession::set_position_query_send_hook(PositionQuerySendFn hook) {
+    position_query_send_hook_ = std::move(hook);
+}
+
 void AccountSession::set_instruments_load_timeout_for_test(std::chrono::seconds timeout) {
     instruments_load_timeout_ = timeout;
 }
@@ -1506,6 +1511,25 @@ void AccountSession::place_order(const DzOrderReq& req) {
         // 两者相同，多存一份会造成「哪份是真相」的歧义）。
         order_ref_map_.insert_parent_effect(req.order_id, req.position_effect);
 
+        // **本地预冻结**（#582）：「发单即冻结」。在 `ReqOrderInsert` **之前**把这条 leg
+        // 写进活动委托表（状态 `Submitting`），回报到达时由 `apply_order` 用真实值覆盖同一条
+        // 记录（同一 `order_ref` 键）——部分成交后余量准确释放、终态后整条移除，
+        // `recompute_frozen()` 一行都不用改。
+        //
+        // 时序刻意放在 `ReqOrderInsert` 之前而不是之后：`ret == 0` 只表示「请求已发出去」，
+        // 而柜台受理与回报之间还有几十毫秒。若等 ret 再冻，这几十毫秒里并发进来的第二笔平仓
+        // 仍会读到偏大的可用量，本票要消除的竞态就还在（只是窗口变窄，仍不可测）。
+        // 代价是 `ret != 0` 时必须显式回滚——那条分支已经存在（见下面的 release 调用）。
+        //
+        // 三道前置与 `on_rtn_order` 的冻结推导**完全同义**（否则两条路径会得出不同冻结）：
+        // `position_baseline_ready_`（无基准就没有可冻的持仓口径）、套利/组合合约跳过
+        // （组合持仓行本身不入账）、开仓/未知开平不冻（由 `apply_pre_freeze` 决定）。
+        PositionHolding* const freeze_holding =
+            (position_baseline_ready_ && !is_spread_instrument(req.instrument_id))
+                ? ensure_holding(req.instrument_id, it->second.exchange_id)
+                : nullptr;
+        pre_freeze_leg(freeze_holding, order_ref_str, leg);
+
         // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_order_action_send_hook 同形态.
         int ret = order_insert_send_hook_ ? order_insert_send_hook_(input, build_ctx.request_id)
                                           : api_->ReqOrderInsert(&input, build_ctx.request_id);
@@ -1518,6 +1542,9 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 真实发出，它们的回报还要靠这两项回填策略归因与父单 AUTO 语义。撤掉会让「部分
             // leg 已发出」的父单在回报里丢掉 strategy_id、并把 leg 的真实开平当成父单语义。
             order_ref_map_.erase_by_order_ref(order_ref_str);
+            // 本地预冻结的回滚（#582）：这条 leg 从未真正发出，它的冻结必须立即释放。
+            // 只撤这一条 —— 多 leg 拆单里前序 leg 已真实发出，它们的冻结必须留着。
+            release_pre_freeze(freeze_holding, order_ref_str);
             const bool any_leg_sent = sent_legs > 0;
             if (report_filter_) {
                 report_filter_->drop_planned_leg(req.order_id, order_ref_str);
@@ -2071,13 +2098,17 @@ void AccountSession::req_qry_investor_position_once() {
     position_rebuild_consumed_ = false;
     position_query_unknown_direction_ = false;
     position_query_in_flight_ = true;
-    if (api_ == nullptr) {
+    // 测试钩子优先（空 = 走 `api_`）：与其余发送钩子同形态。判据是「api_ 缺失且无钩子」
+    // 才算环境异常——只有钩子时这条链在无柜台环境可完整驱动（#582 的重连用例需要它）。
+    if (api_ == nullptr && !position_query_send_hook_) {
         on_position_query_attempt_failed("trader api is null");
         return;
     }
     CThostFtdcQryInvestorPositionField qry{};
     position_query_request_id_ = ++request_id_;
-    int ret = api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
+    int ret = position_query_send_hook_
+                  ? position_query_send_hook_(qry, position_query_request_id_)
+                  : api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
         on_position_query_attempt_failed(std::format("ReqQryInvestorPosition ret={}", ret));
@@ -2669,6 +2700,48 @@ void AccountSession::push_position(PositionHolding& h, DzDirection dir, bool per
                  pos.frozen_volume, seq);
 }
 
+void AccountSession::pre_freeze_leg(PositionHolding* holding,
+                                    const std::string& order_ref,
+                                    const PlannedLeg& leg) {
+    if (holding == nullptr) return;  // 会话尚无该合约持仓: 没有可冻的量
+    // 键必须是**归一化后**的 `OrderRef`：回报侧 `apply_order` 用的就是回报原样回传的
+    // 12 位补零形态。两处不一致会让「预冻结写一条、回报又写一条」——冻结翻倍，且终态只
+    // 删得掉其中一条，余下的永久残留（可用量被永久占住 → 后续平仓被本地拒）。
+    ActiveOrderUpdate upd{};
+    upd.instrument_id = holding->instrument_id();
+    upd.order_ref = normalize_order_ref(order_ref);
+    upd.direction = leg.direction;
+    upd.effect = leg.position_effect;
+    upd.status = DZ_ORDER_SUBMITTING;  // 已发出、尚无回报
+    upd.volume = leg.volume;
+    upd.volume_traded = 0;
+    const SideChange ch = holding->apply_pre_freeze(upd);
+    push_freeze_change(*holding, ch);
+    if (ch.any()) {
+        SPDLOG_DEBUG("td pre freeze | account={} instrument={} order_ref={} effect={} volume={}",
+                     account_id_, upd.instrument_id, upd.order_ref,
+                     static_cast<int>(leg.position_effect), leg.volume);
+    }
+}
+
+void AccountSession::release_pre_freeze(PositionHolding* holding, const std::string& order_ref) {
+    if (holding == nullptr) return;
+    const SideChange ch = holding->release_freeze(normalize_order_ref(order_ref));
+    push_freeze_change(*holding, ch);
+    if (ch.any()) {
+        SPDLOG_DEBUG("td pre freeze released | account={} instrument={} order_ref={}", account_id_,
+                     holding->instrument_id(), normalize_order_ref(order_ref));
+    }
+}
+
+void AccountSession::push_freeze_change(PositionHolding& h, const SideChange& change) {
+    // 冻结是**可观察的业务状态**（契约 td-data-sync §3：任一业务字段变化即取 seq 推帧 +
+    // 单行 upsert）。不推帧的话「发单后立刻读 POSITION_INFO 的 frozen_volume」读不到，
+    // 本地预冻结的行为既无法验收也无法被策略感知。
+    if (change.long_changed) push_position(h, DZ_DIRECTION_LONG);
+    if (change.short_changed) push_position(h, DZ_DIRECTION_SHORT);
+}
+
 void AccountSession::apply_position_query() {
     bool any_change = false;
     bool any_gone = false;
@@ -3155,6 +3228,17 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
             persist_order(rec);
         }
 
+        // **释放预冻结**（#582）：柜台拒单的地位等价于「没有真实委托」，这笔 leg 不会再
+        // 挂牌、不会成交。拒单不走 `OrderStatus` 状态机（ADR 0067 决策 6：CTP 拒单走
+        // `OnRspOrderInsert`/`OnErrRtnOrderInsert`，融合函数的定义域里没有「被拒」），
+        // 所以 `apply_order` 永远见不到它 —— 不在这里释放，这笔冻结就永久残留，
+        // 可用量被永久占住（后续平仓全被本地拒）。
+        //
+        // 用**只查不建**的查找（不是 `ensure_holding`）：拒单一笔「会话根本没有该合约持仓」
+        // 的单时，建一条空持仓会凭空造出一行幽灵持仓（`positions` 表按方向 upsert）。
+        // 没有持仓 = 本来就没冻结，无事可做。
+        release_pre_freeze(find_holding(rec.base.instrument_id), std::string(rec.order_ref));
+
         SPDLOG_ERROR(
             "td rsp order insert rejected | account={} order_id={} order_ref={} error_id={} "
             "error=\"{}\"",
@@ -3277,6 +3361,10 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
             write_order_rpt(rec.base);
             persist_order(rec);
         }
+
+        // 同 on_rsp_order_insert（#582）：拒单不进 `OrderStatus` 状态机，必须在这里显式释放
+        // 预冻结（同样只查不建，避免为没有持仓的合约造出幽灵持仓）。
+        release_pre_freeze(find_holding(rec.base.instrument_id), std::string(rec.order_ref));
 
         SPDLOG_ERROR(
             "td err rtn order insert rejected | account={} order_id={} order_ref={} error_id={} "
