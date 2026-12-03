@@ -58,6 +58,18 @@ function(dz_add_test target)
     set_target_properties(${target} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${DZ_TESTS_DIR})
 
+    # 登记本测试目标所属的源目录（#597）：CI 分片在 configure 期用它做完整性校验，
+    # 保证「有测试的目录」全部被分到某一片。在这里登记而不是扫构建树，因为
+    # dz_add_test 是测试目标的唯一构造入口（见文件头 #227），且 configure 期可能
+    # 还没有构建树。dz_note_test_dir 定义在 cmake/DzShards.cmake（顶层先 include）。
+    get_filename_component(_dz_test_srcdir "${CMAKE_CURRENT_SOURCE_DIR}" ABSOLUTE)
+    file(RELATIVE_PATH _dz_test_reldir "${CMAKE_SOURCE_DIR}" "${_dz_test_srcdir}")
+    dz_note_test_dir("${_dz_test_reldir}")
+    # 同时登记 target 名（#597）：CI 分片要把「本片目录的测试 target」传给
+    # build.ps1 -Target。让 CMake 直接导出这个映射，比在 PowerShell 里解析
+    # build.ninja / CTestTestfile.cmake 可靠得多（后者要处理折行、转义与平台差异）。
+    dz_note_test_target("${_dz_test_reldir}" "${target}")
+
     if(arg_POST_BUILD_COMMAND)
         if(arg_POST_BUILD_COMMENT)
             add_custom_command(TARGET ${target} POST_BUILD

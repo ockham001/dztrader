@@ -95,6 +95,10 @@ include(GoogleTest)
 # 测试注册的唯一入口（#227）：dz_add_test() 统一带 DISCOVERY_TIMEOUT，
 # 见 cmake/DzTest.cmake 头部说明（Windows CI 两次 5s 发现超时变红的根因与取 30s 的依据）
 include(cmake/DzTest.cmake)
+# CI 并行分片定义（#597）：目录 → 片的唯一事实 + configure 期完整性校验。
+# 必须在 DzTest 之后 include（dz_add_test 会调 dz_note_test_dir 累积目录），
+# 且 dz_shards_write_json 必须在所有 add_subdirectory 之后调用（见文件末尾）。
+include(cmake/DzShards.cmake)
 
 # 默认构建类型
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -294,3 +298,10 @@ add_subdirectory(apps/ctp)
 add_subdirectory(apps/webui)
 add_subdirectory(apps/sysmon)
 add_subdirectory(strategies/demo)
+
+# ============================================================
+# CI 分片清单（#597）：必须在**所有** add_subdirectory 之后 —— 否则 dz_note_test_dir
+# 还没收集到全部测试目录，完整性校验会漏判（漏判 = 那些测试永不进 CI 而门禁是绿的）。
+# 校验失败会 FATAL_ERROR 中断 configure，这是有意的。
+# ============================================================
+dz_shards_write_json("${CMAKE_BINARY_DIR}/shards.json")

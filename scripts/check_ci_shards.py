@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""check_ci_shards.py — CI 分片的覆盖洞守卫（#597）
+
+## 为什么需要
+
+Windows job 按模块并行分片（#597）把墙钟从 ~19min 压到 ~9min。但分片引入一个比慢
+更严重的风险：**漏掉一个目录 = 那些测试永不运行，而 CI 依然是绿的**。
+
+`cmake/DzShards.cmake` 已在 configure 期做了第一道校验（覆盖完整性 + 分片根互斥）。
+本脚本是第二道，补 configure 期做不到的三件事：
+
+  1. **消费端一致性**：`ci.yml` 的 matrix 是否真的从 `shards.json` 读，而不是手抄
+     目录名。手抄必然漂移（#289/#596 的教训）。
+  2. **shards.json 的存在性与结构**：configure 是否真的产出、字段是否完整。
+  3. **分片根互斥的独立复核**：configure 期已经查过，但那是在 CMake 里；这里是
+     同一事实的第二视角，防止 CMake 那段逻辑被改坏后无人发现。
+
+## 检查项
+
+  S1  `shards.json` 存在、是合法 JSON、含 `shards` 数组且非空
+  S2  每片有非空 `name` 与 `dirs`；片名不重复
+  S3  目录不重复（一个目录只属于一片）
+  S4  分片根之间无父子关系 —— 否则 ctest 的 `subdirs()` transclude 会让子树跑两遍
+  S5  `ci.yml` 的 windows job 用 `fromJSON(...shards...)` 消费，而不是手抄目录名
+  S6  `ci.yml` 里没有出现具体的分片目录名字面量（防止「顺手加一行」绕过 matrix）
+
+## 用法
+
+    python3 scripts/check_ci_shards.py                 # 扫真实树
+    python3 scripts/check_ci_shards.py --selftest      # 内置自测（不读真实文件）
+    python3 scripts/check_ci_shards.py --shards <path> # 指定 shards.json（默认构建树）
+
+退出码：0=通过, 1=有 finding, 2=环境错误（文件缺失 / 无法解析）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CI_YML = ".github/workflows/ci.yml"
+
+# 构建树的可能位置（Linux 本地 / CI 上 windows job 的路径不同，但本脚本在 Linux preflight 跑）
+DEFAULT_SHARDS_CANDIDATES = (
+    "build/linux/x86_64/Release/shards.json",
+    "build/linux/x86_64/Debug/shards.json",
+)
+
+# ci.yml 里「消费 shards.json」的标记。matrix 必须从它派生，不能手抄目录。
+MATRIX_MARKER = "shards.json"
+
+# 分片目录名在 ci.yml 里出现的形态（用于 S6：不该出现）。只匹配明显的路径字面量。
+DIR_LITERAL_RE = re.compile(r"""["'](?:apps|libs|strategies)/[a-z0-9_]+(?:/[a-z0-9_]+)*["']""")
+
+
+def load_shards(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RuntimeError(f"shards.json not found: {path} (run setup/configure first)")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"shards.json is not valid JSON: {exc}")
+
+    shards = data.get("shards")
+    if not isinstance(shards, list) or not shards:
+        raise RuntimeError("shards.json has no non-empty 'shards' array")
+    if not isinstance(data.get("test_source_dirs"), list):
+        raise RuntimeError(
+            "shards.json has no 'test_source_dirs' array — regenerate it via configure "
+            "(it is what lets this checker detect a directory dropped from every shard)"
+        )
+    return data
+
+
+def is_subdir_of(child: str, parent: str) -> bool:
+    """`child` 是否是 `parent` 的子目录（用 / 边界，避免 libs/a 误配 libs/ab）。"""
+    return child != parent and child.startswith(parent.rstrip("/") + "/")
+
+
+def check_shards(shards: list[dict]) -> list[str]:
+    """纯函数：结构 + 互斥校验。返回 findings。"""
+    findings: list[str] = []
+
+    # S2: 结构
+    names: list[str] = []
+    for i, s in enumerate(shards):
+        if not isinstance(s, dict):
+            findings.append(f"shard[{i}] is not an object")
+            continue
+        name = s.get("name")
+        dirs = s.get("dirs")
+        if not isinstance(name, str) or not name.strip():
+            findings.append(f"shard[{i}] has no non-empty 'name'")
+            continue
+        if not isinstance(dirs, list) or not dirs:
+            findings.append(f"shard '{name}' has no non-empty 'dirs'")
+            continue
+        if name in names:
+            findings.append(f"duplicate shard name: '{name}'")
+        names.append(name)
+
+    # S3: 目录不重复
+    seen: dict[str, str] = {}
+    for s in shards:
+        if not isinstance(s, dict):
+            continue
+        name = s.get("name", "?")
+        for d in s.get("dirs") or []:
+            if d in seen:
+                findings.append(
+                    f"directory '{d}' appears in more than one shard "
+                    f"('{seen[d]}' and '{name}') — it would run twice"
+                )
+            else:
+                seen[d] = name
+
+    # S4: 分片根之间无父子关系
+    roots = list(seen)
+    for a in roots:
+        for b in roots:
+            if is_subdir_of(b, a):
+                findings.append(
+                    f"'{b}' (shard '{seen[b]}') is a subdirectory of '{a}' (shard '{seen[a]}'); "
+                    "ctest transcludes subdirectories, so the tests under the child would run twice — "
+                    "list only the parent"
+                )
+
+    return findings
+
+
+def check_coverage(data: dict) -> list[str]:
+    """S7：每个登记过测试的目录都必须被某个分片根**覆盖**（前缀语义）。
+
+    这是本脚本最重要的一条，也是 configure 期校验的独立复核：`shards.json` 同时
+    带着 `test_source_dirs`（CMake 在 dz_add_test 时累积的全集）与 `shards`，
+    两者对照就能发现「某个目录被从所有分片里删掉」——那种情况 CI 会一直绿，而
+    那些测试永远不跑。
+
+    覆盖用**前缀**判定而非精确相等：ctest 的 CTestTestfile.cmake 会 subdirs()
+    transclude 子目录（实测 ctest --test-dir libs/strategy_api 已含 src/db 的 140 个），
+    所以把父目录列进分片就等于覆盖了整棵子树。
+    """
+    findings: list[str] = []
+    roots = [d for s in data["shards"] if isinstance(s, dict) for d in (s.get("dirs") or [])]
+
+    for d in data["test_source_dirs"]:
+        covered = any(d == r or is_subdir_of(d, r) for r in roots)
+        if not covered:
+            findings.append(
+                f"directory '{d}' registers test targets but is covered by no shard root — "
+                "those tests would NEVER run in CI while it stays green"
+            )
+    return findings
+
+
+def check_ci_consumption(ci_text: str, label: str | None = None) -> list[str]:
+    """S5/S6：ci.yml 必须从 shards.json 派生 matrix，而不是手抄目录名。
+
+    `label` 只影响报错文本（默认 CI_YML）；selftest 传假文本时必须一起传，
+    否则报错会指向真实文件，误导排查。
+    """
+    where = label or CI_YML
+    findings: list[str] = []
+
+    # 只在 windows 相关区域检查，避免误伤其它 workflow 片段里的 legit 路径
+    # （例如 build.sh 的路径、注释）。这里用「整个文件」做粗筛，因为 ci.yml 里
+    # 正常不会出现分片目录的字面量；若出现，几乎一定是手抄。
+    if MATRIX_MARKER not in ci_text:
+        findings.append(
+            f"{where}: does not reference '{MATRIX_MARKER}'; "
+            "the windows matrix must be derived from it (fromJSON), not hand-written"
+        )
+
+    literals = sorted(set(DIR_LITERAL_RE.findall(ci_text)))
+    if literals:
+        findings.append(
+            f"{where}: contains hard-coded module path literal(s): {literals} — "
+            "shard dirs must come from shards.json; hand-copying drifts silently"
+        )
+
+    return findings
+
+
+def _selftest() -> int:
+    failures: list[str] = []
+    count = 0
+
+    def expect(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal count
+        count += 1
+        if not cond:
+            failures.append(f"{name}{': ' + detail if detail else ''}")
+
+    good = [
+        {"name": "webui", "dirs": ["apps/webui"]},
+        {"name": "sysmon-api", "dirs": ["apps/sysmon", "libs/strategy_api"]},
+        {"name": "ctp", "dirs": ["apps/ctp"]},
+    ]
+    expect("clean shards pass", check_shards(good) == [], str(check_shards(good)))
+
+    # 结构类
+    expect("S2: missing name", any("no non-empty 'name'" in f for f in check_shards([{"dirs": ["a"]}])))
+    expect("S2: empty dirs", any("no non-empty 'dirs'" in f for f in check_shards([{"name": "x", "dirs": []}])))
+    expect(
+        "S2: duplicate name",
+        any("duplicate shard name" in f for f in check_shards([{"name": "a", "dirs": ["x"]}, {"name": "a", "dirs": ["y"]}])),
+    )
+
+    # S3: 目录重复
+    dup = [{"name": "a", "dirs": ["apps/webui"]}, {"name": "b", "dirs": ["apps/webui"]}]
+    expect("S3: duplicate dir", any("more than one shard" in f for f in check_shards(dup)), str(check_shards(dup)))
+
+    # S4: 父子关系（本票的核心风险）
+    parent_child = [{"name": "a", "dirs": ["libs/strategy_api"]}, {"name": "b", "dirs": ["libs/strategy_api/src/db"]}]
+    expect(
+        "S4: parent+child",
+        any("subdirectory of" in f for f in check_shards(parent_child)),
+        str(check_shards(parent_child)),
+    )
+    # S4 反向：并列的兄弟目录不算父子
+    siblings = [{"name": "a", "dirs": ["libs/core"]}, {"name": "b", "dirs": ["libs/shm"]}]
+    expect("S4: siblings ok", check_shards(siblings) == [], str(check_shards(siblings)))
+    # S4 边界：libs/a 与 libs/ab 不是父子（前缀必须带 /）
+    tricky = [{"name": "a", "dirs": ["libs/a"]}, {"name": "b", "dirs": ["libs/ab"]}]
+    expect("S4: prefix boundary", check_shards(tricky) == [], str(check_shards(tricky)))
+
+    # is_subdir_of 单元
+    expect("is_subdir_of basic", is_subdir_of("libs/x/y", "libs/x"))
+    expect("is_subdir_of boundary", not is_subdir_of("libs/xy", "libs/x"))
+    expect("is_subdir_of self", not is_subdir_of("libs/x", "libs/x"))
+
+    # S7: 覆盖率交叉验证（本脚本最重要的一条）
+    base = {
+        "test_source_dirs": ["apps/webui", "libs/strategy_api", "libs/strategy_api/src/db", "libs/core"],
+        "shards": [
+            {"name": "webui", "dirs": ["apps/webui"]},
+            {"name": "api", "dirs": ["libs/strategy_api"]},
+            {"name": "core", "dirs": ["libs/core"]},
+        ],
+    }
+    expect("S7: full coverage passes", check_coverage(base) == [], str(check_coverage(base)))
+    # 子目录被父目录覆盖 → 不算漏（ctest transclude）
+    expect(
+        "S7: subdir covered by parent",
+        check_coverage(base) == [],
+    )
+    # 删掉一个分片 → 其目录变成未覆盖
+    dropped = {"test_source_dirs": base["test_source_dirs"],
+               "shards": [s2 for s2 in base["shards"] if s2["name"] != "core"]}
+    expect(
+        "S7: dropped shard is detected",
+        any("libs/core" in f for f in check_coverage(dropped)),
+        str(check_coverage(dropped)),
+    )
+    # 新增登记目录但没进任何分片 → 检出
+    newdir = {"test_source_dirs": base["test_source_dirs"] + ["apps/newmod"],
+              "shards": base["shards"]}
+    expect(
+        "S7: unassigned new dir is detected",
+        any("apps/newmod" in f for f in check_coverage(newdir)),
+        str(check_coverage(newdir)),
+    )
+
+    # S5/S6: ci.yml 消费
+    ok_ci = "windows:\n  strategy:\n    matrix: ${{ fromJSON(needs.plan.outputs.shards) }}  # from shards.json\n"
+    expect("S5: marker present", check_ci_consumption(ok_ci, "<selftest>") == [], str(check_ci_consumption(ok_ci, "<selftest>")))
+    expect(
+        "S5: marker missing",
+        any("does not reference" in f for f in check_ci_consumption("windows:\n  runs-on: windows-latest\n", "<selftest>")),
+    )
+    expect(
+        "S6: hard-coded dir literal",
+        any("hard-coded module path" in f for f in check_ci_consumption('run: build --dir "apps/webui"', "<selftest>")),
+    )
+
+    if failures:
+        print("check_ci_shards selftest FAILED:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"check_ci_shards selftest: OK ({count} assertions)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="guard against CI shard coverage holes (#597)",
+        epilog="exit codes: 0=pass, 1=findings, 2=environment error",
+    )
+    parser.add_argument("--shards", help="path to shards.json (default: the build tree)")
+    parser.add_argument("--ci", help="path to ci.yml (default: the repo's)")
+    parser.add_argument("--selftest", action="store_true", help="run the built-in selftest")
+    parser.add_argument("--root", help="repository root (default: the script's repo)")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return _selftest()
+
+    root = Path(args.root).resolve() if args.root else REPO_ROOT
+
+    if args.shards:
+        shards_path = Path(args.shards)
+    else:
+        shards_path = next((root / c for c in DEFAULT_SHARDS_CANDIDATES if (root / c).exists()), None)
+        if shards_path is None:
+            print(
+                "error: shards.json not found in the build tree; run setup/configure first "
+                f"(looked for: {', '.join(DEFAULT_SHARDS_CANDIDATES)})",
+                file=sys.stderr,
+            )
+            return 2
+
+    try:
+        data = load_shards(shards_path)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    findings = check_shards(data["shards"])
+    findings += check_coverage(data)
+
+    ci_path = Path(args.ci) if args.ci else root / CI_YML
+    try:
+        ci_text = ci_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        print(f"error: workflow not found: {ci_path}", file=sys.stderr)
+        return 2
+    findings += check_ci_consumption(ci_text)
+
+    if findings:
+        print("ci shards: FAILED", file=sys.stderr)
+        for f in findings:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
+    total_dirs = sum(len(s["dirs"]) for s in data["shards"])
+    print(
+        f"ci shards: OK ({len(data['shards'])} shards, {total_dirs} coverage roots, "
+        f"{len(data['test_source_dirs'])} test dirs all covered, matrix derived from shards.json)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

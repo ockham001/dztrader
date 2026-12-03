@@ -109,7 +109,7 @@ VALID_CONCLUSIONS = frozenset({SUCCESS, FAILURE, CANCELLED, SKIPPED, "neutral"})
 
 # 参与 PR 门禁的上游 job。必须与 ci.yml 的 ci-gate.needs 完全一致
 # （由 check_ci_gate_wiring.py 机械断言）。
-GATED_JOBS = ("scope", "windows", "linux")
+GATED_JOBS = ("scope", "windows-plan", "windows", "linux")
 
 
 @dataclass(frozen=True)
@@ -139,6 +139,9 @@ def expected_for(sit: Situation) -> dict[str, str]:
         windows_runs = sit.mode == "full" or sit.ci_full
         return {
             "scope": SUCCESS,
+            # windows-plan 与 windows 同条件（都是 PR + full 或 ci-full）：plan 是分片
+            # matrix 的生产者，windows 是消费它的 matrix job。两者必须同进同退。
+            "windows-plan": SUCCESS if windows_runs else SKIPPED,
             "windows": SUCCESS if windows_runs else SKIPPED,
             # linux 在 PR 上总是跑（fast 只跳过它内部的重活步骤，job 本身必成功）。
             "linux": SUCCESS,
@@ -146,19 +149,20 @@ def expected_for(sit: Situation) -> dict[str, str]:
 
     if ev == "push":
         # main push：sccache 预热 + Linux 全量验证；scope/windows 只服务 PR。
-        return {"scope": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}
+        return {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}
 
     if ev == "workflow_dispatch":
         # 默认只预热 Windows 缓存；勾选 run_perf 才让 linux 跑性能基准（#164）。
         return {
             "scope": SKIPPED,
+            "windows-plan": SKIPPED,
             "windows": SKIPPED,
             "linux": SUCCESS if sit.run_perf else SKIPPED,
         }
 
     if ev == "schedule":
         # 夜间定时任务只为预热 Windows 缓存，Linux 不跑。
-        return {"scope": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}
+        return {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}
 
     raise ValueError(f"unknown event: {ev} (expected pull_request, push, workflow_dispatch, schedule)")
 
@@ -238,38 +242,46 @@ def results_from_needs(raw: str) -> dict[str, str]:
 
 # 手写独立期望：(event, mode, ci_full, run_perf) -> {job: conclusion}
 SELFTEST_EXPECTATIONS = [
-    (("pull_request", "fast", False, False), {"scope": SUCCESS, "windows": SKIPPED, "linux": SUCCESS}),
-    (("pull_request", "fast", True, False), {"scope": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
-    (("pull_request", "full", False, False), {"scope": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
-    (("pull_request", "full", True, False), {"scope": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
-    (("push", None, False, False), {"scope": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
-    (("workflow_dispatch", None, False, True), {"scope": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
-    (("workflow_dispatch", None, False, False), {"scope": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}),
-    (("schedule", None, False, False), {"scope": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}),
+    (("pull_request", "fast", False, False),
+     {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
+    (("pull_request", "fast", True, False),
+     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
+    (("pull_request", "full", False, False),
+     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
+    (("pull_request", "full", True, False),
+     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
+    (("push", None, False, False),
+     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
+    (("workflow_dispatch", None, False, True),
+     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
+    (("workflow_dispatch", None, False, False),
+     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}),
+    (("schedule", None, False, False),
+     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SKIPPED}),
 ]
 
 # 每条都是一份**必须判红**的实际结果。字符串描述用于失败时的报错。
 RED_CASES = [
     # full 模式下 Windows 意外 skipped —— 本脚本存在的核心理由（skipped 被 GitHub 算通过）。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows": SKIPPED, "linux": SUCCESS}),
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "linux": SUCCESS}),
     # fast 模式下 Windows 意外跑了（没打 ci-full 却跑 = 分类器或条件写错）。
-    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
     # fast 模式下 Linux 红 —— fast 只跳过内部步骤，job 本身必须成功。
-    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows": SKIPPED, "linux": FAILURE}),
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "linux": FAILURE}),
     # full 下 Linux 红。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows": SUCCESS, "linux": FAILURE}),
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": FAILURE}),
     # scope 红（分类器挂了，分类不可信）。
-    (Situation("pull_request", "full"), {"scope": FAILURE, "windows": SUCCESS, "linux": SUCCESS}),
+    (Situation("pull_request", "full"), {"scope": FAILURE, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS}),
     # 缺一个 job 的报告（没报告 ≠ 通过）。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "linux": SUCCESS}),
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "linux": SUCCESS}),
     # 取消的 workflow：needs 里报 cancelled，不是预期结论。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows": CANCELLED, "linux": CANCELLED}),
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": CANCELLED, "linux": CANCELLED}),
     # push 上 scope 意外 success（scope 只服务 PR）。
-    (Situation("push"), {"scope": SUCCESS, "windows": SKIPPED, "linux": SUCCESS}),
+    (Situation("push"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "linux": SUCCESS}),
     # schedule 上 linux 意外跑了（定时任务只为预热缓存）。
-    (Situation("schedule"), {"scope": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
+    (Situation("schedule"), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
     # dispatch 未勾 run_perf 时 linux 本应 skipped，实际跑了。
-    (Situation("workflow_dispatch", run_perf=False), {"scope": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
+    (Situation("workflow_dispatch", run_perf=False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "linux": SUCCESS}),
 ]
 
 
@@ -321,7 +333,7 @@ def _selftest() -> int:
 
     # 5) PR 缺 mode → ValueError（mode 空 = 分类器没跑，不能默认放行）。
     try:
-        check(Situation("pull_request", None), {"scope": SUCCESS, "windows": SUCCESS, "linux": SUCCESS})
+        check(Situation("pull_request", None), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "linux": SUCCESS})
         expect("raise: missing mode", False, "no ValueError raised")
     except ValueError:
         expect("raise: missing mode", True)
@@ -369,7 +381,7 @@ def _selftest() -> int:
             expect(f"raise: needs-json {label}", True)
 
     # 10) 渲染：失败时列出每条 mismatch。
-    v = check(Situation("pull_request", "full"), {"scope": SUCCESS, "windows": SKIPPED, "linux": FAILURE})
+    v = check(Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "linux": FAILURE})
     expect("render lists mismatches", v.render().count("\n  - ") == 2, v.render())
 
     if failures:
