@@ -122,7 +122,7 @@ def parse_workflow(text: str) -> dict:
       }
     """
     lines = text.splitlines()
-    out: dict = {"triggers": set(), "push_branches": None, "jobs": {}}
+    out: dict = {"triggers": set(), "push_branches": None, "jobs": {}, "env": {}}
 
     # ---- on: 触发 ----
     in_on = False
@@ -171,6 +171,8 @@ def parse_workflow(text: str) -> dict:
     in_jobs = False
     job_indent = None
     cur = None
+    collecting_env = False
+    env_base = -1
     for idx, raw in enumerate(lines, 1):
         clean = _strip_comment(raw).rstrip()
         if not clean.strip():
@@ -187,10 +189,22 @@ def parse_workflow(text: str) -> dict:
             job_indent = ind
         if ind == job_indent and s.endswith(":") and not s.startswith("-"):
             cur = s[:-1].strip().strip("'\"")
-            out["jobs"][cur] = {"if": None, "steps": []}
+            out["jobs"][cur] = {"if": None, "steps": [], "env": {}}
             continue
         if cur is None:
             continue
+        # env: 捕获（用于判定 SCCACHE_GHA_RW_MODE 这类「默认会写」的开关）。
+        # 顶层 env 与 job 级 env 都要看：release.yml 把 SCCACHE_* 放在 job 的 env 下。
+        if ind == job_indent + 2 and s == "env:":
+            collecting_env = True
+            env_base = ind
+            continue
+        if collecting_env:
+            if ind > env_base and ":" in s:
+                k, _, v = s.partition(":")
+                out["jobs"][cur]["env"][k.strip()] = v.strip()
+                continue
+            collecting_env = False
         if ind == job_indent + 2 and s.startswith("if:"):
             rest = s[len("if:"):].strip()
             # 多行折叠标量（`if: >-` / `if: |`）:条件在后续更深缩进的行里，
@@ -219,8 +233,12 @@ def parse_workflow(text: str) -> dict:
                 out["jobs"][cur]["if"] = rest
             continue
         if s.startswith("- name:") or s.startswith("- uses:"):
+            # 内联写法 `- uses: actions/cache@v4` 的 uses 就写在起始行上，
+            # 必须在这里直接取值 —— 否则 uses 永远是 None，整个守卫对该写法失效
+            # （#606 复审实测的盲区）。
+            inline_uses = s[len("- uses:"):].strip() if s.startswith("- uses:") else None
             out["jobs"][cur]["steps"].append(
-                {"uses": None, "if": None, "key": None, "line": idx}
+                {"uses": inline_uses, "if": None, "key": None, "save": None, "line": idx}
             )
             continue
         if not out["jobs"][cur]["steps"]:
@@ -232,6 +250,8 @@ def parse_workflow(text: str) -> dict:
             step["if"] = s[len("if:"):].strip()
         elif s.startswith("key:") and step["key"] is None:
             step["key"] = s[len("key:"):].strip()
+        elif s.startswith("save:") and step["save"] is None:
+            step["save"] = s[len("save:"):].strip()
 
     return out
 
@@ -250,17 +270,25 @@ def check_workflow(name: str, wf: dict) -> list[str]:
 
     # P2: 只由 pull_request / tag 触发的 workflow 里不许有任何写入。
     #     release.yml 由 tags 触发 —— 其中的写入 100% 是孤儿。
+    #
+    # ⚠ tag 判定不能用 `"push" not in triggers`：`__tags__` 只在 push 块内被添加，
+    #   所以 `"__tags__" in triggers` 时 `"push" in triggers` 必然也为真 —— 那样写
+    #   条件恒假、整条 P2 的 tag 半边永不生效（#606 复审 B2 实测：tag-only workflow
+    #   用脚本自己推荐的 `!= 'pull_request'` 门控写缓存，会被判绿放行）。
+    # 正确的判据：push 触发里**写了 tags:** 且**没有** branches 过滤 —— 这种 push
+    # 只由 tag 驱动，其 ref 是 refs/tags/*，写入必然无法被 main/PR 复用。
     only_pr = triggers == {"pull_request"}
-    tag_only = "__tags__" in triggers and "push" not in triggers and "pull_request" not in triggers
+    pushes_tags = "__tags__" in triggers
+    tag_only = pushes_tags and not wf["push_branches"]
 
+    wf_env = wf.get("env") or {}
     for job, spec in wf["jobs"].items():
         job_if = spec["if"]
+        job_env = spec.get("env") or {}
         for step in spec["steps"]:
             uses = (step["uses"] or "").strip()
-            is_write = bool(WRITE_ACTION_RE.match(f"uses: {uses}")) or bool(
-                SAVE_ACTION_RE.match(f"uses: {uses}")
-            )
-            if not is_write:
+            # 三类缓存工具统一判定（actions/cache、ccache-action、sccache-action）
+            if not _step_writes_cache(uses, step, job_env, wf_env):
                 continue
             where = f"{WORKFLOW_DIR}/{name}:{step['line']} (job '{job}')"
 
@@ -299,18 +327,71 @@ def check_workflow(name: str, wf: dict) -> list[str]:
     return findings
 
 
+def _step_writes_cache(uses: str, step: dict, job_env: dict, wf_env: dict) -> bool:
+    """该 step 是否会往当前 ref 写缓存。
+
+    覆盖仓库实际在用的三类缓存工具（#606 复审 B1/B2 指出：只认 actions/cache
+    会漏掉 ccache 与 sccache，而它们在 release.yml 的 tag 构建里都在写）：
+      1. actions/cache@v4        —— 命中即不写，未命中就写
+      2. actions/cache/save@v4   —— 显式写
+      3. hendrikmuhs/ccache-action —— 由 `save:` 输入决定（默认 true）
+      4. mozilla-actions/sccache-action —— 由 SCCACHE_GHA_ENABLED 决定，
+         且 sccache 的 GHA 后端**默认 read-write**，必须显式
+         SCCACHE_GHA_RW_MODE=READ_ONLY 才不写
+    """
+    u = (uses or "").strip().strip('"').strip("'")
+
+    if u.startswith("actions/cache/save@"):
+        return True
+    if u.startswith("actions/cache@"):
+        return True
+    # ⚠ 顺序要紧：`mozilla-actions/sccache-action@` 里含子串 `ccache-action@`，
+    #   先判 ccache 会把 sccache 误吞进 ccache 分支（#606 复审实测的 bug）。
+    if "sccache-action@" in u:
+        # sccache 本身是启动器，真正写缓存的是编译期；写入与否由 env 决定。
+        env = {}
+        env.update(wf_env or {})
+        env.update(job_env or {})
+        rw = str(env.get("SCCACHE_GHA_RW_MODE", "")).strip().strip('"').strip("'").upper()
+        enabled = str(env.get("SCCACHE_GHA_ENABLED", "")).strip().strip('"').strip("'").lower()
+        # 没启用 GHA 后端 = 不写；显式 READ_ONLY = 不写；否则默认 read-write
+        if enabled != "true":
+            return False
+        return rw != "READ_ONLY"
+    if "ccache-action@" in u:
+        save = (step.get("save") or "").strip()
+        low = save.lower()
+        # 显式 false = 只读
+        if low == "false":
+            return False
+        # 表达式（如 `${{ github.event_name != 'pull_request' }}`）：不能静态判定成
+        # 「总是写」，交给 if: 门控继续判 —— 返回 True 会让它进判定流程（保守）。
+        if save.startswith("${{"):
+            # 表达式形态：能识别出「排除 PR」的显式写法就按只读处理（linux 的
+            # `${{ github.event_name != 'pull_request' }}` 正是这种）；其余保守判写。
+            return "pull_request" not in save or "!=" not in save
+        # 无 save: 或 true => action 默认会写
+        return True
+    return False
+
+
 def _collect_cache_steps(wf: dict) -> list[dict]:
     """抽出所有缓存步骤（含 restore / save / 组合 cache），带 key 模板。"""
     out: list[dict] = []
+    wf_env = wf.get("env") or {}
     for job, spec in wf["jobs"].items():
         job_if = spec["if"]
+        job_env = spec.get("env") or {}
         for step in spec["steps"]:
             uses = (step["uses"] or "").strip()
-            if "actions/cache" not in uses:
+            if not any(
+                k in uses for k in ("actions/cache", "ccache-action", "sccache-action")
+            ):
                 continue
-            is_restore = "actions/cache/restore@" in uses
-            is_save = "actions/cache/save@" in uses
-            is_write = bool(WRITE_ACTION_RE.match(f"uses: {uses}")) or is_save
+            is_write = _step_writes_cache(uses, step, job_env, wf_env)
+            is_restore = ("actions/cache/restore@" in uses) or (
+                not is_write and ("ccache-action" in uses or "sccache-action" in uses)
+            )
             out.append(
                 {
                     "job": job,
@@ -320,6 +401,7 @@ def _collect_cache_steps(wf: dict) -> list[dict]:
                     "restore_only": is_restore and not is_write,
                     "write": is_write,
                     "line": step["line"],
+                    "uses": uses,
                 }
             )
     return out
@@ -347,6 +429,11 @@ def check_key_alignment(named_steps: list[tuple[str, dict]]) -> list[str]:
 
     for name, st in named_steps:
         if not st["restore_only"] or not st["key"]:
+            continue
+        # P3 只适用于 actions/cache*：它们的 key 是精确匹配的主键。
+        # ccache-action / sccache-action 走 `restore-keys` 前缀匹配，key 本身
+        # 每个 job 都不同（ccache 还带周期轮换），精确对齐不是它们的不变量。
+        if "actions/cache" not in (st.get("uses") or ""):
             continue
         k = " ".join(st["key"].split())
         if k in write_keys:
@@ -663,6 +750,42 @@ def _selftest() -> int:
     # 无写入方时不报 key 对齐（P1/P2 负责「没人写」的情形），避免重复噪音
     only_restore = [("r.yml", st) for st in _collect_cache_steps(parse_workflow(_RESTORE_MISALIGNED))]
     expect("no writer => key alignment stays silent", check_key_alignment(only_restore) == [])
+
+    # --- ccache / sccache 覆盖（#606 复审 B1/B2：只认 actions/cache 会漏掉这两类）---
+    # 判定写不写的核心是 _step_writes_cache，这里直接对它做单元断言。
+    def writes(uses, save=None, env=None):
+        return _step_writes_cache(uses, {"save": save}, env or {}, {})
+
+    expect("actions/cache@v4 writes", writes("actions/cache@v4") is True)
+    expect("actions/cache/restore@v4 does NOT write", writes("actions/cache/restore@v4") is False)
+    expect("actions/cache/save@v4 writes", writes("actions/cache/save@v4") is True)
+    expect("ccache save:false does NOT write", writes("hendrikmuhs/ccache-action@v1.2", "false") is False)
+    expect("ccache save:true writes", writes("hendrikmuhs/ccache-action@v1.2", "true") is True)
+    expect("ccache default (no save) writes", writes("hendrikmuhs/ccache-action@v1.2") is True)
+    expect(
+        "ccache save expr excluding PR does NOT write on PR",
+        writes("hendrikmuhs/ccache-action@v1.2", "${{ github.event_name != 'pull_request' }}") is False,
+    )
+    expect(
+        "sccache with READ_ONLY does NOT write",
+        writes("mozilla-actions/sccache-action@v0.0.11", None,
+               {"SCCACHE_GHA_ENABLED": '"true"', "SCCACHE_GHA_RW_MODE": '"READ_ONLY"'}) is False,
+    )
+    expect(
+        "sccache default (no RW_MODE) writes",
+        writes("mozilla-actions/sccache-action@v0.0.11", None,
+               {"SCCACHE_GHA_ENABLED": '"true"'}) is True,
+    )
+    expect(
+        "sccache without GHA_ENABLED does NOT write",
+        writes("mozilla-actions/sccache-action@v0.0.11", None, {}) is False,
+    )
+    # 子串陷阱回归：'sccache-action@' 含 'ccache-action@'，顺序错了会走错分支
+    expect(
+        "sccache is not misclassified as ccache (substring trap)",
+        writes("mozilla-actions/sccache-action@v0.0.11", "true") is False,
+        "sccache treated as ccache => wrongly assumed write",
+    )
 
     if failures:
         print("check_cache_writers selftest: FAILED", file=sys.stderr)

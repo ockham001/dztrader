@@ -54,7 +54,7 @@ class SelftestTest(unittest.TestCase):
         self.assertIsNotNone(m, msg=p.stdout + p.stderr)
         self.assertEqual(
             int(m.group(1)),
-            22,
+            33,
             "selftest assertion count changed — if you added/removed an expect(), "
             "update this pin deliberately (it exists to catch a half-run selftest)",
         )
@@ -84,6 +84,31 @@ class RealTreeTest(unittest.TestCase):
                 f"{job} is PR-only but contains a cache write",
             )
             self.assertIn("actions/cache/restore@v4", block, f"{job} should restore caches")
+
+    def test_release_writes_no_cache_on_tag_refs(self) -> None:
+        """release.yml 由 tag 触发：其中**任何**缓存写入都是孤儿。
+
+        #606 复审 B1/B2 实测：只改 actions/cache 会漏掉 ccache 的 `save: true`
+        （key 含 ref_name ⇒ 每 tag 一份 ~1GB）和 sccache 的默认 RW
+        （未设 SCCACHE_GHA_RW_MODE 时 sccache 默认 read-write）。这两项都必须锁住。
+        """
+        text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        # 按行精确比对**配置项**，不能全文 substring —— 注释里也提到了 `save: true`
+        # 这个字面量（解释为什么不能用），全文匹配会误判。也不能用 PyYAML：
+        # preflight 在 CI 的 `pip install conan` 之前跑，runner 上没有 PyYAML。
+        save_values = [
+            ln.split("save:", 1)[1].strip()
+            for ln in text.splitlines()
+            if ln.strip().startswith("save:") and not ln.lstrip().startswith("#")
+        ]
+        self.assertIn("false", save_values, "release.yml ccache must be restore-only")
+        self.assertNotIn("true", save_values, "release.yml must not save ccache on tag refs")
+        # sccache 的 GHA 后端默认 read-write：必须显式 READ_ONLY
+        self.assertIn(
+            'SCCACHE_GHA_RW_MODE: "READ_ONLY"',
+            text,
+            "release.yml sccache must be READ_ONLY (default is read-write)",
+        )
 
     @staticmethod
     def _job_block(text: str, job: str) -> str:
