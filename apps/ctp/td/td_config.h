@@ -3,12 +3,14 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "common/sched_common.h"
 #include "td/td_query_pacer.h"
+#include "td/td_trading_rules.h"
 
 #include <dztrader/core/json_enum.h>
 #include <dztrader/platform/ctp_md_config.h>
@@ -28,6 +30,12 @@ enum class TdConfigOp {
     // (排程单一真相源为 SET/RTN_AUTO_LOGIN 帧, 见 td_api_scheduled.cpp)
     SetExt,           // 进程级柜台特有配置的字段级补丁 (契约 td-config §2.1)
     SetQryIntervals,  // qry_min_interval_ms (查询通道最小发送间隔, ADR 0055)
+
+    // 三层交易规则 op (ADR 0068 决策 11): 全局层复用 SetExt 的 ext.rules 补丁;
+    // 品种层与合约层各一个 op, 参数为 {product_id|instrument_id, rules}。
+    // 两者都不要求 Idle: 规则只影响下一笔下单, 不碰连接参数 (ADR 0068 决策 13)。
+    SetProductRules,     // 品种层规则补丁 (key = CTP ProductID)
+    SetInstrumentRules,  // 合约层规则补丁 (key = CTP InstrumentID)
 
     // 账户级 op (仅影响该账户)
     UpdateAccount,          // 修改账户配置 (触及连接参数时需 state==Idle)
@@ -65,6 +73,8 @@ inline bool requires_idle(TdConfigOp op, const nlohmann::json& params) {
         case TdConfigOp::SetQryIntervals:
         case TdConfigOp::SetAccountEnabled:
         case TdConfigOp::SetAccountRiskControl:
+        case TdConfigOp::SetProductRules:
+        case TdConfigOp::SetInstrumentRules:
             return false;
     }
     return false;  // 兜底
@@ -132,10 +142,46 @@ struct AccountConfig {
 };
 
 /// CTP 进程级 `ext`（契约 td-config §2.3）：`SetExt` 的补丁目标。
+///
+/// `rules` 是三层交易规则的**全局层**（ADR 0068 决策 11：全局层复用进程级 `SetExt` 的
+/// 字段级补丁——加字段 = 加一行 patch，零新增帧、零新增 REST 端点）。它放在 `ext` 里不是
+/// 因为规则是 CTP 特有的，而是因为 `SetExt` 是本进程唯一的「进程级字段级补丁」入口；
+/// 未来出现第二种交易接口类型时，这层规则应提升到通用层（登记为收敛方向，不在本票动）。
 struct CtpProcessExt {
     bool enable_lock_mode = true;  // 开平仓转换 LOCK 模式
+    TradingRulesLayer rules;       // 全局层交易规则（三层配置的顶层，含 AUTO 顺序表与阈值）
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(CtpProcessExt, enable_lock_mode)
+    // 手写 to_json/from_json（不用宏）：规则的补丁语义要求「字段缺失 = 没写」，
+    // 宏生成的 to_json 会把未配置的 optional 写成 `null`，让上报 payload 出现一堆
+    // 语义不同的 null（总则 §8 里 `null` 在多数位置是校验失败）。手写可省掉空字段。
+    //
+    // **内联**（而非放 .cpp）：`apps/master/tests/smoke` 经 header-only 的
+    // `td_config_fixture.h` 构造 `TdConfig` 再交给宏 `to_json` 产出 JSON——那条路径不该为
+    // 一个 JSON 转换而链接 td 实现库（夹具 header-only 是「形状漂移在构造点编译期暴露」
+    // 的前提，见该头注释）。
+    friend void to_json(nlohmann::json& j, const CtpProcessExt& ext) {
+        j = nlohmann::json::object();
+        j["enable_lock_mode"] = ext.enable_lock_mode;
+        // 规则字段为空时**不写键**：上报 payload 是配置镜像，未配置就是未配置；写 `null`
+        // 会让读者以为「显式清除了某字段」（规则补丁里 `null` 是有语义的，总则 §8 默认
+        // 非法）。经 ADL 的 `to_json(json&, TradingRulesLayer const&)` 复用层序列化。
+        if (!ext.rules.empty()) {
+            j["rules"] = trading_rules_layer_to_json(ext.rules);
+        }
+    }
+    friend void from_json(const nlohmann::json& j, CtpProcessExt& ext) {
+        if (!j.is_object()) {
+            throw nlohmann::json::type_error::create(302, "ext must be an object", nullptr);
+        }
+        ext.enable_lock_mode = j.value("enable_lock_mode", true);
+        // 文件里 `rules: null` 与不写等价（空层）。
+        const auto rules = j.find("rules");
+        if (rules == j.end() || rules->is_null()) {
+            ext.rules = TradingRulesLayer{};
+        } else {
+            trading_rules_layer_from_json(*rules, ext.rules);
+        }
+    }
 };
 
 /// TD 网关配置 (td section)。
@@ -148,6 +194,11 @@ struct TdConfig {
     int qry_min_interval_ms =
         QueryPacer::kDefaultMinGapMs;  // 查询通道最小发送间隔 (毫秒, ADR 0055)
     CtpProcessExt ext;                 // 进程级柜台特有配置 (interface_type = ctp)
+    /// 品种层交易规则（三层配置的中层，key = CTP `ProductID`，契约 td-config §2.3）。
+    /// 空 map 与「没配」等价。
+    TradingRulesLayerMap product_rules;
+    /// 合约层交易规则（三层配置的底层，key = CTP `InstrumentID`，契约 td-config §2.3）。
+    TradingRulesLayerMap instrument_rules;
     std::vector<AccountConfig> accounts;
 
     /// 从 JSON 文件的 "td" section 加载 (与 mdctp CtpMdConfig::load 模式一致)。
@@ -171,7 +222,11 @@ struct TdConfig {
     /// 序列化为脱敏 JSON (账户 ext.password -> "****", 用于上报到 dzweb/前端)。
     [[nodiscard]] nlohmann::json to_safe_json() const;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(TdConfig, qry_min_interval_ms, ext, accounts)
+    /// **回滚不安全（登记）**：老版本读新文件不崩（`product_rules` / `instrument_rules` /
+    /// `ext.rules` 是未知字段，按总则 §8 忽略），但老版本首次 `save()` 会整体替换 `td`
+    /// section、**静默丢掉这些新键**（`json_section.h` 的 save 语义）——升级后回滚需知悉。
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
+        TdConfig, qry_min_interval_ms, ext, product_rules, instrument_rules, accounts)
 };
 
 /// 集中校验 (与 mdctp validate 模式一致): 返回错误消息, 校验通过返回 std::nullopt。

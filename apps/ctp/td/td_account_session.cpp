@@ -227,6 +227,26 @@ void AccountSession::advance_login_chain_for_test(TdState target) {
     }
 }
 
+void AccountSession::set_trading_rules(std::shared_ptr<const TradingRulesSnapshot> snapshot) {
+    // 双缓冲：新快照接管，旧快照降为 retired 再保留一代（见头文件的悬垂说明）。
+    retired_rules_snapshot_ = std::move(rules_snapshot_);
+    rules_snapshot_ = std::move(snapshot);
+    rebuild_instrument_rules();
+}
+
+void AccountSession::rebuild_instrument_rules() {
+    // 整表重挂：每个合约按当前快照重新解析（品种层用 ProductID、合约层用 InstrumentID）。
+    // 同一份规则由快照内部 arena 按内容去重，因此这里只会产出少量不同指针 —— 「换规则 =
+    // 换指针」，已生成的块本身从不修改。
+    for (auto& [instrument_id, brief] : instrument_exchange_map_) {
+        if (rules_snapshot_ == nullptr) {
+            brief.resolved_rules = nullptr;
+            continue;
+        }
+        brief.resolved_rules = rules_snapshot_->resolve(brief.product_code, instrument_id);
+    }
+}
+
 void AccountSession::enter_ready_for_test(bool position_ok) {
     advance_login_chain_for_test(TdState::Ready);
     position_query_ok_ = position_ok;
@@ -845,7 +865,14 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         // #578: 合约表存**静态交易规则视图**——交易所 / 最小变动价位 / 品种 / 四个下单量 /
         // is_trading / split_today_yd 全部在装载时一次算好，下单热路径一次查表拿全，零次
         // 交易所判断（ADR 0069 决策 6）。
-        instrument_exchange_map_[f.instrument->InstrumentID] = to_instrument_brief(*f.instrument);
+        InstrumentBrief brief = to_instrument_brief(*f.instrument);
+        // #579: 该合约的拍平规则块在此挂上（装载期解析一次）。快照为空时保持 nullptr，
+        // 消费方按「无规则」fail-closed。
+        if (rules_snapshot_ != nullptr) {
+            brief.resolved_rules =
+                rules_snapshot_->resolve(brief.product_code, f.instrument->InstrumentID);
+        }
+        instrument_exchange_map_[f.instrument->InstrumentID] = std::move(brief);
         if (parse_exchange_id(f.instrument->ExchangeID) == Exchange::Unknown) {
             // 白名单判据：未识别交易所按「不支持今昨拆分」处理（split_today_yd 恒 false）。
             // 这里只统计，is_last 时记一条 ERROR —— CTP 新增交易所时整批合约都会命中，
@@ -1281,7 +1308,14 @@ void AccountSession::place_order(const DzOrderReq& req) {
     // 直通」一条路径（恒 1 leg），AUTO 解析由 #580/#581 接入。规则表暂为空：AUTO 委托在入口
     // 已被拒（本票不动那个分支），显式标志不读规则（ADR 0069 决策 12）。
     const PositionHolding* holding = holding_it != holdings_.end() ? &holding_it->second : nullptr;
-    const OrderPlan plan = plan_order(req, holding, OrderPlanRules{});
+    // 下单热路径读**已拍平的扁平结果**（#579 / ADR 0068 决策 3）：一次指针解引用，零次额外
+    // 查找、零次 optional 判断。规则块为空（会话尚未注入快照）时退化为「无规则」——
+    // AUTO 会按 InvalidRules 拒单，绝不替配置层猜一个默认顺序。
+    const OrderPlanRules* plan_rules = it->second.resolved_rules != nullptr
+                                           ? &it->second.resolved_rules->order_plan_rules
+                                           : nullptr;
+    const OrderPlan plan =
+        plan_order(req, holding, plan_rules != nullptr ? *plan_rules : OrderPlanRules{});
     if (plan.plan_error != PlanError::None) {
         SPDLOG_WARN("td place_order rejected: order plan failed | account={} order_id={} reason={}",
                     account_id_, req.order_id, plan_error_code(plan.plan_error));

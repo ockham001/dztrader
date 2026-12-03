@@ -58,6 +58,7 @@
 #include "td/td_risk_gate.h"
 #include "td/td_spi.h"
 #include "td/td_state.h"
+#include "td/td_trading_rules.h"
 
 namespace dztrader::ctp {
 
@@ -305,6 +306,22 @@ public:
     /// is_last 时据此记一条 ERROR（逐行记会把一次登录刷成上万行）；计数器是那条 ERROR
     /// 唯一可断言的出口。装载开始 / 断连时清零。
     int32_t unknown_exchange_rows_for_test() const noexcept { return unknown_exchange_rows_; }
+    /// 注入/替换三层交易规则的拍平快照（#579 / ADR 0068 决策 3-6）。
+    ///
+    /// 由 `TdApi` 在两处调用：会话创建时（装配本次登录要用的规则）、配置保存成功后
+    /// （整体替换为刚拍平的新快照）。**必须在一个处理轮次内紧凑完成**：本函数会给当前
+    /// 已装载的每个合约重挂规则指针（实测 17465 条），期间不处理回报（ADR 0068
+    /// Consequences：拍平会短暂占用主循环）。
+    ///
+    /// 单线程约束：与 `place_order` 同线程（`TdApi::run` 单事件循环），不加锁。
+    /// 「替换」是原子的：重挂在同一函数内完成，不存在「一半合约用新规则、一半用旧规则」的
+    /// 可见状态；旧快照降为 retired **再保留一代**（双缓冲），让替换瞬间仍持有旧指针的读者
+    /// 不会悬垂。
+    ///
+    /// @param snapshot 新快照；nullptr = 清空（此后每合约的 `resolved_rules` 为 nullptr，
+    ///   消费方须按「无规则」fail-closed）
+    void set_trading_rules(std::shared_ptr<const TradingRulesSnapshot> snapshot);
+
     /// 测试夹具专用：缩短合约加载超时时长（默认 5 分钟）。
     /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测，
     /// 而不是只验「定时器排上了」（排上的 lambda 是空壳也会绿）。
@@ -707,6 +724,12 @@ private:
     void note_query_sent();
     /// 查询收口（响应 / 失败 / 超时）退出在途；幂等。
     void note_query_done();
+    /// 把当前规则快照重新解析到合约表的每个条目上（#579）。
+    ///
+    /// 只在 `set_trading_rules` 内调用：配置变更后整表重挂。指针来自快照内部的
+    /// 按内容去重 arena，因此同一份规则在表中是**同一个指针**（换规则 = 换指针，不是改块）。
+    void rebuild_instrument_rules();
+
     /// 清零本轮「未识别交易所」装载统计（#578）。
     /// 装载开始 / `is_last` 收口 / 断连三处共用 —— 两个成员字段手写三遍必然漂移，
     /// 而「is_last 清零」漏一处会让计数跨登录累积、ERROR 日志报错数字。
@@ -730,6 +753,15 @@ private:
 
     TdStateMachine state_machine_;
     RiskGate risk_gate_;
+    /// 三层交易规则的拍平快照（#579）。可空 = 尚无规则（消费方 fail-closed）。由 `TdApi`
+    /// 注入并在配置保存成功后整体替换。
+    std::shared_ptr<const TradingRulesSnapshot> rules_snapshot_;
+    /// **上一代**快照（双缓冲）。存在的理由：`InstrumentBrief::resolved_rules` 指向快照内部的
+    /// arena，若替换时立即释放旧快照，任何在替换瞬间仍持有旧指针的读者都会读到已释放内存
+    /// （ADR 0068 决策 6 要求「正在处理的那笔下单读到的是完整的一份旧规则或新规则」）。
+    /// 保留一代即可覆盖「一个处理轮次内」的读者；**消费方不得把指针缓存超过一个处理轮次**
+    /// （下一轮替换后本字段也会被换掉）。
+    std::shared_ptr<const TradingRulesSnapshot> retired_rules_snapshot_;
     OrderRefMap order_ref_map_;
     int64_t order_ref_ = 0;
     int32_t request_id_ = 0;

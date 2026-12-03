@@ -211,6 +211,42 @@ std::optional<std::string> validate(const TdConfig& cfg) {
         return "qry_min_interval_ms must be > 0";
     }
 
+    // 三层交易规则（ADR 0068 / 契约 td-config §7）：本层字段的静态合法性 + 键的字符集
+    // 与长度。**AUTO 顺序表的四条语义规则**（非空 / 以开仓结尾 / 不重复 / 开仓不在非末尾）
+    // 在 #581 落地，不在本票——此处只拒绝「结构上无法解释」的值。
+    if (auto err = validate_trading_rules_layer(cfg.ext.rules)) {
+        return std::format("global rules invalid | detail=\"{}\"", *err);
+    }
+    for (const auto& [product_id, layer] : cfg.product_rules) {
+        if (auto err = validate_trading_rules_key(product_id, kMaxProductIdBytes)) {
+            return std::format("product rules key invalid | key=\"{}\" detail=\"{}\"", product_id,
+                               *err);
+        }
+        if (auto err = validate_trading_rules_layer(layer)) {
+            return std::format("product rules invalid | product_id=\"{}\" reason=\"{}\"",
+                               product_id, *err);
+        }
+        if (layer.empty()) {
+            // 空层与「没配」等价：网关自己写入时不会产生它（配置 op 会删条目），文件里手写
+            // 出现即「内容非法」（契约 td-config §6：内容非法致命退出），不静默当作没配。
+            return std::format("product rules invalid | key=\"{}\" detail=\"empty\"", product_id);
+        }
+    }
+    for (const auto& [instrument_id, layer] : cfg.instrument_rules) {
+        if (auto err = validate_trading_rules_key(instrument_id, kMaxInstrumentIdBytes)) {
+            return std::format("instrument rules key invalid | key=\"{}\" detail=\"{}\"",
+                               instrument_id, *err);
+        }
+        if (auto err = validate_trading_rules_layer(layer)) {
+            return std::format("instrument rules invalid | key=\"{}\" detail=\"{}\"", instrument_id,
+                               *err);
+        }
+        if (layer.empty()) {
+            return std::format("instrument rules invalid | key=\"{}\" detail=\"empty\"",
+                               instrument_id);
+        }
+    }
+
     return std::nullopt;
 }
 

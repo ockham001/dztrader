@@ -21,6 +21,7 @@
  * 没有共享测试库；与 `apps/webui/tests/td_order_row_writer.h` 用 inline 头同型。
  */
 #include "td/td_config.h"
+#include "td/td_trading_rules.h"
 
 #include <nlohmann/json.hpp>
 
@@ -36,6 +37,13 @@ struct TdConfigSeed {
     // --- 进程层 ---
     int qry_min_interval_ms = 1100;  ///< 查询通道最小发送间隔（毫秒，ADR 0055）
     bool enable_lock_mode = true;    ///< 进程级 `ext`：开平仓转换 LOCK 模式
+
+    // --- 三层交易规则（#579 / ADR 0068）---
+    // 默认三层都空 = 未配置（拍平时 AUTO 顺序表取出厂默认、阈值 0 = 不检查）。
+    // 用例只改关心的那一层，其余保持空 —— 这正是「每层每字段 optional」要表达的东西。
+    ctp::TradingRulesLayer global_rules{};         ///< 全局层（落在进程级 `ext.rules`）
+    ctp::TradingRulesLayerMap product_rules{};     ///< 品种层（key = CTP ProductID）
+    ctp::TradingRulesLayerMap instrument_rules{};  ///< 合约层（key = CTP InstrumentID）
 
     bool with_account = true;  ///< false = `accounts` 为空数组（无账户形态）
 
@@ -66,6 +74,9 @@ struct TdConfigSeed {
     ctp::TdConfig config;
     config.qry_min_interval_ms = seed.qry_min_interval_ms;
     config.ext.enable_lock_mode = seed.enable_lock_mode;
+    config.ext.rules = seed.global_rules;
+    config.product_rules = seed.product_rules;
+    config.instrument_rules = seed.instrument_rules;
 
     if (seed.with_account) {
         ctp::AccountConfig account;

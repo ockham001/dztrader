@@ -18,6 +18,10 @@
 
 namespace dztrader::ctp {
 
+/// 拍平后的交易规则块（#579 / ADR 0068 决策 5）。合约表只存指向它的指针，不内联内容——
+/// 定义见 `td/td_trading_rules.h`（本头只前向声明，避免把规则层拖进映射层的编译依赖）。
+struct ResolvedRules;
+
 /// CTP 价格类型三元组 (LimitPriceType + TimeCondition + VolumeCondition).
 /// 三个字段共同决定 CTP 下单语义, 不能单独使用.
 struct OrderTypeTriplet {
@@ -203,7 +207,8 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
 /// 5 的 64B 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补
 /// `product_code` (32B)、四个下单量 (16B) 与两个 bool, 无法在不引入截断风险的前提下压成
 /// 定长 char[] —— `product_code` 是品种层配置的查找键, 静默截断会让配置查不到。**规则块
-/// 仍不进本结构** (#579 用 `const ResolvedRules*`, +8B), 那才是 ADR 实测的表膨胀来源。
+/// 不内联进本结构** (#579): 只存 `const ResolvedRules*` (+8B), 指向由
+/// `TradingRulesSnapshot` 按内容去重后 intern 的不可变块 —— 内联才是 ADR 实测的表膨胀来源。
 struct InstrumentBrief {
     std::string exchange_id;              ///< 交易所代码 (CFFEX/SHFE/...); 报单/撤单/回报路由
     std::string product_code;             ///< 品种代码 (CTP ProductID, 如 IF/rb); 品种层配置查找键
@@ -221,14 +226,21 @@ struct InstrumentBrief {
     /// **下单热路径只读本字段, 零次交易所判断**; 白名单 `{SHFE, INE}` 为真, 其余
     /// (含未识别交易所) 为假 —— fail-closed, 不猜。
     bool split_today_yd = false;
+    /// 该合约拍平后的交易规则块（#579 / ADR 0068 决策 5），由装载方（`AccountSession`）
+    /// 在写入合约表时按当前规则快照解析并挂上；配置变更时整表重挂（换指针，不改已生成的块）。
+    ///
+    /// **`nullptr` = 会话尚无规则快照**（会话未初始化 / 测试夹具未注入）。消费方必须按
+    /// 「无规则」处理并 fail-closed，不得解引用。
+    const ResolvedRules* resolved_rules = nullptr;
 };
 
-/// 结构尺寸守卫 (#578): 防止后续有人把规则块 / 大记录内联进合约表。
-/// 当前实测 104B = 两个 std::string(各 32B) + 两个 double + 四个 int32 + int8 + 两个 bool
-/// (对齐后; MSVC 与 libstdc++ 的 std::string 在 x64 均为 32B)。**任何新字段都会让这里变红** ——
-/// 加字段前先看 ADR 0068 决策 5 的实测代价。#579 的 `const ResolvedRules*` (+8B → 112B) 是
-/// 已登记的下一步, 落地时同步把上限抬到 112。
-static_assert(sizeof(InstrumentBrief) <= 104,
+/// 结构尺寸守卫 (#578/#579): 防止后续有人把规则块 / 大记录内联进合约表。
+/// 当前实测 112B = 两个 std::string(各 32B) + 两个 double + 四个 int32 + int8 + 两个 bool
+/// + `const ResolvedRules*`(8B) (对齐后; MSVC 与 libstdc++ 的 std::string 在 x64 均为 32B)。
+/// **任何新字段都会让这里变红** —— 加字段前先看 ADR 0068 决策 5 的实测代价。
+/// ADR 的 64B 目标未达成: `product_code`(32B, 品种层配置查找键) + 四个下单量(16B) 是 #578
+/// 显式要求的热路径字段, 压成定长 char[] 会引入截断风险; 规则块自 #579 起只以指针挂入。
+static_assert(sizeof(InstrumentBrief) <= 112,
               "instrument brief must stay compact: inline rule blocks belong behind a pointer");
 
 /// CTP InstrumentField -> 合约表紧凑视图 (下单单热路径的静态规则子集).

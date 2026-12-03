@@ -691,6 +691,9 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
             });
         // ADR 0055: 查询通道最小发送间隔（契约 td-config qry_min_interval_ms）
         session->set_query_min_interval(std::chrono::milliseconds(config_.qry_min_interval_ms));
+        // #579: 注入本次登录要用的三层交易规则快照（拍平结果按内容去重，装载期按合约挂指针）。
+        // 必须在 open() 之前 —— 登录链装载合约时要按当前快照解析每合约的规则块。
+        session->set_trading_rules(make_rules_snapshot(account_id));
         session->open(session_flow_dir.string(), front_addrs, cfg->ext.broker_id, cfg->ext.password,
                       cfg->ext.auth_code, cfg->ext.app_id);
         // 注入独立只读连接提供器: 登录日装载当日订单/成交基准 (契约 td-data-sync §3).

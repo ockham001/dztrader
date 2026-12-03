@@ -33,6 +33,7 @@
 #include "td/td_persist_writer.h"
 #include "td/td_state.h"
 #include "td/td_status_publish.h"
+#include "td/td_trading_rules.h"
 
 namespace dztrader::ctp {
 
@@ -211,10 +212,19 @@ private:
     void ensure_read_db();
 
     // === 配置热更新 (实现在 td_api_config.cpp) ===
-    /// 应用 td 配置变更 (TD_REQ_MODIFY_CONFIG): 解码 TdConfigOpReq -> 副本 -> apply_config_op
-    /// 纯函数
-    /// -> validate -> 持久化到 config_path_ 的 td section -> 应用 -> 上报 RTN_TD_CONFIG。失败回滚。
+    /// 应用 td 配置变更 (TD_REQ_MODIFY_CONFIG): 解码 TdConfigOpReq -> 原子提交
+    /// （`td_config_commit.h`：应用 -> 校验 -> 持久化 -> 内存生效 -> 拍平/拆会话）->
+    /// 上报 RTN_TD_CONFIG。失败时配置与行为均保持不变。
     void apply_config_change(const TdConfigOpReq& req);
+
+    // === 三层交易规则拍平 (实现在 td_api_config.cpp, #579 / ADR 0068) ===
+    /// 按当前配置与指定账户的 `risk_control_enabled` 构造一份不可变规则快照。
+    /// @param account_id 目标账户（决定 `risk_enabled` 有效值）；配置里找不到时按 false
+    [[nodiscard]] std::shared_ptr<const TradingRulesSnapshot> make_rules_snapshot(
+        const std::string& account_id) const;
+    /// 把所有活跃会话的规则快照整体替换为新拍平结果（保存成功后调用）。
+    /// 会话数与规则块数记在函数内的 INFO 日志里（调用方无需关心返回值）。
+    void refit_trading_rules();
 
     // === 自动调度 (实现在 td_api_scheduled.cpp) ===
     /// 对齐到下个分钟 25 秒排定定时器 (错峰, 避开整分钟 0 秒)。复用 trading_calendar。

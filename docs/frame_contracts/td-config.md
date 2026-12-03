@@ -54,12 +54,18 @@
 | `SetAccountEnabled` | `account_id`\*、`enabled`\* | 否 | 启用/禁用只影响后续连接请求（禁用后连接被拒），不强制断开已有会话（断开由连接控制帧负责） |
 | `SetAccountRiskControl` | `account_id`\*、`enabled`\* | 否 | 账户级风控开关（`enabled` = 是否启用风控） |
 | `SetQryIntervals` | `qry_min_interval_ms` | 否 | 查询通道最小发送间隔（毫秒）；缺失字段保留旧值，提供值必须 > 0（默认 1100）。同一账户任意两笔 CTP 查询请求的最小间隔，登录链与运行期资金刷新共用，热更新立即作用于后续调度（契约 td-data-sync §4.1 / [ADR 0055](../adr/0055-td-query-channel-event-driven-fund-refresh.md)）。**无周期查询**（[ADR 0049](../adr/0049-position-pure-incremental-no-periodic-query.md)） |
-| `SetExt` | `ext`\* | 否 | 进程级柜台特有配置的字段级补丁（缺失字段保留旧值） |
+| `SetExt` | `ext`\* | 否 | 进程级柜台特有配置的字段级补丁（缺失字段保留旧值）；`ext.rules` 为**全局层交易规则**（§2.3.1） |
+| `SetProductRules` | `product_id`\*、`rules`\* | 否 | **品种层**交易规则补丁（key = CTP `ProductID`，如 `IF`）；`product_id` 非空且 ASCII 可见字符、≤ 40 字节；`rules` 为规则补丁对象（§2.3.1）或 `null` |
+| `SetInstrumentRules` | `instrument_id`\*、`rules`\* | 否 | **合约层**交易规则补丁（key = CTP `InstrumentID`，如 `IF2606`）；`instrument_id` 非空且 ASCII 可见字符、≤ 80 字节；`rules` 同 `SetProductRules` |
 
 > `*` 标注的字段为必填，缺失或类型不匹配为校验失败。
 
 > **已删除的 op**：`SetAccountCurrency` 已随 [ADR 0065](../adr/0065-account-currency-not-platform-config.md) 删除——**平台不持有账户币种**（资金回报的 `CurrencyID` 当前未映射，币种为未知）。该 op 从无生产方，残留值属**非法枚举**：payload 解码即失败，走「日志 + `NOTIFY_UI` 错误弹窗」，**不排 RTN**（前端以 pending 超时兜底）——这是解码失败路径，与 params 校验失败的四件套不同（§3）。
 
+> **三层交易规则**（[ADR 0068](../../docs/adr/0068-trading-rules-tiered-config.md)）：全局层在 `ext.rules`（复用 `SetExt`）、品种层与合约层各一个 op。合并顺序为**合约层 > 品种层 > 全局层 > 出厂默认**，逐字段取第一个「写了」的层。**盘中可改**：规则只影响下一笔下单，不改变在飞委托的回报与撤单，因此这三个入口都不要求 Idle。**拍平的输入**（三层规则、账户风控开关）发生变化时一次性拍平，下单热路径读拍平结果（§4）；与规则无关的配置 op 不触发重拍。
+>
+> **合约层与品种层条目删除**：`rules: null` 删除该 key 的整层条目（回到继承上层）；把某条目的每个字段都清成「继承」后条目自动删除（空条目与「没配」等价）。没有删除语义就永远无法撤销一条覆盖，只能手改配置文件。
+>
 > **状态保护**：`UpdateAccount` 触及**连接参数**（`ext` 内任何键）时，目标账户存在活跃会话（登录中/已登录/断线重连中）即拒绝，仅 `Idle` 允许（连接参数不可热改）；只改通用层字段（`account_name` 等）时不要求 `Idle`——展示名不是连接参数，改名不该逼用户先登出。`RemoveAccount` 不受状态保护，删除时销毁会话并推 Offline。拒绝走总则 §8 四件套（回滚 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
 
 ### 2.2 账户配置（通用层）
@@ -103,6 +109,31 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `enable_lock_mode` | bool | 开平仓转换 LOCK 模式，默认 `true` |
+| `rules` | object | **全局层交易规则**（§2.3.1），默认未配置（`{}` 等价于不写该键） |
+
+#### 2.3.1 交易规则（三层配置的层内容）
+
+三层（全局 `ext.rules` / 品种 `SetProductRules` / 合约 `SetInstrumentRules`）**结构相同**，每层每字段都是可选的：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `auto_sequence` | array\<string\> | AUTO 开平顺序表，元素取 `"Open"` / `"CloseToday"` / `"CloseYesterday"`（ADR 0069 决策 1）；长度 ≤ 3。**整表替换**（顺序是有序整体，不能逐元素补丁） |
+| `max_order_volume` | int | 单笔手数上限，`0` = 不检查；≥ 0 |
+| `max_order_value` | number | 单笔金额上限（`volume × price × volume_multiple`），`0` = 不检查；≥ 0 且有限。精度需覆盖 int32 之外（IF 100 手 × 4000 点 × 300 = 1.2 亿），实现用 `double` |
+
+**补丁语义（请求方向）**——这是总则 §8「任何位置出现 `null` 均为校验失败」的**显式例外**，仅限规则补丁对象内部：
+
+| 形态 | 含义 |
+|---|---|
+| 字段缺失 | 保留该字段现有值 |
+| 字段为 `null` | **清除本层该字段的覆盖**，回到继承上层 |
+| 字段有值 | 覆盖 |
+
+**回报方向（`RTN_TD_CONFIG`）**：未配置的字段**不出现**（不写 `null`）——回报是配置镜像而非补丁，写 `null` 会与补丁语义混淆。
+
+**出厂默认**：三层都未配置 `auto_sequence` 时取 `["CloseYesterday", "CloseToday", "Open"]`（ADR 0069 决策 4）。阈值没有出厂默认，缺省即 `0` = 不检查（[ADR 0068](../../docs/adr/0068-trading-rules-tiered-config.md) 决策 9：写错方向 = 上线即对所有账户拒单）。`risk_enabled` 不进三层——它是账户级 `risk_control_enabled` 经拍平后的**有效值**（两者是「输入」与「有效值」的关系，不是两个开关）。
+
+> **AUTO 顺序表的语义校验**（非空 / 以 `Open` 结尾 / 不重复 / `Open` 不在非末尾）在配置写入期执行，落地于 #581；本层只拒绝「结构上无法解释」的值（未知元素名、长度 > 3）。
 
 ### 2.4 配置全量结构（回报 payload）
 
@@ -110,7 +141,9 @@
 |---|---|---|
 | `qry_min_interval_ms` | int | 查询通道最小发送间隔（毫秒），> 0，默认 1100；含义见 §2.1 / 契约 td-data-sync §4.1。字段 qry_account_interval_s / qry_flush_interval_ms 已随 ADR 0055 删除（从未接入 / 从未被消费） |
 | `accounts` | array\<AccountConfig\> | 账户配置列表（2.2 + 2.3） |
-| `ext` | object | 进程级柜台特有配置（2.3 进程级 ext） |
+| `ext` | object | 进程级柜台特有配置（2.3 进程级 ext，含全局层 `rules`） |
+| `product_rules` | object\<string, Rules\> | 品种层交易规则（2.3.1），key = CTP `ProductID`。未配置为 `{}`；回报中**只出现已配置的品种** |
+| `instrument_rules` | object\<string, Rules\> | 合约层交易规则（2.3.1），key = CTP `InstrumentID`。同上 |
 
 ```json
 {
@@ -130,9 +163,21 @@
       "flow_dir": ""
     }
   }],
-  "ext": {"enable_lock_mode": true}
+  "ext": {
+    "enable_lock_mode": true,
+    "rules": {"auto_sequence": ["CloseYesterday", "CloseToday", "Open"], "max_order_volume": 100}
+  },
+  "product_rules": {
+    "IF": {"auto_sequence": ["CloseYesterday", "Open"]},
+    "rb": {"max_order_volume": 50}
+  },
+  "instrument_rules": {
+    "IF2606": {"max_order_value": 120000000}
+  }
 }
 ```
+
+> 上例读法：`IF2606` 的有效规则 = 合约层金额上限 + 品种 `IF` 的顺序表（`IF` 没配的阈值继承全局 `max_order_volume=100`）；`rb2701` = 全局顺序表 + 品种 `rb` 的手数上限 50。
 
 ---
 
@@ -213,6 +258,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
   - 两种情况下**启动都不发回报**；但启动初始化完成后仍按 §4 场景 2 主动推一次（当前生效值）。
 - 查询通道最小间隔（`qry_min_interval_ms`）修改后立即生效——作用于登录链与运行期资金刷新的后续调度（持仓无周期查询，见 ADR 0049 / ADR 0055）；连接参数修改要求目标账户 `Idle`（§2.1 状态保护），`account_name` 不受该保护。
 - 配置文件缺失时由进程自动生成默认配置（仓库不保留模板文件）。
+- **回滚注意（三层规则键）**：`ext.rules` / `product_rules` / `instrument_rules` 是 #579 新增键。老版本读新文件不崩（未知字段按总则 §8 忽略），但老版本**首次保存配置时会整体重写 `td` section、静默丢掉这三个键**——升级后回滚需重配规则（或从备份恢复文件）。
 
 ---
 
@@ -222,6 +268,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 - `account_name`（通用层，dzweb 权威校验；td 侧也自检同一份配置内不重复）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符（ASCII < 0x20 与 `\t\r\n` 非法）；比较前 NFC 规范化、之后字节精确比较（大小写敏感）；与 `account_id` 展平判定唯一。
 - `account_id` **不得等于任何已注册进程名**（`dztraderd` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）：账户级帧的 `instance_id` 就是 `account_id`，与进程级 `instance_id` 共用同一个镜像顶层键空间，同名会让两类实例的 `progress` 域互相覆盖。
 - `frontends` 元素：`address` 非空才注册；无任何 `enabled` 且地址非空的前置时连接请求被拒（WARN + NOTIFY_UI）。
+- **交易规则（§2.3.1）**：层内阈值 ≥ 0 且 `max_order_value` 有限（非 NaN/inf——非有限值在比较里恒假，等于「配置看着生效却没拦住任何东西」）；`auto_sequence` 元素名只接受 `Open` / `CloseToday` / `CloseYesterday`（未知名字**拒绝**，不得静默丢弃：丢弃会让「配了平今」变成「没配」，而默认顺序方向与它相反），长度 ≤ 3；`product_id` / `instrument_id` 非空、ASCII 可见字符 `0x21`–`0x7E`、分别 ≤ 40 / 80 字节；空条目（每个字段都是「继承」）与「没配」等价，**网关写入时自动删除**（配置 op 的 `rules: null` 或逐字段清空都会删条目），回报里不得出现空条目；文件里手写空条目按「内容非法」致命退出（§6，不静默当作没配）。
 - 接口实现必须显式校验 JSON 类型（`NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT` 会把缺失字段回退默认值、整体 `null` 解码为全默认结构且不抛错），不得依赖解码错误代替本节校验。
 
 ---

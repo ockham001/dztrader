@@ -516,6 +516,120 @@ TEST(FindAccountInTest, EmptyAccountsReturnsNull) {
 }
 
 // ============================================================================
+// 三层交易规则 op（#579 / ADR 0068 决策 11 / 契约 td-config §2.1）
+// ============================================================================
+
+TEST(ApplyConfigOpTest, SetExtPatchesGlobalRules) {
+    TdConfig cfg;
+    apply_config_op(cfg,
+                    make_req(TdConfigOp::SetExt,
+                             {{"ext",
+                               {{"rules",
+                                 {{"auto_sequence", nlohmann::json::array({"CloseToday", "Open"})},
+                                  {"max_order_volume", 7}}}}}}));
+    ASSERT_TRUE(cfg.ext.rules.auto_sequence.has_value());
+    EXPECT_EQ(
+        *cfg.ext.rules.auto_sequence,
+        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_EQ(*cfg.ext.rules.max_order_volume, 7);
+
+    // 字段级补丁：只写一个字段时其余字段保留（缺失 = 保留旧值）。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetExt, {{"ext", {{"rules", {{"max_order_volume", 9}}}}}}));
+    EXPECT_EQ(*cfg.ext.rules.max_order_volume, 9);
+    ASSERT_TRUE(cfg.ext.rules.auto_sequence.has_value())
+        << "a partial rules patch must not clear the fields it does not mention";
+
+    // null = 清除本层该字段的覆盖（回到继承）。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetExt, {{"ext", {{"rules", {{"max_order_volume", nullptr}}}}}}));
+    EXPECT_FALSE(cfg.ext.rules.max_order_volume.has_value());
+    EXPECT_TRUE(cfg.ext.rules.auto_sequence.has_value());
+
+    // ext.rules = null = 清空全局层。
+    apply_config_op(cfg, make_req(TdConfigOp::SetExt, {{"ext", {{"rules", nullptr}}}}));
+    EXPECT_TRUE(cfg.ext.rules.empty());
+}
+
+TEST(ApplyConfigOpTest, SetExtRejectsNonObjectExt) {
+    TdConfig cfg;
+    EXPECT_THROW(apply_config_op(cfg, make_req(TdConfigOp::SetExt, {{"ext", "oops"}})),
+                 std::invalid_argument);
+}
+
+TEST(ApplyConfigOpTest, SetProductRulesPatchesOnlyThatProduct) {
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                  {{"product_id", "IF"}, {"rules", {{"max_order_volume", 3}}}}));
+    apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                  {{"product_id", "rb"}, {"rules", {{"max_order_value", 1e6}}}}));
+    ASSERT_EQ(cfg.product_rules.size(), 2u);
+    EXPECT_EQ(*cfg.product_rules.at("IF").max_order_volume, 3);
+    EXPECT_DOUBLE_EQ(*cfg.product_rules.at("rb").max_order_value, 1'000'000.0);
+    EXPECT_FALSE(cfg.product_rules.at("IF").max_order_value.has_value());
+
+    // 同品种再补一项：其余字段保留，不重建整条。
+    apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                  {{"product_id", "IF"}, {"rules", {{"max_order_value", 5e6}}}}));
+    EXPECT_EQ(*cfg.product_rules.at("IF").max_order_volume, 3);
+    EXPECT_DOUBLE_EQ(*cfg.product_rules.at("IF").max_order_value, 5'000'000.0);
+
+    // rules:null = 删除该层条目（否则一旦配了覆盖就永远撤不掉）。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetProductRules, {{"product_id", "IF"}, {"rules", nullptr}}));
+    EXPECT_EQ(cfg.product_rules.count("IF"), 0u);
+    EXPECT_EQ(cfg.product_rules.size(), 1u);
+}
+
+TEST(ApplyConfigOpTest, SetProductRulesClearingAllFieldsRemovesEntry) {
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                  {{"product_id", "IF"}, {"rules", {{"max_order_volume", 3}}}}));
+    apply_config_op(cfg,
+                    make_req(TdConfigOp::SetProductRules,
+                             {{"product_id", "IF"}, {"rules", {{"max_order_volume", nullptr}}}}));
+    EXPECT_TRUE(cfg.product_rules.empty())
+        << "a layer whose every field reverted to inheritance equals 'not configured'";
+}
+
+TEST(ApplyConfigOpTest, SetInstrumentRulesIsIndependentOfProductLayer) {
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                  {{"product_id", "IF"}, {"rules", {{"max_order_volume", 3}}}}));
+    apply_config_op(cfg,
+                    make_req(TdConfigOp::SetInstrumentRules,
+                             {{"instrument_id", "IF2606"}, {"rules", {{"max_order_volume", 1}}}}));
+    ASSERT_EQ(cfg.product_rules.size(), 1u);
+    ASSERT_EQ(cfg.instrument_rules.size(), 1u);
+    EXPECT_EQ(*cfg.instrument_rules.at("IF2606").max_order_volume, 1);
+    EXPECT_EQ(*cfg.product_rules.at("IF").max_order_volume, 3);
+}
+
+TEST(ApplyConfigOpTest, RulesOpsRejectMalformedParams) {
+    TdConfig cfg;
+    // 缺 key
+    EXPECT_THROW(apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                               {{"rules", {{"max_order_volume", 1}}}})),
+                 std::invalid_argument);
+    // 缺 rules（既不是 patch 也不是清除，无法表达任何意图）
+    EXPECT_THROW(apply_config_op(
+                     cfg, make_req(TdConfigOp::SetInstrumentRules, {{"instrument_id", "IF2606"}})),
+                 std::invalid_argument);
+    // rules 非对象非 null
+    EXPECT_THROW(apply_config_op(cfg, make_req(TdConfigOp::SetProductRules,
+                                               {{"product_id", "IF"}, {"rules", 5}})),
+                 std::invalid_argument);
+    // 未知顺序表元素名
+    EXPECT_THROW(
+        apply_config_op(
+            cfg, make_req(TdConfigOp::SetProductRules,
+                          {{"product_id", "IF"},
+                           {"rules", {{"auto_sequence", nlohmann::json::array({"Lock"})}}}})),
+        std::invalid_argument);
+    EXPECT_TRUE(cfg.product_rules.empty()) << "a rejected op must not leave a half-written layer";
+}
+
+// ============================================================================
 // requires_idle（契约 td-config §2.1 状态保护）
 // ============================================================================
 
@@ -558,6 +672,9 @@ TEST(RequiresIdleTest, OtherOpsDoNotRequireIdle) {
     EXPECT_FALSE(requires_idle(TdConfigOp::SetQryIntervals, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountEnabled, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountRiskControl, nlohmann::json::object()));
+    // 三层规则 op 属盘中可改（ADR 0068 决策 13：只管下一笔下单，不碰连接参数）。
+    EXPECT_FALSE(requires_idle(TdConfigOp::SetProductRules, nlohmann::json::object()));
+    EXPECT_FALSE(requires_idle(TdConfigOp::SetInstrumentRules, nlohmann::json::object()));
 }
 
 }  // namespace

@@ -118,6 +118,8 @@ add_executable(dztd_ctp
     td/td_position.cpp
     td/td_ctp_mapping.cpp
     td/td_order_plan.cpp
+    td/td_trading_rules.cpp
+    td/td_config_commit.cpp
     td/td_risk_gate.cpp
     td/td_account_session_pure.cpp
     td/td_account_session.cpp
@@ -224,6 +226,7 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_state.cpp
             td/td_config.cpp
             td/td_api_pure.cpp
+            td/td_trading_rules.cpp
             common/trading_calendar.cpp
         LABELS fast
         ${_ctp_test_extra_args})
@@ -270,6 +273,16 @@ foreach(testfile ${TD_CTP_TESTS})
     if(testname STREQUAL "td_ctp_mapping_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_ctp_mapping.cpp td/td_position.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
+    endif()
+    # td_config_commit_test 需要 td_config_commit.cpp（配置原子提交时序: 拍平必须在保存
+    # 成功之后，#579 / ADR 0068 决策 4/12）
+    if(testname STREQUAL "td_config_commit_test")
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_config_commit.cpp)
+    endif()
+    # td_trading_rules_test 需要 td_order_plan.cpp（断言出厂默认顺序表能通过规划层的顺序表
+    # 校验）；td_trading_rules.cpp 已在上面所有测试的公共源里。
+    if(testname STREQUAL "td_trading_rules_test")
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp)
     endif()
     # td_order_plan_test 需要 td_order_plan.cpp (拆单规划纯函数, #576) + td_ctp_mapping.cpp
     # (断言 leg 的开平经映射层产出预期的 CombOffsetFlag)。与 mapping 测试同型: 只用 CTP 头

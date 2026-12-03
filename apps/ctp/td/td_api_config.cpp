@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <format>
+#include <memory>
 #include <string_view>
 
 #include <magic_enum/magic_enum.hpp>
@@ -12,6 +13,8 @@
 #include <dztrader/data_type.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/struct.h>
+
+#include "td/td_config_commit.h"
 
 namespace dztrader::ctp {
 
@@ -30,9 +33,15 @@ const char* config_op_label(TdConfigOp op) {
         case TdConfigOp::RemoveAccount:
             return "移除账户";
         case TdConfigOp::SetExt:
-            return "修改柜台连接参数";
+            // SetExt 现在同时承载 `enable_lock_mode` 与**全局层交易规则**（`ext.rules`），
+            // 文案不能只说连接参数——失败通知会让用户去改前置地址。
+            return "修改进程级配置";
         case TdConfigOp::SetQryIntervals:
             return "修改查询间隔";
+        case TdConfigOp::SetProductRules:
+            return "修改品种交易规则";
+        case TdConfigOp::SetInstrumentRules:
+            return "修改合约交易规则";
         case TdConfigOp::UpdateAccount:
             return "修改账户";
         case TdConfigOp::SetAccountEnabled:
@@ -41,6 +50,28 @@ const char* config_op_label(TdConfigOp op) {
             return "修改账户风控开关";
     }
     return "交易配置变更";
+}
+
+/// 两次配置之间「拍平的任一输入」是否变化——三层规则 + 每个账户的风控开关。
+///
+/// 用**配置前后对比**而不是逐 op 判断参数形态：op 的语义只在 `apply_config_op` 一处实现，
+/// 这里再从 `params` 反推「这个 op 会不会影响规则」就是第二份知识——新增一个能改规则的 op
+/// 时这里不会报错，只会静默漏拍平（配置改了、下单仍按旧规则跑，最难查的一类故障）。
+bool rule_inputs_changed(const TdConfig& before, const TdConfig& after) {
+    if (before.ext.rules != after.ext.rules || before.product_rules != after.product_rules ||
+        before.instrument_rules != after.instrument_rules) {
+        return true;
+    }
+    // `risk_enabled` 的有效值来自账户级开关：任一账户的开关变化都要重拍该账户的会话。
+    // 被删除的账户不必考虑——它的会话已随之销毁。
+    for (const auto& account : after.accounts) {
+        const AccountConfig* old_account = find_account_in(before, account.account_id);
+        if (old_account == nullptr ||
+            old_account->risk_control_enabled != account.risk_control_enabled) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -55,98 +86,154 @@ const char* config_op_label(TdConfigOp op) {
 // 与 md_api_config.cpp 模式一致, 差异: TdConfig 脱敏 (to_safe_json) + 多账户 (sessions_ 状态保护)
 // ============================================================================
 
+std::shared_ptr<const TradingRulesSnapshot> TdApi::make_rules_snapshot(
+    const std::string& account_id) const {
+    // 风控开关的「输入」是账户级 risk_control_enabled（ADR 0068 决策 9）；其余字段来自三层。
+    const AccountConfig* account = find_account_in(config_, account_id);
+    const bool risk_enabled = account != nullptr && account->risk_control_enabled;
+    return std::make_shared<const TradingRulesSnapshot>(config_.ext.rules, config_.product_rules,
+                                                        config_.instrument_rules, risk_enabled);
+}
+
+void TdApi::refit_trading_rules() {
+    // 拍平 + 整体替换（ADR 0068 决策 3/6）：每个会话拿到该账户的新快照，会话内部给已装载的
+    // 合约整表重挂指针。同一个处理轮次内完成，期间不处理回报 —— 这是本票唯一的主循环占用点。
+    std::size_t refitted = 0;
+    std::size_t blocks = 0;
+    for (auto& [account_id, session] : sessions_) {
+        if (session == nullptr) {
+            continue;
+        }
+        auto snapshot = make_rules_snapshot(account_id);
+        // 规则块是**按需 intern** 的：解析发生在会话重挂已装载合约时，因此计数必须在
+        // set_trading_rules 之后读（之前读恒为 0，日志会声称「拍平出 0 个块」）。
+        const TradingRulesSnapshot* resolved_by = snapshot.get();
+        session->set_trading_rules(std::move(snapshot));
+        blocks += resolved_by->rule_block_count();
+        ++refitted;
+    }
+    if (refitted > 0) {
+        SPDLOG_INFO(
+            "td trading rules flattened | sessions={} rule_blocks={} products={} instruments={}",
+            refitted, blocks, config_.product_rules.size(), config_.instrument_rules.size());
+    }
+}
+
 void TdApi::apply_config_change(const TdConfigOpReq& req) {
     SPDLOG_DEBUG("td config change received | op={}", magic_enum::enum_name(req.op));
 
-    // 1. 复制 config_ 副本, 应用 op (纯函数, 无副作用)
-    //    apply_config_op 抛 std::invalid_argument 表示 op 参数非法 (重复 AddAccount /
-    //    UpdateAccount 不存在 / 越界), 由编排层捕获并通知 UI
-    TdConfig new_config = config_;
-    try {
-        apply_config_op(new_config, req);
-    } catch (const std::invalid_argument& e) {
-        SPDLOG_WARN("td config op rejected | reason=\"invalid_argument\" msg=\"{}\"", e.what());
-        // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
-        // （review-checklist §2.6）：e.what() 是 `prose | k=v` 日志形态，原样拼进去等于把
-        // 日志行端给用户。正文说明**在做什么时失败了**（用户据此知道改哪里），
-        // 具体哪个字段非法留在上面那行日志里。
-        notify_ui_.error(std::format("{}失败，已保留原有配置", config_op_label(req.op)));
-        report_config();  // 上报当前旧值, 清前端 pending
-        return;
-    }
+    const TdConfig old_config = config_;
 
-    // 2. 集中校验 (格式检查: account_id 非空/≤12 字节/字符集/唯一, account_name 长度/
-    //    控制字符/展平唯一, broker_id 非空, intervals > 0 等；契约 td-config §7)
-    if (auto err = validate(new_config)) {
-        SPDLOG_WARN("td config change rejected | reason=\"validate_error\" msg=\"{}\"", *err);
-        // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
-        // （review-checklist §2.6）：`*err` 是 `prose | k=v` 日志形态（如
-        // `account_id charset invalid | account_id="x"`），拼进正文等于把日志行端给用户。
-        // 正文点名**校验范围**（用户据此知道去查哪些字段），具体哪条规则不过留在日志行。
-        notify_ui_.error("交易配置校验未通过，请检查账户与连接参数后重试");
-        report_config();
-        return;
-    }
-
-    // 3. 状态保护（契约 td-config §2.1）：仅要求 Idle 的 op（触及连接参数的 UpdateAccount）
-    //    在 session 活跃时拒绝。只改通用层字段（如 account_name）不受保护——展示名不是连接
-    //    参数，改名不该逼用户先登出（ADR 0056 决策 3）。RemoveAccount 不受状态保护，其会话
-    //    销毁在持久化成功之后执行（第 4.1 步）。
-    if (requires_idle(req.op, req.params)) {
-        auto account_id = req.params.value("account_id", "");
-        if (!account_id.empty()) {
-            auto* session = find_session(account_id);
-            if (session != nullptr) {
-                SPDLOG_WARN("td config change rejected | op={} account={} reason=session_active",
-                            magic_enum::enum_name(req.op), account_id);
-                notify_ui_.error(std::format("账户 {} 正在连接, 请先登出再修改配置", account_id));
-                report_config();
-                return;
+    // 原子提交（td_config_commit.h）：应用 → 校验 → 持久化 → 应用内存 → 生效回调。
+    // **拍平排在保存成功之后**（ADR 0068 决策 4）：先拍平后保存失败会留下「行为已变但配置
+    // 回滚」的分裂态，而配置界面显示的是旧值 —— 无从诊断。
+    const auto outcome = commit_config_change(
+        &config_, req,
+        [this](const TdConfig& candidate, std::string* error) {
+            // 持久化到 config_path_ 的 td section（tmp + rename 原子写）。
+            try {
+                candidate.save(config_path_);
+                SPDLOG_INFO("td config persisted | path={}", config_path_.string());
+                return true;
+            } catch (const std::exception& e) {
+                // e.what() 只进日志（`prose | k=v`），不进通知正文（review-checklist §2.6）。
+                if (error != nullptr) {
+                    *error = e.what();
+                }
+                return false;
             }
-        }
-    }
-
-    // 4. 持久化到 config_path_ 的 td section (先持久化, 成功后再应用内存, 失败回滚)
-    TdConfig old_config = config_;
-    config_ = new_config;
-    try {
-        new_config.save(config_path_);
-        SPDLOG_INFO("td config persisted | path={}", config_path_.string());
-    } catch (const std::exception& e) {
-        SPDLOG_ERROR("failed to persist td config, rolling back | path={} error=\"{}\"",
-                     config_path_.string(), e.what());
-        config_ = old_config;
-        // 同上：e.what() 不进程正文；路径与错误留在上面那行日志里。
-        notify_ui_.error("交易配置保存失败，已回滚为原有配置");
-        report_config();
-        return;
-    }
-
-    // 4.1 RemoveAccount 不受状态保护（契约 td-config §2.1）：配置已落盘，若目标账户仍有活跃
-    //     会话，立即销毁会话并推终态 Offline（ADR 0045 决策 5；交易数据不删）。放在持久化
-    //     成功之后——保存失败已回滚，不能先拆会话再报"操作失败"。
-    if (req.op == TdConfigOp::RemoveAccount) {
-        const auto account_id = req.params.value("account_id", "");
-        if (!account_id.empty() && find_session(account_id) != nullptr) {
-            SPDLOG_INFO("td account session dissolved by config op | op=RemoveAccount account={}",
+        },
+        [this, &req, &old_config](const TdConfig&) {
+            // 4.1 RemoveAccount 不受状态保护（契约 td-config §2.1）：配置已落盘，若目标账户
+            //     仍有活跃会话，立即销毁会话并推终态 Offline（ADR 0045 决策 5；交易数据不删）。
+            //     放在保存成功之后 —— 保存失败已整体不生效，不能先拆会话再报「操作失败」。
+            if (req.op == TdConfigOp::RemoveAccount) {
+                const auto account_id = req.params.value("account_id", "");
+                if (!account_id.empty() && find_session(account_id) != nullptr) {
+                    SPDLOG_INFO(
+                        "td account session dissolved by config op | op=RemoveAccount account={}",
                         account_id);
-            disconnect_account_by_id(account_id);
-        }
+                    disconnect_account_by_id(account_id);
+                }
+            }
+            // 5. 拍平三层规则并整体替换各会话的快照（保存成功之后，见上）。
+            //    只在输入真的变了时做：一次拍平要给每个会话的每个已装载合约重挂指针，
+            //    与规则无关的 op 白付这段主循环时间没有意义。
+            if (rule_inputs_changed(old_config, config_)) {
+                refit_trading_rules();
+            }
+        },
+        [this, &req]() -> std::optional<ConfigCommitOutcome> {
+            // 3.5 状态保护（契约 td-config §2.1）：仅要求 Idle 的 op（触及连接参数的
+            // UpdateAccount）在 session 活跃时拒绝。只改通用层字段（如 account_name）不受
+            // 保护——展示名不是连接参数，改名不该逼用户先登出（ADR 0056 决策 3）。
+            // RemoveAccount 不受状态保护：它的会话销毁在保存成功之后执行（上面那步）。
+            if (!requires_idle(req.op, req.params)) {
+                return std::nullopt;
+            }
+            const std::string account_id = req.params.value("account_id", "");
+            if (account_id.empty() || find_session(account_id) == nullptr) {
+                return std::nullopt;
+            }
+            SPDLOG_WARN("td config change rejected | op={} account={} reason=session_active",
+                        magic_enum::enum_name(req.op), account_id);
+            ConfigCommitOutcome rejection;
+            rejection.result = ConfigCommitResult::StateRejected;
+            rejection.detail = account_id;
+            return rejection;
+        });
+
+    switch (outcome.result) {
+        case ConfigCommitResult::OpRejected:
+            SPDLOG_WARN("td config op rejected | reason=\"invalid_argument\" msg=\"{}\"",
+                        outcome.detail);
+            // 契约 td-config 要求「失败原因通过 NOTIFY_UI 传达」，但正文必须是纯 prose
+            // （review-checklist §2.6）：detail 是 `prose | k=v` 日志形态，原样拼进去等于把
+            // 日志行端给用户。正文说明**在做什么时失败了**（用户据此知道改哪里）。
+            notify_ui_.error(std::format("{}失败，已保留原有配置", config_op_label(req.op)));
+            report_config();  // 上报当前旧值, 清前端 pending
+            return;
+        case ConfigCommitResult::ValidateRejected:
+            SPDLOG_WARN("td config change rejected | reason=\"validate_error\" msg=\"{}\"",
+                        outcome.detail);
+            // 正文点名**校验范围**（用户据此去查哪些字段），具体哪条规则不过留在日志行。
+            notify_ui_.error("交易配置校验未通过，请检查账户与连接参数后重试");
+            report_config();
+            return;
+        case ConfigCommitResult::StateRejected:
+            // 正文沿用既有文案（用户据此知道先登出）：detail 是 account_id，不是日志形态。
+            notify_ui_.error(std::format("账户 {} 正在连接, 请先登出再修改配置", outcome.detail));
+            report_config();
+            return;
+        case ConfigCommitResult::SaveRejected:
+            SPDLOG_ERROR("failed to persist td config, config unchanged | path={} error=\"{}\"",
+                         config_path_.string(), outcome.detail);
+            notify_ui_.error("交易配置保存失败，已回滚为原有配置");
+            report_config();
+            return;
+        case ConfigCommitResult::Applied:
+            break;
     }
 
-    // 5. 审计日志: 关键字段 old->new (不记录敏感值如 password)
+    // 6. 审计日志: 关键字段 old->new (不记录敏感值如 password)
     // 注: enable_auto_login_logout 已随契约 auto-login 迁移（SET/RTN_AUTO_LOGIN 帧）
-    if (old_config.ext.enable_lock_mode != new_config.ext.enable_lock_mode) {
+    if (old_config.ext.enable_lock_mode != config_.ext.enable_lock_mode) {
         SPDLOG_INFO("lock_mode changed | old={} new={}", old_config.ext.enable_lock_mode,
-                    new_config.ext.enable_lock_mode);
+                    config_.ext.enable_lock_mode);
     }
-    if (old_config.qry_min_interval_ms != new_config.qry_min_interval_ms) {
+    if (old_config.qry_min_interval_ms != config_.qry_min_interval_ms) {
         SPDLOG_INFO("qry_min_interval_ms changed | old={} new={}", old_config.qry_min_interval_ms,
-                    new_config.qry_min_interval_ms);
+                    config_.qry_min_interval_ms);
     }
-    if (old_config.accounts.size() != new_config.accounts.size()) {
+    if (old_config.accounts.size() != config_.accounts.size()) {
         SPDLOG_INFO("accounts count changed | old={} new={}", old_config.accounts.size(),
-                    new_config.accounts.size());
+                    config_.accounts.size());
+    }
+    if (rule_inputs_changed(old_config, config_)) {
+        // 三层规则变更：记下各层条目数，便于事后对「为什么这单按这个顺序拆」取证。
+        SPDLOG_INFO("trading rules changed | op={} global_configured={} products={} instruments={}",
+                    magic_enum::enum_name(req.op), !config_.ext.rules.empty(),
+                    config_.product_rules.size(), config_.instrument_rules.size());
     }
     SPDLOG_INFO("td config updated | op={}", magic_enum::enum_name(req.op));
 
@@ -159,13 +246,11 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
 
     // 契约 account-status: 配置账户集变化 (含盘中新加未连接账户) -> 全量重推 2018,
     // 无会话账户推 Offline, 让策略立即感知新账户存在且未登录
-    // (删配置账户的会话已在第 4.1 步销毁并推过 Offline/终态, 此处只覆盖仍配置的账户)
+    // (删配置账户的会话已在生效回调里销毁并推过 Offline/终态, 此处只覆盖仍配置的账户)
     report_account_status_all();
 
-    // 6. 成功路径必须上报 RTN_TD_CONFIG (脱敏), 让 dzweb 镜像更新
-    //    契约: REQ (TD_REQ_MODIFY_CONFIG) 必须有对应 RTN (TD_RTN_CONFIG)
-    //    dzweb 消费本帧：更新 `td_config` 镜像 + WS `td_rtn_config`，并按网关整组
-    //    reconcile 账户注册表（契约 td-config §4/§5）
+    // 成功路径必须上报 RTN_TD_CONFIG (脱敏), 让 dzweb 镜像更新
+    // 契约: REQ (TD_REQ_MODIFY_CONFIG) 必须有对应 RTN (TD_RTN_CONFIG)
     report_config();
 }
 

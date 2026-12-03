@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 namespace dztrader::ctp {
 namespace {
 
@@ -677,6 +679,137 @@ TEST_F(TdConfigTest, LoadMissingAccountNameDefaultsToEmpty) {
     ASSERT_EQ(cfg.accounts.size(), 1u);
     EXPECT_TRUE(cfg.accounts[0].account_name.empty());
     EXPECT_EQ(validate(cfg), std::nullopt);
+}
+
+// ============================================================================
+// 三层交易规则：持久化与回读（#579 / ADR 0068 / 契约 td-config §2.3/§2.4）
+// ============================================================================
+
+/// 三层规则全部落盘后能原样读回（AC「持久化后重启能读回」）。
+TEST_F(TdConfigTest, RulesTiersSurviveSaveAndLoad) {
+    dztrader::test::TdConfigSeed seed;
+
+    // 全局层：只配顺序表，阈值留空（= 继承，即默认 0 = 不检查）。
+    seed.global_rules.auto_sequence =
+        std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN};
+
+    // 品种层：只配手数上限（其余继承全局）。
+    seed.product_rules["IF"].max_order_volume = 5;
+
+    // 合约层：只配金额上限（double，超 int32 量级）。
+    seed.instrument_rules["IF2606"].max_order_value = 123'456'789.0;
+
+    write_config(seed);
+    auto cfg = TdConfig::load(path_, "td");
+    ASSERT_EQ(validate(cfg), std::nullopt);
+
+    ASSERT_TRUE(cfg.ext.rules.auto_sequence.has_value());
+    EXPECT_EQ(
+        *cfg.ext.rules.auto_sequence,
+        (std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    EXPECT_FALSE(cfg.ext.rules.max_order_volume.has_value());
+
+    ASSERT_EQ(cfg.product_rules.count("IF"), 1u);
+    EXPECT_EQ(*cfg.product_rules.at("IF").max_order_volume, 5);
+    EXPECT_FALSE(cfg.product_rules.at("IF").auto_sequence.has_value())
+        << "an unset field must stay absent after reload, not become a default";
+
+    ASSERT_EQ(cfg.instrument_rules.count("IF2606"), 1u);
+    EXPECT_DOUBLE_EQ(*cfg.instrument_rules.at("IF2606").max_order_value, 123'456'789.0);
+}
+
+/// 老配置文件（没有三个新键）必须能正常加载：三层为空 = 未配置（总则 §8 未知字段忽略的
+/// 反向兼容面）。这条钉住「升级不要求用户改配置」。
+TEST_F(TdConfigTest, LoadAcceptsConfigWithoutRulesKeys) {
+    write_json(R"json({
+  "qry_min_interval_ms": 900,
+  "accounts": [{"account_id": "00001", "ext": {"broker_id": "9999"}}]
+})json");
+    auto cfg = TdConfig::load(path_, "td");
+    EXPECT_TRUE(cfg.ext.rules.empty());
+    EXPECT_TRUE(cfg.product_rules.empty());
+    EXPECT_TRUE(cfg.instrument_rules.empty());
+    EXPECT_EQ(validate(cfg), std::nullopt);
+}
+
+/// 新版本写的文件被老版本读取时不崩（总则 §8 未知字段忽略）：这里用「TdConfig 不认识的键」
+/// 反证同一条规则。回滚时老版本 `save()` 会静默丢新键——这一点登记在 `td_config.h`。
+TEST_F(TdConfigTest, UnknownRuleKeysAreIgnoredOnLoad) {
+    write_json(R"json({
+  "accounts": [{"account_id": "00001", "ext": {"broker_id": "9999"}}],
+  "product_rules": {"IF": {"max_order_volume": 5, "future_field": 1}},
+  "future_layer": {"x": 1}
+})json");
+    auto cfg = TdConfig::load(path_, "td");
+    ASSERT_EQ(cfg.product_rules.count("IF"), 1u);
+    EXPECT_EQ(*cfg.product_rules.at("IF").max_order_volume, 5);
+    EXPECT_EQ(validate(cfg), std::nullopt);
+}
+
+/// 非法顺序表元素名 == 内容非法（致命退出，与 md 配置「内容非法不回退默认」同口径）。
+TEST_F(TdConfigTest, LoadRejectsUnknownAutoSequenceElement) {
+    write_json(R"json({
+  "accounts": [{"account_id": "00001", "ext": {"broker_id": "9999"}}],
+  "ext": {"rules": {"auto_sequence": ["CloseYesterday", "Lock"]}}
+})json");
+    EXPECT_THROW((void)TdConfig::load(path_, "td"), std::runtime_error);
+}
+
+/// 上报 payload（`to_safe_json`）带三层规则，且未配置字段不写 `null`（契约 §2.4）。
+TEST_F(TdConfigTest, SafeJsonIncludesRulesWithoutNulls) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.ext.rules.auto_sequence = std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN};
+    cfg.product_rules["IF"].max_order_volume = 5;
+
+    const nlohmann::json j = cfg.to_safe_json();
+    ASSERT_TRUE(j.contains("ext"));
+    ASSERT_TRUE(j["ext"].contains("rules"));
+    EXPECT_EQ(j["ext"]["rules"]["auto_sequence"], nlohmann::json::array({"Open"}));
+    EXPECT_FALSE(j["ext"]["rules"].contains("max_order_volume"))
+        << "unset rule fields must be omitted, not serialized as null";
+    ASSERT_TRUE(j.contains("product_rules"));
+    EXPECT_EQ(j["product_rules"]["IF"]["max_order_volume"], 5);
+    EXPECT_TRUE(j.contains("instrument_rules"));
+    // 密码仍然脱敏（既有语义不受影响）。
+    EXPECT_EQ(j["accounts"][0]["ext"]["password"], "****");
+}
+
+/// 品种/合约层的静态校验（契约 §7）：非法键与非法阈值都必须在落盘前被拒。
+TEST_F(TdConfigTest, ValidateRejectsInvalidRulesTiers) {
+    TdConfig base;
+    base.accounts.push_back(make_valid_account("00001"));
+
+    {
+        TdConfig cfg = base;
+        cfg.product_rules[""] = TradingRulesLayer{};
+        EXPECT_TRUE(validate(cfg).has_value());
+    }
+    {
+        TdConfig cfg = base;
+        cfg.product_rules["IF 2606"].max_order_volume = 1;  // 含空格
+        auto err = validate(cfg);
+        ASSERT_TRUE(err.has_value());
+        EXPECT_NE(err->find("charset"), std::string::npos) << *err;
+    }
+    {
+        TdConfig cfg = base;
+        cfg.instrument_rules[std::string(81, 'X')].max_order_volume = 1;  // 超 80 字节
+        auto err = validate(cfg);
+        ASSERT_TRUE(err.has_value());
+        EXPECT_NE(err->find("too long"), std::string::npos) << *err;
+    }
+    {
+        TdConfig cfg = base;
+        cfg.instrument_rules["IF2606"].max_order_value = -1.0;
+        EXPECT_TRUE(validate(cfg).has_value());
+    }
+    {
+        // 空层与「没配」等价，不该留在配置里（上报会多一个 {}，无法与显式清空区分）。
+        TdConfig cfg = base;
+        cfg.product_rules["IF"] = TradingRulesLayer{};
+        EXPECT_TRUE(validate(cfg).has_value());
+    }
 }
 
 }  // namespace
