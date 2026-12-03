@@ -31,6 +31,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+EXPECTED_SELFTEST_ASSERTIONS = 33
 SCRIPT = REPO_ROOT / "scripts" / "check_cache_writers.py"
 
 
@@ -39,6 +40,7 @@ def run(*args: str) -> subprocess.CompletedProcess[str]:
         [sys.executable, str(SCRIPT), *args],
         capture_output=True,
         text=True,
+        cwd=str(REPO_ROOT),
     )
 
 
@@ -54,7 +56,7 @@ class SelftestTest(unittest.TestCase):
         self.assertIsNotNone(m, msg=p.stdout + p.stderr)
         self.assertEqual(
             int(m.group(1)),
-            33,
+            EXPECTED_SELFTEST_ASSERTIONS,
             "selftest assertion count changed — if you added/removed an expect(), "
             "update this pin deliberately (it exists to catch a half-run selftest)",
         )
@@ -128,7 +130,7 @@ class RealTreeTest(unittest.TestCase):
         return "\n".join(out)
 
 
-class FindigsBehaviorTest(unittest.TestCase):
+class FindingsBehaviorTest(unittest.TestCase):
     """用临时目录构造 workflow 文本，验证退出码契约（1 = 有 finding）。"""
 
     def _check(self, files: dict[str, str]) -> subprocess.CompletedProcess[str]:

@@ -564,6 +564,11 @@ jobs:
       #     在 job 结束时保存 —— 必须是 job 末尾才存（此时 conan/npm 已装好）。
       #     不用独立 `save` action：它用 NullStateProvider、看不到 restore 的
       #     cache-hit，会在已命中时仍尝试重复上传（官方文档要求先查 cache-hit）。
+      #
+      # 为什么保持 v4 而不升 v6（#606 复审要求写明）：本仓全部 action 统一钉 v4
+      # （checkout/setup-python/upload-artifact/… 都是 v4），单独把 cache 升到 v6 会
+      # 引入一个与其它 action 版本策略不一致的特例，且 v6 的行为差异（cache-mode /
+      # 只读语义）需要单独验证一轮。升级是独立议题，不塞进本票扩大验证面。
       - name: Restore Conan packages (read-only on PR, #606)
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4

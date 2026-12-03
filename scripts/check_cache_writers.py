@@ -127,7 +127,6 @@ def parse_workflow(text: str) -> dict:
     # ---- on: 触发 ----
     in_on = False
     on_indent = None
-    push_indent = None
     in_push = False
     for raw in lines:
         stripped = _strip_comment(raw).rstrip()
@@ -152,7 +151,6 @@ def parse_workflow(text: str) -> dict:
                 if ind == on_indent + 2 and s.endswith(":"):
                     name = s[:-1].strip().strip("'\"")
                     out["triggers"].add(name)
-                    push_indent = ind
                     in_push = name == "push"
                     continue
                 if in_push and "tags:" in s:
@@ -380,7 +378,6 @@ def _collect_cache_steps(wf: dict) -> list[dict]:
     out: list[dict] = []
     wf_env = wf.get("env") or {}
     for job, spec in wf["jobs"].items():
-        job_if = spec["if"]
         job_env = spec.get("env") or {}
         for step in spec["steps"]:
             uses = (step["uses"] or "").strip()
@@ -395,8 +392,6 @@ def _collect_cache_steps(wf: dict) -> list[dict]:
             out.append(
                 {
                     "job": job,
-                    "job_if": job_if,
-                    "step_if": step["if"],
                     "key": step.get("key"),
                     "restore_only": is_restore and not is_write,
                     "write": is_write,
