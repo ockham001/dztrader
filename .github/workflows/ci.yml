@@ -246,27 +246,21 @@ jobs:
         shell: pwsh
         run: .\scripts\test.ps1
 
-      - name: Frontend Type Check
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm run type-check
-
-      - name: Frontend Lint
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm run lint && npm run lint:css
-
-      - name: Frontend Contract Types Freshness
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: |
-          npm run gen:types
-          git diff --exit-code src/types/generated.ts
-
-      - name: Frontend Tests
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm test
+      # 前端五件套**不**在本 job 跑（#595）：Linux job 原样跑全套，而前端是纯 JS 工具链，
+      # 无平台差异、无 Windows 特有断言，重复执行实测 103s（run 47003229638）。
+      #
+      # **注意本 job 仍会构建前端 dist**：build.ps1 → cmake target `dzweb_frontend`
+      # （ALL 目标，apps/webui/CMakeLists.txt）→ `npm ci` + `vite build`。删掉的是
+      # **校验**（type-check / lint / gen:types 幂等 / vitest），不是**构建产物**。
+      # 因此本 job 的 node/npm 与上方 `Cache npm packages` 步骤**仍然必需**，勿删。
+      #
+      # 覆盖完整性论证（这是删步骤的前提，不是「反正 Linux 会跑」的乐观假设）：
+      #   - full 模式（本 job 的唯一执行条件，见上方 if）下 Linux job 必然跑这五步；
+      #   - fast 模式下 apps/webui/frontend/** 在 scripts/ci_scope.py 的 denylist 内，
+      #     该脚本的 --selftest 钉住了「前端改动必然 full」，所以**不存在**任何
+      #     「前端改动 + fast（本 job 与 Linux 前端步骤同时跳过）」的组合。
+      # 若将来放宽 ci_scope 的 denylist，必须同步恢复本段（ci_scope.py 的 selftest
+      # 会先红，因为它的 denylist 与这里的论证是同一份事实）。
 
       - name: Upload test log on failure
         if: failure()
@@ -314,25 +308,93 @@ jobs:
       # CI 编译缓存（#133）：只缓存编译器输出，绝不缓存 build/ 目录（陈旧 obj/依赖追踪是
       # C++ CI 的公认坑）。setup.sh 会自动检测 ccache 并接 CMAKE_CXX_COMPILER_LAUNCHER，
       # 这里负责把 CCACHE_DIR 持久化；是否生效看 setup 日志 "ccache: enabled" 与下方统计。
-      # append-timestamp: false（#260）：默认 true 时 save key 追加 ISO 时间戳，每次 main
-      # push 新增一份约 1GB 缓存（2026-11-04 实测 10 份共 8.8GB，全仓 actions cache 合计
-      # 10.4GB 超 10GB 配额，Windows sccache 有被 LRU 挤出风险）；改为 false 后 save key
-      # 固定（不含时间戳，v1.2 实现里为 `ccache-`+key+`-`），每次 push 不再新增条目。
-      # 代价：GHA cache key 不可变，固定 key 首次保存后内容即冻结（重复 save 仅 warning、
-      # 不失败），需刷新时手动在 key 里 bump 版本（如 ccache-linux-v2-...）。
-      # 注：action 始终在 key/restore-keys 前拼 `ccache-`；v1.2 的 restore 侧还把
-      # append-timestamp 当字符串读（`false` 也是非空串），实际仍会追加尾 `-`，只有 save
-      # 侧按布尔解析、不加时间戳。故 restore-keys 仍不能带尾 `-`，否则成
-      # `ccache-ccache-linux--` 永不命中。
+      #
+      # 轮换策略（#595，修复 #260 引入的缓存冻结）：
+      # #260 曾把 append-timestamp 设为 false，理由是「默认 true 时每次 main push 新增一份
+      # 约 1GB 缓存，10 份共 8.8GB 超 10GB 配额」。但 GHA cache key **不可变**——固定 key
+      # 首次保存后内容即冻结（重复 save 仅 warning）。代价在 #595 实测到：
+      #   - actions/cache 里只剩一条 `ccache-linux-refs/heads/main-`，created_at=2026-11-04，
+      #     此后从未更新；
+      #   - 连续 8 个 PR run 命中率恒为 58.4%–60.2%，Build 恒为 917–1155s；
+      #   - 期间 main 前进 401 个提交、342 个 .cpp/.h 变更，缓存仍停在 11-04 的快照。
+      # 而当初的配额理由**已不成立**：#595 实测全仓 actions cache 为 **6.43 GiB / 10 GiB**
+      # （2830 条；两种口径实测一致——`/actions/cache/usage` 为 6,906,599,828 B，
+      # 分页求和 6586.6 MB，差异仅为 MiB/GiB 换算）。
+      #
+      # 因此改为**按 ISO 周轮换**：每周一个新 key，从而允许 GHA 保存新内容。
+      #
+      # **restore-keys 必须保留一个 ref 无关的通用前缀**（这是本改动最容易写错的地方，
+      # 第一版就写错了、被 Spec 轴审查拦下）：
+      #   - `pull_request` 事件下 `github.ref` = `refs/pull/<n>/merge`，**不是** main；
+      #   - PR 从不写缓存（save: false），它只能读 main 写的那份；
+      #   - 因此若 restore-keys 只写 `ccache-linux-${{ github.ref }}-<上周>`，PR 侧前缀
+      #     变成 `...refs/pull/N/merge-<上周>`，与 main 的 `...refs/heads/main-<本周>`
+      #     **永不匹配** → PR 全冷启动，比改动前更慢。
+      # 实测旧配置能恢复正是因为这个通用前缀（run 47051047497 的 Linux 日志：
+      # `Restored from cache key "ccache-ccache-linux-refs/heads/main-"`，命中率 60.23%）。
+      # 所以：第一行按 ref 精确回退上一周（main 自己用），第二行 `ccache-linux` 兜底
+      # 让 PR 能读到 main 的最新一份。通用前缀只会命中最新的一份，不会让旧周条目
+      # 被反复 touch，LRU 淘汰语义不变。
+      #
+      # 配额核算（这是周轮换的可行性前提，数字用 `/actions/cache/usage` 官方接口实测）：
+      #   现有占用 **6.43 GiB / 10 GiB**（2830 条）：sccache 2.72 + conan2-Windows 1.72 +
+      #   conan2-Linux 1.02 + ccache 0.93 + npm 0.05。
+      #   archive 体积 ≈ max-size（max-size=1000M 时 artifact 实测 949MB —— ccache 存的
+      #   对象本身已压缩，再打包几乎不再缩小）。
+      #   max-size=1200M（1.172 GiB/份）。按**净值**算（6.43 里含将被替换的旧 ccache 0.93，
+      #   故基线取 6.43 - 0.93 = 5.50）：
+      #     3 份 → 5.50 + 3×1.172 = 9.02 GiB
+      #     4 份 → 10.19 GiB  ← 已超 10 GiB，进 LRU
+      #   即**稳态 3 份、约 9.0 GiB**，第 4 周起由 LRU 淘汰最旧周条目。
+      #
+      # **已知风险，明写在此**：稳态 9.0 GiB 已贴近 10 GiB 红线，#260 担心的
+      # 「超配额后 LRU 挤掉 Windows sccache」确实可能发生。这是本方案接受的风险，
+      # 不靠 `max-size` 再调大来换收益（1500M 起稳态即 3×1.46+5.50 = 9.9 GiB，更危险）。
+      # 真正的配额浪费另有其处：conan2/npm 缓存**没有** `save:` 门控，PR 也在写，
+      # 实测 refs/pull/476/merge 下已有两组重复条目（约 932MB）——已另记待开票。
+      #
+      # 注：restore 路径只决定「读到哪一份」，不改变「存了几份」；份数由 save 节奏
+      # 与 LRU 共同决定，故上面按周数直算并存份数，不用 restore-keys 推。 旧周条目由 GHA LRU 自然淘汰。
+      #
+      # 注：action 始终在 key/restore-keys 前拼 `ccache-`；v1.2 的 restore 侧把
+      # append-timestamp 当字符串读（`false` 也是非空串），实际仍会追加尾 `-`。
+      # 故 restore-keys 仍不能带尾 `-`，否则成 `ccache-ccache-linux--` 永不命中。
+      # 现在 key 自带周号，append-timestamp 的取舍已不影响正确性（两种都产生新 key）。
+      #
+      # max-size 1000M → 1200M（#595）：实测 ccache 已到 **100.2%、Cleanups 200 次**，
+      # 即缓存长期满载、边写边淘汰。工作集实测：1047 个目标文件合计 3.59GB（未压缩），
+      # 压缩后约 950MB —— 1000M 上限正好卡在工作集边缘，导致命中率被淘汰压低。
+      # 提到 1200M 给工作集留出约 25% 余量（受上面配额约束，不能更大）。
       # PR 不写缓存（写了也只对本次 PR 可见，白占配额），缓存由 main push 写入。
+      #
+      # 周号由前置步骤算出（GHA 表达式没有日期函数，`${{ '%Y-W%V' }}` 只会是字面量）。
+      - name: Compute ccache cache key (weekly rotation, #595)
+        id: ccache-key
+        run: |
+          # 本周与上周的 ISO 周号（%G-W%V 是 ISO 8601 年-周，跨年边界也正确）。
+          set -euo pipefail
+          this_week="$(date -u +%G-W%V)"
+          prev_week="$(date -u -d '7 days ago' +%G-W%V)"
+          # 防御：两个值都必须非空。**必须写成 `[[ ]] || { ...; exit 1; }`**，
+          # 不能用 `[ -n "$a" ] && [ -n "$b" ]`：set -e 只对 `&&` 列表的**最后一个**
+          # 命令生效，第一个 `[` 失败会短路整条列表、且不被 set -e 捕获 → 守卫哑火。
+          # 实测该写法在 this_week 为空时 exit=0 静默通过，而空值会让 key 退化成
+          # `ccache-ccache-linux-refs/heads/main-` —— 与 #595 要修的那条冻结条目逐字节相同。
+          [[ -n "$this_week" && -n "$prev_week" ]] || { echo "::error::empty ISO week suffix"; exit 1; }
+          echo "week=${this_week}" >> "$GITHUB_OUTPUT"
+          echo "prev=${prev_week}" >> "$GITHUB_OUTPUT"
+          echo "ccache key: this=${this_week} prev=${prev_week}"
+
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         continue-on-error: true
         with:
-          key: ccache-linux-${{ github.ref }}
+          key: ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.week }}
+          # 第二行 `ccache-linux` 是 PR 能读到 main 缓存的唯一通道，不能删（见上方注释）。
           restore-keys: |
+            ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.prev }}
             ccache-linux
-          max-size: 1000M
+          max-size: 1200M
           append-timestamp: false
           save: ${{ github.event_name != 'pull_request' }}
 
