@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ThostFtdcTraderApi.h>
@@ -284,6 +285,25 @@ public:
     void set_instrument_send_hook(InstrumentSendFn hook);
     /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
     void request_instrument_query_for_test();
+    /// 测试夹具专用：读合约表的紧凑视图（#578）。
+    ///
+    /// 存在的唯一理由：`split_today_yd` 与四个下单量是**装载期预计算**的表内值，当前唯一
+    /// 写入路径是 `on_rsp_qry_instrument`；其读取方（AUTO 拆单 / 指检查风控）由 #580/#581
+    /// 接入。没有本出口，「值来自装载而非现场推导」只能靠读代码确认
+    /// （`docs/unit-test-standard.md` §1.1 判定的失效测试形态）。
+    /// @return 未装载该合约时返回 nullptr
+    const InstrumentBrief* instrument_brief_for_test(
+        const std::string& instrument_id) const noexcept;
+    /// 测试夹具专用：两个装载期 map（合约表 / 持仓表）的当前桶数（#578）。
+    ///
+    /// `reserve()` 是纯性能优化，没有业务可观察出口；桶数是唯一能证伪「没预留」的判据
+    /// （未预留时逐条插入 17465 行会反复 rehash）。返回 {合约表桶数, 持仓表桶数}。
+    std::pair<size_t, size_t> instrument_table_bucket_counts_for_test() const noexcept;
+    /// 测试夹具专用：本轮合约装载统计到的「未识别交易所」行数（#578）。
+    ///
+    /// is_last 时据此记一条 ERROR（逐行记会把一次登录刷成上万行）；计数器是那条 ERROR
+    /// 唯一可断言的出口。装载开始 / 断连时清零。
+    int32_t unknown_exchange_rows_for_test() const noexcept { return unknown_exchange_rows_; }
     /// 测试夹具专用：缩短合约加载超时时长（默认 5 分钟）。
     /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测，
     /// 而不是只验「定时器排上了」（排上的 lambda 是空壳也会绿）。
@@ -800,16 +820,22 @@ private:
     /// 持仓 map: instrument_id -> PositionHolding (设计 §6)
     std::unordered_map<std::string, PositionHolding> holdings_;
 
-    /// 合约 -> 交易所/最小变动价位 (设计 §7.2, 由 on_rsp_qry_instrument 填充).
-    /// place_order 时查表获取 exchange_id, 未命中则拒单; price_tick 供 Task 7 用.
-    /// on_front_disconnected 清空 (重连后重新查询).
-    struct InstrumentBrief {
-        std::string exchange_id;
-        double price_tick = 0.0;
-        double volume_multiple = 0.0;                       ///< 合约乘数 (PositionCost -> 均价换算)
-        DzProductClass product_class = DZ_PRODUCT_UNKNOWN;  ///< 套利/组合判定 (ADR 0049)
-    };
+    /// 合约表装载预留容量（#578）：实测生产库 17465 条（`.dztrader_dev/db/trade.db`，6 家
+    /// 交易所），取整到 2 万 —— 同量级预留，一次性消除载入期反复 rehash。两条装载期 map
+    /// （合约表 / 持仓表）同量级预留：`clear()` 不缩桶，重连后预留是 no-op。
+    static constexpr size_t kInstrumentReserve = 20000;
+
+    /// 合约 -> 静态交易规则视图（#578 / ADR 0068 决策 5）。由 `on_rsp_qry_instrument` 在
+    /// 装载时填充，`place_order` 一次查表拿全（交易所 / 最小变动价位 / 品种 / 下单量 /
+    /// `split_today_yd`），不再是只有交易所与 tick 的窄表。
+    /// `on_front_disconnected` 清空（重连后重新查询）。
     std::unordered_map<std::string, InstrumentBrief> instrument_exchange_map_;
+
+    /// 本轮合约装载命中的「未识别交易所」统计（#578）：CTP 新增交易所时整批合约都会命中，
+    /// 逐行记 ERROR 会把一次登录刷成上万行日志 —— 只计数，`on_rsp_qry_instrument` 的 is_last
+    /// 收口记一条。`unknown_exchange_first_` 留首个交易所代码作诊断线索。
+    int32_t unknown_exchange_rows_ = 0;
+    std::string unknown_exchange_first_;
 
     /// 缓冲回报 (LoadingInstruments 期间, 设计 §5.3)
     std::deque<OnRtnOrderField> buffered_orders_;

@@ -122,7 +122,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 - **套利 / 组合合约**：`product_class == DZ_PRODUCT_SPREAD` 的持仓行**不推帧、不落库**（DEBUG 日志），成交照常记录但不参与持仓统计；单腿合约是普通期货合约，照常增量维护。判定取登录期合约查询映射的 `product_class`（合约查询先于持仓查询；合约表未命中的持仓行按普通合约处理，属已知漏判面）。不支持组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）。
 - **`PosiDirection` 为净持仓（`'1'`）的行：跳过该行 + 记 WARN**，不产生持仓记录——**不按未知方向处置**（"未知方向作废整轮快照"是给读不懂的码的防线，`PD_Net` 是合法枚举，升级它会让账户登录不上），也不静默归为多头（会凭空造多头持仓）。CTP 持仓查询实际按多/空返回（实测组合持仓行方向也是 `'2'`/`'3'`），此值为死分支。
 - **交割不支持**（不处理交割配对产生的持仓变化）。
-- **下单**：本波不接入 OffsetConverter（SHFE 拆分/AUTO/父子单聚合回报留待专项），`DZ_POSITION_EFFECT_AUTO` 显式拒绝；风控上下文填入该合约真实多空持仓与合约 `price_tick`（现规则实际使用 `price_tick`）。
+- **下单**：本波不接入 OffsetConverter（SHFE 拆分/AUTO/父子单聚合回报留待专项），`DZ_POSITION_EFFECT_AUTO` 显式拒绝；风控上下文填入该合约真实多空持仓与合约 `price_tick`（现规则实际使用 `price_tick`）。**合约表是下单热路径的唯一静态规则来源**（#578）：每合约存一个 `InstrumentBrief`（`exchange_id` / `product_code` / `price_tick` / `volume_multiple` / 四个下单量 / `is_trading` / `split_today_yd`），一次查表拿全，不再二次查询。`split_today_yd` 在装载时按交易所白名单 `{SHFE, INE}` 预计算（ADR 0069 决策 6）——**下单路径零次交易所判断**；未识别交易所记 ERROR（每轮装载一条，不逐行刷屏）并按「不支持今昨拆分」处理（fail-closed，不猜）。四个下单量、`is_trading`、`product_code` 均为 CTP 原值直拷贝（0 保持 0，是否拦截由风控规则决定）；`PositionDateType` 是柜台设置值，**不参与**拆分判据。结构尺寸有 `static_assert` 守卫（防规则块内联撑大表，规则块由后续票以指针间接挂入）；两条装载期 map（合约表 / 持仓表）按实测 17465 条同量级 `reserve()`。
 
 ### 快照生命周期（#249 锁定的行为）
 

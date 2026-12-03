@@ -17,6 +17,8 @@
  * `enter_ready_with_instrument()` 把会话摆到 Ready，从而在无柜台环境驱动 `place_order`
  * 的完整准入链（规划 → 逐 leg 发送）。 这是本文件与 `td_ctp_mapping_test`（纯函数）/
  * `td_cancel_order_test`（撤单字段）的分工边界。
+ * - 合约表用例（#578 起）同样直连真会话：`on_rsp_qry_instrument` 的装载分支把
+ *   `InstrumentBrief` 写进表，`place_order` 从同一张表读；纯函数层测不到「值来自装载」。
  *
  * SHM 帧用真 `Reader` 读同一条通道：断言的是「写进去了什么」，不是「某函数被调过」。
  */
@@ -217,17 +219,28 @@ protected:
     /// 一条合约查询响应行：未登录会话里数据行也会写进合约映射表（is_last 才要求状态），
     /// 用它给 `place_order` 准备可查到的合约。`request_id` 必须匹配会话在途 id（未登录时 = 0）
     /// —— 不匹配的响应会被整条丢弃，`place_order` 就退化成「未知合约」拒单（恒真陷阱）。
-    static OnRspQryInstrumentField instrument_row(const std::string& instrument,
-                                                  const char* exchange_id,
-                                                  double price_tick) {
+    /// #578 起可指定品种代码 / 柜台 `PositionDateType`：四个下单量与 `IsTrading` 填固定值
+    /// （2 / 500 / 3 / 600），由合约表用例逐字段断言装载结果。
+    static OnRspQryInstrumentField instrument_row(
+        const std::string& instrument,
+        const char* exchange_id,
+        double price_tick,
+        const char* product_id = "IF",
+        char position_date_type = THOST_FTDC_PDT_UseHistory) {
         OnRspQryInstrumentField f{};
         CThostFtdcInstrumentField inst{};
         std::strcpy(inst.InstrumentID, instrument.c_str());
         std::strcpy(inst.ExchangeID, exchange_id);
-        std::strcpy(inst.ProductID, "IF");
+        std::strcpy(inst.ProductID, product_id);
         inst.ProductClass = THOST_FTDC_PC_Futures;
         inst.VolumeMultiple = 300;
         inst.PriceTick = price_tick;
+        inst.MinLimitOrderVolume = 2;
+        inst.MaxLimitOrderVolume = 500;
+        inst.MinMarketOrderVolume = 3;
+        inst.MaxMarketOrderVolume = 600;
+        inst.IsTrading = 1;
+        inst.PositionDateType = position_date_type;
         f.instrument = inst;
         f.is_last = false;
         f.request_id = 0;
@@ -768,6 +781,76 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     }
     EXPECT_TRUE(saw_risk_reject_frame) << "the risk rule name is the reason face to assert";
     EXPECT_TRUE(saw_reject_report) << "the strategy must also see the order rejected";
+}
+
+// ============================================================================
+// #578: 合约表扩字段——装载期预计算与容量预留
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, InstrumentBriefIsPrecomputedAtLoad) {
+    // 「split_today_yd 的值来自装载而非现场推导」的判据：两条响应行的柜台 `PositionDateType`
+    // 都取**与交易所白名单相反**的值。若有人把判据写成现场读 PositionDateType（ADR 0069
+    // 决策 6 明令禁止），下面两条断言会同时翻。
+    session_->on_rsp_qry_instrument(
+        instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb", THOST_FTDC_PDT_NoUseHistory));
+    session_->on_rsp_qry_instrument(
+        instrument_row("IF2506", "CFFEX", 0.2, /*product_id=*/"IF", THOST_FTDC_PDT_UseHistory));
+    flush_persist();
+
+    const InstrumentBrief* shfe = session_->instrument_brief_for_test("rb2701");
+    ASSERT_NE(shfe, nullptr) << "the load path must populate the instrument table";
+    EXPECT_EQ(shfe->exchange_id, "SHFE");
+    EXPECT_EQ(shfe->product_code, "rb");
+    EXPECT_DOUBLE_EQ(shfe->price_tick, 1.0);
+    EXPECT_DOUBLE_EQ(shfe->volume_multiple, 300);
+    EXPECT_EQ(shfe->min_limit_order_volume, 2);
+    EXPECT_EQ(shfe->max_limit_order_volume, 500);
+    EXPECT_EQ(shfe->min_market_order_volume, 3);
+    EXPECT_EQ(shfe->max_market_order_volume, 600);
+    EXPECT_TRUE(shfe->is_trading);
+    EXPECT_TRUE(shfe->split_today_yd)
+        << "SHFE must split today/yd regardless of the counter's PositionDateType";
+
+    const InstrumentBrief* cffex = session_->instrument_brief_for_test("IF2506");
+    ASSERT_NE(cffex, nullptr);
+    EXPECT_EQ(cffex->product_code, "IF");
+    EXPECT_FALSE(cffex->split_today_yd)
+        << "CFFEX must not split today/yd regardless of the counter's PositionDateType";
+    EXPECT_EQ(session_->unknown_exchange_rows_for_test(), 0)
+        << "known exchanges must not be counted as unrecognized";
+}
+
+TEST_F(TdPlaceOrderValidationTest, UnrecognizedExchangeIsSplitDisabledAndCounted) {
+    // 白名单以外的交易所（CTP 新增 / 柜台自定义）按「不支持今昨拆分」fail-closed，并计入
+    // is_last 的 ERROR 收口。ERROR 行本身没有日志断言设施，计数器是这条路径的可断言的出口。
+    session_->on_rsp_qry_instrument(instrument_row("xx2701", "NEWEX", 0.5, "xx"));
+    session_->on_rsp_qry_instrument(instrument_row("xx2702", "NEWEX", 0.5, "xx"));
+    flush_persist();
+
+    const InstrumentBrief* brief = session_->instrument_brief_for_test("xx2701");
+    ASSERT_NE(brief, nullptr);
+    EXPECT_FALSE(brief->split_today_yd)
+        << "an unrecognized exchange must fail closed (no today/yd split guess)";
+    EXPECT_EQ(session_->unknown_exchange_rows_for_test(), 2)
+        << "the per-load unrecognized-exchange count is the observable face of the ERROR log";
+}
+
+TEST_F(TdPlaceOrderValidationTest, InstrumentAndHoldingMapsArePreReserved) {
+    // #578: 两条装载期 map 在装载前按实测合约数（17465）同量级预留。未预留时默认构造的
+    // `unordered_map` 只有 1 个桶，17465 条载入会反复 rehash；桶数是这条纯性能优化唯一
+    // 可证伪的判据（没有业务可观察出口）。
+    constexpr std::size_t kMeasuredInstruments = 17465;  // .dztrader_dev/db/trade.db 实测
+
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    session_->set_instrument_send_hook([](CThostFtdcQryInstrumentField&, int) { return 0; });
+    session_->request_instrument_query_for_test();
+
+    const auto [instrument_buckets, holding_buckets] =
+        session_->instrument_table_bucket_counts_for_test();
+    EXPECT_GE(instrument_buckets, kMeasuredInstruments)
+        << "the instrument table must be reserved to the measured instrument count";
+    EXPECT_GE(holding_buckets, kMeasuredInstruments)
+        << "the holding table must be reserved to the measured instrument count";
 }
 
 }  // namespace

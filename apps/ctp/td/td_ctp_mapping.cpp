@@ -9,6 +9,8 @@
 #include <dztrader/core/string_util.h>  // copy_string
 #include <dztrader/date_time/date.h>    // Date
 
+#include "td/td_position.h"  // parse_exchange_id (拆单交易所白名单, #578)
+
 namespace dztrader::ctp {
 
 // ============================================================================
@@ -570,6 +572,48 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
     r.update_day = update_day;
     // r.updated_at 由调用方置 epoch ms
     return r;
+}
+
+// ============================================================================
+// to_instrument_brief: CTP InstrumentField -> 合约表紧凑视图 (#578)
+// ============================================================================
+
+namespace {
+
+/// AUTO 拆单的交易所白名单 (ADR 0069 决策 6): 只有 SHFE / INE 的平仓需要区分今昨。
+/// **白名单而非「排除其余」**: 未识别交易所落进 default 分支按不支持处理 (返回 false),
+/// 绝不靠「不认识就当普通交易所」猜 —— 猜错的代价是把平仓拆成开仓。
+bool requires_today_yd_split(const char* exchange_id) noexcept {
+    switch (parse_exchange_id(exchange_id)) {
+        case Exchange::SHFE:
+        case Exchange::INE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept {
+    InstrumentBrief b{};
+    b.exchange_id = f.ExchangeID;
+    b.product_code = f.ProductID;
+    b.price_tick = f.PriceTick;
+    b.volume_multiple = static_cast<double>(f.VolumeMultiple);
+    // 四个字段一一对应 (对照 ThostFtdcUserApiStruct.h 的 CThostFtdcInstrumentField):
+    // Min/MaxLimitOrderVolume = 限价单最小/最大下单量, Min/MaxMarketOrderVolume = 市价单。
+    // 0 原样保留 (实测生产库有 195/981 条市价单最小/最大量为 0 = 柜台未提供/无限制),
+    // 本层不猜默认值 —— 是否拦截由风控规则决定。
+    b.min_limit_order_volume = f.MinLimitOrderVolume;
+    b.max_limit_order_volume = f.MaxLimitOrderVolume;
+    b.min_market_order_volume = f.MinMarketOrderVolume;
+    b.max_market_order_volume = f.MaxMarketOrderVolume;
+    b.product_class = static_cast<DzProductClass>(product_class_from_ctp(f.ProductClass));
+    b.is_trading = f.IsTrading != 0;  // CTP TThostFtdcBoolType: 1 = 当前可交易
+    // ADR 0069 决策 6: 交易所能力在装载时算一次; 下单路径只读这个 bool。
+    b.split_today_yd = requires_today_yd_split(f.ExchangeID);
+    return b;
 }
 
 // ============================================================================

@@ -189,6 +189,57 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
 tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f,
                                                const std::string& update_day) noexcept;
 
+// ============================================================================
+// 合约表紧凑视图 (下单热路径, #578)
+// ============================================================================
+
+/// 单合约的静态交易规则视图: 下单热路径一次查表拿全, 无需二次查询 (#578).
+///
+/// 与 `tdstore::InstrumentRecord` 的分工: 后者是持久化/审计用的全字段记录 (9 个
+/// std::string, 内联进合约表会撑到 ADR 0068 决策 5 实测的 3.5MB 量级); 本结构只放
+/// 「下单决策真的会读」的字段, 与 `to_instrument_record` 同源同字段。
+///
+/// **尺寸预算**: `static_assert` 钉住 112B 上限 (本票交付 104B)。ADR 0068 决策 5 的 64B
+/// 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补
+/// `product_code` (32B)、四个下单量 (16B) 与两个 bool, 无法在不引入截断风险的前提下压成
+/// 定长 char[] —— `product_code` 是品种层配置的查找键, 静默截断会让配置查不到。**规则块
+/// 仍不进本结构** (#579 用 `const ResolvedRules*`, +8B), 那才是 ADR 实测的表膨胀来源。
+struct InstrumentBrief {
+    std::string exchange_id;              ///< 交易所代码 (CFFEX/SHFE/...); 报单/撤单/回报路由
+    std::string product_code;             ///< 品种代码 (CTP ProductID, 如 IF/rb); 品种层配置查找键
+    double price_tick = 0.0;              ///< 最小变动价位 (指令检查)
+    double volume_multiple = 0.0;         ///< 合约乘数 (PositionCost -> 均价换算)
+    int32_t min_limit_order_volume = 0;   ///< 限价单最小手数 (<=0 = 柜台未提供)
+    int32_t max_limit_order_volume = 0;   ///< 限价单最大手数 (<=0 = 无限制)
+    int32_t min_market_order_volume = 0;  ///< 市价单最小手数 (<=0 = 柜台未提供)
+    int32_t max_market_order_volume = 0;  ///< 市价单最大手数 (<=0 = 无限制)
+    DzProductClass product_class = DZ_PRODUCT_UNKNOWN;  ///< 套利/组合判定 (ADR 0049)
+    bool is_trading = false;                            ///< CTP IsTrading != 0 (合约当前是否可交易)
+    /// 装载期预计算: 该交易所的平仓是否区分今昨 (ADR 0069 决策 6)。
+    /// **下单热路径只读本字段, 零次交易所判断**; 白名单 `{SHFE, INE}` 为真, 其余
+    /// (含未识别交易所) 为假 —— fail-closed, 不猜。
+    bool split_today_yd = false;
+};
+
+/// 结构尺寸守卫 (#578): 防止后续有人把规则块 / 大记录内联进合约表。
+/// 104B = 两个 std::string(各 32B) + 两个 double + 四个 int32 + int8 + 两个 bool(对齐后);
+/// 上限 112B 预留给 #579 的 `const ResolvedRules*` (+8B), **不是**允许再塞别的字段。
+static_assert(sizeof(InstrumentBrief) <= 112,
+              "instrument brief must stay compact: inline rule blocks belong behind a pointer");
+
+/// CTP InstrumentField -> 合约表紧凑视图 (下单单热路径的静态规则子集).
+///
+/// `split_today_yd` 在本层**一次性预计算** (ADR 0069 决策 6): 判据是交易所白名单
+/// `{SHFE, INE}`, 其余交易所与未识别交易所一律为假 (fail-closed, 不猜)。**刻意不用
+/// `CThostFtdcInstrumentField::PositionDateType`**: 它不在 CTP 文档标注「同交易所、每日
+/// 更新」的字段集里, 属柜台设置值 —— 拿它判断今昨拆分等于把交易所语义押在某家期货公司的
+/// 柜台配置上 (ADR 0069 决策 6)。未识别交易所的 ERROR 由装载方 (AccountSession) 汇总记录:
+/// 本函数是 noexcept 映射层, 逐行记日志会把一次登录刷成上万行。
+///
+/// 四个下单量为 CTP 原值直拷贝, 0 保持 0 (**不猜默认值**); 是否拦截由风控规则决定,
+/// 本层只负责如实搬运。
+[[nodiscard]] InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept;
+
 /// CTP TradingAccountField -> DzTradingAccount.
 /// trading_day 为 DzDate (距纪元天数).
 DzTradingAccount to_dz_trading_account(const CThostFtdcTradingAccountField& a,

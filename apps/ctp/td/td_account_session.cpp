@@ -354,6 +354,16 @@ void AccountSession::set_instrument_send_hook(InstrumentSendFn hook) {
 
 void AccountSession::request_instrument_query_for_test() { req_qry_instrument(); }
 
+const InstrumentBrief* AccountSession::instrument_brief_for_test(
+    const std::string& instrument_id) const noexcept {
+    const auto it = instrument_exchange_map_.find(instrument_id);
+    return it != instrument_exchange_map_.end() ? &it->second : nullptr;
+}
+
+std::pair<size_t, size_t> AccountSession::instrument_table_bucket_counts_for_test() const noexcept {
+    return {instrument_exchange_map_.bucket_count(), holdings_.bucket_count()};
+}
+
 void AccountSession::set_trading_account_send_hook(TradingAccountSendFn hook) {
     trading_account_send_hook_ = std::move(hook);
 }
@@ -655,8 +665,11 @@ void AccountSession::on_front_disconnected(int reason) {
     reset_query_channel();
     // 清空持仓 map, 重连后主动查询重建 (设计 §6)
     holdings_.clear();
-    // 清空合约 -> 交易所映射, 重连后 req_qry_instrument 重新填充 (C2)
+    // 清空合约表, 重连后 req_qry_instrument 重新填充 (C2 / #578)
     instrument_exchange_map_.clear();
+    // #578: 未识别交易所统计随本轮装载一起作废（重连后重新装载重新统计）。
+    unknown_exchange_rows_ = 0;
+    unknown_exchange_first_.clear();
     // I1: 清空缓冲回报, 防止重连后重放陈旧回报导致状态错乱
     buffered_orders_.clear();
     buffered_trades_.clear();
@@ -825,11 +838,19 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
     }
     // 先处理数据, 再判 is_last (避免 null instrument + is_last 时状态机卡死)
     if (f.instrument) {
-        // C2: 存储 instrument_id -> exchange_id/price_tick, 供 place_order 查表与 Task 7 用
-        instrument_exchange_map_[f.instrument->InstrumentID] = InstrumentBrief{
-            f.instrument->ExchangeID, f.instrument->PriceTick,
-            static_cast<double>(f.instrument->VolumeMultiple),
-            static_cast<DzProductClass>(product_class_from_ctp(f.instrument->ProductClass))};
+        // #578: 合约表存**静态交易规则视图**——交易所 / 最小变动价位 / 品种 / 四个下单量 /
+        // is_trading / split_today_yd 全部在装载时一次算好，下单热路径一次查表拿全，零次
+        // 交易所判断（ADR 0069 决策 6）。
+        instrument_exchange_map_[f.instrument->InstrumentID] = to_instrument_brief(*f.instrument);
+        if (parse_exchange_id(f.instrument->ExchangeID) == Exchange::Unknown) {
+            // 白名单判据：未识别交易所按「不支持今昨拆分」处理（split_today_yd 恒 false）。
+            // 这里只统计，is_last 时记一条 ERROR —— CTP 新增交易所时整批合约都会命中，
+            // 逐行记会把一次登录刷成上万行日志。
+            if (unknown_exchange_rows_ == 0) {
+                unknown_exchange_first_ = f.instrument->ExchangeID;
+            }
+            ++unknown_exchange_rows_;
+        }
         try {
             // 持久化合约信息 (供审计/复盘/策略查询)
             // update_day[9]: "YYYYMMDD" 文本 (从 DzDate 距纪元天数转换)
@@ -861,6 +882,16 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
     if (f.is_last) {
         note_query_done();  // 本查询收口（无论成功/失败）
         instrument_query_request_id_ = 0;
+        // #578: 未识别交易所的 ERROR 收口（每轮装载一条，见数据行分支的计数）。
+        // 判据与白名单同源（parse_exchange_id）：未知交易所的 split_today_yd 恒 false，
+        // 即「按不支持今昨拆分处理」，绝不猜。
+        if (unknown_exchange_rows_ > 0) {
+            SPDLOG_ERROR(
+                "td instrument load has unrecognized exchange | account={} exchange={} rows={}",
+                account_id_, unknown_exchange_first_, unknown_exchange_rows_);
+            unknown_exchange_rows_ = 0;
+            unknown_exchange_first_.clear();
+        }
         // Ready 后无合约查询发起方 (定向刷新已退役, ADR 0014); 重复/迟到 is_last 一律忽略.
         if (state_machine_.state() != TdState::LoadingInstruments) {
             SPDLOG_INFO(
@@ -1754,6 +1785,13 @@ void AccountSession::req_qry_instrument() {
         return;
     }
     // C2: 查询全部合约, 填充 instrument_exchange_map_ (设计 §7.2)
+    // #578: 两条装载期 map 默认零桶，逐条插入 17465 行会反复 rehash；装载前一次性预留
+    // （clear() 不缩桶，重连后为 no-op）。容量依据见 kInstrumentReserve。
+    instrument_exchange_map_.reserve(kInstrumentReserve);
+    holdings_.reserve(kInstrumentReserve);
+    // #578: 未识别交易所统计按「本轮装载」重新开始（流控重试会重发全部合约行）。
+    unknown_exchange_rows_ = 0;
+    unknown_exchange_first_.clear();
     // 终检发现 1: 发起时快照代际, 响应侧校验 (陈旧响应丢弃)
     query_gen_ = generation_;
     CThostFtdcQryInstrumentField qry{};
