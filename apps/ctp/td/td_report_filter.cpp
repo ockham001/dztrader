@@ -80,20 +80,53 @@ ReportFilter ReportFilter::load(const std::vector<OrderRecord>& orders,
         // 但父单量更大」推成 `PART_TRADED_CANCELLED`），重启后同一业务记录的对比集立刻不等
         // → 首条重放回报被误判成 kForward → 重复计数/重复推帧。
         //
-        // 正确做法：聚合行**原样是基准**，只把它的 `order_ref` 建成主 leg 槽（供 leg 级去重
-        // 定位）。其余 leg 的槽由后续重放回报动态补上（完整 leg 恢复——含撤单定位——属 #583）。
+        // 正确做法：聚合行**原样是基准**；leg 槽按 `orders.ext.legs` 数组逐 leg 重建
+        // （#583 / ADR 0067 决策 4）—— 撤单定位与冻结重建都要按 leg 建，只重建主 leg 会
+        // 让 N-1 个 leg 在重启后既撤不掉、也不占冻结（可用量虚高 → 超平）。没有数组的老行
+        // （单 leg 父单 / 老版本写端）回落到单值 `order_ref`，行为与 #553 一致。
         ParentEntry& parent = f.upsert_parent(o.base.order_id);
         parent.row = o;
-        const std::string ref = normalize_order_ref(std::string(o.order_ref));
-        if (!ref.empty()) {
-            LegSlot slot;
-            slot.order_ref = ref;
-            slot.position_effect = o.leg_effect();
-            slot.planned_volume = o.base.volume;
-            slot.report = o;
-            slot.has_report = true;
-            f.leg_to_parent_[leg_key(o.base.order_id, ref)] = o.base.order_id;
-            parent.legs.push_back(std::move(slot));
+        if (!o.legs.empty()) {
+            for (const OrderLegRecord& leg_ext : o.legs) {
+                LegSlot slot;
+                slot.order_ref = normalize_order_ref(std::string(leg_ext.order_ref));
+                slot.position_effect = leg_ext.position_effect == DZ_POSITION_EFFECT_AUTO
+                                           ? o.base.position_effect
+                                           : static_cast<DzPositionEffect>(leg_ext.position_effect);
+                slot.planned_volume = leg_ext.volume;
+                slot.report = leg_row_from_ext(o, leg_ext);
+                slot.has_report = true;
+                if (!slot.order_ref.empty()) {
+                    f.leg_to_parent_[leg_key(o.base.order_id, slot.order_ref)] = o.base.order_id;
+                }
+                parent.legs.push_back(std::move(slot));
+            }
+            // 防御（写端损坏 / 混版残留）：主 leg 的单值 `order_ref` 若不在数组里，补一个
+            // 主 leg 槽，否则主 leg 的重放回报会走「新 leg」路径、聚合会少算一个 leg。
+            const std::string primary_ref = normalize_order_ref(std::string(o.order_ref));
+            if (!primary_ref.empty() && find_leg_slot(parent, primary_ref) == nullptr) {
+                LegSlot slot;
+                slot.order_ref = primary_ref;
+                slot.position_effect = o.leg_effect();
+                slot.planned_volume = o.base.volume;
+                slot.report = o;
+                slot.has_report = true;
+                f.leg_to_parent_[leg_key(o.base.order_id, primary_ref)] = o.base.order_id;
+                parent.legs.push_back(std::move(slot));
+            }
+        } else {
+            // 单值键路径（老版本写端的行 / 单 leg 父单）：主 leg 槽 = 聚合行本身。
+            const std::string ref = normalize_order_ref(std::string(o.order_ref));
+            if (!ref.empty()) {
+                LegSlot slot;
+                slot.order_ref = ref;
+                slot.position_effect = o.leg_effect();
+                slot.planned_volume = o.base.volume;
+                slot.report = o;
+                slot.has_report = true;
+                f.leg_to_parent_[leg_key(o.base.order_id, ref)] = o.base.order_id;
+                parent.legs.push_back(std::move(slot));
+            }
         }
         f.note_latest_parent(parent.row);
     }
@@ -101,6 +134,31 @@ ReportFilter ReportFilter::load(const std::vector<OrderRecord>& orders,
         f.accept_trade(t);
     }
     return f;
+}
+
+OrderRecord ReportFilter::leg_row_from_ext(const OrderRecord& parent, const OrderLegRecord& leg) {
+    // 骨架取父单聚合行（account/date/instrument/exchange/direction/price_type/父单开平语义
+    // 都是父单级事实）；leg 级字段一律取数组元素。
+    OrderRecord row{};
+    row.base = parent.base;
+    copy_into(row.order_ref, std::string(leg.order_ref));
+    copy_into(row.external_order_id, std::string(leg.external_order_id));
+    // `base.position_effect` 保持父单语义（AUTO 父单对外仍是 AUTO）；leg 的真实开平放进
+    // `leg_position_effect`，消费方（冻结重建）用 `leg_effect()` 取真实值。
+    row.leg_position_effect = leg.position_effect;
+    row.base.volume = leg.volume;
+    row.base.volume_traded = leg.volume_traded;
+    row.base.status = leg.status;
+    row.base.time = static_cast<DzTime>(leg.time);
+    // 聚合行的派生列不属于 leg 事实：均价归父单（`OrderTradeAvgTracker` 重建），
+    // seq 由调用方分配。
+    row.base.avg_price = 0.0;
+    row.base.seq = 0;
+    row.volume_canceled = leg.volume_canceled;
+    row.insert_time = leg.insert_time;
+    row.update_time = leg.update_time;
+    row.is_external = parent.is_external;
+    return row;
 }
 
 ReportFilter::ParentEntry& ReportFilter::upsert_parent(int64_t order_id) {
@@ -138,6 +196,9 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     const int64_t kept_update_time = entry.row.update_time;
     const int64_t kept_insert_time = entry.row.insert_time;
     const std::int32_t kept_canceled = entry.row.volume_canceled;
+    // leg 明细由 leg 槽派生：已有计划集时保留旧数组，否则「seed → 下一次聚合刷新」之间若有
+    // 一次落库（均价刷新等），会把 `orders.ext.legs` 抹空、重启后 N-1 个 leg 的坐标丢失。
+    std::vector<OrderLegRecord> kept_legs = entry.row.legs;
 
     entry.row = parent;
     // 父单 `volume` 是**原始委托量**（ADR 0067 决策 2），seed 时就是权威值，后续 leg 量不覆盖它。
@@ -148,6 +209,9 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     entry.row.update_time = kept_update_time;
     entry.row.insert_time = kept_insert_time;
     entry.row.volume_canceled = kept_canceled;
+    if (!entry.legs.empty()) {
+        entry.row.legs = std::move(kept_legs);
+    }
 }
 
 void ReportFilter::add_planned_leg(int64_t order_id, const PlannedLeg& leg) {
@@ -270,8 +334,8 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
     // - 撤单 `CancelContext` 的方式 A（`order_sys_id`）与方式 B（`order_ref`）都从这两列恢复；
     //   两列皆空 = 重启后这些单**撤不掉**（本地失败，用户只看到「点了没反应」）。
     //
-    // 取主 leg = 第一个已回报的 leg（`orders.ext.order_ref` 单值语义）。多 leg 的全量坐标属
-    // #583 的 leg 数组。
+    // 取主 leg = 第一个已回报的 leg（`orders.ext.order_ref` 单值语义）。多 leg 的**全部**
+    // 坐标同时写进下面的 `parent.row.legs` 数组（#583），单值键只表达主 leg。
     parent.row.order_ref[0] = '\0';
     parent.row.external_order_id[0] = '\0';
     for (const LegSlot& slot : parent.legs) {
@@ -285,9 +349,9 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
     // 父单行的 `leg_position_effect`（落 `orders.ext`，重启重建冻结要读）。
     //
     // 单 leg 父单（显式开平单与绝大多数 AUTO 单）下这条就是那个 leg 的真实开平，语义精确；
-    // 多 leg 时**一个标量装不下 N 个 leg 的开平**——此时取主 leg（`orders.ext.order_ref`
-    // 单值键所指的那条，即第一个已回报的 leg）。完整的 per-leg 开平数组属 #583 的
-    // `orders.ext` leg 数组，本票不扩大持久化契约。
+    // 多 leg 时一个标量装不下 N 个 leg 的开平 —— 此时取主 leg（`orders.ext.order_ref`
+    // 单值键所指的那条，即第一个已回报的 leg）。**完整的 per-leg 开平在 `orders.ext.legs`
+    // 数组中**（#583），本单值键只是老读端的兼容回落。
     parent.row.leg_position_effect = DZ_POSITION_EFFECT_AUTO;
     for (const LegSlot& slot : parent.legs) {
         if (slot.has_report) {
@@ -326,6 +390,37 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
         }
     }
     parent.row.volume_canceled = canceled;
+
+    // #583 / ADR 0067 决策 4：聚合行携带**全部 leg 明细**（写端落 `orders.ext.legs`，只在
+    // 多 leg 时写；单 leg 父单的单值键已完整）。这是重启恢复的唯一数据来源 ——
+    // 缺一个 leg，重启后它就撤不掉、不占冻结、重放时还会被当成外部单。
+    parent.row.legs.clear();
+    parent.row.legs.reserve(parent.legs.size());
+    for (const LegSlot& slot : parent.legs) {
+        OrderLegRecord leg{};
+        copy_into(leg.order_ref, slot.order_ref);
+        if (slot.has_report) {
+            copy_into(leg.external_order_id, std::string(slot.report.external_order_id));
+            // 存**真实开平**（不是父单语义）：重启后的冻结重建按 leg 开平判定。
+            leg.position_effect = static_cast<int8_t>(slot.report.leg_effect());
+            leg.status = slot.report.base.status;
+            // 回报的实发量优先（柜台可能部分接受），与聚合的 Σ leg 委托量同源。
+            leg.volume =
+                slot.report.base.volume > 0 ? slot.report.base.volume : slot.planned_volume;
+            leg.volume_traded = slot.report.base.volume_traded;
+            leg.volume_canceled = slot.report.volume_canceled;
+            leg.time = slot.report.base.time;
+            leg.insert_time = slot.report.insert_time;
+            leg.update_time = slot.report.update_time;
+        } else {
+            // 计划中但尚未回报：落 `SUBMITTING` + 计划量 —— 重启后它同样要占冻结、可撤
+            // （方式 B 需要会话三元组；重启后三元组失效，但 CTP 重放很快会补上回报）。
+            leg.position_effect = static_cast<int8_t>(slot.position_effect);
+            leg.status = DZ_ORDER_SUBMITTING;
+            leg.volume = slot.planned_volume;
+        }
+        parent.row.legs.push_back(leg);
+    }
 }
 
 const OrderRecord& ReportFilter::accept_leg_report(const OrderRecord& rec, uint64_t seq) {
@@ -392,7 +487,13 @@ const OrderRecord& ReportFilter::accept_local_reject(const OrderRecord& rec, uin
     // 本地拒单：**不经过**聚合函数（ADR 0067 决策 6：REJECTED 不作为 leg 状态融合的输出）。
     // 保留 leg 槽（若有）不动 —— 一笔都没发出去时计划集本来就是空；极端情形下已发 leg 又收到
     // 本地拒单，两者的事实都保留，父单行按拒单覆盖（本地拒单是终态，后续 leg 回报被终态吸收）。
+    // 已有槽时同样保留 leg 明细数组：父单虽终态，重启后 CTP 重放这些 leg 仍要靠它识别成本地单
+    // （否则每轮重启都多出 N-1 行「外部单」）。
+    std::vector<OrderLegRecord> kept_legs = parent.row.legs;
     parent.row = rec;
+    if (!parent.legs.empty()) {
+        parent.row.legs = std::move(kept_legs);
+    }
     // 本地拒单没有 leg：撤单量 = 全量（与既有 reject_order 的 volume_canceled 口径一致）。
     if (parent.legs.empty()) {
         parent.row.volume_canceled = rec.base.volume;
@@ -478,6 +579,25 @@ std::vector<OrderRecord> ReportFilter::active_orders(int32_t trading_day) const 
         }
     }
     return result;
+}
+
+std::optional<std::vector<std::string>> ReportFilter::active_leg_refs(int64_t order_id) const {
+    const auto it = parents_.find(order_id);
+    if (it == parents_.end()) {
+        // 基准里没有这个父单：调用方拿不到 leg 终态，不能据此判「无可撤」。
+        return std::nullopt;
+    }
+    std::vector<std::string> refs;
+    for (const LegSlot& slot : it->second.legs) {
+        // 未回报的计划 leg 视为未终态（SUBMITTING，柜台侧可能已被受理）。
+        if (slot.has_report && is_terminal_order_status(slot.report.base.status)) {
+            continue;
+        }
+        if (!slot.order_ref.empty()) {
+            refs.push_back(slot.order_ref);
+        }
+    }
+    return refs;
 }
 
 OrderRecord ReportFilter::synthesize_leg_row(const ParentEntry& parent, const LegSlot& slot) {

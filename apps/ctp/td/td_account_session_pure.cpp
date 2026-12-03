@@ -119,13 +119,39 @@ void OrderRefMap::erase_by_order_ref(const std::string& order_ref) {
     ref_to_id_.erase(normalize_order_ref(order_ref));
 }
 
-const CancelContext* OrderRefMap::find_cancel_context(DzOrderId order_id) const {
+const std::vector<CancelContext>* OrderRefMap::find_cancel_contexts(DzOrderId order_id) const {
     auto it = id_to_ctx_.find(order_id);
     return (it != id_to_ctx_.end()) ? &it->second : nullptr;
 }
 
+const CancelContext* OrderRefMap::find_cancel_context(DzOrderId order_id,
+                                                      const std::string& order_ref) const {
+    auto it = id_to_ctx_.find(order_id);
+    if (it == id_to_ctx_.end()) {
+        return nullptr;
+    }
+    // 归一化后比较：本地发单登记的是 12 位补零形态，调用方可能传短形态（与 ref_to_id_ 同口径）。
+    const std::string key = normalize_order_ref(order_ref);
+    for (const CancelContext& ctx : it->second) {
+        if (normalize_order_ref(ctx.order_ref) == key) {
+            return &ctx;
+        }
+    }
+    return nullptr;
+}
+
 void OrderRefMap::insert_cancel_context(DzOrderId order_id, const CancelContext& ctx) {
-    id_to_ctx_[order_id] = ctx;
+    std::vector<CancelContext>& legs = id_to_ctx_[order_id];
+    const std::string key = normalize_order_ref(ctx.order_ref);
+    // leg 身份 = (父单, order_ref)：同父单 N 条 leg 各占一条；同 ref 重复登记只更新该 leg
+    // （重连后重发同一 leg），不重复累积。
+    for (CancelContext& existing : legs) {
+        if (normalize_order_ref(existing.order_ref) == key) {
+            existing = ctx;
+            return;
+        }
+    }
+    legs.push_back(ctx);
 }
 
 void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext& from_report) {
@@ -133,26 +159,33 @@ void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext&
     if (it == id_to_ctx_.end()) {
         return;  // 未找到, 忽略 (外部订单无 ctx)
     }
-    CancelContext& ctx = it->second;
-    // 仅在非空 / 非 0 时覆盖, 避免把已登记的有效值擦掉 (CTP 早期回报 front_id/session_id
-    // 可能为 0, OrderSysID 也可能尚未分配).
-    if (!from_report.order_ref.empty()) {
-        ctx.order_ref = from_report.order_ref;
-    }
-    if (!from_report.order_sys_id.empty()) {
-        ctx.order_sys_id = from_report.order_sys_id;
-    }
-    if (!from_report.exchange_id.empty()) {
-        ctx.exchange_id = from_report.exchange_id;
-    }
-    if (!from_report.instrument_id.empty()) {
-        ctx.instrument_id = from_report.instrument_id;
-    }
-    if (from_report.front_id != 0) {
-        ctx.front_id = from_report.front_id;
-    }
-    if (from_report.session_id != 0) {
-        ctx.session_id = from_report.session_id;
+    // 按回报的 OrderRef 定位 leg：多 leg 父单下，别的 leg 的上下文不得被这条回报改写。
+    const std::string key = normalize_order_ref(from_report.order_ref);
+    for (CancelContext& ctx : it->second) {
+        if (normalize_order_ref(ctx.order_ref) != key) {
+            continue;
+        }
+        // 仅在非空 / 非 0 时覆盖, 避免把已登记的有效值擦掉 (CTP 早期回报 front_id/session_id
+        // 可能为 0, OrderSysID 也可能尚未分配).
+        if (!from_report.order_ref.empty()) {
+            ctx.order_ref = from_report.order_ref;
+        }
+        if (!from_report.order_sys_id.empty()) {
+            ctx.order_sys_id = from_report.order_sys_id;
+        }
+        if (!from_report.exchange_id.empty()) {
+            ctx.exchange_id = from_report.exchange_id;
+        }
+        if (!from_report.instrument_id.empty()) {
+            ctx.instrument_id = from_report.instrument_id;
+        }
+        if (from_report.front_id != 0) {
+            ctx.front_id = from_report.front_id;
+        }
+        if (from_report.session_id != 0) {
+            ctx.session_id = from_report.session_id;
+        }
+        return;
     }
 }
 

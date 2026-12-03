@@ -1,7 +1,10 @@
 #include "td/td_account_session_pure.h"
 
 #include <chrono>
+#include <format>
 #include <limits>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -197,16 +200,21 @@ TEST(OrderRefMapTest, StrategyEraseMissingNoOp) {
 }
 
 // ============================================================================
-// CancelContext (C4: cancel_order 反向查找)
+// CancelContext (C4/#583: cancel_order 反向查找，**leg 粒度**)
 //
 // 两条定位方式（契约 td-order「撤单定位语义」）:
 // - 方式 A: OrderSysID + ExchangeID（与会话无关, 重连 / 进程重启后仍有效）
 // - 方式 B: FrontID + SessionID + OrderRef（回报未到时的兜底）
+//
+// 粒度是 leg：AUTO 拆单后一个父单对应 N 条柜台报单，每条有自己的 OrderRef。父单单槽
+// 实现下 N 次登记只留得下最后一笔（撤单只能撤 1 个 leg）——本组钉「N 条各占一条、
+// 互不覆盖」。
 // ============================================================================
 
 TEST(OrderRefMapTest, CancelContextEmptyReturnsNullptr) {
     OrderRefMap m;
-    EXPECT_EQ(m.find_cancel_context(100), nullptr);
+    EXPECT_EQ(m.find_cancel_contexts(100), nullptr);
+    EXPECT_EQ(m.find_cancel_context(100, "000000000001"), nullptr);
 }
 
 TEST(OrderRefMapTest, InsertAndFindCancelContext) {
@@ -218,7 +226,10 @@ TEST(OrderRefMapTest, InsertAndFindCancelContext) {
                       .front_id = 5,
                       .session_id = 1234};
     m.insert_cancel_context(100, ctx);
-    const CancelContext* p = m.find_cancel_context(100);
+    const std::vector<CancelContext>* all = m.find_cancel_contexts(100);
+    ASSERT_NE(all, nullptr);
+    ASSERT_EQ(all->size(), 1u);
+    const CancelContext* p = m.find_cancel_context(100, "000000000001");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(p->order_ref, "000000000001");
     EXPECT_TRUE(p->order_sys_id.empty()) << "no report yet, method A is not available";
@@ -226,30 +237,87 @@ TEST(OrderRefMapTest, InsertAndFindCancelContext) {
     EXPECT_EQ(p->instrument_id, "IF2506");
     EXPECT_EQ(p->front_id, 5);
     EXPECT_EQ(p->session_id, 1234);
+    // leg 查找与 ref_to_id_ 同一归一化口径: 传短形态也能命中
+    EXPECT_NE(m.find_cancel_context(100, "1"), nullptr);
 }
 
-TEST(OrderRefMapTest, UpdateCancelContextFillsAllReportLocatorFields) {
+TEST(OrderRefMapTest, MultiLegContextsDoNotOverwriteEachOther) {
+    // #583 核心数据结构: AUTO 拆 3 leg 的三次登记必须各占一条（旧实现是父单单槽覆盖写）。
     OrderRefMap m;
-    CancelContext ctx{.order_ref = "000000000001",
-                      .exchange_id = "CFFEX",
-                      .instrument_id = "IF2506",
-                      .front_id = 0,
-                      .session_id = 0};
-    m.insert_cancel_context(100, ctx);
-    // 模拟 on_rtn_order 收到 CTP 回报: 定位字段一律按回报原样覆盖
-    CancelContext from_report{.order_ref = "000000000001",
-                              .order_sys_id = "    123456",
-                              .exchange_id = "CFFEX",
-                              .instrument_id = "IF2506",
-                              .front_id = 5,
-                              .session_id = 1234};
-    m.update_cancel_context(100, from_report);
-    const CancelContext* p = m.find_cancel_context(100);
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(p->order_sys_id, "    123456")
+    m.insert_cancel_context(100, CancelContext{.order_ref = "000000000001",
+                                               .order_sys_id = "    900001",
+                                               .exchange_id = "CFFEX",
+                                               .instrument_id = "IF2506"});
+    m.insert_cancel_context(100, CancelContext{.order_ref = "000000000002",
+                                               .order_sys_id = "    900002",
+                                               .exchange_id = "CFFEX",
+                                               .instrument_id = "IF2506"});
+    m.insert_cancel_context(100, CancelContext{.order_ref = "000000000003",
+                                               .order_sys_id = "    900003",
+                                               .exchange_id = "CFFEX",
+                                               .instrument_id = "IF2506"});
+    const std::vector<CancelContext>* all = m.find_cancel_contexts(100);
+    ASSERT_NE(all, nullptr);
+    ASSERT_EQ(all->size(), 3u) << "a parent order must be able to hold one context per leg";
+    EXPECT_EQ((*all)[0].order_ref, "000000000001");
+    EXPECT_EQ((*all)[1].order_ref, "000000000002");
+    EXPECT_EQ((*all)[2].order_ref, "000000000003");
+    for (int i = 1; i <= 3; ++i) {
+        SCOPED_TRACE(i);
+        const std::string ref = std::format("{:012}", i);
+        const CancelContext* ctx = m.find_cancel_context(100, ref);
+        ASSERT_NE(ctx, nullptr);
+        EXPECT_EQ(ctx->order_sys_id, std::format("    90000{}", i));
+    }
+}
+
+TEST(OrderRefMapTest, SameLegRefReRegistrationUpdatesInsteadOfAppending) {
+    // 重连后重发同一 leg（同一 order_ref）: 只更新该 leg，不重复长出一条。
+    OrderRefMap m;
+    m.insert_cancel_context(
+        100, CancelContext{
+                 .order_ref = "000000000001", .exchange_id = "CFFEX", .instrument_id = "IF2506"});
+    m.insert_cancel_context(
+        100, CancelContext{
+                 .order_ref = "000000000002", .exchange_id = "CFFEX", .instrument_id = "IF2506"});
+    m.insert_cancel_context(100, CancelContext{.order_ref = "000000000002",
+                                               .order_sys_id = "    900002",
+                                               .exchange_id = "CFFEX",
+                                               .instrument_id = "IF2506"});
+    const std::vector<CancelContext>* all = m.find_cancel_contexts(100);
+    ASSERT_NE(all, nullptr);
+    ASSERT_EQ(all->size(), 2u);
+    EXPECT_EQ((*all)[1].order_sys_id, "    900002");
+}
+
+TEST(OrderRefMapTest, UpdateCancelContextFillsOnlyMatchingLeg) {
+    OrderRefMap m;
+    for (int i = 1; i <= 3; ++i) {
+        m.insert_cancel_context(100, CancelContext{.order_ref = std::format("{:012}", i),
+                                                   .exchange_id = "CFFEX",
+                                                   .instrument_id = "IF2506"});
+    }
+    // 模拟第 2 条 leg 的 CTP 回报: 定位字段按回报原样覆盖**该 leg**
+    m.update_cancel_context(100, CancelContext{.order_ref = "000000000002",
+                                               .order_sys_id = "    123456",
+                                               .exchange_id = "CFFEX",
+                                               .instrument_id = "IF2506",
+                                               .front_id = 5,
+                                               .session_id = 1234});
+    const CancelContext* second = m.find_cancel_context(100, "000000000002");
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->order_sys_id, "    123456")
         << "OrderSysID must be copied verbatim from the report";
-    EXPECT_EQ(p->front_id, 5);
-    EXPECT_EQ(p->session_id, 1234);
+    EXPECT_EQ(second->front_id, 5);
+    EXPECT_EQ(second->session_id, 1234);
+    // 其它 leg 的上下文不得被这条回报改写
+    const CancelContext* first = m.find_cancel_context(100, "000000000001");
+    ASSERT_NE(first, nullptr);
+    EXPECT_TRUE(first->order_sys_id.empty());
+    EXPECT_EQ(first->front_id, 0);
+    const CancelContext* third = m.find_cancel_context(100, "000000000003");
+    ASSERT_NE(third, nullptr);
+    EXPECT_TRUE(third->order_sys_id.empty());
 }
 
 TEST(OrderRefMapTest, UpdateCancelContextEmptyFieldsIgnored) {
@@ -262,8 +330,8 @@ TEST(OrderRefMapTest, UpdateCancelContextEmptyFieldsIgnored) {
                       .session_id = 1234};
     m.insert_cancel_context(100, ctx);
     // CTP 早期回报可能缺字段 (空串 / 0): 不得把已登记的有效值擦掉
-    m.update_cancel_context(100, CancelContext{});
-    const CancelContext* p = m.find_cancel_context(100);
+    m.update_cancel_context(100, CancelContext{.order_ref = "000000000001"});
+    const CancelContext* p = m.find_cancel_context(100, "000000000001");
     ASSERT_NE(p, nullptr);
     EXPECT_EQ(p->order_ref, "000000000001");
     EXPECT_EQ(p->order_sys_id, "123456");
@@ -273,20 +341,34 @@ TEST(OrderRefMapTest, UpdateCancelContextEmptyFieldsIgnored) {
     EXPECT_EQ(p->session_id, 1234);
 }
 
+TEST(OrderRefMapTest, UpdateCancelContextMissingLegIgnored) {
+    // 未 insert 的 leg（外部单 / 数据面不一致）: update 应 no-op 且不凭空造出条目
+    OrderRefMap m;
+    m.insert_cancel_context(100, CancelContext{.order_ref = "000000000001"});
+    m.update_cancel_context(100,
+                            CancelContext{.order_ref = "000000000002", .order_sys_id = "123456"});
+    EXPECT_EQ(m.find_cancel_context(100, "000000000002"), nullptr);
+    ASSERT_NE(m.find_cancel_contexts(100), nullptr);
+    EXPECT_EQ(m.find_cancel_contexts(100)->size(), 1u);
+}
+
 TEST(OrderRefMapTest, UpdateCancelContextNotFoundIgnored) {
     OrderRefMap m;
     // 未 insert 的 order_id (外部单), update 应 no-op 且不凭空造出条目
-    CancelContext from_report{.order_sys_id = "123456", .front_id = 5, .session_id = 1234};
+    CancelContext from_report{
+        .order_ref = "000000000001", .order_sys_id = "123456", .front_id = 5, .session_id = 1234};
     m.update_cancel_context(999, from_report);
-    EXPECT_EQ(m.find_cancel_context(999), nullptr);
+    EXPECT_EQ(m.find_cancel_contexts(999), nullptr);
 }
 
 TEST(OrderRefMapTest, ClearAlsoClearsCancelContext) {
     OrderRefMap m;
-    CancelContext ctx{.order_ref = "1", .front_id = 0, .session_id = 0};
-    m.insert_cancel_context(100, ctx);
+    m.insert_cancel_context(
+        100, CancelContext{.order_ref = "000000000001", .front_id = 0, .session_id = 0});
+    m.insert_cancel_context(
+        100, CancelContext{.order_ref = "000000000002", .front_id = 0, .session_id = 0});
     m.clear();
-    EXPECT_EQ(m.find_cancel_context(100), nullptr);
+    EXPECT_EQ(m.find_cancel_contexts(100), nullptr);
 }
 
 // ============================================================================

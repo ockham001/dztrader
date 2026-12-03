@@ -1110,6 +1110,15 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     }
     EXPECT_EQ(order_frames, 1)
         << "both legs of one parent changing within a single processing round must push one frame";
+
+    // ④ 全部 leg 的柜台身份落 `orders.ext.legs`（#583 / ADR 0067 决策 4）：
+    // 重启后登录日装载靠它逐 leg 重建撤单定位与重放识别，缺一条就撤不到、还会被当外部单。
+    EXPECT_EQ(scalar_int("SELECT json_array_length(json_extract(ext, '$.legs')) FROM orders"), 2)
+        << "a two-leg parent must persist both leg identities";
+    EXPECT_EQ(scalar_int("SELECT COUNT(DISTINCT json_extract(value, '$.order_ref'))"
+                         " FROM orders, json_each(orders.ext, '$.legs')"),
+              2)
+        << "each leg needs its own OrderRef in the array";
 }
 
 TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrderTime) {
@@ -1151,6 +1160,9 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
               std::string(sent_orders_.front().field.OrderRef));
     // ② OrderSysID 同（撤单方式 A 与会话无关，是重启后仍可撤的依据）。
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_sys_id') FROM orders"), "    900714");
+    // ②-b 单 leg 父单不写 `legs` 数组（#583）：单值键已完整表达该 leg，数组是纯冗余；
+    // 读端（登录日装载）对无数组的行有单值键回落路径。
+    EXPECT_EQ(scalar_text("SELECT COALESCE(json_type(ext, '$.legs'), 'null') FROM orders"), "null");
     // ③ 报单时间来自柜台回报的 InsertTime（09:30:45 = 34245 秒），不是 0。
     EXPECT_EQ(scalar_int("SELECT time FROM orders"), 34245);
     // ④ 行上的 seq 与帧的 seq 相同（契约 td-data-sync §2：同一事件帧与 DB 行同 seq）。
@@ -1755,7 +1767,7 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
     // 品种层 `IF` 覆盖成 5（合约 `IF2506` 没有自己的层）→ 5 是这次替换后该合约的有效值。
     EXPECT_EQ(brief->resolved_rules->max_order_volume, 5);
 
-    EXPECT_TRUE(session_->cancel_order(301))
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
         << "replacing the rules snapshot must not drop in-flight order locators";
     EXPECT_EQ(cancel_sent, 1);
 }

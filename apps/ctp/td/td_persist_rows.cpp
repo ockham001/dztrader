@@ -51,6 +51,39 @@ std::string build_order_ext(const OrderRecord& r) {
     if (r.leg_position_effect != DZ_POSITION_EFFECT_AUTO) {
         ext[kOrderExtLegPositionEffect] = static_cast<int>(r.leg_position_effect);
     }
+    // #583 / ADR 0067 决策 4: 多 leg 父单把**全部 leg** 写进数组（单值键只够主 leg）。
+    // 单 leg 父单不写：单值键已是该 leg 的完整身份，数组是纯冗余（老读端也少一份要忽略的键）。
+    if (r.legs.size() > 1) {
+        nlohmann::json legs = nlohmann::json::array();
+        for (const OrderLegRecord& leg : r.legs) {
+            nlohmann::json item = nlohmann::json::object();
+            if (leg.order_ref[0] != '\0') {
+                item[kOrderLegExtOrderRef] = std::string(leg.order_ref);
+            }
+            if (leg.external_order_id[0] != '\0') {
+                item[kOrderLegExtOrderSysId] = std::string(leg.external_order_id);
+            }
+            // effect / status 一律写：没写 = 未知，读端无法区分「默认值」与「真值」。
+            item[kOrderLegExtPositionEffect] = static_cast<int>(leg.position_effect);
+            item[kOrderLegExtStatus] = static_cast<int>(leg.status);
+            item[kOrderLegExtVolume] = leg.volume;
+            item[kOrderLegExtVolumeTraded] = leg.volume_traded;
+            if (leg.volume_canceled != 0) {
+                item[kOrderLegExtVolumeCanceled] = leg.volume_canceled;
+            }
+            if (leg.time != 0) {
+                item[kOrderLegExtTime] = leg.time;
+            }
+            if (leg.insert_time != 0) {
+                item[kOrderLegExtInsertTime] = leg.insert_time;
+            }
+            if (leg.update_time != 0) {
+                item[kOrderLegExtUpdateTime] = leg.update_time;
+            }
+            legs.push_back(std::move(item));
+        }
+        ext[kOrderExtLegs] = std::move(legs);
+    }
     return ext.dump();
 }
 

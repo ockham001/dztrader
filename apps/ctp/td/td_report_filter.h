@@ -2,6 +2,7 @@
 #define DZTRADER_CTP_TD_REPORT_FILTER_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -79,9 +80,10 @@ public:
     /// 从 DB 全量装载构造基准 (orders/trades 为该账户全部历史行).
     /// 装载即视为已 accept: 重放同一批行全 kSkip.
     ///
-    /// 装载行是**父单聚合行**（`orders` 表每父单一行），因此每条只重建出「主 leg」一个 leg 槽
-    /// （`order_ref` 列）。重启后其余 leg 的槽由随后到达的重放回报动态补上——完整 leg 恢复
-    /// （含撤单定位）是 #583 的范围，本票不扩大持久化契约。
+    /// 装载行是**父单聚合行**（`orders` 表每父单一行）。多 leg 父单的行带 `ext.legs` 数组，
+    /// 装载**逐 leg 重建槽**（#583 / ADR 0067 决策 4）：撤单要按 leg 定位、冻结要按 leg 种入，
+    /// 只重建主 leg 会让 N-1 个 leg 的重启后冻结与撤单坐标凭空消失。没有数组的老行
+    /// （单 leg 父单 / 老版本写端）回落到单值 `order_ref`，行为不变。
     static ReportFilter load(const std::vector<OrderRecord>& orders,
                              const std::vector<TradeRecord>& trades);
 
@@ -157,7 +159,21 @@ public:
     /// 父单聚合行的 `order_ref` 只是主 leg 的，拿它重建会丢掉 N-1 个 leg 的冻结与撤单坐标。
     /// 计划但**尚未回报**的 leg 也包含在内（状态 `SUBMITTING`）：一带一行, 它们同样占着柜台
     /// 报单流控与持仓冻结。已 `drop_planned_leg` 的不出现。
+    ///
+    /// 登录日装载后（`load`）同样返回该父单的**全部** leg：数组恢复的槽与实时回报建出的槽
+    /// 形状一致，消费方（`apply_position_query` 的冻结重建）不需要区分来源。
     [[nodiscard]] std::vector<OrderRecord> active_orders(int32_t trading_day) const;
+
+    /// 该父单当前**未终态 leg** 的归一化 `order_ref` 列表（登记顺序 = 发单顺序）。
+    ///
+    /// 撤单（#583 / ADR 0067 决策 5）的唯一候选来源：撤父单 = 对这里每个 leg 各发一次
+    /// `ReqOrderAction`。已终态 leg 不出现 —— 撤它是白占柜台流控并招来柜台拒绝，不是错误。
+    /// 计划但尚未回报的 leg 出现在列表里（状态 `SUBMITTING`，同样可撤：方式 B 定位）。
+    ///
+    /// @return `nullopt` = 基准里没有该父单（外部单 / 尚未登记 / 过滤器被重置）。调用方据此
+    ///   区分「无可撤」（父单存在且全部终态 → 空 vector）与「无状态信息」（回退到定位上下文
+    ///   全集，保守尝试而不是拒绝撤单）。
+    [[nodiscard]] std::optional<std::vector<std::string>> active_leg_refs(int64_t order_id) const;
 
     /// 基准中该 `order_id` 的**父单聚合行**；不存在 = nullptr.
     /// `volume` = 原始委托量、`volume_traded` = Σ leg 成交、`status` = 聚合状态（ADR 0067 决策
@@ -166,8 +182,9 @@ public:
 
     /// 该父单是否已在基准中（聚合行存在）。
     ///
-    /// 当前消费方是测试；#583 的 leg 粒度撤单需要它判「父单是否还有未结束 leg」。
-    /// 保留为公开面而非删掉：它是诊断「聚合行是否建立」的最小判据，测试依赖它。
+    /// 当前消费方是测试；`cancel_order` 判「父单是否还有未结束 leg」走更精确的
+    /// {@link active_leg_refs}（空列表与「父单不存在」必须可区分）。保留为公开面而非删掉：
+    /// 它是诊断「聚合行是否建立」的最小判据，测试依赖它。
     [[nodiscard]] bool has_parent(int64_t order_id) const noexcept;
 
     /// 对比命中 (kSkip) 时的钩子: 调用方在此按基准行补齐运行期映射.
@@ -234,6 +251,10 @@ private:
 
     /// 用计划/回报事实拼出一条 leg 行（未回报的计划 leg 用父单骨架 + `SUBMITTING`）。
     static OrderRecord synthesize_leg_row(const ParentEntry& parent, const LegSlot& slot);
+
+    /// 用登录日装载的 `orders.ext.legs` 元素拼出一条 leg 行（#583）：骨架取父单聚合行，
+    /// leg 级字段（柜台身份 / 状态 / 量 / 时间）取数组元素。
+    static OrderRecord leg_row_from_ext(const OrderRecord& parent, const OrderLegRecord& leg);
 
     std::string account_id_;
     /// 父单 `order_id` -> 聚合行 + 全部计划 leg。

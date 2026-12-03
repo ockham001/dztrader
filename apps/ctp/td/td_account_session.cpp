@@ -1585,14 +1585,13 @@ void AccountSession::place_order(const DzOrderReq& req) {
         }
         ++sent_legs;
 
-        // C4: 登记 DzOrderId -> CancelContext, 供 cancel_order 反向查找.
+        // C4/#583: 登记**这条 leg** 的撤单定位上下文, 供 cancel_order 逐 leg 反向查找.
         // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
         // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
         // （登录响应值 —— 刚提交、回报未到时只能靠它们定位）。回报到达后 on_rtn_order 按回报
         // 原样覆盖并补上 OrderSysID, 后续撤单改走与会话无关的方式 A。
-        // **多 leg 时这里仍是「最后一个 leg 覆盖前一个」**（`id_to_ctx_` 是父单单槽）：
-        // 撤单只能撤到 1 个 leg 是已知缺陷，改造属 #583（`CancelContext` 改 leg 粒度 +
-        // `orders.ext` leg 数组持久化）。本票只保证「父单语义 / 聚合状态 / 冻结」三件事正确。
+        // `OrderRefMap` 按 (父单 order_id, order_ref) 存储: N 个 leg 各占一条，互不覆盖
+        // （单槽旧实现下 AUTO 拆 3 leg 只留得下最后一笔，撤单只能撤 1 个 leg —— #583 修的它）。
         CancelContext cancel_ctx{.order_ref = std::format("{:012}", order_ref_),
                                  .order_sys_id = {},
                                  .exchange_id = it->second.exchange_id,
@@ -1607,68 +1606,122 @@ void AccountSession::place_order(const DzOrderReq& req) {
     }
 }
 
-bool AccountSession::cancel_order(DzOrderId order_id) {
+CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
     if (!is_ready()) {
         SPDLOG_WARN("td cancel_order rejected, not ready | account={} state={} order_id={}",
                     account_id_, magic_enum::enum_name(state_machine_.state()), order_id);
-        return false;
+        return CancelOutcome::NothingToCancel;
     }
-    // C4: 反向查找撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源登记)
-    const CancelContext* ctx = order_ref_map_.find_cancel_context(order_id);
-    if (ctx == nullptr) {
+    // C4: 反向查找该父单**全部 leg** 的撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源).
+    const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
+    if (contexts == nullptr) {
         SPDLOG_WARN("td cancel_order rejected: order_id not found | account={} order_id={}",
                     account_id_, order_id);
-        return false;
+        return CancelOutcome::NothingToCancel;
     }
     if (api_ == nullptr && !order_action_send_hook_) {
         SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={}", account_id_,
                      order_id);
-        return false;
+        return CancelOutcome::NothingToCancel;
     }
 
-    // 定位方式选择与请求构造在纯函数里 (td_ctp_mapping.h), 便于对字段完整性逐项断言。
-    // 先递增计数器再构造: 构造失败 (本地失败) 只留下计数器空档 —— CTP 只要求 OrderActionRef
-    // 递增, 不要求连续, 因此失败尝试不占用柜台语义。
-    CancelBuildContext build_ctx{.account_id = account_id_,
-                                 .broker_id = broker_id_,
-                                 .order_action_ref = ++order_action_ref_,
-                                 .request_id = ++request_id_};
-    std::optional<CThostFtdcInputOrderActionField> built =
-        to_input_order_action_field(*ctx, build_ctx);
-    if (!built.has_value()) {
-        // 本地失败 + 明确记录, **不发半填请求** —— 半填请求只会被柜台拒绝, 还白占流控配额;
-        // 且现场 (各定位字段与来源) 留在日志里, 否则用户只看到「点了没反应」.
-        // reason 区分两种不可构造: 公共必填字段缺失 (两条定位方式都救不了) /
-        // 两种定位方式的定位字段都不齐 (没东西可定位)。
-        const bool missing_common_field = ctx->exchange_id.empty() || ctx->instrument_id.empty();
-        SPDLOG_ERROR(
-            "td cancel_order rejected | account={} order_id={} reason={} locator={} "
-            "order_ref={} order_sys_id=\"{}\" exchange_id={} instrument_id={} "
-            "front_id={} session_id={}",
-            account_id_, order_id,
-            missing_common_field ? "missing_common_field" : "no_usable_locator",
-            magic_enum::enum_name(choose_cancel_locator(*ctx)), ctx->order_ref, ctx->order_sys_id,
-            ctx->exchange_id, ctx->instrument_id, ctx->front_id, ctx->session_id);
-        return false;
+    // 候选 leg = 该父单**未终态** leg（#583 / ADR 0067 决策 5）：撤单 = 逐 leg 各发一次请求。
+    // 已终态 leg 跳过是正常路径（用户点撤单时该 leg 已成交/已撤），不占柜台撤单流控。
+    //
+    // 终态事实在重放过滤器里（leg 槽的状态唯一真相源）；过滤器没有该父单时（外部单 / 基准
+    // 尚未建立）拿不到终态，退化为对已登记上下文全集保守尝试 —— 宁可让柜台回一次「已结束」
+    // 也不要因为缺状态信息直接拒绝撤单。
+    std::vector<std::string> leg_refs;
+    bool status_known = false;
+    if (report_filter_) {
+        if (std::optional<std::vector<std::string>> refs =
+                report_filter_->active_leg_refs(order_id);
+            refs.has_value()) {
+            status_known = true;
+            leg_refs = std::move(*refs);
+        }
     }
-    CThostFtdcInputOrderActionField& action = *built;
+    if (!status_known) {
+        leg_refs.reserve(contexts->size());
+        for (const CancelContext& ctx : *contexts) {
+            leg_refs.push_back(normalize_order_ref(ctx.order_ref));
+        }
+    }
+    if (leg_refs.empty()) {
+        // 全部 leg 已终态: 正常竞态（单已被成交/撤销吃掉）。不发送、不报错。
+        SPDLOG_INFO("td cancel_order has no active leg | account={} order_id={} legs={}",
+                    account_id_, order_id, contexts->size());
+        return CancelOutcome::NothingToCancel;
+    }
 
-    // 请求编号传参 = 结构体 RequestID (同一编号; CTP 用结构体字段, nRequestID 供 OnRspError 路由)
-    int ret = order_action_send_hook_ ? order_action_send_hook_(action, build_ctx.request_id)
-                                      : api_->ReqOrderAction(&action, build_ctx.request_id);
-    if (ret != 0) {
-        SPDLOG_ERROR("td req order action failed | account={} ret={} order_id={} order_ref={}",
-                     account_id_, ret, order_id, ctx->order_ref);
-        return false;
+    std::size_t sent = 0;
+    std::size_t failed = 0;
+    for (const std::string& leg_ref : leg_refs) {
+        const CancelContext* ctx = order_ref_map_.find_cancel_context(order_id, leg_ref);
+        if (ctx == nullptr) {
+            // 数据面不一致（过滤器列出的 leg 在定位表里缺失）：该 leg 撤不掉，记 ERROR 留证。
+            SPDLOG_ERROR(
+                "td cancel_order leg context missing | account={} order_id={} order_ref={}",
+                account_id_, order_id, leg_ref);
+            ++failed;
+            continue;
+        }
+        // 定位方式选择与请求构造在纯函数里 (td_ctp_mapping.h), 便于对字段完整性逐项断言。
+        // 先递增计数器再构造: 构造失败 (本地失败) 只留下计数器空档 —— CTP 只要求
+        // OrderActionRef 递增, 不要求连续, 因此失败尝试不占用柜台语义。
+        CancelBuildContext build_ctx{.account_id = account_id_,
+                                     .broker_id = broker_id_,
+                                     .order_action_ref = ++order_action_ref_,
+                                     .request_id = ++request_id_};
+        std::optional<CThostFtdcInputOrderActionField> built =
+            to_input_order_action_field(*ctx, build_ctx);
+        if (!built.has_value()) {
+            // 本地失败 + 明确记录, **不发半填请求** —— 半填请求只会被柜台拒绝, 还白占流控配额;
+            // 且现场 (各定位字段与来源) 留在日志里, 否则用户只看到「点了没反应」.
+            // 单条 leg 的本地失败不阻断其它 leg（父单部分可撤时仍要尽力撤掉可撤的）。
+            const bool missing_common_field =
+                ctx->exchange_id.empty() || ctx->instrument_id.empty();
+            SPDLOG_ERROR(
+                "td cancel_order leg rejected | account={} order_id={} order_ref={} reason={} "
+                "locator={} order_sys_id=\"{}\" exchange_id={} instrument_id={} "
+                "front_id={} session_id={}",
+                account_id_, order_id, leg_ref,
+                missing_common_field ? "missing_common_field" : "no_usable_locator",
+                magic_enum::enum_name(choose_cancel_locator(*ctx)), ctx->order_sys_id,
+                ctx->exchange_id, ctx->instrument_id, ctx->front_id, ctx->session_id);
+            ++failed;
+            continue;
+        }
+        CThostFtdcInputOrderActionField& action = *built;
+
+        // 请求编号传参 = 结构体 RequestID (同一编号; CTP 用结构体字段, nRequestID 供 OnRspError
+        // 路由)
+        int ret = order_action_send_hook_ ? order_action_send_hook_(action, build_ctx.request_id)
+                                          : api_->ReqOrderAction(&action, build_ctx.request_id);
+        if (ret != 0) {
+            SPDLOG_ERROR("td req order action failed | account={} ret={} order_id={} order_ref={}",
+                         account_id_, ret, order_id, ctx->order_ref);
+            ++failed;
+            continue;
+        }
+        ++sent;
+        // 落日志时把「用了哪种定位」写清楚: 重连后撤单是否走了方式 A 是排查本缺陷的唯一证据.
+        SPDLOG_INFO(
+            "td cancel submitted | account={} order_id={} locator={} order_sys_id=\"{}\" "
+            "order_ref={} front={} session={} order_action_ref={}",
+            account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
+            ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
+            build_ctx.order_action_ref);
     }
-    // 落日志时把「用了哪种定位」写清楚: 重连后撤单是否走了方式 A 是排查本缺陷的唯一证据.
-    SPDLOG_INFO(
-        "td cancel submitted | account={} order_id={} locator={} order_sys_id=\"{}\" "
-        "order_ref={} front={} session={} order_action_ref={}",
-        account_id_, order_id, magic_enum::enum_name(choose_cancel_locator(*ctx)),
-        ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
-        build_ctx.order_action_ref);
-    return true;
+    if (failed == 0) {
+        return CancelOutcome::AllSent;
+    }
+    // 部分发出（含一条都没发出）：有可撤 leg 但没全发出去，需要人看日志。级别 WARN 而非
+    // ERROR —— 单条 leg 的失败原因已经在该 leg 的 ERROR 日志里，这里只给汇总。
+    SPDLOG_WARN(
+        "td cancel partially submitted | account={} order_id={} sent={} failed={} candidates={}",
+        account_id_, order_id, sent, failed, leg_refs.size());
+    return CancelOutcome::PartiallySent;
 }
 
 void AccountSession::set_trading_day(int32_t trading_day) {

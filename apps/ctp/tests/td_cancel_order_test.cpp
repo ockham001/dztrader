@@ -1,32 +1,32 @@
 /**
  * @file td_cancel_order_test.cpp
- * @brief td 撤单请求构造与会话定位的**会话级**行为（#553 / 契约 td-order「撤单定位语义」）。
+ * @brief td 撤单请求构造与会话定位的**会话级**行为（#553 / #583 / 契约 td-order「撤单定位语义」）。
  *
  * 为什么另起目标（与 `td_place_order_validation_test` / `td_position_lifecycle_test` 的分工）：
  * 那两个目标各钉自己的轴（委托准入枚举校验 / 持仓快照生命周期）。撤单链路的判据全在
  * `AccountSession::cancel_order()` 里 —— 两条定位方式各自的必填字段、方式 A 优先且不带
- * 会话级旧值、无可用定位字段时本地失败、登录日装载重建定位信息后重启前的挂单仍可撤。
+ * 会话级旧值、无可用定位字段时本地失败、登录日装载重建定位信息后重启前的挂单仍可撤，
+ * 以及 #583 的核心：**一次撤单要对该父单的全部未终态 leg 各发一次请求**（已终态 leg 跳过），
+ * 重启后从 `orders.ext.legs` 数组恢复全部 leg 的坐标。
  * 把第三个轴塞进已有文件会让「哪个用例钉哪条行为」更难读。
  *
  * 本目标只需要两个观察面：撤单发送钩子捕获到的**真正构造出的请求**、登录日装载重建后的
  * 撤单定位上下文。因此夹具是那两处的子集（真 SQLite + 真 `PersistWriter` + 真
- * `AccountSession`），不读 SHM 帧、不连柜台。
+ * `AccountSession`），不读 SHM 帧、不连柜台（重放识别回归用例读帧，用同一通道的 Reader）。
  *
  * 为什么不把夹具抽成共享头（`docs/unit-test-standard.md` §5.2）：另外两处夹具还带 SHM 帧
  * 读取 / 查询钩子 / 通知记录等本目标不用的成员，抽公共基类要同时改两个 460 / 2525 行目标
  * 的夹具，风险高于收益。**收敛方向**（登记，留给下一次动这两个目标的票）：把公共部分
  * （临时库 + PersistWriter + 会话工厂 + 发送钩子捕获）抽成 `td_account_session_fixture.h`
- * 并登记到共享测试头索引，三处继承。本票只新增第三个目标，不改两处既有夹具。
+ * 并登记到共享测试头索引，三处继承。本目标不改两处既有夹具。
  *
  * 边界（诚实声明）：`open()` 才会创建真实 `CThostFtdcTraderApi`，本目标不调它。因此：
  * - 本目标不注入报单发送钩子（#576 新增的第 8 个钩子），订单不经 `place_order()` 建立；
- *   撤单上下文用 `seed_cancel_context_for_test` 注入 —— 与生产 `place_order()` 写入的是同一
- *   结构（该注入口存在的理由见 td_account_session.h）。**代价**：`place_order()` 那段撤单定位
- *   登记（order_ref 补零 + 登录响应的 FrontID/SessionID）在本目标没有会话级用例；纯函数层由
- *   `td_ctp_mapping_test` 断言请求字段，`order_ref -> order_id/strategy` 映射链由
- *   `td_place_order_validation_test` 的 #576 钩子用例覆盖；`CancelContext` 的**回报回填**由本
- *   目标的 `ReportFillsOrderSysIdThenCancelUsesMethodA` 覆盖，`place_order()` 的**登记取值**仍
- *   只由生产代码保证。
+ *   撤单上下文用 `seed_cancel_context_for_test` 注入，或经登录日装载从委托行重建 ——
+ *   与生产 `place_order()` / `rebuild_order_mappings` 写入的是同一结构（该注入口存在的理由
+ *   见 td_account_session.h）。**代价**：`place_order()` 那段撤单定位登记在本目标没有会话级
+ *   用例；纯函数层由 `td_ctp_mapping_test` 断言请求字段，`order_ref -> order_id/strategy`
+ *   映射链与多 leg 登记形态由 `td_place_order_validation_test` / `td_day_load_test` 覆盖。
  * - `broker_id_` 只在 `open()` 里赋值，因此会话级请求的 `BrokerID` 在本夹具里为空；该字段
  *   的填充由纯函数测试
  * `ToInputOrderActionFieldTest.MethodAFillsAllRequiredFieldsAndOmitsSessionTriple`
@@ -42,6 +42,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -54,8 +55,10 @@
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/shm/channel_meta.h>
+#include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/order_id_meta.h>
+#include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -63,6 +66,7 @@
 #include "td/td_account_session.h"
 #include "td/td_events.h"
 #include "td/td_persist_writer.h"
+#include "shm_frame_reader.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
 
@@ -83,6 +87,10 @@ protected:
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
+    /// 重放识别回归用例用：从创建时刻起读帧（在喂重放回报之前创建）。
+    std::optional<shm::Reader> reader_;
+    /// 模拟「进程重启后的登录日装载」的只读库连接（生命周期要覆盖整个用例）。
+    std::unique_ptr<SQLite::Database> read_db_;
 
     /// 撤单发送钩子捕获到的请求（**真正构造出的字段**）。
     /// 断言只认这些字段：钩子被调用次数不能证明字段齐全（#553 缺陷正是没有字段断言）。
@@ -95,6 +103,9 @@ protected:
 
     static constexpr int32_t kDay = 20735;  ///< 20261009
     static constexpr const char* kTradingDayText = "20261009";
+    /// 回报 `InsertTime` / `UpdateTime` = 09:30:45 对应的「交易日 + 秒」时刻（与
+    /// `to_order_record` 落库口径一致，用于让重放基准精确命中）。
+    static constexpr int64_t kReportEpoch = static_cast<int64_t>(kDay) * 86400 + 34245;
 
     void SetUp() override {
         ASSERT_EQ(kDay, day(2026, 10, 9)) << "kDay constant drifted from 2026-10-09";
@@ -141,6 +152,7 @@ protected:
 
     void TearDown() override {
         session_.reset();
+        read_db_.reset();
         if (persist_) {
             persist_->stop();
         }
@@ -149,6 +161,7 @@ protected:
         sem_.reset();
         order_id_meta_.reset();
         writer_.reset();
+        reader_.reset();
         std::error_code ec;
         std::filesystem::remove_all(dir_, ec);
         dztrader::shm::test::cleanup_channel(channel_name_, shm_dir_);
@@ -162,10 +175,14 @@ protected:
     /// 等价于「td 进程重启前这笔委托已经落库」，ext 里带 CTP 回报的 order_ref / OrderSysID。
     void insert_day_order(int64_t order_id,
                           const std::string& order_ref,
-                          const std::string& order_sys_id) {
+                          const std::string& order_sys_id,
+                          const nlohmann::json& extra_ext = nlohmann::json::object(),
+                          int8_t status = DZ_ORDER_NOT_TRADED,
+                          int32_t volume = 1) {
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
         db.exec("PRAGMA busy_timeout=5000");
-        nlohmann::json ext = {{"order_ref", order_ref}};
+        nlohmann::json ext = extra_ext;
+        ext["order_ref"] = order_ref;
         if (!order_sys_id.empty()) {
             ext["order_sys_id"] = order_sys_id;
         }
@@ -181,13 +198,98 @@ protected:
         s.bind(5, "IF2506");
         s.bind(6, "CFFEX");
         s.bind(7, static_cast<int>(DZ_DIRECTION_LONG));
-        s.bind(8, static_cast<int>(DZ_ORDER_NOT_TRADED));
-        s.bind(9, 1);          // volume
+        s.bind(8, static_cast<int>(status));
+        s.bind(9, volume);
         s.bind(10, 0);         // volume_traded
         s.bind(11, order_id);  // seq
         s.bind(12, "dztd_test");
         s.bind(13, ext.dump());
         s.exec();
+    }
+
+    /// 一条 leg 的落库事实（`orders.ext.legs` 数组元素）。
+    struct TestLeg {
+        std::string order_ref;
+        std::string order_sys_id;                 ///< 空 = 回报未到（方式 A 不可用）
+        int8_t status = DZ_ORDER_NOT_TRADED;      ///< 柜台状态
+        int8_t effect = DZ_POSITION_EFFECT_OPEN;  ///< 该 leg 的真实开平
+        int32_t volume = 1;
+        int32_t volume_traded = 0;
+        int32_t volume_canceled = 0;
+    };
+
+    /// 写入一条**多 leg 父单**委托行（#583）：单值键表示主 leg，`ext.legs` 数组存全部 leg。
+    /// 等价于「AUTO 拆 N leg 的父单在 td 进程重启前已落库」。
+    void insert_multi_leg_day_order(int64_t order_id, const std::vector<TestLeg>& legs) {
+        nlohmann::json ext = nlohmann::json::object();
+        nlohmann::json arr = nlohmann::json::array();
+        int32_t parent_volume = 0;
+        for (const TestLeg& leg : legs) {
+            nlohmann::json item = nlohmann::json::object();
+            item["order_ref"] = leg.order_ref;
+            if (!leg.order_sys_id.empty()) {
+                item["order_sys_id"] = leg.order_sys_id;
+            }
+            item["effect"] = static_cast<int>(leg.effect);
+            item["status"] = static_cast<int>(leg.status);
+            item["volume"] = leg.volume;
+            item["volume_traded"] = leg.volume_traded;
+            if (leg.volume_canceled != 0) {
+                item["volume_canceled"] = leg.volume_canceled;
+            }
+            if (leg.status != DZ_ORDER_SUBMITTING) {
+                // 已回报 leg 的柜台时间（重启后重放去重按 leg 比这几个字段）
+                item["time"] = 34245;
+                item["insert_time"] = kReportEpoch;
+                item["update_time"] = kReportEpoch;
+            }
+            arr.push_back(std::move(item));
+            parent_volume += leg.volume;
+        }
+        ext["legs"] = std::move(arr);
+        insert_day_order(order_id, legs.front().order_ref, legs.front().order_sys_id, ext,
+                         DZ_ORDER_NOT_TRADED, parent_volume);
+    }
+
+    /// 模拟进程重启后的登录日装载：新建只读连接 → 生产 `load_trading_day_baseline` → Ready。
+    void load_day_for_restart() {
+        read_db_ = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READONLY);
+        read_db_->exec("PRAGMA busy_timeout=5000");
+        session_->set_read_db_provider([this]() -> SQLite::Database* { return read_db_.get(); });
+        ASSERT_TRUE(session_->load_trading_day_baseline_for_test());
+        session_->enter_ready_for_test();
+    }
+
+    /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
+    void flush_persist() {
+        const uint64_t token = persist_->enqueue_flush_signal();
+        ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)));
+    }
+
+    int64_t scalar_int(const std::string& sql) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        return q.executeStep() ? q.getColumn(0).getInt64() : 0;
+    }
+
+    /// 一条 3-leg AUTO 父单的落库事实（全部已回报、未终态）。
+    static std::vector<TestLeg> three_active_legs() {
+        return {TestLeg{.order_ref = "000000000201",
+                        .order_sys_id = "    900201",
+                        .status = DZ_ORDER_NOT_TRADED,
+                        .effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                        .volume = 2},
+                TestLeg{.order_ref = "000000000202",
+                        .order_sys_id = "    900202",
+                        .status = DZ_ORDER_NOT_TRADED,
+                        .effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                        .volume = 1},
+                TestLeg{.order_ref = "000000000203",
+                        .order_sys_id = "    900203",
+                        .status = DZ_ORDER_NOT_TRADED,
+                        .effect = DZ_POSITION_EFFECT_OPEN,
+                        .volume = 2}};
     }
 
     /// 一条 CTP 委托回报（正常字段齐全；order_sys_id 可空 = 尚未被交易所接受）。
@@ -234,7 +336,7 @@ TEST_F(TdCancelOrderTest, CancelUsesOrderSysIdLocatorAndFillsRequiredFields) {
                                       .session_id = 222});
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(7));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(7));
     ASSERT_EQ(sent_.size(), 1u) << "a ready cancel with a usable locator must reach ReqOrderAction";
     const auto& f = sent_.front().field;
 
@@ -270,7 +372,7 @@ TEST_F(TdCancelOrderTest, CancelFallsBackToOrderRefBeforeReportArrives) {
                                       .session_id = 1234});
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(8));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(8));
     ASSERT_EQ(sent_.size(), 1u);
     const auto& f = sent_.front().field;
 
@@ -302,7 +404,7 @@ TEST_F(TdCancelOrderTest, ReportFillsOrderSysIdThenCancelUsesMethodA) {
     session_->on_rtn_order(make_rtn_order("000000000001", "    900009", 5, 1234));
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(9));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(9));
     ASSERT_EQ(sent_.size(), 1u);
     const auto& f = sent_.front().field;
     EXPECT_STREQ(f.OrderSysID, "    900009") << "the report's OrderSysID must be adopted verbatim";
@@ -324,7 +426,7 @@ TEST_F(TdCancelOrderTest, EarlyReportFillsSessionTripleThenCancelUsesMethodB) {
     session_->on_rtn_order(make_rtn_order("000000000001", /*order_sys_id=*/"", 5, 1234));
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(12));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(12));
     ASSERT_EQ(sent_.size(), 1u);
     const auto& f = sent_.front().field;
     EXPECT_STREQ(f.OrderSysID, "");
@@ -354,7 +456,7 @@ TEST_F(TdCancelOrderTest, CancelAfterReconnectStillUsesSessionIndependentLocator
     // 这里直接重放登录链到 Ready，被验证的是「映射保留 + 定位与会话无关」。
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(51))
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(51))
         << "an order created before the reconnect must stay cancellable";
     ASSERT_EQ(sent_.size(), 1u);
     const auto& f = sent_.front().field;
@@ -367,7 +469,8 @@ TEST_F(TdCancelOrderTest, CancelAfterReconnectStillUsesSessionIndependentLocator
 TEST_F(TdCancelOrderTest, CancelFailsLocallyWhenNoLocatorUsable) {
     // 回报未到（无 OrderSysID）且会话三元组不齐：本地失败，**不发半填请求**。
     // 「不静默」的落点是 cancel_order 的 ERROR 日志（含各定位字段现场）；可观察的失败面 =
-    // 返回 false + 钩子未被调用（半填请求只会被柜台拒绝，还白占流控配额）。
+    // 钩子未被调用（半填请求只会被柜台拒绝，还白占流控配额）+ 返回值不是 AllSent。
+    // 语义：这条 leg 是**未终态、本应可撤**，只是定位字段不可用 → PartiallySent（一条都没发出）。
     session_->seed_cancel_context_for_test(
         /*order_id=*/10, CancelContext{.order_ref = "000000000003",
                                        .order_sys_id = {},
@@ -377,13 +480,13 @@ TEST_F(TdCancelOrderTest, CancelFailsLocallyWhenNoLocatorUsable) {
                                        .session_id = 0});
     session_->enter_ready_for_test();
 
-    EXPECT_FALSE(session_->cancel_order(10));
+    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(10));
     EXPECT_TRUE(sent_.empty()) << "an incomplete cancel request must never reach the counter";
 }
 
 TEST_F(TdCancelOrderTest, CancelFailsLocallyAndDoesNotSendWhenOrderUnknown) {
     session_->enter_ready_for_test();
-    EXPECT_FALSE(session_->cancel_order(404));
+    EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(404));
     EXPECT_TRUE(sent_.empty());
 }
 
@@ -394,7 +497,7 @@ TEST_F(TdCancelOrderTest, CancelRejectedWhenNotReadyDoesNotSend) {
                                        .order_sys_id = "    900011",
                                        .exchange_id = "CFFEX",
                                        .instrument_id = "IF2506"});
-    EXPECT_FALSE(session_->cancel_order(11));
+    EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(11));
     EXPECT_TRUE(sent_.empty());
 }
 
@@ -412,8 +515,8 @@ TEST_F(TdCancelOrderTest, OrderActionRefIncrementsPerSentRequest) {
                                        .instrument_id = "IF2506"});
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(21));
-    ASSERT_TRUE(session_->cancel_order(22));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(21));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(22));
     ASSERT_EQ(sent_.size(), 2u);
     EXPECT_EQ(sent_[0].field.OrderActionRef, 1);
     EXPECT_EQ(sent_[1].field.OrderActionRef, 2);
@@ -422,7 +525,8 @@ TEST_F(TdCancelOrderTest, OrderActionRefIncrementsPerSentRequest) {
 }
 
 TEST_F(TdCancelOrderTest, SendFailureIsReportedToCaller) {
-    // 发送返回非 0（-1 网络 / -2 未登录 / -3 流控）：cancel_order 返回 false，让调用方感知。
+    // 发送返回非 0（-1 网络 / -2 未登录 / -3 流控）：请求已尝试但没发出去。
+    // 语义：有可撤 leg 但不是全部发出（这里是零笔发出）→ PartiallySent，调用方可据此告警。
     send_ret_ = -3;
     session_->seed_cancel_context_for_test(
         /*order_id=*/31, CancelContext{.order_ref = "000000000031",
@@ -431,7 +535,7 @@ TEST_F(TdCancelOrderTest, SendFailureIsReportedToCaller) {
                                        .instrument_id = "IF2506"});
     session_->enter_ready_for_test();
 
-    EXPECT_FALSE(session_->cancel_order(31));
+    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(31));
     EXPECT_EQ(sent_.size(), 1u) << "the request was attempted; only the send result failed";
 }
 
@@ -449,7 +553,7 @@ TEST_F(TdCancelOrderTest, RestartDayLoadRebuildsLocatorAndCancelStillWorks) {
     ASSERT_TRUE(session_->load_trading_day_baseline_for_test()) << "day load must succeed";
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(101))
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(101))
         << "an order created before td restart must be cancellable";
     ASSERT_EQ(sent_.size(), 1u);
     const auto& f = sent_.front().field;
@@ -466,6 +570,7 @@ TEST_F(TdCancelOrderTest, RestartDayLoadRebuildsLocatorAndCancelStillWorks) {
 TEST_F(TdCancelOrderTest, RestartDayLoadKeepsReportOnlyOrdersUncancellableLocally) {
     // 重启前刚提交、回报未到就重启：委托行里只有 order_ref（没有 OrderSysID），
     // 重建后的上下文没有可用定位字段 → 本地失败并记录（不静默、不发半填请求）。
+    // 该 leg 仍是未终态（可撤而没撤成）→ PartiallySent，而非「无可撤」。
     insert_day_order(/*order_id=*/102, "000000000102", /*order_sys_id=*/"");
     SQLite::Database ro(db_path_, SQLite::OPEN_READONLY);
     ro.exec("PRAGMA busy_timeout=5000");
@@ -473,7 +578,7 @@ TEST_F(TdCancelOrderTest, RestartDayLoadKeepsReportOnlyOrdersUncancellableLocall
     ASSERT_TRUE(session_->load_trading_day_baseline_for_test());
     session_->enter_ready_for_test();
 
-    EXPECT_FALSE(session_->cancel_order(102))
+    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(102))
         << "no OrderSysID and no session triple means the counter cannot locate the order";
     EXPECT_TRUE(sent_.empty());
 }
@@ -498,10 +603,153 @@ TEST_F(TdCancelOrderTest, ReconnectDayLoadDoesNotOverwriteRuntimeLocator) {
     ASSERT_TRUE(session_->load_trading_day_baseline_for_test());
     session_->enter_ready_for_test();
 
-    ASSERT_TRUE(session_->cancel_order(41));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(41));
     ASSERT_EQ(sent_.size(), 1u);
     EXPECT_STREQ(sent_.front().field.OrderSysID, "    900041")
         << "a stale DB row must not overwrite the locator learned from the live report";
+}
+
+// ============================================================================
+// #583: 多 leg 撤单 —— 一次撤单 = 对该父单全部未终态 leg 各发一次请求
+// ============================================================================
+
+TEST_F(TdCancelOrderTest, CancelSendsOneRequestPerLegInMethodB) {
+    // 未重启、回报未到：3 条 leg 都只有方式 B 的定位字段（order_ref + 本会话三元组）。
+    // 撤父单必须对 3 条 leg 各构造一次请求，且每条的 OrderRef 各不相同（AC 字面口径）。
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/60, CancelContext{.order_ref = "000000000060",
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506",
+                                       .front_id = 5,
+                                       .session_id = 1234});
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/60, CancelContext{.order_ref = "000000000061",
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506",
+                                       .front_id = 5,
+                                       .session_id = 1234});
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/60, CancelContext{.order_ref = "000000000062",
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506",
+                                       .front_id = 5,
+                                       .session_id = 1234});
+    session_->enter_ready_for_test();
+
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(60));
+    ASSERT_EQ(sent_.size(), 3u) << "one ReqOrderAction per leg, not only the last registered one";
+    std::set<std::string> refs;
+    for (const SentCancel& sent : sent_) {
+        EXPECT_STRNE(sent.field.OrderRef, "") << "method B must carry the leg's OrderRef";
+        EXPECT_EQ(sent.field.FrontID, 5);
+        EXPECT_EQ(sent.field.SessionID, 1234);
+        refs.emplace(sent.field.OrderRef);
+    }
+    EXPECT_EQ(refs.size(), 3u) << "every leg has its own OrderRef";
+    EXPECT_EQ(sent_[0].field.OrderActionRef, 1);
+    EXPECT_EQ(sent_[1].field.OrderActionRef, 2);
+    EXPECT_EQ(sent_[2].field.OrderActionRef, 3);
+    EXPECT_NE(sent_[0].request_id, sent_[1].request_id);
+    EXPECT_NE(sent_[1].request_id, sent_[2].request_id);
+}
+
+TEST_F(TdCancelOrderTest, RestartCancelSendsOneRequestPerLeg) {
+    // **核心 AC**：3 leg 的父单 → 进程重启（登录日装载按 ext.legs 数组重建）→ 撤单 →
+    // 三条 ReqOrderAction 各定位一条 leg（方式 A，OrderSysID 各不相同）。
+    // 这条用例在旧数据模型（ext 只有单值 order_ref）下不可能通过：重建只建 1 条上下文。
+    insert_multi_leg_day_order(/*order_id=*/201, three_active_legs());
+    load_day_for_restart();
+
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(201));
+    ASSERT_EQ(sent_.size(), 3u) << "a parent with 3 live legs must produce 3 cancel requests";
+    std::set<std::string> sys_ids;
+    for (const SentCancel& sent : sent_) {
+        EXPECT_STREQ(sent.field.OrderRef, "") << "method A must win (no stale session triple)";
+        EXPECT_EQ(sent.field.FrontID, 0);
+        EXPECT_EQ(sent.field.SessionID, 0);
+        sys_ids.emplace(sent.field.OrderSysID);
+    }
+    EXPECT_EQ(sys_ids.size(), 3u) << "each request targets a different leg";
+    EXPECT_EQ(sys_ids, (std::set<std::string>{"    900201", "    900202", "    900203"}));
+}
+
+TEST_F(TdCancelOrderTest, RestartCancelSkipsTerminalLegs) {
+    // 已终态 leg 跳过（正常路径，不是错误），也不占柜台撤单流控：
+    // leg1 全成、leg2 已撤、leg3 仍在飞 → 只对 leg3 发一次。
+    auto legs = three_active_legs();
+    legs[0].status = DZ_ORDER_ALL_TRADED;
+    legs[0].volume_traded = 2;
+    legs[1].status = DZ_ORDER_CANCELLED;
+    legs[1].volume_canceled = 1;
+    insert_multi_leg_day_order(/*order_id=*/202, legs);
+    load_day_for_restart();
+
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(202));
+    ASSERT_EQ(sent_.size(), 1u) << "terminal legs must be skipped before sending";
+    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900203");
+}
+
+TEST_F(TdCancelOrderTest, RestartCancelReturnsNothingToCancelWhenAllLegsTerminal) {
+    auto legs = three_active_legs();
+    for (TestLeg& leg : legs) {
+        leg.status = DZ_ORDER_ALL_TRADED;
+        leg.volume_traded = leg.volume;
+    }
+    insert_multi_leg_day_order(/*order_id=*/203, legs);
+    load_day_for_restart();
+
+    EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(203));
+    EXPECT_TRUE(sent_.empty()) << "a fully filled parent has nothing to cancel";
+}
+
+TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
+    // 第 3 条 leg 回报未到就重启：没有 OrderSysID，front/session 又没持久化 →
+    // 该 leg 本地构造失败。其余两条照常撤，返回值必须区分「部分发出」而非 bool false。
+    auto legs = three_active_legs();
+    legs[2].order_sys_id.clear();
+    legs[2].status = DZ_ORDER_SUBMITTING;
+    insert_multi_leg_day_order(/*order_id=*/204, legs);
+    load_day_for_restart();
+
+    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(204));
+    ASSERT_EQ(sent_.size(), 2u) << "the two locatable legs are still cancelled";
+    EXPECT_STREQ(sent_[0].field.OrderSysID, "    900201");
+    EXPECT_STREQ(sent_[1].field.OrderSysID, "    900202");
+}
+
+TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
+    // **回归用例**：重启后 CTP 重放这 3 条 leg 的回报。旧数据模型下只有主 leg 进了映射，
+    // 另外 2 条被当外部单 —— 生成新 order_id（orders 行数虚增）、成交挂错 id、均价永久错。
+    // 观察面：重放回报必须按 leg 去重（kSkip，不推帧、不落库、不分配 seq）。
+    const auto legs = three_active_legs();
+    insert_multi_leg_day_order(/*order_id=*/205, legs);
+    load_day_for_restart();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+
+    // Reader 从创建时刻起读：必须建在喂重放回报之前。
+    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "cancel_reader"));
+    for (const TestLeg& leg : legs) {
+        session_->on_rtn_order(
+            make_rtn_order(leg.order_ref.c_str(), leg.order_sys_id.c_str(), 1, 1234));
+    }
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // 全 kSkip = 没有任何 ORDER_REPORT 帧；若被当外部单，这里会有 3 条假 order_id 的帧。
+    const auto frames = dztrader::test::read_frames(*reader_);
+    int order_frames = 0;
+    for (const auto& frame : frames) {
+        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+            ++order_frames;
+        }
+    }
+    EXPECT_EQ(order_frames, 0) << "replayed legs must be swallowed, never re-forwarded";
+    // 无新行、无 is_external 假行（orders 表唯一键是 order_id；外部单会生成新 id）。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '/external'"), 0);
+    // 映射仍完好：撤单照常对 3 条 leg 各发一次。
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(205));
+    EXPECT_EQ(sent_.size(), 3u);
 }
 
 }  // namespace
