@@ -84,6 +84,8 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
 
+ "--result", "windows-smoke=success",
+
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
@@ -92,6 +94,8 @@ class GreenCasesTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "fast",
             "--result", "scope=success", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
 
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
@@ -103,6 +107,8 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
 
+ "--result", "windows-smoke=success",
+
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
@@ -112,6 +118,8 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
 
+ "--result", "windows-smoke=success",
+
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
@@ -120,6 +128,8 @@ class GreenCasesTest(unittest.TestCase):
             "--event", "push",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
 
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
@@ -131,6 +141,8 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
 
+ "--result", "windows-smoke=skipped",
+
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
 
@@ -139,6 +151,8 @@ class GreenCasesTest(unittest.TestCase):
             "--event", "workflow_dispatch", "--run-perf", "false",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
 
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
@@ -149,6 +163,8 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
 
+ "--result", "windows-smoke=skipped",
+
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
@@ -158,7 +174,7 @@ class GreenCasesTest(unittest.TestCase):
             "--needs-json",
             '{"scope":{"result":"success","outputs":{"mode":"full"}},'
             '"windows-plan":{"result":"success","outputs":{}},'
-            '"windows":{"result":"success","outputs":{}},"windows-shard-reconcile":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
+            '"windows":{"result":"success","outputs":{}},"windows-smoke":{"result":"success","outputs":{}},"windows-shard-reconcile":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
         ])
 
 
@@ -178,6 +194,8 @@ class RedCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
 
+ "--result", "windows-smoke=skipped",
+
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ], "windows")
 
@@ -186,6 +204,8 @@ class RedCasesTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "fast",
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
 
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "windows")
@@ -197,6 +217,8 @@ class RedCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
 
+ "--result", "windows-smoke=skipped",
+
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=failure",
         ], "linux")
 
@@ -206,6 +228,8 @@ class RedCasesTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
 
+ "--result", "windows-smoke=success",
+
  "--result", "windows-shard-reconcile=success", "--result", "linux=failure",
         ], "linux")
 
@@ -214,6 +238,8 @@ class RedCasesTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=failure", "--result", "windows-plan=success",
  "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
 
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "scope")
@@ -230,6 +256,8 @@ class RedCasesTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=cancelled",
  "--result", "windows=cancelled",
+
+ "--result", "windows-smoke=cancelled",
 
  "--result", "windows-shard-reconcile=cancelled", "--result", "linux=cancelled",
         ], "windows")
@@ -252,6 +280,8 @@ class UsageErrorTest(unittest.TestCase):
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
 
+ "--result", "windows-smoke=success",
+
  "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
@@ -264,6 +294,8 @@ class UsageErrorTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
+
+ "--result", "windows-smoke=success",
 
  "--result", "windows-shard-reconcile=success",
             "--result", "linux=success", "--result", "newjob=success",
@@ -297,6 +329,8 @@ class UsageErrorTest(unittest.TestCase):
             "--event", "push",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
  "--result", "windows=skipped",
+
+ "--result", "windows-smoke=skipped",
 
  "--result", "windows-shard-reconcile=skipped", "--result", "linux=succes",
         ])

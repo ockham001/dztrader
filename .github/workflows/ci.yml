@@ -369,12 +369,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+      # 失败时上传**完整**诊断（#597）：只传 LastTest.log 不够 —— 实测某片失败时该
+      # 文件只有 170 字节的空壳（ctest 在跑测试前就退出，没写用例结果），完全无法定位。
+      # 因此额外把 ctest 的完整输出与 Testing/Temporary 整个目录都收上来。
       - name: Upload test log on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: last-test-log-${{ matrix.name }}
-          path: build/windows/x86_64/Release/Testing/Temporary/LastTest.log
+          path: |
+            build/windows/x86_64/Release/Testing/Temporary/
+            .cache/ci-stats/*.txt
           if-no-files-found: ignore
 
   linux:
@@ -709,6 +714,98 @@ jobs:
         run: .\scripts\build.ps1
 
   # ============================================================
+  # 集成冒烟（#597：从分片里拆出来独占一台 runner）
+  # ============================================================
+  # `dz_smoke_test` spawn 真实的 dztraderd + dzmd_ctp + dztd_ctp + dzweb + stg_demo
+  # 五个进程。分片后各片只构建自己目录的目标，跨片的 exe 不在场 → smoke 必然红
+  # （PR #602 实测 ctp-master 片失败）。
+  #
+  # 因此它单独一台 runner：构建**全部生产 exe** + dz_smoke_test，只跑 smoke。
+  # 这同时补上了「分片后生产 exe 不被编译」的缺口（审查 B3）——虽然分片也会按目录
+  # 带上生产目标，但 smoke 这里是一份独立的全量产编译证明。
+  #
+  # 代价：多一台 runner 付一次全量生产编译（并行，不占分片的关键路径）。
+  windows-smoke:
+    name: Windows smoke (integration)
+    needs: [scope, windows-plan]
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      DZ_SMOKE_STRICT: "1"
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+      SCCACHE_GHA_RW_MODE: "READ_ONLY"
+      DZ_SCCACHE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup sccache (MSVC compiler cache)
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.19.0"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Conan
+        run: pip install "conan==2.32.0"
+
+      - name: Cache Conan packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/win-msvc-static') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Setup (conan install + cmake configure)
+        shell: pwsh
+        run: .\scripts\setup.ps1
+
+      # 构建 smoke 需要的全部：5 个真实 exe + smoke 自身。
+      # 显式列出而不是"全量 ALL"：ALL 会连带编译 200+ 测试目标，白花时间。
+      - name: Build production exes + smoke
+        shell: pwsh
+        run: |
+          $targets = @(
+            "dztraderd", "dzmd_ctp", "dztd_ctp", "dzweb", "stg_demo",
+            "dz_smoke_test", "dzweb_frontend"
+          )
+          Write-Output "smoke targets: $($targets -join ' ')"
+          .\scripts\build.ps1 -Target $targets
+
+      # 只跑 smoke：它的 target 在 apps/master 目录，--test-dir 会带出该目录所有测试，
+      # 所以再用 -R 限定到 SmokeTest.*（smoke 的两个用例都在这个 fixture 下）。
+      - name: Integration smoke test
+        shell: pwsh
+        run: |
+          .\scripts\test.ps1 -TestDir "build/windows/x86_64/Release/apps/master" -TestName "SmokeTest\."
+
+      - name: Upload smoke log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: last-test-log-smoke
+          path: build/windows/x86_64/Release/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+
+  # ============================================================
   # 分片计数对账（#597 第三道守卫）
   # ============================================================
   # 各片把自己的 ctest 用例数上传成 artifact；本 job 求和后与**全量**比对。
@@ -818,7 +915,7 @@ jobs:
     # （全部分片成功才是 success，任一分片失败即 failure）—— 正是聚合想要的语义。
     # windows-plan 是同条件的 matrix 生产者，必须一起纳入，否则「plan 失败、
     # windows 因此 skipped」会被误判成通过。
-    needs: [scope, windows-plan, windows, windows-shard-reconcile, linux]
+    needs: [scope, windows-plan, windows, windows-smoke, windows-shard-reconcile, linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

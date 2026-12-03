@@ -56,6 +56,14 @@ unset(DZ_CI_SHARDS CACHE)
 set(DZ_CI_SHARDS
     "webui|apps/webui"
     "sysmon-api|apps/sysmon+libs/strategy_api"
+    # ⚠ apps/master 里的 `dz_smoke_test` 是**集成冒烟**：它 spawn 真实的
+    # dztraderd + dzmd_ctp + dztd_ctp + dzweb + stg_demo 五个进程。分片后该片只构建
+    # 本片目录的目标，另外几个 exe 不在本片（在自己的片里）→ smoke 必然找不到 exe 而红
+    # （实测 PR #602：ctp-master 片失败）。
+    # 因此 smoke **不在分片里跑**：由独立的 `windows-smoke` job 承担（它构建全部生产
+    # exe + dz_smoke_test），见 .github/workflows/ci.yml。
+    # 这里仍保留 apps/master 目录（其余 master 测试正常分片）；dz_smoke_test 通过
+    # DZ_SHARD_EXCLUDE_TEST_TARGETS 排除。
     "ctp-master|apps/ctp+apps/master"
     # 注意：**不要**把 `libs/trading` 列进来 —— 它没有任何测试目标。ctest 对
     # 「目录存在但没有测试」返回 exit 8（`No tests were found!!!`），而 test.ps1
@@ -74,6 +82,10 @@ function(dz_note_test_dir dir)
     set(DZ_TEST_SOURCE_DIRS "${_dirs}" CACHE INTERNAL
         "source dirs that registered a test target (filled by dz_add_test)" FORCE)
 endfunction()
+
+# 不参与分片的测试 target（由独立 job 承担，或需要特殊环境）。
+# `dz_smoke_test` 需要 5 个真实 exe 同时在场，跨片不可能满足 —— 见 DZ_CI_SHARDS 注释。
+set(DZ_SHARD_EXCLUDE_TEST_TARGETS "dz_smoke_test")
 
 # dz_note_test_target(<dir> <target>) — 由 dz_add_test() 调用，登记「目录 → 测试 target」。
 # CI 分片把这些 target 传给 build.ps1 -Target（#597）。让 CMake 导出这个映射，避免
@@ -333,6 +345,10 @@ function(dz_shards_write_json out_path)
                     list(APPEND _shard_targets ${_extra})
                 endif()
             endif()
+        endforeach()
+        # 剔除不参与分片的目标（见 DZ_SHARD_EXCLUDE_TEST_TARGETS）
+        foreach(_ex IN LISTS DZ_SHARD_EXCLUDE_TEST_TARGETS)
+            list(REMOVE_ITEM _shard_targets "${_ex}")
         endforeach()
         list(REMOVE_DUPLICATES _shard_targets)
         list(SORT _shard_targets)
