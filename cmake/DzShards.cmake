@@ -83,6 +83,18 @@ function(dz_note_test_dir dir)
         "source dirs that registered a test target (filled by dz_add_test)" FORCE)
 endfunction()
 
+# 每片的**额外构建 target**（跨片依赖，显式声明）。
+#
+# 为什么需要（#597 实测 PR #602）：有些测试**隐式依赖别的模块的 exe 在场**。
+# 例：`apps/webui/tests/market_source_controller_test.cpp` 的 list_available 用例
+# 扫描测试 exe 目录，断言 `dzmd_ctp_md_state_test.exe` 存在 —— 它属于 apps/ctp，
+# 分片后在 ctp-master 片，webui 片没有 → 两个用例失败。
+# 全量构建时这个问题不存在（所有 exe 都产出于同一目录），所以它只在分片后暴露。
+#
+# 这类依赖无法从 CMake 依赖图推导（是测试**运行时**扫目录，不是链接依赖），
+# 只能显式声明。语法：`set(DZ_SHARD_EXTRA_<shard名> "target1;target2")`。
+set(DZ_SHARD_EXTRA_webui "dzmd_ctp_md_state_test")
+
 # 不参与分片的测试 target（由独立 job 承担，或需要特殊环境）。
 # `dz_smoke_test` 需要 5 个真实 exe 同时在场，跨片不可能满足 —— 见 DZ_CI_SHARDS 注释。
 set(DZ_SHARD_EXCLUDE_TEST_TARGETS "dz_smoke_test")
@@ -346,6 +358,11 @@ function(dz_shards_write_json out_path)
                 endif()
             endif()
         endforeach()
+        # 追加本片显式声明的跨片依赖 target（见 DZ_SHARD_EXTRA_*）
+        set(_extra_for_shard "${DZ_SHARD_EXTRA_${_name}}")
+        if(_extra_for_shard)
+            list(APPEND _shard_targets ${_extra_for_shard})
+        endif()
         # 剔除不参与分片的目标（见 DZ_SHARD_EXCLUDE_TEST_TARGETS）
         foreach(_ex IN LISTS DZ_SHARD_EXCLUDE_TEST_TARGETS)
             list(REMOVE_ITEM _shard_targets "${_ex}")
