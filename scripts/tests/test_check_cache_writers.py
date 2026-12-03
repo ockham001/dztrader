@@ -54,7 +54,7 @@ class SelftestTest(unittest.TestCase):
         self.assertIsNotNone(m, msg=p.stdout + p.stderr)
         self.assertEqual(
             int(m.group(1)),
-            20,
+            22,
             "selftest assertion count changed — if you added/removed an expect(), "
             "update this pin deliberately (it exists to catch a half-run selftest)",
         )
@@ -207,6 +207,27 @@ class FindigsBehaviorTest(unittest.TestCase):
         )
         self.assertEqual(p.returncode, 1, msg=p.stdout + p.stderr)
         self.assertIn("does not match any cache-write key", p.stderr)
+
+    def test_push_gate_requires_branch_filter(self) -> None:
+        """`event_name == 'push'` 只有在 on.push 限定 main 时才安全。
+
+        没有 branches 过滤时，feature 分支 push 也会写缓存，而那份缓存 main/PR 都
+        restore 不到 —— 同样是配额浪费，只是不像 PR ref 那样立刻失效。
+        """
+        no_filter = (
+            "name: CI\non:\n  push:\n  pull_request:\njobs:\n  w:\n"
+            "    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - name: Cache\n        uses: actions/cache@v4\n"
+            "        if: github.event_name == 'push'\n"
+        )
+        with_filter = (
+            "name: CI\non:\n  push:\n    branches: [main]\n  pull_request:\njobs:\n  w:\n"
+            "    runs-on: ubuntu-24.04\n    steps:\n"
+            "      - name: Cache\n        uses: actions/cache@v4\n"
+            "        if: github.event_name == 'push'\n"
+        )
+        self.assertEqual(self._check({"ci.yml": no_filter}).returncode, 1)
+        self.assertEqual(self._check({"ci.yml": with_filter}).returncode, 0)
 
 
 if __name__ == "__main__":

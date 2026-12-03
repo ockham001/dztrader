@@ -66,20 +66,39 @@ SAVE_ACTION_RE = re.compile(r"^\s*uses:\s*actions/cache/save@", re.MULTILINE)
 #
 # 每个 predicate 接收小写化的 if 文本，返回 True = 可证明安全。刻意保守：
 #   - 认 `github.event_name != 'pull_request'`（linux 的写法）
-#   - 认 `github.event_name == 'push'`（push 触发已限定 branches: [main]）
-#   - 认 `github.event_name == 'schedule'` / `'workflow_dispatch'`（ref 是 main）
+#   - 认 `github.event_name == 'schedule'` / `'workflow_dispatch'`（ref 是默认分支）
+#   - **不**在这里认 `== 'push'`：它只在 `push: branches: [main]` 时才安全，
+#     而 branches 过滤在 workflow 的 `on:` 里、不在 if 文本里。故 push 形态由
+#     `_push_guarded_to_default_branch()` 单独判定（见 check_workflow）。
 # 不认 `always()`、`success()`、空条件 —— 它们无法排除 PR。
 SAFE_PREDICATES = (
     # 排除 PR：linux 的 `if: github.event_name != 'pull_request'`
     lambda t: "event_name != 'pull_request'" in t,
     lambda t: 'event_name != "pull_request"' in t,
-    # 只在 push 上（push 若限定 branches: [main]，则 ref 必为默认分支）
-    lambda t: "event_name == 'push'" in t and "pull_request" not in t,
-    lambda t: 'event_name == "push"' in t and "pull_request" not in t,
     # 只在 schedule / dispatch 上（这两类事件的 ref 是默认分支）
     lambda t: "event_name == 'schedule'" in t and "pull_request" not in t,
     lambda t: "event_name == 'workflow_dispatch'" in t and "pull_request" not in t,
 )
+
+
+def _mentions_push_only(text: str | None) -> bool:
+    """if 是否被限定为「只在 push 上」（且未同时允许 pull_request）。"""
+    if not text:
+        return False
+    t = " ".join(text.split()).lower()
+    has_push_eq = "event_name == 'push'" in t or 'event_name == "push"' in t
+    return has_push_eq and "pull_request" not in t
+
+
+def _push_guarded_to_default_branch(wf: dict) -> bool:
+    """push 触发是否被限定到默认分支（branches: [main]）。
+
+    这是 `_mentions_push_only()` 成立的前提：`event_name == 'push'` 本身不能证明
+    ref 是 main —— 若 `on.push` 没限定 branches，任何 feature 分支的 push 也会写缓存，
+    那份缓存 main/PR 都 restore 不到，同样是浪费配额（只是不像 PR ref 那样立刻失效）。
+    """
+    branches = wf.get("push_branches")
+    return bool(branches) and "main" in [b.strip() for b in branches]
 
 
 def _indent(raw: str) -> int:
@@ -259,8 +278,15 @@ def check_workflow(name: str, wf: dict) -> list[str]:
                 )
                 continue
 
-            # P1: job 或 step 的 if 必须能排除 PR/tag
-            if _is_safe_if(step["if"]) or _is_safe_if(job_if):
+            # P1: job 或 step 的 if 必须能排除 PR/tag。
+            #   - 一般形态由 SAFE_PREDICATES 判定（!= pull_request / schedule / dispatch）；
+            #   - `== 'push'` 形态额外要求 on.push 被限定到 main（_push_guarded_to_default_branch），
+            #     否则 feature 分支 push 写的缓存 main/PR 都用不到。
+            guarded_by_if = _is_safe_if(step["if"]) or _is_safe_if(job_if)
+            push_ok = (
+                _mentions_push_only(step["if"]) or _mentions_push_only(job_if)
+            ) and _push_guarded_to_default_branch(wf)
+            if guarded_by_if or push_ok:
                 continue
             findings.append(
                 f"{where}: cache write is not guarded against pull_request/tag refs "
@@ -415,6 +441,35 @@ jobs:
         uses: actions/cache@v4
 """
 
+# `event_name == 'push'` 的门控只有在 on.push 限定 main 时才安全（见
+# _push_guarded_to_default_branch）。这两个 fixture 锁住该前提。
+_PUSH_NO_BRANCH_FILTER = """name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+        if: github.event_name == 'push'
+"""
+
+_PUSH_MAIN_FILTER = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+        if: github.event_name == 'push'
+"""
+
 _GOOD_NOT_PR_JOBIF = """name: CI
 on:
   push:
@@ -548,6 +603,19 @@ def _selftest() -> int:
         "same warm job WITHOUT the if flips RED",
         len(check_workflow("e2.yml", parse_workflow(_BAD_MAIN_ONLY_NO_IF))) == 1,
         "missing job-level if was not detected",
+    )
+
+    # `event_name == 'push'` 只在 on.push 限定 main 时才安全。这两个用例锁住该前提：
+    # 否则 feature 分支 push 写的缓存 main/PR 都 restore 不到，仍是配额浪费。
+    expect(
+        "push-gated write on unfiltered push is RED",
+        len(check_workflow("p1.yml", parse_workflow(_PUSH_NO_BRANCH_FILTER))) == 1,
+        "unfiltered push was wrongly accepted",
+    )
+    expect(
+        "push-gated write on branches:[main] is clean",
+        check_workflow("p2.yml", parse_workflow(_PUSH_MAIN_FILTER)) == [],
+        str(check_workflow("p2.yml", parse_workflow(_PUSH_MAIN_FILTER))),
     )
     expect("tag-only write is flagged", len(check_workflow("f.yml", parse_workflow(_BAD_TAG_WRITE))) == 1)
     expect(
