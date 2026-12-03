@@ -238,6 +238,23 @@ class UsageErrorTest(unittest.TestCase):
     def test_bad_boolean(self) -> None:
         self.assert_usage_error(["--event", "push", "--ci-full", "maybe"])
 
+    def test_unknown_conclusion_in_result(self) -> None:
+        """拼写错误的结论必须走用法错误（exit 2），而不是被当成"不符预期"判红。
+
+        判红会给出「expected success, got succes」这种误导性报错，让人以为是 CI
+        结论不符，实际是参数写错（#596 复审 N2/W-4）。
+        """
+        self.assert_usage_error([
+            "--event", "push",
+            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=succes",
+        ])
+
+    def test_unknown_conclusion_in_needs_json(self) -> None:
+        self.assert_usage_error([
+            "--event", "push",
+            "--needs-json", '{"scope":{"result":"skipped"},"windows":{"result":"skipped"},"linux":{"result":"succes"}}',
+        ])
+
 
 class WiringTest(unittest.TestCase):
     """check_ci_gate_wiring.py：三处定义一致性（漂移 = 全仓停摆）。"""
@@ -254,17 +271,18 @@ class WiringTest(unittest.TestCase):
         self.assertIn("wiring: OK", r.stdout)
 
     def test_gated_jobs_match_workflow_needs(self) -> None:
-        """直接断言 GATED_JOBS 与 ci.yml 的 ci-gate.needs 相同（不经由 wiring 脚本）。"""
+        """直接断言 GATED_JOBS 与 ci.yml 的 ci-gate.needs 相同（不经由 wiring 脚本）。
+
+        用 check_ci_gate_wiring.parse_ci 读 ci.yml，而**不是** PyYAML：CI 的 preflight
+        阶段（pip install conan 之前）没有 Python PyYAML，任何无条件 import yaml 都会
+        把整条 preflight 判红、进而让本票自己永远合不了（复审 BLOCK-1 实测）。
+        """
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
         import ci_gate  # noqa: E402
+        from check_ci_gate_wiring import parse_ci  # noqa: E402
 
-        import yaml  # noqa: E402
-
-        ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        needs = ci["jobs"]["ci-gate"]["needs"]
-        if isinstance(needs, str):
-            needs = [needs]
-        self.assertEqual(set(ci_gate.GATED_JOBS), set(needs))
+        ci = parse_ci((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        self.assertEqual(set(ci_gate.GATED_JOBS), set(ci["gate_needs"]))
 
     def test_stdlib_parser_matches_pyyaml(self) -> None:
         """check_ci_gate_wiring 用标准库行扫描（不依赖 PyYAML），必须与真 YAML 解析一致。
@@ -297,13 +315,16 @@ class WiringTest(unittest.TestCase):
         )
 
     def test_ruleset_context_equals_ci_gate_name(self) -> None:
-        """required context 必须逐字等于 ci-gate 的 name，否则 required 永不 satisfy。"""
+        """required context 必须逐字等于 ci-gate 的 name，否则 required 永不 satisfy。
+
+        同样用零依赖的 parse_ci —— 理由见上一条（BLOCK-1）。
+        """
         import json
 
-        import yaml  # noqa: E402
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import parse_ci  # noqa: E402
 
-        ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        gate_name = ci["jobs"]["ci-gate"]["name"]
+        gate_name = parse_ci((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["gate_name"]
 
         ruleset = json.loads((REPO_ROOT / ".github/rulesets/main-protection.json").read_text(encoding="utf-8"))
         contexts = [

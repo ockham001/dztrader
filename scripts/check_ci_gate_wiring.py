@@ -31,6 +31,13 @@
   W6  `ci.yml` 的 `pull_request` 触发**没有** path filter
       —— 被整体跳过的 workflow 不报 check，required 会永久 pending（#596 实测
       纯文档 PR #591 完全不触发 ci.yml）
+  W7  `ci-gate` 的 `if:` 含 `always()`
+      —— 最关键且唯一无运行时兜底的 fail-open 入口：上游失败时 needs 传播会把
+      ci-gate 也 skip，而 skipped 的 required check 被 GitHub 算作通过，本票要堵的
+      漏洞原样复活。ci_gate.py 的「实际 vs 预期」判据对此无能为力（它自己没跑）。
+  W8  ci.yml 里的每个 job 要么在 `ci-gate.needs` 内，要么在 `ALLOWED_NON_GATED_JOBS`
+      白名单里 —— 否则新增的验证 job 完全不进判定且所有守卫全绿（#596 复审 W-2
+      实测的第二个 fail-open 入口）。
 
 ## 用法
 
@@ -50,6 +57,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_YML = ".github/workflows/ci.yml"
 RULESET_JSON = ".github/rulesets/main-protection.json"
+
+# 存在于 ci.yml 但**有意不参与** PR 门禁的 job（W8）。
+# 加 job 时必须在这里显式登记，或被纳入 ci_gate.GATED_JOBS —— 二选一，不能默默存在。
+#
+# windows-cache-warm：只在 push(main) / schedule / dispatch 上跑，是 sccache 预热，
+# 不验证任何 PR 内容，因此不参与 PR 合并门禁。
+ALLOWED_NON_GATED_JOBS = frozenset({"windows-cache-warm"})
 
 
 def _load_ci_text(path: Path) -> str:
@@ -176,10 +190,33 @@ def parse_ci(text: str) -> dict:
         if "paths" in stripped.split(":")[0]:
             pr_has_filter = True
 
+    # 4) ci-gate 的 if 条件（必须含 always()，见 check() 的 W7）
+    gate_if: str | None = None
+    for raw in gate_lines:
+        stripped = raw.strip()
+        if stripped.startswith("if:"):
+            gate_if = stripped[len("if:"):].strip()
+            break
+    if gate_if is None:
+        # `if: >-` 折叠标量形态：取该键之后更深缩进的行拼起来
+        for i, raw in enumerate(gate_lines):
+            if raw.strip().startswith("if:"):
+                rest = raw.strip()[len("if:"):].strip()
+                if rest in ("|", ">", "|-", ">-", "|+", ">+"):
+                    parts = [rest]
+                    for follow in gate_lines[i + 1:]:
+                        if follow.strip() and not follow.strip().startswith("#"):
+                            parts.append(follow.strip())
+                        elif parts:
+                            break
+                    gate_if = " ".join(parts)
+                break
+
     return {
         "jobs": jobs,
         "gate_needs": needs,
         "gate_name": gate_name,
+        "gate_if": gate_if,
         "pull_request_present": pr_found,
         "pull_request_has_path_filter": pr_has_filter,
     }
@@ -228,13 +265,14 @@ def _required_check_contexts(ruleset: dict) -> list[str]:
     return []
 
 
-def check(root: Path) -> list[str]:
-    """返回 findings（人可读）；空列表 = 全部一致。"""
-    findings: list[str] = []
+def evaluate(ci: dict, ruleset: dict, gated: tuple[str, ...]) -> list[str]:
+    """纯函数：给定已解析的 ci.yml / ruleset / GATED_JOBS，返回 findings。
 
-    ci = parse_ci(_load_ci_text(root / CI_YML))
-    ruleset = _load_ruleset(root / RULESET_JSON)
-    gated = _gated_jobs_from_script(root / "scripts" / "ci_gate.py")
+    **selftest 测的就是这个函数**（不是手工副本）：早期版本的 selftest 另写了一份
+    `evaluate(parse_ci()` 复刻逻辑，于是 check() 被改坏（连"恒返回 []"这种）时全部守卫仍绿
+    —— #596 复审 W-3 实测。把逻辑收在一个函数里，测试与生产跑同一份代码。
+    """
+    findings: list[str] = []
 
     jobs = ci["jobs"]
     if "ci-gate" not in jobs:
@@ -283,11 +321,48 @@ def check(root: Path) -> list[str]:
             "reports no check, so the required check stays pending and the PR can never merge (#596)"
         )
 
+    # W7: ci-gate 必须带 always()
+    #
+    # 这是**最关键的 fail-open 入口**，也是唯一没有运行时兜底的一条：上游 job 失败时，
+    # 默认的 needs 传播会把 ci-gate 也 skip；而 skipped 的 required check 被 GitHub
+    # 算作通过 —— 正是 #596 要堵的漏洞原样复活。`ci_gate.py` 的判据是「实际 vs 预期」，
+    # 但它自己根本没跑就无从判定，所以只能静态守卫。
+    gate_if = (ci.get("gate_if") or "").strip()
+    if "always()" not in gate_if:
+        findings.append(
+            f"{CI_YML}: ci-gate's `if:` does not contain always() "
+            f"(got: {gate_if or '<missing>'!r}); without it an upstream failure skips ci-gate, "
+            "and a skipped required check counts as passing (#596)"
+        )
+
+    # W8: 每个非门禁 job 都必须显式登记为「不参与门禁」
+    #
+    # needs ⊆ jobs 由 W2 保证，但反方向没人管：往 ci.yml 加一个验证 job 却忘了纳入
+    # ci-gate.needs，它会**完全不进判定**（@toJSON(needs) 里没有它），且所有守卫全绿。
+    # 这是 #596 复审 W-2 实测的第二个 fail-open 入口。允许清单必须显式写明是
+    # 「有意不参与门禁」的 job，新增 job 时被迫做一次选择。
+    non_gated = set(jobs) - set(needs) - {"ci-gate"}
+    unexpected = sorted(non_gated - set(ALLOWED_NON_GATED_JOBS))
+    if unexpected:
+        findings.append(
+            f"{CI_YML}: job(s) {unexpected} are neither in ci-gate.needs nor in "
+            f"ALLOWED_NON_GATED_JOBS ({sorted(ALLOWED_NON_GATED_JOBS)}) — "
+            "a validation job outside the gate is invisible to the required check (#596)"
+        )
+
     return findings
 
 
+def check(root: Path) -> list[str]:
+    """IO 包装：读文件 → parse → evaluate。"""
+    ci = parse_ci(_load_ci_text(root / CI_YML))
+    ruleset = _load_ruleset(root / RULESET_JSON)
+    gated = _gated_jobs_from_script(root / "scripts" / "ci_gate.py")
+    return evaluate(ci, ruleset, gated)
+
+
 # ---------------------------------------------------------------------------
-# selftest：用**真实的 workflow 文本片段**驱动 parse_ci + check 的各个分支。
+# selftest：用**真实的 workflow 文本片段**驱动 parse_ci + evaluate 的各个分支。
 #
 # 为什么不注入假 dict：本检查器的风险恰恰在「解析真实 YAML 文本」，注入 dict 等于
 # 跳过被测的那一段（#596 审查 W2 的教训：用被测实现的输出当期望 = 同义反复）。
@@ -333,36 +408,6 @@ def _ruleset(contexts: tuple[str, ...] = ("CI gate (required)",)) -> dict:
     }
 
 
-def _findings(ci_text: str, ruleset: dict, gated: tuple[str, ...] = ("scope", "windows", "linux")) -> list[str]:
-    """复刻 check() 的纯逻辑（不做文件 IO），便于注入不同 fixture。"""
-    ci = parse_ci(ci_text)
-    out: list[str] = []
-
-    if "ci-gate" not in ci["jobs"]:
-        return ["no ci-gate"]
-    needs = ci["gate_needs"]
-    if not needs:
-        out.append("needs missing")
-    elif set(needs) != set(gated):
-        out.append("needs mismatch")
-    for job in needs:
-        if job not in ci["jobs"]:
-            out.append("unknown need")
-    gate_name = ci["gate_name"] or ""
-    if not gate_name:
-        out.append("no name")
-    contexts = _required_check_contexts(ruleset)
-    if not contexts:
-        out.append("no required rule")
-    elif gate_name and set(contexts) != {gate_name}:
-        out.append("context mismatch")
-    if not ci["pull_request_present"]:
-        out.append("no pull_request")
-    elif ci["pull_request_has_path_filter"]:
-        out.append("path filter")
-    return out
-
-
 def _selftest() -> int:
     failures: list[str] = []
     count = 0
@@ -373,58 +418,91 @@ def _selftest() -> int:
         if not cond:
             failures.append(f"{name}{': ' + detail if detail else ''}")
 
+    def findings_of(ci_text: str, ruleset: dict, gated: tuple[str, ...] = ("scope", "windows", "linux")) -> list[str]:
+        """解析 fixture 文本后交给**生产函数** evaluate()，不另写一份复刻逻辑。"""
+        return evaluate(parse_ci(ci_text), ruleset, gated)
+
     # 正例：完全一致 → 无 finding
-    clean = _findings(_ci_text(), _ruleset())
+    clean = findings_of(_ci_text(), _ruleset())
     expect("clean config has no findings", clean == [], str(clean))
 
     # W1: needs 与 GATED_JOBS 不一致
     expect(
         "W1: needs drift",
-        "needs mismatch" in _findings(_ci_text(needs="[scope, linux]"), _ruleset()),
+        any("GATED_JOBS in scripts/ci_gate.py" in f for f in findings_of(_ci_text(needs="[scope, linux]"), _ruleset())),
     )
 
     # W2: needs 引用了不存在的 job
     expect(
         "W2: unknown need",
-        "unknown need" in _findings(_ci_text(needs="[scope, windows, linux, ghost]"), _ruleset(), ("scope", "windows", "linux", "ghost")),
+        any("references unknown job" in f for f in findings_of(_ci_text(needs="[scope, windows, linux, ghost]"), _ruleset(), ("scope", "windows", "linux", "ghost"))),
     )
 
     # W3: ci-gate 无 name
-    expect("W3: missing name", "no name" in _findings(_ci_text(gate_name=""), _ruleset(contexts=())))
+    expect("W3: missing name", any("has no `name:`" in f for f in findings_of(_ci_text(gate_name=""), _ruleset(contexts=()))))
 
     # W4: context 与 name 不一致
     expect(
         "W4: context mismatch",
-        "context mismatch" in _findings(_ci_text(), _ruleset(contexts=("CI Gate (Required)",))),
+        any("required contexts" in f for f in findings_of(_ci_text(), _ruleset(contexts=("CI Gate (Required)",)))),
     )
 
     # W4b: ruleset 要求了不止一个 context
     expect(
         "W4b: multiple contexts is a mismatch",
-        "context mismatch" in _findings(_ci_text(), _ruleset(contexts=("CI gate (required)", "Linux (GCC Release)"))),
+        any("required contexts" in f for f in findings_of(_ci_text(), _ruleset(contexts=("CI gate (required)", "Linux (GCC Release)")))),
     )
 
     # W5: 没有 required_status_checks 规则（#596 之前的形态）
-    expect("W5: no required rule", "no required rule" in _findings(_ci_text(), {"rules": []}))
+    expect("W5: no required rule", any("no required_status_checks rule" in f for f in findings_of(_ci_text(), {"rules": []})))
 
     # W6: pull_request 带 paths-ignore
     expect(
         "W6: paths-ignore on pull_request",
-        "path filter" in _findings(_ci_text(pr_body="    paths-ignore: [\"docs/**\"]"), _ruleset()),
+        any("pull_request has a path filter" in f for f in findings_of(_ci_text(pr_body='    paths-ignore: ["docs/**"]'), _ruleset())),
     )
     # W6b: paths（正向白名单）同样算 filter
     expect(
         "W6b: paths on pull_request",
-        "path filter" in _findings(_ci_text(pr_body="    paths: [\"src/**\"]"), _ruleset()),
+        any("pull_request has a path filter" in f for f in findings_of(_ci_text(pr_body='    paths: ["src/**"]'), _ruleset())),
     )
     # W6c: pull_request 无子键（全触发）不算 filter
-    expect("W6c: no filter is fine", _findings(_ci_text(pr_body=""), _ruleset()) == [])
+    expect("W6c: no filter is fine", findings_of(_ci_text(pr_body=""), _ruleset()) == [])
 
     # W6d: 完全没有 pull_request 触发
-    no_pr = "name: CI\non:\n  push:\n    branches: [main]\njobs:\n  ci-gate:\n    name: X\n    needs: [scope]\n"
-    expect("W6d: no pull_request trigger", "no pull_request" in _findings(no_pr, _ruleset(contexts=("X",)), ("scope",)))
+    no_pr = "name: CI\non:\n  push:\n    branches: [main]\njobs:\n  ci-gate:\n    name: X\n    needs: [scope]\n    if: always()\n"
+    expect("W6d: no pull_request trigger", any("no `pull_request` trigger" in f for f in findings_of(no_pr, _ruleset(contexts=("X",)), ("scope",))))
 
-    # parse_ci 的解析面：flow style needs / block style needs 都要认得
+    # W7: ci-gate 缺 always() —— 最关键且唯一无运行时兜底的 fail-open 入口
+    no_always = "name: CI\non:\n  pull_request:\njobs:\n  scope:\n    x: 1\n  ci-gate:\n    name: G\n    needs: [scope]\n"
+    expect(
+        "W7: missing always()",
+        any("always()" in f for f in findings_of(no_always, _ruleset(contexts=("G",)), ("scope",))),
+        str(findings_of(no_always, _ruleset(contexts=("G",)), ("scope",))),
+    )
+    # W7 反向：有 always() 就不该报
+    with_always = "name: CI\non:\n  pull_request:\njobs:\n  scope:\n    x: 1\n  ci-gate:\n    name: G\n    needs: [scope]\n    if: always()\n"
+    expect(
+        "W7: always() present is fine",
+        not any("always()" in f for f in findings_of(with_always, _ruleset(contexts=("G",)), ("scope",))),
+    )
+
+    # W8: 存在既不在 needs、也不在白名单的 job
+    extra_job = _ci_text() + "  new-verify:\n    runs-on: ubuntu-24.04\n"
+    expect(
+        "W8: ungated extra job",
+        any("new-verify" in f for f in findings_of(extra_job, _ruleset())),
+        str(findings_of(extra_job, _ruleset())),
+    )
+    # W8 反向：白名单里的 job 不算（_ci_text 不含 windows-cache-warm，故另造）
+    allowed = _ci_text() + "  windows-cache-warm:\n    runs-on: windows-latest\n"
+    expect(
+        "W8: allowlisted job is fine",
+        not any("windows-cache-warm" in f for f in findings_of(allowed, _ruleset())),
+        str(findings_of(allowed, _ruleset())),
+    )
+
+    # parse_ci 的解析面：flow style / block style needs 都要认得
     parsed_flow = parse_ci(_ci_text(needs="[scope, windows, linux]"))
     expect("parse: flow-style needs", parsed_flow["gate_needs"] == ["scope", "windows", "linux"], str(parsed_flow["gate_needs"]))
 
@@ -434,6 +512,7 @@ def _selftest() -> int:
     expect("parse: block-style needs", parsed_block["gate_needs"] == ["a"], str(parsed_block["gate_needs"]))
 
     expect("parse: gate name", parse_ci(_ci_text(gate_name="My Gate"))["gate_name"] == "My Gate")
+    expect("parse: gate if", parse_ci(_ci_text())["gate_if"] == "always()", str(parse_ci(_ci_text())["gate_if"]))
 
     # parse_ci 对「找不到 jobs」必须炸（不能静默返回空）
     try:
