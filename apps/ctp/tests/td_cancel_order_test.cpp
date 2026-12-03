@@ -182,9 +182,9 @@ protected:
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
         db.exec("PRAGMA busy_timeout=5000");
         nlohmann::json ext = extra_ext;
-        ext["order_ref"] = order_ref;
+        ext[kOrderExtOrderRef] = order_ref;
         if (!order_sys_id.empty()) {
-            ext["order_sys_id"] = order_sys_id;
+            ext[kOrderExtOrderSysId] = order_sys_id;
         }
         SQLite::Statement s(
             db,
@@ -226,27 +226,27 @@ protected:
         int32_t parent_volume = 0;
         for (const TestLeg& leg : legs) {
             nlohmann::json item = nlohmann::json::object();
-            item["order_ref"] = leg.order_ref;
+            item[kOrderLegExtOrderRef] = leg.order_ref;
             if (!leg.order_sys_id.empty()) {
-                item["order_sys_id"] = leg.order_sys_id;
+                item[kOrderLegExtOrderSysId] = leg.order_sys_id;
             }
-            item["effect"] = static_cast<int>(leg.effect);
-            item["status"] = static_cast<int>(leg.status);
-            item["volume"] = leg.volume;
-            item["volume_traded"] = leg.volume_traded;
+            item[kOrderLegExtPositionEffect] = static_cast<int>(leg.effect);
+            item[kOrderLegExtStatus] = static_cast<int>(leg.status);
+            item[kOrderLegExtVolume] = leg.volume;
+            item[kOrderLegExtVolumeTraded] = leg.volume_traded;
             if (leg.volume_canceled != 0) {
-                item["volume_canceled"] = leg.volume_canceled;
+                item[kOrderLegExtVolumeCanceled] = leg.volume_canceled;
             }
             if (leg.status != DZ_ORDER_SUBMITTING) {
                 // 已回报 leg 的柜台时间（重启后重放去重按 leg 比这几个字段）
-                item["time"] = 34245;
-                item["insert_time"] = kReportEpoch;
-                item["update_time"] = kReportEpoch;
+                item[kOrderLegExtTime] = 34245;
+                item[kOrderLegExtInsertTime] = kReportEpoch;
+                item[kOrderLegExtUpdateTime] = kReportEpoch;
             }
             arr.push_back(std::move(item));
             parent_volume += leg.volume;
         }
-        ext["legs"] = std::move(arr);
+        ext[kOrderExtLegs] = std::move(arr);
         insert_day_order(order_id, legs.front().order_ref, legs.front().order_sys_id, ext,
                          DZ_ORDER_NOT_TRADED, parent_volume);
     }
@@ -524,6 +524,22 @@ TEST_F(TdCancelOrderTest, OrderActionRefIncrementsPerSentRequest) {
         << "each cancel is a separate request (nRequestID must not repeat)";
 }
 
+TEST_F(TdCancelOrderTest, ApiMissingReportsPartiallySentNotNothingToCancel) {
+    // 执行环境缺失（生产 Ready 态必有 api_，走到这里说明环境异常）：有可撤 leg 却一条都发不
+    // 出去 → PartiallySent。归进 NothingToCancel 会把「该撤没撤成」记成「本来就没得撤」，
+    // TdApi 的日志级别会从 WARN 降成 INFO，故障信号丢失（#583 审查收敛）。
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/32, CancelContext{.order_ref = "000000000032",
+                                       .order_sys_id = "    900032",
+                                       .exchange_id = "CFFEX",
+                                       .instrument_id = "IF2506"});
+    session_->set_order_action_send_hook(nullptr);  // 无钩子且 api_ 为空
+    session_->enter_ready_for_test();
+
+    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(32));
+    EXPECT_TRUE(sent_.empty());
+}
+
 TEST_F(TdCancelOrderTest, SendFailureIsReportedToCaller) {
     // 发送返回非 0（-1 网络 / -2 未登录 / -3 流控）：请求已尝试但没发出去。
     // 语义：有可撤 leg 但不是全部发出（这里是零笔发出）→ PartiallySent，调用方可据此告警。
@@ -655,10 +671,20 @@ TEST_F(TdCancelOrderTest, CancelSendsOneRequestPerLegInMethodB) {
 
 TEST_F(TdCancelOrderTest, RestartCancelSendsOneRequestPerLeg) {
     // **核心 AC**：3 leg 的父单 → 进程重启（登录日装载按 ext.legs 数组重建）→ 撤单 →
-    // 三条 ReqOrderAction 各定位一条 leg（方式 A，OrderSysID 各不相同）。
-    // 这条用例在旧数据模型（ext 只有单值 order_ref）下不可能通过：重建只建 1 条上下文。
+    // 三条 ReqOrderAction 各定位一条 leg。这条用例在旧数据模型（ext 只有单值 order_ref）下
+    // 不可能通过：重建只建 1 条上下文，另外 2 个 leg 撤不掉。
+    //
+    // AC 原文是「每次 `OrderRef` 各不相同」。重启后只剩方式 A 可用，而方式 A 的请求按契约
+    // **不带 `OrderRef`**（会话级字段不得混进方式 A，见 td-order「撤单定位语义」）——因此
+    // 线上报文层的「各不相同」表现为三条 `OrderSysID` 互异；leg 身份的另一半（每条 leg
+    // 自己的 `OrderRef` 各占一条、互不覆盖）在定位上下文层断言。两层合起来即 AC 本意；
+    // 方式 B 的线上 `OrderRef` 互异用例见 `CancelSendsOneRequestPerLegInMethodB`。
     insert_multi_leg_day_order(/*order_id=*/201, three_active_legs());
     load_day_for_restart();
+
+    const std::vector<std::string> leg_refs = session_->cancel_leg_refs_for_test(201);
+    ASSERT_EQ(leg_refs.size(), 3u) << "one CancelContext per leg after restart";
+    EXPECT_EQ(leg_refs, (std::vector<std::string>{"000000000201", "000000000202", "000000000203"}));
 
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(201));
     ASSERT_EQ(sent_.size(), 3u) << "a parent with 3 live legs must produce 3 cancel requests";

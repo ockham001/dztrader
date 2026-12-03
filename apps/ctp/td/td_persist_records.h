@@ -25,6 +25,13 @@ inline constexpr char kOrderExtErrorMessage[] = "error_msg";
 /// 进程重启后「点一次撤单」只撤得掉主 leg；CTP 重放这些 leg 时因 `OrderRef` 映射缺失被当成
 /// **外部单**新造 `order_id`（orders 行数虚增、成交挂到假 id、均价永久错）。
 ///
+/// **键集的来源**：ADR 0067 决策 4 规定「数组键存在 + 不新增表 + 单值键向后兼容」，并给出
+/// 最小键集 `{order_ref, order_sys_id, effect, volume, volume_traded}`；本实现另加
+/// `status` / `volume_canceled` / `time` / `insert_time` / `update_time` —— 它们是重启后
+/// 「跳过已终态 leg」「冻结重建」「重放逐 leg 去重」的必需事实（决策 9 的对比集也含
+/// `volume_canceled`）。ADR 一经 Accepted 不修改，完整键集登记在
+/// `docs/components/dztd_ctp.md`「leg 明细持久化与重启恢复」。
+///
 /// 与单值键的关系（向后兼容）：单值键继续表示主 leg，老版本读端逐键 `find` + 类型检查，
 /// 不认识本键就取零值，不崩（ADR 0041 §1）。新写端在**有多条 leg 时**写本数组；单 leg
 /// 父单依靠单值键即可完整恢复（数组与单值键并存时读端以数组为准）。
@@ -46,7 +53,7 @@ inline constexpr char kOrderLegExtVolume[] = "volume";
 inline constexpr char kOrderLegExtVolumeTraded[] = "volume_traded";
 /// leg 数组元素键：该 leg 的已撤量。
 inline constexpr char kOrderLegExtVolumeCanceled[] = "volume_canceled";
-/// leg 数组元素键：该 leg 的柜台报单时间（秒，会话交易日 + InsertTime）。
+/// leg 数组元素键：该 leg 的柜台报单时间（**当日秒数** 0..86399，对应 `base.time`）。
 inline constexpr char kOrderLegExtTime[] = "time";
 /// leg 数组元素键：该 leg 的建单时刻（epoch seconds）。
 inline constexpr char kOrderLegExtInsertTime[] = "insert_time";
@@ -71,17 +78,17 @@ inline constexpr char kOrderExtLegPositionEffect[] = "leg_position_effect";
 // leg 事实（状态、量、时间）。方向 / 合约 / 账户这些父单级字段由父单行携带，不重复存。
 //
 // 定长 char 数组沿用 `OrderRecord` 的惯例（与 CTP 定长字段对齐、值拷贝进持久化队列）。
+// 字段逐个序列化进 JSON、**不按内存布局落盘**，因此不需要 `reserved` 对齐填充。
 // ============================================================================
 struct OrderLegRecord {
     char order_ref[13];          ///< CTP OrderRef（12 位 + null；leg 身份）
     char external_order_id[21];  ///< CTP OrderSysID（20 位 + null；未回报时为空）
     int8_t position_effect = DZ_POSITION_EFFECT_AUTO;  ///< 该 leg 的真实开平（永不为 AUTO）
     int8_t status = DZ_ORDER_SUBMITTING;               ///< 该 leg 的柜台状态
-    char reserved[2];                                  ///< 对齐 int32_t 到 8 字节边界
     int32_t volume = 0;                                ///< 该 leg 的委托量
     int32_t volume_traded = 0;                         ///< 该 leg 的成交量
     int32_t volume_canceled = 0;                       ///< 该 leg 的已撤量
-    int64_t time = 0;                                  ///< 柜台报单时间（秒）
+    int64_t time = 0;                                  ///< 柜台报单时间（当日秒数 0..86399）
     int64_t insert_time = 0;                           ///< 建单时刻（epoch seconds）
     int64_t update_time = 0;                           ///< 最后状态变化时刻（epoch seconds）
 };
@@ -124,11 +131,12 @@ struct OrderRecord {
     int32_t error_id;            ///< CTP ErrorID
     char error_msg[128];         ///< CTP ErrorMsg (GBK->UTF8)
 
-    /// 父单拆单后的**全部 leg 明细**（#583 / ADR 0067 决策 4），写端落 `orders.ext.legs`。
+    /// 父单拆单后的**全部 leg 明细**（#583 / ADR 0067 决策 4），由聚合行派生。
     ///
-    /// 只在**多 leg 父单**上非空（单 leg 父单的单值 `order_ref` / `external_order_id` 已完整
-    /// 表达该 leg；数组是冗余的）。读端（登录日装载）见到本数组就按每 leg 重建撤单定位与
-    /// 冻结记录；见到空数组则回落到单值键（老版本写端的行，向后兼容）。
+    /// 有 leg 槽的父单这里就有明细（单 leg 父单是 1 条，多 leg 是 N 条）：写端据此把
+    /// `orders.ext.legs` 落盘，但**只在多条时写** —— 单 leg 父单的单值 `order_ref` /
+    /// `external_order_id` 已完整表达该 leg，数组是冗余。读端（登录日装载）见到数组就按每
+    /// leg 重建撤单定位与冻结记录；没有数组则回落到单值键（老版本写端的行，向后兼容）。
     ///
     /// 携带它的是**父单聚合行**（`ReportFilter::ParentEntry::row`）：聚合行是落库/推帧的
     /// 唯一形态，leg 明细因此跟着聚合行一起写入，不需要第二条持久化通路。

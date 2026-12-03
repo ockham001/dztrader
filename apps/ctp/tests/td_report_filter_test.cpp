@@ -140,6 +140,7 @@ OrderRecord make_loaded_multi_leg_parent() {
 // ============================================================================
 // 去重：按 leg 比对（ADR 0067 决策 9）
 // ============================================================================
+
 TEST(ReportFilterLegDedup, IdenticalLegReportSkipped) {
     auto f = make_three_leg_parent();
     auto rec = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2);
@@ -487,6 +488,52 @@ TEST(ReportFilterLoad, LegacyRowWithoutLegArrayStillRestoresPrimaryLeg) {
     ASSERT_TRUE(refs.has_value());
     EXPECT_TRUE(refs->empty()) << "the only leg is terminal";
     EXPECT_EQ(Verdict::kSkip, f.check_order(row));
+}
+
+TEST(ReportFilterLoad, AddsPrimaryLegSlotWhenLegArrayOmitsIt) {
+    // 数组缺主 leg（写端损坏 / 混版残留）：单值 `order_ref` 必须补出一个槽，
+    // 否则主 leg 的重放回报走「新 leg」路径、聚合少算一条。
+    OrderRecord parent = make_loaded_multi_leg_parent();
+    parent.legs.erase(parent.legs.begin());  // 只剩第 2 条 leg
+    auto f = ReportFilter::load({parent}, {});
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    const std::set<std::string> active(refs->begin(), refs->end());
+    EXPECT_EQ(active, (std::set<std::string>{"000000000001", "000000000002"}))
+        << "the single-value primary leg must be patched back into the slot set";
+    EXPECT_EQ(f.known_leg_refs(7).size(), 2u);
+}
+
+TEST(ReportFilterKnownLegRefs, IncludesTerminalLegsAndEmptyForUnknownParent) {
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    const std::vector<std::string> known = f.known_leg_refs(7);
+    EXPECT_EQ(known, (std::vector<std::string>{"000000000001", "000000000002"}))
+        << "terminal legs are still known: cancel must tell 'skip' from 'missing'";
+    EXPECT_TRUE(f.known_leg_refs(999).empty());
+}
+
+TEST(ReportFilterSeedParent, KeepsLegDetailArrayWhenSeededAgain) {
+    // 重连重发同一父单：seed 只覆盖骨架，leg 明细数组必须保留 —— 否则 seed 与下一次聚合
+    // 刷新之间若落一次库，`orders.ext.legs` 被写空、重启后 N-1 个 leg 坐标丢失。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    ASSERT_NE(f.find_order(7), nullptr);
+    ASSERT_EQ(f.find_order(7)->legs.size(), 2u);
+    f.seed_parent(make_parent(7, /*volume=*/5));
+    EXPECT_EQ(f.find_order(7)->legs.size(), 2u);
+    const auto refs = f.active_leg_refs(7);
+    ASSERT_TRUE(refs.has_value());
+    EXPECT_EQ(refs->size(), 1u) << "slots survive too (leg1 terminal, leg2 live)";
+}
+
+TEST(ReportFilterLocalReject, KeepsLegDetailArrayForReplayIdentification) {
+    // 极端情形：已发 leg 又收到本地拒单。父单行按终态覆盖，但 leg 明细数组必须留下 ——
+    // 重启后 CTP 重放这些 leg 仍要靠它识别成本地单，否则每轮重启多出 N-1 行假外部单。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    ASSERT_NE(f.find_order(7), nullptr);
+    ASSERT_EQ(f.find_order(7)->legs.size(), 2u);
+    OrderRecord reject = make_leg(7, /*order_ref=*/"", DZ_ORDER_REJECTED, 0, 0, 1100, 5);
+    f.accept_local_reject(reject, /*seq=*/5);
+    EXPECT_EQ(f.find_order(7)->legs.size(), 2u);
 }
 
 TEST(ReportFilterActiveLegRefs, UnknownParentReturnsNullopt) {

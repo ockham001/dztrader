@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -29,6 +30,18 @@ void copy_to_fixed(char (&dest)[N], const std::string& src) {
     const size_t n = std::min(src.size(), N - 1);
     std::memcpy(dest, src.data(), n);
     dest[n] = '\0';
+}
+
+/// `orders.ext.legs` 里的整数读成「量」：负值与超 int32 上界按边界夹取。
+/// 脏 ext 不得让 Σ leg 委托量变小（误判满成而提前释放冻结）或让冻结量变成负数。
+int32_t clamp_leg_count(int64_t value) noexcept {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > std::numeric_limits<int32_t>::max()) {
+        return std::numeric_limits<int32_t>::max();
+    }
+    return static_cast<int32_t>(value);
 }
 
 /// "YYYYMMDD" 文本 -> DzDate (距纪元天数). 非法回落 0.
@@ -120,9 +133,9 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
                 leg_int(item, kOrderLegExtUpdateTime, &leg.update_time);
                 leg.position_effect = static_cast<int8_t>(effect);
                 leg.status = static_cast<int8_t>(status);
-                leg.volume = static_cast<int32_t>(volume);
-                leg.volume_traded = static_cast<int32_t>(volume_traded);
-                leg.volume_canceled = static_cast<int32_t>(volume_canceled);
+                leg.volume = clamp_leg_count(volume);
+                leg.volume_traded = clamp_leg_count(volume_traded);
+                leg.volume_canceled = clamp_leg_count(volume_canceled);
                 record.legs.push_back(leg);
             }
         }

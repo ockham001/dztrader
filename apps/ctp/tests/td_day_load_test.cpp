@@ -187,19 +187,19 @@ nlohmann::json make_leg_ext(const char* order_ref,
                             int32_t volume,
                             int32_t volume_traded) {
     nlohmann::json leg = nlohmann::json::object();
-    leg["order_ref"] = order_ref;
+    leg[kOrderLegExtOrderRef] = order_ref;
     if (order_sys_id[0] != '\0') {
-        leg["order_sys_id"] = order_sys_id;
+        leg[kOrderLegExtOrderSysId] = order_sys_id;
     }
-    leg["effect"] = static_cast<int>(effect);
-    leg["status"] = static_cast<int>(status);
-    leg["volume"] = volume;
-    leg["volume_traded"] = volume_traded;
+    leg[kOrderLegExtPositionEffect] = static_cast<int>(effect);
+    leg[kOrderLegExtStatus] = static_cast<int>(status);
+    leg[kOrderLegExtVolume] = volume;
+    leg[kOrderLegExtVolumeTraded] = volume_traded;
     if (status != DZ_ORDER_SUBMITTING) {
         // 已回报的 leg 带柜台时间（重启后重放去重按 leg 比这几个字段）。
-        leg["time"] = 34245;
-        leg["insert_time"] = 1720000000;
-        leg["update_time"] = 1720000100;
+        leg[kOrderLegExtTime] = 34245;
+        leg[kOrderLegExtInsertTime] = 1720000000;
+        leg[kOrderLegExtUpdateTime] = 1720000100;
     }
     return leg;
 }
@@ -833,9 +833,9 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
         // 3-leg AUTO 父单（平昨 + 平今 + 补开仓），3 条 leg 都已回报。
         // 单值键表示主 leg（第 1 条），legs 数组存全部 3 条。
         nlohmann::json ext = nlohmann::json::object();
-        ext["order_sys_id"] = "    900101";
+        ext[kOrderExtOrderSysId] = "    900101";
         ext["leg_position_effect"] = static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY);
-        ext["legs"] = nlohmann::json::array(
+        ext[kOrderExtLegs] = nlohmann::json::array(
             {make_leg_ext("000000000101", "    900101", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                           DZ_ORDER_NOT_TRADED, 2, 0),
              make_leg_ext("000000000102", "    900102", DZ_POSITION_EFFECT_CLOSE_TODAY,
@@ -881,6 +881,34 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
     }
 }
 
+TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {
+    // 数组缺主 leg（写端损坏 / 混版残留）：单值键仍必须建出映射与撤单上下文 —— 否则主 leg
+    // 撤不掉，且 CTP 重放它会因映射缺失被当成外部单。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900105";
+        ext[kOrderExtLegs] = nlohmann::json::array({make_leg_ext(
+            "000000000106", "    900106", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
+        insert_order(db, "acc1", "20260901", 105, "000000000105", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, ext);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(105);
+    ASSERT_NE(contexts, nullptr);
+    ASSERT_EQ(contexts->size(), 2u) << "array leg + patched primary leg";
+    const CancelContext* primary = map.find_cancel_context(105, "000000000105");
+    ASSERT_NE(primary, nullptr);
+    EXPECT_EQ(primary->order_sys_id, "    900105");
+    EXPECT_NE(map.find_by_order_ref("000000000106"), nullptr);
+    EXPECT_NE(map.find_by_sys_id("    900106"), nullptr);
+}
+
 TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
     // 兼容性：新数组键与旧单值键并存 —— 数组给出全部 leg，单值键仍是主 leg 的回落；
     // 未知键（模拟未来写端 / 老读端场景）与坏形状（legs 不是数组、元素不是对象）都不得
@@ -888,7 +916,7 @@ TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
     {
         auto db = open_rw();
         nlohmann::json ext = nlohmann::json::object();
-        ext["order_sys_id"] = "    900201";
+        ext[kOrderExtOrderSysId] = "    900201";
         ext["future_top_level_key"] = {{"nested", true}, {"count", 3}};
         nlohmann::json legs = nlohmann::json::array();
         legs.push_back(make_leg_ext("000000000201", "    900201", DZ_POSITION_EFFECT_CLOSE_YESTDAY,
@@ -902,14 +930,14 @@ TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
         bad["effect"] = "close";      // 不是整数 → 忽略该键
         bad["future_leg_key"] = 7;    // 未知键 → 忽略
         legs.push_back(bad);
-        ext["legs"] = legs;
+        ext[kOrderExtLegs] = legs;
         insert_order(db, "acc1", "20260901", 201, "000000000201", 10, DZ_ORDER_NOT_TRADED, 0, 0,
                      1720000100, DZ_DIRECTION_SHORT, ext, /*avg_price=*/0.0,
                      DZ_POSITION_EFFECT_AUTO);
         // 另一行：legs 键存在但**不是数组**（旧写端 / 损坏数据）→ 忽略，回落单值键。
         nlohmann::json bad_shape = nlohmann::json::object();
-        bad_shape["order_sys_id"] = "    900202";
-        bad_shape["legs"] = "broken";
+        bad_shape[kOrderExtOrderSysId] = "    900202";
+        bad_shape[kOrderExtLegs] = "broken";
         insert_order(db, "acc1", "20260901", 202, "000000000202", 11, DZ_ORDER_NOT_TRADED, 0, 0,
                      1720000100, DZ_DIRECTION_LONG, bad_shape);
     }

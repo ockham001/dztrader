@@ -49,10 +49,13 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
+
+#include <nlohmann/json.hpp>
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/date_time/date.h>
@@ -2518,6 +2521,75 @@ TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionIsNotNotified) {
 
     EXPECT_TRUE(notifications_.empty()) << "unmapped OrderRef is not a local order";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+// ============================================================================
+// #583: 重启后的冻结重建按 **leg** 而不是主 leg（ADR 0067 决策 4）
+//
+// 落库形态 = 父单聚合行，`orders.ext.legs` 数组带每条 leg 的开平与量。旧实现登录日装载
+// 每父单只建 1 条活动委托 → 多 leg 在飞时冻结只算主 leg → 可用量虚高 → 超平。
+// ============================================================================
+
+TEST_F(TdPositionLifecycleTest, RestartDayLoadRebuildsFreezeForEveryLeg) {
+    // 重启前落库：2 leg 的 AUTO 父单（两条平仓 leg：3 + 2），两条都未终态。
+    {
+        nlohmann::json legs = nlohmann::json::array();
+        for (const auto& [ref, sys_id, effect, volume] :
+             std::vector<std::tuple<const char*, const char*, DzPositionEffect, int32_t>>{
+                 {"000000000401", "    900401", DZ_POSITION_EFFECT_CLOSE, 3},
+                 {"000000000402", "    900402", DZ_POSITION_EFFECT_CLOSE, 2}}) {
+            nlohmann::json leg = nlohmann::json::object();
+            leg[kOrderLegExtOrderRef] = ref;
+            leg[kOrderLegExtOrderSysId] = sys_id;
+            leg[kOrderLegExtPositionEffect] = static_cast<int>(effect);
+            leg[kOrderLegExtStatus] = static_cast<int>(DZ_ORDER_NOT_TRADED);
+            leg[kOrderLegExtVolume] = volume;
+            leg[kOrderLegExtVolumeTraded] = 0;
+            legs.push_back(std::move(leg));
+        }
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderRef] = "000000000401";
+        ext[kOrderExtOrderSysId] = "    900401";
+        ext[kOrderExtLegs] = std::move(legs);
+        SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement s(
+            db,
+            "INSERT OR REPLACE INTO orders (account_id, date, order_id, strategy_id,"
+            " instrument_id, exchange_id, direction, status, volume, volume_traded, seq,"
+            " gateway, ext, position_effect) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        s.bind(1, "acc1");
+        s.bind(2, kTradingDayText);
+        s.bind(3, static_cast<int64_t>(401));
+        s.bind(4, "strat1");
+        s.bind(5, "IF2506");
+        s.bind(6, "CFFEX");
+        s.bind(7, static_cast<int>(DZ_DIRECTION_SHORT));  // 平多
+        s.bind(8, static_cast<int>(DZ_ORDER_NOT_TRADED));
+        s.bind(9, 5);  // 父单原始委托量
+        s.bind(10, 0);
+        s.bind(11, static_cast<int64_t>(1));
+        s.bind(12, "dztd_test");
+        s.bind(13, ext.dump());
+        s.bind(14, 0);  // 父单语义 AUTO
+        s.exec();
+    }
+    SQLite::Database ro(db_path_, SQLite::OPEN_READONLY);
+    ro.exec("PRAGMA busy_timeout=5000");
+    session_->set_read_db_provider([&ro]() -> SQLite::Database* { return &ro; });
+    ASSERT_TRUE(session_->load_trading_day_baseline_for_test())
+        << "premise: restart day load rebuilds the replay filter from the order rows";
+
+    // 基准持仓 10 手多 → apply_position_query 用活动委托重建冻结。
+    session_->on_rsp_qry_investor_position(
+        position_row("IF2506", 10, 0, 10.0 * 300.0 * 3900.0, /*is_last=*/true));
+    flush_persist();
+
+    // 冻结 = Σ 两条在飞平仓 leg 的未成交量 = 3 + 2。旧实现只种主 leg → 3（少 2 手）。
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='IF2506'"
+                         " AND direction = 1"),
+              5)
+        << "restart freeze must count every leg, not only the primary leg";
 }
 
 }  // namespace

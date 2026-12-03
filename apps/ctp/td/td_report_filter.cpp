@@ -88,45 +88,25 @@ ReportFilter ReportFilter::load(const std::vector<OrderRecord>& orders,
         parent.row = o;
         if (!o.legs.empty()) {
             for (const OrderLegRecord& leg_ext : o.legs) {
-                LegSlot slot;
-                slot.order_ref = normalize_order_ref(std::string(leg_ext.order_ref));
-                slot.position_effect = leg_ext.position_effect == DZ_POSITION_EFFECT_AUTO
-                                           ? o.base.position_effect
-                                           : static_cast<DzPositionEffect>(leg_ext.position_effect);
-                slot.planned_volume = leg_ext.volume;
-                slot.report = leg_row_from_ext(o, leg_ext);
-                slot.has_report = true;
-                if (!slot.order_ref.empty()) {
-                    f.leg_to_parent_[leg_key(o.base.order_id, slot.order_ref)] = o.base.order_id;
-                }
-                parent.legs.push_back(std::move(slot));
+                // 数组元素里的 effect 永远是真实开平；AUTO 视为损坏数据，回落父单语义。
+                f.add_leg_slot(parent, std::string(leg_ext.order_ref),
+                               leg_ext.position_effect == DZ_POSITION_EFFECT_AUTO
+                                   ? static_cast<DzPositionEffect>(o.base.position_effect)
+                                   : static_cast<DzPositionEffect>(leg_ext.position_effect),
+                               leg_ext.volume, leg_row_from_ext(o, leg_ext),
+                               /*has_report=*/true);
             }
             // 防御（写端损坏 / 混版残留）：主 leg 的单值 `order_ref` 若不在数组里，补一个
             // 主 leg 槽，否则主 leg 的重放回报会走「新 leg」路径、聚合会少算一个 leg。
-            const std::string primary_ref = normalize_order_ref(std::string(o.order_ref));
-            if (!primary_ref.empty() && find_leg_slot(parent, primary_ref) == nullptr) {
-                LegSlot slot;
-                slot.order_ref = primary_ref;
-                slot.position_effect = o.leg_effect();
-                slot.planned_volume = o.base.volume;
-                slot.report = o;
-                slot.has_report = true;
-                f.leg_to_parent_[leg_key(o.base.order_id, primary_ref)] = o.base.order_id;
-                parent.legs.push_back(std::move(slot));
+            if (!normalize_order_ref(std::string(o.order_ref)).empty() &&
+                find_leg_slot(parent, normalize_order_ref(std::string(o.order_ref))) == nullptr) {
+                f.add_leg_slot(parent, std::string(o.order_ref), o.leg_effect(), o.base.volume, o,
+                               /*has_report=*/true);
             }
         } else {
             // 单值键路径（老版本写端的行 / 单 leg 父单）：主 leg 槽 = 聚合行本身。
-            const std::string ref = normalize_order_ref(std::string(o.order_ref));
-            if (!ref.empty()) {
-                LegSlot slot;
-                slot.order_ref = ref;
-                slot.position_effect = o.leg_effect();
-                slot.planned_volume = o.base.volume;
-                slot.report = o;
-                slot.has_report = true;
-                f.leg_to_parent_[leg_key(o.base.order_id, ref)] = o.base.order_id;
-                parent.legs.push_back(std::move(slot));
-            }
+            f.add_leg_slot(parent, std::string(o.order_ref), o.leg_effect(), o.base.volume, o,
+                           /*has_report=*/true);
         }
         f.note_latest_parent(parent.row);
     }
@@ -159,6 +139,43 @@ OrderRecord ReportFilter::leg_row_from_ext(const OrderRecord& parent, const Orde
     row.update_time = leg.update_time;
     row.is_external = parent.is_external;
     return row;
+}
+
+void ReportFilter::add_leg_slot(ParentEntry& parent,
+                                const std::string& order_ref,
+                                DzPositionEffect position_effect,
+                                int32_t planned_volume,
+                                const OrderRecord& report,
+                                bool has_report) {
+    LegSlot slot;
+    slot.order_ref = normalize_order_ref(order_ref);
+    if (slot.order_ref.empty()) {
+        // 无 OrderRef = 没有 leg 身份：建槽只会造出撤不掉、去重命不中的幽灵 leg。
+        // 单值路径旧行为本就不建槽；数组里出现空 ref 属损坏数据，统一跳过比造幽灵槽安全
+        // （三条装载路径因此口径一致）。
+        return;
+    }
+    slot.position_effect = position_effect;
+    slot.planned_volume = planned_volume;
+    slot.report = report;
+    slot.has_report = has_report;
+    leg_to_parent_[leg_key(parent.row.base.order_id, slot.order_ref)] = parent.row.base.order_id;
+    parent.legs.push_back(std::move(slot));
+}
+
+std::vector<OrderLegRecord> ReportFilter::detach_legs(const ParentEntry& parent) {
+    return parent.row.legs;
+}
+
+void ReportFilter::reattach_legs(ParentEntry& parent, std::vector<OrderLegRecord> legs) {
+    // 只有在 leg 槽存在时才有意义：没有槽 = 没有可复算的明细，保持整行覆盖后的空数组。
+    if (!parent.legs.empty()) {
+        parent.row.legs = std::move(legs);
+    }
+}
+
+bool ReportFilter::leg_slot_terminal(const LegSlot& slot) noexcept {
+    return slot.has_report && is_terminal_order_status(slot.report.base.status);
 }
 
 ReportFilter::ParentEntry& ReportFilter::upsert_parent(int64_t order_id) {
@@ -196,9 +213,7 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     const int64_t kept_update_time = entry.row.update_time;
     const int64_t kept_insert_time = entry.row.insert_time;
     const std::int32_t kept_canceled = entry.row.volume_canceled;
-    // leg 明细由 leg 槽派生：已有计划集时保留旧数组，否则「seed → 下一次聚合刷新」之间若有
-    // 一次落库（均价刷新等），会把 `orders.ext.legs` 抹空、重启后 N-1 个 leg 的坐标丢失。
-    std::vector<OrderLegRecord> kept_legs = entry.row.legs;
+    std::vector<OrderLegRecord> kept_legs = detach_legs(entry);
 
     entry.row = parent;
     // 父单 `volume` 是**原始委托量**（ADR 0067 决策 2），seed 时就是权威值，后续 leg 量不覆盖它。
@@ -209,9 +224,7 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     entry.row.update_time = kept_update_time;
     entry.row.insert_time = kept_insert_time;
     entry.row.volume_canceled = kept_canceled;
-    if (!entry.legs.empty()) {
-        entry.row.legs = std::move(kept_legs);
-    }
+    reattach_legs(entry, std::move(kept_legs));
 }
 
 void ReportFilter::add_planned_leg(int64_t order_id, const PlannedLeg& leg) {
@@ -489,11 +502,9 @@ const OrderRecord& ReportFilter::accept_local_reject(const OrderRecord& rec, uin
     // 本地拒单，两者的事实都保留，父单行按拒单覆盖（本地拒单是终态，后续 leg 回报被终态吸收）。
     // 已有槽时同样保留 leg 明细数组：父单虽终态，重启后 CTP 重放这些 leg 仍要靠它识别成本地单
     // （否则每轮重启都多出 N-1 行「外部单」）。
-    std::vector<OrderLegRecord> kept_legs = parent.row.legs;
+    std::vector<OrderLegRecord> kept_legs = detach_legs(parent);
     parent.row = rec;
-    if (!parent.legs.empty()) {
-        parent.row.legs = std::move(kept_legs);
-    }
+    reattach_legs(parent, std::move(kept_legs));
     // 本地拒单没有 leg：撤单量 = 全量（与既有 reject_order 的 volume_canceled 口径一致）。
     if (parent.legs.empty()) {
         parent.row.volume_canceled = rec.base.volume;
@@ -568,11 +579,11 @@ std::vector<OrderRecord> ReportFilter::active_orders(int32_t trading_day) const 
     std::vector<OrderRecord> result;
     for (const auto& [id, entry] : parents_) {
         for (const LegSlot& slot : entry.legs) {
-            OrderRecord leg = slot.has_report ? slot.report : synthesize_leg_row(entry, slot);
-            if (leg.base.date != trading_day) {
+            if (leg_slot_terminal(slot)) {
                 continue;
             }
-            if (is_terminal_order_status(leg.base.status)) {
+            OrderRecord leg = slot.has_report ? slot.report : synthesize_leg_row(entry, slot);
+            if (leg.base.date != trading_day) {
                 continue;
             }
             result.push_back(std::move(leg));
@@ -589,10 +600,24 @@ std::optional<std::vector<std::string>> ReportFilter::active_leg_refs(int64_t or
     }
     std::vector<std::string> refs;
     for (const LegSlot& slot : it->second.legs) {
-        // 未回报的计划 leg 视为未终态（SUBMITTING，柜台侧可能已被受理）。
-        if (slot.has_report && is_terminal_order_status(slot.report.base.status)) {
+        if (leg_slot_terminal(slot)) {
             continue;
         }
+        if (!slot.order_ref.empty()) {
+            refs.push_back(slot.order_ref);
+        }
+    }
+    return refs;
+}
+
+std::vector<std::string> ReportFilter::known_leg_refs(int64_t order_id) const {
+    std::vector<std::string> refs;
+    const auto it = parents_.find(order_id);
+    if (it == parents_.end()) {
+        return refs;
+    }
+    refs.reserve(it->second.legs.size());
+    for (const LegSlot& slot : it->second.legs) {
         if (!slot.order_ref.empty()) {
             refs.push_back(slot.order_ref);
         }

@@ -175,6 +175,13 @@ public:
     ///   全集，保守尝试而不是拒绝撤单）。
     [[nodiscard]] std::optional<std::vector<std::string>> active_leg_refs(int64_t order_id) const;
 
+    /// 该父单在基准里**有 leg 槽**的归一化 `order_ref` 列表（含已终态 leg）。
+    ///
+    /// 撤单侧的防御判据（#583 审查收敛）：{@link active_leg_refs} 只给未终态 leg，调用方还要
+    /// 能区分「这条 leg 终态所以跳过」（正常）与「基准根本没有这条 leg」（状态未知，不能静默
+    /// 漏撤）。`known_leg_refs` 给出后者。
+    [[nodiscard]] std::vector<std::string> known_leg_refs(int64_t order_id) const;
+
     /// 基准中该 `order_id` 的**父单聚合行**；不存在 = nullptr.
     /// `volume` = 原始委托量、`volume_traded` = Σ leg 成交、`status` = 聚合状态（ADR 0067 决策
     /// 2）。
@@ -237,6 +244,27 @@ private:
     /// 找该 `order_ref` 的 leg 槽；未登记返回 nullptr。
     static LegSlot* find_leg_slot(ParentEntry& parent, const std::string& order_ref);
     static const LegSlot* find_leg_slot(const ParentEntry& parent, const std::string& order_ref);
+
+    /// leg 槽是否已终态（未回报的计划 leg 视为**未**终态：柜台侧可能已被受理）。
+    /// `active_orders` 与 `active_leg_refs` 共用这一份判据，避免两处各写一次终态口径。
+    [[nodiscard]] static bool leg_slot_terminal(const LegSlot& slot) noexcept;
+
+    /// 给父单追加一条 leg 槽（`load` 的三条路径共用：数组逐 leg / 主 leg 补槽 / 单值回落）。
+    /// 归一化 `order_ref`、登记 leg 去重键、按 `has_report` 建槽。
+    void add_leg_slot(ParentEntry& parent,
+                      const std::string& order_ref,
+                      DzPositionEffect position_effect,
+                      int32_t planned_volume,
+                      const OrderRecord& report,
+                      bool has_report);
+
+    /// 整行覆盖 `parent.row` 前取出 leg 明细，覆盖后用 {@link reattach_legs} 恢复。
+    ///
+    /// 明细由 leg 槽派生（下一次 `refresh_parent_aggregate` 会重建），但覆盖与那次刷新之间若
+    /// 发生一次落库（均价刷新等），`orders.ext.legs` 会被写空 → 重启后 N-1 个 leg 的撤单坐标
+    /// 与重放识别一起丢失。两处整行覆盖（`seed_parent` / `accept_local_reject`）共用本对函数。
+    [[nodiscard]] static std::vector<OrderLegRecord> detach_legs(const ParentEntry& parent);
+    static void reattach_legs(ParentEntry& parent, std::vector<OrderLegRecord> legs);
 
     /// 用全部 leg 槽重算聚合行（调用 `aggregate_parent_status`）。不分配 seq。
     void refresh_parent_aggregate(ParentEntry& parent);

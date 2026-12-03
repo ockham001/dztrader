@@ -81,8 +81,10 @@ enum class CancelOutcome : uint8_t {
     /// 该父单有未终态 leg，且全部撤单请求都已发出（柜台受理与否见 ORDER_REPORT）。
     AllSent = 0,
     /// 该父单有未终态 leg，但**不是全部**请求都发了出去：某条 leg 缺定位上下文 / 定位字段
-    /// 不可用 / `ReqOrderAction` 返回非 0。含「一条都没发出去」——它同样表示「有可撤的 leg
-    /// 但没能全部发出去」，需要的运维动作与部分发出相同（查日志），因此不单列第四态。
+    /// 不可用 / `ReqOrderAction` 返回非 0 / 执行环境缺失（`api_` 为空）。含「一条都没发出去」
+    /// ——它同样表示「有可撤的 leg 但没能全部发出去」，需要的运维动作与部分发出相同（查日志），
+    /// 因此不单列第四态。**不要把这类环境故障归进 `NothingToCancel`**：那会把「该撤没撤成」
+    /// 记成「本来就没得撤」，调用方（TdApi）的日志级别与排查信号会一起丢失。
     PartiallySent = 1,
     /// 没有可撤的 leg：会话未就绪 / 订单未登记（外部单）/ 全部 leg 已终态 /
     /// 基准里没有该父单且无任何定位上下文。属正常竞态（用户点撤单时单已成交/已撤）。
@@ -407,6 +409,32 @@ public:
     /// 注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
     void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
         order_ref_map_.insert_cancel_context(order_id, ctx);
+    }
+    /// 测试夹具专用：该父单已登记的 leg 撤单上下文 `OrderRef` 列表（登记顺序）。
+    ///
+    /// 为什么需要（#583 AC）：重启后 3 leg 的撤单请求走**方式 A**，而方式 A 的请求按契约
+    /// 不带 `OrderRef`（会话级字段不得混进方式 A）——「三条请求的 `OrderRef` 各不相同」这条
+    /// AC 在线上报文层只能表现为「三条 `OrderSysID` 各不相同」。leg 身份的另一半（每条 leg
+    /// 自己的 `OrderRef` 各占一条、互不覆盖）在这一层断言，两层合起来才等于 AC 的本意。
+    std::vector<std::string> cancel_leg_refs_for_test(DzOrderId order_id) const {
+        const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
+        std::vector<std::string> refs;
+        if (contexts != nullptr) {
+            refs.reserve(contexts->size());
+            for (const CancelContext& ctx : *contexts) {
+                refs.push_back(ctx.order_ref);
+            }
+        }
+        return refs;
+    }
+    /// 测试夹具专用：注入会话级 `FrontID` / `SessionID`（方式 B 撤单定位）。
+    ///
+    /// 生产由登录响应写入；无柜台环境的用例要覆盖「刚提交、回报未到 → 方式 B 撤单」只能
+    /// 显式注入——否则 front/session 恒 0，方式 B 永远不可用，多 leg 撤单在**会话内**的
+    /// 「逐 leg 各发一次」就没有可证伪的观察面（只能靠 seed 上下文的旁路）。
+    void set_session_ids_for_test(int32_t front_id, int32_t session_id) {
+        session_front_id_ = front_id;
+        session_session_id_ = session_id;
     }
     /// 测试夹具专用：驱动生产 `load_trading_day_baseline()`（会话须先 `set_trading_day`）。
     ///

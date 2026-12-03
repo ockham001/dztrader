@@ -1619,12 +1619,6 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
                     account_id_, order_id);
         return CancelOutcome::NothingToCancel;
     }
-    if (api_ == nullptr && !order_action_send_hook_) {
-        SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={}", account_id_,
-                     order_id);
-        return CancelOutcome::NothingToCancel;
-    }
-
     // 候选 leg = 该父单**未终态** leg（#583 / ADR 0067 决策 5）：撤单 = 逐 leg 各发一次请求。
     // 已终态 leg 跳过是正常路径（用户点撤单时该 leg 已成交/已撤），不占柜台撤单流控。
     //
@@ -1646,12 +1640,42 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
         for (const CancelContext& ctx : *contexts) {
             leg_refs.push_back(normalize_order_ref(ctx.order_ref));
         }
+    } else {
+        // 数据面防御（#583 审查收敛）：上下文里有、但过滤器**连槽都没有**的 leg 状态未知，
+        // 不能因为 active_leg_refs 没列它就静默漏撤（那会返回 AllSent 却少撤一条）。
+        // 过滤器有槽但已终态的 leg 才是正常跳过。
+        const std::vector<std::string> known = report_filter_->known_leg_refs(order_id);
+        for (const CancelContext& ctx : *contexts) {
+            const std::string ref = normalize_order_ref(ctx.order_ref);
+            if (ref.empty()) {
+                continue;
+            }
+            if (std::find(leg_refs.begin(), leg_refs.end(), ref) != leg_refs.end()) {
+                continue;
+            }
+            if (std::find(known.begin(), known.end(), ref) != known.end()) {
+                continue;  // 已终态：正常跳过，不占柜台撤单流控
+            }
+            SPDLOG_WARN(
+                "td cancel_order leg missing from report filter, attempt anyway | account={} "
+                "order_id={} order_ref={}",
+                account_id_, order_id, ref);
+            leg_refs.push_back(ref);
+        }
     }
     if (leg_refs.empty()) {
         // 全部 leg 已终态: 正常竞态（单已被成交/撤销吃掉）。不发送、不报错。
         SPDLOG_INFO("td cancel_order has no active leg | account={} order_id={} legs={}",
                     account_id_, order_id, contexts->size());
         return CancelOutcome::NothingToCancel;
+    }
+    // 执行环境缺失放在「无可撤」之后判断：全 leg 已终态时根本没东西可发，不应因 api_ 缺失
+    // 报成「部分发出」。生产 Ready 态必有 api_，走到这里说明环境异常 —— 有可撤 leg 却一条都
+    // 发不出去 → PartiallySent（TdApi 据此打 WARN 而非 INFO，故障信号不丢）。
+    if (api_ == nullptr && !order_action_send_hook_) {
+        SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={} legs={}",
+                     account_id_, order_id, leg_refs.size());
+        return CancelOutcome::PartiallySent;
     }
 
     std::size_t sent = 0;

@@ -1050,6 +1050,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     // 判据在报文层（发送钩子捕获的 `CThostFtdcInputOrderField`），不是读规划结果。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
+    // 会话级 FrontID/SessionID（方式 B 撤单定位）：生产由登录响应写入，本夹具没有柜台。
+    // 不注入的话「刚提交、回报未到就撤单」只能走不到方式 B，多 leg 撤单的会话内路径不可测。
+    session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
@@ -1085,6 +1088,22 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     EXPECT_EQ(sent_orders_[0].field.VolumeTotalOriginal, 2);
     EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
     EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3);
+
+    // ②-b **刚提交、回报未到就撤单**（#583）：父单的 2 条 leg 各发一次撤单请求。
+    // 这一层钉的是 `place_order()` 真的按 leg 登记了定位上下文 —— 旧单槽实现下第 2 条 leg
+    // 会覆盖第 1 条，这里只会发出 1 条请求。（纯层「N 条互不覆盖」见
+    // td_account_session_pure_test。）
+    std::vector<std::string> cancel_refs;
+    session_->set_order_action_send_hook(
+        [&cancel_refs](CThostFtdcInputOrderActionField& f, int /*request_id*/) {
+            cancel_refs.emplace_back(f.OrderRef);
+            return 0;
+        });
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(req.order_id));
+    ASSERT_EQ(cancel_refs.size(), 2u)
+        << "cancelling the parent must reach every leg registered by place_order";
+    EXPECT_NE(cancel_refs[0], cancel_refs[1])
+        << "each cancel request locates its own leg (distinct OrderRef, method B)";
 
     // ③ 两条 leg 回报到达后，策略侧仍然只看到**一条**父单行（不是两行）。
     // 「已发出、未回报」的委托**不**入 `orders`：落库由回报驱动（#582 的本地预冻结只写
