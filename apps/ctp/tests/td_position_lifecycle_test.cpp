@@ -68,6 +68,7 @@
 #include "td/td_account_session.h"
 #include "td/td_events.h"
 #include "td/td_persist_writer.h"
+#include "instrument_row_fixture.h"
 #include "shm_frame_reader.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -293,25 +294,19 @@ protected:
 
     /// 一条合约查询响应行（`product_class` 决定套利/组合判定；缺省 = 普通期货）。
     /// 未登录会话里 `on_rsp_qry_instrument` 的数据行也会写进合约映射表（is_last 才要求
-    /// LoadingInstruments 状态），用它给会话注入 product_class。
+    /// LoadingInstruments 状态），用它给会话注入 product_class。字段集收敛在共享头
+    /// `instrument_row_fixture.h`（与 `td_place_order_validation_test` 共用，§5.4）；本文件
+    /// 只关心合约码 / 交易所 / product_class / request_id，其余取种子默认值。
     static OnRspQryInstrumentField instrument_row(const std::string& instrument,
                                                   const char* exchange_id,
                                                   char product_class = THOST_FTDC_PC_Futures,
                                                   int request_id = 0) {
-        OnRspQryInstrumentField f{};
-        CThostFtdcInstrumentField inst{};
-        std::strcpy(inst.InstrumentID, instrument.c_str());
-        std::strcpy(inst.ExchangeID, exchange_id);
-        std::strcpy(inst.InstrumentName, instrument.c_str());
-        std::strcpy(inst.ProductID, instrument.c_str());
-        inst.ProductClass = product_class;
-        inst.VolumeMultiple = 300;
-        inst.PriceTick = 0.2;
-        f.instrument = inst;
-        f.is_last = false;
-        f.request_id = request_id;
-        f.account_id = "acc1";
-        return f;
+        dztrader::ctp::test::InstrumentRowSeed seed;
+        seed.instrument = instrument;
+        seed.exchange_id = exchange_id;
+        seed.product_class = product_class;
+        seed.request_id = request_id;
+        return dztrader::ctp::test::make_instrument_row(seed);
     }
 
     /// 登记一条合约（会话据 product_class 判定套利/组合合约）。

@@ -71,6 +71,8 @@ CThostFtdcInstrumentField make_instrument_field() {
     f.MaxMarketOrderVolume = 500;
     f.OptionsType = 0;  // 非期权
     f.StrikePrice = 0.0;
+    f.IsTrading = 1;                                 // 缺省可交易 (#578 的合约表字段)
+    f.PositionDateType = THOST_FTDC_PDT_UseHistory;  // 柜台设置值, 只作诊断 (#578 不用它)
     std::strcpy(f.OpenDate, "20260119");
     std::strcpy(f.ExpireDate, "20260619");
     return f;
@@ -910,6 +912,134 @@ TEST(ToInstrumentRecordTest, MoneyDefaults) {
     EXPECT_DOUBLE_EQ(r.volume_step, 1.0);
     EXPECT_EQ(r.base_asset, "");
     EXPECT_EQ(r.is_inverse, 0);
+}
+
+// ============================================================================
+// to_instrument_brief (#578: 合约表扩字段)
+// ============================================================================
+
+TEST(ToInstrumentBriefTest, MapsEveryHotPathField) {
+    // 字段映射对照 CThostFtdcInstrumentField (third_party/ctp/*/ThostFtdcUserApiStruct.h):
+    // ProductID -> product_code, Min/MaxLimitOrderVolume + Min/MaxMarketOrderVolume ->
+    // 四个下单量, IsTrading -> is_trading, PriceTick/VolumeMultiple -> 同名 double。
+    auto f = make_instrument_field();
+    std::strcpy(f.InstrumentID, "rb2701");
+    std::strcpy(f.ExchangeID, "SHFE");
+    std::strcpy(f.ProductID, "rb");
+    f.VolumeMultiple = 10;
+    f.PriceTick = 1.0;
+    f.MinLimitOrderVolume = 2;
+    f.MaxLimitOrderVolume = 500;
+    f.MinMarketOrderVolume = 3;
+    f.MaxMarketOrderVolume = 600;
+    f.IsTrading = 1;
+
+    const InstrumentBrief b = to_instrument_brief(f);
+
+    EXPECT_EQ(b.exchange_id, "SHFE");
+    EXPECT_EQ(b.product_code, "rb");
+    EXPECT_DOUBLE_EQ(b.price_tick, 1.0);
+    EXPECT_DOUBLE_EQ(b.volume_multiple, 10);
+    EXPECT_EQ(b.min_limit_order_volume, 2);
+    EXPECT_EQ(b.max_limit_order_volume, 500);
+    EXPECT_EQ(b.min_market_order_volume, 3);
+    EXPECT_EQ(b.max_market_order_volume, 600);
+    EXPECT_EQ(b.product_class, DZ_PRODUCT_FUTURES);
+    EXPECT_TRUE(b.is_trading);
+    EXPECT_TRUE(b.split_today_yd) << "SHFE is in the today/yd split whitelist";
+}
+
+TEST(ToInstrumentBriefTest, SplitTodayYdIsExchangeWhitelistOnly) {
+    // ADR 0069 决策 6: split_today_yd = (ExchangeID ∈ {SHFE, INE}), 白名单而非「排除其余」。
+    // 未识别交易所按不支持处理 (false), 不靠「不认识就当普通交易所」猜。
+    struct Case {
+        const char* exchange_id;
+        bool split;
+    };
+    const Case cases[] = {
+        {"SHFE", true},  {"INE", true},   {"CFFEX", false}, {"DCE", false},
+        {"CZCE", false}, {"GFEX", false}, {"XYZ", false},   {"", false},
+    };
+    for (const auto& c : cases) {
+        auto f = make_instrument_field();
+        std::strcpy(f.ExchangeID, c.exchange_id);
+        EXPECT_EQ(to_instrument_brief(f).split_today_yd, c.split) << "exchange=" << c.exchange_id;
+    }
+}
+
+TEST(ToInstrumentBriefTest, SplitTodayYdDoesNotTrustPositionDateType) {
+    // ADR 0069 决策 6: PositionDateType 不在 CTP 文档「同交易所、每日更新」的字段集里,
+    // 属柜台设置值。两侧都取与交易所白名单**相反**的值: 若有人把判据写成 PositionDateType,
+    // 这两条断言会同时翻 —— 这正是本用例存在的意义。
+    auto shfe = make_instrument_field();
+    std::strcpy(shfe.ExchangeID, "SHFE");
+    shfe.PositionDateType = THOST_FTDC_PDT_NoUseHistory;  // 柜台声称不区分今昨
+    EXPECT_TRUE(to_instrument_brief(shfe).split_today_yd);
+
+    auto cffex = make_instrument_field();
+    std::strcpy(cffex.ExchangeID, "CFFEX");
+    cffex.PositionDateType = THOST_FTDC_PDT_UseHistory;  // 柜台声称区分今昨
+    EXPECT_FALSE(to_instrument_brief(cffex).split_today_yd);
+}
+
+TEST(ToInstrumentBriefTest, ZeroOrderVolumesStayZero) {
+    // 实测生产库 (.dztrader_dev/db/trade.db, 17465 条) 有柜台把市价单最小/最大量给 0
+    // (= 未提供/无限制)。映射层只搬运不猜默认值 —— 猜 1 会在风控打开后误拒合法委托。
+    auto f = make_instrument_field();
+    f.MinLimitOrderVolume = 0;
+    f.MaxLimitOrderVolume = 0;
+    f.MinMarketOrderVolume = 0;
+    f.MaxMarketOrderVolume = 0;
+    f.IsTrading = 0;
+
+    const InstrumentBrief b = to_instrument_brief(f);
+
+    EXPECT_EQ(b.min_limit_order_volume, 0);
+    EXPECT_EQ(b.max_limit_order_volume, 0);
+    EXPECT_EQ(b.min_market_order_volume, 0);
+    EXPECT_EQ(b.max_market_order_volume, 0);
+    EXPECT_FALSE(b.is_trading) << "CTP IsTrading == 0 means not tradable";
+}
+
+TEST(ToInstrumentBriefTest, OptionAndCombinationProductClass) {
+    // product_class 与 to_instrument_record 同源: AUTO 的 fail-closed 白名单靠它判定
+    // (ADR 0069 决策 11), 两张表若漂移会出现「持久化记录是期权、合约表当期货拆单」。
+    auto f = make_instrument_field();
+    f.ProductClass = THOST_FTDC_PC_Options;
+    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_OPTION);
+    f.ProductClass = THOST_FTDC_PC_Combination;
+    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_SPREAD);
+    f.ProductClass = static_cast<TThostFtdcProductClassType>('Z');
+    EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_UNKNOWN);
+}
+
+TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
+    // 两份映射（持久化记录 `to_instrument_record` / 合约表视图 `to_instrument_brief`）对同一
+    // CTP 字段必须给出相同结论。两条链各自维护（record 还要 GBK 转码 name，不适合互相派生），
+    // 因此用交叉用例钉住漂移：任何一边单独改字段赋值，这里都会红。
+    auto f = make_instrument_field();
+    std::strcpy(f.ExchangeID, "SHFE");
+    std::strcpy(f.ProductID, "rb");
+    f.PriceTick = 1.0;
+    f.VolumeMultiple = 10;
+    f.MinLimitOrderVolume = 2;
+    f.MaxLimitOrderVolume = 500;
+    f.MinMarketOrderVolume = 3;
+    f.MaxMarketOrderVolume = 600;
+    f.ProductClass = THOST_FTDC_PC_Options;
+
+    const dztrader::tdstore::InstrumentRecord record = to_instrument_record(f, "20260101");
+    const InstrumentBrief brief = to_instrument_brief(f);
+
+    EXPECT_EQ(brief.exchange_id, record.exchange_id);
+    EXPECT_EQ(brief.product_code, record.product_code);
+    EXPECT_DOUBLE_EQ(brief.price_tick, record.price_tick);
+    EXPECT_DOUBLE_EQ(brief.volume_multiple, record.volume_multiple);
+    EXPECT_EQ(static_cast<int32_t>(brief.product_class), record.product_class);
+    EXPECT_EQ(brief.min_limit_order_volume, record.min_limit_order_volume);
+    EXPECT_EQ(brief.max_limit_order_volume, record.max_limit_order_volume);
+    EXPECT_EQ(brief.min_market_order_volume, record.min_market_order_volume);
+    EXPECT_EQ(brief.max_market_order_volume, record.max_market_order_volume);
 }
 
 // ============================================================================

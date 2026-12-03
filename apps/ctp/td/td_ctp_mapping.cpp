@@ -9,6 +9,8 @@
 #include <dztrader/core/string_util.h>  // copy_string
 #include <dztrader/date_time/date.h>    // Date
 
+#include "td/td_position.h"  // parse_exchange_id (拆单交易所白名单, #578)
+
 namespace dztrader::ctp {
 
 // ============================================================================
@@ -570,6 +572,32 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
     r.update_day = update_day;
     // r.updated_at 由调用方置 epoch ms
     return r;
+}
+
+// ============================================================================
+// to_instrument_brief: CTP InstrumentField -> 合约表紧凑视图 (#578)
+// ============================================================================
+
+InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept {
+    InstrumentBrief b{};
+    b.exchange_id = f.ExchangeID;
+    b.product_code = f.ProductID;
+    b.price_tick = f.PriceTick;
+    b.volume_multiple = static_cast<double>(f.VolumeMultiple);
+    // 四个字段一一对应 (对照 ThostFtdcUserApiStruct.h 的 CThostFtdcInstrumentField):
+    // Min/MaxLimitOrderVolume = 限价单最小/最大下单量, Min/MaxMarketOrderVolume = 市价单。
+    // 0 原样保留 (实测生产库有 195/981 条市价单最小/最大量为 0 = 柜台未提供/无限制),
+    // 本层不猜默认值 —— 是否拦截由风控规则决定。
+    b.min_limit_order_volume = f.MinLimitOrderVolume;
+    b.max_limit_order_volume = f.MaxLimitOrderVolume;
+    b.min_market_order_volume = f.MinMarketOrderVolume;
+    b.max_market_order_volume = f.MaxMarketOrderVolume;
+    b.product_class = static_cast<DzProductClass>(product_class_from_ctp(f.ProductClass));
+    b.is_trading = f.IsTrading != 0;  // CTP TThostFtdcBoolType: 1 = 当前可交易
+    // ADR 0069 决策 6: 交易所能力在装载时算一次; 下单路径只读这个 bool。
+    // 白名单谓词在 td_position.h 单一真相源, 与本地持仓扣减共用 (避免两处硬写漂移)。
+    b.split_today_yd = is_today_yd_split_exchange(parse_exchange_id(f.ExchangeID));
+    return b;
 }
 
 // ============================================================================

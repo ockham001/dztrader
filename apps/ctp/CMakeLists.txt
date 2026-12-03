@@ -265,16 +265,19 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_position.cpp)
     endif()
     # td_ctp_mapping_test 需要 td_ctp_mapping.cpp (to_instrument_record 返回 tdstore 记录)
+    # + td_position.cpp (#578: to_instrument_brief 的交易所白名单复用 parse_exchange_id)
     # 仅依赖 CTP 头 struct 定义, 不链接 .lib; 但 tdstore 记录/migration 需链 dztdstore
     if(testname STREQUAL "td_ctp_mapping_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_ctp_mapping.cpp)
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_ctp_mapping.cpp td/td_position.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
     # td_order_plan_test 需要 td_order_plan.cpp (拆单规划纯函数, #576) + td_ctp_mapping.cpp
     # (断言 leg 的开平经映射层产出预期的 CombOffsetFlag)。与 mapping 测试同型: 只用 CTP 头
-    # struct 定义、不调 API; tdstore 记录需链 dztdstore。
+    # struct 定义、不调 API; tdstore 记录需链 dztdstore。td_position.cpp 供 #578 起
+    # td_ctp_mapping.cpp 的 parse_exchange_id 依赖。
     if(testname STREQUAL "td_order_plan_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_ctp_mapping.cpp)
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_ctp_mapping.cpp
+            td/td_position.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dztd_ctp_api)
     endif()
     # td_risk_gate_test 需要 td_risk_gate.cpp (纯逻辑, 不依赖 CTP)
