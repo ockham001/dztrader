@@ -50,6 +50,7 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include "common/ctp_events.h"
+#include "instrument_row_fixture.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
 #include "td/td_order_plan.h"
@@ -220,32 +221,25 @@ protected:
     /// 用它给 `place_order` 准备可查到的合约。`request_id` 必须匹配会话在途 id（未登录时 = 0）
     /// —— 不匹配的响应会被整条丢弃，`place_order` 就退化成「未知合约」拒单（恒真陷阱）。
     /// #578 起可指定品种代码 / 柜台 `PositionDateType`：四个下单量与 `IsTrading` 填固定值
-    /// （2 / 500 / 3 / 600），由合约表用例逐字段断言装载结果。
+    /// （2 / 500 / 3 / 600），由合约表用例逐字段断言装载结果。字段集收敛在共享头
+    /// `instrument_row_fixture.h`（与 `td_position_lifecycle_test` 共用，§5.4）。
     static OnRspQryInstrumentField instrument_row(
         const std::string& instrument,
         const char* exchange_id,
         double price_tick,
         const char* product_id = "IF",
         char position_date_type = THOST_FTDC_PDT_UseHistory) {
-        OnRspQryInstrumentField f{};
-        CThostFtdcInstrumentField inst{};
-        std::strcpy(inst.InstrumentID, instrument.c_str());
-        std::strcpy(inst.ExchangeID, exchange_id);
-        std::strcpy(inst.ProductID, product_id);
-        inst.ProductClass = THOST_FTDC_PC_Futures;
-        inst.VolumeMultiple = 300;
-        inst.PriceTick = price_tick;
-        inst.MinLimitOrderVolume = 2;
-        inst.MaxLimitOrderVolume = 500;
-        inst.MinMarketOrderVolume = 3;
-        inst.MaxMarketOrderVolume = 600;
-        inst.IsTrading = 1;
-        inst.PositionDateType = position_date_type;
-        f.instrument = inst;
-        f.is_last = false;
-        f.request_id = 0;
-        f.account_id = "acc1";
-        return f;
+        dztrader::ctp::test::InstrumentRowSeed seed;
+        seed.instrument = instrument;
+        seed.exchange_id = exchange_id;
+        seed.product_id = product_id;
+        seed.price_tick = price_tick;
+        seed.position_date_type = position_date_type;
+        seed.min_limit_order_volume = 2;
+        seed.max_limit_order_volume = 500;
+        seed.min_market_order_volume = 3;
+        seed.max_market_order_volume = 600;
+        return dztrader::ctp::test::make_instrument_row(seed);
     }
 
     /// 把会话摆到 Ready 并登记 `IF2506`（CFFEX，tick 可指定）—— `place_order` 完整准入链的
@@ -835,10 +829,48 @@ TEST_F(TdPlaceOrderValidationTest, UnrecognizedExchangeIsSplitDisabledAndCounted
         << "the per-load unrecognized-exchange count is the observable face of the ERROR log";
 }
 
+TEST_F(TdPlaceOrderValidationTest, UnrecognizedExchangeCountIsFlushedAtLoadEnd) {
+    // is_last 收口会记一条 ERROR 并清零计数。ERROR 行本身无日志断言设施（apps/ctp 没有
+    // log-capture 设施），计数归零是它的可观察面：漏清零会让下一次登录把本轮数字并进下一轮
+    // ERROR 日志。用「is_last 带错误」收口：走失败出口（不发起持仓查询），但 ERROR 汇总与
+    // 清零在状态判断之前执行。
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    int query_request_id = 0;
+    session_->set_instrument_send_hook([&query_request_id](CThostFtdcQryInstrumentField&, int id) {
+        query_request_id = id;
+        return 0;
+    });
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(query_request_id, 0) << "the instrument query must actually be sent";
+
+    auto row = instrument_row("xx2701", "NEWEX", 0.5, "xx");
+    row.request_id = query_request_id;  // 不匹配的响应会被整条丢弃（恒真陷阱）
+    session_->on_rsp_qry_instrument(row);
+    ASSERT_EQ(session_->unknown_exchange_rows_for_test(), 1);
+
+    OnRspQryInstrumentField last{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 31;
+    std::strcpy(info.ErrorMsg, "query failed");
+    last.rsp_info = info;
+    last.is_last = true;
+    last.request_id = query_request_id;
+    last.account_id = "acc1";
+    session_->on_rsp_qry_instrument(last);
+    flush_persist();
+
+    EXPECT_EQ(session_->unknown_exchange_rows_for_test(), 0)
+        << "the per-load unrecognized-exchange count must be flushed when the load ends";
+}
+
 TEST_F(TdPlaceOrderValidationTest, InstrumentAndHoldingMapsArePreReserved) {
     // #578: 两条装载期 map 在装载前按实测合约数（17465）同量级预留。未预留时默认构造的
     // `unordered_map` 只有 1 个桶，17465 条载入会反复 rehash；桶数是这条纯性能优化唯一
     // 可证伪的判据（没有业务可观察出口）。
+    //
+    // **白盒例外**：`bucket_count()` 是容器内部状态，正常不属可断言面（unit-test-standard
+    // §1.2）。这里断言它不是「测实现细节」而是 AC5 的直接判据——`reserve()` 没有行为出口，
+    // 换个容器或预设策略这段就没意义了，属为性能契约保留的显式白盒例外。
     constexpr std::size_t kMeasuredInstruments = 17465;  // .dztrader_dev/db/trade.db 实测
 
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);

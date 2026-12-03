@@ -1013,6 +1013,35 @@ TEST(ToInstrumentBriefTest, OptionAndCombinationProductClass) {
     EXPECT_EQ(to_instrument_brief(f).product_class, DZ_PRODUCT_UNKNOWN);
 }
 
+TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
+    // 两份映射（持久化记录 `to_instrument_record` / 合约表视图 `to_instrument_brief`）对同一
+    // CTP 字段必须给出相同结论。两条链各自维护（record 还要 GBK 转码 name，不适合互相派生），
+    // 因此用交叉用例钉住漂移：任何一边单独改字段赋值，这里都会红。
+    auto f = make_instrument_field();
+    std::strcpy(f.ExchangeID, "SHFE");
+    std::strcpy(f.ProductID, "rb");
+    f.PriceTick = 1.0;
+    f.VolumeMultiple = 10;
+    f.MinLimitOrderVolume = 2;
+    f.MaxLimitOrderVolume = 500;
+    f.MinMarketOrderVolume = 3;
+    f.MaxMarketOrderVolume = 600;
+    f.ProductClass = THOST_FTDC_PC_Options;
+
+    const dztrader::tdstore::InstrumentRecord record = to_instrument_record(f, "20260101");
+    const InstrumentBrief brief = to_instrument_brief(f);
+
+    EXPECT_EQ(brief.exchange_id, record.exchange_id);
+    EXPECT_EQ(brief.product_code, record.product_code);
+    EXPECT_DOUBLE_EQ(brief.price_tick, record.price_tick);
+    EXPECT_DOUBLE_EQ(brief.volume_multiple, record.volume_multiple);
+    EXPECT_EQ(static_cast<int32_t>(brief.product_class), record.product_class);
+    EXPECT_EQ(brief.min_limit_order_volume, record.min_limit_order_volume);
+    EXPECT_EQ(brief.max_limit_order_volume, record.max_limit_order_volume);
+    EXPECT_EQ(brief.min_market_order_volume, record.min_market_order_volume);
+    EXPECT_EQ(brief.max_market_order_volume, record.max_market_order_volume);
+}
+
 // ============================================================================
 // to_dz_trading_account
 // ============================================================================

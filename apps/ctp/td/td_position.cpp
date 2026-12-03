@@ -41,7 +41,7 @@ void close_side(PositionSide& s,
         s.today -= t.volume;
     } else if (t.position_effect == DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
         s.yd -= t.volume;
-    } else if (ex == Exchange::SHFE || ex == Exchange::INE) {
+    } else if (is_today_yd_split_exchange(ex)) {
         s.yd -= t.volume;  // SHFE/INE generic CLOSE 平昨
     } else {
         s.today -= t.volume;
@@ -72,6 +72,11 @@ Exchange parse_exchange_id(const char* id) noexcept {
     if (std::strcmp(id, "CZCE") == 0) return Exchange::CZCE;
     if (std::strcmp(id, "GFEX") == 0) return Exchange::GFEX;
     return Exchange::Unknown;
+}
+
+bool is_today_yd_split_exchange(Exchange exchange) noexcept {
+    // 白名单而非「排除其余」：未识别交易所落进这里按不支持处理（ADR 0069 决策 6）。
+    return exchange == Exchange::SHFE || exchange == Exchange::INE;
 }
 
 bool is_terminal_order_status(DzOrderStatus status) noexcept {

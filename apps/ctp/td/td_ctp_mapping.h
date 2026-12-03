@@ -199,8 +199,8 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
 /// std::string, 内联进合约表会撑到 ADR 0068 决策 5 实测的 3.5MB 量级); 本结构只放
 /// 「下单决策真的会读」的字段, 与 `to_instrument_record` 同源同字段。
 ///
-/// **尺寸预算**: `static_assert` 钉住 112B 上限 (本票交付 104B)。ADR 0068 决策 5 的 64B
-/// 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补
+/// **尺寸预算**: `static_assert` 钉住 104B 上限 (本票实测 104B; 任何新字段都会变红)。ADR 0068 决策
+/// 5 的 64B 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补
 /// `product_code` (32B)、四个下单量 (16B) 与两个 bool, 无法在不引入截断风险的前提下压成
 /// 定长 char[] —— `product_code` 是品种层配置的查找键, 静默截断会让配置查不到。**规则块
 /// 仍不进本结构** (#579 用 `const ResolvedRules*`, +8B), 那才是 ADR 实测的表膨胀来源。
@@ -214,7 +214,9 @@ struct InstrumentBrief {
     int32_t min_market_order_volume = 0;  ///< 市价单最小手数 (<=0 = 柜台未提供)
     int32_t max_market_order_volume = 0;  ///< 市价单最大手数 (<=0 = 无限制)
     DzProductClass product_class = DZ_PRODUCT_UNKNOWN;  ///< 套利/组合判定 (ADR 0049)
-    bool is_trading = false;                            ///< CTP IsTrading != 0 (合约当前是否可交易)
+    /// CTP `IsTrading != 0` 的**装载时刻快照**，不随盘中变化更新（契约 instrument §8 把
+    /// `IsTrading` 归为盘中动态数据、不入静态表）。消费方不得当实时状态用。
+    bool is_trading = false;
     /// 装载期预计算: 该交易所的平仓是否区分今昨 (ADR 0069 决策 6)。
     /// **下单热路径只读本字段, 零次交易所判断**; 白名单 `{SHFE, INE}` 为真, 其余
     /// (含未识别交易所) 为假 —— fail-closed, 不猜。
@@ -222,9 +224,11 @@ struct InstrumentBrief {
 };
 
 /// 结构尺寸守卫 (#578): 防止后续有人把规则块 / 大记录内联进合约表。
-/// 104B = 两个 std::string(各 32B) + 两个 double + 四个 int32 + int8 + 两个 bool(对齐后);
-/// 上限 112B 预留给 #579 的 `const ResolvedRules*` (+8B), **不是**允许再塞别的字段。
-static_assert(sizeof(InstrumentBrief) <= 112,
+/// 当前实测 104B = 两个 std::string(各 32B) + 两个 double + 四个 int32 + int8 + 两个 bool
+/// (对齐后; MSVC 与 libstdc++ 的 std::string 在 x64 均为 32B)。**任何新字段都会让这里变红** ——
+/// 加字段前先看 ADR 0068 决策 5 的实测代价。#579 的 `const ResolvedRules*` (+8B → 112B) 是
+/// 已登记的下一步, 落地时同步把上限抬到 112。
+static_assert(sizeof(InstrumentBrief) <= 104,
               "instrument brief must stay compact: inline rule blocks belong behind a pointer");
 
 /// CTP InstrumentField -> 合约表紧凑视图 (下单单热路径的静态规则子集).

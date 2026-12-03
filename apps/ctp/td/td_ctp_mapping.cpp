@@ -578,23 +578,6 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
 // to_instrument_brief: CTP InstrumentField -> 合约表紧凑视图 (#578)
 // ============================================================================
 
-namespace {
-
-/// AUTO 拆单的交易所白名单 (ADR 0069 决策 6): 只有 SHFE / INE 的平仓需要区分今昨。
-/// **白名单而非「排除其余」**: 未识别交易所落进 default 分支按不支持处理 (返回 false),
-/// 绝不靠「不认识就当普通交易所」猜 —— 猜错的代价是把平仓拆成开仓。
-bool requires_today_yd_split(const char* exchange_id) noexcept {
-    switch (parse_exchange_id(exchange_id)) {
-        case Exchange::SHFE:
-        case Exchange::INE:
-            return true;
-        default:
-            return false;
-    }
-}
-
-}  // namespace
-
 InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept {
     InstrumentBrief b{};
     b.exchange_id = f.ExchangeID;
@@ -612,7 +595,8 @@ InstrumentBrief to_instrument_brief(const CThostFtdcInstrumentField& f) noexcept
     b.product_class = static_cast<DzProductClass>(product_class_from_ctp(f.ProductClass));
     b.is_trading = f.IsTrading != 0;  // CTP TThostFtdcBoolType: 1 = 当前可交易
     // ADR 0069 决策 6: 交易所能力在装载时算一次; 下单路径只读这个 bool。
-    b.split_today_yd = requires_today_yd_split(f.ExchangeID);
+    // 白名单谓词在 td_position.h 单一真相源, 与本地持仓扣减共用 (避免两处硬写漂移)。
+    b.split_today_yd = is_today_yd_split_exchange(parse_exchange_id(f.ExchangeID));
     return b;
 }
 

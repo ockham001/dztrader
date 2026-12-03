@@ -29,6 +29,14 @@ enum class Exchange : int8_t {
 /// 从交易所代码字符串解析枚举. 未识别或 null 返回 Exchange::Unknown.
 Exchange parse_exchange_id(const char* id) noexcept;
 
+/// 该交易所的平仓是否区分今昨 (ADR 0069 决策 6 白名单: SHFE / INE).
+///
+/// **判据的唯一真相源**，两个消费方共用，避免白名单漂移：
+/// - 合约装载期据此预计算 `InstrumentBrief::split_today_yd`（下单路径只读 bool，零次判断）；
+/// - 本地持仓扣减据此决定 generic CLOSE 的今昨归属（SHFE/INE 平昨、其余先今后昨溢出）。
+/// 白名单而非「排除其余」：未识别交易所返回 false（按不支持处理，不猜）。
+bool is_today_yd_split_exchange(Exchange exchange) noexcept;
+
 /// 委托单是否终态 (全部成交/已撤销/拒单). 终态挂单不再冻结持仓.
 bool is_terminal_order_status(DzOrderStatus status) noexcept;
 

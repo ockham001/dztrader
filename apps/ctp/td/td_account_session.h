@@ -288,9 +288,10 @@ public:
     /// 测试夹具专用：读合约表的紧凑视图（#578）。
     ///
     /// 存在的唯一理由：`split_today_yd` 与四个下单量是**装载期预计算**的表内值，当前唯一
-    /// 写入路径是 `on_rsp_qry_instrument`；其读取方（AUTO 拆单 / 指检查风控）由 #580/#581
-    /// 接入。没有本出口，「值来自装载而非现场推导」只能靠读代码确认
-    /// （`docs/unit-test-standard.md` §1.1 判定的失效测试形态）。
+    /// 写入路径是 `on_rsp_qry_instrument`；其读取方由 #580（AUTO 单 leg）/#581（完整拆单）
+    /// 与 #584（风控接线与指令检查）接入。没有本出口，「值来自装载而非现场推导」只能靠读
+    /// 代码确认（`docs/unit-test-standard.md` §1.1 判定的失效测试形态）。消费方接入后应回收
+    /// 本出口，改从业务可观察面断言。
     /// @return 未装载该合约时返回 nullptr
     const InstrumentBrief* instrument_brief_for_test(
         const std::string& instrument_id) const noexcept;
@@ -706,6 +707,10 @@ private:
     void note_query_sent();
     /// 查询收口（响应 / 失败 / 超时）退出在途；幂等。
     void note_query_done();
+    /// 清零本轮「未识别交易所」装载统计（#578）。
+    /// 装载开始 / `is_last` 收口 / 断连三处共用 —— 两个成员字段手写三遍必然漂移，
+    /// 而「is_last 清零」漏一处会让计数跨登录累积、ERROR 日志报错数字。
+    void reset_unknown_exchange_stats() noexcept;
 
     // === 成员 ===
     std::string account_id_;

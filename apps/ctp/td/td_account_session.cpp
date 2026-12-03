@@ -171,6 +171,11 @@ void AccountSession::note_query_sent() { query_pacer_.note_sent(query_now()); }
 
 void AccountSession::note_query_done() { query_pacer_.note_done(); }
 
+void AccountSession::reset_unknown_exchange_stats() noexcept {
+    unknown_exchange_rows_ = 0;
+    unknown_exchange_first_.clear();
+}
+
 // === 运行期资金刷新（ADR 0055 / #458） ===
 void AccountSession::set_query_send_hook(QuerySendFn hook) { query_send_hook_ = std::move(hook); }
 
@@ -668,8 +673,7 @@ void AccountSession::on_front_disconnected(int reason) {
     // 清空合约表, 重连后 req_qry_instrument 重新填充 (C2 / #578)
     instrument_exchange_map_.clear();
     // #578: 未识别交易所统计随本轮装载一起作废（重连后重新装载重新统计）。
-    unknown_exchange_rows_ = 0;
-    unknown_exchange_first_.clear();
+    reset_unknown_exchange_stats();
     // I1: 清空缓冲回报, 防止重连后重放陈旧回报导致状态错乱
     buffered_orders_.clear();
     buffered_trades_.clear();
@@ -889,8 +893,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
             SPDLOG_ERROR(
                 "td instrument load has unrecognized exchange | account={} exchange={} rows={}",
                 account_id_, unknown_exchange_first_, unknown_exchange_rows_);
-            unknown_exchange_rows_ = 0;
-            unknown_exchange_first_.clear();
+            reset_unknown_exchange_stats();
         }
         // Ready 后无合约查询发起方 (定向刷新已退役, ADR 0014); 重复/迟到 is_last 一律忽略.
         if (state_machine_.state() != TdState::LoadingInstruments) {
@@ -1790,8 +1793,7 @@ void AccountSession::req_qry_instrument() {
     instrument_exchange_map_.reserve(kInstrumentReserve);
     holdings_.reserve(kInstrumentReserve);
     // #578: 未识别交易所统计按「本轮装载」重新开始（流控重试会重发全部合约行）。
-    unknown_exchange_rows_ = 0;
-    unknown_exchange_first_.clear();
+    reset_unknown_exchange_stats();
     // 终检发现 1: 发起时快照代际, 响应侧校验 (陈旧响应丢弃)
     query_gen_ = generation_;
     CThostFtdcQryInstrumentField qry{};
