@@ -4,6 +4,8 @@
 
 Accepted（2026-09-15）
 
+> 已被 [ADR 0071](0071-instrument-schema-v2.md)（2026-12-04，instruments 表 schema v2）部分取代：`product_code`（改名 `product_id` 并保留）与 `settle_cycle`（删除）两个字段的决定，以及决策 3 中 `listed_date` / `delisted_date` 两列的命名与 INTEGER 类型（改 `list_date` / `last_trade_date` + TEXT）。本 ADR 其余决策与句子全部保留（含「查询模型取代推送」「合约结构体退役」「`dz_db_query_instruments`」）——精确范围见 ADR 0071 的 Supersedes 段。
+
 ## Context
 
 合约信息此前由 td 网关在登录链路逐条广播 `DZ_FRAME_TD_INSTRUMENT`（payload = `DzInstrumentInfo`，504B 结构体），
