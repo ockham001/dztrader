@@ -4,15 +4,28 @@ on:
   push:
     branches: [main]
     # 纯文档改动不跑构建/测试（另由 docs.yml 跑轻量 docs 检查）；文档与代码混合提交仍跑全量
-    paths-ignore: &docs_only_paths
+    paths-ignore:
       - "docs/**"
       - "GLOSSARY.md"
       - "README.md"
       - "AGENTS.md"
       - "CONTRIBUTING.md"
       - "THIRD_PARTY_NOTICES.md"
+  # **pull_request 侧有意不设 paths-ignore**（#596）。
+  #
+  # 原因：required status check 依赖 workflow **一定产出**该 check。而被 path filter
+  # **整体跳过**的 workflow 不报任何 check，required check 会永久 pending —— PR 永远
+  # 无法合并。实测：纯文档 PR #591 只跑了 Docs 与 PR body guard 两个 workflow，
+  # ci.yml 完全没有 run。若把 `CI gate` 设为 required 而保留 paths-ignore，所有纯文档
+  # PR 都会被卡死。
+  #
+  # 代价可接受：纯文档 PR 现在会触发 ci.yml，但 `scripts/ci_scope.py` 会把它判为 fast
+  # → windows 整体跳过、linux 只跑 preflight（约 25s），总计约 1 分钟。这还顺带让文档
+  # PR 也过一遍 preflight 的 docs links 检查，比原来更严（原两次检查：docs.yml 一次）。
+  #
+  # `push` 侧保留 paths-ignore：main 上的 required check 无意义（required 只作用于 PR），
+  # 保留可省掉每次纯文档 merge 的全量 main CI。
   pull_request:
-    paths-ignore: *docs_only_paths
   # Windows 编译缓存预热（#133）：GitHub Actions 缓存按 ref 作用域，PR run 写入的缓存
   # 不能被其它 PR 复用；只有在默认分支上构建，PR 才能 restore 到。故 PR 侧只读缓存，
   # 由本定时任务 + workflow_dispatch + main push（#260）在 main 上写入（public 仓库
@@ -594,3 +607,96 @@ jobs:
       - name: Build (C++ + frontend dist)
         shell: pwsh
         run: .\scripts\build.ps1
+
+  # ============================================================
+  # PR 门禁聚合（#596）— required status check 的**唯一**上下文
+  # ============================================================
+  # 为什么需要这一层，而不是直接把 windows/linux 设成 required：
+  #
+  # GitHub 的规则是「required check 报 success / skipped / neutral 都算通过」。因此：
+  #   1. 直接 required `windows` 在 fast 模式下被 skip → 报 skipped → 算通过。表面上
+  #      符合预期，但它同时意味着「Windows 没跑」与「Windows 通过」不可区分。
+  #   2. 更危险的是反向：若将来有人把 `if:` 写错、或上游 needs 失败导致 Windows
+  #      **意外**跳过，required check 依然是绿的 —— 放行漏洞原封不动。
+  #
+  # 所以必须做**正向断言**：本 job 用 `scripts/ci_gate.py` 把「每个事件/mode 下每个
+  # 上游 job 的预期结论」写成白名单（矩阵唯一真相源在脚本里，含 --selftest），实际
+  # 结论 ≠ 预期即判红。本 job 自身 `if: always()` 且永远报 success/failure、从不
+  # skipped，因此可以安全地作为**唯一** required check。
+  #
+  # 为什么 `if: always()` 而不是 `!cancelled()`：needs 里有 job 失败时，默认的
+  # needs 传播会把本 job 也 skip 掉 —— 而 skipped 会被 GitHub 算作通过，等于最需要
+  # 拦住的场景（CI 红）反而放行。`always()` 保证本 job 一定运行、一定给结论。
+  #
+  # 关于 `always()` 的两条已知事实（都实测/查文档确认过，改这段前先读）：
+  #   1. **workflow 被取消时 `always()` 的 job 不会被取消、继续执行**（GitHub 文档
+  #      "workflow cancellation"：取消时服务端重新求值各 job 的 if，`always()` 为真
+  #      故继续跑）。这正是我们要的：取消的 workflow 若让 ci-gate 也 cancelled，
+  #      required check 会闪烁；让它跑完并如实报告上游的 cancelled，判定更明确。
+  #   2. GitHub 文档本身**建议**避免对可能 hang 的任务用 `always()`（举的例子是取源码），
+  #      推荐 `!cancelled()`。这里**不采纳**该建议，理由：`!cancelled()` 在 workflow
+  #      被取消时会让本 job skip → required check 报 skipped → **被算作通过**，等于
+  #      放行一份没验证完的提交。hang 的风险由 `timeout-minutes: 5` 兜住。
+  #
+  # 关于 `concurrency: cancel-in-progress: true`（PR 侧开启）与本 job 的交互：
+  # 同一 PR 再次 push 会取消旧 run，但 head sha 已变，required check 只针对新 sha，
+  # 旧 sha 上 cancelled 的 check 不参与判定。**真正的风险面是 re-run**：同一 sha 上
+  # 先 cancelled 后 success 会产生两个 check-run，GitHub 的 required 判定可能长期
+  # BLOCKED（社区已有多例 issue 记录此问题）。若遇到「CI 全绿但 PR 一直 BLOCKED」，
+  # 先查该 sha 上 ci-gate 是否并存 cancelled 与 success 两条记录；处置见
+  # docs/agents/ticket-closeout.md §5。
+  #
+  # 门禁覆盖面说明：本 job 只聚合 **ci.yml 内的 job**。两个独立 workflow 不在此聚合，
+  # 理由各不相同（勿用一条原理解释两个对象）：
+  #   - `docs.yml`（docs-only PR 的链接检查）：它**有** `paths:` 过滤，只在触及
+  #     docs/** 等文件时触发。被 path filter 整体跳过的 workflow 不报任何 check，
+  #     若直接 required 会让不涉及文档的 PR 永久 pending。
+  #   - `pr-body.yml`（正文 auto-close 守卫）：它**没有** path filter（所有 PR 都跑），
+  #     技术上可以 required；不纳入是因为它是**内容质量**检查而非构建/测试验证面，
+  #     且它的语义按 PR 事件（含 edited）判定、与 head commit 无关。如需强制，应
+  #     单独为它加一个 required 条目，而不是塞进本聚合。
+  ci-gate:
+    name: CI gate (required)
+    needs: [scope, windows, linux]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 聚合判定（#596）。--mode 只在 PR 上有意义：非 PR 事件下 scope job 被 skip、
+      # 其 outputs 为空串，脚本对非 PR 事件忽略 mode（与 ci_scope 的
+      # 「main push 永远全量」口径一致）。
+      #
+      # `needs.<job>.result` 的取值：success / failure / cancelled / skipped。
+      # 上游因 `if:` 为假而跳过 = skipped；因上游失败被 needs 传播而跳过 = skipped；
+      # 工作流被取消 = cancelled。后两者都会被脚本判红（预期矩阵里没有 cancelled）。
+      - name: Aggregate upstream conclusions
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ needs.scope.outputs.mode }}
+          # 三个开关决定「预期」而不是「实际」，来自事件负载：
+          #   CI_FULL  —— PR 是否带 ci-full 标签（逃生口，强制 Windows 跑，独立于 mode）
+          #   RUN_PERF —— workflow_dispatch 的 run_perf 输入（勾了才让 linux 跑基准）
+          CI_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}
+          RUN_PERF: ${{ inputs.run_perf }}
+          # 实际结论**整体**从 needs 上下文取，不逐个手写转发（#596 审查 W1）：
+          # 手写 `needs.a.result`、`needs.b.result`… 是同一事实的第三份拷贝，
+          # 将来往 ci-gate.needs 加 job 却忘了加一行 --result，就会静默漏判一条验证面。
+          # 用 toJSON(needs) 后新增 job 自动进入判定；矩阵里没有它则脚本 exit 2。
+          # （check_ci_gate_wiring.py 另在 preflight 里机械断言 needs 与矩阵一致。）
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 scripts/ci_gate.py --selftest
+          python3 scripts/ci_gate.py \
+            --event "$EVENT" \
+            --mode "$MODE" \
+            --ci-full "$CI_FULL" \
+            --run-perf "$RUN_PERF" \
+            --needs-json "$NEEDS_JSON"
