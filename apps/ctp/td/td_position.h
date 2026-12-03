@@ -105,6 +105,27 @@ public:
     /// 单笔活动委托单更新 (发单/成交推进/撤单). 终态或 OPEN 则移除冻结.
     SideChange apply_order(const ActiveOrderUpdate& order);
 
+    /// **本地预冻结**（#582）：发单时、回报到达前把该 leg 写进活动委托表。
+    ///
+    /// 语义与 `apply_order` 的「非终态」分支**完全一致**（同一 `is_close_effect` 白名单、
+    /// 同一 `order_ref` 键、同一 `recompute_frozen()`）：状态恒为 `SUBMITTING`、成交恒 0。
+    /// 因此回报到达时 `apply_order` 用真实成交量/状态**覆盖同一条记录**，冻结自动校正 ——
+    /// 部分成交后余量准确释放、终态后整条移除，都不需要额外代码。
+    ///
+    /// 与 `apply_order` 分成两个入口而不是复用它：预冻结没有**任何柜台回报**可依
+    /// （`status`/`volume_traded` 都是本地事实）；复用 `apply_order` 会让调用方被迫伪造一份
+    /// 看起来像回报的 `ActiveOrderUpdate`，日后一个「顺手把状态传对」的改动能静默把预冻结
+    /// 变成「按回报建冻结」。
+    ///
+    /// 开仓单不冻结（返回空变更）：多笔开仓必须能并发提交，互不占用可用量。
+    SideChange apply_pre_freeze(const ActiveOrderUpdate& order);
+
+    /// **撤销预冻结**（#582）：发单失败 / 柜台拒单时按 `order_ref` 删掉该条记录。
+    ///
+    /// 只删「该 leg 自己的记录」，不碰同父单其它 leg 的冻结 —— 多 leg 拆单里前序 leg 已
+    /// 真实发出，它们的冻结必须留着。未登记的 `order_ref` 是无操作（幂等）。
+    SideChange release_freeze(const std::string& order_ref);
+
     /// 用快照整体重建活动委托集合 (登录基准查询（含重连）后调用, 幂等).
     SideChange rebuild_active_orders(const std::vector<ActiveOrderUpdate>& orders);
 

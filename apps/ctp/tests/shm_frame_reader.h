@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,28 @@ inline std::vector<std::string> position_frame_instruments(
         out.emplace_back(view.payload<DzPositionInfo>().instrument_id);
     }
     return out;
+}
+
+/// 该合约该方向**最后一条** `DZ_FRAME_POSITION_INFO` 快照；`nullopt` = 一帧都没推。
+///
+/// 为什么需要它（#582）：冻结是纯增量的绝对态推送，同一批帧里同一 (合约, 方向) 可能出现
+/// 多次（预冻结 / 回报校正 / 释放）。断言「冻结此刻是多少」必须取最后一条，否则断言会
+/// 绑在中间态上。返回 `nullopt` 同时给了「一帧都没推」这个可证伪面——调用方据此区分
+/// 「冻结为 0」和「根本没有推送」。
+inline std::optional<DzPositionInfo> last_position_frame(
+    const std::vector<std::unique_ptr<std::byte[]>>& frames,
+    const std::string& instrument,
+    DzDirection dir) {
+    std::optional<DzPositionInfo> last;
+    for (const auto& frame : frames) {
+        const shm::FrameView view{frame.get()};
+        if (view.type() != DZ_FRAME_POSITION_INFO) continue;
+        const DzPositionInfo& pos = view.payload<DzPositionInfo>();
+        if (std::string(pos.instrument_id) == instrument && pos.direction == dir) {
+            last = pos;
+        }
+    }
+    return last;
 }
 
 /// 帧副本里的资金账户 id（`DZ_FRAME_TRADING_ACCOUNT`，按出现顺序）。
