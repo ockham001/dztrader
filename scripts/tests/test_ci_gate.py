@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""tests for scripts/ci_gate.py — required status check 的 fan-in 判定（#596）
+
+这些用例锁定的是**判定口径**，不是实现细节：主体通过**进程级** CLI 驱动
+（`python3 scripts/ci_gate.py ...`），断言真实 stdout、stderr 与退出码——因为
+脚本的唯一消费者是 ci.yml 的 ci-gate job，它看到的只有 CLI 契约。只测内部函数会
+放过「参数接线写错 / 退出码吞掉 / 输出混进 stderr」这类真实故障。
+
+同时锁定**内置 selftest 的断言数**（`ci_gate selftest: OK (N assertions)` 的 N）：
+内置 selftest 一旦因提前 return 只跑一半，这里会红。反向验证：把 `_selftest` 里
+某条 `expect` 删掉，`test_selftest_assertion_count_is_pinned` 立即红。
+
+## 为什么这个脚本比兄弟脚本更需要测试
+
+它是 main 的**唯一** required status check 的判定器。判错的方向是**双向**的：
+  - 太松 → 放行红 CI（#596 要堵的放行漏洞）；
+  - 太严 → 所有 PR 永久 pending，合并完全停摆。
+两种都停摆级，所以每个事件 / mode / 开关组合都要有用例。
+
+跑法（会被 preflight 的 unittest discovery 一起跑）：
+    python3 -m unittest discover -s scripts/tests -k ci_gate -v
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "ci_gate.py"
+WIRING = REPO_ROOT / "scripts" / "check_ci_gate_wiring.py"
+
+# 内置 selftest 的断言数（`ci_gate selftest: OK (N assertions)` 的 N）。
+# 改 `_selftest` 的断言数量时必须同步这里——这是「selftest 退化」的机械守卫。
+EXPECTED_SELFTEST_ASSERTIONS = 54
+
+
+def run(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+
+
+def run_wiring(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(WIRING), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+
+
+class SelftestTest(unittest.TestCase):
+    def test_selftest_passes(self) -> None:
+        r = run(["--selftest"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ci_gate selftest: OK", r.stdout)
+
+    def test_selftest_assertion_count_is_pinned(self) -> None:
+        """selftest 提前 return / 删断言时，这里必须红。"""
+        r = run(["--selftest"])
+        m = re.search(r"OK \((\d+) assertions\)", r.stdout)
+        self.assertIsNotNone(m, f"cannot parse assertion count from: {r.stdout!r}")
+        self.assertEqual(int(m.group(1)), EXPECTED_SELFTEST_ASSERTIONS)
+
+
+class GreenCasesTest(unittest.TestCase):
+    """每个事件 / mode / 开关组合的**通过**路径。"""
+
+    def assert_green(self, args: list[str]) -> None:
+        r = run(args)
+        self.assertEqual(r.returncode, 0, f"{args} -> rc={r.returncode}\n{r.stdout}{r.stderr}")
+        self.assertIn("ci-gate: OK", r.stdout)
+
+    def test_pr_full_all_success(self) -> None:
+        self.assert_green([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+        ])
+
+    def test_pr_fast_windows_skipped(self) -> None:
+        self.assert_green([
+            "--event", "pull_request", "--mode", "fast",
+            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=success",
+        ])
+
+    def test_pr_fast_with_ci_full_label_forces_windows(self) -> None:
+        """ci-full 是文档承诺的逃生口；打了标签 windows 必须跑且必须判绿（#596 B2）。"""
+        self.assert_green([
+            "--event", "pull_request", "--mode", "fast", "--ci-full", "true",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+        ])
+
+    def test_pr_full_with_ci_full_label(self) -> None:
+        self.assert_green([
+            "--event", "pull_request", "--mode", "full", "--ci-full", "true",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+        ])
+
+    def test_push_linux_only(self) -> None:
+        self.assert_green([
+            "--event", "push",
+            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=success",
+        ])
+
+    def test_schedule_warms_cache_only(self) -> None:
+        """schedule 只为预热 Windows 缓存，linux/skipped 是预期（#596 B1：原先误判为红）。"""
+        self.assert_green([
+            "--event", "schedule",
+            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=skipped",
+        ])
+
+    def test_dispatch_default_skips_linux(self) -> None:
+        self.assert_green([
+            "--event", "workflow_dispatch", "--run-perf", "false",
+            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=skipped",
+        ])
+
+    def test_dispatch_run_perf_runs_linux(self) -> None:
+        self.assert_green([
+            "--event", "workflow_dispatch", "--run-perf", "true",
+            "--result", "scope=skipped", "--result", "windows=skipped", "--result", "linux=success",
+        ])
+
+    def test_needs_json_is_accepted(self) -> None:
+        self.assert_green([
+            "--event", "pull_request", "--mode", "full",
+            "--needs-json",
+            '{"scope":{"result":"success","outputs":{"mode":"full"}},'
+            '"windows":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
+        ])
+
+
+class RedCasesTest(unittest.TestCase):
+    """每个**必须判红**的形态。判绿 = 放行漏洞。"""
+
+    def assert_red(self, args: list[str], expect_job: str) -> None:
+        r = run(args)
+        self.assertEqual(r.returncode, 1, f"{args} -> rc={r.returncode}\n{r.stdout}{r.stderr}")
+        self.assertIn("ci-gate: FAILED", r.stdout)
+        self.assertIn(f"{expect_job}:", r.stdout)
+
+    def test_pr_full_windows_unexpectedly_skipped(self) -> None:
+        """本脚本存在的核心理由：skipped 被 GitHub 算通过，必须由我们主动判红。"""
+        self.assert_red([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=success",
+        ], "windows")
+
+    def test_pr_fast_windows_unexpectedly_ran(self) -> None:
+        self.assert_red([
+            "--event", "pull_request", "--mode", "fast",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+        ], "windows")
+
+    def test_pr_fast_linux_failed(self) -> None:
+        """fast 只跳过 linux 内部的步骤；job 本身红必须拦住（preflight 是其验证面）。"""
+        self.assert_red([
+            "--event", "pull_request", "--mode", "fast",
+            "--result", "scope=success", "--result", "windows=skipped", "--result", "linux=failure",
+        ], "linux")
+
+    def test_pr_full_linux_failed(self) -> None:
+        self.assert_red([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=failure",
+        ], "linux")
+
+    def test_scope_failed(self) -> None:
+        self.assert_red([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=failure", "--result", "windows=success", "--result", "linux=success",
+        ], "scope")
+
+    def test_missing_job_result_is_red(self) -> None:
+        """没报告 ≠ 通过。"""
+        self.assert_red([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "linux=success",
+        ], "windows")
+
+    def test_cancelled_is_red(self) -> None:
+        self.assert_red([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "windows=cancelled", "--result", "linux=cancelled",
+        ], "windows")
+
+
+class UsageErrorTest(unittest.TestCase):
+    """参数/环境错误必须是 exit 2，不是 1（1 表示"判定失败"，语义不同）。"""
+
+    def assert_usage_error(self, args: list[str]) -> None:
+        r = run(args)
+        self.assertEqual(r.returncode, 2, f"{args} -> rc={r.returncode}\n{r.stdout}{r.stderr}")
+        self.assertIn("error:", r.stderr)
+
+    def test_missing_event(self) -> None:
+        self.assert_usage_error([])
+
+    def test_missing_mode_for_pull_request(self) -> None:
+        self.assert_usage_error([
+            "--event", "pull_request",
+            "--result", "scope=success", "--result", "windows=success", "--result", "linux=success",
+        ])
+
+    def test_unknown_event(self) -> None:
+        self.assert_usage_error(["--event", "release"])
+
+    def test_unknown_job(self) -> None:
+        """新增上游 job 却忘了更新矩阵 → 必须炸，不能静默忽略。"""
+        self.assert_usage_error([
+            "--event", "pull_request", "--mode", "full",
+            "--result", "scope=success", "--result", "windows=success",
+            "--result", "linux=success", "--result", "newjob=success",
+        ])
+
+    def test_malformed_result(self) -> None:
+        self.assert_usage_error(["--event", "push", "--result", "no-equals-sign"])
+
+    def test_duplicate_result(self) -> None:
+        self.assert_usage_error([
+            "--event", "push",
+            "--result", "scope=skipped", "--result", "scope=skipped",
+        ])
+
+    def test_bad_needs_json(self) -> None:
+        self.assert_usage_error(["--event", "push", "--needs-json", "not json"])
+
+    def test_needs_json_without_result_field(self) -> None:
+        self.assert_usage_error(["--event", "push", "--needs-json", '{"scope":{"outputs":{}}}'])
+
+    def test_bad_boolean(self) -> None:
+        self.assert_usage_error(["--event", "push", "--ci-full", "maybe"])
+
+
+class WiringTest(unittest.TestCase):
+    """check_ci_gate_wiring.py：三处定义一致性（漂移 = 全仓停摆）。"""
+
+    def test_selftest_passes(self) -> None:
+        r = run_wiring(["--selftest"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("selftest: OK", r.stdout)
+
+    def test_real_tree_is_consistent(self) -> None:
+        """真实树必须一致：脚本矩阵 == ci.yml 的 needs == ruleset context，且 PR 无 path filter。"""
+        r = run_wiring([])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("wiring: OK", r.stdout)
+
+    def test_gated_jobs_match_workflow_needs(self) -> None:
+        """直接断言 GATED_JOBS 与 ci.yml 的 ci-gate.needs 相同（不经由 wiring 脚本）。"""
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        import ci_gate  # noqa: E402
+
+        import yaml  # noqa: E402
+
+        ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        needs = ci["jobs"]["ci-gate"]["needs"]
+        if isinstance(needs, str):
+            needs = [needs]
+        self.assertEqual(set(ci_gate.GATED_JOBS), set(needs))
+
+    def test_ruleset_context_equals_ci_gate_name(self) -> None:
+        """required context 必须逐字等于 ci-gate 的 name，否则 required 永不 satisfy。"""
+        import json
+
+        import yaml  # noqa: E402
+
+        ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        gate_name = ci["jobs"]["ci-gate"]["name"]
+
+        ruleset = json.loads((REPO_ROOT / ".github/rulesets/main-protection.json").read_text(encoding="utf-8"))
+        contexts = [
+            c["context"]
+            for rule in ruleset["rules"]
+            if rule["type"] == "required_status_checks"
+            for c in rule["parameters"]["required_status_checks"]
+        ]
+        self.assertEqual(contexts, [gate_name])
+
+
+if __name__ == "__main__":
+    unittest.main()

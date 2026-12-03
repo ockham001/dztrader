@@ -290,6 +290,27 @@ check_ci_scope() {
     fi
 }
 
+check_ci_gate() {
+    # PR 门禁聚合判定（#596）：`ci.yml` 的 ci-gate job 用这份脚本把「每个事件 /
+    # mode / 开关组合下每个上游 job 的预期结论」与实测结论比对，它是 required status
+    # check 的唯一上下文。判定规则错了的后果是**双向**的：太松 = 放行红 CI（本票要堵
+    # 的漏洞），太严 = 所有 PR 永久 pending、合并完全停摆。
+    #
+    # 两步，缺一不可：
+    #   1) ci_gate.py --selftest：手写独立期望表 + 必红负例 + 「改坏矩阵必须可见」的
+    #      元断言。注意正例**不能**从被测矩阵派生（否则是同义反复，#596 审查 W3 实测
+    #      把矩阵改成 "succes" 后自测仍全绿）。
+    #   2) check_ci_gate_wiring.py：三处拷贝（脚本矩阵 / ci.yml 的 needs 与 name /
+    #      ruleset 的 required context）的一致性 + PR 触发无 path filter。这三处物理
+    #      分居三个文件无法互相推导，漂移的后果是全仓停摆级。
+    #
+    # 不跑真实判定：真实判定需要 needs 上下文，本地没有这个输入，编一个假的等于
+    # 「测我自己编的输入」。真实判定由 CI 的 ci-gate job 执行。
+    "$PYTHON" "$ROOT/scripts/ci_gate.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_ci_gate_wiring.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_ci_gate_wiring.py" || return $?
+}
+
 check_sysmon_metric_keys() {
     # 指标键集合检查器（#309 AC3）：同一份 15 键集合有 4 处数据副本（sysmon.h 的
     # SYSMON_METRIC_KEYS / 契约 sysmon §2.5 键列表 / TS 夹具 / webui 共享测试夹具
@@ -384,6 +405,7 @@ run_step "gate script arg parsing (#281)" check_script_args
 run_step "Windows CI budget bands (#267)" check_ci_budget
 run_step "orphan exports (#274)" check_orphan_exports
 run_step "ci scope fast path (#289)" check_ci_scope
+run_step "ci gate aggregation + wiring (#596)" check_ci_gate
 run_step "sysmon metric key set (#309)" check_sysmon_metric_keys
 run_step "push ticket discipline (#309)" check_push_ticket
 run_step "build identity (#515)" check_build_info

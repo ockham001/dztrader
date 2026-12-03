@@ -11,8 +11,9 @@ name: PR body guard
 # （`grep -c 'pull_request.body' .github/workflows/*.yml` = 0）。
 #
 # 为什么单独一个 workflow，而不是塞进 ci.yml / docs.yml 的 pull_request job：
-#   1. 两个现有 PR workflow 都有 `paths` 过滤——docs-only PR 只跑 docs.yml、代码 PR 只跑
-#      ci.yml，各放一处都会漏掉另一半；
+#   1. 这两个 workflow 的触发面不同——docs.yml 有 `paths` 过滤（只在触及文档时跑）、
+#      ci.yml 在 #596 之后 PR 侧无 path filter 但会按 ci_scope 走 fast/full，各放一处
+#      都会漏掉另一半（尤其 ci.yml 的默认 activity types 不含本检查要求的 `edited`）；
 #   2. 本检查必须在 **`edited`** 事件上也跑：PR 正文可以在创建后被改（补关键词 / 修词），
 #      ci.yml 的默认 activity types（opened/synchronize/reopened）看不到 body 变更；
 #      而把 `edited` 加进 ci.yml 会让改一行正文重跑全量 CI（≈20–45 分钟），明显不成比例。

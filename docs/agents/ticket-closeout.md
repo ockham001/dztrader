@@ -105,7 +105,7 @@
 - **push 用 `scripts/push-ticket.sh <issue> [-u origin <branch>]`，不要裸 `git push`**（#309 AC6）：它串行做四件事——`./scripts/check-push-scope.sh <issue>` → `python3 scripts/review_marker.py check <issue>` **严格判定**（该票任一轴无标记 / 标记 sha 与 HEAD 不一致 → **默认拒绝**，exit 3）→ `python3 scripts/md_lock_marker.py check <issue> --strict`（diff 触及 `apps/ctp/md/` 且无确认标记 → **拒绝**，见下条）→ `git push "$@"`。逃生口 `DZ_ALLOW_UNREVIEWED_PUSH=1` / `DZ_ALLOW_MD_LOCK=1`：拒绝时先打印缺失/不匹配的标记与当前 HEAD，再放行。**worktree / 非标准分支**或需要推多个 ref 的场合才退回裸 `git push`（并手工跑前三条命令确认）。背景：#297 是本波唯一违例——`git push` 距首个 `spawn_teammate` 仅 19 s，`pre-push` 的 warning 被无视，随后 `--force-with-lease` 产生第二个 CI run（19 min）。
 - **改 `apps/ctp/md/` 的票先写确认标记**（#480）：AGENTS §一硬门禁 1 的确认原先只有 opencode 的 permission 机器化（DSH 没有），且 #471 实测确认被留到实现全部完成之后、漏项靠审查抓出。用户确认后立刻跑 `python3 scripts/md_lock_marker.py write <issue>`（写 `.cache/lock/<issue>-md-lock.done`，gitignore）；标记不判 sha（确认通常早于首个 commit）。**确认要在动手前完成**，不是在 PR 前补。
 
-- 本仓用 PR 落地（`ci.yml` 只在 PR / main 触发）；main 有 GitHub ruleset `main-protection`（require PR、禁非快进、禁删除、`bypass_actors=[]`，admins 也无绕过）。payload 见 `.github/rulesets/main-protection.json`，查看/重建：`gh api repos/<owner>/<repo>/rulesets`、`gh api --method POST repos/<owner>/<repo>/rulesets --input .github/rulesets/main-protection.json`；仓库同时开启 `delete_branch_on_merge=true`。应急直推 main 需临时禁用 ruleset（`DZ_ALLOW_MAIN_PUSH=1` 只绕过本地 hook）。
+- 本仓用 PR 落地（`ci.yml` 只在 PR / main 触发）；main 有 GitHub ruleset `main-protection`（require PR、**required status check `CI gate (required)`（#596）**、禁非快进、禁删除、`bypass_actors=[]`，admins 也无绕过）。payload 见 `.github/rulesets/main-protection.json`，查看/重建：`gh api repos/<owner>/<repo>/rulesets`、`gh api --method POST repos/<owner>/<repo>/rulesets --input .github/rulesets/main-protection.json`；仓库同时开启 `delete_branch_on_merge=true`。应急直推 main 需临时禁用 ruleset（`DZ_ALLOW_MAIN_PUSH=1` 只绕过本地 hook）。
 - **push 分级**（[ADR 0036](../adr/0036-push-authorization-tiered-with-guardrails.md)，AGENTS 硬门禁的细化）：feature 分支 push / PR 创建更新免逐次确认，前置是本票门禁绿 + `check-push-scope` 通过 + 一轮修复一次 push；**合并 PR 到 main 仍需确认**（可按票或按波一次授权，且必须在开工/PR 创建时一次性提出——见 §5）；删除非本票分支、打 tag 逐次确认；**force push 禁止**（`pre-push` 非快进拦截 + `.opencode` deny）。本地 `.githooks/pre-push`、main ruleset 与 `.opencode` 权限是机器守卫。
 - **认证失败时先换通道，绝不往 URL 里塞凭据**（#265 复盘 #246）：SSH agent 会间歇性失效——同一个会话里 `Permission denied (publickey)` 可出现多次，而紧接着 `ssh -T git@github.com` 又是通的。此时正确做法是走 HTTPS：`setup.sh` 已装好 gh credential helper（全局不可写时回退仓库级），直接 `git push https://github.com/<owner>/<repo>.git HEAD:refs/heads/<branch>` 即可。**禁止** `git push https://user:<token>@github.com/...`：`-u` 会把 token 连同 upstream 一起写进 `.git/config`（#246 实际发生，事后需人工清理，且有泄漏风险）。若已误写：`git config branch.<branch>.remote origin` 覆盖回去，再用 `grep -rq "$(gh auth token)" .git` 确认无残留。
 - **实现完成即自动推进到本节，无需等用户口令**：门禁绿后直接 push → 建 PR → 起 CI 等待；#159 曾在「实现完成」处停下，需要用户催「进行收尾，可以推送」。唯一需确认的是 §5 合并 main、打 tag、删除非本票分支（ADR 0036）。
@@ -128,6 +128,20 @@ gh pr view <n> --json state,mergedAt,mergeCommit -q '.state, .mergedAt, .mergeCo
 git switch main && git pull --ff-only
 git merge-base --is-ancestor <merge-commit> main && echo merged
 ```
+
+- **`main` 有 required check（#596，⚠ **本票合并后需人工 apply ruleset 才生效**）：`CI gate (required)`**。它由 `ci.yml` 的 `ci-gate` job 报告，是唯一 required 上下文；判定规则在 `scripts/ci_gate.py`（矩阵 + `--selftest`，preflight 覆盖）。含义与操作后果：
+  - **合并被 GitHub 拦住时先看它**：`gh pr view <n> --json statusCheckRollup` 里该 check 为 `FAILURE` 表示上游 job 结论不符预期（脚本会逐条列出哪个 job、期望什么、实际什么），为 `PENDING` 表示 `ci-gate` 还没跑完或**根本没触发**。
+  - **`ci-gate` 报 `FAILURE` 时不要用 admin 权限绕过**——它判红意味着某条验证面实际没跑成（典型：`full` 模式下 Windows 意外 `skipped`，而 GitHub 会把 skipped 的 required check 算通过，这正是该 job 存在的理由）。先修红。
+  - **「CI 全绿但 PR 一直 BLOCKED」的处置**（#596 预警，社区有多例）：同一 head sha 上若 `ci-gate` 并存一条 `cancelled` 与一条 `success` 的 check-run，GitHub 的 required 判定可能长期不认 success。先取证：
+    ```bash
+    sha=$(gh pr view <n> --json headRefOid --jq '.headRefOid')
+    gh api "repos/{owner}/{repo}/commits/$sha/check-runs" \
+      --jq '.check_runs[] | select(.name=="CI gate (required)") | "\(.conclusion)\t\(.started_at)\t\(.id)"'
+    ```
+    若确认并存，处置顺序：① 优先**新 push 一个空提交**（换 sha，required 判定跟着走）；② 或对该 sha 重跑整条 workflow 让最新的 success 覆盖；③ 最后才是临时移除 required check（改回 ruleset 里删 `required_status_checks`），事后必须加回。**不要**用 admin 绕过合并。
+  - **#596 的落地顺序（硬性，反过来会让全仓停摆）**：① 先合并 `ci-gate` 代码（本 PR）；② 在 main 上跑一次，用 `gh api "repos/<owner>/<repo>/commits/main/check-runs" --jq '.check_runs[]|.name'` 确认 `CI gate (required)` 真实上报；③ 再 apply ruleset（`gh api --method PUT repos/<owner>/<repo>/rulesets/<id> --input .github/rulesets/main-protection.json`，或按 payload 重建）；④ 最后开 auto-merge（PATCH 仓库设置项 allow_auto_merge=true）。**顺序反了**（先 required 后合并代码）= 所有在途 PR 的 required 永远等不到、全面停摆。
+  - **`pull_request` 无 path filter**（#596 移除）：任何 PR 都会触发 `ci.yml`，纯文档 PR 走 fast（约 1 分钟）。这样 required check 一定产出——被 path filter 整体跳过的 workflow 不报 check，required 会永久 pending、PR 永远合不了。
+- **auto-merge（#596，⚠ 需人工开启仓库设置项 allow_auto_merge 后才可用）**：PR 建完即可 `gh pr merge <n> --auto --squash`，让 GitHub 在 required check 全绿后自动合并，人不必守着。`--auto` 在条件不满足时会一直等着，不会提前合并；撤回用 `gh pr merge <n> --disable-auto`。**注意**：`--auto` 仍需 merge method 与 ruleset 的 `allowed_merge_methods` 相容（当前 merge/squash/rebase 都允许）。
 
 - **PR 未 MERGED 前不得关闭 issue**。CI 绿 ≠ 已落地（本波 #91 关单 40 分钟后才合、#92 关单 5 小时后才合，期间 #93 合入造成冲突，收尾多解一次冲突 + 多跑两轮 CI）。
 - **合并授权：唯一默认形态是「开票/批准时预授权」（#309 AC1 修订 #289 AC2 / #284 AC3）**：用户在场时秒级答复；把**条件式授权**——「CI 绿 + 双轴审查通过即合并关单」，或「按票/按波一次授权」——写进 issue 正文的 `## 拍板记录` 段，实现会话据此**零提问**（#289 即此形态）。**「PR 创建后提问」是兜底，只用于开票时用户不在场**（提问窗口与 `wait-ci` 重叠，答案到达时 CI 还在跑，零关键路径代价）。开工时提问是**唯一没有并行工作可垫**的时点，`ask_user_question` 会阻塞整个回合：#284 实测提问 07:40:54 → 答复 08:04:32 = **1418s（26.5% 墙钟）**，其中 933s 纯 idle。「开工时问」仅限「预计本票无 CI / 无并行工作可垫」（例如纯文档票且下游已全部就绪）。**禁止把该问题留到 CI 绿之后才问**——#281 因此在 CI 全绿后才问，用户 6177s 后答复，等待占会话 49.6%（#252 同一问题在用户在场时 23s 内答复）。提问必须保留「**先不合并，我要自己看 PR**」选项；用户选此项时 issue 保持 open、不阻塞其它票（其它票照常开工）。**缺「拍板记录」会被机器报出**：`scripts/check_ledger.py` 规则 R4 对 open 且带 `ready-for-agent` 的票报警（`--strict` 升 error）——#294–#298 五票全部无该段、整波退回「PR 后提问」，阻塞合计 403 min = 43% 墙钟，纯文档约束已两次失效。
