@@ -323,7 +323,10 @@ check_ci_shards() {
     # shards.json 是 configure 产物：本步要求先跑过 setup。若缺失，脚本以 exit 2
     # 报错而不是静默跳过——静默跳过等于这道守卫消失。
     "$PYTHON" "$ROOT/scripts/check_ci_shards.py" --selftest || return $?
-    "$PYTHON" "$ROOT/scripts/check_ci_shards.py" || return $?
+    # --allow-missing：preflight 在 CI 里跑在 setup/configure **之前**（此时没有
+    # shards.json）。缺产物时明确报 SKIP 而非静默通过；CI 的 linux job 在 setup 之后
+    # 另跑一次不带该 flag 的调用，覆盖检查在那里真正生效。
+    "$PYTHON" "$ROOT/scripts/check_ci_shards.py" --allow-missing || return $?
 }
 
 check_sysmon_metric_keys() {

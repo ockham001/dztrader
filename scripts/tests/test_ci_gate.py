@@ -82,14 +82,18 @@ class GreenCasesTest(unittest.TestCase):
         self.assert_green([
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_pr_fast_windows_skipped(self) -> None:
         self.assert_green([
             "--event", "pull_request", "--mode", "fast",
             "--result", "scope=success", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=success",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_pr_fast_with_ci_full_label_forces_windows(self) -> None:
@@ -97,21 +101,27 @@ class GreenCasesTest(unittest.TestCase):
         self.assert_green([
             "--event", "pull_request", "--mode", "fast", "--ci-full", "true",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_pr_full_with_ci_full_label(self) -> None:
         self.assert_green([
             "--event", "pull_request", "--mode", "full", "--ci-full", "true",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_push_linux_only(self) -> None:
         self.assert_green([
             "--event", "push",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=success",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_schedule_warms_cache_only(self) -> None:
@@ -119,21 +129,27 @@ class GreenCasesTest(unittest.TestCase):
         self.assert_green([
             "--event", "schedule",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
 
     def test_dispatch_default_skips_linux(self) -> None:
         self.assert_green([
             "--event", "workflow_dispatch", "--run-perf", "false",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=skipped",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
         ])
 
     def test_dispatch_run_perf_runs_linux(self) -> None:
         self.assert_green([
             "--event", "workflow_dispatch", "--run-perf", "true",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=success",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ])
 
     def test_needs_json_is_accepted(self) -> None:
@@ -142,7 +158,7 @@ class GreenCasesTest(unittest.TestCase):
             "--needs-json",
             '{"scope":{"result":"success","outputs":{"mode":"full"}},'
             '"windows-plan":{"result":"success","outputs":{}},'
-            '"windows":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
+            '"windows":{"result":"success","outputs":{}},"windows-shard-reconcile":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
         ])
 
 
@@ -160,14 +176,18 @@ class RedCasesTest(unittest.TestCase):
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=success",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
         ], "windows")
 
     def test_pr_fast_windows_unexpectedly_ran(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "fast",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "windows")
 
     def test_pr_fast_linux_failed(self) -> None:
@@ -175,21 +195,27 @@ class RedCasesTest(unittest.TestCase):
         self.assert_red([
             "--event", "pull_request", "--mode", "fast",
             "--result", "scope=success", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=failure",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=failure",
         ], "linux")
 
     def test_pr_full_linux_failed(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=failure",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=failure",
         ], "linux")
 
     def test_scope_failed(self) -> None:
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=failure", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ], "scope")
 
     def test_missing_job_result_is_red(self) -> None:
@@ -203,7 +229,9 @@ class RedCasesTest(unittest.TestCase):
         self.assert_red([
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=cancelled",
- "--result", "windows=cancelled", "--result", "linux=cancelled",
+ "--result", "windows=cancelled",
+
+ "--result", "windows-shard-reconcile=cancelled", "--result", "linux=cancelled",
         ], "windows")
 
 
@@ -222,7 +250,9 @@ class UsageErrorTest(unittest.TestCase):
         self.assert_usage_error([
             "--event", "pull_request",
             "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success", "--result", "linux=success",
+ "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success", "--result", "linux=success",
         ])
 
     def test_unknown_event(self) -> None:
@@ -234,6 +264,8 @@ class UsageErrorTest(unittest.TestCase):
             "--event", "pull_request", "--mode", "full",
             "--result", "scope=success", "--result", "windows-plan=success",
  "--result", "windows=success",
+
+ "--result", "windows-shard-reconcile=success",
             "--result", "linux=success", "--result", "newjob=success",
         ])
 
@@ -264,7 +296,9 @@ class UsageErrorTest(unittest.TestCase):
         self.assert_usage_error([
             "--event", "push",
             "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped", "--result", "linux=succes",
+ "--result", "windows=skipped",
+
+ "--result", "windows-shard-reconcile=skipped", "--result", "linux=succes",
         ])
 
     def test_unknown_conclusion_in_needs_json(self) -> None:

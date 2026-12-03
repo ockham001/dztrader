@@ -43,13 +43,25 @@
 #
 # ⚠ 新增一个含测试的目录时，必须在这里给它分配一片 —— 否则 configure 直接失败。
 #    这是有意设计的：静默漏掉 = 那些测试永远不跑。
+# ⚠ 这里**不用** CACHE（#597 审查 W5）：`CACHE STRING` 一旦写入 CMakeCache 就不会
+# 因源文件改动而更新，于是「改了分片定义但 configure 不生效、shards.json 还是旧的」
+# —— 这个失败形态极隐蔽（不报错，只是分片没变），而它的后果是覆盖洞。
+# 用普通变量：每次 configure 都从本文件重新求值。若需要在命令行覆盖，用
+# `-DDZ_CI_SHARDS=...`（普通变量同样可被 -D 赋值）。
+# 清掉历史遗留的 CACHE 条目（旧版本曾把本变量声明成 CACHE STRING）。不清的话它会
+# 留在 CMakeCache.txt 里伪造一个"当前值"，误导后续排查；普通变量虽然会遮蔽它，
+# 但 `-DDZ_CI_SHARDS=...` 的语义会变得依赖 CMake 版本（-D 建 cache、普通变量遮蔽）。
+unset(DZ_CI_SHARDS CACHE)
+
 set(DZ_CI_SHARDS
     "webui|apps/webui"
     "sysmon-api|apps/sysmon+libs/strategy_api"
     "ctp-master|apps/ctp+apps/master"
-    "libs-rest|libs/core+libs/shm+libs/platform+libs/sysmonstore+libs/tdstore+libs/process+libs/log+strategies/demo+libs/trading"
-    CACHE STRING
-    "Windows CI shards for #597: semicolon-separated list of 'name|dir1+dir2' entries"
+    # 注意：**不要**把 `libs/trading` 列进来 —— 它没有任何测试目标。ctest 对
+    # 「目录存在但没有测试」返回 exit 8（`No tests were found!!!`），而 test.ps1
+    # 逐目录跑、任一红即整片红 → libs-rest 会永久红（#597 审查 N4 实测）。
+    # 它也不需要被列入：覆盖校验只要求「有测试的目录」被覆盖。
+    "libs-rest|libs/core+libs/shm+libs/platform+libs/sysmonstore+libs/tdstore+libs/process+libs/log+strategies/demo"
 )
 
 # dz_note_test_dir(<dir>) — 由 dz_add_test() 在每次登记测试目标时调用。
@@ -86,6 +98,13 @@ endfunction()
 function(dz_shards_write_json out_path)
     set(_all_dirs ${DZ_TEST_SOURCE_DIRS})
     list(SORT _all_dirs)
+
+    # 全部已登记的测试 target（用于把「非测试目标」区分出来）
+    set(_all_test_targets "")
+    foreach(_td IN LISTS DZ_TARGET_DIRS)
+        list(APPEND _all_test_targets ${DZ_TARGETS_${_td}})
+    endforeach()
+    list(REMOVE_DUPLICATES _all_test_targets)
 
     set(_names "")
     set(_owners "")
@@ -162,6 +181,45 @@ function(dz_shards_write_json out_path)
             "add them (or one of their ancestors) to DZ_CI_SHARDS in cmake/DzShards.cmake. "
             "leaving them uncovered means those tests NEVER run in CI while it stays green.")
     endif()
+
+    # ---- 收集每片的「非测试目标」（生产 exe / 工具 exe）----
+    #
+    # 为什么需要（#597 审查 B3）：分片用 `cmake --build --target <测试target>`，而
+    # `--target` **不构建 ALL 目标**。旧行为（无 --target）= ALL 会编译全部生产 TU
+    # （dztraderd / dzmd_ctp / dztd_ctp / dzweb / dzsysmon / stg_demo / test_worker…）。
+    # 若分片只构建测试 target：
+    #   1. 生产 exe 的入口 TU 永不编译 → **MSVC 编译期门禁失效**（AGENTS 硬门禁 3；
+    #      Linux job 拦不到 MSVC-only 失败），且 CI 全绿；
+    #   2. `test_worker`（无 add_dependencies，只靠 ALL 顺带产出）缺失 →
+    #      4 个 master 测试挂掉。
+    # 因此把每个目录下的**非测试**可执行目标也按目录归属导出，分片一并构建。
+    # 用 BUILDSYSTEM_TARGETS（目录属性）而不是 get_all_targets：后者是 3.30+ 且在
+    # script 模式下不可用；前者从 3.7 起就有，且只返回该目录直接定义的目标。
+    set(_all_extra_targets "")
+    set(_extra_target_dirs "")
+    foreach(_d IN LISTS _all_dirs)
+        if(NOT TARGET ${_d})
+            # 目录不是 target；用 DIRECTORY 属性需要该目录被 add_subdirectory 过。
+            # CMake 用「source dir 路径」定位目录属性。
+            get_property(_tgs DIRECTORY "${CMAKE_SOURCE_DIR}/${_d}" PROPERTY BUILDSYSTEM_TARGETS)
+            foreach(_t IN LISTS _tgs)
+                get_target_property(_type ${_t} TYPE)
+                # 只要可执行目标，且**排除**测试 target（它们已由 dz_add_test 登记）
+                if(_type STREQUAL "EXECUTABLE")
+                    list(FIND _all_test_targets ${_t} _is_test)
+                    if(_is_test EQUAL -1)
+                        list(APPEND _all_extra_targets ${_t})
+                        set(_extra_for_dir_${_d} "${_extra_for_dir_${_d}};${_t}")
+                        list(APPEND _extra_target_dirs "${_d}")
+                    endif()
+                endif()
+            endforeach()
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _all_extra_targets)
+    list(SORT _all_extra_targets)
+    list(REMOVE_DUPLICATES _extra_target_dirs)
+    list(SORT _extra_target_dirs)
 
     # ---- 校验：分片根之间不得有父子关系（否则子树的测试会被跑两遍） ----
     foreach(_a IN LISTS _owners)
@@ -249,6 +307,33 @@ function(dz_shards_write_json out_path)
                 list(APPEND _shard_targets ${DZ_TARGETS_${_td}})
             endif()
         endforeach()
+        # 追加该片各目录的**非测试可执行目标**（生产 exe / 工具）：分片用 --target
+        # 不会构建 ALL，不显式列出就会漏编译（见上方 B3 的说明）。
+        # 遍历**有生产目标的目录**（_extra_target_dirs），而不是只有测试目标的目录：
+        # 生产 exe 所在目录不一定有测试 target（例如某模块只有 main 没有 test）。
+        foreach(_td IN LISTS _extra_target_dirs)
+            set(_is_covered FALSE)
+            foreach(_root IN LISTS _dirs)
+                string(STRIP "${_root}" _root)
+                if(_td STREQUAL _root)
+                    set(_is_covered TRUE)
+                else()
+                    string(FIND "${_td}" "${_root}/" _pfx)
+                    if(_pfx EQUAL 0)
+                        set(_is_covered TRUE)
+                    endif()
+                endif()
+                if(_is_covered)
+                    break()
+                endif()
+            endforeach()
+            if(_is_covered)
+                set(_extra "${_extra_for_dir_${_td}}")
+                if(_extra)
+                    list(APPEND _shard_targets ${_extra})
+                endif()
+            endif()
+        endforeach()
         list(REMOVE_DUPLICATES _shard_targets)
         list(SORT _shard_targets)
         set(_targets_json "")
@@ -266,5 +351,6 @@ function(dz_shards_write_json out_path)
     get_filename_component(_out_dir "${out_path}" DIRECTORY)
     file(MAKE_DIRECTORY "${_out_dir}")
     file(WRITE "${out_path}" "${_json}")
-    message(STATUS "dz shards: wrote ${out_path} (4 shards)")
+    list(LENGTH _names _shard_count)
+    message(STATUS "dz shards: wrote ${out_path} (${_shard_count} shards)")
 endfunction()

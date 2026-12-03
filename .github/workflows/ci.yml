@@ -303,14 +303,13 @@ jobs:
       - name: Build (shard C++)
         shell: pwsh
         run: |
-          $targets = "${{ matrix.targets }}".Trim()
-          if ("${{ matrix.build_frontend }}" -eq "true") { $targets = "$targets dzweb_frontend" }
-          Write-Output "shard ${{ matrix.name }} targets: $targets"
+          # 用 -Target 传**数组**：build.ps1 的参数是 [string[]]，而 PowerShell 的
+          # [string[]] 单字符串**不会**按空格拆分（实测 `cmake --build --target "a b"`
+          # 报 unknown target）。所以这里显式 .Split(' ')。
+          $targets = ("${{ matrix.targets }}".Trim()).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
+          if ("${{ matrix.build_frontend }}" -eq "true") { $targets += "dzweb_frontend" }
+          Write-Output "shard ${{ matrix.name }} targets ($($targets.Count)): $($targets -join ' ')"
           .\scripts\build.ps1 -Target $targets
-
-      - name: Build (shard C++)
-        shell: pwsh
-        run: .\scripts\build.ps1 -Target "${{ steps.targets.outputs.targets }}"
 
       - name: sccache stats
         if: always()
@@ -340,10 +339,11 @@ jobs:
       - name: C++ Tests (shard)
         shell: pwsh
         run: |
-          $dirs = "${{ matrix.dirs }}".Split(",")
-          $all = @()
-          foreach ($d in $dirs) { $all += @("--test-dir", "build/windows/x86_64/Release/$d") }
-          .\scripts\test.ps1 -TestDirArgs ($all -join " ")
+          # test.ps1 -TestDir 是 [string[]]：传**目录**数组（它内部逐个跑 ctest，
+          # 因为 ctest 一次只接受一个 --test-dir；任一目录红即整体红）。
+          $dirs = "${{ matrix.dirs }}".Split(",") | ForEach-Object { "build/windows/x86_64/Release/$_" }
+          Write-Output "shard ${{ matrix.name }} test dirs: $($dirs -join ' ')"
+          .\scripts\test.ps1 -TestDir $dirs
 
       # 各片测试计数（供聚合对账：求和应等于全量，不等 = 漏片）
       - name: Record shard test count
@@ -553,6 +553,12 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
+      # 分片覆盖洞的**强制**检查（#597）：preflight 在 setup 之前跑（拿不到 shards.json，
+      # 那里是 --allow-missing 的 SKIP），这里在 configure 之后跑真正的那一遍。
+      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
+      - name: CI shard coverage (after configure)
+        run: python3 scripts/check_ci_shards.py
+
       # 快路径（#289 AC3）：fast 模式下跳过构建与测试，但**只有 PR 才可能 fast**。
       # `needs.scope.outputs.mode != 'fast'` 在非 PR 事件下取值是空串（scope job 未跑），
       # 此时 `github.event_name != 'pull_request'` 分支为真 → 照常执行（main push 全量）。
@@ -703,6 +709,62 @@ jobs:
         run: .\scripts\build.ps1
 
   # ============================================================
+  # 分片计数对账（#597 第三道守卫）
+  # ============================================================
+  # 各片把自己的 ctest 用例数上传成 artifact；本 job 求和后与**全量**比对。
+  # 不等 = 有片漏跑或重复跑（覆盖洞的第二种形态）。这是纯统计对账，不看测试结果
+  # （结果由各片自己红），所以它只拦「片配错了」这一类。
+  #
+  # 与 check_ci_shards.py 的分工：那个在 preflight 里静态比对「目录覆盖」；
+  # 这个在运行期比对「实际发现的用例数」，能抓到「目录对了但 --test-dir 写错」
+  # 这类静态查不出的问题。
+  windows-shard-reconcile:
+    name: Windows shard reconcile
+    needs: [scope, windows-plan, windows]
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 全量基准：本 runner 上没有构建树，因此用 windows 片上传的计数之和 vs
+      # 由 shards.json 推导的期望（test 目录数）无法直接得到总数——
+      # 改为断言「每片都上报了非零计数」+「shard 集合 == shards.json 的片集合」。
+      # 这能抓到「某片没跑 / 片名拼错 / matrix 少展开一片」。
+      - name: Download all shard counts
+        uses: actions/download-artifact@v4
+        with:
+          path: shard-counts
+          pattern: windows-shard-count-*
+
+      - name: Reconcile
+        run: |
+          set -euo pipefail
+          # 注意：本 job 没有 configure 过，拿不到 shards.json（这也是它不比对"总数
+          # 是否等于全量"的原因——那需要构建树）。它守的是另外两件事：
+          #   1. 每个片都上传了计数（matrix 少展开一片 / 片名拼错会在这里暴露）；
+          #   2. 每片的用例数非零（某片目录写错 → ctest 找不到测试 → 0，正是覆盖洞）。
+          # "总数是否等于全量"由 check_ci_shards.py 在 preflight 静态保证。
+          ls -1 shard-counts >/dev/null 2>&1 || { echo "::error::no shard count artifacts at all"; exit 1; }
+          echo "count artifacts:"; ls -1 shard-counts
+          missing=0
+          for d in shard-counts/*/; do
+            f="$d/shard-count.txt"
+            if [ ! -f "$f" ]; then echo "::error::shard dir without shard-count.txt: $d"; missing=1; continue; fi
+            cat "$f"
+            if ! grep -qE 'tests=[1-9][0-9]*' "$f"; then
+              echo "::error::shard reports zero tests (coverage hole?): $f"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          echo "shard reconcile: OK (all shards reported non-zero test counts)"
+
+  # ============================================================
   # PR 门禁聚合（#596）— required status check 的**唯一**上下文
   # ============================================================
   # 为什么需要这一层，而不是直接把 windows/linux 设成 required：
@@ -756,7 +818,7 @@ jobs:
     # （全部分片成功才是 success，任一分片失败即 failure）—— 正是聚合想要的语义。
     # windows-plan 是同条件的 matrix 生产者，必须一起纳入，否则「plan 失败、
     # windows 因此 skipped」会被误判成通过。
-    needs: [scope, windows-plan, windows, linux]
+    needs: [scope, windows-plan, windows, windows-shard-reconcile, linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

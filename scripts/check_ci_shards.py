@@ -294,6 +294,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--shards", help="path to shards.json (default: the build tree)")
     parser.add_argument("--ci", help="path to ci.yml (default: the repo's)")
     parser.add_argument("--selftest", action="store_true", help="run the built-in selftest")
+    parser.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="skip the coverage check when shards.json is absent (for offline preflight, "
+        "which runs BEFORE setup/configure in CI); the CI-specific step runs it after configure "
+        "without this flag, so the guard is never silently lost",
+    )
     parser.add_argument("--root", help="repository root (default: the script's repo)")
     args = parser.parse_args(argv)
 
@@ -307,6 +314,16 @@ def main(argv: list[str]) -> int:
     else:
         shards_path = next((root / c for c in DEFAULT_SHARDS_CANDIDATES if (root / c).exists()), None)
         if shards_path is None:
+            if args.allow_missing:
+                # preflight 在 CI 里跑在 setup/configure **之前**，此时没有 shards.json。
+                # 这一支不是"静默跳过"：它明确打印 SKIP 与原因，且 CI 的 linux job 在
+                # setup 之后另有一步不带 --allow-missing 的调用（覆盖检查在那里生效）。
+                print(
+                    "ci shards: SKIP (no shards.json yet — configure has not run; "
+                    "the CI step after setup enforces this check)",
+                    file=sys.stderr,
+                )
+                return 0
             print(
                 "error: shards.json not found in the build tree; run setup/configure first "
                 f"(looked for: {', '.join(DEFAULT_SHARDS_CANDIDATES)})",
