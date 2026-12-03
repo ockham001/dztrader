@@ -65,16 +65,20 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # ── Tag ref 上的缓存只读（#606）────────────────────────────────────
+      # 本 workflow 由 tag 触发（refs/tags/vX.Y.Z）。缓存按 ref 作用域，**tag ref 写入
+      # 的缓存永远无法被 main 或任何 PR 复用** —— 只会在配额里积成孤儿。
+      # 因此这里只 restore main 上写好的缓存，不写。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
           key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      - name: Cache npm packages
-        uses: actions/cache@v4
+      - name: Restore npm packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
@@ -197,16 +201,20 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # ── Tag ref 上的缓存只读（#606）────────────────────────────────────
+      # 本 workflow 由 tag 触发（refs/tags/vX.Y.Z）。缓存按 ref 作用域，**tag ref 写入
+      # 的缓存永远无法被 main 或任何 PR 复用** —— 只会在配额里积成孤儿。
+      # 因此这里只 restore main 上写好的缓存，不写。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
           key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/win-msvc-static') }}
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      - name: Cache npm packages
-        uses: actions/cache@v4
+      - name: Restore npm packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}

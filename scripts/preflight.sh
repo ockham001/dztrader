@@ -329,6 +329,21 @@ check_ci_shards() {
     "$PYTHON" "$ROOT/scripts/check_ci_shards.py" --allow-missing || return $?
 }
 
+check_ci_cache_writers() {
+    # 缓存写入门守卫（#606）：`actions/cache@v4` 没有只读开关，主 key 未命中就往
+    # **当前 ref** 写一份。缓存按 ref 作用域，于是 PR run（refs/pull/N/merge）写的
+    # 缓存，在 PR 合并、ref 删除后**永远无法被任何 run 命中**——不是"过期"，是
+    # "从未可用"。实测 PR #476 留下 932MB 死缓存（last_accessed_at == created_at），
+    # 当时整体配额已用 8.15GiB/10GiB。
+    #
+    # 判据：任何缓存写入都必须被证明「不会在 PR / tag ref 上执行」。PR 侧一律
+    # 用 actions/cache/restore（只还原），写入方只保留默认分支上的 job。
+    # 这是**静态**守卫：本票已把 ci.yml / release.yml 全部改完，但没人能保证下次
+    # 有人"顺手"加回一个 actions/cache@v4 —— 那会让死缓存无声地长回来。
+    "$PYTHON" "$ROOT/scripts/check_cache_writers.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_cache_writers.py" || return $?
+}
+
 check_sysmon_metric_keys() {
     # 指标键集合检查器（#309 AC3）：同一份 15 键集合有 4 处数据副本（sysmon.h 的
     # SYSMON_METRIC_KEYS / 契约 sysmon §2.5 键列表 / TS 夹具 / webui 共享测试夹具
@@ -425,6 +440,7 @@ run_step "orphan exports (#274)" check_orphan_exports
 run_step "ci scope fast path (#289)" check_ci_scope
 run_step "ci gate aggregation + wiring (#596)" check_ci_gate
 run_step "ci shards coverage (#597)" check_ci_shards
+run_step "ci cache writers (#606)" check_ci_cache_writers
 run_step "sysmon metric key set (#309)" check_sysmon_metric_keys
 run_step "push ticket discipline (#309)" check_push_ticket
 run_step "build identity (#515)" check_build_info

@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""check_cache_writers.py — GitHub Actions 缓存「写入门」守卫（#606）
+
+## 为什么需要
+
+`actions/cache@v4` **没有只读开关**：只要主 key 未命中，它就会往**当前 ref** 写一份。
+缓存按 ref 作用域（官方文档 "Cache scopes"：key + version + branch），于是：
+
+  PR run（ref = `refs/pull/N/merge`）写入的缓存，在 PR 合并、ref 被删除后，
+  **永远无法再被任何 run 命中** —— 它不是「过期」，而是「从未可用」。
+
+这不是理论风险。2026-12-03 实测（#606）：
+
+  conan2-Windows-29f4110d…  586MB  refs/pull/476/merge  last_accessed_at == created_at
+  conan2-Linux-f3fd4a59…    346MB  refs/pull/476/merge  last_accessed_at == created_at
+
+932MB 死缓存躺在 10GiB 配额里（当时整体用量 8.15GiB = 81%）。而配额是按仓库共享的
+——死缓存会挤掉真正有用的条目（LRU 淘汰不看 ref 死活）。
+
+Tag ref（`refs/tags/vX`）同理：tag 上写的缓存 main 和 PR 都 restore 不到。
+
+## 判据（只允许「默认分支及其他长效 ref」写缓存）
+
+一条缓存写入步骤合法，当且仅当它**不可能在 PR / tag run 上执行**。本脚本静态判定：
+
+  P1  每个 `uses: actions/cache@v4` 步骤，其 job 的 `if:` 必须排除 PR 与 tag；
+      或该步骤自身的 `if:` 排除 PR 与 tag。
+  P2  写入步骤不得出现在「只由 pull_request / tag 触发」的 workflow 里
+      （例如 release.yml 由 tags 触发 —— 其中任何写入都是孤儿）。
+
+「排除 PR/tag」的判定是保守的**白名单**：只认能证明安全的形态（见 SAFE_PREDICATES），
+其余一律报 finding。宁可误报让人显式确认，也不要漏报让死缓存重新长出来——误报的代价
+是看一眼注释，漏报的代价是配额被无声吃掉。
+
+## 为什么不用 PyYAML
+
+与 `check_ci_gate_wiring.py` 同理：preflight 在 CI 的 `pip install conan` **之前**运行，
+ubuntu-24.04 runner 没有 Python 的 PyYAML。引入它会给 preflight 增加一个新的依赖
+失败面。本检查只需要「按缩进的步骤扫描」，标准库足够。
+
+## 用法
+
+    python3 scripts/check_cache_writers.py            # 扫真实树
+    python3 scripts/check_cache_writers.py --selftest  # 内置自测（不读真实文件）
+
+退出码：0=通过, 1=有 finding, 2=环境错误。
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_DIR = ".github/workflows"
+
+# 唯一会被认为「会写缓存」的 action 形态。`actions/cache/restore` 与
+# `actions/cache/save` 是拆分子 action：restore 不写，save 会写（但它是显式写入，
+# 需要与 restore 配合并自行判 cache-hit，故同样纳入判定）。
+WRITE_ACTION_RE = re.compile(r"^\s*uses:\s*actions/cache@", re.MULTILINE)
+SAVE_ACTION_RE = re.compile(r"^\s*uses:\s*actions/cache/save@", re.MULTILINE)
+
+# 「这个 if: 条件能证明该步骤不会在 PR / tag 上跑」的形态白名单。
+#
+# 每个 predicate 接收小写化的 if 文本，返回 True = 可证明安全。刻意保守：
+#   - 认 `github.event_name != 'pull_request'`（linux 的写法）
+#   - 认 `github.event_name == 'push'`（push 触发已限定 branches: [main]）
+#   - 认 `github.event_name == 'schedule'` / `'workflow_dispatch'`（ref 是 main）
+# 不认 `always()`、`success()`、空条件 —— 它们无法排除 PR。
+SAFE_PREDICATES = (
+    # 排除 PR：linux 的 `if: github.event_name != 'pull_request'`
+    lambda t: "event_name != 'pull_request'" in t,
+    lambda t: 'event_name != "pull_request"' in t,
+    # 只在 push 上（push 若限定 branches: [main]，则 ref 必为默认分支）
+    lambda t: "event_name == 'push'" in t and "pull_request" not in t,
+    lambda t: 'event_name == "push"' in t and "pull_request" not in t,
+    # 只在 schedule / dispatch 上（这两类事件的 ref 是默认分支）
+    lambda t: "event_name == 'schedule'" in t and "pull_request" not in t,
+    lambda t: "event_name == 'workflow_dispatch'" in t and "pull_request" not in t,
+)
+
+
+def _indent(raw: str) -> int:
+    return len(raw) - len(raw.lstrip())
+
+
+def _strip_comment(raw: str) -> str:
+    """去掉行尾注释（# 前有空白才算注释；避免误伤 '#'606'' 之类）。"""
+    m = re.search(r"\s+#", raw)
+    return raw[: m.start()] if m else raw
+
+
+def parse_workflow(text: str) -> dict:
+    """把 workflow 文本解析成本检查需要的最小结构。
+
+    返回：
+      {
+        "triggers": {"pull_request": bool, "tags": bool, "push": bool, ...},
+        "push_branches": [..] | None,     # None = push 未限定分支
+        "jobs": {job_name: {"if": str|None, "steps": [{"uses": str, "if": str|None, "line": int}]}},
+      }
+    """
+    lines = text.splitlines()
+    out: dict = {"triggers": set(), "push_branches": None, "jobs": {}}
+
+    # ---- on: 触发 ----
+    in_on = False
+    on_indent = None
+    push_indent = None
+    in_push = False
+    for raw in lines:
+        stripped = _strip_comment(raw).rstrip()
+        if not stripped.strip():
+            continue
+        ind = _indent(stripped)
+        s = stripped.strip()
+        if ind == 0 and s.startswith("on:"):
+            rest = s[3:].strip()
+            in_on = True
+            on_indent = ind
+            if rest.startswith("["):
+                for t in rest.strip("[]").split(","):
+                    if t.strip():
+                        out["triggers"].add(t.strip().strip("'\""))
+            continue
+        if in_on:
+            if ind <= on_indent and not s.startswith("-"):
+                in_on = False
+                in_push = False
+            else:
+                if ind == on_indent + 2 and s.endswith(":"):
+                    name = s[:-1].strip().strip("'\"")
+                    out["triggers"].add(name)
+                    push_indent = ind
+                    in_push = name == "push"
+                    continue
+                if in_push and "tags:" in s:
+                    out["triggers"].add("__tags__")
+                if in_push and s.startswith("branches:"):
+                    rest = s[len("branches:"):].strip()
+                    if rest.startswith("["):
+                        out["push_branches"] = [
+                            x.strip().strip("'\"") for x in rest.strip("[]").split(",") if x.strip()
+                        ]
+                    else:
+                        out["push_branches"] = []  # 多行形态：保守视为未限定
+                continue
+
+    # ---- jobs: 每个 job 的 if 与步骤 ----
+    in_jobs = False
+    job_indent = None
+    cur = None
+    for idx, raw in enumerate(lines, 1):
+        clean = _strip_comment(raw).rstrip()
+        if not clean.strip():
+            continue
+        ind = _indent(clean)
+        s = clean.strip()
+        if not in_jobs:
+            if s == "jobs:" and ind == 0:
+                in_jobs = True
+            continue
+        if ind == 0:
+            break
+        if job_indent is None:
+            job_indent = ind
+        if ind == job_indent and s.endswith(":") and not s.startswith("-"):
+            cur = s[:-1].strip().strip("'\"")
+            out["jobs"][cur] = {"if": None, "steps": []}
+            continue
+        if cur is None:
+            continue
+        if ind == job_indent + 2 and s.startswith("if:"):
+            rest = s[len("if:"):].strip()
+            # 多行折叠标量（`if: >-` / `if: |`）:条件在后续更深缩进的行里，
+            # 必须收集，否则只看到 '>-' 字面量 —— 会把合法的 main-only 守卫误判成
+            # 未防护（#606 实测：windows-cache-warm 的 if 就是这种形态）。
+            if rest in (">-", ">", "|", "|-", ">+", "|+"):
+                parts: list[str] = []
+                j = idx  # idx 是 1-based 当前行号；lines[j] 即下一行
+                base = None
+                while j < len(lines):
+                    nxt = _strip_comment(lines[j]).rstrip()
+                    if not nxt.strip():
+                        j += 1
+                        continue
+                    nind = _indent(nxt)
+                    if base is None:
+                        if nind <= ind:
+                            break
+                        base = nind
+                    if nind < base:
+                        break
+                    parts.append(nxt.strip())
+                    j += 1
+                out["jobs"][cur]["if"] = " ".join(parts)
+            else:
+                out["jobs"][cur]["if"] = rest
+            continue
+        if s.startswith("- name:") or s.startswith("- uses:"):
+            out["jobs"][cur]["steps"].append(
+                {"uses": None, "if": None, "key": None, "line": idx}
+            )
+            continue
+        if not out["jobs"][cur]["steps"]:
+            continue
+        step = out["jobs"][cur]["steps"][-1]
+        if s.startswith("uses:") and step["uses"] is None:
+            step["uses"] = s[len("uses:"):].strip()
+        elif s.startswith("if:") and step["if"] is None:
+            step["if"] = s[len("if:"):].strip()
+        elif s.startswith("key:") and step["key"] is None:
+            step["key"] = s[len("key:"):].strip()
+
+    return out
+
+
+def _is_safe_if(text: str | None) -> bool:
+    """该 if 能否证明「不会在 PR / tag 上执行」。"""
+    if not text:
+        return False
+    t = " ".join(text.split()).lower()
+    return any(p(t) for p in SAFE_PREDICATES)
+
+
+def check_workflow(name: str, wf: dict) -> list[str]:
+    findings: list[str] = []
+    triggers = wf["triggers"]
+
+    # P2: 只由 pull_request / tag 触发的 workflow 里不许有任何写入。
+    #     release.yml 由 tags 触发 —— 其中的写入 100% 是孤儿。
+    only_pr = triggers == {"pull_request"}
+    tag_only = "__tags__" in triggers and "push" not in triggers and "pull_request" not in triggers
+
+    for job, spec in wf["jobs"].items():
+        job_if = spec["if"]
+        for step in spec["steps"]:
+            uses = (step["uses"] or "").strip()
+            is_write = bool(WRITE_ACTION_RE.match(f"uses: {uses}")) or bool(
+                SAVE_ACTION_RE.match(f"uses: {uses}")
+            )
+            if not is_write:
+                continue
+            where = f"{WORKFLOW_DIR}/{name}:{step['line']} (job '{job}')"
+
+            # 显式 save 也必须在非 PR/tag 上
+            if only_pr:
+                findings.append(
+                    f"{where}: workflow is triggered ONLY by pull_request but writes a cache — "
+                    "PR-ref caches are orphaned the moment the PR ref is deleted (#606)"
+                )
+                continue
+            if tag_only:
+                findings.append(
+                    f"{where}: workflow is triggered ONLY by tags but writes a cache — "
+                    "tag-ref caches can never be restored by main or any PR (#606)"
+                )
+                continue
+
+            # P1: job 或 step 的 if 必须能排除 PR/tag
+            if _is_safe_if(step["if"]) or _is_safe_if(job_if):
+                continue
+            findings.append(
+                f"{where}: cache write is not guarded against pull_request/tag refs "
+                f"(job if={job_if!r}, step if={step['if']!r}) — "
+                "a PR/tag run would write a cache scoped to a ref that disappears, "
+                "leaving permanently unusable entries in the 10GiB quota (#606). "
+                "Use actions/cache/restore for PR/tag, or gate the write with "
+                "`github.event_name != 'pull_request'`"
+            )
+    return findings
+
+
+def _collect_cache_steps(wf: dict) -> list[dict]:
+    """抽出所有缓存步骤（含 restore / save / 组合 cache），带 key 模板。"""
+    out: list[dict] = []
+    for job, spec in wf["jobs"].items():
+        job_if = spec["if"]
+        for step in spec["steps"]:
+            uses = (step["uses"] or "").strip()
+            if "actions/cache" not in uses:
+                continue
+            is_restore = "actions/cache/restore@" in uses
+            is_save = "actions/cache/save@" in uses
+            is_write = bool(WRITE_ACTION_RE.match(f"uses: {uses}")) or is_save
+            out.append(
+                {
+                    "job": job,
+                    "job_if": job_if,
+                    "step_if": step["if"],
+                    "key": step.get("key"),
+                    "restore_only": is_restore and not is_write,
+                    "write": is_write,
+                    "line": step["line"],
+                }
+            )
+    return out
+
+
+def check_key_alignment(named_steps: list[tuple[str, dict]]) -> list[str]:
+    """P3: 每个只读步骤的 key 必须是**某个写入步骤**用过的 key 模板之一。
+
+    为什么需要：只读步骤（restore）如果 key 与写入方不一致，它永远命中不到任何东西
+    —— 而且**不报错**，只是悄悄退回冷启动。#606 实测过一次：把 release.yml 的
+    `hashFiles('conanfile.py', 'profiles/linux-gcc')` 误写成
+    `hashFiles('conanfile.py', 'linux-gcc')`（少了 profiles/ 前缀），
+    缓存 key 全变，发版构建永远冷跑，CI 全绿。
+
+    判定用**归一化后的字符串相等**（去掉空白差异）。key 是 `${{ ... }}` 模板，
+    静态比较是安全的：本仓的 key 都是纯模板、不含运行时分支。
+    """
+    findings: list[str] = []
+    write_keys: set[str] = set()
+    for _name, st in named_steps:
+        if st["write"] and st["key"]:
+            write_keys.add(" ".join(st["key"].split()))
+    if not write_keys:
+        return findings  # 没有写入方（例如纯只读仓）——P1/P2 已负责报「没人写」
+
+    for name, st in named_steps:
+        if not st["restore_only"] or not st["key"]:
+            continue
+        k = " ".join(st["key"].split())
+        if k in write_keys:
+            continue
+        findings.append(
+            f"{WORKFLOW_DIR}/{name}:{st['line']} (job '{st['job']}'): restore key does not match "
+            f"any cache-write key in the repo:\n"
+            f"        restore key: {k}\n"
+            f"        write keys: {sorted(write_keys)}\n"
+            "      a restore whose key never matches a writer silently degrades to a cold "
+            "cache — no error, just slower CI (#606 caught exactly this: a dropped "
+            "'profiles/' prefix in hashFiles())"
+        )
+    return findings
+
+
+def check(root: Path) -> list[str]:
+    wf_dir = root / WORKFLOW_DIR
+    if not wf_dir.is_dir():
+        raise RuntimeError(f"workflow directory not found: {wf_dir}")
+    findings: list[str] = []
+    named_steps: list[tuple[str, dict]] = []
+    for path in sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")):
+        wf = parse_workflow(path.read_text(encoding="utf-8"))
+        findings += check_workflow(path.name, wf)
+        named_steps += [(path.name, st) for st in _collect_cache_steps(wf)]
+    findings += check_key_alignment(named_steps)
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# selftest：用**真实缩进的 workflow 文本**驱动 parse + check（不读真实文件）。
+# 与 check_ci_gate_wiring.py 同理：被测的是「解析真实 YAML 文本」，注入 dict 会跳过
+# 关键那一段。
+# ---------------------------------------------------------------------------
+
+_GOOD_PR_READONLY = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore only
+        uses: actions/cache/restore@v4
+        with:
+          key: k
+"""
+
+_BAD_PR_WRITE = """name: CI
+on:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+        with:
+          key: k
+"""
+
+_GOOD_MAIN_ONLY = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  warm:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+"""
+
+# 反例：同一个 warm job，但删掉 job 级 if ⇒ PR 也会执行它 ⇒ 必须判红。
+_BAD_MAIN_ONLY_NO_IF = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+"""
+
+_GOOD_NOT_PR_JOBIF = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  linux:
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'push' || github.event_name == 'pull_request')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+        if: github.event_name != 'pull_request'
+"""
+
+_GOOD_WARM_SCHEDULE = """name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  warm:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+"""
+
+_BAD_TAG_WRITE = """name: Release
+on:
+  push:
+    tags:
+      - "v*"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache it
+        uses: actions/cache@v4
+"""
+
+_GOOD_SAVE_GATED = """name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore
+        uses: actions/cache/restore@v4
+      - name: Save
+        uses: actions/cache/save@v4
+        if: github.event_name == 'push'
+"""
+
+# P3 fixture：写入方与只读方的 key 必须一致。
+_KEY_ALIGNED = """name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache
+        uses: actions/cache@v4
+        with:
+          key: conan2-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
+"""
+
+_RESTORE_MISALIGNED = """name: Release
+on:
+  push:
+    tags:
+      - "v*"
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore
+        uses: actions/cache/restore@v4
+        with:
+          key: conan2-${{ hashFiles('conanfile.py', 'linux-gcc') }}
+"""
+
+
+def _selftest() -> int:
+    failures: list[str] = []
+    count = 0
+
+    def expect(name: str, cond: bool, detail: str = "") -> None:
+        nonlocal count
+        count += 1
+        if not cond:
+            failures.append(f"{name}{': ' + detail if detail else ''}")
+
+    # --- parse 层 ---
+    wf = parse_workflow(_GOOD_PR_READONLY)
+    expect("parse triggers pull_request", "pull_request" in wf["triggers"])
+    expect("parse push_branches [main]", wf["push_branches"] == ["main"], str(wf["push_branches"]))
+    expect("parse one job", list(wf["jobs"]) == ["build"], str(list(wf["jobs"])))
+    expect("parse one step", len(wf["jobs"]["build"]["steps"]) == 1)
+    expect(
+        "parse step uses",
+        wf["jobs"]["build"]["steps"][0]["uses"] == "actions/cache/restore@v4",
+        str(wf["jobs"]["build"]["steps"][0]),
+    )
+
+    wf2 = parse_workflow(_BAD_TAG_WRITE)
+    expect("parse tag trigger", "__tags__" in wf2["triggers"], str(wf2["triggers"]))
+
+    # --- 判定层 ---
+    expect("readonly PR workflow is clean", check_workflow("a.yml", wf) == [])
+    expect("PR-writing workflow is flagged", len(check_workflow("b.yml", parse_workflow(_BAD_PR_WRITE))) == 1)
+    expect("main-only write is clean", check_workflow("c.yml", parse_workflow(_GOOD_MAIN_ONLY)) == [])
+    expect(
+        "linux-style step if (event_name != pull_request) is clean",
+        check_workflow("d.yml", parse_workflow(_GOOD_NOT_PR_JOBIF)) == [],
+        str(check_workflow("e.yml", parse_workflow(_GOOD_NOT_PR_JOBIF))),
+    )
+    expect(
+        "warm job gated to schedule is clean",
+        check_workflow("e.yml", parse_workflow(_GOOD_WARM_SCHEDULE)) == [],
+        str(check_workflow("e.yml", parse_workflow(_GOOD_WARM_SCHEDULE))),
+    )
+    expect(
+        "same warm job WITHOUT the if flips RED",
+        len(check_workflow("e2.yml", parse_workflow(_BAD_MAIN_ONLY_NO_IF))) == 1,
+        "missing job-level if was not detected",
+    )
+    expect("tag-only write is flagged", len(check_workflow("f.yml", parse_workflow(_BAD_TAG_WRITE))) == 1)
+    expect(
+        "explicit save gated by push is clean",
+        check_workflow("g.yml", parse_workflow(_GOOD_SAVE_GATED)) == [],
+        str(check_workflow("g.yml", parse_workflow(_GOOD_SAVE_GATED))),
+    )
+
+    # --- 反向断言：把已知安全的写法故意破坏，必须变红（防止判定退化成恒真） ---
+    broken_not_pr = _GOOD_NOT_PR_JOBIF.replace(
+        "        if: github.event_name != 'pull_request'\n", ""
+    )
+    expect(
+        "removing the != pull_request guard flips it RED",
+        len(check_workflow("h.yml", parse_workflow(broken_not_pr))) == 1,
+        "guard removal was not detected",
+    )
+    broken_restore = _GOOD_PR_READONLY.replace("actions/cache/restore@v4", "actions/cache@v4")
+    expect(
+        "changing restore back to cache@v4 flips it RED",
+        len(check_workflow("i.yml", parse_workflow(broken_restore))) == 1,
+        "write re-introduction was not detected",
+    )
+
+    # --- P3: key 对齐 ---
+    # 用一个「写入方 + 只读方 key 一致」的合成仓库，断言不报；再把只读方的 key
+    # 改坏（模拟 #606 真实发生过的 'profiles/' 前缀丢失），必须报。
+    wf_w = parse_workflow(_KEY_ALIGNED)
+    steps_ok = [("warm.yml", st) for st in _collect_cache_steps(wf_w)]
+    expect("aligned restore key is accepted", check_key_alignment(steps_ok) == [])
+
+    # 非法：只读方的 key 少了 'profiles/' 前缀（#606 真实 bug）
+    wf_bad = parse_workflow(_RESTORE_MISALIGNED)
+    steps_bad = [("warm.yml", st) for st in _collect_cache_steps(wf_w)] + [
+        ("release.yml", st) for st in _collect_cache_steps(wf_bad)
+    ]
+    bad = check_key_alignment(steps_bad)
+    expect("misaligned restore key is flagged", len(bad) == 1, str(bad))
+    expect(
+        "finding names the restore key",
+        bool(bad) and "profiles/linux-gcc" in bad[0],
+        bad[0] if bad else "no finding",
+    )
+
+    # 无写入方时不报 key 对齐（P1/P2 负责「没人写」的情形），避免重复噪音
+    only_restore = [("r.yml", st) for st in _collect_cache_steps(parse_workflow(_RESTORE_MISALIGNED))]
+    expect("no writer => key alignment stays silent", check_key_alignment(only_restore) == [])
+
+    if failures:
+        print("check_cache_writers selftest: FAILED", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"check_cache_writers selftest: OK ({count} assertions)")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="guard against PR/tag-scoped cache writes (#606)",
+        epilog="exit codes: 0=pass, 1=findings, 2=environment error",
+    )
+    parser.add_argument("--selftest", action="store_true", help="run the built-in selftest")
+    parser.add_argument("--root", help="repository root (default: the script's repo)")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return _selftest()
+
+    root = Path(args.root).resolve() if args.root else REPO_ROOT
+    try:
+        findings = check(root)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if findings:
+        print("cache writers: FAILED", file=sys.stderr)
+        for f in findings:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(
+        "cache writers: OK (all cache writes are gated to non-PR/non-tag refs; "
+        "PR and release workflows are restore-only)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
