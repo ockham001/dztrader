@@ -1031,17 +1031,16 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         // 父单开平语义（#580 / ADR 0069 Consequences）：CTP 回报只带**这个 leg** 的真实开平
         // （`CombOffsetFlag`），而策略侧看到的是一条父单。父单必须保留用户当初传入的 `AUTO`，
         // 否则「我下了 AUTO、回报却写着平昨」会让策略以为自己下的是显式平仓（ADR 0067 决策 2
-        // 规定 payload 字段布局不变、只改语义）。leg 的真实开平留在 td 内部（orders.ext 的
-        // leg 数组，由 #583/#581 承载）。显式标志不登记 → 本映射无条目 → 保留回报原值。
+        // 规定 payload 字段布局不变、只改语义）。显式标志不登记 → 本映射无条目 → 保留回报原值。
         //
-        // **必须先把 leg 的真实开平留下来**：下面的持仓冻结由 leg 开平驱动
-        // （`PositionHolding::apply_order` 只认 Close/CloseToday/CloseYesterday，AUTO 会被当作
-        // 「读不懂的开平」直接丢弃条目 → 在飞的平仓腿不冻结 → 可用量虚高 → AUTO 可超平）。
-        // 覆写只作用于策略可见面（推帧 / 落库），内部状态继续用 leg 开平。
-        const DzPositionEffect leg_effect = rpt.base.position_effect;
+        // **leg 的真实开平必须留在记录里**（`OrderRecord::leg_position_effect`）：
+        // 1) 本轮的持仓冻结由它驱动（`apply_order` 对 AUTO 直接 return → 不冻 → 可超平）；
+        // 2) 落库后重启由它恢复冻结（`apply_position_query` 读的就是这份记录）。
+        // 覆写只作用于**策略可见面**（`base.position_effect`，即推帧与列值）。
         if (const DzPositionEffect* parent_effect =
                 order_ref_map_.find_parent_effect(rpt.base.order_id);
             parent_effect != nullptr) {
+            rpt.leg_position_effect = static_cast<int8_t>(rpt.base.position_effect);
             rpt.base.position_effect = *parent_effect;
         }
         // 撤单数量推导: CTP OrderField 无 VolumeCanceled 字段, 按状态推导
@@ -1118,7 +1117,7 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
                 ActiveOrderUpdate upd{std::string(rpt.base.instrument_id),
                                       std::string(rpt.order_ref),
                                       rpt.base.direction,
-                                      leg_effect,
+                                      rpt.leg_effect(),
                                       rpt.base.status,
                                       rpt.base.volume,
                                       rpt.base.volume_traded};
@@ -2521,9 +2520,12 @@ void AccountSession::apply_position_query() {
         std::vector<ActiveOrderUpdate> updates;
         updates.reserve(orders.size());
         for (const auto& o : orders) {
+            // #580: 用 **leg 的真实开平** 而不是父单语义重建冻结。落库的
+            // `base.position_effect` 对 AUTO 父单是 AUTO，而 `apply_order` 对 AUTO 直接
+            // return —— 用它重建会让在飞平仓腿的冻结在重启/重连后凭空消失（可用量虚高 → 超平）。
             updates.push_back(ActiveOrderUpdate{
                 std::string(o.base.instrument_id), std::string(o.order_ref), o.base.direction,
-                o.base.position_effect, o.base.status, o.base.volume, o.base.volume_traded});
+                o.leg_effect(), o.base.status, o.base.volume, o.base.volume_traded});
         }
         for (auto& [inst, h] : holdings_) {
             auto ch = h.rebuild_active_orders(updates);
@@ -2921,6 +2923,9 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
         // 用户传入的 AUTO，而不是这个 leg 的真实开平。
         if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
             parent_effect != nullptr) {
+            // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
+            // 供重启后的冻结重建使用。
+            rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
             rec.base.position_effect = *parent_effect;
         }
         rec.base.status = DZ_ORDER_REJECTED;
@@ -3039,6 +3044,9 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
         // 用户传入的 AUTO，而不是这个 leg 的真实开平。
         if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
             parent_effect != nullptr) {
+            // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
+            // 供重启后的冻结重建使用。
+            rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
             rec.base.position_effect = *parent_effect;
         }
         rec.base.status = DZ_ORDER_REJECTED;

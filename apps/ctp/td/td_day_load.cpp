@@ -76,6 +76,12 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
         if (const auto it = ext.find(kOrderExtErrorMessage); it != ext.end() && it->is_string()) {
             copy_to_fixed(record.error_msg, it->get<std::string>());
         }
+        // #580: leg 的真实开平（仅 AUTO 父单会写）。未写 = 与 base.position_effect 相同，
+        // `leg_effect()` 会回落，因此不需要在此处补默认值。
+        if (const auto it = ext.find(kOrderExtLegPositionEffect);
+            it != ext.end() && it->is_number_integer()) {
+            record.leg_position_effect = static_cast<int8_t>(it->get<int>());
+        }
     } catch (const std::exception&) {
         // 坏 ext: 视为无扩展字段
     }

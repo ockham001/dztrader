@@ -1094,9 +1094,20 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
         << "a live AUTO close leg must still freeze its position; overriding the report effect "
            "must not leak into the internal order book";
-    // 策略可见面仍然是父单语义（AUTO）——两条要求并不冲突，覆写只发生一次且用对地方。
-    const auto* pos = session_->instrument_brief_for_test("rb2701");
-    ASSERT_NE(pos, nullptr);
+
+    // 重连/重启分支的**可持久化前提**：`apply_position_query` 重建冻结时读的是
+    // `ReportFilter::active_orders()` 里的记录（重连）或 `load_trading_day` 载入的记录
+    // （重启），两者都来自 `orders` 行。那两份数据只有一个入口能带上 leg 的真实开平：
+    // `orders.ext` 的 `leg_position_effect`。若只存父单 AUTO，`apply_order` 在重建时同样
+    // 丢弃条目 → 冻结凭空消失（本票修过一次：review finding S-B1 的重连面）。
+    // 这里断言「打开重建所需的那份数据确实存在」，而不是重跑一次同会话查询——后者被
+    // `position_rebuild_consumed_` 门挡住，不会真的重建（写了也是恒真断言）。
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.leg_position_effect') FROM orders"),
+              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY))
+        << "the leg's real offset (CloseYesterday) must persist in orders.ext";
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
+              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+        << "the column keeps the parent semantics (AUTO) for the strategy/frontend";
 }
 
 // ============================================================================

@@ -825,6 +825,42 @@ TEST_F(TdDayLoadTest, RebuildRestoresParentAutoEffectForRestartReplay) {
         << "explicit offsets must not gain a parent-effect entry (report value already correct)";
 }
 
+TEST_F(TdDayLoadTest, RebuildRestoresLegOffsetForFreezeReconstruction) {
+    // **重启后的冻结重建**（review finding S-B1 的重连/重启面）：`apply_position_query` 重建
+    // 冻结时读的记录里必须带**leg 的真实开平**，否则 `PositionHolding::apply_order` 对 AUTO
+    // 父单直接 return，在飞平仓腿的冻结凭空消失（可用量虚高 → 超平）。
+    //
+    // 落库形态：`position_effect` 列 = 父单语义（AUTO，策略/前端看的就是它）；
+    // `ext.leg_position_effect` = 该 leg 实际发的开平（仅在 AUTO 父单下写）。
+    {
+        auto db = open_rw();
+        // AUTO 父单，leg 实际平昨。
+        insert_order(db, "acc1", "20260901", 61, "000000000061", 30, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_SHORT, {{"leg_position_effect", 4}},
+                     /*avg_price=*/0.0, DZ_POSITION_EFFECT_AUTO);
+        // 显式平昨父单：两者相同，不写 leg_position_effect。
+        insert_order(db, "acc1", "20260901", 62, "000000000062", 31, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
+                     DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 2u);
+
+    // AUTO 父单：对外仍是 AUTO，内部 leg 开平是 CloseYesterday。
+    const auto& auto_parent = day.orders[0];
+    EXPECT_EQ(auto_parent.base.position_effect, DZ_POSITION_EFFECT_AUTO)
+        << "the persisted column keeps the parent semantics";
+    EXPECT_EQ(auto_parent.leg_effect(), DZ_POSITION_EFFECT_CLOSE_YESTDAY)
+        << "the leg's real offset must survive the restart (freeze reconstruction reads it)";
+
+    // 显式父单：未写 leg 开平 → `leg_effect()` 回落到列值，两者一致。
+    const auto& explicit_parent = day.orders[1];
+    EXPECT_EQ(explicit_parent.base.position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    EXPECT_EQ(explicit_parent.leg_effect(), DZ_POSITION_EFFECT_CLOSE_YESTDAY)
+        << "an explicit parent's leg effect falls back to the column (same value)";
+}
+
 // ============================================================================
 // 10. avg_price_unchanged: 均价「变化」判定的浮点容差 (契约 §3)
 //    累计值每次全量重算, 同价多笔有 1 ULP 级漂移; 裸 == 会误判成变化 → 多推 ORDER_REPORT.
