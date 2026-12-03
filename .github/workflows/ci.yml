@@ -182,7 +182,8 @@ jobs:
         run: .\scripts\setup.ps1
 
       # 把 shards.json 转成 GitHub matrix 的 include 形态。
-      # 额外给 webui 片注入 build_frontend=true（见下方 windows job 的说明）。
+      # build_frontend 只用于决定是否恢复 npm 缓存（前端依赖只为构建前端 dist 服务；
+      # 具体构建哪些 target 完全由 shards.json 决定，见 DZ_SHARD_EXTRA_webui）。
       - name: Emit matrix from shards.json
         id: shards
         shell: pwsh
@@ -306,8 +307,10 @@ jobs:
           # 用 -Target 传**数组**：build.ps1 的参数是 [string[]]，而 PowerShell 的
           # [string[]] 单字符串**不会**按空格拆分（实测 `cmake --build --target "a b"`
           # 报 unknown target）。所以这里显式 .Split(' ')。
+          # target 列表完全来自 shards.json（含各片的跨片依赖与前端目标，见
+          # cmake/DzShards.cmake 的 DZ_SHARD_EXTRA_*）。这里**不再**追加任何 target：
+          # CI 侧 append 会让"哪些片构建什么"出现第二处定义，必然漂移。
           $targets = ("${{ matrix.targets }}".Trim()).Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)
-          if ("${{ matrix.build_frontend }}" -eq "true") { $targets += "dzweb_frontend" }
           Write-Output "shard ${{ matrix.name }} targets ($($targets.Count)): $($targets -join ' ')"
           .\scripts\build.ps1 -Target $targets
 

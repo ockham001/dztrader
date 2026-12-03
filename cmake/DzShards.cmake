@@ -93,7 +93,19 @@ endfunction()
 #
 # 这类依赖无法从 CMake 依赖图推导（是测试**运行时**扫目录，不是链接依赖），
 # 只能显式声明。语法：`set(DZ_SHARD_EXTRA_<shard名> "target1;target2")`。
-set(DZ_SHARD_EXTRA_webui "dzmd_ctp_md_state_test")
+# webui 片的两类跨片依赖：
+#   dzmd_ctp_md_state_test —— market_source_controller_test 扫描 exe 目录并断言它存在；
+#   dztraderd             —— market_source_query.cpp 用 this_process::app_root() 定位
+#                            扫描根，而 app_root() 从 exe_dir() 向上找 dztraderd[.exe]
+#                            作为 master marker。分片后 webui 片没有它 → app_root()
+#                            抛 "app root not found" → list_available 系列用例全挂
+#                            （PR #602 实测：LastTestsFailed.log 里两个 MarketSource 用例）。
+# 两个都是**运行时**依赖（扫目录 / 找 marker），CMake 依赖图里没有，只能显式声明。
+# dzweb_frontend —— 前端 dist 的构建目标。`cmake --build --target` 不构建 ALL，
+# 而 webui 的**测试** target 只依赖 dzweb_obj、不经过 dzweb，所以它不会自动构建。
+# 放在这里（而不是只在 CI 的 PowerShell 里 append）是为了让「哪些片要构建前端」
+# 与分片定义同源，避免 CI 与 CMake 两处各说各话。
+set(DZ_SHARD_EXTRA_webui "dzmd_ctp_md_state_test;dztraderd;dzweb_frontend")
 
 # 不参与分片的测试 target（由独立 job 承担，或需要特殊环境）。
 # `dz_smoke_test` 需要 5 个真实 exe 同时在场，跨片不可能满足 —— 见 DZ_CI_SHARDS 注释。
