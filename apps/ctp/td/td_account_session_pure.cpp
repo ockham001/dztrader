@@ -165,11 +165,27 @@ const std::string* OrderRefMap::find_strategy(DzOrderId order_id) const {
 
 void OrderRefMap::erase_strategy(DzOrderId order_id) { id_to_strategy_.erase(order_id); }
 
+void OrderRefMap::insert_parent_effect(DzOrderId order_id, DzPositionEffect effect) {
+    // 只在 AUTO 时登记：显式标志的父单与 leg 开平本来就相同，存一份只会造出「哪份是真相」
+    // 的歧义（见头文件注释）。
+    if (effect != DZ_POSITION_EFFECT_AUTO) {
+        id_to_parent_effect_.erase(order_id);
+        return;
+    }
+    id_to_parent_effect_[order_id] = effect;
+}
+
+const DzPositionEffect* OrderRefMap::find_parent_effect(DzOrderId order_id) const {
+    auto it = id_to_parent_effect_.find(order_id);
+    return (it != id_to_parent_effect_.end()) ? &it->second : nullptr;
+}
+
 void OrderRefMap::clear() noexcept {
     ref_to_id_.clear();
     sys_to_id_.clear();
     id_to_ctx_.clear();
     id_to_strategy_.clear();
+    id_to_parent_effect_.clear();
 }
 
 QueryErrorTarget route_query_error(int request_id,

@@ -57,6 +57,8 @@ protected:
 };
 
 /// 插入 orders 行. direction/status 按写端语义存为 INTEGER (bind 侧 static_cast<int>).
+/// `position_effect` 排在最后并带默认值：既有调用点全部保持原样（默认 `Open`），
+/// #580 的父单语义用例显式传 `AUTO`（落库的那一列就是父单语义）。
 void insert_order(SQLite::Database& db,
                   const std::string& acct,
                   const char* day,
@@ -69,7 +71,8 @@ void insert_order(SQLite::Database& db,
                   int64_t update_time,
                   int8_t direction,
                   const nlohmann::json& extra_ext = nlohmann::json::object(),
-                  double avg_price = 0.0) {
+                  double avg_price = 0.0,
+                  DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN) {
     nlohmann::json ext = extra_ext;
     ext["order_ref"] = order_ref;
     if (vol_canceled != 0) {
@@ -81,7 +84,7 @@ void insert_order(SQLite::Database& db,
     SQLite::Statement s(db,
                         "INSERT OR REPLACE INTO orders (account_id, date, order_id, instrument_id,"
                         " exchange_id, direction, status, volume, volume_traded, seq, gateway, ext,"
-                        " avg_price) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                        " avg_price, position_effect) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     s.bind(1, acct);
     s.bind(2, day);
     s.bind(3, static_cast<int64_t>(order_id));
@@ -95,6 +98,7 @@ void insert_order(SQLite::Database& db,
     s.bind(11, "dztd_test");
     s.bind(12, ext.dump());
     s.bind(13, avg_price);
+    s.bind(14, static_cast<int>(position_effect));
     s.exec();
 }
 
@@ -784,6 +788,41 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     // 外部单不参与重建 (否则重放回报会被误判成本地单, is_external 翻转)
     EXPECT_EQ(map.find_by_order_ref("000000000013"), nullptr);
     EXPECT_EQ(map.find_cancel_context(13), nullptr);
+}
+
+// ============================================================================
+// #580: 父单开平语义在重启后仍成立 (AC：策略侧只看一条父单，position_effect 保留 AUTO)
+//
+// 落库的 `position_effect` 列就是**父单语义**（AUTO 委托写 AUTO，leg 的真实开平不在这一列）。
+// 重启后若不重建这张表，重放回报会把父单开平写成 leg 的开平（例如 CloseYesterday），
+// 策略据此以为「我下的显式平仓」——ADR 0067 决策 2 规定 payload 语义不能这样漂。
+// ============================================================================
+
+TEST_F(TdDayLoadTest, RebuildRestoresParentAutoEffectForRestartReplay) {
+    {
+        auto db = open_rw();
+        // 一笔 AUTO 父单（策略当初传的就是 AUTO），柜台 leg 实际是平昨。
+        insert_order(db, "acc1", "20260901", 51, "000000000051", 20, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
+                     DZ_POSITION_EFFECT_AUTO);
+        // 一笔显式平昨父单：不登记（两者本来相同）。
+        insert_order(db, "acc1", "20260901", 52, "000000000052", 21, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1000, DZ_DIRECTION_SHORT, nlohmann::json::object(), /*avg_price=*/0.0,
+                     DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 2u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    const DzPositionEffect* auto_effect = map.find_parent_effect(51);
+    ASSERT_NE(auto_effect, nullptr)
+        << "an AUTO parent must keep its effect across a restart, else replay rewrites it";
+    EXPECT_EQ(*auto_effect, DZ_POSITION_EFFECT_AUTO);
+    EXPECT_EQ(map.find_parent_effect(52), nullptr)
+        << "explicit offsets must not gain a parent-effect entry (report value already correct)";
 }
 
 // ============================================================================

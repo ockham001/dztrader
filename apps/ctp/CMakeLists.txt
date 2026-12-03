@@ -280,9 +280,10 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_config_commit.cpp)
     endif()
     # td_trading_rules_test 需要 td_order_plan.cpp（断言出厂默认顺序表能通过规划层的顺序表
-    # 校验）；td_trading_rules.cpp 已在上面所有测试的公共源里。
+    # 校验）+ td_position.cpp（#580 起规划层读 `PositionHolding` 的可用今昨量，含 `side()`
+    # 的越界链接符号）；td_trading_rules.cpp 已在上面所有测试的公共源里。
     if(testname STREQUAL "td_trading_rules_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp)
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_position.cpp)
     endif()
     # td_order_plan_test 需要 td_order_plan.cpp (拆单规划纯函数, #576) + td_ctp_mapping.cpp
     # (断言 leg 的开平经映射层产出预期的 CombOffsetFlag)。与 mapping 测试同型: 只用 CTP 头

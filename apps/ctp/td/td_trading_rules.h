@@ -24,9 +24,10 @@
  * **与 `OrderPlanRules` 的关系**（#576 登记的收敛方向）：{@link ResolvedRules} **内嵌**
  * `OrderPlanRules`，不另立一份 AUTO 顺序表定义。同一规则两处定义必然漂移。
  *
- * **本票只建管道**：AUTO 顺序表的四条校验规则在 #581 落地，风控字段的消费在 #584。因此
- * 本票的拍平结果**尚无业务消费方直接读取**（`place_order` 已把 `OrderPlanRules` 传给
- * `plan_order`，但 AUTO 在入口仍被拒，见 #580）。
+ * **消费方**：AUTO 顺序表自 #580 起由 `place_order` → `plan_order` 真实消费（下单热路径一次
+ * 指针解引用取全）；风控阈值字段的读取在 #584。AUTO 顺序表的四条语义校验（非空 / 以开仓
+ * 结尾 / 不重复 / 开仓不在非末尾）由 `is_valid_auto_sequence`（`td_order_plan.h`）承担，配置
+ * 写入期与规划层共用同一实现。
  */
 
 #include <array>

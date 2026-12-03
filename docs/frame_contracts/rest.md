@@ -580,7 +580,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
 | instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`DzInstrumentId` 容量 − 1）；合法性由柜台裁决，见「约束」 |
 | direction | string | 是 | `Long` / `Short`（§2.9.3 枚举名前两个；`Net` / `Unknown` 不是合法出账方向） |
-| position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**不接受** `Auto` / `Unknown`：td 侧当前硬拒 AUTO） |
+| position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**本端点不接受** `Auto` / `Unknown`）：运维态手工单 v1 只出显式开平（ADR 0066）。**AUTO 在 td 网关侧已支持**——策略经 `TD_ORDER_REQ` 帧发 `Auto` 时由 td 按 AUTO 顺序表解析，仅当合约被 fail-closed 覆盖（组合/套利、期权、未识别产品类型）或顺序表配置非法时才本地拒单（契约 td-order）；本端点不开放它属端点范围，不是 td 能力缺失 |
 | price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |
 | volume | number | 是 | 手数，正整数（≤ `DzVolume` 上限） |
 | strategy_id | string | 否 | 策略标识 = 订单**归属**，≤ 63 字节（`DzStrategyId` 容量 − 1）；缺省/空串 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）。任意文本（含不存在的策略名），见「约束」 |
@@ -607,7 +607,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 **拒单的两条路径**（前端须区别对待，但**只能靠可观察信号**）：
 
 - **柜台拒单**（`on_rsp_order_insert` / `on_err_rtn_order_insert`，如「平今仓位不足」）→ 除 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`）外还写 `NOTIFY_UI` 进消息中心（既有链路，契约 notify-ui，本端点不新增通知）。
-- **网关本地拒单**（`place_order` 出账前校验：AUTO 开平、不支持的枚举、未就绪、未知合约、风控）→ 只推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`），**不进消息中心**。
+- **网关本地拒单**（`place_order` 出账前校验：不支持的枚举、未就绪、未知合约、风控、AUTO 顺序表非法或合约被 fail-closed 覆盖、规划失败）→ 只推 `ORDER_REPORT`（`status=Rejected`，原因在 `remark`），**不进消息中心**。
 - **前端无法从回报里区分这两类**：`DzOrderReport` 没有 `error_id` 字段（td 侧的 `error_id` 只落交易库 `orders.ext`，不在行 schema 里）。可观察判据只有两条——**该 `order_id` 收到了 `status=Rejected` 的回报**（两类都会给），以及**消息中心是否出现对应通知**（只有柜台拒单有）。因此前端文案应是「委托被拒：<`remark` 原因>」，不要试图标注「柜台拒绝 / 网关拒绝」；也不得只盯消息中心判断拒单，本地拒单不会出现在那里。
 
 **约束**：

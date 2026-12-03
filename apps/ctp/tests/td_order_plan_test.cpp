@@ -6,8 +6,9 @@
  * - `td_ctp_mapping_test` 钉 `to_input_order_field` 的字段映射；本目标钉「规划出几笔、每笔
  *   什么开平/方向/量/价」与拒单原因面。发单层（`place_order`）只留一条集成用例证明
  *   「规划结果真的发出去了」（见 `td_place_order_validation_test`）。
- * - AUTO 完整拆单（四种顺序 × 今昨 × 补开仓）在 #581 往本文件扩；本票只钉骨架：显式开平
- *   标志直通 + AUTO 顺序表校验 + 原因面可区分。
+ * - AUTO 完整拆单（四种顺序 × 今昨 × 补开仓 × 父单聚合）在 #581 往本文件扩；#580 只钉
+ *   tracer bullet：显式开平标志直通 + AUTO **单 leg** 解析（默认顺序表方向、非拆分合约塌缩、
+ *   多 leg 情形 fail-closed）+ 原因面可区分。
  *
  * **手工变异基线**（本仓 C++ 侧无变异测试工具 —— `scripts/mutation_probe.py` 只驱动前端
  * vitest，#576 验收要求的替代手段就是手工构造「已知错误版本」并确认本目标能区分）：
@@ -39,6 +40,7 @@
 
 #include "td/td_ctp_mapping.h"
 #include "td/td_order_plan.h"
+#include "td/td_position.h"  // PositionHolding（AUTO 单 leg 用例构造今昨持仓）
 
 namespace dztrader::ctp {
 namespace {
@@ -205,25 +207,228 @@ TEST(OrderPlanTest, AutoSequenceValidationTable) {
 TEST(OrderPlanTest, AutoRejectsInvalidSequencesBeforePlanning) {
     const DzOrderReq req = make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/3);
     // 未配置（空表）与非法表都必须拒单：规则表是 AUTO 的唯一决策来源，没有它只能猜。
+    // 产品类型显式给期货——`UnsupportedInstrument` 是更前面的闸门（默认 UNKNOWN 会被它拦下），
+    // 本用例要钉的是「穿过合约能力检查之后，非法规则表仍然拒单」。
+    const OrderPlanContext futures{.split_today_yd = true, .product_class = DZ_PRODUCT_FUTURES};
     for (const auto& rules : std::array<OrderPlanRules, 4>{
              OrderPlanRules{}, rules_with({DZ_POSITION_EFFECT_CLOSE_TODAY}),
              rules_with({DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
                          DZ_POSITION_EFFECT_OPEN}),
              rules_with({DZ_POSITION_EFFECT_CLOSE, DZ_POSITION_EFFECT_OPEN})}) {
-        const OrderPlan plan = plan_order(req, /*holding=*/nullptr, rules);
+        const OrderPlan plan = plan_order(req, /*holding=*/nullptr, rules, futures);
         EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::InvalidRules));
         EXPECT_EQ(plan.leg_count, 0u) << "a rejected plan must not emit legs";
     }
 }
 
-TEST(OrderPlanTest, AutoIsFailClosedUntilResolverLands) {
-    // 本票骨架：顺序表合法但解析器尚未接入（#580 接入单 leg 后删除 AutoNotImplemented）。
-    // 必须返回明确失败而不是 0 leg + None —— 后者会让发单层静默空转。
-    const DzOrderReq req = make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_LONG, /*volume=*/2);
-    const OrderPlan plan = plan_order(
-        req, nullptr, rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}));
-    EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::AutoNotImplemented));
-    EXPECT_EQ(plan.leg_count, 0u);
+TEST(OrderPlanTest, AutoIsFailClosedWhenInstrumentCapabilityIsNotDeclared) {
+    // `OrderPlanContext` 的两个字段默认值都是 fail-closed 方向：`product_class` 默认
+    // `DZ_PRODUCT_UNKNOWN`（不猜成期货）、`split_today_yd` 默认 false（不猜成支持今昨拆分）。
+    // 调用方忘了填时必须拒单，绝不能按「看起来像期货」放过去——AUTO 猜错的代价是把平仓
+    // 变成开仓，凭空放大敞口（ADR 0069 决策 11）。
+    const DzOrderReq req = make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/1);
+    const OrderPlanRules legal =
+        rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                    DZ_POSITION_EFFECT_OPEN});
+    EXPECT_EQ(error_of(plan_order(req, nullptr, legal, OrderPlanContext{})),
+              static_cast<int>(PlanError::UnsupportedInstrument));
+
+    // 非期货四类产品一律拒单（组合/套利、期权、未知；TAS 与未识别都落 UNKNOWN）。
+    for (std::int8_t pc : {DZ_PRODUCT_SPREAD, DZ_PRODUCT_OPTION, DZ_PRODUCT_UNKNOWN}) {
+        SCOPED_TRACE(static_cast<int>(pc));
+        const OrderPlan plan = plan_order(
+            req, nullptr, legal, OrderPlanContext{.split_today_yd = true, .product_class = pc});
+        EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::UnsupportedInstrument));
+        EXPECT_EQ(plan.leg_count, 0u);
+    }
+}
+
+// ============================================================================
+// AUTO 单 leg 解析（#580 tracer bullet / ADR 0069 决策 4/7/9）
+//
+// 本票只覆盖「持仓足够 → 恰好拆出 1 笔」这一种情形；多 leg（补开仓）由 #581 接入。
+// 期望值手写（不由被测实现生成），开平判据来自 ADR 0069 决策 4（出厂默认 `[平昨, 平今, 开仓]`）
+// 与决策 7（非 SHFE/INE 塌缩成 `[Close, 开仓]`），不是从 `AutoSequence` 反推。
+// ============================================================================
+
+namespace {
+
+/// 造一个持仓：`today`/`yd` 为该方向（多头）的今昨量。
+PositionHolding holding_with(DzDirection side,
+                             int64_t today,
+                             int64_t yd,
+                             const char* exchange_id = "SHFE") {
+    PositionHolding h("rb2510", exchange_id);
+    h.apply_query_side(side, today + yd, yd, 3500.0);
+    return h;
+}
+
+/// 交易所能力（`InstrumentBrief::split_today_yd` 的等价输入）。
+/// 产品类型显式给期货：`OrderPlanContext::product_class` 默认 `DZ_PRODUCT_UNKNOWN`（fail-closed，
+/// 不猜成期货），AUTO 在未声明产品类型时会被 `UnsupportedInstrument` 拒掉。
+OrderPlanContext shfe() {
+    return OrderPlanContext{.split_today_yd = true, .product_class = DZ_PRODUCT_FUTURES};
+}
+OrderPlanContext non_split() {
+    return OrderPlanContext{.split_today_yd = false, .product_class = DZ_PRODUCT_FUTURES};
+}
+
+}  // namespace
+
+TEST(OrderPlanTest, AutoSingleCloseCollapsesToCloseOnNonSplitExchange) {
+    // ADR 0069 决策 7：`split_today_yd == false` 时顺序表塌缩成 `[Close, 开仓]`。
+    // 持仓 5 手（今 2 昨 3）足够卖 5 手 → 恰好 1 笔 `Close`（**不是** CloseToday/CloseYesterday：
+    // 非 SHFE 柜台收不到今昨区分，发过去会被静默转成普通平仓，语义已变）。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/2, /*yd=*/3, "CFFEX");
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/5), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   non_split());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u) << "sufficient position must collapse to exactly one close leg";
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_CLOSE);
+    EXPECT_EQ(plan.legs[0].direction, DZ_DIRECTION_SHORT);
+    EXPECT_EQ(plan.legs[0].volume, 5);
+}
+
+TEST(OrderPlanTest, AutoSingleCloseUsesDefaultSequenceYesterdayFirstOnShfe) {
+    // ADR 0069 决策 4：出厂默认 `[平昨, 平今, 开仓]`，与交易所「先开先平」的扣减方向一致。
+    // 昨仓 5、今仓 0、卖 3 → 首元素 `平昨` 足够，恰好 1 笔 `CloseYesterday`。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/0, /*yd=*/5);
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/3), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY)
+        << "the default sequence must consume the yesterday leg first";
+    EXPECT_EQ(plan.legs[0].volume, 3);
+}
+
+TEST(OrderPlanTest, AutoSingleCloseSkipsEmptyYesterdayOnShfe) {
+    // 昨仓 0、今仓 5、卖 3 → 首元素平昨没有可平量，落到第二元素 `平今`，仍是 1 笔。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/5, /*yd=*/0);
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/3), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_CLOSE_TODAY);
+    EXPECT_EQ(plan.legs[0].volume, 3);
+}
+
+TEST(OrderPlanTest, AutoClosesShortSideWhenBuying) {
+    // 买入 AUTO 平的是空头持仓（方向取自请求，平仓侧由方向推出）。
+    const PositionHolding h = holding_with(DZ_DIRECTION_SHORT, /*today=*/0, /*yd=*/4);
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_LONG, /*volume=*/4), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    EXPECT_EQ(plan.legs[0].direction, DZ_DIRECTION_LONG);
+}
+
+TEST(OrderPlanTest, AutoPlansSingleOpenLegWhenNoPosition) {
+    // 无可平量（`今=0 昨=0`）时平仓元素产不出 leg，量与开仓结尾接住全部委托 → 仍只 1 笔。
+    // 这是 `[平昨, 平今, 开仓]` 的天然结果，不是特例分支（ADR 0069 决策 9）。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/0, /*yd=*/0);
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_LONG, /*volume=*/2), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_OPEN);
+    EXPECT_EQ(plan.legs[0].volume, 2);
+}
+
+TEST(OrderPlanTest, AutoWithoutHoldingRecordIsTreatedAsZeroPosition) {
+    // 合约尚无持仓记录（`holding == nullptr`）等价于 0 持仓：只能开仓，仍是 1 笔。
+    // 若实现解引用空指针或把「没有记录」当「不知道」而拒单，这条会红。
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/1),
+                   /*holding=*/nullptr,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_OPEN);
+}
+
+TEST(OrderPlanTest, AutoRejectsWhenSplitWouldNeedMoreThanOneLeg) {
+    // #580 边界：需要补开仓（或今昨两笔）的情形要拆出多 leg，#581 才实现。
+    // 本票必须**明确拒单**而不是只发已算出的那一笔——部分发单会让策略以为整笔已委托，
+    // 未平的量静默消失（净敞口与策略意图不符）。
+    // 场景：昨仓 2、今仓 0、卖 5 → 平昨 2 + 开 3 共 2 leg。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/0, /*yd=*/2);
+    const OrderPlan plan =
+        plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/5), &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::AutoMultiLegNotImplemented));
+    EXPECT_EQ(plan.leg_count, 0u) << "a rejected plan must not emit the partial first leg";
+}
+
+TEST(OrderPlanTest, AutoMultiLegReasonIsDistinctFromInvalidRules) {
+    // 原因必须可区分：「要拆多笔（本版本还没做）」与「配置非法」处置完全不同
+    // ——前者等版本升级，后者去改配置。混成一个文案会让排查方向反了。
+    EXPECT_NE(std::string(plan_error_code(PlanError::AutoMultiLegNotImplemented)),
+              std::string(plan_error_code(PlanError::InvalidRules)));
+    EXPECT_NE(std::string(plan_error_remark(PlanError::AutoMultiLegNotImplemented)),
+              std::string(plan_error_remark(PlanError::InvalidRules)));
+}
+
+TEST(OrderPlanTest, AutoRejectsNonPositiveVolumeInsteadOfPlanningEmptyLegs) {
+    // 手数 <= 0 无法拆出任何 leg；放过去会产出 0 量报文（柜台必拒且白占流控）。
+    for (DzVolume volume : {DzVolume{0}, DzVolume{-3}}) {
+        SCOPED_TRACE(volume);
+        const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/5, /*yd=*/0);
+        const OrderPlan plan =
+            plan_order(make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, volume), &h,
+                       rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                   DZ_POSITION_EFFECT_OPEN}),
+                       shfe());
+        EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::UnsupportedRequest));
+        EXPECT_EQ(plan.leg_count, 0u);
+    }
+}
+
+TEST(OrderPlanTest, AutoLegsKeepRequestPriceAndDirectionForMarketOrders) {
+    // ADR 0069 决策 10：市价单走同一套解析，每笔 leg 都是市价单（价格字段原样携带,
+    // 柜台按 PriceType 忽略它）。
+    const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/0, /*yd=*/3);
+    DzOrderReq req = make_req(DZ_POSITION_EFFECT_AUTO, DZ_DIRECTION_SHORT, /*volume=*/2,
+                              /*price=*/0.0);
+    req.price_type = DZ_PRICE_MARKET;
+    const OrderPlan plan =
+        plan_order(req, &h,
+                   rules_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN}),
+                   shfe());
+
+    ASSERT_EQ(error_of(plan), static_cast<int>(PlanError::None));
+    ASSERT_EQ(plan.leg_count, 1u);
+    EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    EXPECT_EQ(plan.legs[0].direction, DZ_DIRECTION_SHORT);
+    EXPECT_DOUBLE_EQ(plan.legs[0].price, 0.0);
 }
 
 // ============================================================================

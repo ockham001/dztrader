@@ -70,6 +70,20 @@ public:
     const std::string* find_strategy(DzOrderId order_id) const;
     void erase_strategy(DzOrderId order_id);
 
+    /// 登记 DzOrderId -> **调用方传入的**开平标志（#580 父单语义，ADR 0069 Consequences）。
+    ///
+    /// 为什么需要单独一张表：柜台回报（`to_order_record` / `map_input_order_enums`）只能看到
+    /// 那个 leg 的真实开平（`Open` / `CloseYesterday` / ...），而策略侧看到的是**父单**——
+    /// 父单的 `position_effect` 必须是用户当初传的 `AUTO`，否则「我下了 AUTO，回报里却写着
+    /// 平昨」会让策略以为自己下的是显式平仓（ADR 0067 决策 2 的 payload 语义：字段不变，
+    /// 只改语义）。leg 的真实开平留在 td 内部（`orders.ext` 的 leg 数组，由 #583/#581 承载）。
+    ///
+    /// **只在 `position_effect == AUTO` 时登记**：显式标志的父单与 leg 开平本来就相同，
+    /// 多存一份只会让「哪份是真相」产生歧义。
+    void insert_parent_effect(DzOrderId order_id, DzPositionEffect effect);
+    /// 按 DzOrderId 查调用方传入的开平标志；未登记（显式标志 / 外部单）返回 nullptr。
+    const DzPositionEffect* find_parent_effect(DzOrderId order_id) const;
+
     size_t size() const noexcept { return ref_to_id_.size(); }
     void clear() noexcept;
 
@@ -84,6 +98,8 @@ private:
     std::unordered_map<DzOrderId, CancelContext> id_to_ctx_;
     /// DzOrderId -> 裸策略名 (回报回填 strategy_id; 外部单无条目)
     std::unordered_map<DzOrderId, std::string> id_to_strategy_;
+    /// DzOrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）
+    std::unordered_map<DzOrderId, DzPositionEffect> id_to_parent_effect_;
 };
 
 /// OnRspError 路由结果 (ADR 0055 / #457): 通用错误按在途查询的 nRequestID 归位。

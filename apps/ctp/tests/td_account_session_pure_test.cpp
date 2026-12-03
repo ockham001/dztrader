@@ -290,6 +290,49 @@ TEST(OrderRefMapTest, ClearAlsoClearsCancelContext) {
 }
 
 // ============================================================================
+// 父单开平语义 (#580 / ADR 0069 Consequences)
+//
+// 策略侧看到的是父单：它的 `position_effect` 必须是用户传入的 AUTO，而不是这个 leg 的
+// 真实开平。这张表只在 AUTO 时登记（显式标志两者相同，多存一份会产生「哪份是真相」）。
+// ============================================================================
+
+TEST(OrderRefMapTest, ParentEffectRoundTripsForAutoOnly) {
+    OrderRefMap m;
+    m.insert_parent_effect(100, DZ_POSITION_EFFECT_AUTO);
+    const DzPositionEffect* found = m.find_parent_effect(100);
+    ASSERT_NE(found, nullptr) << "AUTO must be remembered as the parent effect";
+    EXPECT_EQ(*found, DZ_POSITION_EFFECT_AUTO);
+
+    // 显式标志不登记：查不到 = 消费方保留回报原值（两条路径都正确）。
+    for (DzPositionEffect explicit_effect :
+         {DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE, DZ_POSITION_EFFECT_CLOSE_TODAY,
+          DZ_POSITION_EFFECT_CLOSE_YESTDAY}) {
+        SCOPED_TRACE(static_cast<int>(explicit_effect));
+        m.insert_parent_effect(200, explicit_effect);
+        EXPECT_EQ(m.find_parent_effect(200), nullptr)
+            << "explicit offsets must not create a parent-effect entry";
+    }
+}
+
+TEST(OrderRefMapTest, ParentEffectReRegistrationCanDowngradeToExplicit) {
+    // 同一个 order_id 先当 AUTO 登记、后被显式标志覆盖：AUTO 条目必须被清掉，否则
+    // 一条显式平仓回报会被错误地改写成 AUTO（真相表只剩一份，不能叠加）。
+    OrderRefMap m;
+    m.insert_parent_effect(300, DZ_POSITION_EFFECT_AUTO);
+    ASSERT_NE(m.find_parent_effect(300), nullptr);
+    m.insert_parent_effect(300, DZ_POSITION_EFFECT_CLOSE);
+    EXPECT_EQ(m.find_parent_effect(300), nullptr)
+        << "re-registering as an explicit offset must drop the AUTO entry";
+}
+
+TEST(OrderRefMapTest, ClearAlsoClearsParentEffect) {
+    OrderRefMap m;
+    m.insert_parent_effect(100, DZ_POSITION_EFFECT_AUTO);
+    m.clear();
+    EXPECT_EQ(m.find_parent_effect(100), nullptr);
+}
+
+// ============================================================================
 // sync_order_ref (设计 §9.4)
 // ============================================================================
 
