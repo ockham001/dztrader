@@ -38,6 +38,17 @@ struct CancelContext {
     int32_t session_id = 0;     ///< CTP SessionID (方式 B)
 };
 
+/// 把本地/柜台给出的 `OrderRef` 归一化为 CTP 的 12 位左补零形态。
+///
+/// **为什么需要统一实现**（#581）：本地发单用 `std::to_string(order_ref_)` 得到 `"1"`，柜台
+/// 回报回传 `OrderRef[13]` 的 `"000000000001"`。凡是拿 `OrderRef` 当键的地方（本文件的
+/// `OrderRefMap`、`ReportFilter` 的 leg 去重）都必须把两者折叠成同一个串，否则键永远对不上
+/// ——映射查不到会把这笔本地单当外部单、leg 去重会退化成「每条回报都是新的」。
+/// 两份实现各写一遍必然漂移（一份补零、一份 `stoll` 重排），因此只保留这一份。
+///
+/// 非数字 / 空串**原样返回**（外部单的 OrderRef 可能是任意字符串，强制补零会造出假键）。
+[[nodiscard]] std::string normalize_order_ref(const std::string& order_ref);
+
 /// order_ref / OrderSysID -> DzOrderId 映射表 (设计 §9.3)
 ///
 /// 线程模型: 仅主线程访问, 无锁
@@ -90,10 +101,6 @@ public:
     void clear() noexcept;
 
 private:
-    /// 将 order_ref 归一化为 12 位补零格式 (与 CTP TThostFtdcOrderRefType 一致).
-    /// 非数字字符串原样返回 (外部订单可能传入非数字 OrderRef, 不强制归一化).
-    static std::string normalize_order_ref(const std::string& order_ref);
-
     std::unordered_map<std::string, DzOrderId> ref_to_id_;
     std::unordered_map<std::string, DzOrderId> sys_to_id_;
     /// C4: DzOrderId -> CancelContext (撤单反向查找)

@@ -191,7 +191,7 @@ TEST_F(TdDataSyncIntegrationTest, ReplayStormDedupEndToEnd) {
     // 消费者端: 转发 + 分配 seq + 更新基准 + 落库 (单条)
     const uint64_t new_seq = W + 1;
     changed.base.seq = new_seq;
-    filter.accept_order(changed);
+    filter.accept_leg_report(changed, new_seq);
     {
         PersistWriter w(db_path_, "dztd_test");
         w.open();
@@ -801,7 +801,7 @@ TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
 // seam ① 进程内组装: ReportFilter (去重基准) + OrderTradeAvgTracker (每单累计) +
 // 真 PersistWriter (落库). on_rtn_trade 的转发次序在此按同序编排:
 //   ① check_trade (kSkip 早退) ② 分配 seq ③ accept_trade ④ 落成交
-//   ⑤ tracker.add_trade ⑥ 均价变化 → order_record_with_avg + 新 seq + accept_order + 落委托.
+//   ⑤ tracker.add_trade ⑥ 均价变化 → update_parent_avg + 新 seq + 落委托.
 // 断言只看对外可观察行为: DB 行内容 / 跟踪器口径 / 重放裁决.
 // ============================================================================
 
@@ -849,8 +849,15 @@ public:
             rpt.base.avg_price = base->base.avg_price;
         }
         rpt.base.seq = ++seq_;
-        filter_.accept_order(rpt);
-        writer_.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = rpt});
+        // #581：委托行是**父单聚合行**，走 leg 回报入口（单 leg 场景下行为与旧的
+        // `accept_order` 一致，但语义正确：聚合、终态吸收、Σ leg 成交都按新规则算）。
+        //
+        // 均价由本函数在调用前算好并写进 `rpt`（累计值优先 → 基准行值 → 0），因此这里要把
+        // 它带进聚合行——否则「成交先到、委托后到」这条路会丢掉累计均价（聚合行的
+        // `avg_price` 只由 `set_parent_avg` 显式写入，不从 leg 回报继承）。
+        const OrderRecord& accepted = filter_.accept_leg_report(rpt, rpt.base.seq);
+        filter_.set_parent_avg(rpt.base.order_id, rpt.base.avg_price);
+        writer_.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = accepted});
     }
 
     void refresh_order_avg(int64_t order_id) {
@@ -863,10 +870,11 @@ public:
         if (!avg.has_value() || avg_price_unchanged(*avg, base->base.avg_price)) {
             return;
         }
-        OrderRecord updated = order_record_with_avg(*base, *avg);
-        updated.base.seq = ++seq_;
-        filter_.accept_order(updated);
-        writer_.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = updated});
+        const OrderRecord* refreshed = filter_.update_parent_avg(order_id, *avg, ++seq_);
+        if (refreshed == nullptr) {
+            return;
+        }
+        writer_.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = *refreshed});
     }
 
     /// 日切 (AccountSession::set_trading_day 内同一步): 清空每单累计, 上一交易日成交不参与均价.

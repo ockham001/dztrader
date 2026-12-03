@@ -211,7 +211,11 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | direction | Long / Short / Net / Unknown |
 | position_effect | Auto / Open / Close / CloseToday / CloseYesterday / Unknown |
 | price_type | Limit / Market / Stop / Fak / Fok / Rfq / Unknown |
-| status | Submitting / NotTraded / PartTraded / AllTraded / Cancelled / Rejected / Unknown |
+| status | Submitting / NotTraded / PartTraded / AllTraded / Cancelled / Rejected / PartTradedCancelled / Unknown |
+
+`PartTradedCancelled` 是**终态**：已无未成交余量、不可撤、不冻结持仓。它不由柜台状态码映射产生
+（柜台回报描述的是单笔柜台报单），只由 td 内部的父单聚合转移产出；**不属于** §2.9.5 的未成交口径
+（`unfilled_orders` / `unfilled_volume` 的集合仍是 `Submitting` / `NotTraded` / `PartTraded`）。
 
 `Unknown` 表示**收到了不认识的柜台取值**（网关没跟上柜台，或柜台给了坏数据），不是「尚未确定」：
 
@@ -651,7 +655,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
    - 写通道不可用：503 `{"error":"shm writer not available"}`（不带 `code`）。
 5. 写帧失败：503 `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态离开可撤集合**（正常结局是转 `Cancelled`；若撤单在途时该单被成交吃掉则转 `AllTraded`，两者都表示已无未成交余量，前端均据此收口等待态。异步，无独立确认帧；契约 td-data-sync §7、webui-ws §5 第 18 条）。
+**响应**：200 `{"ok":true}`——仅表示已写入事件通道，不代表柜台已接受撤单；生效信号 = 该 `order_id` 的 `td_order_report` **状态离开可撤集合**（正常结局是转 `Cancelled`；若撤单在途时该单被成交吃掉则转 `AllTraded`；父单部分成交后全部撤销的聚合终态 `PartTradedCancelled` 同样表示已无未成交余量——前端均据此收口等待态。异步，无独立确认帧；契约 td-data-sync §7、webui-ws §5 第 18 条）。
 
 **不可撤 / 未知委托编号**（`order_id` 不存在 / 不属于该账户 / 不是当日委托 / **外部单**）：
 
@@ -759,5 +763,5 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 细状态（登录态/交易日/登录时间/进度）以 WS `td_rtn_status` 与 `progress` 为唯一来源，不从 `td_rtn_config` 推导。
   - **会话控制**（§2.9.10）：登录/登出的按钮规则与 pending 清除见契约 td-connection「前端义务」与 ADR 0051（登录仅 `progress.current <= progress.min` 可用；登出在任意非未登录态可用）；不以 HTTP 200 或 WS ack 判定结果，pending 由 `progress` / `td_rtn_status` 清除。
   - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。
-  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
+  - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。

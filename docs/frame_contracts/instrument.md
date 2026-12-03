@@ -116,7 +116,8 @@
 **`product_class` 字典**：取值域为 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`），
 `UNKNOWN` 为兜底值——网关无法归类时填 `UNKNOWN`，**不得**以猜测的品种类型替代。CTP 映射
 （`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`FUTURES`、`Options`/`SpotOption`→`OPTION`、`Combination`→`SPREAD`、
-`Spot`→`SPOT`、其余（EFP/TAS/MI 等）→`UNKNOWN`。
+`Spot`→`SPOT`、`TAS`→`TAS`（单列：AUTO 拆单对它的拒单原因必须与「未识别」可区分，ADR 0069 决策 11）、
+其余（EFP/MI 等）→`UNKNOWN`。
 
 ## 7. DB 查询语义（`dz_db_query_instruments`）
 
@@ -176,7 +177,7 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "symbol,price_tick,
 | StartDelivDate / EndDelivDate / DeliveryYear / DeliveryMonth | 投机平台不交割；可交易窗口由 `listed_date`/`delisted_date` 两列覆盖 |
 | CreateDate、MaxMarginSideAlgorithm、CombinationType、ExchangeInstID | 无消费方 |
 | InstLifePhase / IsTrading | 盘中动态数据，不入静态表 |
-| PositionType / PositionDateType | 由 `OffsetConvertMode`（账户/交易所级配置）承载 |
+| PositionType / PositionDateType | 柜台设置值，**不作交易正确性判据**；今昨拆分能力由交易所白名单预计算成 `split_today_yd`（ADR 0069 决策 6） |
 | LongMarginRatio / ShortMarginRatio | 费率数据，不入合约表（费率能力已删除，ADR 0013） |
 | `settlement_method` / `option_exercise_style` / `option_series` | 物理列保留、不承诺、不可查询；任意 upsert 重置为默认值（当前无消费方）；对应功能落地时启用 |
 
@@ -199,7 +200,7 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "symbol,price_tick,
 1. `symbol ≠ instrument_id` 合法（CZCE 手工消歧）；不做自动消歧流程。
 2. **核对**：CTP `ExpireDate` 是否等于最后交易日（实盘抽查 rb/IF/IO/m/SR/si + 1 期权），例外写回本契约。
 3. **核对**：`UnderlyingMultiple` 语义（CFFEX 指数期权 / 商品期权各一例）。
-4. `OffsetConverter` 已实现未接入下单路径（独立待办，见 ADR 0008）。
+4. 平今昨拆分由 AUTO 顺序表在 td 内解析（ADR 0069）；旧的独立拆分实现已删除（#581），无并行能力。
 5. SDK `.so` 分发形态的 PIC 缺口（独立待办）。
 6. 旧 dev 库清理：旧 `db/td.db`（含旧 schema 与按 td 进程分库的旧文件）**直接丢弃**，无迁移链（ADR 0041）；
    交易库 `db/trade.db` 由主进程（master）建库/重建，子进程打开失败时等待重试或降级。

@@ -534,6 +534,10 @@ int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept {
             return DZ_PRODUCT_SPREAD;
         case THOST_FTDC_PC_Spot:
             return DZ_PRODUCT_SPOT;
+        case THOST_FTDC_PC_TAS:
+            // #581 / ADR 0069 决策 11: TAS 单列, 不与「未识别」混成一个原因 ——
+            // AUTO 的拒单原因必须能区分「认识但不支持自动拆」与「读不懂这是什么合约」。
+            return DZ_PRODUCT_TAS;
         default:
             return DZ_PRODUCT_UNKNOWN;
     }

@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -250,6 +252,68 @@ TEST(ConfigCommitTest, NewOpsAreValidatedAtomically) {
 // ============================================================================
 // 保存成功：配置生效 + 拍平恰好一次
 // ============================================================================
+
+TEST(ConfigCommitTest, IllegalAutoSequencesRejectTheWholeConfigOpWholesale) {
+    // **票面 AC1 的端到端形态**：五条非法 AUTO 顺序表经配置 op 写入时，必须
+    // (a) 被拒、(b) **整次 op 不生效**——配置内存没变、磁盘没写、拍平没跑。
+    //
+    // 为什么必须在 commit 层而不只在 `validate_trading_rules_layer` 层断言：写入期校验
+    // 存在与否，最终要看的是「坏配置能不能进盘」。只测校验函数的话，若哪天有人把它从
+    // `validate()` 里摘掉，校验函数本身仍然绿。
+    const std::array<nlohmann::json, 5> illegal = {{
+        nlohmann::json::array(),                                      // 空表
+        nlohmann::json::array({"CloseToday"}),                        // 不以开仓结尾
+        nlohmann::json::array({"CloseYesterday", "CloseToday"}),      // 同上（两元素）
+        nlohmann::json::array({"CloseToday", "CloseToday", "Open"}),  // 重复
+        nlohmann::json::array({"Open", "CloseToday"}),                // 开仓不在末尾
+    }};
+    for (const auto& sequence : illegal) {
+        SCOPED_TRACE(sequence.dump());
+        TdConfig current = make_valid_config();
+        const auto before_sequence = current.ext.rules.auto_sequence;
+        const auto before_products = current.product_rules;
+        const auto before_instruments = current.instrument_rules;
+
+        PersistSpy persist;
+        AppliedSpy applied;
+        const auto outcome = commit_config_change(
+            &current,
+            make_req(TdConfigOp::SetExt,
+                     nlohmann::json{{"ext", {{"rules", {{"auto_sequence", sequence}}}}}}),
+            persist.fn(), applied.fn());
+
+        // (a) 被拒：校验失败（不是「op 参数非法」，也不是悄悄应用）。
+        EXPECT_EQ(outcome.result, ConfigCommitResult::ValidateRejected) << outcome.detail;
+        // (b) 整次不生效：内存三处规则都没变。
+        EXPECT_EQ(current.ext.rules.auto_sequence, before_sequence);
+        EXPECT_EQ(current.product_rules, before_products);
+        EXPECT_EQ(current.instrument_rules, before_instruments);
+        // 且没有落盘、没有拍平。
+        EXPECT_EQ(persist.calls, 0) << "config must not reach disk when validation fails";
+        EXPECT_EQ(applied.calls, 0) << "flattening must not run when validation fails";
+    }
+}
+
+TEST(ConfigCommitTest, LegalAutoSequencesAreAccepted) {
+    // 反向自证：五张合法表（四种票面配置 + `[开仓]`）都能通过，避免把整个 op 写成恒拒。
+    // 没有这条，上面那条用例在「一律拒绝」的错误实现下也会全绿。
+    for (const auto& sequence :
+         {nlohmann::json::array({"Open"}), nlohmann::json::array({"CloseYesterday", "Open"}),
+          nlohmann::json::array({"CloseToday", "Open"}),
+          nlohmann::json::array({"CloseYesterday", "CloseToday", "Open"}),
+          nlohmann::json::array({"CloseToday", "CloseYesterday", "Open"})}) {
+        SCOPED_TRACE(sequence.dump());
+        TdConfig current = make_valid_config();
+        PersistSpy persist;
+        AppliedSpy applied;
+        const auto outcome = commit_config_change(
+            &current,
+            make_req(TdConfigOp::SetExt,
+                     nlohmann::json{{"ext", {{"rules", {{"auto_sequence", sequence}}}}}}),
+            persist.fn(), applied.fn());
+        EXPECT_EQ(outcome.result, ConfigCommitResult::Applied) << outcome.detail;
+    }
+}
 
 TEST(ConfigCommitTest, SaveSuccessAppliesConfigAndFlattensExactlyOnce) {
     TdConfig current = make_valid_config();

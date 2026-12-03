@@ -91,6 +91,7 @@ export function tdOrderStatusText(status: TdOrderRow['status']): string {
     case 'AllTraded': return '全部成交'
     case 'Cancelled': return '已撤单'
     case 'Rejected': return '已拒绝'
+    case 'PartTradedCancelled': return '部分成交后撤销'
     case 'Unknown': return '未知'
     default: return String(status)
   }

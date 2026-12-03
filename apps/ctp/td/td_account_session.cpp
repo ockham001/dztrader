@@ -523,6 +523,7 @@ void AccountSession::refresh_order_avg(int64_t order_id) {
     if (!report_filter_) {
         return;
     }
+    // #581：均价属**父单**聚合行（Σ价×量 / Σ量，ADR 0067 决策 2）。leg 行没有独立均价语义。
     const OrderRecord* base = report_filter_->find_order(order_id);
     if (base == nullptr) {
         return;
@@ -532,14 +533,27 @@ void AccountSession::refresh_order_avg(int64_t order_id) {
     if (!avg.has_value() || avg_price_unchanged(*avg, base->base.avg_price)) {
         return;
     }
-    // 刷新行只覆盖均价派生列, 对比字段保持基准值 → 重放仍 kSkip (去重基准不被均价破坏).
-    OrderRecord updated = order_record_with_avg(*base, *avg);
-    updated.base.seq = ++seq_counter_;
-    report_filter_->accept_order(updated);
-    write_order_rpt(updated.base);
-    persist_order(updated);
+    // 刷新行只覆盖均价派生列（`update_parent_avg` 内部只改 avg_price），对比字段保持
+    // 基准值 → 重放仍 kSkip（去重基准不被均价破坏）。
+    const OrderRecord* refreshed = report_filter_->update_parent_avg(order_id, *avg, /*seq=*/0);
+    if (refreshed == nullptr) {
+        return;
+    }
+    // 该父单**本轮还有待推帧**（同批次里刚有 leg 回报）：把均价并进那一行，由 flush 一并写出
+    // ——这正是 ADR 0067 决策 8「同一父单在一个处理轮次内只推一帧」要覆盖的情形（成交引起
+    // 的均价刷新与状态变化属同一次变化）。否则立即取号写出。
+    if (PendingOrderReport* pending = find_pending_order_report(order_id); pending != nullptr) {
+        pending->record.base.avg_price = *avg;
+        SPDLOG_DEBUG("td order avg merged into pending report | account={} order_id={} avg={}",
+                     account_id_, order_id, *avg);
+        return;
+    }
+    OrderRecord to_write = *refreshed;
+    to_write.base.seq = ++seq_counter_;
+    write_order_rpt(to_write.base);
+    persist_order(to_write);
     SPDLOG_DEBUG("td order avg refreshed | account={} order_id={} avg_price={} seq={}", account_id_,
-                 order_id, *avg, updated.base.seq);
+                 order_id, *avg, to_write.base.seq);
 }
 
 // ============================================================================
@@ -1087,20 +1101,41 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             check_replay_external_order(rpt);
         }
 
-        // ③ 转发: 分配 seq -> 更新基准 -> 推帧 -> 落库 (同一事件 shm 帧与 DB 行同 seq).
-        // 均价不来自柜台 (CTP 无该字段): 有当日成交累计 → 用累计值; 否则保留基准行均价
-        // (跨日 GFD 单不得被清零); 两者都没有 → 0 (无成交语义). 顺序无关: 成交先到时
-        // 累计已建, 委托回报在此带走均价.
-        if (const auto avg = order_avgs_.avg_price(rpt.base.order_id); avg.has_value()) {
-            rpt.base.avg_price = *avg;
-        } else if (const OrderRecord* base = report_filter_->find_order(rpt.base.order_id);
-                   base != nullptr) {
-            rpt.base.avg_price = base->base.avg_price;
+        // ③ 转发: 分配 seq -> 更新基准（含父单聚合）-> 排队推帧 -> 落库。
+        //
+        // **落库/推帧的是父单聚合行，不是这条 leg 的回报**（#581 / ADR 0067 决策 1/2）：
+        // `order_id` 是父单，`orders` 表每父单一行；leg 明细只可能在 `orders.ext`（#583）。
+        // 若把 leg 行直接落库，N 个 leg 会互相 `ON CONFLICT DO UPDATE` 覆盖，父单的最后状态
+        // 取决于哪条 leg 最后到 —— 静默丢数据。
+        //
+        // **推送走轮末合并队列**（ADR 0067 决策 8）：同一父单在本处理轮次内的多条 leg 变化
+        // 只推一帧。`flush_pending_order_reports()` 由 `TdApi::run` 在每批事件后调用。
+        if (!report_filter_) {
+            // 兜底（正常路径到不了：登录日装载必然建立过滤器）：宁可推 leg 行也不静默丢弃。
+            rpt.base.seq = ++seq_counter_;
+            write_order_rpt(rpt.base);
+            persist_order(rpt);
+        } else {
+            // seq 与落库都留到 flush（同轮合并推帧，见 `queue_order_report` 的注释）。
+            // 这里只把聚合行排进队列；`accept_leg_report` 的 seq 参数传 0 —— 真正取号在 flush。
+            const OrderRecord& parent = report_filter_->accept_leg_report(rpt, /*seq=*/0);
+            OrderRecord aggregate = parent;
+            // 均价不来自柜台 (CTP 无该字段): 有当日成交累计 → 用累计值; 否则保留基准行均价
+            // (跨日 GFD 单不得被清零); 两者都没有 → 0 (无成交语义). 顺序无关: 成交先到时
+            // 累计已建, 委托回报在此带走均价.
+            // 均价是**父单**的派生列（Σ成交加权），故按父单 `order_id` 取累计。
+            if (const auto avg = order_avgs_.avg_price(aggregate.base.order_id); avg.has_value()) {
+                aggregate.base.avg_price = *avg;
+                report_filter_->set_parent_avg(aggregate.base.order_id, *avg);
+            }
+            queue_order_report(aggregate);
+            SPDLOG_DEBUG(
+                "td rtn order leg | account={} order_id={} order_ref={} leg_status={} "
+                "leg_traded={} parent_status={} parent_traded={}",
+                account_id_, aggregate.base.order_id, f.order.OrderRef,
+                magic_enum::enum_name(rpt.base.status), rpt.base.volume_traded,
+                magic_enum::enum_name(aggregate.base.status), aggregate.base.volume_traded);
         }
-        rpt.base.seq = ++seq_counter_;
-        report_filter_->accept_order(rpt);
-        write_order_rpt(rpt.base);
-        persist_order(rpt);
 
         // 活动平仓挂单 → 冻结重算 (kReplay 阶段同样应用; 基准未就绪时跳过)
         if (position_baseline_ready_) {
@@ -1127,10 +1162,6 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             }
         }
 
-        SPDLOG_DEBUG(
-            "td rtn order | account={} order_id={} order_ref={} status={} traded={} seq={}",
-            account_id_, rpt.base.order_id, f.order.OrderRef,
-            magic_enum::enum_name(rpt.base.status), rpt.base.volume_traded, rpt.base.seq);
     } catch (const std::exception& e) {
         // "宁肯乱码也不能崩溃": 不传播异常到 TdApi 主循环
         SPDLOG_ERROR(
@@ -1275,7 +1306,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
     // `DzOrderReq.direction` 只允许 LONG/SHORT: 报单方向必须明确买或卖, 没有第三种可能.
     // 注意 NET(0) 不是合法的报单方向 —— 它是**内部持仓侧标签**(见 td_position.h 的
     // ActiveOrderUpdate.direction, 默认值 DZ_DIRECTION_NET, 表示「未标注/净」), 由
-    // td_offset_converter 以内部入参形式消费, 不走本接口. UNKNOWN(-128) 表示柜台数据坏了.
+    // `plan_order` 以内部入参形式消费, 不走本接口. UNKNOWN(-128) 表示柜台数据坏了.
     // 两者都必须在本地拒单, 绝不发往 CTP.
     if (req.direction != DZ_DIRECTION_LONG && req.direction != DZ_DIRECTION_SHORT) {
         SPDLOG_WARN(
@@ -1317,7 +1348,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
     }
 
     // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。显式开平标志直通为
-    // 单 leg；AUTO 按顺序表解析（#580 单 leg tracer bullet，多 leg 由 #581 接入）。
+    // 单 leg；AUTO 按顺序表解析（#580 骨架 / #581 完整多 leg：最多 3 个 leg）。
     const PositionHolding* holding = holding_it != holdings_.end() ? &holding_it->second : nullptr;
     // 下单热路径读**已拍平的扁平结果**（#579 / ADR 0068 决策 3）：一次指针解引用，零次额外
     // 查找、零次 optional 判断。规则块为空（会话尚未注入快照）时退化为「无规则」——
@@ -1357,8 +1388,59 @@ void AccountSession::place_order(const DzOrderReq& req) {
     }
 
     // 逐 leg 发送 (设计 §9.4)：每个 leg 独立 order_ref / request_id / 撤单定位（ADR 0067
-    // 决策 3）。#580 的单 leg tracer bullet 下这里恒执行 1 次；多 leg（补开仓 / 今昨两档）
-    // 由 #581 接入，届时失败回滚 / 预冻结 / 撤单定位的 per-leg 形状由 #582/#583 扩展。
+    // 决策 3）。#581 起一次可执行 1~3 次（AUTO 平今 + 平昨 + 补开仓）。
+    //
+    // **建 leg 前先把父单与其全部计划 leg 登记进重放过滤器**（#581）：父单聚合需要「全部
+    // leg」这个输入，只按已回报的 leg 聚合会让「3 个 leg 只回了第 1 个且全成」立刻判成
+    // 父单 ALL_TRADED（见 `ReportFilter` 类注释）。登记必须在**任何一条 leg 发出之前**完成，
+    // 否则首条 leg 的回报可能先到、被当成一个单 leg 的父单。
+    //
+    // 本父单第一条 leg 将使用的 order_ref 基数。循环里每次 `++order_ref_`，因此第 i 个 leg 的
+    // ref = `first_order_ref + i`。计划登记（下面 seed）与失败回滚**共用这一条公式**，避免两处
+    // 各算一遍而漂移（第一版回滚用了已递增后的 `order_ref_` 再加偏移，差 1，回滚的 leg 对不上）。
+    const int64_t first_order_ref = order_ref_ + 1;
+    // 已成功发出的 leg 数（失败回滚时据此判断「整笔拒单」还是「部分发出」）。
+    std::size_t sent_legs = 0;
+
+    // 这里同时定下父单骨架行：`base.volume` = 原始委托量（ADR 0067 决策 2，leg 量只进聚合），
+    // `base.position_effect` = 用户传入的开平（AUTO 保留，ADR 0069 Consequences）。
+    if (report_filter_) {
+        OrderRecord parent_seed{};
+        parent_seed.base.order_id = req.order_id;
+        copy_string(parent_seed.base.strategy_id, req.strategy_id, true);
+        copy_string(parent_seed.base.account_id, req.account_id, true);
+        copy_string(parent_seed.base.instrument_id, req.instrument_id, true);
+        copy_string(parent_seed.base.exchange_id, it->second.exchange_id.c_str(), true);
+        parent_seed.base.direction = req.direction;
+        parent_seed.base.position_effect = req.position_effect;
+        parent_seed.base.price_type = req.price_type;
+        parent_seed.base.price = req.price;
+        parent_seed.base.volume = req.volume;
+        parent_seed.base.volume_traded = 0;
+        parent_seed.base.status = DZ_ORDER_SUBMITTING;
+        parent_seed.base.date = trading_day_;
+        parent_seed.base.time = 0;
+        parent_seed.is_external = 0;
+        if (trading_day_ > 0) {
+            dztrader::Date d{trading_day_};
+            auto* end =
+                std::format_to_n(parent_seed.trading_day, sizeof(parent_seed.trading_day) - 1,
+                                 "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
+                    .out;
+            *end = '\0';
+        }
+        report_filter_->seed_parent(parent_seed);
+        for (std::size_t i = 0; i < plan.leg_count; ++i) {
+            // 计划槽的 ref 与下面发送循环实际分配的 `OrderRef` 必须一致（同一 `first_order_ref`
+            // 基数），否则键对不上、每条回报都走「未登记 leg」兜底，计划集失去意义。
+            report_filter_->add_planned_leg(
+                req.order_id,
+                ReportFilter::PlannedLeg{
+                    .order_ref = std::to_string(first_order_ref + static_cast<int64_t>(i)),
+                    .position_effect = plan.legs[i].position_effect,
+                    .volume = plan.legs[i].volume});
+        }
+    }
     for (std::size_t i = 0; i < plan.leg_count; ++i) {
         const PlannedLeg& leg = plan.legs[i];
         // order_ref 递增 (设计 §9.4)
@@ -1383,10 +1465,31 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 绝不退回「兜底成限价/开仓」把错误指令发给交易所.
             SPDLOG_ERROR(
                 "td place_order rejected: unmappable order | account={} order_id={} "
-                "price_type={} position_effect={}",
-                account_id_, req.order_id, static_cast<int>(leg_req.price_type),
-                static_cast<int>(leg_req.position_effect));
-            reject_order(req, "无法映射为柜台委托");
+                "order_ref={} price_type={} position_effect={} sent_legs={}",
+                account_id_, req.order_id, order_ref_, static_cast<int>(leg_req.price_type),
+                static_cast<int>(leg_req.position_effect), sent_legs);
+            // 与本 leg 的**发送失败**同一处置（见下方 `ret != 0` 分支的注释）：这条 leg 从未
+            // 存在，从计划集移除；若前面已有 leg 发出，绝不整笔拒单（整笔写终态会让后续 leg
+            // 的回报被终态吸收，成交静默丢失）。未发出的后续 leg 计划槽同样一并移除。
+            if (report_filter_) {
+                report_filter_->drop_planned_leg(
+                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(i)));
+                for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
+                    report_filter_->drop_planned_leg(
+                        req.order_id,
+                        std::to_string(first_order_ref + static_cast<int64_t>(pending)));
+                }
+            }
+            if (sent_legs == 0) {
+                order_ref_map_.erase_strategy(req.order_id);
+                order_ref_map_.erase_parent_effect(req.order_id);
+                reject_order(req, "无法映射为柜台委托");
+                return;
+            }
+            SPDLOG_ERROR(
+                "td place_order partially unmappable | account={} order_id={} sent_legs={} "
+                "planned_legs={}",
+                account_id_, req.order_id, sent_legs, plan.leg_count);
             return;
         }
         // BrokerID 单独填 (CTP 要求, to_input_order_field 不填)
@@ -1409,21 +1512,60 @@ void AccountSession::place_order(const DzOrderReq& req) {
         if (ret != 0) {
             SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, req.order_id, order_ref_);
-            // 失败回滚映射（与上面三处登记对称：父单开平表也要撤掉，否则迟到的柜台回报
-            // 会被这条已拒委托的 AUTO 覆写污染——见 review #580 standards finding 9）
+            // 只回滚**这条 leg 自己**的登记（`order_ref -> order_id` 与计划集槽）。
+            //
+            // `strategy_id` 与父单开平是**父单级**登记，不能在这里撤掉：多 leg 时前序 leg 已经
+            // 真实发出，它们的回报还要靠这两项回填策略归因与父单 AUTO 语义。撤掉会让「部分
+            // leg 已发出」的父单在回报里丢掉 strategy_id、并把 leg 的真实开平当成父单语义。
             order_ref_map_.erase_by_order_ref(order_ref_str);
-            order_ref_map_.erase_strategy(req.order_id);
-            order_ref_map_.erase_parent_effect(req.order_id);
-            reject_order(req, std::format("CTP 下单失败: ret={}", ret));
+            const bool any_leg_sent = sent_legs > 0;
+            if (report_filter_) {
+                report_filter_->drop_planned_leg(req.order_id, order_ref_str);
+            }
+            // 后续所有 leg 也不再发送：发送被拒（非 0）通常意味着通道/流控层面的问题，
+            // 继续逐笔试发只会把同一条错误刷 N 遍，并让「哪些 leg 真的发出去了」更难看懂。
+            // 它们的计划槽必须一并移除——否则父单聚合会永远等着一批永不到达的 leg，
+            // 停在非终态、冻结永不释放。
+            for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
+                if (report_filter_) {
+                    report_filter_->drop_planned_leg(
+                        req.order_id,
+                        std::to_string(first_order_ref + static_cast<int64_t>(pending)));
+                }
+            }
+            if (!any_leg_sent) {
+                // 一条都没发出去：父单级登记一并回滚，整笔拒单（与 #580 起的行为一致）。
+                order_ref_map_.erase_strategy(req.order_id);
+                order_ref_map_.erase_parent_effect(req.order_id);
+                reject_order(req, std::format("CTP 下单失败: ret={}", ret));
+                return;
+            }
+            // **部分 leg 已发出**（多 leg 拆单的失败面）：绝不能整笔拒单。
+            //
+            // 整笔写 `REJECTED` 会造出一个用户不可见的分裂态：柜台那边已经有 leg 真实挂着/
+            // 成交，而 `orders` 与策略侧看到的是「已拒绝」；更糟的是父单一旦落成终态，后续
+            // 这些 leg 的回报会被终态吸收（ADR 0067 决策 6），成交彻底丢失 → 策略以为一笔
+            // 没成，实际敞口已经变了。这类静默分裂正是本票要消除的形态。
+            //
+            // 正确处理：已发出的 leg 照常聚合（未发出的已从计划集移除，不进 Σ leg 委托量）。
+            // 不推拒单帧（委托确实成立了一部分），只记 ERROR 留证；父单最终状态由后续 leg
+            // 回报经聚合转移函数给出（大概率 `PART_TRADED_CANCELLED` 或 `ALL_TRADED`）。
+            SPDLOG_ERROR(
+                "td req order insert partially failed | account={} ret={} order_id={} "
+                "order_ref={} sent_legs={} planned_legs={}",
+                account_id_, ret, req.order_id, order_ref_, sent_legs, plan.leg_count);
             return;
         }
+        ++sent_legs;
 
         // C4: 登记 DzOrderId -> CancelContext, 供 cancel_order 反向查找.
         // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
         // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
         // （登录响应值 —— 刚提交、回报未到时只能靠它们定位）。回报到达后 on_rtn_order 按回报
         // 原样覆盖并补上 OrderSysID, 后续撤单改走与会话无关的方式 A。
-        // 单 leg 与旧实现等价；多 leg 共用同一 order_id 的定位槽是 #583 的改造点。
+        // **多 leg 时这里仍是「最后一个 leg 覆盖前一个」**（`id_to_ctx_` 是父单单槽）：
+        // 撤单只能撤到 1 个 leg 是已知缺陷，改造属 #583（`CancelContext` 改 leg 粒度 +
+        // `orders.ext` leg 数组持久化）。本票只保证「父单语义 / 聚合状态 / 冻结」三件事正确。
         CancelContext cancel_ctx{.order_ref = std::format("{:012}", order_ref_),
                                  .order_sys_id = {},
                                  .exchange_id = it->second.exchange_id,
@@ -2228,6 +2370,49 @@ void AccountSession::arm_instruments_load_watchdog() {
 // 内部辅助: SHM 推送 + 持久化
 // ============================================================================
 
+AccountSession::PendingOrderReport* AccountSession::find_pending_order_report(
+    int64_t order_id) noexcept {
+    for (PendingOrderReport& pending : pending_order_reports_) {
+        if (pending.order_id == order_id) {
+            return &pending;
+        }
+    }
+    return nullptr;
+}
+
+void AccountSession::queue_order_report(const OrderRecord& record) {
+    // 合并键 = 父单 order_id（ADR 0067 决策 8）。同键折叠为一条：帧语义是「该父单当前态」，
+    // 不是事件流，所以整行覆盖为最新。
+    //
+    // **不在这里取 seq、也不落库**：两者都留到 flush（见头文件里那段为什么必须如此的说明）。
+    if (PendingOrderReport* existing = find_pending_order_report(record.base.order_id);
+        existing != nullptr) {
+        existing->record = record;
+        return;
+    }
+    PendingOrderReport pending;
+    pending.order_id = record.base.order_id;
+    pending.record = record;
+    pending_order_reports_.push_back(std::move(pending));
+}
+
+void AccountSession::flush_pending_order_reports() {
+    // 逐条**在这里**分配 seq → 写帧 → 落库，保证三件事同时成立：
+    // 1) 帧序 = seq 序（契约 td-data-sync §2 不变量）：flush 是同步循环，中间不插别的写帧路径；
+    // 2) 帧 seq == DB 行 seq（同一条不变量）：两者用同一个 `seq` 变量；
+    // 3) 帧 payload 是**合并后**的当前态（ADR 0067 决策 8）：队列里同键已折叠。
+    for (PendingOrderReport& pending : pending_order_reports_) {
+        pending.record.base.seq = ++seq_counter_;
+        write_order_rpt(pending.record.base);
+        persist_order(pending.record);
+    }
+    if (!pending_order_reports_.empty()) {
+        SPDLOG_DEBUG("td order reports flushed | account={} count={}", account_id_,
+                     pending_order_reports_.size());
+    }
+    pending_order_reports_.clear();
+}
+
 void AccountSession::write_order_rpt(const DzOrderReport& rpt) {
     // DZ_FRAME_ORDER_REPORT (2000), payload=DzOrderReport 通用字段
     platform::write_struct(event_writer_, DZ_FRAME_ORDER_REPORT, rpt);
@@ -2342,12 +2527,16 @@ void AccountSession::reject_order(const DzOrderReq& req, const std::string& reas
             *end = '\0';
         }
 
-        // Task 5: 本地拒单不经重放过滤器 (本地事件必新, spec §4.1 含本地拒单路径收口).
-        // 分配 seq (与 CTP 回报同主线程交错时, 同一函数内先 ++seq 后 write_*,
-        // 无并发, 帧序 = seq 序单调性成立) + 更新过滤器基准 (防后续重放误转发).
-        rec.base.seq = ++seq_counter_;
+        // Task 5: 本地拒单不经重放过滤器（本地事件必新，spec §4.1 含本地拒单路径收口）。
+        // 分配 seq（与 CTP 回报同主线程交错时，同一函数内先 ++seq 后 write_*，无并发，
+        // 帧序 = seq 序单调性成立）+ 更新**父单**基准（防后续重放误转发）。
+        //
+        // #581：本地拒单**不经过**父单聚合转移函数（ADR 0067 决策 6：`REJECTED` 只来自本地
+        // 路径）。走 `accept_local_reject`——它把父单行整行写成这条拒绝记录，不融合 leg。
+        const uint64_t seq = ++seq_counter_;
+        rec.base.seq = seq;
         if (report_filter_) {
-            report_filter_->accept_order(rec);
+            report_filter_->accept_local_reject(rec, seq);
         }
 
         write_order_rpt(rec.base);
@@ -2951,14 +3140,20 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
             *end = '\0';
         }
 
-        // 本地拒单路径 (同 reject_order): 不经过滤器 (本地事件必新), 分配 seq + 更新基准.
-        rec.base.seq = ++seq_counter_;
+        // 柜台/交易所拒单（#581）：这**不是**「本地拒单」——该 leg 已经发出去了，只是被拒。
+        // 因此走 leg 回报路径（`accept_leg_report`）：它按「终态 + 零成交」参与父单聚合，
+        // 而不是把整笔父单写成 REJECTED。ADR 0067 决策 6 的「REJECTED 只来自本地拒单路径」正是
+        // 这一区别：一笔 AUTO 单里 1 leg 被柜台拒、另 1 leg 成交，父单应显示「部分成交后撤销」，
+        // 不是「已拒绝」。
         if (report_filter_) {
-            report_filter_->accept_order(rec);
+            // seq / 落库留到 flush（同轮合并推帧）。
+            const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
+            queue_order_report(parent);
+        } else {
+            rec.base.seq = ++seq_counter_;
+            write_order_rpt(rec.base);
+            persist_order(rec);
         }
-
-        write_order_rpt(rec.base);
-        persist_order(rec);
 
         SPDLOG_ERROR(
             "td rsp order insert rejected | account={} order_id={} order_ref={} error_id={} "
@@ -3072,14 +3267,16 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
             *end = '\0';
         }
 
-        // 本地拒单路径 (同 reject_order): 不经过滤器 (本地事件必新), 分配 seq + 更新基准.
-        rec.base.seq = ++seq_counter_;
+        // 同 on_rsp_order_insert（#581）：交易所拒单是**已发出 leg** 的终态回报，走 leg 聚合路径。
         if (report_filter_) {
-            report_filter_->accept_order(rec);
+            // seq / 落库留到 flush（同轮合并推帧）。
+            const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
+            queue_order_report(parent);
+        } else {
+            rec.base.seq = ++seq_counter_;
+            write_order_rpt(rec.base);
+            persist_order(rec);
         }
-
-        write_order_rpt(rec.base);
-        persist_order(rec);
 
         SPDLOG_ERROR(
             "td err rtn order insert rejected | account={} order_id={} order_ref={} error_id={} "

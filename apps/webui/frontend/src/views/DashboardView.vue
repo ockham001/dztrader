@@ -381,6 +381,10 @@ function orderStatusVisual(status: TdOrderRow['status']): OrderStatusVisual {
       return { icon: 'pending', tagClass: '', rowClass: '' }
     case 'Cancelled':
       return { icon: 'cancelled', tagClass: '', rowClass: 'order-row--cancelled' }
+    case 'PartTradedCancelled':
+      // 终态：部分成交后全部撤销。视觉与 `Cancelled` 同族（灰图标 + 整行文字色下沉），
+      // **不能落进 default**——default 的 `pending` 图标会让它被「仅挂单」过滤当成挂单。
+      return { icon: 'cancelled', tagClass: '', rowClass: 'order-row--cancelled' }
     case 'Rejected':
       return { icon: 'rejected', tagClass: 'ds-tag--danger', rowClass: 'order-row--rejected' }
     default:

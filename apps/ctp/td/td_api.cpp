@@ -215,6 +215,17 @@ void TdApi::run() {
                 break;  // 帧和事件都处理完, 退出内层循环
             }
         }
+        // 一批事件处理完毕：把本轮内被合并的父单聚合帧推出去（#581 / ADR 0067 决策 8）。
+        //
+        // 位置必须在这里 —— 在**本批全部事件之后**、下一批之前。放在单条事件处理内会让
+        // 「同一父单的 3 条 leg 回报落在同一批」退化成 3 帧（每处理一条就清一次队列），
+        // 合并失效。放在最外层（时间片之后）则帧延迟到下一次唤醒，宽松但对撤单 pending
+        // 这类依赖「回报到达即清 pending」的下游不友好。
+        for (auto& [account_id, session] : sessions_) {
+            if (session) {
+                session->flush_pending_order_reports();
+            }
+        }
         if (!running_) {
             break;  // 收到 DZ_FRAME_SHUTDOWN, 不阻塞等待
         }

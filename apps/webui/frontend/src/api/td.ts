@@ -133,7 +133,8 @@ export const tdApi = {
    * - 响应**不带** `order_id`（没有新编号可返回）。
    *
    * 生效信号 = 同 `order_id` 的 WS `td_order_report` 让它**离开可撤集合**（正常转 `Cancelled`；
-   * 撤单在途被成交吃掉则转 `AllTraded`，两者都表示已无未成交余量，契约 webui-ws §5 第 18 条）；
+   * 撤单在途被成交吃掉则转 `AllTraded`，父单部分成交后全部撤销则转终态 `PartTradedCancelled`，
+   * 都表示已无未成交余量，契约 webui-ws §5 第 18 条）；
    * **无独立确认帧**（契约 td-data-sync §7）。柜台拒撤时**不推** `td_order_report`（只进消息中心），
    * 该路径只能由前端等待超时收口。
    *

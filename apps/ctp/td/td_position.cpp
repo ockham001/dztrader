@@ -79,11 +79,6 @@ bool is_today_yd_split_exchange(Exchange exchange) noexcept {
     return exchange == Exchange::SHFE || exchange == Exchange::INE;
 }
 
-bool is_terminal_order_status(DzOrderStatus status) noexcept {
-    return status == DZ_ORDER_ALL_TRADED || status == DZ_ORDER_CANCELLED ||
-           status == DZ_ORDER_REJECTED;
-}
-
 PositionHolding::PositionHolding(std::string instrument_id, std::string exchange_id)
     : instrument_id_(std::move(instrument_id)),
       exchange_id_(std::move(exchange_id)),

@@ -519,7 +519,7 @@ export type TdPositionEffect = 'Auto' | 'Open' | 'Close' | 'CloseToday' | 'Close
 export type TdPriceType = 'Limit' | 'Market' | 'Stop' | 'Fak' | 'Fok' | 'Rfq' | 'Unknown'
 
 // 委托状态（契约 rest §2.9.3）
-export type TdOrderStatus = 'Submitting' | 'NotTraded' | 'PartTraded' | 'AllTraded' | 'Cancelled' | 'Rejected' | 'Unknown'
+export type TdOrderStatus = 'Submitting' | 'NotTraded' | 'PartTraded' | 'AllTraded' | 'Cancelled' | 'Rejected' | 'PartTradedCancelled' | 'Unknown'
 
 // 交易库读端点降级原因（契约 rest §2.9.8）
 export type TdDegradedReason = 'not_found' | 'schema_mismatch' | 'open_failed' | 'busy' | 'query_failed'

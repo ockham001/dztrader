@@ -48,7 +48,6 @@
 #include "td/td_events.h"
 #include "td/td_login_finalize.h"
 #include "td/td_notify_types.h"
-#include "td/td_offset_converter.h"
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
 #include "td/td_position.h"
@@ -279,6 +278,10 @@ public:
     void seed_order_ref_for_test(const std::string& order_ref, DzOrderId order_id) {
         order_ref_map_.insert_by_order_ref(order_ref, order_id);
     }
+    /// 测试夹具专用：驱动生产 `flush_pending_order_reports()`（生产由 `TdApi::run` 每批
+    /// 事件之后调用）。本夹具不跑 `TdApi::run`，因此「同一父单多 leg 变化只推一帧」必须显式
+    /// 走到这个轮末收口点——否则读到的是「一帧都没有」，断言退化成空转。
+    void flush_pending_order_reports_for_test() { flush_pending_order_reports(); }
     /// 合约查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInstrument` 返回码。
     /// 与 `set_settlement_send_hook` 同形态，让「发送被拒」与 `on_rsp_error` 两条失败出口
     /// 在真会话上可驱动（否则只有 `api_` 非空的真机路径能到，测试无法证伪）。
@@ -587,6 +590,41 @@ private:
 
     /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
     void write_order_rpt(const DzOrderReport& rpt);
+
+public:
+    /// 把一个**待推**的父单聚合行排入本处理轮次的合并队列（#581 / ADR 0067 决策 8）。
+    ///
+    /// 为什么必须合并：AUTO 拆 3 leg 时同一父单在一个处理轮次内会产生最多 3 次状态变化。
+    /// 逐次推帧会让帧量变成拆单前数倍，而下游每帧 JSON 构造 + dump 的成本远高于 td 侧写帧
+    /// （实测 2439 ns vs 42.6 ns，ADR 0067 决策 8）。合并键 = 父单 `order_id`，同键只保留**最新**
+    /// 状态（帧语义是「该父单的当前态」，不是事件流）。
+    ///
+    /// **seq 与落库都在 flush 时确定**（不在入队时）：
+    /// - seq 必须是**写出那一刻**分配的，才能满足契约 td-data-sync §2 的两条不变量
+    ///   「shm 帧序 = seq 序」与「同一事件帧与 DB 行同 seq」。若入队时就取号，同批次里
+    ///   紧跟着写的 `POSITION_INFO`（`push_position` 现场取号）或成交帧会拿到更大的 seq 抢先
+    ///   写出，随后 flush 出的这条父单帧 seq 更小 → 消费端 `admit` 按 `seq <= last_applied`
+    ///   直接吞掉（`libs/trading/src/td_ingest.cpp`），**这条带最新状态的帧静默丢失**。
+    /// - 落库也必须在 flush 时做同一件事，否则 DB 行的 seq 与帧 seq 分叉，回补覆盖区间算错。
+    ///
+    /// 由 `TdApi::run` 在每一批事件处理完之后调用 {@link flush_pending_order_reports}。
+    /// 测试夹具必须显式调用它（见 `flush_pending_order_reports_for_test`）。
+    void queue_order_report(const OrderRecord& record);
+
+    /// 推空全部待推的父单聚合行（一轮处理结束）：逐条**分配 seq** → 写 SHM 帧 → 落库。
+    /// 生产由 `TdApi::run` 在每个事件批次之后调用；顺序 = 入队顺序（同键已折叠）。
+    void flush_pending_order_reports();
+
+private:
+    /// 待推的父单聚合行（同父单只保留最新一行）。
+    struct PendingOrderReport {
+        int64_t order_id = 0;
+        OrderRecord record{};
+    };
+    std::vector<PendingOrderReport> pending_order_reports_;
+
+    /// 该父单是否有待推行（`refresh_order_avg` 据此决定「更新待推行」还是「立即写出」）。
+    PendingOrderReport* find_pending_order_report(int64_t order_id) noexcept;
 
     /// 推 DzTradeReport 到 SHM (DZ_FRAME_TRADE_REPORT, 通用字段).
     void write_trade_rpt(const DzTradeReport& rpt);
