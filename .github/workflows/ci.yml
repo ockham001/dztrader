@@ -246,27 +246,16 @@ jobs:
         shell: pwsh
         run: .\scripts\test.ps1
 
-      - name: Frontend Type Check
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm run type-check
-
-      - name: Frontend Lint
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm run lint && npm run lint:css
-
-      - name: Frontend Contract Types Freshness
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: |
-          npm run gen:types
-          git diff --exit-code src/types/generated.ts
-
-      - name: Frontend Tests
-        shell: pwsh
-        working-directory: apps/webui/frontend
-        run: npm test
+      # 前端五件套**不**在本 job 跑（#595）：Linux job 原样跑全套，而前端是纯 JS 工具链，
+      # 无平台差异、无 Windows 特有断言，重复执行实测 103s（run 47003229638）。
+      #
+      # 覆盖完整性论证（这是删步骤的前提，不是「反正 Linux 会跑」的乐观假设）：
+      #   - full 模式（本 job 的唯一执行条件，见上方 if）下 Linux job 必然跑这五步；
+      #   - fast 模式下 apps/webui/frontend/** 在 scripts/ci_scope.py 的 denylist 内，
+      #     该脚本的 --selftest 钉住了「前端改动必然 full」，所以**不存在**任何
+      #     「前端改动 + fast（本 job 与 Linux 前端步骤同时跳过）」的组合。
+      # 若将来放宽 ci_scope 的 denylist，必须同步恢复本段（ci_scope.py 的 selftest
+      # 会先红，因为它的 denylist 与这里的论证是同一份事实）。
 
       - name: Upload test log on failure
         if: failure()
