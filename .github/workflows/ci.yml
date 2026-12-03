@@ -167,8 +167,19 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # ── PR 侧缓存一律**只读**（#606）────────────────────────────────────
+      # `actions/cache@v4` 没有只读开关：只要主 key 未命中，就会往**当前 ref**写一份。
+      # PR 的 ref 是 `refs/pull/N/merge`，合并后该 ref 被删除，这份缓存**永远无法再被
+      # 任何 run 命中** —— 实测 PR #476 留下 932MB 死缓存（last_accessed_at 与
+      # created_at 完全相同，即创建后从未被读过）。
+      #
+      # 故 PR-only 的 job 用 `actions/cache/restore@v4`（只还原、不写）。写缓存的**唯一
+      # 写入方**是 main 上的 `windows-cache-warm`。命中率不受影响：官方文档明确
+      # "The default branch cache is available to other branches"，main 写的缓存
+      # PR 能 restore 到；而 key 本身不含 ref，语义与改动前一致。
+      # 这是官方 "Make cache read only / Reuse cache from centralized job" 模式。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.conan2
@@ -259,8 +270,9 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # 只读还原，理由见 windows-plan 的同名注释（#606）。写入方是 main 的 warm job。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.conan2
@@ -269,9 +281,10 @@ jobs:
             conan2-${{ runner.os }}-
 
       # npm 缓存只对构建前端 dist 的那一片有意义（其余片不跑 npm）。
-      - name: Cache npm packages
+      # 只读：npm 缓存的写入方同样是 main 的 warm job（#606）。
+      - name: Restore npm packages (read-only, #606)
         if: matrix.build_frontend
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
@@ -539,7 +552,46 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
+      # ── Linux 的缓存写入方只能是本 job（#606）──────────────────────────
+      # 与 Windows 不同：main 的 `windows-cache-warm` 只跑在 windows-latest 上，
+      # **不覆盖 Linux 的 ~/.conan2 与 ~/.npm**。因此本 job 不能一刀切改成只读，
+      # 否则 main push 不再写入 conan2-Linux，PR 迟早无缓存可 restore（缓存断供）。
+      #
+      # 按事件分流（两步互斥，同一个 key/path）：
+      #   - PR（refs/pull/N/merge）：`restore` only —— 写了会成孤儿（merge 后 ref 被删，
+      #     实测 PR #476 留下 932MB 死缓存，last_accessed_at == created_at）；
+      #   - main push / run_perf dispatch：用组合 `actions/cache`，由它的 **post step**
+      #     在 job 结束时保存 —— 必须是 job 末尾才存（此时 conan/npm 已装好）。
+      #     不用独立 `save` action：它用 NullStateProvider、看不到 restore 的
+      #     cache-hit，会在已命中时仍尝试重复上传（官方文档要求先查 cache-hit）。
+      #
+      # 为什么保持 v4 而不升 v6（#606 复审要求写明）：本仓全部 action 统一钉 v4
+      # （checkout/setup-python/upload-artifact/… 都是 v4），单独把 cache 升到 v6 会
+      # 引入一个与其它 action 版本策略不一致的特例，且 v6 的行为差异（cache-mode /
+      # 只读语义）需要单独验证一轮。升级是独立议题，不塞进本票扩大验证面。
+      - name: Restore Conan packages (read-only on PR, #606)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      - name: Restore npm packages (read-only on PR, #606)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      # 非 PR（main push / run_perf dispatch）：组合 action，restore + post-step save。
+      # 这是 Linux 侧缓存的唯一写入路径。
+      - name: Cache Conan packages (write on main, #606)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -550,7 +602,8 @@ jobs:
 
       # 前端 npm ci 是冷安装：缓存 npm 下载目录，避免每次 run 重复拉包。只缓存 ~/.npm，
       # 不缓存 node_modules（lock 变更时 node_modules 会过期）。
-      - name: Cache npm packages
+      - name: Cache npm packages (write on main, #606)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: ~/.npm
@@ -760,8 +813,9 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # 只读还原，理由见 windows-plan 的注释（#606）。写入方是 main 的 warm job。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.conan2
@@ -769,8 +823,8 @@ jobs:
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      - name: Cache npm packages
-        uses: actions/cache@v4
+      - name: Restore npm packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}

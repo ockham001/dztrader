@@ -52,6 +52,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      # ── tag ref 上不写 ccache（#606）──────────────────────────────────
+      # 本 workflow 由 tag 触发。`save: true` + key 含 `github.ref_name` 意味着
+      # **每个 tag 都写一份独立的、约 1GB 的缓存**（key 形如 release-linux-v0.1.0）。
+      # 按 GitHub 的 ref 作用域规则，tag A 的缓存 tag B 和 main 都 restore 不到，
+      # 且 7 天过期 —— 每次发版净烧 ~1GB 配额、换零次命中，与 conan2 那一份是同
+      # 一类孤儿（#606 复审 B1 指出：先前只改了下面 conan/npm 两个 action，漏了这里）。
+      # `restore-keys: ccache-linux` 保留：tag 构建仍能读取 **main 写的** ccache，
+      # 只是不再回写。写入方是 ci.yml 的 linux job（非 PR 时保存）。
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         continue-on-error: true
@@ -60,21 +68,25 @@ jobs:
           restore-keys: |
             ccache-linux
           max-size: 1000M
-          save: true
+          save: false
 
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # ── Tag ref 上的缓存只读（#606）────────────────────────────────────
+      # 本 workflow 由 tag 触发（refs/tags/vX.Y.Z）。缓存按 ref 作用域，**tag ref 写入
+      # 的缓存永远无法被 main 或任何 PR 复用** —— 只会在配额里积成孤儿。
+      # 因此这里只 restore main 上写好的缓存，不写。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
           key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      - name: Cache npm packages
-        uses: actions/cache@v4
+      - name: Restore npm packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
@@ -176,6 +188,12 @@ jobs:
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+      # tag ref 上只读（#606）。sccache 的 GHA 后端**默认是 read-write**，不显式设
+      # READ_ONLY 就会往当前 ref 写；本 workflow 的 ref 是 refs/tags/vX，写入的条目
+      # main/PR/其它 tag 都 restore 不到，只能等 7 天过期 —— 每次发版净烧配额。
+      # ci.yml 的 PR job 正因同一原因设了 READ_ONLY（见 ci.yml 的 windows job env）。
+      # 写入方保持 ci.yml 的 windows-cache-warm（仅在默认分支）。
+      SCCACHE_GHA_RW_MODE: "READ_ONLY"
       DZ_SCCACHE: "1"
     steps:
       - name: Checkout
@@ -197,16 +215,20 @@ jobs:
       - name: Install Conan
         run: pip install "conan==2.32.0"
 
-      - name: Cache Conan packages
-        uses: actions/cache@v4
+      # ── Tag ref 上的缓存只读（#606）────────────────────────────────────
+      # 本 workflow 由 tag 触发（refs/tags/vX.Y.Z）。缓存按 ref 作用域，**tag ref 写入
+      # 的缓存永远无法被 main 或任何 PR 复用** —— 只会在配额里积成孤儿。
+      # 因此这里只 restore main 上写好的缓存，不写。
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.conan2
           key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/win-msvc-static') }}
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      - name: Cache npm packages
-        uses: actions/cache@v4
+      - name: Restore npm packages (read-only, #606)
+        uses: actions/cache/restore@v4
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
