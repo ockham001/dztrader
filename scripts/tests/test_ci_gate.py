@@ -266,6 +266,36 @@ class WiringTest(unittest.TestCase):
             needs = [needs]
         self.assertEqual(set(ci_gate.GATED_JOBS), set(needs))
 
+    def test_stdlib_parser_matches_pyyaml(self) -> None:
+        """check_ci_gate_wiring 用标准库行扫描（不依赖 PyYAML），必须与真 YAML 解析一致。
+
+        这是两套独立实现的一致性断言：行扫描的快路径若因 ci.yml 里新增的
+        `run: |` 块 / `if: >-` 折叠标量而误判，这里会红。PyYAML 缺失时 skip
+        （CI 的 preflight 阶段确实没有它，见 check_ci_gate_wiring 头部注释）。
+        """
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("pyyaml not installed (expected in the CI preflight phase)")
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts"))
+        from check_ci_gate_wiring import parse_ci  # noqa: E402
+
+        text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        mine = parse_ci(text)
+        ref = yaml.safe_load(text)
+
+        self.assertEqual(mine["jobs"], list(ref["jobs"].keys()))
+        self.assertEqual(mine["gate_needs"], ref["jobs"]["ci-gate"]["needs"])
+        self.assertEqual(mine["gate_name"], ref["jobs"]["ci-gate"]["name"])
+        on = ref.get("on") or ref.get(True)
+        pr = on.get("pull_request")
+        self.assertEqual(mine["pull_request_present"], "pull_request" in on)
+        self.assertEqual(
+            mine["pull_request_has_path_filter"],
+            bool(pr) and ("paths" in pr or "paths-ignore" in pr),
+        )
+
     def test_ruleset_context_equals_ci_gate_name(self) -> None:
         """required context 必须逐字等于 ci-gate 的 name，否则 required 永不 satisfy。"""
         import json
