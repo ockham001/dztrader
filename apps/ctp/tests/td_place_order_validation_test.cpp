@@ -345,9 +345,12 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeIsRejectedLocally) {
 TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
     // 显式常量而不是 `100 + pe + 128`: 依赖 UNKNOWN == -128 这个实现细节, 哨兵值一改
     // order_id 就会变负/撞键, 失败现场与真实原因无关 (issue #367 审查 F5).
+    //
+    // **#580 起 AUTO 不在此列**：它是合法出账值（由规划层解析成实际开平）。若把 AUTO 留在
+    // 这里，这条用例会因为「会话未就绪」而照样绿（拒单原因不同），即 §1.1 判定的失效形态。
+    // AUTO 通过枚举闸门由 `AutoOrderIsNoLongerRejectedAndSendsOneLeg` 正向覆盖。
     const std::vector<std::pair<DzPositionEffect, DzOrderId>> cases = {
         {DZ_POSITION_EFFECT_UNKNOWN, 100},
-        {DZ_POSITION_EFFECT_AUTO, 101},
         {static_cast<DzPositionEffect>(99), 102},
     };
     for (const auto& [pe, order_id] : cases) {
@@ -362,7 +365,7 @@ TEST_F(TdPlaceOrderValidationTest, UnsupportedPositionEffectIsRejectedLocally) {
         EXPECT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
         EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
     }
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 3);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE status <> " +
                          std::to_string(DZ_ORDER_REJECTED)),
               0);
@@ -418,6 +421,9 @@ TEST_F(TdPlaceOrderValidationTest, ValidEnumsPassTheEnumerationGate) {
         {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_CLOSE},
         {DZ_PRICE_FAK, DZ_POSITION_EFFECT_CLOSE_TODAY},
         {DZ_PRICE_FOK, DZ_POSITION_EFFECT_CLOSE_YESTDAY},
+        // #580: AUTO 也是合法出账值，必须同样穿到就绪检查（此前它在这一层就被拒，
+        // 这条组合是本票把「AUTO 不再被枚举闸门拦下」钉在下游的唯一纯闸门判据）。
+        {DZ_PRICE_MARKET, DZ_POSITION_EFFECT_AUTO},
     };
     for (size_t i = 0; i < combos.size(); ++i) {
         session_->place_order(make_req(combos[i].first, DZ_DIRECTION_SHORT, combos[i].second,
@@ -776,6 +782,341 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     }
     EXPECT_TRUE(saw_risk_reject_frame) << "the risk rule name is the reason face to assert";
     EXPECT_TRUE(saw_reject_report) << "the strategy must also see the order rejected";
+}
+
+// ============================================================================
+// #580: AUTO 单 leg tracer bullet——从配置到回报的完整一条路径
+//
+// 与纯函数层的分工：`td_order_plan_test` 钉「按顺序表该拆出什么」（含默认顺序、塌缩、边界）；
+// 这里钉**穿过真实会话**的四件事：AUTO 不再被拒、报文开平标志来自顺序表、策略只看到一条
+// `ORDER_REPORT` 且 `position_effect` 保留 AUTO、父单量口径（`volume` 原值 / `volume_traded`
+// 是 Σ leg 成交）。
+// ============================================================================
+
+namespace {
+
+/// 构造一份带 AUTO 顺序表（以及可选风控阈值）的规则快照。
+/// 顺序表走全局层；产品类型/今昨能力由合约表（`instrument_row`）提供。
+std::shared_ptr<const TradingRulesSnapshot> snapshot_with_auto_sequence(
+    std::initializer_list<DzPositionEffect> effects, std::int32_t global_max_volume = 0) {
+    TradingRulesLayer global;
+    global.max_order_volume = global_max_volume;
+    global.auto_sequence = std::vector<DzPositionEffect>(effects);
+    return std::make_shared<const TradingRulesSnapshot>(global, TradingRulesLayerMap{},
+                                                        TradingRulesLayerMap{},
+                                                        /*account_risk_enabled=*/false);
+}
+
+}  // namespace
+
+TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
+    // AC1：策略发 AUTO 不再收到「AUTO 开平未实现」。判据不能只看「没有 Rejected 帧」——
+    // 必须同时断言钩子真的被调用（否则「什么也没发生」也会通过）。
+    enter_ready_with_instrument();  // CFFEX + IF2506：非今昨拆分合约
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+
+    const DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/701);
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 1u) << "an AUTO order must reach the counter";
+    // 非今昨拆分合约 + **无持仓** → 塌缩后平仓档没有可平量，量全落到表尾开仓，因此报文开平
+    // 唯一确定是 `Open`。断言唯一值而不是 `Open || Close` 析取：后者对「塌缩路径把
+    // CloseToday/CloseYesterday 漏了出来」这类回归无判别力（review #580 finding 7）。
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
+        << "flat position + non-split instrument must resolve to a single Open leg";
+    // 不得同时写一条拒单回报。
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() == DZ_FRAME_ORDER_REPORT) {
+            EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+                << "an AUTO order must not be rejected locally any more";
+        }
+    }
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoClosesPositionOnNonSplitInstrumentAsPlainClose) {
+    // AC3 之一：非 SHFE 塌缩 → leg 开平是 `Close`（ADR 0069 决策 7）。
+    // 持仓 5 手（今 2 昨 3），卖 5 手 AUTO → 只需一笔平仓。
+    enter_ready_with_instrument();  // IF2506 / CFFEX
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 建持仓基准（多头 5：今 2 昨 3）。
+    session_->on_rsp_qry_investor_position(
+        position_row("IF2506", 5, 3, 5.0 * 300.0 * 3900.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO, /*order_id=*/702);
+    req.volume = 5;
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 1u) << "sufficient position on a split-less instrument = 1 leg";
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_Close)
+        << "collapsed sequence must emit a plain Close";
+    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 5);
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoClosesYesterdayFirstOnShfeWithDefaultSequence) {
+    // AC3 之二：SHFE 上默认顺序 `[平昨, 平今, 开仓]` → 昨仓足够时 leg 是 `CloseYesterday`。
+    // 这条同时钉住「默认值与交易所『先开先平』方向一致」（ADR 0069 决策 4）——把默认条
+    // 改成先平今的实现会让它红。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 704;
+    req.price = 3500.0;
+    req.volume = 3;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
+        << "the factory default sequence must consume yesterday first";
+    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 3);
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoDefaultsToFactorySequenceWhenNothingConfigured) {
+    // AC2：三层都没配顺序表时，出厂默认 `[平昨, 平今, 开仓]` 必须生效。
+    // 判据：不调用 set_trading_rules（= 会话无规则快照 → 规划层 fail-closed 拒单）会红，
+    // 用一份**只填风控阈值、顺序表为空**的快照则会走拍平默认值。这里走后者：拍平层
+    // （#579 的 `resolve`）在没有配置时填入厂默认，规划层读到的是那份。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    {
+        // 全局层空 → 拍平给出厂默认。
+        TradingRulesLayer global;
+        session_->set_trading_rules(std::make_shared<const TradingRulesSnapshot>(
+            global, TradingRulesLayerMap{}, TradingRulesLayerMap{},
+            /*account_risk_enabled=*/false));
+    }
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 705;
+    req.price = 3500.0;
+    req.volume = 2;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the factory default sequence must make AUTO work";
+    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
+        << "the factory default is [CloseYesterday, CloseToday, Open]";
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffect) {
+    // AC4/AC5：策略侧只看到**一条** ORDER_REPORT，`order_id` 是父单 id，
+    // 且 `position_effect` 对外保留用户传入的 AUTO（不回填成实际 leg 的开平，ADR 0069
+    // Consequences）。判据用 SHM 帧 + 落库两路（契约字段，不是内部成员）。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 706;
+    req.price = 3500.0;
+    req.volume = 3;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    // 柜台回报按 leg 的 OrderRef 回来（真实回报链，不是伪造）：状态推到部分成交。
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900706");
+    rpt.order.OrderStatus = THOST_FTDC_OST_PartTradedQueueing;
+    rpt.order.VolumeTraded = 1;
+    session_->on_rtn_order(rpt);
+    flush_persist();
+
+    // ① SHM 帧：只有一条 ORDER_REPORT，order_id = 父单，position_effect = AUTO。
+    int report_count = 0;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+            continue;  // 持仓基准查询会同时写 POSITION_INFO 帧，与本 AC 无关
+        }
+        const auto& payload = view.payload<DzOrderReport>();
+        ++report_count;
+        EXPECT_EQ(payload.order_id, req.order_id) << "the strategy must see the parent order id";
+        EXPECT_EQ(payload.position_effect, DZ_POSITION_EFFECT_AUTO)
+            << "the parent keeps the caller's AUTO; the leg effect is td-internal (ADR 0069)";
+        EXPECT_EQ(payload.volume, 3) << "parent volume is the original order volume";
+        // AC6 的另一半：`volume_traded` 是 Σ leg 成交。单 leg 下它等于该 leg 的成交量，
+        // 断言它就把「父单量口径」钉完整——只断言 volume 会让「volume_traded 被写成父单量」
+        // 或「恒 0」这两类回归漏网（review #580 finding 8）。
+        EXPECT_EQ(payload.volume_traded, 1) << "parent volume_traded is the sum of leg fills";
+    }
+    EXPECT_EQ(report_count, 1)
+        << "a single-leg AUTO order must surface as exactly one ORDER_REPORT";
+
+    // ② 落库：一条父单行，position_effect 保留 AUTO。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id);
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
+              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+        << "the persisted parent row must keep AUTO, not the resolved leg effect";
+    EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 3);
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoRejectsWhenRulesNeverInjected) {
+    // 反向用例：#580 换掉硬拒之后，「规则快照没注入」不能被当成「用某个默认顺序」静默跑。
+    // 会话未调用 set_trading_rules → `InstrumentBrief::resolved_rules == nullptr` → 规划层
+    // 按空顺序表 fail-closed（`InvalidRules`），报文一笔都不发。
+    enter_ready_with_instrument();
+    session_->place_order(
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/707));
+    flush_persist();
+
+    EXPECT_TRUE(sent_orders_.empty()) << "without flattened rules AUTO must fail closed";
+    const auto frames = read_frames();
+    ASSERT_FALSE(frames.empty());
+    const shm::FrameView view(frames.front().get());
+    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+    EXPECT_EQ(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED);
+    EXPECT_NE(std::string(view.payload<DzOrderReport>().remark).find("AUTO 顺序表非法"),
+              std::string::npos);
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoRejectsMultiLegUntilSiblingTicketLands) {
+    // #580 边界（AC 的阴影面）：需要补开仓的情形要 2 个 leg，#581 才实现。
+    // 本票必须**拒单**且一笔都不发——只发已算出的平仓腿会让未平的量静默消失
+    // （策略以为整笔已委托，实际净敞口与意图不符）。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 708;
+    req.price = 3500.0;
+    req.volume = 5;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    flush_persist();
+
+    EXPECT_TRUE(sent_orders_.empty())
+        << "a plan needing two legs must reject wholesale, never send the first leg only";
+    std::optional<DzOrderReport> reject;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+            continue;  // 持仓查询同时写 POSITION_INFO 帧
+        }
+        reject = view.payload<DzOrderReport>();
+    }
+    ASSERT_TRUE(reject.has_value()) << "the rejection must surface as a report frame";
+    EXPECT_EQ(reject->status, DZ_ORDER_REJECTED);
+    EXPECT_NE(std::string(reject->remark).find("多笔"), std::string::npos)
+        << "actual remark: " << reject->remark;
+}
+
+TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoEffect) {
+    // **回归用例**（review #580 standards BLOCKING finding 1）：父单开平语义的覆写只能作用于
+    // 策略可见面（推帧 / 落库），**绝不能**污染内部冻结推导。
+    //
+    // 缺陷形态：`on_rtn_order` 若把 `rpt.base.position_effect` 覆写成 AUTO 之后又用同一个
+    // `rpt` 构造 `ActiveOrderUpdate`，`PositionHolding::apply_order` 会因
+    // `!is_close_effect(AUTO)` 直接 return（读不懂的开平不进活动委托表）——在飞的平仓腿冻结
+    // 恒为 0，可用量虚高，第二笔 AUTO 会按全量可用算出「够平」，被柜台拒或超平。
+    //
+    // 判据：SHFE 昨仓 5、AUTO 卖 3 → 回报未成交但已挂单 → `frozen_volume` 必须是 3。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0);
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 709;
+    req.price = 3500.0;
+    req.volume = 3;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    // 柜台回报：已挂单、尚未成交。leg 的真实开平是 CloseYesterday（默认顺序表首元素）。
+    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900709"));
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)
+        << "a live AUTO close leg must still freeze its position; overriding the report effect "
+           "must not leak into the internal order book";
+
+    // 重连/重启分支的**可持久化前提**：`apply_position_query` 重建冻结时读的是
+    // `ReportFilter::active_orders()` 里的记录（重连）或 `load_trading_day` 载入的记录
+    // （重启），两者都来自 `orders` 行。那两份数据只有一个入口能带上 leg 的真实开平：
+    // `orders.ext` 的 `leg_position_effect`。若只存父单 AUTO，`apply_order` 在重建时同样
+    // 丢弃条目 → 冻结凭空消失（本票修过一次：review finding S-B1 的重连面）。
+    // 这里断言「打开重建所需的那份数据确实存在」，而不是重跑一次同会话查询——后者被
+    // `position_rebuild_consumed_` 门挡住，不会真的重建（写了也是恒真断言）。
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.leg_position_effect') FROM orders"),
+              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY))
+        << "the leg's real offset (CloseYesterday) must persist in orders.ext";
+    EXPECT_EQ(scalar_int("SELECT position_effect FROM orders"),
+              static_cast<int>(DZ_POSITION_EFFECT_AUTO))
+        << "the column keeps the parent semantics (AUTO) for the strategy/frontend";
+
+    // 第 2528 行（重建冻结）本身的会话级用例不放在这里：`apply_position_query` 由
+    // `on_rsp_qry_investor_position` 的 is_last 分支驱动，而该响应要先过
+    // `query_gen_ == generation_ && request_id == position_query_request_id_` 两道门。
+    // 本夹具没有持仓查询发送钩子，摆不出这条链（`enter_ready_for_test` 只改状态机，
+    // 不打开查询链）。强行构造会得到一条恒真断言（响应被丢弃、冻结恰好仍是 3）——
+    // 正是 `docs/unit-test-standard.md` §1.1 的失效形态。
+    // 该行由 `td_day_load_test.RebuildRestoresLegOffsetForFreezeReconstruction` 从**数据面**
+    // 覆盖（重建读的记录里带 leg 真实开平，且该用例在 `leg_effect()` 退化时变红）。
 }
 
 // ============================================================================

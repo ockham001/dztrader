@@ -24,9 +24,14 @@
  * **与 `OrderPlanRules` 的关系**（#576 登记的收敛方向）：{@link ResolvedRules} **内嵌**
  * `OrderPlanRules`，不另立一份 AUTO 顺序表定义。同一规则两处定义必然漂移。
  *
- * **本票只建管道**：AUTO 顺序表的四条校验规则在 #581 落地，风控字段的消费在 #584。因此
- * 本票的拍平结果**尚无业务消费方直接读取**（`place_order` 已把 `OrderPlanRules` 传给
- * `plan_order`，但 AUTO 在入口仍被拒，见 #580）。
+ * **消费方**：AUTO 顺序表自 #580 起由 `place_order` → `plan_order` 真实消费（下单热路径一次
+ * 指针解引用取全）；风控阈值字段的读取在 #584。
+ *
+ * **AUTO 顺序表的语义校验尚未接到配置写入期**（重要，勿误以为已落地）：四条规则（非空 / 以
+ * 开仓结尾 / 不重复 / 开仓不在非末尾）的唯一实现在 `is_valid_auto_sequence`
+ * （`td_order_plan.h`），目前**只有规划层调用它**（非法表 → 运行时 `InvalidRules` 拒单）。
+ * 本文件的 `validate_trading_rules_layer` 只校验元素名与长度。把 `is_valid_auto_sequence`
+ * 接进配置写入期是 #581 的验收项（`docs/frame_contracts/td-config.md:136` 同口径）。
  */
 
 #include <array>

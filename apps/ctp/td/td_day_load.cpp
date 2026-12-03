@@ -76,6 +76,12 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
         if (const auto it = ext.find(kOrderExtErrorMessage); it != ext.end() && it->is_string()) {
             copy_to_fixed(record.error_msg, it->get<std::string>());
         }
+        // #580: leg 的真实开平（仅 AUTO 父单会写）。未写 = 与 base.position_effect 相同，
+        // `leg_effect()` 会回落，因此不需要在此处补默认值。
+        if (const auto it = ext.find(kOrderExtLegPositionEffect);
+            it != ext.end() && it->is_number_integer()) {
+            record.leg_position_effect = static_cast<int8_t>(it->get<int>());
+        }
     } catch (const std::exception&) {
         // 坏 ext: 视为无扩展字段
     }
@@ -281,6 +287,10 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
             // 重放回报的 strategy_id 回填依赖它; 不重建会让重启后的回报丢掉策略归因.
             map.insert_strategy(order.base.order_id, order.base.strategy_id);
         }
+        // #580: 父单开平语义从当日委托行恢复。落库的 `position_effect` 就是父单语义
+        // （AUTO 委托写的是 AUTO，leg 的真实开平不在这一列），因此重启后的重放回报
+        // 仍能保留 AUTO。`insert_parent_effect` 内部只在 AUTO 时登记，显式标志是 no-op。
+        map.insert_parent_effect(order.base.order_id, order.base.position_effect);
 
         // 撤单定位上下文: 方式 A 需要的 OrderSysID + ExchangeID 从当日委托行恢复;
         // front_id / session_id 留 0 (会话级字段不持久化, 撤单优先走方式 A).

@@ -206,8 +206,19 @@ typedef int8_t DzPositionEffect;
 #define DZ_POSITION_EFFECT_CLOSE_TODAY ((DzPositionEffect)3)
 /** @brief 平昨 */
 #define DZ_POSITION_EFFECT_CLOSE_YESTDAY ((DzPositionEffect)4)
-/** @brief 自动拆分 (拆分优先级序列由账户级配置决定: 如 平今-平昨-开仓;
- *         零初始化即 AUTO, 首版仅定义不实现, td 收到 AUTO 委托直接拒单) */
+/** @brief 自动拆分：td 按「三层配置」的 AUTO 开平顺序表解析出实际开平（平今 / 平昨 / 开仓），
+ *         调用方只表达方向与手数，不需要知道今昨持仓明细（ADR 0069）。
+ *
+ *         **解析规则**：顺序表出厂默认 `[平昨, 平今, 开仓]`，支持全局 → 品种 → 合约三层覆盖；
+ *         表必须非空且以开仓结尾，开仓接住未平完的量（不存在「部分平仓后拒单」）。不收今昨
+ *         区分的合约（非 SHFE/INE）在运行时塌缩成「平仓 + 开仓」；组合/套利、期权与未识别
+ *         产品类型本地拒单（fail-closed，猜错会把平仓变成开仓）。
+ *
+ *         **父单语义**：一笔 AUTO 委托拆出的柜台报单（leg）完全在 td 内部，调用方在
+ *         `DzOrderReport` 里仍只看到一条父单记录，且本字段保留传入的 AUTO（不回填成实际 leg
+ *         的开平，ADR 0067 决策 2 / ADR 0069 Consequences）。
+ *
+ *         零初始化即 AUTO。 */
 #define DZ_POSITION_EFFECT_AUTO ((DzPositionEffect)0)
 /** @brief 未知（收到了不认识的开平标志，取值必须原样显示为未知，不得映射成任何真实开平）。
  *         取 INT8_MIN 的理由同 `DZ_DIRECTION_UNKNOWN`。 */

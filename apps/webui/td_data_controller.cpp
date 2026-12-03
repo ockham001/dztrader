@@ -45,7 +45,10 @@ std::optional<DzDirection> parse_order_direction(std::string_view text) {
 }
 
 /// 契约 §2.9.3 的 PascalCase 开平标志 → `DzPositionEffect`。
-/// 只接受四个真实开平：`Auto`（td 侧硬拒）与 `Unknown` 不是合法出账取值。
+/// 只接受四个真实开平：`Auto` 与 `Unknown` 不是本端点的合法出账取值。
+/// **注意与本注释的上一版区别**：td 网关自 #580 起**支持** AUTO（策略经 `TD_ORDER_REQ` 帧发
+/// `Auto` 时由 td 按 AUTO 顺序表解析，ADR 0069）。这里仍拒绝它，是因为**运维态手工单 v1 只出
+/// 显式开平**（ADR 0066 的端点范围），不是 td 能力缺失——别据此认为 AUTO 仍是死路径。
 std::optional<DzPositionEffect> parse_order_position_effect(std::string_view text) {
     if (text == "Open") return DZ_POSITION_EFFECT_OPEN;
     if (text == "Close") return DZ_POSITION_EFFECT_CLOSE;

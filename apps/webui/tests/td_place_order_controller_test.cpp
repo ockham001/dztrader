@@ -337,8 +337,9 @@ TEST_F(TdPlaceOrderControllerTest, MissingRequiredFieldReturns400) {
 
 TEST_F(TdPlaceOrderControllerTest, UnknownEnumValuesReturn400) {
     prime_ready_account();
-    // 出账方向不接受 Net / Unknown；开平不接受 Auto / Unknown（td 侧同样硬拒，
-    // 契约 rest §2.9.12 要求 REST 层就挡掉，不写注定被拒的数据）
+    // 出账方向不接受 Net / Unknown；开平不接受 Auto / Unknown（本端点只出显式开平，ADR 0066：
+    // 契约 rest §2.9.12 要求 REST 层就挡掉，不写注定被拒的数据。td 网关自 #580 起对策略侧
+    // AUTO 已支持，这里拒它属**端点范围**，不是 td 能力缺失）
     const std::pair<const char*, const char*> invalid_values[] = {
         {"direction", "Net"},        {"direction", "Unknown"},       {"direction", "long"},
         {"position_effect", "Auto"}, {"position_effect", "Unknown"},

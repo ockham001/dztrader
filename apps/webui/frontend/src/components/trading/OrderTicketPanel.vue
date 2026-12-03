@@ -178,7 +178,8 @@ const directionOptions: { value: TicketDirection; label: string }[] = [
   { value: 'Short', label: orderTicketDirectionText('Short') },
 ]
 
-/** 开平下拉：显式四选、默认开仓、**不提供自动开平**（td 侧当前硬拒 AUTO） */
+/** 开平下拉：显式四选、默认开仓、**不提供自动开平**——手工下单端点只出显式开平（ADR 0066）。
+ *  AUTO 本身已在 td 网关侧支持（#580 / ADR 0069），这里不开放属本端点的范围，不是能力缺失。 */
 const positionEffectItems: DropdownItem[] = [
   { value: 'Open', label: tdPositionEffectText('Open') },
   { value: 'Close', label: tdPositionEffectText('Close') },

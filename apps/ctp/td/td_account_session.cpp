@@ -1028,6 +1028,21 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         if (f.order.OrderSysID[0] != '\0') {
             order_ref_map_.insert_by_sys_id(f.order.OrderSysID, rpt.base.order_id);
         }
+        // 父单开平语义（#580 / ADR 0069 Consequences）：CTP 回报只带**这个 leg** 的真实开平
+        // （`CombOffsetFlag`），而策略侧看到的是一条父单。父单必须保留用户当初传入的 `AUTO`，
+        // 否则「我下了 AUTO、回报却写着平昨」会让策略以为自己下的是显式平仓（ADR 0067 决策 2
+        // 规定 payload 字段布局不变、只改语义）。显式标志不登记 → 本映射无条目 → 保留回报原值。
+        //
+        // **leg 的真实开平必须留在记录里**（`OrderRecord::leg_position_effect`）：
+        // 1) 本轮的持仓冻结由它驱动（`apply_order` 对 AUTO 直接 return → 不冻 → 可超平）；
+        // 2) 落库后重启由它恢复冻结（`apply_position_query` 读的就是这份记录）。
+        // 覆写只作用于**策略可见面**（`base.position_effect`，即推帧与列值）。
+        if (const DzPositionEffect* parent_effect =
+                order_ref_map_.find_parent_effect(rpt.base.order_id);
+            parent_effect != nullptr) {
+            rpt.leg_position_effect = static_cast<int8_t>(rpt.base.position_effect);
+            rpt.base.position_effect = *parent_effect;
+        }
         // 撤单数量推导: CTP OrderField 无 VolumeCanceled 字段, 按状态推导
         // M1: 用 std::max 防止 VolumeTraded > Volume 异常数据导致负值
         if (rpt.base.status == DZ_ORDER_CANCELLED) {
@@ -1102,7 +1117,7 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
                 ActiveOrderUpdate upd{std::string(rpt.base.instrument_id),
                                       std::string(rpt.order_ref),
                                       rpt.base.direction,
-                                      rpt.base.position_effect,
+                                      rpt.leg_effect(),
                                       rpt.base.status,
                                       rpt.base.volume,
                                       rpt.base.volume_traded};
@@ -1226,15 +1241,9 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
 // ============================================================================
 
 void AccountSession::place_order(const DzOrderReq& req) {
-    if (req.position_effect == DZ_POSITION_EFFECT_AUTO) {
-        SPDLOG_WARN(
-            "td place_order rejected: auto offset unimplemented | account={} order_id={} "
-            "instrument={}",
-            account_id_, req.order_id, req.instrument_id);
-        // 文案与 plan_order 的 AutoNotImplemented 共用同一份（td_order_plan.cpp 的文案表）。
-        reject_order(req, plan_error_remark(PlanError::AutoNotImplemented));
-        return;
-    }
+    // AUTO 不再在这里硬拒（#580 / ADR 0069）：它由 `plan_order` 按三层配置拍平出的顺序表
+    // 解析成实际开平。本层只保留「不认识的枚举」这条出账前防线。
+    //
     // 出账前枚举校验 (issue #367 §三): 不认识的枚举绝不能发往交易所. 兜底映射的
     // 后果是「止损单变限价单 / 平仓单变开仓单」, 比拒单严重得多.
     // 顺序刻意在就绪检查之前: 这些是「永远发不出去」的永久缺陷, 比「当前没连上」
@@ -1248,10 +1257,13 @@ void AccountSession::place_order(const DzOrderReq& req) {
         reject_order(req, std::format("不支持的价格类型: {}", static_cast<int>(req.price_type)));
         return;
     }
+    // AUTO 是合法出账值（#580 起由规划层解析成实际开平），所以它进允许集；UNKNOWN 与超界值
+    // 仍然本地拒单——那两个不是「拆单」，是「读不懂的委托」。
     if (req.position_effect != DZ_POSITION_EFFECT_OPEN &&
         req.position_effect != DZ_POSITION_EFFECT_CLOSE &&
         req.position_effect != DZ_POSITION_EFFECT_CLOSE_TODAY &&
-        req.position_effect != DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
+        req.position_effect != DZ_POSITION_EFFECT_CLOSE_YESTDAY &&
+        req.position_effect != DZ_POSITION_EFFECT_AUTO) {
         SPDLOG_WARN(
             "td place_order rejected: unsupported position effect | account={} "
             "order_id={} position_effect={}",
@@ -1304,9 +1316,8 @@ void AccountSession::place_order(const DzOrderReq& req) {
         return;
     }
 
-    // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。本票只有「显式开平标志
-    // 直通」一条路径（恒 1 leg），AUTO 解析由 #580/#581 接入。规则表暂为空：AUTO 委托在入口
-    // 已被拒（本票不动那个分支），显式标志不读规则（ADR 0069 决策 12）。
+    // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。显式开平标志直通为
+    // 单 leg；AUTO 按顺序表解析（#580 单 leg tracer bullet，多 leg 由 #581 接入）。
     const PositionHolding* holding = holding_it != holdings_.end() ? &holding_it->second : nullptr;
     // 下单热路径读**已拍平的扁平结果**（#579 / ADR 0068 决策 3）：一次指针解引用，零次额外
     // 查找、零次 optional 判断。规则块为空（会话尚未注入快照）时退化为「无规则」——
@@ -1314,8 +1325,14 @@ void AccountSession::place_order(const DzOrderReq& req) {
     const OrderPlanRules* plan_rules = it->second.resolved_rules != nullptr
                                            ? &it->second.resolved_rules->order_plan_rules
                                            : nullptr;
+    // 合约静态能力同一次查表取全（#578 预计算）：`split_today_yd` 决定 AUTO 是否塌缩今昨，
+    // `product_class` 决定 AUTO 是否被 fail-closed 白名单拦下。两者都在 `InstrumentBrief` 里。
+    const OrderPlanContext plan_ctx{
+        .split_today_yd = it->second.split_today_yd,
+        .product_class = static_cast<std::int8_t>(it->second.product_class),
+    };
     const OrderPlan plan =
-        plan_order(req, holding, plan_rules != nullptr ? *plan_rules : OrderPlanRules{});
+        plan_order(req, holding, plan_rules != nullptr ? *plan_rules : OrderPlanRules{}, plan_ctx);
     if (plan.plan_error != PlanError::None) {
         SPDLOG_WARN("td place_order rejected: order plan failed | account={} order_id={} reason={}",
                     account_id_, req.order_id, plan_error_code(plan.plan_error));
@@ -1340,7 +1357,8 @@ void AccountSession::place_order(const DzOrderReq& req) {
     }
 
     // 逐 leg 发送 (设计 §9.4)：每个 leg 独立 order_ref / request_id / 撤单定位（ADR 0067
-    // 决策 3）。本票 leg 数恒 1；多 leg 的失败回滚 / 预冻结由 #580/#581/#582 扩展。
+    // 决策 3）。#580 的单 leg tracer bullet 下这里恒执行 1 次；多 leg（补开仓 / 今昨两档）
+    // 由 #581 接入，届时失败回滚 / 预冻结 / 撤单定位的 per-leg 形状由 #582/#583 扩展。
     for (std::size_t i = 0; i < plan.leg_count; ++i) {
         const PlannedLeg& leg = plan.legs[i];
         // order_ref 递增 (设计 §9.4)
@@ -1380,6 +1398,10 @@ void AccountSession::place_order(const DzOrderReq& req) {
         order_ref_map_.insert_by_order_ref(order_ref_str, req.order_id);
         // 回报回填: DzOrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
         order_ref_map_.insert_strategy(req.order_id, req.strategy_id);
+        // 父单开平语义（#580 / ADR 0069 Consequences）：回报里 leg 的真实开平是 td 内部事实，
+        // 策略侧看到的是父单——它必须保留用户传入的 `AUTO`。只在 AUTO 时登记（显式标志时
+        // 两者相同，多存一份会造成「哪份是真相」的歧义）。
+        order_ref_map_.insert_parent_effect(req.order_id, req.position_effect);
 
         // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_order_action_send_hook 同形态.
         int ret = order_insert_send_hook_ ? order_insert_send_hook_(input, build_ctx.request_id)
@@ -1387,9 +1409,11 @@ void AccountSession::place_order(const DzOrderReq& req) {
         if (ret != 0) {
             SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, req.order_id, order_ref_);
-            // 失败回滚映射
+            // 失败回滚映射（与上面三处登记对称：父单开平表也要撤掉，否则迟到的柜台回报
+            // 会被这条已拒委托的 AUTO 覆写污染——见 review #580 standards finding 9）
             order_ref_map_.erase_by_order_ref(order_ref_str);
             order_ref_map_.erase_strategy(req.order_id);
+            order_ref_map_.erase_parent_effect(req.order_id);
             reject_order(req, std::format("CTP 下单失败: ret={}", ret));
             return;
         }
@@ -2496,9 +2520,12 @@ void AccountSession::apply_position_query() {
         std::vector<ActiveOrderUpdate> updates;
         updates.reserve(orders.size());
         for (const auto& o : orders) {
+            // #580: 用 **leg 的真实开平** 而不是父单语义重建冻结。落库的
+            // `base.position_effect` 对 AUTO 父单是 AUTO，而 `apply_order` 对 AUTO 直接
+            // return —— 用它重建会让在飞平仓腿的冻结在重启/重连后凭空消失（可用量虚高 → 超平）。
             updates.push_back(ActiveOrderUpdate{
                 std::string(o.base.instrument_id), std::string(o.order_ref), o.base.direction,
-                o.base.position_effect, o.base.status, o.base.volume, o.base.volume_traded});
+                o.leg_effect(), o.base.status, o.base.volume, o.base.volume_traded});
         }
         for (auto& [inst, h] : holdings_) {
             auto ch = h.rebuild_active_orders(updates);
@@ -2892,6 +2919,15 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
         UnknownEnumSink unknown;
         map_input_order_enums(*f.input_order, rec, unknown);
         report_unknown_enums(unknown);
+        // 父单开平语义（#580）：同 on_rtn_order —— 拒单回报也是策略看到的父单，开平必须是
+        // 用户传入的 AUTO，而不是这个 leg 的真实开平。
+        if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
+            parent_effect != nullptr) {
+            // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
+            // 供重启后的冻结重建使用。
+            rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
+            rec.base.position_effect = *parent_effect;
+        }
         rec.base.status = DZ_ORDER_REJECTED;
         rec.base.price = f.input_order->LimitPrice;
         rec.base.volume = f.input_order->VolumeTotalOriginal;
@@ -3004,6 +3040,15 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
         UnknownEnumSink unknown;
         map_input_order_enums(*f.input_order, rec, unknown);
         report_unknown_enums(unknown);
+        // 父单开平语义（#580）：同 on_rtn_order —— 拒单回报也是策略看到的父单，开平必须是
+        // 用户传入的 AUTO，而不是这个 leg 的真实开平。
+        if (const DzPositionEffect* parent_effect = order_ref_map_.find_parent_effect(*local);
+            parent_effect != nullptr) {
+            // 同 on_rtn_order：父单语义进 base（策略可见面），leg 真实开平留在记录里，
+            // 供重启后的冻结重建使用。
+            rec.leg_position_effect = static_cast<int8_t>(rec.base.position_effect);
+            rec.base.position_effect = *parent_effect;
+        }
         rec.base.status = DZ_ORDER_REJECTED;
         rec.base.price = f.input_order->LimitPrice;
         rec.base.volume = f.input_order->VolumeTotalOriginal;

@@ -46,6 +46,11 @@ std::string build_order_ext(const OrderRecord& r) {
     if (r.error_msg[0] != '\0') {
         ext[kOrderExtErrorMessage] = std::string(r.error_msg);
     }
+    // #580: 父单语义与 leg 真实开平不同时（仅 AUTO 父单）才写这条。显式标志两者相同，
+    // 多写一个键是纯冗余——未写（= 0 = AUTO 哨兵）时读端回落到 base.position_effect。
+    if (r.leg_position_effect != DZ_POSITION_EFFECT_AUTO) {
+        ext[kOrderExtLegPositionEffect] = static_cast<int>(r.leg_position_effect);
+    }
     return ext.dump();
 }
 
