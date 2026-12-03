@@ -2422,6 +2422,8 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) 
     f.rsp_info = rsp_error(30, "close today position insufficient");
     f.account_id = "acc1";
     session_->on_rsp_order_insert(f);
+    // #581 起父单聚合行在轮末 flush 时才落库（同轮合并推帧）。
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     ASSERT_EQ(notifications_.size(), 1u) << "a rejected order must reach the message center";
@@ -2451,6 +2453,8 @@ TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesAsNonPersistent
     f.rsp_info = rsp_error(31, "exchange rejected");
     f.account_id = "acc1";
     session_->on_err_rtn_order_insert(f);
+    // #581 起父单聚合行在轮末 flush 时才落库（同轮合并推帧）。
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     ASSERT_EQ(notifications_.size(), 1u);

@@ -3,6 +3,7 @@
 #include "td_read_db.h"
 
 #include <dztrader/data_type.h>
+#include <dztrader/order_status.h>  // is_unfilled_order_status（未成交集合单一真相源）
 
 #include <string>
 #include <utility>
@@ -11,23 +12,22 @@ namespace dztrader::webui {
 
 namespace {
 
-/// 未成交状态集合的**唯一表**（契约 rest §2.9.5）。
+/// 未成交状态集合（契约 rest §2.9.5），供 SQL `IN (?,?,?)` 占位符绑定用。
 ///
-/// `td_status_unfilled` 与 `td_unfilled_statuses` 都从这张表派生——判定与枚举是同一事实
-/// 的两种投影，不存在第二份定义。SQL 侧（`td_stats_query.cpp`）只消费
-/// `td_unfilled_statuses()` 绑定占位符，不得自行列状态常量。
+/// **判定不在这张表里**：`td_status_unfilled` 直接委托 `dztrader::is_unfilled_order_status`
+/// （`dztrader/order_status.h`，与 td 侧的终态集合共处一处，ADR 0067 决策 7）。本数组只是同一
+/// 事实的「可枚举投影」——SQL 需要具体占位符个数，而判定函数是 switch 形态。
+///
+/// 两者的一致性由 `td_stats_test.cpp` 的穷举用例钉住：对 `DzOrderStatus` 每个取值断言
+/// 「在集合里 ⟺ 判定为真」。这条用例在 #581 新增 `PART_TRADED_CANCELLED` 时**必须**仍然绿
+/// ——新值属终态，不进本集合。
 constexpr int kUnfilledStatuses[] = {DZ_ORDER_SUBMITTING, DZ_ORDER_NOT_TRADED,
                                      DZ_ORDER_PART_TRADED};
 
 }  // namespace
 
 bool td_status_unfilled(int status) {
-    for (const int candidate : kUnfilledStatuses) {
-        if (status == candidate) {
-            return true;
-        }
-    }
-    return false;
+    return dztrader::is_unfilled_order_status(static_cast<DzOrderStatus>(status));
 }
 
 std::span<const int> td_unfilled_statuses() { return kUnfilledStatuses; }

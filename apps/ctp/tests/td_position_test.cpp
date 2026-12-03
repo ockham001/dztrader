@@ -6,6 +6,11 @@
 
 using namespace dztrader::ctp;
 
+// #581：终态判定的实现已收敛到 dztrader::order_status.h（单一真相源），
+// 命名空间随之从 dztrader::ctp 上移到 dztrader。以下 using 保持既有断言可读。
+using dztrader::is_terminal_order_status;
+using dztrader::is_unfilled_order_status;
+
 namespace {
 
 ActiveOrderUpdate make_close(const char* ref,
@@ -49,8 +54,33 @@ TEST(TerminalStatusTest, Classify) {
     EXPECT_TRUE(is_terminal_order_status(DZ_ORDER_ALL_TRADED));
     EXPECT_TRUE(is_terminal_order_status(DZ_ORDER_CANCELLED));
     EXPECT_TRUE(is_terminal_order_status(DZ_ORDER_REJECTED));
+    // #581：父单聚合终态（部分成交后全部 leg 结束）。属终态 → 不冻结持仓；不进未成交口径。
+    EXPECT_TRUE(is_terminal_order_status(DZ_ORDER_PART_TRADED_CANCELLED));
     EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_NOT_TRADED));
     EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_PART_TRADED));
+    EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_SUBMITTING));
+    // `UNKNOWN` 两边都不属于（既非终态也不在未成交集合）：判成终态会提前释放冻结 → 超平。
+    EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_UNKNOWN));
+}
+
+TEST(TerminalStatusTest, TerminalAndUnfilledSetsCoverEveryKnownStatusExhaustively) {
+    // **穷举**：每个已知状态都必须至少被两份分类之一覆盖，且两份集合互斥（`UNKNOWN` 除外）。
+    // 新增状态枚举值却只改了一处时，这条用例会红——它正是 ADR 0067 决策 7「三份独立副本导致
+    // 冻结在重启/重放路径复活」要防的形态在单测层的对应判据。
+    constexpr int kAllStatuses[] = {
+        DZ_ORDER_SUBMITTING,           DZ_ORDER_NOT_TRADED, DZ_ORDER_PART_TRADED,
+        DZ_ORDER_ALL_TRADED,           DZ_ORDER_CANCELLED,  DZ_ORDER_REJECTED,
+        DZ_ORDER_PART_TRADED_CANCELLED};
+    for (const int raw : kAllStatuses) {
+        SCOPED_TRACE(raw);
+        const auto status = static_cast<DzOrderStatus>(raw);
+        const bool terminal = is_terminal_order_status(status);
+        const bool unfilled = is_unfilled_order_status(status);
+        EXPECT_NE(terminal, unfilled) << "a known status must be exactly one of terminal/unfilled";
+    }
+    // `UNKNOWN` 是唯一两边都不属于的取值（柜台给了读不懂的码）。
+    EXPECT_FALSE(is_terminal_order_status(DZ_ORDER_UNKNOWN));
+    EXPECT_FALSE(is_unfilled_order_status(DZ_ORDER_UNKNOWN));
 }
 
 TEST(PositionHoldingQueryTest, ApplyAndNormalize) {

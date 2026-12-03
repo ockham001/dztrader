@@ -10,37 +10,19 @@
  *   创建。拆单序列（序、`CombOffsetFlag`、`VolumeTotalOriginal`）与拒单原因这些判据全部发生在
  *   发单点之前；没有纯函数层就只能靠读代码确认，属 `docs/unit-test-standard.md` §1.1 判定的
  *   失效测试形态。
- * - AUTO 开平解析（#580 单 leg tracer bullet / #581 完整拆单）要往这里落规则。先建本层是为了
- *   让后续票不必各自在 `place_order` 里重造一套拆单结构——那会违反「同一能力不允许两套实现
- *   并存」。**现存旧实现 `td_offset_converter.{h,cpp}` 同样在拆开平（零生产调用，ADR 0069
- *   Consequences 已判删除）**：#581 落 AUTO 时连同其测试一起删除，收敛方向不得变成「两份都留」。
- *
- *   **收敛登记（#580 审查要求，理由：ADR 0069 的判据是「实现提交后零命中」，本票首轮 AUTO
- *   实现提交后 `OffsetConverter` 仍在）**：本票只做单 leg，删除旧实现会同时删掉它 14 个 SHFE
- *   拆分场景测试，而那些场景的迁移判据（按新顺序断言、不许照搬「先平今」）属 #581 的验收范围。
- *   因此收敛动作整体落在 #581，本票登记「两份实现的现状与生效边界」：`OffsetConverter` 零生产
- *   调用（`td_account_session.h` 仍 include 但其类型无使用者），AUTO 解析的唯一生效路径是
- *   本文件的 `plan_order`。**#581 必须先删旧实现再扩多 leg**，不得在其上叠加。
+ * - AUTO 开平解析（#580 骨架 / #581 完整多 leg 拆单）要往这里落规则。建本层是为了让后续票不必
+ *   各自在 `place_order` 里重造一套拆单结构——那会违反「同一能力不允许两套实现并存」。
  *
  * 与 `to_input_order_field`（td_ctp_mapping.h）的分工：本层决定「发几笔、每笔什么开平/方向/
  * 量/价」，映射层只负责把一笔 leg 变成 CTP 字段。两层都是纯函数；发单层（`place_order`）只做
  * 「按 leg 列表逐笔发送 + 登记柜台身份 + 失败收口」。因此发送钩子只需要证明一条：**规划结果
  * 真的被发出去了**（数量与字段），规划正确性全部在纯函数层断言（#576 验收口径）。
  *
- * **本票（#580）的能力边界 = tracer bullet**：显式开平标志直通为单 leg（ADR 0069 决策 12：
- * AUTO 规则完全不介入显式标志）；AUTO 只解析**最简单的那个情形**——按顺序表算出的 leg 恰好
- * 1 笔（持仓足够且只需一档平仓，或无可平量时直接落到开仓结尾）。需要多 leg（补开仓 / 今昨
- * 两档）与完整 fail-closed 白名单的由 #581 接入，本票对前者用
- * `PlanError::AutoMultiLegNotImplemented` **fail-closed** 拒单，绝不只发已算出的那一笔
- * （部分发单会让策略以为整笔已委托，未平的量静默消失）。
+ * **#581 起的能力范围 = 完整 AUTO 拆单**：显式开平标志直通为单 leg（ADR 0069 决策 12：AUTO
+ * 规则完全不介入显式标志）；AUTO 按顺序表解析出**最多 3 个 leg**（平今 + 平昨 + 开仓），未平完
+ * 的量由表尾开仓接住（决策 9，不存在「部分平仓后拒单」分支）。市价单走同一套解析（决策 10）。
  *
- * **骨架期的额外防线**（不属于 #581 的 fail-closed 白名单，只是「本票还没实现的东西不要
- * 静默做错」）：非期货产品类型（组合/套利、期权、未识别）一律拒单。理由：组合合约不参与
- * 持仓统计（ADR 0049 决策 6），可用量恒为 0，AUTO 会得出「全部开仓」的错误结论——这正是
- * ADR 0069 决策 11 判定「猜错就是把平仓变成开仓」的那个危险方向。#581 接手时把它扩展成
- * 逐类可区分的白名单（TAS / 期权 / 组合 / 未识别各一条原因）。
- *
- * 决策来源 ADR 0069（2026-12-03 定稿）。
+ * 决策来源 ADR 0069（2026-12-03 定稿）、ADR 0067（父单聚合）。
  */
 
 #include <array>
@@ -72,25 +54,34 @@ struct PlannedLeg {
 
 /// 规划失败原因（**原因面**：调用方据此生成 ORDER_REPORT.remark / 日志，不按列号猜文案）。
 ///
-/// 本票（#580）产出五个：`UnsupportedRequest` / `InvalidRules` / `UnsupportedInstrument` /
-/// `AutoMultiLegNotImplemented`，以及 `None`。`NoPosition` 是**唯一**为后续票定型预留的值
-/// （AUTO 有平仓元素却找不到可平量——其可达性取决于 #581 的最终拆分语义，本票的
-/// `[开仓]` 结尾 + 补开仓语义下通常到不了）。
-///
-/// `UnsupportedInstrument` 的覆盖范围按本票实现：**非期货**产品类型（组合/套利、期权、
-/// 未识别）一律拒单。ADR 0069 决策 11 的完整白名单还含 TAS 与按类区分的原因面，那是 #581
-/// 的扩展（现在把四类压成一条原因，因为本票不需要用户按类处置）。
+/// AUTO 的 fail-closed 白名单按**类别**区分原因（ADR 0069 决策 11）：组合/套利、期权、TAS、
+/// 未识别产品类型各一条。压成一条会让用户无法判断「该去改配置还是该换合约」，而这四类的处置
+/// 完全不同（组合合约要走套利指令、期权要走期权账户、TAS 要单独字段组合、未识别要先补合约表）。
 enum class PlanError : std::uint8_t {
     None = 0,
+    /// 保留值：当前拆分语义下不可达（表尾开仓恒接住剩余量）。保留构件位置供后续票使用。
     NoPosition = 1,
     InvalidRules = 2,
+    /// **保留值（当前不可达）**：曾经是「非期货一律拒单」的单一原因，现已被下面四个
+    /// `AutoRejected*` 具名原因取代（ADR 0069 决策 11 要求按类别可区分）。
+    ///
+    /// 保留而不删除的理由：它是公开的原因面枚举，删值会改变后续取值的编号（`PlanError` 的
+    /// 数字会进日志的 `reason=` 与测试断言）。**不要**再拿它表达任何可达情形——
+    /// 新增产品类型时在 `check_auto_product_class` 里给它一条自己的原因。
     UnsupportedInstrument = 3,
-    /// 请求本身的枚举不可规划（开平 / 方向不是合法枚举）—— **绝不兜底成任何默认值**。
+    /// 请求本身的枚举不可规划（开平 / 方向不是合法枚举，或手数 <= 0）—— **绝不兜底成任何默认值**。
     UnsupportedRequest = 4,
-    /// #580 tracer bullet：该 AUTO 委托需要拆出**多**个 leg（补开仓或今昨两档），本版本
-    /// 只实现了单 leg。由 #581 删除本值。**绝不能替代成「只发第一笔」**——部分发单会让
-    /// 策略以为整笔已委托，未平的量静默消失（净敞口与策略意图不符）。
-    AutoMultiLegNotImplemented = 5,
+    /// 组合/套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计（ADR 0049 决策 6），可用量恒为 0，
+    /// AUTO 会得出「全部开仓」的错误结论；且套利指令的开平标志是两位格式，与单腿语义不同。
+    AutoRejectedSpread = 5,
+    /// 期权合约（`DZ_PRODUCT_OPTION`）：合约乘数与保证金模型不同于期货，`split_today_yd` 的
+    /// 判定未在该维度验证。
+    AutoRejectedOption = 6,
+    /// TAS 合约（CTP `ProductClass == '7'`）：报单字段组合与普通合约不同，未经验证前不自动拆。
+    AutoRejectedTas = 7,
+    /// 未识别产品类型（`DZ_PRODUCT_UNKNOWN`，含 CTP EFP/MI 等本平台未映射的类型）——
+    /// **不猜**：猜错的方向是把平仓变成开仓，凭空放大敞口。
+    AutoRejectedUnknownProduct = 8,
 };
 
 /// 机读原因码（日志 k=v 用；英文小写下划线、无句号）。
@@ -132,17 +123,48 @@ struct AutoSequence {
 ///
 /// **`[开仓]`（空前缀）按本节规则合法**：决策 3 逐字列出「`开仓` 之前只能是 `{}` / `{平今}` /
 /// `{平昨}` / `{平今,平昨}` / `{平昨,平今}` 五种」。决策 2 的「四种合法配置，穷举完毕」只枚举
-/// 了含平仓元素的四张表，与决策 3 的措辞不一致 —— 本实现按**可执行的校验规则**（决策 3）落地；
-/// 该歧义留给 #575（ADR 定稿）与 #581（配置校验接入）定调，不在本票静默增删合法配置。
+/// 了含平仓元素的四张表，与决策 3 的措辞不一致 —— #581 已让配置写入期复用本函数，按**可执行
+/// 的校验规则**（决策 3）落地：`[开仓]` 合法（它表达「从不平仓、直接开仓」，是一个有意义的
+/// 配置，拒绝它会让全局层无法给「只想开仓」的品种写一条表）。票面 AC 的「五条非法配置」正是
+/// 决策 3 的四条规则展开：空表 / 不以开仓结尾 ×2 / 重复 / 开仓不在末尾。
 ///
-/// 这是**配置写入期**校验的纯函数实现：票 5/#581 落配置 op 时必须复用本函数，不得另写一套
-/// 判定（同一规则两处定义 → 配置放行而运行时拒单的裂开形态）。规划层也用它做防御性
+/// 这是**配置写入期**校验的纯函数实现：配置 op（`td_trading_rules.cpp`）复用本函数，不另写
+/// 一套判定（同一规则两处定义 → 配置放行而运行时拒单的裂开形态）。规划层也用它做防御性
 /// fail-closed：非法表在运行时只会拆出错单。
-[[nodiscard]] bool is_valid_auto_sequence(const AutoSequence& sequence) noexcept;
+/// **实现内联在本头**（而非 `.cpp`）：配置写入期的 `validate_trading_rules_layer`
+/// （`td_trading_rules.cpp`）要用它，而那个文件被每个 td 测试目标编译。若本函数在
+/// `td_order_plan.cpp` 里，所有只验配置的测试目标都得连带链入规划层与 `td_position.cpp`
+/// （规划层读 `PositionHolding` 的四个可用量函数）——为一个 20 行的纯判定引入两个 TU 的
+/// 链接依赖。放在头里既保住「单一真相源」，又让配置侧零额外链接。
+[[nodiscard]] inline bool is_valid_auto_sequence(const AutoSequence& sequence) noexcept {
+    // 非空、不超长
+    if (sequence.size == 0 || sequence.size > AutoSequence::kMaxElements) {
+        return false;
+    }
+    // 必须以开仓结尾（ADR 0069 决策 3 的用户口径：「必须非空且以 Open 结尾」）
+    if (sequence.elements[sequence.size - 1] != DZ_POSITION_EFFECT_OPEN) {
+        return false;
+    }
+    // 开仓之前只允许平今 / 平昨，且不允许重复；`开仓` 出现在非末尾在这里必然被判非法
+    // （非末尾元素不是平仓元素）。
+    for (std::size_t i = 0; i + 1 < sequence.size; ++i) {
+        const DzPositionEffect effect = sequence.elements[i];
+        if (effect != DZ_POSITION_EFFECT_CLOSE_TODAY &&
+            effect != DZ_POSITION_EFFECT_CLOSE_YESTDAY) {
+            return false;
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (sequence.elements[j] == effect) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
 /// 下单规划规则（`ResolvedRules` 的下单子集；三层配置拍平后按合约提供一份，#579）。
 ///
-/// **收敛方向（登记，勿另立第二份）**：#579 的 `ResolvedRules` 必须**内嵌**本结构，而不是把
+/// **收敛方向（登记，勿另立第二份）**：#579 的 `ResolvedRules` **内嵌**本结构，而不是把
 /// AUTO 顺序表等字段再定义一遍——否则同一规则会有两份定义，违反「同一能力不允许两套实现并
 /// 存超过一个提交周期」。
 struct OrderPlanRules {
@@ -155,7 +177,7 @@ struct OrderPlanRules {
 /// 规划所需的**合约静态能力**（来自 `InstrumentBrief`，按合约装载期预计算，#578）。
 ///
 /// 单独成结构而不是直接传 `InstrumentBrief`：规划层是纯函数，不该把整个合约表节点（含两个
-/// `std::string` 与规则块指针）拖进签名，测试也就不必构造一个只有 2 个字段用得到的 112B 结构。
+/// `std::string` 与规则块指针）拖进签名，测试也就不必构造一个只有 2 个字段用得到的结构。
 struct OrderPlanContext {
     /// 该合约的平仓是否区分今昨（ADR 0069 决策 6/7）。**false 时顺序表塌缩成 `[Close, 开仓]`**
     /// ——非 SHFE/INE 合约收不到 `CloseToday`/`CloseYesterday`，发过去会被 CTP 静默转成普通
@@ -164,9 +186,10 @@ struct OrderPlanContext {
     /// 默认 **false**：调用方忘了填时按「不支持今昨拆分」处理（fail-closed，不猜成支持的）。
     bool split_today_yd = false;
 
-    /// 产品类型（`DzProductClass`）。AUTO 只对期货合约生效；组合/套利、期权、未识别一律拒单
-    /// （ADR 0069 决策 11 的 fail-closed 白名单）。默认 `DZ_PRODUCT_UNKNOWN` 与之同向：
-    /// 调用方没填 = 不猜成期货，宁可拒单也不把平仓猜成开仓。
+    /// 产品类型（`DzProductClass`）。AUTO 只对**期货**生效；组合/套利、期权、TAS、未识别一律
+    /// 拒单（ADR 0069 决策 11 的 fail-closed 白名单），且各自一条原因（见 `PlanError`）。
+    /// 默认 `DZ_PRODUCT_UNKNOWN` 与之同向：调用方没填 = 不猜成期货，宁可拒单也不把平仓猜成
+    /// 开仓。
     std::int8_t product_class = DZ_PRODUCT_UNKNOWN;
 };
 
@@ -184,7 +207,7 @@ struct OrderPlanContext {
 /// @param ctx     该合约的静态能力（见 `OrderPlanContext`）。**显式开平标志不读它**——
 ///   显式标志是柜台权威语义，本地不改写（ADR 0069 决策 12）。
 /// @return 失败时 `plan_error != None` 且 `leg_count == 0`；成功时 `plan_error == None` 且
-///   `leg_count >= 1`。
+///   `leg_count >= 1`（AUTO 最多 3 个）。
 [[nodiscard]] OrderPlan plan_order(const DzOrderReq& req,
                                    const PositionHolding* holding,
                                    const OrderPlanRules& rules,

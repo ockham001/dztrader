@@ -1,3 +1,18 @@
+/**
+ * @file td_report_filter_test.cpp
+ * @brief 重放过滤器 + 父单聚合基准的判据（设计 §4.1 / #581 / ADR 0067 决策 6/9）。
+ *
+ * 本目标钉两件事：
+ * 1. **去重基准按 leg**（ADR 0067 决策 9）：同一父单的 N 条 leg 各自比对，后到 leg 的
+ *    `update_time` 早于别的 leg 时**不得**被吞。
+ * 2. **父单聚合**：`seed_parent` + `add_planned_leg` 登记计划集后，逐条 `accept_leg_report`
+ *    推进聚合状态；「计划中但未回报」的 leg 按提交中参与（否则 3 leg 只回 1 个且全成会提前
+ *    判父单全部成交）。
+ *
+ * 期望值手写（不经被测实现生成）。`load` 的语义（装载行是父单聚合行 → 只重建主 leg 槽）
+ * 也在这里钉住，避免它的行为漂移成「装载后重放全 kForward」。
+ */
+
 #include <gtest/gtest.h>
 
 #include <cstring>
@@ -6,6 +21,7 @@
 #include <vector>
 
 #include "td/td_persist_records.h"
+#include "td/td_parent_order.h"
 #include "td/td_report_filter.h"
 
 using namespace dztrader::ctp;
@@ -14,20 +30,40 @@ using Verdict = ReportFilter::Verdict;
 
 namespace {
 
-/// 辅助: 构造一个基准 OrderRecord (status=已撤销'5', vol_traded=10, upd=1000).
-OrderRecord make_order(int64_t order_id,
-                       int8_t status,
-                       int32_t vol_traded,
-                       int32_t vol_canceled,
-                       int64_t update_time) {
+/// 构造一条**leg 回报行**（status / 成交量 / 撤单量 / 柜台时间 / order_ref）。
+OrderRecord make_leg(int64_t order_id,
+                     const char* order_ref,
+                     DzOrderStatus status,
+                     int32_t vol_traded,
+                     int32_t vol_canceled,
+                     int64_t update_time,
+                     int32_t volume = 10) {
     OrderRecord r{};
     r.base.order_id = order_id;
     r.base.status = status;
+    r.base.volume = volume;
     r.base.volume_traded = vol_traded;
     r.volume_canceled = vol_canceled;
     r.update_time = update_time;
+    r.base.date = 20260901;
     std::strcpy(r.trading_day, "20260901");
     std::strcpy(r.base.account_id, "acc1");
+    std::strcpy(r.order_ref, order_ref);
+    return r;
+}
+
+/// 构造一个父单骨架行（`seed_parent` 用）。
+OrderRecord make_parent(int64_t order_id, int32_t volume) {
+    OrderRecord r{};
+    r.base.order_id = order_id;
+    r.base.volume = volume;
+    r.base.direction = DZ_DIRECTION_SHORT;
+    r.base.position_effect = DZ_POSITION_EFFECT_AUTO;
+    r.base.date = 20260901;
+    std::strcpy(r.trading_day, "20260901");
+    std::strcpy(r.base.account_id, "acc1");
+    std::strcpy(r.base.instrument_id, "rb2510");
+    std::strcpy(r.base.exchange_id, "SHFE");
     return r;
 }
 
@@ -44,280 +80,330 @@ TradeRecord make_trade(const char* trading_day,
     return r;
 }
 
-/// 基准含 1 条 status='5'(已撤销), vol_traded=10, upd=1000 的记录.
-ReportFilter make_filter_with_order() {
-    return ReportFilter::load({make_order(1, DZ_ORDER_CANCELLED, 10, 0, 1000)}, {});
+/// 一个已 seed 父单 7（原始量 5）+ 两个计划 leg（000000000001 平昨 2、000000000002 平今 3）
+/// 的过滤器——多条用例共用这个「3 leg 形状」的起点。
+ReportFilter make_three_leg_parent() {
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, /*volume=*/5));
+    f.add_planned_leg(7,
+                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                               .volume = 2});
+    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
+                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                                  .volume = 3});
+    return f;
 }
 
 // ============================================================================
-// check_order: 委托去重对比集 {update_time, volume_traded, volume_canceled, status}
+// 去重：按 leg 比对（ADR 0067 决策 9）
 // ============================================================================
 
-TEST(ReportFilterOrder, IdenticalRecordSkipped) {
-    auto f = make_filter_with_order();
-    auto rec = make_order(1, DZ_ORDER_CANCELLED, 10, 0, 1000);  // 完全相等
-    bool warn = false;
-    EXPECT_EQ(Verdict::kSkip, f.check_order(rec, &warn));
-    EXPECT_FALSE(warn);
+TEST(ReportFilterLegDedup, IdenticalLegReportSkipped) {
+    auto f = make_three_leg_parent();
+    auto rec = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2);
+    EXPECT_EQ(Verdict::kForward, f.check_order(rec));  // 首报必转发
+    f.accept_leg_report(rec, 1);
+    EXPECT_EQ(Verdict::kSkip, f.check_order(rec));  // 同一 leg 完全相等 → 吞
 }
 
-TEST(ReportFilterOrder, StatusFlipSameSecondForwards) {
-    // spec §4.1 修正后的关键用例: 同秒 status 翻转 (volume/update_time 均不变) 必须转发
-    auto f = make_filter_with_order();  // status='3'(部分成交), vol=5, upd=1000
-    auto rec = make_order(1, DZ_ORDER_PART_TRADED, 5, 0, 1000);
-    f.accept_order(rec);                                           // 更新基准为 part-traded
-    auto flipped = make_order(1, DZ_ORDER_CANCELLED, 5, 0, 1000);  // 已撤销, vol=5, upd=1000
-    EXPECT_EQ(Verdict::kForward, f.check_order(flipped));
-}
-
-TEST(ReportFilterOrder, VolumeTradedFlipSameSecondForwards) {
-    // 对比集含 volume_traded: 同 update_time/status 仅成交量推进也必须转发
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_PART_TRADED, 5, 0, 1000)}, {});
-    auto rec = make_order(1, DZ_ORDER_PART_TRADED, 6, 0, 1000);
+TEST(ReportFilterLegDedup, UnreportedPlannedLegFirstReportForwards) {
+    // 计划中但尚未回报的 leg：它的**首条**报告必须转发。
+    // 若这里退化成拿父单聚合行去比对（聚合行字段是 N leg 的聚合结果，永远不等于单 leg），
+    // 去重就完全失效；若反过来判成 kSkip，这条 leg 的成交永远丢失。
+    auto f = make_three_leg_parent();
+    auto rec = make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3);
     EXPECT_EQ(Verdict::kForward, f.check_order(rec));
 }
 
-TEST(ReportFilterOrder, VolumeCanceledFlipSameSecondForwards) {
-    // 对比集含 volume_canceled: 同 update_time/status 仅撤单量变化也必须转发
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_PART_TRADED, 5, 1, 1000)}, {});
-    auto rec = make_order(1, DZ_ORDER_PART_TRADED, 5, 2, 1000);
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec));
+TEST(ReportFilterLegDedup, LaterLegWithEarlierUpdateTimeIsNotSwallowed) {
+    // **本票核心用例**（ADR 0067 决策 9）：先接受的 leg 柜台时间是 2000，后到 leg 是 1000
+    // （同秒多发 / 柜台时钟粒度 / 重放顺序）。旧实现按父单 `order_id` 单槽比对会因
+    // `update_time` 回退而 kSkip，吞掉这条真实回报。按 leg 比对后：另一条 leg 不在本 leg 的
+    // 基准里 → kForward。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 1);
+    auto later = make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3);
+    EXPECT_EQ(Verdict::kForward, f.check_order(later))
+        << "a leg whose UpdateTime is earlier than another leg's must still be forwarded";
 }
 
-TEST(ReportFilterOrder, NonZeroVolumeCanceledIdenticalSkipped) {
-    // 非零 volume_canceled 的完全相等记录仍应跳过 (对比集用值比较而非零值判断)
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_CANCELLED, 5, 2, 1000)}, {});
-    auto rec = make_order(1, DZ_ORDER_CANCELLED, 5, 2, 1000);
-    EXPECT_EQ(Verdict::kSkip, f.check_order(rec));
-}
-
-TEST(ReportFilterOrder, OutdatedUpdateTimeDefensivelySkipped) {
-    auto f = make_filter_with_order();                          // upd=1000
-    auto rec = make_order(1, DZ_ORDER_ALL_TRADED, 10, 0, 500);  // 其余字段不等, 但时间回退
+TEST(ReportFilterLegDedup, SameLegOutdatedUpdateTimeIsDefensivelySkipped) {
+    // 过期防御只在**同一 leg 内**成立：同一 leg 的旧数据（时间回退且字段不等）仍然吞掉。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 2000, 2), 1);
+    auto stale = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2);
     bool warn = false;
-    EXPECT_EQ(Verdict::kSkip, f.check_order(rec, &warn));
+    EXPECT_EQ(Verdict::kSkip, f.check_order(stale, &warn));
     EXPECT_TRUE(warn);
 }
 
-TEST(ReportFilterOrder, OutdatedSameTimeNotSkipped) {
-    // update_time 相等时不判回退 (同秒不等即转发)
-    auto f = make_filter_with_order();                           // upd=1000
-    auto rec = make_order(1, DZ_ORDER_ALL_TRADED, 10, 0, 1000);  // 字段不等但 upd 相同
-    bool warn = false;
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec, &warn));
-    EXPECT_FALSE(warn);
+TEST(ReportFilterLegDedup, SameLegSameSecondStatusFlipForwards) {
+    // 同秒状态翻转必须转发（对比集含 status）。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 1000, 2), 1);
+    auto flipped = make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2);
+    EXPECT_EQ(Verdict::kForward, f.check_order(flipped));
 }
 
-TEST(ReportFilterOrder, NewOrderForwards) {
-    auto f = make_filter_with_order();                          // 基准含 order_id=1
-    auto rec = make_order(2, DZ_ORDER_NOT_TRADED, 0, 0, 2000);  // order_id 不在基准
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec));
+TEST(ReportFilterLegDedup, OrderRefIsNormalizedToCtpPaddedForm) {
+    // 本地发单用 `std::to_string(order_ref_)` 得到 "1"，柜台回报回传 "000000000001"。
+    // 两种格式必须落到同一个 leg 键，否则计划集形同虚设。
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, 5));
+    f.add_planned_leg(
+        7, ReportFilter::PlannedLeg{
+               .order_ref = "1", .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY, .volume = 5});
+    auto padded = make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 5);
+    EXPECT_EQ(Verdict::kForward, f.check_order(padded));
+    f.accept_leg_report(padded, 1);
+    // 同一 leg 的重复回报（补零格式）现在必须被吞 —— 证明两条路径认的是同一个槽。
+    EXPECT_EQ(Verdict::kSkip, f.check_order(padded));
+    // 而计划量仍然是 5（槽被复用，不是另建了一个）。
+    f.drop_planned_leg(7, "000000000001");  // 已回报 → no-op，不得删除
+    EXPECT_EQ(Verdict::kSkip, f.check_order(padded));
 }
 
-TEST(ReportFilterOrder, CheckDoesNotUpdateBaseline) {
-    auto f = make_filter_with_order();
-    auto rec = make_order(1, DZ_ORDER_ALL_TRADED, 10, 0, 2000);
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec));
-    // check 不更新基准: 再次 check 同一 rec 仍是 kForward (基准未变)
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec));
+// ============================================================================
+// 父单聚合：计划集 + 逐 leg 回报
+// ============================================================================
+
+TEST(ReportFilterAggregate, PlannedButUnreportedLegsKeepParentInFlight) {
+    // **本票最关键的聚合用例**：3 leg 只回了第 1 个且它全成（2 手 = 它的计划量）。
+    // 父单**不能**因此判「全部成交」——另外 3 手还在飞。期望 `PART_TRADED`（有成交、非终态）。
+    auto f = make_three_leg_parent();
+    const OrderRecord& parent =
+        f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(parent.base.volume_traded, 2);
+    // 父单 `volume` 保持原始委托量 5（不是 Σ leg 量）。
+    EXPECT_EQ(parent.base.volume, 5);
 }
 
-TEST(ReportFilterOrder, AcceptUpdatesBaseline) {
-    auto f = make_filter_with_order();
-    auto rec = make_order(1, DZ_ORDER_ALL_TRADED, 10, 0, 2000);
-    EXPECT_EQ(Verdict::kForward, f.check_order(rec));
-    f.accept_order(rec);
-    // accept 后基准已更新: 再次 check 同一 rec 应为 kSkip
+TEST(ReportFilterAggregate, AllLegsTerminalPartialFillIsPartTradedCancelled) {
+    // 票面 P1「混合结局」：leg1 全成 2 手、leg2 撤单（`3 手`计划量、成交 0）。
+    // Σ成交 2 < Σ leg 委托量 5，且 Σ成交 > 0 → `PART_TRADED_CANCELLED`。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    const OrderRecord& parent =
+        f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_CANCELLED, 0, 3, 1100, 3), 2);
+    EXPECT_EQ(static_cast<int>(parent.base.status),
+              static_cast<int>(DZ_ORDER_PART_TRADED_CANCELLED));
+    EXPECT_EQ(parent.base.volume_traded, 2);
+}
+
+TEST(ReportFilterAggregate, AllLegsFilledIsAllTraded) {
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    const OrderRecord& parent =
+        f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1100, 3), 2);
+    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    EXPECT_EQ(parent.base.volume_traded, 5);
+}
+
+TEST(ReportFilterAggregate, DroppedPlannedLegDoesNotCountTowardsLegVolume) {
+    // 发单失败的一个 leg 被 drop：它不进 Σ leg 委托量。剩余 2 个 leg 都全成 → 父单全部成交
+    // （ADR 0067 决策 6 第一条硬规则：用 Σ leg 量而不是父单量，否则会错判成「部分成交后终止」）。
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, /*volume=*/5));
+    f.add_planned_leg(7,
+                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                               .volume = 2});
+    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000002",
+                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                                  .volume = 3});
+    f.drop_planned_leg(7, "000000000002");  // 第二个 leg 发单失败
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    const OrderRecord* parent = f.find_order(7);
+    ASSERT_NE(parent, nullptr);
+    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+}
+
+TEST(ReportFilterAggregate, TerminalParentAbsorbsLateLegReport) {
+    // 父单已进终态，后续 leg 回报不得把它拉回非终态（列表不能来回跳）。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 1100, 3), 2);
+    ASSERT_EQ(static_cast<int>(f.find_order(7)->base.status),
+              static_cast<int>(DZ_ORDER_ALL_TRADED));
+    // 迟到回报说某 leg 还在飞。
+    const OrderRecord& parent =
+        f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_SUBMITTING, 0, 0, 1200, 2), 3);
+    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+}
+
+TEST(ReportFilterAggregate, LocalRejectWritesRejectedWithoutLegFusion) {
+    // 本地拒单（无 leg）直接写 `REJECTED`，不经过聚合函数（ADR 0067 决策 6）。
+    ReportFilter f{"acc1"};
+    OrderRecord rejected = make_parent(7, 5);
+    rejected.base.status = DZ_ORDER_REJECTED;
+    std::strcpy(rejected.base.remark, "风控拒绝: 手数超限");
+    const OrderRecord& row = f.accept_local_reject(rejected, 1);
+    EXPECT_EQ(static_cast<int>(row.base.status), static_cast<int>(DZ_ORDER_REJECTED));
+    EXPECT_EQ(row.volume_canceled, 5);  // 全量未成交
+    EXPECT_EQ(static_cast<int>(f.find_order(7)->base.status), static_cast<int>(DZ_ORDER_REJECTED));
+}
+
+TEST(ReportFilterAggregate, UntrackedLegReportCreatesSingleLegSlot) {
+    // 没有任何计划集的回报（外部单 / 重启后动态补上的 leg）：动态建单 leg 槽，仍参与聚合。
+    ReportFilter f{"acc1"};
+    const OrderRecord& parent =
+        f.accept_leg_report(make_leg(9, "000000000077", DZ_ORDER_ALL_TRADED, 1, 0, 1000, 1), 1);
+    EXPECT_EQ(parent.base.order_id, 9);
+    EXPECT_EQ(parent.base.volume, 1);  // 槽的计划量取回报量
+    EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+}
+
+// ============================================================================
+// 活动委托：按 leg 返回（冻结与撤单建在 leg 上）
+// ============================================================================
+
+TEST(ReportFilterActiveOrders, ReturnsLegRowsNotParentRows) {
+    // 3 leg 的父单里有 2 个非终态 leg → 活动表必须有 **2 条**（每条 leg 一条），
+    // 不是 1 条父单行。父单行的 `order_ref` 只是主 leg 的，用它重建会丢掉 N-1 个 leg
+    // 的冻结与撤单坐标（ADR 0067 决策 3/4）。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1100, 3), 2);
+    auto active = f.active_orders(20260901);
+    ASSERT_EQ(active.size(), 1u) << "only the not-traded leg is still active";
+    EXPECT_STREQ(active[0].order_ref, "000000000002");
+}
+
+TEST(ReportFilterActiveOrders, IncludesPlannedButUnreportedLegsWithSubmittingStatus) {
+    // 计划中但尚未回报的 leg 也占着柜台报单流控与持仓冻结，必须在活动表里（状态提交中）。
+    auto f = make_three_leg_parent();
+    auto active = f.active_orders(20260901);
+    ASSERT_EQ(active.size(), 2u);
+    std::set<std::string> refs;
+    for (const auto& o : active) {
+        refs.insert(o.order_ref);
+        EXPECT_EQ(static_cast<int>(o.base.status), static_cast<int>(DZ_ORDER_SUBMITTING));
+    }
+    EXPECT_EQ(refs, (std::set<std::string>{"000000000001", "000000000002"}));
+}
+
+TEST(ReportFilterActiveOrders, ExcludesTerminalLegsAndOtherDays) {
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, 5));
+    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                                  .position_effect = DZ_POSITION_EFFECT_CLOSE,
+                                                  .volume = 5});
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 1000, 5), 1);
+    EXPECT_TRUE(f.active_orders(20260901).empty());
+    EXPECT_TRUE(f.active_orders(20260902).empty());
+}
+
+// ============================================================================
+// find_order / 均价派生列
+// ============================================================================
+
+TEST(ReportFilterFindOrder, ReturnsParentAggregateNotLeg) {
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_ALL_TRADED, 2, 0, 1000, 2), 1);
+    const OrderRecord* parent = f.find_order(7);
+    ASSERT_NE(parent, nullptr);
+    // 父单语义：原始委托量 + Σ leg 成交 + 聚合状态。
+    EXPECT_EQ(parent->base.volume, 5);
+    EXPECT_EQ(parent->base.volume_traded, 2);
+    EXPECT_EQ(static_cast<int>(parent->base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    // 父单 `position_effect` 保留 AUTO（策略可见面，ADR 0069 Consequences）。
+    EXPECT_EQ(static_cast<int>(parent->base.position_effect),
+              static_cast<int>(DZ_POSITION_EFFECT_AUTO));
+}
+
+TEST(ReportFilterFindOrder, MissingParentReturnsNull) {
+    ReportFilter f{"acc1"};
+    EXPECT_EQ(nullptr, f.find_order(1));
+    EXPECT_FALSE(f.has_parent(1));
+    f.seed_parent(make_parent(1, 5));
+    EXPECT_TRUE(f.has_parent(1));
+    EXPECT_EQ(nullptr, f.find_order(2));
+}
+
+TEST(ReportFilterFindOrder, AvgRefreshKeepsDedupBaseline) {
+    // 刷新行只换均价 + seq：对比集 {update_time, volume_traded, volume_canceled, status} 不变，
+    // 重放同一业务记录仍 kSkip（去重基准没被均价刷新破坏）。
+    auto f = make_three_leg_parent();
+    auto rec = make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, 1, 0, 1000, 2);
+    f.accept_leg_report(rec, 1);
+    const OrderRecord* refreshed = f.update_parent_avg(7, /*avg_price=*/3901.5, /*seq=*/77);
+    ASSERT_NE(refreshed, nullptr);
+    EXPECT_DOUBLE_EQ(refreshed->base.avg_price, 3901.5);
+    EXPECT_EQ(refreshed->base.seq, 77u);
     EXPECT_EQ(Verdict::kSkip, f.check_order(rec));
 }
 
-// ============================================================================
-// check_trade: 成交键 (trading_day, exchange_id, trade_id) 存在性
-// ============================================================================
-
-TEST(ReportFilterTrade, SameDaySameTradeIdSkipped) {
-    auto f = ReportFilter::load({}, {make_trade("20260901", "T001")});
-    auto rec = make_trade("20260901", "T001");  // 键命中
-    EXPECT_EQ(Verdict::kSkip, f.check_trade(rec));
-}
-
-TEST(ReportFilterTrade, CrossDaySameTradeIdForwards) {
-    auto f = ReportFilter::load({}, {make_trade("20260901", "T001")});
-    auto rec = make_trade("20260902", "T001");  // 同 trade_id 不同 day
-    EXPECT_EQ(Verdict::kForward, f.check_trade(rec));
-}
-
-TEST(ReportFilterTrade, SameDayDifferentTradeIdForwards) {
-    auto f = ReportFilter::load({}, {make_trade("20260901", "T001")});
-    auto rec = make_trade("20260901", "T002");  // 同 day 不同 trade_id
-    EXPECT_EQ(Verdict::kForward, f.check_trade(rec));
-}
-
-TEST(ReportFilterTrade, SameTradeIdDifferentExchangeForwards) {
-    // spec §3.8 / 契约 td-data-sync §3: trade_id 仅交易所内唯一.
-    // 同 day 同 trade_id 不同 exchange_id = 两笔真实成交, 不得互相吞.
-    auto f = ReportFilter::load({}, {make_trade("20260901", "T001", "CFFEX")});
-    auto rec = make_trade("20260901", "T001", "SHFE");
-    EXPECT_EQ(Verdict::kForward, f.check_trade(rec));
-    f.accept_trade(rec);
-    // 两个交易所键并存: 各自重放仍 kSkip
-    EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001", "CFFEX")));
-    EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001", "SHFE")));
-}
-
-TEST(ReportFilterTrade, AcceptUpdatesTradeKeys) {
-    auto f = ReportFilter::load({}, {});
-    auto rec = make_trade("20260901", "T001");
-    EXPECT_EQ(Verdict::kForward, f.check_trade(rec));
-    f.accept_trade(rec);
-    EXPECT_EQ(Verdict::kSkip, f.check_trade(rec));  // accept 后键命中
+TEST(ReportFilterFindOrder, UpdateAvgOnMissingParentReturnsNull) {
+    ReportFilter f{"acc1"};
+    EXPECT_EQ(nullptr, f.update_parent_avg(999, 1.0, 1));
 }
 
 // ============================================================================
-// load: 从 DB 全量装载构造基准, 与逐条 accept 后行为一致
-// ============================================================================
-
-TEST(ReportFilterLoad, BuildsBaselineFromDbRows) {
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_ALL_TRADED, 5, 0, 2000)},
-                                {make_trade("20260901", "T001")});
-    // 与逐条 accept 后行为一致: 重放同一批全 kSkip
-    EXPECT_EQ(Verdict::kSkip, f.check_order(make_order(1, DZ_ORDER_ALL_TRADED, 5, 0, 2000)));
-    EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001")));
-}
-
-// ============================================================================
-// find_latest_order / find_latest_trade: 最近 accept 的那条
+// find_latest_order / find_latest_trade
 // ============================================================================
 
 TEST(ReportFilterLatest, EmptyBaselineReturnsNull) {
-    auto f = ReportFilter::load({}, {});
+    ReportFilter f{"acc1"};
     EXPECT_EQ(nullptr, f.find_latest_order());
     EXPECT_EQ(nullptr, f.find_latest_trade());
 }
 
-TEST(ReportFilterLatest, FindLatestReturnsLastAccepted) {
-    auto f = ReportFilter::load({}, {});
-    EXPECT_EQ(nullptr, f.find_latest_order());
-    EXPECT_EQ(nullptr, f.find_latest_trade());
-
-    auto o1 = make_order(1, DZ_ORDER_NOT_TRADED, 0, 0, 1000);
-    auto o2 = make_order(2, DZ_ORDER_ALL_TRADED, 5, 0, 2000);
-    f.accept_order(o1);
-    f.accept_order(o2);
+TEST(ReportFilterLatest, LatestOrderKeepsMaxSeqIncludingAvgRefreshFrames) {
+    // 「最后一条重推」用 **seq 最大**的那条（契约 td-data-sync §2 的 seq 前缀不变量：
+    // 消费端要对齐 `last_applied`，必须在委托帧与成交帧之间挑 seq 大的推）。
+    // 均价刷新帧带新 seq 但柜台时间不变——它**必须**能被当作最新（否则重推会漏掉
+    // 「只换了派生列」的那一行，消费端 seq 落后）。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 200);
+    EXPECT_EQ(f.find_latest_order()->seq, 200u);
+    (void)f.update_parent_avg(7, 3900.0, /*seq=*/201);
     ASSERT_NE(nullptr, f.find_latest_order());
-    EXPECT_EQ(2, f.find_latest_order()->order_id);
+    EXPECT_EQ(f.find_latest_order()->seq, 201u) << "an avg-refresh frame carries the newest seq";
+    // 后续 leg 回报带来更大的 seq → 取代。
+    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 3), 202);
+    EXPECT_EQ(f.find_latest_order()->seq, 202u);
+}
 
-    auto t1 = make_trade("20260901", "T001");
-    auto t2 = make_trade("20260901", "T002");
-    f.accept_trade(t1);
-    f.accept_trade(t2);
+TEST(ReportFilterLatest, LatestTradeReturnsLastAccepted) {
+    auto f = ReportFilter::load({}, {});
+    f.accept_trade(make_trade("20260901", "T001"));
+    f.accept_trade(make_trade("20260901", "T002"));
     ASSERT_NE(nullptr, f.find_latest_trade());
     EXPECT_STREQ("T002", f.find_latest_trade()->trade_id);
 }
 
-TEST(ReportFilterLatest, LoadBaselineSetsLatest) {
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_ALL_TRADED, 5, 0, 2000)},
-                                {make_trade("20260901", "T001")});
-    ASSERT_NE(nullptr, f.find_latest_order());
-    EXPECT_EQ(1, f.find_latest_order()->order_id);
-    ASSERT_NE(nullptr, f.find_latest_trade());
-    EXPECT_STREQ("T001", f.find_latest_trade()->trade_id);
+// ============================================================================
+// 成交去重（本票未改动，保留既有判据）
+// ============================================================================
+
+TEST(ReportFilterTrade, SameTradeKeySkipped) {
+    auto f = ReportFilter::load({}, {});
+    auto rec = make_trade("20260901", "T001");
+    EXPECT_EQ(Verdict::kForward, f.check_trade(rec));
+    f.accept_trade(rec);
+    EXPECT_EQ(Verdict::kSkip, f.check_trade(rec));
+}
+
+TEST(ReportFilterTrade, CrossDayAndCrossExchangeSameTradeIdForward) {
+    auto f = ReportFilter::load({}, {});
+    f.accept_trade(make_trade("20260901", "T001", "SHFE"));
+    EXPECT_EQ(Verdict::kForward, f.check_trade(make_trade("20260902", "T001", "SHFE")));
+    EXPECT_EQ(Verdict::kForward, f.check_trade(make_trade("20260901", "T001", "CFFEX")));
+    EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001", "SHFE")));
 }
 
 // ============================================================================
-// active_orders: 按交易日 + 非终态过滤 (Task 5 种入用)
+// load：装载行是父单聚合行 → 只重建主 leg 槽
 // ============================================================================
 
-TEST(ReportFilterTest, ActiveOrdersFilterByDayAndStatus) {
-    ReportFilter f{"acc1"};
-    OrderRecord a{};
-    a.base.order_id = 1;
-    a.base.date = 20260726;
-    a.base.status = DZ_ORDER_NOT_TRADED;
-    std::strcpy(a.order_ref, "1");
-    OrderRecord b{};
-    b.base.order_id = 2;
-    b.base.date = 20260726;
-    b.base.status = DZ_ORDER_ALL_TRADED;
-    std::strcpy(b.order_ref, "2");
-    OrderRecord c{};
-    c.base.order_id = 3;
-    c.base.date = 20260725;
-    c.base.status = DZ_ORDER_PART_TRADED;
-    std::strcpy(c.order_ref, "3");
-    f.accept_order(a);
-    f.accept_order(b);
-    f.accept_order(c);
-    auto active = f.active_orders(20260726);
-    ASSERT_EQ(active.size(), 1u);
-    EXPECT_EQ(active[0].base.order_id, 1);
-}
-
-TEST(ReportFilterTest, ActiveOrdersKeepsPartTradedAndExcludesAllTerminalStatuses) {
-    // 终态集合 = ALL_TRADED/CANCELLED/REJECTED; PART_TRADED 非终态必须保留.
-    ReportFilter f{"acc1"};
-    auto add = [&f](int64_t order_id, DzOrderStatus status) {
-        OrderRecord r{};
-        r.base.order_id = order_id;
-        r.base.date = 20260726;
-        r.base.status = status;
-        f.accept_order(r);
-    };
-    add(10, DZ_ORDER_NOT_TRADED);
-    add(11, DZ_ORDER_PART_TRADED);
-    add(12, DZ_ORDER_ALL_TRADED);
-    add(13, DZ_ORDER_CANCELLED);
-    add(14, DZ_ORDER_REJECTED);
-
-    auto active = f.active_orders(20260726);
-    std::set<int64_t> ids;
-    for (const auto& o : active) {
-        ids.insert(o.base.order_id);
-    }
-    EXPECT_EQ(ids, (std::set<int64_t>{10, 11}));
-}
-
-// ============================================================================
-// find_order: 基准中该 order_id 的最新态 (#248 成交均价刷新取基准行)
-// ============================================================================
-
-TEST(TdReportFilterFindOrder, ReturnsNullWhenMissing) {
-    ReportFilter f{"acc1"};
-    EXPECT_EQ(nullptr, f.find_order(1));  // 空基准
-
-    f.accept_order(make_order(1, DZ_ORDER_NOT_TRADED, 0, 0, 1000));
+TEST(ReportFilterLoad, ReplayingLoadedRowIsSkipped) {
+    auto row = make_leg(1, "000000000001", DZ_ORDER_ALL_TRADED, 5, 0, 2000, 5);
+    auto f = ReportFilter::load({row}, {make_trade("20260901", "T001")});
+    EXPECT_EQ(Verdict::kSkip, f.check_order(row));
+    EXPECT_EQ(Verdict::kSkip, f.check_trade(make_trade("20260901", "T001")));
     EXPECT_NE(nullptr, f.find_order(1));
-    EXPECT_EQ(nullptr, f.find_order(2));  // 未装载的 order_id
-}
-
-TEST(TdReportFilterFindOrder, ReturnsLatestAcceptedState) {
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_PART_TRADED, 2, 0, 1000)}, {});
-    f.accept_order(make_order(1, DZ_ORDER_ALL_TRADED, 5, 0, 2000));
-
-    const OrderRecord* base = f.find_order(1);
-    ASSERT_NE(nullptr, base);
-    EXPECT_EQ(base->base.order_id, 1);
-    EXPECT_EQ(base->base.status, DZ_ORDER_ALL_TRADED);
-    EXPECT_EQ(base->base.volume_traded, 5);
-    EXPECT_EQ(base->update_time, 2000);
-}
-
-TEST(TdReportFilterFindOrder, ReflectsAvgPriceRefreshAndKeepsDedupBaseline) {
-    // 刷新行 (只改 avg_price + 新 seq) accept 后: find_order 看到新均价,
-    // 而对比字段未变 → 重放同一业务记录仍 kSkip (去重基准不被均价变化破坏).
-    auto f = ReportFilter::load({make_order(1, DZ_ORDER_PART_TRADED, 2, 0, 1000)}, {});
-    OrderRecord base = make_order(1, DZ_ORDER_PART_TRADED, 2, 0, 1000);
-    OrderRecord refreshed = base;
-    refreshed.base.avg_price = 3901.5;
-    refreshed.base.seq = 77;
-    f.accept_order(refreshed);
-
-    const OrderRecord* current = f.find_order(1);
-    ASSERT_NE(nullptr, current);
-    EXPECT_DOUBLE_EQ(current->base.avg_price, 3901.5);
-    EXPECT_EQ(current->base.seq, 77u);
-    // 重放原业务记录 (avg_price 不参与对比集) 仍被吞
-    EXPECT_EQ(Verdict::kSkip, f.check_order(base));
 }
 
 }  // namespace

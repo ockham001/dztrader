@@ -52,8 +52,12 @@ TEST(TdStatusUnfilledTest, OnlySubmittingNotTradedPartTradedCountAsUnfilled) {
 /// SQL 侧只消费枚举集合绑定 `IN (?,?,?)`，若两者漂移，重算口径与增量口径就会分家。
 /// 穷举 DzOrderStatus 全部取值断言「在集合里 ⟺ 判定为真」，并锁定集合内容。
 TEST(TdStatusUnfilledTest, EnumeratedSetAndPredicateAgreeOnEveryStatus) {
-    constexpr int kAllStatuses[] = {DZ_ORDER_SUBMITTING, DZ_ORDER_NOT_TRADED, DZ_ORDER_PART_TRADED,
-                                    DZ_ORDER_ALL_TRADED, DZ_ORDER_CANCELLED,  DZ_ORDER_REJECTED};
+    // #581：新终态 `PART_TRADED_CANCELLED` 必须**不在**未成交集合里（它与判定函数同源，
+    // 穷举断言两者等价；新增状态值只改一处时这条会红）。
+    constexpr int kAllStatuses[] = {
+        DZ_ORDER_SUBMITTING,           DZ_ORDER_NOT_TRADED, DZ_ORDER_PART_TRADED,
+        DZ_ORDER_ALL_TRADED,           DZ_ORDER_CANCELLED,  DZ_ORDER_REJECTED,
+        DZ_ORDER_PART_TRADED_CANCELLED};
     const std::span<const int> set = td_unfilled_statuses();
 
     for (const int status : kAllStatuses) {

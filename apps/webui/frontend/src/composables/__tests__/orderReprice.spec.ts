@@ -67,7 +67,7 @@ describe('改价入口判定（票面 AC：已撤 / 全部成交 / 废单 / 未�
     expect(availability.reason).toContain('尚无回报')
   })
 
-  it.each(['AllTraded', 'Cancelled', 'Rejected', 'Unknown'] as const)(
+  it.each(['AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled', 'Unknown'] as const)(
     '%s 不提供改价，并给出原因',
     (status) => {
       const availability = orderRepriceAvailability(makeTdOrderRow({ status }))
@@ -259,6 +259,18 @@ describe('撤单结果 → 状态机事件（把委托行现状翻译成编排�
       expect(outcome?.type).toBe('cancel_lapsed')
     },
   )
+
+  it('转 PartTradedCancelled（部分成交后撤销）→ 已无余量，不重报也不说成成交', () => {
+    // #581：终态、余量归零。走 cancel_lost_remaining（账上事实确定），不是 cancel_lapsed
+    //（后者说「撤单未生效 / 状态不可信」）。
+    const outcome = repriceCancelOutcome(
+      makeTdOrderRow({ status: 'PartTradedCancelled', volume: 3, volume_traded: 1 }),
+    )
+    expect(outcome?.type).toBe('cancel_lost_remaining')
+    if (outcome?.type !== 'cancel_lost_remaining') throw new Error('expected cancel_lost_remaining')
+    expect(outcome.detail).toContain('部分成交')
+    expect(outcome.detail).not.toContain('被全部成交')
+  })
 
   it.each(['Submitting', 'NotTraded', 'PartTraded'] as const)(
     '%s 还在可撤集合里 → 尚无结果（继续等，返回 null）',

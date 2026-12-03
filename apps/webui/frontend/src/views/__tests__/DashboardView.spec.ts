@@ -633,12 +633,14 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('委托状态 5 类映射到既有视觉词汇（成交/部分/未成交/撤单/已拒绝）', async () => {
+  it('委托状态 6 类映射到既有视觉词汇（成交/部分/未成交/撤单/部分成交后撤销/已拒绝）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
-      order({ order_id: 1, status: 'AllTraded', volume_traded: 10, sort_key: '005' }),
-      order({ order_id: 2, status: 'PartTraded', volume_traded: 3, sort_key: '004' }),
-      order({ order_id: 3, status: 'NotTraded', sort_key: '003' }),
-      order({ order_id: 4, status: 'Cancelled', sort_key: '002' }),
+      order({ order_id: 1, status: 'AllTraded', volume_traded: 10, sort_key: '006' }),
+      order({ order_id: 2, status: 'PartTraded', volume_traded: 3, sort_key: '005' }),
+      order({ order_id: 3, status: 'NotTraded', sort_key: '004' }),
+      order({ order_id: 4, status: 'Cancelled', sort_key: '003' }),
+      // #581：父单部分成交后全部撤销（终态）——必须有显式视觉分支，不得落进 default 的 pending
+      order({ order_id: 6, status: 'PartTradedCancelled', volume_traded: 2, sort_key: '002' }),
       order({ order_id: 5, status: 'Rejected', sort_key: '001' }),
     ]))
     const w = await mountDashboard()
@@ -649,8 +651,13 @@ describe('DashboardView', () => {
     expect(rows[2].text()).toContain('未成交')
     expect(rows[3].text()).toContain('已撤单')
     expect(rows[3].classes()).toContain('order-row--cancelled')
-    expect(rows[4].text()).toContain('已拒绝')
-    expect(rows[4].classes()).toContain('order-row--rejected')
+    expect(rows[4].text()).toContain('部分成交后撤销')
+    // 终态视觉与 Cancelled 同族：整行文字色下沉，且**不是** pending 图标
+    expect(rows[4].classes()).toContain('order-row--cancelled')
+    expect(rows[4].find('.order-status-icon--cancelled').exists()).toBe(true)
+    expect(rows[4].find('.order-status-icon--pending').exists()).toBe(false)
+    expect(rows[5].text()).toContain('已拒绝')
+    expect(rows[5].classes()).toContain('order-row--rejected')
     w.unmount()
   })
 
@@ -806,18 +813,21 @@ describe('DashboardView', () => {
 
   it('「仅挂单」复选框过滤到未成交/部分成交', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
-      order({ order_id: 1, status: 'AllTraded', volume_traded: 10, sort_key: '003' }),
-      order({ order_id: 2, status: 'PartTraded', volume_traded: 3, sort_key: '002' }),
+      order({ order_id: 1, status: 'AllTraded', volume_traded: 10, sort_key: '004' }),
+      order({ order_id: 2, status: 'PartTraded', volume_traded: 3, sort_key: '003' }),
+      // #581：终态「部分成交后撤销」已无未成交余量，**不得**被「仅挂单」当成挂单留下
+      order({ order_id: 4, status: 'PartTradedCancelled', volume_traded: 2, sort_key: '002' }),
       order({ order_id: 3, status: 'NotTraded', sort_key: '001' }),
     ]))
     const w = await mountDashboard()
-    expect(w.findAll('.dashboard-panel--orders tbody tr')).toHaveLength(3)
+    expect(w.findAll('.dashboard-panel--orders tbody tr')).toHaveLength(4)
 
     const checkbox = w.get('.dashboard-panel--orders input[type="checkbox"]')
     await checkbox.setValue(true)
     const rows = w.findAll('.dashboard-panel--orders tbody tr')
-    expect(rows).toHaveLength(2)  // PartTraded + NotTraded（sort_key 降序：002 在 001 前）
+    expect(rows).toHaveLength(2)  // PartTraded + NotTraded（sort_key 降序：003 在 001 前）
     expect(rows[0].text()).toContain('部分成交')
+    expect(rows[0].text()).not.toContain('部分成交后撤销')
     expect(rows[1].text()).toContain('未成交')
     w.unmount()
   })

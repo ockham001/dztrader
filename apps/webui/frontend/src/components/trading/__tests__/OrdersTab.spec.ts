@@ -171,6 +171,25 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
     wrapper.unmount()
   })
 
+  it('PartTradedCancelled（部分成交后撤销，终态）用中性标签，不染成进行中的蓝', async () => {
+    // #581 / 契约 rest §2.9.3：新终态必须有显式视觉分支——落进 default 虽然也是中性色，
+    // 但一旦以后 default 改成别的色就会静默漂移，所以这里钉住「与 Cancelled 同族」。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 1, status: 'PartTradedCancelled', volume: 3, volume_traded: 1 }),
+    ]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    const statusCell = wrapper.find('.stub-row .td-order__col--status')
+    expect(statusCell.text()).toBe('部分成交后撤销')
+    const tag = statusCell.find('.ds-tag')
+    expect(tag.classes()).toContain('ds-tag')
+    expect(tag.classes()).not.toContain('ds-tag--brand')   // 不是「进行中」色
+    expect(tag.classes()).not.toContain('ds-tag--success') // 不是「已完成」色
+    expect(tag.classes()).not.toContain('ds-tag--danger')  // 不是「废单」色
+    wrapper.unmount()
+  })
+
   it('avg_price 为 null（无成交）显示破折号，不显示 0', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
       row({ order_id: 1, avg_price: null, volume_traded: 0, status: 'NotTraded' }),

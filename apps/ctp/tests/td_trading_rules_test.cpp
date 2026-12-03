@@ -389,5 +389,58 @@ TEST(TradingRulesValidateTest, LayerRejectsNegativeAndNonFiniteThresholds) {
     EXPECT_FALSE(validate_trading_rules_layer(ok).has_value());
 }
 
+TEST(TradingRulesValidateTest, AutoSequenceSemanticRulesRejectedAtConfigWriteTime) {
+    // #581 / ADR 0069 决策 3：四条语义规则（非空 / 以开仓结尾 / 不重复 / 开仓不在末尾）在
+    // **配置写入期**执行，复用规划层的 `is_valid_auto_sequence`（唯一真相源）。
+    //
+    // 为什么这条用例必须有：配置期拒绝是 `validate_trading_rules_layer` 里的一个分支，
+    // 若有人把它删掉，规划层仍会 fail-closed 拒单（运行时），所有其它用例照样绿——
+    // 只有本用例能证明「写入期就拒了、坏配置进不了盘」。
+    const auto layer_with = [](std::vector<DzPositionEffect> seq) {
+        TradingRulesLayer layer;
+        layer.auto_sequence = std::move(seq);
+        return layer;
+    };
+
+    // 五条非法配置（票面 AC 的「五条」= 决策 3 的四条规则展开，空表与两种不以开仓结尾各算一条）：
+    EXPECT_TRUE(validate_trading_rules_layer(layer_with({})).has_value())
+        << "empty sequence must be rejected";
+    EXPECT_TRUE(
+        validate_trading_rules_layer(layer_with({DZ_POSITION_EFFECT_CLOSE_TODAY})).has_value())
+        << "a sequence not ending with Open must be rejected";
+    EXPECT_TRUE(validate_trading_rules_layer(
+                    layer_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY}))
+                    .has_value())
+        << "two close elements without a trailing Open must be rejected";
+    EXPECT_TRUE(validate_trading_rules_layer(
+                    layer_with({DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                DZ_POSITION_EFFECT_OPEN}))
+                    .has_value())
+        << "duplicate elements must be rejected";
+    EXPECT_TRUE(validate_trading_rules_layer(
+                    layer_with({DZ_POSITION_EFFECT_OPEN, DZ_POSITION_EFFECT_CLOSE_TODAY}))
+                    .has_value())
+        << "Open outside the last position must be rejected";
+
+    // 四种合法配置 + `[开仓]`（ADR 0069 决策 3 的可执行规则允许空前缀）必须通过。
+    for (const auto& legal : {std::vector<DzPositionEffect>{DZ_POSITION_EFFECT_OPEN},
+                              {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN},
+                              {DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
+                              {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                               DZ_POSITION_EFFECT_OPEN},
+                              {DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                               DZ_POSITION_EFFECT_OPEN}}) {
+        EXPECT_FALSE(validate_trading_rules_layer(layer_with(legal)).has_value())
+            << "a legal sequence must pass config-time validation";
+    }
+
+    // 超长（> 3）同样由写入期拒绝：`AutoSequence` 是定长 3，装不下的配置不能静默截断。
+    EXPECT_TRUE(validate_trading_rules_layer(
+                    layer_with({DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_OPEN}))
+                    .has_value())
+        << "a sequence longer than AutoSequence::kMaxElements must be rejected";
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

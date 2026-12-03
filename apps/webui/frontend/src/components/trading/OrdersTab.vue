@@ -108,6 +108,9 @@ function statusTagClass(status: TdOrderRow['status']): string {
     case 'AllTraded': return 'ds-tag ds-tag--success'
     case 'PartTraded': return 'ds-tag ds-tag--brand'
     case 'Rejected': return 'ds-tag ds-tag--danger'
+    // 终态（部分成交后全部撤销）：视觉与 `Cancelled` 一致——都已无可撤数量，
+    // 「部分成交」这一事实由文案（`tdOrderStatusText`）承担，标签不再染成进行中的蓝。
+    case 'PartTradedCancelled':
     case 'Cancelled': return 'ds-tag'
     default: return 'ds-tag'
   }

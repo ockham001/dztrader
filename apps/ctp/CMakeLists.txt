@@ -114,7 +114,6 @@ add_executable(dztd_ctp
     td/td_api_pure.cpp
     td/td_persist_writer.cpp
     td/td_persist_rows.cpp
-    td/td_offset_converter.cpp
     td/td_position.cpp
     td/td_ctp_mapping.cpp
     td/td_order_plan.cpp
@@ -259,12 +258,8 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_persist_writer.cpp td/td_persist_rows.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
-    # td_offset_converter_test 需要 td_offset_converter.cpp (纯逻辑, 不需要 SDK DB 层)
-    if(testname STREQUAL "td_offset_converter_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_offset_converter.cpp)
-    endif()
-    # td_position_test / td_offset_converter_test 需要 td_position.cpp (纯逻辑, 不需要 SDK DB 层)
-    if(testname STREQUAL "td_position_test" OR testname STREQUAL "td_offset_converter_test")
+    # td_position_test / td_position_holding_test 需要 td_position.cpp (纯逻辑, 不需要 SDK DB 层)
+    if(testname STREQUAL "td_position_test" OR testname STREQUAL "td_position_holding_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_position.cpp)
     endif()
     # td_ctp_mapping_test 需要 td_ctp_mapping.cpp (to_instrument_record 返回 tdstore 记录)
@@ -303,8 +298,11 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_account_session_pure.cpp)
     endif()
     # td_report_filter_test 需要 td_report_filter.cpp (OrderRecord/TradeRecord 组合 DzOrderReport)
+    # + td_account_session_pure.cpp（#581 起 leg 去重键复用 `normalize_order_ref`，与 OrderRefMap
+    # 共享同一实现——两份实现必然漂移，本票收敛动作的一部分）
     if(testname STREQUAL "td_report_filter_test")
-        target_sources(dztd_ctp_${testname} PRIVATE td/td_report_filter.cpp)
+        target_sources(dztd_ctp_${testname} PRIVATE td/td_report_filter.cpp
+            td/td_account_session_pure.cpp)
     endif()
     # td_day_load_test 需要 td_day_load.cpp + dztdstore (schema migration, 独立只读连接)
     # + td_account_session_pure.cpp (#553: rebuild_order_mappings 重建 OrderRefMap/CancelContext)
@@ -345,8 +343,8 @@ foreach(testfile ${TD_CTP_TESTS})
        testname STREQUAL "td_cancel_order_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
-            td/td_ctp_mapping.cpp td/td_order_plan.cpp td/td_risk_gate.cpp
-            td/td_offset_converter.cpp
+            td/td_ctp_mapping.cpp td/td_order_plan.cpp
+            td/td_risk_gate.cpp
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
             td/td_report_filter.cpp td/td_day_load.cpp td/td_login_finalize.cpp
             td/td_query_pacer.cpp td/td_query_lane.cpp)

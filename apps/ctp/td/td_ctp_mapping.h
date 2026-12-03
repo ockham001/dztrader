@@ -130,7 +130,8 @@ struct UnknownEnumSink {
 };
 
 /// CTP ProductClass -> DZ_PRODUCT_* (未知暴露为 UNKNOWN, 不再伪装期货).
-/// 注意: 商品期权是 SpotOption('6') 而非 Options('2'); EFP('5')/TAS('7')/MI('I') 暴露为 UNKNOWN.
+/// 注意: 商品期权是 SpotOption('6') 而非 Options('2'); TAS('7') 单列 DZ_PRODUCT_TAS
+/// (#581: AUTO 对 TAS 与「未识别」的拒单原因必须可区分), EFP('5')/MI('I') 仍暴露为 UNKNOWN.
 /// 会话层用它判定套利 / 组合合约 (ADR 0049 决策 6: 持仓行与成交不参与持仓统计).
 int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept;
 

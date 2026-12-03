@@ -105,6 +105,29 @@ std::optional<std::string> validate_trading_rules_layer(const TradingRulesLayer&
                                    static_cast<int>(effect));
             }
         }
+        // AUTO 顺序表的四条**语义**规则（ADR 0069 决策 3）：非空 / 以开仓结尾 / 不允许重复 /
+        // 开仓只能出现在末尾。判定实现在规划层的 `is_valid_auto_sequence`（唯一真相源）——
+        // 此处复用而非另写一套：两处定义必然漂移成「配置放行、运行时拒单」的裂开形态
+        // （#580 已把它登记为 #581 的验收项）。
+        //
+        // 配置期的**失败面统一为「整次 op 不生效」**（ADR 0068 决策 12）：本函数返回错误
+        // 消息 → `validate()` 拒绝 → `commit_config_change` 在持久化之前返回 ValidateRejected，
+        // 内存与磁盘都没变。
+        if (layer.auto_sequence->size() > AutoSequence::kMaxElements) {
+            // 长度先判：元素区不可信时不能拿去读 `elements[]`（AutoSequence 是定长数组，
+            // 超长配置只能在 vector 里表达，这里按长度直接拒绝）。
+            return std::format("auto_sequence too long (size={} max={})",
+                               layer.auto_sequence->size(), AutoSequence::kMaxElements);
+        }
+        AutoSequence sequence{};
+        sequence.size = static_cast<std::uint8_t>(layer.auto_sequence->size());
+        for (std::size_t i = 0; i < layer.auto_sequence->size(); ++i) {
+            sequence.elements[i] = (*layer.auto_sequence)[i];
+        }
+        if (!is_valid_auto_sequence(sequence)) {
+            return "auto_sequence invalid: must be non-empty, end with Open, no duplicates, "
+                   "and Open only at the end";
+        }
     }
     if (layer.max_order_volume.has_value() && *layer.max_order_volume < 0) {
         return std::format("max_order_volume negative (value={})", *layer.max_order_volume);

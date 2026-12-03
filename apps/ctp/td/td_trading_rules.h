@@ -27,11 +27,11 @@
  * **消费方**：AUTO 顺序表自 #580 起由 `place_order` → `plan_order` 真实消费（下单热路径一次
  * 指针解引用取全）；风控阈值字段的读取在 #584。
  *
- * **AUTO 顺序表的语义校验尚未接到配置写入期**（重要，勿误以为已落地）：四条规则（非空 / 以
- * 开仓结尾 / 不重复 / 开仓不在非末尾）的唯一实现在 `is_valid_auto_sequence`
- * （`td_order_plan.h`），目前**只有规划层调用它**（非法表 → 运行时 `InvalidRules` 拒单）。
- * 本文件的 `validate_trading_rules_layer` 只校验元素名与长度。把 `is_valid_auto_sequence`
- * 接进配置写入期是 #581 的验收项（`docs/frame_contracts/td-config.md:136` 同口径）。
+ * **AUTO 顺序表的语义校验在配置写入期执行**（#581 落地）：四条规则（非空 / 以开仓结尾 /
+ * 不重复 / 开仓不在非末尾）的唯一实现是 `is_valid_auto_sequence`（`td_order_plan.h`），
+ * `validate_trading_rules_layer` **复用**它而非另写一套判定。任一非法 → 整次配置 op 不生效
+ * （ADR 0068 决策 12：校验先于落盘，失败即 `ValidateRejected`，内存与磁盘都不变）。
+ * 规划层也调用同一个函数做防御性 fail-closed（非法表在运行时只会拆出错单）。
  */
 
 #include <array>
@@ -63,7 +63,7 @@ namespace dztrader::ctp {
 ///
 /// 字段语义：
 /// - `auto_sequence`：AUTO 开平顺序表。**未写 = 继承上层**；写了空数组 = 显式配成空表
-///   （非法配置，由 #581 在写入期拒绝，本层如实保留以便校验能看见）。
+///   （非法配置，由 `validate_trading_rules_layer` 在写入期拒绝，本层如实保留以便校验能看见）。
 /// - `max_order_volume`：单笔手数上限，`0` = 不检查（与既有 `RiskConfig::max_order_volume`
 ///   语义一致）。注意「显式配 0」与「没配」是**两件不同的事**：前者表示「本层起不检查」，
 ///   后者表示「继承上层」。
@@ -308,8 +308,9 @@ inline constexpr std::size_t kMaxInstrumentIdBytes = 80;
                                                                     std::size_t max_bytes);
 
 /// 一层规则的静态校验（配置落盘前调用；返回错误消息 = 不通过）。
-/// 覆盖阈值非负有限、品种/合约键合法、顺序表元素合法。**不**覆盖 AUTO 顺序表的四条语义
-/// 规则（非空 / 以开仓结尾 / 不重复 / 开仓不在非末尾）——那是 #581 的配置写入期校验。
+/// 覆盖阈值非负有限、品种/合约键合法、顺序表元素名合法，以及 **AUTO 顺序表的四条语义规则**
+/// （非空 / 以开仓结尾 / 不重复 / 开仓不在非末尾，#581）。语义规则复用
+/// `is_valid_auto_sequence`（唯一真相源）。任一不通过 → 整次配置 op 不生效。
 [[nodiscard]] std::optional<std::string> validate_trading_rules_layer(
     const TradingRulesLayer& layer);
 

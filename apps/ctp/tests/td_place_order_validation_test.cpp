@@ -519,10 +519,16 @@ TEST_F(TdPlaceOrderValidationTest, UnknownOrderStatusKeepsOrderActiveAndFrozen) 
     std::strcpy(f.order.InsertTime, "09:30:45");
 
     session_->on_rtn_order(f);
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
-    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_UNKNOWN);
+    // #581：`orders` 存父单**聚合**行。本单只回了一个 leg（状态 UNKNOWN）→ 聚合转移函数给出
+    // 非终态。UNKNOWN 的 leg 不是终态 → 父单也是非终态。单 leg 情形下聚合行**不等于**该 leg
+    // 的 UNKNOWN：`aggregate_parent_status(SUBMITTING, {UNKNOWN})` = NOT_TRADED
+    // （「有 leg 回话了但一个都没成交」）。这是聚合语义的正确结果——父单状态是 N 个 leg 的
+    // 合成，不是某个 leg 的原样搬运。下面的冻结断言才是本用例的真正判据。
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_NOT_TRADED);
     EXPECT_EQ(session_->unknown_enum_counts().order_status, 1u);
     // 未知状态不是终态：该结论是「冻结不释放」的判据，两侧都断言才算钉住。
     // 这句只钉**常量语义**——它读一个纯谓词，不会因为会话行为写错而红（只有人改
@@ -648,6 +654,8 @@ TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMappi
 
     // 柜台回报按发出的 OrderRef 回来：映射登记若缺失/写错，回报会被归成外部单。
     session_->on_rtn_order(order_report_for(sent_orders_.front().field));
+    // #581 起聚合行在轮末 flush 时才取 seq 并落库（同轮合并推帧）。
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id)
@@ -667,6 +675,7 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
     ASSERT_EQ(sent_orders_.size(), 1u) << "the request was attempted; only the send result failed";
     // 模拟柜台仍接受了这笔单并回报（网络失败时可能发生）。
     session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900520"));
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     bool saw_reject = false;
@@ -785,7 +794,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
 }
 
 // ============================================================================
-// #580: AUTO 单 leg tracer bullet——从配置到回报的完整一条路径
+// #580/#581: AUTO 从配置到回报的完整路径（单 leg 与多 leg 都在这里）
 //
 // 与纯函数层的分工：`td_order_plan_test` 钉「按顺序表该拆出什么」（含默认顺序、塌缩、边界）；
 // 这里钉**穿过真实会话**的四件事：AUTO 不再被拒、报文开平标志来自顺序表、策略只看到一条
@@ -960,6 +969,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     rpt.order.OrderStatus = THOST_FTDC_OST_PartTradedQueueing;
     rpt.order.VolumeTraded = 1;
     session_->on_rtn_order(rpt);
+    // #581：ORDER_REPORT 走轮末合并队列（ADR 0067 决策 8），生产由 `TdApi::run` 每批事件后
+    // flush；本夹具不跑 run 循环，必须显式走到同一个收口点，否则读到的是「零帧」。
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     // ① SHM 帧：只有一条 ORDER_REPORT，order_id = 父单，position_effect = AUTO。
@@ -1011,10 +1023,10 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsWhenRulesNeverInjected) {
               std::string::npos);
 }
 
-TEST_F(TdPlaceOrderValidationTest, AutoRejectsMultiLegUntilSiblingTicketLands) {
-    // #580 边界（AC 的阴影面）：需要补开仓的情形要 2 个 leg，#581 才实现。
-    // 本票必须**拒单**且一笔都不发——只发已算出的平仓腿会让未平的量静默消失
-    // （策略以为整笔已委托，实际净敞口与意图不符）。
+TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
+    // #581（替代 #580 的「多 leg 一律拒单」边界）：需要补开仓的情形必须**整笔发出去**，
+    // 且每个 leg 的 `CombOffsetFlag` / 量都按顺序表解析结果逐笔不同。
+    // 判据在报文层（发送钩子捕获的 `CThostFtdcInputOrderField`），不是读规划结果。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->set_trading_rules(
@@ -1038,20 +1050,392 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsMultiLegUntilSiblingTicketLands) {
     session_->place_order(req);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty())
-        << "a plan needing two legs must reject wholesale, never send the first leg only";
-    std::optional<DzOrderReport> reject;
+    // ① 两笔真的发到了柜台，且每笔的 order_ref 独立递增（ADR 0067 决策 3：CTP 要求唯一）。
+    ASSERT_EQ(sent_orders_.size(), 2u)
+        << "a plan with two legs must send both, never only the first";
+    EXPECT_NE(std::string(sent_orders_[0].field.OrderRef),
+              std::string(sent_orders_[1].field.OrderRef))
+        << "each leg needs its own OrderRef";
+    EXPECT_NE(sent_orders_[0].request_id, sent_orders_[1].request_id)
+        << "each leg needs its own RequestID";
+
+    // ② 开平与量按顺序表：平昨 2 + 开 3（表尾开仓接住剩余量）。
+    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_[0].field.VolumeTotalOriginal, 2);
+    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
+    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3);
+
+    // ③ 两条 leg 回报到达后，策略侧仍然只看到**一条**父单行（不是两行）。
+    // 本票还没有本地预冻结（#582），所以「已发出、未回报」的委托不入 `orders`；
+    // 落库由回报驱动，因此这里必须先把两条 leg 的回报喂进来。
+    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
+        session_->on_rtn_order(order_report_for(sent_orders_[i].field));
+    }
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "two counter legs must still collapse into one parent row";
+    EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 5)
+        << "the parent row keeps the original order volume, not a single leg's";
+    // 只推一帧（ADR 0067 决策 8：同一父单的多条 leg 变化在一个处理轮次内合并）。
+    // 帧数断言在 `AutoOrderReportKeepsParentOrderIdAndAutoEffect` 之外单列，因为本用例的
+    // 重点是「两条 leg 合并成一条父单行」；这里同一轮喂两条 leg，正好是合并的正例。
+    int order_frames = 0;
+    for (const auto& frame : read_frames()) {
+        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
+            ++order_frames;
+        }
+    }
+    EXPECT_EQ(order_frames, 1)
+        << "both legs of one parent changing within a single processing round must push one frame";
+}
+
+TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrderTime) {
+    // **回归用例**（双轴审查独立命中的 BLOCKING）：父单聚合行必须带走主 leg 的柜台坐标与
+    // 报单时间，否则三条链路静默退化：
+    // - `orders.ext.order_ref` 为空 → 重启后 `rebuild_order_mappings` 恢复不了映射 → CTP 重放
+    //   这些单会被当成**外部单**生成新 `order_id`（#553 修过的缺陷回退），且撤单无定位字段；
+    // - `base.time` 恒 0 → 委托列表的 `sort_key` 锚点全相同（退化成按 `order_id` 排），
+    //   REST/WS 里显示 00:00:00（契约 rest §2.9.3 规定 `time` 是报单时间）。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 5, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 714;
+    req.price = 3500.0;
+    req.volume = 3;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    ASSERT_EQ(sent_orders_.size(), 1u);
+
+    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900714");
+    session_->on_rtn_order(rpt);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // ① 主 leg 的 OrderRef 落到 `orders.ext.order_ref`（重启后重建映射与撤单定位的唯一来源）。
+    EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_ref') FROM orders"),
+              std::string(sent_orders_.front().field.OrderRef));
+    // ② OrderSysID 同（撤单方式 A 与会话无关，是重启后仍可撤的依据）。
+    EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_sys_id') FROM orders"), "    900714");
+    // ③ 报单时间来自柜台回报的 InsertTime（09:30:45 = 34245 秒），不是 0。
+    EXPECT_EQ(scalar_int("SELECT time FROM orders"), 34245);
+    // ④ 行上的 seq 与帧的 seq 相同（契约 td-data-sync §2：同一事件帧与 DB 行同 seq）。
+    //    这里用「帧 seq == DB seq」直接钉住，而不是各自独立断言非零。
+    int64_t frame_seq = 0;
+    for (const auto& frame : read_frames()) {
+        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
+            frame_seq =
+                static_cast<int64_t>(shm::FrameView(frame.get()).payload<DzOrderReport>().seq);
+        }
+    }
+    ASSERT_NE(frame_seq, 0) << "the parent report must have been pushed";
+    EXPECT_EQ(scalar_int("SELECT seq FROM orders"), frame_seq)
+        << "the shm frame seq and the persisted row seq must be the same value";
+}
+
+TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow) {
+    // **回归用例**（双轴审查命中的 SHOULD FIX）：柜台拒单改走父单聚合后，`error_id` /
+    // `error_msg` 必须仍落到 `orders.ext`（契约 rest §2.9.12：这是前端区分本地拒单与柜台
+    // 拒单、以及事后归因的**唯一**持久化载体）。改前直接 persist leg 行时是有值的。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(snapshot_with_auto_sequence({DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 0, 0, 0.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 715;
+    req.price = 3500.0;
+    req.volume = 1;
+    req.direction = DZ_DIRECTION_LONG;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    ASSERT_EQ(sent_orders_.size(), 1u);
+
+    // 柜台同步拒单（OnRspOrderInsert 路径）。
+    OnRspOrderInsertField f{};
+    f.input_order = sent_orders_.front().field;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 30;
+    std::strcpy(info.ErrorMsg, "close today position insufficient");
+    f.rsp_info = info;
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+    EXPECT_EQ(scalar_int("SELECT json_extract(ext, '$.error_id') FROM orders"), 30)
+        << "the counter's error id must survive the parent aggregation";
+    EXPECT_NE(
+        scalar_text("SELECT json_extract(ext, '$.error_msg') FROM orders").find("insufficient"),
+        std::string::npos)
+        << "the counter's error message must survive the parent aggregation";
+    EXPECT_NE(scalar_text("SELECT remark FROM orders").find("insufficient"), std::string::npos)
+        << "the reject reason must be visible in remark too";
+}
+
+TEST_F(TdPlaceOrderValidationTest, MarketAutoOrderSendsEveryLegAsMarket) {
+    // 票面 AC5 的**报文层**判据：市价 AUTO 单拆出的每一笔 leg 都必须真的是市价单。
+    // 规划层不携带 `price_type`（由发单层透传原请求），因此「每笔都是市价」只能在
+    // 发送钩子捕获的 `CThostFtdcInputOrderField.OrderPriceType` 上断言——
+    // 规划测试自己在注释里也把这条判据指到这里。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 今 2 昨 3、卖 10 → 3 个 leg。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 713;
+    req.price = 0.0;  // 市价单不带价
+    req.volume = 10;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_MARKET;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 3u) << "a market AUTO order is split by the same rules";
+    // 每一笔都是市价（`AnyPrice` 是 `to_input_order_field` 对 `DZ_PRICE_MARKET` 的映射结果）。
+    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(sent_orders_[i].field.OrderPriceType, THOST_FTDC_OPT_AnyPrice)
+            << "every leg of a market AUTO order must itself be a market order";
+    }
+    // 开平仍按顺序表拆（市价不改变拆单规则，ADR 0069 决策 10）：前两笔平、末笔开。
+    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
+    EXPECT_EQ(sent_orders_[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
+        << "the trailing leg is the open remainder";
+}
+
+TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLeg) {
+    // **off-by-one 的判据**：3 leg 里第 2 条失败 → 第 1 条已发出、第 3 条不再发送。
+    // 第 3 条的计划槽必须被移除（否则父单聚合永远等一个不会到达的 leg，冻结永不释放）。
+    // 这里让第 1 leg 全成、第 2/3 都没发出去 → 父单应按 **Σ leg 委托量 = 3（只有第 1 leg）**
+    // 判 `ALL_TRADED`；若第 3 条的计划槽没被移除，Σ = 8 而 Σ成交 = 3 → 错判成
+    // `PART_TRADED_CANCELLED`。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5（3 leg）。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    // 第 1 条成功、第 2 条失败（第 3 条根本不会被尝试）。
+    int call_index = 0;
+    session_->set_order_insert_send_hook(
+        [this, &call_index](CThostFtdcInputOrderField& f, int req_id) {
+            SentOrder captured{};
+            captured.field = f;
+            captured.request_id = req_id;
+            sent_orders_.push_back(captured);
+            return (call_index++ == 0) ? 0 : -1;
+        });
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 712;
+    req.price = 3500.0;
+    req.volume = 10;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(sent_orders_.size(), 2u) << "the third leg must not be attempted after a failure";
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
         if (view.type() != DZ_FRAME_ORDER_REPORT) {
-            continue;  // 持仓查询同时写 POSITION_INFO 帧
+            continue;
         }
-        reject = view.payload<DzOrderReport>();
+        EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+            << "a partially sent parent must not be reported as rejected wholesale";
     }
-    ASSERT_TRUE(reject.has_value()) << "the rejection must surface as a report frame";
-    EXPECT_EQ(reject->status, DZ_ORDER_REJECTED);
-    EXPECT_NE(std::string(reject->remark).find("多笔"), std::string::npos)
-        << "actual remark: " << reject->remark;
+
+    // 唯一发出去的 leg 全成 → 父单全部成交（Σ leg 委托量只剩它）。
+    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field);
+    rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
+    rpt.order.VolumeTraded = 3;
+    session_->on_rtn_order(rpt);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED)
+        << "unsent legs must be dropped from the planned set, or the parent never reaches "
+           "all-traded";
+    EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 10)
+        << "parent volume stays the original order volume";
+    EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 3) << "Σ leg fills";
+}
+
+TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
+    // **票面 AC3 后半句**：「3 个 leg，父单唯一 id」。三个 leg 在柜台上是三条独立委托
+    // （各自 OrderRef / RequestID），但映射到同一个 `order_id`，策略侧只看得到一条。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 今 2 昨 3、卖 10 → 平昨 3 + 平今 2 + 开 5。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 711;
+    req.price = 3500.0;
+    req.volume = 10;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    flush_persist();
+
+    ASSERT_EQ(sent_orders_.size(), 3u) << "three legs must all be sent";
+    // 报文层：开平与量按 `[平昨, 平今, 开仓]`，OrderRef 各不相同。
+    const std::array<std::pair<char, int>, 3> expected = {{
+        {THOST_FTDC_OF_CloseYesterday, 3},
+        {THOST_FTDC_OF_CloseToday, 2},
+        {THOST_FTDC_OF_Open, 5},
+    }};
+    std::set<std::string> refs;
+    for (std::size_t i = 0; i < 3; ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(sent_orders_[i].field.CombOffsetFlag[0], expected[i].first);
+        EXPECT_EQ(sent_orders_[i].field.VolumeTotalOriginal, expected[i].second);
+        refs.insert(sent_orders_[i].field.OrderRef);
+    }
+    EXPECT_EQ(refs.size(), 3u) << "each leg needs its own OrderRef";
+
+    // 策略可见面：三条 leg 的回报全部聚合到**同一个**父单 id。
+    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
+        OnRtnOrderField rpt = order_report_for(sent_orders_[i].field);
+        rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
+        rpt.order.VolumeTraded = expected[i].second;
+        session_->on_rtn_order(rpt);
+    }
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "three counter legs must collapse into exactly one parent row";
+    EXPECT_EQ(scalar_int("SELECT order_id FROM orders"), req.order_id);
+    EXPECT_EQ(scalar_int("SELECT volume FROM orders"), 10) << "parent volume is the original order";
+    EXPECT_EQ(scalar_int("SELECT volume_traded FROM orders"), 10) << "Σ leg fills";
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED);
+
+    // 只推一帧（ADR 0067 决策 8）：三条 leg 在同一处理轮次内全部聚合完成。
+    int order_frames = 0;
+    for (const auto& frame : read_frames()) {
+        if (shm::FrameView(frame.get()).type() == DZ_FRAME_ORDER_REPORT) {
+            ++order_frames;
+        }
+    }
+    EXPECT_EQ(order_frames, 1)
+        << "three legs of one parent in one processing round must push exactly one frame";
+}
+
+TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholeParent) {
+    // **多 leg 的失败面**（#581）：第 2 条 leg 发送失败时，第 1 条已经真实发到柜台。
+    // 整笔写 `REJECTED` 会造出用户不可见的分裂态——柜台那边有 leg 挂着/成交，而
+    // `orders` 与策略侧看到「已拒绝」；且父单落终态后，这些 leg 的回报会被终态吸收
+    // （ADR 0067 决策 6），成交彻底丢失。因此只有「一条都没发出去」才整笔拒单。
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    // 第 1 条成功、第 2 条失败（钩子按调用次数决定返回码）。
+    int call_index = 0;
+    session_->set_order_insert_send_hook(
+        [this, &call_index](CThostFtdcInputOrderField& f, int req_id) {
+            SentOrder captured{};
+            captured.field = f;
+            captured.request_id = req_id;
+            sent_orders_.push_back(captured);
+            return (call_index++ == 0) ? 0 : -1;
+        });
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 710;
+    req.price = 3500.0;
+    req.volume = 5;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // ① 两笔都尝试过（第 2 笔失败是发送结果，不是没试）。
+    ASSERT_EQ(sent_orders_.size(), 2u);
+    // ② **不得**出现整笔 REJECTED 的回报：委托在柜台上已经部分成立。
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+            continue;
+        }
+        EXPECT_NE(view.payload<DzOrderReport>().status, DZ_ORDER_REJECTED)
+            << "a partially sent parent must not be reported as rejected wholesale";
+    }
+    // ③ 第 1 条 leg 的映射仍在（它的回报还要被正确归到本父单）。
+    //    `on_rtn_order` 能认出它 → 落库的 strategy_id 是 strat1 而不是 /external。
+    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900710");
+    rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
+    rpt.order.VolumeTraded = 2;
+    session_->on_rtn_order(rpt);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id='strat1'"), 1)
+        << "the successfully sent leg must stay attributed to this strategy";
+    // ④ 满成判据用 Σ leg 委托量（失败那条已移出计划集）：仅剩的 leg 全成 → 父单全部成交。
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_ALL_TRADED)
+        << "a dropped (send-failed) leg must not count towards the sum of leg volume";
 }
 
 TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoEffect) {
@@ -1089,6 +1473,7 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     ASSERT_EQ(sent_orders_.size(), 1u);
     ASSERT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
     session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900709"));
+    session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 3)

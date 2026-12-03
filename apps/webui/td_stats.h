@@ -71,9 +71,10 @@ struct TdStatsSnapshot {
 
 /// 未成交状态判定（契约 rest §2.9.5：Submitting / NotTraded / PartTraded）。
 ///
-/// **唯一实现**——禁止在别处再写一份 status 集合。需要枚举集合的场景（如重算 SQL 的
-/// `IN (?,?,?)` 占位符）用 {@link td_unfilled_statuses}，它与本函数同源：两者都由
-/// `td_stats.cpp` 里的同一张表派生，且有无遗漏由 `td_stats_test.cpp` 的穷举用例锁定。
+/// **判定唯一实现在 `dztrader/order_status.h`**（与 td 侧的终态集合共处一处，ADR 0067 决策 7）
+/// —— 本函数只是它的薄封装，禁止在别处再写一份 status 判定。需要**枚举**集合的场景（如重算
+/// SQL 的 `IN (?,?,?)` 占位符）用 {@link td_unfilled_statuses}（`td_stats.cpp` 里的常量表，
+/// SQL 需要具体占位符个数）。两者的一致性由 `td_stats_test.cpp` 的穷举用例锁定。
 bool td_status_unfilled(int status);
 
 /// 未成交状态集合（契约 rest §2.9.5），供 SQL 占位符绑定用。

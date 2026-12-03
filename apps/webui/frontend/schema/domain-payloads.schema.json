@@ -535,7 +535,7 @@
     },
     "TdOrderStatus": {
       "type": "string",
-      "enum": ["Submitting", "NotTraded", "PartTraded", "AllTraded", "Cancelled", "Rejected", "Unknown"],
+      "enum": ["Submitting", "NotTraded", "PartTraded", "AllTraded", "Cancelled", "Rejected", "PartTradedCancelled", "Unknown"],
       "description": "委托状态（契约 rest §2.9.3）"
     },
     "TdDegradedReason": {

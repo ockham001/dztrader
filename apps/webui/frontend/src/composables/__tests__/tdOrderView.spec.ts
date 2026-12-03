@@ -102,6 +102,8 @@ describe('tdOrderView · 枚举中文文案（契约 rest §2.9.3 枚举取值�
     expect(tdOrderStatusText('AllTraded')).toBe('全部成交')
     expect(tdOrderStatusText('Cancelled')).toBe('已撤单')
     expect(tdOrderStatusText('Rejected')).toBe('已拒绝')
+    // #581：父单部分成交后全部撤销的终态（契约 rest §2.9.3）
+    expect(tdOrderStatusText('PartTradedCancelled')).toBe('部分成交后撤销')
   })
 
   // issue #367：未知枚举必须显示「未知」，不得落回某个真实取值的中文文案
@@ -122,6 +124,7 @@ describe('tdOrderView · 枚举中文文案（契约 rest §2.9.3 枚举取值�
       tdOrderStatusText('Submitting'), tdOrderStatusText('NotTraded'),
       tdOrderStatusText('PartTraded'), tdOrderStatusText('AllTraded'),
       tdOrderStatusText('Cancelled'), tdOrderStatusText('Rejected'),
+      tdOrderStatusText('PartTradedCancelled'),
       tdPriceTypeText('Limit'), tdPriceTypeText('Market'), tdPriceTypeText('Stop'),
       tdPriceTypeText('Fak'), tdPriceTypeText('Fok'), tdPriceTypeText('Rfq'),
     ])

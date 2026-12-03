@@ -91,6 +91,10 @@ export function orderRepriceAvailability(
       return { repriceable: false, reason: '该委托已撤单，没有可重报的余量' }
     case 'Rejected':
       return { repriceable: false, reason: '该委托已被柜台拒绝（废单），无可重报余量' }
+    case 'PartTradedCancelled':
+      // 终态（部分成交后全部撤销）：没有可重报的余量，且不是「读不懂」的未知态，
+      // 因此不能落进 default 的「无法识别」——那会让操作者以为数据异常。
+      return { repriceable: false, reason: '该委托部分成交后已撤销，没有可重报的余量' }
     case 'Unknown':
       return {
         repriceable: false,
@@ -203,6 +207,7 @@ export type RepriceStage =
  *   或任何未登记的失败）。此时说成「原委托还挂着」是编造事实——帧可能已经到了 td 网关，
  *   单可能已经撤掉；操作者若照此重下就会变成双敞口。
  * - `cancel_filled`：等撤单期间该单被成交吃掉（余量归零）。**已无余量**，没有重报也不需要重报。
+ *   父单聚合终态 `PartTradedCancelled` 也落这一族（成交部分已落账、其余已撤，余量确定归零）。
  * - `cancel_lapsed`：等撤单期间该单转 `Rejected` / `Unknown`——柜台给的是一个别的终态，
  *   既不是「撤成功」也不是「成交」。**不能重报**（状态不可信），也不能说成成交。
  * - `report_failed`：撤单已确认、新单请求被拒。**原委托已撤销、新单不存在**——余量已不在任何
@@ -396,6 +401,9 @@ export function repriceReduce(state: RepriceState, event: RepriceEvent): Reprice
  *   把它当成「撤成功」去重报会把已成交的部分重复下出去。
  * - `Rejected` / `Unknown` → 柜台给的是**别的**终态：既没成交也没有履行撤单。**不能**当成交说
  *   （那是对账事实的谎），也不能重报（状态不可信）——按 `cancel_lapsed` 如实呈现。
+ * - `PartTradedCancelled` → 父单部分成交后全部撤销（终态，契约 rest §2.9.3）。账上事实是
+ *   确定的：成交部分已落账、其余已撤，余量归零。按 `cancel_lost_remaining` 呈现（与
+ *   `AllTraded` 同一族对账后果），**不**混进 `cancel_lapsed`（那个说「撤单未生效/状态不可信」）。
  *
  * `Cancelled` 但余量为 0（成交与撤单在同一条回报里收口）同样没有可重报的量，返回
  * `cancel_lost_remaining`：此时报新单会抛错，让「已无余量」成为可渲染的事实而不是运行期异常。
@@ -418,6 +426,15 @@ export function repriceCancelOutcome(
       }
     case 'Rejected':
       return { type: 'cancel_lapsed', detail: '该委托被柜台拒绝（废单），撤单未生效' }
+    case 'PartTradedCancelled':
+      // 父单终态（部分成交后全部撤销）：余量已归零，**没有可重报的量**，也不能当成
+      // 「撤成功」去重报（那会把已成交部分重复下出去）。用 `cancel_lost_remaining` 而不是
+      // `cancel_lapsed`：后者说的是「撤单未生效、状态不可信」，而这里账上事实是确定的
+      // ——部分成交已落账、其余已撤。
+      return {
+        type: 'cancel_lost_remaining',
+        detail: '等待撤单期间该委托部分成交后全部撤销，已无未成交余量',
+      }
     case 'Unknown':
       return { type: 'cancel_lapsed', detail: '该委托状态无法识别，撤单结果不可确认' }
     default:

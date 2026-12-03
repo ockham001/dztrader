@@ -243,6 +243,16 @@ typedef int8_t DzOrderStatus;
 #define DZ_ORDER_CANCELLED ((DzOrderStatus)5)
 /** @brief 拒单 */
 #define DZ_ORDER_REJECTED ((DzOrderStatus)6)
+/** @brief 部分成交后撤销（**终态**）：父单的全部柜台 leg 都已结束，但 Σ成交 < Σ leg 委托量。
+ *
+ *         **只由 td 的父单聚合转移函数产出**（ADR 0067 决策 6），不由柜台状态映射产生 ——
+ *         柜台回报描述的是**单个 leg**，父单状态是 td 内部的聚合结果。零成交的全撤**不是**本
+ *         值：那种情形落 `CANCELLED`（「部分成交后撤销」用于从未成交过的单是失真的）。
+ *
+ *         终态语义：不再有未成交余量、不冻结持仓（见 `dztrader::is_terminal_order_status`）；
+ *         **不属于**未成交口径（契约 rest §2.9.5 的 unfilled 仍是 Submitting/NotTraded/
+ *         PartTraded 三个）。加在枚举末尾、不复用既有数值（ADR 0067 决策 6）。 */
+#define DZ_ORDER_PART_TRADED_CANCELLED ((DzOrderStatus)7)
 /** @brief 未知（收到了不认识的柜台状态，取值必须原样显示为未知，不得映射成任何真实状态）。
  *         取 INT8_MIN 的理由同 `DZ_DIRECTION_UNKNOWN`；也刻意不复用 `SUBMITTING`——
  *         猜测成「提交中」会让委托永久停在非终态，冻结持仓不释放。 */
@@ -305,6 +315,16 @@ typedef int8_t DzProductClass;
 #define DZ_PRODUCT_FOREX ((DzProductClass)12)     ///< 外汇对
 #define DZ_PRODUCT_SPOT ((DzProductClass)13)      ///< 现货 (SGE 贵金属等)
 #define DZ_PRODUCT_CFD ((DzProductClass)14)       ///< 差价合约
+/** @brief TAS 合约（CTP `ProductClass == '7'`，Trade at Settlement）。
+ *
+ *         **为什么单列**（#581 / ADR 0069 决策 11）：TAS 的报单字段组合与普通期货不同（价格
+ *         必须填在结算价基准附近、部分交易所另有专用字段），在未经验证前**不能**自动拆单；
+ *         AUTO 对它的拒单原因必须与「未识别产品类型」可区分——前者是「这个品种我们认识但不
+ *         支持自动拆」，后者是「读不懂这是什么合约」，处置方向不同。此前 TAS 与 EFP/MI 一并
+ *         映射成 UNKNOWN，无法给出可区分的拒单原因。
+ *
+ *         不在数值上插入：加在末尾、不复用既有取值（同 `DZ_ORDER_PART_TRADED_CANCELLED`）。 */
+#define DZ_PRODUCT_TAS ((DzProductClass)15)
 
 /** @brief 日期未提供 (epoch day 0 = 1970-01-01 元旦, 全球无开市, 与真实业务日无碰撞;
  *         与 POD 零初始化语义重合 — 未赋值即 NA, 安全缺省) */

@@ -81,6 +81,16 @@ describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.
     expect(blockedReason(availability)).toBe('该委托已被柜台拒绝（废单），不可撤单')
   })
 
+  it('PartTradedCancelled（部分成交后全部撤销，终态）不提供撤单动作，原因说明无撤单量', () => {
+    const availability = orderCancelAvailability(row({
+      status: 'PartTradedCancelled',
+      volume: 3,
+      volume_traded: 1,
+    }))
+    expect(availability.cancellable).toBe(false)
+    expect(blockedReason(availability)).toBe('该委托部分成交后已撤销，无可撤数量')
+  })
+
   it('Unknown 不提供撤单动作，且原因指出状态无法识别（不能撤一个读不懂状态的单）', () => {
     const availability = orderCancelAvailability(row({ status: 'Unknown' }))
     expect(availability.cancellable).toBe(false)
@@ -88,9 +98,10 @@ describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.
     expect(blockedReason(availability)).toContain('不可撤单')
   })
 
-  it('七个状态全部有明确判定，不存在「无原因的不可撤」', () => {
+  it('八个状态全部有明确判定，不存在「无原因的不可撤」', () => {
     const statuses: TdOrderRow['status'][] = [
-      'Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled', 'Rejected', 'Unknown',
+      'Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled', 'Rejected',
+      'PartTradedCancelled', 'Unknown',
     ]
     for (const status of statuses) {
       const availability = orderCancelAvailability(row({ status }))

@@ -50,7 +50,7 @@ describe('CancelOrderDialog · 改价入口（#557 票面 AC：只有未成交/�
     wrapper.unmount()
   })
 
-  it.each(['Submitting', 'AllTraded', 'Cancelled', 'Rejected', 'Unknown'] as const)(
+  it.each(['Submitting', 'AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled', 'Unknown'] as const)(
     '%s：不提供改价入口',
     (status) => {
       const wrapper = mountDialog(makeTdOrderRow({ status }))

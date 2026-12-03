@@ -73,7 +73,7 @@ bool parse_report_trading_day(const char* yyyymmdd, int32_t* out) noexcept {
 
 }  // namespace
 
-std::string OrderRefMap::normalize_order_ref(const std::string& order_ref) {
+std::string normalize_order_ref(const std::string& order_ref) {
     // 空字符串或非数字字符原样返回 (外部订单可能传入非数字 OrderRef)
     if (order_ref.empty()) {
         return order_ref;
@@ -83,10 +83,12 @@ std::string OrderRefMap::normalize_order_ref(const std::string& order_ref) {
             return order_ref;
         }
     }
-    // 解析为 long long 后用 %012lld 归一化 (与 td_ctp_mapping.cpp:174 一致)
+    // 解析为 long long 后用 %012lld 归一化 (与 td_ctp_mapping.cpp 的 %012lld 一致).
+    // 超过 12 位的数字串 `stoll` 仍成功、%012lld 会原样输出更多位 —— 与「左补零到 12」语义
+    // 一致（不截断），因此不需要单独分支。
     try {
         long long val = std::stoll(order_ref);
-        char buf[16];
+        char buf[24];
         std::snprintf(buf, sizeof(buf), "%012lld", val);
         return std::string(buf);
     } catch (...) {

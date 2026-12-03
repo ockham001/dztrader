@@ -2,7 +2,7 @@
  * 撤单的**纯函数层**（#556；契约 rest §2.9.13、契约 webui-ws §5 第 18 条、契约 td-order）。
  *
  * 全部是无状态纯函数：可撤判定（含外部单边界）、成交量显示、撤单失败文案。组件只负责渲染与
- * 发请求，所有判定都在这里——这样「七个状态里哪三个可撤」「外部单为什么不可撤」这类只在特定
+ * 发请求，所有判定都在这里——这样「八个状态里哪三个可撤」「外部单为什么不可撤」这类只在特定
  * 数据下复现的分支都能在 jsdom 里逐条断言。
  *
  * ## 为什么不可撤必须给原因而不是灰按钮
@@ -31,8 +31,8 @@ import type { TdOrderRow } from '@/types/api'
 /**
  * 可撤状态（契约 webui-ws §5 第 18 条，且只有这三个）：`Submitting` / `NotTraded` / `PartTraded`。
  *
- * 其余四个状态一律不可撤：`AllTraded`（无可撤数量）、`Cancelled`（已撤）、`Rejected`（废单）、
- * `Unknown`（读不懂状态，见文件头）。
+ * 其余五个状态一律不可撤：`AllTraded`（无可撤数量）、`Cancelled`（已撤）、`Rejected`（废单）、
+ * `PartTradedCancelled`（部分成交后撤销，终态，同样无未成交余量）、`Unknown`（读不懂状态，见文件头）。
  */
 export const CANCELLABLE_ORDER_STATUSES: readonly TdOrderRow['status'][] = [
   'Submitting',
@@ -100,6 +100,10 @@ export function orderCancelAvailability(
       return { cancellable: false, reason: '该委托已撤单' }
     case 'Rejected':
       return { cancellable: false, reason: '该委托已被柜台拒绝（废单），不可撤单' }
+    case 'PartTradedCancelled':
+      // 终态：父单已无未成交余量（部分成交后全部撤销）。它不由柜台状态映射产生，
+      // 但同样是合法对外取值，因此必须给显式原因而不是落进 default 的「无法识别」。
+      return { cancellable: false, reason: '该委托部分成交后已撤销，无可撤数量' }
     case 'Unknown':
       return {
         cancellable: false,

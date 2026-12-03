@@ -92,6 +92,7 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     ['AllTraded', '已全部成交'],
     ['Cancelled', '已撤单'],
     ['Rejected', '废单'],
+    ['PartTradedCancelled', '部分成交后已撤销'],
     ['Unknown', '状态未知'],
   ] as const)('%s：不提供撤单按钮，并说明原因（「%s」）', (status, hint) => {
     const wrapper = mountDialog(makeTdOrderRow({ status, volume_traded: 3 }))
@@ -255,7 +256,7 @@ describe('CancelOrderDialog · 提交与等待态', () => {
     wrapper.unmount()
   })
 
-  it.each(['AllTraded', 'Rejected', 'Unknown', 'Cancelled'] as const)(
+  it.each(['AllTraded', 'Rejected', 'Unknown', 'Cancelled', 'PartTradedCancelled'] as const)(
     '撤单在途时该单转 %s（已无未成交余量）→ 退出等待态，不给误导性的「未确认」',
     async (status) => {
       vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })

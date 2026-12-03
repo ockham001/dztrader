@@ -94,6 +94,9 @@ std::string status_text(int value) {
             return "Cancelled";
         case DZ_ORDER_REJECTED:
             return "Rejected";
+        case DZ_ORDER_PART_TRADED_CANCELLED:
+            // #581 / ADR 0067 决策 6：父单部分成交后全部 leg 终止的聚合终态。
+            return "PartTradedCancelled";
         case DZ_ORDER_UNKNOWN:
             return "Unknown";
         default:

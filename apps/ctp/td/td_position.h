@@ -6,8 +6,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include <dztrader/data_type.h>  // DzDirection/DzPositionEffect/DzOrderStatus
-#include <dztrader/struct.h>     // DzTradeReport
+#include <dztrader/data_type.h>     // DzDirection/DzPositionEffect/DzOrderStatus
+#include <dztrader/order_status.h>  // is_terminal_order_status（终态判定单一真相源）
+#include <dztrader/struct.h>        // DzTradeReport
 
 namespace dztrader::ctp {
 
@@ -37,8 +38,9 @@ Exchange parse_exchange_id(const char* id) noexcept;
 /// 白名单而非「排除其余」：未识别交易所返回 false（按不支持处理，不猜）。
 bool is_today_yd_split_exchange(Exchange exchange) noexcept;
 
-/// 委托单是否终态 (全部成交/已撤销/拒单). 终态挂单不再冻结持仓.
-bool is_terminal_order_status(DzOrderStatus status) noexcept;
+/// 委托单是否终态：**判定实现在 `dztrader/order_status.h`（单一真相源，ADR 0067 决策 7）**，
+/// 本文件不再声明转发（见该头文件头注释）。函数在命名空间 `dztrader` 内，本文件
+/// `namespace dztrader::ctp` 的无限定调用经外围命名空间可见。
 
 // ============================================================================
 // 聚合持仓模型
@@ -126,7 +128,8 @@ public:
     int64_t long_available_yesterday() const noexcept;
     int64_t short_available_yesterday() const noexcept;
 
-    // OffsetConverter 兼容读取
+    // 冻结/今昨原始量的只读访问器（规划层与测试用；「可用量」由上面四个
+    // `*_available_*` 给，它们才是「持仓 − 冻结」的唯一实现）
     int64_t long_today() const noexcept;
     int64_t long_yesterday() const noexcept;
     int64_t short_today() const noexcept;
