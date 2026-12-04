@@ -35,6 +35,8 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 - `TD_BATCH_CANCEL_REQ` → `DzBatchCancelReq`（路由字段 `account_id`；范围过滤 `instrument_id` 选填；关联键 `request_id` 必填）
 - `TD_BATCH_CANCEL_RSP` → `DzBatchCancelRsp`（原样回传 `request_id` / `account_id` / `instrument_id`；父单口径计数 `matched` / `accepted` / `skipped` / `failed` + leg 级 `leg_failed`；失败 `error_id` + `error_msg`）
 
+`TD_ORDER_REQ.position_effect` 接受 `DZ_POSITION_EFFECT_AUTO`：调用方只表达方向与手数，开平由 td 按配置解析成 1~3 条柜台报单（leg），对外仍是同一笔父单。解析规则、fail-closed 白名单与代价见「AUTO 开平解析与父单拆单」。
+
 ## 校验（仅写与总则不同的规则）
 
 接收方校验顺序（basic 帧：下单 / 单笔撤单）：
@@ -45,6 +47,39 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 4. 账户无运行中 session → 拒绝（WARN）
 
 批量撤单两帧（JSON ext）的校验见「批量撤单」节的表——差异点：`account_id` 不在本进程配置时**忽略且不回 RSP**，而「账户已配置但无会话」**回带 `error_id` 的 RSP**。
+
+## AUTO 开平解析与父单拆单（`position_effect = Auto`）
+
+`DzOrderReq.position_effect = DZ_POSITION_EFFECT_AUTO` 表示**调用方只表达方向与手数**，具体平今 / 平昨 / 开仓由 td 按配置解析（ADR 0069）。策略、dzweb、前端、`orders` 表、`DzOrderReport` 帧仍然只看到**一笔逻辑委托（父单）**：`order_id` 是父单标识，拆出的柜台报单（leg）完全在 td 进程内部（ADR 0067 决策 1）。
+
+**拆单规则**：
+
+- 顺序表来自三层配置拍平后的结果（契约 td-config §2.3.1 的 `auto_sequence`，合并顺序合约层 > 品种层 > 全局层 > 出厂默认），出厂默认 `[平昨, 平今, 开仓]`（ADR 0069 决策 4）。
+- 一笔委托最多拆 3 个 leg（平今 / 平昨 / 开仓）；全部 leg 与请求**同方向、同价格、同 `price_type`**，各有独立 `OrderRef` / `RequestID` / 撤单定位坐标（ADR 0067 决策 3）。
+- **塌缩**：合约 `split_today_yd == false`（非 SHFE / INE，装载期按交易所白名单预计算）时，含平仓元素的顺序表塌缩成 `[平仓, 开仓]`；合法的「只有开仓」顺序表（空前缀）没有平仓元素，**不额外生成平仓 leg**（塌缩前后都只有一笔开仓）。不按合约在配置期校验（否则全局层无法给所有品种写同一条配置）。
+- **补开仓**：顺序表必须以 `Open` 结尾，未平完的量由表尾开仓接住（卖 10 手、可平 3 手 → 平 3 + 开 7）；不存在「部分平仓后拒单」这条分支。
+- **市价单 / FAK / FOK 走同一套解析**，每条 leg 继承请求的 `price_type`。
+- **显式开平标志完全不经过 AUTO 规则**：`Open` / `Close` / `CloseToday` / `CloseYesterday` 直通为单 leg（ADR 0069 决策 12）；显式 `CloseToday` 发到不支持今昨的合约上仍原样发送（柜台权威语义，由柜台静默转普通平仓），本平台不拦截、不改写。
+- **规划层不按可用量拒单**：仓位不足由柜台裁决或由表尾开仓接住，规划不额外拦。**AUTO 没有启用开关**（ADR 0069 决策 5）——不想用 AUTO 的调用方在策略层显式指定开平即可。
+
+**fail-closed 本地拒单**（ADR 0069 决策 11）：下列情形 AUTO **本地拒单**（推 `ORDER_REPORT(status=Rejected)`，`remark` 原因按类别可区分），不退化为任何猜测行为——猜错的方向是把平仓变成开仓，凭空放大敞口：
+
+- 组合 / 套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计，拆单会得出「全部开仓」的错误结论；
+- 期权合约；
+- TAS 合约；
+- 未识别产品类型（含本平台已识别但 AUTO 不支持的其他类型，如现货 / 股票 / ETF，与未映射的柜台产品类型）。
+
+此外「未识别开平枚举 / 未就绪 / 未知合约 / AUTO 顺序表非法 / 规划为空」同样本地拒单——它们是**正确性防线**（不能把错单发出去），与风控开关无关（拒单分类见契约 rest §2.9.12「拒单的两条路径」）。
+
+**父单 `position_effect` 保留用户传入值**（ADR 0067 决策 2 / ADR 0069 Consequences）：父单行与 `DzOrderReport.position_effect` 对外保留请求里的 `Auto`，**不是**某条 leg 的真实开平。leg 的真实开平属 td 内部事实，只落 `orders.ext`：多 leg 父单的 `orders.ext.legs[].effect`，以及单值兼容键 `orders.ext.leg_position_effect`（表示主 leg）——供冻结推导、重启恢复与重放使用，不对外暴露。
+
+**代价（ADR 0069 决策 10，验收 / 排障时须知悉）**：
+
+- 一笔 AUTO **市价单**会变成 N 笔独立市价委托，成交价可能离散（冲击成本放大）。
+- **FOK 语义在拆单后失效**：FOK 是「全部成交否则撤销」。拆成 N 笔后每条 leg 各自是一次独立 FOK（CTP 侧以 IOC + `VolumeCondition=CV` + `MinVolume`=该 leg 量模拟），**整体可能只部分成交**——父单层不再有原子性；FAK 同理退化为逐 leg 独立。需要整体原子性时，调用方不应使用 AUTO 拆单（显式开平标志为单 leg，语义不变）。
+- 报单流控暴露面 ×N：一笔 AUTO 单最多占 3 次报单配额，连发场景需预留柜台「频繁报单」限频余量（该限制柜台文档未定义，需实盘确认）。
+
+**与撤单 / 聚合的关系**：撤单 = 撤该父单**全部未终态 leg**（见下一节）；父单状态 / 成交量 / 均价是 N 条 leg 的聚合结果，且同一父单在一个处理轮次内的多条 leg 变化**只推一帧** `ORDER_REPORT`（口径见契约 td-data-sync「父单聚合与同轮合并推帧」）。
 
 ## 撤单定位语义与必填字段义务（发送侧：td 网关 → 柜台）
 
