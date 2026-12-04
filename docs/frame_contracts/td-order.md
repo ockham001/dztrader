@@ -1,8 +1,8 @@
 # 帧契约：交易委托请求
 
-本文件覆盖 `DZ_FRAME_TD_ORDER_REQ`、`DZ_FRAME_TD_ORDER_CANCEL_REQ` 两个帧。总则见《帧契约：通用规则》。
+本文件覆盖 `DZ_FRAME_TD_ORDER_REQ`、`DZ_FRAME_TD_ORDER_CANCEL_REQ`、`DZ_FRAME_TD_BATCH_CANCEL_REQ`、`DZ_FRAME_TD_BATCH_CANCEL_RSP` 四个帧。总则见《帧契约：通用规则》。
 
-与事件通道其他控制/配置帧不同，这两个帧是 **basic 帧**（仅 `DzFrameHeader`，无 `instance_id` 扩展头）：发送方广播写入，交易网关按 payload 中的 `account_id` 归属路由。
+与事件通道其他控制/配置帧不同，下单与撤单两个帧是 **basic 帧**（仅 `DzFrameHeader`，无 `instance_id` 扩展头）：发送方广播写入，交易网关按 payload 中的 `account_id` 归属路由。批量撤单的请求/响应两帧是 **JSON ext 帧**（含 `DzExtFrameHeader`，无 `instance_id`），见「批量撤单」节。
 
 ---
 
@@ -12,12 +12,14 @@
 |---|---|---|
 | `DZ_FRAME_TD_ORDER_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
 | `DZ_FRAME_TD_ORDER_CANCEL_REQ` | 策略进程 / dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `DZ_FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤（JSON ext 帧） |
+| `DZ_FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联） |
 
 - **数据流**：形态 5（总则 §4.2）——发送方广播写入，交易网关按 payload `account_id` 归属自取（无 `instance_id` 路由）。
 - **发送方**：策略进程（`libs/strategy_api` 的 `dz_place_order` / `dz_cancel_order`）；**dzweb 是两个帧的第二个合法发送方**——`DZ_FRAME_TD_ORDER_REQ` 走 `POST /api/td/orders` 手工单（契约 rest §2.9.12，自 ADR 0066 起），`DZ_FRAME_TD_ORDER_CANCEL_REQ` 走 `POST /api/td/orders/{order_id}/cancel` 手工撤单（契约 rest §2.9.13，自 #555 起）。写入后唤醒事件通道订阅者，所有进程可见。
 - **dzweb 作为发送方**（手工单 / 手工撤单）：走同一 basic 帧布局，`ShmWriter` 直接写 payload 结构体。下单的 `order_id` 由跨进程共享计数器 `OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`）分配——与策略进程同源，**不自建计数器**（契约 rest §2.9.12 预检 5）；撤单直接复用既有平台 `order_id`，**不分配新编号**（契约 rest §2.9.13）。dzweb 同样**不需要知道网关进程名**：按 payload `account_id` 归属路由，网关重命名 / 多实例共存不影响。策略标识缺省为保留值 `/manual`（下单板可改写为任意文本，包括运行中策略名——那会让该策略收到它没下的回报，已知限制见 ADR 0066）；`price_type` 恒为 `DZ_PRICE_LIMIT`（v1 只发限价单）。
 - **接收方**：每个交易网关进程（`dztd_*`）读所有这类帧，只处理 `account_id` 存在于本进程配置 `config_.accounts` 中的请求；其余忽略（DEBUG 日志），不产生任何响应。
-- **不使用** `DzExtInstFrameHeader`：网关对这两个帧一律按 basic 布局解析。
+- **不使用** `DzExtInstFrameHeader`：网关对下单与单笔撤单两个帧一律按 basic 布局解析。批量撤单两帧用的是 `DzExtFrameHeader`（JSON ext），见「批量撤单」节。
 - 发送方无需知道网关进程名：网关重命名（如 `dztd_ctp_2`）不影响策略下单；多网关实例共存时各实例按自身配置独立过滤。
 - **实现注记**：`DzStrategyId` 保留值常量（`DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）已随 #243 落地；`/external` 的写入与回读已随 #245 落地（`apps/ctp/td/td_persist_rows.cpp` 的 `order_strategy_id` 在外部单且策略标识为空时落 `/external`，`td_day_load.cpp` 反向由该值恢复 `is_external`）。`/manual` 自 #551 起有真实生产者（dzweb 手工下单端点；此前只有实机验证工具 `dz_live_cli` 写出）；`/sync` 仍只是定义好的保留值、无生产者——一键同步操作接入时按本契约取值，不再新增 `is_external` 之类的列（ADR 0041 决策 1）。
 
@@ -28,14 +30,21 @@ struct 引用（不抄写字段表，字段定义见 `libs/core/include/dztrader
 - `TD_ORDER_REQ` → `DzOrderReq`（路由字段 `account_id`）
 - `TD_ORDER_CANCEL_REQ` → `DzOrderCancelReq`（路由字段 `account_id`，定位字段 `order_id`）
 
+JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch_cancel.h`）：
+
+- `TD_BATCH_CANCEL_REQ` → `DzBatchCancelReq`（路由字段 `account_id`；范围过滤 `instrument_id` 选填；关联键 `request_id` 必填）
+- `TD_BATCH_CANCEL_RSP` → `DzBatchCancelRsp`（原样回传 `request_id` / `account_id` / `instrument_id`；父单口径计数 `matched` / `accepted` / `skipped` / `failed` + leg 级 `leg_failed`；失败 `error_id` + `error_msg`）
+
 ## 校验（仅写与总则不同的规则）
 
-接收方校验顺序：
+接收方校验顺序（basic 帧：下单 / 单笔撤单）：
 
 1. `frame_size` 不足 `sizeof(DzFrameHeader) + sizeof(payload struct)` → 拒绝（WARN）
 2. payload `account_id` 为空串 → 拒绝（WARN）
 3. `account_id` 不在本进程配置 → 忽略（DEBUG），不报错、不回报
 4. 账户无运行中 session → 拒绝（WARN）
+
+批量撤单两帧（JSON ext）的校验见「批量撤单」节的表——差异点：`account_id` 不在本进程配置时**忽略且不回 RSP**，而「账户已配置但无会话」**回带 `error_id` 的 RSP**。
 
 ## 撤单定位语义与必填字段义务（发送侧：td 网关 → 柜台）
 
@@ -71,6 +80,55 @@ struct 引用（不抄写字段表，字段定义见 `libs/core/include/dztrader
 - **实现注记**：定位信息怎么登记、重连后为什么仍有效、td 进程重启后从哪里重建，都属进程内
   实现，见 `docs/components/dztd_ctp.md`「交易委托与回报」与「登录日装载（重放基准）」。
 - **撤单结果**不产生独立确认帧：由既有 `ORDER_REPORT` 体现——正常是状态转 `CANCELLED`；若撤单在途时该单被成交吃掉则落成 `ALL_TRADED`；也可能转成终态 `PartTradedCancelled`（部分成交后撤销）。这些都表示已无未成交余量（状态取值见契约 rest §2.9.3；前端收口判据见契约 webui-ws §5 第 18 条），见下一节。
+
+## 批量撤单（`DZ_FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`）
+
+**语义**：一次请求撤掉**某账户**（可选只撤**某合约**）下的全部可撤委托，并回报「已受理 / 已跳过」的计数（合规文档 5.5.2 条；UI 留证物入口见 [ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 4）。
+
+**这两帧是 JSON ext 帧**（`DzExtFrameHeader`，无 `instance_id`，事件通道广播，接收方按 payload `account_id` 过滤）——与同文件的 `TD_ORDER_REQ` / `TD_ORDER_CANCEL_REQ` 两个 basic 帧**布局不同**。类型层真相源见 `libs/platform/include/dztrader/platform/td_batch_cancel.h`（`DzBatchCancelReq` / `DzBatchCancelRsp`）。
+
+| 帧 | 逻辑方向 | 路由方式 |
+|---|---|---|
+| `DZ_FRAME_TD_BATCH_CANCEL_REQ` | dzweb → 所有交易网关 | 广播 + payload `account_id` 归属过滤 |
+| `DZ_FRAME_TD_BATCH_CANCEL_RSP` | 交易网关 → dzweb | 广播 + payload `account_id`（dzweb 按 `request_id` 关联请求） |
+
+**为什么范围按条件而非勾选**：`{account_id, instrument_id?}`，`instrument_id` 缺省 = 该账户全部可撤委托。前端若要按勾选撤，循环调既有的单笔撤单端点（契约 rest §2.9.13）即可——批量端点不提供 `order_id` 数组，否则它就有了两个互不相同的语义（「按条件」与「按集合」），而后者漏掉「新出现的委托」这件事只能由调用方负责。
+
+**为什么必须有 RSP**：合规留证物要求「已受理 n 笔 / 已跳过 m 笔」。**跳过**的判据（该 leg 已终态）只有 td 进程内知道（`ReportFilter` 的 leg 槽状态），dzweb 读不到——按库里的父单聚合状态猜会漏掉「父单未终态但个别 leg 已终态」这个真实形态。因此本帧对是**唯一**有响应帧的下单类帧；单笔撤单仍是 fire-and-forget（契约 rest §2.9.13），两者不矛盾：单笔撤单的用户看的是该行状态变化，批量撤单的用户看的是计数。
+
+**计数口径 = 父单**（一笔逻辑委托 = 一个 `order_id`）：用户点「批量撤单」看到的是委托列表的行，「已受理 3 笔」必须与列表里变灰的 3 行对得上。leg 粒度的跳过在 td 内部进行：父单下部分 leg 已终态时，只对该父单的未终态 leg 各发一次撤单请求，只要**至少一个** leg 的撤单被发出，该父单就计入 `accepted`。恒有 `matched == accepted + skipped + failed`（四个父单口径计数自洽可验；`leg_failed` 是 leg 级失败明细，与 `accepted` 不互斥）。
+
+三类的判据（**`skipped` 只能表示「确实没有可撤的东西」**）：
+
+| 归类 | 判据 |
+|---|---|
+| `accepted` | 至少一条撤单请求已发出（柜台受理与否由 `ORDER_REPORT` 异步体现） |
+| `skipped` | 没有可撤的 leg：全部已终态（含枚举与发送之间刚好终态的竞态），或本地拒单从未发出 |
+| `failed` | 有可撤 leg 但**一条都没发出去**：柜台拒绝发送、本地定位失败，**或该父单没有撤单定位上下文**（`OrderRefMap` 查不到 = 不是本平台发出的单 / 登录日装载未重建）。后一种一条都没尝试，**不得**归进 `skipped`——否则用户看到「已结束，无需撤」，而那笔单可能还挂在柜台上 |
+
+**必须覆盖「部分成交」状态**：`PartTraded` 的 leg 是**可撤**的（它有未成交余量），不得因「已成交过一部分」就跳过。跳过只依据终态判据（`is_terminal_order_status`，契约 rest §2.9.3 的状态集合），与成交量无关——文档二明确要求「多笔部分成交的报单」也能批量撤，比文档一的「未成交」口径更宽。
+
+**为什么已终态 leg 必须跳过**：对已成交/已撤的单发撤单请求会被柜台拒（`on_rsp_order_action` 的 ErrorID），既白占撤单流控配额，又在消息中心制造无意义的拒绝告警。
+
+**校验与拒绝**：前四行**不产生 RSP**（前三行连关联键都没有、回了也无从认领；第四行是别的网关的请求）；其后两行**产生 RSP** 并用 `error_id` 表达「没执行」；最后一行是正常执行。与总则 §8 一致。
+
+| 情形 | 处置 |
+|---|---|
+| `frame_size` 不足 / payload 非 JSON object | 拒绝（WARN），不产生 RSP |
+| `request_id` 缺失 / 非整数 / ≤ 0 | 拒绝（WARN），不产生 RSP（`request_id` 就是关联键） |
+| `account_id` 为空串 | 拒绝（WARN），不产生 RSP（无法路由） |
+| `account_id` 不在本进程配置 | 忽略（DEBUG）。**这是多网关共存下的正常路径**：该请求属于另一个网关 |
+| 账户已配置但无运行中会话 | **产生 RSP**，`error_id != 0`（`error_msg` = `no_session`），计数全 0 |
+| 账户有会话但未就绪 / 活委托基准不可用 | **产生 RSP**，`error_id != 0`（`error_msg` = `not_ready`），计数全 0 |
+| `instrument_id` 有值但与任何委托都不匹配 | 正常执行：`matched = 0`（**不是**错误，见下条口径说明） |
+
+> **`error_id != 0` 与「`matched = 0` 的成功」是两件事**：前者表示「一条都没尝试」（没执行），后者表示「真的匹配到 0 笔」（执行了、确实没有可撤的委托）。实现上由 td 侧一个 `executed` 标志区分，**不得**用 0 冒充「没有数据」（与契约 rest §2.9.8 的降级口径同源）。
+
+> **为什么「无会话」回 RSP 而「账户不归本进程」不回**：前者是**本网关对该请求的终态答复**（dzweb 需要据此结束等待）；后者意味着「不是给我的」，回了会让 dzweb 收到重复 RSP。
+
+**响应语义**：`accepted` 只表示**撤单请求已发出**，不表示柜台已受理——柜台侧的受理与终态仍由既有 `ORDER_REPORT` 异步体现（正常结局是父单转 `Cancelled` / `PartTradedCancelled`；在途被成交吃掉则转 `AllTraded`）。RSP 不替代 `ORDER_REPORT`，两者服务不同的观察面。
+
+**dzweb 侧义务**：以 `request_id` 关联请求与响应；等待超时（td 进程未运行 / 帧丢失）后以超时兜底结束，**不得**把超时当成「0 笔撤单成功」。
 
 ## 时序与触发
 

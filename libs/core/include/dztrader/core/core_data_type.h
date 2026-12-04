@@ -140,6 +140,10 @@ DZ_BEGIN_C_DECLS
 #define DZ_FRAME_TD_PASSWORD_UPDATE_RSP ((DzFrameType)1042)
 /** @brief 资金刷新请求 (JSON ext 帧, 契约 td-refresh) */
 #define DZ_FRAME_TD_REFRESH_REQ ((DzFrameType)1043)
+/** @brief 批量撤单请求 (JSON ext 帧, 契约 td-order) */
+#define DZ_FRAME_TD_BATCH_CANCEL_REQ ((DzFrameType)1044)
+/** @brief 批量撤单响应 (JSON ext 帧, 契约 td-order) */
+#define DZ_FRAME_TD_BATCH_CANCEL_RSP ((DzFrameType)1045)
 
 DZ_END_C_DECLS
 

@@ -122,7 +122,7 @@ export const tdAccountsPending = usePending()
  * 账户配置写操作（pending key 的 op 段，契约 rest §2.9.7）。
  * 会话控制（login/logout，契约 td-connection）是另一类 op——key 前缀不同、清除来源不同。
  */
-export type TdConfigOp = 'add' | 'update' | 'remove' | 'toggle_enabled'
+export type TdConfigOp = 'add' | 'update' | 'remove' | 'toggle_enabled' | 'toggle_paused'
 
 /** 账户会话控制操作（契约 td-connection：登录/登出） */
 export type TdSessionOp = 'login' | 'logout'
@@ -130,7 +130,7 @@ export type TdSessionOp = 'login' | 'logout'
 export type TdAccountOp = TdConfigOp | TdSessionOp
 
 /** 配置写操作全集（行级 spinner 判定只扫这一组，不扫会话 pending） */
-const CONFIG_OPS: readonly TdConfigOp[] = ['add', 'update', 'remove', 'toggle_enabled']
+const CONFIG_OPS: readonly TdConfigOp[] = ['add', 'update', 'remove', 'toggle_enabled', 'toggle_paused']
 
 /**
  * 会话控制 pending 兜底超时（契约 td-connection 前端义务 2）：登录 = **无进展 330s**。
@@ -155,6 +155,7 @@ const OP_LABELS: Record<TdAccountOp, string> = {
   update: '修改交易账户',
   remove: '删除交易账户',
   toggle_enabled: '启停交易账户',
+  toggle_paused: '暂停或恢复交易',
   login: '登录交易账户',
   logout: '登出交易账户',
 }
@@ -290,6 +291,14 @@ export interface TdAccountRow {
   /** 是否启用（注册表权威；注册表不含该账户时回落配置镜像） */
   enabled: boolean
   riskControlEnabled: boolean
+  /**
+   * 是否**暂停交易**（合规 5.5.1 / #586 / 契约 td-config §2.2 的 `trading_paused`）。
+   *
+   * 与 `enabled` 的区别必须讲清（ADR 0070 决策 7）：`enabled=false` 拦的是**连接**（不接受
+   * 新会话），本字段拦的是**报单**（会话保持在线，撤单/回报/查询全部正常）。所以暂停期间
+   * 仍然能撤单——这是刻意设计，不是缺陷。
+   */
+  tradingPaused: boolean
   /** 该账户的配置（含脱敏 ext）；配置镜像未到达为 null */
   config: TdAccountConfig | null
   /** 账户级细状态（WS td_rtn_status）；未到达为 null */
@@ -537,6 +546,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       interfaceType: tdInterfaceType(gateway),
       enabled: true,
       riskControlEnabled: false,
+      tradingPaused: false,
       config: null,
       status: null,
       lastError: null,
@@ -568,6 +578,9 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
         row.enabled = account.enabled !== false
         row.config = account
         row.riskControlEnabled = account.risk_control_enabled === true
+        // 暂停交易（#586 / 契约 td-config §2.2 `trading_paused`）：与 enabled 同源取配置镜像
+        // （WS 帧最新），缺省 false = 未暂停。
+        row.tradingPaused = account.trading_paused === true
         merged.set(account.account_id, row)
       }
     }
@@ -1078,6 +1091,31 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       tdApi.updateAccount(accountId, { enabled }))
   }
 
+  /**
+   * 暂停 / 恢复交易（合规 5.5.1 / #586 / 契约 td-config §2.2 / 契约 rest §2.9.7）。
+   *
+   * 走 `UpdateAccount`（与 `setAccountEnabled` 同一条路径、同一个 pending 前缀），**不受
+   * Idle 状态保护**——它不触及 `ext`，因此盘中可改、立即对下一笔生效。
+   *
+   * **为什么不复用 `setAccountEnabled`**：两者的语义完全不同（ADR 0070 决策 7）——
+   * `enabled=false` 拒绝**连接**（登录不进来），`trading_paused=true` 只拒**报单**（会话
+   * 保持在线，撤单/回报/查询照常）。合成一个入口会让用户以为「暂停 = 断开」，从而在需要
+   * 撤单降敞口时不敢用暂停。
+   */
+  async function setTradingPaused(
+    accountId: string,
+    paused: boolean,
+  ): Promise<TdAccountSubmitResult> {
+    const gateway = gatewayOf(accountId)
+    if (gateway === null) {
+      const message = TD_ACCOUNT_ERROR_TEXT.account_not_found
+      error.value = message
+      return { ok: false, kind: 'failed', message }
+    }
+    return submit(opKey(gateway, accountId, 'toggle_paused'), OP_LABELS.toggle_paused, () =>
+      tdApi.updateAccount(accountId, { trading_paused: paused }))
+  }
+
   // === 会话控制（契约 rest §2.9.10 / 契约 td-connection / ADR 0051） ===
 
   /**
@@ -1312,6 +1350,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     updateAccount,
     removeAccount,
     setAccountEnabled,
+    setTradingPaused,
     login,
     logout,
     applyTdConfig,

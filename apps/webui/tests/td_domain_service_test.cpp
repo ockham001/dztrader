@@ -20,6 +20,7 @@
 #include "td_order_row_writer.h"
 
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/td_batch_cancel.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/struct.h>
 #include <dztrader/tdstore/trade_db.h>
@@ -1115,6 +1116,89 @@ TEST_F(TdDomainServiceTest, TradingAccountRingCapacityIsSharedWithOtherTradeEven
     ASSERT_EQ(events.size(), kTdRecentCapacityPerAccount);
     EXPECT_EQ(events.back()["type"].get<std::string>(), "td_trading_account");
     EXPECT_EQ(events.front()["data"]["order_id"].get<int64_t>(), 1001);
+}
+
+// ============================================================================
+// 批量撤单 RSP 的帧路由（#586 / 契约 td-order「批量撤单」）
+//
+// 为什么需要这条：controller 级用例直接调 `on_batch_cancel_rsp`，绕过了 **FrameRouter 的
+// 注册与解码**——若 `register_json` 的 `has_instance_id` 传错、或帧类型没注册，REST 的
+// 在途请求只会等 5s 超时（504），而所有既有用例照绿。这条用真 JSON ext 帧走一遍
+// 「构造帧 → dispatch → 解码 → 兑现回调」。
+// ============================================================================
+
+TEST_F(TdDomainServiceTest, BatchCancelRspFrameSettlesPendingRequest) {
+    // 构造一条真实的 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（JSON ext 帧：DzFrameHeader +
+    // DzExtFrameHeader + JSON payload），与 `platform::write_ext_json` 的布局一致。
+    // 先分配编号再构造帧：`request_id` 必须与在途登记的键一致，否则回调永远不会兑现
+    // （这正是本用例要证伪的那类接线错误）。
+    const int64_t request_id = service_->batch_cancel_service().allocate_request_id();
+    ASSERT_GT(request_id, 0);
+
+    dztrader::platform::DzBatchCancelRsp rsp;
+    rsp.request_id = request_id;
+    rsp.account_id = "ACC1";
+    rsp.instrument_id = "rb2601";
+    rsp.matched = 5;
+    rsp.accepted = 3;
+    rsp.skipped = 2;
+
+    const std::string payload = nlohmann::json(rsp).dump();
+    const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+    std::vector<std::byte> frame(ext_header_size + payload.size());
+    auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+    header->frame_size = static_cast<uint32_t>(frame.size());
+    header->frame_type = DZ_FRAME_TD_BATCH_CANCEL_RSP;
+    auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+    ext->data_size = static_cast<uint32_t>(payload.size());
+    std::memcpy(frame.data() + ext_header_size, payload.data(), payload.size());
+
+    // 登记在途请求（与 REST 端点同一条路径）。
+    BatchCancelOutcome outcome;
+    bool settled = false;
+    ASSERT_TRUE(service_->batch_cancel_service().begin(
+        request_id, [&outcome, &settled](BatchCancelOutcome result) {
+            outcome = std::move(result);
+            settled = true;
+        }));
+
+    router_.dispatch(shm::FrameView(frame.data()));
+
+    ASSERT_TRUE(settled) << "the RSP frame must reach the pending request through the router";
+    EXPECT_EQ(outcome.kind, BatchCancelOutcome::Kind::Ok);
+    EXPECT_EQ(outcome.rsp.matched, 5);
+    EXPECT_EQ(outcome.rsp.accepted, 3);
+    EXPECT_EQ(outcome.rsp.skipped, 2);
+    EXPECT_EQ(service_->batch_cancel_service().pending_count(), 0u);
+}
+
+TEST_F(TdDomainServiceTest, BatchCancelReqFrameIsIgnoredByDomainService) {
+    // REQ 帧是 dzweb **发出**的，域服务不消费它。若误注册会导致「自己发的请求把自己兑现」，
+    // 这条钉住「只注册 RSP」。
+    dztrader::platform::DzBatchCancelReq req;
+    req.account_id = "ACC1";
+    req.request_id = 7;
+    const std::string payload = nlohmann::json(req).dump();
+    const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+    std::vector<std::byte> frame(ext_header_size + payload.size());
+    auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+    header->frame_size = static_cast<uint32_t>(frame.size());
+    header->frame_type = DZ_FRAME_TD_BATCH_CANCEL_REQ;
+    auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+    ext->data_size = static_cast<uint32_t>(payload.size());
+    std::memcpy(frame.data() + ext_header_size, payload.data(), payload.size());
+
+    bool settled = false;
+    const int64_t request_id = service_->batch_cancel_service().allocate_request_id();
+    ASSERT_TRUE(service_->batch_cancel_service().begin(
+        request_id, [&settled](BatchCancelOutcome) { settled = true; }));
+    const std::size_t before = service_->batch_cancel_service().pending_count();
+
+    EXPECT_NO_THROW(router_.dispatch(shm::FrameView(frame.data())));
+
+    EXPECT_FALSE(settled) << "the REQ frame must not settle anything";
+    EXPECT_EQ(service_->batch_cancel_service().pending_count(), before)
+        << "the REQ frame must not touch the pending table";
 }
 
 }  // namespace

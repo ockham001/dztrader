@@ -21,6 +21,9 @@ import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
+import { ApiTimeoutError } from '@/api/client'
+import { tdApi } from '@/api/td'
+import { useToastStore } from '@/stores/toast'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
@@ -43,9 +46,10 @@ import {
   toggleTdListAccount,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import type { TdOrderRow } from '@/types/api'
+import type { TdBatchCancelResponse, TdOrderRow } from '@/types/api'
 
 const store = useTdOrdersStore()
+const toast = useToastStore()
 const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
 
 /**
@@ -195,6 +199,77 @@ function openCancelDialog(row: TdOrderRow): void {
   cancelDialog.open(row)
 }
 
+// ===== 批量撤单（合规 5.5.2 / #586 / 契约 rest §2.9.15）=====
+
+/** 批量撤单进行中（请求是同步等计数的，最长 5s，按钮必须锁住防重复提交）。 */
+const batchCancelRunning = ref(false)
+/** 上一次批量撤单的结果（展示「已受理 n 笔 / 已跳过 m 笔」，这是合规留证物要的形态）。 */
+const batchCancelResult = ref<TdBatchCancelResponse | null>(null)
+/** 上一次批量撤单的失败文案（null = 无错误）。 */
+const batchCancelError = ref<string | null>(null)
+
+/**
+ * 批量撤单入口可用性。
+ *
+ * 契约要求范围**按条件**（账户 + 可选合约），而本页的两个条件来源是：
+ * - 账户：当前账户筛选。未筛选（= 全部在线账户）时**不提供**批量撤单——那会一次撤掉所有
+ *   在线账户的委托，误触代价过大，也不是留证物要求的形态（截图要按账户/按合约）。
+ * - 合约：本页没有合约筛选控件，因此批量撤单在合约维度退化为「该账户全部合约」。
+ *   按合约撤由风控页（#587）承载，那里有明确的合约输入。
+ *
+ * 因此这里的可用条件 = 恰好选中一个账户。这比「按当前筛选里的 N 个账户逐个撤」更安全：
+ * 后者会发出 N 次请求，任一次失败都会让「已受理几笔」变成一段难读的拼接。
+ */
+const batchCancelAccount = computed<string | null>(() => {
+  const selected = [...store.accountFilter]
+  return selected.length === 1 ? selected[0] : null
+})
+
+const batchCancelAvailable = computed<boolean>(() => (
+  !batchCancelRunning.value && batchCancelAccount.value !== null
+))
+
+const batchCancelTitle = computed<string>(() => {
+  if (batchCancelRunning.value) return '批量撤单进行中'
+  if (batchCancelAccount.value === null) {
+    return '先筛成单个账户（全选状态下不提供批量撤单：会一次撤掉所有在线账户的委托）'
+  }
+  return `批量撤单：撤掉账户 ${tdAccounts.displayName(batchCancelAccount.value)} 的全部可撤委托`
+})
+
+async function openBatchCancel(): Promise<void> {
+  const account = batchCancelAccount.value
+  if (account === null || batchCancelRunning.value) return
+  batchCancelRunning.value = true
+  batchCancelError.value = null
+  batchCancelResult.value = null
+  try {
+    batchCancelResult.value = await tdApi.batchCancel({ account_id: account })
+    // 撤单请求已发出：让列表尽快反映状态变化。不做即时本地改写——台账口径由 td 与
+    // `td_order_report` 决定，前端不得据 `accepted` 把行标成已撤（契约 §2.9.15）。
+    toast.success(
+      `批量撤单已受理 ${batchCancelResult.value.accepted} 笔，跳过 ${batchCancelResult.value.skipped} 笔`,
+    )
+  } catch (err) {
+    // **「结果不明」与「失败」必须分开**（契约 rest §1 写端点超时规则 / §2.9.15）：
+    // 三种情形都属于「结果不明」而不是失败——
+    // 1. 504：服务端等 td 的计数响应超时（请求可能已经发出去了）；
+    // 2. `ApiTimeoutError`：**客户端** 10s 超时，且它刻意不带 status（见 api/client.ts 的
+    //    注释：给它编个状态码会让 UI 敢断言「没受理」）；
+    // 3. 无 status 的其它错误：网络中断 / 服务端不可达——请求可能已到达服务端。
+    // 这三者都**不得**说成「失败」，否则用户会手动重试，而本端点不幂等（重试会对同一批
+    // 委托重复发撤单请求）。
+    const status = (err as { status?: number } | null)?.status
+    const unconfirmed = status === 504 || status === undefined || err instanceof ApiTimeoutError
+    batchCancelError.value = unconfirmed
+      ? '批量撤单结果未确认，请查看委托列表确认'
+      : '批量撤单失败，请稍后重试'
+    toast.error(batchCancelError.value)
+  } finally {
+    batchCancelRunning.value = false
+  }
+}
+
 onMounted(() => {
   void store.init()
 })
@@ -265,6 +340,19 @@ watch(accountOptions, options => {
           :disabled="store.loading"
           @click="refresh"
         >刷新</button>
+        <!-- 批量撤单（合规 5.5.2 / #586 / 契约 rest §2.9.15）：仅 admin，与行内撤单同条件。
+             范围**按条件**（账户），不是勾选集合——契约明确不提供 order_id 数组形态。
+             本页没有合约筛选控件，因此合约维度退化为「该账户全部合约」；按合约撤由风控页
+             （#587）承载，那里有明确的合约输入。 -->
+        <button
+          v-if="canCancel"
+          class="ds-btn ds-btn--danger-subtle ds-btn--sm"
+          type="button"
+          :disabled="!batchCancelAvailable"
+          :title="batchCancelTitle"
+          data-test="td-batch-cancel"
+          @click="openBatchCancel"
+        >批量撤单</button>
       </div>
     </div>
 
@@ -280,6 +368,39 @@ watch(accountOptions, options => {
     </div>
 
     <div v-if="store.error" class="td-orders__error" role="alert">{{ store.error }}</div>
+
+    <!-- 批量撤单结果（合规 5.5.2 留证物要求「已受理 n 笔 / 已跳过 m 笔」）：
+         这不是 toast，是**常驻**的结果区——验收方要能截图，而 toast 会自己消失。
+         `skipped` 必须标注为「已结束，无需撤」而不是失败：跳过是正常竞态（委托已成交/已撤）。 -->
+    <div
+      v-if="batchCancelResult"
+      class="td-orders__degraded"
+      role="status"
+      data-test="td-batch-cancel-result"
+    >
+      <span>
+        批量撤单：已受理 {{ batchCancelResult.accepted }} 笔 / 已跳过
+        {{ batchCancelResult.skipped }} 笔（已结束，无需撤）
+        <template v-if="batchCancelResult.failed > 0">
+          · 发送失败 {{ batchCancelResult.failed }} 笔
+        </template>
+        <template v-if="batchCancelResult.leg_failed > 0">
+          · 失败 leg {{ batchCancelResult.leg_failed }} 条
+        </template>
+      </span>
+      <button
+        class="ds-btn ds-btn--tertiary ds-btn--sm"
+        type="button"
+        data-test="td-batch-cancel-dismiss"
+        @click="batchCancelResult = null"
+      >关闭</button>
+    </div>
+    <div
+      v-if="batchCancelError"
+      class="td-orders__error"
+      role="alert"
+      data-test="td-batch-cancel-error"
+    >{{ batchCancelError }}</div>
 
     <div class="td-orders__table">
       <div class="td-orders__header">

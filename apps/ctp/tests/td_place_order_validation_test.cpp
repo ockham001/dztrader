@@ -1085,6 +1085,133 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
 }
 
 // ============================================================================
+// 暂停交易（合规文档 5.5.1 条 / #586 / ADR 0070 决策 7）
+//
+// AC 的两条关键行为在这里钉住（纯函数层只钉「输入 → 有效值」，见 td_api_pure_test）：
+// 1. 暂停后**新报单**被本地拒（错误可读 + 委托确实没发出去，ADR 0070 决策 5 的双重证据）；
+// 2. 暂停**不拦撤单** —— 这是刻意的行为差异，也是本票唯一会被误读成缺陷的地方。
+//
+// 为什么必须在会话级测：`place_order` 的暂停分支在 `is_ready()` 之后、风控之前，纯函数层
+// 看不到「钩子被调用了几次」——「暂停时一单都没发出去」只有钩子能证明。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectsNewOrderLocally) {
+    enter_ready_with_instrument();
+    session_->set_trading_paused(true);
+
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/601));
+    flush_persist();
+
+    // 双重证据之一：委托确实没发出去（钩子零调用）。只断言有 REJECTED 回报是恒真的
+    // （未注入钩子时也会产生），因此这一条是核心判据。
+    EXPECT_TRUE(sent_orders_.empty())
+        << "a paused account must not send any order insert to the counter";
+
+    // 双重证据之二：拒单回报可见且原因可读（ADR 0070 决策 5「错误提示及下单失败截图」）。
+    const auto frames = read_frames();
+    ASSERT_EQ(frames.size(), 1u) << "exactly one reject report, no other frame";
+    const shm::FrameView view(frames.front().get());
+    ASSERT_EQ(view.type(), DZ_FRAME_ORDER_REPORT);
+    const auto& rpt = view.payload<DzOrderReport>();
+    EXPECT_EQ(rpt.status, DZ_ORDER_REJECTED);
+    EXPECT_EQ(rpt.order_id, 601);
+    EXPECT_NE(std::string(rpt.remark).find("暂停"), std::string::npos)
+        << "the reject reason must say the account is paused, got: " << rpt.remark;
+    // 暂停不是风控拦截：不得写 RISK_REJECT（那是拦截规则的举证面，ADR 0070 决策 8）。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+    EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
+}
+
+TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
+    // **本票唯一最容易被误读成缺陷的行为**（ADR 0070 决策 7）：暂停只拦报单、不拦撤单。
+    // 理由：暂停的目的是应急处置，而应急时往往更需要撤单来降低敞口——一起拦掉会在最需要
+    // 降风险的时刻堵死唯一手段。
+    //
+    // 判据：暂停后先下一单（被拒），再对一笔**已发出**的委托撤单，撤单必须仍然发出去。
+    // 为了让「已发出的委托」存在，先在未暂停时下一单，再暂停，再撤。
+    enter_ready_with_instrument();
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/602));
+    flush_persist();
+    ASSERT_EQ(sent_orders_.size(), 1u) << "the first order must go out before pausing";
+
+    session_->set_trading_paused(true);
+    ASSERT_TRUE(session_->trading_paused());
+
+    // 暂停状态下的新报单：被拒（与上一个用例同判据，这里只是建立前提）。
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/603));
+    flush_persist();
+    EXPECT_EQ(sent_orders_.size(), 1u) << "the paused order must not be sent";
+
+    // 撤单：必须发出。`cancel_order` 刻意不看 `trading_paused_`（实现处的注释说明了理由）。
+    //
+    // 两处准备缺一不可（缺任一处这条用例会退化成「撤单本来就失败」的假绿）：
+    // 1. **撤单定位上下文**：`place_order` 只登记 `order_ref` / `exchange_id` /
+    //    `instrument_id` + 本会话的 front/session。本夹具不跑登录响应，front/session 恒 0，
+    //    且没有柜台回报带来 `order_sys_id` → 方式 A 与方式 B 都不可用，撤单会以
+    //    「no_usable_locator」本地失败。用生产同款注入口补一条方式 B 的完整定位
+    //    （`td_cancel_order_test` 也是这么造的）。
+    // 2. **撤单发送钩子**：本夹具默认只注入报单钩子，`api_` 为空时撤单会以「执行环境缺失」
+    //    本地失败（`PartiallySent`）。
+    session_->seed_cancel_context_for_test(
+        /*order_id=*/602, CancelContext{.order_ref = "000000000001",
+                                        .exchange_id = "CFFEX",
+                                        .instrument_id = "IF2506",
+                                        .front_id = 11,
+                                        .session_id = 22});
+    int cancel_sent = 0;
+    session_->set_order_action_send_hook(
+        [&cancel_sent](CThostFtdcInputOrderActionField&, int /*request_id*/) {
+            ++cancel_sent;
+            return 0;
+        });
+    const CancelOutcome outcome = session_->cancel_order(602);
+    EXPECT_EQ(outcome, CancelOutcome::AllSent)
+        << "cancel must still go out while trading is paused";
+    EXPECT_EQ(cancel_sent, 1) << "the cancel request must actually reach the send point";
+}
+
+TEST_F(TdPlaceOrderValidationTest, TradingResumeAllowsOrderAgain) {
+    // 暂停是可逆的（「盘中可改」的另一半）：恢复后下一笔立即生效，不需要重登。
+    enter_ready_with_instrument();
+    session_->set_trading_paused(true);
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/604));
+    flush_persist();
+    EXPECT_TRUE(sent_orders_.empty());
+
+    session_->set_trading_paused(false);
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/605));
+    flush_persist();
+    ASSERT_EQ(sent_orders_.size(), 1u) << "orders must go out again after resuming";
+}
+
+TEST_F(TdPlaceOrderValidationTest, SessionStartsUnpausedAndOnlyRejectsAfterPausing) {
+    // 会话成员的默认值是 false（未暂停），与 `AccountConfig::trading_paused` 的默认一致。
+    //
+    // 这条用例钉住的是「默认不误伤」：若默认改成 true，任何漏下发配置的路径都会让账户登进来
+    // 就拒单——显眼但会掩盖真正的接线缺陷（每个夹具也得先清一次才能下单，那会让「这个用例
+    // 是否关心暂停」变得不可读）。**fail-closed 的保护在配置层**：`effective_trading_paused`
+    // 对「配置里找不到该账户」返回暂停，见 td_api_pure_test。
+    ASSERT_FALSE(session_->trading_paused());
+    enter_ready_with_instrument();
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/606));
+    flush_persist();
+    ASSERT_EQ(sent_orders_.size(), 1u) << "an unpaused session must send normally";
+
+    // 显式暂停后才拒（与 TradingPausedRejectsNewOrderLocally 同判据，此处只需确认状态切换生效）。
+    session_->set_trading_paused(true);
+    session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
+                                   /*order_id=*/607));
+    flush_persist();
+    EXPECT_EQ(sent_orders_.size(), 1u) << "the paused order must not be sent";
+}
+
+// ============================================================================
 // #580/#581: AUTO 从配置到回报的完整路径（单 leg 与多 leg 都在这里）
 //
 // 与纯函数层的分工：`td_order_plan_test` 钉「按顺序表该拆出什么」（含默认顺序、塌缩、边界）；

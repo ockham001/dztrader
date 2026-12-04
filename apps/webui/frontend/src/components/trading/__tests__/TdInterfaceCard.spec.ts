@@ -843,7 +843,7 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(tdApi.logoutAccount).toHaveBeenCalledWith('account_001')
   })
 
-  it('会话与配置动作同处「操作」列：登录 → 登出 │ 编辑 → 启停 → 删除（#509）', async () => {
+  it('会话与配置动作同处「操作」列：登录 → 登出 │ 编辑 → 启停 → 暂停交易 → 删除（#509/#586）', async () => {
     const store = await prepare()
     const { wrapper } = mountCard(store)
 
@@ -856,12 +856,18 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
       'td-logout-account_001',
       'td-edit-account_001',
       'td-toggle-account_001',
+      // 暂停交易（合规 5.5.1 / #586）：**紧挨启停**——两者是最容易被混为一谈的一对，
+      // 放在一起才能让用户/验收方看出它们是两个不同的开关（启停拦连接、暂停拦报单）。
+      'td-toggle-paused-account_001',
       'td-remove-account_001',
     ])
-    // 会话两键 = 文字按钮（与 md LoginPanel 同变体）；配置三键 = 图标按钮
+    // 会话两键 = 文字按钮（与 md LoginPanel 同变体）；配置图标三键（编辑/启停/删除）
     expect(buttons[0].classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--primary']))
     expect(buttons[1].classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--danger-subtle']))
-    for (const icon of buttons.slice(2)) expect(icon.classes()).toContain('ds-btn--icon')
+    for (const index of [2, 3, 5]) expect(buttons[index].classes()).toContain('ds-btn--icon')
+    // 暂停交易是**文字**按钮：应急处置入口，验收方要一眼认出并截图（ADR 0070 决策 1）
+    expect(buttons[4].classes()).not.toContain('ds-btn--icon')
+    expect(buttons[4].text()).toBe('暂停交易')
     // 两组之间的 1px 分隔存在；状态列只剩 StatusIndicator（不再放会话按钮，避免该列撑成多行）
     expect(cells[5].find('.td-card__actions-divider').exists()).toBe(true)
     expect(cells[2].findAll('button')).toHaveLength(0)
@@ -879,6 +885,59 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { enabled: false })
     expect(successSpy).toHaveBeenCalledWith(
       expect.stringContaining('等待交易接口回报配置') as unknown as string)
+  })
+
+  // ===== 暂停交易（合规 5.5.1 / #586 / 契约 td-config §2.2）=====
+
+  it('暂停交易走 UpdateAccount 的 {trading_paused}，不碰 enabled', async () => {
+    const store = await prepare()
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-toggle-paused-account_001"]').trigger('click')
+    await flushPromises()
+
+    // **两个开关是不同字段**（ADR 0070 决策 7）：暂停只改 trading_paused。
+    // 若误发 enabled，用户看到的是「账户被禁用」，会话会被拒——与暂停的语义完全相反。
+    expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { trading_paused: true })
+    const body = vi.mocked(tdApi.updateAccount).mock.calls[0][1]
+    expect(body).not.toHaveProperty('enabled')
+  })
+
+  it('暂停中的账户：行上显示「暂停交易」徽章，按钮改为「恢复交易」', async () => {
+    // 徽章是「这个账户为什么下不进单」的唯一答案（不在行上就无法自查）。
+    // 文案用「暂停交易」而不是「已停用」：会话仍在线、撤单仍可用。
+    const store = await prepare()
+    store.applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{
+        account_id: 'account_001', enabled: true, trading_paused: true,
+        risk_control_enabled: false, ext: { broker_id: '9999', password: '****' },
+      }],
+      ext: {},
+    })
+    const { wrapper } = mountCard(store)
+    await flushPromises()
+
+    const badge = wrapper.find('[data-test="td-account-paused"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('暂停交易')
+    const button = wrapper.find('[data-test="td-toggle-paused-account_001"]')
+    expect(button.text()).toBe('恢复交易')
+  })
+
+  it('暂停成功提示说明「撤单不受影响」（这个差异必须讲清，否则会被当成缺陷）', async () => {
+    // 票面原话：暂停只拦报单、不拦撤单，这个行为差异要在 UI 文案里讲清楚，
+    // 否则验收方可能以为「暂停了还能撤单」是缺陷。
+    const store = await prepare()
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const successSpy = vi.spyOn(useToastStore(), 'success')
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-toggle-paused-account_001"]').trigger('click')
+    await flushPromises()
+
+    expect(successSpy).toHaveBeenCalledWith(expect.stringContaining('撤单不受影响') as unknown as string)
   })
 
   it('progress 中间态（current < max）登出可点 = 强制中断，登录禁用（ADR 0051）', async () => {

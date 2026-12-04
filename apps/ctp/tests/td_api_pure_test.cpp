@@ -443,6 +443,123 @@ TEST(EffectiveRiskEnabledTest, FollowsConfigOpWrites) {
     EXPECT_FALSE(effective_risk_enabled(cfg, "a1"));
 }
 
+// ============================================================================
+// 暂停交易（合规文档 5.5.1 条 / #586 / ADR 0070 决策 7）
+//
+// 三个判据（对应票面 AC）：
+// 1. 账户级 bool 存在且**盘中可改** → `SetTradingPaused` 的 `requires_idle` 为 false
+//    （见 RequiresIdleTest）、默认 false（暂停是异常态，不能让默认值把账户关进暂停里）；
+// 2. `UpdateAccount` 字段级 merge 里也支持（REST §2.9.7 的前端路径走它）；
+// 3. 「输入 → 有效值」的缺省方向与风控**相反**（找不到账户 = 暂停，fail-closed）。
+// 拦截行为本身（只拦报单、不拦撤单）由 `td_place_order_validation_test` 的会话级用例覆盖。
+// ============================================================================
+
+TEST(ApplyConfigOpTest, SetTradingPausedTogglesAccountFlag) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    // 默认 false：暂停是异常态，新账户不该一上来就拒单。
+    ASSERT_FALSE(cfg.accounts[0].trading_paused);
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetTradingPaused, {{"account_id", "a1"}, {"paused", true}}));
+    EXPECT_TRUE(cfg.accounts[0].trading_paused);
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetTradingPaused, {{"account_id", "a1"}, {"paused", false}}));
+    EXPECT_FALSE(cfg.accounts[0].trading_paused);
+}
+
+TEST(ApplyConfigOpTest, SetTradingPausedUnknownIdIsRejectedAndLeavesConfigUnchanged) {
+    // 契约 td-config §7：op 目标不存在属校验失败。停不到目标却不报错，用户会以为账户已
+    // 暂停——对一个**应急止损**开关，这个方向的静默失败比拒绝更危险。
+    //
+    // （与同族 `SetAccountEnabled` 的宽松口径不同，见实现处注释：新 op 照契约把两个字段都
+    // 当必填，旧 op 的静默 no-op 是既有行为，不在本票改动范围。）
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    cfg.accounts.push_back(make_account("a2"));
+    cfg.accounts[0].trading_paused = true;
+    auto req =
+        make_req(TdConfigOp::SetTradingPaused, {{"account_id", "missing"}, {"paused", false}});
+    EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+    EXPECT_EQ(cfg.accounts.size(), 2u);
+    EXPECT_TRUE(cfg.accounts[0].trading_paused);  // 未被误改
+    EXPECT_FALSE(cfg.accounts[1].trading_paused);
+}
+
+TEST(ApplyConfigOpTest, SetTradingPausedMissingPausedIsRejected) {
+    // `paused` 是必填（契约 §2.1 的 `paused`*）。缺它时**不得**静默 no-op：调用方会以为
+    // 发出去的请求生效了，而去事实是账户的暂停态一点没变（`SetProductRules` 拒绝静默缺参的
+    // 同一条理由）。也**不得**静默当成「恢复交易」——那会在应急时反向执行。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    cfg.accounts[0].trading_paused = true;
+    auto req = make_req(TdConfigOp::SetTradingPaused, {{"account_id", "a1"}});
+    EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+    EXPECT_TRUE(cfg.accounts[0].trading_paused) << "a rejected op must not change state";
+}
+
+TEST(ApplyConfigOpTest, SetTradingPausedMissingAccountIdIsRejected) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    auto req = make_req(TdConfigOp::SetTradingPaused, {{"paused", true}});
+    EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+    EXPECT_FALSE(cfg.accounts[0].trading_paused);
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountMergesTradingPaused) {
+    // REST §2.9.7 的前端路径是 `UpdateAccount`（body 是它的 params 子集），不是
+    // `SetTradingPaused` op。两条路径都必须能改暂停开关，否则「前端点了没生效」。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    ASSERT_FALSE(cfg.accounts[0].trading_paused);
+    apply_config_op(
+        cfg, make_req(TdConfigOp::UpdateAccount, {{"account_id", "a1"}, {"trading_paused", true}}));
+    EXPECT_TRUE(cfg.accounts[0].trading_paused);
+    // 字段级 merge：没带 trading_paused 的 UpdateAccount 不得把它清成 false。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::UpdateAccount, {{"account_id", "a1"}, {"account_name", "改名"}}));
+    EXPECT_TRUE(cfg.accounts[0].trading_paused);
+}
+
+TEST(ApplyConfigOpTest, AddAccountDefaultsTradingPausedFalse) {
+    // `AddAccount` 选填：缺省 false（与 `enabled` 缺省 true 不同——暂停是异常态）。
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::AddAccount, {{"account_id", "a1"}}));
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_FALSE(cfg.accounts[0].trading_paused);
+    // 显式给了就生效（导入配置时恢复暂停态）。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::AddAccount, {{"account_id", "a2"}, {"trading_paused", true}}));
+    ASSERT_EQ(cfg.accounts.size(), 2u);
+    EXPECT_TRUE(cfg.accounts[1].trading_paused);
+}
+
+TEST(EffectiveTradingPausedTest, MissingAccountIsPausedFailClosed) {
+    // **缺省方向与 effective_risk_enabled 相反**（实现处的注释说明了理由）：暂停是应急止损，
+    // 状态不明时假定「未暂停」会把本该拦下的单发出去——那是本能力唯一不可接受的失败方向。
+    // 风控的 false 是安全的中性值（找不到账户说明这条委托本来就会被更早的归属路由拦掉）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("on"));
+    cfg.accounts.back().trading_paused = true;
+    cfg.accounts.push_back(make_account("off"));
+    EXPECT_TRUE(effective_trading_paused(cfg, "on"));
+    EXPECT_FALSE(effective_trading_paused(cfg, "off"));
+    EXPECT_TRUE(effective_trading_paused(cfg, "missing"));
+    EXPECT_TRUE(effective_trading_paused(cfg, ""));
+}
+
+TEST(EffectiveTradingPausedTest, FollowsConfigOpWrites) {
+    // 配置 op 是唯一写入路径：改完立即对下一笔下单生效（盘中可改）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    ASSERT_FALSE(effective_trading_paused(cfg, "a1"));
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetTradingPaused, {{"account_id", "a1"}, {"paused", true}}));
+    EXPECT_TRUE(effective_trading_paused(cfg, "a1"));
+    apply_config_op(
+        cfg, make_req(TdConfigOp::SetTradingPaused, {{"account_id", "a1"}, {"paused", false}}));
+    EXPECT_FALSE(effective_trading_paused(cfg, "a1"));
+}
+
 // 契约 auto-login 迁移完成: AddSchedule/RemoveSchedule/SetAutoLogin op 已移除,
 // 排程单一真相源为 SET/RTN_AUTO_LOGIN 帧 (见 td_api_scheduled.cpp / auto_login_config_)
 // ADR 0065: SetAccountCurrency op 已删除——账户币种不属平台配置，无该 op 可测。
@@ -714,6 +831,10 @@ TEST(RequiresIdleTest, OtherOpsDoNotRequireIdle) {
     EXPECT_FALSE(requires_idle(TdConfigOp::SetQryIntervals, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountEnabled, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetAccountRiskControl, nlohmann::json::object()));
+    // 暂停交易（#586 / 契约 td-config §2.1）：只改一个 bool，不碰连接参数 → 盘中可改。
+    // 这条 AC（「账户级暂停开关存在，盘中可改」）的机械判据就在这里：把它放进
+    // requires_idle 的 true 分支会让暂停在会话活跃时被拒——而那恰好是应急时唯一的使用场景。
+    EXPECT_FALSE(requires_idle(TdConfigOp::SetTradingPaused, nlohmann::json::object()));
     // 三层规则 op 属盘中可改（ADR 0068 决策 13：只管下一笔下单，不碰连接参数）。
     EXPECT_FALSE(requires_idle(TdConfigOp::SetProductRules, nlohmann::json::object()));
     EXPECT_FALSE(requires_idle(TdConfigOp::SetInstrumentRules, nlohmann::json::object()));

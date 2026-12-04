@@ -874,5 +874,70 @@ TEST_F(TdConfigTest, ComplianceThresholdsSurviveSaveLoadRoundTrip) {
     EXPECT_EQ(loaded.accounts[0].compliance_thresholds, cfg.accounts[0].compliance_thresholds);
 }
 
+TEST_F(TdConfigTest, TradingPausedSurvivesSaveLoadRoundTrip) {
+    // 暂停交易开关必须持久化（#586 / 契约 td-config §2.2）：应急时设了暂停，进程重启后
+    // 若静默变回「未暂停」，账户就会在无人注意时恢复报单——这与本开关的目的完全相反。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.accounts[0].trading_paused = true;
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    cfg.save(path_);
+    const TdConfig loaded = TdConfig::load(path_);
+    ASSERT_EQ(loaded.accounts.size(), 1u);
+    EXPECT_TRUE(loaded.accounts[0].trading_paused);
+}
+
+TEST_F(TdConfigTest, TradingPausedDefaultsToFalseWhenKeyAbsentFromFile) {
+    // 老配置文件里**根本没有**该键 → 默认 false（未暂停）。
+    //
+    // 必须手写一份不带该键的 JSON 才能证伪（先 `cfg.save()` 再 load 的写法恒真：
+    // `NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT` 会把该字段序列化出去，读回来的文件
+    // 一定带这个键，删掉成员默认值也照绿——unit-test-standard §1.1 的失效形态）。
+    //
+    // 默认值必须与 `enabled` 的 `true` 相反：暂停是异常态，读一个没有该键的老配置不该把
+    // 账户关进暂停里。
+    write_json(R"({
+        "qry_min_interval_ms": 1100,
+        "accounts": [{
+            "account_id": "00001",
+            "enabled": true,
+            "ext": {"broker_id": "9999", "password": "pw"}
+        }],
+        "ext": {}
+    })");
+    const TdConfig loaded = TdConfig::load(path_);
+    ASSERT_EQ(loaded.accounts.size(), 1u);
+    EXPECT_FALSE(loaded.accounts[0].trading_paused)
+        << "an old config without the key must not read back as paused";
+}
+
+TEST_F(TdConfigTest, ValidateRejectsNonBooleanTradingPausedFromFile) {
+    // 契约 td-config §7：`trading_paused` 非 bool 按「内容非法」拒绝，**不静默转 false**——
+    // 把「配了非 bool」当成「恢复交易」会在应急时反向执行。
+    //
+    // 判据走**文件加载**路径（不是 op 补丁）：手改配置文件是生产上真实存在的入口
+    // （契约 §5「手工修改配置文件可绕过平台校验，属用户自担风险」），因此这条必须由
+    // 解码或校验挡住，而不是只在 `SetTradingPaused` 里判。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    cfg.save(path_);
+    // 手改：把 trading_paused 换成字符串。
+    nlohmann::json raw;
+    {
+        std::ifstream in(path_);
+        ASSERT_TRUE(in.good());
+        in >> raw;
+    }
+    raw["td"]["accounts"][0]["trading_paused"] = "yes";
+    {
+        std::ofstream out(path_);
+        ASSERT_TRUE(out.good());
+        out << raw.dump(2) << std::endl;
+    }
+    // nlohmann 的类型化解码会抛 type_error（不是静默取默认值），这正是我们想要的失败可见性。
+    EXPECT_THROW((void)TdConfig::load(path_), std::exception);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

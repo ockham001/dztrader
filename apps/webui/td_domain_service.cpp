@@ -145,6 +145,18 @@ void TdDomainService::register_handlers(FrameRouter& router) {
         const DzAccountStatus status = view.payload<DzAccountStatus>();
         post([this, status]() { on_account_status(status); });
     });
+    // 批量撤单 RSP 是 **JSON ext 帧**（不是 struct payload），因此用 register_json 而不是
+    // register_raw：decode 在监听线程、handler 投递到 IO 线程。RSP 必须在 IO 线程兑现
+    // 在途回调（与 REST 回调同线程，见 batch_cancel_service.h 的线程语义）。
+    router.register_json<dztrader::platform::DzBatchCancelRsp>(
+        DZ_FRAME_TD_BATCH_CANCEL_RSP, /*has_instance_id=*/false,
+        [this](const std::string&, const dztrader::platform::DzBatchCancelRsp& rsp) {
+            on_batch_cancel_rsp(rsp);
+        });
+}
+
+void TdDomainService::on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp) {
+    batch_cancel_.complete(rsp);
 }
 
 void TdDomainService::post(std::function<void()> task) { router_.poster()(std::move(task)); }

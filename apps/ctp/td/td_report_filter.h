@@ -164,6 +164,25 @@ public:
     /// 形状一致，消费方（`apply_position_query` 的冻结重建）不需要区分来源。
     [[nodiscard]] std::vector<OrderRecord> active_orders(int32_t trading_day) const;
 
+    /// 当日**落入批量撤单范围**的父单 `order_id` 列表（升序，天然去重）。
+    ///
+    /// 批量撤单（#586 / 合规文档 5.5.2 条）的**唯一范围来源**：范围按条件而非勾选。
+    /// 三条件过滤后**不按终态筛**——终态的父单必须留在范围里，否则「已跳过 m 笔」永远是 0，
+    /// 而留证物要求的正是「已受理 n 笔 / 已跳过 m 笔」这对数字（用户需要知道有多少笔
+    /// 已经结束、无需再撤）。终态判定由调用方逐父单做（`cancel_parent_legs` 返回
+    /// `candidates == 0` 即「全部 leg 已终态」）。
+    ///
+    /// 过滤条件：
+    /// - 交易日相符（跨日残留行不属于本日批量撤单的范围）；
+    /// - `instrument_id` 非空时按合约过滤；
+    /// - **排除外部单**（`is_external`）：td 不为它们登记撤单定位上下文，收进范围会让它们
+    ///   落进「已跳过」，用户会以为「已结束」，而真实原因是「不是本平台下的单」。
+    ///
+    /// @param trading_day 交易日（`DzDate` 距纪元天数）
+    /// @param instrument_id 合约过滤；空串 = 不过滤（该账户全部合约）
+    [[nodiscard]] std::vector<int64_t> parents_in_batch_cancel_scope(
+        int32_t trading_day, const std::string& instrument_id) const;
+
     /// 该父单当前**未终态 leg** 的归一化 `order_ref` 列表（登记顺序 = 发单顺序）。
     ///
     /// 撤单（#583 / ADR 0067 决策 5）的唯一候选来源：撤父单 = 对这里每个 leg 各发一次

@@ -48,6 +48,19 @@ const AccountConfig* find_account_in(const TdConfig& cfg, const std::string& acc
 /// 因此本函数是该布尔到拦截行为的唯一来源。
 bool effective_risk_enabled(const TdConfig& cfg, const std::string& account_id);
 
+/// 账户级暂停交易开关 → 有效值（合规文档 5.5.1 条「限制账号交易权限」，[#586] / ADR 0070 决策 7）。
+///
+/// `true` 时该账户的**新报单**在 `AccountSession::place_order` 本地被拒（推
+/// `ORDER_REPORT(Rejected)`，不写 `RISK_REJECT`）；**撤单不受影响**。
+///
+/// **为什么也抽成纯函数**：与 {@link effective_risk_enabled} 同理——「输入 → 有效值」的映射
+/// 若分散在 `TdApi`（构造需要真通道与线程）里，「改了开关但拒单仍按旧值」只能靠读代码确认。
+/// 它比风控那条更需要测试：这条路径唯一的证据是「暂停后单仍然下得去/下不去」。
+///
+/// @note 缺省方向与风控**相反**：配置里找不到该账户 → `true`（暂停，fail-closed）。
+///   暂停是应急止损，状态不明时假定未暂停会把本该拦下的单发出去。
+bool effective_trading_paused(const TdConfig& cfg, const std::string& account_id);
+
 /// 会话是否已终止、应被主循环拆除 (#495 / ADR 0059 决策 7)。
 ///
 /// 连接超时是唯一「会话对象还在、状态机已回 `Idle`」的组合：不拆掉它，下一次 `TD_CONNECT`

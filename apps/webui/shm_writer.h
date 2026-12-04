@@ -5,7 +5,8 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
-#include <dztrader/core/core_struct.h>  // DzOrderReq / DzOrderCancelReq（basic 帧 payload）
+#include <dztrader/core/core_struct.h>          // DzOrderReq / DzOrderCancelReq（basic 帧 payload）
+#include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq（JSON ext 帧 payload）
 #include <dztrader/shm/writer.h>
 #include <dztrader/platform/process.h>
 
@@ -119,6 +120,13 @@ public:
     /// 返回 true = 已写入事件通道（不表示柜台已接受撤单；结果 = 异步 `ORDER_REPORT` 转已撤，
     /// 无独立确认帧）。
     bool write_td_order_cancel_req(const DzOrderCancelReq& req);
+
+    /// 写批量撤单请求帧 `DZ_FRAME_TD_BATCH_CANCEL_REQ`（契约 td-order「批量撤单」/ rest
+    /// §2.9.15）：JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id`
+    /// 归属过滤）。`request_id` 由调用方生成（关联 RSP 键）。
+    /// 返回 true = 已写入事件通道（不表示撤单已受理；计数经 `DZ_FRAME_TD_BATCH_CANCEL_RSP`
+    /// 异步回来，见 `BatchCancelService`）。
+    bool write_td_batch_cancel_req(const platform::DzBatchCancelReq& req);
 
     bool is_ready() const { return event_writer_ != nullptr; }
 

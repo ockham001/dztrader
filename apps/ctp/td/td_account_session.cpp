@@ -1372,6 +1372,22 @@ void AccountSession::place_order(const DzOrderReq& req) {
                      std::format("交易未就绪: {}", magic_enum::enum_name(state_machine_.state())));
         return;
     }
+    // 暂停交易（#586 / 合规文档 5.5.1 条 / ADR 0070 决策 7）：只拦报单，**不拦撤单**。
+    //
+    // 位置刻意在就绪检查之后、一切下单校验之前：暂停是「整账户级」的行政决定，用户的意图
+    // 是「这个账户什么都别报」，因此理由文案必须是「账户已暂停交易」而不是「风控拒绝」或
+    // 「未知合约」——后者会让运维去查错误的地方。同时它在风控检查之前：暂停的语义强于风控，
+    // 且不写 `RISK_REJECT`（那是拦截规则的举证面，暂停不是风控规则）。
+    //
+    // **不经过** `check_order_risk`、不进合规计数器：本次一个报文都没发出去，若计入
+    // 「报单笔数」会让 §5.2.2 的举证面把「被本地拦下的单」算成柜台收到的报文。
+    // `reject_order` 仍推 `ORDER_REPORT(Rejected)` 并落库——ADR 0070 决策 5 要求的双重证据。
+    if (trading_paused_) {
+        SPDLOG_WARN("td place_order rejected: trading paused | account={} order_id={}", account_id_,
+                    req.order_id);
+        reject_order(req, "账户已暂停交易");
+        return;
+    }
     auto it = instrument_exchange_map_.find(req.instrument_id);
     if (it == instrument_exchange_map_.end()) {
         SPDLOG_WARN("td place_order rejected: instrument not found | account={} instrument={}",
@@ -1685,12 +1701,31 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
                     account_id_, magic_enum::enum_name(state_machine_.state()), order_id);
         return CancelOutcome::NothingToCancel;
     }
+    const CancelSendResult result = cancel_parent_legs(order_id);
+    record_cancel_sent(order_id, result);
+    if (result.candidates == 0) {
+        return CancelOutcome::NothingToCancel;
+    }
+    if (result.failed == 0) {
+        return CancelOutcome::AllSent;
+    }
+    // 部分发出（含一条都没发出）：有可撤 leg 但没全发出去，需要人看日志。级别 WARN 而非
+    // ERROR —— 单条 leg 的失败原因已经在该 leg 的 ERROR 日志里，这里只给汇总。
+    SPDLOG_WARN(
+        "td cancel partially submitted | account={} order_id={} sent={} failed={} candidates={}",
+        account_id_, order_id, result.sent, result.failed, result.candidates);
+    return CancelOutcome::PartiallySent;
+}
+
+AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId order_id) {
+    CancelSendResult result;
     // C4: 反向查找该父单**全部 leg** 的撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源).
     const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
     if (contexts == nullptr) {
         SPDLOG_WARN("td cancel_order rejected: order_id not found | account={} order_id={}",
                     account_id_, order_id);
-        return CancelOutcome::NothingToCancel;
+        result.context_missing = true;
+        return result;
     }
     // 候选 leg = 该父单**未终态** leg（#583 / ADR 0067 决策 5）：撤单 = 逐 leg 各发一次请求。
     // 已终态 leg 跳过是正常路径（用户点撤单时该 leg 已成交/已撤），不占柜台撤单流控。
@@ -1740,19 +1775,19 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
         // 全部 leg 已终态: 正常竞态（单已被成交/撤销吃掉）。不发送、不报错。
         SPDLOG_INFO("td cancel_order has no active leg | account={} order_id={} legs={}",
                     account_id_, order_id, contexts->size());
-        return CancelOutcome::NothingToCancel;
+        return result;
     }
+    result.candidates = leg_refs.size();
     // 执行环境缺失放在「无可撤」之后判断：全 leg 已终态时根本没东西可发，不应因 api_ 缺失
     // 报成「部分发出」。生产 Ready 态必有 api_，走到这里说明环境异常 —— 有可撤 leg 却一条都
-    // 发不出去 → PartiallySent（TdApi 据此打 WARN 而非 INFO，故障信号不丢）。
+    // 发不出去 → 全部计入 failed（调用方据此分级日志，故障信号不丢）。
     if (api_ == nullptr && !order_action_send_hook_) {
         SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={} legs={}",
                      account_id_, order_id, leg_refs.size());
-        return CancelOutcome::PartiallySent;
+        result.failed = leg_refs.size();
+        return result;
     }
 
-    std::size_t sent = 0;
-    std::size_t failed = 0;
     for (const std::string& leg_ref : leg_refs) {
         const CancelContext* ctx = order_ref_map_.find_cancel_context(order_id, leg_ref);
         if (ctx == nullptr) {
@@ -1760,7 +1795,7 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
             SPDLOG_ERROR(
                 "td cancel_order leg context missing | account={} order_id={} order_ref={}",
                 account_id_, order_id, leg_ref);
-            ++failed;
+            ++result.failed;
             continue;
         }
         // 定位方式选择与请求构造在纯函数里 (td_ctp_mapping.h), 便于对字段完整性逐项断言。
@@ -1786,7 +1821,7 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
                 missing_common_field ? "missing_common_field" : "no_usable_locator",
                 magic_enum::enum_name(choose_cancel_locator(*ctx)), ctx->order_sys_id,
                 ctx->exchange_id, ctx->instrument_id, ctx->front_id, ctx->session_id);
-            ++failed;
+            ++result.failed;
             continue;
         }
         CThostFtdcInputOrderActionField& action = *built;
@@ -1798,10 +1833,10 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
         if (ret != 0) {
             SPDLOG_ERROR("td req order action failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, order_id, ctx->order_ref);
-            ++failed;
+            ++result.failed;
             continue;
         }
-        ++sent;
+        ++result.sent;
         // 落日志时把「用了哪种定位」写清楚: 重连后撤单是否走了方式 A 是排查本缺陷的唯一证据.
         SPDLOG_INFO(
             "td cancel submitted | account={} order_id={} locator={} order_sys_id=\"{}\" "
@@ -1810,19 +1845,73 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
             ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
             build_ctx.order_action_ref);
     }
+    return result;
+}
+
+void AccountSession::record_cancel_sent(DzOrderId order_id, const CancelSendResult& result) {
     // 合规监测（#585 / ADR 0070 决策 3）：撤单笔数按实际发出的报文（leg）计——部分失败时
     // 只计真正发出去的那几条（没发出去的不是撤单报文）。重复撤单按父单判一次，不因 leg
-    // 数放大；判定键在下单时登记。
-    emit_compliance_alerts(compliance_.on_cancel_sent(order_id, static_cast<std::int32_t>(sent)));
-    if (failed == 0) {
-        return CancelOutcome::AllSent;
+    // 数放大；判定键在下单时登记。`on_cancel_sent` 自带 `legs_sent <= 0` 的早退（不计数、
+    // 不判重），因此批量撤单里「匹配到但一条都没发出去」的父单不会污染 §5.2.3 的举证面。
+    emit_compliance_alerts(
+        compliance_.on_cancel_sent(order_id, static_cast<std::int32_t>(result.sent)));
+}
+
+AccountSession::BatchCancelCounts AccountSession::cancel_orders_batch(
+    const std::string& instrument_id) {
+    BatchCancelCounts counts;  // executed 默认 false：未就绪 / 基准不可用 = 没执行
+    if (!is_ready()) {
+        // 未就绪时一条都撤不了。**不把 0 当结果**：`executed` 留 false，调用方（`TdApi`）
+        // 把 RSP 的 `error_id` 置非 0 而不是报「匹配到 0 笔、成功」——后者会让用户以为
+        // 确实没有可撤的单（契约 rest §2.9.8 的「不用 0 冒充数据」在写端点的同一口径）。
+        SPDLOG_WARN("td batch cancel rejected, not ready | account={} state={}", account_id_,
+                    magic_enum::enum_name(state_machine_.state()));
+        return counts;
     }
-    // 部分发出（含一条都没发出）：有可撤 leg 但没全发出去，需要人看日志。级别 WARN 而非
-    // ERROR —— 单条 leg 的失败原因已经在该 leg 的 ERROR 日志里，这里只给汇总。
-    SPDLOG_WARN(
-        "td cancel partially submitted | account={} order_id={} sent={} failed={} candidates={}",
-        account_id_, order_id, sent, failed, leg_refs.size());
-    return CancelOutcome::PartiallySent;
+    if (!report_filter_) {
+        // 过滤器为空 = 基准未建立，没有 leg 终态信息可依。不猜：不枚举、不发送，同样
+        // 保持 `executed == false`（对全部定位上下文盲目发撤单会对已成交的单刷柜台拒绝）。
+        SPDLOG_WARN("td batch cancel with no report filter | account={} instrument={}", account_id_,
+                    instrument_id);
+        return counts;
+    }
+    counts.executed = true;
+    const std::vector<int64_t> parents =
+        report_filter_->parents_in_batch_cancel_scope(trading_day_, instrument_id);
+    counts.matched = static_cast<int32_t>(parents.size());
+    if (parents.empty()) {
+        SPDLOG_INFO("td batch cancel matched nothing | account={} instrument={}", account_id_,
+                    instrument_id);
+        return counts;
+    }
+    for (const int64_t order_id : parents) {
+        const CancelSendResult result = cancel_parent_legs(order_id);
+        record_cancel_sent(order_id, result);
+        counts.leg_failed += static_cast<int32_t>(result.failed);
+        if (result.sent > 0) {
+            ++counts.accepted;
+        } else if (result.context_missing) {
+            // **定位上下文缺失 ≠ 已结束**：`OrderRefMap` 查不到该父单（不是本平台发出的单，
+            // 或登录日装载没重建它），一条都没尝试。必须算 `failed`——归进 `skipped` 会让
+            // 用户看到「已结束，无需撤」，而那笔单可能还挂在柜台上。
+            SPDLOG_WARN("td batch cancel parent without locator | account={} order_id={}",
+                        account_id_, order_id);
+            ++counts.failed;
+        } else if (result.candidates == 0) {
+            // 没有可撤的 leg：全部已终态（含范围枚举与发送之间刚好终态的竞态），或本地拒单
+            // 从未发出过。正常跳过，不是失败——「已跳过 m 笔」=「这 m 笔已结束，不需要再撤」。
+            ++counts.skipped;
+        } else {
+            // 有可撤 leg 但一条都没发出去（定位失败 / 柜台拒绝发送 / 无执行环境）：要排查。
+            ++counts.failed;
+        }
+    }
+    SPDLOG_INFO(
+        "td batch cancel done | account={} instrument={} matched={} accepted={} skipped={} "
+        "failed={} leg_failed={}",
+        account_id_, instrument_id, counts.matched, counts.accepted, counts.skipped, counts.failed,
+        counts.leg_failed);
+    return counts;
 }
 
 void AccountSession::set_trading_day(int32_t trading_day) {

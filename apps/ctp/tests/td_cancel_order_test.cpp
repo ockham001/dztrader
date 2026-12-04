@@ -743,6 +743,154 @@ TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
     EXPECT_STREQ(sent_[1].field.OrderSysID, "    900202");
 }
 
+// ============================================================================
+// 批量撤单（合规文档 5.5.2 条 / #586 / 契约 td-order「批量撤单」）
+//
+// 与单笔撤单的分工：单笔撤单的 AC 是「一笔委托撤掉它自己的全部未终态 leg」；批量撤单的 AC
+// 是**按条件选出一批父单**（账户 + 可选合约），逐个撤，并回报父单粒度的计数
+// （`matched == accepted + skipped + failed`）。因此这里钉的是「范围与计数」，
+// 逐 leg 的发送细节已由上面的单笔用例覆盖（两者共用同一份 `cancel_parent_legs` 实现）。
+//
+// 全部用例经 `load_day_for_restart()` 建立活委托基准：批量撤单的范围来自重放过滤器的 leg
+// 槽状态，而那是「哪些 leg 已终态」的唯一真相源。落库 + 登录日装载是生产上唯一能造出这个
+// 基准的路径（本夹具不注入报单发送钩子，不走 place_order）。
+// ============================================================================
+
+TEST_F(TdCancelOrderTest, BatchCancelCoversPartiallyTradedAndSkipsTerminalParents) {
+    // 票面两条 AC 一次钉住：
+    // - 批量撤单**覆盖部分成交**（`PartTraded` 的 leg 有未成交余量，可撤）；
+    // - 已终态的 leg / 父单跳过，返回 `{accepted, skipped}`。
+    //
+    // 构造（合规 §S10 的操作形态：2 笔部分成交 + 2 笔已报未成交）：
+    // - 父单 600：leg1 部分成交（可撤，要发请求）、leg2 已撤（终态，跳过）→ accepted
+    // - 父单 601：唯一 leg 全成（终态）→ skipped
+    insert_multi_leg_day_order(600, {
+                                        TestLeg{.order_ref = "000000000601",
+                                                .order_sys_id = "    900601",
+                                                .status = DZ_ORDER_PART_TRADED,
+                                                .effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                                .volume = 3,
+                                                .volume_traded = 1},
+                                        TestLeg{.order_ref = "000000000602",
+                                                .order_sys_id = "    900602",
+                                                .status = DZ_ORDER_CANCELLED,
+                                                .effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
+                                                .volume = 2,
+                                                .volume_canceled = 1},
+                                    });
+    insert_multi_leg_day_order(601, {
+                                        TestLeg{.order_ref = "000000000611",
+                                                .order_sys_id = "    900611",
+                                                .status = DZ_ORDER_ALL_TRADED,
+                                                .effect = DZ_POSITION_EFFECT_OPEN,
+                                                .volume = 1,
+                                                .volume_traded = 1},
+                                    });
+    load_day_for_restart();
+    sent_.clear();
+
+    const auto counts = session_->cancel_orders_batch(/*instrument_id=*/"");
+
+    EXPECT_TRUE(counts.executed) << "a ready session with a live baseline must execute";
+    EXPECT_EQ(counts.matched, 2) << "both parents matched the account-wide scope";
+    EXPECT_EQ(counts.accepted, 1)
+        << "the partially traded parent has cancellable volume → accepted";
+    EXPECT_EQ(counts.skipped, 1) << "the fully terminal parent is a normal skip, not a failure";
+    EXPECT_EQ(counts.failed, 0);
+    EXPECT_EQ(counts.matched, counts.accepted + counts.skipped + counts.failed)
+        << "the three counts must be self-consistent (contract td-order)";
+
+    // 只对**未终态** leg 发请求：已终态 leg 不占柜台撤单流控（这也是「跳过」的实现含义）。
+    ASSERT_EQ(sent_.size(), 1u) << "terminal legs must be skipped before sending";
+    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900601")
+        << "the send must target the partially traded leg, not the cancelled one";
+}
+
+TEST_F(TdCancelOrderTest, BatchCancelSendsEveryActiveLegOfMultiLegParent) {
+    // AC：多 leg 父单批量撤单时撤掉全部未终态 leg（与 #583 的 leg 粒度定位协同）。
+    // 3 leg 中 1 条终态 → 只发 2 条，且两条定位各不同（否则又退回「只撤 1 个 leg」）。
+    auto legs = three_active_legs();
+    legs[0].status = DZ_ORDER_ALL_TRADED;
+    legs[0].volume_traded = 2;
+    insert_multi_leg_day_order(/*order_id=*/203, legs);
+    load_day_for_restart();
+    sent_.clear();
+
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_TRUE(counts.executed);
+    EXPECT_EQ(counts.matched, 1) << "one multi-leg parent";
+    EXPECT_EQ(counts.accepted, 1) << "the parent is accepted as a whole (parent-level counting)";
+    EXPECT_EQ(counts.skipped, 0);
+    ASSERT_EQ(sent_.size(), 2u) << "every non-terminal leg of the parent must be cancelled";
+    std::set<std::string> sys_ids;
+    for (const SentCancel& sent : sent_) {
+        sys_ids.emplace(sent.field.OrderSysID);
+    }
+    EXPECT_EQ(sys_ids.size(), 2u) << "each leg has its own locator";
+    EXPECT_EQ(counts.leg_failed, 0);
+}
+
+TEST_F(TdCancelOrderTest, BatchCancelFiltersByInstrument) {
+    // AC：按账户与**按合约**两种范围都可用。批量撤单的范围 = 账户 + 可选合约过滤。
+    insert_multi_leg_day_order(210, {TestLeg{.order_ref = "000000000210",
+                                             .order_sys_id = "    900210",
+                                             .status = DZ_ORDER_NOT_TRADED,
+                                             .effect = DZ_POSITION_EFFECT_OPEN,
+                                             .volume = 1}});
+    load_day_for_restart();
+    sent_.clear();
+
+    // 合约不符 → 空范围，且**不发送任何请求**（不是「发了被拒」）。
+    const auto none = session_->cancel_orders_batch("rb2601");
+    EXPECT_TRUE(none.executed) << "a filter that matches nothing is still an executed request";
+    EXPECT_EQ(none.matched, 0) << "executed + matched 0 means 'really nothing to cancel'";
+    EXPECT_TRUE(sent_.empty());
+
+    // 合约相符 → 命中并撤掉。
+    const auto hit = session_->cancel_orders_batch("IF2506");
+    EXPECT_TRUE(hit.executed);
+    EXPECT_EQ(hit.matched, 1);
+    EXPECT_EQ(hit.accepted, 1);
+    EXPECT_EQ(sent_.size(), 1u);
+}
+
+TEST_F(TdCancelOrderTest, BatchCancelWhenNotReadyReportsNotExecuted) {
+    // **「没执行」与「匹配到 0 笔」必须是两件事**（契约 td-order「批量撤单」校验表）：
+    // 未就绪时一条都没尝试，`executed == false` 让调用方回 `error_id != 0`，而不是报
+    // 「0 笔成功」——后者会让用户以为确实没有可撤的单（与 rest §2.9.8 的「不用 0 冒充
+    // 数据」同源）。
+    ASSERT_FALSE(session_->is_ready());
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_FALSE(counts.executed);
+    EXPECT_EQ(counts.matched, 0);
+    EXPECT_EQ(counts.accepted, 0);
+    EXPECT_EQ(counts.skipped, 0);
+    EXPECT_EQ(counts.failed, 0);
+    EXPECT_TRUE(sent_.empty()) << "a non-ready session must not send anything";
+}
+
+TEST_F(TdCancelOrderTest, BatchCancelStillWorksWhileTradingPaused) {
+    // 暂停只拦报单、不拦撤单（ADR 0070 决策 7）——批量撤单是「撤单」，同样不受影响。
+    // 这条 AC 在单笔撤单上已由 place_order 目标覆盖；批量入口是另一条路径，必须单独钉。
+    insert_multi_leg_day_order(220, {TestLeg{.order_ref = "000000000220",
+                                             .order_sys_id = "    900220",
+                                             .status = DZ_ORDER_NOT_TRADED,
+                                             .effect = DZ_POSITION_EFFECT_OPEN,
+                                             .volume = 1}});
+    load_day_for_restart();
+    sent_.clear();
+    session_->set_trading_paused(true);
+    ASSERT_TRUE(session_->trading_paused());
+
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_TRUE(counts.executed);
+    EXPECT_EQ(counts.accepted, 1) << "pause must not block cancellation (including batch)";
+    EXPECT_EQ(sent_.size(), 1u);
+}
+
 TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
     // **回归用例**：重启后 CTP 重放这 3 条 leg 的回报。旧数据模型下只有主 leg 进了映射，
     // 另外 2 条被当外部单 —— 生成新 order_id（orders 行数虚增）、成交挂错 id、均价永久错。

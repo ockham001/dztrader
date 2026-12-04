@@ -92,6 +92,12 @@ master 是唯一发起方（周期 `check_interval_min` tick / `preload_points` 
 - **手工下单（ADR 0066 / #551）**：`POST /api/td/orders` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，payload `DzOrderReq`，契约 rest §2.9.12 / td-order）。这是 dzweb 作为**第二个合法报单发送方**（此前只有策略进程）——按 payload `account_id` 归属路由，不需要知道网关进程名。`order_id` 由跨进程共享计数器 `shm::OrderIdMeta`（`CHANNEL_NAME_ORDER_ID`，master 启动按交易库 `MAX(order_id)+1` 播种）分配，dzweb 只 `generate()`、不自建计数器（主进程 `main.cpp` 与策略 SDK 同一份计数器实例）。预检与资金刷新共用一个纯函数守卫（`td_session_guard.h` 的 `evaluate_td_account_online_guard`：注册表 → 网关已注册且 Running → 账户在线 → 写通道就绪），错误码与刷新端点完全一致——**不存在第二套判定**。响应只表示已写入事件通道，柜台接受/拒绝都经 WS `td_order_report` 异步到达并落交易库；dzweb 不等待、不查库、不返回委托行。
 - **手工撤单（ADR 0066 / #555）**：`POST /api/td/orders/{order_id}/cancel` 写 `DZ_FRAME_TD_ORDER_CANCEL_REQ`（basic 帧，payload `DzOrderCancelReq`，契约 rest §2.9.13 / td-order）。`order_id` 复用下单响应分配的既有平台编号，**不分配新编号**；`account_id` 只用于路由与预检。预检与下单/刷新共用同一守卫（同一 `evaluate_td_account_online_guard` + 同一错误映射，`TdCtrl::check_account_online` 是三个写端点共用的调用+回应实现）。dzweb **不查交易库、不校验委托存在/归属/状态**——不可撤与未知编号由 td 侧本地失败（只记日志，无回报、不进消息中心），因此响应 200 只表示已写入事件通道，结果由原 `order_id` 的 `ORDER_REPORT` 体现——正常转 `Cancelled`，在途成交则转 `AllTraded`，父单部分成交后全部 leg 结束则转终态 `PartTradedCancelled`（这三者都表示已无未成交余量；无独立确认帧，契约 td-data-sync §7、webui-ws §5 第 18 条）；外部单（`/external`）不可撤（同样静默）。
 
+- **批量撤单（#586 / 合规 §5.5.2）**：`POST /api/td/orders/batch_cancel` 写 `DZ_FRAME_TD_BATCH_CANCEL_REQ`（**JSON ext 帧**，payload `DzBatchCancelReq`，契约 rest §2.9.15 / td-order「批量撤单」）。**这是 dzweb 第一个同步等待响应的写端点**——其余写端点都是 fire-and-forget（200 = 已写帧，生效看 WS）。原因：留证物要求「已受理 n 笔 / 已跳过 m 笔」，而「跳过」的判据只在 td 进程内（`ReportFilter` 的 leg 终态），dzweb 读不到。因此新增 `BatchCancelService`（`apps/webui/batch_cancel_service.{h,cpp}`）做请求-响应关联：
+  - 在途表 `request_id → 回调`，**只在 IO 线程访问**（REST 回调、`TD_BATCH_CANCEL_RSP` 的 `register_json` handler、超时定时器三者都投在 `getIOLoop(0)`；`main.cpp` 的 `set_timeout_scheduler` 用 `io_loop->runAfter`）。单 IO 线程（`setThreadNum(1)`）是这条无锁假设的前提。
+  - **分配即预留**：`allocate_request_id` 把编号放进 `reserved_`，否则「连续两次 allocate 再各自 begin」会拿到同一个号，后者的 RSP 会兑现前者的回调。
+  - 超时 `kBatchCancelRspTimeoutMs = 5s`（**小于**客户端 10s 超时，否则前端先超时、服务端后回 504 落在一个已断开的连接上）→ 504（**结果不明**：请求可能已发出，前端不得自动重试）；RSP `error_id != 0` → 502（td 明确说没执行）；本地写帧失败 → `abandon` 释放编号后回 503（**不能走 `complete`**，那会把本地基础设施失败记成「td 拒绝了」）。
+  - 预检与三个写端点共用同一守卫（`TdCtrl::check_account_online`）；`instrument_id` 缺省/空串/`null` = 全账户。
+
 ### 统计计数器（#247，契约 rest §2.9.5）
 
 「未成交 / 总」统计是 dzweb 的**内存计数器**，不直查库、不进记录镜像、无 WS 推送：

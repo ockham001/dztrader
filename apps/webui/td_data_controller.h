@@ -107,6 +107,7 @@ public:
                   drogon::Post);
     ADD_METHOD_TO(TdCtrl::place_order, "/api/td/orders", drogon::Post);
     ADD_METHOD_TO(TdCtrl::cancel_order, "/api/td/orders/{1}/cancel", drogon::Post);
+    ADD_METHOD_TO(TdCtrl::batch_cancel, "/api/td/orders/batch_cancel", drogon::Post);
     METHOD_LIST_END
 
     /// GET `/api/td/orders`：参数 `limit`（默认 200，1..1000）、`cursor`、`accounts`（逗号）。
@@ -183,6 +184,24 @@ public:
     void cancel_order(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                       const std::string& order_id);
+
+    /// POST `/api/td/orders/batch_cancel`（契约 rest §2.9.15）：批量撤单（**仅 admin**）。
+    ///
+    /// body `{account_id, instrument_id?}`——范围**按条件**（账户 + 可选合约）而非勾选的
+    /// 编号集合（合规文档 5.5.2 条；UI 留证入口见 ADR 0070 决策 4）；`instrument_id`
+    /// 缺省/空串 = 该账户全部可撤委托。
+    ///
+    /// **与相邻写端点的形态差异**（重要）：本端点**同步等待** td 的计数响应
+    /// （`DZ_FRAME_TD_BATCH_CANCEL_RSP`），不是 fire-and-forget。原因是留证物要求
+    /// 「已受理 n 笔 / 已跳过 m 笔」，而「跳过」的判据只在 td 进程内（leg 终态的唯一真相源）。
+    /// 因此在途登记 + 超时兜底在 `BatchCancelService`（经 `domain_` 取）。
+    ///
+    /// 预检：admin(403 `admin_required`) → body(400) → 装配(503) → 账户在线守卫
+    /// （404/409/503，与下单/撤单端点同一实现）→ 写帧(503)。
+    /// 响应：200 `{matched, accepted, skipped, failed, leg_failed}`；
+    /// RSP 带 error_id → 502；等不到 RSP → 504（**结果不明**，前端不得自动重试）。
+    void batch_cancel(const drogon::HttpRequestPtr& req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
 private:
     /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。

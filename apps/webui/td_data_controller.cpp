@@ -549,4 +549,120 @@ void TdCtrl::cancel_order(const drogon::HttpRequestPtr& req,
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
 }
 
+// 契约 rest §2.9.15：批量撤单（写端点，**同步等待计数**，仅 admin）。
+void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 预检 1：admin（与 §2.9.12/§2.9.13 一致）。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 预检 2：请求体（§2.9.15 字段表）。`instrument_id` 选填——缺失 / 空串 = 全账户。
+    //
+    // 这里刻意**不复用** `read_bounded_string` 判空语义：那个函数把空串当不合法，而本端点
+    // 的空串是合法且有语义的（「不过滤合约」）。因此 account_id 用它（非空必填），
+    // instrument_id 单独处理。
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!body.is_object()) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    const auto account_id = read_bounded_string(body, "account_id", sizeof(DzAccountId) - 1);
+    if (!account_id.has_value()) {
+        SPDLOG_WARN("td batch cancel rejected: bad request body");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    // instrument_id：缺省 → 空串（全账户）；给了就必须是合法长度（超长 → 400，不静默截断）。
+    std::string instrument_id;
+    if (const auto it = body.find("instrument_id"); it != body.end() && !it->is_null()) {
+        if (!it->is_string()) {
+            callback(error_response(drogon::k400BadRequest, "bad request"));
+            return;
+        }
+        instrument_id = it->get<std::string>();
+        if (instrument_id.size() > sizeof(DzInstrumentId) - 1) {
+            callback(error_response(drogon::k400BadRequest, "bad request"));
+            return;
+        }
+    }
+    // 预检 3：装配前置（与 §2.9.13 同款，非客户端可修正 → 503 不带 code）。
+    if (!domain_) {
+        SPDLOG_ERROR("td batch cancel rejected: td domain not wired | account={}", *account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 4：账户在线守卫（唯一实现 `td_session_guard.h`，与 §2.9.11–§2.9.13 同一套）。
+    if (auto err = check_account_online(*account_id, "td batch cancel rejected"); err != nullptr) {
+        callback(err);
+        return;
+    }
+    // 预检 5：写通道（与写帧失败分开，语义同 §2.9.13）。
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+
+    // 在途登记：先分配 request_id 再写帧。顺序不能反——写帧之后才登记的话，td 的 RSP 可能
+    // 在登记之前到达（同一 IO 线程虽不会真并发，但 RSP 由监听线程投递，投递顺序无保证），
+    // 那样 complete() 找不到在途项，REST 请求只能等超时。
+    BatchCancelService& service = domain_->batch_cancel_service();
+    const int64_t request_id = service.allocate_request_id();
+    if (request_id <= 0) {
+        SPDLOG_ERROR("td batch cancel rejected: request id exhausted | account={}", *account_id);
+        callback(error_response(drogon::k500InternalServerError, "request id exhausted"));
+        return;
+    }
+    if (!service.begin(request_id, [callback](BatchCancelOutcome outcome) {
+            // 在 IO 线程兑现（与 REST 回调同线程，见 batch_cancel_service.h）。
+            switch (outcome.kind) {
+                case BatchCancelOutcome::Kind::Ok:
+                    callback(json_response(drogon::k200OK,
+                                           nlohmann::json{{"matched", outcome.rsp.matched},
+                                                          {"accepted", outcome.rsp.accepted},
+                                                          {"skipped", outcome.rsp.skipped},
+                                                          {"failed", outcome.rsp.failed},
+                                                          {"leg_failed", outcome.rsp.leg_failed}}));
+                    return;
+                case BatchCancelOutcome::Kind::Failed:
+                    // td 侧明确失败（无会话 / 未就绪）：502 不带 code（§2.9.15 约束）。
+                    callback(error_response(drogon::k502BadGateway, "batch cancel failed"));
+                    return;
+                case BatchCancelOutcome::Kind::TimedOut:
+                    // **结果不明**：请求可能已写入事件通道甚至已到柜台。文案不得说「失败」，
+                    // 前端也不得自动重试（§2.9.15 / §1 客户端超时规则）。
+                    callback(error_response(drogon::k504GatewayTimeout,
+                                            "batch cancel response timeout"));
+                    return;
+            }
+        })) {
+        // 编号冲突（编程错误，见 allocate_request_id 不会返回占用编号——此处是纵深防御）。
+        callback(error_response(drogon::k500InternalServerError, "request id conflict"));
+        return;
+    }
+
+    platform::DzBatchCancelReq batch_req;
+    batch_req.account_id = *account_id;
+    batch_req.instrument_id = instrument_id;
+    batch_req.request_id = request_id;
+    if (!shm_writer_->write_td_batch_cancel_req(batch_req)) {
+        // 写失败必须立刻结束在途项（否则要等 5s 超时，用户白等）。用 `abandon` 而不是
+        // `complete`：这是**本地基础设施失败**（帧确实没写出去，§2.9.15 预检 5），不是 td 的
+        // 答复——走 complete 会把日志记成「td 拒绝了」，且回调会按 RSP 语义回 502 而不是 503。
+        SPDLOG_ERROR("td batch cancel dispatch failed | account={} request_id={}", *account_id,
+                     request_id);
+        service.abandon(request_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    SPDLOG_INFO("td batch cancel dispatched | account={} instrument={} request_id={}", *account_id,
+                instrument_id, request_id);
+}
+
 }  // namespace dztrader::webui

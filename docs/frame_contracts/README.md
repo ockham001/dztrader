@@ -20,7 +20,7 @@
 | [account-status](account-status.md) | 账户登录状态 | `ACCOUNT_STATUS`/`TD_QUERY_ACCOUNT_STATUS` | `libs/strategy_api/include/dztrader/struct.h`、`libs/core/.../core_struct.h` |
 | [webui-ws](webui-ws.md) | WebSocket 协议 | frontend ↔ dzweb 的 WS 信封、消息全集、前端行为义务 | `apps/webui/ws_controller.*` |
 | [rest](rest.md) | REST API | frontend ↔ dzweb 的 REST 端点与帧联动 | `apps/webui/*_controller.h` |
-| [td-order](td-order.md) | 交易委托请求 | `TD_ORDER_REQ`/`TD_ORDER_CANCEL_REQ` | `libs/core/.../core_struct.h` |
+| [td-order](td-order.md) | 交易委托请求与撤单 | `TD_ORDER_REQ`/`TD_ORDER_CANCEL_REQ`（basic 帧）；`TD_BATCH_CANCEL_REQ`/`_RSP`（JSON ext 帧） | `libs/core/.../core_struct.h`、`libs/platform/.../td_batch_cancel.h` |
 | [td-data-sync](td-data-sync.md) | TD 数据同步 | `ORDER_REPORT`/`TRADE_REPORT`/`POSITION_INFO`/`TRADING_ACCOUNT`（账户级 seq/登录日装载/回补/重置/登录完成协议；dzweb 不保留记录镜像） | `libs/strategy_api/include/dztrader/struct.h` |
 | [td-config](td-config.md) | 交易网关配置 | `TD_REQ_MODIFY_CONFIG`/`TD_RTN_CONFIG` | `apps/ctp/td/td_config.h` |
 | [td-connection](td-connection.md) | 交易账户连接控制（登录/登出） | `TD_CONNECT`/`TD_DISCONNECT` | 本契约（JSON schema） |

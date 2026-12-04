@@ -48,6 +48,10 @@ const char* config_op_label(TdConfigOp op) {
             return "启用或禁用账户";
         case TdConfigOp::SetAccountRiskControl:
             return "修改账户风控开关";
+        case TdConfigOp::SetTradingPaused:
+            // 文案必须说「暂停交易」而不是「暂停账户」：后者会让用户以为账户离线（行情/回报/
+            // 撤单都不动了），而实际只拦报单。这正是 ADR 0070 决策 7 要求讲清的行为差异。
+            return "暂停或恢复账户交易";
     }
     return "交易配置变更";
 }
@@ -177,12 +181,17 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
             //     下发给各活跃会话；风控开关的有效值可能与阈值同时变化，一并重推。
             //     `set_compliance_config` 对重复下发的同一份配置是幂等的（越限标志挡住重复
             //     告警），因此不需要先判「这次 op 到底改没改阈值」。
+            //
+            // 5.2 暂停交易热更新（#586 / 合规 5.5.1）：只改会话里的一个 bool，不碰连接、不碰
+            //     在飞委托。放在同一个循环里（两者都是账户级、都必须在保存成功之后、都与三层
+            //     拍平无关），避免对同一份 accounts 走两遍。`set_trading_paused` 同样是幂等的。
             for (const AccountConfig& account : config_.accounts) {
                 if (AccountSession* session = find_session(account.account_id);
                     session != nullptr) {
                     session->set_compliance_config(
                         effective_risk_enabled(config_, account.account_id),
                         account.compliance_thresholds);
+                    session->set_trading_paused(account.trading_paused);
                 }
             }
         },
@@ -253,6 +262,17 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
         SPDLOG_INFO("trading rules changed | op={} global_configured={} products={} instruments={}",
                     magic_enum::enum_name(req.op), !config_.ext.rules.empty(),
                     config_.product_rules.size(), config_.instrument_rules.size());
+    }
+    // 暂停 / 恢复交易必须留**逐账户的 old->new 审计行**（合规 §S11 把暂停/恢复列为可单独
+    // 举证的监测事件）。只记 `op=SetTradingPaused` 的那行无法回答「哪个账户在什么时候被
+    // 暂停了」——而事后复盘应急操作时问的正是这个。
+    for (const AccountConfig& account : config_.accounts) {
+        const AccountConfig* old_account = find_account_in(old_config, account.account_id);
+        const bool was_paused = old_account != nullptr && old_account->trading_paused;
+        if (was_paused != account.trading_paused) {
+            SPDLOG_INFO("td trading paused changed | account={} paused={}", account.account_id,
+                        account.trading_paused);
+        }
     }
     SPDLOG_INFO("td config updated | op={}", magic_enum::enum_name(req.op));
 
