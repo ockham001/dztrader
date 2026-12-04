@@ -825,8 +825,6 @@ export interface TdCtpAccountExt {
 
 // CTP 进程级 ext（契约 td-config §2.3，SetExt 补丁目标；缺失字段保留旧值）
 export interface TdCtpProcessExt {
-    /** 开平仓转换 LOCK 模式，默认 true */
-    enable_lock_mode?: boolean
     /** 全局层交易规则（契约 td-config §2.3.1）；未配置时不出现 */
     rules?: TdTradingRulesLayer
 }

@@ -108,8 +108,9 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `enable_lock_mode` | bool | 开平仓转换 LOCK 模式，默认 `true` |
 | `rules` | object | **全局层交易规则**（§2.3.1），默认未配置（`{}` 等价于不写该键） |
+
+> **已删除 `enable_lock_mode`**（ADR 0068 决策 10 / #584）：它的 `Lock` 模式（`Close` → 反向 `Open`）与 AUTO 顺序表尾部的 `Open` 在报文上完全相同。旧配置文件里的该键按《帧契约：通用规则》§8「未知字段忽略」继续可加载（不抛、不致命退出，下一次配置落盘时消失）；旧 `SetExt` 请求里带该键同样忽略，网关记一条 WARN，不报错。
 
 #### 2.3.1 交易规则（三层配置的层内容）
 
@@ -164,7 +165,6 @@
     }
   }],
   "ext": {
-    "enable_lock_mode": true,
     "rules": {"auto_sequence": ["CloseYesterday", "CloseToday", "Open"], "max_order_volume": 100}
   },
   "product_rules": {
@@ -197,7 +197,7 @@
 {"op": "UpdateAccount", "params": {"account_id": "00001", "account_name": "改名后的账户名"}}
 {"op": "UpdateAccount", "params": {"account_id": "00001", "ext": {"password": "****"}}}
 {"op": "SetQryIntervals", "params": {"qry_min_interval_ms": 1000}}
-{"op": "SetExt", "params": {"ext": {"enable_lock_mode": false}}}
+{"op": "SetExt", "params": {"ext": {"rules": {"max_order_volume": 100}}}}
 ```
 
 **时序**：前端提交触发 → 必回 `RTN_TD_CONFIG`（总则 §7 兜底适用）；**例外**是 payload 解码即失败（解析失败 / `op` 非法枚举），此时无 `TdConfigOpReq` 可执行，只走日志 + `NOTIFY_UI`，不排 RTN（见下「解码失败场景」）。

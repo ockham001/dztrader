@@ -405,35 +405,77 @@ TEST(ApplyConfigOpTest, SetAccountRiskControlUnknownIdLeavesAllAccountsUnchanged
     EXPECT_FALSE(cfg.accounts[1].risk_control_enabled);
 }
 
+// ============================================================================
+// 风控开关的「输入 → 有效值」（#584 / ADR 0068 决策 9）
+//
+// 接线链：`AccountConfig::risk_control_enabled`（输入）→ `TradingRulesSnapshot`
+// （`make_rules_snapshot` 用本函数取值）→ `ResolvedRules::risk_enabled`（拍平结果）→
+// `RiskContext::enabled`（`check_order_risk` 的分支）。中间这一环在 `TdApi` 上、进不了
+// 测试目标，所以映射必须抽成纯函数；其后两环分别由 `td_trading_rules_test`
+// （`account_risk_enabled` → `ResolvedRules::risk_enabled`）与
+// `td_place_order_validation_test`（快照开关 → 拦不拦单）覆盖。
+// ============================================================================
+
+TEST(EffectiveRiskEnabledTest, MapsAccountSwitchToEffectiveValue) {
+    // AC「`risk_enabled` 与 `risk_control_enabled` 是「有效值」与「输入」的关系，不存在两个
+    // 独立开关」：有效值只能由账户级输入导出，没有第二个来源。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("on"));
+    cfg.accounts.back().risk_control_enabled = true;
+    cfg.accounts.push_back(make_account("off"));
+    EXPECT_TRUE(effective_risk_enabled(cfg, "on"));
+    EXPECT_FALSE(effective_risk_enabled(cfg, "off"));
+    // 未配置的账户 / 空 id 一律 false（未配置即不开启，与默认值一致）。
+    EXPECT_FALSE(effective_risk_enabled(cfg, "missing"));
+    EXPECT_FALSE(effective_risk_enabled(cfg, ""));
+}
+
+TEST(EffectiveRiskEnabledTest, FollowsConfigOpWrites) {
+    // 配置 op 是唯一写入路径：`SetAccountRiskControl` 之后有效值立即跟随（下一笔下单生效）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    ASSERT_FALSE(effective_risk_enabled(cfg, "a1"));
+    apply_config_op(cfg, make_req(TdConfigOp::SetAccountRiskControl,
+                                  {{"account_id", "a1"}, {"enabled", true}}));
+    EXPECT_TRUE(effective_risk_enabled(cfg, "a1"));
+    apply_config_op(cfg, make_req(TdConfigOp::SetAccountRiskControl,
+                                  {{"account_id", "a1"}, {"enabled", false}}));
+    EXPECT_FALSE(effective_risk_enabled(cfg, "a1"));
+}
+
 // 契约 auto-login 迁移完成: AddSchedule/RemoveSchedule/SetAutoLogin op 已移除,
 // 排程单一真相源为 SET/RTN_AUTO_LOGIN 帧 (见 td_api_scheduled.cpp / auto_login_config_)
 // ADR 0065: SetAccountCurrency op 已删除——账户币种不属平台配置，无该 op 可测。
 
 // 契约 td-config §2.1：进程级柜台特有配置改用 SetExt（旧 SetLockMode 已删除，不留双实现）
-TEST(ApplyConfigOpTest, SetExtLockMode) {
+TEST(ApplyConfigOpTest, SetExtIgnoresRemovedLockModeKey) {
+    // ADR 0068 决策 10 / #584：`enable_lock_mode` 已删除，它的 Lock 语义由 AUTO 顺序表尾部
+    // 的 Open 唯一表达。旧前端 / 旧脚本仍可能带这个键——按总则 §8「未知字段忽略」处理：
+    // 不抛、不生效，且**不得**重新出现在上报 payload 里。
     TdConfig cfg;
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);  // 默认 true
     auto req = make_req(TdConfigOp::SetExt, {{"ext", {{"enable_lock_mode", false}}}});
-    apply_config_op(cfg, req);
-    EXPECT_FALSE(cfg.ext.enable_lock_mode);
+    EXPECT_NO_THROW(apply_config_op(cfg, req));
+    EXPECT_FALSE(cfg.to_safe_json()["ext"].contains("enable_lock_mode"));
 }
 
 TEST(ApplyConfigOpTest, SetExtMissingFieldKeepsOld) {
     // 契约 §2.1 SetExt：缺失字段保留旧值（字段级补丁）
     TdConfig cfg;
-    cfg.ext.enable_lock_mode = false;
+    cfg.ext.rules.max_order_volume = 7;
     auto req = make_req(TdConfigOp::SetExt, {{"ext", nlohmann::json::object()}});
     EXPECT_NO_THROW(apply_config_op(cfg, req));
-    EXPECT_FALSE(cfg.ext.enable_lock_mode);
+    ASSERT_TRUE(cfg.ext.rules.max_order_volume.has_value());
+    EXPECT_EQ(*cfg.ext.rules.max_order_volume, 7);
 }
 
 TEST(ApplyConfigOpTest, SetExtNoExtParamIsNoOp) {
     // 空 patch（总则 §8）：无操作、不抛
     TdConfig cfg;
-    cfg.ext.enable_lock_mode = true;
+    cfg.ext.rules.max_order_volume = 7;
     auto req = make_req(TdConfigOp::SetExt, nlohmann::json::object());
     EXPECT_NO_THROW(apply_config_op(cfg, req));
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);
+    ASSERT_TRUE(cfg.ext.rules.max_order_volume.has_value());
+    EXPECT_EQ(*cfg.ext.rules.max_order_volume, 7);
 }
 
 TEST(ApplyConfigOpTest, SetQryMinInterval) {

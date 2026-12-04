@@ -118,14 +118,16 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
         }
         case TdConfigOp::SetExt: {
             // 进程级柜台特有配置的字段级补丁（契约 td-config §2.1 SetExt）：
-            // 缺失字段保留旧值。旧 SetLockMode 已收敛进这里（ext.enable_lock_mode），不留双实现。
+            // 缺失字段保留旧值。
             if (req.params.contains("ext")) {
                 const auto& ej = req.params["ext"];
                 if (!ej.is_object()) {
                     // 非对象无法做字段级补丁；静默忽略会让调用方以为改成功了。
                     throw std::invalid_argument("setext ext must be an object");
                 }
-                cfg.ext.enable_lock_mode = ej.value("enable_lock_mode", cfg.ext.enable_lock_mode);
+                // 已删除的 `enable_lock_mode`（ADR 0068 决策 10 / #584）不在补丁范围内：
+                // 请求里带该键按总则 §8「未知字段忽略」不报错（生产路径由 `TdApi` 记 WARN，
+                // 本函数是纯函数、无日志）。
                 // 全局层交易规则（ADR 0068 决策 11）：复用同一条字段级补丁入口，
                 // 补丁语义（缺失保留 / null 清除 / 有值覆盖）由规则层单一实现。
                 if (const auto rules = ej.find("rules"); rules != ej.end()) {
@@ -255,6 +257,12 @@ const AccountConfig* find_current_account_in(const std::vector<AccountConfig>& a
 // 委托给 find_current_account_in(cfg.accounts, account_id)。
 const AccountConfig* find_account_in(const TdConfig& cfg, const std::string& account_id) {
     return find_current_account_in(cfg.accounts, account_id);
+}
+
+// 账户级风控开关 → 有效值 (ADR 0068 决策 9 / #584)。唯一映射点：配置里找不到该账户 = false。
+bool effective_risk_enabled(const TdConfig& cfg, const std::string& account_id) {
+    const AccountConfig* account = find_account_in(cfg, account_id);
+    return account != nullptr && account->risk_control_enabled;
 }
 
 // 2115 查询路由: queried 为空串 = 查全部; 否则命中配置才应答 (不在配置不回, master 兜底)

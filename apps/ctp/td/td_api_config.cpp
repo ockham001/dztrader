@@ -33,8 +33,8 @@ const char* config_op_label(TdConfigOp op) {
         case TdConfigOp::RemoveAccount:
             return "移除账户";
         case TdConfigOp::SetExt:
-            // SetExt 现在同时承载 `enable_lock_mode` 与**全局层交易规则**（`ext.rules`），
-            // 文案不能只说连接参数——失败通知会让用户去改前置地址。
+            // SetExt 承载的是**全局层交易规则**（`ext.rules`），文案不能只说连接参数——
+            // 失败通知会让用户去改前置地址。
             return "修改进程级配置";
         case TdConfigOp::SetQryIntervals:
             return "修改查询间隔";
@@ -89,8 +89,8 @@ bool rule_inputs_changed(const TdConfig& before, const TdConfig& after) {
 std::shared_ptr<const TradingRulesSnapshot> TdApi::make_rules_snapshot(
     const std::string& account_id) const {
     // 风控开关的「输入」是账户级 risk_control_enabled（ADR 0068 决策 9）；其余字段来自三层。
-    const AccountConfig* account = find_account_in(config_, account_id);
-    const bool risk_enabled = account != nullptr && account->risk_control_enabled;
+    // 「输入 → 有效值」的唯一映射在纯函数里（可被单元测试钉住，#584）。
+    const bool risk_enabled = effective_risk_enabled(config_, account_id);
     return std::make_shared<const TradingRulesSnapshot>(config_.ext.rules, config_.product_rules,
                                                         config_.instrument_rules, risk_enabled);
 }
@@ -121,6 +121,17 @@ void TdApi::refit_trading_rules() {
 
 void TdApi::apply_config_change(const TdConfigOpReq& req) {
     SPDLOG_DEBUG("td config change received | op={}", magic_enum::enum_name(req.op));
+
+    // 已删除的 `enable_lock_mode`（ADR 0068 决策 10 / #584）：`SetExt` 请求里带该键按
+    // 总则 §8「未知字段忽略」处理——**不报错**（旧前端 / 旧脚本仍会带），但必须留一条 WARN，
+    // 否则调用方会以为「改了但没生效」，而这正是本票要消灭的死配置形态。
+    if (req.op == TdConfigOp::SetExt) {
+        const auto ext_patch = req.params.find("ext");
+        if (ext_patch != req.params.end() && ext_patch->is_object() &&
+            ext_patch->contains("enable_lock_mode")) {
+            SPDLOG_WARN("td config setext ignored removed key | key=enable_lock_mode");
+        }
+    }
 
     const TdConfig old_config = config_;
 
@@ -217,10 +228,6 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
 
     // 6. 审计日志: 关键字段 old->new (不记录敏感值如 password)
     // 注: enable_auto_login_logout 已随契约 auto-login 迁移（SET/RTN_AUTO_LOGIN 帧）
-    if (old_config.ext.enable_lock_mode != config_.ext.enable_lock_mode) {
-        SPDLOG_INFO("lock_mode changed | old={} new={}", old_config.ext.enable_lock_mode,
-                    config_.ext.enable_lock_mode);
-    }
     if (old_config.qry_min_interval_ms != config_.qry_min_interval_ms) {
         SPDLOG_INFO("qry_min_interval_ms changed | old={} new={}", old_config.qry_min_interval_ms,
                     config_.qry_min_interval_ms);

@@ -52,7 +52,7 @@ function config(accounts: TdConfigPayload['accounts'] = []): TdConfigPayload {
   return {
     qry_min_interval_ms: 1100,
     accounts,
-    ext: { enable_lock_mode: true },
+    ext: {},
   }
 }
 

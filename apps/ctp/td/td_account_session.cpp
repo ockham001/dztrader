@@ -107,7 +107,6 @@ AccountSession::AccountSession(std::string account_id,
       timer_queue_(timer_queue),
       account_state_cb_(std::move(account_state_cb)),
       notify_(std::move(notify)),
-      risk_gate_(false),
       seq_allocator_(seq_allocator),
       query_lane_(query_pacer_) {
     if (!event_queue_) {
@@ -1335,16 +1334,26 @@ void AccountSession::place_order(const DzOrderReq& req) {
         reject_order(req, std::format("未知合约: {}", req.instrument_id));
         return;
     }
-    // 持仓快照只查一次: 风控上下文与拆单规划共用同一份 (#576 不新增热路径查找).
+    // 持仓快照只查一次: 拆单规划要用 (#576 不新增热路径查找).
     const auto holding_it = holdings_.find(req.instrument_id);
-    AccountContext ctx;
-    ctx.account_id = account_id_;
-    ctx.price_tick = it->second.price_tick;
-    if (holding_it != holdings_.end()) {
-        ctx.long_pos = holding_it->second.side(DZ_DIRECTION_LONG).volume();
-        ctx.short_pos = holding_it->second.side(DZ_DIRECTION_SHORT).volume();
-    }
-    if (auto rej = risk_gate_.check_order(req, ctx)) {
+    // 下单热路径读**已拍平的扁平结果**（#579 / ADR 0068 决策 3）：一次指针解引用，零次额外
+    // 查找、零次 optional 判断。规则块为空（会话尚未注入快照）时退化为「无规则」——
+    // AUTO 会按 InvalidRules 拒单，风控不再拦截，绝不替配置层猜一个默认值。
+    const ResolvedRules* const resolved = it->second.resolved_rules;
+
+    // 指令检查（合规 §5.4.1 / #584）：开关与阈值**全部来自拍平结果**（ADR 0068 决策 9：
+    // `risk_control_enabled` 是输入、`risk_enabled` 是有效值，不存在第二个独立开关）。
+    // 合约字段从同一次查表的 `InstrumentBrief` 取（#578 预计算），不二次查找。
+    const RiskContext risk_ctx{
+        .enabled = resolved != nullptr && resolved->risk_enabled,
+        .price_tick = it->second.price_tick,
+        .volume_multiple = it->second.volume_multiple,
+        .max_order_volume = resolved != nullptr ? resolved->max_order_volume : 0,
+        .max_order_value = resolved != nullptr ? resolved->max_order_value : 0.0,
+        .max_limit_order_volume = it->second.max_limit_order_volume,
+        .max_market_order_volume = it->second.max_market_order_volume,
+    };
+    if (auto rej = check_order_risk(req, risk_ctx)) {
         SPDLOG_WARN("td place_order rejected by risk gate | account={} rule={} reason={}",
                     account_id_, rej->rule_name, rej->reason);
         reject_order(req, std::format("风控拒绝: {}", rej->reason));
@@ -1355,12 +1364,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
     // 拆单规划 (#576): 纯函数决定「发几笔、每笔什么开平/方向/量/价」。显式开平标志直通为
     // 单 leg；AUTO 按顺序表解析（#580 骨架 / #581 完整多 leg：最多 3 个 leg）。
     const PositionHolding* holding = holding_it != holdings_.end() ? &holding_it->second : nullptr;
-    // 下单热路径读**已拍平的扁平结果**（#579 / ADR 0068 决策 3）：一次指针解引用，零次额外
-    // 查找、零次 optional 判断。规则块为空（会话尚未注入快照）时退化为「无规则」——
-    // AUTO 会按 InvalidRules 拒单，绝不替配置层猜一个默认顺序。
-    const OrderPlanRules* plan_rules = it->second.resolved_rules != nullptr
-                                           ? &it->second.resolved_rules->order_plan_rules
-                                           : nullptr;
+    const OrderPlanRules* plan_rules = resolved != nullptr ? &resolved->order_plan_rules : nullptr;
     // 合约静态能力同一次查表取全（#578 预计算）：`split_today_yd` 决定 AUTO 是否塌缩今昨，
     // `product_class` 决定 AUTO 是否被 fail-closed 白名单拦下。两者都在 `InstrumentBrief` 里。
     const OrderPlanContext plan_ctx{
