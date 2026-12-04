@@ -149,12 +149,13 @@
 
   | 测试点 | 留证物 | 本系统落点 |
   |---|---|---|
-  | 1 | 交易信息日志截图 | td 交易日志（下单/成交/撤单） |
-  | 2 | 系统运行信息日志截图 | 进程启动/登录链/心跳 |
-  | 3 | **监测信息**日志截图 | 阈值越限、重复报单、暂停/恢复 |
-  | 4 | 错误提示信息日志截图 | 拒绝、柜台错误、连接失败 |
+  | 1 | 交易信息日志截图 | td 交易日志（`td order submitted` / `td rtn trade` / `td cancel submitted`） |
+  | 2 | 系统运行信息日志截图 | 进程启动（`start \|`）、登录链（`td connecting` / `td login success` / `td login day loaded`）、心跳告警（`td heartbeat warning`） |
+  | 3 | **监测信息**日志截图 | 阈值越限（`td compliance threshold reached`）、暂停/恢复（`td trading paused changed`）、规则变更（`trading rules changed`） |
+  | 4 | 错误提示信息日志截图 | 本地拒绝（`td place_order rejected*`）、柜台错误（`td rsp order insert rejected` 等，含 `error_id` / `error_msg`）、连接失败（`td disconnected` / `td front disconnected`） |
 
-- **关键约束**：四类必须**可分别筛出**并截图——不能混在一起。所以监测类事件要有独立可识别的分类维度。
+- **关键约束**：四类必须**可分别筛出**并截图——不能混在一起。分类维度 = 日志文件（logger / 进程）+ `level` + `keyword`（`GET /api/logs/content`，前端日志页的 Logger 过滤 / level 过滤 / keyword 搜索），四类各用上表关键字即可单独筛出。
+- **重复报单事件本身没有独立日志行**：重复计数是 `td_status.ext.compliance` 的计数事实，经风控页 S5 的计数截图举证（`GET /api/td/risk/stats`，契约 rest §2.9.14），不在 S11 的日志截图中单列——S11 判据只要求四类记录各一张截图（「包括但不限于」）。
 - **判据**：文档只要求「满足业务追溯需要」，无留存期、无字段格式要求。
 
 ## 4. 两份文档的冲突表（一律取更宽口径）
