@@ -229,3 +229,56 @@ TEST(PublishChangedAccountsTest, LogoutRollbackChangesArePublished) {
     EXPECT_EQ(publish_changed_accounts(sessions, published),
               std::vector<std::string>{"account_001"});
 }
+
+// ============================================================================
+// 合规计数进键（#585 / 契约 td-status §2.3）：报撤单计数变化必须重推状态帧
+// ============================================================================
+
+namespace {
+
+ComplianceCounters counters_with_order(int order_count,
+                                       int cancel_count = 0,
+                                       int duplicate_open = 0) {
+    ComplianceCounters counters;
+    counters.order_count = order_count;
+    counters.cancel_count = cancel_count;
+    counters.duplicate_open_count = duplicate_open;
+    return counters;
+}
+
+}  // namespace
+
+TEST(TdStatusPublishKeyTest, ComplianceCountersChangeKey) {
+    // 合规 §5.2.3 要求「实时统计」：报撤单计数变化必须让状态帧重推（计数在 ext 里），
+    // 否则 dzweb / 前端只能等下一个状态转移才看到新数字。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    const auto before = td_status_publish_key(status, counters_with_order(3));
+    const auto after = td_status_publish_key(status, counters_with_order(4));
+    EXPECT_FALSE(before == after) << "order counter growth must republish the status frame";
+
+    const auto canceled = td_status_publish_key(status, counters_with_order(4, /*cancel=*/1));
+    EXPECT_FALSE(after == canceled) << "cancel counter growth must republish too";
+}
+
+TEST(TdStatusPublishKeyTest, ComplianceCountersEqualKeepsKeyStable) {
+    // 计数未变时不得每轮 sweep 都重推（否则主循环变成定时灌帧）。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    EXPECT_TRUE(td_status_publish_key(status, counters_with_order(3)) ==
+                td_status_publish_key(status, counters_with_order(3)));
+}
+
+TEST(TdStatusPublishKeyTest, OnlyComplianceChangedIsDetected) {
+    // 状态字段全同、只有计数变化 → 只重推状态帧（不重复推进度帧）。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    const auto before = td_status_publish_key(status, counters_with_order(0));
+    const auto only_counters = td_status_publish_key(status, counters_with_order(1));
+    EXPECT_TRUE(td_status_only_compliance_changed(before, only_counters));
+
+    // 状态字段也变 → 不是「只有计数变化」，进度帧要照常推。
+    auto ready_to_next = make_status(TdState::Ready, 10, "20261123", "08:45:32");
+    EXPECT_FALSE(td_status_only_compliance_changed(
+        before, td_status_publish_key(ready_to_next, counters_with_order(1))));
+
+    // 计数没变 → 也不是「只有计数变化」。
+    EXPECT_FALSE(td_status_only_compliance_changed(before, before));
+}

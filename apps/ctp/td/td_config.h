@@ -5,10 +5,12 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "common/sched_common.h"
+#include "td/td_compliance_stats.h"
 #include "td/td_query_pacer.h"
 #include "td/td_trading_rules.h"
 
@@ -132,14 +134,57 @@ struct AccountConfig {
     std::string account_name;
     bool enabled = true;
     bool risk_control_enabled = false;  // 账户级风控开关 (单层)
+    /// 合规监测阈值（#585 / 契约 td-config §2.2）：日累计计数达到或超过阈值时弹窗预警。
+    ///
+    /// **账户级而非三层**：三个指标是账户级日累计（报单 / 报撤单 / 重复报单），不是每合约
+    /// 下单规则，进 `TradingRulesLayer` 按品种/合约覆盖没有语义。**全部默认 0 = 不检查**
+    /// （ADR 0070 决策 10）；阈值本身不受 `risk_control_enabled` 影响读取，但重复报单计数
+    /// 与阈值预警在风控关闭时不执行（ADR 0070 决策 2：监测项之一的「预警」随开关）。
+    ComplianceThresholds compliance_thresholds;
     // 账户币种不在这里：平台不持有账户币种（ADR 0065），且资金回报的 CurrencyID 当前未映射，
     // 故平台内币种=未知。旧配置里的 currency_id 按总则 §8 未知字段忽略；启动只解码不写回，
     // 下一次配置 op 全量 save() 时消失。
     CtpAccountExt ext;  // 该接口类型的连接参数 (interface_type = ctp)
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
-        AccountConfig, account_id, account_name, enabled, risk_control_enabled, ext)
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(AccountConfig,
+                                                account_id,
+                                                account_name,
+                                                enabled,
+                                                risk_control_enabled,
+                                                compliance_thresholds,
+                                                ext)
 };
+
+/// 合规监测阈值的字段级补丁（#585；`UpdateAccount` 的 `compliance_thresholds` 子对象）。
+///
+/// 语义与其它账户字段一致：**缺失字段保留旧值**（契约 td-config §2.1 字段级 merge）。
+/// 字段类型非法 / 超出 int32 → 抛 `std::invalid_argument`（整次配置 op 不生效）；
+/// 取值范围（非负）不在这里判——由 `validate` 在落盘前判，与三层规则「校验先于落盘」同款
+/// 时序（ADR 0068 决策 12）。
+///
+/// @throws std::invalid_argument 补丁不是对象 / 字段不是整数 / 整数超出 int32
+inline void apply_compliance_thresholds_patch(const nlohmann::json& patch,
+                                              ComplianceThresholds* thresholds) {
+    if (!patch.is_object()) {
+        throw std::invalid_argument("compliance_thresholds must be an object");
+    }
+    // 三个字段共用一条解码路径：类型与范围规则（`decode_trading_rules_int32`）与三层规则
+    // 共用同一实现，避免「配置文件加载」与「配置补丁」两条路径各写一份而分叉（#579 的教训）。
+    const auto assign = [&patch](const char* field, std::int32_t* out) {
+        const auto it = patch.find(field);
+        if (it == patch.end()) {
+            return;
+        }
+        std::int32_t value = 0;
+        if (const auto err = decode_trading_rules_int32(*it, field, &value)) {
+            throw std::invalid_argument(*err);
+        }
+        *out = value;
+    };
+    assign("order_count", &thresholds->order_count);
+    assign("order_cancel_count", &thresholds->order_cancel_count);
+    assign("duplicate_count", &thresholds->duplicate_count);
+}
 
 /// CTP 进程级 `ext`（契约 td-config §2.3）：`SetExt` 的补丁目标。
 ///

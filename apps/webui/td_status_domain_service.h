@@ -6,6 +6,8 @@
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -51,6 +53,23 @@ public:
         mirror_.update(instance_id, kDomainTdStatus, payload);
         ws_.broadcast("td_rtn_status", instance_id, payload);
         SPDLOG_DEBUG("td_rtn_status pushed | instance={}", instance_id);
+    }
+
+    /// 某账户最近一帧细状态全量 payload（契约 td-status §2.1）；未收到过 = `nullopt`。
+    ///
+    /// 只读镜像、不做字段解释：合规计数读取（`GET /api/td/risk/stats`，契约 rest §2.9.14）
+    /// 需要「账户当前交易日 + ext.compliance」两样，由调用方按契约 §2.3 取。返回空 =
+    /// 该账户从未上报过状态（网关停机 / 老网关），调用方据此**不**用 0 冒充数据。
+    [[nodiscard]] std::optional<nlohmann::json> latest_status(const std::string& account_id) const {
+        const nlohmann::json instance = mirror_.instance(account_id);
+        if (!instance.is_object()) {
+            return std::nullopt;
+        }
+        const auto status = instance.find(std::string(kDomainTdStatus));
+        if (status == instance.end() || !status->is_object()) {
+            return std::nullopt;
+        }
+        return *status;
     }
 
 private:

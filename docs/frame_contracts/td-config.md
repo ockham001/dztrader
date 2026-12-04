@@ -35,7 +35,7 @@
 
 ### 双侧约定
 
-- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`risk_control_enabled`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
+- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`risk_control_enabled`/`compliance_thresholds`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
 - **dzweb**：请求 payload 透传到目标进程（不解析、不校验柜台特有 `ext`），按 `instance_id` 路由；但**账户唯一性校验**读取通用层 `op`/`account_id`（§5）。收到回报后按 `instance_id` 定位进程，更新配置镜像并按网关整组 reconcile 账户注册表。
 
 ---
@@ -48,7 +48,7 @@
 
 | op | params 字段 | 状态保护 | 说明 |
 |---|---|---|---|
-| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`risk_control_enabled`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
+| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`risk_control_enabled`、`compliance_thresholds`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
 | `RemoveAccount` | `account_id`\* | 否 | 删除账户配置；**不删除交易数据**（ADR 0045）；若该账户有活跃会话，执行时销毁会话并推 Offline（ADR 0045 决策 5） |
 | `UpdateAccount` | `account_id`\* + 以下通用字段/`ext` 的任意子集 | 见下文 | 字段级 merge：通用字段缺失保留旧值；`ext` 内字段缺失保留旧值，`password` 缺失/空串/`"****"` 保留旧值；`frontends` 提供则整体替换。**`account_name` 不受状态保护**（纯展示字段，任意会话状态可改）；仅当请求触及连接参数（`ext` 内任何键）时才要求目标账户 `Idle` |
 | `SetAccountEnabled` | `account_id`\*、`enabled`\* | 否 | 启用/禁用只影响后续连接请求（禁用后连接被拒），不强制断开已有会话（断开由连接控制帧负责） |
@@ -76,6 +76,7 @@
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
 | `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒 |
 | `risk_control_enabled` | bool | 账户级风控开关，默认 `false` |
+| `compliance_thresholds` | object | 合规监测阈值（合规文档 5.2.2 条 / 合规文档 5.2.3 条 的日累计计数阈值，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 8/10）：`{order_count, order_cancel_count, duplicate_count}`，三个 int，**各自默认 0 = 不检查**。日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（不拒单）。可盘中热改（不要求 Idle）；Accepted 后立即对下一笔生效。字段级 merge：补丁缺失的键保留旧值 |
 | `ext` | object | 该接口类型的连接参数（CTP schema 见 2.3） |
 
 > **账户币种不在本层**：平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）。资金回报自带的 `CurrencyID` **当前未映射**，因此平台内币种是**未知**——不展示、不猜。旧配置 / 旧请求里残留的 `currency_id` 键按《帧契约：通用规则》§8「未知字段忽略」丢弃，无需迁移（启动只解码不写回，下一次配置 op 落盘时消失）。
@@ -154,6 +155,7 @@
     "account_name": "我的主账户",
     "enabled": true,
     "risk_control_enabled": false,
+    "compliance_thresholds": {"order_count": 0, "order_cancel_count": 0, "duplicate_count": 0},
     "ext": {
       "broker_id": "9999",
       "password": "****",

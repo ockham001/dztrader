@@ -20,13 +20,15 @@
 #include "process_mirror.h"
 #include "shm_writer.h"
 #include "td_session_guard.h"
+#include "td_status_domain_service.h"
 #include "td_trades_query.h"
 
 namespace dztrader::webui {
 
 /// 交易数据 REST（契约 rest §2.9）：委托列表 `GET /api/td/orders` + 成交列表
 /// `GET /api/td/trades` + 持仓列表 `GET /api/td/positions` + 资金列表
-/// `GET /api/td/trading_accounts` + 统计 `GET /api/td/stats`。
+/// `GET /api/td/trading_accounts` + 统计 `GET /api/td/stats` + 合规统计
+/// `GET /api/td/risk/stats`。
 ///
 /// 委托/成交列表口径（§2.9.1）：在线（Ready）账户 + 当前交易日，由 `TdDomainService` 解析；
 /// 持仓/资金列表口径不同：**全部已登记账户（含离线）+ 各账户锚点日**，账户全集与锚点日由
@@ -36,6 +38,11 @@ namespace dztrader::webui {
 ///
 /// 统计（§2.9.5）：读 dzweb 内存计数器（`TdDomainService::stats_body()`），不直查库、
 /// 不接受 `accounts` 过滤；未装配 / 未就绪 → 200 `{"available":false,"reason":"not_ready"}`。
+///
+/// 合规统计（§2.9.14）：读 `td_status` 镜像里的 `ext.compliance`——它同样是**进程内状态
+/// 计数器**（td 会话内维护，库里没有独立表），因此与「记录一律直查交易库」不矛盾：
+/// ADR 0043 禁止的是保留委托/成交等**记录镜像**，计数器（§2.9.5 的 4 值与本端点的 5 值）
+/// 是 dzweb/td 允许持有的状态（ADR 0043 决策 1/4、ADR 0070 决策 3）。
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；
@@ -61,6 +68,9 @@ public:
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
     ///        未装配/打开失败 → 下单端点 503 `shm writer not available`，**不降级本地分配**）
+    /// @param status_domain 交易网关细状态领域服务（合规统计端点读 `td_status` 镜像里的
+    ///        `ext.compliance`，契约 td-status §2.3 / rest §2.9.14；nullptr = 未装配 →
+    ///        该端点返回 200 `not_ready` 降级，与 `/api/td/stats` 同语义）
     TdCtrl(std::shared_ptr<Repository> repo,
            std::shared_ptr<TdDomainService> domain,
            std::shared_ptr<TdOrdersQuery> orders,
@@ -70,7 +80,8 @@ public:
            std::shared_ptr<TdAccountRegistry> registry = nullptr,
            std::shared_ptr<ProcessMirror> process_mirror = nullptr,
            std::shared_ptr<ShmWriter> shm_writer = nullptr,
-           std::shared_ptr<shm::OrderIdMeta> order_id_meta = nullptr)
+           std::shared_ptr<shm::OrderIdMeta> order_id_meta = nullptr,
+           std::shared_ptr<TdStatusDomainService> status_domain = nullptr)
         : ControllerBase(std::move(repo)),
           domain_(std::move(domain)),
           orders_(std::move(orders)),
@@ -80,7 +91,8 @@ public:
           registry_(std::move(registry)),
           process_mirror_(std::move(process_mirror)),
           shm_writer_(std::move(shm_writer)),
-          order_id_meta_(std::move(order_id_meta)) {}
+          order_id_meta_(std::move(order_id_meta)),
+          status_domain_(std::move(status_domain)) {}
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(TdCtrl::get_orders, "/api/td/orders", drogon::Get);
@@ -88,6 +100,7 @@ public:
     ADD_METHOD_TO(TdCtrl::get_positions, "/api/td/positions", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_trading_accounts, "/api/td/trading_accounts", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_stats, "/api/td/stats", drogon::Get);
+    ADD_METHOD_TO(TdCtrl::get_risk_stats, "/api/td/risk/stats", drogon::Get);
     ADD_METHOD_TO(TdCtrl::refresh_trading_account,
                   "/api/td/trading_accounts/{1}/refresh",
                   drogon::Post);
@@ -126,6 +139,22 @@ public:
     /// （§2.9.8 精神）。
     void get_stats(const drogon::HttpRequestPtr& req,
                    std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
+    /// GET `/api/td/risk/stats`（契约 rest §2.9.14 / ADR 0070 决策 3）：合规统计。
+    ///
+    /// 口径 = **在线（Ready）账户 + 该账户最近一帧状态里的当日合规计数**（按柜台报文数
+    /// 计，一个 leg 算一笔），与 `/api/td/stats` 的父单口径 `total_orders` **并存不复用**：
+    /// 两个数字不同是正常的，UI 必须标注口径（ADR 0070 决策 3）。
+    ///
+    /// 数据源是 `TdStatusDomainService` 的 `td_status` 镜像（td 在每笔报/撤单后重推状态帧，
+    /// 计数在 `ext.compliance`）；**不查库**——计数是进程内状态，库里没有独立表。
+    /// 账户状态帧的 `date` 与当前交易日不一致（上一交易日残留）→ 不计入，避免把昨天的
+    /// 计数当成今天的。没有状态帧 / 老网关无该字段的账户**不出现在 `accounts` 里**，
+    /// 不用 0 冒充数据（前端据此显示占位）。
+    ///
+    /// 未装配 domain / status_domain → 200 `{"available":false,"reason":"not_ready"}`。
+    void get_risk_stats(const drogon::HttpRequestPtr& req,
+                        std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11）：
     /// 手动刷新单账户资金快照（任意已认证用户，非 admin）→ `DZ_FRAME_TD_REFRESH_REQ`。
@@ -186,6 +215,8 @@ private:
     std::shared_ptr<ProcessMirror> process_mirror_;
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<shm::OrderIdMeta> order_id_meta_;
+    /// 细状态领域服务（合规统计端点读 td_status 镜像；见 ctor 注释）。
+    std::shared_ptr<TdStatusDomainService> status_domain_;
 };
 
 }  // namespace dztrader::webui

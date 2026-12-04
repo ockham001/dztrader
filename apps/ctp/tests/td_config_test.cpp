@@ -842,5 +842,37 @@ TEST_F(TdConfigTest, ValidateRejectsInvalidRulesTiers) {
     }
 }
 
+TEST_F(TdConfigTest, ValidateRejectsNegativeComplianceThreshold) {
+    // 负数阈值没有语义（日累计计数恒 >= 0，永远不会触发），按「内容非法」拒绝而不是
+    // 静默当 0 —— 「配了 -1」与「没配」必须可区分（#585 / 契约 td-config §7）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.accounts[0].compliance_thresholds.duplicate_count = -1;
+    auto err = validate(cfg);
+    ASSERT_TRUE(err.has_value());
+    EXPECT_NE(err->find("compliance_thresholds"), std::string::npos);
+    EXPECT_NE(err->find("duplicate_count"), std::string::npos);
+}
+
+TEST_F(TdConfigTest, ValidatePassesNonNegativeComplianceThreshold) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.accounts[0].compliance_thresholds.order_count = 10;
+    EXPECT_EQ(validate(cfg), std::nullopt);
+}
+
+TEST_F(TdConfigTest, ComplianceThresholdsSurviveSaveLoadRoundTrip) {
+    // 配置持久化：新字段写进文件后重新加载必须原样回来（否则重登一次阈值就丢）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.accounts[0].compliance_thresholds =
+        ComplianceThresholds{.order_count = 5, .order_cancel_count = 8, .duplicate_count = 2};
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    cfg.save(path_);
+    const TdConfig loaded = TdConfig::load(path_);
+    ASSERT_EQ(loaded.accounts.size(), 1u);
+    EXPECT_EQ(loaded.accounts[0].compliance_thresholds, cfg.accounts[0].compliance_thresholds);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

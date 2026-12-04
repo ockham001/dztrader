@@ -184,6 +184,20 @@ std::optional<std::string> validate(const TdConfig& cfg) {
         if (acct.ext.broker_id.empty()) {
             return std::format("broker_id empty | account_id=\"{}\"", acct.account_id);
         }
+
+        // 合规监测阈值（#585 / ADR 0070 决策 10）：负数没有语义（日累计计数恒 >= 0，阈值
+        // 永远不会触发）。按「内容非法」拒绝而不是静默当 0 处理——「配了 -1」与「没配」
+        // 必须可区分，否则用户会以为阈值生效了。
+        const ComplianceThresholds& limits = acct.compliance_thresholds;
+        const char* negative_field = limits.order_count < 0          ? "order_count"
+                                     : limits.order_cancel_count < 0 ? "order_cancel_count"
+                                     : limits.duplicate_count < 0    ? "duplicate_count"
+                                                                     : nullptr;
+        if (negative_field != nullptr) {
+            return std::format(
+                "compliance_thresholds invalid | account_id=\"{}\" field={} reason=negative",
+                acct.account_id, negative_field);
+        }
     }
 
     // 契约 td-config §5 / §7：account_id 本配置内唯一；account_name 与 account_id 展平判定

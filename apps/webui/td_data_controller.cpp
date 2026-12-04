@@ -312,6 +312,74 @@ void TdCtrl::get_stats(const drogon::HttpRequestPtr& req,
     callback(json_response(drogon::k200OK, domain_->stats_body()));
 }
 
+// 契约 rest §2.9.14：合规统计（#585 / ADR 0070 决策 3）。
+void TdCtrl::get_risk_stats(const drogon::HttpRequestPtr& req,
+                            std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 认证由 JWT advice 处理；读端点全部已认证用户可读（契约 rest §2.9.1）。
+    // 本端点忽略全部 query 参数（与 §2.9.5 同口径：口径固定为在线账户 + 当前交易日）。
+    (void)req;
+    if (!domain_ || !status_domain_) {
+        // 装配缺失：按未就绪降级而非 5xx（契约 rest §2.9.8 精神）。
+        SPDLOG_WARN("td risk stats not wired | domain={} status_domain={}", domain_ != nullptr,
+                    status_domain_ != nullptr);
+        callback(json_response(drogon::k200OK, td_degraded_body(kTdReasonNotReady)));
+        return;
+    }
+
+    static constexpr std::array<const char*, 5> kCounterKeys = {
+        "order_count", "cancel_count", "duplicate_open_count", "duplicate_close_count",
+        "duplicate_cancel_count"};
+    const std::vector<std::string> online = domain_->online_accounts();
+    const std::optional<std::string> trading_day = domain_->current_trading_day();
+    nlohmann::json accounts = nlohmann::json::array();
+    std::array<std::int64_t, kCounterKeys.size()> totals{};
+
+    for (const std::string& account_id : online) {
+        const std::optional<nlohmann::json> status = status_domain_->latest_status(account_id);
+        if (!status.has_value()) {
+            continue;  // 从未收到状态帧：不用 0 冒充数据（前端显示占位）
+        }
+        // 状态帧的 `date` 是**会话交易日**（契约 td-status §2.1）：与当前交易日不一致 =
+        // 上一交易日的残留帧，不能当今天的计数展示。
+        const std::string session_day = status->value("date", std::string{});
+        if (!trading_day.has_value() || session_day != *trading_day) {
+            continue;
+        }
+        const auto ext = status->find("ext");
+        if (ext == status->end() || !ext->is_object()) {
+            continue;
+        }
+        const auto compliance = ext->find("compliance");
+        if (compliance == ext->end() || !compliance->is_object()) {
+            continue;  // 老网关（无 #585 计数器）：不伪造 0
+        }
+        nlohmann::json item = {{"account_id", account_id}};
+        for (std::size_t i = 0; i < kCounterKeys.size(); ++i) {
+            const auto value = compliance->find(kCounterKeys[i]);
+            // 字段缺失 / 类型不符按 0 处理（前向兼容：新老网关混跑时新增字段可能缺失），
+            // 但整个 compliance 对象缺失时上面已经跳过——「没有数据」与「数据是 0」可区分。
+            const std::int64_t count = (value != compliance->end() && value->is_number_integer())
+                                           ? value->get<std::int64_t>()
+                                           : 0;
+            item[kCounterKeys[i]] = count;
+            totals[i] += count;
+        }
+        accounts.push_back(std::move(item));
+    }
+
+    nlohmann::json totals_json = nlohmann::json::object();
+    for (std::size_t i = 0; i < kCounterKeys.size(); ++i) {
+        totals_json[kCounterKeys[i]] = totals[i];
+    }
+    callback(json_response(drogon::k200OK,
+                           {{"available", true},
+                            {"trading_day", trading_day.has_value() ? nlohmann::json(*trading_day)
+                                                                    : nlohmann::json(nullptr)},
+                            {"online_accounts", online},
+                            {"accounts", std::move(accounts)},
+                            {"totals", std::move(totals_json)}}));
+}
+
 // 契约 rest §2.9.11：资金手动刷新（写端点，fire-and-forget）。
 void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
                                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,

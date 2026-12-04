@@ -829,6 +829,16 @@ export interface TdCtpProcessExt {
     rules?: TdTradingRulesLayer
 }
 
+// 合规监测阈值（契约 td-config §2.2：#585 / ADR 0070 决策 8/10）：三个日累计计数阈值，各自默认 0 = 不检查，达到或超过经 NOTIFY_UI 弹窗预警（不拒单）
+export interface TdComplianceThresholds {
+    /** 报单笔数阈值（按柜台报文数计，一个 leg 算一笔），0 = 不检查 */
+    order_count?: number
+    /** 报撤单笔数阈值（报单 + 撤单的合并指标），0 = 不检查 */
+    order_cancel_count?: number
+    /** 重复报单笔数阈值（重复开仓 + 重复平仓 + 重复撤单合计），0 = 不检查 */
+    duplicate_count?: number
+}
+
 // 交易账户配置（契约 td-config §2.2 通用层 + §2.3 接口类型 ext）：通用层字段缺失时按该节默认值，ext 由目标网关按接口类型校验
 export interface TdAccountConfig {
     /** 账户 ID（柜台真实投资者代码），不可变 key，全局唯一（跨接口类型，ADR 0045/ADR 0056） */
@@ -839,6 +849,8 @@ export interface TdAccountConfig {
     enabled?: boolean
     /** 账户级风控开关，默认 false */
     risk_control_enabled?: boolean
+    /** 合规监测阈值（契约 td-config §2.2）；三个字段各自默认 0 = 不检查 */
+    compliance_thresholds?: TdComplianceThresholds
     /** 该接口类型的连接参数（本期只有 ctp；未知字段忽略，契约 td-config §8） */
     ext?: TdCtpAccountExt
 }
@@ -916,6 +928,22 @@ export interface TdCtpStatusExt {
     unknown_price_type?: number
     /** 本会话累计收到的不认识的开平标志次数（契约 td-status §2.3） */
     unknown_position_effect?: number
+    /** 合规计数器（契约 td-status §2.3；#585）：计数变化会重推状态帧 */
+    compliance?: TdComplianceCounters
+}
+
+// 合规计数器（契约 td-status §2.3）：按柜台报文数（一个 leg 算一笔）计，与 rest §2.9.5 的父单口径 total_orders 并存且不同；日切清零
+export interface TdComplianceCounters {
+    /** 报单笔数（按柜台报文数计，§5.2.2）；不受风控开关影响 */
+    order_count?: number
+    /** 撤单笔数（按实际发出的撤单报文计，§5.2.2）；不受风控开关影响 */
+    cancel_count?: number
+    /** 重复开仓单笔数（§5.2.3；四元组全等判定，开关关闭时保持 0） */
+    duplicate_open_count?: number
+    /** 重复平仓单笔数（§5.2.3；平今/平昨归入平仓类） */
+    duplicate_close_count?: number
+    /** 重复撤单笔数（§5.2.3；同一父单一次撤单拆 N leg 只计一次） */
+    duplicate_cancel_count?: number
 }
 
 // 交易网关账户级细状态全量结构（契约 td-status §2.1；WS td_rtn_status 的 data，始终全量、后到覆盖先到）

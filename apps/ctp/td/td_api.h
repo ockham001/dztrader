@@ -166,7 +166,9 @@ private:
 
     // === 状态/健康度 ===
     /// 推送指定账户的当前状态到 SHM (DZ_FRAME_RTN_TD_STATUS + RTN_PROGRESS, payload 为 TdStatus)
-    void update_status(const std::string& account_id);
+    /// @param publish_progress 是否同时推 RTN_PROGRESS。默认 true；只有「合规计数变化、
+    ///   状态字段没变」时由 {@link publish_changed_states} 传 false —— 进度帧重复推是纯浪费。
+    void update_status(const std::string& account_id, bool publish_progress = true);
     /// 主循环每轮的会话状态 sweep (契约 td-status §3 触发场景 1): 对比本账户上次推送键
     /// (td_status_publish_key), 有变化才调 update_status。状态转移来源分散 (SPI 回调 /
     /// 连接与登录超时定时器 / 跨日登出 / 自动调度), 统一在此收敛, 不逐个调用点补推送 (#409)。

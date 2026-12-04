@@ -2498,5 +2498,176 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
            "not only in holdings_)";
 }
 
+// ============================================================================
+// 合规计数与阈值预警（#585 / ADR 0070 决策 2/3/8）
+//
+// 纯逻辑判据见 `td_compliance_stats_test`（计数口径 / 穿越判据 / 日切）。本段只钉**接线**：
+// 计数真的发生在「报文发出成功之后」、按 leg 计、不受开关影响、重复项在开关后面、
+// 预警真的走 NOTIFY_UI 弹窗且不拒单、日切真的清零。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, ComplianceOrderCountIsPerLegAndRunsWithRiskDisabled) {
+    // 监测（§5.2.2 必测项）**不随风控开关**：关着风控下单，报单笔数照样按报文（leg）增长。
+    // 一笔 2 leg 的 AUTO 单必须 +2（不是 +1，也不是「按父单计」）。
+    session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    // 昨仓 2、今仓 0，卖 5 → 平昨 2 + 开 3（2 leg）。
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    DzOrderReq req{};
+    std::strcpy(req.strategy_id, "strat1");
+    std::strcpy(req.account_id, "acc1");
+    std::strcpy(req.instrument_id, "rb2701");
+    req.order_id = 811;
+    req.price = 3500.0;
+    req.volume = 5;
+    req.direction = DZ_DIRECTION_SHORT;
+    req.price_type = DZ_PRICE_LIMIT;
+    req.position_effect = DZ_POSITION_EFFECT_AUTO;
+    session_->place_order(req);
+
+    ASSERT_EQ(sent_orders_.size(), 2u) << "premise: the AUTO plan must be two legs";
+    EXPECT_EQ(session_->compliance_counters().order_count, 2)
+        << "one leg = one counter message, regardless of the risk switch";
+    EXPECT_EQ(session_->compliance_counters().cancel_count, 0);
+    // 重复项在开关后面：关风控时即使四元组全等也不计数。
+    EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 0);
+    EXPECT_EQ(session_->compliance_counters().duplicate_close_count, 0);
+}
+
+TEST_F(TdPlaceOrderValidationTest, ComplianceDuplicateOrderCountsOnlyWhenRiskEnabled) {
+    session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
+    session_->set_compliance_config(/*risk_enabled=*/true, ComplianceThresholds{});
+    enter_ready_with_instrument();
+
+    // 四元组全等的两笔开仓单（合约 + 方向 + 数量 + 价格）→ 第二笔算重复开仓 1。
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/901, 1));
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/902, 1));
+    EXPECT_EQ(session_->compliance_counters().order_count, 2);
+    EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1);
+
+    // 关掉开关后继续下单：报单笔数仍增长（监测不随），重复计数不再增长（开关后）。
+    session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/903, 1));
+    EXPECT_EQ(session_->compliance_counters().order_count, 3);
+    EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1)
+        << "duplicate detection must stay behind the switch";
+}
+
+TEST_F(TdPlaceOrderValidationTest, ComplianceThresholdWarnsViaNotifyUiAndDoesNotReject) {
+    // §5.3.1：达到阈值弹窗预警；预警**不拒单**（ADR 0070 决策 8：预警与拦截正交）。
+    session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
+    session_->set_compliance_config(/*risk_enabled=*/true, ComplianceThresholds{.order_count = 2});
+    enter_ready_with_instrument();
+    notifications_.clear();
+
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/911, 1));
+    EXPECT_TRUE(notifications_.empty()) << "1 < 2, no crossing yet";
+
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/912, 1));
+    ASSERT_EQ(sent_orders_.size(), 2u) << "warning must not reject the crossing order";
+    ASSERT_FALSE(notifications_.empty()) << "crossing the threshold must produce a UI notification";
+    const auto& alert = notifications_.back();
+    EXPECT_EQ(alert.level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(alert.popup) << "验收要求可截图的「对接警示」→ 必须弹窗";
+    EXPECT_NE(alert.message.find("报单笔数"), std::string::npos);
+
+    // 同一次越限只弹一次（继续增长不再刷屏）。
+    const std::size_t after_crossing = notifications_.size();
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/913, 1));
+    EXPECT_EQ(notifications_.size(), after_crossing);
+
+    // 预警**不写** DZ_FRAME_TD_RISK_REJECT（它承载「拦截」语义，混用会让下游误读成单被拒）。
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        EXPECT_NE(view.type(), DZ_FRAME_TD_RISK_REJECT)
+            << "threshold warnings must use the notify channel, not the risk-reject frame";
+    }
+}
+
+TEST_F(TdPlaceOrderValidationTest, ComplianceCountersResetOnTradingDayRolloverOnly) {
+    enter_ready_with_instrument();
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/921, 1));
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/922, 1));
+    ASSERT_EQ(session_->compliance_counters().order_count, 2);
+
+    // 同日重登（set_trading_day 收到同一个交易日）不得清零：当天真实笔数就是真实笔数。
+    session_->set_trading_day(kDay);
+    EXPECT_EQ(session_->compliance_counters().order_count, 2);
+
+    // 跨交易日 → 日切清零（唯一重置点）。
+    session_->set_trading_day(kDay - 1);
+    EXPECT_EQ(session_->compliance_counters(), ComplianceCounters{});
+}
+
+TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCancelNeedsRiskOn) {
+    session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
+    session_->set_compliance_config(/*risk_enabled=*/true, ComplianceThresholds{});
+    session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
+    session_->enter_ready_for_test();
+    session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
+    session_->set_trading_rules(
+        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->on_rsp_qry_investor_position(
+        position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
+    flush_persist();
+
+    auto send_auto_sell = [this](DzOrderId order_id) {
+        DzOrderReq req{};
+        std::strcpy(req.strategy_id, "strat1");
+        std::strcpy(req.account_id, "acc1");
+        std::strcpy(req.instrument_id, "rb2701");
+        req.order_id = order_id;
+        req.price = 3500.0;
+        req.volume = 5;
+        req.direction = DZ_DIRECTION_SHORT;
+        req.price_type = DZ_PRICE_LIMIT;
+        req.position_effect = DZ_POSITION_EFFECT_AUTO;
+        session_->place_order(req);
+    };
+    send_auto_sell(/*order_id=*/931);
+    // 第二笔用显式开仓（1 个 leg）而不是 AUTO：第一笔的预冻结占掉了可平昨仓，再拆 AUTO 会
+    // 只发出 1 个 leg、把「按 leg 计」的断言变成与冻结时序耦合。四元组（合约/方向/数量/
+    // 价格）与第一笔父单相同 → 撤单判定键相同（重复撤单的判据）。
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
+                                     /*order_id=*/932, /*volume=*/5, /*price=*/3500.0));
+
+    session_->set_order_action_send_hook(
+        [](CThostFtdcInputOrderActionField& /*f*/, int /*request_id*/) { return 0; });
+    // 撤第一笔：2 个 leg → 撤单笔数 +2；重复撤单按父单判一次（首次，不重复）。
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/931));
+    EXPECT_EQ(session_->compliance_counters().cancel_count, 2);
+    EXPECT_EQ(session_->compliance_counters().duplicate_cancel_count, 0);
+
+    // 撤第二笔（四元组相同的父单）→ 重复撤单 +1，撤单笔数 +1。
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/932));
+    EXPECT_EQ(session_->compliance_counters().cancel_count, 3);
+    EXPECT_EQ(session_->compliance_counters().duplicate_cancel_count, 1);
+
+    // 监测不随开关（ADR 0070 决策 2）：关掉风控后再下一笔并撤掉，撤单笔数照样增长，
+    // 重复撤单不再增长（它在开关后面）。
+    session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
+    session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
+                                     /*order_id=*/933, /*volume=*/5, /*price=*/3500.0));
+    EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/933));
+    EXPECT_EQ(session_->compliance_counters().cancel_count, 4);
+    EXPECT_EQ(session_->compliance_counters().duplicate_cancel_count, 1);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp
