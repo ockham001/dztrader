@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""test_check_ledger.py — R4 提示必须带恢复路径（#424 AC1）
+"""test_check_ledger.py — R4 提示必须带恢复路径 + 合并授权/开票正文判定（#424 AC1 / #617）
 
 为什么需要：`check_ledger.py` 的 R4 对「open + `ready-for-agent` 但正文缺非空
 `## 拍板记录`」报警，级别是 **warning**。#411 的废弃会话把这条 warning 读成开工前置：
 开工 7.6 分钟发起合并授权提问、阻塞 3,280s（54m40s），用户跳过（空选项）后整段会话作废。
 根因不是「报警太多」，而是提示只说「补段」、没说「照样继续实现」。所以这里锁三件事：
 
-1. 提示文本含恢复路径关键字（继续实现 / PR 创建后 / 禁止开工即问）；
+1. 提示文本含恢复路径关键字（开工前问 / 补写 / 禁止拖到 PR 创建后，#617 口径）；
 2. 这段提示真的被 `main()` 打印（只判常量存在会让「补段」提示盖回来）；
 3. `--selftest` 自己也会断言同一组关键字（离线、不联网）。
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 import ast
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -31,7 +32,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import check_ledger  # noqa: E402
 
-RECOVERY_KEYWORDS = ("继续实现", "PR 创建后", "禁止开工即问")
+RECOVERY_KEYWORDS = ("开工前问", "补写", "禁止拖到 PR 创建后")
 
 
 class R4RecoveryHintTest(unittest.TestCase):
@@ -76,6 +77,70 @@ class R4RecoveryHintTest(unittest.TestCase):
         self.assertIn("恢复路径", result.stdout)
         for keyword in RECOVERY_KEYWORDS:
             self.assertIn(keyword, result.stdout)
+
+
+class MergeAuthorizationTest(unittest.TestCase):
+    """#617：closeout 靠合并授权决定是否 arm auto-merge，解析必须机器可判。"""
+
+    def test_explicit_tokens(self) -> None:
+        self.assertEqual(
+            check_ledger.authorization_state("## 拍板记录\n\n- **合并授权**：auto\n"), "auto")
+        self.assertEqual(
+            check_ledger.authorization_state("## 拍板记录\n\n- **合并授权**：manual\n"), "manual")
+
+    def test_legacy_conditional_grants_are_auto(self) -> None:
+        body = ("## 拍板记录\n\n- **合并授权**：CI 绿 + 双轴审查通过即 squash 合并关单；"
+                "用户要自己看 PR 时改为「先不合并」\n")
+        self.assertEqual(check_ledger.authorization_state(body), "auto")
+
+    def test_manual_hold_is_not_auto(self) -> None:
+        body = "## 拍板记录\n\n- **合并授权**：先不合并，PR 留给我审\n"
+        self.assertEqual(check_ledger.authorization_state(body), "manual")
+
+    def test_missing_and_unrecognized(self) -> None:
+        self.assertEqual(check_ledger.authorization_state("# 背景\n\n正文\n"), "missing")
+        self.assertEqual(
+            check_ledger.authorization_state("## 拍板记录\n\n- **来源**：#574 复盘\n"),
+            "unrecognized")
+
+    def test_authorization_only_touches_ledger_section(self) -> None:
+        body = ("# 背景\n\n合并授权：auto（正文别处的叙述）\n\n"
+                "## 拍板记录\n\n- **来源**：#574\n")
+        self.assertEqual(check_ledger.authorization_state(body), "unrecognized")
+
+
+class ValidateIssueBodyTest(unittest.TestCase):
+    """#617：issue-create.sh 的正文守卫与 R4 同口径（非空拍板记录 + 至少一条 AC）。"""
+
+    def test_valid_body_passes(self) -> None:
+        body = "## 验收标准\n\n- [ ] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n"
+        self.assertEqual(check_ledger.validate_issue_body(body), [])
+
+    def test_missing_ledger_is_rejected(self) -> None:
+        body = "## 验收标准\n\n- [ ] 第一条\n"
+        problems = check_ledger.validate_issue_body(body)
+        self.assertTrue(any("拍板记录" in problem for problem in problems), problems)
+
+    def test_missing_acceptance_items_is_rejected(self) -> None:
+        body = "## 拍板记录\n\n- **合并授权**：auto\n\n随便写两句\n"
+        problems = check_ledger.validate_issue_body(body)
+        self.assertTrue(any("验收标准" in problem for problem in problems), problems)
+
+    def test_validate_body_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "good.md"
+            good.write_text(
+                "## 验收标准\n\n- [ ] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n",
+                encoding="utf-8")
+            bad = Path(tmp) / "bad.md"
+            bad.write_text("## 背景\n\n没有拍板记录\n", encoding="utf-8")
+            ok = subprocess.run([sys.executable, str(SCRIPT), "--validate-body", str(good)],
+                                capture_output=True, text=True, cwd=str(REPO_ROOT))
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            rejected = subprocess.run([sys.executable, str(SCRIPT), "--validate-body", str(bad)],
+                                      capture_output=True, text=True, cwd=str(REPO_ROOT))
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn("拍板记录", rejected.stderr)
 
 
 if __name__ == "__main__":

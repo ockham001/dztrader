@@ -15,7 +15,9 @@
 #       PR 正文 auto-close 守卫（#316 AC4，与提交标题共用 check_commit_subject.py）/
 #       门禁分槽 + 票型放行判定（#316 AC2，scripts/gate_status.py，pre-push 共用）/
 #       构建身份比对逻辑（#515，check_build_info.py 的 commit/HEAD 判定与 run-dev 接线）/
-#       前端五件套。
+#       收尾唯一入口（#617，closeout.sh 把台账/授权/验证标记/push/PR/auto-merge 串成一条
+#       默认拒绝的路径）/ 开票守卫（#617，issue-create.sh 在 gh issue create 前校验
+#       「## 拍板记录」+ AC）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
 #       conanfile.py 与内置 JSON 单头的版本漂移由 scripts/check_json_vendor_version.py 拦住。
@@ -401,9 +403,29 @@ check_pr_create() {
     # 建 PR 的守卫入口（#504 / retro #492–#497）：#495 的 PR 正文写了 `Closes #495`，本地没人拦，
     # CI 的 `PR body (no closing keywords)` job 红 → 改正文后整轮 CI 重跑（wait-ci 1,127s）。
     # pr-create.sh 把标题/正文两道 check_commit_subject 守卫串进 gh pr create 的正常路径
-    # （与 push-ticket.sh 同构）；selftest 用假 gh 覆盖「合法建 PR / 正文或标题含 closing
-    # keyword 拒建且不调 gh / 缺参数」，不联网、不碰工作区。
+    # （与 push-ticket.sh 同构）；#617 又加了 `--auto-merge`（读拍板记录的合并授权后
+    # arm `gh pr merge --auto --squash`，仓库未开 allow_auto_merge 时给可操作错误）。
+    # selftest 用假 gh 覆盖「合法建 PR / closing keyword 拒建且不调 gh / 缺参数 /
+    # auto 授权 arm / manual 不 arm / 未开 auto-merge 报可操作错误」，不联网、不碰工作区。
     "$ROOT/scripts/pr-create.sh" --selftest
+}
+
+check_closeout() {
+    # 收尾唯一入口（#617）：#574–#588 复盘的根因是「规则与脚本都在，但没串成动作点」——
+    # 13 张实现票 11 张缺拍板记录、14 票只有 1 次 auto-merge、review marker 手工写。
+    # closeout.sh 串行做：票级台账(R4/R6) → 合并授权(auto/manual) → 工作区/PR 守卫 →
+    # 验证标记（--review-axes 在最终 HEAD 统一写）→ push-ticket → pr-create → arm auto-merge。
+    # selftest 在临时仓库里用假 gh/git 覆盖 R4/R6 拒绝时不 push/不 merge、正常顺序
+    # push→PR→merge、--no-merge 与 manual 不 arm、--dry-run 无写操作、已有 PR 复用。
+    "$ROOT/scripts/closeout.sh" --selftest
+}
+
+check_issue_create() {
+    # 开票守卫（#617）：#574–#588 波 13 张实现票 11 张正文没有 `## 拍板记录`，收尾只能退回
+    # 提问（夜间四票 ask = 74% 墙钟）。issue-create.sh 在 `gh issue create` 之前校验
+    # 正文（复用 check_ledger.py --validate-body：非空拍板记录 + 至少一条 `- [ ]` AC），
+    # 拒绝时打印含这两段的模板。selftest 用假 gh 覆盖合法/缺段/缺 AC/参数透传。
+    "$ROOT/scripts/issue-create.sh" --selftest
 }
 
 # ---- 前端 ----------------------------------------------------------------
@@ -447,6 +469,8 @@ run_step "build identity (#515)" check_build_info
 run_step "md production lock marker (#480)" check_md_lock_marker
 run_step "review verification marker (#289)" check_review_marker
 run_step "pr create wrapper (#504)" check_pr_create
+run_step "closeout entry (#617)" check_closeout
+run_step "issue create guard (#617)" check_issue_create
 if [ "$C_ONLY" -eq 0 ]; then
     run_step "frontend (type-check/lint/lint:css/test/gen:types)" check_frontend
 fi

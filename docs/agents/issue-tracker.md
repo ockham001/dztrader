@@ -2,15 +2,15 @@
 
 本仓库的 issue、spec 与票都落在 GitHub Issues，全部操作走 `gh` CLI（在仓库克隆内运行时自动推断仓库，也可用 `git remote -v` 核对）。
 
-**只往本仓（`ockham001/dztrader`）建 issue**，不要往技能来源仓 `mattpocock/skills` 建——在 fork / clone 里 `gh` 可能默认指向 upstream 父仓。本会话首次 `gh issue create` 前用 `gh repo view --json nameWithOwner` 确认目标。
+**只往本仓（`ockham001/dztrader`）建 issue**，不要往技能来源仓 `mattpocock/skills` 建——在 fork / clone 里 `gh` 可能默认指向 upstream 父仓。本会话首次开票前用 `gh repo view --json nameWithOwner` 确认目标。
 
 ## 约定操作
 
-- **建 issue**：`gh issue create --title "..." --body "..."`（多行正文用 heredoc）
+- **建 issue（唯一入口）**：`./scripts/issue-create.sh --title "..." --body-file <path> [--label ...]`（#617）。它在 `gh issue create` 之前校验正文必须有非空 `## 拍板记录` + 至少一条 `- [ ]` AC，缺则拒绝并打印模板；其余参数原样透传给 `gh issue create`。**不要裸 `gh issue create`**——正常路径只有这一个入口（#574–#588：13 张实现票 11 张缺拍板记录，收尾只能退回提问）。用 `./scripts/issue-create.sh --template` 取模板。
 - **读 issue**：`gh issue view <number> --json number,title,body,labels,comments`
 - **列 issue**：`gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`，配 `--label` / `--state` 过滤
-- **子 issue**：`gh issue create --parent <parent> ...`，或事后 `gh issue edit <parent> --add-sub-issue <child>`；旧版 gh 用 `gh api --method POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>`（数据库 id）；不支持 sub-issue 时在子 issue 正文顶部写 `Part of #<parent>`
-- **阻塞边**：GitHub **原生 issue dependencies**（UI 可见的标准表示）。加边用原生命令：`gh issue create --blocked-by <n>,<n> ...` / `gh issue edit <child> --add-blocked-by <blocker>`（≥2.94）；旧版 gh 用 `gh api --method POST repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`，其中 `<blocker-db-id>` 是阻塞者的数字**数据库 id**（`gh api repos/<owner>/<repo>/issues/<n> --jq .id`，不是 `#number` 或 `node_id`）。原生边可用时**不写** `Blocked by:` 正文行
+- **子 issue**：`./scripts/issue-create.sh --parent <parent> --title ... --body-file ...`，或事后 `gh issue edit <parent> --add-sub-issue <child>`；旧版 gh 用 `gh api --method POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>`（数据库 id）；不支持 sub-issue 时在子 issue 正文顶部写 `Part of #<parent>`
+- **阻塞边**：GitHub **原生 issue dependencies**（UI 可见的标准表示）。加边用 `./scripts/issue-create.sh --blocked-by <n>,<n> ...`（透传）或 `gh issue edit <child> --add-blocked-by <blocker>`（≥2.94）；旧版 gh 用 `gh api --method POST repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`，其中 `<blocker-db-id>` 是阻塞者的数字**数据库 id**（`gh api repos/<owner>/<repo>/issues/<n> --jq .id`，不是 `#number` 或 `node_id`）。原生边可用时**不写** `Blocked by:` 正文行
 - **数未关闭阻塞者**：`gh api repos/<owner>/<repo>/issues/<n> --jq .issue_dependencies_summary.blocked_by`（0 = 可开工）。注意 `gh issue view <n> --json blockedBy` 含**已关闭**的阻塞者，要用就自己过滤：`--jq '[.blockedBy.nodes[] | select(.state == "OPEN")] | length'`
 - **评论**：`gh issue comment <number> --body "..."`
 - **打/去标签**：`gh issue edit <number> --add-label "..."` / `--remove-label "..."`
@@ -28,7 +28,7 @@
 
 ## 拆票（to-tickets）
 
-- **每张票都做成母票的 sub-issue**（`gh issue create --parent <spec> ...`）：这是台账 R1 与 spec 收口的机器判据——`check_ledger.py` 靠 `subIssuesSummary` 判「子票全关、母票还开着」，用 `Part of #<parent>` 正文行的票**它看不见**，母票会静默空挂（#41、#153 就是这样挂了两天）。源码是既有 issue 时尤其必须做。
+- **每张票都做成母票的 sub-issue**（`./scripts/issue-create.sh --parent <spec> ...`）：这是台账 R1 与 spec 收口的机器判据——`check_ledger.py` 靠 `subIssuesSummary` 判「子票全关、母票还开着」，用 `Part of #<parent>` 正文行的票**它看不见**，母票会静默空挂（#41、#153 就是这样挂了两天）。源码是既有 issue 时尤其必须做。
 - **每条决策至少落一张子票 AC**（#424 AC4）：spec 里每条 ADR 决策、契约里每条声称的行为，拆票时都要能指向某张子票的某条 AC。缺了这一步，决策会静默地「只实现一半」——ADR 0049 决策 5（回报交易日不一致 ⇒ 报错 + 主动登出）没有任何子票 AC 覆盖，直到 #410 收口才发现，只能补开 #423（#416 取证）。
 - **spec 收口时逐条核对**：母票收口评论按 [ticket-closeout.md](ticket-closeout.md) §6「决策逐条符合性表 + 差异清单」逐行核对，差异列的每一行要么有后续票号，要么写明不跟踪理由。
 
@@ -66,7 +66,7 @@ spec 正文里的「决策」清单若复述某份 ADR 的决策，**引用 ADR 
 
 **地图**是一个 issue、**票**是它的子 issue。
 
-- **地图**：单个 issue，标签 `wayfinder:map`，正文承载 Notes / Decisions-so-far / Fog。`gh issue create --label wayfinder:map`
+- **地图**：单个 issue，标签 `wayfinder:map`，正文承载 Notes / Decisions-so-far / Fog。用 `./scripts/issue-create.sh --label wayfinder:map --no-guard ...` —— **例外说明**：wayfinder 地图 / 票是决策产物（没有 `## 拍板记录` 与 AC），`--no-guard` 显式跳过正文守卫并打印提醒；实现类 issue 不得使用该参数。
 - **子票**：作为地图的 GitHub sub-issue 关联；标签 `wayfinder:<type>`（`research`/`prototype`/`grilling`/`task`）；被认领后指派给执行者。**地图与票只带 `wayfinder:*` 标签，不贴 `ready-for-agent` 一类分诊标签**——它们产出的是决策，不是可开工实现
 - **阻塞**：见上面「约定操作」的**阻塞边**（原生 dependencies，不另走一套）
 - **关掉阻塞者不是删除依赖边**：边保留；`blocked_by` 只统计**未关闭**的阻塞者，所以阻塞票一关，子票就自动从 0 → 可开工（别理解成有人手工解除了阻塞）
