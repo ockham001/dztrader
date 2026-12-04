@@ -105,6 +105,24 @@ def _indent(raw: str) -> int:
     return len(raw) - len(raw.lstrip())
 
 
+def _dispatch_can_trigger(wf: dict) -> bool:
+    """本 workflow 是否可能由 workflow_dispatch 触发。
+
+    `workflow_dispatch` 能被**任意分支**触发（GitHub 允许选 ref），因此「写缓存」
+    在 dispatch 可达时必须额外限定 `github.ref == 'refs/heads/main'`，否则手动在
+    feature 分支上跑一次就会写出一份 main/PR 都 restore 不到的孤儿（#610）。
+    """
+    return "workflow_dispatch" in wf.get("triggers", set())
+
+
+def _mentions_main_ref(text: str | None) -> bool:
+    """if 条件里是否显式限定了 main ref。"""
+    if not text:
+        return False
+    t = " ".join(text.split()).lower()
+    return "refs/heads/main" in t
+
+
 def _strip_comment(raw: str) -> str:
     """去掉行尾注释（# 前有空白才算注释；避免误伤 '#'606'' 之类）。"""
     m = re.search(r"\s+#", raw)
@@ -313,6 +331,19 @@ def check_workflow(name: str, wf: dict) -> list[str]:
                 _mentions_push_only(step["if"]) or _mentions_push_only(job_if)
             ) and _push_guarded_to_default_branch(wf)
             if guarded_by_if or push_ok:
+                # ---- P4 (#610)：dispatch 可达时，仅有「非 PR」还不够 ----
+                # `event_name != 'pull_request'` 在 feature 分支的 dispatch 上同样成立，
+                # 会写出 main/PR 都 restore 不到的缓存。必须显式限定 main ref。
+                if _dispatch_can_trigger(wf) and not (
+                    _mentions_main_ref(step["if"]) or _mentions_main_ref(job_if)
+                ):
+                    findings.append(
+                        f"{where}: this write only excludes pull_request, but the workflow "
+                        "is reachable via workflow_dispatch (which can run on ANY branch) — "
+                        "a dispatch on a feature branch would write an orphan cache no "
+                        "branch can restore (#610). Add `github.ref == 'refs/heads/main'` "
+                        "to the condition"
+                    )
                 continue
             findings.append(
                 f"{where}: cache write is not guarded against pull_request/tag refs "
@@ -642,6 +673,36 @@ jobs:
 """
 
 
+# P4 fixtures (#610): dispatch 可达 + 写缓存
+_DISPATCH_WF_WRITE_BAD = """name: CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache
+        uses: actions/cache@v4
+        if: github.event_name != 'pull_request'
+"""
+
+_DISPATCH_WF_WRITE_OK = """name: CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  warm:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache
+        uses: actions/cache@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+"""
+
+
 def _selftest() -> int:
     failures: list[str] = []
     count = 0
@@ -780,6 +841,27 @@ def _selftest() -> int:
         "sccache is not misclassified as ccache (substring trap)",
         writes("mozilla-actions/sccache-action@v0.0.11", "true") is False,
         "sccache treated as ccache => wrongly assumed write",
+    )
+
+    # --- P4 (#610)：dispatch 可达时，仅「非 PR」不够，必须限定 main ref ---
+    expect(
+        "_mentions_main_ref detects the guard",
+        _mentions_main_ref("github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"),
+    )
+    expect("_mentions_main_ref rejects bare non-PR", not _mentions_main_ref("github.event_name != 'pull_request'"))
+    expect(
+        "dispatch-reachable workflow is detected",
+        _dispatch_can_trigger(parse_workflow(_DISPATCH_WF_WRITE_BAD)),
+    )
+    expect(
+        "non-PR write WITHOUT main ref in dispatch-reachable wf is RED",
+        len(check_workflow("p4a.yml", parse_workflow(_DISPATCH_WF_WRITE_BAD))) == 1,
+        str(check_workflow("p4a.yml", parse_workflow(_DISPATCH_WF_WRITE_BAD))),
+    )
+    expect(
+        "same write WITH main ref is clean",
+        check_workflow("p4b.yml", parse_workflow(_DISPATCH_WF_WRITE_OK)) == [],
+        str(check_workflow("p4b.yml", parse_workflow(_DISPATCH_WF_WRITE_OK))),
     )
 
     if failures:
