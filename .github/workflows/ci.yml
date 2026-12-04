@@ -398,6 +398,363 @@ jobs:
             .cache/ci-stats/*.txt
           if-no-files-found: ignore
 
+  # ============================================================
+  # Linux PR 侧分片（#608）
+  # ============================================================
+  # 为什么分片：Linux job 的 `Build` 占 74%（实测 run 47220375877：852s / 1152s），
+  # 而它同时是 PR 关键路径的地板。分片把「编译 + 链接 + 测试」摊到多台免费 runner。
+  #
+  # 为什么**不**改为扩 ccache（已实测否决）：C++ 工作集结构性大于任何合理缓存上限
+  # （本地 ccache 5.0/5.0 GiB 仍 99.88% 满、3510 次 cleanup；CI 1200M 也 100.5% 满、
+  # 196 次 cleanup）。有限 max-size 必然被 LRU 淘汰，命中率上不去。且实测「100% 命中」
+  # 的构建仍需 215.7s（本地 8 核）——那是 1290 次链接 + 1031 次缓存查找的固定成本，
+  # 扩缓存消不掉。
+  #
+  # 为什么**非 PR 不分片**：分片后每片都要写一份 ccache，4 片 × 周轮换 2 份 = 8 份，
+  # 直接撑爆 10 GiB 配额。main push 不阻塞 PR，让它保持全量单 job 并充当**唯一**
+  # ccache 写入方；PR 侧 4 片共用同一份只读缓存 ⇒ 零额外配额。
+  linux-plan:
+    name: Linux shard plan
+    needs: scope
+    # ⚠ 在**所有** PR 上跑，不加 full/ci-full 条件（#608 审查 B1）。
+    # 原因：fast 模式下需要产出 `preflight-only` 那一个片，而 preflight 是
+    # scripts/docs 改动的**唯一**验证面（#289 快路径的语义就是「跳过重活、保留
+    # preflight」）。若这里也要求 full，fast PR 会一个 Linux job 都不跑 —— 等于
+    # 静默丢掉整个验证面，而 ci-gate 仍会判绿（因为期望值同样被写成 skipped）。
+    if: github.event_name == 'pull_request'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.shards.outputs.matrix }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 以下三步只在「需要分片」时才有意义（full 或 ci-full）。fast 下 matrix 是固定的
+      # `preflight-only`，不必装 conan / configure —— 省约 40s（#608 审查：fast 路径要廉）。
+      - name: Install Conan
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        run: pip install "conan==2.32.0"
+
+      # PR 侧缓存只读（#606）：写入方是 main 的 linux job。
+      - name: Restore Conan packages (read-only, #606)
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      # 只 configure（拿到 shards.json），不 build —— 本 job 的唯一产出是 matrix。
+      - name: Setup (conan install + cmake configure)
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        run: ./scripts/setup.sh release
+
+      # matrix 的生成逻辑在脚本里（可单测），不在 yaml 里内联 python：
+      # matrix 配错 = 分片覆盖洞（某片没跑 = 那些测试永不运行而 CI 全绿），
+      # 这是本仓反复踩过的失效形态，必须有 selftest 兜住。
+      # --shards 在 fast 下允许不存在：脚本的 fast 分支在读取 shards.json 之前就返回，
+      # 不会因文件缺失而失败（已由 selftest 覆盖）。
+      - name: Emit matrix from shards.json
+        id: shards
+        run: |
+          set -euo pipefail
+          matrix="$(python3 scripts/ci_shard_matrix.py \
+            --shards build/linux/x86_64/Release/shards.json \
+            --event "${{ github.event_name }}" \
+            --mode "${{ needs.scope.outputs.mode }}" \
+            --ci-full "${{ contains(github.event.pull_request.labels.*.name, 'ci-full') }}")"
+          echo "matrix: $matrix"
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  linux-pr:
+    name: Linux (${{ matrix.name }})
+    needs: [scope, linux-plan]
+    # 同样在所有 PR 上跑（#608 审查 B1）：matrix 在 fast 下只有 `preflight-only` 一个片，
+    # 该片只执行 preflight、不 build/test/frontend。条件式跳过会让 fast PR 无验证。
+    if: github.event_name == 'pull_request'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.linux-plan.outputs.matrix) }}
+    env:
+      DZ_SMOKE_STRICT: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compute ccache cache key (weekly rotation, #595)
+        id: ccache-key
+        if: matrix.build_all || matrix.run_tests
+        run: |
+          set -euo pipefail
+          this_week="$(date -u +%G-W%V)"
+          prev_week="$(date -u -d '7 days ago' +%G-W%V)"
+          [[ -n "$this_week" && -n "$prev_week" ]] || { echo "::error::empty ISO week suffix"; exit 1; }
+          echo "week=${this_week}" >> "$GITHUB_OUTPUT"
+          echo "prev=${prev_week}" >> "$GITHUB_OUTPUT"
+
+      # PR 侧 **只读**（#606）：所有分片共用 main 写的那一份缓存（同一个 key），
+      # 因此分片不增加任何缓存配额。save 恒为 false。
+      - name: Restore ccache (read-only, #606/#608)
+        if: matrix.build_all || matrix.run_tests
+        uses: hendrikmuhs/ccache-action@v1.2
+        continue-on-error: true
+        with:
+          key: ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.week }}
+          restore-keys: |
+            ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.prev }}
+            ccache-linux
+          max-size: 1200M
+          append-timestamp: false
+          save: false
+
+      - name: Install clang-format 21 (apt.llvm.org, official LLVM)
+        if: matrix.run_preflight
+        run: |
+          # ⚠ 必须加 apt.llvm.org 源：ubuntu-24.04 的 noble 官方仓库**没有**
+          # clang-format-21（只有 18）。漏掉这行会让 apt-get install 直接失败，
+          # 整片 linux-pr 红 → PR 永久红。与 linux job 的同名步骤必须保持一致。
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-toolchain-21.list > /dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y clang-format-21
+          clang-format-21 --version
+
+      - name: Repo preflight (C 段，清单见脚本头)
+        if: matrix.run_preflight
+        run: ./scripts/preflight.sh --c-only
+
+      - name: Install Conan
+        run: pip install "conan==2.32.0"
+
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      - name: Restore npm packages (read-only, #606)
+        if: matrix.run_frontend
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Setup (conan install + cmake configure)
+        run: ./scripts/setup.sh release
+
+      # 构建本片 target（来自 shards.json，见 cmake/DzShards.cmake）。
+      # 全量片（非 PR）走 build_all，保持原行为不变。
+      - name: Build (shard targets)
+        if: matrix.build_all || matrix.run_tests
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.build_all }}" = "true" ]; then
+            ./scripts/build.sh --config release
+          else
+            targets="${{ matrix.targets }}"
+            [ -n "$targets" ] || { echo "::error::empty targets for shard ${{ matrix.name }}"; exit 1; }
+            args=()
+            for t in $targets; do args+=(--target "$t"); done
+            echo "shard ${{ matrix.name }} targets: ${#args[@]} arg(s)"
+            ./scripts/build.sh --config release "${args[@]}"
+          fi
+
+      # ⚠ 分片 job **不能**跑 `check_ci_shards.py`（#608 实际 CI 两轮打红后的结论）。
+      #
+      # 它的 S8 检查「每个分片目录是否真含测试」，需要**全部分片目录**的
+      # `<target>_tests.cmake`。而分片 job 只构建自己那一片：webui 片构建完成后，
+      # `apps/sysmon` / `libs/*` / `apps/ctp` 的 `_tests.cmake` 根本不存在，
+      # 于是 S8 必然对其他片报「finds 0 tests」（run 47247997564 实证：
+      # webui 片报出 sysmon-api/ctp-master/libs-rest 共 10 条，而另 3 片全绿）。
+      #
+      # 这不是 S8 逻辑错，是**归属错**：它只能在「全量构建树」里跑。
+      # 正确位置是**非 PR 的 `linux` job**（全量构建，见该 job 的 after-build 步骤）。
+      # PR 侧覆盖正确性由另外两道保证：
+      #   1. configure 期 cmake/DzShards.cmake 的 FATAL_ERROR（完整性硬校验）；
+      #   2. preflight 的 `check_ci_shards.py --allow-missing`（--c-only 段，静态部分）。
+      #
+      # 下方 ccache stats 保留：它是本片的真实构建证据。
+
+      - name: ccache stats
+        if: always() && (matrix.build_all || matrix.run_tests)
+        continue-on-error: true
+        run: ccache --show-stats || true
+
+      # 分片测试：--test-dir 逐个跑本片目录（#608 给 test.sh 新增的参数）。
+      # 必须同时保留 --preset（test-base 的 label 过滤），否则会多发现 slow/perf 用例。
+      #
+      # 集成 smoke 排除在分片之外：`dz_smoke_test` spawn 5 个真实进程
+      # （dztraderd/dzmd_ctp/dztd_ctp/dzweb/stg_demo），它们分属 4 个不同的片，
+      # 跨片凑不齐 ⇒ 必然假失败。它由独立的 linux-smoke job 承担（与 Windows 同一设计）。
+      #
+      # 排除用 ctest 的 `-E`（regex），**不用** test.sh 的 --test-name：后者是 `-R`
+      # 白名单，要表达「除 smoke 外全部」需要负向前瞻 `(?!...)`，而 ctest 走 POSIX
+      # ERE、不支持前瞻（实测会静默匹配不到任何用例 → 假绿）。
+      - name: C++ Tests (shard)
+        if: matrix.run_tests
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.build_all }}" = "true" ]; then
+            ./scripts/test.sh --config release
+            exit 0
+          fi
+          dirs="${{ matrix.dirs }}"
+          [ -n "$dirs" ] || { echo "::error::empty dirs for shard ${{ matrix.name }}"; exit 1; }
+          # 走 test.sh 而不是裸 ctest（#608 审查 B2）：裸 ctest 用默认**串行**，
+          # 实测 apps/master 串行 47.1s vs -j4 12.2s —— 4 倍差距会直接吃掉分片收益。
+          # test.sh 统一处理并行度（CTEST_PARALLEL_LEVEL=4）、test_home 清空与构建锁。
+          args=()
+          for d in ${dirs//,/ }; do
+            args+=(--test-dir "build/linux/x86_64/Release/$d")
+          done
+          # 集成冒烟剔出分片：它 spawn 5 个跨片 exe，由独立的 linux-smoke job 跑。
+          # 用 --exclude（ctest -E）而非 --test-name：后者是 -R 白名单，
+          # 要表达「除 smoke 外全部」需要负向前瞻，而 ctest 走 POSIX ERE、不支持。
+          ./scripts/test.sh --config release "${args[@]}" \
+            --exclude '^Smoke(Test|DegradedTest|TdLifecycleTest)\.'
+
+      # 前端五件套只在一个片跑（matrix.run_frontend），否则 4 片各跑一遍。
+      - name: Frontend Type Check
+        if: matrix.run_frontend
+        working-directory: apps/webui/frontend
+        run: npm run type-check
+
+      - name: Frontend Lint
+        if: matrix.run_frontend
+        working-directory: apps/webui/frontend
+        run: npm run lint && npm run lint:css
+
+      - name: Frontend Contract Types Freshness
+        if: matrix.run_frontend
+        working-directory: apps/webui/frontend
+        run: |
+          npm run gen:types
+          git diff --exit-code src/types/generated.ts
+
+      - name: Frontend Tests
+        if: matrix.run_frontend
+        working-directory: apps/webui/frontend
+        run: npm run test
+
+      # 失败诊断（#597 的教训：Windows 日志抓不到时靠 artifact 定位）。
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-last-test-log-${{ matrix.name }}
+          path: build/linux/x86_64/Release/Testing/Temporary/
+          if-no-files-found: ignore
+
+  # 集成 smoke 独占一台 runner（#608，与 Windows 的 windows-smoke 同一设计）：
+  # dz_smoke_test spawn 真实 dztraderd + dzmd_ctp + dztd_ctp + dzweb + stg_demo，
+  # 分片后这些 exe 分属 4 个片、跨片不可能凑齐。这里构建全部生产 exe + smoke 自身，
+  # 只跑 smoke 的 3 个用例。
+  linux-smoke:
+    name: Linux smoke (integration)
+    needs: scope
+    if: >-
+      github.event_name == 'pull_request' &&
+      (needs.scope.outputs.mode == 'full' ||
+       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      DZ_SMOKE_STRICT: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compute ccache cache key (weekly rotation, #595)
+        id: ccache-key
+        run: |
+          set -euo pipefail
+          this_week="$(date -u +%G-W%V)"
+          prev_week="$(date -u -d '7 days ago' +%G-W%V)"
+          [[ -n "$this_week" && -n "$prev_week" ]] || { echo "::error::empty ISO week suffix"; exit 1; }
+          echo "week=${this_week}" >> "$GITHUB_OUTPUT"
+          echo "prev=${prev_week}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore ccache (read-only, #606/#608)
+        uses: hendrikmuhs/ccache-action@v1.2
+        continue-on-error: true
+        with:
+          key: ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.week }}
+          restore-keys: |
+            ccache-linux-${{ github.ref }}-${{ steps.ccache-key.outputs.prev }}
+            ccache-linux
+          max-size: 1200M
+          append-timestamp: false
+          save: false
+
+      - name: Install Conan
+        run: pip install "conan==2.32.0"
+
+      - name: Restore Conan packages (read-only, #606)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.conan2
+          key: conan2-${{ runner.os }}-${{ hashFiles('conanfile.py', 'profiles/linux-gcc') }}
+          restore-keys: |
+            conan2-${{ runner.os }}-
+
+      - name: Setup (conan install + cmake configure)
+        run: ./scripts/setup.sh release
+
+      - name: Build production exes + smoke
+        run: |
+          set -euo pipefail
+          targets="dztraderd dzmd_ctp dztd_ctp dzweb stg_demo dz_smoke_test dzweb_frontend"
+          args=()
+          for t in $targets; do args+=(--target "$t"); done
+          ./scripts/build.sh --config release "${args[@]}"
+
+      - name: Integration smoke test
+        run: |
+          set -euo pipefail
+          ctest --preset linux-release \
+            --test-dir build/linux/x86_64/Release/apps/master \
+            -R '^Smoke(Test|DegradedTest|TdLifecycleTest)\.' --no-tests=error
+
+      - name: Upload test log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-smoke-last-test-log
+          path: build/linux/x86_64/Release/Testing/Temporary/
+          if-no-files-found: ignore
+
   linux:
     name: Linux (GCC Release)
     # schedule / dispatch 只为预热 Windows 缓存（见 windows-cache-warm）；Linux 已由每次
@@ -408,10 +765,14 @@ jobs:
     # push / dispatch 下它被 skip；GitHub 会把 needs 的 skip 传播到本 job，除非 if 里含
     # 状态检查函数。`!cancelled()` 即该用途（比 always() 更精确：工作流被取消时不硬跑）。
     # 这保证 main push 与 run_perf dispatch 的现有语义完全不变。
+    #
+    # #608：本 job 现在**只服务非 PR 事件**（main push / run_perf dispatch）。
+    # PR 侧走 linux-plan + linux-pr（分片）+ linux-smoke。
+    # 这样 main 保持全量单 job、仍是唯一 ccache 写入方（分片写入会撑爆 10 GiB 配额）。
     needs: scope
     if: >-
       !cancelled() &&
-      (github.event_name == 'push' || github.event_name == 'pull_request' ||
+      (github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.run_perf))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -614,19 +975,21 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
-      # 分片覆盖洞的**强制**检查（#597）：preflight 在 setup 之前跑（拿不到 shards.json，
-      # 那里是 --allow-missing 的 SKIP），这里在 configure 之后跑真正的那一遍。
-      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
-      - name: CI shard coverage (after configure)
-        run: python3 scripts/check_ci_shards.py
-
-      # 快路径（#289 AC3）：fast 模式下跳过构建与测试，但**只有 PR 才可能 fast**。
-      # `needs.scope.outputs.mode != 'fast'` 在非 PR 事件下取值是空串（scope job 未跑），
-      # 此时 `github.event_name != 'pull_request'` 分支为真 → 照常执行（main push 全量）。
-      # `ci-full` 标签是独立逃生口：fast + 标签也强制跑。
+      # #608：本 job 只跑非 PR 事件（main push / run_perf dispatch），所以这里不再需要
+      # 「fast 跳过 / ci-full 强制」的条件 —— 那些条件在非 PR 下恒真，已清理。
+      # fast 快路径现在由 linux-pr 的 `preflight-only` 片承担（见该 job）。
       - name: Build (C++ + frontend dist)
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         run: ./scripts/build.sh --config release
+
+      # 分片覆盖洞的**强制**检查（#597 / S8 #608）。
+      # ⚠ 必须在 Build **之后**：`gtest_discover_tests` 是 POST_BUILD 才生成
+      # `<target>_tests.cmake`，ctest 靠它枚举用例；configure 后 build 前跑 ctest -N
+      # 得到 0 个用例，S8 会对每个目录报「finds 0 tests」（run 47246226219 实证）。
+      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
+      - name: CI shard coverage (after build)
+        run: python3 scripts/check_ci_shards.py
 
       # 命中率证据（#289 AC4）：ubuntu-24.04 的 ccache 4.9 不支持 action 的 JSON job
       # summary；原先只 `ccache --show-stats` 打日志，混在 job 日志里无法跨 run 归因
@@ -661,7 +1024,8 @@ jobs:
           retention-days: 30
 
       - name: C++ Tests (incl. integration smoke)
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         run: ./scripts/test.sh --config release
 
       # 性能基准（#164）：report-only，默认门禁不跑。手动 workflow_dispatch 勾选
@@ -678,24 +1042,28 @@ jobs:
       # 都必然把 mode 判成 full —— 也就是说 **fast 模式下不可能存在前端失败面**，
       # 这些步骤只会空转（每步 npm 冷启动 + type-check 约十几秒到一分钟）。
       - name: Frontend Type Check
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm run type-check
 
       - name: Frontend Lint
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm run lint && npm run lint:css
 
       - name: Frontend Contract Types Freshness
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: |
           npm run gen:types
           git diff --exit-code src/types/generated.ts
 
       - name: Frontend Tests
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm test
 
@@ -972,7 +1340,7 @@ jobs:
     # （全部分片成功才是 success，任一分片失败即 failure）—— 正是聚合想要的语义。
     # windows-plan 是同条件的 matrix 生产者，必须一起纳入，否则「plan 失败、
     # windows 因此 skipped」会被误判成通过。
-    needs: [scope, windows-plan, windows, windows-smoke, windows-shard-reconcile, linux]
+    needs: [scope, windows-plan, windows, windows-smoke, windows-shard-reconcile, linux-plan, linux-pr, linux-smoke, linux]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -268,6 +268,56 @@ def case_test_list_with_filter(fake_dir: Path) -> CaseResult:
     return case
 
 
+def case_test_test_dir(fake_dir: Path) -> CaseResult:
+    """--test-dir（#608）：分片用，必须同时保留 --preset（label 过滤）。"""
+    case = CaseResult("test: --test-dir passes dir + keeps --preset")
+    # fake 环境里没有真构建树，先造出 CTestTestfile.cmake 让前置校验通过。
+    d = fake_dir / "build" / "linux" / "x86_64" / "Release" / "libs" / "core"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "CTestTestfile.cmake").write_text("# fake\n", encoding="utf-8")
+    result = _run("test.sh", ["--test-dir", str(d)], fake_dir)
+    argv = _read_argv(fake_dir, "ctest")
+    case.check(result.returncode == 0, f"rc={result.returncode} stderr={result.stderr!r}")
+    case.check(
+        _subsequence(argv, ["--preset", "linux-release", "--test-dir", str(d)]),
+        f"ctest argv must keep --preset together with --test-dir: {argv}",
+    )
+    return case
+
+
+def case_test_exclude(fake_dir: Path) -> CaseResult:
+    """--exclude（#608）：分片时剔除集成冒烟。多个 exclude 用 | 合成一个 -E。"""
+    case = CaseResult("test: repeated --exclude joined into one -E")
+    result = _run(
+        "test.sh",
+        ["--exclude", "^SmokeTest\\.", "--exclude", "^SmokeTdLifecycleTest\\."],
+        fake_dir,
+    )
+    argv = _read_argv(fake_dir, "ctest")
+    case.check(result.returncode == 0, f"rc={result.returncode} stderr={result.stderr!r}")
+    case.check(argv.count("-E") == 1, f"ctest accepts only one -E, got argv: {argv}")
+    case.check(
+        _subsequence(argv, ["--preset", "linux-release", "-E", "^SmokeTest\\.|^SmokeTdLifecycleTest\\."]),
+        f"excludes not joined with '|': {argv}",
+    )
+    return case
+
+
+def case_test_test_dir_missing_value(fake_dir: Path) -> CaseResult:
+    case = CaseResult("test: --test-dir without value -> usage error")
+    _usage_failure(_run("test.sh", ["--test-dir"], fake_dir), case, "--test-dir")
+    return case
+
+
+def case_test_test_dir_not_a_test_dir(fake_dir: Path) -> CaseResult:
+    """不存在的测试目录必须以 exit 2 拒绝，不能静默跑全量。"""
+    case = CaseResult("test: --test-dir without CTestTestfile -> exit 2")
+    result = _run("test.sh", ["--test-dir", str(fake_dir / "nope")], fake_dir)
+    case.check(result.returncode == 2, f"rc={result.returncode} stderr={result.stderr!r}")
+    case.check("CTestTestfile.cmake" in result.stderr, f"missing diagnostic: {result.stderr!r}")
+    return case
+
+
 def case_test_missing_value(fake_dir: Path) -> CaseResult:
     case = CaseResult("test: --test-name without value -> usage error")
     _usage_failure(_run("test.sh", ["--test-name"], fake_dir), case, "--test-name")
@@ -325,6 +375,10 @@ CASES = (
     case_test_missing_value,
     case_test_missing_label_value,
     case_test_unknown_flag,
+    case_test_test_dir,
+    case_test_exclude,
+    case_test_test_dir_missing_value,
+    case_test_test_dir_not_a_test_dir,
 )
 
 

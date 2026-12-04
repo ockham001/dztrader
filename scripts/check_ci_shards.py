@@ -38,6 +38,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -154,6 +156,61 @@ def check_coverage(data: dict) -> list[str]:
                 f"directory '{d}' registers test targets but is covered by no shard root — "
                 "those tests would NEVER run in CI while it stays green"
             )
+    return findings
+
+
+def check_shard_dirs_have_tests(data: dict, build_root: Path) -> list[str]:
+    """S8：每个分片目录在构建树里必须存在，且**至少有一个 ctest 用例**。
+
+    #608 实测发现：ctest 对「目录存在但没有测试」返回 **exit 8**
+    （`No tests were found!!!`），而分片测试是逐目录跑、任一目录非零即整片红。
+    也就是说一个空目录能让整个分片永久红，而原因（该目录只是暂时没测试）与
+    表现（测试失败）完全不同，排查成本很高。
+
+    #597 在 Windows 侧踩过同一个坑：`libs/trading` 有目录但没有测试，被列入分片后
+    `libs-rest` 片永久红，最后只能把它从定义里移除。本条把那个教训变成机械检查。
+
+    只在构建树存在时检查（preflight 在 CI 里跑在 configure 之前，此时没有构建树，
+    由调用方用 --allow-missing 跳过）。
+
+    ⚠ **只能在「全量构建树」里跑**（#608 实测两轮打红）：S8 要对**每一个**分片目录
+    枚举用例，而分片 job 只构建自己那一片 —— 其余目录的 `<target>_tests.cmake` 不存在
+    （那是 POST_BUILD 产物），`ctest -N` 返回 0，S8 会把别的片全报成漏洞
+    （run 47247997564：webui 片报出 sysmon-api/ctp-master/libs-rest 共 10 条）。
+    正确位置是非 PR 的 `linux` job（全量构建）；PR 分片路径**不要**调本脚本。
+    """
+    findings: list[str] = []
+    for s in data["shards"]:
+        if not isinstance(s, dict):
+            continue
+        name = s.get("name", "?")
+        for d in s.get("dirs") or []:
+            ctestfile = build_root / d / "CTestTestfile.cmake"
+            if not ctestfile.is_file():
+                findings.append(
+                    f"shard '{name}' lists '{d}' but {ctestfile} does not exist — "
+                    "did configure run? ctest --test-dir on a non-test dir exits 8, "
+                    "which would make the whole shard red"
+                )
+                continue
+            try:
+                out = subprocess.run(
+                    ["ctest", "--preset", "linux-release", "--test-dir", str(build_root / d), "-N"],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                ).stdout
+            except (OSError, subprocess.SubprocessError) as exc:
+                findings.append(f"shard '{name}': cannot enumerate tests in '{d}': {exc}")
+                continue
+            n_tests = sum(1 for line in out.splitlines() if line.lstrip().startswith("Test #"))
+            if n_tests == 0:
+                findings.append(
+                    f"shard '{name}' lists '{d}' but ctest finds 0 tests there — "
+                    "ctest exits 8 on 'No tests were found', and the shard runs one "
+                    "ctest per dir, so the whole shard would be permanently red. "
+                    "Remove it from DZ_CI_SHARDS (see #597's libs/trading)"
+                )
     return findings
 
 
@@ -301,6 +358,12 @@ def main(argv: list[str]) -> int:
         "which runs BEFORE setup/configure in CI); the CI-specific step runs it after configure "
         "without this flag, so the guard is never silently lost",
     )
+    parser.add_argument(
+        "--no-shard-dir-tests",
+        action="store_true",
+        help="skip S8 (enumerating tests per shard dir via ctest) — for environments "
+        "without ctest or when the build tree is stale",
+    )
     parser.add_argument("--root", help="repository root (default: the script's repo)")
     args = parser.parse_args(argv)
 
@@ -339,6 +402,23 @@ def main(argv: list[str]) -> int:
 
     findings = check_shards(data["shards"])
     findings += check_coverage(data)
+    # S8：每个分片目录必须真的含测试。只在构建树可定位时检查（--shards 显式给了
+    # 路径时，用它的二级父目录作为构建根：<build>/shards.json -> <build>）。
+    # 无 ctest 可执行文件的离线环境（本地缺 conan / 纯静态扫描）跳过这一步并明说，
+    # 不静默——静默会让这道守卫在需要它时恰好不存在。
+    if args.no_shard_dir_tests:
+        print(
+            "ci shards: SKIP S8 (shard-dir test enumeration disabled via "
+            "--no-shard-dir-tests)",
+            file=sys.stderr,
+        )
+    elif shutil.which("ctest") is None:
+        print(
+            "ci shards: SKIP S8 (ctest not on PATH; cannot enumerate tests per shard dir)",
+            file=sys.stderr,
+        )
+    else:
+        findings += check_shard_dirs_have_tests(data, shards_path.parent)
 
     ci_path = Path(args.ci) if args.ci else root / CI_YML
     try:

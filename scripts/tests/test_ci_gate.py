@@ -35,7 +35,7 @@ WIRING = REPO_ROOT / "scripts" / "check_ci_gate_wiring.py"
 
 # 内置 selftest 的断言数（`ci_gate selftest: OK (N assertions)` 的 N）。
 # 改 `_selftest` 的断言数量时必须同步这里——这是「selftest 退化」的机械守卫。
-EXPECTED_SELFTEST_ASSERTIONS = 54
+EXPECTED_SELFTEST_ASSERTIONS = 62
 
 
 def run(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -80,92 +80,125 @@ class GreenCasesTest(unittest.TestCase):
 
     def test_pr_full_all_success(self) -> None:
         self.assert_green([
-            "--event", "pull_request", "--mode", "full",
-            "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success",
-
- "--result", "windows-smoke=success",
-
- "--result", "windows-shard-reconcile=success", "--result", "linux=success",
+            "--event", "pull_request",
+            "--mode", "full",
+            "--result", "scope=success",
+            "--result", "windows-plan=success",
+            "--result", "windows=success",
+            "--result", "windows-smoke=success",
+            "--result", "windows-shard-reconcile=success",
+            "--result", "linux-plan=success",
+            "--result", "linux-pr=success",
+            "--result", "linux-smoke=success",
+            "--result", "linux=skipped",
         ])
 
     def test_pr_fast_windows_skipped(self) -> None:
         self.assert_green([
-            "--event", "pull_request", "--mode", "fast",
-            "--result", "scope=success", "--result", "windows-plan=skipped",
- "--result", "windows=skipped",
-
- "--result", "windows-smoke=skipped",
-
- "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
+            "--event", "pull_request",
+            "--mode", "fast",
+            "--result", "scope=success",
+            "--result", "windows-plan=skipped",
+            "--result", "windows=skipped",
+            "--result", "windows-smoke=skipped",
+            "--result", "windows-shard-reconcile=skipped",
+            # fast PR 仍必须跑 preflight —— 它是 scripts/docs 改动的唯一验证面
+            # （#608 审查 B1：若这里 skipped，fast PR 将毫无验证而门禁仍判绿）。
+            "--result", "linux-plan=success",
+            "--result", "linux-pr=success",
+            "--result", "linux-smoke=skipped",
+            "--result", "linux=skipped",
         ])
 
     def test_pr_fast_with_ci_full_label_forces_windows(self) -> None:
         """ci-full 是文档承诺的逃生口；打了标签 windows 必须跑且必须判绿（#596 B2）。"""
         self.assert_green([
-            "--event", "pull_request", "--mode", "fast", "--ci-full", "true",
-            "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success",
-
- "--result", "windows-smoke=success",
-
- "--result", "windows-shard-reconcile=success", "--result", "linux=success",
+            "--event", "pull_request",
+            "--mode", "fast",
+            "--ci-full", "true",
+            "--result", "scope=success",
+            "--result", "windows-plan=success",
+            "--result", "windows=success",
+            "--result", "windows-smoke=success",
+            "--result", "windows-shard-reconcile=success",
+            "--result", "linux-plan=success",
+            "--result", "linux-pr=success",
+            "--result", "linux-smoke=success",
+            "--result", "linux=skipped",
         ])
 
     def test_pr_full_with_ci_full_label(self) -> None:
         self.assert_green([
-            "--event", "pull_request", "--mode", "full", "--ci-full", "true",
-            "--result", "scope=success", "--result", "windows-plan=success",
- "--result", "windows=success",
-
- "--result", "windows-smoke=success",
-
- "--result", "windows-shard-reconcile=success", "--result", "linux=success",
+            "--event", "pull_request",
+            "--mode", "full",
+            "--ci-full", "true",
+            "--result", "scope=success",
+            "--result", "windows-plan=success",
+            "--result", "windows=success",
+            "--result", "windows-smoke=success",
+            "--result", "windows-shard-reconcile=success",
+            "--result", "linux-plan=success",
+            "--result", "linux-pr=success",
+            "--result", "linux-smoke=success",
+            "--result", "linux=skipped",
         ])
 
     def test_push_linux_only(self) -> None:
         self.assert_green([
             "--event", "push",
-            "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped",
-
- "--result", "windows-smoke=skipped",
-
- "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
+            "--result", "scope=skipped",
+            "--result", "windows-plan=skipped",
+            "--result", "windows=skipped",
+            "--result", "windows-smoke=skipped",
+            "--result", "windows-shard-reconcile=skipped",
+            "--result", "linux-plan=skipped",
+            "--result", "linux-pr=skipped",
+            "--result", "linux-smoke=skipped",
+            "--result", "linux=success",
         ])
 
     def test_schedule_warms_cache_only(self) -> None:
         """schedule 只为预热 Windows 缓存，linux/skipped 是预期（#596 B1：原先误判为红）。"""
         self.assert_green([
             "--event", "schedule",
-            "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped",
-
- "--result", "windows-smoke=skipped",
-
- "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
+            "--result", "scope=skipped",
+            "--result", "windows-plan=skipped",
+            "--result", "windows=skipped",
+            "--result", "windows-smoke=skipped",
+            "--result", "windows-shard-reconcile=skipped",
+            "--result", "linux-plan=skipped",
+            "--result", "linux-pr=skipped",
+            "--result", "linux-smoke=skipped",
+            "--result", "linux=skipped",
         ])
 
     def test_dispatch_default_skips_linux(self) -> None:
         self.assert_green([
-            "--event", "workflow_dispatch", "--run-perf", "false",
-            "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped",
-
- "--result", "windows-smoke=skipped",
-
- "--result", "windows-shard-reconcile=skipped", "--result", "linux=skipped",
+            "--event", "workflow_dispatch",
+            "--result", "scope=skipped",
+            "--result", "windows-plan=skipped",
+            "--result", "windows=skipped",
+            "--result", "windows-smoke=skipped",
+            "--result", "windows-shard-reconcile=skipped",
+            "--result", "linux-plan=skipped",
+            "--result", "linux-pr=skipped",
+            "--result", "linux-smoke=skipped",
+            "--result", "linux=skipped",
         ])
 
     def test_dispatch_run_perf_runs_linux(self) -> None:
         self.assert_green([
-            "--event", "workflow_dispatch", "--run-perf", "true",
-            "--result", "scope=skipped", "--result", "windows-plan=skipped",
- "--result", "windows=skipped",
-
- "--result", "windows-smoke=skipped",
-
- "--result", "windows-shard-reconcile=skipped", "--result", "linux=success",
+            "--event", "workflow_dispatch",
+            "--run-perf", "true",
+            "--result", "scope=skipped",
+            "--result", "windows-plan=skipped",
+            "--result", "windows=skipped",
+            "--result", "windows-smoke=skipped",
+            "--result", "windows-shard-reconcile=skipped",
+            "--result", "linux-plan=skipped",
+            "--result", "linux-pr=skipped",
+            "--result", "linux-smoke=skipped",
+            "--result", "linux=success",
         ])
 
     def test_needs_json_is_accepted(self) -> None:
@@ -174,7 +207,13 @@ class GreenCasesTest(unittest.TestCase):
             "--needs-json",
             '{"scope":{"result":"success","outputs":{"mode":"full"}},'
             '"windows-plan":{"result":"success","outputs":{}},'
-            '"windows":{"result":"success","outputs":{}},"windows-smoke":{"result":"success","outputs":{}},"windows-shard-reconcile":{"result":"success","outputs":{}},"linux":{"result":"success","outputs":{}}}',
+            '"windows":{"result":"success","outputs":{}},'
+            '"windows-smoke":{"result":"success","outputs":{}},'
+            '"windows-shard-reconcile":{"result":"success","outputs":{}},'
+            '"linux-plan":{"result":"success","outputs":{}},'
+            '"linux-pr":{"result":"success","outputs":{}},'
+            '"linux-smoke":{"result":"success","outputs":{}},'
+            '"linux":{"result":"skipped","outputs":{}}}',
         ])
 
 

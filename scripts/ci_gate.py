@@ -27,27 +27,36 @@ skipped，因此可以安全地作为唯一 required check。
 全量"一致）。两个开关：`ci_full`（PR 带 ci-full 标签，强制 Windows 跑）、
 `run_perf`（dispatch 勾选性能基准，会让 linux 跑起来）。
 
-    event              mode  ci_full  run_perf | scope    windows  linux
-    pull_request       fast  false    -        | success  skipped  success
-    pull_request       fast  true     -        | success  success  success
-    pull_request       full  false    -        | success  success  success
-    pull_request       full  true     -        | success  success  success
-    push               -     -        -        | skipped  skipped  success
-    workflow_dispatch  -     -        true     | skipped  skipped  success
-    workflow_dispatch  -     -        false    | skipped  skipped  skipped
-    schedule           -     -        -        | skipped  skipped  skipped
+    event              mode  ci_full  run_perf | scope   win*  linux-plan  linux-pr  linux-smoke  linux
+    pull_request       fast  false    -        | succ    skip  success     success   skipped      skipped
+    pull_request       fast  true     -        | succ    succ  success     success   success      skipped
+    pull_request       full  false    -        | succ    succ  success     success   success      skipped
+    pull_request       full  true     -        | succ    succ  success     success   success      skipped
+    push               -     -        -        | skip    skip  skipped     skipped   skipped      success
+    workflow_dispatch  -     -        true     | skip    skip  skipped     skipped   skipped      success
+    workflow_dispatch  -     -        false    | skip    skip  skipped     skipped   skipped      skipped
+    schedule           -     -        -        | skip    skip  skipped     skipped   skipped      skipped
+
+（`win*` 是 windows / windows-plan / windows-smoke / windows-shard-reconcile 的简写，
+四者同条件同结论。）
 
 上面每一行的依据都来自 `ci.yml` 的 `if:` 条件，改 `if:` 必须同步本表：
 
-  - `scope`   只跑 pull_request。
-  - `windows` 只跑 PR，且需 `mode == full` **或** 带 `ci-full` 标签。
-  - `linux`   `!cancelled() && (push || pull_request || (dispatch && run_perf))`。
-              注意：**schedule 与默认 dispatch 下 linux 是 skipped**（实测 schedule run
-              46896601084、dispatch run 40256080312 均为 skipped）——这两个事件只为
-              预热 Windows 缓存而存在。
-  - fast 下 linux 是 **success** 不是 skipped：fast 跳过的是 linux job 内部的
-    Build / Tests / 前端步骤，job 本身照常跑完 preflight（实测 run 46865675309），
-    而 preflight 正是 scripts / docs 改动的验证面。
+  - `scope`      只跑 pull_request。
+  - `win*`       只跑 PR，且需 `mode == full` **或** 带 `ci-full` 标签（同进同退）。
+  - `linux-plan` **所有 PR 都跑**（#608 审查 B1）：它要在 fast 下产出 `preflight-only`
+                 那一个片。若它按 full 条件跳过，fast PR 会一个 Linux job 都不跑。
+  - `linux-pr`   同上，所有 PR 都跑；matrix 在 fast 下只有 `preflight-only`
+                 （只执行 preflight，不 build/test/frontend）。
+  - `linux-smoke` 只在 full / ci-full：它构建全部生产 exe + 集成冒烟，
+                 fast 下没有意义（且很贵）。
+  - `linux`      **非 PR 专用**：`!cancelled() && (push || (dispatch && run_perf))`。
+                 PR 侧一律 skipped —— PR 走上面的分片三件套（#608）。
+                 schedule 与默认 dispatch 下也 skipped（这两个事件只为预热 Windows 缓存）。
+
+  **为什么 fast 下必须有 linux-plan / linux-pr = success**：preflight 是 scripts / docs
+  改动的唯一验证面（#289 快路径语义）。它们若 skipped，fast PR 将毫无验证，而本门禁
+  因为期望值同样写成 skipped 而照样判绿 —— 那是 fail-open（#608 审查 B1 实测）。
 
 ## 三份拷贝与它们的绑定（改一处必须同步，preflight 会拦）
 
@@ -109,7 +118,17 @@ VALID_CONCLUSIONS = frozenset({SUCCESS, FAILURE, CANCELLED, SKIPPED, "neutral"})
 
 # 参与 PR 门禁的上游 job。必须与 ci.yml 的 ci-gate.needs 完全一致
 # （由 check_ci_gate_wiring.py 机械断言）。
-GATED_JOBS = ("scope", "windows-plan", "windows", "windows-smoke", "windows-shard-reconcile", "linux")
+GATED_JOBS = (
+    "scope",
+    "windows-plan",
+    "windows",
+    "windows-smoke",
+    "windows-shard-reconcile",
+    "linux-plan",
+    "linux-pr",
+    "linux-smoke",
+    "linux",
+)
 
 
 @dataclass(frozen=True)
@@ -135,30 +154,43 @@ def expected_for(sit: Situation) -> dict[str, str]:
                 f"pull_request requires --mode fast|full, got: {sit.mode!r} "
                 "(the scope job always emits one; empty means the classifier did not run)"
             )
-        # Windows 跑的条件：full 模式，或带 ci-full 标签（逃生口，独立于 mode）。
-        windows_runs = sit.mode == "full" or sit.ci_full
+        # 重活（Windows 全量 + Linux 分片）跑的条件：full 模式，或带 ci-full 标签
+        # （逃生口，独立于 mode）。fast 模式只跑 scope + preflight。
+        heavy_runs = sit.mode == "full" or sit.ci_full
         return {
             "scope": SUCCESS,
             # windows-plan 与 windows 同条件（都是 PR + full 或 ci-full）：plan 是分片
             # matrix 的生产者，windows 是消费它的 matrix job。两者必须同进同退。
-            "windows-plan": SUCCESS if windows_runs else SKIPPED,
-            "windows": SUCCESS if windows_runs else SKIPPED,
+            "windows-plan": SUCCESS if heavy_runs else SKIPPED,
+            "windows": SUCCESS if heavy_runs else SKIPPED,
             # 集成冒烟（#597）：从分片里拆出来独占一台 runner，与 windows 同条件。
-            "windows-smoke": SUCCESS if windows_runs else SKIPPED,
+            "windows-smoke": SUCCESS if heavy_runs else SKIPPED,
             # 分片计数对账与 windows 同条件（它 needs windows，没分片就没得对账）。
-            "windows-shard-reconcile": SUCCESS if windows_runs else SKIPPED,
-            # linux 在 PR 上总是跑（fast 只跳过它内部的重活步骤，job 本身必成功）。
-            "linux": SUCCESS,
+            "windows-shard-reconcile": SUCCESS if heavy_runs else SKIPPED,
+            # Linux 分片（#608）：linux-plan / linux-pr 在**所有** PR 上跑 ——
+            # fast 下 matrix 只有 `preflight-only` 一个片，它执行 preflight（scripts /
+            # docs 改动的唯一验证面，见 ci.yml 的 #289 快路径说明）。若它们在 fast 下
+            # 也 skipped，fast PR 会毫无验证而本门禁仍判绿（#608 审查 B1）。
+            # linux-smoke 仍只在 full/ci-full：它构建全部生产 exe，fast 下没有意义。
+            "linux-plan": SUCCESS,
+            "linux-pr": SUCCESS,
+            "linux-smoke": SUCCESS if heavy_runs else SKIPPED,
+            # 非 PR 的全量 linux job 在 PR 上一律 skipped（#608 把 PR 拆到上面三个）。
+            "linux": SKIPPED,
         }
 
     if ev == "push":
-        # main push：sccache 预热 + Linux 全量验证；scope/windows 只服务 PR。
+        # main push：sccache 预热 + Linux 全量验证（不分片，仍是唯一 ccache 写入方）；
+        # scope / PR 专用 job（含 #608 的 linux 分片三件套）都不跑。
         return {
             "scope": SKIPPED,
             "windows-plan": SKIPPED,
             "windows": SKIPPED,
             "windows-smoke": SKIPPED,
             "windows-shard-reconcile": SKIPPED,
+            "linux-plan": SKIPPED,
+            "linux-pr": SKIPPED,
+            "linux-smoke": SKIPPED,
             "linux": SUCCESS,
         }
 
@@ -170,6 +202,9 @@ def expected_for(sit: Situation) -> dict[str, str]:
             "windows": SKIPPED,
             "windows-smoke": SKIPPED,
             "windows-shard-reconcile": SKIPPED,
+            "linux-plan": SKIPPED,
+            "linux-pr": SKIPPED,
+            "linux-smoke": SKIPPED,
             "linux": SUCCESS if sit.run_perf else SKIPPED,
         }
 
@@ -181,6 +216,9 @@ def expected_for(sit: Situation) -> dict[str, str]:
             "windows": SKIPPED,
             "windows-smoke": SKIPPED,
             "windows-shard-reconcile": SKIPPED,
+            "linux-plan": SKIPPED,
+            "linux-pr": SKIPPED,
+            "linux-smoke": SKIPPED,
             "linux": SKIPPED,
         }
 
@@ -262,46 +300,47 @@ def results_from_needs(raw: str) -> dict[str, str]:
 
 # 手写独立期望：(event, mode, ci_full, run_perf) -> {job: conclusion}
 SELFTEST_EXPECTATIONS = [
-    (("pull_request", "fast", False, False),
-     {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
-    (("pull_request", "fast", True, False),
-     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
-    (("pull_request", "full", False, False),
-     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
-    (("pull_request", "full", True, False),
-     {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
-    (("push", None, False, False),
-     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
-    (("workflow_dispatch", None, False, True),
-     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
-    (("workflow_dispatch", None, False, False),
-     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SKIPPED}),
-    (("schedule", None, False, False),
-     {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SKIPPED}),
+    (("pull_request", "fast", False, False), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    (("pull_request", "fast", True, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    (("pull_request", "full", False, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    (("pull_request", "full", True, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    (("push", None, False, False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SUCCESS}),
+    (("workflow_dispatch", None, False, True), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SUCCESS}),
+    (("workflow_dispatch", None, False, False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    (("schedule", None, False, False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SKIPPED}),
 ]
 
 # 每条都是一份**必须判红**的实际结果。字符串描述用于失败时的报错。
 RED_CASES = [
-    # full 模式下 Windows 意外 skipped —— 本脚本存在的核心理由（skipped 被 GitHub 算通过）。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
-    # fast 模式下 Windows 意外跑了（没打 ci-full 却跑 = 分类器或条件写错）。
-    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
-    # fast 模式下 Linux 红 —— fast 只跳过内部步骤，job 本身必须成功。
-    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": FAILURE}),
-    # full 下 Linux 红。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": FAILURE}),
+    # full 模式下 Windows 意外 SKIPPED —— 本脚本存在的核心理由（SKIPPED 被 GitHub 算通过）。
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    # fast 下 linux-plan 红 —— #608 审查 B1 的 fail-open 形态：fast PR 的验证面就是
+    # linux-plan/linux-pr 的 preflight 片，它们红了必须拦住，不能当 skipped 放行。
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": FAILURE, "linux-pr": SUCCESS, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    # fast 下 linux-pr 红（preflight 失败）同样必须拦截。
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SUCCESS, "linux-pr": FAILURE, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    # fast 下 Windows 意外跑了（没打 ci-full 却跑 = 分类器或条件写错）。
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SUCCESS, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    # full 下 Linux 分片红（#608：linux-pr 是 PR 的构建+测试面）。
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": FAILURE, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    # full 下 Linux 集成冒烟红（#608：smoke 拆独立 job，但仍必须参与门禁）。
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": FAILURE, "linux": SKIPPED}),
+    # full 下 linux-plan 红（matrix 生产者挂了，分片不可信）。
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": FAILURE, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
     # scope 红（分类器挂了，分类不可信）。
-    (Situation("pull_request", "full"), {"scope": FAILURE, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
+    (Situation("pull_request", "full"), {"scope": FAILURE, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
     # 缺一个 job 的报告（没报告 ≠ 通过）。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux": SUCCESS}),
-    # 取消的 workflow：needs 里报 cancelled，不是预期结论。
-    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": CANCELLED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": CANCELLED}),
-    # push 上 scope 意外 success（scope 只服务 PR）。
-    (Situation("push"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    # 取消的 workflow：needs 里报 CANCELLED，不是预期结论。
+    (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": CANCELLED, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": CANCELLED, "linux-smoke": SUCCESS, "linux": SKIPPED}),
+    # push 上 scope 意外 SUCCESS（scope 只服务 PR）。
+    (Situation("push"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SUCCESS}),
+    # push 上 linux 分片意外跑了（#608：main 保持不分片，才是唯一 ccache 写入方）。
+    (Situation("push"), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SUCCESS, "linux-smoke": SKIPPED, "linux": SUCCESS}),
     # schedule 上 linux 意外跑了（定时任务只为预热缓存）。
-    (Situation("schedule"), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
-    # dispatch 未勾 run_perf 时 linux 本应 skipped，实际跑了。
-    (Situation("workflow_dispatch", run_perf=False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": SUCCESS}),
+    (Situation("schedule"), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SUCCESS}),
+    # dispatch 未勾 run_perf 时 linux 本应 SKIPPED，实际跑了。
+    (Situation("workflow_dispatch", run_perf=False), {"scope": SKIPPED, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SUCCESS}),
 ]
 
 
@@ -401,7 +440,29 @@ def _selftest() -> int:
             expect(f"raise: needs-json {label}", True)
 
     # 10) 渲染：失败时列出每条 mismatch。
-    v = check(Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux": FAILURE})
+    # 用完整基线（每个 gated job 都有报告），再精确制造 4 处不符预期，断言渲染出 4 条。
+    # 缺 job 也会产生 mismatch，那样测的就不是「渲染多条」而是「渲染缺失」，语义不同。
+    base = {
+        "scope": SUCCESS,
+        "windows-plan": SUCCESS,
+        "windows": SUCCESS,
+        "windows-smoke": SUCCESS,
+        "windows-shard-reconcile": SUCCESS,
+        "linux-plan": SUCCESS,
+        "linux-pr": SUCCESS,
+        "linux-smoke": SUCCESS,
+        "linux": SKIPPED,
+    }
+    broken = dict(base)
+    broken.update(
+        {
+            "windows": SKIPPED,
+            "windows-smoke": SKIPPED,
+            "windows-shard-reconcile": SKIPPED,
+            "linux-pr": FAILURE,
+        }
+    )
+    v = check(Situation("pull_request", "full"), broken)
     expect("render lists mismatches", v.render().count("\n  - ") == 4, v.render())
 
     if failures:

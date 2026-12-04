@@ -12,14 +12,28 @@
 #   ./scripts/test.sh --test-name TimeTest      # 只跑匹配 TimeTest 的测试
 #   ./scripts/test.sh --test-name TdConfigTest --test-name SmokeTest   # 多个 regex 择一（#281）
 #   ./scripts/test.sh --list                    # 只列出用例名（ctest -N），不跑
+#   ./scripts/test.sh --test-dir build/linux/x86_64/Release/apps/webui
+#                                               # 只跑该目录（CI 分片用，#608）
+#
+# --test-dir 说明（#608）：Linux PR 侧分片需要「只跑本片目录下的测试」。ctest 的
+# `--test-dir` 指向含 CTestTestfile.cmake 的目录时，只发现该目录（及其 subdirs()）
+# 的测试。**必须同时保留 --preset**：只用 --test-dir 会绕过 test-base 的 label
+# 过滤，把 slow/perf 用例也发现出来（Windows 侧实测多 21 个，#597 同款陷阱）。
+# 可重复传入多个目录（一片可能覆盖多个模块），与 test.ps1 -TestDir 语义一致。
+#
+# --exclude（#608）：分片时要把集成冒烟剔出去（它 spawn 跨片 exe，由独立的
+# linux-smoke job 跑）。不能用 --test-name 表达「除 X 外全部」——ctest 走 POSIX
+# ERE、不支持负向前瞻，会静默匹配不到任何用例造成假绿。
 
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--config release|debug] [--label fast|slow|perf] [--test-name <regex>]... [--list]"
+    echo "Usage: $0 [--config release|debug] [--label fast|slow|perf] [--test-name <regex>]... [--test-dir <path>]... [--list]"
     echo "  无 --config 时默认 release"
     echo "  无 --label 时跑 fast 档；slow/perf 为显式可选档"
     echo "  --test-name 可重复（用 | 合成一个 ctest -R）；regex 匹配 <Fixture>.<Case>，不是源文件名"
+    echo "  --test-dir 可重复，只跑这些目录下的用例（CI 分片用）；与 --preset 同时生效"
+    echo "  --exclude 可重复（用 | 合成 ctest -E）；排除匹配的用例，用于分片时剔掉集成冒烟"
     echo "  --list 只打印用例名（ctest -N），用于查 --test-name 该填什么"
 }
 
@@ -37,6 +51,8 @@ require_value() {  # <实际剩余参数个数 $#> <flag 名> <值>
 CONFIG=""
 LABEL=""
 TEST_NAMES=()
+TEST_DIRS=()
+EXCLUDES=()
 LIST=0
 
 while [ $# -gt 0 ]; do
@@ -44,6 +60,8 @@ while [ $# -gt 0 ]; do
         -c|--config) require_value $# "--config" "${2:-}"; CONFIG="$2"; shift 2 ;;
         -L|--label) require_value $# "--label" "${2:-}"; LABEL="$2"; shift 2 ;;
         -t|--test-name) require_value $# "--test-name" "${2:-}"; TEST_NAMES+=("$2"); shift 2 ;;
+        -d|--test-dir) require_value $# "--test-dir" "${2:-}"; TEST_DIRS+=("$2"); shift 2 ;;
+        -x|--exclude) require_value $# "--exclude" "${2:-}"; EXCLUDES+=("$2"); shift 2 ;;
         --list) LIST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -77,14 +95,49 @@ if [ ${#TEST_NAMES[@]} -gt 0 ]; then
     done
     CTEST_ARGS+=(-R "$joined_regex")
 fi
+if [ ${#EXCLUDES[@]} -gt 0 ]; then
+    # 与 --test-name 对称：多个 exclude 用 | 合成一个 -E 正则。
+    joined_excl=""
+    for name in "${EXCLUDES[@]}"; do
+        joined_excl="${joined_excl:+$joined_excl|}${name}"
+    done
+    CTEST_ARGS+=(-E "$joined_excl")
+fi
 if [ "$LIST" -eq 1 ]; then
     CTEST_ARGS+=(-N)
+fi
+
+# --test-dir（#608，#597 Windows 侧同款）：ctest 只接受**一个** --test-dir，故多目录
+# 要逐个跑；任一非零即失败（分片里某目录红就是整片红）。
+# **必须保留 --preset**：它带来 test-base 的 label 过滤（见上方 usage 说明）。
+RUN_DIR_ARGS=()
+if [ ${#TEST_DIRS[@]} -gt 0 ]; then
+    for d in "${TEST_DIRS[@]}"; do
+        if [ ! -f "$d/CTestTestfile.cmake" ]; then
+            echo "error: --test-dir '$d' has no CTestTestfile.cmake (not a test dir, or configure not run)" >&2
+            exit 2
+        fi
+        RUN_DIR_ARGS+=(--test-dir "$d")
+    done
 fi
 
 # --list 直通 ctest -N：只读、不取构建锁、不重建 test_home。
 # 用例名是 <Fixture>.<Case>，猜源文件名会得到 rc=8 "No tests were found"——
 # 与「测试红」同形但含义完全不同（#281）。一次调用查全量用例名，替代反复试错。
 if [ "$LIST" -eq 1 ]; then
+    # --list 也要尊重 --test-dir：否则 `--list --test-dir X` 会返回**全量**用例名，
+    # 让人据此填 --test-name 后在分片里跑空（实测：--list --test-dir libs/core 曾
+    # 返回 4512 而非 130）。多目录时逐个列。
+    if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
+        i=0
+        while [ $i -lt ${#RUN_DIR_ARGS[@]} ]; do
+            d="${RUN_DIR_ARGS[$((i+1))]}"
+            echo "=== ctest ${CTEST_ARGS[*]} --test-dir $d ==="
+            ctest "${CTEST_ARGS[@]}" --test-dir "$d" || true
+            i=$((i+2))
+        done
+        exit 0
+    fi
     echo "ctest ${CTEST_ARGS[*]}"
     exec ctest "${CTEST_ARGS[@]}"
 fi
@@ -116,4 +169,20 @@ fi
 export CTEST_PARALLEL_LEVEL
 
 echo "ctest ${CTEST_ARGS[*]} (CTEST_PARALLEL_LEVEL=$CTEST_PARALLEL_LEVEL)"
+if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
+    # 多个 --test-dir：逐个跑，任一失败即整体失败（分片语义）。
+    # 注意 CTEST_ARGS 里已有 --preset，与 --test-dir 同时传是**有意**的（label 过滤）。
+    # 用索引步进取每两个元素（--test-dir <path>）。
+    rc=0
+    i=0
+    while [ $i -lt ${#RUN_DIR_ARGS[@]} ]; do
+        dir="${RUN_DIR_ARGS[$((i+1))]}"
+        echo "=== ctest ${CTEST_ARGS[*]} --test-dir $dir ==="
+        # 不能用 `if ! ctest; then rc=$?` —— 取反后 $? 恒为 0，失败会被吞掉。
+        # 先直接调用再判退出码。
+        ctest "${CTEST_ARGS[@]}" --test-dir "$dir" || rc=1
+        i=$((i+2))
+    done
+    exit "$rc"
+fi
 ctest "${CTEST_ARGS[@]}"
