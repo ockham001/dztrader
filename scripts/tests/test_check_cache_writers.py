@@ -31,7 +31,7 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_SELFTEST_ASSERTIONS = 33
+EXPECTED_SELFTEST_ASSERTIONS = 45
 SCRIPT = REPO_ROOT / "scripts" / "check_cache_writers.py"
 
 

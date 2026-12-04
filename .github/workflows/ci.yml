@@ -885,7 +885,10 @@ jobs:
             ccache-linux
           max-size: 1200M
           append-timestamp: false
-          save: ${{ github.event_name != 'pull_request' }}
+          # #610：必须同时限定 ref —— workflow_dispatch 可由任意分支触发，
+          # 只判 event_name 会让 feature 分支的 dispatch 写出一份 main/PR 都用不到的
+          # 孤儿缓存（与 #606 修掉的 PR/tag ref 孤儿同一机制）。
+          save: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
 
       - name: Install clang-format 21 (apt.llvm.org, official LLVM)
         run: |
@@ -951,8 +954,8 @@ jobs:
 
       # 非 PR（main push / run_perf dispatch）：组合 action，restore + post-step save。
       # 这是 Linux 侧缓存的唯一写入路径。
-      - name: Cache Conan packages (write on main, #606)
-        if: github.event_name != 'pull_request'
+      - name: Cache Conan packages (write on main, #606/#610)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: |
@@ -963,8 +966,8 @@ jobs:
 
       # 前端 npm ci 是冷安装：缓存 npm 下载目录，避免每次 run 重复拉包。只缓存 ~/.npm，
       # 不缓存 node_modules（lock 变更时 node_modules 会过期）。
-      - name: Cache npm packages (write on main, #606)
-        if: github.event_name != 'pull_request'
+      - name: Cache npm packages (write on main, #606/#610)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/cache@v4
         with:
           path: ~/.npm
@@ -1086,8 +1089,16 @@ jobs:
   # ============================================================
   windows-cache-warm:
     name: Windows cache warm (main)
+    # #610：三种触发都必须落在 main 上。schedule 的 ref 天然是默认分支；
+    # dispatch 可由任意分支触发，故显式要求 ref；push 本来就限定 main。
+    #
+    # ⚠ 这两行注释必须在 `if:` **之外**：YAML 的折叠标量（`>-`）里 `#` 不是注释、
+    # 是字面文本，写进标量会让表达式以 '#' 开头 → GitHub 无法解析 → 整个 workflow
+    # 加载失败。本仓所有 preflight 门禁都只做 YAML 解析（PyYAML 能正常读折叠标量）
+    # 而不校验 GitHub 表达式语法，所以这类错误**必须靠人工**看出来。
     if: >-
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: windows-latest
     timeout-minutes: 90
