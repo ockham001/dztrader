@@ -29,7 +29,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "ci_shard_matrix.py"
-EXPECTED_SELFTEST_ASSERTIONS = 27
+EXPECTED_SELFTEST_ASSERTIONS = 28
 
 SHARDS_FIXTURE = {
     "test_source_dirs": ["apps/webui", "apps/ctp", "libs/core"],

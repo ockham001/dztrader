@@ -35,7 +35,7 @@ WIRING = REPO_ROOT / "scripts" / "check_ci_gate_wiring.py"
 
 # 内置 selftest 的断言数（`ci_gate selftest: OK (N assertions)` 的 N）。
 # 改 `_selftest` 的断言数量时必须同步这里——这是「selftest 退化」的机械守卫。
-EXPECTED_SELFTEST_ASSERTIONS = 58
+EXPECTED_SELFTEST_ASSERTIONS = 62
 
 
 def run(args: list[str]) -> subprocess.CompletedProcess[str]:

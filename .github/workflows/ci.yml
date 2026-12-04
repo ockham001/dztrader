@@ -567,14 +567,6 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
-      # 分片覆盖洞守卫：内容是「全仓静态事实」（shards.json vs ci.yml vs 各目录
-      # 是否有测试），与分片目录无关 —— 4 片各跑一遍是纯浪费，与「preflight 只在一个
-      # 片跑」同一理由。给 matrix.run_preflight=true 的那个片执行即可。
-      # 注意：它必须在 configure 之后（要 shards.json），因此不能并进 preflight。
-      - name: CI shard coverage (after configure)
-        if: matrix.run_preflight
-        run: python3 scripts/check_ci_shards.py
-
       # 构建本片 target（来自 shards.json，见 cmake/DzShards.cmake）。
       # 全量片（非 PR）走 build_all，保持原行为不变。
       - name: Build (shard targets)
@@ -591,6 +583,20 @@ jobs:
             echo "shard ${{ matrix.name }} targets: ${#args[@]} arg(s)"
             ./scripts/build.sh --config release "${args[@]}"
           fi
+
+      # 分片覆盖洞守卫（含 S8：每个分片目录必须真含测试）。
+      #
+      # ⚠ **必须在 Build 之后**（#608 实际 CI 打红后修正）：`gtest_discover_tests` 在
+      # POST_BUILD 阶段才生成 `<target>_tests.cmake`，而 ctest 靠那个文件枚举用例。
+      # configure 之后、build 之前跑 ctest -N 会得到 **0 个用例**，于是 S8 会对每个
+      # 分片目录报「finds 0 tests」——守卫把自己变成了常态化红（run 47246226219 实证：
+      # 只有带 run_preflight 的 webui 片执行该步、也只有它红，另 3 片绿，正好印证）。
+      #
+      # 本步内容是「全仓静态事实」（shards.json vs ci.yml vs 各目录是否有测试），与分片
+      # 目录无关 —— 4 片各跑一遍是纯浪费，故只给 matrix.run_preflight 那个片执行。
+      - name: CI shard coverage (after build)
+        if: matrix.run_preflight && matrix.run_tests
+        run: python3 scripts/check_ci_shards.py
 
       - name: ccache stats
         if: always() && (matrix.build_all || matrix.run_tests)
@@ -967,12 +973,6 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
-      # 分片覆盖洞的**强制**检查（#597）：preflight 在 setup 之前跑（拿不到 shards.json，
-      # 那里是 --allow-missing 的 SKIP），这里在 configure 之后跑真正的那一遍。
-      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
-      - name: CI shard coverage (after configure)
-        run: python3 scripts/check_ci_shards.py
-
       # #608：本 job 只跑非 PR 事件（main push / run_perf dispatch），所以这里不再需要
       # 「fast 跳过 / ci-full 强制」的条件 —— 那些条件在非 PR 下恒真，已清理。
       # fast 快路径现在由 linux-pr 的 `preflight-only` 片承担（见该 job）。
@@ -980,6 +980,14 @@ jobs:
         # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
         # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         run: ./scripts/build.sh --config release
+
+      # 分片覆盖洞的**强制**检查（#597 / S8 #608）。
+      # ⚠ 必须在 Build **之后**：`gtest_discover_tests` 是 POST_BUILD 才生成
+      # `<target>_tests.cmake`，ctest 靠它枚举用例；configure 后 build 前跑 ctest -N
+      # 得到 0 个用例，S8 会对每个目录报「finds 0 tests」（run 47246226219 实证）。
+      # 不带 --allow-missing ⇒ shards.json 缺失、覆盖不全、分片根父子关系都会红。
+      - name: CI shard coverage (after build)
+        run: python3 scripts/check_ci_shards.py
 
       # 命中率证据（#289 AC4）：ubuntu-24.04 的 ccache 4.9 不支持 action 的 JSON job
       # summary；原先只 `ccache --show-stats` 打日志，混在 job 日志里无法跨 run 归因

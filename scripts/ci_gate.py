@@ -314,7 +314,12 @@ SELFTEST_EXPECTATIONS = [
 RED_CASES = [
     # full 模式下 Windows 意外 SKIPPED —— 本脚本存在的核心理由（SKIPPED 被 GitHub 算通过）。
     (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SKIPPED, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
-    # fast 模式下 Windows 意外跑了（没打 ci-full 却跑 = 分类器或条件写错）。
+    # fast 下 linux-plan 红 —— #608 审查 B1 的 fail-open 形态：fast PR 的验证面就是
+    # linux-plan/linux-pr 的 preflight 片，它们红了必须拦住，不能当 skipped 放行。
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": FAILURE, "linux-pr": SUCCESS, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    # fast 下 linux-pr 红（preflight 失败）同样必须拦截。
+    (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SUCCESS, "linux-pr": FAILURE, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    # fast 下 Windows 意外跑了（没打 ci-full 却跑 = 分类器或条件写错）。
     (Situation("pull_request", "fast"), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SUCCESS, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SKIPPED}),
     # full 下 Linux 分片红（#608：linux-pr 是 PR 的构建+测试面）。
     (Situation("pull_request", "full"), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": FAILURE, "linux-smoke": SUCCESS, "linux": SKIPPED}),

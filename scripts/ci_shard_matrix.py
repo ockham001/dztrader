@@ -240,6 +240,13 @@ def _selftest() -> int:
     expect("dirs joined with comma", webui["dirs"] == "apps/webui", webui["dirs"])
     expect("targets joined with space", webui["targets"] == "dzweb_obj dzweb_frontend")
 
+    # --- fast 不需要 shards.json（CLI 层已由 main 的特判保证；这里钉住 build_matrix）---
+    # build_matrix 本身对 fast 不读 shards，传空 dict 必须仍然产出 preflight-only。
+    expect(
+        "fast works with empty shards dict (no shards.json needed)",
+        build_matrix({}, event="pull_request", mode="fast")["include"][0]["name"] == "preflight-only",
+    )
+
     # --- 错误路径必须显式失败 ---
     expect(
         "PR without mode raises",
@@ -323,14 +330,21 @@ def main(argv: list[str]) -> int:
         print("error: --shards and --event are required", file=sys.stderr)
         return 2
 
+    ci_full = str(args.ci_full).strip().lower() == "true"
     try:
-        shards = load_shards(Path(args.shards))
-        matrix = build_matrix(
-            shards,
-            event=args.event,
-            mode=args.mode,
-            ci_full=str(args.ci_full).strip().lower() == "true",
-        )
+        # PR + fast（无 ci-full）时 matrix 是固定的 `preflight-only`，**不需要**
+        # shards.json。必须先判这一支再 load：否则 fast PR 上 configure 被跳过、
+        # shards.json 不存在，会 exit 2 把 linux-plan 打红（#608 审查实测：
+        # `--shards /nonexistent --mode fast` 曾返回 exit 2）。
+        if args.event == "pull_request" and args.mode == "fast" and not ci_full:
+            matrix = build_matrix({}, event=args.event, mode=args.mode, ci_full=False)
+        else:
+            matrix = build_matrix(
+                load_shards(Path(args.shards)),
+                event=args.event,
+                mode=args.mode,
+                ci_full=ci_full,
+            )
     except (RuntimeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
