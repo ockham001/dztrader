@@ -1103,9 +1103,14 @@ jobs:
   # ============================================================
   windows-cache-warm:
     name: Windows cache warm (main)
+    # #610：三种触发都必须落在 main 上。schedule 的 ref 天然是默认分支；
+    # dispatch 可由任意分支触发，故显式要求 ref；push 本来就限定 main。
+    #
+    # ⚠ 这两行注释必须在 `if:` **之外**：YAML 的折叠标量（`>-`）里 `#` 不是注释、
+    # 是字面文本，写进标量会让表达式以 '#' 开头 → GitHub 无法解析 → 整个 workflow
+    # 加载失败。本仓所有 preflight 门禁都只做 YAML 解析（PyYAML 能正常读折叠标量）
+    # 而不校验 GitHub 表达式语法，所以这类错误**必须靠人工**看出来。
     if: >-
-      # #610：三种触发都必须落在 main 上。schedule 的 ref 天然是默认分支；
-      # dispatch 可由任意分支触发，故显式要求 ref；push 本来就限定 main。
       github.event_name == 'schedule' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.ref == 'refs/heads/main')

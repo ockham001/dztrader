@@ -116,11 +116,24 @@ def _dispatch_can_trigger(wf: dict) -> bool:
 
 
 def _mentions_main_ref(text: str | None) -> bool:
-    """if 条件里是否显式限定了 main ref。"""
+    """if 条件里是否显式限定了 main ref。
+
+    ⚠ 只做整体子串检测是**不够**的（#610 审查 B3）：形如
+        `A == 'schedule' || event_name == 'workflow_dispatch' || (push && ref == main)`
+    整体含 `refs/heads/main`，但 `workflow_dispatch` 那个子句**没有**限定 ref，
+    dispatch 在 feature 分支上跑仍会写孤儿。故这里按 `||` 切子句：只要提到
+    `workflow_dispatch` 的子句存在，它自己就必须带 ref 限定。
+    """
     if not text:
         return False
     t = " ".join(text.split()).lower()
-    return "refs/heads/main" in t
+    if "refs/heads/main" not in t:
+        return False
+    # 逐子句检查：提到 workflow_dispatch 的子句必须自带 ref 限定
+    for clause in re.split(r"\|\|", t):
+        if "workflow_dispatch" in clause and "refs/heads/main" not in clause:
+            return False
+    return True
 
 
 def _strip_comment(raw: str) -> str:
@@ -326,16 +339,28 @@ def check_workflow(name: str, wf: dict) -> list[str]:
             #   - 一般形态由 SAFE_PREDICATES 判定（!= pull_request / schedule / dispatch）；
             #   - `== 'push'` 形态额外要求 on.push 被限定到 main（_push_guarded_to_default_branch），
             #     否则 feature 分支 push 写的缓存 main/PR 都用不到。
-            guarded_by_if = _is_safe_if(step["if"]) or _is_safe_if(job_if)
+            # 门控来源有三处（#610 审查 B2）：步骤 if、job if、action 的 save: 输入。
+            # ccache-action 的 PR 排除写在 `save:` 上，不看它就会把合法的只读当写入。
+            step_if = step["if"]
+            save_in = step.get("save")
+            guarded_by_if = (
+                _is_safe_if(step_if) or _is_safe_if(job_if) or _is_safe_if(save_in)
+            )
             push_ok = (
-                _mentions_push_only(step["if"]) or _mentions_push_only(job_if)
+                _mentions_push_only(step_if)
+                or _mentions_push_only(job_if)
+                or _mentions_push_only(save_in)
             ) and _push_guarded_to_default_branch(wf)
             if guarded_by_if or push_ok:
                 # ---- P4 (#610)：dispatch 可达时，仅有「非 PR」还不够 ----
                 # `event_name != 'pull_request'` 在 feature 分支的 dispatch 上同样成立，
                 # 会写出 main/PR 都 restore 不到的缓存。必须显式限定 main ref。
+                # 三个来源都算数：步骤 if、job if、以及 action 的 save: 输入
+                # （ccache-action 的写入开关是 `save:`，不是 `if:` —— #610 审查 B2）。
                 if _dispatch_can_trigger(wf) and not (
-                    _mentions_main_ref(step["if"]) or _mentions_main_ref(job_if)
+                    _mentions_main_ref(step["if"])
+                    or _mentions_main_ref(job_if)
+                    or _mentions_main_ref(step.get("save"))
                 ):
                     findings.append(
                         f"{where}: this write only excludes pull_request, but the workflow "
@@ -393,12 +418,15 @@ def _step_writes_cache(uses: str, step: dict, job_env: dict, wf_env: dict) -> bo
         # 显式 false = 只读
         if low == "false":
             return False
-        # 表达式（如 `${{ github.event_name != 'pull_request' }}`）：不能静态判定成
-        # 「总是写」，交给 if: 门控继续判 —— 返回 True 会让它进判定流程（保守）。
+        # 表达式形态（如 `${{ github.event_name != 'pull_request' }}`）：
+        # **一律视为「会写」**，让 P1/P4 去检查它的门控是否足够。
+        #
+        # 早先这里把「含 pull_request 且含 !=」的表达式判成只读（认为是「排除 PR」），
+        # 那是错的（#610 审查 B2）：`!= 'pull_request'` 只排除 PR，不排除
+        # workflow_dispatch 在 feature 分支上跑 —— 它依然会写，只是写在不该写的 ref 上。
+        # 判成只读会让该步骤完全绕过 P4，正是本票要防的回归。
         if save.startswith("${{"):
-            # 表达式形态：能识别出「排除 PR」的显式写法就按只读处理（linux 的
-            # `${{ github.event_name != 'pull_request' }}` 正是这种）；其余保守判写。
-            return "pull_request" not in save or "!=" not in save
+            return True
         # 无 save: 或 true => action 默认会写
         return True
     return False
@@ -476,6 +504,54 @@ def check_key_alignment(named_steps: list[tuple[str, dict]]) -> list[str]:
     return findings
 
 
+def check_expression_scalars(name: str, text: str) -> list[str]:
+    """P5：表达式类折叠标量（`if: >-` / `if: |`）里不得写注释行。
+
+    #610 审查 B1 是我真实犯过的错：往
+        if: >-
+          # 注释
+          github.event_name == 'schedule' || ...
+    里塞了注释。YAML 的块标量把 `#` 当**字面文本**，于是表达式变成以 '#' 开头 —
+    GitHub 无法解析，**整个 workflow 加载失败**。
+
+    而本仓所有门禁都看不见它：PyYAML 能正常解析折叠标量（它不校验表达式语法），
+    preflight / unittest / 三个守卫全绿。这道检查把它机械化。
+
+    只检查 `if:` / `while:` 这类**表达式**标量；`run: |` 里的 `#` 是合法的 shell
+    注释，不能碰。
+    """
+    findings: list[str] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)(if|while):\s*[>|][+-]?\s*$", lines[i])
+        if not m:
+            i += 1
+            continue
+        base = len(m.group(1))
+        key = m.group(2)
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j]
+            if not nxt.strip():
+                j += 1
+                continue
+            ind = len(nxt) - len(nxt.lstrip())
+            if ind <= base:
+                break
+            if nxt.lstrip().startswith("#"):
+                findings.append(
+                    f"{WORKFLOW_DIR}/{name}:{j + 1}: comment inside the `{key}:` folded "
+                    "scalar — YAML treats '#' there as literal text, so the expression "
+                    "starts with '#' and GitHub cannot parse it; the whole workflow "
+                    "fails to load and no local gate can see it (#610). Move the "
+                    "comment above the `if:` key"
+                )
+            j += 1
+        i = j
+    return findings
+
+
 def check(root: Path) -> list[str]:
     wf_dir = root / WORKFLOW_DIR
     if not wf_dir.is_dir():
@@ -483,8 +559,10 @@ def check(root: Path) -> list[str]:
     findings: list[str] = []
     named_steps: list[tuple[str, dict]] = []
     for path in sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml")):
-        wf = parse_workflow(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8")
+        wf = parse_workflow(text)
         findings += check_workflow(path.name, wf)
+        findings += check_expression_scalars(path.name, text)
         named_steps += [(path.name, st) for st in _collect_cache_steps(wf)]
     findings += check_key_alignment(named_steps)
     return findings
@@ -703,6 +781,64 @@ jobs:
 """
 
 
+# B2/B3 回归 fixtures（#610 审查）
+# B2：写开关在 save: 上，不在 if: 上 —— P4 必须看 save。
+_DISPATCH_CCACHE_SAVE_BAD = """name: CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          save: ${{ github.event_name != 'pull_request' }}
+"""
+
+_DISPATCH_CCACHE_SAVE_OK = _DISPATCH_CCACHE_SAVE_BAD.replace(
+    "github.event_name != 'pull_request' }}",
+    "github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}",
+)
+
+# B3：混合 || —— dispatch 子句自己必须带 ref，不能靠别的子句里的 ref 蒙混过关。
+_DISPATCH_MIXED_OR_BAD = """name: CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  warm:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache
+        uses: actions/cache@v4
+"""
+
+_DISPATCH_MIXED_OR_OK = """name: CI
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  warm:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Cache
+        uses: actions/cache@v4
+"""
+
+
 def _selftest() -> int:
     failures: list[str] = []
     count = 0
@@ -818,9 +954,12 @@ def _selftest() -> int:
     expect("ccache save:false does NOT write", writes("hendrikmuhs/ccache-action@v1.2", "false") is False)
     expect("ccache save:true writes", writes("hendrikmuhs/ccache-action@v1.2", "true") is True)
     expect("ccache default (no save) writes", writes("hendrikmuhs/ccache-action@v1.2") is True)
+    # #610 审查 B2：save 表达式**不能**因为「排除 PR」就判成只读 —— 它依然会写，
+    # 只是不在 PR 上写；`!= 'pull_request'` 不排除 workflow_dispatch 在 feature 分支
+    # 上跑。判成只读会让该步骤绕过 P4，正是本票要防的回归。
     expect(
-        "ccache save expr excluding PR does NOT write on PR",
-        writes("hendrikmuhs/ccache-action@v1.2", "${{ github.event_name != 'pull_request' }}") is False,
+        "ccache save expr is still a WRITE (must be gated by P4)",
+        writes("hendrikmuhs/ccache-action@v1.2", "${{ github.event_name != 'pull_request' }}") is True,
     )
     expect(
         "sccache with READ_ONLY does NOT write",
@@ -862,6 +1001,76 @@ def _selftest() -> int:
         "same write WITH main ref is clean",
         check_workflow("p4b.yml", parse_workflow(_DISPATCH_WF_WRITE_OK)) == [],
         str(check_workflow("p4b.yml", parse_workflow(_DISPATCH_WF_WRITE_OK))),
+    )
+
+    # --- B2：写开关在 save: 上的形态必须被 P4 检查 ---
+    expect(
+        "B2: ccache save expr without main ref is RED",
+        len(check_workflow("b2a.yml", parse_workflow(_DISPATCH_CCACHE_SAVE_BAD))) == 1,
+        str(check_workflow("b2a.yml", parse_workflow(_DISPATCH_CCACHE_SAVE_BAD))),
+    )
+    expect(
+        "B2: ccache save expr WITH main ref is clean",
+        check_workflow("b2b.yml", parse_workflow(_DISPATCH_CCACHE_SAVE_OK)) == [],
+        str(check_workflow("b2b.yml", parse_workflow(_DISPATCH_CCACHE_SAVE_OK))),
+    )
+
+    # --- B3：混合 || 的 dispatch 子句必须自带 ref ---
+    expect(
+        "B3: mixed-|| with unguarded dispatch clause is RED",
+        len(check_workflow("b3a.yml", parse_workflow(_DISPATCH_MIXED_OR_BAD))) == 1,
+        str(check_workflow("b3a.yml", parse_workflow(_DISPATCH_MIXED_OR_BAD))),
+    )
+    expect(
+        "B3: mixed-|| with guarded dispatch clause is clean",
+        check_workflow("b3b.yml", parse_workflow(_DISPATCH_MIXED_OR_OK)) == [],
+        str(check_workflow("b3b.yml", parse_workflow(_DISPATCH_MIXED_OR_OK))),
+    )
+
+    # --- P5 (#610 B1)：表达式折叠标量里不能有注释 ---
+    _BAD_SCALAR = """name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  j:
+    if: >-
+      # 非法注释
+      github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo hi
+"""
+    _OK_SCALAR = _BAD_SCALAR.replace(
+        "      # 非法注释\n      github.event_name == 'push'",
+        "      github.event_name == 'push'",
+    )
+    _RUN_SCALAR = """name: CI
+on:
+  push:
+    branches: [main]
+jobs:
+  j:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          # 这是合法的 shell 注释，不是表达式
+          echo hi
+"""
+    expect(
+        "P5: comment inside if: folded scalar is RED",
+        len(check_expression_scalars("a.yml", _BAD_SCALAR)) == 1,
+        str(check_expression_scalars("a.yml", _BAD_SCALAR)),
+    )
+    expect(
+        "P5: clean folded scalar is OK",
+        check_expression_scalars("b.yml", _OK_SCALAR) == [],
+        str(check_expression_scalars("b.yml", _OK_SCALAR)),
+    )
+    expect(
+        "P5: '#' inside run: | is a legit shell comment (not flagged)",
+        check_expression_scalars("c.yml", _RUN_SCALAR) == [],
+        str(check_expression_scalars("c.yml", _RUN_SCALAR)),
     )
 
     if failures:
