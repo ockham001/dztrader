@@ -88,7 +88,10 @@ FAKE_GH_BODY='
 case "${1:-}/${2:-}" in
     issue/view) cat "${FAKE_GH_ISSUE_JSON:?}" ;;
     repo/view) printf "ockham001/dztrader\n" ;;
-    api/*) printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}" ;;
+    api/*)
+        if [ -n "${FAKE_GH_API_RC:-}" ]; then exit "$FAKE_GH_API_RC"; fi
+        printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}"
+        ;;
     pr/create) echo "https://example.invalid/pull/1" ;;
     pr/merge)
         if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
@@ -113,6 +116,7 @@ selftest_run() {
         [ -n "$allow" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$allow"
         [ -n "${SELFTEST_FAKE_GH_RC:-}" ] && export FAKE_GH_RC="$SELFTEST_FAKE_GH_RC"
         [ -n "${SELFTEST_FAKE_GH_MERGE_RC:-}" ] && export FAKE_GH_MERGE_RC="$SELFTEST_FAKE_GH_MERGE_RC"
+        [ -n "${SELFTEST_FAKE_GH_API_RC:-}" ] && export FAKE_GH_API_RC="$SELFTEST_FAKE_GH_API_RC"
         "$SCRIPT" "$@"
     ) >"$SELFTEST_TMP/out" 2>"$SELFTEST_TMP/err"
 }
@@ -250,6 +254,14 @@ run_selftest() {
 
     SELFTEST_ISSUE_JSON="issue-auto.json"
     SELFTEST_ALLOW_AUTO_MERGE="true"
+    SELFTEST_FAKE_GH_API_RC=1
+    selftest_case "gh api 读 allow_auto_merge 失败 → 环境错误（不建 PR）" 2 "create" 0 \
+        --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    SELFTEST_FAKE_GH_API_RC=""
+
+    SELFTEST_ISSUE_JSON="issue-auto.json"
+    SELFTEST_ALLOW_AUTO_MERGE="true"
     SELFTEST_FAKE_GH_MERGE_RC=1
     selftest_case "arm 失败 → PR 已创建但 exit 4" 4 "create" 1 \
         --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
@@ -376,8 +388,15 @@ if [ "$AUTO_MERGE" -eq 1 ]; then
                 echo "error: cannot resolve repository for allow_auto_merge check via gh repo view" >&2
                 exit 2
             }
-            allow_auto_merge="$("$GH_BIN" api "repos/$owner_repo" --jq .allow_auto_merge 2>/dev/null)"
-            if [ "$allow_auto_merge" != "true" ]; then
+            # gh api 失败是环境/权限问题，**不能**折算成「仓库未开 auto-merge」——否则
+            # 网络或 token 故障会被伪装成一条要求用户改仓库设置的错误。
+            if ! allow_out="$("$GH_BIN" api "repos/$owner_repo" --jq .allow_auto_merge 2>&1)"; then
+                echo "error: cannot read allow_auto_merge for $owner_repo via gh api" >&2
+                printf '%s\n' "$allow_out" >&2
+                echo "       (PR is NOT created yet; fix gh access and re-run)" >&2
+                exit 2
+            fi
+            if [ "$allow_out" != "true" ]; then
                 echo "error: auto-merge is disabled for $owner_repo (allow_auto_merge=false)" >&2
                 echo "       enable Settings -> General -> Allow auto-merge, then re-run this command" >&2
                 echo "       (PR is NOT created yet; nothing to clean up)" >&2
