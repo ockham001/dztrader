@@ -560,4 +560,127 @@ TEST(ReportFilterActiveLegRefs, AllTerminalLegsReturnsEmptyVector) {
     EXPECT_TRUE(refs->empty()) << "all legs are terminal → nothing to cancel";
 }
 
+// ============================================================================
+// parents_in_batch_cancel_scope：批量撤单的范围来源（#586 / 合规 5.5.2）
+//
+// 与 `active_leg_refs` 的分工：后者是「某个父单还有哪些 leg 可撤」，前者是「哪些父单还有
+// 东西可撤」。批量撤单的范围按条件而非勾选，需要的是后者；两者的终态判据必须同源
+// （`leg_slot_terminal`），否则会出现「批量撤单认为可撤、单笔撤单认为已终态」的错位。
+// ============================================================================
+
+TEST(ReportFilterBatchScope, IncludesTerminalParentsSoTheyCanBeCountedAsSkipped) {
+    // **终态父单必须留在范围里**（#586 审查收敛）：它们要被计入「已跳过 m 笔」——
+    // 留证物要求的正是「已受理 n 笔 / 已跳过 m 笔」这对数字。若在这里按终态筛掉，
+    // `skipped` 永远是 0，用户看不出「有多少笔已经结束了」。
+    //
+    // 终态判定归调用方（`cancel_parent_legs` 返回 candidates==0）。
+    // 父单 7：一条终态 + 一条未终态；父单 9：唯一 leg 全成。
+    auto f = ReportFilter::load({make_loaded_multi_leg_parent()}, {});
+    auto terminal_parent = make_leg(9, "000000000009", DZ_ORDER_ALL_TRADED, 10, 0, 2000, 10);
+    f.accept_leg_report(terminal_parent, /*seq=*/1);
+
+    const auto ids =
+        f.parents_in_batch_cancel_scope(/*trading_day=*/20260901, /*instrument_id=*/"");
+    ASSERT_EQ(ids.size(), 2u) << "a fully terminal parent is a candidate for 'skipped'";
+    EXPECT_EQ(ids[0], 7);
+    EXPECT_EQ(ids[1], 9);
+}
+
+TEST(ReportFilterBatchScope, IncludesParentsRegardlessOfLegState) {
+    // 范围过滤只有三条（交易日 / 合约 / 非外部单），**不含终态**：终态父单要留给调用方
+    // 归类成 `skipped`（见上一个用例）。因此这里钉的是「leg 状态完全不参与筛选」——
+    // 一个纯终态父单与一个活跃父单同时出现。
+    //
+    // 「PartTraded 的 leg 可撤」这条 AC 不在本层：它由 `active_leg_refs` 的终态判据 +
+    // 会话级 `td_cancel_order_test.BatchCancelCoversPartiallyTraded…` 的端到端断言覆盖。
+    auto f = ReportFilter::load({}, {});
+    for (int64_t id : {int64_t{11}, int64_t{12}}) {
+        OrderRecord parent = make_parent(id, /*volume=*/10);
+        f.seed_parent(parent);
+        const std::string ref = std::to_string(id);
+        f.add_planned_leg(
+            id, ReportFilter::PlannedLeg{
+                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 10});
+    }
+    // 11 = 部分成交（可撤）；12 = 全成（终态）。
+    f.accept_leg_report(make_leg(11, "11", DZ_ORDER_PART_TRADED, 4, 0, 3000, 10), /*seq=*/1);
+    f.accept_leg_report(make_leg(12, "12", DZ_ORDER_ALL_TRADED, 10, 0, 3000, 10), /*seq=*/2);
+
+    const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
+    ASSERT_EQ(ids.size(), 2u) << "leg state must not filter the scope";
+    EXPECT_EQ(ids[0], 11);
+    EXPECT_EQ(ids[1], 12);
+}
+
+TEST(ReportFilterBatchScope, FiltersByInstrument) {
+    // 按合约撤（合规 §5.5.2 的第二种范围）：只返回该合约的父单。
+    auto f = ReportFilter::load({}, {});
+    for (int64_t id : {int64_t{21}, int64_t{22}}) {
+        OrderRecord parent = make_parent(id, /*volume=*/3);
+        std::strcpy(parent.base.instrument_id, id == 21 ? "rb2601" : "IF2606");
+        f.seed_parent(parent);
+        const std::string ref = std::to_string(id);
+        f.add_planned_leg(
+            id, ReportFilter::PlannedLeg{
+                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 3});
+    }
+    const auto all = f.parents_in_batch_cancel_scope(20260901, "");
+    EXPECT_EQ(all.size(), 2u);
+
+    const auto only_rb = f.parents_in_batch_cancel_scope(20260901, "rb2601");
+    ASSERT_EQ(only_rb.size(), 1u);
+    EXPECT_EQ(only_rb[0], 21);
+
+    const auto none = f.parents_in_batch_cancel_scope(20260901, "cu2601");
+    EXPECT_TRUE(none.empty()) << "an instrument with no live orders must yield an empty scope";
+}
+
+TEST(ReportFilterBatchScope, ExcludesOtherTradingDays) {
+    // 跨日残留行不属于本日批量撤单的范围（父单聚合行的 date 是父单级字段）。
+    auto f = ReportFilter::load({}, {});
+    OrderRecord parent = make_parent(31, /*volume=*/2);
+    f.seed_parent(parent);
+    f.add_planned_leg(
+        31, ReportFilter::PlannedLeg{
+                .order_ref = "31", .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 2});
+
+    EXPECT_EQ(f.parents_in_batch_cancel_scope(20260901, "").size(), 1u);
+    EXPECT_TRUE(f.parents_in_batch_cancel_scope(20260902, "").empty())
+        << "yesterday's rows must not be swept by today's batch cancel";
+}
+
+TEST(ReportFilterBatchScope, ExcludesExternalOrders) {
+    // 外部单（`/external`，其他交易终端下的单）不在批量撤单范围里（契约 td-order「批量撤单」
+    // 约束 + ADR 0066）：td 不为它们登记撤单定位上下文，收进范围会让它落进 `skipped`，
+    // 用户看到「已跳过」却以为「已结束」，而真实原因是「不是本平台下的单」。
+    auto f = ReportFilter::load({}, {});
+    OrderRecord parent = make_parent(41, /*volume=*/2);
+    parent.is_external = 1;
+    f.seed_parent(parent);
+    f.add_planned_leg(
+        41, ReportFilter::PlannedLeg{
+                .order_ref = "41", .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 2});
+
+    EXPECT_TRUE(f.parents_in_batch_cancel_scope(20260901, "").empty())
+        << "external orders are out of scope: td cannot cancel them";
+}
+
+TEST(ReportFilterBatchScope, IsSortedForStableLogs) {
+    // 升序：响应计数与日志按稳定顺序产生，测试与人工排查才对得上。
+    auto f = ReportFilter::load({}, {});
+    for (int64_t id : {int64_t{53}, int64_t{51}, int64_t{52}}) {
+        OrderRecord parent = make_parent(id, /*volume=*/1);
+        f.seed_parent(parent);
+        const std::string ref = std::to_string(id);
+        f.add_planned_leg(
+            id, ReportFilter::PlannedLeg{
+                    .order_ref = ref, .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 1});
+    }
+    const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
+    ASSERT_EQ(ids.size(), 3u);
+    EXPECT_EQ(ids[0], 51);
+    EXPECT_EQ(ids[1], 52);
+    EXPECT_EQ(ids[2], 53);
+}
+
 }  // namespace

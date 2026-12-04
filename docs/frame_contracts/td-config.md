@@ -35,7 +35,7 @@
 
 ### 双侧约定
 
-- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`risk_control_enabled`/`compliance_thresholds`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
+- **后台进程**：每个交易网关进程仅识别自身的接口类型，按自身类型的 schema 解析请求 payload、构造回报 payload；账户级通用字段（`account_id`/`account_name`/`enabled`/`trading_paused`/`risk_control_enabled`/`compliance_thresholds`）与柜台特有字段（账户 `ext`）分层，新增接口类型不改通用层。
 - **dzweb**：请求 payload 透传到目标进程（不解析、不校验柜台特有 `ext`），按 `instance_id` 路由；但**账户唯一性校验**读取通用层 `op`/`account_id`（§5）。收到回报后按 `instance_id` 定位进程，更新配置镜像并按网关整组 reconcile 账户注册表。
 
 ---
@@ -48,11 +48,12 @@
 
 | op | params 字段 | 状态保护 | 说明 |
 |---|---|---|---|
-| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`risk_control_enabled`、`compliance_thresholds`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
+| `AddAccount` | `account_id`\*、`account_name`、`enabled`、`trading_paused`、`risk_control_enabled`、`compliance_thresholds`、`ext`\* | 否 | 追加账户配置；`account_id` 在本进程配置内重复即拒绝（全局唯一由平台入口校验，§5）；`ext` 为该接口类型的连接参数 |
 | `RemoveAccount` | `account_id`\* | 否 | 删除账户配置；**不删除交易数据**（ADR 0045）；若该账户有活跃会话，执行时销毁会话并推 Offline（ADR 0045 决策 5） |
 | `UpdateAccount` | `account_id`\* + 以下通用字段/`ext` 的任意子集 | 见下文 | 字段级 merge：通用字段缺失保留旧值；`ext` 内字段缺失保留旧值，`password` 缺失/空串/`"****"` 保留旧值；`frontends` 提供则整体替换。**`account_name` 不受状态保护**（纯展示字段，任意会话状态可改）；仅当请求触及连接参数（`ext` 内任何键）时才要求目标账户 `Idle` |
 | `SetAccountEnabled` | `account_id`\*、`enabled`\* | 否 | 启用/禁用只影响后续连接请求（禁用后连接被拒），不强制断开已有会话（断开由连接控制帧负责） |
 | `SetAccountRiskControl` | `account_id`\*、`enabled`\* | 否 | 账户级风控开关（`enabled` = 是否启用风控） |
+| `SetTradingPaused` | `account_id`\*、`paused`\* | 否 | **暂停 / 恢复交易**（合规文档 5.5.1 条，§2.2 的 `trading_paused`）：`paused=true` 后该账户新报单本地被拒，**撤单不受影响**。盘中可改，Accepted 后立即对下一笔生效。这是**暂停交易的第一种手段**；第二种是「强制账号退出」，复用既有登出链路（契约 rest §2.9.10 的 `POST /api/td/accounts/{account_id}/logout`），不新增 op |
 | `SetQryIntervals` | `qry_min_interval_ms` | 否 | 查询通道最小发送间隔（毫秒）；缺失字段保留旧值，提供值必须 > 0（默认 1100）。同一账户任意两笔 CTP 查询请求的最小间隔，登录链与运行期资金刷新共用，热更新立即作用于后续调度（契约 td-data-sync §4.1 / [ADR 0055](../adr/0055-td-query-channel-event-driven-fund-refresh.md)）。**无周期查询**（[ADR 0049](../adr/0049-position-pure-incremental-no-periodic-query.md)） |
 | `SetExt` | `ext`\* | 否 | 进程级柜台特有配置的字段级补丁（缺失字段保留旧值）；`ext.rules` 为**全局层交易规则**（§2.3.1） |
 | `SetProductRules` | `product_id`\*、`rules`\* | 否 | **品种层**交易规则补丁（key = CTP `ProductID`，如 `IF`）；`product_id` 非空且 ASCII 可见字符、≤ 40 字节；`rules` 为规则补丁对象（§2.3.1）或 `null` |
@@ -74,7 +75,8 @@
 |---|---|---|
 | `account_id` | string | **柜台真实投资者代码**，不可变 key，全局唯一（跨接口类型，ADR 0045 / ADR 0056）。它是账户身份：下单 / 撤单路由键、交易库四表唯一键、账户级 `instance_id`（总则 §5）。字符集 ASCII 可见字符 `0x21`–`0x7E`（禁空格、禁 `:`、禁 `/`、禁 `\`、禁 `.`；后三者因 td 网关以 `account_id` 作每账户 CTP 流文件目录名，ADR 0057）；平台侧 ≤ 31 字节，CTP 侧 ≤ 12 字节（§2.3） |
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
-| `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒 |
+| `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒（**连接**语义，不影响已建立的会话） |
+| `trading_paused` | bool | **暂停交易开关**（合规文档 5.5.1 条「限制账号交易权限」方式，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 7），默认 `false`。`true` 时该账户的**新报单在本地被拒**（推 `ORDER_REPORT(status=Rejected)`，`remark` 说明原因；不写 `DZ_FRAME_TD_RISK_REJECT`——它不是风控拦截，见契约 td-risk-reject）。**只拦报单、不拦撤单**：暂停的目的是应急处置，而应急时往往更需要撤单来降低敞口，一起拦掉会在最需要降风险的时刻堵死唯一手段。与 `enabled` 的区别：`enabled=false` 拦的是**连接**（不接受新会话），`trading_paused=true` 拦的是**报单**（会话保持在线，行情/回报/查询/撤单全部正常）。盘中可改（不要求 Idle），Accepted 后立即对下一笔生效；不参与三层拍平、不进规则块 |
 | `risk_control_enabled` | bool | 账户级风控开关，默认 `false` |
 | `compliance_thresholds` | object | 合规监测阈值（合规文档 5.2.2 条 / 合规文档 5.2.3 条 的日累计计数阈值，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 8/10）：`{order_count, order_cancel_count, duplicate_count}`，三个 int，**各自默认 0 = 不检查，且必须 ≥ 0**（负数没有语义：日累计计数恒 ≥ 0，阈值永远不会触发；负值按校验失败拒绝、不静默归 0——「配了 -1」与「没配」必须可区分，见 §7）。日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（不拒单）。可盘中热改（不要求 Idle）；Accepted 后立即对下一笔生效。字段级 merge：补丁缺失的键保留旧值 |
 | `ext` | object | 该接口类型的连接参数（CTP schema 见 2.3） |
@@ -154,6 +156,7 @@
     "account_id": "00001",
     "account_name": "我的主账户",
     "enabled": true,
+    "trading_paused": false,
     "risk_control_enabled": false,
     "compliance_thresholds": {"order_count": 0, "order_cancel_count": 0, "duplicate_count": 0},
     "ext": {
@@ -207,6 +210,7 @@
 **约束**：
 
 - op-based 语义：每个 op 仅修改自身语义范围内的字段；`account_id` 是不可变 key（真实账户号变了就是另一个账户）。
+- **暂停交易只拦报单、不拦撤单**（§2.2 的 `trading_paused` / `SetTradingPaused`）：暂停的目的是应急处置，而应急时往往更需要撤单降敞口。暂停状态**不影响**：撤单、回报处理、持仓/资金查询、行情。实现上是「限制账号交易权限」（账户级 bool）而非断开连接——会话保持在线，因此无需重登即可恢复。**不做「暂停策略执行」**：那是策略进程职责，td 管不到（ADR 0070 决策 7）。
 - **`null` 语义**：`params` 内任何位置出现 `null` 均为校验失败（总则 §8）。
 - 校验失败场景（**params 级**，走四件套）：`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复；`compliance_thresholds` 任一值为负或类型不是整数）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
 - **解码失败场景（payload 级，不排 RTN）**：payload JSON 解析失败；`op` 缺失或非合法枚举值（含已删除的 `SetAccountCurrency`）。此时整帧无法构成 `TdConfigOpReq`，只有日志 + `NOTIFY_UI` 错误弹窗，前端以 pending 超时兜底——**没有可回滚的旧值，也不存在「回 RTN」的语义**。
@@ -268,6 +272,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 
 - `account_id`：非空、ASCII 可见字符 `0x21`–`0x7E`（禁空格、禁 `:`、禁 `/`、禁 `\`、禁 `.`、禁控制字符；后三个禁字符因 td 网关以它作每账户 CTP 流文件目录名，见 ADR 0057），平台侧 ≤ 31 字节；CTP 侧 ≤ 12 字节（§2.3）。**分层**：dzweb 校验通用层（长度 / 字符集 / 全局唯一），td 网关校验 CTP 层（12 字节）——dzweb 不解析 `ext`（§1 分层约定），因此 CTP 超限只能由网关报（四件套）。
 - `account_name`（通用层，dzweb 权威校验；td 侧也自检同一份配置内不重复）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符（ASCII < 0x20 与 `\t\r\n` 非法）；比较前 NFC 规范化、之后字节精确比较（大小写敏感）；与 `account_id` 展平判定唯一。
+- **`trading_paused`**：`bool` 类型（`SetTradingPaused` 的 `paused` 同）；非 bool 按「内容非法」拒绝，不静默转 `false`——把「配了非 bool」静默当成「恢复交易」会在应急时反向执行。
 - `account_id` **不得等于任何已注册进程名**（`dztraderd` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）：账户级帧的 `instance_id` 就是 `account_id`，与进程级 `instance_id` 共用同一个镜像顶层键空间，同名会让两类实例的 `progress` 域互相覆盖。
 - `frontends` 元素：`address` 非空才注册；无任何 `enabled` 且地址非空的前置时连接请求被拒（WARN + NOTIFY_UI）。
 - **合规监测阈值（§2.2 的 `compliance_thresholds`）**：三个 int 字段均 ≥ 0（负值按「内容非法」拒绝，不静默归 0）。

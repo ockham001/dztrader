@@ -41,6 +41,10 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                 acct.ext = req.params["ext"].get<CtpAccountExt>();
             }
             acct.enabled = req.params.value("enabled", true);
+            // 暂停交易（#586 / 契约 td-config §2.2）：选填，缺省 false。非 bool 由 nlohmann
+            // 的强类型解码拒绝（op 路径经 `commit_config_change` 转成 OpRejected），不静默转
+            // false——那会在应急时反向执行。
+            acct.trading_paused = req.params.value("trading_paused", false);
             acct.risk_control_enabled = req.params.value("risk_control_enabled", false);
             // 合规监测阈值（#585 / 契约 td-config §2.2）：选填，缺省全 0 = 不检查。
             if (const auto thresholds = req.params.find("compliance_thresholds");
@@ -69,6 +73,8 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                     // account_name：未提供保留旧值；显式空串 = 清空并回落 account_id（ADR 0056）
                     a.account_name = req.params.value("account_name", a.account_name);
                     a.enabled = req.params.value("enabled", a.enabled);
+                    // 暂停交易（#586 / 契约 td-config §2.2）：字段级 merge，缺失保留旧值。
+                    a.trading_paused = req.params.value("trading_paused", a.trading_paused);
                     a.risk_control_enabled =
                         req.params.value("risk_control_enabled", a.risk_control_enabled);
                     // 合规监测阈值（#585 / 契约 td-config §2.2）：字段级补丁，缺失保留旧值。
@@ -123,6 +129,43 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                     a.risk_control_enabled = req.params.value("enabled", a.risk_control_enabled);
                     break;
                 }
+            }
+            break;
+        }
+        case TdConfigOp::SetTradingPaused: {
+            // 暂停 / 恢复交易（#586 / 契约 td-config §2.1）：合规文档 5.5.1 条的第一种手段。
+            // 只改一个 bool——**不碰会话**：暂停后账户仍在线，撤单/回报/查询全部照常，这正是
+            // 「只拦报单、不拦撤单」能成立的前提（断开连接会把撤单能力一起拿走）。
+            //
+            // 契约把两个字段都标为必填，这里**照做**（比同族的 `SetAccountEnabled` 严格）：
+            // 那是个应急止损开关，「请求少拼了一个键」如果静默 no-op，调用方会以为已经暂停
+            // 成功——正是 `SetProductRules` 拒绝静默缺参的同一条理由（静默 no-op 让调用方
+            // 以为发出去的请求生效了）。
+            const auto id_it = req.params.find("account_id");
+            if (id_it == req.params.end() || !id_it->is_string() ||
+                id_it->get<std::string>().empty()) {
+                throw std::invalid_argument("settradingpaused missing | field=account_id");
+            }
+            const auto paused_it = req.params.find("paused");
+            if (paused_it == req.params.end() || !paused_it->is_boolean()) {
+                throw std::invalid_argument(
+                    std::format("settradingpaused missing | field=paused account_id=\"{}\"",
+                                id_it->get<std::string>()));
+            }
+            const std::string id = id_it->get<std::string>();
+            const bool paused = paused_it->get<bool>();
+            bool found = false;
+            for (auto& a : cfg.accounts) {
+                if (a.account_id == id) {
+                    a.trading_paused = paused;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                // 契约 §7：op 目标不存在属校验失败。停不到目标却不报错，用户会以为账户已暂停。
+                throw std::invalid_argument(
+                    std::format("settradingpaused not found | account_id=\"{}\"", id));
             }
             break;
         }
@@ -273,6 +316,19 @@ const AccountConfig* find_account_in(const TdConfig& cfg, const std::string& acc
 bool effective_risk_enabled(const TdConfig& cfg, const std::string& account_id) {
     const AccountConfig* account = find_account_in(cfg, account_id);
     return account != nullptr && account->risk_control_enabled;
+}
+
+// 账户级暂停交易开关 → 有效值（#586 / ADR 0070 决策 7）。唯一映射点：配置里找不到该账户
+// = **暂停**（fail-closed）。
+//
+// 为什么这里与 `effective_risk_enabled` 的缺省方向相反：风控是「可选的额外拦截」，找不到
+// 账户说明这条委托本来就不该被本进程处理（会被更早的归属路由拦掉），返回 false 是安全的中性
+// 值；而暂停是「应急止损」，在状态不明时假定未暂停会把本该拦下的单发出去——那是本次能力
+// 唯一不可接受的失败方向。代价：配置里真的缺了该账户时，`place_order` 会以「暂停」为由拒单，
+// 而理由文案会让运维去查暂停开关而不是去查账户配置，这一层歧义可接受（两处都会留日志）。
+bool effective_trading_paused(const TdConfig& cfg, const std::string& account_id) {
+    const AccountConfig* account = find_account_in(cfg, account_id);
+    return account == nullptr || account->trading_paused;
 }
 
 // 2115 查询路由: queried 为空串 = 查全部; 否则命中配置才应答 (不在配置不回, master 兜底)

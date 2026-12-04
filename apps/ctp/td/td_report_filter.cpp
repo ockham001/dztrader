@@ -592,6 +592,36 @@ std::vector<OrderRecord> ReportFilter::active_orders(int32_t trading_day) const 
     return result;
 }
 
+std::vector<int64_t> ReportFilter::parents_in_batch_cancel_scope(
+    int32_t trading_day, const std::string& instrument_id) const {
+    std::vector<int64_t> result;
+    for (const auto& [id, entry] : parents_) {
+        // 父单级先过合约与交易日：两条都是父单聚合行的字段（leg 骨架取自父单，因此不必
+        // 逐 leg 比）。交易日不符的行是跨日残留，不属于本日批量撤单的范围。
+        if (entry.row.base.date != trading_day) {
+            continue;
+        }
+        if (!instrument_id.empty() && instrument_id != entry.row.base.instrument_id) {
+            continue;
+        }
+        // **外部单（`/external`，其他交易终端下的单）必须排除**（契约 td-order「批量撤单」
+        // 约束 + ADR 0066 产品边界）：td 不为外部单登记撤单定位上下文，因此它撤不了——
+        // 收进范围会让它落进 `skipped`，用户看到「已跳过 1 笔」却以为是「已结束」，
+        // 而真实原因是「不是本平台下的单」。这类单既不计 accepted 也不计 skipped。
+        if (entry.row.is_external != 0) {
+            continue;
+        }
+        // **不在这里按终态筛**（#586 审查收敛）：终态父单留在范围里，由调用方分类成
+        // `skipped`——否则「已跳过 m 笔」永远是 0，而留证物要求的正是这对数字。
+        // 空 legs 的父单（本地拒单 / 报单未发出就失败）也一并收：调用方按 candidates==0
+        // 归入 skipped（它确实没有可撤的东西），不会误发请求。
+        result.push_back(id);
+    }
+    // 升序：响应里的计数与日志都按稳定顺序产生，测试与人工排查才对得上。
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
 std::optional<std::vector<std::string>> ReportFilter::active_leg_refs(int64_t order_id) const {
     const auto it = parents_.find(order_id);
     if (it == parents_.end()) {

@@ -26,12 +26,14 @@
  * 因此内部状态（含统计计数器）无需加锁。测试注入同步 poster 等价执行。
  */
 
+#include "batch_cancel_service.h"
 #include "data_change_notifier.h"
 #include "frame_router.h"
 #include "td_stats.h"
 #include "td_stats_query.h"
 #include "ws_broadcaster.h"
 
+#include <dztrader/platform/td_batch_cancel.h>
 #include <dztrader/struct.h>
 #include <nlohmann/json.hpp>
 
@@ -107,6 +109,15 @@ public:
     void on_position_info(const DzPositionInfo& info);
     void on_trading_account(const DzTradingAccount& account);
 
+    /// 批量撤单 RSP（`DZ_FRAME_TD_BATCH_CANCEL_RSP`，契约 td-order「批量撤单」）：
+    /// 转交 {@link batch_cancel_service} 兑现对应的在途 REST 请求。本服务不持有计数——
+    /// 计数是**一次请求-响应**的载体，不是账户级状态（与统计计数器相反）。
+    void on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp);
+
+    /// 批量撤单请求-响应关联服务（REST 端点登记在途请求、本服务兑现）。
+    /// 返回引用而不是 shared_ptr：两者都由 `main` 装配且同生命周期，所有权在装配处。
+    BatchCancelService& batch_cancel_service() noexcept { return batch_cancel_; }
+
 private:
     /// 注册 1002 / 1003 / 1004 / 1005 / 1012（ctor 调用）。
     void register_handlers(FrameRouter& router);
@@ -141,6 +152,10 @@ private:
     std::map<std::string, std::deque<nlohmann::json>> recent_;
     /// instrument_id -> price_tick（nullopt = 该合约查不到，避免重复查库）。
     std::unordered_map<std::string, std::optional<double>> tick_cache_;
+
+    /// 批量撤单在途表（`request_id → 回调`）。见 `batch_cancel_service.h` 的线程语义说明：
+    /// 全部访问都在 IO 线程，无锁。
+    BatchCancelService batch_cancel_;
 };
 
 }  // namespace dztrader::webui

@@ -161,6 +161,35 @@ TEST(ConfigCommitTest, InvalidOpKeepsConfigUnchanged) {
     EXPECT_EQ(applied.calls, 0);
 }
 
+TEST(ConfigCommitTest, WrongTypedFieldIsRejectedAsOpErrorNotEscaped) {
+    // **回归用例**（#586 审查收敛）：`apply_config_op` 用的是
+    // `params.value("key", default)`，键存在但类型不符时抛的是 `nlohmann::json::type_error`
+    // ——它不是 `std::invalid_argument`。这个异常此前会**穿过** `commit_config_change` 与
+    // `TdApi::apply_config_change`（后者没有 try）一直冒到主循环，把「配置字段类型写错」
+    // 炸成进程退出；而契约 td-config §7 要求的是「按内容非法拒绝」。
+    //
+    // 判据必须走 `commit_config_change`（生产路径的唯一入口），不是 `TdConfig::load`
+    // （文件路径的强类型解码本来就抛，覆盖不到 op 路径）。
+    TdConfig current = make_valid_config();
+    ASSERT_FALSE(current.accounts[0].trading_paused);
+    PersistSpy persist;
+    AppliedSpy applied;
+
+    // `UpdateAccount` 是 REST §2.9.7 前端改暂停开关的实际路径（body = 它的 params 子集）。
+    const auto outcome = commit_config_change(
+        &current,
+        make_req(TdConfigOp::UpdateAccount,
+                 nlohmann::json{{"account_id", "acc1"}, {"trading_paused", "yes"}}),
+        persist.fn(), applied.fn());
+
+    EXPECT_EQ(outcome.result, ConfigCommitResult::OpRejected)
+        << "a wrong-typed field must be rejected, not escape as an uncaught exception";
+    EXPECT_FALSE(outcome.detail.empty()) << "the failure reason must reach the log";
+    EXPECT_FALSE(current.accounts[0].trading_paused) << "a rejected op must not change state";
+    EXPECT_EQ(persist.calls, 0) << "an op rejected before persistence must not touch the disk";
+    EXPECT_EQ(applied.calls, 0);
+}
+
 TEST(ConfigCommitTest, ValidateFailureKeepsConfigUnchanged) {
     TdConfig current = make_valid_config();
     PersistSpy persist;

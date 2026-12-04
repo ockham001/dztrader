@@ -264,6 +264,25 @@ async function toggleEnabled(row: TdAccountRow): Promise<void> {
   }
 }
 
+// ===== 暂停 / 恢复交易（合规 5.5.1 / #586 / 契约 td-config §2.2，走 UpdateAccount）=====
+// 与启停的区别必须在按钮文案上讲清（ADR 0070 决策 7）：启停拦「连接」，暂停拦「报单」。
+// 暂停期间账户仍在线，**撤单照常**——把它说成「停用」会让用户在需要撤单降敞口时不敢按。
+async function togglePaused(row: TdAccountRow): Promise<void> {
+  if (accountWriteBlockedText.value !== '' || store.accountPending(row.account_id)) return
+  const result = await store.setTradingPaused(row.account_id, !row.tradingPaused)
+  if (!result.ok && (result.kind === 'conflict' || result.kind === 'failed')) {
+    toast.error(result.message)
+  } else if (!result.ok && result.kind === 'timeout') {
+    toast.warning('暂停请求已下发，但交易接口未在预期时间内回报配置')
+  } else if (result.ok) {
+    toast.success(
+      row.tradingPaused
+        ? '已提交恢复交易请求，等待交易接口回报配置'
+        : '已提交暂停交易请求；该账户新报单将被本地拒绝，撤单不受影响',
+    )
+  }
+}
+
 // ===== 删除账户二次确认（含影响范围，ADR 0045：不删交易数据）=====
 // 与登录状态无关：任何会话状态都先确认（契约 rest §4）；网关侧 RemoveAccount 不受状态保护，
 // 有活跃会话时由网关销毁会话并推 Offline（契约 td-config §2.1）。
@@ -577,6 +596,15 @@ function loginTimeText(row: TdAccountRow): string {
                     >{{ row.account_id }}</span>
                   </div>
                   <span v-if="row.riskControlEnabled" class="ds-tag td-card__badge">风控</span>
+                  <!-- 暂停交易（#586 / 合规 5.5.1）：必须在账户行上可见——「这个账户为什么下不
+                       进单」的唯一答案在这里。文案用「暂停交易」而不是「已停用」：会话仍在线、
+                       撤单仍可用，说成停用会让用户以为要重新登录。 -->
+                  <span
+                    v-if="row.tradingPaused"
+                    class="ds-tag td-card__badge td-card__badge--muted"
+                    data-test="td-account-paused"
+                    title="暂停交易：新报单被本地拒绝；撤单不受影响"
+                  >暂停交易</span>
                 </div>
               </td>
               <td>
@@ -671,6 +699,23 @@ function loginTimeText(row: TdAccountRow): string {
                          动态 name 必须登记登记表（本卡不值得为两个固定图标引入登记项） -->
                     <Icon v-else-if="row.enabled" name="pause" :size="14" />
                     <Icon v-else name="play-filled" :size="14" />
+                  </button>
+                  <!-- 暂停 / 恢复交易（合规 5.5.1 / #586）：与上面的启停**是两个不同开关**——
+                       启停拦连接、暂停拦报单。用文字按钮而非图标：这是应急处置入口，
+                       验收方要能一眼认出并截图（ADR 0070 决策 1 的「可截图举证」）。 -->
+                  <button
+                    class="ds-btn ds-btn--sm"
+                    :class="row.tradingPaused ? 'ds-btn--danger-subtle' : 'ds-btn--tertiary'"
+                    type="button"
+                    :disabled="accountWriteBlockedText !== '' || store.accountPending(row.account_id)"
+                    :title="row.tradingPaused
+                      ? `恢复交易 ${store.displayName(row.account_id)}（当前新报单被本地拒绝）`
+                      : `暂停交易 ${store.displayName(row.account_id)}（只拦新报单，撤单不受影响）`"
+                    :data-test="`td-toggle-paused-${row.account_id}`"
+                    @click="togglePaused(row)"
+                  >
+                    <span v-if="store.isOpPending(row.gateway, row.account_id, 'toggle_paused')" class="ds-btn__spinner"></span>
+                    {{ row.tradingPaused ? '恢复交易' : '暂停交易' }}
                   </button>
                   <button
                     class="ds-btn ds-btn--tertiary ds-btn--icon ds-btn--sm ds-btn--danger-icon"

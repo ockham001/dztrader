@@ -574,6 +574,8 @@ constexpr std::pair<std::string_view, int> kFrozenCoreFrames[] = {
     {"DZ_FRAME_TD_PASSWORD_UPDATE_REQ", 1041},
     {"DZ_FRAME_TD_PASSWORD_UPDATE_RSP", 1042},
     {"DZ_FRAME_TD_REFRESH_REQ", 1043},
+    {"DZ_FRAME_TD_BATCH_CANCEL_REQ", 1044},
+    {"DZ_FRAME_TD_BATCH_CANCEL_RSP", 1045},
 };
 
 /// @brief 冻结的结构体字段表（名称 + 字段声明有序列表）

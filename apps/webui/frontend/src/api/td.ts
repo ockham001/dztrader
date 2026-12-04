@@ -3,6 +3,8 @@ import type { TdListQuery } from '@/composables/tdListStore'
 import type {
   TdAccountsResponse,
   TdAddAccountBody,
+  TdBatchCancelBody,
+  TdBatchCancelResponse,
   TdCancelOrderBody,
   TdOrdersResponse,
   TdPlaceOrderBody,
@@ -149,6 +151,23 @@ export const tdApi = {
     // 「撤 B」。
     api.post<TdWriteOkResponse>(
       `/api/td/orders/${orderId}/cancel`, body),
+  /**
+   * 批量撤单（契约 rest §2.9.15，admin）：按条件（账户 + 可选合约）撤掉一批委托，
+   * **同步返回计数**——这是唯一一个不 fire-and-forget 的交易写端点。
+   *
+   * 为什么要有计数：合规文档 5.5.2 条的留证物要求「已受理 n 笔 / 已跳过 m 笔」，而「跳过」
+   * 的判据（leg 已终态）只在 td 进程内，dzweb 读不到（详见契约 td-order「批量撤单」）。
+   *
+   * 失败面：403 `admin_required`；400（请求体不合法，不带 `code`）；503（装配/注册表/
+   * 写通道不可用，均不带 `code`）；404 `account_not_found`、409 `gateway_not_running` /
+   * `account_offline`（带 `code`）；**502**（td 侧无会话/未就绪，不带 `code`）；
+   * **504**（等不到 td 响应，不带 `code`）。
+   *
+   * **504 是「结果不明」**：撤单请求可能已经发出。文案只能说「未确认，请查看委托列表」，
+   * **不得**自动重试——重试会对同一批委托重复发撤单请求（本端点与单笔撤单都不幂等）。
+   */
+  batchCancel: (body: TdBatchCancelBody) =>
+    api.post<TdBatchCancelResponse>('/api/td/orders/batch_cancel', body),
   /**
    * 统计计数器（契约 rest §2.9.5）：**无参数**——stats 是全局口径（全部在线账户 + 当前交易日），
    * 不接受 accounts 过滤，也不是列表（无 limit/cursor）。降级同样是 200 + available:false

@@ -190,6 +190,49 @@ public:
     /// CTP 返回非 0) 记日志, 不抛异常.
     void place_order(const DzOrderReq& req);
 
+    /// 撤单目标的内部统计（单笔撤单与批量撤单共用同一份发送实现）。
+    struct CancelSendResult {
+        std::size_t sent = 0;
+        std::size_t failed = 0;
+        /// 候选 leg 数（恒等于 sent + failed：执行环境缺失时全部计入 failed）
+        std::size_t candidates = 0;
+        /// 该父单**没有撤单定位上下文**（`OrderRefMap` 查不到：不是本平台发出的单，或登录日
+        /// 装载未重建它）。此时一条都没尝试——**不是「已结束」**，批量撤单必须把它算 `failed`
+        /// 而不是 `skipped`，否则用户会看到「已跳过（已结束）」，而实际那笔单还挂着。
+        bool context_missing = false;
+    };
+
+    /// **批量撤单**的父单粒度计数（`cancel_orders_batch` 的返回值；契约 td-order
+    /// 「批量撤单」的四个计数）。
+    struct BatchCancelCounts {
+        /// **是否真的执行了枚举与发送**。false = 未就绪 / 基准不可用（一条都没尝试），
+        /// 此时四个计数恒 0——调用方必须据本标志报错，**不得**把 0 当成「匹配到 0 笔」。
+        /// 这是契约 rest §2.9.8 的「不用 0 冒充数据」在写端点上的同一口径：`matched=0` 与
+        /// 「没执行」是两件事，混起来用户会以为「确实没有可撤的单」。
+        bool executed = false;
+        int32_t matched = 0;
+        int32_t accepted = 0;
+        int32_t skipped = 0;
+        int32_t failed = 0;
+        int32_t leg_failed = 0;
+    };
+
+    /// **撤单发送的唯一实现**（`cancel_order` 与 `cancel_orders_batch` 共用）。
+    ///
+    /// 抽出本函数的唯一理由：批量撤单如果需要自己再走一遍「取候选 leg → 逐 leg 构造定位 →
+    /// 发送 → 计数」，两份实现必然漂移（一处跳过终态、另一处忘了跳过，或一处用方式 A 优先、
+    /// 另一处不看），而漂移的后果是「批量撤了但单笔撤不了」这种最难查的形态。因此本函数是
+    /// 那条链路的唯一实现，两个入口只负责组织调用与翻译结果。
+    ///
+    /// @param order_id 目标父单
+    /// @return 发送统计；`NothingToCancel` 语义（无候选 / 无执行环境）由调用方按
+    ///   `candidates == 0` 与执行环境自行判定——本函数只报事实，不翻译成三态
+    CancelSendResult cancel_parent_legs(DzOrderId order_id);
+
+    /// 合规计数（#585 / ADR 0070 决策 3）：撤单笔数按**实际发出的报文**（leg）计，
+    /// 重复撤单按父单判一次。抽出来因为两个撤单入口都要调它，且必须用同一个 `order_id`。
+    void record_cancel_sent(DzOrderId order_id, const CancelSendResult& result);
+
     /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
     /// `ReqOrderAction`（契约 td-order「撤单定位语义」）。已终态 leg 跳过（正常路径，不是
     /// 错误，也不占柜台撤单流控）。定位方式 = **方式 A 优先**（`OrderSysID` +
@@ -203,6 +246,29 @@ public:
     /// @return {@link CancelOutcome}：全部发出 / 部分发出 / 无可撤。调用方（TdApi）据此
     ///   分级日志；柜台的受理结果经 ORDER_REPORT 体现，不在返回值里。
     CancelOutcome cancel_order(DzOrderId order_id);
+
+    /// **批量撤单**（#586 / 合规文档 5.5.2 条 / 契约 td-order「批量撤单」；UI 留证入口见
+    /// ADR 0070 决策 4）：按条件（账户 + 可选合约）撤掉一批父单，并回报父单粒度的计数。
+    ///
+    /// 范围**按条件而非勾选**：`instrument_id` 空串 = 该账户全部可撤委托。范围按
+    /// `report_filter_` 的委托表取（leg 终态的唯一真相源），**不查库**——查库会把只读路径
+    /// 引入写端点，且库里只有父单聚合行、看不到「父单未终态但个别 leg 已终态」这个形态。
+    ///
+    /// 每个范围内的父单走与 {@link cancel_order} **完全相同**的逐 leg 发送逻辑（同一份实现，
+    /// 不复制），然后按结果归入三类之一：
+    /// - `accepted`：至少一条 leg 的撤单请求已发出；
+    /// - `skipped`：该父单没有可撤的 leg（全部已终态，或本地拒单从未发出）——正常路径，不是错误；
+    /// - `failed`：有可撤 leg 但一条都没发出去（柜台拒绝发送 / 本地定位失败）。
+    ///
+    /// **覆盖「部分成交」**：`PartTraded` 的 leg 有未成交余量，属未终态、可撤——跳过判据只
+    /// 看终态，不看成交量（合规文档二明确要求多笔部分成交的报单也能批量撤）。
+    ///
+    /// @param instrument_id 合约过滤；空串 = 全账户
+    /// @return 父单粒度计数（`matched == accepted + skipped + failed` 恒成立）。未就绪 /
+    ///   活委托基准不可用时**不发送任何请求**，返回 `executed == false` 且计数全 0——
+    ///   调用方据此把 RSP 的 `error_id` 置非 0，而不是报「0 笔成功」（契约 rest §2.9.8
+    ///   的「不用 0 冒充数据」在写端点上的同一口径）。
+    BatchCancelCounts cancel_orders_batch(const std::string& instrument_id);
 
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
@@ -371,6 +437,22 @@ public:
     /// @param risk_enabled 风控开关有效值（false = 重复报单计数与阈值预警都不做）
     /// @param thresholds 三个阈值（0 = 该指标不检查）
     void set_compliance_config(bool risk_enabled, const ComplianceThresholds& thresholds);
+
+    /// 暂停交易开关（#586 / 合规文档 5.5.1 条 / ADR 0070 决策 7）：`true` 时该账户的新报单
+    /// 在 `place_order` 里**本地被拒**（推 `ORDER_REPORT(Rejected)`，理由可读）。
+    ///
+    /// **只拦报单、不拦撤单**：`cancel_order` 不看本标志。暂停的目的是应急处置，应急时往往
+    /// 更需要撤单来降低敞口——把撤单一起拦掉会在最需要降风险的时刻堵死唯一手段。
+    /// 同理不拦回报处理、持仓/资金查询、行情。
+    ///
+    /// 由 `TdApi` 在会话建立与配置保存成功后下发（`effective_trading_paused(config,
+    /// account_id)`）。不参与三层拍平：它是账户级止损开关，不是每合约下单规则。
+    ///
+    /// @param paused true = 暂停；false = 恢复
+    void set_trading_paused(bool paused) noexcept { trading_paused_ = paused; }
+
+    /// 当前暂停状态（`TdApi` 推状态帧时取；测试夹具直接断言）。
+    [[nodiscard]] bool trading_paused() const noexcept { return trading_paused_; }
 
     /// 当前合规计数器（契约 td-status §2.3 的 `ext.compliance`；`TdApi` 推送状态帧时取）。
     [[nodiscard]] const ComplianceCounters& compliance_counters() const noexcept {
@@ -960,6 +1042,15 @@ private:
     /// 合规计数与阈值状态机（#585 / ADR 0070）：报撤单计数永远在跑、重复报单在开关后面、
     /// 阈值穿越产 `NOTIFY_UI` 预警。日切由 `set_trading_day` 清零（唯一重置点）。
     ComplianceStats compliance_;
+    /// 暂停交易（#586 / 合规 5.5.1 / ADR 0070 决策 7）：true = 新报单本地被拒，撤单不受影响。
+    /// 由 `TdApi` 在会话建立与配置保存成功后下发（`effective_trading_paused`）。
+    ///
+    /// 默认 `false`（与 `AccountConfig::trading_paused` 的默认一致）。**fail-closed 的保护
+    /// 不在这里，而在 `effective_trading_paused`**：那里「配置里找不到该账户 → 暂停」。放在
+    /// 配置层是因为配置是暂停开关的唯一真相源——会话成员只承载「已下发的有效值」，让它在
+    /// 构造时为真会与配置默认值不一致，且每个测试夹具都得先显式清一次才能正常下单（那反而
+    /// 让「这个用例是否关心暂停」变得不可读）。
+    bool trading_paused_ = false;
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
     bool cross_day_logout_requested_ = false;

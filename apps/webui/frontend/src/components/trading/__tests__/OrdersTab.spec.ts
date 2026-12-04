@@ -10,11 +10,12 @@ import {
 } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useAuthStore } from '@/stores/auth'
+import { ApiTimeoutError } from '@/api/client'
 import { tdApi } from '@/api/td'
 import type { TdOrderRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
-  tdApi: { getOrders: vi.fn() },
+  tdApi: { getOrders: vi.fn(), batchCancel: vi.fn() },
 }))
 
 // 虚拟滚动容器：真实 RecycleScroller 依赖 DOM 尺寸/虚拟化计算，测试以「全量渲染 + 暴露
@@ -489,6 +490,127 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
     await nextTick()
 
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // ===== 批量撤单（合规 5.5.2 / #586 / 契约 rest §2.9.15）=====
+
+  it('批量撤单仅 admin 可见；全选状态下禁用并说明原因', async () => {
+    // 范围按**条件**（账户 + 可选合约），而本页的账户条件来源是筛选。全选 = 全部在线账户，
+    // 一键撤掉所有账户的委托误触代价过大 —— 因此全选时按钮 disabled 且 title 说明。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse(
+      [row({ order_id: 42 })], { online_accounts: ['acc_a', 'acc_b'] }))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    // 两个在线账户都在筛选里 = 「全选」→ 禁用（一次撤掉两个账户的所有委托，误触代价过大）。
+    const entry = wrapper.find('[data-test="td-batch-cancel"]')
+    expect(entry.exists()).toBe(true)
+    expect(entry.attributes('disabled')).toBeDefined()
+    expect(entry.attributes('title')).toContain('单个账户')
+    wrapper.unmount()
+  })
+
+  it('非 admin 无批量撤单入口', async () => {
+    localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
+    useAuthStore().restoreUser()
+    try {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
+      const wrapper = mount(OrdersTab)
+      await flushPromises()
+      expect(wrapper.find('[data-test="td-batch-cancel"]').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      seedAdmin()
+    }
+  })
+
+  it('筛成单个账户后批量撤单可用，响应体按「已受理 n 笔 / 已跳过 m 笔」展示', async () => {
+    // 合规留证物要求这条文案形态（契约 rest §2.9.15 / ADR 0070 决策 1「可截图举证」）：
+    // `skipped` 必须说成「已结束，无需撤」——跳过是正常竞态，不是失败。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 42 }), row({ order_id: 43 }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    vi.mocked(tdApi.batchCancel).mockResolvedValue({
+      matched: 4, accepted: 2, skipped: 2, failed: 0, leg_failed: 0,
+    })
+
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    // 筛成单账户：打开筛选面板，取消勾选第二个账户。
+    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
+    const accB = boxes.find(box => box.attributes('title') === 'acc_b')
+    expect(accB).toBeTruthy()
+    await accB!.setValue(false)
+    await flushPromises()
+
+    const entry = wrapper.find('[data-test="td-batch-cancel"]')
+    expect(entry.attributes('disabled')).toBeUndefined()
+    await entry.trigger('click')
+    await flushPromises()
+
+    expect(tdApi.batchCancel).toHaveBeenCalledWith({ account_id: 'acc_a' })
+    const result = wrapper.find('[data-test="td-batch-cancel-result"]')
+    expect(result.exists()).toBe(true)
+    const text = result.text()
+    expect(text).toContain('已受理 2 笔')
+    expect(text).toContain('已跳过 2 笔')
+    expect(text).toContain('已结束，无需撤')
+    wrapper.unmount()
+  })
+
+  it('批量撤单超时（504）文案是「结果未确认」，不得说成失败', async () => {
+    // 契约 rest §1/§2.9.15：504 的语义是**结果不明**——请求可能已发出。说成「失败」会让
+    // 用户以为没撤，进而手动重试（重试会对同一批委托重复发撤单请求，端点不幂等）。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 42 }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    vi.mocked(tdApi.batchCancel).mockRejectedValue(
+      Object.assign(new Error('timeout'), { status: 504 }))
+
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
+    await boxes.find(box => box.attributes('title') === 'acc_b')!.setValue(false)
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-batch-cancel"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.find('[data-test="td-batch-cancel-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('未确认')
+    expect(error.text()).not.toContain('失败')
+    // 结果区不应出现（没有可信计数可展示）
+    expect(wrapper.find('[data-test="td-batch-cancel-result"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('批量撤单客户端超时（ApiTimeoutError，无 status）也说「未确认」而非失败', async () => {
+    // 契约 rest §1：写端点超时的语义是**结果不明**，不得说成「失败」，也不得自动重试。
+    // `ApiTimeoutError` 刻意不带 `status`（见 api/client.ts），因此按 `status === 504`
+    // 分支的旧实现会把它误判成失败——这条用例钉住修正后的判定。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse(
+      [row({ order_id: 42 })], { online_accounts: ['acc_a', 'acc_b'] }))
+    vi.mocked(tdApi.batchCancel).mockRejectedValue(new ApiTimeoutError(10_000))
+
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
+    await boxes.find(box => box.attributes('title') === 'acc_b')!.setValue(false)
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-batch-cancel"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.find('[data-test="td-batch-cancel-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('未确认')
+    expect(error.text()).not.toContain('失败')
     wrapper.unmount()
   })
 

@@ -160,6 +160,16 @@ private:
     /// 处理 TD_REFRESH_REQ 帧（契约 td-refresh: JSON ext 帧、无 instance_id）：
     /// 按 payload `account_id` 归属过滤，对 Ready 会话置脏一次（不保证立即发送）。
     void handle_refresh_req(const shm::FrameView& view);
+    /// 处理 TD_BATCH_CANCEL_REQ 帧（契约 td-order「批量撤单」: JSON ext 帧、无 instance_id）。
+    ///
+    /// 按 payload `account_id` 归属过滤后调 `AccountSession::cancel_orders_batch`，再写
+    /// `TD_BATCH_CANCEL_RSP`（原样回传 `request_id` 供 dzweb 关联）。
+    ///
+    /// **归属过滤与「无会话」的处置不同**（契约 td-order 的校验表）：`account_id` 不在本
+    /// 进程配置 → **不回 RSP**（该请求属于另一个网关，回了会让 dzweb 收到重复 RSP）；
+    /// 账户已配置但无会话 → **回带 `error_id` 的 RSP**（这是本网关对该请求的终态答复，
+    /// dzweb 需要它来结束等待）。
+    void handle_batch_cancel_req(const shm::FrameView& view);
     /// 在 sessions_ 中查找 account_id 对应的 AccountSession。未找到返回 nullptr。
     /// 与纯函数 find_account_in (查 config_.accounts 配置) 语义不同: 本方法查运行中的会话。
     AccountSession* find_session(const std::string& account_id);

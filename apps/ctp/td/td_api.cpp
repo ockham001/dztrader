@@ -21,7 +21,8 @@
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date_time.h>  // Date::from_string ("YYYYMMDD" -> DzDate)
 #include <dztrader/platform/frame_codec.h>
-#include <dztrader/shm/frame_codec.h>  // decode_ext_inst_json, decode_ext_json
+#include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq / DzBatchCancelRsp
+#include <dztrader/shm/frame_codec.h>           // decode_ext_inst_json, decode_ext_json
 #include <dztrader/struct.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -345,6 +346,12 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             // 契约 td-refresh：JSON ext 帧（无 instance_id，事件通道广播），按 payload account_id
             // 归属路由
             handle_refresh_req(view);
+            return;
+        }
+        case DZ_FRAME_TD_BATCH_CANCEL_REQ: {
+            // 契约 td-order「批量撤单」：JSON ext 帧（无 instance_id），按 payload account_id
+            // 归属路由
+            handle_batch_cancel_req(view);
             return;
         }
         default:
@@ -710,6 +717,11 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         // 三个指标是账户级日累计，不是每合约下单规则；开关与规则快照同源（effective_risk_enabled）。
         session->set_compliance_config(effective_risk_enabled(config_, account_id),
                                        cfg->compliance_thresholds);
+        // #586: 暂停交易开关（合规 5.5.1）。必须在 open() 之前下发——登录成功后立刻可下单，
+        // 若「下发」排在 open() 之后，登录链里任何在此窗口内发生的报单都会按旧值放行。
+        // fail-closed 的保护在配置层（`effective_trading_paused`：配置里找不到该账户 = 暂停），
+        // 会话成员默认值只是「配置默认值」的镜像（false）。
+        session->set_trading_paused(effective_trading_paused(config_, account_id));
         session->open(session_flow_dir.string(), front_addrs, cfg->ext.broker_id, cfg->ext.password,
                       cfg->ext.auth_code, cfg->ext.app_id);
         // 注入独立只读连接提供器: 登录日装载当日订单/成交基准 (契约 td-data-sync §3).
@@ -895,6 +907,92 @@ void TdApi::on_cancel_req(const shm::FrameView& view) {
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td cancel_order failed | account={} order_id={} error=\"{}\"",
                      cancel_req.account_id, cancel_req.order_id, e.what());
+    }
+}
+
+void TdApi::handle_batch_cancel_req(const shm::FrameView& view) {
+    // 契约 td-order「批量撤单」：JSON ext 帧（无 instance_id，事件通道广播）。
+    // 范围按**条件**（账户 + 可选合约），不是勾选的 order_id 集合——前端要按勾选撤时循环
+    // 调既有单笔撤单端点即可（契约 rest §2.9.13），不必让本帧变成两个语义。
+    const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+    const std::string_view payload_text(payload, view.ext_payload_size());
+
+    platform::DzBatchCancelReq req;
+    try {
+        req = nlohmann::json::parse(payload_text.begin(), payload_text.end())
+                  .get<platform::DzBatchCancelReq>();
+    } catch (const std::exception& e) {
+        // 解析失败 / 字段类型不符：没有 RSP 可回（没有可靠的 request_id 与 account_id 关联
+        // 键），只记 WARN。契约 td-order 的校验表明确这两种情形不产生 RSP。
+        SPDLOG_WARN("td batch cancel req rejected | reason=parse_failed error=\"{}\"", e.what());
+        return;
+    }
+    // `request_id` 是关联键：缺失 / 非正时回 RSP 也无法被 dzweb 认领，等同解析失败。
+    if (req.request_id <= 0) {
+        SPDLOG_WARN("td batch cancel req rejected | reason=invalid_request_id request_id={}",
+                    req.request_id);
+        return;
+    }
+    if (req.account_id.empty()) {
+        SPDLOG_WARN("td batch cancel req rejected | reason=empty_account_id request_id={}",
+                    req.request_id);
+        return;
+    }
+
+    // 归属过滤：不在本进程配置 = 该请求属于另一个网关。**不回 RSP**——回了会让 dzweb 收到
+    // 重复 RSP（每个网关各回一条），而它按 request_id 只能认领一次。
+    if (find_account_in(config_, req.account_id) == nullptr) {
+        SPDLOG_DEBUG("td batch cancel req ignored | reason=account_not_in_config account={}",
+                     req.account_id);
+        return;
+    }
+
+    platform::DzBatchCancelRsp rsp;
+    rsp.request_id = req.request_id;
+    rsp.account_id = req.account_id;
+    rsp.instrument_id = req.instrument_id;
+
+    AccountSession* session = find_session(req.account_id);
+    if (session == nullptr) {
+        // 账户已配置但**无运行中会话**：这是本网关对该请求的**终态答复**，必须回 RSP
+        // （dzweb 在等它结束等待）。error_id 用 1（非 0 即失败；数值本身不对外，理由在
+        // error_msg 与日志里）。
+        rsp.error_id = 1;
+        rsp.error_msg = "no_session";
+        SPDLOG_WARN("td batch cancel rejected | reason=no_session account={} request_id={}",
+                    req.account_id, req.request_id);
+        if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
+            SPDLOG_ERROR("td batch cancel rsp write failed | account={} request_id={}",
+                         req.account_id, req.request_id);
+        }
+        return;
+    }
+
+    try {
+        const AccountSession::BatchCancelCounts counts =
+            session->cancel_orders_batch(req.instrument_id);
+        rsp.matched = counts.matched;
+        rsp.accepted = counts.accepted;
+        rsp.skipped = counts.skipped;
+        rsp.failed = counts.failed;
+        rsp.leg_failed = counts.leg_failed;
+        if (!counts.executed) {
+            // 没执行（未就绪 / 活委托基准不可用）：用 error_id 表达，而不是报成
+            // 「matched=0 的成功」。两者对用户的意义完全不同——后者是「确实没有可撤的单」。
+            // 四个计数保持 0 且彼此自洽（0 == 0 + 0 + 0）。
+            rsp.error_id = 1;
+            rsp.error_msg = "not_ready";
+        }
+    } catch (const std::exception& e) {
+        // 异常不得穿过主循环：转成 RSP 的 error_id，让等待方拿到明确结果而不是超时。
+        SPDLOG_ERROR("td batch cancel failed | account={} request_id={} error=\"{}\"",
+                     req.account_id, req.request_id, e.what());
+        rsp.error_id = 1;
+        rsp.error_msg = e.what();
+    }
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BATCH_CANCEL_RSP, rsp)) {
+        SPDLOG_ERROR("td batch cancel rsp write failed | account={} request_id={}", req.account_id,
+                     req.request_id);
     }
 }
 

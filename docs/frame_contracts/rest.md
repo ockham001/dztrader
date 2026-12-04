@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -138,6 +138,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
+| POST `/api/td/orders/batch_cancel` | **批量撤单**（admin；按账户/可选按合约，**同步等待计数**） | → `DZ_FRAME_TD_BATCH_CANCEL_REQ`，等 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（契约 td-order「批量撤单」）；返回 `{matched, accepted, skipped, failed, leg_failed}`，见 §2.9.15 |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
 | GET `/api/td/risk/stats` | 当日合规计数（在线账户 + 当前交易日；报单 / 撤单 / 三类重复） | dzweb 镜像的 td 状态帧 `ext.compliance`（契约 td-status §2.3，§2.9.14） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
@@ -724,6 +725,64 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **降级**：dzweb 的 `TdDomainService` / `TdStatusDomainService` 未装配 → `200 {"available":false,"reason":"not_ready"}`；不返回 5xx（§2.9.8 精神），也不返回伪造或半截数据。
 - **阈值与预警不在本端点**：阈值是账户配置（契约 td-config §2.2 的 `compliance_thresholds`，经 §2.9.7 写入），超限预警走 `NOTIFY_UI` 弹窗（契约 notify-ui），**不产生** `ORDER_REPORT` / `DZ_FRAME_TD_RISK_REJECT`（ADR 0070 决策 8）。
 
+#### 2.9.15 批量撤单
+
+写端点，撤掉某账户（可选只撤某合约）下的**全部可撤委托**（合规文档 5.5.2 条；UI 留证物入口见 [ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 4）。与 §2.9.11–§2.9.13 的 fire-and-forget 形态**不同**：本端点**同步等待** td 网关的计数响应（`DZ_FRAME_TD_BATCH_CANCEL_RSP`），因为留证物要求「已受理 n 笔 / 已跳过 m 笔」（契约 td-order「批量撤单」）。
+
+| 方法/路径 | 语义 | 帧/生效信号 |
+|---|---|---|
+| POST `/api/td/orders/batch_cancel` | 批量撤单（admin） | → `DZ_FRAME_TD_BATCH_CANCEL_REQ`，等 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（同 `request_id`）；委托状态变化仍由 WS `td_order_report` 异步体现 |
+
+**为什么是独立路径而不是 `/api/td/orders/{order_id}/cancel` 的批量版**：路径 `{order_id}` 段在本端点没有对应物——范围是**条件**（账户 + 可选合约），不是编号集合。把它做成 `POST /api/td/orders/batch_cancel` 而不是 `POST /api/td/orders?action=batch_cancel`，是因为后者会让「同一路径两种语义」的判别落到 query 上，而 REST 层的路由与预检全按路径分支。
+
+**请求体**（JSON object，字段缺失/类型不符 → 400 `{"error":"bad request"}`，不带 `code`）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
+| instrument_id | string | 否 | 合约过滤。提供时须为字符串且 ≤ 87 字节（`DzInstrumentId` 容量 − 1；超长 → 400，不静默截断）；**缺省 / 空串 / `null` = 该账户全部可撤委托**（空串是合法的「不过滤」值，不是「必填但可以为空」的自相矛盾） |
+
+**预检**（失败时不写帧，与 §2.9.12/§2.9.13 同一套）：
+
+1. admin 角色；否则 403 `{"error":"admin required","code":"admin_required"}`。
+2. 请求体校验（见上）；不合法 → 400 `{"error":"bad request"}`（不带 `code`）。
+3. **装配前置**：`TdDomainService` 未装配 → 503 `{"error":"td domain unavailable"}`（不带 `code`）。
+4. **账户在线守卫**（唯一真相源 `td_session_guard.h`，与 §2.9.11–§2.9.13 同一实现）：
+   - 注册表降级（`available:false`）→ 503 `{"error":"account registry unavailable"}`；
+   - 注册表无该账户 → 404 `{"error":"account not found","code":"account_not_found"}`；
+   - 目标网关必须已注册且 Running；否则 409 `{"error":"td gateway not running","code":"gateway_not_running"}`；
+   - 账户必须在线（Ready）；否则 409 `{"error":"account offline","code":"account_offline"}`；
+   - 写通道不可用：503 `{"error":"shm writer not available"}`（不带 `code`）。
+5. 写帧失败：503 `{"error":"shm write failed"}`（不带 `code`）。
+
+**响应**（200）：
+
+```json
+{"matched": 5, "accepted": 3, "skipped": 2, "failed": 0, "leg_failed": 0}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `matched` | int | 条件匹配到的父单总数（`= accepted + skipped + failed`） |
+| `accepted` | int | 已受理：至少一条撤单请求已发往柜台。**不等于已撤**——终态仍由 `td_order_report` 异步体现 |
+| `skipped` | int | 已跳过：该父单全部 leg 已终态（已成交 / 已撤 / 部分成交后终止），无需发送 |
+| `failed` | int | 发送失败：有可撤 leg 但一条撤单请求都没发出去（柜台拒绝发送 / 本地定位失败） |
+| `leg_failed` | int | 发送失败的 leg 数。与 `accepted` **不互斥**：某父单 2 个 leg 中 1 个发出、1 个失败 → 计入 `accepted` 且 `leg_failed = 1` |
+
+**计数口径 = 父单**（一笔逻辑委托 = 一个 `order_id`，与委托列表的行一一对应），与 §2.9.14 的报文数口径**不同**——本端点回答的是「列表里有多少行被处理」，§2.9.14 回答的是「柜台收到多少报文」。UI 必须标注（ADR 0070 决策 3 的两口径并存）。
+
+**跳过是正常路径，不是错误**：`skipped > 0` 表示用户点的范围里包含了已结束的委托（列表刷新滞后、或批量撤单与成交并发）。前端应展示「已受理 n 笔 / 已跳过 m 笔」，不得把 `skipped` 报成失败。
+
+**异步部分**：`accepted` 只表示请求已发出；每个父单的终态（`Cancelled` / `PartTradedCancelled` / 在途成交的 `AllTraded`）仍由既有 `td_order_report` 推送。前端**不得**据 `accepted` 直接把这 n 行标成已撤——要等回报（契约 webui-ws §5 第 18 条）。
+
+**降级与超时**：dzweb 等待 RSP 有上界（实现常量 `kBatchCancelRspTimeoutMs` = 5s，**小于**客户端 10s 超时）；超时 → 504 `{"error":"batch cancel response timeout"}`（**不带 `code`**）。**内部编号空间耗尽/冲突**（进程内关联表异常，一条 RSP 都没等到也无从关联）→ 500 `{"error":"request id exhausted"}` / `{"error":"request id conflict"}`（**不带 `code`**）。这两种 500 都表示**帧未写出**（与 504 的「可能已写出」不同），可安全重试。此时撤单请求**可能已经发出**——超时既不能证明没受理，也不能证明已受理，前端文案必须是「结果未确认，请查看委托列表」，**不得**自动重试（重试会对同一批委托重复发撤单请求；单笔撤单端点同样不幂等，§2.9.13）。RSP 带 `error_id != 0`（td 侧无会话等）→ 502 `{"error":"batch cancel failed"}`（不带 `code`）。
+
+**约束**：
+
+- 不查交易库、不校验委托存在与状态——范围由 td 侧按进程内活委托表判定（§2.9.13 同款取舍）。
+- 外部单（`/external`）不在范围内：td 不为它们登记撤单定位上下文，因此既不计 `accepted` 也不计 `skipped`（不进 `matched`）。
+- 与 §2.9.8 降级无关（不读交易库）。
+
 ---
 
 ### 2.10 交易接口进程
@@ -816,3 +875,4 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **手工下单**（§2.9.12）：仅 admin 可见入口；成功响应携带 `order_id`，据此设 pending 并等待同 `order_id` 的 `td_order_report`（超时兜底见契约 webui-ws §5）；提交失败按 `code` 分类展示（`account_not_found` / `gateway_not_running` / `account_offline` 是预检拒绝，不带 `code` 的 400/503 是请求不可解释或基础设施不可用）。**不等待、不轮询**柜台结果——回报异步到达。表单不做 tick / 手数 / 涨跌停校验（被拒进消息中心，契约 notify-ui）。
   - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
+  - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。

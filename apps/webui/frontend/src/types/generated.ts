@@ -847,6 +847,8 @@ export interface TdAccountConfig {
     account_name?: string
     /** 是否启用，默认 true；禁用后连接请求被拒 */
     enabled?: boolean
+    /** 暂停交易开关（合规 5.5.1 / ADR 0070 决策 7），默认 false。true 时该账户新报单在本地被拒；只拦报单、不拦撤单（暂停的目的是应急处置，应急时更需要撤单降敞口）。与 enabled 的区别：enabled=false 拦的是连接（不接受新会话），本字段拦的是报单（会话保持在线，撤单/回报/查询全部正常）。盘中可改，立即对下一笔生效 */
+    trading_paused?: boolean
     /** 账户级风控开关，默认 false */
     risk_control_enabled?: boolean
     /** 合规监测阈值（契约 td-config §2.2）；三个字段各自默认 0 = 不检查 */

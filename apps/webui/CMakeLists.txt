@@ -51,6 +51,7 @@ add_library(dzweb_obj OBJECT
     td_stats_query.cpp
     td_domain_service.cpp
     td_data_controller.cpp
+    batch_cancel_service.cpp
     td_account_registry.cpp
     td_account_controller.cpp
     td_gateway_controller.cpp

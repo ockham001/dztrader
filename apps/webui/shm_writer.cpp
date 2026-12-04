@@ -139,6 +139,24 @@ bool ShmWriter::write_td_order_cancel_req(const DzOrderCancelReq& req) {
     return ok;
 }
 
+bool ShmWriter::write_td_batch_cancel_req(const platform::DzBatchCancelReq& req) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 契约 td-order「批量撤单」：JSON ext 帧（无 instance_id，事件通道广播），td 网关按
+    // payload account_id 归属过滤。响应由 TD_BATCH_CANCEL_RSP 按 request_id 关联
+    // （见 BatchCancelService）——本方法只负责写出去。
+    const bool ok = platform::write_ext_json(*event_writer_, DZ_FRAME_TD_BATCH_CANCEL_REQ, req);
+    if (ok) {
+        spdlog::debug("td batch cancel req written | account={} instrument={} request_id={}",
+                      req.account_id, req.instrument_id, req.request_id);
+    } else {
+        spdlog::error("write td batch cancel req failed | account={} request_id={}", req.account_id,
+                      req.request_id);
+    }
+    return ok;
+}
+
 bool ShmWriter::write_process_control(platform::ProcessAction action,
                                       const std::string& target,
                                       std::optional<nlohmann::json> config) {

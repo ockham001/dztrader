@@ -852,6 +852,78 @@ describe('useTdAccountsStore · 写操作与失败文案（契约 rest §2.9.7�
     expect(body).not.toHaveProperty('account_id')
   })
 
+  // ===== 暂停交易（合规 5.5.1 / #586 / 契约 td-config §2.2）=====
+
+  it('暂停交易走 UpdateAccount 的 {trading_paused}，不碰 enabled', async () => {
+    // 两个开关是**不同字段**（ADR 0070 决策 7）：合成一个会让用户以为「暂停 = 断开」，
+    // 从而在需要撤单降敞口时不敢用暂停。这条钉住协议层不串字段。
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true, accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const store = useTdAccountsStore()
+    await store.init()
+    registerGateway('dztd_ctp')
+
+    await store.setTradingPaused('account_001', true)
+
+    expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { trading_paused: true })
+    const body = vi.mocked(tdApi.updateAccount).mock.calls[0][1]
+    expect(body).not.toHaveProperty('enabled')
+    expect(body).not.toHaveProperty('account_id')
+  })
+
+  it('暂停状态取自配置镜像（trading_paused），缺省 false', async () => {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true, accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    const store = useTdAccountsStore()
+    await store.init()
+    registerGateway('dztd_ctp')
+
+    // 配置帧未带 trading_paused（老网关 / 默认）= 未暂停。
+    store.applyTdConfig('dztd_ctp', configPayload([
+      {
+        account_id: 'account_001', enabled: true, risk_control_enabled: false,
+        ext: { broker_id: '9999', password: '****' },
+      },
+    ]))
+    expect(store.rows.find(r => r.account_id === 'account_001')?.tradingPaused).toBe(false)
+
+    // 配置帧明确 true → 行上可见（UI 徽章与按钮文案都由它驱动）。
+    store.applyTdConfig('dztd_ctp', configPayload([
+      {
+        account_id: 'account_001', enabled: true, trading_paused: true,
+        risk_control_enabled: false, ext: { broker_id: '9999', password: '****' },
+      },
+    ]))
+    expect(store.rows.find(r => r.account_id === 'account_001')?.tradingPaused).toBe(true)
+  })
+
+  it('暂停 pending 由 td_rtn_config 清除（与其它配置写同一信号）', async () => {
+    // 暂停走 UpdateAccount，因此清除信号就是 `td_rtn_config`（契约 td-config §4 场景 1/2/3）。
+    // 若它挂在另一个前缀上，配置帧到达后按钮会永久禁用——这是本用例唯一要钉的事。
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true, accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const store = useTdAccountsStore()
+    await store.init()
+    registerGateway('dztd_ctp')
+
+    // HTTP 200 不清 pending（响应只表示已写入事件通道，不代表已生效）。
+    await store.setTradingPaused('account_001', true)
+    expect(store.isOpPending('dztd_ctp', 'account_001', 'toggle_paused')).toBe(true)
+
+    store.applyTdConfig('dztd_ctp', configPayload([
+      {
+        account_id: 'account_001', enabled: true, trading_paused: true,
+        risk_control_enabled: false, ext: { broker_id: '9999', password: '****' },
+      },
+    ]))
+    expect(store.isOpPending('dztd_ctp', 'account_001', 'toggle_paused')).toBe(false)
+  })
+
   it('同 key 在途时再次提交返回 busy，不发第二个请求（防重入）', async () => {
     vi.mocked(tdApi.listAccounts).mockResolvedValue({
       available: true, accounts: [registryEntry()],

@@ -43,6 +43,7 @@ enum class TdConfigOp {
     UpdateAccount,          // 修改账户配置 (触及连接参数时需 state==Idle)
     SetAccountEnabled,      // 启用/禁用
     SetAccountRiskControl,  // 账户级风控开关
+    SetTradingPaused,       // 暂停/恢复交易（合规 §5.5.1；只拦报单、不拦撤单）
     // 注: SetAccountCurrency 已删除 (ADR 0065)——账户币种不属平台配置; 资金回报自带的
     // CurrencyID 当前也**未映射** (ADR 0065 决策「不做」), 故平台内币种为未知, 不展示。
     // 该 op 从无生产方 (前端从不发), 留着会让「币种可人工指认」这一错误模型继续存在。
@@ -75,6 +76,7 @@ inline bool requires_idle(TdConfigOp op, const nlohmann::json& params) {
         case TdConfigOp::SetQryIntervals:
         case TdConfigOp::SetAccountEnabled:
         case TdConfigOp::SetAccountRiskControl:
+        case TdConfigOp::SetTradingPaused:
         case TdConfigOp::SetProductRules:
         case TdConfigOp::SetInstrumentRules:
             return false;
@@ -133,6 +135,19 @@ struct AccountConfig {
     /// 任何情况下不得影响交易（§2.2 / ADR 0056 决策 3/5）。
     std::string account_name;
     bool enabled = true;
+    /// **暂停交易开关**（合规文档 5.5.1 条「限制账号交易权限」，#586 / ADR 0070 决策 7）。
+    ///
+    /// `true` = 该账户的**新报单**在 `place_order` 里本地被拒（推 `ORDER_REPORT(Rejected)`，
+    /// 不写 `RISK_REJECT`——它不是风控拦截）。**只拦报单、不拦撤单**：暂停的目的是应急处置，
+    /// 而应急时往往更需要撤单来降低敞口。
+    ///
+    /// **与 `enabled` 的区别**：`enabled=false` 拦的是**连接**（不接受新会话），本字段拦的是
+    /// **报单**（会话保持在线，行情/回报/查询/撤单全部正常）。两者互相独立，均可盘中修改。
+    ///
+    /// 不参与三层拍平：它是账户级止损开关，不是每合约下单规则（与 `risk_control_enabled`
+    /// 同属账户级输入）。默认 `false`（与 `enabled` 的默认 `true` 不同——暂停是异常态，
+    /// 不能让默认值把账户关进暂停里）。
+    bool trading_paused = false;
     bool risk_control_enabled = false;  // 账户级风控开关 (单层)
     /// 合规监测阈值（#585 / 契约 td-config §2.2）：日累计计数达到或超过阈值时弹窗预警。
     ///
@@ -150,6 +165,7 @@ struct AccountConfig {
                                                 account_id,
                                                 account_name,
                                                 enabled,
+                                                trading_paused,
                                                 risk_control_enabled,
                                                 compliance_thresholds,
                                                 ext)

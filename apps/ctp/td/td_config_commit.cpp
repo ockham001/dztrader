@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include <nlohmann/json.hpp>
+
 namespace dztrader::ctp {
 
 ConfigCommitOutcome commit_config_change(TdConfig* current,
@@ -24,9 +26,19 @@ ConfigCommitOutcome commit_config_change(TdConfig* current,
     TdConfig candidate = *current;
 
     // 2. op 应用（纯函数）。抛 std::invalid_argument = op 参数非法。
+    //
+    // **同时接住 `nlohmann::json` 的异常**（#586）：`params.value("key", default)` 在键存在
+    // 但类型不符时抛 `json::type_error`（如 `trading_paused: "yes"`），它不是
+    // `std::invalid_argument`。只接前者的话，一个类型写错的字段会以未捕获异常穿过
+    // `TdApi::apply_config_change`（那里没有 try），把原生类型错误炸成主循环退出——
+    // 而契约 td-config §7 要求的是「按内容非法拒绝」，不是「进程死掉」。
     try {
         apply_config_op(candidate, req);
     } catch (const std::invalid_argument& e) {
+        outcome.result = ConfigCommitResult::OpRejected;
+        outcome.detail = e.what();
+        return outcome;
+    } catch (const nlohmann::json::exception& e) {
         outcome.result = ConfigCommitResult::OpRejected;
         outcome.detail = e.what();
         return outcome;

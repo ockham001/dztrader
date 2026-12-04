@@ -128,6 +128,15 @@ export interface TdUpdateAccountBody {
   /** 展示名（空串 = 清空并回落 account_id；ADR 0056 决策 3） */
   account_name?: string
   enabled?: boolean
+  /**
+   * **暂停 / 恢复交易**（合规 5.5.1 / #586 / 契约 td-config §2.2）。
+   *
+   * 走 `UpdateAccount` 而非契约 td-config §2.1 的独立 `SetTradingPaused` op：REST 契约把
+   * 账户级通用字段的写归入 `PUT /api/td/accounts/{id}`（§2.9.7 body = UpdateAccount 的
+   * params 子集），与 `enabled` 同一条路径。**该字段不受 Idle 状态保护**（不触及 `ext`），
+   * 因此盘中可改、立即对下一笔生效。
+   */
+  trading_paused?: boolean
   risk_control_enabled?: boolean
   /** 账户级 ext（字段级 merge；`password` 缺失/空串/`"****"` 保留旧值） */
   ext?: Partial<TdCtpAccountExt>
@@ -184,6 +193,40 @@ export interface TdPlaceOrderResponse {
  */
 export interface TdCancelOrderBody {
   account_id: string
+}
+
+/**
+ * `POST /api/td/orders/batch_cancel` 请求体（契约 rest §2.9.15）。
+ *
+ * 范围**按条件**而非勾选的编号集合（合规文档 5.5.2 条；UI 留证入口见 ADR 0070 决策 4）：
+ * 按账户，可选按合约。要按勾选撤时
+ * 循环调 `cancelOrder`（§2.9.13）即可。
+ */
+export interface TdBatchCancelBody {
+  account_id: string
+  /** 合约过滤；缺省 / 空串 = 该账户全部可撤委托 */
+  instrument_id?: string
+}
+
+/**
+ * `POST /api/td/orders/batch_cancel` 成功响应（契约 rest §2.9.15）。
+ *
+ * **计数口径 = 父单**（与委托列表的行一一对应），与 §2.9.14 合规统计的**报文数**口径不同
+ * （ADR 0070 决策 3 的两口径并存，UI 必须标注）。恒有 `matched == accepted + skipped + failed`。
+ *
+ * `accepted` **不等于已撤**：只表示撤单请求已发往柜台，终态仍由 `td_order_report` 异步到达。
+ */
+export interface TdBatchCancelResponse {
+  /** 条件匹配到的父单总数 */
+  matched: number
+  /** 已受理：至少一条撤单请求已发往柜台（等 `td_order_report` 定终态） */
+  accepted: number
+  /** 已跳过：该父单全部 leg 已终态，无需发送（**正常路径**，不是失败） */
+  skipped: number
+  /** 发送失败：有可撤 leg 但一条都没发出去 */
+  failed: number
+  /** 发送失败的 leg 数（与 `accepted` 不互斥） */
+  leg_failed: number
 }
 
 // ===== Authentication =====
