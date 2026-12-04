@@ -729,20 +729,6 @@ jobs:
           restore-keys: |
             conan2-${{ runner.os }}-
 
-      # npm 还原（#610）：本 job 构建 `dzweb_frontend`，它会跑 `npm ci`。
-      # 没有这步时实测冷装 **2m0s**（415 包，见 run 47250456528 日志
-      # "added 415 packages ... in 2m"），占本 job 449s 的 27% —— 而它在关键路径上
-      # （最慢分片 469s，只差 20s）。
-      # key 与 linux-pr 的 webui 片**逐字相同**（同一个 package-lock.json），
-      # 因此直接复用 webui 片/main 写入的那份缓存；纯只读，不增加配额。
-      - name: Restore npm packages (read-only, #610)
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ runner.os }}-${{ hashFiles('apps/webui/frontend/package-lock.json') }}
-          restore-keys: |
-            npm-${{ runner.os }}-
-
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
