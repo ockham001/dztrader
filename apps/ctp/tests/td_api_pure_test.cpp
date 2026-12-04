@@ -809,3 +809,64 @@ TEST(SessionShouldBeReapedTest, LiveStatesAreNotReaped) {
 }
 
 }  // namespace dztrader::ctp
+
+namespace dztrader::ctp {
+
+// ============================================================================
+// 合规监测阈值（#585 / 契约 td-config §2.2；ADR 0070 决策 8/10）
+// ============================================================================
+
+TEST(ApplyConfigOpTest, AddAccountCarriesComplianceThresholds) {
+    TdConfig cfg;
+    auto req =
+        make_req(TdConfigOp::AddAccount,
+                 {{"account_id", "a1"},
+                  {"compliance_thresholds",
+                   {{"order_count", 5}, {"order_cancel_count", 8}, {"duplicate_count", 2}}}});
+    apply_config_op(cfg, req);
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.order_count, 5);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.order_cancel_count, 8);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.duplicate_count, 2);
+}
+
+TEST(ApplyConfigOpTest, AddAccountWithoutThresholdsDefaultsToNoCheck) {
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::AddAccount, {{"account_id", "a1"}}));
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds, ComplianceThresholds{});
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountMergesComplianceThresholdsFieldLevel) {
+    // 字段级 merge（契约 td-config §2.1）：只改一个字段不得把另两个静默清零。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    cfg.accounts[0].compliance_thresholds =
+        ComplianceThresholds{.order_count = 5, .order_cancel_count = 8, .duplicate_count = 2};
+    apply_config_op(
+        cfg, make_req(TdConfigOp::UpdateAccount,
+                      {{"account_id", "a1"}, {"compliance_thresholds", {{"order_count", 7}}}}));
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.order_count, 7);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.order_cancel_count, 8);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds.duplicate_count, 2);
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountRejectsNonIntegerThreshold) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    auto req =
+        make_req(TdConfigOp::UpdateAccount,
+                 {{"account_id", "a1"}, {"compliance_thresholds", {{"order_count", "five"}}}});
+    EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+    EXPECT_EQ(cfg.accounts[0].compliance_thresholds, ComplianceThresholds{});
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountRejectsNonObjectThresholds) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    auto req =
+        make_req(TdConfigOp::UpdateAccount, {{"account_id", "a1"}, {"compliance_thresholds", 5}});
+    EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+}
+
+}  // namespace dztrader::ctp

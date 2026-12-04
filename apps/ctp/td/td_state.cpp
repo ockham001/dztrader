@@ -417,7 +417,9 @@ void TdStateMachine::set_last_error(TdFailureCode code, const std::string& messa
         TdLastError{td_failure_code_str(code), message, error_id, now_epoch_seconds()};
 }
 
-nlohmann::json td_status_payload(const TdStatus& status, const UnknownEnumCounts& counts) {
+nlohmann::json td_status_payload(const TdStatus& status,
+                                 const UnknownEnumCounts& counts,
+                                 const ComplianceCounters& compliance) {
     // 契约 td-status §2.3: 未知枚举计数挂在 ext 下按种类分开 (原因与处置都不同, 见 #367),
     // 与状态机自身的字段互不覆盖 —— 状态机不感知计数器, 拼接只在写帧这一处发生。
     // 键名刻意不复用 td_ctp_mapping.h 的 kUnknownCategory*: 该头 include CTP 头
@@ -429,6 +431,9 @@ nlohmann::json td_status_payload(const TdStatus& status, const UnknownEnumCounts
     payload["ext"]["unknown_direction"] = counts.direction;
     payload["ext"]["unknown_price_type"] = counts.price_type;
     payload["ext"]["unknown_position_effect"] = counts.position_effect;
+    // 合规计数（#585 / 契约 td-status §2.3）：五个计数器平铺成对象，可以为零——
+    // 「字段存在」本身是版本判据（缺失 = 老网关），与未知枚举计数同口径。
+    payload["ext"]["compliance"] = compliance_counters_json(compliance);
     // 契约 td-status §2.5: last_error 随 NLOHMANN 宏带出, 无未清空失败时为 null
     // (std::optional 的默认序列化; 不是空对象、也不是省略键 —— 前端用「非 null +
     // timestamp 变化」作登录 pending 的清除信号, 缺键与 null 必须同义).
@@ -437,12 +442,13 @@ nlohmann::json td_status_payload(const TdStatus& status, const UnknownEnumCounts
 
 nlohmann::json td_status_payload_for(const TdStatus& status,
                                      const std::string& account_id,
-                                     const UnknownEnumCounts& counts) {
+                                     const UnknownEnumCounts& counts,
+                                     const ComplianceCounters& compliance) {
     // 契约 td-status §3: account_id 必须与帧头 instance_id 逐字相等, 且不允许为空
     // (消费方按「空 = 非法帧」整帧丢弃). 状态机不持有该字段, 故在写帧点补上.
     TdStatus filled = status;
     filled.account_id = account_id;
-    return td_status_payload(filled, counts);
+    return td_status_payload(filled, counts, compliance);
 }
 
 }  // namespace dztrader::ctp

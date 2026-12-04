@@ -42,6 +42,11 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
             }
             acct.enabled = req.params.value("enabled", true);
             acct.risk_control_enabled = req.params.value("risk_control_enabled", false);
+            // 合规监测阈值（#585 / 契约 td-config §2.2）：选填，缺省全 0 = 不检查。
+            if (const auto thresholds = req.params.find("compliance_thresholds");
+                thresholds != req.params.end()) {
+                apply_compliance_thresholds_patch(*thresholds, &acct.compliance_thresholds);
+            }
             // 不读 currency_id：账户币种不属平台配置（ADR 0065），旧请求里的该键按总则 §8 忽略。
             cfg.accounts.push_back(std::move(acct));
             break;
@@ -66,6 +71,11 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                     a.enabled = req.params.value("enabled", a.enabled);
                     a.risk_control_enabled =
                         req.params.value("risk_control_enabled", a.risk_control_enabled);
+                    // 合规监测阈值（#585 / 契约 td-config §2.2）：字段级补丁，缺失保留旧值。
+                    if (const auto thresholds = req.params.find("compliance_thresholds");
+                        thresholds != req.params.end()) {
+                        apply_compliance_thresholds_patch(*thresholds, &a.compliance_thresholds);
+                    }
                     // 不读 currency_id：账户币种不属平台配置（ADR 0065）
                     if (req.params.contains("ext")) {
                         const auto& ej = req.params["ext"];

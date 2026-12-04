@@ -37,6 +37,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,9 @@ protected:
     std::shared_ptr<TdTradesQuery> trades_query_;
     std::shared_ptr<TdPositionsQuery> positions_query_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_query_;
+    /// 细状态领域服务 + 镜像（合规统计端点 §2.9.14 的数据源）。
+    MirrorStore mirror_;
+    std::shared_ptr<TdStatusDomainService> status_domain_;
     std::shared_ptr<TdCtrl> ctrl_;
 
     void SetUp() override {
@@ -75,12 +79,16 @@ protected:
         trading_accounts_query_ =
             std::make_shared<TdTradingAccountsQuery>([this]() { return db_path_; }, 200);
         // 读端点不需要 Repository（认证在 JWT advice 层）；nullptr 与生产许可一致。
+        status_domain_ = std::make_shared<TdStatusDomainService>(mirror_, ws_);
         ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
-                                         trading_accounts_query_);
+                                         trading_accounts_query_, /*registry=*/nullptr,
+                                         /*process_mirror=*/nullptr, /*shm_writer=*/nullptr,
+                                         /*order_id_meta=*/nullptr, status_domain_);
     }
 
     void TearDown() override {
         ctrl_.reset();
+        status_domain_.reset();
         trading_accounts_query_.reset();
         positions_query_.reset();
         trades_query_.reset();
@@ -257,6 +265,51 @@ protected:
         ctrl_->get_stats(req,
                          [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
         return captured;
+    }
+
+    /// `GET /api/td/risk/stats`（真 handler 直调，与 invoke_stats 同型）。
+    drogon::HttpResponsePtr invoke_risk_stats() {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath("/api/td/risk/stats");
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->get_risk_stats(
+            req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
+    }
+
+    /// 喂一帧账户细状态（契约 td-status §2.1）：只填合规统计端点关心的字段。
+    void feed_status(const std::string& account_id,
+                     const std::string& date,
+                     const std::optional<nlohmann::json>& compliance) {
+        nlohmann::json payload = {{"account_id", account_id},
+                                  {"state", "Ready"},
+                                  {"date", date},
+                                  {"login_time", "2026-12-04 08:45:32"},
+                                  {"progress_desc", "ready"},
+                                  {"progress_min", 0},
+                                  {"progress_max", 10},
+                                  {"progress_current", 10},
+                                  {"last_error", nullptr},
+                                  {"ext", nlohmann::json::object()}};
+        if (compliance.has_value()) {
+            payload["ext"]["compliance"] = *compliance;
+        }
+        status_domain_->on_rtn_td_status(account_id, payload);
+    }
+
+    /// 五个计数器的 JSON 形状（契约 td-status §2.3）。
+    static nlohmann::json counters(int order_count,
+                                   int cancel_count,
+                                   int dup_open = 0,
+                                   int dup_close = 0,
+                                   int dup_cancel = 0) {
+        return {{"order_count", order_count},
+                {"cancel_count", cancel_count},
+                {"duplicate_open_count", dup_open},
+                {"duplicate_close_count", dup_close},
+                {"duplicate_cancel_count", dup_cancel}};
     }
 
     static nlohmann::json body_of(const drogon::HttpResponsePtr& resp) {
@@ -790,6 +843,148 @@ TEST_F(TdDataControllerTest, TradingAccountsWithoutWiredQueryDegradesInsteadOf5x
     const auto body = body_of(captured);
     EXPECT_FALSE(body.value("available", true));
     EXPECT_EQ(body.value("reason", ""), "query_failed");
+}
+
+// ============================================================================
+// GET /api/td/risk/stats（契约 rest §2.9.14 / #585 / ADR 0070 决策 3）
+// ============================================================================
+
+TEST_F(TdDataControllerTest, RiskStatsReturnsNotReadyWhenStatusDomainNotWired) {
+    // 装配缺失（status_domain 为空）：200 降级而不是 5xx（契约 rest §2.9.8 精神）。
+    auto ctrl = std::make_shared<TdCtrl>(nullptr, domain_, nullptr, nullptr, nullptr, nullptr);
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/api/td/risk/stats");
+    drogon::HttpResponsePtr captured;
+    ctrl->get_risk_stats(req,
+                         [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(captured);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_ready");
+}
+
+TEST_F(TdDataControllerTest, RiskStatsWithoutStatusFramesReportsNoAccounts) {
+    // 在线账户存在但从未收到状态帧：accounts 为空、totals 全 0 —— **不用 0 冒充数据**
+    // （前端据 accounts 是否含该账户决定显示占位）。
+    create_db();
+    ready("ACC1", day_epoch(2026, 12, 4));
+    const auto resp = invoke_risk_stats();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261204");
+    ASSERT_EQ(body["online_accounts"].size(), 1U);
+    EXPECT_TRUE(body["accounts"].empty());
+    EXPECT_EQ(body["totals"]["order_count"].get<int64_t>(), 0);
+}
+
+TEST_F(TdDataControllerTest, RiskStatsReportsPerAccountCountersAndTotals) {
+    create_db();
+    ready("ACC1", day_epoch(2026, 12, 4));
+    ready("ACC2", day_epoch(2026, 12, 4));
+    feed_status("ACC1", "20261204", counters(/*order=*/5, /*cancel=*/2, /*dup_open=*/1));
+    feed_status("ACC2", "20261204",
+                counters(/*order=*/3, /*cancel=*/1, /*dup_open=*/0, /*dup_close=*/0,
+                         /*dup_cancel=*/2));
+
+    const auto body = body_of(invoke_risk_stats());
+    ASSERT_TRUE(body["available"].get<bool>());
+    ASSERT_EQ(body["accounts"].size(), 2U);
+    // 账户顺序 = online_accounts 顺序（即 account_id 升序，契约 rest §2.9.14 承诺）。
+    EXPECT_EQ(body["accounts"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_EQ(body["accounts"][0]["order_count"].get<int64_t>(), 5);
+    EXPECT_EQ(body["accounts"][0]["cancel_count"].get<int64_t>(), 2);
+    EXPECT_EQ(body["accounts"][0]["duplicate_open_count"].get<int64_t>(), 1);
+    EXPECT_EQ(body["accounts"][1]["account_id"].get<std::string>(), "ACC2");
+    EXPECT_EQ(body["accounts"][1]["duplicate_cancel_count"].get<int64_t>(), 2);
+    // totals = 各账户求和（全在线账户口径）。
+    EXPECT_EQ(body["totals"]["order_count"].get<int64_t>(), 8);
+    EXPECT_EQ(body["totals"]["cancel_count"].get<int64_t>(), 3);
+    EXPECT_EQ(body["totals"]["duplicate_open_count"].get<int64_t>(), 1);
+    EXPECT_EQ(body["totals"]["duplicate_cancel_count"].get<int64_t>(), 2);
+}
+
+TEST_F(TdDataControllerTest, RiskStatsCoexistsWithParentOrderStats) {
+    // AC「新增的合规计数器与现有委托计数器并存，两者数字不同时都能正确读出」：
+    // /api/td/stats 的 total_orders 按父单计（这里 1 笔），合规统计按柜台报文计（这里 3 笔）。
+    // 两个端点在同一个 dzweb 里并存、互不覆盖。
+    create_db();
+    insert_order_row("ACC1", 1, DZ_ORDER_NOT_TRADED, 5, 0, 11);  // 默认日期 20261009
+    inject_stats_query();
+    ready("ACC1", day_epoch(2026, 10, 9));
+    feed_status("ACC1", "20261009", counters(/*order=*/3, /*cancel=*/2));
+
+    EXPECT_EQ(body_of(invoke_stats())["stats"]["total_orders"].get<int64_t>(), 1);
+    EXPECT_EQ(body_of(invoke_risk_stats())["totals"]["order_count"].get<int64_t>(), 3);
+    EXPECT_EQ(body_of(invoke_risk_stats())["totals"]["cancel_count"].get<int64_t>(), 2);
+}
+
+TEST_F(TdDataControllerTest, RiskStatsSkipsStaleTradingDayStatus) {
+    // 状态帧 date 是**会话交易日**：与当前交易日不一致（上一交易日残留）→ 不计入，
+    // 否则会把昨天的计数当成今天的。同一声明里再放一个当日账户，证明 totals 只算当日。
+    create_db();
+    ready("ACC1", day_epoch(2026, 12, 4));
+    ready("ACC2", day_epoch(2026, 12, 4));
+    feed_status("ACC1", "20261203", counters(/*order=*/9, /*cancel=*/9));
+    feed_status("ACC2", "20261204", counters(/*order=*/2, /*cancel=*/1));
+
+    const auto body = body_of(invoke_risk_stats());
+    ASSERT_EQ(body["accounts"].size(), 1U);
+    EXPECT_EQ(body["accounts"][0]["account_id"].get<std::string>(), "ACC2");
+    EXPECT_EQ(body["totals"]["order_count"].get<int64_t>(), 2);
+}
+
+TEST_F(TdDataControllerTest, RiskStatsSkipsStatusWithoutComplianceCounters) {
+    // 老网关（#585 之前）的状态帧没有 ext.compliance：不伪造 0，账户不出现在 accounts 里。
+    create_db();
+    ready("ACC1", day_epoch(2026, 12, 4));
+    feed_status("ACC1", "20261204", std::nullopt);
+
+    const auto body = body_of(invoke_risk_stats());
+    EXPECT_TRUE(body["accounts"].empty());
+}
+
+TEST_F(TdDataControllerTest, RiskStatsIgnoresQueryParameters) {
+    // 与 §2.9.5 同口径：口径固定，不接受 accounts/limit/cursor（传了也不 400）。
+    // 两个在线账户 + 只传 accounts=ACC1：若实现真的按参数过滤，会少一个账户（可证伪）。
+    create_db();
+    ready("ACC1", day_epoch(2026, 12, 4));
+    ready("ACC2", day_epoch(2026, 12, 4));
+    feed_status("ACC1", "20261204", counters(/*order=*/1, /*cancel=*/0));
+    feed_status("ACC2", "20261204", counters(/*order=*/4, /*cancel=*/2));
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/api/td/risk/stats");
+    req->setParameter("accounts", "ACC1");
+    req->setParameter("limit", "1");
+    req->getAttributes()->insert("user_id", std::string("admin"));
+    drogon::HttpResponsePtr captured;
+    ctrl_->get_risk_stats(req,
+                          [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(captured);
+    EXPECT_EQ(body["accounts"].size(), 2U) << "accounts query parameter must be ignored";
+    EXPECT_EQ(body["totals"]["order_count"].get<int64_t>(), 5);
+}
+
+TEST_F(TdDataControllerTest, RiskStatsNotReadyWhenDomainNotWired) {
+    // 装配缺失（domain 为空、status_domain 在）：200 降级而不是 5xx。
+    auto ctrl = std::make_shared<TdCtrl>(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                         nullptr, nullptr, nullptr, nullptr, status_domain_);
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/api/td/risk/stats");
+    drogon::HttpResponsePtr captured;
+    ctrl->get_risk_stats(req,
+                         [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    const auto body = body_of(captured);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_ready");
 }
 
 }  // namespace

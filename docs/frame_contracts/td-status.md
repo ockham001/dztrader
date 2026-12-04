@@ -68,7 +68,14 @@ JSON 示例：
     "unknown_order_status": 0,
     "unknown_direction": 0,
     "unknown_price_type": 0,
-    "unknown_position_effect": 0
+    "unknown_position_effect": 0,
+    "compliance": {
+      "order_count": 0,
+      "cancel_count": 0,
+      "duplicate_open_count": 0,
+      "duplicate_close_count": 0,
+      "duplicate_cancel_count": 0
+    }
   }
 }
 ```
@@ -133,6 +140,7 @@ JSON 示例：
 | `unknown_direction` | int | 本会话累计收到的不认识的持仓方向次数 |
 | `unknown_price_type` | int | 本会话累计收到的不认识的委托价格类型次数 |
 | `unknown_position_effect` | int | 本会话累计收到的不认识的开平标志次数 |
+| `compliance` | object | 合规计数器（[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 3 / [#585](https://github.com/ockham001/dztrader/issues/585)），五个 int 见下 |
 
 **未知枚举计数口径**（issue #367）：
 
@@ -142,6 +150,32 @@ JSON 示例：
   （与 `api_version` 同性质：诊断信息，不是会话业务数据）。
 - 计数只统计「读不懂」，不统计柜台自己上报的 `OrderStatus='a'(Unknown)`——后者是柜台
   明确的暂态语义，不是我们的映射缺口。
+
+**合规计数口径**（`ext.compliance`，#585）：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `order_count` | int | 报单笔数（`T/ZQX 0004—2025` 合规文档 5.2.2 条）。**按柜台报文数（一个 leg 算一笔）**计，一笔 AUTO 拆 3 leg 就是 3 笔；与 `GET /api/td/stats` 的父单口径 `total_orders` **并存且不同**（契约 rest §2.9.5 与契约 rest §2.9.14） |
+| `cancel_count` | int | 撤单笔数（合规文档 5.2.2 条），按实际发出的撤单报文（leg）计 |
+| `duplicate_open_count` | int | 重复开仓单笔数（合规文档 5.2.3 条，文档二口径更宽的三分类之一） |
+| `duplicate_close_count` | int | 重复平仓单笔数（同上；平今/平昨归入平仓类） |
+| `duplicate_cancel_count` | int | 重复撤单笔数（同上；同一父单一次撤单拆 N leg 只计一次） |
+
+- **监测永远在跑**：报单 / 撤单两个计数**不受 `risk_control_enabled` 影响**（ADR 0070 决策 2：
+  合规文档 5.2.2 条是必测项，关掉风控就统计不到会让日常关着风控的用户无法举证）。三个
+  `duplicate_*` 在开关后面（判定键有构造成本，且合规文档 5.2.3 条是选测项）：**关闭期间不再
+  新增**；若本次会话自启动起就关闭则恒为 0，开→关时已累计的值保留（不归零，如实反映当天已
+  发生的重复）。
+- **日切清零**，重置点是交易网关重登时的交易日切换（本仓没有零点定时器）；**同日重登也会
+  从 0 起**（计数是会话级状态，与进程重启同性质，已知限制）。开关从关→开不清零。
+- **实时性**：计数变化会进状态帧的**重推键**——每笔报 / 撤单后重推一帧本帧（状态字段与
+  进度不变，因此不重复推 `RTN_PROGRESS`），这是「实时统计」要求的通道（合规文档 5.2.3 条）。
+- 判定键 = 合约 + 买卖方向 + 委托数量 + 委托价格四元组全等（价格按 `price_tick` 归一为整数
+  tick 数比较，避免浮点 ULP 误差把同一价位判成两个键）。
+- **同一父单的多个 leg 之间不算重复**：一笔 AUTO 拆出的「平昨 3 手 + 平今 3 手」两笔报文
+  四元组可能完全相同，但它们是一次用户指令拆出来的（合规文档 5.2.3 条的判据是「重复**下达**交易
+  指令」）——按四元组判会在每笔拆单上产生假的重复计数。因此判重按「不同父单命中同一四元组」
+  计；重复撤单同理按父单判一次，不因 leg 数放大。
 
 ### 2.4 清空与保留语义
 
@@ -215,7 +249,7 @@ JSON 示例：
 
 **触发场景**：
 
-1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」）
+1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」）；**合规计数（`ext.compliance`）变化也触发重推**（#585：`T/ZQX 0004—2025` 5.2.3 条 要求实时统计，计数在 ext 里；此时状态字段与进度未变，实现只重推本帧、不重复推 `RTN_PROGRESS`）
 2. 交易网关启动初始化完成后按账户各上报一次
 3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）
 

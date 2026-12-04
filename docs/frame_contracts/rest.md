@@ -139,6 +139,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
 | GET `/api/td/stats` | 当日「未成交/总」统计（在线账户 + 当前交易日） | dzweb 统计计数器（§2.9.5） |
+| GET `/api/td/risk/stats` | 当日合规计数（在线账户 + 当前交易日；报单 / 撤单 / 三类重复） | dzweb 镜像的 td 状态帧 `ext.compliance`（契约 td-status §2.3，§2.9.14） |
 | GET `/api/td/accounts` | 账户注册表：`account_id → gateway` 全集（账户配置页的唯一性预检与网关解析） | dzweb 账户注册表（契约 td-config §5），内存优先 |
 | POST `/api/td/accounts` | 添加交易账户配置（admin） | → `TD_REQ_MODIFY_CONFIG{AddAccount}`（契约 td-config §2.1/§3）；生效信号 = `RTN_TD_CONFIG` |
 | PUT `/api/td/accounts/{account_id}` | 修改交易账户配置（admin，字段级 merge） | → `TD_REQ_MODIFY_CONFIG{UpdateAccount}` |
@@ -672,6 +673,56 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **撤单被柜台拒绝**（`on_rsp_order_action` / `on_err_rtn_order_action`，如「已成交」「不允许撤单」）→ 委托状态**不变**、不推 `ORDER_REPORT`，只记 WARN + 写 `NOTIFY_UI` 进消息中心（既有链路，契约 notify-ui，本端点不新增通知）。网关本地失败（无定位上下文 / 公共必填缺失）→ 只记日志，不回报、不进消息中心（契约 td-order）。
 - 与 §2.9.8 降级无关（不读交易库）。
 - 本端点是**唯一**的 WebUI 手工撤单入口；dzweb 是 `TD_ORDER_CANCEL_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
+
+---
+
+#### 2.9.14 合规统计
+
+`GET /api/td/risk/stats` 读取**在线（`Ready`）账户 + 当前交易日**的合规计数器（[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 3 / [#585](https://github.com/ockham001/dztrader/issues/585)）。**不接受任何 query 参数**（传了也不 400，与 §2.9.5 同口径）。
+
+```json
+{
+  "available": true,
+  "trading_day": "20261204",
+  "online_accounts": ["00001"],
+  "accounts": [
+    {
+      "account_id": "00001",
+      "order_count": 5,
+      "cancel_count": 2,
+      "duplicate_open_count": 1,
+      "duplicate_close_count": 0,
+      "duplicate_cancel_count": 0
+    }
+  ],
+  "totals": {
+    "order_count": 5,
+    "cancel_count": 2,
+    "duplicate_open_count": 1,
+    "duplicate_close_count": 0,
+    "duplicate_cancel_count": 0
+  }
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `order_count` | int | 报单笔数：**按柜台报文数（一个 leg 算一笔）计**，一笔 AUTO 拆 3 leg 计 3（合规文档 5.2.2 条） |
+| `cancel_count` | int | 撤单笔数：按实际发出的撤单报文（leg）计（合规文档 5.2.2 条） |
+| `duplicate_open_count` / `duplicate_close_count` / `duplicate_cancel_count` | int | 重复报单三类分开计（合规文档 5.2.3 条；文档二口径更宽）：判定键 = 合约 + 买卖方向 + 委托数量 + 委托价格四元组全等（同一父单拆出的多个 leg 之间不算重复，见契约 td-status §2.3），日累计、日切清零。开关关闭期间不再新增（该项在风控开关后面；已累计值不归零） |
+| `totals` | object | 上述五个计数在 `accounts` 上的求和（全在线账户口径） |
+
+**信封语义**：`available` 与降级规则同 §2.9.8；`trading_day` / `online_accounts` 语义同 §2.9.2（无在线账户时 `trading_day` 为 `null`、`online_accounts` 为空数组）；`accounts` 顺序 = `online_accounts` 的顺序（即 `account_id` 升序，§2.9.1 的在线集合口径），`totals` 为 `accounts` 的求和。
+
+**口径（ADR 0070 决策 3，UI 必须标注）**：本端点按**柜台报文数**计，与 §2.9.5 的 `total_orders`（按 `order_id` 父单水位计）**并存且必然不同**——一笔 AUTO 拆 3 leg 时 `total_orders` +1 而 `order_count` +3。不存在「哪个错了」，两个口径服务不同举证（列表行数 vs 报文数）。
+
+**单字段缺失**：`ext.compliance` 对象存在、但其中某个计数键缺失或类型不是整数时，该计数按 0 处理（前向兼容：新老网关混跑时新增字段可能缺失）。`ext.compliance` 整个对象缺失（老网关，无本能力）的账户不出现在 `accounts` 里——「没有数据」与「数据是 0」在协议上可区分。
+
+**数据源与实时性**：计数在 td 网关的账户会话内维护（日切清零），随状态帧 `ext.compliance`（契约 td-status §2.3）推送——计数变化会重新推一帧 `RTN_TD_STATUS`（不重复推进度帧），dzweb 按 `td_status` 镜像读取。因此本端点**不直查交易库**（计数无独立表），与 §2.9.5 的「读 dzweb 内存计数器」同一类读路径（ADR 0043 决策 1/4）。REST 为只读轮询方式；前端如需实时可消费 WS `td_rtn_status` 的 `ext.compliance`。
+
+- **账户口径**：与 §2.9.5 一致——只含在线（`Ready`）账户、当前交易日。状态帧的 `date` 与当前交易日不一致（上一交易日残留帧）的账户不计入；未收到过状态帧、或老网关没有 `ext.compliance` 字段的账户**不出现在 `accounts` 里**（不用 0 冒充数据），`totals` 只统计真实上报的账户。
+- **降级**：dzweb 的 `TdDomainService` / `TdStatusDomainService` 未装配 → `200 {"available":false,"reason":"not_ready"}`；不返回 5xx（§2.9.8 精神），也不返回伪造或半截数据。
+- **阈值与预警不在本端点**：阈值是账户配置（契约 td-config §2.2 的 `compliance_thresholds`，经 §2.9.7 写入），超限预警走 `NOTIFY_UI` 弹窗（契约 notify-ui），**不产生** `ORDER_REPORT` / `DZ_FRAME_TD_RISK_REJECT`（ADR 0070 决策 8）。
 
 ---
 

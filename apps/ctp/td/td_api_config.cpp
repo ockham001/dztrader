@@ -173,6 +173,18 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
             if (rule_inputs_changed(old_config, config_)) {
                 refit_trading_rules();
             }
+            // 5.1 合规监测阈值热更新（#585）：阈值是账户级（不进三层拍平），保存成功后直接
+            //     下发给各活跃会话；风控开关的有效值可能与阈值同时变化，一并重推。
+            //     `set_compliance_config` 对重复下发的同一份配置是幂等的（越限标志挡住重复
+            //     告警），因此不需要先判「这次 op 到底改没改阈值」。
+            for (const AccountConfig& account : config_.accounts) {
+                if (AccountSession* session = find_session(account.account_id);
+                    session != nullptr) {
+                    session->set_compliance_config(
+                        effective_risk_enabled(config_, account.account_id),
+                        account.compliance_thresholds);
+                }
+            }
         },
         [this, &req]() -> std::optional<ConfigCommitOutcome> {
             // 3.5 状态保护（契约 td-config §2.1）：仅要求 Idle 的 op（触及连接参数的

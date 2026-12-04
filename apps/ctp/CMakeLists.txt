@@ -120,6 +120,7 @@ add_executable(dztd_ctp
     td/td_trading_rules.cpp
     td/td_config_commit.cpp
     td/td_risk_gate.cpp
+    td/td_compliance_stats.cpp
     td/td_account_session_pure.cpp
     td/td_account_session.cpp
     td/td_spi.cpp
@@ -226,6 +227,7 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_config.cpp
             td/td_api_pure.cpp
             td/td_trading_rules.cpp
+            td/td_compliance_stats.cpp
             common/trading_calendar.cpp
         LABELS fast
         ${_ctp_test_extra_args})
@@ -347,7 +349,7 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
             td/td_ctp_mapping.cpp td/td_order_plan.cpp
-            td/td_risk_gate.cpp
+            td/td_risk_gate.cpp td/td_compliance_stats.cpp
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
             td/td_report_filter.cpp td/td_day_load.cpp td/td_login_finalize.cpp
             td/td_query_pacer.cpp td/td_query_lane.cpp)

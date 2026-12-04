@@ -43,6 +43,7 @@
 
 #include "common/ctp_events.h"
 #include "td/td_account_session_pure.h"
+#include "td/td_compliance_stats.h"
 #include "td/td_ctp_mapping.h"
 #include "td/td_day_load.h"
 #include "td/td_events.h"
@@ -360,6 +361,22 @@ public:
     ///   消费方须按「无规则」fail-closed）
     void set_trading_rules(std::shared_ptr<const TradingRulesSnapshot> snapshot);
 
+    /// 合规监测配置（#585 / ADR 0070 决策 2/8）：风控开关的**有效值** + 三个阈值。
+    ///
+    /// 由 `TdApi` 在会话建立与配置保存成功后下发（`risk_enabled` 与规则快照同源：
+    /// `effective_risk_enabled(config, account_id)`，不存在第二个独立开关）。
+    /// 阈值变化会触发一次「已达阈值」判定：开关从关→开、或阈值下调到当前值以下时，
+    /// 若当前计数已达阈值且本次越限尚未报过，会经 `notify_` 弹一次预警（如实反映）。
+    ///
+    /// @param risk_enabled 风控开关有效值（false = 重复报单计数与阈值预警都不做）
+    /// @param thresholds 三个阈值（0 = 该指标不检查）
+    void set_compliance_config(bool risk_enabled, const ComplianceThresholds& thresholds);
+
+    /// 当前合规计数器（契约 td-status §2.3 的 `ext.compliance`；`TdApi` 推送状态帧时取）。
+    [[nodiscard]] const ComplianceCounters& compliance_counters() const noexcept {
+        return compliance_.counters();
+    }
+
     /// 测试夹具专用：缩短合约加载超时时长（默认 5 分钟）。
     /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测，
     /// 而不是只验「定时器排上了」（排上的 lambda 是空壳也会绿）。
@@ -523,6 +540,14 @@ private:
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);
+
+    /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
+    ///
+    /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
+    /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
+    /// `popup = true`：验收要求「对接警示」可截图，非弹窗的通知不可见。
+    /// 异常不逃逸（通知是辅助通道；与 `notify_order_rejected` 同口径）。
+    void emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts);
 
     /// 柜台拒单统一出口（契约 notify-ui / ADR 0060 决策 1 白名单）：级别 WARN、不常驻。
     ///
@@ -932,6 +957,9 @@ private:
     /// CTP 必填且要求递增; 它标识「这一次撤单操作」, 与要撤的那笔委托的 OrderRef 无关.
     int32_t order_action_ref_ = 0;
     int32_t trading_day_ = 0;  ///< 当前交易日 (DzDate, 距纪元天数)
+    /// 合规计数与阈值状态机（#585 / ADR 0070）：报撤单计数永远在跑、重复报单在开关后面、
+    /// 阈值穿越产 `NOTIFY_UI` 预警。日切由 `set_trading_day` 清零（唯一重置点）。
+    ComplianceStats compliance_;
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
     bool cross_day_logout_requested_ = false;

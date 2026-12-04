@@ -229,3 +229,83 @@ TEST(PublishChangedAccountsTest, LogoutRollbackChangesArePublished) {
     EXPECT_EQ(publish_changed_accounts(sessions, published),
               std::vector<std::string>{"account_001"});
 }
+
+// ============================================================================
+// 合规计数进键（#585 / 契约 td-status §2.3）：报撤单计数变化必须重推状态帧
+// ============================================================================
+
+namespace {
+
+ComplianceCounters counters_with_order(int order_count,
+                                       int cancel_count = 0,
+                                       int duplicate_open = 0,
+                                       int duplicate_close = 0,
+                                       int duplicate_cancel = 0) {
+    ComplianceCounters counters;
+    counters.order_count = order_count;
+    counters.cancel_count = cancel_count;
+    counters.duplicate_open_count = duplicate_open;
+    counters.duplicate_close_count = duplicate_close;
+    counters.duplicate_cancel_count = duplicate_cancel;
+    return counters;
+}
+
+}  // namespace
+
+TEST(TdStatusPublishKeyTest, ComplianceCountersChangeKey) {
+    // 合规 §5.2.3 要求「实时统计」：报撤单计数变化必须让状态帧重推（计数在 ext 里），
+    // 否则 dzweb / 前端只能等下一个状态转移才看到新数字。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    const auto before = td_status_publish_key(status, counters_with_order(3));
+    const auto after = td_status_publish_key(status, counters_with_order(4));
+    EXPECT_FALSE(before == after) << "order counter growth must republish the status frame";
+
+    const auto canceled = td_status_publish_key(status, counters_with_order(4, /*cancel=*/1));
+    EXPECT_FALSE(after == canceled) << "cancel counter growth must republish too";
+
+    // 三个 duplicate_* 也必须进键：漏掉任一个，重复报单的实时统计就不会刷新。
+    const auto duplicate_open =
+        td_status_publish_key(status, counters_with_order(4, 1, /*duplicate_open=*/1));
+    const auto duplicate_close =
+        td_status_publish_key(status, counters_with_order(4, 1, 1, /*duplicate_close=*/1));
+    const auto duplicate_cancel =
+        td_status_publish_key(status, counters_with_order(4, 1, 1, 1, /*duplicate_cancel=*/1));
+    EXPECT_FALSE(canceled == duplicate_open);
+    EXPECT_FALSE(duplicate_open == duplicate_close);
+    EXPECT_FALSE(duplicate_close == duplicate_cancel);
+}
+
+TEST(TdStatusPublishKeyTest, UnchangedComplianceCountersAreNotRepublished) {
+    // 计数未变时不得每轮 sweep 都重推（否则主循环变成定时灌帧）。判据走真实的 sweep
+    // 入口 `publish_changed_accounts`，不是「两个相同入参生成相同键」的恒真比较。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    const std::vector<TdSessionStatusSnapshot> sessions{
+        {"account_001", td_status_publish_key(status, counters_with_order(3, 1, 1))},
+    };
+    const std::unordered_map<std::string, TdStatusPublishKey> published{
+        {"account_001", td_status_publish_key(status, counters_with_order(3, 1, 1))},
+    };
+    EXPECT_TRUE(publish_changed_accounts(sessions, published).empty());
+
+    // 计数变了 → sweep 必须把该账户列为待重推。
+    const std::vector<TdSessionStatusSnapshot> bumped{
+        {"account_001", td_status_publish_key(status, counters_with_order(4, 1, 1))},
+    };
+    EXPECT_EQ(publish_changed_accounts(bumped, published), std::vector<std::string>{"account_001"});
+}
+
+TEST(TdStatusPublishKeyTest, OnlyComplianceChangedIsDetected) {
+    // 状态字段全同、只有计数变化 → 只重推状态帧（不重复推进度帧）。
+    const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
+    const auto before = td_status_publish_key(status, counters_with_order(0));
+    const auto only_counters = td_status_publish_key(status, counters_with_order(1));
+    EXPECT_TRUE(td_status_only_compliance_changed(before, only_counters));
+
+    // 状态字段也变 → 不是「只有计数变化」，进度帧要照常推。
+    auto ready_to_next = make_status(TdState::Ready, 10, "20261123", "08:45:32");
+    EXPECT_FALSE(td_status_only_compliance_changed(
+        before, td_status_publish_key(ready_to_next, counters_with_order(1))));
+
+    // 计数没变 → 也不是「只有计数变化」。
+    EXPECT_FALSE(td_status_only_compliance_changed(before, before));
+}

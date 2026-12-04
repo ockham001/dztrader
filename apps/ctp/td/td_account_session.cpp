@@ -37,6 +37,23 @@ int64_t epoch_ms() {
         .count();
 }
 
+/// 合规阈值越限的用户可读文案（#585 / ADR 0070 决策 8）：只进 `NOTIFY_UI` 弹窗，
+/// 日志用机读 `metric=` 名另记一行（`check_log_format` 要求 prose 全英文）。
+std::string compliance_alert_message(const ComplianceAlert& alert) {
+    switch (alert.metric) {
+        case ComplianceMetric::OrderCount:
+            return std::format("报单笔数已达阈值：当前 {} 笔，阈值 {} 笔", alert.current,
+                               alert.threshold);
+        case ComplianceMetric::OrderCancelCount:
+            return std::format("报撤单笔数已达阈值：当前 {} 笔，阈值 {} 笔", alert.current,
+                               alert.threshold);
+        case ComplianceMetric::DuplicateCount:
+            return std::format("重复报单笔数已达阈值：当前 {} 笔，阈值 {} 笔", alert.current,
+                               alert.threshold);
+    }
+    return {};
+}
+
 /// 拒单路径 (on_rsp_order_insert / on_err_rtn_order_insert) 的输入枚举映射.
 /// 未知的开平/价格类型/方向一律落成对应的 UNKNOWN 并登记到 `unknown`: 这两条路径构造的是
 /// 本地拒单回报, 把不认识的值兜成 Open/Limit/Sell 会让下游看到一张「正常」的委托——
@@ -231,6 +248,34 @@ void AccountSession::set_trading_rules(std::shared_ptr<const TradingRulesSnapsho
     retired_rules_snapshot_ = std::move(rules_snapshot_);
     rules_snapshot_ = std::move(snapshot);
     rebuild_instrument_rules();
+}
+
+void AccountSession::set_compliance_config(bool risk_enabled,
+                                           const ComplianceThresholds& thresholds) {
+    // 配置变化可能让当前计数瞬间达到阈值（关→开 / 阈值下调）：告警如实弹出（ADR 0070
+    // Consequences「打开瞬间可能立刻弹一次已达阈值」）。
+    emit_compliance_alerts(compliance_.set_config(risk_enabled, thresholds));
+}
+
+void AccountSession::emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts) {
+    for (const ComplianceAlert& alert : alerts) {
+        // 日志 prose 全英文、k=v 形态；用户可读文案只进通知通道（ADR 0070 决策 8）。
+        SPDLOG_WARN(
+            "td compliance threshold reached | account={} metric={} current={} threshold={}",
+            account_id_, compliance_metric_name(alert.metric), alert.current, alert.threshold);
+        if (!notify_) {
+            continue;  // 未注入（测试 / 无 UI）：计数与日志仍在，仅少一条弹窗
+        }
+        try {
+            notify_(DZ_NOTIFY_WARN, compliance_alert_message(alert), /*popup=*/true);
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("td compliance alert notify failed | account={} error=\"{}\"", account_id_,
+                         e.what());
+        } catch (...) {
+            SPDLOG_ERROR("td compliance alert notify failed | account={} error=unknown_exception",
+                         account_id_);
+        }
+    }
 }
 
 void AccountSession::rebuild_instrument_rules() {
@@ -1589,6 +1634,30 @@ void AccountSession::place_order(const DzOrderReq& req) {
         }
         ++sent_legs;
 
+        // 合规监测（#585 / ADR 0070 决策 2/3）：报单笔数按**柜台报文（leg）**计——一笔 AUTO
+        // 拆 3 leg 就是 3 笔，与 dzweb 既有父单口径的 `total_orders` 并存不复用。必须在
+        // `ret == 0`（报文真的发出去）之后调用：本地拒单 / 发送失败不是报单笔数。
+        // 重复报单判定在模块内部由开关门控（ADR 0070：该项有键构造成本，放在开关后面）。
+        emit_compliance_alerts(compliance_.on_order_sent(ComplianceOrderEvent{
+            .order_id = req.order_id,  // 同一父单自己的 leg 之间不算重复（AUTO 拆单）
+            .instrument_id = req.instrument_id,
+            .direction = leg.direction,
+            .volume = leg.volume,
+            .price = leg.price,
+            .price_tick = it->second.price_tick,
+            // 分类按该 leg 解析后的开平：AUTO 父单保留 AUTO，不能用来分「重复开仓/平仓」。
+            .is_open = leg.position_effect == DZ_POSITION_EFFECT_OPEN,
+        }));
+        // 重复撤单的判定键 = 父单四元组（撤单请求本身只带 order_id）。首条 leg 发出成功时
+        // 登记一次即可——父单成立之后才可能被撤。**开关关闭时不构造这个键**（判定键的构造
+        // 成本放在开关后面，ADR 0070 Consequences）；代价是「关风控期间下的单在开关打开后
+        // 被撤」不参与重复撤单判定（只计数），与「关风控时不做重复检测」同源。
+        if (sent_legs == 1 && risk_ctx.enabled) {
+            compliance_.remember_cancel_key(
+                req.order_id, make_compliance_key(req.instrument_id, req.direction, req.volume,
+                                                  req.price, it->second.price_tick));
+        }
+
         // C4/#583: 登记**这条 leg** 的撤单定位上下文, 供 cancel_order 逐 leg 反向查找.
         // 此刻还没有 OrderSysID（要等柜台回报）, 因此先登记方式 B 需要的全部字段:
         // order_ref（12 位补零, 与 to_input_order_field 下单格式一致）+ 本会话 front_id/session_id
@@ -1741,6 +1810,10 @@ CancelOutcome AccountSession::cancel_order(DzOrderId order_id) {
             ctx->order_sys_id, ctx->order_ref, ctx->front_id, ctx->session_id,
             build_ctx.order_action_ref);
     }
+    // 合规监测（#585 / ADR 0070 决策 3）：撤单笔数按实际发出的报文（leg）计——部分失败时
+    // 只计真正发出去的那几条（没发出去的不是撤单报文）。重复撤单按父单判一次，不因 leg
+    // 数放大；判定键在下单时登记。
+    emit_compliance_alerts(compliance_.on_cancel_sent(order_id, static_cast<std::int32_t>(sent)));
     if (failed == 0) {
         return CancelOutcome::AllSent;
     }
@@ -1756,6 +1829,10 @@ void AccountSession::set_trading_day(int32_t trading_day) {
     if (trading_day != trading_day_) {
         // 跨交易日: 上一交易日的实时回报柜台时间不再可比 (时间戳含交易日), 清掉基准.
         last_live_report_epoch_s_ = 0;
+        // 合规计数按交易日累计（#585 / ADR 0070 决策 3）：日切清零，唯一重置点就是这里
+        // （「日切」真实语义 = 重登时 set_trading_day，没有零点定时器）。同日重登不清零
+        // ——当天真实笔数就是真实笔数。
+        compliance_.reset();
     }
     trading_day_ = trading_day;
     // 每单成交累计只含当日成交 (契约 §3): 跨日后上一交易日的累计必须清空, 否则会话

@@ -1,6 +1,7 @@
 #include "td/td_api.h"
 #include "common/default_auto_login.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -705,6 +706,10 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         // #579: 注入本次登录要用的三层交易规则快照（拍平结果按内容去重，装载期按合约挂指针）。
         // 必须在 open() 之前 —— 登录链装载合约时要按当前快照解析每合约的规则块。
         session->set_trading_rules(make_rules_snapshot(account_id));
+        // #585: 合规监测配置（风控开关有效值 + 账户级阈值）。阈值**不参与三层拍平**——
+        // 三个指标是账户级日累计，不是每合约下单规则；开关与规则快照同源（effective_risk_enabled）。
+        session->set_compliance_config(effective_risk_enabled(config_, account_id),
+                                       cfg->compliance_thresholds);
         session->open(session_flow_dir.string(), front_addrs, cfg->ext.broker_id, cfg->ext.password,
                       cfg->ext.auth_code, cfg->ext.app_id);
         // 注入独立只读连接提供器: 登录日装载当日订单/成交基准 (契约 td-data-sync §3).
@@ -923,7 +928,7 @@ void TdApi::handle_refresh_req(const shm::FrameView& view) {
     SPDLOG_INFO("td refresh req accepted | account={} request_id={}", account_id, req.request_id);
 }
 
-void TdApi::update_status(const std::string& account_id) {
+void TdApi::update_status(const std::string& account_id, bool publish_progress) {
     // 设计 §5.8: 推 DZ_FRAME_RTN_TD_STATUS, payload 为 TdStatus JSON (per-account)
     // 账户级帧 instance_id = account_id（总则 §5 / ADR 0056），不用「网关名:账户ID」复合键
     auto* session = find_session(account_id);
@@ -932,29 +937,36 @@ void TdApi::update_status(const std::string& account_id) {
     }
     try {
         const auto& status = session->state_machine().status();
+        const ComplianceCounters& compliance = session->compliance_counters();
         // 契约 td-status §3: payload 冗余携带 account_id 供消费方定位与自校验（硬要求，
         // 空值会被前端整帧丢弃）。状态机刻意不持有 account_id（td_state.h 的设计说明:
         // per-account 实例由 AccountSession 管理），因此在本函数——唯一写帧点——补上；
         // 一次覆盖主循环 sweep / report_state / 快照三条路径（#508）。
-        // 未知枚举计数随状态帧带出 (契约 td-status §2.3), 拼接口径在 td_status_payload_for.
+        // 未知枚举计数与合规计数随状态帧带出 (契约 td-status §2.3), 拼接口径在
+        // td_status_payload_for.
         platform::write_ext_inst_json_obj(
             event_writer_, DZ_FRAME_TD_RTN_STATUS, account_id,
-            td_status_payload_for(status, account_id, session->unknown_enum_counts()));
+            td_status_payload_for(status, account_id, session->unknown_enum_counts(), compliance));
 
-        // 同步推送 RTN_PROGRESS（per-account, 与 RTN_TD_STATUS 的 progress 字段一致）
-        nlohmann::json prog = {{"min", status.progress_min},
-                               {"max", status.progress_max},
-                               {"current", status.progress_current}};
-        if (!status.progress_desc.empty()) {
-            prog["desc"] = status.progress_desc;
+        if (publish_progress) {
+            // 同步推送 RTN_PROGRESS（per-account, 与 RTN_TD_STATUS 的 progress 字段一致）。
+            // 合规计数驱动的重推不重复推进度帧（进度没变，推它是浪费）。
+            nlohmann::json prog = {{"min", status.progress_min},
+                                   {"max", status.progress_max},
+                                   {"current", status.progress_current}};
+            if (!status.progress_desc.empty()) {
+                prog["desc"] = status.progress_desc;
+            }
+            platform::write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_PROGRESS, account_id,
+                                              prog);
         }
-        platform::write_ext_inst_json_obj(event_writer_, DZ_FRAME_RTN_PROGRESS, account_id, prog);
 
         // 契约 account-status: 2018 三态去重推送 (与 2104 同一异常保护, 异常路径一致)
         write_account_status(account_id, account_state_of(status.state), status.date);
 
-        // 记录本次推送键: 主循环 sweep 据此只在状态字段变化时重推 (契约 td-status §3 触发场景 1)
-        account_last_published_[account_id] = td_status_publish_key(status);
+        // 记录本次推送键: 主循环 sweep 据此只在状态字段 / 合规计数变化时重推
+        // (契约 td-status §3 触发场景 1)
+        account_last_published_[account_id] = td_status_publish_key(status, compliance);
     } catch (const dztrader::Exception& e) {
         SPDLOG_ERROR("update_status failed | account={} code={} error=\"{}\"", account_id, e.code(),
                      e.what());
@@ -1053,12 +1065,26 @@ void TdApi::publish_changed_states() {
     std::vector<TdSessionStatusSnapshot> snapshots;
     snapshots.reserve(sessions_.size());
     for (const auto& [account_id, session] : sessions_) {
-        snapshots.push_back({account_id, td_status_publish_key(session->state_machine().status())});
+        snapshots.push_back({account_id, td_status_publish_key(session->state_machine().status(),
+                                                               session->compliance_counters())});
     }
     // 先把本轮需要推的推完, 再拆会话 —— 拆掉之后这一轮就没有它的状态可推了 (终态已在
     // disconnect_account_by_id 里推过, 见那里的注释)。
     for (const auto& account_id : publish_changed_accounts(snapshots, account_last_published_)) {
-        update_status(account_id);
+        // 只有合规计数变化时只重推状态帧（计数器在 ext 里，进度帧没变不必重推）。
+        // 本次新键就在 `snapshots` 里（sessions_ 每轮重建），按账户线性找一次即可 ——
+        // 不另建一份 map 复制全部键（账户数是几个，线性查找比重复拷贝 key 更省）。
+        bool only_compliance = false;
+        if (const auto previous = account_last_published_.find(account_id);
+            previous != account_last_published_.end()) {
+            const auto next = std::find_if(snapshots.begin(), snapshots.end(),
+                                           [&account_id](const TdSessionStatusSnapshot& snapshot) {
+                                               return snapshot.account_id == account_id;
+                                           });
+            only_compliance = next != snapshots.end() &&
+                              td_status_only_compliance_changed(previous->second, next->key);
+        }
+        update_status(account_id, /*publish_progress=*/!only_compliance);
     }
     reap_terminated_sessions();
 }

@@ -890,3 +890,49 @@ TEST(TdFailureCodeTest, EveryCodeIsCoveredByTheContractTable) {
     }
     EXPECT_EQ(reachable, 12) << "contract td-status §2.5 lists 12 codes; keep them in sync";
 }
+
+// ============================================================================
+// RTN_TD_STATUS payload: 合规计数进 ext.compliance（#585 / 契约 td-status §2.3）
+// ============================================================================
+
+TEST(TdStatusPayloadTest, ComplianceCountersSerializedUnderExt) {
+    using namespace dztrader::ctp;
+    ComplianceCounters counters;
+    counters.order_count = 7;
+    counters.cancel_count = 2;
+    counters.duplicate_open_count = 1;
+    counters.duplicate_close_count = 3;
+    counters.duplicate_cancel_count = 4;
+
+    const nlohmann::json j = td_status_payload(TdStatus{}, UnknownEnumCounts{}, counters);
+    ASSERT_TRUE(j["ext"].contains("compliance"));
+    const auto& c = j["ext"]["compliance"];
+    EXPECT_EQ(c["order_count"], 7);
+    EXPECT_EQ(c["cancel_count"], 2);
+    EXPECT_EQ(c["duplicate_open_count"], 1);
+    EXPECT_EQ(c["duplicate_close_count"], 3);
+    EXPECT_EQ(c["duplicate_cancel_count"], 4);
+    // 既有 ext 字段不被覆盖（同一份 payload 里两类计数并存）。
+    EXPECT_TRUE(j["ext"].contains("unknown_order_status"));
+}
+
+TEST(TdStatusPayloadTest, ComplianceCountersZeroStillEmitted) {
+    using namespace dztrader::ctp;
+    // 计数为 0 也必须出现：字段存在性是「网关有合规计数能力」的版本判据，
+    // 与未知枚举计数同口径（缺失 = 老网关，前端/运维不得把缺失当 0）。
+    const nlohmann::json j = td_status_payload(TdStatus{}, UnknownEnumCounts{});
+    ASSERT_TRUE(j["ext"].contains("compliance"));
+    EXPECT_EQ(j["ext"]["compliance"]["order_count"], 0);
+    EXPECT_EQ(j["ext"]["compliance"]["cancel_count"], 0);
+    EXPECT_EQ(j["ext"]["compliance"]["duplicate_cancel_count"], 0);
+}
+
+TEST(TdStatusPayloadTest, PayloadForCarriesComplianceCounters) {
+    using namespace dztrader::ctp;
+    ComplianceCounters counters;
+    counters.order_count = 2;
+    const nlohmann::json j =
+        td_status_payload_for(TdStatus{}, "116949", UnknownEnumCounts{}, counters);
+    EXPECT_EQ(j["account_id"], "116949");
+    EXPECT_EQ(j["ext"]["compliance"]["order_count"], 2);
+}
