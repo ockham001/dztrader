@@ -1098,13 +1098,15 @@ namespace {
 /// 构造一份带 AUTO 顺序表（以及可选风控阈值）的规则快照。
 /// 顺序表走全局层；产品类型/今昨能力由合约表（`instrument_row`）提供。
 std::shared_ptr<const TradingRulesSnapshot> snapshot_with_auto_sequence(
-    std::initializer_list<DzPositionEffect> effects, std::int32_t global_max_volume = 0) {
+    std::initializer_list<DzPositionEffect> effects,
+    std::int32_t global_max_volume = 0,
+    bool risk_enabled = false) {
     TradingRulesLayer global;
     global.max_order_volume = global_max_volume;
     global.auto_sequence = std::vector<DzPositionEffect>(effects);
     return std::make_shared<const TradingRulesSnapshot>(global, TradingRulesLayerMap{},
                                                         TradingRulesLayerMap{},
-                                                        /*account_risk_enabled=*/false);
+                                                        /*account_risk_enabled=*/risk_enabled);
 }
 
 }  // namespace
@@ -2541,26 +2543,48 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceOrderCountIsPerLegAndRunsWithRiskDi
     EXPECT_EQ(session_->compliance_counters().duplicate_close_count, 0);
 }
 
+TEST_F(TdPlaceOrderValidationTest, ComplianceDoesNotCountLegsThatFailedToSend) {
+    // 计数发生在「报文真的发出去之后」：ReqOrderInsert 返回非 0 = 没有报文，不计数。
+    // 否则「报单笔数」会把本地失败也算进去，与柜台实际收到的笔数不一致。
+    enter_ready_with_instrument();
+    order_insert_ret_ = -3;  // CTP 本地拒绝（流控/通道异常）
+    session_->place_order(
+        make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/941, 1));
+    EXPECT_EQ(session_->compliance_counters().order_count, 0)
+        << "a leg that never reached the counter is not an order message";
+    order_insert_ret_ = 0;
+}
+
 TEST_F(TdPlaceOrderValidationTest, ComplianceDuplicateOrderCountsOnlyWhenRiskEnabled) {
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
-    session_->set_compliance_config(/*risk_enabled=*/true, ComplianceThresholds{});
+    // 阈值同时验「重复报单笔数」这一指标的通知路径（不只 order_count 阈值）。
+    session_->set_compliance_config(/*risk_enabled=*/true,
+                                    ComplianceThresholds{.duplicate_count = 1});
     enter_ready_with_instrument();
+    notifications_.clear();
 
-    // 四元组全等的两笔开仓单（合约 + 方向 + 数量 + 价格）→ 第二笔算重复开仓 1。
+    // 四元组全等的两笔开仓单（不同父单）→ 第二笔算重复开仓 1。
     session_->place_order(
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/901, 1));
     session_->place_order(
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/902, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 2);
     EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1);
+    ASSERT_FALSE(notifications_.empty()) << "duplicate-count threshold must warn via NOTIFY_UI";
+    EXPECT_TRUE(notifications_.back().popup);
+    EXPECT_NE(notifications_.back().message.find("重复报单笔数"), std::string::npos);
 
-    // 关掉开关后继续下单：报单笔数仍增长（监测不随），重复计数不再增长（开关后）。
+    // 关掉开关后继续下单：报单笔数仍增长（监测不随），重复计数不再增长（开关后），
+    // 也不再产生阈值预警（预警随开关，ADR 0070 决策 2）。
+    const std::size_t notifications_before_disable = notifications_.size();
     session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
     session_->place_order(
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/903, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 3);
     EXPECT_EQ(session_->compliance_counters().duplicate_open_count, 1)
         << "duplicate detection must stay behind the switch";
+    EXPECT_EQ(notifications_.size(), notifications_before_disable)
+        << "threshold warnings follow the switch too";
 }
 
 TEST_F(TdPlaceOrderValidationTest, ComplianceThresholdWarnsViaNotifyUiAndDoesNotReject) {
@@ -2605,7 +2629,8 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCountersResetOnTradingDayRolloverOn
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/922, 1));
     ASSERT_EQ(session_->compliance_counters().order_count, 2);
 
-    // 同日重登（set_trading_day 收到同一个交易日）不得清零：当天真实笔数就是真实笔数。
+    // 同一会话内再次收到同一交易日（例如 SPI 重连后重走登录链）不得清零：当天真实笔数就是
+    // 真实笔数。真正的登出→重登会销毁并重建会话，计数从 0 起（契约 td-status §2.3 已知限制）。
     session_->set_trading_day(kDay);
     EXPECT_EQ(session_->compliance_counters().order_count, 2);
 
@@ -2620,9 +2645,9 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->set_session_ids_for_test(/*front_id=*/5, /*session_id=*/1234);
-    session_->set_trading_rules(
-        snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
-                                     DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
+        /*global_max_volume=*/0, /*risk_enabled=*/true));
     session_->on_rsp_qry_investor_position(
         position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
     flush_persist();
@@ -2661,6 +2686,9 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
 
     // 监测不随开关（ADR 0070 决策 2）：关掉风控后再下一笔并撤掉，撤单笔数照样增长，
     // 重复撤单不再增长（它在开关后面）。
+    session_->set_trading_rules(snapshot_with_auto_sequence(
+        {DZ_POSITION_EFFECT_CLOSE_YESTDAY, DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN},
+        /*global_max_volume=*/0, /*risk_enabled=*/false));
     session_->set_compliance_config(/*risk_enabled=*/false, ComplianceThresholds{});
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
                                      /*order_id=*/933, /*volume=*/5, /*price=*/3500.0));

@@ -238,11 +238,15 @@ namespace {
 
 ComplianceCounters counters_with_order(int order_count,
                                        int cancel_count = 0,
-                                       int duplicate_open = 0) {
+                                       int duplicate_open = 0,
+                                       int duplicate_close = 0,
+                                       int duplicate_cancel = 0) {
     ComplianceCounters counters;
     counters.order_count = order_count;
     counters.cancel_count = cancel_count;
     counters.duplicate_open_count = duplicate_open;
+    counters.duplicate_close_count = duplicate_close;
+    counters.duplicate_cancel_count = duplicate_cancel;
     return counters;
 }
 
@@ -258,13 +262,36 @@ TEST(TdStatusPublishKeyTest, ComplianceCountersChangeKey) {
 
     const auto canceled = td_status_publish_key(status, counters_with_order(4, /*cancel=*/1));
     EXPECT_FALSE(after == canceled) << "cancel counter growth must republish too";
+
+    // 三个 duplicate_* 也必须进键：漏掉任一个，重复报单的实时统计就不会刷新。
+    const auto duplicate_open =
+        td_status_publish_key(status, counters_with_order(4, 1, /*duplicate_open=*/1));
+    const auto duplicate_close =
+        td_status_publish_key(status, counters_with_order(4, 1, 1, /*duplicate_close=*/1));
+    const auto duplicate_cancel =
+        td_status_publish_key(status, counters_with_order(4, 1, 1, 1, /*duplicate_cancel=*/1));
+    EXPECT_FALSE(canceled == duplicate_open);
+    EXPECT_FALSE(duplicate_open == duplicate_close);
+    EXPECT_FALSE(duplicate_close == duplicate_cancel);
 }
 
-TEST(TdStatusPublishKeyTest, ComplianceCountersEqualKeepsKeyStable) {
-    // 计数未变时不得每轮 sweep 都重推（否则主循环变成定时灌帧）。
+TEST(TdStatusPublishKeyTest, UnchangedComplianceCountersAreNotRepublished) {
+    // 计数未变时不得每轮 sweep 都重推（否则主循环变成定时灌帧）。判据走真实的 sweep
+    // 入口 `publish_changed_accounts`，不是「两个相同入参生成相同键」的恒真比较。
     const auto status = make_status(TdState::Ready, 10, "20261122", "08:45:32");
-    EXPECT_TRUE(td_status_publish_key(status, counters_with_order(3)) ==
-                td_status_publish_key(status, counters_with_order(3)));
+    const std::vector<TdSessionStatusSnapshot> sessions{
+        {"account_001", td_status_publish_key(status, counters_with_order(3, 1, 1))},
+    };
+    const std::unordered_map<std::string, TdStatusPublishKey> published{
+        {"account_001", td_status_publish_key(status, counters_with_order(3, 1, 1))},
+    };
+    EXPECT_TRUE(publish_changed_accounts(sessions, published).empty());
+
+    // 计数变了 → sweep 必须把该账户列为待重推。
+    const std::vector<TdSessionStatusSnapshot> bumped{
+        {"account_001", td_status_publish_key(status, counters_with_order(4, 1, 1))},
+    };
+    EXPECT_EQ(publish_changed_accounts(bumped, published), std::vector<std::string>{"account_001"});
 }
 
 TEST(TdStatusPublishKeyTest, OnlyComplianceChangedIsDetected) {

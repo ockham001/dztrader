@@ -9,10 +9,6 @@ namespace dztrader::ctp {
 
 namespace {
 
-/// llround 入参的宽松上限：2^63 ≈ 9.223e18，取 9.2e18 保证不越界。
-/// 超出后 [c.math.round] 属于域错误，而 check_order_risk 是 noexcept，必须显式拦掉。
-constexpr double kMaxTickUnits = 9.2e18;
-
 RiskReject make_price_tick_reject(double price, double tick) {
     RiskReject r;
     r.rule_name = "price_tick";
@@ -62,14 +58,14 @@ std::optional<RiskReject> check_order_risk(const DzOrderReq& req, const RiskCont
         // 容差判在价格空间（#577）：旧实现把 1e-9 绝对容差施加在 price/tick 的比率空间，
         // 等效价格空间容差随 ratio 增大而收紧，合法价被误拒。口径与均价未变判定共用
         // prices_within_tolerance（机制、公式与失效边界见 td_price_tolerance.h）。
-        const double units = req.price / ctx.price_tick;
-        // llround 的定义域是 [LLONG_MIN, LLONG_MAX]；NaN/±inf 与越界比率不可能落在网格上，
-        // 显式判非法（实盘 price/tick <= ~1e8，走不到这个分支）。
-        if (!std::isfinite(units) || std::abs(units) >= kMaxTickUnits) {
+        // 归一为整数 tick 数（llround 的定义域是 [LLONG_MIN, LLONG_MAX]；NaN/±inf 与越界
+        // 比率不可能落在网格上，`price_to_tick_units` 显式返回 nullopt 即拒单。实盘
+        // price/tick <= ~1e8，走不到越界分支）。
+        const std::optional<std::int64_t> ticks = price_to_tick_units(req.price, ctx.price_tick);
+        if (!ticks.has_value()) {
             return make_price_tick_reject(req.price, ctx.price_tick);
         }
-        const auto ticks = std::llround(units);
-        const double snapped = static_cast<double>(ticks) * ctx.price_tick;
+        const double snapped = static_cast<double>(*ticks) * ctx.price_tick;
         if (!prices_within_tolerance(req.price, snapped)) {
             return make_price_tick_reject(req.price, ctx.price_tick);
         }

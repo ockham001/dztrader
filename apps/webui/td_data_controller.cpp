@@ -340,9 +340,14 @@ void TdCtrl::get_risk_stats(const drogon::HttpRequestPtr& req,
             continue;  // 从未收到状态帧：不用 0 冒充数据（前端显示占位）
         }
         // 状态帧的 `date` 是**会话交易日**（契约 td-status §2.1）：与当前交易日不一致 =
-        // 上一交易日的残留帧，不能当今天的计数展示。
-        const std::string session_day = status->value("date", std::string{});
-        if (!trading_day.has_value() || session_day != *trading_day) {
+        // 上一交易日的残留帧，不能当今天的计数展示。类型不是 string 的帧按「读不懂」跳过
+        // （读端点不得因坏帧 5xx，契约 rest §2.9.8 精神；不用 value() —— 键存在但类型不符时
+        // 它会抛 type_error）。
+        const auto date = status->find("date");
+        if (date == status->end() || !date->is_string()) {
+            continue;
+        }
+        if (!trading_day.has_value() || date->get<std::string>() != *trading_day) {
             continue;
         }
         const auto ext = status->find("ext");

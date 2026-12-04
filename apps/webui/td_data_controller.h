@@ -41,8 +41,9 @@ namespace dztrader::webui {
 ///
 /// 合规统计（§2.9.14）：读 `td_status` 镜像里的 `ext.compliance`——它同样是**进程内状态
 /// 计数器**（td 会话内维护，库里没有独立表），因此与「记录一律直查交易库」不矛盾：
-/// ADR 0043 禁止的是保留委托/成交等**记录镜像**，计数器（§2.9.5 的 4 值与本端点的 5 值）
-/// 是 dzweb/td 允许持有的状态（ADR 0043 决策 1/4、ADR 0070 决策 3）。
+/// ADR 0043 禁止的是保留委托/成交等**记录镜像**；计数器是允许持有的状态（ADR 0070
+/// 决策 3：合规计数按报文数、与 §2.9.5 的父单计数器并存），而 `td_status` 镜像是既有
+/// WS 状态通道（契约 td-status §3），不是新增记录镜像。
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；

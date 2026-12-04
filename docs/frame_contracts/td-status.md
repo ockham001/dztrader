@@ -68,7 +68,14 @@ JSON 示例：
     "unknown_order_status": 0,
     "unknown_direction": 0,
     "unknown_price_type": 0,
-    "unknown_position_effect": 0
+    "unknown_position_effect": 0,
+    "compliance": {
+      "order_count": 0,
+      "cancel_count": 0,
+      "duplicate_open_count": 0,
+      "duplicate_close_count": 0,
+      "duplicate_cancel_count": 0
+    }
   }
 }
 ```
@@ -163,6 +170,10 @@ JSON 示例：
   进度不变，因此不重复推 `RTN_PROGRESS`），这是「实时统计」要求的通道（合规文档 5.2.3 条）。
 - 判定键 = 合约 + 买卖方向 + 委托数量 + 委托价格四元组全等（价格按 `price_tick` 归一为整数
   tick 数比较，避免浮点 ULP 误差把同一价位判成两个键）。
+- **同一父单的多个 leg 之间不算重复**：一笔 AUTO 拆出的「平昨 3 手 + 平今 3 手」两笔报文
+  四元组可能完全相同，但它们是一次用户指令拆出来的（合规文档 5.2.3 条的判据是「重复**下达**交易
+  指令」）——按四元组判会在每笔拆单上产生假的重复计数。因此判重按「不同父单命中同一四元组」
+  计；重复撤单同理按父单判一次，不因 leg 数放大。
 
 ### 2.4 清空与保留语义
 
@@ -236,7 +247,7 @@ JSON 示例：
 
 **触发场景**：
 
-1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」）
+1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」）；**合规计数（`ext.compliance`）变化也触发重推**（#585：`T/ZQX 0004—2025` 5.2.3 条 要求实时统计，计数在 ext 里；此时状态字段与进度未变，实现只重推本帧、不重复推 `RTN_PROGRESS`）
 2. 交易网关启动初始化完成后按账户各上报一次
 3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）
 

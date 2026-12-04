@@ -951,12 +951,12 @@
     },
     "TdComplianceCounters": {
       "type": "object",
-      "description": "合规计数器（契约 td-status §2.3）：按柜台报文数（一个 leg 算一笔）计，与 rest §2.9.5 的父单口径 total_orders 并存且不同；日切清零",
+      "description": "合规计数器（契约 td-status §2.3）：按柜台报文数（一个 leg 算一笔）计，与 rest §2.9.5 的父单口径 total_orders 并存且不同；日切清零。会话级内存状态：进程重启或同日重登（会话重建）从 0 起（已知限制）",
       "properties": {
         "order_count": { "type": "integer", "description": "报单笔数（按柜台报文数计，§5.2.2）；不受风控开关影响" },
         "cancel_count": { "type": "integer", "description": "撤单笔数（按实际发出的撤单报文计，§5.2.2）；不受风控开关影响" },
-        "duplicate_open_count": { "type": "integer", "description": "重复开仓单笔数（§5.2.3；四元组全等判定，开关关闭时保持 0）" },
-        "duplicate_close_count": { "type": "integer", "description": "重复平仓单笔数（§5.2.3；平今/平昨归入平仓类）" },
+        "duplicate_open_count": { "type": "integer", "description": "重复开仓单笔数（§5.2.3；四元组全等判定；开关关闭期间不新增，仅自启动即关闭时恒为 0）" },
+        "duplicate_close_count": { "type": "integer", "description": "重复平仓单笔数（§5.2.3；平今/平昨归入平仓类；同一父单自己的 leg 之间不算重复）" },
         "duplicate_cancel_count": { "type": "integer", "description": "重复撤单笔数（§5.2.3；同一父单一次撤单拆 N leg 只计一次）" }
       }
     },

@@ -32,10 +32,10 @@
  *
  * ## 重复报单判定键的价格口径
  *
- * 价格是 `double`，直接用 `==` 或字符串拼接会让 ULP 级误差把同一价位判成两个键
- * （审计报告 state-machine 中 3）。因此价格先按 `price_tick` 归一成**整数 tick 数**
- * （与 #577 的 tick 校验同口径：合法价落在网格上）；`price_tick <= 0`（柜台未提供）时退回
- * 1e-6 定点归一。归一后是整数，四元组比较才可靠。
+ * 价格是 `double`，直接用 `==` 或字符串拼接会让 ULP 级误差把同一价位判成两个键（策略侧
+ * 累加/求均价的典型产物）。因此价格先按 `price_tick` 归一成**整数 tick 数**——归一函数与
+ * #577 的 tick 校验共用 `price_to_tick_units`（`td_price_tolerance.h`）；`price_tick <= 0`
+ * （柜台未提供）时退回 1e-6 定点归一。归一后是整数，四元组比较才可靠。
  */
 
 #include <cstddef>
@@ -134,9 +134,10 @@ struct ComplianceOrderKey {
     [[nodiscard]] bool operator==(const ComplianceOrderKey&) const = default;
 };
 
-/// 价格按 tick 归一为整数（审计报告 state-machine 中 3：`double` 相等比较会让 ULP 误差
-/// 把同一价位判成两个键）。非有限值 / 越界值归一为 0 —— 重复检测宁可合并也不崩，
-/// 且这种价格本身会被风控 tick 校验（开启时）拦掉。
+/// 价格按 tick 归一为整数（`double` 相等比较会让 ULP 误差把同一价位判成两个键）。
+/// 归一函数与 #577 的 tick 校验共用 `price_to_tick_units`（`td_price_tolerance.h`）；
+/// 非有限值 / 越界值归一为 0 —— 重复检测宁可合并也不崩，且这种价格本身会被风控 tick
+/// 校验（开启时）拦掉。
 [[nodiscard]] std::int64_t normalize_price_ticks(double price, double price_tick) noexcept;
 
 /// 构造一条判定键（价格按 {@link normalize_price_ticks} 归一）。
@@ -152,6 +153,11 @@ struct ComplianceOrderKey {
 /// （AUTO 的父单开平保留 AUTO，不能用来分类重复开仓/平仓）。`price_tick` 取自合约表，
 /// 用于把价格归一成整数 tick 数。
 struct ComplianceOrderEvent {
+    /// 父单编号（`DzOrderReq.order_id`）：**同一父单自己的 leg 之间不算重复**。
+    /// 一笔 AUTO 拆出的「平昨 3 手 + 平今 3 手」两笔报文四元组可能完全相同，但它们是一次
+    /// 用户指令拆出来的，判成「重复平仓」是假计数。因此重复判定按「不同父单之间」做
+    /// （四元组全等 + 父单编号不同）。显式开平标志的单 leg 父单与本规则同义。
+    DzOrderId order_id = 0;
     std::string_view instrument_id;
     DzDirection direction = DZ_DIRECTION_UNKNOWN;
     DzVolume volume = 0;
@@ -166,7 +172,7 @@ struct ComplianceOrderEvent {
 ///
 /// 生命周期与线程：只在 td 主线程使用（帧处理 / SPI 事件同一事件循环），无锁；日切时由
 /// `AccountSession::set_trading_day` 调 {@link reset}——**注意「日切」在本仓的真实语义是
-/// 「重登时 `set_trading_day`」**（没有零点定时器），见审计报告 state-machine 中 2。
+/// 「重登时 `set_trading_day`」**（没有零点定时器）。
 /// 计数是**会话级**内存状态：进程盘中重启、以及同交易日登出再登录（会话销毁重建）都会
 /// 从 0 起，与「日切清零」合起来构成已知限制（合规统计不跨进程/跨会话连续；`td-data-sync`
 /// 的登录日装载只重建订单/成交基准，不含本计数器）。
@@ -220,9 +226,6 @@ private:
     /// 判一次三个指标的阈值穿越（事件路径：只有「上一笔 < 阈值 ≤ 这一笔」才报）。
     [[nodiscard]] std::vector<ComplianceAlert> check_crossings();
 
-    /// 判一次「当前是否已达阈值」（配置变化路径：立刻报已达的指标）。
-    [[nodiscard]] std::vector<ComplianceAlert> check_reached();
-
     ComplianceCounters counters_;
     ComplianceThresholds thresholds_;
     bool risk_enabled_ = false;
@@ -233,22 +236,20 @@ private:
     std::int32_t crossed_[3] = {0, 0, 0};
 
     /// 判定键的哈希（组合各字段；`std::hash<std::string>` 与整数哈希混合）。
+    /// 相等用 `ComplianceOrderKey::operator==`（四元组逐字段相等；价格已是整数 tick 数，
+    /// 无浮点容差问题），不另写一份逐字段比较。
     struct KeyHash {
         [[nodiscard]] std::size_t operator()(const ComplianceOrderKey& key) const noexcept;
     };
-    /// 判定键的相等（四元组逐字段相等；价格已是整数 tick 数，无浮点容差问题）。
-    struct KeyEqual {
-        [[nodiscard]] bool operator()(const ComplianceOrderKey& lhs,
-                                      const ComplianceOrderKey& rhs) const noexcept {
-            return lhs.instrument_id == rhs.instrument_id && lhs.direction == rhs.direction &&
-                   lhs.volume == rhs.volume && lhs.price_ticks == rhs.price_ticks;
-        }
-    };
 
-    // 重复报单判定键（只在开关打开时插入；日切清空）。
-    std::unordered_set<ComplianceOrderKey, KeyHash, KeyEqual> open_keys_;
-    std::unordered_set<ComplianceOrderKey, KeyHash, KeyEqual> close_keys_;
-    std::unordered_set<ComplianceOrderKey, KeyHash, KeyEqual> cancel_keys_;
+    // 重复报单判定：四元组 -> 首次见到它的父单编号。同一父单的多个 leg 命中同一个值
+    // （不重复计数），不同父单命中同一四元组才算重复（见 ComplianceOrderEvent::order_id）。
+    // 只在开关打开时插入；日切清空。
+    std::unordered_map<ComplianceOrderKey, DzOrderId, KeyHash> open_orders_;
+    std::unordered_map<ComplianceOrderKey, DzOrderId, KeyHash> close_orders_;
+    /// 重复撤单判定键（一个父单的父单级四元组；判定按「对相同四元组的委托再次撤单」，
+    /// 不按 leg 放大）。日切清空。
+    std::unordered_set<ComplianceOrderKey, KeyHash> cancel_keys_;
     /// 父单编号 -> 重复撤单判定键（下单时登记；只保留当日，日切清空）。
     std::unordered_map<DzOrderId, ComplianceOrderKey> cancel_key_by_order_;
 };

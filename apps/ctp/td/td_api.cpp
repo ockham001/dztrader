@@ -1,6 +1,7 @@
 #include "td/td_api.h"
 #include "common/default_auto_login.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <ctime>
@@ -1063,24 +1064,25 @@ void TdApi::broadcast_health(const std::string& account_id, TdHealth now) {
 void TdApi::publish_changed_states() {
     std::vector<TdSessionStatusSnapshot> snapshots;
     snapshots.reserve(sessions_.size());
-    std::unordered_map<std::string, TdStatusPublishKey> next_keys;
-    next_keys.reserve(sessions_.size());
     for (const auto& [account_id, session] : sessions_) {
-        auto key = td_status_publish_key(session->state_machine().status(),
-                                         session->compliance_counters());
-        snapshots.push_back({account_id, key});
-        next_keys.emplace(account_id, std::move(key));
+        snapshots.push_back({account_id, td_status_publish_key(session->state_machine().status(),
+                                                               session->compliance_counters())});
     }
     // 先把本轮需要推的推完, 再拆会话 —— 拆掉之后这一轮就没有它的状态可推了 (终态已在
     // disconnect_account_by_id 里推过, 见那里的注释)。
     for (const auto& account_id : publish_changed_accounts(snapshots, account_last_published_)) {
         // 只有合规计数变化时只重推状态帧（计数器在 ext 里，进度帧没变不必重推）。
+        // 本次新键就在 `snapshots` 里（sessions_ 每轮重建），按账户线性找一次即可 ——
+        // 不另建一份 map 复制全部键（账户数是几个，线性查找比重复拷贝 key 更省）。
         bool only_compliance = false;
         if (const auto previous = account_last_published_.find(account_id);
             previous != account_last_published_.end()) {
-            const auto next = next_keys.find(account_id);
-            only_compliance = next != next_keys.end() &&
-                              td_status_only_compliance_changed(previous->second, next->second);
+            const auto next = std::find_if(snapshots.begin(), snapshots.end(),
+                                           [&account_id](const TdSessionStatusSnapshot& snapshot) {
+                                               return snapshot.account_id == account_id;
+                                           });
+            only_compliance = next != snapshots.end() &&
+                              td_status_only_compliance_changed(previous->second, next->key);
         }
         update_status(account_id, /*publish_progress=*/!only_compliance);
     }

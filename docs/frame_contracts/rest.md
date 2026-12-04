@@ -709,10 +709,14 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | `order_count` | int | 报单笔数：**按柜台报文数（一个 leg 算一笔）计**，一笔 AUTO 拆 3 leg 计 3（合规文档 5.2.2 条） |
 | `cancel_count` | int | 撤单笔数：按实际发出的撤单报文（leg）计（合规文档 5.2.2 条） |
-| `duplicate_open_count` / `duplicate_close_count` / `duplicate_cancel_count` | int | 重复报单三类分开计（合规文档 5.2.3 条；文档二口径更宽）：判定键 = 合约 + 买卖方向 + 委托数量 + 委托价格四元组全等，日累计、日切清零。开关关闭时保持 0（该项在风控开关后面） |
+| `duplicate_open_count` / `duplicate_close_count` / `duplicate_cancel_count` | int | 重复报单三类分开计（合规文档 5.2.3 条；文档二口径更宽）：判定键 = 合约 + 买卖方向 + 委托数量 + 委托价格四元组全等（同一父单拆出的多个 leg 之间不算重复，见契约 td-status §2.3），日累计、日切清零。开关关闭期间不再新增（该项在风控开关后面；已累计值不归零） |
 | `totals` | object | 上述五个计数在 `accounts` 上的求和（全在线账户口径） |
 
+**信封语义**：`available` 与降级规则同 §2.9.8；`trading_day` / `online_accounts` 语义同 §2.9.2（无在线账户时 `trading_day` 为 `null`、`online_accounts` 为空数组）；`accounts` 顺序 = `online_accounts` 的顺序（即 `account_id` 升序，§2.9.1 的在线集合口径），`totals` 为 `accounts` 的求和。
+
 **口径（ADR 0070 决策 3，UI 必须标注）**：本端点按**柜台报文数**计，与 §2.9.5 的 `total_orders`（按 `order_id` 父单水位计）**并存且必然不同**——一笔 AUTO 拆 3 leg 时 `total_orders` +1 而 `order_count` +3。不存在「哪个错了」，两个口径服务不同举证（列表行数 vs 报文数）。
+
+**单字段缺失**：`ext.compliance` 对象存在、但其中某个计数键缺失或类型不是整数时，该计数按 0 处理（前向兼容：新老网关混跑时新增字段可能缺失）。`ext.compliance` 整个对象缺失（老网关，无本能力）的账户不出现在 `accounts` 里——「没有数据」与「数据是 0」在协议上可区分。
 
 **数据源与实时性**：计数在 td 网关的账户会话内维护（日切清零），随状态帧 `ext.compliance`（契约 td-status §2.3）推送——计数变化会重新推一帧 `RTN_TD_STATUS`（不重复推进度帧），dzweb 按 `td_status` 镜像读取。因此本端点**不直查交易库**（计数无独立表），与 §2.9.5 的「读 dzweb 内存计数器」同一类读路径（ADR 0043 决策 1/4）。REST 为只读轮询方式；前端如需实时可消费 WS `td_rtn_status` 的 `ext.compliance`。
 

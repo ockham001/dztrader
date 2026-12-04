@@ -208,7 +208,7 @@
 
 - op-based 语义：每个 op 仅修改自身语义范围内的字段；`account_id` 是不可变 key（真实账户号变了就是另一个账户）。
 - **`null` 语义**：`params` 内任何位置出现 `null` 均为校验失败（总则 §8）。
-- 校验失败场景（**params 级**，走四件套）：`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
+- 校验失败场景（**params 级**，走四件套）：`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复；`compliance_thresholds` 任一值为负或类型不是整数）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
 - **解码失败场景（payload 级，不排 RTN）**：payload JSON 解析失败；`op` 缺失或非合法枚举值（含已删除的 `SetAccountCurrency`）。此时整帧无法构成 `TdConfigOpReq`，只有日志 + `NOTIFY_UI` 错误弹窗，前端以 pending 超时兜底——**没有可回滚的旧值，也不存在「回 RTN」的语义**。
 - 失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
 - 持久化必须先于回报（§6）。
@@ -270,6 +270,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 - `account_name`（通用层，dzweb 权威校验；td 侧也自检同一份配置内不重复）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符（ASCII < 0x20 与 `\t\r\n` 非法）；比较前 NFC 规范化、之后字节精确比较（大小写敏感）；与 `account_id` 展平判定唯一。
 - `account_id` **不得等于任何已注册进程名**（`dztraderd` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）：账户级帧的 `instance_id` 就是 `account_id`，与进程级 `instance_id` 共用同一个镜像顶层键空间，同名会让两类实例的 `progress` 域互相覆盖。
 - `frontends` 元素：`address` 非空才注册；无任何 `enabled` 且地址非空的前置时连接请求被拒（WARN + NOTIFY_UI）。
+- **合规监测阈值（§2.2 的 `compliance_thresholds`）**：三个 int 字段均 ≥ 0（负值按「内容非法」拒绝，不静默归 0）。
 - **交易规则（§2.3.1）**：层内阈值 ≥ 0 且 `max_order_value` 有限（非 NaN/inf——非有限值在比较里恒假，等于「配置看着生效却没拦住任何东西」）；`auto_sequence` 元素名只接受 `Open` / `CloseToday` / `CloseYesterday`（未知名字**拒绝**，不得静默丢弃：丢弃会让「配了平今」变成「没配」，而默认顺序方向与它相反），长度 ≤ 3；`product_id` / `instrument_id` 非空、ASCII 可见字符 `0x21`–`0x7E`、分别 ≤ 40 / 80 字节；空条目（每个字段都是「继承」）与「没配」等价，**网关写入时自动删除**（配置 op 的 `rules: null` 或逐字段清空都会删条目），回报里不得出现空条目；文件里手写空条目按「内容非法」致命退出（§6，不静默当作没配）。
 - 接口实现必须显式校验 JSON 类型（`NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT` 会把缺失字段回退默认值、整体 `null` 解码为全默认结构且不抛错），不得依赖解码错误代替本节校验。
 

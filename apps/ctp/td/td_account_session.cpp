@@ -1639,6 +1639,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
         // `ret == 0`（报文真的发出去）之后调用：本地拒单 / 发送失败不是报单笔数。
         // 重复报单判定在模块内部由开关门控（ADR 0070：该项有键构造成本，放在开关后面）。
         emit_compliance_alerts(compliance_.on_order_sent(ComplianceOrderEvent{
+            .order_id = req.order_id,  // 同一父单自己的 leg 之间不算重复（AUTO 拆单）
             .instrument_id = req.instrument_id,
             .direction = leg.direction,
             .volume = leg.volume,
@@ -1648,8 +1649,10 @@ void AccountSession::place_order(const DzOrderReq& req) {
             .is_open = leg.position_effect == DZ_POSITION_EFFECT_OPEN,
         }));
         // 重复撤单的判定键 = 父单四元组（撤单请求本身只带 order_id）。首条 leg 发出成功时
-        // 登记一次即可——父单成立之后才可能被撤。
-        if (sent_legs == 1) {
+        // 登记一次即可——父单成立之后才可能被撤。**开关关闭时不构造这个键**（判定键的构造
+        // 成本放在开关后面，ADR 0070 Consequences）；代价是「关风控期间下的单在开关打开后
+        // 被撤」不参与重复撤单判定（只计数），与「关风控时不做重复检测」同源。
+        if (sent_legs == 1 && risk_ctx.enabled) {
             compliance_.remember_cancel_key(
                 req.order_id, make_compliance_key(req.instrument_id, req.direction, req.volume,
                                                   req.price, it->second.price_tick));

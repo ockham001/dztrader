@@ -69,10 +69,18 @@ inline TdStatusPublishKey td_status_publish_key(const TdStatus& status,
 /// ext 里），进度帧只在状态字段真的变化时推。
 [[nodiscard]] inline bool td_status_only_compliance_changed(const TdStatusPublishKey& before,
                                                             const TdStatusPublishKey& after) {
-    return before.compliance != after.compliance && before.state == after.state &&
-           before.progress_current == after.progress_current && before.date == after.date &&
-           before.login_time == after.login_time &&
-           before.last_error_identity == after.last_error_identity;
+    if (before.compliance == after.compliance) {
+        return false;
+    }
+    // 除 compliance 外的字段用**整键相等**比较（把两边的 compliance 清零）——不要逐字段
+    // 重列一遍：将来给键加字段时，逐字段写法会静默漏掉新字段、把「状态也变了」误判成
+    // 「只有合规变化」，进而少推一帧进度。两拷贝各含几个短 string，仅在 sweep 变化账户上
+    // 发生，代价可忽略。
+    TdStatusPublishKey before_without_compliance = before;
+    TdStatusPublishKey after_without_compliance = after;
+    before_without_compliance.compliance = ComplianceCounters{};
+    after_without_compliance.compliance = ComplianceCounters{};
+    return before_without_compliance == after_without_compliance;
 }
 
 /// 主循环 sweep 的输入：一个会话的 account_id + 当前重推键。

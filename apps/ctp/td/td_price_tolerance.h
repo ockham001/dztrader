@@ -3,8 +3,34 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <optional>
 
 namespace dztrader::ctp {
+
+/// `llround` 入参的宽松上限：2^63 ≈ 9.223e18，取 9.2e18 保证不越界。
+/// 超出后 [c.math.round] 属于域错误，归一函数必须显式拦掉（两个调用方都 `noexcept`）。
+inline constexpr double kMaxTickUnits = 9.2e18;
+
+/// 价格按 tick 大小归一为整数 tick 数（`price / tick` 四舍五入）。
+///
+/// **同一个归一函数供两处共用**：#577 起的 tick 校验（`check_order_risk` 判「是否落在
+/// 网格上」，非有限 / 越界即拒单）与合规重复报单的判定键（#585：价格先归一成整数 tick
+/// 再比较，避免 `double` 相等比较让 ULP 级误差把同一价位判成两个键）。两处各写一遍
+/// `llround(price/tick)` 必然漂移——这正是本仓「同一能力不允许两套实现」的适用范围。
+///
+/// @param price 价格
+/// @param unit 归一单位（tick 大小；调用方保证 > 0）
+/// @return 整数 tick 数；`price/unit` 非有限或超出 `kMaxTickUnits` → `nullopt`
+///   （调用方按各自语义处置：tick 校验拒单，重复检测归 0）
+[[nodiscard]] inline std::optional<std::int64_t> price_to_tick_units(double price,
+                                                                     double unit) noexcept {
+    const double units = price / unit;
+    if (!std::isfinite(units) || std::abs(units) >= kMaxTickUnits) {
+        return std::nullopt;
+    }
+    return std::llround(units);
+}
 
 /// 价格空间的浮点容差：两个价格值是否可视为同一个价 (#577)。
 ///
