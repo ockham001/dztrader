@@ -51,7 +51,7 @@
 
 内存只保留**当日**订单最新态 / 成交去重键 / 每单成交累计 / OrderRef 映射 / 当前持仓与资金；历史只在交易库。登录频率低、当日行量级小，同步装载可消除重放与装载的竞态。热路径**不查数据库**（DB 归 persist Writer 线程与只读查询方独占）；交易库固定本地 SQLite（ADR 0041），无后端切换。镜像在主线程**即时**更新（不等落库），否则 burst 内下一条回报拿旧基准误判。
 
-- **委托（按 leg 比对，ADR 0067 决策 9）**：重放去重基准键 = **leg** 的 `order_ref`（AUTO 拆单后一个父单有 N 条 leg）；与基准对比业务字段（`status`/`volume_traded`）与柜台去重所需内部字段（CTP：`ext` 中的 `update_time`/`volume_canceled`）——集合完全相等 → 忽略（不推/不落/不分配 seq）；不相等 → 防御检查内部时间字段回退（**只在同一 leg 内**成立：后到 leg 的柜台时间早于先发 leg 是正常现象，跨 leg 比较会吞掉真实回报；异常旧数据则吞并告警），否则更新该 leg 槽 + 重算父单聚合（见下「父单聚合与同轮合并推帧」）、flush 时分配 seq + 推 shm + 落库。
+- **委托（按 leg 比对，ADR 0067 决策 9）**：重放去重基准键 = **父单 `order_id` + leg 的 `order_ref`**（CTP 的 `OrderRef` 只在单个会话内唯一，必须带父单维度；AUTO 拆单后一个父单有 N 条 leg）；与基准对比业务字段（`status`/`volume_traded`）与柜台去重所需内部字段（CTP：`ext` 中的 `update_time`/`volume_canceled`）——集合完全相等 → 忽略（不推/不落/不分配 seq）；不相等 → 防御检查内部时间字段回退（**只在同一 leg 内**成立：后到 leg 的柜台时间早于先发 leg 是正常现象，跨 leg 比较会吞掉真实回报；异常旧数据则吞并告警），否则更新该 leg 槽 + 重算父单聚合（见下「父单聚合与同轮合并推帧」）、flush 时分配 seq + 推 shm + 落库。
 - **成交**：`(account_id, date, exchange_id, trade_id)` 存在性 → 已存在忽略；不存在转发 + 落库。`trade_id` 仅交易所内唯一，`exchange_id` 入键消除多交易所同号丢成交。
 - **成交均价（`ORDER_REPORT` 派生字段 avg_price）**：柜台不直接提供（CTP 订单回报无均价），由 td 从成交回报实时累计 `Σ价×量 / Σ量`（**跨该父单的全部 leg**）；每笔成交到达且均价变化时，刷新该订单记录（**新 seq**，与订单行同 seq）并推 `ORDER_REPORT`，不依赖柜台回调顺序；**无成交时帧/DB 值为 0，REST/WS JSON 为 `null`**（序列化与显示精度是视图层语义，ADR 0043）。重启后由登录日装载的当日成交按 `order_id` 聚合重建。DB/帧保留 double 全精度。该字段使 `ORDER_REPORT` **布局变化**——公开面不变量测试（帧大小/字段）须同步更新。
 - **持仓写端（`POSITION_INFO`）为纯增量模型**（[ADR 0049](../adr/0049-position-pure-incremental-no-periodic-query.md)）：登录基准查询（`ReqQryInvestorPosition`）建唯一权威初始值；成交回报增量维护今昨/量/均价；活动平仓挂单（含外部单）本地推导冻结（今仓优先、溢出到昨）。**无周期查询**；**会话不跨交易日**（日切由次日重新登录承载，不在会话内迁 today→yd）。
@@ -100,13 +100,13 @@
 **聚合状态是转移函数，不是纯状态集合映射**（ADR 0067 决策 6）：输入 = 父单当前状态 + 全部 leg 的状态 / 委托量 / 成交量。**终态吸收**：父单一旦进入终态，后续迟到 leg 回报不得把它拉回非终态（登录重放、撤单后的补偿回报都会迟到）。规则如下：
 
 - **满成判据用 Σ成交 vs Σ leg 委托量**（不用父单 `volume`）：部分 leg 从未发出时两者不等，按父单量比会把「全成」错判成「部分成交后终止」；全部 leg 终态且 Σ成交 ≥ Σ leg 委托量 → `AllTraded`。
-- **`Rejected` 不作为 leg 状态融合的输出**：本地拒单（一条 leg 都没发出）直接写父单行，不走融合；`1 leg 成 + 1 leg 柜拒` 的混合结局落 `PartTradedCancelled` 而非「整笔被拒」。但**全部 leg 都被柜台/交易所拒且零成交**的整笔结局落 `Rejected`——否则会显示成「已撤销」，让用户以为有人撤过单。
+- **`Rejected` 不由逐 leg 状态映射产生**：本地拒单（一条 leg 都没发出）直接写父单行，不走融合；`1 leg 成 + 1 leg 柜拒` 的混合结局落 `PartTradedCancelled` 而非「整笔被拒」。**整笔全部 leg 都被柜台/交易所拒且零成交**的结局落 `Rejected`——否则会显示成「已撤销」，让用户以为有人撤过单。这是 ADR 0067 决策 6 的**拍板收窄例外**（2026-12-03 用户拍板，#581 收尾登记；ADR 正文按「Accepted 不修改」保留原句）。
 - 全部 leg 终态且 Σ成交 < Σ leg 委托量（除上条「全部被拒」）：`Σ成交 == 0 → Cancelled`（零成交全撤不是「部分成交后撤销」）；`0 < Σ成交 < Σ leg 委托量 → PartTradedCancelled`（新增终态，枚举末尾，契约 rest §2.9.3）。
 - 还有未终态 leg：`Σ成交 > 0 → PartTraded`；否则「全部 leg 仍 `Submitting` → `Submitting`，其余 → `NotTraded`」。
 
 **同轮合并推帧**（ADR 0067 决策 8）：同一父单在**一个处理轮次**内的多条 leg 变化合并成**一帧** `ORDER_REPORT`——合并键 = 父单 `order_id`，同键只保留最新状态（帧语义是「该父单当前态」，**不是事件流**）；`seq` 与落库都在轮末 flush 时确定，因此恒满足 §2 的两条不变量（shm 帧序 = seq 序、帧与 DB 行同 seq）。**下游不得假设「一条 leg 一帧」**，`ORDER_REPORT` 的到达次数与 leg 数无关。
 
-**重放过滤器按 leg 感知**（ADR 0067 决策 9）：去重基准键 = leg `order_ref`，对比集 `{update_time, volume_traded, volume_canceled, status}`；`update_time` 回退的防御只在同一 leg 内成立（见 §3「委托」条）。未回报的计划 leg 按 `Submitting` / 0 成交参与聚合——否则「3 条 leg 只回了第 1 条且全成」会让父单立刻判 `AllTraded` 并被终态吸收。发单失败回滚的 leg 从计划集移除，不进 Σ leg 委托量。
+**重放过滤器按 leg 感知**（ADR 0067 决策 9）：去重基准键 = 父单 `order_id` + leg 的 `order_ref`，对比集 `{update_time, volume_traded, volume_canceled, status}`；`update_time` 回退的防御只在同一 leg 内成立（见 §3「委托」条）。未回报的计划 leg 按 `Submitting` / 0 成交参与聚合——否则「3 条 leg 只回了第 1 条且全成」会让父单立刻判 `AllTraded` 并被终态吸收。发单失败回滚的 leg 从计划集移除，不进 Σ leg 委托量。
 
 ### 日切
 

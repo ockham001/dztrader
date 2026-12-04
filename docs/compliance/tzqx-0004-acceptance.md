@@ -152,9 +152,9 @@
   | 1 | 交易信息日志截图 | td 交易日志（`td order submitted` / `td rtn trade` / `td cancel submitted`） |
   | 2 | 系统运行信息日志截图 | 进程启动（`start \|`）、登录链（`td connecting` / `td login success` / `td login day loaded`）、心跳告警（`td heartbeat warning`） |
   | 3 | **监测信息**日志截图 | 阈值越限（`td compliance threshold reached`）、暂停/恢复（`td trading paused changed`）、规则变更（`trading rules changed`） |
-  | 4 | 错误提示信息日志截图 | 本地拒绝（`td place_order rejected*`）、柜台错误（`td rsp order insert rejected` 等，含 `error_id` / `error_msg`）、连接失败（`td disconnected` / `td front disconnected`） |
+  | 4 | 错误提示信息日志截图 | 本地拒绝（`td place_order rejected`）、柜台错误（`td rsp order insert rejected` 等，含 `error_id` 与 `error` 原因）、连接失败（`td disconnected` / `td front disconnected`） |
 
-- **关键约束**：四类必须**可分别筛出**并截图——不能混在一起。分类维度 = 日志文件（logger / 进程）+ `level` + `keyword`（`GET /api/logs/content`，前端日志页的 Logger 过滤 / level 过滤 / keyword 搜索），四类各用上表关键字即可单独筛出。
+- **关键约束**：四类必须**可分别筛出**并截图——不能混在一起。分类维度 = 日志文件（logger / 进程）+ `level` + `keyword`（`GET /api/logs/content`，前端日志页的 Logger 过滤 / level 过滤 / keyword 搜索），四类各用上表关键字即可单独筛出；**keyword 是子串匹配、不是通配符匹配**，上表列出的都是日志正文里的原样片段，直接输入即可。
 - **重复报单事件本身没有独立日志行**：重复计数是 `td_status.ext.compliance` 的计数事实，经风控页 S5 的计数截图举证（`GET /api/td/risk/stats`，契约 rest §2.9.14），不在 S11 的日志截图中单列——S11 判据只要求四类记录各一张截图（「包括但不限于」）。
 - **判据**：文档只要求「满足业务追溯需要」，无留存期、无字段格式要求。
 

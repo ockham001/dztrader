@@ -56,7 +56,7 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 
 - 顺序表来自三层配置拍平后的结果（契约 td-config §2.3.1 的 `auto_sequence`，合并顺序合约层 > 品种层 > 全局层 > 出厂默认），出厂默认 `[平昨, 平今, 开仓]`（ADR 0069 决策 4）。
 - 一笔委托最多拆 3 个 leg（平今 / 平昨 / 开仓）；全部 leg 与请求**同方向、同价格、同 `price_type`**，各有独立 `OrderRef` / `RequestID` / 撤单定位坐标（ADR 0067 决策 3）。
-- **塌缩**：合约 `split_today_yd == false`（非 SHFE / INE，装载期按交易所白名单预计算）时四种顺序表一律塌缩成 `[平仓, 开仓]`；不按合约在配置期校验（否则全局层无法给所有品种写同一条配置）。
+- **塌缩**：合约 `split_today_yd == false`（非 SHFE / INE，装载期按交易所白名单预计算）时，含平仓元素的顺序表塌缩成 `[平仓, 开仓]`；合法的「只有开仓」顺序表（空前缀）没有平仓元素，**不额外生成平仓 leg**（塌缩前后都只有一笔开仓）。不按合约在配置期校验（否则全局层无法给所有品种写同一条配置）。
 - **补开仓**：顺序表必须以 `Open` 结尾，未平完的量由表尾开仓接住（卖 10 手、可平 3 手 → 平 3 + 开 7）；不存在「部分平仓后拒单」这条分支。
 - **市价单 / FAK / FOK 走同一套解析**，每条 leg 继承请求的 `price_type`。
 - **显式开平标志完全不经过 AUTO 规则**：`Open` / `Close` / `CloseToday` / `CloseYesterday` 直通为单 leg（ADR 0069 决策 12）；显式 `CloseToday` 发到不支持今昨的合约上仍原样发送（柜台权威语义，由柜台静默转普通平仓），本平台不拦截、不改写。
@@ -67,9 +67,9 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
 - 组合 / 套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计，拆单会得出「全部开仓」的错误结论；
 - 期权合约；
 - TAS 合约；
-- 未识别产品类型（含本平台未映射的柜台产品类型）。
+- 未识别产品类型（含本平台已识别但 AUTO 不支持的其他类型，如现货 / 股票 / ETF，与未映射的柜台产品类型）。
 
-此外「未识别开平枚举 / 未就绪 / 未知合约 / AUTO 顺序表非法 / 规划为空」同样本地拒单——它们是**正确性防线**（不能把错单发出去），与风控开关无关（契约 td-risk-reject）。
+此外「未识别开平枚举 / 未就绪 / 未知合约 / AUTO 顺序表非法 / 规划为空」同样本地拒单——它们是**正确性防线**（不能把错单发出去），与风控开关无关（拒单分类见契约 rest §2.9.12「拒单的两条路径」）。
 
 **父单 `position_effect` 保留用户传入值**（ADR 0067 决策 2 / ADR 0069 Consequences）：父单行与 `DzOrderReport.position_effect` 对外保留请求里的 `Auto`，**不是**某条 leg 的真实开平。leg 的真实开平属 td 内部事实，只落 `orders.ext`：多 leg 父单的 `orders.ext.legs[].effect`，以及单值兼容键 `orders.ext.leg_position_effect`（表示主 leg）——供冻结推导、重启恢复与重放使用，不对外暴露。
 
