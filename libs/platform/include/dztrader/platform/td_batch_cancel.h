@@ -1,21 +1,24 @@
 #ifndef DZTRADER_PLATFORM_TD_BATCH_CANCEL_H_
 #define DZTRADER_PLATFORM_TD_BATCH_CANCEL_H_
 
-// 批量撤单 payload（帧 DZ_FRAME_TD_BATCH_CANCEL_REQ / DZ_FRAME_TD_BATCH_CANCEL_RSP，
-// 契约 td-order「批量撤单」）: 两帧均为无 instance_id 的 DzExtFrameHeader JSON ext 帧，
-// 事件通道广播，接收方按 payload account_id 过滤。
-//
-// 为什么需要 RSP（而不是像手工撤单那样纯 fire-and-forget）：合规文档 5.5.2 条的留证物要求
-// 「已受理 n 笔 / 已跳过 m 笔」，而「跳过」的判据（leg 已终态）只在 td 进程内
-// （`ReportFilter` 的 leg 槽状态），dzweb 读不到。没有 RSP 就只能二选一：让 dzweb 按库里
-// 的父单聚合状态自己猜（会漏掉「父单未终态但个别 leg 已终态」这个真实形态，而恰恰是它让
-// 返回值对不上），或者只回 `{ok:true}` 不给计数（达不到 §5.5.2 的留证物要求）。
-//
-// 关联键是 `request_id`：dzweb 生成、td 原样回传。**不复用 order_id**——批量撤单不涉及
-// 单一委托，且 order_id 是全局唯一的父单编号，拿它当请求标识会与委托编号空间混淆。
-//
-// 字段 schema 的真相源是契约 td-order；改动必须同步契约与
-// libs/platform/tests/td_batch_cancel_test.cpp 的 GoldenJson 断言。
+/**
+ * @file td_batch_cancel.h
+ * @brief 批量撤单 payload（帧 `DZ_FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`，契约 td-order
+ *        「批量撤单」）：两帧均为无 `instance_id` 的 `DzExtFrameHeader` JSON ext 帧，
+ *        事件通道广播，接收方按 payload `account_id` 过滤。
+ *
+ * 为什么需要 RSP（而不是像手工撤单那样纯 fire-and-forget）：合规文档 5.5.2 条的留证物要求
+ * 「已受理 n 笔 / 已跳过 m 笔」，而「跳过」的判据（leg 已终态）只在 td 进程内
+ * （`ReportFilter` 的 leg 槽状态），dzweb 读不到。没有 RSP 就只能二选一：让 dzweb 按库里
+ * 的父单聚合状态自己猜（会漏掉「父单未终态但个别 leg 已终态」这个真实形态，而恰恰是它让
+ * 返回值对不上），或者只回 `{ok:true}` 不给计数（达不到 §5.5.2 的留证物要求）。
+ *
+ * 关联键是 `request_id`：dzweb 生成、td 原样回传。**不复用 order_id**——批量撤单不涉及
+ * 单一委托，且 order_id 是全局唯一的父单编号，拿它当请求标识会与委托编号空间混淆。
+ *
+ * 字段 schema 的真相源是契约 td-order；改动必须同步契约与
+ * libs/platform/tests/td_batch_cancel_test.cpp 的 GoldenJson 断言。
+ */
 
 #include <cstdint>
 #include <string>

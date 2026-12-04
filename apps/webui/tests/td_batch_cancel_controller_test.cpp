@@ -286,7 +286,6 @@ TEST_F(TdBatchCancelControllerTest, UnknownAccountIsNotFound) {
 
 TEST_F(TdBatchCancelControllerTest, DomainNotWiredIsServiceUnavailable) {
     // 装配故障（非客户端可修正）→ 503，不冒充「账户离线」。
-    rebuild_ctrl();
     ctrl_ = make_ctrl(/*domain=*/nullptr);
     auto resp = invoke_admin();
     ASSERT_NE(resp, nullptr);
