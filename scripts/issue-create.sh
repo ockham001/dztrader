@@ -11,13 +11,16 @@
 #       --label ready-for-agent
 #   ./scripts/issue-create.sh --title "..." --body-file child.md --parent 491 --blocked-by 490
 #   ./scripts/issue-create.sh --title "..." --body $'## 验收标准\n\n- [ ] x\n\n## 拍板记录\n\n- **合并授权**：auto\n'
+#   ./scripts/issue-create.sh --label wayfinder:map --no-guard --title "..." --body-file ...
+#       # --no-guard：仅非实现类 issue（wayfinder 地图 / 票等本就没有拍板记录与 AC 的决策产物）；
+#       #   实现票 / 复盘硬化票**不得**使用（它会跳过下面的正文守卫，并打印提醒）。
 #   ./scripts/issue-create.sh --template     # 打印默认模板（含拍板记录 / AC / 关单纪律）
 #   ./scripts/issue-create.sh --selftest
 #
 # 行为:
 #   1) `--body-file <path>` / `--body <text>` 二选一；`--title` 必填
 #   2) 正文校验复用 `python3 scripts/check_ledger.py --validate-body`（与 R4 同口径的
-#      单一实现）：非空 `## 拍板记录` + 至少一条 `- [ ]` AC
+#      单一实现）：非空 `## 拍板记录` + 至少一条 `- [ ]` AC；`--no-guard` 例外跳过
 #   3) 通过才 `gh issue create --title ... --body-file ... "$@"`（其余参数原样透传：
 #      `--label` / `--parent` / `--blocked-by` / `--assignee` 等）
 #   4) 失败 → exit 1，并打印默认模板（含「## 拍板记录」与「验收标准」两段）
@@ -165,6 +168,16 @@ FAKE_GH
         --title "chore: selftest issue" \
         --body $'## 验收标准\n\n- [ ] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n'
 
+    # --no-guard：非实现类 issue（wayfinder 地图 / 票）显式跳过正文守卫并打印提醒。
+    _case "--no-guard → 跳过正文守卫仍建 issue" 0 1 \
+        --title "wayfinder: selftest map" --body-file "$tmp/no-ledger-body.md" --no-guard
+    if grep -q "body guard skipped" "$tmp/err"; then
+        echo "selftest ok [--no-guard 打印跳过提醒]"
+    else
+        echo "selftest FAIL [--no-guard 必须打印跳过提醒（防止实现票误用）]" >&2
+        fails=$((fails + 1))
+    fi
+
     [ "$fails" -eq 0 ] || {
         echo "selftest FAILED: $fails case(s)" >&2
         return 1
@@ -178,6 +191,7 @@ BODY_FILE=""
 BODY_TEXT=""
 SELFTEST=0
 TEMPLATE=0
+NO_GUARD=0
 PASSTHRU=()
 
 while [ $# -gt 0 ]; do
@@ -203,6 +217,10 @@ while [ $# -gt 0 ]; do
             ;;
         --template)
             TEMPLATE=1
+            shift
+            ;;
+        --no-guard)
+            NO_GUARD=1
             shift
             ;;
         -h|--help)
@@ -257,7 +275,10 @@ command -v "$GH_BIN" >/dev/null 2>&1 || die "gh not found: $GH_BIN (install gh o
 PY="$(resolve_python)" || exit $?
 
 # 正文守卫（#617）：与 check_ledger.py R4 同一份判据——非空拍板记录 + 至少一条 AC。
-if ! "$PY" "$LEDGER_CHECK" --validate-body "$BODY_FILE"; then
+# `--no-guard` 只给非实现类 issue（wayfinder 地图 / 票）：显式跳过并打印提醒，防止误用。
+if [ "$NO_GUARD" -eq 1 ]; then
+    echo "issue-create: body guard skipped by --no-guard; only for non-implementation issues" >&2
+elif ! "$PY" "$LEDGER_CHECK" --validate-body "$BODY_FILE"; then
     echo "error: issue body rejected; use the template below and fill the 拍板记录 + 验收标准 sections" >&2
     echo "----" >&2
     issue_template >&2

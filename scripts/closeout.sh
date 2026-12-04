@@ -45,8 +45,9 @@
 #
 # 退出码: 0=完成（PR 已建/复用；授权 auto 且未 --no-merge 时已 arm）；
 #         1=台账 / 授权 / 验证标记 / PR 守卫拒绝（未 push 或未建 PR）；
-#         2=参数或环境错误（缺依赖 / 分支不匹配 / 缺 PR 正文 / 脏工作区）；
-#         3=push 被 push-ticket 拒绝（scope / 标记 / md-lock）或 auto-merge 不可用；
+#         2=参数或环境错误（缺依赖 / 分支不匹配 / 缺 PR 正文 / 脏工作区 / gh 查询失败）；
+#         3=push 被 push-ticket 拒绝（scope / 标记 / md-lock）或 auto-merge 未启用（PR 未创建）；
+#         4=PR 已创建但 arm auto-merge 失败（PR 有效，按提示手动 arm）；
 #         其余=子命令原样退出码
 
 set -uo pipefail
@@ -58,6 +59,7 @@ PUSH_TICKET="$ROOT/scripts/push-ticket.sh"
 PR_CREATE="$ROOT/scripts/pr-create.sh"
 REVIEW_MARKER="$ROOT/scripts/review_marker.py"
 SUBJECT_CHECK="$ROOT/scripts/check_commit_subject.py"
+BRANCH_CHECK="$ROOT/scripts/check_branch_name.py"
 DEFAULT_AXES=(standards spec)
 
 GH_BIN="${GH:-gh}"
@@ -123,7 +125,10 @@ case "${1:-}/${2:-}" in
         esac
         ;;
     pr/create) echo "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
-    pr/merge) echo "auto-merge armed" ;;
+    pr/merge)
+        if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
+        echo "auto-merge armed"
+        ;;
     repo/view) printf "ockham001/dztrader\n" ;;
     api/*) printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}" ;;
     run/list) : ;;
@@ -163,7 +168,8 @@ FAKE_GIT
     # 脚本副本：closeout 以自身路径推导 ROOT，所以整套依赖都要在临时仓库里。
     local dep
     for dep in closeout.sh check_ledger.py push-ticket.sh check-push-scope.sh \
-        review_marker.py md_lock_marker.py pr-create.sh check_commit_subject.py; do
+        review_marker.py md_lock_marker.py pr-create.sh check_commit_subject.py \
+        check_branch_name.py; do
         cp "$ROOT/scripts/$dep" "$repo/scripts/$dep"
     done
     chmod +x "$repo/scripts/"*.sh
@@ -229,6 +235,7 @@ FAKE_GIT
     SE_PR_NUMBER=""
     SE_PR_ARMED="false"
     SE_ALLOW_AUTO_MERGE="true"
+    SE_FAKE_GH_MERGE_RC=""
 
     _se_run() {
         _se_clear
@@ -244,6 +251,7 @@ FAKE_GIT
             [ -n "$SE_PR_NUMBER" ] && export FAKE_GH_PR_NUMBER="$SE_PR_NUMBER"
             [ -n "$SE_PR_ARMED" ] && export FAKE_GH_PR_ARMED="$SE_PR_ARMED"
             [ -n "$SE_ALLOW_AUTO_MERGE" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$SE_ALLOW_AUTO_MERGE"
+            [ -n "$SE_FAKE_GH_MERGE_RC" ] && export FAKE_GH_MERGE_RC="$SE_FAKE_GH_MERGE_RC"
             bash "$repo/scripts/closeout.sh" "$@"
         ) >"$tmp/out" 2>"$tmp/err"
     }
@@ -319,11 +327,25 @@ FAKE_GIT
 
     # ---- --no-merge / manual 授权：只建 PR 不 arm（AC）------------------------
     SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER=""
     _se_write_markers
     _se_case "--no-merge → 只建 PR" 0 1 1 0 --no-merge "${PR_ARGS[@]}"
     SE_ISSUE_JSON="issue-manual.json"
     _se_write_markers
     _se_case "manual 授权 → 只建 PR 不 arm" 0 1 1 0 "${PR_ARGS[@]}"
+
+    # 新建 PR 但 arm 失败（pr-create exit 4）：PR 已创建、回显编号、不再重复 arm。
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_FAKE_GH_MERGE_RC=1
+    _se_write_markers
+    _se_case "新建 PR arm 失败 → exit 4 且回显 PR" 4 1 1 1 "${PR_ARGS[@]}"
+    SE_FAKE_GH_MERGE_RC=""
+    if grep -q "已创建，但 arm" "$tmp/err" && grep -q "gh pr merge 1" "$tmp/err"; then
+        echo "selftest ok [arm 失败的补救文案含 PR 号]"
+    else
+        echo "selftest FAIL [arm 失败必须回显已建 PR 号与手动 arm 命令]" >&2
+        fails=$((fails + 1))
+    fi
 
     # ---- --dry-run：打印动作但不产生写操作 -------------------------------------
     SE_ISSUE_JSON="issue-auto.json"
@@ -336,6 +358,16 @@ FAKE_GIT
         echo "selftest FAIL [--dry-run 必须打印 push/PR/merge 计划]" >&2
         fails=$((fails + 1))
     fi
+    # --dry-run 与 --no-merge 同用时不得再打印 arm 计划（否则与「NOT armed」自相矛盾）。
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_write_markers
+    _se_case "--dry-run --no-merge → 不打印 arm 计划" 0 0 0 0 --dry-run --no-merge "${PR_ARGS[@]}"
+    if grep -q "gh pr merge" "$tmp/out"; then
+        echo "selftest FAIL [--dry-run --no-merge 不得打印 gh pr merge 计划]" >&2
+        fails=$((fails + 1))
+    else
+        echo "selftest ok [--dry-run --no-merge 不打印 arm 计划]"
+    fi
 
     # ---- 可重入：已有 PR 复用编号 / 已 arm 跳过 --------------------------------
     SE_ISSUE_JSON="issue-auto.json"
@@ -345,6 +377,11 @@ FAKE_GIT
     _se_case "已有 PR → 复用编号并 arm" 0 1 0 1 "${PR_ARGS[@]}"
     SE_PR_ARMED="true"
     _se_case "auto-merge 已 arm → 跳过" 0 1 0 0 "${PR_ARGS[@]}"
+    # 复用 PR 时仓库未开 auto-merge → exit 3（PR 未创建路径的提示不同）。
+    SE_PR_ARMED="false"
+    SE_ALLOW_AUTO_MERGE="false"
+    _se_case "复用 PR 且 allow_auto_merge=false → exit 3" 3 1 0 0 "${PR_ARGS[@]}"
+    SE_ALLOW_AUTO_MERGE="true"
     SE_PR_NUMBER=""
     SE_PR_ARMED="false"
 
@@ -486,7 +523,7 @@ git rev-parse --show-toplevel >/dev/null 2>&1 || die "not a git repository: $ROO
 
 PY="$(resolve_python)" || exit $?
 command -v "$GH_BIN" >/dev/null 2>&1 || die "gh not found: $GH_BIN (install gh or set GH)"
-for dep in "$LEDGER_CHECK" "$PUSH_TICKET" "$PR_CREATE" "$REVIEW_MARKER" "$SUBJECT_CHECK"; do
+for dep in "$LEDGER_CHECK" "$PUSH_TICKET" "$PR_CREATE" "$REVIEW_MARKER" "$SUBJECT_CHECK" "$BRANCH_CHECK"; do
     [ -f "$dep" ] || die "missing dependency: $dep"
 done
 [ -z "$CLOSE_COMMENT_FILE" ] || [ -f "$CLOSE_COMMENT_FILE" ] ||
@@ -499,9 +536,14 @@ if [ -z "$BRANCH" ]; then
 elif [ "$BRANCH" != "$CURRENT_BRANCH" ]; then
     die "--head $BRANCH differs from the current branch $CURRENT_BRANCH; check out the ticket branch first"
 fi
-if ! printf '%s' "$BRANCH" | grep -qE "^(feat|fix|docs|test|chore|ci|refactor|perf|style|build)/issue-${ISSUE}-[A-Za-z0-9._-]+$"; then
-    die "branch '$BRANCH' does not match '<type>/issue-$ISSUE-<slug>'; closeout only pushes the ticket branch"
+# 分支名格式复用 check_branch_name.py（与 setup 早检、AGENTS 约定同一实现，不在这里
+# 重写一套正则）；票号归属（分支必须是**本票**的）另判。
+if ! "$PY" "$BRANCH_CHECK" --branch "$BRANCH"; then
+    die "branch name check failed; closeout only pushes the ticket branch (see above)"
 fi
+BRANCH_ISSUE="$(printf '%s' "$BRANCH" | sed -n 's#^[a-z]*/issue-\([0-9][0-9]*\)-.*#\1#p')"
+[ "$BRANCH_ISSUE" = "$ISSUE" ] ||
+    die "branch '$BRANCH' belongs to issue #$BRANCH_ISSUE, not #$ISSUE"
 
 # --review-axes：逗号分隔，逐轴复用 review_marker.py 的 axis 口径（[a-z][a-z0-9_-]*）。
 AXES=()
@@ -664,15 +706,17 @@ fi
 # [6/6] PR + 合并：已有 PR 复用；缺失则 pr-create.sh；授权 auto 则 arm auto-merge
 # ---------------------------------------------------------------------------
 echo "[6/6] PR 与合并"
+CREATED_PR=0
+MERGE_ARMED_BY_CREATE=0
 if [ -z "$EXISTING_PR" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
         echo "closeout: plan: $PR_CREATE --title \"$PR_TITLE\" --body-file \"$PR_BODY_FILE\" \\"
         if [ "$AUTHORIZATION" = "auto" ] && [ "$NO_MERGE" -eq 0 ]; then
             echo "closeout:         --issue $ISSUE --auto-merge --base $BASE --head $BRANCH"
+            echo "closeout: plan: gh pr merge <new-pr> --auto --squash"
         else
             echo "closeout:         --base $BASE --head $BRANCH"
         fi
-        echo "closeout: plan: gh pr merge <new-pr> --auto --squash"
     else
         create_args=(--title "$PR_TITLE" --body-file "$PR_BODY_FILE" --base "$BASE" --head "$BRANCH")
         if [ "$AUTHORIZATION" = "auto" ] && [ "$NO_MERGE" -eq 0 ]; then
@@ -680,51 +724,76 @@ if [ -z "$EXISTING_PR" ]; then
         fi
         create_out="$("$PR_CREATE" "${create_args[@]}")"
         create_rc=$?
-        if [ "$create_rc" -ne 0 ]; then
-            printf '%s\n' "$create_out"
-            if [ "$create_rc" -eq 3 ]; then
-                echo "closeout: refused at step 6/6 (auto-merge): PR 未创建，仓库未开 allow_auto_merge" >&2
-                echo "closeout:   Settings -> General -> Allow auto-merge 打开后重跑" >&2
-                exit 3
-            fi
-            exit "$create_rc"
-        fi
         printf '%s\n' "$create_out"
         PR_NUMBER="$(printf '%s\n' "$create_out" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | tail -n 1)"
-        [ -n "$PR_NUMBER" ] || die "cannot parse the PR number from pr-create.sh output"
+        case "$create_rc" in
+            0)
+                CREATED_PR=1
+                [ -n "$PR_NUMBER" ] || die "cannot parse the PR number from pr-create.sh output"
+                if [ "$AUTHORIZATION" = "auto" ] && [ "$NO_MERGE" -eq 0 ]; then
+                    MERGE_ARMED_BY_CREATE=1
+                fi
+                ;;
+            3)
+                echo "closeout: refused at step 6/6 (auto-merge): PR 未创建，仓库未开 allow_auto_merge" >&2
+                echo "closeout:   Settings -> General -> Allow auto-merge 打开后重跑 ./scripts/closeout.sh $ISSUE" >&2
+                exit 3
+                ;;
+            4)
+                echo "closeout: PR #${PR_NUMBER:-?} 已创建，但 arm auto-merge 失败（PR 本身有效）" >&2
+                echo "closeout:   修完上面的错误后手动 arm：gh pr merge ${PR_NUMBER:-<pr>} --auto --squash" >&2
+                exit 4
+                ;;
+            *)
+                exit "$create_rc"
+                ;;
+        esac
     fi
+else
+    PR_NUMBER="$EXISTING_PR"
 fi
 
 if [ "$AUTHORIZATION" = "manual" ] || [ "$NO_MERGE" -eq 1 ]; then
     reason="authorization=manual"
     [ "$NO_MERGE" -eq 1 ] && reason="--no-merge"
     echo "closeout: auto-merge NOT armed ($reason); review and merge the PR yourself"
+elif [ "$DRY_RUN" -eq 1 ]; then
+    # 新 PR 的 arm 由 pr-create 完成（上面已打印计划）；复用 PR 才在 closeout 里 arm。
+    if [ -n "$EXISTING_PR" ]; then
+        echo "closeout: plan: $GH_BIN pr merge $EXISTING_PR --auto --squash"
+    fi
+elif [ "$MERGE_ARMED_BY_CREATE" -eq 1 ]; then
+    echo "closeout: auto-merge armed on PR #$PR_NUMBER by pr-create.sh"
 else
-    if [ "$DRY_RUN" -eq 1 ]; then
-        echo "closeout: plan: $GH_BIN pr merge ${EXISTING_PR:-<new-pr>} --auto --squash"
+    # 复用已有 PR 的重入路径：确保 auto-merge 已 arm。这是 closeout 的**独立职责**
+    # （新建 PR 的 allow_auto_merge 校验与 arm 全部交给 pr-create，不在这里复制一份）。
+    if ! armed_out="$("$GH_BIN" pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>&1)"; then
+        echo "error: cannot query auto-merge state for PR #$PR_NUMBER" >&2
+        printf '%s\n' "$armed_out" >&2
+        exit 2
+    fi
+    if [ "$armed_out" = "true" ]; then
+        echo "closeout: auto-merge already armed on PR #$PR_NUMBER"
     else
-        armed="$("$GH_BIN" pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || true)"
-        if [ "$armed" = "true" ]; then
-            echo "closeout: auto-merge already armed on PR #$PR_NUMBER"
-        else
-            owner_repo="$("$GH_BIN" repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
-            if [ -z "$owner_repo" ]; then
-                echo "error: cannot resolve repository for the allow_auto_merge check" >&2
-                exit 2
-            fi
-            allow_auto_merge="$("$GH_BIN" api "repos/$owner_repo" --jq .allow_auto_merge 2>/dev/null || true)"
-            if [ "$allow_auto_merge" != "true" ]; then
-                echo "closeout: auto-merge is disabled for $owner_repo (allow_auto_merge=false)" >&2
-                echo "closeout:   enable Settings -> General -> Allow auto-merge, then re-run" >&2
-                exit 3
-            fi
-            if ! "$GH_BIN" pr merge "$PR_NUMBER" --auto --squash; then
-                echo "closeout: failed to arm auto-merge on PR #$PR_NUMBER; fix the error above" >&2
-                echo "closeout:   then run: gh pr merge $PR_NUMBER --auto --squash" >&2
-                exit 3
-            fi
-            echo "closeout: auto-merge armed on PR #$PR_NUMBER"
+        owner_repo="$("$GH_BIN" repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+        [ -n "$owner_repo" ] || die "cannot resolve repository for the allow_auto_merge check"
+        # gh api 失败是环境/权限问题，**不能**折算成「仓库未开 auto-merge」。
+        if ! allow_out="$("$GH_BIN" api "repos/$owner_repo" --jq .allow_auto_merge 2>&1)"; then
+            echo "error: cannot read allow_auto_merge for $owner_repo" >&2
+            printf '%s\n' "$allow_out" >&2
+            exit 2
         fi
+        if [ "$allow_out" != "true" ]; then
+            echo "closeout: auto-merge is disabled for $owner_repo (allow_auto_merge=false)" >&2
+            echo "closeout:   enable Settings -> General -> Allow auto-merge, then re-run" >&2
+            exit 3
+        fi
+        if ! "$GH_BIN" pr merge "$PR_NUMBER" --auto --squash; then
+            echo "closeout: failed to arm auto-merge on PR #$PR_NUMBER (the PR itself is valid)" >&2
+            echo "closeout:   fix the error above, then run: gh pr merge $PR_NUMBER --auto --squash" >&2
+            exit 4
+        fi
+        echo "closeout: auto-merge armed on PR #$PR_NUMBER"
     fi
 fi
 

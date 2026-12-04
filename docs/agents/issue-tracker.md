@@ -66,7 +66,7 @@ spec 正文里的「决策」清单若复述某份 ADR 的决策，**引用 ADR 
 
 **地图**是一个 issue、**票**是它的子 issue。
 
-- **地图**：单个 issue，标签 `wayfinder:map`，正文承载 Notes / Decisions-so-far / Fog。`gh issue create --label wayfinder:map` —— **例外说明**：wayfinder 地图 / 票是决策产物（没有 `## 拍板记录` 与 AC），不走 `issue-create.sh` 的正文守卫；该守卫只面向实现类 issue。
+- **地图**：单个 issue，标签 `wayfinder:map`，正文承载 Notes / Decisions-so-far / Fog。用 `./scripts/issue-create.sh --label wayfinder:map --no-guard ...` —— **例外说明**：wayfinder 地图 / 票是决策产物（没有 `## 拍板记录` 与 AC），`--no-guard` 显式跳过正文守卫并打印提醒；实现类 issue 不得使用该参数。
 - **子票**：作为地图的 GitHub sub-issue 关联；标签 `wayfinder:<type>`（`research`/`prototype`/`grilling`/`task`）；被认领后指派给执行者。**地图与票只带 `wayfinder:*` 标签，不贴 `ready-for-agent` 一类分诊标签**——它们产出的是决策，不是可开工实现
 - **阻塞**：见上面「约定操作」的**阻塞边**（原生 dependencies，不另走一套）
 - **关掉阻塞者不是删除依赖边**：边保留；`blocked_by` 只统计**未关闭**的阻塞者，所以阻塞票一关，子票就自动从 0 → 可开工（别理解成有人手工解除了阻塞）

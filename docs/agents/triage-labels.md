@@ -17,7 +17,7 @@
 - **`ready-for-agent` 前置**：spec **无未拍板项**；有未拍板项时先拍板，并把决策写进 issue 正文——不要等实现会话中途再问。
 - **`/implement` 遇 `needs-triage`**：先跑决策清单（列出待拍板项 → 问用户 → 把决策写回 issue 正文 → 换标签），不要边实现边等拍板（#203 等人工决策 79 min，占该票墙钟 30%）。
 - **开票只用 `./scripts/issue-create.sh`**（#617）：它在 `gh issue create` 之前校验正文必须有**非空 `## 拍板记录`** + **至少一条 `- [ ]` AC**，缺则拒绝并打印模板。裸 `gh issue create` 不再作为正常路径（#574–#588 波 13 张实现票 11 张正文缺该段，收尾只能退回提问）。
-- **机器可读的合并授权**：`## 拍板记录` 里写 `- **合并授权**：auto`（CI 绿 + 双轴审查通过即合并关单，**默认**）或 `- **合并授权**：manual`（对应「先不合并，PR 留给我审」）。`scripts/closeout.sh` 读这个 token 决定是否 arm auto-merge；free-text 授权会被判成「无法识别」并拒绝收尾。
+- **机器可读的合并授权**：`## 拍板记录` 里写 `- **合并授权**：auto`（CI 绿 + 双轴审查通过即合并关单，**默认**）或 `- **合并授权**：manual`（对应「先不合并，PR 留给我审」）。`scripts/closeout.sh` 读这个 token 决定是否 arm auto-merge。旧式条件式叙述（如「CI 绿 + 双轴审查通过即合并关单」）兼容判 `auto`，**无法识别的 free-text 才拒绝**（`check_ledger.py --authorization` 的口径）。
 - **R4 报警不是开工阻塞**：`python3 scripts/check_ledger.py --issue <n>` 报缺段时，**开工前问一次**合并授权（用户刚发 `/implement`，在线概率最高），或直接补写该段；**禁止拖到 PR 创建后再问**（#617 复盘：#574–#588 夜间四票的 ask 合计 45.7 ks = 74% 墙钟）。可复制模板：
 
 ```markdown

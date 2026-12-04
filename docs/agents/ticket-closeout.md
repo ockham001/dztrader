@@ -179,8 +179,8 @@ GitHub 的 closing keyword 要求关键字后紧跟空白/冒号再接 `#N`，�
 #314 `Closes #302`、#315 `Closes #303` 三个 PR 都犯了，#301 的关闭评论因此事后补发）。
 正文守卫由 `.github/workflows/pr-body.yml` 强制（调 `scripts/check_commit_subject.py
 --pr-body-file`，与 R3 共用同一个 closing-keyword 正则）；**本仓的正常路径已把它前移到
-`closeout.sh` 第 3 步**（内部调 `scripts/pr-create.sh`）：标题 + 正文两道守卫全绿才 push / 建 PR，
-失败则拒绝且**不 push**。手工预检仍可单独跑：
+`closeout.sh` 第 3 步**（直接跑 `check_commit_subject.py`；第 6 步建 PR 时 `pr-create.sh` 会再校验一次）：
+标题 + 正文全绿才 push，失败则拒绝且**不 push**。手工预检仍可单独跑：
 `python3 scripts/check_commit_subject.py --pr-body-file <body 文件>`。**两处都要避免**：
 正文写 `Closes #N` / `Fixes #N` / `Resolves #N` 一族，或干脆不写票号（PR 标题已带 `(#<issue>)`，`check-push-scope.sh` 看的是 commit subject）。
 

@@ -28,11 +28,14 @@
 #   4) 两道守卫全绿才 `gh pr create --title ... --body-file ... "$@"`（其余参数原样透传，
 #      gh 输出直通）；`--auto-merge` 时创建后用 gh 输出里的 PR 编号 arm。
 #   5) 任一守卫失败 → exit 1 且**不调用 gh pr create**（--selftest 覆盖）；auto-merge 未启用
-#      → exit 3（PR 已创建，但未 arm；按提示开设置后重跑 `gh pr merge <pr> --auto --squash`）。
+#      → exit 3（**PR 未创建**；按提示开设置后重跑）；PR 已创建但 arm 失败 → exit 4
+#      （按提示手动 `gh pr merge <pr> --auto --squash`，PR 本身有效）。
 #
 # 退出码: 0=PR 已创建（需要时已 arm auto-merge）; 1=守卫失败 / 授权无法识别;
 #         2=参数/环境错误（含缺 gh / 缺校验脚本 / --auto-merge 缺 --issue）;
-#         3=auto-merge 未启用（仓库设置 allow_auto_merge=false）; 其余=gh pr create 的原样退出码
+#         3=auto-merge 未启用（仓库设置 allow_auto_merge=false，PR 未创建）;
+#         4=PR 已创建但 arm auto-merge 失败（PR 有效，按提示手动 arm）;
+#         其余=gh pr create 的原样退出码
 #
 # 环境变量: GH（默认 gh，与 wait-ci.sh 一致；selftest 用假 gh）。
 #           PATH 里的假 gh 同时覆盖 check_ledger.py 的 gh 调用（--auto-merge 用）。
@@ -87,7 +90,10 @@ case "${1:-}/${2:-}" in
     repo/view) printf "ockham001/dztrader\n" ;;
     api/*) printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}" ;;
     pr/create) echo "https://example.invalid/pull/1" ;;
-    pr/merge) echo "auto-merge armed" ;;
+    pr/merge)
+        if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
+        echo "auto-merge armed"
+        ;;
 esac
 exit "${FAKE_GH_RC:-0}"
 '
@@ -106,6 +112,7 @@ selftest_run() {
         [ -n "$issue_json" ] && export FAKE_GH_ISSUE_JSON="$SELFTEST_TMP/$issue_json"
         [ -n "$allow" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$allow"
         [ -n "${SELFTEST_FAKE_GH_RC:-}" ] && export FAKE_GH_RC="$SELFTEST_FAKE_GH_RC"
+        [ -n "${SELFTEST_FAKE_GH_MERGE_RC:-}" ] && export FAKE_GH_MERGE_RC="$SELFTEST_FAKE_GH_MERGE_RC"
         "$SCRIPT" "$@"
     ) >"$SELFTEST_TMP/out" 2>"$SELFTEST_TMP/err"
 }
@@ -240,6 +247,14 @@ run_selftest() {
         echo "selftest FAIL [未开 auto-merge 的错误必须指向 Settings → Allow auto-merge]" >&2
         fails=$((fails + 1))
     fi
+
+    SELFTEST_ISSUE_JSON="issue-auto.json"
+    SELFTEST_ALLOW_AUTO_MERGE="true"
+    SELFTEST_FAKE_GH_MERGE_RC=1
+    selftest_case "arm 失败 → PR 已创建但 exit 4" 4 "create" 1 \
+        --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    SELFTEST_FAKE_GH_MERGE_RC=""
 
     SELFTEST_ISSUE_JSON=""
     SELFTEST_ALLOW_AUTO_MERGE=""
@@ -396,9 +411,9 @@ if [ "$AUTO_MERGE" -eq 1 ] && [ "$MERGE_AUTHORIZATION" = "auto" ]; then
         exit 1
     fi
     if ! "$GH_BIN" pr merge "$pr_number" --auto --squash; then
-        echo "error: failed to arm auto-merge on PR #$pr_number; fix the error above, then run:" >&2
-        echo "       gh pr merge $pr_number --auto --squash" >&2
-        exit 3
+        echo "error: failed to arm auto-merge on PR #$pr_number (the PR itself is created and valid)" >&2
+        echo "       fix the error above, then run: gh pr merge $pr_number --auto --squash" >&2
+        exit 4
     fi
     echo "pr-create: auto-merge armed on PR #$pr_number (merges when CI green + review converged)"
 fi
