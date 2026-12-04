@@ -76,7 +76,7 @@
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
 | `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒 |
 | `risk_control_enabled` | bool | 账户级风控开关，默认 `false` |
-| `compliance_thresholds` | object | 合规监测阈值（合规文档 5.2.2 条 / 合规文档 5.2.3 条 的日累计计数阈值，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 8/10）：`{order_count, order_cancel_count, duplicate_count}`，三个 int，**各自默认 0 = 不检查**。日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（不拒单）。可盘中热改（不要求 Idle）；Accepted 后立即对下一笔生效。字段级 merge：补丁缺失的键保留旧值 |
+| `compliance_thresholds` | object | 合规监测阈值（合规文档 5.2.2 条 / 合规文档 5.2.3 条 的日累计计数阈值，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 8/10）：`{order_count, order_cancel_count, duplicate_count}`，三个 int，**各自默认 0 = 不检查，且必须 ≥ 0**（负数没有语义：日累计计数恒 ≥ 0，阈值永远不会触发；负值按校验失败拒绝、不静默归 0——「配了 -1」与「没配」必须可区分，见 §7）。日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（不拒单）。可盘中热改（不要求 Idle）；Accepted 后立即对下一笔生效。字段级 merge：补丁缺失的键保留旧值 |
 | `ext` | object | 该接口类型的连接参数（CTP schema 见 2.3） |
 
 > **账户币种不在本层**：平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）。资金回报自带的 `CurrencyID` **当前未映射**，因此平台内币种是**未知**——不展示、不猜。旧配置 / 旧请求里残留的 `currency_id` 键按《帧契约：通用规则》§8「未知字段忽略」丢弃，无需迁移（启动只解码不写回，下一次配置 op 落盘时消失）。
