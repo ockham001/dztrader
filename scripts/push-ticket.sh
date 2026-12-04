@@ -394,7 +394,8 @@ elif [ "$marker_rc" = "3" ]; then
         echo "push-ticket:   HEAD=$head_sha" >&2
         relay_marker >&2
         echo "push-ticket: nothing was pushed; finish the read-only verification round and write both axes" >&2
-        echo "push-ticket:   python3 scripts/review_marker.py write $ISSUE standards   (and axis spec)" >&2
+        echo "push-ticket:   ./scripts/closeout.sh $ISSUE --review-axes standards,spec   (normal entry, #617)" >&2
+        echo "push-ticket:   manual fallback: python3 scripts/review_marker.py write $ISSUE standards   (and axis spec)" >&2
         echo "push-ticket:   emergency only: DZ_ALLOW_UNREVIEWED_PUSH=1 ./scripts/push-ticket.sh $ISSUE ..." >&2
         exit "$REFUSED"
     fi

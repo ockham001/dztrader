@@ -1,0 +1,755 @@
+#!/usr/bin/env bash
+# closeout.sh — 收尾唯一入口：票级台账 → 合并授权 → 验证标记 → push → PR → auto-merge（#617）
+#
+# 为什么需要（#574–#588 复盘，#617）：收尾动作没有唯一入口。规则与脚本（check_ledger /
+# push-ticket / pr-create / auto-merge）都在，但它们没有串成一条默认拒绝的路径：13 张实现票
+# 11 张缺拍板记录 → 收尾只能提问（夜间四票 ask 合计 45.7ks = 74% 墙钟）；14 票里只有 1 次
+# `gh pr merge --auto`；9 次裸 `gh pr create`；review marker 手工写、冻结时机不一致。
+#
+# 串行步骤（任一步失败立即中止，后续不执行；失败项给补救文案）：
+#   [1/6] 票级台账：python3 scripts/check_ledger.py --issue <n> --strict
+#         （R4 拍板记录三态 + R6 未勾 AC；判据与全仓台账同一组纯函数）
+#   [2/6] 合并授权：python3 scripts/check_ledger.py --issue <n> --authorization
+#         → auto / manual。无法识别即拒绝（补救：写 `- **合并授权**：auto|manual`）
+#   [3/6] 前置：当前分支必须匹配 `<type>/issue-<n>-<slug>`；工作区必须干净（--dry-run 只提示）；
+#         PR 标题/正文守卫先跑（失败时不 push）；查已有 PR（可重入）
+#   [4/6] 验证标记：`--review-axes a,b` → 在最终 HEAD 写标记（脚本统一写，冻结时机一致）；
+#         不给该参数 → 要求双轴标记已在 HEAD（review_marker.py --strict --expect-axis）
+#   [5/6] push：scripts/push-ticket.sh <n> -u origin <branch>（scope + 双轴标记 + md-lock + push）
+#   [6/6] PR + 合并：已有 PR → 复用编号；否则 scripts/pr-create.sh（标题/正文守卫）
+#         → 授权 auto 且未 --no-merge → `gh pr merge <pr> --auto --squash`；manual / --no-merge
+#         只建 PR、不 arm，打印 PR 链接与下一步
+#
+# 用法:
+#   ./scripts/closeout.sh 617 --pr-body-file .cache/pr-617.md
+#   ./scripts/closeout.sh 617 --review-axes standards,spec --pr-body-file .cache/pr-617.md \
+#       --close-comment-file .cache/close-617.md
+#   ./scripts/closeout.sh 617 --dry-run --pr-body-file .cache/pr-617.md   # 只打印动作
+#   ./scripts/closeout.sh 617 --no-merge --pr-body-file .cache/pr-617.md # 只到 PR
+#   ./scripts/closeout.sh --selftest                                      # 临时仓库 + 假 gh/git
+#
+# 可选参数:
+#   --title <text>              PR 标题（默认由 issue 标题生成 `<type>(#<n>): <subject>`）
+#   --pr-body-file <path>       PR 正文（建新 PR 时必填；已有 PR 可省略）
+#   --close-comment-file <path> 关闭评论草稿（只在输出里给出路径，不读内容）
+#   --base <ref>                PR base（默认 main）
+#   --head <branch>             被推分支（默认当前分支；必须与当前分支一致）
+#   --review-axes <a,b>         断言「这些轴的只读验证在最终 HEAD 已收敛」，并在 HEAD 写标记
+#   --no-merge                  只建 PR，不 arm auto-merge
+#   --dry-run                   打印将执行的动作；只跑只读检查，不写标记、不 push、不建 PR、不 arm
+#
+# 可重入：台账/授权/标记每次重查；分支已推且无新 commit → 跳过 push；已有 PR → 复用编号；
+# auto-merge 已 arm → 跳过。失败步骤单独重跑即可（例如台账补齐后重跑本命令）。
+#
+# 环境变量: GH（默认 gh；selftest 用假 gh）、PYTHON、GH_REPO（透传给 gh，一般不设）。
+#
+# 退出码: 0=完成（PR 已建/复用；授权 auto 且未 --no-merge 时已 arm）；
+#         1=台账 / 授权 / 验证标记 / PR 守卫拒绝（未 push 或未建 PR）；
+#         2=参数或环境错误（缺依赖 / 分支不匹配 / 缺 PR 正文 / 脏工作区）；
+#         3=push 被 push-ticket 拒绝（scope / 标记 / md-lock）或 auto-merge 不可用；
+#         其余=子命令原样退出码
+
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT/scripts/closeout.sh"
+LEDGER_CHECK="$ROOT/scripts/check_ledger.py"
+PUSH_TICKET="$ROOT/scripts/push-ticket.sh"
+PR_CREATE="$ROOT/scripts/pr-create.sh"
+REVIEW_MARKER="$ROOT/scripts/review_marker.py"
+SUBJECT_CHECK="$ROOT/scripts/check_commit_subject.py"
+DEFAULT_AXES=(standards spec)
+
+GH_BIN="${GH:-gh}"
+
+usage() {
+    sed -n '2,/^$/p' "$0"
+}
+
+die() {
+    echo "error: $*" >&2
+    exit 2
+}
+
+refuse() {
+    # $1 = 步骤名，$2 = 补救文案（可选）；退出码固定 1（closeout 自己的拒绝面）
+    local step="$1"
+    shift
+    echo "closeout: refused at $step" >&2
+    local line
+    for line in "$@"; do
+        printf 'closeout:   %s\n' "$line" >&2
+    done
+    exit 1
+}
+
+resolve_python() {
+    local py="${PYTHON:-}"
+    if [ -z "$py" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            py=python3
+        elif command -v python >/dev/null 2>&1; then
+            py=python
+        fi
+    fi
+    [ -n "$py" ] || die "no python interpreter found (python3/python)"
+    printf '%s\n' "$py"
+}
+
+# ---------------------------------------------------------------------------
+# --selftest：临时 git 仓库 + 假 gh + 转发式假 git（只截获 push）。
+# 覆盖 #617 AC：R4 缺失 / R6 未勾 → 不 push 不 merge；正常顺序 push → PR → auto-merge；
+# --no-merge 与 manual 授权不 arm；--dry-run 不产生写操作；已有 PR 复用；--review-axes 写标记。
+# ---------------------------------------------------------------------------
+
+FAKE_GH_BODY='
+{
+    printf -- "--CALL--\n"
+    printf "%s\n" "$@"
+} >>"${FAKE_GH_CALLS:?}"
+case "${1:-}/${2:-}" in
+    issue/view)
+        if printf "%s\n" "$@" | grep -qx -- "number,title,body,state,labels"; then
+            cat "${FAKE_GH_ISSUE_JSON:?}"
+        else
+            printf "%s\n" "${FAKE_GH_ISSUE_TITLE:-chore: selftest issue}"
+        fi
+        ;;
+    pr/list) printf "%s\n" "${FAKE_GH_PR_NUMBER:-}" ;;
+    pr/view)
+        case "$*" in
+            *autoMergeRequest*) printf "%s\n" "${FAKE_GH_PR_ARMED:-false}" ;;
+            *) printf "%s\n" "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
+        esac
+        ;;
+    pr/create) echo "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
+    pr/merge) echo "auto-merge armed" ;;
+    repo/view) printf "ockham001/dztrader\n" ;;
+    api/*) printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}" ;;
+    run/list) : ;;
+esac
+exit "${FAKE_GH_RC:-0}"
+'
+
+run_selftest() {
+    local fails=0
+    local tmp real_git
+    real_git="$(command -v git)" || {
+        echo "selftest: git not found" >&2
+        return 2
+    }
+    command -v "$(resolve_python)" >/dev/null 2>&1 || {
+        echo "selftest: python not found" >&2
+        return 2
+    }
+    tmp="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$tmp'" RETURN
+
+    local bin="$tmp/bin" repo="$tmp/repo" fake="$tmp/fake"
+    mkdir -p "$bin" "$repo/scripts" "$fake"
+    cat >"$bin/git" <<'FAKE_GIT'
+#!/usr/bin/env bash
+# 只截获 push（记录 argv 后按 DZ_FAKE_PUSH_RC 退出），其余子命令转发给真 git。
+if [ "${1:-}" = "push" ]; then
+    printf '%s\n' "$@" >"${DZ_FAKE_DIR:?}/push.log"
+    exit "${DZ_FAKE_PUSH_RC:-0}"
+fi
+exec "${DZ_REAL_GIT:?}" "$@"
+FAKE_GIT
+    printf '#!/usr/bin/env bash\n%b' "$FAKE_GH_BODY" >"$bin/gh"
+    chmod +x "$bin/git" "$bin/gh"
+
+    # 脚本副本：closeout 以自身路径推导 ROOT，所以整套依赖都要在临时仓库里。
+    local dep
+    for dep in closeout.sh check_ledger.py push-ticket.sh check-push-scope.sh \
+        review_marker.py md_lock_marker.py pr-create.sh check_commit_subject.py; do
+        cp "$ROOT/scripts/$dep" "$repo/scripts/$dep"
+    done
+    chmod +x "$repo/scripts/"*.sh
+
+    _se_git() {
+        "$real_git" -c user.name=closeout-selftest \
+            -c user.email=selftest@example.invalid -c commit.gpgsign=false "$@"
+    }
+
+    (
+        cd "$repo" || exit 1
+        printf '.cache/\n' >.gitignore
+        printf 'selftest\n' >README.md
+        _se_git init -q -b chore/issue-999-selftest
+        _se_git add -A
+        _se_git commit -q -m "chore(#999): selftest baseline"
+        _se_git update-ref refs/remotes/origin/main HEAD
+        printf 'head\n' >>README.md
+        _se_git add README.md
+        _se_git commit -q -m "chore(#999): selftest head"
+    ) >/dev/null 2>&1 || {
+        echo "selftest: cannot prepare temp repo" >&2
+        return 2
+    }
+    local head_sha
+    head_sha="$(cd "$repo" && "$real_git" rev-parse HEAD)"
+    printf 'Part of #999\n\n正文里没有 closing keyword。\n' >"$tmp/pr-body.md"
+    printf '关闭评论草稿\n' >"$tmp/close.md"
+
+    # issue 夹具：auto / manual / 缺拍板记录 / AC 未勾。
+    printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
+        "body":"## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n",
+        "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-auto.json"
+    printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
+        "body":"## 验收标准\n\n- [x] 第一条\n\n## 拍板记录\n\n- **合并授权**：manual\n",
+        "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-manual.json"
+    printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
+        "body":"## 验收标准\n\n- [x] 第一条\n","labels":[{"name":"ready-for-agent"}]}' \
+        >"$tmp/issue-no-ledger.json"
+    printf '%s' '{"number":999,"title":"chore: selftest issue","state":"OPEN",
+        "body":"## 验收标准\n\n- [ ] 没勾的一条\n\n## 拍板记录\n\n- **合并授权**：auto\n",
+        "labels":[{"name":"ready-for-agent"}]}' >"$tmp/issue-unticked.json"
+
+    _se_clear() {
+        rm -f "$fake/push.log" "$fake/gh-calls"
+    }
+    _se_clear_markers() {
+        rm -f "$repo"/.cache/review/999-*.done
+    }
+    _se_write_markers() {
+        mkdir -p "$repo/.cache/review"
+        local axis
+        for axis in standards spec; do
+            printf '%s\n' "$head_sha" >"$repo/.cache/review/999-$axis.done"
+        done
+    }
+    _se_calls() {
+        [ -f "$fake/gh-calls" ] && cat "$fake/gh-calls"
+    }
+
+    # 全局夹具开关（每个用例前重设）
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER=""
+    SE_PR_ARMED="false"
+    SE_ALLOW_AUTO_MERGE="true"
+
+    _se_run() {
+        _se_clear
+        (
+            cd "$repo" || exit 1
+            export PATH="$bin:$PATH"
+            export DZ_FAKE_DIR="$fake" DZ_REAL_GIT="$real_git"
+            export FAKE_GH_CALLS="$fake/gh-calls"
+            export GH="$bin/gh"
+            export FAKE_GH_ISSUE_JSON="$tmp/$SE_ISSUE_JSON"
+            export FAKE_GH_ISSUE_TITLE="chore: selftest issue"
+            unset FAKE_GH_PR_NUMBER FAKE_GH_PR_ARMED FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC
+            [ -n "$SE_PR_NUMBER" ] && export FAKE_GH_PR_NUMBER="$SE_PR_NUMBER"
+            [ -n "$SE_PR_ARMED" ] && export FAKE_GH_PR_ARMED="$SE_PR_ARMED"
+            [ -n "$SE_ALLOW_AUTO_MERGE" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$SE_ALLOW_AUTO_MERGE"
+            bash "$repo/scripts/closeout.sh" "$@"
+        ) >"$tmp/out" 2>"$tmp/err"
+    }
+
+    # <名称> <期望 rc> <期望 push 0|1> <期望 pr create 0|1> <期望 pr merge 0|1> <参数...>
+    _se_case() {
+        local name="$1" want_rc="$2" want_push="$3" want_create="$4" want_merge="$5"
+        shift 5
+        _se_run "$@"
+        local rc=$? got_push=0 got_create=0 got_merge=0
+        [ -f "$fake/push.log" ] && got_push=1
+        if _se_calls | grep -qx -- "create"; then got_create=1; fi
+        if _se_calls | grep -qx -- "merge"; then got_merge=1; fi
+        local bad=0
+        [ "$rc" -eq "$want_rc" ] || bad=1
+        [ "$got_push" -eq "$want_push" ] || bad=1
+        [ "$got_create" -eq "$want_create" ] || bad=1
+        [ "$got_merge" -eq "$want_merge" ] || bad=1
+        if [ "$bad" -ne 0 ]; then
+            echo "selftest FAIL [$name]: rc=$rc(want $want_rc) push=$got_push(want $want_push) create=$got_create(want $want_create) merge=$got_merge(want $want_merge)" >&2
+            printf '  stderr(tail)=%s\n' "$(tail -20 "$tmp/err" 2>/dev/null)" >&2
+            fails=$((fails + 1))
+            return
+        fi
+        echo "selftest ok [$name]"
+    }
+
+    local PR_ARGS=(999 --pr-body-file "$tmp/pr-body.md" --close-comment-file "$tmp/close.md")
+
+    # ---- 拒绝路径：R4/R6 失败不 push、不建 PR、不 merge（AC）--------------------
+    SE_ISSUE_JSON="issue-no-ledger.json"
+    _se_write_markers
+    _se_case "R4 缺拍板记录（--dry-run）→ 拒绝" 1 0 0 0 --dry-run "${PR_ARGS[@]}"
+    if grep -q "拍板记录" "$tmp/err"; then
+        echo "selftest ok [R4 拒绝带补救文案]"
+    else
+        echo "selftest FAIL [R4 拒绝必须打印补救文案]" >&2
+        fails=$((fails + 1))
+    fi
+    _se_case "R4 缺拍板记录（真实运行）→ 不 push" 1 0 0 0 "${PR_ARGS[@]}"
+
+    SE_ISSUE_JSON="issue-unticked.json"
+    _se_write_markers
+    _se_case "R6 AC 未勾 → 不 push 不 merge" 1 0 0 0 "${PR_ARGS[@]}"
+
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_clear_markers
+    _se_case "缺验证标记 → 不 push 不 merge" 1 0 0 0 "${PR_ARGS[@]}"
+
+    # ---- 正常顺序：push → PR → auto-merge（AC）--------------------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_write_markers
+    _se_case "完整票：push → PR → auto-merge" 0 1 1 1 "${PR_ARGS[@]}"
+    local create_line merge_line
+    create_line="$(_se_calls | grep -nx -- "create" | head -1 | cut -d: -f1)"
+    merge_line="$(_se_calls | grep -nx -- "merge" | head -1 | cut -d: -f1)"
+    if [ -f "$fake/push.log" ] && grep -qx -- "push" "$fake/push.log" &&
+        grep -qx -- "-u" "$fake/push.log" &&
+        grep -qx -- "origin" "$fake/push.log" &&
+        grep -qx -- "chore/issue-999-selftest" "$fake/push.log"; then
+        echo "selftest ok [push argv = -u origin <branch>]"
+    else
+        echo "selftest FAIL [push argv 未原样透传]" >&2
+        fails=$((fails + 1))
+    fi
+    if [ -n "$create_line" ] && [ -n "$merge_line" ] && [ "$create_line" -lt "$merge_line" ] &&
+        _se_calls | grep -qx -- "--auto" && _se_calls | grep -qx -- "--squash"; then
+        echo "selftest ok [create 先于 merge --auto --squash]"
+    else
+        echo "selftest FAIL [create/merge 顺序或参数不对]" >&2
+        fails=$((fails + 1))
+    fi
+
+    # ---- --no-merge / manual 授权：只建 PR 不 arm（AC）------------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_write_markers
+    _se_case "--no-merge → 只建 PR" 0 1 1 0 --no-merge "${PR_ARGS[@]}"
+    SE_ISSUE_JSON="issue-manual.json"
+    _se_write_markers
+    _se_case "manual 授权 → 只建 PR 不 arm" 0 1 1 0 "${PR_ARGS[@]}"
+
+    # ---- --dry-run：打印动作但不产生写操作 -------------------------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_write_markers
+    _se_case "--dry-run 完整票 → 不执行写操作" 0 0 0 0 --dry-run "${PR_ARGS[@]}"
+    if grep -q "push-ticket.sh" "$tmp/out" && grep -q "pr-create.sh" "$tmp/out" &&
+        grep -q "gh pr merge" "$tmp/out"; then
+        echo "selftest ok [--dry-run 打印全部动作]"
+    else
+        echo "selftest FAIL [--dry-run 必须打印 push/PR/merge 计划]" >&2
+        fails=$((fails + 1))
+    fi
+
+    # ---- 可重入：已有 PR 复用编号 / 已 arm 跳过 --------------------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER="7"
+    SE_PR_ARMED="false"
+    _se_write_markers
+    _se_case "已有 PR → 复用编号并 arm" 0 1 0 1 "${PR_ARGS[@]}"
+    SE_PR_ARMED="true"
+    _se_case "auto-merge 已 arm → 跳过" 0 1 0 0 "${PR_ARGS[@]}"
+    SE_PR_NUMBER=""
+    SE_PR_ARMED="false"
+
+    # ---- --review-axes：脚本在最终 HEAD 统一写标记（AC）-----------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_clear_markers
+    _se_case "--review-axes 写标记后 push → PR → merge" 0 1 1 1 \
+        --review-axes standards,spec "${PR_ARGS[@]}"
+    local axis marker_ok=1
+    for axis in standards spec; do
+        [ -f "$repo/.cache/review/999-$axis.done" ] || marker_ok=0
+        [ "$(cat "$repo/.cache/review/999-$axis.done" 2>/dev/null)" = "$head_sha" ] ||
+            marker_ok=0
+    done
+    if [ "$marker_ok" -eq 1 ]; then
+        echo "selftest ok [--review-axes 在 HEAD 写双轴标记]"
+    else
+        echo "selftest FAIL [--review-axes 未在 HEAD 写双轴标记]" >&2
+        fails=$((fails + 1))
+    fi
+
+    # ---- 参数 / 环境 ----------------------------------------------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER=""
+    _se_write_markers
+    _se_case "缺 --pr-body-file 且无 PR → 参数错误且不 push" 2 0 0 0 999
+    _se_case "--help → 0" 0 0 0 0 --help
+
+    [ "$fails" -eq 0 ] || {
+        echo "selftest FAILED: $fails case(s)" >&2
+        return 1
+    }
+    echo "selftest: closeout gates + push/PR/merge order + reentrancy behave as expected"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 参数
+# ---------------------------------------------------------------------------
+
+ISSUE=""
+PR_TITLE=""
+PR_BODY_FILE=""
+CLOSE_COMMENT_FILE=""
+BASE="main"
+BRANCH=""
+REVIEW_AXES=""
+NO_MERGE=0
+DRY_RUN=0
+SELFTEST=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --title)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--title needs a non-empty value"
+            PR_TITLE="$2"
+            shift 2
+            ;;
+        --pr-body-file)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--pr-body-file needs a non-empty value"
+            PR_BODY_FILE="$2"
+            shift 2
+            ;;
+        --close-comment-file)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--close-comment-file needs a non-empty value"
+            CLOSE_COMMENT_FILE="$2"
+            shift 2
+            ;;
+        --base)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--base needs a non-empty value"
+            BASE="$2"
+            shift 2
+            ;;
+        --head)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--head needs a non-empty value"
+            BRANCH="$2"
+            shift 2
+            ;;
+        --review-axes)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die "--review-axes needs a non-empty value"
+            REVIEW_AXES="$2"
+            shift 2
+            ;;
+        --no-merge)
+            NO_MERGE=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --selftest)
+            SELFTEST=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            if [ -z "$ISSUE" ]; then
+                ISSUE="$1"
+                shift
+            else
+                echo "error: unexpected argument: $1" >&2
+                exit 2
+            fi
+            ;;
+    esac
+done
+
+if [ "$SELFTEST" -eq 1 ]; then
+    run_selftest
+    exit $?
+fi
+
+[ -n "$ISSUE" ] || {
+    usage >&2
+    exit 2
+}
+case "$ISSUE" in
+    ''|*[!0-9]*)
+        echo "error: issue number must be numeric: $ISSUE" >&2
+        exit 2
+        ;;
+esac
+[ "$ISSUE" -gt 0 ] || {
+    echo "error: issue number must be positive: $ISSUE" >&2
+    exit 2
+}
+
+cd "$ROOT" || exit 2
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "not a git repository: $ROOT"
+
+PY="$(resolve_python)" || exit $?
+command -v "$GH_BIN" >/dev/null 2>&1 || die "gh not found: $GH_BIN (install gh or set GH)"
+for dep in "$LEDGER_CHECK" "$PUSH_TICKET" "$PR_CREATE" "$REVIEW_MARKER" "$SUBJECT_CHECK"; do
+    [ -f "$dep" ] || die "missing dependency: $dep"
+done
+[ -z "$CLOSE_COMMENT_FILE" ] || [ -f "$CLOSE_COMMENT_FILE" ] ||
+    die "close comment file not found: $CLOSE_COMMENT_FILE"
+
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+[ -n "$CURRENT_BRANCH" ] && [ "$CURRENT_BRANCH" != "HEAD" ] || die "cannot resolve current branch (detached HEAD?)"
+if [ -z "$BRANCH" ]; then
+    BRANCH="$CURRENT_BRANCH"
+elif [ "$BRANCH" != "$CURRENT_BRANCH" ]; then
+    die "--head $BRANCH differs from the current branch $CURRENT_BRANCH; check out the ticket branch first"
+fi
+if ! printf '%s' "$BRANCH" | grep -qE "^(feat|fix|docs|test|chore|ci|refactor|perf|style|build)/issue-${ISSUE}-[A-Za-z0-9._-]+$"; then
+    die "branch '$BRANCH' does not match '<type>/issue-$ISSUE-<slug>'; closeout only pushes the ticket branch"
+fi
+
+# --review-axes：逗号分隔，逐轴复用 review_marker.py 的 axis 口径（[a-z][a-z0-9_-]*）。
+AXES=()
+if [ -n "$REVIEW_AXES" ]; then
+    normalized_axes="$(printf '%s' "$REVIEW_AXES" | tr ',' ' ')"
+    for axis in $normalized_axes; do
+        if ! printf '%s' "$axis" | grep -qE '^[a-z][a-z0-9_-]*$'; then
+            die "invalid review axis: $axis (expected [a-z][a-z0-9_-]*)"
+        fi
+        AXES+=("$axis")
+    done
+    [ "${#AXES[@]}" -gt 0 ] || die "--review-axes is empty"
+fi
+
+HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || true)"
+[ -n "$HEAD_SHA" ] || die "cannot resolve HEAD"
+
+TMP_ERR="$(mktemp)"
+cleanup() {
+    rm -f "$TMP_ERR"
+}
+trap cleanup EXIT
+
+echo "closeout: issue=#$ISSUE branch=$BRANCH head=${HEAD_SHA:0:12} dry-run=$DRY_RUN"
+
+# ---------------------------------------------------------------------------
+# [1/6] 票级台账（R4 + R6）——失败不进入后序步骤
+# ---------------------------------------------------------------------------
+echo "[1/6] 票级台账（R4 拍板记录 / R6 AC 勾选）"
+if ! "$PY" "$LEDGER_CHECK" --issue "$ISSUE" --strict; then
+    refuse "step 1/6 (ledger)" \
+        "补「## 拍板记录」（含 - **合并授权**：auto|manual）与勾选 AC 后重跑。" \
+        "R4 口径见 docs/agents/triage-labels.md「拍板闭环」；R6 见 ticket-closeout §6。" \
+        "nothing was pushed, no PR was created"
+fi
+
+# ---------------------------------------------------------------------------
+# [2/6] 合并授权（auto / manual）——closeout 据此决定 arm 与否
+# ---------------------------------------------------------------------------
+echo "[2/6] 合并授权解析"
+if ! AUTHORIZATION="$("$PY" "$LEDGER_CHECK" --issue "$ISSUE" --authorization 2>"$TMP_ERR")"; then
+    cat "$TMP_ERR" >&2
+    refuse "step 2/6 (authorization)" \
+        "issue #$ISSUE 的拍板记录没有机器可读的合并授权。" \
+        "补 '- **合并授权**：auto'（CI 绿 + 双轴审查通过即合并关单）或 '- **合并授权**：manual'。" \
+        "nothing was pushed, no PR was created"
+fi
+echo "closeout: merge authorization = $AUTHORIZATION"
+
+# ---------------------------------------------------------------------------
+# [3/6] 前置：工作区 / PR 标题与正文 / 已有 PR（可重入）
+# ---------------------------------------------------------------------------
+echo "[3/6] 工作区、PR 标题/正文与已有 PR"
+DIRTY="$(git status --porcelain 2>/dev/null || true)"
+if [ -n "$DIRTY" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "closeout: note: worktree is dirty; it must be committed before the real run"
+    else
+        printf '%s\n' "$DIRTY" >&2
+        die "worktree is not clean; commit your changes first (closeout pushes a frozen commit)"
+    fi
+fi
+
+EXISTING_PR="$("$GH_BIN" pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+
+if [ -n "$EXISTING_PR" ]; then
+    echo "closeout: reusing existing PR #$EXISTING_PR for $BRANCH (creation skipped)"
+    PR_NUMBER="$EXISTING_PR"
+else
+    [ -n "$PR_BODY_FILE" ] || die "missing --pr-body-file (no open PR exists for $BRANCH yet)"
+    [ -f "$PR_BODY_FILE" ] || die "PR body file not found: $PR_BODY_FILE"
+    [ -s "$PR_BODY_FILE" ] || die "PR body file is empty: $PR_BODY_FILE"
+    if [ -z "$PR_TITLE" ]; then
+        ISSUE_TITLE="$("$GH_BIN" issue view "$ISSUE" --json title --jq .title 2>/dev/null || true)"
+        [ -n "$ISSUE_TITLE" ] || die "cannot read issue #$ISSUE title; pass --title"
+        case "$ISSUE_TITLE" in
+            feat:*) PR_TITLE="feat(#$ISSUE): ${ISSUE_TITLE#feat: }" ;;
+            fix:*) PR_TITLE="fix(#$ISSUE): ${ISSUE_TITLE#fix: }" ;;
+            refactor:*) PR_TITLE="refactor(#$ISSUE): ${ISSUE_TITLE#refactor: }" ;;
+            docs:*) PR_TITLE="docs(#$ISSUE): ${ISSUE_TITLE#docs: }" ;;
+            test:*) PR_TITLE="test(#$ISSUE): ${ISSUE_TITLE#test: }" ;;
+            chore:*) PR_TITLE="chore(#$ISSUE): ${ISSUE_TITLE#chore: }" ;;
+            ci:*) PR_TITLE="ci(#$ISSUE): ${ISSUE_TITLE#ci: }" ;;
+            perf:*) PR_TITLE="perf(#$ISSUE): ${ISSUE_TITLE#perf: }" ;;
+            style:*) PR_TITLE="style(#$ISSUE): ${ISSUE_TITLE#style: }" ;;
+            build:*) PR_TITLE="build(#$ISSUE): ${ISSUE_TITLE#build: }" ;;
+            *) PR_TITLE="chore(#$ISSUE): $ISSUE_TITLE" ;;
+        esac
+    fi
+    # PR 守卫前移：标题 / 正文不合规时**不 push**（避免推了一半再失败，也避免 CI 白跑）。
+    "$PY" "$SUBJECT_CHECK" --subject "$PR_TITLE" ||
+        refuse "step 3/6 (PR title guard)" \
+            "PR 标题不合规：$PR_TITLE" \
+            "用 --title '<type>(#<n>): <subject>' 指定（≤72 字符、无 closing keyword）。" \
+            "nothing was pushed, no PR was created"
+    "$PY" "$SUBJECT_CHECK" --pr-body-file "$PR_BODY_FILE" ||
+        refuse "step 3/6 (PR body guard)" \
+            "PR 正文含 GitHub auto-close 形态（Closes #N 等），会被 GitHub 吞掉关闭评论。" \
+            "删掉 closing keyword 后重跑。nothing was pushed, no PR was created"
+fi
+
+# ---------------------------------------------------------------------------
+# [4/6] 验证标记：脚本在最终 HEAD 统一写（--review-axes），或要求已在 HEAD
+# ---------------------------------------------------------------------------
+if [ "${#AXES[@]}" -gt 0 ]; then
+    echo "[4/6] 验证标记：在 HEAD ${HEAD_SHA:0:12} 写 ${AXES[*]}"
+    for axis in "${AXES[@]}"; do
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "closeout: plan: $PY $REVIEW_MARKER write $ISSUE $axis ${HEAD_SHA:0:12}"
+        else
+            "$PY" "$REVIEW_MARKER" write "$ISSUE" "$axis" ||
+                refuse "step 4/6 (review marker write)" \
+                    "无法写 .cache/review/$ISSUE-$axis.done；检查仓库可写权限后重跑。"
+        fi
+    done
+else
+    echo "[4/6] 验证标记：要求双轴标记停在 HEAD ${HEAD_SHA:0:12}"
+    marker_args=(check "$ISSUE" --strict)
+    for axis in "${DEFAULT_AXES[@]}"; do
+        marker_args+=(--expect-axis "$axis")
+    done
+    if ! "$PY" "$REVIEW_MARKER" "${marker_args[@]}"; then
+        refuse "step 4/6 (review markers)" \
+            "最后一轮只读验证没有停在当前 HEAD（或从未跑）。" \
+            "在最终 HEAD 完成双轴验证后重跑；或确认已收敛后带 --review-axes standards,spec。" \
+            "nothing was pushed, no PR was created"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# [5/6] push：push-ticket.sh（scope + 双轴标记 + md-lock + push）
+# ---------------------------------------------------------------------------
+echo "[5/6] push"
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+case "$UPSTREAM" in
+    ''|'@{u}') UPSTREAM="" ;;
+esac
+AHEAD=0
+if [ -n "$UPSTREAM" ]; then
+    AHEAD="$(git rev-list --count "$UPSTREAM..HEAD" 2>/dev/null || echo 0)"
+fi
+if [ -n "$UPSTREAM" ] && [ "$AHEAD" = "0" ]; then
+    echo "closeout: branch already up to date with $UPSTREAM; push skipped"
+elif [ "$DRY_RUN" -eq 1 ]; then
+    echo "closeout: plan: $PUSH_TICKET $ISSUE -u origin $BRANCH"
+else
+    "$PUSH_TICKET" "$ISSUE" -u origin "$BRANCH"
+    push_rc=$?
+    if [ "$push_rc" -ne 0 ]; then
+        if [ "$push_rc" -eq 3 ]; then
+            echo "closeout: refused at step 5/6 (push-ticket): scope / review markers / md-lock check failed" >&2
+            echo "closeout:   fix the item above, then re-run ./scripts/closeout.sh $ISSUE" >&2
+            exit 3
+        fi
+        exit "$push_rc"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# [6/6] PR + 合并：已有 PR 复用；缺失则 pr-create.sh；授权 auto 则 arm auto-merge
+# ---------------------------------------------------------------------------
+echo "[6/6] PR 与合并"
+if [ -z "$EXISTING_PR" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "closeout: plan: $PR_CREATE --title \"$PR_TITLE\" --body-file \"$PR_BODY_FILE\" \\"
+        if [ "$AUTHORIZATION" = "auto" ] && [ "$NO_MERGE" -eq 0 ]; then
+            echo "closeout:         --issue $ISSUE --auto-merge --base $BASE --head $BRANCH"
+        else
+            echo "closeout:         --base $BASE --head $BRANCH"
+        fi
+        echo "closeout: plan: gh pr merge <new-pr> --auto --squash"
+    else
+        create_args=(--title "$PR_TITLE" --body-file "$PR_BODY_FILE" --base "$BASE" --head "$BRANCH")
+        if [ "$AUTHORIZATION" = "auto" ] && [ "$NO_MERGE" -eq 0 ]; then
+            create_args+=(--issue "$ISSUE" --auto-merge)
+        fi
+        create_out="$("$PR_CREATE" "${create_args[@]}")"
+        create_rc=$?
+        if [ "$create_rc" -ne 0 ]; then
+            printf '%s\n' "$create_out"
+            if [ "$create_rc" -eq 3 ]; then
+                echo "closeout: refused at step 6/6 (auto-merge): PR 未创建，仓库未开 allow_auto_merge" >&2
+                echo "closeout:   Settings -> General -> Allow auto-merge 打开后重跑" >&2
+                exit 3
+            fi
+            exit "$create_rc"
+        fi
+        printf '%s\n' "$create_out"
+        PR_NUMBER="$(printf '%s\n' "$create_out" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | tail -n 1)"
+        [ -n "$PR_NUMBER" ] || die "cannot parse the PR number from pr-create.sh output"
+    fi
+fi
+
+if [ "$AUTHORIZATION" = "manual" ] || [ "$NO_MERGE" -eq 1 ]; then
+    reason="authorization=manual"
+    [ "$NO_MERGE" -eq 1 ] && reason="--no-merge"
+    echo "closeout: auto-merge NOT armed ($reason); review and merge the PR yourself"
+else
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "closeout: plan: $GH_BIN pr merge ${EXISTING_PR:-<new-pr>} --auto --squash"
+    else
+        armed="$("$GH_BIN" pr view "$PR_NUMBER" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || true)"
+        if [ "$armed" = "true" ]; then
+            echo "closeout: auto-merge already armed on PR #$PR_NUMBER"
+        else
+            owner_repo="$("$GH_BIN" repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+            if [ -z "$owner_repo" ]; then
+                echo "error: cannot resolve repository for the allow_auto_merge check" >&2
+                exit 2
+            fi
+            allow_auto_merge="$("$GH_BIN" api "repos/$owner_repo" --jq .allow_auto_merge 2>/dev/null || true)"
+            if [ "$allow_auto_merge" != "true" ]; then
+                echo "closeout: auto-merge is disabled for $owner_repo (allow_auto_merge=false)" >&2
+                echo "closeout:   enable Settings -> General -> Allow auto-merge, then re-run" >&2
+                exit 3
+            fi
+            if ! "$GH_BIN" pr merge "$PR_NUMBER" --auto --squash; then
+                echo "closeout: failed to arm auto-merge on PR #$PR_NUMBER; fix the error above" >&2
+                echo "closeout:   then run: gh pr merge $PR_NUMBER --auto --squash" >&2
+                exit 3
+            fi
+            echo "closeout: auto-merge armed on PR #$PR_NUMBER"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# 输出：PR 链接 / 授权状态 / 下一步 / 关闭评论草稿
+# ---------------------------------------------------------------------------
+PR_URL=""
+if [ -n "${EXISTING_PR:-}" ] && [ "$DRY_RUN" -eq 0 ]; then
+    PR_URL="$("$GH_BIN" pr view "$PR_NUMBER" --json url --jq .url 2>/dev/null || true)"
+fi
+
+echo "closeout: done for #$ISSUE"
+echo "  branch:      $BRANCH (HEAD ${HEAD_SHA:0:12})"
+if [ -n "${PR_NUMBER:-}" ]; then
+    echo "  PR:          #${PR_NUMBER}${PR_URL:+ $PR_URL}"
+else
+    echo "  PR:          将在真实运行时创建（--dry-run）"
+fi
+if [ "$AUTHORIZATION" = "manual" ] || [ "$NO_MERGE" -eq 1 ]; then
+    echo "  merge:       not armed（授权 manual 或 --no-merge）→ 人工审阅后合并"
+else
+    echo "  merge:       auto-merge（CI 绿 + required check 通过后自动 squash 合并）"
+fi
+echo "  closeout comment file: ${CLOSE_COMMENT_FILE:-<未提供>}"
+echo "  next:"
+echo "    1) 等 CI/合并：./scripts/wait-ci.sh --pr ${PR_NUMBER:-<pr>}（后台作业启动，别阻塞会话）"
+echo "    2) 合并后关票（先评论后关闭）：gh issue comment $ISSUE --body-file <关闭评论>"
+echo "       gh issue close $ISSUE --reason completed"

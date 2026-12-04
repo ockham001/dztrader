@@ -16,7 +16,7 @@
 
 5. **审查** —— `code-review`：从固定点起，双轴（仓库规范 / spec 一致性），**按宿主派**：opencode 用 `spawn_teammate`（那里 `subagent` 的 id 不可寻址、报告易整份丢失）；DSH 用 `subagent`，靠 `wait_agent` 阻塞或等 `subagent-settled` 通知，报告正常到达（#411–#416 六票实测）。冻结纪律与 verifier prompt 模板见 [ticket-closeout](ticket-closeout.md) §1.4–1.5。
 
-6. **收尾** —— 动契约或有决策：契约、docs 地图、ADR 随同提交（`general.md` §11.3 checklist）；等 CI 绿；波末 `retro`。每票的冻结审查→门禁→push→**PR→合并→关 issue** 见 [ticket-closeout](ticket-closeout.md)。
+6. **收尾** —— 动契约或有决策：契约、docs 地图、ADR 随同提交（`general.md` §11.3 checklist）；等 CI 绿；波末 `retro`。每票的冻结审查→门禁→**收尾（唯一入口 `./scripts/closeout.sh <issue>`：台账 → 验证标记 → push → PR → auto-merge）**→关 issue 见 [ticket-closeout](ticket-closeout.md)。
 
 7. **交接** —— `handoff` 文档写 `.cache/handoff/`（DSH 沙箱 `/tmp` 每次 bash 调用隔离、不可跨会话）。环境断言（二进制新旧、端口、进程、配置位置）必须带取证（命令 / mtime / hash），下游会话据此前先复核。
 

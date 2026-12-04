@@ -13,20 +13,38 @@
    docs/agents/triage-labels.md「拍板闭环」——`ready-for-agent` 的前置就是「spec 无未拍板项，
    决策已写进 issue 正文」。理由：#294–#298 波五票正文全部缺该段，于是每票退回
    「PR 创建后提问」，合并授权阻塞合计 403 min（#309 AC1）。**本项是 warning、不是开工
-   前置**：报告提示同时给出恢复路径（继续实现、PR 创建后再提问，#424 AC1）。
+   前置**：报告提示同时给出恢复路径（开工前问一次或补写拍板记录，#617）。
 5. **最近关闭的票仍有未勾选 AC**（R6，warning 级）：`- [ ]` 残留说明「验收标准未逐条确认
    即关闭」，spec 收口审计时无法从正文判断达成情况。带 `⏳` 的未勾项视为已确认的
    人工验证项，不计。理由：#392/#393/#394 三票 24 条 AC 全部未勾即关闭，事后只能靠
    人肉读关闭评论复原结论。
+
+单票模式（#617，供 `scripts/closeout.sh` 与开工检查复用）
+--------------------------------------------------------
+  --issue <n>       只检查这一张票：R4 拍板记录三态 + R6 未勾 AC 计数，判据与全仓模式
+                    完全相同（同一组纯函数），但不做标签/状态过滤——它就是「这张票自己的
+                    台账」。`--strict` 下有 R4/R6 问题时退出 1。
+  --authorization   与 --issue 连用：把 `## 拍板记录` 里的合并授权解析成 `auto` / `manual`
+                    打到 stdout，供 closeout 决定是否 arm auto-merge。缺失/无法识别时
+                    打印补救文案并退出 1。识别口径：显式 `合并授权：auto|manual`，或
+                    旧式条件式语句（「通过即合并关单」→ auto、「先不合并」→ manual）。
+  --validate-body <file>
+                    校验一份将用于 `gh issue create` 的正文：必须有非空 `## 拍板记录`
+                    （与 R4 同口径）+ 至少一条 `- [ ]` AC。供 `scripts/issue-create.sh`
+                    在开票前复用同一份判据，避免 R4 口径第二份实现。
 
 用法:
   python3 scripts/check_ledger.py              # 只报告，退出码 0
   python3 scripts/check_ledger.py --strict     # 有 error 级 finding 时退出 1
   python3 scripts/check_ledger.py --days 7     # needs-triage 超期阈值
   python3 scripts/check_ledger.py --ac-window-days 14   # R6 关闭票回溯窗口
-  python3 scripts/check_ledger.py --selftest   # 只跑承诺正则 + R4 三态/恢复路径 + R6 计数自测（不联网）
+  python3 scripts/check_ledger.py --issue 617 --strict  # 票级台账（R4/R6）
+  python3 scripts/check_ledger.py --issue 617 --authorization   # 输出 auto / manual
+  python3 scripts/check_ledger.py --validate-body .cache/body.md  # 开票前正文校验
+  python3 scripts/check_ledger.py --selftest   # 只跑纯函数自测（不联网）
 
-退出码: 0=无 error（或非 strict）, 1=error 级 finding（--strict）, 2=环境错误（gh / git 不可用）
+退出码: 0=无 error（或非 strict）, 1=error 级 finding（--strict / 单票模式的拒绝）,
+        2=环境错误（gh / git 不可用）
 
 注意：本脚本依赖 `gh` 登录态与网络；不接入 CI，由人/agent 在波末与 spec 收口时运行。
 脚本会先 chdir 到 git 仓库根，子目录内运行也扫全量文档。
@@ -110,22 +128,55 @@ SELFTEST_LEDGER_EMPTY = [
     "## 拍板记录\n\n## 其它\n\n- 内容\n",
 ]
 
-# R4 是 warning，**不是开工阻塞**（#424 AC1）。#411 的废弃会话把「缺 `## 拍板记录`」读成
-# 开工前置：开工 7.6 分钟就发起合并授权提问、阻塞 3,280s（54m40s），用户跳过（空选项）后
-# 整段会话作废，重开会话前由用户手工补齐 5 张票的段。提示必须同时说清「继续实现」与
-# 「PR 创建后再问」，否则下一次仍会被读成「先补段、再开工」。
-R4_RECOVERY_HINT = "→ 继续实现；PR 创建后按 ticket-closeout §5 兜底提问；禁止开工即问"
-R4_RECOVERY_KEYWORDS = ("继续实现", "PR 创建后", "禁止开工即问")
+# 合并授权解析（#617）：closeout 靠它决定是否 arm auto-merge。显式 token（auto / manual）
+# 是新建票的写法（issue-create.sh 的模板）；旧式条件式语句也要能识别，否则历史上带授权
+# 的票会在收尾时被判成「无法识别」。#617 自己的正文就是「即 squash 合并关单；用户要自己
+# 看 PR 时改为『先不合并』」——条件式授权 + 逃生说明，必须判成 auto 而不是 manual。
+SELFTEST_LEDGER_AUTH = [
+    ("## 拍板记录\n\n- **合并授权**：auto\n", "auto"),
+    ("## 拍板记录\n\n- **合并授权**：manual\n", "manual"),
+    ("## 拍板记录\n\n- **合并授权**：CI 绿 + 双轴审查通过即合并关单\n", "auto"),
+    ("## 拍板记录\n\n- **合并授权**：先不合并，PR 留给我审\n", "manual"),
+    (
+        "## 拍板记录\n\n- **合并授权**：CI 绿 + 双轴审查（仓库规范 / spec 一致性）通过即 "
+        "squash 合并关单；用户要自己看 PR 时改为「先不合并」\n",
+        "auto",
+    ),
+    # 段的内部结构（### 子标题）不影响解析。
+    ("## 拍板记录\n\n### 合并授权\n\n- 条件式：通过即合并关单\n", "auto"),
+    ("## 拍板记录\n\n- **来源**：#574 复盘\n", "unrecognized"),
+    ("# 背景\n\n正文\n", "missing"),
+]
+
+# `--validate-body`（issue-create.sh 复用）：非空拍板记录 + 至少一条 `- [ ]` AC。
+SELFTEST_BODY_OK = [
+    "## 要做什么\n\n正文\n\n## 验收标准\n\n- [ ] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n",
+    "## 验收标准\n\n- [ ] ⏳ 待人工验证\n\n## 拍板记录\n\n- **合并授权**：manual\n",
+]
+SELFTEST_BODY_BAD = [
+    ("## 要做什么\n\n正文\n\n## 验收标准\n\n- [ ] 第一条\n", "拍板记录"),
+    ("## 拍板记录\n\n- **合并授权**：auto\n\n## 验收标准\n\n没有复选框\n", "验收标准"),
+]
+
+# R4 的恢复路径在 #617 反转：#424 AC1 当时写的是「继续实现、PR 创建后再提问」，因为
+# #411 把 R4 读成开工前置、开工 7.6 分钟就提问、阻塞 3,280s（54m40s），用户跳过后整段
+# 会话作废。但 #574–#588 波 23 次 ask / 14.8h 里，绝大多数是「PR 创建后才问合并授权」，
+# 夜间四票 ask 合计 45.7ks = 74% 墙钟。提问时机的判据不是「开工 / PR 后」，而是**用户在线
+# 概率**：用户刚发 `/implement #NNN` 时在线概率最高，PR 创建后往往已离开。
+# 现在的口径（#617）：缺段时**开工前问一次**，或请用户/自己补写拍板记录；禁止拖到 PR 创建后。
+R4_RECOVERY_HINT = "→ 开工前问一次合并授权（用户刚发命令，在线概率最高）；或补写「## 拍板记录」；禁止拖到 PR 创建后再问"
+R4_RECOVERY_KEYWORDS = ("开工前问", "补写", "禁止拖到 PR 创建后")
 
 
 def r4_hint_lines() -> list[str]:
-    """R4（缺拍板记录）的报告提示行，含恢复路径（#424 AC1）。
+    """R4（缺拍板记录）的报告提示行，含恢复路径（#617）。
 
     纯函数、不联网：`--selftest` 与 `scripts/tests/test_check_ledger.py` 都断言它带恢复路径
-    关键字——只断言「缺段」会让提示重新被读成「先补段再开工」，而真正的恢复路径是继续实现。
+    关键字——只断言「缺段」会让提示重新被读成「先补段再开工」，而真正的恢复路径是开工前
+    问一次（用户刚发命令，在线概率最高）或直接补写。
     """
     return [
-        "提示：ready-for-agent 票在 issue 正文补「## 拍板记录」段（含条件式合并授权），"
+        "提示：在 issue 正文补「## 拍板记录」段（含 `合并授权：auto` 或 `manual`），"
         "回填后本项归零（triage-labels.md「拍板闭环」）",
         f"      {R4_RECOVERY_HINT}",
     ]
@@ -283,6 +334,147 @@ def decision_ledger_state(body: str) -> str:
     return "empty"
 
 
+def ledger_section_lines(body: str) -> list[str] | None:
+    """返回 `## 拍板记录` 段的正文行（不含标题）；没有该段返回 None。
+
+    段的边界与 `decision_ledger_state` 一致：到下一个一/二级标题为止（`###` 是段内结构）。
+    授权解析（#617）只在这一段里找「合并授权」，避免把正文别处的同名叙述当成决策。
+    """
+    lines = body.splitlines()
+    start = next((i for i, line in enumerate(lines) if DECISION_HEADING.match(line)), None)
+    if start is None:
+        return None
+    section: list[str] = []
+    in_fence = False
+    for line in lines[start + 1:]:
+        stripped = line.strip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            section.append(line)
+        elif not in_fence and SECTION_END.match(line):
+            break
+        else:
+            section.append(line)
+    return section
+
+
+# 合并授权解析（#617）：closeout 用它决定是否 arm auto-merge。显式 token（issue-create.sh 的
+# 模板写法）优先；旧式条件式叙述作为兼容路径——历史票的「通过即合并关单」必须判 auto。
+AUTH_TOKEN_RE = re.compile(r"^[（(\s]*([a-zA-Z]+)")
+AUTH_AUTO_HINTS = ("即合并", "即 squash", "通过即", "合并关单", "自动合并", "auto")
+AUTH_MANUAL_HINTS = ("先不合并", "不 arm", "手工合并", "人工合并")
+
+
+def _authorization_value(section: list[str]) -> str | None:
+    """从拍板记录段里取「合并授权」的值；找不到返回 None。
+
+    支持两种写法：
+      - 同行：`- **合并授权**：auto` / `- 合并授权：CI 绿 + 双轴审查通过即合并关单`
+      - 子标题块：`### 合并授权` + 下一行 `- 条件式：通过即合并关单`
+    """
+    for index, line in enumerate(section):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(">"):
+            continue
+        if stripped.startswith("#"):
+            if "合并授权" not in stripped:
+                continue
+            for follow in section[index + 1:]:
+                follow_stripped = follow.strip()
+                if not follow_stripped:
+                    continue
+                if follow_stripped.startswith("#"):
+                    return ""
+                return follow_stripped
+            return ""
+        if "合并授权" in stripped:
+            value = stripped.partition("合并授权")[2]
+            return value.lstrip(" *＊：:　`").strip()
+    return None
+
+
+def authorization_state(body: str) -> str:
+    """解析 `## 拍板记录` 里的合并授权（纯函数，不联网）。
+
+    返回 'auto' / 'manual' / 'missing' / 'unrecognized'：
+
+    - `auto`：条件式合并授权（CI 绿 + 双轴审查通过即合并关单），closeout 会 arm auto-merge
+    - `manual`：先不合并（PR 留给用户审），closeout 只建 PR
+    - `missing`：正文没有 `## 拍板记录`（或该段为空）
+    - `unrecognized`：段在，但没有可信的「合并授权」语句
+
+    判定顺序：
+      1) 段内第一个含「合并授权」的行，取其后缀值（去 markdown 强调与冒号）
+      2) 值以 `auto` / `manual` 开头 → 直接取（新建票的机器可读形态）
+      3) 兼容旧式叙述：同时出现「先不合并」与「即合并 / 合并关单」时判 auto——那是
+         「条件式授权 + 用户要自己看时改不合并」的逃生说明（#617 自己的正文即此形态），
+         只有「先不合并」出现时才是 manual
+      4) 两种信号都没有 → unrecognized（closeout 拒绝，要求补机器可读授权）
+    """
+    section = ledger_section_lines(body)
+    if section is None:
+        return "missing"
+    if not any(line.strip() and not line.strip().startswith(">") for line in section):
+        return "missing"
+    value = _authorization_value(section)
+    if value is None:
+        return "unrecognized"
+    # 子标题块形态的值带列表标记（`- 条件式：...`），去掉后再判。
+    value = value.lstrip("-*+ \t")
+    if not value:
+        return "unrecognized"
+    lowered = value.lower()
+    token_match = AUTH_TOKEN_RE.match(lowered)
+    if token_match and token_match.group(1) in ("auto", "manual"):
+        return token_match.group(1)
+    auto_hint = any(hint in lowered for hint in AUTH_AUTO_HINTS)
+    manual_hint = any(hint in lowered for hint in AUTH_MANUAL_HINTS)
+    if auto_hint:
+        return "auto"
+    if manual_hint:
+        return "manual"
+    return "unrecognized"
+
+
+# 正文校验（issue-create.sh 复用，与 R4 同口径）：非空 `## 拍板记录` + 至少一条 `- [ ]` AC。
+AC_ITEM_RE = re.compile(r"^[ \t]*[-*][ \t]+\[ \][ \t]+\S")
+
+
+def validate_issue_body(body: str) -> list[str]:
+    """校验一份将用于 `gh issue create` 的正文；返回问题列表（空 = 通过）。
+
+    - R4 同口径：`## 拍板记录` 段缺失 → 「拍板记录」类问题；段为空 → 同为缺失
+    - 至少一条未勾选 AC（`- [ ]` / `* [ ]`）——没有验收标准的票无法按 R6 收口
+    """
+    problems: list[str] = []
+    ledger = decision_ledger_state(body)
+    if ledger == "missing":
+        problems.append("正文缺少非空「## 拍板记录」段（R4 同口径，见 triage-labels.md「拍板闭环」）")
+    elif ledger == "empty":
+        problems.append("「## 拍板记录」段为空（R4 同口径，见 triage-labels.md「拍板闭环」）")
+    if not any(AC_ITEM_RE.match(line) for line in body.splitlines()):
+        problems.append("正文缺少验收标准复选框（至少一条 `- [ ]`；见 issue 正文「验收标准」）")
+    return problems
+
+
+def fetch_issue(number: int) -> dict:
+    """取单张 issue（含正文与标签），供 --issue / --authorization 使用。"""
+    result = run(["gh", "issue", "view", str(number),
+                  "--json", "number,title,body,state,labels"])
+    if result.returncode != 0:
+        fail(f"cannot query issue #{number}: {result.stderr.strip()}")
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"unexpected gh issue view response for #{number}: {exc}")
+
+
+AUTH_REMEDY = (
+    "在「## 拍板记录」写机器可读授权：`- **合并授权**：auto`（CI 绿 + 双轴审查通过即合并关单）"
+    "或 `- **合并授权**：manual`（先不合并，PR 留给用户审）"
+)
+
+
 def unticked_acceptance_items(body: str) -> int:
     """R6 判定（纯函数，不联网）：返回正文里**未勾选且未标注待人工验证**的 AC 条数。
 
@@ -324,17 +516,36 @@ def selftest() -> None:
     for body in SELFTEST_LEDGER_EMPTY:
         if decision_ledger_state(body) != "empty":
             raise SystemExit(f"selftest failed: expected empty ledger section: {body!r}")
-    # R4 恢复路径（#424 AC1）：缺段提示必须同时给出「继续实现 / PR 后问」，
-    # 否则下一次仍会把 warning 读成开工前置（#411 阻塞 54m40s）。
+    # R4 恢复路径（#617）：缺段提示必须同时给出「开工前问 / 补写 / 禁止拖到 PR 创建后」，
+    # 否则下一次仍会把 warning 读成「先补段、再开工」或退回「PR 后再问」的空等。
     hint_text = "\n".join(r4_hint_lines())
     for keyword in R4_RECOVERY_KEYWORDS:
         if keyword not in hint_text:
             raise SystemExit(f"selftest failed: R4 hint lost recovery keyword: {keyword}")
+    for body, expected in SELFTEST_LEDGER_AUTH:
+        actual = authorization_state(body)
+        if actual != expected:
+            raise SystemExit(
+                f"selftest failed: expected authorization {expected} for {body!r}, got {actual}")
+    for body in SELFTEST_BODY_OK:
+        problems = validate_issue_body(body)
+        if problems:
+            raise SystemExit(
+                f"selftest failed: valid issue body rejected: {problems} ({body!r})")
+    for body, fragment in SELFTEST_BODY_BAD:
+        problems = validate_issue_body(body)
+        if not any(fragment in problem for problem in problems):
+            raise SystemExit(
+                f"selftest failed: expected a '{fragment}' problem for {body!r}, got {problems}")
     print(f"selftest OK: {len(SELFTEST_MATCH)} match / {len(SELFTEST_NO_MATCH)} non-match cases")
     print(f"selftest OK: R4 {len(SELFTEST_LEDGER_HAS)} has-section / "
           f"{len(SELFTEST_LEDGER_MISSING)} missing / {len(SELFTEST_LEDGER_EMPTY)} empty-section cases")
     print(f"selftest OK: R4 恢复路径提示含 {' / '.join(R4_RECOVERY_KEYWORDS)}")
     print(f"selftest OK: R6 {len(SELFTEST_TICKS)} AC 勾选计数用例")
+    print(f"selftest OK: 合并授权解析 {len(SELFTEST_LEDGER_AUTH)} 用例"
+          f"（auto / manual / missing / unrecognized）")
+    print(f"selftest OK: 开票正文校验 {len(SELFTEST_BODY_OK)} 通过 / "
+          f"{len(SELFTEST_BODY_BAD)} 拒绝用例")
 
 
 def dangling_promises() -> list[tuple[str, int, int, str]]:
@@ -352,19 +563,96 @@ def dangling_promises() -> list[tuple[str, int, int, str]]:
     return findings
 
 
+LEDGER_STATE_TEXT = {
+    "ok": "ok",
+    "missing": "无「## 拍板记录」段",
+    "empty": "「## 拍板记录」段为空",
+}
+
+
+def single_issue_report(number: int, strict: bool, authorization_only: bool) -> int:
+    """票级台账（#617）：R4 三态 + R6 未勾 AC 计数，判据与全仓模式共用同一组纯函数。
+
+    单票模式**只判 R4 / R6**（与全仓模式的筛选差别不改变判据本身）；合并授权由
+    `--authorization` 单独输出，供 closeout 决定 arm 与否——两个面分开，是因为
+    「台账是否完整」与「授权是什么」在 closeout 里是两个步骤。
+    """
+    issue = fetch_issue(number)
+    body = issue.get("body") or ""
+    if authorization_only:
+        authorization = authorization_state(body)
+        if authorization in ("auto", "manual"):
+            print(authorization)
+            return 0
+        print(f"error: issue #{number} has no machine-readable merge authorization "
+              f"(state: {authorization})", file=sys.stderr)
+        print(f"  remedy: {AUTH_REMEDY}", file=sys.stderr)
+        return 1
+    ledger = decision_ledger_state(body)
+    unticked = unticked_acceptance_items(body)
+    print(f"== 票级台账 #{number}：{issue.get('title', '')}（{issue.get('state', '')}）==")
+    print(f"R4 拍板记录: {LEDGER_STATE_TEXT[ledger]}")
+    print(f"R6 未勾 AC: {unticked}")
+    if ledger == "ok" and unticked == 0:
+        print("== 结果：PASS ==")
+        return 0
+    print("\n== 结果：FAIL（closeout 会在这里拒绝，不 push / 不建 PR）==")
+    if ledger != "ok":
+        for line in r4_hint_lines():
+            print(line)
+    if unticked:
+        print("提示：关闭票前逐条勾选 AC（`- [x]`）；确实需人工/真机验证的项标 `- [ ] ⏳`，"
+              "R6 会跳过它（ticket-closeout §6）")
+    if strict:
+        return 1
+    return 0
+
+
+def validate_body_file(path: str) -> int:
+    """`--validate-body`：开票前正文校验（issue-create.sh 复用，与 R4 同口径）。"""
+    try:
+        body = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        fail(f"cannot read issue body file {path}: {exc}")
+    problems = validate_issue_body(body)
+    if not problems:
+        print(f"issue body ok: {path}")
+        return 0
+    print(f"error: issue body rejected: {path}", file=sys.stderr)
+    for problem in problems:
+        print(f"  - {problem}", file=sys.stderr)
+    return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="仓库台账体检（只读）")
     parser.add_argument("--strict", action="store_true", help="有 error 级 finding 时退出 1")
     parser.add_argument("--days", type=int, default=3, help="needs-triage 超期阈值（天，默认 3）")
     parser.add_argument("--ac-window-days", type=int, default=7,
                         help="R6 只检查最近 N 天内关闭的票（默认 7；0 = 只查今天）")
+    parser.add_argument("--issue", type=int, metavar="N",
+                        help="只检查这一张票（R4/R6，判据与全仓模式一致；#617）")
+    parser.add_argument("--authorization", action="store_true",
+                        help="与 --issue 连用：输出该票的合并授权 auto / manual（closeout 用）")
+    parser.add_argument("--validate-body", metavar="FILE",
+                        help="校验将用于 gh issue create 的正文（R4 + 至少一条 AC；#617）")
     parser.add_argument("--selftest", action="store_true",
-                        help="只跑承诺正则 + R4 拍板记录三态自测（不联网）")
+                        help="只跑纯函数自测（承诺正则 / R4 三态 / 授权 / 正文 / R6；不联网）")
     args = parser.parse_args()
 
     if args.selftest:
         selftest()
         return 0
+
+    if args.validate_body is not None:
+        return validate_body_file(args.validate_body)
+
+    if args.authorization and args.issue is None:
+        parser.error("--authorization requires --issue <n>")
+
+    if args.issue is not None:
+        chdir_repo_root()
+        return single_issue_report(args.issue, args.strict, args.authorization)
 
     chdir_repo_root()
     owner, name = repo_owner_name()

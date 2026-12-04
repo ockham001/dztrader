@@ -145,7 +145,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 > 该模板返回后，Lead 才能进入 [ticket-closeout.md](ticket-closeout.md) §4 的 push / 建 PR（硬前置：最后一轮只读验证已返回且无 BLOCKING）；未返回先 `wait_agent`，#252 因跳过该动作点把一次修复放大成两个串行 CI 周期（≈56min，证据见 ticket-closeout §1 第 11 条）。
 >
-> 验证轮是**一个** verifier 覆盖两轴 findings、交付时写 `standards` 与 `spec` 两个标记（不要按轴派两个——#496 因此白派 3 个验证成员）；push 时 `push-ticket.sh` 要求两个标记都停在 HEAD。
+> 验证轮是**一个** verifier 覆盖两轴 findings、交付时写 `standards` 与 `spec` 两个标记（不要按轴派两个——#496 因此白派 3 个验证成员）。**标记必须在最终 HEAD 上**：验证轮之后若还有修复 commit，收尾用 `./scripts/closeout.sh <n> --review-axes standards,spec` 在最终 HEAD 统一重写（#617：各会话手工写导致冻结时机不一致，#580 需 Re-mark at final HEAD、#586/#587 审查对象与最终提交不同树）。`push-ticket.sh` 要求两个标记都停在 HEAD。
 > 第 4 步写的标记由 `.githooks/pre-push` 只读检查（`review_marker.py check`，只 warning 不拦截），专门防 #253 的「验证轮被中止 → 未验证即合并」：那次修复 commit 推送时验证轮还没跑，验证准备随即被宿主 turn 中止，合并时该轮**从未发生**。标记让「哪个轴的验证停留在哪个 sha」在推送时可见；文件名为 `.cache/review/<issue>-<axis>.done`，`<axis>` 用 `standards` / `spec`。#309 AC6 起 `scripts/push-ticket.sh` 把该检查从 warning 升为默认拒绝（逃生口 `DZ_ALLOW_UNREVIEWED_PUSH=1`）。
 
 ---
