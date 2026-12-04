@@ -584,19 +584,21 @@ jobs:
             ./scripts/build.sh --config release "${args[@]}"
           fi
 
-      # 分片覆盖洞守卫（含 S8：每个分片目录必须真含测试）。
+      # ⚠ 分片 job **不能**跑 `check_ci_shards.py`（#608 实际 CI 两轮打红后的结论）。
       #
-      # ⚠ **必须在 Build 之后**（#608 实际 CI 打红后修正）：`gtest_discover_tests` 在
-      # POST_BUILD 阶段才生成 `<target>_tests.cmake`，而 ctest 靠那个文件枚举用例。
-      # configure 之后、build 之前跑 ctest -N 会得到 **0 个用例**，于是 S8 会对每个
-      # 分片目录报「finds 0 tests」——守卫把自己变成了常态化红（run 47246226219 实证：
-      # 只有带 run_preflight 的 webui 片执行该步、也只有它红，另 3 片绿，正好印证）。
+      # 它的 S8 检查「每个分片目录是否真含测试」，需要**全部分片目录**的
+      # `<target>_tests.cmake`。而分片 job 只构建自己那一片：webui 片构建完成后，
+      # `apps/sysmon` / `libs/*` / `apps/ctp` 的 `_tests.cmake` 根本不存在，
+      # 于是 S8 必然对其他片报「finds 0 tests」（run 47247997564 实证：
+      # webui 片报出 sysmon-api/ctp-master/libs-rest 共 10 条，而另 3 片全绿）。
       #
-      # 本步内容是「全仓静态事实」（shards.json vs ci.yml vs 各目录是否有测试），与分片
-      # 目录无关 —— 4 片各跑一遍是纯浪费，故只给 matrix.run_preflight 那个片执行。
-      - name: CI shard coverage (after build)
-        if: matrix.run_preflight && matrix.run_tests
-        run: python3 scripts/check_ci_shards.py
+      # 这不是 S8 逻辑错，是**归属错**：它只能在「全量构建树」里跑。
+      # 正确位置是**非 PR 的 `linux` job**（全量构建，见该 job 的 after-build 步骤）。
+      # PR 侧覆盖正确性由另外两道保证：
+      #   1. configure 期 cmake/DzShards.cmake 的 FATAL_ERROR（完整性硬校验）；
+      #   2. preflight 的 `check_ci_shards.py --allow-missing`（--c-only 段，静态部分）。
+      #
+      # 下方 ccache stats 保留：它是本片的真实构建证据。
 
       - name: ccache stats
         if: always() && (matrix.build_all || matrix.run_tests)

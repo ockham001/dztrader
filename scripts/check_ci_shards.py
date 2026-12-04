@@ -172,6 +172,12 @@ def check_shard_dirs_have_tests(data: dict, build_root: Path) -> list[str]:
 
     只在构建树存在时检查（preflight 在 CI 里跑在 configure 之前，此时没有构建树，
     由调用方用 --allow-missing 跳过）。
+
+    ⚠ **只能在「全量构建树」里跑**（#608 实测两轮打红）：S8 要对**每一个**分片目录
+    枚举用例，而分片 job 只构建自己那一片 —— 其余目录的 `<target>_tests.cmake` 不存在
+    （那是 POST_BUILD 产物），`ctest -N` 返回 0，S8 会把别的片全报成漏洞
+    （run 47247997564：webui 片报出 sysmon-api/ctp-master/libs-rest 共 10 条）。
+    正确位置是非 PR 的 `linux` job（全量构建）；PR 分片路径**不要**调本脚本。
     """
     findings: list[str] = []
     for s in data["shards"]:
