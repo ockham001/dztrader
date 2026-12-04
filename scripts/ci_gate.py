@@ -27,27 +27,36 @@ skipped，因此可以安全地作为唯一 required check。
 全量"一致）。两个开关：`ci_full`（PR 带 ci-full 标签，强制 Windows 跑）、
 `run_perf`（dispatch 勾选性能基准，会让 linux 跑起来）。
 
-    event              mode  ci_full  run_perf | scope    windows  linux
-    pull_request       fast  false    -        | success  skipped  success
-    pull_request       fast  true     -        | success  success  success
-    pull_request       full  false    -        | success  success  success
-    pull_request       full  true     -        | success  success  success
-    push               -     -        -        | skipped  skipped  success
-    workflow_dispatch  -     -        true     | skipped  skipped  success
-    workflow_dispatch  -     -        false    | skipped  skipped  skipped
-    schedule           -     -        -        | skipped  skipped  skipped
+    event              mode  ci_full  run_perf | scope   win*  linux-plan  linux-pr  linux-smoke  linux
+    pull_request       fast  false    -        | succ    skip  success     success   skipped      skipped
+    pull_request       fast  true     -        | succ    succ  success     success   success      skipped
+    pull_request       full  false    -        | succ    succ  success     success   success      skipped
+    pull_request       full  true     -        | succ    succ  success     success   success      skipped
+    push               -     -        -        | skip    skip  skipped     skipped   skipped      success
+    workflow_dispatch  -     -        true     | skip    skip  skipped     skipped   skipped      success
+    workflow_dispatch  -     -        false    | skip    skip  skipped     skipped   skipped      skipped
+    schedule           -     -        -        | skip    skip  skipped     skipped   skipped      skipped
+
+（`win*` 是 windows / windows-plan / windows-smoke / windows-shard-reconcile 的简写，
+四者同条件同结论。）
 
 上面每一行的依据都来自 `ci.yml` 的 `if:` 条件，改 `if:` 必须同步本表：
 
-  - `scope`   只跑 pull_request。
-  - `windows` 只跑 PR，且需 `mode == full` **或** 带 `ci-full` 标签。
-  - `linux`   `!cancelled() && (push || pull_request || (dispatch && run_perf))`。
-              注意：**schedule 与默认 dispatch 下 linux 是 skipped**（实测 schedule run
-              46896601084、dispatch run 40256080312 均为 skipped）——这两个事件只为
-              预热 Windows 缓存而存在。
-  - fast 下 linux 是 **success** 不是 skipped：fast 跳过的是 linux job 内部的
-    Build / Tests / 前端步骤，job 本身照常跑完 preflight（实测 run 46865675309），
-    而 preflight 正是 scripts / docs 改动的验证面。
+  - `scope`      只跑 pull_request。
+  - `win*`       只跑 PR，且需 `mode == full` **或** 带 `ci-full` 标签（同进同退）。
+  - `linux-plan` **所有 PR 都跑**（#608 审查 B1）：它要在 fast 下产出 `preflight-only`
+                 那一个片。若它按 full 条件跳过，fast PR 会一个 Linux job 都不跑。
+  - `linux-pr`   同上，所有 PR 都跑；matrix 在 fast 下只有 `preflight-only`
+                 （只执行 preflight，不 build/test/frontend）。
+  - `linux-smoke` 只在 full / ci-full：它构建全部生产 exe + 集成冒烟，
+                 fast 下没有意义（且很贵）。
+  - `linux`      **非 PR 专用**：`!cancelled() && (push || (dispatch && run_perf))`。
+                 PR 侧一律 skipped —— PR 走上面的分片三件套（#608）。
+                 schedule 与默认 dispatch 下也 skipped（这两个事件只为预热 Windows 缓存）。
+
+  **为什么 fast 下必须有 linux-plan / linux-pr = success**：preflight 是 scripts / docs
+  改动的唯一验证面（#289 快路径语义）。它们若 skipped，fast PR 将毫无验证，而本门禁
+  因为期望值同样写成 skipped 而照样判绿 —— 那是 fail-open（#608 审查 B1 实测）。
 
 ## 三份拷贝与它们的绑定（改一处必须同步，preflight 会拦）
 
@@ -158,10 +167,13 @@ def expected_for(sit: Situation) -> dict[str, str]:
             "windows-smoke": SUCCESS if heavy_runs else SKIPPED,
             # 分片计数对账与 windows 同条件（它 needs windows，没分片就没得对账）。
             "windows-shard-reconcile": SUCCESS if heavy_runs else SKIPPED,
-            # Linux 分片（#608）：与 Windows 同条件。linux-plan 产 matrix、linux-pr 消费，
-            # linux-smoke 是拆出来的集成冒烟（dz_smoke_test 需要 5 个跨片 exe）。
-            "linux-plan": SUCCESS if heavy_runs else SKIPPED,
-            "linux-pr": SUCCESS if heavy_runs else SKIPPED,
+            # Linux 分片（#608）：linux-plan / linux-pr 在**所有** PR 上跑 ——
+            # fast 下 matrix 只有 `preflight-only` 一个片，它执行 preflight（scripts /
+            # docs 改动的唯一验证面，见 ci.yml 的 #289 快路径说明）。若它们在 fast 下
+            # 也 skipped，fast PR 会毫无验证而本门禁仍判绿（#608 审查 B1）。
+            # linux-smoke 仍只在 full/ci-full：它构建全部生产 exe，fast 下没有意义。
+            "linux-plan": SUCCESS,
+            "linux-pr": SUCCESS,
             "linux-smoke": SUCCESS if heavy_runs else SKIPPED,
             # 非 PR 的全量 linux job 在 PR 上一律 skipped（#608 把 PR 拆到上面三个）。
             "linux": SKIPPED,
@@ -288,7 +300,7 @@ def results_from_needs(raw: str) -> dict[str, str]:
 
 # 手写独立期望：(event, mode, ci_full, run_perf) -> {job: conclusion}
 SELFTEST_EXPECTATIONS = [
-    (("pull_request", "fast", False, False), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SKIPPED, "linux-pr": SKIPPED, "linux-smoke": SKIPPED, "linux": SKIPPED}),
+    (("pull_request", "fast", False, False), {"scope": SUCCESS, "windows-plan": SKIPPED, "windows": SKIPPED, "windows-smoke": SKIPPED, "windows-shard-reconcile": SKIPPED, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SKIPPED, "linux": SKIPPED}),
     (("pull_request", "fast", True, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
     (("pull_request", "full", False, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),
     (("pull_request", "full", True, False), {"scope": SUCCESS, "windows-plan": SUCCESS, "windows": SUCCESS, "windows-smoke": SUCCESS, "windows-shard-reconcile": SUCCESS, "linux-plan": SUCCESS, "linux-pr": SUCCESS, "linux-smoke": SUCCESS, "linux": SKIPPED}),

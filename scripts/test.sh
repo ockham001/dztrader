@@ -20,6 +20,10 @@
 # 的测试。**必须同时保留 --preset**：只用 --test-dir 会绕过 test-base 的 label
 # 过滤，把 slow/perf 用例也发现出来（Windows 侧实测多 21 个，#597 同款陷阱）。
 # 可重复传入多个目录（一片可能覆盖多个模块），与 test.ps1 -TestDir 语义一致。
+#
+# --exclude（#608）：分片时要把集成冒烟剔出去（它 spawn 跨片 exe，由独立的
+# linux-smoke job 跑）。不能用 --test-name 表达「除 X 外全部」——ctest 走 POSIX
+# ERE、不支持负向前瞻，会静默匹配不到任何用例造成假绿。
 
 set -euo pipefail
 
@@ -29,6 +33,7 @@ usage() {
     echo "  无 --label 时跑 fast 档；slow/perf 为显式可选档"
     echo "  --test-name 可重复（用 | 合成一个 ctest -R）；regex 匹配 <Fixture>.<Case>，不是源文件名"
     echo "  --test-dir 可重复，只跑这些目录下的用例（CI 分片用）；与 --preset 同时生效"
+    echo "  --exclude 可重复（用 | 合成 ctest -E）；排除匹配的用例，用于分片时剔掉集成冒烟"
     echo "  --list 只打印用例名（ctest -N），用于查 --test-name 该填什么"
 }
 
@@ -47,6 +52,7 @@ CONFIG=""
 LABEL=""
 TEST_NAMES=()
 TEST_DIRS=()
+EXCLUDES=()
 LIST=0
 
 while [ $# -gt 0 ]; do
@@ -55,6 +61,7 @@ while [ $# -gt 0 ]; do
         -L|--label) require_value $# "--label" "${2:-}"; LABEL="$2"; shift 2 ;;
         -t|--test-name) require_value $# "--test-name" "${2:-}"; TEST_NAMES+=("$2"); shift 2 ;;
         -d|--test-dir) require_value $# "--test-dir" "${2:-}"; TEST_DIRS+=("$2"); shift 2 ;;
+        -x|--exclude) require_value $# "--exclude" "${2:-}"; EXCLUDES+=("$2"); shift 2 ;;
         --list) LIST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -88,6 +95,14 @@ if [ ${#TEST_NAMES[@]} -gt 0 ]; then
     done
     CTEST_ARGS+=(-R "$joined_regex")
 fi
+if [ ${#EXCLUDES[@]} -gt 0 ]; then
+    # 与 --test-name 对称：多个 exclude 用 | 合成一个 -E 正则。
+    joined_excl=""
+    for name in "${EXCLUDES[@]}"; do
+        joined_excl="${joined_excl:+$joined_excl|}${name}"
+    done
+    CTEST_ARGS+=(-E "$joined_excl")
+fi
 if [ "$LIST" -eq 1 ]; then
     CTEST_ARGS+=(-N)
 fi
@@ -110,6 +125,19 @@ fi
 # 用例名是 <Fixture>.<Case>，猜源文件名会得到 rc=8 "No tests were found"——
 # 与「测试红」同形但含义完全不同（#281）。一次调用查全量用例名，替代反复试错。
 if [ "$LIST" -eq 1 ]; then
+    # --list 也要尊重 --test-dir：否则 `--list --test-dir X` 会返回**全量**用例名，
+    # 让人据此填 --test-name 后在分片里跑空（实测：--list --test-dir libs/core 曾
+    # 返回 4512 而非 130）。多目录时逐个列。
+    if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
+        i=0
+        while [ $i -lt ${#RUN_DIR_ARGS[@]} ]; do
+            d="${RUN_DIR_ARGS[$((i+1))]}"
+            echo "=== ctest ${CTEST_ARGS[*]} --test-dir $d ==="
+            ctest "${CTEST_ARGS[@]}" --test-dir "$d" || true
+            i=$((i+2))
+        done
+        exit 0
+    fi
     echo "ctest ${CTEST_ARGS[*]}"
     exec ctest "${CTEST_ARGS[@]}"
 fi

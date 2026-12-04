@@ -416,10 +416,13 @@ jobs:
   linux-plan:
     name: Linux shard plan
     needs: scope
-    if: >-
-      github.event_name == 'pull_request' &&
-      (needs.scope.outputs.mode == 'full' ||
-       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    # ⚠ 在**所有** PR 上跑，不加 full/ci-full 条件（#608 审查 B1）。
+    # 原因：fast 模式下需要产出 `preflight-only` 那一个片，而 preflight 是
+    # scripts/docs 改动的**唯一**验证面（#289 快路径的语义就是「跳过重活、保留
+    # preflight」）。若这里也要求 full，fast PR 会一个 Linux job 都不跑 —— 等于
+    # 静默丢掉整个验证面，而 ci-gate 仍会判绿（因为期望值同样被写成 skipped）。
+    if: github.event_name == 'pull_request'
+
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
@@ -433,11 +436,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      # 以下三步只在「需要分片」时才有意义（full 或 ci-full）。fast 下 matrix 是固定的
+      # `preflight-only`，不必装 conan / configure —— 省约 40s（#608 审查：fast 路径要廉）。
       - name: Install Conan
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
         run: pip install "conan==2.32.0"
 
       # PR 侧缓存只读（#606）：写入方是 main 的 linux job。
       - name: Restore Conan packages (read-only, #606)
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -448,11 +455,14 @@ jobs:
 
       # 只 configure（拿到 shards.json），不 build —— 本 job 的唯一产出是 matrix。
       - name: Setup (conan install + cmake configure)
+        if: needs.scope.outputs.mode == 'full' || contains(github.event.pull_request.labels.*.name, 'ci-full')
         run: ./scripts/setup.sh release
 
       # matrix 的生成逻辑在脚本里（可单测），不在 yaml 里内联 python：
       # matrix 配错 = 分片覆盖洞（某片没跑 = 那些测试永不运行而 CI 全绿），
       # 这是本仓反复踩过的失效形态，必须有 selftest 兜住。
+      # --shards 在 fast 下允许不存在：脚本的 fast 分支在读取 shards.json 之前就返回，
+      # 不会因文件缺失而失败（已由 selftest 覆盖）。
       - name: Emit matrix from shards.json
         id: shards
         run: |
@@ -468,10 +478,10 @@ jobs:
   linux-pr:
     name: Linux (${{ matrix.name }})
     needs: [scope, linux-plan]
-    if: >-
-      github.event_name == 'pull_request' &&
-      (needs.scope.outputs.mode == 'full' ||
-       contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    # 同样在所有 PR 上跑（#608 审查 B1）：matrix 在 fast 下只有 `preflight-only` 一个片，
+    # 该片只执行 preflight、不 build/test/frontend。条件式跳过会让 fast PR 无验证。
+    if: github.event_name == 'pull_request'
+
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -520,9 +530,14 @@ jobs:
       - name: Install clang-format 21 (apt.llvm.org, official LLVM)
         if: matrix.run_preflight
         run: |
+          # ⚠ 必须加 apt.llvm.org 源：ubuntu-24.04 的 noble 官方仓库**没有**
+          # clang-format-21（只有 18）。漏掉这行会让 apt-get install 直接失败，
+          # 整片 linux-pr 红 → PR 永久红。与 linux job 的同名步骤必须保持一致。
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-format-21
+          echo "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-toolchain-21.list > /dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y clang-format-21
+          clang-format-21 --version
 
       - name: Repo preflight (C 段，清单见脚本头)
         if: matrix.run_preflight
@@ -552,7 +567,12 @@ jobs:
       - name: Setup (conan install + cmake configure)
         run: ./scripts/setup.sh release
 
+      # 分片覆盖洞守卫：内容是「全仓静态事实」（shards.json vs ci.yml vs 各目录
+      # 是否有测试），与分片目录无关 —— 4 片各跑一遍是纯浪费，与「preflight 只在一个
+      # 片跑」同一理由。给 matrix.run_preflight=true 的那个片执行即可。
+      # 注意：它必须在 configure 之后（要 shards.json），因此不能并进 preflight。
       - name: CI shard coverage (after configure)
+        if: matrix.run_preflight
         run: python3 scripts/check_ci_shards.py
 
       # 构建本片 target（来自 shards.json，见 cmake/DzShards.cmake）。
@@ -597,17 +617,18 @@ jobs:
           fi
           dirs="${{ matrix.dirs }}"
           [ -n "$dirs" ] || { echo "::error::empty dirs for shard ${{ matrix.name }}"; exit 1; }
-          # 多个 --test-dir 要逐个跑（ctest 只接受一个 --test-dir），任一红即整片红。
-          rc=0
+          # 走 test.sh 而不是裸 ctest（#608 审查 B2）：裸 ctest 用默认**串行**，
+          # 实测 apps/master 串行 47.1s vs -j4 12.2s —— 4 倍差距会直接吃掉分片收益。
+          # test.sh 统一处理并行度（CTEST_PARALLEL_LEVEL=4）、test_home 清空与构建锁。
+          args=()
           for d in ${dirs//,/ }; do
-            echo "=== ctest ${d} ==="
-            if ! ctest --preset linux-release \
-                 --test-dir "build/linux/x86_64/Release/$d" \
-                 -E '^Smoke(Test|DegradedTest|TdLifecycleTest)\.'; then
-              rc=1
-            fi
+            args+=(--test-dir "build/linux/x86_64/Release/$d")
           done
-          exit "$rc"
+          # 集成冒烟剔出分片：它 spawn 5 个跨片 exe，由独立的 linux-smoke job 跑。
+          # 用 --exclude（ctest -E）而非 --test-name：后者是 -R 白名单，
+          # 要表达「除 smoke 外全部」需要负向前瞻，而 ctest 走 POSIX ERE、不支持。
+          ./scripts/test.sh --config release "${args[@]}" \
+            --exclude '^Smoke(Test|DegradedTest|TdLifecycleTest)\.'
 
       # 前端五件套只在一个片跑（matrix.run_frontend），否则 4 片各跑一遍。
       - name: Frontend Type Check
@@ -952,12 +973,12 @@ jobs:
       - name: CI shard coverage (after configure)
         run: python3 scripts/check_ci_shards.py
 
-      # 快路径（#289 AC3）：fast 模式下跳过构建与测试，但**只有 PR 才可能 fast**。
-      # `needs.scope.outputs.mode != 'fast'` 在非 PR 事件下取值是空串（scope job 未跑），
-      # 此时 `github.event_name != 'pull_request'` 分支为真 → 照常执行（main push 全量）。
-      # `ci-full` 标签是独立逃生口：fast + 标签也强制跑。
+      # #608：本 job 只跑非 PR 事件（main push / run_perf dispatch），所以这里不再需要
+      # 「fast 跳过 / ci-full 强制」的条件 —— 那些条件在非 PR 下恒真，已清理。
+      # fast 快路径现在由 linux-pr 的 `preflight-only` 片承担（见该 job）。
       - name: Build (C++ + frontend dist)
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         run: ./scripts/build.sh --config release
 
       # 命中率证据（#289 AC4）：ubuntu-24.04 的 ccache 4.9 不支持 action 的 JSON job
@@ -993,7 +1014,8 @@ jobs:
           retention-days: 30
 
       - name: C++ Tests (incl. integration smoke)
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         run: ./scripts/test.sh --config release
 
       # 性能基准（#164）：report-only，默认门禁不跑。手动 workflow_dispatch 勾选
@@ -1010,24 +1032,28 @@ jobs:
       # 都必然把 mode 判成 full —— 也就是说 **fast 模式下不可能存在前端失败面**，
       # 这些步骤只会空转（每步 npm 冷启动 + type-check 约十几秒到一分钟）。
       - name: Frontend Type Check
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm run type-check
 
       - name: Frontend Lint
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm run lint && npm run lint:css
 
       - name: Frontend Contract Types Freshness
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: |
           npm run gen:types
           git diff --exit-code src/types/generated.ts
 
       - name: Frontend Tests
-        if: needs.scope.outputs.mode != 'fast' || github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-full')
+        # #608：本 job 只跑非 PR 事件（见 job 的 if），这里原本的 fast/ci-full
+        # 条件已恒真，属自己改动造成的孤儿，按 §五.1 清理。
         working-directory: apps/webui/frontend
         run: npm test
 

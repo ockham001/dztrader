@@ -102,8 +102,10 @@ class GreenCasesTest(unittest.TestCase):
             "--result", "windows=skipped",
             "--result", "windows-smoke=skipped",
             "--result", "windows-shard-reconcile=skipped",
-            "--result", "linux-plan=skipped",
-            "--result", "linux-pr=skipped",
+            # fast PR 仍必须跑 preflight —— 它是 scripts/docs 改动的唯一验证面
+            # （#608 审查 B1：若这里 skipped，fast PR 将毫无验证而门禁仍判绿）。
+            "--result", "linux-plan=success",
+            "--result", "linux-pr=success",
             "--result", "linux-smoke=skipped",
             "--result", "linux=skipped",
         ])

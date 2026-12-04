@@ -47,19 +47,6 @@ import json
 import sys
 from pathlib import Path
 
-# matrix 每项携带的字段。job 侧全部用这些开关驱动 if:，**不在 yaml 里再判断片名**
-# （片名是显示用的，判断逻辑依赖它就是第二处定义，必然漂移）。
-SHARD_FIELDS = (
-    "name",
-    "dirs",
-    "targets",
-    "build_all",
-    "run_preflight",
-    "run_tests",
-    "run_frontend",
-)
-
-
 def _entry(
     name: str,
     *,
