@@ -62,7 +62,9 @@ TEST_F(TdConfigTest, LoadFullConfig) {
 
     auto cfg = TdConfig::load(path_, "td");
     EXPECT_EQ(cfg.qry_min_interval_ms, 900);
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);
+    // 进程级 ext 默认不含任何规则（`rules` 键缺省 = 全局层未配置）——#584 删除
+    // `enable_lock_mode` 后，进程级 ext 唯一形态就是全局层规则。
+    EXPECT_TRUE(cfg.ext.rules.empty());
     ASSERT_EQ(cfg.accounts.size(), 1u);
     EXPECT_EQ(cfg.accounts[0].account_id, "account_001");
     EXPECT_EQ(cfg.accounts[0].account_name, "主账户");
@@ -77,7 +79,7 @@ TEST_F(TdConfigTest, LoadDefaultsOmittedFields) {
     write_json(R"json({"accounts": []})json");
     auto cfg = TdConfig::load(path_, "td");
     EXPECT_EQ(cfg.qry_min_interval_ms, 1100);
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);
+    EXPECT_TRUE(cfg.ext.rules.empty());
     EXPECT_TRUE(cfg.accounts.empty());
 }
 
@@ -117,12 +119,34 @@ TEST_F(TdConfigTest, LoadIgnoresRemovedLegacyAccountCurrency) {
     EXPECT_FALSE(cfg.to_safe_json()["accounts"][0].contains("currency_id"));
 }
 
+TEST_F(TdConfigTest, LoadIgnoresRemovedLockModeKey) {
+    // ADR 0068 决策 10 / #584：进程级 `ext.enable_lock_mode` 已删除（Lock 语义由 AUTO 顺序表
+    // 尾部的 Open 唯一表达）。旧配置文件里的该键按总则 §8「未知字段忽略」继续可加载——
+    // 不抛、不致命退出，同 section 里的全局层规则照常解析。这是「无需迁移」承诺的回归锁。
+    write_json(R"json({"accounts": [{"account_id": "account_001",
+                                     "ext": {"broker_id": "9999", "password": "123456"}}],
+                        "ext": {"enable_lock_mode": false,
+                                "rules": {"max_order_volume": 12}}})json");
+    TdConfig cfg;
+    ASSERT_NO_THROW(cfg = TdConfig::load(path_, "td"));
+    ASSERT_TRUE(cfg.ext.rules.max_order_volume.has_value());
+    EXPECT_EQ(*cfg.ext.rules.max_order_volume, 12);
+    EXPECT_EQ(validate(cfg), std::nullopt);
+    // 上报 payload 里不再有该键（旧键既不解释、也不回显）
+    EXPECT_FALSE(cfg.to_safe_json()["ext"].contains("enable_lock_mode"));
+    // 下一次 save() 落盘时该键消失（load → save 是配置 op 的通用落盘路径）。
+    path_ = tmp_dir_ / "roundtrip.json";
+    cfg.save(path_, "td");
+    auto reloaded = TdConfig::load(path_, "td");
+    EXPECT_FALSE(reloaded.to_safe_json()["ext"].contains("enable_lock_mode"));
+}
+
 TEST_F(TdConfigTest, LoadFileNotExistsReturnsDefaults) {
     const auto missing = tmp_dir_ / "nonexistent.json";
     auto cfg = TdConfig::load(missing, "td");
     EXPECT_TRUE(cfg.accounts.empty());
     EXPECT_EQ(cfg.qry_min_interval_ms, 1100);
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);
+    EXPECT_TRUE(cfg.ext.rules.empty());
 }
 
 /// 契约 td-config §6「文件缺失」路径：自愈写回，使下次启动拿到可编辑的文件。
@@ -165,7 +189,7 @@ TEST_F(TdConfigTest, LoadSectionMissingReturnsDefaults) {
     auto cfg = TdConfig::load(path_, "td");
     EXPECT_TRUE(cfg.accounts.empty());
     EXPECT_EQ(cfg.qry_min_interval_ms, 1100);
-    EXPECT_TRUE(cfg.ext.enable_lock_mode);
+    EXPECT_TRUE(cfg.ext.rules.empty());
 }
 
 /// 契约 td-config §6「section 缺失」也走自愈：补出 td section，且保留同文件其他 section。
@@ -283,7 +307,7 @@ TEST_F(TdConfigTest, LoadInvalidContentDoesNotOverwriteFile) {
 TEST_F(TdConfigTest, SaveAndLoadRoundTrip) {
     TdConfig cfg;
     cfg.qry_min_interval_ms = 900;
-    cfg.ext.enable_lock_mode = false;
+    cfg.ext.rules.max_order_volume = 55;
     AccountConfig acct;
     acct.account_id = "test_001";
     acct.account_name = "测试账户";
@@ -299,7 +323,8 @@ TEST_F(TdConfigTest, SaveAndLoadRoundTrip) {
 
     auto loaded = TdConfig::load(path_, "td");
     EXPECT_EQ(loaded.qry_min_interval_ms, 900);
-    EXPECT_FALSE(loaded.ext.enable_lock_mode);
+    ASSERT_TRUE(loaded.ext.rules.max_order_volume.has_value());
+    EXPECT_EQ(*loaded.ext.rules.max_order_volume, 55);
     ASSERT_EQ(loaded.accounts.size(), 1u);
     EXPECT_EQ(loaded.accounts[0].account_id, "test_001");
     EXPECT_EQ(loaded.accounts[0].account_name, "测试账户");
@@ -359,10 +384,13 @@ TEST_F(TdConfigTest, ToSafeJsonDoesNotModifyOriginal) {
 
 TEST_F(TdConfigTest, ToSafeJsonKeepsTopLevelProcessExt) {
     TdConfig cfg;
-    cfg.ext.enable_lock_mode = false;
+    cfg.ext.rules.max_order_volume = 7;
     auto j = cfg.to_safe_json();
     ASSERT_TRUE(j.contains("ext"));
-    EXPECT_FALSE(j["ext"]["enable_lock_mode"].get<bool>());
+    EXPECT_EQ(j["ext"]["rules"]["max_order_volume"], 7);
+    // #584：已删除的 `enable_lock_mode` 不得重新出现在上报 payload 里（dzweb / 前端镜像
+    // 以该 payload 为准，多一个键会让它们以为配置面还有这个开关）。
+    EXPECT_FALSE(j["ext"].contains("enable_lock_mode"));
 }
 
 /// 契约 td-config §2.4：回报 payload 的全量结构（通用层 + ext 分层）。
@@ -370,7 +398,7 @@ TEST_F(TdConfigTest, ToSafeJsonKeepsTopLevelProcessExt) {
 TEST_F(TdConfigTest, ToSafeJsonMatchesContractFullShape) {
     TdConfig cfg;
     cfg.qry_min_interval_ms = 800;
-    cfg.ext.enable_lock_mode = false;
+    cfg.ext.rules.max_order_volume = 7;
     AccountConfig acct;
     acct.account_id = "00001";
     acct.account_name = "主账户";
@@ -390,7 +418,9 @@ TEST_F(TdConfigTest, ToSafeJsonMatchesContractFullShape) {
     // 契约 §2.4 顶层键
     EXPECT_EQ(j["qry_min_interval_ms"], 800);
     ASSERT_TRUE(j["ext"].is_object());
-    EXPECT_FALSE(j["ext"]["enable_lock_mode"].get<bool>());
+    EXPECT_EQ(j["ext"]["rules"]["max_order_volume"], 7);
+    EXPECT_FALSE(j["ext"].contains("enable_lock_mode"))
+        << "removed key must not reappear in the reported config mirror (#584)";
     ASSERT_TRUE(j["accounts"].is_array());
     ASSERT_EQ(j["accounts"].size(), 1u);
 

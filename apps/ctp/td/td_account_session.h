@@ -5,7 +5,7 @@
 //
 // 职责:
 // - 持有 CThostFtdcTraderApi + TdSpi (per-account 实例)
-// - 持有 OrderRefMap + RiskGate + TdStateMachine + PositionHolding map
+// - 持有 OrderRefMap + TdStateMachine + PositionHolding map + 交易规则快照
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
 //
@@ -179,9 +179,14 @@ public:
     void on_rsp_error(const OnRspErrorTdField& f);
 
     // === 业务接口 ===
-    /// 下单. 内部: 枚举校验 -> 就绪/合约/风控 -> 拆单规划 (`plan_order`) -> 逐 leg
-    /// (order_ref 递增 -> 映射表登记 -> 发送钩子 / `ReqOrderInsert` -> 撤单定位登记).
-    /// 失败 (非 Ready / 风控拒绝 / instrument 未就绪 / 规划失败 / CTP 返回非 0) 记日志, 不抛异常.
+    /// 下单. 内部: 枚举校验 -> 就绪/合约/指令检查 (`check_order_risk`) -> 拆单规划
+    /// (`plan_order`) -> 逐 leg (order_ref 递增 -> 映射表登记 -> 发送钩子 / `ReqOrderInsert`
+    /// -> 撤单定位登记).
+    /// **指令检查的开关与阈值全部来自拍平后的规则快照**（ADR 0068 决策 9）：
+    /// `ResolvedRules::risk_enabled` 关闭时一条分支跳过全部拦截规则；未配置阈值时
+    /// （默认 0）不产生任何拒单。
+    /// 失败 (非 Ready / 未知合约 / 枚举非法 / 风控拒绝 / instrument 未就绪 / 规划失败 /
+    /// CTP 返回非 0) 记日志, 不抛异常.
     void place_order(const DzOrderReq& req);
 
     /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
@@ -202,7 +207,6 @@ public:
     TdState state() const noexcept { return state_machine_.state(); }
     bool is_ready() const noexcept { return state() == TdState::Ready; }
     const std::string& account_id() const noexcept { return account_id_; }
-    RiskGate& risk_gate() noexcept { return risk_gate_; }
     const TdStateMachine& state_machine() const noexcept { return state_machine_; }
 
     /// 设置当前交易日 (DzDate, 距纪元天数). 日切/登录时由 TdApi 调用.
@@ -907,7 +911,6 @@ private:
     std::unique_ptr<TdSpi> spi_;
 
     TdStateMachine state_machine_;
-    RiskGate risk_gate_;
     /// 三层交易规则的拍平快照（#579）。可空 = 尚无规则（消费方 fail-closed）。由 `TdApi`
     /// 注入并在配置保存成功后整体替换。
     std::shared_ptr<const TradingRulesSnapshot> rules_snapshot_;

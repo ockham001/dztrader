@@ -6,20 +6,20 @@
 
 类型层真相源：`libs/platform/include/dztrader/platform/risk_reject.h`。
 
-**实现状态（未接线）**：td 已产出本帧（写侧落地）；dzweb 无消费、无镜像 domain、无 WS 消息、前端无展示。
+**实现状态（dzweb 侧未接线）**：td 侧自 #584 起在账户风控开关 `risk_control_enabled` 打开时真实产出本帧（此前 `RiskGate` 硬编码关闭，等于从未产出）；dzweb 无消费、无镜像 domain、无 WS 消息、前端无展示。
 
 ---
 
 ## DZ_FRAME_TD_RISK_REJECT
 
-**语义**：委托请求被本地风控门拒绝时通知 UI（撤单路径当前未接风控——`RiskGate::check_cancel` 无生产调用，本帧仅由委托触发；接线撤单风控时需同步扩展本契约）
+**语义**：委托请求被本地风控门拒绝时通知 UI（撤单路径不接风控，本帧仅由委托触发；接线撤单风控时需同步扩展本契约）
 **数据流**：形态 4（总则 §4.2）——td → dzweb；消费、镜像 domain、WS 消息均**未接线**
 **Payload**：JSON
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `account_id` | string | 被拒请求所属账户 |
-| `rule_name` | string | 触发的规则名（如 `"max_order_volume"`） |
+| `rule_name` | string | 触发的规则名，当前取值 `price_tick` / `max_order_volume` / `max_order_value`（#584） |
 | `reason` | string | 拒绝原因（展示文本，UTF-8） |
 | `timestamp_ns` | int | Unix 纳秒时间戳；前端 JS 有效整数上限 2^53，dzweb 镜像/WS 转发需转 ms 或字符串 |
 

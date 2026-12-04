@@ -36,7 +36,6 @@ namespace dztrader::test {
 struct TdConfigSeed {
     // --- 进程层 ---
     int qry_min_interval_ms = 1100;  ///< 查询通道最小发送间隔（毫秒，ADR 0055）
-    bool enable_lock_mode = true;    ///< 进程级 `ext`：开平仓转换 LOCK 模式
 
     // --- 三层交易规则（#579 / ADR 0068）---
     // 默认三层都空 = 未配置（拍平时 AUTO 顺序表取出厂默认、阈值 0 = 不检查）。
@@ -73,7 +72,6 @@ struct TdConfigSeed {
 [[nodiscard]] inline nlohmann::json make_td_config_json(const TdConfigSeed& seed = {}) {
     ctp::TdConfig config;
     config.qry_min_interval_ms = seed.qry_min_interval_ms;
-    config.ext.enable_lock_mode = seed.enable_lock_mode;
     config.ext.rules = seed.global_rules;
     config.product_rules = seed.product_rules;
     config.instrument_rules = seed.instrument_rules;

@@ -25,7 +25,8 @@
  * `OrderPlanRules`，不另立一份 AUTO 顺序表定义。同一规则两处定义必然漂移。
  *
  * **消费方**：AUTO 顺序表自 #580 起由 `place_order` → `plan_order` 真实消费（下单热路径一次
- * 指针解引用取全）；风控阈值字段的读取在 #584。
+ * 指针解引用取全）；`risk_enabled` 与两个阈值自 #584 起由 `place_order` → `check_order_risk`
+ * 消费（`RiskContext` 一次填全，风控层不再查表）。
  *
  * **AUTO 顺序表的语义校验在配置写入期执行**（#581 落地）：四条规则（非空 / 以开仓结尾 /
  * 不重复 / 开仓不在非末尾）的唯一实现是 `is_valid_auto_sequence`（`td_order_plan.h`），
@@ -64,9 +65,9 @@ namespace dztrader::ctp {
 /// 字段语义：
 /// - `auto_sequence`：AUTO 开平顺序表。**未写 = 继承上层**；写了空数组 = 显式配成空表
 ///   （非法配置，由 `validate_trading_rules_layer` 在写入期拒绝，本层如实保留以便校验能看见）。
-/// - `max_order_volume`：单笔手数上限，`0` = 不检查（与既有 `RiskConfig::max_order_volume`
-///   语义一致）。注意「显式配 0」与「没配」是**两件不同的事**：前者表示「本层起不检查」，
-///   后者表示「继承上层」。
+/// - `max_order_volume`：单笔手数上限，`0` = 不检查（消费方 `check_order_risk` 的
+///   `RiskContext::max_order_volume`）。注意「显式配 0」与「没配」是**两件不同的事**：
+///   前者表示「本层起不检查」，后者表示「继承上层」。
 /// - `max_order_value`：单笔金额上限（`volume × price × volume_multiple`），`0` = 不检查。
 ///   **必须是 `double`**（ADR 0068 Consequences）：`IF` 100 手 × 4000 点 × 300 = 1.2 亿，
 ///   用 `int32_t` 是静默溢出。
@@ -345,14 +346,24 @@ struct ResolvedRules {
     OrderPlanRules order_plan_rules;
     /// 风控开关的**有效值**（ADR 0068 决策 9）：账户级 `risk_control_enabled` 是「输入」，
     /// 这里是「拍平后的有效值」。本轮不引入品种级风控开关，因此它不参与三层合并。
-    /// 消费方是 #584（`RiskGate` 接线）。
+    /// 消费方是 `AccountSession::place_order`（填 `RiskContext::enabled`，#584）。
     bool risk_enabled = false;
-    /// 单笔手数上限，`0` = 不检查。消费方是 #584。
+    /// 单笔手数上限，`0` = 不检查。消费方是 `check_order_risk`（#584）。
     std::int32_t max_order_volume = 0;
-    /// 单笔金额上限（`volume × price × volume_multiple`），`0` = 不检查。消费方是 #584。
-    /// `double` 而非 `int32_t`：见 `TradingRulesLayer::max_order_value`。
+    /// 单笔金额上限（`volume × price × volume_multiple`），`0` = 不检查。消费方是
+    /// `check_order_risk`（#584）。`double` 而非 `int32_t`：见
+    /// `TradingRulesLayer::max_order_value`。
     double max_order_value = 0.0;
 };
+
+/// **默认值 = 不检查，判据编译期可查**（ADR 0068 决策 9）：把「未配置」映射成非零阈值或
+/// 默认开启风控，上线即对所有账户拒单，而没有可调 UI 能修（可调 UI 在 #587 才建）。
+/// 这三条 `static_assert` 是那条决策的机器判据——改默认值会在这里编译失败，不靠注释约束。
+static_assert(!ResolvedRules{}.risk_enabled, "risk interception must default to disabled");
+static_assert(ResolvedRules{}.max_order_volume == 0,
+              "unconfigured volume limit must mean no check");
+static_assert(ResolvedRules{}.max_order_value == 0.0,
+              "unconfigured value limit must mean no check");
 
 /// 规则块尺寸守卫：拍平结果是「每合约一个指针」的目标，块本身必须小。
 /// 当前实测 24B（`OrderPlanRules` 4B + bool + int32 + double，按 8 对齐）。

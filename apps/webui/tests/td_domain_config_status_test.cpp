@@ -61,7 +61,7 @@ nlohmann::json config_payload(std::vector<std::pair<std::string, bool>> accounts
                                         {"flow_dir", ""}}}});
     }
     return nlohmann::json{
-        {"qry_min_interval_ms", 1100}, {"ext", {{"enable_lock_mode", true}}}, {"accounts", list}};
+        {"qry_min_interval_ms", 1100}, {"ext", nlohmann::json::object()}, {"accounts", list}};
 }
 
 class TdConfigDomainServiceTest : public ::testing::Test {

@@ -35,6 +35,19 @@ const AccountConfig* find_current_account_in(const std::vector<AccountConfig>& a
 /// account_id 为空或未找到时返回 nullptr。委托给 find_current_account_in(cfg.accounts, ...)。
 const AccountConfig* find_account_in(const TdConfig& cfg, const std::string& account_id);
 
+/// 账户级 `risk_control_enabled` → 风控开关的**有效值**（ADR 0068 决策 9 / #584）。
+///
+/// **为什么抽成纯函数**：这是「输入 → 有效值」的唯一映射。`TdApi::make_rules_snapshot` 用它
+/// 填 `TradingRulesSnapshot` 的 `account_risk_enabled`，拍平结果再落进
+/// `ResolvedRules::risk_enabled`（下单热路径的 `RiskContext::enabled`）。三个环节里只有这一
+/// 环在 `TdApi` 上、进不了测试目标（`TdApi` 构造需要真事件通道与线程）；不抽出来，
+/// 「配置改了但拦截仍按旧值」这类故障只能靠读代码确认。
+///
+/// 配置里找不到该账户 → `false`（未配置即不开启，与 `AccountConfig::risk_control_enabled`
+/// 的默认值一致）。**不存在第二个独立开关**：品种/合约层的规则补丁没有风控开关字段，
+/// 因此本函数是该布尔到拦截行为的唯一来源。
+bool effective_risk_enabled(const TdConfig& cfg, const std::string& account_id);
+
 /// 会话是否已终止、应被主循环拆除 (#495 / ADR 0059 决策 7)。
 ///
 /// 连接超时是唯一「会话对象还在、状态机已回 `Idle`」的组合：不拆掉它，下一次 `TD_CONNECT`

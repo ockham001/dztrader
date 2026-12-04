@@ -147,9 +147,13 @@ struct AccountConfig {
 /// 字段级补丁——加字段 = 加一行 patch，零新增帧、零新增 REST 端点）。它放在 `ext` 里不是
 /// 因为规则是 CTP 特有的，而是因为 `SetExt` 是本进程唯一的「进程级字段级补丁」入口；
 /// 未来出现第二种交易接口类型时，这层规则应提升到通用层（登记为收敛方向，不在本票动）。
+///
+/// **已删除 `enable_lock_mode`**（ADR 0068 决策 10 / #584）：它的 `Lock` 模式（`Close` →
+/// 反向 `Open`）与 AUTO 顺序表尾部的 `Open` 在报文上完全相同，两个开关控制同一件事。
+/// 旧配置文件里的该键按总则 §8「未知字段忽略」继续可加载（不抛、不致命退出，下一次
+/// `save()` 落盘时消失）；旧 `SetExt` 请求里带该键同样忽略，由 `TdApi` 记一条 WARN。
 struct CtpProcessExt {
-    bool enable_lock_mode = true;  // 开平仓转换 LOCK 模式
-    TradingRulesLayer rules;       // 全局层交易规则（三层配置的顶层，含 AUTO 顺序表与阈值）
+    TradingRulesLayer rules;  // 全局层交易规则（三层配置的顶层，含 AUTO 顺序表与阈值）
 
     // 手写 to_json/from_json（不用宏）：规则的补丁语义要求「字段缺失 = 没写」，
     // 宏生成的 to_json 会把未配置的 optional 写成 `null`，让上报 payload 出现一堆
@@ -161,7 +165,6 @@ struct CtpProcessExt {
     // 的前提，见该头注释）。
     friend void to_json(nlohmann::json& j, const CtpProcessExt& ext) {
         j = nlohmann::json::object();
-        j["enable_lock_mode"] = ext.enable_lock_mode;
         // 规则字段为空时**不写键**：上报 payload 是配置镜像，未配置就是未配置；写 `null`
         // 会让读者以为「显式清除了某字段」（规则补丁里 `null` 是有语义的，总则 §8 默认
         // 非法）。经 ADL 的 `to_json(json&, TradingRulesLayer const&)` 复用层序列化。
@@ -173,7 +176,8 @@ struct CtpProcessExt {
         if (!j.is_object()) {
             throw nlohmann::json::type_error::create(302, "ext must be an object", nullptr);
         }
-        ext.enable_lock_mode = j.value("enable_lock_mode", true);
+        // 已删除的 `enable_lock_mode` 不再读取：未知键由本函数天然忽略（没有 validate 拦截，
+        // 因为它是配置面收缩而非「配错了」，按总则 §8 静默丢弃 + 下次 save 时消失）。
         // 文件里 `rules: null` 与不写等价（空层）。
         const auto rules = j.find("rules");
         if (rules == j.end() || rules->is_null()) {
