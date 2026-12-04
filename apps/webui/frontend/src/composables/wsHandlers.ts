@@ -18,6 +18,7 @@ import { useSysmonStore } from '@/stores/sysmon'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdPositionsStore } from '@/stores/tdPositions'
+import { useTdRiskStatsStore } from '@/stores/tdRiskStats'
 import { useTdStatsStore } from '@/stores/tdStats'
 import { useTdTradesStore } from '@/stores/tdTrades'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
@@ -61,6 +62,9 @@ registerHandler('data_changed', (payload) => {
     void useTdPositionsStore().handleDataChanged(scope)
     void useTdTradingAccountsStore().handleDataChanged(scope)
     void useTdStatsStore().handleDataChanged()
+    // 合规统计（契约 rest §2.9.14）与父单统计同一失效语义：日切 / 在线集合变化后必须重拉，
+    // 否则屏幕上是上一交易日或已离线账户的计数（#587）。
+    void useTdRiskStatsStore().handleDataChanged()
     // 契约 webui-ws §2.3：账户注册表集合增减同样广播 scope:"td"（契约 rest §2.9.7 可观察效果），
     // 账户配置页的账户列表以注册表为视角，必须随同重拉（否则新增/删除账户后列表滞后到下次挂载）。
     void useTdAccountsStore().handleDataChanged(scope)

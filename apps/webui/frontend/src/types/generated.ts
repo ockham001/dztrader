@@ -782,6 +782,57 @@ export interface TdStatsDegraded {
     reason: TdStatsDegradedReason
 }
 
+// 合规计数器 5 值（契约 rest §2.9.14；口径 = 当前交易日 + 在线账户，按柜台报文数计，一个 leg 算一笔）
+export interface TdRiskStatsCounters {
+    /** 报单笔数（按柜台报文数计；与 /api/td/stats 的父单口径 total_orders 并存且必然不同） */
+    order_count: number
+    /** 撤单笔数（按实际发出的撤单报文计） */
+    cancel_count: number
+    /** 重复开仓单笔数（四元组全等判定；同一父单拆出的 leg 之间不算重复） */
+    duplicate_open_count: number
+    /** 重复平仓单笔数（平今/平昨归入平仓类） */
+    duplicate_close_count: number
+    /** 重复撤单笔数（同一父单一次撤单拆 N leg 只计一次） */
+    duplicate_cancel_count: number
+}
+
+// GET /api/td/risk/stats 的 accounts[] 条目（契约 rest §2.9.14）：只含当日已有状态帧的在线账户——从未收到状态帧或老网关无 ext.compliance 的账户不出现（不用 0 冒充数据）
+export interface TdRiskStatsAccount {
+    /** 交易账户 ID（柜台真实投资者代码） */
+    account_id: string
+    /** 报单笔数（按柜台报文数计） */
+    order_count: number
+    /** 撤单笔数（按实际发出的撤单报文计） */
+    cancel_count: number
+    /** 重复开仓单笔数 */
+    duplicate_open_count: number
+    /** 重复平仓单笔数 */
+    duplicate_close_count: number
+    /** 重复撤单笔数 */
+    duplicate_cancel_count: number
+}
+
+// GET /api/td/risk/stats 可用响应（契约 rest §2.9.14；不是列表，无 items/next_cursor）
+export interface TdRiskStatsAvailable {
+    /** true = 合规计数器已就绪 */
+    available: boolean
+    /** 当前交易日 YYYYMMDD；无在线账户时 null */
+    trading_day: string | null
+    /** 在线（Ready）账户集合（account_id 升序；accounts 顺序与之一致） */
+    online_accounts: string[]
+    /** 当日已有合规计数上报的在线账户；为空 = 无数据（不是 0） */
+    accounts: TdRiskStatsAccount[]
+    /** accounts 上五个计数的求和（全在线账户口径） */
+    totals: TdRiskStatsCounters
+}
+
+// GET /api/td/risk/stats 降级响应（200 + available=false，契约 rest §2.9.14：计数器未就绪；reason 与 §2.9.5 同义）
+export interface TdRiskStatsDegraded {
+    /** false = 合规计数器未就绪（响应只有 available 与 reason） */
+    available: boolean
+    reason: TdStatsDegradedReason
+}
+
 // CTP 前置地址（契约 td-config §2.3 Frontend）：连接时至少一个 enabled 且地址非空，否则拒连
 export interface TdCtpFrontend {
     /** 前置地址，非空，如 tcp://180.168.146.187:10131 */

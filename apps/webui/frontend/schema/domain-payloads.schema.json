@@ -807,6 +807,55 @@
         "reason": { "$ref": "#/$defs/TdStatsDegradedReason" }
       }
     },
+    "TdRiskStatsCounters": {
+      "type": "object",
+      "required": ["order_count", "cancel_count", "duplicate_open_count", "duplicate_close_count", "duplicate_cancel_count"],
+      "description": "合规计数器 5 值（契约 rest §2.9.14；口径 = 当前交易日 + 在线账户，按柜台报文数计，一个 leg 算一笔）",
+      "properties": {
+        "order_count": { "type": "integer", "description": "报单笔数（按柜台报文数计；与 /api/td/stats 的父单口径 total_orders 并存且必然不同）" },
+        "cancel_count": { "type": "integer", "description": "撤单笔数（按实际发出的撤单报文计）" },
+        "duplicate_open_count": { "type": "integer", "description": "重复开仓单笔数（四元组全等判定；同一父单拆出的 leg 之间不算重复）" },
+        "duplicate_close_count": { "type": "integer", "description": "重复平仓单笔数（平今/平昨归入平仓类）" },
+        "duplicate_cancel_count": { "type": "integer", "description": "重复撤单笔数（同一父单一次撤单拆 N leg 只计一次）" }
+      }
+    },
+    "TdRiskStatsAccount": {
+      "type": "object",
+      "required": ["account_id", "order_count", "cancel_count", "duplicate_open_count", "duplicate_close_count", "duplicate_cancel_count"],
+      "description": "GET /api/td/risk/stats 的 accounts[] 条目（契约 rest §2.9.14）：只含当日已有状态帧的在线账户——从未收到状态帧或老网关无 ext.compliance 的账户不出现（不用 0 冒充数据）",
+      "properties": {
+        "account_id": { "type": "string", "description": "交易账户 ID（柜台真实投资者代码）" },
+        "order_count": { "type": "integer", "description": "报单笔数（按柜台报文数计）" },
+        "cancel_count": { "type": "integer", "description": "撤单笔数（按实际发出的撤单报文计）" },
+        "duplicate_open_count": { "type": "integer", "description": "重复开仓单笔数" },
+        "duplicate_close_count": { "type": "integer", "description": "重复平仓单笔数" },
+        "duplicate_cancel_count": { "type": "integer", "description": "重复撤单笔数" }
+      }
+    },
+    "TdRiskStatsAvailable": {
+      "type": "object",
+      "required": ["available", "trading_day", "online_accounts", "accounts", "totals"],
+      "description": "GET /api/td/risk/stats 可用响应（契约 rest §2.9.14；不是列表，无 items/next_cursor）",
+      "properties": {
+        "available": { "type": "boolean", "description": "true = 合规计数器已就绪" },
+        "trading_day": {
+          "description": "当前交易日 YYYYMMDD；无在线账户时 null",
+          "anyOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "online_accounts": { "type": "array", "items": { "type": "string" }, "description": "在线（Ready）账户集合（account_id 升序；accounts 顺序与之一致）" },
+        "accounts": { "type": "array", "items": { "$ref": "#/$defs/TdRiskStatsAccount" }, "description": "当日已有合规计数上报的在线账户；为空 = 无数据（不是 0）" },
+        "totals": { "$ref": "#/$defs/TdRiskStatsCounters", "description": "accounts 上五个计数的求和（全在线账户口径）" }
+      }
+    },
+    "TdRiskStatsDegraded": {
+      "type": "object",
+      "required": ["available", "reason"],
+      "description": "GET /api/td/risk/stats 降级响应（200 + available=false，契约 rest §2.9.14：计数器未就绪；reason 与 §2.9.5 同义）",
+      "properties": {
+        "available": { "type": "boolean", "description": "false = 合规计数器未就绪（响应只有 available 与 reason）" },
+        "reason": { "$ref": "#/$defs/TdStatsDegradedReason" }
+      }
+    },
     "TdCtpFrontend": {
       "type": "object",
       "required": ["address"],
