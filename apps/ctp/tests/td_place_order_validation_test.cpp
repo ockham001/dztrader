@@ -64,6 +64,56 @@
 namespace dztrader::ctp {
 namespace {
 
+// ============================================================================
+// 本文件共用的风控检查夹具（#584）
+// ============================================================================
+
+/// 解出 `DZ_FRAME_TD_RISK_REJECT` 的 JSON payload（契约 td-risk-reject）。
+/// **本文件唯一的解码入口**：fixture 与 `risk_rule_names` 共用——两处各写一遍解析，
+/// 帧格式变化时改一处漏一处（review-checklist §2.4 的「同一事实两处定义」）。
+nlohmann::json risk_reject_json(const shm::FrameView& view) {
+    const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
+    return nlohmann::json::parse(begin, begin + view.ext_payload_size());
+}
+
+/// 构造一份带风控开关与可选阈值的规则快照（阈值走全局层）。
+/// `enabled` = 账户级 `risk_control_enabled` 的拍平结果，测试用它模拟配置开关的两个位置。
+std::shared_ptr<const TradingRulesSnapshot> risk_snapshot(bool enabled,
+                                                          std::int32_t max_order_volume = 0,
+                                                          double max_order_value = 0.0) {
+    TradingRulesLayer global;
+    global.max_order_volume = max_order_volume;
+    global.max_order_value = max_order_value;
+    return std::make_shared<const TradingRulesSnapshot>(global, TradingRulesLayerMap{},
+                                                        TradingRulesLayerMap{}, enabled);
+}
+
+/// 一条「柜台未提供最大手数」（Max*OrderVolume = 0）的合约行——用于证明 0 = 不检查。
+OnRspQryInstrumentField instrument_row_without_volume_limits(const std::string& instrument) {
+    dztrader::ctp::test::InstrumentRowSeed seed;
+    seed.instrument = instrument;
+    seed.exchange_id = "CFFEX";
+    seed.product_id = "IF";
+    seed.price_tick = 0.2;
+    seed.max_limit_order_volume = 0;
+    seed.max_market_order_volume = 0;
+    return dztrader::ctp::test::make_instrument_row(seed);
+}
+
+/// 从一批帧里取出全部 RISK_REJECT 的 `rule_name`（按出现顺序）。
+/// 多条用例共用——每处各写一遍解析，规则名断言就会各自漂移。
+std::vector<std::string> risk_rule_names(const std::vector<std::unique_ptr<std::byte[]>>& frames) {
+    std::vector<std::string> names;
+    for (const auto& frame : frames) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_TD_RISK_REJECT) {
+            continue;
+        }
+        names.push_back(risk_reject_json(view)["rule_name"].get<std::string>());
+    }
+    return names;
+}
+
 class TdPlaceOrderValidationTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
@@ -273,12 +323,6 @@ protected:
         session_->enter_ready_for_test();
     }
 
-    /// 解出 `DZ_FRAME_TD_RISK_REJECT` 的 JSON payload（契约 td-risk-reject）。
-    static nlohmann::json risk_reject_payload(const shm::FrameView& view) {
-        const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
-        return nlohmann::json::parse(begin, begin + view.ext_payload_size());
-    }
-
     /// 一条柜台委托回报：字段取自**真正发出的报文**，这样回报与本地单的对应关系只由
     /// `OrderRef` 决定（映射登记链的判据）。TradingDay 必须等于会话交易日，否则 #423 按
     /// 跨日回报处理、整条丢弃（断言会退化成恒真）。
@@ -338,6 +382,9 @@ protected:
 // ============================================================================
 
 TEST_F(TdPlaceOrderValidationTest, UnsupportedPriceTypeIsRejectedLocally) {
+    // 风控显式打开（而非依赖「没注入快照 = 风控关」）：不支持的枚举必须**先于**风控拒单，
+    // 因此本用例任何一次迭代都不许出现 RISK_REJECT 帧（下面的 EXPECT_EQ(view.type(), ...) 钉住）。
+    session_->set_trading_rules(risk_snapshot(/*enabled=*/true));
     for (DzPriceType pt :
          {DZ_PRICE_STOP, DZ_PRICE_RFQ, DZ_PRICE_UNKNOWN, static_cast<DzPriceType>(99)}) {
         notifications_.clear();
@@ -755,8 +802,13 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     // （AUTO / 枚举校验 / 未就绪 / 未知合约 / 风控 / 规划失败 / 空规划 / 接口缺失），任何一条都满足
     // 「钩子没被调用」这个弱断言，所以拒单断言必须走原因面。
     ASSERT_EQ(session_->state(), TdState::Idle);
-    session_->place_order(
-        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/601));
+    // 风控显式打开且阈值必然违规（手数 2 > 上限 1）：未就绪必须**先于**风控拒单。
+    // 顺序若反了，remark 会变成「风控拒绝: ...」并写 RISK_REJECT 帧——下面两条断言即红。
+    session_->set_trading_rules(risk_snapshot(/*enabled=*/true, /*max_order_volume=*/1));
+    DzOrderReq req =
+        make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/601);
+    req.volume = 2;
+    session_->place_order(req);
     flush_persist();
 
     EXPECT_TRUE(sent_orders_.empty());
@@ -793,51 +845,6 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
 //   四者一起断言。「钩子没被调用」单项是弱断言——未就绪/未知合约/枚举非法/规划失败同样满足它。
 // ============================================================================
 
-namespace {
-
-/// 构造一份带风控开关与可选阈值的规则快照（阈值走全局层）。
-/// `enabled` = 账户级 `risk_control_enabled` 的拍平结果，测试用它模拟配置开关的两个位置。
-std::shared_ptr<const TradingRulesSnapshot> risk_snapshot(bool enabled,
-                                                          std::int32_t max_order_volume = 0,
-                                                          double max_order_value = 0.0) {
-    TradingRulesLayer global;
-    global.max_order_volume = max_order_volume;
-    global.max_order_value = max_order_value;
-    return std::make_shared<const TradingRulesSnapshot>(global, TradingRulesLayerMap{},
-                                                        TradingRulesLayerMap{}, enabled);
-}
-
-/// 一条「柜台未提供最大手数」（Max*OrderVolume = 0）的合约行——用于证明 0 = 不检查。
-OnRspQryInstrumentField instrument_row_without_volume_limits(const std::string& instrument) {
-    dztrader::ctp::test::InstrumentRowSeed seed;
-    seed.instrument = instrument;
-    seed.exchange_id = "CFFEX";
-    seed.product_id = "IF";
-    seed.price_tick = 0.2;
-    seed.max_limit_order_volume = 0;
-    seed.max_market_order_volume = 0;
-    return dztrader::ctp::test::make_instrument_row(seed);
-}
-
-/// 从一批帧里取出全部 RISK_REJECT 的 `rule_name`（按出现顺序）。
-/// 多条用例共用——每处各写一遍解析，规则名断言就会各自漂移。
-std::vector<std::string> risk_rule_names(const std::vector<std::unique_ptr<std::byte[]>>& frames) {
-    std::vector<std::string> names;
-    for (const auto& frame : frames) {
-        const shm::FrameView view(frame.get());
-        if (view.type() != DZ_FRAME_TD_RISK_REJECT) {
-            continue;
-        }
-        const auto* begin = reinterpret_cast<const char*>(view.ext_payload());
-        const nlohmann::json payload =
-            nlohmann::json::parse(begin, begin + view.ext_payload_size());
-        names.push_back(payload["rule_name"].get<std::string>());
-    }
-    return names;
-}
-
-}  // namespace
-
 TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     // 风控拦截类用例的断言口径（#576 AC）：一律断言原因面（`DZ_FRAME_TD_RISK_REJECT.rule_name`
     // + `ORDER_REPORT.remark`），并同时证明委托确实没发出去（ADR 0070 决策 5 的留证物要求）。
@@ -851,12 +858,16 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     flush_persist();
 
     EXPECT_TRUE(sent_orders_.empty()) << "a risk-rejected order must never reach the counter";
+    const auto frames = read_frames();
+    // 帧存在性 + 规则名是**独立的**原因面断言：只在「帧存在时」检查 payload 内容，会让
+    // `write_risk_reject` 整帧缺失时用例照样绿（remark 与落库由 reject_order 负责，与帧
+    // 是两条路径）。price_tick 规则的原因面全仓只有这一处用例覆盖。
+    EXPECT_EQ(risk_rule_names(frames), std::vector<std::string>{"price_tick"});
     bool saw_reject_report = false;
-    for (const auto& frame : read_frames()) {
+    for (const auto& frame : frames) {
         const shm::FrameView view(frame.get());
         if (view.type() == DZ_FRAME_TD_RISK_REJECT) {
-            const nlohmann::json payload = risk_reject_payload(view);
-            EXPECT_EQ(payload["rule_name"], "price_tick");
+            const nlohmann::json payload = risk_reject_json(view);
             EXPECT_EQ(payload["account_id"], "acc1");
             continue;
         }

@@ -6,7 +6,7 @@
 
 类型层真相源：`libs/platform/include/dztrader/platform/risk_reject.h`。
 
-**实现状态（未接线）**：td 已产出本帧（写侧落地）；dzweb 无消费、无镜像 domain、无 WS 消息、前端无展示。
+**实现状态（dzweb 侧未接线）**：td 侧自 #584 起在账户风控开关 `risk_control_enabled` 打开时真实产出本帧（此前 `RiskGate` 硬编码关闭，等于从未产出）；dzweb 无消费、无镜像 domain、无 WS 消息、前端无展示。
 
 ---
 

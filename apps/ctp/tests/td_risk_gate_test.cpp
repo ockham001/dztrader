@@ -301,17 +301,20 @@ TEST(RiskOrderCheckTest, MaxOrderValueZeroSkipsCheck) {
 }
 
 TEST(RiskOrderCheckTest, MaxOrderValueSkipsMarketOrders) {
-    // 市价单在发单前无法确定金额（CTP AnyPrice 忽略 price，成交价未知）。用 price=0 算出来
-    // 恒为 0 会让该规则对市价单恒不触发——这是「市价单放行」的**显式**选择，而不是漏判：
-    // 市价单的手数由手数上限兜底（该规则对市价单生效）。
+    // 市价单在发单前无法确定金额（CTP AnyPrice 忽略 price，成交价未知）。这是「市价单放行」
+    // 的**显式**选择，而不是漏判：市价单的敞口由手数上限兜底（该规则对市价单生效）。
+    //
+    // 用例刻意用**非零 price**：若删掉「市价单跳过金额规则」的守卫，金额 =
+    // 100 × 3900 × 300 = 1.17e8 > 1.0 会立刻拒单，这条就红。用 price=0 构造时金额恒为 0，
+    // 守卫删掉也照绿——那是恒真断言（review finding）。
     RiskContext ctx = empty_rules();
     ctx.max_order_value = 1.0;
     ctx.volume_multiple = 300.0;
-    EXPECT_FALSE(check_order_risk(make_req(0.0, 100, DZ_PRICE_MARKET), ctx).has_value())
+    EXPECT_FALSE(check_order_risk(make_req(3900.0, 100, DZ_PRICE_MARKET), ctx).has_value())
         << "a market order has no pre-trade amount; the volume rule is its backstop";
     // 但市价单的手数上限仍生效（同一上下文里把手数上限配上）
     ctx.max_market_order_volume = 10;
-    const auto r = check_order_risk(make_req(0.0, 11, DZ_PRICE_MARKET), ctx);
+    const auto r = check_order_risk(make_req(3900.0, 11, DZ_PRICE_MARKET), ctx);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->rule_name, "max_order_volume");
 }
