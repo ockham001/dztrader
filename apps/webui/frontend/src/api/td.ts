@@ -10,6 +10,7 @@ import type {
   TdPlaceOrderBody,
   TdPlaceOrderResponse,
   TdPositionsResponse,
+  TdRiskStatsResponse,
   TdStatsResponse,
   TdTradesResponse,
   TdTradingAccountsResponse,
@@ -174,6 +175,16 @@ export const tdApi = {
    * （reason 只有 not_ready），调用方必须判断 `available`。
    */
   getStats: () => api.get<TdStatsResponse>('/api/td/stats'),
+  /**
+   * 合规统计（契约 rest §2.9.14 / #585 / ADR 0070 决策 3）：**无参数**——口径固定为
+   * 「全部在线账户 + 当前交易日」，不接受 accounts/limit/cursor（与 §2.9.5 同口径）。
+   *
+   * 与 {@link tdApi.getStats} **并存且数字必然可能不同**：本端点按**柜台报文数**（一个 leg
+   * 算一笔）计，getStats 按 `order_id` 父单计——一笔 AUTO 拆 3 leg 时父单 +1、报文档 +3。
+   * 降级同样是 200 + `available:false`（reason 只有 `not_ready`），调用方必须判断 `available`，
+   * 且 `accounts` 为空表示「没有数据」而不是「数据是 0」（契约 §2.9.14 单字段缺失/账户口径）。
+   */
+  getRiskStats: () => api.get<TdRiskStatsResponse>('/api/td/risk/stats'),
 
   // ===== 账户配置（契约 rest §2.9.7/§2.9.9）=====
 

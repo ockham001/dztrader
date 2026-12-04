@@ -21,11 +21,9 @@ import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
-import { ApiTimeoutError } from '@/api/client'
-import { tdApi } from '@/api/td'
-import { useToastStore } from '@/stores/toast'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { batchCancelSummaryText, useBatchCancel } from '@/composables/useBatchCancel'
 import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import {
   formatTdAvgPrice,
@@ -46,10 +44,9 @@ import {
   toggleTdListAccount,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import type { TdBatchCancelResponse, TdOrderRow } from '@/types/api'
+import type { TdOrderRow } from '@/types/api'
 
 const store = useTdOrdersStore()
-const toast = useToastStore()
 const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
 
 /**
@@ -200,13 +197,12 @@ function openCancelDialog(row: TdOrderRow): void {
 }
 
 // ===== 批量撤单（合规 5.5.2 / #586 / 契约 rest §2.9.15）=====
+// 请求/结果状态与「结果不明 ≠ 失败」的判据在 composables/useBatchCancel（与风控页 #587
+// 共用同一份实现，不复制）；本组件只负责入口条件、文案与结果区渲染。
 
-/** 批量撤单进行中（请求是同步等计数的，最长 5s，按钮必须锁住防重复提交）。 */
-const batchCancelRunning = ref(false)
-/** 上一次批量撤单的结果（展示「已受理 n 笔 / 已跳过 m 笔」，这是合规留证物要的形态）。 */
-const batchCancelResult = ref<TdBatchCancelResponse | null>(null)
-/** 上一次批量撤单的失败文案（null = 无错误）。 */
-const batchCancelError = ref<string | null>(null)
+const batchCancel = useBatchCancel()
+const { running: batchCancelRunning, result: batchCancelResult, error: batchCancelError } =
+  batchCancel
 
 /**
  * 批量撤单入口可用性。
@@ -239,35 +235,10 @@ const batchCancelTitle = computed<string>(() => {
 
 async function openBatchCancel(): Promise<void> {
   const account = batchCancelAccount.value
-  if (account === null || batchCancelRunning.value) return
-  batchCancelRunning.value = true
-  batchCancelError.value = null
-  batchCancelResult.value = null
-  try {
-    batchCancelResult.value = await tdApi.batchCancel({ account_id: account })
-    // 撤单请求已发出：让列表尽快反映状态变化。不做即时本地改写——台账口径由 td 与
-    // `td_order_report` 决定，前端不得据 `accepted` 把行标成已撤（契约 §2.9.15）。
-    toast.success(
-      `批量撤单已受理 ${batchCancelResult.value.accepted} 笔，跳过 ${batchCancelResult.value.skipped} 笔`,
-    )
-  } catch (err) {
-    // **「结果不明」与「失败」必须分开**（契约 rest §1 写端点超时规则 / §2.9.15）：
-    // 三种情形都属于「结果不明」而不是失败——
-    // 1. 504：服务端等 td 的计数响应超时（请求可能已经发出去了）；
-    // 2. `ApiTimeoutError`：**客户端** 10s 超时，且它刻意不带 status（见 api/client.ts 的
-    //    注释：给它编个状态码会让 UI 敢断言「没受理」）；
-    // 3. 无 status 的其它错误：网络中断 / 服务端不可达——请求可能已到达服务端。
-    // 这三者都**不得**说成「失败」，否则用户会手动重试，而本端点不幂等（重试会对同一批
-    // 委托重复发撤单请求）。
-    const status = (err as { status?: number } | null)?.status
-    const unconfirmed = status === 504 || status === undefined || err instanceof ApiTimeoutError
-    batchCancelError.value = unconfirmed
-      ? '批量撤单结果未确认，请查看委托列表确认'
-      : '批量撤单失败，请稍后重试'
-    toast.error(batchCancelError.value)
-  } finally {
-    batchCancelRunning.value = false
-  }
+  if (account === null) return
+  // 撤单请求已发出：列表状态不做即时本地改写——台账口径由 td 与 `td_order_report` 决定，
+  // 前端不得据 `accepted` 把行标成已撤（契约 §2.9.15）。
+  await batchCancel.run({ accountId: account })
 }
 
 onMounted(() => {
@@ -378,21 +349,12 @@ watch(accountOptions, options => {
       role="status"
       data-test="td-batch-cancel-result"
     >
-      <span>
-        批量撤单：已受理 {{ batchCancelResult.accepted }} 笔 / 已跳过
-        {{ batchCancelResult.skipped }} 笔（已结束，无需撤）
-        <template v-if="batchCancelResult.failed > 0">
-          · 发送失败 {{ batchCancelResult.failed }} 笔
-        </template>
-        <template v-if="batchCancelResult.leg_failed > 0">
-          · 失败 leg {{ batchCancelResult.leg_failed }} 条
-        </template>
-      </span>
+      <span>批量撤单：{{ batchCancelSummaryText(batchCancelResult) }}</span>
       <button
         class="ds-btn ds-btn--tertiary ds-btn--sm"
         type="button"
         data-test="td-batch-cancel-dismiss"
-        @click="batchCancelResult = null"
+        @click="batchCancel.reset()"
       >关闭</button>
     </div>
     <div

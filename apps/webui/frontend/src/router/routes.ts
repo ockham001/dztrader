@@ -27,9 +27,10 @@ export interface NavItem {
 
 // 顺序即 Sidebar 展示顺序（对齐原 NAV_ITEMS 顺序；vue-router 按 path 匹配，字面路径顺序无关）
 // 404 兜底必须保持最后
-// 占位页路由（strategy / data / settlement / risk）统一带 `wip: true`：
-// 它们是尚未实现的四块功能，导航项必须与 PlaceholderView 的「功能开发中」一致。
+// 占位页路由（strategy / data / settlement）统一带 `wip: true`：
+// 它们是尚未实现的三块功能，导航项必须与 PlaceholderView 的「功能开发中」一致。
 // /trading（#251）已交付真实账户配置页，不再是占位页 → 不带 wip。
+// /risk（#587）已交付合规风控页（统计 / 阈值预警 / 暂停 / 批量撤单）→ 不带 wip。
 export const appRoutes: RouteRecordRaw[] = [
   { path: '/', name: 'dashboard', component: () => import('@/views/DashboardView.vue'), meta: { title: '仪表盘', icon: 'dashboard' } },
   { path: '/market-sources', name: 'market-sources', component: () => import('@/views/MarketSourcesView.vue'), meta: { title: '行情源', icon: 'ArrowWallRight' } },
@@ -42,7 +43,8 @@ export const appRoutes: RouteRecordRaw[] = [
   { path: '/data', name: 'data', component: () => import('@/views/PlaceholderView.vue'), meta: { title: '数据管理', icon: 'storage', wip: true } },
   { path: '/monitor', name: 'monitor', component: () => import('@/views/MonitorView.vue'), meta: { title: '资源监控', icon: 'monitor-filled' } },
   { path: '/settlement', name: 'settlement', component: () => import('@/views/PlaceholderView.vue'), meta: { title: '结算', icon: 'time', wip: true } },
-  { path: '/risk', name: 'risk', component: () => import('@/views/PlaceholderView.vue'), meta: { title: '风控', icon: 'context', wip: true } },
+  // 风控（#574/#587）：合规留证页——报撤单统计 / 重复报单 / 阈值设置与预警 / 暂停交易 / 批量撤单，已交付 → 不带 wip
+  { path: '/risk', name: 'risk', component: () => import('@/views/RiskView.vue'), meta: { title: '风控', icon: 'context' } },
   { path: '/user-management', name: 'user-management', component: () => import('@/views/UserManagementView.vue'), meta: { title: '访问控制', icon: 'shield', requiresAdmin: true } },
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '系统设置', icon: 'settings', requiresAdmin: true } },
   { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { public: true } },

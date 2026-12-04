@@ -122,7 +122,8 @@ export const tdAccountsPending = usePending()
  * 账户配置写操作（pending key 的 op 段，契约 rest §2.9.7）。
  * 会话控制（login/logout，契约 td-connection）是另一类 op——key 前缀不同、清除来源不同。
  */
-export type TdConfigOp = 'add' | 'update' | 'remove' | 'toggle_enabled' | 'toggle_paused'
+export type TdConfigOp =
+  | 'add' | 'update' | 'remove' | 'toggle_enabled' | 'toggle_paused' | 'save_risk'
 
 /** 账户会话控制操作（契约 td-connection：登录/登出） */
 export type TdSessionOp = 'login' | 'logout'
@@ -130,7 +131,9 @@ export type TdSessionOp = 'login' | 'logout'
 export type TdAccountOp = TdConfigOp | TdSessionOp
 
 /** 配置写操作全集（行级 spinner 判定只扫这一组，不扫会话 pending） */
-const CONFIG_OPS: readonly TdConfigOp[] = ['add', 'update', 'remove', 'toggle_enabled', 'toggle_paused']
+const CONFIG_OPS: readonly TdConfigOp[] = [
+  'add', 'update', 'remove', 'toggle_enabled', 'toggle_paused', 'save_risk',
+]
 
 /**
  * 会话控制 pending 兜底超时（契约 td-connection 前端义务 2）：登录 = **无进展 330s**。
@@ -156,6 +159,7 @@ const OP_LABELS: Record<TdAccountOp, string> = {
   remove: '删除交易账户',
   toggle_enabled: '启停交易账户',
   toggle_paused: '暂停或恢复交易',
+  save_risk: '保存风控配置',
   login: '登录交易账户',
   logout: '登出交易账户',
 }
@@ -174,6 +178,20 @@ export type TdAccountSubmitResult =
   | { ok: false; kind: 'failed'; message: string }
   | { ok: false; kind: 'busy' }
   | { ok: false; kind: 'timeout' }
+
+/**
+ * 账户级风控配置补丁（契约 td-config §2.2 / #587）：
+ * - `risk_control_enabled`：账户级风控开关（决定阈值预警是否生效；统计永远在跑）；
+ * - `compliance_thresholds`：三个日累计计数阈值（0 = 该指标不检查）。
+ *
+ * 它是 `UpdateAccount` 的 params 子集而不是独立 op——REST 契约把账户级通用字段的写归入
+ * `PUT /api/td/accounts/{id}`（契约 rest §2.9.7），与 `trading_paused` 同一条路径；
+ * 两者都**不受 Idle 状态保护**（不触及 `ext`），盘中可改、立即对下一笔生效。
+ */
+export type TdRiskConfigPatch = Pick<
+  TdUpdateAccountBody,
+  'risk_control_enabled' | 'compliance_thresholds'
+>
 
 /** 冲突提示文案（注册表条目可展示归属网关，帮用户定位是哪个网关占用了 ID） */
 export function accountConflictText(conflict: TdConfigAccountList): string {
@@ -1116,6 +1134,30 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       tdApi.updateAccount(accountId, { trading_paused: paused }))
   }
 
+  /**
+   * 保存账户级风控配置（合规阈值 + 风控开关，契约 td-config §2.2 / #587）。
+   *
+   * 走 `UpdateAccount`（字段级 merge）——与 `setTradingPaused` 同一条路径，**不受 Idle 状态
+   * 保护**（不触及 `ext`），盘中可改、Accepted 后立即对下一笔生效。
+   *
+   * 生效信号是 WS `td_rtn_config`（配置镜像整体覆盖）；HTTP 200 只表示 dzweb 已写事件通道。
+   * 网关校验失败（如阈值为负）会回滚旧值并经 `NOTIFY_UI` 报错——调用方据镜像回弹展示事实，
+   * 不应把「HTTP 成功」当「已生效」。
+   */
+  async function saveRiskConfig(
+    accountId: string,
+    patch: TdRiskConfigPatch,
+  ): Promise<TdAccountSubmitResult> {
+    const gateway = gatewayOf(accountId)
+    if (gateway === null) {
+      const message = TD_ACCOUNT_ERROR_TEXT.account_not_found
+      error.value = message
+      return { ok: false, kind: 'failed', message }
+    }
+    return submit(opKey(gateway, accountId, 'save_risk'), OP_LABELS.save_risk, () =>
+      tdApi.updateAccount(accountId, patch))
+  }
+
   // === 会话控制（契约 rest §2.9.10 / 契约 td-connection / ADR 0051） ===
 
   /**
@@ -1351,6 +1393,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     removeAccount,
     setAccountEnabled,
     setTradingPaused,
+    saveRiskConfig,
     login,
     logout,
     applyTdConfig,

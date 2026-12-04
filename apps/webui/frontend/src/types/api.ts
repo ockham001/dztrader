@@ -12,6 +12,8 @@ import type {
   TdPositionListResponse, TdPositionDegradedResponse,
   TdTradingAccountRow, TdTradingAccountListResponse, TdTradingAccountDegradedResponse,
   TdStatsDegradedReason, TdStatsValues, TdStatsAvailable, TdStatsDegraded,
+  TdRiskStatsCounters, TdRiskStatsAccount, TdRiskStatsAvailable, TdRiskStatsDegraded,
+  TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
   TdState, TdStatusPayload,
@@ -24,6 +26,8 @@ export type {
   TdPositionListResponse, TdPositionDegradedResponse,
   TdTradingAccountRow, TdTradingAccountListResponse, TdTradingAccountDegradedResponse,
   TdStatsDegradedReason, TdStatsValues, TdStatsAvailable, TdStatsDegraded,
+  TdRiskStatsCounters, TdRiskStatsAccount, TdRiskStatsAvailable, TdRiskStatsDegraded,
+  TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
   TdState, TdStatusPayload,
@@ -66,6 +70,21 @@ export type TdTradesResponse =
 export type TdStatsResponse =
   | (TdStatsAvailable & { available: true })
   | (TdStatsDegraded & { available: false })
+
+/**
+ * `GET /api/td/risk/stats` 的响应（契约 rest §2.9.14 / #585 / ADR 0070 决策 3）。
+ *
+ * 与 `TdStatsResponse` 同一判别位写法（降级 = `available:false` + `reason:"not_ready"`，只有
+ * available 与 reason）。差异在口径：
+ * - 计数单位是**柜台报文数**（一个 leg 算一笔），与 §2.9.5 的父单口径 `total_orders` 并存且
+ *   必然不同（一笔 AUTO 拆 3 leg：`total_orders` +1、这里的 `order_count` +3）；
+ * - `accounts` 只含**当日已有状态帧**的在线账户——从未收到状态帧、或老网关没有
+ *   `ext.compliance` 的账户**不出现**（「没有数据」与「数据是 0」在协议上可区分，前端据此
+ *   显示占位而不是 0）。
+ */
+export type TdRiskStatsResponse =
+  | (TdRiskStatsAvailable & { available: true })
+  | (TdRiskStatsDegraded & { available: false })
 
 /**
  * `GET /api/td/positions` 的响应：与 `TdOrdersResponse` / `TdTradesResponse` **同形同写法**
@@ -138,6 +157,17 @@ export interface TdUpdateAccountBody {
    */
   trading_paused?: boolean
   risk_control_enabled?: boolean
+  /**
+   * **合规监测阈值**（合规 5.2.2 / 5.2.3 / 5.3.1；契约 td-config §2.2 / #585 / ADR 0070 决策 8/10）。
+   *
+   * 三个 int，各自默认 0 = 该指标不检查，且必须 ≥ 0（负值由网关按校验失败拒绝，不静默归 0）。
+   * 日累计计数达到或**超过**阈值时经 `NOTIFY_UI` 弹窗预警（**不拒单**）；同一账户当日同一
+   * 指标只在「上一笔 < 阈值 ≤ 这一笔」的穿越点弹一次（本质上是 td 侧状态，前端不重算）。
+   *
+   * 与 `risk_control_enabled` 的关系：阈值是配置，**预警受风控开关控制**（关闭时不弹），
+   * 而报撤单统计不受开关影响、永远在跑。
+   */
+  compliance_thresholds?: TdComplianceThresholds
   /** 账户级 ext（字段级 merge；`password` 缺失/空串/`"****"` 保留旧值） */
   ext?: Partial<TdCtpAccountExt>
 }

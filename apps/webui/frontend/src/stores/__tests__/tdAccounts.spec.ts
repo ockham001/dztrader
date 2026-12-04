@@ -979,6 +979,57 @@ describe('useTdAccountsStore · 写操作与失败文案（契约 rest §2.9.7�
     expect(tdApi.updateAccount).not.toHaveBeenCalled()
     expect(tdApi.removeAccount).not.toHaveBeenCalled()
   })
+
+  // ===== 风控配置：阈值 + 风控开关（合规 5.3.1 / #587 / 契约 td-config §2.2）=====
+
+  it('保存阈值走 UpdateAccount 的 {compliance_thresholds}，不碰 enabled / trading_paused', async () => {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true, accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const store = useTdAccountsStore()
+    await store.init()
+    registerGateway('dztd_ctp')
+
+    const thresholds = { order_count: 10, order_cancel_count: 20, duplicate_count: 5 }
+    await store.saveRiskConfig('account_001', { compliance_thresholds: thresholds })
+
+    expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', {
+      compliance_thresholds: thresholds,
+    })
+    const body = vi.mocked(tdApi.updateAccount).mock.calls[0][1]
+    expect(body).not.toHaveProperty('enabled')
+    expect(body).not.toHaveProperty('trading_paused')
+    expect(body).not.toHaveProperty('account_id')
+  })
+
+  it('风控开关走 UpdateAccount 的 {risk_control_enabled}，pending 由 td_rtn_config 清除', async () => {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true, accounts: [registryEntry()],
+    } satisfies TdAccountsListResponse)
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const store = useTdAccountsStore()
+    await store.init()
+    registerGateway('dztd_ctp')
+
+    await store.saveRiskConfig('account_001', { risk_control_enabled: true })
+    expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { risk_control_enabled: true })
+    // HTTP 200 不清 pending（只表示已写入事件通道）；清除信号是配置帧
+    expect(store.isOpPending('dztd_ctp', 'account_001', 'save_risk')).toBe(true)
+
+    store.applyTdConfig('dztd_ctp', configPayload([
+      {
+        account_id: 'account_001', enabled: true, risk_control_enabled: true,
+        compliance_thresholds: { order_count: 10, order_cancel_count: 20, duplicate_count: 5 },
+        ext: { broker_id: '9999', password: '****' },
+      },
+    ]))
+    expect(store.isOpPending('dztd_ctp', 'account_001', 'save_risk')).toBe(false)
+    // 生效值以配置镜像为准（页面「生效值」列读的就是它）
+    const row = store.rows.find(r => r.account_id === 'account_001')
+    expect(row?.config?.compliance_thresholds?.order_count).toBe(10)
+    expect(row?.riskControlEnabled).toBe(true)
+  })
 })
 
 describe('useTdAccountsStore · 会话控制（ADR 0051 / 契约 td-connection）', () => {

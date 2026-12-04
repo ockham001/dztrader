@@ -36,6 +36,10 @@ import {
 } from '@/composables/tdAccountSession'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
+import {
+  toastTdLogoutResult,
+  toastTradingPausedResult,
+} from '@/composables/tdAccountActions'
 import { formatTdDate } from '@/composables/tdPositionView'
 import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { processStateColor, processStateText } from '@/composables/useProcessState'
@@ -269,18 +273,9 @@ async function toggleEnabled(row: TdAccountRow): Promise<void> {
 // 暂停期间账户仍在线，**撤单照常**——把它说成「停用」会让用户在需要撤单降敞口时不敢按。
 async function togglePaused(row: TdAccountRow): Promise<void> {
   if (accountWriteBlockedText.value !== '' || store.accountPending(row.account_id)) return
-  const result = await store.setTradingPaused(row.account_id, !row.tradingPaused)
-  if (!result.ok && (result.kind === 'conflict' || result.kind === 'failed')) {
-    toast.error(result.message)
-  } else if (!result.ok && result.kind === 'timeout') {
-    toast.warning('暂停请求已下发，但交易接口未在预期时间内回报配置')
-  } else if (result.ok) {
-    toast.success(
-      row.tradingPaused
-        ? '已提交恢复交易请求，等待交易接口回报配置'
-        : '已提交暂停交易请求；该账户新报单将被本地拒绝，撤单不受影响',
-    )
-  }
+  const wasPaused = row.tradingPaused
+  const result = await store.setTradingPaused(row.account_id, !wasPaused)
+  toastTradingPausedResult(toast, result, wasPaused)
 }
 
 // ===== 删除账户二次确认（含影响范围，ADR 0045：不删交易数据）=====
@@ -481,13 +476,7 @@ async function loginSession(row: TdAccountRow): Promise<void> {
 /** 登出请求：任意非未登录状态可发（含强制中断在途登录） */
 async function logoutSession(row: TdAccountRow): Promise<void> {
   const result = await store.logout(row.account_id)
-  if (result.ok) {
-    toast.success(`已下发登出请求：${store.displayName(row.account_id)}`)
-  } else if (result.kind === 'conflict' || result.kind === 'failed') {
-    toast.error(result.message)
-  } else if (result.kind === 'timeout') {
-    toast.warning('登出请求已下发，但未在预期时间内收到进度回报，请检查网关')
-  }
+  toastTdLogoutResult(toast, result, store.displayName(row.account_id))
 }
 
 /** 交易日：细状态的 date 是会话交易日（YYYYMMDD），空串 = 未登录（契约 td-status §2.1） */
