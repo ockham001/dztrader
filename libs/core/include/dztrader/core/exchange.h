@@ -15,7 +15,8 @@
  *   `InstrumentID + ExchangeID` 组合下单（ADR 0071 决策 2），值不一致会下单出错，因此
  *   `"shfe"` / `"SHFE "` 一律算「未登记」，不得被归一化命中。
  * - **fail-closed**：未登记返回 `nullptr` / `false`，不抛异常、不猜。这样新增交易所漏登记
- *   时的表现是「不加后缀」，而不是崩溃。
+ *   时调用方走的是「非国内期货所」分支（写端据此给 `instrument_id` 加 `.交易所id` 后缀），
+ *   而不是崩溃。
  * - **新增交易所 = 本文件加一个枚举值 + `kExchangeRegistry` 加一行**（同一处，判定函数
  *   `find_exchange` / `is_cn_futures` 不用改）。别处不得再出现第二份交易所列表。
  *
@@ -23,7 +24,9 @@
  * `dzcore` 的 include 目录已被 td / dzweb 的每个目标继承，消费方不必为此新增链接依赖。
  */
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <string_view>
 
 namespace dztrader {
@@ -47,7 +50,7 @@ enum class Exchange : int8_t {
 
 /// 交易所注册表一行.
 struct ExchangeInfo {
-    std::string_view id;  ///< 交易所 ID，与 CTP `ExchangeID` 逐字节相同
+    std::string_view id;  ///< 交易所 ID；CTP 范围内与 `ExchangeID` 逐字节相同
     Exchange exchange;    ///< 枚举标识（与 id 一一对应）
     bool is_cn_futures;   ///< true = 国内期货交易所 → `instrument_id` 不加后缀
 };
@@ -63,6 +66,22 @@ inline constexpr ExchangeInfo kExchangeRegistry[] = {
     {"SSE", Exchange::SSE, false},    {"SZSE", Exchange::SZSE, false},
     {"BSE", Exchange::BSE, false},
 };
+
+/// 编译期守卫：id 与枚举都必须唯一 —— 重复 id 会让 `find_exchange` 静默只命中第一行
+/// （另一行形同虚设），重复枚举会让「id ↔ 枚举」不再一一对应。加行时撞车直接编译失败。
+constexpr bool registry_rows_are_unique() noexcept {
+    for (std::size_t i = 0; i < std::size(kExchangeRegistry); ++i) {
+        for (std::size_t j = i + 1; j < std::size(kExchangeRegistry); ++j) {
+            if (kExchangeRegistry[i].id == kExchangeRegistry[j].id ||
+                kExchangeRegistry[i].exchange == kExchangeRegistry[j].exchange) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static_assert(registry_rows_are_unique(), "exchange registry rows must be unique by id and enum");
 
 }  // namespace exchange_internal
 

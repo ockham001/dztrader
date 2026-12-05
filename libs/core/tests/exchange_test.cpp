@@ -1,46 +1,50 @@
 // 交易所注册表（libs/core）: 单一真相源的内容与判定边界。
 // 表内容契约见 ADR 0071 决策 2 与 issue #623 的行为要求。
+//
+// 注册表行的唯一性（id / 枚举不重复）由 exchange.h 的编译期 static_assert 守卫，
+// 这里只断言对外行为，不依赖表的存储形态。
 
 #include <dztrader/core/exchange.h>
 
 #include <gtest/gtest.h>
 
-#include <cstddef>
-#include <iterator>
-#include <string>
 #include <string_view>
 
 using namespace dztrader;
 
 namespace {
 
-// 国内 6 个期货交易所: is_cn_futures 必须为 true（instrument_id 不加后缀）
-constexpr const char* kCnFuturesIds[] = {"SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX"};
-
-// 沪深北三个股票交易所: 已登记但 is_cn_futures 必须为 false（instrument_id 加后缀）
-constexpr const char* kStockExchangeIds[] = {"SSE", "SZSE", "BSE"};
+// 当前覆盖的全部交易所：id -> (枚举, is_cn_futures)。
+// 后续接外盘时这是「增量补行」的清单——新增交易所时在此补一行即可（注册表本身也要补）。
+constexpr struct {
+    const char* id;
+    Exchange exchange;
+    bool is_cn_futures;
+} kExpectedExchanges[] = {
+    // 国内 6 个期货交易所：instrument_id 不加后缀
+    {"SHFE", Exchange::SHFE, true},
+    {"DCE", Exchange::DCE, true},
+    {"CZCE", Exchange::CZCE, true},
+    {"CFFEX", Exchange::CFFEX, true},
+    {"INE", Exchange::INE, true},
+    {"GFEX", Exchange::GFEX, true},
+    // 沪深北 3 个股票交易所：instrument_id 加 `.交易所id` 后缀
+    {"SSE", Exchange::SSE, false},
+    {"SZSE", Exchange::SZSE, false},
+    {"BSE", Exchange::BSE, false},
+};
 
 }  // namespace
 
-TEST(ExchangeRegistryTest, CnFuturesExchangesAreRegisteredAndFlagged) {
-    for (const char* id : kCnFuturesIds) {
-        SCOPED_TRACE(id);
-        const ExchangeInfo* info = find_exchange(id);
+TEST(ExchangeRegistryTest, RegisteredRowsMatchExpectedMapping) {
+    for (const auto& expected : kExpectedExchanges) {
+        SCOPED_TRACE(expected.id);
+        const ExchangeInfo* info = find_exchange(expected.id);
         ASSERT_NE(info, nullptr);
-        EXPECT_EQ(info->id, id);
-        EXPECT_TRUE(info->is_cn_futures);
-        EXPECT_TRUE(is_cn_futures(id));
-    }
-}
-
-TEST(ExchangeRegistryTest, StockExchangesAreRegisteredButNotCnFutures) {
-    for (const char* id : kStockExchangeIds) {
-        SCOPED_TRACE(id);
-        const ExchangeInfo* info = find_exchange(id);
-        ASSERT_NE(info, nullptr);
-        EXPECT_EQ(info->id, id);
-        EXPECT_FALSE(info->is_cn_futures);
-        EXPECT_FALSE(is_cn_futures(id));
+        EXPECT_EQ(info->id, expected.id);
+        EXPECT_EQ(info->exchange, expected.exchange);
+        EXPECT_EQ(info->is_cn_futures, expected.is_cn_futures);
+        EXPECT_EQ(is_cn_futures(expected.id), expected.is_cn_futures);
     }
 }
 
@@ -69,35 +73,4 @@ TEST(ExchangeRegistryTest, MatchingIsByteExact) {
     // 正例: 逐字节相同的 ID 命中
     EXPECT_NE(find_exchange("SHFE"), nullptr);
     EXPECT_NE(find_exchange(std::string_view{"SHFE", 4}), nullptr);
-}
-
-TEST(ExchangeRegistryTest, RegisteredIdsMapToDistinctEnumValues) {
-    const struct {
-        const char* id;
-        Exchange expected;
-    } kCases[] = {
-        {"SHFE", Exchange::SHFE}, {"INE", Exchange::INE},   {"CFFEX", Exchange::CFFEX},
-        {"DCE", Exchange::DCE},   {"CZCE", Exchange::CZCE}, {"GFEX", Exchange::GFEX},
-        {"SSE", Exchange::SSE},   {"SZSE", Exchange::SZSE}, {"BSE", Exchange::BSE},
-    };
-    for (const auto& c : kCases) {
-        SCOPED_TRACE(c.id);
-        const ExchangeInfo* info = find_exchange(c.id);
-        ASSERT_NE(info, nullptr);
-        EXPECT_EQ(info->exchange, c.expected);
-    }
-}
-
-TEST(ExchangeRegistryTest, RegistryRowsAreUnique) {
-    // 注册表是单一真相源：重复 id 会让 find_exchange 静默只命中第一行（另一行形同虚设），
-    // 重复枚举会让「id ↔ 枚举」不再一一对应。两者都必须在加行时就红。
-    const auto& rows = exchange_internal::kExchangeRegistry;
-    for (std::size_t i = 0; i < std::size(rows); ++i) {
-        for (std::size_t j = i + 1; j < std::size(rows); ++j) {
-            SCOPED_TRACE(static_cast<std::string>(rows[i].id) + " vs " +
-                         static_cast<std::string>(rows[j].id));
-            EXPECT_NE(rows[i].id, rows[j].id);
-            EXPECT_NE(rows[i].exchange, rows[j].exchange);
-        }
-    }
 }
