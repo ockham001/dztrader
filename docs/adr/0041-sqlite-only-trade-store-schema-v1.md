@@ -6,6 +6,8 @@ Accepted（2026-11-03，交易数据架构调整）
 
 决策 2 中「持仓 / 资金按该账户**四表** `MAX(date)` 过滤」的取值表集合已被 [ADR 0046](0046-anchor-day-from-snapshot-tables-only.md) 修正为「两张快照表」；本 ADR 其余决策不变。
 
+> 另被 [ADR 0071](0071-instrument-schema-v2.md)（2026-12-04，instruments 表 schema v2）部分取代：决策 1 中「`instruments` 暂留，行情域落地后迁 `market.db`」的后半句、决策 3 中 `instruments` 的 `ext` 语义、决策 4 中 DB 日期表示层 `YYYYMMDD` 对 `instruments` 两列的适用、Consequences 中「`instruments` 多柜台同名冲突本轮不处理」。本 ADR 其余决策与句子全部保留（含四张交易表、trade.db 单库、无迁移链、`instruments` 主键 `(instrument_id)`）——精确范围见 ADR 0071 的 Supersedes 段。
+
 ## Context
 
 - 现有 td 数据写入 `$DZTRADER_HOME/db/td.db`，经 `libs/db` 端口（[ADR 0012](0012-unified-td-db-and-abstraction.md) 统一单库、[ADR 0015](0015-database-interface-port-adapter.md) 端口-适配器）与 MySQL 路线（[ADR 0016](0016-strategy-sdk-embedded-sql-drivers.md) / [ADR 0019](0019-strategy-sdk-db-backend-scope.md)），schema 已迭代到 v5 迁移链。
