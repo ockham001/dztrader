@@ -6,29 +6,41 @@
 #include <unordered_map>
 #include <vector>
 
-#include <dztrader/data_type.h>     // DzDirection/DzPositionEffect/DzOrderStatus
-#include <dztrader/order_status.h>  // is_terminal_order_status（终态判定单一真相源）
-#include <dztrader/struct.h>        // DzTradeReport
+#include <dztrader/core/exchange.h>  // Exchange / parse_exchange_id 的注册表真相源
+#include <dztrader/data_type.h>      // DzDirection/DzPositionEffect/DzOrderStatus
+#include <dztrader/order_status.h>   // is_terminal_order_status（终态判定单一真相源）
+#include <dztrader/struct.h>         // DzTradeReport
 
 namespace dztrader::ctp {
 
 // ============================================================================
-// 交易所枚举
+// 交易所标识与解析
 // ============================================================================
 
-/// 国内期货交易所枚举. 用于平今昨拆分与 generic CLOSE 归属决策.
-enum class Exchange : int8_t {
-    Unknown,  // 未知/未识别
-    SHFE,     // 上海期货交易所 (generic CLOSE 平昨)
-    INE,      // 上海国际能源交易中心 (generic CLOSE 平昨)
-    CFFEX,    // 中国金融期货交易所
-    DCE,      // 大连商品交易所
-    CZCE,     // 郑州商品交易所
-    GFEX,     // 广州期货交易所
-};
+/// 交易所标识. 枚举本体与注册表行在 `dztrader/core/exchange.h`（ADR 0071 决策 2）：
+/// 「国内期货交易所」判定与 `instruments.instrument_id` 是否加后缀共用同一份数据，
+/// 本文件不再维护自己的交易所列表。
+using Exchange = dztrader::Exchange;
 
-/// 从交易所代码字符串解析枚举. 未识别或 null 返回 Exchange::Unknown.
-Exchange parse_exchange_id(const char* id) noexcept;
+/// 从交易所代码字符串解析枚举. 未识别或 null 返回 `Exchange::Unknown`.
+///
+/// 实现委托注册表 `dztrader::find_exchange`：**逐字节匹配**，不做大小写归一化与别名映射
+/// （CTP 内部用 `InstrumentID + ExchangeID` 组合下单，值不一致会下单出错 —— ADR 0071 决策 2）。
+/// 位置与签名保持不变（ADR 0069 Consequences），仅实现改为查注册表。
+///
+/// **只解析国内期货交易所**：注册表新增的股票所等行是给 `instruments.instrument_id` 后缀
+/// 判定用的，CTP 侧语义里它们仍属「未识别」——保持迁移前 `parse_exchange_id` 的返回值映射
+/// 逐字等价（issue #623 行为要求 4；`td_position_test.cpp` 断言未改即回归网）。
+inline Exchange parse_exchange_id(const char* id) noexcept {
+    if (id == nullptr) {
+        return Exchange::Unknown;
+    }
+    const dztrader::ExchangeInfo* info = dztrader::find_exchange(id);
+    if (info == nullptr || !info->is_cn_futures) {
+        return Exchange::Unknown;
+    }
+    return info->exchange;
+}
 
 /// 该交易所的平仓是否区分今昨 (ADR 0069 决策 6 白名单: SHFE / INE).
 ///

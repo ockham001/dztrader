@@ -260,8 +260,10 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_persist_writer.cpp td/td_persist_rows.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
     endif()
-    # td_position_test / td_position_holding_test 需要 td_position.cpp (纯逻辑, 不需要 SDK DB 层)
-    if(testname STREQUAL "td_position_test" OR testname STREQUAL "td_position_holding_test")
+    # td_position_test / td_position_holding_test / td_exchange_parse_test 需要
+    # td_position.cpp (纯逻辑, 不需要 SDK DB 层)；后者钉 #623 的 parse_exchange_id 行为等价
+    if(testname STREQUAL "td_position_test" OR testname STREQUAL "td_position_holding_test" OR
+       testname STREQUAL "td_exchange_parse_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_position.cpp)
     endif()
     # td_ctp_mapping_test 需要 td_ctp_mapping.cpp (to_instrument_record 返回 tdstore 记录)
