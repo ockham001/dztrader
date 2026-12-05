@@ -188,9 +188,13 @@ const ColumnSchema* first_non_key_column(const TableSchema& table) {
 //   2. VALUES 里的 `:列名` 占位符与声明列一一对应（数量与顺序）
 //   3. `ON CONFLICT` 目标 == `business_key_columns()`（冲突键只有声明一份）
 //   4. `DO UPDATE SET` 覆盖全部非键列、右值 == `excluded."列名"`（漏列 = 冲突时静默不更新）
+// 第 3/4 条的期望与生成器同源（都读 `business_key_columns` / 声明列），所以本断言只证明
+// 「生成器忠实投影声明」，不能单独证明业务键本身正确：键的独立锚点在同文件的
+// `BusinessKeyColumnsMatchDeclaredKeys`（字面钉死）与 `BusinessKeyColumnsMatchDatabaseConstraints`
+// （对照真库唯一索引/PK）；列序同样由 `DeclaredColumnsMatchCreatedTables`（对照建库结果）兜底。
 // 断言失败必须指名「哪张表、哪一列、什么问题」，不许把两条长 SQL 甩给人肉眼 diff。
-// 生成契约：声明列全部进 INSERT。若将来引入由 DB 生成值的「受管列」，生成器与本段
-// 断言必须在同一票里一起改（不能只改生成器）。
+// 生成契约：声明列全部进 INSERT、非键列全部进 SET 且右值是 `excluded."列名"`。若将来某列改由
+// DB 生成值（「受管列」），生成器与本段断言必须在同一票里一起改（不能只改生成器）。
 // ============================================================================
 
 /// 生成器输出的结构回读；`error` 非空 = 格式漂移（回读格式即生成器格式契约）。
@@ -442,11 +446,7 @@ std::vector<std::string> upsert_sql_problems(const TableSchema& table, std::stri
 
     // 3. ON CONFLICT 目标 == business_key_columns()
     const std::span<const std::string_view> key_span = business_key_columns(table);
-    std::vector<std::string> key_columns;
-    key_columns.reserve(key_span.size());
-    for (const std::string_view column : key_span) {
-        key_columns.emplace_back(column);
-    }
+    const std::vector<std::string> key_columns = business_key_names(table);
     if (key_columns.empty()) {
         if (parsed.has_conflict_target) {
             problems.push_back(with_table(
@@ -526,6 +526,13 @@ std::string render_problems(const std::vector<std::string>& problems) {
         rendered += problem;
     }
     return rendered;
+}
+
+/// 断言失败信息里出现指定**整句**（表名 + 列名 + 问题同在一行）——只断子串容易恒真。
+void expect_problem_line(const std::vector<std::string>& problems, const std::string& expected) {
+    const std::string rendered = render_problems(problems);
+    EXPECT_NE(rendered.find(expected), std::string::npos)
+        << "missing failure line: `" << expected << "`\nactual problem list:" << rendered;
 }
 
 class SchemaCatalogTest : public ::testing::Test {
@@ -796,6 +803,8 @@ TEST(SchemaCatalogStandaloneTest, BuildUpsertSqlWithoutBusinessKeyIsPlainInsert)
     EXPECT_TRUE(business_key_columns(no_key_table).empty());
     EXPECT_EQ(build_upsert_sql(no_key_table),
               "INSERT INTO \"plain_insert\" (\"a\", \"b\") VALUES (:a, :b)");
+    // 同一结构断言对无键退化形态也必须通过（覆盖 checker 的无 ON CONFLICT 分支）
+    EXPECT_TRUE(upsert_sql_problems(no_key_table, build_upsert_sql(no_key_table)).empty());
 }
 
 TEST(SchemaCatalogStandaloneTest, BuildUpsertSqlWithAllColumnsAsKeyUsesDoNothing) {
@@ -812,6 +821,8 @@ TEST(SchemaCatalogStandaloneTest, BuildUpsertSqlWithAllColumnsAsKeyUsesDoNothing
     EXPECT_EQ(build_upsert_sql(all_key_table),
               "INSERT INTO \"all_key\" (\"k1\", \"k2\") VALUES (:k1, :k2) "
               "ON CONFLICT (\"k1\", \"k2\") DO NOTHING");
+    // 同一结构断言对全键退化形态（DO NOTHING）也必须通过
+    EXPECT_TRUE(upsert_sql_problems(all_key_table, build_upsert_sql(all_key_table)).empty());
 }
 
 // 以下是结构断言自身的负向守卫：用「声明与生成 SQL 不一致」的合成 TableSchema 模拟漂移，
@@ -833,13 +844,14 @@ TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsMissingNonKeyColumn) {
         .expression_indexes = declared.expression_indexes,
     };
 
-    const std::string rendered =
-        render_problems(upsert_sql_problems(declared, build_upsert_sql(drifted)));
-    EXPECT_NE(rendered.find("instruments"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("`" + dropped + "`"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("INSERT column list"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("DO UPDATE SET is missing non-key column"), std::string::npos)
-        << rendered;
+    const std::vector<std::string> problems =
+        upsert_sql_problems(declared, build_upsert_sql(drifted));
+    expect_problem_line(problems,
+                        "instruments: INSERT column list is missing column `" + dropped + "`");
+    expect_problem_line(problems,
+                        "instruments: VALUES parameter list is missing column `:" + dropped + "`");
+    expect_problem_line(problems,
+                        "instruments: DO UPDATE SET is missing non-key column `" + dropped + "`");
 }
 
 TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsWrongBusinessKey) {
@@ -869,12 +881,38 @@ TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsWrongBusinessKey) {
         .expression_indexes = declared.expression_indexes,
     };
 
-    const std::string rendered =
-        render_problems(upsert_sql_problems(declared, build_upsert_sql(drifted)));
-    EXPECT_NE(rendered.find("orders"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("ON CONFLICT target"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("`" + replaced + "`"), std::string::npos) << rendered;
-    EXPECT_NE(rendered.find("`" + wrong_key + "`"), std::string::npos) << rendered;
+    const std::vector<std::string> problems =
+        upsert_sql_problems(declared, build_upsert_sql(drifted));
+    expect_problem_line(problems,
+                        "orders: ON CONFLICT target is missing column `" + replaced + "`");
+    expect_problem_line(
+        problems, "orders: ON CONFLICT target contains unexpected column `" + wrong_key + "`");
+    expect_problem_line(problems,
+                        "orders: DO UPDATE SET is missing non-key column `" + wrong_key + "`");
+    expect_problem_line(problems,
+                        "orders: DO UPDATE SET assigns business-key column `" + replaced + "`");
+}
+
+TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsInsertColumnOrderDrift) {
+    const TableSchema& declared = orders_schema();
+    // 只交换 INSERT 列清单的前两列（模拟生成器不按声明列序），VALUES 占位符保持原序
+    const std::string first = "\"" + std::string(declared.columns[0].name) + "\"";
+    const std::string second = "\"" + std::string(declared.columns[1].name) + "\"";
+    const std::string prefix =
+        "INSERT INTO \"" + std::string(declared.name) + "\" (" + first + ", " + second;
+    std::string drifted_sql = build_upsert_sql(declared);
+    const size_t at = drifted_sql.find(prefix);
+    ASSERT_NE(at, std::string::npos);
+    drifted_sql.replace(
+        at, prefix.size(),
+        "INSERT INTO \"" + std::string(declared.name) + "\" (" + second + ", " + first);
+
+    const std::vector<std::string> problems = upsert_sql_problems(declared, drifted_sql);
+    expect_problem_line(problems,
+                        "orders: INSERT column list order differs at position 1: sql "
+                        "has `" +
+                            std::string(declared.columns[1].name) + "` but declaration has `" +
+                            std::string(declared.columns[0].name) + "`");
 }
 
 }  // namespace
