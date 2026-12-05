@@ -615,7 +615,11 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
     r.last_trade_date = parse_ctp_date(f.ExpireDate);
     r.option_type = option_type_from_ctp(f.OptionsType);
     r.option_strike = f.StrikePrice;
-    r.underlying_id = f.UnderlyingInstrID;
+    // 标的也用平台命名空间（契约 §5：underlying_id 是平台 instrument_id，商品期权要能与
+    // 标的期货 JOIN）。柜台未给（非期权/字段空）时保持空 -> 写端落 NULL。
+    if (f.UnderlyingInstrID[0] != '\0') {
+        r.underlying_id = platform_instrument_id(f.UnderlyingInstrID, f.ExchangeID);
+    }
     // r.updated_at 由调用方置 epoch ms（编码为 UTC ISO8601 是写端 bind 的职责）
     return r;
 }

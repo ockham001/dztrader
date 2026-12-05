@@ -9,7 +9,7 @@
 namespace dztrader::ctp {
 
 // ============================================================================
-// orders.ext JSON 键（schema v1 柜台扩展列）: 写端 td_persist_rows.cpp 与
+// orders.ext JSON 键（交易库柜台扩展列）: 写端 td_persist_rows.cpp 与
 // 读端 td_day_load.cpp 共用同一组常量, 禁止两处各写一份字面量
 // ============================================================================
 inline constexpr char kOrderExtOrderRef[] = "order_ref";
@@ -105,7 +105,7 @@ struct OrderLegRecord {
 /// DzOrderReport 是 SHM 帧格式, 缺少 CTP 特有字段.
 struct OrderRecord {
     DzOrderReport base;          ///< SHM 帧字段 (order_id/strategy_id/instrument_id/...)
-    char trading_day[9];         ///< "YYYYMMDD" 文本 (schema v1 date 列, base.date 是 DzDate)
+    char trading_day[9];         ///< "YYYYMMDD" 文本 (交易库 date 列, base.date 是 DzDate)
     char order_ref[13];          ///< CTP OrderRef (12 位 + null；父单**主 leg**)
     char external_order_id[21];  ///< CTP OrderSysID (20 位 + null；父单**主 leg**)
     int8_t is_external;          ///< 是否外部订单 (CTP 返回的, 非本系统发出)
@@ -151,10 +151,10 @@ struct OrderRecord {
 };
 
 /// 成交记录 (对应 trades 表, 去重 key = account_id + date + exchange_id + trade_id).
-/// 字段与 schema v1 列一一对应 (ADR 0041); 无 schema 列的派生字段一律不存这里.
+/// 字段与交易库列一一对应 (ADR 0041); 无对应列的派生字段一律不存这里.
 struct TradeRecord {
     DzTradeReport base;   ///< SHM 帧字段
-    char trading_day[9];  ///< "YYYYMMDD" 文本 (schema v1 date 列)
+    char trading_day[9];  ///< "YYYYMMDD" 文本 (交易库 date 列)
 };
 
 }  // namespace dztrader::ctp

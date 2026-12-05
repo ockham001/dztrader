@@ -26,6 +26,7 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include "td/td_persist_records.h"
+#include "td/td_persist_rows.h"
 #include "td/td_persist_writer.h"
 #include "test_temp_dir.h"
 
@@ -738,12 +739,20 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
         make_row("bad_price_tick", "SHFE", "futures", 10, 1, 0),      // A 类：price_tick <= 0
         make_row("bad_contract_size", "SHFE", "futures", 0, 1, 1),    // A 类：contract_size <= 0
         make_row("bad_step_size", "SHFE", "futures", 10, 0, 1),       // A 类：step_size <= 0
+        make_row("", "SHFE", "futures", 10, 1, 1),                    // A 类：instrument_id 空
+        make_row("bad_exchange", "", "futures", 10, 1, 1),            // A 类：exchange_id 空
+        make_row("bad_class", "SHFE", "", 10, 1, 1),                  // A 类：product_class 空
         make_row("bad_product_class", "SHFE", "futuresx", 10, 1, 1),  // 字典外取值
         make_row("rb2701.extra", "SHFE", "futures", 10, 1, 1),  // 国内期货所带后缀 -> 身份守卫
         make_row("600547", "SSE", "equity", 1, 1, 0.01),        // 非国内期货所无后缀 -> 身份守卫
         make_row(std::string(88, 'A'), "SHFE", "futures", 10, 1, 1),   // 超 87 字节
         make_row("bad_option_type", "CZCE", "option", 10, 1, 0.2, 5),  // DZ_OPTION_* 之外
     };
+    // `updated_at` 缺失（A 类无哨兵）同样拒行
+    tdstore::InstrumentRecord no_updated_at =
+        make_row("no_updated_at", "SHFE", "futures", 10, 1, 1);
+    no_updated_at.updated_at = 0;
+    batch.push_back(std::move(no_updated_at));
     // 非期权行给上的期权值也走同一批（应被丢弃而非拒行）
     batch[0].underlying_id = "rb";
     batch[0].option_strike = 42.0;
@@ -756,8 +765,8 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
         << "only the single valid row may be persisted";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments WHERE instrument_id='rb2701'"), 1);
     for (const char* rejected :
-         {"bad_price_tick", "bad_contract_size", "bad_step_size", "bad_product_class",
-          "rb2701.extra", "600547", "bad_option_type"}) {
+         {"bad_price_tick", "bad_contract_size", "bad_step_size", "bad_exchange", "bad_class",
+          "bad_product_class", "rb2701.extra", "600547", "bad_option_type", "no_updated_at"}) {
         EXPECT_EQ(scalar_int(std::format("SELECT COUNT(*) FROM instruments WHERE "
                                          "instrument_id='{}'",
                                          rejected)),
@@ -766,6 +775,62 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
     }
     EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1)
         << "non-option extra values must be dropped to NULL, not reject the row";
+}
+
+// `gateway` 是 A 类列，但 Writer 的实例名恒非空——空 gateway 只能从 bind 接缝构造，
+// 因此单独在 bind 层断言「缺失即拒行」；成功分支用同一语句做正向对照。
+// 未登记交易所（`is_cn_futures` fail-closed 为 false）走「非国内期货所」分支：映射层已给
+// `instrument_id` 加 `.交易所id`，bind 的身份守卫必须放行并落库（拒绝形态见上一条用例）。
+TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    tdstore::InstrumentRecord record{};
+    record.instrument_id = "xx2701.NEWEX";
+    record.exchange_id = "NEWEX";
+    record.product_class = "futures";
+    record.contract_size = 10;
+    record.step_size = 1;
+    record.price_tick = 1;
+    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+    record.updated_at = 1700000000123;
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+        << "a namespaced row from an unregistered exchange must pass the identity guard";
+    EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "xx2701.NEWEX");
+}
+
+TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
+    (void)tdstore::ensure_trade_db(db_path_);
+    SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
+    SQLite::Statement stmt(db, tdstore::build_upsert_sql(tdstore::instruments_schema()));
+
+    tdstore::InstrumentRecord record{};
+    record.instrument_id = "rb2701";
+    record.exchange_id = "SHFE";
+    record.product_class = "futures";
+    record.contract_size = 10;
+    record.step_size = 1;
+    record.price_tick = 1;
+    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+    record.updated_at = 1700000000123;
+
+    EXPECT_FALSE(bind_instrument(stmt, record, ""))
+        << "empty gateway must reject the row (A class, no sentinel)";
+
+    stmt.reset();
+    stmt.clearBindings();
+    ASSERT_TRUE(bind_instrument(stmt, record, "dztd_test"));
+    stmt.exec();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+        << "positive control: the same record with a gateway must persist";
 }
 
 // 整批合约入队（#624 / ADR 0071 决策 5）：一个 `Kind::InstrumentBatch` 里 N 行必须在

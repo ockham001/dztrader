@@ -759,9 +759,6 @@ TEST_F(SchemaCatalogTest, InstrumentsIndexesDeclaredPerSpec) {
     }
 }
 
-// 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
-// "可见列是声明序的一段前缀"实现（span 直接指向声明本身，不复制），夹在中间的内部列
-// 会抛异常。这条不变量把"策略可见列"与声明序绑死（ADR 0044 决策 2/4）。
 TEST_F(SchemaCatalogTest, TradableWindowQueryUsesListDateIndex) {
     // 契约 instrument §7 的「某天可交易」查询形态：`list_date <= :d AND last_trade_date >= :d`。
     // AC（#626）：EXPLAIN QUERY PLAN 必须显示 SEARCH（走索引），不是全表 SCAN。
@@ -778,6 +775,9 @@ TEST_F(SchemaCatalogTest, TradableWindowQueryUsesListDateIndex) {
     EXPECT_NE(details.find("idx_instruments_list_date"), std::string::npos) << details;
 }
 
+// 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
+// "可见列是声明序的一段前缀"实现（span 直接指向声明本身，不复制），夹在中间的内部列
+// 会抛异常。这条不变量把"策略可见列"与声明序绑死（ADR 0044 决策 2/4）。
 TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
     for (const TableSchema& table : tables()) {
         bool seen_internal = false;

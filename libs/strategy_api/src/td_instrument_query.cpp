@@ -1,7 +1,6 @@
 #include "td_instrument_query.h"
 
 #include <algorithm>
-#include <chrono>
 #include <ctime>
 #include <format>
 #include <optional>
@@ -135,10 +134,11 @@ void upsert_instruments(dztrader::db::Session& session,
 }
 
 const std::vector<std::string>& instrument_promised_fields() {
-    static const std::vector<std::string> kFields = {
-        "instrument_id", "exchange_id",   "instrument_name", "product_class", "product_id",
-        "contract_size", "step_size",     "price_tick",      "list_date",     "last_trade_date",
-        "option_type",   "option_strike", "underlying_id",   "updated_at"};
+    // 承诺列 = `instruments` 声明里排除 `platform_internal` 之后的可见列。该规则的单源实现
+    // 在 `tdstore::strategy_visible_columns`（经 `td_schema.h` 投影）：本函数**不另立手写
+    // 清单**，schema 增删列时 C API 词表自动跟随（ADR 0044 决策 2/4）。
+    static const std::vector<std::string> kFields =
+        dztrader::db::strategy_visible_column_names("instruments");
     return kFields;
 }
 

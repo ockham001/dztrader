@@ -117,7 +117,7 @@ public:
     static constexpr auto kShutdownTimeout = std::chrono::seconds(30);
 
     /// 构造 (不连接数据库). db_path 为交易库文件路径; gateway 为写入来源 td 实例名
-    /// (schema v1 审计列, 不进唯一键). policy/notify 为空用生产默认/仅日志.
+    /// (交易库审计列, 不进唯一键). policy/notify 为空用生产默认/仅日志.
     explicit PersistWriter(std::string db_path,
                            std::string gateway,
                            PersistPolicy policy = {},

@@ -934,8 +934,24 @@ TEST(ToInstrumentRecordTest, ProductIdAndUnderlyingId) {
 
     const auto r = to_instrument_record(f);
     EXPECT_EQ(r.product_id, "rb");
-    // 映射只做字段搬运；「非期权行 underlying_id 必为 NULL」是写端 bind 的约束。
+    // 国内期货所标的保持裸码（不加后缀）；「非期权行 underlying_id 必为 NULL」是写端
+    // bind 的约束，映射层只负责平台命名空间。
     EXPECT_EQ(r.underlying_id, "rb2612");
+}
+
+TEST(ToInstrumentRecordTest, UnderlyingIdUsesPlatformNamespace) {
+    // 契约 §5：underlying_id 也是平台 instrument_id——非国内期货所的标的需要加后缀，
+    // 否则接这些市场的期权链会 JOIN 不到标的。
+    auto f = make_instrument_field();
+    std::strcpy(f.InstrumentID, "10004638");
+    std::strcpy(f.ExchangeID, "SSE");
+    f.ProductClass = THOST_FTDC_PC_SpotOption;
+    f.OptionsType = THOST_FTDC_CP_CallOptions;
+    std::strcpy(f.UnderlyingInstrID, "510050");
+
+    const auto r = to_instrument_record(f);
+    EXPECT_EQ(r.instrument_id, "10004638.SSE");
+    EXPECT_EQ(r.underlying_id, "510050.SSE");
 }
 
 // ============================================================================

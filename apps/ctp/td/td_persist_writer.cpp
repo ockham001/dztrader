@@ -715,7 +715,7 @@ void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message,
 // ============================================================================
 
 std::string PersistWriter::format_date(int64_t days) {
-    // DzDate (距纪元天数) -> "YYYYMMDD" 文本 (schema v1 date 列)
+    // DzDate (距纪元天数) -> "YYYYMMDD" 文本 (交易库 date 列)
     dztrader::Date d{static_cast<int32_t>(days)};
     return std::format("{:04d}{:02d}{:02d}", d.year(), d.month(), d.day());
 }

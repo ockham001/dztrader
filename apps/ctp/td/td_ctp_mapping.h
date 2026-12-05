@@ -189,8 +189,8 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             UnknownEnumSink* unknown = nullptr) noexcept;
 
 /// CTP InstrumentField -> tdstore 规范记录（schema v2 / ADR 0071；`updated_at` 由调用方填）.
-/// - `instrument_id` 按平台命名空间构造（契约 instrument §5）：国内期货所不加后缀，
-///   其余交易所加 `.交易所id`；命名空间判定走 `libs/core` 交易所注册表。
+/// - `instrument_id` 与 `underlying_id` 都按平台命名空间构造（契约 instrument §5）：国内期货所
+///   不加后缀，其余交易所加 `.交易所id`；命名空间判定走 `libs/core` 交易所注册表。
 /// - `product_class` 转 DB 的 17 值小写蛇形文本；`option_type` 保留 `DzOptionType` 数值
 ///   （编码为 `call`/`put` 是写端 `bind_instrument` 的职责）。
 /// - CTP 无 ListedDate 字段，用 OpenDate 映射 `list_date`；ExpireDate 映射 `last_trade_date`
@@ -205,7 +205,8 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
 ///
 /// 与 `tdstore::InstrumentRecord` 的分工: 后者是持久化/审计用的全字段记录 (6 个
 /// std::string, 内联进合约表会撑到 ADR 0068 决策 5 实测的 3.5MB 量级); 本结构只放
-/// 「下单决策真的会读」的字段, 与 `to_instrument_record` 同源同字段。
+/// 「下单决策真的会读」的**子集**, 由同一份 CTP 字段各自映射 (两处字段集合不同:
+/// `product_code`/四个下单量只在 brief 里, `instrument_name`/日期/期权列只在 record 里)。
 ///
 /// **尺寸预算**: `static_assert` 钉住 104B 上限 (本票实测 104B; 任何新字段都会变红)。ADR 0068 决策
 /// 5 的 64B 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补

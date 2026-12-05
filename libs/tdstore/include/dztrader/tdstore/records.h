@@ -12,9 +12,12 @@ namespace dztrader::tdstore {
 
 /// 合约信息 (instruments 表 schema v2, 15 列 / ADR 0071; 语义见帧契约 instrument §4)
 ///
-/// 字段与表列一一对应。写入前的表示层约定（由写端在编码时落实，见契约 §4.1）：
+/// 本记录是表列的**平台无关表示**：14 个字段与表列一一对应；`gateway`（写入来源 td 实例名）
+/// 属于平台审计信息而非合约属性，由持久化写端按入参填入（`bind_instrument(..., gateway)`），
+/// 故不在此结构里。写入前的表示层约定（由写端在编码时落实，见契约 §4.1）：
 /// - A 类（不可缺失）：`instrument_id`/`exchange_id`/`product_class`/`contract_size`/
-///   `step_size`/`price_tick` —— 写端拿不到合法值时**拒绝整行**，不填占位值。
+///   `step_size`/`price_tick`（写端另校验 `updated_at`/`gateway`）——
+///   写端拿不到合法值时**拒绝整行**，不填占位值。
 /// - B 类（哨兵）：`list_date`/`last_trade_date` 是 `DzDate` 距纪元天数，`0` = NA，
 ///   编码时落 `1900-01-01` / `9999-12-31` 文本哨兵（绝不落 `1970-01-01`）。
 /// - C 类（不适用）：`instrument_name`/`product_id`/`underlying_id` 空串 = 不适用（编码为 NULL）；

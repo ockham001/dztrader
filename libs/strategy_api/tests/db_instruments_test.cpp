@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -114,10 +115,17 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
     ASSERT_NE(nullptr, rs) << dz_errmsg();
     ASSERT_EQ(0, dz_resultset_status(rs));
     ASSERT_EQ(14u, dz_resultset_column_count(rs));
-    // 空 fields = 承诺列声明序（契约 instrument §7）：首列 instrument_id、末列 updated_at；
-    // gateway 是平台内部列，不返回。
-    EXPECT_STREQ("instrument_id", dz_resultset_column_name(rs, 0));
-    EXPECT_STREQ("updated_at", dz_resultset_column_name(rs, 13));
+    // 空 fields = 承诺列**声明序**（契约 instrument §7，AC 要求列序 == 声明序）：
+    // 逐列钉死，任何中段顺序置换都会变红；gateway 是平台内部列，不返回。
+    const char* kExpectedColumnOrder[] = {
+        "instrument_id", "exchange_id",   "instrument_name", "product_class", "product_id",
+        "contract_size", "step_size",     "price_tick",      "list_date",     "last_trade_date",
+        "option_type",   "option_strike", "underlying_id",   "updated_at",
+    };
+    ASSERT_EQ(std::size(kExpectedColumnOrder), dz_resultset_column_count(rs));
+    for (uint32_t i = 0; i < dz_resultset_column_count(rs); ++i) {
+        EXPECT_STREQ(kExpectedColumnOrder[i], dz_resultset_column_name(rs, i)) << "column=" << i;
+    }
 
     const auto col = [rs](const char* name) {
         const uint32_t index = column_index(rs, name);

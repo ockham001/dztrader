@@ -168,7 +168,8 @@ constexpr std::string_view kInstrumentsProductId[] = {"product_id"};
 constexpr std::string_view kInstrumentsUnderlyingId[] = {"underlying_id"};
 constexpr std::string_view kInstrumentsProductClass[] = {"product_class"};
 
-// 4 个查询维度（ADR 0071 决策 1）：可交易范围、按品种、期权链、按大类。`exchange_id` 不建索引
+// 4 个查询维度（契约 instrument §7；ADR 0071 Consequences）：可交易范围、按品种、期权链、
+// 按大类。`exchange_id` 不建索引
 // （6 个取值选择性太低）。主键自带 `instrument_id` 唯一索引。
 constexpr IndexSchema kInstrumentsIndexes[] = {
     {"idx_instruments_list_date", std::span<const std::string_view>(kInstrumentsListDate), false},

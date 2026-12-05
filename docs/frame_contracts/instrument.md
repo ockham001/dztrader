@@ -94,7 +94,8 @@ ADR 0041 决策 5 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   （不一致意味着命名空间判定与 ID 构造走了两套依据，撞车后果是静默覆盖）。`DzInstrumentId` 容量 88 字节
   （可用 87）：超过 87 字节的 ID 写端拒行，**不截断**。
 - **禁止从 `instrument_id` 反向解析场所原生代码**（如剥离后缀恢复柜台 `InstrumentID`）：后缀仅为跨柜台唯一性约定，不是语法规则。
-- **`underlying_id`**：仅期权有值，写法规则见下。期货/股票等行即使柜台给了品种代码也**必须为 NULL**。
+- **`underlying_id`**：仅期权有值，**与 `instrument_id` 同一命名空间规则**（§5 首段；标的也可能落在
+  非国内期货所，如沪深 ETF 期权标的）。期货/股票等行即使柜台给了品种代码也**必须为 NULL**。
   - **商品期权**：值为标的**期货合约**的 `instrument_id`（表内存在、可 JOIN）。
   - **CFFEX 股指期权**：值为**指数代码**（`MO2612`/`IO2612`/`HO2612`），该代码不对应可交易合约、表内**不存在**，
     **禁止 JOIN 假设**（实盘 764 行全如此）。
@@ -195,21 +196,23 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 
 ## 8. 不采纳字段（防反复）
 
-| 字段 | 去向/理由 |
-|------|-----------|
-| `ext`（JSON 扩展列） | 不采纳：`instruments` 的核心用途全是查询（可交易范围扫描、按品种、按标的），JSON 列不可索引（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 1） |
-| `symbol` | 删除：恒等于柜台 `InstrumentID`（实盘 29816/29816）且零读端；跨柜台唯一性由 §5 的命名空间承担 |
-| `settle_cycle` / `is_inverse` / `base_asset` | 删除：CTP **无对应字段**的预留设计（真实用途分别是 A 股 T+1、币圈反向合约、币圈交易对 base）；接相应市场时按新 ADR 重评 |
-| `currency` | 删除：现有品种全人民币，且平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）、CTP 无币种字段；接真实多币种柜台时重评 |
-| 四个下单量（`min_limit_order_volume` / `max_limit_order_volume` / `min_market_order_volume` / `max_market_order_volume`） | 删除：是 `(合约, 交易日)` 的函数而非静态属性（实盘 `rb2612` min=30 而 `rb2701` min=1，全库 18 行异常全是 `*2612`），且 CTP 无可靠的最小值接口；正确落点是交易规则配置（另开票） |
-| `underlying_multiple` | 删除：实盘恒 1.0、无语义（§11 核对项 2 结案） |
-| `update_day` | 删除：合约字典落库日不是合约属性；`updated_at` 已承担观测点 |
-| `settlement_method` / `option_exercise_style` / `option_series` | 删除：契约历史上的「保留但不承诺、不可查询」列，全仓零消费方；对应功能落地时按需重新设计（不恢复占位列） |
-| 中间日期（`StartDelivDate` / `EndDelivDate` / `DeliveryYear` / `DeliveryMonth` / `CreateDate` / 期权行权起止 / 首次通知日等） | 投机平台不交割；可交易窗口由 `list_date`/`last_trade_date` 覆盖（[ADR 0011](../adr/0011-instrument-info-query-model.md) Alternatives） |
-| `MaxMarginSideAlgorithm`、`CombinationType`、`ExchangeInstID` | 无消费方 |
-| `InstLifePhase` / `IsTrading` | 盘中动态数据，不入静态表 |
-| `PositionType` / `PositionDateType` | 柜台设置值，**不作交易正确性判据**；今昨拆分能力由交易所白名单预计算成 `split_today_yd`（ADR 0069 决策 6） |
-| `LongMarginRatio` / `ShortMarginRatio` | 费率数据，不入合约表（费率能力已删除，ADR 0013） |
+每行都写明**重新评估条件**——没有条件就不要重开（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 1）。
+
+| 字段 | 去向/理由 | 重新评估条件 |
+|------|-----------|--------------|
+| `ext`（JSON 扩展列） | 不采纳：`instruments` 的核心用途全是查询（可交易范围扫描、按品种、按标的），JSON 列不可索引（ADR 0071 决策 1） | 出现「无法物理列化、但必须按值过滤/排序」的合约属性时（能索引的查询不允许塞 JSON） |
+| `symbol` | 删除：恒等于柜台 `InstrumentID`（实盘 29816/29816）且零读端；跨柜台唯一性由 §5 的命名空间承担 | 出现「平台 `instrument_id` ≠ 柜台原生码」且**读端需要原生码**的柜台/协议（发单需不需要原生码由网关边界自持，不构成回填理由） |
+| `settle_cycle` / `is_inverse` / `base_asset` | 删除：CTP **无对应字段**的预留设计（真实用途分别是 A 股 T+1、币圈反向合约、币圈交易对 base） | 接入对应市场时（A 股 / 币圈反向合约 / 币圈交易对），按新 ADR 重新设计字段与语义；不得恢复 28 列时代的 `-1/0/""` 占位 |
+| `currency` | 删除：现有品种全人民币，且平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）、CTP 无币种字段 | 接入真实多币种柜台（外盘 / 加密）且「跟随账户本币」重新具备数据源时；按新 ADR 设计与账户币种的关系 |
+| 四个下单量（`min_limit_order_volume` / `max_limit_order_volume` / `min_market_order_volume` / `max_market_order_volume`） | 删除：是 `(合约, 交易日)` 的函数而非静态属性（实盘 `rb2612` min=30 而 `rb2701` min=1，全库 18 行异常全是 `*2612`），且 CTP 无可靠的最小值接口；正确落点是交易规则配置（另开票） | 交易规则配置的「最小下单量」项落地后，若柜台仍提供**可靠且随交易日变化**的最小/最大下单量接口，再评估是否需要单独的动态数据源（仍不应进静态合约表） |
+| `underlying_multiple` | 删除：实盘恒 1.0、无语义（§11 核对项 2 结案） | 接入的市场/柜台里该字段不恒 1.0 且参与保证金/盈亏/名义价值计算时 |
+| `update_day` | 删除：合约字典落库日不是合约属性；`updated_at` 已承担观测点 | 需要「最近一次成功登录装载日」（而非写库时刻）作为对账/审计字段时；优先评估独立的数据同步水位表，不回填静态合约表 |
+| `settlement_method` / `option_exercise_style` / `option_series` | 删除：契约历史上的「保留但不承诺、不可查询」列，全仓零消费方 | 对应功能（结算方式判定 / 期权行权方式 / 期权系列）真正落地时按新设计加列并同步契约，不恢复「保留但不承诺」的占位形态 |
+| 中间日期（`StartDelivDate` / `EndDelivDate` / `DeliveryYear` / `DeliveryMonth` / `CreateDate` / 期权行权起止 / 首次通知日等） | 投机平台不交割；可交易窗口由 `list_date`/`last_trade_date` 覆盖（[ADR 0011](../adr/0011-instrument-info-query-model.md) Alternatives） | 平台扩展交割/行权/仓单业务时（届时是业务建模，不是「顺手补日期列」） |
+| `MaxMarginSideAlgorithm`、`CombinationType`、`ExchangeInstID` | 无消费方 | 出现组合保证金算法、组合类型路由或交易所合约码的**真实消费方**时 |
+| `InstLifePhase` / `IsTrading` | 盘中动态数据，不入静态表 | 需要盘中的合约状态快照时，走既有动态数据通路（帧/内存），不回填静态合约表 |
+| `PositionType` / `PositionDateType` | 柜台设置值，**不作交易正确性判据**；今昨拆分能力由交易所白名单预计算成 `split_today_yd`（ADR 0069 决策 6） | 柜台设置值被证实是某交易所的**正确性判据**（不是提示值）时，按 ADR 0069 的判据来源重新拍板 |
+| `LongMarginRatio` / `ShortMarginRatio` | 费率数据，不入合约表（费率能力已删除，ADR 0013） | 费率/保证金能力恢复时，作为独立数据域设计，不混入合约静态表 |
 
 ## 9. 校验（仅写与总则不同的规则）
 
