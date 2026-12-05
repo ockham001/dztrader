@@ -14,27 +14,17 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <random>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "test_temp_dir.h"
 
 namespace {
 
 namespace ps = dztrader::platformstore;
-
-/// 进程唯一临时目录（#136 同款口径：`gtest_discover_tests` 下每个用例是独立进程，
-/// 固定名目录会被并发用例互相 remove_all）。本库不依赖 dztest_support（那会拖入 boost），
-/// 因此自带一个最小实现。
-[[nodiscard]] std::filesystem::path unique_temp_dir(std::string_view name) {
-    std::random_device device;
-    const auto suffix = (static_cast<std::uint64_t>(device()) << 32U) ^ device();
-    std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(suffix));
-    std::filesystem::create_directories(dir);
-    return dir;
-}
 
 /// sqlite3 连接守卫（打开失败直接 FAIL 由构造后的 ASSERT 处理）
 class SqliteDb {
@@ -118,7 +108,10 @@ void expect_pattern_shape_valid(const ps::SessionPattern& pattern) {
 class TradingSessionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        dir_ = unique_temp_dir("dz_platformstore");
+        // 共享 helper 只取名不建目录（见 test_temp_dir.h 的 unique_temp_dir 注释）：目录由本
+        // fixture 的下一行显式创建。`remove_all` 保留的是「上一次同进程用例残留」的防御，
+        // 与本地副本时代行为一致。
+        dir_ = dztrader::test::unique_temp_dir("dz_platformstore");
         std::filesystem::remove_all(dir_);
         std::filesystem::create_directories(dir_);
         db_path_ = dir_ / "platform.db";

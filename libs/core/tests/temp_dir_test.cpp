@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include "test_self_probe.h"
 #include "test_temp_dir.h"
 
 namespace {

@@ -9,18 +9,21 @@
 #include <string_view>
 #include <vector>
 
-#include <boost/asio/io_context.hpp>
-#include <boost/process/v2/process.hpp>
-
-#include <dztrader/core/this_process.h>
+// pid 取法自带而不引 dzcore 的进程自省头（#633 C6）：本头是全仓测试复用件，叶子库（如
+// `libs/platformstore`）不依赖 dzcore，若这里引那个头，复用者仍会被迫把 dzcore 拉进测试
+// 目标，「无依赖的临时目录唯一化」就不成立。Windows 走 GetCurrentProcessId、POSIX 走
+// getpid，与 `libs/shm/tests/test_util.h` 的既有做法一致（同一形态让 MSVC 侧
+// winsock2/windows.h 的顺序也沿用那边验证过的写法）。
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace dztrader::test {
-
-/// 自派子进程探针的子命令：登记一个 tracked 目录并把路径写进 marker，然后正常退出。
-///
-/// 定义在共享头而非任一 `.cpp`：探针的**发送方**（用例）与**接收方**（`main()` 分发）
-/// 必须看到同一个字面量，否则改一处就静默失配（#516 审查 §2.4）。
-inline constexpr std::string_view kTrackedTempDirProbeFlag = "--temp-dir-tracked-probe";
 
 /// 本进程登记过的唯一临时目录（atexit 统一清理，见 unique_temp_dir_tracked）。
 inline std::vector<std::filesystem::path>& tracked_dirs() {
@@ -48,8 +51,12 @@ inline std::vector<std::filesystem::path>& tracked_dirs() {
 inline const std::string& unique_suffix() {
     static const std::string suffix = [] {
         std::random_device rd;
-        return std::to_string(static_cast<std::uint32_t>(dztrader::this_process::pid())) + "_" +
-               std::to_string(rd());
+#if defined(_WIN32)
+        const auto pid = static_cast<std::uint32_t>(GetCurrentProcessId());
+#else
+        const auto pid = static_cast<std::uint32_t>(getpid());
+#endif
+        return std::to_string(pid) + "_" + std::to_string(rd());
     }();
     return suffix;
 }
@@ -124,26 +131,6 @@ public:
 private:
     std::filesystem::path path_;
 };
-
-/// 以「本测试二进制 + args」自派一个子进程并等它退出，返回退出码
-/// （-1 表示进程无法启动）。
-///
-/// 用途：行为只在本进程**退出时**可观察（如 atexit 清理）、或结果被进程级缓存锚定
-/// （如 this_process 的 app_root），进程内无从断言，只能另起一个进程跑一遍再在父进程
-/// 里看退出码 / 落盘产物。子命令由被测二进制的 `main()` 自行分发。
-///
-/// 不用 `std::system`：Windows 上 `cmd /c` 会剥掉命令首尾引号，路径含空格时解析失败；
-/// Boost.Process v2 直接 posix_spawn/CreateProcess，跨平台一致。无超时是既有取舍
-/// （卡死的探针会挂住门禁），调用方须保证分发侧不会无限等待。
-inline int run_self_probe(const std::vector<std::string>& args) {
-    try {
-        boost::asio::io_context ioc;
-        boost::process::v2::process proc(ioc, dztrader::this_process::exe_path().string(), args);
-        return proc.wait();
-    } catch (...) {
-        return -1;
-    }
-}
 
 }  // namespace dztrader::test
 

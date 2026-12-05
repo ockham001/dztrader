@@ -218,6 +218,12 @@ def case_test_single_name(fake_dir: Path) -> CaseResult:
         _subsequence(argv, ["--preset", "linux-release", "-R", "TdConfigTest"]),
         f"ctest argv unexpected: {argv}",
     )
+    # 实际运行的 ctest 必须带 --output-on-failure（#633 C1）：否则失败时 gtest 断言
+    # 被 ctest 吞掉，job log 里只剩 `***Failed` 与用例名，artifact 之外的证据也拿不到。
+    case.check(
+        "--output-on-failure" in argv,
+        f"real ctest run must pass --output-on-failure: {argv}",
+    )
     return case
 
 
@@ -253,6 +259,12 @@ def case_test_list(fake_dir: Path) -> CaseResult:
         not (fake_dir / "flock.log").exists(),
         "--list must not acquire the build lock",
     )
+    # --list 走 ctest -N 只列用例名，不带 --output-on-failure（#633 C1 的边界：
+    # 它没有失败输出可言，加了只会污染 argv）。
+    case.check(
+        "--output-on-failure" not in argv,
+        f"--list must not pass --output-on-failure: {argv}",
+    )
     return case
 
 
@@ -281,6 +293,11 @@ def case_test_test_dir(fake_dir: Path) -> CaseResult:
     case.check(
         _subsequence(argv, ["--preset", "linux-release", "--test-dir", str(d)]),
         f"ctest argv must keep --preset together with --test-dir: {argv}",
+    )
+    # 多 --test-dir 循环也是**真实运行**点，同样必须带 --output-on-failure（#633 C1）。
+    case.check(
+        "--output-on-failure" in argv,
+        f"per-dir ctest run must pass --output-on-failure: {argv}",
     )
     return case
 

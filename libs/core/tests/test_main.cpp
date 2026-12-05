@@ -8,6 +8,9 @@
 
 #include <gtest/gtest.h>
 
+// 探针常量与 tracked 目录唯一化分居两处：前者在 test_self_probe.h（与 run_self_probe 同头），
+// 后者在无依赖的 test_temp_dir.h。分发侧两者都要用，故各自显式 include（#633 C6）。
+#include "test_self_probe.h"
 #include "test_temp_dir.h"
 
 namespace {

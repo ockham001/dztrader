@@ -23,6 +23,14 @@ Windows job 按模块并行分片（#597）把墙钟从 ~19min 压到 ~9min。�
   S4  分片根之间无父子关系 —— 否则 ctest 的 `subdirs()` transclude 会让子树跑两遍
   S5  `ci.yml` 的 windows job 用 `fromJSON(...shards...)` 消费，而不是手抄目录名
   S6  `ci.yml` 里没有出现具体的分片目录名字面量（防止「顺手加一行」绕过 matrix）
+  S9  `ci.yml` 的 windows job 里 `Record shard test count` 步骤必须排在
+      `C++ Tests (shard)` **之前**（`ctest -N` 会重写该 build 目录的
+      `Testing/Temporary/LastTest.log`；跑在测试之后就把它覆盖成只剩 Start/End 的
+      空壳，`Upload test log on failure` 传上去的失败证据因此消失，#633 C1）
+
+S7/S8 在实现里分别是 `check_coverage`（覆盖率交叉验证）与
+`check_shard_dirs_have_tests`（每片目录必须真有测试）；编号只增不改，新检查从 S9 起，
+不复用已占用的编号。
 
 ## 用法
 
@@ -57,6 +65,42 @@ MATRIX_MARKER = "shards.json"
 
 # 分片目录名在 ci.yml 里出现的形态（用于 S6：不该出现）。只匹配明显的路径字面量。
 DIR_LITERAL_RE = re.compile(r"""["'](?:apps|libs|strategies)/[a-z0-9_]+(?:/[a-z0-9_]+)*["']""")
+
+# S9：步骤序守卫（#633 C1）。两个步骤名是 ci.yml 里的字面量，改名必须同步这里——
+# 名字找不到时 S9 报 finding 而不是静默通过。
+WINDOWS_JOB = "windows"
+STEP_RECORD_COUNT = "Record shard test count"
+STEP_RUN_TESTS = "C++ Tests (shard)"
+
+
+def _job_step_names(ci_text: str, job: str) -> list[str]:
+    """取出某个 job 的 steps 里各 step 的 `name:` 值（按出现顺序）。
+
+    只用标准库按缩进扫描，不引入 PyYAML（理由见 check_ci_gate_wiring.py 的
+    parse_ci：preflight 跑在 `pip install conan` 之前，ubuntu runner 只有 libyaml-dev）。
+    局限（有意接受）：只认 `- name: <plain>` 这一种写法；flow style / 引号包裹的
+    step 名会取不到——取不到时 S9 报 finding，不猜。
+    """
+    lines = ci_text.splitlines()
+    names: list[str] = []
+    job_indent = None
+    inside = False
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        stripped = raw.lstrip()
+        indent = len(raw) - len(stripped)
+        if not inside:
+            if indent == 2 and stripped.strip() in (f"{job}:", f"'{job}':", f'"{job}":'):
+                inside = True
+                job_indent = indent
+            continue
+        # job 块结束：缩进回到 job 定义同级或更浅
+        if indent <= job_indent:
+            break
+        if stripped.startswith("- name:"):
+            names.append(stripped.split("- name:", 1)[1].strip().strip("'\""))
+    return names
 
 
 def load_shards(path: Path) -> dict:
@@ -242,6 +286,53 @@ def check_ci_consumption(ci_text: str, label: str | None = None) -> list[str]:
     return findings
 
 
+def check_step_order(ci_text: str, label: str | None = None) -> list[str]:
+    """S9：windows job 里 `Record shard test count` 必须排在 `C++ Tests (shard)` 之前。
+
+    #633 C1 的机械守卫。成因不是风格问题而是**证据被覆盖**：`ctest -N` 会在该 build
+    目录的 `Testing/Temporary/` 下重写 `LastTest.log`（本机复现：正常日志被覆盖成只剩
+    Start/End 两行的 121 B）。count 步若跑在测试之后，`Upload test log on failure`
+    传上去的就是这个空壳，`ci-log.sh` 只看到 `inconclusive`（#633 实际踩到 170 B
+    artifact，取证花了 24 min）。`ctest -N` 只列用例名、不依赖测试结果，所以正确形态
+    是它在前、`if: always()` 保留。
+
+    只用标准库按缩进扫描（与 check_ci_gate_wiring.py 同一取舍：preflight 在
+    `pip install conan` 之前跑，不引入 PyYAML 这个新依赖失败面）。
+    `label` 只影响报错文本（默认 CI_YML）。
+    """
+    where = label or CI_YML
+    findings: list[str] = []
+    steps = _job_step_names(ci_text, WINDOWS_JOB)
+
+    if not steps:
+        findings.append(
+            f"{where}: cannot locate the steps of job '{WINDOWS_JOB}' — "
+            "S9 cannot verify that the shard-count step runs before the tests"
+        )
+        return findings
+
+    for name in (STEP_RECORD_COUNT, STEP_RUN_TESTS):
+        if name not in steps:
+            findings.append(
+                f"{where}: job '{WINDOWS_JOB}' has no step named {name!r} — "
+                "S9 cannot verify the step order (renamed step? update this guard too)"
+            )
+    if findings:
+        return findings
+
+    count_at = steps.index(STEP_RECORD_COUNT)
+    tests_at = steps.index(STEP_RUN_TESTS)
+    if count_at > tests_at:
+        findings.append(
+            f"{where}: job '{WINDOWS_JOB}' runs {STEP_RECORD_COUNT!r} (step #{count_at + 1}) "
+            f"AFTER {STEP_RUN_TESTS!r} (step #{tests_at + 1}) — 'ctest -N' rewrites "
+            "Testing/Temporary/LastTest.log, so it overwrites the failure evidence that "
+            "'Upload test log on failure' uploads (170 B empty shell, #633 C1); move the "
+            "count step before the tests"
+        )
+    return findings
+
+
 def _selftest() -> int:
     failures: list[str] = []
     count = 0
@@ -332,6 +423,41 @@ def _selftest() -> int:
     expect(
         "S6: hard-coded dir literal",
         any("hard-coded module path" in f for f in check_ci_consumption('run: build --dir "apps/webui"', "<selftest>")),
+    )
+
+    # S9: 步骤序（#633 C1）。双向验证：正确顺序 → 无 finding；颠倒 → 必须报 red。
+    # 夹具照 ci.yml 的真实形态切（windows job 定义 + 两个 step，step 用 `- name:` 行）。
+    def _win_job(steps: list[str]) -> str:
+        body = "\n".join(f"      - name: {s}\n        run: echo {i}" for i, s in enumerate(steps))
+        return f"jobs:\n  {WINDOWS_JOB}:\n    name: Windows (${{{{ matrix.name }}}})\n    steps:\n{body}\n"
+
+    order_ok = _win_job([STEP_RECORD_COUNT, STEP_RUN_TESTS, "Upload shard count"])
+    expect(
+        "S9: count step before tests passes",
+        check_step_order(order_ok, "<selftest>") == [],
+        str(check_step_order(order_ok, "<selftest>")),
+    )
+    order_bad = _win_job([STEP_RUN_TESTS, STEP_RECORD_COUNT, "Upload shard count"])
+    expect(
+        "S9: count step after tests is rejected",
+        any("AFTER" in f for f in check_step_order(order_bad, "<selftest>")),
+        str(check_step_order(order_bad, "<selftest>")),
+    )
+    # 步骤被改名（找不到名字）也必须报 finding，不能静默通过 —— 否则改名就绕过守卫。
+    expect(
+        "S9: renamed step is reported",
+        any("has no step named" in f for f in check_step_order(_win_job(["Upload shard count"]), "<selftest>")),
+    )
+    expect(
+        "S9: missing windows job is reported",
+        any("cannot locate the steps" in f for f in check_step_order("jobs:\n  linux:\n    steps: []\n", "<selftest>")),
+    )
+    # 只在 windows job 内检查：linux job 里同名步骤的先后不影响本守卫。
+    linux_only = "jobs:\n  windows:\n    steps:\n      - name: Record shard test count\n      - name: C++ Tests (shard)\n  linux:\n    steps:\n      - name: C++ Tests (shard)\n      - name: Record shard test count\n"
+    expect(
+        "S9: only the windows job is inspected",
+        check_step_order(linux_only, "<selftest>") == [],
+        str(check_step_order(linux_only, "<selftest>")),
     )
 
     if failures:
@@ -427,6 +553,7 @@ def main(argv: list[str]) -> int:
         print(f"error: workflow not found: {ci_path}", file=sys.stderr)
         return 2
     findings += check_ci_consumption(ci_text)
+    findings += check_step_order(ci_text)
 
     if findings:
         print("ci shards: FAILED", file=sys.stderr)

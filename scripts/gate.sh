@@ -17,6 +17,7 @@
 #   ./scripts/gate.sh test --list                    # 直通 ctest -N，一行一个用例名
 #   ./scripts/gate.sh frontend       # 前端五件套（纯前端票的内循环入口，~55s；不收 --tail）
 #   ./scripts/gate.sh preflight [--tail N] [preflight.sh 参数...]
+#                                   # 带 --only/--from 时是部分运行：不写放行槽位（见下）
 #   ./scripts/gate.sh ledger [check_ledger.py 参数...]  # 台账体检（只读；spec 母票/悬空承诺/triage/拍板记录）
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
 #   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
@@ -42,6 +43,12 @@
 #     不碰工作区；判定逻辑实现在 scripts/gate_status.py，pre-push 共用同一份）。
 #   - preflight 不取构建锁（只读检查 + 前端 lint），其前端阶段与构建里的 npm 安装
 #     可能重叠 —— 由 preflight.sh 自身的 npm 门控脚本处理。
+#   - **preflight 的部分运行不写放行槽位（#633 C7）**：`gate.sh preflight --only <step>` /
+#     `--from <step>` 只跑匹配的步骤（for local iteration），此时**不写**
+#     `.cache/gate/last-status-preflight`（也不写兼容视图 `last-status`），只打印说明并
+#     原样返回真实退出码。理由与 #316 AC2 修的「ledger 覆盖 build 红」同类：pre-push 的
+#     `gate_status.py` 把 preflight 槽当作**纯文档/脚本票的放行依据**，让 `--only docs links`
+#     落槽就等于用一两个检查授权了全量推送。整轮 `gate.sh preflight` 才落槽。
 #   - ledger 透传给 `scripts/check_ledger.py`（需要 `gh` 登录态与网络）。它是 spec 母票
 #     收口前的必跑体检（issue #213）：子票全关后母票必须单独收口，靠记忆发现不了。
 #     R4（#309 AC1）另报「open + ready-for-agent 但正文缺非空 `## 拍板记录` 段」的票
@@ -98,6 +105,22 @@ if [ "$CMD" = "--selftest" ]; then
     chmod +x "$sel_tmp/scripts/gate.sh"
     printf '#!/usr/bin/env bash\nexit 0\n' >"$sel_tmp/scripts/check_ledger.py"
     chmod +x "$sel_tmp/scripts/check_ledger.py"
+    # 假 preflight.sh（#633 C7）：只为断言「部分运行不落槽 / 整轮落槽」。
+    # 真脚本跑一轮 29 步要 4–5 min，且需要 clang-format / node_modules——端到端断言要的
+    # 只是「gate.sh 在什么条件下调 record_last_status」，假脚本 echo 一行即可。
+    # 它照抄真脚本对 `--only/--from` 的处理口径：不因选择参数报错，直接成功。
+    cat >"$sel_tmp/scripts/preflight.sh" <<'SEL_FAKE_PREFLIGHT'
+#!/usr/bin/env bash
+set -u
+echo "fake preflight: args=$*"
+for arg in "$@"; do
+    if [ "$arg" = "--syntax-error" ]; then
+        exit 1
+    fi
+done
+exit 0
+SEL_FAKE_PREFLIGHT
+    chmod +x "$sel_tmp/scripts/preflight.sh"
     (
         cd "$sel_tmp" || exit 1
         git init -q -b main .
@@ -168,6 +191,90 @@ if [ "$CMD" = "--selftest" ]; then
     fi
     if [ "$sel_head_rc" -ne 0 ]; then
         echo "selftest FAIL gate.sh ledger in the temp repo exited rc=$sel_head_rc" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+    # 部分运行不落槽（#633 C7）：`gate.sh preflight --only ...` 只是本地迭代，绝不能写
+    # pre-push 读的放行槽位——否则 1 步检查就授权了全量推送（同 #316 AC2 的闭环漏洞）。
+    # 三态断言：
+    #   a) 部分运行**后**槽位与记录都不存在（连兼容视图 last-status 也不能写）；
+    #   b) 部分运行返回真实退出码（这里用假 preflight 的 --syntax-error 分支造 rc=1）；
+    #   c) 整轮运行**后**槽位存在且内容为 cmd=preflight rc=0 head=<该仓库 HEAD>。
+    # 先删掉前面 ledger 用例的遗留槽位，让 a) 的判据是「本次运行没写」而不是「从来没写过」。
+    rm -f "$sel_tmp/.cache/gate/last-status-preflight" "$sel_tmp/.cache/gate/last-status"
+    (
+        cd "$sel_tmp" || exit 1
+        ./scripts/gate.sh preflight --only "docs links" >/dev/null 2>&1
+        echo "partial_rc=$?"
+    ) >"$sel_tmp/.seltest_partial" 2>&1
+    sel_partial_rc="$(sed -n 's/^partial_rc=//p' "$sel_tmp/.seltest_partial" | head -1)"
+    rm -f "$sel_tmp/.seltest_partial"
+    sel_partial_slots=""
+    for sel_slot in last-status-preflight last-status; do
+        if [ -e "$sel_tmp/.cache/gate/$sel_slot" ]; then
+            sel_partial_slots="$sel_partial_slots $sel_slot"
+        fi
+    done
+    if [ -z "$sel_partial_slots" ] && [ "$sel_partial_rc" = "0" ]; then
+        echo "selftest ok partial preflight (--only) does not record a gate slot"
+    else
+        echo "selftest FAIL partial preflight wrote slot(s):${sel_partial_slots:- <none>} (partial_rc=${sel_partial_rc:-<none>}); partial runs must not authorize a push" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+    # b) 真实退出码：部分运行即使失败也不能把 rc 吞成 0（否则 `gate preflight --only x`
+    # 误用会看起来绿）。
+    (
+        cd "$sel_tmp" || exit 1
+        ./scripts/gate.sh preflight --only "docs links" --syntax-error >/dev/null 2>&1
+        echo "partial_fail_rc=$?"
+    ) >"$sel_tmp/.seltest_partial_fail" 2>&1
+    sel_partial_fail_rc="$(sed -n 's/^partial_fail_rc=//p' "$sel_tmp/.seltest_partial_fail" | head -1)"
+    rm -f "$sel_tmp/.seltest_partial_fail"
+    if [ "$sel_partial_fail_rc" = "1" ]; then
+        echo "selftest ok partial preflight returns the real exit code (rc=$sel_partial_fail_rc)"
+    else
+        echo "selftest FAIL partial preflight rc=${sel_partial_fail_rc:-<none>} (expected 1); the wrapped command's exit code must survive" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+    # b2) `--help` 不跑任何检查，同样不能落槽（否则「查清单」会变成一次绿的放行证据）。
+    (
+        cd "$sel_tmp" || exit 1
+        ./scripts/gate.sh preflight --help >/dev/null 2>&1
+        echo "help_rc=$?"
+    ) >"$sel_tmp/.seltest_help" 2>&1
+    sel_help_rc="$(sed -n 's/^help_rc=//p' "$sel_tmp/.seltest_help" | head -1)"
+    rm -f "$sel_tmp/.seltest_help"
+    sel_help_slots=""
+    for sel_slot in last-status-preflight last-status; do
+        if [ -e "$sel_tmp/.cache/gate/$sel_slot" ]; then
+            sel_help_slots="$sel_help_slots $sel_slot"
+        fi
+    done
+    if [ -z "$sel_help_slots" ] && [ "$sel_help_rc" = "0" ]; then
+        echo "selftest ok preflight --help does not record a gate slot"
+    else
+        echo "selftest FAIL preflight --help wrote slot(s):${sel_help_slots:- <none>} (help_rc=${sel_help_rc:-<none>}); a help listing is not push evidence" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+    # c) 整轮运行必须落槽（不能为了堵部分运行把整轮的放行证据也堵掉）。
+    (        cd "$sel_tmp" || exit 1
+        ./scripts/gate.sh preflight >/dev/null 2>&1
+        echo "full_rc=$?"
+    ) >"$sel_tmp/.seltest_full" 2>&1
+    sel_full_rc="$(sed -n 's/^full_rc=//p' "$sel_tmp/.seltest_full" | head -1)"
+    rm -f "$sel_tmp/.seltest_full"
+    sel_full_cmd=""
+    sel_full_head=""
+    sel_full_tree=""
+    if [ -f "$sel_tmp/.cache/gate/last-status-preflight" ]; then
+        sel_full_cmd="$(sed -n 's/^cmd=//p' "$sel_tmp/.cache/gate/last-status-preflight" | head -1)"
+        sel_full_head="$(sed -n 's/^head=//p' "$sel_tmp/.cache/gate/last-status-preflight" | head -1)"
+        sel_full_tree="$(sed -n 's/^tree=//p' "$sel_tmp/.cache/gate/last-status-preflight" | head -1)"
+    fi
+    if [ "$sel_full_rc" = "0" ] && [ "$sel_full_cmd" = "preflight" ] &&
+        [ -n "$sel_full_head" ] && [ "$sel_full_head" != "unknown" ]; then
+        echo "selftest ok full preflight records the slot (cmd=$sel_full_cmd head=${sel_full_head:0:12} tree=${sel_full_tree:0:12})"
+    else
+        echo "selftest FAIL full preflight slot: rc=${sel_full_rc:-<none>} cmd=${sel_full_cmd:-<none>} head=${sel_full_head:-<none>} (expected rc=0 cmd=preflight head=<HEAD>)" >&2
         sel_fails=$((sel_fails + 1))
     fi
     rm -rf "$sel_tmp"
@@ -319,7 +426,11 @@ run_and_report() {
     shift
     "$@" >"$LOG" 2>&1
     local rc=$?
-    record_last_status "$cmd" "$rc"
+    # 落槽由调用方决定：RECORD_SLOT=0 表示「这次运行不构成放行证据」（目前只有 preflight 的
+    # 部分运行用）。默认落槽，build/test/ledger 的既有行为不变。
+    if [ "${RECORD_SLOT:-1}" -eq 1 ]; then
+        record_last_status "$cmd" "$rc"
+    fi
     local ok_tail="${TAIL_LINES:-8}"
     local fail_tail="$ok_tail"
     if [ "$fail_tail" -lt 30 ]; then
@@ -342,9 +453,10 @@ run_and_report() {
         echo "gate: FAILED $cmd rc=$rc (log: .cache/gate/$(basename "$LOG"))" >&2
         # 退出期 abort 的判据（#516）：ctest 把「用例已 PASSED、进程却在退出阶段 abort」
         # 记成 `Subprocess aborted`，与真失败同为 rc=8，但二者处置完全不同（前者重跑，
-        # 后者要修）。默认 ctest 不回显失败用例的输出（testPresets 未开 outputOnFailure），
-        # 所以 `terminate called` / `std::bad_alloc` 只在日志里、不进摘录——排查者必须先
-        # 知道去哪里找，这正是 #516 说的「难以快速区分」。这里把两类形态分别标出来。
+        # 后者要修）。ctest 默认不回显失败用例的输出（test.sh/test.ps1 侧已加
+        # --output-on-failure，但不应把 gate 的这条判据绑在该 flag 上），`terminate called` /
+        # `std::bad_alloc` 可能只在日志里、不进摘录——排查者必须先知道去哪里找，这正是
+        # #516 说的「难以快速区分」。这里把两类形态分别标出来。
         if grep -qE 'Subprocess aborted' "$LOG"; then
             echo "gate: NOTE 检测到 Subprocess aborted（可能是「用例已 PASSED + 退出期 abort」的假红形态，非断言失败；判据见 #516）" >&2
             grep -nE 'Subprocess aborted|terminate called|std::bad_alloc|what\(\):' "$LOG" |
@@ -405,13 +517,55 @@ case "$CMD" in
         fi
         run_and_report_frontend
         ;;
-    build|test|preflight)
+    build|test)
         # 不在此处持锁：build.sh / test.sh 自己会取 .cache/build.lock。
         # 若这里先 flock 再调它们，子进程打开同一文件是另一个 open file description，
         # flock 仍然互斥 —— 父子互等，必然死锁（#168 审查发现）。
-        # preflight.sh 不加锁：它只做只读检查 + 前端 lint，不与 ninja 争构建树。
         dz_export_ccache_env "$ROOT"
         run_and_report "$CMD" "$ROOT/scripts/$CMD.sh" "${ARGS[@]}"
+        ;;
+    preflight)
+        # preflight.sh 不加锁：它只做只读检查 + 前端 lint，不与 ninja 争构建树。
+        #
+        # **部分运行不落槽（#633 C7）**：`--only` / `--from` 是本地迭代用的步骤选择，
+        # 只跑了 1–2 步。pre-push 的 gate_status.py 把 preflight 槽当作纯文档/脚本票的
+        # 放行依据，让它落槽就等于「部分检查授权全量推送」——与 #316 AC2 修的
+        # 「ledger 覆盖 build 红」是同一类闭环漏洞。所以：检测到选择参数就置
+        # RECORD_SLOT=0（跳过 record_last_status，分命令槽与兼容视图都不写），
+        # 并打印明确说明；退出码仍是被包装命令的真实退出码。
+        dz_export_ccache_env "$ROOT"
+        PREFLIGHT_PARTIAL=0
+        PREFLIGHT_NOOP=0
+        for arg in "${ARGS[@]}"; do
+            case "$arg" in
+                --only|--from|--only=*|--from=*)
+                    PREFLIGHT_PARTIAL=1
+                    ;;
+                # `-h` / `--help` 一步检查都不跑（preflight.sh 直接 exit 0）：落槽会把
+                # 「查清单」变成一次绿的放行证据——与部分运行同类的假绿入口。
+                -h|--help)
+                    PREFLIGHT_NOOP=1
+                    ;;
+            esac
+        done
+        if [ "$PREFLIGHT_PARTIAL" -eq 1 ] || [ "$PREFLIGHT_NOOP" -eq 1 ]; then
+            RECORD_SLOT=0
+            if [ "$PREFLIGHT_PARTIAL" -eq 1 ]; then
+                echo "gate: preflight partial run (--only/--from); gate record NOT recorded — run a full ./scripts/gate.sh preflight before pushing" >&2
+            else
+                echo "gate: preflight --help runs no checks; gate record NOT recorded — run a full ./scripts/gate.sh preflight before pushing" >&2
+            fi
+        fi
+        run_and_report preflight "$ROOT/scripts/preflight.sh" "${ARGS[@]}"
+        pf_rc=$?
+        if [ "$PREFLIGHT_PARTIAL" -eq 1 ]; then
+            # verdict 行（gate: OK/FAILED preflight）已在上面打出；这一行放最后，`tail -2`
+            # 也能看到「这次不算放行证据」，避免把部分运行读成整轮全绿。
+            echo "gate: preflight partial run (--only/--from); gate record NOT recorded (.cache/gate/last-status-preflight untouched)" >&2
+        elif [ "$PREFLIGHT_NOOP" -eq 1 ]; then
+            echo "gate: preflight --help runs no checks; gate record NOT recorded (.cache/gate/last-status-preflight untouched)" >&2
+        fi
+        exit "$pf_rc"
         ;;
     *)
         echo "error: unknown gate command: $CMD (build|test|preflight|frontend|ledger|wait-ci|smoke-live)" >&2

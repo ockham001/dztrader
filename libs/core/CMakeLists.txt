@@ -31,6 +31,10 @@ set_target_properties(dzcore PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # ============================================================
 # 测试共用的临时资源唯一化头（tests/test_temp_dir.h），全仓测试目标复用。
 # 放 dzcore 而非各业务模块：唯一性只需 pid + 随机数，不含模块依赖（#136）。
+# 该性质由 #633 C6 落实：本头原先直接 include Boost.Process/Asio 与
+# `<dztrader/core/this_process.h>`（只为 run_self_probe 服务），叶子库为复用一个目录名
+# 就被迫拖进 Boost + dzcore。现在 Boost 版自派探针已拆到 tests/test_self_probe.h
+# （dzcore 自己的测试才用），本 target 才真正只给 include 路径、零模块依赖。
 # ============================================================
 add_library(dztest_support INTERFACE)
 target_include_directories(dztest_support INTERFACE
