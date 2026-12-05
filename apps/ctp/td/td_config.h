@@ -64,6 +64,9 @@ inline bool requires_idle(TdConfigOp op, const nlohmann::json& params) {
         case TdConfigOp::RemoveAccount:
             return false;
         case TdConfigOp::UpdateAccount: {
+            // 通用层字段（含 `account_name` / `enabled` / `trading_paused` / `sync_instruments`）
+            // 不要求 Idle：它们不是连接参数。`sync_instruments` 只决定**下一次**登录是否落库
+            // （本会话的装载已经开始，改它不回溯），因此同样不要求。
             if (!params.contains("ext")) {
                 return false;
             }
@@ -149,6 +152,18 @@ struct AccountConfig {
     /// 不能让默认值把账户关进暂停里）。
     bool trading_paused = false;
     bool risk_control_enabled = false;  // 账户级风控开关 (单层)
+    /// **合约字典持久化开关**（#624 / ADR 0071 决策 5 / 契约 td-config §2.2）。
+    ///
+    /// `true` = 该账户登录时查询到的合约写进 `trade.db` 的 `instruments` 表；`false`（默认）
+    /// = 照常查询、照常填内存合约表（下单要用），**只是不落库**。
+    ///
+    /// **为什么默认 false**：`instruments` 是登录时全量覆盖的字典表，而 `PersistWriter` 是
+    /// **多账户共享**的——多个账户同时登录时同一 `instrument_id` 会被写 N 遍、`updated_at`
+    /// 被反复刷新。通常只配一个账户为 `true`，其余作备用。
+    ///
+    /// 与 `trading_paused` 同属账户级输入（不进三层拍平），但**不支持盘中热改**：它决定的是
+    /// 登录期装载行为，改后下一次登录生效（不要求 `Idle`，也不影响已有会话）。
+    bool sync_instruments = false;
     /// 合规监测阈值（#585 / 契约 td-config §2.2）：日累计计数达到或超过阈值时弹窗预警。
     ///
     /// **账户级而非三层**：三个指标是账户级日累计（报单 / 报撤单 / 重复报单），不是每合约
@@ -167,6 +182,7 @@ struct AccountConfig {
                                                 enabled,
                                                 trading_paused,
                                                 risk_control_enabled,
+                                                sync_instruments,
                                                 compliance_thresholds,
                                                 ext)
 };

@@ -46,6 +46,9 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
             // false——那会在应急时反向执行。
             acct.trading_paused = req.params.value("trading_paused", false);
             acct.risk_control_enabled = req.params.value("risk_control_enabled", false);
+            // 合约字典持久化开关（#624 / 契约 td-config §2.2）：选填，缺省 false（不落库）。
+            // 与 trading_paused 同一口径——非 bool 由 nlohmann 强类型解码拒绝，不静默转 false。
+            acct.sync_instruments = req.params.value("sync_instruments", false);
             // 合规监测阈值（#585 / 契约 td-config §2.2）：选填，缺省全 0 = 不检查。
             if (const auto thresholds = req.params.find("compliance_thresholds");
                 thresholds != req.params.end()) {
@@ -77,6 +80,9 @@ void apply_config_op(TdConfig& cfg, const TdConfigOpReq& req) {
                     a.trading_paused = req.params.value("trading_paused", a.trading_paused);
                     a.risk_control_enabled =
                         req.params.value("risk_control_enabled", a.risk_control_enabled);
+                    // 合约字典持久化开关（#624 / 契约 td-config §2.2）：字段级 merge，缺失保留
+                    // 旧值（与 trading_paused 同款）。
+                    a.sync_instruments = req.params.value("sync_instruments", a.sync_instruments);
                     // 合规监测阈值（#585 / 契约 td-config §2.2）：字段级补丁，缺失保留旧值。
                     if (const auto thresholds = req.params.find("compliance_thresholds");
                         thresholds != req.params.end()) {

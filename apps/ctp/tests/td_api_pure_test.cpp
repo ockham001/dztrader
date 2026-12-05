@@ -560,6 +560,50 @@ TEST(EffectiveTradingPausedTest, FollowsConfigOpWrites) {
     EXPECT_FALSE(effective_trading_paused(cfg, "a1"));
 }
 
+// #624 / ADR 0071 决策 5：`sync_instruments` 是账户级通用层字段（契约 td-config §2.2），
+// 默认 false。三条写路径都要能改它：AddAccount / UpdateAccount（REST 走这条）/ 文件加载。
+
+TEST(ApplyConfigOpTest, AddAccountDefaultsSyncInstrumentsFalse) {
+    // 默认 false = 不落库。多账户共享 PersistWriter 时全开会让同一合约被写 N 遍。
+    TdConfig cfg;
+    apply_config_op(cfg, make_req(TdConfigOp::AddAccount, {{"account_id", "a1"}}));
+    ASSERT_EQ(cfg.accounts.size(), 1u);
+    EXPECT_FALSE(cfg.accounts[0].sync_instruments);
+    // 显式给了就生效（导入配置时恢复落库账户）。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::AddAccount, {{"account_id", "a2"}, {"sync_instruments", true}}));
+    ASSERT_EQ(cfg.accounts.size(), 2u);
+    EXPECT_TRUE(cfg.accounts[1].sync_instruments);
+}
+
+TEST(ApplyConfigOpTest, UpdateAccountMergesSyncInstruments) {
+    // REST 契约的写路径是 `UpdateAccount`（body 是它的 params 子集），不是独立 op。
+    // 字段级 merge：缺失保留旧值（与 trading_paused 同款）。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_account("a1"));
+    ASSERT_FALSE(cfg.accounts[0].sync_instruments);
+    apply_config_op(cfg, make_req(TdConfigOp::UpdateAccount,
+                                  {{"account_id", "a1"}, {"sync_instruments", true}}));
+    EXPECT_TRUE(cfg.accounts[0].sync_instruments);
+    // 不带该字段的 UpdateAccount 不得把它清成 false。
+    apply_config_op(
+        cfg, make_req(TdConfigOp::UpdateAccount, {{"account_id", "a1"}, {"account_name", "改名"}}));
+    EXPECT_TRUE(cfg.accounts[0].sync_instruments);
+}
+
+TEST(ApplyConfigOpTest, SyncInstrumentsDoesNotRequireIdle) {
+    // 它只决定**下一次登录**是否落库（本会话装载已经开始，改它不回溯），不是连接参数，
+    // 因此不要求 Idle——否则「先登出再改」这条无谓的约束会挡住配置调整。
+    //
+    // **对照组**：同一 op 带**非空 ext** 时必须要求 Idle（契约 §2.1 状态保护）。没有这条
+    // 对照，`requires_idle` 恒返回 false 的实现也会让本用例全绿（`docs/unit-test-standard.md`
+    // §1.1 的失效形态）——而对 `AddAccount` 断言恒真，因为它整条分支不看 params。
+    EXPECT_FALSE(requires_idle(TdConfigOp::UpdateAccount, {{"sync_instruments", true}}))
+        << "a generic-layer field must not demand Idle";
+    EXPECT_TRUE(requires_idle(TdConfigOp::UpdateAccount, {{"ext", {{"broker_id", "9999"}}}}))
+        << "control group: connection params still demand Idle";
+}
+
 // 契约 auto-login 迁移完成: AddSchedule/RemoveSchedule/SetAutoLogin op 已移除,
 // 排程单一真相源为 SET/RTN_AUTO_LOGIN 帧 (见 td_api_scheduled.cpp / auto_login_config_)
 // ADR 0065: SetAccountCurrency op 已删除——账户币种不属平台配置，无该 op 可测。

@@ -722,6 +722,11 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         // fail-closed 的保护在配置层（`effective_trading_paused`：配置里找不到该账户 = 暂停），
         // 会话成员默认值只是「配置默认值」的镜像（false）。
         session->set_trading_paused(effective_trading_paused(config_, account_id));
+        // #624 / ADR 0071 决策 5: 合约字典持久化开关（契约 td-config §2.2 的
+        // `sync_instruments`）。必须在 open() 之前下发 —— 登录链装载合约时就要知道该不该攒批。
+        // 默认 false（配置缺失即不落库），因此这里不再有 fail-closed 保护：漏下发只会让
+        // 合约表不更新，不会产生错误数据。
+        session->set_sync_instruments(cfg->sync_instruments);
         session->open(session_flow_dir.string(), front_addrs, cfg->ext.broker_id, cfg->ext.password,
                       cfg->ext.auth_code, cfg->ext.app_id);
         // 注入独立只读连接提供器: 登录日装载当日订单/成交基准 (契约 td-data-sync §3).

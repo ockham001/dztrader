@@ -689,6 +689,9 @@ void AccountSession::disconnect() {
     // I1: 清空缓冲, 防止重连后重放陈旧回报
     buffered_orders_.clear();
     buffered_trades_.clear();
+    // #624 / ADR 0071 决策 5: 代际已失效 (上方 ++generation_), 待写合约缓冲同属旧会话 ——
+    // 清掉。留在缓冲里的行都是「本轮装载没走完」的残缺快照, 落库后无法与新会话的行区分。
+    clear_instrument_persist_buffer();
     SPDLOG_INFO("td disconnected | account={}", account_id_);
 }
 
@@ -755,6 +758,9 @@ void AccountSession::on_front_disconnected(int reason) {
     holdings_.clear();
     // 清空合约表, 重连后 req_qry_instrument 重新填充 (C2 / #578)
     instrument_exchange_map_.clear();
+    // #624 / ADR 0071 决策 5: 清空待写缓冲 —— `generation_` 刚自增 (上一行), 残缺批次的
+    // 数据行属于旧会话, 重连后会重新全量查询; 让陈旧行落库只会污染 `updated_at` 并与新行交错。
+    clear_instrument_persist_buffer();
     // #578: 未识别交易所统计随本轮装载一起作废（重连后重新装载重新统计）。
     reset_unknown_exchange_stats();
     // I1: 清空缓冲回报, 防止重连后重放陈旧回报导致状态错乱
@@ -946,21 +952,43 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
             ++unknown_exchange_rows_;
         }
         try {
-            // 持久化合约信息 (供审计/复盘/策略查询)
-            // update_day[9]: "YYYYMMDD" 文本 (从 DzDate 距纪元天数转换)
-            std::string update_day_str = "00000000";
-            if (trading_day_ > 0) {
-                dztrader::Date d{trading_day_};
-                char update_day[9];
-                auto* end = std::format_to_n(update_day, sizeof(update_day) - 1,
-                                             "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
-                                .out;
-                *end = '\0';
-                update_day_str = update_day;
+            // #624 / ADR 0071 决策 5: 持久化合约信息 (供审计/复盘/策略查询) 改**攒批**——
+            // 数据行不再逐行 enqueue，只攒进待写缓冲，`is_last` 时一次性入队整批。
+            //
+            // 为什么必须攒：逐行 enqueue 时消费者比生产者快，Writer 每次 drain 只拿到约 10
+            // 行；`synchronous=FULL` 下一批 = 一次 fsync，29811 行 ≈ 2981 次 fsync ≈ 107s
+            // （实盘实测）。攒成一批后同一份数据只提交一次事务、一次 fsync（基准 0.4s）。
+            //
+            // `sync_instruments_ == false`（默认）时**完全不攒**：合约照常查、照常进内存
+            // 合约表（下单要用），只是不落库——避免多账户共享 `PersistWriter` 时同一
+            // `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。
+            if (sync_instruments_) {
+                // update_day[9]: "YYYYMMDD" 文本 (从 DzDate 距纪元天数转换)
+                std::string update_day_str = "00000000";
+                if (trading_day_ > 0) {
+                    dztrader::Date d{trading_day_};
+                    char update_day[9];
+                    auto* end = std::format_to_n(update_day, sizeof(update_day) - 1,
+                                                 "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
+                                    .out;
+                    *end = '\0';
+                    update_day_str = update_day;
+                }
+                auto rec = to_instrument_record(*f.instrument, update_day_str);
+                rec.updated_at = epoch_ms();
+                instrument_persist_buffer_.push_back(std::move(rec));
+                // 内存上限（约 20MB / 10 万行）：超限分批 flush，不无限增长。正常路径
+                // （国内最多 3 万行）永不触发；触发了说明柜台返回量远超预期，留一条 WARN。
+                // 阈值走成员而非常量：测试夹具可缩小它来廉价覆盖多轮 flush
+                // （`set_instrument_persist_batch_max_for_test`），生产恒为默认值。
+                if (instrument_persist_buffer_.size() >= instrument_persist_batch_max_) {
+                    SPDLOG_WARN(
+                        "td instrument persist buffer full, flushing partial batch | account={} "
+                        "rows={}",
+                        account_id_, instrument_persist_buffer_.size());
+                    flush_instrument_persist_buffer();
+                }
             }
-            auto rec = to_instrument_record(*f.instrument, update_day_str);
-            rec.updated_at = epoch_ms();
-            persist_writer_.enqueue(PersistTask{PersistTask::Kind::Instrument, std::move(rec)});
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td instrument persist failed | account={} instrument={} error=\"{}\"",
                          account_id_, f.instrument->InstrumentID, e.what());
@@ -972,6 +1000,12 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         SPDLOG_ERROR("td qry instrument error | account={} error_id={} error_msg=\"{}\"",
                      account_id_, f.rsp_info->ErrorID,
                      dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg));
+        // #624 / ADR 0071 决策 5: **失败路径也 flush** —— 柜台在查询中途报错时，此前攒下的
+        // 数据行本身仍然有效（只是这一轮查询没查完），丢掉它们等于白查。
+        // 这里与 `notify_instruments_load_failed` 两处都 flush：前者管「错误行不带 is_last、
+        // 查询还在继续」，后者管「查询就此终止」的全部四条失败出口（见该函数）。
+        // 两处幂等，先到的那次排空、后到的 no-op。
+        flush_instrument_persist_buffer();
     }
     if (f.is_last) {
         note_query_done();  // 本查询收口（无论成功/失败）
@@ -987,11 +1021,26 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         }
         // Ready 后无合约查询发起方 (定向刷新已退役, ADR 0014); 重复/迟到 is_last 一律忽略.
         if (state_machine_.state() != TdState::LoadingInstruments) {
+            // #624 / ADR 0071 决策 5: 迟到的 is_last **不得**把缓冲入队 —— 本轮装载早已结束
+            // （成功转走或已失败），缓冲里若还有行就是残缺快照，落库只会污染 `updated_at`。
+            // 必须先于下面的 flush 清掉（判据是「是不是本轮装载」，不是「有没有数据」）。
+            clear_instrument_persist_buffer();
             SPDLOG_INFO(
                 "td qry instrument is_last ignored (not loading) | account={} instrument={}",
                 account_id_, f.instrument ? f.instrument->InstrumentID : "");
             return;
         }
+        // #624 / ADR 0071 决策 5: **整批入队**。位置是刻意的——(a) 必须排在成功分支的
+        // `td instruments loaded` INFO 之前（票面要求「日志出现时数据已入队，不是稍后写」）；
+        // (b) 必须排在失败判据之前，才算「失败也 flush」；(c) 必须排在上面那道
+        // `!= LoadingInstruments` 守卫之后，否则迟到的 is_last 会把陈旧行入队。
+        //
+        // **「已入队」≠「已提交到 DB」**：Writer 是独立线程（ADR 0042），本函数返回时这批
+        // 任务只在队列里。落盘由登录收尾的 flush 屏障保证（`drive_finalizer` 的 kFlush 阶段，
+        // 在转 Ready 之前排空队列并等末批提交）。因此「`td instruments loaded` 瞬间查库」在
+        // 极短窗口内可能仍读到旧行数——这是 ADR 0042「持久化降级不得阻塞交易」的既有取舍，
+        // 本票不改变它；票面 AC 的「行数已完整」按「入队 + Ready 前屏障提交」口径满足。
+        flush_instrument_persist_buffer();
         // Task 6 (spec §4.2 登录完成协议): 合约加载完成**不立即**转 Ready.
         // 留在 LoadingInstruments (缓冲分支继续生效, CTP 私有流重放期间回报继续进缓冲),
         // 进入登录收尾查询阶段: 发起持仓查询 (CTP 流控 1 次/秒, 串行 -> 资金).
@@ -1024,6 +1073,23 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         position_query_group_.clear();
         req_qry_investor_position();
     }
+}
+
+void AccountSession::flush_instrument_persist_buffer() {
+    if (instrument_persist_buffer_.empty()) {
+        return;  // 空缓冲 no-op: 不产生空事务、不刷日志、不碰队列
+    }
+    // 整批一次性入队（#624 / ADR 0071 决策 5）。**这里必须 move 走缓冲**：`Kind::InstrumentBatch`
+    // 的 data 是值语义的 vector，Writer 线程消费的是这一份副本；不搬空缓冲会让下一行数据
+    // 追加到已入队的同一批里（而那一批已经离开了本线程）。
+    // 计数在 move 之后取（size() 变成 0），因此先存下再入队。
+    const size_t rows = instrument_persist_buffer_.size();
+    persist_writer_.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                                        .data = std::move(instrument_persist_buffer_)});
+    // move 后源 vector 处于有效但未指定状态，必须显式清空才能安全复用（等价于又重新回到
+    // 「空」的起点；标准只保证 valid，不保证 empty）。
+    instrument_persist_buffer_.clear();
+    SPDLOG_INFO("td instruments batch enqueued | account={} rows={}", account_id_, rows);
 }
 
 void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
@@ -2139,6 +2205,12 @@ void AccountSession::notify_instruments_load_failed(TdFailureCode code,
     // InstrumentsLoadFailed (8/10「合约加载失败」), 不再回退 LoggedIn 这个正常中间态,
     // 且不会有下一次尝试 —— 不上浮就是静默卡住.
     cancel_instruments_load_timer();
+    // #624 / ADR 0071 决策 5: **失败路径也 flush**。四条失败出口全部经本函数收口
+    // （发送被拒 / OnRspError 错误响应 / is_last 带错误 / 看门狗超时），因此在这里排空
+    // 已攒的行最稳：写在一个出口，就不会有某条失败路径漏掉「数据本身有效」的那批行。
+    // 幂等——成功路径的 is_last 与「中途错误行」已经排空时这里是 no-op。
+    // 与状态转移无顺序耦合：flush 只碰持久化队列，不改状态机。
+    flush_instrument_persist_buffer();
     const auto notif = state_machine_.on_instruments_load_failed(code, reason, error_id);
     push_notification(notif, instruments_load_failed_message(code, reason),
                       "td instruments load failed notify failed");
@@ -2268,6 +2340,11 @@ void AccountSession::req_qry_instrument() {
     holdings_.reserve(kInstrumentReserve);
     // #578: 未识别交易所统计按「本轮装载」重新开始（流控重试会重发全部合约行）。
     reset_unknown_exchange_stats();
+    // #624 / ADR 0071 决策 5: 待写缓冲也按「本轮装载」重新开始 —— 流控重试会**重发全部合约
+    // 行**（`-3` 分支 1.5s 后重发），若上一轮残缺批次还留在缓冲里，重发会把同一批行再攒一遍，
+    // 落库后同键 upsert 虽不产生重复行，但 `updated_at` 会被无谓推进、缓冲也会翻倍。
+    // 这里只是**清空**，不 flush：残缺批次的行会在本次重发里重新攒齐后由 is_last 一次性入队。
+    clear_instrument_persist_buffer();
     // 终检发现 1: 发起时快照代际, 响应侧校验 (陈旧响应丢弃)
     query_gen_ = generation_;
     CThostFtdcQryInstrumentField qry{};

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -587,7 +588,9 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     record.delisted_date = 20600;
     record.update_day = "20260901";
     record.updated_at = 1700000000123;
-    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Instrument, .data = record});
+    // 合约字典只有整批入队一种形态（逐行 `Kind::Instrument` 已随 #624 删除）。
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                               .data = std::vector<tdstore::InstrumentRecord>{record}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -609,6 +612,64 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     EXPECT_EQ(scalar_int("SELECT listed_date FROM instruments"), 20000);
     EXPECT_EQ(scalar_int("SELECT delisted_date FROM instruments"), 20600);
     EXPECT_EQ(scalar_int("SELECT updated_at FROM instruments"), 1700000000123LL);
+}
+
+// 整批合约入队（#624 / ADR 0071 决策 5）：一个 `Kind::InstrumentBatch` 里 N 行必须在
+// **同一个事务**里全部落库。这条用例是整个「107s → 0.4s」结论的可观察出口——
+// 逐行 enqueue 的旧实现下，`synchronous=FULL` 每条一次 fsync；攒批后一次提交。
+//
+// 断言的是**结果**（N 行都在、列值正确），不是「实现是不是一个事务」：批次大小是
+// PersistWriter 的内部机制，钉死它会让用例在合理的 drain 策略变化下变红。真正的
+// 性能判据在会话侧用例里（只发生一次批量入队）。
+TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    std::vector<tdstore::InstrumentRecord> batch;
+    // 3 万行 = 实盘 29811 行的量级（ADR 0071 实测：华鑫期货账户 29816 行）。
+    constexpr int kRows = 30000;
+    batch.reserve(kRows);
+    for (int i = 0; i < kRows; ++i) {
+        tdstore::InstrumentRecord record{};
+        record.instrument_id = std::format("IF{:05d}", i);
+        record.exchange_id = "CFFEX";
+        record.symbol = record.instrument_id;
+        record.name = record.instrument_id;
+        record.product_class = DZ_PRODUCT_FUTURES;
+        record.product_code = "IF";
+        record.settle_cycle = -1;
+        record.volume_multiple = 300;
+        record.volume_step = 1;
+        record.price_tick = 0.2;
+        record.listed_date = 20000;
+        record.delisted_date = 20600;
+        record.update_day = "20261203";
+        record.updated_at = 1700000000000LL + i;
+        batch.push_back(std::move(record));
+    }
+    // 一批入队（等价于会话在 is_last 时的一次 flush）——不是 N 次 enqueue。
+    const auto batch_start = std::chrono::steady_clock::now();
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch, .data = std::move(batch)});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(30)));
+    const auto batch_elapsed = std::chrono::steady_clock::now() - batch_start;
+    writer.stop();
+
+    // AC1 的规模/耗时判据（#624）：3 万行一批落库必须远快于旧实现的 107s。
+    // **阈值故意取得极宽（3s）**：本仓惯例是 perf 档做无阈值基准，fast 档的耗时断言只抓
+    // 「退化成逐行 fsync」这个数量级回退（旧实现同数据量 ≈147s），不是把机器性能钉成
+    // 期望（`docs/unit-test-standard.md` §1.5 / §4.1）。实测本机 ≈0.15s，余量 20 倍。
+    EXPECT_LT(batch_elapsed, std::chrono::seconds(3))
+        << "a 30k-row batch must not degrade back to per-row fsync (old: ~147s)";
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "every row of one batch must be committed";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments WHERE updated_at = 1700000000000"), 1)
+        << "the first row must keep its own value (no cross-row binding drift)";
+    EXPECT_EQ(scalar_text("SELECT symbol FROM instruments WHERE instrument_id='IF29999'"),
+              "IF29999")
+        << "the last row must be written too (loop must not stop early)";
 }
 
 // 同键重复 upsert 幂等覆盖 (RESTART 重传 / 盘中状态更新): 四表都只保留最新态, 不追加.

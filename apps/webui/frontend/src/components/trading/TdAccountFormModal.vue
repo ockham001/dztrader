@@ -35,6 +35,8 @@ export interface TdAccountFormValue {
   gateway: string
   enabled: boolean
   risk_control_enabled: boolean
+  /** 合约字典持久化开关（#624 / ADR 0071 决策 5 / 契约 td-config §2.2），默认 false */
+  sync_instruments: boolean
   /** CTP ext（契约 td-config §2.3）；CTP 的 UserID/InvestorID 都取 account_id，无独立字段（ADR 0056） */
   broker_id: string
   /** 空串 = 不修改（编辑）/ 未填（添加）；永远不会是 `****`（那表示保留旧值） */
@@ -74,6 +76,7 @@ function emptyForm(gateway: string): TdAccountFormValue {
     gateway,
     enabled: true,
     risk_control_enabled: false,
+    sync_instruments: false,
     broker_id: '',
     password: '',
     product_info: '',
@@ -104,6 +107,7 @@ function formFromRow(row: TdAccountRow): TdAccountFormValue {
     account_name: props.editingAccountName ?? '',
     enabled: config?.enabled ?? row.enabled,
     risk_control_enabled: config?.risk_control_enabled ?? row.riskControlEnabled,
+    sync_instruments: config?.sync_instruments === true,
     broker_id: ext?.broker_id ?? '',
     password: '',
     product_info: ext?.product_info ?? '',
@@ -309,7 +313,18 @@ const hasFrontendWarning = computed(() => isCtp.value && activeFrontendCount.val
           <input v-model="form.risk_control_enabled" type="checkbox">
           <span class="ds-check__box"></span> 账户级风控
         </label>
+        <label class="ds-check td-form__check">
+          <input v-model="form.sync_instruments" type="checkbox" data-test="td-form-sync-instruments">
+          <span class="ds-check__box"></span> 写入合约字典
+        </label>
       </div>
+      <!-- 合约字典持久化（#624 / ADR 0071 决策 5 / 契约 td-config §2.2）：默认关。
+           多账户共享同一个 PersistWriter，全开会让同一合约被写 N 遍、updated_at 反复刷新；
+           通常只给一个账户开。改后下一次登录生效（本会话的装载已经开始，改它不回溯）。 -->
+      <span class="dialog-field__hint">
+        合约字典由登录时的合约查询全量覆盖。多个账户同时登录时只建议开一个——
+        开启的账户把合约写入交易库，其余账户照常查询但不写库。改后下次登录生效
+      </span>
 
       <!-- 账户币种：不在表单、也不在协议里。平台不持有账户币种（ADR 0065），
            资金回报的 CurrencyID 当前未映射（币种=未知）；没有任何消费者，因此不展示、不提交。 -->

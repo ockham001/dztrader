@@ -213,6 +213,21 @@ protected:
         db.exec(sql);
     }
 
+    /// 开启合约落库 + 把会话摆到 LoadingInstruments + 发起合约查询，返回在途 request id
+    /// （#624）。九条攒批用例共用同一段摆位，复制粘贴会让「某条忘了开 sync_instruments /
+    /// 忘了断言 request id 非零」静默退化成恒真用例（§1.1 的失效形态）。
+    int begin_instrument_load_with_sync() {
+        session_->set_sync_instruments(true);
+        session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+        int request_id = 0;
+        session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int id) {
+            request_id = id;
+            return 0;
+        });
+        session_->request_instrument_query_for_test();
+        return request_id;
+    }
+
     /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
     void flush_persist() {
         const uint64_t token = persist_->enqueue_flush_signal();
@@ -2590,6 +2605,340 @@ TEST_F(TdPositionLifecycleTest, RestartDayLoadRebuildsFreezeForEveryLeg) {
                          " AND direction = 1"),
               5)
         << "restart freeze must count every leg, not only the primary leg";
+}
+
+// ============================================================================
+// #624 / ADR 0071 决策 5: 合约加载改 is_last 批量入队（107s → 3s 内）
+//
+// 本段钉住攒批的**入队形态**而不是「写库结果」：数据最终都会落库，区别只在「一次事务
+// 还是 N 次」。旧实现（逐行 enqueue）在数据量、内容、最终行数上与攒批完全一致——只有
+// fsync 次数不同。因此断言必须落在「何时入队、入队几次」上，这正是本票的全部收益。
+// ============================================================================
+
+/// 一条 is_last 收口行（数据行由 `instrument_row` 构造，收口行在这里补齐）。
+static OnRspQryInstrumentField instrument_last_row(int request_id) {
+    OnRspQryInstrumentField f{};
+    CThostFtdcRspInfoField ok{};
+    ok.ErrorID = 0;
+    f.rsp_info = ok;
+    f.is_last = true;
+    f.request_id = request_id;
+    f.account_id = "acc1";
+    return f;
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsBuffersRowsAndEnqueuesOnceOnLast) {
+    // AC1: `is_last=false` 的 N 行数据行**不入队**（只攒缓冲），`is_last=true` 时一次性入队
+    // 整批。
+    //
+    // **判据为什么能证伪逐行实现**（这是本票最重要的用例，写成「最终行数正确」会恒真）：
+    // 逐行 enqueue 的实现下，Writer 线程持续 drain，数据行到达时库里的行数就会增长，
+    // 而缓冲恒为 0 —— 下面两条断言（缓冲 == N 行、库里 == 0 行）都会失败。攒批实现下
+    // 两者恰好相反。**恰好一次入队**由「数据行阶段必然 0 行 → is_last 后一次性 N 行」
+    // 这对状态转移钉住：中间若还有第二次入队，数据行阶段就会出现非 0 行。
+    //
+    // 为什么必须开 `sync_instruments`：默认 false 时照常查、照常填内存表、只是不落库
+    // （AC5），那种形态下缓冲恒空 —— 两条路径必须分别有用例。
+    const int request_id = begin_instrument_load_with_sync();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    constexpr int kRows = 500;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("IF{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    }
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(kRows))
+        << "data rows must accumulate in the buffer, not be enqueued one by one";
+    // 数据行阶段一行都还没落库（攒批的核心：入队发生在 is_last）。
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "nothing may be persisted before is_last";
+
+    session_->on_rsp_qry_instrument(instrument_last_row(request_id));
+
+    // AC1 的后半句（也是本票的关键）：`td instruments loaded` 日志出现时数据**已入队**。
+    // 顺序上 flush 排在 INFO 之前；这里以「is_last 返回后库已可读到全部行」断言同一件事
+    // （`flush_persist` 只是确定性地等末批提交，重排在 is_last 之后的排队不算违规）。
+    flush_persist();
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "is_last must drain the buffer";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "the whole batch must be committed after is_last";
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesWhenBufferHitsLimit) {
+    // AC2: 缓冲上限。超限时分批 flush（每批一个事务），而不是无限增长。
+    //
+    // **上限缩到 8 行**（`set_instrument_persist_batch_max_for_test`）：默认 10 万行时喂满
+    // 一轮要走 10 万次完整回调（`std::format` + 规则解析 + map 插入），单用例数秒，而这里
+    // 要证明的只是「到上限就 flush」这个判据本身。缩小后可以廉价地覆盖**多轮** flush——
+    // 那才是「不是只对第一次触发生效」的证据（`docs/unit-test-standard.md` §4.1）。
+    session_->set_sync_instruments(true);
+    session_->set_instrument_persist_batch_max_for_test(8);
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    int request_id = 0;
+    session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int id) {
+        request_id = id;
+        return 0;
+    });
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    const size_t limit = 8;
+    // 两轮满批 + 一段残余（5 行）：证明（a）多轮各自成批，（b）总数不丢不重。
+    const size_t total = limit * 2 + 5;
+    for (size_t i = 0; i < total; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("IF{:06d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+        // 每轮越过上限后缓冲必须立刻回落（证明是「分批 flush」而不是无限增长）。
+        const size_t buffered = session_->instrument_persist_buffer_size_for_test();
+        ASSERT_LT(buffered, limit) << "row " << i << " pushed the buffer past its cap";
+    }
+    // 两轮满批已经各自入队并提交过；残余 5 行还在缓冲里等 is_last。
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), static_cast<int64_t>(limit * 2))
+        << "each full round must be committed as its own batch before is_last";
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(5))
+        << "the tail below the cap must stay buffered until is_last";
+
+    session_->on_rsp_qry_instrument(instrument_last_row(request_id));
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), static_cast<int64_t>(total))
+        << "batched flushes must not lose or duplicate rows";
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesAccumulatedRowsOnErrorInflight) {
+    // AC3: 柜台在查询**中途**返回错误（`pInstrument=null` + `ErrorID!=0`）时，已攒的有效
+    // 数据行仍然写入 —— 数据本身有效，只是查询没查完。
+    const int request_id = begin_instrument_load_with_sync();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    constexpr int kRows = 30;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("ER{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    }
+    ASSERT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(kRows));
+
+    // 中途错误行（is_last=false）：无数据、带 ErrorID。
+    OnRspQryInstrumentField error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 31;
+    std::strcpy(info.ErrorMsg, "CTP:query interrupted");
+    error.rsp_info = info;
+    error.is_last = false;
+    error.request_id = request_id;
+    error.account_id = "acc1";
+    session_->on_rsp_qry_instrument(error);
+
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "an in-flight counter error must flush the rows already accumulated";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "valid rows gathered before the error must still reach the db";
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesAccumulatedRowsOnLastWithError) {
+    // AC3 的另一半：`is_last` 本身带错误（柜台拒绝）。此时加载判失败、账户停在
+    // InstrumentsLoadFailed，但**已攒的有效数据行仍要写入**（数据有效，只是查询未完成）。
+    const int request_id = begin_instrument_load_with_sync();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    constexpr int kRows = 20;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("LE{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    }
+
+    OnRspQryInstrumentField failed{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 7;
+    std::strcpy(info.ErrorMsg, "CTP:not in loading window");
+    failed.rsp_info = info;
+    failed.is_last = true;
+    failed.request_id = request_id;
+    failed.account_id = "acc1";
+    session_->on_rsp_qry_instrument(failed);
+
+    EXPECT_EQ(session_->state(), TdState::InstrumentsLoadFailed) << "premise: the load failed";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "rows gathered before the rejected is_last must still be persisted";
+}
+
+TEST_F(TdPositionLifecycleTest, OnRspErrorFlushesAccumulatedInstrumentRows) {
+    // AC3 的第三/四条失败通道（#624）：`OnRspError`（查询流控/权限错误，**不带 is_last**）
+    // 与查询发送被拒同样会让本轮装载就此终止。已攒的数据行本身有效，必须落库。
+    //
+    // 这条覆盖的是「缓冲非空时经 `notify_instruments_load_failed` 统一出口 flush」——
+    // `SyncInstrumentsFlushesAccumulatedRowsOnLastWithError` 只覆盖 is_last 带错误那一支，
+    // 发送被拒 / OnRspError 两支此前没有任何用例（flush 写在统一出口本就是为了不漏这三支，
+    // 但没有用例就证伪不了「哪天有人把它挪走」）。
+    session_->set_sync_instruments(true);
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    int request_id = 0;
+    session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int id) {
+        request_id = id;
+        return 0;
+    });
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(request_id, 0);
+
+    constexpr int kRows = 12;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("ER{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    }
+    ASSERT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(kRows));
+
+    // OnRspError 路由到 Instrument 分支 → 失败出口 → 统一 flush。
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 7;
+    std::strcpy(info.ErrorMsg, "CTP:query failed");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = request_id;
+    session_->on_rsp_error(rsp_error);
+
+    EXPECT_EQ(session_->state(), TdState::InstrumentsLoadFailed) << "premise: the load failed";
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "the unified failure sink must flush the buffer";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "rows gathered before an OnRspError must still be persisted";
+}
+
+TEST_F(TdPositionLifecycleTest, GenerationChangeClearsPendingInstrumentBuffer) {
+    // AC4: `generation_` 变化（断连重连）时清空待写缓冲 —— 陈旧数据不得落库。
+    // 旧会话攒到一半就断线，缓冲里的行属于上一轮装载；重连后会重新全量查询，
+    // 让陈旧行落库只会污染 `updated_at`。
+    const int request_id = begin_instrument_load_with_sync();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    constexpr int kRows = 15;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(instrument_row(std::format("STALE{:04d}", i), "CFFEX",
+                                                       THOST_FTDC_PC_Futures, request_id));
+    }
+    ASSERT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(kRows));
+
+    // 断连 → generation_ 自增 → 缓冲被清空。
+    session_->on_front_disconnected(0);
+
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "a generation change must drop the stale pending rows";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "stale instrument rows from the previous session must never reach the db";
+}
+
+TEST_F(TdPositionLifecycleTest, InstrumentBatchIsCommittedByFlushBarrier) {
+    // AC2 的机制层断言：登录收尾的 flush 屏障（`drive_finalizer` 的 kFlush 阶段）会把
+    // 已入队的合约批次**提交完**再转 Ready，因此「Ready ⇒ 合约已落库」成立。
+    //
+    // 为什么不用「整条登录链跑到 Ready」来断言：那条链的持仓/资金查询要经 ADR 0055 的查询
+    // 闸门（在途 1 笔 + 最小发送间隔，走 TimerQueue），无柜台夹具里只能靠推进墙钟逼出来，
+    // 会把一个与本票无关的时序机制钉成期望（`docs/unit-test-standard.md` §1.5 不依赖墙钟）。
+    // 屏障契约本身由 `td_login_finalize_test` 覆盖；本条只钉「合约批次在屏障之后可见」。
+    session_->set_sync_instruments(true);
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    int request_id = 0;
+    session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int id) {
+        request_id = id;
+        return 0;
+    });
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(request_id, 0);
+
+    constexpr int kRows = 50;
+    for (int i = 0; i < kRows; ++i) {
+        session_->on_rsp_qry_instrument(
+            instrument_row(std::format("RD{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    }
+    session_->on_rsp_qry_instrument(instrument_last_row(request_id));
+    // 入队已发生（会话缓冲被搬空）——这是「不是稍后写」的前半句。
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "premise: is_last must have enqueued the whole batch";
+
+    // 后半句：屏障（登录收尾 kFlush 用的同一个哨兵原语）排空队列后才可见完整行数。
+    // 注意**不能**反过来断言「屏障前查库必然看不到全部行」——Writer 是独立线程，它可能
+    // 已经提交完了；那种断言在快机器上会假红。本条只钉「屏障之后必然完整」这个保证。
+    const uint64_t token = persist_->enqueue_flush_signal();
+    ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)))
+        << "the login flush barrier primitive must commit the instrument batch";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+        << "after the barrier the batch must be committed (not merely queued)";
+}
+
+TEST_F(TdPositionLifecycleTest, StaleIsLastOutsideLoadingDoesNotEnqueueBufferedRows) {
+    // #624：迟到的 `is_last`（会话已离开 LoadingInstruments）**不得**把缓冲入队。
+    // 缓冲里此刻若有行，它们是上一轮装载的残缺快照——落库只会污染 `updated_at`。
+    //
+    // 这条守的是「flush 排在状态守卫之后」这个顺序：把 flush 提到守卫之前（本票实现过程中
+    // 一度如此），迟到的 is_last 就会把陈旧行写进库，而其余用例全绿——因为没有一条用例
+    // 制造「非 LoadingInstruments + 非空缓冲」这个组合。
+    session_->set_sync_instruments(true);
+    // 未登录会话：request_id 为 0，数据行照样进缓冲（只有 is_last 要求 LoadingInstruments）。
+    ASSERT_EQ(session_->state(), TdState::Idle) << "premise: not loading instruments";
+    session_->on_rsp_qry_instrument(
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, /*request_id=*/0));
+    session_->on_rsp_qry_instrument(
+        instrument_row("IF2507", "CFFEX", THOST_FTDC_PC_Futures, /*request_id=*/0));
+    ASSERT_EQ(session_->instrument_persist_buffer_size_for_test(), 2u);
+
+    // 迟到 is_last：状态不是 LoadingInstruments → 整条响应被忽略。
+    session_->on_rsp_qry_instrument(instrument_last_row(/*request_id=*/0));
+
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "a stale is_last must drop the buffered rows, not enqueue them";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "rows buffered by a session that never reached LoadingInstruments must not be persisted";
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsFalsePersistsNothingButStillFillsMemoryMap) {
+    // AC5: `sync_instruments=false` 的账户**不写库**，但照常查合约、照常填内存 map（下单
+    // 要用）。默认值就是 false，因此这里不调 `set_sync_instruments` —— 断言默认行为。
+    ASSERT_FALSE(session_->sync_instruments()) << "premise: the default must be false";
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    int request_id = 0;
+    session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int id) {
+        request_id = id;
+        return 0;
+    });
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    session_->on_rsp_qry_instrument(
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
+        << "a non-syncing account must not even accumulate rows";
+    session_->on_rsp_qry_instrument(instrument_last_row(request_id));
+
+    // 内存合约表照常填充（下单热路径读它）。
+    ASSERT_NE(session_->instrument_brief_for_test("IF2506"), nullptr)
+        << "a non-syncing account must still load instruments into memory (orders need them)";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "a non-syncing account must not persist instruments";
+}
+
+TEST_F(TdPositionLifecycleTest, SyncInstrumentsTruePersistsAndFillsMemoryMap) {
+    // AC5 的另一半：`=true` 的账户写库，且同样填内存 map。两个开关只影响「落不落库」，
+    // 不影响查询与内存装载 —— 这条对照用例就是那句话的证据。
+    const int request_id = begin_instrument_load_with_sync();
+    ASSERT_GT(request_id, 0) << "the hook must observe the real in-flight id";
+
+    session_->on_rsp_qry_instrument(
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, request_id));
+    session_->on_rsp_qry_instrument(instrument_last_row(request_id));
+
+    ASSERT_NE(session_->instrument_brief_for_test("IF2506"), nullptr)
+        << "a syncing account must also load instruments into memory";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+        << "a syncing account must persist the loaded instruments";
+    EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "IF2506");
 }
 
 }  // namespace

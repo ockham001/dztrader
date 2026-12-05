@@ -939,5 +939,67 @@ TEST_F(TdConfigTest, ValidateRejectsNonBooleanTradingPausedFromFile) {
     EXPECT_THROW((void)TdConfig::load(path_), std::exception);
 }
 
+// #624 / ADR 0071 决策 5：`sync_instruments` 必须持久化（契约 td-config §2.2）。
+// 它决定下一次登录是否落库，进程重启后静默变回默认值会让「配了 true 的账户」不再写合约表
+// ——诊断起来是「合约表不更新了」，与本配置项的意图完全相反。
+TEST_F(TdConfigTest, SyncInstrumentsSurvivesSaveLoadRoundTrip) {
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    cfg.accounts[0].sync_instruments = true;
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    cfg.save(path_);
+    const TdConfig loaded = TdConfig::load(path_);
+    ASSERT_EQ(loaded.accounts.size(), 1u);
+    EXPECT_TRUE(loaded.accounts[0].sync_instruments);
+}
+
+TEST_F(TdConfigTest, SyncInstrumentsDefaultsToFalseWhenKeyAbsentFromFile) {
+    // 老配置文件里没有该键 → 默认 false（不落库）。**必须手写不带该键的 JSON**：先 save
+    // 再 load 的写法恒真（宏会把字段序列化出去），删掉成员默认值也照绿
+    // （`docs/unit-test-standard.md` §1.1 的失效形态）。
+    //
+    // 默认 false 是契约要求（多账户共享 PersistWriter，全开会让同一合约被写 N 遍）。
+    write_json(R"({
+        "qry_min_interval_ms": 1100,
+        "accounts": [{
+            "account_id": "00001",
+            "enabled": true,
+            "ext": {"broker_id": "9999", "password": "pw"}
+        }],
+        "ext": {}
+    })");
+    const TdConfig loaded = TdConfig::load(path_);
+    ASSERT_EQ(loaded.accounts.size(), 1u);
+    EXPECT_FALSE(loaded.accounts[0].sync_instruments)
+        << "an old config without the key must read back as not-syncing";
+}
+
+TEST_F(TdConfigTest, ValidateRejectsNonBooleanSyncInstrumentsFromFile) {
+    // 契约 td-config §7：`sync_instruments` 非 bool 按「内容非法」拒绝，**不静默转 false**
+    // ——静默转 false 会让「配了落库」的账户悄悄停止更新合约表，而该字段存在的理由正是
+    // 区分「谁负责写合约表」。
+    //
+    // 判据走**文件加载**路径：手改配置文件是生产上真实存在的入口（契约 §5「手工修改配置
+    // 文件可绕过平台校验，属用户自担风险」），因此必须由解码挡住，而不是只在 op 补丁里判。
+    TdConfig cfg;
+    cfg.accounts.push_back(make_valid_account("00001"));
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    cfg.save(path_);
+    nlohmann::json raw;
+    {
+        std::ifstream in(path_);
+        ASSERT_TRUE(in.good());
+        in >> raw;
+    }
+    raw["td"]["accounts"][0]["sync_instruments"] = "yes";
+    {
+        std::ofstream out(path_);
+        ASSERT_TRUE(out.good());
+        out << raw.dump(2) << std::endl;
+    }
+    // nlohmann 的类型化解码会抛 type_error（不是静默取默认值）。
+    EXPECT_THROW((void)TdConfig::load(path_), std::exception);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

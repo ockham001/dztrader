@@ -391,6 +391,38 @@ public:
     void set_instrument_send_hook(InstrumentSendFn hook);
     /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
     void request_instrument_query_for_test();
+
+    /// 待写缓冲的**内存上限**（#624 / ADR 0071 决策 5）：10 万行，约 20MB。
+    ///
+    /// 达到上限时 `on_rsp_qry_instrument` 当场把已攒的行作为一个事务入队并清空缓冲，再继续
+    /// 攒下一批——**不是**无限增长。正常路径（国内最多约 3 万行）永不触发；设置它的理由是
+    /// 「异常大的响应不能把内存吃光」，触发时说明柜台返回量远超预期，值得一条 WARN。
+    ///
+    /// **公开**是因为它是生产默认值的**单一来源**：成员 `instrument_persist_batch_max_` 的
+    /// NSDMI 直接引用它，避免「常量 10 万 / 成员初值 8 万」这类两处定义漂移。用例不直接
+    /// 喂满这个量级（10 万次完整回调太慢），而是经
+    /// {@link set_instrument_persist_batch_max_for_test} 缩小上限来覆盖多轮 flush。
+    static constexpr size_t kInstrumentPersistBatchMax = 100000;
+
+    /// 测试夹具专用：把待写缓冲上限缩到指定行数（#624）。
+    ///
+    /// 存在的唯一理由：默认上限是 10 万行，喂满一轮要走 10 万次完整的回调（`std::format`
+    /// + 规则解析 + map 插入），单个用例数秒——而它要证明的只是「到上限就 flush」这个
+    /// 分支判据。缩小上限让多轮 flush 也能廉价覆盖（`docs/unit-test-standard.md` §4.1：
+    /// 用例耗时须与价值匹配；与 `set_instruments_load_timeout_for_test` 同一手法）。
+    void set_instrument_persist_batch_max_for_test(size_t max) noexcept {
+        instrument_persist_batch_max_ = max;
+    }
+
+    /// 测试夹具专用：当前待写合约缓冲的行数（#624）。
+    ///
+    /// 存在的唯一理由：攒批的**入队时机**本身没有业务可观察出口（数据最终都会落库，区别
+    /// 只在「一次事务还是 N 次」）。本出口让用例能断言「数据行到达后缓冲在长、is_last 时
+    /// 被一次性清空」，从而在不依赖墙钟时间的前提下钉住攒批行为。消费方接入后可回收。
+    size_t instrument_persist_buffer_size_for_test() const noexcept {
+        return instrument_persist_buffer_.size();
+    }
+
     /// 测试夹具专用：读合约表的紧凑视图（#578）。
     ///
     /// 存在的唯一理由：`split_today_yd` 与四个下单量是**装载期预计算**的表内值，当前唯一
@@ -453,6 +485,24 @@ public:
 
     /// 当前暂停状态（`TdApi` 推状态帧时取；测试夹具直接断言）。
     [[nodiscard]] bool trading_paused() const noexcept { return trading_paused_; }
+
+    /// 合约字典持久化开关（#624 / ADR 0071 决策 5 / 契约 td-config §2.2 的 `sync_instruments`）。
+    ///
+    /// `true` = 本账户登录时查询到的合约写进 `trade.db` 的 `instruments` 表；`false`（默认）
+    /// = 照常查询、照常填内存 `instrument_exchange_map_`（下单要用），**只是不落库**。
+    ///
+    /// **为什么需要这个开关**：`instruments` 是登录时全量覆盖的字典表，而 `PersistWriter`
+    /// 是**多账户共享**的——多个账户同时登录时同一 `instrument_id` 会被写 N 遍、
+    /// `updated_at` 被反复刷新。通常只配一个账户为 `true`，其余作备用。
+    ///
+    /// 由 `TdApi` 在会话建立时下发（`find_account_in(config_, account_id)->sync_instruments`）。
+    /// **不影响合约加载链的其余部分**：无论开不开，`is_last` 都照常收口、照常进登录收尾。
+    ///
+    /// @param sync true = 落库；false = 只填内存
+    void set_sync_instruments(bool sync) noexcept { sync_instruments_ = sync; }
+
+    /// 当前合约持久化开关（测试夹具直接断言）。
+    [[nodiscard]] bool sync_instruments() const noexcept { return sync_instruments_; }
 
     /// 当前合规计数器（契约 td-status §2.3 的 `ext.compliance`；`TdApi` 推送状态帧时取）。
     [[nodiscard]] const ComplianceCounters& compliance_counters() const noexcept {
@@ -1001,6 +1051,22 @@ private:
     /// 而「is_last 清零」漏一处会让计数跨登录累积、ERROR 日志报错数字。
     void reset_unknown_exchange_stats() noexcept;
 
+    /// 把待写合约缓冲**一次性**入队并清空（#624 / ADR 0071 决策 5）。
+    ///
+    /// 三个调用点共用（缓冲满 / `is_last` 收口 / 失败路径收口）：手写多遍必然漂移，而漏掉
+    /// 失败路径那处会让「柜台中途报错时已攒的有效数据行」静默丢失。
+    ///
+    /// 缓冲为空时 no-op（不产生空事务、不刷日志）。`sync_instruments_ == false` 时缓冲本就
+    /// 恒空，因此两个开关不会打架——判据只用「缓冲是否为空」，不再重复判开关（两处判据
+    /// 迟早分叉）。
+    void flush_instrument_persist_buffer();
+
+    /// 清空待写合约缓冲（#624 / ADR 0071 决策 5）。
+    ///
+    /// `generation_` 变化（断连重连）时调用：上一轮的合约行属于**旧会话**，重连后会重新
+    /// 全量查询，把陈旧数据落库只会污染 `updated_at` 并可能与新数据交错。
+    void clear_instrument_persist_buffer() noexcept { instrument_persist_buffer_.clear(); }
+
     // === 成员 ===
     std::string account_id_;
     shm::OrderIdMeta& order_id_meta_;
@@ -1051,6 +1117,24 @@ private:
     /// 构造时为真会与配置默认值不一致，且每个测试夹具都得先显式清一次才能正常下单（那反而
     /// 让「这个用例是否关心暂停」变得不可读）。
     bool trading_paused_ = false;
+    /// 合约字典持久化开关（#624 / ADR 0071 决策 5）：true = 本轮装载的合约写进
+    /// `trade.db` 的 `instruments` 表；false = 只填内存合约表（下单要用）。
+    /// 默认 false —— 与契约 td-config §2.2 的字段默认值一致（多账户时避免同一行被写 N 遍）。
+    bool sync_instruments_ = false;
+    /// **本轮合约装载的待写缓冲**（#624 / ADR 0071 决策 5）。
+    ///
+    /// 只有 `sync_instruments_ == true` 时才往里攒。数据行到达时只做内存 map 填充 + 攒这条
+    /// 缓冲，`is_last` 时**一次性**入队整批（`Kind::InstrumentBatch`）——替代此前逐行
+    /// `enqueue`。这是「107s → 0.4s」的全部来源：逐行入队时消费者比生产者快，批次永远只有
+    /// 约 10 行，`synchronous=FULL` 下每批一次 fsync（29811 行 ≈ 2981 次 fsync ≈ 107s）；
+    /// 攒成一批后同一份数据只提交一次事务、一次 fsync。
+    ///
+    /// **上限**见 {@link kInstrumentPersistBatchMax}：超限就分批 flush，正常路径（国内最多
+    /// 3 万行）永不触发。
+    std::vector<tdstore::InstrumentRecord> instrument_persist_buffer_;
+    /// 待写缓冲上限（生产恒为 {@link kInstrumentPersistBatchMax}；测试夹具可缩小）。
+    size_t instrument_persist_batch_max_ = kInstrumentPersistBatchMax;
+
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
     bool cross_day_logout_requested_ = false;
