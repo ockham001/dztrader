@@ -7,6 +7,8 @@
 #       内置 nlohmann/json 版本一致性 / ci-log 错误模式（#200）/ gtest 发现超时纪律
 #       （#227）/ commit subject（#265）/ push-scope 自测（#265）/ 门禁脚本参数自测
 #       （#281，build.sh/test.sh 重复 flag 必须累积）/ Windows CI 预算分档（#267）/
+#       CI 排障入口自测（#618：ci-log 证据判定与回退夹具、wait-ci --status --jobs /
+#       --new-run 状态机）/
 #       孤儿导出（#274）/ CI 快路径分类（#289，与 ci.yml scope job 共用一份 denylist）/
 #       SYSMON 指标键集合（#309，4 处数据副本 + snapshot_builder 的 15 分支镜像）/ push 纪律
 #       （#309，push-ticket.sh 的 scope+验证标记+md 锁定+push 串联）/ md 生产锁定确认标记
@@ -189,7 +191,18 @@ check_ci_log_pattern() {
     # 把真根因挤出 head -120（SCCACHE_*_ERROR 命中裸 `ERROR:`）。
     # 内置「必须命中 / 必须不命中」样本，改模式时先红后绿；--selftest 不联网、不需要
     # gh 登录态，可在 preflight 安全运行。
+    # #618 起 selftest 还覆盖证据判定本身（正常 artifact 快路径 / 206 B 被覆盖的 artifact
+    # 回退 job 日志 / artifact 缺失 / 无证据不得 exit 0 / --json），夹具照 run 47146065653
+    # 的真实形态构造。
     "$ROOT/scripts/ci-log.sh" --selftest
+}
+
+check_wait_ci_jobs() {
+    # wait-ci.sh 的 --status --jobs / --new-run（#618）：前者是 job 级单次快照（复盘里
+    # 手写 `gh api runs/<id>/jobs` 轮询 91 次的替代入口），后者解决「刚 push 就查、命中
+    # 上一个 commit 的旧 run」的竞态。两者都是状态机 + 时序逻辑，靠真实 CI 验证一轮要
+    # 10+ 分钟，而错判会把 agent 引回手写轮询；selftest 用假 gh/git 的响应序列钉住。
+    "$ROOT/scripts/wait-ci.sh" --selftest
 }
 
 check_gtest_discovery_timeout() {
@@ -452,6 +465,7 @@ run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
 run_step "vendored JSON version consistency" check_json_vendor_version
 run_step "ci-log error pattern" check_ci_log_pattern
+run_step "wait-ci job snapshot + new-run (#618)" check_wait_ci_jobs
 run_step "gtest discovery timeout (#227)" check_gtest_discovery_timeout
 run_step "commit subject rules (#265)" check_commit_subject
 run_step "gate status slots + push admission (#316)" check_gate_status

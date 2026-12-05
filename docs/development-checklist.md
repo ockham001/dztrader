@@ -43,7 +43,7 @@
 - [ ] 契约/生成物有改动时 CI 的 Freshness 步骤绿
 - [ ] **UI/进程实测起栈后立即 `--stop`**（#316 AC7）：只用了 `./scripts/run-dev.sh`（含 `--no-build`）起过 dev 栈，就别让它挂在后台跑完整条收尾路径——#302 的 digest 里最长作业是 **11,992s（3.3h）** 的 dev 栈，比该票真实 CI（1,374s）大一个量级，让「长作业」成本被误记成等待成本。报告里引用的长作业要能**指名归属**（起栈 / 门禁 / CI），>1h 的作业在交付里说明原因。
 
-> 收尾按 [agents/ticket-closeout.md](agents/ticket-closeout.md)：push 后建 PR → `./scripts/wait-ci.sh --pr <n>` **静默等 PR checks** → **合并 PR 后**再关 issue。等待只输出状态变化和失败摘要；失败用 `./scripts/ci-log.sh <run-id>` 只取错误行（优先取 200KB 的 `last-test-log` artifact）。不要 `gh run watch` 全量输出，不要 `sleep` 轮询；修复性提交**立刻推**（PR concurrency 会取消旧 run，新 run 覆盖全量），但把同一次修复拆成多个 commit 反复推会连续取消/重起 ≈35–40 分钟的 run——修复合并为 1 个 commit 一次推（`check-push-scope.sh` 只对同 SHA / 无法解析 SHA 的 in-progress run 拦截）。
+> 收尾按 [agents/ticket-closeout.md](agents/ticket-closeout.md)：push 后建 PR → `./scripts/wait-ci.sh --pr <n>` **静默等 PR checks** → **合并 PR 后**再关 issue。等待只输出状态变化和失败摘要；查看进度用 `wait-ci.sh --status`，需要 job 级明细用 `--status --jobs`（不要再手写 `gh api runs/<id>/jobs` 轮询），刚 push 完担心命中旧 run 用 `--new-run`。失败用 `./scripts/ci-log.sh <run-id>` 只取错误行：artifact 有失败证据走快路径，否则自动回退失败 job 日志（exit 3 = inconclusive，不是绿）。不要 `gh run watch` 全量输出，不要 `sleep` 轮询；修复性提交**立刻推**（PR concurrency 会取消旧 run，新 run 覆盖全量），但把同一次修复拆成多个 commit 反复推会连续取消/重起 ≈35–40 分钟的 run——修复合并为 1 个 commit 一次推（`check-push-scope.sh` 只对同 SHA / 无法解析 SHA 的 in-progress run 拦截）。
 
 > 若某项门禁**当前未在你的改动上跑**（例如只改了一个 `.vue` 但改了全局样式），
 > 请人工确认它确无跨层影响——机器门禁覆盖不到的正是这类"看似局部其实全局"的改动。
