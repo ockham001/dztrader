@@ -1,33 +1,57 @@
 #!/usr/bin/env bash
-# ci-log.sh — 拉取 GitHub Actions 失败日志/测试 artifact，只打印错误行（不把整份日志刷进上下文）
+# ci-log.sh — CI 失败证据的唯一入口：artifact 快路径 / job 日志回退 / --json（#618）
 #
 # 用法:
-#   ./scripts/ci-log.sh <run-id|run-url>          # 自动找失败 job
-#   ./scripts/ci-log.sh --job <job-id>            # 直接指定 job
+#   ./scripts/ci-log.sh <run-id|run-url>          # 自动找失败 job；先试 artifact，再回退 job 日志
+#   ./scripts/ci-log.sh --run <run-id|run-url>    # 同上（显式形态，便于脚本化/提示语引用）
+#   ./scripts/ci-log.sh --job <job-id>            # 直接分析指定 job
+#   ./scripts/ci-log.sh <run-id> --json           # 机器可读（run/job/失败 step/命中行），供 agent 消费
 #   ./scripts/ci-log.sh <run-id> --print-full     # 额外打印完整日志
 #   ./scripts/ci-log.sh <run-id> --context 12     # 错误行前后各 12 行（默认 8）
-#   ./scripts/ci-log.sh <run-id> --refresh        # 忽略 .cache/ci 中已下载的日志，重新拉
-#   ./scripts/ci-log.sh <run-id> --no-artifact    # 不优先使用 last-test-log artifact
+#   ./scripts/ci-log.sh <run-id> --refresh        # 忽略 .cache/ci 中已下载的 artifact/日志，重新拉
+#   ./scripts/ci-log.sh <run-id> --no-artifact    # 不优先使用 last-test-log artifact，直接拉 job 日志
 #   ./scripts/ci-log.sh <run-id> --force          # run 未完成时也尝试（默认直接报错退出）
+#   ./scripts/ci-log.sh --selftest                # 夹具自测（不联网、不需要 gh）
 #
-# 优先顺序（复盘实测：从「红」到「定位用例」的耗时差 32min → <1min）：
-#   1) 失败 run 先取 ci.yml 上传的 `last-test-log` artifact（约 200KB，秒级给出 gtest 用例名）；
-#   2) artifact 不存在才拉失败 job 的完整日志（Windows job 可达数十 MB）；
-#   3) 同一个 run/job 的日志已落 `.cache/ci/` 时默认复用，不重复下载。
+# 为什么（#618 复盘 / run 47146065653）：该 run 的 Windows `last-test-log-webui` /
+# `last-test-log-ctp-master` artifact 只有 **206 B**（170 B 的空壳 LastTest.log —— ctest 在
+# 跑用例前就退出），而同一 run 的 `last-test-log-linux` 是 376,692 B。旧版对「artifact
+# 存在但没有失败证据」打印 "no known error pattern" 后 **exit 0**（假成功），agent 只能
+# 手拉 14 MB 的 Windows job 日志（一次 100 s 超时、一次因缺 --allow-escape-sequences 失败）；
+# 失败用例名其实就在日志的 `The following tests FAILED:` 段。因此现在的判定是：
+#   1) artifact 有失败证据（命中错误模式 / 失败用例段）→ 快路径（秒级，不拉大日志）；
+#   2) 每个失败 job 的**归属**单独判定（#618 审查）：证据 artifact 名能与 job 名对上
+#      （如 `last-test-log-webui` ↔ `Windows (webui)`）、或 artifact 只剩平台名且该平台
+#      只有 1 个失败 job（`last-test-log-linux` ↔ `Linux (GCC Release)`）→ 覆盖，不再拉；
+#      对不上的 job 才回退拉 job 日志（jobs API 先给失败 step 名，秒级；再只打印命中行 +
+#      失败用例段，整份日志落 .cache/ci/ 不进上下文）；
+#   3) artifact 缺失 / 过小（< CI_LOG_MIN_ARTIFACT_BYTES，疑似被后续上传步骤覆盖）/
+#      无已知模式命中 → 所有失败 job 都按未覆盖处理；
+#   4) 查不到证据**不得 exit 0** —— 明确打印 inconclusive 并 exit 3。
+#
+# artifact 名前缀按 **(^|-)前缀(-|$)** 匹配：`last-test-log-<win-shard>`、
+# `linux-last-test-log-<linux-shard>`、`linux-smoke-last-test-log` 都能取到（只上传失败 job）。
 #
 # 环境变量:
-#   CI_LOG_ARTIFACT     artifact 名前缀（默认 last-test-log）。#597 起 Windows 分片
-#                       上传 `last-test-log-<shard>`，按前缀匹配可一并取到；无后缀的
-#                       旧名字仍然精确匹配。
-#   CI_LOG_MAX_BYTES    日志下载前提示阈值字节数（默认 20971520 = 20MB）
+#   CI_LOG_ARTIFACT           artifact 名前缀（默认 last-test-log）
+#   CI_LOG_MIN_ARTIFACT_BYTES 「疑似被覆盖」的 artifact 字节阈值（默认 1024）
+#   CI_LOG_MAX_BYTES          日志下载前提示阈值字节数（默认 20971520 = 20MB）
+#   CI_LOG_META_JOB           聚合 job 名（默认 `CI gate (required)`；与 ci.yml 的 ci-gate
+#                             name 单源由 check_ci_gate_wiring.py 机械校验）
+#   CI_LOG_OUT                缓存目录（默认 <repo>/.cache/ci；selftest/隔离验证可覆盖）
+#   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
 #
-# 日志落 .cache/ci/（已 gitignore）。
-# 退出码: 0=已保存/已分析日志, 1=没有失败 job, 2=环境/参数错误或 run 未完成
+# 日志/artifact 落 .cache/ci/（已 gitignore）。`--json` 需要 python3。
+# 退出码: 0=run/job 全绿（无失败 job，无需分析）
+#         1=失败 run/job 且已定位失败证据（artifact 或 job 日志）
+#         2=参数/环境/API 错误（含 run 未完成且无证据）
+#         3=失败 run/job 但证据缺失（inconclusive：artifact 缺失/被覆盖且日志无已知错误模式）
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUTDIR="$ROOT/.cache/ci"
+SCRIPT="$ROOT/scripts/ci-log.sh"
+OUTDIR="${CI_LOG_OUT:-$ROOT/.cache/ci}"
 TARGET=""
 JOB_ID=""
 PRINT_FULL=0
@@ -35,8 +59,36 @@ CONTEXT=8
 REFRESH=0
 USE_ARTIFACT=1
 FORCE=0
+JSON=0
+SELFTEST=0
 ARTIFACT="${CI_LOG_ARTIFACT:-last-test-log}"
 MAX_BYTES="${CI_LOG_MAX_BYTES:-20971520}"
+MIN_ARTIFACT_BYTES="${CI_LOG_MIN_ARTIFACT_BYTES:-1024}"
+MAX_JSON_MATCHES=40
+MAX_FAILED_TESTS=50
+# 聚合 job 名（ci-gate）：上游一红它必红、自身没有 artifact，回退时跳过它。
+# 这是 ci.yml `ci-gate.name` 的第 4 份出现处——由 check_ci_gate_wiring.py 机械校验与
+# ci.yml / ruleset 一致（改名漏改会被 preflight 拦住，不会静默禁用本跳过逻辑）。
+META_JOB_NAME="${CI_LOG_META_JOB:-CI gate (required)}"
+
+# 证据状态（退出码判定 + --json 的唯一来源；scan_* 函数写入）
+RUN_STATUS=""
+RUN_ID=""
+RUN_CONCLUSION=""
+ARTIFACT_COUNT=0
+ARTIFACT_BYTES=0
+ARTIFACT_MATCHES=0
+ARTIFACT_FAILED=0
+ARTIFACT_REASON=""
+JOB_MATCHES=0
+JOB_FAILED=0
+JOBS_API_RC=0
+INCONCLUSIVE_REASON=""
+FAILED_JOB_LINES=()
+FALLBACK_JOB_LINES=()
+SCAN_MATCHES=0
+SCAN_FAILED=0
+WORK=""
 
 usage() {
     sed -n '2,/^$/p' "$0"
@@ -44,7 +96,7 @@ usage() {
 
 # 错误模式是**类别登记表**，不是一次性修复：每新增一类真实 CI 红，就把该类的错误串
 # 加进来并在注释里登记票号/run 号，同时在下面 selftest_pattern() 里补一条 must-match
-# 样本。原因：本脚本一旦漏掉某类错误，report_log() 会退化成「no known error pattern;
+# 样本。原因：本脚本一旦漏掉某类错误，输出就会退化成「no known error pattern;
 # last 60 lines」，agent 只能手工翻几十 MB 日志重找（#200 实测因此多耗约 28 分钟）。
 #
 #   error C####/LNK####/MSB####  —— MSVC 编译/链接失败
@@ -56,7 +108,7 @@ usage() {
 #
 # `ERROR:` 必须限定日志级别形态（`ERROR:` / `[ERROR]` / `: ERROR:`），不能裸写 `ERROR:`：
 # GitHub Actions 会把 env dump 打进日志，`SCCACHE_IGNORE_SERVER_IO_ERROR: 1` 这类行会被
-# 裸 `ERROR:` 命中，用噪声把 report_log 的 `head -120` 窗口占满，真正的根因（在日志尾部
+# 裸 `ERROR:` 命中，用噪声把 report 的 `head -120` 窗口占满，真正的根因（在日志尾部
 # 数万行处）就被挤掉了（#200 实测那轮 19 处命中里 9 处是这种噪声）。
 ERROR_PATTERN='\[  FAILED  \]|The following tests FAILED|FAILED TEST|error C[0-9]{4}|error LNK[0-9]+|fatal error|FAILED:|ninja: build stopped|error MSB[0-9]+|Test Failed|(^|[[:space:]:])ERROR:|\[ERROR\]|CMake Error|Process terminated due to timeout'
 # MSVC `/showIncludes` 噪声：每编译一个 TU 都会把整棵 include 树打成
@@ -74,11 +126,81 @@ strip_showincludes() {
     '
 }
 
+strip_ansi() {
+    sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'
+}
 
-# 错误模式自测（--selftest）：把「必须命中」与「必须不命中」的样本行喂给 ERROR_PATTERN。
-# 存在理由与 check_json_vendor_version.py --selftest 相同——规则本身也会写错：
-# 一个漏掉某类错误的模式会让整条 CI 排查链退化成「翻几十 MB 日志」（#200 实测 28 分钟），
-# 一个过宽的模式会被 env dump 噪声占满窗口（SCCACHE_*_ERROR 曾命中裸 `ERROR:`）。
+# 规范化一行日志：去 BOM / 行首 GitHub Actions 时间戳 / CRLF / 行尾空白。
+# ctest 的失败用例段与 job 日志的行首形态不同（`2026-...Z \t196 - Foo.Bar (Failed)`），
+# 归一后才能用同一组正则抽取（#618 的失败用例名就长这样）。
+norm_stream() {
+    sed -E 's/^\xef\xbb\xbf//; s/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z[[:space:]]?//; s/\r$//; s/[[:space:]]+$//'
+}
+
+norm_line() {
+    printf '%s\n' "$1" | norm_stream
+}
+
+say() {
+    [ "$JSON" -eq 1 ] && return 0
+    printf '%s\n' "$*"
+}
+
+sayf() {
+    [ "$JSON" -eq 1 ] && return 0
+    # shellcheck disable=SC2059  # 格式串由本脚本控制
+    printf "$@"
+}
+
+say_stream() {
+    if [ "$JSON" -eq 1 ]; then
+        cat >/dev/null
+    else
+        cat
+    fi
+}
+
+note() {
+    printf '%s\n' "$*" >&2
+}
+
+# 抽 ctest/gtest 的失败用例名：ctest 汇总段（`The following tests FAILED:` 后的
+# `  196 - Foo.Bar (Failed) fast`）与 gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）。
+# 两件清洗：条目行首的缩进（job 日志里是 tab）要去掉，否则写进 `label\t条目` 的中间
+# 格式时列会错位；同一个用例在一份 gtest 日志里会出现三次（执行行 / 汇总列表 / ctest
+# 汇总），按用例名去重并丢掉 `[  FAILED  ] 1 test, listed below:` 这类汇总行。
+# 定义在 selftest 之前：--selftest 的抽取自测直接调用**本函数**（不是另写一份 awk 副本，
+# 否则抽取逻辑改坏时自测仍绿——#596 审查 W-3 的同型教训）。
+extract_failed_tests() { # <file>
+    strip_showincludes <"$1" | norm_stream | awk '
+        /The following tests FAILED:/ { in_block = 1; next }
+        in_block {
+            if ($0 ~ /^[[:space:]]*[0-9]+ - .*\(Failed\)/) {
+                sub(/^[[:space:]]+/, "")
+                key = $0
+                sub(/^[0-9]+ - /, "", key)
+                sub(/ \(Failed\).*/, "", key)
+                if (!(key in seen)) { seen[key] = 1; print }
+                next
+            }
+            if ($0 ~ /^[[:space:]]*$/) { next }
+            in_block = 0
+        }
+        /\[  FAILED  \]/ {
+            sub(/^[[:space:]]+/, "")
+            if ($0 ~ /^\[  FAILED  \] [0-9]+ test/) { next }
+            key = $0
+            sub(/^\[  FAILED  \] /, "", key)
+            sub(/ \([0-9]+ ms\)$/, "", key)
+            if (!(key in seen)) { seen[key] = 1; print }
+        }
+    ' | head -n "$MAX_FAILED_TESTS"
+}
+
+# 错误模式自测（--selftest 的第一段）：把「必须命中」与「必须不命中」的样本行喂给
+# ERROR_PATTERN。存在理由与 check_json_vendor_version.py --selftest 相同——规则本身也会
+# 写错：一个漏掉某类错误的模式会让整条 CI 排查链退化成「翻几十 MB 日志」（#200 实测 28
+# 分钟），一个过宽的模式会被 env dump 噪声占满窗口（SCCACHE_*_ERROR 曾命中裸 `ERROR:`）。
 # 该函数只读、不联网，preflight 与 CI 都会跑。
 #
 # 样本格式为 `理由|样本行`，以 `|` 分隔（只在第一个 `|` 处切分）——因此**样本行本身
@@ -101,7 +223,7 @@ gtest discovery timeout|2026-01-01T00:00:00Z     Result: Process terminated due 
 ctest case failed|2026-01-01T00:00:00Z [  FAILED  ] FooTest.Bar (12 ms)
 log-level ERROR|2026-01-01T00:00:00Z ERROR: something went wrong
 bracketed ERROR|2026-01-01T00:00:00Z [ERROR] something went wrong
-prefixed ERROR|2026-01-01T00:00:00Z 2026-01-01 foo: ERROR: bar
+prefixed ERROR|2026-01-01T00:00:00 foo: ERROR: bar
 CASES
     # 必须不命中（噪声样本：命中即说明模式过宽，会挤掉真根因）
     while IFS='|' read -r why sample; do
@@ -138,20 +260,516 @@ CASES
         fails=$((fails + 1))
     fi
 
+    # 失败用例抽取自测：样本照 run 47146065653 的真实行形态（时间戳 + tab 缩进）。
+    # 调**生产函数** extract_failed_tests（临时文件喂入），不自写副本。
+    local extracted tmpfile
+    tmpfile="$(mktemp)"
+    printf '%s\n' \
+        '2026-12-03T16:14:17.2725466Z The following tests FAILED:' \
+        '2026-12-03T16:14:17.2726168Z 	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast' \
+        '2026-12-03T16:14:17.2737128Z Errors while running CTest' \
+        '[  FAILED  ] FooTest.Bar (12 ms)' \
+        '[  FAILED  ] 1 test, listed below:' \
+        '[  FAILED  ] FooTest.Bar' >"$tmpfile"
+    extracted="$(extract_failed_tests "$tmpfile")"
+    rm -f "$tmpfile"
+    if ! printf '%s\n' "$extracted" | grep -q "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"; then
+        printf 'selftest FAIL: failed-test extraction missed the ctest summary line\n' >&2
+        fails=$((fails + 1))
+    fi
+    if printf '%s\n' "$extracted" | grep -q "Errors while running CTest"; then
+        printf 'selftest FAIL: failed-test extraction leaked the trailing line\n' >&2
+        fails=$((fails + 1))
+    fi
+    # gtest 汇总行不是用例；同一用例的执行行/汇总列表行要按名字去重（否则 --json 的
+    # failed_tests 会出现三条同名条目，agent 读起来以为有三个失败用例）。
+    if printf '%s\n' "$extracted" | grep -q "listed below"; then
+        printf 'selftest FAIL: failed-test extraction kept the gtest summary line\n' >&2
+        fails=$((fails + 1))
+    fi
+    if [ "$(printf '%s\n' "$extracted" | grep -c "FooTest.Bar")" -ne 1 ]; then
+        printf 'selftest FAIL: failed-test extraction did not dedupe FooTest.Bar\n' >&2
+        fails=$((fails + 1))
+    fi
+
     if [ "$fails" -ne 0 ]; then
-        printf 'selftest: %d case(s) failed\n' "$fails" >&2
+        printf 'selftest: %d pattern/extraction case(s) failed\n' "$fails" >&2
         return 1
     fi
-    printf 'selftest: ERROR_PATTERN ok (9 must-match, 3 must-not-match); showIncludes filter ok\n'
+    printf 'selftest: ERROR_PATTERN ok (9 must-match, 3 must-not-match); showIncludes filter ok; failed-test extraction ok\n'
     return 0
 }
+
+# ---- 端到端夹具自测（--selftest 的第二段，#618）-----------------------------
+#
+# 存在理由：本次修复的对象是「artifact 存在但没有失败证据」的**假成功**——run
+# 47146065653 的 Windows artifact 只有 206 B（170 B 空壳 LastTest.log），旧版打印
+# "no known error pattern" 后 exit 0，agent 只能手拉 14 MB Windows 日志。夹具照着该
+# run 的真实形态构造（含真实失败用例名），用假 gh 复现分支：
+#   正常 artifact 快路径 / 小 artifact 被覆盖后回退 / artifact 缺失回退 / 无证据 inconclusive /
+#   green run / 多失败 job 回退 / --json / --no-artifact / --job / run 未完成。
+# 判据是**退出码 + stdout 关键行 + 是否调用日志端点**（快路径不得拉大日志）。不联网。
+FAKE_GH_BODY='
+{
+    printf -- "--CALL--\n"
+    printf "%s\n" "$*"
+} >>"${FAKE_GH_ARGS:?}"
+path=""
+for a in "$@"; do
+    case "$a" in
+        repos/*) path="$a" ;;
+    esac
+done
+case "${1:-}/${2:-}" in
+    repo/view)
+        printf "%s\n" "${FAKE_GH_REPO:-owner/repo}"
+        ;;
+    run/download)
+        name=""
+        dir=""
+        shift 2
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --name) name="${2:-}"; shift 2 ;;
+                --dir) dir="${2:-}"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        [ -n "$name" ] && [ -n "$dir" ] || exit 2
+        src="${FAKE_GH_ARTIFACTS:?}/$name"
+        [ -d "$src" ] || exit 1
+        mkdir -p "$dir" && cp -R "$src/." "$dir/"
+        ;;
+    run/view)
+        cat "${FAKE_GH_RUN_TSV:?}"
+        ;;
+    api/*)
+        case "$path" in
+            */artifacts)
+                cat "${FAKE_GH_ARTIFACT_TSV:?}"
+                ;;
+            */actions/runs/*/jobs)
+                cat "${FAKE_GH_JOBS_TSV:?}"
+                ;;
+            */actions/jobs/*/logs)
+                jid="${path##*/actions/jobs/}"
+                jid="${jid%%/*}"
+                [ -f "${FAKE_GH_JOBLOGS:?}/$jid.log" ] || exit 1
+                cat "${FAKE_GH_JOBLOGS}/$jid.log"
+                ;;
+            */actions/jobs/*)
+                jid="${path##*/actions/jobs/}"
+                jid="${jid%%/*}"
+                cat "${FAKE_GH_JOBMETA:?}/$jid.tsv"
+                ;;
+            *)
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+exit "${FAKE_GH_RC:-0}"
+'
+
+selftest_evidence() {
+    local tmp fails=0 rc=0
+    tmp="$(mktemp -d)" || {
+        printf 'selftest: mktemp failed\n' >&2
+        return 1
+    }
+    # EXIT trap 里不能引用函数局部变量（退出时已不在作用域，set -u 会报 unbound）
+    SELFTEST_TMP="$tmp"
+    trap 'rm -rf "$SELFTEST_TMP"' EXIT
+    mkdir -p "$tmp/bin" "$tmp/artifacts" "$tmp/joblogs" "$tmp/jobmeta"
+    printf '#!/usr/bin/env bash\n%b' "$FAKE_GH_BODY" >"$tmp/bin/gh"
+    chmod +x "$tmp/bin/gh"
+
+    export FAKE_GH_RUN_TSV="$tmp/run.tsv"
+    export FAKE_GH_JOBS_TSV="$tmp/jobs.tsv"
+    export FAKE_GH_ARTIFACT_TSV="$tmp/artifacts.tsv"
+    export FAKE_GH_ARTIFACTS="$tmp/artifacts"
+    export FAKE_GH_JOBLOGS="$tmp/joblogs"
+    export FAKE_GH_JOBMETA="$tmp/jobmeta"
+    FAKE_GH_REPO="owner/repo"
+    export FAKE_GH_REPO
+
+    # ---- 夹具构造（与脚本从 gh --jq 拿到的中间格式一一对应）-------------------
+    _f_reset() {
+        : >"$FAKE_GH_RUN_TSV"
+        : >"$FAKE_GH_JOBS_TSV"
+        : >"$FAKE_GH_ARTIFACT_TSV"
+        rm -rf "$tmp/artifacts" "$tmp/joblogs" "$tmp/jobmeta" "$tmp/ciout"
+        mkdir -p "$tmp/artifacts" "$tmp/joblogs" "$tmp/jobmeta"
+        rm -f "$tmp/calls" "$tmp/out" "$tmp/err"
+    }
+    _f_run_state() { # <status> <conclusion>
+        printf '%s\t%s\n' "$1" "$2" >"$FAKE_GH_RUN_TSV"
+    }
+    _f_job() { # <id> <name> <state> <failed_step>
+        printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "https://example.invalid/job/$1" >>"$FAKE_GH_JOBS_TSV"
+    }
+    _f_artifact() { # <name> <bytes>
+        printf '%s\t%s\n' "$1" "$2" >>"$FAKE_GH_ARTIFACT_TSV"
+        mkdir -p "$FAKE_GH_ARTIFACTS/$1"
+    }
+    _f_joblog() { # <job-id>（stdin 读日志）
+        cat >"$FAKE_GH_JOBLOGS/$1.log"
+    }
+    _f_jobmeta() { # <job-id>（stdin 读 TSV，与 --job 模式的 --jq 输出一致）
+        cat >"$FAKE_GH_JOBMETA/$1.tsv"
+    }
+    _f_run() {
+        (
+            export PATH="$tmp/bin:$PATH"
+            export GH="$tmp/bin/gh"
+            export FAKE_GH_ARGS="$tmp/calls"
+            export CI_LOG_OUT="$tmp/ciout"
+            "$SCRIPT" "$@"
+        ) >"$tmp/out" 2>"$tmp/err"
+        rc=$?
+    }
+    _case=""
+    _fail() {
+        printf 'selftest FAIL [%s]: %s\n' "$_case" "$*" >&2
+        fails=$((fails + 1))
+    }
+    _want_rc() {
+        [ "$rc" -eq "$1" ] ||
+            _fail "rc=$rc want=$1 stderr=$(head -c 300 "$tmp/err" | tr '\n' ' ')"
+    }
+    _want_out() {
+        grep -q -- "$1" "$tmp/out" || _fail "stdout missing: $1"
+    }
+    _want_no_out() {
+        grep -q -- "$1" "$tmp/out" && _fail "stdout must not contain: $1"
+        return 0
+    }
+    _want_call() {
+        grep -q -- "$1" "$tmp/calls" 2>/dev/null || _fail "fake gh call missing: $1"
+    }
+    _want_no_call() {
+        if [ -f "$tmp/calls" ] && grep -q -- "$1" "$tmp/calls"; then
+            _fail "fake gh must not be called with: $1"
+        fi
+        return 0
+    }
+    _ok() {
+        printf 'selftest ok [%s]\n' "$_case"
+    }
+    _begin() {
+        _case="$1"
+        _f_reset
+        before_fails=$fails
+    }
+    _end() {
+        [ "$fails" -eq "$before_fails" ] && _ok
+        return 0
+    }
+    local before_fails=0
+
+    # 真实 run 47146065653 的失败用例名（夹具用真实形态，避免自造样本掩盖抽取缺陷）
+    _write_ctest_shell() { # <file>
+        cat >"$1" <<'EOF'
+Start testing: Dec 03 16:14 Coordinated Universal Time
+----------------------------------------------------------
+End testing: Dec 03 16:14 Coordinated Universal Time
+EOF
+    }
+    _write_linux_artifact_log() { # <file>
+        cat >"$1" <<'EOF'
+Start testing: Dec 03 16:23 Coordinated Universal Time
+----------------------------------------------------------
+255/256 Test #255: SubscriberListTest.SyncAfterClearPicksUpNewSubscribers ....***Failed    0.12 sec
+The following tests FAILED:
+	255 - SubscriberListTest.SyncAfterClearPicksUpNewSubscribers (Failed) fast
+Errors while running CTest
+EOF
+        # 让「正常 artifact」确实超过小文件阈值，避免快路径用例被「过小」分支误伤
+        while [ "$(wc -c <"$1")" -lt 4096 ]; do
+            printf 'filler line for artifact size\n' >>"$1"
+        done
+    }
+    _write_windows_joblog() { # <file>
+        cat >"$1" <<'EOF'
+2026-12-03T16:12:36.5154297Z ##[group]Run # test.ps1 -TestDir 是 [string[]]：传目录数组
+2026-12-03T16:14:17.2725466Z The following tests FAILED:
+2026-12-03T16:14:17.2726168Z 	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast
+2026-12-03T16:14:17.2726751Z 	197 - MarketSourceControllerTest.AvailableUnmanagedExeNotAdded (Failed) fast
+2026-12-03T16:14:17.2737128Z Errors while running CTest
+2026-12-03T16:14:17.3179297Z ##[error]Process completed with exit code 1.
+EOF
+    }
+    _write_compile_error_log() { # <file>
+        cat >"$1" <<'EOF'
+2026-12-03T16:10:34.2120429Z [38/244] Building CXX object libs/platform/CMakeFiles/dzplatform.dir/src/auto_login.cpp.obj
+2026-12-03T16:10:34.2870000Z D:\a\dztrader\dztrader\libs\platform\src\auto_login.cpp(12,3): error C2065: 'x': undeclared identifier
+2026-12-03T16:10:35.0000000Z FAILED: [code=1] libs/platform/CMakeFiles/dzplatform.dir/src/auto_login.cpp.obj
+2026-12-03T16:10:35.5000000Z ninja: build stopped: subcommand failed.
+EOF
+    }
+    _write_clean_log() { # <file>
+        cat >"$1" <<'EOF'
+2026-12-03T16:10:34.2120429Z [38/244] Building CXX object libs/platform/CMakeFiles/dzplatform.dir/src/auto_login.cpp.obj
+2026-12-03T16:10:36.0000000Z [39/244] Linking CXX executable libs/platform/dzplatform
+2026-12-03T16:10:37.0000000Z ##[group]Run actions/upload-artifact@v4
+2026-12-03T16:10:38.0000000Z   name: last-test-log-webui
+EOF
+    }
+
+    # ---- 夹具 1：正常 artifact → 快路径（不拉大日志）--------------------------
+    _begin "normal artifact fast path"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests (incl. integration smoke)"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_call "actions/jobs/144394402508/logs"
+    _end
+
+    # ---- 夹具 2：被覆盖的小 artifact（206 B）+ 失败 job → 回退日志命中（AC1）---
+    _begin "overwritten 206B artifact falls back to job log"
+    _f_run_state completed failure
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-webui 206
+    _write_ctest_shell "$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "--- failed tests (job Windows (webui)) ---"
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_out 'failed_step="C++ Tests (shard)"'
+    _want_call "actions/jobs/144396753386/logs"
+    _end
+
+    # ---- 夹具 6d：聚合 job（CI gate）不拉日志（名字与 ci.yml 单源，改名会被 preflight 拦）--
+    _begin "aggregate CI gate job is not scanned"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_job 144408469348 "CI gate (required)" failure "Aggregate upstream conclusions"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_clean_log "$FAKE_GH_JOBLOGS/144408469348.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_no_call "actions/jobs/144408469348/logs"
+    _end
+
+    # ---- 夹具 3：artifact 缺失 → 回退日志（编译错误，AC2）---------------------
+    _begin "missing artifact falls back to job log (compile error)"
+    _f_run_state completed failure
+    _f_job 144396753386 "Windows (webui)" failure "Build (shard C++)"
+    _write_compile_error_log "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "error C2065"
+    _want_out "inconclusive artifact"
+    _end
+
+    # ---- 夹具 4：artifact 与日志都没有证据 → inconclusive + exit 3（AC2）-----
+    _begin "no evidence anywhere -> inconclusive exit 3"
+    _f_run_state completed failure
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-webui 206
+    _write_ctest_shell "$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log"
+    _write_clean_log "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653
+    _want_rc 3
+    _want_out "inconclusive"
+    _end
+
+    # ---- 夹具 5：green run → exit 0（回归：旧版无失败 job 时 exit 1）----------
+    _begin "green run exits 0"
+    _f_run_state completed success
+    _f_run 47445374181
+    _want_rc 0
+    _want_out "no failed jobs"
+    _end
+
+    # ---- 夹具 6：多失败 job，部分被 artifact 覆盖 → 只拉未覆盖的 job 日志 ---------
+    # Linux 的 376 KB artifact 带失败用例（覆盖 Linux job），Windows shard 的 artifact
+    # 是 206 B 空壳（无证据）→ 只回退 Windows。run 47146065653 的真实形态。
+    _begin "multi-failure: covered job skipped, uncovered job log pulled"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests (incl. integration smoke)"
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-linux 376692
+    _f_artifact last-test-log-webui 206
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_ctest_shell "$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_out 'artifact evidence covers job "Linux (GCC Release)"'
+    _want_no_call "actions/jobs/144394402508/logs"
+    _want_call "actions/jobs/144396753386/logs"
+    _end
+
+    # ---- 夹具 6b：多失败 job 全部被 artifact 覆盖 → 仍走快路径（AC：正常 artifact）--
+    _begin "multi-failure: all jobs covered by artifact keeps fast path"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-linux 376692
+    _f_artifact last-test-log-webui 4096
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    cat >"$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log" <<'EOF'
+The following tests FAILED:
+	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast
+EOF
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_no_call "actions/jobs/144394402508/logs"
+    _want_no_call "actions/jobs/144396753386/logs"
+    _end
+
+    # ---- 夹具 6c：同平台多个失败 + 只有平台级 artifact → 无法归属，逐个回退（保守）--
+    # `last-test-log-linux` 只能说明某个 Linux job 红了；两个 Linux 失败无法分辨归属，
+    # 宁可多拉日志也不漏证据（反向：把「平台级 artifact」当成覆盖两个 job 是错的）。
+    _begin "same-platform multi-failure is not over-covered"
+    _f_run_state completed failure
+    _f_job 144394500001 "Linux (libs-rest)" failure "C++ Tests (shard)"
+    _f_job 144394500002 "Linux (sysmon-api)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144394500001.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144394500002.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_call "actions/jobs/144394500001/logs"
+    _want_call "actions/jobs/144394500002/logs"
+    _end
+
+    # ---- 夹具 7：小 artifact 但**有**证据 → 仍走快路径（过小只是疑似，不强制回退）
+    _begin "small artifact with evidence keeps fast path"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_artifact last-test-log-linux 400
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_call "actions/jobs/144394402508/logs"
+    _end
+
+    # ---- 夹具 8：--no-artifact 直接扫 job 日志（不列 artifact）----------------
+    _begin "--no-artifact skips artifact listing"
+    _f_run_state completed failure
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653 --no-artifact
+    _want_rc 1
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_no_call "artifacts"
+    _end
+
+    # ---- 夹具 9：linux-last-test-log-<shard> 前缀也要能匹配（#597 分片命名）----
+    _begin "shard-prefixed artifact name matches"
+    _f_run_state completed failure
+    _f_job 144394500000 "Linux (libs-rest)" failure "C++ Tests (shard)"
+    _f_artifact linux-last-test-log-libs-rest 8000
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/linux-last-test-log-libs-rest/LastTest.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_call "actions/jobs/144394500000/logs"
+    _end
+
+    # ---- 夹具 10：run 未完成且无证据 → exit 2（不假装有结论）----------------
+    _begin "incomplete run without evidence exits 2"
+    _f_run_state in_progress ""
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _write_clean_log "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653
+    _want_rc 2
+    _end
+
+    # ---- 夹具 11：--job 模式直接分析指定 job --------------------------------
+    _begin "--job mode reports failed step and tests"
+    printf '144396753386\tWindows (webui)\tfailure\tC++ Tests (shard)\thttps://example.invalid/job/144396753386\t47146065653\n' \
+        >"$FAKE_GH_JOBMETA/144396753386.tsv"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run --job 144396753386
+    _want_rc 1
+    _want_out 'failed_step="C++ Tests (shard)"'
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _end
+
+    # ---- 夹具 11b：--job --json（回归：finalize 在 --job 模式下也要有 run 字段）--
+    _begin "--job --json reports the run id"
+    printf '144396753386\tWindows (webui)\tfailure\tC++ Tests (shard)\thttps://example.invalid/job/144396753386\t47146065653\n' \
+        >"$FAKE_GH_JOBMETA/144396753386.tsv"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run --job 144396753386 --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["run"] == 47146065653, doc
+assert doc["verdict"] == "failure_evidence", doc
+assert doc["jobs"][0]["failed_step"] == "C++ Tests (shard)", doc
+PY
+    then
+        _fail "--job --json output is not the expected JSON: $(head -c 300 "$tmp/jsonerr" | tr '\n' ' ')"
+    fi
+    _end
+
+    # ---- 夹具 12：--json（AC3）：stdout 必须是可解析 JSON，含 run/job/失败 step/命中行
+    _begin "--json emits machine-readable evidence"
+    _f_run_state completed failure
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-webui 206
+    _write_ctest_shell "$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
+    _f_run 47146065653 --json
+    _want_rc 1
+    if ! python3 - "$tmp/out" <<'PY' 2>"$tmp/jsonerr"
+import json
+import sys
+
+doc = json.load(open(sys.argv[1], encoding="utf-8"))
+assert doc["run"] == 47146065653, doc
+assert doc["verdict"] == "failure_evidence", doc
+assert doc["jobs"][0]["failed_step"] == "C++ Tests (shard)", doc
+assert any("MarketSourceControllerTest" in t for t in doc["failed_tests"]), json.dumps(
+    doc, ensure_ascii=False
+)
+PY
+    then
+        _fail "--json output is not the expected JSON: $(head -c 300 "$tmp/jsonerr" | tr '\n' ' ')"
+    fi
+    _end
+
+    if [ "$fails" -ne 0 ]; then
+        printf 'selftest: %d evidence case(s) failed\n' "$fails" >&2
+        return 1
+    fi
+    return 0
+}
+
+# ---- 参数解析 ---------------------------------------------------------------
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --selftest) SELFTEST=1; shift ;;
         --job) JOB_ID="${2:?--job 需要参数}"; shift 2 ;;
+        --run)
+            TARGET="${2:?--run 需要参数}"
+            shift 2
+            ;;
         --print-full) PRINT_FULL=1; shift ;;
+        --json) JSON=1; shift ;;
         --context) CONTEXT="${2:?--context 需要参数}"; shift 2 ;;
         --refresh) REFRESH=1; shift ;;
         --no-artifact) USE_ARTIFACT=0; shift ;;
@@ -165,9 +783,12 @@ while [ $# -gt 0 ]; do
 done
 
 # --selftest 不联网、不需要 gh：在参数校验之前返回，供 preflight / CI 调用
-if [ "${SELFTEST:-0}" -eq 1 ]; then
-    selftest_pattern
-    exit $?
+if [ "$SELFTEST" -eq 1 ]; then
+    rc=0
+    selftest_pattern || rc=1
+    selftest_evidence || rc=1
+    [ "$rc" -eq 0 ] && printf 'selftest: ci-log evidence fallback ok\n'
+    exit "$rc"
 fi
 
 if [ -z "$TARGET" ] && [ -z "$JOB_ID" ]; then
@@ -177,6 +798,30 @@ fi
 case "$CONTEXT" in
     ''|*[!0-9]*) echo "error: --context must be an integer" >&2; exit 2 ;;
 esac
+if [ "$JSON" -eq 1 ] && [ "$PRINT_FULL" -eq 1 ]; then
+    echo "error: --json and --print-full are mutually exclusive" >&2
+    exit 2
+fi
+
+resolve_python() {
+    local py="${PYTHON:-}"
+    if [ -z "$py" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            py=python3
+        elif command -v python >/dev/null 2>&1; then
+            py=python
+        fi
+    fi
+    [ -n "$py" ] || return 1
+    printf '%s\n' "$py"
+}
+PYTHON_BIN=""
+if [ "$JSON" -eq 1 ]; then
+    PYTHON_BIN="$(resolve_python)" || {
+        echo "error: --json needs python3 (or set PYTHON=/path/to/python)" >&2
+        exit 2
+    }
+fi
 
 GH_BIN="${GH:-gh}"
 if ! command -v "$GH_BIN" >/dev/null 2>&1; then
@@ -200,106 +845,491 @@ if [ "$gh_cache_ok" -eq 0 ] && [ -z "${XDG_CACHE_HOME:-}" ]; then
 fi
 mkdir -p "$OUTDIR" "${XDG_CACHE_HOME:-$HOME/.cache}"
 
+WORK="$(mktemp -d)" || {
+    echo "error: mktemp failed" >&2
+    exit 2
+}
+trap 'rm -rf "$WORK"' EXIT
+: >"$WORK/meta.tsv"
+: >"$WORK/artifacts.tsv"
+: >"$WORK/evidence_artifacts.txt"
+: >"$WORK/jobs.tsv"
+: >"$WORK/matches.tsv"
+: >"$WORK/failed_tests.tsv"
+: >"$WORK/hints.txt"
+
 REPO="$("$GH_BIN" repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null)" || {
     echo "error: cannot resolve repo (run inside the git clone)" >&2
     exit 2
 }
 
-strip_ansi() {
-    sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g'
+# ---- 证据记录 ---------------------------------------------------------------
+
+record_meta() { # <key> <value>
+    printf '%s\t%s\n' "$1" "$2" >>"$WORK/meta.tsv"
 }
 
-# 从一份已落盘日志里打印错误行 + 上下文；没有命中时打末尾 60 行。
-report_log() {
-    local file="$1"
-    local label="$2"
+record_hint() {
+    printf '%s\n' "$1" >>"$WORK/hints.txt"
+}
+
+# ---- 日志扫描 ---------------------------------------------------------------
+
+# 打印失败用例段（agent 的第一落点）；同时写 JSON 用记录。有失败用例返回 0。
+print_failed_tests() { # <file> <label>
+    local file="$1" label="$2" tests line
+    tests="$(extract_failed_tests "$file")"
+    [ -n "$tests" ] || return 1
+    sayf -- '--- failed tests (%s) ---\n' "$label"
+    say "$tests"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        printf '%s\t%s\n' "$label" "$line" >>"$WORK/failed_tests.tsv"
+        SCAN_FAILED=$((SCAN_FAILED + 1))
+    done <<<"$tests"
+    return 0
+}
+
+# 打印错误模式命中块（context 行）；没有命中的类别打末尾 60 行（保留旧行为：无模式
+# 命中时 agent 仍需要一段可读的尾部去判断「是超时/被取消，还是日志截断」）。
+print_error_matches() { # <file> <label>
+    local file="$1" label="$2" block count=0 line
+    block="$(strip_showincludes <"$file" 2>/dev/null |
+        grep -n -B"$CONTEXT" -A"$CONTEXT" -E "$ERROR_PATTERN" | head -n 120 || true)"
+    if [ -n "$block" ]; then
+        sayf -- '--- %s matches (context +/-%s) ---\n' "$label" "$CONTEXT"
+        say "$block"
+    elif [ "$SCAN_FAILED" -eq 0 ]; then
+        sayf -- '--- %s: no known error pattern; last 60 lines ---\n' "$label"
+        strip_showincludes <"$file" 2>/dev/null | norm_stream | tail -n 60 | say_stream
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        count=$((count + 1))
+        if [ "$count" -le "$MAX_JSON_MATCHES" ]; then
+            printf '%s\t%s\n' "$label" "$(norm_line "$line")" >>"$WORK/matches.tsv"
+        fi
+    done < <(strip_showincludes <"$file" 2>/dev/null | grep -E "$ERROR_PATTERN" || true)
+    SCAN_MATCHES=$count
+}
+
+# 扫描一份日志（artifact 文件或 job 日志）：先失败用例段，再错误模式命中。
+# 结果计数放 SCAN_MATCHES / SCAN_FAILED；不在这里判定退出码。
+scan_log() { # <file> <label>
+    local file="$1" label="$2"
+    SCAN_MATCHES=0
+    SCAN_FAILED=0
     if [ "$PRINT_FULL" -eq 1 ]; then
-        cat "$file"
-        return 0
+        sayf -- '--- %s (full) ---\n' "$label"
+        [ "$JSON" -eq 1 ] || cat "$file"
     fi
-    local matches
-    # 先滤 showIncludes 再取窗口：否则窗口被 include 树吃掉，真根因落在 120 行之外。
-    matches=$(strip_showincludes <"$file" |
-              grep -n -B"$CONTEXT" -A"$CONTEXT" -E "$ERROR_PATTERN" | head -n 120 || true)
-    if [ -n "$matches" ]; then
-        printf -- '--- %s matches (context +/-%s) ---\n' "$label" "$CONTEXT"
-        printf '%s\n' "$matches"
-    else
-        printf -- '--- %s: no known error pattern; last 60 lines ---\n' "$label"
-        strip_showincludes <"$file" | tail -n 60
-    fi
+    print_failed_tests "$file" "$label"
+    print_error_matches "$file" "$label"
 }
 
-fetch_job() {
-    local job_id="$1"
-    local name="${2:-}"
-    local out="$OUTDIR/job-${job_id}.log"
-    local err="$OUTDIR/job-${job_id}.err"
-    if [ "$REFRESH" -eq 0 ] && [ -s "$out" ]; then
-        echo "reuse: $out ($(wc -c <"$out") bytes) job=${name:-$job_id}"
-        report_log "$out" "job $job_id ${name:+($name)}"
+# ---- artifact 快路径 --------------------------------------------------------
+
+# 列出并扫描 artifact。有失败证据返回 0；否则返回 1 并把原因写进 ARTIFACT_REASON。
+# #597 起 artifact 名带分片后缀，且 Linux 侧命名是 `linux-last-test-log-<shard>` /
+# `linux-smoke-last-test-log` —— 旧的 `^前缀` 匹配只能取到 Windows 分片，这里改成
+# `(^|-)前缀(-|$)`，把两种前缀都收进来（否则又退化成拉 14 MB 日志）。
+analyze_artifacts() {
+    local meta names name bytes dir art_files art_matches art_failed f
+    meta="$("$GH_BIN" api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" \
+        --jq '.artifacts[] | select(.expired == false) | "\(.name)\t\(.size_in_bytes)"' 2>/dev/null)" || {
+        ARTIFACT_REASON="cannot list artifacts"
+        return 1
+    }
+    names="$(printf '%s\n' "$meta" |
+        awk -F'\t' -v re="(^|-)${ARTIFACT}(-|\$)" 'NF && $1 ~ re { printf "%s\t%s\n", $1, $2 }')"
+    if [ -z "$names" ]; then
+        ARTIFACT_REASON="no artifact matching '$ARTIFACT'"
+        return 1
+    fi
+    ARTIFACT_COUNT=0
+    ARTIFACT_BYTES=0
+    ARTIFACT_MATCHES=0
+    ARTIFACT_FAILED=0
+    while IFS=$'\t' read -r name bytes; do
+        [ -n "$name" ] || continue
+        case "$bytes" in ''|*[!0-9]*) bytes=0 ;; esac
+        ARTIFACT_COUNT=$((ARTIFACT_COUNT + 1))
+        ARTIFACT_BYTES=$((ARTIFACT_BYTES + bytes))
+        dir="$OUTDIR/run-${RUN_ID}-artifact/$name"
+        if [ "$REFRESH" -eq 0 ] && [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+            say "reuse artifact: $name ($bytes bytes) -> $dir"
+        else
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            if "$GH_BIN" run download "$RUN_ID" --name "$name" --dir "$dir" >/dev/null 2>&1; then
+                say "artifact: $name ($bytes bytes) -> $dir"
+            else
+                note "note: artifact '$name' download failed (expired?); will fall back to job logs"
+                printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" 0 0 >>"$WORK/artifacts.tsv"
+                continue
+            fi
+        fi
+        art_files=0
+        art_matches=0
+        art_failed=0
+        while IFS= read -r f; do
+            art_files=$((art_files + 1))
+            scan_log "$f" "artifact $name/$(basename "$f")"
+            art_matches=$((art_matches + SCAN_MATCHES))
+            art_failed=$((art_failed + SCAN_FAILED))
+        done < <(find "$dir" -type f | sort)
+        ARTIFACT_MATCHES=$((ARTIFACT_MATCHES + art_matches))
+        ARTIFACT_FAILED=$((ARTIFACT_FAILED + art_failed))
+        printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" "$art_files" "$art_matches" >>"$WORK/artifacts.tsv"
+        # 记录证据 artifact 名：回退判定时用来判断失败 job 是否已被覆盖（见
+        # job_covered_by_artifact）。无证据的 artifact（206 B 空壳）不进这份清单。
+        if [ $((art_matches + art_failed)) -gt 0 ]; then
+            printf '%s\n' "$name" >>"$WORK/evidence_artifacts.txt"
+        fi
+    done <<<"$names"
+    if [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -gt 0 ]; then
         return 0
     fi
-    if ! "$GH_BIN" api "repos/${REPO}/actions/jobs/${job_id}/logs" \
+    if [ "$ARTIFACT_BYTES" -lt "$MIN_ARTIFACT_BYTES" ]; then
+        ARTIFACT_REASON="artifact too small (${ARTIFACT_BYTES} B < ${MIN_ARTIFACT_BYTES} B): likely overwritten by a later upload step"
+    else
+        ARTIFACT_REASON="artifact has no known error pattern"
+    fi
+    say "inconclusive artifact: $ARTIFACT_REASON"
+    return 1
+}
+
+# ---- jobs API / job 日志 ----------------------------------------------------
+
+# 取 run 的 job 元数据（一次 API），失败 job 写进 FAILED_JOB_LINES。
+# 中间格式（与 gh --jq 输出一致，selftest 夹具同形）：
+#   id \t name \t state \t failed_step \t html_url
+# API 失败时 JOBS_API_RC 非 0（调用方按环境错误 exit 2，别把「读不到」当成「没有失败 job」）。
+load_failed_jobs() {
+    FAILED_JOB_LINES=()
+    JOBS_API_RC=0
+    local out="$WORK/jobs-api.tsv" id name state step url
+    "$GH_BIN" api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
+        --jq '.jobs[] | [ .id, .name, (.conclusion // .status), ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first // "-"), (.html_url // "-") ] | @tsv' \
+        >"$out" 2>/dev/null || JOBS_API_RC=$?
+    [ "$JOBS_API_RC" -eq 0 ] || return 0
+    while IFS=$'\t' read -r id name state step url; do
+        [ -n "$id" ] || continue
+        case "$state" in
+            failure|cancelled|timed_out)
+                FAILED_JOB_LINES+=("$id"$'\t'"$name"$'\t'"$state"$'\t'"${step:--}"$'\t'"${url:--}")
+                ;;
+        esac
+    done <"$out"
+}
+
+# 聚合 job（ci-gate）是「上游一红它必红」的汇总 job：自身没有 artifact、日志里只有
+# `ci-gate: FAILED (n mismatch(es))`，回退时跳过（失败 step 已在 summary 里给出）。
+# 名字默认值与 ci.yml 的 ci-gate.name 单源由 check_ci_gate_wiring.py 机械校验。
+is_meta_failed_job() {
+    [ "$1" = "$META_JOB_NAME" ]
+}
+
+print_failed_jobs_summary() {
+    local line id name state step url count=0
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        count=$((count + 1))
+    done
+    say "failed jobs in run $RUN_ID: $count"
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        say "  $name | state=$state | failed_step=\"$step\" | $url"
+    done
+}
+
+# job 的失败证据是否已被某个 evidence artifact 覆盖（覆盖 = 不必再拉该 job 的大日志）。
+# 判据（保守：宁可多拉一份日志，也不把未覆盖的失败 job 认成已覆盖）：
+#   1) evidence artifact 名去掉 artifact 前缀后的**区分性 token**（去掉 last/test/log 与
+#      平台名）出现在 job 名里：`last-test-log-webui` ↔ `Windows (webui)`、
+#      `linux-last-test-log-libs-rest` ↔ `Linux (libs-rest)`、`last-test-log-smoke` ↔
+#      `Linux smoke (integration)`；
+#   2) artifact 只剩平台名（`last-test-log-linux` ↔ `Linux (GCC Release)`）时，仅当该
+#      平台**只有 1 个**失败 job 才算覆盖——多个同平台失败分辨不出归属，逐个拉。
+job_covered_by_artifact() { # <job-name> <same-platform-failed-count>
+    local job="$1" same_platform="$2" art tokens t
+    [ -s "$WORK/evidence_artifacts.txt" ] || return 1
+    local lower_job
+    lower_job="$(printf '%s' "$job" | tr '[:upper:]' '[:lower:]')"
+    while IFS= read -r art; do
+        [ -n "$art" ] || continue
+        tokens="$(printf '%s' "$art" | tr '[:upper:]' '[:lower:]' |
+            tr -cs 'a-z0-9' '\n' | grep -vxE 'last|test|log' || true)"
+        local meaningful=0 platform_ok=0
+        while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            case "$t" in
+                linux|windows)
+                    case "$lower_job" in
+                        "${t}"*) platform_ok=1 ;;
+                    esac
+                    continue
+                    ;;
+            esac
+            meaningful=1
+            if printf '%s' "$lower_job" | tr -cs 'a-z0-9' '\n' | grep -qxF -- "$t"; then
+                return 0
+            fi
+        done <<<"$tokens"
+        if [ "$meaningful" -eq 0 ] && [ "$platform_ok" -eq 1 ] && [ "$same_platform" -eq 1 ]; then
+            return 0
+        fi
+    done <"$WORK/evidence_artifacts.txt"
+    return 1
+}
+
+# 决定哪些失败 job 需要回退拉日志：未被 artifact 证据覆盖的。聚合 job 写进 jobs.tsv
+# （log=-，保持 --json 的 jobs 全集）但不拉日志。
+build_fallback_job_list() {
+    FALLBACK_JOB_LINES=()
+    local line id name state step url platform
+    local linux_failed=0 windows_failed=0
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        is_meta_failed_job "$name" && continue
+        case "$name" in
+            Linux*) linux_failed=$((linux_failed + 1)) ;;
+            Windows*) windows_failed=$((windows_failed + 1)) ;;
+        esac
+    done
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        if is_meta_failed_job "$name"; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$state" "$step" "-" 0 >>"$WORK/jobs.tsv"
+            continue
+        fi
+        platform=0
+        case "$name" in
+            Linux*) platform="$linux_failed" ;;
+            Windows*) platform="$windows_failed" ;;
+        esac
+        if job_covered_by_artifact "$name" "$platform"; then
+            say "artifact evidence covers job \"$name\"; skipping its job log"
+            continue
+        fi
+        FALLBACK_JOB_LINES+=("$line")
+    done
+}
+
+# 下载（或复用）job 日志并剥 ANSI；返回非 0 表示拉取失败（不在这里决定退出码）。
+fetch_job_log() { # <job-id> <name>
+    local id="$1" name="$2"
+    local out="$OUTDIR/job-${id}.log"
+    local err="$OUTDIR/job-${id}.err"
+    if [ "$REFRESH" -eq 0 ] && [ -s "$out" ]; then
+        say "reuse log: $out ($(wc -c <"$out") bytes) job=${name:-$id}"
+        return 0
+    fi
+    if ! "$GH_BIN" api "repos/${REPO}/actions/jobs/${id}/logs" \
         --allow-escape-sequences >"$out" 2>"$err"; then
-        echo "error: fetch job $job_id failed: $(head -n 1 "$err" 2>/dev/null)" >&2
+        note "note: fetch job $id failed: $(head -n 1 "$err" 2>/dev/null)"
         return 1
     fi
     strip_ansi <"$out" >"${out}.tmp" && mv "${out}.tmp" "$out"
     local size
     size=$(wc -c <"$out")
-    echo "saved: $out ($size bytes) job=${name:-$job_id}"
+    say "saved: $out ($size bytes) job=${name:-$id}"
     if [ "$size" -ge "$MAX_BYTES" ]; then
-        echo "note: log is large (${size} bytes); artifact '$ARTIFACT' is usually ~200KB when present" >&2
+        note "note: log is large (${size} bytes); artifact '$ARTIFACT' is usually ~200KB when present"
     fi
-    report_log "$out" "job $job_id ${name:+($name)}"
+    return 0
 }
 
-# 尝试用失败 run 的测试 artifact 定位；成功返回 0（已打印），无 artifact 返回 1。
-#
-# #597：Windows job 按模块分成多个分片，每个分片上传的 artifact 名带 `-<shard>` 后缀
-# （`last-test-log-webui` 等）——`upload-artifact@v4` 在同一 run 内不允许重名，所以
-# 无法沿用无后缀的单一名字。这里按**前缀**匹配并下载所有命中项：一个 run 里可能有
-# 多个分片失败，全部取下来才能定位到真正红的那些。无后缀的旧名字仍然精确匹配。
-fetch_artifact() {
-    local run_id="$1"
-    local dir="$OUTDIR/run-${run_id}-artifact"
-    if [ "$REFRESH" -eq 0 ] && [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
-        echo "reuse artifact: $dir"
-    else
-        rm -rf "$dir"
-        mkdir -p "$dir"
-        # 列出该 run 的全部 artifact 名，取匹配前缀的那些
-        local names
-        names="$("$GH_BIN" api "repos/${REPO}/actions/runs/${run_id}/artifacts" \
-            --jq '.artifacts[].name' 2>/dev/null | grep -E "^${ARTIFACT}(-|$)" || true)"
-        if [ -z "$names" ]; then
-            return 1
+# 回退路径：逐个未覆盖的失败 job 打印失败 step → 拉日志 → 扫失败用例段与错误模式。
+scan_failed_job_logs() {
+    local line id name state step url out
+    for line in "${FALLBACK_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        say ""
+        say "--- job $name (failed step: \"$step\") ---"
+        if ! fetch_job_log "$id" "$name"; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$state" "$step" "fetch-failed" 0 >>"$WORK/jobs.tsv"
+            continue
         fi
-        local got=0 n
-        while IFS= read -r n; do
-            [ -z "$n" ] && continue
-            if "$GH_BIN" run download "$run_id" --name "$n" --dir "$dir" >/dev/null 2>&1; then
-                echo "artifact: '$n' -> $dir"
-                got=1
-            fi
-        done <<< "$names"
-        [ "$got" -eq 1 ] || return 1
-    fi
-    local found=0
-    local f
-    while IFS= read -r f; do
-        found=1
-        report_log "$f" "artifact $(basename "$f")"
-    done < <(find "$dir" -type f | sort)
-    [ "$found" -eq 1 ] && return 0
-    return 1
+        out="$OUTDIR/job-${id}.log"
+        scan_log "$out" "job $name"
+        JOB_MATCHES=$((JOB_MATCHES + SCAN_MATCHES))
+        JOB_FAILED=$((JOB_FAILED + SCAN_FAILED))
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$state" "$step" "$out" "$SCAN_MATCHES" >>"$WORK/jobs.tsv"
+    done
 }
+
+# ---- 收尾：JSON / 退出码 ----------------------------------------------------
+
+# --json 输出：run/job/失败 step/命中行（ticket AC），供 agent 直接消费。
+# 中间文件由本脚本写入，python 只做转义与结构组装（不用 jq，避免多一个依赖）。
+emit_json() { # <verdict> <artifact-source:0|1> <job-source:0|1>
+    local verdict="$1" from_artifact="$2" from_job="$3"
+    "$PYTHON_BIN" - "$WORK" "$verdict" "$from_artifact" "$from_job" <<'PY'
+import json
+import pathlib
+import sys
+
+work = pathlib.Path(sys.argv[1])
+verdict = sys.argv[2]
+from_artifact = sys.argv[3] == "1"
+from_job = sys.argv[4] == "1"
+
+
+def read_rows(name, ncols):
+    rows = []
+    path = work / name
+    if not path.is_file():
+        return rows
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        parts += [""] * (ncols - len(parts))
+        rows.append(parts[:ncols])
+    return rows
+
+
+meta = dict(read_rows("meta.tsv", 2))
+artifact_rows = read_rows("artifacts.tsv", 4)
+jobs = []
+for jid, name, state, step, log, matches in read_rows("jobs.tsv", 6):
+    jobs.append(
+        {
+            "id": int(jid) if jid.isdigit() else jid,
+            "name": name,
+            "state": state,
+            "failed_step": step,
+            "log": log,
+            "matches": int(matches) if matches.isdigit() else 0,
+        }
+    )
+sources = []
+if from_artifact:
+    sources.append("artifact")
+if from_job:
+    sources.append("job_log")
+doc = {
+    "run": int(meta["run"]) if meta.get("run", "").isdigit() else meta.get("run"),
+    "status": meta.get("status", ""),
+    "conclusion": meta.get("conclusion", ""),
+    "verdict": verdict,
+    "sources": sources,
+    "inconclusive_reason": meta.get("inconclusive_reason") or None,
+    "artifact": {
+        "count": int(meta.get("artifact_count", "0") or 0),
+        "bytes": int(meta.get("artifact_bytes", "0") or 0),
+        "min_bytes": int(meta.get("min_artifact_bytes", "0") or 0),
+        "reason": meta.get("artifact_reason") or None,
+        "files": [
+            {
+                "name": name,
+                "bytes": int(nbytes) if nbytes.isdigit() else 0,
+                "files": int(nfiles) if nfiles.isdigit() else 0,
+                "matches": int(nmatches) if nmatches.isdigit() else 0,
+            }
+            for name, nbytes, nfiles, nmatches in artifact_rows
+        ],
+    },
+    "jobs": jobs,
+    "failed_tests": [t for _src, t in read_rows("failed_tests.tsv", 2)],
+    "matches": [{"source": src, "line": line} for src, line in read_rows("matches.tsv", 2)],
+    "hints": [
+        line
+        for line in (work / "hints.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+        if line
+    ]
+    if (work / "hints.txt").is_file()
+    else [],
+}
+print(json.dumps(doc, ensure_ascii=False, indent=2))
+PY
+}
+
+# 打印结论 + 退出码。--json 时只输出 JSON；human 模式输出 inconclusive 说明与 hints。
+finalize() { # <rc> <verdict>
+    local rc="$1" verdict="$2"
+    record_meta run "$RUN_ID"
+    record_meta status "$RUN_STATUS"
+    record_meta conclusion "$RUN_CONCLUSION"
+    record_meta artifact_count "$ARTIFACT_COUNT"
+    record_meta artifact_bytes "$ARTIFACT_BYTES"
+    record_meta min_artifact_bytes "$MIN_ARTIFACT_BYTES"
+    record_meta artifact_reason "$ARTIFACT_REASON"
+    record_meta inconclusive_reason "$INCONCLUSIVE_REASON"
+    record_meta verdict "$verdict"
+    if [ "$verdict" = "inconclusive" ]; then
+        record_hint "no failure evidence found; pass --print-full to dump a log, or --refresh to re-fetch"
+        if [ "$ARTIFACT_REASON" != "" ]; then
+            record_hint "artifact: $ARTIFACT_REASON"
+        fi
+        if [ "$INCONCLUSIVE_REASON" != "" ]; then
+            record_hint "reason: $INCONCLUSIVE_REASON"
+        fi
+        record_hint "the run may have been cancelled/timed out before writing test logs"
+    fi
+    if [ "$JSON" -eq 1 ]; then
+        local from_artifact=0 from_job=0
+        [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -gt 0 ] && from_artifact=1
+        [ $((JOB_MATCHES + JOB_FAILED)) -gt 0 ] && from_job=1
+        emit_json "$verdict" "$from_artifact" "$from_job" || return 2
+    else
+        if [ "$verdict" = "inconclusive" ]; then
+            say ""
+            say "ci-log: inconclusive - no failure evidence found for run ${RUN_ID:-$JOB_ID}"
+            [ "$ARTIFACT_REASON" != "" ] && say "  artifact: $ARTIFACT_REASON"
+            [ "$INCONCLUSIVE_REASON" != "" ] && say "  reason: $INCONCLUSIVE_REASON"
+            say "hint: pass --print-full to dump a log, or --refresh to re-fetch"
+            say "hint: the run may have been cancelled/timed out before writing test logs"
+        fi
+    fi
+    return "$rc"
+}
+
+# ---- 单 job 模式 ------------------------------------------------------------
 
 if [ -n "$JOB_ID" ]; then
-    fetch_job "$JOB_ID" || exit 1
-    exit 0
+    case "$JOB_ID" in
+        ''|*[!0-9]*) echo "error: --job must be a numeric job id" >&2; exit 2 ;;
+    esac
+    JOB_META="$("$GH_BIN" api "repos/${REPO}/actions/jobs/${JOB_ID}" \
+        --jq '[ .id, .name, (.conclusion // .status), ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first // "-"), (.html_url // "-"), (.run_id // "") ] | @tsv' 2>/dev/null)" || JOB_META=""
+    if [ -z "$JOB_META" ]; then
+        echo "error: cannot read job $JOB_ID" >&2
+        exit 2
+    fi
+    IFS=$'\t' read -r _jid JOB_NAME JOB_STATE JOB_STEP JOB_URL RUN_ID <<<"$JOB_META"
+    RUN_STATUS="completed"
+    RUN_CONCLUSION="$JOB_STATE"
+    say "job $JOB_ID: name=\"$JOB_NAME\" state=$JOB_STATE failed_step=\"$JOB_STEP\" $JOB_URL"
+    if [ "$JOB_STATE" = "success" ]; then
+        say "job $JOB_ID is success; nothing failed"
+        finalize 0 green
+        exit $?
+    fi
+    if ! fetch_job_log "$JOB_ID" "$JOB_NAME"; then
+        echo "error: cannot fetch logs for job $JOB_ID" >&2
+        exit 2
+    fi
+    scan_log "$OUTDIR/job-${JOB_ID}.log" "job $JOB_NAME"
+    JOB_MATCHES=$SCAN_MATCHES
+    JOB_FAILED=$SCAN_FAILED
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$JOB_ID" "$JOB_NAME" "$JOB_STATE" "$JOB_STEP" \
+        "$OUTDIR/job-${JOB_ID}.log" "$SCAN_MATCHES" >>"$WORK/jobs.tsv"
+    if [ $((JOB_MATCHES + JOB_FAILED)) -gt 0 ]; then
+        finalize 1 failure_evidence
+        exit $?
+    fi
+    INCONCLUSIVE_REASON="job $JOB_ID log has no failure evidence"
+    finalize 3 inconclusive
+    exit $?
 fi
+
+# ---- run 模式 ---------------------------------------------------------------
 
 # 允许传 run URL；取最后一段数字作为 run id
 RUN_ID="${TARGET##*/}"
@@ -310,38 +1340,73 @@ case "$RUN_ID" in
         ;;
 esac
 
-STATUS="$("$GH_BIN" run view "$RUN_ID" --json status --jq .status 2>/dev/null || true)"
-if [ -n "$STATUS" ] && [ "$STATUS" != "completed" ]; then
-    echo "ci-log: run $RUN_ID is still $STATUS; failed-job logs may be incomplete" >&2
-fi
-
-if [ "$USE_ARTIFACT" -eq 1 ] && fetch_artifact "$RUN_ID"; then
-    exit 0
-fi
-
-if [ -n "$STATUS" ] && [ "$STATUS" != "completed" ] && [ "$FORCE" -eq 0 ]; then
-    echo "error: run $RUN_ID is still $STATUS and no '$ARTIFACT' artifact is available" >&2
-    echo "hint: wait for it to finish (./scripts/wait-ci.sh --run $RUN_ID), then rerun with --refresh" >&2
-    echo "hint: or pass --force to try downloading partial failed-job logs now" >&2
+STATUS_LINE="$("$GH_BIN" run view "$RUN_ID" --json status,conclusion \
+    --jq '[.status, (.conclusion // "")] | @tsv' 2>/dev/null)" || STATUS_LINE=""
+if [ -z "$STATUS_LINE" ]; then
+    echo "error: cannot read run $RUN_ID (invalid id or API error)" >&2
     exit 2
 fi
-
-mapfile -t FAILED < <(
-    "$GH_BIN" run view "$RUN_ID" --json jobs \
-        --jq '.jobs[] | select(.conclusion=="failure" or .conclusion=="cancelled" or .conclusion=="timed_out") | "\(.databaseId)\t\(.name)"' 2>/dev/null
-)
-
-if [ "${#FAILED[@]}" -eq 0 ]; then
-    echo "no failed jobs in run $RUN_ID (green, still running, or logs not ready)"
-    echo "hint: run may still be in progress; wait for completion first"
-    exit 1
+IFS=$'\t' read -r RUN_STATUS RUN_CONCLUSION <<<"$STATUS_LINE"
+RUN_CONCLUSION="${RUN_CONCLUSION:-}"
+if [ "$RUN_STATUS" != "completed" ]; then
+    note "ci-log: run $RUN_ID is still $RUN_STATUS; failed-job logs may be incomplete"
 fi
 
-rc=0
-for entry in "${FAILED[@]}"; do
-    job_id=""
-    job_name=""
-    IFS=$'\t' read -r job_id job_name <<<"$entry"
-    fetch_job "$job_id" "$job_name" || rc=1
-done
-exit "$rc"
+load_failed_jobs
+if [ "$JOBS_API_RC" -ne 0 ]; then
+    echo "error: cannot list jobs for run $RUN_ID (gh api exit $JOBS_API_RC)" >&2
+    exit 2
+fi
+if [ "${#FAILED_JOB_LINES[@]}" -eq 0 ]; then
+    if [ "$RUN_STATUS" = "completed" ] && [ "$RUN_CONCLUSION" = "success" ]; then
+        say "no failed jobs in run $RUN_ID (conclusion=success)"
+        finalize 0 green
+        exit $?
+    fi
+    if [ "$RUN_STATUS" != "completed" ] && [ "$FORCE" -eq 0 ]; then
+        echo "error: run $RUN_ID is still $RUN_STATUS and has no failed jobs yet" >&2
+        echo "hint: wait for it to finish (./scripts/wait-ci.sh --run $RUN_ID), then rerun with --refresh" >&2
+        echo "hint: or pass --force to try downloading partial logs now" >&2
+        exit 2
+    fi
+    INCONCLUSIVE_REASON="no failed jobs in run (conclusion=${RUN_CONCLUSION:-unknown})"
+    say "no failed jobs in run $RUN_ID (conclusion=${RUN_CONCLUSION:-unknown})"
+    finalize 3 inconclusive
+    exit $?
+fi
+
+# 1) artifact 快路径：artifact 证据**覆盖到的 job** 不拉大日志，#618 审查后按 job 判定
+#    （`last-test-log-webui` ↔ `Windows (webui)`），而不是「多失败 job 一律拉全量」。
+if [ "$USE_ARTIFACT" -eq 1 ]; then
+    analyze_artifacts || true
+else
+    ARTIFACT_REASON="--no-artifact"
+fi
+
+# 2) 失败 step 名先给出来（jobs API 秒级）；再算哪些 job 的失败证据没被 artifact 覆盖
+print_failed_jobs_summary
+build_fallback_job_list
+
+if [ "${#FALLBACK_JOB_LINES[@]}" -gt 0 ]; then
+    if [ "$RUN_STATUS" != "completed" ] && [ "$FORCE" -eq 0 ]; then
+        echo "error: run $RUN_ID is still $RUN_STATUS and no artifact evidence is available" >&2
+        echo "hint: wait for it to finish (./scripts/wait-ci.sh --run $RUN_ID), then rerun with --refresh" >&2
+        echo "hint: or pass --force to try downloading partial failed-job logs now" >&2
+        exit 2
+    fi
+    if [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -eq 0 ]; then
+        say "inconclusive artifact, falling back to failed job logs: ${ARTIFACT_REASON:-artifact has no failure evidence}"
+    else
+        say "falling back to job logs for ${#FALLBACK_JOB_LINES[@]} failed job(s) without artifact evidence"
+    fi
+    scan_failed_job_logs
+fi
+
+if [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED + JOB_MATCHES + JOB_FAILED)) -gt 0 ]; then
+    finalize 1 failure_evidence
+    exit $?
+fi
+
+INCONCLUSIVE_REASON="failed job logs contain no known error pattern"
+finalize 3 inconclusive
+exit $?

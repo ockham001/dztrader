@@ -38,6 +38,9 @@
   W8  ci.yml 里的每个 job 要么在 `ci-gate.needs` 内，要么在 `ALLOWED_NON_GATED_JOBS`
       白名单里 —— 否则新增的验证 job 完全不进判定且所有守卫全绿（#596 复审 W-2
       实测的第二个 fail-open 入口）。
+  W9  `scripts/ci-log.sh` 的聚合 job 名默认值（`CI_LOG_META_JOB`）== `ci-gate.name`
+      —— ci-log 回退扫 job 日志时用它跳过聚合 job（它没有 artifact / 没有根因）。
+      这是 ci-gate name 的**第 4 处**出现；改名漏改会让跳过逻辑静默失效（#618 审查）。
 
 ## 用法
 
@@ -57,6 +60,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_YML = ".github/workflows/ci.yml"
 RULESET_JSON = ".github/rulesets/main-protection.json"
+CI_LOG_SH = "scripts/ci-log.sh"
 
 # 存在于 ci.yml 但**有意不参与** PR 门禁的 job（W8）。
 # 加 job 时必须在这里显式登记，或被纳入 ci_gate.GATED_JOBS —— 二选一，不能默默存在。
@@ -353,12 +357,39 @@ def evaluate(ci: dict, ruleset: dict, gated: tuple[str, ...]) -> list[str]:
     return findings
 
 
+def _meta_job_name_from_ci_log(text: str) -> str | None:
+    """从 ci-log.sh 取聚合 job 名默认值（`META_JOB_NAME="${CI_LOG_META_JOB:-<name>}"`）。
+
+    纯函数（文本进、值出），selftest 直接喂样本文本——与 `evaluate` 同一理由：测试与
+    生产跑同一份解析逻辑，避免「自测另写一份」导致改坏后仍绿（#596 复审 W-3 教训）。
+    """
+    import re
+
+    match = re.search(r'^META_JOB_NAME="\$\{CI_LOG_META_JOB:-(.+?)\}"', text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
 def check(root: Path) -> list[str]:
     """IO 包装：读文件 → parse → evaluate。"""
     ci = parse_ci(_load_ci_text(root / CI_YML))
     ruleset = _load_ruleset(root / RULESET_JSON)
     gated = _gated_jobs_from_script(root / "scripts" / "ci_gate.py")
-    return evaluate(ci, ruleset, gated)
+    findings = evaluate(ci, ruleset, gated)
+    # W9：ci-log.sh 的聚合 job 名默认值必须与 ci-gate name 一致（第 4 处拷贝）。
+    meta_name = _meta_job_name_from_ci_log(_load_ci_text(root / CI_LOG_SH))
+    gate_name = ci["gate_name"] or ""
+    if meta_name is None:
+        findings.append(
+            f"{CI_LOG_SH}: missing META_JOB_NAME default "
+            "(the aggregate-job skip in ci-log would silently disable)"
+        )
+    elif gate_name and meta_name != gate_name:
+        findings.append(
+            f"{CI_LOG_SH}: META_JOB_NAME {meta_name!r} != {CI_YML} ci-gate name "
+            f"{gate_name!r} (rename one without the other silently disables the "
+            "aggregate-job skip in ci-log's job-log fallback)"
+        )
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -520,6 +551,21 @@ def _selftest() -> int:
         expect("parse: raises on no jobs", False, "no RuntimeError")
     except RuntimeError:
         expect("parse: raises on no jobs", True)
+
+    # W9 的解析函数：ci-log.sh 只允许一种默认值形态；改名/删默认值都要能被解析出差异。
+    expect(
+        "W9: parse meta job name",
+        _meta_job_name_from_ci_log(
+            'MAX_BYTES=1\nMETA_JOB_NAME="${CI_LOG_META_JOB:-CI gate (required)}"\n'
+        )
+        == "CI gate (required)",
+    )
+    expect("W9: missing meta job name", _meta_job_name_from_ci_log("MAX_BYTES=1\n") is None)
+    expect(
+        "W9: parse a renamed meta job",
+        _meta_job_name_from_ci_log('META_JOB_NAME="${CI_LOG_META_JOB:-My Gate}"\n')
+        == "My Gate",
+    )
 
     if failures:
         print("check_ci_gate_wiring selftest FAILED:", file=sys.stderr)

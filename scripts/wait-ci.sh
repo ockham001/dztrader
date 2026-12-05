@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# wait-ci.sh — 静默等待 GitHub CI，只在状态变化时输出
+# wait-ci.sh — 静默等待 GitHub CI，只在状态变化时输出（**等 CI 的唯一入口**，#618）
 #
 # 避免 gh run watch 每次刷新把整棵 job 树刷进上下文；失败时只打印失败项和链接。
 # **本仓 CI 的触发条件**：ci.yml 只在 `pull_request` 与 push 到 `main` 时运行；
@@ -8,28 +8,51 @@
 #
 # 用法:
 #   ./scripts/wait-ci.sh <pr-number>          # 等 PR checks（推荐；closeout §4）
-#   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的最新 run（无 run 时 ~180s 失败）
-#   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run
-#   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的最新 run（main 合并后用）
+#   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的 ci.yml run（无 run 时 ~180s 失败）
+#   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run（唯一允许等非 ci.yml workflow 的入口）
+#   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的 ci.yml run（main 合并后用）
 #   以上均可加 --interval <seconds>（默认 60）、--fail-on-cancel（把 cancelled 当失败）
+#
+#   ./scripts/wait-ci.sh --pr <n> --new-run   # **push 竞态**：只等「目标 head commit 的 ci.yml
+#                                             # run」。--pr 取 PR headRefOid、--branch 取远端分支
+#                                             # head，因此不会命中上一个 commit 的旧 run（刚 push
+#                                             # 就查时 --pr 可能还看到旧 run 的 checks）。
+#                                             # 同一 commit 可能触发多个 workflow（ci.yml /
+#                                             # docs.yml / pr-body），**必须按 workflow 过滤**
+#                                             # 否则会命中「Docs」run 误报结论（#618 审查）。
+#                                             # --sha 本身已精确，--new-run 为 no-op。
+#                                             # 等非 ci.yml workflow 用 --run 显式指定。
 #
 #   ./scripts/wait-ci.sh --rerun-failed --pr <n>
 #                                             # 等该 PR 的 run 结束后只重跑失败 job，
 #                                             # 然后再等绿色（见下方「为什么需要」）
 #   ./scripts/wait-ci.sh --status --pr <n>    # **单次快照**，立即返回：
 #                                             # 0 绿 / 1 红（打印失败 job）/ 2 无 run 或错误 / 3 仍在跑
+#   ./scripts/wait-ci.sh --status --jobs --pr <n>
+#                                             # 同上的单次快照 + **逐 job 明细**（#618）：
+#                                             # name / status / conclusion / 起止耗时 /
+#                                             # 当前 step（in_progress）/ 失败 step。
+#                                             # 失败 job 附 ./scripts/ci-log.sh 提示。
+#                                             # **不要再手写 `gh api runs/<id>/jobs` 轮询**。
+#   ./scripts/wait-ci.sh <pr> --jobs          # 等待模式下的 --jobs：失败时才打印逐 job 明细
 #
 # 为什么需要 --status（复盘 #158-#161 → #192）：等待期间在会话里 `sleep N` 再查 gh 是纯浪费
 # （#159/#160 各 6 次、共约 13 分钟）。DSH 下正确的做法是：等待进程用宿主的后台作业跑
 # （`run_in_background`），拿结论时用 `--status` 快速查一次；宿主的 shell 会回收直接 fork
 # 的孙进程，所以本脚本不提供 `--detach`（实测 setsid 子进程在工具调用结束即被杀）。
 #
+# 为什么需要 --new-run / --status --jobs（复盘 #618）：CI 专题会话里手写轮询 91 条
+# （`gh api runs/<id>/jobs`、`gh pr checks` + sleep）是用量的 7 倍于 wait-ci，9 个手写循环
+# 合计 109 分钟；根因是 wait-ci 没有「job 级单次快照」，想看「哪个 job 慢/红、卡在哪个 step」
+# 只能手写 API。**等 CI 只允许本脚本**（AGENTS §五 / ticket-closeout §8）。
+#
 # 环境变量:
 #   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
 #   WAIT_CI_TIMEOUT           总超时秒数（默认 3600）
 #   WAIT_CI_INTERVAL          轮询间隔秒数（默认 60；--interval 覆盖）
-#   WAIT_CI_APPEAR_TIMEOUT    等 run 出现的超时秒数（默认 180；用于 --sha/--branch）
+#   WAIT_CI_APPEAR_TIMEOUT    等 run 出现的超时秒数（默认 180；用于 --sha/--branch/--new-run）
 #   WAIT_CI_HEARTBEAT         心跳输出间隔秒数（默认 300；长时间等待时提示仍在等）
+#   WAIT_CI_WORKFLOW          按 commit/branch 解析 run 时只认的 workflow（默认 ci.yml）
 #
 # 退出码: 0=全部通过, 1=有失败（--fail-on-cancel 时取消也算）, 2=超时/无 run/参数或环境错误,
 #         3=仅 --status 下：检查仍在跑（非失败；稍后再查一次即可）
@@ -37,6 +60,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCRIPT="$ROOT/scripts/wait-ci.sh"
 MODE=""      # pr | run | sha | branch
 TARGET=""
 STATUS=0     # --status：单次快照后立即返回（不等待）
@@ -44,16 +68,345 @@ INTERVAL="${WAIT_CI_INTERVAL:-60}"
 TIMEOUT="${WAIT_CI_TIMEOUT:-3600}"
 APPEAR_TIMEOUT="${WAIT_CI_APPEAR_TIMEOUT:-180}"
 HEARTBEAT="${WAIT_CI_HEARTBEAT:-300}"
+# 按 commit/branch 解析 run 时只认 ci.yml（#618 审查）：一次 push 会触发多个 workflow
+# （ci.yml / docs.yml / pr-body.yml），同一 head sha 有多个 run；不过滤会命中「Docs」run
+# 并给出错误结论——正是 #618 要消灭的假成功形态。等其它 workflow 用 --run 显式指定。
+CI_WORKFLOW="${WAIT_CI_WORKFLOW:-ci.yml}"
 FAIL_ON_CANCEL=0
 RERUN_FAILED=0   # --rerun-failed：等到 run 结束 → 只重跑失败 job → 继续等
+JOBS=0           # --jobs：逐 job 明细（--status 单次快照 / 等待模式失败时）
+NEW_RUN=0        # --new-run：只等目标 head commit 的 run（push 竞态）
+SELFTEST=0
+SELFTEST_TMP=""
+# print_job_snapshot 写、run_verdict 读（省一次 API：快照已带 run 状态）
+SNAPSHOT_STATUS=""
+SNAPSHOT_CONCLUSION=""
 
 usage() {
     sed -n '2,/^$/p' "$0"
 }
 
+# ---- 自测（--selftest）：假 gh + 假 git，不联网、不碰工作区（#618）-----------
+#
+# 存在理由：#618 要求新增 `--status --jobs`（job 级快照）与 `--new-run`（push 竞态）。
+# 这两条都是「状态机 + 时序」逻辑，靠真实 CI 验证一轮要 10+ 分钟；而错判代价很高——
+# 快照报错 job 或 --new-run 命中旧 run 都会把 agent 引回手写轮询。夹具用响应序列
+# （`$FAKE_GH_SEQ_DIR/<key>/NNN.out`，超出后重复最后一个）模拟 run 状态推进，钉住：
+#   * 探针类：--status --jobs 逐 job 输出 name/状态/耗时/当前 step/失败 step，退出码不变
+#   * 回归类：不带 --jobs 的 --status 输出不变
+#   * --new-run 按 head commit 等新 run（不命中旧 run id、带 --workflow ci.yml）、无 run 时报 2
+#   * 等待模式失败时打印失败 step + ci-log 提示
+#
+# 夹具内联在本文件（不抽共享库）：与 pr-create.sh / closeout.sh 的 selftest 同一惯例——
+# 自包含、preflight 只需调用单文件、不新增跨脚本依赖面；代价是两处 `_begin/_want_*` 形态
+# 相似（#618 审查的 Duplicated Code 判断项，接受：共享化会引入新的库文件与加载顺序约束）。
+FAKE_GH_BODY='
+{
+    printf -- "--CALL--\n"
+    printf "%s\n" "$*"
+} >>"${FAKE_GH_ARGS:?}"
+# 按 key 取第 N 个响应文件（每次调用 N+1，超出后重复最后一个）；无夹具时输出空。
+seq_get() {
+    local dir="${FAKE_GH_SEQ_DIR:?}/$1" n file
+    [ -d "$dir" ] || return 0
+    n=$(( $(cat "${FAKE_GH_STATE:?}/$1.count" 2>/dev/null || printf 0) + 1 ))
+    printf "%s" "$n" >"${FAKE_GH_STATE}/$1.count"
+    file="$(ls "$dir" | sort | sed -n "${n}p")"
+    [ -n "$file" ] || file="$(ls "$dir" | sort | tail -1)"
+    [ -n "$file" ] && cat "$dir/$file"
+}
+is_snapshot=0
+for a in "$@"; do
+    case "$a" in
+        *"\"RUN\""*) is_snapshot=1 ;;
+    esac
+done
+case "${1:-}/${2:-}" in
+    repo/view)
+        printf "%s\n" "${FAKE_GH_REPO:-owner/repo}"
+        ;;
+    pr/checks) seq_get prchecks ;;
+    pr/view) printf "%s\n" "${FAKE_GH_PR_HEAD:-0123456789abcdef}" ;;
+    pr/list) seq_get prlist ;;
+    run/list) seq_get runlist ;;
+    run/view)
+        if [ "$is_snapshot" -eq 1 ]; then
+            seq_get runview_snapshot
+        else
+            seq_get runview
+        fi
+        ;;
+    run/rerun) printf "rerun queued\n" ;;
+    api/*) seq_get api ;;
+    *) exit 1 ;;
+esac
+exit "${FAKE_GH_RC:-0}"
+'
+
+FAKE_GIT_BODY='
+{
+    printf -- "--GIT--\n"
+    printf "%s\n" "$*"
+} >>"${FAKE_GIT_ARGS:?}"
+case "$*" in
+    *"ls-remote --heads origin"*)
+        printf "%s\trefs/heads/%s\n" "${FAKE_GIT_REMOTE_SHA:?}" "selftest-branch"
+        ;;
+    *"rev-parse --abbrev-ref HEAD"*) printf "%s\n" "${FAKE_GIT_CURRENT_BRANCH:-main}" ;;
+    *"rev-parse --verify --quiet"*) printf "%s\n" "${FAKE_GIT_RESOLVE_SHA:-deadbeef}" ;;
+    *"rev-parse HEAD"*) printf "%s\n" "${FAKE_GIT_HEAD_SHA:-deadbeef}" ;;
+    *) exit 1 ;;
+esac
+'
+
+selftest_wait_ci() {
+    local tmp fails=0 rc=0 before_fails=0
+    tmp="$(mktemp -d)" || {
+        printf 'selftest: mktemp failed\n' >&2
+        return 1
+    }
+    # EXIT trap 不引用函数局部变量（set -u 下退出时未绑定）
+    SELFTEST_TMP="$tmp"
+    trap 'rm -rf "$SELFTEST_TMP"' EXIT
+    mkdir -p "$tmp/bin" "$tmp/seq" "$tmp/state"
+    printf '#!/usr/bin/env bash\n%b' "$FAKE_GH_BODY" >"$tmp/bin/gh"
+    printf '#!/usr/bin/env bash\n%b' "$FAKE_GIT_BODY" >"$tmp/bin/git"
+    chmod +x "$tmp/bin/gh" "$tmp/bin/git"
+    export FAKE_GH_ARGS="$tmp/gh-calls"
+    export FAKE_GIT_ARGS="$tmp/git-calls"
+    export FAKE_GH_SEQ_DIR="$tmp/seq"
+    export FAKE_GH_STATE="$tmp/state"
+
+    _resp() { # <key> <index>（stdin 为该次响应）
+        mkdir -p "$FAKE_GH_SEQ_DIR/$1"
+        cat >"$FAKE_GH_SEQ_DIR/$1/$2.out"
+    }
+    _reset() {
+        rm -rf "$tmp/seq" "$tmp/state" "$tmp/gh-calls" "$tmp/git-calls" "$tmp/out" "$tmp/err"
+        mkdir -p "$tmp/seq" "$tmp/state"
+    }
+    _wrun() {
+        (
+            export PATH="$tmp/bin:$PATH"
+            export GH="$tmp/bin/gh"
+            export WAIT_CI_INTERVAL="${SELFTEST_INTERVAL:-1}"
+            export WAIT_CI_APPEAR_TIMEOUT="${SELFTEST_APPEAR_TIMEOUT:-3}"
+            export WAIT_CI_TIMEOUT="${SELFTEST_TIMEOUT:-12}"
+            export WAIT_CI_HEARTBEAT="${SELFTEST_HEARTBEAT:-2}"
+            "$SCRIPT" "$@"
+        ) >"$tmp/out" 2>"$tmp/err"
+        rc=$?
+    }
+    _case=""
+    _fail() {
+        printf 'selftest FAIL [%s]: %s\n' "$_case" "$*" >&2
+        fails=$((fails + 1))
+    }
+    _want_rc() {
+        [ "$rc" -eq "$1" ] ||
+            _fail "rc=$rc want=$1 stderr=$(head -c 300 "$tmp/err" | tr '\n' ' ')"
+    }
+    _want_out() {
+        grep -q -- "$1" "$tmp/out" || _fail "stdout missing: $1"
+    }
+    _want_err() {
+        grep -q -- "$1" "$tmp/err" || _fail "stderr missing: $1"
+    }
+    _want_no_out() {
+        grep -q -- "$1" "$tmp/out" && _fail "stdout must not contain: $1"
+        return 0
+    }
+    _want_call() {
+        grep -q -- "$1" "$tmp/gh-calls" 2>/dev/null || _fail "fake gh call missing: $1"
+    }
+    _want_no_call() {
+        if [ -f "$tmp/gh-calls" ] && grep -q -- "$1" "$tmp/gh-calls"; then
+            _fail "fake gh must not be called with: $1"
+        fi
+        return 0
+    }
+    _begin() {
+        _case="$1"
+        _reset
+        before_fails=$fails
+    }
+    _end() {
+        [ "$fails" -eq "$before_fails" ] && printf 'selftest ok [%s]\n' "$_case"
+        return 0
+    }
+
+    # ---- 探针 1：--status --jobs 绿（逐 job、耗时、无 failed_step）-----------
+    _begin "--status --jobs green run"
+    _resp runview_snapshot 001 <<'EOF'
+RUN	completed	success	0
+JOB	PR scope (fast/full)	completed	success	6	-	-
+JOB	Linux (GCC Release)	completed	success	1171	-	-
+EOF
+    _wrun --status --jobs --run 47445374181
+    _want_rc 0
+    _want_out "run 47445374181 status=completed conclusion=success"
+    _want_out "JOB Linux (GCC Release) | completed/success | 19m31s"
+    _want_no_out "failed_step="
+    _end
+
+    # ---- 探针 2：--status --jobs 红（失败 step + ci-log 提示，退出码仍 1）-----
+    _begin "--status --jobs failed run"
+    _resp runview_snapshot 001 <<'EOF'
+RUN	completed	failure	2
+JOB	Linux (GCC Release)	completed	success	1171	-	-
+JOB	Windows (webui)	completed	failure	432	-	C++ Tests (shard)
+JOB	CI gate (required)	completed	failure	16	-	Aggregate upstream conclusions
+EOF
+    _wrun --status --jobs --run 47146065653
+    _want_rc 1
+    _want_out 'failed_step="C++ Tests (shard)"'
+    _want_err "hint: ./scripts/ci-log.sh 47146065653"
+    _end
+
+    # ---- 探针 3：--status --jobs 仍在跑（当前 step，退出码 3）----------------
+    _begin "--status --jobs in-progress run"
+    _resp runview_snapshot 001 <<'EOF'
+RUN	in_progress	-	0
+JOB	Windows (webui)	in_progress	-	432	C++ Tests (shard)	-
+EOF
+    _wrun --status --jobs --run 47999999999
+    _want_rc 3
+    _want_out 'step="C++ Tests (shard)"'
+    _end
+
+    # ---- 回归 1：不带 --jobs 的 --status 输出不变 ----------------------------
+    _begin "--status without --jobs (regression)"
+    _resp runview 001 <<'EOF'
+completed	success
+EOF
+    _wrun --status --run 47445374181
+    _want_rc 0
+    _want_out "wait-ci: run 47445374181 success"
+    _want_no_out "  JOB "
+    _end
+
+    # ---- 回归 2：--status 读到无效 run → 2 ----------------------------------
+    _begin "--status with unreadable run"
+    _wrun --status --run 1
+    _want_rc 2
+    _end
+
+    # ---- 回归 3：--status --jobs --pr 绿（checks + 逐 job）------------------
+    _begin "--status --jobs PR green"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+Linux (GCC Release)	pass	https://github.com/o/r/actions/runs/555/job/2
+EOF
+    _resp runview_snapshot 001 <<'EOF'
+RUN	completed	success	0
+JOB	CI gate (required)	completed	success	16	-	-
+JOB	Linux (GCC Release)	completed	success	1171	-	-
+EOF
+    _wrun --status --jobs --pr 619
+    _want_rc 0
+    _want_out "JOB Linux (GCC Release) | completed/success | 19m31s"
+    _end
+
+    # ---- 回归 4：--status --pr 红（不带 --jobs，打印失败 check）-------------
+    _begin "--status PR failed"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	fail	https://github.com/o/r/actions/runs/555/job/1
+Linux (GCC Release)	pass	https://github.com/o/r/actions/runs/555/job/2
+EOF
+    _wrun --status --pr 619
+    _want_rc 1
+    _want_out "FAILED: CI gate (required)"
+    _end
+
+    # ---- --new-run --branch：等 head commit 的 run（不命中旧 run）-----------
+    _begin "--new-run --branch waits for the head commit run"
+    export FAKE_GIT_REMOTE_SHA="aaa111aaa111aaa111aaa111aaa111aaa111aaa1"
+    : >"$tmp/empty"
+    _resp runlist 001 <"$tmp/empty"
+    _resp runlist 002 <"$tmp/empty"
+    printf '999\n' >"$tmp/rid999"
+    _resp runlist 003 <"$tmp/rid999"
+    _resp runview 001 <<'EOF'
+in_progress		Linux (GCC Release)=in_progress
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --branch fix/issue-618-x --new-run
+    _want_rc 0
+    _want_out "waiting for the run of head aaa111"
+    _want_out "found run 999"
+    _want_out "CI green: run 999"
+    _want_no_call "run view 111"
+    # #618 审查：同一 commit 有多个 workflow 的 run，解析必须带 --workflow ci.yml，
+    # 否则会命中 Docs run 并给出错误结论（fixture 无法区分返回哪条，故断言过滤参数）。
+    _want_call "run list --commit aaa111aaa111aaa111aaa111aaa111aaa111aaa1 --workflow ci.yml"
+    _end
+
+    # ---- --new-run --pr：按 PR headRefOid 等新 run --------------------------
+    _begin "--new-run --pr uses PR head commit"
+    export FAKE_GH_PR_HEAD="bbb222bbb222bbb222bbb222bbb222bbb222bbb2"
+    : >"$tmp/empty2"
+    _resp runlist 001 <"$tmp/empty2"
+    _resp runlist 002 <"$tmp/empty2"
+    printf '777\n' >"$tmp/rid777"
+    _resp runlist 003 <"$tmp/rid777"
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    _wrun --pr 619 --new-run
+    _want_rc 0
+    _want_out "found run 777"
+    _want_call "pr view 619"
+    _want_call "run list --commit bbb222bbb222bbb222bbb222bbb222bbb222bbb2 --workflow ci.yml"
+    _end
+
+    # ---- --new-run --status：head 的 run 还没出现 → 2（不猜旧 run）----------
+    _begin "--status --new-run with no run yet"
+    export FAKE_GIT_REMOTE_SHA="ccc333ccc333ccc333ccc333ccc333ccc333ccc3"
+    : >"$tmp/empty3"
+    _resp runlist 001 <"$tmp/empty3"
+    _wrun --status --new-run --branch fix/issue-618-x
+    _want_rc 2
+    _want_out "no run for head ccc333"
+    _want_call "--workflow ci.yml"
+    _end
+
+    # ---- --new-run --run：参数错误 ------------------------------------------
+    _begin "--new-run with --run is a usage error"
+    _wrun --run 42 --new-run
+    _want_rc 2
+    _end
+
+    # ---- 等待模式失败时 --jobs 打印逐 job 明细 + ci-log 提示 ----------------
+    _begin "wait mode failure prints failed step with --jobs"
+    _resp runview 001 <<'EOF'
+in_progress		Windows (webui)=in_progress
+EOF
+    _resp runview 002 <<'EOF'
+completed	failure	Windows (webui)=failure
+EOF
+    _resp runview_snapshot 001 <<'EOF'
+RUN	completed	failure	1
+JOB	Windows (webui)	completed	failure	432	-	C++ Tests (shard)
+EOF
+    _wrun --run 47146065653 --jobs
+    _want_rc 1
+    _want_out 'failed_step="C++ Tests (shard)"'
+    _want_err "hint: ./scripts/ci-log.sh 47146065653"
+    _end
+
+    if [ "$fails" -ne 0 ]; then
+        printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
+        return 1
+    fi
+    return 0
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
+        --selftest) SELFTEST=1; shift ;;
         -i|--interval) INTERVAL="${2:?--interval needs a value}"; shift 2 ;;
         --run) MODE=run; TARGET="${2:?--run needs a run id}"; shift 2 ;;
         --sha|--commit) MODE=sha; TARGET="${2:?$1 needs a commit sha}"; shift 2 ;;
@@ -61,6 +414,8 @@ while [ $# -gt 0 ]; do
         --branch) MODE=branch; TARGET="${2:?--branch needs a branch name}"; shift 2 ;;
         --fail-on-cancel) FAIL_ON_CANCEL=1; shift ;;
         --status) STATUS=1; shift ;;
+        --jobs) JOBS=1; shift ;;
+        --new-run) NEW_RUN=1; shift ;;
         --rerun-failed) RERUN_FAILED=1; shift ;;
         -*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
@@ -77,8 +432,27 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# --selftest 不联网、不需要 gh：在目标/超时校验之前返回，供 preflight / CI 调用
+if [ "$SELFTEST" -eq 1 ]; then
+    selftest_wait_ci
+    rc=$?
+    [ "$rc" -eq 0 ] && printf 'selftest: wait-ci status --jobs + new-run ok\n'
+    exit "$rc"
+fi
+
 if [ -z "$MODE" ]; then
     usage >&2
+    exit 2
+fi
+
+# --new-run 的语义是「等目标 head commit 的 run」：显式 run id 没有 head 概念。
+if [ "$NEW_RUN" -eq 1 ] && [ "$MODE" = "run" ]; then
+    echo "error: --new-run cannot be combined with --run (a run id already names one run)" >&2
+    exit 2
+fi
+# --rerun-failed 解析的是「最新失败 run」，与 --new-run 的 head 解析是两种目标选择，别混用。
+if [ "$NEW_RUN" -eq 1 ] && [ "$RERUN_FAILED" -eq 1 ]; then
+    echo "error: --new-run cannot be combined with --rerun-failed" >&2
     exit 2
 fi
 
@@ -143,26 +517,127 @@ maybe_heartbeat() {
 print_failed_jobs() {
     local run_id="$1"
     "$GH_BIN" run view "$run_id" --json jobs \
-        --jq '.jobs[] | select(.conclusion=="failure" or .conclusion=="cancelled" or .conclusion=="timed_out") | "FAILED: " + .name + " | " + (.html_url // "")' \
+        --jq '.jobs[] | select(.conclusion=="failure" or .conclusion=="cancelled" or .conclusion=="timed_out") | "FAILED: " + .name + " | failed_step=" + (([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first) // "-") + " | " + (.url // "")' \
         2>/dev/null || true
 }
 
-# CI 红之后的下一步提示（#504 / retro #492–#497）：定位失败原因用 ci-log.sh——它优先取
-# `last-test-log` artifact（秒级给出失败用例名），artifact 不存在才拉 job 日志。手工
-# `gh run view --log` / `gh api jobs/logs` 在 Windows job（数十 MB）上会连续超时：#494
-# 实测 ~25min 才拿到用例名。提示走 stderr，不影响 stdout 的状态行、不改变退出码。
-print_ci_log_hint() {
-    local run_id="${1:-}"
-    if [ -n "$run_id" ]; then
-        echo "hint: ./scripts/ci-log.sh $run_id  # 优先取 last-test-log artifact，秒级给出失败用例" >&2
+# 秒数→人类可读耗时（`19m31s` / `2h05m`）；非数字（没开始/读不到）输出 `-`。
+fmt_duration() {
+    local s="${1:-}"
+    case "$s" in
+        ''|*[!0-9]*) printf '%s' "-"; return 0 ;;
+    esac
+    # skipped job 的 completedAt 常比 startedAt 早 1s（没有真实运行时间），显示成负数没有意义
+    if [ "$s" -le 0 ]; then
+        printf '%s' "-"
+    elif [ "$s" -lt 3600 ]; then
+        printf '%dm%02ds' $((s / 60)) $((s % 60))
     else
-        echo "hint: ./scripts/ci-log.sh <run-id>  # 优先取 last-test-log artifact，秒级给出失败用例（run id 见上方链接）" >&2
+        printf '%dh%02dm' $((s / 3600)) $(((s % 3600) / 60))
     fi
 }
 
-# 从 gh pr checks 的 link 列里取 run id（形如 .../runs/<id> 或 .../runs/<id>/job/<job-id>）；取不到输出空。
-run_id_from_links() {
-    sed -n 's#.*/runs/\([0-9][0-9]*\).*#\1#p' | head -1
+# --jobs 的 job 级单次快照（#618）：逐 job 打印
+#   name / status / conclusion / 起止耗时（completedAt-startedAt；在跑则 now-startedAt）/
+#   当前 step（in_progress）/ 失败 step。
+# 这是「哪个 job 慢/红、卡在哪个 step」的唯一入口——以前只能手写
+# `gh api runs/<id>/jobs` 轮询（复盘：手写轮询 91 次，9 个循环合计 109 分钟）。
+# 结果状态写 SNAPSHOT_STATUS / SNAPSHOT_CONCLUSION，供 run_verdict 复用（省一次 API）。
+# 读不到 run 返回非 0（调用方决定 2）。
+print_job_snapshot() { # <run-id>
+    local rid="$1" line raw
+    local _kind run_status run_conclusion failed_count
+    local job_name job_status job_conclusion job_duration job_current job_failed
+    raw="$("$GH_BIN" run view "$rid" --json status,conclusion,jobs --jq '
+        def secs: if . == null or . == "" then null else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+        (.status) as $st | (.conclusion // "") as $cv |
+        ((["RUN", $st, $cv, ([.jobs[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled")] | length)] | @tsv),
+         (.jobs[] | . as $j |
+            ([.steps[] | select(.status=="in_progress") | .name] | first) as $cur |
+            ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first) as $fail |
+            (($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
+                (if $e != null and $s != null then ($e - $s)
+                 elif $s != null then ((now | floor) - $s)
+                 else null end)) as $dur |
+            ["JOB", $j.name, $j.status, ($j.conclusion // "-"), ($dur // "-"), ($cur // "-"), ($fail // "-")] | @tsv))
+    ' 2>/dev/null)" || raw=""
+    if [ -z "$raw" ]; then
+        return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            RUN$'\t'*)
+                IFS=$'\t' read -r _kind run_status run_conclusion failed_count <<<"$line"
+                SNAPSHOT_STATUS="$run_status"
+                SNAPSHOT_CONCLUSION="$run_conclusion"
+                printf 'run %s status=%s conclusion=%s failed_jobs=%s\n' \
+                    "$rid" "$run_status" "${run_conclusion:--}" "$failed_count"
+                ;;
+            JOB$'\t'*)
+                IFS=$'\t' read -r _kind job_name job_status job_conclusion job_duration job_current job_failed <<<"$line"
+                printf '  JOB %s | %s/%s | %s' \
+                    "$job_name" "$job_status" "$job_conclusion" "$(fmt_duration "$job_duration")"
+                [ "$job_current" != "-" ] && printf ' | step="%s"' "$job_current"
+                [ "$job_failed" != "-" ] && printf ' | failed_step="%s"' "$job_failed"
+                printf '\n'
+                ;;
+        esac
+    done <<<"$raw"
+    return 0
+}
+
+# run 维度的结论打印 + --status 退出码（0 绿 / 1 红 / 2 取消或读不到 / 3 仍在跑）。
+# 只负责判定，不负责取状态（状态可能来自普通查询，也可能来自 --jobs 快照）。
+run_verdict() { # <rid> <status> <conclusion>
+    local rid="$1" status="$2" conclusion="$3"
+    if [ "$status" != "completed" ]; then
+        echo "wait-ci: run $rid status=$status"
+        return 3
+    fi
+    if [ "$conclusion" = "success" ]; then
+        echo "wait-ci: run $rid success"
+        return 0
+    fi
+    if [ "$conclusion" = "cancelled" ]; then
+        # 与 wait_run 默认口径一致：cancelled 通常是被同分支新 run 取代，不是失败
+        # （wait_run 返回 2 并提示改用 --pr/--branch；--fail-on-cancel 才当失败）。
+        if [ "$FAIL_ON_CANCEL" -eq 1 ]; then
+            [ "$JOBS" -eq 1 ] || print_failed_jobs "$rid"
+            print_ci_log_hint "$rid"
+            echo "wait-ci: run $rid conclusion=cancelled (--fail-on-cancel)"
+            return 1
+        fi
+        echo "wait-ci: run $rid was cancelled (superseded); use --pr/--branch for the newer run, or --fail-on-cancel"
+        return 2
+    fi
+    echo "wait-ci: run $rid conclusion=$conclusion"
+    [ "$JOBS" -eq 1 ] || print_failed_jobs "$rid"
+    print_ci_log_hint "$rid"
+    return 1
+}
+
+# CI 红之后的下一步提示（#504 / retro #492–#497 / #618）：定位失败原因用 ci-log.sh——
+# 它先扫 `last-test-log` artifact 快路径（秒级给出失败用例名），artifact 缺失/被覆盖/无
+# 已知模式命中时自动回退失败 job 日志（先给失败 step，再给失败用例段与命中行）。
+# 手工 `gh run view --log` / `gh api jobs/logs` 在 Windows job（数十 MB）上会连续超时：
+# #494 实测 ~25min 才拿到用例名。提示走 stderr，不影响 stdout 的状态行、不改变退出码。
+print_ci_log_hint() {
+    local run_id="${1:-}"
+    if [ -n "$run_id" ]; then
+        echo "hint: ./scripts/ci-log.sh $run_id  # artifact 证据 / 自动回退 job 日志，给出失败 step 与失败用例" >&2
+    else
+        echo "hint: ./scripts/ci-log.sh <run-id>  # artifact 证据 / 自动回退 job 日志，给出失败 step 与失败用例（run id 见上方链接）" >&2
+    fi
+}
+
+# 从 gh pr checks 的 link 列里取 run id（形如 .../runs/<id> 或 .../runs/<id>/job/<job-id>）。
+# <mode>：默认取第一个；all = 全部去重（--jobs 的 PR 快照要覆盖每个 workflow run）。
+run_ids_from_links() { # [all]
+    if [ "${1:-first}" = "all" ]; then
+        sed -n 's#.*/runs/\([0-9][0-9]*\).*#\1#p' | awk '!seen[$0]++'
+    else
+        sed -n 's#.*/runs/\([0-9][0-9]*\).*#\1#p' | head -1
+    fi
 }
 
 # ---- 共享的低层查询（前台等待与 --status 同一实现，#192 审查发现两套会漂移） ----
@@ -220,7 +695,14 @@ wait_pr() {
                 printf '%s\n' "$failed" | while IFS=$'\t' read -r name _bucket link; do
                     printf 'FAILED: %s | %s\n' "$name" "$link"
                 done
-                print_ci_log_hint "$(printf '%s\n' "$failed" | cut -f3 | run_id_from_links)"
+                local failed_run
+                failed_run="$(printf '%s\n' "$failed" | cut -f3 | run_ids_from_links)"
+                # --jobs：失败时补逐 job 明细（含 failed_step），失败 step 是 agent 下一跳
+                # 最需要的信息；不该再让它手写 `gh api runs/<id>/jobs`。
+                if [ "$JOBS" -eq 1 ] && [ -n "$failed_run" ]; then
+                    print_job_snapshot "$failed_run" || true
+                fi
+                print_ci_log_hint "$failed_run"
                 exit 1
             fi
 
@@ -281,7 +763,8 @@ wait_run() {
                         ;;
                     cancelled)
                         if [ "$FAIL_ON_CANCEL" -eq 1 ]; then
-                            print_failed_jobs "$run_id"
+                            [ "$JOBS" -eq 1 ] && print_job_snapshot "$run_id"
+                            [ "$JOBS" -eq 1 ] || print_failed_jobs "$run_id"
                             print_ci_log_hint "$run_id"
                             echo "CI failed: run $run_id conclusion=cancelled (--fail-on-cancel)" >&2
                             exit 1
@@ -292,7 +775,10 @@ wait_run() {
                         exit 2
                         ;;
                     *)
-                        print_failed_jobs "$run_id"
+                        # --jobs：失败时给逐 job 明细（含 failed_step），这是自动化排障需要的
+                        # 最后一块信息；不带 --jobs 时保持旧的紧凑失败摘要。
+                        [ "$JOBS" -eq 1 ] && print_job_snapshot "$run_id"
+                        [ "$JOBS" -eq 1 ] || print_failed_jobs "$run_id"
                         print_ci_log_hint "$run_id"
                         echo "CI failed: run $run_id conclusion=$conclusion" >&2
                         exit 1
@@ -327,11 +813,16 @@ wait_sha() {
         echo "error: cannot resolve commit: $sha" >&2
         exit 2
     fi
+    wait_run_for_sha "$full_sha"
+}
 
+# 等某个**完整 commit sha** 的 run 出现并出结论（wait_sha / --new-run 共用）。
+wait_run_for_sha() {
+    local full_sha="$1"
     local announced=0 waited=0
     while :; do
         local rid=""
-        rid="$("$GH_BIN" run list --commit "$full_sha" --limit 10 \
+        rid="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
             --json databaseId,headSha --jq '.[0].databaseId // empty' 2>/dev/null || true)"
         if [ -n "$rid" ]; then
             echo "wait-ci: found run $rid for $full_sha"
@@ -350,13 +841,53 @@ wait_sha() {
     done
 }
 
+# ---- --new-run：只等目标 **head commit** 的 run（#618 push 竞态）------------
+#
+# 竞态形态：刚 push 完就 `wait-ci --pr <n>`，`gh pr checks` 可能还只有上一个 commit 的
+# checks（新 run 尚未创建）。旧口径下会立刻看到旧 run 的绿/红并返回错误的结论。
+# 这里先解析目标的 head commit，再按 `run list --commit <sha>` 找 run——commit 一 push
+# 就出现在 head ref 上（PR 的 headRefOid / 远端分支 head），不等 Actions 生成 check。
+#   --pr     → PR headRefOid
+#   --branch → 远端 refs/heads/<b>（git ls-remote）；取不到时回退本地 HEAD（仅当前分支）
+#   --sha    → 本身已精确，--new-run 为 no-op
+resolve_head_sha() {
+    local sha current
+    case "$MODE" in
+        sha) git -C "$ROOT" rev-parse --verify --quiet "${TARGET}^{commit}" 2>/dev/null || true ;;
+        pr) "$GH_BIN" pr view "$TARGET" --json headRefOid --jq '.headRefOid // empty' 2>/dev/null || true ;;
+        branch)
+            sha="$(git -C "$ROOT" ls-remote --heads origin "$TARGET" 2>/dev/null | awk 'NR==1 {print $1}')"
+            if [ -z "$sha" ]; then
+                current="$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+                if [ "$current" = "$TARGET" ]; then
+                    git -C "$ROOT" rev-parse HEAD 2>/dev/null || true
+                fi
+            else
+                printf '%s\n' "$sha"
+            fi
+            ;;
+    esac
+}
+
+wait_new_run() {
+    local sha
+    sha="$(resolve_head_sha)"
+    if [ -z "$sha" ]; then
+        echo "error: cannot resolve the head commit of $MODE $TARGET" >&2
+        echo "hint: --new-run waits for the run of the pushed head; push first, or pass --sha <commit>" >&2
+        exit 2
+    fi
+    echo "wait-ci: --new-run: waiting for the run of head $sha ($MODE $TARGET)"
+    wait_run_for_sha "$sha"
+}
+
 wait_branch() {
     local branch="$1"
     local announced=0 waited=0
     while :; do
         local rid=""
         # 优先取仍在跑的 run（被取代的旧 run 用 cancelled 表示），没有则取最新一个。
-        rid="$("$GH_BIN" run list --branch "$branch" --limit 20 \
+        rid="$("$GH_BIN" run list --branch "$branch" --workflow "$CI_WORKFLOW" --limit 20 \
             --json databaseId,status \
             --jq '([.[] | select(.status != "completed")][0].databaseId) // (.[0].databaseId) // empty' 2>/dev/null || true)"
         if [ -n "$rid" ]; then
@@ -411,8 +942,10 @@ resolve_run_id() {
 }
 
 # 在给定筛选条件下找出**最新的失败 run**；没有则输出空串。
+# 同样只认 ci.yml（#618 审查）：同一 commit 的 Docs run 可能失败/更新，混进来会导致
+# `--rerun-failed` 重跑错 workflow、或等到错 run 上给出错误结论。
 _newest_failed_run() {
-    "$GH_BIN" run list "$@" --limit 20 \
+    "$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
         --json databaseId,conclusion,status \
         --jq "[.[] | select((.conclusion // \"\") as \$c | \$c == \"failure\" or \$c == \"cancelled\" or \$c == \"timed_out\")] | .[0].databaseId // empty" \
         2>/dev/null || true
@@ -449,8 +982,18 @@ rerun_failed() {
 # ---- --status：单次快照（#192；不 fork、不循环、立即返回） ----
 
 # 打印一个 run 的状态并返回 0/1/3（run 维度的单次查询，pr/sha/branch 共用）。
+# --jobs 时改走 print_job_snapshot（一次 API 同时拿到 run 状态与逐 job 明细），
+# 退出码口径不变（run_verdict）。
 status_run() {
     local rid="$1" rc=0 raw status conclusion
+    if [ "$JOBS" -eq 1 ]; then
+        if ! print_job_snapshot "$rid"; then
+            echo "wait-ci: cannot read run $rid" >&2
+            return 2
+        fi
+        run_verdict "$rid" "$SNAPSHOT_STATUS" "$SNAPSHOT_CONCLUSION"
+        return $?
+    fi
     # 与 wait_run 同一 jq 形状（#192 审查：单次查询、同一惯例；jobs 详情只在失败时再拉）。
     raw="$("$GH_BIN" run view "$rid" --json status,conclusion \
         --jq '[.status, (.conclusion // "")] | @tsv' 2>/dev/null)" || rc=$?
@@ -459,30 +1002,25 @@ status_run() {
         return 2
     fi
     IFS=$'\t' read -r status conclusion <<<"$raw"
-    if [ "$status" != "completed" ]; then
-        echo "wait-ci: run $rid status=$status"
-        return 3
-    fi
-    if [ "$conclusion" = "success" ]; then
-        echo "wait-ci: run $rid success"
-        return 0
-    fi
-    if [ "$conclusion" = "cancelled" ]; then
-        # 与 wait_run 默认口径一致：cancelled 通常是被同分支新 run 取代，不是失败
-        # （wait_run 返回 2 并提示改用 --pr/--branch；--fail-on-cancel 才当失败）。
-        if [ "$FAIL_ON_CANCEL" -eq 1 ]; then
-            print_failed_jobs "$rid"
-            print_ci_log_hint "$rid"
-            echo "wait-ci: run $rid conclusion=cancelled (--fail-on-cancel)"
-            return 1
-        fi
-        echo "wait-ci: run $rid was cancelled (superseded); use --pr/--branch for the newer run, or --fail-on-cancel"
+    run_verdict "$rid" "$status" "$conclusion"
+}
+
+# --status --new-run：只认目标 head commit 的 run。没有就明确报 2（不猜上一个 commit
+# 的旧 run——那正是 #618 要解决的误判）。
+status_head_run() {
+    local sha rid
+    sha="$(resolve_head_sha)"
+    if [ -z "$sha" ]; then
+        echo "wait-ci: cannot resolve the head commit of $MODE $TARGET" >&2
         return 2
     fi
-    echo "wait-ci: run $rid conclusion=$conclusion"
-    print_failed_jobs "$rid"
-    print_ci_log_hint "$rid"
-    return 1
+    rid="$("$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --limit 10 \
+        --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
+    if [ -z "$rid" ]; then
+        echo "wait-ci: no run for head $sha yet (Actions has not created it; use wait mode to wait for it)"
+        return 2
+    fi
+    status_run "$rid"
 }
 
 status_once() {
@@ -499,7 +1037,7 @@ status_once() {
                 echo "wait-ci: cannot resolve commit: $TARGET" >&2
                 return 2
             fi
-            rid="$("$GH_BIN" run list --commit "$full_sha" --limit 10 \
+            rid="$("$GH_BIN" run list --commit "$full_sha" --workflow "$CI_WORKFLOW" --limit 10 \
                 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
             if [ -z "$rid" ]; then
                 echo "wait-ci: no run found for sha $TARGET"
@@ -509,8 +1047,12 @@ status_once() {
             return $?
             ;;
         branch)
+            if [ "$NEW_RUN" -eq 1 ]; then
+                status_head_run
+                return $?
+            fi
             local rid
-            rid="$("$GH_BIN" run list --branch "$TARGET" --limit 1 \
+            rid="$("$GH_BIN" run list --branch "$TARGET" --workflow "$CI_WORKFLOW" --limit 1 \
                 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
             if [ -z "$rid" ]; then
                 echo "wait-ci: no run found for branch $TARGET"
@@ -520,6 +1062,10 @@ status_once() {
             return $?
             ;;
         pr)
+            if [ "$NEW_RUN" -eq 1 ]; then
+                status_head_run
+                return $?
+            fi
             local rc out buckets
             fetch_pr_checks "$TARGET"
             rc="$PR_CHECKS_RC"
@@ -532,11 +1078,19 @@ status_once() {
                 echo "wait-ci: no checks found for PR #$TARGET (not pushed/opened yet?)"
                 return 2
             fi
+            # --jobs：按 check 的 link 反解 run id（去重）后逐 run 打 job 明细。
+            # 一个 PR 通常有 ci.yml + 若干 workflow run（PR body / docs），全部列出来。
+            if [ "$JOBS" -eq 1 ]; then
+                while IFS= read -r rid; do
+                    [ -n "$rid" ] || continue
+                    print_job_snapshot "$rid" || echo "wait-ci: cannot read run $rid" >&2
+                done < <(printf '%s\n' "$out" | cut -f3 | run_ids_from_links all)
+            fi
             buckets="$(printf '%s\n' "$out" | cut -f2 | sort -u)"
             if printf '%s\n' "$buckets" | grep -qx "fail"; then
                 echo "wait-ci: PR #$TARGET checks FAILED"
                 printf '%s\n' "$out" | awk -F'\t' '$2=="fail" {print "FAILED: "$1" | "$3}'
-                print_ci_log_hint "$(printf '%s\n' "$out" | awk -F'\t' '$2=="fail" {print $3}' | run_id_from_links)"
+                print_ci_log_hint "$(printf '%s\n' "$out" | awk -F'\t' '$2=="fail" {print $3}' | run_ids_from_links)"
                 return 1
             fi
             # cancel = 同分支新 push 取代了旧 run（wait_pr 默认也继续等新 check），
@@ -545,7 +1099,7 @@ status_once() {
             if [ "$FAIL_ON_CANCEL" -eq 1 ] && printf '%s\n' "$buckets" | grep -qx "cancel"; then
                 echo "wait-ci: PR #$TARGET checks FAILED (cancelled, --fail-on-cancel)"
                 printf '%s\n' "$out" | awk -F'\t' '$2=="cancel" {print "FAILED: "$1" | "$3}'
-                print_ci_log_hint "$(printf '%s\n' "$out" | awk -F'\t' '$2=="cancel" {print $3}' | run_id_from_links)"
+                print_ci_log_hint "$(printf '%s\n' "$out" | awk -F'\t' '$2=="cancel" {print $3}' | run_ids_from_links)"
                 return 1
             fi
             if printf '%s\n' "$buckets" | grep -qx "pending" ||
@@ -575,7 +1129,9 @@ if [ "$RERUN_FAILED" = "1" ]; then
 fi
 
 case "$MODE" in
-    pr) wait_pr "$TARGET" ;;
+    pr)
+        if [ "$NEW_RUN" -eq 1 ]; then wait_new_run; else wait_pr "$TARGET"; fi
+        ;;
     run)
         case "${TARGET##*/}" in
             ''|*[!0-9]*) echo "error: not a run id or run url: $TARGET" >&2; exit 2 ;;
@@ -583,5 +1139,7 @@ case "$MODE" in
         wait_run "${TARGET##*/}"
         ;;
     sha) wait_sha "$TARGET" ;;
-    branch) wait_branch "$TARGET" ;;
+    branch)
+        if [ "$NEW_RUN" -eq 1 ]; then wait_new_run; else wait_branch "$TARGET"; fi
+        ;;
 esac

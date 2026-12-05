@@ -91,6 +91,18 @@ MASKED_FAILURE_RES = (
     ("error:", re.compile(r"^\s*error:")),  # 工具自己打印的 error 行（宿主未标 isError）
 )
 
+# 手写 CI 轮询指标（#618 AC：可选量化，供下一轮复盘对比「等 CI 只允许 wait-ci.sh」纪律）。
+# 背景：CI 专题会话 10 turns / 56.4 ks 里手写轮询 91 条（`gh api runs/<id>/jobs`、
+# `gh pr checks` + sleep），是 `wait-ci.sh` 12 次的 7 倍，9 个手写循环合计 109 分钟。
+# 这里只统计**查询端点出现在命令文本里的次数**——会话事件不足以可靠还原循环边界，
+# 重复次数已足以量化纪律执行情况；digest 里与 wait-ci 次数并排打印，比值即指标。
+HAND_POLL_PATTERNS = (
+    ("gh api actions/runs", "actions/runs"),
+    ("gh run view", "gh run view"),
+    ("gh run list", "gh run list"),
+    ("gh pr checks", "gh pr checks"),
+)
+
 # 预期红（#424 AC5）：下列命令的「失败」是**设计内**的，不能算交付失败。
 #   - `--selftest`：仓库里每个检查器都有「必须拒绝」的自测（`review_marker.py --selftest`
 #     预期打印 `-> refuse -> rc=3`）。#413 的 digest 3/3 条 masked failure 全是这种
@@ -698,7 +710,7 @@ def extract(path: Path, decompose: bool = False) -> str:
                 ("gh pr", "gh pr"),
                 ("gh issue", "gh issue"),
                 ("git worktree", "git worktree"),
-            ):
+            ) + HAND_POLL_PATTERNS:
                 if needle in lowered:
                     patterns[key] += 1
         elif kind == "tool/result":
@@ -761,6 +773,12 @@ def extract(path: Path, decompose: bool = False) -> str:
     )
     out.append(f"- tools: {dict(tools.most_common())}")
     out.append(f"- command patterns: {dict(patterns)}")
+    # #618：「等 CI 只允许 wait-ci.sh」的量化对照。比值 >1 说明手写轮询比唯一入口用得多，
+    # 下一轮复盘据此判断纪律是否真的被执行（详见 HAND_POLL_PATTERNS 注释）。
+    hand_polls = sum(patterns.get(key, 0) for key, _needle in HAND_POLL_PATTERNS)
+    out.append(
+        f"- hand-written CI polling: {hand_polls} (wait-ci calls: {patterns.get('wait-ci', 0)})"
+    )
     out.append(f"- retries: {dict(retries)}")
     out.append("")
     out.append("## turns")

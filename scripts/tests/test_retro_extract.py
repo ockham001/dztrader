@@ -279,6 +279,32 @@ class ExtractMaskedFailuresTest(unittest.TestCase):
         self.assertIn("DZ_EXPECT_RED=1 ./scripts/gate.sh test", masked)
         self.assertIn("FAILED new_code_test", masked)
 
+    def test_hand_written_ci_polling_is_counted_against_wait_ci(self) -> None:
+        # #618：「等 CI 只允许 wait-ci.sh」需要可量化指标。手写轮询形态按查询端点计
+        # （`actions/runs` / `gh run view` / `gh run list` / `gh pr checks`），与 wait-ci
+        # 次数并排打印，比值就是下一轮复盘的判据。
+        session = self._write_session(
+            [
+                {"type": "session", "data": {}},
+                self._call("c1", "bash", "gh api repos/o/r/actions/runs/1/jobs"),
+                self._result("c1", "jobs\n"),
+                self._call("c2", "bash", "gh api repos/o/r/actions/runs/1/jobs; sleep 20"),
+                self._result("c2", "jobs\n"),
+                self._call("c3", "bash", "gh pr checks 42"),
+                self._result("c3", "checks\n"),
+                self._call("c4", "bash", "gh run view 47445374181 --json status"),
+                self._result("c4", "success\n"),
+                self._call("c5", "bash", "./scripts/wait-ci.sh --pr 619 --status"),
+                self._result("c5", "wait-ci: PR #619 checks all pass\n"),
+            ]
+        )
+        digest = retro_extract.extract(session)
+        self.assertIn(
+            "- hand-written CI polling: 4 (wait-ci calls: 1)",
+            digest,
+            digest,
+        )
+
 
 def _event(kind: str, time_ms: int, **data) -> dict:
     return {"type": kind, "time": time_ms, "data": data}
