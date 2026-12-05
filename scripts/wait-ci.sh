@@ -446,6 +446,34 @@ EOF
     _want_call "run list --commit bbb222bbb222bbb222bbb222bbb222bbb222bbb2 --workflow ci.yml"
     _end
 
+    # ---- C3 × --new-run：CI 绿后也必须查合并态（不走 wait_pr 的那条路径）----
+    #
+    # `--pr --new-run` 是「刚 push 完」的常规用法（AGENTS §五 / closeout §4），它走
+    # wait_new_run→wait_run_for_sha→wait_run，**不经过 wait_pr**。若合并等待只挂在 wait_pr
+    # 上，这条最常用的路径就会绕过它——正是 #632「CI 绿即以为收工」的形态（#633 C3）。
+    # 这里钉住「绿了之后确实发出了合并态查询」：夹具给 OPEN+未 armed，走 await_pr_merge
+    # 的「未 armed」终态——它不空等、不重 arm，但必须先把状态读出来并明说「还没合并」。
+    _begin "--new-run --pr also checks the merge state"
+    export FAKE_GH_PR_HEAD="bbb222bbb222bbb222bbb222bbb222bbb222bbb2"
+    : >"$tmp/empty4"
+    _resp runlist 001 <"$tmp/empty4"
+    _resp runlist 002 <"$tmp/empty4"
+    printf '778\n' >"$tmp/rid778"
+    _resp runlist 003 <"$tmp/rid778"
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    # OPEN + 未 armed → await_pr_merge 的「未 armed」终态（不空等、不重 arm）
+    export FAKE_GH_PR_STATE="OPEN"
+    export FAKE_GH_PR_ARMED="no"
+    _wrun --pr 619 --new-run
+    unset FAKE_GH_PR_STATE FAKE_GH_PR_ARMED
+    _want_rc 0
+    _want_out "found run 778"
+    _want_out "the PR is NOT merged"
+    _want_call "pr view 619 --json state,mergeStateStatus,autoMergeRequest,mergedAt"
+    _end
+
     # ---- --new-run --status：head 的 run 还没出现 → 2（不猜旧 run）----------
     _begin "--status --new-run with no run yet"
     export FAKE_GIT_REMOTE_SHA="ccc333ccc333ccc333ccc333ccc333ccc333ccc3"
@@ -1205,6 +1233,15 @@ wait_run() {
                 case "$conclusion" in
                     success)
                         echo "CI green: run $run_id"
+                        # CI 绿 ≠ 已合并（#633 C3）。`--pr --new-run` 是「刚 push 完」的常规
+                        # 用法（AGENTS §五、closeout §4/§8 都这么推荐），而它走的是
+                        # wait_new_run→wait_run_for_sha→wait_run 这条链，**不经过 wait_pr**。
+                        # 若只在 wait_pr 里做合并等待，最常用的这条路径就会绕过它——正是 C3
+                        # 要消灭的形态。故成功终态在这里按 MODE 续走合并等待；`--run`/`--sha`
+                        # 没有 PR 概念、`--branch` 也不绑定 PR，均保持「绿即返回」。
+                        if [ "$MODE" = "pr" ] && [ "$AWAIT_MERGE" -eq 1 ]; then
+                            await_pr_merge "$TARGET"
+                        fi
                         exit 0
                         ;;
                     cancelled)
