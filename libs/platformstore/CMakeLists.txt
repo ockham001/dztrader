@@ -1,0 +1,45 @@
+# ============================================================
+# dzplatformstore：platform.db 交易小节 / 集合竞价三表的共享存储层（STATIC 库）
+#
+# 职责：三张表的 schema **唯一**定义 + 内置种子（90 期货品种 + 3 交易所默认）+ 只读查找。
+# 写端 = dzweb 建库（`apps/webui/db_init.cpp`）；读端 = 策略 SDK
+# （`libs/strategy_api/src/trading_sessions.cpp`）。两端必须共用同一份表名/列名/查找规则，
+# 所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore` 同一条纪律。
+#
+# 依赖方向：dzcore（异常/错误码）+ sqlite3 C API；**不**依赖 SDK 私有 DB 端口（ADR 0044
+# 决策 1），也不依赖任何 apps/ 代码。
+# ============================================================
+add_library(dzplatformstore STATIC)
+file(GLOB PLATFORMSTORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+target_sources(dzplatformstore PRIVATE ${PLATFORMSTORE_SOURCES})
+target_include_directories(dzplatformstore PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+# Conan 的 sqlite3 recipe 不传递 include dir（与 dzsysmonstore / apps/webui 同一处理）：
+# 本库直接用 sqlite3 C API，消费方（SDK 私有实现、dzweb、测试）也要拿到 sqlite3.h。
+find_package(SQLite3 REQUIRED)
+find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
+target_include_directories(dzplatformstore PUBLIC ${SQLITE3_INCLUDE_DIR})
+target_link_libraries(dzplatformstore
+    PUBLIC dzcore
+    PUBLIC SQLite::SQLite3
+)
+if(WIN32)
+    target_compile_definitions(dzplatformstore PUBLIC _CRT_SECURE_NO_WARNINGS)
+endif()
+# 将被链入 dztrader_sdk 动态库，静态库对象需 PIC（与 dzsdkdb / dztdstore 一致）。
+set_target_properties(dzplatformstore PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# ============================================================
+# 单元测试：每个 *_test.cpp 独立编译运行
+# ============================================================
+file(GLOB PLATFORMSTORE_TESTS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")
+foreach(testfile ${PLATFORMSTORE_TESTS})
+    get_filename_component(testname ${testfile} NAME_WE)
+    dz_add_test(dzplatformstore_${testname}
+        SOURCES ${testfile} tests/test_main.cpp
+        LABELS fast)
+    target_link_libraries(dzplatformstore_${testname} PRIVATE
+        dzplatformstore dztest_support GTest::gtest)
+endforeach()

@@ -32,13 +32,16 @@ namespace dztrader {
 /**
  * @brief 合约属性（组件文档 §3；`dz_db_query_instruments` 的解码子集）
  *
- * 三项都由合约元数据来源（#161 的内部依赖缝，默认实现见 `bar_strategy/dependencies.h`）填充：
+ * 四项都由合约元数据来源（#161 的内部依赖缝，默认实现见 `bar_strategy/dependencies.h`）填充：
  * `volume_multiple`（合约乘数，Tier 1 盈亏换算，#159）、`price_tick`（最小变动价位，下单价格
- * 对齐，#160）、`exchange_id`（交易所，仅诊断/展示）。元数据源不可用时三项保持 0/空——此时
- * 盈亏恒为 0、价格不做 tick 对齐，A 在启动诊断里显式声明该已知限制（组件文档 §6）。
+ * 对齐，#160）、`exchange_id`（交易所，交易所级交易小节默认的查找键）与 `product_id`
+ * （品种代码，品种级交易小节查找键；#627）。元数据源不可用时四项保持 0/空——此时盈亏恒为 0、
+ * 价格不做 tick 对齐、交易小节退回交易所默认或内置退化表，A 在启动诊断里显式声明该已知限制
+ * （组件文档 §6）。
  */
 struct InstrumentSpec {
-    std::string exchange_id;     ///< 交易所（仅诊断/展示；AUTO 下单不需要）
+    std::string exchange_id;     ///< 交易所（交易小节交易所级默认的查找键、诊断/展示）
+    std::string product_id;      ///< 品种代码（交易小节品种级查找键；可空）
     double volume_multiple = 0;  ///< 合约乘数（> 0；浮动盈亏换算成钱）
     double price_tick = 0;       ///< 最小变动价位（> 0；下单价格对齐；0 = 元数据不可用）
 };

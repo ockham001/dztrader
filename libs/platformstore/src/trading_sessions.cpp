@@ -1,0 +1,304 @@
+/**
+ * @file trading_sessions.cpp
+ * @brief 交易小节 / 集合竞价三表的建表、种子写入与只读查找实现
+ *
+ * 直连 sqlite3 C API（不依赖 SDK 私有 DB 端口）：写端是 dzweb 的 platform.db 连接、读端是
+ * 策略 SDK 的只读连接，两者都只拿得到 `sqlite3*`，与 `apps/webui` 现有 platform.db 用法一致。
+ */
+#include <dztrader/platformstore/trading_sessions.h>
+
+#include <sqlite3.h>
+
+#include <format>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dztrader::platformstore {
+
+namespace {
+
+constexpr const char* kSchemaSql = R"(
+CREATE TABLE IF NOT EXISTS trading_sessions (
+    key TEXT NOT NULL PRIMARY KEY,
+    key_type TEXT NOT NULL,
+    exchange_id TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+
+CREATE TABLE IF NOT EXISTS trading_session_segments (
+    key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    begin_sec INTEGER NOT NULL,
+    end_sec INTEGER NOT NULL,
+    PRIMARY KEY (key, seq)
+);
+
+CREATE TABLE IF NOT EXISTS auction_windows (
+    key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    begin_sec INTEGER NOT NULL,
+    end_sec INTEGER NOT NULL,
+    PRIMARY KEY (key, seq)
+);
+)";
+
+/// 语句守卫：prepare 失败抛异常，析构 finalize（异常路径也不泄漏）
+class Statement {
+public:
+    Statement(sqlite3* db, const char* sql)
+        : db_(db) {
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
+            throw std::runtime_error(std::format(
+                "platform db prepare failed | sql=\"{}\" error=\"{}\"", sql, sqlite3_errmsg(db)));
+        }
+    }
+    ~Statement() {
+        if (stmt_ != nullptr) {
+            sqlite3_finalize(stmt_);
+        }
+    }
+    Statement(const Statement&) = delete;
+    Statement& operator=(const Statement&) = delete;
+    Statement(Statement&&) = delete;
+    Statement& operator=(Statement&&) = delete;
+
+    [[nodiscard]] sqlite3_stmt* get() const noexcept { return stmt_; }
+
+    /// @brief 步进到结束（INSERT/UPDATE 用）；失败抛异常
+    void step_done(std::string_view what) {
+        if (sqlite3_step(stmt_) != SQLITE_DONE) {
+            throw std::runtime_error(std::format("platform db write failed | stage={} error=\"{}\"",
+                                                 what, sqlite3_errmsg(db_)));
+        }
+    }
+
+    /// @brief 步进一次；返回 true = 有行，false = 无行（STEP 失败抛异常）
+    bool step_row(std::string_view what) {
+        const int rc = sqlite3_step(stmt_);
+        if (rc == SQLITE_ROW) {
+            return true;
+        }
+        if (rc == SQLITE_DONE) {
+            return false;
+        }
+        throw std::runtime_error(std::format("platform db read failed | stage={} error=\"{}\"",
+                                             what, sqlite3_errmsg(db_)));
+    }
+
+private:
+    sqlite3* db_ = nullptr;
+    sqlite3_stmt* stmt_ = nullptr;
+};
+
+/// 绑定 TEXT（失败抛异常；sqlite3_bind_text 的生命周期用 SQLITE_TRANSIENT 拷贝）
+void bind_text(Statement& statement, int index, std::string_view value, std::string_view what) {
+    if (sqlite3_bind_text(statement.get(), index, value.data(), static_cast<int>(value.size()),
+                          SQLITE_TRANSIENT) != SQLITE_OK) {
+        throw std::runtime_error(std::format("platform db bind failed | stage={}", what));
+    }
+}
+
+/// 绑定 int（失败抛异常）
+void bind_int(Statement& statement, int index, std::int32_t value, std::string_view what) {
+    if (sqlite3_bind_int(statement.get(), index, value) != SQLITE_OK) {
+        throw std::runtime_error(std::format("platform db bind failed | stage={}", what));
+    }
+}
+
+/// 执行无结果 DDL/事务语句
+void exec(sqlite3* db, const char* sql, std::string_view what) {
+    char* error = nullptr;
+    if (sqlite3_exec(db, sql, nullptr, nullptr, &error) != SQLITE_OK) {
+        const std::string message = error != nullptr ? error : sqlite3_errmsg(db);
+        sqlite3_free(error);
+        throw std::runtime_error(
+            std::format("platform db {} failed | error=\"{}\"", what, message));
+    }
+}
+
+/// 写一个 key 的 seed 行（key 已存在时整行跳过；调用方保证在事务内）
+void insert_seed_key(sqlite3* db,
+                     std::string_view key,
+                     std::string_view key_type,
+                     std::string_view exchange_id,
+                     const SessionPattern& pattern) {
+    // 已存在的 key 一律不动（用户手工改的行优先）：先试插主表，冲突即整行跳过。
+    // 注意不能用 `sqlite3_changes() == 0` 判重——它统计所有写操作，语义耦合；用 RETURNING
+    // 不可用时最稳的判据是显式 SELECT。这里直接先查再插（seed 是低频启动路径）。
+    {
+        Statement exists(db, "SELECT 1 FROM trading_sessions WHERE key = ?1 AND key_type = ?2");
+        bind_text(exists, 1, key, "seed_exists_key");
+        bind_text(exists, 2, key_type, "seed_exists_key");
+        if (exists.step_row("seed_exists_key")) {
+            return;
+        }
+    }
+    {
+        Statement insert(db,
+                         "INSERT INTO trading_sessions(key, key_type, exchange_id) "
+                         "VALUES(?1, ?2, ?3)");
+        bind_text(insert, 1, key, "seed_key");
+        bind_text(insert, 2, key_type, "seed_key");
+        if (exchange_id.empty()) {
+            if (sqlite3_bind_null(insert.get(), 3) != SQLITE_OK) {
+                throw std::runtime_error("platform db bind failed | stage=seed_key");
+            }
+        } else {
+            bind_text(insert, 3, exchange_id, "seed_key");
+        }
+        insert.step_done("seed_key");
+    }
+    {
+        Statement insert(db,
+                         "INSERT INTO trading_session_segments(key, seq, begin_sec, end_sec) "
+                         "VALUES(?1, ?2, ?3, ?4)");
+        for (std::int32_t i = 0; i < pattern.session_count; ++i) {
+            const TimeRange& range = pattern.sessions[static_cast<std::size_t>(i)];
+            bind_text(insert, 1, key, "seed_segment");
+            bind_int(insert, 2, i, "seed_segment");
+            bind_int(insert, 3, range.begin_sec, "seed_segment");
+            bind_int(insert, 4, range.end_sec, "seed_segment");
+            insert.step_done("seed_segment");
+            sqlite3_reset(insert.get());
+            sqlite3_clear_bindings(insert.get());
+        }
+    }
+    {
+        Statement insert(db,
+                         "INSERT INTO auction_windows(key, seq, kind, begin_sec, end_sec) "
+                         "VALUES(?1, ?2, ?3, ?4, ?5)");
+        for (std::int32_t i = 0; i < pattern.auction_count; ++i) {
+            const TimeRange& range = pattern.auctions[static_cast<std::size_t>(i)];
+            bind_text(insert, 1, key, "seed_auction");
+            bind_int(insert, 2, i, "seed_auction");
+            bind_text(insert, 3, kAuctionKindOpen, "seed_auction");
+            bind_int(insert, 4, range.begin_sec, "seed_auction");
+            bind_int(insert, 5, range.end_sec, "seed_auction");
+            insert.step_done("seed_auction");
+            sqlite3_reset(insert.get());
+            sqlite3_clear_bindings(insert.get());
+        }
+    }
+}
+
+/// 品种级 / 交易所级行是否存在
+[[nodiscard]] bool key_exists(sqlite3* db, std::string_view key, std::string_view key_type) {
+    Statement statement(db, "SELECT 1 FROM trading_sessions WHERE key = ?1 AND key_type = ?2");
+    bind_text(statement, 1, key, "lookup_key");
+    bind_text(statement, 2, key_type, "lookup_key");
+    return statement.step_row("lookup_key");
+}
+
+/// 读一个 key 的段行与竞价行（`seq` 升序；调用前已确认 key 存在）
+void load_key_rows(sqlite3* db, std::string_view key, SessionLookupResult* result) {
+    {
+        Statement select(db,
+                         "SELECT begin_sec, end_sec FROM trading_session_segments "
+                         "WHERE key = ?1 ORDER BY seq");
+        bind_text(select, 1, key, "lookup_segments");
+        while (select.step_row("lookup_segments")) {
+            result->sessions.push_back(SessionSegmentRow{
+                .begin_sec = sqlite3_column_int(select.get(), 0),
+                .end_sec = sqlite3_column_int(select.get(), 1),
+            });
+        }
+    }
+    {
+        Statement select(db,
+                         "SELECT kind, begin_sec, end_sec FROM auction_windows "
+                         "WHERE key = ?1 ORDER BY seq");
+        bind_text(select, 1, key, "lookup_auctions");
+        while (select.step_row("lookup_auctions")) {
+            const auto* kind = reinterpret_cast<const char*>(sqlite3_column_text(select.get(), 0));
+            result->auctions.push_back(AuctionWindowRow{
+                .kind = kind != nullptr ? std::string(kind) : std::string{},
+                .begin_sec = sqlite3_column_int(select.get(), 1),
+                .end_sec = sqlite3_column_int(select.get(), 2),
+            });
+        }
+    }
+}
+
+}  // namespace
+
+void create_trading_session_schema(sqlite3* db) {
+    if (db == nullptr) {
+        throw std::runtime_error("platform db unavailable | reason=null_handle");
+    }
+    exec(db, kSchemaSql, "create trading session schema");
+}
+
+void seed_trading_sessions(sqlite3* db) {
+    if (db == nullptr) {
+        throw std::runtime_error("platform db unavailable | reason=null_handle");
+    }
+    if (sqlite3_busy_timeout(db, 5000) != SQLITE_OK) {
+        throw std::runtime_error("platform db busy timeout setup failed");
+    }
+    exec(db, "BEGIN IMMEDIATE", "seed transaction begin");
+    try {
+        for (const ProductSessionSeed& seed : product_seeds()) {
+            const auto index = static_cast<std::size_t>(seed.pattern);
+            if (index >= session_patterns().size()) {
+                throw std::runtime_error("platform seed pattern index out of range");
+            }
+            insert_seed_key(db, seed.key, kKeyTypeProduct, seed.exchange_id,
+                            session_patterns()[index]);
+        }
+        for (const ExchangeSessionSeed& seed : exchange_seeds()) {
+            // 交易所级默认行：exchange_id 复用 key（每个默认行就属于该交易所），
+            // 便于按 exchange_id 统一过滤。
+            insert_seed_key(db, seed.key, kKeyTypeExchange, seed.key, seed.pattern);
+        }
+    } catch (...) {
+        exec(db, "ROLLBACK", "seed transaction rollback");
+        throw;
+    }
+    exec(db, "COMMIT", "seed transaction commit");
+}
+
+SessionLookupResult lookup_trading_sessions(sqlite3* db,
+                                            std::string_view product_id,
+                                            std::string_view exchange_id) {
+    SessionLookupResult result;
+    if (db == nullptr) {
+        result.message = "platform database unavailable";
+        return result;
+    }
+    try {
+        std::string key;
+        if (!product_id.empty()) {
+            if (key_exists(db, product_id, kKeyTypeProduct)) {
+                key = std::string(product_id);
+            }
+        }
+        if (key.empty() && !exchange_id.empty()) {
+            if (key_exists(db, exchange_id, kKeyTypeExchange)) {
+                key = std::string(exchange_id);
+                result.exchange_default = true;
+            }
+        }
+        if (key.empty()) {
+            result.status = SessionLookupStatus::Missing;
+            result.message = std::format("no trading session row for product {} and exchange {}",
+                                         product_id, exchange_id);
+            return result;
+        }
+        load_key_rows(db, key, &result);
+        result.status = SessionLookupStatus::Loaded;
+    } catch (const std::exception&) {
+        // 平台库不可用时策略只能降级，不能崩：SQL 错误/表缺失统一转 SourceUnavailable。
+        result.status = SessionLookupStatus::SourceUnavailable;
+        result.sessions.clear();
+        result.auctions.clear();
+        result.exchange_default = false;
+        result.message = "platform database query failed";
+    }
+    return result;
+}
+
+}  // namespace dztrader::platformstore

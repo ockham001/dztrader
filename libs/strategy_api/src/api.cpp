@@ -36,6 +36,7 @@
 #include "output_limit.h"
 #include "db_database.h"
 #include "td_instrument_query.h"
+#include "trading_sessions.h"
 #include "trading_day.h"
 
 using namespace dztrader;
@@ -1748,6 +1749,14 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
         LastError::set(DZ_EC_SYSTEM, "unknown exception");
     }
     return NULL;
+}
+
+DZ_API int32_t dz_db_query_trading_sessions(const char* product_id,
+                                            const char* exchange_id,
+                                            DzTradingSessionTable* out) {
+    // 实现体在 trading_sessions.cpp（platform.db 只读缓存 + 换算/校验）；本函数只做 ABI 包装：
+    // 参数校验与异常→LastError 已由实现体完成（查询用裸 sqlite3，不涉及 DzDatabase 端口）。
+    return dztrader::strategy_api_internal::query_trading_sessions(product_id, exchange_id, out);
 }
 
 /* ── 错误信息三函数 ── */

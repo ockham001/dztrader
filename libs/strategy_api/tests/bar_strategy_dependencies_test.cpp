@@ -192,10 +192,11 @@ TEST_F(BarStrategyDependenciesTest, HistoryUnavailableWithoutDatabase) {
 // 依赖聚合的默认值（生产入口不显式注入时框架的行为）
 // ============================================================
 
-/// `FrameworkDependencies` 默认 = 退化小节表 + 默认回卷时刻 + 空 loader（走默认实现）
-TEST(BarStrategyDependenciesTestDefault, DefaultsUseDegradedTableAndDefaultClock) {
+/// `FrameworkDependencies` 默认 = 空 loader（走默认 platform.db / 归档实现）+ 默认回卷时刻
+TEST(BarStrategyDependenciesTestDefault, DefaultsUseDefaultImplementations) {
     const FrameworkDependencies dependencies{};
-    EXPECT_TRUE(dztrader::is_degraded_session_table(dependencies.session_table));
+    EXPECT_FALSE(static_cast<bool>(dependencies.session))
+        << "an empty loader means the default platform.db implementation";
     EXPECT_EQ(dependencies.rollback_clock_ms, dztrader::DEFAULT_ROLLBACK_CLOCK_MS);
     EXPECT_FALSE(static_cast<bool>(dependencies.history))
         << "an empty loader means the default archive implementation";

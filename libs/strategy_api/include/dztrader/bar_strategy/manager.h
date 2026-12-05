@@ -256,12 +256,13 @@ public:
      * @brief 构造 A（完整依赖注入形态）
      * @param dependencies 三个内部依赖缝 + 回卷时刻（组件文档 §5.3/§5.5/§8）
      *
-     * 「是否退化」由表自身判定（`is_degraded_session_table`），不另设标志位：两个独立状态
-     * 会互相矛盾（注入真实表却仍打印 degraded 诊断），而这条诊断正是 §5.5 要保证的口径。
+     * 「是否退化」**按品种在启动期逐实例判定**（`is_degraded_session_table`），不另设标志位：
+     * 每个品种的小节表来源（platform.db 品种级 / 交易所级默认 / 退化表）可能不同，全局标志会
+     * 与事实矛盾，而启动诊断正是 §5.5 要保证的口径。退化表的实际构造点仍只有
+     * `degraded_trading_session_table()` 一处。
      */
     explicit BarStrategyManager(const bar_strategy_internal::FrameworkDependencies& dependencies)
-        : dependencies_(dependencies),
-          degraded_(is_degraded_session_table(dependencies.session_table)) {}
+        : dependencies_(dependencies) {}
 
     /**
      * @brief 构造 A（只需要换小节表/回卷时刻的简化形态）
@@ -319,6 +320,7 @@ public:
             return;
         }
         create_instances();
+        print_session_table_diagnostics();
         print_metadata_diagnostics();
         schedule_daily_rollback();
         warmup_history_replay();
@@ -693,6 +695,14 @@ private:
                     /*notify=*/true, /*error_level=*/true);
         }
 
+        // 1b. 交易小节表（#627 接缝 3）：品种级优先、交易所级默认兜底。查不到/非法/数据源
+        // 不可用都**不阻断** add（与启动期同口径，按退化表继续），只打一条降级诊断。
+        bar_strategy_internal::SessionTableResult session = load_session_table(spec);
+        note_session_table_result(session);
+        if (session.status != bar_strategy_internal::SessionTableStatus::Loaded) {
+            report_session_table_degraded(instrument_id, session);
+        }
+
         // 2. 订阅（追加，不替换）。失败 → 命令失败、内存不变（§8 第 2 步）。
         if (!subscribe_one(instrument_id)) {
             return command_error(
@@ -711,8 +721,8 @@ private:
             .params = &params_,
             .scaling = effective_.scaling,
         };
-        auto [slot, inserted] = instruments_.try_emplace(
-            instrument_id, *this, init, dependencies_.session_table, effective_.config.period_sec);
+        auto [slot, inserted] = instruments_.try_emplace(instrument_id, *this, init, session.table,
+                                                         effective_.config.period_sec);
         if (!inserted) {
             unsubscribe_one(instrument_id);
             return command_error(std::format(
@@ -1689,18 +1699,10 @@ private:
         return true;
     }
 
-    /// @brief 启动诊断：有效配置两行 + 退化小节表口径 + 启动摘要（组件文档 §5.5/§7）
+    /// @brief 启动诊断：有效配置两行 + 启动摘要（组件文档 §5.5/§7）
     void print_startup_diagnostics() const {
         std::cerr << format_effective_config(effective_) << '\n';
         std::cerr << format_effective_accounts(effective_.config.accounts) << '\n';
-        if (degraded_) {
-            std::cerr << std::format(
-                             "trading session table degraded | mode=builtin sessions={} "
-                             "auction_windows={} reason=platform_db_absent",
-                             dependencies_.session_table.session_count,
-                             dependencies_.session_table.auction_count)
-                      << '\n';
-        }
         std::cerr << std::format(
                          "bar strategy start | instrument_count={} period_sec={} max_lookback={} "
                          "buffer_bars={}",
@@ -1716,8 +1718,114 @@ private:
                          scale_rounding_name(effective_.scaling.rounding),
                          effective_.scaling.min_one ? 1 : 0)
                   << '\n';
-        // 合约元数据的已知限制诊断在**查到元数据之后**打印（`print_metadata_diagnostics`）：
-        // 有没有元数据来源是运行期事实（platform.db 在不在），不能在配置阶段断言。
+        // 交易小节表与合约元数据的诊断都要等「逐品种查到数据」之后才能打印
+        // （`print_session_table_diagnostics` / `print_metadata_diagnostics`）。
+    }
+
+    // ==== 交易小节/竞价窗口来源（#627 接缝 3；组件文档 §5.5）====
+
+    /**
+     * @brief 查一个品种的交易小节表（注入的 loader 优先，否则走默认 platform.db 实现）
+     *
+     * 查找键来自合约元数据：`product_id` 品种级优先、`exchange_id` 交易所级默认兜底。元数据
+     * 不可用时两个键都为空 → 默认实现返回 `Missing`（或数据源不可用时的
+     * `SourceUnavailable`），框架按退化表继续。
+     *
+     * @param spec 该品种已查到的合约元数据（`SourceUnavailable` 时全空）
+     * @return 小节表加载结果（四态）
+     */
+    [[nodiscard]] bar_strategy_internal::SessionTableResult load_session_table(
+        const InstrumentSpec& spec) {
+        if (dependencies_.session) {
+            return dependencies_.session(spec.product_id, spec.exchange_id);
+        }
+        return bar_strategy_internal::load_trading_session_table(spec.product_id, spec.exchange_id);
+    }
+
+    /// @brief 记账一次小节表结局（`print_session_table_diagnostics` 的计数口径）
+    void note_session_table_result(const bar_strategy_internal::SessionTableResult& result) {
+        switch (result.status) {
+            case bar_strategy_internal::SessionTableStatus::Loaded:
+                if (is_degraded_session_table(result.table)) {
+                    // 显式注入退化表（测试强制退化口径）：按 loaded 记账但在诊断里点名
+                    ++session_degraded_count_;
+                } else {
+                    ++session_loaded_count_;
+                }
+                break;
+            case bar_strategy_internal::SessionTableStatus::Missing:
+                ++session_missing_count_;
+                break;
+            case bar_strategy_internal::SessionTableStatus::Invalid:
+                ++session_invalid_count_;
+                break;
+            case bar_strategy_internal::SessionTableStatus::SourceUnavailable:
+                session_source_unavailable_ = true;
+                break;
+        }
+    }
+
+    /**
+     * @brief 交易小节表口径诊断（启动期，逐品种结局汇总；组件文档 §5.5）
+     *
+     * 三档口径，必须能区分「没装新库」「查不到这个品种」「表内容非法」——后者最危险，静默按
+     * 退化表切 K 线会让策略以为自己在生产口径下运行。
+     */
+    void print_session_table_diagnostics() const {
+        const std::size_t total = instruments_.size();
+        if (total == 0) {
+            // 没有实例（契约元数据全部缺失/on_init 全部抛异常）时没有「逐品种小节表」可谈；
+            // 不要打印 loaded=0，那会让人误以为数据源已接上。
+            std::cerr << "trading session table | instrument_count=0 reason=no_instances\n";
+            return;
+        }
+        if (session_source_unavailable_) {
+            const bar::TradingSessionTable degraded = degraded_trading_session_table();
+            std::cerr << std::format(
+                             "trading session table degraded | mode=builtin sessions={} "
+                             "auction_windows={} reason=platform_db_absent instrument_count={}",
+                             degraded.session_count, degraded.auction_count, total)
+                      << '\n';
+            return;
+        }
+        if (session_missing_count_ == 0 && session_invalid_count_ == 0 &&
+            session_degraded_count_ == 0) {
+            std::int32_t session_total = 0;
+            std::int32_t auction_total = 0;
+            for (const auto& [instrument_id, node] : instruments_) {
+                (void)instrument_id;
+                session_total += node.builder.session_table().session_count;
+                auction_total += node.builder.session_table().auction_count;
+            }
+            std::cerr << std::format(
+                             "trading session table loaded | source=platform_db "
+                             "instrument_count={} sessions_total={} auction_windows_total={}",
+                             session_loaded_count_, session_total, auction_total)
+                      << '\n';
+            return;
+        }
+        std::cerr << std::format(
+                         "trading session table degraded | mode=partial loaded={} missing={} "
+                         "invalid={} reason=lookup_missed instrument_count={}",
+                         session_loaded_count_, session_missing_count_, session_invalid_count_,
+                         total)
+                  << '\n';
+    }
+
+    /// @brief 单品种小节表降级诊断（`instrument add` 运行期路径；启动期汇总见上）
+    static void report_session_table_degraded(
+        const std::string& instrument_id,
+        const bar_strategy_internal::SessionTableResult& session) {
+        std::cerr << std::format(
+                         "trading session table degraded | instrument={} status={} detail=\"{}\"",
+                         instrument_id,
+                         session.status == bar_strategy_internal::SessionTableStatus::Missing
+                             ? "missing"
+                         : session.status == bar_strategy_internal::SessionTableStatus::Invalid
+                             ? "invalid"
+                             : "source_unavailable",
+                         session.message)
+                  << '\n';
     }
 
     // ==== 合约元数据来源（#161 接缝 2；组件文档 §3/§8）====
@@ -2124,7 +2232,7 @@ private:
         }
         const bar::TickBucket bucket =
             bar::resolve_tick_bucket(bar::TradingTime::from_clock(tick.time),
-                                     dependencies_.session_table, effective_.config.period_sec);
+                                     node.builder.session_table(), effective_.config.period_sec);
         if (!bucket.in_session) {
             return false;  // 非交易时段：builder 丢弃并计数
         }
@@ -2209,8 +2317,12 @@ private:
                 .params = &params_,
                 .scaling = effective_.scaling,
             };
-            auto [slot, inserted] = instruments_.try_emplace(
-                instrument_id, *this, init, dependencies_.session_table, period_sec);
+            // 交易小节表（#627 接缝 3）：品种级优先、交易所级默认兜底。非 Loaded 一律按内置
+            // 退化表继续（K 线口径降级，不阻断启动），结局计入启动诊断。
+            bar_strategy_internal::SessionTableResult session = load_session_table(spec);
+            note_session_table_result(session);
+            auto [slot, inserted] =
+                instruments_.try_emplace(instrument_id, *this, init, session.table, period_sec);
             if (!inserted) {
                 continue;  // 配置层已保证 instruments 不重复
             }
@@ -2252,11 +2364,17 @@ private:
     /// 启动加载的配置仓（document + effective；`param set` / `account *` 的写回接缝 #162）
     std::unique_ptr<ConfigStore> store_;
     EffectiveConfig effective_;  ///< 启动快照（构建实例用，进程内不变）
-    /// 三个内部依赖缝 + 回卷时刻（#161；测试经它注入 fake 历史/元数据，§5.3）
-    /// 小节表/回卷时刻/数据源**只在这里保存一份**——派生副本（`session_table_` 等）会让两个
-    /// 状态有机会互相矛盾，而诊断与续接过滤都读这张表。
+    /// 三个内部依赖缝 + 回卷时刻（#161；测试经它注入 fake 历史/元数据/小节表，§5.3）
+    /// **只有 loader 与回卷时刻保存在这里**：小节表本身按品种解析后存进各节点（builder 按值
+    /// 持有唯一一份），续接过滤与诊断都读节点里的那张表，避免「全局表 + 每品种表」两份状态
+    /// 有机会互相矛盾。
     bar_strategy_internal::FrameworkDependencies dependencies_;
-    bool degraded_ = true;  ///< 由依赖聚合的小节表判定（诊断口径，§5.5）
+    // 交易小节表口径计数（#627；启动诊断，§5.5）。按品种逐实例统计——各品种来源可能不同。
+    std::size_t session_loaded_count_ = 0;     ///< 命中真实小节表（品种级/交易所默认）
+    std::size_t session_degraded_count_ = 0;   ///< 显式注入退化表（强制退化口径）
+    std::size_t session_missing_count_ = 0;    ///< 两级 key 都查不到
+    std::size_t session_invalid_count_ = 0;    ///< 行非法（无法构成合法表）
+    bool session_source_unavailable_ = false;  ///< 数据源不可用（部署级降级）
     /// 默认交易库句柄（懒开：`dz_db_open_default`；`on_stop` 关闭）。历史与元数据共用。
     DzDatabase* archive_db_ = nullptr;
     bool archive_db_attempted_ = false;         ///< 已尝试打开（失败也只试一次）

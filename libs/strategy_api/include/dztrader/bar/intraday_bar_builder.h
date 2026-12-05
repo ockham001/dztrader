@@ -185,6 +185,9 @@ public:
     /// @brief 累计丢弃计数（构造后从 0 累计）
     [[nodiscard]] BarBuilderStats stats() const noexcept { return stats_; }
 
+    /// @brief 本实例使用的交易小节与竞价窗口表（只读；A 的续接过滤与诊断读同一份）
+    [[nodiscard]] const TradingSessionTable& session_table() const noexcept { return table_; }
+
     /**
      * @brief 用归档的最后一根 bar 续接（final 或 forming），恢复交易日与累计量额基准
      *

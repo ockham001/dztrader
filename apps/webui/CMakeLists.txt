@@ -64,6 +64,7 @@ target_link_libraries(dzweb_obj PUBLIC
     dzshm
     dzprocess
     dzsysmonstore
+    dzplatformstore
     strategy_api_headers
     dzcore
     dzlog

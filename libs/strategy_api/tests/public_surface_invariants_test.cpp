@@ -426,7 +426,10 @@ std::map<std::string, std::vector<std::string>> parse_aligned_structs(std::strin
 // 冻结表
 // ============================================================
 
-/// @brief 冻结的 C ABI 函数名（49 个 `dz_*`，排序后便于比对；来源 = api.h / api.cpp）
+/// @brief 冻结的 C ABI 函数名（50 个 `dz_*`，排序后便于比对；来源 = api.h / api.cpp）
+///
+/// 最近一次变更（#627）：新增 `dz_db_query_trading_sessions`（platform.db 交易小节/竞价
+/// 窗口的定长 POD 查询，依据 ADR 0018 决策 3 + ADR 0071 决策 6）。
 constexpr const char* kFrozenCApiFunctions[] = {
     "dz_cancel_order",
     "dz_db_close",
@@ -438,6 +441,7 @@ constexpr const char* kFrozenCApiFunctions[] = {
     "dz_db_query_position",
     "dz_db_query_trade",
     "dz_db_query_trading_account",
+    "dz_db_query_trading_sessions",
     "dz_errcode",
     "dz_errmsg",
     "dz_errstr",
@@ -925,7 +929,7 @@ TEST(PublicSurfaceInvariants, ExportedSymbolWhitelistIsCAbiOnly) {
 }
 
 /**
- * @brief C ABI 冻结：api.h 声明与 api.cpp 定义都精确等于 49 个冻结的 dz_*
+ * @brief C ABI 冻结：api.h 声明与 api.cpp 定义都精确等于 50 个冻结的 dz_*
  *
  * 两个方向都查：删函数（声明没了/定义没了）与加函数（多一个 dz_*）都会失败。名字集合相等
  * 也隐含了「声明与定义一一对应」——只加声明不实现、或只实现不声明，都会在这里红。

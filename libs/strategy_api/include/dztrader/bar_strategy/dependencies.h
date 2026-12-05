@@ -3,13 +3,14 @@
  * @brief BarStrategy 框架的内部依赖缝与回放原语（issue #161；**内部面，不进公开承诺面**）
  *
  * 框架在运行期要碰三件**外部数据**：历史 K 线（归档域）、交易小节/竞价窗口表（platform.db）、
- * 合约元数据（platform.db）。三者都属于「平台侧数据源」，v1 里前两者尚未落地（[ADR
- * 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、归档域
- * #4）——把它们的获取方式写死在框架里，会让回放/竞价/元数据失败路径只能 靠真实归档库或真实
- * platform.db 验证，等于没有测试。因此这里定义**内部接缝**：
+ * 合约元数据（trade.db 的 `instruments` 表）。三者都属于「平台侧数据源」，其中历史 K 线在 v1
+ * 尚未落地（归档域 #4；[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md)
+ * 决策 1）。把它们的获取方式写死在框架里，会让回放/竞价/元数据失败路径只能靠真实归档库或
+ * 真实 platform.db 验证，等于没有测试。因此这里定义**内部接缝**：
  *
- *   - 生产入口 `run_bar_strategy()` 不暴露本头，默认实现见 {@link query_archive_history}
- *     与 {@link load_archive_metadata}（分别调 `dz_db_query_bar` / `dz_db_query_instruments`）；
+ *   - 生产入口 `run_bar_strategy()` 不暴露本头，默认实现见 {@link query_archive_history} /
+ *     {@link load_trading_session_table} / {@link load_archive_metadata}（分别调
+ *     `dz_db_query_bar` / `dz_db_query_trading_sessions` / `dz_db_query_instruments`）；
  *   - 测试经 `bar_strategy_internal::run_bar_strategy_with(FrameworkDependencies)` 注入
  *     fake 实现（Seam B），不需要任何真实库。
  *
@@ -52,15 +53,15 @@ namespace dztrader {
 inline constexpr std::int32_t DEFAULT_ROLLBACK_CLOCK_MS = 18 * 60 * 60 * 1000;
 
 /**
- * @brief v1 内置退化交易小节表（组件文档 §5.5）
+ * @brief 内置退化交易小节表（数据源不可用 / 两级 key 都查不到时的降级形态；组件文档 §5.5）
  *
- * platform.db 的交易小节/竞价窗口数据源尚未落地（ADR 0018 决策 2/3），v1 用内置退化表：
- * 单小节 `[0, 86399]`（覆盖全部交易日内秒）、无竞价窗口。**这不是新数据源、也不是配置
- * 项**（ADR 0032 决策 8 不引入占位配置），只是数据源落地前框架内置的临时表，代码里只有
- * 一处构造，落地后删除。
+ * platform.db 的交易小节/竞价窗口数据源由 `dz_db_query_trading_sessions` 提供（ADR 0018
+ * 决策 2/3、ADR 0071 决策 6、issue #627）；只有**数据源不可用**（库缺失/旧库无表）或
+ * **查无此 key** 时才退回本表：单小节 `[0, 86399]`（覆盖全部交易日内秒）、无竞价窗口。
+ * **这不是数据源、也不是配置项**（ADR 0032 决策 8 不引入占位配置），是降级口径的唯一构造点。
  *
- * 三条已知限制（策略与迁移必须知晓）：竞价 tick 按普通 tick 处理（`ctx.is_auction()` 恒
- * false）、小节末端整点 tick 会开新 bar、无交易时段过滤。
+ * 退化口径下三条已知限制（启动诊断会声明；真实小节表下消失）：竞价 tick 按普通 tick 处理
+ * （`ctx.is_auction()` 恒 false）、小节末端整点 tick 会开新 bar、无交易时段过滤。
  *
  * @return 合法的退化表（`TradingSessionTable::valid()` 为 true）
  */
@@ -313,39 +314,119 @@ using InstrumentMetadataLoader = std::function<MetadataResult(std::string_view)>
                                                           std::string_view instrument_id);
 
 // ============================================================
+// 接缝 3：交易小节/竞价窗口来源（默认 dz_db_query_trading_sessions 解码）
+// ============================================================
+
+/// @brief 交易小节表加载结局（四者必须区分，见 {@link SessionTableResult}）
+enum class SessionTableStatus : std::uint8_t {
+    Loaded,             ///< 命中（品种级或交易所级默认）
+    Missing,            ///< 数据源可用，但品种级与交易所级两级 key 都查不到 → 退化表
+    Invalid,            ///< 数据源可用，但行内容无法构成合法小节表 → 退化表
+    SourceUnavailable,  ///< 数据源不可用（platform.db 缺失/旧库无表）→ 部署级降级
+};
+
+/// @brief 交易小节表加载结果（`table` 在非 `Loaded` 时是内置退化表）
+///
+/// `message` 约定同 `MetadataResult::message`：**纯 prose**（小写英文、不内嵌 `| k=v`），
+/// 它会被日志站点作为 `detail="…"` 的值包裹。
+struct SessionTableResult {
+    SessionTableStatus status = SessionTableStatus::SourceUnavailable;
+    bar::TradingSessionTable table = degraded_trading_session_table();
+    std::string message;  ///< 诊断消息（非 `Loaded` 时非空）
+};
+
+/// @brief 交易小节表来源（内部接缝；空 = 使用 {@link load_trading_session_table}）
+using TradingSessionLoader =
+    std::function<SessionTableResult(std::string_view product_id, std::string_view exchange_id)>;
+
+/**
+ * @brief 默认交易小节表来源：`dz_db_query_trading_sessions`（platform.db，ADR 0018 决策 2/3）
+ *
+ * 查找键来自合约元数据：`product_id`（品种级，主）、`exchange_id`（交易所级默认，兜底）。
+ * 三种非 `Loaded` 结局都必须**降级而不是失败**——交易小节是 K 线口径的增强项，缺数据源时
+ * 框架仍能按退化表跑（启动诊断声明三条已知限制）：
+ *
+ *   - `SourceUnavailable`：platform.db 不存在 / 旧库没有三张表。这是**部署级**降级
+ *     （dzweb 还没建过新库），不是策略配置错；
+ *   - `Missing`：数据源可用但没有该品种（也没有其交易所默认）的行——新品种上市后需要补
+ *     种子或手工加行（ADR 0018「用户可直接改库」）；
+ *   - `Invalid`：行存在但内容非法（秒数越界、段重叠、竞价窗口没有目标小节……）。按退化表
+ *     继续并在诊断里点名该品种，比启动失败或静默按坏表切 K 线都诚实。
+ *
+ * @param product_id  品种代码（空 = 跳过品种级查找）
+ * @param exchange_id 交易所代码（空 = 跳过交易所级查找）
+ * @return 加载结果（`Loaded` 时 `table` 合法；否则 `table` = 内置退化表）
+ */
+[[nodiscard]] inline SessionTableResult load_trading_session_table(std::string_view product_id,
+                                                                   std::string_view exchange_id);
+
+/**
+ * @brief 构造「固定小节表」的注入 loader（测试/显式表注入用；内部面）
+ *
+ * 表按值捕获（约 200 字节）；两种结局只可能是 `Loaded`（表合法时）与 `Invalid`（表非法时，
+ * 调用方据此降级并在诊断里看到非法）。传退化表即「强制退化口径」——与
+ * {@link make_dependencies} 把退化表解释为「不注入」是两回事：本函数是显式注入点。
+ *
+ * @param table 要注入的小节表（调用方保证生命周期：按值拷贝，无悬垂）
+ * @return 恒返回固定表的 loader
+ */
+[[nodiscard]] inline TradingSessionLoader make_fixed_session_loader(
+    bar::TradingSessionTable table) {
+    const bool valid = table.valid();
+    return [table, valid](std::string_view, std::string_view) {
+        SessionTableResult result;
+        if (!valid) {
+            result.status = SessionTableStatus::Invalid;
+            result.message = "injected trading session table is not valid";
+            return result;
+        }
+        result.status = SessionTableStatus::Loaded;
+        result.table = table;
+        return result;
+    };
+}
+
+// ============================================================
 // 三个内部依赖缝的聚合（A 的构造参数；生产入口用默认实现）
 // ============================================================
 
 /**
  * @brief BarStrategy 框架的内部依赖（测试注入点；不进公开承诺面）
  *
- *   - `session_table`：交易小节/竞价窗口表（v1 = 内置退化表，platform.db 数据源随
- *     [ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3 落地）；
+ *   - `session`：交易小节/竞价窗口来源，空 = 默认 platform.db 实现（见上）；测试可注入
+ *     fake 或固定表（{@link make_fixed_session_loader}）；
  *   - `history` / `metadata`：空 = 默认归档实现（见上）；测试注入 fake 后不需要真实归档库
  *     或 platform.db 就能验证回放、冷启动降级、元数据失败路径（Seam B）；
  *   - `rollback_clock_ms`：18:00 回卷定时器的墙钟时刻（测试换成近未来时刻以确定性触发）。
  */
 struct FrameworkDependencies {
-    bar::TradingSessionTable session_table = degraded_trading_session_table();
+    TradingSessionLoader session;       ///< 空 = {@link load_trading_session_table}
     HistoryBarLoader history;           ///< 空 = {@link query_archive_history}
     InstrumentMetadataLoader metadata;  ///< 空 = {@link load_archive_metadata}
     std::int32_t rollback_clock_ms = DEFAULT_ROLLBACK_CLOCK_MS;
 };
 
 /**
- * @brief 组装「只替换小节表/回卷时刻」的依赖聚合（默认归档实现）
+ * @brief 组装「只替换小节表/回卷时刻」的依赖聚合（其余走默认实现）
  *
  * 唯一的装配点：`BarStrategyManager` 的简化构造与 `run_bar_strategy_with(table, clock)` 都
- * 走它，避免同一份三行装配在头文件里出现两次。
+ * 走它，避免同一份装配在头文件里出现两次。
  *
- * @param session_table     交易小节与竞价窗口表
+ * **退化表 = 「不注入」**：`degraded_trading_session_table()` 是「走默认数据源、数据源不可用
+ * 时的降级形态」，不是一张可注入的固定表——把它当注入表会让生产入口（默认传退化表）永远
+ * 读不到 platform.db。测试想强制退化口径时注入显式 loader（`make_fixed_session_loader` 传
+ * 退化表即可）；想用真实/自定义表时传非退化表。
+ *
+ * @param session_table     交易小节与竞价窗口表（退化表 = 默认数据源）
  * @param rollback_clock_ms 每日回卷时刻（距午夜毫秒）
  * @return 依赖聚合（`history` / `metadata` 为空 → 默认归档实现）
  */
 [[nodiscard]] inline FrameworkDependencies make_dependencies(
     const bar::TradingSessionTable& session_table, std::int32_t rollback_clock_ms) {
     FrameworkDependencies dependencies;
-    dependencies.session_table = session_table;
+    if (!is_degraded_session_table(session_table)) {
+        dependencies.session = make_fixed_session_loader(session_table);
+    }
     dependencies.rollback_clock_ms = rollback_clock_ms;
     return dependencies;
 }
@@ -479,7 +560,7 @@ struct BarColumns {
     }
     const std::string id(instrument_id);
     DzResultSet* results = dz_db_query_instruments(
-        db, id.c_str(), "instrument_id,exchange_id,contract_size,price_tick");
+        db, id.c_str(), "instrument_id,exchange_id,contract_size,price_tick,product_id");
     if (results == nullptr) {
         result.status = MetadataStatus::SourceUnavailable;
         result.message = dz_errmsg();
@@ -499,12 +580,16 @@ struct BarColumns {
     const auto exchange_column = dependencies_internal::find_column(results, "exchange_id");
     const auto multiple_column = dependencies_internal::find_column(results, "contract_size");
     const auto tick_column = dependencies_internal::find_column(results, "price_tick");
-    if (!exchange_column.has_value() || !multiple_column.has_value() || !tick_column.has_value()) {
+    // product_id 是交易小节品种级查找键（可空：股票等无品种的行留 NULL/空串）
+    const auto product_column = dependencies_internal::find_column(results, "product_id");
+    if (!exchange_column.has_value() || !multiple_column.has_value() || !tick_column.has_value() ||
+        !product_column.has_value()) {
         result.status = MetadataStatus::Invalid;
         result.message = "required instrument metadata columns are missing";
         return result;
     }
     result.spec.exchange_id = dependencies_internal::column_string(results, *exchange_column);
+    result.spec.product_id = dependencies_internal::column_string(results, *product_column);
     result.spec.volume_multiple = dependencies_internal::column_double(results, *multiple_column);
     result.spec.price_tick = dependencies_internal::column_double(results, *tick_column);
 
@@ -625,6 +710,76 @@ struct BarColumns {
         result.bars.erase(result.bars.begin(), result.bars.begin() + excess);
     }
     return result;
+}
+
+// ============================================================
+// 接缝 3 的默认实现（platform.db；ADR 0018 决策 2/3）
+// ============================================================
+
+/**
+ * @brief 把 C API 的定长表搬成框架 POD（字段语义相同，只做容器层拷贝）
+ *
+ * C API 已经完成墙钟秒→交易日内秒的换算与结构校验（`bar::TradingSessionTable::valid()`），
+ * 这里不再二次解释，只拷 `count` 与有效项，避免两份换算逻辑。
+ */
+[[nodiscard]] inline bar::TradingSessionTable session_table_from_c(
+    const DzTradingSessionTable& raw) noexcept {
+    bar::TradingSessionTable table;
+    table.session_count = raw.session_count;
+    for (std::int32_t i = 0; i < raw.session_count; ++i) {
+        table.sessions[i] = bar::TradingSession{
+            .begin_sec = raw.sessions[i].begin_sec,
+            .end_sec = raw.sessions[i].end_sec,
+        };
+    }
+    table.auction_count = raw.auction_count;
+    for (std::int32_t i = 0; i < raw.auction_count; ++i) {
+        table.auctions[i] = bar::AuctionWindow{
+            .kind = raw.auctions[i].kind == DZ_AUCTION_OPEN ? bar::AuctionKind::Open
+                                                            : bar::AuctionKind::Close,
+            .session_index = raw.auctions[i].session_index,
+            .begin_sec = raw.auctions[i].begin_sec,
+            .end_sec = raw.auctions[i].end_sec,
+        };
+    }
+    return table;
+}
+
+/**
+ * @brief 默认交易小节表来源（见 {@link load_trading_session_table} 的契约说明）
+ *
+ * 只经 SDK 公开 C API 取数：framework 是 header-only，策略可执行文件只链接 SDK 动态库，
+ * 因此这里不能直接拿 `DzDatabase`（platform.db 是裸 sqlite3 连接、不是交易库端口）。
+ */
+[[nodiscard]] inline SessionTableResult load_trading_session_table(std::string_view product_id,
+                                                                   std::string_view exchange_id) {
+    SessionTableResult result;
+    DzTradingSessionTable raw{};
+    const std::string product(product_id);
+    const std::string exchange(exchange_id);
+    const std::int32_t status =
+        dz_db_query_trading_sessions(product_id.empty() ? nullptr : product.c_str(),
+                                     exchange_id.empty() ? nullptr : exchange.c_str(), &raw);
+    switch (status) {
+        case DZ_TRADING_SESSION_LOADED:
+            result.status = SessionTableStatus::Loaded;
+            result.table = session_table_from_c(raw);
+            return result;
+        case DZ_TRADING_SESSION_MISSING:
+            result.status = SessionTableStatus::Missing;
+            result.message =
+                "no trading session table for product " + product + " or exchange " + exchange;
+            return result;
+        case DZ_TRADING_SESSION_INVALID:
+            result.status = SessionTableStatus::Invalid;
+            result.message =
+                "trading session table invalid for product " + product + " or exchange " + exchange;
+            return result;
+        default:
+            result.status = SessionTableStatus::SourceUnavailable;
+            result.message = "platform database unavailable";
+            return result;
+    }
 }
 
 }  // namespace bar_strategy_internal
