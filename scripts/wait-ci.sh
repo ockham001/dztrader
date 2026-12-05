@@ -81,6 +81,7 @@ SELFTEST_TMP=""
 # print_job_snapshot 写、run_verdict 读（省一次 API：快照已带 run 状态）
 SNAPSHOT_STATUS=""
 SNAPSHOT_CONCLUSION=""
+SNAPSHOT_LAST_ERROR=""
 
 usage() {
     sed -n '2,/^$/p' "$0"
@@ -131,6 +132,10 @@ case "${1:-}/${2:-}" in
     run/list) seq_get runlist ;;
     run/view)
         if [ "$is_snapshot" -eq 1 ]; then
+            if [ -n "${FAKE_GH_RUNVIEW_ERR:-}" ]; then
+                printf '%s\n' "$FAKE_GH_RUNVIEW_ERR" >&2
+                exit 1
+            fi
             seq_get runview_snapshot
         else
             seq_get runview
@@ -247,6 +252,19 @@ EOF
     _want_out "run 47445374181 status=completed conclusion=success"
     _want_out "JOB Linux (GCC Release) | completed/success | 19m31s"
     _want_no_out "failed_step="
+    _end
+
+    # ---- 探针 1b：#621 快照读取失败时错误行带 gh stderr 线索 ------------------
+    # 零值时间戳（0001-01-01，in_progress job 的 completedAt）导致 jq 抛错的真实形态由
+    # live 验证覆盖（jq 在 gh 内部，离线夹具不执行 jq）；这里钉住「错误详情要被透出」，
+    # 否则 #621 的根因仍会是不可见的 cannot read run。
+    _begin "--status --jobs surfaces the gh error detail"
+    export FAKE_GH_RUNVIEW_ERR="strptime: cannot be applied to: 0001-01-01T00:00:00Z"
+    _wrun --status --jobs --run 47459999998
+    unset FAKE_GH_RUNVIEW_ERR
+    _want_rc 2
+    _want_err "cannot read run 47459999998"
+    _want_err "strptime: cannot be applied to: 0001-01-01T00:00:00Z"
     _end
 
     # ---- 探针 2：--status --jobs 红（失败 step + ci-log 提示，退出码仍 1）-----
@@ -543,25 +561,38 @@ fmt_duration() {
 # 这是「哪个 job 慢/红、卡在哪个 step」的唯一入口——以前只能手写
 # `gh api runs/<id>/jobs` 轮询（复盘：手写轮询 91 次，9 个循环合计 109 分钟）。
 # 结果状态写 SNAPSHOT_STATUS / SNAPSHOT_CONCLUSION，供 run_verdict 复用（省一次 API）。
-# 读不到 run 返回非 0（调用方决定 2）。
+# 注意 `in_progress` job 的 completedAt 是 GitHub 的零值 `0001-01-01T00:00:00Z`（#621
+# dogfood 实测：run 里只要有 job 在跑，不做零值判断就会让 fromdateiso8601 抛错、整条快照
+# 变 cannot read），secs 里按「无时间」处理，在跑 job 用 now-startedAt。
+# 读不到 run 返回非 0（调用方决定 2），gh 的 stderr 首行记进 SNAPSHOT_LAST_ERROR（#621：
+# 原来这里只报 cannot read，根因被藏住了）。
 print_job_snapshot() { # <run-id>
     local rid="$1" line raw
     local _kind run_status run_conclusion failed_count
     local job_name job_status job_conclusion job_duration job_current job_failed
+    local err_file
+    SNAPSHOT_LAST_ERROR=""
+    err_file="$(mktemp)" || err_file="/dev/null"
     raw="$("$GH_BIN" run view "$rid" --json status,conclusion,jobs --jq '
-        def secs: if . == null or . == "" then null else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
-        (.status) as $st | (.conclusion // "") as $cv |
+        def secs: if . == null or . == "" or (startswith("0001-")) then null
+                  else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+        # 空串/null 统一成 "-"：@tsv 的空字段会被 bash read 折叠导致列错位（#621）
+        def non_empty: if . == null or . == "" then "-" else . end;
+        (.status) as $st | (.conclusion | non_empty) as $cv |
         ((["RUN", $st, $cv, ([.jobs[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled")] | length)] | @tsv),
          (.jobs[] | . as $j |
-            ([.steps[] | select(.status=="in_progress") | .name] | first) as $cur |
-            ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first) as $fail |
+            ([.steps[] | select(.status=="in_progress") | .name] | first | non_empty) as $cur |
+            ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first | non_empty) as $fail |
             (($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
                 (if $e != null and $s != null then ($e - $s)
                  elif $s != null then ((now | floor) - $s)
                  else null end)) as $dur |
-            ["JOB", $j.name, $j.status, ($j.conclusion // "-"), ($dur // "-"), ($cur // "-"), ($fail // "-")] | @tsv))
-    ' 2>/dev/null)" || raw=""
+            ["JOB", $j.name, $j.status, ($j.conclusion | non_empty), ($dur | non_empty), $cur, $fail] | @tsv))
+    ' 2>"$err_file")" || raw=""
+    SNAPSHOT_LAST_ERROR="$(head -n 1 "$err_file" 2>/dev/null)"
+    [ "$err_file" = "/dev/null" ] || rm -f "$err_file"
     if [ -z "$raw" ]; then
+        SNAPSHOT_LAST_ERROR="${SNAPSHOT_LAST_ERROR:-empty response from gh}"
         return 1
     fi
     while IFS= read -r line; do
@@ -988,7 +1019,7 @@ status_run() {
     local rid="$1" rc=0 raw status conclusion
     if [ "$JOBS" -eq 1 ]; then
         if ! print_job_snapshot "$rid"; then
-            echo "wait-ci: cannot read run $rid" >&2
+            echo "wait-ci: cannot read run $rid ($SNAPSHOT_LAST_ERROR)" >&2
             return 2
         fi
         run_verdict "$rid" "$SNAPSHOT_STATUS" "$SNAPSHOT_CONCLUSION"
@@ -1083,7 +1114,7 @@ status_once() {
             if [ "$JOBS" -eq 1 ]; then
                 while IFS= read -r rid; do
                     [ -n "$rid" ] || continue
-                    print_job_snapshot "$rid" || echo "wait-ci: cannot read run $rid" >&2
+                    print_job_snapshot "$rid" || echo "wait-ci: cannot read run $rid ($SNAPSHOT_LAST_ERROR)" >&2
                 done < <(printf '%s\n' "$out" | cut -f3 | run_ids_from_links all)
             fi
             buckets="$(printf '%s\n' "$out" | cut -f2 | sort -u)"
