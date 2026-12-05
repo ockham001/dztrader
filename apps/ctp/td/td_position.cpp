@@ -1,7 +1,6 @@
 #include "td/td_position.h"
 
 #include <algorithm>
-#include <cstring>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -66,17 +65,6 @@ void close_side(PositionSide& s,
 }
 
 }  // namespace
-
-Exchange parse_exchange_id(const char* id) noexcept {
-    if (id == nullptr) return Exchange::Unknown;
-    if (std::strcmp(id, "SHFE") == 0) return Exchange::SHFE;
-    if (std::strcmp(id, "INE") == 0) return Exchange::INE;
-    if (std::strcmp(id, "CFFEX") == 0) return Exchange::CFFEX;
-    if (std::strcmp(id, "DCE") == 0) return Exchange::DCE;
-    if (std::strcmp(id, "CZCE") == 0) return Exchange::CZCE;
-    if (std::strcmp(id, "GFEX") == 0) return Exchange::GFEX;
-    return Exchange::Unknown;
-}
 
 bool is_today_yd_split_exchange(Exchange exchange) noexcept {
     // 白名单而非「排除其余」：未识别交易所落进这里按不支持处理（ADR 0069 决策 6）。
