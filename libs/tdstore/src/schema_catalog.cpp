@@ -140,37 +140,44 @@ constexpr IndexSchema kTradingAccountsIndexes[] = {
      false},
 };
 
-// instruments：合约信息（暂留 trade.db；行情域落地后迁 market.db，ADR 0041 §1）
-// 28 物理列 = 25 承诺列 + 3 保留列（settlement_method/option_exercise_style/option_series）
+// instruments：合约元数据（schema v2 / ADR 0071：15 列，全部物理列、零 ext）
+// 列序 = 建表列序 = 端口侧 `db::Row` 的位置序（SDK 层机械投影本声明）。
+// `gateway` 是平台内部列，必须声明在表尾（`strategy_visible_columns()` 以「可见列是声明序的
+// 前缀」实现）——承诺给策略的列因此恰好是前 14 列。
 constexpr ColumnSchema kInstrumentsColumns[] = {
     {"instrument_id", ColumnType::Text, true, true, ""},
     {"exchange_id", ColumnType::Text, true, false, ""},
-    {"symbol", ColumnType::Text, true, false, "''"},
-    {"name", ColumnType::Text, false, false, ""},
-    {"product_class", ColumnType::Integer, true, false, "0"},
-    {"settle_cycle", ColumnType::Integer, true, false, "-1"},
-    {"settlement_method", ColumnType::Integer, true, false, "0"},
-    {"is_inverse", ColumnType::Integer, true, false, "0"},
-    {"currency", ColumnType::Text, true, false, "''"},
-    {"base_asset", ColumnType::Text, true, false, "''"},
-    {"min_limit_order_volume", ColumnType::Integer, true, false, "0"},
-    {"max_limit_order_volume", ColumnType::Integer, true, false, "0"},
-    {"volume_multiple", ColumnType::Real, true, false, "0"},
-    {"price_tick", ColumnType::Real, true, false, "0"},
-    {"volume_step", ColumnType::Real, true, false, "1"},
-    {"listed_date", ColumnType::Integer, true, false, "0"},
-    {"delisted_date", ColumnType::Integer, true, false, "0"},
-    {"option_type", ColumnType::Integer, true, false, "0"},
-    {"option_exercise_style", ColumnType::Integer, true, false, "0"},
-    {"underlying_id", ColumnType::Text, true, false, "''"},
-    {"option_strike", ColumnType::Real, true, false, "0"},
-    {"option_series", ColumnType::Text, true, false, "''"},
-    {"update_day", ColumnType::Text, false, false, ""},
-    {"product_code", ColumnType::Text, true, false, "''"},
-    {"min_market_order_volume", ColumnType::Integer, true, false, "0"},
-    {"max_market_order_volume", ColumnType::Integer, true, false, "0"},
-    {"underlying_multiple", ColumnType::Real, true, false, "0"},
-    {"updated_at", ColumnType::Integer, true, false, "0"},
+    {"instrument_name", ColumnType::Text, false, false, ""},
+    {"product_class", ColumnType::Text, true, false, ""},
+    {"product_id", ColumnType::Text, false, false, ""},
+    {"contract_size", ColumnType::Real, true, false, ""},
+    {"step_size", ColumnType::Real, true, false, ""},
+    {"price_tick", ColumnType::Real, true, false, ""},
+    {"list_date", ColumnType::Text, true, false, ""},
+    {"last_trade_date", ColumnType::Text, true, false, ""},
+    {"option_type", ColumnType::Text, false, false, ""},
+    {"option_strike", ColumnType::Real, false, false, ""},
+    {"underlying_id", ColumnType::Text, false, false, ""},
+    // UTC ISO8601（ADR 0071 / 契约 instrument §4）：手工插入不写该列时由 DB 生成。
+    {"updated_at", ColumnType::Text, true, false, "(strftime('%Y-%m-%dT%H:%M:%SZ','now'))"},
+    {"gateway", ColumnType::Text, true, false, "", true},
+};
+
+constexpr std::string_view kInstrumentsListDate[] = {"list_date"};
+constexpr std::string_view kInstrumentsProductId[] = {"product_id"};
+constexpr std::string_view kInstrumentsUnderlyingId[] = {"underlying_id"};
+constexpr std::string_view kInstrumentsProductClass[] = {"product_class"};
+
+// 4 个查询维度（契约 instrument §7；ADR 0071 Consequences）：可交易范围、按品种、期权链、
+// 按大类。`exchange_id` 不建索引
+// （6 个取值选择性太低）。主键自带 `instrument_id` 唯一索引。
+constexpr IndexSchema kInstrumentsIndexes[] = {
+    {"idx_instruments_list_date", std::span<const std::string_view>(kInstrumentsListDate), false},
+    {"idx_instruments_product_id", std::span<const std::string_view>(kInstrumentsProductId), false},
+    {"idx_instruments_underlying_id", std::span<const std::string_view>(kInstrumentsUnderlyingId),
+     false},
+    {"idx_instruments_product_class", std::span<const std::string_view>(kInstrumentsProductClass),
+     false},
 };
 
 // 游标分页排序用表达式索引（18:00 锚点只出现在排序表达式，不改写真实 time；ADR 0041 §1）。
@@ -220,7 +227,7 @@ constexpr TableSchema kTradingAccounts = {
 constexpr TableSchema kInstruments = {
     .name = "instruments",
     .columns = std::span<const ColumnSchema>(kInstrumentsColumns),
-    .indexes = {},
+    .indexes = std::span<const IndexSchema>(kInstrumentsIndexes),
     .expression_indexes = {},
 };
 

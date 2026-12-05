@@ -59,7 +59,7 @@ int32_t parse_yyyymmdd_to_epoch(const std::string& text) {
     }
 }
 
-/// ext JSON（schema v1 的柜台扩展列）-> OrderRecord 的 CTP 扩展字段。
+/// ext JSON（交易库的柜台扩展列）-> OrderRecord 的 CTP 扩展字段。
 /// 登录重放匹配/重放过滤所需的 order_ref、update_time、volume_canceled 等在此恢复；
 /// 坏 JSON 按空 ext 处理（不阻塞装载）。
 void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
@@ -144,7 +144,7 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
     }
 }
 
-/// 当日 orders 装载 (schema v1 列序, date 过滤, 行序 = seq 升序).
+/// 当日 orders 装载 (交易库列序, date 过滤, 行序 = seq 升序).
 std::vector<OrderRecord> load_day_orders(SQLite::Database& db,
                                          const std::string& account_id,
                                          const std::string& day) {
@@ -185,7 +185,7 @@ std::vector<OrderRecord> load_day_orders(SQLite::Database& db,
     return out;
 }
 
-/// 当日 trades 装载 (schema v1 列序, date 过滤, 行序 = seq 升序).
+/// 当日 trades 装载 (交易库列序, date 过滤, 行序 = seq 升序).
 std::vector<TradeRecord> load_day_trades(SQLite::Database& db,
                                          const std::string& account_id,
                                          const std::string& day) {

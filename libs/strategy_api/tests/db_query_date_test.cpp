@@ -9,7 +9,7 @@
  * - ADR 0046：锚点日 = 该账户 `positions` 与 `trading_accounts` **两张快照表**的
  *   `MAX(date)`（不含 orders/trades 追加流表）。
  *
- * 建库走 tdstore schema v1 平台声明（单源），SQL 直接对库写入样例行。
+ * 建库走 tdstore schema 平台声明（单源），SQL 直接对库写入样例行。
  */
 #include <gtest/gtest.h>
 
@@ -210,7 +210,7 @@ protected:
 };
 
 // AC: 四个查询返回**业务列 + seq**，不含平台内部列 gateway/ext；
-// 列序与 tdstore schema v1 声明一致（`seq` 是最后一列）。
+// 列序与 tdstore schema 声明一致（`seq` 是最后一列）。
 TEST_F(DbQueryDateTest, ReturnsBusinessColumnsPlusSeqOnly) {
     struct Case {
         const char* name;

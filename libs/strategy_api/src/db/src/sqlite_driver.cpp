@@ -145,7 +145,7 @@ void SqliteDatabaseImpl::migrate() {
     try {
         SQLite::Database db(path_, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
         apply_pragmas(db, options_, /*read_only=*/false);
-        // 交易库 schema v1 无迁移链（ADR 0041）：建库/重建由 master 经 tdstore 负责；
+        // 交易库 schema 无迁移链（ADR 0041）：建库/重建由 master 经 tdstore 负责；
         // 本端口只按声明补建缺失集合，供 SDK 侧测试使用（交易库建库由 master 经 tdstore 负责）。
         internal::create_missing_collections(db, schemas_);
     } catch (const Exception&) {

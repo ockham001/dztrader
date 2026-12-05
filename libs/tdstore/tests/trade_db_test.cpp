@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -75,7 +76,7 @@ protected:
     std::filesystem::path path_;
 };
 
-TEST_F(TradeDbTest, CreatesSchemaV1OnFirstStart) {
+TEST_F(TradeDbTest, CreatesCurrentSchemaOnFirstStart) {
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Created);
     EXPECT_TRUE(report.backup_path.empty());
@@ -108,9 +109,47 @@ TEST_F(TradeDbTest, OldSchemaVersionIsRenamedAndRebuilt) {
     SQLite::Database backup(report.backup_path, SQLite::OPEN_READONLY);
     EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 5);
     EXPECT_EQ(backup.execAndGet("SELECT COUNT(*) FROM pragma_table_info('orders')").getInt(), 2);
-    // 新库为 schema v1
+    // 新库为当前 schema 版本
     EXPECT_EQ(user_version(), kTdSchemaVersion);
     EXPECT_EQ(table_count(), 5);
+}
+
+TEST_F(TradeDbTest, SchemaV1IsRenamedAndRebuiltWithInstrumentsTable) {
+    // AC（#626）：旧库（user_version 不符）自动改名保留并重建；`instruments` 数据不保留
+    // （登录时从柜台重查），旧库本身仍可回查。
+    {
+        SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        db.exec(
+            "CREATE TABLE instruments (instrument_id TEXT PRIMARY KEY NOT NULL, "
+            "symbol TEXT NOT NULL DEFAULT '', volume_multiple REAL NOT NULL DEFAULT 0)");
+        db.exec(
+            "INSERT INTO instruments (instrument_id, symbol, volume_multiple) "
+            "VALUES ('rb2601', 'rb2601', 10)");
+        db.exec("PRAGMA user_version=1");
+    }
+    const TradeDbInitReport report = ensure_trade_db(path_);
+    EXPECT_EQ(report.status, TradeDbInitReport::Status::Rebuilt);
+    EXPECT_EQ(report.previous_version, 1);
+    EXPECT_EQ(report.rebuild_reason, "schema_version_mismatch");
+    ASSERT_FALSE(report.backup_path.empty());
+
+    // 旧库改名保留：仍是 v1（含旧列），数据可回查
+    ASSERT_TRUE(std::filesystem::exists(report.backup_path));
+    SQLite::Database backup(report.backup_path, SQLite::OPEN_READONLY);
+    EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 1);
+    EXPECT_EQ(backup.execAndGet("SELECT COUNT(*) FROM instruments").getInt(), 1);
+    EXPECT_EQ(backup.execAndGet("SELECT symbol FROM instruments").getString(), "rb2601");
+
+    // 新库是当前版本：user_version = 2、instruments 恰 15 列、旧列不再存在
+    EXPECT_EQ(user_version(), kTdSchemaVersion);
+    SQLite::Database current(path_.string(), SQLite::OPEN_READONLY);
+    EXPECT_EQ(current.execAndGet("SELECT COUNT(*) FROM pragma_table_info('instruments')").getInt(),
+              15);
+    EXPECT_EQ(current
+                  .execAndGet("SELECT COUNT(*) FROM pragma_table_info('instruments') "
+                              "WHERE name = 'symbol'")
+                  .getInt(),
+              0);
 }
 
 TEST_F(TradeDbTest, CorruptFileIsRenamedAndRebuilt) {
@@ -134,10 +173,10 @@ TEST_F(TradeDbTest, CorruptFileIsRenamedAndRebuilt) {
     EXPECT_EQ(table_count(), 5);
 }
 
-TEST_F(TradeDbTest, MissingTablesInVersionOneDbAreSelfHealed) {
+TEST_F(TradeDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
     {
         SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-        db.exec("PRAGMA user_version=1");
+        db.exec(std::format("PRAGMA user_version={}", kTdSchemaVersion));
     }
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Existing);

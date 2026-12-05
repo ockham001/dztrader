@@ -7,6 +7,11 @@
  * `db::Row`，并按列投影查询。列名/列序单源来自 `tdstore::schema_catalog.h`
  * （经 `td_schema.h` 投影）：**查询与投影路径不持有列清单**；`make_instrument_row` 是唯一
  * 按声明序的位置编码（既有实现），其列序由 `MakeInstrumentRowMatchesSchemaOrder` 锁定。
+ *
+ * 编码的表示层约定与 td 写端 `bind_instrument` 同口径（帧契约 instrument §4.1）：
+ * A 类缺失值由调用方保证合法、B 类 NA 落文本哨兵、C 类空串/`<=0` 落 NULL、
+ * `option_type` 由 `DzOptionType` 编码为 `call`/`put`、`updated_at` 编码为 UTC ISO8601。
+ * 两条编码路径的共享化（写路径共享化）是 ADR 0071 的独立待办，本文件不新增第三份列清单。
  */
 #ifndef DZTRADER_STRATEGY_API_TD_INSTRUMENT_QUERY_H_
 #define DZTRADER_STRATEGY_API_TD_INSTRUMENT_QUERY_H_
@@ -32,20 +37,20 @@ namespace dztrader::tdstore {
 [[nodiscard]] dztrader::db::Value to_value(double value);
 [[nodiscard]] dztrader::db::Value to_value(char value);  ///< 枚举字符 -> int64 字符码（保持现状）
 
-/// 按 schema 声明序把一个合约记录编成一 `db::Row`
-[[nodiscard]] db::Row make_instrument_row(const InstrumentRecord& record);
+/// 按 schema 声明序把一个合约记录编成一 `db::Row`（`gateway` = 写入来源 td 实例名）。
+[[nodiscard]] db::Row make_instrument_row(const InstrumentRecord& record, std::string_view gateway);
 
-void upsert_instruments(dztrader::db::Session& session, std::span<const InstrumentRecord> records);
+void upsert_instruments(dztrader::db::Session& session,
+                        std::span<const InstrumentRecord> records,
+                        std::string_view gateway);
 
 /// 按列投影查询（列序 = `fields` 请求序；空 = schema 全列，声明序）
 dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
                                           std::string_view instrument_id,
                                           std::span<const std::string> fields);
 
-/// dz_db_query_instruments fields 为空时返回的承诺列 (契约 instrument §7,
-/// 声明序共 25 列)。query_instruments 的空投影 = schema 全列 (28, 含 3 个保留列
-/// settlement_method/option_exercise_style/option_series), 与 C API 既有返回列不符 —
-/// C 边界显式传承诺列, 保持结果列序/列名零变化。
+/// dz_db_query_instruments fields 为空时返回的承诺列 (契约 instrument §7, 声明序共 14 列；
+/// `gateway` 是平台内部列，不承诺)。C 边界显式传承诺列, 保持结果列序/列名与声明一致。
 [[nodiscard]] const std::vector<std::string>& instrument_promised_fields();
 
 }  // namespace dztrader::tdstore

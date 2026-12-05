@@ -10,33 +10,33 @@
 
 namespace dztrader::tdstore {
 
-/// 合约信息 (instruments 表; 哨兵语义见帧契约 instrument.md)
+/// 合约信息 (instruments 表 schema v2, 15 列 / ADR 0071; 语义见帧契约 instrument §4)
+///
+/// 本记录是表列的**平台无关表示**：14 个字段与表列一一对应；`gateway`（写入来源 td 实例名）
+/// 属于平台审计信息而非合约属性，由持久化写端按入参填入（`bind_instrument(..., gateway)`），
+/// 故不在此结构里。写入前的表示层约定（由写端在编码时落实，见契约 §4.1）：
+/// - A 类（不可缺失）：`instrument_id`/`exchange_id`/`product_class`/`contract_size`/
+///   `step_size`/`price_tick`（写端另校验 `updated_at`/`gateway`）——
+///   写端拿不到合法值时**拒绝整行**，不填占位值。
+/// - B 类（哨兵）：`list_date`/`last_trade_date` 是 `DzDate` 距纪元天数，`0` = NA，
+///   编码时落 `1900-01-01` / `9999-12-31` 文本哨兵（绝不落 `1970-01-01`）。
+/// - C 类（不适用）：`instrument_name`/`product_id`/`underlying_id` 空串 = 不适用（编码为 NULL）；
+///   `option_type` 用 `DzOptionType`（0 = 非期权，编码为 NULL）；`option_strike <= 0` = 不适用。
 struct InstrumentRecord {
-    std::string instrument_id;            ///< 平台唯一键 (PK)
-    std::string exchange_id;              ///< 平台注册表值
-    std::string symbol;                   ///< 场所原生码
-    std::string name;                     ///< UTF-8
-    int32_t product_class = 0;            ///< DZ_PRODUCT_* (UNKNOWN=0)
-    std::string product_code;             ///< 品种代码 (CTP ProductID)
-    int32_t settle_cycle = -1;            ///< -1=不适用, 0=T+0, 1=T+1, 2=T+2
-    std::string currency;                 ///< 计价/结算货币 (空=未知, 勿解析成 CNY)
-    std::string base_asset;               ///< 基础资产 (空=不适用)
-    int32_t is_inverse = 0;               ///< 0=线性, 1=反向
-    double volume_multiple = 0;           ///< 价值乘数 (>0)
-    double volume_step = 1;               ///< 1 平台单位的原生量 (<=0 视为 1)
-    double price_tick = 0;                ///< 最小变动价位 (>0)
-    int64_t min_limit_order_volume = 0;   ///< 限价单最小量 (<=0 未提供)
-    int64_t max_limit_order_volume = 0;   ///< 限价单最大量 (<=0 无限制)
-    int64_t min_market_order_volume = 0;  ///< 市价单最小量 (<=0 未提供)
-    int64_t max_market_order_volume = 0;  ///< 市价单最大量 (<=0 无限制)
-    int32_t listed_date = 0;              ///< 上市日 (DzDate; 0=NA)
-    int32_t delisted_date = 0;            ///< 退市/到期日 (DzDate; 0=NA)
-    int32_t option_type = 0;              ///< DZ_OPTION_*; 0=非期权
-    double option_strike = 0;             ///< 行权价
-    std::string underlying_id;            ///< 标的 instrument_id
-    double underlying_multiple = 0;       ///< 合约基础商品乘数 (<=0=NA)
-    std::string update_day;               ///< "YYYYMMDD"
-    int64_t updated_at = 0;               ///< epoch ms (每次 upsert 推进)
+    std::string instrument_id;    ///< 平台唯一键 (PK); 命名空间规则见契约 §5
+    std::string exchange_id;      ///< 平台注册表值
+    std::string instrument_name;  ///< 合约名 UTF-8 (空 = NULL)
+    std::string product_class;    ///< 17 值小写蛇形 (契约 §6)
+    std::string product_id;       ///< 柜台原生 ProductID (空 = NULL; 不归一化)
+    double contract_size = 0;     ///< 合约乘数 (>0; A 类)
+    double step_size = 1;         ///< 1 平台单位的原生量 (>0; A 类)
+    double price_tick = 0;        ///< 最小变动价位 (>0; A 类)
+    int32_t list_date = 0;        ///< 上市日 (DzDate; 0=NA -> 哨兵 1900-01-01)
+    int32_t last_trade_date = 0;  ///< 最后交易日 (DzDate; 0=NA -> 哨兵 9999-12-31)
+    int32_t option_type = 0;      ///< DZ_OPTION_*; 0=非期权 (编码为 NULL)
+    double option_strike = 0;     ///< 行权价 (<=0 = 不适用 -> NULL)
+    std::string underlying_id;    ///< 标的 instrument_id; 仅期权 (空 = NULL)
+    int64_t updated_at = 0;       ///< epoch ms (编码为 UTC ISO8601 文本; 每次 upsert 推进)
 };
 
 }  // namespace dztrader::tdstore

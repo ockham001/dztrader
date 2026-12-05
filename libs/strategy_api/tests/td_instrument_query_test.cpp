@@ -2,6 +2,7 @@
 
 #include <dztrader/core/exception.h>
 #include <dztrader/db/database.h>
+#include <dztrader/date_time/date.h>
 #include <dztrader/tdstore/records.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
@@ -40,39 +41,57 @@ protected:
     std::unique_ptr<dztrader::db::Session> session_;
 };
 
+/// `db::Row` 的 NULL 表示 = `std::monostate`（`Row` 没有 is_null 便捷方法）。
+bool row_value_is_null(const dztrader::db::Row& row, std::size_t index) {
+    return std::holds_alternative<std::monostate>(row.values()[index]);
+}
+
 TEST_F(TdInstrumentQueryTest, UpsertInstrumentIsIdempotentAndQueryable) {
     tdstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
-    r.symbol = "cu2601";
-    r.name = "沪铜2601";
-    r.product_class = 1;
-    r.product_code = "cu";
-    r.volume_multiple = 5.0;
+    r.instrument_name = "沪铜2601";
+    r.product_class = "futures";
+    r.product_id = "cu";
+    r.contract_size = 5.0;
+    r.step_size = 1.0;
     r.price_tick = 10.0;
-    r.update_day = "20260917";
-    r.updated_at = 111;
+    r.list_date = dztrader::Date{2025, 1, 2}.days_since_epoch();
+    r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
+    r.updated_at = 1757923200000;  // 2025-09-15T08:00:00Z
     const tdstore::InstrumentRecord first = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&first, 1));
-    r.updated_at = 222;
+    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&first, 1),
+                                "test_gateway");
+    r.updated_at = 1757923201000;  // 2025-09-15T08:00:01Z
     const tdstore::InstrumentRecord second = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&second, 1));
+    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&second, 1),
+                                "test_gateway");
 
+    // 空投影 = schema 全列（15，含平台内部列 `gateway`；C API 的承诺列投影是 14，见
+    // db_instruments_test）。
     const auto result = tdstore::query_instruments(*session_, "cu2601", {});
     ASSERT_EQ(result.size(), 1u);
-    ASSERT_EQ(result.columns().size(), 28u);
+    ASSERT_EQ(result.columns().size(), 15u);
     EXPECT_EQ(result.columns()[0].name, "instrument_id");
-    EXPECT_EQ(result.rows()[0].get<int64_t>(27), 222);  // updated_at
+    EXPECT_EQ(result.columns()[14].name, "gateway");
+    EXPECT_EQ(result.rows()[0].get<std::string>(13), "2025-09-15T08:00:01Z");  // updated_at 推进
+    EXPECT_EQ(result.rows()[0].get<std::string>(14), "test_gateway");
 }
 
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
     tdstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
-    r.symbol = "cu2601";
+    r.product_class = "futures";
+    r.contract_size = 5.0;
+    r.step_size = 1.0;
     r.price_tick = 10.0;
+    r.list_date = dztrader::Date{2025, 1, 2}.days_since_epoch();
+    r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
+    r.updated_at = 1757923200000;
     const tdstore::InstrumentRecord record = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&record, 1));
+    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&record, 1),
+                                "test_gateway");
 
     const std::vector<std::string> fields = {"price_tick", "instrument_id"};
     const auto result = tdstore::query_instruments(*session_, "", fields);
@@ -123,64 +142,65 @@ TEST_F(TdInstrumentQueryTest, ToValueCharUsesCharacterCode) {
     EXPECT_EQ(std::get<int64_t>(tdstore::to_value(static_cast<char>(0xFF))), 255);
 }
 
+/// 位置编码锁定：`make_instrument_row` 必须按 schema 声明序产出 15 个值（契约 instrument
+/// §4 的列序），并且表示层转换（日期文本、option_type 文本、C 类 NULL、updated_at ISO）
+/// 逐列可见。期望值来自契约，不是从实现里抄的。
 TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
     tdstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
-    r.symbol = "cu2601";
-    r.name = "沪铜2601";
-    r.product_class = 1;
-    r.settle_cycle = 1;
-    r.is_inverse = 1;
-    r.currency = "CNY";
-    r.base_asset = "cu";
-    r.min_limit_order_volume = 1;
-    r.max_limit_order_volume = 500;
-    r.volume_multiple = 5.0;
+    r.instrument_name = "沪铜2601";
+    r.product_class = "futures";
+    r.product_id = "cu";
+    r.contract_size = 5.0;
+    r.step_size = 1.0;
     r.price_tick = 10.0;
-    r.volume_step = 1.0;
-    r.listed_date = 20250101;
-    r.delisted_date = 20261231;
-    r.option_type = 0;
-    r.underlying_id = "";
-    r.option_strike = 0.0;
-    r.update_day = "20260917";
-    r.product_code = "cu";
-    r.min_market_order_volume = 1;
-    r.max_market_order_volume = 500;
-    r.underlying_multiple = 0.0;
-    r.updated_at = 111;
+    r.list_date = dztrader::Date{2025, 1, 2}.days_since_epoch();
+    r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
+    r.option_type = 0;             // 非期权
+    r.updated_at = 1757923200123;  // 2025-09-15T08:00:00Z
 
-    const auto row = tdstore::make_instrument_row(r);
-    ASSERT_EQ(row.size(), 28u);
+    const auto row = tdstore::make_instrument_row(r, "test_gateway");
+    ASSERT_EQ(row.size(), 15u);
     EXPECT_EQ(row.get<std::string>(0), "cu2601");
     EXPECT_EQ(row.get<std::string>(1), "SHFE");
-    EXPECT_EQ(row.get<std::string>(2), "cu2601");
-    EXPECT_EQ(row.get<std::string>(3), "沪铜2601");
-    EXPECT_EQ(row.get<int64_t>(4), 1);
-    EXPECT_EQ(row.get<int64_t>(5), 1);
-    EXPECT_EQ(row.get<int64_t>(6), 0);  // settlement_method 历史列默认值
-    EXPECT_EQ(row.get<int64_t>(7), 1);
-    EXPECT_EQ(row.get<std::string>(8), "CNY");
-    EXPECT_EQ(row.get<std::string>(9), "cu");
-    EXPECT_EQ(row.get<int64_t>(10), 1);
-    EXPECT_EQ(row.get<int64_t>(11), 500);
-    EXPECT_DOUBLE_EQ(row.get<double>(12), 5.0);
-    EXPECT_DOUBLE_EQ(row.get<double>(13), 10.0);
-    EXPECT_DOUBLE_EQ(row.get<double>(14), 1.0);
-    EXPECT_EQ(row.get<int64_t>(15), 20250101);
-    EXPECT_EQ(row.get<int64_t>(16), 20261231);
-    EXPECT_EQ(row.get<int64_t>(17), 0);
-    EXPECT_EQ(row.get<int64_t>(18), 0);       // option_exercise_style 历史列默认值
-    EXPECT_EQ(row.get<std::string>(19), "");  // underlying_id
-    EXPECT_DOUBLE_EQ(row.get<double>(20), 0.0);
-    EXPECT_EQ(row.get<std::string>(21), "");  // option_series 历史列默认值
-    EXPECT_EQ(row.get<std::string>(22), "20260917");
-    EXPECT_EQ(row.get<std::string>(23), "cu");
-    EXPECT_EQ(row.get<int64_t>(24), 1);
-    EXPECT_EQ(row.get<int64_t>(25), 500);
-    EXPECT_DOUBLE_EQ(row.get<double>(26), 0.0);
-    EXPECT_EQ(row.get<int64_t>(27), 111);
+    EXPECT_EQ(row.get<std::string>(2), "沪铜2601");
+    EXPECT_EQ(row.get<std::string>(3), "futures");
+    EXPECT_EQ(row.get<std::string>(4), "cu");
+    EXPECT_DOUBLE_EQ(row.get<double>(5), 5.0);
+    EXPECT_DOUBLE_EQ(row.get<double>(6), 1.0);
+    EXPECT_DOUBLE_EQ(row.get<double>(7), 10.0);
+    EXPECT_EQ(row.get<std::string>(8), "2025-01-02");
+    EXPECT_EQ(row.get<std::string>(9), "2026-12-31");
+    EXPECT_TRUE(row_value_is_null(row, 10)) << "non-option row: option_type must be NULL";
+    EXPECT_TRUE(row_value_is_null(row, 11)) << "non-option row: option_strike must be NULL";
+    EXPECT_TRUE(row_value_is_null(row, 12)) << "non-option row: underlying_id must be NULL";
+    EXPECT_EQ(row.get<std::string>(13), "2025-09-15T08:00:00Z");
+    EXPECT_EQ(row.get<std::string>(14), "test_gateway");
+}
+
+/// 期权行的三列 + 哨兵日期（DzDate NA -> 文本哨兵，不落 1970-01-01）。
+TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
+    tdstore::InstrumentRecord r{};
+    r.instrument_id = "SR509C4800";
+    r.exchange_id = "CZCE";
+    r.product_class = "option";
+    r.contract_size = 10.0;
+    r.step_size = 1.0;
+    r.price_tick = 0.2;
+    r.list_date = 0;        // DzDate NA
+    r.last_trade_date = 0;  // DzDate NA
+    r.option_type = DZ_OPTION_PUT;
+    r.option_strike = 4800.0;
+    r.underlying_id = "SR509";
+    r.updated_at = 1757923200123;
+
+    const auto row = tdstore::make_instrument_row(r, "test_gateway");
+    EXPECT_EQ(row.get<std::string>(8), "1900-01-01");
+    EXPECT_EQ(row.get<std::string>(9), "9999-12-31");
+    EXPECT_EQ(row.get<std::string>(10), "put");
+    EXPECT_DOUBLE_EQ(row.get<double>(11), 4800.0);
+    EXPECT_EQ(row.get<std::string>(12), "SR509");
 }
 
 }  // namespace

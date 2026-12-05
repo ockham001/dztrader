@@ -70,7 +70,8 @@ TEST(MysqlSqlTest, CreateTableText) {
 }
 
 // 缺陷回归（verifier B2 独立复现）：无索引形态不得留尾随逗号。
-// 真实漏网表 = tdstore instruments（28 字段 + 主键 + 零索引）；这里覆盖四种形态
+// 真实漏网表 = 当时的 tdstore instruments（28 字段 + 主键 + 零索引；ADR 0071 后为
+// 15 字段 + 4 索引，本用例保留该形状作为回归样本）；这里覆盖四种形态
 TEST(MysqlSqlTest, CreateTableHasNoTrailingCommaInAllShapes) {
     const std::string suffix =
         ") ENGINE=InnoDB ROW_FORMAT=DYNAMIC DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";

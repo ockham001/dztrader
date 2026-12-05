@@ -34,12 +34,13 @@
 namespace dztrader::webui {
 
 /// dzweb 只读端认可的 trade.db schema 版本（SQLite `PRAGMA user_version`，契约 rest §2.9.8）。
+/// v2 = `instruments` 15 列重建（ADR 0071）；四张交易表声明不变，dzweb 只读路径无需其它改动。
 ///
 /// **必须等于** `dztrader::tdstore::kTdSchemaVersion`：dzweb 的生产链接不引入 dztdstore
 /// （只是读库，不需要建库/声明门面），因此这条耦合由测试守卫——
 /// `td_orders_query_test.cpp` 里 `static_assert(kTdOrdersReadSchemaVersion ==
 /// tdstore::kTdSchemaVersion)` 会在 schema 升版而此处忘改时直接编译失败。
-inline constexpr int kTdOrdersReadSchemaVersion = 1;
+inline constexpr int kTdOrdersReadSchemaVersion = 2;
 
 /// 查合约 `instruments.price_tick`（WS 转发事件推导精度用；库/合约不可用 = nullopt，
 /// 调用方走价格小数位兜底，契约 rest §2.9.6）。打开失败不抛、不降级整条事件。

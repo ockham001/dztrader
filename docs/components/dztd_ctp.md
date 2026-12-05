@@ -144,7 +144,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 ### 已知限制（持仓）
 
-- **今昨冻结未拆分落库**：**schema v1 的 `positions` 只有 `frozen_volume` 单列**。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（今仓优先、溢出到昨），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
+- **今昨冻结未拆分落库**：**交易库 `positions` 表只有 `frozen_volume` 单列**（schema v2 只改了 `instruments`，这张表不变）。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（今仓优先、溢出到昨），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
 - **旧会话残留写入无自愈路径**：跨进程旧会话已入队未提交的 persist 任务可能晚于新会话整组替换落地 → 当日持仓回到旧值，**要等到下一次完整成功查询（下一次登录 / 重连）才被替换**；不丢行、不产生键冲突（《帧契约：TD 数据同步》§7、ADR 0049）。
 - 其余持仓准确性边界（增量累积误差与私有流缺口无自愈、非 SHFE generic 平仓今昨归属为本地约定、期权行权/履约/到期与盘后自动组合依赖次日登录吸收、套利组合行不统计、资金刷新的事件缺失窗口）见《帧契约：TD 数据同步》§7。
 
@@ -209,7 +209,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 - **合约加载攒批（#624 / ADR 0071 决策 5）**：登录装载的合约行**不再逐行入队**，而是在会话内的待写缓冲里攒齐，`is_last` 时以 `PersistTask::Kind::InstrumentBatch` **一次性入队整批**（`apps/ctp/td/td_account_session.cpp` 的 `flush_instrument_persist_buffer`）。收益全部来自 `synchronous=FULL` 下「一批 = 一次 fsync」：逐行入队时消费者比生产者快、批次永远只有约 10 行，29811 行 ≈ 2981 次 fsync ≈ 107s（实盘实测）；攒成一批后同样数据量只提交一次事务（基准 0.4s）。三条附带约定：**缓冲上限 10 万行（约 20MB）**，超限即分批 flush（正常路径永不触发）；**失败路径也 flush**（柜台中途报错时已攒的行本身有效）；**`generation_` 变化时清空缓冲**（断连重连后陈旧行不得落库）。`orders` / `trades` 的逐条入队**刻意不动**——它们是真低频（实盘当日 59 条回报）。
 - **多账户写入去重（#624 / 契约 td-config §2.2 的 `sync_instruments`）**：`instruments` 是登录时全量覆盖的字典表，而 Writer 是多账户共享的；多账户同时登录会让同一 `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。因此账户级新增 `sync_instruments`（bool，**默认 false**）：`true` 的账户落库，`false` 的账户**照常查合约、照常填内存合约表**（下单要用），只是不持久化。通常只配一个账户为 `true`，其余作备用。它在会话建立时下发（`TdApi::connect_account_by_id`），**改后下一次登录生效**。
 - **建连**：首次建连（`open()`）与 Writer 线程重连都经 `tdstore::ensure_trade_db` 幂等门面（建库职责归 master，td 侧兜底：缺失库补建 / 旧版本 / 坏库改名重建），随后以读写方式打开并设 `busy_timeout=10s`、WAL、`synchronous=FULL`、缓存 8MB、`temp_store=memory`；WAL 切换遇锁视为可重试的建连失败。`open()` 失败不抛异常（只记 ERROR + 通知），由 Writer 线程按退避重连（ADR 0042 决策 3）。
-- **schema v1 无迁移链**：DDL 由 tdstore 表声明单源生成，`user_version` 不符或库损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5）。行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；`date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
+- **交易库 schema（当前 v2）无迁移链**：DDL 由 tdstore 表声明单源生成，`user_version` 不符或库损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5）。行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；`date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
 
 ### 提交、积压与重试
 

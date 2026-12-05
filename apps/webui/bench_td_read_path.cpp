@@ -332,21 +332,27 @@ void insert_instruments(SQLite::Database& db) {
         const char* instrument_id;
         const char* exchange_id;
         double price_tick;
-        double volume_multiple;
+        double contract_size;
     } kInstruments[] = {
         {"rb2601", "SHFE", 1.0, 10.0},
         {"ag2612", "SHFE", 1.0, 15.0},
         {"cu2601", "SHFE", 10.0, 5.0},
         {"i2601", "DCE", 0.5, 100.0},
     };
-    SQLite::Statement stmt(db,
-                           "INSERT INTO \"instruments\" (\"instrument_id\", \"exchange_id\","
-                           " \"price_tick\", \"volume_multiple\") VALUES (?, ?, ?, ?)");
+    // schema v2（ADR 0071）：A/B 类 NOT NULL 列必须显式写值；本基准只需要 price_tick 派生
+    // 精度，其余列取确定性字面量（`updated_at` 用 DB 默认表达式）。
+    SQLite::Statement stmt(
+        db,
+        "INSERT INTO \"instruments\" (\"instrument_id\", \"exchange_id\", \"product_class\","
+        " \"contract_size\", \"step_size\", \"price_tick\", \"list_date\","
+        " \"last_trade_date\", \"updated_at\", \"gateway\")"
+        " VALUES (?, ?, 'futures', ?, 1.0, ?, '1900-01-01', '9999-12-31',"
+        " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'bench')");
     for (const auto& instrument : kInstruments) {
         stmt.bind(1, std::string(instrument.instrument_id));
         stmt.bind(2, std::string(instrument.exchange_id));
-        stmt.bind(3, instrument.price_tick);
-        stmt.bind(4, instrument.volume_multiple);
+        stmt.bind(3, instrument.contract_size);
+        stmt.bind(4, instrument.price_tick);
         stmt.exec();
         stmt.reset();
     }
@@ -844,12 +850,12 @@ int main(int argc, char** argv) {
     int exit_code = 0;
 
     try {
-        // ---- 建库（tdstore 门面：schema v1 + 表达式索引的唯一入口）----
+        // ---- 建库（tdstore 门面：schema v2 + 表达式索引的唯一入口）----
         const auto db_begin = steady_clock::now();
         const auto report = dztrader::tdstore::ensure_trade_db(db_path);
         const double db_ms = ms_between(db_begin, steady_clock::now());
         std::printf(
-            "[setup] ensure_trade_db (schema v1 + 5 tables + indexes incl. idx_orders_sort)\n");
+            "[setup] ensure_trade_db (schema v2 + 5 tables + indexes incl. idx_orders_sort)\n");
         std::printf(
             "  created=%s wall=%.3f ms path=%s\n",
             report.status == dztrader::tdstore::TradeDbInitReport::Status::Created ? "yes" : "no",

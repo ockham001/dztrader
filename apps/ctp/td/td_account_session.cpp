@@ -963,18 +963,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
             // 合约表（下单要用），只是不落库——避免多账户共享 `PersistWriter` 时同一
             // `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。
             if (sync_instruments_) {
-                // update_day[9]: "YYYYMMDD" 文本 (从 DzDate 距纪元天数转换)
-                std::string update_day_str = "00000000";
-                if (trading_day_ > 0) {
-                    dztrader::Date d{trading_day_};
-                    char update_day[9];
-                    auto* end = std::format_to_n(update_day, sizeof(update_day) - 1,
-                                                 "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
-                                    .out;
-                    *end = '\0';
-                    update_day_str = update_day;
-                }
-                auto rec = to_instrument_record(*f.instrument, update_day_str);
+                auto rec = to_instrument_record(*f.instrument);
                 rec.updated_at = epoch_ms();
                 instrument_persist_buffer_.push_back(std::move(rec));
                 // 内存上限（约 20MB / 10 万行）：超限分批 flush，不无限增长。正常路径

@@ -584,7 +584,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | account_id | string | 是 | 目标账户，非空且 ≤ 31 字节（`DzAccountId` 容量 − 1）；由账户注册表解析网关（§2.9.9） |
-| instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`DzInstrumentId` 容量 − 1）；合法性由柜台裁决，见「约束」 |
+| instrument_id | string | 是 | 合约代码，非空且 ≤ 87 字节（`DzInstrumentId` 容量 − 1）；按平台 `instrument_id` 身份规则（契约 instrument §5）：国内期货所不加后缀、其余为 `<原生代码>.<交易所id>`。柜台原生代码 CTP 上限 80 字节；注册表内非国内期货所的后缀使加后缀形态落 ≤85 字节（80 + `.` + 交易所 id ≤4），87 字节上限保持；超过 87 的 ID 在 td 写端即被拒行（不截断），不会进库（复核结论随 #626）。合法性由柜台裁决，见「约束」 |
 | direction | string | 是 | `Long` / `Short`（§2.9.3 枚举名前两个；`Net` / `Unknown` 不是合法出账方向） |
 | position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**本端点不接受** `Auto` / `Unknown`）：运维态手工单 v1 只出显式开平（ADR 0066）。**AUTO 在 td 网关侧已支持**——策略经 `TD_ORDER_REQ` 帧发 `Auto` 时由 td 按 AUTO 顺序表解析；**AUTO 特有**的本地拒单条件是合约被 fail-closed 覆盖（组合/套利、期权、TAS、未识别产品类型）或顺序表配置非法，未就绪 / 未知合约 / 未识别枚举 / 规划失败等**通用**本地拒单条件见同节「拒单的两条路径」（解析规则与代价见契约 td-order「AUTO 开平解析与父单拆单」、ADR 0069）；本端点不开放它属端点范围，不是 td 能力缺失 |
 | price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |

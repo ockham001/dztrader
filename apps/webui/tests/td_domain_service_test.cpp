@@ -243,7 +243,10 @@ protected:
         EXPECT_EQ(SQLITE_OK,
                   sqlite3_prepare_v2(db,
                                      "INSERT INTO instruments (instrument_id, exchange_id,"
-                                     " price_tick) VALUES (?, 'SHFE', ?)",
+                                     " product_class, contract_size, step_size, price_tick,"
+                                     " list_date, last_trade_date, updated_at, gateway)"
+                                     " VALUES (?, 'SHFE', 'futures', 10, 1.0, ?, '1900-01-01',"
+                                     " '9999-12-31', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')",
                                      -1, &stmt, nullptr));
         sqlite3_bind_text(stmt, 1, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_double(stmt, 2, price_tick);
@@ -578,11 +581,14 @@ TEST_F(TdDomainServiceTest, PriceTickNegativeCacheIsInvalidatedOnReady) {
     sqlite3* db = nullptr;
     ASSERT_EQ(SQLITE_OK, sqlite3_open(db_path.c_str(), &db));
     sqlite3_stmt* stmt = nullptr;
-    ASSERT_EQ(SQLITE_OK,
-              sqlite3_prepare_v2(db,
-                                 "INSERT INTO instruments (instrument_id, exchange_id, price_tick)"
-                                 " VALUES ('rb2601', 'SHFE', 0.5)",
-                                 -1, &stmt, nullptr));
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db,
+                                            "INSERT INTO instruments (instrument_id, exchange_id,"
+                                            " product_class, contract_size, step_size, price_tick,"
+                                            " list_date, last_trade_date, updated_at, gateway)"
+                                            " VALUES ('rb2601', 'SHFE', 'futures', 10, 1.0, 0.5,"
+                                            " '1900-01-01', '9999-12-31',"
+                                            " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')",
+                                            -1, &stmt, nullptr));
     ASSERT_EQ(SQLITE_DONE, sqlite3_step(stmt));
     sqlite3_finalize(stmt);
     sqlite3_close(db);

@@ -36,8 +36,9 @@
 
 ## 数据库
 
-交易数据固定为本地 SQLite 单库（ADR 0041）：`$DZTRADER_HOME/db/trade.db`。schema v1 由
-`libs/tdstore` 平台自有声明（`schema_catalog.h`）单源生成，`PRAGMA user_version` 即版本；
+交易数据固定为本地 SQLite 单库（ADR 0041）：`$DZTRADER_HOME/db/trade.db`。交易库 schema（当前 v2，
+`instruments` 15 列重建，ADR 0071）由 `libs/tdstore` 平台自有声明（`schema_catalog.h`）单源生成，
+`PRAGMA user_version` 即版本；
 **无迁移链**——版本不符/损坏时 master 启动期把旧库改名保留并新建。td 写入、dzweb 只读直查、
 策略 SDK 只读查询共用这个文件；**不再为交易数据选择后端**（原 `database.json` `td` 段与
 MySQL 交易路线按 ADR 0041 废弃；SDK 侧收尾已随 #252 完成——`database.json` 交易段不再生效，

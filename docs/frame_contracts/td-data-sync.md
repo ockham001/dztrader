@@ -1,6 +1,6 @@
 # 帧契约：TD 数据同步
 
-本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema v1）与 ADR 0045（快照生命周期与准确性边界）。
+本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema；`instruments` 表 v2 见 ADR 0071）与 ADR 0045（快照生命周期与准确性边界）。
 
 **覆盖帧**：
 
@@ -20,7 +20,7 @@
 
 **时序（触发场景）**：实时回报（下单结果/成交，含本地拒单与无会话拒单、外部单）；盘中持仓增量（成交/活动挂单冻结变化触发的 `POSITION_INFO` 写端）；登录 CTP 重放（过滤器吞同后转发差异）；登录完成协议的持仓/资金查询响应与最后一条重推；日切后重新登录时随状态翻转重推 `ACCOUNT_STATUS`（会话内不跨日，见 §3/§7）；不响应 `QUERY_FULL_SNAPSHOT`（快照走库查询，本帧为增量/推送）。**无周期持仓重查**（ADR 0049）。
 
-**实现注记**：`ORDER_REPORT` 新增 `avg_price` 帧字段已随 #243 落地；交易库 schema v1 与 master 建库/重建、旧 v5 迁移链删除已随 #244 落地（迁移链删除对应「旧 dev 库直接丢弃」）；登录日装载（只装当日）、成交去重键含 `exchange_id`、无会话拒单落库与推帧（#13）、dzweb 记录镜像删除（改为在线账户集合 + 补发环 + `data_changed`）已随 #246 落地；dzweb 统计计数器已随 #247 落地（4 个整数 + 每账户 seq 水位 + 活动委托小表，启动/Ready/在线集合变化/日切全量重算，`GET /api/td/stats` 出口，见契约 rest §2.9.5；**周期对账已随 #416 取消**，首见判据改每账户 `order_id` 单调水位、重算同批取 `MAX(order_id)`，成交均价刷新帧不再多计——ADR 0050）；成交均价实时累计（`OrderTradeAvgTracker`：`Σ价×量 / Σ量`，登录日按当日成交重建，均价变化即新 seq 刷新委托行并推帧落库）与成交的 REST/WS 出口已随 #248 落地；持仓原子重建、查询失败不改表与「资金行只在持仓查询成功后写入」的跨表守卫已随 #249 落地；资金按 `(account_id, date)` 多日累积（同日 upsert、历史日行不变）与 dzweb 资金 REST/WS 出口已随 #250 落地。契约定稿后实现与契约冲突以契约为准。REST/WS 的记录字段形状由契约 rest 与 webui-ws 定义（本契约只定义语义，不重复 schema）。
+**实现注记**：`ORDER_REPORT` 新增 `avg_price` 帧字段已随 #243 落地；交易库 schema 与 master 建库/重建、旧 v5 迁移链删除已随 #244 落地（`instruments` 表 schema v2 随 #626 落地）（迁移链删除对应「旧 dev 库直接丢弃」）；登录日装载（只装当日）、成交去重键含 `exchange_id`、无会话拒单落库与推帧（#13）、dzweb 记录镜像删除（改为在线账户集合 + 补发环 + `data_changed`）已随 #246 落地；dzweb 统计计数器已随 #247 落地（4 个整数 + 每账户 seq 水位 + 活动委托小表，启动/Ready/在线集合变化/日切全量重算，`GET /api/td/stats` 出口，见契约 rest §2.9.5；**周期对账已随 #416 取消**，首见判据改每账户 `order_id` 单调水位、重算同批取 `MAX(order_id)`，成交均价刷新帧不再多计——ADR 0050）；成交均价实时累计（`OrderTradeAvgTracker`：`Σ价×量 / Σ量`，登录日按当日成交重建，均价变化即新 seq 刷新委托行并推帧落库）与成交的 REST/WS 出口已随 #248 落地；持仓原子重建、查询失败不改表与「资金行只在持仓查询成功后写入」的跨表守卫已随 #249 落地；资金按 `(account_id, date)` 多日累积（同日 upsert、历史日行不变）与 dzweb 资金 REST/WS 出口已随 #250 落地。契约定稿后实现与契约冲突以契约为准。REST/WS 的记录字段形状由契约 rest 与 webui-ws 定义（本契约只定义语义，不重复 schema）。
 
 
 ---

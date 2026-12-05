@@ -1,11 +1,16 @@
 #include "td_instrument_query.h"
 
 #include <algorithm>
+#include <ctime>
+#include <format>
 #include <optional>
+#include <string_view>
 #include <variant>
 #include <vector>
 
 #include <dztrader/core/exception.h>
+#include <dztrader/data_type.h>       // DZ_OPTION_*
+#include <dztrader/date_time/date.h>  // Date (DzDate -> YYYY-MM-DD)
 #include <dztrader/error.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
@@ -14,6 +19,65 @@
 namespace dztrader::tdstore {
 
 namespace {
+
+/// B 类哨兵（契约 instrument §4.1）：`DzDate` 的 NA（0）绝不落 1970-01-01。
+constexpr std::string_view kListDateNa = "1900-01-01";
+constexpr std::string_view kLastTradeDateNa = "9999-12-31";
+
+/// DzDate（距纪元天数）-> "YYYY-MM-DD" 文本。
+std::string format_date_text(int32_t days) {
+    dztrader::Date d{days};
+    return std::format("{:04d}-{:02d}-{:02d}", d.year(), d.month(), d.day());
+}
+
+/// B 类：`DzDate` NA（<=0）落哨兵，其余格式化。
+std::string date_text_or_sentinel(int32_t days, std::string_view sentinel) {
+    if (days <= 0) {
+        return std::string(sentinel);
+    }
+    return format_date_text(days);
+}
+
+/// epoch ms -> UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`；契约 §4 的 `updated_at` 表示）。
+std::string format_utc_iso8601(int64_t epoch_ms) {
+    const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &seconds);
+#else
+    gmtime_r(&seconds, &tm);
+#endif
+    return std::format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", tm.tm_year + 1900,
+                       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/// C 类：`DzOptionType`（1 / -1）-> `call` / `put`；非期权 -> NULL。
+dztrader::db::Value option_type_value(int32_t option_type) {
+    switch (option_type) {
+        case DZ_OPTION_CALL:
+            return std::string("call");
+        case DZ_OPTION_PUT:
+            return std::string("put");
+        default:
+            return null_value();
+    }
+}
+
+/// 仅期权行有意义的 REAL 列：非期权或无值 -> NULL。
+dztrader::db::Value option_real_value(int32_t option_type, double value) {
+    if (option_type == 0 || value <= 0) {
+        return null_value();
+    }
+    return value;
+}
+
+/// 仅期权行有意义的 TEXT 列：非期权或空串 -> NULL（禁止空串，契约 §4.1）。
+dztrader::db::Value option_text_value(int32_t option_type, std::string_view value) {
+    if (option_type == 0 || value.empty()) {
+        return null_value();
+    }
+    return std::string(value);
+}
 
 const dztrader::db::FieldSchema* find_instrument_field(std::string_view name) {
     for (const dztrader::db::FieldSchema& field : dztrader::db::td_instruments_schema().fields) {
@@ -38,74 +102,43 @@ dztrader::db::Value to_value(double value) { return value; }
 
 dztrader::db::Value to_value(char value) { return int64_t{static_cast<unsigned char>(value)}; }
 
-db::Row make_instrument_row(const InstrumentRecord& r) {
+db::Row make_instrument_row(const InstrumentRecord& r, std::string_view gateway) {
     return db::Row{std::vector<db::Value>{
         to_value(std::string_view(r.instrument_id)),
         to_value(std::string_view(r.exchange_id)),
-        to_value(std::string_view(r.symbol)),
-        to_value(std::string_view(r.name)),
-        to_value(r.product_class),
-        to_value(r.settle_cycle),
-        to_value(int32_t{0}),  // settlement_method: 历史列默认值
-        to_value(r.is_inverse),
-        to_value(std::string_view(r.currency)),
-        to_value(std::string_view(r.base_asset)),
-        to_value(r.min_limit_order_volume),
-        to_value(r.max_limit_order_volume),
-        to_value(r.volume_multiple),
+        r.instrument_name.empty() ? null_value() : to_value(std::string_view(r.instrument_name)),
+        to_value(std::string_view(r.product_class)),
+        r.product_id.empty() ? null_value() : to_value(std::string_view(r.product_id)),
+        to_value(r.contract_size),
+        to_value(r.step_size),
         to_value(r.price_tick),
-        to_value(r.volume_step),
-        to_value(r.listed_date),
-        to_value(r.delisted_date),
-        to_value(r.option_type),
-        to_value(int32_t{0}),  // option_exercise_style: 历史列默认值
-        to_value(std::string_view(r.underlying_id)),
-        to_value(r.option_strike),
-        to_value(std::string_view("")),  // option_series: 历史列默认值
-        to_value(std::string_view(r.update_day)),
-        to_value(std::string_view(r.product_code)),
-        to_value(r.min_market_order_volume),
-        to_value(r.max_market_order_volume),
-        to_value(r.underlying_multiple),
-        to_value(r.updated_at),
+        to_value(date_text_or_sentinel(r.list_date, kListDateNa)),
+        to_value(date_text_or_sentinel(r.last_trade_date, kLastTradeDateNa)),
+        option_type_value(r.option_type),
+        option_real_value(r.option_type, r.option_strike),
+        option_text_value(r.option_type, r.underlying_id),
+        to_value(format_utc_iso8601(r.updated_at)),
+        to_value(gateway),
     }};
 }
 
-void upsert_instruments(dztrader::db::Session& session, std::span<const InstrumentRecord> records) {
+void upsert_instruments(dztrader::db::Session& session,
+                        std::span<const InstrumentRecord> records,
+                        std::string_view gateway) {
     std::vector<db::Row> rows;
     rows.reserve(records.size());
     for (const InstrumentRecord& record : records) {
-        rows.push_back(make_instrument_row(record));
+        rows.push_back(make_instrument_row(record, gateway));
     }
     session.upsert("instruments", rows);
 }
 
 const std::vector<std::string>& instrument_promised_fields() {
-    static const std::vector<std::string> kFields = {"instrument_id",
-                                                     "exchange_id",
-                                                     "symbol",
-                                                     "name",
-                                                     "product_class",
-                                                     "product_code",
-                                                     "settle_cycle",
-                                                     "currency",
-                                                     "base_asset",
-                                                     "is_inverse",
-                                                     "volume_multiple",
-                                                     "volume_step",
-                                                     "price_tick",
-                                                     "min_limit_order_volume",
-                                                     "max_limit_order_volume",
-                                                     "min_market_order_volume",
-                                                     "max_market_order_volume",
-                                                     "listed_date",
-                                                     "delisted_date",
-                                                     "option_type",
-                                                     "option_strike",
-                                                     "underlying_id",
-                                                     "underlying_multiple",
-                                                     "update_day",
-                                                     "updated_at"};
+    // 承诺列 = `instruments` 声明里排除 `platform_internal` 之后的可见列。该规则的单源实现
+    // 在 `tdstore::strategy_visible_columns`（经 `td_schema.h` 投影）：本函数**不另立手写
+    // 清单**，schema 增删列时 C API 词表自动跟随（ADR 0044 决策 2/4）。
+    static const std::vector<std::string> kFields =
+        dztrader::db::strategy_visible_column_names("instruments");
     return kFields;
 }
 

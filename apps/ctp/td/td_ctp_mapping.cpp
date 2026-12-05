@@ -4,8 +4,10 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <string_view>
 
 #include <dztrader/core/encoding.h>     // to_utf8_from_gbk
+#include <dztrader/core/exchange.h>     // is_cn_futures（instrument_id 命名空间判定）
 #include <dztrader/core/string_util.h>  // copy_string
 #include <dztrader/date_time/date.h>    // Date
 
@@ -504,10 +506,9 @@ namespace {
 /// 这里刻意保持 `default -> 0` 而不是引入「未知」取值, 理由（#367 审查 F11 复核结论）:
 /// - CTP 只定义了两个取值 (CallOptions '1' / PutOptions '2'); **非期权合约（绝大多数）**
 ///   的 OptionsType 本就既不是 '1' 也不是 '2', 返回 0 对它们是正确答案而不是兜底猜测.
-/// - `DzOptionType` 只有 PUT(-1)/CALL(1), 0 是契约与 DB 列默认值明文的「非期权」
-///   （《帧契约：合约》· 期权段）, 没有第三个合法取值可用; 新增 UNKNOWN 要同时改策略可见
-///   头文件、DB 列默认值、契约与前端, 属独立票, 不在本票「4 个枚举」范围内.
-/// - 信息不会丢失: 是否期权由 `product_class`（DZ_PRODUCT_OPTION）独立表达, 读端不会因为
+/// - `DzOptionType` 只有 PUT(-1)/CALL(1), 0 是契约与 DB 列明文的「非期权」, 没有第三个合法
+///   取值可用; 新增 UNKNOWN 要同时改策略可见头文件、DB 表示、契约与前端, 属独立票.
+/// - 信息不会丢失: 是否期权由 `product_class`（option）独立表达, 读端不会因为
 ///   option_type=0 就把一张期权当成期货.
 int32_t option_type_from_ctp(TThostFtdcOptionsTypeType type) noexcept {
     switch (type) {
@@ -518,6 +519,61 @@ int32_t option_type_from_ctp(TThostFtdcOptionsTypeType type) noexcept {
         default:
             return 0;  // 非期权
     }
+}
+
+/// `DzProductClass` -> DB `product_class` 文本（契约 instrument §6 的 17 值小写蛇形）。
+/// C++ 枚举当前只能产生 16 个值；`swap` 是字典预留值（当前无网关产生），写端取值域校验
+/// 认它，但不从任何枚举映射出来。
+std::string product_class_text(int32_t product_class) {
+    switch (product_class) {
+        case DZ_PRODUCT_FUTURES:
+            return "futures";
+        case DZ_PRODUCT_OPTION:
+            return "option";
+        case DZ_PRODUCT_PERPETUAL:
+            return "perpetual";
+        case DZ_PRODUCT_SPREAD:
+            return "spread";
+        case DZ_PRODUCT_EQUITY:
+            return "equity";
+        case DZ_PRODUCT_ETF:
+            return "etf";
+        case DZ_PRODUCT_FUND:
+            return "fund";
+        case DZ_PRODUCT_BOND:
+            return "bond";
+        case DZ_PRODUCT_CB:
+            return "cb";
+        case DZ_PRODUCT_WARRANT:
+            return "warrant";
+        case DZ_PRODUCT_INDEX:
+            return "index";
+        case DZ_PRODUCT_FOREX:
+            return "forex";
+        case DZ_PRODUCT_SPOT:
+            return "spot";
+        case DZ_PRODUCT_CFD:
+            return "cfd";
+        case DZ_PRODUCT_TAS:
+            return "tas";
+        case DZ_PRODUCT_UNKNOWN:
+            return "unknown";
+    }
+    // 未知枚举值按字典兜底值 unknown（数据质量由写端取值域校验兜底，不在此处猜测）。
+    return "unknown";
+}
+
+/// 平台 `instrument_id`（契约 instrument §5）：国内期货交易所（`libs/core` 注册表判定）
+/// **不加后缀**，其余交易所加 `.交易所id`。命名空间用「交易所」而非「柜台」——同一合约走
+/// 不同柜台是同一个合约（`contract_size`/`price_tick` 是交易所事实）。
+std::string platform_instrument_id(std::string_view native_id, std::string_view exchange_id) {
+    if (dztrader::is_cn_futures(exchange_id)) {
+        return std::string(native_id);
+    }
+    std::string id(native_id);
+    id += ".";
+    id += exchange_id;
+    return id;
 }
 
 }  // namespace
@@ -543,38 +599,28 @@ int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept {
     }
 }
 
-tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f,
-                                               const std::string& update_day) noexcept {
+tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept {
     tdstore::InstrumentRecord r{};
-    r.instrument_id = f.InstrumentID;
+    r.instrument_id = platform_instrument_id(f.InstrumentID, f.ExchangeID);
     r.exchange_id = f.ExchangeID;
-    r.symbol = f.InstrumentID;
-    r.name = dztrader::to_utf8_from_gbk(f.InstrumentName);
-    r.product_class = product_class_from_ctp(f.ProductClass);
-    r.product_code = f.ProductID;
-    r.settle_cycle = -1;  // CTP 衍生品语义
-    // 空 = 未知（契约 instrument §4：CTP 恒为空）。不写 "CNY"：CTP 的 InstrumentField 没有
-    // 币种字段，写死常量等于平台替柜台猜（ADR 0065）。
-    r.currency = "";
-    r.volume_multiple = static_cast<double>(f.VolumeMultiple);
-    r.volume_step = 1.0;
+    r.instrument_name = dztrader::to_utf8_from_gbk(f.InstrumentName);
+    r.product_class = product_class_text(product_class_from_ctp(f.ProductClass));
+    r.product_id = f.ProductID;
+    r.contract_size = static_cast<double>(f.VolumeMultiple);
+    r.step_size = 1.0;  // CTP: 1 手 = 1 原生单位
     r.price_tick = f.PriceTick;
-    r.min_limit_order_volume = f.MinLimitOrderVolume;
-    r.max_limit_order_volume = f.MaxLimitOrderVolume;
-    r.min_market_order_volume = f.MinMarketOrderVolume;
-    r.max_market_order_volume = f.MaxMarketOrderVolume;
-    r.listed_date = parse_ctp_date(f.OpenDate);
-    // TODO(ctp-verify): 核对 CTP ExpireDate 是否等于最后交易日 (rb/IF/IO/m/SR/si + 1 期权抽查),
-    // 例外写回 docs/frame_contracts/instrument.md §11 核对项。
-    r.delisted_date = parse_ctp_date(f.ExpireDate);
+    r.list_date = parse_ctp_date(f.OpenDate);
+    // CTP 只给一个到期字段 ExpireDate，实盘核对为**最后交易日**（契约 §11 已结案）；
+    // 真正的摘牌日在最后交易日之后、没有任何柜台下发。
+    r.last_trade_date = parse_ctp_date(f.ExpireDate);
     r.option_type = option_type_from_ctp(f.OptionsType);
     r.option_strike = f.StrikePrice;
-    r.underlying_id = f.UnderlyingInstrID;
-    // TODO(ctp-verify): 核对 UnderlyingMultiple 语义 (CFFEX 指数期权 + 商品期权各一例),
-    // 结论回填 docs/frame_contracts/instrument.md §11 核对项。
-    r.underlying_multiple = f.UnderlyingMultiple;
-    r.update_day = update_day;
-    // r.updated_at 由调用方置 epoch ms
+    // 标的也用平台命名空间（契约 §5：underlying_id 是平台 instrument_id，商品期权要能与
+    // 标的期货 JOIN）。柜台未给（非期权/字段空）时保持空 -> 写端落 NULL。
+    if (f.UnderlyingInstrID[0] != '\0') {
+        r.underlying_id = platform_instrument_id(f.UnderlyingInstrID, f.ExchangeID);
+    }
+    // r.updated_at 由调用方置 epoch ms（编码为 UTC ISO8601 是写端 bind 的职责）
     return r;
 }
 

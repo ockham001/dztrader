@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <set>
 #include <span>
 #include <string>
@@ -29,6 +30,49 @@ std::vector<std::string> table_columns(const std::filesystem::path& path,
     std::vector<std::string> columns;
     while (query.executeStep()) {
         columns.push_back(query.getColumn(1).getString());
+    }
+    return columns;
+}
+
+/// PRAGMA table_info 的列信息子集（type / notnull / dflt_value）
+struct ColumnInfo {
+    std::string name;
+    std::string type;
+    bool not_null = false;
+    std::string default_sql;
+};
+
+std::vector<ColumnInfo> table_column_info(const std::filesystem::path& path,
+                                          const std::string& table) {
+    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
+    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
+    std::vector<ColumnInfo> columns;
+    while (query.executeStep()) {
+        ColumnInfo info;
+        info.name = query.getColumn(1).getString();
+        info.type = query.getColumn(2).getString();
+        info.not_null = query.getColumn(3).getInt() != 0;
+        info.default_sql = query.getColumn(4).isNull() ? "" : query.getColumn(4).getString();
+        columns.push_back(std::move(info));
+    }
+    return columns;
+}
+
+/// 某索引的列序（PRAGMA index_info 的 seqno 序）
+std::vector<std::string> index_columns(const std::filesystem::path& path,
+                                       std::string_view index_name) {
+    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
+    SQLite::Statement query(db, "PRAGMA index_info(" + std::string(index_name) + ")");
+    std::vector<std::pair<int, std::string>> keyed;
+    while (query.executeStep()) {
+        keyed.emplace_back(query.getColumn(0).getInt(), query.getColumn(2).getString());
+    }
+    std::sort(keyed.begin(), keyed.end());
+    std::vector<std::string> columns;
+    columns.reserve(keyed.size());
+    for (const auto& [seqno, name] : keyed) {
+        (void)seqno;
+        columns.push_back(name);
     }
     return columns;
 }
@@ -612,21 +656,123 @@ TEST_F(SchemaCatalogTest, TradingAccountsColumnsAndKeys) {
     EXPECT_TRUE(unique_key_signatures(path_, "trading_accounts").empty());
 }
 
-TEST_F(SchemaCatalogTest, InstrumentsRetained) {
-    EXPECT_EQ(table_columns(path_, "instruments").size(), 28u);
+TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
+    // 契约 instrument §4（schema v2 / ADR 0071）：15 列、逐列类型与 NOT NULL。
+    const std::vector<std::string> expected = {
+        "instrument_id", "exchange_id",   "instrument_name", "product_class", "product_id",
+        "contract_size", "step_size",     "price_tick",      "list_date",     "last_trade_date",
+        "option_type",   "option_strike", "underlying_id",   "updated_at",    "gateway"};
+    EXPECT_EQ(table_columns(path_, "instruments"), expected);
+
+    struct ExpectedColumn {
+        std::string_view name;
+        std::string_view type;
+        bool not_null;
+    };
+    const ExpectedColumn kExpected[] = {
+        {"instrument_id", "TEXT", true},    {"exchange_id", "TEXT", true},
+        {"instrument_name", "TEXT", false}, {"product_class", "TEXT", true},
+        {"product_id", "TEXT", false},      {"contract_size", "REAL", true},
+        {"step_size", "REAL", true},        {"price_tick", "REAL", true},
+        {"list_date", "TEXT", true},        {"last_trade_date", "TEXT", true},
+        {"option_type", "TEXT", false},     {"option_strike", "REAL", false},
+        {"underlying_id", "TEXT", false},   {"updated_at", "TEXT", true},
+        {"gateway", "TEXT", true},
+    };
+    const std::vector<ColumnInfo> columns = table_column_info(path_, "instruments");
+    ASSERT_EQ(columns.size(), std::size(kExpected));
+    for (std::size_t i = 0; i < std::size(kExpected); ++i) {
+        SCOPED_TRACE(kExpected[i].name);
+        EXPECT_EQ(columns[i].name, kExpected[i].name);
+        EXPECT_EQ(columns[i].type, kExpected[i].type);
+        EXPECT_EQ(columns[i].not_null, kExpected[i].not_null);
+    }
+
+    // instrument_id 是单列主键（SQLite 的 TEXT PK 默认允许 NULL，DDL 必须显式 NOT NULL）
     EXPECT_EQ(primary_key_columns(path_, "instruments"),
               (std::vector<std::string>{"instrument_id"}));
-    EXPECT_TRUE(index_names(path_, "instruments").empty());
-    // SQLite 的 TEXT PRIMARY KEY 默认允许 NULL（契约 §4「非空」）：DDL 必须显式 NOT NULL
-    SQLite::Database db(path_.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement info(db, "PRAGMA table_info(instruments)");
-    bool instrument_id_not_null = false;
-    while (info.executeStep()) {
-        if (info.getColumn(1).getString() == "instrument_id") {
-            instrument_id_not_null = info.getColumn(3).getInt() != 0;
-        }
+
+    // updated_at 的 DEFAULT 是 UTC ISO8601（手工插入不写该列时的兜底，契约 §4）。
+    const auto updated_at =
+        std::find_if(columns.begin(), columns.end(),
+                     [](const ColumnInfo& column) { return column.name == "updated_at"; });
+    ASSERT_NE(updated_at, columns.end());
+    EXPECT_NE(updated_at->default_sql.find("strftime"), std::string::npos)
+        << "default: " << updated_at->default_sql;
+    EXPECT_NE(updated_at->default_sql.find("%Y-%m-%dT%H:%M:%SZ"), std::string::npos)
+        << "default: " << updated_at->default_sql;
+}
+
+TEST_F(SchemaCatalogTest, InstrumentsRemovedLegacyColumnsAbsent) {
+    // 契约 instrument §8：v2 删除 14 列；6 个改名列的旧名同样不得残留。
+    const std::vector<std::string> columns = table_columns(path_, "instruments");
+    const char* dropped[] = {
+        "symbol",
+        "settle_cycle",
+        "settlement_method",
+        "is_inverse",
+        "currency",
+        "base_asset",
+        "min_limit_order_volume",
+        "max_limit_order_volume",
+        "option_exercise_style",
+        "option_series",
+        "update_day",
+        "min_market_order_volume",
+        "max_market_order_volume",
+        "underlying_multiple",
+        // 改名前的旧列名
+        "name",
+        "product_code",
+        "volume_multiple",
+        "volume_step",
+        "listed_date",
+        "delisted_date",
+    };
+    for (const char* column : dropped) {
+        EXPECT_EQ(std::find(columns.begin(), columns.end(), column), columns.end())
+            << "legacy column still present: instruments." << column;
     }
-    EXPECT_TRUE(instrument_id_not_null);
+}
+
+TEST_F(SchemaCatalogTest, InstrumentsIndexesDeclaredPerSpec) {
+    // 契约 instrument §7：4 个查询维度各一个索引；exchange_id 选择性太低不建索引。
+    EXPECT_EQ(
+        index_names(path_, "instruments"),
+        (std::set<std::string>{"idx_instruments_list_date", "idx_instruments_product_id",
+                               "idx_instruments_underlying_id", "idx_instruments_product_class"}));
+    EXPECT_EQ(index_columns(path_, "idx_instruments_list_date"),
+              (std::vector<std::string>{"list_date"}));
+    EXPECT_EQ(index_columns(path_, "idx_instruments_product_id"),
+              (std::vector<std::string>{"product_id"}));
+    EXPECT_EQ(index_columns(path_, "idx_instruments_underlying_id"),
+              (std::vector<std::string>{"underlying_id"}));
+    EXPECT_EQ(index_columns(path_, "idx_instruments_product_class"),
+              (std::vector<std::string>{"product_class"}));
+
+    // 逐索引断言：没有任何索引以 exchange_id 开头/包含它（AC：exchange_id 无索引）
+    for (const char* index : {"idx_instruments_list_date", "idx_instruments_product_id",
+                              "idx_instruments_underlying_id", "idx_instruments_product_class"}) {
+        const std::vector<std::string> keyed = index_columns(path_, index);
+        EXPECT_EQ(std::find(keyed.begin(), keyed.end(), "exchange_id"), keyed.end())
+            << "exchange_id must not be indexed: " << index;
+    }
+}
+
+TEST_F(SchemaCatalogTest, TradableWindowQueryUsesListDateIndex) {
+    // 契约 instrument §7 的「某天可交易」查询形态：`list_date <= :d AND last_trade_date >= :d`。
+    // AC（#626）：EXPLAIN QUERY PLAN 必须显示 SEARCH（走索引），不是全表 SCAN。
+    SQLite::Database db(path_.string(), SQLite::OPEN_READONLY);
+    SQLite::Statement plan(db,
+                           "EXPLAIN QUERY PLAN SELECT instrument_id FROM instruments "
+                           "WHERE list_date <= '2026-12-05' AND last_trade_date >= '2026-12-05'");
+    std::string details;
+    while (plan.executeStep()) {
+        details += plan.getColumn(3).getString();
+        details += '\n';
+    }
+    EXPECT_NE(details.find("SEARCH"), std::string::npos) << details;
+    EXPECT_NE(details.find("idx_instruments_list_date"), std::string::npos) << details;
 }
 
 // 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
@@ -652,12 +798,12 @@ TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
             EXPECT_FALSE(column.platform_internal) << table.name << ": " << column.name;
         }
     }
-    // 四张交易表各 2 个内部列；instruments 无内部列
+    // 四张交易表各 2 个内部列；instruments 只有表尾的 gateway 是内部列 -> 承诺 14 列
     EXPECT_EQ(strategy_visible_columns(orders_schema()).size(), 17u);
     EXPECT_EQ(strategy_visible_columns(trades_schema()).size(), 13u);
     EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(trading_accounts_schema()).size(), 11u);
-    EXPECT_EQ(strategy_visible_columns(instruments_schema()).size(), 28u);
+    EXPECT_EQ(strategy_visible_columns(instruments_schema()).size(), 14u);
 }
 
 TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {

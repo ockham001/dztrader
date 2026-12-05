@@ -414,7 +414,7 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
             rpt.volume = static_cast<DzVolume>(row_int64(row, vol_c));
             rpt.volume_traded = static_cast<DzVolume>(row_int64(row, vt_c));
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
-            // schema v1: DB time 列即交易所真实时钟秒 (与实时帧同表示), avg_price 为派生列
+            // DB time 列即交易所真实时钟秒 (与实时帧同表示), avg_price 为派生列
             rpt.time = static_cast<int32_t>(row_int64(row, time_c));
             rpt.avg_price = row_double(row, avg_c);
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));
@@ -1728,8 +1728,8 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
         if (requested.empty()) {
             requested = tdstore::instrument_promised_fields();
         } else {
-            // 显式请求字段必须过承诺列白名单 (契约 instrument §8: v3 保留列不可查询;
-            // query_instruments 的物理全列含 3 个保留列, 不满足 C API 词表)。
+            // 显式请求字段必须过承诺列白名单（契约 instrument §7）：物理全列含平台内部列
+            // `gateway`（`platform_internal`），它不属于 C API 词表；已删除列也在这里被拒。
             const auto& promised = tdstore::instrument_promised_fields();
             for (const std::string& name : requested) {
                 if (std::find(promised.begin(), promised.end(), name) == promised.end()) {

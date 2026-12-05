@@ -291,14 +291,15 @@ struct MetadataResult {
 using InstrumentMetadataLoader = std::function<MetadataResult(std::string_view)>;
 
 /**
- * @brief 默认合约元数据来源：`dz_db_query_instruments` 解码 volume_multiple/price_tick/exchange_id
+ * @brief 默认合约元数据来源：`dz_db_query_instruments` 解码 contract_size/price_tick/exchange_id
  *
- * 必需字段（issue #153 的依赖缝清单 + 组件文档 §3/§8）：`volume_multiple > 0`、
- * `price_tick > 0`、`exchange_id` 非空。缺任一 → `Invalid`，A 据此把该实例判为创建失败
- * （进程与其它品种继续）——静默用 0 乘数会让浮动盈亏恒为 0、止损永不触发；静默跳过 tick
- * 对齐会让挂单价与交易所口径不一致。`exchange_id` 目前只随 `InstrumentSpec` 携带（诊断/
- * 展示用，AUTO 下单不读），但它是 spec 要求的**必需**元数据：缺失说明平台库快照不完整，
- * 按实例失败处理比静默放行诚实。
+ * 必需字段（issue #153 的依赖缝清单 + 组件文档 §3/§8）：`contract_size > 0`、
+ * `price_tick > 0`、`exchange_id` 非空（instruments 表 schema v2 列名，ADR 0071；
+ * SDK 的 `InstrumentSpec::volume_multiple` 即合约乘数，只是对外字段名沿用既有公开头）。
+ * 缺任一 → `Invalid`，A 据此把该实例判为创建失败（进程与其它品种继续）——静默用 0 乘数会
+ * 让浮动盈亏恒为 0、止损永不触发；静默跳过 tick 对齐会让挂单价与交易所口径不一致。
+ * `exchange_id` 目前只随 `InstrumentSpec` 携带（诊断/展示用，AUTO 下单不读），但它是 spec
+ * 要求的**必需**元数据：缺失说明平台库快照不完整，按实例失败处理比静默放行诚实。
  *
  * 库不可达（v1 无 platform.db 的常态）→ `SourceUnavailable`：这是**部署级**降级，A 打印
  * 已知限制诊断后按零元数据继续（先纸上跑通策略）。与 `Missing` 区分开，避免「没装平台库」
@@ -478,7 +479,7 @@ struct BarColumns {
     }
     const std::string id(instrument_id);
     DzResultSet* results = dz_db_query_instruments(
-        db, id.c_str(), "instrument_id,exchange_id,volume_multiple,price_tick");
+        db, id.c_str(), "instrument_id,exchange_id,contract_size,price_tick");
     if (results == nullptr) {
         result.status = MetadataStatus::SourceUnavailable;
         result.message = dz_errmsg();
@@ -496,7 +497,7 @@ struct BarColumns {
         return result;
     }
     const auto exchange_column = dependencies_internal::find_column(results, "exchange_id");
-    const auto multiple_column = dependencies_internal::find_column(results, "volume_multiple");
+    const auto multiple_column = dependencies_internal::find_column(results, "contract_size");
     const auto tick_column = dependencies_internal::find_column(results, "price_tick");
     if (!exchange_column.has_value() || !multiple_column.has_value() || !tick_column.has_value()) {
         result.status = MetadataStatus::Invalid;
@@ -514,7 +515,7 @@ struct BarColumns {
     }
     if (!(result.spec.volume_multiple > 0.0) || !std::isfinite(result.spec.volume_multiple)) {
         result.status = MetadataStatus::Invalid;
-        result.message = "instrument metadata invalid: volume_multiple is not positive";
+        result.message = "instrument metadata invalid: contract_size is not positive";
         return result;
     }
     if (!(result.spec.price_tick > 0.0) || !std::isfinite(result.spec.price_tick)) {

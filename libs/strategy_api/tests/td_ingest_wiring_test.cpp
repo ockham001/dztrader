@@ -405,8 +405,8 @@ TEST_F(IngestWiringTest, TradeDedupAccountedPerStrategy) {
     EXPECT_EQ(8u, FrameView(static_cast<const std::byte*>(f)).payload<DzTradeReport>().seq);
 }
 
-// 评审发现 2 (回补帧 time=0): schema v1 的 time 列即当日秒; orders/trades 回补直接
-// 取该列填 rpt.time（旧库的 epoch 拼日期语义随 schema v1 删除）。
+// 评审发现 2 (回补帧 time=0): 交易库 time 列即当日秒; orders/trades 回补直接
+// 取该列填 rpt.time（旧库的 epoch 拼日期语义已删除）。
 TEST_F(IngestWiringTest, BackfillFillsOrderAndTradeTime) {
     // 回补区间 6..7: orders 两行 + trades 两行, 均填时间戳
     {

@@ -5,9 +5,9 @@
 合约静态数据**不再走帧推送**：`DZ_FRAME_TD_INSTRUMENT` 与 `DzInstrumentInfo`/`DzInstrumentLeg`/`DzInstrumentExt`/`DzInstrumentTickTier`
 已全链路删除、帧号释放（ADR 0011）；静态数据一律经**交易库（`trade.db`）** `instruments` 表查询（`dz_db_query_instruments`）。
 类型层真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）、
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`tdstore::schema_catalog`，交易库 schema v1）。总则见《帧契约：通用规则》。
+`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`tdstore::schema_catalog`，交易库 schema v2：`instruments` 表声明随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建）。总则见《帧契约：通用规则》。
 
-**实现注记**：交易库文件名（`trade.db`）、schema v1 平台自有声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`dz_db_open_default` 懒打开、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口）。
+**实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；`dz_db_open_default` 懒打开、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口）。
 
 ## 1. 覆盖帧
 
@@ -29,78 +29,76 @@
 
 本契约无帧（无 payload）。
 
-## 4. instruments 表字段（23 列 + 2 元数据）
+## 4. instruments 表字段（15 列）
 
 真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）与
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（schema v1 声明：`tdstore::schema_catalog`/`instruments_schema()`，库版本号（SQLite `PRAGMA` 的 user_version）为 1；**无迁移链**——版本不符即旧库改名重建、旧 dev 库直接丢弃，ADR 0041）。
-下表 23 列 + 元数据 2 列 = 25 列，即 `fields` 白名单全集（§7）。
+`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`instruments_schema()` 声明；交易库 schema 版本号
+（SQLite `PRAGMA` 的 user_version）为 **2**；**无迁移链**——版本不符即旧库改名重建、旧 dev 库直接丢弃，
+ADR 0041 决策 5 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
+15 列全部为物理列、**零 `ext`**；其中 `gateway` 是平台内部列（`platform_internal`），承诺列 **14 个**（§7）。
 
-| 区 | 列 | SQLite 类型 | 哨兵 / 约束 | 来源与填值 |
-|---|---|---|---|---|
-| 身份 | `instrument_id` | TEXT PK | 非空 | CTP `InstrumentID`（平台唯一键） |
-| | `exchange_id` | TEXT | | CTP `ExchangeID`（平台注册表值） |
-| | `symbol` | TEXT | | CTP `InstrumentID`（场所原生码；可 ≠ `instrument_id`，§5） |
-| | `name` | TEXT | | CTP `InstrumentName`（落库前 GBK→UTF-8） |
-| 分类 | `product_class` | INTEGER | 0=`DZ_PRODUCT_UNKNOWN` 兜底 | CTP `ProductClass` → `DzProductClass`（§6） |
-| | `product_code` | TEXT | | CTP `ProductID` |
-| | `settle_cycle` | INTEGER | -1=不适用；0=T+0；1=T+1；2=T+2 | CTP 固定 -1（衍生品） |
-| 货币 | `currency` | TEXT | 空=未知（**当前 CTP 恒为空**；「跟随账户本币」是接入多币种柜台后的语义，读端不得把空解析成 `"CNY"`——[ADR 0065](../adr/0065-account-currency-not-platform-config.md)） | CTP 空（`CThostFtdcInstrumentField` 无币种字段，不硬编码 `"CNY"`） |
-| | `base_asset` | TEXT | 空=不适用 | CTP 空 |
-| | `is_inverse` | INTEGER | 0=线性；1=反向 | CTP 固定 0 |
-| 量价 | `volume_multiple` | REAL | >0 | CTP `VolumeMultiple` |
-| | `volume_step` | REAL | `<=0` 视为 1 | CTP 固定 `1.0` |
-| | `price_tick` | REAL | >0（写端义务） | CTP `PriceTick` |
-| 下单量 | `min_limit_order_volume` | INTEGER | `<=0` 未提供 | CTP `MinLimitOrderVolume` |
-| | `max_limit_order_volume` | INTEGER | `<=0` 无限制 | CTP `MaxLimitOrderVolume` |
-| | `min_market_order_volume` | INTEGER | `<=0` 未提供 | CTP `MinMarketOrderVolume` |
-| | `max_market_order_volume` | INTEGER | `<=0` 无限制 | CTP `MaxMarketOrderVolume` |
-| 窗口 | `listed_date` | INTEGER（天） | 0=`DZ_DATE_NA` | CTP `OpenDate`；**不保证为交易日** |
-| | `delisted_date` | INTEGER（天） | 0=`DZ_DATE_NA` | CTP `ExpireDate`；通常即最后交易日（核对项 §11） |
-| 期权 | `option_type` | INTEGER | 0=非期权 | CTP `OptionsType` → `DZ_OPTION_CALL`(1)/`DZ_OPTION_PUT`(-1)/0 |
-| | `option_strike` | REAL | | CTP `StrikePrice` |
-| | `underlying_id` | TEXT | 空=无标的 | CTP `UnderlyingInstrID` |
-| | `underlying_multiple` | REAL | `<=0`=NA | CTP `UnderlyingMultiple` |
-| 元数据 | `update_day` | TEXT | `"YYYYMMDD"`；交易日未知时为 `"00000000"` | td 当前交易日（`DzDate` → `YYYYMMDD`） |
-| | `updated_at` | INTEGER | epoch ms | 每次 upsert 推进（登录/重连全量查询的观测点） |
+| 列 | SQLite 类型 | 约束 | 来源与填值 |
+|---|---|---|---|
+| `instrument_id` | TEXT | PK、NOT NULL | 平台唯一键；命名空间规则见 §5 |
+| `exchange_id` | TEXT | NOT NULL | 柜台 `ExchangeID`（平台注册表值，逐字节相同；下单依赖） |
+| `instrument_name` | TEXT | NULL | 柜台 `InstrumentName`（落库前 GBK→UTF-8）；无值 = NULL（禁止空串） |
+| `product_class` | TEXT | NOT NULL | 17 值小写蛇形（§6）；写端校验取值域 |
+| `product_id` | TEXT | NULL | 柜台原生 `ProductID` 原样存（不归一化；套利是复合串）；无值 = NULL |
+| `contract_size` | REAL | NOT NULL | 柜台 `VolumeMultiple`（合约乘数，>0；写端拒绝非法行） |
+| `step_size` | REAL | NOT NULL | 1 平台单位对应的原生数量（CTP 恒 1.0；>0） |
+| `price_tick` | REAL | NOT NULL | 柜台 `PriceTick`（>0；写端拒绝非法行） |
+| `list_date` | TEXT | NOT NULL | `YYYY-MM-DD`；无限制 = `1900-01-01` |
+| `last_trade_date` | TEXT | NOT NULL | `YYYY-MM-DD`；无限制 = `9999-12-31` |
+| `option_type` | TEXT | NULL | 仅期权：`call` / `put`；非期权 = NULL |
+| `option_strike` | REAL | NULL | 仅期权：行权价；非期权/无值 = NULL |
+| `underlying_id` | TEXT | NULL | 仅期权：标的 `instrument_id`（§5）；非期权 = NULL |
+| `updated_at` | TEXT | NOT NULL、DEFAULT `strftime('%Y-%m-%dT%H:%M:%SZ','now')` | UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`）；每次 upsert 推进 |
+| `gateway` | TEXT | NOT NULL、platform_internal | 写入来源的 td 实例名（与 `ACCOUNT_STATUS.gateway_name` 同义，仅审计） |
 
-`updated_at` 为**墙钟毫秒**，**非严格单调**：同一毫秒或系统时钟回拨时可能相等/回退；仅供观测
+列序 = 声明序 = `dz_db_query_instruments` 空 `fields` 的返回列序（末列 `gateway` 平台内部、不返回，§7）。
+
+### 4.1 NULL / 空串 / 哨兵三分法
+
+三类字段三种处理，**不得混用**：
+
+- **A 类（不可缺失）**：`instrument_id`、`exchange_id`、`product_class`、`contract_size`、`step_size`、
+  `price_tick`、`updated_at`、`gateway` —— `NOT NULL` 且**无哨兵**。写端拿不到值（空串、`<= 0`、取值域外等）
+  时**拒绝该行并记 ERROR**，不填 0/空串：`price_tick` 缺失会让风控静默跳过校验、`contract_size` 缺失会让
+  持仓均价静默变 0，比拒绝写入危险。
+- **B 类（无限制但有业务含义）**：`list_date`（无限制哨兵 `1900-01-01`）、`last_trade_date`（无限制哨兵
+  `9999-12-31`）—— `TEXT NOT NULL` + `YYYY-MM-DD`。**不用 NULL**：`NULL <= :d` 会静默漏掉无挂牌日的套利合约，
+  `COALESCE` 则索引失效；**不用 `1970-01-01`**：与 `DZ_DATE_NA`（= 0）语义冲突。
+  写端把 `DzDate` 的 `DZ_DATE_NA`（0）落到上述哨兵；`list_date` = 柜台 `OpenDate`（**不保证是交易日**），
+  `last_trade_date` = 柜台 `ExpireDate`（= 最后交易日，核对项 §11 已结案）。
+- **C 类（不适用）**：`instrument_name`、`product_id`、`option_type`、`option_strike`、`underlying_id` ——
+  `NULL`，**禁止空串**（柜台返回 `""` → 存 NULL；非期权行的三个期权列恒 NULL）。
+
+`updated_at` 为 UTC ISO8601 文本（秒级），**非严格单调**：同一秒或系统时钟回拨时可能相等/回退；仅供观测
 （观测点，§10），**不作排序依据**（行序以 `instrument_id` 为准，§7）。
-
-哨兵规则（写端义务；读端按哨兵判 NA/缺省）：
-
-- **日期**：`listed_date`/`delisted_date` NA=0=`DZ_DATE_NA`（epoch day 0 = 1970-01-01 元旦，全球无开市，
-  与真实业务日无碰撞；与 POD 零初始化语义重合）。期货/期权/权证/转债的 `delisted_date` 必填（不得 NA）；
-  回测移仓**不得交易未上市合约**（`listed_date` 为 NA 时由策略自行保守处理）。两列均为**日期**，不保证是交易日。
-- **下单量**：4 列 `<=0` 分别为"未提供"（min）/"无限制"（max）；不承载场所缺省推断。
-- **`volume_step <= 0` 视为 1**（换算工具已收敛此哨兵，见 `libs/core/include/dztrader/instrument_util.h`）。
-- **`settle_cycle`**：-1=不适用（衍生品），0=T+0；网关必须显式填值，不得依赖零初始化。历史 POD 零初始化陷阱
-  已随合约结构体退役消除（`InstrumentRecord` 默认 -1、DB 列 `DEFAULT -1`）。
-- **`currency`** 空=未知（**CTP 恒为空**，见下）；**`base_asset`** 空=不适用；`is_inverse` 0=线性、1=反向（反向合约币种取 `base_asset`）。
-  **为什么空=未知而不是「跟随账户本币」**：该哨兵原本的语义是「跟随账户本币」，但平台不持有账户币种
-  （[ADR 0065](../adr/0065-account-currency-not-platform-config.md)），资金行 / `trade.db` / 策略 SDK 均无币种字段，
-  **当前没有可「跟随」的数据源**。因此 CTP 下该列恒为空，读端应视为**未知/不适用**
-  （[PRODUCT.md](../../PRODUCT.md) 原则 2：宁可未知也不猜），**不得解析成 `"CNY"`**。
-  等接入真实多币种柜台（外盘）时该哨兵才获得「账户本币」这一指称对象。CTP 写端不填值而不是替柜台猜
-  （`CThostFtdcInstrumentField` 没有币种字段）。
-- **`underlying_multiple <= 0`** = NA（语义核对项 §11）。
-- 非承诺物理列 `settlement_method`/`option_exercise_style`/`option_series` **保留但不承诺、不可查询**（§8）；
-  upsert SQL 不写这 3 列，`INSERT OR REPLACE` 的整行替换语义使其在**任意 upsert 后被重置为列默认值**
-  （当前无消费方）。
 
 ## 5. 身份规则
 
-`instrument_id` 是平台全局唯一键，订单/持仓/行情/合约等所有数据以它引用。三段式身份：
+`instrument_id` 是平台全局唯一键，订单/持仓/行情/合约等所有数据以它引用。**命名空间规则**：
+国内期货交易所（`SHFE`/`DCE`/`CZCE`/`CFFEX`/`INE`/`GFEX`，覆盖其**全部品种**：期货 + 期权 + 套利 +
+月均价期货）**不加后缀**；其余交易所加 `.交易所id` 后缀（`600547.SSE`、`ES.CME`）。
 
 | 字段 | 语义 | 规则 |
 |------|------|------|
-| `instrument_id` | 平台唯一键 | CTP 合约用**裸交易所代码**（`rb2601`/`MA601`）；其他网关加**网关段前缀**（`IB.266004536`/`BNS.BTCUSDT`）保证跨网关唯一。唯一性由库表 PK 保证（同一 `instrument_id` 重复回报按覆盖语义 upsert）。 |
-| `exchange_id` | 交易场所代码 | 平台注册表值（`SHFE`/`CME`/`BNS`/`BNF` 等），非展示字符串，参与路由与规则判定。 |
-| `symbol` | 场所原生代码 | 网关对场所 API 发单/订阅时**原样透传**；仅展示与场所交互用。**`symbol ≠ instrument_id` 合法**（CZCE 手工消歧）；不做自动消歧流程。 |
+| `instrument_id` | 平台唯一键 | 国内期货所 = 柜台原生代码（`rb2601`/`MA601`）；其余 = `<原生代码>.<exchange_id>`。唯一性由 PK 保证（同键重复回报按覆盖语义 upsert）。 |
+| `exchange_id` | 交易场所代码 | 平台注册表值（`libs/core/include/dztrader/core/exchange.h` 是「交易所列表 / 是否国内期货所」的**单一真相源**），逐字节与柜台一致（CTP 用 `InstrumentID + ExchangeID` 组合下单）；未登记 fail-closed（不归一化、不猜）。 |
+| `product_id` | 品种代码 | 柜台原生 `ProductID` 原样存，**不归一化**（套利是 `SP rb&rb` 这类复合串）；无值 = NULL。 |
+| `instrument_name` | 合约名 | 柜台给的合约名（GBK→UTF-8）；无值 = NULL。覆盖率按交易所极不均衡（实盘 CFFEX/DCE/GFEX 100%、CZCE 0%、SHFE 7%、INE 6%，期权 0%），**前端不得假设总能拿到**。 |
 
-- **禁止从 `instrument_id` 反向解析 `symbol`**：前缀仅为跨网关唯一性约定，非语法规则
-  （品种前缀提取类逻辑仅适用于确认无歧义的裸码域，不得用于恢复 `symbol`）。
-- `underlying_id`（期权/权证/可转债标的）必须是 `instruments` 表内有效行的 `instrument_id`
-  （引用指数行合法，`DZ_PRODUCT_INDEX` 为非交易参考行）。
+- **命名空间用「交易所」而非「柜台」**：同一合约走不同柜台是同一个合约（`contract_size`/`price_tick` 是交易所事实）。
+- **写端双向守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」必须一致，否则 ERROR + 拒该行
+  （不一致意味着命名空间判定与 ID 构造走了两套依据，撞车后果是静默覆盖）。`DzInstrumentId` 容量 88 字节
+  （可用 87）：超过 87 字节的 ID 写端拒行，**不截断**。
+- **禁止从 `instrument_id` 反向解析场所原生代码**（如剥离后缀恢复柜台 `InstrumentID`）：后缀仅为跨柜台唯一性约定，不是语法规则。
+- **`underlying_id`**：仅期权有值，**与 `instrument_id` 同一命名空间规则**（§5 首段；标的也可能落在
+  非国内期货所，如沪深 ETF 期权标的）。期货/股票等行即使柜台给了品种代码也**必须为 NULL**。
+  - **商品期权**：值为标的**期货合约**的 `instrument_id`（表内存在、可 JOIN）。
+  - **CFFEX 股指期权**：值为**指数代码**（`MO2612`/`IO2612`/`HO2612`），该代码不对应可交易合约、表内**不存在**，
+    **禁止 JOIN 假设**（实盘 764 行全如此）。
 
 ## 6. 数量语义与字典
 
@@ -109,15 +107,28 @@
 - **平台单位**：期货/期权 = 手/张，证券 = 股，币圈 = `stepSize` 粒度。下单/持仓帧全部整数。
 - **原生数量换算仅发生在网关边界**（网关把 `DzOrderReq.volume`（平台单位）换算为场所原生数量，反之把场所
   回报归一到平台单位），策略核心路径不做任何浮点换算。
-- 换算基准为 `volume_step`（1 平台单位对应的原生数量；CTP 恒 1）。网关侧换算约定：`volume_step <= 0` 视为 1；
+- 换算基准为 `step_size`（1 平台单位对应的原生数量；CTP 恒 1）。网关侧换算约定：`step_size <= 0` 视为 1；
   原生→平台方向**向下取整到 step 网格**（浮点商误差容差 1e-9）。工具实现见 `libs/core/include/dztrader/instrument_util.h`。
-- `volume_multiple`（价值乘数）**仅用于** PnL/名义价值浮点运算，不参与数量换算。
+- `contract_size`（合约乘数）**仅用于** PnL/名义价值浮点运算，不参与数量换算。
 
-**`product_class` 字典**：取值域为 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`），
-`UNKNOWN` 为兜底值——网关无法归类时填 `UNKNOWN`，**不得**以猜测的品种类型替代。CTP 映射
-（`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`FUTURES`、`Options`/`SpotOption`→`OPTION`、`Combination`→`SPREAD`、
-`Spot`→`SPOT`、`TAS`→`TAS`（单列：AUTO 拆单对它的拒单原因必须与「未识别」可区分，ADR 0069 决策 11）、
-其余（EFP/MI 等）→`UNKNOWN`。
+**`product_class` 字典（DB 存 TEXT，17 值小写蛇形）**：
+`futures`、`option`、`equity`、`index`、`forex`、`spot`、`etf`、`bond`、`cb`、`warrant`、`fund`、
+`spread`、`cfd`、`perpetual`、`tas`、`swap`、`unknown`。
+
+- **写端校验取值域**；无法归类时填 `unknown`，**不得**以猜测的品种类型替代。
+- **不加数据库 `CHECK` 约束**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：schema 无迁移链，加 `CHECK`
+  会让「新增一个取值」变成重建整个库；校验放写端。
+- C++ 侧 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`）保持不变，是写端
+  「分类枚举 → 文本」映射的来源；`swap` 目前无网关产生，是给外盘/掉期预留的字典值。
+- CTP 映射（`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`futures`、`Options`/`SpotOption`→`option`、
+  `Combination`→`spread`、`Spot`→`spot`、`TAS`→`tas`、其余（EFP/MI 等）→`unknown`。
+
+**`option_type` 两层表示**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：
+
+- **DB 存 `call` / `put`**（非期权行 NULL，§4.1）。
+- **C++ 侧 `DzOptionType` 枚举不变**：`DZ_OPTION_CALL`(1) / `DZ_OPTION_PUT`(-1) 是公开 C API 类型，改它等于改 ABI。
+- **转换点只有写端**（枚举 → 字符串）；`dz_db_query_instruments` 返回字符串——列类型由 schema 声明派生
+  （TEXT→`DZ_COL_TYPE_STRING`），特判会破坏「列类型单一源」原则。
 
 ## 7. DB 查询语义（`dz_db_query_instruments`）
 
@@ -142,71 +153,104 @@ SDK 侧只做投影（ADR 0044 决策 1）。
 |------|------|
 | `db` | NULL/无效句柄 → 返回 NULL，`dz_errcode()` = `DZ_EC_INVALID_PARAM` |
 | `instrument_id` | NULL/`""` = 全部行；否则按 `instrument_id` **精确匹配**（无前缀/模糊匹配） |
-| `fields` | NULL/`""` = 全部 25 个承诺列（**声明序**，见下）；否则逗号分隔列名，逐项去首尾空格/tab、空项跳过（`"a,,b"` 等价 `"a,b"`） |
+| `fields` | NULL/`""` = 全部 **14 个承诺列**（**声明序**，见下）；否则逗号分隔列名，逐项去首尾空格/tab、空项跳过（`"a,,b"` 等价 `"a,b"`） |
 
 返回语义：
 
-- 返回列**顺序 = 请求顺序**；`fields` 为空时列序 = 白名单声明序（下表顺序）。
+- 返回列**顺序 = 请求顺序**；`fields` 为空时列序 = 承诺列声明序（下表顺序）。
 - 行序 = `instrument_id` **升序**（`ORDER BY instrument_id`）。
-- 未知列名或**重复**列名 → 返回 NULL，`dz_errcode()` = `DZ_EC_INVALID_PARAM`（错误消息含具体列名）。
+- 未知列名（含已删除列、平台内部列 `gateway`）或**重复**列名 → 返回 NULL，`dz_errcode()` = `DZ_EC_INVALID_PARAM`
+  （错误消息含具体列名）。
 - 无匹配行 = 空结果集（非错误）：`dz_resultset_status` = 0、0 行，列元信息仍按请求填充（0 行可遍历列名/类型）。
 - 列类型映射：TEXT→`DZ_COL_TYPE_STRING`、INTEGER→`DZ_COL_TYPE_INT64`、REAL→`DZ_COL_TYPE_FLOAT64`。
+  `option_type` 因此是 `DZ_COL_TYPE_STRING`（`"call"`/`"put"`），**不是** INT64。
+- **NULL 列用 `dz_resultset_is_null()` 判定**（§4.1 C 类）：非期权行的 `option_type`/`option_strike`/`underlying_id`、
+  柜台未给值的 `instrument_name`/`product_id` 都是 SQL NULL，**不是空串**；读端不得把两者混淆。
 - 结果集由策略负责 `dz_resultset_close` 释放；遍历/取值 API 见 `api.h`。
-- 仅投影 `instruments` 表承诺列；非承诺物理列（`settlement_method`/`option_exercise_style`/`option_series`）不可选。
+- 仅投影 `instruments` 表承诺列（14 个）；`gateway` 是平台内部列，请求它 → `DZ_EC_INVALID_PARAM`。
 
-**查询量级提示**：全表查询（`instrument_id` 为 NULL/空串）在万级行下约 10²ms / 10¹MB 量级（含全部 25 列）；
+**查询量级提示**：全表查询（`instrument_id` 为 NULL/空串）在万级行下约 10²ms / 10¹MB 量级（含全部 14 列）；
 建议按 `instrument_id` 精确查询或仅请求必需 `fields`（合约表为登录期全量 upsert，行数随在役合约增长）。
 
-`fields` 白名单（声明序，共 25；与 `tdstore::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
+`fields` 白名单（声明序，共 14；与 `tdstore::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
 
-`instrument_id`, `exchange_id`, `symbol`, `name`, `product_class`, `product_code`, `settle_cycle`, `currency`,
-`base_asset`, `is_inverse`, `volume_multiple`, `volume_step`, `price_tick`, `min_limit_order_volume`,
-`max_limit_order_volume`, `min_market_order_volume`, `max_market_order_volume`, `listed_date`, `delisted_date`,
-`option_type`, `option_strike`, `underlying_id`, `underlying_multiple`, `update_day`, `updated_at`。
+`instrument_id`, `exchange_id`, `instrument_name`, `product_class`, `product_id`, `contract_size`,
+`step_size`, `price_tick`, `list_date`, `last_trade_date`, `option_type`, `option_strike`, `underlying_id`,
+`updated_at`。
+
+**可交易窗口查询**（一条 SQL，传今天即「当前可交易」）：
+
+```sql
+WHERE list_date <= :d AND last_trade_date >= :d
+```
+
+`list_date` / `last_trade_date` 均为 `YYYY-MM-DD` 文本，字典序即日期序；`(list_date)` 有索引。4 个索引分别为
+`list_date`（可交易范围扫描）、`product_id`（按品种）、`underlying_id`（期权链）、`product_class`（按大类过滤）；
+**不建** `exchange_id` 索引（取值选择性太低）。
 
 标准用法：
 
 ```c
-DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "symbol,price_tick,volume_step");
+DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,contract_size,price_tick");
 ```
 
 ## 8. 不采纳字段（防反复）
 
-| 字段 | 去向/理由 |
-|------|-----------|
-| StartDelivDate / EndDelivDate / DeliveryYear / DeliveryMonth | 投机平台不交割；可交易窗口由 `listed_date`/`delisted_date` 两列覆盖 |
-| CreateDate、MaxMarginSideAlgorithm、CombinationType、ExchangeInstID | 无消费方 |
-| InstLifePhase / IsTrading | 盘中动态数据，不入静态表 |
-| PositionType / PositionDateType | 柜台设置值，**不作交易正确性判据**；今昨拆分能力由交易所白名单预计算成 `split_today_yd`（ADR 0069 决策 6） |
-| LongMarginRatio / ShortMarginRatio | 费率数据，不入合约表（费率能力已删除，ADR 0013） |
-| `settlement_method` / `option_exercise_style` / `option_series` | 物理列保留、不承诺、不可查询；任意 upsert 重置为默认值（当前无消费方）；对应功能落地时启用 |
+每行都写明**重新评估条件**——没有条件就不要重开（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 1）。
+
+| 字段 | 去向/理由 | 重新评估条件 |
+|------|-----------|--------------|
+| `ext`（JSON 扩展列） | 不采纳：`instruments` 的核心用途全是查询（可交易范围扫描、按品种、按标的），JSON 列不可索引（ADR 0071 决策 1） | 出现「无法物理列化、但必须按值过滤/排序」的合约属性时（能索引的查询不允许塞 JSON） |
+| `symbol` | 删除：恒等于柜台 `InstrumentID`（实盘 29816/29816）且零读端；跨柜台唯一性由 §5 的命名空间承担 | 出现「平台 `instrument_id` ≠ 柜台原生码」且**读端需要原生码**的柜台/协议（发单需不需要原生码由网关边界自持，不构成回填理由） |
+| `settle_cycle` / `is_inverse` / `base_asset` | 删除：CTP **无对应字段**的预留设计（真实用途分别是 A 股 T+1、币圈反向合约、币圈交易对 base） | 接入对应市场时（A 股 / 币圈反向合约 / 币圈交易对），按新 ADR 重新设计字段与语义；不得恢复 28 列时代的 `-1/0/""` 占位 |
+| `currency` | 删除：现有品种全人民币，且平台不持有账户币种（[ADR 0065](../adr/0065-account-currency-not-platform-config.md)）、CTP 无币种字段 | 接入真实多币种柜台（外盘 / 加密）且「跟随账户本币」重新具备数据源时；按新 ADR 设计与账户币种的关系 |
+| 四个下单量（`min_limit_order_volume` / `max_limit_order_volume` / `min_market_order_volume` / `max_market_order_volume`） | 删除：是 `(合约, 交易日)` 的函数而非静态属性（实盘 `rb2612` min=30 而 `rb2701` min=1，全库 18 行异常全是 `*2612`），且 CTP 无可靠的最小值接口；正确落点是交易规则配置（另开票） | 交易规则配置的「最小下单量」项落地后，若柜台仍提供**可靠且随交易日变化**的最小/最大下单量接口，再评估是否需要单独的动态数据源（仍不应进静态合约表） |
+| `underlying_multiple` | 删除：实盘恒 1.0、无语义（§11 核对项 2 结案） | 接入的市场/柜台里该字段不恒 1.0 且参与保证金/盈亏/名义价值计算时 |
+| `update_day` | 删除：合约字典落库日不是合约属性；`updated_at` 已承担观测点 | 需要「最近一次成功登录装载日」（而非写库时刻）作为对账/审计字段时；优先评估独立的数据同步水位表，不回填静态合约表 |
+| `settlement_method` / `option_exercise_style` / `option_series` | 删除：契约历史上的「保留但不承诺、不可查询」列，全仓零消费方 | 对应功能（结算方式判定 / 期权行权方式 / 期权系列）真正落地时按新设计加列并同步契约，不恢复「保留但不承诺」的占位形态 |
+| 中间日期（`StartDelivDate` / `EndDelivDate` / `DeliveryYear` / `DeliveryMonth` / `CreateDate` / 期权行权起止 / 首次通知日等） | 投机平台不交割；可交易窗口由 `list_date`/`last_trade_date` 覆盖（[ADR 0011](../adr/0011-instrument-info-query-model.md) Alternatives） | 平台扩展交割/行权/仓单业务时（届时是业务建模，不是「顺手补日期列」） |
+| `MaxMarginSideAlgorithm`、`CombinationType`、`ExchangeInstID` | 无消费方 | 出现组合保证金算法、组合类型路由或交易所合约码的**真实消费方**时 |
+| `InstLifePhase` / `IsTrading` | 盘中动态数据，不入静态表 | 需要盘中的合约状态快照时，走既有动态数据通路（帧/内存），不回填静态合约表 |
+| `PositionType` / `PositionDateType` | 柜台设置值，**不作交易正确性判据**；今昨拆分能力由交易所白名单预计算成 `split_today_yd`（ADR 0069 决策 6） | 柜台设置值被证实是某交易所的**正确性判据**（不是提示值）时，按 ADR 0069 的判据来源重新拍板 |
+| `LongMarginRatio` / `ShortMarginRatio` | 费率数据，不入合约表（费率能力已删除，ADR 0013） | 费率/保证金能力恢复时，作为独立数据域设计，不混入合约静态表 |
 
 ## 9. 校验（仅写与总则不同的规则）
 
-- **写端（td）义务**：`instrument_id` 唯一；`price_tick > 0`；`delisted_date` 期货/期权不得 NA；哨兵字段按
-  §4 填值；`product_class` 无法归类时填 `UNKNOWN` 不猜测；`name` 落库前 GBK→UTF-8；每次 upsert 推进 `updated_at`。
-- **读端（策略）义务**：合约数据一律经 `dz_db_query_instruments`（不解析任何合约结构体）。
+- **写端（td）义务**：
+  - **A 类拒绝**：§4.1 A 类任一字段拿不到合法值 → ERROR + **拒该行**（不入库），不填占位值。
+  - **身份守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」不一致 → ERROR + 拒该行；
+    `instrument_id` 超过 87 字节 → 拒该行（不截断）。
+  - **取值域**：`product_class` 必须是 §6 的 17 值之一（含 `unknown` 兜底，不猜测）；`option_type` 由
+    `DzOptionType` 映射（`call`/`put`/NULL）。
+  - **期权语义**：非期权行的 `option_type` / `option_strike` / `underlying_id` 一律 NULL（柜台给值也丢弃）。
+  - **哨兵**：`DzDate` 的 `DZ_DATE_NA` 落到 §4.1 B 类哨兵（**绝不落 `1970-01-01`**）；C 类空串 → NULL。
+  - **文本**：`instrument_name` 落库前 GBK→UTF-8；`updated_at` 写 UTC ISO8601；每次 upsert 推进 `updated_at`。
+- **读端（策略）义务**：合约数据一律经 `dz_db_query_instruments`（不解析任何合约结构体）；NULL 与空串用
+  `dz_resultset_is_null()` 区分；不得假设 `underlying_id` 一定能在表内 JOIN 到行（§5）。
 
 ## 10. 时序与触发
 
 - **更新节奏**：合约数据只在**账户登录/重连**时全量查询并 upsert（见下条）；数据一律经
   `dz_db_query_instruments` 读取，完成观测点 = 目标行 `updated_at` 推进（重新查询可见）。
-- **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报逐条经 tdstore upsert
-  交易库（`insert or replace`，`updated_at` 每次推进）；查询完成或失败驱动账户状态机（契约 account-status）。
+- **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报经 tdstore upsert
+  交易库（同键覆盖、`updated_at` 每次推进）；`is_last` 时整批入队（#624 / ADR 0071 决策 5）。查询完成或失败
+  驱动账户状态机（契约 account-status）。
 - **不响应** `QUERY_FULL_SNAPSHOT`（合约信息无快照协议；数据在库中随时可查）。
 
 ## 11. 已知边界与核对项
 
-1. `symbol ≠ instrument_id` 合法（CZCE 手工消歧）；不做自动消歧流程。
-2. **核对**：CTP `ExpireDate` 是否等于最后交易日（实盘抽查 rb/IF/IO/m/SR/si + 1 期权），例外写回本契约。
-3. **核对**：`UnderlyingMultiple` 语义（CFFEX 指数期权 / 商品期权各一例）。
+1. `instrument_id` 的命名空间与后缀规则见 §5；`symbol` 列已随 schema v2 删除（原生代码只存在于网关与柜台
+   交互层，不再落库）。
+2. **已结案（#626）**：CTP `ExpireDate` = 最后交易日（实盘 rb/IF/IO/m/SR/si + 1 期权、6 所 8 合约全部验证为
+   最后交易日且落在工作日）。列名因此取 `last_trade_date`；**没有任何柜台下发真正的摘牌日**。
+3. **已结案（#626）**：`UnderlyingMultiple` 实盘恒 1.0、无语义，列已删除（§8）。
 4. 平今昨拆分由 AUTO 顺序表在 td 内解析（ADR 0069）；旧的独立拆分实现已删除（#581），无并行能力。
 5. SDK `.so` 分发形态的 PIC 缺口（独立待办）。
 6. 旧 dev 库清理：旧 `db/td.db`（含旧 schema 与按 td 进程分库的旧文件）**直接丢弃**，无迁移链（ADR 0041）；
    交易库 `db/trade.db` 由主进程（master）建库/重建，子进程打开失败时等待重试或降级。
    清理旧网关库：`rm -f $DZTRADER_HOME/flow/*/*.db`（仅旧网关库 `.db`；`$DZTRADER_HOME/flow/<gw>/`
    下 CTP 流文件不动——不确定时先 `ls` 确认）。
-7. 第 2、3 条在代码中以 `TODO(ctp-verify)` 标记（`grep -rn "TODO(ctp-verify)" apps libs`），完成后随结论一并移除。
+7. 第 2、3 条原为 `TODO(ctp-verify)` 代码标记，已随 #626 结案并移除（`grep -rn "TODO(ctp-verify)" apps libs` 应为空）。
 
 ## 12. 镜像
 
@@ -217,7 +261,8 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "symbol,price_tick,
 - **进程运行中禁止删除/替换/还原覆盖 `db/trade.db`**（`rm`、`mv` 覆盖、从备份 `cp` 回滚等）：写连接持有旧 inode
   继续写已被替换的文件，而新读者打开的是新路径文件，两侧看到不同数据（裂脑），无自动收敛机制。
   清库/还原/备份回滚必须停全部 td 与策略进程后操作。
-- **建库与升级次序**：交易库 schema v1 **无迁移链**；版本不符/文件损坏时由 master 启动时把旧库改名保留并新建
-  （旧 dev 库直接丢弃）。升级须先停全部 td 与策略进程，再启动新版本（master 先建库/重建，再启动 td 与策略）。
-- **新旧 td 不得混跑**：schema v1 无兼容义务——旧版进程与新版进程对库版本号/表结构预期不同，混跑会产生
+- **建库与升级次序**：交易库 schema（`PRAGMA user_version` = 2）**无迁移链**；版本不符/文件损坏时由 master
+  启动时把旧库改名保留并新建（`instruments` 数据不保留，登录时从柜台重查；旧 dev 库直接丢弃，ADR 0041 决策 5）。
+  升级须先停全部 td 与策略进程，再启动新版本（master 先建库/重建，再启动 td 与策略）。
+- **新旧 td 不得混跑**：schema v1 → v2 无兼容义务——旧版进程与新版进程对库版本号/表结构预期不同，混跑会产生
   不可信结果；升级必须先停旧进程再启新进程。
