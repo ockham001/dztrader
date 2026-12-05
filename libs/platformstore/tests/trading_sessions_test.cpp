@@ -123,7 +123,14 @@ protected:
         std::filesystem::create_directories(dir_);
         db_path_ = dir_ / "platform.db";
     }
-    void TearDown() override { std::filesystem::remove_all(dir_); }
+    void TearDown() override {
+        // 成员 db_ 在 TearDown **之后**才析构，必须先手动释放 SQLite 句柄：Windows 上打开中的
+        // .db 会让 remove_all 抛异常（Linux 允许 unlink 已打开文件，所以只有 Windows 会红——
+        // 这是 PR #632 首轮 Windows (libs-rest) 全红的原因）。删除本身也不抛（error_code）。
+        db_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
 
     /// 打开测试库并建三张表（大多数用例的起点；seed 由用例决定是否调用）
     void open_with_schema() {
