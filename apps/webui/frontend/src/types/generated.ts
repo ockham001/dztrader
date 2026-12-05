@@ -902,6 +902,8 @@ export interface TdAccountConfig {
     trading_paused?: boolean
     /** 账户级风控开关，默认 false */
     risk_control_enabled?: boolean
+    /** 合约字典持久化开关（ADR 0071 决策 5），默认 false。true = 该账户登录时查询到的合约写入 trade.db 的 instruments 表；false = 照常查询、照常填内存合约表（下单要用），只是不落库。默认 false 的理由：instruments 是全量覆盖的字典表，PersistWriter 多账户共享，多账户同时登录时同一合约会被写 N 遍、updated_at 被反复刷新。通常只配一个账户为 true。改后下一次登录生效 */
+    sync_instruments?: boolean
     /** 合规监测阈值（契约 td-config §2.2）；三个字段各自默认 0 = 不检查 */
     compliance_thresholds?: TdComplianceThresholds
     /** 该接口类型的连接参数（本期只有 ctp；未知字段忽略，契约 td-config §8） */

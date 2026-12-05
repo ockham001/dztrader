@@ -395,12 +395,18 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
                     stmt.exec();
                     break;
                 }
-                case PersistTask::Kind::Instrument: {
-                    SQLite::Statement& stmt = statement_for(task.kind);
-                    stmt.reset();
-                    stmt.clearBindings();
-                    bind_instrument(stmt, std::get<tdstore::InstrumentRecord>(task.data));
-                    stmt.exec();
+                case PersistTask::Kind::InstrumentBatch: {
+                    // 整批合约（#624 / ADR 0071 决策 5）：一个事务内逐行 upsert。批事务本身
+                    // 由外层 `SQLite::Transaction` 保证一次 fsync —— 这正是 107s → 0.4s 的
+                    // 全部来源（synchronous=FULL 下每提交一个事务一次 fsync）。
+                    SQLite::Statement& stmt = statement_for(PersistTask::Kind::InstrumentBatch);
+                    for (const auto& record :
+                         std::get<std::vector<tdstore::InstrumentRecord>>(task.data)) {
+                        stmt.reset();
+                        stmt.clearBindings();
+                        bind_instrument(stmt, record);
+                        stmt.exec();
+                    }
                     break;
                 }
                 case PersistTask::Kind::Position: {
@@ -590,10 +596,6 @@ SQLite::Statement& PersistWriter::statement_for(PersistTask::Kind kind) {
             slot = &stmt_trade_;
             sql = tdstore::build_upsert_sql(tdstore::trades_schema());
             break;
-        case PersistTask::Kind::Instrument:
-            slot = &stmt_instrument_;
-            sql = tdstore::build_upsert_sql(tdstore::instruments_schema());
-            break;
         case PersistTask::Kind::Position:
             slot = &stmt_position_;
             sql = tdstore::build_upsert_sql(tdstore::positions_schema());
@@ -601,6 +603,10 @@ SQLite::Statement& PersistWriter::statement_for(PersistTask::Kind kind) {
         case PersistTask::Kind::TradingAccount:
             slot = &stmt_trading_account_;
             sql = tdstore::build_upsert_sql(tdstore::trading_accounts_schema());
+            break;
+        case PersistTask::Kind::InstrumentBatch:
+            slot = &stmt_instrument_;
+            sql = tdstore::build_upsert_sql(tdstore::instruments_schema());
             break;
         case PersistTask::Kind::PositionRebuild:
         case PersistTask::Kind::FlushSignal:

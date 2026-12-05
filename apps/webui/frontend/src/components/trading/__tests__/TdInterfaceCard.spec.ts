@@ -756,6 +756,65 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     }))
   })
 
+  it('合约字典持久化开关：勾选后随 add 与 update 提交（#624 / ADR 0071 决策 5）', async () => {
+    // 默认关（多账户共享同一个 PersistWriter，全开会让同一合约被写 N 遍、updated_at 反复刷）；
+    // 勾选后必须真的下发，否则「配了不生效」——与该字段的整条存在理由相反。
+    const store = await prepare({ accounts: [] })
+    vi.mocked(tdApi.addAccount).mockResolvedValue({ ok: true })
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-card-add-account"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="td-form-account-id"]').setValue('account_sync')
+    await wrapper.find('input[placeholder="broker_id"]').setValue('9999')
+    await wrapper.find('input[placeholder="登录密码"]').setValue('secret')
+    // 默认未勾选
+    const toggle = wrapper.find('[data-test="td-form-sync-instruments"]')
+    expect((toggle.element as HTMLInputElement).checked).toBe(false)
+    await toggle.setValue(true)
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-form-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(tdApi.addAccount).toHaveBeenCalledWith(expect.objectContaining({
+      account: expect.objectContaining({ account_id: 'account_sync', sync_instruments: true }),
+    }))
+  })
+
+  it('合约字典持久化开关：编辑时回填镜像值并随 patch 提交，且不触发 ext（不要求 Idle）', async () => {
+    const store = await prepare()
+    store.applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{
+        account_id: 'account_001',
+        account_name: '主账户',
+        enabled: true,
+        sync_instruments: true,
+        ext: { broker_id: '9999', password: '****' },
+      }],
+      ext: {},
+    })
+    vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-edit-account_001"]').trigger('click')
+    await flushPromises()
+    const toggle = wrapper.find('[data-test="td-form-sync-instruments"]')
+    // 回填自配置镜像（契约 td-config §2.2），不是恒 false
+    expect((toggle.element as HTMLInputElement).checked).toBe(true)
+    await toggle.setValue(false)
+    await flushPromises()
+    await wrapper.find('[data-test="td-form-submit"]').trigger('click')
+    await flushPromises()
+
+    const [accountId, patch] = vi.mocked(tdApi.updateAccount).mock.calls[0]
+    expect(accountId).toBe('account_001')
+    expect(patch.sync_instruments).toBe(false)
+    // 它不是连接参数：不带 ext 才能在会话在线时被接受（契约 §2.1 状态保护）
+    expect(patch).not.toHaveProperty('ext')
+  })
+
   it('删除账户必须先二次确认：未确认不发 DELETE，确认后才发', async () => {
     const store = await prepare()
     vi.mocked(tdApi.removeAccount).mockResolvedValue({ ok: true })

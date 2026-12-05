@@ -38,20 +38,24 @@ struct PersistTask {
     enum class Kind : uint8_t {
         Order,
         Trade,
-        Instrument,
         Position,         // 单行绝对态 upsert (盘中有变化时走它)
         TradingAccount,   // 单行绝对态 upsert
         PositionRebuild,  // 单事务重灌: 清该账户当日持仓行 + upsert 本组 (ADR 0045)
         FlushSignal,      // FIFO 哨兵: 此前任务必已提交 (flush 屏障)
+        /// 整批合约 upsert（#624 / ADR 0071 决策 5）：登录装载在 `is_last` 时一次性入队
+        /// 整批。**合约字典只有这一种入队形态**——原来的逐行 `Instrument` kind 已删除
+        /// （AGENTS §三.1：同一能力不允许两套实现并存），因为逐行入队正是 107s 的根因。
+        InstrumentBatch,
     } kind;
 
     /// Position / PositionRebuild / TradingAccount 用 (绝对态). TradingAccount 用单记录.
+    /// InstrumentBatch 用 `vector<InstrumentRecord>`。
     /// NSDMI: FlushSignal 等不带 data 的 Kind 默认构造 (variant 第一个 alternative).
     std::variant<OrderRecord,
                  TradeRecord,
-                 tdstore::InstrumentRecord,
                  std::vector<DzPositionInfo>,
-                 DzTradingAccount>
+                 DzTradingAccount,
+                 std::vector<tdstore::InstrumentRecord>>
         data = {};
 
     /// PositionRebuild / FlushSignal 用: 目标账户.

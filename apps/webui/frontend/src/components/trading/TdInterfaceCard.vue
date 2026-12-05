@@ -165,6 +165,8 @@ async function submitForm(value: TdAccountFormValue): Promise<void> {
         account_name: value.account_name,
         enabled: value.enabled,
         risk_control_enabled: value.risk_control_enabled,
+        // 合约字典持久化（#624 / ADR 0071 决策 5）：默认 false，多账户时通常只开一个
+        sync_instruments: value.sync_instruments,
         ext: {
           broker_id: value.broker_id,
           password: value.password,
@@ -248,6 +250,9 @@ function buildUpdatePatch(value: TdAccountFormValue, row: TdAccountRow): TdUpdat
     account_name: value.account_name,
     enabled: value.enabled,
     risk_control_enabled: value.risk_control_enabled,
+    // 合约字典持久化（#624 / ADR 0071 决策 5）：不触及 ext，因此不要求 Idle；
+    // 改后下一次登录生效（网关只在下发会话时读取它）。
+    sync_instruments: value.sync_instruments,
     // 币种不在 patch 里：平台不持有账户币种（ADR 0065），协议已无该字段。
   }
   // 只有连接参数真的变化才带 ext：纯改名/改启用的 patch 因此不触发网关的 Idle 状态保护

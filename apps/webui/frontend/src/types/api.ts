@@ -158,6 +158,18 @@ export interface TdUpdateAccountBody {
   trading_paused?: boolean
   risk_control_enabled?: boolean
   /**
+   * **合约字典持久化开关**（#624 / ADR 0071 决策 5 / 契约 td-config §2.2），默认 `false`。
+   *
+   * `true` = 该账户登录时查询到的合约写进 `trade.db` 的 `instruments` 表；`false` = 照常
+   * 查询、照常填内存合约表（下单要用），只是不落库。`instruments` 是全量覆盖的字典表，
+   * `PersistWriter` 多账户共享——多账户同时登录时同一合约会被写 N 遍、`updated_at` 被反复
+   * 刷新，因此通常**只配一个账户为 `true`**。
+   *
+   * 与 `trading_paused` 同样**不受 Idle 状态保护**（不触及 `ext`）；但它决定的是登录期装载
+   * 行为，改后**下一次登录生效**，不影响已有会话。
+   */
+  sync_instruments?: boolean
+  /**
    * **合规监测阈值**（合规 5.2.2 / 5.2.3 / 5.3.1；契约 td-config §2.2 / #585 / ADR 0070 决策 8/10）。
    *
    * 三个 int，各自默认 0 = 该指标不检查，且必须 ≥ 0（负值由网关按校验失败拒绝，不静默归 0）。
