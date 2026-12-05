@@ -5093,6 +5093,31 @@ TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromPlatformDb)
 }
 
 /**
+ * **逐品种小节表结局诊断**（#627）：一个品种命中真实表、另一品种两级 key 都查不到时，
+ * 启动诊断必须打出 partial 汇总（而不是笼统的 loaded/degraded），让运维能定位是哪个品种缺行。
+ */
+TEST_F(BarStrategyFrameworkTest, SessionDiagnosticsReportPartialLookup) {
+    create_platform_db();
+    write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback);
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "NOPE", .product_id = "nope", .volume_multiple = 10, .price_tick = 0.5};
+
+    open_probe();
+    testing::internal::CaptureStderr();
+    start_strategy_with_injected_dependencies();
+    ASSERT_TRUE(wait_for_events(2)) << "both instruments must reach on_init";
+    stop_strategy();
+    ASSERT_EQ(exit_code_, 0);
+    const std::string stderr_text = testing::internal::GetCapturedStderr();
+
+    EXPECT_NE(stderr_text.find("trading session table degraded | mode=partial loaded=1 missing=1"),
+              std::string::npos)
+        << stderr_text;
+}
+
+/**
  * **历史回放期相位恒 false**（#163 AC4）。
  *
  * 回放复用 live 的 tick→bar 实现：竞价归档 bar 的合成 tick 会被 builder 标记

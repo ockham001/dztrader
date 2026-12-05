@@ -12,7 +12,7 @@
  * 七组不变量（前六组与 issue #165 AC4 一一对应；第 7 组为交易数据命名统一 #243）：
  *   1. `exported_symbols.map` 的 version script 结构：`global:` 只有 `dz_*;`，`local:` 只有
  *      `*;`——新增导出必须走 ADR/契约评审；
- *   2. `api.h` 与 `src/api.cpp` 的 `DZ_API` 函数名集合 == 冻结的 49 个 `dz_*`（声明与定义
+ *   2. `api.h` 与 `src/api.cpp` 的 `DZ_API` 函数名集合 == 冻结的 50 个 `dz_*`（声明与定义
  *      必须同时存在，新增/删除/改名即失败）；
  *   3. `strategy_base.h` 的全部 `virtual` 声明（虚析构 + 11 个回调，去注释、归一化空白后按
  *      出现顺序）；
@@ -70,7 +70,7 @@ namespace {
 
 /// @brief 动态库导出白名单（链接器 version script，ADR 0038 决策 7）
 constexpr const char* kExportedSymbolsMap = "libs/strategy_api/exported_symbols.map";
-/// @brief C ABI 唯一声明处（49 个 dz_* 函数）
+/// @brief C ABI 唯一声明处（50 个 dz_* 函数）
 constexpr const char* kCApiHeader = "libs/strategy_api/include/dztrader/api.h";
 /// @brief C ABI 实现处（必须与声明一一对应）
 constexpr const char* kCApiSource = "libs/strategy_api/src/api.cpp";
@@ -399,6 +399,37 @@ std::map<std::string, std::vector<std::string>> parse_aligned_structs(std::strin
     const std::string text = strip_comments(source);
     const std::regex pattern(
         R"(DZ_DECLARE_ALIGNED_STRUCT\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*\{([^}]*)\}\s*\)\s*;)");
+    std::map<std::string, std::vector<std::string>> structs;
+    for (std::sregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it) {
+        std::vector<std::string> fields;
+        const std::string body = (*it)[2].str();
+        std::size_t field_begin = 0;
+        while (field_begin <= body.size()) {
+            const std::size_t field_end = body.find(';', field_begin);
+            const std::size_t slice_end = field_end == std::string::npos ? body.size() : field_end;
+            const std::string field = normalize_space(
+                std::string_view(body).substr(field_begin, slice_end - field_begin));
+            if (!field.empty()) {
+                fields.push_back(field);
+            }
+            if (field_end == std::string::npos) {
+                break;
+            }
+            field_begin = field_end + 1;
+        }
+        structs.emplace((*it)[1].str(), std::move(fields));
+    }
+    return structs;
+}
+
+/// @brief 结构体名 → 字段声明有序表（只认 `typedef struct Name { ... } Name;`）
+///
+/// 用于冻结 **C ABI POD**（`DzTradingSession` 等）：字段顺序/类型变化就是 ABI 变化，但
+/// 导出符号表只冻结函数名，看不出结构体布局。字段解析规则同 `parse_aligned_structs`。
+std::map<std::string, std::vector<std::string>> parse_typedef_structs(std::string_view source) {
+    const std::string text = strip_comments(source);
+    const std::regex pattern(
+        R"(typedef\s+struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]*)\}\s*\1\s*;)");
     std::map<std::string, std::vector<std::string>> structs;
     for (std::sregex_iterator it(text.begin(), text.end(), pattern), end; it != end; ++it) {
         std::vector<std::string> fields;
@@ -883,6 +914,81 @@ void append_struct_diff(std::vector<std::string>& problems,
 // ============================================================
 // 测试
 // ============================================================
+
+/// @brief 冻结的交易小节 C ABI POD（#627；字段顺序/类型都是 ABI，重排即破坏兼容）
+constexpr const char* kFrozenTradingSessionFields[] = {
+    "int32_t begin_sec",
+    "int32_t end_sec",
+};
+constexpr const char* kFrozenAuctionWindowFields[] = {
+    "DzAuctionKind kind",
+    "int32_t session_index",
+    "int32_t begin_sec",
+    "int32_t end_sec",
+};
+constexpr const char* kFrozenTradingSessionTableFields[] = {
+    "int32_t session_count",
+    "int32_t auction_count",
+    "DzTradingSession sessions[DZ_MAX_TRADING_SESSIONS]",
+    "DzAuctionWindow auctions[DZ_MAX_AUCTION_WINDOWS]",
+};
+
+/// @brief 交易小节 C ABI 冻结：三个 POD 的字段序 + 容量/状态/竞价类型宏值
+///
+/// 导出符号白名单只冻结函数名；POD 布局与常量值同样是 ABI（策略二进制按编译期布局读内存、
+/// 按宏值比较状态），因此单独冻结。新增/调整这些 POD 必须先走 ADR（#627 的记录见 ADR 0072）。
+TEST(PublicSurfaceInvariants, TradingSessionCApiSurfaceIsFrozen) {
+    const std::filesystem::path root = repo_root();
+    const std::string header_text = read_repo_file(root, kCApiHeader);
+    ASSERT_FALSE(header_text.empty()) << "cannot read " << kCApiHeader;
+
+    const auto structs = parse_typedef_structs(header_text);
+    const std::map<std::string, std::vector<std::string>> expected{
+        {"DzTradingSession",
+         {std::begin(kFrozenTradingSessionFields), std::end(kFrozenTradingSessionFields)}},
+        {"DzAuctionWindow",
+         {std::begin(kFrozenAuctionWindowFields), std::end(kFrozenAuctionWindowFields)}},
+        {"DzTradingSessionTable",
+         {std::begin(kFrozenTradingSessionTableFields),
+          std::end(kFrozenTradingSessionTableFields)}},
+    };
+    std::vector<std::string> problems;
+    for (const auto& [name, fields] : expected) {
+        const auto found = structs.find(name);
+        if (found == structs.end()) {
+            problems.push_back("missing POD `" + name + "` (parser expects `typedef struct " +
+                               name + " { ... } " + name + ";`)");
+            continue;
+        }
+        if (found->second == fields) {
+            continue;
+        }
+        problems.push_back("POD `" + name + "` fields changed: expected [" +
+                           describe_entries(fields) + "] actual [" +
+                           describe_entries(found->second) + "]");
+    }
+
+    // 常量值冻结：容量、竞价类型、查询状态都是调用方按编译期常量比较的 ABI 面。
+    const std::string text = strip_comments(header_text);
+    const auto expect_macro = [&text, &problems](std::string_view macro, std::string_view value) {
+        const std::string pattern = "#define " + std::string(macro) + " " + std::string(value);
+        if (text.find(pattern) == std::string::npos) {
+            problems.push_back("missing/changed macro `" + std::string(macro) + " " +
+                               std::string(value) + "`");
+        }
+    };
+    expect_macro("DZ_MAX_TRADING_SESSIONS", "8");
+    expect_macro("DZ_MAX_AUCTION_WINDOWS", "8");
+    expect_macro("DZ_AUCTION_OPEN", "((DzAuctionKind)0)");
+    expect_macro("DZ_AUCTION_CLOSE", "((DzAuctionKind)1)");
+    expect_macro("DZ_TRADING_SESSION_LOADED", "((DzTradingSessionStatus)0)");
+    expect_macro("DZ_TRADING_SESSION_MISSING", "((DzTradingSessionStatus)1)");
+    expect_macro("DZ_TRADING_SESSION_INVALID", "((DzTradingSessionStatus)2)");
+    expect_macro("DZ_TRADING_SESSION_SOURCE_UNAVAILABLE", "((DzTradingSessionStatus)3)");
+
+    EXPECT_TRUE(problems.empty()) << "the trading-session C ABI surface changed:\n"
+                                  << join_problems(problems) << kIntentionalChangeHint;
+}
 
 /**
  * @brief 动态库只导出 dz_* C ABI：version script 白名单结构被冻结

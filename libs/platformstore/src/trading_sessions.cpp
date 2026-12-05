@@ -120,27 +120,47 @@ void exec(sqlite3* db, const char* sql, std::string_view what) {
     }
 }
 
+/// 品种级 / 交易所级行是否存在
+[[nodiscard]] bool key_exists(sqlite3* db, std::string_view key, std::string_view key_type) {
+    Statement statement(db, "SELECT 1 FROM trading_sessions WHERE key = ?1 AND key_type = ?2");
+    bind_text(statement, 1, key, "lookup_key");
+    bind_text(statement, 2, key_type, "lookup_key");
+    return statement.step_row("lookup_key");
+}
+
+/// 该 key 的段行/竞价行是否有残留（用户可能只删了主表行；见 `insert_seed_key` 的防御）
+[[nodiscard]] bool any_child_rows(sqlite3* db, std::string_view key) {
+    {
+        Statement statement(db, "SELECT 1 FROM trading_session_segments WHERE key = ?1 LIMIT 1");
+        bind_text(statement, 1, key, "seed_child_exists");
+        if (statement.step_row("seed_child_exists")) {
+            return true;
+        }
+    }
+    Statement statement(db, "SELECT 1 FROM auction_windows WHERE key = ?1 LIMIT 1");
+    bind_text(statement, 1, key, "seed_child_exists");
+    return statement.step_row("seed_child_exists");
+}
+
 /// 写一个 key 的 seed 行（key 已存在时整行跳过；调用方保证在事务内）
 void insert_seed_key(sqlite3* db,
                      std::string_view key,
                      std::string_view key_type,
                      std::string_view exchange_id,
                      const SessionPattern& pattern) {
-    // 已存在的 key 一律不动（用户手工改的行优先）：先试插主表，冲突即整行跳过。
-    // 注意不能用 `sqlite3_changes() == 0` 判重——它统计所有写操作，语义耦合；用 RETURNING
-    // 不可用时最稳的判据是显式 SELECT。这里直接先查再插（seed 是低频启动路径）。
-    {
-        Statement exists(db, "SELECT 1 FROM trading_sessions WHERE key = ?1 AND key_type = ?2");
-        bind_text(exists, 1, key, "seed_exists_key");
-        bind_text(exists, 2, key_type, "seed_exists_key");
-        if (exists.step_row("seed_exists_key")) {
-            return;
-        }
+    // 已存在的 key 一律不动（用户手工改的行优先）：主表行存在即整行跳过。
+    // **主表行缺失但子行残留**（用户只删了主表行）也按「已存在」跳过：照常插子行会撞
+    // `(key, seq)` 主键 → 整个种子事务回滚 → dzweb 每次启动都失败。用户直接改库是
+    // ADR 0018 的承诺，必须容忍「删一半」的形态（该 key 的查找按 Missing 降级并记诊断）。
+    if (key_exists(db, key, key_type) || any_child_rows(db, key)) {
+        return;
     }
     {
+        // `ON CONFLICT(key) DO NOTHING` 是第二道防线：单写者下不会命中，但让种子对
+        // 「并发/残留」都幂等，而不是把启动依赖赌在一次 SELECT 上。
         Statement insert(db,
                          "INSERT INTO trading_sessions(key, key_type, exchange_id) "
-                         "VALUES(?1, ?2, ?3)");
+                         "VALUES(?1, ?2, ?3) ON CONFLICT(key) DO NOTHING");
         bind_text(insert, 1, key, "seed_key");
         bind_text(insert, 2, key_type, "seed_key");
         if (exchange_id.empty()) {
@@ -155,7 +175,7 @@ void insert_seed_key(sqlite3* db,
     {
         Statement insert(db,
                          "INSERT INTO trading_session_segments(key, seq, begin_sec, end_sec) "
-                         "VALUES(?1, ?2, ?3, ?4)");
+                         "VALUES(?1, ?2, ?3, ?4) ON CONFLICT(key, seq) DO NOTHING");
         for (std::int32_t i = 0; i < pattern.session_count; ++i) {
             const TimeRange& range = pattern.sessions[static_cast<std::size_t>(i)];
             bind_text(insert, 1, key, "seed_segment");
@@ -170,7 +190,7 @@ void insert_seed_key(sqlite3* db,
     {
         Statement insert(db,
                          "INSERT INTO auction_windows(key, seq, kind, begin_sec, end_sec) "
-                         "VALUES(?1, ?2, ?3, ?4, ?5)");
+                         "VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(key, seq) DO NOTHING");
         for (std::int32_t i = 0; i < pattern.auction_count; ++i) {
             const TimeRange& range = pattern.auctions[static_cast<std::size_t>(i)];
             bind_text(insert, 1, key, "seed_auction");
@@ -183,14 +203,6 @@ void insert_seed_key(sqlite3* db,
             sqlite3_clear_bindings(insert.get());
         }
     }
-}
-
-/// 品种级 / 交易所级行是否存在
-[[nodiscard]] bool key_exists(sqlite3* db, std::string_view key, std::string_view key_type) {
-    Statement statement(db, "SELECT 1 FROM trading_sessions WHERE key = ?1 AND key_type = ?2");
-    bind_text(statement, 1, key, "lookup_key");
-    bind_text(statement, 2, key_type, "lookup_key");
-    return statement.step_row("lookup_key");
 }
 
 /// 读一个 key 的段行与竞价行（`seq` 升序；调用前已确认 key 存在）

@@ -6,8 +6,8 @@
 # （`libs/strategy_api/src/trading_sessions.cpp`）。两端必须共用同一份表名/列名/查找规则，
 # 所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore` 同一条纪律。
 #
-# 依赖方向：dzcore（异常/错误码）+ sqlite3 C API；**不**依赖 SDK 私有 DB 端口（ADR 0044
-# 决策 1），也不依赖任何 apps/ 代码。
+# 依赖方向：sqlite3 C API（错误用 std::runtime_error 携带 sqlite 原文）；**不**依赖 SDK 私有
+# DB 端口（ADR 0044 决策 1），也不依赖 dzcore / 任何 apps/ 代码。
 # ============================================================
 add_library(dzplatformstore STATIC)
 file(GLOB PLATFORMSTORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
@@ -21,7 +21,6 @@ find_package(SQLite3 REQUIRED)
 find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
 target_include_directories(dzplatformstore PUBLIC ${SQLITE3_INCLUDE_DIR})
 target_link_libraries(dzplatformstore
-    PUBLIC dzcore
     PUBLIC SQLite::SQLite3
 )
 if(WIN32)
@@ -41,5 +40,5 @@ foreach(testfile ${PLATFORMSTORE_TESTS})
         SOURCES ${testfile} tests/test_main.cpp
         LABELS fast)
     target_link_libraries(dzplatformstore_${testname} PRIVATE
-        dzplatformstore dztest_support GTest::gtest)
+        dzplatformstore GTest::gtest)
 endforeach()

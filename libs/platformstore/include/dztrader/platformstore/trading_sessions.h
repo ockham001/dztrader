@@ -134,7 +134,7 @@ struct ExchangeSessionSeed {
  * 不建索引：三张表都按主键（`key` / `(key, seq)`）访问，无第二访问路径。
  *
  * @param db 已打开的平台库连接（非只读）
- * @throws dztrader::Exception 建表失败
+ * @throws std::runtime_error 建表失败（消息含 sqlite 错误原文）
  */
 void create_trading_session_schema(sqlite3* db);
 
@@ -146,7 +146,7 @@ void create_trading_session_schema(sqlite3* db);
  * 「trading_sessions 一行 + 小节 seq 行 + 竞价 seq 行」。
  *
  * @param db 已打开的平台库连接（须先调用 `create_trading_session_schema`）
- * @throws dztrader::Exception 写库失败（已回滚）
+ * @throws std::runtime_error 写库失败（已回滚；消息含 sqlite 错误原文）
  */
 void seed_trading_sessions(sqlite3* db);
 

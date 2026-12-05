@@ -325,6 +325,22 @@ enum class SessionTableStatus : std::uint8_t {
     SourceUnavailable,  ///< 数据源不可用（platform.db 缺失/旧库无表）→ 部署级降级
 };
 
+/// @brief `SessionTableStatus` 的日志/诊断短名（小写 snake；用于 `status=` 取值）
+[[nodiscard]] constexpr std::string_view session_table_status_name(
+    SessionTableStatus status) noexcept {
+    switch (status) {
+        case SessionTableStatus::Loaded:
+            return "loaded";
+        case SessionTableStatus::Missing:
+            return "missing";
+        case SessionTableStatus::Invalid:
+            return "invalid";
+        case SessionTableStatus::SourceUnavailable:
+            return "source_unavailable";
+    }
+    return "unknown";
+}
+
 /// @brief 交易小节表加载结果（`table` 在非 `Loaded` 时是内置退化表）
 ///
 /// `message` 约定同 `MetadataResult::message`：**纯 prose**（小写英文、不内嵌 `| k=v`），

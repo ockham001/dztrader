@@ -70,7 +70,10 @@ protected:
         std::filesystem::create_directories(dir_);
         db_path_ = dir_ / "platform.db";
     }
-    void TearDown() override { std::filesystem::remove_all(dir_); }
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
 
     /// 跑一次「dzweb 启动建库」（main.cpp 的同一条路径）
     void startup_init_database() {

@@ -15,7 +15,7 @@
 **v1 已知限制（迁移用户必读）**：下面每条都能在实现/测试里指认，platform.db、归档域（#4）、td（#82）或平台 UI（#6/#9）补齐前不会消失；迁移评估先逐条确认。
 
 1. **交易小节表数据源不可用时的降级口径**（§5.5）：数据源正常时按真实小节切 K 线（三条历史偏差已由 #627 消除）；`platform.db` 缺失/旧库无表或该品种两级 key 都查不到时，按内置单 24h 退化表继续并打印已知限制诊断——此时才回到三条旧口径差异（竞价 tick 按普通 tick、小节末端整点 tick 生成 1-tick bar、无交易时段过滤）。
-2. **冷启动要等约 `max_lookback` 根 live bar**（§5.2）：1 分钟周期默认 1440 根，按 24h 保守估算约 2.4 个交易日（真实小节表落地后约 1 个交易日），此前 B 收不到任何 bar 回调（只有 `on_init`）；归档域落地后由预热回放缩短（默认回放 10,000 根）。
+2. **冷启动要等约 `max_lookback` 根 live bar**（§5.2）：1 分钟周期默认 1440 根，按 24h 保守估算约 2.4 个交易日——真实小节表已由 #627 落地，但 `max_lookback` / `reserve_bars` 的自动值仍按 24h 估算，改用真实小节 bar 数的自动值优化（约 1 个交易日）尚未实现，故今天冷启动仍约 2.4 个交易日；此前 B 收不到任何 bar 回调（只有 `on_init`）；归档域落地后由预热回放缩短（默认回放 10,000 根）。
 3. **历史回放/重启续仓依赖归档域（#4）**（§5.3、§14 第 19 条）：`dz_db_query_bar` 当前是 stub，v1 生产路径实际恒冷启动、逻辑持仓从 0 开始；回放深度即恢复范围，持仓周期超出 `warmup` 时恢复不完整。
 4. **td 的 AUTO 开平解析未实现（issue #82）**（§6、§14 第 18 条）：委托 effect 恒 `DZ_POSITION_EFFECT_AUTO`，td 未修复前实盘单会被拒；框架逻辑账照常推进，实盘/逻辑偏差由账户级一键同步处理。
 5. **B 无 `Date`/`Time`/报价查询**（§12、§14 第 22 条）：时间只能靠 `ctx.bar_index()` 计数或 Tier 1 的进出场日期/时间；`Q_BidPrice`/`Q_AskPrice` 等报价查询不提供。
@@ -600,7 +600,7 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 
 ### 5.5 交易小节与集合竞价表（platform.db）
 
-> **代码落点**：数据源是 platform.db 的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6）。schema、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/platformstore`（`dzplatformstore`），dzweb 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table`（`bar_strategy/dependencies.h`）。
+> **代码落点**：数据源是 platform.db 的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6、[ADR 0072](../adr/0072-trading-session-query-and-storage.md)）。schema、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/platformstore`（`dzplatformstore`），dzweb 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table`（`bar_strategy/dependencies.h`）。
 > **注入点**（测试/内部面）：`bar_strategy_internal::run_bar_strategy_with<Strategy>(FrameworkDependencies)` 的 `session` loader（完整形态）或只需换表的 `run_bar_strategy_with<Strategy>(table, rollback_clock_ms)` 简化形态。三个外部依赖（历史 bar 源 / 交易小节表 / 合约元数据）都不进公开承诺面。**退化表 = 不注入**（走默认数据源）；显式强制退化口径用 `make_fixed_session_loader(degraded_trading_session_table())`。
 
 **三级查找**：先按 `instrument_id` 对应的 `instruments.product_id` 查品种级（`key_type='product'`，如 `rb`）；未命中再按 `instruments.exchange_id` 查交易所级默认（`key_type='exchange'`，如 `SSE`——股票 6000+ 只不逐只配置）；两级都未命中退回内置**退化小节表**并记诊断。期权继承标的、套利取腿、月均价期货剥 `_f` 后缀等**继承规则不在小节表实现**（表只存「品种 → 小节」的事实数据），由 K 线生成侧按品种键构造——本版未实现继承，期权/套利合约按原生 `product_id` 查找（命中不了就退化并记诊断）。
@@ -1071,7 +1071,7 @@ status | quit
 | 命令执行（Seam A）| 完整命令面；品种增删后既有实例 ctx/视图仍有效（地址稳定）；写盘失败不改内存；`instrument del` 先 sync 发单再销毁并逐账户清零；账户命令只发命令引起的差量、`market` 切市价、`scale` 上界与幂等；参数热更新即刻通知与挂起合并；`quit` 自退出；超长输出截断；`instrument add` 元数据缺失失败、启动期创建失败的品种可恢复、下单被拒仍推进逻辑账、sync 未发全追加 incomplete 行 | `bar_strategy_framework_test.cpp` |
 | 性能基准 | 五个 report-only 基准（框架 tick 路径 / bar close 路径 / Series 扫描 / 回卷 / 预热回放），`perf` 标签、`RUN_SERIAL`、不进默认 fast 门禁；三个框架路径基准在 SDK/C API 边界打桩、不写 shm | `bench_tick_update.cpp`、`bench_bar_close_dual_ma.cpp`、`bench_series_read.cpp`、`bench_relocate.cpp`、`bench_warmup_replay.cpp` |
 | 端到端验收 | 双均线 + 固定止损 fixture 只用公开 API：1 逻辑账户 + 2 挂靠账户（scale 1.0/0.5）跑真实帧通道，断言事件序、指标驱动的建仓/反手/止损平仓、Tier 1 数值、两账户订单帧、上报帧、退出码 0；`account add/set/del` 的 sync/nosync 语义 | `bar_strategy_framework_test.cpp` |
-| 公开面不变量 | 冻结的是评审过的快照（不是从头文件生成的恒真表）：`exported_symbols.map` 白名单结构、`api.h` / `api.cpp` 的 49 个 `dz_*` C ABI 名称集合、`StrategyBase` 虚函数声明序列、引擎入口的编译期函数指针类型与 concept、策略帧号映射、帧 payload 字段表；不依赖 nm/readelf/dumpbin，Windows CI 同样跑 | `public_surface_invariants_test.cpp` |
+| 公开面不变量 | 冻结的是评审过的快照（不是从头文件生成的恒真表）：`exported_symbols.map` 白名单结构、`api.h` / `api.cpp` 的 50 个 `dz_*` C ABI 名称集合、`StrategyBase` 虚函数声明序列、引擎入口的编译期函数指针类型与 concept、策略帧号映射、帧 payload 字段表；不依赖 nm/readelf/dumpbin，Windows CI 同样跑 | `public_surface_invariants_test.cpp` |
 
 **尚未覆盖的验收目标**（其余目标已由上表逐主题锁定）：
 

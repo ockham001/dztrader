@@ -1819,11 +1819,7 @@ private:
         std::cerr << std::format(
                          "trading session table degraded | instrument={} status={} detail=\"{}\"",
                          instrument_id,
-                         session.status == bar_strategy_internal::SessionTableStatus::Missing
-                             ? "missing"
-                         : session.status == bar_strategy_internal::SessionTableStatus::Invalid
-                             ? "invalid"
-                             : "source_unavailable",
+                         bar_strategy_internal::session_table_status_name(session.status),
                          session.message)
                   << '\n';
     }

@@ -66,7 +66,8 @@ protected:
             dztrader::env::unset("DZTRADER_HOME");
         }
         dztrader::paths::reset_for_test();
-        std::filesystem::remove_all(home_);
+        std::error_code ec;
+        std::filesystem::remove_all(home_, ec);
     }
 
     /// 建一份「dzweb 首次建库后」形态的 platform.db（schema + 种子）
@@ -172,6 +173,9 @@ TEST_F(TradingSessionsApiTest, MissingKeyReturnsMissing) {
               DZ_TRADING_SESSION_MISSING);
     EXPECT_EQ(table.session_count, 0);
     EXPECT_EQ(table.auction_count, 0);
+    // 「查无此 key」不是失败，但 detail 仍可取（直接使用本 C API 的调用方需要）
+    EXPECT_EQ(dz_errcode(), DZ_EC_NOT_FOUND);
+    EXPECT_NE(std::string(dz_errmsg()).find("not_a_product"), std::string::npos);
 }
 
 TEST_F(TradingSessionsApiTest, MissingPlatformDbIsSourceUnavailableAndOpensOnlyOnce) {
@@ -230,6 +234,25 @@ TEST_F(TradingSessionsApiTest, UnknownAuctionKindIsInvalid) {
     exec_platform_sql("UPDATE auction_windows SET kind = 'lunch' WHERE key = 'rb' AND seq = 0");
     DzTradingSessionTable table{};
     EXPECT_EQ(dz_db_query_trading_sessions("rb", "SHFE", &table), DZ_TRADING_SESSION_INVALID);
+}
+
+/// 收盘竞价（kind='close'）也支持：窗口位于小节内、按普通 tick 处理（ADR 0032 决策 5）
+TEST_F(TradingSessionsApiTest, CloseAuctionWindowInsideSessionIsSupported) {
+    create_platform_db();
+    // rb 日盘 13:30–15:00（墙钟秒 48600–54000）；收盘竞价窗口 14:45–14:59:59（53100–53999）
+    exec_platform_sql(
+        "INSERT INTO auction_windows(key, seq, kind, begin_sec, end_sec) "
+        "VALUES('rb', 9, 'close', 53100, 53999)");
+    DzTradingSessionTable table{};
+    ASSERT_EQ(dz_db_query_trading_sessions("rb", "SHFE", &table), DZ_TRADING_SESSION_LOADED)
+        << dz_errmsg();
+    ASSERT_EQ(table.auction_count, 3);
+    // 按交易日内秒排序后，收盘竞价排在两个开盘竞价之后（74700）
+    EXPECT_EQ(table.auctions[2].kind, DZ_AUCTION_CLOSE);
+    EXPECT_EQ(table.auctions[2].begin_sec, 74700);
+    EXPECT_EQ(table.auctions[2].end_sec, 75599);
+    // 归属 13:30–15:00 那一段（rb 夜盘之后第 4 段，下标 3）
+    EXPECT_EQ(table.auctions[2].session_index, 3);
 }
 
 // ============================================================

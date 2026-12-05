@@ -11,18 +11,30 @@
 
 #include <sqlite3.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <random>
 #include <map>
 #include <set>
 #include <string>
 #include <vector>
 
-#include "test_temp_dir.h"
-
 namespace {
 
 namespace ps = dztrader::platformstore;
+
+/// 进程唯一临时目录（#136 同款口径：`gtest_discover_tests` 下每个用例是独立进程，
+/// 固定名目录会被并发用例互相 remove_all）。本库不依赖 dztest_support（那会拖入 boost），
+/// 因此自带一个最小实现。
+[[nodiscard]] std::filesystem::path unique_temp_dir(std::string_view name) {
+    std::random_device device;
+    const auto suffix = (static_cast<std::uint64_t>(device()) << 32U) ^ device();
+    std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(suffix));
+    std::filesystem::create_directories(dir);
+    return dir;
+}
 
 /// sqlite3 连接守卫（打开失败直接 FAIL 由构造后的 ASSERT 处理）
 class SqliteDb {
@@ -87,7 +99,6 @@ struct Scalar {
 void expect_pattern_shape_valid(const ps::SessionPattern& pattern) {
     ASSERT_GE(pattern.session_count, 1);
     ASSERT_LE(pattern.session_count, ps::kMaxSessions);
-    ASSERT_GE(pattern.auction_count, 0);
     ASSERT_LE(pattern.auction_count, ps::kMaxAuctionWindows);
     for (std::int32_t i = 0; i < pattern.session_count; ++i) {
         const ps::TimeRange& range = pattern.sessions[static_cast<std::size_t>(i)];
@@ -107,7 +118,7 @@ void expect_pattern_shape_valid(const ps::SessionPattern& pattern) {
 class TradingSessionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        dir_ = dztrader::test::unique_temp_dir("dz_platformstore");
+        dir_ = unique_temp_dir("dz_platformstore");
         std::filesystem::remove_all(dir_);
         std::filesystem::create_directories(dir_);
         db_path_ = dir_ / "platform.db";
@@ -256,6 +267,83 @@ TEST_F(TradingSessionsTest, AllSeedPatternsAreWellFormed) {
     }
 }
 
+/// 种子与源表（旧系统 `commonAttribute` 2026-12-03 版）的形状一致性
+///
+/// 90 个品种只有 6 种「小节 + 竞价」组合：这里锁定 6 个模式的端点、每模式品种数、交易所归属
+/// 分布与几个代表品种的映射——锁数据的**形状**而不是把 90 行再抄一遍（抄一遍只会镜像种子的
+/// 笔误）。`wr` 归入 day-only 模式即「callAuction1 修正」的可观测证据。
+TEST_F(TradingSessionsTest, SeedPatternsAndDistributionMatchSourceTable) {
+    const auto patterns = ps::session_patterns();
+    ASSERT_EQ(patterns.size(), 6U);
+
+    // P0 NightDay：夜盘 21:00–23:00 + 三个日盘段；两个开盘竞价（20:59 / 08:59）
+    EXPECT_EQ(patterns[0].session_count, 4);
+    EXPECT_EQ(patterns[0].sessions[0].begin_sec, 75600);
+    EXPECT_EQ(patterns[0].sessions[0].end_sec, 82800);
+    EXPECT_EQ(patterns[0].sessions[1].begin_sec, 32400);
+    EXPECT_EQ(patterns[0].sessions[3].end_sec, 54000);
+    EXPECT_EQ(patterns[0].auction_count, 2);
+    EXPECT_EQ(patterns[0].auctions[0].begin_sec, 32340);  // 08:59
+    EXPECT_EQ(patterns[0].auctions[1].begin_sec, 75540);  // 20:59
+
+    // P1 DayOnly（含修正后的 wr）：无夜盘，一个 08:59 竞价
+    EXPECT_EQ(patterns[1].session_count, 3);
+    EXPECT_EQ(patterns[1].sessions[0].begin_sec, 32400);
+    EXPECT_EQ(patterns[1].auction_count, 1);
+
+    // P2 NightTo2359：21:00–23:59:59 + 00:00–01:00 + 三个日盘段
+    EXPECT_EQ(patterns[2].session_count, 5);
+    EXPECT_EQ(patterns[2].sessions[0].end_sec, 86399);
+    EXPECT_EQ(patterns[2].sessions[1].begin_sec, 0);
+    EXPECT_EQ(patterns[2].sessions[1].end_sec, 3600);
+
+    // P3 NightTo0230：同 P2 但次段到 02:30
+    EXPECT_EQ(patterns[3].sessions[1].end_sec, 9000);
+
+    // P4 CffexBond：09:30–11:30 + 13:00–15:15，一个 09:29 竞价
+    EXPECT_EQ(patterns[4].session_count, 2);
+    EXPECT_EQ(patterns[4].sessions[0].begin_sec, 34200);
+    EXPECT_EQ(patterns[4].sessions[1].end_sec, 54900);
+    EXPECT_EQ(patterns[4].auctions[0].begin_sec, 34140);
+
+    // P5 CffexIndex：09:30–11:30 + 13:00–15:00
+    EXPECT_EQ(patterns[5].sessions[1].end_sec, 54000);
+
+    // 每模式品种数（源表分布）
+    std::array<int, 6> pattern_counts{};
+    std::map<std::string, int> exchange_counts;
+    for (const ps::ProductSessionSeed& seed : ps::product_seeds()) {
+        ++pattern_counts[static_cast<std::size_t>(seed.pattern)];
+        ++exchange_counts[std::string(seed.exchange_id)];
+    }
+    EXPECT_EQ(pattern_counts[0], 45);
+    EXPECT_EQ(pattern_counts[1], 22);
+    EXPECT_EQ(pattern_counts[2], 10);
+    EXPECT_EQ(pattern_counts[3], 5);
+    EXPECT_EQ(pattern_counts[4], 4);
+    EXPECT_EQ(pattern_counts[5], 4);
+    // 交易所归属（源表 allSymbol 推导；国内 6 个期货所）
+    EXPECT_EQ(exchange_counts["CZCE"], 28);
+    EXPECT_EQ(exchange_counts["DCE"], 23);
+    EXPECT_EQ(exchange_counts["SHFE"], 20);
+    EXPECT_EQ(exchange_counts["CFFEX"], 8);
+    EXPECT_EQ(exchange_counts["GFEX"], 6);
+    EXPECT_EQ(exchange_counts["INE"], 5);
+
+    // 代表品种 → 模式映射（含 P2/P3 的跨午夜品种与 CFFEX 两种收盘时间）
+    const std::map<std::string, ps::ProductPattern> expected{
+        {"rb", ps::ProductPattern::NightDay},    {"cu", ps::ProductPattern::NightTo2359},
+        {"ag", ps::ProductPattern::NightTo0230}, {"T", ps::ProductPattern::CffexBond},
+        {"IF", ps::ProductPattern::CffexIndex},  {"wr", ps::ProductPattern::DayOnly},
+    };
+    for (const ps::ProductSessionSeed& seed : ps::product_seeds()) {
+        const auto it = expected.find(std::string(seed.key));
+        if (it != expected.end()) {
+            EXPECT_EQ(seed.pattern, it->second) << seed.key;
+        }
+    }
+}
+
 // ============================================================
 // 版本更新策略：只补缺失 key，已存在的行一律不动
 // ============================================================
@@ -307,6 +395,32 @@ TEST_F(TradingSessionsTest, SeedWithoutSchemaThrows) {
     db_ = std::make_unique<SqliteDb>(db_path_);
     ASSERT_TRUE(db_->ok());
     EXPECT_THROW(ps::seed_trading_sessions(db_->get()), std::runtime_error);
+}
+
+/// 用户只删主表行、子行残留：seed 必须跳过该 key 而不是撞子表主键让整次启动失败
+TEST_F(TradingSessionsTest, ReseedToleratesPartiallyDeletedKey) {
+    open_and_seed();
+    {
+        // 模拟手工改库：rb 主表行没了，但段/竞价行还在
+        ASSERT_EQ(sqlite3_exec(db_->get(), "DELETE FROM trading_sessions WHERE key='rb'", nullptr,
+                               nullptr, nullptr),
+                  SQLITE_OK);
+        EXPECT_EQ(
+            query_count(db_->get(), "SELECT COUNT(*) FROM trading_session_segments WHERE key='rb'"),
+            4);
+    }
+    // 二次启动不得抛（此前会撞 `(key, seq)` 主键 → 整个种子事务回滚 → dzweb 启动失败）
+    ASSERT_NO_THROW(ps::seed_trading_sessions(db_->get()));
+    // 残留形态按「已存在、不动」处理：不复活主表行，也不改子行；该 key 的查找按 Missing 降级
+    EXPECT_EQ(query_count(db_->get(), "SELECT COUNT(*) FROM trading_sessions WHERE key='rb'"), 0);
+    EXPECT_EQ(
+        query_count(db_->get(), "SELECT COUNT(*) FROM trading_session_segments WHERE key='rb'"), 4);
+    const ps::SessionLookupResult result = ps::lookup_trading_sessions(db_->get(), "rb", "SHFE");
+    EXPECT_EQ(result.status, ps::SessionLookupStatus::Missing);
+    // 其它 key 的补齐不受影响
+    EXPECT_EQ(
+        query_count(db_->get(), "SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"),
+        89);
 }
 
 // ============================================================

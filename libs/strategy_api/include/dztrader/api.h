@@ -718,12 +718,16 @@ typedef int32_t DzTradingSessionStatus;
  *
  * 时间是**交易日内秒**（18:00 锚点，`bar::TradingTime`），与 DB 存储的墙钟秒的换算、竞价
  * 窗口的 `session_index` 推导、`bar::TradingSessionTable::valid()` 级别的结构校验都由本函数
- * 完成。`out` 在所有结局下都会被清零；`INVALID` / `SOURCE_UNAVAILABLE` 的细节取
- * `dz_errmsg()`。
+ * 完成。`out` 在所有结局下都会被清零。
+ *
+ * 错误信息（`dz_errcode()` / `dz_errmsg()`）：`MISSING` 为 `DZ_EC_NOT_FOUND`（detail = 查找键
+ * 明细）；`INVALID` 为 `DZ_EC_DB_QUERY_FAILED`（行内容非法）或 `DZ_EC_INVALID_PARAM`
+ * （`out == NULL` 参数错误）；`SOURCE_UNAVAILABLE` 为 `DZ_EC_DB_OPEN_FAILED` /
+ * `DZ_EC_DB_QUERY_FAILED`。参数错误与数据错误在状态上同为 `INVALID`，用 errcode 区分。
  *
  * @param product_id  品种代码（NULL/"" = 跳过品种级查找；SDK 从 `instruments.product_id` 取）
  * @param exchange_id 交易所代码（NULL/"" = 跳过交易所级查找；SDK 从 `instruments.exchange_id` 取）
- * @param out         输出表（非 NULL，容量见 `DZ_MAX_*`；函数拥有者零分配）
+ * @param out         输出表（非 NULL；容量见 `DZ_MAX_*`；函数拥有者零分配）
  * @return 查询结局（`DZ_TRADING_SESSION_*`）
  */
 DZ_API DzTradingSessionStatus dz_db_query_trading_sessions(const char* product_id,

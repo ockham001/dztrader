@@ -42,6 +42,10 @@ namespace {
 // POD 与 C++ 表容量必须一致：C API 结构体是 ABI，容量改了这里直接编译失败。
 static_assert(DZ_MAX_TRADING_SESSIONS == bar::TradingSessionTable::MAX_SESSIONS);
 static_assert(DZ_MAX_AUCTION_WINDOWS == bar::TradingSessionTable::MAX_AUCTIONS);
+// 三处容量定义必须一致：platformstore 的种子/读取结构、C ABI POD、SDK bar POD。
+// 改任一处而漏改其它处会静默截断（种子行数超出 POD 容量时数据被丢，而不是报错）。
+static_assert(platformstore::kMaxSessions == DZ_MAX_TRADING_SESSIONS);
+static_assert(platformstore::kMaxAuctionWindows == DZ_MAX_AUCTION_WINDOWS);
 static_assert(DZ_AUCTION_OPEN == static_cast<std::int32_t>(bar::AuctionKind::Open));
 static_assert(DZ_AUCTION_CLOSE == static_cast<std::int32_t>(bar::AuctionKind::Close));
 
@@ -303,7 +307,9 @@ std::int32_t query_trading_sessions(const char* product_id,
         case platformstore::SessionLookupStatus::Loaded:
             break;
         case platformstore::SessionLookupStatus::Missing:
-            LastError::clear();
+            // 「查无此 key」不是失败（调用方按退化表降级），但把 detail 放进 LastError，
+            // 让直接使用本 C API 的调用方也能看到走的是哪个查找键（seam 侧仍合成自己的 prose）。
+            LastError::set(DZ_EC_NOT_FOUND, "{}", raw.message);
             return DZ_TRADING_SESSION_MISSING;
         case platformstore::SessionLookupStatus::SourceUnavailable:
             LastError::set(DZ_EC_DB_QUERY_FAILED, "{}", raw.message);
