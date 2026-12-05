@@ -66,12 +66,12 @@ protected:
         auto session = database->session();
         const std::vector<dztrader::tdstore::InstrumentRecord> records{
             make_instrument("rb2601", "SHFE", 10.0, 0.5),
-            // volume_multiple 必须 > 0：0 会被默认实现判成 Invalid
+            // contract_size 必须 > 0：0 会被默认实现判成 Invalid
             make_instrument("broken_multiple", "SHFE", 0.0, 0.5),
             // price_tick 必须 > 0：0 同上
             make_instrument("broken_tick", "DCE", 10.0, 0.0),
         };
-        dztrader::tdstore::upsert_instruments(*session, records);
+        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
 
         // dz_db_open 是显式路径（SQLite）语义：与默认配置解析无关，测试不依赖 DZTRADER_HOME
         db_ = dz_db_open(db_path.c_str());
@@ -90,25 +90,19 @@ protected:
     /// @brief 一条合约元数据记录（只填元数据缝关心的字段，其余取 schema 默认）
     static dztrader::tdstore::InstrumentRecord make_instrument(const std::string& instrument_id,
                                                                const std::string& exchange_id,
-                                                               double volume_multiple,
+                                                               double contract_size,
                                                                double price_tick) {
         dztrader::tdstore::InstrumentRecord record{};
         record.instrument_id = instrument_id;
         record.exchange_id = exchange_id;
-        record.symbol = instrument_id;
-        record.name = instrument_id;
-        record.product_class = DZ_PRODUCT_FUTURES;
-        record.product_code = "rb";
-        record.settle_cycle = 1;
-        record.currency = "CNY";
-        record.volume_multiple = volume_multiple;
-        record.volume_step = 1.0;
+        record.instrument_name = instrument_id;
+        record.product_class = "futures";
+        record.product_id = "rb";
+        record.contract_size = contract_size;
+        record.step_size = 1.0;
         record.price_tick = price_tick;
-        record.min_limit_order_volume = 1;
-        record.max_limit_order_volume = 500;
-        record.listed_date = 20090;
-        record.delisted_date = 20818;
-        record.update_day = "20260915";
+        record.list_date = 20090;        // 2025-01-02
+        record.last_trade_date = 20818;  // 2026-12-31
         record.updated_at = 1757923200000;
         return record;
     }
@@ -141,7 +135,7 @@ TEST_F(BarStrategyDependenciesTest, MetadataInvalidWhenVolumeMultipleIsNotPositi
     const MetadataResult result = load_archive_metadata(db_, "broken_multiple");
     EXPECT_EQ(result.status, MetadataStatus::Invalid);
     EXPECT_FALSE(result.message.empty());
-    EXPECT_NE(result.message.find("volume_multiple"), std::string::npos) << result.message;
+    EXPECT_NE(result.message.find("contract_size"), std::string::npos) << result.message;
 }
 
 /// 库可达、行存在但必需字段非法（最小变动价位 0）→ Invalid

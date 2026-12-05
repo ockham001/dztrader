@@ -46,7 +46,7 @@ protected:
         std::filesystem::create_directories(dir);
         db_path_ = (dir / "trade.db").string();
 
-        // 交易库 schema v1 由 tdstore 建库门面创建 (master 同路径; 测试直接用)。
+        // 交易库 schema 由 tdstore 建库门面创建 (master 同路径; 测试直接用)。
         (void)dztrader::tdstore::ensure_trade_db(db_path_);
 
         // 回滚日志模式 (驱动默认 WAL): 本套件含写锁阻塞读的 busy_timeout 用例 — WAL 下写锁
@@ -321,7 +321,7 @@ TEST_F(DbTest, RealDeclaredColumnStoresIntegerValue) {
 
 namespace {
 
-/// 建交易库 (tdstore schema v1 建库门面) 到指定路径。
+/// 建交易库 (tdstore schema 建库门面) 到指定路径。
 void create_td_db(const std::string& path) { (void)dztrader::tdstore::ensure_trade_db(path); }
 
 /// 向 orders 表写一行 (账户 + order_id + seq + date)。

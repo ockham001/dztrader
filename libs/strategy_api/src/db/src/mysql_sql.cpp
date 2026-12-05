@@ -104,7 +104,7 @@ std::string build_mysql_create_table_sql(const ResourceSchema& schema) {
         }
     }
     // 所有定义行先收集再 join(",\n")：字段/主键/索引任一形态缺尾元素时都不得留尾随逗号
-    // （真实漏网场景：instruments 28 字段 + 主键 + 零索引）
+    // （真实漏网场景：当时 instruments 28 字段 + 主键 + 零索引；ADR 0071 后为 15 字段 + 4 索引）
     std::vector<std::string> lines;
     lines.reserve(schema.fields.size() + 1 + schema.indexes.size());
     for (const FieldSchema& field : schema.fields) {

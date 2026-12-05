@@ -1,6 +1,6 @@
 /**
  * @file td_schema.h
- * @brief 交易库 schema v1 在 SDK 私有 DB 层里的投影（真相源 =
+ * @brief 交易库 schema（v2，`instruments` 15 列重建）在 SDK 私有 DB 层里的投影（真相源 =
  * `<dztrader/tdstore/schema_catalog.h>`）
  *
  * 平台侧（td 写端 / tdstore / dzweb）直连 SQLite，不依赖 DB 端口；策略 SDK 仍经端口-适配器

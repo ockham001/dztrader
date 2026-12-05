@@ -19,6 +19,8 @@
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
 
+#include <dztrader/data_type.h>       // DZ_OPTION_*
+#include <dztrader/date_time/date.h>  // Date (DzDate 构造)
 #include <dztrader/tdstore/records.h>
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
@@ -562,7 +564,7 @@ TEST_F(TdPersistWriterTest, TradingAccountPersistedColumnsExact) {
     EXPECT_EQ(scalar_text("SELECT ext FROM trading_accounts"), "{}");
 }
 
-// instruments 保留 (ADR 0041 §1: 行情域落地后迁 market.db).
+// instruments（schema v2 / ADR 0071）：15 列、零 ext；逐列回读 A/B/C 三类表示层约定。
 TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     PersistWriter writer(db_path_, "dztd_test");
     writer.open();
@@ -571,23 +573,15 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     tdstore::InstrumentRecord record{};
     record.instrument_id = "IF2509";
     record.exchange_id = "CFFEX";
-    record.symbol = "IF2509";
-    record.name = "hs300 index future";
-    record.product_class = DZ_PRODUCT_FUTURES;
-    record.product_code = "IF";
-    record.settle_cycle = 0;
-    record.currency = "CNY";
-    record.volume_multiple = 300;
-    record.volume_step = 1;
+    record.instrument_name = "hs300 index future";
+    record.product_class = "futures";
+    record.product_id = "IF";
+    record.contract_size = 300;
+    record.step_size = 1;
     record.price_tick = 0.2;
-    record.min_limit_order_volume = 1;
-    record.max_limit_order_volume = 100;
-    record.min_market_order_volume = 1;
-    record.max_market_order_volume = 5;
-    record.listed_date = 20000;
-    record.delisted_date = 20600;
-    record.update_day = "20260901";
-    record.updated_at = 1700000000123;
+    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+    record.updated_at = 1700000000123;  // 2023-11-14T22:13:20Z
     // 合约字典只有整批入队一种形态（逐行 `Kind::Instrument` 已随 #624 删除）。
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
                                .data = std::vector<tdstore::InstrumentRecord>{record}});
@@ -597,21 +591,181 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "IF2509");
     EXPECT_EQ(scalar_text("SELECT exchange_id FROM instruments"), "CFFEX");
-    EXPECT_EQ(scalar_text("SELECT symbol FROM instruments"), "IF2509");
-    EXPECT_EQ(scalar_text("SELECT name FROM instruments"), "hs300 index future");
-    EXPECT_EQ(scalar_int("SELECT product_class FROM instruments"), DZ_PRODUCT_FUTURES);
-    EXPECT_EQ(scalar_text("SELECT product_code FROM instruments"), "IF");
-    EXPECT_EQ(scalar_int("SELECT settle_cycle FROM instruments"), 0);
-    EXPECT_EQ(scalar_text("SELECT currency FROM instruments"), "CNY");
-    EXPECT_DOUBLE_EQ(scalar_double("SELECT volume_multiple FROM instruments"), 300.0);
+    EXPECT_EQ(scalar_text("SELECT instrument_name FROM instruments"), "hs300 index future");
+    EXPECT_EQ(scalar_text("SELECT product_class FROM instruments"), "futures");
+    EXPECT_EQ(scalar_text("SELECT product_id FROM instruments"), "IF");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT contract_size FROM instruments"), 300.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT step_size FROM instruments"), 1.0);
     EXPECT_DOUBLE_EQ(scalar_double("SELECT price_tick FROM instruments"), 0.2);
-    EXPECT_EQ(scalar_int("SELECT min_limit_order_volume FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT max_limit_order_volume FROM instruments"), 100);
-    EXPECT_EQ(scalar_int("SELECT min_market_order_volume FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT max_market_order_volume FROM instruments"), 5);
-    EXPECT_EQ(scalar_int("SELECT listed_date FROM instruments"), 20000);
-    EXPECT_EQ(scalar_int("SELECT delisted_date FROM instruments"), 20600);
-    EXPECT_EQ(scalar_int("SELECT updated_at FROM instruments"), 1700000000123LL);
+    // B 类：DzDate -> `YYYY-MM-DD` 文本
+    EXPECT_EQ(scalar_text("SELECT list_date FROM instruments"), "2026-01-19");
+    EXPECT_EQ(scalar_text("SELECT last_trade_date FROM instruments"), "2026-06-19");
+    // C 类：非期权行的三个期权列是 SQL NULL（不是空串/0）
+    EXPECT_EQ(scalar_int("SELECT option_type IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_int("SELECT underlying_id IS NULL FROM instruments"), 1);
+    // updated_at：epoch ms -> UTC ISO8601 文本；gateway = 本 Writer 的 td 实例名
+    EXPECT_EQ(scalar_text("SELECT updated_at FROM instruments"), "2023-11-14T22:13:20Z");
+    EXPECT_EQ(scalar_text("SELECT gateway FROM instruments"), "dztd_test");
+    // 已删除的 v1 列不存在（同上，这张表只有 15 列）
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM pragma_table_info('instruments')"), 15);
+}
+
+// 契约 instrument §4.1/§9：option_type 枚举 -> `call`/`put` 文本；非期权行恒 NULL。
+TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    const auto make_option = [](std::string instrument_id, int32_t option_type) {
+        tdstore::InstrumentRecord record{};
+        record.instrument_id = std::move(instrument_id);
+        record.exchange_id = "CZCE";
+        record.product_class = "option";
+        record.product_id = "SR";
+        record.contract_size = 10;
+        record.step_size = 1;
+        record.price_tick = 0.2;
+        record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+        record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+        record.option_type = option_type;
+        record.option_strike = 4800.0;
+        record.underlying_id = "SR509";
+        record.updated_at = 1700000000123;
+        return record;
+    };
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<tdstore::InstrumentRecord>{make_option("SR509C4800", DZ_OPTION_CALL),
+                                                       make_option("SR509P4800", DZ_OPTION_PUT)}});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_text("SELECT option_type FROM instruments WHERE instrument_id='SR509C4800'"),
+              "call");
+    EXPECT_EQ(scalar_text("SELECT option_type FROM instruments WHERE instrument_id='SR509P4800'"),
+              "put");
+    EXPECT_DOUBLE_EQ(
+        scalar_double("SELECT option_strike FROM instruments WHERE instrument_id='SR509C4800'"),
+        4800.0);
+    EXPECT_EQ(scalar_text("SELECT underlying_id FROM instruments WHERE instrument_id='SR509C4800'"),
+              "SR509");
+}
+
+// 契约 instrument §4.1 B 类：`DzDate` NA（0）落边界哨兵，绝不落 `1970-01-01`。
+TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    tdstore::InstrumentRecord record{};
+    record.instrument_id = "SP  rb2601&rb2602";  // 套利合约：无挂牌日/最后交易日
+    record.exchange_id = "SHFE";
+    record.product_class = "spread";
+    record.contract_size = 10;
+    record.step_size = 1;
+    record.price_tick = 1;
+    record.list_date = 0;        // DZ_DATE_NA
+    record.last_trade_date = 0;  // DZ_DATE_NA
+    record.updated_at = 1700000000123;
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_text("SELECT list_date FROM instruments"), "1900-01-01");
+    EXPECT_EQ(scalar_text("SELECT last_trade_date FROM instruments"), "9999-12-31");
+    EXPECT_NE(scalar_text("SELECT list_date FROM instruments"), "1970-01-01");
+    EXPECT_NE(scalar_text("SELECT last_trade_date FROM instruments"), "1970-01-01");
+}
+
+// 契约 instrument §4.1/§9：期货行的 underlying_id/option_strike 必须 NULL——即使柜台给了值。
+TEST_F(TdPersistWriterTest, InstrumentNonOptionColumnsDroppedToNull) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    tdstore::InstrumentRecord record{};
+    record.instrument_id = "rb2701";
+    record.exchange_id = "SHFE";
+    record.product_class = "futures";
+    record.product_id = "rb";
+    record.contract_size = 10;
+    record.step_size = 1;
+    record.price_tick = 1;
+    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+    // 非期权行，但 record 里带上了柜台给的品种代码与行权价：写端必须丢弃。
+    record.option_type = 0;
+    record.option_strike = 123.0;
+    record.underlying_id = "rb";
+    record.updated_at = 1700000000123;
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT option_type IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_int("SELECT underlying_id IS NULL FROM instruments"), 1);
+}
+
+// 契约 instrument §4.1 的 A 类拒绝 + §9 的身份守卫：非法行必须被拒，同批合法行照常落库。
+// ERROR 日志本身在 apps/ctp 没有断言设施；拒行的**可观察面** = 该 instrument_id 不在库里。
+TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
+    PersistWriter writer(db_path_, "dztd_test");
+    writer.open();
+    writer.start_writer();
+
+    const auto make_row = [](std::string instrument_id, std::string exchange_id,
+                             std::string product_class, double contract_size, double step_size,
+                             double price_tick, int32_t option_type = 0) {
+        tdstore::InstrumentRecord record{};
+        record.instrument_id = std::move(instrument_id);
+        record.exchange_id = std::move(exchange_id);
+        record.product_class = std::move(product_class);
+        record.contract_size = contract_size;
+        record.step_size = step_size;
+        record.price_tick = price_tick;
+        record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+        record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+        record.option_type = option_type;
+        record.updated_at = 1700000000123;
+        return record;
+    };
+    std::vector<tdstore::InstrumentRecord> batch{
+        make_row("rb2701", "SHFE", "futures", 10, 1, 1),              // 合法
+        make_row("bad_price_tick", "SHFE", "futures", 10, 1, 0),      // A 类：price_tick <= 0
+        make_row("bad_contract_size", "SHFE", "futures", 0, 1, 1),    // A 类：contract_size <= 0
+        make_row("bad_step_size", "SHFE", "futures", 10, 0, 1),       // A 类：step_size <= 0
+        make_row("bad_product_class", "SHFE", "futuresx", 10, 1, 1),  // 字典外取值
+        make_row("rb2701.extra", "SHFE", "futures", 10, 1, 1),  // 国内期货所带后缀 -> 身份守卫
+        make_row("600547", "SSE", "equity", 1, 1, 0.01),        // 非国内期货所无后缀 -> 身份守卫
+        make_row(std::string(88, 'A'), "SHFE", "futures", 10, 1, 1),   // 超 87 字节
+        make_row("bad_option_type", "CZCE", "option", 10, 1, 0.2, 5),  // DZ_OPTION_* 之外
+    };
+    // 非期权行给上的期权值也走同一批（应被丢弃而非拒行）
+    batch[0].underlying_id = "rb";
+    batch[0].option_strike = 42.0;
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch, .data = std::move(batch)});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+        << "only the single valid row may be persisted";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments WHERE instrument_id='rb2701'"), 1);
+    for (const char* rejected :
+         {"bad_price_tick", "bad_contract_size", "bad_step_size", "bad_product_class",
+          "rb2701.extra", "600547", "bad_option_type"}) {
+        EXPECT_EQ(scalar_int(std::format("SELECT COUNT(*) FROM instruments WHERE "
+                                         "instrument_id='{}'",
+                                         rejected)),
+                  0)
+            << rejected;
+    }
+    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1)
+        << "non-option extra values must be dropped to NULL, not reject the row";
 }
 
 // 整批合约入队（#624 / ADR 0071 决策 5）：一个 `Kind::InstrumentBatch` 里 N 行必须在
@@ -634,18 +788,15 @@ TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
         tdstore::InstrumentRecord record{};
         record.instrument_id = std::format("IF{:05d}", i);
         record.exchange_id = "CFFEX";
-        record.symbol = record.instrument_id;
-        record.name = record.instrument_id;
-        record.product_class = DZ_PRODUCT_FUTURES;
-        record.product_code = "IF";
-        record.settle_cycle = -1;
-        record.volume_multiple = 300;
-        record.volume_step = 1;
+        record.instrument_name = record.instrument_id;
+        record.product_class = "futures";
+        record.product_id = "IF";
+        record.contract_size = 300;
+        record.step_size = 1;
         record.price_tick = 0.2;
-        record.listed_date = 20000;
-        record.delisted_date = 20600;
-        record.update_day = "20261203";
-        record.updated_at = 1700000000000LL + i;
+        record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+        record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+        record.updated_at = 1700000000000LL + static_cast<int64_t>(i) * 1000;
         batch.push_back(std::move(record));
     }
     // 一批入队（等价于会话在 is_last 时的一次 flush）——不是 N 次 enqueue。
@@ -665,10 +816,11 @@ TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "every row of one batch must be committed";
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments WHERE updated_at = 1700000000000"), 1)
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments "
+                         "WHERE updated_at = '2023-11-14T22:13:20Z'"),
+              1)
         << "the first row must keep its own value (no cross-row binding drift)";
-    EXPECT_EQ(scalar_text("SELECT symbol FROM instruments WHERE instrument_id='IF29999'"),
-              "IF29999")
+    EXPECT_EQ(scalar_text("SELECT product_id FROM instruments WHERE instrument_id='IF29999'"), "IF")
         << "the last row must be written too (loop must not stop early)";
 }
 

@@ -2,7 +2,7 @@
  * @file sqlite_migrations.h
  * @brief SQLite 驱动内部 schema 辅助（按 ResourceSchema 建缺失集合）
  *
- * 交易库 schema v1 的声明与建库/重建由 `libs/tdstore` 平台自有实现负责
+ * 交易库 schema 的声明与建库/重建由 `libs/tdstore` 平台自有实现负责
  * （ADR 0041：无迁移链，master 建库）；本文件只保留通用端口的建表能力，
  * 供 SDK 侧测试在缺失集合时建表（平台侧不链接本层）。
  */

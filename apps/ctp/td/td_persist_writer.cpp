@@ -399,12 +399,18 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
                     // 整批合约（#624 / ADR 0071 决策 5）：一个事务内逐行 upsert。批事务本身
                     // 由外层 `SQLite::Transaction` 保证一次 fsync —— 这正是 107s → 0.4s 的
                     // 全部来源（synchronous=FULL 下每提交一个事务一次 fsync）。
+                    //
+                    // schema v2（ADR 0071）：`bind_instrument` 同时承担写端契约校验，返回 false
+                    // = 该行必须拒绝（A 类缺失 / 身份守卫 / 超长等，函数内已记 ERROR）。拒行是
+                    // 逐行的：同批其余合法行照常写入，不能因为一行坏数据回滚整批。
                     SQLite::Statement& stmt = statement_for(PersistTask::Kind::InstrumentBatch);
                     for (const auto& record :
                          std::get<std::vector<tdstore::InstrumentRecord>>(task.data)) {
                         stmt.reset();
                         stmt.clearBindings();
-                        bind_instrument(stmt, record);
+                        if (!bind_instrument(stmt, record, gateway_)) {
+                            continue;
+                        }
                         stmt.exec();
                     }
                     break;

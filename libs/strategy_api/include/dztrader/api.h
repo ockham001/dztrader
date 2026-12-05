@@ -557,7 +557,7 @@ DZ_API const char* dz_resultset_column_name(DzResultSet* rs, uint32_t index);
  * @brief 查询委托（按交易日）
  *
  * 返回该交易日的委托行，列 = 业务列 + `seq`（**不含**平台内部列 `gateway`/`ext`），
- * 行序 = `seq` 升序。列名/列序与 `tdstore` schema v1 声明单源。
+ * 行序 = `seq` 升序。列名/列序与 `tdstore` schema 声明单源。
  *
  * @param db             数据库句柄
  * @param account_id     账户标识，NULL/"" 表示不限定

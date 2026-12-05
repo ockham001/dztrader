@@ -84,8 +84,10 @@ protected:
         sqlite3* db = open();
         sqlite3_stmt* stmt = nullptr;
         const char* sql =
-            "INSERT INTO instruments (instrument_id, exchange_id, price_tick)"
-            " VALUES (?, 'SHFE', ?)";
+            "INSERT INTO instruments (instrument_id, exchange_id, product_class, contract_size,"
+            " step_size, price_tick, list_date, last_trade_date, updated_at, gateway)"
+            " VALUES (?, 'SHFE', 'futures', 10, 1.0, ?, '1900-01-01', '9999-12-31',"
+            " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')";
         ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr));
         sqlite3_bind_text(stmt, 1, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_double(stmt, 2, price_tick);

@@ -1,5 +1,6 @@
 #include "td/td_ctp_mapping.h"
 #include "td/td_config.h"
+#include "td/td_persist_rows.h"  // is_known_product_class（写端字典漂移守卫）
 
 #include <cstring>
 #include <string>
@@ -771,35 +772,45 @@ TEST(ToTradeRecordTest, KnownOffsetHasNoUnknownEvidence) {
 }
 
 // ============================================================================
-// to_instrument_record
+// to_instrument_record（schema v2 / ADR 0071）
 // ============================================================================
 
 TEST(ToInstrumentRecordTest, Futures) {
     auto f = make_instrument_field();
-    auto r = to_instrument_record(f, "20260101");
+    const auto r = to_instrument_record(f);
 
+    // CFFEX 是国内期货所 -> instrument_id 不加后缀（契约 instrument §5）
     EXPECT_EQ(r.instrument_id, "IF2506");
-    EXPECT_EQ(r.symbol, "IF2506");  // CTP 裸码: symbol == instrument_id
     EXPECT_EQ(r.exchange_id, "CFFEX");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_FUTURES);
-    EXPECT_EQ(r.product_code, "IF");
-    EXPECT_DOUBLE_EQ(r.volume_multiple, 300);
+    EXPECT_EQ(r.instrument_name, "IF2506");
+    EXPECT_EQ(r.product_class, "futures");
+    EXPECT_EQ(r.product_id, "IF");
+    EXPECT_DOUBLE_EQ(r.contract_size, 300);
+    EXPECT_DOUBLE_EQ(r.step_size, 1.0);
     EXPECT_DOUBLE_EQ(r.price_tick, 0.2);
-    EXPECT_EQ(r.min_limit_order_volume, 1);
-    EXPECT_EQ(r.max_limit_order_volume, 500);
-    EXPECT_EQ(r.min_market_order_volume, 1);
-    EXPECT_EQ(r.max_market_order_volume, 500);
-    EXPECT_DOUBLE_EQ(r.volume_step, 1.0);
-    // 空 = 未知（契约 instrument §4：CTP 恒为空）；InstrumentField 无币种字段，
-    // 不硬编码 CNY（ADR 0065）
-    EXPECT_TRUE(r.currency.empty());
-    EXPECT_EQ(r.settle_cycle, -1);
-    EXPECT_EQ(r.is_inverse, 0);
-    EXPECT_EQ(r.listed_date, parse_ctp_date("20260119"));    // OpenDate
-    EXPECT_EQ(r.delisted_date, parse_ctp_date("20260619"));  // ExpireDate
-    EXPECT_EQ(r.option_type, 0);                             // 非期权
-    EXPECT_EQ(r.update_day, "20260101");
+    EXPECT_EQ(r.list_date, parse_ctp_date("20260119"));        // OpenDate
+    EXPECT_EQ(r.last_trade_date, parse_ctp_date("20260619"));  // ExpireDate = 最后交易日
+    EXPECT_EQ(r.option_type, 0);                               // 非期权
+    EXPECT_DOUBLE_EQ(r.option_strike, 0.0);
+    EXPECT_TRUE(r.underlying_id.empty());
     EXPECT_EQ(r.updated_at, 0);  // 由调用方填 epoch ms
+}
+
+TEST(ToInstrumentRecordTest, NonCnFuturesExchangeGetsSuffix) {
+    // SSE 在注册表内但非国内期货所 -> `.交易所id` 后缀（契约 instrument §5）
+    auto f = make_instrument_field();
+    std::strcpy(f.InstrumentID, "600547");
+    std::strcpy(f.ExchangeID, "SSE");
+    EXPECT_EQ(to_instrument_record(f).instrument_id, "600547.SSE");
+}
+
+TEST(ToInstrumentRecordTest, UnregisteredExchangeFallsBackToSuffix) {
+    // 未登记交易所 fail-closed：is_cn_futures 返回 false -> 按「其余交易所」加后缀，
+    // 不崩溃、不猜成国内期货所。
+    auto f = make_instrument_field();
+    std::strcpy(f.InstrumentID, "xx2701");
+    std::strcpy(f.ExchangeID, "NEWEX");
+    EXPECT_EQ(to_instrument_record(f).instrument_id, "xx2701.NEWEX");
 }
 
 TEST(ToInstrumentRecordTest, OptionCall) {
@@ -811,9 +822,9 @@ TEST(ToInstrumentRecordTest, OptionCall) {
     f.StrikePrice = 4800.0;
     std::strcpy(f.UnderlyingInstrID, "SR509");
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_OPTION);
-    EXPECT_EQ(r.option_type, DZ_OPTION_CALL);  // 1
+    const auto r = to_instrument_record(f);
+    EXPECT_EQ(r.product_class, "option");
+    EXPECT_EQ(r.option_type, DZ_OPTION_CALL);  // 1（DB 文本由写端 bind 转）
     EXPECT_DOUBLE_EQ(r.option_strike, 4800.0);
     EXPECT_EQ(r.underlying_id, "SR509");
 }
@@ -824,23 +835,22 @@ TEST(ToInstrumentRecordTest, OptionPut) {
     f.OptionsType = THOST_FTDC_CP_PutOptions;
     f.StrikePrice = 4800.0;
 
-    auto r = to_instrument_record(f, "20260101");
+    const auto r = to_instrument_record(f);
     EXPECT_EQ(r.option_type, DZ_OPTION_PUT);  // -1
     EXPECT_DOUBLE_EQ(r.option_strike, 4800.0);
 }
 
 TEST(ToInstrumentRecordTest, UnknownProductNotFutures) {
-    // 未识别 ProductClass 暴露为 UNKNOWN (v1 兜底为 'F', v2 改为显式暴露)
+    // 未识别 ProductClass 暴露为字典兜底值 unknown (不猜测成期货)
     auto f = make_instrument_field();
     f.ProductClass = static_cast<TThostFtdcProductClassType>('Z');
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_UNKNOWN);
+    EXPECT_EQ(to_instrument_record(f).product_class, "unknown");
 }
 
 TEST(ToInstrumentRecordTest, SpotOptionIsOption) {
     // 商品期权 ProductClass=SpotOption('6') 非 Options('2') — 漏映射则全部
-    // 商品期权变 UNKNOWN (v1 时代 default 兜底 'F' 蒙混, v2 必须显式映射)
+    // 商品期权变 unknown (v1 时代 default 兜底 'F' 蒙混, v2 必须显式映射)
     auto f = make_instrument_field();
     std::strcpy(f.InstrumentID, "sr509C4800");
     f.ProductClass = THOST_FTDC_PC_SpotOption;
@@ -848,38 +858,61 @@ TEST(ToInstrumentRecordTest, SpotOptionIsOption) {
     f.StrikePrice = 4800.0;
     std::strcpy(f.UnderlyingInstrID, "SR509");
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_OPTION);
+    const auto r = to_instrument_record(f);
+    EXPECT_EQ(r.product_class, "option");
     EXPECT_EQ(r.option_type, DZ_OPTION_CALL);
 }
 
 TEST(ToInstrumentRecordTest, CombinationMapsToSpread) {
-    // 《帧契约：合约信息》§6: CTP Combination -> DZ_PRODUCT_SPREAD
+    // 《帧契约：合约信息》§6: CTP Combination -> spread
     auto f = make_instrument_field();
     f.ProductClass = THOST_FTDC_PC_Combination;
-
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_SPREAD);
+    EXPECT_EQ(to_instrument_record(f).product_class, "spread");
 }
 
 TEST(ToInstrumentRecordTest, SpotMapsToSpot) {
-    // 《帧契约：合约信息》§6: CTP Spot -> DZ_PRODUCT_SPOT
+    // 《帧契约：合约信息》§6: CTP Spot -> spot
     auto f = make_instrument_field();
     f.ProductClass = THOST_FTDC_PC_Spot;
+    EXPECT_EQ(to_instrument_record(f).product_class, "spot");
+}
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_class, DZ_PRODUCT_SPOT);
+TEST(ToInstrumentRecordTest, TasMapsToTas) {
+    // TAS 单列（ADR 0069 决策 11：AUTO 拒单原因要与「未识别」可区分）
+    auto f = make_instrument_field();
+    f.ProductClass = THOST_FTDC_PC_TAS;
+    EXPECT_EQ(to_instrument_record(f).product_class, "tas");
+}
+
+/// 漂移守卫：CTP 映射产出的 `product_class` 必须能被写端取值域接受（契约 §6 的 17 值字典）。
+/// 两份清单（映射枚举 → 文本 / 写端字典）若不一致，合法柜台数据会在写端被整批拒行。
+TEST(ToInstrumentRecordTest, ProductClassTextIsAcceptedByWriteEndDictionary) {
+    const TThostFtdcProductClassType kProductClasses[] = {
+        THOST_FTDC_PC_Futures,
+        THOST_FTDC_PC_Options,
+        THOST_FTDC_PC_SpotOption,
+        THOST_FTDC_PC_Combination,
+        THOST_FTDC_PC_Spot,
+        THOST_FTDC_PC_TAS,
+        static_cast<TThostFtdcProductClassType>('Z'),
+    };
+    for (const TThostFtdcProductClassType product_class : kProductClasses) {
+        auto f = make_instrument_field();
+        f.ProductClass = product_class;
+        EXPECT_TRUE(is_known_product_class(to_instrument_record(f).product_class))
+            << "product_class raw=" << product_class;
+    }
 }
 
 TEST(ToInstrumentRecordTest, EmptyDateIsNa) {
-    // CTP 字段为空 -> DZ_DATE_NA(0), 非 v1 的 -1
+    // CTP 字段为空 -> DZ_DATE_NA(0)，写端再落文本哨兵（绝不落 1970-01-01）
     auto f = make_instrument_field();
     std::strcpy(f.OpenDate, "");
     std::strcpy(f.ExpireDate, "");
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.listed_date, DZ_DATE_NA);
-    EXPECT_EQ(r.delisted_date, DZ_DATE_NA);
+    const auto r = to_instrument_record(f);
+    EXPECT_EQ(r.list_date, DZ_DATE_NA);
+    EXPECT_EQ(r.last_trade_date, DZ_DATE_NA);
 }
 
 TEST(ToInstrumentRecordTest, NameIsUtf8) {
@@ -889,29 +922,20 @@ TEST(ToInstrumentRecordTest, NameIsUtf8) {
     auto f = make_instrument_field();
     std::strcpy(f.InstrumentName, gbk.c_str());
 
-    auto r = to_instrument_record(f, "20260101");
+    const auto r = to_instrument_record(f);
     // 期望值硬编码且不经 to_utf8_from_gbk, 转换被改坏时两个平台都会红.
-    EXPECT_EQ(r.name, std::string("\xE6\xB2\xAA", 3));  // GBK "沪" -> UTF-8 "沪"
+    EXPECT_EQ(r.instrument_name, std::string("\xE6\xB2\xAA", 3));  // GBK "沪" -> UTF-8 "沪"
 }
 
-TEST(ToInstrumentRecordTest, ProductCodeAndUnderlyingMultiple) {
+TEST(ToInstrumentRecordTest, ProductIdAndUnderlyingId) {
     auto f = make_instrument_field();
     std::strcpy(f.ProductID, "rb");
-    f.UnderlyingMultiple = 10.0;
+    std::strcpy(f.UnderlyingInstrID, "rb2612");
 
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.product_code, "rb");
-    EXPECT_DOUBLE_EQ(r.underlying_multiple, 10.0);
-}
-
-TEST(ToInstrumentRecordTest, MoneyDefaults) {
-    auto f = make_instrument_field();
-    auto r = to_instrument_record(f, "20260101");
-    EXPECT_EQ(r.settle_cycle, -1);    // CTP 衍生品语义: 不适用
-    EXPECT_TRUE(r.currency.empty());  // 空 = 未知（契约 instrument §4：CTP 恒为空，ADR 0065）
-    EXPECT_DOUBLE_EQ(r.volume_step, 1.0);
-    EXPECT_EQ(r.base_asset, "");
-    EXPECT_EQ(r.is_inverse, 0);
+    const auto r = to_instrument_record(f);
+    EXPECT_EQ(r.product_id, "rb");
+    // 映射只做字段搬运；「非期权行 underlying_id 必为 NULL」是写端 bind 的约束。
+    EXPECT_EQ(r.underlying_id, "rb2612");
 }
 
 // ============================================================================
@@ -1028,18 +1052,19 @@ TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
     f.MaxMarketOrderVolume = 600;
     f.ProductClass = THOST_FTDC_PC_Options;
 
-    const dztrader::tdstore::InstrumentRecord record = to_instrument_record(f, "20260101");
+    const dztrader::tdstore::InstrumentRecord record = to_instrument_record(f);
     const InstrumentBrief brief = to_instrument_brief(f);
 
     EXPECT_EQ(brief.exchange_id, record.exchange_id);
-    EXPECT_EQ(brief.product_code, record.product_code);
+    EXPECT_EQ(brief.product_code, record.product_id);
     EXPECT_DOUBLE_EQ(brief.price_tick, record.price_tick);
-    EXPECT_DOUBLE_EQ(brief.volume_multiple, record.volume_multiple);
-    EXPECT_EQ(static_cast<int32_t>(brief.product_class), record.product_class);
-    EXPECT_EQ(brief.min_limit_order_volume, record.min_limit_order_volume);
-    EXPECT_EQ(brief.max_limit_order_volume, record.max_limit_order_volume);
-    EXPECT_EQ(brief.min_market_order_volume, record.min_market_order_volume);
-    EXPECT_EQ(brief.max_market_order_volume, record.max_market_order_volume);
+    EXPECT_DOUBLE_EQ(brief.volume_multiple, record.contract_size);
+    EXPECT_EQ(static_cast<int32_t>(brief.product_class), DZ_PRODUCT_OPTION);
+    EXPECT_EQ(record.product_class, "option");
+    EXPECT_EQ(brief.min_limit_order_volume, f.MinLimitOrderVolume);
+    EXPECT_EQ(brief.max_limit_order_volume, f.MaxLimitOrderVolume);
+    EXPECT_EQ(brief.min_market_order_volume, f.MinMarketOrderVolume);
+    EXPECT_EQ(brief.max_market_order_volume, f.MaxMarketOrderVolume);
 }
 
 // ============================================================================

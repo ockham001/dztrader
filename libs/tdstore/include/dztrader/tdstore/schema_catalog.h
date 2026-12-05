@@ -1,10 +1,14 @@
 /**
  * @file schema_catalog.h
- * @brief 交易库（trade.db）schema v1 的平台自有声明（唯一真相源；ADR 0041）
+ * @brief 交易库（trade.db）schema 的平台自有声明（唯一真相源；ADR 0041 / ADR 0071）
  *
  * 本文件只提供平台自有类型与表声明，不依赖任何 DB 端口：建库 DDL 由声明
  * 机械生成（`build_schema_ddl()`），版本号即 SQLite `PRAGMA user_version`。
  * 无迁移链——版本不符/旧库由 master 启动时改名重建（ADR 0041）。
+ *
+ * 版本 2（ADR 0071）：`instruments` 表重建为 15 列（删 14 / 改名 6 / 新增 `gateway`），
+ * 四张交易表声明不变。旧库按「改名保留 + 新建」处理，`instruments` 数据不保留
+ * （登录时从柜台全量重查）。
  *
  * 消费方向（ADR 0044 决策 1）：策略 SDK 私有的 DB 层把本声明机械投影为
  * `db::ResourceSchema`（`libs/strategy_api/src/td_schema.h`），依赖方向是
@@ -20,8 +24,9 @@
 
 namespace dztrader::tdstore {
 
-/// 交易库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）
-inline constexpr int kTdSchemaVersion = 1;
+/// 交易库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）。
+/// v2 = `instruments` 15 列重建（ADR 0071）；四张交易表声明与 v1 相同。
+inline constexpr int kTdSchemaVersion = 2;
 
 /// 列存储类型（SQLite 亲和性）
 enum class ColumnType : uint8_t { Integer, Real, Text };
@@ -59,7 +64,7 @@ struct TableSchema {
     std::span<const ExpressionIndexSchema> expression_indexes;
 };
 
-/// @name 四张交易表 + 暂留的 instruments 表（ADR 0041 §1）
+/// @name 四张交易表 + `instruments` 合约字典表（ADR 0041 / ADR 0071）
 /// @{
 const TableSchema& orders_schema();
 const TableSchema& trades_schema();

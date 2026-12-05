@@ -19,6 +19,25 @@ namespace dztrader::ctp {
 // （ext JSON 键、保留策略标识、date/gateway 表示），列序不敏感。
 // ============================================================================
 
+/// `product_class` 字典（契约 instrument §6：17 值小写蛇形）。
+///
+/// 这是**写端取值域校验**的唯一清单（ADR 0071 决策 4：不加 DB `CHECK`，校验放写端）。
+/// CTP 映射（`td_ctp_mapping.cpp`）产出的是其 16 个现有枚举值，`swap` 是字典预留值——
+/// 当前无网关产生，接外盘/掉期时使用。新增取值只改本清单即可（无需重建库）。
+inline constexpr std::string_view kInstrumentProductClasses[] = {
+    "futures", "option", "equity", "index", "forex",     "spot", "etf",  "bond",   "cb",
+    "warrant", "fund",   "spread", "cfd",   "perpetual", "tas",  "swap", "unknown"};
+
+/// `product_class` 是否在字典内（写端失败即拒该行，不猜不改写）。
+[[nodiscard]] inline bool is_known_product_class(std::string_view product_class) noexcept {
+    for (const std::string_view known : kInstrumentProductClasses) {
+        if (known == product_class) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// OrderRecord -> orders upsert 参数（gateway = 写入来源 td 实例名，审计列，不进唯一键）。
 void bind_order(SQLite::Statement& stmt, const OrderRecord& record, std::string_view gateway);
 
@@ -37,8 +56,17 @@ void bind_trading_account(SQLite::Statement& stmt,
                           std::string_view date,
                           std::string_view gateway);
 
-/// InstrumentRecord -> instruments upsert 参数（合约信息暂留 trade.db，ADR 0041 §1）。
-void bind_instrument(SQLite::Statement& stmt, const tdstore::InstrumentRecord& record);
+/// InstrumentRecord -> instruments upsert 参数（schema v2 / ADR 0071；15 列，零 ext）。
+///
+/// 同时承担**写端契约校验**（帧契约 instrument §4.1/§9）：A 类字段缺失或非法、身份命名空间
+/// 守卫不通过、`instrument_id` 超过 87 字节 → 记 ERROR 并返回 `false`，调用方必须跳过该行
+/// （不得执行 SQL）。返回 `true` 时参数已全部绑定，可 `stmt.exec()`。
+///
+/// 表示层转换：`DzDate` NA → 文本哨兵（绝不落 `1970-01-01`）、`option_type` 枚举 →
+/// `call`/`put`/NULL、C 类空串 → NULL、`updated_at` epoch ms → UTC ISO8601。
+[[nodiscard]] bool bind_instrument(SQLite::Statement& stmt,
+                                   const tdstore::InstrumentRecord& record,
+                                   std::string_view gateway);
 
 }  // namespace dztrader::ctp
 

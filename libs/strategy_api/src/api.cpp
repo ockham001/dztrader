@@ -414,7 +414,7 @@ bool enqueue_gap_rows(DzContext* ctx, const GapBackfillRows& rows) {
             rpt.volume = static_cast<DzVolume>(row_int64(row, vol_c));
             rpt.volume_traded = static_cast<DzVolume>(row_int64(row, vt_c));
             rpt.date = strategy_api_internal::parse_trading_day(row_string(row, date_c));
-            // schema v1: DB time 列即交易所真实时钟秒 (与实时帧同表示), avg_price 为派生列
+            // DB time 列即交易所真实时钟秒 (与实时帧同表示), avg_price 为派生列
             rpt.time = static_cast<int32_t>(row_int64(row, time_c));
             rpt.avg_price = row_double(row, avg_c);
             rpt.seq = static_cast<uint64_t>(row_int64(row, seq_c));

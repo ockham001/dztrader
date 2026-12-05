@@ -165,7 +165,7 @@ std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db)
  * `date = DZ_DATE_NA` 时：指定账户 → 该账户锚点日；不指定账户 → 每账户**各自**锚点日
  * （无快照行的账户不出行）。锚点日由 {@link account_anchor_days} 取得。
  *
- * 返回列 = `tdstore` schema v1 声明序中的**业务列 + `seq`**（不含平台内部列
+ * 返回列 = `tdstore` schema 声明序中的**业务列 + `seq`**（不含平台内部列
  * `gateway` / `ext`，ADR 0044 决策 2；列序与列名单源 = `tdstore::schema_catalog.h`）。
  * 行序 = seq 升序。空串条件表示不限定。异常抛给调用方。
  */
