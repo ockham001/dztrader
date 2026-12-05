@@ -67,14 +67,15 @@ concept BarStrategy =
 namespace bar_strategy_internal {
 
 /**
- * @brief 用注入的内部依赖跑策略（内部接缝；生产入口恒用默认归档实现 + 内置退化表 + 18:00）
+ * @brief 用注入的内部依赖跑策略（内部接缝；生产入口恒用默认数据源 + 18:00）
  *
  * 公开入口 `run_bar_strategy()` 不带依赖参数：按 #161 的约定，外部依赖（历史 bar 源 / 交易
  * 小节表 / 合约元数据）都是**内部接缝**，数据源落地时只改框架内部，不改公开头面。
  *
  * 参数 `dependencies` 聚合三个数据源与回卷时刻（定义见 `bar_strategy/dependencies.h`）：
  *
- * - **`session_table`**（接缝）：交易小节与竞价窗口表，数据源落地后由配置注入；
+ * - **`session`**（接缝）：交易小节与竞价窗口来源，空 = 默认 platform.db 实现
+ *   （`dz_db_query_trading_sessions`）；
  * - **`history` / `metadata`**（接缝）：历史 bar 与合约元数据来源，空 = 默认归档实现
  *   （`dz_db_query_bar` / `dz_db_query_instruments`，归档域未实现时前者的默认实现恒返回
  *   Unavailable）；测试注入 fake 后不需要真实归档库或 platform.db 就能验证回放、冷启动降级
@@ -103,8 +104,13 @@ std::int32_t run_bar_strategy_with(
  * 历史 bar 与合约元数据走默认归档实现；只需要替换小节表的测试（#163 的竞价事件序）用本
  * 重载，需要替换历史/元数据来源的测试（#161 的 Seam B）用完整形态。
  *
+ * **退化表 = 不注入**（见 `make_dependencies`）：传 `degraded_trading_session_table()` 时本
+ * 重载等价于「走默认 platform.db 数据源」，即生产入口 `run_bar_strategy()` 的形态；测试要
+ * 显式强制退化口径时用 `make_fixed_session_loader(degraded_trading_session_table())` 注入
+ * 完整形态。
+ *
  * @tparam Strategy 用户策略类型
- * @param session_table     交易小节与竞价窗口表
+ * @param session_table     交易小节与竞价窗口表（退化表 = 默认数据源）
  * @param rollback_clock_ms 每日回卷时刻（距午夜毫秒）；默认 18:00
  * @return 进程退出码
  */
@@ -124,12 +130,16 @@ std::int32_t run_bar_strategy_with(const bar::TradingSessionTable& session_table
  * 即引擎退出码：正常停止 0、启动失败（配置缺失/非法、订阅失败）1、`dz_init` 失败返回其
  * 错误码。
  *
+ * 三个外部数据源（交易小节 / 历史 bar / 合约元数据）走各自的默认实现；交易小节来自
+ * platform.db（ADR 0018 决策 2/3），数据源不可用时自动退回内置退化表并打印已知限制诊断。
+ *
  * @tparam Strategy 用户策略类型（默认构造；6 个回调任意子集，但至少一个）
  * @return 进程退出码
  */
 template <BarStrategy Strategy>
 std::int32_t run_bar_strategy() {
-    return bar_strategy_internal::run_bar_strategy_with<Strategy>(degraded_trading_session_table());
+    return bar_strategy_internal::run_bar_strategy_with<Strategy>(
+        bar_strategy_internal::FrameworkDependencies{});
 }
 
 }  // namespace dztrader

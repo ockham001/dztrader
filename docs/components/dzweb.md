@@ -75,6 +75,10 @@ master 是唯一发起方（周期 `check_interval_min` tick / `preload_points` 
   [dzsysmon.md](dzsysmon.md) 的「历史查询」节——查询语义由 schema 形状决定，属共享模块，
   不是 dzweb 的私有逻辑。
 
+## 平台库（platform.db）建库（#627）
+
+dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platform.db`；自 #627 起该流程还经 `libs/platformstore`（`dzplatformstore`）创建交易小节/集合竞价三张表——`trading_sessions`（品种级 `product` / 交易所级 `exchange` 默认）、`trading_session_segments`（小节段）、`auction_windows`（竞价窗口）——并写入 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所默认种子（ADR 0071 决策 6、ADR 0072）。种子按「只补缺失 key」更新：已有库重启时只补缺失品种/交易所，已存在的行（含用户手工修改）一律不动。
+
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 
 交易记录（委托 / 成交 / 持仓 / 资金）**不进 `MirrorStore`、不做记录镜像**：

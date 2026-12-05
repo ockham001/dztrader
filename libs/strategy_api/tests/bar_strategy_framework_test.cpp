@@ -15,6 +15,8 @@
  */
 #include <gtest/gtest.h>
 
+#include <sqlite3.h>
+
 #include <dztrader/api.h>
 #include <dztrader/bar_strategy.h>
 #include <dztrader/core/core_data_type.h>
@@ -22,6 +24,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
+#include <dztrader/platformstore/trading_sessions.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -50,6 +53,7 @@
 
 #include "bar_test_data.h"
 #include "test_temp_dir.h"
+#include "trading_sessions.h"
 
 namespace {
 
@@ -1016,6 +1020,7 @@ protected:
         home_ = dztrader::test::unique_temp_dir("dz_test_bar_framework").string();
         std::filesystem::remove_all(home_);
         std::filesystem::create_directories(home_ + "/shm");
+        std::filesystem::create_directories(home_ + "/db");
         orig_home_ = dztrader::env::get("DZTRADER_HOME");
         orig_md_source_ = dztrader::env::get("DZTRADER_MD_SOURCE");
         dztrader::env::set("DZTRADER_HOME", home_);
@@ -1039,6 +1044,9 @@ protected:
         }
         std::error_code ec;
         std::filesystem::remove(config_path_, ec);  // 缺失分支会让框架生成默认配置
+        // platform.db 只读连接按路径缓存：先释放，否则删临时 home 时连接占住文件
+        // （Windows 上 remove_all 会失败），且同一进程后续用例会读到旧库。
+        dztrader::strategy_api_internal::reset_platform_db_cache_for_test();
         std::filesystem::remove_all(home_, ec);
         if (orig_home_.has_value()) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
@@ -1480,6 +1488,21 @@ protected:
                                           home_ + "/shm", "bar_framework_test_probe"));
     }
 
+    /// @brief 在临时 home 下建一份真实 platform.db（#627 生产数据源；dzweb 首次建库同形）
+    ///
+    /// 用 `dzplatformstore` 的 schema/种子（唯一真相源）而不是手写 DDL；建完复位进程级只读
+    /// 连接缓存，保证默认 session loader 真的去打开这个新库。
+    void create_platform_db() {
+        std::filesystem::create_directories(home_ + "/db");
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open((home_ + "/db/platform.db").c_str(), &raw), SQLITE_OK);
+        ASSERT_NE(raw, nullptr);
+        ASSERT_NO_THROW(dztrader::platformstore::create_trading_session_schema(raw));
+        ASSERT_NO_THROW(dztrader::platformstore::seed_trading_sessions(raw));
+        sqlite3_close(raw);
+        dztrader::strategy_api_internal::reset_platform_db_cache_for_test();
+    }
+
     std::string home_;
     std::filesystem::path config_path_;
     std::string strategy_id_;
@@ -1550,7 +1573,12 @@ protected:
     /// @brief 组装注入 fake 历史/元数据/小节表的依赖（默认退化表 + 默认回卷时刻）
     dztrader::bar_strategy_internal::FrameworkDependencies make_injected_dependencies() {
         dztrader::bar_strategy_internal::FrameworkDependencies dependencies;
-        dependencies.session_table = injected_session_table_;
+        // 退化表 = 「不注入」（默认 platform.db 数据源；测试环境无 platform.db → 退化诊断）。
+        // 只有非退化表才是显式注入——与 make_dependencies 的同一条语义保持一致。
+        if (!dztrader::is_degraded_session_table(injected_session_table_)) {
+            dependencies.session =
+                dztrader::bar_strategy_internal::make_fixed_session_loader(injected_session_table_);
+        }
         dependencies.history = [this](const dztrader::bar_strategy_internal::HistoryQuery& query) {
             history_queries_.push_back(ObservedHistoryQuery{
                 .instrument_id = std::string(query.instrument_id),
@@ -3344,8 +3372,8 @@ TEST_F(BarStrategyFrameworkTest, WarmupReplayKeepsIntentsVirtualAndPublishesReco
                  R"([{"account_id":"CTP001","scale":1.0}])");
     const std::vector<dztrader::bar::Bar> history = make_archive_history(total);
     fake_history_[std::string(kInstrumentA)] = history;
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // 第一根回放 bar 上建仓 2 手（回放期 live_ == false → 只记账）
     recorder().add_script(ScriptedIntent{
         .instrument = std::string(kInstrumentA),
@@ -3689,8 +3717,8 @@ TEST_F(BarStrategyFrameworkTest, InjectedMetadataRecoversTier1AndPriceAlignment)
                  R"([{"account_id":"CTP001","scale":1.0}])");
     const std::vector<dztrader::bar::Bar> history = make_archive_history(total);
     fake_history_[std::string(kInstrumentA)] = history;
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
 
     // 回放第一根建仓 2 手（虚拟），下一根 close 回调里校验按 ×10 的浮动盈亏
     const double entry_price = history[static_cast<std::size_t>(kTestMaxLookback)].open;
@@ -3751,8 +3779,8 @@ TEST_F(BarStrategyFrameworkTest, MissingMetadataSkipsOnlyThatInstrument) {
     fake_history_[std::string(kInstrumentA)] = make_archive_history(total);
     fake_history_[std::string(kInstrumentB)] = make_archive_history(total);
     // 只给 A 元数据：B 走 Missing → 实例创建失败
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
 
     testing::internal::CaptureStderr();
     start_strategy_with_injected_dependencies();
@@ -3890,11 +3918,11 @@ TEST_F(BarStrategyFrameworkTest, FailedInstanceStillPublishesItsLedgerAtStartup)
 TEST_F(BarStrategyFrameworkTest, CommandSurfaceCoversAllTwelveCommands) {
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
                  R"([{"account_id": "CTP001", "scale": 1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // rb2605 也需要元数据，否则 instrument add 会走「元数据缺失 → 命令失败」分支
-    fake_metadata_[std::string(kInstrumentB)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // 注入历史让 instrument add 能走「静默填窗 + 回放」而不是仅有冷启动
     fake_history_[std::string(kInstrumentB)] = make_archive_history(4);
 
@@ -4026,8 +4054,8 @@ TEST_F(BarStrategyFrameworkTest, CommandSurfaceCoversAllTwelveCommands) {
 TEST_F(BarStrategyFrameworkTest, RejectedWritebackLeavesMemoryAndDiskUnchanged) {
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
                  R"([{"account_id": "CTP001", "scale": 1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // 先把逻辑持仓做起来（3 手多），这样若命令错误地「先改内存再写盘」，就会留下可观测的
     // 差异：L_i 被清成 0、上报帧多一条。
     recorder().add_script(ScriptedIntent{
@@ -4085,10 +4113,10 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncSubmitsClosingOrderThenDestroy
     // **成功删除**的完整顺序，因此留一个品种撑住配置。
     write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback,
                  std::nullopt, 60, R"([{"account_id": "CTP001", "scale": 1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
-    fake_metadata_[std::string(kInstrumentB)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     recorder().add_script(ScriptedIntent{
         .instrument = std::string(kInstrumentA),
         .bar_index = kTestMaxLookback,
@@ -4451,8 +4479,8 @@ TEST_F(BarStrategyFrameworkTest, QuitRoutesThroughSelfExitWithNormalCode) {
 TEST_F(BarStrategyFrameworkTest, InstrumentAddFailsOnMissingMetadataAndProcessContinues) {
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60, "[]");
     // 只给 A 元数据：add B 时 Missing → 命令失败
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     fake_history_[std::string(kInstrumentB)] = make_archive_history(4);
 
     open_probe();
@@ -4703,10 +4731,10 @@ TEST_F(BarStrategyFrameworkTest, RejectedOrderStillAdvancesTheLogicalLedger) {
 TEST_F(BarStrategyFrameworkTest, InstrumentAddPublishesTheNewInstrumentPosition) {
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
                  R"([{"account_id": "CTP001", "scale": 1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
-    fake_metadata_[std::string(kInstrumentB)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     fake_history_[std::string(kInstrumentB)] = make_archive_history(4);
 
     open_probe();
@@ -4751,10 +4779,10 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncReportsIncompleteWhenNoMarketD
     // 两个品种撑住配置（删最后一个会被写回校验拒掉）
     write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback,
                  std::nullopt, 60, R"([{"account_id": "CTP001", "scale": 1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
-    fake_metadata_[std::string(kInstrumentB)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // A 在 on_init 建仓（虚拟成交，进入 live 后补报），但**一笔 tick 都不喂** → 无行情快照
     recorder().add_script(ScriptedIntent{
         .instrument = std::string(kInstrumentA),
@@ -4791,8 +4819,8 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncReportsIncompleteWhenNoMarketD
  */
 TEST_F(BarStrategyFrameworkTest, InstrumentAddRecoversAnInstrumentThatFailedAtStartup) {
     write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback);
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // rb2605 启动期**没有**元数据 → 实例创建失败，但 id 留在配置里
     // （fake_metadata_ 里暂时不放 rb2605）
 
@@ -4807,8 +4835,8 @@ TEST_F(BarStrategyFrameworkTest, InstrumentAddRecoversAnInstrumentThatFailedAtSt
         << startup_stderr;
 
     // 元数据源恢复：现在 add 应当成功（写回不得因 duplicate 失败）
-    fake_metadata_[std::string(kInstrumentB)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     fake_history_[std::string(kInstrumentB)] = make_archive_history(4);
 
     ASSERT_TRUE(run_command(std::format("instrument add {}", kInstrumentB), 0));
@@ -4844,8 +4872,8 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
     injected_session_table_ = day_auction_session_table();
     write_config({std::string(kInstrumentA)}, kTestMaxLookback, std::nullopt, 60,
                  R"([{"account_id":"CTP001","scale":1.0}])");
-    fake_metadata_[std::string(kInstrumentA)] =
-        dztrader::InstrumentSpec{.exchange_id = "SHFE", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
     // 两笔意图：bar 32 的 update（竞价窗口内）与 bar 33 的 update（连续交易）
     recorder().add_script(ScriptedIntent{
         .instrument = std::string(kInstrumentA),
@@ -4944,6 +4972,149 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
         EXPECT_EQ(order.effect, DZ_POSITION_EFFECT_AUTO);
         EXPECT_EQ(order.volume, 2);
     }
+}
+
+// ============================================================
+// 真实 platform.db 接线（#627）：生产默认 loader + 三条 K 线偏差消除
+// ============================================================
+
+/**
+ * **生产数据源接线**（#627）：platform.db 存在时默认 session loader 按品种加载真实小节表，
+ * 三条历史偏差在同一份真实数据驱动下消除：
+ *
+ *   1. **竞价 tick 折入会话首根**：rb 夜盘开盘竞价（20:59:00–20:59:59）的 tick 打开 21:00
+ *      那根 bar（不是 20:59 桶），相位 true；21:00:00 连续交易首笔只 update（同一根继续）——
+ *      退化表下会先开一根 20:59 的 bar、21:00 再开一根。
+ *   2. **小节末端整点 tick 归前一根**：23:00:00（rb 夜盘小节终点）的 tick 只 update 22:59
+ *      那根，不开新 bar。
+ *   3. **交易时段过滤**：23:00:01 不在任何小节内，按 `out_of_session` 丢弃——后续 09:00
+ *      新 bar 的 close 对象仍是 22:59 那根；若那笔没被丢弃，事件序会多出一次 close/open。
+ *
+ * 启动诊断同时断言 `trading session table loaded | source=platform_db`（数据源真的接上）。
+ */
+TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromPlatformDb) {
+    create_platform_db();
+    write_config({std::string(kInstrumentA)}, kTestMaxLookback);
+    // Seam B 只注入历史/元数据；session loader 留空 = 生产默认实现（读 platform.db）
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+
+    open_probe();
+    testing::internal::CaptureStderr();
+    start_strategy_with_injected_dependencies();
+    ASSERT_TRUE(wait_for_events(1)) << "on_init not observed";
+    // rb 夜盘 21:00 起 32 根静默填窗（真实小节表内、不跨边界）
+    ASSERT_EQ(warm_up(kInstrumentA, 75600), 1U) << "no callback may fire before the window is full";
+
+    const auto first = kTestMaxLookback;
+    // ── 偏差 1：次日 20:59:15 竞价首笔 → close(21:31) + open(21:00 首根) + update，相位 true
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 10755, 200.0, 1));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 1));
+    // 第二笔竞价 + 21:00:00 连续交易首笔：同一根 bar 只 update（21:00 不再新开一根）
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 10770, 201.0, 2));
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 10800, 202.0, 3));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 3));
+    // 21:01 下一根 → close/open/update
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 10860, 203.0, 4));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 4));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarClose, 2));
+    // 22:59 开新根 → close/open/update
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 17940, 204.0, 5));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 5));
+    // ── 偏差 2：23:00:00 小节末端整秒 → 归 22:59 那根，只 update
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 18000, 205.0, 6));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 6));
+    // ── 偏差 3：23:00:01 非交易时段 → 丢弃（无任何事件）；随后 09:00 新小节
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 18001, 206.0, 7));
+    ASSERT_TRUE(write_tick_at_tsec(kInstrumentA, 1, 54000, 207.0, 8));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 7));
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarClose, 4));
+    stop_strategy();
+    ASSERT_EQ(exit_code_, 0);
+    const std::string stderr_text = testing::internal::GetCapturedStderr();
+
+    // 数据源真的接上（不是退化表）
+    EXPECT_NE(stderr_text.find("trading session table loaded | source=platform_db"),
+              std::string::npos)
+        << stderr_text;
+
+    const std::vector<ObservedEvent> events = recorder().for_instrument(kInstrumentA);
+    // init + close/open/update + update + update + close/open/update + close/open/update +
+    // update(边界) + close/open/update + destroy = 17
+    ASSERT_EQ(events.size(), 17U) << "callbacks: " << describe_events(events);
+    EXPECT_EQ(events[0].kind, EventKind::Init);
+    ASSERT_TRUE(events[0].instrument == std::string(kInstrumentA));
+    EXPECT_FALSE(events[0].is_auction);
+
+    // 竞价首笔：close(上一根) 也带相位（相位属于触发 tick，ADR 0032）
+    EXPECT_EQ(events[1].kind, EventKind::BarClose);
+    EXPECT_EQ(events[1].bar_index, first - 1);
+    EXPECT_TRUE(events[1].is_auction);
+    EXPECT_EQ(events[2].kind, EventKind::BarOpen);
+    EXPECT_EQ(events[2].bar_index, first);
+    EXPECT_TRUE(events[2].is_auction) << "auction tick must open the session first bar";
+    EXPECT_EQ(events[3].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[3].bar_index, first);
+    EXPECT_TRUE(events[3].is_auction);
+    EXPECT_DOUBLE_EQ(events[3].close, 200.0);
+    // 窗口内第二笔 + 21:00 连续首笔：同一根 bar 只 update，后者相位转 false
+    EXPECT_EQ(events[4].kind, EventKind::BarUpdate);
+    EXPECT_TRUE(events[4].is_auction);
+    EXPECT_EQ(events[5].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[5].bar_index, first) << "the 21:00 tick must continue the auction bar";
+    EXPECT_FALSE(events[5].is_auction) << "continuous trading tick turns the phase false";
+    // 21:01 → close(竞价首根) / open(下一根) / update
+    EXPECT_EQ(events[6].kind, EventKind::BarClose);
+    EXPECT_EQ(events[6].bar_index, first);
+    EXPECT_EQ(events[7].kind, EventKind::BarOpen);
+    EXPECT_EQ(events[7].bar_index, first + 1);
+    EXPECT_EQ(events[8].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[8].bar_index, first + 1);
+    // 22:59 → close/open/update
+    EXPECT_EQ(events[9].kind, EventKind::BarClose);
+    EXPECT_EQ(events[9].bar_index, first + 1);
+    EXPECT_EQ(events[10].kind, EventKind::BarOpen);
+    EXPECT_EQ(events[10].bar_index, first + 2);
+    EXPECT_EQ(events[11].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[11].bar_index, first + 2);
+    EXPECT_DOUBLE_EQ(events[11].close, 204.0);
+    // 偏差 2：23:00:00 边界 tick 只 update 22:59 那根（不开新 bar）
+    EXPECT_EQ(events[12].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[12].bar_index, first + 2) << "session-end tick must not open a new bar";
+    EXPECT_DOUBLE_EQ(events[12].close, 205.0);
+    // 偏差 3：23:00:01 被丢弃 —— 09:00 新根的 close 对象仍是 22:59 那根
+    EXPECT_EQ(events[13].kind, EventKind::BarClose);
+    EXPECT_EQ(events[13].bar_index, first + 2) << "out_of_session tick must not open a bar";
+    EXPECT_EQ(events[14].kind, EventKind::BarOpen);
+    EXPECT_EQ(events[14].bar_index, first + 3);
+    EXPECT_EQ(events[15].kind, EventKind::BarUpdate);
+    EXPECT_EQ(events[15].bar_index, first + 3);
+    EXPECT_EQ(events[16].kind, EventKind::Destroy);
+}
+
+/**
+ * **逐品种小节表结局诊断**（#627）：一个品种命中真实表、另一品种两级 key 都查不到时，
+ * 启动诊断必须打出 partial 汇总（而不是笼统的 loaded/degraded），让运维能定位是哪个品种缺行。
+ */
+TEST_F(BarStrategyFrameworkTest, SessionDiagnosticsReportPartialLookup) {
+    create_platform_db();
+    write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback);
+    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
+        .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
+    fake_metadata_[std::string(kInstrumentB)] = dztrader::InstrumentSpec{
+        .exchange_id = "NOPE", .product_id = "nope", .volume_multiple = 10, .price_tick = 0.5};
+
+    open_probe();
+    testing::internal::CaptureStderr();
+    start_strategy_with_injected_dependencies();
+    ASSERT_TRUE(wait_for_events(2)) << "both instruments must reach on_init";
+    stop_strategy();
+    ASSERT_EQ(exit_code_, 0);
+    const std::string stderr_text = testing::internal::GetCapturedStderr();
+
+    EXPECT_NE(stderr_text.find("trading session table degraded | mode=partial loaded=1 missing=1"),
+              std::string::npos)
+        << stderr_text;
 }
 
 /**
@@ -5170,8 +5341,11 @@ TEST_F(BarStrategyFrameworkTest, E2eAcceptanceDualMaStop) {
         R"([{"account_id": "CTP001", "scale": 1.0}, {"account_id": "CTP002", "scale": 0.5}])");
     // Seam B 注入假合约元数据：Tier 1 盈亏按 ×10 乘数、委托价按 1.0 的最小变动价位对齐。
     // 历史留空（`fake_history_` 不填）→ 冷启动 live，静默填窗由 `warm_up` 的 tick 补足。
-    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
-        .exchange_id = "SHFE", .volume_multiple = 10.0, .price_tick = kDualMaPriceTick};
+    fake_metadata_[std::string(kInstrumentA)] =
+        dztrader::InstrumentSpec{.exchange_id = "SHFE",
+                                 .product_id = "rb",
+                                 .volume_multiple = 10.0,
+                                 .price_tick = kDualMaPriceTick};
 
     open_probe();
     start_strategy_as_with_injected_dependencies<DualMaStopStrategy>();
@@ -5405,8 +5579,11 @@ TEST_F(BarStrategyFrameworkTest, E2eAcceptanceDualMaStop) {
 TEST_F(BarStrategyFrameworkTest, E2eAccountCommandSyncSemantics) {
     // 启动时 0 个挂靠账户：建仓只推进逻辑台账。
     write_config({std::string(kInstrumentA)}, kTestMaxLookback);
-    fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
-        .exchange_id = "SHFE", .volume_multiple = 10.0, .price_tick = kDualMaPriceTick};
+    fake_metadata_[std::string(kInstrumentA)] =
+        dztrader::InstrumentSpec{.exchange_id = "SHFE",
+                                 .product_id = "rb",
+                                 .volume_multiple = 10.0,
+                                 .price_tick = kDualMaPriceTick};
 
     open_probe();
     start_strategy_as_with_injected_dependencies<DualMaStopStrategy>();

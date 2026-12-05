@@ -193,6 +193,12 @@ inline DzResultSet* dz_db_query_instruments(DzDatabase*, const char*, const char
     return nullptr;
 }
 
+// platform.db 交易小节（#627）：基准不碰真实平台库 → 恒按「数据源不可用」降级到退化表，
+/// 与无 platform.db 的部署同口径（基准只在 SDK/C API 边界打桩，不读真实库）。
+inline int32_t dz_db_query_trading_sessions(const char*, const char*, DzTradingSessionTable*) {
+    return DZ_TRADING_SESSION_SOURCE_UNAVAILABLE;
+}
+
 inline bool dz_resultset_next(DzResultSet*) { return false; }
 
 inline DzColumnType dz_resultset_column_type(DzResultSet*, uint32_t) { return DZ_COL_TYPE_INT64; }
