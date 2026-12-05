@@ -4,12 +4,14 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <dztrader/tdstore/schema_catalog.h>
@@ -178,23 +180,353 @@ const ColumnSchema* first_non_key_column(const TableSchema& table) {
 }
 
 // ============================================================================
-// upsert SQL 精确形状契约（列序 = schema 声明序；键列 = business_key_columns；
-// 参数 = :列名；SET 排除键列）。任何列/键/格式漂移都会让本断言失败。
+// upsert SQL 结构契约（ADR 0071 决策 7）：SQL 是 schema 声明的机械投影，断言**结构**
+// 而不是字面量——schema 增删列时本文件不用重抄 SQL。四件事全部从 `TableSchema` 机械
+// 派生，不写死任何列名：
+//   1. INSERT 列清单 == 声明列序（`platform_internal` 列同样进 upsert：该标记只影响
+//      策略可见投影，不影响写入）
+//   2. VALUES 里的 `:列名` 占位符与声明列一一对应（数量与顺序）
+//   3. `ON CONFLICT` 目标 == `business_key_columns()`（冲突键只有声明一份）
+//   4. `DO UPDATE SET` 覆盖全部非键列、右值 == `excluded."列名"`（漏列 = 冲突时静默不更新）
+// 断言失败必须指名「哪张表、哪一列、什么问题」，不许把两条长 SQL 甩给人肉眼 diff。
+// 生成契约：声明列全部进 INSERT。若将来引入由 DB 生成值的「受管列」，生成器与本段
+// 断言必须在同一票里一起改（不能只改生成器）。
 // ============================================================================
 
-constexpr std::string_view kExpectedOrdersUpsertSql =
-    R"sql(INSERT INTO "orders" ("account_id", "date", "order_id", "strategy_id", "instrument_id", "exchange_id", "direction", "position_effect", "price_type", "status", "price", "volume", "volume_traded", "remark", "time", "avg_price", "seq", "gateway", "ext") VALUES (:account_id, :date, :order_id, :strategy_id, :instrument_id, :exchange_id, :direction, :position_effect, :price_type, :status, :price, :volume, :volume_traded, :remark, :time, :avg_price, :seq, :gateway, :ext) ON CONFLICT ("account_id", "date", "order_id") DO UPDATE SET "strategy_id"=excluded."strategy_id", "instrument_id"=excluded."instrument_id", "exchange_id"=excluded."exchange_id", "direction"=excluded."direction", "position_effect"=excluded."position_effect", "price_type"=excluded."price_type", "status"=excluded."status", "price"=excluded."price", "volume"=excluded."volume", "volume_traded"=excluded."volume_traded", "remark"=excluded."remark", "time"=excluded."time", "avg_price"=excluded."avg_price", "seq"=excluded."seq", "gateway"=excluded."gateway", "ext"=excluded."ext")sql";
+/// 生成器输出的结构回读；`error` 非空 = 格式漂移（回读格式即生成器格式契约）。
+struct ParsedUpsertSql {
+    std::string table;
+    std::vector<std::string> insert_columns;
+    std::vector<std::string> value_params;  ///< 含前导冒号
+    bool has_conflict_target = false;
+    std::vector<std::string> conflict_columns;
+    bool do_nothing = false;
+    std::vector<std::pair<std::string, std::string>> assignments;  ///< 列名 -> SET 右值原文
+    std::string error;
+};
 
-constexpr std::string_view kExpectedTradesUpsertSql =
-    R"sql(INSERT INTO "trades" ("account_id", "date", "trade_id", "order_id", "strategy_id", "instrument_id", "exchange_id", "direction", "position_effect", "price", "volume", "time", "seq", "gateway", "ext") VALUES (:account_id, :date, :trade_id, :order_id, :strategy_id, :instrument_id, :exchange_id, :direction, :position_effect, :price, :volume, :time, :seq, :gateway, :ext) ON CONFLICT ("account_id", "date", "exchange_id", "trade_id") DO UPDATE SET "order_id"=excluded."order_id", "strategy_id"=excluded."strategy_id", "instrument_id"=excluded."instrument_id", "direction"=excluded."direction", "position_effect"=excluded."position_effect", "price"=excluded."price", "volume"=excluded."volume", "time"=excluded."time", "seq"=excluded."seq", "gateway"=excluded."gateway", "ext"=excluded."ext")sql";
+/// 回读生成器输出的单遍扫描器：格式不符时记录一条含偏移与剩余文本的错误，不再继续。
+class UpsertSqlScanner {
+public:
+    explicit UpsertSqlScanner(std::string_view sql) noexcept
+        : sql_(sql) {}
 
-constexpr std::string_view kExpectedPositionsUpsertSql =
-    R"sql(INSERT INTO "positions" ("account_id", "date", "instrument_id", "exchange_id", "direction", "volume", "frozen_volume", "today_volume", "yd_volume", "price", "seq", "gateway", "ext") VALUES (:account_id, :date, :instrument_id, :exchange_id, :direction, :volume, :frozen_volume, :today_volume, :yd_volume, :price, :seq, :gateway, :ext) ON CONFLICT ("account_id", "date", "instrument_id", "direction") DO UPDATE SET "exchange_id"=excluded."exchange_id", "volume"=excluded."volume", "frozen_volume"=excluded."frozen_volume", "today_volume"=excluded."today_volume", "yd_volume"=excluded."yd_volume", "price"=excluded."price", "seq"=excluded."seq", "gateway"=excluded."gateway", "ext"=excluded."ext")sql";
+    [[nodiscard]] bool at_end() const noexcept { return pos_ >= sql_.size(); }
+    [[nodiscard]] const std::string& error() const noexcept { return error_; }
 
-constexpr std::string_view kExpectedTradingAccountsUpsertSql =
-    R"sql(INSERT INTO "trading_accounts" ("account_id", "date", "balance", "available", "frozen", "commission", "margin", "withdraw_quota", "deposit", "withdraw", "seq", "gateway", "ext") VALUES (:account_id, :date, :balance, :available, :frozen, :commission, :margin, :withdraw_quota, :deposit, :withdraw, :seq, :gateway, :ext) ON CONFLICT ("account_id", "date") DO UPDATE SET "balance"=excluded."balance", "available"=excluded."available", "frozen"=excluded."frozen", "commission"=excluded."commission", "margin"=excluded."margin", "withdraw_quota"=excluded."withdraw_quota", "deposit"=excluded."deposit", "withdraw"=excluded."withdraw", "seq"=excluded."seq", "gateway"=excluded."gateway", "ext"=excluded."ext")sql";
+    bool expect(std::string_view literal) {
+        if (sql_.substr(pos_, literal.size()) != literal) {
+            return fail("expected `" + std::string(literal) + "`");
+        }
+        pos_ += literal.size();
+        return true;
+    }
 
-constexpr std::string_view kExpectedInstrumentsUpsertSql = R"sql(INSERT INTO "instruments" ("instrument_id", "exchange_id", "symbol", "name", "product_class", "settle_cycle", "settlement_method", "is_inverse", "currency", "base_asset", "min_limit_order_volume", "max_limit_order_volume", "volume_multiple", "price_tick", "volume_step", "listed_date", "delisted_date", "option_type", "option_exercise_style", "underlying_id", "option_strike", "option_series", "update_day", "product_code", "min_market_order_volume", "max_market_order_volume", "underlying_multiple", "updated_at") VALUES (:instrument_id, :exchange_id, :symbol, :name, :product_class, :settle_cycle, :settlement_method, :is_inverse, :currency, :base_asset, :min_limit_order_volume, :max_limit_order_volume, :volume_multiple, :price_tick, :volume_step, :listed_date, :delisted_date, :option_type, :option_exercise_style, :underlying_id, :option_strike, :option_series, :update_day, :product_code, :min_market_order_volume, :max_market_order_volume, :underlying_multiple, :updated_at) ON CONFLICT ("instrument_id") DO UPDATE SET "exchange_id"=excluded."exchange_id", "symbol"=excluded."symbol", "name"=excluded."name", "product_class"=excluded."product_class", "settle_cycle"=excluded."settle_cycle", "settlement_method"=excluded."settlement_method", "is_inverse"=excluded."is_inverse", "currency"=excluded."currency", "base_asset"=excluded."base_asset", "min_limit_order_volume"=excluded."min_limit_order_volume", "max_limit_order_volume"=excluded."max_limit_order_volume", "volume_multiple"=excluded."volume_multiple", "price_tick"=excluded."price_tick", "volume_step"=excluded."volume_step", "listed_date"=excluded."listed_date", "delisted_date"=excluded."delisted_date", "option_type"=excluded."option_type", "option_exercise_style"=excluded."option_exercise_style", "underlying_id"=excluded."underlying_id", "option_strike"=excluded."option_strike", "option_series"=excluded."option_series", "update_day"=excluded."update_day", "product_code"=excluded."product_code", "min_market_order_volume"=excluded."min_market_order_volume", "max_market_order_volume"=excluded."max_market_order_volume", "underlying_multiple"=excluded."underlying_multiple", "updated_at"=excluded."updated_at")sql";
+    bool consume(std::string_view literal) {
+        if (sql_.substr(pos_, literal.size()) != literal) {
+            return false;
+        }
+        pos_ += literal.size();
+        return true;
+    }
+
+    bool fail(std::string message) {
+        if (error_.empty()) {
+            error_ = "at offset " + std::to_string(pos_) + ": " + std::move(message) +
+                     " (remaining sql: `" + std::string(sql_.substr(pos_, kRemainingSnippet)) +
+                     "`)";
+        }
+        return false;
+    }
+
+    bool read_quoted(std::string& out) {
+        if (pos_ >= sql_.size() || sql_[pos_] != '"') {
+            return fail("expected double-quoted identifier");
+        }
+        const size_t close = sql_.find('"', pos_ + 1);
+        if (close == std::string_view::npos) {
+            return fail("unterminated double-quoted identifier");
+        }
+        out.assign(sql_.substr(pos_ + 1, close - pos_ - 1));
+        pos_ = close + 1;
+        return true;
+    }
+
+    bool read_quoted_list(std::vector<std::string>& out) {
+        do {
+            std::string item;
+            if (!read_quoted(item)) {
+                return false;
+            }
+            out.push_back(std::move(item));
+        } while (consume(", "));
+        return true;
+    }
+
+    bool read_param_list(std::vector<std::string>& out) {
+        do {
+            if (pos_ >= sql_.size() || sql_[pos_] != ':') {
+                return fail("expected `:`-prefixed parameter name");
+            }
+            size_t end = pos_ + 1;
+            while (end < sql_.size() &&
+                   (std::isalnum(static_cast<unsigned char>(sql_[end])) != 0 || sql_[end] == '_')) {
+                ++end;
+            }
+            if (end == pos_ + 1) {
+                return fail("expected parameter name after `:`");
+            }
+            out.emplace_back(sql_.substr(pos_, end - pos_));
+            pos_ = end;
+        } while (consume(", "));
+        return true;
+    }
+
+    bool read_assignments(std::vector<std::pair<std::string, std::string>>& out) {
+        while (true) {
+            std::string column;
+            if (!read_quoted(column)) {
+                return false;
+            }
+            if (!expect("=")) {
+                return false;
+            }
+            // 右值到下一个 `, ` 或串尾：生成器右值（excluded."列名"）不含该分隔串
+            const size_t separator = sql_.find(", ", pos_);
+            const size_t end = separator == std::string_view::npos ? sql_.size() : separator;
+            out.emplace_back(std::move(column), std::string(sql_.substr(pos_, end - pos_)));
+            pos_ = end;
+            if (separator == std::string_view::npos) {
+                return true;
+            }
+            pos_ += 2;
+        }
+    }
+
+private:
+    static constexpr size_t kRemainingSnippet = 80;
+
+    std::string_view sql_;
+    size_t pos_ = 0;
+    std::string error_;
+};
+
+ParsedUpsertSql parse_upsert_sql(std::string_view sql) {
+    ParsedUpsertSql parsed;
+    UpsertSqlScanner scanner(sql);
+    bool ok = scanner.expect("INSERT INTO ");
+    if (ok) {
+        ok = scanner.read_quoted(parsed.table);
+    }
+    if (ok) {
+        ok = scanner.expect(" (");
+    }
+    if (ok) {
+        ok = scanner.read_quoted_list(parsed.insert_columns);
+    }
+    if (ok) {
+        ok = scanner.expect(") VALUES (");
+    }
+    if (ok) {
+        ok = scanner.read_param_list(parsed.value_params);
+    }
+    if (ok) {
+        ok = scanner.expect(")");
+    }
+    if (ok && !scanner.at_end()) {
+        parsed.has_conflict_target = true;
+        ok = scanner.expect(" ON CONFLICT (");
+        if (ok) {
+            ok = scanner.read_quoted_list(parsed.conflict_columns);
+        }
+        if (ok) {
+            ok = scanner.expect(") DO ");
+        }
+        if (ok) {
+            if (scanner.consume("NOTHING")) {
+                parsed.do_nothing = true;
+            } else if (scanner.consume("UPDATE SET ")) {
+                ok = scanner.read_assignments(parsed.assignments);
+            } else {
+                ok = scanner.fail("expected `NOTHING` or `UPDATE SET `");
+            }
+        }
+    }
+    if (ok && !scanner.at_end()) {
+        ok = scanner.fail("unexpected trailing text");
+    }
+    if (!ok) {
+        parsed.error = scanner.error();
+    }
+    return parsed;
+}
+
+std::string with_table(std::string_view table, std::string detail) {
+    std::string message(table);
+    message += ": ";
+    message += std::move(detail);
+    return message;
+}
+
+/// 有序列序列比对：报「缺列 / 多列 / 数量 / 顺序」，每条都带表名与列名。
+void report_sequence_mismatch(std::vector<std::string>& problems,
+                              std::string_view table,
+                              std::string_view what,
+                              const std::vector<std::string>& expected,
+                              const std::vector<std::string>& actual) {
+    if (expected == actual) {
+        return;
+    }
+    if (expected.size() != actual.size()) {
+        problems.push_back(with_table(
+            table, std::string(what) + " has " + std::to_string(actual.size()) +
+                       " entries but declaration has " + std::to_string(expected.size())));
+    }
+    for (const std::string& column : expected) {
+        if (std::find(actual.begin(), actual.end(), column) == actual.end()) {
+            problems.push_back(
+                with_table(table, std::string(what) + " is missing column `" + column + "`"));
+        }
+    }
+    for (const std::string& column : actual) {
+        if (std::find(expected.begin(), expected.end(), column) == expected.end()) {
+            problems.push_back(with_table(
+                table, std::string(what) + " contains unexpected column `" + column + "`"));
+        }
+    }
+    std::vector<std::string> sorted_expected = expected;
+    std::vector<std::string> sorted_actual = actual;
+    std::sort(sorted_expected.begin(), sorted_expected.end());
+    std::sort(sorted_actual.begin(), sorted_actual.end());
+    if (sorted_expected != sorted_actual) {
+        return;  // 列集合不同：缺失/多余已单独报，不再报顺序
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (expected[i] == actual[i]) {
+            continue;
+        }
+        problems.push_back(with_table(table, std::string(what) + " order differs at position " +
+                                                 std::to_string(i + 1) + ": sql has `" + actual[i] +
+                                                 "` but declaration has `" + expected[i] + "`"));
+        break;
+    }
+}
+
+/// 生成 SQL 的全部结构问题（空 = 符合声明）。四件事各一组检查。
+std::vector<std::string> upsert_sql_problems(const TableSchema& table, std::string_view sql) {
+    const ParsedUpsertSql parsed = parse_upsert_sql(sql);
+    if (!parsed.error.empty()) {
+        return {with_table(table.name, "generated upsert sql is malformed " + parsed.error)};
+    }
+
+    std::vector<std::string> problems;
+    if (parsed.table != table.name) {
+        problems.push_back(
+            with_table(table.name, "generated upsert sql targets table `" + parsed.table + "`"));
+    }
+
+    const std::vector<std::string> declared = declared_columns(table);
+
+    // 1. INSERT 列清单 == 声明列序
+    report_sequence_mismatch(problems, table.name, "INSERT column list", declared,
+                             parsed.insert_columns);
+
+    // 2. VALUES 的 :param 与声明列一一对应（命名参数是绑定与列序的同一份真相）
+    std::vector<std::string> expected_params;
+    expected_params.reserve(declared.size());
+    for (const std::string& column : declared) {
+        expected_params.push_back(":" + column);
+    }
+    report_sequence_mismatch(problems, table.name, "VALUES parameter list", expected_params,
+                             parsed.value_params);
+
+    // 3. ON CONFLICT 目标 == business_key_columns()
+    const std::span<const std::string_view> key_span = business_key_columns(table);
+    std::vector<std::string> key_columns;
+    key_columns.reserve(key_span.size());
+    for (const std::string_view column : key_span) {
+        key_columns.emplace_back(column);
+    }
+    if (key_columns.empty()) {
+        if (parsed.has_conflict_target) {
+            problems.push_back(with_table(
+                table.name,
+                "table declares no business key but generated upsert sql has an `ON CONFLICT`"));
+        }
+    } else if (!parsed.has_conflict_target) {
+        problems.push_back(with_table(
+            table.name,
+            "missing `ON CONFLICT` target for business key (" + join_columns(key_columns) + ")"));
+    } else {
+        report_sequence_mismatch(problems, table.name, "ON CONFLICT target", key_columns,
+                                 parsed.conflict_columns);
+    }
+
+    // 4. DO UPDATE SET 覆盖全部非键列，右值 == excluded."列名"
+    if (key_columns.empty()) {
+        if (parsed.do_nothing || !parsed.assignments.empty()) {
+            problems.push_back(with_table(
+                table.name,
+                "table declares no business key but generated upsert sql has a conflict action"));
+        }
+        return problems;
+    }
+    if (key_columns.size() == table.columns.size()) {
+        if (!parsed.do_nothing) {
+            problems.push_back(with_table(table.name,
+                                          "all declared columns are business keys but "
+                                          "generated upsert sql does not use "
+                                          "`DO NOTHING`"));
+        }
+        return problems;
+    }
+    if (parsed.do_nothing) {
+        problems.push_back(with_table(table.name,
+                                      "generated upsert sql uses `DO NOTHING` but the "
+                                      "table has updatable non-key columns"));
+    }
+    std::vector<std::string> assigned;
+    assigned.reserve(parsed.assignments.size());
+    for (const auto& [column, rhs] : parsed.assignments) {
+        assigned.push_back(column);
+    }
+    for (const ColumnSchema& column : table.columns) {
+        if (is_key_column(key_span, column.name)) {
+            continue;
+        }
+        const std::string name(column.name);
+        if (std::find(assigned.begin(), assigned.end(), name) == assigned.end()) {
+            problems.push_back(
+                with_table(table.name, "DO UPDATE SET is missing non-key column `" + name + "`"));
+        } else if (std::count(assigned.begin(), assigned.end(), name) > 1) {
+            problems.push_back(with_table(
+                table.name, "DO UPDATE SET assigns column `" + name + "` more than once"));
+        }
+    }
+    for (const auto& [column, rhs] : parsed.assignments) {
+        if (is_key_column(key_span, column)) {
+            problems.push_back(with_table(
+                table.name, "DO UPDATE SET assigns business-key column `" + column + "`"));
+            continue;
+        }
+        const std::string expected_rhs = "excluded.\"" + column + "\"";
+        if (rhs != expected_rhs) {
+            problems.push_back(with_table(table.name, "DO UPDATE SET for column `" + column +
+                                                          "` has expression `" + rhs +
+                                                          "` but expected `" + expected_rhs + "`"));
+        }
+    }
+    return problems;
+}
+
+std::string render_problems(const std::vector<std::string>& problems) {
+    std::string rendered;
+    for (const std::string& problem : problems) {
+        rendered += "\n  - ";
+        rendered += problem;
+    }
+    return rendered;
+}
 
 class SchemaCatalogTest : public ::testing::Test {
 protected:
@@ -404,12 +736,16 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
               join_columns(primary_key_columns(path_, "instruments")));
 }
 
-TEST_F(SchemaCatalogTest, BuildUpsertSqlHasExactShape) {
-    EXPECT_EQ(build_upsert_sql(orders_schema()), kExpectedOrdersUpsertSql);
-    EXPECT_EQ(build_upsert_sql(trades_schema()), kExpectedTradesUpsertSql);
-    EXPECT_EQ(build_upsert_sql(positions_schema()), kExpectedPositionsUpsertSql);
-    EXPECT_EQ(build_upsert_sql(trading_accounts_schema()), kExpectedTradingAccountsUpsertSql);
-    EXPECT_EQ(build_upsert_sql(instruments_schema()), kExpectedInstrumentsUpsertSql);
+// 每张表一条结构断言，覆盖四件事（INSERT 列序 / :param 对应 / 冲突目标 / SET 覆盖）。
+// 期望值全部从 TableSchema 派生——schema 增删列时本用例不需要改动（ADR 0071 决策 7）。
+TEST_F(SchemaCatalogTest, UpsertSqlMatchesDeclaredStructure) {
+    for (const TableSchema& table : tables()) {
+        const std::vector<std::string> problems =
+            upsert_sql_problems(table, build_upsert_sql(table));
+        EXPECT_TRUE(problems.empty())
+            << "table=" << table.name
+            << " violates the upsert sql structure contract:" << render_problems(problems);
+    }
 }
 
 TEST_F(SchemaCatalogTest, UpsertOverwritesSameKeyOnRealDatabase) {
@@ -476,6 +812,69 @@ TEST(SchemaCatalogStandaloneTest, BuildUpsertSqlWithAllColumnsAsKeyUsesDoNothing
     EXPECT_EQ(build_upsert_sql(all_key_table),
               "INSERT INTO \"all_key\" (\"k1\", \"k2\") VALUES (:k1, :k2) "
               "ON CONFLICT (\"k1\", \"k2\") DO NOTHING");
+}
+
+// 以下是结构断言自身的负向守卫：用「声明与生成 SQL 不一致」的合成 TableSchema 模拟漂移，
+// 证明断言对漏列 / 错键敏感，且失败信息点名表与列（否则结构断言退化成永远绿）。
+TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsMissingNonKeyColumn) {
+    const TableSchema& declared = instruments_schema();
+    std::vector<ColumnSchema> drifted_columns(declared.columns.begin(), declared.columns.end());
+    const std::span<const std::string_view> key_columns = business_key_columns(declared);
+    const auto victim = std::find_if(
+        drifted_columns.begin(), drifted_columns.end(),
+        [&](const ColumnSchema& column) { return !is_key_column(key_columns, column.name); });
+    ASSERT_NE(victim, drifted_columns.end());
+    const std::string dropped(victim->name);
+    drifted_columns.erase(victim);
+    const TableSchema drifted = {
+        .name = declared.name,
+        .columns = std::span<const ColumnSchema>(drifted_columns.data(), drifted_columns.size()),
+        .indexes = declared.indexes,
+        .expression_indexes = declared.expression_indexes,
+    };
+
+    const std::string rendered =
+        render_problems(upsert_sql_problems(declared, build_upsert_sql(drifted)));
+    EXPECT_NE(rendered.find("instruments"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("`" + dropped + "`"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("INSERT column list"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("DO UPDATE SET is missing non-key column"), std::string::npos)
+        << rendered;
+}
+
+TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsWrongBusinessKey) {
+    const TableSchema& declared = orders_schema();
+    std::vector<IndexSchema> drifted_indexes(declared.indexes.begin(), declared.indexes.end());
+    const auto unique_index = std::find_if(drifted_indexes.begin(), drifted_indexes.end(),
+                                           [](const IndexSchema& index) { return index.unique; });
+    ASSERT_NE(unique_index, drifted_indexes.end());
+    std::vector<std::string_view> drifted_key(unique_index->columns.begin(),
+                                              unique_index->columns.end());
+    ASSERT_FALSE(drifted_key.empty());
+    const std::string replaced(drifted_key.back());
+    // 把业务键的最后一列换成另一个声明列：冲突目标随之改变，与原声明不再一致
+    const auto replacement = std::find_if(
+        declared.columns.begin(), declared.columns.end(), [&](const ColumnSchema& column) {
+            return !is_key_column(unique_index->columns, column.name);
+        });
+    ASSERT_NE(replacement, declared.columns.end());
+    const std::string wrong_key(replacement->name);
+    drifted_key.back() = replacement->name;
+    unique_index->columns =
+        std::span<const std::string_view>(drifted_key.data(), drifted_key.size());
+    const TableSchema drifted = {
+        .name = declared.name,
+        .columns = declared.columns,
+        .indexes = std::span<const IndexSchema>(drifted_indexes.data(), drifted_indexes.size()),
+        .expression_indexes = declared.expression_indexes,
+    };
+
+    const std::string rendered =
+        render_problems(upsert_sql_problems(declared, build_upsert_sql(drifted)));
+    EXPECT_NE(rendered.find("orders"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("ON CONFLICT target"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("`" + replaced + "`"), std::string::npos) << rendered;
+    EXPECT_NE(rendered.find("`" + wrong_key + "`"), std::string::npos) << rendered;
 }
 
 }  // namespace
