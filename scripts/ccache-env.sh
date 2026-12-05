@@ -8,8 +8,14 @@
 # → 整个构建失败（#81 第一次在新 worktree 构建实测）。
 #
 # 缓存目录统一取**主仓**的 `.cache/ccache`（git common dir 的父目录），
-# 而不是各自 worktree 内的 `.cache/ccache`：所有 worktree 共享同一份缓存，
-# 新 worktree 首建才能命中主仓历史缓存（retro #83–#93 引入 ccache 的本意）。
+# 而不是各自 worktree 内的 `.cache/ccache`：集中一处便于统计与清理（retro #83–#93 引入）。
+#
+# **不要指望它给新 worktree 带来命中**（#634 实测，ccache --debug 取证）：本仓
+# `hash_dir=true`、`base_dir` 为空、Release 带 `-g` 且命令行全是绝对路径，三者叠加使
+# 每个 worktree 算出的 key 互不相同——同一 TU 换路径编译一律 `direct_cache_miss`。
+# 新 worktree 首建华看点全部落在「同一次构建树内的重复编译」（1118 次编译只对应 425 个
+# 源文件），与缓存容量无关：上限 5G→20G 实测首建 1159.0 s→1168.5 s（+0.8%，噪声级）。
+# 要真正跨 worktree 复用需同时配 `-fdebug-prefix-map` 与 `base_dir`，尚未落地（#634）。
 
 dz_resolve_shared_repo_root() {
     # 主仓根（worktree 共享）：git common dir 的父目录；解析失败回落入参 repo_root。
