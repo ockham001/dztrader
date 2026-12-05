@@ -33,9 +33,26 @@
 # 用法:
 #   ./scripts/preflight.sh              # 全量（C 段 + 前端；需要 node_modules）
 #   ./scripts/preflight.sh --c-only     # 只跑 C 段（CI 用，不需要 node_modules）
+#   ./scripts/preflight.sh --only <step>[,<step>...]
+#                                       # 只跑**名字含该子串**的步骤（可重复 / 逗号分隔）
+#   ./scripts/preflight.sh --from <step>
+#                                       # 从名字含该子串的步骤（首个匹配）起跑到末尾
 #   ./scripts/preflight.sh --help
 #
-# 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺工具/缺 node_modules）
+# 步骤选择（--only / --from）只供**本地迭代**：最终收尾仍必须整轮运行——push 放行读的是
+# `./scripts/gate.sh preflight` 的**整轮**记录（scripts/gate_status.py 按票型读分命令槽），
+# 部分运行不构成证据。对应地，`gate.sh preflight` 带 --only / --from 时**不写**
+# `.cache/gate/last-status-preflight` 放行槽位（否则部分检查会授权全量推送，与 #316 AC2
+# 修的「ledger 覆盖 build 红」是同一类闭环漏洞）。
+# 选择口径：
+#   - 子串匹配的是**步骤名**（本脚本 `run_step` 的第一个参数），区分大小写；不必抄全名；
+#   - `--only` 可重复 / 逗号分隔多个，命中任一即跑；`--only` 与 `--from` 互斥（同时给
+#     语义有歧义，直接 exit 2）；
+#   - 子串不匹配任何步骤 → exit 2，并列出全部可选步骤名（从本脚本的 run_step 行提取）；
+#   - 与 `--c-only` 组合时取**交集**：`--c-only` 始终表示「不跑前端阶段」，即使 --only
+#     显式命中前端那一步；交集为空（一步都不跑）→ exit 2，不给 0 步的假绿。
+#
+# 退出码: 0=全绿, 1=有检查失败, 2=环境不满足（缺工具/缺 node_modules）/ 步骤选择无效
 #
 # 环境变量:
 #   PYTHON          python 解释器（默认自动找 python3，再回退 python）
@@ -47,32 +64,181 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 C_ONLY=0
-case "${1:-}" in
-    "") ;;
-    --c-only) C_ONLY=1 ;;
-    -h|--help)
-        sed -n '2,/^$/p' "$0"
-        # 步骤清单从**本脚本自身**提取（#289 AC7）：覆盖清单原先在 AGENTS / closeout /
-        # checklist 三处手抄，漏一项就让终轮验证判 FAIL（#284 实测多耗 229s + 作废 150s
-        # 机时）。这里只留一个可执行真相源，文档改为指针，不再逐项枚举。
-        # 匹配允许缩进：前端阶段那一步在 `if [ "$C_ONLY" -eq 0 ]` 里；只认 `run_step "`
-        # 形态，不把 `run_step() {` 的函数定义行算成步骤。
-        STEP_COUNT="$(grep -cE '^[[:space:]]*run_step "' "$0")"
-        printf '\n步骤（从本脚本的 run_step 提取，共 %s 步；--c-only 不含前端阶段）:\n' \
-            "$STEP_COUNT"
-        grep -oE '^[[:space:]]*run_step "[^"]+"' "$0" |
-            sed 's/^[[:space:]]*run_step "/  - /; s/"$//'
-        exit 0
-        ;;
-    *) echo "error: unknown option: $1" >&2; exit 1 ;;
-esac
+# 步骤选择（#633 C7）：ONLY_PATS 是子串列表，FROM_PAT 是单个子串；两者互斥。
+ONLY_PATS=()
+FROM_PAT=""
+SELECTION=0
+
+# 打印本脚本文档头（第 2 行到第一个空行）——与 `--help` 一致。
+print_help() {
+    sed -n '2,/^$/p' "$0"
+    # 步骤清单从**本脚本自身**提取（#289 AC7）：覆盖清单原先在 AGENTS / closeout /
+    # checklist 三处手抄，漏一项就让终轮验证判 FAIL（#284 实测多耗 229s + 作废 150s
+    # 机时）。这里只留一个可执行真相源，文档改为指针，不再逐项枚举。
+    # 匹配允许缩进：前端阶段那一步在 `if [ "$C_ONLY" -eq 0 ]` 里；只认 `run_step "`
+    # 形态，不把 `run_step() {` 的函数定义行算成步骤。
+    STEP_COUNT="$(grep -cE '^[[:space:]]*run_step "' "$0")"
+    printf '\n步骤（从本脚本的 run_step 提取，共 %s 步；--c-only 不含前端阶段）:\n' \
+        "$STEP_COUNT"
+    grep -oE '^[[:space:]]*run_step "[^"]+"' "$0" |
+        sed 's/^[[:space:]]*run_step "/  - /; s/"$//'
+}
+
+# 从脚本自身提取全部步骤名（列表唯一真相源，不在这里抄一份名单）。
+read_step_names() {
+    STEP_NAMES=()
+    local step_name
+    while IFS= read -r step_name; do
+        STEP_NAMES+=("$step_name")
+    done < <(grep -oE '^[[:space:]]*run_step "[^"]+"' "$0" |
+        sed 's/^[[:space:]]*run_step "//; s/"$//')
+}
+
+# 列出可选步骤（`--only/--from` 无效时给用户可操作的信息，不用翻脚本猜）。
+list_available_steps() {
+    local step_name
+    read_step_names
+    printf 'available steps (%d, from this script'"'"'s run_step lines):\n' \
+        "${#STEP_NAMES[@]}" >&2
+    for step_name in "${STEP_NAMES[@]}"; do
+        printf '  - %s\n' "$step_name" >&2
+    done
+}
+
+# 子串测试：$1 是步骤名，$2 是用户给的子串（区分大小写，口径见文档头）。
+step_name_matches() {
+    case "$1" in
+        *"$2"*) return 0 ;;
+    esac
+    return 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --c-only) C_ONLY=1; shift ;;
+        --only|--from)
+            opt="$1"
+            if [ $# -lt 2 ]; then
+                echo "error: $opt needs a step name (or a substring of one)" >&2
+                exit 2
+            fi
+            if [ -z "$2" ]; then
+                echo "error: $opt needs a non-empty step name" >&2
+                exit 2
+            fi
+            if [ "$opt" = "--from" ]; then
+                if [ -n "$FROM_PAT" ]; then
+                    echo "error: --from given more than once (use one substring)" >&2
+                    exit 2
+                fi
+                FROM_PAT="$2"
+            else
+                # 逗号分隔多个（"clang-format, docs links"）：逐段去首尾空白后再入列表。
+                IFS=',' read -r -a _only_parts <<<"$2"
+                for _part in "${_only_parts[@]}"; do
+                    _part="${_part#"${_part%%[![:space:]]*}"}"
+                    _part="${_part%"${_part##*[![:space:]]}"}"
+                    if [ -z "$_part" ]; then
+                        echo "error: --only got an empty step name in: $2" >&2
+                        exit 2
+                    fi
+                    ONLY_PATS+=("$_part")
+                done
+            fi
+            shift 2
+            ;;
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        *) echo "error: unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+if [ "${#ONLY_PATS[@]}" -gt 0 ] && [ -n "$FROM_PAT" ]; then
+    # 同时给两者时语义有歧义（并集 / 交叠区间？），直接拒绝而不是偷偷选一种。
+    echo "error: --only and --from are mutually exclusive (run one selection mode per call)" >&2
+    exit 2
+fi
+if [ "${#ONLY_PATS[@]}" -gt 0 ] || [ -n "$FROM_PAT" ]; then
+    SELECTION=1
+fi
+# 选择器自身的校验：每个子串都必须至少命中一个步骤，否则报错并列出全部可选步骤。
+# 这一步在任何检查执行前完成——拼错的步骤名不该先跑完别的再失败。
+if [ "$SELECTION" -eq 1 ]; then
+    read_step_names
+    _pats=("${ONLY_PATS[@]}")
+    if [ -n "$FROM_PAT" ]; then
+        _pats=("$FROM_PAT")
+    fi
+    for _pat in "${_pats[@]}"; do
+        _hit=0
+        for _name in "${STEP_NAMES[@]}"; do
+            if step_name_matches "$_name" "$_pat"; then
+                _hit=1
+                break
+            fi
+        done
+        if [ "$_hit" -eq 0 ]; then
+            _flag="--only"
+            if [ -n "$FROM_PAT" ]; then
+                _flag="--from"
+            fi
+            printf 'error: %s matched no step: %s (steps are matched by substring)\n' \
+                "$_flag" "$_pat" >&2
+            list_available_steps
+            exit 2
+        fi
+    done
+fi
 
 START=$(date +%s)
-STEP=0
+STEP=0        # 实际执行（并计入汇总）的步数
+STEP_SEEN=0   # 本次调用走到的步数（含被跳过的；用于 --from 定位与 N/M 汇总）
+FROM_ARMED=0
+
+# 本步骤是否被 --only / --from 选中（只在 SELECTION=1 时被调用）。
+# `--from` 靠调用顺序惰性定位：走到第一个名字命中的步骤即"上膛"，此后全部选中——
+# 不需要预知步骤顺序，也不需要复制一份步骤序号表。
+step_selected() {
+    local name="$1" pat
+    if [ "${#ONLY_PATS[@]}" -gt 0 ]; then
+        for pat in "${ONLY_PATS[@]}"; do
+            step_name_matches "$name" "$pat" && return 0
+        done
+        return 1
+    fi
+    if [ "$FROM_ARMED" -eq 0 ] && step_name_matches "$name" "$FROM_PAT"; then
+        FROM_ARMED=1
+    fi
+    [ "$FROM_ARMED" -eq 1 ]
+}
+
+# 供汇总行使用的选择描述（`--only a,b` / `--from c`），避免在打印处再分支拼串。
+selection_desc() {
+    if [ -n "$FROM_PAT" ]; then
+        printf -- '--from %s' "$FROM_PAT"
+        return
+    fi
+    local joined="" pat
+    for pat in "${ONLY_PATS[@]}"; do
+        joined="${joined:+$joined,}$pat"
+    done
+    printf -- '--only %s' "$joined"
+}
 
 run_step() {
     local name="$1"
     shift
+    STEP_SEEN=$((STEP_SEEN + 1))
+    # 步骤选择的**唯一**实现点：29 条 `run_step "name" func` 调用逐行保持原样，
+    # 所以 `--help` 的 grep 提取与 scripts/tests/test_preflight_chaining.py 的
+    # 步骤清单审计都不受影响（#633 C7）。被跳过的步骤不占 STEP 计数——汇总里
+    # "all N checks passed" 的 N 才是真正执行过的步数。
+    if [ "$SELECTION" -eq 1 ] && ! step_selected "$name"; then
+        printf '[skip] %s\n' "$name"
+        return 0
+    fi
     STEP=$((STEP + 1))
     printf '[%d] %s\n' "$STEP" "$name"
     local t0
@@ -487,6 +653,24 @@ run_step "closeout entry (#617)" check_closeout
 run_step "issue create guard (#617)" check_issue_create
 if [ "$C_ONLY" -eq 0 ]; then
     run_step "frontend (type-check/lint/lint:css/test/gen:types)" check_frontend
+fi
+
+# 选择了步骤时，汇总必须同时给出「只跑了 N/M 步」——否则 `all N checks passed` 会被读成
+# 「整轮门禁全绿」。真正的 push 放行依据是**整轮**记录（gate.sh 带选择参数时不写槽位）。
+if [ "$SELECTION" -eq 1 ]; then
+    if [ "$STEP" -eq 0 ]; then
+        # 一步都没跑（例如 --c-only 与 --only 的交集为空）：0 步的 "all 0 checks passed"
+        # 是假绿，必须显式失败。
+        printf 'error: step selection matched no step in this run (c-only=%s, steps seen=%d)\n' \
+            "$C_ONLY" "$STEP_SEEN" >&2
+        printf 'hint: --c-only excludes the frontend phase; do not select it together with --c-only\n' >&2
+        exit 2
+    fi
+    printf 'preflight: all %d checks passed in %ss\n' "$STEP" "$(( $(date +%s) - START ))"
+    printf 'preflight: partial run — only %d/%d steps ran (selection: %s); the final gate' \
+        "$STEP" "$STEP_SEEN" "$(selection_desc)"
+    printf ' must be a FULL `./scripts/gate.sh preflight` (partial runs are not push evidence)\n'
+    exit 0
 fi
 
 printf 'preflight: all %d checks passed in %ss\n' "$STEP" "$(( $(date +%s) - START ))"

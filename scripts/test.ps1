@@ -28,6 +28,10 @@
 # 把 slow/perf 用例也发现出来（实测多 21 个）。
 #
 # 可重复传入多个目录（每片可能覆盖多个模块）。
+#
+# 实际运行一律带 --output-on-failure（#633 C1）：ctest 默认把用例输出吞掉，失败时
+# job log 只有 `***Failed` 与用例名、没有 gtest 断言；加上它才能让断言进 job log
+# （artifact 修好之前的第二道保险，供 ci-log.sh 的 job-log 回退路径用）。
 param(
     [ValidateSet('Release', 'Debug')]
     [string]$Config,
@@ -78,7 +82,7 @@ try {
     if ($dirList.Count -eq 0) { $dirList = @($null) }
 
     foreach ($dir in $dirList) {
-        $ctestArgs = @('--preset', $preset)
+        $ctestArgs = @('--preset', $preset, '--output-on-failure')
         if ($dir) { $ctestArgs += @('--test-dir', $dir) }
         if ($TestName) { $ctestArgs += @('-R', $TestName) }
         Write-Host "ctest $($ctestArgs -join ' ') (CTEST_PARALLEL_LEVEL=$env:CTEST_PARALLEL_LEVEL)"

@@ -14,11 +14,13 @@
 #   ./scripts/ci-log.sh --selftest                # 夹具自测（不联网、不需要 gh）
 #
 # 为什么（#618 复盘 / run 47146065653）：该 run 的 Windows `last-test-log-webui` /
-# `last-test-log-ctp-master` artifact 只有 **206 B**（170 B 的空壳 LastTest.log —— ctest 在
-# 跑用例前就退出），而同一 run 的 `last-test-log-linux` 是 376,692 B。旧版对「artifact
-# 存在但没有失败证据」打印 "no known error pattern" 后 **exit 0**（假成功），agent 只能
-# 手拉 14 MB 的 Windows job 日志（一次 100 s 超时、一次因缺 --allow-escape-sequences 失败）；
-# 失败用例名其实就在日志的 `The following tests FAILED:` 段。因此现在的判定是：
+# `last-test-log-ctp-master` artifact 只有 **206 B**（170 B 的空壳 LastTest.log —— 它被
+# 同 job 里跑在测试**之后**的 `Record shard test count` 的 `ctest -N` 覆盖了，见 #633 C1；
+# #597 当时猜的「ctest 在跑用例前就退出」是错的），而同一 run 的 `last-test-log-linux`
+# 是 376,692 B。旧版对「artifact 存在但没有失败证据」打印 "no known error pattern" 后
+# **exit 0**（假成功），agent 只能手拉 14 MB 的 Windows job 日志（一次 100 s 超时、一次
+# 因缺 --allow-escape-sequences 失败）；失败用例名其实就在日志的
+# `The following tests FAILED:` 段。因此现在的判定是：
 #   1) artifact 有失败证据（命中错误模式 / 失败用例段）→ 快路径（秒级，不拉大日志）；
 #   2) 每个失败 job 的**归属**单独判定（#618 审查）：证据 artifact 名能与 job 名对上
 #      （如 `last-test-log-webui` ↔ `Windows (webui)`）、或 artifact 只剩平台名且该平台

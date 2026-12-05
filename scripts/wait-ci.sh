@@ -8,6 +8,18 @@
 #
 # 用法:
 #   ./scripts/wait-ci.sh <pr-number>          # 等 PR checks（推荐；closeout §4）
+#                                             # **CI 绿后默认继续等 PR 合并**（#633 C3）：
+#                                             # 已 MERGED → 报 MERGED 并 exit 0；仍 OPEN 且
+#                                             # armed/CLEAN → 按 WAIT_CI_MERGE_INTERVAL 等一轮，
+#                                             # 未合并则重 arm 一次（gh pr merge --auto --squash）
+#                                             # 再等，仍不成给明确提示（exit 0，CI 本身是绿的）；
+#                                             # CLOSED 未合并 → exit 2；未 armed → 提示
+#                                             # closeout / 手动 arm（不静默 exit 0 让 agent
+#                                             # 以为已合并）；总时长仍受 WAIT_CI_TIMEOUT 约束
+#   ./scripts/wait-ci.sh --pr <n> --no-await-merge
+#                                             # 退回旧行为：CI 绿即 exit 0，不查合并态
+#                                             # （等价 WAIT_CI_AWAIT_MERGE=0；只想确认 CI 绿、
+#                                             # PR 之后手工处理时用）
 #   ./scripts/wait-ci.sh --sha <commit-sha>   # 等该 commit 的 ci.yml run（无 run 时 ~180s 失败）
 #   ./scripts/wait-ci.sh --run <run-id|url>   # 等指定 run（唯一允许等非 ci.yml workflow 的入口）
 #   ./scripts/wait-ci.sh --branch <branch>    # 等该分支的 ci.yml run（main 合并后用）
@@ -28,6 +40,11 @@
 #                                             # 然后再等绿色（见下方「为什么需要」）
 #   ./scripts/wait-ci.sh --status --pr <n>    # **单次快照**，立即返回：
 #                                             # 0 绿 / 1 红（打印失败 job）/ 2 无 run 或错误 / 3 仍在跑
+#                                             # 附加一行 PR 合并态（state=OPEN|MERGED|CLOSED /
+#                                             # armed=yes|no / merge_status=CLEAN|BLOCKED|…
+#                                             # / merged_at）；取数失败降级为 merge_state=unknown，
+#                                             # **不改变上面的退出码**（合并态只是附加信息）
+#                                             # #633 C3：有了这行就不用裸 `gh pr view` 轮询合并态
 #   ./scripts/wait-ci.sh --status --jobs --pr <n>
 #                                             # 同上的单次快照 + **逐 job 明细**（#618）：
 #                                             # name / status / conclusion / 起止耗时 /
@@ -53,6 +70,8 @@
 #   WAIT_CI_APPEAR_TIMEOUT    等 run 出现的超时秒数（默认 180；用于 --sha/--branch/--new-run）
 #   WAIT_CI_HEARTBEAT         心跳输出间隔秒数（默认 300；长时间等待时提示仍在等）
 #   WAIT_CI_WORKFLOW          按 commit/branch 解析 run 时只认的 workflow（默认 ci.yml）
+#   WAIT_CI_MERGE_INTERVAL    CI 绿后等 PR 合并的轮询间隔秒数（默认 90，落在 60–120 区间）
+#   WAIT_CI_AWAIT_MERGE       0 = 退回旧行为（CI 绿即 exit 0，不查合并态；同 --no-await-merge）
 #
 # 退出码: 0=全部通过, 1=有失败（--fail-on-cancel 时取消也算）, 2=超时/无 run/参数或环境错误,
 #         3=仅 --status 下：检查仍在跑（非失败；稍后再查一次即可）
@@ -76,6 +95,12 @@ FAIL_ON_CANCEL=0
 RERUN_FAILED=0   # --rerun-failed：等到 run 结束 → 只重跑失败 job → 继续等
 JOBS=0           # --jobs：逐 job 明细（--status 单次快照 / 等待模式失败时）
 NEW_RUN=0        # --new-run：只等目标 head commit 的 run（push 竞态）
+# --no-await-merge / WAIT_CI_AWAIT_MERGE=0：CI 绿即退出，不查 PR 合并态（#633 C3 逃生口）
+AWAIT_MERGE="${WAIT_CI_AWAIT_MERGE:-1}"
+# CI 绿后等合并的轮询间隔：独立于 INTERVAL —— INTERVAL 是 CI 自己的轮询节奏（60s），
+# 合并轮询要更密一点（#632 实测 CI 绿到合并只差 4m21s），默认 90s 落在复盘建议的 60–120。
+MERGE_INTERVAL="${WAIT_CI_MERGE_INTERVAL:-90}"
+REARMED=0        # 已重 arm 过一次（只重 arm 一次，避免超时前反复打扰 GitHub）
 SELFTEST=0
 SELFTEST_TMP=""
 # print_job_snapshot 写、run_verdict 读（省一次 API：快照已带 run 状态）
@@ -117,17 +142,56 @@ seq_get() {
     [ -n "$file" ] && cat "$dir/$file"
 }
 is_snapshot=0
+json_fields=""
 for a in "$@"; do
     case "$a" in
         *"\"RUN\""*) is_snapshot=1 ;;
     esac
 done
+# 取 --json 的值（`gh ... --json a,b` ）。pr view 有两类查询形态：合并态（state/
+# mergeStateStatus/autoMergeRequest/mergedAt）与 head sha（headRefOid），必须分流，
+# 否则合并态查询会拿到一个裸 sha（#633 C3 夹具）。
+prev=""
+for a in "$@"; do
+    case "$prev" in
+        --json) json_fields="$a" ;;
+    esac
+    prev="$a"
+done
+case ",$json_fields," in
+    *",autoMergeRequest,"*|*",mergeStateStatus,"*) pr_view_merge=1 ;;
+    *) pr_view_merge=0 ;;
+esac
 case "${1:-}/${2:-}" in
     repo/view)
         printf "%s\n" "${FAKE_GH_REPO:-owner/repo}"
         ;;
     pr/checks) seq_get prchecks ;;
-    pr/view) printf "%s\n" "${FAKE_GH_PR_HEAD:-0123456789abcdef}" ;;
+    pr/view)
+        if [ "$pr_view_merge" -eq 1 ]; then
+            # 合并态查询：三种夹具形态，优先级从高到低——
+            #   * FAKE_GH_MERGE_ERR：模拟取数失败（gh 报错 + 非 0），验证 unknown 降级
+            #   * 响应序列（seq_get prview_merge）：模拟「先 OPEN armed → 重 arm 后 MERGED」
+            #   * 单值环境变量（FAKE_GH_PR_STATE / _ARMED / _MERGE_STATUS / _MERGED_AT）
+            # 都没设时按 PR 已合并返回（多数夹具只关心 CI 结论）。
+            if [ -n "${FAKE_GH_MERGE_ERR:-}" ]; then
+                printf '%s\n' "$FAKE_GH_MERGE_ERR" >&2
+                exit 1
+            fi
+            if [ -d "${FAKE_GH_SEQ_DIR:?}/prview_merge" ]; then
+                seq_get prview_merge
+            else
+                printf '%s\t%s\t%s\t%s\n' \
+                    "${FAKE_GH_PR_STATE:-MERGED}" \
+                    "${FAKE_GH_PR_ARMED:-yes}" \
+                    "${FAKE_GH_PR_MERGE_STATUS:-CLEAN}" \
+                    "${FAKE_GH_PR_MERGED_AT:--}"
+            fi
+        else
+            printf "%s\n" "${FAKE_GH_PR_HEAD:-0123456789abcdef}"
+        fi
+        ;;
+    pr/merge) printf "%s\n" "${FAKE_GH_MERGE_OUT:-auto-merge enabled}"; exit "${FAKE_GH_MERGE_RC:-0}" ;;
     pr/list) seq_get prlist ;;
     run/list) seq_get runlist ;;
     run/view)
@@ -198,6 +262,9 @@ selftest_wait_ci() {
             export WAIT_CI_APPEAR_TIMEOUT="${SELFTEST_APPEAR_TIMEOUT:-3}"
             export WAIT_CI_TIMEOUT="${SELFTEST_TIMEOUT:-12}"
             export WAIT_CI_HEARTBEAT="${SELFTEST_HEARTBEAT:-2}"
+            # 合并等待间隔也要能被 selftest 压到 1s：默认 90s 会让「等一轮 → 重 arm」
+            # 的用例真的挂 3 分钟（#633 C3）。
+            export WAIT_CI_MERGE_INTERVAL="${SELFTEST_MERGE_INTERVAL:-1}"
             "$SCRIPT" "$@"
         ) >"$tmp/out" 2>"$tmp/err"
         rc=$?
@@ -379,6 +446,34 @@ EOF
     _want_call "run list --commit bbb222bbb222bbb222bbb222bbb222bbb222bbb2 --workflow ci.yml"
     _end
 
+    # ---- C3 × --new-run：CI 绿后也必须查合并态（不走 wait_pr 的那条路径）----
+    #
+    # `--pr --new-run` 是「刚 push 完」的常规用法（AGENTS §五 / closeout §4），它走
+    # wait_new_run→wait_run_for_sha→wait_run，**不经过 wait_pr**。若合并等待只挂在 wait_pr
+    # 上，这条最常用的路径就会绕过它——正是 #632「CI 绿即以为收工」的形态（#633 C3）。
+    # 这里钉住「绿了之后确实发出了合并态查询」：夹具给 OPEN+未 armed，走 await_pr_merge
+    # 的「未 armed」终态——它不空等、不重 arm，但必须先把状态读出来并明说「还没合并」。
+    _begin "--new-run --pr also checks the merge state"
+    export FAKE_GH_PR_HEAD="bbb222bbb222bbb222bbb222bbb222bbb222bbb2"
+    : >"$tmp/empty4"
+    _resp runlist 001 <"$tmp/empty4"
+    _resp runlist 002 <"$tmp/empty4"
+    printf '778\n' >"$tmp/rid778"
+    _resp runlist 003 <"$tmp/rid778"
+    _resp runview 001 <<'EOF'
+completed	success	Linux (GCC Release)=success
+EOF
+    # OPEN + 未 armed → await_pr_merge 的「未 armed」终态（不空等、不重 arm）
+    export FAKE_GH_PR_STATE="OPEN"
+    export FAKE_GH_PR_ARMED="no"
+    _wrun --pr 619 --new-run
+    unset FAKE_GH_PR_STATE FAKE_GH_PR_ARMED
+    _want_rc 0
+    _want_out "found run 778"
+    _want_out "the PR is NOT merged"
+    _want_call "pr view 619 --json state,mergeStateStatus,autoMergeRequest,mergedAt"
+    _end
+
     # ---- --new-run --status：head 的 run 还没出现 → 2（不猜旧 run）----------
     _begin "--status --new-run with no run yet"
     export FAKE_GIT_REMOTE_SHA="ccc333ccc333ccc333ccc333ccc333ccc333ccc3"
@@ -414,6 +509,209 @@ EOF
     _want_err "hint: ./scripts/ci-log.sh 47146065653"
     _end
 
+    # ==== #633 C3：CI 绿 ≠ 已合并，--pr 的合并等待状态机 / --status 的 merge_state ====
+    #
+    # 夹具用「一次 pr checks 绿 + prview_merge 响应序列」模拟状态推进；合并轮询间隔被
+    # _wrun 压到 SELFTEST_MERGE_INTERVAL=1s，所以以下用例都在秒级完成。
+
+    # ---- C3-1：先 OPEN armed → 等一轮 → 重 arm → 后续 MERGED → exit 0 ----------
+    _begin "PR merge: open+armed -> re-arm -> merged"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    _resp prview_merge 002 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    _resp prview_merge 003 <<'EOF'
+MERGED	yes	UNKNOWN	2026-12-05T08:52:14Z
+EOF
+    _wrun --pr 632
+    _want_rc 0
+    _want_out "PR #632 MERGED"
+    _want_out "auto-merge re-armed on PR #632"
+    _want_call "pr merge 632 --auto --squash"
+    _end
+
+    # ---- C3-2：首次查询就是 MERGED → 立即 exit 0（不等、不重 arm）------------
+    _begin "PR merge: already merged -> immediate exit 0"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-05T08:52:14Z
+EOF
+    _wrun --pr 632
+    _want_rc 0
+    _want_out "PR #632 MERGED"
+    _want_no_call "pr merge"
+    _end
+
+    # ---- C3-3：CLOSED 未合并 → 非 0（要 2）------------------------------------
+    _begin "PR merge: closed without merging -> exit 2"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+CLOSED	no	CLEAN	-
+EOF
+    _wrun --pr 632
+    _want_rc 2
+    _want_err "PR #632 is CLOSED without merging"
+    _end
+
+    # ---- C3-4：--no-await-merge 退回旧行为（CI 绿立即 0，不查合并态）----------
+    _begin "PR merge: --no-await-merge keeps the old behavior"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _wrun --pr 632 --no-await-merge
+    _want_rc 0
+    _want_out "CI green: PR #632"
+    _want_no_out "MERGED"
+    _want_no_call "--json state,mergeStateStatus"
+    _end
+
+    # ---- C3-4b：WAIT_CI_AWAIT_MERGE=0 与旗标等价 ------------------------------
+    _begin "PR merge: WAIT_CI_AWAIT_MERGE=0 keeps the old behavior"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    # _wrun 内层已显式导出合并间隔等变量，这里用子 shell 追加逃生口再调它。
+    WAIT_CI_AWAIT_MERGE=0 _wrun --pr 632
+    _want_rc 0
+    _want_out "CI green: PR #632"
+    _want_no_call "--json state,mergeStateStatus"
+    _end
+
+    # ---- C3-5：OPEN 但未 armed → 提示且不静默、不重 arm、不空等、exit 0 --------
+    _begin "PR merge: open but auto-merge not armed -> hint, no re-arm"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    # 未 armed 是终态：一次查询就下结论（不重 arm —— 授权 manual 的票不许被改成 auto）。
+    _resp prview_merge 001 <<'EOF'
+OPEN	no	BLOCKED	-
+EOF
+    _wrun --pr 632
+    _want_rc 0
+    _want_out "auto-merge is NOT armed"
+    _want_out "the PR is NOT merged"
+    _want_no_call "pr merge"
+    _end
+
+    # ---- C3-6：armed + BLOCKED → 等一轮 → 重 arm → 仍不合 → 明确提示 ----------
+    _begin "PR merge: armed+blocked never merges -> re-arm then give up with a hint"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	yes	BLOCKED	-
+EOF
+    _resp prview_merge 002 <<'EOF'
+OPEN	yes	BLOCKED	-
+EOF
+    _resp prview_merge 003 <<'EOF'
+OPEN	yes	BLOCKED	-
+EOF
+    _wrun --pr 632
+    _want_rc 0
+    _want_out "auto-merge re-armed on PR #632"
+    _want_out "is still NOT merged"
+    _end
+
+    # ---- C3-7：合并态取数失败 → merge_state=unknown 降级、不影响 CI 结论 ------
+    _begin "PR merge: unreadable merge state degrades to unknown"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    export FAKE_GH_MERGE_ERR="could not resolve to a PullRequest"
+    _wrun --pr 632
+    unset FAKE_GH_MERGE_ERR
+    _want_rc 0
+    _want_out "CI green: PR #632"
+    _want_err "merge_state=unknown"
+    _end
+
+    # ---- C3-8：--status --pr 输出 merge_state，退出码仍是 CI 结论 -------------
+    _begin "--status --pr prints merge_state without changing the exit code"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    _wrun --status --pr 633
+    _want_rc 0
+    _want_out "merge_state=OPEN armed=yes merge_status=CLEAN"
+    _end
+
+    # ---- C3-9：--status --pr 红时 merge_state 仍打印、退出码仍是 1 ------------
+    _begin "--status --pr failed keeps rc=1 and still prints merge_state"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	fail	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	UNKNOWN	2026-12-05T08:52:14Z
+EOF
+    _wrun --status --pr 633
+    _want_rc 1
+    _want_out "merge_state=MERGED"
+    _end
+
+    # ---- C3-10：--status --pr 取不到合并态 → merge_state=unknown、退出码不变 --
+    _begin "--status --pr degrades merge_state to unknown"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    export FAKE_GH_MERGE_ERR="HTTP 502"
+    _wrun --status --pr 633
+    unset FAKE_GH_MERGE_ERR
+    _want_rc 0
+    _want_out "merge_state=unknown"
+    _end
+
+    # ---- C3-11：重 arm 失败不当终态（继续等，下一轮 MERGED 仍能 exit 0）-------
+    _begin "PR merge: re-arm failure is not terminal"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    _resp prview_merge 002 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    _resp prview_merge 003 <<'EOF'
+MERGED	yes	UNKNOWN	2026-12-05T08:52:14Z
+EOF
+    export FAKE_GH_MERGE_RC=1
+    _wrun --pr 632
+    unset FAKE_GH_MERGE_RC
+    _want_rc 0
+    _want_err "re-arm of PR #632 failed"
+    _want_out "PR #632 MERGED"
+    _end
+
+    # ---- C3-12：合并等待仍受总超时约束（不新造超时机制，走 check_timeout）----
+    # 总超时压到 1s、合并间隔 1s：第一轮 sleep 之后第二轮必然越过 check_timeout，
+    # 必须以 exit 2 被超时打断，而不是一路走到「重 arm 后放弃」或无限等下去。
+    # 超时阈值必须 < 2s：否则「等一轮→重 arm→再等→放弃」的路径会先于超时触发
+    # （本函数第二轮就重 arm、第三轮放弃），用例会变成对机器速度的赌注。
+    _begin "PR merge: wait respects the total timeout"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	yes	CLEAN	-
+EOF
+    SELFTEST_TIMEOUT=1 SELFTEST_MERGE_INTERVAL=1 _wrun --pr 632
+    _want_rc 2
+    _want_err "timeout after"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
         return 1
@@ -434,6 +732,7 @@ while [ $# -gt 0 ]; do
         --status) STATUS=1; shift ;;
         --jobs) JOBS=1; shift ;;
         --new-run) NEW_RUN=1; shift ;;
+        --no-await-merge) AWAIT_MERGE=0; shift ;;
         --rerun-failed) RERUN_FAILED=1; shift ;;
         -*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
@@ -474,16 +773,21 @@ if [ "$NEW_RUN" -eq 1 ] && [ "$RERUN_FAILED" -eq 1 ]; then
     exit 2
 fi
 
-for name in INTERVAL TIMEOUT APPEAR_TIMEOUT HEARTBEAT; do
+for name in INTERVAL TIMEOUT APPEAR_TIMEOUT HEARTBEAT MERGE_INTERVAL; do
     value="${!name}"
     case "$value" in
         ''|*[!0-9]*) echo "error: $name must be an integer (got: $value)" >&2; exit 2 ;;
     esac
 done
-if [ "$INTERVAL" -lt 1 ] || [ "$HEARTBEAT" -lt 1 ]; then
-    echo "error: interval/heartbeat must be >= 1" >&2
+if [ "$INTERVAL" -lt 1 ] || [ "$HEARTBEAT" -lt 1 ] || [ "$MERGE_INTERVAL" -lt 1 ]; then
+    echo "error: interval/heartbeat/merge_interval must be >= 1" >&2
     exit 2
 fi
+# AWAIT_MERGE 只认 0/1：拼错（如 "false"）时静默当默认 1 会让人以为逃生口生效了。
+case "$AWAIT_MERGE" in
+    0|1) ;;
+    *) echo "error: WAIT_CI_AWAIT_MERGE must be 0 or 1 (got: $AWAIT_MERGE)" >&2; exit 2 ;;
+esac
 
 GH_BIN="${GH:-gh}"
 if ! command -v "$GH_BIN" >/dev/null 2>&1; then
@@ -682,6 +986,144 @@ fetch_pr_checks() {
         --jq '.[] | [.name,.bucket,.link] | @tsv' 2>/dev/null)" || PR_CHECKS_RC=$?
 }
 
+# ---- PR 合并态（#633 C3）：CI 绿 ≠ 已合并 --------------------------------------
+#
+# 取证（#632）：CI 16:47:53 绿、auto-merge 07:37 已 armed、mergeStateStatus=CLEAN，
+# 之后 4 分 21 秒里 PR 没有真的合并；手工重跑 `gh pr merge --auto --squash` 后 16:52:14
+# 立即合并。也就是说「CI 绿」这个信号不足以让 agent 收工，而 `--status` 又不提供合并态，
+# 等待期只能裸 `gh pr view` 轮询（6 次）。
+# 这两个函数是本脚本对合并态的唯一取数入口：等待模式与 --status 共用，避免两套实现漂移
+# （与 fetch_pr_checks 同一惯例）。
+# 字段实测可用（gh 2.x）：state / mergeStateStatus / autoMergeRequest / mergedAt，
+# autoMergeRequest 非空 ⇔ auto-merge 已 armed（mergeMethod=SQUASH）。
+
+# 读一次 PR 合并态，写全局 PR_STATE / PR_ARMED / PR_MERGE_STATUS / PR_MERGED_AT。
+# 取数失败返回 1：调用方**必须**降级（merge_state=unknown），不得让它改变 CI 结论——
+# 合并态是附加信息（--status 的退出码口径不变）。
+fetch_pr_merge_state() { # <pr>
+    local pr="$1" raw
+    PR_STATE=""
+    PR_ARMED=""
+    PR_MERGE_STATUS=""
+    PR_MERGED_AT=""
+    raw="$("$GH_BIN" pr view "$pr" --json state,mergeStateStatus,autoMergeRequest,mergedAt \
+        --jq '[.state, (if .autoMergeRequest == null then "no" else "yes" end), (.mergeStateStatus // "-"), (.mergedAt // "-")] | @tsv' \
+        2>/dev/null)" || return 1
+    [ -n "$raw" ] || return 1
+    IFS=$'\t' read -r PR_STATE PR_ARMED PR_MERGE_STATUS PR_MERGED_AT <<<"$raw"
+    [ -n "$PR_STATE" ] || return 1
+    return 0
+}
+
+# --status --pr 的合并态附加行（B 项）。**不返回非 0**：合并态只打印，不改退出码。
+print_pr_merge_state() { # <pr>
+    local pr="$1"
+    if ! fetch_pr_merge_state "$pr"; then
+        printf 'wait-ci: PR #%s merge_state=unknown (cannot read the merge state; CI verdict above still holds)\n' "$pr"
+        return 0
+    fi
+    printf 'wait-ci: PR #%s merge_state=%s armed=%s merge_status=%s merged_at=%s\n' \
+        "$pr" "$PR_STATE" "$PR_ARMED" "$PR_MERGE_STATUS" "$PR_MERGED_AT"
+    return 0
+}
+
+# 重 arm 一次。为什么重 arm 而不是只等：GitHub 的 auto-merge 偶尔不触发（#632 实证），
+# 而重跑一条 `gh pr merge --auto --squash` 是幂等且立即生效的。失败不当作终态——
+# PR 可能恰好已合并（gh 会报 already merged），下一轮复查会拿到 MERGED。
+rearm_pr() { # <pr>
+    local pr="$1" out rc
+    printf 'wait-ci: PR #%s still open after %ss; re-arming auto-merge once...\n' "$pr" "$MERGE_INTERVAL" >&2
+    out="$("$GH_BIN" pr merge "$pr" --auto --squash 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf 'wait-ci: re-arm of PR #%s failed (exit %s): %s\n' \
+            "$pr" "$rc" "$(printf '%s' "$out" | head -n 1)" >&2
+        return 0
+    fi
+    echo "wait-ci: auto-merge re-armed on PR #$pr"
+    return 0
+}
+
+# CI 绿之后等 PR 真正合并（#633 C3，--pr 的默认行为）。
+#
+# 为什么需要：CI 绿只是 required check 通过，不等于 PR 已合并。auto-merge 的触发由 GitHub
+# 侧完成，偶尔不触发（#632 实测：armed + CLEAN 但 4m21s 未合并，重 arm 后立即合并）。旧行为
+# 在这里 `exit 0`，agent 于是以为收工完成、去关票（正是反模式「PR 未合并就关 issue」）。
+#
+# 状态机（每次轮询重新取合并态）：
+#   MERGED            → 报 MERGED 并 exit 0
+#   CLOSED 未合并     → exit 2（该 PR 线路已废，等下去没有意义）
+#   OPEN + 未 armed   → 提示 closeout / 手动 arm，exit 0（**不重 arm 未 armed 的 PR**：
+#                       授权 manual 的票故意不 arm，脚本无权替用户改成 auto）
+#   OPEN + armed      → 等 MERGE_INTERVAL → 仍未合并则重 arm 一次 → 再等 → 仍不成给明确提示
+# 总时长仍由 check_timeout 约束（WAIT_CI_TIMEOUT），不新造超时机制；取数失败按 unknown
+# 降级退出 0（合并态是附加信息，读不到不该把绿的 CI 判成失败）。
+await_pr_merge() { # <pr>（每个终态都用 exit，故无返回值）
+    local pr="$1" waits=0 unknown=0
+    # 逃生口：只想确认 CI 绿、PR 之后手工处理时退回旧语义（#633 AC）。
+    if [ "$AWAIT_MERGE" -eq 0 ]; then
+        echo "CI green: PR #$pr"
+        exit 0
+    fi
+    while :; do
+        if ! fetch_pr_merge_state "$pr"; then
+            # 单次取数失败不算终态（gh 偶发超时/限流）：容忍 3 次再降级退出。
+            unknown=$((unknown + 1))
+            if [ "$unknown" -lt 3 ]; then
+                echo "wait-ci: cannot read the merge state of PR #$pr (attempt $unknown/3); retrying..." >&2
+                check_timeout
+                sleep "$MERGE_INTERVAL"
+                continue
+            fi
+            echo "CI green: PR #$pr"
+            echo "wait-ci: PR #$pr merge_state=unknown (cannot read the merge state); CI is green but the merge is NOT verified" >&2
+            echo "hint: gh pr view $pr --json state,mergeStateStatus  # confirm the merge, or rerun wait-ci" >&2
+            exit 0
+        fi
+        unknown=0
+        case "$PR_STATE" in
+            MERGED)
+                echo "CI green: PR #$pr"
+                echo "PR #$pr MERGED (merged_at=$PR_MERGED_AT)"
+                exit 0
+                ;;
+            CLOSED)
+                echo "wait-ci: PR #$pr is CLOSED without merging (merged_at=$PR_MERGED_AT)" >&2
+                echo "hint: the CI checks were green but nothing merged; reopen the PR or open a new one" >&2
+                exit 2
+                ;;
+        esac
+        # ---- 以下都是 OPEN ----
+        if [ "$PR_ARMED" != "yes" ]; then
+            # 未 armed 就是终态：**不重 arm**（授权 manual / --no-merge 的票故意不 arm，
+            # 本脚本无权替用户改成 auto），也**不空等**（manual 票的人审可能几小时，等下去
+            # 只会吃掉一个 WAIT_CI_TIMEOUT）。状态行走 stdout，提示走 stderr——状态行必须让
+            # agent 一眼看到「还没合并」，否则就是 #632 那个「以为收工」的形态。
+            echo "CI green: PR #$pr"
+            echo "wait-ci: PR #$pr is open but auto-merge is NOT armed (merge_status=$PR_MERGE_STATUS); the PR is NOT merged"
+            echo "hint: arm it with ./scripts/closeout.sh (authorization=auto), or manually: gh pr merge $pr --auto --squash" >&2
+            exit 0
+        elif [ "$waits" -ge 1 ] && [ "$REARMED" -eq 0 ]; then
+            # 已等过一轮仍未合并 —— 重 arm 一次（#632 的实证修法）。只在「曾经 armed」时才
+            # 重 arm，避免替 manual 授权的票改合并策略。
+            rearm_pr "$pr"
+            REARMED=1
+        elif [ "$waits" -ge 2 ]; then
+            # 重 arm 后仍没合并：给明确提示而不是空等，也不再无限重试。状态行仍走 stdout。
+            echo "CI green: PR #$pr"
+            echo "wait-ci: PR #$pr is still NOT merged after ${waits} wait round(s) + one re-arm (merge_status=$PR_MERGE_STATUS)"
+            echo "hint: required reviews/checks may still be pending, or GitHub auto-merge is wedged; merge manually: gh pr merge $pr --squash" >&2
+            exit 0
+        fi
+        check_timeout
+        printf 'wait-ci: CI is green but PR #%s is still open (state=%s armed=%s merge_status=%s); waiting %ss for the merge...\n' \
+            "$pr" "$PR_STATE" "$PR_ARMED" "$PR_MERGE_STATUS" "$MERGE_INTERVAL"
+        sleep "$MERGE_INTERVAL"
+        maybe_heartbeat
+        waits=$((waits + 1))
+    done
+}
+
 wait_pr() {
     local pr="$1"
     while :; do
@@ -745,8 +1187,9 @@ wait_pr() {
                     [ "$summary_changed" -eq 1 ] &&
                         echo "wait-ci: only superseded checks remain; waiting for the newer run's checks..." >&2
                 else
-                    echo "CI green: PR #$pr"
-                    exit 0
+                    # CI 绿后默认继续等 PR 合并（#633 C3）；--no-await-merge /
+                    # WAIT_CI_AWAIT_MERGE=0 时 await_pr_merge 内部立即按旧行为 exit 0。
+                    await_pr_merge "$pr"
                 fi
             fi
         fi
@@ -790,6 +1233,15 @@ wait_run() {
                 case "$conclusion" in
                     success)
                         echo "CI green: run $run_id"
+                        # CI 绿 ≠ 已合并（#633 C3）。`--pr --new-run` 是「刚 push 完」的常规
+                        # 用法（AGENTS §五、closeout §4/§8 都这么推荐），而它走的是
+                        # wait_new_run→wait_run_for_sha→wait_run 这条链，**不经过 wait_pr**。
+                        # 若只在 wait_pr 里做合并等待，最常用的这条路径就会绕过它——正是 C3
+                        # 要消灭的形态。故成功终态在这里按 MODE 续走合并等待；`--run`/`--sha`
+                        # 没有 PR 概念、`--branch` 也不绑定 PR，均保持「绿即返回」。
+                        if [ "$MODE" = "pr" ] && [ "$AWAIT_MERGE" -eq 1 ]; then
+                            await_pr_merge "$TARGET"
+                        fi
                         exit 0
                         ;;
                     cancelled)
@@ -1151,7 +1603,14 @@ if [ "$STATUS" = "1" ]; then
         exit 2
     fi
     status_once
-    exit $?
+    status_rc=$?
+    # --status --pr 附加一行 PR 合并态（#633 C3 B 项）：agent 不必再裸 `gh pr view` 轮询。
+    # 合并态只是附加信息，**不改变上面的退出码**（0 绿 / 1 红 / 2 错误 / 3 仍在跑）；
+    # 取数失败在 print_pr_merge_state 里降级成 merge_state=unknown。
+    if [ "$MODE" = "pr" ]; then
+        print_pr_merge_state "$TARGET"
+    fi
+    exit "$status_rc"
 fi
 
 if [ "$RERUN_FAILED" = "1" ]; then

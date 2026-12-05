@@ -24,6 +24,11 @@
 # --exclude（#608）：分片时要把集成冒烟剔出去（它 spawn 跨片 exe，由独立的
 # linux-smoke job 跑）。不能用 --test-name 表达「除 X 外全部」——ctest 走 POSIX
 # ERE、不支持负向前瞻，会静默匹配不到任何用例造成假绿。
+#
+# 实际运行一律带 --output-on-failure（#633 C1）：ctest 默认把用例输出吞掉，失败时
+# job log 只有 `***Failed` 与用例名、没有 gtest 断言；加上它才能让断言进 job log
+# （artifact 修好之前的第二道保险，供 ci-log.sh 的 job-log 回退路径用）。--list
+# （ctest -N）不加：它只列用例名，不需要失败输出。
 
 set -euo pipefail
 
@@ -168,7 +173,7 @@ fi
 : "${CTEST_PARALLEL_LEVEL:=4}"
 export CTEST_PARALLEL_LEVEL
 
-echo "ctest ${CTEST_ARGS[*]} (CTEST_PARALLEL_LEVEL=$CTEST_PARALLEL_LEVEL)"
+echo "ctest ${CTEST_ARGS[*]} --output-on-failure (CTEST_PARALLEL_LEVEL=$CTEST_PARALLEL_LEVEL)"
 if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
     # 多个 --test-dir：逐个跑，任一失败即整体失败（分片语义）。
     # 注意 CTEST_ARGS 里已有 --preset，与 --test-dir 同时传是**有意**的（label 过滤）。
@@ -177,12 +182,12 @@ if [ ${#RUN_DIR_ARGS[@]} -gt 0 ]; then
     i=0
     while [ $i -lt ${#RUN_DIR_ARGS[@]} ]; do
         dir="${RUN_DIR_ARGS[$((i+1))]}"
-        echo "=== ctest ${CTEST_ARGS[*]} --test-dir $dir ==="
+        echo "=== ctest ${CTEST_ARGS[*]} --output-on-failure --test-dir $dir ==="
         # 不能用 `if ! ctest; then rc=$?` —— 取反后 $? 恒为 0，失败会被吞掉。
         # 先直接调用再判退出码。
-        ctest "${CTEST_ARGS[@]}" --test-dir "$dir" || rc=1
+        ctest "${CTEST_ARGS[@]}" --output-on-failure --test-dir "$dir" || rc=1
         i=$((i+2))
     done
     exit "$rc"
 fi
-ctest "${CTEST_ARGS[@]}"
+ctest "${CTEST_ARGS[@]}" --output-on-failure

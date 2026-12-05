@@ -350,18 +350,14 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      # 跑本片的测试。--preset 不能省：只用 --test-dir 会绕过 test-fast-base 的
-      # label=fast 过滤，把 slow/perf 用例也发现出来（实测多 21 个，#597 spec P1）。
-      - name: C++ Tests (shard)
-        shell: pwsh
-        run: |
-          # test.ps1 -TestDir 是 [string[]]：传**目录**数组（它内部逐个跑 ctest，
-          # 因为 ctest 一次只接受一个 --test-dir；任一目录红即整体红）。
-          $dirs = "${{ matrix.dirs }}".Split(",") | ForEach-Object { "build/windows/x86_64/Release/$_" }
-          Write-Output "shard ${{ matrix.name }} test dirs: $($dirs -join ' ')"
-          .\scripts\test.ps1 -TestDir $dirs
-
-      # 各片测试计数（供聚合对账：求和应等于全量，不等 = 漏片）
+      # 各片测试计数（供聚合对账：求和应等于全量，不等 = 漏片）。
+      #
+      # ⚠ 必须在 `C++ Tests (shard)` **之前**跑（#633 C1）：`ctest -N` 会在该 build
+      # 目录的 Testing/Temporary/ 下**重写 LastTest.log** —— 本机实测把正常日志覆盖成
+      # 只剩 Start/End 两行的 121 字节空壳。若它跑在测试之后，`Upload test log on
+      # failure` 传上去的就是这个空壳，失败证据链断裂（#633 实际踩到：206 B artifact
+      # 里只有 170 B 的空壳 LastTest.log）。
+      # `ctest -N` 只列用例名、与测试结果无依赖，故 `if: always()` 保持原样即可。
       - name: Record shard test count
         if: always()
         continue-on-error: true
@@ -376,6 +372,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path .cache/ci-stats | Out-Null
           "shard=${{ matrix.name }} tests=$total" | Add-Content .cache/ci-stats/shard-count.txt
 
+      # 跑本片的测试。--preset 不能省：只用 --test-dir 会绕过 test-fast-base 的
+      # label=fast 过滤，把 slow/perf 用例也发现出来（实测多 21 个，#597 spec P1）。
+      - name: C++ Tests (shard)
+        shell: pwsh
+        run: |
+          # test.ps1 -TestDir 是 [string[]]：传**目录**数组（它内部逐个跑 ctest，
+          # 因为 ctest 一次只接受一个 --test-dir；任一目录红即整体红）。
+          $dirs = "${{ matrix.dirs }}".Split(",") | ForEach-Object { "build/windows/x86_64/Release/$_" }
+          Write-Output "shard ${{ matrix.name }} test dirs: $($dirs -join ' ')"
+          .\scripts\test.ps1 -TestDir $dirs
+
       - name: Upload shard count
         if: always()
         uses: actions/upload-artifact@v4
@@ -386,7 +393,12 @@ jobs:
           retention-days: 30
 
       # 失败时上传**完整**诊断（#597）：只传 LastTest.log 不够 —— 实测某片失败时该
-      # 文件只有 170 字节的空壳（ctest 在跑测试前就退出，没写用例结果），完全无法定位。
+      # 文件只有 170 字节的空壳，完全无法定位。
+      #
+      # 那个 170 B 空壳的真实成因是 `Record shard test count` 的 `ctest -N` 覆盖了
+      # LastTest.log（#633 C1 本机复现：正常日志被重写成只剩 Start/End 两行的 121 B），
+      # **不是** #597 当时猜的「ctest 在跑测试前就退出」。修复方式是那个 count 步移到
+      # `C++ Tests (shard)` 之前（本文件上方），不是放宽这里。
       # 因此额外把 ctest 的完整输出与 Testing/Temporary 整个目录都收上来。
       - name: Upload test log on failure
         if: failure()

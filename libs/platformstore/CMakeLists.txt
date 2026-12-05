@@ -39,6 +39,9 @@ foreach(testfile ${PLATFORMSTORE_TESTS})
     dz_add_test(dzplatformstore_${testname}
         SOURCES ${testfile} tests/test_main.cpp
         LABELS fast)
+    # dztest_support 之所以能给叶子库测试链：它是 INTERFACE target、只 target_include_directories
+    # （见 libs/core/CMakeLists.txt），只提供 libs/core/tests 的 include 路径，不含任何链接依赖
+    # ——不会把 dzcore 的 Boost::process PUBLIC 依赖拖进本库测试（#633 C6）。
     target_link_libraries(dzplatformstore_${testname} PRIVATE
-        dzplatformstore GTest::gtest)
+        dzplatformstore dztest_support GTest::gtest)
 endforeach()

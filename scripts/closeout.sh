@@ -324,6 +324,14 @@ FAKE_GIT
         echo "selftest FAIL [create/merge 顺序或参数不对]" >&2
         fails=$((fails + 1))
     fi
+    # #633 C3：授权 auto 的票，next 文案要说明 wait-ci 默认等到合并（否则 agent 会以为
+    # 「CI 绿」就等于这个 PR 已合并）。
+    if grep -q "等 CI + 合并" "$tmp/out" && grep -q "默认等到 PR 真合并" "$tmp/out"; then
+        echo "selftest ok [next 文案说明 wait-ci 默认等到合并]"
+    else
+        echo "selftest FAIL [next 文案必须说明 wait-ci 默认等到合并]" >&2
+        fails=$((fails + 1))
+    fi
 
     # ---- --no-merge / manual 授权：只建 PR 不 arm（AC）------------------------
     SE_ISSUE_JSON="issue-auto.json"
@@ -333,6 +341,13 @@ FAKE_GIT
     SE_ISSUE_JSON="issue-manual.json"
     _se_write_markers
     _se_case "manual 授权 → 只建 PR 不 arm" 0 1 1 0 "${PR_ARGS[@]}"
+    # #633 C3：未 arm 的票等下去只会空等到 WAIT_CI_TIMEOUT，文案必须给逃生口。
+    if grep -q -- "--no-await-merge" "$tmp/out"; then
+        echo "selftest ok [manual 授权 next 文案给 --no-await-merge]"
+    else
+        echo "selftest FAIL [manual 授权 next 文案必须给 --no-await-merge]" >&2
+        fails=$((fails + 1))
+    fi
 
     # 新建 PR 但 arm 失败（pr-create exit 4）：PR 已创建、回显编号、不再重复 arm。
     SE_ISSUE_JSON="issue-auto.json"
@@ -819,6 +834,13 @@ else
 fi
 echo "  closeout comment file: ${CLOSE_COMMENT_FILE:-<未提供>}"
 echo "  next:"
-echo "    1) 等 CI/合并：./scripts/wait-ci.sh --pr ${PR_NUMBER:-<pr>}（后台作业启动，别阻塞会话）"
+# #633 C3：`wait-ci.sh --pr` 现在默认「CI 绿后继续等 PR 合并」。授权 manual / --no-merge
+# 的票根本没 arm auto-merge，等下去只会空等到 WAIT_CI_TIMEOUT——那种场景显式给
+# --no-await-merge（CI 绿即返回），否则 agent 会给自己的收尾多等一个总超时。
+if [ "$AUTHORIZATION" = "manual" ] || [ "$NO_MERGE" -eq 1 ]; then
+    echo "    1) 等 CI：./scripts/wait-ci.sh --pr ${PR_NUMBER:-<pr>} --no-await-merge（后台作业启动，别阻塞会话；本票未 arm，不会自动合并）"
+else
+    echo "    1) 等 CI + 合并：./scripts/wait-ci.sh --pr ${PR_NUMBER:-<pr>}（默认等到 PR 真合并；后台作业启动，别阻塞会话）"
+fi
 echo "    2) 合并后关票（先评论后关闭）：gh issue comment $ISSUE --body-file <关闭评论>"
 echo "       gh issue close $ISSUE --reason completed"
