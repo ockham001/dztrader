@@ -3,6 +3,7 @@
 #
 # 用法:
 #   ./scripts/ci-log.sh <run-id|run-url>          # 自动找失败 job；先试 artifact，再回退 job 日志
+#   ./scripts/ci-log.sh --run <run-id|run-url>    # 同上（显式形态，便于脚本化/提示语引用）
 #   ./scripts/ci-log.sh --job <job-id>            # 直接分析指定 job
 #   ./scripts/ci-log.sh <run-id> --json           # 机器可读（run/job/失败 step/命中行），供 agent 消费
 #   ./scripts/ci-log.sh <run-id> --print-full     # 额外打印完整日志
@@ -19,10 +20,14 @@
 # 手拉 14 MB 的 Windows job 日志（一次 100 s 超时、一次因缺 --allow-escape-sequences 失败）；
 # 失败用例名其实就在日志的 `The following tests FAILED:` 段。因此现在的判定是：
 #   1) artifact 有失败证据（命中错误模式 / 失败用例段）→ 快路径（秒级，不拉大日志）；
-#   2) artifact 缺失 / 过小（< CI_LOG_MIN_ARTIFACT_BYTES，疑似被后续上传步骤覆盖）/
-#      无已知模式命中 → 判定 inconclusive，回退拉失败 job 日志：jobs API 先给失败 step 名
-#      （秒级），再只打印命中行 + 失败用例段（整份日志落 .cache/ci/，不进上下文）；
-#   3) 查不到证据**不得 exit 0** —— 明确打印 inconclusive 并 exit 3。
+#   2) 每个失败 job 的**归属**单独判定（#618 审查）：证据 artifact 名能与 job 名对上
+#      （如 `last-test-log-webui` ↔ `Windows (webui)`）、或 artifact 只剩平台名且该平台
+#      只有 1 个失败 job（`last-test-log-linux` ↔ `Linux (GCC Release)`）→ 覆盖，不再拉；
+#      对不上的 job 才回退拉 job 日志（jobs API 先给失败 step 名，秒级；再只打印命中行 +
+#      失败用例段，整份日志落 .cache/ci/ 不进上下文）；
+#   3) artifact 缺失 / 过小（< CI_LOG_MIN_ARTIFACT_BYTES，疑似被后续上传步骤覆盖）/
+#      无已知模式命中 → 所有失败 job 都按未覆盖处理；
+#   4) 查不到证据**不得 exit 0** —— 明确打印 inconclusive 并 exit 3。
 #
 # artifact 名前缀按 **(^|-)前缀(-|$)** 匹配：`last-test-log-<win-shard>`、
 # `linux-last-test-log-<linux-shard>`、`linux-smoke-last-test-log` 都能取到（只上传失败 job）。
@@ -31,14 +36,16 @@
 #   CI_LOG_ARTIFACT           artifact 名前缀（默认 last-test-log）
 #   CI_LOG_MIN_ARTIFACT_BYTES 「疑似被覆盖」的 artifact 字节阈值（默认 1024）
 #   CI_LOG_MAX_BYTES          日志下载前提示阈值字节数（默认 20971520 = 20MB）
+#   CI_LOG_META_JOB           聚合 job 名（默认 `CI gate (required)`；与 ci.yml 的 ci-gate
+#                             name 单源由 check_ci_gate_wiring.py 机械校验）
 #   CI_LOG_OUT                缓存目录（默认 <repo>/.cache/ci；selftest/隔离验证可覆盖）
 #   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
 #
 # 日志/artifact 落 .cache/ci/（已 gitignore）。`--json` 需要 python3。
-# 退出码: 0=run 全绿（无失败 job，无需分析）
-#         1=失败 run 且已定位失败证据（artifact 或 job 日志）
+# 退出码: 0=run/job 全绿（无失败 job，无需分析）
+#         1=失败 run/job 且已定位失败证据（artifact 或 job 日志）
 #         2=参数/环境/API 错误（含 run 未完成且无证据）
-#         3=失败 run 但证据缺失（inconclusive：artifact 缺失/被覆盖且日志无已知错误模式）
+#         3=失败 run/job 但证据缺失（inconclusive：artifact 缺失/被覆盖且日志无已知错误模式）
 
 set -uo pipefail
 
@@ -59,6 +66,10 @@ MAX_BYTES="${CI_LOG_MAX_BYTES:-20971520}"
 MIN_ARTIFACT_BYTES="${CI_LOG_MIN_ARTIFACT_BYTES:-1024}"
 MAX_JSON_MATCHES=40
 MAX_FAILED_TESTS=50
+# 聚合 job 名（ci-gate）：上游一红它必红、自身没有 artifact，回退时跳过它。
+# 这是 ci.yml `ci-gate.name` 的第 4 份出现处——由 check_ci_gate_wiring.py 机械校验与
+# ci.yml / ruleset 一致（改名漏改会被 preflight 拦住，不会静默禁用本跳过逻辑）。
+META_JOB_NAME="${CI_LOG_META_JOB:-CI gate (required)}"
 
 # 证据状态（退出码判定 + --json 的唯一来源；scan_* 函数写入）
 RUN_STATUS=""
@@ -74,6 +85,7 @@ JOB_FAILED=0
 JOBS_API_RC=0
 INCONCLUSIVE_REASON=""
 FAILED_JOB_LINES=()
+FALLBACK_JOB_LINES=()
 SCAN_MATCHES=0
 SCAN_FAILED=0
 WORK=""
@@ -152,6 +164,39 @@ note() {
     printf '%s\n' "$*" >&2
 }
 
+# 抽 ctest/gtest 的失败用例名：ctest 汇总段（`The following tests FAILED:` 后的
+# `  196 - Foo.Bar (Failed) fast`）与 gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）。
+# 两件清洗：条目行首的缩进（job 日志里是 tab）要去掉，否则写进 `label\t条目` 的中间
+# 格式时列会错位；同一个用例在一份 gtest 日志里会出现三次（执行行 / 汇总列表 / ctest
+# 汇总），按用例名去重并丢掉 `[  FAILED  ] 1 test, listed below:` 这类汇总行。
+# 定义在 selftest 之前：--selftest 的抽取自测直接调用**本函数**（不是另写一份 awk 副本，
+# 否则抽取逻辑改坏时自测仍绿——#596 审查 W-3 的同型教训）。
+extract_failed_tests() { # <file>
+    strip_showincludes <"$1" | norm_stream | awk '
+        /The following tests FAILED:/ { in_block = 1; next }
+        in_block {
+            if ($0 ~ /^[[:space:]]*[0-9]+ - .*\(Failed\)/) {
+                sub(/^[[:space:]]+/, "")
+                key = $0
+                sub(/^[0-9]+ - /, "", key)
+                sub(/ \(Failed\).*/, "", key)
+                if (!(key in seen)) { seen[key] = 1; print }
+                next
+            }
+            if ($0 ~ /^[[:space:]]*$/) { next }
+            in_block = 0
+        }
+        /\[  FAILED  \]/ {
+            sub(/^[[:space:]]+/, "")
+            if ($0 ~ /^\[  FAILED  \] [0-9]+ test/) { next }
+            key = $0
+            sub(/^\[  FAILED  \] /, "", key)
+            sub(/ \([0-9]+ ms\)$/, "", key)
+            if (!(key in seen)) { seen[key] = 1; print }
+        }
+    ' | head -n "$MAX_FAILED_TESTS"
+}
+
 # 错误模式自测（--selftest 的第一段）：把「必须命中」与「必须不命中」的样本行喂给
 # ERROR_PATTERN。存在理由与 check_json_vendor_version.py --selftest 相同——规则本身也会
 # 写错：一个漏掉某类错误的模式会让整条 CI 排查链退化成「翻几十 MB 日志」（#200 实测 28
@@ -215,27 +260,35 @@ CASES
         fails=$((fails + 1))
     fi
 
-    # 规范化 + 失败用例抽取自测：样本照 run 47146065653 的真实行形态（时间戳 + tab 缩进）。
-    local extracted
-    extracted=$(printf '%s\n' \
+    # 失败用例抽取自测：样本照 run 47146065653 的真实行形态（时间戳 + tab 缩进）。
+    # 调**生产函数** extract_failed_tests（临时文件喂入），不自写副本。
+    local extracted tmpfile
+    tmpfile="$(mktemp)"
+    printf '%s\n' \
         '2026-12-03T16:14:17.2725466Z The following tests FAILED:' \
         '2026-12-03T16:14:17.2726168Z 	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast' \
         '2026-12-03T16:14:17.2737128Z Errors while running CTest' \
-        | norm_stream | awk '
-            /The following tests FAILED:/ { in_block = 1; next }
-            in_block {
-                if ($0 ~ /^[[:space:]]*[0-9]+ - .*\(Failed\)/) { print; next }
-                if ($0 ~ /^[[:space:]]*$/) { next }
-                in_block = 0
-            }
-            /\[  FAILED  \]/ { print }
-        ')
+        '[  FAILED  ] FooTest.Bar (12 ms)' \
+        '[  FAILED  ] 1 test, listed below:' \
+        '[  FAILED  ] FooTest.Bar' >"$tmpfile"
+    extracted="$(extract_failed_tests "$tmpfile")"
+    rm -f "$tmpfile"
     if ! printf '%s\n' "$extracted" | grep -q "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"; then
         printf 'selftest FAIL: failed-test extraction missed the ctest summary line\n' >&2
         fails=$((fails + 1))
     fi
     if printf '%s\n' "$extracted" | grep -q "Errors while running CTest"; then
         printf 'selftest FAIL: failed-test extraction leaked the trailing line\n' >&2
+        fails=$((fails + 1))
+    fi
+    # gtest 汇总行不是用例；同一用例的执行行/汇总列表行要按名字去重（否则 --json 的
+    # failed_tests 会出现三条同名条目，agent 读起来以为有三个失败用例）。
+    if printf '%s\n' "$extracted" | grep -q "listed below"; then
+        printf 'selftest FAIL: failed-test extraction kept the gtest summary line\n' >&2
+        fails=$((fails + 1))
+    fi
+    if [ "$(printf '%s\n' "$extracted" | grep -c "FooTest.Bar")" -ne 1 ]; then
+        printf 'selftest FAIL: failed-test extraction did not dedupe FooTest.Bar\n' >&2
         fails=$((fails + 1))
     fi
 
@@ -493,6 +546,19 @@ EOF
     _want_call "actions/jobs/144396753386/logs"
     _end
 
+    # ---- 夹具 6d：聚合 job（CI gate）不拉日志（名字与 ci.yml 单源，改名会被 preflight 拦）--
+    _begin "aggregate CI gate job is not scanned"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_job 144408469348 "CI gate (required)" failure "Aggregate upstream conclusions"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_clean_log "$FAKE_GH_JOBLOGS/144408469348.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_no_call "actions/jobs/144408469348/logs"
+    _end
+
     # ---- 夹具 3：artifact 缺失 → 回退日志（编译错误，AC2）---------------------
     _begin "missing artifact falls back to job log (compile error)"
     _f_run_state completed failure
@@ -524,19 +590,62 @@ EOF
     _want_out "no failed jobs"
     _end
 
-    # ---- 夹具 6：多失败 job → artifact 有证据也要扫 job 日志（覆盖多个 root cause）
-    _begin "multiple failed jobs force job-log scan"
+    # ---- 夹具 6：多失败 job，部分被 artifact 覆盖 → 只拉未覆盖的 job 日志 ---------
+    # Linux 的 376 KB artifact 带失败用例（覆盖 Linux job），Windows shard 的 artifact
+    # 是 206 B 空壳（无证据）→ 只回退 Windows。run 47146065653 的真实形态。
+    _begin "multi-failure: covered job skipped, uncovered job log pulled"
     _f_run_state completed failure
     _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests (incl. integration smoke)"
     _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
     _f_artifact last-test-log-linux 376692
+    _f_artifact last-test-log-webui 206
     _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_ctest_shell "$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log"
     _write_windows_joblog "$FAKE_GH_JOBLOGS/144396753386.log"
     _f_run 47146065653
     _want_rc 1
     _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
     _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_out 'artifact evidence covers job "Linux (GCC Release)"'
+    _want_no_call "actions/jobs/144394402508/logs"
     _want_call "actions/jobs/144396753386/logs"
+    _end
+
+    # ---- 夹具 6b：多失败 job 全部被 artifact 覆盖 → 仍走快路径（AC：正常 artifact）--
+    _begin "multi-failure: all jobs covered by artifact keeps fast path"
+    _f_run_state completed failure
+    _f_job 144394402508 "Linux (GCC Release)" failure "C++ Tests"
+    _f_job 144396753386 "Windows (webui)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-linux 376692
+    _f_artifact last-test-log-webui 4096
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    cat >"$FAKE_GH_ARTIFACTS/last-test-log-webui/LastTest.log" <<'EOF'
+The following tests FAILED:
+	196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed) fast
+EOF
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_out "196 - MarketSourceControllerTest.AvailableAddedFollowsDbLifecycle (Failed)"
+    _want_no_call "actions/jobs/144394402508/logs"
+    _want_no_call "actions/jobs/144396753386/logs"
+    _end
+
+    # ---- 夹具 6c：同平台多个失败 + 只有平台级 artifact → 无法归属，逐个回退（保守）--
+    # `last-test-log-linux` 只能说明某个 Linux job 红了；两个 Linux 失败无法分辨归属，
+    # 宁可多拉日志也不漏证据（反向：把「平台级 artifact」当成覆盖两个 job 是错的）。
+    _begin "same-platform multi-failure is not over-covered"
+    _f_run_state completed failure
+    _f_job 144394500001 "Linux (libs-rest)" failure "C++ Tests (shard)"
+    _f_job 144394500002 "Linux (sysmon-api)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-linux 376692
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-linux/LastTest.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144394500001.log"
+    _write_windows_joblog "$FAKE_GH_JOBLOGS/144394500002.log"
+    _f_run 47146065653
+    _want_rc 1
+    _want_call "actions/jobs/144394500001/logs"
+    _want_call "actions/jobs/144394500002/logs"
     _end
 
     # ---- 夹具 7：小 artifact 但**有**证据 → 仍走快路径（过小只是疑似，不强制回退）
@@ -571,6 +680,7 @@ EOF
     _f_run 47146065653
     _want_rc 1
     _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_no_call "actions/jobs/144394500000/logs"
     _end
 
     # ---- 夹具 10：run 未完成且无证据 → exit 2（不假装有结论）----------------
@@ -654,6 +764,10 @@ while [ $# -gt 0 ]; do
         -h|--help) usage; exit 0 ;;
         --selftest) SELFTEST=1; shift ;;
         --job) JOB_ID="${2:?--job 需要参数}"; shift 2 ;;
+        --run)
+            TARGET="${2:?--run 需要参数}"
+            shift 2
+            ;;
         --print-full) PRINT_FULL=1; shift ;;
         --json) JSON=1; shift ;;
         --context) CONTEXT="${2:?--context 需要参数}"; shift 2 ;;
@@ -738,6 +852,7 @@ WORK="$(mktemp -d)" || {
 trap 'rm -rf "$WORK"' EXIT
 : >"$WORK/meta.tsv"
 : >"$WORK/artifacts.tsv"
+: >"$WORK/evidence_artifacts.txt"
 : >"$WORK/jobs.tsv"
 : >"$WORK/matches.tsv"
 : >"$WORK/failed_tests.tsv"
@@ -759,37 +874,6 @@ record_hint() {
 }
 
 # ---- 日志扫描 ---------------------------------------------------------------
-
-# 抽 ctest/gtest 的失败用例名：ctest 汇总段（`The following tests FAILED:` 后的
-# `  196 - Foo.Bar (Failed) fast`）与 gtest 逐用例行（`[  FAILED  ] Foo.Bar (12 ms)`）。
-# 两件清洗：条目行首的缩进（job 日志里是 tab）要去掉，否则写进 `label\t条目` 的中间
-# 格式时列会错位；同一个用例在一份 gtest 日志里会出现三次（执行行 / 汇总列表 / ctest
-# 汇总），按用例名去重并丢掉 `[  FAILED  ] 1 test, listed below:` 这类汇总行。
-extract_failed_tests() { # <file>
-    strip_showincludes <"$1" | norm_stream | awk '
-        /The following tests FAILED:/ { in_block = 1; next }
-        in_block {
-            if ($0 ~ /^[[:space:]]*[0-9]+ - .*\(Failed\)/) {
-                sub(/^[[:space:]]+/, "")
-                key = $0
-                sub(/^[0-9]+ - /, "", key)
-                sub(/ \(Failed\).*/, "", key)
-                if (!(key in seen)) { seen[key] = 1; print }
-                next
-            }
-            if ($0 ~ /^[[:space:]]*$/) { next }
-            in_block = 0
-        }
-        /\[  FAILED  \]/ {
-            sub(/^[[:space:]]+/, "")
-            if ($0 ~ /^\[  FAILED  \] [0-9]+ test/) { next }
-            key = $0
-            sub(/^\[  FAILED  \] /, "", key)
-            sub(/ \([0-9]+ ms\)$/, "", key)
-            if (!(key in seen)) { seen[key] = 1; print }
-        }
-    ' | head -n "$MAX_FAILED_TESTS"
-}
 
 # 打印失败用例段（agent 的第一落点）；同时写 JSON 用记录。有失败用例返回 0。
 print_failed_tests() { # <file> <label>
@@ -897,6 +981,11 @@ analyze_artifacts() {
         ARTIFACT_MATCHES=$((ARTIFACT_MATCHES + art_matches))
         ARTIFACT_FAILED=$((ARTIFACT_FAILED + art_failed))
         printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" "$art_files" "$art_matches" >>"$WORK/artifacts.tsv"
+        # 记录证据 artifact 名：回退判定时用来判断失败 job 是否已被覆盖（见
+        # job_covered_by_artifact）。无证据的 artifact（206 B 空壳）不进这份清单。
+        if [ $((art_matches + art_failed)) -gt 0 ]; then
+            printf '%s\n' "$name" >>"$WORK/evidence_artifacts.txt"
+        fi
     done <<<"$names"
     if [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -gt 0 ]; then
         return 0
@@ -934,10 +1023,11 @@ load_failed_jobs() {
     done <"$out"
 }
 
-# 「CI gate (required)」是聚合 job（见 AGENTS「main 的 required check」）：上游一红它必红、
-# 自身没有 artifact。把它算进「独立失败」会让每个多 job 失败都触发日志回退。
+# 聚合 job（ci-gate）是「上游一红它必红」的汇总 job：自身没有 artifact、日志里只有
+# `ci-gate: FAILED (n mismatch(es))`，回退时跳过（失败 step 已在 summary 里给出）。
+# 名字默认值与 ci.yml 的 ci-gate.name 单源由 check_ci_gate_wiring.py 机械校验。
 is_meta_failed_job() {
-    [ "$1" = "CI gate (required)" ]
+    [ "$1" = "$META_JOB_NAME" ]
 }
 
 print_failed_jobs_summary() {
@@ -951,6 +1041,81 @@ print_failed_jobs_summary() {
         [ -n "$line" ] || continue
         IFS=$'\t' read -r id name state step url <<<"$line"
         say "  $name | state=$state | failed_step=\"$step\" | $url"
+    done
+}
+
+# job 的失败证据是否已被某个 evidence artifact 覆盖（覆盖 = 不必再拉该 job 的大日志）。
+# 判据（保守：宁可多拉一份日志，也不把未覆盖的失败 job 认成已覆盖）：
+#   1) evidence artifact 名去掉 artifact 前缀后的**区分性 token**（去掉 last/test/log 与
+#      平台名）出现在 job 名里：`last-test-log-webui` ↔ `Windows (webui)`、
+#      `linux-last-test-log-libs-rest` ↔ `Linux (libs-rest)`、`last-test-log-smoke` ↔
+#      `Linux smoke (integration)`；
+#   2) artifact 只剩平台名（`last-test-log-linux` ↔ `Linux (GCC Release)`）时，仅当该
+#      平台**只有 1 个**失败 job 才算覆盖——多个同平台失败分辨不出归属，逐个拉。
+job_covered_by_artifact() { # <job-name> <same-platform-failed-count>
+    local job="$1" same_platform="$2" art tokens t
+    [ -s "$WORK/evidence_artifacts.txt" ] || return 1
+    local lower_job
+    lower_job="$(printf '%s' "$job" | tr '[:upper:]' '[:lower:]')"
+    while IFS= read -r art; do
+        [ -n "$art" ] || continue
+        tokens="$(printf '%s' "$art" | tr '[:upper:]' '[:lower:]' |
+            tr -cs 'a-z0-9' '\n' | grep -vxE 'last|test|log' || true)"
+        local meaningful=0 platform_ok=0
+        while IFS= read -r t; do
+            [ -n "$t" ] || continue
+            case "$t" in
+                linux|windows)
+                    case "$lower_job" in
+                        "${t}"*) platform_ok=1 ;;
+                    esac
+                    continue
+                    ;;
+            esac
+            meaningful=1
+            if printf '%s' "$lower_job" | tr -cs 'a-z0-9' '\n' | grep -qxF -- "$t"; then
+                return 0
+            fi
+        done <<<"$tokens"
+        if [ "$meaningful" -eq 0 ] && [ "$platform_ok" -eq 1 ] && [ "$same_platform" -eq 1 ]; then
+            return 0
+        fi
+    done <"$WORK/evidence_artifacts.txt"
+    return 1
+}
+
+# 决定哪些失败 job 需要回退拉日志：未被 artifact 证据覆盖的。聚合 job 写进 jobs.tsv
+# （log=-，保持 --json 的 jobs 全集）但不拉日志。
+build_fallback_job_list() {
+    FALLBACK_JOB_LINES=()
+    local line id name state step url platform
+    local linux_failed=0 windows_failed=0
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        is_meta_failed_job "$name" && continue
+        case "$name" in
+            Linux*) linux_failed=$((linux_failed + 1)) ;;
+            Windows*) windows_failed=$((windows_failed + 1)) ;;
+        esac
+    done
+    for line in "${FAILED_JOB_LINES[@]:-}"; do
+        [ -n "$line" ] || continue
+        IFS=$'\t' read -r id name state step url <<<"$line"
+        if is_meta_failed_job "$name"; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$state" "$step" "-" 0 >>"$WORK/jobs.tsv"
+            continue
+        fi
+        platform=0
+        case "$name" in
+            Linux*) platform="$linux_failed" ;;
+            Windows*) platform="$windows_failed" ;;
+        esac
+        if job_covered_by_artifact "$name" "$platform"; then
+            say "artifact evidence covers job \"$name\"; skipping its job log"
+            continue
+        fi
+        FALLBACK_JOB_LINES+=("$line")
     done
 }
 
@@ -978,20 +1143,12 @@ fetch_job_log() { # <job-id> <name>
     return 0
 }
 
-# 回退路径：逐个失败 job 打印失败 step → 拉日志 → 扫失败用例段与错误模式。
-# 聚合 job（CI gate）跳过：它的「失败」是上游红的汇总（日志里只有
-# `ci-gate: FAILED (n mismatch(es))`），既没有自己的 artifact 也定位不到根因；
-# 它的失败 step 已经在 print_failed_jobs_summary 里给出。仍写进 jobs.tsv（log=-），
-# 让 --json 的 jobs 列表与「失败 job 全集」一致。
+# 回退路径：逐个未覆盖的失败 job 打印失败 step → 拉日志 → 扫失败用例段与错误模式。
 scan_failed_job_logs() {
     local line id name state step url out
-    for line in "${FAILED_JOB_LINES[@]:-}"; do
+    for line in "${FALLBACK_JOB_LINES[@]:-}"; do
         [ -n "$line" ] || continue
         IFS=$'\t' read -r id name state step url <<<"$line"
-        if is_meta_failed_job "$name"; then
-            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$state" "$step" "-" 0 >>"$WORK/jobs.tsv"
-            continue
-        fi
         say ""
         say "--- job $name (failed step: \"$step\") ---"
         if ! fetch_job_log "$id" "$name"; then
@@ -1218,49 +1375,29 @@ if [ "${#FAILED_JOB_LINES[@]}" -eq 0 ]; then
     exit $?
 fi
 
-# 1) artifact 快路径（有证据就不拉大日志）
+# 1) artifact 快路径：artifact 证据**覆盖到的 job** 不拉大日志，#618 审查后按 job 判定
+#    （`last-test-log-webui` ↔ `Windows (webui)`），而不是「多失败 job 一律拉全量」。
 if [ "$USE_ARTIFACT" -eq 1 ]; then
     analyze_artifacts || true
 else
     ARTIFACT_REASON="--no-artifact"
 fi
 
-# 2) 失败 step 名先给出来（jobs API 秒级）；再做回退判定
+# 2) 失败 step 名先给出来（jobs API 秒级）；再算哪些 job 的失败证据没被 artifact 覆盖
 print_failed_jobs_summary
+build_fallback_job_list
 
-real_failed=0
-for line in "${FAILED_JOB_LINES[@]:-}"; do
-    [ -n "$line" ] || continue
-    IFS=$'\t' read -r _jid _jname _jstate _jstep _jurl <<<"$line"
-    is_meta_failed_job "$_jname" && continue
-    real_failed=$((real_failed + 1))
-done
-
-need_fallback=0
-fallback_reason=""
-if [ "$USE_ARTIFACT" -eq 0 ]; then
-    need_fallback=1
-    fallback_reason="--no-artifact"
-elif [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -eq 0 ]; then
-    need_fallback=1
-    fallback_reason="${ARTIFACT_REASON:-artifact has no failure evidence}"
-elif [ "$real_failed" -gt 1 ]; then
-    # artifact 名到 job 名的映射不可靠（分片名 ≠ job 名），多个独立失败各需要自己的证据：
-    # run 47146065653 的 Windows 失败正是这样被旧版漏掉的（Linux artifact 命中了，但 Windows
-    # 两个 shard 的 artifact 是 206 B 空壳）。
-    need_fallback=1
-    fallback_reason="multiple failed jobs ($real_failed): artifact evidence cannot be mapped to jobs"
-fi
-
-if [ "$need_fallback" -eq 1 ]; then
+if [ "${#FALLBACK_JOB_LINES[@]}" -gt 0 ]; then
     if [ "$RUN_STATUS" != "completed" ] && [ "$FORCE" -eq 0 ]; then
         echo "error: run $RUN_ID is still $RUN_STATUS and no artifact evidence is available" >&2
         echo "hint: wait for it to finish (./scripts/wait-ci.sh --run $RUN_ID), then rerun with --refresh" >&2
         echo "hint: or pass --force to try downloading partial failed-job logs now" >&2
         exit 2
     fi
-    if [ -n "$fallback_reason" ]; then
-        say "inconclusive artifact, falling back to failed job logs: $fallback_reason"
+    if [ $((ARTIFACT_MATCHES + ARTIFACT_FAILED)) -eq 0 ]; then
+        say "inconclusive artifact, falling back to failed job logs: ${ARTIFACT_REASON:-artifact has no failure evidence}"
+    else
+        say "falling back to job logs for ${#FALLBACK_JOB_LINES[@]} failed job(s) without artifact evidence"
     fi
     scan_failed_job_logs
 fi
