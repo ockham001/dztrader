@@ -179,7 +179,8 @@ if [ "$SKIP_CONFIGURE" -eq 0 ]; then
     echo ""
     echo "[2/2] cmake configure"
     PRESET="linux-$CONFIG"
-    # 本机有 ccache 时接入编译器缓存（worktree 首建/合并后重建显著加速；Windows 走 setup.ps1 不涉及）
+    # 本机有 ccache 时接入编译器缓存（同路径增量重建显著加速；**新 worktree 首建不加速**，
+    # 缓存键含 worktree 绝对路径，跨 worktree 不命中，实测见 #634；Windows 走 setup.ps1 不涉及）
     CMAKE_EXTRA_ARGS=()
     EXPECT_CCACHE_LAUNCHER=0
     if command -v ccache >/dev/null 2>&1; then
