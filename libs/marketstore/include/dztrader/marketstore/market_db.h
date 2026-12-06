@@ -44,7 +44,7 @@ struct MarketDbInitReport {
     };
 
     Status status = Status::Existing;
-    int previous_version = 0;    ///< Existing/Rebuilt: 探测到的 user_version（0=无版本）
+    int previous_version = 0;    ///< Existing/Rebuilt: 探测到的 user_version（-1=损坏/不可读）
     std::string backup_path;     ///< Rebuilt: 旧库改名后的主文件路径（空=未改名）
     std::string rebuild_reason;  ///< Rebuilt: schema_version_mismatch / corrupt_or_unreadable
 };

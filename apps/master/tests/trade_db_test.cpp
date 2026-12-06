@@ -6,7 +6,6 @@
 #include "trade_db.h"
 
 #include "scoped_home.h"
-#include "test_temp_dir.h"
 
 #include <gtest/gtest.h>
 
@@ -14,11 +13,9 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <filesystem>
-#include <optional>
 #include <string>
 
 #include <dztrader/core/core_data_type.h>
-#include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/tdstore/schema_catalog.h>

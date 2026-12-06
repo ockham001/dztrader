@@ -31,14 +31,19 @@ constexpr int kBulkWriteBusyTimeoutMs = 5000;
 ///
 /// sqlite3 没有直接读回超时的 C API，只能查 `PRAGMA busy_timeout`。
 void ensure_min_busy_timeout(sqlite3* db) {
+    // 读不到当前值时**不能**当成 0 继续：那会把调用方设的更大超时静默降到 5 s。
+    // 这个 PRAGMA 在任何已打开的连接上都可读，失败即真故障，按异常上抛。
     int current = 0;
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "PRAGMA busy_timeout", -1, &stmt, nullptr) == SQLITE_OK) {
-        if (sqlite3_step(stmt) == SQLITE_ROW) {
-            current = sqlite3_column_int(stmt, 0);
-        }
-        sqlite3_finalize(stmt);
+    if (sqlite3_prepare_v2(db, "PRAGMA busy_timeout", -1, &stmt, nullptr) != SQLITE_OK) {
+        throw std::runtime_error("market store busy timeout read failed");
     }
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("market store busy timeout read failed");
+    }
+    current = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
     if (current >= kBulkWriteBusyTimeoutMs) {
         return;
     }

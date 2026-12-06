@@ -1,6 +1,6 @@
 /**
  * @file trading_sessions_test.cpp
- * @brief platform.db 交易小节三表：schema、种子数据、版本更新策略与只读查找
+ * @brief market.db 交易小节三表：schema、种子数据、版本更新策略与只读查找
  *
  * 用真 SQLite 临时库（不是 mock）：本库的全部价值就是「写进去的形状」与「读出来的语义」，
  * 断言只针对外部可观察行为（`sqlite_master` / 行数 / 行值 / 查找结果）。
@@ -12,6 +12,7 @@
 #include <sqlite3.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -118,7 +119,8 @@ TEST_F(TradingSessionsTest, CreateSchemaRaisesBusyTimeoutFromZero) {
 
     EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
 
-    EXPECT_GT(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 0);
+    // 下限是 5 s（不是「大于 0」）：回归到 1 ms 也必须红
+    EXPECT_GE(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 5000);
 }
 
 /// 下限语义：调用方（master 建库）已把超时设成 15 s 时，本层不得把它降回 5 s
@@ -138,9 +140,10 @@ TEST_F(TradingSessionsTest, CreateSchemaDoesNotLowerCallerBusyTimeout) {
 
 /// 真并发：另一个连接持写锁时，建表调用必须**等锁**并最终成功，而不是立即失败。
 ///
-/// 这是真锁竞争（不是「等一会儿」的同步手段）：锁由另一个连接持有，本用例用 300 ms
-/// 的持有窗口让「立即失败」与「等待成功」两种行为可区分——`busy_timeout=0` 的旧实现
-/// 会在 300 ms 内立刻抛错，修复后则等到锁释放。
+/// 同步用条件等待而非 sleep（`docs/unit-test-standard.md` §1.5）：worker 线程发起 DDL，
+/// 主线程轮询「worker 是否仍在跑」——仍在跑说明它正在等锁（没立刻失败）；确认在等之后
+/// 才释放锁，worker 必须成功。若 busy_timeout 回归到 0，worker 会在等锁之前就抛错退出，
+/// 主线程观测到「已结束且带异常」即判红（此文件仅用于判断，不依赖具体墙钟时长）。
 TEST_F(TradingSessionsTest, CreateSchemaWaitsForBusyTimeoutInsteadOfFailingImmediately) {
     // rollback journal 下 BEGIN EXCLUSIVE 才会阻塞另一个连接的 DDL（WAL 下不阻塞）
     db_ = std::make_unique<SqliteDb>(db_path_);
@@ -151,12 +154,29 @@ TEST_F(TradingSessionsTest, CreateSchemaWaitsForBusyTimeoutInsteadOfFailingImmed
     ASSERT_TRUE(locker.ok());
     ASSERT_EQ(sqlite3_exec(locker.get(), "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
 
-    std::thread releaser([&locker] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        sqlite3_exec(locker.get(), "ROLLBACK", nullptr, nullptr, nullptr);
+    std::atomic<bool> finished{false};
+    std::atomic<bool> threw{false};
+    std::thread worker([&] {
+        try {
+            ms::create_trading_session_schema(db_->get());
+        } catch (...) {
+            threw = true;
+        }
+        finished = true;
     });
-    EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
-    releaser.join();
+
+    // 条件等待：worker 还在跑 ⇒ 它在等锁（busy_timeout 生效）。最多等 2 s 让它进入等待态。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!finished.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    const bool waited_for_lock = !finished.load();
+    // 释放锁，worker 必须能继续并成功
+    ASSERT_EQ(sqlite3_exec(locker.get(), "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
+    worker.join();
+
+    EXPECT_TRUE(waited_for_lock) << "create schema did not wait for the lock (busy_timeout=0?)";
+    EXPECT_FALSE(threw.load());
     EXPECT_TRUE(table_exists(db_->get(), "trading_sessions"));
 }
 

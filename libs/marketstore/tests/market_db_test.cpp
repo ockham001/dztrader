@@ -33,7 +33,6 @@ using test::exec_sql;
 using test::query_count;
 using test::query_scalar;
 using test::SqliteDb;
-using test::table_exists;
 
 /// 文件全文（二进制）读取：验证改名保留内容用
 std::string read_file(const std::filesystem::path& file) {
@@ -88,12 +87,7 @@ protected:
 
     [[nodiscard]] bool table_exists(std::string_view name) const {
         SqliteDb db(path_, SQLITE_OPEN_READONLY);
-        if (!db.ok()) {
-            return false;
-        }
-        return query_count(db.get(),
-                           "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='" +
-                               std::string(name) + "'") == 1;
+        return db.ok() && test::table_exists(db.get(), name);
     }
 
     std::filesystem::path dir_;
@@ -270,7 +264,6 @@ TEST_F(MarketDbTest, BackupNameDoesNotCollideWithExistingFiles) {
     ASSERT_FALSE(occupied.empty());
 
     // 造一份版本不符的旧库，触发「改名保留 + 新建」
-    const std::string old_marker = "legacy market db marker";
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         ASSERT_TRUE(db.ok());
@@ -295,7 +288,6 @@ TEST_F(MarketDbTest, BackupNameDoesNotCollideWithExistingFiles) {
     }
     // 3) 旧库内容确实被保留到备份里（不是被删掉）
     EXPECT_FALSE(read_file(report.backup_path).empty());
-    (void)old_marker;
 }
 
 TEST_F(MarketDbTest, CorruptFileIsRenamedAndRebuilt) {

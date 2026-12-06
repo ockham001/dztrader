@@ -2441,5 +2441,141 @@ TEST_F(SmokeTdLifecycleTest, GatewayStartAccountGuardRemoveAndMasterRestart) {
     dzweb_pid_ = static_cast<std::uint32_t>(new_webui_pid);
 }
 
+/// 行情库建库失败**不阻塞 master 启动**（#642 AC / ADR 0073 决策 4）。
+///
+/// 构造：把 `db/market.db` 预先做成**目录**，于是 `ensure_market_db` 在
+/// 「不是普通文件」处失败。断言的是进程级可观察行为，而不是函数返回值——
+/// 这正是 AC 的措辞（「记 ERROR、进程不退」），此前的单测只到函数边界。
+///
+/// 为什么不与主 fixture 合并：主 fixture 的 master 启动期必然建库成功（ADR 0073），
+/// 与本用例的前提互斥。这里只起 dztraderd，不配置任何子进程网关。
+class SmokeMarketDbFailureTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        home_ = std::filesystem::temp_directory_path() /
+                ("dz_smoke_market_db_fail_" + std::to_string(this_process::pid()));
+        std::error_code ec;
+        std::filesystem::remove_all(home_, ec);
+        std::filesystem::create_directories(home_ / "configs", ec);
+        ASSERT_FALSE(ec) << "create temp home failed: " << ec.message();
+        orig_home_ = env::get("DZTRADER_HOME");
+        env::set("DZTRADER_HOME", home_.string());
+
+        // 前置：market.db 的位置先是一个目录 —— 建库必然失败，且不该被改名/删除
+        std::filesystem::create_directories(home_ / "db" / "market.db", ec);
+        ASSERT_FALSE(ec) << "pre-create blocking directory failed: " << ec.message();
+
+        // 最小 master 配置：不配置任何网关/策略，把无关启动路径压到最简
+        {
+            const nlohmann::json cfg = {
+                {"log", nlohmann::json::object()},
+                {"master", nlohmann::json::object()},
+                {"shm",
+                 {{"meta_file_size", 1048576},
+                  {"event",
+                   {{"page_size_mb", 1},
+                    {"preload_points", nlohmann::json::object()},
+                    {"check_interval_min", 5},
+                    {"check_pages", 1},
+                    {"check_bytes", 0}}}}},
+            };
+            std::ofstream ofs(home_ / "configs" / "dztraderd.json");
+            ofs << cfg.dump();
+            ASSERT_TRUE(static_cast<bool>(ofs)) << "write dztraderd.json failed";
+        }
+
+        out_dir_ = this_process::exe_dir().parent_path();
+        const auto master_exe = out_dir_ /
+                                "dztraderd"
+#ifdef _WIN32
+                                ".exe"
+#endif
+            ;
+        ProcessEntry entry;
+        entry.name = "dztraderd";
+        entry.category = Category::GatewayMd;  // 类别不影响 ChildProcess 行为
+        entry.exe = master_exe;
+        master_ = ChildProcess::create(ioc_, std::move(entry));
+        boost::system::error_code spawn_ec;
+        ASSERT_TRUE(master_->start(spawn_ec)) << "master spawn failed | exe=" << master_exe.string()
+                                              << " error=\"" << spawn_ec.message() << "\"";
+    }
+
+    void TearDown() override {
+        if (master_ && master_->pid() != 0 &&
+            process_alive(static_cast<uint32_t>(master_->pid()))) {
+            force_kill_pid(static_cast<uint32_t>(master_->pid()));
+            ioc_.run_for(1s);
+        }
+        master_.reset();
+        if (::testing::Test::HasFailure()) {
+            dump_log_tail(home_ / "logs", "dztraderd_", 60);
+        }
+        if (orig_home_) {
+            env::set("DZTRADER_HOME", *orig_home_);
+        } else {
+            env::unset("DZTRADER_HOME");
+        }
+        std::error_code ec;
+        if (env::get("DZ_SMOKE_KEEP_HOME") != "1") {
+            std::filesystem::remove_all(home_, ec);
+        }
+    }
+
+    /// 在 home/logs/dztraderd_*.log 里找一行含 needle 的日志（失败诊断用）
+    [[nodiscard]] bool master_log_contains(const std::string& needle) const {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(home_ / "logs", ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (!it->path().filename().string().starts_with("dztraderd_")) {
+                continue;
+            }
+            std::ifstream ifs(it->path());
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    std::filesystem::path home_;
+    std::filesystem::path out_dir_;
+    std::optional<std::string> orig_home_;
+    boost::asio::io_context ioc_;
+    std::shared_ptr<ChildProcess> master_;
+};
+
+TEST_F(SmokeMarketDbFailureTest, StartupContinuesWhenMarketDbBuildFails) {
+    const auto master_pid = static_cast<std::uint32_t>(master_->pid());
+    ASSERT_GT(master_pid, 0);
+
+    // AC：建库失败记 ERROR（日志行可查，文案见 main.cpp §6.6）
+    bool logged = false;
+    bool alive = false;
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ioc_.run_for(100ms);
+        logged = master_log_contains("market db init failed");
+        alive = process_alive(master_pid);
+        if (logged) {
+            break;
+        }
+        // 进程若在建库失败后退出，就没有「继续启动」可言 —— 提前失败更易诊断
+        ASSERT_TRUE(alive) << "master exited after market db build failure";
+    }
+    EXPECT_TRUE(logged) << "master did not log the market db init failure (ERROR line missing)";
+
+    // AC：进程不退 —— 建库失败后 master 仍在运行（继续到 ShmManager/子进程阶段）
+    EXPECT_TRUE(process_alive(master_pid))
+        << "master exited after market db build failure (must continue starting)";
+
+    // 失败路径不得破坏用户文件系统：占位的目录仍在，且没有半建出库文件
+    EXPECT_TRUE(std::filesystem::is_directory(home_ / "db" / "market.db"))
+        << "blocking directory was removed or renamed";
+}
+
 }  // namespace
 }  // namespace dztrader

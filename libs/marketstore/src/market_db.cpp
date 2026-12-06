@@ -185,7 +185,9 @@ bool probe_existing(const std::filesystem::path& path, int& version) {
         ~Guard() { sqlite3_close(db); }
     } guard{db};
 
-    sqlite3_busy_timeout(db, kProbeBusyTimeoutMs);
+    if (sqlite3_busy_timeout(db, kProbeBusyTimeoutMs) != SQLITE_OK) {
+        throw std::runtime_error(error_text(path, "probe busy timeout setup failed", ""));
+    }
     // 只碰 schema 页的最轻查询：能成功说明库结构可读（不是损坏/截断/非 SQLite）
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, nullptr) != SQLITE_OK) {

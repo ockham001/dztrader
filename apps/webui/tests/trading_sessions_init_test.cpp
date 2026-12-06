@@ -1,6 +1,6 @@
 /**
  * @file trading_sessions_init_test.cpp
- * @brief dzweb 建库路径**不再**创建/播种交易小节三表（#642 AC；ADR 0073 决策 3）
+ * @brief dzweb 建库路径**不再**创建/播种交易小节三表（#642 AC；ADR 0073 决策 4）
  *
  * 被测对象是**真实启动路径** `init_database()` → `run_schema()`（main.cpp 首次建库走的同一条）
  * 与 `Repository` 构造（第二条入口，每次启动都执行）。两条入口都必须不再把三张表写进

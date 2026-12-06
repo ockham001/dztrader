@@ -141,9 +141,10 @@ struct ExchangeSessionSeed {
  *
  * 不建索引：三张表都按主键（`key` / `(key, seq)`）访问，无第二访问路径。
  *
- * 先把连接的写等待超时设好（5 s）再执行 DDL：多写入者下并发建表不会因
- * `busy_timeout=0` 立即失败（#642 修复）。超时是连接级设置，与
- * `seed_trading_sessions()` 各自设置、互不依赖调用顺序。
+ * 先把连接的写等待超时抬到**至少** 5 s 再执行 DDL：多写入者下并发建表不会因
+ * `busy_timeout=0` 立即失败（#642 修复）。是下限不是覆盖——调用方已设的更大值
+ * （master 建库 15 s，ADR 0073 决策 2）保持不变。超时是连接级设置，与
+ * `seed_trading_sessions()` 各自抬高、互不依赖调用顺序。
  *
  * @param db 已打开的库连接（非只读）
  * @throws std::runtime_error 建表失败（消息含 sqlite 错误原文）
