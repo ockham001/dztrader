@@ -22,70 +22,18 @@
 #include <thread>
 #include <vector>
 
+#include "sqlite_probe.h"
 #include "test_temp_dir.h"
 
 namespace {
 
 namespace ms = dztrader::marketstore;
 
-/// sqlite3 连接守卫（打开失败直接 FAIL 由构造后的 ASSERT 处理）
-class SqliteDb {
-public:
-    explicit SqliteDb(const std::filesystem::path& path) {
-        const int rc = sqlite3_open(path.string().c_str(), &db_);
-        if (rc != SQLITE_OK) {
-            sqlite3_close(db_);
-            db_ = nullptr;
-        }
-    }
-    ~SqliteDb() {
-        if (db_ != nullptr) {
-            sqlite3_close(db_);
-        }
-    }
-    SqliteDb(const SqliteDb&) = delete;
-    SqliteDb& operator=(const SqliteDb&) = delete;
-
-    [[nodiscard]] sqlite3* get() const noexcept { return db_; }
-    [[nodiscard]] bool ok() const noexcept { return db_ != nullptr; }
-
-private:
-    sqlite3* db_ = nullptr;
-};
-
-/// 一个标量查询（int / text 两用；空结果返回 nullopt）
-struct Scalar {
-    bool has_value = false;
-    std::int64_t integer = 0;
-    std::string text;
-};
-
-[[nodiscard]] Scalar query_scalar(sqlite3* db, const std::string& sql) {
-    Scalar out;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        return out;
-    }
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.has_value = true;
-        out.integer = sqlite3_column_int64(stmt, 0);
-        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        out.text = text != nullptr ? std::string(text) : std::string{};
-    }
-    sqlite3_finalize(stmt);
-    return out;
-}
-
-[[nodiscard]] std::int64_t query_count(sqlite3* db, const std::string& sql) {
-    const Scalar value = query_scalar(db, sql);
-    return value.has_value ? value.integer : -1;
-}
-
-[[nodiscard]] bool table_exists(sqlite3* db, std::string_view name) {
-    return query_count(db, std::string("SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                                       "AND name='") +
-                               std::string(name) + "'") == 1;
-}
+using ms::test::exec_sql;
+using ms::test::query_count;
+using ms::test::query_scalar;
+using ms::test::SqliteDb;
+using ms::test::table_exists;
 
 /// 种子数据的结构不变量：所有 pattern 的段与竞价端点必须落在墙钟秒域内
 void expect_pattern_shape_valid(const ms::SessionPattern& pattern) {
@@ -157,10 +105,42 @@ TEST_F(TradingSessionsTest, CreatesThreeTablesIdempotently) {
     EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
 }
 
-/// 建表跑在**已设好的** busy_timeout 上，不是 `busy_timeout=0`（#642 顺带修复）。
+/// 建表把连接的写等待超时抬到下限，不再是 `busy_timeout=0`（#642 顺带修复）。
 ///
-/// 外部可观察行为：另一个连接持写锁时，建表调用必须**等锁**并最终成功，而不是立即
-/// 以 SQLITE_BUSY 失败。多写入者（master 建库 + td 写端）下并发建表就是这个场景。
+/// 断言的是连接级可观察状态（`PRAGMA busy_timeout`，非实现细节）：调用后不得为 0，
+/// 否则多写入者（master 建库 + td 写端）下并发建表会立即以 SQLITE_BUSY 失败。
+TEST_F(TradingSessionsTest, CreateSchemaRaisesBusyTimeoutFromZero) {
+    db_ = std::make_unique<SqliteDb>(db_path_);
+    ASSERT_TRUE(db_->ok());
+    // sqlite 驱动默认值不确定：先显式清零，才谈得上「被抬起来」
+    sqlite3_busy_timeout(db_->get(), 0);
+    ASSERT_EQ(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 0);
+
+    EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
+
+    EXPECT_GT(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 0);
+}
+
+/// 下限语义：调用方（master 建库）已把超时设成 15 s 时，本层不得把它降回 5 s
+/// （ADR 0073 决策 2 的「写连接 15000 ms」档）。
+TEST_F(TradingSessionsTest, CreateSchemaDoesNotLowerCallerBusyTimeout) {
+    db_ = std::make_unique<SqliteDb>(db_path_);
+    ASSERT_TRUE(db_->ok());
+    sqlite3_busy_timeout(db_->get(), 15000);
+
+    EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
+
+    EXPECT_EQ(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 15000);
+    // 播种同样不降级
+    EXPECT_NO_THROW(ms::seed_trading_sessions(db_->get()));
+    EXPECT_EQ(query_scalar(db_->get(), "PRAGMA busy_timeout").integer, 15000);
+}
+
+/// 真并发：另一个连接持写锁时，建表调用必须**等锁**并最终成功，而不是立即失败。
+///
+/// 这是真锁竞争（不是「等一会儿」的同步手段）：锁由另一个连接持有，本用例用 300 ms
+/// 的持有窗口让「立即失败」与「等待成功」两种行为可区分——`busy_timeout=0` 的旧实现
+/// 会在 300 ms 内立刻抛错，修复后则等到锁释放。
 TEST_F(TradingSessionsTest, CreateSchemaWaitsForBusyTimeoutInsteadOfFailingImmediately) {
     // rollback journal 下 BEGIN EXCLUSIVE 才会阻塞另一个连接的 DDL（WAL 下不阻塞）
     db_ = std::make_unique<SqliteDb>(db_path_);
@@ -171,7 +151,6 @@ TEST_F(TradingSessionsTest, CreateSchemaWaitsForBusyTimeoutInsteadOfFailingImmed
     ASSERT_TRUE(locker.ok());
     ASSERT_EQ(sqlite3_exec(locker.get(), "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
 
-    // 300ms 后释放锁：建表若 busy_timeout=0 会在这之前立即失败（用例确定性变红）
     std::thread releaser([&locker] {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         sqlite3_exec(locker.get(), "ROLLBACK", nullptr, nullptr, nullptr);

@@ -3,6 +3,7 @@
  * @brief master 启动期行情库初始化：建库 + 小节播种 + 失败不阻塞启动（ADR 0073 / #642）
  */
 #include "market_db.h"
+#include "scoped_home.h"
 #include "test_temp_dir.h"
 
 #include <gtest/gtest.h>
@@ -21,40 +22,7 @@
 namespace dztrader::master {
 namespace {
 
-/// 测试内临时覆盖 DZTRADER_HOME, 析构时恢复原值并清空路径缓存。
-class ScopedHome {
-public:
-    ScopedHome()
-        : home_(dztrader::test::unique_temp_dir("master_market_db_test")),
-          original_(dztrader::env::get("DZTRADER_HOME")) {
-        std::filesystem::create_directories(home_);
-        dztrader::env::set("DZTRADER_HOME", home_.string());
-        dztrader::paths::reset_for_test();
-    }
-
-    ~ScopedHome() {
-        dztrader::paths::reset_for_test();
-        try {
-            if (original_) {
-                dztrader::env::set("DZTRADER_HOME", *original_);
-            } else {
-                dztrader::env::unset("DZTRADER_HOME");
-            }
-        } catch (...) {
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(home_, ec);
-    }
-
-    ScopedHome(const ScopedHome&) = delete;
-    ScopedHome& operator=(const ScopedHome&) = delete;
-
-    const std::filesystem::path& home() const { return home_; }
-
-private:
-    std::filesystem::path home_;
-    std::optional<std::string> original_;
-};
+using test::ScopedHome;
 
 class MarketDbStartupTest : public ::testing::Test {
 protected:
@@ -129,22 +97,45 @@ TEST_F(MarketDbStartupTest, OldVersionDbIsRenamedAndRebuilt) {
     EXPECT_EQ(user_version(), marketstore::kMarketSchemaVersion);
 }
 
-/// AC：主进程建库失败时仍继续启动（库路径不可写 → 记 ERROR、进程不退）。
+/// AC：主进程建库失败时仍继续启动（库路径不可用 → 记 ERROR、进程不退）。
 ///
-/// 用「db/market.db 的位置先是一个目录」构造不可写：正常文件无法落在目录上。这比 chmod
-/// 只读目录更可靠——跨平台语义一致（Windows 的目录只读位不阻止在其中建文件），且不依赖
-/// 测试进程不以 root 运行。断言的可观察行为就是 AC 要的：不抛异常（进程不退）+ 报错非空。
-TEST_F(MarketDbStartupTest, UnwritablePathFailsWithoutThrowing) {
+/// 用「db/market.db 的位置先是一个目录」构造不可用：正常文件无法落在目录上，且这条路径
+/// 跨平台确定（chmod 只读目录在 Windows 不阻止在其中建文件，root 下也不生效）。
+///
+/// 断言的可观察行为就是 AC 要的：**不抛异常**（进程不退）且报错非空（可记 ERROR）。
+/// 另加两条防腐断言——错因必须指向这个库路径，且用户的目录既没被改名也没被删：
+/// 一个「吞掉一切异常」的实现不该只靠 ok=false 就通过。
+TEST_F(MarketDbStartupTest, UnavailablePathFailsWithoutThrowing) {
     std::filesystem::create_directories(path_);
+    ASSERT_TRUE(std::filesystem::is_directory(path_));
 
     MarketDbStartupResult result;
     EXPECT_NO_THROW(result = initialize_market_db());
     EXPECT_FALSE(result.ok);
     EXPECT_FALSE(result.error.empty());
-    // 目录未被改名、未被删除（不破坏用户文件系统）
+    // 报错要指向真正的库路径（否则运维无法定位）
+    EXPECT_NE(result.error.find(path_.string()), std::string::npos) << result.error;
+    // 用户的目录未被改名/删除，也没有半建出库文件
     EXPECT_TRUE(std::filesystem::is_directory(path_));
-    // 仍是目录：没有半建出库文件
     EXPECT_FALSE(std::filesystem::is_regular_file(path_));
+}
+
+/// 建库失败后**进程继续走下去**：紧接着的成功调用仍能建库（降级不是永久损坏）。
+///
+/// 这补上「进程不退」的实质含义——失败只影响这一个数据层，环境恢复后下一次调用即正常。
+TEST_F(MarketDbStartupTest, RecoveryAfterFailureCreatesDb) {
+    std::filesystem::create_directories(path_);
+    MarketDbStartupResult failed;
+    ASSERT_NO_THROW(failed = initialize_market_db());
+    ASSERT_FALSE(failed.ok);
+
+    // 环境恢复（障碍移除）后，同一次启动内的下一次调用建库成功
+    std::filesystem::remove_all(path_);
+    MarketDbStartupResult recovered;
+    ASSERT_NO_THROW(recovered = initialize_market_db());
+    EXPECT_TRUE(recovered.ok) << recovered.error;
+    EXPECT_EQ(recovered.report.status, marketstore::MarketDbInitReport::Status::Created);
+    EXPECT_EQ(user_version(), marketstore::kMarketSchemaVersion);
 }
 
 }  // namespace

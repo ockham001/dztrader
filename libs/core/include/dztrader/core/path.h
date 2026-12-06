@@ -62,7 +62,7 @@ const std::filesystem::path& platform_db();
  * @brief 行情库文件 (db/market.db; 合约字典 + 交易小节/集合竞价元数据; ADR 0073)
  *
  * 与 `trade_db()` / `platform_db()` 同级的独立库文件。行情元数据与账户交易数据
- * 物理分离（ADR 0073 决策 1/2），只有 master 在启动期建库与改名重建（决策 3/4）。
+ * 物理分离（ADR 0073 决策 1/2），只有 master 在启动期建库与改名重建（决策 4）。
  */
 const std::filesystem::path& market_db();
 

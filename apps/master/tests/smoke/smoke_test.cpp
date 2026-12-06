@@ -1477,7 +1477,7 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until([&] { return check_trade_db().empty(); }, 10000, [] {}))
         << "trade db assertion failed: " << check_trade_db();
 
-    // ── 3c2. 行情库建库与文件路径 (ADR 0073 决策 3; #642) ──────────────────
+    // ── 3c2. 行情库建库与文件路径 (ADR 0073 决策 4; #642) ──────────────────
     // 同样先于任何子进程 (main.cpp §6.6), 走到这里库必然已在; 保持"所有等待都走同一原语"。
     ASSERT_TRUE(wait_until([&] { return check_market_db().empty(); }, 10000, [] {}))
         << "market db assertion failed: " << check_market_db();
@@ -1782,7 +1782,7 @@ TEST_F(SmokeDegradedTest, TradeReadEndpointsDegradeToAvailableFalse) {
     ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "trade.db", ec))
         << "precondition violated: trade.db unexpectedly present";
     // AC(#642): 没有 master 就没有 market.db, dzweb 独立启动必须照常可用 —— 建库职责
-    // 只在 master (ADR 0073 决策 3), dzweb 不建库也不因它缺失而失败。
+    // 只在 master (ADR 0073 决策 4), dzweb 不建库也不因它缺失而失败。
     ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "market.db", ec))
         << "precondition violated: market.db unexpectedly present";
     EXPECT_TRUE(std::filesystem::exists(home_ / "db" / "platform.db"))

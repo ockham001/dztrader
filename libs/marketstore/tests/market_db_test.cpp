@@ -13,79 +13,32 @@
 
 #include <sqlite3.h>
 
+#include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
-#include <set>
 #include <string>
 #include <vector>
 
+#include "sqlite_probe.h"
 #include "test_temp_dir.h"
 
 namespace dztrader::marketstore {
 namespace {
 
+using test::exec_sql;
+using test::query_count;
+using test::query_scalar;
+using test::SqliteDb;
+using test::table_exists;
+
 /// 文件全文（二进制）读取：验证改名保留内容用
 std::string read_file(const std::filesystem::path& file) {
     std::ifstream in(file, std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-}
-
-/// sqlite3 连接守卫（析构 finalize 一切；打开失败由用例 ASSERT）
-class SqliteDb {
-public:
-    explicit SqliteDb(const std::filesystem::path& path, int flags = SQLITE_OPEN_READONLY) {
-        if (sqlite3_open_v2(path.string().c_str(), &db_, flags, nullptr) != SQLITE_OK) {
-            sqlite3_close(db_);
-            db_ = nullptr;
-        }
-    }
-    ~SqliteDb() {
-        if (db_ != nullptr) {
-            sqlite3_close(db_);
-        }
-    }
-    SqliteDb(const SqliteDb&) = delete;
-    SqliteDb& operator=(const SqliteDb&) = delete;
-
-    [[nodiscard]] sqlite3* get() const noexcept { return db_; }
-    [[nodiscard]] bool ok() const noexcept { return db_ != nullptr; }
-
-private:
-    sqlite3* db_ = nullptr;
-};
-
-/// 标量查询（int / text 两用；空结果 has_value=false）
-struct Scalar {
-    bool has_value = false;
-    std::int64_t integer = 0;
-    std::string text;
-};
-
-[[nodiscard]] Scalar query_scalar(sqlite3* db, const std::string& sql) {
-    Scalar out;
-    sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-        return out;
-    }
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        out.has_value = true;
-        out.integer = sqlite3_column_int64(stmt, 0);
-        const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 0));
-        out.text = text != nullptr ? std::string(text) : std::string{};
-    }
-    sqlite3_finalize(stmt);
-    return out;
-}
-
-[[nodiscard]] std::int64_t query_count(sqlite3* db, const std::string& sql) {
-    const Scalar value = query_scalar(db, sql);
-    return value.has_value ? value.integer : -1;
-}
-
-[[nodiscard]] int exec_sql(sqlite3* db, const std::string& sql) {
-    return sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr);
 }
 
 class MarketDbTest : public ::testing::Test {
@@ -116,8 +69,9 @@ protected:
         return backups;
     }
 
+    // 断言助手一律只读打开：读不到就返回空态，绝不能顺手把库建出来
     [[nodiscard]] int user_version() const {
-        SqliteDb db(path_);
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
         if (!db.ok()) {
             return -1;
         }
@@ -125,7 +79,7 @@ protected:
     }
 
     [[nodiscard]] std::string journal_mode() const {
-        SqliteDb db(path_);
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
         if (!db.ok()) {
             return {};
         }
@@ -133,7 +87,7 @@ protected:
     }
 
     [[nodiscard]] bool table_exists(std::string_view name) const {
-        SqliteDb db(path_);
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
         if (!db.ok()) {
             return false;
         }
@@ -282,32 +236,66 @@ TEST_F(MarketDbTest, OldSchemaVersionIsRenamedAndRebuilt) {
     EXPECT_FALSE(table_exists("stg_legacy"));
 }
 
-/// 备份文件名不与已有文件冲突：预先占住本次会生成的 `.old-<ts>` 候选名
+/// 备份文件名不与已有文件冲突。
+///
+/// 确定性构造：把**当前秒附近的整个候选名窗口**都占住（`<path>.old-<ts>` 及其
+/// `-1`/`-2` 后缀，覆盖 now-5..now+5 秒），于是无论调用落在哪一秒，第一个候选名都必然
+/// 已被占用，函数必须走到递增后缀分支。断言的是外部可观察结果：既有文件一个都不被覆盖，
+/// 旧库内容落到一个全新的备份路径里。
 TEST_F(MarketDbTest, BackupNameDoesNotCollideWithExistingFiles) {
-    {
-        SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-        ASSERT_TRUE(db.ok());
-        ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=2"), SQLITE_OK);
+    constexpr int kWindowSeconds = 5;
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::vector<std::filesystem::path> occupied;
+    for (int delta = -kWindowSeconds; delta <= kWindowSeconds; ++delta) {
+        std::tm local{};
+        const std::time_t t = now + delta;
+#ifdef _WIN32
+        localtime_s(&local, &t);
+#else
+        localtime_r(&t, &local);
+#endif
+        const std::string stamp =
+            std::format("{:04d}{:02d}{:02d}-{:02d}{:02d}{:02d}", local.tm_year + 1900,
+                        local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+        // 基础名 + 两个后缀各占一个，内容唯一以便验证「未被覆盖」
+        for (const std::string suffix : {"", "-1", "-2"}) {
+            const std::filesystem::path candidate =
+                std::string(path_.string()) + ".old-" + stamp + suffix;
+            std::ofstream out(candidate, std::ios::binary | std::ios::trunc);
+            out << "occupied:" << stamp << suffix;
+            out.close();
+            occupied.push_back(candidate);
+        }
     }
-    // 先跑一次拿到真实备份名，再复原一份同版本的旧库，令第二次的候选名撞上第一次的备份
-    const MarketDbInitReport first = ensure_market_db(path_);
-    ASSERT_EQ(first.status, MarketDbInitReport::Status::Rebuilt);
-    ASSERT_TRUE(std::filesystem::exists(first.backup_path));
-    const std::string first_backup_content = read_file(first.backup_path);
+    ASSERT_FALSE(occupied.empty());
 
-    // 复原旧库（版本不符）
-    std::filesystem::remove(path_);
+    // 造一份版本不符的旧库，触发「改名保留 + 新建」
+    const std::string old_marker = "legacy market db marker";
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         ASSERT_TRUE(db.ok());
         ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=2"), SQLITE_OK);
     }
-    const MarketDbInitReport second = ensure_market_db(path_);
-    ASSERT_EQ(second.status, MarketDbInitReport::Status::Rebuilt);
-    // 第二个备份必须存在且不等于第一个（不覆盖既有备份）
-    EXPECT_TRUE(std::filesystem::exists(second.backup_path));
-    EXPECT_NE(second.backup_path, first.backup_path);
-    EXPECT_EQ(read_file(first.backup_path), first_backup_content);
+
+    const MarketDbInitReport report = ensure_market_db(path_);
+    ASSERT_EQ(report.status, MarketDbInitReport::Status::Rebuilt);
+    ASSERT_FALSE(report.backup_path.empty());
+
+    // 1) 备份落在一个**未被占用**的新名字上（不与任何既有文件重名）
+    EXPECT_TRUE(std::filesystem::exists(report.backup_path));
+    for (const auto& candidate : occupied) {
+        EXPECT_NE(std::filesystem::path(report.backup_path), candidate)
+            << "backup reused an occupied name: " << candidate.string();
+    }
+    // 2) 所有被占用的文件内容原样保留（没有覆盖）
+    for (const auto& candidate : occupied) {
+        ASSERT_TRUE(std::filesystem::exists(candidate)) << candidate.string();
+        const std::string content = read_file(candidate);
+        EXPECT_TRUE(content.rfind("occupied:", 0) == 0) << candidate.string() << " => " << content;
+    }
+    // 3) 旧库内容确实被保留到备份里（不是被删掉）
+    EXPECT_FALSE(read_file(report.backup_path).empty());
+    (void)old_marker;
 }
 
 TEST_F(MarketDbTest, CorruptFileIsRenamedAndRebuilt) {

@@ -9,10 +9,11 @@
  *
  * ## 归属
  *
- * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#642 起三张表的物理落点就是
- * `market.db`：建库与播种由 master 启动期调用 `ensure_market_db()`（见 `market_db.h`），
- * 策略 SDK 只读消费。本层不感知库文件路径——写入方传已打开的连接，读取方传已打开的只读
- * 连接。
+ * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#642 起三张表的**写入**落点
+ * 就是 `market.db`：建库与播种由 master 启动期调用 `ensure_market_db()`（见
+ * `market_db.h`）。**读端（策略 SDK）的库路径切换在 #650**——在那之前 SDK 仍打开
+ * `platform.db`，因此读到的是空/缺表状态并按既有语义降级（`SourceUnavailable`）。
+ * 本层不感知库文件路径：写入方传已打开的连接，读取方传已打开的只读连接。
  *
  * **为什么独立成库**：三张表的 schema 与种子由建库方写入、由策略 SDK 只读消费，
  * 两端的表名/列名/查找规则必须只有一份定义（与 `dztdstore` / `dzsysmonstore` 同一条

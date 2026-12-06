@@ -13,8 +13,6 @@
 
 #include <sqlite3.h>
 
-#include <chrono>
-#include <cstddef>
 #include <ctime>
 #include <filesystem>
 #include <format>
@@ -28,7 +26,7 @@ namespace dztrader::marketstore {
 namespace {
 
 /// 建库门面自有语句（WAL / user_version / 自愈）的等待超时：多写入者下排队用
-/// （ADR 0073 决策 6 的「master 建库」档）。
+/// （ADR 0073 决策 2 的「master 建库」档）。
 ///
 /// 注意小节建表与播种**各自**设自己的 5 s（`create_trading_session_schema` /
 /// `seed_trading_sessions` 的契约，见 trading_sessions.h）——它们可能被别处单独调用，
@@ -80,7 +78,9 @@ void exec(sqlite3* db, const char* sql, std::string_view what, const std::filesy
 
 /// 连接级 PRAGMA：WAL + 写等待超时。WAL 转换失败抛异常（返回值必须是 `wal`）。
 void apply_write_pragmas(sqlite3* db, const std::filesystem::path& path) {
-    sqlite3_busy_timeout(db, kBuildBusyTimeoutMs);
+    if (sqlite3_busy_timeout(db, kBuildBusyTimeoutMs) != SQLITE_OK) {
+        throw std::runtime_error(error_text(path, "busy timeout setup failed", ""));
+    }
     // WAL 是库级持久属性（写进库头），建库方设一次，其余连接继承（ADR 0073 决策 2）。
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL", -1, &stmt, nullptr) != SQLITE_OK) {
@@ -197,8 +197,21 @@ bool probe_existing(const std::filesystem::path& path, int& version) {
         throw_retryable_probe_error(path, code, message);
     }
     version = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        version = sqlite3_column_int(stmt, 0);
+    {
+        const int step_rc = sqlite3_step(stmt);
+        if (step_rc == SQLITE_ROW) {
+            version = sqlite3_column_int(stmt, 0);
+        } else if (step_rc != SQLITE_DONE) {
+            // 读库头失败也可能是损坏/非库：与下面 sqlite_master 探测同一套分类，
+            // 不得静默把 version 当 0 蒙混过去（否则旧库会被误判成「无版本」）。
+            const int code = sqlite3_extended_errcode(db) & 0xff;
+            const std::string message = sqlite3_errmsg(db);
+            sqlite3_finalize(stmt);
+            if (code == SQLITE_CORRUPT || code == SQLITE_NOTADB) {
+                return false;
+            }
+            throw_retryable_probe_error(path, code, message);
+        }
     }
     sqlite3_finalize(stmt);
 

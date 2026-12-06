@@ -21,7 +21,7 @@ struct MarketDbStartupResult {
 /// 建库/重建 market.db（幂等），先于任何子进程启动。
 ///
 /// **失败不抛异常**：返回 `ok=false` 并填 `error`，由调用方记 ERROR 后继续启动。
-/// 行情元数据缺失的代价远小于整个平台起不来（ADR 0073 决策 3）——若让异常冒泡，
+/// 行情元数据缺失的代价远小于整个平台起不来（ADR 0073 决策 4）——若让异常冒泡，
 /// td 也起不来，交易直接中断，比行情元数据缺失严重得多。
 MarketDbStartupResult initialize_market_db();
 

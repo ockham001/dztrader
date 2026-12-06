@@ -4,8 +4,9 @@
 # 职责：交易小节 / 集合竞价三表的 schema **唯一**定义 + 内置种子（90 期货品种 + 3 交易所
 # 默认）+ 只读查找，以及 `market.db` 的建库门面 `ensure_market_db()`（WAL / 版本 /
 # 改名重建）。写端 = master 启动期建库（#642）；读端 = 策略 SDK
-# （`libs/strategy_api/src/trading_sessions.cpp`）。两端必须共用同一份表名/列名/查找规则，
-# 所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore` 同一条纪律。
+# （`libs/strategy_api/src/trading_sessions.cpp`，库路径切换在 #650）。两端必须共用同一份
+# 表名/列名/查找规则，所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore`
+# 同一条纪律。
 #
 # 后续票（#646）把 `instruments` 的声明与类型迁入本库，届时行情库 schema 版本升到 2。
 #
