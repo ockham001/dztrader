@@ -5,7 +5,7 @@
 
 #include "trade_db.h"
 
-#include "test_temp_dir.h"
+#include "scoped_home.h"
 
 #include <gtest/gtest.h>
 
@@ -13,11 +13,9 @@
 #include <SQLiteCpp/Statement.h>
 
 #include <filesystem>
-#include <optional>
 #include <string>
 
 #include <dztrader/core/core_data_type.h>
-#include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/tdstore/schema_catalog.h>
@@ -26,39 +24,7 @@
 namespace dztrader::master {
 namespace {
 
-/// 测试内临时覆盖 DZTRADER_HOME, 析构时恢复原值并清空路径缓存。
-class ScopedHome {
-public:
-    ScopedHome()
-        : home_(dztrader::test::unique_temp_dir("master_trade_db_test")),
-          original_(dztrader::env::get("DZTRADER_HOME")) {
-        std::filesystem::create_directories(home_);
-        dztrader::env::set("DZTRADER_HOME", home_.string());
-        dztrader::paths::reset_for_test();
-    }
-
-    ~ScopedHome() {
-        dztrader::paths::reset_for_test();
-        try {
-            if (original_) {
-                dztrader::env::set("DZTRADER_HOME", *original_);
-            } else {
-                dztrader::env::unset("DZTRADER_HOME");
-            }
-        } catch (...) {
-        }
-        std::filesystem::remove_all(home_);
-    }
-
-    ScopedHome(const ScopedHome&) = delete;
-    ScopedHome& operator=(const ScopedHome&) = delete;
-
-    const std::filesystem::path& home() const { return home_; }
-
-private:
-    std::filesystem::path home_;
-    std::optional<std::string> original_;
-};
+using test::ScopedHome;
 
 class TradeDbStartupTest : public ::testing::Test {
 protected:

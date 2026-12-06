@@ -19,6 +19,39 @@ namespace dztrader::marketstore {
 
 namespace {
 
+/// 建表与播种的**最小**写等待超时（本层自管，任何调用方都安全）。
+///
+/// 语义是下限不是覆盖：建库门面（master）把自己的连接设成 15 s（ADR 0073 决策 2 的
+/// 「写连接 15000 ms」档），若本层无条件写 5000 就会把它降回去——本层因此只在当前值
+/// **更低**时才抬高。单独调用本层的进程（未设过超时的连接默认 0）则被抬到 5 s，
+/// 这正是 #642 要修的「并发建表立刻失败」。
+constexpr int kBulkWriteBusyTimeoutMs = 5000;
+
+/// 把连接的写等待超时抬到至少 kBulkWriteBusyTimeoutMs（已经更高时不降级）。
+///
+/// sqlite3 没有直接读回超时的 C API，只能查 `PRAGMA busy_timeout`。
+void ensure_min_busy_timeout(sqlite3* db) {
+    // 读不到当前值时**不能**当成 0 继续：那会把调用方设的更大超时静默降到 5 s。
+    // 这个 PRAGMA 在任何已打开的连接上都可读，失败即真故障，按异常上抛。
+    int current = 0;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "PRAGMA busy_timeout", -1, &stmt, nullptr) != SQLITE_OK) {
+        throw std::runtime_error("market store busy timeout read failed");
+    }
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("market store busy timeout read failed");
+    }
+    current = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (current >= kBulkWriteBusyTimeoutMs) {
+        return;
+    }
+    if (sqlite3_busy_timeout(db, kBulkWriteBusyTimeoutMs) != SQLITE_OK) {
+        throw std::runtime_error("market store busy timeout setup failed");
+    }
+}
+
 constexpr const char* kSchemaSql = R"(
 CREATE TABLE IF NOT EXISTS trading_sessions (
     key TEXT NOT NULL PRIMARY KEY,
@@ -241,6 +274,10 @@ void create_trading_session_schema(sqlite3* db) {
     if (db == nullptr) {
         throw std::runtime_error("market store unavailable | reason=null_handle");
     }
+    // 超时必须在 DDL **之前**设好（#642 顺带修复）：本层承诺「任何调用方都能安全地
+    // 建表」，而多写入者下并发建表若跑在 busy_timeout=0 上会立即失败。
+    // 只抬到下限、不覆盖调用方已设的更大值（master 建库是 15 s，ADR 0073 决策 2）。
+    ensure_min_busy_timeout(db);
     exec(db, kSchemaSql, "create trading session schema");
 }
 
@@ -248,9 +285,7 @@ void seed_trading_sessions(sqlite3* db) {
     if (db == nullptr) {
         throw std::runtime_error("market store unavailable | reason=null_handle");
     }
-    if (sqlite3_busy_timeout(db, 5000) != SQLITE_OK) {
-        throw std::runtime_error("market store busy timeout setup failed");
-    }
+    ensure_min_busy_timeout(db);
     exec(db, "BEGIN IMMEDIATE", "seed transaction begin");
     try {
         for (const ProductSessionSeed& seed : product_seeds()) {

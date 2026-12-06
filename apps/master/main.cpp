@@ -3,6 +3,7 @@
  * @brief Master 进程入口：信号处理与进程生命周期管理。
  */
 
+#include "market_db.h"
 #include "orphan_guard.h"
 #include "process_registry.h"
 #include "process_supervisor.h"
@@ -14,6 +15,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
 #include <dztrader/log/log.h>
+#include <dztrader/marketstore/market_db.h>
 #include <dztrader/platform/log_config.h>
 #include <dztrader/shm/page_cleaner.h>
 #include <dztrader/tdstore/schema_catalog.h>
@@ -185,6 +187,40 @@ int main(int argc, char* argv[]) {
                     trade_db.db_max_order_id, trade_db.counter_before, trade_db.counter_after);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("trade db init failed, data layer degraded | error=\"{}\"", e.what());
+    }
+
+    // 6.6 行情库地基（ADR 0073 决策 4）：建库/重建 market.db + 三张交易小节表播种，
+    //     同样先于任何子进程——子进程启动时库与表必然齐全。**只有 master 能建库与改名
+    //     重建**（多写入者文件，子进程各自重建会造成裂脑，同一决策）。
+    //     失败**不阻塞启动**：行情元数据缺失的代价远小于整个平台起不来（否则 td 也起不来，
+    //     交易直接中断）。initialize_market_db 内部已把失败转成返回值，不抛异常。
+    {
+        const dztrader::master::MarketDbStartupResult market_db =
+            dztrader::master::initialize_market_db();
+        if (!market_db.ok) {
+            SPDLOG_ERROR("market db init failed, market metadata degraded | path={} error=\"{}\"",
+                         dztrader::paths::market_db().string(), market_db.error);
+        } else {
+            switch (market_db.report.status) {
+                case dztrader::marketstore::MarketDbInitReport::Status::Created:
+                    SPDLOG_INFO("market db created | path={} schema_version={}",
+                                dztrader::paths::market_db().string(),
+                                dztrader::marketstore::kMarketSchemaVersion);
+                    break;
+                case dztrader::marketstore::MarketDbInitReport::Status::Existing:
+                    SPDLOG_INFO("market db ready | path={} schema_version={}",
+                                dztrader::paths::market_db().string(),
+                                dztrader::marketstore::kMarketSchemaVersion);
+                    break;
+                case dztrader::marketstore::MarketDbInitReport::Status::Rebuilt:
+                    // 旧版本/损坏库：改名保留 + 新建（不删除旧文件，ERROR 可查，ADR 0073 决策 4）
+                    SPDLOG_ERROR(
+                        "market db rebuilt | path={} previous_version={} reason={} backup={}",
+                        dztrader::paths::market_db().string(), market_db.report.previous_version,
+                        market_db.report.rebuild_reason, market_db.report.backup_path);
+                    break;
+            }
+        }
     }
 
     // 7. ShmManager：创建事件通道 + md 通道 (构造即初始化, 失败抛异常)

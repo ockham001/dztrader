@@ -32,6 +32,7 @@
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/marketstore/market_db.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
 #include <gtest/gtest.h>
@@ -1082,6 +1083,64 @@ protected:
         return {};
     }
 
+    /// AC(#642) 行情库建库断言: `market.db` 在 master 启动期由 `ensure_market_db` 建出,
+    /// 与 `paths::trade_db()` / `platform_db()` 同级, `journal_mode=wal`,
+    /// `user_version == kMarketSchemaVersion`, 三张交易小节表齐全且种子齐备。
+    /// 返回空串 = 通过, 否则为失败描述。
+    std::string check_market_db() {
+        // 单一真相源: 路径取自产品函数, 不手拼 db/market.db
+        const std::filesystem::path db_path = paths::market_db();
+        const std::filesystem::path expected = home_ / "db" / "market.db";
+        if (db_path != expected) {
+            return "paths::market_db() = " + db_path.string() + " != " + expected.string();
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(db_path, ec) || ec) {
+            return "market db missing: " + db_path.string();
+        }
+        try {
+            SQLite::Database db(db_path.string(), SQLite::OPEN_READONLY);
+            // WAL 是库级持久属性 (ADR 0073 决策 2): 只读连接读到的也必须是 wal
+            const std::string mode = db.execAndGet("PRAGMA journal_mode").getString();
+            if (mode != "wal") {
+                return "journal mode " + mode + " != wal";
+            }
+            const int version = db.execAndGet("PRAGMA user_version").getInt();
+            if (version != marketstore::kMarketSchemaVersion) {
+                return "schema version " + std::to_string(version) +
+                       " != " + std::to_string(marketstore::kMarketSchemaVersion);
+            }
+            // 三张小节表 + 种子 (90 品种 + 3 交易所默认)
+            for (const char* table :
+                 {"trading_sessions", "trading_session_segments", "auction_windows"}) {
+                SQLite::Statement stmt(
+                    db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?");
+                stmt.bind(1, std::string(table));
+                stmt.executeStep();
+                if (stmt.getColumn(0).getInt() != 1) {
+                    return std::string("missing table: ") + table;
+                }
+            }
+            const int products = db.execAndGet(
+                                       "SELECT COUNT(*) FROM trading_sessions WHERE "
+                                       "key_type='product'")
+                                     .getInt();
+            if (products != 90) {
+                return "seeded product sessions " + std::to_string(products) + " != 90";
+            }
+            const int exchanges = db.execAndGet(
+                                        "SELECT COUNT(*) FROM trading_sessions WHERE "
+                                        "key_type='exchange'")
+                                      .getInt();
+            if (exchanges != 3) {
+                return "seeded exchange sessions " + std::to_string(exchanges) + " != 3";
+            }
+        } catch (const std::exception& e) {
+            return std::string("market db read failed: ") + e.what();
+        }
+        return {};
+    }
+
     /// AC1-3 列表信封断言: `available:true` + 五键齐全 + (可选) items 为空数组。
     /// @param expect_empty_items 无在线账户时 orders/trades/positions 的 items 必须为 []；
     ///        trading_accounts 会返回注册表占位行, 传 false 跳过该断言。
@@ -1418,6 +1477,11 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until([&] { return check_trade_db().empty(); }, 10000, [] {}))
         << "trade db assertion failed: " << check_trade_db();
 
+    // ── 3c2. 行情库建库与文件路径 (ADR 0073 决策 4; #642) ──────────────────
+    // 同样先于任何子进程 (main.cpp §6.6), 走到这里库必然已在; 保持"所有等待都走同一原语"。
+    ASSERT_TRUE(wait_until([&] { return check_market_db().empty(); }, 10000, [] {}))
+        << "market db assertion failed: " << check_market_db();
+
     // ── 3d. AC1-2 REST 登录 ─────────────────────────────────────────────
     ASSERT_TRUE(wait_until([&] { return login(); }, 10000, [] {}))
         << "POST /api/login did not return 200 with token within 10s";
@@ -1717,6 +1781,12 @@ TEST_F(SmokeDegradedTest, TradeReadEndpointsDegradeToAvailableFalse) {
     std::error_code ec;
     ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "trade.db", ec))
         << "precondition violated: trade.db unexpectedly present";
+    // AC(#642): 没有 master 就没有 market.db, dzweb 独立启动必须照常可用 —— 建库职责
+    // 只在 master (ADR 0073 决策 4), dzweb 不建库也不因它缺失而失败。
+    ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "market.db", ec))
+        << "precondition violated: market.db unexpectedly present";
+    EXPECT_TRUE(std::filesystem::exists(home_ / "db" / "platform.db"))
+        << "dzweb must still create its own platform.db in api-only mode";
 
     HttpClient http(ioc_, port_);
     const nlohmann::json login_body = {{"username", "admin"}, {"password", kSmokeAdminPassword}};
@@ -2369,6 +2439,142 @@ TEST_F(SmokeTdLifecycleTest, GatewayStartAccountGuardRemoveAndMasterRestart) {
     const int new_webui_pid = new_webui->value("pid", 0);
     ASSERT_GT(new_webui_pid, 0) << "restarted dzweb status carries no pid";
     dzweb_pid_ = static_cast<std::uint32_t>(new_webui_pid);
+}
+
+/// 行情库建库失败**不阻塞 master 启动**（#642 AC / ADR 0073 决策 4）。
+///
+/// 构造：把 `db/market.db` 预先做成**目录**，于是 `ensure_market_db` 在
+/// 「不是普通文件」处失败。断言的是进程级可观察行为，而不是函数返回值——
+/// 这正是 AC 的措辞（「记 ERROR、进程不退」），此前的单测只到函数边界。
+///
+/// 为什么不与主 fixture 合并：主 fixture 的 master 启动期必然建库成功（ADR 0073），
+/// 与本用例的前提互斥。这里只起 dztraderd，不配置任何子进程网关。
+class SmokeMarketDbFailureTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        home_ = std::filesystem::temp_directory_path() /
+                ("dz_smoke_market_db_fail_" + std::to_string(this_process::pid()));
+        std::error_code ec;
+        std::filesystem::remove_all(home_, ec);
+        std::filesystem::create_directories(home_ / "configs", ec);
+        ASSERT_FALSE(ec) << "create temp home failed: " << ec.message();
+        orig_home_ = env::get("DZTRADER_HOME");
+        env::set("DZTRADER_HOME", home_.string());
+
+        // 前置：market.db 的位置先是一个目录 —— 建库必然失败，且不该被改名/删除
+        std::filesystem::create_directories(home_ / "db" / "market.db", ec);
+        ASSERT_FALSE(ec) << "pre-create blocking directory failed: " << ec.message();
+
+        // 最小 master 配置：不配置任何网关/策略，把无关启动路径压到最简
+        {
+            const nlohmann::json cfg = {
+                {"log", nlohmann::json::object()},
+                {"master", nlohmann::json::object()},
+                {"shm",
+                 {{"meta_file_size", 1048576},
+                  {"event",
+                   {{"page_size_mb", 1},
+                    {"preload_points", nlohmann::json::object()},
+                    {"check_interval_min", 5},
+                    {"check_pages", 1},
+                    {"check_bytes", 0}}}}},
+            };
+            std::ofstream ofs(home_ / "configs" / "dztraderd.json");
+            ofs << cfg.dump();
+            ASSERT_TRUE(static_cast<bool>(ofs)) << "write dztraderd.json failed";
+        }
+
+        out_dir_ = this_process::exe_dir().parent_path();
+        const auto master_exe = out_dir_ /
+                                "dztraderd"
+#ifdef _WIN32
+                                ".exe"
+#endif
+            ;
+        ProcessEntry entry;
+        entry.name = "dztraderd";
+        entry.category = Category::GatewayMd;  // 类别不影响 ChildProcess 行为
+        entry.exe = master_exe;
+        master_ = ChildProcess::create(ioc_, std::move(entry));
+        boost::system::error_code spawn_ec;
+        ASSERT_TRUE(master_->start(spawn_ec)) << "master spawn failed | exe=" << master_exe.string()
+                                              << " error=\"" << spawn_ec.message() << "\"";
+    }
+
+    void TearDown() override {
+        if (master_ && master_->pid() != 0 &&
+            process_alive(static_cast<uint32_t>(master_->pid()))) {
+            force_kill_pid(static_cast<uint32_t>(master_->pid()));
+            ioc_.run_for(1s);
+        }
+        master_.reset();
+        if (::testing::Test::HasFailure()) {
+            dump_log_tail(home_ / "logs", "dztraderd_", 60);
+        }
+        if (orig_home_) {
+            env::set("DZTRADER_HOME", *orig_home_);
+        } else {
+            env::unset("DZTRADER_HOME");
+        }
+        std::error_code ec;
+        if (env::get("DZ_SMOKE_KEEP_HOME") != "1") {
+            std::filesystem::remove_all(home_, ec);
+        }
+    }
+
+    /// 在 home/logs/dztraderd_*.log 里找一行含 needle 的日志（失败诊断用）
+    [[nodiscard]] bool master_log_contains(const std::string& needle) const {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(home_ / "logs", ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (!it->path().filename().string().starts_with("dztraderd_")) {
+                continue;
+            }
+            std::ifstream ifs(it->path());
+            std::string line;
+            while (std::getline(ifs, line)) {
+                if (line.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    std::filesystem::path home_;
+    std::filesystem::path out_dir_;
+    std::optional<std::string> orig_home_;
+    boost::asio::io_context ioc_;
+    std::shared_ptr<ChildProcess> master_;
+};
+
+TEST_F(SmokeMarketDbFailureTest, StartupContinuesWhenMarketDbBuildFails) {
+    const auto master_pid = static_cast<std::uint32_t>(master_->pid());
+    ASSERT_GT(master_pid, 0);
+
+    // AC：建库失败记 ERROR（日志行可查，文案见 main.cpp §6.6）
+    bool logged = false;
+    bool alive = false;
+    const auto deadline = std::chrono::steady_clock::now() + 15s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ioc_.run_for(100ms);
+        logged = master_log_contains("market db init failed");
+        alive = process_alive(master_pid);
+        if (logged) {
+            break;
+        }
+        // 进程若在建库失败后退出，就没有「继续启动」可言 —— 提前失败更易诊断
+        ASSERT_TRUE(alive) << "master exited after market db build failure";
+    }
+    EXPECT_TRUE(logged) << "master did not log the market db init failure (ERROR line missing)";
+
+    // AC：进程不退 —— 建库失败后 master 仍在运行（继续到 ShmManager/子进程阶段）
+    EXPECT_TRUE(process_alive(master_pid))
+        << "master exited after market db build failure (must continue starting)";
+
+    // 失败路径不得破坏用户文件系统：占位的目录仍在，且没有半建出库文件
+    EXPECT_TRUE(std::filesystem::is_directory(home_ / "db" / "market.db"))
+        << "blocking directory was removed or renamed";
 }
 
 }  // namespace

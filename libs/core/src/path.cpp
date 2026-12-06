@@ -63,6 +63,7 @@ struct PathCache {
     std::optional<std::filesystem::path> db;
     std::optional<std::filesystem::path> trade_db;
     std::optional<std::filesystem::path> platform_db;
+    std::optional<std::filesystem::path> market_db;
 };
 
 std::mutex g_cache_mutex;
@@ -142,6 +143,15 @@ const std::filesystem::path& platform_db() {
         g_cache.platform_db = subdir_locked(g_cache.db, "db") / "platform.db";
     }
     return *g_cache.platform_db;
+}
+
+const std::filesystem::path& market_db() {
+    std::lock_guard<std::mutex> lock(g_cache_mutex);
+    if (!g_cache.market_db) {
+        // db() 已保证目录存在, 此处不重复 ensure
+        g_cache.market_db = subdir_locked(g_cache.db, "db") / "market.db";
+    }
+    return *g_cache.market_db;
 }
 
 void reset_for_test() {

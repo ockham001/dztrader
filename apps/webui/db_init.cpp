@@ -1,8 +1,6 @@
 #include "db_init.h"
 #include "repository.h"  // for hash_password
 
-#include <dztrader/marketstore/trading_sessions.h>
-
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -334,16 +332,10 @@ void run_schema(sqlite3* db) {
         }
     }
 
-    // platform.db 交易小节/集合竞价三表 + 90 品种/3 交易所默认种子（ADR 0018 决策 2/3、
-    // ADR 0071 决策 6、issue #627）。schema、种子数据与「只补缺失 key、已存在的行不动」的
-    // 版本更新策略都在 dzmarketstore（唯一真相源）；这里只负责每次建库/启动时调用一次
-    // （幂等：已有库只补缺失 key，用户手改过的行保留）。
-    try {
-        dztrader::marketstore::create_trading_session_schema(db);
-        dztrader::marketstore::seed_trading_sessions(db);
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("failed to init trading session tables: ") + e.what());
-    }
+    // 交易小节/集合竞价三表**不在这里建**：它们归 market.db，由 master 启动期统一建库并
+    // 播种（ADR 0073 决策 4；门面 `dzmarketstore::ensure_market_db`）。dzweb 曾有两条
+    // 入口跑这段建表+播种（`init_database()` 与 Repository 构造），迁移后必须清除——
+    // 否则 dzweb 会把三张表建回 platform.db，与 market.db 形成两份数据分叉（#642 AC）。
 }
 
 void init_database(const std::filesystem::path& db_path, sqlite3*& out_db) {
