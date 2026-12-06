@@ -47,6 +47,7 @@
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
 
 #include "common/ctp_events.h"
@@ -118,6 +119,7 @@ class TdPlaceOrderValidationTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string db_path_;
+    std::string market_db_path_;
     std::string channel_name_;
     std::filesystem::path shm_dir_;
 
@@ -128,6 +130,9 @@ protected:
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
     std::unique_ptr<PersistWriter> persist_;
+    /// 行情库写入者（#643：会话持两个写入者；本文件用例不写合约字典，但登录收尾的
+    /// flush 屏障会并行等两者，因此它必须真实可用）。
+    std::unique_ptr<PersistWriter> market_persist_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
@@ -158,6 +163,8 @@ protected:
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
         (void)dztrader::tdstore::ensure_trade_db(db_path_);
+        market_db_path_ = (dir_ / "market.db").string();
+        (void)dztrader::marketstore::ensure_market_db(market_db_path_);
 
         channel_name_ = dztrader::shm::test::unique_channel_name("dz_td_order_validation");
         shm_dir_ = dir_ / "shm";
@@ -175,12 +182,17 @@ protected:
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
-        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test");
+        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test", PersistRole::Trade);
         persist_->open();
         persist_->start_writer();
+        market_persist_ =
+            std::make_unique<PersistWriter>(market_db_path_, "dztd_test", PersistRole::Market);
+        market_persist_->open();
+        market_persist_->start_writer();
 
         session_ = std::make_unique<AccountSession>(
-            "acc1", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+            "acc1", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_}, queue_,
+            timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
@@ -206,6 +218,10 @@ protected:
             persist_->stop();
         }
         persist_.reset();
+        if (market_persist_) {
+            market_persist_->stop();
+        }
+        market_persist_.reset();
         queue_.reset();
         sem_.reset();
         order_id_meta_.reset();

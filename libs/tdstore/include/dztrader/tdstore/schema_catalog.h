@@ -79,6 +79,14 @@ std::span<const TableSchema> tables();
 /// 全部建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`；建库唯一入口）
 std::string build_schema_ddl();
 
+/// 单表建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`）。
+///
+/// 与 `build_schema_ddl()` 共用同一份声明与 DDL 生成逻辑（后者逐表拼接本函数），
+/// 供「只建其中一张表」的调用方使用：td 的行情写入者（#643）在 master 建库尚未建出
+/// 合约表时幂等自愈该表——建表语句仍只有这一处真相源，不手写第二份 DDL。
+/// 收口票 #646 把合约表声明迁入行情存储层后，td 侧不再调用本函数。
+[[nodiscard]] std::string build_table_ddl(const TableSchema& table);
+
 /// 某表对策略可见的列（`platform_internal == false`，声明序）；C API 投影的唯一依据
 [[nodiscard]] std::span<const ColumnSchema> strategy_visible_columns(const TableSchema& table);
 

@@ -65,6 +65,19 @@ using FlushNotifyFn = TdNotifyFn;
                                                    const FlushNotifyFn& notify,
                                                    std::string_view account_id);
 
+/// 并行等待两个 flush 屏障（#643 / ADR 0073 决策 6：拆库后「此前全部任务已提交」不再由
+/// 单个哨兵覆盖，交易库与行情库各一个哨兵）。
+///
+/// 为什么并行而不是串行：串行最坏是 `2 × timeout`（两个库各自超时），登录速度直接翻倍；
+/// 并行时总耗时由较慢的一个决定，上界仍是 `timeout` 量级。**不是**用「先等一个再等另一个，
+/// 各自 timeout/2」——那会让两个库各只拿到一半预算。
+///
+/// 两组等待各自负责「入队自己的哨兵 + 等它被消费」；本函数只负责并发调度与结果合并。
+/// @return 两者都返回 true 才 true（任一超时即屏障失败，调用方照常推进 Ready）。
+[[nodiscard]] bool run_flush_barrier_pair(const FlushWaitFn& first,
+                                          const FlushWaitFn& second,
+                                          std::chrono::milliseconds timeout);
+
 /// 收尾状态机. 调用方按 next() 推进并执行对应阶段的动作.
 class LoginFinalizer {
 public:

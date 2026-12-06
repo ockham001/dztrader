@@ -30,6 +30,25 @@ namespace dztrader::ctp {
 
 using namespace dztrader::shm;
 
+namespace {
+
+/// 停一个持久化写入者（析构与优雅退出共用）：异常只记日志、不向退出路径传播。
+/// #643 起 td 有两个写入者，停法是同一个——分别传入角色名以便日志区分。
+void stop_persist_writer(std::unique_ptr<PersistWriter>& writer, std::string_view role) {
+    if (writer == nullptr) {
+        return;
+    }
+    try {
+        writer->stop();
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("{} persist writer stop failed | error=\"{}\"", role, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("{} persist writer stop failed | error=\"unknown\"", role);
+    }
+}
+
+}  // namespace
+
 // ============================================================================
 // 构造 / 析构 / set_configs
 // ============================================================================
@@ -66,20 +85,28 @@ TdApi::TdApi(std::string name,
     order_id_meta_ = std::make_unique<shm::OrderIdMeta>(
         shm::OrderIdMeta::open_or_create(dztrader::CHANNEL_NAME_ORDER_ID, shm_dir_));
 
-    // 创建并打开 PersistWriter (SQLite 持久化, 启动时一次性 open + start_writer)
-    // db 路径: $DZTRADER_HOME/db/trade.db (统一库, 所有 td 网关共写, 多账户共享;
-    // master 建库/重建与 order_id 播种, td 只消费 — ADR 0041)
+    // 创建并打开两个 PersistWriter (#643 / ADR 0073 决策 6): 交易 / 行情各有独立队列、线程、
+    // 连接，一个库的卡顿/损坏/重建不影响另一个库的写入。
+    // - 交易库: $DZTRADER_HOME/db/trade.db (所有 td 网关共写, 多账户共享; master 建库/重建
+    //   与 order_id 播种, td 只消费 — ADR 0041)
+    // - 行情库: $DZTRADER_HOME/db/market.db (master 启动期建库并播种小节; 本写入者只写合约
+    //   字典、**不建库不重建** — ADR 0073 决策 4)
     // 失败策略用生产默认值 (ADR 0042); notify 转发 notify_ui_. 所有数据成员 (含 notify_ui_)
-    // 在进入 ctor 体前已构造完成, 而 persist_writer_ 在本体内才创建/启线程, lambda 捕获 this
-    // 只在 open()/Writer 线程回调时使用 —— 安全; 析构序上 ~TdApi 先 stop writer.
-    auto db_path = dztrader::paths::trade_db();
-    persist_writer_ = std::make_unique<PersistWriter>(
-        db_path.string(), name_, PersistPolicy{},
-        [this](DzNotifyLevel level, const std::string& message, bool popup) {
-            notify_ui_.notify(level, message, popup);
-        });
-    persist_writer_->open();
-    persist_writer_->start_writer();
+    // 在进入 ctor 体前已构造完成, 而两个 writer 在本体内才创建/启线程, lambda 捕获 this
+    // 只在 open()/Writer 线程回调时使用 —— 安全; 析构序上 ~TdApi 先 stop 两个 writer.
+    const auto persist_notify = [this](DzNotifyLevel level, const std::string& message,
+                                       bool popup) { notify_ui_.notify(level, message, popup); };
+    const auto db_path = dztrader::paths::trade_db();
+    trade_persist_writer_ = std::make_unique<PersistWriter>(
+        db_path.string(), name_, PersistRole::Trade, PersistPolicy{}, persist_notify);
+    trade_persist_writer_->open();
+    trade_persist_writer_->start_writer();
+
+    market_persist_writer_ =
+        std::make_unique<PersistWriter>(dztrader::paths::market_db().string(), name_,
+                                        PersistRole::Market, PersistPolicy{}, persist_notify);
+    market_persist_writer_->open();
+    market_persist_writer_->start_writer();
 
     // 无会话拒单 seq 分配器 (#13): 首次使用按账户从 DB MAX(seq) 播种.
     // 只读连接在首次分配时按需打开 (ensure_read_db), 失败则从 1 开始并记 WARN.
@@ -127,16 +154,9 @@ TdApi::~TdApi() {
                          account_id);
         }
     }
-    // 2. stop PersistWriter (drain 残留队列 + join Writer 线程, 30s 超时则 quick_exit)
-    if (persist_writer_ != nullptr) {
-        try {
-            persist_writer_->stop();
-        } catch (const std::exception& e) {
-            SPDLOG_ERROR("persist writer stop failed | error=\"{}\"", e.what());
-        } catch (...) {
-            SPDLOG_ERROR("persist writer stop unknown exception");
-        }
-    }
+    // 2. stop 两个 PersistWriter (各自 drain 残留队列 + join Writer 线程, 30s 超时则 quick_exit)
+    stop_persist_writer(trade_persist_writer_, "trade");
+    stop_persist_writer(market_persist_writer_, "market");
     // 3. sessions_ 析构由 unique_ptr 自动处理 (AccountSession 析构幂等 disconnect + 清理 CTP 资源)
     // 4. 清空事件队列 (此时所有 SPI 线程已退出, 无新事件)
     drain_event_queue();
@@ -596,16 +616,9 @@ void TdApi::handle_shutdown() {
             SPDLOG_ERROR("disconnect unknown exception on shutdown | account={}", account_id);
         }
     }
-    // 2. stop PersistWriter (drain 残留队列 + join Writer 线程)
-    if (persist_writer_ != nullptr) {
-        try {
-            persist_writer_->stop();
-        } catch (const std::exception& e) {
-            SPDLOG_ERROR("persist writer stop failed on shutdown | error=\"{}\"", e.what());
-        } catch (...) {
-            SPDLOG_ERROR("persist writer stop unknown exception on shutdown");
-        }
-    }
+    // 2. stop 两个 PersistWriter (各自 drain 残留队列 + join Writer 线程)
+    stop_persist_writer(trade_persist_writer_, "trade");
+    stop_persist_writer(market_persist_writer_, "market");
     SPDLOG_INFO("handle_shutdown completed");
 }
 
@@ -696,7 +709,8 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
     // 5. 构造 AccountSession 并 open (异常不传播, 仅记日志 + 通知 UI)
     try {
         auto session = std::make_unique<AccountSession>(
-            account_id, *order_id_meta_, event_writer_, *persist_writer_, event_queue_,
+            account_id, *order_id_meta_, event_writer_,
+            PersistWriters{*trade_persist_writer_, *market_persist_writer_}, event_queue_,
             timer_queue_,
             [this, account_id](DzAccountState state) {
                 // 契约 account-status: 会话内直调状态机的路径 (连接超时) 经统一出口推送
@@ -844,7 +858,7 @@ void TdApi::on_order_req(const shm::FrameView& view) {
             // 先分配 seq 再写帧/落库: 同事件两路同值, 帧序 = seq 序 (契约 td-data-sync §2).
             rec.base.seq = no_session_seq_.next(account_id);
             platform::write_struct(event_writer_, DZ_FRAME_ORDER_REPORT, rec.base);
-            persist_writer_->enqueue(PersistTask{PersistTask::Kind::Order, rec});
+            trade_persist_writer_->enqueue(PersistTask{PersistTask::Kind::Order, rec});
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td no_session reject failed | account={} order_id={} error=\"{}\"",
                          account_id, req.order_id, e.what());

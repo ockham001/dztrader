@@ -256,9 +256,10 @@ foreach(testfile ${TD_CTP_TESTS})
             _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0602)
     endif()
     # td_persist_writer_test 需要 td_persist_writer.cpp + td_persist_rows.cpp + dztdstore
+    # + dzmarketstore（#643：行情写入者用例要用 master 的建库门面造出 market.db 夹具）
     if(testname STREQUAL "td_persist_writer_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_persist_writer.cpp td/td_persist_rows.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # td_position_test / td_position_holding_test / td_exchange_parse_test 需要
     # td_position.cpp (纯逻辑, 不需要 SDK DB 层)；后者钉 #623 的 parse_exchange_id 行为等价
@@ -355,8 +356,9 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
             td/td_report_filter.cpp td/td_day_load.cpp td/td_login_finalize.cpp
             td/td_query_pacer.cpp td/td_query_lane.cpp)
+        # dzmarketstore：夹具用 master 的建库门面造 market.db（#643 起会话持两个写入者）
         target_link_libraries(dztd_ctp_${testname} PRIVATE
-            dztdstore dzshm dzshm_test_support dztd_ctp_api)
+            dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_api)
     endif()
 endforeach()
 

@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <format>
 #include <future>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <SQLiteCpp/Database.h>
@@ -26,14 +28,47 @@ namespace dztrader::ctp {
 
 namespace {
 
-constexpr int kBusyTimeoutMs = 10000;  ///< ADR 0042 §3: 写连接 busy_timeout 10s
 constexpr int kCacheSizeKb = 8000;
-/// 连续损坏重建上限：超过则只退避重试、不再改名重建（防坏盘每轮产生一个 `.old-*` 副本）
+/// 连续损坏重建上限：超过则只退避重试、不再改名重建（防坏盘每轮产生一个 `.old-*` 副本）。
+/// 只对交易写入者生效：行情写入者从不改名重建（ADR 0073 决策 4）。
 constexpr int kMaxCorruptionRebuilds = 3;
 
 /// SQLite 主 result code（低 8 位；扩展码在 extended code 中，主码相同）。
 constexpr int kSqliteCorrupt = 11;  ///< SQLITE_CORRUPT（库文件损坏/结构非法）
 constexpr int kSqliteNotADb = 26;   ///< SQLITE_NOTADB（文件头非法，不是 SQLite 库）
+
+/// 通知正文（ADR 0060 决策 2/5：同一事件只有一个级别、一条可折叠的通知文案）。
+///
+/// 两个库的文案必须**不同**：交易库持久化失败是「交易数据暂未落盘」，行情库是「合约字典
+/// 暂未落库」；分库后运维要能一眼判断该修哪个库（ADR 0073 决策 7 的同一口径——不复用一个
+/// 枚举/文案承载两个库的语义）。正文是纯 prose（review-checklist §2.6）：路径与底层错误只
+/// 进日志，不进消息中心；指纹稳定由固定 prose 保证（不含会变的路径/错误串）。
+struct PersistRoleText {
+    const char* failure;
+    const char* recovered;
+    const char* rebuilt;
+    const char* backlog;
+};
+
+constexpr PersistRoleText kTradeText{
+    .failure = "交易库持久化失败，数据暂未落盘；正在自动重试",
+    .recovered = "交易库持久化已恢复，数据正常落盘",
+    .rebuilt = "交易库损坏已重建，旧库已备份保留；数据正常落盘",
+    .backlog = "交易库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
+};
+
+constexpr PersistRoleText kMarketText{
+    .failure = "行情库持久化失败，合约字典暂未落库；正在自动重试",
+    .recovered = "行情库持久化已恢复，合约字典正常落盘",
+    // 行情库不在 td 侧重建设计内（ADR 0073 决策 4），本字段无使用点；保留统一形态
+    // 以免两处文案表结构漂移。复用 failure 文案只作兜底。
+    .rebuilt = "行情库持久化失败，合约字典暂未落库；正在自动重试",
+    .backlog = "行情库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
+};
+
+constexpr const PersistRoleText& role_text(PersistRole role) noexcept {
+    return role == PersistRole::Market ? kMarketText : kTradeText;
+}
 
 /// 错误文本归一到单行 prose（日志值 `error="..."` 用）：SQLite/建库门面的错误消息
 /// 自带 `| k=v` 片段与双引号，直接嵌入会形成未转义引号与嵌套 k=v（违反日志格式约定）。
@@ -55,10 +90,12 @@ std::string error_value(std::string_view error) {
 
 PersistWriter::PersistWriter(std::string db_path,
                              std::string gateway,
+                             PersistRole role,
                              PersistPolicy policy,
                              PersistNotifyFn notify)
     : db_path_(std::move(db_path)),
       gateway_(std::move(gateway)),
+      role_(role),
       policy_(std::move(policy)),
       notify_(std::move(notify)) {}
 
@@ -92,7 +129,7 @@ void PersistWriter::open() {
     }
     opened_ = true;
     if (try_open()) {
-        SPDLOG_INFO("trade db persist opened | path={}", db_path_);
+        SPDLOG_INFO("{} db persist opened | path={}", db_label(), db_path_);
     } else {
         // 首次建连失败不抛：Writer 线程按退避序列重连 (ADR 0042 §3).
         note_failure(last_error_);
@@ -198,6 +235,16 @@ void PersistWriter::stop_best_effort() {
 // ============================================================================
 
 void PersistWriter::enqueue(PersistTask task) {
+    // 路由守卫（#643）：交易/行情两个写入者的写种类互不相交。把一种写种类交给错误的
+    // 写入者必须当场拒掉而不是落进错误的库——交易写入者写不了合约表（它连的是 trade.db，
+    // 且其语句映射里没有 `InstrumentBatch`），行情写入者也写不了成交/委托。
+    // 这是**编程错误**（不是运行期可恢复的降级），所以记 ERROR 丢弃，不抛异常打断调用方
+    // 的 SPI/热路径；路由正确性由单元测试钉住。
+    if (!owns_kind(task.kind)) {
+        SPDLOG_ERROR("persist task routed to wrong writer | role={} kind={} path={}", db_label(),
+                     static_cast<int>(task.kind), db_path_);
+        return;
+    }
     bool backlog_warn = false;
     std::size_t queued = 0;
     {
@@ -227,11 +274,10 @@ void PersistWriter::enqueue(PersistTask task) {
     cv_.notify_one();
     if (backlog_warn) {
         // 积压只告警一次/积压期 (ADR 0042 §1: 队列不设上限, 内存兜底 + 阈值告警).
-        SPDLOG_WARN("trade db persist backlog | path={} queued={} threshold={}", db_path_, queued,
-                    policy_.backlog_warn_threshold);
+        SPDLOG_WARN("{} db persist backlog | path={} queued={} threshold={}", db_label(), db_path_,
+                    queued, policy_.backlog_warn_threshold);
         // 正文是纯 prose（review-checklist §2.6）：队列深度是日志字段，不是用户要读的正文。
-        emit_notify(DZ_NOTIFY_WARN, "交易库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
-                    false);
+        emit_notify(DZ_NOTIFY_WARN, role_text(role_).backlog, false);
     }
 }
 
@@ -377,89 +423,9 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
     last_error_.clear();
     try {
         SQLite::Transaction transaction(*db_);
+        // 批内按原始序逐条执行（FIFO 载重）；角色专属的写种类分发在 apply_task。
         for (auto& task : batch) {
-            switch (task.kind) {
-                case PersistTask::Kind::Order: {
-                    SQLite::Statement& stmt = statement_for(task.kind);
-                    stmt.reset();
-                    stmt.clearBindings();
-                    bind_order(stmt, std::get<OrderRecord>(task.data), gateway_);
-                    stmt.exec();
-                    break;
-                }
-                case PersistTask::Kind::Trade: {
-                    SQLite::Statement& stmt = statement_for(task.kind);
-                    stmt.reset();
-                    stmt.clearBindings();
-                    bind_trade(stmt, std::get<TradeRecord>(task.data), gateway_);
-                    stmt.exec();
-                    break;
-                }
-                case PersistTask::Kind::InstrumentBatch: {
-                    // 整批合约（#624 / ADR 0071 决策 5）：一个事务内逐行 upsert。批事务本身
-                    // 由外层 `SQLite::Transaction` 保证一次 fsync —— 这正是 107s → 0.4s 的
-                    // 全部来源（synchronous=FULL 下每提交一个事务一次 fsync）。
-                    //
-                    // schema v2（ADR 0071）：`bind_instrument` 同时承担写端契约校验，返回 false
-                    // = 该行必须拒绝（A 类缺失 / 身份守卫 / 超长等，函数内已记 ERROR）。拒行是
-                    // 逐行的：同批其余合法行照常写入，不能因为一行坏数据回滚整批。
-                    SQLite::Statement& stmt = statement_for(PersistTask::Kind::InstrumentBatch);
-                    for (const auto& record :
-                         std::get<std::vector<tdstore::InstrumentRecord>>(task.data)) {
-                        stmt.reset();
-                        stmt.clearBindings();
-                        if (!bind_instrument(stmt, record, gateway_)) {
-                            continue;
-                        }
-                        stmt.exec();
-                    }
-                    break;
-                }
-                case PersistTask::Kind::Position: {
-                    // 单行绝对态 upsert (盘中有变化时走它). task.trading_day 是当前交易日.
-                    const auto& row = std::get<std::vector<DzPositionInfo>>(task.data).front();
-                    SQLite::Statement& stmt = statement_for(task.kind);
-                    stmt.reset();
-                    stmt.clearBindings();
-                    bind_position(stmt, row, format_date(task.trading_day), gateway_);
-                    stmt.exec();
-                    break;
-                }
-                case PersistTask::Kind::TradingAccount: {
-                    SQLite::Statement& stmt = statement_for(task.kind);
-                    stmt.reset();
-                    stmt.clearBindings();
-                    bind_trading_account(stmt, std::get<DzTradingAccount>(task.data),
-                                         format_date(task.trading_day), gateway_);
-                    stmt.exec();
-                    break;
-                }
-                case PersistTask::Kind::PositionRebuild: {
-                    // 单事务重灌 (ADR 0045): 先删该账户当日行再 upsert 本组. 按批内原始序
-                    // 原位执行 — 早于它的 Position 行被清除, 晚于它的 Position 行覆盖
-                    // rebuild 结果, 不得把所有 DELETE 提前到所有 upsert 之前.
-                    // 只删当日行: 历史交易日行不可变.
-                    const std::string day = format_date(task.trading_day);
-                    SQLite::Statement& del = position_delete_statement();
-                    del.reset();
-                    del.clearBindings();
-                    del.bind(":account_id", task.account_id);
-                    del.bind(":date", day);
-                    del.exec();
-                    SQLite::Statement& stmt = statement_for(PersistTask::Kind::Position);
-                    for (const auto& row : std::get<std::vector<DzPositionInfo>>(task.data)) {
-                        stmt.reset();
-                        stmt.clearBindings();
-                        bind_position(stmt, row, day, gateway_);
-                        stmt.exec();
-                    }
-                    break;
-                }
-                case PersistTask::Kind::FlushSignal:
-                    // FIFO 哨兵: 收集 token 由 writer_loop 在批事务 commit 成功后统一
-                    // set_value. 保证 "wait_flush 返回" ⇒ "此前任务必已提交".
-                    break;
-            }
+            apply_task(task);
         }
         transaction.commit();
         return true;
@@ -482,6 +448,119 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
         last_error_ = "unknown persist error";
         reset_statements();
         return false;
+    }
+}
+
+void PersistWriter::apply_task(PersistTask& task) {
+    // 两个角色的写种类互不相交（#643 / ADR 0073 决策 6）：交易写入者的执行分支里没有
+    // `InstrumentBatch`，行情写入者的执行分支里没有四张交易表——不存在「同一写种类两套
+    // 实现」。`FlushSignal` 是屏障哨兵，两个角色都只收集 token（提交成功后统一 set_value）。
+    if (role_ == PersistRole::Market) {
+        apply_market_task(task);
+    } else {
+        apply_trade_task(task);
+    }
+}
+
+void PersistWriter::apply_trade_task(PersistTask& task) {
+    switch (task.kind) {
+        case PersistTask::Kind::Order: {
+            SQLite::Statement& stmt = trade_statement_for(task.kind);
+            stmt.reset();
+            stmt.clearBindings();
+            bind_order(stmt, std::get<OrderRecord>(task.data), gateway_);
+            stmt.exec();
+            break;
+        }
+        case PersistTask::Kind::Trade: {
+            SQLite::Statement& stmt = trade_statement_for(task.kind);
+            stmt.reset();
+            stmt.clearBindings();
+            bind_trade(stmt, std::get<TradeRecord>(task.data), gateway_);
+            stmt.exec();
+            break;
+        }
+        case PersistTask::Kind::Position: {
+            // 单行绝对态 upsert (盘中有变化时走它). task.trading_day 是当前交易日.
+            const auto& row = std::get<std::vector<DzPositionInfo>>(task.data).front();
+            SQLite::Statement& stmt = trade_statement_for(task.kind);
+            stmt.reset();
+            stmt.clearBindings();
+            bind_position(stmt, row, format_date(task.trading_day), gateway_);
+            stmt.exec();
+            break;
+        }
+        case PersistTask::Kind::TradingAccount: {
+            SQLite::Statement& stmt = trade_statement_for(task.kind);
+            stmt.reset();
+            stmt.clearBindings();
+            bind_trading_account(stmt, std::get<DzTradingAccount>(task.data),
+                                 format_date(task.trading_day), gateway_);
+            stmt.exec();
+            break;
+        }
+        case PersistTask::Kind::PositionRebuild: {
+            // 单事务重灌 (ADR 0045): 先删该账户当日行再 upsert 本组. 按批内原始序
+            // 原位执行 — 早于它的 Position 行被清除, 晚于它的 Position 行覆盖
+            // rebuild 结果, 不得把所有 DELETE 提前到所有 upsert 之前.
+            // 只删当日行: 历史交易日行不可变.
+            const std::string day = format_date(task.trading_day);
+            SQLite::Statement& del = position_delete_statement();
+            del.reset();
+            del.clearBindings();
+            del.bind(":account_id", task.account_id);
+            del.bind(":date", day);
+            del.exec();
+            SQLite::Statement& stmt = trade_statement_for(PersistTask::Kind::Position);
+            for (const auto& row : std::get<std::vector<DzPositionInfo>>(task.data)) {
+                stmt.reset();
+                stmt.clearBindings();
+                bind_position(stmt, row, day, gateway_);
+                stmt.exec();
+            }
+            break;
+        }
+        case PersistTask::Kind::FlushSignal:
+            // FIFO 哨兵: 收集 token 由 writer_loop 在批事务 commit 成功后统一
+            // set_value. 保证 "wait_flush 返回" ⇒ "此前任务必已提交".
+            break;
+        case PersistTask::Kind::InstrumentBatch:
+            // 不可能到达（enqueue 的角色守卫已拒）；放进 switch 只为让 -Wswitch 完整。
+            throw std::logic_error("instrument batch routed to trade persist writer");
+    }
+}
+
+void PersistWriter::apply_market_task(PersistTask& task) {
+    switch (task.kind) {
+        case PersistTask::Kind::InstrumentBatch: {
+            // 整批合约（#624 / ADR 0071 决策 5）：一个事务内逐行 upsert。批事务本身
+            // 由外层 `SQLite::Transaction` 保证一次 fsync —— 这正是 107s → 0.4s 的
+            // 全部来源（synchronous=FULL 下每提交一个事务一次 fsync）。
+            //
+            // schema v2（ADR 0071）：`bind_instrument` 同时承担写端契约校验，返回 false
+            // = 该行必须拒绝（A 类缺失 / 身份守卫 / 超长等，函数内已记 ERROR）。拒行是
+            // 逐行的：同批其余合法行照常写入，不能因为一行坏数据回滚整批。
+            SQLite::Statement& stmt = market_statement_for(PersistTask::Kind::InstrumentBatch);
+            for (const auto& record : std::get<std::vector<tdstore::InstrumentRecord>>(task.data)) {
+                stmt.reset();
+                stmt.clearBindings();
+                if (!bind_instrument(stmt, record, gateway_)) {
+                    continue;
+                }
+                stmt.exec();
+            }
+            break;
+        }
+        case PersistTask::Kind::FlushSignal:
+            // 同交易写入者：哨兵在批事务提交成功后统一 set_value。
+            break;
+        case PersistTask::Kind::Order:
+        case PersistTask::Kind::Trade:
+        case PersistTask::Kind::Position:
+        case PersistTask::Kind::TradingAccount:
+        case PersistTask::Kind::PositionRebuild:
+            // 不可能到达（enqueue 的角色守卫已拒）；放进 switch 只为让 -Wswitch 完整。
+            throw std::logic_error("trade task routed to market persist writer");
     }
 }
 
@@ -531,48 +610,102 @@ void PersistWriter::fail_pending_flush_waiters() {
 bool PersistWriter::try_open() {
     close_connection();
     try {
-        // 建库门面 (master 负责建库, td 侧幂等兜底): 缺失库补建、旧版本/损坏库改名重建.
-        const tdstore::TradeDbInitReport report = tdstore::ensure_trade_db(db_path_);
-        if (report.status == tdstore::TradeDbInitReport::Status::Rebuilt) {
-            // ADR 0042 §3: 坏库/旧库改名保留 + 新建 + ERROR, 交易继续.
-            SPDLOG_ERROR("trade db rebuilt | path={} reason={} backup={}", db_path_,
-                         report.rebuild_reason, report.backup_path);
-            // 重建即本轮失败事件: 首次失败发 ERROR 弹窗一次, 后续失败按"持续"分级限频
-            // (同一事件不得两次 ERROR 弹窗); 首个批提交成功时 note_recovered() 发恢复 INFO.
-            // 正文用纯 prose（review-checklist §2.6）：路径/原因/备份名都留在上面的日志里。
-            if (!failing_) {
-                failing_ = true;
-                last_notify_ = std::chrono::steady_clock::now();
-                emit_notify(DZ_NOTIFY_ERROR, "交易库损坏已重建，旧库已备份保留；数据正常落盘",
-                            true);
-            }
+        if (role_ == PersistRole::Market) {
+            open_market_database();
+        } else {
+            open_trade_database();
         }
-
-        auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
-        db->exec(std::format("PRAGMA busy_timeout={}", kBusyTimeoutMs));
-        db->exec("PRAGMA synchronous=FULL");
-        db->exec(std::format("PRAGMA cache_size=-{}", kCacheSizeKb));
-        db->exec("PRAGMA temp_store=MEMORY");
-        const std::string journal_mode = db->execAndGet("PRAGMA journal_mode=WAL").getString();
-        if (journal_mode != "wal") {
-            // WAL 转换需独占锁且 busy_timeout 不生效: 视为可重试的建连失败.
-            throw std::runtime_error("trade db wal conversion failed | mode=" + journal_mode);
-        }
-        db_ = std::move(db);
         connected_ = true;
-        SPDLOG_INFO("trade db opened | path={}", db_path_);
+        SPDLOG_INFO("{} db opened | path={}", db_label(), db_path_);
         return true;
     } catch (const std::exception& e) {
         close_connection();
         last_error_ = error_value(e.what());
-        SPDLOG_DEBUG("trade db open failed | path={} error=\"{}\"", db_path_, last_error_);
+        SPDLOG_DEBUG("{} db open failed | path={} error=\"{}\"", db_label(), db_path_, last_error_);
         return false;
     } catch (...) {
         close_connection();
         last_error_ = "unknown open error";
-        SPDLOG_DEBUG("trade db open failed | path={} error=\"unknown\"", db_path_);
+        SPDLOG_DEBUG("{} db open failed | path={} error=\"unknown\"", db_label(), db_path_);
         return false;
     }
+}
+
+void PersistWriter::open_trade_database() {
+    // 建库门面 (master 负责建库, td 侧幂等兜底): 缺失库补建、旧版本/损坏库改名重建.
+    const tdstore::TradeDbInitReport report = tdstore::ensure_trade_db(db_path_);
+    if (report.status == tdstore::TradeDbInitReport::Status::Rebuilt) {
+        // ADR 0042 §3: 坏库/旧库改名保留 + 新建 + ERROR, 交易继续.
+        SPDLOG_ERROR("trade db rebuilt | path={} reason={} backup={}", db_path_,
+                     report.rebuild_reason, report.backup_path);
+        // 重建即本轮失败事件: 首次失败发 ERROR 弹窗一次, 后续失败按"持续"分级限频
+        // (同一事件不得两次 ERROR 弹窗); 首个批提交成功时 note_recovered() 发恢复 INFO.
+        // 正文用纯 prose（review-checklist §2.6）：路径/原因/备份名都留在上面的日志里。
+        if (!failing_) {
+            failing_ = true;
+            last_notify_ = std::chrono::steady_clock::now();
+            emit_notify(DZ_NOTIFY_ERROR, role_text(role_).rebuilt, true);
+        }
+    }
+    auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
+    apply_write_pragmas(*db);
+    // WAL 转换需独占锁且 busy_timeout 不生效: 失败视为可重试的建连失败, 由 Writer 线程
+    // 退避重连（ADR 0042 §3）。
+    const std::string journal_mode = db->execAndGet("PRAGMA journal_mode=WAL").getString();
+    if (journal_mode != "wal") {
+        throw std::runtime_error("trade db wal conversion failed | mode=" + journal_mode);
+    }
+    db_ = std::move(db);
+}
+
+void PersistWriter::open_market_database() {
+    // 行情库**只探测、不建库、不改名重建**（ADR 0073 决策 4：market.db 是多写入者文件，
+    // 只有 master 在启动期创建与改名重建；td 各自重建会让其他进程持旧 inode，即裂脑）。
+    // 文件缺失（master 建库失败 / 尚未启动）或不可用时抛可重试错误，Writer 线程退避重连——
+    // master 建好/重建后按路径重新打开，自动恢复。
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(db_path_, ec);
+    if (ec) {
+        throw std::runtime_error(std::format("market db exists check failed | path={} error=\"{}\"",
+                                             db_path_, ec.message()));
+    }
+    if (!exists) {
+        throw std::runtime_error(
+            std::format("market db missing (master builds it) | path={}", db_path_));
+    }
+    auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
+    apply_write_pragmas(*db);
+    // WAL 是建库方的库级持久属性（ADR 0073 决策 2）：td 只校验不切换——转换需独占锁，
+    // 且建库/重建归 master。不是 WAL 说明这不是平台建出的行情库，按不可用降级。
+    const std::string journal_mode = db->execAndGet("PRAGMA journal_mode").getString();
+    if (journal_mode != "wal") {
+        throw std::runtime_error(
+            std::format("market db journal mode is not wal | mode={}", journal_mode));
+    }
+    // 探测版本：master 建库必写 user_version；0 = 不是平台建出的行情库，不往里写
+    // （ADR 0073 决策 4「dzweb 与 td 只探测不重建」）。版本相等校验归 master 与读端
+    // （#644/#646）：写入者只需要「这是行情库、要写的表在」。
+    const int64_t version = db->execAndGet("PRAGMA user_version").getInt64();
+    if (version <= 0) {
+        throw std::runtime_error(std::format(
+            "market db schema version missing | path={} version={}", db_path_, version));
+    }
+    // 临时桥（#646 收口）：合约表的建表目前仍由本写入者在建连时幂等自愈——master 的
+    // `ensure_market_db` 在本票之前只建三张小节表。声明仍在 tdstore（唯一真相源），
+    // `build_table_ddl` 与交易库建库共用同一份声明。**不建库、不改名重建**，只补齐本
+    // 写入者要写的表；#646 把 instruments 声明迁入 marketstore、由 master 建库期建出后，
+    // 本段删除。
+    db->exec(tdstore::build_table_ddl(tdstore::instruments_schema()));
+    db_ = std::move(db);
+}
+
+void PersistWriter::apply_write_pragmas(SQLite::Database& db) {
+    // 写连接 busy_timeout 15 s（ADR 0073 决策 2）：两个写入者同档位。dzweb 只读 200 ms /
+    // SDK 只读 5 s 是刻意的不对称档位，不随这里变。
+    db.exec(std::format("PRAGMA busy_timeout={}", kWriteBusyTimeout.count()));
+    db.exec("PRAGMA synchronous=FULL");
+    db.exec(std::format("PRAGMA cache_size=-{}", kCacheSizeKb));
+    db.exec("PRAGMA temp_store=MEMORY");
 }
 
 void PersistWriter::close_connection() {
@@ -590,7 +723,24 @@ void PersistWriter::reset_statements() {
     stmt_position_delete_.reset();
 }
 
-SQLite::Statement& PersistWriter::statement_for(PersistTask::Kind kind) {
+bool PersistWriter::owns_kind(PersistTask::Kind kind) const noexcept {
+    switch (kind) {
+        case PersistTask::Kind::Order:
+        case PersistTask::Kind::Trade:
+        case PersistTask::Kind::Position:
+        case PersistTask::Kind::TradingAccount:
+        case PersistTask::Kind::PositionRebuild:
+            return role_ == PersistRole::Trade;
+        case PersistTask::Kind::InstrumentBatch:
+            return role_ == PersistRole::Market;
+        case PersistTask::Kind::FlushSignal:
+            // 屏障哨兵不属于数据行：两个写入者都要能收自己的 flush token。
+            return true;
+    }
+    return false;
+}
+
+SQLite::Statement& PersistWriter::trade_statement_for(PersistTask::Kind kind) {
     std::unique_ptr<SQLite::Statement>* slot = nullptr;
     std::string sql;
     switch (kind) {
@@ -611,20 +761,30 @@ SQLite::Statement& PersistWriter::statement_for(PersistTask::Kind kind) {
             sql = tdstore::build_upsert_sql(tdstore::trading_accounts_schema());
             break;
         case PersistTask::Kind::InstrumentBatch:
-            slot = &stmt_instrument_;
-            sql = tdstore::build_upsert_sql(tdstore::instruments_schema());
-            break;
+            // 合约表不属于交易写入者的语句映射（#643 / ADR 0073 决策 6：只留行情侧一份）。
+            throw std::logic_error("instrument batch has no trade writer statement");
         case PersistTask::Kind::PositionRebuild:
         case PersistTask::Kind::FlushSignal:
             break;
     }
     if (slot == nullptr) {
-        throw std::runtime_error("persist task kind has no upsert statement");
+        throw std::runtime_error("persist task kind has no trade upsert statement");
     }
     if (!*slot) {
         *slot = std::make_unique<SQLite::Statement>(*db_, sql);
     }
     return **slot;
+}
+
+SQLite::Statement& PersistWriter::market_statement_for(PersistTask::Kind kind) {
+    if (kind != PersistTask::Kind::InstrumentBatch) {
+        throw std::logic_error("persist task kind has no market writer statement");
+    }
+    if (!stmt_instrument_) {
+        stmt_instrument_ = std::make_unique<SQLite::Statement>(
+            *db_, tdstore::build_upsert_sql(tdstore::instruments_schema()));
+    }
+    return *stmt_instrument_;
 }
 
 SQLite::Statement& PersistWriter::position_delete_statement() {
@@ -639,6 +799,15 @@ SQLite::Statement& PersistWriter::position_delete_statement() {
 void PersistWriter::handle_corruption(int primary_code) {
     // Release 下 SPDLOG_DEBUG 被编译掉 (SPDLOG_ACTIVE_LEVEL), 显式消费入参防 unused-parameter.
     (void)primary_code;
+    if (role_ == PersistRole::Market) {
+        // 行情库**不重建**（ADR 0073 决策 4：只有 master 能改名重建）。关闭连接后交给下一
+        // 轮建连重新探测：坏文件在 master 重建前会持续失败，ERROR 已由 note_failure 按分级
+        // 限频发出；不得在这里调用任何建库门面，否则一个进程的改名会让其他进程持旧 inode。
+        SPDLOG_DEBUG("market db corrupt, will retry open without rebuild | path={} code={}",
+                     db_path_, primary_code);
+        close_connection();
+        return;
+    }
     if (corruption_rebuilds_ >= kMaxCorruptionRebuilds) {
         // 连续多轮重建仍损坏: 视为持续失败, 只退避重试 (不再改名, 防 .old-* 副本风暴).
         SPDLOG_DEBUG(
@@ -666,26 +835,30 @@ void PersistWriter::note_failure(const std::string& message) {
     // 「首次 / 持续」这个区别靠日志（首次 ERROR、持续 ERROR 带 still failing）表达，
     // 不进通知正文——正文一旦不同，指纹就不同，折叠必然失效。
     //
+    // 正文按库区分（#643 / ADR 0073 决策 7 同一口径）：交易库与行情库的失败文案不同，
+    // 运维才能一眼判断该修哪个库；同一库内的首报/持续仍共用同一句以保住指纹。
+    //
     // 正文是**纯 prose**（review-checklist §2.6）：`| k=v` 是日志形态，直接进消息中心会让
     // 用户看到一行日志而不是一句人话。路径与底层错误留在日志里，正文只说明发生了什么。
     // 指纹稳定性由固定 prose 保证（不含会变的路径/错误串，归一化后必定同指纹）。
-    constexpr const char* kNotifyText = "交易库持久化失败，数据暂未落盘；正在自动重试";
+    const char* notify_text = role_text(role_).failure;
     if (!failing_) {
         failing_ = true;
         last_notify_ = now;
-        SPDLOG_ERROR("trade db persist failed | path={} error=\"{}\"", db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, kNotifyText, true);
+        SPDLOG_ERROR("{} db persist failed | path={} error=\"{}\"", db_label(), db_path_, message);
+        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
         return;
     }
     if (now - last_notify_ >= policy_.sustained_notify_interval) {
         last_notify_ = now;
-        SPDLOG_ERROR("trade db persist still failing | path={} error=\"{}\"", db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, kNotifyText, true);
+        SPDLOG_ERROR("{} db persist still failing | path={} error=\"{}\"", db_label(), db_path_,
+                     message);
+        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
         return;
     }
     // 首次 ERROR / 每 5 分钟 ERROR 之外不刷屏: 只留 DEBUG 轨迹.
-    SPDLOG_DEBUG("trade db persist still failing (throttled) | path={} error=\"{}\"", db_path_,
-                 message);
+    SPDLOG_DEBUG("{} db persist still failing (throttled) | path={} error=\"{}\"", db_label(),
+                 db_path_, message);
 }
 
 void PersistWriter::note_recovered() {
@@ -693,8 +866,12 @@ void PersistWriter::note_recovered() {
         return;
     }
     failing_ = false;
-    SPDLOG_INFO("trade db persist recovered | path={}", db_path_);
-    emit_notify(DZ_NOTIFY_INFO, "交易库持久化已恢复，数据正常落盘", false);
+    SPDLOG_INFO("{} db persist recovered | path={}", db_label(), db_path_);
+    emit_notify(DZ_NOTIFY_INFO, role_text(role_).recovered, false);
+}
+
+const char* PersistWriter::db_label() const noexcept {
+    return role_ == PersistRole::Market ? "market" : "trade";
 }
 
 void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const {

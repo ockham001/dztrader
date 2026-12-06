@@ -1,6 +1,7 @@
 #include "td/td_login_finalize.h"
 
 #include <format>
+#include <future>
 #include <string>
 
 #include <spdlog/spdlog.h>
@@ -22,6 +23,18 @@ FlushBarrierResult run_flush_barrier(const FlushWaitFn& wait_flushed,
         notify(DZ_NOTIFY_ERROR, message, true);
     }
     return FlushBarrierResult::TimedOut;
+}
+
+bool run_flush_barrier_pair(const FlushWaitFn& first,
+                            const FlushWaitFn& second,
+                            std::chrono::milliseconds timeout) {
+    // 显式 launch::async：默认的 deferred 策略会把 second 推迟到 get() 时才执行，那样又变成
+    // 串行等待（正是本函数要避免的）。两个 wait 各自持有完整 timeout，但并发执行 →
+    // 总等待上界仍是 timeout 量级，而不是 2×timeout。
+    std::future<bool> second_committed =
+        std::async(std::launch::async, [&second, timeout]() { return second(timeout); });
+    const bool first_committed = first(timeout);
+    return first_committed && second_committed.get();
 }
 
 void LoginFinalizer::on_position_done() noexcept {

@@ -29,6 +29,18 @@ class Statement;
 
 namespace dztrader::ctp {
 
+/// 持久化写入者的库归属（#643 / ADR 0073 决策 6：td 拆两个独立写入者）。
+///
+/// - `Trade`：四张账户交易表 → `trade.db`。缺失/旧版本/损坏时经 tdstore 建库门面恢复
+///   （master 负责建库，td 侧兜底为幂等 + 按库隔离的改名重建）。
+/// - `Market`：合约字典 `instruments` → `market.db`。**只探测不建库、不改名重建**
+///   （ADR 0073 决策 4：market.db 是多写入者文件，改名重建只能由 master 执行；
+///   文件缺失/损坏时本写入者退避重连，master 建好/重建后自动恢复）。
+///
+/// 两个角色的写入种类**互不相交**（只有 `FlushSignal` 两者共有，它是屏障哨兵而非数据行）：
+/// 交易写入者不认识 `InstrumentBatch`，行情写入者不认识四张交易表的 Kind。
+enum class PersistRole : uint8_t { Trade, Market };
+
 /// 持久化任务 (队列元素). `data` 一律**值拷贝**入队（`OrderRecord` 自 #583 起带 leg 明细
 /// vector，深拷贝后与调用方解耦）；JSON 序列化仍在 Writer 线程做，避免 SPI/主线程 to_json
 /// 抛异常。
@@ -36,15 +48,19 @@ namespace dztrader::ctp {
 /// PersistTask{Kind::X, rec}, 新增成员只能追加在尾部.
 struct PersistTask {
     enum class Kind : uint8_t {
+        /// @name 交易写入者（PersistRole::Trade）的写种类
+        /// @{
         Order,
         Trade,
         Position,         // 单行绝对态 upsert (盘中有变化时走它)
         TradingAccount,   // 单行绝对态 upsert
         PositionRebuild,  // 单事务重灌: 清该账户当日持仓行 + upsert 本组 (ADR 0045)
-        FlushSignal,      // FIFO 哨兵: 此前任务必已提交 (flush 屏障)
+        /// @}
+        FlushSignal,  // FIFO 哨兵: 此前任务必已提交 (flush 屏障; 两个角色共用)
         /// 整批合约 upsert（#624 / ADR 0071 决策 5）：登录装载在 `is_last` 时一次性入队
         /// 整批。**合约字典只有这一种入队形态**——原来的逐行 `Instrument` kind 已删除
         /// （AGENTS §三.1：同一能力不允许两套实现并存），因为逐行入队正是 107s 的根因。
+        /// #643 起它只属于行情写入者（PersistRole::Market）。
         InstrumentBatch,
     } kind;
 
@@ -92,22 +108,28 @@ struct PersistPolicy {
 
 /// 专用 SQLite Writer 线程 + 队列 (ADR 0042; 直连 SQLiteCpp).
 ///
+/// **一个实例 = 一个库 + 一条独立队列/线程/连接**（#643 / ADR 0073 决策 6）：td 进程持有
+/// 两个实例（交易 / 行情），互不共享队列、线程、连接与 busy_timeout 状态——任一库的
+/// 卡顿、损坏、重建都不会影响另一个库的写入。
+///
 /// 线程模型 (事件驱动, 无轮询):
-/// - 调用线程: enqueue(task) 只做内存入队 (不设上限、不阻塞)
+/// - 调用线程: enqueue(task) 只做内存入队 (不设上限、不阻塞; 不属于本角色写种类的任务
+///   记 ERROR 后丢弃——路由错误不得让数据写进错误的库)
 /// - Writer 线程: 等待队列非空, drain 为一批, 单事务提交; 提交成功才出队
 ///
 /// 失败策略 (ADR 0042):
 /// - 批事务失败: 整批回滚并保留, Writer 线程主动退避重试 (不依赖下一次业务事件);
-/// - 建连失败: 同一退避序列重连 (td 不因交易库不可用而停止交易);
-/// - 坏库 (CORRUPT/NOTADB/不可读): 关闭连接, 下次建连走 tdstore 建库门面
-///   (旧库改名保留 + 新建), 记 ERROR; 不在同一坏文件上无限重试;
+/// - 建连失败: 同一退避序列重连 (td 不因任一库不可用而停止交易);
+/// - 坏库 (CORRUPT/NOTADB/不可读): 关闭连接, 下次建连按角色处理——
+///   交易写入者走 tdstore 建库门面 (旧库改名保留 + 新建)，行情写入者**只重试不重建**
+///   (ADR 0073 决策 4)，记 ERROR; 不在同一坏文件上无限重试;
 /// - 通知分级: 首次失败 ERROR 弹窗 1 次 / 持续每 5 分钟最多 1 次 ERROR (节奏沿用
 ///   ADR 0042 决策 4; 级别由 ADR 0060 决策 5 收敛为 ERROR; dzweb 按指纹折叠成一条 ×N,
 ///   不重复弹窗) / 恢复 INFO 1 次;
 /// - 退出排空失败: 只记 ERROR 并退出 (未提交内存积压丢弃, 已知限制).
 ///
 /// 生命周期:
-/// 1. open(): 首次建连尝试 (缺失库补建 / 坏库改名重建; 失败不抛, Writer 线程退避重连)
+/// 1. open(): 首次建连尝试 (交易库: 缺失库补建 / 坏库改名重建; 行情库: 只打开既有库)
 /// 2. start_writer(): 启动 Writer 线程
 /// 3. (运行期) enqueue(): 调用线程入队
 /// 4. stop(): 停止 + 排空残留 + join Writer + 关闭数据库
@@ -116,10 +138,16 @@ public:
     /// shutdown 等待上限 (fsync 大事务兜底).
     static constexpr auto kShutdownTimeout = std::chrono::seconds(30);
 
-    /// 构造 (不连接数据库). db_path 为交易库文件路径; gateway 为写入来源 td 实例名
-    /// (交易库审计列, 不进唯一键). policy/notify 为空用生产默认/仅日志.
+    /// 写连接 busy_timeout（ADR 0073 决策 2：两个写入者同为 15 s；dzweb 只读 200 ms、
+    /// SDK 只读 5 s 是刻意的不对称档位，不随这里变）。
+    static constexpr std::chrono::milliseconds kWriteBusyTimeout{15000};
+
+    /// 构造 (不连接数据库). db_path 为角色对应的库文件路径; gateway 为写入来源 td 实例名
+    /// (审计列, 不进唯一键); role 决定连哪个库、认哪些写种类、坏库是否重建.
+    /// policy/notify 为空用生产默认/仅日志.
     explicit PersistWriter(std::string db_path,
                            std::string gateway,
+                           PersistRole role,
                            PersistPolicy policy = {},
                            PersistNotifyFn notify = {});
     ~PersistWriter();
@@ -156,22 +184,38 @@ public:
     bool wait_flush(uint64_t token, std::chrono::milliseconds timeout);
 
 private:
-    /// 建连尝试 (open()/Writer 线程): ensure_trade_db -> 打开连接 -> 连接级 PRAGMA ->
-    /// 语句失效重建. 失败返回 false 并记录 last_error_.
+    /// 建连尝试 (open()/Writer 线程): 按角色打开对应库 -> 连接级 PRAGMA -> 语句失效重建.
+    /// 失败返回 false 并记录 last_error_.
     bool try_open();
+    /// 交易写入者建连: tdstore 建库门面 (缺失补建 / 旧版本/损坏改名重建) + 打开 + PRAGMA.
+    void open_trade_database();
+    /// 行情写入者建连: 只打开**既有** market.db, 不建库/不改名重建 (ADR 0073 决策 4);
+    /// 幂等自愈合约表 (临时桥, #646 收口后由 master 建库期建出).
+    void open_market_database();
+    /// 两个写入者共用的连接级 PRAGMA（busy_timeout 15 s / synchronous=FULL / cache / temp）.
+    static void apply_write_pragmas(SQLite::Database& db);
     void close_connection();
     void reset_statements();
-    [[nodiscard]] SQLite::Statement& statement_for(PersistTask::Kind kind);
+    /// 该角色是否拥有这个写种类 (FlushSignal 两者共有; 数据行一一归属).
+    [[nodiscard]] bool owns_kind(PersistTask::Kind kind) const noexcept;
+    /// 交易写入者的语句映射: 四张交易表 (+ 持仓整组删除), **不含合约表**.
+    [[nodiscard]] SQLite::Statement& trade_statement_for(PersistTask::Kind kind);
+    /// 行情写入者的语句映射: **只有合约表**整批 upsert.
+    [[nodiscard]] SQLite::Statement& market_statement_for(PersistTask::Kind kind);
     [[nodiscard]] SQLite::Statement& position_delete_statement();
 
     void writer_loop();
     /// 等待并取走整批 (drain). 返回 false = 已停止且队列空.
     bool take_batch(std::vector<PersistTask>& batch);
     /// 单事务执行一批 (按原始序, FIFO 载重). 成功 commit 返回 true; 失败整批回滚返回 false,
-    /// last_error_ 记录原因; 损坏库时关闭连接交给下一轮建连重建.
+    /// last_error_ 记录原因; 损坏库时关闭连接交给下一轮建连处理.
     bool commit_batch(std::vector<PersistTask>& batch);
-    /// 批执行命中损坏库 (CORRUPT/NOTADB): 关闭连接交给下一轮建连改名重建;
-    /// 连续重建超上限后只退避重试 (不再产生 .old-* 副本).
+    /// 批内单个任务的写执行 (由 commit_batch 在事务内按原位调用).
+    void apply_task(PersistTask& task);
+    void apply_trade_task(PersistTask& task);
+    void apply_market_task(PersistTask& task);
+    /// 批执行命中损坏库 (CORRUPT/NOTADB): 关闭连接交给下一轮建连;
+    /// 交易写入者重建 (连续超上限后只退避重试), 行情写入者只重试 (不改名重建).
     void handle_corruption(int primary_code);
     /// 提交成功后 set_value 本批全部 FlushSignal token.
     void signal_flush_tokens(const std::vector<PersistTask>& batch);
@@ -184,6 +228,8 @@ private:
     void note_failure(const std::string& message);
     void note_recovered();
     void emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const;
+    /// 日志/通知里的库名 ("trade" / "market").
+    [[nodiscard]] const char* db_label() const noexcept;
 
     /// stop/析构兜底: 等待 Writer 退出 (best-effort 短超时, 不 quick_exit).
     void stop_best_effort();
@@ -197,6 +243,7 @@ private:
 
     std::string db_path_;
     std::string gateway_;
+    PersistRole role_;
     PersistPolicy policy_;
     PersistNotifyFn notify_;
 
@@ -235,6 +282,17 @@ private:
     /// 两者不并发).
     bool failing_ = false;
     std::chrono::steady_clock::time_point last_notify_{};
+};
+
+/// 账户会话持有的两个写入者（#643 / ADR 0073 决策 6）：账户交易数据与行情元数据各有
+/// 独立队列 / 线程 / 连接，登录收尾的「已提交」屏障并行等两者排空。
+///
+/// 为什么是一个聚合而不是会话里两个平铺引用：会话的每个持久化调用点都能一眼看出
+/// 「这笔数据属于哪个库」——交易写入者不认识 `InstrumentBatch`，行情写入者不认识交易表，
+/// 路由错误在 enqueue 处就会被拒（不静默落错库）。
+struct PersistWriters {
+    PersistWriter& trade;   ///< 四张账户交易表 → trade.db
+    PersistWriter& market;  ///< 合约字典 → market.db
 };
 
 }  // namespace dztrader::ctp

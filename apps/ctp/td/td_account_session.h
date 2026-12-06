@@ -94,11 +94,17 @@ enum class CancelOutcome : uint8_t {
 
 class AccountSession {
 public:
+    /// 登录收尾 flush 屏障的**总**超时（#643 / ADR 0073 决策 6：两个写入者并行等待，
+    /// 总超时 5 s 量级，不因拆库翻倍到 10 s）。超时只发 ERROR 通知并照常推进 Ready
+    /// (ADR 0042 §5：持久化降级不得阻塞交易)。
+    static constexpr std::chrono::milliseconds kLoginFlushTotalTimeout{5000};
+
     /// 构造 (不连接 CTP).
     /// @param account_id 柜台真实投资者代码 (CTP InvestorID 与 UserID 同值, ADR 0056)
     /// @param order_id_meta 跨进程共享的 order_id 计数器 (外部拥有)
     /// @param event_writer SHM 多写入者 (外部拥有, 多账户共享)
-    /// @param persist_writer SQLite 持久化 writer (外部拥有, 多账户共享)
+    /// @param persist_writers 两个 SQLite 持久化 writer（交易 / 行情，外部拥有、多账户共享；
+    ///   #643 / ADR 0073 决策 6：各有独立队列/线程/连接，本会话只负责把写种类路由到正确的库）
     /// @param event_queue SPI -> 主线程事件队列 (shared_ptr)
     /// @param timer_queue 定时器队列 (外部拥有)
     /// @param account_state_cb 可选账户状态通知回调 (会话内直调状态机的路径经它推送,
@@ -110,7 +116,7 @@ public:
     AccountSession(std::string account_id,
                    shm::OrderIdMeta& order_id_meta,
                    shm::MultiWriter& event_writer,
-                   PersistWriter& persist_writer,
+                   PersistWriters persist_writers,
                    const MpmcQueuePtr& event_queue,
                    dztrader::core::TimerQueue& timer_queue,
                    std::function<void(DzAccountState)> account_state_cb = nullptr,
@@ -488,10 +494,11 @@ public:
 
     /// 合约字典持久化开关（#624 / ADR 0071 决策 5 / 契约 td-config §2.2 的 `sync_instruments`）。
     ///
-    /// `true` = 本账户登录时查询到的合约写进 `trade.db` 的 `instruments` 表；`false`（默认）
+    /// `true` = 本账户登录时查询到的合约写进 `market.db` 的 `instruments` 表（#643 起行情
+    /// 库；此前在 `trade.db`）；`false`（默认）
     /// = 照常查询、照常填内存 `instrument_exchange_map_`（下单要用），**只是不落库**。
     ///
-    /// **为什么需要这个开关**：`instruments` 是登录时全量覆盖的字典表，而 `PersistWriter`
+    /// **为什么需要这个开关**：`instruments` 是登录时全量覆盖的字典表，而行情写入者
     /// 是**多账户共享**的——多个账户同时登录时同一 `instrument_id` 会被写 N 遍、
     /// `updated_at` 被反复刷新。通常只配一个账户为 `true`，其余作备用。
     ///
@@ -1008,6 +1015,11 @@ private:
     /// 尝试推进登录收尾状态机并执行对应阶段动作; 未达前置时停留.
     void drive_finalizer();
 
+    /// 登录 flush 屏障的「两个写入者」等待（#643 / ADR 0073 决策 6）：先各自入队哨兵，
+    /// 再并行等待两者排空（总超时 timeout，不因串行翻倍）。返回 true = 两个库的此前任务
+    /// 都已提交。
+    [[nodiscard]] bool wait_persist_flush_both(std::chrono::milliseconds timeout);
+
     /// 资金行写入来源（只影响日志，不影响写入语义）。
     enum class TradingAccountWriteSource { kLogin, kRuntime };
     /// 资金行唯一写入点（ADR 0045 决策 4）：持仓基准守卫 + 当日行 upsert + 新 seq +
@@ -1071,7 +1083,7 @@ private:
     std::string account_id_;
     shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
-    PersistWriter& persist_writer_;
+    PersistWriters persist_writers_;
     MpmcQueuePtr event_queue_;
     dztrader::core::TimerQueue& timer_queue_;
     /// 账户状态通知回调 (可空; 会话内直调状态机的路径经它推送 2018, 契约 account-status)
