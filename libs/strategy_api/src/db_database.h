@@ -14,33 +14,51 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include <dztrader/data_type.h>
 #include <dztrader/db/database.h>
+#include <dztrader/error.h>
 
 #include "result_set_impl.h"
 
 /**
  * @brief 数据库句柄实现体（api.h 的 DzDatabase 为不透明指针）
  *
- * 用 `shared_ptr` 持有的是**入口**（`db::Database`，文档保证线程安全、进程内共享）与
- * **本次调用独占的 Session**（`db::Session` 非线程安全、"一线程一 Session"）。
- * 默认库入口 `dz_db_open_default` 只缓存 `db::Database`，Session 每次新建，因此句柄之间
- * 不共享连接，`dz_db_close` 对任何句柄都只是销毁本次返回的包装（无重复关闭/悬垂）。
+ * 句柄 = **每域一个连接槽**（ADR 0074 决策 1）：交易域（`trade.db`）与行情域
+ * （`market.db`）各自独立，**第一次通过句柄访问某域时才打开对应库**；`dz_db_close`
+ * 销毁句柄即释放它已打开的全部库。
  *
- * `market_*` 是**临时桥（#645）**：`instruments` 随降表迁到行情库，但 ADR 0074 决策 1 的
- * 「句柄按域懒打开」要到 #647 才落地，`dz_db_query_instruments` 暂时由这里按需直开
- * `<DZTRADER_HOME>/db/market.db`（`market_session()`）。#647 把行情域做进句柄后本对字段删除。
+ * 槽内用 `shared_ptr` 持有的是**入口**（`db::Database`，文档保证线程安全、进程内共享）与
+ * **该域独占的 Session**（`db::Session` 非线程安全、"一线程一 Session"）。句柄之间不共享
+ * 连接，关闭一个不影响另一个仍在用的句柄。
+ *
+ * 三个打开入口共用本结构，差别只在**初始状态**：
+ * - `dz_db_open_lazy()`：空句柄（两个槽都空，不打开任何库；#647 新增）；
+ * - `dz_db_open(path)`：交易域在给定路径上**立即**打开，行情域仍懒打开（旧入口，调用点
+ *   迁移完成后删除）；
+ * - `dz_db_open_default()`：交易域用进程级入口缓存 + 每句柄新 Session（旧入口，同上）。
  */
 struct DzDatabase {
-    std::shared_ptr<dztrader::db::Database> database;
-    std::shared_ptr<dztrader::db::Session> session;
-    /// 行情域只读入口（懒打开：首次合约查询才建立；#647 收口）
-    std::shared_ptr<dztrader::db::Database> market_database;
-    std::shared_ptr<dztrader::db::Session> market_session;
+    /// 单域连接槽：打开前两个指针都为空。
+    struct Domain {
+        std::shared_ptr<dztrader::db::Database> database;
+        std::shared_ptr<dztrader::db::Session> session;
+        /// 首次打开失败后的记忆（逐句柄——ADR 0074 Consequences「懒打开的失败是逐句柄
+        /// 的」）：同一句柄对同域的后续访问直接返回同一错误、不再重试；要重试请关闭句柄
+        /// 后重新打开。
+        struct Failure {
+            DzErrorCode code = DZ_EC_DB_OPEN_FAILED;
+            std::string message;
+        };
+        std::optional<Failure> failure;
+    };
+
+    Domain trade;   ///< 交易域（`<DZTRADER_HOME>/db/trade.db`）
+    Domain market;  ///< 行情域（`<DZTRADER_HOME>/db/market.db`）
 };
 
 namespace dztrader::strategy_api_internal {
@@ -56,17 +74,42 @@ DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
 
 /**
  * @brief 只读打开交易库（显式 SQLite 路径; `dz_db_open` 与内部 ingest 共用同一实现）
+ *
+ * 交易域**立即**打开（旧「按路径打开」入口语义），行情域仍为空槽、按需懒打开。
+ *
  * @param path 库文件路径
  * @return 非空句柄; 失败 (文件不存在/非库/权限) 抛异常 (调用方转 LastError)
  */
 std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
 
 /**
- * @brief 取该句柄的**行情域**只读 Session（临时桥 #645；#647 把按域懒打开做进句柄后删除）
+ * @brief 空句柄（不打开任何库；`dz_db_open_lazy` 的实现体）
+ *
+ * 两个域都留空槽，路径只由 `DZTRADER_HOME` 决定（ADR 0074 决策 1）；首次访问某域时由
+ * {@link trade_session} / {@link market_session} 打开对应库。
+ *
+ * @return 非空句柄所有权（失败抛异常）
+ */
+std::unique_ptr<DzDatabase> db_open_lazy_handle();
+
+/**
+ * @brief 取该句柄的**交易域**只读 Session（懒打开）
+ *
+ * 首次调用才打开 `<DZTRADER_HOME>/db/trade.db`，白名单只注册交易域四张表
+ * （`db::td_schemas()`，ADR 0074 决策 2）。旧入口（`dz_db_open` / `dz_db_open_default`）
+ * 返回的句柄交易域已打开，本函数直接返回其 Session。
+ *
+ * 打开失败按其错误码抛异常（典型 `DZ_EC_DB_OPEN_FAILED`），并**逐句柄记住失败**：同一句柄
+ * 对交易域的后续访问不再重试（见 `DzDatabase::Domain::Failure`）。
+ */
+dztrader::db::Session& trade_session(DzDatabase& handle);
+
+/**
+ * @brief 取该句柄的**行情域**只读 Session（懒打开）
  *
  * 首次调用才打开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
- * 白名单只注册 `instruments`（`db::market_schemas()`）。失败抛异常（库缺失 / 不可读 /
- * 打开失败），调用方 `dz_db_query_instruments` 转 LastError。
+ * 白名单只注册行情域合约表（`db::market_schemas()`，ADR 0074 决策 2）。失败语义同
+ * {@link trade_session}。
  *
  * 每个句柄各持一条行情连接（与交易域同一条「一线程一会话」约定）：句柄非线程安全共享，
  * 多线程各持一个句柄即可。
@@ -84,10 +127,12 @@ dztrader::db::Session& market_session(DzDatabase& handle);
 /**
  * @brief 默认库的新句柄（底层入口进程级懒打开并缓存，Session 每次新建）
  *
+ * 旧「默认库」入口（`dz_db_open_default`）的实现体，调用点迁移完成后随入口一起删除。
  * **首次调用**才建立 `db::Database` 入口（`dz_init` 不打开默认查询库，ADR 0044 决策 3），
  * 此后同进程内复用该入口；**每次调用新建 Session**（`Session` 非线程安全、一线程一
  * Session），因此每次返回的句柄都可独立使用、可跨线程各持一个、并可独立 `dz_db_close`。
- * 与 ingest 句柄分开缓存：ingest 是内部借用句柄（永不 close），本入口返回给调用方。
+ * 返回的句柄交易域已打开（行情域仍懒打开）。与 ingest 句柄分开缓存：ingest 是内部借用
+ * 句柄（永不 close），本入口返回给调用方。
  *
  * @return 非空句柄所有权（失败抛异常）
  */

@@ -1071,7 +1071,7 @@ status | quit
 | 命令执行（Seam A）| 完整命令面；品种增删后既有实例 ctx/视图仍有效（地址稳定）；写盘失败不改内存；`instrument del` 先 sync 发单再销毁并逐账户清零；账户命令只发命令引起的差量、`market` 切市价、`scale` 上界与幂等；参数热更新即刻通知与挂起合并；`quit` 自退出；超长输出截断；`instrument add` 元数据缺失失败、启动期创建失败的品种可恢复、下单被拒仍推进逻辑账、sync 未发全追加 incomplete 行 | `bar_strategy_framework_test.cpp` |
 | 性能基准 | 五个 report-only 基准（框架 tick 路径 / bar close 路径 / Series 扫描 / 回卷 / 预热回放），`perf` 标签、`RUN_SERIAL`、不进默认 fast 门禁；三个框架路径基准在 SDK/C API 边界打桩、不写 shm | `bench_tick_update.cpp`、`bench_bar_close_dual_ma.cpp`、`bench_series_read.cpp`、`bench_relocate.cpp`、`bench_warmup_replay.cpp` |
 | 端到端验收 | 双均线 + 固定止损 fixture 只用公开 API：1 逻辑账户 + 2 挂靠账户（scale 1.0/0.5）跑真实帧通道，断言事件序、指标驱动的建仓/反手/止损平仓、Tier 1 数值、两账户订单帧、上报帧、退出码 0；`account add/set/del` 的 sync/nosync 语义 | `bar_strategy_framework_test.cpp` |
-| 公开面不变量 | 冻结的是评审过的快照（不是从头文件生成的恒真表）：`exported_symbols.map` 白名单结构、`api.h` / `api.cpp` 的 50 个 `dz_*` C ABI 名称集合、`StrategyBase` 虚函数声明序列、引擎入口的编译期函数指针类型与 concept、策略帧号映射、帧 payload 字段表；不依赖 nm/readelf/dumpbin，Windows CI 同样跑 | `public_surface_invariants_test.cpp` |
+| 公开面不变量 | 冻结的是评审过的快照（不是从头文件生成的恒真表）：`exported_symbols.map` 白名单结构、`api.h` / `api.cpp` 的 51 个 `dz_*` C ABI 名称集合、`StrategyBase` 虚函数声明序列、引擎入口的编译期函数指针类型与 concept、策略帧号映射、帧 payload 字段表；不依赖 nm/readelf/dumpbin，Windows CI 同样跑 | `public_surface_invariants_test.cpp` |
 
 **尚未覆盖的验收目标**（其余目标已由上表逐主题锁定）：
 

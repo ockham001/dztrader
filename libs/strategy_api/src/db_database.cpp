@@ -1,6 +1,7 @@
 #include "db_database.h"
 
 #include <algorithm>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -24,13 +25,51 @@ namespace {
 
 /// SDK 只读连接入口（ADR 0073 决策 2：SDK 只读档 5000 ms）。
 ///
-/// 交易域句柄（`db_open_readonly`）、默认库入口缓存与行情域临时桥（#645 的
-/// `market_session`）共用同一份连接配置——策略值只在这里写一次，避免三处各自抄参数。
+/// 交易域（`db_open_readonly` / 默认库入口缓存 / `trade_session`）与行情域
+/// （`market_session`）共用同一份连接配置——策略值只在这里写一次，避免各域各自抄参数。
 std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
                                                   std::span<const db::ResourceSchema> schemas) {
     return db::Database::open(
         db::Config{.backend = "sqlite", .options = {{"path", path}, {"busy_timeout_ms", "5000"}}},
         schemas);
+}
+
+/// 取/懒打开某域只读 Session（ADR 0074 决策 1）。
+///
+/// - 已打开：直接复用该域 Session（一线程一会话，句柄内不再新建连接）；此时**不调用**
+///   `path_of`——查询路径上不做路径缓存加锁与字符串分配。
+/// - 未打开：解析库路径、建立入口 + Session，白名单 = 该域那一份（ADR 0074 决策 2）；
+/// - 打开失败：包上域与路径诊断后抛出，并在槽内**记住失败**（逐句柄；ADR 0074
+///   Consequences）——同一句柄对同域的后续访问直接返回同一错误、不再重试。
+///
+/// 失败不跨句柄共享：另一个句柄的首访会重新尝试（进程级一次性闩锁是 #650 要删掉的缺陷，
+/// 不能在这里复活）。
+///
+/// @param path_of 该域库路径解析器（只在真正要打开时求值一次）
+template <typename PathFn>
+db::Session& require_domain_session(DzDatabase::Domain& domain,
+                                    std::string_view domain_name,
+                                    PathFn&& path_of,
+                                    std::span<const db::ResourceSchema> schemas) {
+    if (domain.session != nullptr) {
+        return *domain.session;
+    }
+    if (domain.failure.has_value()) {
+        throw Exception(domain.failure->code, "{}", domain.failure->message);
+    }
+    const std::string path = path_of();
+    try {
+        domain.database = open_readonly_entry(path, schemas);
+        domain.session = domain.database->session(/*read_only=*/true);
+        return *domain.session;
+    } catch (const Exception& e) {
+        domain.failure = DzDatabase::Domain::Failure{
+            .code = e.code(),
+            .message = std::format("{} database unavailable | path={} error=\"{}\"", domain_name,
+                                   path, e.what()),
+        };
+        throw Exception(domain.failure->code, "{}", domain.failure->message);
+    }
 }
 
 DzColumnType db_value_type_to_dz(db::ValueType type) {
@@ -185,7 +224,7 @@ db::ResultSet find_by_per_account_anchor(
         db::Filter filter = base_filter;
         filter.add(db::filters::eq("date", day));
         filter.add(db::filters::in("account_id", accounts));
-        const db::ResultSet part = db->session->find(
+        const db::ResultSet part = trade_session(*db).find(
             table, filter, db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}});
         if (columns.empty()) {
             columns.assign(part.columns().begin(), part.columns().end());
@@ -226,8 +265,8 @@ DbQueryResult db_query_by_day(DzDatabase* db,
         add_date_filter(&filter, date);
         return project_business_columns(
             table, schema,
-            db->session->find(table, filter,
-                              db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
+            trade_session(*db).find(table, filter,
+                                    db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
     }
 
     const std::unordered_map<std::string, std::string> anchors = account_anchor_days(db);
@@ -242,8 +281,8 @@ DbQueryResult db_query_by_day(DzDatabase* db,
         filter.add(db::filters::eq("date", anchor->second));
         return project_business_columns(
             table, schema,
-            db->session->find(table, filter,
-                              db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
+            trade_session(*db).find(table, filter,
+                                    db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
     }
     // 每账户各自锚点日
     return project_business_columns(table, schema,
@@ -258,22 +297,20 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
     std::shared_ptr<db::Database> database = open_readonly_entry(path, db::td_schemas());
     std::shared_ptr<db::Session> session = database->session(/*read_only=*/true);
     auto handle = std::make_unique<DzDatabase>();
-    handle->database = std::move(database);
-    handle->session = std::move(session);
+    handle->trade.database = std::move(database);
+    handle->trade.session = std::move(session);
     return handle;
 }
 
+std::unique_ptr<DzDatabase> db_open_lazy_handle() { return std::make_unique<DzDatabase>(); }
+
+db::Session& trade_session(DzDatabase& handle) {
+    return require_domain_session(handle.trade, "trade", trade_db_path, db::td_schemas());
+}
+
 db::Session& market_session(DzDatabase& handle) {
-    // 临时桥（#645）：`instruments` 已迁到行情库，但行情域的句柄能力在 #647 才落地；
-    // 这里按需直开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
-    // 白名单只注册合约表——交易域与行情域各一份白名单（ADR 0074 决策 2 的过渡形态）。
-    // #647 把行情域做进句柄的按域懒打开后，本函数与其在 DzDatabase 上的两个字段删除。
-    if (handle.market_session == nullptr) {
-        handle.market_database =
-            open_readonly_entry(paths::market_db().string(), db::market_schemas());
-        handle.market_session = handle.market_database->session(/*read_only=*/true);
-    }
-    return *handle.market_session;
+    return require_domain_session(
+        handle.market, "market", [] { return paths::market_db().string(); }, db::market_schemas());
 }
 
 std::unique_ptr<DzDatabase> default_db_handle() {
@@ -293,8 +330,8 @@ std::unique_ptr<DzDatabase> default_db_handle() {
     }
     // 每次调用独立 Session（一线程一 Session）: 库不存在/不可读在这里抛, 调用方转 LastError
     auto handle = std::make_unique<DzDatabase>();
-    handle->database = std::move(database);
-    handle->session = handle->database->session(/*read_only=*/true);
+    handle->trade.database = std::move(database);
+    handle->trade.session = handle->trade.database->session(/*read_only=*/true);
     return handle;
 }
 
@@ -406,7 +443,7 @@ std::unordered_map<std::string, std::string> account_anchor_days(DzDatabase* db)
         aggregation.op = db::AggregateOp::Max;
         aggregation.field = "date";
         aggregation.group_by = {"account_id"};
-        const db::ResultSet result = db->session->aggregate(table, aggregation);
+        const db::ResultSet result = trade_session(*db).aggregate(table, aggregation);
         for (const db::Row& row : result.rows()) {
             if (row.size() != 2 || std::holds_alternative<std::monostate>(row.values()[1])) {
                 continue;
@@ -466,8 +503,8 @@ DbQueryResult db_query_seq_range(DzDatabase* db,
                                db::filters::gte("seq", static_cast<int64_t>(from)),
                                db::filters::lt("seq", static_cast<int64_t>(to + 1))};
     return to_db_query_result(
-        db->session->find(resource_collection(resource), filter,
-                          db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
+        trade_session(*db).find(resource_collection(resource), filter,
+                                db::FindOptions{.sort = {{"seq", db::SortOrder::Ascending}}}));
 }
 
 std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase* db,
@@ -476,7 +513,8 @@ std::unordered_map<std::string, uint64_t> db_query_max_seq_by_account(DzDatabase
     aggregation.op = db::AggregateOp::Max;
     aggregation.field = "seq";
     aggregation.group_by = {"account_id"};
-    const db::ResultSet result = db->session->aggregate(resource_collection(resource), aggregation);
+    const db::ResultSet result =
+        trade_session(*db).aggregate(resource_collection(resource), aggregation);
     std::unordered_map<std::string, uint64_t> out;
     for (const auto& row : result.rows()) {
         if (row.size() != 2 || std::holds_alternative<std::monostate>(row.values()[1])) continue;
@@ -495,7 +533,8 @@ uint64_t db_query_account_max_seq(DzDatabase* db,
     aggregation.op = db::AggregateOp::Max;
     aggregation.field = "seq";
     aggregation.filter = db::filters::eq("account_id", account_id);
-    const db::ResultSet result = db->session->aggregate(resource_collection(resource), aggregation);
+    const db::ResultSet result =
+        trade_session(*db).aggregate(resource_collection(resource), aggregation);
     if (result.empty() || result.rows().front().size() == 0) return 0;
     const auto& value = result.rows().front().values()[0];
     return std::holds_alternative<std::monostate>(value)

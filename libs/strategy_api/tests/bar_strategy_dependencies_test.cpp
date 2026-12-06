@@ -55,7 +55,7 @@ using dztrader::bar_strategy_internal::query_archive_history;
 
 /// @brief 依赖缝默认实现测试夹具：临时 `DZTRADER_HOME` 里建行情库（instruments 表）
 ///
-/// #645 起合约表住在 `market.db`：默认元数据来源按部署路径直开行情库（临时桥，见
+/// #645 起合约表住在 `market.db`：默认元数据来源走句柄的行情域连接（按域懒打开，见
 /// `db_database.h`），故本夹具必须把 `DZTRADER_HOME` 指向临时目录；交易库只作为
 /// `dz_db_open` 显式路径句柄的宿主。
 class BarStrategyDependenciesTest : public ::testing::Test {
