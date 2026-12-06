@@ -138,10 +138,6 @@ public:
     /// shutdown 等待上限 (fsync 大事务兜底).
     static constexpr auto kShutdownTimeout = std::chrono::seconds(30);
 
-    /// 写连接 busy_timeout（ADR 0073 决策 2：两个写入者同为 15 s；dzweb 只读 200 ms、
-    /// SDK 只读 5 s 是刻意的不对称档位，不随这里变）。
-    static constexpr std::chrono::milliseconds kWriteBusyTimeout{15000};
-
     /// 构造 (不连接数据库). db_path 为角色对应的库文件路径; gateway 为写入来源 td 实例名
     /// (审计列, 不进唯一键); role 决定连哪个库、认哪些写种类、坏库是否重建.
     /// policy/notify 为空用生产默认/仅日志.
@@ -174,6 +170,10 @@ public:
     /// 路径立即 set_value, 保持既有"哨兵被消费即视为提交完成"语义).
     void enqueue(PersistTask task);
 
+    /// 连接级 PRAGMA（写连接 busy_timeout 15 s / synchronous=FULL / cache / temp）。
+    /// 两个 open_* 共用；测试直接拿它验证「超时档位真的落到了连接上」而不是只断言常量。
+    static void apply_write_pragmas(SQLite::Database& db);
+
     /// 入队 flush 哨兵 (线程安全): FIFO 保证此前任务必已提交.
     /// 返回自增 token, 供 wait_flush 使用. stop() 后入队丢弃路径会立即 set_value,
     /// wait_flush 恒返回 true (哨兵被"消费"即视为提交完成语义).
@@ -192,8 +192,6 @@ private:
     /// 行情写入者建连: 只打开**既有** market.db, 不建库/不改名重建 (ADR 0073 决策 4);
     /// 幂等自愈合约表 (临时桥, #646 收口后由 master 建库期建出).
     void open_market_database();
-    /// 两个写入者共用的连接级 PRAGMA（busy_timeout 15 s / synchronous=FULL / cache / temp）.
-    static void apply_write_pragmas(SQLite::Database& db);
     void close_connection();
     void reset_statements();
     /// 该角色是否拥有这个写种类 (FlushSignal 两者共有; 数据行一一归属).
@@ -210,8 +208,7 @@ private:
     /// 单事务执行一批 (按原始序, FIFO 载重). 成功 commit 返回 true; 失败整批回滚返回 false,
     /// last_error_ 记录原因; 损坏库时关闭连接交给下一轮建连处理.
     bool commit_batch(std::vector<PersistTask>& batch);
-    /// 批内单个任务的写执行 (由 commit_batch 在事务内按原位调用).
-    void apply_task(PersistTask& task);
+    /// 批内单个任务的写执行 (由 commit_batch 在事务内按原位调用；两个角色各自一份).
     void apply_trade_task(PersistTask& task);
     void apply_market_task(PersistTask& task);
     /// 批执行命中损坏库 (CORRUPT/NOTADB): 关闭连接交给下一轮建连;
@@ -240,6 +237,10 @@ private:
     static std::string format_date(int64_t days);
     /// SQLite 主 result code 是否属于"库文件损坏" (CORRUPT/NOTADB).
     static bool is_corruption(int sqlite_result_code);
+
+    /// 写连接 busy_timeout（ADR 0073 决策 2：两个写入者同为 15 s；dzweb 只读 200 ms、
+    /// SDK 只读 5 s 是刻意的不对称档位，不随这里变）。通过 `apply_write_pragmas` 落到连接。
+    static constexpr std::chrono::milliseconds kWriteBusyTimeout{15000};
 
     std::string db_path_;
     std::string gateway_;

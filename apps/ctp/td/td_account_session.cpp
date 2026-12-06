@@ -2677,7 +2677,11 @@ bool AccountSession::wait_persist_flush_both(std::chrono::milliseconds timeout) 
             "persist flush pair dispatch failed, falling back to serial | account={} "
             "error=\"{}\"",
             account_id_, e.what());
-        return wait_trade(timeout) && wait_market(timeout);
+        // 两个等待都**必须执行**（不能用 && 短路）：交易库超时也要把行情库的哨兵入队并等
+        // 到它自己的结果，否则行情库在本次登录里根本没有屏障。
+        const bool trade_ok = wait_trade(timeout);
+        const bool market_ok = wait_market(timeout);
+        return trade_ok && market_ok;
     }
 }
 

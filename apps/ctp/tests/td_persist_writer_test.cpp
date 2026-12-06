@@ -1764,9 +1764,15 @@ TEST_F(TdPersistWriterTest, TradingAccountRowsAreScopedToAccountAndTradingDay) {
 // 断言面：两个库各自的**已提交内容**与**文件系统状态**（备份副本），不是内部队列/线程数。
 // ============================================================================
 
-/// 契约常量：写连接超时 15 s（ADR 0073 决策 2，两个写入者同档位）。
-TEST(TdPersistWriterContract, WriteBusyTimeoutIsFifteenSeconds) {
-    EXPECT_EQ(PersistWriter::kWriteBusyTimeout, std::chrono::milliseconds(15000));
+/// 写连接超时 15 s（ADR 0073 决策 2，两个写入者同档位）：断言它**真的落到了连接上**，
+/// 而不是只断言常量（后者在 apply_write_pragmas 改回 10 s 时仍然绿，是重言式）。
+TEST_F(TdPersistWriterTest, WriteConnectionPragmasApplyFifteenSecondTimeout) {
+    const std::string path = (tmp_dir_ / "pragma.db").string();
+    SQLite::Database db(path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    PersistWriter::apply_write_pragmas(db);
+    EXPECT_EQ(db.execAndGet("PRAGMA busy_timeout").getInt(), 15000);
+    // synchronous=FULL(2)：两个写入者都要求断电抗性（ADR 0041 A4 / 0073）。
+    EXPECT_EQ(db.execAndGet("PRAGMA synchronous").getInt(), 2);
 }
 
 /// 一行合法的合约字典记录（各用例共用，避免每处重抄 15 列构造）。

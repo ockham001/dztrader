@@ -37,32 +37,33 @@ constexpr int kMaxCorruptionRebuilds = 3;
 constexpr int kSqliteCorrupt = 11;  ///< SQLITE_CORRUPT（库文件损坏/结构非法）
 constexpr int kSqliteNotADb = 26;   ///< SQLITE_NOTADB（文件头非法，不是 SQLite 库）
 
-/// 通知正文（ADR 0060 决策 2/5：同一事件只有一个级别、一条可折叠的通知文案）。
+/// 通知正文（ADR 0060 决策 2/4：同一事件只有一个级别、一条可折叠的通知文案）。
 ///
 /// 两个库的文案必须**不同**：交易库持久化失败是「交易数据暂未落盘」，行情库是「合约字典
 /// 暂未落库」；分库后运维要能一眼判断该修哪个库（ADR 0073 决策 7 的同一口径——不复用一个
 /// 枚举/文案承载两个库的语义）。正文是纯 prose（review-checklist §2.6）：路径与底层错误只
 /// 进日志，不进消息中心；指纹稳定由固定 prose 保证（不含会变的路径/错误串）。
 struct PersistRoleText {
+    const char* db_name;  ///< 日志里的库名（"trade" / "market"）
     const char* failure;
     const char* recovered;
-    const char* rebuilt;
     const char* backlog;
 };
 
 constexpr PersistRoleText kTradeText{
+    .db_name = "trade",
     .failure = "交易库持久化失败，数据暂未落盘；正在自动重试",
     .recovered = "交易库持久化已恢复，数据正常落盘",
-    .rebuilt = "交易库损坏已重建，旧库已备份保留；数据正常落盘",
     .backlog = "交易库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
 };
 
+/// 交易写入者独有的「坏库已重建」文案（行情写入者从不改名重建，没有对应文案）。
+constexpr const char* kTradeRebuiltText = "交易库损坏已重建，旧库已备份保留；数据正常落盘";
+
 constexpr PersistRoleText kMarketText{
+    .db_name = "market",
     .failure = "行情库持久化失败，合约字典暂未落库；正在自动重试",
     .recovered = "行情库持久化已恢复，合约字典正常落盘",
-    // 行情库不在 td 侧重建设计内（ADR 0073 决策 4），本字段无使用点；保留统一形态
-    // 以免两处文案表结构漂移。复用 failure 文案只作兜底。
-    .rebuilt = "行情库持久化失败，合约字典暂未落库；正在自动重试",
     .backlog = "行情库写入积压，落盘速度跟不上；正在继续排队，未丢数据",
 };
 
@@ -423,9 +424,13 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
     last_error_.clear();
     try {
         SQLite::Transaction transaction(*db_);
-        // 批内按原始序逐条执行（FIFO 载重）；角色专属的写种类分发在 apply_task。
+        // 批内按原始序逐条执行（FIFO 载重）；写种类按角色分发到两个互不相交的实现。
         for (auto& task : batch) {
-            apply_task(task);
+            if (role_ == PersistRole::Market) {
+                apply_market_task(task);
+            } else {
+                apply_trade_task(task);
+            }
         }
         transaction.commit();
         return true;
@@ -448,17 +453,6 @@ bool PersistWriter::commit_batch(std::vector<PersistTask>& batch) {
         last_error_ = "unknown persist error";
         reset_statements();
         return false;
-    }
-}
-
-void PersistWriter::apply_task(PersistTask& task) {
-    // 两个角色的写种类互不相交（#643 / ADR 0073 决策 6）：交易写入者的执行分支里没有
-    // `InstrumentBatch`，行情写入者的执行分支里没有四张交易表——不存在「同一写种类两套
-    // 实现」。`FlushSignal` 是屏障哨兵，两个角色都只收集 token（提交成功后统一 set_value）。
-    if (role_ == PersistRole::Market) {
-        apply_market_task(task);
-    } else {
-        apply_trade_task(task);
     }
 }
 
@@ -644,7 +638,7 @@ void PersistWriter::open_trade_database() {
         if (!failing_) {
             failing_ = true;
             last_notify_ = std::chrono::steady_clock::now();
-            emit_notify(DZ_NOTIFY_ERROR, role_text(role_).rebuilt, true);
+            emit_notify(DZ_NOTIFY_ERROR, kTradeRebuiltText, true);
         }
     }
     auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
@@ -830,7 +824,7 @@ void PersistWriter::handle_corruption(int primary_code) {
 
 void PersistWriter::note_failure(const std::string& message) {
     const auto now = std::chrono::steady_clock::now();
-    // ADR 0060 决策 2/5: 同一事件只有一个级别、一条可折叠的通知文案。
+    // ADR 0060 决策 2/4: 同一事件只有一个级别、一条可折叠的通知文案。
     // 首报与持续期用**同一句** notify 文案，dzweb 才能按指纹把它折叠成一条并累计 count；
     // 「首次 / 持续」这个区别靠日志（首次 ERROR、持续 ERROR 带 still failing）表达，
     // 不进通知正文——正文一旦不同，指纹就不同，折叠必然失效。
@@ -870,9 +864,7 @@ void PersistWriter::note_recovered() {
     emit_notify(DZ_NOTIFY_INFO, role_text(role_).recovered, false);
 }
 
-const char* PersistWriter::db_label() const noexcept {
-    return role_ == PersistRole::Market ? "market" : "trade";
-}
+const char* PersistWriter::db_label() const noexcept { return role_text(role_).db_name; }
 
 void PersistWriter::emit_notify(DzNotifyLevel level, const std::string& message, bool popup) const {
     if (!notify_) {

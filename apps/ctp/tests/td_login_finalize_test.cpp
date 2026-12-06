@@ -193,16 +193,21 @@ TEST(LoginFlushBarrier, TimeoutWithEmptyNotifyStillTimesOut) {
 // ============================================================================
 
 TEST(LoginFlushBarrierPair, WaitsBothInParallelNotSerially) {
-    // 判据不依赖墙钟精度：两个等待互相「等对方先开始」——并行时都立刻看到对方启动并返回
-    // true；串行时第一个等满一个 timeout 也看不到第二次调用开始，直接返回 false。
-    // 因此串行实现会让本用例变红，而不是只变得「慢一点」。
+    // 判据不依赖墙钟：两个等待互相「等对方先开始」——并行时都立刻看到对方已启动并返回
+    // true；串行实现下第一个等满 timeout 也看不到第二次调用开始，直接返回 false。
+    // 因此串行实现会让本条变红，而不是只变得「慢一点」（不用耗时阈值当判据：
+    // unit-test-standard §1.5 禁止把墙钟当同步手段）。
     std::mutex mutex;
     std::condition_variable cv;
     bool first_started = false;
     bool second_started = false;
+    std::chrono::milliseconds first_budget{0};
+    std::chrono::milliseconds second_budget{0};
 
-    const auto make_wait = [&](bool& self, bool& other) {
-        return [&, self_ptr = &self, other_ptr = &other](std::chrono::milliseconds timeout) {
+    const auto make_wait = [&](bool& self, bool& other, std::chrono::milliseconds& budget) {
+        return [&, self_ptr = &self, other_ptr = &other,
+                budget_ptr = &budget](std::chrono::milliseconds timeout) {
+            *budget_ptr = timeout;
             std::unique_lock<std::mutex> lock(mutex);
             *self_ptr = true;
             cv.notify_all();
@@ -210,17 +215,14 @@ TEST(LoginFlushBarrierPair, WaitsBothInParallelNotSerially) {
         };
     };
 
-    const auto started = std::chrono::steady_clock::now();
-    const bool both = run_flush_barrier_pair(make_wait(first_started, second_started),
-                                             make_wait(second_started, first_started),
-                                             std::chrono::milliseconds(200));
-    const auto elapsed = std::chrono::steady_clock::now() - started;
+    const bool both = run_flush_barrier_pair(
+        make_wait(first_started, second_started, first_budget),
+        make_wait(second_started, first_started, second_budget), std::chrono::milliseconds(200));
 
     EXPECT_TRUE(both) << "both waits must observe the other one running (parallel dispatch)";
-    // 串行实现的最短耗时 = 2×timeout = 400ms（第一个等满 200ms 看不到第二次调用开始，
-    // 第二个再等满 200ms）；阈值取 350ms 留出线程调度余量，仍能明确区分两种实现。
-    EXPECT_LT(elapsed, std::chrono::milliseconds(350))
-        << "parallel wait must not consume two full timeouts (serial worst case = 2x)";
+    // 并行不等于「把预算对半分」：两个等待各自拿到完整 timeout，总上界才是 1×timeout。
+    EXPECT_EQ(first_budget, std::chrono::milliseconds(200));
+    EXPECT_EQ(second_budget, std::chrono::milliseconds(200));
 }
 
 TEST(LoginFlushBarrierPair, ReturnsFalseWhenEitherWaitFails) {

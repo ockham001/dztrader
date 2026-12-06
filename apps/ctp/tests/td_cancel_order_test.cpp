@@ -66,6 +66,7 @@
 #include "common/ctp_events.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
+#include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
 #include "shm_frame_reader.h"
 #include "test_temp_dir.h"
@@ -85,10 +86,7 @@ protected:
     std::unique_ptr<shm::NamedSemaphore> sem_;
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
-    std::unique_ptr<PersistWriter> persist_;
-    /// 行情库写入者（#643：会话持两个写入者；本文件的用例只产生交易数据，但登录收尾的
-    /// flush 屏障会并行等两者，因此它必须真实可用）。
-    std::unique_ptr<PersistWriter> market_persist_;
+    dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
@@ -117,9 +115,6 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_td_cancel_order_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(db_path_);
-        market_db_path_ = (dir_ / "market.db").string();
-        (void)dztrader::marketstore::ensure_market_db(market_db_path_);
 
         channel_name_ = dztrader::shm::test::unique_channel_name("dz_td_cancel");
         shm_dir_ = dir_ / "shm";
@@ -138,17 +133,10 @@ protected:
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
-        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test", PersistRole::Trade);
-        persist_->open();
-        persist_->start_writer();
-        market_persist_ =
-            std::make_unique<PersistWriter>(market_db_path_, "dztd_test", PersistRole::Market);
-        market_persist_->open();
-        market_persist_->start_writer();
+        writers_.start(dir_);
 
         session_ = std::make_unique<AccountSession>(
-            "acc1", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_}, queue_,
-            timer_queue_,
+            "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             /*notify=*/nullptr);
         session_->set_trading_day(kDay);
@@ -165,14 +153,7 @@ protected:
     void TearDown() override {
         session_.reset();
         read_db_.reset();
-        if (persist_) {
-            persist_->stop();
-        }
-        persist_.reset();
-        if (market_persist_) {
-            market_persist_->stop();
-        }
-        market_persist_.reset();
+        writers_.stop();
         queue_.reset();
         sem_.reset();
         order_id_meta_.reset();
@@ -278,8 +259,8 @@ protected:
 
     /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
     void flush_persist() {
-        const uint64_t token = persist_->enqueue_flush_signal();
-        ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)));
+        const uint64_t token = writers_.trade().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.trade().wait_flush(token, std::chrono::seconds(5)));
     }
 
     int64_t scalar_int(const std::string& sql) {

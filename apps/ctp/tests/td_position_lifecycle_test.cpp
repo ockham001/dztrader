@@ -49,6 +49,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -71,6 +72,7 @@
 #include "common/ctp_events.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
+#include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
 #include "instrument_row_fixture.h"
 #include "shm_frame_reader.h"
@@ -84,7 +86,6 @@ class TdPositionLifecycleTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string db_path_;
-    std::string market_db_path_;
     std::string channel_name_;
     std::filesystem::path shm_dir_;
 
@@ -94,9 +95,7 @@ protected:
     std::optional<shm::Reader> reader_;
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
-    std::unique_ptr<PersistWriter> persist_;
-    /// 行情库写入者（#643：会话持两个写入者）。合约字典用例的断言落在 market.db。
-    std::unique_ptr<PersistWriter> market_persist_;
+    dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
@@ -121,8 +120,8 @@ protected:
     /// 构造会话 (notify 转发到 notifications_; 各用例的重连/新会话也走这里).
     std::unique_ptr<AccountSession> make_session() {
         return std::make_unique<AccountSession>(
-            "acc1", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_}, queue_,
-            timer_queue_, [this](DzAccountState state) { pushed_account_states_.push_back(state); },
+            "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+            [this](DzAccountState state) { pushed_account_states_.push_back(state); },
             /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
@@ -142,9 +141,6 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_td_position_lifecycle_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(db_path_);
-        market_db_path_ = (dir_ / "market.db").string();
-        (void)dztrader::marketstore::ensure_market_db(market_db_path_);
 
         channel_name_ = dztrader::shm::test::unique_channel_name("dz_td_pos_lifecycle");
         shm_dir_ = dir_ / "shm";
@@ -162,13 +158,7 @@ protected:
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
-        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test", PersistRole::Trade);
-        persist_->open();
-        persist_->start_writer();
-        market_persist_ =
-            std::make_unique<PersistWriter>(market_db_path_, "dztd_test", PersistRole::Market);
-        market_persist_->open();
-        market_persist_->start_writer();
+        writers_.start(dir_);
 
         session_ = make_session();
         // 交易日固定，避免断言随真实当天漂移（会话用它填 DzPositionInfo.date）。
@@ -180,14 +170,7 @@ protected:
     void TearDown() override {
         reader_.reset();
         session_.reset();
-        if (persist_) {
-            persist_->stop();
-        }
-        persist_.reset();
-        if (market_persist_) {
-            market_persist_->stop();
-        }
-        market_persist_.reset();
+        writers_.stop();
         queue_.reset();
         sem_.reset();
         order_id_meta_.reset();
@@ -223,7 +206,7 @@ protected:
 
     /// 行情库标量查询（#643：合约字典落在 market.db）。
     int64_t scalar_market_int(const std::string& sql) {
-        SQLite::Database db(market_db_path_, SQLite::OPEN_READONLY);
+        SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
         db.exec("PRAGMA busy_timeout=5000");
         SQLite::Statement q(db, sql);
         if (q.executeStep()) {
@@ -233,7 +216,7 @@ protected:
     }
 
     std::string scalar_market_text(const std::string& sql) {
-        SQLite::Database db(market_db_path_, SQLite::OPEN_READONLY);
+        SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
         db.exec("PRAGMA busy_timeout=5000");
         SQLite::Statement q(db, sql);
         if (q.executeStep()) {
@@ -268,10 +251,10 @@ protected:
     /// #643 起数据分两个库：交易行在 trade.db、合约字典在 market.db，各有独立队列。
     /// 断言前必须两边都排空，否则「合约行已落库」的断言会读到市场写入者还没提交的中间态。
     void flush_persist() {
-        const uint64_t trade_token = persist_->enqueue_flush_signal();
-        ASSERT_TRUE(persist_->wait_flush(trade_token, std::chrono::seconds(5)));
-        const uint64_t market_token = market_persist_->enqueue_flush_signal();
-        ASSERT_TRUE(market_persist_->wait_flush(market_token, std::chrono::seconds(5)));
+        const uint64_t trade_token = writers_.trade().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.trade().wait_flush(trade_token, std::chrono::seconds(5)));
+        const uint64_t market_token = writers_.market().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.market().wait_flush(market_token, std::chrono::seconds(5)));
     }
 
     /// 一条持仓查询响应行（`volume` 为总持仓、`yd` 为**当前**昨仓；`cost` 为持仓成本金额）。
@@ -1613,8 +1596,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureOutsideLoadingInstrumentsI
 TEST_F(TdPositionLifecycleTest, LoginChainFailureWithoutNotifyCallbackDoesNotCrash) {
     // notify_ 为空 (无 UI / 部分测试) 时: 状态照常转移、不崩、不新增日志噪音。
     auto bare_session = std::make_unique<AccountSession>(
-        "acc_bare", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_}, queue_,
-        timer_queue_,
+        "acc_bare", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         /*notify=*/nullptr);
     bare_session->set_trading_day(kDay);
@@ -1849,8 +1831,7 @@ TEST_F(TdPositionLifecycleTest, NotifyThrowIsCaughtAndStateStillTransfers) {
     // AC7 后半: notify_ 抛异常必须被 catch (不逃逸到 TdApi 主循环), 且状态照常转移.
     // 用独立的会抛 notify 的会话 —— 本 fixture 的 notifications_ 不可抛.
     auto throwing = std::make_unique<AccountSession>(
-        "acc_throw", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_}, queue_,
-        timer_queue_,
+        "acc_throw", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         [](DzNotifyLevel, const std::string&, bool) { throw std::runtime_error("notify boom"); });
     throwing->set_trading_day(kDay);
@@ -2040,8 +2021,7 @@ TEST_F(TdPositionLifecycleTest, AuthFailureOutsideAuthenticatingIsSilent) {
 TEST_F(TdPositionLifecycleTest, AuthFailureWithoutNotifyCallbackDoesNotCrash) {
     // notify_ 为空 (无 UI / 部分测试) 时: 状态照常转失败态、不崩、不新增日志噪音。
     auto bare_session = std::make_unique<AccountSession>(
-        "acc_bare_auth", *order_id_meta_, *writer_, PersistWriters{*persist_, *market_persist_},
-        queue_, timer_queue_,
+        "acc_bare_auth", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         /*notify=*/nullptr);
     bare_session->set_trading_day(kDay);
@@ -2948,6 +2928,25 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
     session_->request_instrument_query_for_test();
     ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must really be sent";
 
+    // 用另一个连接的写事务占住 market.db 写锁，把行情写入者的提交压在屏障窗口内：
+    // **正确的屏障**会阻塞到锁释放（合约批次提交完成）后才翻 Ready；若屏障只等交易库，
+    // Ready 会立刻翻转，而此刻写锁仍被占着、合约批次必然未提交 → 下面对 market.db 的
+    // 断言直接变红。这条用例因此能证伪「只等一个写入者」的实现，而不是依赖「行情写入者
+    // 恰好已经很快提交完了」这种时序巧合。
+    // 独立线程里的等待是本用例刻意构造的「慢提交窗口」，不承担断言同步职责——断言由
+    // 屏障返回本身同步（屏障返回 ⇒ 行情写入者已提交 ⇒ 锁已释放）。
+    SQLite::Database market_blocker(writers_.market_db_path(), SQLite::OPEN_READWRITE);
+    market_blocker.exec("PRAGMA busy_timeout=5000");
+    market_blocker.exec("BEGIN IMMEDIATE");
+    std::jthread unlock_market([&market_blocker] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        try {
+            market_blocker.exec("COMMIT");
+        } catch (...) {
+            // 释放失败会让屏障超时、下面的断言变红（不在测试线程里 terminate）。
+        }
+    });
+
     constexpr int kInstrumentRows = 7;
     for (int i = 0; i < kInstrumentRows - 1; ++i) {
         session_->on_rsp_qry_instrument(instrument_row(
@@ -2983,8 +2982,9 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
     session_->on_rsp_qry_trading_account(account);
 
     ASSERT_EQ(session_->state(), TdState::Ready) << "premise: the login chain must reach Ready";
-    // 关键断言：**不调 flush、不 sleep**，Ready 之后立刻查两个库必须看到完整已提交数据——
-    // 说明屏障在翻 Ready 之前已经等到两个写入者都排空（只等一个时这里就会读到空表）。
+    // 关键断言：**不调 flush、不 sleep**，Ready 之后立刻查两个库必须看到完整已提交数据。
+    // 行情库写锁直到本调用栈返回后 150ms 才释放——只等交易库的屏障会在锁仍被持有、
+    // 合约批次尚未提交时翻 Ready，本断言于是直接变红。
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kInstrumentRows)
         << "Ready must imply the instrument batch is already committed (market writer drained)";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1)
