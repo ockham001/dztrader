@@ -1,6 +1,6 @@
 /**
  * @file trading_sessions_test.cpp
- * @brief market.db 交易小节三表：schema、种子数据、版本更新策略与只读查找
+ * @brief platform.db 交易小节三表：schema、种子数据、版本更新策略与只读查找
  *
  * 用真 SQLite 临时库（不是 mock）：本库的全部价值就是「写进去的形状」与「读出来的语义」，
  * 断言只针对外部可观察行为（`sqlite_master` / 行数 / 行值 / 查找结果）。
@@ -104,7 +104,7 @@ void expect_pattern_shape_valid(const ms::SessionPattern& pattern) {
     }
 }
 
-/// 建一个临时 market.db（真文件：SRC 与 WAL 行为对齐生产）
+/// 建一个临时 platform.db（真文件：SRC 与 WAL 行为对齐生产）
 class TradingSessionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -114,7 +114,7 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_marketstore");
         std::filesystem::remove_all(dir_);
         std::filesystem::create_directories(dir_);
-        db_path_ = dir_ / "market.db";
+        db_path_ = dir_ / "platform.db";
     }
     void TearDown() override {
         // 成员 db_ 在 TearDown **之后**才析构，必须先手动释放 SQLite 句柄：Windows 上打开中的
@@ -491,7 +491,7 @@ TEST_F(TradingSessionsTest, LookupNullHandleIsSourceUnavailable) {
 }
 
 TEST_F(TradingSessionsTest, LookupLegacyDatabaseWithoutTablesIsSourceUnavailable) {
-    // 库存在但没有三张表（未建表 / 旧库）：按数据源不可用降级，不是配置错
+    // 老部署（dzweb 未升级）的 platform.db 没有三张表：按数据源不可用降级，不是配置错
     db_ = std::make_unique<SqliteDb>(db_path_);
     ASSERT_TRUE(db_->ok());
     ASSERT_EQ(sqlite3_exec(db_->get(), "CREATE TABLE users (id INTEGER PRIMARY KEY)", nullptr,

@@ -1,13 +1,16 @@
 # ============================================================
-# dzmarketstore：market.db 交易小节 / 集合竞价三表的共享存储层（STATIC 库）
+# dzmarketstore：行情库（market.db）交易小节 / 集合竞价三表的共享存储层（STATIC 库）
 #
 # 职责：三张表的 schema **唯一**定义 + 内置种子（90 期货品种 + 3 交易所默认）+ 只读查找。
-# 写端 = 建库方（行情库建库时一并建表播种）；读端 = 策略 SDK
-# （`libs/strategy_api/src/trading_sessions.cpp`）。两端必须共用同一份表名/列名/查找规则，
-# 所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore` 同一条纪律。
+# 写端 = 建库方；读端 = 策略 SDK（`libs/strategy_api/src/trading_sessions.cpp`）。
+# 两端必须共用同一份表名/列名/查找规则，所以单独成库而不是塞进任一 app——与
+# `dztdstore` / `dzsysmonstore` 同一条纪律。
+#
+# 迁移状态（#641）：本票只完成「三张表归属从旧平台存储层迁到本层」；建库与读取的物理库
+# 落点切换在 #642，当前调用方仍传 platform.db 连接。
 #
 # 本票只迁入三张 session 表（旧平台存储层整体并入后删除）；`instruments`
-# 的声明与类型仍在 `dztdstore`，待后续票迁入本库（ADR 0073 决策 1）。
+# 的声明与类型仍在 `dztdstore`，待后续票迁入本库。
 #
 # 依赖方向：sqlite3 C API（错误用 std::runtime_error 携带 sqlite 原文）；**不**依赖 SDK 私有
 # DB 端口（ADR 0044 决策 1），也不依赖 dzcore / 任何 apps/ 代码。

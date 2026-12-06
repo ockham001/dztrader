@@ -1,15 +1,19 @@
 /**
  * @file trading_sessions.h
- * @brief market.db 交易小节 / 集合竞价三表的 schema、内置种子与只读查询（唯一真相源）
+ * @brief 交易小节 / 集合竞价三表的 schema、内置种子与只读查询（唯一真相源）
  *
- * 依据：ADR 0073（行情库分库——三张表随旧平台存储层并入行情存储层，物理落点 `market.db`）+
- * [ADR 0018](../../../docs/adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3
- * （交易小节是平台维护元数据，用户可直接改库、SDK 只读）+
- * [ADR 0071](../../../docs/adr/0071-instrument-schema-v2.md) 决策 6（三张表 + 90 品种种子）+
- * [ADR 0072](../../../docs/adr/0072-trading-session-query-and-storage.md)（四态查询与存储表示）+
- * issue #627 / #641。
+ * 依据：ADR 0018 决策 2（交易小节是平台维护元数据、放独立库、用户可直接改库 / SDK 只读）
+ * 与决策 3（整数秒 + 定长 POD 的查询形态）、ADR 0071 决策 6（三张表 + 90 品种种子 +
+ * 「只补缺失 key、用户改的行优先」）、ADR 0072 决策 2/3（墙钟秒存储、四态加载），
+ * 以及 issue #627（初建）、#639（行情库分库设计）与 #641（本票搬迁）。
  *
- * **为什么独立成库**：market.db 的 schema 与种子由建库方写入、由策略 SDK 只读消费，
+ * ## 归属与迁移状态
+ *
+ * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#641 只完成「三张表归属从旧
+ * 平台存储层迁到本层」：建库与读取的物理库落点仍由调用方决定——当前调用方（dzweb 建库、
+ * SDK 读表）传的仍是 `platform.db` 连接，物理落点切换在 #642。本层不感知库文件路径。
+ *
+ * **为什么独立成库**：三张表的 schema 与种子由建库方写入、由策略 SDK 只读消费，
  * 两端的表名/列名/查找规则必须只有一份定义（与 `dztdstore` / `dzsysmonstore` 同一条
  * 「DB schema 归属独立库」纪律）。放进任一 app 都会迫使另一端跨 app 依赖。
  *
@@ -30,7 +34,7 @@
  * - `trading_session_segments`：一行一段交易小节，`seq` 为**交易日内顺序**（夜盘在前）；
  * - `auction_windows`：一行一个集合竞价窗口，`kind` 当前只有 `'open'`。
  *
- * ## 种子（编译进代码，行情库首次建库时写入）
+ * ## 种子（编译进代码，建库方首次建库时写入）
  *
  * 90 个期货品种（来源旧系统 `system.db` 的 `commonAttribute`，2026-12-03 版）+
  * `SSE` / `SZSE` / `BSE` 三个交易所默认（股票按交易所级默认，不逐只配置）。源表 90 行只有
@@ -131,11 +135,11 @@ struct ExchangeSessionSeed {
 [[nodiscard]] std::span<const ExchangeSessionSeed> exchange_seeds() noexcept;
 
 /**
- * @brief 在已打开的行情库上建三张表（幂等：`CREATE TABLE IF NOT EXISTS`）
+ * @brief 在已打开的库连接上建三张表（幂等：`CREATE TABLE IF NOT EXISTS`）
  *
  * 不建索引：三张表都按主键（`key` / `(key, seq)`）访问，无第二访问路径。
  *
- * @param db 已打开的行情库连接（非只读）
+ * @param db 已打开的库连接（非只读）
  * @throws std::runtime_error 建表失败（消息含 sqlite 错误原文）
  */
 void create_trading_session_schema(sqlite3* db);
@@ -147,7 +151,7 @@ void create_trading_session_schema(sqlite3* db);
  * 段行缺失——那是用户删过的数据，按「用户手工优先」不复活）。缺失 key 写成
  * 「trading_sessions 一行 + 小节 seq 行 + 竞价 seq 行」。
  *
- * @param db 已打开的行情库连接（须先调用 `create_trading_session_schema`）
+ * @param db 已打开的库连接（须先调用 `create_trading_session_schema`）
  * @throws std::runtime_error 写库失败（已回滚；消息含 sqlite 错误原文）
  */
 void seed_trading_sessions(sqlite3* db);
@@ -156,7 +160,7 @@ void seed_trading_sessions(sqlite3* db);
 enum class SessionLookupStatus : std::uint8_t {
     Loaded,             ///< 命中（品种级或交易所级）
     Missing,            ///< 数据源可用，但两级查无此 key
-    SourceUnavailable,  ///< 行情库不可用（库文件不存在 / 无三张表 / 句柄为空）= 部署级降级
+    SourceUnavailable,  ///< 库不可用（库文件不存在 / 无三张表 / 句柄为空）= 部署级降级
 };
 
 /// @brief 一行交易小节（墙钟秒；DB 原始表示，SDK 加载器负责换算成交易日内秒）
@@ -192,7 +196,7 @@ struct SessionLookupResult {
  * 本函数不抛异常：SQL 失败/表缺失一律转 `SourceUnavailable` + `message`（策略启动不能因
  * 数据源不可用而崩，只能降级并声明）。
  *
- * @param db          已打开的行情库连接；nullptr = 数据源不可用
+ * @param db          已打开的库连接；nullptr = 数据源不可用
  * @param product_id  品种代码（空 = 跳过品种级查找）
  * @param exchange_id 交易所代码（空 = 跳过交易所级查找）
  * @return 查找结果（`Loaded` 时 `sessions` 非空；`Missing` / `SourceUnavailable` 时为空）
