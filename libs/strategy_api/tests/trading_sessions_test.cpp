@@ -11,7 +11,7 @@
  *      「非 Loaded 时表必须是内置退化表且 `is_degraded_session_table()` 判真」。
  *
  * 临时 `DZTRADER_HOME` 在 SetUp 内自管（AGENTS.md 硬门禁 2 的 SetUp 豁免）；platform.db
- * 用 `dzplatformstore` 的 schema/种子建（同一份唯一真相源），不手写 DDL 副本。
+ * 用 `dzmarketstore` 的 schema/种子建（同一份唯一真相源），不手写 DDL 副本。
  */
 #include <gtest/gtest.h>
 
@@ -21,7 +21,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/error.h>
-#include <dztrader/platformstore/trading_sessions.h>
+#include <dztrader/marketstore/trading_sessions.h>
 
 #include <sqlite3.h>
 
@@ -36,7 +36,7 @@
 
 namespace {
 
-namespace ps = dztrader::platformstore;
+namespace ms = dztrader::marketstore;
 namespace deps = dztrader::bar_strategy_internal;
 
 // C ABI 容量与 SDK POD 容量必须一致（两个头都公开，改一处漏一处会静默截断）
@@ -75,8 +75,8 @@ protected:
         sqlite3* raw = nullptr;
         ASSERT_EQ(sqlite3_open(platform_path_.c_str(), &raw), SQLITE_OK);
         ASSERT_NE(raw, nullptr);
-        ASSERT_NO_THROW(ps::create_trading_session_schema(raw));
-        ASSERT_NO_THROW(ps::seed_trading_sessions(raw));
+        ASSERT_NO_THROW(ms::create_trading_session_schema(raw));
+        ASSERT_NO_THROW(ms::seed_trading_sessions(raw));
         sqlite3_close(raw);
     }
 

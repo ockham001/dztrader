@@ -16,7 +16,7 @@ set(SDK_SOURCES
     src/td_instrument_query.cpp
     src/td_schema.cpp
     src/trading_day.cpp
-    # platform.db 交易小节查询（#627；schema/种子声明在 dzplatformstore）
+    # platform.db 交易小节查询（#627；schema/种子声明在 dzmarketstore）
     src/trading_sessions.cpp
 )
 
@@ -39,7 +39,7 @@ target_include_directories(dztrader_sdk_static PRIVATE ${SDK_INTERNAL_INCLUDES})
 target_compile_definitions(dztrader_sdk_static PUBLIC DZ_API_COMPILE_STATIC)
 target_link_libraries(dztrader_sdk_static
     PRIVATE dztrading
-    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzplatformstore
+    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzmarketstore
     PUBLIC Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 
@@ -83,7 +83,7 @@ endif()
 
 target_link_libraries(dztrader_sdk
     PUBLIC strategy_api_headers
-    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzplatformstore
+    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzmarketstore
     PRIVATE Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 # 安装: 动态库与示例可执行同目录 (Linux $ORIGIN rpath / Windows DLL 同目录)。
@@ -229,9 +229,9 @@ foreach(testfile ${SDK_TESTS})
         # db_test 直接读库也靠它）; instruments 查询与 schema 投影在 SDK 源码内
         # （td_instrument_query.cpp / td_schema.cpp 已随上面 target_sources 编入）,
         # 声明侧仍来自 dztdstore 的 schema_catalog.h；platform.db 交易小节声明与查找
-        # 来自 dzplatformstore（#627）。
+        # 来自 dzmarketstore（#627）。
         target_link_libraries(dztrader_sdk_${testname} PRIVATE dzsdkdb dztdstore
-            dzplatformstore)
+            dzmarketstore)
     endif()
 endforeach()
 

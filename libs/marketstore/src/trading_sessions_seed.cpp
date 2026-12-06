@@ -13,9 +13,9 @@
  * 时间口径：**墙钟秒**（距午夜 0..86399，端点含）。竞价窗口由源数据 `callAuction1/2` 的
  * 整分钟展开为 `[t, t+59]`；`callAuction1 == callAuction2` 的品种去重成一个窗口。
  */
-#include <dztrader/platformstore/trading_sessions.h>
+#include <dztrader/marketstore/trading_sessions.h>
 
-namespace dztrader::platformstore {
+namespace dztrader::marketstore {
 
 namespace {
 
@@ -135,4 +135,4 @@ std::span<const SessionPattern> session_patterns() noexcept { return kPatterns; 
 std::span<const ProductSessionSeed> product_seeds() noexcept { return kProductSeeds; }
 std::span<const ExchangeSessionSeed> exchange_seeds() noexcept { return kExchangeSeeds; }
 
-}  // namespace dztrader::platformstore
+}  // namespace dztrader::marketstore

@@ -600,7 +600,7 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 
 ### 5.5 交易小节与集合竞价表（platform.db）
 
-> **代码落点**：数据源是 platform.db 的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6、[ADR 0072](../adr/0072-trading-session-query-and-storage.md)）。schema、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/platformstore`（`dzplatformstore`），dzweb 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table`（`bar_strategy/dependencies.h`）。
+> **代码落点**：数据源是 platform.db 的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6、[ADR 0072](../adr/0072-trading-session-query-and-storage.md)）。schema、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/marketstore`（`dzmarketstore`），dzweb 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table`（`bar_strategy/dependencies.h`）。
 > **注入点**（测试/内部面）：`bar_strategy_internal::run_bar_strategy_with<Strategy>(FrameworkDependencies)` 的 `session` loader（完整形态）或只需换表的 `run_bar_strategy_with<Strategy>(table, rollback_clock_ms)` 简化形态。三个外部依赖（历史 bar 源 / 交易小节表 / 合约元数据）都不进公开承诺面。**退化表 = 不注入**（走默认数据源）；显式强制退化口径用 `make_fixed_session_loader(degraded_trading_session_table())`。
 
 **三级查找**：先按 `instrument_id` 对应的 `instruments.product_id` 查品种级（`key_type='product'`，如 `rb`）；未命中再按 `instruments.exchange_id` 查交易所级默认（`key_type='exchange'`，如 `SSE`——股票 6000+ 只不逐只配置）；两级都未命中退回内置**退化小节表**并记诊断。期权继承标的、套利取腿、月均价期货剥 `_f` 后缀等**继承规则不在小节表实现**（表只存「品种 → 小节」的事实数据），由 K 线生成侧按品种键构造——本版未实现继承，期权/套利合约按原生 `product_id` 查找（命中不了就退化并记诊断）。
@@ -624,7 +624,7 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 
 **退化表**（这是降级口径的唯一构造点，`degraded_trading_session_table()`，`bar_strategy/dependencies.h`）：单小节 `[begin_sec = 0, end_sec = 86399]`（18:00:00 → 17:59:59，`TradingSessionTable::valid()` 合法）+ `auction_count = 0`。它不是新数据源、也不是配置项（[ADR 0032](../adr/0032-auction-window-strategy-events.md) 决策 8 不引入占位配置），只是数据源不可用时的降级形态；是否退化由表自身判定（`is_degraded_session_table()`），不另设标志位——两个独立状态会互相矛盾，诊断就成了假的。
 
-**种子与用户可改**：90 个期货品种（来源旧系统 `system.db` 的 `commonAttribute`，2026-12-03 版）+ `SSE`/`SZSE`/`BSE` 三个交易所默认编译进 `dzplatformstore`，platform.db 首次建库时写入；版本更新**只补缺失 key**，已存在的行（含用户手改）一律不动。`wr`（线材）源表 `callAuction1=20:59` 但无夜盘小节（数据残留），种子修正为 `08:59`。
+**种子与用户可改**：90 个期货品种（来源旧系统 `system.db` 的 `commonAttribute`，2026-12-03 版）+ `SSE`/`SZSE`/`BSE` 三个交易所默认编译进 `dzmarketstore`，platform.db 首次建库时写入；版本更新**只补缺失 key**，已存在的行（含用户手改）一律不动。`wr`（线材）源表 `callAuction1=20:59` 但无夜盘小节（数据残留），种子修正为 `08:59`。
 
 ## 6. 交易与执行
 

@@ -10,7 +10,7 @@
 #include <vector>
 
 // pid 取法自带而不引 dzcore 的进程自省头（#633 C6）：本头是全仓测试复用件，叶子库（如
-// `libs/platformstore`）不依赖 dzcore，若这里引那个头，复用者仍会被迫把 dzcore 拉进测试
+// `libs/marketstore`）不依赖 dzcore，若这里引那个头，复用者仍会被迫把 dzcore 拉进测试
 // 目标，「无依赖的临时目录唯一化」就不成立。Windows 走 GetCurrentProcessId、POSIX 走
 // getpid，与 `libs/shm/tests/test_util.h` 的既有做法一致（同一形态让 MSVC 侧
 // winsock2/windows.h 的顺序也沿用那边验证过的写法）。

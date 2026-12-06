@@ -92,7 +92,7 @@ md(N-1个,单进程写,自旋锁仅订阅者列表)：写帧→原子更新next_
 
 ## 依赖禁止
 
-- `dztrader`（target `dztrader_sdk`）面向策略分发，为自包含动态库：第三方依赖静态吸收、运行时只依赖系统基础库（ADR 0020）；导出符号已收敛为仅 `dz_*`（50 个，`--version-script` 白名单，ADR 0038）；SONAME 为 `libdztrader.so.<MAJOR>`；实现依赖 dztrading/dzcore/dzshm/dzsdkdb/dztdstore/dzplatformstore（内部库静态链入：`LastError`、shm writer/reader、SDK 私有 DB 层、td schema 声明/数据同步，以及 platform.db 交易小节三表 schema/种子/只读查找——由 dzweb 建库与 SDK 读表共用一份），依赖方向为内部库，非 ABI 暴露面
+- `dztrader`（target `dztrader_sdk`）面向策略分发，为自包含动态库：第三方依赖静态吸收、运行时只依赖系统基础库（ADR 0020）；导出符号已收敛为仅 `dz_*`（50 个，`--version-script` 白名单，ADR 0038）；SONAME 为 `libdztrader.so.<MAJOR>`；实现依赖 dztrading/dzcore/dzshm/dzsdkdb/dztdstore/dzmarketstore（内部库静态链入：`LastError`、shm writer/reader、SDK 私有 DB 层、td schema 声明/数据同步，以及交易小节三表 schema/种子/只读查找——由建库方写入与 SDK 读表共用一份），依赖方向为内部库，非 ABI 暴露面
 - dzlog独立库,仅平台进程使用
 
 ## Reference Projects

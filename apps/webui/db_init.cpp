@@ -1,7 +1,7 @@
 #include "db_init.h"
 #include "repository.h"  // for hash_password
 
-#include <dztrader/platformstore/trading_sessions.h>
+#include <dztrader/marketstore/trading_sessions.h>
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -336,11 +336,11 @@ void run_schema(sqlite3* db) {
 
     // platform.db 交易小节/集合竞价三表 + 90 品种/3 交易所默认种子（ADR 0018 决策 2/3、
     // ADR 0071 决策 6、issue #627）。schema、种子数据与「只补缺失 key、已存在的行不动」的
-    // 版本更新策略都在 dzplatformstore（唯一真相源）；这里只负责每次建库/启动时调用一次
+    // 版本更新策略都在 dzmarketstore（唯一真相源）；这里只负责每次建库/启动时调用一次
     // （幂等：已有库只补缺失 key，用户手改过的行保留）。
     try {
-        dztrader::platformstore::create_trading_session_schema(db);
-        dztrader::platformstore::seed_trading_sessions(db);
+        dztrader::marketstore::create_trading_session_schema(db);
+        dztrader::marketstore::seed_trading_sessions(db);
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("failed to init trading session tables: ") + e.what());
     }

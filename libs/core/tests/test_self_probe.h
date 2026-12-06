@@ -9,7 +9,7 @@
  * **全仓**测试复用件（任何叶子库都该能直接 include，只读临时目录名字、零模块依赖）；
  * 本头依赖 Boost.Process（自派进程）与 dzcore 的 `this_process::exe_path()`，只有 dzcore
  * 自己的测试用得起。放在一起的后果是叶子库为用一个目录名被迫拖进 Boost + dzcore，
- * #627 的 `libs/platformstore` 测试因此自带了一份 `unique_temp_dir` 副本（#136 违反）。
+ * #627 的交易小节存储层测试因此自带了一份 `unique_temp_dir` 副本（#136 违反）。
  *
  * 与 `test_temp_dir.h` 的关系：本头**不 include** 它。需要两者的用例各自 include ——
  * `temp_dir_test.cpp` 同时用 `ScopedTempDir`（老头）与 `run_self_probe()`（本头），

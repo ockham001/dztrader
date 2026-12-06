@@ -3,10 +3,10 @@
  * @brief dzweb 建库路径：platform.db 交易小节三表 + 种子（issue #627 AC1/AC8）
  *
  * 被测对象是**真实启动路径** `init_database()` → `run_schema()`（main.cpp 首次建库走的同一条）。
- * 断言只用独立 sqlite3 读回，不 import 平台库的读取函数——这样「写进去的形状」与「读出来的
+ * 断言只用独立 sqlite3 读回，不 import 存储层的读取函数——这样「写进去的形状」与「读出来的
  * 语义」由两套代码各自验证，避免同一个 helper 两边一起错。
  *
- * 种子数据本身的形状/版本更新策略在 `libs/platformstore/tests/trading_sessions_test.cpp`
+ * 种子数据本身的形状/版本更新策略在 `libs/marketstore/tests/trading_sessions_test.cpp`
  * 覆盖；这里只锁「dzweb 首次建库后三张表存在且种子完整」与「二次启动不覆盖用户改动」。
  */
 #include <gtest/gtest.h>

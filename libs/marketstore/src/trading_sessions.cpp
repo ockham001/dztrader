@@ -2,10 +2,10 @@
  * @file trading_sessions.cpp
  * @brief 交易小节 / 集合竞价三表的建表、种子写入与只读查找实现
  *
- * 直连 sqlite3 C API（不依赖 SDK 私有 DB 端口）：写端是 dzweb 的 platform.db 连接、读端是
- * 策略 SDK 的只读连接，两者都只拿得到 `sqlite3*`，与 `apps/webui` 现有 platform.db 用法一致。
+ * 直连 sqlite3 C API（不依赖 SDK 私有 DB 端口）：写端是建库方的连接、读端是策略 SDK 的
+ * 只读连接，两者都只拿得到 `sqlite3*`（本层不感知库文件路径）。
  */
-#include <dztrader/platformstore/trading_sessions.h>
+#include <dztrader/marketstore/trading_sessions.h>
 
 #include <sqlite3.h>
 
@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace dztrader::platformstore {
+namespace dztrader::marketstore {
 
 namespace {
 
@@ -53,7 +53,7 @@ public:
         : db_(db) {
         if (sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
             throw std::runtime_error(std::format(
-                "platform db prepare failed | sql=\"{}\" error=\"{}\"", sql, sqlite3_errmsg(db)));
+                "market store prepare failed | sql=\"{}\" error=\"{}\"", sql, sqlite3_errmsg(db)));
         }
     }
     ~Statement() {
@@ -71,8 +71,8 @@ public:
     /// @brief 步进到结束（INSERT/UPDATE 用）；失败抛异常
     void step_done(std::string_view what) {
         if (sqlite3_step(stmt_) != SQLITE_DONE) {
-            throw std::runtime_error(std::format("platform db write failed | stage={} error=\"{}\"",
-                                                 what, sqlite3_errmsg(db_)));
+            throw std::runtime_error(std::format(
+                "market store write failed | stage={} error=\"{}\"", what, sqlite3_errmsg(db_)));
         }
     }
 
@@ -85,7 +85,7 @@ public:
         if (rc == SQLITE_DONE) {
             return false;
         }
-        throw std::runtime_error(std::format("platform db read failed | stage={} error=\"{}\"",
+        throw std::runtime_error(std::format("market store read failed | stage={} error=\"{}\"",
                                              what, sqlite3_errmsg(db_)));
     }
 
@@ -98,14 +98,14 @@ private:
 void bind_text(Statement& statement, int index, std::string_view value, std::string_view what) {
     if (sqlite3_bind_text(statement.get(), index, value.data(), static_cast<int>(value.size()),
                           SQLITE_TRANSIENT) != SQLITE_OK) {
-        throw std::runtime_error(std::format("platform db bind failed | stage={}", what));
+        throw std::runtime_error(std::format("market store bind failed | stage={}", what));
     }
 }
 
 /// 绑定 int（失败抛异常）
 void bind_int(Statement& statement, int index, std::int32_t value, std::string_view what) {
     if (sqlite3_bind_int(statement.get(), index, value) != SQLITE_OK) {
-        throw std::runtime_error(std::format("platform db bind failed | stage={}", what));
+        throw std::runtime_error(std::format("market store bind failed | stage={}", what));
     }
 }
 
@@ -116,7 +116,7 @@ void exec(sqlite3* db, const char* sql, std::string_view what) {
         const std::string message = error != nullptr ? error : sqlite3_errmsg(db);
         sqlite3_free(error);
         throw std::runtime_error(
-            std::format("platform db {} failed | error=\"{}\"", what, message));
+            std::format("market store {} failed | error=\"{}\"", what, message));
     }
 }
 
@@ -165,7 +165,7 @@ void insert_seed_key(sqlite3* db,
         bind_text(insert, 2, key_type, "seed_key");
         if (exchange_id.empty()) {
             if (sqlite3_bind_null(insert.get(), 3) != SQLITE_OK) {
-                throw std::runtime_error("platform db bind failed | stage=seed_key");
+                throw std::runtime_error("market store bind failed | stage=seed_key");
             }
         } else {
             bind_text(insert, 3, exchange_id, "seed_key");
@@ -239,24 +239,24 @@ void load_key_rows(sqlite3* db, std::string_view key, SessionLookupResult* resul
 
 void create_trading_session_schema(sqlite3* db) {
     if (db == nullptr) {
-        throw std::runtime_error("platform db unavailable | reason=null_handle");
+        throw std::runtime_error("market store unavailable | reason=null_handle");
     }
     exec(db, kSchemaSql, "create trading session schema");
 }
 
 void seed_trading_sessions(sqlite3* db) {
     if (db == nullptr) {
-        throw std::runtime_error("platform db unavailable | reason=null_handle");
+        throw std::runtime_error("market store unavailable | reason=null_handle");
     }
     if (sqlite3_busy_timeout(db, 5000) != SQLITE_OK) {
-        throw std::runtime_error("platform db busy timeout setup failed");
+        throw std::runtime_error("market store busy timeout setup failed");
     }
     exec(db, "BEGIN IMMEDIATE", "seed transaction begin");
     try {
         for (const ProductSessionSeed& seed : product_seeds()) {
             const auto index = static_cast<std::size_t>(seed.pattern);
             if (index >= session_patterns().size()) {
-                throw std::runtime_error("platform seed pattern index out of range");
+                throw std::runtime_error("market store seed pattern index out of range");
             }
             insert_seed_key(db, seed.key, kKeyTypeProduct, seed.exchange_id,
                             session_patterns()[index]);
@@ -278,7 +278,7 @@ SessionLookupResult lookup_trading_sessions(sqlite3* db,
                                             std::string_view exchange_id) {
     SessionLookupResult result;
     if (db == nullptr) {
-        result.message = "platform database unavailable";
+        result.message = "trading session data source unavailable";
         return result;
     }
     try {
@@ -303,14 +303,14 @@ SessionLookupResult lookup_trading_sessions(sqlite3* db,
         load_key_rows(db, key, &result);
         result.status = SessionLookupStatus::Loaded;
     } catch (const std::exception&) {
-        // 平台库不可用时策略只能降级，不能崩：SQL 错误/表缺失统一转 SourceUnavailable。
+        // 数据源不可用时策略只能降级，不能崩：SQL 错误/表缺失统一转 SourceUnavailable。
         result.status = SessionLookupStatus::SourceUnavailable;
         result.sessions.clear();
         result.auctions.clear();
         result.exchange_default = false;
-        result.message = "platform database query failed";
+        result.message = "trading session data source query failed";
     }
     return result;
 }
 
-}  // namespace dztrader::platformstore
+}  // namespace dztrader::marketstore
