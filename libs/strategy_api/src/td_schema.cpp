@@ -77,7 +77,15 @@ const ProjectionStorage& storage() {
 std::span<const ResourceSchema> td_schemas() { return storage().schemas; }
 
 const ResourceSchema& td_instruments_schema() {
-    return storage().schemas.back();  // tdstore::tables() 末项 = instruments
+    // 按名查，不依赖 `tdstore::tables()` 的序（`.back()` 只在「instruments 恰好是末项」
+    // 时正确；表增删/重排后会静默把别的表当合约表，#640）。
+    const std::string_view name = tdstore::instruments_schema().name;
+    for (const ResourceSchema& schema : storage().schemas) {
+        if (schema.name == name) {
+            return schema;
+        }
+    }
+    throw Exception(DZ_EC_INTERNAL, "instruments schema projection not found | table={}", name);
 }
 
 std::vector<std::string> strategy_visible_column_names(std::string_view table) {
