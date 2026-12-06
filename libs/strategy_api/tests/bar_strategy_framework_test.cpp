@@ -24,7 +24,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/platformstore/trading_sessions.h>
+#include <dztrader/marketstore/trading_sessions.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -1490,15 +1490,15 @@ protected:
 
     /// @brief 在临时 home 下建一份真实 platform.db（#627 生产数据源；dzweb 首次建库同形）
     ///
-    /// 用 `dzplatformstore` 的 schema/种子（唯一真相源）而不是手写 DDL；建完复位进程级只读
+    /// 用 `dzmarketstore` 的 schema/种子（唯一真相源）而不是手写 DDL；建完复位进程级只读
     /// 连接缓存，保证默认 session loader 真的去打开这个新库。
     void create_platform_db() {
         std::filesystem::create_directories(home_ + "/db");
         sqlite3* raw = nullptr;
         ASSERT_EQ(sqlite3_open((home_ + "/db/platform.db").c_str(), &raw), SQLITE_OK);
         ASSERT_NE(raw, nullptr);
-        ASSERT_NO_THROW(dztrader::platformstore::create_trading_session_schema(raw));
-        ASSERT_NO_THROW(dztrader::platformstore::seed_trading_sessions(raw));
+        ASSERT_NO_THROW(dztrader::marketstore::create_trading_session_schema(raw));
+        ASSERT_NO_THROW(dztrader::marketstore::seed_trading_sessions(raw));
         sqlite3_close(raw);
         dztrader::strategy_api_internal::reset_platform_db_cache_for_test();
     }
