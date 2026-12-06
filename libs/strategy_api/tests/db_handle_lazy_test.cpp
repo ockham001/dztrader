@@ -3,7 +3,8 @@
  * @brief SDK 无参打开入口与「按域懒打开」句柄（ADR 0074 决策 1/2；#647）
  *
  * 只断言对外可观察行为：句柄能否返回、首个查询的结局与错误码、库文件是否被占用、
- * 白名单是否按域隔离、多句柄是否互不干扰。不测「开了几个连接」这类实现细节。
+ * 多句柄是否互不干扰。唯一例外是白名单拆分（AC4）：白名单内容没有公开观测面（C API 按
+ * 函数名路由到域），该用例直接断言 SDK 私有 DB 层的投影契约 + 句柄真实连接的跨域拒绝。
  *
  * 覆盖的 AC（#647）：
  *   - 无参入口返回的句柄不打开任何数据库文件；
@@ -13,8 +14,8 @@
  *     「collection not registered」失败；
  *   - 多线程各持一个句柄互不干扰。
  *
- * 旧的显式路径入口与默认库入口仍可用：「既有全部 SDK 测试零修改通过」由 gate test 保证，
- * 本文件不重复覆盖（只在夹具里用旧入口建库，与生产建库同路径）。
+ * 旧的显式路径入口与默认库入口仍可用：其行为由既有 SDK 测试（本票未改其断言）覆盖，
+ * 本文件不重复覆盖，只按生产建库门面建库。
  */
 #include <gtest/gtest.h>
 
@@ -34,6 +35,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <system_error>
@@ -126,6 +128,30 @@ protected:
         return ok;
     }
 
+#if defined(__linux__)
+    /// 当前进程打开的、指向该库文件的 fd 数（含 `-wal` / `-shm` 伴生文件）。
+    ///
+    /// Linux 用 `/proc/self/fd` 观察「关闭后无遗留文件句柄」；Windows 没有等价的可移植
+    /// 观测面，由用例末尾 `remove_all` 的占用语义覆盖（打开中的库文件删不掉）。
+    static int open_db_fd_count(const std::filesystem::path& db_path) {
+        const std::string prefix = db_path.filename().string();
+        int count = 0;
+        std::error_code ec;
+        for (const std::filesystem::directory_entry& entry :
+             std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+            const std::filesystem::path target = std::filesystem::read_symlink(entry.path(), ec);
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            if (target.filename().string().rfind(prefix, 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    }
+#endif
+
     /// 跨域查询必须在**查询前**被白名单拒绝（不落到 SQL、不以 no such table 出现）
     static void expect_collection_not_registered(dztrader::db::Session& session,
                                                  const char* collection) {
@@ -212,16 +238,27 @@ TEST_F(DbHandleLazyTest, FailedDomainIsRememberedPerHandle) {
 }
 
 // AC4: 白名单拆两份、每库只注册自己那份；跨域查询在查询前以「集合未注册」失败。
+//
+// 白名单内容没有公开观测面（C API 按函数名路由到域），这一条直接断言 SDK 私有 DB 层的
+// 投影契约；句柄的真实连接再验证跨域拒绝，两者合起来才是 AC4 的完整语义。
 TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
-    // 拆分本身：交易域四张交易表（不含合约表）/ 行情域合约表（不含交易表）
-    const std::span<const dztrader::db::ResourceSchema> trade = dztrader::db::td_schemas();
-    ASSERT_EQ(4u, trade.size());
-    for (const dztrader::db::ResourceSchema& schema : trade) {
-        EXPECT_NE("instruments", std::string(schema.name));
+    // 交易域 = 恰好四张交易表（不含合约表）
+    std::set<std::string> trade_tables;
+    for (const dztrader::db::ResourceSchema& schema : dztrader::db::td_schemas()) {
+        trade_tables.insert(std::string(schema.name));
     }
-    const std::span<const dztrader::db::ResourceSchema> market = dztrader::db::market_schemas();
-    ASSERT_EQ(1u, market.size());
-    EXPECT_EQ("instruments", std::string(market.front().name));
+    const std::set<std::string> expected_trade{"orders", "positions", "trades", "trading_accounts"};
+    EXPECT_EQ(expected_trade, trade_tables);
+
+    // 行情域含合约表、不含任何交易表（#650 才把交易小节接进句柄，本票不动行情域表集）
+    std::set<std::string> market_tables;
+    for (const dztrader::db::ResourceSchema& schema : dztrader::db::market_schemas()) {
+        market_tables.insert(std::string(schema.name));
+    }
+    EXPECT_TRUE(market_tables.contains("instruments"));
+    for (const std::string& trade_table : expected_trade) {
+        EXPECT_FALSE(market_tables.contains(trade_table)) << trade_table;
+    }
 
     // 句柄的真实连接只认自己那份：跨域查询在查询前失败，不会落到 SQL
     create_trade_db();
@@ -243,7 +280,21 @@ TEST_F(DbHandleLazyTest, CloseReleasesAllOpenedLibraries) {
     ASSERT_NE(nullptr, db) << dz_errmsg();
     ASSERT_TRUE(query_single_order(db)) << dz_errmsg();
     ASSERT_TRUE(query_single_instrument(db)) << dz_errmsg();
+
+#if defined(__linux__)
+    // 访问两个域后各自建立了连接（Linux 可直接观察文件句柄）
+    ASSERT_GE(open_db_fd_count(trade_db_path()), 1);
+    ASSERT_GE(open_db_fd_count(market_db_path()), 1);
+#endif
+
     dz_db_close(db);
+
+#if defined(__linux__)
+    // 关闭后不得残留指向两个库（含 -wal / -shm）的文件句柄
+    EXPECT_EQ(0, open_db_fd_count(trade_db_path())) << "closed handle leaked trade.db file handles";
+    EXPECT_EQ(0, open_db_fd_count(market_db_path()))
+        << "closed handle leaked market.db file handles";
+#endif
 
     // 没有遗留文件句柄: 整个部署目录可一次性删除（Windows 上被占用会失败）。
     std::error_code ec;

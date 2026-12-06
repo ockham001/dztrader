@@ -36,16 +36,20 @@ std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
 
 /// 取/懒打开某域只读 Session（ADR 0074 决策 1）。
 ///
-/// - 已打开：直接复用该域 Session（一线程一会话，句柄内不再新建连接）；
-/// - 未打开：建立入口 + Session，白名单 = 该域那一份（ADR 0074 决策 2）；
+/// - 已打开：直接复用该域 Session（一线程一会话，句柄内不再新建连接）；此时**不调用**
+///   `path_of`——查询路径上不做路径缓存加锁与字符串分配。
+/// - 未打开：解析库路径、建立入口 + Session，白名单 = 该域那一份（ADR 0074 决策 2）；
 /// - 打开失败：包上域与路径诊断后抛出，并在槽内**记住失败**（逐句柄；ADR 0074
 ///   Consequences）——同一句柄对同域的后续访问直接返回同一错误、不再重试。
 ///
 /// 失败不跨句柄共享：另一个句柄的首访会重新尝试（进程级一次性闩锁是 #650 要删掉的缺陷，
 /// 不能在这里复活）。
+///
+/// @param path_of 该域库路径解析器（只在真正要打开时求值一次）
+template <typename PathFn>
 db::Session& require_domain_session(DzDatabase::Domain& domain,
                                     std::string_view domain_name,
-                                    const std::string& path,
+                                    PathFn&& path_of,
                                     std::span<const db::ResourceSchema> schemas) {
     if (domain.session != nullptr) {
         return *domain.session;
@@ -53,6 +57,7 @@ db::Session& require_domain_session(DzDatabase::Domain& domain,
     if (domain.failure.has_value()) {
         throw Exception(domain.failure->code, "{}", domain.failure->message);
     }
+    const std::string path = path_of();
     try {
         domain.database = open_readonly_entry(path, schemas);
         domain.session = domain.database->session(/*read_only=*/true);
@@ -300,19 +305,12 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
 std::unique_ptr<DzDatabase> db_open_lazy_handle() { return std::make_unique<DzDatabase>(); }
 
 db::Session& trade_session(DzDatabase& handle) {
-    // 快路径：已打开时不做路径解析（查询路径上每次调用都解析会多一次缓存加锁 + 字符串分配）
-    if (handle.trade.session != nullptr) {
-        return *handle.trade.session;
-    }
-    return require_domain_session(handle.trade, "trade", trade_db_path(), db::td_schemas());
+    return require_domain_session(handle.trade, "trade", trade_db_path, db::td_schemas());
 }
 
 db::Session& market_session(DzDatabase& handle) {
-    if (handle.market.session != nullptr) {
-        return *handle.market.session;
-    }
-    return require_domain_session(handle.market, "market", paths::market_db().string(),
-                                  db::market_schemas());
+    return require_domain_session(
+        handle.market, "market", [] { return paths::market_db().string(); }, db::market_schemas());
 }
 
 std::unique_ptr<DzDatabase> default_db_handle() {

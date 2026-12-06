@@ -27,7 +27,7 @@ namespace {
 /// 建库走 tdstore schema 平台自有声明（单源），不出现测试副本。
 ///
 /// #645 起 `instruments` 住在行情库：合约表建在 `<DZTRADER_HOME>/db/market.db`（SDK 合约
-/// 查询按部署路径直开行情库的临时桥，见 `db_database.h`），交易库只作为 `dz_db_open`
+/// 查询走句柄的**行情域**连接、按域懒打开，见 `db_database.h`），交易库只作为 `dz_db_open`
 /// 显式路径句柄的宿主。故本夹具用 `ScopedHome` 自管临时 `DZTRADER_HOME`（共享 RAII，
 /// `docs/unit-test-standard.md` §5.4）。
 class DbInstrumentsTest : public ::testing::Test {
