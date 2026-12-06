@@ -7,11 +7,12 @@
  * 「只补缺失 key、用户改的行优先」）、ADR 0072 决策 2/3（墙钟秒存储、四态加载），
  * 以及 issue #627（初建）、#639（行情库分库设计）与 #641（本票搬迁）。
  *
- * ## 归属与迁移状态
+ * ## 归属
  *
- * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#641 只完成「三张表归属从旧
- * 平台存储层迁到本层」：建库与读取的物理库落点仍由调用方决定——当前调用方（dzweb 建库、
- * SDK 读表）传的仍是 `platform.db` 连接，物理落点切换在 #642。本层不感知库文件路径。
+ * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#642 起三张表的物理落点就是
+ * `market.db`：建库与播种由 master 启动期调用 `ensure_market_db()`（见 `market_db.h`），
+ * 策略 SDK 只读消费。本层不感知库文件路径——写入方传已打开的连接，读取方传已打开的只读
+ * 连接。
  *
  * **为什么独立成库**：三张表的 schema 与种子由建库方写入、由策略 SDK 只读消费，
  * 两端的表名/列名/查找规则必须只有一份定义（与 `dztdstore` / `dzsysmonstore` 同一条
@@ -138,6 +139,10 @@ struct ExchangeSessionSeed {
  * @brief 在已打开的库连接上建三张表（幂等：`CREATE TABLE IF NOT EXISTS`）
  *
  * 不建索引：三张表都按主键（`key` / `(key, seq)`）访问，无第二访问路径。
+ *
+ * 先把连接的写等待超时设好（5 s）再执行 DDL：多写入者下并发建表不会因
+ * `busy_timeout=0` 立即失败（#642 修复）。超时是连接级设置，与
+ * `seed_trading_sessions()` 各自设置、互不依赖调用顺序。
  *
  * @param db 已打开的库连接（非只读）
  * @throws std::runtime_error 建表失败（消息含 sqlite 错误原文）

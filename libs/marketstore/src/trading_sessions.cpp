@@ -19,6 +19,13 @@ namespace dztrader::marketstore {
 
 namespace {
 
+/// 建表与播种的写等待超时（本层自管，任何调用方都安全）。
+///
+/// 为什么是 5 s 而不是建库门面的 15 s：本层不感知调用方是「master 建库」还是
+/// 「别的进程读写」，5 s 与既有的播种事务等待一致；建库门面在自己的连接上设 15 s
+/// （ADR 0073 决策 6），两者不冲突——sqlite 取最后一次设置。
+constexpr int kBulkWriteBusyTimeoutMs = 5000;
+
 constexpr const char* kSchemaSql = R"(
 CREATE TABLE IF NOT EXISTS trading_sessions (
     key TEXT NOT NULL PRIMARY KEY,
@@ -241,6 +248,12 @@ void create_trading_session_schema(sqlite3* db) {
     if (db == nullptr) {
         throw std::runtime_error("market store unavailable | reason=null_handle");
     }
+    // 超时必须在 DDL **之前**设好（#642 顺带修复）：本层承诺「任何调用方都能安全地
+    // 建表」，而多写入者下并发建表若跑在 busy_timeout=0 上会立即失败。超时是连接级
+    // 设置、幂等，与 seed_trading_sessions 各自设置，互不依赖调用顺序。
+    if (sqlite3_busy_timeout(db, kBulkWriteBusyTimeoutMs) != SQLITE_OK) {
+        throw std::runtime_error("market store busy timeout setup failed");
+    }
     exec(db, kSchemaSql, "create trading session schema");
 }
 
@@ -248,7 +261,7 @@ void seed_trading_sessions(sqlite3* db) {
     if (db == nullptr) {
         throw std::runtime_error("market store unavailable | reason=null_handle");
     }
-    if (sqlite3_busy_timeout(db, 5000) != SQLITE_OK) {
+    if (sqlite3_busy_timeout(db, kBulkWriteBusyTimeoutMs) != SQLITE_OK) {
         throw std::runtime_error("market store busy timeout setup failed");
     }
     exec(db, "BEGIN IMMEDIATE", "seed transaction begin");

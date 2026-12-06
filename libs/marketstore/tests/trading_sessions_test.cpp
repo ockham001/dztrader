@@ -12,12 +12,14 @@
 #include <sqlite3.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "test_temp_dir.h"
@@ -153,6 +155,30 @@ TEST_F(TradingSessionsTest, CreatesThreeTablesIdempotently) {
     EXPECT_TRUE(table_exists(db_->get(), "auction_windows"));
     // 幂等：二次建表不抛错
     EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
+}
+
+/// 建表跑在**已设好的** busy_timeout 上，不是 `busy_timeout=0`（#642 顺带修复）。
+///
+/// 外部可观察行为：另一个连接持写锁时，建表调用必须**等锁**并最终成功，而不是立即
+/// 以 SQLITE_BUSY 失败。多写入者（master 建库 + td 写端）下并发建表就是这个场景。
+TEST_F(TradingSessionsTest, CreateSchemaWaitsForBusyTimeoutInsteadOfFailingImmediately) {
+    // rollback journal 下 BEGIN EXCLUSIVE 才会阻塞另一个连接的 DDL（WAL 下不阻塞）
+    db_ = std::make_unique<SqliteDb>(db_path_);
+    ASSERT_TRUE(db_->ok());
+    sqlite3_exec(db_->get(), "PRAGMA journal_mode=DELETE", nullptr, nullptr, nullptr);
+
+    SqliteDb locker(db_path_);
+    ASSERT_TRUE(locker.ok());
+    ASSERT_EQ(sqlite3_exec(locker.get(), "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr), SQLITE_OK);
+
+    // 300ms 后释放锁：建表若 busy_timeout=0 会在这之前立即失败（用例确定性变红）
+    std::thread releaser([&locker] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        sqlite3_exec(locker.get(), "ROLLBACK", nullptr, nullptr, nullptr);
+    });
+    EXPECT_NO_THROW(ms::create_trading_session_schema(db_->get()));
+    releaser.join();
+    EXPECT_TRUE(table_exists(db_->get(), "trading_sessions"));
 }
 
 TEST_F(TradingSessionsTest, SessionTableHasSpecifiedColumns) {

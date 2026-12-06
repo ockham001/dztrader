@@ -32,6 +32,7 @@
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/marketstore/market_db.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
 #include <gtest/gtest.h>
@@ -1082,6 +1083,64 @@ protected:
         return {};
     }
 
+    /// AC(#642) 行情库建库断言: `market.db` 在 master 启动期由 `ensure_market_db` 建出,
+    /// 与 `paths::trade_db()` / `platform_db()` 同级, `journal_mode=wal`,
+    /// `user_version == kMarketSchemaVersion`, 三张交易小节表齐全且种子齐备。
+    /// 返回空串 = 通过, 否则为失败描述。
+    std::string check_market_db() {
+        // 单一真相源: 路径取自产品函数, 不手拼 db/market.db
+        const std::filesystem::path db_path = paths::market_db();
+        const std::filesystem::path expected = home_ / "db" / "market.db";
+        if (db_path != expected) {
+            return "paths::market_db() = " + db_path.string() + " != " + expected.string();
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(db_path, ec) || ec) {
+            return "market db missing: " + db_path.string();
+        }
+        try {
+            SQLite::Database db(db_path.string(), SQLite::OPEN_READONLY);
+            // WAL 是库级持久属性 (ADR 0073 决策 2): 只读连接读到的也必须是 wal
+            const std::string mode = db.execAndGet("PRAGMA journal_mode").getString();
+            if (mode != "wal") {
+                return "journal mode " + mode + " != wal";
+            }
+            const int version = db.execAndGet("PRAGMA user_version").getInt();
+            if (version != marketstore::kMarketSchemaVersion) {
+                return "schema version " + std::to_string(version) +
+                       " != " + std::to_string(marketstore::kMarketSchemaVersion);
+            }
+            // 三张小节表 + 种子 (90 品种 + 3 交易所默认)
+            for (const char* table :
+                 {"trading_sessions", "trading_session_segments", "auction_windows"}) {
+                SQLite::Statement stmt(
+                    db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?");
+                stmt.bind(1, std::string(table));
+                stmt.executeStep();
+                if (stmt.getColumn(0).getInt() != 1) {
+                    return std::string("missing table: ") + table;
+                }
+            }
+            const int products = db.execAndGet(
+                                       "SELECT COUNT(*) FROM trading_sessions WHERE "
+                                       "key_type='product'")
+                                     .getInt();
+            if (products != 90) {
+                return "seeded product sessions " + std::to_string(products) + " != 90";
+            }
+            const int exchanges = db.execAndGet(
+                                        "SELECT COUNT(*) FROM trading_sessions WHERE "
+                                        "key_type='exchange'")
+                                      .getInt();
+            if (exchanges != 3) {
+                return "seeded exchange sessions " + std::to_string(exchanges) + " != 3";
+            }
+        } catch (const std::exception& e) {
+            return std::string("market db read failed: ") + e.what();
+        }
+        return {};
+    }
+
     /// AC1-3 列表信封断言: `available:true` + 五键齐全 + (可选) items 为空数组。
     /// @param expect_empty_items 无在线账户时 orders/trades/positions 的 items 必须为 []；
     ///        trading_accounts 会返回注册表占位行, 传 false 跳过该断言。
@@ -1418,6 +1477,11 @@ TEST_F(SmokeTest, MasterStartsMdFrameRoundTripAndGracefulShutdown) {
     ASSERT_TRUE(wait_until([&] { return check_trade_db().empty(); }, 10000, [] {}))
         << "trade db assertion failed: " << check_trade_db();
 
+    // ── 3c2. 行情库建库与文件路径 (ADR 0073 决策 3; #642) ──────────────────
+    // 同样先于任何子进程 (main.cpp §6.6), 走到这里库必然已在; 保持"所有等待都走同一原语"。
+    ASSERT_TRUE(wait_until([&] { return check_market_db().empty(); }, 10000, [] {}))
+        << "market db assertion failed: " << check_market_db();
+
     // ── 3d. AC1-2 REST 登录 ─────────────────────────────────────────────
     ASSERT_TRUE(wait_until([&] { return login(); }, 10000, [] {}))
         << "POST /api/login did not return 200 with token within 10s";
@@ -1717,6 +1781,12 @@ TEST_F(SmokeDegradedTest, TradeReadEndpointsDegradeToAvailableFalse) {
     std::error_code ec;
     ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "trade.db", ec))
         << "precondition violated: trade.db unexpectedly present";
+    // AC(#642): 没有 master 就没有 market.db, dzweb 独立启动必须照常可用 —— 建库职责
+    // 只在 master (ADR 0073 决策 3), dzweb 不建库也不因它缺失而失败。
+    ASSERT_FALSE(std::filesystem::exists(home_ / "db" / "market.db", ec))
+        << "precondition violated: market.db unexpectedly present";
+    EXPECT_TRUE(std::filesystem::exists(home_ / "db" / "platform.db"))
+        << "dzweb must still create its own platform.db in api-only mode";
 
     HttpClient http(ioc_, port_);
     const nlohmann::json login_body = {{"username", "admin"}, {"password", kSmokeAdminPassword}};

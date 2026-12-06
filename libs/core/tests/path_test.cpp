@@ -184,3 +184,16 @@ TEST_F(PathsTest, AllSubDirsExist) {
     EXPECT_TRUE(std::filesystem::exists(paths::strategies()));
     EXPECT_TRUE(std::filesystem::exists(paths::db()));
 }
+
+// ---------------------------------------------------------------------------
+// 数据库文件路径：三个库同级 sibling（ADR 0073 分库）
+// ---------------------------------------------------------------------------
+
+TEST_F(PathsTest, DbFilesAreDbDirSiblings) {
+    EXPECT_EQ(paths::trade_db(), paths::db() / "trade.db");
+    EXPECT_EQ(paths::platform_db(), paths::db() / "platform.db");
+    EXPECT_EQ(paths::market_db(), paths::db() / "market.db");
+    // 三个库同级：任何一个都不在另一个之下（分库的物理边界）
+    EXPECT_EQ(paths::market_db().parent_path(), paths::trade_db().parent_path());
+    EXPECT_EQ(paths::market_db().parent_path(), paths::platform_db().parent_path());
+}
