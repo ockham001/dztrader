@@ -49,6 +49,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -64,12 +65,14 @@
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
 #include <dztrader/struct.h>
 
 #include "common/ctp_events.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
+#include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
 #include "instrument_row_fixture.h"
 #include "shm_frame_reader.h"
@@ -92,7 +95,7 @@ protected:
     std::optional<shm::Reader> reader_;
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
-    std::unique_ptr<PersistWriter> persist_;
+    dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
@@ -117,7 +120,7 @@ protected:
     /// 构造会话 (notify 转发到 notifications_; 各用例的重连/新会话也走这里).
     std::unique_ptr<AccountSession> make_session() {
         return std::make_unique<AccountSession>(
-            "acc1", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+            "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             [this](DzAccountState state) { pushed_account_states_.push_back(state); },
             /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
@@ -138,7 +141,6 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_td_position_lifecycle_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(db_path_);
 
         channel_name_ = dztrader::shm::test::unique_channel_name("dz_td_pos_lifecycle");
         shm_dir_ = dir_ / "shm";
@@ -156,9 +158,7 @@ protected:
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
-        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test");
-        persist_->open();
-        persist_->start_writer();
+        writers_.start(dir_);
 
         session_ = make_session();
         // 交易日固定，避免断言随真实当天漂移（会话用它填 DzPositionInfo.date）。
@@ -170,10 +170,7 @@ protected:
     void TearDown() override {
         reader_.reset();
         session_.reset();
-        if (persist_) {
-            persist_->stop();
-        }
-        persist_.reset();
+        writers_.stop();
         queue_.reset();
         sem_.reset();
         order_id_meta_.reset();
@@ -207,6 +204,27 @@ protected:
         return {};
     }
 
+    /// 行情库标量查询（#643：合约字典落在 market.db）。
+    int64_t scalar_market_int(const std::string& sql) {
+        SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getInt64();
+        }
+        return 0;
+    }
+
+    std::string scalar_market_text(const std::string& sql) {
+        SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getString();
+        }
+        return {};
+    }
+
     void raw_exec(const std::string& sql) {
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
         db.exec("PRAGMA busy_timeout=5000");
@@ -228,10 +246,15 @@ protected:
         return request_id;
     }
 
-    /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
+    /// 等两个 persist 队列都排空且末批已提交（确定性同步点，不用 sleep）。
+    ///
+    /// #643 起数据分两个库：交易行在 trade.db、合约字典在 market.db，各有独立队列。
+    /// 断言前必须两边都排空，否则「合约行已落库」的断言会读到市场写入者还没提交的中间态。
     void flush_persist() {
-        const uint64_t token = persist_->enqueue_flush_signal();
-        ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)));
+        const uint64_t trade_token = writers_.trade().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.trade().wait_flush(trade_token, std::chrono::seconds(5)));
+        const uint64_t market_token = writers_.market().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.market().wait_flush(market_token, std::chrono::seconds(5)));
     }
 
     /// 一条持仓查询响应行（`volume` 为总持仓、`yd` 为**当前**昨仓；`cost` 为持仓成本金额）。
@@ -741,7 +764,7 @@ TEST_F(TdPositionLifecycleTest, QueryResponsesWithWrongRequestIdAreDropped) {
     session_->on_rsp_qry_trading_account(
         trading_account_row(/*is_last=*/true, 100000.0, 85000.0, /*request_id=*/99));
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "stale instrument response must not be persisted";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trading_accounts"), 0)
         << "stale trading account response must not be persisted";
@@ -1573,7 +1596,7 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureOutsideLoadingInstrumentsI
 TEST_F(TdPositionLifecycleTest, LoginChainFailureWithoutNotifyCallbackDoesNotCrash) {
     // notify_ 为空 (无 UI / 部分测试) 时: 状态照常转移、不崩、不新增日志噪音。
     auto bare_session = std::make_unique<AccountSession>(
-        "acc_bare", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+        "acc_bare", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         /*notify=*/nullptr);
     bare_session->set_trading_day(kDay);
@@ -1808,7 +1831,7 @@ TEST_F(TdPositionLifecycleTest, NotifyThrowIsCaughtAndStateStillTransfers) {
     // AC7 后半: notify_ 抛异常必须被 catch (不逃逸到 TdApi 主循环), 且状态照常转移.
     // 用独立的会抛 notify 的会话 —— 本 fixture 的 notifications_ 不可抛.
     auto throwing = std::make_unique<AccountSession>(
-        "acc_throw", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+        "acc_throw", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         [](DzNotifyLevel, const std::string&, bool) { throw std::runtime_error("notify boom"); });
     throwing->set_trading_day(kDay);
@@ -1998,7 +2021,7 @@ TEST_F(TdPositionLifecycleTest, AuthFailureOutsideAuthenticatingIsSilent) {
 TEST_F(TdPositionLifecycleTest, AuthFailureWithoutNotifyCallbackDoesNotCrash) {
     // notify_ 为空 (无 UI / 部分测试) 时: 状态照常转失败态、不崩、不新增日志噪音。
     auto bare_session = std::make_unique<AccountSession>(
-        "acc_bare_auth", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+        "acc_bare_auth", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         /*notify=*/nullptr);
     bare_session->set_trading_day(kDay);
@@ -2651,7 +2674,7 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsBuffersRowsAndEnqueuesOnceOnLast)
         << "data rows must accumulate in the buffer, not be enqueued one by one";
     // 数据行阶段一行都还没落库（攒批的核心：入队发生在 is_last）。
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "nothing may be persisted before is_last";
 
     session_->on_rsp_qry_instrument(instrument_last_row(request_id));
@@ -2662,7 +2685,7 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsBuffersRowsAndEnqueuesOnceOnLast)
     flush_persist();
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "is_last must drain the buffer";
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "the whole batch must be committed after is_last";
 }
 
@@ -2696,14 +2719,15 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesWhenBufferHitsLimit) {
     }
     // 两轮满批已经各自入队并提交过；残余 5 行还在缓冲里等 is_last。
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), static_cast<int64_t>(limit * 2))
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"),
+              static_cast<int64_t>(limit * 2))
         << "each full round must be committed as its own batch before is_last";
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), static_cast<size_t>(5))
         << "the tail below the cap must stay buffered until is_last";
 
     session_->on_rsp_qry_instrument(instrument_last_row(request_id));
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), static_cast<int64_t>(total))
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), static_cast<int64_t>(total))
         << "batched flushes must not lose or duplicate rows";
 }
 
@@ -2734,7 +2758,7 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesAccumulatedRowsOnErrorInfl
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "an in-flight counter error must flush the rows already accumulated";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "valid rows gathered before the error must still reach the db";
 }
 
@@ -2762,7 +2786,7 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsFlushesAccumulatedRowsOnLastWithE
 
     EXPECT_EQ(session_->state(), TdState::InstrumentsLoadFailed) << "premise: the load failed";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "rows gathered before the rejected is_last must still be persisted";
 }
 
@@ -2804,7 +2828,7 @@ TEST_F(TdPositionLifecycleTest, OnRspErrorFlushesAccumulatedInstrumentRows) {
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "the unified failure sink must flush the buffer";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "rows gathered before an OnRspError must still be persisted";
 }
 
@@ -2828,7 +2852,7 @@ TEST_F(TdPositionLifecycleTest, GenerationChangeClearsPendingInstrumentBuffer) {
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "a generation change must drop the stale pending rows";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "stale instrument rows from the previous session must never reach the db";
 }
 
@@ -2860,14 +2884,123 @@ TEST_F(TdPositionLifecycleTest, InstrumentBatchIsCommittedByFlushBarrier) {
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "premise: is_last must have enqueued the whole batch";
 
-    // 后半句：屏障（登录收尾 kFlush 用的同一个哨兵原语）排空队列后才可见完整行数。
+    // 后半句：#643 起登录收尾的屏障等**两个写入者**（交易 / 行情）。这里用与生产同形的
+    // 双写入者排空原语（`flush_persist`）——合约批次在行情写入者的队列里，只 flush 交易
+    // 写入者必然看不到它。
     // 注意**不能**反过来断言「屏障前查库必然看不到全部行」——Writer 是独立线程，它可能
     // 已经提交完了；那种断言在快机器上会假红。本条只钉「屏障之后必然完整」这个保证。
-    const uint64_t token = persist_->enqueue_flush_signal();
-    ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)))
-        << "the login flush barrier primitive must commit the instrument batch";
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    flush_persist();
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "after the barrier the batch must be committed (not merely queued)";
+}
+
+TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
+    // AC(#643)：登录收尾「已提交」屏障拆库后必须等**两个写入者**都排空——Ready 翻转那一刻，
+    // 交易行（持仓/资金）与合约字典都已提交。只等一个写入者时，合约批次可能还在行情写入者
+    // 的队列里，用户「登录成功立刻查合约」就会看到空表。
+    //
+    // 驱动方式：真 TimerQueue 的延迟不推假时钟（ADR 0055 查询闸门），所以把假时钟逐笔推过
+    // 最小发送间隔 + 注入 position/account 发送钩子，让整条登录链在无柜台环境真实走到 Ready
+    // （装载合约 → 持仓查询 → 资金查询 → replay → flush → Ready）。
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    session_->set_query_clock([&fake_now]() { return fake_now; });
+    session_->set_sync_instruments(true);
+
+    int instrument_request_id = -1;
+    session_->set_instrument_send_hook([&](CThostFtdcQryInstrumentField&, int request_id) {
+        instrument_request_id = request_id;
+        return 0;
+    });
+    int position_request_id = -1;
+    session_->set_position_query_send_hook(
+        [&position_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
+            position_request_id = request_id;
+            return 0;
+        });
+    int account_request_id = -1;
+    session_->set_trading_account_send_hook(
+        [&account_request_id](CThostFtdcQryTradingAccountField&, int request_id) {
+            account_request_id = request_id;
+            return 0;
+        });
+
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must really be sent";
+
+    // 用另一个连接的写事务占住 market.db 写锁，把行情写入者的提交压在屏障窗口内：
+    // **正确的屏障**会阻塞到锁释放（合约批次提交完成）后才翻 Ready；若屏障只等交易库，
+    // Ready 会立刻翻转，而此刻写锁仍被占着、合约批次必然未提交 → 下面对 market.db 的
+    // 断言直接变红。这条用例因此能证伪「只等一个写入者」的实现，而不是依赖「行情写入者
+    // 恰好已经很快提交完了」这种时序巧合。
+    // 独立线程里的等待是本用例刻意构造的「慢提交窗口」，不承担断言同步职责——断言由
+    // 屏障返回本身同步（屏障返回 ⇒ 行情写入者已提交 ⇒ 锁已释放）。
+    SQLite::Database market_blocker(writers_.market_db_path(), SQLite::OPEN_READWRITE);
+    market_blocker.exec("PRAGMA busy_timeout=5000");
+    market_blocker.exec("BEGIN IMMEDIATE");
+    std::jthread unlock_market([&market_blocker] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        try {
+            market_blocker.exec("COMMIT");
+        } catch (...) {
+            // 释放失败会让屏障超时、下面的断言变红（不在测试线程里 terminate）。
+        }
+    });
+
+    constexpr int kInstrumentRows = 7;
+    for (int i = 0; i < kInstrumentRows - 1; ++i) {
+        session_->on_rsp_qry_instrument(instrument_row(
+            std::format("BW{:04d}", i), "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id));
+    }
+    // 越过查询闸门的最小发送间隔，让 is_last 收口后发起的持仓查询立即发出（不排定时器）。
+    // 收口行**必须携带合约数据**：`is_last && !instrument` 是「柜台拒绝」的失败形态之一，
+    // 成功链要求最后一行既有数据又是 is_last。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInstrumentField instrument_last =
+        instrument_row("BWLAST", "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id);
+    instrument_last.is_last = true;
+    CThostFtdcRspInfoField instrument_ok{};
+    instrument_ok.ErrorID = 0;
+    instrument_last.rsp_info = instrument_ok;
+    session_->on_rsp_qry_instrument(instrument_last);
+    ASSERT_GT(position_request_id, 0)
+        << "premise: the position query must really be sent after is_last";
+
+    // 持仓查询成功：写持仓行 + 发起资金查询（再越过一次闸门间隔）。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInvestorPositionField position =
+        position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true);
+    position.request_id = position_request_id;
+    session_->on_rsp_qry_investor_position(position);
+    ASSERT_GT(account_request_id, 0)
+        << "premise: the account query must really be sent after the position is done";
+
+    // 资金查询成功 → on_account_done → finalize_login → replay → kFlush（两写入者）→ Ready。
+    // 整段在同一调用栈内同步完成：本行返回时屏障已放行、Ready 已翻转。
+    OnRspQryTradingAccountField account =
+        trading_account_row(/*is_last=*/true, 100000.0, 85000.0, account_request_id);
+    session_->on_rsp_qry_trading_account(account);
+
+    ASSERT_EQ(session_->state(), TdState::Ready) << "premise: the login chain must reach Ready";
+    // 关键断言：**不调 flush、不 sleep**，Ready 之后立刻查两个库必须看到完整已提交数据。
+    // 行情库写锁直到本调用栈返回后 150ms 才释放——只等交易库的屏障会在锁仍被持有、
+    // 合约批次尚未提交时翻 Ready，本断言于是直接变红。
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kInstrumentRows)
+        << "Ready must imply the instrument batch is already committed (market writer drained)";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1)
+        << "Ready must imply the position snapshot is committed (trade writer drained)";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trading_accounts WHERE date='20261009'"), 1)
+        << "Ready must imply the fund row is committed (trade writer drained)";
+    // AC 的否定面：合约字典**不再写进 trade.db**（该表要到 #645 才从交易库降掉，本票只
+    // 保证写端不再往里写）。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "the instrument batch must never be written into trade.db (only market.db)";
+}
+
+/// 契约常量：登录 flush 屏障的总超时是 5 s（#643 / ADR 0073 决策 6：两个写入者**并行**
+/// 等待，总预算不因拆库翻倍；并行性本身由 `td_login_finalize_test` 的 pair 用例证伪）。
+TEST(TdLoginFlushBarrierContract, TotalTimeoutIsFiveSecondsForBothWriters) {
+    EXPECT_EQ(AccountSession::kLoginFlushTotalTimeout, std::chrono::milliseconds(5000));
 }
 
 TEST_F(TdPositionLifecycleTest, StaleIsLastOutsideLoadingDoesNotEnqueueBufferedRows) {
@@ -2892,7 +3025,7 @@ TEST_F(TdPositionLifecycleTest, StaleIsLastOutsideLoadingDoesNotEnqueueBufferedR
     EXPECT_EQ(session_->instrument_persist_buffer_size_for_test(), 0u)
         << "a stale is_last must drop the buffered rows, not enqueue them";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "rows buffered by a session that never reached LoadingInstruments must not be persisted";
 }
 
@@ -2919,7 +3052,7 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsFalsePersistsNothingButStillFills
     ASSERT_NE(session_->instrument_brief_for_test("IF2506"), nullptr)
         << "a non-syncing account must still load instruments into memory (orders need them)";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "a non-syncing account must not persist instruments";
 }
 
@@ -2936,9 +3069,9 @@ TEST_F(TdPositionLifecycleTest, SyncInstrumentsTruePersistsAndFillsMemoryMap) {
     ASSERT_NE(session_->instrument_brief_for_test("IF2506"), nullptr)
         << "a syncing account must also load instruments into memory";
     flush_persist();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
         << "a syncing account must persist the loaded instruments";
-    EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "IF2506");
+    EXPECT_EQ(scalar_market_text("SELECT instrument_id FROM instruments"), "IF2506");
 }
 
 }  // namespace

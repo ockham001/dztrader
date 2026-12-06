@@ -360,19 +360,25 @@ std::span<const TableSchema> tables() {
     return kAll;
 }
 
+std::string build_table_ddl(const TableSchema& table) {
+    std::string ddl;
+    ddl += build_create_table(table);
+    ddl += ";\n";
+    for (const IndexSchema& index : table.indexes) {
+        ddl += build_create_index(table, index);
+        ddl += ";\n";
+    }
+    for (const ExpressionIndexSchema& index : table.expression_indexes) {
+        ddl += index.sql;
+        ddl += ";\n";
+    }
+    return ddl;
+}
+
 std::string build_schema_ddl() {
     std::string ddl;
     for (const TableSchema& table : tables()) {
-        ddl += build_create_table(table);
-        ddl += ";\n";
-        for (const IndexSchema& index : table.indexes) {
-            ddl += build_create_index(table, index);
-            ddl += ";\n";
-        }
-        for (const ExpressionIndexSchema& index : table.expression_indexes) {
-            ddl += index.sql;
-            ddl += ";\n";
-        }
+        ddl += build_table_ddl(table);
     }
     return ddl;
 }

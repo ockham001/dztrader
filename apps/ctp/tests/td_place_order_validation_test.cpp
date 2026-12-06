@@ -47,6 +47,7 @@
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/marketstore/market_db.h>  // ensure_market_db（#643 两个写入者的库夹具）
 #include <dztrader/tdstore/trade_db.h>
 
 #include "common/ctp_events.h"
@@ -55,6 +56,7 @@
 #include "td/td_events.h"
 #include "td/td_order_plan.h"
 #include "td/td_position.h"
+#include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
 #include "td/td_trading_rules.h"
 #include "shm_frame_reader.h"
@@ -118,6 +120,7 @@ class TdPlaceOrderValidationTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string db_path_;
+    std::string market_db_path_;
     std::string channel_name_;
     std::filesystem::path shm_dir_;
 
@@ -127,7 +130,7 @@ protected:
     std::optional<shm::Reader> reader_;
     std::unique_ptr<shm::MultiWriter> writer_;
     std::unique_ptr<shm::OrderIdMeta> order_id_meta_;
-    std::unique_ptr<PersistWriter> persist_;
+    dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
@@ -157,7 +160,6 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_td_place_order_validation_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(db_path_);
 
         channel_name_ = dztrader::shm::test::unique_channel_name("dz_td_order_validation");
         shm_dir_ = dir_ / "shm";
@@ -175,12 +177,10 @@ protected:
         sem_ = std::make_unique<shm::NamedSemaphore>(channel_name_ + "_sem");
         queue_ = std::make_shared<MpmcQueue>(sem_.get(), 1024);
 
-        persist_ = std::make_unique<PersistWriter>(db_path_, "dztd_test");
-        persist_->open();
-        persist_->start_writer();
+        writers_.start(dir_);
 
         session_ = std::make_unique<AccountSession>(
-            "acc1", *order_id_meta_, *writer_, *persist_, queue_, timer_queue_,
+            "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
@@ -202,10 +202,7 @@ protected:
     void TearDown() override {
         reader_.reset();
         session_.reset();
-        if (persist_) {
-            persist_->stop();
-        }
-        persist_.reset();
+        writers_.stop();
         queue_.reset();
         sem_.reset();
         order_id_meta_.reset();
@@ -241,8 +238,8 @@ protected:
 
     /// 等 persist 队列排空且末批已提交（确定性同步点，不用 sleep）。
     void flush_persist() {
-        const uint64_t token = persist_->enqueue_flush_signal();
-        ASSERT_TRUE(persist_->wait_flush(token, std::chrono::seconds(5)));
+        const uint64_t token = writers_.trade().enqueue_flush_signal();
+        ASSERT_TRUE(writers_.trade().wait_flush(token, std::chrono::seconds(5)));
     }
 
     /// 读出自 reader_ 创建以来的全部帧（Reader 只前进不回头；共享实现见 shm_frame_reader.h）。

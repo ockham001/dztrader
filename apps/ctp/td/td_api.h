@@ -56,19 +56,20 @@ namespace dztrader::ctp {
 /// 线程模型 (设计 §1.2):
 /// - 主线程: run() 主循环, 处理帧/事件/定时器
 /// - SPI 线程 (每账户 1 个 CTP 工作线程): 仅 push 事件到 event_queue_ (MPMC)
-/// - PersistWriter 线程: 独立 SQLite 写入线程 (由 persist_writer_ 拥有)
+/// - PersistWriter 线程 ×2: 交易/行情各一条独立 SQLite 写入线程 (由两个写入者拥有,
+///   #643 / ADR 0073 决策 6; 队列/连接/线程互不共享)
 /// - 共享数据: event_writer_/reader_ (主线程), sessions_ 中各 AccountSession 的 writer 引用主线程的
 /// event_writer_
 ///
 /// 生命周期:
-/// - 构造: 初始化 SHM reader/writer + OrderIdMeta + PersistWriter, 不连接 CTP
+/// - 构造: 初始化 SHM reader/writer + OrderIdMeta + 两个 PersistWriter, 不连接 CTP
 /// - run(): 首次调用时初始化 (started_ 标志) + 主循环, 直到 running_=false 或异常
-/// - 析构: disconnect 所有 AccountSession + stop PersistWriter + drain 事件队列
+/// - 析构: disconnect 所有 AccountSession + stop 两个 PersistWriter + drain 事件队列
 ///
 /// 与 MdApi 的关键差异:
 /// - 多账户: sessions_ map 持有多个 AccountSession (MdApi 单账户, 直接持有 api_/spi_)
 /// - MPMC 事件队列: 多账户 SPI 线程共享 event_queue_ (MdApi 用 SPSC)
-/// - 持有 PersistWriter + OrderIdMeta (MdApi 无持久化/订单 ID)
+/// - 持有两个 PersistWriter (交易/行情) + OrderIdMeta (MdApi 无持久化/订单 ID)
 /// - dispatch 路由到 AccountSession::on_* (MdApi dispatch 到自身 on_*)
 class TdApi {
 public:
@@ -263,8 +264,10 @@ private:
     shm::MultiWriter event_writer_;                 ///< 事件通道 writer (主线程)
     dztrader::core::TimerQueue timer_queue_;        ///< 单线程定时器队列, 主循环 tick()
 
-    std::unique_ptr<PersistWriter>
-        persist_writer_;  ///< SQLite 持久化 writer (进程级单例, TdApi 拥有)
+    /// 交易库写入者（四张账户交易表 → trade.db；进程级单例，TdApi 拥有）
+    std::unique_ptr<PersistWriter> trade_persist_writer_;
+    /// 行情库写入者（合约字典 → market.db；独立队列/线程/连接，#643 / ADR 0073 决策 6）
+    std::unique_ptr<PersistWriter> market_persist_writer_;
     std::unique_ptr<shm::OrderIdMeta>
         order_id_meta_;  ///< 全平台共享 order_id 计数器 (CHANNEL_NAME_ORDER_ID)
 

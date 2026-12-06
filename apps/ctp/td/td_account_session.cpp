@@ -110,7 +110,7 @@ void map_input_order_enums(const CThostFtdcInputOrderField& in,
 AccountSession::AccountSession(std::string account_id,
                                shm::OrderIdMeta& order_id_meta,
                                shm::MultiWriter& event_writer,
-                               PersistWriter& persist_writer,
+                               PersistWriters persist_writers,
                                const MpmcQueuePtr& event_queue,
                                dztrader::core::TimerQueue& timer_queue,
                                std::function<void(DzAccountState)> account_state_cb,
@@ -119,7 +119,7 @@ AccountSession::AccountSession(std::string account_id,
     : account_id_(std::move(account_id)),
       order_id_meta_(order_id_meta),
       event_writer_(event_writer),
-      persist_writer_(persist_writer),
+      persist_writers_(persist_writers),
       event_queue_(event_queue),
       timer_queue_(timer_queue),
       account_state_cb_(std::move(account_state_cb)),
@@ -960,7 +960,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
             // （实盘实测）。攒成一批后同一份数据只提交一次事务、一次 fsync（基准 0.4s）。
             //
             // `sync_instruments_ == false`（默认）时**完全不攒**：合约照常查、照常进内存
-            // 合约表（下单要用），只是不落库——避免多账户共享 `PersistWriter` 时同一
+            // 合约表（下单要用），只是不落库——避免多账户共享行情写入者时同一
             // `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。
             if (sync_instruments_) {
                 auto rec = to_instrument_record(*f.instrument);
@@ -1073,8 +1073,8 @@ void AccountSession::flush_instrument_persist_buffer() {
     // 追加到已入队的同一批里（而那一批已经离开了本线程）。
     // 计数在 move 之后取（size() 变成 0），因此先存下再入队。
     const size_t rows = instrument_persist_buffer_.size();
-    persist_writer_.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                                        .data = std::move(instrument_persist_buffer_)});
+    persist_writers_.market.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                                                .data = std::move(instrument_persist_buffer_)});
     // move 后源 vector 处于有效但未指定状态，必须显式清空才能安全复用（等价于又重新回到
     // 「空」的起点；标准只保证 valid，不保证 empty）。
     instrument_persist_buffer_.clear();
@@ -2629,15 +2629,16 @@ void AccountSession::drive_finalizer() {
                 replay_buffered_reports();
                 break;
             case Phase::kFlush:
-                // flush 屏障: 排空 persist 队列且末批已提交后才转 Ready (spec 屏障语义).
+                // flush 屏障（#643 / ADR 0073 决策 6）：拆库后单个哨兵不再覆盖合约字典，
+                // 必须等**两个写入者**都排空且末批提交后才转 Ready；两个哨兵并行等待，
+                // 总超时仍是 5 s（串行最坏 2×5 s，登录速度直接翻倍）。
                 // 登录不在 30μs 热路径, 几 ms 可接受; 5s 超时兜底 (超时仍继续, 不阻塞
                 // Ready; ADR 0042 §5) —— 超时的 ERROR 通知由 run_flush_barrier 统一发出.
                 (void)run_flush_barrier(
                     [this](std::chrono::milliseconds timeout) {
-                        const uint64_t token = persist_writer_.enqueue_flush_signal();
-                        return persist_writer_.wait_flush(token, timeout);
+                        return wait_persist_flush_both(timeout);
                     },
-                    std::chrono::seconds(5), notify_, account_id_);
+                    kLoginFlushTotalTimeout, notify_, account_id_);
                 break;
             case Phase::kReady:
                 // flush 屏障已放行 (成功提交或超时降级). Ready 语义 = 登录完成、可交易,
@@ -2651,6 +2652,36 @@ void AccountSession::drive_finalizer() {
                 return;
         }
         (void)finalizer_.next();
+    }
+}
+
+bool AccountSession::wait_persist_flush_both(std::chrono::milliseconds timeout) {
+    // 每个等待各自「入队自己的哨兵 + 等它被消费」：FIFO 保证返回时该库此前任务均已提交。
+    // 两个等待由 run_flush_barrier_pair 并发调度（一个在调用线程、一个在 async 线程）——
+    // 它们只碰各自的 PersistWriter（内部有锁），不共享会话状态，因此并发安全。
+    // 串行最坏 2×timeout（ADR 0073 决策 6）。
+    const FlushWaitFn wait_trade = [this](std::chrono::milliseconds wait_timeout) {
+        const uint64_t token = persist_writers_.trade.enqueue_flush_signal();
+        return persist_writers_.trade.wait_flush(token, wait_timeout);
+    };
+    const FlushWaitFn wait_market = [this](std::chrono::milliseconds wait_timeout) {
+        const uint64_t token = persist_writers_.market.enqueue_flush_signal();
+        return persist_writers_.market.wait_flush(token, wait_timeout);
+    };
+    try {
+        return run_flush_barrier_pair(wait_trade, wait_market, timeout);
+    } catch (const std::exception& e) {
+        // 极端情况（线程创建失败等）：退化为串行等待。语义不变（仍是「两个库都排空」），
+        // 只是最坏耗时回到 2×timeout——登录收尾不得因调度资源问题漏等行情库。
+        SPDLOG_ERROR(
+            "persist flush pair dispatch failed, falling back to serial | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+        // 两个等待都**必须执行**（不能用 && 短路）：交易库超时也要把行情库的哨兵入队并等
+        // 到它自己的结果，否则行情库在本次登录里根本没有屏障。
+        const bool trade_ok = wait_trade(timeout);
+        const bool market_ok = wait_market(timeout);
+        return trade_ok && market_ok;
     }
 }
 
@@ -2912,11 +2943,11 @@ void AccountSession::write_risk_reject(const std::string& account_id,
 }
 
 void AccountSession::persist_order(const OrderRecord& r) {
-    persist_writer_.enqueue(PersistTask{PersistTask::Kind::Order, r});
+    persist_writers_.trade.enqueue(PersistTask{PersistTask::Kind::Order, r});
 }
 
 void AccountSession::persist_trade(const TradeRecord& r) {
-    persist_writer_.enqueue(PersistTask{PersistTask::Kind::Trade, r});
+    persist_writers_.trade.enqueue(PersistTask{PersistTask::Kind::Trade, r});
 }
 
 PositionHolding* AccountSession::ensure_holding(const std::string& instrument_id,
@@ -3003,10 +3034,10 @@ void AccountSession::push_position(PositionHolding& h, DzDirection dir, bool per
     fill_position_info(pos, h, dir);
     platform::write_struct(event_writer_, DZ_FRAME_POSITION_INFO, pos);
     if (persist) {
-        persist_writer_.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                                            .data = std::vector<DzPositionInfo>{pos},
-                                            .account_id = account_id_,
-                                            .trading_day = trading_day_});
+        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
+                                                   .data = std::vector<DzPositionInfo>{pos},
+                                                   .account_id = account_id_,
+                                                   .trading_day = trading_day_});
     }
     SPDLOG_DEBUG("td position push | account={} instrument={} dir={} volume={} frozen={} seq={}",
                  account_id_, h.instrument_id(), static_cast<int>(dir), pos.volume,
@@ -3128,10 +3159,10 @@ void AccountSession::apply_position_query() {
             fill_position_info(pos, it->second, static_cast<DzDirection>(key.direction));
             position_query_group_.push_back(pos);
         }
-        persist_writer_.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                                            .data = std::move(position_query_group_),
-                                            .account_id = account_id_,
-                                            .trading_day = trading_day_});
+        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
+                                                   .data = std::move(position_query_group_),
+                                                   .account_id = account_id_,
+                                                   .trading_day = trading_day_});
         position_query_group_.clear();
     }
     position_baseline_ready_ = true;
@@ -3222,10 +3253,10 @@ void AccountSession::apply_trading_account_row(const CThostFtdcTradingAccountFie
     DzTradingAccount acct = to_dz_trading_account(row, account_id_, trading_day_);
     acct.seq = ++seq_counter_;
     platform::write_struct(event_writer_, DZ_FRAME_TRADING_ACCOUNT, acct);
-    persist_writer_.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
-                                        .data = acct,
-                                        .account_id = account_id_,
-                                        .trading_day = trading_day_});
+    persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
+                                               .data = acct,
+                                               .account_id = account_id_,
+                                               .trading_day = trading_day_});
     if (source == TradingAccountWriteSource::kRuntime) {
         SPDLOG_INFO("td runtime fund refresh | account={} balance={} available={} seq={}",
                     account_id_, acct.balance, acct.available, acct.seq);

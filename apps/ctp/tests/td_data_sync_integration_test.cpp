@@ -151,7 +151,7 @@ TEST_F(TdDataSyncIntegrationTest, ReplayStormDedupEndToEnd) {
 
     // ---- 生产者: 真 PersistWriter 线程落 50 条入库, flush 屏障保证提交 ----
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (const auto& r : seed) {
@@ -193,7 +193,7 @@ TEST_F(TdDataSyncIntegrationTest, ReplayStormDedupEndToEnd) {
     changed.base.seq = new_seq;
     filter.accept_leg_report(changed, new_seq);
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = changed});
@@ -227,7 +227,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
 
     // 先提交旧快照 seq 1..100 (W=100 的来源), 再在内存产生在途帧 DZ_FRAME_NOTIFY_UI-105.
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (int i = 1; i <= 100; ++i) {
@@ -244,7 +244,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
     {
         // 生产者: 帧已写 (内存已见 seq DZ_FRAME_NOTIFY_UI-105), persist 入队但 Writer 未启动
         // (未提交) 队列堆积, 无 Writer 线程持锁 → 消费者可无锁快照.
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();  // 不 start_writer: 任务入队未提交, 不占写锁
         std::vector<OrderRecord> inflight;
         for (uint64_t s = 101; s <= 105; ++s) {
@@ -282,7 +282,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
     std::filesystem::remove(db2 + "-journal");
     {      // 变体 B 作用域: 内层 w/ro/ro2 三个 SQLite 句柄全部析构后才允许删库
         {  // 首个 PersistWriter 独立作用域
-            PersistWriter w(db2, "dztd_test");
+            PersistWriter w(db2, "dztd_test", PersistRole::Trade);
             w.open();
             w.start_writer();
             for (int i = 1; i <= 100; ++i) {
@@ -296,7 +296,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
 
         // 帧 DZ_FRAME_NOTIFY_UI-105 在 reader 开启前完成写入 (内存), DB 提交在后.
         // open() 即建 schema; 不 start_writer → 队列堆积未提交, 读者无锁快照.
-        PersistWriter w(db2, "dztd_test");
+        PersistWriter w(db2, "dztd_test", PersistRole::Trade);
         w.open();
         for (uint64_t s = 101; s <= 105; ++s) {
             auto r = make_order(static_cast<int64_t>(s), s);
@@ -352,7 +352,7 @@ TEST_F(TdDataSyncIntegrationTest, ConsumerRacesProducerInFlightWindow) {
 TEST_F(TdDataSyncIntegrationTest, ResetThenRebuildWatermarkFromDb) {
     // 预置「重置后」的 DB: 新流 seq 1..2 已落库
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (int i = 1; i <= 2; ++i) {
@@ -405,7 +405,7 @@ TEST_F(TdDataSyncIntegrationTest, DayLoadThenReplayDoesNotDuplicate) {
                                     static_cast<uint64_t>(30 + i), "20260901"));
     }
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (const auto& r : history) {
@@ -464,7 +464,7 @@ TEST_F(TdDataSyncIntegrationTest, DayLoadThenReplayDoesNotDuplicate) {
 // ============================================================================
 TEST_F(TdDataSyncIntegrationTest, CrossDayAccumulation) {
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
 
@@ -519,7 +519,7 @@ TEST_F(TdDataSyncIntegrationTest, ReplayStormSkipsDoNotAdvanceConsumerWatermark)
         seed.push_back(make_order(i, static_cast<uint64_t>(i)));
     }
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (const auto& r : seed) {
@@ -567,7 +567,7 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
     // ---- 预置历史水位: 该账户已有 seq 1..12 的订单 ----
     constexpr uint64_t kW = 12;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         for (uint64_t i = 1; i <= kW; ++i) {
@@ -608,7 +608,7 @@ TEST_F(TdDataSyncIntegrationTest, NoSessionRejectAllocatesSeqAndPersists) {
 
     // ---- 真 PersistWriter 提交两条拒单行 ----
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = first});
@@ -657,7 +657,7 @@ TEST_F(TdDataSyncIntegrationTest, PositionUpsertThenRebuildThenClear) {
         p.seq = seq;
         return p;
     };
-    PersistWriter w(db_path_, "dztd_test");
+    PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
     w.open();
     w.start_writer();
     // 1) 单行增量 upsert
@@ -732,12 +732,12 @@ TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
     };
 
     // 旧会话: 自己一条 Writer (独立队列 + 独立线程, 等价于旧进程已入队未提交).
-    PersistWriter stale(db_path_, "dztd_test");
+    PersistWriter stale(db_path_, "dztd_test", PersistRole::Trade);
     stale.open();
     stale.start_writer();
 
     // 新会话: 另一条 Writer, 同一账户同一交易日.
-    PersistWriter fresh(db_path_, "dztd_test");
+    PersistWriter fresh(db_path_, "dztd_test", PersistRole::Trade);
     fresh.open();
     fresh.start_writer();
 
@@ -813,7 +813,7 @@ public:
                     const std::vector<OrderRecord>& orders,
                     const std::vector<TradeRecord>& trades,
                     uint64_t start_seq)
-        : writer_(std::move(db_path), "dztd_test"),
+        : writer_(std::move(db_path), "dztd_test", PersistRole::Trade),
           filter_(ReportFilter::load(orders, trades)),
           seq_(start_seq) {
         tracker_.seed(trades);
@@ -905,7 +905,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeAvgAccumulatesAndRefreshesOrderRow) {
     order.base.volume_traded = 0;
     order.update_time = 1000;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -947,7 +947,7 @@ TEST_F(TdDataSyncIntegrationTest, TradeDedupAndCrossExchangeSameTradeId) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -987,7 +987,7 @@ TEST_F(TdDataSyncIntegrationTest, RestartRebuildsAvgAndReplayStaysSkip) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -1057,7 +1057,7 @@ TEST_F(TdDataSyncIntegrationTest, RefreshedRowStillSkipsReplay) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -1129,7 +1129,7 @@ TEST_F(TdDataSyncIntegrationTest, OrderReportKeepsBaselineAvgWhenNoDayTrades) {
     order.base.volume_traded = 0;
     order.base.avg_price = 3888.5;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -1162,7 +1162,7 @@ TEST_F(TdDataSyncIntegrationTest, UnchangedAvgDoesNotRefreshOrderRow) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -1200,7 +1200,7 @@ TEST_F(TdDataSyncIntegrationTest, DriftedSamePriceRefreshesOrderOnlyOnce) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});
@@ -1241,7 +1241,7 @@ TEST_F(TdDataSyncIntegrationTest, DaySwitchClearsTradeAvgAccumulation) {
     order.base.status = DZ_ORDER_PART_TRADED;
     order.base.volume_traded = 0;
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = order});

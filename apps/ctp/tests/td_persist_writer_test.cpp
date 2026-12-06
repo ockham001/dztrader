@@ -19,8 +19,9 @@
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
 
-#include <dztrader/data_type.h>       // DZ_OPTION_*
-#include <dztrader/date_time/date.h>  // Date (DzDate 构造)
+#include <dztrader/data_type.h>              // DZ_OPTION_*
+#include <dztrader/date_time/date.h>         // Date (DzDate 构造)
+#include <dztrader/marketstore/market_db.h>  // ensure_market_db (行情库夹具)
 #include <dztrader/tdstore/records.h>
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
@@ -273,7 +274,11 @@ protected:
     void SetUp() override {
         tmp_dir_ = dztrader::test::unique_temp_dir("dz_td_persist_test");
         std::filesystem::create_directories(tmp_dir_);
-        db_path_ = (tmp_dir_ / "test.db").string();
+        db_path_ = (tmp_dir_ / "trade.db").string();
+        // 行情库由 master 建库门面造出（#643 起行情写入者只打开既有 market.db、不建库）；
+        // 合约表在 #646 之前由行情写入者建连时幂等自愈。
+        market_db_path_ = (tmp_dir_ / "market.db").string();
+        (void)dztrader::marketstore::ensure_market_db(market_db_path_);
     }
 
     void TearDown() override { std::filesystem::remove_all(tmp_dir_); }
@@ -284,8 +289,20 @@ protected:
 
     std::string scalar_text(const std::string& sql) { return query_text(db_path_, sql); }
 
+    /// 行情库标量查询（#643：合约字典落在 market.db，不再与交易表共用连接/文件）。
+    int64_t scalar_market_int(const std::string& sql) { return query_int(market_db_path_, sql); }
+
+    double scalar_market_double(const std::string& sql) {
+        return query_double(market_db_path_, sql);
+    }
+
+    std::string scalar_market_text(const std::string& sql) {
+        return query_text(market_db_path_, sql);
+    }
+
     std::filesystem::path tmp_dir_;
     std::string db_path_;
+    std::string market_db_path_;
     NotificationRecorder recorder_;
 };
 
@@ -294,7 +311,7 @@ protected:
 // ============================================================================
 
 TEST_F(TdPersistWriterTest, OpenCreatesAllTables) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     EXPECT_EQ(
         scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
@@ -306,7 +323,7 @@ TEST_F(TdPersistWriterTest, OpenCreatesAllTables) {
 
 // 无锁: WAL 转换成功, 最终 journal_mode = wal (多网关共写 + 多读者前提).
 TEST_F(TdPersistWriterTest, OpenConvertsToWalWhenUnlocked) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     EXPECT_EQ(scalar_text("PRAGMA journal_mode"), "wal");
     writer.stop();
@@ -335,7 +352,8 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
     reader.exec("BEGIN");
     reader.exec("SELECT COUNT(*) FROM sqlite_master");
 
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     EXPECT_NO_THROW(writer.open());  // 冷启动不得因建连失败中止 (不抛)
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
 
@@ -346,7 +364,7 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
     EXPECT_EQ(scalar_text("PRAGMA journal_mode"), "wal");
     // 标记行保留 + 无备份副本: 健康库即使暂时不可读也不得被改名重建.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=7"), 1);
-    EXPECT_TRUE(files_with_prefix(tmp_dir_, "test.db.old-").empty())
+    EXPECT_TRUE(files_with_prefix(tmp_dir_, "trade.db.old-").empty())
         << "healthy db must not be quarantined under lock contention";
     writer.stop();
 }
@@ -358,7 +376,7 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
 // ============================================================================
 
 TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
-    PersistWriter writer(db_path_, "gateway_a");
+    PersistWriter writer(db_path_, "gateway_a", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -426,7 +444,7 @@ TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
 
 // 外部单/手工单/同步单以保留策略标识表达 (ADR 0041 §1: 无 is_external 列).
 TEST_F(TdPersistWriterTest, ExternalOrderUsesReservedStrategyId) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -442,7 +460,7 @@ TEST_F(TdPersistWriterTest, ExternalOrderUsesReservedStrategyId) {
 }
 
 TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
-    PersistWriter writer(db_path_, "gateway_b");
+    PersistWriter writer(db_path_, "gateway_b", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -488,7 +506,7 @@ TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
 }
 
 TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
-    PersistWriter writer(db_path_, "gateway_c");
+    PersistWriter writer(db_path_, "gateway_c", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -527,7 +545,7 @@ TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
 }
 
 TEST_F(TdPersistWriterTest, TradingAccountPersistedColumnsExact) {
-    PersistWriter writer(db_path_, "gateway_d");
+    PersistWriter writer(db_path_, "gateway_d", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -567,7 +585,7 @@ TEST_F(TdPersistWriterTest, TradingAccountPersistedColumnsExact) {
 
 // instruments（schema v2 / ADR 0071）：15 列、零 ext；逐列回读 A/B/C 三类表示层约定。
 TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -589,32 +607,32 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1);
-    EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "IF2509");
-    EXPECT_EQ(scalar_text("SELECT exchange_id FROM instruments"), "CFFEX");
-    EXPECT_EQ(scalar_text("SELECT instrument_name FROM instruments"), "hs300 index future");
-    EXPECT_EQ(scalar_text("SELECT product_class FROM instruments"), "futures");
-    EXPECT_EQ(scalar_text("SELECT product_id FROM instruments"), "IF");
-    EXPECT_DOUBLE_EQ(scalar_double("SELECT contract_size FROM instruments"), 300.0);
-    EXPECT_DOUBLE_EQ(scalar_double("SELECT step_size FROM instruments"), 1.0);
-    EXPECT_DOUBLE_EQ(scalar_double("SELECT price_tick FROM instruments"), 0.2);
+    ASSERT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_text("SELECT instrument_id FROM instruments"), "IF2509");
+    EXPECT_EQ(scalar_market_text("SELECT exchange_id FROM instruments"), "CFFEX");
+    EXPECT_EQ(scalar_market_text("SELECT instrument_name FROM instruments"), "hs300 index future");
+    EXPECT_EQ(scalar_market_text("SELECT product_class FROM instruments"), "futures");
+    EXPECT_EQ(scalar_market_text("SELECT product_id FROM instruments"), "IF");
+    EXPECT_DOUBLE_EQ(scalar_market_double("SELECT contract_size FROM instruments"), 300.0);
+    EXPECT_DOUBLE_EQ(scalar_market_double("SELECT step_size FROM instruments"), 1.0);
+    EXPECT_DOUBLE_EQ(scalar_market_double("SELECT price_tick FROM instruments"), 0.2);
     // B 类：DzDate -> `YYYY-MM-DD` 文本
-    EXPECT_EQ(scalar_text("SELECT list_date FROM instruments"), "2026-01-19");
-    EXPECT_EQ(scalar_text("SELECT last_trade_date FROM instruments"), "2026-06-19");
+    EXPECT_EQ(scalar_market_text("SELECT list_date FROM instruments"), "2026-01-19");
+    EXPECT_EQ(scalar_market_text("SELECT last_trade_date FROM instruments"), "2026-06-19");
     // C 类：非期权行的三个期权列是 SQL NULL（不是空串/0）
-    EXPECT_EQ(scalar_int("SELECT option_type IS NULL FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT underlying_id IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT option_type IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT option_strike IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT underlying_id IS NULL FROM instruments"), 1);
     // updated_at：epoch ms -> UTC ISO8601 文本；gateway = 本 Writer 的 td 实例名
-    EXPECT_EQ(scalar_text("SELECT updated_at FROM instruments"), "2023-11-14T22:13:20Z");
-    EXPECT_EQ(scalar_text("SELECT gateway FROM instruments"), "dztd_test");
+    EXPECT_EQ(scalar_market_text("SELECT updated_at FROM instruments"), "2023-11-14T22:13:20Z");
+    EXPECT_EQ(scalar_market_text("SELECT gateway FROM instruments"), "dztd_test");
     // 已删除的 v1 列不存在（同上，这张表只有 15 列）
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM pragma_table_info('instruments')"), 15);
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM pragma_table_info('instruments')"), 15);
 }
 
 // 契约 instrument §4.1/§9：option_type 枚举 -> `call`/`put` 文本；非期权行恒 NULL。
 TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -642,20 +660,23 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    EXPECT_EQ(scalar_text("SELECT option_type FROM instruments WHERE instrument_id='SR509C4800'"),
-              "call");
-    EXPECT_EQ(scalar_text("SELECT option_type FROM instruments WHERE instrument_id='SR509P4800'"),
-              "put");
-    EXPECT_DOUBLE_EQ(
-        scalar_double("SELECT option_strike FROM instruments WHERE instrument_id='SR509C4800'"),
-        4800.0);
-    EXPECT_EQ(scalar_text("SELECT underlying_id FROM instruments WHERE instrument_id='SR509C4800'"),
+    EXPECT_EQ(
+        scalar_market_text("SELECT option_type FROM instruments WHERE instrument_id='SR509C4800'"),
+        "call");
+    EXPECT_EQ(
+        scalar_market_text("SELECT option_type FROM instruments WHERE instrument_id='SR509P4800'"),
+        "put");
+    EXPECT_DOUBLE_EQ(scalar_market_double(
+                         "SELECT option_strike FROM instruments WHERE instrument_id='SR509C4800'"),
+                     4800.0);
+    EXPECT_EQ(scalar_market_text(
+                  "SELECT underlying_id FROM instruments WHERE instrument_id='SR509C4800'"),
               "SR509");
 }
 
 // 契约 instrument §4.1 B 类：`DzDate` NA（0）落边界哨兵，绝不落 `1970-01-01`。
 TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -674,15 +695,15 @@ TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    EXPECT_EQ(scalar_text("SELECT list_date FROM instruments"), "1900-01-01");
-    EXPECT_EQ(scalar_text("SELECT last_trade_date FROM instruments"), "9999-12-31");
-    EXPECT_NE(scalar_text("SELECT list_date FROM instruments"), "1970-01-01");
-    EXPECT_NE(scalar_text("SELECT last_trade_date FROM instruments"), "1970-01-01");
+    EXPECT_EQ(scalar_market_text("SELECT list_date FROM instruments"), "1900-01-01");
+    EXPECT_EQ(scalar_market_text("SELECT last_trade_date FROM instruments"), "9999-12-31");
+    EXPECT_NE(scalar_market_text("SELECT list_date FROM instruments"), "1970-01-01");
+    EXPECT_NE(scalar_market_text("SELECT last_trade_date FROM instruments"), "1970-01-01");
 }
 
 // 契约 instrument §4.1/§9：期货行的 underlying_id/option_strike 必须 NULL——即使柜台给了值。
 TEST_F(TdPersistWriterTest, InstrumentNonOptionColumnsDroppedToNull) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -706,15 +727,15 @@ TEST_F(TdPersistWriterTest, InstrumentNonOptionColumnsDroppedToNull) {
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    EXPECT_EQ(scalar_int("SELECT option_type IS NULL FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1);
-    EXPECT_EQ(scalar_int("SELECT underlying_id IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT option_type IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT option_strike IS NULL FROM instruments"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT underlying_id IS NULL FROM instruments"), 1);
 }
 
 // 契约 instrument §4.1 的 A 类拒绝 + §9 的身份守卫：非法行必须被拒，同批合法行照常落库。
 // ERROR 日志本身在 apps/ctp 没有断言设施；拒行的**可观察面** = 该 instrument_id 不在库里。
 TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -761,19 +782,20 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
         << "only the single valid row may be persisted";
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments WHERE instrument_id='rb2701'"), 1);
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments WHERE instrument_id='rb2701'"),
+              1);
     for (const char* rejected :
          {"bad_price_tick", "bad_contract_size", "bad_step_size", "bad_exchange", "bad_class",
           "bad_product_class", "rb2701.extra", "600547", "bad_option_type", "no_updated_at"}) {
-        EXPECT_EQ(scalar_int(std::format("SELECT COUNT(*) FROM instruments WHERE "
-                                         "instrument_id='{}'",
-                                         rejected)),
+        EXPECT_EQ(scalar_market_int(std::format("SELECT COUNT(*) FROM instruments WHERE "
+                                                "instrument_id='{}'",
+                                                rejected)),
                   0)
             << rejected;
     }
-    EXPECT_EQ(scalar_int("SELECT option_strike IS NULL FROM instruments"), 1)
+    EXPECT_EQ(scalar_market_int("SELECT option_strike IS NULL FROM instruments"), 1)
         << "non-option extra values must be dropped to NULL, not reject the row";
 }
 
@@ -782,7 +804,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
 // 未登记交易所（`is_cn_futures` fail-closed 为 false）走「非国内期货所」分支：映射层已给
 // `instrument_id` 加 `.交易所id`，bind 的身份守卫必须放行并落库（拒绝形态见上一条用例）。
 TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -801,9 +823,9 @@ TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists)
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
         << "a namespaced row from an unregistered exchange must pass the identity guard";
-    EXPECT_EQ(scalar_text("SELECT instrument_id FROM instruments"), "xx2701.NEWEX");
+    EXPECT_EQ(scalar_market_text("SELECT instrument_id FROM instruments"), "xx2701.NEWEX");
 }
 
 TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
@@ -841,7 +863,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
 // PersistWriter 的内部机制，钉死它会让用例在合理的 drain 策略变化下变红。真正的
 // 性能判据在会话侧用例里（只发生一次批量入队）。
 TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
     writer.start_writer();
 
@@ -879,19 +901,21 @@ TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
     EXPECT_LT(batch_elapsed, std::chrono::seconds(3))
         << "a 30k-row batch must not degrade back to per-row fsync (old: ~147s)";
 
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), kRows)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "every row of one batch must be committed";
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments "
-                         "WHERE updated_at = '2023-11-14T22:13:20Z'"),
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments "
+                                "WHERE updated_at = '2023-11-14T22:13:20Z'"),
               1)
         << "the first row must keep its own value (no cross-row binding drift)";
-    EXPECT_EQ(scalar_text("SELECT product_id FROM instruments WHERE instrument_id='IF29999'"), "IF")
+    EXPECT_EQ(
+        scalar_market_text("SELECT product_id FROM instruments WHERE instrument_id='IF29999'"),
+        "IF")
         << "the last row must be written too (loop must not stop early)";
 }
 
 // 同键重复 upsert 幂等覆盖 (RESTART 重传 / 盘中状态更新): 四表都只保留最新态, 不追加.
 TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -965,7 +989,8 @@ TEST_F(TdPersistWriterTest, UpsertOverwritesLatestStateForAllKinds) {
 // 批事务原子 (回滚): 删 trades 表注入失败 → 同批 Order 不落库; 外部只读连接只见提交后状态.
 // 失败批保留重试 (不是丢弃), 故在失败批 pending 期间断言外部读不到半提交状态.
 TEST_F(TdPersistWriterTest, BatchTransactionAtomicOnFailure) {
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     writer.open();
     raw_exec(db_path_, "DROP TABLE trades");  // 失败注入: Trade upsert 必失败
 
@@ -993,7 +1018,8 @@ TEST_F(TdPersistWriterTest, BatchTransactionAtomicOnFailure) {
 // 幂等自愈出缺失表 → 退避重试自动提交同一批; flush token 最终 true, 数据齐全,
 // 恢复 INFO 一次; token 已 erase (不泄漏).
 TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     writer.open();
     raw_exec(db_path_, "DROP TABLE trades");
 
@@ -1064,7 +1090,7 @@ TEST_F(TdPersistWriterTest, FailedBatchRetriedUntilRecovery) {
 // 队列无上限不阻塞 (§5.4, 替代已废的 QueueLimitBlocksEnqueue): Writer 未启动时入队
 // 1000 条必须立即返回 (旧实现队列满会阻塞调用线程); 启动后全部落库.
 TEST_F(TdPersistWriterTest, PersistQueueUnboundedDoesNotBlock) {
-    PersistWriter writer(db_path_, "dztd_test");  // 生产默认策略: 无队列上限
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);  // 生产默认策略: 无队列上限
     writer.open();
 
     constexpr int kCount = 1000;
@@ -1087,7 +1113,7 @@ TEST_F(TdPersistWriterTest, PersistQueueUnboundedDoesNotBlock) {
 // 积压阈值告警 (§5.5): 队列不设上限, 越过 backlog_warn_threshold 只 WARN 一次.
 TEST_F(TdPersistWriterTest, BacklogThresholdWarnsOnce) {
     PersistPolicy policy = fast_policy();  // backlog_warn_threshold = 8
-    PersistWriter writer(db_path_, "dztd_test", policy, recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, policy, recorder_.callback());
     writer.open();  // 不启动 Writer: 队列持续堆积
 
     // 未达阈值: 不告警.
@@ -1131,10 +1157,11 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
     const std::string garbage = "this is definitely not a sqlite database file";
     write_file_bytes(db_path_, garbage);
 
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     EXPECT_NO_THROW(writer.open());  // 坏库重建不得抛给交易路径
     // 旧文件改名保留 (主文件 *.old-*), 内容不删除 (供排查).
-    const std::vector<std::filesystem::path> backups = files_with_prefix(tmp_dir_, "test.db.old-");
+    const std::vector<std::filesystem::path> backups = files_with_prefix(tmp_dir_, "trade.db.old-");
     ASSERT_EQ(backups.size(), 1u);
     EXPECT_EQ(read_file_bytes(backups.front()), garbage);
     // 重建事件 ERROR 通知 (ADR 0042 §3/§4: 坏库改名重建记 ERROR).
@@ -1166,7 +1193,8 @@ TEST_F(TdPersistWriterTest, OpenFailureRetriesUntilPathRecovers) {
     std::filesystem::create_directories(blocked_path);  // 目录不是交易库文件
     const std::string blocked_db = blocked_path.string();
 
-    PersistWriter writer(blocked_db, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(blocked_db, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     EXPECT_NO_THROW(writer.open());  // 建连失败不抛 (ADR 0042 §5: 降级不得阻塞交易)
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
     EXPECT_TRUE(recorder_.notifications_at(DZ_NOTIFY_ERROR).front().popup);
@@ -1194,7 +1222,7 @@ TEST_F(TdPersistWriterTest, OpenFailureRetriesUntilPathRecovers) {
 
 // FIFO 哨兵: 入队哨兵保证此前任务先提交 (wait_flush 返回 ⇒ 数据已提交可见).
 TEST_F(TdPersistWriterTest, FlushWaitsForPriorTasksCommitted) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1213,7 +1241,8 @@ TEST_F(TdPersistWriterTest, FlushWaitsForPriorTasksCommitted) {
 
 // 失败批 pending 期间 wait_flush 超时返回 false (不误报成功).
 TEST_F(TdPersistWriterTest, FlushTimesOutWhileBatchPending) {
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     writer.open();
     raw_exec(db_path_, "DROP TABLE trades");  // 失败注入
 
@@ -1231,7 +1260,7 @@ TEST_F(TdPersistWriterTest, FlushTimesOutWhileBatchPending) {
 
 // stop() 后入队哨兵丢弃路径须立即 set: 哨兵被"消费"即视为提交完成, wait 恒 true.
 TEST_F(TdPersistWriterTest, FlushAfterStopSucceedsImmediately) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
     const uint64_t token = writer.enqueue_flush_signal();
@@ -1245,7 +1274,7 @@ TEST_F(TdPersistWriterTest, FlushAfterStopSucceedsImmediately) {
 // 退出排空: 启动 Writer 前入队 100 条 → stop() 必须全部落库.
 TEST_F(TdPersistWriterTest, StopDrainsResidualTasks) {
     {
-        PersistWriter writer(db_path_, "dztd_test");
+        PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
         writer.open();
         for (int i = 1; i <= 100; ++i) {
             writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order,
@@ -1259,7 +1288,8 @@ TEST_F(TdPersistWriterTest, StopDrainsResidualTasks) {
 
 // 库不可恢复时 stop 只记 ERROR 不挂死 (ADR 0042 §6: 未提交积压丢弃为已知限制).
 TEST_F(TdPersistWriterTest, StopWithUnrecoverableBatchReturnsWithoutHang) {
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     writer.open();
     raw_exec(db_path_, "DROP TABLE trades");
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = make_order(1, 1)});
@@ -1281,7 +1311,7 @@ TEST_F(TdPersistWriterTest, StopWithUnrecoverableBatchReturnsWithoutHang) {
 
 // 单事务重灌: 清该账户**当日**持仓行 + upsert 本组; 历史交易日行不可变.
 TEST_F(TdPersistWriterTest, PositionRebuildReplacesCurrentDayOnly) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1317,7 +1347,8 @@ TEST_F(TdPersistWriterTest, PositionRebuildReplacesCurrentDayOnly) {
 // 同事务原子性: rebuild 的 remove+upsert 位于批事务内 — 批内后续任务失败时整体回滚
 // (旧行原样保留). 失败批保留重试期间外部读者也只见提交后状态.
 TEST_F(TdPersistWriterTest, PositionRebuildRollsBackWhenBatchFails) {
-    PersistWriter writer(db_path_, "dztd_test", fast_policy(), recorder_.callback());
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                         recorder_.callback());
     writer.open();
     // 原生连接播种旧日 1 行 (不经 Writer, 便于在 start_writer 前完成).
     raw_exec(db_path_,
@@ -1351,7 +1382,7 @@ TEST_F(TdPersistWriterTest, PositionRebuildRollsBackWhenBatchFails) {
 // 盘中全平: 当日持仓通过 Kind::Position upsert 入 DB, CTP 全平后查询响应不再含该合约 →
 // 空组 PositionRebuild 必须清除当日行, 否则幽灵持仓永驻.
 TEST_F(TdPersistWriterTest, PositionRebuildClearsClosedCurrentDayRows) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1381,7 +1412,7 @@ TEST_F(TdPersistWriterTest, PositionRebuildClearsClosedCurrentDayRows) {
 // Rebuild 清除, 晚于 Rebuild 的 Position 行覆盖 Rebuild 结果. 若实现把所有 delete
 // 提前到所有 upsert 之前, 早于 Rebuild 的行会意外存活 (本用例可区分).
 TEST_F(TdPersistWriterTest, PositionRebuildRespectsTaskOrderWithinBatch) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
 
     // start_writer() 前全部入队 → 单批 drain, 强制三任务同批处理.
@@ -1424,7 +1455,7 @@ TEST_F(TdPersistWriterTest, PositionRebuildRespectsTaskOrderWithinBatch) {
 /// `volume=0`；读端 REST 用 `volume>0` 过滤，行本身必须存在，否则「当日全平」与
 /// 「从未查询过」在库里不可区分 —— ADR 0046 的锚点日语义依赖这个区分）。
 TEST_F(TdPersistWriterTest, ZeroVolumePositionUpsertWritesQueryableRow) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1461,7 +1492,7 @@ TEST_F(TdPersistWriterTest, ZeroVolumePositionUpsertWritesQueryableRow) {
 /// （契约 §3「重建只碰当日行，历史交易日行不可变」；ADR 0045 决策 5）。在仓的账户行
 /// 被原地替换，不在本组里的合约行被删除 —— 三者必须在同一事务内一次生效。
 TEST_F(TdPersistWriterTest, PositionRebuildScopedToAccountAndCurrentDay) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1524,7 +1555,7 @@ TEST_F(TdPersistWriterTest, PositionRebuildScopedToAccountAndCurrentDay) {
 /// 结果集整组替换而不是累加 —— 不产生重复行 (唯一键), 不残留上一轮独有的合约,
 /// 历史交易日行不变 (契约 §7「账户删除/重加、盘中换柜台」；ADR 0045 决策 5)。
 TEST_F(TdPersistWriterTest, PositionRebuildTwiceSameDayReplacesGroup) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1573,7 +1604,7 @@ TEST_F(TdPersistWriterTest, PositionRebuildTwiceSameDayReplacesGroup) {
 /// 日切 (契约 §3「日切」)：today→yd 后的当日行以 `today_volume=0 / yd_volume=全部` 落库,
 /// 上一交易日的行保持它自己当时的今昨拆分 (历史行不可变).
 TEST_F(TdPersistWriterTest, DaySwitchPersistsTodayAsYesterday) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1611,7 +1642,7 @@ TEST_F(TdPersistWriterTest, DaySwitchPersistsTodayAsYesterday) {
 // 每列用互不相同的非零值 + 逐列断言: 列序错位 (frozen↔yd、seq 丢失等) 或漏绑必然变红.
 TEST_F(TdPersistWriterTest, SingleUpsertPositionAndTradingAccount) {
     {
-        PersistWriter writer(db_path_, "dztd_test");
+        PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
         writer.open();
         writer.start_writer();
 
@@ -1681,7 +1712,7 @@ TEST_F(TdPersistWriterTest, SingleUpsertPositionAndTradingAccount) {
 // 资金行按 (account_id, date) 累积: 新交易日另起一行、历史日行不变; 更新某一天
 // 不波及其他天（重连/日切后写新日行、迟到的旧日补写都只碰自己的行）。
 TEST_F(TdPersistWriterTest, TradingAccountRowsAreScopedToAccountAndTradingDay) {
-    PersistWriter writer(db_path_, "dztd_test");
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
@@ -1725,6 +1756,265 @@ TEST_F(TdPersistWriterTest, TradingAccountRowsAreScopedToAccountAndTradingDay) {
         << "writing one day must not touch another day's row";
     EXPECT_DOUBLE_EQ(scalar_double("SELECT balance FROM trading_accounts WHERE date='20260902'"),
                      1000000.0);
+}
+
+// ============================================================================
+// #643：td 拆两个独立写入者（交易 / 行情，ADR 0073 决策 6）
+//
+// 断言面：两个库各自的**已提交内容**与**文件系统状态**（备份副本），不是内部队列/线程数。
+// ============================================================================
+
+/// 写连接超时 15 s（ADR 0073 决策 2，两个写入者同档位）：断言它**真的落到了连接上**，
+/// 而不是只断言常量（后者在 apply_write_pragmas 改回 10 s 时仍然绿，是重言式）。
+TEST_F(TdPersistWriterTest, WriteConnectionPragmasApplyFifteenSecondTimeout) {
+    const std::string path = (tmp_dir_ / "pragma.db").string();
+    SQLite::Database db(path, SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+    PersistWriter::apply_write_pragmas(db);
+    EXPECT_EQ(db.execAndGet("PRAGMA busy_timeout").getInt(), 15000);
+    // synchronous=FULL(2)：两个写入者都要求断电抗性（ADR 0041 A4 / 0073）。
+    EXPECT_EQ(db.execAndGet("PRAGMA synchronous").getInt(), 2);
+}
+
+/// 一行合法的合约字典记录（各用例共用，避免每处重抄 15 列构造）。
+tdstore::InstrumentRecord make_instrument_row(const std::string& instrument_id,
+                                              const char* exchange_id = "SHFE") {
+    tdstore::InstrumentRecord record{};
+    record.instrument_id = instrument_id;
+    record.exchange_id = exchange_id;
+    record.product_class = "futures";
+    record.product_id = "rb";
+    record.contract_size = 10;
+    record.step_size = 1;
+    record.price_tick = 1;
+    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
+    record.updated_at = 1700000000123;
+    return record;
+}
+
+/// 每个写入者只认自己的写种类：路由错误记 ERROR 后丢弃，不得落进错误的库（#643）。
+TEST_F(TdPersistWriterTest, WritersRejectKindsTheyDoNotOwn) {
+    PersistWriter trade(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                        recorder_.callback());
+    PersistWriter market(market_db_path_, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    trade.open();
+    trade.start_writer();
+    market.open();
+    market.start_writer();
+
+    // 交易写入者收到合约批次 → 拒（trade.db 里没有合约行）。
+    trade.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("RB643")}});
+    // 行情写入者收到委托 → 拒（market.db 里没有委托表，更没有行）。
+    market.enqueue(PersistTask{PersistTask::Kind::Order, make_order(643, 1)});
+
+    ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
+    ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
+    trade.stop();
+    market.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0)
+        << "an order routed to the market writer must not be persisted";
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
+        << "an instrument batch routed to the trade writer must not be persisted";
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                                "name='orders'"),
+              0)
+        << "the market database must never grow a trade table";
+}
+
+/// 行情写入者打开 master 建出的行情库时，幂等自愈合约表（#646 之前的临时桥）。
+TEST_F(TdPersistWriterTest, MarketWriterCreatesInstrumentsTableOnOpen) {
+    ASSERT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                                "name='instruments'"),
+              0)
+        << "premise: master 建库门面本票之前只建三张小节表";
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
+    writer.open();
+    writer.start_writer();
+
+    ASSERT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                                "name='instruments'"),
+              1);
+    // 4 个查询维度索引一并建出（ADR 0071；主键的 autoindex 不算在内）。
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND "
+                                "name IN ('idx_instruments_list_date','idx_instruments_product_id',"
+                                "'idx_instruments_underlying_id','idx_instruments_product_class')"),
+              4);
+    // 交易库里不得出现合约表相关写入（trade.db 仍有该表是 #645 的事，本票只保证不写）。
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(5)));
+    writer.stop();
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);
+    EXPECT_FALSE(std::filesystem::exists(db_path_))
+        << "the market writer must not even create/touch trade.db";
+}
+
+/// 行情写入者**不建库**（ADR 0073 决策 4：只有 master 能建库/重建）：文件缺失时退避重连。
+TEST_F(TdPersistWriterTest, MarketWriterNeverCreatesMissingDatabase) {
+    const std::string missing = (tmp_dir_ / "missing-market.db").string();
+    PersistWriter writer(missing, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    EXPECT_NO_THROW(writer.open()) << "建连失败不得抛给交易路径 (ADR 0042 §5)";
+    writer.start_writer();
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    const uint64_t token = writer.enqueue_flush_signal();
+    EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(300)))
+        << "a missing market db must degrade (no commit), not be created by td";
+    EXPECT_FALSE(std::filesystem::exists(missing))
+        << "td must never create market.db (master-only responsibility)";
+    writer.stop();
+}
+
+/// 行情库损坏时只降级、不改名重建（ADR 0073 决策 4：只有 master 能改名重建）。
+TEST_F(TdPersistWriterTest, MarketWriterDoesNotRebuildCorruptDatabase) {
+    const std::string garbage = "this is definitely not a sqlite database file";
+    // WAL 伴生文件会干扰「把主文件写坏」的场景构造；建库门面关闭连接后它们本应已删除。
+    std::filesystem::remove(market_db_path_ + "-wal");
+    std::filesystem::remove(market_db_path_ + "-shm");
+    write_file_bytes(market_db_path_, garbage);
+
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    EXPECT_NO_THROW(writer.open());
+    writer.start_writer();
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    const uint64_t token = writer.enqueue_flush_signal();
+    EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(300)));
+    writer.stop();
+
+    // td 侧不做任何破坏性动作：不改名、不覆盖、不产生备份副本。
+    EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
+        << "td must not quarantine/rebuild market.db (master-only)";
+    EXPECT_EQ(read_file_bytes(market_db_path_), garbage)
+        << "the corrupt market db file must be left untouched for master to rebuild";
+}
+
+/// 行情库损坏时 td 只降级不重建；master 重建后写入者按路径重新打开并追平积压（ADR 0073
+/// 决策 4 的恢复闭环：重建动作归 master，td 只消费结果）。
+TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
+    const std::string garbage = "this is definitely not a sqlite database file";
+    std::filesystem::remove(market_db_path_ + "-wal");
+    std::filesystem::remove(market_db_path_ + "-shm");
+    write_file_bytes(market_db_path_, garbage);
+
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    EXPECT_NO_THROW(writer.open());
+    writer.start_writer();
+    writer.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    const uint64_t pending = writer.enqueue_flush_signal();
+    EXPECT_FALSE(writer.wait_flush(pending, std::chrono::milliseconds(200)))
+        << "a corrupt market db must degrade (no commit) while td does not rebuild it";
+    EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
+        << "premise: td must not quarantine/rebuild the corrupt market db";
+
+    // 模拟 master 重建：坏文件被移走、新库由建库门面建出（td 不参与这一步）。
+    std::filesystem::remove(market_db_path_);
+    ASSERT_NO_THROW(dztrader::marketstore::ensure_market_db(market_db_path_));
+
+    // 写入者下一轮重连按路径打开新库，并追平故障期间积压的任务。
+    const uint64_t recovered = writer.enqueue_flush_signal();
+    ASSERT_TRUE(writer.wait_flush(recovered, std::chrono::seconds(10)))
+        << "the market writer must recover after master rebuilds the db";
+    EXPECT_TRUE(writer.wait_flush(pending, std::chrono::milliseconds(0)))
+        << "the backlog accumulated while the db was corrupt must be committed after recovery";
+    writer.stop();
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);
+}
+
+/// 两个写入者互不阻塞：行情写入者卡在退避重连时，交易写入者照常提交（独立队列/线程/连接）。
+TEST_F(TdPersistWriterTest, StuckMarketWriterDoesNotBlockTradeWrites) {
+    const std::string missing = (tmp_dir_ / "missing-market.db").string();
+    PersistWriter trade(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                        recorder_.callback());
+    PersistWriter market(missing, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    trade.open();
+    trade.start_writer();
+    market.open();
+    market.start_writer();
+
+    // 行情写入者的任务永远提交不了（库缺失）。
+    market.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    // 交易写入者不受影响。
+    trade.enqueue(PersistTask{PersistTask::Kind::Order, make_order(643, 1)});
+    ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=643"), 1)
+        << "the trade writer must commit while the market writer is stuck";
+    EXPECT_FALSE(flush_writer(market, std::chrono::milliseconds(200)))
+        << "the stuck market writer must still be uncommitted";
+
+    trade.stop();
+    market.stop();
+}
+
+/// 损坏重建按库隔离（#643 AC）：交易库损坏只重建交易库，行情库文件与写入者不受影响。
+TEST_F(TdPersistWriterTest, CorruptionRebuildIsIsolatedPerDatabase) {
+    const std::string garbage = "this is definitely not a sqlite database file";
+
+    // 两个库先各落一行，确认都健康。
+    {
+        PersistWriter trade(db_path_, "dztd_test", PersistRole::Trade);
+        trade.open();
+        trade.start_writer();
+        trade.enqueue(PersistTask{PersistTask::Kind::Order, make_order(1, 1)});
+        ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
+        trade.stop();
+
+        PersistWriter market(market_db_path_, "dztd_test", PersistRole::Market);
+        market.open();
+        market.start_writer();
+        market.enqueue(PersistTask{
+            .kind = PersistTask::Kind::InstrumentBatch,
+            .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+        ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
+        market.stop();
+    }
+
+    // 只把交易库写坏（WAL 伴生文件先清掉，构造「主文件损坏」）。
+    std::filesystem::remove(db_path_ + "-wal");
+    std::filesystem::remove(db_path_ + "-shm");
+    write_file_bytes(db_path_, garbage);
+
+    // 交易写入者：走建库门面改名重建 + 新库落回数据。
+    PersistWriter trade(db_path_, "dztd_test", PersistRole::Trade, fast_policy(),
+                        recorder_.callback());
+    trade.open();
+    trade.start_writer();
+    trade.enqueue(PersistTask{PersistTask::Kind::Order, make_order(2, 2)});
+    ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
+    trade.stop();
+    EXPECT_EQ(files_with_prefix(tmp_dir_, "trade.db.old-").size(), 1u)
+        << "the corrupt trade db must be quarantined (per-database rebuild)";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=2"), 1);
+
+    // 行情库完全不受影响：没有备份副本、旧行还在、写入者照常提交。
+    EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
+        << "rebuilding trade.db must never touch market.db";
+    PersistWriter market(market_db_path_, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    market.open();
+    market.start_writer();
+    market.enqueue(
+        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
+                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2644")}});
+    ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
+    market.stop();
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 2)
+        << "the market rows written before the trade-db rebuild must survive";
 }
 
 }  // namespace

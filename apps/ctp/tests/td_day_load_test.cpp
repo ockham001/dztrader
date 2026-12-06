@@ -1029,7 +1029,7 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
     std::strcpy(single.order_ref, "000000000302");
     std::strcpy(single.external_order_id, "    900302");
     {
-        PersistWriter w(db_path_, "dztd_test");
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
         w.open();
         w.start_writer();
         w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = multi});
