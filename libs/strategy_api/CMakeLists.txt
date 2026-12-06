@@ -39,7 +39,7 @@ target_include_directories(dztrader_sdk_static PRIVATE ${SDK_INTERNAL_INCLUDES})
 target_compile_definitions(dztrader_sdk_static PUBLIC DZ_API_COMPILE_STATIC)
 target_link_libraries(dztrader_sdk_static
     PRIVATE dztrading
-    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzmarketstore
+    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzmarketstore dzdbschema
     PUBLIC Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 
@@ -83,7 +83,7 @@ endif()
 
 target_link_libraries(dztrader_sdk
     PUBLIC strategy_api_headers
-    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzmarketstore
+    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzmarketstore dzdbschema
     PRIVATE Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 # 安装: 动态库与示例可执行同目录 (Linux $ORIGIN rpath / Windows DLL 同目录)。

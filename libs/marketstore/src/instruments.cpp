@@ -22,10 +22,11 @@
 
 #include <SQLiteCpp/Statement.h>
 
-#include <dztrader/core/exchange.h>  // is_cn_futures（instrument_id 命名空间守卫）
-#include <dztrader/data_type.h>      // DZ_OPTION_*
-#include <dztrader/dbschema/table_schema.h>
-#include <dztrader/date_time/date.h>  // Date（DzDate -> YYYY-MM-DD）
+#include <dztrader/core/exchange.h>                  // is_cn_futures（instrument_id 命名空间守卫）
+#include <dztrader/data_type.h>                      // DZ_OPTION_*
+#include <dztrader/dbschema/table_schema.h>          // TableSchema/ColumnSchema 声明
+#include <dztrader/date_time/date.h>                 // Date（DzDate -> YYYY-MM-DD）
+#include <dztrader/marketstore/instrument_schema.h>  // instruments_schema() 声明
 
 namespace dztrader::marketstore {
 

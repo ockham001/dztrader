@@ -1873,6 +1873,33 @@ TEST_F(TdPersistWriterTest, MarketWriterDoesNotRebuildCorruptDatabase) {
         << "the corrupt market db file must be left untouched for master to rebuild";
 }
 
+/// 行情库版本不符（旧 v1 库）：写入者只降级、不改名重建。#646 起写入者不再自愈建表——
+/// 旧版本库缺合约表，必须由 master 按版本不符重建（ADR 0073 决策 4）。
+TEST_F(TdPersistWriterTest, MarketWriterRejectsStaleSchemaVersionWithoutRebuilding) {
+    {
+        SQLite::Database db(market_db_path_, SQLite::OPEN_READWRITE);
+        db.exec("PRAGMA user_version=1");
+    }
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market, fast_policy(),
+                         recorder_.callback());
+    EXPECT_NO_THROW(writer.open()) << "建连失败不得抛给交易路径 (ADR 0042 §5)";
+    writer.start_writer();
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    const uint64_t token = writer.enqueue_flush_signal();
+    EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(300)))
+        << "a stale-version market db must degrade (no commit)";
+    writer.stop();
+
+    // td 侧不做任何破坏性动作：不改名、不覆盖、不改版本（重建归 master，ADR 0073 决策 4）。
+    EXPECT_TRUE(files_with_prefix(tmp_dir_, "market.db.old-").empty())
+        << "td must not quarantine/rebuild market.db (master-only)";
+    SQLite::Database db(market_db_path_, SQLite::OPEN_READONLY);
+    EXPECT_EQ(db.execAndGet("PRAGMA user_version").getInt(), 1)
+        << "td must not rewrite the market db schema version";
+}
+
 /// 行情库损坏时 td 只降级不重建；master 重建后写入者按路径重新打开并追平积压（ADR 0073
 /// 决策 4 的恢复闭环：重建动作归 master，td 只消费结果）。
 TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {

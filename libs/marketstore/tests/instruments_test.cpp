@@ -33,103 +33,19 @@
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
 
+#include "sqlite_schema_probe.h"
 #include "test_temp_dir.h"
 
 namespace dztrader::marketstore {
 namespace {
 
-// ============================================================================
-// 真实库读取助手（只看 PRAGMA / sqlite_master，不依赖被测语义）
-// ============================================================================
-
-std::vector<std::string> table_columns(const std::filesystem::path& path,
-                                       const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::string> columns;
-    while (query.executeStep()) {
-        columns.push_back(query.getColumn(1).getString());
-    }
-    return columns;
-}
-
-/// PRAGMA table_info 的列信息子集（type / notnull / dflt_value）
-struct ColumnInfo {
-    std::string name;
-    std::string type;
-    bool not_null = false;
-    std::string default_sql;
-};
-
-std::vector<ColumnInfo> table_column_info(const std::filesystem::path& path,
-                                          const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<ColumnInfo> columns;
-    while (query.executeStep()) {
-        ColumnInfo info;
-        info.name = query.getColumn(1).getString();
-        info.type = query.getColumn(2).getString();
-        info.not_null = query.getColumn(3).getInt() != 0;
-        info.default_sql = query.getColumn(4).isNull() ? "" : query.getColumn(4).getString();
-        columns.push_back(std::move(info));
-    }
-    return columns;
-}
-
-/// 某索引的列序（PRAGMA index_info 的 seqno 序）
-std::vector<std::string> index_columns(const std::filesystem::path& path,
-                                       std::string_view index_name) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA index_info(" + std::string(index_name) + ")");
-    std::vector<std::pair<int, std::string>> keyed;
-    while (query.executeStep()) {
-        keyed.emplace_back(query.getColumn(0).getInt(), query.getColumn(2).getString());
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<std::string> columns;
-    columns.reserve(keyed.size());
-    for (const auto& [seqno, name] : keyed) {
-        (void)seqno;
-        columns.push_back(name);
-    }
-    return columns;
-}
-
-/// 主键列（PRAGMA table_info 的 pk 列 > 0，按声明序）
-std::vector<std::string> primary_key_columns(const std::filesystem::path& path,
-                                             const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::pair<int, std::string>> keyed;
-    while (query.executeStep()) {
-        const int position = query.getColumn(5).getInt();
-        if (position > 0) {
-            keyed.emplace_back(position, query.getColumn(1).getString());
-        }
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<std::string> columns;
-    columns.reserve(keyed.size());
-    for (const auto& [position, name] : keyed) {
-        (void)position;
-        columns.push_back(name);
-    }
-    return columns;
-}
-
-std::set<std::string> index_names(const std::filesystem::path& path, const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement list(db, "PRAGMA index_list(" + table + ")");
-    std::set<std::string> names;
-    while (list.executeStep()) {
-        const std::string name = list.getColumn(1).getString();
-        if (name.rfind("sqlite_autoindex", 0) != 0) {
-            names.insert(name);
-        }
-    }
-    return names;
-}
+// 真库 schema 形态的只读探针（与交易存储层 schema 用例共用的唯一实现）
+using dztrader::test::index_columns;
+using dztrader::test::index_names;
+using dztrader::test::primary_key_columns;
+using dztrader::test::table_column_info;
+using dztrader::test::table_columns;
+using ColumnInfo = dztrader::test::ColumnInfo;
 
 std::vector<std::string> business_key_names(const dbschema::TableSchema& table) {
     std::vector<std::string> names;

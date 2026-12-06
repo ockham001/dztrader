@@ -26,7 +26,7 @@
 #include <dztrader/marketstore/instruments.h>
 #include <dztrader/struct.h>
 
-namespace dztrader::instrument_query {
+namespace dztrader::strategy_api_internal {
 
 /// NULL 值
 [[nodiscard]] dztrader::db::Value null_value();
@@ -55,6 +55,6 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
 /// `gateway` 是平台内部列，不承诺)。C 边界显式传承诺列, 保持结果列序/列名与声明一致。
 [[nodiscard]] const std::vector<std::string>& instrument_promised_fields();
 
-}  // namespace dztrader::instrument_query
+}  // namespace dztrader::strategy_api_internal
 
 #endif  // DZTRADER_STRATEGY_API_TD_INSTRUMENT_QUERY_H_

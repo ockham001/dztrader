@@ -15,7 +15,7 @@
 
 #include "test_temp_dir.h"
 
-namespace dztrader::instrument_query {
+namespace dztrader::strategy_api_internal {
 namespace {
 
 class TdInstrumentQueryTest : public ::testing::Test {
@@ -62,16 +62,16 @@ TEST_F(TdInstrumentQueryTest, UpsertInstrumentIsIdempotentAndQueryable) {
     r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
     r.updated_at = 1757923200000;  // 2025-09-15T08:00:00Z
     const marketstore::InstrumentRecord first = r;
-    instrument_query::upsert_instruments(
+    strategy_api_internal::upsert_instruments(
         *session_, std::span<const marketstore::InstrumentRecord>(&first, 1), "test_gateway");
     r.updated_at = 1757923201000;  // 2025-09-15T08:00:01Z
     const marketstore::InstrumentRecord second = r;
-    instrument_query::upsert_instruments(
+    strategy_api_internal::upsert_instruments(
         *session_, std::span<const marketstore::InstrumentRecord>(&second, 1), "test_gateway");
 
     // 空投影 = schema 全列（15，含平台内部列 `gateway`；C API 的承诺列投影是 14，见
     // db_instruments_test）。
-    const auto result = instrument_query::query_instruments(*session_, "cu2601", {});
+    const auto result = strategy_api_internal::query_instruments(*session_, "cu2601", {});
     ASSERT_EQ(result.size(), 1u);
     ASSERT_EQ(result.columns().size(), 15u);
     EXPECT_EQ(result.columns()[0].name, "instrument_id");
@@ -92,11 +92,11 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
     r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
     r.updated_at = 1757923200000;
     const marketstore::InstrumentRecord record = r;
-    instrument_query::upsert_instruments(
+    strategy_api_internal::upsert_instruments(
         *session_, std::span<const marketstore::InstrumentRecord>(&record, 1), "test_gateway");
 
     const std::vector<std::string> fields = {"price_tick", "instrument_id"};
-    const auto result = instrument_query::query_instruments(*session_, "", fields);
+    const auto result = strategy_api_internal::query_instruments(*session_, "", fields);
     ASSERT_EQ(result.columns().size(), 2u);
     EXPECT_EQ(result.columns()[0].name, "price_tick");
     EXPECT_EQ(result.columns()[1].name, "instrument_id");
@@ -107,7 +107,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
 
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsEmptyResultKeepsColumnMeta) {
     const std::vector<std::string> fields = {"price_tick", "instrument_id"};
-    const auto result = instrument_query::query_instruments(*session_, "", fields);
+    const auto result = strategy_api_internal::query_instruments(*session_, "", fields);
     ASSERT_EQ(result.columns().size(), 2u);
     EXPECT_EQ(result.columns()[0].name, "price_tick");
     EXPECT_EQ(result.columns()[0].type, dztrader::db::ValueType::Float64);
@@ -119,7 +119,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsEmptyResultKeepsColumnMeta) {
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsUnknownFieldThrows) {
     const std::vector<std::string> fields = {"nope"};
     try {
-        (void)instrument_query::query_instruments(*session_, "", fields);
+        (void)strategy_api_internal::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject unknown field";
     } catch (const dztrader::Exception& e) {
         EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
@@ -130,7 +130,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsUnknownFieldThrows) {
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsDuplicateFieldThrows) {
     const std::vector<std::string> fields = {"price_tick", "price_tick"};
     try {
-        (void)instrument_query::query_instruments(*session_, "", fields);
+        (void)strategy_api_internal::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject duplicate field";
     } catch (const dztrader::Exception& e) {
         EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
@@ -140,8 +140,8 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsDuplicateFieldThrows) {
 }
 
 TEST_F(TdInstrumentQueryTest, ToValueCharUsesCharacterCode) {
-    EXPECT_EQ(std::get<int64_t>(instrument_query::to_value('B')), 66);
-    EXPECT_EQ(std::get<int64_t>(instrument_query::to_value(static_cast<char>(0xFF))), 255);
+    EXPECT_EQ(std::get<int64_t>(strategy_api_internal::to_value('B')), 66);
+    EXPECT_EQ(std::get<int64_t>(strategy_api_internal::to_value(static_cast<char>(0xFF))), 255);
 }
 
 /// 位置编码锁定：`make_instrument_row` 必须按 schema 声明序产出 15 个值（契约 instrument
@@ -162,7 +162,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
     r.option_type = 0;             // 非期权
     r.updated_at = 1757923200123;  // 2025-09-15T08:00:00Z
 
-    const auto row = instrument_query::make_instrument_row(r, "test_gateway");
+    const auto row = strategy_api_internal::make_instrument_row(r, "test_gateway");
     ASSERT_EQ(row.size(), 15u);
     EXPECT_EQ(row.get<std::string>(0), "cu2601");
     EXPECT_EQ(row.get<std::string>(1), "SHFE");
@@ -197,7 +197,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
     r.underlying_id = "SR509";
     r.updated_at = 1757923200123;
 
-    const auto row = instrument_query::make_instrument_row(r, "test_gateway");
+    const auto row = strategy_api_internal::make_instrument_row(r, "test_gateway");
     EXPECT_EQ(row.get<std::string>(8), "1900-01-01");
     EXPECT_EQ(row.get<std::string>(9), "9999-12-31");
     EXPECT_EQ(row.get<std::string>(10), "put");
@@ -206,4 +206,4 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
 }
 
 }  // namespace
-}  // namespace dztrader::instrument_query
+}  // namespace dztrader::strategy_api_internal

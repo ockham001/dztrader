@@ -73,7 +73,6 @@ TEST_F(MarketDbStartupTest, FirstStartCreatesWalDbWithSessionsSeeded) {
               1);
     // 播种（90 品种 + 3 交易所默认）
     EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"), 90);
-    EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"), 90);
     EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='exchange'"), 3);
 }
 

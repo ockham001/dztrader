@@ -1,6 +1,6 @@
 /**
  * @file market_db.h
- * @brief master 启动期行情库初始化：建库/重建 + 三张交易小节表播种（ADR 0073）
+ * @brief master 启动期行情库初始化：建库/重建（合约字典 + 三张交易小节表）+ 小节播种（ADR 0073）
  */
 #ifndef DZTRADER_MASTER_MARKET_DB_H_
 #define DZTRADER_MASTER_MARKET_DB_H_

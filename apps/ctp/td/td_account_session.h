@@ -38,6 +38,7 @@
 #include <SQLiteCpp/Database.h>
 
 #include <dztrader/core/timer_queue.h>
+#include <dztrader/marketstore/instruments.h>  // InstrumentRecord（合约持久化缓冲）
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
 

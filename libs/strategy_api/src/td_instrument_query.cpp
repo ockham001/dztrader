@@ -16,7 +16,7 @@
 
 #include "td_schema.h"
 
-namespace dztrader::instrument_query {
+namespace dztrader::strategy_api_internal {
 
 namespace {
 
@@ -204,4 +204,4 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
     return dztrader::db::ResultSet(std::move(columns), std::move(rows));
 }
 
-}  // namespace dztrader::instrument_query
+}  // namespace dztrader::strategy_api_internal

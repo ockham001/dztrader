@@ -33,10 +33,14 @@ find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
 target_include_directories(dzmarketstore PUBLIC ${SQLITE3_INCLUDE_DIR})
 target_link_libraries(dzmarketstore
     PUBLIC dzdbschema
+    # dzcore：写端契约要用的交易所注册表与平台日期类型（其 include 面经 dzcore 传递；
+    # 与 dztdstore / dzsysmonstore 同一条链路约定）。
     PUBLIC dzcore
     PUBLIC SQLite::SQLite3
+    # SQLiteCpp：`bind_instrument` 的公开签名收 `SQLite::Statement&`，消费方需要完整类型。
     PUBLIC SQLiteCpp
-    PUBLIC spdlog::spdlog
+    # spdlog：仅在实现里记拒行 ERROR，不进公开头。
+    PRIVATE spdlog::spdlog
 )
 if(WIN32)
     target_compile_definitions(dzmarketstore PUBLIC _CRT_SECURE_NO_WARNINGS)

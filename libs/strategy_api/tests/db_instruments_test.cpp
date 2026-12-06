@@ -55,7 +55,7 @@ protected:
             // 时用例必须变红。
             const std::vector<dztrader::marketstore::InstrumentRecord> records{
                 make_sentinel_record("rb2605"), make_record("rb2601")};
-            dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
+            dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
         }
 
         db_ = dz_db_open(trade_db_path_.c_str());
@@ -76,7 +76,7 @@ protected:
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
             dztrader::db::market_schemas());
         auto session = database->session();
-        dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
+        dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
     }
 
     /// 全字段记录（值回读断言基准；日期为 DzDate 纪元天数）。

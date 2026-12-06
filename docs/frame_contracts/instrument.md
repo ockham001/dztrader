@@ -145,9 +145,10 @@ DzResultSet* dz_db_query_instruments(DzDatabase* db, const char* instrument_id, 
 这是 ingest 的既有语义，不是默认库入口提前打开。交易库固定本地
 SQLite，`database.json` 不再承担交易数据后端选择（其交易段失效）。SDK 内部 ingest（水位装载/断档回补）在
 库打开失败后按退避窗口（默认 1s）重试：窗口内视为库不可用（降级不过滤、不再发起连接），窗口过后重试。
-查询走 SDK 私有 DB 层（`libs/strategy_api/src/db/`）→ `tdstore::query_instruments`，结果映射为
-`DzResultSet`。列名/列序单源仍是 `libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（平台自有声明），
-SDK 侧只做投影（ADR 0044 决策 1）。
+查询走 SDK 私有实现（`libs/strategy_api/src/td_instrument_query.cpp`）→ SDK 私有 DB 层，结果映射为
+`DzResultSet`。列名/列序单源是**行情存储层**的表声明
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（#646 起合约表不再属于交易存储层），
+SDK 侧只做投影（ADR 0044 决策 2/4）。
 
 | 参数 | 语义 |
 |------|------|
@@ -172,7 +173,7 @@ SDK 侧只做投影（ADR 0044 决策 1）。
 **查询量级提示**：全表查询（`instrument_id` 为 NULL/空串）在万级行下约 10²ms / 10¹MB 量级（含全部 14 列）；
 建议按 `instrument_id` 精确查询或仅请求必需 `fields`（合约表为登录期全量 upsert，行数随在役合约增长）。
 
-`fields` 白名单（声明序，共 14；与 `tdstore::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
+`fields` 白名单（声明序，共 14；与 `strategy_api_internal::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
 
 `instrument_id`, `exchange_id`, `instrument_name`, `product_class`, `product_id`, `contract_size`,
 `step_size`, `price_tick`, `list_date`, `last_trade_date`, `option_type`, `option_strike`, `underlying_id`,

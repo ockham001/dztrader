@@ -22,6 +22,7 @@
 #include <dztrader/dbschema/table_schema.h>          // build_upsert_sql（表声明 -> SQL）
 #include <dztrader/marketstore/instrument_schema.h>  // instruments_schema()
 #include <dztrader/marketstore/instruments.h>        // bind_instrument
+#include <dztrader/marketstore/market_db.h>          // kMarketSchemaVersion
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -680,13 +681,16 @@ void PersistWriter::open_market_database() {
         throw std::runtime_error(
             std::format("market db journal mode is not wal | mode={}", journal_mode));
     }
-    // 探测版本：master 建库必写 user_version；0 = 不是平台建出的行情库，不往里写
-    // （ADR 0073 决策 4「dzweb 与 td 只探测不重建」）。版本相等校验归 master 与读端
-    // （#644/#646）：写入者只需要「这是行情库、要写的表在」。
+    // 探测版本：master 建库必写 user_version，且必须等于当前行情库 schema 版本。
+    // #646 起写入者**不再自愈建表**（合约表由 master 建库期建出），因此不能再像临时桥
+    // 时期那样接受任意 >0 版本——旧版本库缺表/缺列会让语句准备反复失败。版本不符按可重试
+    // 错误降级，等 master 重建/升级后按路径重连（ADR 0073 决策 4：只有 master 能重建）。
     const int64_t version = db->execAndGet("PRAGMA user_version").getInt64();
-    if (version <= 0) {
+    if (version != marketstore::kMarketSchemaVersion) {
         throw std::runtime_error(std::format(
-            "market db schema version missing | path={} version={}", db_path_, version));
+            "market db schema version mismatch (master rebuilds it) | path={} version={} "
+            "expected={}",
+            db_path_, version, marketstore::kMarketSchemaVersion));
     }
     // 合约表由 master 建库期按同一份声明建出（#646 收口：声明已迁入行情存储层，
     // `ensure_market_db` 建出表与索引）；本写入者**不建库、不改名重建、不自愈建表**

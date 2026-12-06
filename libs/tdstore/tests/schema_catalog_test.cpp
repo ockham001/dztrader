@@ -19,6 +19,7 @@
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
+#include "sqlite_schema_probe.h"
 #include "test_temp_dir.h"
 
 namespace dztrader::tdstore {
@@ -33,94 +34,12 @@ using dbschema::ColumnType;
 using dbschema::IndexSchema;
 using dbschema::strategy_visible_columns;
 using dbschema::TableSchema;
-
-std::vector<std::string> table_columns(const std::filesystem::path& path,
-                                       const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::string> columns;
-    while (query.executeStep()) {
-        columns.push_back(query.getColumn(1).getString());
-    }
-    return columns;
-}
-
-/// 主键列（PRAGMA table_info 的 pk 列 > 0，按声明序）
-std::vector<std::string> primary_key_columns(const std::filesystem::path& path,
-                                             const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::pair<int, std::string>> keyed;
-    while (query.executeStep()) {
-        const int position = query.getColumn(5).getInt();
-        if (position > 0) {
-            keyed.emplace_back(position, query.getColumn(1).getString());
-        }
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<std::string> columns;
-    columns.reserve(keyed.size());
-    for (const auto& [position, name] : keyed) {
-        columns.push_back(name);
-    }
-    return columns;
-}
-
-/// 全部唯一键签名（含 PK 自动索引；字段序敏感，排序后集合比较）
-std::vector<std::string> unique_key_signatures(const std::filesystem::path& path,
-                                               const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    std::vector<std::string> signatures;
-    {
-        SQLite::Statement list(db, "PRAGMA index_list(" + table + ")");
-        std::vector<std::string> unique_indexes;
-        while (list.executeStep()) {
-            const std::string name = list.getColumn(1).getString();
-            if (list.getColumn(2).getInt() == 0 || name.rfind("sqlite_autoindex", 0) == 0) {
-                continue;  // 非 unique / PK 自动索引（PK 由 primary_key_columns 单独断言）
-            }
-            unique_indexes.push_back(name);
-        }
-        for (const std::string& index : unique_indexes) {
-            SQLite::Statement info(db, "PRAGMA index_info(" + index + ")");
-            std::vector<std::pair<int, std::string>> keyed;
-            while (info.executeStep()) {
-                keyed.emplace_back(info.getColumn(0).getInt(), info.getColumn(2).getString());
-            }
-            std::sort(keyed.begin(), keyed.end());
-            std::string signature;
-            for (const auto& [seq, name] : keyed) {
-                if (!signature.empty()) {
-                    signature += ", ";
-                }
-                signature += name;
-            }
-            signatures.push_back(signature);
-        }
-    }
-    std::sort(signatures.begin(), signatures.end());
-    return signatures;
-}
-
-std::set<std::string> index_names(const std::filesystem::path& path, const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement list(db, "PRAGMA index_list(" + table + ")");
-    std::set<std::string> names;
-    while (list.executeStep()) {
-        const std::string name = list.getColumn(1).getString();
-        if (name.rfind("sqlite_autoindex", 0) != 0) {
-            names.insert(name);
-        }
-    }
-    return names;
-}
-
-std::string index_sql(const std::filesystem::path& path, std::string_view index_name) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "SELECT sql FROM sqlite_master WHERE type='index' AND name=?");
-    query.bind(1, std::string(index_name));
-    return query.executeStep() ? query.getColumn(0).getString() : "";
-}
+// 真库 schema 形态的只读探针（与行情存储层 schema 用例共用的唯一实现）
+using dztrader::test::index_names;
+using dztrader::test::index_sql;
+using dztrader::test::primary_key_columns;
+using dztrader::test::table_columns;
+using dztrader::test::unique_key_signatures;
 
 std::vector<std::string> declared_columns(const TableSchema& schema) {
     std::vector<std::string> columns;

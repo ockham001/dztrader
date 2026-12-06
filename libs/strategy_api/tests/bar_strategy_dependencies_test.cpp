@@ -81,7 +81,7 @@ protected:
                 // price_tick 必须 > 0：0 同上
                 make_instrument("broken_tick", "DCE", 10.0, 0.0),
             };
-            dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
+            dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
         }
 
         db_ = dz_db_open(trade_db_path.c_str());

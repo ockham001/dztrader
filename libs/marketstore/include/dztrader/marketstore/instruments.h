@@ -25,8 +25,6 @@
 #include <string>
 #include <string_view>
 
-#include <dztrader/marketstore/instrument_schema.h>
-
 namespace SQLite {
 class Statement;
 }  // namespace SQLite
