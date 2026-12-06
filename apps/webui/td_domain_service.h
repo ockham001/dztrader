@@ -82,9 +82,9 @@ public:
     /// 当前交易日 "YYYYMMDD"：在线账户 date 最大值；无在线账户 = nullopt（§2.9.1）。
     std::optional<std::string> current_trading_day() const;
 
-    /// 交易库路径提供者（派生精度查 `instruments.price_tick` 用）。未设置 = 库不可用，
-    /// 全部走价格小数位兜底（契约 rest §2.9.6）。
-    void set_trade_db_path_provider(std::function<std::string()> provider);
+    /// 行情库路径提供者（派生精度查 `instruments.price_tick` 用；ADR 0073 决策 5：
+    /// 合约表已不在交易库）。未设置 = 库不可用，全部走价格小数位兜底（契约 rest §2.9.6）。
+    void set_market_db_path_provider(std::function<std::string()> provider);
 
     /// 统计重算查询（main 注入；未注入 = 统计恒 not_ready，不影响委托列表）。
     /// 注入后**立即**重算一次（不放在 ctor：ctor 时查询尚未注入，只会得到 not_ready；
@@ -139,7 +139,7 @@ private:
     FrameRouter& router_;
     WsBroadcaster& ws_;
     DataChangeNotifier& notifier_;
-    std::function<std::string()> trade_db_path_;
+    std::function<std::string()> market_db_path_;
 
     /// 统计重算查询（未注入 = 统计恒 not_ready）。
     std::shared_ptr<TdStatsQuery> stats_query_;

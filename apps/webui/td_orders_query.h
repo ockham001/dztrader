@@ -6,15 +6,22 @@
  * @brief `GET /api/td/orders` 的只读直查实现（契约 rest §2.9.1–§2.9.3/§2.9.6/§2.9.8）。
  *
  * 分层（与 sysmon_history_service 一致）：
- * - **本文件**负责：每请求独立只读连接、委托列表 SQL 与游标分页；
+ * - **本文件**负责：每请求独立两个只读连接（交易库分页 + 行情库取价）、委托列表 SQL 与
+ *   游标分页；
  * - **`td_list_query.h`** 是列表通用参数/账户范围/游标/时间锚的唯一实现（委托与成交共用）；
  * - **`td_row_json.h`** 是委托行/成交行的内部形态与行 JSON 唯一实现（REST 与 WS 共用）；
+ * - **`td_read_db.h`** 是两库只读连接 / schema 探测 / 降级原因码 / 批量取价的唯一实现；
  * - **controller** 只做参数来源适配与响应码选择；
  * - **域服务**复用 `td_order_row_json` 生成 WS `td_order_report` 的同 schema 载荷
  *   （契约 webui-ws §2.5：payload 与 REST 行同形状，唯一真相源是契约 rest §2.9.3）。
  *
- * 降级（§2.9.8）：读库失败一律 200 `{"available":false,"reason":<code>}`，
- * 不抛异常、不返回 5xx、不阻塞 IO 线程。
+ * 两段式（ADR 0073 决策 5）：先在交易库完成分页（**不 JOIN 合约表**），再对当页出现的
+ * 合约（≤ 分页上限）在行情库批量取 `price_tick`——两个独立只读连接、不用 `ATTACH`
+ * （ADR 0073 决策 3：`ATTACH` 下残留同名表会静默遮蔽）。
+ *
+ * 降级（§2.9.8）：交易库读失败一律 200 `{"available":false,"reason":<code>}`，不抛异常、
+ * 不返回 5xx、不阻塞 IO 线程。**行情库不可用是精度降级、不是功能降级**：列表照常返回
+ * `available:true`，只有精度字段走价格兜底并带可选字段 `market_reason`（ADR 0073 决策 7）。
  *
  * 线程约定：每次调用独立打开只读连接（REST 回调在同一 IO 线程串行），无共享状态。
  */
@@ -42,23 +49,16 @@ namespace dztrader::webui {
 /// tdstore::kTdSchemaVersion)` 会在 schema 升版而此处忘改时直接编译失败。
 inline constexpr int kTdOrdersReadSchemaVersion = 2;
 
-/// 查合约 `instruments.price_tick`（WS 转发事件推导精度用；库/合约不可用 = nullopt，
-/// 调用方走价格小数位兜底，契约 rest §2.9.6）。打开失败不抛、不降级整条事件。
-std::optional<double> td_query_price_tick(const std::string& trade_db_path,
-                                          int busy_timeout_ms,
-                                          const std::string& instrument_id);
-
 /// 委托列表查询（`GET /api/td/orders`）。
 class TdOrdersQuery {
 public:
     /// 已校验的请求参数（与成交列表同型，唯一声明在 `td_list_query.h`）。
     using Params = TdListParams;
 
-    /// @param trade_db_path 回调返回交易库绝对路径（空串 = 库不可用，降级 not_found）
-    /// @param busy_timeout_ms 只读连接等锁上限（契约 rest §2.9：200ms，常量唯一声明在
-    ///        `td_read_db.h` 的 `kTdReadBusyTimeoutMs`）
-    explicit TdOrdersQuery(std::function<std::string()> trade_db_path,
-                           int busy_timeout_ms = kTdReadBusyTimeoutMs);
+    /// @param db_paths 两库路径提供者（交易库分页 + 行情库取价；每请求各一条独立只读
+    ///        连接）。行情库不可用时精度走兜底 + `market_reason`，**不影响列表可用性**。
+    /// @param busy_timeout_ms 两条只读连接的等锁上限（契约 rest §2.9：200ms）
+    explicit TdOrdersQuery(TdDbPaths db_paths, int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
     /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`
     /// （limit 越界/非整数、cursor/accounts 无法解码）。
@@ -73,7 +73,7 @@ public:
                                           const std::optional<std::string>& trading_day) const;
 
 private:
-    std::function<std::string()> trade_db_path_;
+    TdDbPaths db_paths_;
     int busy_timeout_ms_ = kTdReadBusyTimeoutMs;
 };
 

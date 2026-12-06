@@ -1,11 +1,16 @@
 /**
  * @file bench_td_read_path.cpp
- * @brief 交易库（trade.db）读路径 report-only 基准（issue #253 AC4）。
+ * @brief 交易数据读路径 report-only 基准（issue #253 AC4）。
  *
  * 量的是 dzweb `GET /api/td/orders` 背后的直查路径，在**生产规模**上的耗时：
  * 20 个账户 / 20 万行 orders（每账户 1 万行）+ 2 万行 trades。建库走
- * `tdstore::ensure_trade_db`（schema 单一真相源：列/键/索引含 18:00 表达式索引
- * `idx_orders_sort`），查询走**生产实现** `TdOrdersQuery::execute`（不是基准里重写的 SQL）。
+ * `tdstore::ensure_trade_db` / `marketstore::ensure_market_db`（schema 单一真相源：
+ * 列/键/索引含 18:00 表达式索引 `idx_orders_sort`），查询走**生产实现**
+ * `TdOrdersQuery::execute`（不是基准里重写的 SQL）。
+ *
+ * #644 起生产路径是**两段式双库读**（ADR 0073 决策 3/5）：每页先在交易库分页，再对当页
+ * 合约在**行情库**批量取 `price_tick`——两个独立只读连接。基准因此也建一个行情库（合约
+ * 元数据），使精度派生路径按生产形状真实执行。
  *
  * 四项测量（口径见各项打印头）：
  * 1. **批量插入**：20 万行 orders / 2 万行 trades 各一个事务的总耗时与行/秒；
@@ -21,8 +26,8 @@
  *   可忽略，不需要 RDTSC（那是 ns 级基准的口径）。每样本 = 一次完整 `execute()`。
  * - 分页项按「每页一次」采样，打印样本数 / 均值 / p50 / p99 / 最大值；插入项是整段事务耗时
  *   （batch_mean 口径），打印总耗时与行/秒。
- * - 分页耗时**含** `TdOrdersQuery` 每次调用独立打开只读连接 + `PRAGMA user_version` 校验
- *   （契约 rest §2.9.8 的真实 REST 路径），不是纯 SQL 时间。
+ * - 分页耗时**含** `TdOrdersQuery` 每次调用独立打开两条只读连接（交易库 + 行情库）+
+ *   `PRAGMA user_version` 校验（契约 rest §2.9.8 的真实 REST 路径），不是纯 SQL 时间。
  * - 临时库建在**项目内** `<repo>/.cache/bench_td_read_path_<pid>/`，结束即删；不碰
  *   `$DZTRADER_HOME`（AGENTS §一.2）。
  *
@@ -37,6 +42,7 @@
  */
 
 #include "td_list_query.h"
+#include "td_market_db_fixture.h"
 #include "td_orders_query.h"
 #include "td_read_db.h"
 
@@ -326,8 +332,9 @@ void bind_trade_row(SQLite::Statement& stmt, const TradeSeedRow& row) {
     }
 }
 
-/// 合约元数据（4 个品种，覆盖不同 price_tick → 行 JSON 的精度派生路径真实执行）。
-void insert_instruments(SQLite::Database& db) {
+/// 合约元数据写**行情库**（4 个品种，覆盖不同 price_tick → 行 JSON 的精度派生真实执行）。
+/// 写行复用测试夹具的唯一实现（`tests/td_market_db_fixture.h`），不另抄一份列清单。
+bool insert_instruments(const std::string& market_db_path) {
     static constexpr struct {
         const char* instrument_id;
         const char* exchange_id;
@@ -339,23 +346,20 @@ void insert_instruments(SQLite::Database& db) {
         {"cu2601", "SHFE", 10.0, 5.0},
         {"i2601", "DCE", 0.5, 100.0},
     };
-    // schema v2（ADR 0071）：A/B 类 NOT NULL 列必须显式写值；本基准只需要 price_tick 派生
-    // 精度，其余列取确定性字面量（`updated_at` 用 DB 默认表达式）。
-    SQLite::Statement stmt(
-        db,
-        "INSERT INTO \"instruments\" (\"instrument_id\", \"exchange_id\", \"product_class\","
-        " \"contract_size\", \"step_size\", \"price_tick\", \"list_date\","
-        " \"last_trade_date\", \"updated_at\", \"gateway\")"
-        " VALUES (?, ?, 'futures', ?, 1.0, ?, '1900-01-01', '9999-12-31',"
-        " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'bench')");
     for (const auto& instrument : kInstruments) {
-        stmt.bind(1, std::string(instrument.instrument_id));
-        stmt.bind(2, std::string(instrument.exchange_id));
-        stmt.bind(3, instrument.contract_size);
-        stmt.bind(4, instrument.price_tick);
-        stmt.exec();
-        stmt.reset();
+        const std::string error = dztrader::test::insert_market_instrument(
+            market_db_path, {.instrument_id = instrument.instrument_id,
+                             .exchange_id = instrument.exchange_id,
+                             .contract_size = instrument.contract_size,
+                             .price_tick = instrument.price_tick,
+                             .gateway = "bench"});
+        if (!error.empty()) {
+            std::fprintf(stderr, "insert instrument failed | instrument=%s error=\"%s\"\n",
+                         instrument.instrument_id, error.c_str());
+            return false;
+        }
     }
+    return true;
 }
 
 /// 委托时间分布（覆盖日盘 / 夜盘的 18:00 锚点回卷；确定性序列保证跨运行可比）。
@@ -650,12 +654,13 @@ struct ProbeCursor {
 /// 仅用于隔离排序表达式的成本与打印查询计划，**不是**第二条生产实现
 /// （生产查询仍走 `TdOrdersQuery`）。
 std::string probe_sql(size_t account_count, bool anchor_order, const ProbeCursor& cursor = {}) {
+    // #644 起生产路径的两段式第 1 段不再 JOIN 合约表（合约表已不在交易库，price_tick 由
+    // 行情库批量取），探针保持同一形状——否则 A/B 比的不是生产 SQL。
     std::string sql =
         "SELECT o.account_id, o.date, o.order_id, o.strategy_id, o.instrument_id,"
         " o.exchange_id, o.direction, o.position_effect, o.price_type, o.status,"
-        " o.price, o.volume, o.volume_traded, o.remark, o.time, o.avg_price, o.seq,"
-        " i.price_tick"
-        " FROM orders o LEFT JOIN instruments i ON i.instrument_id = o.instrument_id"
+        " o.price, o.volume, o.volume_traded, o.remark, o.time, o.avg_price, o.seq"
+        " FROM orders o"
         " WHERE o.date = ?1 AND o.account_id IN (";
     for (size_t i = 0; i < account_count; ++i) {
         sql += i == 0 ? "?" : ",?";
@@ -820,7 +825,8 @@ int main(int argc, char** argv) {
         "report-only, no threshold assertions\n");
     std::printf(
         "pagination scope: limit=%d, online_accounts=%d, trading_day=%s, every execute() opens "
-        "its own read-only connection + schema-version probe\n",
+        "its own two read-only connections (trade.db paging + market.db price_tick) + "
+        "schema-version probes\n",
         kPageSize, kAccounts, kSeedTradingDay);
 #ifndef NDEBUG
     std::printf("warning: debug build, numbers are not representative of production\n");
@@ -846,20 +852,32 @@ int main(int argc, char** argv) {
         }
     }
     const std::string db_path = (temp_dir / "trade.db").string();
+    const std::string market_db_path = (temp_dir / "market.db").string();
     bool checks_ok = true;
     int exit_code = 0;
 
     try {
-        // ---- 建库（tdstore 门面：schema v2 + 表达式索引的唯一入口）----
+        // ---- 建库（两个门面：交易库 schema v2 + 表达式索引；行情库 WAL + 合约表）----
         const auto db_begin = steady_clock::now();
         const auto report = dztrader::tdstore::ensure_trade_db(db_path);
+        const std::string market_error = dztrader::test::create_market_db(market_db_path);
         const double db_ms = ms_between(db_begin, steady_clock::now());
         std::printf(
-            "[setup] ensure_trade_db (schema v2 + 5 tables + indexes incl. idx_orders_sort)\n");
+            "[setup] ensure_trade_db (schema v2 + 5 tables + indexes incl. idx_orders_sort) + "
+            "ensure_market_db\n");
         std::printf(
-            "  created=%s wall=%.3f ms path=%s\n",
+            "  created=%s wall=%.3f ms path=%s market=%s\n",
             report.status == dztrader::tdstore::TradeDbInitReport::Status::Created ? "yes" : "no",
-            db_ms, db_path.c_str());
+            db_ms, db_path.c_str(), market_db_path.c_str());
+        if (!market_error.empty()) {
+            std::fprintf(stderr, "market db setup failed | error=\"%s\"\n", market_error.c_str());
+            return 1;
+        }
+
+        // 行情库合约元数据（精度派生的第 2 段数据源）。
+        if (!insert_instruments(market_db_path)) {
+            return 1;
+        }
 
         // 写连接只在 seed 期间持有（析构即关闭；SQLiteCpp 无显式 close）。
         SeedTiming seed;
@@ -869,7 +887,6 @@ int main(int argc, char** argv) {
             db.exec("PRAGMA synchronous=FULL");
             db.exec("PRAGMA cache_size=-8000");
             db.exec("PRAGMA temp_store=MEMORY");
-            insert_instruments(db);
 
             // ---- 1. 批量插入 ----
             seed = seed_all(db, rows_per_account, trades_per_account);
@@ -901,11 +918,15 @@ int main(int argc, char** argv) {
         for (int account = 0; account < kAccounts; ++account) {
             online_accounts.push_back(account_id_of(account));
         }
-        const TdOrdersQuery query([&db_path]() { return db_path; });
+        const dztrader::webui::TdDbPaths db_paths{
+            .trade = [&db_path]() { return db_path; },
+            .market = [&market_db_path]() { return market_db_path; }};
+        const TdOrdersQuery query(db_paths);
         const PaginationResult pagination =
             measure_pagination(query, online_accounts, total_rows, page_reps);
         // 连接打开成本单列：分页项每页都独立开只读连接 + PRAGMA user_version 校验
-        // （契约 rest §2.9.8 的真实 REST 路径）。拆出来才能说明「execute() 比纯 SQL 贵多少」。
+        // （契约 rest §2.9.8 的真实 REST 路径；#644 起还有行情库那条）。拆出来才能说明
+        // 「execute() 比纯 SQL 贵多少」。
         std::vector<double> open_samples;
         for (int rep = 0; rep < page_reps; ++rep) {
             const auto begin = steady_clock::now();

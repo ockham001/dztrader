@@ -7,14 +7,16 @@
  * 广播时机、在线集合与当前交易日、统计计数器（`stats_body()` 的公开 JSON）。不断言私有
  * 成员、不读内部容器。
  *
- * 库形态用**真 schema**（`tdstore::ensure_trade_db`）：精度派生依赖
- * `instruments.price_tick` 列名，手抄 DDL 会让 schema 漂移静默通过。
+ * 库形态用**真 schema**（交易库 `tdstore::ensure_trade_db` / 行情库
+ * `marketstore::ensure_market_db`）：#644 起精度派生只查行情库的
+ * `instruments.price_tick`，手抄 DDL 会让 schema 漂移静默通过。
  *
  * 时序一律用触发帧（Ready / Offline / 日切 / ORDER_REPORT）或直接调用 `reconcile_stats()`
  * 触发，不 sleep（设计 §2.6）；统计无周期对账，不存在可注入的调度器（ADR 0050）。
  */
 
 #include "td_domain_service.h"
+#include "td_market_db_fixture.h"
 #include "td_stats_query.h"
 #include "test_temp_dir.h"
 #include "td_order_row_writer.h"
@@ -26,7 +28,6 @@
 #include <dztrader/tdstore/trade_db.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <sqlite3.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -87,8 +88,8 @@ protected:
         std::filesystem::remove_all(dir_, ec);
     }
 
-    void set_db_path(const std::string& path) {
-        service_->set_trade_db_path_provider([path]() { return path; });
+    void set_market_db_path(const std::string& path) {
+        service_->set_market_db_path_provider([path]() { return path; });
     }
 
     /// 构造一帧 struct payload 交给 router 分发（register_raw 语义：监听线程同步解析，
@@ -233,26 +234,14 @@ protected:
         feed_frame(router_, DZ_FRAME_TRADING_ACCOUNT, fund);
     }
 
-    /// 建真 schema 库并写入一条合约 price_tick。
-    std::string create_db_with_tick(const std::string& instrument_id, double price_tick) {
-        const std::string path = (dir_ / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(path);
-        sqlite3* db = nullptr;
-        EXPECT_EQ(SQLITE_OK, sqlite3_open(path.c_str(), &db));
-        sqlite3_stmt* stmt = nullptr;
-        EXPECT_EQ(SQLITE_OK,
-                  sqlite3_prepare_v2(db,
-                                     "INSERT INTO instruments (instrument_id, exchange_id,"
-                                     " product_class, contract_size, step_size, price_tick,"
-                                     " list_date, last_trade_date, updated_at, gateway)"
-                                     " VALUES (?, 'SHFE', 'futures', 10, 1.0, ?, '1900-01-01',"
-                                     " '9999-12-31', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')",
-                                     -1, &stmt, nullptr));
-        sqlite3_bind_text(stmt, 1, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_double(stmt, 2, price_tick);
-        EXPECT_EQ(SQLITE_DONE, sqlite3_step(stmt));
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
+    /// 建行情库并写入一条合约 price_tick（#644：精度派生只查行情库）。
+    std::string create_market_db_with_tick(const std::string& instrument_id, double price_tick) {
+        const std::string path = (dir_ / "market.db").string();
+        const std::string error = dztrader::test::create_market_db(path);
+        EXPECT_TRUE(error.empty()) << error;
+        const std::string insert_error = dztrader::test::insert_market_instrument(
+            path, {.instrument_id = instrument_id, .price_tick = price_tick});
+        EXPECT_TRUE(insert_error.empty()) << insert_error;
         return path;
     }
 
@@ -267,11 +256,10 @@ protected:
 
     // ===== 统计计数器夹具（契约 rest §2.9.5）=====
 
-    /// 建真 schema 库并把路径同时接到域服务的 tick 查询与统计重算查询上。
+    /// 建真 schema 的交易库（统计重算的数据源；精度派生走行情库，与本夹具无关）。
     std::string create_stats_db() {
         const std::string path = (dir_ / "trade.db").string();
         (void)dztrader::tdstore::ensure_trade_db(path);
-        set_db_path(path);
         return path;
     }
 
@@ -436,8 +424,8 @@ TEST_F(TdDomainServiceTest, LoggingInForOnlineAccountLeavesOnlineSetAndBroadcast
 // ===== ORDER_REPORT → WS td_order_report（契约 webui-ws §2.5）=====
 
 TEST_F(TdDomainServiceTest, OrderReportForOnlineAccountIsBroadcastAsRowPayload) {
-    const std::string db_path = create_db_with_tick("rb2601", 0.5);
-    set_db_path(db_path);
+    const std::string market_db_path = create_market_db_with_tick("rb2601", 0.5);
+    set_market_db_path(market_db_path);
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
 
@@ -479,8 +467,8 @@ TEST_F(TdDomainServiceTest, OrderReportBeforeAnyReadyIsNotBroadcast) {
 // ===== POSITION_INFO → WS td_position_info（契约 webui-ws §2.2/§2.5、rest §2.9.4）=====
 
 TEST_F(TdDomainServiceTest, PositionInfoForOnlineAccountIsBroadcastAsRowPayload) {
-    const std::string db_path = create_db_with_tick("rb2601", 0.5);
-    set_db_path(db_path);
+    const std::string market_db_path = create_market_db_with_tick("rb2601", 0.5);
+    set_market_db_path(market_db_path);
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
 
@@ -567,8 +555,8 @@ TEST_F(TdDomainServiceTest, PriceDecimalsFallBackToPriceDigitsWhenDatabaseUnavai
 TEST_F(TdDomainServiceTest, PriceTickNegativeCacheIsInvalidatedOnReady) {
     // 库/合约尚未就绪时先收到一帧 → 走价格小数位兜底（负缓存）；
     // Ready（= td 已装载合约）后同一合约必须重新查 tick，而不是永久停在兜底口径。
-    const std::string db_path = (dir_ / "trade.db").string();
-    set_db_path(db_path);  // 库此刻还不存在
+    const std::string market_db_path = (dir_ / "market.db").string();
+    set_market_db_path(market_db_path);  // 库此刻还不存在
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
     // 价格 3500.0 无小数 → 无 tick 时兜底 0 位；真 tick 0.5 会给 1 位（可区分）
@@ -576,22 +564,12 @@ TEST_F(TdDomainServiceTest, PriceTickNegativeCacheIsInvalidatedOnReady) {
     ASSERT_EQ(ws_.messages.size(), 1U);
     EXPECT_EQ(ws_.messages[0].data["price_decimals"].get<int>(), 0);
 
-    // td 登录完成并写库；再次 Ready → 负缓存失效
-    (void)dztrader::tdstore::ensure_trade_db(db_path);
-    sqlite3* db = nullptr;
-    ASSERT_EQ(SQLITE_OK, sqlite3_open(db_path.c_str(), &db));
-    sqlite3_stmt* stmt = nullptr;
-    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db,
-                                            "INSERT INTO instruments (instrument_id, exchange_id,"
-                                            " product_class, contract_size, step_size, price_tick,"
-                                            " list_date, last_trade_date, updated_at, gateway)"
-                                            " VALUES ('rb2601', 'SHFE', 'futures', 10, 1.0, 0.5,"
-                                            " '1900-01-01', '9999-12-31',"
-                                            " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')",
-                                            -1, &stmt, nullptr));
-    ASSERT_EQ(SQLITE_DONE, sqlite3_step(stmt));
-    sqlite3_finalize(stmt);
-    sqlite3_close(db);
+    // td 登录完成并写行情库；再次 Ready → 负缓存失效
+    const std::string error = dztrader::test::create_market_db(market_db_path);
+    ASSERT_TRUE(error.empty()) << error;
+    const std::string insert_error = dztrader::test::insert_market_instrument(
+        market_db_path, {.instrument_id = "rb2601", .price_tick = 0.5});
+    ASSERT_TRUE(insert_error.empty()) << insert_error;
 
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
@@ -602,14 +580,14 @@ TEST_F(TdDomainServiceTest, PriceTickNegativeCacheIsInvalidatedOnReady) {
 }
 
 TEST_F(TdDomainServiceTest, PriceTickIsCachedAcrossReports) {
-    const std::string db_path = create_db_with_tick("rb2601", 0.5);
-    set_db_path(db_path);
+    const std::string market_db_path = create_market_db_with_tick("rb2601", 0.5);
+    set_market_db_path(market_db_path);
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
     feed_order(make_order("ACC1", 1, day_epoch(2026, 10, 9), 32400, 1));
     // 库在第二次查询前消失：若未缓存，价格小数位会退化为 0（价格 3500 无小数）。
     std::error_code ec;
-    std::filesystem::remove(db_path, ec);
+    std::filesystem::remove(market_db_path, ec);
     feed_order(make_order("ACC1", 2, day_epoch(2026, 10, 9), 32401, 2));
     ASSERT_EQ(ws_.messages.size(), 2U);
     EXPECT_EQ(ws_.messages[0].data["price_decimals"].get<int>(), 1);
@@ -930,8 +908,8 @@ TEST_F(TdDomainServiceTest, StatsReconcileDoesNotDisturbOrdersListOrWsForwarding
 // ===== TRADE_REPORT → WS td_trade_report（契约 webui-ws §2.5）=====
 
 TEST_F(TdDomainServiceTest, TradeReportForOnlineAccountIsBroadcastAsRowPayload) {
-    const std::string db_path = create_db_with_tick("rb2601", 0.5);
-    set_db_path(db_path);
+    const std::string market_db_path = create_market_db_with_tick("rb2601", 0.5);
+    set_market_db_path(market_db_path);
     ready("ACC1", day_epoch(2026, 10, 9));
     ws_.messages.clear();
 

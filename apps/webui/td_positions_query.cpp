@@ -100,8 +100,8 @@ int decimals_for_tick(double price_tick, double price) {
 
 }  // namespace
 
-TdPositionsQuery::TdPositionsQuery(std::function<std::string()> trade_db_path, int busy_timeout_ms)
-    : trade_db_path_(std::move(trade_db_path)),
+TdPositionsQuery::TdPositionsQuery(TdDbPaths db_paths, int busy_timeout_ms)
+    : db_paths_(std::move(db_paths)),
       busy_timeout_ms_(busy_timeout_ms) {}
 
 std::optional<TdPositionsQuery::Params> TdPositionsQuery::parse(
@@ -121,7 +121,7 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
 
     // 无在线账户时仍要探测库可用性并可能返回离线账户的持仓——账户全集不只来自在线集合。
     // 因此这里**不能**像委托/成交那样提前返回空列表（契约 rest §2.9.1 持仓口径）。
-    TdReadConnection conn = TdReadConnection::open(trade_db_path_(), busy_timeout_ms_);
+    TdReadConnection conn = TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_);
     if (!conn.connected()) {
         return td_degraded_body(conn.reason());
     }
@@ -168,7 +168,8 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     }
 
     // 主查询：按账户逐个锚点日取行（行 `date` 必须等于该账户自己的锚点日）。
-    // LEFT JOIN instruments 取 price_tick；`volume > 0` 在 SQL 过滤（契约 §2.9.1 空语义）。
+    // 交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段）；
+    // `volume > 0` 在 SQL 过滤（契约 §2.9.1 空语义）。
     // 锚点日条件与绑定由 `td_anchor_pairs` 生成（与资金端点共用，避免同形实现两处维护）。
     const TdAnchorPairs anchor_pairs = td_anchor_pairs(scope_accounts, anchors, "p.");
     if (anchor_pairs.empty()) {
@@ -177,8 +178,8 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     }
     std::string sql =
         "SELECT p.account_id, p.date, p.instrument_id, p.exchange_id, p.direction,"
-        " p.volume, p.frozen_volume, p.today_volume, p.yd_volume, p.price, p.seq, i.price_tick"
-        " FROM positions p LEFT JOIN instruments i ON i.instrument_id = p.instrument_id"
+        " p.volume, p.frozen_volume, p.today_volume, p.yd_volume, p.price, p.seq"
+        " FROM positions p"
         " WHERE p.volume > 0 AND p.account_id IN (";
     for (size_t i = 0; i < scope_accounts.size(); ++i) {
         sql += i == 0 ? "?" : ",?";
@@ -219,13 +220,13 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     // 多取一行判断是否还有下一页。
     sqlite3_bind_int(stmt, bind_index, params.limit + 1);
 
-    nlohmann::json items = nlohmann::json::array();
-    int fetched = 0;
+    std::vector<TdPositionRecord> rows;
+    rows.reserve(static_cast<size_t>(params.limit));
     bool has_more = false;
     PositionsCursor last{};
     int step = SQLITE_OK;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (fetched == params.limit) {
+        if (rows.size() == static_cast<size_t>(params.limit)) {
             has_more = true;
             break;
         }
@@ -241,20 +242,26 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         row.yd_volume = sqlite3_column_int(stmt, 8);
         row.price = sqlite3_column_double(stmt, 9);
         row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 10));
-        const double price_tick =
-            sqlite3_column_type(stmt, 11) == SQLITE_NULL ? 0.0 : sqlite3_column_double(stmt, 11);
 
-        items.push_back(td_position_row_json(row, decimals_for_tick(price_tick, row.price)));
-        last.account_id = row.account_id;
-        last.instrument_id = row.instrument_id;
-        last.direction = row.direction;
-        ++fetched;
+        rows.push_back(std::move(row));
+        last.account_id = rows.back().account_id;
+        last.instrument_id = rows.back().instrument_id;
+        last.direction = rows.back().direction;
     }
     sqlite3_finalize(stmt);
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
         const int code = sqlite3_extended_errcode(db);
         SPDLOG_WARN("td positions query step failed | error=\"{}\"", sqlite3_errmsg(db));
         return td_degraded_body(td_sqlite_error_reason(code));
+    }
+
+    // 两段式第 2 段（ADR 0073 决策 5）：行情库不可用只降精度，列表照常返回。
+    const TdMarketTicks ticks =
+        td_attach_page_price_ticks(body, db_paths_.market(), busy_timeout_ms_, rows);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& row : rows) {
+        items.push_back(td_position_row_json(
+            row, decimals_for_tick(ticks.price_tick(row.instrument_id), row.price)));
     }
 
     body["items"] = std::move(items);

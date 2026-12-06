@@ -71,8 +71,8 @@ std::optional<TradesCursor> decode_trades_coord(std::string_view text) {
 
 }  // namespace
 
-TdTradesQuery::TdTradesQuery(std::function<std::string()> trade_db_path, int busy_timeout_ms)
-    : trade_db_path_(std::move(trade_db_path)),
+TdTradesQuery::TdTradesQuery(TdDbPaths db_paths, int busy_timeout_ms)
+    : db_paths_(std::move(db_paths)),
       busy_timeout_ms_(busy_timeout_ms) {}
 
 std::optional<TdTradesQuery::Params> TdTradesQuery::parse(
@@ -114,23 +114,23 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     // 无在线账户 / 无当前交易日：空列表语义（不是错误）。但仍需探测交易库可用性——
     // 「库不可读」与「今天没数据」是不同事实（契约 rest §2.9.8）。
     if (!scope.has_value() || scope_accounts.empty()) {
-        return td_list_with_availability(std::move(body), trade_db_path_(), busy_timeout_ms_);
+        return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
     }
 
     // 只读连接 + schema 版本校验（契约 rest §2.9.8），与委托列表/统计重算同一实现。
-    TdReadConnection conn = TdReadConnection::open(trade_db_path_(), busy_timeout_ms_);
+    TdReadConnection conn = TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_);
     if (!conn.connected()) {
         return td_degraded_body(conn.reason());
     }
     sqlite3* db = conn.handle();
 
-    // 主查询：LEFT JOIN instruments 取 price_tick（查不到走成交价小数位兜底）。
+    // 主查询：交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段）。
     // 成交行**没有** avg_price/avg_price_decimals（契约 rest §2.9.3 成交行字段表）。
     std::string sql =
         "SELECT t.account_id, t.date, t.trade_id, t.order_id, t.strategy_id,"
         " t.instrument_id, t.exchange_id, t.direction, t.position_effect, t.price,"
-        " t.volume, t.time, t.seq, i.price_tick"
-        " FROM trades t LEFT JOIN instruments i ON i.instrument_id = t.instrument_id"
+        " t.volume, t.time, t.seq"
+        " FROM trades t"
         " WHERE t.date = ? AND t.account_id IN (";
     for (size_t i = 0; i < scope_accounts.size(); ++i) {
         sql += i == 0 ? "?" : ",?";
@@ -176,13 +176,13 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     // 多取一行判断是否还有下一页。
     sqlite3_bind_int(stmt, bind_index, params.limit + 1);
 
-    nlohmann::json items = nlohmann::json::array();
-    int fetched = 0;
+    std::vector<TdTradeRecord> rows;
+    rows.reserve(static_cast<size_t>(params.limit));
     bool has_more = false;
     TradesCursor last{};
     int step = SQLITE_OK;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (fetched == params.limit) {
+        if (rows.size() == static_cast<size_t>(params.limit)) {
             has_more = true;
             break;
         }
@@ -200,21 +200,27 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         row.volume = sqlite3_column_int(stmt, 10);
         row.time = sqlite3_column_int(stmt, 11);
         row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 12));
-        const double price_tick =
-            sqlite3_column_type(stmt, 13) == SQLITE_NULL ? 0.0 : sqlite3_column_double(stmt, 13);
 
-        items.push_back(td_trade_row_json(row, td_price_decimals(price_tick, row.price)));
-        last.anchor = td_time_anchor(row.time);
-        last.account_id = row.account_id;
-        last.exchange_id = row.exchange_id;
-        last.trade_id = row.trade_id;
-        ++fetched;
+        rows.push_back(std::move(row));
+        last.anchor = td_time_anchor(rows.back().time);
+        last.account_id = rows.back().account_id;
+        last.exchange_id = rows.back().exchange_id;
+        last.trade_id = rows.back().trade_id;
     }
     sqlite3_finalize(stmt);
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
         const int code = sqlite3_extended_errcode(db);
         SPDLOG_WARN("td trades query step failed | error=\"{}\"", sqlite3_errmsg(db));
         return td_degraded_body(td_sqlite_error_reason(code));
+    }
+
+    // 两段式第 2 段（ADR 0073 决策 5）：行情库不可用只降精度，列表照常返回。
+    const TdMarketTicks ticks =
+        td_attach_page_price_ticks(body, db_paths_.market(), busy_timeout_ms_, rows);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& row : rows) {
+        items.push_back(td_trade_row_json(
+            row, td_price_decimals(ticks.price_tick(row.instrument_id), row.price)));
     }
 
     body["items"] = std::move(items);

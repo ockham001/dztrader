@@ -124,9 +124,10 @@ foreach(testfile ${WEBUI_TESTS})
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
     if(testname MATCHES "^td_")
-        # 契约 rest §2.9 的读路径测试必须用**真 schema** 建库（tdstore 单源声明）：
-        # 手抄 DDL 会让 schema 漂移在测试里静默通过。仅在需要建库的用例上引入该依赖。
-        target_link_libraries(dzweb_${testname} PRIVATE dztdstore)
+        # 契约 rest §2.9 的读路径测试必须用**真 schema** 建库（tdstore / marketstore 单源
+        # 声明）：手抄 DDL 会让 schema 漂移在测试里静默通过。仅在需要建库的用例上引入
+        # 这两个依赖（生产 dzweb 不链接它们，只读库不需要建库/声明门面）。
+        target_link_libraries(dzweb_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # MSVC C4702（gtest + nlohmann::json）豁免已收敛到 cmake/DzTest.cmake 的
     # dz_add_test（所有测试目标的唯一构造入口，不会漏）。
@@ -138,8 +139,9 @@ endforeach()
 # 只报告数值、不做阈值断言：perf 标签、RUN_SERIAL、不进默认 fast 门禁
 # （先例 libs/shm/tests/perf_bench.cpp、libs/strategy_api/tests/bench_*.cpp）。
 # 被测代码是**生产实现**：TdOrdersQuery（dzweb_obj 内的 td_orders_query.cpp）+
-# tdstore 建库门面/MAX(order_id)。建库走 dztdstore（schema 单一真相源），
-# 插入/查询走 SQLiteCpp（dztdstore 已 PUBLIC 链接它）。
+# tdstore 建库门面/MAX(order_id)。建库走 dztdstore / dzmarketstore（schema 单一真相源；
+# #644 起每次分页还打开行情库取 price_tick），插入/查询走 SQLiteCpp（dztdstore 已 PUBLIC
+# 链接它）。
 # 报告设施复用 libs/strategy_api/tests/bench_support.h（cpu/编译器/构建类型标识、
 # 分布统计、--quick 解析）；本基准量的是毫秒级 SQL，计时用 steady_clock，不用那里的 RDTSC。
 # 不链 GTest（基准不是单测）。
@@ -148,11 +150,14 @@ add_executable(bench_td_read_path bench_td_read_path.cpp)
 target_link_libraries(bench_td_read_path PRIVATE
     dzweb_obj
     dztdstore
+    dzmarketstore
     strategy_api_headers
     SQLiteCpp
 )
 target_include_directories(bench_td_read_path PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    # 行情库夹具（td_market_db_fixture.h）：与 td_* 测试共用同一份建库/写合约实现。
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests
     ${CMAKE_SOURCE_DIR}/libs/strategy_api/tests
     ${SQLITE3_INCLUDE_DIR}
 )

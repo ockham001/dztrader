@@ -422,9 +422,15 @@ int main(int argc, char* argv[]) {
     // TD 数据域服务（契约 td-data-sync §8 / ADR 0043）：**不保留记录镜像、不维护水位**，
     // 只保留在线账户集合（ACCOUNT_STATUS）+ 日切感知 + WS 建连补发环。记录基线一律由 REST
     // 直查交易库（td_orders_query / td_trades_query），WS 只转发 ORDER_REPORT / TRADE_REPORT 增量。
-    // td 库路径: $DZTRADER_HOME/db/trade.db (统一库, 所有 td 网关共写, spec §3.3)。
+    // 两个库各自一条只读连接，不用 ATTACH（ADR 0073 决策 3）：
+    // - 交易库 $DZTRADER_HOME/db/trade.db：委托/成交/持仓/资金（所有 td 网关共写, spec §3.3）；
+    // - 行情库 $DZTRADER_HOME/db/market.db：合约字典（price_tick）与小节，master 建库、
+    //   td 写合约（ADR 0073）。列表的价格精度只在行情库取，行情库不可用只降精度。
     const auto trade_db_path_cb = []() -> std::string {
         return dztrader::paths::trade_db().string();
+    };
+    const auto market_db_path_cb = []() -> std::string {
+        return dztrader::paths::market_db().string();
     };
     // ws_ctrl 同时实现 WsBroadcaster 与 DataChangeNotifier，两个引用都传它。
     auto td_domain = std::make_shared<dztrader::webui::TdDomainService>(router, *ws_ctrl, *ws_ctrl);
@@ -442,18 +448,21 @@ int main(int argc, char* argv[]) {
             }
             io_loop->runAfter(static_cast<double>(delay_ms) / 1000.0, std::move(on_timeout));
         });
-    // 精度派生要查 instruments.price_tick（契约 rest §2.9.6，库不可用时走价格小数位兜底）
-    td_domain->set_trade_db_path_provider(trade_db_path_cb);
+    // 精度派生要查行情库的 instruments.price_tick（契约 rest §2.9.6；库不可用时走价格
+    // 小数位兜底）。WS 转发事件不在每请求路径上，单独走一次行情库只读查询（带负缓存）。
+    td_domain->set_market_db_path_provider(market_db_path_cb);
     // 建连补发：handleNewConnection 在 snapshot 之后定向发送 td_recent（契约 webui-ws §2.5）
     ws_ctrl->set_td_recent_provider([domain = td_domain]() { return domain->recent_events(); });
-    // 交易数据 REST（契约 rest §2.9）：每请求独立只读连接、busy_timeout 200ms、游标分页。
-    // 委托与成交共用同一套列表参数/游标（td_list_query）与行形状/派生字段（td_row_json），
-    // 两处只是"查哪张表、怎么排序"不同。
-    auto td_query = std::make_shared<dztrader::webui::TdOrdersQuery>(trade_db_path_cb);
-    auto td_trades_query = std::make_shared<dztrader::webui::TdTradesQuery>(trade_db_path_cb);
+    // 交易数据 REST（契约 rest §2.9）：每请求独立两条只读连接（交易库分页 + 行情库取价）、
+    // busy_timeout 200ms、游标分页。委托与成交共用同一套列表参数/游标（td_list_query）与
+    // 行形状/派生字段（td_row_json），两处只是"查哪张表、怎么排序"不同。
+    const dztrader::webui::TdDbPaths td_db_paths{.trade = trade_db_path_cb,
+                                                 .market = market_db_path_cb};
+    auto td_query = std::make_shared<dztrader::webui::TdOrdersQuery>(td_db_paths);
+    auto td_trades_query = std::make_shared<dztrader::webui::TdTradesQuery>(td_db_paths);
     // 持仓：账户范围是全部已登记账户（含离线）+ 各账户锚点日（ADR 0045/0046），
     // 与委托/成交的「在线 + 当前交易日」口径不同；账户全集与锚点日由查询自己从库里取。
-    auto td_positions_query = std::make_shared<dztrader::webui::TdPositionsQuery>(trade_db_path_cb);
+    auto td_positions_query = std::make_shared<dztrader::webui::TdPositionsQuery>(td_db_paths);
     // 资金：与持仓同一类口径（全部已登记账户含离线 + 各账户锚点日），但**不分页**
     // （契约 rest §2.9.2：next_cursor 恒 null、limit/cursor 被忽略）；无记录账户仍返回
     // has_data:false 占位行（§2.9.4）。

@@ -1,6 +1,6 @@
 #include "td_domain_service.h"
 
-#include "td_orders_query.h"
+#include "td_read_db.h"
 #include "td_row_json.h"
 
 #include <dztrader/date_time/date.h>
@@ -161,8 +161,8 @@ void TdDomainService::on_batch_cancel_rsp(const dztrader::platform::DzBatchCance
 
 void TdDomainService::post(std::function<void()> task) { router_.poster()(std::move(task)); }
 
-void TdDomainService::set_trade_db_path_provider(std::function<std::string()> provider) {
-    trade_db_path_ = std::move(provider);
+void TdDomainService::set_market_db_path_provider(std::function<std::string()> provider) {
+    market_db_path_ = std::move(provider);
     tick_cache_.clear();
 }
 
@@ -334,8 +334,8 @@ int TdDomainService::price_decimals_for(const std::string& instrument_id, double
         // 契约 rest §2.9.6：查不到合约 / 库不可用 → 走价格小数位兜底（缓存负结果，
         // 避免每帧都打库）。
         std::optional<double> tick;
-        if (trade_db_path_) {
-            const std::string path = trade_db_path_();
+        if (market_db_path_) {
+            const std::string path = market_db_path_();
             if (!path.empty()) {
                 tick = td_query_price_tick(path, /*busy_timeout_ms=*/200, instrument_id);
             }
