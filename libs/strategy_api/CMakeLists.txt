@@ -115,6 +115,8 @@ set(SDK_API_TESTS
     db_test
     db_instruments_test
     db_query_date_test
+    # 无参入口 + 按域懒打开（#647）：临时 DZTRADER_HOME + 真实 trade.db / market.db
+    db_handle_lazy_test
     td_ingest_wiring_test
     td_ingest_nodb_test
     td_ingest_watermark_test

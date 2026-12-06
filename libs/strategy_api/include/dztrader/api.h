@@ -379,15 +379,22 @@ DZ_API bool dz_output_ui(DzContext* ctx, const char* data);
 typedef struct DzDatabase DzDatabase;
 
 /**
- * @brief 打开数据库
+ * @brief 打开数据库（显式路径；**过渡期入口**）
  *
- * @param path  数据库文件路径
+ * 交易库按给定路径**只读打开**（库文件不存在时报错、不自动建库）；合约查询走的行情库
+ * 仍按部署路径（`DZTRADER_HOME`）懒打开。调用点迁移到 `dz_db_open_lazy()` 后本入口删除
+ * ——ADR 0074 决策 1 取消了「调用方自带路径」这条语义。
+ *
+ * @param path  数据库文件路径（NULL / 空串 = 参数错误）
  * @return 非 NULL 为句柄，NULL 为失败（调 dz_errcode() 获取错误码）
  */
 DZ_API DzDatabase* dz_db_open(const char* path);
 
 /**
- * @brief 打开本地交易库（固定路径；首次调用懒打开并缓存进程级入口）
+ * @brief 打开本地交易库（固定路径；首次调用懒打开并缓存进程级入口；**过渡期入口**）
+ *
+ * 调用点迁移到 `dz_db_open_lazy()` 后本入口删除（ADR 0074 决策 1：分库后「默认库」不唯一，
+ * 保留它必然要在「默认打开哪个库」上做选择，而那是调用方的语义）。
  *
  * 交易库固定为本地 SQLite `<DZTRADER_HOME>/db/trade.db`（ADR 0041），**只读打开**，
  * 库不存在时失败、不自动建库。路径只由 `DZTRADER_HOME` 决定：`database.json` 的
@@ -408,12 +415,35 @@ DZ_API DzDatabase* dz_db_open(const char* path);
 DZ_API DzDatabase* dz_db_open_default(void);
 
 /**
+ * @brief 打开数据库句柄（不打开任何库；按域懒打开）
+ *
+ * 返回**空句柄**：本函数不打开任何数据库文件，也不要求库已存在。句柄第一次访问某个域时
+ * 才打开对应库并建立只读连接——账户交易数据查询（委托/成交/持仓/资金）→
+ * `<DZTRADER_HOME>/db/trade.db`；合约查询 → `<DZTRADER_HOME>/db/market.db`。某个域从未被
+ * 访问则始终不打开，因此只用一个域的策略不会被另一个库的不可用或版本不符牵连。
+ *
+ * 路径只由部署环境（`DZTRADER_HOME`）决定：本接口没有 path 参数，调用方无从指向别的文件，
+ * 「写端与读端必须指向同一文件」由结构保证、运行期不提供切换。
+ *
+ * 线程模型：句柄内每个域一条**非线程安全**连接，句柄不可跨线程共享；策略各线程各持一个
+ * 句柄即可（ADR 0074 决策 1）。
+ *
+ * 打开失败是**逐句柄**的：某域首次访问打开失败后，本句柄对该域的后续访问直接返回同一
+ * 错误、不再重试；要重试请关闭句柄后重新打开（新句柄），或重启进程。失败错误码见
+ * `dz_errcode()`，典型为 `DZ_EC_DB_OPEN_FAILED`（库不存在 / 非库 / 无权限）。
+ *
+ * @return 非 NULL 为句柄（交由调用方，须传给 dz_db_close 释放）；
+ *         NULL 为系统级失败（如内存不足，调 dz_errcode() 获取错误码）
+ */
+DZ_API DzDatabase* dz_db_open_lazy(void);
+
+/**
  * @brief 关闭数据库
  *
- * 释放句柄；无失败路径，恒返回 true（NULL 为安全 no-op）。
+ * 释放句柄**及其已打开的全部库**（交易域/行情域各自独立，没被访问过的域自然没打开）；
+ * 无失败路径，恒返回 true（NULL 为安全 no-op）。
  *
- * 两个打开入口返回的句柄都是"本次调用独占的包装"（各自一个只读 Session），直接销毁；
- * 默认库入口仅复用底层 `db::Database` 入口（无状态、线程安全），不共享连接。
+ * 句柄 = 本次调用独占的连接集合，不与其他句柄共享连接；关闭一个不影响其他仍在用的句柄。
  *
  * @param db  数据库句柄
  * @return 恒为 true

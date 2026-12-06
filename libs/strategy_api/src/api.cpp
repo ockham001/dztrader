@@ -156,7 +156,7 @@ void load_all_watermarks(DzContext* ctx) {
             return;
         }
         // 快照作用域覆盖四表聚合循环; 作用域结束 (析构) 即结束只读事务。
-        auto snapshot = db->session->begin_snapshot();
+        auto snapshot = strategy_api_internal::trade_session(*db).begin_snapshot();
         std::unordered_map<std::string, uint64_t> max_seq;
         for (const char* resource : {"order", "trade", "position", "trading_account"}) {
             // 终检发现 E: 聚合查询 (每账户 MAX(seq)) 替代 SELECT * 全行物化 —
@@ -199,7 +199,7 @@ uint64_t rebuild_watermark(const std::string& account_id) {
             return 0;
         }
         // 快照作用域覆盖四表聚合循环; 作用域结束 (析构) 即结束只读事务。
-        auto snapshot = db->session->begin_snapshot();
+        auto snapshot = strategy_api_internal::trade_session(*db).begin_snapshot();
         uint64_t max_seq = 0;
         for (const char* resource : {"order", "trade", "position", "trading_account"}) {
             // 终检发现 E: 聚合查询 (单账户 MAX(seq)) 替代该账户全行物化。
@@ -369,7 +369,7 @@ bool gap_covered_snapshot(DzDatabase* db,
                           uint64_t from,
                           uint64_t to) {
     // 快照作用域覆盖范围查询 + 覆盖判定聚合; 作用域结束 (析构) 即结束只读事务。
-    auto snapshot = db->session->begin_snapshot();
+    auto snapshot = strategy_api_internal::trade_session(*db).begin_snapshot();
     *rows = query_gap_tables(db, account_id, from, to);
     return gap_covered(db, *rows, account_id, from, to);
 }
@@ -1496,12 +1496,14 @@ std::unique_ptr<DzResultSet> db_rs_from_result(strategy_api_internal::DbQueryRes
     return rs;
 }
 
+using strategy_api_internal::db_open_lazy_handle;
 using strategy_api_internal::db_open_readonly;
 using strategy_api_internal::db_query_order_trade;
 using strategy_api_internal::db_query_position;
 using strategy_api_internal::db_query_trading_account;
 using strategy_api_internal::market_session;
 using strategy_api_internal::to_db_query_result;
+using strategy_api_internal::trade_session;
 
 /// 逗号分隔列名 -> 列名列表 (逐项 trim 空格, 空项跳过); NULL/"" -> 空 (调用方回填承诺列)
 std::vector<std::string> parse_fields(const char* fields) {
@@ -1560,11 +1562,24 @@ DZ_API DzDatabase* dz_db_open_default(void) {
     }
     return NULL;
 }
+DZ_API DzDatabase* dz_db_open_lazy(void) {
+    try {
+        // 空句柄（ADR 0074 决策 1）：不打开任何库，第一次通过句柄访问某域时才打开对应库。
+        return db_open_lazy_handle().release();
+    } catch (const Exception& e) {
+        LastError::set(e.code(), e.what());
+    } catch (const std::exception& e) {
+        LastError::set(DZ_EC_SYSTEM, e.what());
+    } catch (...) {
+        LastError::set(DZ_EC_SYSTEM, "unknown exception");
+    }
+    return NULL;
+}
 DZ_API bool dz_db_close(DzDatabase* db) {
     if (db == nullptr) {
         return true;  // NULL 安全: no-op 视为成功
     }
-    // 句柄 = 本次调用独占的包装（含独占 Session）: 销毁包装即可, 无需特殊处理。
+    // 句柄 = 每域一个独立连接槽（ADR 0074 决策 1）: 销毁句柄即释放它已打开的全部库。
     delete db;  // NOLINT
     return true;
 }
@@ -1620,7 +1635,7 @@ DZ_API DzResultSet* dz_db_query_order(DzDatabase* db,
                                       const char* account_id,
                                       const char* instrument_id,
                                       DzDate date) {
-    if (db == nullptr || db->session == nullptr) {
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }
@@ -1642,7 +1657,7 @@ DZ_API DzResultSet* dz_db_query_trade(DzDatabase* db,
                                       const char* account_id,
                                       const char* instrument_id,
                                       DzDate date) {
-    if (db == nullptr || db->session == nullptr) {
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }
@@ -1664,7 +1679,7 @@ DZ_API DzResultSet* dz_db_query_position(DzDatabase* db,
                                          const char* account_id,
                                          const char* instrument_id,
                                          DzDate date) {
-    if (db == nullptr || db->session == nullptr) {
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }
@@ -1684,7 +1699,7 @@ DZ_API DzResultSet* dz_db_query_position(DzDatabase* db,
 DZ_API DzResultSet* dz_db_query_trading_account(DzDatabase* db,
                                                 const char* account_id,
                                                 DzDate date) {
-    if (db == nullptr || db->session == nullptr) {
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }
@@ -1721,8 +1736,8 @@ DZ_API DzResultSet* dz_db_query_bar(DzDatabase* db,
 DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                                             const char* instrument_id,
                                             const char* fields) {
-    // 只要求句柄非空：合约查询走行情域连接（临时桥，见 `market_session`），不依赖交易域
-    // session——ADR 0074 决策 1 的空句柄/按域懒打开模型下，交易域 session 可以尚未建立。
+    // 只要求句柄非空：合约查询走句柄的**行情域**连接（按域懒打开），不依赖交易域——
+    // ADR 0074 决策 1 下交易域可以尚未建立。
     if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
@@ -1741,8 +1756,8 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                 }
             }
         }
-        // 合约表已随 #645 降表迁到行情库（trade.db 只剩四张交易表）：行情域连接按需
-        // 打开（临时桥，#647 把按域懒打开做进句柄后改为 `db` 句柄自己的行情会话）。
+        // 合约表住在行情库（trade.db 只剩四张交易表）：行情域连接由句柄按需打开，
+        // 白名单只注册合约表（ADR 0074 决策 1/2）。
         auto result = strategy_api_internal::query_instruments(
             market_session(*db), instrument_id != nullptr ? instrument_id : "", requested);
         return db_rs_from_result(to_db_query_result(std::move(result))).release();
