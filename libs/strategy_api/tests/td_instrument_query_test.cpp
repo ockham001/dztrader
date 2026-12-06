@@ -27,7 +27,7 @@ protected:
         // 测试之外（C API 侧见 `db_instruments_test`）。
         database_ = dztrader::db::Database::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", path_.string()}}},
-            dztrader::db::td_instrument_schemas());
+            dztrader::db::market_schemas());
         database_->migrate();
         session_ = database_->session();
     }

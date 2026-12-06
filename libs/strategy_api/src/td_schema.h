@@ -9,7 +9,7 @@
  *
  * 分域（ADR 0073 决策 8 / ADR 0074 决策 2）：`td_schemas()` 是**交易域**白名单（四张交易表，
  * #645 起 `trade.db` 只有这四张）；`instruments` 属于行情域，单独投影给行情库连接用
- * （`td_instrument_schemas()`）。行情域投影目前仍是**临时桥**：声明还在 `tdstore`
+ * （`market_schemas()`）。行情域投影目前仍是**临时桥**：声明还在 `tdstore`
  * （#646 迁入行情存储层）、句柄的按域懒打开在 #647 落地，此前由 `dz_db_query_instruments`
  * 内部直开行情库（见 `db_database.h`）。
  *
@@ -34,7 +34,7 @@ namespace dztrader::db {
 
 /// 行情域表声明的投影（当前只有 `instruments`；临时桥，见文件头）。
 /// 供行情库只读连接注册白名单（`dz_db_query_instruments`）。
-[[nodiscard]] std::span<const ResourceSchema> td_instrument_schemas();
+[[nodiscard]] std::span<const ResourceSchema> market_schemas();
 
 /// `instruments` 表声明的投影（`dz_db_query_instruments` 的按列投影查询用）
 [[nodiscard]] const ResourceSchema& td_instruments_schema();

@@ -27,7 +27,6 @@
 
 #include <dztrader/api.h>
 #include <dztrader/bar_strategy/dependencies.h>
-#include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/db/database.h>
 #include <dztrader/tdstore/records.h>
@@ -36,10 +35,12 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include <filesystem>
-#include <optional>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "scoped_home.h"
 #include "test_temp_dir.h"
 
 namespace {
@@ -60,20 +61,17 @@ using dztrader::bar_strategy_internal::query_archive_history;
 class BarStrategyDependenciesTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        home_ = dztrader::test::unique_temp_dir("dz_test_bar_dependencies").string();
-        std::filesystem::remove_all(home_);
-        std::filesystem::create_directories(home_ + "/db");
-        orig_home_ = dztrader::env::get("DZTRADER_HOME");
-        dztrader::env::set("DZTRADER_HOME", home_);
-        dztrader::paths::reset_for_test();
-        const std::string trade_db_path = home_ + "/db/trade.db";
-        const std::string market_db_path = home_ + "/db/market.db";
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_bar_dependencies");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        const std::string trade_db_path = (db_dir / "trade.db").string();
+        const std::string market_db_path = (db_dir / "market.db").string();
 
         (void)dztrader::tdstore::ensure_trade_db(trade_db_path);
         {
             auto database = dztrader::db::Database::open(
                 dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path}}},
-                dztrader::db::td_instrument_schemas());
+                dztrader::db::market_schemas());
             database->migrate();
             auto session = database->session();
             const std::vector<dztrader::tdstore::InstrumentRecord> records{
@@ -95,14 +93,7 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
-        if (orig_home_) {
-            dztrader::env::set("DZTRADER_HOME", *orig_home_);
-        } else {
-            dztrader::env::unset("DZTRADER_HOME");
-        }
-        dztrader::paths::reset_for_test();
-        std::error_code ec;
-        std::filesystem::remove_all(home_, ec);
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
     }
 
     /// @brief 一条合约元数据记录（只填元数据缝关心的字段，其余取 schema 默认）
@@ -125,8 +116,7 @@ protected:
         return record;
     }
 
-    std::string home_;
-    std::optional<std::string> orig_home_;
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
     DzDatabase* db_ = nullptr;
 };
 

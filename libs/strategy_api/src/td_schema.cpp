@@ -111,12 +111,18 @@ const tdstore::TableSchema* find_declared_table(std::string_view table) {
 
 std::span<const ResourceSchema> td_schemas() { return trade_storage().schemas; }
 
-std::span<const ResourceSchema> td_instrument_schemas() { return instruments_storage().schemas; }
+std::span<const ResourceSchema> market_schemas() { return instruments_storage().schemas; }
 
 const ResourceSchema& td_instruments_schema() {
-    // 单表投影：`instruments` 不在 `tdstore::tables()` 里（#645 降表），投影来源是独立的
-    // `instruments_schema()`；这里不再有「末项 = 合约表」的位置耦合（#640）。
-    return instruments_storage().schemas.front();
+    // **按名查**，不依赖投影容器的序（#640 的坑：末项/首项位置耦合会在投影集变化时静默
+    // 取错表）。当前行情域投影只有 `instruments` 一张，但取值方式保持与表集无关。
+    const std::string_view name = tdstore::instruments_schema().name;
+    for (const ResourceSchema& schema : instruments_storage().schemas) {
+        if (schema.name == name) {
+            return schema;
+        }
+    }
+    throw Exception(DZ_EC_INTERNAL, "instruments schema projection not found | table={}", name);
 }
 
 std::vector<std::string> strategy_visible_column_names(std::string_view table) {

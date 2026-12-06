@@ -65,7 +65,7 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
  * @brief 取该句柄的**行情域**只读 Session（临时桥 #645；#647 把按域懒打开做进句柄后删除）
  *
  * 首次调用才打开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
- * 白名单只注册 `instruments`（`db::td_instrument_schemas()`）。失败抛异常（库缺失 / 不可读 /
+ * 白名单只注册 `instruments`（`db::market_schemas()`）。失败抛异常（库缺失 / 不可读 /
  * 打开失败），调用方 `dz_db_query_instruments` 转 LastError。
  *
  * 每个句柄各持一条行情连接（与交易域同一条「一线程一会话」约定）：句柄非线程安全共享，

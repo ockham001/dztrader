@@ -1721,7 +1721,9 @@ DZ_API DzResultSet* dz_db_query_bar(DzDatabase* db,
 DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                                             const char* instrument_id,
                                             const char* fields) {
-    if (db == nullptr || db->session == nullptr) {
+    // 只要求句柄非空：合约查询走行情域连接（临时桥，见 `market_session`），不依赖交易域
+    // session——ADR 0074 决策 1 的空句柄/按域懒打开模型下，交易域 session 可以尚未建立。
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }

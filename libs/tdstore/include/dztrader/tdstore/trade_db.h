@@ -3,8 +3,8 @@
  * @brief 交易库（trade.db）建库/重建门面（master 启动调用；ADR 0041）
  *
  * 职责：
- * - 首次启动建库：按 `build_schema_ddl()` 建四张交易表 + instruments + 索引，
- *   `PRAGMA user_version = kTdSchemaVersion`；
+ * - 首次启动建库：按 `build_schema_ddl()` 建四张交易表 + 索引，
+ *   `PRAGMA user_version = kTdSchemaVersion`（`instruments` 自 #645 起不住在交易库）；
  * - 旧版本库 / 损坏库：改名保留（不删除）后新建空库——开发期无迁移链，旧 dev 库直接丢弃；
  * - 重复启动幂等：版本一致则只做幂等 DDL 自愈（缺失表/索引补建）；
  * - 供 master 播种共享 `order_id` 计数器读取库内 `MAX(order_id)`（走 idx_orders_order_id）。

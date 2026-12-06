@@ -1065,7 +1065,7 @@ protected:
                        " != " + std::to_string(tdstore::kTdSchemaVersion);
             }
             // 表清单取自 tdstore 的单源声明 (schema_catalog.h 的 tables()), 不在此手抄:
-            // 将来新增第六张表时 build_schema_ddl() 会自动建, 手抄清单会静默漏掉它。
+            // 将来新增表时 build_schema_ddl() 会自动建, 手抄清单会静默漏掉它。
             std::set<std::string> present;
             SQLite::Statement stmt(
                 db, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");

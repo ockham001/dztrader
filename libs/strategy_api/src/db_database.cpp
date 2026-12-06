@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,6 +21,17 @@
 namespace dztrader::strategy_api_internal {
 
 namespace {
+
+/// SDK 只读连接入口（ADR 0073 决策 2：SDK 只读档 5000 ms）。
+///
+/// 交易域句柄（`db_open_readonly`）、默认库入口缓存与行情域临时桥（#645 的
+/// `market_session`）共用同一份连接配置——策略值只在这里写一次，避免三处各自抄参数。
+std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
+                                                  std::span<const db::ResourceSchema> schemas) {
+    return db::Database::open(
+        db::Config{.backend = "sqlite", .options = {{"path", path}, {"busy_timeout_ms", "5000"}}},
+        schemas);
+}
 
 DzColumnType db_value_type_to_dz(db::ValueType type) {
     switch (type) {
@@ -242,9 +255,7 @@ DbQueryResult db_query_by_day(DzDatabase* db,
 std::string trade_db_path() { return paths::trade_db().string(); }
 
 std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
-    std::shared_ptr<db::Database> database = db::Database::open(
-        db::Config{.backend = "sqlite", .options = {{"path", path}, {"busy_timeout_ms", "5000"}}},
-        db::td_schemas());
+    std::shared_ptr<db::Database> database = open_readonly_entry(path, db::td_schemas());
     std::shared_ptr<db::Session> session = database->session(/*read_only=*/true);
     auto handle = std::make_unique<DzDatabase>();
     handle->database = std::move(database);
@@ -258,11 +269,8 @@ db::Session& market_session(DzDatabase& handle) {
     // 白名单只注册合约表——交易域与行情域各一份白名单（ADR 0074 决策 2 的过渡形态）。
     // #647 把行情域做进句柄的按域懒打开后，本函数与其在 DzDatabase 上的两个字段删除。
     if (handle.market_session == nullptr) {
-        handle.market_database = db::Database::open(
-            db::Config{
-                .backend = "sqlite",
-                .options = {{"path", paths::market_db().string()}, {"busy_timeout_ms", "5000"}}},
-            db::td_instrument_schemas());
+        handle.market_database =
+            open_readonly_entry(paths::market_db().string(), db::market_schemas());
         handle.market_session = handle.market_database->session(/*read_only=*/true);
     }
     return *handle.market_session;
@@ -277,10 +285,7 @@ std::unique_ptr<DzDatabase> default_db_handle() {
         // 懒打开: 首次调用才建入口（SDK 初始化不打开默认库，ADR 0044 决策 3）;
         // 路径变化（换 DZTRADER_HOME）时重开, 不读到上一个 home 的库。
         if (cache.database == nullptr || !cache.path.has_value() || *cache.path != path) {
-            cache.database = db::Database::open(
-                db::Config{.backend = "sqlite",
-                           .options = {{"path", path}, {"busy_timeout_ms", "5000"}}},
-                db::td_schemas());
+            cache.database = open_readonly_entry(path, db::td_schemas());
             cache.path = path;
         }
         database = cache.database;

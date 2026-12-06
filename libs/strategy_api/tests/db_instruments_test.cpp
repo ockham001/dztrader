@@ -1,8 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/api.h>
-#include <dztrader/core/env.h>
-#include <dztrader/core/path.h>
 #include <dztrader/db/database.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/error.h>
@@ -14,11 +12,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
-#include <optional>
+#include <memory>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "scoped_home.h"
 #include "test_temp_dir.h"
 
 namespace {
@@ -28,30 +28,27 @@ namespace {
 ///
 /// #645 起 `instruments` 住在行情库：合约表建在 `<DZTRADER_HOME>/db/market.db`（SDK 合约
 /// 查询按部署路径直开行情库的临时桥，见 `db_database.h`），交易库只作为 `dz_db_open`
-/// 显式路径句柄的宿主。故本夹具自管临时 `DZTRADER_HOME`。
+/// 显式路径句柄的宿主。故本夹具用 `ScopedHome` 自管临时 `DZTRADER_HOME`（共享 RAII，
+/// `docs/unit-test-standard.md` §5.4）。
 class DbInstrumentsTest : public ::testing::Test {
 protected:
-    std::string home_;
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string market_db_path_;
     std::string trade_db_path_;
-    std::optional<std::string> orig_home_;
     DzDatabase* db_ = nullptr;
 
     void SetUp() override {
-        home_ = dztrader::test::unique_temp_dir("dz_test_strategy_db_instruments").string();
-        std::filesystem::remove_all(home_);
-        std::filesystem::create_directories(home_ + "/db");
-        orig_home_ = dztrader::env::get("DZTRADER_HOME");
-        dztrader::env::set("DZTRADER_HOME", home_);
-        dztrader::paths::reset_for_test();
-        market_db_path_ = home_ + "/db/market.db";
-        trade_db_path_ = home_ + "/db/trade.db";
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_strategy_db_instruments");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        market_db_path_ = (db_dir / "market.db").string();
+        trade_db_path_ = (db_dir / "trade.db").string();
         (void)dztrader::tdstore::ensure_trade_db(trade_db_path_);
 
         {
             auto database = dztrader::db::Database::open(
                 dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
-                dztrader::db::td_instrument_schemas());
+                dztrader::db::market_schemas());
             database->migrate();
             auto session = database->session();
             // 插入序 (rb2605、rb2601) 与期望升序相反: 实现丢掉 ORDER BY instrument_id
@@ -70,20 +67,14 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
-        if (orig_home_) {
-            dztrader::env::set("DZTRADER_HOME", *orig_home_);
-        } else {
-            dztrader::env::unset("DZTRADER_HOME");
-        }
-        dztrader::paths::reset_for_test();
-        std::filesystem::remove_all(home_);
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
     }
 
     /// 往行情库追加合约行（生产同路径；独立连接，写完即关）
     void write_instruments(std::span<const dztrader::tdstore::InstrumentRecord> records) {
         auto database = dztrader::db::Database::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
-            dztrader::db::td_instrument_schemas());
+            dztrader::db::market_schemas());
         auto session = database->session();
         dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
     }
@@ -358,6 +349,25 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsCommaOnlyFieldsReturnsAll) {
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("rb2601", dz_resultset_get_string(rs, 0));
     dz_resultset_close(rs);
+}
+
+/// AC（#645）：合约表已迁行情库 —— 行情库缺失时查询明确失败（NULL + DB_OPEN_FAILED），
+/// 不得返回「看起来正常的空结果」。句柄本身可用（交易库在），失败只归因行情库。
+TEST_F(DbInstrumentsTest, QueryInstrumentsFailsWhenMarketDbMissing) {
+    std::error_code ec;
+    std::filesystem::remove(market_db_path_, ec);
+    ASSERT_EQ(ec.value(), 0) << ec.message();
+
+    DzResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
+    EXPECT_EQ(nullptr, rs) << "a missing market db must not masquerade as an empty result";
+    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+}
+
+/// AC（#645 的既有约定）：句柄为 NULL 是参数错误，不是数据源不可用。
+TEST_F(DbInstrumentsTest, QueryInstrumentsNullHandleIsInvalidParam) {
+    DzResultSet* rs = dz_db_query_instruments(nullptr, "rb2601", nullptr);
+    EXPECT_EQ(nullptr, rs);
+    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
 }
 
 }  // namespace

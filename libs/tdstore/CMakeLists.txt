@@ -1,5 +1,5 @@
 # ============================================================
-# dztdstore: 交易库 schema 平台自有声明 + 建库/重建门面（STATIC 库；当前 v2，ADR 0071）
+# dztdstore: 交易库 schema 平台自有声明 + 建库/重建门面（STATIC 库；当前 v3，ADR 0073/0071）
 #
 # schema 声明与建库/重建直连 SQLiteCpp（ADR 0041 决策 5）。**不依赖 DB 端口**：
 # `libs/strategy_api/src/db/`（SDK 私有 `dzsdkdb`）反向依赖本目标的 `schema_catalog.h`
