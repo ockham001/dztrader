@@ -39,7 +39,7 @@ target_include_directories(dztrader_sdk_static PRIVATE ${SDK_INTERNAL_INCLUDES})
 target_compile_definitions(dztrader_sdk_static PUBLIC DZ_API_COMPILE_STATIC)
 target_link_libraries(dztrader_sdk_static
     PRIVATE dztrading
-    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzmarketstore
+    PUBLIC strategy_api_headers dzcore dzshm dzsdkdb dztdstore dzmarketstore dzdbschema
     PUBLIC Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 
@@ -83,7 +83,7 @@ endif()
 
 target_link_libraries(dztrader_sdk
     PUBLIC strategy_api_headers
-    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzmarketstore
+    PRIVATE dztrading dzcore dzshm dzsdkdb dztdstore dzmarketstore dzdbschema
     PRIVATE Boost::boost nlohmann_json::nlohmann_json SQLiteCpp
 )
 # 安装: 动态库与示例可执行同目录 (Linux $ORIGIN rpath / Windows DLL 同目录)。
@@ -210,7 +210,8 @@ foreach(testfile ${SDK_TESTS})
         # 故在此显式编入; 不编 api.cpp（不碰 C ABI/通道）。
         target_sources(dztrader_sdk_${testname} PRIVATE
             src/td_instrument_query.cpp src/td_schema.cpp src/trading_day.cpp)
-        target_link_libraries(dztrader_sdk_${testname} PRIVATE dzsdkdb dztdstore)
+        # 合约表声明/记录类型归行情存储层（#646）：投影与编解码要它的头与类型。
+        target_link_libraries(dztrader_sdk_${testname} PRIVATE dzsdkdb dztdstore dzmarketstore)
     endif()
     if(testname IN_LIST SDK_SERIES_TESTS)
         # Debug 断言会 abort，遮蔽 EXPECT_THROW（见上方 SDK_SERIES_TESTS 注释）
@@ -228,8 +229,8 @@ foreach(testfile ${SDK_TESTS})
         # api.cpp/db_database.cpp 经 SDK 私有 DB 层查询（dzsdkdb, PUBLIC 传递 SQLiteCpp;
         # db_test 直接读库也靠它）; instruments 查询与 schema 投影在 SDK 源码内
         # （td_instrument_query.cpp / td_schema.cpp 已随上面 target_sources 编入）,
-        # 声明侧仍来自 dztdstore 的 schema_catalog.h；platform.db 交易小节声明与查找
-        # 来自 dzmarketstore（#627）。
+        # 合约表声明/记录类型在 dzmarketstore（#646），交易表声明在 dztdstore；
+        # platform.db 交易小节声明与查找也来自 dzmarketstore（#627）。
         target_link_libraries(dztrader_sdk_${testname} PRIVATE dzsdkdb dztdstore
             dzmarketstore)
     endif()

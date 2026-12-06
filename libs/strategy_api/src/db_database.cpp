@@ -69,7 +69,7 @@ const db::ResourceSchema& require_td_schema(std::string_view table) {
 }
 
 /// 全列结果 -> 业务列 + `seq`（排除声明为平台内部的列）。
-/// 哪些列不对外**单源**在 `tdstore::ColumnSchema::platform_internal`（经
+/// 哪些列不对外**单源**在 `dbschema::ColumnSchema::platform_internal`（经
 /// `db::strategy_visible_column_names` 读出），本层不维护第二份清单。
 DbQueryResult project_business_columns(std::string_view table,
                                        const db::ResourceSchema& schema,

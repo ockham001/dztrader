@@ -49,6 +49,7 @@
 #include "bench_support.h"
 
 #include <dztrader/core/this_process.h>
+#include <dztrader/dbschema/table_schema.h>
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -225,7 +226,7 @@ struct TradeSeedRow {
 }
 
 /// 由 schema 声明生成 INSERT（列清单不手抄：`tdstore` 是唯一真相源，加列时列清单自动跟上）。
-std::string build_insert_sql(const dztrader::tdstore::TableSchema& table) {
+std::string build_insert_sql(const dztrader::dbschema::TableSchema& table) {
     std::string sql = std::format("INSERT INTO \"{}\" (", table.name);
     for (size_t i = 0; i < table.columns.size(); ++i) {
         if (i > 0) {

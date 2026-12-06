@@ -9,7 +9,10 @@
  */
 #include <dztrader/marketstore/market_db.h>
 
+#include <dztrader/marketstore/instrument_schema.h>
 #include <dztrader/marketstore/trading_sessions.h>
+
+#include <dztrader/dbschema/table_schema.h>
 
 #include <sqlite3.h>
 
@@ -113,6 +116,10 @@ sqlite3* open_write(const std::filesystem::path& path, int flags) {
 /// 建表 + 播种 + 写版本。调用方负责打开与 WAL/超时。
 void build_contents(sqlite3* db, const std::filesystem::path& path) {
     try {
+        // 合约字典表：DDL 由声明机械生成（与 SDK 投影、td 写端共用同一份列清单；
+        // 声明见 instrument_schema.h）。先于小节表——它是行情域的核心元数据。
+        const std::string instruments_ddl = dbschema::build_table_ddl(instruments_schema());
+        exec(db, instruments_ddl.c_str(), "instruments schema build failed", path);
         // 小节建表与播种自带 5 s 等待超时（它们的契约，任何调用方都安全）
         create_trading_session_schema(db);
         seed_trading_sessions(db);

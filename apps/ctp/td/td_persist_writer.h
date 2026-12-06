@@ -17,7 +17,7 @@
 #include <vector>
 
 #include <dztrader/data_type.h>
-#include <dztrader/tdstore/records.h>
+#include <dztrader/marketstore/instruments.h>
 
 #include "td/td_notify_types.h"
 #include "td/td_persist_records.h"
@@ -65,13 +65,13 @@ struct PersistTask {
     } kind;
 
     /// Position / PositionRebuild / TradingAccount 用 (绝对态). TradingAccount 用单记录.
-    /// InstrumentBatch 用 `vector<InstrumentRecord>`。
+    /// InstrumentBatch 用 `vector<marketstore::InstrumentRecord>`。
     /// NSDMI: FlushSignal 等不带 data 的 Kind 默认构造 (variant 第一个 alternative).
     std::variant<OrderRecord,
                  TradeRecord,
                  std::vector<DzPositionInfo>,
                  DzTradingAccount,
-                 std::vector<tdstore::InstrumentRecord>>
+                 std::vector<marketstore::InstrumentRecord>>
         data = {};
 
     /// PositionRebuild / FlushSignal 用: 目标账户.
@@ -189,8 +189,8 @@ private:
     bool try_open();
     /// 交易写入者建连: tdstore 建库门面 (缺失补建 / 旧版本/损坏改名重建) + 打开 + PRAGMA.
     void open_trade_database();
-    /// 行情写入者建连: 只打开**既有** market.db, 不建库/不改名重建 (ADR 0073 决策 4);
-    /// 幂等自愈合约表 (临时桥, #646 收口后由 master 建库期建出).
+    /// 行情写入者建连: 只打开**既有** market.db, 不建库/不改名重建 (ADR 0073 决策 4).
+    /// 合约表由 master 建库期按同一份声明建出 (#646), 写入者不再自愈建表.
     void open_market_database();
     void close_connection();
     void reset_statements();

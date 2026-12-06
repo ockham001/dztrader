@@ -132,7 +132,10 @@ add_executable(dztd_ctp
     common/trading_calendar.cpp
 )
 target_include_directories(dztd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(dztd_ctp PRIVATE dzlog dzshm dzcore dztdstore dzplatform_headers dztd_ctp_api)
+# dzmarketstore：#646 起合约字典的记录类型/写端契约/表声明归行情存储层（行情写入者与
+# td_ctp_mapping 的 to_instrument_record 都用它）。
+target_link_libraries(dztd_ctp PRIVATE dzlog dzshm dzcore dztdstore dzmarketstore
+    dzplatform_headers dztd_ctp_api)
 if(WIN32)
     target_compile_definitions(dztd_ctp PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0602)
 endif()
@@ -267,12 +270,12 @@ foreach(testfile ${TD_CTP_TESTS})
        testname STREQUAL "td_exchange_parse_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_position.cpp)
     endif()
-    # td_ctp_mapping_test 需要 td_ctp_mapping.cpp (to_instrument_record 返回 tdstore 记录)
+    # td_ctp_mapping_test 需要 td_ctp_mapping.cpp (to_instrument_record 返回行情库记录)
     # + td_position.cpp (#578: to_instrument_brief 的交易所白名单复用 parse_exchange_id)
-    # 仅依赖 CTP 头 struct 定义, 不链接 .lib; 但 tdstore 记录/migration 需链 dztdstore
+    # 仅依赖 CTP 头 struct 定义, 不链接 .lib; 记录类型与写端契约归行情存储层 (#646)
     if(testname STREQUAL "td_ctp_mapping_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_ctp_mapping.cpp td/td_position.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # td_config_commit_test 需要 td_config_commit.cpp（配置原子提交时序: 拍平必须在保存
     # 成功之后，#579 / ADR 0068 决策 4/12）
@@ -292,7 +295,8 @@ foreach(testfile ${TD_CTP_TESTS})
     if(testname STREQUAL "td_order_plan_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_ctp_mapping.cpp
             td/td_position.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dztd_ctp_api)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore
+            dztd_ctp_api)
     endif()
     # td_risk_gate_test 需要 td_risk_gate.cpp (纯逻辑, 不依赖 CTP)
     if(testname STREQUAL "td_risk_gate_test")
@@ -317,7 +321,7 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE td/td_day_load.cpp
             td/td_account_session_pure.cpp
             td/td_persist_writer.cpp td/td_persist_rows.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # td_login_finalize_test 需要 td_login_finalize.cpp (登录收尾状态机纯逻辑, 无 CTP 依赖)
     if(testname STREQUAL "td_login_finalize_test")
@@ -339,7 +343,7 @@ foreach(testfile ${TD_CTP_TESTS})
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_persist_writer.cpp td/td_persist_rows.cpp td/td_report_filter.cpp
             td/td_day_load.cpp td/td_account_session_pure.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dztrading)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore dztrading)
     endif()
     # td_position_lifecycle_test 需要**真实的 AccountSession**：持仓快照生命周期的决策点
     # 在 on_rsp_qry_investor_position → apply_position_query 里，只链 Writer 的目标测不到。

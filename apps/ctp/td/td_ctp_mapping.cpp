@@ -497,7 +497,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
 }
 
 // ============================================================================
-// to_instrument_record: CTP InstrumentField -> tdstore::InstrumentRecord
+// to_instrument_record: CTP InstrumentField -> marketstore::InstrumentRecord
 // ============================================================================
 
 namespace {
@@ -599,8 +599,8 @@ int32_t product_class_from_ctp(TThostFtdcProductClassType pc) noexcept {
     }
 }
 
-tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept {
-    tdstore::InstrumentRecord r{};
+marketstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept {
+    marketstore::InstrumentRecord r{};
     r.instrument_id = platform_instrument_id(f.InstrumentID, f.ExchangeID);
     r.exchange_id = f.ExchangeID;
     r.instrument_name = dztrader::to_utf8_from_gbk(f.InstrumentName);

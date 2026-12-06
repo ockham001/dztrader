@@ -1,16 +1,18 @@
 # ============================================================
 # dztdstore: 交易库 schema 平台自有声明 + 建库/重建门面（STATIC 库；当前 v3，ADR 0073/0071）
 #
-# schema 声明与建库/重建直连 SQLiteCpp（ADR 0041 决策 5）。**不依赖 DB 端口**：
-# `libs/strategy_api/src/db/`（SDK 私有 `dzsdkdb`）反向依赖本目标的 `schema_catalog.h`
-# 做投影，依赖方向是 SDK DB 层 → 平台声明，平台侧因此拿不到端口/驱动（ADR 0044 决策 1）。
-# 本目标只被 SDK 与 master 使用。
+# schema 声明与建库/重建直连 SQLiteCpp（ADR 0041 决策 5）。表的声明类型与 DDL/upsert SQL
+# 生成在 `dzdbschema`（与 `dzmarketstore` 共用一份通用实现，#646）；本库只声明交易库的
+# 四张表。**不依赖 DB 端口**：`libs/strategy_api/src/db/`（SDK 私有 `dzsdkdb`）反向依赖
+# 本目标的 `schema_catalog.h` 做投影，依赖方向是 SDK DB 层 → 平台声明，平台侧因此拿不到
+# 端口/驱动（ADR 0044 决策 1）。本目标只被 SDK 与 master 使用。
 # ============================================================
 add_library(dztdstore STATIC)
 file(GLOB TDSTORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 target_sources(dztdstore PRIVATE ${TDSTORE_SOURCES})
 target_include_directories(dztdstore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(dztdstore
+    PUBLIC dzdbschema
     PUBLIC dzcore
     PUBLIC SQLiteCpp
 )

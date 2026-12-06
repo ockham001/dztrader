@@ -1087,9 +1087,9 @@ protected:
         return {};
     }
 
-    /// AC(#642) 行情库建库断言: `market.db` 在 master 启动期由 `ensure_market_db` 建出,
+    /// AC(#642/#646) 行情库建库断言: `market.db` 在 master 启动期由 `ensure_market_db` 建出,
     /// 与 `paths::trade_db()` / `platform_db()` 同级, `journal_mode=wal`,
-    /// `user_version == kMarketSchemaVersion`, 三张交易小节表齐全且种子齐备。
+    /// `user_version == kMarketSchemaVersion`, 四张表（合约字典 + 三张交易小节表）齐全且种子齐备。
     /// 返回空串 = 通过, 否则为失败描述。
     std::string check_market_db() {
         // 单一真相源: 路径取自产品函数, 不手拼 db/market.db
@@ -1114,9 +1114,9 @@ protected:
                 return "schema version " + std::to_string(version) +
                        " != " + std::to_string(marketstore::kMarketSchemaVersion);
             }
-            // 三张小节表 + 种子 (90 品种 + 3 交易所默认)
-            for (const char* table :
-                 {"trading_sessions", "trading_session_segments", "auction_windows"}) {
+            // 四张表：合约字典（#646 从交易库迁入）+ 三张小节表
+            for (const char* table : {"instruments", "trading_sessions", "trading_session_segments",
+                                      "auction_windows"}) {
                 SQLite::Statement stmt(
                     db, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?");
                 stmt.bind(1, std::string(table));

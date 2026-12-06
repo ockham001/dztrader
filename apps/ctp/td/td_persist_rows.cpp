@@ -1,24 +1,14 @@
 #include "td/td_persist_rows.h"
 
-#include <cmath>
-#include <cstddef>
 #include <cstdint>
-#include <ctime>
-#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
-#include <spdlog/spdlog.h>
 
 #include <SQLiteCpp/Statement.h>
-
-#include <dztrader/core/exchange.h>   // is_cn_futures（instrument_id 命名空间守卫）
-#include <dztrader/data_type.h>       // DZ_OPTION_*
-#include <dztrader/date_time/date.h>  // Date（DzDate -> YYYY-MM-DD）
-#include <dztrader/tdstore/records.h>
 
 namespace dztrader::ctp {
 
@@ -172,145 +162,6 @@ void bind_trading_account(SQLite::Statement& stmt,
     stmt.bind(":seq", static_cast<int64_t>(r.seq));
     stmt.bind(":gateway", std::string(gateway));
     stmt.bind(":ext", std::string("{}"));  // ext: 暂无柜台扩展字段
-}
-
-namespace {
-
-/// `DzInstrumentId` 容量 88 字节，可用 87（含 NUL 之外）；超长写端拒行而不截断
-/// （截断会改掉订单归属的合约，ADR 0071 Consequences）。
-constexpr std::size_t kMaxInstrumentIdBytes = 87;
-
-/// B 类哨兵（契约 instrument §4.1）：`DzDate` 的 NA（<=0）绝不落 1970-01-01。
-constexpr std::string_view kListDateNa = "1900-01-01";
-constexpr std::string_view kLastTradeDateNa = "9999-12-31";
-
-std::string format_date_dash(int32_t days) {
-    dztrader::Date d{days};
-    return std::format("{:04d}-{:02d}-{:02d}", d.year(), d.month(), d.day());
-}
-
-std::string date_text_or_sentinel(int32_t days, std::string_view sentinel) {
-    if (days <= 0) {
-        return std::string(sentinel);
-    }
-    return format_date_dash(days);
-}
-
-/// epoch ms -> UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`；契约 §4 的 `updated_at` 表示）。
-std::string format_utc_iso8601(int64_t epoch_ms) {
-    const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &seconds);
-#else
-    gmtime_r(&seconds, &tm);
-#endif
-    return std::format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", tm.tm_year + 1900,
-                       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-}
-
-/// 写端契约校验（契约 instrument §4.1 A 类 + §9）：返回空 = 通过；非空 = 拒绝原因短码
-/// （枚举式，无空格/无组合文本，日志里按 k=v 输出）。顺序即检查优先级。
-const char* instrument_rejection_reason(const tdstore::InstrumentRecord& r,
-                                        std::string_view gateway) noexcept {
-    if (r.instrument_id.empty()) {
-        return "empty_instrument_id";
-    }
-    if (r.instrument_id.size() > kMaxInstrumentIdBytes) {
-        return "instrument_id_too_long";
-    }
-    if (r.exchange_id.empty()) {
-        return "empty_exchange_id";
-    }
-    if (r.product_class.empty()) {
-        return "empty_product_class";
-    }
-    if (!is_known_product_class(r.product_class)) {
-        return "product_class_outside_dictionary";
-    }
-    if (!(r.contract_size > 0) || !std::isfinite(r.contract_size)) {
-        return "invalid_contract_size";
-    }
-    if (!(r.step_size > 0) || !std::isfinite(r.step_size)) {
-        return "invalid_step_size";
-    }
-    if (!(r.price_tick > 0) || !std::isfinite(r.price_tick)) {
-        return "invalid_price_tick";
-    }
-    if (r.option_type != 0 && r.option_type != DZ_OPTION_CALL && r.option_type != DZ_OPTION_PUT) {
-        return "invalid_option_type";
-    }
-    if (r.updated_at <= 0) {
-        return "invalid_updated_at";
-    }
-    if (gateway.empty()) {
-        return "empty_gateway";
-    }
-    // 身份守卫（ADR 0071 决策 2）：命名空间判定与 ID 构造必须同源，不一致 = 撞车风险。
-    const bool has_suffix = r.instrument_id.find('.') != std::string::npos;
-    const bool cn_futures = dztrader::is_cn_futures(r.exchange_id);
-    if (cn_futures && has_suffix) {
-        return "namespace_mismatch_cn_futures_has_suffix";
-    }
-    if (!cn_futures && !has_suffix) {
-        return "namespace_mismatch_non_cn_futures_no_suffix";
-    }
-    return nullptr;
-}
-
-}  // namespace
-
-bool bind_instrument(SQLite::Statement& stmt,
-                     const tdstore::InstrumentRecord& r,
-                     std::string_view gateway) {
-    if (const char* reason = instrument_rejection_reason(r, gateway)) {
-        // 每行一条 ERROR：拒绝是数据质量事件，静默跳过会让「合约表少了行」无从追查。
-        // 身份守卫漏注册交易所时（前缀/后缀一致性被破坏）这里也是唯一的可观察出口。
-        SPDLOG_ERROR("instrument row rejected | instrument={} exchange={} reason={}",
-                     r.instrument_id, r.exchange_id, reason);
-        return false;
-    }
-
-    const bool is_option = r.option_type != 0;
-    stmt.bind(":instrument_id", r.instrument_id);
-    stmt.bind(":exchange_id", r.exchange_id);
-    if (r.instrument_name.empty()) {
-        stmt.bind(":instrument_name");  // C 类：空串 = 不适用 -> NULL（禁止空串）
-    } else {
-        stmt.bind(":instrument_name", r.instrument_name);
-    }
-    stmt.bind(":product_class", r.product_class);
-    if (r.product_id.empty()) {
-        stmt.bind(":product_id");  // C 类：NULL
-    } else {
-        stmt.bind(":product_id", r.product_id);
-    }
-    stmt.bind(":contract_size", r.contract_size);
-    stmt.bind(":step_size", r.step_size);
-    stmt.bind(":price_tick", r.price_tick);
-    stmt.bind(":list_date", date_text_or_sentinel(r.list_date, kListDateNa));
-    stmt.bind(":last_trade_date", date_text_or_sentinel(r.last_trade_date, kLastTradeDateNa));
-    if (!is_option) {
-        // 非期权行的三个期权列恒 NULL（柜台给值也丢弃，契约 §4.1/§9）。
-        stmt.bind(":option_type");
-        stmt.bind(":option_strike");
-        stmt.bind(":underlying_id");
-    } else {
-        stmt.bind(":option_type", std::string(r.option_type == DZ_OPTION_CALL ? "call" : "put"));
-        if (r.option_strike > 0) {
-            stmt.bind(":option_strike", r.option_strike);
-        } else {
-            stmt.bind(":option_strike");  // C 类：无值 -> NULL
-        }
-        if (r.underlying_id.empty()) {
-            stmt.bind(":underlying_id");  // C 类：NULL
-        } else {
-            stmt.bind(":underlying_id", r.underlying_id);
-        }
-    }
-    stmt.bind(":updated_at", format_utc_iso8601(r.updated_at));
-    stmt.bind(":gateway", std::string(gateway));
-    return true;
 }
 
 }  // namespace dztrader::ctp

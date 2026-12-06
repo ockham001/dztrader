@@ -3,9 +3,9 @@
 本契约规定合约信息的**查询化通路**。
 
 合约静态数据**不再走帧推送**：`DZ_FRAME_TD_INSTRUMENT` 与 `DzInstrumentInfo`/`DzInstrumentLeg`/`DzInstrumentExt`/`DzInstrumentTickTier`
-已全链路删除、帧号释放（ADR 0011）；静态数据一律经**交易库（`trade.db`）** `instruments` 表查询（`dz_db_query_instruments`）。
-类型层真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）、
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`tdstore::schema_catalog`，交易库 schema v2：`instruments` 表声明随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建）。总则见《帧契约：通用规则》。
+已全链路删除、帧号释放（ADR 0011）；静态数据一律经**行情库（`market.db`）** `instruments` 表查询（`dz_db_query_instruments`）。
+类型层真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`，写端契约/行绑定）、
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；`instruments` 表 15 列随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建，归属行情存储层随 #646 落地）。总则见《帧契约：通用规则》。
 
 **实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；`dz_db_open_default` 懒打开、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口）。
 
@@ -31,10 +31,10 @@
 
 ## 4. instruments 表字段（15 列）
 
-真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）与
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`instruments_schema()` 声明；交易库 schema 版本号
+真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`）与
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；行情库 schema 版本号
 （SQLite `PRAGMA` 的 user_version）为 **2**；**无迁移链**——版本不符即旧库改名重建、旧 dev 库直接丢弃，
-ADR 0041 决策 5 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
+ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 15 列全部为物理列、**零 `ext`**；其中 `gateway` 是平台内部列（`platform_internal`），承诺列 **14 个**（§7）。
 
 | 列 | SQLite 类型 | 约束 | 来源与填值 |
@@ -145,9 +145,10 @@ DzResultSet* dz_db_query_instruments(DzDatabase* db, const char* instrument_id, 
 这是 ingest 的既有语义，不是默认库入口提前打开。交易库固定本地
 SQLite，`database.json` 不再承担交易数据后端选择（其交易段失效）。SDK 内部 ingest（水位装载/断档回补）在
 库打开失败后按退避窗口（默认 1s）重试：窗口内视为库不可用（降级不过滤、不再发起连接），窗口过后重试。
-查询走 SDK 私有 DB 层（`libs/strategy_api/src/db/`）→ `tdstore::query_instruments`，结果映射为
-`DzResultSet`。列名/列序单源仍是 `libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（平台自有声明），
-SDK 侧只做投影（ADR 0044 决策 1）。
+查询走 SDK 私有实现（`libs/strategy_api/src/td_instrument_query.cpp`）→ SDK 私有 DB 层，结果映射为
+`DzResultSet`。列名/列序单源是**行情存储层**的表声明
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（#646 起合约表不再属于交易存储层），
+SDK 侧只做投影（ADR 0044 决策 2/4）。
 
 | 参数 | 语义 |
 |------|------|
@@ -172,7 +173,7 @@ SDK 侧只做投影（ADR 0044 决策 1）。
 **查询量级提示**：全表查询（`instrument_id` 为 NULL/空串）在万级行下约 10²ms / 10¹MB 量级（含全部 14 列）；
 建议按 `instrument_id` 精确查询或仅请求必需 `fields`（合约表为登录期全量 upsert，行数随在役合约增长）。
 
-`fields` 白名单（声明序，共 14；与 `tdstore::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
+`fields` 白名单（声明序，共 14；与 `strategy_api_internal::instrument_promised_fields()` 一致，`libs/strategy_api/src/td_instrument_query.h`——SDK 私有实现头，不属公开 include 面）：
 
 `instrument_id`, `exchange_id`, `instrument_name`, `product_class`, `product_id`, `contract_size`,
 `step_size`, `price_tick`, `list_date`, `last_trade_date`, `option_type`, `option_strike`, `underlying_id`,

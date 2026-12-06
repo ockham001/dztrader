@@ -1,17 +1,24 @@
 # ============================================================
 # dzmarketstore：行情库（market.db）的共享存储层（STATIC 库）
 #
-# 职责：交易小节 / 集合竞价三表的 schema **唯一**定义 + 内置种子（90 期货品种 + 3 交易所
-# 默认）+ 只读查找，以及 `market.db` 的建库门面 `ensure_market_db()`（WAL / 版本 /
-# 改名重建）。写端 = master 启动期建库（#642）；读端 = 策略 SDK
-# （`libs/strategy_api/src/trading_sessions.cpp`，库路径切换在 #650）。两端必须共用同一份
-# 表名/列名/查找规则，所以单独成库而不是塞进任一 app——与 `dztdstore` / `dzsysmonstore`
-# 同一条纪律。
+# 职责：行情库四张表的 schema **唯一**定义 —— `instruments` 合约字典（声明 + 记录类型 +
+# 写端契约校验/行绑定，`instruments.h` / `instrument_schema.h`）+ 交易小节三表
+# （`trading_sessions.h`：schema / 内置种子 / 只读查找）——以及 `market.db` 的建库门面
+# `ensure_market_db()`（WAL / 版本 / 改名重建）。写端 = master 建库期 + td 行情写入者；
+# 读端 = 策略 SDK（`libs/strategy_api/src/trading_sessions.cpp`、`td_instrument_query.cpp`）。
+# 两端必须共用同一份表名/列名/校验规则，所以单独成库而不是塞进任一 app——与 `dztdstore` /
+# `dzsysmonstore` 同一条纪律。
 #
-# 后续票（#646）把 `instruments` 的声明与类型迁入本库，届时行情库 schema 版本升到 2。
+# #646 起 `instruments` 的声明、`InstrumentRecord` 与写端契约从 `dztdstore` / td 持久化代码
+# 整体迁入本库：行情表不再属于交易域（ADR 0073 决策 1）。表声明用 `dzdbschema` 的通用类型
+# 表达（建表 DDL / upsert SQL / 策略可见列都由那份声明机械生成，不另写第二份列清单）。
 #
-# 依赖方向：sqlite3 C API（错误用 std::runtime_error 携带 sqlite 原文）；**不**依赖 SDK 私有
-# DB 端口（ADR 0044 决策 1），也不依赖 dzcore / 任何 apps/ 代码。
+# 依赖方向：
+# - `dzdbschema`：通用表声明 + DDL/upsert SQL 生成（零第三方依赖）；
+# - `dzcore`：写端契约要用的交易所注册表（`is_cn_futures`，instrument_id 命名空间守卫的
+#   单一真相源）与平台日志；`dzcore` 同时传递 `strategy_api_headers`（`DzDate`/`DzOptionType`）；
+# - SQLite3（C API，建库门面与小节查找）+ SQLiteCpp（合约表的命名参数行绑定）。
+# **不**依赖 SDK 私有 DB 端口（ADR 0044 决策 1），也不依赖任何 apps/ 代码。
 # ============================================================
 add_library(dzmarketstore STATIC)
 file(GLOB MARKETSTORE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
@@ -25,7 +32,15 @@ find_package(SQLite3 REQUIRED)
 find_path(SQLITE3_INCLUDE_DIR NAMES sqlite3.h REQUIRED)
 target_include_directories(dzmarketstore PUBLIC ${SQLITE3_INCLUDE_DIR})
 target_link_libraries(dzmarketstore
+    PUBLIC dzdbschema
+    # dzcore：写端契约要用的交易所注册表与平台日期类型（其 include 面经 dzcore 传递；
+    # 与 dztdstore / dzsysmonstore 同一条链路约定）。
+    PUBLIC dzcore
     PUBLIC SQLite::SQLite3
+    # SQLiteCpp：`bind_instrument` 的公开签名收 `SQLite::Statement&`，消费方需要完整类型。
+    PUBLIC SQLiteCpp
+    # spdlog：仅在实现里记拒行 ERROR，不进公开头。
+    PRIVATE spdlog::spdlog
 )
 if(WIN32)
     target_compile_definitions(dzmarketstore PUBLIC _CRT_SECURE_NO_WARNINGS)
@@ -43,9 +58,8 @@ foreach(testfile ${MARKETSTORE_TESTS})
     dz_add_test(dzmarketstore_${testname}
         SOURCES ${testfile} tests/test_main.cpp
         LABELS fast)
-    # dztest_support 之所以能给叶子库测试链：它是 INTERFACE target、只 target_include_directories
-    # （见 libs/core/CMakeLists.txt），只提供 libs/core/tests 的 include 路径，不含任何链接依赖
-    # ——不会把 dzcore 的 Boost::process PUBLIC 依赖拖进本库测试（#633 C6）。
+    # dztest_support 是 INTERFACE target、只 target_include_directories（见 libs/core/CMakeLists.txt），
+    # 只提供 libs/core/tests 的 include 路径，不含任何链接依赖。
     target_link_libraries(dzmarketstore_${testname} PRIVATE
         dzmarketstore dztest_support GTest::gtest)
 endforeach()

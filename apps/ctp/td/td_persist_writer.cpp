@@ -18,7 +18,11 @@
 
 #include <spdlog/spdlog.h>
 
-#include <dztrader/date_time/date_time.h>  // Date (DzDate 距纪元天数 -> YYYYMMDD)
+#include <dztrader/date_time/date_time.h>            // Date (DzDate 距纪元天数 -> YYYYMMDD)
+#include <dztrader/dbschema/table_schema.h>          // build_upsert_sql（表声明 -> SQL）
+#include <dztrader/marketstore/instrument_schema.h>  // instruments_schema()
+#include <dztrader/marketstore/instruments.h>        // bind_instrument
+#include <dztrader/marketstore/market_db.h>          // kMarketSchemaVersion
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -535,10 +539,11 @@ void PersistWriter::apply_market_task(PersistTask& task) {
             // = 该行必须拒绝（A 类缺失 / 身份守卫 / 超长等，函数内已记 ERROR）。拒行是
             // 逐行的：同批其余合法行照常写入，不能因为一行坏数据回滚整批。
             SQLite::Statement& stmt = market_statement_for(PersistTask::Kind::InstrumentBatch);
-            for (const auto& record : std::get<std::vector<tdstore::InstrumentRecord>>(task.data)) {
+            for (const auto& record :
+                 std::get<std::vector<marketstore::InstrumentRecord>>(task.data)) {
                 stmt.reset();
                 stmt.clearBindings();
-                if (!bind_instrument(stmt, record, gateway_)) {
+                if (!marketstore::bind_instrument(stmt, record, gateway_)) {
                     continue;
                 }
                 stmt.exec();
@@ -676,20 +681,20 @@ void PersistWriter::open_market_database() {
         throw std::runtime_error(
             std::format("market db journal mode is not wal | mode={}", journal_mode));
     }
-    // 探测版本：master 建库必写 user_version；0 = 不是平台建出的行情库，不往里写
-    // （ADR 0073 决策 4「dzweb 与 td 只探测不重建」）。版本相等校验归 master 与读端
-    // （#644/#646）：写入者只需要「这是行情库、要写的表在」。
+    // 探测版本：master 建库必写 user_version，且必须等于当前行情库 schema 版本。
+    // #646 起写入者**不再自愈建表**（合约表由 master 建库期建出），因此不能再像临时桥
+    // 时期那样接受任意 >0 版本——旧版本库缺表/缺列会让语句准备反复失败。版本不符按可重试
+    // 错误降级，等 master 重建/升级后按路径重连（ADR 0073 决策 4：只有 master 能重建）。
     const int64_t version = db->execAndGet("PRAGMA user_version").getInt64();
-    if (version <= 0) {
+    if (version != marketstore::kMarketSchemaVersion) {
         throw std::runtime_error(std::format(
-            "market db schema version missing | path={} version={}", db_path_, version));
+            "market db schema version mismatch (master rebuilds it) | path={} version={} "
+            "expected={}",
+            db_path_, version, marketstore::kMarketSchemaVersion));
     }
-    // 临时桥（#646 收口）：合约表的建表目前仍由本写入者在建连时幂等自愈——master 的
-    // `ensure_market_db` 在本票之前只建三张小节表。声明仍在 tdstore（唯一真相源），
-    // `build_table_ddl` 与交易库建库共用同一份声明。**不建库、不改名重建**，只补齐本
-    // 写入者要写的表；#646 把 instruments 声明迁入 marketstore、由 master 建库期建出后，
-    // 本段删除。
-    db->exec(tdstore::build_table_ddl(tdstore::instruments_schema()));
+    // 合约表由 master 建库期按同一份声明建出（#646 收口：声明已迁入行情存储层，
+    // `ensure_market_db` 建出表与索引）；本写入者**不建库、不改名重建、不自愈建表**
+    // （ADR 0073 决策 4：多写入者文件只有 master 能改名重建）。
     db_ = std::move(db);
 }
 
@@ -740,19 +745,19 @@ SQLite::Statement& PersistWriter::trade_statement_for(PersistTask::Kind kind) {
     switch (kind) {
         case PersistTask::Kind::Order:
             slot = &stmt_order_;
-            sql = tdstore::build_upsert_sql(tdstore::orders_schema());
+            sql = dbschema::build_upsert_sql(tdstore::orders_schema());
             break;
         case PersistTask::Kind::Trade:
             slot = &stmt_trade_;
-            sql = tdstore::build_upsert_sql(tdstore::trades_schema());
+            sql = dbschema::build_upsert_sql(tdstore::trades_schema());
             break;
         case PersistTask::Kind::Position:
             slot = &stmt_position_;
-            sql = tdstore::build_upsert_sql(tdstore::positions_schema());
+            sql = dbschema::build_upsert_sql(tdstore::positions_schema());
             break;
         case PersistTask::Kind::TradingAccount:
             slot = &stmt_trading_account_;
-            sql = tdstore::build_upsert_sql(tdstore::trading_accounts_schema());
+            sql = dbschema::build_upsert_sql(tdstore::trading_accounts_schema());
             break;
         case PersistTask::Kind::InstrumentBatch:
             // 合约表不属于交易写入者的语句映射（#643 / ADR 0073 决策 6：只留行情侧一份）。
@@ -776,7 +781,7 @@ SQLite::Statement& PersistWriter::market_statement_for(PersistTask::Kind kind) {
     }
     if (!stmt_instrument_) {
         stmt_instrument_ = std::make_unique<SQLite::Statement>(
-            *db_, tdstore::build_upsert_sql(tdstore::instruments_schema()));
+            *db_, dbschema::build_upsert_sql(marketstore::instruments_schema()));
     }
     return *stmt_instrument_;
 }

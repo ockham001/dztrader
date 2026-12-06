@@ -1,6 +1,6 @@
 /**
  * @file market_db_test.cpp
- * @brief 行情库（market.db）建库门面：WAL、三态（新建/已存在/改名重建）、小节播种
+ * @brief 行情库（market.db）建库门面：WAL、三态（新建/已存在/改名重建）、四张表、小节播种
  *
  * 用真 SQLite 临时库（不是 mock）：本门面的全部价值就是「库文件的物理形态」——
  * `PRAGMA journal_mode` / `user_version` / sqlite_master / 种子行数，断言只针对这些
@@ -98,7 +98,7 @@ protected:
 // 新建
 // ============================================================
 
-TEST_F(MarketDbTest, FirstStartCreatesWalDbWithThreeTablesAndSeed) {
+TEST_F(MarketDbTest, FirstStartCreatesWalDbWithAllTablesAndSeed) {
     const MarketDbInitReport report = ensure_market_db(path_);
     EXPECT_EQ(report.status, MarketDbInitReport::Status::Created);
     EXPECT_TRUE(report.backup_path.empty());
@@ -108,6 +108,24 @@ TEST_F(MarketDbTest, FirstStartCreatesWalDbWithThreeTablesAndSeed) {
     EXPECT_EQ(journal_mode(), "wal");
     // AC：schema 版本从 1 起
     EXPECT_EQ(user_version(), kMarketSchemaVersion);
+
+    // AC（#646）：合约字典表与 4 个单列索引一并建出（声明 = 行情存储层单源）
+    EXPECT_TRUE(table_exists("instruments"));
+    {
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
+        ASSERT_TRUE(db.ok());
+        EXPECT_EQ(
+            query_scalar(db.get(), "SELECT COUNT(*) FROM pragma_table_info('instruments')").integer,
+            15);
+        EXPECT_EQ(query_scalar(db.get(),
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                               "('idx_instruments_list_date','idx_instruments_product_id',"
+                               "'idx_instruments_underlying_id','idx_instruments_product_class')")
+                      .integer,
+                  4);
+        // 合约表默认是空表（`sync_instruments` 默认关闭）：库与表必须存在、数据可以没有。
+        EXPECT_EQ(query_scalar(db.get(), "SELECT COUNT(*) FROM instruments").integer, 0);
+    }
 
     // AC：三张 session 表已建出
     EXPECT_TRUE(table_exists("trading_sessions"));
@@ -152,13 +170,37 @@ TEST_F(MarketDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         ASSERT_TRUE(db.ok());
-        ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=1"), SQLITE_OK);
+        ASSERT_EQ(
+            exec_sql(db.get(), std::format("PRAGMA user_version={}", kMarketSchemaVersion).c_str()),
+            SQLITE_OK);
     }
     const MarketDbInitReport report = ensure_market_db(path_);
     EXPECT_EQ(report.status, MarketDbInitReport::Status::Existing);
+    EXPECT_TRUE(table_exists("instruments"));
     EXPECT_TRUE(table_exists("trading_sessions"));
     EXPECT_TRUE(table_exists("trading_session_segments"));
     EXPECT_TRUE(table_exists("auction_windows"));
+}
+
+/// 版本一致但**合约表被手工删掉**：幂等建表自愈补建（不触发整体重建，数据不丢）
+TEST_F(MarketDbTest, MissingInstrumentsTableInCurrentVersionDbIsSelfHealed) {
+    (void)ensure_market_db(path_);
+    {
+        SqliteDb db(path_, SQLITE_OPEN_READWRITE);
+        ASSERT_TRUE(db.ok());
+        ASSERT_EQ(exec_sql(db.get(), "DROP TABLE instruments"), SQLITE_OK);
+    }
+    ASSERT_FALSE(table_exists("instruments"));
+
+    const MarketDbInitReport report = ensure_market_db(path_);
+    EXPECT_EQ(report.status, MarketDbInitReport::Status::Existing);
+    EXPECT_TRUE(table_exists("instruments"));
+    // 小节种子不被这次自愈影响（版本一致时只补缺失，不重播）
+    SqliteDb db(path_, SQLITE_OPEN_READONLY);
+    ASSERT_TRUE(db.ok());
+    EXPECT_EQ(
+        query_count(db.get(), "SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"),
+        90);
 }
 
 /// 已存在库二次启动只补缺失 key，用户手改的行保持不动（ADR 0071 决策 6）
@@ -230,6 +272,38 @@ TEST_F(MarketDbTest, OldSchemaVersionIsRenamedAndRebuilt) {
     EXPECT_FALSE(table_exists("stg_legacy"));
 }
 
+/// AC（#646）：行情库 schema 版本从 1 升到 2——v1 旧库（只有三张交易小节表）按
+/// 「改名保留 + 新建」处理，新库带合约表与 4 个索引，旧库内容原样留在备份里。
+TEST_F(MarketDbTest, OldV1DatabaseIsRenamedAndRebuiltWithInstrumentsTable) {
+    {
+        SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+        ASSERT_TRUE(db.ok());
+        ASSERT_EQ(exec_sql(db.get(), "CREATE TABLE stg_v1_marker (id INTEGER PRIMARY KEY)"),
+                  SQLITE_OK);
+        ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=1"), SQLITE_OK);
+    }
+    const MarketDbInitReport report = ensure_market_db(path_);
+    EXPECT_EQ(report.status, MarketDbInitReport::Status::Rebuilt);
+    EXPECT_EQ(report.previous_version, 1);
+    EXPECT_EQ(report.rebuild_reason, "schema_version_mismatch");
+    ASSERT_FALSE(report.backup_path.empty());
+    ASSERT_TRUE(std::filesystem::exists(report.backup_path));
+
+    EXPECT_EQ(user_version(), 2);
+    EXPECT_TRUE(table_exists("instruments"));
+    EXPECT_FALSE(table_exists("stg_v1_marker"));
+    {
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
+        ASSERT_TRUE(db.ok());
+        EXPECT_EQ(query_scalar(db.get(),
+                               "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN "
+                               "('idx_instruments_list_date','idx_instruments_product_id',"
+                               "'idx_instruments_underlying_id','idx_instruments_product_class')")
+                      .integer,
+                  4);
+    }
+}
+
 /// 备份文件名不与已有文件冲突。
 ///
 /// 确定性构造：把**当前秒附近的整个候选名窗口**都占住（`<path>.old-<ts>` 及其
@@ -267,7 +341,7 @@ TEST_F(MarketDbTest, BackupNameDoesNotCollideWithExistingFiles) {
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         ASSERT_TRUE(db.ok());
-        ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=2"), SQLITE_OK);
+        ASSERT_EQ(exec_sql(db.get(), "PRAGMA user_version=1"), SQLITE_OK);
     }
 
     const MarketDbInitReport report = ensure_market_db(path_);

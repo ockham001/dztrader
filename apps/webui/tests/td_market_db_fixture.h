@@ -5,14 +5,13 @@
  * @file td_market_db_fixture.h
  * @brief webui TD 读路径测试的**行情库**夹具（#644 双库读）：建真库 + 写合约行。
  *
- * 为什么必须只有一份：`market.db` 的形态（WAL / `user_version` / 表集）由 master 的建库
- * 门面 `marketstore::ensure_market_db` 决定，合约表 DDL 由 `tdstore` 的单源声明决定；
- * 三个列表查询的测试各抄一份 DDL 时，schema 漂移只会让抄得最晚的那份失败
- * （与 `td_order_row_writer.h` 同一条纪律，`docs/unit-test-standard.md` §5.4）。
+ * 为什么必须只有一份：`market.db` 的形态（WAL / `user_version` / 四张表）由 master 的建库
+ * 门面 `marketstore::ensure_market_db` 决定，合约表的声明与 DDL 由行情存储层单源提供
+ * （`marketstore::instruments_schema()`）；三个列表查询的测试各抄一份 DDL 时，schema 漂移
+ * 只会让抄得最晚的那份失败（与 `td_order_row_writer.h` 同一条纪律，
+ * `docs/unit-test-standard.md` §5.4）。
  *
- * **合约表暂由 td 行情写入者的临时桥建出**（`tdstore::build_table_ddl(instruments_schema())`）：
- * master 的 `ensure_market_db` 在 #646 之前只建三张小节表。该桥的收口票是 #646，届时本
- * 文件删掉这一句（`ensure_market_db` 会自己建出合约表）。
+ * #646 起 `ensure_market_db` 连合约表与 4 个索引一起建出，夹具不再自己补建表。
  *
  * **header-only**：`apps/webui/CMakeLists.txt` 为 `tests/` 下每个测试源文件建一个 target，
  * 没有共享测试库（与 `td_order_row_writer.h` 同一条既有做法）。
@@ -21,7 +20,6 @@
 #include "td_read_db.h"
 
 #include <dztrader/marketstore/market_db.h>
-#include <dztrader/tdstore/schema_catalog.h>
 #include <sqlite3.h>
 
 #include <exception>
@@ -35,7 +33,7 @@ static_assert(dztrader::webui::kTdMarketReadSchemaVersion ==
                   dztrader::marketstore::kMarketSchemaVersion,
               "dzweb market read schema version drifted from marketstore::kMarketSchemaVersion");
 
-/// 建行情库：master 建库门面（真 schema / WAL / user_version）+ 合约表（临时桥，#646 收口）。
+/// 建行情库：master 建库门面（真 schema / WAL / user_version / 四张表）。
 /// @return 空串 = 成功；否则为可直接放进断言消息的错误描述
 [[nodiscard]] inline std::string create_market_db(const std::string& market_db_path) {
     try {
@@ -43,25 +41,7 @@ static_assert(dztrader::webui::kTdMarketReadSchemaVersion ==
     } catch (const std::exception& e) {
         return std::string("ensure_market_db failed: ") + e.what();
     }
-    sqlite3* db = nullptr;
-    if (sqlite3_open(market_db_path.c_str(), &db) != SQLITE_OK) {
-        const std::string error = db != nullptr ? sqlite3_errmsg(db) : "open failed";
-        if (db != nullptr) {
-            sqlite3_close(db);
-        }
-        return error;
-    }
-    const std::string ddl =
-        dztrader::tdstore::build_table_ddl(dztrader::tdstore::instruments_schema());
-    char* err = nullptr;
-    const int rc = sqlite3_exec(db, ddl.c_str(), nullptr, nullptr, &err);
-    std::string error;
-    if (rc != SQLITE_OK) {
-        error = err != nullptr ? err : sqlite3_errmsg(db);
-    }
-    sqlite3_free(err);
-    sqlite3_close(db);
-    return error;
+    return {};
 }
 
 /// 一条合约行的构造参数（默认值 = 用例常见形态，只改关心的字段）。
@@ -75,8 +55,8 @@ struct MarketInstrumentSeed {
     std::string gateway = "test";
 };
 
-/// 往行情库写一行合约（列清单**只此一处**，与 `schema_catalog.cpp` 的 `instruments`
-/// 声明序一致；基准也复用本函数，禁止再抄一份 INSERT 列表）。
+/// 往行情库写一行合约（列清单**只此一处**，与行情存储层 `instruments` 的声明序一致；
+/// 基准也复用本函数，禁止再抄一份 INSERT 列表）。
 /// @return 空串 = 成功；否则为可直接放进断言消息的错误描述
 [[nodiscard]] inline std::string insert_market_instrument(const std::string& market_db_path,
                                                           const MarketInstrumentSeed& seed) {

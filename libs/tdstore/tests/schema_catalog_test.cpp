@@ -15,144 +15,31 @@
 #include <utility>
 #include <vector>
 
+#include <dztrader/dbschema/table_schema.h>
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
+#include "sqlite_schema_probe.h"
 #include "test_temp_dir.h"
 
 namespace dztrader::tdstore {
 namespace {
 
-std::vector<std::string> table_columns(const std::filesystem::path& path,
-                                       const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::string> columns;
-    while (query.executeStep()) {
-        columns.push_back(query.getColumn(1).getString());
-    }
-    return columns;
-}
-
-/// PRAGMA table_info 的列信息子集（type / notnull / dflt_value）
-struct ColumnInfo {
-    std::string name;
-    std::string type;
-    bool not_null = false;
-    std::string default_sql;
-};
-
-std::vector<ColumnInfo> table_column_info(const std::filesystem::path& path,
-                                          const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<ColumnInfo> columns;
-    while (query.executeStep()) {
-        ColumnInfo info;
-        info.name = query.getColumn(1).getString();
-        info.type = query.getColumn(2).getString();
-        info.not_null = query.getColumn(3).getInt() != 0;
-        info.default_sql = query.getColumn(4).isNull() ? "" : query.getColumn(4).getString();
-        columns.push_back(std::move(info));
-    }
-    return columns;
-}
-
-/// 某索引的列序（PRAGMA index_info 的 seqno 序）
-std::vector<std::string> index_columns(const std::filesystem::path& path,
-                                       std::string_view index_name) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA index_info(" + std::string(index_name) + ")");
-    std::vector<std::pair<int, std::string>> keyed;
-    while (query.executeStep()) {
-        keyed.emplace_back(query.getColumn(0).getInt(), query.getColumn(2).getString());
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<std::string> columns;
-    columns.reserve(keyed.size());
-    for (const auto& [seqno, name] : keyed) {
-        (void)seqno;
-        columns.push_back(name);
-    }
-    return columns;
-}
-
-/// 主键列（PRAGMA table_info 的 pk 列 > 0，按声明序）
-std::vector<std::string> primary_key_columns(const std::filesystem::path& path,
-                                             const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "PRAGMA table_info(" + table + ")");
-    std::vector<std::pair<int, std::string>> keyed;
-    while (query.executeStep()) {
-        const int position = query.getColumn(5).getInt();
-        if (position > 0) {
-            keyed.emplace_back(position, query.getColumn(1).getString());
-        }
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<std::string> columns;
-    columns.reserve(keyed.size());
-    for (const auto& [position, name] : keyed) {
-        columns.push_back(name);
-    }
-    return columns;
-}
-
-/// 全部唯一键签名（含 PK 自动索引；字段序敏感，排序后集合比较）
-std::vector<std::string> unique_key_signatures(const std::filesystem::path& path,
-                                               const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    std::vector<std::string> signatures;
-    {
-        SQLite::Statement list(db, "PRAGMA index_list(" + table + ")");
-        std::vector<std::string> unique_indexes;
-        while (list.executeStep()) {
-            const std::string name = list.getColumn(1).getString();
-            if (list.getColumn(2).getInt() == 0 || name.rfind("sqlite_autoindex", 0) == 0) {
-                continue;  // 非 unique / PK 自动索引（PK 由 primary_key_columns 单独断言）
-            }
-            unique_indexes.push_back(name);
-        }
-        for (const std::string& index : unique_indexes) {
-            SQLite::Statement info(db, "PRAGMA index_info(" + index + ")");
-            std::vector<std::pair<int, std::string>> keyed;
-            while (info.executeStep()) {
-                keyed.emplace_back(info.getColumn(0).getInt(), info.getColumn(2).getString());
-            }
-            std::sort(keyed.begin(), keyed.end());
-            std::string signature;
-            for (const auto& [seq, name] : keyed) {
-                if (!signature.empty()) {
-                    signature += ", ";
-                }
-                signature += name;
-            }
-            signatures.push_back(signature);
-        }
-    }
-    std::sort(signatures.begin(), signatures.end());
-    return signatures;
-}
-
-std::set<std::string> index_names(const std::filesystem::path& path, const std::string& table) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement list(db, "PRAGMA index_list(" + table + ")");
-    std::set<std::string> names;
-    while (list.executeStep()) {
-        const std::string name = list.getColumn(1).getString();
-        if (name.rfind("sqlite_autoindex", 0) != 0) {
-            names.insert(name);
-        }
-    }
-    return names;
-}
-
-std::string index_sql(const std::filesystem::path& path, std::string_view index_name) {
-    SQLite::Database db(path.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement query(db, "SELECT sql FROM sqlite_master WHERE type='index' AND name=?");
-    query.bind(1, std::string(index_name));
-    return query.executeStep() ? query.getColumn(0).getString() : "";
-}
+// 声明的类型与生成函数在 `dbschema`（#646：与行情存储层共用一份通用实现）；
+// 本文件断言的是交易库声明对这套生成器的忠实投影。
+using dbschema::build_upsert_sql;
+using dbschema::business_key_columns;
+using dbschema::ColumnSchema;
+using dbschema::ColumnType;
+using dbschema::IndexSchema;
+using dbschema::strategy_visible_columns;
+using dbschema::TableSchema;
+// 真库 schema 形态的只读探针（与行情存储层 schema 用例共用的唯一实现）
+using dztrader::test::index_names;
+using dztrader::test::index_sql;
+using dztrader::test::primary_key_columns;
+using dztrader::test::table_columns;
+using dztrader::test::unique_key_signatures;
 
 std::vector<std::string> declared_columns(const TableSchema& schema) {
     std::vector<std::string> columns;
@@ -614,21 +501,10 @@ protected:
         path_ = dztrader::test::unique_temp_path("dz_trade_db_schema", "db");
         const TradeDbInitReport report = ensure_trade_db(path_);
         ASSERT_EQ(report.status, TradeDbInitReport::Status::Created);
-        // #645 起 `instruments` 不属于 `trade.db`（声明仍在 tdstore，物理落点是 market.db）：
-        // 该表的 DDL/结构用例在独立临时库上用 `build_table_ddl(instruments_schema())` 建出，
-        // 与交易库解耦；声明迁入行情存储层（#646）后这些用例随声明一起搬走。
-        instruments_path_ = dztrader::test::unique_temp_path("dz_instruments_schema", "db");
-        SQLite::Database instruments(instruments_path_.string(),
-                                     SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
-        instruments.exec(build_table_ddl(instruments_schema()));
     }
-    void TearDown() override {
-        std::filesystem::remove(path_);
-        std::filesystem::remove(instruments_path_);
-    }
+    void TearDown() override { std::filesystem::remove(path_); }
 
     std::filesystem::path path_;
-    std::filesystem::path instruments_path_;
 };
 
 TEST_F(SchemaCatalogTest, DeclaredColumnsMatchCreatedTables) {
@@ -638,9 +514,6 @@ TEST_F(SchemaCatalogTest, DeclaredColumnsMatchCreatedTables) {
         EXPECT_EQ(declared_columns(*schema), table_columns(path_, std::string(schema->name)))
             << "schema drift: table=" << schema->name;
     }
-    EXPECT_EQ(declared_columns(instruments_schema()),
-              table_columns(instruments_path_, "instruments"))
-        << "schema drift: table=instruments";
 }
 
 TEST_F(SchemaCatalogTest, SchemaVersionAndTables) {
@@ -704,125 +577,6 @@ TEST_F(SchemaCatalogTest, TradingAccountsColumnsAndKeys) {
     EXPECT_TRUE(unique_key_signatures(path_, "trading_accounts").empty());
 }
 
-TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
-    // 契约 instrument §4（schema v2 / ADR 0071）：15 列、逐列类型与 NOT NULL。
-    const std::vector<std::string> expected = {
-        "instrument_id", "exchange_id",   "instrument_name", "product_class", "product_id",
-        "contract_size", "step_size",     "price_tick",      "list_date",     "last_trade_date",
-        "option_type",   "option_strike", "underlying_id",   "updated_at",    "gateway"};
-    EXPECT_EQ(table_columns(instruments_path_, "instruments"), expected);
-
-    struct ExpectedColumn {
-        std::string_view name;
-        std::string_view type;
-        bool not_null;
-    };
-    const ExpectedColumn kExpected[] = {
-        {"instrument_id", "TEXT", true},    {"exchange_id", "TEXT", true},
-        {"instrument_name", "TEXT", false}, {"product_class", "TEXT", true},
-        {"product_id", "TEXT", false},      {"contract_size", "REAL", true},
-        {"step_size", "REAL", true},        {"price_tick", "REAL", true},
-        {"list_date", "TEXT", true},        {"last_trade_date", "TEXT", true},
-        {"option_type", "TEXT", false},     {"option_strike", "REAL", false},
-        {"underlying_id", "TEXT", false},   {"updated_at", "TEXT", true},
-        {"gateway", "TEXT", true},
-    };
-    const std::vector<ColumnInfo> columns = table_column_info(instruments_path_, "instruments");
-    ASSERT_EQ(columns.size(), std::size(kExpected));
-    for (std::size_t i = 0; i < std::size(kExpected); ++i) {
-        SCOPED_TRACE(kExpected[i].name);
-        EXPECT_EQ(columns[i].name, kExpected[i].name);
-        EXPECT_EQ(columns[i].type, kExpected[i].type);
-        EXPECT_EQ(columns[i].not_null, kExpected[i].not_null);
-    }
-
-    // instrument_id 是单列主键（SQLite 的 TEXT PK 默认允许 NULL，DDL 必须显式 NOT NULL）
-    EXPECT_EQ(primary_key_columns(instruments_path_, "instruments"),
-              (std::vector<std::string>{"instrument_id"}));
-
-    // updated_at 的 DEFAULT 是 UTC ISO8601（手工插入不写该列时的兜底，契约 §4）。
-    const auto updated_at =
-        std::find_if(columns.begin(), columns.end(),
-                     [](const ColumnInfo& column) { return column.name == "updated_at"; });
-    ASSERT_NE(updated_at, columns.end());
-    EXPECT_NE(updated_at->default_sql.find("strftime"), std::string::npos)
-        << "default: " << updated_at->default_sql;
-    EXPECT_NE(updated_at->default_sql.find("%Y-%m-%dT%H:%M:%SZ"), std::string::npos)
-        << "default: " << updated_at->default_sql;
-}
-
-TEST_F(SchemaCatalogTest, InstrumentsRemovedLegacyColumnsAbsent) {
-    // 契约 instrument §8：v2 删除 14 列；6 个改名列的旧名同样不得残留。
-    const std::vector<std::string> columns = table_columns(instruments_path_, "instruments");
-    const char* dropped[] = {
-        "symbol",
-        "settle_cycle",
-        "settlement_method",
-        "is_inverse",
-        "currency",
-        "base_asset",
-        "min_limit_order_volume",
-        "max_limit_order_volume",
-        "option_exercise_style",
-        "option_series",
-        "update_day",
-        "min_market_order_volume",
-        "max_market_order_volume",
-        "underlying_multiple",
-        // 改名前的旧列名
-        "name",
-        "product_code",
-        "volume_multiple",
-        "volume_step",
-        "listed_date",
-        "delisted_date",
-    };
-    for (const char* column : dropped) {
-        EXPECT_EQ(std::find(columns.begin(), columns.end(), column), columns.end())
-            << "legacy column still present: instruments." << column;
-    }
-}
-
-TEST_F(SchemaCatalogTest, InstrumentsIndexesDeclaredPerSpec) {
-    // 契约 instrument §7：4 个查询维度各一个索引；exchange_id 选择性太低不建索引。
-    EXPECT_EQ(
-        index_names(instruments_path_, "instruments"),
-        (std::set<std::string>{"idx_instruments_list_date", "idx_instruments_product_id",
-                               "idx_instruments_underlying_id", "idx_instruments_product_class"}));
-    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_list_date"),
-              (std::vector<std::string>{"list_date"}));
-    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_product_id"),
-              (std::vector<std::string>{"product_id"}));
-    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_underlying_id"),
-              (std::vector<std::string>{"underlying_id"}));
-    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_product_class"),
-              (std::vector<std::string>{"product_class"}));
-
-    // 逐索引断言：没有任何索引以 exchange_id 开头/包含它（AC：exchange_id 无索引）
-    for (const char* index : {"idx_instruments_list_date", "idx_instruments_product_id",
-                              "idx_instruments_underlying_id", "idx_instruments_product_class"}) {
-        const std::vector<std::string> keyed = index_columns(instruments_path_, index);
-        EXPECT_EQ(std::find(keyed.begin(), keyed.end(), "exchange_id"), keyed.end())
-            << "exchange_id must not be indexed: " << index;
-    }
-}
-
-TEST_F(SchemaCatalogTest, TradableWindowQueryUsesListDateIndex) {
-    // 契约 instrument §7 的「某天可交易」查询形态：`list_date <= :d AND last_trade_date >= :d`。
-    // AC（#626）：EXPLAIN QUERY PLAN 必须显示 SEARCH（走索引），不是全表 SCAN。
-    SQLite::Database db(instruments_path_.string(), SQLite::OPEN_READONLY);
-    SQLite::Statement plan(db,
-                           "EXPLAIN QUERY PLAN SELECT instrument_id FROM instruments "
-                           "WHERE list_date <= '2026-12-05' AND last_trade_date >= '2026-12-05'");
-    std::string details;
-    while (plan.executeStep()) {
-        details += plan.getColumn(3).getString();
-        details += '\n';
-    }
-    EXPECT_NE(details.find("SEARCH"), std::string::npos) << details;
-    EXPECT_NE(details.find("idx_instruments_list_date"), std::string::npos) << details;
-}
-
 // 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
 // "可见列是声明序的一段前缀"实现（span 直接指向声明本身，不复制），夹在中间的内部列
 // 会抛异常。这条不变量把"策略可见列"与声明序绑死（ADR 0044 决策 2/4）。
@@ -846,12 +600,11 @@ TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
             EXPECT_FALSE(column.platform_internal) << table.name << ": " << column.name;
         }
     }
-    // 四张交易表各 2 个内部列；instruments 只有表尾的 gateway 是内部列 -> 承诺 14 列
+    // 四张交易表各 2 个内部列（`gateway`/`ext`）
     EXPECT_EQ(strategy_visible_columns(orders_schema()).size(), 17u);
     EXPECT_EQ(strategy_visible_columns(trades_schema()).size(), 13u);
     EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(trading_accounts_schema()).size(), 11u);
-    EXPECT_EQ(strategy_visible_columns(instruments_schema()).size(), 14u);
 }
 
 TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {
@@ -913,8 +666,6 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDeclaredKeys) {
               (std::vector<std::string>{"account_id", "date", "instrument_id", "direction"}));
     EXPECT_EQ(business_key_names(trading_accounts_schema()),
               (std::vector<std::string>{"account_id", "date"}));
-    EXPECT_EQ(business_key_names(instruments_schema()),
-              (std::vector<std::string>{"instrument_id"}));
 }
 
 TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
@@ -933,8 +684,6 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
 
     EXPECT_EQ(join_columns(business_key_names(trading_accounts_schema())),
               join_columns(primary_key_columns(path_, "trading_accounts")));
-    EXPECT_EQ(join_columns(business_key_names(instruments_schema())),
-              join_columns(primary_key_columns(instruments_path_, "instruments")));
 }
 
 // 每张表一条结构断言，覆盖四件事（INSERT 列序 / :param 对应 / 冲突目标 / SET 覆盖）。
@@ -944,8 +693,6 @@ TEST_F(SchemaCatalogTest, UpsertSqlMatchesDeclaredStructure) {
     for (const TableSchema& table : tables()) {
         cases.push_back(&table);
     }
-    // #645 起 `instruments` 不在 trade.db 的 table set 里，但声明仍在本库（#646 迁走）
-    cases.push_back(&instruments_schema());
     for (const TableSchema* table : cases) {
         const std::vector<std::string> problems =
             upsert_sql_problems(*table, build_upsert_sql(*table));
@@ -956,16 +703,9 @@ TEST_F(SchemaCatalogTest, UpsertSqlMatchesDeclaredStructure) {
 }
 
 TEST_F(SchemaCatalogTest, UpsertOverwritesSameKeyOnRealDatabase) {
-    {
-        SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE);
-        for (const TableSchema& table : tables()) {
-            expect_upsert_overwrites(db, table);
-        }
-    }
-    // `instruments` 的表在独立临时库里建出（#645：trade.db 不含该表）
-    {
-        SQLite::Database db(instruments_path_.string(), SQLite::OPEN_READWRITE);
-        expect_upsert_overwrites(db, instruments_schema());
+    SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE);
+    for (const TableSchema& table : tables()) {
+        expect_upsert_overwrites(db, table);
     }
 }
 
@@ -1008,7 +748,7 @@ TEST(SchemaCatalogStandaloneTest, BuildUpsertSqlWithAllColumnsAsKeyUsesDoNothing
 // 以下是结构断言自身的负向守卫：用「声明与生成 SQL 不一致」的合成 TableSchema 模拟漂移，
 // 证明断言对漏列 / 错键敏感，且失败信息点名表与列（否则结构断言退化成永远绿）。
 TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsMissingNonKeyColumn) {
-    const TableSchema& declared = instruments_schema();
+    const TableSchema& declared = orders_schema();
     std::vector<ColumnSchema> drifted_columns(declared.columns.begin(), declared.columns.end());
     const std::span<const std::string_view> key_columns = business_key_columns(declared);
     const auto victim = std::find_if(
@@ -1026,12 +766,11 @@ TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsMissingNonKeyColumn) {
 
     const std::vector<std::string> problems =
         upsert_sql_problems(declared, build_upsert_sql(drifted));
+    expect_problem_line(problems, "orders: INSERT column list is missing column `" + dropped + "`");
     expect_problem_line(problems,
-                        "instruments: INSERT column list is missing column `" + dropped + "`");
+                        "orders: VALUES parameter list is missing column `:" + dropped + "`");
     expect_problem_line(problems,
-                        "instruments: VALUES parameter list is missing column `:" + dropped + "`");
-    expect_problem_line(problems,
-                        "instruments: DO UPDATE SET is missing non-key column `" + dropped + "`");
+                        "orders: DO UPDATE SET is missing non-key column `" + dropped + "`");
 }
 
 TEST(SchemaCatalogStandaloneTest, UpsertShapeCheckDetectsWrongBusinessKey) {
