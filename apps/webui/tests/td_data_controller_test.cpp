@@ -10,6 +10,7 @@
 #include "td_data_controller.h"
 #include "fake_data_change_notifier.h"
 #include "td_domain_service.h"
+#include "td_market_db_fixture.h"
 #include "td_orders_query.h"
 #include "td_positions_query.h"
 #include "td_position_row_writer.h"
@@ -54,6 +55,7 @@ class TdDataControllerTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string db_path_;
+    std::string market_db_path_;
     FrameRouter router_{[](std::function<void()> f) { f(); }};
     NullBroadcaster ws_;
     FakeDataChangeNotifier notifier_;
@@ -71,11 +73,14 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_webui_td_data_controller_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
+        market_db_path_ = (dir_ / "market.db").string();
         domain_ = std::make_shared<TdDomainService>(router_, ws_, notifier_);
-        domain_->set_trade_db_path_provider([this]() { return db_path_; });
-        query_ = std::make_shared<TdOrdersQuery>([this]() { return db_path_; }, 200);
-        trades_query_ = std::make_shared<TdTradesQuery>([this]() { return db_path_; }, 200);
-        positions_query_ = std::make_shared<TdPositionsQuery>([this]() { return db_path_; }, 200);
+        domain_->set_market_db_path_provider([this]() { return market_db_path_; });
+        const TdDbPaths paths{.trade = [this]() { return db_path_; },
+                              .market = [this]() { return market_db_path_; }};
+        query_ = std::make_shared<TdOrdersQuery>(paths, 200);
+        trades_query_ = std::make_shared<TdTradesQuery>(paths, 200);
+        positions_query_ = std::make_shared<TdPositionsQuery>(paths, 200);
         trading_accounts_query_ =
             std::make_shared<TdTradingAccountsQuery>([this]() { return db_path_; }, 200);
         // 读端点不需要 Repository（认证在 JWT advice 层）；nullptr 与生产许可一致。
@@ -98,7 +103,12 @@ protected:
         std::filesystem::remove_all(dir_, ec);
     }
 
-    void create_db() { (void)dztrader::tdstore::ensure_trade_db(db_path_); }
+    /// 建交易库 + 行情库（#644 双库读：列表的价格精度只从行情库取）。
+    void create_db() {
+        (void)dztrader::tdstore::ensure_trade_db(db_path_);
+        const std::string error = dztrader::test::create_market_db(market_db_path_);
+        ASSERT_TRUE(error.empty()) << error;
+    }
 
     /// 注入统计重算查询（注入即触发一次重算，契约 rest §2.9.5「启动」）。
     void inject_stats_query() {

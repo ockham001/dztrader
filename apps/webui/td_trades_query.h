@@ -7,13 +7,17 @@
  *        （契约 rest §2.9.1–§2.9.3/§2.9.6/§2.9.8）。
  *
  * 与 `TdOrdersQuery` 同构：参数/账户范围/游标/时间锚来自 `td_list_query.h`，成交行 JSON
- * 来自 `td_row_json.h`，只读连接与降级原因码来自 `td_read_db.h`——本文件只写「成交列表
- * 的 SQL 与游标坐标」这一份差异，不复制上述任何共性实现。
+ * 来自 `td_row_json.h`，两库只读连接/降级原因码/批量取价来自 `td_read_db.h`——本文件只写
+ * 「成交列表的 SQL 与游标坐标」这一份差异，不复制上述任何共性实现。
  *
  * 排序（契约 rest §2.9.6）：18:00 时间锚降序，同一秒依次按 `account_id`、`exchange_id`、
  * `trade_id` 的 UTF-8 字节序降序；游标续页条件与排序同源（严格小于坐标元组），禁止 OFFSET。
  *
- * 降级（§2.9.8）：读库失败一律 200 `{"available":false,"reason":<code>}`，不抛、不 5xx。
+ * 两段式（ADR 0073 决策 5）：交易库内分页（不 JOIN 合约表）→ 行情库批量取当页合约的
+ * `price_tick`。两个独立只读连接、不用 `ATTACH`（决策 3）。
+ *
+ * 降级（§2.9.8）：交易库读失败一律 200 `{"available":false,"reason":<code>}`，不抛、
+ * 不 5xx。行情库不可用只降精度（可选字段 `market_reason`），列表照常 `available:true`。
  */
 
 #include <cstdint>
@@ -36,10 +40,10 @@ public:
     /// 已校验的请求参数（与委托列表同型，唯一声明在 `td_list_query.h`）。
     using Params = TdListParams;
 
-    /// @param trade_db_path 回调返回交易库绝对路径（空串 = 库不可用，降级 not_found）
-    /// @param busy_timeout_ms 只读连接等锁上限（契约 rest §2.9：200ms）
-    explicit TdTradesQuery(std::function<std::string()> trade_db_path,
-                           int busy_timeout_ms = kTdReadBusyTimeoutMs);
+    /// @param db_paths 两库路径提供者（交易库分页 + 行情库取价；每请求各一条独立只读
+    ///        连接）。行情库不可用时精度走兜底 + `market_reason`，**不影响列表可用性**。
+    /// @param busy_timeout_ms 两条只读连接的等锁上限（契约 rest §2.9：200ms）
+    explicit TdTradesQuery(TdDbPaths db_paths, int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
     /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`。
     static std::optional<Params> parse(const std::function<std::string(std::string_view)>& param);
@@ -53,7 +57,7 @@ public:
                                           const std::optional<std::string>& trading_day) const;
 
 private:
-    std::function<std::string()> trade_db_path_;
+    TdDbPaths db_paths_;
     int busy_timeout_ms_ = kTdReadBusyTimeoutMs;
 };
 

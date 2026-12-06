@@ -5,13 +5,18 @@
  * 测试准则（docs/unit-test-standard.md）：断言外部可观察行为——响应信封、行 JSON、
  * 游标分页的稳定性、降级 reason 码。不断言 SQL 文本与私有成员。
  *
- * 库形态用**真 schema**（`tdstore::ensure_trade_db` 建库）：测试若与 schema 漂移
- * （列名/列序变化）必须变红，而不是靠手抄 DDL 掩盖。成交行写入统一走共享夹具
+ * 库形态用**真 schema**（交易库 `tdstore::ensure_trade_db` / 行情库
+ * `marketstore::ensure_market_db` + 合约表临时桥，见 `td_market_db_fixture.h`）：测试若与
+ * schema 漂移（列名/列序变化）必须变红，而不是靠手抄 DDL 掩盖。成交行写入统一走共享夹具
  * `td_trade_row_writer.h`（列清单的唯一实现）。
+ *
+ * #644 起是**双库读**：分页走交易库、`price_tick` 走行情库（两个独立只读连接，不用
+ * ATTACH）。断言仍是响应体——精度字段、`market_reason`、可用性。
  */
 
 #include "td_orders_query.h"  // kTdOrdersReadSchemaVersion（schema 版本单源守卫）
 #include "td_trades_query.h"
+#include "td_market_db_fixture.h"
 #include "td_trade_row_writer.h"
 #include "test_temp_dir.h"
 
@@ -54,11 +59,13 @@ class TdTradesQueryTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string db_path_;
+    std::string market_db_path_;
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_td_trades_query_test");
         std::filesystem::create_directories(dir_);
         db_path_ = (dir_ / "trade.db").string();
+        market_db_path_ = (dir_ / "market.db").string();
     }
 
     void TearDown() override {
@@ -66,8 +73,13 @@ protected:
         std::filesystem::remove_all(dir_, ec);
     }
 
-    /// 真 schema 建库（列名/键/索引与生产同源）。
-    void create_db() { (void)dztrader::tdstore::ensure_trade_db(db_path_); }
+    /// 真 schema 建两库（#644 双库读）：交易库 = tdstore 建库门面；行情库 = marketstore
+    /// 建库门面 + 合约表（临时桥，见 `td_market_db_fixture.h`）。
+    void create_db() {
+        (void)dztrader::tdstore::ensure_trade_db(db_path_);
+        const std::string error = dztrader::test::create_market_db(market_db_path_);
+        ASSERT_TRUE(error.empty()) << error;
+    }
 
     sqlite3* open() {
         sqlite3* db = nullptr;
@@ -80,24 +92,17 @@ protected:
         ASSERT_TRUE(error.empty()) << error;
     }
 
+    /// 合约元数据写**行情库**（#644 起合约表不再在交易库读路径上）。
     void insert_instrument(const std::string& instrument_id, double price_tick) {
-        sqlite3* db = open();
-        sqlite3_stmt* stmt = nullptr;
-        const char* sql =
-            "INSERT INTO instruments (instrument_id, exchange_id, product_class, contract_size,"
-            " step_size, price_tick, list_date, last_trade_date, updated_at, gateway)"
-            " VALUES (?, 'SHFE', 'futures', 10, 1.0, ?, '1900-01-01', '9999-12-31',"
-            " strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'test')";
-        ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr));
-        sqlite3_bind_text(stmt, 1, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
-        sqlite3_bind_double(stmt, 2, price_tick);
-        EXPECT_EQ(SQLITE_DONE, sqlite3_step(stmt));
-        sqlite3_finalize(stmt);
-        sqlite3_close(db);
+        const std::string error = dztrader::test::insert_market_instrument(
+            market_db_path_, {.instrument_id = instrument_id, .price_tick = price_tick});
+        ASSERT_TRUE(error.empty()) << error;
     }
 
     TdTradesQuery query() {
-        return TdTradesQuery([this]() { return db_path_; }, 200);
+        return TdTradesQuery({.trade = [this]() { return db_path_; },
+                              .market = [this]() { return market_db_path_; }},
+                             200);
     }
 
     static std::function<std::string(std::string_view)> params(
@@ -574,6 +579,28 @@ TEST_F(TdTradesQueryTest, DegradesOnQueryFailure) {
     ASSERT_TRUE(body.has_value());
     EXPECT_FALSE((*body)["available"].get<bool>());
     EXPECT_EQ((*body)["reason"].get<std::string>(), "query_failed");
+}
+
+// ===== 双库读（#644 / ADR 0073 决策 3/5/7）=====
+
+TEST_F(TdTradesQueryTest, MarketDbMissingKeepsListAvailableWithFallbackDecimals) {
+    create_db();
+    dztrader::test::TdTradeRowSeed seed;
+    seed.trade_id = "0000000001";
+    seed.instrument_id = "rb2601";
+    seed.price = 3512.35;  // 无 tick → 用价格自身小数位兜底 = 2
+    insert_trade(seed);
+    std::error_code ec;
+    std::filesystem::remove(market_db_path_, ec);
+    ASSERT_FALSE(ec) << ec.message();
+
+    const auto body = run({});
+    ASSERT_TRUE(body.has_value());
+    // 行情库不可用是精度降级、不是功能降级（ADR 0073 决策 7）
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["market_reason"].get<std::string>(), "not_found");
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["price_decimals"].get<int>(), 2);
 }
 
 // ===== 纯函数：成交排序键（契约 rest §2.9.6 的三条性质）=====

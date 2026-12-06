@@ -17,7 +17,10 @@
  * - **`volume = 0` 的行不返回**（契约 rest §2.9.1 空语义）：库里可能残留绝对态清零帧，
  *   那不是持仓事实。过滤在 SQL 层做，否则分页计数会虚高。
  *
- * 降级（§2.9.8）：读库失败一律 200 `{"available":false,"reason":<code>}`，不抛、不 5xx。
+ * 降级（§2.9.8）：读交易库失败一律 200 `{"available":false,"reason":<code>}`，不抛、不 5xx。
+ * 两段式（ADR 0073 决策 5）：交易库内分页（不 JOIN 合约表）→ 行情库批量取当页合约的
+ * `price_tick`；行情库不可用只降精度（可选字段 `market_reason`），列表照常
+ * `available:true`。两个独立只读连接、不用 `ATTACH`（决策 3）。
  */
 
 #include <functional>
@@ -40,10 +43,10 @@ public:
     /// `td_list_query.h`——参数校验语义是共用的，不因端点不同而不同。
     using Params = TdListParams;
 
-    /// @param trade_db_path 回调返回交易库绝对路径（空串 = 库不可用，降级 not_found）
-    /// @param busy_timeout_ms 只读连接等锁上限（契约 rest §2.9：200ms）
-    explicit TdPositionsQuery(std::function<std::string()> trade_db_path,
-                              int busy_timeout_ms = kTdReadBusyTimeoutMs);
+    /// @param db_paths 两库路径提供者（交易库分页 + 行情库取价；每请求各一条独立只读
+    ///        连接）。行情库不可用时精度走兜底 + `market_reason`，**不影响列表可用性**。
+    /// @param busy_timeout_ms 两条只读连接的等锁上限（契约 rest §2.9：200ms）
+    explicit TdPositionsQuery(TdDbPaths db_paths, int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
     /// 解析并校验 HTTP query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`。
     static std::optional<Params> parse(const std::function<std::string(std::string_view)>& param);
@@ -64,7 +67,7 @@ public:
         const std::vector<std::string>& registry_accounts = {}) const;
 
 private:
-    std::function<std::string()> trade_db_path_;
+    TdDbPaths db_paths_;
     int busy_timeout_ms_ = kTdReadBusyTimeoutMs;
 };
 

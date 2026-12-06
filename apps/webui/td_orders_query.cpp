@@ -53,31 +53,8 @@ std::optional<OrdersCursor> decode_orders_coord(std::string_view text) {
 
 }  // namespace
 
-std::optional<double> td_query_price_tick(const std::string& trade_db_path,
-                                          int busy_timeout_ms,
-                                          const std::string& instrument_id) {
-    const TdReadConnection conn = TdReadConnection::open(trade_db_path, busy_timeout_ms);
-    if (!conn.connected()) {
-        return std::nullopt;
-    }
-    sqlite3_stmt* stmt = nullptr;
-    std::optional<double> tick;
-    if (sqlite3_prepare_v2(conn.handle(),
-                           "SELECT price_tick FROM instruments WHERE instrument_id = ?", -1, &stmt,
-                           nullptr) == SQLITE_OK) {
-        sqlite3_bind_text(stmt, 1, instrument_id.c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
-            tick = sqlite3_column_double(stmt, 0);
-        }
-    } else {
-        SPDLOG_DEBUG("td instrument tick query failed | instrument={}", instrument_id);
-    }
-    sqlite3_finalize(stmt);
-    return tick;
-}
-
-TdOrdersQuery::TdOrdersQuery(std::function<std::string()> trade_db_path, int busy_timeout_ms)
-    : trade_db_path_(std::move(trade_db_path)),
+TdOrdersQuery::TdOrdersQuery(TdDbPaths db_paths, int busy_timeout_ms)
+    : db_paths_(std::move(db_paths)),
       busy_timeout_ms_(busy_timeout_ms) {}
 
 std::optional<TdOrdersQuery::Params> TdOrdersQuery::parse(
@@ -122,24 +99,24 @@ std::optional<nlohmann::json> TdOrdersQuery::execute(
     // 「库不可读」与「今天没数据」是不同事实，混起来前端会显示 0 冒充正常数据
     // （契约 rest §2.9.8 + webui-ws §5 第 13 条）。
     if (!scope.has_value() || scope_accounts.empty()) {
-        return td_list_with_availability(std::move(body), trade_db_path_(), busy_timeout_ms_);
+        return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
     }
 
     // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，
     // 与统计重算共用同一份实现（reason 码是对外协议，禁止两份）。
-    TdReadConnection conn = TdReadConnection::open(trade_db_path_(), busy_timeout_ms_);
+    TdReadConnection conn = TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_);
     if (!conn.connected()) {
         return td_degraded_body(conn.reason());
     }
     sqlite3* db = conn.handle();
 
-    // 主查询：LEFT JOIN instruments 取 price_tick（查不到走价格小数位兜底）。
+    // 主查询：交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段；
+    // 合约表已不在交易库）。price_tick 由第 2 段从行情库批量取。
     std::string sql =
         "SELECT o.account_id, o.date, o.order_id, o.strategy_id, o.instrument_id,"
         " o.exchange_id, o.direction, o.position_effect, o.price_type, o.status,"
-        " o.price, o.volume, o.volume_traded, o.remark, o.time, o.avg_price, o.seq,"
-        " i.price_tick"
-        " FROM orders o LEFT JOIN instruments i ON i.instrument_id = o.instrument_id"
+        " o.price, o.volume, o.volume_traded, o.remark, o.time, o.avg_price, o.seq"
+        " FROM orders o"
         " WHERE o.date = ?1 AND o.account_id IN (";
     for (size_t i = 0; i < scope_accounts.size(); ++i) {
         sql += i == 0 ? "?" : ",?";
@@ -174,13 +151,13 @@ std::optional<nlohmann::json> TdOrdersQuery::execute(
     // 多取一行判断是否还有下一页。
     sqlite3_bind_int(stmt, bind_index, params.limit + 1);
 
-    nlohmann::json items = nlohmann::json::array();
-    int fetched = 0;
+    std::vector<TdOrderRecord> rows;
+    rows.reserve(static_cast<size_t>(params.limit));
     bool has_more = false;
     OrdersCursor last{};
     int step = SQLITE_OK;
     while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
-        if (fetched == params.limit) {
+        if (rows.size() == static_cast<size_t>(params.limit)) {
             has_more = true;
             break;
         }
@@ -202,19 +179,26 @@ std::optional<nlohmann::json> TdOrdersQuery::execute(
         row.time = sqlite3_column_int(stmt, 14);
         row.avg_price = sqlite3_column_double(stmt, 15);
         row.seq = static_cast<uint64_t>(sqlite3_column_int64(stmt, 16));
-        const double price_tick =
-            sqlite3_column_type(stmt, 17) == SQLITE_NULL ? 0.0 : sqlite3_column_double(stmt, 17);
 
-        items.push_back(td_order_row_json(row, td_price_decimals(price_tick, row.price)));
-        last.order_id = row.order_id;
-        last.anchor = td_time_anchor(row.time);
-        ++fetched;
+        rows.push_back(std::move(row));
+        last.order_id = rows.back().order_id;
+        last.anchor = td_time_anchor(rows.back().time);
     }
     sqlite3_finalize(stmt);
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
         const int code = sqlite3_extended_errcode(db);
         SPDLOG_WARN("td orders query step failed | error=\"{}\"", sqlite3_errmsg(db));
         return td_degraded_body(td_sqlite_error_reason(code));
+    }
+
+    // 两段式第 2 段（ADR 0073 决策 5）：对当页出现的合约批量取最小变动价位。行情库
+    // 不可用只降精度——列表照常返回 `available:true`，带可选字段 `market_reason`。
+    const TdMarketTicks ticks =
+        td_attach_page_price_ticks(body, db_paths_.market(), busy_timeout_ms_, rows);
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& row : rows) {
+        items.push_back(td_order_row_json(
+            row, td_price_decimals(ticks.price_tick(row.instrument_id), row.price)));
     }
 
     body["items"] = std::move(items);

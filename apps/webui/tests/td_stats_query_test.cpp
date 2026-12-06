@@ -141,7 +141,10 @@ protected:
     /// 用足够大的 limit 取全量，直接数 `items`。
     size_t order_list_row_count(const std::vector<std::string>& online,
                                 const std::optional<std::string>& day) {
-        TdOrdersQuery orders([this]() -> std::string { return db_path_; }, kTdReadBusyTimeoutMs);
+        // 只用委托列表做**条数** oracle，不消费精度：行情库路径留空（不可用 → 精度走兜底）。
+        TdOrdersQuery orders({.trade = [this]() -> std::string { return db_path_; },
+                              .market = []() -> std::string { return std::string{}; }},
+                             kTdReadBusyTimeoutMs);
         auto params = TdOrdersQuery::parse([](std::string_view) { return std::string{}; });
         EXPECT_TRUE(params.has_value());
         params->limit = kTdListMaxLimit;
