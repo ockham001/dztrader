@@ -1,6 +1,5 @@
 #include "td/td_ctp_mapping.h"
 #include "td/td_config.h"
-#include "td/td_persist_rows.h"  // is_known_product_class（写端字典漂移守卫）
 
 #include <cstring>
 #include <string>
@@ -8,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <dztrader/date_time/date.h>
+#include <dztrader/marketstore/instruments.h>  // is_known_product_class（写端字典漂移守卫）
 
 using namespace dztrader::ctp;
 
@@ -899,7 +899,8 @@ TEST(ToInstrumentRecordTest, ProductClassTextIsAcceptedByWriteEndDictionary) {
     for (const TThostFtdcProductClassType product_class : kProductClasses) {
         auto f = make_instrument_field();
         f.ProductClass = product_class;
-        EXPECT_TRUE(is_known_product_class(to_instrument_record(f).product_class))
+        EXPECT_TRUE(
+            dztrader::marketstore::is_known_product_class(to_instrument_record(f).product_class))
             << "product_class raw=" << product_class;
     }
 }
@@ -1068,7 +1069,7 @@ TEST(ToInstrumentBriefTest, SharedFieldsMatchInstrumentRecord) {
     f.MaxMarketOrderVolume = 600;
     f.ProductClass = THOST_FTDC_PC_Options;
 
-    const dztrader::tdstore::InstrumentRecord record = to_instrument_record(f);
+    const dztrader::marketstore::InstrumentRecord record = to_instrument_record(f);
     const InstrumentBrief brief = to_instrument_brief(f);
 
     EXPECT_EQ(brief.exchange_id, record.exchange_id);

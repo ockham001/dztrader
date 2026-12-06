@@ -48,7 +48,8 @@ protected:
     std::filesystem::path path_;
 };
 
-/// AC：主进程启动后 market.db 存在、journal_mode=wal、版本 1、三表 + 种子齐全
+/// AC：主进程启动后 market.db 存在、journal_mode=wal、版本 == kMarketSchemaVersion、
+/// 四张表（合约字典 + 三张小节表）+ 种子齐全
 TEST_F(MarketDbStartupTest, FirstStartCreatesWalDbWithSessionsSeeded) {
     const MarketDbStartupResult result = initialize_market_db();
     ASSERT_TRUE(result.ok) << result.error;
@@ -61,10 +62,17 @@ TEST_F(MarketDbStartupTest, FirstStartCreatesWalDbWithSessionsSeeded) {
 
     EXPECT_EQ(journal_mode(), "wal");
     EXPECT_EQ(user_version(), marketstore::kMarketSchemaVersion);
-    // 三张小节表 + 播种（90 品种 + 3 交易所默认）
+    // #646 起行情库四张表：合约字典 + 三张小节表
     EXPECT_EQ(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
-                        "('trading_sessions','trading_session_segments','auction_windows')"),
-              3);
+                        "('instruments','trading_sessions','trading_session_segments',"
+                        "'auction_windows')"),
+              4);
+    // 跨库迁移的守卫：合约表必须真的落在行情库（交易库由另一个用例/冒烟断言）
+    EXPECT_EQ(query_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                        "name='instruments'"),
+              1);
+    // 播种（90 品种 + 3 交易所默认）
+    EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"), 90);
     EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"), 90);
     EXPECT_EQ(query_int("SELECT COUNT(*) FROM trading_sessions WHERE key_type='exchange'"), 3);
 }

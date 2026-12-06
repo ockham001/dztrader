@@ -3,8 +3,8 @@
  * @brief 行情库（market.db）建库/重建门面（master 启动调用；ADR 0073）
  *
  * 职责：
- * - 首次启动建库：WAL + 三张交易小节表 + 90 品种/3 交易所默认种子，
- *   `PRAGMA user_version = kMarketSchemaVersion`；
+ * - 首次启动建库：WAL + 四张表（`instruments` 合约字典 + 三张交易小节表）+ 90 品种/3
+ *   交易所默认种子，`PRAGMA user_version = kMarketSchemaVersion`；
  * - 旧版本库 / 损坏库：改名保留（不删除）后新建空库——开发期无迁移链，旧 dev 库直接丢弃；
  * - 重复启动幂等：版本一致则只做幂等建表自愈 + 只补缺失种子 key（用户手改的行不动）。
  *
@@ -13,7 +13,8 @@
  *
  * ## 版本与表数
  *
- * v1 = 三张交易小节表（本票 #642）。合约字典表在 #646 迁入，届时版本升到 2。
+ * v2 = 三张交易小节表（#642 落地）+ 合约字典表 `instruments`（#646 从交易库迁入声明）；
+ * v1 = 只有三张交易小节表（#642）。v1 旧库按版本不符**改名重建**（无迁移链，开发期策略）。
  *
  * ## 为什么独立实现两份建库门面（不与 `dztdstore` 共用）
  *
@@ -21,7 +22,8 @@
  * 变成运行期判断，而它必须是编译期就确定的。
  *
  * 本层直连 sqlite3 C API（与 `trading_sessions.h` 同一条依赖纪律：不依赖 SDK 私有 DB
- * 端口、不依赖 dzcore / 任何 apps/ 代码）。
+ * 端口、不依赖任何 apps/ 代码）。合约表的**声明与写端契约**在 `instruments.h`
+ * （声明本身由 `dbschema` 的通用类型表达）；建库门面按同一份声明机械建表。
  */
 #ifndef DZTRADER_MARKETSTORE_MARKET_DB_H_
 #define DZTRADER_MARKETSTORE_MARKET_DB_H_
@@ -32,8 +34,9 @@
 
 namespace dztrader::marketstore {
 
-/// 行情库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）
-inline constexpr int kMarketSchemaVersion = 1;
+/// 行情库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）。
+/// v2 = `instruments` 合约字典表迁入（#646，ADR 0073 决策 1）。
+inline constexpr int kMarketSchemaVersion = 2;
 
 /// 建库/重建结果（master 记录 ERROR/INFO 日志用）
 struct MarketDbInitReport {

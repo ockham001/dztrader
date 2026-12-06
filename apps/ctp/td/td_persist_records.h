@@ -98,7 +98,7 @@ struct OrderLegRecord {
 // 设计: strategy_api 的 DzOrderReport/DzTradeReport 等是 SHM 帧格式, 缺少
 // CTP 特有字段 (order_ref/external_order_id/error_msg 等). 用组合方式扩展,
 // 避免字段重复定义, 便于 SHM 帧与 SQL 记录互转.
-// 合约记录 (InstrumentRecord) 由 libs/tdstore 提供 (后端无关规范记录).
+// 合约记录 (InstrumentRecord) 由 libs/marketstore 提供 (行情库规范记录; #646 前在 tdstore).
 // ============================================================================
 
 /// 委托记录 (对应 orders 表, 去重 key = account_id + order_id).

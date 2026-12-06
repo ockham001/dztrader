@@ -69,7 +69,7 @@ set(DZ_CI_SHARDS
     # 「目录存在但没有测试」返回 exit 8（`No tests were found!!!`），而 test.ps1
     # 逐目录跑、任一红即整片红 → libs-rest 会永久红（#597 审查 N4 实测）。
     # 它也不需要被列入：覆盖校验只要求「有测试的目录」被覆盖。
-    "libs-rest|libs/core+libs/shm+libs/platform+libs/marketstore+libs/sysmonstore+libs/tdstore+libs/process+libs/log+strategies/demo"
+    "libs-rest|libs/core+libs/shm+libs/platform+libs/marketstore+libs/sysmonstore+libs/tdstore+libs/dbschema+libs/process+libs/log+strategies/demo"
 )
 
 # dz_note_test_dir(<dir>) — 由 dz_add_test() 在每次登记测试目标时调用。

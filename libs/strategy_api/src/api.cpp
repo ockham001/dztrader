@@ -1730,11 +1730,11 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
     try {
         std::vector<std::string> requested = parse_fields(fields);
         if (requested.empty()) {
-            requested = tdstore::instrument_promised_fields();
+            requested = instrument_query::instrument_promised_fields();
         } else {
             // 显式请求字段必须过承诺列白名单（契约 instrument §7）：物理全列含平台内部列
             // `gateway`（`platform_internal`），它不属于 C API 词表；已删除列也在这里被拒。
-            const auto& promised = tdstore::instrument_promised_fields();
+            const auto& promised = instrument_query::instrument_promised_fields();
             for (const std::string& name : requested) {
                 if (std::find(promised.begin(), promised.end(), name) == promised.end()) {
                     throw Exception(DZ_EC_INVALID_PARAM, "unknown field: {}", name);
@@ -1743,7 +1743,7 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
         }
         // 合约表已随 #645 降表迁到行情库（trade.db 只剩四张交易表）：行情域连接按需
         // 打开（临时桥，#647 把按域懒打开做进句柄后改为 `db` 句柄自己的行情会话）。
-        auto result = tdstore::query_instruments(
+        auto result = instrument_query::query_instruments(
             market_session(*db), instrument_id != nullptr ? instrument_id : "", requested);
         return db_rs_from_result(to_db_query_result(std::move(result))).release();
     } catch (const Exception& e) {

@@ -12,11 +12,11 @@
 #include <dztrader/data_type.h>       // DZ_OPTION_*
 #include <dztrader/date_time/date.h>  // Date (DzDate -> YYYY-MM-DD)
 #include <dztrader/error.h>
-#include <dztrader/tdstore/schema_catalog.h>
+#include <dztrader/marketstore/instruments.h>
 
 #include "td_schema.h"
 
-namespace dztrader::tdstore {
+namespace dztrader::instrument_query {
 
 namespace {
 
@@ -102,7 +102,7 @@ dztrader::db::Value to_value(double value) { return value; }
 
 dztrader::db::Value to_value(char value) { return int64_t{static_cast<unsigned char>(value)}; }
 
-db::Row make_instrument_row(const InstrumentRecord& r, std::string_view gateway) {
+db::Row make_instrument_row(const marketstore::InstrumentRecord& r, std::string_view gateway) {
     return db::Row{std::vector<db::Value>{
         to_value(std::string_view(r.instrument_id)),
         to_value(std::string_view(r.exchange_id)),
@@ -123,11 +123,11 @@ db::Row make_instrument_row(const InstrumentRecord& r, std::string_view gateway)
 }
 
 void upsert_instruments(dztrader::db::Session& session,
-                        std::span<const InstrumentRecord> records,
+                        std::span<const marketstore::InstrumentRecord> records,
                         std::string_view gateway) {
     std::vector<db::Row> rows;
     rows.reserve(records.size());
-    for (const InstrumentRecord& record : records) {
+    for (const marketstore::InstrumentRecord& record : records) {
         rows.push_back(make_instrument_row(record, gateway));
     }
     session.upsert("instruments", rows);
@@ -135,7 +135,7 @@ void upsert_instruments(dztrader::db::Session& session,
 
 const std::vector<std::string>& instrument_promised_fields() {
     // 承诺列 = `instruments` 声明里排除 `platform_internal` 之后的可见列。该规则的单源实现
-    // 在 `tdstore::strategy_visible_columns`（经 `td_schema.h` 投影）：本函数**不另立手写
+    // 在 `dbschema::strategy_visible_columns`（经 `td_schema.h` 投影）：本函数**不另立手写
     // 清单**，schema 增删列时 C API 词表自动跟随（ADR 0044 决策 2/4）。
     static const std::vector<std::string> kFields =
         dztrader::db::strategy_visible_column_names("instruments");
@@ -204,4 +204,4 @@ dztrader::db::ResultSet query_instruments(dztrader::db::Session& session,
     return dztrader::db::ResultSet(std::move(columns), std::move(rows));
 }
 
-}  // namespace dztrader::tdstore
+}  // namespace dztrader::instrument_query

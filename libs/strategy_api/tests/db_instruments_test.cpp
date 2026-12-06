@@ -4,7 +4,7 @@
 #include <dztrader/db/database.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/error.h>
-#include <dztrader/tdstore/records.h>
+#include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
 #include <dztrader/tdstore/trade_db.h>
@@ -53,9 +53,9 @@ protected:
             auto session = database->session();
             // 插入序 (rb2605、rb2601) 与期望升序相反: 实现丢掉 ORDER BY instrument_id
             // 时用例必须变红。
-            const std::vector<dztrader::tdstore::InstrumentRecord> records{
+            const std::vector<dztrader::marketstore::InstrumentRecord> records{
                 make_sentinel_record("rb2605"), make_record("rb2601")};
-            dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+            dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
         }
 
         db_ = dz_db_open(trade_db_path_.c_str());
@@ -71,17 +71,17 @@ protected:
     }
 
     /// 往行情库追加合约行（生产同路径；独立连接，写完即关）
-    void write_instruments(std::span<const dztrader::tdstore::InstrumentRecord> records) {
+    void write_instruments(std::span<const dztrader::marketstore::InstrumentRecord> records) {
         auto database = dztrader::db::Database::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
             dztrader::db::market_schemas());
         auto session = database->session();
-        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+        dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
     }
 
     /// 全字段记录（值回读断言基准；日期为 DzDate 纪元天数）。
-    static dztrader::tdstore::InstrumentRecord make_record(const std::string& instrument_id) {
-        dztrader::tdstore::InstrumentRecord r{};
+    static dztrader::marketstore::InstrumentRecord make_record(const std::string& instrument_id) {
+        dztrader::marketstore::InstrumentRecord r{};
         r.instrument_id = instrument_id;
         r.exchange_id = "SHFE";
         r.instrument_name = "螺纹钢";
@@ -97,9 +97,9 @@ protected:
     }
 
     /// 期权记录：option_type/strike/underlying 三列有值。
-    static dztrader::tdstore::InstrumentRecord make_option_record(
+    static dztrader::marketstore::InstrumentRecord make_option_record(
         const std::string& instrument_id) {
-        dztrader::tdstore::InstrumentRecord r = make_record(instrument_id);
+        dztrader::marketstore::InstrumentRecord r = make_record(instrument_id);
         r.product_class = "option";
         r.option_type = DZ_OPTION_CALL;
         r.option_strike = 4800.0;
@@ -108,9 +108,9 @@ protected:
     }
 
     /// 哨兵记录: `DzDate` NA=0、C 类空串、非期权。
-    static dztrader::tdstore::InstrumentRecord make_sentinel_record(
+    static dztrader::marketstore::InstrumentRecord make_sentinel_record(
         const std::string& instrument_id) {
-        dztrader::tdstore::InstrumentRecord r = make_record(instrument_id);
+        dztrader::marketstore::InstrumentRecord r = make_record(instrument_id);
         r.instrument_name = "";
         r.product_id = "";
         r.list_date = 0;
@@ -210,7 +210,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
     {
-        const std::vector<dztrader::tdstore::InstrumentRecord> records{
+        const std::vector<dztrader::marketstore::InstrumentRecord> records{
             make_option_record("SR509C4800")};
         write_instruments(records);
     }
@@ -228,9 +228,9 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsPutOptionType) {
     {
-        dztrader::tdstore::InstrumentRecord record = make_option_record("SR509P4800");
+        dztrader::marketstore::InstrumentRecord record = make_option_record("SR509P4800");
         record.option_type = DZ_OPTION_PUT;
-        const std::vector<dztrader::tdstore::InstrumentRecord> records{record};
+        const std::vector<dztrader::marketstore::InstrumentRecord> records{record};
         write_instruments(records);
     }
 

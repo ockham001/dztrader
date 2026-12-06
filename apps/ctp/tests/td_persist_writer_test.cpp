@@ -19,10 +19,10 @@
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Statement.h>
 
-#include <dztrader/data_type.h>              // DZ_OPTION_*
-#include <dztrader/date_time/date.h>         // Date (DzDate 构造)
-#include <dztrader/marketstore/market_db.h>  // ensure_market_db (行情库夹具)
-#include <dztrader/tdstore/records.h>
+#include <dztrader/data_type.h>                // DZ_OPTION_*
+#include <dztrader/date_time/date.h>           // Date (DzDate 构造)
+#include <dztrader/marketstore/instruments.h>  // InstrumentRecord
+#include <dztrader/marketstore/market_db.h>    // ensure_market_db (行情库夹具)
 #include <dztrader/tdstore/schema_catalog.h>
 #include <dztrader/tdstore/trade_db.h>
 
@@ -275,8 +275,8 @@ protected:
         tmp_dir_ = dztrader::test::unique_temp_dir("dz_td_persist_test");
         std::filesystem::create_directories(tmp_dir_);
         db_path_ = (tmp_dir_ / "trade.db").string();
-        // 行情库由 master 建库门面造出（#643 起行情写入者只打开既有 market.db、不建库）；
-        // 合约表在 #646 之前由行情写入者建连时幂等自愈。
+        // 行情库由 master 建库门面造出（#643 起行情写入者只打开既有 market.db、不建库）。
+        // #646 起 `ensure_market_db` 连合约表与 4 个索引一起建出，写入者不再自愈建表。
         market_db_path_ = (tmp_dir_ / "market.db").string();
         (void)dztrader::marketstore::ensure_market_db(market_db_path_);
     }
@@ -592,7 +592,7 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     writer.open();
     writer.start_writer();
 
-    tdstore::InstrumentRecord record{};
+    marketstore::InstrumentRecord record{};
     record.instrument_id = "IF2509";
     record.exchange_id = "CFFEX";
     record.instrument_name = "hs300 index future";
@@ -606,7 +606,7 @@ TEST_F(TdPersistWriterTest, InstrumentPersistedColumnsExact) {
     record.updated_at = 1700000000123;  // 2023-11-14T22:13:20Z
     // 合约字典只有整批入队一种形态（逐行 `Kind::Instrument` 已随 #624 删除）。
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+                               .data = std::vector<marketstore::InstrumentRecord>{record}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -640,7 +640,7 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
     writer.start_writer();
 
     const auto make_option = [](std::string instrument_id, int32_t option_type) {
-        tdstore::InstrumentRecord record{};
+        marketstore::InstrumentRecord record{};
         record.instrument_id = std::move(instrument_id);
         record.exchange_id = "CZCE";
         record.product_class = "option";
@@ -658,8 +658,8 @@ TEST_F(TdPersistWriterTest, InstrumentOptionColumnsPersistedAsText) {
     };
     writer.enqueue(PersistTask{
         .kind = PersistTask::Kind::InstrumentBatch,
-        .data = std::vector<tdstore::InstrumentRecord>{make_option("SR509C4800", DZ_OPTION_CALL),
-                                                       make_option("SR509P4800", DZ_OPTION_PUT)}});
+        .data = std::vector<marketstore::InstrumentRecord>{
+            make_option("SR509C4800", DZ_OPTION_CALL), make_option("SR509P4800", DZ_OPTION_PUT)}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -683,7 +683,7 @@ TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
     writer.open();
     writer.start_writer();
 
-    tdstore::InstrumentRecord record{};
+    marketstore::InstrumentRecord record{};
     record.instrument_id = "SP  rb2601&rb2602";  // 套利合约：无挂牌日/最后交易日
     record.exchange_id = "SHFE";
     record.product_class = "spread";
@@ -694,7 +694,7 @@ TEST_F(TdPersistWriterTest, InstrumentDateSentinelsNeverEpochDay) {
     record.last_trade_date = 0;  // DZ_DATE_NA
     record.updated_at = 1700000000123;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+                               .data = std::vector<marketstore::InstrumentRecord>{record}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -710,7 +710,7 @@ TEST_F(TdPersistWriterTest, InstrumentNonOptionColumnsDroppedToNull) {
     writer.open();
     writer.start_writer();
 
-    tdstore::InstrumentRecord record{};
+    marketstore::InstrumentRecord record{};
     record.instrument_id = "rb2701";
     record.exchange_id = "SHFE";
     record.product_class = "futures";
@@ -726,7 +726,7 @@ TEST_F(TdPersistWriterTest, InstrumentNonOptionColumnsDroppedToNull) {
     record.underlying_id = "rb";
     record.updated_at = 1700000000123;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+                               .data = std::vector<marketstore::InstrumentRecord>{record}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
@@ -745,7 +745,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
     const auto make_row = [](std::string instrument_id, std::string exchange_id,
                              std::string product_class, double contract_size, double step_size,
                              double price_tick, int32_t option_type = 0) {
-        tdstore::InstrumentRecord record{};
+        marketstore::InstrumentRecord record{};
         record.instrument_id = std::move(instrument_id);
         record.exchange_id = std::move(exchange_id);
         record.product_class = std::move(product_class);
@@ -758,7 +758,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
         record.updated_at = 1700000000123;
         return record;
     };
-    std::vector<tdstore::InstrumentRecord> batch{
+    std::vector<marketstore::InstrumentRecord> batch{
         make_row("rb2701", "SHFE", "futures", 10, 1, 1),              // 合法
         make_row("bad_price_tick", "SHFE", "futures", 10, 1, 0),      // A 类：price_tick <= 0
         make_row("bad_contract_size", "SHFE", "futures", 0, 1, 1),    // A 类：contract_size <= 0
@@ -773,7 +773,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectedRowsAreNotPersisted) {
         make_row("bad_option_type", "CZCE", "option", 10, 1, 0.2, 5),  // DZ_OPTION_* 之外
     };
     // `updated_at` 缺失（A 类无哨兵）同样拒行
-    tdstore::InstrumentRecord no_updated_at =
+    marketstore::InstrumentRecord no_updated_at =
         make_row("no_updated_at", "SHFE", "futures", 10, 1, 1);
     no_updated_at.updated_at = 0;
     batch.push_back(std::move(no_updated_at));
@@ -811,7 +811,7 @@ TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists)
     writer.open();
     writer.start_writer();
 
-    tdstore::InstrumentRecord record{};
+    marketstore::InstrumentRecord record{};
     record.instrument_id = "xx2701.NEWEX";
     record.exchange_id = "NEWEX";
     record.product_class = "futures";
@@ -822,42 +822,13 @@ TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists)
     record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
     record.updated_at = 1700000000123;
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                               .data = std::vector<tdstore::InstrumentRecord>{record}});
+                               .data = std::vector<marketstore::InstrumentRecord>{record}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
 
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
         << "a namespaced row from an unregistered exchange must pass the identity guard";
     EXPECT_EQ(scalar_market_text("SELECT instrument_id FROM instruments"), "xx2701.NEWEX");
-}
-
-TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
-    // #645：合约表在行情库（trade.db 已降为四张交易表）。本用例只测 bind 接缝，直接在行情库
-    // 建出合约表（与行情写入者建连时的临时桥同一份 DDL），不经过写入者线程。
-    SQLite::Database db(market_db_path_, SQLite::OPEN_READWRITE);
-    db.exec(tdstore::build_table_ddl(tdstore::instruments_schema()));
-    SQLite::Statement stmt(db, tdstore::build_upsert_sql(tdstore::instruments_schema()));
-
-    tdstore::InstrumentRecord record{};
-    record.instrument_id = "rb2701";
-    record.exchange_id = "SHFE";
-    record.product_class = "futures";
-    record.contract_size = 10;
-    record.step_size = 1;
-    record.price_tick = 1;
-    record.list_date = dztrader::Date{2026, 1, 19}.days_since_epoch();
-    record.last_trade_date = dztrader::Date{2026, 6, 19}.days_since_epoch();
-    record.updated_at = 1700000000123;
-
-    EXPECT_FALSE(bind_instrument(stmt, record, ""))
-        << "empty gateway must reject the row (A class, no sentinel)";
-
-    stmt.reset();
-    stmt.clearBindings();
-    ASSERT_TRUE(bind_instrument(stmt, record, "dztd_test"));
-    stmt.exec();
-    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
-        << "positive control: the same record with a gateway must persist";
 }
 
 // 整批合约入队（#624 / ADR 0071 决策 5）：一个 `Kind::InstrumentBatch` 里 N 行必须在
@@ -872,12 +843,12 @@ TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
     writer.open();
     writer.start_writer();
 
-    std::vector<tdstore::InstrumentRecord> batch;
+    std::vector<marketstore::InstrumentRecord> batch;
     // 3 万行 = 实盘 29811 行的量级（ADR 0071 实测：华鑫期货账户 29816 行）。
     constexpr int kRows = 30000;
     batch.reserve(kRows);
     for (int i = 0; i < kRows; ++i) {
-        tdstore::InstrumentRecord record{};
+        marketstore::InstrumentRecord record{};
         record.instrument_id = std::format("IF{:05d}", i);
         record.exchange_id = "CFFEX";
         record.instrument_name = record.instrument_id;
@@ -1783,9 +1754,9 @@ TEST_F(TdPersistWriterTest, WriteConnectionPragmasApplyFifteenSecondTimeout) {
 }
 
 /// 一行合法的合约字典记录（各用例共用，避免每处重抄 15 列构造）。
-tdstore::InstrumentRecord make_instrument_row(const std::string& instrument_id,
-                                              const char* exchange_id = "SHFE") {
-    tdstore::InstrumentRecord record{};
+marketstore::InstrumentRecord make_instrument_row(const std::string& instrument_id,
+                                                  const char* exchange_id = "SHFE") {
+    marketstore::InstrumentRecord record{};
     record.instrument_id = instrument_id;
     record.exchange_id = exchange_id;
     record.product_class = "futures";
@@ -1811,9 +1782,9 @@ TEST_F(TdPersistWriterTest, WritersRejectKindsTheyDoNotOwn) {
     market.start_writer();
 
     // 交易写入者收到合约批次 → 拒（trade.db 里没有合约行）。
-    trade.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("RB643")}});
+    trade.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("RB643")}});
     // 行情写入者收到委托 → 拒（market.db 里没有委托表，更没有行）。
     market.enqueue(PersistTask{PersistTask::Kind::Order, make_order(643, 1)});
 
@@ -1832,28 +1803,25 @@ TEST_F(TdPersistWriterTest, WritersRejectKindsTheyDoNotOwn) {
         << "the market database must never grow a trade table";
 }
 
-/// 行情写入者打开 master 建出的行情库时，幂等自愈合约表（#646 之前的临时桥）。
-TEST_F(TdPersistWriterTest, MarketWriterCreatesInstrumentsTableOnOpen) {
+/// 合约表由 master 建库门面建出（#646）：行情写入者打开既有库后直接可写，不再自愈建表。
+TEST_F(TdPersistWriterTest, MarketWriterWritesIntoMasterBuiltInstrumentsTable) {
+    // premise：`ensure_market_db` 已按行情存储层的声明建出表与 4 个索引（AC：#646）。
     ASSERT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                                 "name='instruments'"),
-              0)
-        << "premise: master 建库门面本票之前只建三张小节表";
-    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
-    writer.open();
-    writer.start_writer();
-
-    ASSERT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                                "name='instruments'"),
-              1);
-    // 4 个查询维度索引一并建出（ADR 0071；主键的 autoindex 不算在内）。
+              1)
+        << "master's ensure_market_db must create the instruments table";
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND "
                                 "name IN ('idx_instruments_list_date','idx_instruments_product_id',"
                                 "'idx_instruments_underlying_id','idx_instruments_product_class')"),
               4);
+    PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
+    writer.open();
+    writer.start_writer();
+
     // 交易库里不得出现合约表相关写入（#645 起 trade.db 根本没有合约表，本用例固定写端口径）。
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(5)));
     writer.stop();
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1);
@@ -1868,9 +1836,9 @@ TEST_F(TdPersistWriterTest, MarketWriterNeverCreatesMissingDatabase) {
                          recorder_.callback());
     EXPECT_NO_THROW(writer.open()) << "建连失败不得抛给交易路径 (ADR 0042 §5)";
     writer.start_writer();
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
     const uint64_t token = writer.enqueue_flush_signal();
     EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(300)))
         << "a missing market db must degrade (no commit), not be created by td";
@@ -1891,9 +1859,9 @@ TEST_F(TdPersistWriterTest, MarketWriterDoesNotRebuildCorruptDatabase) {
                          recorder_.callback());
     EXPECT_NO_THROW(writer.open());
     writer.start_writer();
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
     const uint64_t token = writer.enqueue_flush_signal();
     EXPECT_FALSE(writer.wait_flush(token, std::chrono::milliseconds(300)));
     writer.stop();
@@ -1917,9 +1885,9 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
                          recorder_.callback());
     EXPECT_NO_THROW(writer.open());
     writer.start_writer();
-    writer.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
     const uint64_t pending = writer.enqueue_flush_signal();
     EXPECT_FALSE(writer.wait_flush(pending, std::chrono::milliseconds(200)))
         << "a corrupt market db must degrade (no commit) while td does not rebuild it";
@@ -1953,9 +1921,9 @@ TEST_F(TdPersistWriterTest, StuckMarketWriterDoesNotBlockTradeWrites) {
     market.start_writer();
 
     // 行情写入者的任务永远提交不了（库缺失）。
-    market.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+    market.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
     // 交易写入者不受影响。
     trade.enqueue(PersistTask{PersistTask::Kind::Order, make_order(643, 1)});
     ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
@@ -1986,7 +1954,7 @@ TEST_F(TdPersistWriterTest, CorruptionRebuildIsIsolatedPerDatabase) {
         market.start_writer();
         market.enqueue(PersistTask{
             .kind = PersistTask::Kind::InstrumentBatch,
-            .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});
+            .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2643")}});
         ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
         market.stop();
     }
@@ -2015,9 +1983,9 @@ TEST_F(TdPersistWriterTest, CorruptionRebuildIsIsolatedPerDatabase) {
                          recorder_.callback());
     market.open();
     market.start_writer();
-    market.enqueue(
-        PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                    .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2644")}});
+    market.enqueue(PersistTask{
+        .kind = PersistTask::Kind::InstrumentBatch,
+        .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("rb2644")}});
     ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
     market.stop();
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 2)

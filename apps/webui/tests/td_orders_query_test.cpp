@@ -6,7 +6,7 @@
  * 游标分页的稳定性、降级 reason 码。不断言 SQL 文本与私有成员。
  *
  * 库形态用**真 schema**（交易库 `tdstore::ensure_trade_db` / 行情库
- * `marketstore::ensure_market_db` + 合约表临时桥，见 `td_market_db_fixture.h`）：测试若与
+ * `marketstore::ensure_market_db`（四张表含合约字典），见 `td_market_db_fixture.h`）：测试若与
  * schema 漂移（列名/列序变化）必须变红，而不是靠手抄 DDL 掩盖。委托行写入统一走共享夹具
  * `td_order_row_writer.h`（列清单的唯一实现，unit-test-standard §5.4）。
  *
@@ -74,7 +74,7 @@ protected:
     }
 
     /// 真 schema 建两库（#644 双库读）：交易库 = tdstore 建库门面；行情库 = marketstore
-    /// 建库门面 + 合约表（临时桥，见 `td_market_db_fixture.h`）。
+    /// 建库门面（四张表含合约字典，见 `td_market_db_fixture.h`）。
     void create_db() {
         (void)dztrader::tdstore::ensure_trade_db(db_path_);
         const std::string error = dztrader::test::create_market_db(market_db_path_);
@@ -654,8 +654,8 @@ TEST_F(TdOrdersQueryTest, MarketDbAvailableDoesNotEmitMarketReason) {
 TEST_F(TdOrdersQueryTest, MarketDbWithoutInstrumentTableFallsBackSilently) {
     create_db();
     {
-        // 版本匹配但合约表缺失（#646 之前的行情库形态 / 被手工删表）：库本身可读，
-        // 只是没有这份元数据 → 按「取不到」处理，**不**冒充库不可用原因。
+        // 版本匹配但合约表缺失（被手工删表 / 建库中断）：库本身可读，只是没有这份元数据
+        // → 按「取不到」处理，**不**冒充库不可用原因。
         sqlite3* db = nullptr;
         ASSERT_EQ(SQLITE_OK, sqlite3_open(market_db_path_.c_str(), &db));
         EXPECT_EQ(SQLITE_OK, exec_sql(db, "DROP TABLE instruments"));

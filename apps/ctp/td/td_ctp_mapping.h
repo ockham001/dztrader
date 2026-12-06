@@ -8,10 +8,10 @@
 
 #include <ThostFtdcUserApiStruct.h>
 
-#include <dztrader/core/core_struct.h>  // DzOrderReq
-#include <dztrader/data_type.h>         // DzOrderStatus/DzPriceType
-#include <dztrader/struct.h>            // DzTradingAccount
-#include <dztrader/tdstore/records.h>   // tdstore::InstrumentRecord
+#include <dztrader/core/core_struct.h>         // DzOrderReq
+#include <dztrader/data_type.h>                // DzOrderStatus/DzPriceType
+#include <dztrader/struct.h>                   // DzTradingAccount
+#include <dztrader/marketstore/instruments.h>  // marketstore::InstrumentRecord
 
 #include "td/td_account_session_pure.h"  // CancelContext (撤单定位字段)
 #include "td/td_persist_records.h"       // OrderRecord/TradeRecord (组合扩展 strategy_api POD)
@@ -188,14 +188,14 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             int32_t trading_day,
                             UnknownEnumSink* unknown = nullptr) noexcept;
 
-/// CTP InstrumentField -> tdstore 规范记录（schema v2 / ADR 0071；`updated_at` 由调用方填）.
+/// CTP InstrumentField -> 行情库规范记录（schema v2 / ADR 0071；`updated_at` 由调用方填）.
 /// - `instrument_id` 与 `underlying_id` 都按平台命名空间构造（契约 instrument §5）：国内期货所
 ///   不加后缀，其余交易所加 `.交易所id`；命名空间判定走 `libs/core` 交易所注册表。
 /// - `product_class` 转 DB 的 17 值小写蛇形文本；`option_type` 保留 `DzOptionType` 数值
 ///   （编码为 `call`/`put` 是写端 `bind_instrument` 的职责）。
 /// - CTP 无 ListedDate 字段，用 OpenDate 映射 `list_date`；ExpireDate 映射 `last_trade_date`
 ///   （实盘核对为最后交易日，契约 §11 已结案；非法/空输入经 parse_ctp_date 回退 DZ_DATE_NA）。
-tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept;
+marketstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& f) noexcept;
 
 // ============================================================================
 // 合约表紧凑视图 (下单热路径, #578)
@@ -203,7 +203,7 @@ tdstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentField& 
 
 /// 单合约的静态交易规则视图: 下单热路径一次查表拿全, 无需二次查询 (#578).
 ///
-/// 与 `tdstore::InstrumentRecord` 的分工: 后者是持久化/审计用的全字段记录 (6 个
+/// 与 `marketstore::InstrumentRecord` 的分工: 后者是持久化/审计用的全字段记录 (6 个
 /// std::string, 内联进合约表会撑到 ADR 0068 决策 5 实测的 3.5MB 量级); 本结构只放
 /// 「下单决策真的会读」的**子集**, 由同一份 CTP 字段各自映射 (两处字段集合不同:
 /// `product_code`/四个下单量只在 brief 里, `instrument_name`/日期/期权列只在 record 里)。

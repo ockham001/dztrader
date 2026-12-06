@@ -3,9 +3,9 @@
 本契约规定合约信息的**查询化通路**。
 
 合约静态数据**不再走帧推送**：`DZ_FRAME_TD_INSTRUMENT` 与 `DzInstrumentInfo`/`DzInstrumentLeg`/`DzInstrumentExt`/`DzInstrumentTickTier`
-已全链路删除、帧号释放（ADR 0011）；静态数据一律经**交易库（`trade.db`）** `instruments` 表查询（`dz_db_query_instruments`）。
-类型层真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）、
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`tdstore::schema_catalog`，交易库 schema v2：`instruments` 表声明随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建）。总则见《帧契约：通用规则》。
+已全链路删除、帧号释放（ADR 0011）；静态数据一律经**行情库（`market.db`）** `instruments` 表查询（`dz_db_query_instruments`）。
+类型层真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`，写端契约/行绑定）、
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；`instruments` 表 15 列随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建，归属行情存储层随 #646 落地）。总则见《帧契约：通用规则》。
 
 **实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；`dz_db_open_default` 懒打开、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口）。
 
@@ -31,10 +31,10 @@
 
 ## 4. instruments 表字段（15 列）
 
-真相源：`libs/tdstore/include/dztrader/tdstore/records.h`（`InstrumentRecord`）与
-`libs/tdstore/include/dztrader/tdstore/schema_catalog.h`（`instruments_schema()` 声明；交易库 schema 版本号
+真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`）与
+`libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；行情库 schema 版本号
 （SQLite `PRAGMA` 的 user_version）为 **2**；**无迁移链**——版本不符即旧库改名重建、旧 dev 库直接丢弃，
-ADR 0041 决策 5 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
+ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 15 列全部为物理列、**零 `ext`**；其中 `gateway` 是平台内部列（`platform_internal`），承诺列 **14 个**（§7）。
 
 | 列 | SQLite 类型 | 约束 | 来源与填值 |

@@ -3,7 +3,7 @@
 #include <dztrader/core/exception.h>
 #include <dztrader/db/database.h>
 #include <dztrader/date_time/date.h>
-#include <dztrader/tdstore/records.h>
+#include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
 
@@ -15,7 +15,7 @@
 
 #include "test_temp_dir.h"
 
-namespace dztrader::tdstore {
+namespace dztrader::instrument_query {
 namespace {
 
 class TdInstrumentQueryTest : public ::testing::Test {
@@ -49,7 +49,7 @@ bool row_value_is_null(const dztrader::db::Row& row, std::size_t index) {
 }
 
 TEST_F(TdInstrumentQueryTest, UpsertInstrumentIsIdempotentAndQueryable) {
-    tdstore::InstrumentRecord r{};
+    marketstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
     r.instrument_name = "沪铜2601";
@@ -61,17 +61,17 @@ TEST_F(TdInstrumentQueryTest, UpsertInstrumentIsIdempotentAndQueryable) {
     r.list_date = dztrader::Date{2025, 1, 2}.days_since_epoch();
     r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
     r.updated_at = 1757923200000;  // 2025-09-15T08:00:00Z
-    const tdstore::InstrumentRecord first = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&first, 1),
-                                "test_gateway");
+    const marketstore::InstrumentRecord first = r;
+    instrument_query::upsert_instruments(
+        *session_, std::span<const marketstore::InstrumentRecord>(&first, 1), "test_gateway");
     r.updated_at = 1757923201000;  // 2025-09-15T08:00:01Z
-    const tdstore::InstrumentRecord second = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&second, 1),
-                                "test_gateway");
+    const marketstore::InstrumentRecord second = r;
+    instrument_query::upsert_instruments(
+        *session_, std::span<const marketstore::InstrumentRecord>(&second, 1), "test_gateway");
 
     // 空投影 = schema 全列（15，含平台内部列 `gateway`；C API 的承诺列投影是 14，见
     // db_instruments_test）。
-    const auto result = tdstore::query_instruments(*session_, "cu2601", {});
+    const auto result = instrument_query::query_instruments(*session_, "cu2601", {});
     ASSERT_EQ(result.size(), 1u);
     ASSERT_EQ(result.columns().size(), 15u);
     EXPECT_EQ(result.columns()[0].name, "instrument_id");
@@ -81,7 +81,7 @@ TEST_F(TdInstrumentQueryTest, UpsertInstrumentIsIdempotentAndQueryable) {
 }
 
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
-    tdstore::InstrumentRecord r{};
+    marketstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
     r.product_class = "futures";
@@ -91,12 +91,12 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
     r.list_date = dztrader::Date{2025, 1, 2}.days_since_epoch();
     r.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
     r.updated_at = 1757923200000;
-    const tdstore::InstrumentRecord record = r;
-    tdstore::upsert_instruments(*session_, std::span<const tdstore::InstrumentRecord>(&record, 1),
-                                "test_gateway");
+    const marketstore::InstrumentRecord record = r;
+    instrument_query::upsert_instruments(
+        *session_, std::span<const marketstore::InstrumentRecord>(&record, 1), "test_gateway");
 
     const std::vector<std::string> fields = {"price_tick", "instrument_id"};
-    const auto result = tdstore::query_instruments(*session_, "", fields);
+    const auto result = instrument_query::query_instruments(*session_, "", fields);
     ASSERT_EQ(result.columns().size(), 2u);
     EXPECT_EQ(result.columns()[0].name, "price_tick");
     EXPECT_EQ(result.columns()[1].name, "instrument_id");
@@ -107,7 +107,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsProjectionFollowsRequest) {
 
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsEmptyResultKeepsColumnMeta) {
     const std::vector<std::string> fields = {"price_tick", "instrument_id"};
-    const auto result = tdstore::query_instruments(*session_, "", fields);
+    const auto result = instrument_query::query_instruments(*session_, "", fields);
     ASSERT_EQ(result.columns().size(), 2u);
     EXPECT_EQ(result.columns()[0].name, "price_tick");
     EXPECT_EQ(result.columns()[0].type, dztrader::db::ValueType::Float64);
@@ -119,7 +119,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsEmptyResultKeepsColumnMeta) {
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsUnknownFieldThrows) {
     const std::vector<std::string> fields = {"nope"};
     try {
-        (void)tdstore::query_instruments(*session_, "", fields);
+        (void)instrument_query::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject unknown field";
     } catch (const dztrader::Exception& e) {
         EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
@@ -130,7 +130,7 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsUnknownFieldThrows) {
 TEST_F(TdInstrumentQueryTest, QueryInstrumentsDuplicateFieldThrows) {
     const std::vector<std::string> fields = {"price_tick", "price_tick"};
     try {
-        (void)tdstore::query_instruments(*session_, "", fields);
+        (void)instrument_query::query_instruments(*session_, "", fields);
         FAIL() << "query_instruments should reject duplicate field";
     } catch (const dztrader::Exception& e) {
         EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
@@ -140,15 +140,15 @@ TEST_F(TdInstrumentQueryTest, QueryInstrumentsDuplicateFieldThrows) {
 }
 
 TEST_F(TdInstrumentQueryTest, ToValueCharUsesCharacterCode) {
-    EXPECT_EQ(std::get<int64_t>(tdstore::to_value('B')), 66);
-    EXPECT_EQ(std::get<int64_t>(tdstore::to_value(static_cast<char>(0xFF))), 255);
+    EXPECT_EQ(std::get<int64_t>(instrument_query::to_value('B')), 66);
+    EXPECT_EQ(std::get<int64_t>(instrument_query::to_value(static_cast<char>(0xFF))), 255);
 }
 
 /// 位置编码锁定：`make_instrument_row` 必须按 schema 声明序产出 15 个值（契约 instrument
 /// §4 的列序），并且表示层转换（日期文本、option_type 文本、C 类 NULL、updated_at ISO）
 /// 逐列可见。期望值来自契约，不是从实现里抄的。
 TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
-    tdstore::InstrumentRecord r{};
+    marketstore::InstrumentRecord r{};
     r.instrument_id = "cu2601";
     r.exchange_id = "SHFE";
     r.instrument_name = "沪铜2601";
@@ -162,7 +162,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
     r.option_type = 0;             // 非期权
     r.updated_at = 1757923200123;  // 2025-09-15T08:00:00Z
 
-    const auto row = tdstore::make_instrument_row(r, "test_gateway");
+    const auto row = instrument_query::make_instrument_row(r, "test_gateway");
     ASSERT_EQ(row.size(), 15u);
     EXPECT_EQ(row.get<std::string>(0), "cu2601");
     EXPECT_EQ(row.get<std::string>(1), "SHFE");
@@ -183,7 +183,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowMatchesSchemaOrder) {
 
 /// 期权行的三列 + 哨兵日期（DzDate NA -> 文本哨兵，不落 1970-01-01）。
 TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
-    tdstore::InstrumentRecord r{};
+    marketstore::InstrumentRecord r{};
     r.instrument_id = "SR509C4800";
     r.exchange_id = "CZCE";
     r.product_class = "option";
@@ -197,7 +197,7 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
     r.underlying_id = "SR509";
     r.updated_at = 1757923200123;
 
-    const auto row = tdstore::make_instrument_row(r, "test_gateway");
+    const auto row = instrument_query::make_instrument_row(r, "test_gateway");
     EXPECT_EQ(row.get<std::string>(8), "1900-01-01");
     EXPECT_EQ(row.get<std::string>(9), "9999-12-31");
     EXPECT_EQ(row.get<std::string>(10), "put");
@@ -206,4 +206,4 @@ TEST_F(TdInstrumentQueryTest, MakeInstrumentRowOptionAndDateSentinels) {
 }
 
 }  // namespace
-}  // namespace dztrader::tdstore
+}  // namespace dztrader::instrument_query

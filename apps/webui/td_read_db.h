@@ -71,7 +71,7 @@ inline constexpr const char* kTdMarketReasonField = "market_reason";
 /// **必须等于** `dztrader::marketstore::kMarketSchemaVersion`：与交易库只读版本常量同一条
 /// 纪律——dzweb 生产链接不引入 dzmarketstore（只读库，不需要建库/声明门面），这条耦合由
 /// 测试守卫（`tests/td_market_db_fixture.h` 的 static_assert）。
-inline constexpr int kTdMarketReadSchemaVersion = 1;
+inline constexpr int kTdMarketReadSchemaVersion = 2;
 
 /// sqlite 错误码 → 契约 rest §2.9.8 的**交易库** `reason` 码。
 ///

@@ -1143,7 +1143,7 @@ private:
     ///
     /// **上限**见 {@link kInstrumentPersistBatchMax}：超限就分批 flush，正常路径（国内最多
     /// 3 万行）永不触发。
-    std::vector<tdstore::InstrumentRecord> instrument_persist_buffer_;
+    std::vector<marketstore::InstrumentRecord> instrument_persist_buffer_;
     /// 待写缓冲上限（生产恒为 {@link kInstrumentPersistBatchMax}；测试夹具可缩小）。
     size_t instrument_persist_batch_max_ = kInstrumentPersistBatchMax;
 

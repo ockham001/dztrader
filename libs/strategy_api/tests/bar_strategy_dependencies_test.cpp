@@ -29,7 +29,7 @@
 #include <dztrader/bar_strategy/dependencies.h>
 #include <dztrader/core/path.h>
 #include <dztrader/db/database.h>
-#include <dztrader/tdstore/records.h>
+#include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
 #include <dztrader/tdstore/trade_db.h>
@@ -74,14 +74,14 @@ protected:
                 dztrader::db::market_schemas());
             database->migrate();
             auto session = database->session();
-            const std::vector<dztrader::tdstore::InstrumentRecord> records{
+            const std::vector<dztrader::marketstore::InstrumentRecord> records{
                 make_instrument("rb2601", "SHFE", 10.0, 0.5),
                 // contract_size 必须 > 0：0 会被默认实现判成 Invalid
                 make_instrument("broken_multiple", "SHFE", 0.0, 0.5),
                 // price_tick 必须 > 0：0 同上
                 make_instrument("broken_tick", "DCE", 10.0, 0.0),
             };
-            dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+            dztrader::instrument_query::upsert_instruments(*session, records, "test_gateway");
         }
 
         db_ = dz_db_open(trade_db_path.c_str());
@@ -97,11 +97,11 @@ protected:
     }
 
     /// @brief 一条合约元数据记录（只填元数据缝关心的字段，其余取 schema 默认）
-    static dztrader::tdstore::InstrumentRecord make_instrument(const std::string& instrument_id,
-                                                               const std::string& exchange_id,
-                                                               double contract_size,
-                                                               double price_tick) {
-        dztrader::tdstore::InstrumentRecord record{};
+    static dztrader::marketstore::InstrumentRecord make_instrument(const std::string& instrument_id,
+                                                                   const std::string& exchange_id,
+                                                                   double contract_size,
+                                                                   double price_tick) {
+        dztrader::marketstore::InstrumentRecord record{};
         record.instrument_id = instrument_id;
         record.exchange_id = exchange_id;
         record.instrument_name = instrument_id;
