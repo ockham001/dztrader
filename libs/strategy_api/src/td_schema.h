@@ -26,7 +26,8 @@ namespace dztrader::db {
 /// 全部表声明的投影（序 = `tdstore::tables()`；字段序 = Row 位置序）
 [[nodiscard]] std::span<const ResourceSchema> td_schemas();
 
-/// `instruments` 表声明的投影（`dz_db_query_instruments` 的按列投影查询用）
+/// `instruments` 表声明的投影（按表名查得，不依赖 `tdstore::tables()` 的序；
+/// `dz_db_query_instruments` 的按列投影查询用）
 [[nodiscard]] const ResourceSchema& td_instruments_schema();
 
 /// 某表对策略可见的列名（声明序；已排除 `tdstore` 声明为平台内部的列）。
