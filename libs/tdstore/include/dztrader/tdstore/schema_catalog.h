@@ -1,14 +1,22 @@
 /**
  * @file schema_catalog.h
- * @brief 交易库（trade.db）schema 的平台自有声明（唯一真相源；ADR 0041 / ADR 0071）
+ * @brief 交易库（trade.db）schema 的平台自有声明（唯一真相源；ADR 0041 / ADR 0071 / ADR 0073）
  *
  * 本文件只提供平台自有类型与表声明，不依赖任何 DB 端口：建库 DDL 由声明
  * 机械生成（`build_schema_ddl()`），版本号即 SQLite `PRAGMA user_version`。
  * 无迁移链——版本不符/旧库由 master 启动时改名重建（ADR 0041）。
  *
- * 版本 2（ADR 0071）：`instruments` 表重建为 15 列（删 14 / 改名 6 / 新增 `gateway`），
- * 四张交易表声明不变。旧库按「改名保留 + 新建」处理，`instruments` 数据不保留
- * （登录时从柜台全量重查）。
+ * 版本 3（ADR 0073 决策 8，#645）：`trade.db` 降为**四张交易表**（`instruments` 迁往
+ * `market.db`，ADR 0073 决策 1），`kTdSchemaVersion` 2 → 3。版本升位触发一次整体重建，
+ * 从而清掉旧库里残留的 `instruments` 表（版本一致时只做幂等建表、不删多余表）。
+ * 旧库按「改名保留 + 新建」处理。
+ *
+ * 版本 2（ADR 0071）：`instruments` 表重建为 15 列（删 14 / 改名 6 / 新增 `gateway`）。
+ *
+ * **`instruments` 声明在本文件的过渡状态**：它已不再是 `tables()` 的一员（交易库不建
+ * 这张表），但声明本身保留到 #646——该票把 schema/类型/写端校验整体迁入行情存储层
+ * （`libs/marketstore`），届时本文件的 `instruments_schema()` 删除。当前仅剩两个过渡
+ * 消费者：td 行情写入者建出行情库合约表的临时桥（#643）、SDK 私有 DB 层的投影。
  *
  * 消费方向（ADR 0044 决策 1）：策略 SDK 私有的 DB 层把本声明机械投影为
  * `db::ResourceSchema`（`libs/strategy_api/src/td_schema.h`），依赖方向是
@@ -25,8 +33,9 @@
 namespace dztrader::tdstore {
 
 /// 交易库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）。
-/// v2 = `instruments` 15 列重建（ADR 0071）；四张交易表声明与 v1 相同。
-inline constexpr int kTdSchemaVersion = 2;
+/// v2 = `instruments` 15 列重建（ADR 0071）；v3 = 降为四张交易表、`instruments` 迁出
+/// （ADR 0073 决策 8）。版本不符即改名重建（1.0.0 前无迁移链）。
+inline constexpr int kTdSchemaVersion = 3;
 
 /// 列存储类型（SQLite 亲和性）
 enum class ColumnType : uint8_t { Integer, Real, Text };
@@ -64,19 +73,23 @@ struct TableSchema {
     std::span<const ExpressionIndexSchema> expression_indexes;
 };
 
-/// @name 四张交易表 + `instruments` 合约字典表（ADR 0041 / ADR 0071）
+/// @name 四张交易表（trade.db 的全部表；ADR 0041 / ADR 0073 决策 8）
 /// @{
 const TableSchema& orders_schema();
 const TableSchema& trades_schema();
 const TableSchema& positions_schema();
 const TableSchema& trading_accounts_schema();
-const TableSchema& instruments_schema();
 /// @}
 
-/// 全部表声明（序 = 建表序）
+/// `instruments` 合约字典表声明——**不属于 `tables()`**（#645 起 `trade.db` 不含该表，
+/// 物理落点是 `market.db`）。仅过渡期保留：td 行情写入者（#643）在建连时幂等自愈行情库
+/// 合约表的临时桥，以及 SDK 私有 DB 层的投影；#646 把声明迁入行情存储层后删除。
+const TableSchema& instruments_schema();
+
+/// 交易库全部表声明（序 = 建表序；四张交易表）
 std::span<const TableSchema> tables();
 
-/// 全部建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`；建库唯一入口）
+/// 交易库全部建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`；建库唯一入口）
 std::string build_schema_ddl();
 
 /// 单表建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`）。
@@ -96,7 +109,7 @@ std::string build_schema_ddl();
 
 /// 幂等 upsert SQL（命名参数 `:<列名>`，标识符双引号）：
 /// `INSERT INTO t (cols) VALUES (:cols) ON CONFLICT (键列) DO UPDATE SET 非键列=excluded.非键列`。
-/// 无业务键时退化为纯 INSERT（当前 5 张表都有键）。
+/// 无业务键时退化为纯 INSERT（当前声明的表都有键）。
 [[nodiscard]] std::string build_upsert_sql(const TableSchema& table);
 
 }  // namespace dztrader::tdstore

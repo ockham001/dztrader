@@ -223,6 +223,35 @@ const ColumnSchema* first_non_key_column(const TableSchema& table) {
     return nullptr;
 }
 
+/// 同键写两次（非键列值不同）：第二次必须覆盖而非新增。
+void expect_upsert_overwrites(SQLite::Database& db, const TableSchema& table) {
+    execute_upsert(db, table, 1);
+    execute_upsert(db, table, 2);
+
+    SQLite::Statement count(db, "SELECT COUNT(*) FROM \"" + std::string(table.name) + "\"");
+    ASSERT_TRUE(count.executeStep()) << "table=" << table.name;
+    EXPECT_EQ(count.getColumn(0).getInt(), 1)
+        << "upsert created a duplicate row: table=" << table.name;
+
+    const ColumnSchema* updated = first_non_key_column(table);
+    ASSERT_NE(updated, nullptr) << "table=" << table.name;
+    SQLite::Statement select(db, "SELECT \"" + std::string(updated->name) + "\" FROM \"" +
+                                     std::string(table.name) + "\"");
+    ASSERT_TRUE(select.executeStep()) << "table=" << table.name;
+    switch (updated->type) {
+        case ColumnType::Integer:
+            EXPECT_EQ(select.getColumn(0).getInt64(), 2) << "table=" << table.name;
+            break;
+        case ColumnType::Real:
+            EXPECT_DOUBLE_EQ(select.getColumn(0).getDouble(), 2.25) << "table=" << table.name;
+            break;
+        case ColumnType::Text:
+            EXPECT_EQ(select.getColumn(0).getString(), std::string(updated->name) + "_g2")
+                << "table=" << table.name;
+            break;
+    }
+}
+
 // ============================================================================
 // upsert SQL 结构契约（ADR 0071 决策 7）：SQL 是 schema 声明的机械投影，断言**结构**
 // 而不是字面量——schema 增删列时本文件不用重抄 SQL。四件事全部从 `TableSchema` 机械
@@ -585,19 +614,33 @@ protected:
         path_ = dztrader::test::unique_temp_path("dz_trade_db_schema", "db");
         const TradeDbInitReport report = ensure_trade_db(path_);
         ASSERT_EQ(report.status, TradeDbInitReport::Status::Created);
+        // #645 起 `instruments` 不属于 `trade.db`（声明仍在 tdstore，物理落点是 market.db）：
+        // 该表的 DDL/结构用例在独立临时库上用 `build_table_ddl(instruments_schema())` 建出，
+        // 与交易库解耦；声明迁入行情存储层（#646）后这些用例随声明一起搬走。
+        instruments_path_ = dztrader::test::unique_temp_path("dz_instruments_schema", "db");
+        SQLite::Database instruments(instruments_path_.string(),
+                                     SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
+        instruments.exec(build_table_ddl(instruments_schema()));
     }
-    void TearDown() override { std::filesystem::remove(path_); }
+    void TearDown() override {
+        std::filesystem::remove(path_);
+        std::filesystem::remove(instruments_path_);
+    }
 
     std::filesystem::path path_;
+    std::filesystem::path instruments_path_;
 };
 
 TEST_F(SchemaCatalogTest, DeclaredColumnsMatchCreatedTables) {
     const TableSchema* cases[] = {&orders_schema(), &trades_schema(), &positions_schema(),
-                                  &trading_accounts_schema(), &instruments_schema()};
+                                  &trading_accounts_schema()};
     for (const TableSchema* schema : cases) {
         EXPECT_EQ(declared_columns(*schema), table_columns(path_, std::string(schema->name)))
             << "schema drift: table=" << schema->name;
     }
+    EXPECT_EQ(declared_columns(instruments_schema()),
+              table_columns(instruments_path_, "instruments"))
+        << "schema drift: table=instruments";
 }
 
 TEST_F(SchemaCatalogTest, SchemaVersionAndTables) {
@@ -605,9 +648,14 @@ TEST_F(SchemaCatalogTest, SchemaVersionAndTables) {
     EXPECT_EQ(db.execAndGet("PRAGMA user_version").getInt(), kTdSchemaVersion);
     SQLite::Statement query(db,
                             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
-                            "('orders','trades','positions','trading_accounts','instruments')");
+                            "('orders','trades','positions','trading_accounts')");
     ASSERT_TRUE(query.executeStep());
-    EXPECT_EQ(query.getColumn(0).getInt(), 5);
+    EXPECT_EQ(query.getColumn(0).getInt(), 4);
+    // AC（#645）：trade.db 中不存在 `instruments` 表（版本升位触发重建后也如此）
+    EXPECT_EQ(db.execAndGet("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                            "name='instruments'")
+                  .getInt(),
+              0);
 }
 
 TEST_F(SchemaCatalogTest, OrdersColumnsAndKeys) {
@@ -662,7 +710,7 @@ TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
         "instrument_id", "exchange_id",   "instrument_name", "product_class", "product_id",
         "contract_size", "step_size",     "price_tick",      "list_date",     "last_trade_date",
         "option_type",   "option_strike", "underlying_id",   "updated_at",    "gateway"};
-    EXPECT_EQ(table_columns(path_, "instruments"), expected);
+    EXPECT_EQ(table_columns(instruments_path_, "instruments"), expected);
 
     struct ExpectedColumn {
         std::string_view name;
@@ -679,7 +727,7 @@ TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
         {"underlying_id", "TEXT", false},   {"updated_at", "TEXT", true},
         {"gateway", "TEXT", true},
     };
-    const std::vector<ColumnInfo> columns = table_column_info(path_, "instruments");
+    const std::vector<ColumnInfo> columns = table_column_info(instruments_path_, "instruments");
     ASSERT_EQ(columns.size(), std::size(kExpected));
     for (std::size_t i = 0; i < std::size(kExpected); ++i) {
         SCOPED_TRACE(kExpected[i].name);
@@ -689,7 +737,7 @@ TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
     }
 
     // instrument_id 是单列主键（SQLite 的 TEXT PK 默认允许 NULL，DDL 必须显式 NOT NULL）
-    EXPECT_EQ(primary_key_columns(path_, "instruments"),
+    EXPECT_EQ(primary_key_columns(instruments_path_, "instruments"),
               (std::vector<std::string>{"instrument_id"}));
 
     // updated_at 的 DEFAULT 是 UTC ISO8601（手工插入不写该列时的兜底，契约 §4）。
@@ -705,7 +753,7 @@ TEST_F(SchemaCatalogTest, InstrumentsColumnsTypesAndNullability) {
 
 TEST_F(SchemaCatalogTest, InstrumentsRemovedLegacyColumnsAbsent) {
     // 契约 instrument §8：v2 删除 14 列；6 个改名列的旧名同样不得残留。
-    const std::vector<std::string> columns = table_columns(path_, "instruments");
+    const std::vector<std::string> columns = table_columns(instruments_path_, "instruments");
     const char* dropped[] = {
         "symbol",
         "settle_cycle",
@@ -738,22 +786,22 @@ TEST_F(SchemaCatalogTest, InstrumentsRemovedLegacyColumnsAbsent) {
 TEST_F(SchemaCatalogTest, InstrumentsIndexesDeclaredPerSpec) {
     // 契约 instrument §7：4 个查询维度各一个索引；exchange_id 选择性太低不建索引。
     EXPECT_EQ(
-        index_names(path_, "instruments"),
+        index_names(instruments_path_, "instruments"),
         (std::set<std::string>{"idx_instruments_list_date", "idx_instruments_product_id",
                                "idx_instruments_underlying_id", "idx_instruments_product_class"}));
-    EXPECT_EQ(index_columns(path_, "idx_instruments_list_date"),
+    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_list_date"),
               (std::vector<std::string>{"list_date"}));
-    EXPECT_EQ(index_columns(path_, "idx_instruments_product_id"),
+    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_product_id"),
               (std::vector<std::string>{"product_id"}));
-    EXPECT_EQ(index_columns(path_, "idx_instruments_underlying_id"),
+    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_underlying_id"),
               (std::vector<std::string>{"underlying_id"}));
-    EXPECT_EQ(index_columns(path_, "idx_instruments_product_class"),
+    EXPECT_EQ(index_columns(instruments_path_, "idx_instruments_product_class"),
               (std::vector<std::string>{"product_class"}));
 
     // 逐索引断言：没有任何索引以 exchange_id 开头/包含它（AC：exchange_id 无索引）
     for (const char* index : {"idx_instruments_list_date", "idx_instruments_product_id",
                               "idx_instruments_underlying_id", "idx_instruments_product_class"}) {
-        const std::vector<std::string> keyed = index_columns(path_, index);
+        const std::vector<std::string> keyed = index_columns(instruments_path_, index);
         EXPECT_EQ(std::find(keyed.begin(), keyed.end(), "exchange_id"), keyed.end())
             << "exchange_id must not be indexed: " << index;
     }
@@ -762,7 +810,7 @@ TEST_F(SchemaCatalogTest, InstrumentsIndexesDeclaredPerSpec) {
 TEST_F(SchemaCatalogTest, TradableWindowQueryUsesListDateIndex) {
     // 契约 instrument §7 的「某天可交易」查询形态：`list_date <= :d AND last_trade_date >= :d`。
     // AC（#626）：EXPLAIN QUERY PLAN 必须显示 SEARCH（走索引），不是全表 SCAN。
-    SQLite::Database db(path_.string(), SQLite::OPEN_READONLY);
+    SQLite::Database db(instruments_path_.string(), SQLite::OPEN_READONLY);
     SQLite::Statement plan(db,
                            "EXPLAIN QUERY PLAN SELECT instrument_id FROM instruments "
                            "WHERE list_date <= '2026-12-05' AND last_trade_date >= '2026-12-05'");
@@ -886,52 +934,38 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
     EXPECT_EQ(join_columns(business_key_names(trading_accounts_schema())),
               join_columns(primary_key_columns(path_, "trading_accounts")));
     EXPECT_EQ(join_columns(business_key_names(instruments_schema())),
-              join_columns(primary_key_columns(path_, "instruments")));
+              join_columns(primary_key_columns(instruments_path_, "instruments")));
 }
 
 // 每张表一条结构断言，覆盖四件事（INSERT 列序 / :param 对应 / 冲突目标 / SET 覆盖）。
 // 期望值全部从 TableSchema 派生——schema 增删列时本用例不需要改动（ADR 0071 决策 7）。
 TEST_F(SchemaCatalogTest, UpsertSqlMatchesDeclaredStructure) {
+    std::vector<const TableSchema*> cases;
     for (const TableSchema& table : tables()) {
+        cases.push_back(&table);
+    }
+    // #645 起 `instruments` 不在 trade.db 的 table set 里，但声明仍在本库（#646 迁走）
+    cases.push_back(&instruments_schema());
+    for (const TableSchema* table : cases) {
         const std::vector<std::string> problems =
-            upsert_sql_problems(table, build_upsert_sql(table));
+            upsert_sql_problems(*table, build_upsert_sql(*table));
         EXPECT_TRUE(problems.empty())
-            << "table=" << table.name
+            << "table=" << table->name
             << " violates the upsert sql structure contract:" << render_problems(problems);
     }
 }
 
 TEST_F(SchemaCatalogTest, UpsertOverwritesSameKeyOnRealDatabase) {
-    SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE);
-    const TableSchema* cases[] = {&orders_schema(), &trades_schema(), &positions_schema(),
-                                  &trading_accounts_schema(), &instruments_schema()};
-    for (const TableSchema* table : cases) {
-        // 同键写两次（非键列值不同）：第二次必须覆盖而非新增
-        execute_upsert(db, *table, 1);
-        execute_upsert(db, *table, 2);
-
-        SQLite::Statement count(db, "SELECT COUNT(*) FROM \"" + std::string(table->name) + "\"");
-        ASSERT_TRUE(count.executeStep()) << "table=" << table->name;
-        EXPECT_EQ(count.getColumn(0).getInt(), 1)
-            << "upsert created a duplicate row: table=" << table->name;
-
-        const ColumnSchema* updated = first_non_key_column(*table);
-        ASSERT_NE(updated, nullptr) << "table=" << table->name;
-        SQLite::Statement select(db, "SELECT \"" + std::string(updated->name) + "\" FROM \"" +
-                                         std::string(table->name) + "\"");
-        ASSERT_TRUE(select.executeStep()) << "table=" << table->name;
-        switch (updated->type) {
-            case ColumnType::Integer:
-                EXPECT_EQ(select.getColumn(0).getInt64(), 2) << "table=" << table->name;
-                break;
-            case ColumnType::Real:
-                EXPECT_DOUBLE_EQ(select.getColumn(0).getDouble(), 2.25) << "table=" << table->name;
-                break;
-            case ColumnType::Text:
-                EXPECT_EQ(select.getColumn(0).getString(), std::string(updated->name) + "_g2")
-                    << "table=" << table->name;
-                break;
+    {
+        SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE);
+        for (const TableSchema& table : tables()) {
+            expect_upsert_overwrites(db, table);
         }
+    }
+    // `instruments` 的表在独立临时库里建出（#645：trade.db 不含该表）
+    {
+        SQLite::Database db(instruments_path_.string(), SQLite::OPEN_READWRITE);
+        expect_upsert_overwrites(db, instruments_schema());
     }
 }
 

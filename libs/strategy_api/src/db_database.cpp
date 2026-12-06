@@ -252,6 +252,22 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
     return handle;
 }
 
+db::Session& market_session(DzDatabase& handle) {
+    // 临时桥（#645）：`instruments` 已迁到行情库，但行情域的句柄能力在 #647 才落地；
+    // 这里按需直开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
+    // 白名单只注册合约表——交易域与行情域各一份白名单（ADR 0074 决策 2 的过渡形态）。
+    // #647 把行情域做进句柄的按域懒打开后，本函数与其在 DzDatabase 上的两个字段删除。
+    if (handle.market_session == nullptr) {
+        handle.market_database = db::Database::open(
+            db::Config{
+                .backend = "sqlite",
+                .options = {{"path", paths::market_db().string()}, {"busy_timeout_ms", "5000"}}},
+            db::td_instrument_schemas());
+        handle.market_session = handle.market_database->session(/*read_only=*/true);
+    }
+    return *handle.market_session;
+}
+
 std::unique_ptr<DzDatabase> default_db_handle() {
     DefaultDbCache& cache = default_db_cache();
     const std::string path = trade_db_path();

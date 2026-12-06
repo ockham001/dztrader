@@ -140,7 +140,9 @@ constexpr IndexSchema kTradingAccountsIndexes[] = {
      false},
 };
 
-// instruments：合约元数据（schema v2 / ADR 0071：15 列，全部物理列、零 ext）
+// instruments：合约元数据（schema v2 / ADR 0071：15 列，全部物理列、零 ext）。
+// **#645 起不属于 `tables()`**（trade.db 不含该表，物理落点 market.db）；声明保留到 #646
+// 迁入行情存储层。当前过渡消费者：td 行情写入者建出行情库合约表的临时桥（#643）、SDK 投影。
 // 列序 = 建表列序 = 端口侧 `db::Row` 的位置序（SDK 层机械投影本声明）。
 // `gateway` 是平台内部列，必须声明在表尾（`strategy_visible_columns()` 以「可见列是声明序的
 // 前缀」实现）——承诺给策略的列因此恰好是前 14 列。
@@ -355,8 +357,9 @@ const TableSchema& trading_accounts_schema() { return kTradingAccounts; }
 const TableSchema& instruments_schema() { return kInstruments; }
 
 std::span<const TableSchema> tables() {
-    static const std::array<TableSchema, 5> kAll = {kOrders, kTrades, kPositions, kTradingAccounts,
-                                                    kInstruments};
+    // 四张交易表（ADR 0073 决策 8 / #645）：`instruments` 不在此列——它是 market.db 的表，
+    // 声明暂时由 `instruments_schema()` 单独暴露（#646 迁入行情存储层）。
+    static const std::array<TableSchema, 4> kAll = {kOrders, kTrades, kPositions, kTradingAccounts};
     return kAll;
 }
 
@@ -453,7 +456,7 @@ std::string build_upsert_sql(const TableSchema& table) {
     }
     sql += ") DO ";
     if (key_columns.size() == table.columns.size()) {
-        // 所有列都是业务键：没有可更新的非键列（防御分支；当前 5 张表不触发）
+        // 所有列都是业务键：没有可更新的非键列（防御分支；当前声明的表都不触发）
         sql += "NOTHING";
         return sql;
     }

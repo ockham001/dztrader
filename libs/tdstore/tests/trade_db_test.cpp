@@ -64,13 +64,23 @@ protected:
         return db.execAndGet("PRAGMA user_version").getInt();
     }
 
+    /// 四张交易表的存在数（#645 起 `trade.db` 只有四张；`instruments` 已迁行情库）
     int table_count() const {
         SQLite::Database db(path_.string(), SQLite::OPEN_READONLY);
         return db
             .execAndGet(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
-                "('orders','trades','positions','trading_accounts','instruments')")
+                "('orders','trades','positions','trading_accounts')")
             .getInt();
+    }
+
+    /// `trade.db` 是否残留合约表（#645 AC：不存在）
+    bool has_instruments_table() const {
+        SQLite::Database db(path_.string(), SQLite::OPEN_READONLY);
+        return db.execAndGet(
+                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                     "name = 'instruments'")
+                   .getInt() != 0;
     }
 
     std::filesystem::path path_;
@@ -81,7 +91,8 @@ TEST_F(TradeDbTest, CreatesCurrentSchemaOnFirstStart) {
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Created);
     EXPECT_TRUE(report.backup_path.empty());
     EXPECT_EQ(user_version(), kTdSchemaVersion);
-    EXPECT_EQ(table_count(), 5);
+    EXPECT_EQ(table_count(), 4);
+    EXPECT_FALSE(has_instruments_table()) << "trade.db must not contain the instruments table";
 }
 
 TEST_F(TradeDbTest, RepeatedStartIsIdempotent) {
@@ -111,12 +122,12 @@ TEST_F(TradeDbTest, OldSchemaVersionIsRenamedAndRebuilt) {
     EXPECT_EQ(backup.execAndGet("SELECT COUNT(*) FROM pragma_table_info('orders')").getInt(), 2);
     // 新库为当前 schema 版本
     EXPECT_EQ(user_version(), kTdSchemaVersion);
-    EXPECT_EQ(table_count(), 5);
+    EXPECT_EQ(table_count(), 4);
 }
 
-TEST_F(TradeDbTest, SchemaV1IsRenamedAndRebuiltWithInstrumentsTable) {
-    // AC（#626）：旧库（user_version 不符）自动改名保留并重建；`instruments` 数据不保留
-    // （登录时从柜台重查），旧库本身仍可回查。
+TEST_F(TradeDbTest, SchemaV2IsRenamedAndRebuiltWithoutInstrumentsTable) {
+    // AC（#645）：旧库（v2，含 `instruments`）自动改名保留并重建；新库只有四张交易表、
+    // 不含 `instruments`（版本升位触发整体重建，旧合约表随之消失）。旧库本身仍可回查。
     {
         SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
         db.exec(
@@ -125,31 +136,25 @@ TEST_F(TradeDbTest, SchemaV1IsRenamedAndRebuiltWithInstrumentsTable) {
         db.exec(
             "INSERT INTO instruments (instrument_id, symbol, volume_multiple) "
             "VALUES ('rb2601', 'rb2601', 10)");
-        db.exec("PRAGMA user_version=1");
+        db.exec("PRAGMA user_version=2");
     }
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Rebuilt);
-    EXPECT_EQ(report.previous_version, 1);
+    EXPECT_EQ(report.previous_version, 2);
     EXPECT_EQ(report.rebuild_reason, "schema_version_mismatch");
     ASSERT_FALSE(report.backup_path.empty());
 
-    // 旧库改名保留：仍是 v1（含旧列），数据可回查
+    // 旧库改名保留：仍是 v2（含旧列），数据可回查
     ASSERT_TRUE(std::filesystem::exists(report.backup_path));
     SQLite::Database backup(report.backup_path, SQLite::OPEN_READONLY);
-    EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 1);
+    EXPECT_EQ(backup.execAndGet("PRAGMA user_version").getInt(), 2);
     EXPECT_EQ(backup.execAndGet("SELECT COUNT(*) FROM instruments").getInt(), 1);
     EXPECT_EQ(backup.execAndGet("SELECT symbol FROM instruments").getString(), "rb2601");
 
-    // 新库是当前版本：user_version = 2、instruments 恰 15 列、旧列不再存在
+    // 新库是当前版本（v3）：四张交易表齐全、`instruments` 表不存在
     EXPECT_EQ(user_version(), kTdSchemaVersion);
-    SQLite::Database current(path_.string(), SQLite::OPEN_READONLY);
-    EXPECT_EQ(current.execAndGet("SELECT COUNT(*) FROM pragma_table_info('instruments')").getInt(),
-              15);
-    EXPECT_EQ(current
-                  .execAndGet("SELECT COUNT(*) FROM pragma_table_info('instruments') "
-                              "WHERE name = 'symbol'")
-                  .getInt(),
-              0);
+    EXPECT_EQ(table_count(), 4);
+    EXPECT_FALSE(has_instruments_table()) << "schema v3 must drop the residual instruments table";
 }
 
 TEST_F(TradeDbTest, CorruptFileIsRenamedAndRebuilt) {
@@ -170,7 +175,7 @@ TEST_F(TradeDbTest, CorruptFileIsRenamedAndRebuilt) {
                                 std::istreambuf_iterator<char>());
     EXPECT_EQ(preserved, garbage);
     EXPECT_EQ(user_version(), kTdSchemaVersion);
-    EXPECT_EQ(table_count(), 5);
+    EXPECT_EQ(table_count(), 4);
 }
 
 TEST_F(TradeDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
@@ -180,7 +185,7 @@ TEST_F(TradeDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
     }
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Existing);
-    EXPECT_EQ(table_count(), 5);
+    EXPECT_EQ(table_count(), 4);
 }
 
 TEST_F(TradeDbTest, ReadMaxOrderIdEmptyIsZero) {
@@ -285,7 +290,7 @@ TEST_F(TradeDbTest, BusyDatabaseIsRetryableAndNeverQuarantined) {
     const TradeDbInitReport report = ensure_trade_db(path_);
     EXPECT_EQ(report.status, TradeDbInitReport::Status::Existing);
     EXPECT_EQ(user_version(), kTdSchemaVersion);
-    EXPECT_EQ(table_count(), 5);
+    EXPECT_EQ(table_count(), 4);
 }
 
 }  // namespace

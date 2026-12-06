@@ -30,10 +30,17 @@
  * **本次调用独占的 Session**（`db::Session` 非线程安全、"一线程一 Session"）。
  * 默认库入口 `dz_db_open_default` 只缓存 `db::Database`，Session 每次新建，因此句柄之间
  * 不共享连接，`dz_db_close` 对任何句柄都只是销毁本次返回的包装（无重复关闭/悬垂）。
+ *
+ * `market_*` 是**临时桥（#645）**：`instruments` 随降表迁到行情库，但 ADR 0074 决策 1 的
+ * 「句柄按域懒打开」要到 #647 才落地，`dz_db_query_instruments` 暂时由这里按需直开
+ * `<DZTRADER_HOME>/db/market.db`（`market_session()`）。#647 把行情域做进句柄后本对字段删除。
  */
 struct DzDatabase {
     std::shared_ptr<dztrader::db::Database> database;
     std::shared_ptr<dztrader::db::Session> session;
+    /// 行情域只读入口（懒打开：首次合约查询才建立；#647 收口）
+    std::shared_ptr<dztrader::db::Database> market_database;
+    std::shared_ptr<dztrader::db::Session> market_session;
 };
 
 namespace dztrader::strategy_api_internal {
@@ -53,6 +60,18 @@ DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
  * @return 非空句柄; 失败 (文件不存在/非库/权限) 抛异常 (调用方转 LastError)
  */
 std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
+
+/**
+ * @brief 取该句柄的**行情域**只读 Session（临时桥 #645；#647 把按域懒打开做进句柄后删除）
+ *
+ * 首次调用才打开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
+ * 白名单只注册 `instruments`（`db::td_instrument_schemas()`）。失败抛异常（库缺失 / 不可读 /
+ * 打开失败），调用方 `dz_db_query_instruments` 转 LastError。
+ *
+ * 每个句柄各持一条行情连接（与交易域同一条「一线程一会话」约定）：句柄非线程安全共享，
+ * 多线程各持一个句柄即可。
+ */
+dztrader::db::Session& market_session(DzDatabase& handle);
 
 /**
  * @brief 交易库固定路径（`<DZTRADER_HOME>/db/trade.db`, ADR 0041）

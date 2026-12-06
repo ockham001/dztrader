@@ -36,70 +36,99 @@ ValueType to_db_type(tdstore::ColumnType type) {
     return ValueType::String;
 }
 
-ProjectionStorage build_storage() {
+/// 单表声明 -> `ResourceSchema` 投影（列/索引名 intern 到 storage，不复制列清单）。
+void append_projection(ProjectionStorage& out, const tdstore::TableSchema& table) {
+    ResourceSchema projected;
+    projected.name = intern(out, table.name);
+    projected.fields.reserve(table.columns.size());
+    for (const tdstore::ColumnSchema& column : table.columns) {
+        projected.fields.push_back(FieldSchema{
+            .name = intern(out, column.name),
+            .type = to_db_type(column.type),
+            .nullable = !column.not_null,
+            .primary_key = column.primary_key,
+            .auto_increment = false,
+        });
+    }
+    projected.indexes.reserve(table.indexes.size());
+    for (const tdstore::IndexSchema& index : table.indexes) {
+        IndexSchema projected_index;
+        projected_index.name = intern(out, index.name);
+        projected_index.unique = index.unique;
+        projected_index.fields.reserve(index.columns.size());
+        for (const std::string_view column : index.columns) {
+            projected_index.fields.push_back(intern(out, column));
+        }
+        projected.indexes.push_back(std::move(projected_index));
+    }
+    out.schemas.push_back(std::move(projected));
+}
+
+/// 交易域投影：`tdstore::tables()`（四张交易表；ADR 0073 决策 8 / #645）
+ProjectionStorage build_trade_storage() {
     ProjectionStorage out;
     for (const tdstore::TableSchema& table : tdstore::tables()) {
-        ResourceSchema projected;
-        projected.name = intern(out, table.name);
-        projected.fields.reserve(table.columns.size());
-        for (const tdstore::ColumnSchema& column : table.columns) {
-            projected.fields.push_back(FieldSchema{
-                .name = intern(out, column.name),
-                .type = to_db_type(column.type),
-                .nullable = !column.not_null,
-                .primary_key = column.primary_key,
-                .auto_increment = false,
-            });
-        }
-        projected.indexes.reserve(table.indexes.size());
-        for (const tdstore::IndexSchema& index : table.indexes) {
-            IndexSchema projected_index;
-            projected_index.name = intern(out, index.name);
-            projected_index.unique = index.unique;
-            projected_index.fields.reserve(index.columns.size());
-            for (const std::string_view column : index.columns) {
-                projected_index.fields.push_back(intern(out, column));
-            }
-            projected.indexes.push_back(std::move(projected_index));
-        }
-        out.schemas.push_back(std::move(projected));
+        append_projection(out, table);
     }
     return out;
 }
 
-const ProjectionStorage& storage() {
-    static const ProjectionStorage kStorage = build_storage();
+/// 行情域投影（**临时桥 #645**）：`instruments` 已不属于 `tdstore::tables()`（trade.db 降表），
+/// 物理落点是 `market.db`；但声明仍留在 tdstore、行情域的句柄能力（#647）与声明归属切换
+/// （#646）都还没落地，本层先单独投影这一张表给行情库只读连接当白名单。
+/// #646 把声明迁入 `marketstore` 后改为投影那边的声明，届时本函数的来源随之切换。
+ProjectionStorage build_instruments_storage() {
+    ProjectionStorage out;
+    append_projection(out, tdstore::instruments_schema());
+    return out;
+}
+
+const ProjectionStorage& trade_storage() {
+    static const ProjectionStorage kStorage = build_trade_storage();
     return kStorage;
+}
+
+const ProjectionStorage& instruments_storage() {
+    static const ProjectionStorage kStorage = build_instruments_storage();
+    return kStorage;
+}
+
+/// 按表名找一个 `tdstore` 声明：交易表走 `tables()`，合约表走独立的 `instruments_schema()`
+/// （临时桥，见 `build_instruments_storage`）。找不到返回 nullptr。
+const tdstore::TableSchema* find_declared_table(std::string_view table) {
+    for (const tdstore::TableSchema& declared : tdstore::tables()) {
+        if (declared.name == table) {
+            return &declared;
+        }
+    }
+    if (tdstore::instruments_schema().name == table) {
+        return &tdstore::instruments_schema();
+    }
+    return nullptr;
 }
 
 }  // namespace
 
-std::span<const ResourceSchema> td_schemas() { return storage().schemas; }
+std::span<const ResourceSchema> td_schemas() { return trade_storage().schemas; }
+
+std::span<const ResourceSchema> td_instrument_schemas() { return instruments_storage().schemas; }
 
 const ResourceSchema& td_instruments_schema() {
-    // 按名查，不依赖 `tdstore::tables()` 的序（`.back()` 只在「instruments 恰好是末项」
-    // 时正确；表增删/重排后会静默把别的表当合约表，#640）。
-    const std::string_view name = tdstore::instruments_schema().name;
-    for (const ResourceSchema& schema : storage().schemas) {
-        if (schema.name == name) {
-            return schema;
-        }
-    }
-    throw Exception(DZ_EC_INTERNAL, "instruments schema projection not found | table={}", name);
+    // 单表投影：`instruments` 不在 `tdstore::tables()` 里（#645 降表），投影来源是独立的
+    // `instruments_schema()`；这里不再有「末项 = 合约表」的位置耦合（#640）。
+    return instruments_storage().schemas.front();
 }
 
 std::vector<std::string> strategy_visible_column_names(std::string_view table) {
-    for (const tdstore::TableSchema& declared : tdstore::tables()) {
-        if (declared.name != table) {
-            continue;
-        }
-        std::vector<std::string> names;
-        for (const tdstore::ColumnSchema& column : tdstore::strategy_visible_columns(declared)) {
-            names.emplace_back(column.name);
-        }
-        return names;
+    const tdstore::TableSchema* declared = find_declared_table(table);
+    if (declared == nullptr) {
+        throw Exception(DZ_EC_INVALID_PARAM, "unknown table: table={}", table);
     }
-    throw Exception(DZ_EC_INVALID_PARAM, "unknown table: table={}", table);
+    std::vector<std::string> names;
+    for (const tdstore::ColumnSchema& column : tdstore::strategy_visible_columns(*declared)) {
+        names.emplace_back(column.name);
+    }
+    return names;
 }
 
 }  // namespace dztrader::db

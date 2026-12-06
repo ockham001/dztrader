@@ -2991,9 +2991,11 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
         << "Ready must imply the position snapshot is committed (trade writer drained)";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trading_accounts WHERE date='20261009'"), 1)
         << "Ready must imply the fund row is committed (trade writer drained)";
-    // AC 的否定面：合约字典**不再写进 trade.db**（该表要到 #645 才从交易库降掉，本票只
-    // 保证写端不再往里写）。
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 0)
+    // AC 的否定面：合约字典**不再写进 trade.db**（#645 起交易库根本没有合约表）——从
+    // sqlite_master 断言表不存在，避免对缺失表直接 COUNT 抛错。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                         "name='instruments'"),
+              0)
         << "the instrument batch must never be written into trade.db (only market.db)";
 }
 
