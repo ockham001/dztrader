@@ -12,31 +12,44 @@
 #include <cstdint>
 #include <filesystem>
 #include <iterator>
+#include <memory>
+#include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "scoped_home.h"
 #include "test_temp_dir.h"
 
 namespace {
 
 /// instruments 查询 SDK 接口 (dz_db_query_instruments) 测试（schema v2 / ADR 0071）。
 /// 建库走 tdstore schema 平台自有声明（单源），不出现测试副本。
+///
+/// #645 起 `instruments` 住在行情库：合约表建在 `<DZTRADER_HOME>/db/market.db`（SDK 合约
+/// 查询按部署路径直开行情库的临时桥，见 `db_database.h`），交易库只作为 `dz_db_open`
+/// 显式路径句柄的宿主。故本夹具用 `ScopedHome` 自管临时 `DZTRADER_HOME`（共享 RAII，
+/// `docs/unit-test-standard.md` §5.4）。
 class DbInstrumentsTest : public ::testing::Test {
 protected:
-    std::string db_path_;
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
+    std::string market_db_path_;
+    std::string trade_db_path_;
     DzDatabase* db_ = nullptr;
 
     void SetUp() override {
-        const auto dir = dztrader::test::unique_temp_dir("dz_test_strategy_db_instruments");
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
-        db_path_ = (dir / "trade.db").string();
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_strategy_db_instruments");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        market_db_path_ = (db_dir / "market.db").string();
+        trade_db_path_ = (db_dir / "trade.db").string();
+        (void)dztrader::tdstore::ensure_trade_db(trade_db_path_);
 
         {
-            (void)dztrader::tdstore::ensure_trade_db(db_path_);
             auto database = dztrader::db::Database::open(
-                dztrader::db::Config{.backend = "sqlite", .options = {{"path", db_path_}}},
-                dztrader::db::td_schemas());
+                dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
+                dztrader::db::market_schemas());
+            database->migrate();
             auto session = database->session();
             // 插入序 (rb2605、rb2601) 与期望升序相反: 实现丢掉 ORDER BY instrument_id
             // 时用例必须变红。
@@ -45,7 +58,7 @@ protected:
             dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
         }
 
-        db_ = dz_db_open(db_path_.c_str());
+        db_ = dz_db_open(trade_db_path_.c_str());
         ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
     }
 
@@ -54,7 +67,16 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
-        std::filesystem::remove_all(std::filesystem::path(db_path_).parent_path());
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
+    }
+
+    /// 往行情库追加合约行（生产同路径；独立连接，写完即关）
+    void write_instruments(std::span<const dztrader::tdstore::InstrumentRecord> records) {
+        auto database = dztrader::db::Database::open(
+            dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path_}}},
+            dztrader::db::market_schemas());
+        auto session = database->session();
+        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
     }
 
     /// 全字段记录（值回读断言基准；日期为 DzDate 纪元天数）。
@@ -188,13 +210,9 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsAllPromisedFields) {
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
     {
-        auto database = dztrader::db::Database::open(
-            dztrader::db::Config{.backend = "sqlite", .options = {{"path", db_path_}}},
-            dztrader::db::td_schemas());
-        auto session = database->session();
         const std::vector<dztrader::tdstore::InstrumentRecord> records{
             make_option_record("SR509C4800")};
-        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+        write_instruments(records);
     }
 
     DzResultSet* rs =
@@ -210,14 +228,10 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsOptionRow) {
 
 TEST_F(DbInstrumentsTest, QueryInstrumentsPutOptionType) {
     {
-        auto database = dztrader::db::Database::open(
-            dztrader::db::Config{.backend = "sqlite", .options = {{"path", db_path_}}},
-            dztrader::db::td_schemas());
-        auto session = database->session();
         dztrader::tdstore::InstrumentRecord record = make_option_record("SR509P4800");
         record.option_type = DZ_OPTION_PUT;
         const std::vector<dztrader::tdstore::InstrumentRecord> records{record};
-        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+        write_instruments(records);
     }
 
     DzResultSet* rs = dz_db_query_instruments(db_, "SR509P4800", "option_type");
@@ -335,6 +349,25 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsCommaOnlyFieldsReturnsAll) {
     ASSERT_TRUE(dz_resultset_next(rs));
     EXPECT_STREQ("rb2601", dz_resultset_get_string(rs, 0));
     dz_resultset_close(rs);
+}
+
+/// AC（#645）：合约表已迁行情库 —— 行情库缺失时查询明确失败（NULL + DB_OPEN_FAILED），
+/// 不得返回「看起来正常的空结果」。句柄本身可用（交易库在），失败只归因行情库。
+TEST_F(DbInstrumentsTest, QueryInstrumentsFailsWhenMarketDbMissing) {
+    std::error_code ec;
+    std::filesystem::remove(market_db_path_, ec);
+    ASSERT_EQ(ec.value(), 0) << ec.message();
+
+    DzResultSet* rs = dz_db_query_instruments(db_, "rb2601", nullptr);
+    EXPECT_EQ(nullptr, rs) << "a missing market db must not masquerade as an empty result";
+    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+}
+
+/// AC（#645 的既有约定）：句柄为 NULL 是参数错误，不是数据源不可用。
+TEST_F(DbInstrumentsTest, QueryInstrumentsNullHandleIsInvalidParam) {
+    DzResultSet* rs = dz_db_query_instruments(nullptr, "rb2601", nullptr);
+    EXPECT_EQ(nullptr, rs);
+    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
 }
 
 }  // namespace

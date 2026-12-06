@@ -1065,7 +1065,7 @@ protected:
                        " != " + std::to_string(tdstore::kTdSchemaVersion);
             }
             // 表清单取自 tdstore 的单源声明 (schema_catalog.h 的 tables()), 不在此手抄:
-            // 将来新增第六张表时 build_schema_ddl() 会自动建, 手抄清单会静默漏掉它。
+            // 将来新增表时 build_schema_ddl() 会自动建, 手抄清单会静默漏掉它。
             std::set<std::string> present;
             SQLite::Statement stmt(
                 db, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");
@@ -1076,6 +1076,10 @@ protected:
                 if (!present.contains(std::string(table.name))) {
                     return "missing table: " + std::string(table.name);
                 }
+            }
+            // AC(#645): 交易库降为四张交易表, 合约字典在行情库 -> 不得残留 instruments 表
+            if (present.contains("instruments")) {
+                return "trade db must not contain the instruments table";
             }
         } catch (const std::exception& e) {
             return std::string("trade db read failed: ") + e.what();

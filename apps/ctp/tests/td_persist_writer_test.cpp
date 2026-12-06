@@ -313,10 +313,13 @@ protected:
 TEST_F(TdPersistWriterTest, OpenCreatesAllTables) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
-    EXPECT_EQ(
-        scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                   "name IN ('orders','trades','instruments','positions','trading_accounts')"),
-        5);
+    // #645：trade.db 降为四张交易表（`instruments` 迁 market.db）
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                         "name IN ('orders','trades','positions','trading_accounts')"),
+              4);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                         "name = 'instruments'"),
+              0);
     EXPECT_EQ(scalar_int("PRAGMA user_version"), tdstore::kTdSchemaVersion);
     writer.stop();
 }
@@ -829,8 +832,10 @@ TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists)
 }
 
 TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
-    (void)tdstore::ensure_trade_db(db_path_);
-    SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
+    // #645：合约表在行情库（trade.db 已降为四张交易表）。本用例只测 bind 接缝，直接在行情库
+    // 建出合约表（与行情写入者建连时的临时桥同一份 DDL），不经过写入者线程。
+    SQLite::Database db(market_db_path_, SQLite::OPEN_READWRITE);
+    db.exec(tdstore::build_table_ddl(tdstore::instruments_schema()));
     SQLite::Statement stmt(db, tdstore::build_upsert_sql(tdstore::instruments_schema()));
 
     tdstore::InstrumentRecord record{};
@@ -851,7 +856,7 @@ TEST_F(TdPersistWriterTest, InstrumentRejectsEmptyGatewayAtBindSeam) {
     stmt.clearBindings();
     ASSERT_TRUE(bind_instrument(stmt, record, "dztd_test"));
     stmt.exec();
-    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM instruments"), 1)
+    EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 1)
         << "positive control: the same record with a gateway must persist";
 }
 
@@ -1172,11 +1177,13 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
               std::string::npos)
         << "rebuilt notification body must be prose: "
         << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
-    // 新库 schema 完整.
-    EXPECT_EQ(
-        scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                   "name IN ('orders','trades','instruments','positions','trading_accounts')"),
-        5);
+    // 新库 schema 完整（#645：trade.db 降为四张交易表，`instruments` 迁 market.db）.
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                         "name IN ('orders','trades','positions','trading_accounts')"),
+              4);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                         "name = 'instruments'"),
+              0);
 
     // 交易路径未阻塞: 启动后任务照常落库.
     writer.start_writer();
@@ -1843,7 +1850,7 @@ TEST_F(TdPersistWriterTest, MarketWriterCreatesInstrumentsTableOnOpen) {
                                 "name IN ('idx_instruments_list_date','idx_instruments_product_id',"
                                 "'idx_instruments_underlying_id','idx_instruments_product_class')"),
               4);
-    // 交易库里不得出现合约表相关写入（trade.db 仍有该表是 #645 的事，本票只保证不写）。
+    // 交易库里不得出现合约表相关写入（#645 起 trade.db 根本没有合约表，本用例固定写端口径）。
     writer.enqueue(
         PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
                     .data = std::vector<tdstore::InstrumentRecord>{make_instrument_row("rb2643")}});

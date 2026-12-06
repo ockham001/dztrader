@@ -27,6 +27,7 @@
 
 #include <dztrader/api.h>
 #include <dztrader/bar_strategy/dependencies.h>
+#include <dztrader/core/path.h>
 #include <dztrader/db/database.h>
 #include <dztrader/tdstore/records.h>
 #include "td_instrument_query.h"
@@ -34,9 +35,12 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "scoped_home.h"
 #include "test_temp_dir.h"
 
 namespace {
@@ -49,32 +53,38 @@ using dztrader::bar_strategy_internal::MetadataResult;
 using dztrader::bar_strategy_internal::MetadataStatus;
 using dztrader::bar_strategy_internal::query_archive_history;
 
-/// @brief 依赖缝默认实现测试夹具：临时目录里建一份真实 td 库（instruments 表）
+/// @brief 依赖缝默认实现测试夹具：临时 `DZTRADER_HOME` 里建行情库（instruments 表）
+///
+/// #645 起合约表住在 `market.db`：默认元数据来源按部署路径直开行情库（临时桥，见
+/// `db_database.h`），故本夹具必须把 `DZTRADER_HOME` 指向临时目录；交易库只作为
+/// `dz_db_open` 显式路径句柄的宿主。
 class BarStrategyDependenciesTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        const std::filesystem::path dir =
-            dztrader::test::unique_temp_dir("dz_test_bar_dependencies");
-        std::filesystem::create_directories(dir);
-        dir_ = dir;
-        const std::string db_path = (dir / "trade.db").string();
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_bar_dependencies");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        const std::string trade_db_path = (db_dir / "trade.db").string();
+        const std::string market_db_path = (db_dir / "market.db").string();
 
-        (void)dztrader::tdstore::ensure_trade_db(db_path);
-        auto database = dztrader::db::Database::open(
-            dztrader::db::Config{.backend = "sqlite", .options = {{"path", db_path}}},
-            dztrader::db::td_schemas());
-        auto session = database->session();
-        const std::vector<dztrader::tdstore::InstrumentRecord> records{
-            make_instrument("rb2601", "SHFE", 10.0, 0.5),
-            // contract_size 必须 > 0：0 会被默认实现判成 Invalid
-            make_instrument("broken_multiple", "SHFE", 0.0, 0.5),
-            // price_tick 必须 > 0：0 同上
-            make_instrument("broken_tick", "DCE", 10.0, 0.0),
-        };
-        dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+        (void)dztrader::tdstore::ensure_trade_db(trade_db_path);
+        {
+            auto database = dztrader::db::Database::open(
+                dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path}}},
+                dztrader::db::market_schemas());
+            database->migrate();
+            auto session = database->session();
+            const std::vector<dztrader::tdstore::InstrumentRecord> records{
+                make_instrument("rb2601", "SHFE", 10.0, 0.5),
+                // contract_size 必须 > 0：0 会被默认实现判成 Invalid
+                make_instrument("broken_multiple", "SHFE", 0.0, 0.5),
+                // price_tick 必须 > 0：0 同上
+                make_instrument("broken_tick", "DCE", 10.0, 0.0),
+            };
+            dztrader::tdstore::upsert_instruments(*session, records, "test_gateway");
+        }
 
-        // dz_db_open 是显式路径（SQLite）语义：与默认配置解析无关，测试不依赖 DZTRADER_HOME
-        db_ = dz_db_open(db_path.c_str());
+        db_ = dz_db_open(trade_db_path.c_str());
         ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
     }
 
@@ -83,8 +93,7 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
-        std::error_code ec;
-        std::filesystem::remove_all(dir_, ec);
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
     }
 
     /// @brief 一条合约元数据记录（只填元数据缝关心的字段，其余取 schema 默认）
@@ -107,7 +116,7 @@ protected:
         return record;
     }
 
-    std::filesystem::path dir_;
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
     DzDatabase* db_ = nullptr;
 };
 
@@ -152,6 +161,21 @@ TEST_F(BarStrategyDependenciesTest, MetadataSourceUnavailableWithoutDatabase) {
     EXPECT_EQ(result.status, MetadataStatus::SourceUnavailable);
     EXPECT_DOUBLE_EQ(result.spec.volume_multiple, 0.0);
     EXPECT_DOUBLE_EQ(result.spec.price_tick, 0.0);
+}
+
+/// 句柄可用但行情库缺失（#645 桥：合约表住在 `market.db`）→ SourceUnavailable
+///
+/// 这是「部署缺库」而不是「该合约不存在」：四态语义必须区分开（Missing ≠ SourceUnavailable），
+/// 与上面 nullptr 用例覆盖的是同一降级口径的不同触发面。
+TEST_F(BarStrategyDependenciesTest, MetadataSourceUnavailableWhenMarketDbMissing) {
+    std::error_code ec;
+    std::filesystem::remove(dztrader::paths::market_db(), ec);
+    ASSERT_EQ(ec.value(), 0) << ec.message();
+
+    // db_ 尚未打开过行情域（句柄按需懒打开），此刻删除行情库才会命中真正的打开失败
+    const MetadataResult result = load_archive_metadata(db_, "rb2601");
+    EXPECT_EQ(result.status, MetadataStatus::SourceUnavailable);
+    EXPECT_FALSE(result.message.empty()) << "an unavailable source must carry a diagnostic message";
 }
 
 // ============================================================

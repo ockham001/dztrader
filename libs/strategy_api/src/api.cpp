@@ -1500,6 +1500,7 @@ using strategy_api_internal::db_open_readonly;
 using strategy_api_internal::db_query_order_trade;
 using strategy_api_internal::db_query_position;
 using strategy_api_internal::db_query_trading_account;
+using strategy_api_internal::market_session;
 using strategy_api_internal::to_db_query_result;
 
 /// 逗号分隔列名 -> 列名列表 (逐项 trim 空格, 空项跳过); NULL/"" -> 空 (调用方回填承诺列)
@@ -1720,7 +1721,9 @@ DZ_API DzResultSet* dz_db_query_bar(DzDatabase* db,
 DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                                             const char* instrument_id,
                                             const char* fields) {
-    if (db == nullptr || db->session == nullptr) {
+    // 只要求句柄非空：合约查询走行情域连接（临时桥，见 `market_session`），不依赖交易域
+    // session——ADR 0074 决策 1 的空句柄/按域懒打开模型下，交易域 session 可以尚未建立。
+    if (db == nullptr) {
         LastError::set(DZ_EC_INVALID_PARAM, "db handle is null");
         return NULL;
     }
@@ -1738,8 +1741,10 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                 }
             }
         }
+        // 合约表已随 #645 降表迁到行情库（trade.db 只剩四张交易表）：行情域连接按需
+        // 打开（临时桥，#647 把按域懒打开做进句柄后改为 `db` 句柄自己的行情会话）。
         auto result = tdstore::query_instruments(
-            *db->session, instrument_id != nullptr ? instrument_id : "", requested);
+            market_session(*db), instrument_id != nullptr ? instrument_id : "", requested);
         return db_rs_from_result(to_db_query_result(std::move(result))).release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());

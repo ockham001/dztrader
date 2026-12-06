@@ -1,12 +1,14 @@
-#ifndef DZTRADER_MASTER_TESTS_SCOPED_HOME_H_
-#define DZTRADER_MASTER_TESTS_SCOPED_HOME_H_
+#ifndef DZTRADER_CORE_TESTS_SCOPED_HOME_H_
+#define DZTRADER_CORE_TESTS_SCOPED_HOME_H_
 
 /**
  * @file scoped_home.h
- * @brief 测试内临时覆盖 `DZTRADER_HOME` 的 RAII（master 的库/路径用例共用）
+ * @brief 测试内临时覆盖 `DZTRADER_HOME` 的 RAII（全仓测试共用，`docs/unit-test-standard.md`
+ * §5.4 在册）
  *
- * 为什么共享（`docs/unit-test-standard.md` §5.2/§5.4）：`trade_db_test` 与
- * `market_db_test` 都要「每个用例独占一个 home + 结束恢复」，逐份复制即重复基建。
+ * 为什么共享（`docs/unit-test-standard.md` §5.2/§5.4）：master 的库/路径用例与 SDK 的
+ * 「按部署路径打开行情库」用例都要「每个用例独占一个 home + 结束恢复」，逐份复制即重复
+ * 基建，且恢复顺序（先清缓存、后恢复环境）会被各抄一份的副本写反。
  *
  * 语义：构造时建进程唯一临时目录、设 `DZTRADER_HOME` 并清路径缓存；析构时先清缓存再恢复
  * 原值（有则设回、无则 unset）并删目录。**必须保持「先 reset 缓存、后恢复环境」的顺序**：
@@ -22,13 +24,13 @@
 
 #include "test_temp_dir.h"
 
-namespace dztrader::master::test {
+namespace dztrader::test {
 
 /// 测试内临时覆盖 `DZTRADER_HOME`，析构时恢复原值并清空路径缓存。
 class ScopedHome {
 public:
     /// @param name 临时目录名前缀（各用例给不同的名字，便于残留排查）
-    explicit ScopedHome(std::string_view name = "master_test_home")
+    explicit ScopedHome(std::string_view name = "test_scoped_home")
         : home_(dztrader::test::unique_temp_dir(name)),
           original_(dztrader::env::get("DZTRADER_HOME")) {
         std::filesystem::create_directories(home_);
@@ -61,6 +63,6 @@ private:
     std::optional<std::string> original_;
 };
 
-}  // namespace dztrader::master::test
+}  // namespace dztrader::test
 
-#endif  // DZTRADER_MASTER_TESTS_SCOPED_HOME_H_
+#endif  // DZTRADER_CORE_TESTS_SCOPED_HOME_H_

@@ -81,7 +81,7 @@
 | 头 | 提供什么 |
 |---|---|
 | `libs/core/tests/test_temp_dir.h` | `dztrader::test::unique_temp_dir()` / `unique_temp_path()`：进程唯一临时路径，atexit 清理（3.5 的唯一实现）；`unique_temp_dir_tracked()` 登记 + 退出期统一清理；`ScopedTempDir`（作用域内自清理）。**零模块依赖**（pid 走 `GetCurrentProcessId`/`getpid`，不含 Boost、不含 dzcore），任何叶子库测试目标都可直接链 `dztest_support` 复用 |
-| `apps/master/tests/scoped_home.h` | `dztrader::master::test::ScopedHome`：测试内临时覆盖 `DZTRADER_HOME` 的 RAII（构造设进程唯一临时 home + 清路径缓存，析构先清缓存再恢复原环境并删目录——顺序颠倒会让下次 `paths::*` 读到已删目录）。`trade_db_test` / `market_db_test` 共用 |
+| `libs/core/tests/scoped_home.h` | `dztrader::test::ScopedHome`：测试内临时覆盖 `DZTRADER_HOME` 的 RAII（构造设进程唯一临时 home + 清路径缓存，析构**先清缓存、再恢复原环境**并删目录——顺序颠倒会让下次 `paths::*` 读到已删目录）。master 的 `trade_db_test` / `market_db_test` 与 SDK 的 `db_instruments_test` / `bar_strategy_dependencies_test` 共用（#645 从 `apps/master/tests/` 上收） |
 | `libs/marketstore/tests/sqlite_probe.h` | marketstore 自身用例的 sqlite3 工具：`SqliteDb`（RAII 连接守卫，默认旗标同 `sqlite3_open`、只读断言显式传 `SQLITE_OPEN_READONLY`）、`query_scalar` / `query_count` / `table_exists` / `exec_sql`。**不含 gtest、不含任何被测语义**（表名/列名/种子期望值仍由各用例自写，避免 helper 与被测代码一起错）；`trading_sessions_test` / `market_db_test` 共用 |
 | `libs/core/tests/test_self_probe.h` | `run_self_probe()` + `kTrackedTempDirProbeFlag`：自派子进程跑探针（`main()` 分发），用于行为只在进程退出时/被进程级缓存锚定而进程内无从断言的场景（先例 `this_process_test` / `temp_dir_test`，#516）。依赖 Boost.Process + dzcore 的 `this_process::exe_path()`，仅供 dzcore 自己的测试用；单独成头是为让 `test_temp_dir.h` 保持零依赖（#633 C6） |
 | `libs/strategy_api/tests/bar_test_data.h` | 交易日内秒常量（`TSEC_09_00` 等）+ `day_session_table()` / `day_auction_session_table()`：交易小节与竞价窗口表的**唯一**定义 |
