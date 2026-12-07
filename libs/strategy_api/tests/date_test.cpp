@@ -97,8 +97,10 @@ static_assert(alignof(MimicBarDateC) == alignof(MimicBarDateCpp));
 // 「只换 date、不改 ABI」的硬证据：mimic 的 C 版照抄真实 `bar::Bar` 的字段与顺序，
 // 因此两版等价就等价于「把 `Bar::date` 换成 `Date` 不需要重排」。
 //
-// 只比 `sizeof`/`alignof` 是不够的（等宽字段互换位置、改名、尾部多一个 padding 字段都能
-// 骗过它们），故逐字段钉 `offsetof` + 类型：任何一处偏移或宽度变化都会编译失败。
+// 只比 `sizeof`/`alignof` 不够（等宽字段互换位置能骗过它们），故逐字段钉
+// `offsetof` + 类型：任何一处偏移或宽度变化都会编译失败，改名则是编译期符号不存在。
+// 已知盲区（有意接受）：往 7 字节尾部 padding 里塞一个更小的新字段（如 `bool`@89）不会
+// 改变 sizeof/alignof 与既有偏移，这套断言抓不到——那时 `Bar` 的 ABI 也确实没变。
 #define DZ_TEST_ASSERT_FIELD_LAYOUT(field)                                                   \
     static_assert(offsetof(MimicBarDateC, field) == offsetof(bar::Bar, field),               \
                   "field " #field " moved in mimic Bar layout");                             \
@@ -722,10 +724,11 @@ TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
     // AC 原文要「mimic `Bar` 字段布局」——`Bar` 里能用 Date 替换的字段只有 `date`；
     // 时间字段是交易日内秒（ADR 0031 决策 2），不属 `Time` 的坐标，保持裸 `int32_t` 不动。
     //
-    // 必须先 memset：`Bar` 有 7 字节尾部 padding（is_final@88 之后），两版结构各建一个
+    // 必须先 memset：`Bar` 有 7 字节尾部 padding（`is_final`@88 之后），两版结构各建一个
     // **独立局部对象**时这些字节的值未指定，直接整块 memcmp 会把 padding 当字段比。
-    // 实测 clang -O0/-O2 会因 padding 不同而判失败、gcc 恰好清零——这是可移植性缺陷，
-    // 不是断言太严。先清零再比，比的就只剩「字段偏移 + 字段值」，正是要证的东西。
+    // 实测 gcc 恰好把 padding 清零（全档位通过），clang 不清零（-O0/-O2 失败；
+    // 具体 memcmp 返回值随构建变化，不写死数字）——这是可移植性缺陷，不是断言太严。
+    // 先清零再比，比的就只剩「字段偏移 + 字段值」，正是要证的东西。
     MimicBarDateC c_row;
     MimicBarDateCpp cpp_row;
     std::memset(static_cast<void*>(&c_row), 0, sizeof(c_row));
