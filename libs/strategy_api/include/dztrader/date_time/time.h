@@ -2,7 +2,12 @@
 #define DZTRADER_DATE_TIME_TIME_H_
 
 #include <chrono>
+#include <compare>
 #include <cstdint>
+#include <ostream>
+#include <type_traits>
+
+#include <dztrader/data_type.h>
 
 #include "./dt_common.h"
 #include "./dt_formatter.h"
@@ -13,13 +18,21 @@ namespace dztrader {
 /**
  * @brief 日内时间：距午夜秒数（墙钟秒，0..86399）
  *
- * 精度口径是**秒**，与 shm 侧的 `DzTime` 同语义；亚秒能力属于通用日期时间库
- * `DateTime`，不在本基本类型上（issue #655）。与 `DzTime` 的双向隐式互转属于后续票
- * （#658），本类型当前不提供。
+ * 与 shm 侧的纯 C 类型 `DzTime`（`int32_t`，距午夜秒数）**逐位一致**且双向隐式互转，
+ * 因此「从 shm 读出直接赋值」「算好时间直接写回 shm 字段」「和 C 层的值直接比较」全部
+ * 零摩擦；互转在 `-O2` 下是纯寄存器搬运（ADR 0075 决策 2、9）。
  *
- * 裸 `int32_t` 构造**不校验且 noexcept**：shm 边界必须能承载任意位模式（如
- * `parse_ctp_time` 的哨兵 `-1`），校验职责归唯一命名工厂
- * `from_seconds_since_midnight()`。
+ * 精度口径：**秒**。亚秒能力属于通用日期时间库 `DateTime`，不在本基本类型上
+ * （ADR 0075 决策 1、6）。`Time` 与 `Date` 互相不可转换、不可比较（类型安全，ADR 0075
+ * 决策 3）。
+ *
+ * 裸 `DzTime` 构造**不校验且 noexcept**：shm 边界必须能承载任意位模式（如
+ * `parse_ctp_time` 的哨兵 `-1`），校验职责归唯一命名工厂 `from_seconds_since_midnight()`
+ * （ADR 0075 决策 8）。
+ *
+ * @warning 已知残留风险（无法用类型系统消灭，见 ADR 0075 Consequences）：
+ *          `std::chrono::milliseconds{t}` 会把秒值静默当毫秒；`if (t)`、`int i = t;` 合法
+ *          ——双向隐式的固有代价。
  */
 class Time {
     using Parser = details::DateTimeParser;
@@ -27,10 +40,16 @@ class Time {
 public:
     constexpr Time() = default;
 
-    /// @brief 裸秒值构造：不校验、noexcept（承载 shm 哨兵；校验入口见
+    /// @brief shm -> C++ 隐式构造：不校验、noexcept（承载 shm 哨兵；校验入口见
     /// from_seconds_since_midnight）
-    constexpr explicit Time(int32_t secs_since_midnight) noexcept
+    ///
+    /// 形参类型就是 `DzTime`，语义无歧义：这是「默认赋值 / 函数传参 / 写回 shm 字段」零摩擦
+    /// 的唯一实现方式（ADR 0075 决策 2）。
+    constexpr Time(DzTime secs_since_midnight) noexcept
         : secs_(secs_since_midnight) {}
+
+    /// @brief C++ -> shm 隐式转换（零开销，ADR 0075 决策 2）
+    constexpr operator DzTime() const noexcept { return secs_; }
 
     /// @brief 时/分/秒构造（不校验，如需校验用 from_hh_mm_ss）
     constexpr Time(int32_t h, int32_t m, int32_t s = 0) noexcept
@@ -182,6 +201,17 @@ public:
     friend constexpr bool operator==(const Time&, const Time&) = default;
     friend constexpr auto operator<=>(const Time&, const Time&) = default;
 
+    // 与 DzTime 的混合比较：恰好两个重载即可覆盖全部 7 个比较运算符 × 两个方向（14 种
+    // 形态）——反向 `dz < t` 由 `<=>` 的重写规则自动反转，不需要额外声明（ADR 0075 决策 3）。
+    // 双向隐式下若没有这两个，`t == dz` 会在内建 `int == int` 与 `Time == Time` 之间二义。
+    friend constexpr bool operator==(const Time& lhs, DzTime rhs) noexcept {
+        return lhs.secs_ == rhs;
+    }
+
+    friend constexpr std::strong_ordering operator<=>(const Time& lhs, DzTime rhs) noexcept {
+        return lhs.secs_ <=> rhs;
+    }
+
     template <details::WholeSecondDuration DurationType>
     constexpr Time operator+(const DurationType& duration) const noexcept {
         const std::chrono::seconds total = std::chrono::seconds{secs_} + duration;
@@ -213,6 +243,84 @@ public:
         return std::chrono::duration_cast<DurationType>(std::chrono::seconds{secs_ - rhs.secs_});
     }
 
+    // 从严护栏（ADR 0075 决策 4、5）：双向隐式下 `t + 5` 会静默退化成内建 `int` 加法、
+    // 绕过日内回卷；秒精度类型加毫秒只能靠静默取整。这些路径全部用 concept 约束的 delete
+    // 模板封死——一条声明覆盖全部非 duration 类型，比逐个具体重载更彻底（后者要 20+ 条
+    // 声明，且 `int64_t` / `uint32_t` 实参仍会漏）。
+    //
+    // 例外两处：`Time - Time` 是合法差值（返回 duration，见上方 operator-），故 (Time, T)
+    // 方向的 `-` 不封 Time；`std::ostream << Time` 是合法输出，故反向 `<<` 放行 ostream 家族。
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator+(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator+(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> && !std::is_same_v<T, Time>)
+    friend Time operator-(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> && !std::is_same_v<T, Time>)
+    friend Time operator-(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator*(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator*(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator/(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator/(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator%(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator%(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator<<(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> &&
+                 !std::is_base_of_v<std::ostream, std::remove_cvref_t<T>>)
+    friend Time operator<<(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator>>(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator>>(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator&(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator&(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator|(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator|(const T&, const Time&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator^(const Time&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Time operator^(const T&, const Time&) = delete;
+
+    // 一元运算同样会经 `operator DzTime` 静默退化成内建 `int` 运算，且比二元更隐蔽：
+    // `Time a = -t;` 先取 `-34200` 再隐式构造回 `Time`，得到一个**越界**的 `Time`（违反
+    // 本类型的 0..86399 不变量，把 ADR 0075 决策 8「只有 shm 承载坏位模式」的前提破掉）。
+    // 只封接受 Time 自身的那一版，`-std::chrono::seconds{5}` 等真实 duration 取负不受影响。
+    // `!t` 有意保留：真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+    friend Time operator-(const Time&) = delete;
+    friend Time operator+(const Time&) = delete;
+    friend Time operator~(const Time&) = delete;
+
     friend std::ostream& operator<<(std::ostream& os, const Time& t) { return os << t.to_string(); }
 
 private:
@@ -240,6 +348,16 @@ private:
 
     int32_t secs_ = 0;  ///< 距离午夜以来的秒数（语义同 DzTime）
 };
+
+// 「无运行时开销」的机器证明（ADR 0075 决策 9）：将来谁给 Time 加成员或虚函数，
+// 这里立刻编译失败，而不是在 shm 热路径上悄悄退化。
+static_assert(sizeof(Time) == sizeof(DzTime), "time must have the same size as dztime");
+static_assert(alignof(Time) == alignof(DzTime), "time must have the same alignment as dztime");
+static_assert(std::is_trivially_copyable_v<Time>, "time must be trivially copyable");
+static_assert(std::is_standard_layout_v<Time>, "time must be standard layout");
+static_assert(std::is_convertible_v<DzTime, Time>, "dztime must convert to time implicitly");
+static_assert(std::is_convertible_v<Time, DzTime>, "time must convert to dztime implicitly");
+
 }  // namespace dztrader
 
 #endif  // DZTRADER_DATE_TIME_TIME_H_

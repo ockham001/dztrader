@@ -1,6 +1,12 @@
+#include "c_interop_probe.h"
+
+#include <dztrader/data_type.h>
 #include <dztrader/date_time/time.h>
 
+#include <bit>
 #include <chrono>
+#include <compare>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -8,6 +14,7 @@
 #include <gtest/gtest.h>
 
 using namespace dztrader;
+using namespace dztrader::strategy_api::test;
 
 namespace {
 
@@ -86,7 +93,33 @@ template <typename D>
 struct CanSubAssignDuration<D, std::void_t<decltype(std::declval<Time&>() -= std::declval<D>())>>
     : std::true_type {};
 
+// ---------------------------------------------------------------------------
+// 互转 / 混合比较 / 裸整数算术拒绝项（#658 AC）同样用 detection idiom 固化。
+// 拒绝项不是靠「没写测试」维持：表达式不良构就为 false，随重构立刻可回归。
+// ---------------------------------------------------------------------------
+
 }  // namespace
+
+// ============================================================
+// 布局与零开销（ADR 0075 决策 9，#658 AC）
+// ============================================================
+static_assert(sizeof(Time) == sizeof(DzTime), "time must stay bit-identical to dztime");
+static_assert(alignof(Time) == alignof(DzTime), "time alignment must match dztime");
+static_assert(std::is_trivially_copyable_v<Time>, "time must be trivially copyable");
+static_assert(std::is_standard_layout_v<Time>, "time must be standard layout");
+static_assert(std::is_convertible_v<DzTime, Time>, "dztime -> time must be implicit");
+static_assert(std::is_convertible_v<Time, DzTime>, "time -> dztime must be implicit");
+static_assert(std::is_nothrow_constructible_v<Time, DzTime>,
+              "bare dztime construction must stay noexcept (shm sentinel)");
+
+// ============================================================
+// 互转 / 混合比较 / 从严护栏的编译期断言
+//
+// 全部落在下面的 `TEST_F` 用例里（仓内先例 `dt_common_test.cpp` 的 ConceptsTest）：
+// 断言与用例同名同址，读者不必在文件头与用例体之间来回对照；同一批 `static_assert`
+// 只写一份。布局事实（ADR 0075 决策 9）例外——它们由头文件自身断言，这里再从消费方
+// TU 复核一次，故保留在文件作用域。
+// ============================================================
 
 class TimeTest : public ::testing::Test {
 protected:
@@ -241,6 +274,19 @@ TEST_F(TimeTest, OperatorPlusDuration) {
     EXPECT_EQ(r.hour(), 12);
 }
 
+TEST_F(TimeTest, DurationArithmeticWrapsWithinDay) {
+    // 三个可用的 duration 档位都要正确跨午夜回卷，不是只有 hours 可用（#658 AC）。
+    EXPECT_EQ((Time{23, 59, 59} + std::chrono::seconds{1}), (Time{0, 0, 0}));
+    EXPECT_EQ((Time{23, 59, 0} + std::chrono::minutes{1}), (Time{0, 0, 0}));
+    EXPECT_EQ((Time{23, 0, 0} + std::chrono::hours{2}), (Time{1, 0, 0}));
+    EXPECT_EQ((Time{0, 0, 1} - std::chrono::seconds{1}), (Time{0, 0, 0}));
+    EXPECT_EQ((Time{0, 0, 0} - std::chrono::seconds{1}), (Time{23, 59, 59}));
+    EXPECT_EQ((Time{0, 30, 0} - std::chrono::minutes{60}), (Time{23, 30, 0}));
+    EXPECT_EQ((Time{1, 0, 0} - std::chrono::hours{2}), (Time{23, 0, 0}));
+    // 超过一整天仍回卷到日内
+    EXPECT_EQ((Time{9, 0, 0} + std::chrono::hours{30}), (Time{15, 0, 0}));
+}
+
 TEST_F(TimeTest, OperatorMinusDuration) {
     Time t{10, 0, 0};
     auto r = t - std::chrono::hours{2};
@@ -277,6 +323,73 @@ TEST_F(TimeTest, ComparisonOperators) {
     EXPECT_GT(b, a);
     EXPECT_GE(b, a);
     EXPECT_GE(a, a);
+}
+
+TEST_F(TimeTest, ImplicitConversionBothDirections) {
+    const Time t{9, 30, 15};
+    const DzTime dz = t;  // C++ -> C 隐式
+    EXPECT_EQ(dz, 34215);
+    const Time back = dz;  // C -> C++ 隐式
+    EXPECT_EQ(back, t);
+    EXPECT_EQ(round_trip(Time{dz}), t);
+}
+
+TEST_F(TimeTest, WritesIntoShmFieldWithoutCast) {
+    // MimicTickC 是共享探针头里「shm 帧字段位置」的唯一模型（`DzTick` 的 (date, time, …)
+    // 前缀），与 date_test 的同名用例复用同一份布局事实。
+    MimicTickC holder;
+    holder.time = Time{21, 0, 0};  // 直接写进 DzTime 字段
+    EXPECT_EQ(holder.time, 75600);
+    const Time read_back = holder.time;  // 从 DzTime 字段直接读
+    EXPECT_EQ(read_back, night_session_);
+    EXPECT_EQ(holder.time, read_back);  // 与裸 C 值直接比较
+}
+
+TEST_F(TimeTest, MixedComparisonAllForms) {
+    // 先钉住「混合比较存在」这件事本身：删掉任一 friend 重载或配套的重写规则，
+    // 下面某条 EXPECT 会变成「取内建 int 比较」或直接不编译（ADR 0075 决策 3）。
+    static_assert(CanEq<Time, DzTime>::value);
+    static_assert(CanEq<DzTime, Time>::value);
+    static_assert(CanLt<Time, DzTime>::value);
+    static_assert(CanLt<DzTime, Time>::value);
+    static_assert(CanSpaceship<Time, DzTime>::value);
+    static_assert(CanSpaceship<DzTime, Time>::value);
+
+    const Time t{9, 30, 15};
+    const DzTime same = 34215;
+    const DzTime later = 34216;
+    const DzTime earlier = 34214;
+
+    // 12 种形态：== != < <= > >= × 两个方向（<=> 另行断言，见下）
+    EXPECT_TRUE(t == same);
+    EXPECT_TRUE(same == t);
+    EXPECT_FALSE(t != same);
+    EXPECT_FALSE(same != t);
+    EXPECT_TRUE(t < later);
+    EXPECT_TRUE(later > t);
+    EXPECT_TRUE(earlier < t);
+    EXPECT_TRUE(t > earlier);
+    EXPECT_TRUE(t <= same);
+    EXPECT_TRUE(same >= t);
+    EXPECT_TRUE(t >= same);
+    EXPECT_TRUE(same <= t);
+
+    // <=> 两个方向（反向由 rewritten candidate 自动反转）
+    EXPECT_EQ((t <=> same), std::strong_ordering::equal);
+    EXPECT_EQ((t <=> later), std::strong_ordering::less);
+    EXPECT_EQ((later <=> t), std::strong_ordering::greater);
+    EXPECT_EQ((same <=> t), std::strong_ordering::equal);
+    EXPECT_EQ((earlier <=> t), std::strong_ordering::less);
+}
+
+TEST_F(TimeTest, BitCastRoundTripIsLossless) {
+    const Time t{9, 30, 15};
+    const DzTime bits = std::bit_cast<DzTime>(t);
+    EXPECT_EQ(bits, 34215);
+    EXPECT_EQ(std::bit_cast<Time>(bits), t);
+    const Time sentinel{-1};
+    EXPECT_EQ(std::bit_cast<DzTime>(sentinel), -1);
+    EXPECT_EQ(std::bit_cast<Time>(std::bit_cast<DzTime>(sentinel)).seconds_since_midnight(), -1);
 }
 
 TEST_F(TimeTest, FromHhMmSsValid) {
@@ -479,4 +592,56 @@ TEST_F(TimeTest, TimeDifferenceYieldsDuration) {
     Time a{9, 0, 0};
     Time b{10, 30, 0};
     EXPECT_EQ((b - a).count(), 5400);
+}
+
+// ---------------------------------------------------------------------------
+// 裸整数算术全部编译期拒绝（#658 AC）。拒绝项与上面 duration 收窄分开成组：
+// 前者来自 concept 约束的 delete 模板（ADR 0075 决策 4），后者来自 WholeSecondDuration
+// 约束（决策 5），失效原因不同，报错时能直接指向哪一层护栏坏了。
+// ---------------------------------------------------------------------------
+TEST_F(TimeTest, BareIntegerArithmeticIsRejected) {
+    static_assert(!CanAdd<Time, int>::value);
+    static_assert(!CanAdd<int, Time>::value);
+    static_assert(!CanSub<Time, int>::value);
+    static_assert(!CanSub<int, Time>::value);
+    static_assert(!CanMul<Time, int>::value);
+    static_assert(!CanMul<int, Time>::value);
+    static_assert(!CanDiv<Time, int>::value);
+    static_assert(!CanDiv<int, Time>::value);
+    static_assert(!CanMod<Time, int>::value);
+    static_assert(!CanMod<int, Time>::value);
+    static_assert(!CanShl<Time, int>::value);
+    static_assert(!CanShl<int, Time>::value);
+    static_assert(!CanShr<Time, int>::value);
+    static_assert(!CanShr<int, Time>::value);
+    static_assert(!CanBand<Time, int>::value);
+    static_assert(!CanBand<int, Time>::value);
+    static_assert(!CanBor<Time, int>::value);
+    static_assert(!CanBor<int, Time>::value);
+    static_assert(!CanXor<Time, int>::value);
+    static_assert(!CanXor<int, Time>::value);
+    // 宽整型实参也被同一条模板覆盖
+    static_assert(!CanAdd<Time, int64_t>::value);
+    static_assert(!CanAdd<uint32_t, Time>::value);
+    static_assert(!CanMul<Time, int64_t>::value);
+    // Time + Time 无意义（Time - Time 合法，见 TimeDifferenceYieldsDuration）
+    static_assert(!CanAdd<Time, Time>::value);
+    SUCCEED();
+}
+
+// ---------------------------------------------------------------------------
+// 一元运算同样会经 `operator DzTime` 静默退化成内建 int 运算，且比二元更隐蔽：
+// `Time a = -t;` 先取负再隐式构造回 Time，得到**越界**值（违反 0..86399 不变量）。
+// `!t` 有意保留——真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+// ---------------------------------------------------------------------------
+TEST_F(TimeTest, UnaryOperatorsAreRejected) {
+    static_assert(!CanUnaryMinus<Time>::value);
+    static_assert(!CanUnaryPlus<Time>::value);
+    static_assert(!CanComplement<Time>::value);
+    static_assert(CanLogicalNot<Time>::value);
+    // 真实 duration 的取负不受影响（日内回卷靠它实现）
+    static_assert(CanUnaryMinus<std::chrono::seconds>::value);
+    static_assert(CanUnaryMinus<std::chrono::hours>::value);
+    EXPECT_EQ((Time{0, 0, 0} - std::chrono::hours{2}), (Time{22, 0, 0}));
+    SUCCEED();
 }

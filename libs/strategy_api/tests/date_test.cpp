@@ -1,13 +1,79 @@
+#include "c_interop_probe.h"
 #include "date_exhaustive_cases.h"
 
+#include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/date_time/time.h>
 
+#include <bit>
 #include <chrono>
+#include <compare>
+#include <cstdint>
+#include <cstring>
 #include <sstream>
+#include <type_traits>
+#include <utility>
 #include <gtest/gtest.h>
 
 using namespace dztrader;
 using namespace dztrader::strategy_api::test;
+
+// ============================================================
+// 布局与零开销（ADR 0075 决策 9，#658 AC）
+// ============================================================
+static_assert(sizeof(Date) == sizeof(DzDate), "date must stay bit-identical to dzdate");
+static_assert(alignof(Date) == alignof(DzDate), "date alignment must match dzdate");
+static_assert(std::is_trivially_copyable_v<Date>, "date must be trivially copyable");
+static_assert(std::is_standard_layout_v<Date>, "date must be standard layout");
+static_assert(std::is_convertible_v<DzDate, Date>, "dzdate -> date must be implicit");
+static_assert(std::is_convertible_v<Date, DzDate>, "date -> dzdate must be implicit");
+
+// 两个不同语义的类型互不串味：不可转换、不可比较（ADR 0075 决策 3）。
+// Date 自身保留 Date<=>Date 是这条保证的前置条件：否则两者会各自经 operator Dz* 落到
+// 内建 int 比较上而编译通过。
+static_assert(!std::is_convertible_v<Time, Date>);
+static_assert(!std::is_convertible_v<Date, Time>);
+static_assert(!CanEq<Time, Date>::value);
+static_assert(!CanEq<Date, Time>::value);
+static_assert(!CanLt<Time, Date>::value);
+static_assert(!CanLt<Date, Time>::value);
+static_assert(!CanSpaceship<Time, Date>::value);
+static_assert(!CanSpaceship<Date, Time>::value);
+
+// ============================================================
+// 混合比较（ADR 0075 决策 3）
+// ============================================================
+static_assert(CanEq<Date, DzDate>::value);
+static_assert(CanEq<DzDate, Date>::value);
+static_assert(CanLt<Date, DzDate>::value);
+static_assert(CanLt<DzDate, Date>::value);
+static_assert(CanSpaceship<Date, DzDate>::value);
+static_assert(CanSpaceship<DzDate, Date>::value);
+
+// ============================================================
+// 裸整数算术编译期拒绝；保留 days/months/years 与 Date - Date（ADR 0075 决策 4）
+// ============================================================
+static_assert(!CanAdd<Date, int>::value);
+static_assert(!CanAdd<int, Date>::value);
+static_assert(!CanAdd<Date, DzDate>::value);
+static_assert(!CanAdd<Date, Date>::value);
+static_assert(!CanSub<Date, int>::value);
+static_assert(!CanSub<int, Date>::value);
+static_assert(!CanMul<Date, int>::value);
+static_assert(!CanMul<int, Date>::value);
+static_assert(CanAdd<Date, std::chrono::days>::value);
+static_assert(CanAdd<Date, std::chrono::months>::value);
+static_assert(CanAdd<Date, std::chrono::years>::value);
+static_assert(CanSub<Date, std::chrono::days>::value);
+static_assert(CanSub<Date, Date>::value);
+static_assert(
+    std::is_same_v<decltype(std::declval<Date>() - std::declval<Date>()), std::chrono::days>);
+
+// 模拟 shm 帧（`DzTick` 形态）的字段布局：Date/Time 与裸 C 类型逐字节可互换
+static_assert(sizeof(MimicTickC) == sizeof(MimicTickCpp));
+static_assert(alignof(MimicTickC) == alignof(MimicTickCpp));
+static_assert(std::is_trivially_copyable_v<MimicTickCpp>);
+static_assert(std::is_standard_layout_v<MimicTickCpp>);
 
 class DateTest : public ::testing::Test {
 protected:
@@ -525,4 +591,99 @@ TEST_F(DateTest, YearRangeCenturyBoundariesAndMonthStarts) {
 // 30 日月末的 ±1/±2/±13 月偏移：补齐抽样版步长 3 漏掉的 |delta| ∈ {1, 2, 13}。
 TEST_F(DateTest, MonthEndTruncationAdjacentAndCrossYearOffsets) {
     check_date_month_end_truncation(2023, 2024, 1, -13, 13, 1);
+}
+
+// ============================================================
+// 与 DzDate 的互转、混合比较、零开销（#658 AC）
+// ============================================================
+
+TEST_F(DateTest, ImplicitConversionBothDirections) {
+    const Date d{2024, 6, 15};
+    const DzDate dz = d;  // C++ -> C 隐式
+    EXPECT_EQ(dz, d.days_since_epoch());
+    const Date back = dz;  // C -> C++ 隐式
+    EXPECT_EQ(back, d);
+    EXPECT_EQ(round_trip(Date{dz}), d);
+}
+
+TEST_F(DateTest, WritesIntoShmFieldWithoutCast) {
+    MimicTickC c_row;
+    c_row.date = Date{2024, 6, 15};  // 直接写进 DzDate 字段
+    EXPECT_EQ(c_row.date, 19889);
+    const Date read_back = c_row.date;  // 从 DzDate 字段直接读
+    EXPECT_EQ(read_back, (Date{2024, 6, 15}));
+    EXPECT_EQ(c_row.date, read_back);  // 与裸 C 值直接比较
+}
+
+TEST_F(DateTest, MixedComparisonAllForms) {
+    const Date d{2024, 6, 15};
+    const DzDate same = d.days_since_epoch();
+    const DzDate later = same + 1;
+    const DzDate earlier = same - 1;
+
+    // 12 种形态：== != < <= > >= × 两个方向（<=> 另行断言，见下）
+    EXPECT_TRUE(d == same);
+    EXPECT_TRUE(same == d);
+    EXPECT_FALSE(d != same);
+    EXPECT_FALSE(same != d);
+    EXPECT_TRUE(d < later);
+    EXPECT_TRUE(later > d);
+    EXPECT_TRUE(earlier < d);
+    EXPECT_TRUE(d > earlier);
+    EXPECT_TRUE(d <= same);
+    EXPECT_TRUE(same >= d);
+    EXPECT_TRUE(d >= same);
+    EXPECT_TRUE(same <= d);
+
+    // <=> 两个方向（反向由 rewritten candidate 自动反转）
+    EXPECT_EQ((d <=> same), std::strong_ordering::equal);
+    EXPECT_EQ((d <=> later), std::strong_ordering::less);
+    EXPECT_EQ((later <=> d), std::strong_ordering::greater);
+    EXPECT_EQ((same <=> d), std::strong_ordering::equal);
+    EXPECT_EQ((earlier <=> d), std::strong_ordering::less);
+}
+
+TEST_F(DateTest, BitCastRoundTripIsLossless) {
+    const Date d{2024, 6, 15};
+    const DzDate bits = std::bit_cast<DzDate>(d);
+    EXPECT_EQ(bits, d.days_since_epoch());
+    EXPECT_EQ(std::bit_cast<Date>(bits), d);
+    const Date sentinel{-1};
+    EXPECT_EQ(std::bit_cast<DzDate>(sentinel), -1);
+    EXPECT_EQ(std::bit_cast<Date>(std::bit_cast<DzDate>(sentinel)).days_since_epoch(), -1);
+}
+
+// 一元运算同样会经 `operator DzDate` 静默退化成内建 int 运算（`Date d = -x;`）。
+// `!d` 有意保留——真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+TEST_F(DateTest, UnaryOperatorsAreRejected) {
+    static_assert(!CanUnaryMinus<Date>::value);
+    static_assert(!CanUnaryPlus<Date>::value);
+    static_assert(!CanComplement<Date>::value);
+    static_assert(CanLogicalNot<Date>::value);
+    // 真实 duration 的取负不受影响
+    static_assert(CanUnaryMinus<std::chrono::days>::value);
+    EXPECT_EQ((Date{2024, 6, 15} - std::chrono::days{15}), (Date{2024, 5, 31}));
+    SUCCEED();
+}
+
+TEST_F(DateTest, MimicTickLayoutIsByteIdenticalToCStruct) {
+    MimicTickC c_row;
+    c_row.date = Date{2024, 6, 15};
+    c_row.time = Time{9, 30, 15};
+    c_row.last_price = 4000.5;
+
+    MimicTickCpp cpp_row;
+    cpp_row.date = Date{2024, 6, 15};
+    cpp_row.time = Time{9, 30, 15};
+    cpp_row.last_price = 4000.5;
+
+    EXPECT_EQ(std::memcmp(&c_row, &cpp_row, sizeof(c_row)), 0);
+
+    // 反向：把 C 结构体整块 memcpy 到 C++ 结构体，字段语义等价
+    MimicTickCpp copied{};
+    // -Wclass-memaccess 认可显式转 void* 的「按字节搬运」语义，shm 互操作正是此意。
+    std::memcpy(static_cast<void*>(&copied), &c_row, sizeof(c_row));
+    EXPECT_EQ(copied.date, c_row.date);
+    EXPECT_EQ(copied.time, c_row.time);
+    EXPECT_EQ(copied.last_price, c_row.last_price);
 }
