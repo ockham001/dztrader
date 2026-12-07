@@ -16,7 +16,7 @@ set(SDK_SOURCES
     src/td_instrument_query.cpp
     src/td_schema.cpp
     src/trading_day.cpp
-    # platform.db 交易小节查询（#627；schema/种子声明在 dzmarketstore）
+    # 行情库交易小节查询（#627；#650 起经句柄的行情域连接读，schema/种子声明在 dzmarketstore）
     src/trading_sessions.cpp
 )
 
@@ -124,7 +124,7 @@ set(SDK_API_TESTS
     result_set_test
     # BarStrategy 框架端到端 (Seam A): 真实帧通道 + run_bar_strategy + 临时 DZTRADER_HOME
     bar_strategy_framework_test
-    # platform.db 交易小节 C API（#627）：真实 platform.db 临时库 + 临时 DZTRADER_HOME
+    # 行情库交易小节 C API（#627/#650）：真实 market.db 临时库 + 临时 DZTRADER_HOME + 句柄
     trading_sessions_test
 )
 
@@ -232,7 +232,7 @@ foreach(testfile ${SDK_TESTS})
         # db_test 直接读库也靠它）; instruments 查询与 schema 投影在 SDK 源码内
         # （td_instrument_query.cpp / td_schema.cpp 已随上面 target_sources 编入）,
         # 合约表声明/记录类型在 dzmarketstore（#646），交易表声明在 dztdstore；
-        # platform.db 交易小节声明与查找也来自 dzmarketstore（#627）。
+        # 行情库交易小节声明也来自 dzmarketstore（#627/#650）。
         target_link_libraries(dztrader_sdk_${testname} PRIVATE dzsdkdb dztdstore
             dzmarketstore)
     endif()

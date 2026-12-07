@@ -15,8 +15,6 @@
  */
 #include <gtest/gtest.h>
 
-#include <sqlite3.h>
-
 #include <dztrader/api.h>
 #include <dztrader/bar_strategy.h>
 #include <dztrader/core/core_data_type.h>
@@ -24,7 +22,7 @@
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
 #include <dztrader/core/this_process.h>
-#include <dztrader/marketstore/trading_sessions.h>
+#include <dztrader/marketstore/market_db.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -53,7 +51,6 @@
 
 #include "bar_test_data.h"
 #include "test_temp_dir.h"
-#include "trading_sessions.h"
 
 namespace {
 
@@ -1044,9 +1041,8 @@ protected:
         }
         std::error_code ec;
         std::filesystem::remove(config_path_, ec);  // 缺失分支会让框架生成默认配置
-        // platform.db 只读连接按路径缓存：先释放，否则删临时 home 时连接占住文件
-        // （Windows 上 remove_all 会失败），且同一进程后续用例会读到旧库。
-        dztrader::strategy_api_internal::reset_platform_db_cache_for_test();
+        // 策略线程在 stop_strategy 里 on_stop → dz_db_close 已释放句柄（含行情库连接）；
+        // 若用例提前失败导致线程仍活着，上面的 join 也已完成。这里再删临时 home。
         std::filesystem::remove_all(home_, ec);
         if (orig_home_.has_value()) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
@@ -1488,19 +1484,14 @@ protected:
                                           home_ + "/shm", "bar_framework_test_probe"));
     }
 
-    /// @brief 在临时 home 下建一份真实 platform.db（#627 生产数据源；dzweb 首次建库同形）
+    /// @brief 在临时 home 下建一份真实行情库（#627/#650 生产数据源；master 建库同形）
     ///
-    /// 用 `dzmarketstore` 的 schema/种子（唯一真相源）而不是手写 DDL；建完复位进程级只读
-    /// 连接缓存，保证默认 session loader 真的去打开这个新库。
-    void create_platform_db() {
+    /// 用 `dzmarketstore` 的建库门面（唯一真相源）而不是手写 DDL：四张表 + 种子 + WAL。
+    /// 默认 session loader 经句柄的行情域连接懒打开它（#650 起收句柄）。
+    void create_market_db() {
         std::filesystem::create_directories(home_ + "/db");
-        sqlite3* raw = nullptr;
-        ASSERT_EQ(sqlite3_open((home_ + "/db/platform.db").c_str(), &raw), SQLITE_OK);
-        ASSERT_NE(raw, nullptr);
-        ASSERT_NO_THROW(dztrader::marketstore::create_trading_session_schema(raw));
-        ASSERT_NO_THROW(dztrader::marketstore::seed_trading_sessions(raw));
-        sqlite3_close(raw);
-        dztrader::strategy_api_internal::reset_platform_db_cache_for_test();
+        ASSERT_NO_THROW((void)dztrader::marketstore::ensure_market_db(
+            std::filesystem::path(home_ + "/db/market.db")));
     }
 
     std::string home_;
@@ -1573,7 +1564,7 @@ protected:
     /// @brief 组装注入 fake 历史/元数据/小节表的依赖（默认退化表 + 默认回卷时刻）
     dztrader::bar_strategy_internal::FrameworkDependencies make_injected_dependencies() {
         dztrader::bar_strategy_internal::FrameworkDependencies dependencies;
-        // 退化表 = 「不注入」（默认 platform.db 数据源；测试环境无 platform.db → 退化诊断）。
+        // 退化表 = 「不注入」（默认行情库数据源；测试环境无行情库 → 退化诊断）。
         // 只有非退化表才是显式注入——与 make_dependencies 的同一条语义保持一致。
         if (!dztrader::is_degraded_session_table(injected_session_table_)) {
             dependencies.session =
@@ -1890,7 +1881,7 @@ TEST_F(BarStrategyFrameworkTest, DispatchesCloseOpenUpdateInOrderWithBarIndexAnd
     EXPECT_NE(stderr_text.find("accounts effective | -"), std::string::npos) << stderr_text;
     EXPECT_NE(stderr_text.find("trading session table degraded |"), std::string::npos)
         << "degraded session table must be announced: " << stderr_text;
-    EXPECT_NE(stderr_text.find("reason=platform_db_absent"), std::string::npos) << stderr_text;
+    EXPECT_NE(stderr_text.find("reason=market_db_absent"), std::string::npos) << stderr_text;
 
     // ── on_destroy 时机：停止时每个存活实例恰好一次 ──
     const auto final_events = recorder().snapshot();
@@ -2624,11 +2615,11 @@ TEST_F(BarStrategyFrameworkTest, IntentLedgerIsWiredIntoRealCallbacks) {
     ASSERT_EQ(exit_code_, 0);
     const std::string stderr_text = testing::internal::GetCapturedStderr();
     // Tier 1 盈亏的乘数来源缺失必须**说出来**（静默 0 会让止损逻辑永不触发）。
-    // 本用例的临时 home 里没有 td 库：元数据接缝（#161）走「部署级不可用」降级，
-    // 而不是逐品种判失败——所以这里断言的是 `reason=platform_db_unavailable`。
+    // 本用例的临时 home 里没有行情库：元数据接缝（#161）走「部署级不可用」降级，
+    // 而不是逐品种判失败——所以这里断言的是 `reason=market_db_unavailable`。
     EXPECT_NE(stderr_text.find("instrument metadata unavailable |"), std::string::npos)
         << "the missing metadata source must be announced: " << stderr_text;
-    EXPECT_NE(stderr_text.find("reason=platform_db_unavailable"), std::string::npos) << stderr_text;
+    EXPECT_NE(stderr_text.find("reason=market_db_unavailable"), std::string::npos) << stderr_text;
     // 归档域未实现（dz_db_query_bar stub）必须按「无历史」降级冷启动，而不是把启动打断
     EXPECT_NE(stderr_text.find("historical bars unavailable |"), std::string::npos) << stderr_text;
     EXPECT_NE(stderr_text.find("fallback=cold_start"), std::string::npos) << stderr_text;
@@ -4975,11 +4966,11 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
 }
 
 // ============================================================
-// 真实 platform.db 接线（#627）：生产默认 loader + 三条 K 线偏差消除
+// 真实行情库接线（#627/#650）：生产默认 loader + 三条 K 线偏差消除
 // ============================================================
 
 /**
- * **生产数据源接线**（#627）：platform.db 存在时默认 session loader 按品种加载真实小节表，
+ * **生产数据源接线**（#627）：行情库存在时默认 session loader 按品种加载真实小节表，
  * 三条历史偏差在同一份真实数据驱动下消除：
  *
  *   1. **竞价 tick 折入会话首根**：rb 夜盘开盘竞价（20:59:00–20:59:59）的 tick 打开 21:00
@@ -4990,12 +4981,12 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
  *   3. **交易时段过滤**：23:00:01 不在任何小节内，按 `out_of_session` 丢弃——后续 09:00
  *      新 bar 的 close 对象仍是 22:59 那根；若那笔没被丢弃，事件序会多出一次 close/open。
  *
- * 启动诊断同时断言 `trading session table loaded | source=platform_db`（数据源真的接上）。
+ * 启动诊断同时断言 `trading session table loaded | source=market_db`（数据源真的接上）。
  */
-TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromPlatformDb) {
-    create_platform_db();
+TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromMarketDb) {
+    create_market_db();
     write_config({std::string(kInstrumentA)}, kTestMaxLookback);
-    // Seam B 只注入历史/元数据；session loader 留空 = 生产默认实现（读 platform.db）
+    // Seam B 只注入历史/元数据；session loader 留空 = 生产默认实现（读行情库）
     fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
         .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};
 
@@ -5034,7 +5025,7 @@ TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromPlatformDb)
     const std::string stderr_text = testing::internal::GetCapturedStderr();
 
     // 数据源真的接上（不是退化表）
-    EXPECT_NE(stderr_text.find("trading session table loaded | source=platform_db"),
+    EXPECT_NE(stderr_text.find("trading session table loaded | source=market_db"),
               std::string::npos)
         << stderr_text;
 
@@ -5097,7 +5088,7 @@ TEST_F(BarStrategyFrameworkTest, ProductionEntryLoadsRealSessionsFromPlatformDb)
  * 启动诊断必须打出 partial 汇总（而不是笼统的 loaded/degraded），让运维能定位是哪个品种缺行。
  */
 TEST_F(BarStrategyFrameworkTest, SessionDiagnosticsReportPartialLookup) {
-    create_platform_db();
+    create_market_db();
     write_config({std::string(kInstrumentA), std::string(kInstrumentB)}, kTestMaxLookback);
     fake_metadata_[std::string(kInstrumentA)] = dztrader::InstrumentSpec{
         .exchange_id = "SHFE", .product_id = "rb", .volume_multiple = 10, .price_tick = 0.5};

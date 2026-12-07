@@ -106,8 +106,8 @@ dztrader::db::Session& trade_session(DzDatabase& handle);
  * @brief 取该句柄的**行情域**只读 Session（懒打开）
  *
  * 首次调用才打开 `<DZTRADER_HOME>/db/market.db`（路径只由部署环境决定，ADR 0074 决策 1），
- * 白名单只注册行情域合约表（`db::market_schemas()`，ADR 0074 决策 2）。失败语义同
- * {@link trade_session}。
+ * 白名单只注册行情域四张表（`db::market_schemas()`：合约字典 + 交易小节三表，ADR 0074
+ * 决策 2 / #650）。失败语义同 {@link trade_session}。
  *
  * 每个句柄各持一条行情连接（与交易域同一条「一线程一会话」约定）：句柄非线程安全共享，
  * 多线程各持一个句柄即可。

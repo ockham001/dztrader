@@ -3,7 +3,8 @@
 #
 # 职责：行情库四张表的 schema **唯一**定义 —— `instruments` 合约字典（声明 + 记录类型 +
 # 写端契约校验/行绑定，`instruments.h` / `instrument_schema.h`）+ 交易小节三表
-# （`trading_sessions.h`：schema / 内置种子 / 只读查找）——以及 `market.db` 的建库门面
+# （`trading_session_schema.h`：表声明；`trading_sessions.h`：建表/播种/内置种子）——以及
+# `market.db` 的建库门面
 # `ensure_market_db()`（WAL / 版本 / 改名重建）。写端 = master 建库期 + td 行情写入者；
 # 读端 = 策略 SDK（`libs/strategy_api/src/trading_sessions.cpp`、`td_instrument_query.cpp`）。
 # 两端必须共用同一份表名/列名/校验规则，所以单独成库而不是塞进任一 app——与 `dztdstore` /

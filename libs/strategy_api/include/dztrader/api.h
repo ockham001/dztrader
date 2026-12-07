@@ -647,7 +647,7 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                                             const char* fields);
 
 /* ==========================================================
- *  交易小节与集合竞价窗口（platform.db；ADR 0018 决策 2/3 + ADR 0071 决策 6）
+ *  交易小节与集合竞价窗口（行情库；ADR 0018 决策 2/3 + ADR 0071 决策 6 + ADR 0073）
  * ========================================================== */
 
 /** @brief 一张小节表的交易小节 / 集合竞价窗口容量（= SDK `bar::TradingSessionTable`） */
@@ -696,15 +696,20 @@ typedef int32_t DzTradingSessionStatus;
 #define DZ_TRADING_SESSION_MISSING ((DzTradingSessionStatus)1)
 /** @brief 数据源可用，但行内容无法构成合法小节表（调用方按内置退化表降级） */
 #define DZ_TRADING_SESSION_INVALID ((DzTradingSessionStatus)2)
-/** @brief 数据源不可用（platform.db 不存在 / 旧库无三张表 / 打开失败）= 部署级降级 */
+/** @brief 数据源不可用（行情库不存在 / 旧库无三张表 / 打开失败）= 部署级降级 */
 #define DZ_TRADING_SESSION_SOURCE_UNAVAILABLE ((DzTradingSessionStatus)3)
 
 /**
  * @brief 查询某个品种（或其交易所默认）的交易小节与集合竞价窗口
  *
- * 数据源是平台库 `<DZTRADER_HOME>/db/platform.db`（ADR 0018 决策 2/3）：只读、懒打开并
- * 进程内缓存。**库不存在或旧库没有三张表时返回 `SOURCE_UNAVAILABLE`**——这是部署级降级，
- * 策略启动不得因此失败（框架按内置退化表继续并声明已知限制）。
+ * 数据源是**行情库** `<DZTRADER_HOME>/db/market.db`（ADR 0073 决策 1）：经 `db` 句柄的
+ * **行情域**连接只读访问（ADR 0074 决策 3），首次访问行情域时由句柄懒打开——与其他行情
+ * 元数据查询（{@link dz_db_query_instruments}）同一形态。**没有进程级缓存**：打开失败的
+ * 记忆是逐句柄的（同一句柄不重试，新句柄/新线程会重新尝试），因此一个线程的失败不会让
+ * 其他线程永久降级。
+ *
+ * **库不存在或旧库没有三张表时返回 `SOURCE_UNAVAILABLE`**——这是部署级降级，策略启动
+ * 不得因此失败（框架按内置退化表继续并声明已知限制）。
  *
  * 三级查找（ADR 0071 决策 6）：先按 `product_id` 查 `key_type='product'`；未命中再按
  * `exchange_id` 查 `key_type='exchange'`（股票按交易所级默认，不逐只配置）；都未命中返回
@@ -716,15 +721,20 @@ typedef int32_t DzTradingSessionStatus;
  *
  * 错误信息（`dz_errcode()` / `dz_errmsg()`）：`MISSING` 为 `DZ_EC_NOT_FOUND`（detail = 查找键
  * 明细）；`INVALID` 为 `DZ_EC_DB_QUERY_FAILED`（行内容非法）或 `DZ_EC_INVALID_PARAM`
- * （`out == NULL` 参数错误）；`SOURCE_UNAVAILABLE` 为 `DZ_EC_DB_OPEN_FAILED` /
+ * （`db == NULL` / `out == NULL` 参数错误）；`SOURCE_UNAVAILABLE` 为 `DZ_EC_DB_OPEN_FAILED` /
  * `DZ_EC_DB_QUERY_FAILED`。参数错误与数据错误在状态上同为 `INVALID`，用 errcode 区分。
  *
+ * `db == NULL` 是**参数错误**（`DZ_EC_INVALID_PARAM`），不是数据源不可用——与
+ * {@link dz_db_query_instruments} 的既有约定一致：前者是调用方编码错误，后者是部署事实。
+ *
+ * @param db          数据库句柄（`dz_db_open()` 返回；内部走其行情域连接）
  * @param product_id  品种代码（NULL/"" = 跳过品种级查找；SDK 从 `instruments.product_id` 取）
  * @param exchange_id 交易所代码（NULL/"" = 跳过交易所级查找；SDK 从 `instruments.exchange_id` 取）
  * @param out         输出表（非 NULL；容量见 `DZ_MAX_*`；函数拥有者零分配）
  * @return 查询结局（`DZ_TRADING_SESSION_*`）
  */
-DZ_API DzTradingSessionStatus dz_db_query_trading_sessions(const char* product_id,
+DZ_API DzTradingSessionStatus dz_db_query_trading_sessions(DzDatabase* db,
+                                                           const char* product_id,
                                                            const char* exchange_id,
                                                            DzTradingSessionTable* out);
 

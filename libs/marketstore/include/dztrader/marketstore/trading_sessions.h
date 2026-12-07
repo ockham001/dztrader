@@ -1,23 +1,37 @@
 /**
  * @file trading_sessions.h
- * @brief 交易小节 / 集合竞价三表的 schema、内置种子与只读查询（唯一真相源）
+ * @brief 交易小节 / 集合竞价三表的建表、内置种子与写入支持（唯一真相源）
  *
  * 依据：ADR 0018 决策 2（交易小节是平台维护元数据、放独立库、用户可直接改库 / SDK 只读）
  * 与决策 3（整数秒 + 定长 POD 的查询形态）、ADR 0071 决策 6（三张表 + 90 品种种子 +
  * 「只补缺失 key、用户改的行优先」）、ADR 0072 决策 2/3（墙钟秒存储、四态加载），
- * 以及 issue #627（初建）、#639（行情库分库设计）与 #641（本票搬迁）。
+ * 以及 issue #627（初建）、#639（行情库分库设计）、#641（搬迁）与 #650（读端收句柄）。
  *
  * ## 归属
  *
- * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。#642 起三张表的**写入**落点
- * 就是 `market.db`：建库与播种由 master 启动期调用 `ensure_market_db()`（见
- * `market_db.h`）。**读端（策略 SDK）的库路径切换在 #650**——在那之前 SDK 仍打开
- * `platform.db`，因此读到的是空/缺表状态并按既有语义降级（`SourceUnavailable`）。
+ * 本层是**行情库（market.db）的存储层**（`dzmarketstore`）。三张表的**写入**落点就是
+ * `market.db`：建库与播种由 master 启动期调用 `ensure_market_db()`（见 `market_db.h`）。
+ * **读端**（策略 SDK）经数据库句柄的行情域连接读同一个库（#650 起，见
+ * `libs/strategy_api/src/trading_sessions.cpp`）。
  * 本层不感知库文件路径：写入方传已打开的连接，读取方传已打开的只读连接。
  *
+ * ## 表声明（唯一真相源：`trading_session_schema.h`）
+ *
+ * 三张表的列/主键/默认值声明在 `trading_session_schema.h`（`dbschema::TableSchema`）：
+ * 建表 DDL 由声明机械生成（`create_trading_session_schema`），策略 SDK 把同一份声明机械
+ * 投影为 `db::ResourceSchema`（`market_schemas()`）。**没有第二份列清单**——本文件只承载
+ * 行为（建表/播种）与种子数据。
+ *
+ * ## 读端不在本层
+ *
+ * 三级查找（品种级 → 交易所级默认）与四态加载由**策略 SDK** 完成（
+ * `libs/strategy_api/src/trading_sessions.cpp`）：读数必须经数据库句柄的行情域连接
+ * （ADR 0074 决策 3），而本层只拿得到裸 `sqlite3*`。放在 SDK 侧是为了让「查找规则」与
+ * 「句柄模型」同处一层，同时避免同一能力两套实现（AGENTS §三.1）。
+ *
  * **为什么独立成库**：三张表的 schema 与种子由建库方写入、由策略 SDK 只读消费，
- * 两端的表名/列名/查找规则必须只有一份定义（与 `dztdstore` / `dzsysmonstore` 同一条
- * 「DB schema 归属独立库」纪律）。放进任一 app 都会迫使另一端跨 app 依赖。
+ * 两端的表名/列名必须只有一份定义（与 `dztdstore` / `dzsysmonstore` 同一条「DB schema
+ * 归属独立库」纪律）。放进任一 app 都会迫使另一端跨 app 依赖。
  *
  * ## 时间表示（两条口径，别混）
  *
@@ -57,9 +71,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
-#include <string>
 #include <string_view>
-#include <vector>
 
 struct sqlite3;
 
@@ -162,55 +174,6 @@ void create_trading_session_schema(sqlite3* db);
  * @throws std::runtime_error 写库失败（已回滚；消息含 sqlite 错误原文）
  */
 void seed_trading_sessions(sqlite3* db);
-
-/// @brief 查询结局
-enum class SessionLookupStatus : std::uint8_t {
-    Loaded,             ///< 命中（品种级或交易所级）
-    Missing,            ///< 数据源可用，但两级查无此 key
-    SourceUnavailable,  ///< 库不可用（库文件不存在 / 无三张表 / 句柄为空）= 部署级降级
-};
-
-/// @brief 一行交易小节（墙钟秒；DB 原始表示，SDK 加载器负责换算成交易日内秒）
-struct SessionSegmentRow {
-    std::int32_t begin_sec = 0;
-    std::int32_t end_sec = 0;
-};
-
-/// @brief 一行集合竞价窗口（墙钟秒；`kind` = `'open'` / `'close'` 原文）
-struct AuctionWindowRow {
-    std::string kind;
-    std::int32_t begin_sec = 0;
-    std::int32_t end_sec = 0;
-};
-
-/// @brief 三级查找结果（`sessions` / `auctions` 升序 = `seq` 序）
-struct SessionLookupResult {
-    SessionLookupStatus status = SessionLookupStatus::SourceUnavailable;
-    std::vector<SessionSegmentRow> sessions;
-    std::vector<AuctionWindowRow> auctions;
-    /// true = 品种级未命中、走交易所级默认命中（诊断口径）
-    bool exchange_default = false;
-    std::string message;  ///< 诊断消息（纯 prose，不内嵌 `| k=v`）
-};
-
-/**
- * @brief 查一个品种（或交易所默认）的交易小节与竞价窗口
- *
- * 三级查找（ADR 0071 决策 6）：先按 `product_id` 查 `key_type='product'`；未命中再按
- * `exchange_id` 查 `key_type='exchange'`；都未命中返回 `Missing`（调用方按内置退化表降级）。
- * 返回的是 **DB 原始墙钟秒**，换算与结构校验由 SDK 加载器负责。
- *
- * 本函数不抛异常：SQL 失败/表缺失一律转 `SourceUnavailable` + `message`（策略启动不能因
- * 数据源不可用而崩，只能降级并声明）。
- *
- * @param db          已打开的库连接；nullptr = 数据源不可用
- * @param product_id  品种代码（空 = 跳过品种级查找）
- * @param exchange_id 交易所代码（空 = 跳过交易所级查找）
- * @return 查找结果（`Loaded` 时 `sessions` 非空；`Missing` / `SourceUnavailable` 时为空）
- */
-[[nodiscard]] SessionLookupResult lookup_trading_sessions(sqlite3* db,
-                                                          std::string_view product_id,
-                                                          std::string_view exchange_id);
 
 }  // namespace dztrader::marketstore
 

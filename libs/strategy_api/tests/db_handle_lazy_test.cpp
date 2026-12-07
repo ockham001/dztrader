@@ -249,12 +249,19 @@ TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
     const std::set<std::string> expected_trade{"orders", "positions", "trades", "trading_accounts"};
     EXPECT_EQ(expected_trade, trade_tables);
 
-    // 行情域含合约表、不含任何交易表（#650 才把交易小节接进句柄，本票不动行情域表集）
+    // 行情域 = 行情库的四张表（合约表 + 交易小节三表，#650 起小节表接进句柄），
+    // 且不含任何交易表
     std::set<std::string> market_tables;
     for (const dztrader::db::ResourceSchema& schema : dztrader::db::market_schemas()) {
         market_tables.insert(std::string(schema.name));
     }
-    EXPECT_TRUE(market_tables.contains("instruments"));
+    const std::set<std::string> expected_market{
+        "instruments",
+        "trading_sessions",
+        "trading_session_segments",
+        "auction_windows",
+    };
+    EXPECT_EQ(expected_market, market_tables);
     for (const std::string& trade_table : expected_trade) {
         EXPECT_FALSE(market_tables.contains(trade_table)) << trade_table;
     }
