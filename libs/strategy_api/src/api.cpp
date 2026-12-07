@@ -1496,8 +1496,7 @@ std::unique_ptr<DzResultSet> db_rs_from_result(strategy_api_internal::DbQueryRes
     return rs;
 }
 
-using strategy_api_internal::db_open_lazy_handle;
-using strategy_api_internal::db_open_readonly;
+using strategy_api_internal::db_open_handle;
 using strategy_api_internal::db_query_order_trade;
 using strategy_api_internal::db_query_position;
 using strategy_api_internal::db_query_trading_account;
@@ -1530,45 +1529,10 @@ std::vector<std::string> parse_fields(const char* fields) {
 
 }  // namespace
 
-DZ_API DzDatabase* dz_db_open(const char* path) {
-    if (path == nullptr || path[0] == '\0') {
-        LastError::set(DZ_EC_INVALID_PARAM, "db path is null");
-        return NULL;
-    }
-    try {
-        // 过渡期入口（已无生产调用点）: 只读打开给定路径的交易库, 库文件不存在时报错返回
-        // NULL (策略自行降级)。入口随 #649 删除。
-        return db_open_readonly(path).release();
-    } catch (const Exception& e) {
-        LastError::set(e.code(), e.what());
-    } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
-    } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
-    }
-    return NULL;
-}
-DZ_API DzDatabase* dz_db_open_default(void) {
-    try {
-        // 过渡期入口（已无生产调用点）: 内部实现收敛到无参入口的句柄——空句柄 + 调用时立即
-        // 打开交易域，保留「库不存在则本次调用失败」的旧可观察语义；路径只由 DZTRADER_HOME
-        // 决定。每次调用返回独立句柄（各自一个 Session），按普通句柄 dz_db_close。
-        // 入口随 #649 删除。
-        return strategy_api_internal::default_db_handle().release();
-    } catch (const Exception& e) {
-        LastError::set(e.code(), e.what());
-    } catch (const std::exception& e) {
-        LastError::set(DZ_EC_SYSTEM, e.what());
-    } catch (...) {
-        LastError::set(DZ_EC_SYSTEM, "unknown exception");
-    }
-    return NULL;
-}
-DZ_API DzDatabase* dz_db_open_lazy(void) {
+DZ_API DzDatabase* dz_db_open(void) {
     try {
         // 空句柄（ADR 0074 决策 1）：不打开任何库，第一次通过句柄访问某域时才打开对应库。
-        // 生产调用点唯一入口（#648 迁移完成）；#649 删除两个旧入口后本函数更名为 dz_db_open。
-        return db_open_lazy_handle().release();
+        return db_open_handle().release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
     } catch (const std::exception& e) {

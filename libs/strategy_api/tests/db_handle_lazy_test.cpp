@@ -3,7 +3,7 @@
  * @brief SDK 无参打开入口与「按域懒打开」句柄（ADR 0074 决策 1/2；#647）
  *
  * 只断言对外可观察行为：句柄能否返回、首个查询的结局与错误码、库文件是否被占用、
- * 多句柄是否互不干扰。唯一例外是白名单拆分（AC4）：白名单内容没有公开观测面（C API 按
+ * 多句柄是否互不干扰。唯一例外是白名单拆分：白名单内容没有公开观测面（C API 按
  * 函数名路由到域），该用例直接断言 SDK 私有 DB 层的投影契约 + 句柄真实连接的跨域拒绝。
  *
  * 覆盖的 AC（#647）：
@@ -14,8 +14,7 @@
  *     「collection not registered」失败；
  *   - 多线程各持一个句柄互不干扰。
  *
- * #648 起生产调用点与测试夹具已全部改走无参入口；两个旧入口在迁移期保留（删除归 #649），
- * 其行为由既有 SDK 测试覆盖。本文件不重复覆盖，只按生产建库门面建库。
+ * #649 起公开面只有这一个无参打开入口；本文件只按生产建库门面建库。
  */
 #include <gtest/gtest.h>
 
@@ -171,7 +170,7 @@ protected:
 
 // AC1: 无参入口返回空句柄——不打开任何库、不要求库存在、不创建文件。
 TEST_F(DbHandleLazyTest, OpenLazyDoesNotOpenAnyLibrary) {
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     // 两个库都还不存在也能拿到句柄 = 打开入口没有连任何库；db 目录仍为空 = 没建任何文件。
     EXPECT_FALSE(std::filesystem::exists(trade_db_path()));
@@ -182,7 +181,7 @@ TEST_F(DbHandleLazyTest, OpenLazyDoesNotOpenAnyLibrary) {
 
 // AC2: 第一次访问某域时才打开对应库——句柄打开之后才建库，首个查询仍能看到。
 TEST_F(DbHandleLazyTest, FirstAccessAfterOpenSeesNewlyCreatedLibraries) {
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     // 句柄打开时两个库都还不存在；若实现在 open 时就建立连接，下面的查询必然失败。
     create_trade_db();
@@ -196,7 +195,7 @@ TEST_F(DbHandleLazyTest, FirstAccessAfterOpenSeesNewlyCreatedLibraries) {
 // 委托查询照常成功，行情域查询明确失败。
 TEST_F(DbHandleLazyTest, DomainsAreIndependent) {
     create_trade_db();
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_TRUE(query_single_order(db)) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_instruments(db, nullptr, nullptr));
@@ -208,7 +207,7 @@ TEST_F(DbHandleLazyTest, DomainsAreIndependent) {
 
 // 空槽访问失败是「数据源不可用」，不是参数错误；错误码与既有入口同语义。
 TEST_F(DbHandleLazyTest, MissingLibraryFailsWithOpenError) {
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_order(db, "A", nullptr, day(2026, 9, 1)));
     EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
@@ -219,7 +218,7 @@ TEST_F(DbHandleLazyTest, MissingLibraryFailsWithOpenError) {
 
 // 失败是逐句柄的（ADR 0074 Consequences）：同一句柄不重试，新句柄可恢复。
 TEST_F(DbHandleLazyTest, FailedDomainIsRememberedPerHandle) {
-    DzDatabase* failed = dz_db_open_lazy();
+    DzDatabase* failed = dz_db_open();
     ASSERT_NE(nullptr, failed) << dz_errmsg();
     EXPECT_EQ(nullptr, dz_db_query_order(failed, "A", nullptr, day(2026, 9, 1)));
     EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
@@ -231,7 +230,7 @@ TEST_F(DbHandleLazyTest, FailedDomainIsRememberedPerHandle) {
     dz_db_close(failed);
 
     // 失败不跨句柄共享：新句柄重新尝试即成功
-    DzDatabase* fresh = dz_db_open_lazy();
+    DzDatabase* fresh = dz_db_open();
     ASSERT_NE(nullptr, fresh) << dz_errmsg();
     EXPECT_TRUE(query_single_order(fresh)) << dz_errmsg();
     dz_db_close(fresh);
@@ -263,7 +262,7 @@ TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
     // 句柄的真实连接只认自己那份：跨域查询在查询前失败，不会落到 SQL
     create_trade_db();
     create_market_db();
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     dztrader::db::Session& trade_db_session = dztrader::strategy_api_internal::trade_session(*db);
     dztrader::db::Session& market_db_session = dztrader::strategy_api_internal::market_session(*db);
@@ -276,7 +275,7 @@ TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
 TEST_F(DbHandleLazyTest, CloseReleasesAllOpenedLibraries) {
     create_trade_db();
     create_market_db();
-    DzDatabase* db = dz_db_open_lazy();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     ASSERT_TRUE(query_single_order(db)) << dz_errmsg();
     ASSERT_TRUE(query_single_instrument(db)) << dz_errmsg();
@@ -315,7 +314,7 @@ TEST_F(DbHandleLazyTest, ConcurrentHandlesAreIndependent) {
     threads.reserve(kThreads);
     for (int i = 0; i < kThreads; ++i) {
         threads.emplace_back([&failures] {
-            DzDatabase* db = dz_db_open_lazy();
+            DzDatabase* db = dz_db_open();
             if (db == nullptr) {
                 ++failures;
                 return;

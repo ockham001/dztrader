@@ -61,8 +61,8 @@ protected:
             dztrader::db::td_schemas());
         database->migrate();
 
-        db_ = dz_db_open_lazy();
-        ASSERT_NE(nullptr, db_) << "dz_db_open_lazy failed: " << dz_errmsg();
+        db_ = dz_db_open();
+        ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
     }
 
     void TearDown() override {
@@ -75,21 +75,6 @@ protected:
 };
 
 }  // namespace
-
-// 过渡期入口 `dz_db_open`（按路径打开；随 #649 删除）自己的错误路径覆盖。本票把**夹具**全部
-// 迁到了「临时部署目录 + 无参入口」，但该入口在迁移期仍保留、语义未变，故其断言原样保留；
-// 随 #649 删除入口时一并删除这两例。
-// 打开不存在的库文件应失败返回 NULL (策略据此降级), 错误码为 DZ_EC_DB_OPEN_FAILED。
-TEST_F(DbTest, OpenReadOnlyMissingFileFails) {
-    EXPECT_EQ(nullptr, dz_db_open("/nonexistent/dz_does_not_exist.db"));
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
-}
-
-// NULL 参数 (path) 应返回 NULL 且错误码 DZ_EC_INVALID_PARAM。
-TEST_F(DbTest, OpenNullPathFails) {
-    EXPECT_EQ(nullptr, dz_db_open(nullptr));
-    EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
-}
 
 // 按账户过滤: 2 账户各 1 行, 查账户 A 只回 1 行, 列值断言。
 // orders C API 列序 = 业务列 + seq（不含平台内部列 gateway/ext, ADR 0044 决策 2）:
@@ -249,7 +234,7 @@ TEST_F(DbTest, ReadOnlyQueryWaitsOutWriteLockWindow) {
 
     // 先开只读连接: busy_timeout 在抢锁前已设置; 只读连接无法转 WAL, 库保持回滚日志模式。
     // 句柄按域懒打开, 先做一次查询把交易域连接真正建立起来（在抢写锁之前）。
-    DzDatabase* ro = dz_db_open_lazy();
+    DzDatabase* ro = dz_db_open();
     ASSERT_NE(nullptr, ro) << dz_errmsg();
     DzResultSet* warm = dz_db_query_position(ro, "warmup", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, warm) << dz_errmsg();
@@ -328,7 +313,7 @@ TEST_F(DbTest, RealDeclaredColumnStoresIntegerValue) {
     dz_resultset_close(rs);
 }
 
-/* ── dz_db_open_default (ADR 0044 决策 3: 固定本地 trade.db + 懒打开) ── */
+/* ── 公开面唯一打开入口（无参、按域懒打开；ADR 0074 决策 1） ── */
 
 namespace {
 
@@ -354,15 +339,15 @@ void insert_order_row(const std::string& path,
     ins.exec();
 }
 
-/// dz_db_open_default 套件: 自管临时 DZTRADER_HOME (AGENTS.md 硬门禁 2 的 SetUp 豁免)。
-class DbOpenDefaultTest : public ::testing::Test {
+/// 无参打开入口套件: 自管临时 DZTRADER_HOME (AGENTS.md 硬门禁 2 的 SetUp 豁免)。
+class PublicDbOpenTest : public ::testing::Test {
 protected:
     std::string home_;
     std::string db_path_;
     std::optional<std::string> orig_home_;
 
     void SetUp() override {
-        home_ = dztrader::test::unique_temp_dir("dz_test_db_open_default").string();
+        home_ = dztrader::test::unique_temp_dir("dz_test_db_public_open").string();
         std::filesystem::remove_all(home_);
         std::filesystem::create_directories(home_ + "/db");
         orig_home_ = dztrader::env::get("DZTRADER_HOME");
@@ -372,8 +357,6 @@ protected:
     }
 
     void TearDown() override {
-        // 清零默认库入口的打开计数（#648 起本入口已无连接缓存，句柄由用例自行关闭）
-        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         if (orig_home_) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
         } else {
@@ -386,13 +369,13 @@ protected:
 
 }  // namespace
 
-// 默认库 = <DZTRADER_HOME>/db/trade.db, 只读打开; 不再生成/读取 configs/database.json
-// (交易段已废弃, ADR 0044 决策 3)。
-TEST_F(DbOpenDefaultTest, OpensFixedLocalTradeDb) {
+// 打开入口无 path 参数: 库恒为 <DZTRADER_HOME>/db/trade.db, 只读打开; 不生成/读取
+// configs/database.json (交易段已废弃, ADR 0044 决策 3)。
+TEST_F(PublicDbOpenTest, OpensFixedLocalTradeDb) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
 
-    DzDatabase* db = dz_db_open_default();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     DzResultSet* rs = dz_db_query_order(db, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
@@ -403,19 +386,19 @@ TEST_F(DbOpenDefaultTest, OpensFixedLocalTradeDb) {
     dz_resultset_close(rs);
     dz_db_close(db);
 
-    // 交易段废弃: 打开默认库不产生配置文件
+    // 交易段废弃: 打开入口不产生配置文件
     EXPECT_FALSE(std::filesystem::exists(home_ + "/configs/database.json"));
 }
 
 // 每次调用返回独立句柄（各自一个只读 Session）, 都可独立关闭, 关闭一个不影响另一个仍在用
-// 的句柄。#648 起入口内部实现收敛到无参句柄，不再缓存进程级入口。
-TEST_F(DbOpenDefaultTest, LazilyOpensAndGivesIndependentSessions) {
+// 的句柄; 不缓存进程级入口。
+TEST_F(PublicDbOpenTest, GivesIndependentSessions) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
 
-    DzDatabase* first = dz_db_open_default();
+    DzDatabase* first = dz_db_open();
     ASSERT_NE(nullptr, first) << dz_errmsg();
-    DzDatabase* second = dz_db_open_default();
+    DzDatabase* second = dz_db_open();
     ASSERT_NE(nullptr, second) << dz_errmsg();
     EXPECT_NE(first, second);  // 独立句柄（各自 Session, 关闭互不影响）
 
@@ -428,7 +411,7 @@ TEST_F(DbOpenDefaultTest, LazilyOpensAndGivesIndependentSessions) {
     dz_db_close(second);
 
     // 全部关闭后再打开: 新句柄照常可用（不泄漏）
-    DzDatabase* reopened = dz_db_open_default();
+    DzDatabase* reopened = dz_db_open();
     ASSERT_NE(nullptr, reopened) << dz_errmsg();
     rs = dz_db_query_order(reopened, "A", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
@@ -437,15 +420,8 @@ TEST_F(DbOpenDefaultTest, LazilyOpensAndGivesIndependentSessions) {
     dz_db_close(reopened);
 }
 
-// 默认库不存在: 返回 NULL + DZ_EC_DB_OPEN_FAILED (与 dz_db_open 同语义), 不自动建库。
-TEST_F(DbOpenDefaultTest, MissingDefaultDbReturnsNull) {
-    EXPECT_EQ(nullptr, dz_db_open_default());
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
-    EXPECT_FALSE(std::filesystem::exists(db_path_));  // 不自动建库
-}
-
-// DZTRADER_DB_OPT_PATH / database.json 交易段都不再生效: 默认库恒为固定本地路径。
-TEST_F(DbOpenDefaultTest, ConfigAndEnvNoLongerSelectTradeDb) {
+// DZTRADER_DB_OPT_PATH / database.json 交易段都不再生效: 库恒为固定本地路径。
+TEST_F(PublicDbOpenTest, ConfigAndEnvNoLongerSelectTradeDb) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
     // 另建一个库并用旧配置手段指向它 — 必须被忽略
@@ -463,7 +439,7 @@ TEST_F(DbOpenDefaultTest, ConfigAndEnvNoLongerSelectTradeDb) {
     // 用例内自己恢复: 不把环境变量泄漏给同二进制的其它用例 (unit-test-standard §3.4)
     const auto restore_env = [&] { dztrader::env::unset("DZTRADER_DB_OPT_PATH"); };
 
-    DzDatabase* db = dz_db_open_default();
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     DzResultSet* rs = dz_db_query_order(db, "B", nullptr, day(2026, 9, 1));
     ASSERT_NE(nullptr, rs) << dz_errmsg();
@@ -701,7 +677,6 @@ protected:
             ctx_ = nullptr;
         }
         dztrader::strategy_api_internal::reset_ingest_cache_for_test();
-        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         if (orig_home_) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
         } else {

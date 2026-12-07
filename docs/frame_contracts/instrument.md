@@ -7,7 +7,7 @@
 类型层真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`，写端契约/行绑定）、
 `libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；`instruments` 表 15 列随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建，归属行情存储层随 #646 落地）。总则见《帧契约：通用规则》。
 
-**实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；`dz_db_open_default` 懒打开、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口）。
+**实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；数据库句柄懒打开（#252 起）、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口），公开面收口为唯一无参入口 `dz_db_open()` 随 #649 落地（ADR 0074 决策 1）。
 
 ## 1. 覆盖帧
 
@@ -138,12 +138,11 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 DzResultSet* dz_db_query_instruments(DzDatabase* db, const char* instrument_id, const char* fields);
 ```
 
-`db` 为 `dz_db_open` 打开的交易库（`<DZTRADER_HOME>/db/trade.db`，ADR 0041；**只读打开**，库不存在时
-打开失败、不自动建库）。`dz_db_open_default()` = 固定打开本地交易库、**首次调用懒打开**
-（#648 起内部实现收敛到无参句柄、生产调用点已迁到 `dz_db_open_lazy()`，本入口为过渡期保留；
-每次调用返回独立只读 Session；`dz_db_open(path)` 保留显式 SQLite 路径语义，ADR 0044）。"懒"专指**默认查询
-库入口**：`dz_init` 装载 ingest 水位时仍会按 ingest 的懒打开路径只读访问一次交易库（失败即降级不过滤），
-这是 ingest 的既有语义，不是默认库入口提前打开。交易库固定本地
+`db` 为 `dz_db_open()` 返回的数据库句柄（无参：路径只由 `DZTRADER_HOME` 决定，ADR 0074 决策 1；
+每次调用返回独立句柄、按域懒打开）；合约查询内部访问**行情库** `<DZTRADER_HOME>/db/market.db`
+（ADR 0073），**只读打开**，库不存在时首次查询失败、不自动建库。"懒"指策略查询句柄：
+`dz_init` 装载 ingest 水位时仍会按 ingest 的懒打开路径只读访问一次交易库（失败即降级不过滤），
+这是 ingest 的既有语义，不是策略查询句柄提前打开。交易库固定本地
 SQLite，`database.json` 不再承担交易数据后端选择（其交易段失效）。SDK 内部 ingest（水位装载/断档回补）在
 库打开失败后按退避窗口（默认 1s）重试：窗口内视为库不可用（降级不过滤、不再发起连接），窗口过后重试。
 查询走 SDK 私有实现（`libs/strategy_api/src/td_instrument_query.cpp`）→ SDK 私有 DB 层，结果映射为

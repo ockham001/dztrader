@@ -36,12 +36,8 @@
  * **该域独占的 Session**（`db::Session` 非线程安全、"一线程一 Session"）。句柄之间不共享
  * 连接，关闭一个不影响另一个仍在用的句柄。
  *
- * 三个打开入口共用本结构，差别只在**初始状态**：
- * - `dz_db_open_lazy()`：空句柄（两个槽都空，不打开任何库；#647 新增，生产调用点已迁到它）；
- * - `dz_db_open(path)`：交易域在给定路径上**立即**打开，行情域仍懒打开（过渡期入口，已无
- *   生产调用点，随 #649 删除）；
- * - `dz_db_open_default()`：旧「默认库」入口，现为「空句柄 + 立即打开交易域」的薄包装
- *   （#648 内部实现收敛到本结构，不再有进程级入口缓存；过渡期入口，随 #649 删除）。
+ * 公开面唯一打开入口（`dz_db_open()`）返回的即是本结构：空句柄（两个槽都空，不打开任何库），
+ * 此后按域懒打开。
  */
 struct DzDatabase {
     /// 单域连接槽：打开前两个指针都为空。
@@ -74,9 +70,11 @@ struct DbQueryResult {
 DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
 
 /**
- * @brief 只读打开交易库（显式 SQLite 路径; `dz_db_open` 与内部 ingest 共用同一实现）
+ * @brief 只读打开交易库（显式 SQLite 路径；仅 SDK 内部 ingest 使用）
  *
- * 交易域**立即**打开（旧「按路径打开」入口语义），行情域仍为空槽、按需懒打开。
+ * 交易域**立即**打开，行情域仍为空槽、按需懒打开。公开面的数据库打开入口只有
+ * `dz_db_open()`（路径只由 `DZTRADER_HOME` 决定）；ingest 的路径来自 `trade_db_path()`，
+ * 不经调用方传入。
  *
  * @param path 库文件路径
  * @return 非空句柄; 失败 (文件不存在/非库/权限) 抛异常 (调用方转 LastError)
@@ -84,21 +82,20 @@ DbQueryResult to_db_query_result(dztrader::db::ResultSet result);
 std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path);
 
 /**
- * @brief 空句柄（不打开任何库；`dz_db_open_lazy` 的实现体）
+ * @brief 空句柄（不打开任何库；`dz_db_open` 的实现体）
  *
  * 两个域都留空槽，路径只由 `DZTRADER_HOME` 决定（ADR 0074 决策 1）；首次访问某域时由
  * {@link trade_session} / {@link market_session} 打开对应库。
  *
  * @return 非空句柄所有权（失败抛异常）
  */
-std::unique_ptr<DzDatabase> db_open_lazy_handle();
+std::unique_ptr<DzDatabase> db_open_handle();
 
 /**
  * @brief 取该句柄的**交易域**只读 Session（懒打开）
  *
  * 首次调用才打开 `<DZTRADER_HOME>/db/trade.db`，白名单只注册交易域四张表
- * （`db::td_schemas()`，ADR 0074 决策 2）。旧入口（`dz_db_open` / `dz_db_open_default`）
- * 返回的句柄交易域已打开，本函数直接返回其 Session。
+ * （`db::td_schemas()`，ADR 0074 决策 2）。
  *
  * 打开失败按其错误码抛异常（典型 `DZ_EC_DB_OPEN_FAILED`），并**逐句柄记住失败**：同一句柄
  * 对交易域的后续访问不再重试（见 `DzDatabase::Domain::Failure`）。
@@ -120,37 +117,10 @@ dztrader::db::Session& market_session(DzDatabase& handle);
 /**
  * @brief 交易库固定路径（`<DZTRADER_HOME>/db/trade.db`, ADR 0041）
  *
- * 交易域的懒打开（`trade_session`）、旧「默认库」入口（`dz_db_open_default`，过渡期）与
- * SDK 内部 ingest 都只用这一个路径：交易库不再按配置选择后端/路径（ADR 0044 决策 3），
- * `database.json` 的交易段不再生效。
+ * 交易域的懒打开（`trade_session`）与 SDK 内部 ingest 都只用这一个路径：交易库不再按配置
+ * 选择后端/路径（ADR 0044 决策 3），`database.json` 的交易段不再生效。
  */
 [[nodiscard]] std::string trade_db_path();
-
-/**
- * @brief 默认库的新句柄（旧「默认库」入口的实现体：空句柄 + 立即打开交易域）
- *
- * #648 起内部实现**收敛到无参入口的句柄**（`db_open_lazy_handle` + `trade_session`）：
- * 不再有进程级 `db::Database` 入口缓存，也没有第二套打开逻辑。为保留旧入口对外可观察的
- * 语义，本函数在调用时就打开交易域——库不存在/不可读时本次调用即抛异常（而不是拖到首次
- * 查询）。**每次调用新建独立句柄与 Session**（`Session` 非线程安全、一线程一 Session），
- * 可跨线程各持一个、可独立 `dz_db_close`；返回的句柄交易域已打开（行情域仍懒打开）。
- *
- * 生产调用点已全部迁到 `dz_db_open_lazy`（策略框架 #648），本函数与入口随 #649 删除。
- *
- * @return 非空句柄所有权（失败抛异常）
- */
-std::unique_ptr<DzDatabase> default_db_handle();
-
-/**
- * @brief 仅测试: 清零默认库入口的打开尝试计数（#648 起本入口已无连接缓存，
- *        不再需要「换 `DZTRADER_HOME` 前释放缓存」）；生产代码不调用
- */
-void reset_default_db_open_attempts_for_test();
-
-/**
- * @brief 仅测试: 默认库入口的真实打开尝试次数（含失败；证明 `dz_init` 没有提前打开它）
- */
-[[nodiscard]] uint64_t default_db_open_attempts_for_test();
 
 /**
  * @brief ingest 库打开失败退避窗口（WP3b：故障期热路径保护）

@@ -379,49 +379,7 @@ DZ_API bool dz_output_ui(DzContext* ctx, const char* data);
 typedef struct DzDatabase DzDatabase;
 
 /**
- * @brief 打开数据库（显式路径；**过渡期入口**）
- *
- * 交易库按给定路径**只读打开**（库文件不存在时报错、不自动建库）；合约查询走的行情库
- * 仍按部署路径（`DZTRADER_HOME`）懒打开。**生产调用点已全部迁到 `dz_db_open_lazy()`**
- * （#648），本入口仅过渡期保留、随 #649 删除——ADR 0074 决策 1 取消了「调用方自带路径」
- * 这条语义。
- *
- * @param path  数据库文件路径（NULL / 空串 = 参数错误）
- * @return 非 NULL 为句柄，NULL 为失败（调 dz_errcode() 获取错误码）
- */
-DZ_API DzDatabase* dz_db_open(const char* path);
-
-/**
- * @brief 打开本地交易库（固定路径；**过渡期入口**）
- *
- * **生产调用点已全部迁到 `dz_db_open_lazy()`**（#648），本入口仅过渡期保留、随 #649 删除
- * ——ADR 0074 决策 1：分库后「默认库」不唯一，保留它必然要在「默认打开哪个库」上做选择，
- * 而那是调用方的语义。
- *
- * 交易库固定为本地 SQLite `<DZTRADER_HOME>/db/trade.db`（ADR 0041），**只读打开**，
- * 库不存在时失败、不自动建库。路径只由 `DZTRADER_HOME` 决定：`database.json` 的
- * 交易段与 `DZTRADER_DB_*` 环境变量不再影响交易库选择（ADR 0044 决策 3）。
- *
- * 语义 = 无参入口的句柄 + 调用时立即打开交易库：每次调用返回**独立句柄**（各自一个只读
- * Session，可独立关闭/独立线程使用），库不可用时本次调用即失败。#648 起内部实现已收敛到
- * `dz_db_open_lazy()` 的同一套句柄（不再有进程级连接缓存）。
- * 注意 `dz_init` 并非"完全不碰 DB"——它为装载 ingest 水位会按 ingest 的懒打开路径只读
- * 访问一次交易库（失败则降级不过滤）；这里的"懒"专指**默认查询库入口**不提前建立。
- *
- * 不变量：同一部署内写端（td）与本读端必须指向同一文件——路径只由 `DZTRADER_HOME`
- * 决定，运行期不提供切换（写 A 读 B 会让水位/回补静默失效）。
- *
- * @return 非 NULL 为句柄（交由调用方，须传给 dz_db_close 释放），
- *         NULL 为失败（调 dz_errcode() 获取错误码：库不存在/非库/无权限 =
- *         `DZ_EC_DB_OPEN_FAILED`）
- */
-DZ_API DzDatabase* dz_db_open_default(void);
-
-/**
  * @brief 打开数据库句柄（不打开任何库；按域懒打开）
- *
- * **生产调用点唯一入口**（#648 迁移完成）；#649 删除两个旧入口后本函数更名为无参的
- * `dz_db_open()`。
  *
  * 返回**空句柄**：本函数不打开任何数据库文件，也不要求库已存在。句柄第一次访问某个域时
  * 才打开对应库并建立只读连接——账户交易数据查询（委托/成交/持仓/资金）→
@@ -441,7 +399,7 @@ DZ_API DzDatabase* dz_db_open_default(void);
  * @return 非 NULL 为句柄（交由调用方，须传给 dz_db_close 释放）；
  *         NULL 为系统级失败（如内存不足，调 dz_errcode() 获取错误码）
  */
-DZ_API DzDatabase* dz_db_open_lazy(void);
+DZ_API DzDatabase* dz_db_open(void);
 
 /**
  * @brief 关闭数据库

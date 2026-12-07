@@ -11,7 +11,6 @@
 #include <filesystem>
 #include <string>
 
-#include "db_database.h"
 #include "test_temp_dir.h"
 
 using dztrader::shm::ChannelConfig;
@@ -61,7 +60,6 @@ protected:
 
     void TearDown() override {
         dz_release(ctx_);
-        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         std::filesystem::remove_all(home_);
     }
 
@@ -78,37 +76,35 @@ protected:
     }
 };
 
-// AC (ADR 0044 决策 3): `dz_init` 不提前建立**默认查询库入口**。
-// 计数器统计"真实打开（建 Session）的尝试次数"，与 ingest 缓存分开：
-// init 只走 ingest 路径 → 必须为 0；无库首次调用尝试一次（失败，计 1）；
-// 建库后每次成功调用各计一次（2、3）——因为每次调用都新建独立 Session。
-// 这个断言会真的变红 —— 若 dz_init 提前调用 default_db_handle(), 首个 EXPECT_EQ 即失败
-// （已实测：临时让 dz_init 调用 default_db_handle() 后本用例失败）。
-TEST_F(IngestNoDbTest, InitDoesNotOpenDefaultDbEntryAndOpenIsLazy) {
-    EXPECT_EQ(0u, dztrader::strategy_api_internal::default_db_open_attempts_for_test())
-        << "dz_init must not open the default query db entry";
+// ADR 0074 决策 1: 无参入口返回空句柄、不打开任何库——库只在句柄第一次访问某域时才打开；
+// 库不存在时首次查询失败且不自动建库。旧「默认库」打开尝试计数钩子随入口删除，本用例只断言
+// 可观察事实：无库部署下 `dz_init` 不失败、不建库，入口返回非空句柄（若在 open 时就打开
+// trade.db，本部署无库必然失败返回 NULL）。
+TEST_F(IngestNoDbTest, InitDoesNotCreateQueryDbAndOpenIsLazy) {
+    // dz_init 只走 ingest 路径: 无库时水位装载降级（不失败），且不建 trade.db。
+    const std::filesystem::path trade_db = std::filesystem::path(home_) / "db" / "trade.db";
+    EXPECT_FALSE(std::filesystem::exists(trade_db));
 
-    // 无库时首次调用: 失败（不自动建库）, 且确实尝试打开过一次
-    EXPECT_EQ(nullptr, dz_db_open_default());
-    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
-    EXPECT_EQ(1u, dztrader::strategy_api_internal::default_db_open_attempts_for_test());
-    EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(home_) / "db" / "trade.db"));
-
-    // 建库后再调用: 懒打开成功
-    std::filesystem::create_directories(home_ + "/db");
-    (void)dztrader::tdstore::ensure_trade_db(
-        (std::filesystem::path(home_) / "db" / "trade.db").string());
-    DzDatabase* db = dz_db_open_default();
+    // 无参入口不要求库存在、不建文件。
+    DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
-    EXPECT_EQ(2u, dztrader::strategy_api_internal::default_db_open_attempts_for_test());
+    EXPECT_FALSE(std::filesystem::exists(trade_db));
 
-    // 每次调用都新建独立 Session/句柄（一线程一 Session）, 计数随之递增
-    DzDatabase* again = dz_db_open_default();
-    ASSERT_NE(nullptr, again) << dz_errmsg();
-    EXPECT_NE(db, again);
-    EXPECT_EQ(3u, dztrader::strategy_api_internal::default_db_open_attempts_for_test());
+    // 无库时首次查询: 失败（不自动建库）
+    EXPECT_EQ(nullptr, dz_db_query_order(db, "NODB", nullptr, DZ_DATE_NA));
+    EXPECT_EQ(DZ_EC_DB_OPEN_FAILED, dz_errcode());
+    EXPECT_FALSE(std::filesystem::exists(trade_db));
     dz_db_close(db);
-    dz_db_close(again);
+
+    // 建库后新句柄查询成功（失败逐句柄记忆，见 db_handle_lazy_test）→ 打开确实发生在首次访问时
+    (void)dztrader::tdstore::ensure_trade_db(trade_db.string());
+    DzDatabase* fresh = dz_db_open();
+    ASSERT_NE(nullptr, fresh) << dz_errmsg();
+    DzResultSet* rs = dz_db_query_order(fresh, "NODB", nullptr, DZ_DATE_NA);
+    ASSERT_NE(nullptr, rs) << dz_errmsg();
+    EXPECT_EQ(0, dz_resultset_status(rs));
+    dz_resultset_close(rs);
+    dz_db_close(fresh);
 }
 
 // 评审发现 4: 无水位降级 (DB 缺失全放行) — 库不存在时 dz_init 不失败, ingest 全放行,

@@ -12,7 +12,7 @@
  * 七组不变量（前六组与 issue #165 AC4 一一对应；第 7 组为交易数据命名统一 #243）：
  *   1. `exported_symbols.map` 的 version script 结构：`global:` 只有 `dz_*;`，`local:` 只有
  *      `*;`——新增导出必须走 ADR/契约评审；
- *   2. `api.h` 与 `src/api.cpp` 的 `DZ_API` 函数名集合 == 冻结的 51 个 `dz_*`（声明与定义
+ *   2. `api.h` 与 `src/api.cpp` 的 `DZ_API` 函数名集合 == 冻结的 49 个 `dz_*`（声明与定义
  *      必须同时存在，新增/删除/改名即失败）；
  *   3. `strategy_base.h` 的全部 `virtual` 声明（虚析构 + 11 个回调，去注释、归一化空白后按
  *      出现顺序）；
@@ -70,7 +70,7 @@ namespace {
 
 /// @brief 动态库导出白名单（链接器 version script，ADR 0038 决策 7）
 constexpr const char* kExportedSymbolsMap = "libs/strategy_api/exported_symbols.map";
-/// @brief C ABI 唯一声明处（51 个 dz_* 函数）
+/// @brief C ABI 唯一声明处（49 个 dz_* 函数）
 constexpr const char* kCApiHeader = "libs/strategy_api/include/dztrader/api.h";
 /// @brief C ABI 实现处（必须与声明一一对应）
 constexpr const char* kCApiSource = "libs/strategy_api/src/api.cpp";
@@ -457,17 +457,15 @@ std::map<std::string, std::vector<std::string>> parse_typedef_structs(std::strin
 // 冻结表
 // ============================================================
 
-/// @brief 冻结的 C ABI 函数名（51 个 `dz_*`，排序后便于比对；来源 = api.h / api.cpp）
+/// @brief 冻结的 C ABI 函数名（49 个 `dz_*`，排序后便于比对；来源 = api.h / api.cpp）
 ///
-/// 最近一次变更（#647）：新增 `dz_db_open_lazy`（无参、按域懒打开的数据库句柄，
-/// ADR 0074 决策 1；旧的 `dz_db_open` / `dz_db_open_default` 在调用点迁移完成后删除，
-/// 届时本表减二、`dz_db_open_lazy` 更名为无参的 `dz_db_open`）。
+/// 最近一次变更（#649）：删除旧「按路径打开」`dz_db_open(path)` 与「默认库」入口
+/// `dz_db_open_default`，临时名 `dz_db_open_lazy` 更名为无参的 `dz_db_open`（ADR 0074
+/// 决策 1：公开面只剩一个数据库打开入口）——本表因此减二。
 constexpr const char* kFrozenCApiFunctions[] = {
     "dz_cancel_order",
     "dz_db_close",
     "dz_db_open",
-    "dz_db_open_default",
-    "dz_db_open_lazy",
     "dz_db_query_bar",
     "dz_db_query_instruments",
     "dz_db_query_order",
@@ -1037,7 +1035,7 @@ TEST(PublicSurfaceInvariants, ExportedSymbolWhitelistIsCAbiOnly) {
 }
 
 /**
- * @brief C ABI 冻结：api.h 声明与 api.cpp 定义都精确等于 51 个冻结的 dz_*
+ * @brief C ABI 冻结：api.h 声明与 api.cpp 定义都精确等于 49 个冻结的 dz_*
  *
  * 两个方向都查：删函数（声明没了/定义没了）与加函数（多一个 dz_*）都会失败。名字集合相等
  * 也隐含了「声明与定义一一对应」——只加声明不实现、或只实现不声明，都会在这里红。
