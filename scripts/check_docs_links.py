@@ -441,8 +441,17 @@ def check_backticked_paths(files, root, tracked):
     -- which is how #165's doc calibration ended up monkeypatching this checker to prove
     the doc was fine (issue #213). On disk also still catches the drift this rule exists
     for: a renamed/deleted file is gone from both.
+
+    **Elided paths (`libs/x/.../y.h`) are expanded, not skipped** (#670). The contract
+    map in `docs/frame_contracts/README.md` names every truth-source header this way, so
+    the old "any `...` -> continue" rule left that whole table uncheckable: #646 deleted
+    `libs/tdstore/.../records.h` and the map kept citing it through a green CI. An elided
+    candidate now matches when any tracked/on-disk path matches its glob; matching
+    nothing still reports. A `...` that is not a whole path segment (`a...b`) is prose
+    and keeps the old skip.
     """
     errors = []
+    on_disk_cache = []  # built lazily: only docs that actually use an elided path pay for it
     for rel in files:
         if not is_active_doc(rel):
             continue
@@ -451,10 +460,17 @@ def check_backticked_paths(files, root, tracked):
         for lineno, line in enumerate(lines, 1):
             for tok in BACKTICK_PATH_RE.findall(line):
                 candidate = tok.lstrip("./")
-                if "..." in candidate or candidate.startswith(LOCAL_ARCHIVES):
+                if candidate.startswith(LOCAL_ARCHIVES):
                     continue
                 if not candidate.startswith(REPO_TOP_DIRS):
                     continue  # prose like `config.json`
+                if "..." in candidate:
+                    if not _is_elided_path(candidate):
+                        continue  # `a...b` is prose, not an elided path
+                    if _elided_path_exists(candidate, tracked, root, on_disk_cache):
+                        continue
+                    errors.append(f"{rel}:{lineno}: elided path matches no file -> {tok}")
+                    continue
                 if candidate in tracked:
                     continue
                 if any(t.endswith("/" + candidate) for t in tracked):
@@ -463,6 +479,71 @@ def check_backticked_paths(files, root, tracked):
                     continue  # untracked but already on disk (in-ticket addition)
                 errors.append(f"{rel}:{lineno}: backticked path does not exist -> {tok}")
     return errors
+
+
+def _is_elided_path(candidate):
+    """True when `candidate` elides whole path segments (`libs/x/.../y.h`).
+
+    `...` must be its own segment on at least one side of a `/`; an infix such as
+    `a...b` is ordinary prose and stays skipped.
+    """
+    parts = candidate.split("/")
+    for i, part in enumerate(parts):
+        if part == "...":
+            # Must be flanked by path material on both sides (not a bare leading/trailing
+            # segment, which `BACKTICK_PATH_RE` would not produce anyway).
+            return 0 < i < len(parts) - 1
+    return False
+
+
+def _elided_path_exists(candidate, tracked, root, cache):
+    """Does any tracked or on-disk file match the elided path's glob?
+
+    `...` means **zero or more** path segments (`libs/x/.../y.h` can name
+    `libs/x/y.h` or `libs/x/a/b/y.h`). `fnmatch`'s `*` crosses `/`, so a single
+    pattern cannot express "zero or more": emit one pattern per plausible segment count
+    -- `*` (fnmatch swallows the separator too), then `*/**`-style expansions.
+    """
+    import fnmatch
+
+    prefix, _, suffix = candidate.partition("/.../")
+    patterns = [
+        f"{prefix}/*/{suffix}",          # >= 1 intermediate segment
+        f"{prefix}/{suffix}",            # zero intermediate segments
+        f"{prefix}*/{suffix}",           # elided mid-name, e.g. libs/x/some.../y.h
+    ]
+    # `*` crossing `/` also lets `libs/x/*/y.h` swallow several levels at once, so the
+    # three patterns above cover both the zero- and the many-segment cases.
+    def matches(paths):
+        return any(fnmatch.fnmatch(p, pat) for pat in patterns for p in paths)
+
+    if matches(tracked):
+        return True
+    if not cache:
+        cache.append(_walk_repo_files(root))
+    return matches(cache[0])
+
+
+def _walk_repo_files(root):
+    """Repo-relative paths of every non-ignored file on disk.
+
+    Uses `git ls-files` when `root` is a repo, so build output and ignored trees stay
+    out. The selftest runs on a throwaway non-repo tree, where git is unavailable --
+    fall back to a plain walk there (that tree is tiny, so the cost is irrelevant).
+    """
+    try:
+        out = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=root, capture_output=True, check=True).stdout
+        return {p for p in out.decode().split("\0") if p}
+    except (subprocess.CalledProcessError, FileNotFoundError, OSError):
+        found = set()
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in (".git", "build", "node_modules")]
+            for name in filenames:
+                rel = os.path.relpath(os.path.join(dirpath, name), root)
+                found.add(rel.replace(os.sep, "/"))
+        return found
 
 
 def code_token_index(root):
@@ -803,6 +884,40 @@ def selftest():
                                               {"libs/demo/sample.h"})
         if fresh_errors:
             print("selftest FAIL: untracked-but-present path must pass, got:", fresh_errors)
+            return 1
+
+        # 省略路径（`libs/x/.../y.h`）回归用例（#670）：契约地图整张表都用这种写法，
+        # 旧规则「含 `...` 就 continue」让它从未被检查过——#646 删掉 records.h 后
+        # README 仍在引用，CI 全绿。现在：匹配到文件 → 通过；匹配不到 → 必须报。
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("`libs/demo/.../sample.h` 匹配到 → 通过；"
+                     "`libs/demo/.../ghost.h` 匹配不到 → 必须报。\n")
+        elided_errors = check_backticked_paths(["docs/components/sample.md"], tmp,
+                                               {"libs/demo/sample.h"})
+        if len(elided_errors) != 1 or "ghost.h" not in elided_errors[0]:
+            print("selftest FAIL: expected exactly one elided-path error, got:", elided_errors)
+            return 1
+
+        # 非「整段省略」的 `...`（如 `a...b`）是散文而不是路径 → 保持旧的跳过语义，
+        # 否则会把正常行文判成漂移（误报比漏报更容易把检查器逼成日常豁免）。
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("行文里的 `libs/demo...sample` 不是路径 → 必须跳过。\n")
+        prose_errors = check_backticked_paths(["docs/components/sample.md"], tmp,
+                                              {"libs/demo/sample.h"})
+        if prose_errors:
+            print("selftest FAIL: infix `...` must stay skipped, got:", prose_errors)
+            return 1
+
+        # 未跟踪但已落盘的省略路径同样通过（与上面 fresh.cpp 同一条口径）。
+        with open(os.path.join(tmp, "libs", "demo", "fresh_elided.h"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("// in-ticket addition\n")
+        with open(doc, "w", encoding="utf-8") as fh:
+            fh.write("`libs/demo/.../fresh_elided.h` 未跟踪但已落盘 → 必须通过。\n")
+        fresh_elided = check_backticked_paths(["docs/components/sample.md"], tmp,
+                                              {"libs/demo/sample.h"})
+        if fresh_elided:
+            print("selftest FAIL: on-disk elided path must pass, got:", fresh_elided)
             return 1
 
         # 小节引用检查（#213）：组件文档的裸 §N 必须指向本文件声明的编号小节；
