@@ -257,7 +257,7 @@ public:
      * @param dependencies 三个内部依赖缝 + 回卷时刻（组件文档 §5.3/§5.5/§8）
      *
      * 「是否退化」**按品种在启动期逐实例判定**（`is_degraded_session_table`），不另设标志位：
-     * 每个品种的小节表来源（platform.db 品种级 / 交易所级默认 / 退化表）可能不同，全局标志会
+     * 每个品种的小节表来源（行情库品种级 / 交易所级默认 / 退化表）可能不同，全局标志会
      * 与事实矛盾，而启动诊断正是 §5.5 要保证的口径。退化表的实际构造点仍只有
      * `degraded_trading_session_table()` 一处。
      */
@@ -1725,11 +1725,14 @@ private:
     // ==== 交易小节/竞价窗口来源（#627 接缝 3；组件文档 §5.5）====
 
     /**
-     * @brief 查一个品种的交易小节表（注入的 loader 优先，否则走默认 platform.db 实现）
+     * @brief 查一个品种的交易小节表（注入的 loader 优先，否则走默认行情库实现）
      *
      * 查找键来自合约元数据：`product_id` 品种级优先、`exchange_id` 交易所级默认兜底。元数据
      * 不可用时两个键都为空 → 默认实现返回 `Missing`（或数据源不可用时的
      * `SourceUnavailable`），框架按退化表继续。
+     *
+     * 句柄与合约元数据共用同一个 `archive_db()`（行情域 + 归档域按需懒打开）；句柄不可用时
+     * 默认 loader 按 `SourceUnavailable` 降级，与「行情库缺失」同口径。
      *
      * @param spec 该品种已查到的合约元数据（`SourceUnavailable` 时全空）
      * @return 小节表加载结果（四态）
@@ -1737,9 +1740,10 @@ private:
     [[nodiscard]] bar_strategy_internal::SessionTableResult load_session_table(
         const InstrumentSpec& spec) {
         if (dependencies_.session) {
-            return dependencies_.session(spec.product_id, spec.exchange_id);
+            return dependencies_.session(archive_db(), spec.product_id, spec.exchange_id);
         }
-        return bar_strategy_internal::load_trading_session_table(spec.product_id, spec.exchange_id);
+        return bar_strategy_internal::load_trading_session_table(archive_db(), spec.product_id,
+                                                                 spec.exchange_id);
     }
 
     /// @brief 记账一次小节表结局（`print_session_table_diagnostics` 的计数口径）
@@ -1783,7 +1787,7 @@ private:
             const bar::TradingSessionTable degraded = degraded_trading_session_table();
             std::cerr << std::format(
                              "trading session table degraded | mode=builtin sessions={} "
-                             "auction_windows={} reason=platform_db_absent instrument_count={}",
+                             "auction_windows={} reason=market_db_absent instrument_count={}",
                              degraded.session_count, degraded.auction_count, total)
                       << '\n';
             return;
@@ -1798,7 +1802,7 @@ private:
                 auction_total += node.builder.session_table().auction_count;
             }
             std::cerr << std::format(
-                             "trading session table loaded | source=platform_db "
+                             "trading session table loaded | source=market_db "
                              "instrument_count={} sessions_total={} auction_windows_total={}",
                              session_loaded_count_, session_total, auction_total)
                       << '\n';
@@ -1884,7 +1888,7 @@ private:
     /**
      * @brief 合约元数据口径诊断（组件文档 §3/§6）
      *
-     * 元数据齐全时只报一行摘要；数据源不可用（v1 无 platform.db 的常态）时打印两条**已知
+     * 元数据齐全时只报一行摘要；数据源不可用（缺少行情库的部署常态）时打印两条**已知
      * 限制**：
      *
      *   - `position_profit()` / `contract_profit()` / 极值全线返回 0（乘数 0）；
@@ -1897,7 +1901,7 @@ private:
         if (metadata_source_unavailable_) {
             std::cerr << std::format(
                              "instrument metadata unavailable | effect=tier1_profit_zero "
-                             "price_alignment_skipped=1 reason=platform_db_unavailable "
+                             "price_alignment_skipped=1 reason=market_db_unavailable "
                              "instrument_count={}",
                              instruments_.size())
                       << '\n';

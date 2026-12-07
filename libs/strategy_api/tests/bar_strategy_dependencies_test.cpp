@@ -151,7 +151,7 @@ TEST_F(BarStrategyDependenciesTest, MetadataInvalidWhenPriceTickIsNotPositive) {
     EXPECT_NE(result.message.find("price_tick"), std::string::npos) << result.message;
 }
 
-/// 库不可达（v1 无 platform.db 的常态）→ SourceUnavailable（降级、不判实例失败）
+/// 库不可达（缺少行情库的部署常态）→ SourceUnavailable（降级、不判实例失败）
 TEST_F(BarStrategyDependenciesTest, MetadataSourceUnavailableWithoutDatabase) {
     const MetadataResult result = load_archive_metadata(nullptr, "rb2601");
     EXPECT_EQ(result.status, MetadataStatus::SourceUnavailable);
@@ -159,7 +159,7 @@ TEST_F(BarStrategyDependenciesTest, MetadataSourceUnavailableWithoutDatabase) {
     EXPECT_DOUBLE_EQ(result.spec.price_tick, 0.0);
 }
 
-/// 句柄可用但行情库缺失（#645 桥：合约表住在 `market.db`）→ SourceUnavailable
+/// 句柄可用但行情库缺失（#645 起合约表住在 `market.db`）→ SourceUnavailable
 ///
 /// 这是「部署缺库」而不是「该合约不存在」：四态语义必须区分开（Missing ≠ SourceUnavailable），
 /// 与上面 nullptr 用例覆盖的是同一降级口径的不同触发面。
@@ -201,7 +201,7 @@ TEST_F(BarStrategyDependenciesTest, HistoryUnavailableWhileArchiveDomainIsUnimpl
     EXPECT_FALSE(result.message.empty()) << "a degraded source must carry a diagnostic message";
 }
 
-/// 库句柄不可用（无 platform.db / 打开失败）→ Unavailable，不尝试查询
+/// 库句柄不可用（无行情库 / 打开失败）→ Unavailable，不尝试查询
 TEST_F(BarStrategyDependenciesTest, HistoryUnavailableWithoutDatabase) {
     const auto result = query_archive_history(nullptr, make_query());
     EXPECT_EQ(result.status, HistoryStatus::Unavailable);
@@ -212,11 +212,11 @@ TEST_F(BarStrategyDependenciesTest, HistoryUnavailableWithoutDatabase) {
 // 依赖聚合的默认值（生产入口不显式注入时框架的行为）
 // ============================================================
 
-/// `FrameworkDependencies` 默认 = 空 loader（走默认 platform.db / 归档实现）+ 默认回卷时刻
+/// `FrameworkDependencies` 默认 = 空 loader（走默认行情库 / 归档实现）+ 默认回卷时刻
 TEST(BarStrategyDependenciesTestDefault, DefaultsUseDefaultImplementations) {
     const FrameworkDependencies dependencies{};
     EXPECT_FALSE(static_cast<bool>(dependencies.session))
-        << "an empty loader means the default platform.db implementation";
+        << "an empty loader means the default market database implementation";
     EXPECT_EQ(dependencies.rollback_clock_ms, dztrader::DEFAULT_ROLLBACK_CLOCK_MS);
     EXPECT_FALSE(static_cast<bool>(dependencies.history))
         << "an empty loader means the default archive implementation";

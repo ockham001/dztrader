@@ -8,13 +8,13 @@
 
 **进程与账户模型**：一个策略进程 = 一个策略 = 一个**逻辑账户**（纯虚拟台账，不落地、不参与订单路由）；实体账户 0..N 个按挂靠比率（`scale`）动态挂靠，策略逻辑看不见任何实体账户（[ADR 0028](../adr/0028-strategy-process-logical-account.md)）。实例 = 品种；账户不是实例维度——多个账户共享同一份逻辑持仓，各自按比率镜像。
 
-**v1 范围**：单进程、单行情源、0..N 个挂靠账户（运行期增删改、默认不同步）、多品种、单周期（1/3/5/15 分钟）、限价单 + `DZ_POSITION_EFFECT_AUTO`（td 侧解析见 issue #82；未修复前实盘单会被拒，属已知限制，不阻塞框架开发）、品种动态增删、逻辑持仓（净持仓口径）、Tier 1 持仓/进出场状态查询、**历史预热**（回放期虚拟成交、用于重启续仓；`dz_db_query_bar` 接口已存在但归档域未实现、当前返回空并自动降级为冷启动）、**真实交易小节/集合竞价表**（platform.db，品种级优先、交易所级默认兜底，§5.5）、1us 性能目标（口径与实测见 §10）。
+**v1 范围**：单进程、单行情源、0..N 个挂靠账户（运行期增删改、默认不同步）、多品种、单周期（1/3/5/15 分钟）、限价单 + `DZ_POSITION_EFFECT_AUTO`（td 侧解析见 issue #82；未修复前实盘单会被拒，属已知限制，不阻塞框架开发）、品种动态增删、逻辑持仓（净持仓口径）、Tier 1 持仓/进出场状态查询、**历史预热**（回放期虚拟成交、用于重启续仓；`dz_db_query_bar` 接口已存在但归档域未实现、当前返回空并自动降级为冷启动）、**真实交易小节/集合竞价表**（行情库 `market.db`，品种级优先、交易所级默认兜底，§5.5）、1us 性能目标（口径与实测见 §10）。
 
 **v1 不做**：账户的登录/凭据/交易接口管理（属于平台 td 配置）、框架内一键同步/账户级头寸监控（平台/WebUI 后续能力）、跨账户策略组/统一启停/参数同步、归档域历史数据实现（回放续仓依赖它）、Tier 2 交易统计、`Portfolio_*`、信号索引函数、`long*/short*` 分向系列、回测引擎、Python 绑定、1 小时/1 日周期、多周期、跨品种数据（Data0..N）、B 侧定时器回调（`on_schedule`）、撤单/委托管理/算法下单、参数寻优、品种加载次线程化、交易小节继承规则（期权继承标的 / 套利取腿 / 月均价剥 `_f` 后缀——在 K 线生成侧按品种键构造，见 §5.5）。
 
-**v1 已知限制（迁移用户必读）**：下面每条都能在实现/测试里指认，platform.db、归档域（#4）、td（#82）或平台 UI（#6/#9）补齐前不会消失；迁移评估先逐条确认。
+**v1 已知限制（迁移用户必读）**：下面每条都能在实现/测试里指认，行情库 `market.db`、归档域（#4）、td（#82）或平台 UI（#6/#9）补齐前不会消失；迁移评估先逐条确认。
 
-1. **交易小节表数据源不可用时的降级口径**（§5.5）：数据源正常时按真实小节切 K 线（三条历史偏差已由 #627 消除）；`platform.db` 缺失/旧库无表或该品种两级 key 都查不到时，按内置单 24h 退化表继续并打印已知限制诊断——此时才回到三条旧口径差异（竞价 tick 按普通 tick、小节末端整点 tick 生成 1-tick bar、无交易时段过滤）。
+1. **交易小节表数据源不可用时的降级口径**（§5.5）：数据源正常时按真实小节切 K 线（三条历史偏差已由 #627 消除）；行情库 `market.db` 缺失/旧库无表或该品种两级 key 都查不到时，按内置单 24h 退化表继续并打印已知限制诊断——此时才回到三条旧口径差异（竞价 tick 按普通 tick、小节末端整点 tick 生成 1-tick bar、无交易时段过滤）。
 2. **冷启动要等约 `max_lookback` 根 live bar**（§5.2）：1 分钟周期默认 1440 根，按 24h 保守估算约 2.4 个交易日——真实小节表已由 #627 落地，但 `max_lookback` / `reserve_bars` 的自动值仍按 24h 估算，改用真实小节 bar 数的自动值优化（约 1 个交易日）尚未实现，故今天冷启动仍约 2.4 个交易日；此前 B 收不到任何 bar 回调（只有 `on_init`）；归档域落地后由预热回放缩短（默认回放 10,000 根）。
 3. **历史回放/重启续仓依赖归档域（#4）**（§5.3、§14 第 19 条）：`dz_db_query_bar` 当前是 stub，v1 生产路径实际恒冷启动、逻辑持仓从 0 开始；回放深度即恢复范围，持仓周期超出 `warmup` 时恢复不完整。
 4. **td 的 AUTO 开平解析未实现（issue #82）**（§6、§14 第 18 条）：委托 effect 恒 `DZ_POSITION_EFFECT_AUTO`，td 未修复前实盘单会被拒；框架逻辑账照常推进，实盘/逻辑偏差由账户级一键同步处理。
@@ -24,7 +24,7 @@
 8. **运行期命令只有框架侧字符串协议**（§8）：`UI_INPUT`/`OUTPUT_UI` 的解析与执行已落地，wire 格式、权限、请求关联归 #6/#9；v1 只保证测试帧可驱动。
 9. **多品种 + 大 `max_lookback` 的 18:00 回卷超出预算**（实测与偏差分析见 §4.4「实测」/§10）：单品种（v1 常态）无问题；「50 品种 × `max_lookback=1440`」预算场景实测超出 §4.4 估算与 0.2ms 停顿上限。多品种部署前按实际配置复测，必要时限制单进程品种数 / `max_lookback` 或走 §10 备选 B「镜像环形」升级路径。
 
-**竞价窗口内事件**：B 契约已包含竞价相位（[ADR 0032](../adr/0032-auction-window-strategy-events.md)）——Open 竞价窗口内正常触发三事件、`ctx.is_auction()` 标识相位；框架侧已实现并**已接入生产路径**：交易小节/竞价窗口表来自 platform.db（§5.5），生产入口即按真实竞价窗口生效；仅数据源不可用降级到退化表时竞价 tick 才按普通 tick 处理、`ctx.is_auction()` 恒 false。
+**竞价窗口内事件**：B 契约已包含竞价相位（[ADR 0032](../adr/0032-auction-window-strategy-events.md)）——Open 竞价窗口内正常触发三事件、`ctx.is_auction()` 标识相位；框架侧已实现并**已接入生产路径**：交易小节/竞价窗口表来自行情库 `market.db`（§5.5），生产入口即按真实竞价窗口生效；仅数据源不可用降级到退化表时竞价 tick 才按普通 tick 处理、`ctx.is_auction()` 恒 false。
 
 ## 2. 角色与进程模型
 
@@ -122,7 +122,7 @@ struct InstrumentSpec {                     // 合约属性（dz_db_query_instru
     double volume_multiple = 0;             // 合约乘数（>0；金额/浮动盈亏换算）
     double price_tick = 0;                  // 最小变动价位（>0；下单价格对齐）
     // v1 只用这三项；下单量上下限、期权等字段用到时再加
-    // 三项的供数走合约元数据接缝（默认 `load_archive_metadata`；platform.db 缺失时
+    // 三项的供数走合约元数据接缝（默认 `load_archive_metadata`；行情库 `market.db` 缺失时
     // 仍为 0/空并打已知限制诊断，§6）
 };
 
@@ -598,9 +598,9 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 
 > 三个入口共用 `write_auction_phase`：`close` / `update` 在写 `[0]` 之后、`open` 在推进窗口之后写相位；回放期由 `InstrumentNode::replaying` 抑制（语义见 §5.1），`on_params_update` / `on_destroy` 入口显式清零。相位只影响 B 的观测，不改变执行路径（§6）。
 
-### 5.5 交易小节与集合竞价表（platform.db）
+### 5.5 交易小节与集合竞价表（行情库 `market.db`）
 
-> **代码落点**：数据源是 platform.db 的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6、[ADR 0072](../adr/0072-trading-session-query-and-storage.md)）。schema、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/marketstore`（`dzmarketstore`），dzweb 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table`（`bar_strategy/dependencies.h`）。
+> **代码落点**：数据源是行情库的三张表（`trading_sessions` / `trading_session_segments` / `auction_windows`，[ADR 0018](../adr/0018-strategy-side-kline-and-trading-sessions.md) 决策 2/3、[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 6、[ADR 0072](../adr/0072-trading-session-query-and-storage.md)、[ADR 0073](../adr/0073-market-db-split-and-version-policy.md)）。表声明、90 品种 + 3 交易所默认种子与「只补缺失 key」的版本更新策略单源在 `libs/marketstore`（`dzmarketstore`），master 启动期 `ensure_market_db()` 建库时写入；SDK 经公开 C API `dz_db_query_trading_sessions(db, product_id, exchange_id, out)` 只读读取（`libs/strategy_api/src/trading_sessions.cpp`），**经数据库句柄的行情域连接**访问（[ADR 0074](../adr/0074-sdk-db-handle-and-schema-whitelist.md) 决策 3，与合约查询同一形态），框架内部接缝默认实现是 `bar_strategy_internal::load_trading_session_table(db, product_id, exchange_id)`（`bar_strategy/dependencies.h`）。
 > **注入点**（测试/内部面）：`bar_strategy_internal::run_bar_strategy_with<Strategy>(FrameworkDependencies)` 的 `session` loader（完整形态）或只需换表的 `run_bar_strategy_with<Strategy>(table, rollback_clock_ms)` 简化形态。三个外部依赖（历史 bar 源 / 交易小节表 / 合约元数据）都不进公开承诺面。**退化表 = 不注入**（走默认数据源）；显式强制退化口径用 `make_fixed_session_loader(degraded_trading_session_table())`。
 
 **三级查找**：先按 `instrument_id` 对应的 `instruments.product_id` 查品种级（`key_type='product'`，如 `rb`）；未命中再按 `instruments.exchange_id` 查交易所级默认（`key_type='exchange'`，如 `SSE`——股票 6000+ 只不逐只配置）；两级都未命中退回内置**退化小节表**并记诊断。期权继承标的、套利取腿、月均价期货剥 `_f` 后缀等**继承规则不在小节表实现**（表只存「品种 → 小节」的事实数据），由 K 线生成侧按品种键构造——本版未实现继承，期权/套利合约按原生 `product_id` 查找（命中不了就退化并记诊断）。
@@ -614,7 +614,7 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 | `Loaded` | 品种级或交易所级命中 | 按真实小节/竞价窗口切 K 线、`ctx.is_auction()` 生效 |
 | `Missing` | 数据源可用但两级 key 都查不到 | 退化表 + `reason=lookup_missed` 汇总诊断 |
 | `Invalid` | 行存在但无法构成合法表 | 退化表 + 同上（`invalid` 计数） |
-| `SourceUnavailable` | platform.db 缺失 / 旧库无三张表 | 部署级降级：退化表 + `reason=platform_db_absent`（重启进程才重试） |
+| `SourceUnavailable` | 行情库缺失 / 旧库无三张表 / 句柄打不开它 | 部署级降级：退化表 + `reason=market_db_absent`（同一句柄不重试，重启进程或新开句柄才重试） |
 
 **三条历史偏差已消除**（#627；仅数据源不可用/查无此品种时退化回旧口径）：
 
@@ -624,13 +624,13 @@ bar 边界由 tick→bar 通用组件（[ADR 0031](../adr/0031-tick-bar-synthesi
 
 **退化表**（这是降级口径的唯一构造点，`degraded_trading_session_table()`，`bar_strategy/dependencies.h`）：单小节 `[begin_sec = 0, end_sec = 86399]`（18:00:00 → 17:59:59，`TradingSessionTable::valid()` 合法）+ `auction_count = 0`。它不是新数据源、也不是配置项（[ADR 0032](../adr/0032-auction-window-strategy-events.md) 决策 8 不引入占位配置），只是数据源不可用时的降级形态；是否退化由表自身判定（`is_degraded_session_table()`），不另设标志位——两个独立状态会互相矛盾，诊断就成了假的。
 
-**种子与用户可改**：90 个期货品种（来源旧系统 `system.db` 的 `commonAttribute`，2026-12-03 版）+ `SSE`/`SZSE`/`BSE` 三个交易所默认编译进 `dzmarketstore`，platform.db 首次建库时写入；版本更新**只补缺失 key**，已存在的行（含用户手改）一律不动。`wr`（线材）源表 `callAuction1=20:59` 但无夜盘小节（数据残留），种子修正为 `08:59`。
+**种子与用户可改**：90 个期货品种（来源旧系统 `system.db` 的 `commonAttribute`，2026-12-03 版）+ `SSE`/`SZSE`/`BSE` 三个交易所默认编译进 `dzmarketstore`，master 首次建行情库时写入；版本更新**只补缺失 key**，已存在的行（含用户手改）一律不动。`wr`（线材）源表 `callAuction1=20:59` 但无夜盘小节（数据残留），种子修正为 `08:59`。
 
 ## 6. 交易与执行
 
 > **代码落点**：台账在 `libs/strategy_api/include/dztrader/bar_strategy/position.h`（`PositionState` / `InstrumentSpec` / `apply_intent` 纯转移）；缩放与价格在 `bar_strategy/scaling.h`（`AttachedAccount` / `ScalingConfig` / `logical_position()`）与 `bar_strategy/execution.h`（`TickSnapshot` / `resolve_order_price()` / `order_volume()`）——都是纯函数，因此逐格单测而不必搭帧通道。B 可见的四个意图方法、Tier 1 查询、分级诊断、失败实例拒单、**挂靠 fanout 与两个唯一出口**在 `bar_strategy/context.h`。
 >
-> **合约元数据**：默认实现在 `bar_strategy/dependencies.h`（`load_archive_metadata` → `dz_db_query_instruments`，必需字段 `volume_multiple > 0`、`price_tick > 0`、`exchange_id` 非空；另解码 `product_id` 作为交易小节的品种级查找键，可空——§5.5），测试可注入 fake。四种结局：`Loaded` → 实例按元数据执行（盈亏乘乘数、价格按 tick 对齐）；`Missing` / `Invalid` → **该实例创建失败**（打印 `instance creation skipped | …`，进程与其它品种继续）；`SourceUnavailable`（交易库未建/不可用的部署常态）→ 部署级降级，两项为 0/空且启动诊断声明已知限制（`instrument metadata unavailable | … reason=platform_db_unavailable`）。生命周期命令的同步单（`account add/set/del`、`instrument del` 的 `[sync|nosync]`）价格取自 `resolve_sync_price()`（`execution.h`，对手价 / 最新价回退 / 市价），命令编排见 §8。进入 live 时 `publish_all_positions()` 一次性补齐各账户逻辑持仓（`enter_live()` 的调用点在回放与缓冲续接之后，§5.3）。
+> **合约元数据**：默认实现在 `bar_strategy/dependencies.h`（`load_archive_metadata` → `dz_db_query_instruments`，必需字段 `volume_multiple > 0`、`price_tick > 0`、`exchange_id` 非空；另解码 `product_id` 作为交易小节的品种级查找键，可空——§5.5），测试可注入 fake。四种结局：`Loaded` → 实例按元数据执行（盈亏乘乘数、价格按 tick 对齐）；`Missing` / `Invalid` → **该实例创建失败**（打印 `instance creation skipped | …`，进程与其它品种继续）；`SourceUnavailable`（行情库未建/不可用的部署常态）→ 部署级降级，两项为 0/空且启动诊断声明已知限制（`instrument metadata unavailable | … reason=market_db_unavailable`）。生命周期命令的同步单（`account add/set/del`、`instrument del` 的 `[sync|nosync]`）价格取自 `resolve_sync_price()`（`execution.h`，对手价 / 最新价回退 / 市价），命令编排见 §8。进入 live 时 `publish_all_positions()` 一次性补齐各账户逻辑持仓（`enter_live()` 的调用点在回放与缓冲续接之后，§5.3）。
 
 **账户与逻辑持仓**（ADR 0028/0030）：策略进程只有一个逻辑账户；挂靠账户 0..N 个，每个有 `scale`。策略虚拟净持仓 `P` 是 B 可见的唯一持仓口径；挂靠账户 `i` 在某品种上的**逻辑持仓** `L_i = sign(P) × f(scale_i × |P|)`（`f` 为进程级取整策略，§6.2）。正常策略单只改变 `P` 与 `L_i`，不参考实际持仓。
 
@@ -706,7 +706,7 @@ ctx.buy_to_cover(volume, price); // 买方向：平空（只减不增）；volum
 | `ctx.position_profit()` / `ctx.contract_profit()` | 浮动盈亏 / 每手浮动盈亏：`(最新价 − avg_entry_price) × P × volume_multiple` / `(最新价 − avg_entry_price) × sign(P) × volume_multiple`；不含费用；无仓 0 |
 | `ctx.max_position_profit()` / `max_position_loss()` | 当前持仓期间浮盈/浮亏极值；bar 收盘前用该 bar 收盘价更新；开仓重置 0、平仓后归零 |
 
-口径补充：`volume_multiple` 来自 `InstrumentSpec`（必需字段 > 0，缺失则实例创建失败；**platform.db 不可用时**仍为 0、盈亏与极值恒为 0 并由启动诊断声明，见 §6）；盈亏单位是钱（不是价格点）；`entry/last_entry/exit` 的日期时间取对应 bar 的标准结束时间（`begin_sec + period_sec`）。与 TB 的差异：`max_contracts` 是本实例历史峰值（TB 的 `MaxContracts`/`MaxContractsHeld` 区分当前持仓期与历史），状态一律由虚拟成交驱动、与真实成交无关。`current_contracts` 返回非负手数（TB 同口径），内部 `PositionState.net_volume` 仍有符号。
+口径补充：`volume_multiple` 来自 `InstrumentSpec`（必需字段 > 0，缺失则实例创建失败；**行情库 `market.db` 不可用时**仍为 0、盈亏与极值恒为 0 并由启动诊断声明，见 §6）；盈亏单位是钱（不是价格点）；`entry/last_entry/exit` 的日期时间取对应 bar 的标准结束时间（`begin_sec + period_sec`）。与 TB 的差异：`max_contracts` 是本实例历史峰值（TB 的 `MaxContracts`/`MaxContractsHeld` 区分当前持仓期与历史），状态一律由虚拟成交驱动、与真实成交无关。`current_contracts` 返回非负手数（TB 同口径），内部 `PositionState.net_volume` 仍有符号。
 
 返回值类型：`market_position` / `current_entries` / `max_entries` 为 `std::int32_t`（计数类 ≥0）；`current_contracts` / `max_contracts` 为 `LargeVolume`；`bars_since_*` 为 `std::int64_t`（与 `bar_index` 同宽，不做差值窄化；无参考值返回 -1）；价格/盈亏为 `double`；进出场日期/时间为 `DzDate` / `DzTime`。
 
@@ -1166,7 +1166,7 @@ status | quit
 19. 回放续仓：**机制已落地**，但默认历史源仍指向归档域 stub（#4），因此 v1 生产路径实际恒冷启动；归档域接上后自动启用。回放深度不足以覆盖持仓周期时恢复不完整；需要明确操作员流程（先一键同步/清仓再启动）。
 20. 锁仓模式的净额失真：AUTO 在锁仓账户上可能把「平仓」解析为反向开仓，净额正确但多空明细不干净；删除/同步后可能残留净额为 0 的锁仓腿，需人工处理（ADR 0028 接受该失真）。
 21. 多策略共享同一账户：一键同步是账户级、按账户总仓对账，无法区分策略归属；需要「手工仓/策略仓归属」设计（平台侧，与 #6/#9 联动）。
-22. **bar 合成已定稿**（[ADR 0031](../adr/0031-tick-bar-synthesis-component.md)，issue #3）：tick→bar 口径、交易小节/竞价数据口径、forming 续接（`is_final`）不再开放；**竞价窗口内事件与 `ctx.is_auction()` 已由 [ADR 0032](../adr/0032-auction-window-strategy-events.md) 定稿**（取代 0031 决策 5 的"窗口内不回调"），框架侧已接入并落地——生产入口从 platform.db 加载真实小节/竞价表（§5.5，仅数据源不可用时降级到退化表）。仍后置：B 的 `Date`/`Time`/`Q_BidPrice`/`Q_AskPrice` 查询 API（随策略 API 定稿）与归档域历史 bar 数据源（#4）。
+22. **bar 合成已定稿**（[ADR 0031](../adr/0031-tick-bar-synthesis-component.md)，issue #3）：tick→bar 口径、交易小节/竞价数据口径、forming 续接（`is_final`）不再开放；**竞价窗口内事件与 `ctx.is_auction()` 已由 [ADR 0032](../adr/0032-auction-window-strategy-events.md) 定稿**（取代 0031 决策 5 的"窗口内不回调"），框架侧已接入并落地——生产入口从行情库 `market.db` 加载真实小节/竞价表（§5.5，仅数据源不可用时降级到退化表）。仍后置：B 的 `Date`/`Time`/`Q_BidPrice`/`Q_AskPrice` 查询 API（随策略 API 定稿）与归档域历史 bar 数据源（#4）。
 23. 同步单的假设：命令执行前账户实际仓位 ≈ 旧 `L_i`；实际已偏时 sync 后仍需账户级一键同步。框架不建成交台账，无法自行判断偏差。
 24. 委托/拒单可见性：v1 不跟踪 `ORDER_REPORT`、不撤单；td 拒单只能从 td 日志排查。后续算法/委托管理层（§13 架构级后置）再接管。
 25. 账户存在性/在线校验：`account add` 目前只校验字符串与 `scale`；ACCOUNT_STATUS 广播可用于提示“账户未配置/离线”，但属后置增强，避免拼错账户静默丢单。

@@ -7,11 +7,14 @@
  */
 #include <gtest/gtest.h>
 
+#include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/trading_session_schema.h>
 #include <dztrader/marketstore/trading_sessions.h>
 
 #include <sqlite3.h>
 
 #include <array>
+#include <span>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -24,17 +27,34 @@
 #include <vector>
 
 #include "sqlite_probe.h"
+#include "sqlite_schema_probe.h"
 #include "test_temp_dir.h"
 
 namespace {
 
 namespace ms = dztrader::marketstore;
 
+using dztrader::test::primary_key_columns;
+using dztrader::test::table_column_info;
+using dztrader::test::table_columns;
 using ms::test::exec_sql;
 using ms::test::query_count;
 using ms::test::query_scalar;
 using ms::test::SqliteDb;
 using ms::test::table_exists;
+
+/// `dbschema::ColumnType` -> SQLite 建表后的类型名（`PRAGMA table_info` 原样回读）
+const char* expected_sqlite_type(dztrader::dbschema::ColumnType type) {
+    switch (type) {
+        case dztrader::dbschema::ColumnType::Integer:
+            return "INTEGER";
+        case dztrader::dbschema::ColumnType::Real:
+            return "REAL";
+        case dztrader::dbschema::ColumnType::Text:
+            return "TEXT";
+    }
+    return "";
+}
 
 /// 种子数据的结构不变量：所有 pattern 的段与竞价端点必须落在墙钟秒域内
 void expect_pattern_shape_valid(const ms::SessionPattern& pattern) {
@@ -55,7 +75,7 @@ void expect_pattern_shape_valid(const ms::SessionPattern& pattern) {
     }
 }
 
-/// 建一个临时 platform.db（真文件：SRC 与 WAL 行为对齐生产）
+/// 建一个临时 market.db（真文件：SRC 与 WAL 行为对齐生产）
 class TradingSessionsTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -65,7 +85,7 @@ protected:
         dir_ = dztrader::test::unique_temp_dir("dz_marketstore");
         std::filesystem::remove_all(dir_);
         std::filesystem::create_directories(dir_);
-        db_path_ = dir_ / "platform.db";
+        db_path_ = dir_ / "market.db";
     }
     void TearDown() override {
         // 成员 db_ 在 TearDown **之后**才析构，必须先手动释放 SQLite 句柄：Windows 上打开中的
@@ -194,6 +214,63 @@ TEST_F(TradingSessionsTest, SessionTableHasSpecifiedColumns) {
         "SELECT COUNT(*) FROM pragma_table_info('auction_windows') WHERE name IN "
         "('key','seq','kind','begin_sec','end_sec')";
     EXPECT_EQ(query_count(db_->get(), auctions), 5);
+}
+
+/// 声明与真实建出的表逐列一致（#650）：`dbschema::TableSchema` 是列名/列序/主键的唯一
+/// 真相源，SDK 按它投影 `db::ResourceSchema`；声明漂移会让 SDK 侧的列名/位置错位，
+/// 而 SQL 名可以对上、位置可以不对——那类错误在运行期才暴露。所以这里把真库形态读回来
+/// 与声明逐列比对（名称、类型、NOT NULL、主键序全部对齐）。
+///
+/// 探针走共享测试头 `sqlite_schema_probe.h`（与 `dztdstore` 的 schema 用例同一实现，
+/// `docs/unit-test-standard.md` §5.2/§5.4），不手写第二份 PRAGMA 读取。
+TEST_F(TradingSessionsTest, SchemaDeclarationMatchesCreatedTables) {
+    open_with_schema();
+    const std::span<const dztrader::dbschema::TableSchema> declared = ms::trading_session_schemas();
+    ASSERT_EQ(declared.size(), 3U);
+    for (const dztrader::dbschema::TableSchema& table : declared) {
+        const std::string table_name(table.name);
+        ASSERT_TRUE(table_exists(db_->get(), table_name)) << table_name;
+
+        // 列名与列序（= SDK 侧 Row 的位置序，错位即静默读错列）
+        const std::vector<std::string> actual_columns = table_columns(db_path_, table_name);
+        ASSERT_EQ(actual_columns.size(), table.columns.size()) << table_name;
+        for (std::size_t i = 0; i < table.columns.size(); ++i) {
+            EXPECT_EQ(table.columns[i].name, actual_columns[i])
+                << "column name drift in " << table_name << " at position " << i;
+        }
+
+        // 类型 / NOT NULL / 声明序（`-Wconversion` 收窄由 helper 的 bool 表达）
+        const std::vector<dztrader::test::ColumnInfo> info =
+            table_column_info(db_path_, table_name);
+        ASSERT_EQ(info.size(), table.columns.size()) << table_name;
+        for (std::size_t i = 0; i < table.columns.size(); ++i) {
+            EXPECT_EQ(expected_sqlite_type(table.columns[i].type), info[i].type)
+                << "column type drift in " << table_name << " column " << table.columns[i].name;
+            EXPECT_EQ(table.columns[i].not_null, info[i].not_null)
+                << "NOT NULL drift in " << table_name << " column " << table.columns[i].name;
+        }
+
+        // 主键列与主键序（多列主键的顺序就是语义：defaults 也由声明生成）
+        std::vector<std::string> declared_keys;
+        for (const dztrader::dbschema::ColumnSchema& column : table.columns) {
+            if (column.primary_key) {
+                declared_keys.emplace_back(column.name);
+            }
+        }
+        EXPECT_EQ(declared_keys, primary_key_columns(db_path_, table_name))
+            << "primary key drift in " << table_name;
+    }
+}
+
+/// 三张表都没有平台内部列（与合约表的 `gateway` 不同）：整表对策略可见。
+TEST_F(TradingSessionsTest, NoPlatformInternalColumnsInSessionTables) {
+    for (const dztrader::dbschema::TableSchema& table : ms::trading_session_schemas()) {
+        for (const dztrader::dbschema::ColumnSchema& column : table.columns) {
+            EXPECT_FALSE(column.platform_internal)
+                << table.name << " column " << column.name << " must be strategy visible";
+        }
+        EXPECT_TRUE(table.indexes.empty()) << table.name << " has no second access path";
+    }
 }
 
 // ============================================================
@@ -436,95 +513,16 @@ TEST_F(TradingSessionsTest, ReseedToleratesPartiallyDeletedKey) {
     }
     // 二次启动不得抛（此前会撞 `(key, seq)` 主键 → 整个种子事务回滚 → dzweb 启动失败）
     ASSERT_NO_THROW(ms::seed_trading_sessions(db_->get()));
-    // 残留形态按「已存在、不动」处理：不复活主表行，也不改子行；该 key 的查找按 Missing 降级
+    // 残留形态按「已存在、不动」处理：不复活主表行，也不改子行。
+    // （读到这种形态的降级语义由 SDK 侧加载器判定：主表无行 → 两级 key 都查不到 → Missing，
+    //  见 `libs/strategy_api/tests/trading_sessions_test.cpp`。）
     EXPECT_EQ(query_count(db_->get(), "SELECT COUNT(*) FROM trading_sessions WHERE key='rb'"), 0);
     EXPECT_EQ(
         query_count(db_->get(), "SELECT COUNT(*) FROM trading_session_segments WHERE key='rb'"), 4);
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "rb", "SHFE");
-    EXPECT_EQ(result.status, ms::SessionLookupStatus::Missing);
     // 其它 key 的补齐不受影响
     EXPECT_EQ(
         query_count(db_->get(), "SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"),
         89);
-}
-
-// ============================================================
-// 三级查找
-// ============================================================
-
-TEST_F(TradingSessionsTest, LookupProductReturnsRealSessionsAndAuctions) {
-    open_and_seed();
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "rb", "SHFE");
-    ASSERT_EQ(result.status, ms::SessionLookupStatus::Loaded);
-    EXPECT_FALSE(result.exchange_default);
-    ASSERT_EQ(result.sessions.size(), 4U);
-    // 墙钟秒（DB 原始表示）：夜盘在前，然后三个日盘段
-    EXPECT_EQ(result.sessions[0].begin_sec, 75600);
-    EXPECT_EQ(result.sessions[0].end_sec, 82800);
-    EXPECT_EQ(result.sessions[1].begin_sec, 32400);
-    ASSERT_EQ(result.auctions.size(), 2U);
-    // 行序 = seq 序（种子按墙钟升序写：08:59 在前、20:59 在后）；SDK 侧再按交易日内秒重排
-    EXPECT_EQ(result.auctions[0].kind, "open");
-    EXPECT_EQ(result.auctions[0].begin_sec, 32340);  // 08:59
-    EXPECT_EQ(result.auctions[1].begin_sec, 75540);  // 20:59
-}
-
-TEST_F(TradingSessionsTest, LookupFallsBackToExchangeDefault) {
-    open_and_seed();
-    // 未在品种种子里的股票 → SSE 交易所默认（不逐只配置）
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "600547", "SSE");
-    ASSERT_EQ(result.status, ms::SessionLookupStatus::Loaded);
-    EXPECT_TRUE(result.exchange_default);
-    ASSERT_EQ(result.sessions.size(), 2U);
-    EXPECT_EQ(result.sessions[0].begin_sec, 34200);  // 09:30
-    EXPECT_EQ(result.sessions[0].end_sec, 41400);    // 11:30
-    EXPECT_EQ(result.sessions[1].begin_sec, 46800);  // 13:00
-    EXPECT_EQ(result.sessions[1].end_sec, 54000);    // 15:00
-    ASSERT_EQ(result.auctions.size(), 1U);
-    EXPECT_EQ(result.auctions[0].begin_sec, 33300);  // 09:15
-    EXPECT_EQ(result.auctions[0].end_sec, 33900);    // 09:25
-}
-
-TEST_F(TradingSessionsTest, LookupProductHitWinsOverExchangeDefault) {
-    open_and_seed();
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "rb", "SSE");
-    ASSERT_EQ(result.status, ms::SessionLookupStatus::Loaded);
-    EXPECT_FALSE(result.exchange_default);
-    EXPECT_EQ(result.sessions.size(), 4U);
-}
-
-TEST_F(TradingSessionsTest, LookupMissingReturnsMissingWithDiagnostic) {
-    open_and_seed();
-    const ms::SessionLookupResult result =
-        ms::lookup_trading_sessions(db_->get(), "not_a_product", "NOT_AN_EXCHANGE");
-    EXPECT_EQ(result.status, ms::SessionLookupStatus::Missing);
-    EXPECT_TRUE(result.sessions.empty());
-    EXPECT_TRUE(result.auctions.empty());
-    EXPECT_FALSE(result.message.empty());
-}
-
-TEST_F(TradingSessionsTest, LookupEmptyIdentifiersReturnsMissing) {
-    open_and_seed();
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "", "");
-    EXPECT_EQ(result.status, ms::SessionLookupStatus::Missing);
-}
-
-TEST_F(TradingSessionsTest, LookupNullHandleIsSourceUnavailable) {
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(nullptr, "rb", "SHFE");
-    EXPECT_EQ(result.status, ms::SessionLookupStatus::SourceUnavailable);
-    EXPECT_FALSE(result.message.empty());
-}
-
-TEST_F(TradingSessionsTest, LookupLegacyDatabaseWithoutTablesIsSourceUnavailable) {
-    // 老部署（dzweb 未升级）的 platform.db 没有三张表：按数据源不可用降级，不是配置错
-    db_ = std::make_unique<SqliteDb>(db_path_);
-    ASSERT_TRUE(db_->ok());
-    ASSERT_EQ(sqlite3_exec(db_->get(), "CREATE TABLE users (id INTEGER PRIMARY KEY)", nullptr,
-                           nullptr, nullptr),
-              SQLITE_OK);
-    const ms::SessionLookupResult result = ms::lookup_trading_sessions(db_->get(), "rb", "SHFE");
-    EXPECT_EQ(result.status, ms::SessionLookupStatus::SourceUnavailable);
-    EXPECT_FALSE(result.message.empty());
 }
 
 }  // namespace

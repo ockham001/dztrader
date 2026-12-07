@@ -1,19 +1,25 @@
 /**
  * @file trading_sessions.cpp
- * @brief 交易小节 / 集合竞价三表的建表、种子写入与只读查找实现
+ * @brief 交易小节 / 集合竞价三表的建表与种子写入实现
  *
- * 直连 sqlite3 C API（不依赖 SDK 私有 DB 端口）：写端是建库方的连接、读端是策略 SDK 的
- * 只读连接，两者都只拿得到 `sqlite3*`（本层不感知库文件路径）。
+ * 直连 sqlite3 C API（不依赖 SDK 私有 DB 端口）：写端是建库方的连接（本层不感知库文件
+ * 路径）。**读端不在这里**——策略 SDK 经数据库句柄的行情域连接读同一个库
+ * （`libs/strategy_api/src/trading_sessions.cpp`，#650、ADR 0074 决策 3）。
+ *
+ * 建表 DDL 由 `trading_session_schema.h` 的声明机械生成（`dbschema::build_schema_ddl`）：
+ * 列名/列序/主键/默认值只有那一份，本文件不写第二份 DDL 原文。
  */
 #include <dztrader/marketstore/trading_sessions.h>
 
 #include <sqlite3.h>
 
+#include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/trading_session_schema.h>
+
 #include <format>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace dztrader::marketstore {
 
@@ -52,32 +58,11 @@ void ensure_min_busy_timeout(sqlite3* db) {
     }
 }
 
-constexpr const char* kSchemaSql = R"(
-CREATE TABLE IF NOT EXISTS trading_sessions (
-    key TEXT NOT NULL PRIMARY KEY,
-    key_type TEXT NOT NULL,
-    exchange_id TEXT,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
-);
-
-CREATE TABLE IF NOT EXISTS trading_session_segments (
-    key TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    begin_sec INTEGER NOT NULL,
-    end_sec INTEGER NOT NULL,
-    PRIMARY KEY (key, seq)
-);
-
-CREATE TABLE IF NOT EXISTS auction_windows (
-    key TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    kind TEXT NOT NULL,
-    begin_sec INTEGER NOT NULL,
-    end_sec INTEGER NOT NULL,
-    PRIMARY KEY (key, seq)
-);
-)";
+/// 三张表的建表/建索引 DDL（幂等 `IF NOT EXISTS`），由声明机械生成——本层不写第二份列清单。
+const std::string& schema_ddl() {
+    static const std::string kDdl = dbschema::build_schema_ddl(trading_session_schemas());
+    return kDdl;
+}
 
 /// 语句守卫：prepare 失败抛异常，析构 finalize（异常路径也不泄漏）
 class Statement {
@@ -238,36 +223,6 @@ void insert_seed_key(sqlite3* db,
     }
 }
 
-/// 读一个 key 的段行与竞价行（`seq` 升序；调用前已确认 key 存在）
-void load_key_rows(sqlite3* db, std::string_view key, SessionLookupResult* result) {
-    {
-        Statement select(db,
-                         "SELECT begin_sec, end_sec FROM trading_session_segments "
-                         "WHERE key = ?1 ORDER BY seq");
-        bind_text(select, 1, key, "lookup_segments");
-        while (select.step_row("lookup_segments")) {
-            result->sessions.push_back(SessionSegmentRow{
-                .begin_sec = sqlite3_column_int(select.get(), 0),
-                .end_sec = sqlite3_column_int(select.get(), 1),
-            });
-        }
-    }
-    {
-        Statement select(db,
-                         "SELECT kind, begin_sec, end_sec FROM auction_windows "
-                         "WHERE key = ?1 ORDER BY seq");
-        bind_text(select, 1, key, "lookup_auctions");
-        while (select.step_row("lookup_auctions")) {
-            const auto* kind = reinterpret_cast<const char*>(sqlite3_column_text(select.get(), 0));
-            result->auctions.push_back(AuctionWindowRow{
-                .kind = kind != nullptr ? std::string(kind) : std::string{},
-                .begin_sec = sqlite3_column_int(select.get(), 1),
-                .end_sec = sqlite3_column_int(select.get(), 2),
-            });
-        }
-    }
-}
-
 }  // namespace
 
 void create_trading_session_schema(sqlite3* db) {
@@ -278,7 +233,7 @@ void create_trading_session_schema(sqlite3* db) {
     // 建表」，而多写入者下并发建表若跑在 busy_timeout=0 上会立即失败。
     // 只抬到下限、不覆盖调用方已设的更大值（master 建库是 15 s，ADR 0073 决策 2）。
     ensure_min_busy_timeout(db);
-    exec(db, kSchemaSql, "create trading session schema");
+    exec(db, schema_ddl().c_str(), "create trading session schema");
 }
 
 void seed_trading_sessions(sqlite3* db) {
@@ -306,46 +261,6 @@ void seed_trading_sessions(sqlite3* db) {
         throw;
     }
     exec(db, "COMMIT", "seed transaction commit");
-}
-
-SessionLookupResult lookup_trading_sessions(sqlite3* db,
-                                            std::string_view product_id,
-                                            std::string_view exchange_id) {
-    SessionLookupResult result;
-    if (db == nullptr) {
-        result.message = "trading session data source unavailable";
-        return result;
-    }
-    try {
-        std::string key;
-        if (!product_id.empty()) {
-            if (key_exists(db, product_id, kKeyTypeProduct)) {
-                key = std::string(product_id);
-            }
-        }
-        if (key.empty() && !exchange_id.empty()) {
-            if (key_exists(db, exchange_id, kKeyTypeExchange)) {
-                key = std::string(exchange_id);
-                result.exchange_default = true;
-            }
-        }
-        if (key.empty()) {
-            result.status = SessionLookupStatus::Missing;
-            result.message = std::format("no trading session row for product {} and exchange {}",
-                                         product_id, exchange_id);
-            return result;
-        }
-        load_key_rows(db, key, &result);
-        result.status = SessionLookupStatus::Loaded;
-    } catch (const std::exception&) {
-        // 数据源不可用时策略只能降级，不能崩：SQL 错误/表缺失统一转 SourceUnavailable。
-        result.status = SessionLookupStatus::SourceUnavailable;
-        result.sessions.clear();
-        result.auctions.clear();
-        result.exchange_default = false;
-        result.message = "trading session data source query failed";
-    }
-    return result;
 }
 
 }  // namespace dztrader::marketstore

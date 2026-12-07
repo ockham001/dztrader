@@ -9,6 +9,7 @@
 #include <dztrader/dbschema/table_schema.h>
 #include <dztrader/error.h>
 #include <dztrader/marketstore/instrument_schema.h>
+#include <dztrader/marketstore/trading_session_schema.h>
 #include <dztrader/tdstore/schema_catalog.h>
 
 namespace dztrader::db {
@@ -75,11 +76,15 @@ ProjectionStorage build_trade_storage() {
     return out;
 }
 
-/// 行情域投影：`marketstore::instruments_schema()`（合约字典；#646 起声明归属行情存储层）。
+/// 行情域投影：`market.db` 的四张表——合约字典（#646）+ 交易小节三表（#650）。
 /// 行情库的 schema 真相源在 `libs/marketstore`，本层只做机械投影（ADR 0074 决策 2）。
-ProjectionStorage build_instruments_storage() {
+/// 序 = 建库序（合约表 → 小节主表 → 段 → 竞价），与 `ensure_market_db()` 建表序一致。
+ProjectionStorage build_market_storage() {
     ProjectionStorage out;
     append_projection(out, marketstore::instruments_schema());
+    for (const dbschema::TableSchema& table : marketstore::trading_session_schemas()) {
+        append_projection(out, table);
+    }
     return out;
 }
 
@@ -88,13 +93,13 @@ const ProjectionStorage& trade_storage() {
     return kStorage;
 }
 
-const ProjectionStorage& instruments_storage() {
-    static const ProjectionStorage kStorage = build_instruments_storage();
+const ProjectionStorage& market_storage() {
+    static const ProjectionStorage kStorage = build_market_storage();
     return kStorage;
 }
 
-/// 按表名找一个声明：交易表走 `tdstore::tables()`，合约表走 `marketstore::instruments_schema()`
-/// （两个库各一份真相源）。找不到返回 nullptr。
+/// 按表名找一个声明：交易表走 `tdstore::tables()`，行情表走 `marketstore`（两个库各一份
+/// 真相源）。找不到返回 nullptr。
 const dbschema::TableSchema* find_declared_table(std::string_view table) {
     for (const dbschema::TableSchema& declared : tdstore::tables()) {
         if (declared.name == table) {
@@ -104,6 +109,11 @@ const dbschema::TableSchema* find_declared_table(std::string_view table) {
     if (marketstore::instruments_schema().name == table) {
         return &marketstore::instruments_schema();
     }
+    for (const dbschema::TableSchema& declared : marketstore::trading_session_schemas()) {
+        if (declared.name == table) {
+            return &declared;
+        }
+    }
     return nullptr;
 }
 
@@ -111,13 +121,13 @@ const dbschema::TableSchema* find_declared_table(std::string_view table) {
 
 std::span<const ResourceSchema> td_schemas() { return trade_storage().schemas; }
 
-std::span<const ResourceSchema> market_schemas() { return instruments_storage().schemas; }
+std::span<const ResourceSchema> market_schemas() { return market_storage().schemas; }
 
 const ResourceSchema& td_instruments_schema() {
     // **按名查**，不依赖投影容器的序（#640 的坑：末项/首项位置耦合会在投影集变化时静默
-    // 取错表）。当前行情域投影只有 `instruments` 一张，但取值方式保持与表集无关。
+    // 取错表）。#650 起行情域投影有四张表，取值方式仍与表集无关。
     const std::string_view name = marketstore::instruments_schema().name;
-    for (const ResourceSchema& schema : instruments_storage().schemas) {
+    for (const ResourceSchema& schema : market_storage().schemas) {
         if (schema.name == name) {
             return schema;
         }
