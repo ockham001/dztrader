@@ -125,7 +125,7 @@ test 预设另有两档后缀：`-slow`（穷举/慢速）与 `-perf`（无阈�
 - **分层标签**（与 `RUN_SERIAL` / `TIMEOUT` 正交）：
   - `fast`：默认单测门禁，秒级用例；`dz_add_test` 的 `LABELS` 缺省值就是 `fast`，显式写与省略等价
   - `slow`：显式穷举/慢速档。`libs/strategy_api` 的 `SDK_SLOW_TESTS`（`date_exhaustive_test` / `date_time_exhaustive_test` / `bar_diff_exhaustive_test`）单独成 target 并打 `slow`；对应抽样版留在 `date_test.cpp` / `date_time_test.cpp` / `bar_diff_test.cpp` 的 `fast` 门禁。`bar_diff_exhaustive_test` 是 tick→bar 差分验收（ADR 0031 决策 10）的全量档：用例逻辑在 `bar_diff_cases.h` 只写一份，fast 档每条路径各跑一次、slow 档用多 seed/多日/高密度覆盖
-  - `perf`：无阈值基准项（`PerfBench`（SHM 往返）、`BarPerfBench`（tick→bar 四路径）、#164 的五个 BarStrategy 框架基准），不进默认门禁；数值与记录方式见下节「性能基准」
+  - `perf`：无阈值基准项（完整清单、数值与记录方式见下节「性能基准」，此处不手抄枚举），不进默认门禁
   - 运行：`./scripts/test.sh`（fast）/ `-L slow` / `-L perf`（Windows 用 `-Label`）；等价直调 `ctest --preset linux-release[-slow|-perf]`。测试 `DZTRADER_HOME` 由 `test-base` 注入 `.cache/test_home`，**运行请走 `test.sh` / `gate.sh test`**（每次清空重建，避免上一轮残留 shm/DB 污染无关测试）；绕过脚本直调 `ctest --preset` 不复位该目录
   - `slow` / `perf` 不在 CI 默认门禁内（CI 只跑 fast），按需本地手动运行；`fast` 过滤依赖构建期发现，必须先 build 再 test（未构建 target 的 `_NOT_BUILT` 回退不带标签）
 
@@ -349,20 +349,20 @@ close tick = close 分发 + B 回调体（指标 + 意图 + fanout + 上报）+ 
 
 #### 2026-12-07 · Intel Core i7-6700 @ 3.40GHz · Linux x86_64 · GCC 13.4 Release
 
-新增 #659 的 `bench_time_format_parse`，9 次运行取中位数（9/9 全部 exit 0、自检通过）。本机 TSC 3.408 GHz，空区间成对读时钟 p50 = 8.80ns、p99 = 9.39ns。口径：Release、10 万元素铺满 `Time` 定义域（0..86399 秒，步长 7919 与 86400 互质）、批式 50 轮；`batch_p50` = 50 个**轮均值**的中位数（即 ADR 0075 参考值所用统计量），`std_cyc = ns × 3.408`；`ratio = 标准库 / 我们`，>1 表示我们更快。
+新增 #659 的 `bench_time_format_parse`，9 次运行取中位数（9/9 全部 exit 0、自检通过）。本机 TSC 3.408 GHz，空区间成对读时钟 p50 = 8.80ns、p99 = 9.39ns。口径：Release、10 万元素铺满 `Time` 定义域（0..86399 秒，步长 7919 与 86400 互质）、批式 50 轮 + 逐元素一遍；`batch_p50` = 50 个**轮均值**的中位数（ADR 0075 参考值所用统计量），`elem_p99` = 逐元素 net p99（扣空区间开销），`cyc = ns × 3.408`；`ratio = 标准库 / 我们`，按**同一列的中位数之比**计算（可直接由表内数值复核），>1 表示我们更快。
 
-| 场景 | batch_mean | batch_p50 | batch_p99 | batch_p50（cycles） | std batch_p50 | std batch_p99 | std batch_p50（cycles） | ratio（p50 / p99） |
-|---|---|---|---|---|---|---|---|---|
-| 格式化 `%H%M%S` | 36.31 | 36.17 | 39.33 | 123.3 | 98.74 | 106.21 | 336.5 | **2.72x / 2.71x** |
-| 格式化 `%H:%M:%S` | 43.12 | 43.00 | 47.22 | 146.6 | 109.77 | 124.42 | 374.1 | **2.53x / 2.50x** |
-| 解析 `%H%M%S` | 25.32 | 24.80 | 29.53 | 84.5 | n/a | n/a | n/a | n/a |
-| 解析 `%H:%M:%S` | 26.28 | 25.97 | 28.92 | 88.5 | n/a | n/a | n/a | n/a |
+| 场景 | ours batch_p50 | ours batch_p50（cycles） | ours elem_p99 | std batch_p50 | std batch_p50（cycles） | std elem_p99 | ratio（p50 / p99） |
+|---|---|---|---|---|---|---|---|
+| 格式化 `%H%M%S` | 37.67 | 128.4 | 79.81 | 104.46 | 356.0 | 285.21 | **2.77x / 3.57x** |
+| 格式化 `%H:%M:%S` | 47.19 | 160.8 | 93.90 | 121.69 | 414.7 | 327.47 | **2.58x / 3.49x** |
+| 解析 `%H%M%S` | 27.01 | 92.1 | 69.25 | n/a | n/a | n/a | n/a |
+| 解析 `%H:%M:%S` | 29.11 | 99.2 | 69.84 | n/a | n/a | n/a | n/a |
 
-（单位 ns；`n/a` 见下段工具链说明。）
+（单位 ns；`n/a` 见下段工具链说明。batch 层的 `batch_max`（最差一轮）不在本表，基准每次运行都会打印。）
 
-**标准库解析半边在本工具链不可用**：`std::chrono::parse` 在 libstdc++ 到 GCC 14 才实现，GCC 13 只有格式化，故 `ctest -L perf` 在本机会打印 `unsupported | path=std::chrono::parse ...`，解析行只有我方数值。要拿完整四路对照（含解析倍数）需在 MSVC（Windows）或 GCC 14+ 上跑同一基准（探测逻辑见上文「对比基准 `bench_time_format_parse` 的工具链矩阵」）；本机用 GCC 15 直接编译同一 TU 验证过该条件编译分支可工作、量级与 ADR 0075 记录一致（该临时构建的数值不进入本仓基线）。
+**标准库解析半边在本工具链不可用**：`std::chrono::parse` 在 libstdc++ 到 GCC 14 才实现，GCC 13 只有格式化，故 `ctest -L perf` 在本机会打印 `unsupported | path=std::chrono::parse ...`，解析行只有我方数值。要拿完整四路对照（含解析倍数）需在 MSVC（Windows）或 GCC 14+ 上跑同一基准（探测逻辑见上文「对比基准 `bench_time_format_parse` 的工具链矩阵」）。作为条件编译另一分支的验证，本机用 GCC 15.2 以**同一份 TU + 同 Release 编译选项**（`-O3 -DNDEBUG -std=c++20`）编译后跑 9 次取中位数：格式化 `%H%M%S` 98.3 vs 387.5 cycles（3.94x）、`%H:%M:%S` 106.1 vs 430.6（4.06x）、解析 `%H%M%S` 74.0 vs 691.1（9.34x）、`%H:%M:%S` 77.4 vs 761.0（9.83x）。**该构建不是项目构建（不同编译器、不经 conan profile），只用于证明条件编译分支可工作并给解析倍数一个量级，不作为本仓基线。**
 
-格式化的两行可以直接对照 ADR 0075「性能护栏」的参考值（`%H%M%S` 188 vs 367 cycles）：标准库侧本次 336.5 cycles 与参考同量级，我方侧本次 123.3 cycles 比参考的 188 更快（参考值来自设计会话的原型测量，工具链与测量口径未固化，按 spec 口径只作量级对照，**不是门禁阈值**）。解析侧我方 84.5 / 88.5 cycles 与参考的 89 cycles 同量级。p99 用的是**轮均值的 p99**（同「基准怎么测」第 3 条的口径：逐元素 p99 在 25–110ns 量级会被计时开销尾部与调度噪声放大到 ±2 倍抖动，基准里仍打印但只作交叉校验）。
+与 ADR 0075「性能护栏」的参考值（`%H%M%S` 188 vs 367 cycles；解析 89 vs 647）：标准库侧一致（格式化 356 / 415、解析 691 / 761 cycles 与参考同量级）；我方格式化 128 / 161 cycles 比参考的 188 更快，解析 92 / 99 cycles 与参考的 89 同量级。参考值来自设计会话的原型测量（工具链与测量口径未固化），按 spec 口径只作量级对照，**不是门禁阈值**。p99 取逐元素 net p99（50 轮的轮均值凑不出有意义的 0.99 分位，`summarize` 的 p99 会落到最大值 = 最差一轮，基准里按 `batch_max` 单独打印）；逐元素 p99 在 25–110ns 量级会被计时开销尾部与调度噪声放大到 ±2 倍抖动，**倍数按量级读**。
 
 自检指纹 9/9 次一致，可用于「两次运行是否真的跑了同一份工作」的复核：`format %H%M%S` = `1276d2c846b93503`、`format %H:%M:%S` = `79cbe156df7c0b03`、`parse`（两个格式串回读的秒值相同）= `75a33552a08a25a3`。
 

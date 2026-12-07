@@ -39,7 +39,7 @@
  *
  * `std::chrono::parse` 是 C++20 `<chrono>` 的解析设施：libstdc++ 到 **GCC 14** 才实现
  * （GCC 13 的 `bits/chrono_io.h` 里 `from_stream` 还是 `TODO`，只有格式化）。本仓 Linux
- * 侧钉 GCC 13、Windows 侧是 MSVC（两者都提供该 API），故标准库解析半边由 CMake 探测
+ * 侧钉 GCC 13、Windows 侧是 MSVC（后者提供该 API），故标准库解析半边由 CMake 探测
  * （`check_cxx_source_compiles` → `DZ_HAS_CHRONO_PARSE`）条件编译：不支持时基准照常构建、
  * 照常测量我方解析成本，并打印明确的 unsupported 行；**不静默换成 `std::get_time`**
  * （`std::tm` + locale 的另一条路径，与 `string_view` 解析不可比，issue #659 明确排除）。
@@ -92,6 +92,7 @@ using dztrader::strategy_api::bench_support::Fingerprint;
 using dztrader::strategy_api::bench_support::make_clock;
 using dztrader::strategy_api::bench_support::print_bench_header;
 using dztrader::strategy_api::bench_support::quick_mode;
+using dztrader::strategy_api::bench_support::report_self_check_failure;
 using dztrader::strategy_api::bench_support::Statistics;
 using dztrader::strategy_api::bench_support::subtract_overhead;
 using dztrader::strategy_api::bench_support::summarize;
@@ -135,6 +136,8 @@ struct Scenario {
     const char* name = "";     ///< 报告名（仅显示用，不作判据）
     std::string format;        ///< 运行时格式串（两侧共用）
     char separator = '\0';     ///< 期望文本的分隔符（'\0' = 无）；独立推导期望文本用
+                               ///  与 format 的冗余是有意的：oracle 不解析格式串，避免
+                               ///  「用被测实现推导期望值」的循环论证
 };
 
 /// 场景清单：两个代表性格式串 × 两类操作。`%H%M%S` 是 ADR 0075 参考值用的无分隔符形态，
@@ -234,20 +237,18 @@ bool verify_ours(const Scenario& scenario,
         if (scenario.kind == Kind::Format) {
             const std::string actual = times[i].to_string(scenario.format);
             if (actual != texts[i]) {
-                std::fprintf(stderr,
-                             "self-check failed | bench=%s scenario=%s path=ours index=%zu "
-                             "actual=%s expected=%s\n",
-                             kBench, scenario.name, i, actual.c_str(), texts[i].c_str());
+                report_self_check_failure(kBench, "check=ours_format_output");
+                std::fprintf(stderr, "detail | scenario=%s index=%zu actual=%s expected=%s\n",
+                             scenario.name, i, actual.c_str(), texts[i].c_str());
                 return false;
             }
         } else {
             const std::int32_t actual =
                 Time::from_string(texts[i], scenario.format).seconds_since_midnight();
             if (actual != times[i].seconds_since_midnight()) {
-                std::fprintf(stderr,
-                             "self-check failed | bench=%s scenario=%s path=ours index=%zu "
-                             "actual=%d expected=%d\n",
-                             kBench, scenario.name, i, actual, times[i].seconds_since_midnight());
+                report_self_check_failure(kBench, "check=ours_parse_value");
+                std::fprintf(stderr, "detail | scenario=%s index=%zu actual=%d expected=%d\n",
+                             scenario.name, i, actual, times[i].seconds_since_midnight());
                 return false;
             }
         }
@@ -291,10 +292,9 @@ bool verify_stdlib(const Scenario& scenario,
             const std::string actual =
                 std::vformat(vformat_string, std::make_format_args(duration));
             if (actual != texts[i]) {
-                std::fprintf(stderr,
-                             "self-check failed | bench=%s scenario=%s path=std index=%zu "
-                             "actual=%s expected=%s\n",
-                             kBench, scenario.name, i, actual.c_str(), texts[i].c_str());
+                report_self_check_failure(kBench, "check=std_format_output");
+                std::fprintf(stderr, "detail | scenario=%s index=%zu actual=%s expected=%s\n",
+                             scenario.name, i, actual.c_str(), texts[i].c_str());
                 return false;
             }
         }
@@ -304,10 +304,9 @@ bool verify_stdlib(const Scenario& scenario,
     for (std::size_t i = 0; i < times.size(); ++i) {
         const std::int64_t actual = stdlib_parse_seconds(texts[i], scenario.format);
         if (actual != static_cast<std::int64_t>(times[i].seconds_since_midnight())) {
-            std::fprintf(stderr,
-                         "self-check failed | bench=%s scenario=%s path=std index=%zu "
-                         "actual=%lld expected=%d\n",
-                         kBench, scenario.name, i, static_cast<long long>(actual),
+            report_self_check_failure(kBench, "check=std_parse_value");
+            std::fprintf(stderr, "detail | scenario=%s index=%zu actual=%lld expected=%d\n",
+                         scenario.name, i, static_cast<long long>(actual),
                          times[i].seconds_since_midnight());
             return false;
         }
@@ -319,13 +318,6 @@ bool verify_stdlib(const Scenario& scenario,
 // ============================================================
 // 计时
 // ============================================================
-
-/// 一层计时的分布（ns/op）
-struct Level {
-    double mean = 0.0;  ///< 均值
-    double p50 = 0.0;   ///< 中位数
-    double p99 = 0.0;   ///< 99 分位
-};
 
 /// 计时循环的输出汇聚：既防死代码消除，也是路径身份证据（须等于期望累计值）
 struct Sink {
@@ -385,17 +377,26 @@ std::vector<std::uint64_t> run_per_element(const Op& op, std::size_t elements, S
 
 /**
  * @brief 轮级周期数 → 单操作 ns（把每轮均值除以轮内操作数）
+ *
+ * 返回的 `count` 是轮数，`mean/p50/p99/max` 已摊到单操作。**`p99` 只在轮数足够时才有意义**：
+ * 50 轮下 `summarize` 的 0.99 分位索引落在第 49 个样本 = 最大值，故本基准把 batch 层的尾部
+ * 指标按 `max`（最差一轮）报告，不把它叫 p99（p99 由逐元素 pass 提供）。
+ *
  * @param cycles 每轮周期数
  * @param elements 轮内操作数
  * @param ns_per_cycle 每周期纳秒数
- * @return 单操作分布
+ * @return 单操作分布（轮均值分布）
  */
-Level batch_level(const std::vector<std::uint64_t>& cycles,
-                  std::size_t elements,
-                  double ns_per_cycle) {
-    const Statistics stats = summarize(cycles, ns_per_cycle);
+Statistics batch_level(const std::vector<std::uint64_t>& cycles,
+                       std::size_t elements,
+                       double ns_per_cycle) {
+    Statistics stats = summarize(cycles, ns_per_cycle);
     const auto scale = static_cast<double>(elements);
-    return Level{stats.mean / scale, stats.p50 / scale, stats.p99 / scale};
+    stats.mean /= scale;
+    stats.p50 /= scale;
+    stats.p99 /= scale;
+    stats.max /= scale;
+    return stats;
 }
 
 /**
@@ -403,13 +404,12 @@ Level batch_level(const std::vector<std::uint64_t>& cycles,
  * @param cycles 每元素周期数
  * @param overhead 空区间成对读时钟开销
  * @param ns_per_cycle 每周期纳秒数
- * @return 单操作分布（net）
+ * @return 单操作分布（net，`count` = 样本数）
  */
-Level per_element_level(const std::vector<std::uint64_t>& cycles,
-                        const Statistics& overhead,
-                        double ns_per_cycle) {
-    const Statistics net = subtract_overhead(summarize(cycles, ns_per_cycle), overhead);
-    return Level{net.mean, net.p50, net.p99};
+Statistics per_element_level(const std::vector<std::uint64_t>& cycles,
+                             const Statistics& overhead,
+                             double ns_per_cycle) {
+    return subtract_overhead(summarize(cycles, ns_per_cycle), overhead);
 }
 
 /// 一次运行的固定参数
@@ -422,8 +422,8 @@ struct RunConfig {
 /// 一侧（我们 / 标准库）的测量结果
 struct SideValues {
     bool available = false;              ///< 该工具链上这条路径是否存在
-    Level batch;                         ///< 批式：轮均值分布（主水平值）
-    Level per_element;                   ///< 逐元素：net 分布（p50/p99 的来源）
+    Statistics batch;                    ///< 批式：轮均值分布（主水平值；见 batch_level）
+    Statistics per_element;              ///< 逐元素：net 分布（p50/p99 的来源）
     std::uint64_t batch_sink = 0;        ///< 批式 pass 累计值
     std::uint64_t per_element_sink = 0;  ///< 逐元素 pass 累计值
     std::uint64_t warm_up_sink = 0;      ///< 预热遍历累计值
@@ -523,12 +523,11 @@ bool check_sink(const Scenario& scenario,
         verified.expected_sink * static_cast<std::uint64_t>(kWarmUpPasses);
     if (values.batch_sink != expected_batch || values.per_element_sink != verified.expected_sink ||
         values.warm_up_sink != expected_warm_up) {
+        report_self_check_failure(kBench, "check=sink");
         std::fprintf(stderr,
-                     "self-check failed | bench=%s scenario=%s path=%s check=sink "
-                     "batch_sink=%llu expected=%llu element_sink=%llu expected=%llu "
-                     "warm_up_sink=%llu expected=%llu\n",
-                     kBench, scenario.name, side_name,
-                     static_cast<unsigned long long>(values.batch_sink),
+                     "detail | scenario=%s path=%s batch_sink=%llu expected=%llu "
+                     "element_sink=%llu expected=%llu warm_up_sink=%llu expected=%llu\n",
+                     scenario.name, side_name, static_cast<unsigned long long>(values.batch_sink),
                      static_cast<unsigned long long>(expected_batch),
                      static_cast<unsigned long long>(values.per_element_sink),
                      static_cast<unsigned long long>(verified.expected_sink),
@@ -594,14 +593,14 @@ bool run_scenario(const Scenario& scenario,
 /// @brief 打印「场景 × 侧」的原始数值表
 void print_values(const std::vector<ScenarioResult>& results) {
     std::printf(
-        "per-operation ns | batch = one clock pair per round (mean per op, p99 of round means); "
-        "per_element = net of empty-region timer overhead\n");
+        "per-operation ns | batch = one clock pair per round, mean over the round divided by its "
+        "ops; per_element = net of empty-region timer overhead\n");
     std::printf("%-20s %-6s %10s %10s %10s %10s %10s\n", "scenario", "side", "batch_mean",
-                "batch_p50", "batch_p99", "elem_p50", "elem_p99");
-    const auto print_row = [](const char* name, const char* side, const Level& batch,
-                              const Level& per_element) {
+                "batch_p50", "batch_max", "elem_p50", "elem_p99");
+    const auto print_row = [](const char* name, const char* side, const Statistics& batch,
+                              const Statistics& per_element) {
         std::printf("%-20s %-6s %10.2f %10.2f %10.2f %10.2f %10.2f\n", name, side, batch.mean,
-                    batch.p50, batch.p99, per_element.p50, per_element.p99);
+                    batch.p50, batch.max, per_element.p50, per_element.p99);
     };
     for (const ScenarioResult& result : results) {
         print_row(result.scenario.name, "ours", result.ours.batch, result.ours.per_element);
@@ -613,35 +612,43 @@ void print_values(const std::vector<ScenarioResult>& results) {
         }
     }
     std::printf(
-        "note | per-element p50/p99 are cross-checks; for 25-110ns operations the p99 tail is "
-        "dominated by timer-overhead tail and scheduling noise, use batch p99 for ratios\n");
+        "note | batch_max = worst round mean (with 50 rounds the 0.99 quantile indexes the max, "
+        "so it is not a single-op p99); elem_p50/elem_p99 are cross-checks, their p99 tail is "
+        "timer-overhead/scheduling sensitive\n");
 }
 
 /**
  * @brief 打印对照表（ns，倍数关系一眼可见）
  *
- * 用 **batch 层**的 p50/p99 而不是逐元素层：这些操作只有 25–110 ns，低于成对读 RDTSC
- * 开销的 2–10 倍，逐元素 p99 会被计时开销尾部与调度噪声放大到 ±2 倍抖动（实测同一台机
- * 连续跑：40–87 ns），不能作为「倍数关系」的依据。batch 层的 p99 是轮均值的 p99（100000
- * 次操作摊薄一次计时开销），稳定得多；逐元素 p50/p99 仍在上一张表里如实给出，供交叉校验。
+ * 两列统计量各有来源，不能互换：
+ * - **p50 用 batch 层**：50 轮 × 10 万次的轮均值中位数，是 ADR 0075 参考值口径，也是本基准
+ *   最稳的水平值（不受逐元素读时钟开销影响）。
+ * - **p99 用逐元素层**：50 轮的轮均值凑不出有意义的 0.99 分位（索引落在最大值），故 p99
+ *   只能来自逐元素 pass。这些操作只有 25–110 ns，逐元素 p99 会被计时开销尾部与调度噪声
+ *   放大（实测同机连续跑 ±2 倍抖动），**倍数按量级读**，不要当精确值；batch 层的
+ *   `batch_max`（最差一轮）在上一张表里给出，作为稳定的尾部交叉校验。
  *
  * @param results 全部场景结果
  */
 void print_comparison(const std::vector<ScenarioResult>& results) {
     std::printf("\ncomparison | ratio = stdlib / ours, above 1 means ours is faster\n");
-    std::printf("batch level: p50 = median of per-round means, p99 = p99 of per-round means\n");
+    std::printf(
+        "p50 = batch median (stable, spec reference statistic); p99 = per-element net p99 "
+        "(true tail, noise sensitive)\n");
     std::printf("%-20s %10s %10s %8s %10s %10s %8s\n", "scenario", "ours_p50", "std_p50", "ratio",
                 "ours_p99", "std_p99", "ratio");
     for (const ScenarioResult& result : results) {
         if (!result.stdlib.available) {
             std::printf("%-20s %10.2f %10s %8s %10.2f %10s %8s\n", result.scenario.name,
-                        result.ours.batch.p50, "n/a", "n/a", result.ours.batch.p99, "n/a", "n/a");
+                        result.ours.batch.p50, "n/a", "n/a", result.ours.per_element.p99, "n/a",
+                        "n/a");
             continue;
         }
         std::printf("%-20s %10.2f %10.2f %8.2f %10.2f %10.2f %8.2f\n", result.scenario.name,
                     result.ours.batch.p50, result.stdlib.batch.p50,
-                    result.stdlib.batch.p50 / result.ours.batch.p50, result.ours.batch.p99,
-                    result.stdlib.batch.p99, result.stdlib.batch.p99 / result.ours.batch.p99);
+                    result.stdlib.batch.p50 / result.ours.batch.p50, result.ours.per_element.p99,
+                    result.stdlib.per_element.p99,
+                    result.stdlib.per_element.p99 / result.ours.per_element.p99);
     }
 }
 
