@@ -2,9 +2,14 @@
 #define DZTRADER_DATE_TIME_DATE_H_
 
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <format>
+#include <ostream>
 #include <stdexcept>
+#include <type_traits>
+
+#include <dztrader/data_type.h>
 
 #include "./dt_common.h"
 #include "./dt_formatter.h"
@@ -12,14 +17,34 @@
 
 namespace dztrader {
 
+/**
+ * @brief 日期：距纪元（1970-01-01）天数（与 `DzDate` 逐位一致）
+ *
+ * 与 shm 侧的纯 C 类型 `DzDate`（`int32_t`，距纪元天数）**逐位一致**且双向隐式互转，
+ * 零运行时开销（ADR 0075 决策 2、9）。存储与 `days`/`months`/`years` 算术（含月末钳位）
+ * 保持原样不变。
+ *
+ * `Date` 与 `Time` 互相不可转换、不可比较——两个不同语义的类型不得串味（ADR 0075
+ * 决策 3）。这条**依赖本类声明自己的 `Date<=>Date`**：若少了它，`Time == Date` 会借道
+ * 两者各自的 `operator DzDate` / `operator DzTime` 落到内建 `int == int` 上而编译通过。
+ *
+ * @warning 已知残留风险（ADR 0075 Consequences）：`Date` 可被隐式送到任何需要 `int32_t`
+ *          的接口；类型安全只在「`Time` vs `Date` 直接互转/比较」时生效。
+ */
 class Date {
     using Parser = details::DateTimeParser;  ///< 解析器类型别名
 
 public:
     constexpr Date() = default;
 
-    constexpr explicit Date(int32_t days_since_epoch) noexcept
+    /// @brief shm -> C++ 隐式构造：不校验、noexcept（承载 shm 哨兵；校验入口见 from_* 工厂）
+    ///
+    /// 形参类型就是 `DzDate`，语义无歧义（ADR 0075 决策 2）。
+    constexpr Date(DzDate days_since_epoch) noexcept
         : duration_(days_since_epoch) {}
+
+    /// @brief C++ -> shm 隐式转换（零开销，ADR 0075 决策 2）
+    constexpr operator DzDate() const noexcept { return duration_; }
 
     constexpr Date(const std::chrono::year_month_day& ymd) noexcept  // NOLINT
         : Date(static_cast<int32_t>(std::chrono::sys_days{ymd}.time_since_epoch().count())) {}
@@ -231,6 +256,18 @@ public:
     friend constexpr bool operator==(const Date&, const Date&) = default;
     friend constexpr auto operator<=>(const Date&, const Date&) = default;
 
+    // 与 DzDate 的混合比较：恰好两个重载即可覆盖全部 7 个比较运算符 × 两个方向（14 种
+    // 形态）——反向 `dz < d` 由 `<=>` 的重写规则自动反转，不需要额外声明（ADR 0075 决策 3）。
+    // 上面两个 Date 对 Date 的比较运算符必须保留：否则 `Time == Date` 会经两者的
+    // `operator Dz*` 落到内建 `int == int` 上而编译通过、语义串味。
+    friend constexpr bool operator==(const Date& lhs, DzDate rhs) noexcept {
+        return lhs.duration_ == rhs;
+    }
+
+    friend constexpr std::strong_ordering operator<=>(const Date& lhs, DzDate rhs) noexcept {
+        return lhs.duration_ <=> rhs;
+    }
+
     constexpr Date operator+(std::chrono::days d) const noexcept {
         return Date(static_cast<int32_t>(duration_ + d.count()));
     }
@@ -311,6 +348,84 @@ public:
         return *this;
     }
 
+    // 从严护栏（ADR 0075 决策 4）：双向隐式下 `d + 5` / `d + dz` 会静默退化成内建 `int`
+    // 加法。保留 `Date ± days/months/years` 与 `Date - Date`（返回 duration），其余算术
+    // 全部编译期拒绝——一条 concept 约束的模板覆盖全部非 duration 类型。
+    //
+    // 覆盖面与 `Time` 同样宽（`+ - * / % << >> & | ^`）：ADR 决策 4 用「`Date` 同构」一句
+    // 带过，逐位运算对日期同样没有意义、同样会静默退化。只封 `± DzDate` 会留下一半
+    // 漏洞（`d * 2`、`d & 7` 照样编译），故按「同构 = 同一组算子」落地。
+    // `std::ostream << Date` 是合法输出，故反向 `<<` 放行 ostream 家族。
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator+(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator+(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> && !std::is_same_v<T, Date>)
+    friend Date operator-(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> && !std::is_same_v<T, Date>)
+    friend Date operator-(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator*(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator*(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator/(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator/(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator%(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator%(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator<<(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T> &&
+                 !std::is_base_of_v<std::ostream, std::remove_cvref_t<T>>)
+    friend Date operator<<(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator>>(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator>>(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator&(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator&(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator|(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator|(const T&, const Date&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator^(const Date&, const T&) = delete;
+    template <class T>
+        requires(!details::ChronoDuration<T>)
+    friend Date operator^(const T&, const Date&) = delete;
+
+    // 一元运算同样会经 `operator DzDate` 静默退化成内建 `int` 运算（`Date d = -x;`）。
+    // 只封接受 Date 自身的那一版，`-std::chrono::days{3}` 等真实 duration 取负不受影响。
+    // `!d` 有意保留（真值化是固有残留风险，ADR 0075 Consequences 第 2 条，权威说明在
+    // time.h 同名护栏处）。
+    friend Date operator-(const Date&) = delete;
+    friend Date operator+(const Date&) = delete;
+    friend Date operator~(const Date&) = delete;
+
     friend std::ostream& operator<<(std::ostream& os, const Date& date) {
         os << date.to_string();
         return os;
@@ -331,6 +446,15 @@ private:
 
     int32_t duration_ = 0;  ///< 距离纪元（1970-01-01）的天数
 };
+
+// 「无运行时开销」的机器证明（ADR 0075 决策 9）：将来谁给 Date 加成员或虚函数，
+// 这里立刻编译失败，而不是在 shm 热路径上悄悄退化。
+static_assert(sizeof(Date) == sizeof(DzDate), "date must have the same size as dzdate");
+static_assert(alignof(Date) == alignof(DzDate), "date must have the same alignment as dzdate");
+static_assert(std::is_trivially_copyable_v<Date>, "date must be trivially copyable");
+static_assert(std::is_standard_layout_v<Date>, "date must be standard layout");
+static_assert(std::is_convertible_v<DzDate, Date>, "dzdate must convert to date implicitly");
+static_assert(std::is_convertible_v<Date, DzDate>, "date must convert to dzdate implicitly");
 
 }  // namespace dztrader
 

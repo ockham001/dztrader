@@ -134,7 +134,7 @@ static_assert(std::is_convertible_v<DzTime, Time> && std::is_convertible_v<Time,
 
 - 布局/往返（`bit_cast` 双向等价、`memcmp` 与裸 `DzTime`/`DzDate` 字节一致）作为可回归的机器证据进单测。
 - 「应当编译失败」的拒绝项用 `static_assert` + detection idiom 固化成普通用例，不靠「不写测试」维持——这类保证不会随重构悄悄失效。
-- 前瞻性用例：把 `Time`/`Date` 塞进 mimic `Bar` 字段布局的结构，验证与裸 C 类型互替无差异，为将来 K 线字段类型切换提供保障。
+- 前瞻性用例：把 `Time`/`Date` 塞进 mimic **`DzTick` 帧**字段布局的结构，验证与裸 C 类型互替无差异，为将来 shm 帧与 K 线字段的类型切换提供保障。（更正：原文写的「mimic `Bar`」不成立——`Bar` 的时间字段是 `begin_sec`/`last_tick_sec`，语义为交易日内秒，属决策 §11 与 ADR 0031 决策 2 的独立坐标，`Bar` 没有 `DzTime` 字段可换。此处只改这个事实性举例，决策内容不变；同 `docs/unit-test-standard.md §5.4` 的登记口径。）
 - `GLOSSARY.md` 补「墙钟秒」条目，并钉死与「交易日内秒」的边界（`Time` = 墙钟秒，`begin_sec` = 交易日内秒，两者是不同坐标，不得混用）。
 
 ## References
@@ -145,3 +145,5 @@ static_assert(std::is_convertible_v<DzTime, Time> && std::is_convertible_v<Time,
 - 代码：`libs/strategy_api/include/dztrader/date_time/time.h`、`libs/strategy_api/include/dztrader/date_time/date.h`、`libs/strategy_api/include/dztrader/date_time/date_time.h`、`libs/strategy_api/include/dztrader/data_type.h`
 
 **「实测」的取证口径**：本 ADR 引用的实测值取自在 #656 分支（`afff2c01` 及其前置提交）上、由 [#655](https://github.com/ockham001/dztrader/issues/655) 会话原型得到的编译期与 RDTSC 观察；它们不是 CI 门禁项，故不随 main 自动复核。格式化/解析的对比数值由 [#659](https://github.com/ockham001/dztrader/issues/659) 落成可重跑的 `perf` 基准后即为可复核证据；编译期保证（§9 的 `static_assert` 与「应当编译失败」项）随实现进入源码后由编译器与单测持续复核，这是比文字记录更强的约束。若后续票改动了文中点名的符号（如 `details::WholeSecondDuration`、`from_seconds_since_midnight`），以代码为准并在此处补注，不改决策内容。
+
+**落地补注（#658）**：决策 4 对 `Date` 只写了「封 `Date ± DzDate`」，实现按「同构 = 同一组算子」把 `+ - * / % << >> & | ^` 与一元 `- + ~` 一并封死（与 `Time` 同一份 concept 约束模板）。理由是只封 `±` 会留下 `d * 2`、`d & 7` 这类同型静默退化，与本决策的意图（`静默退化成裸 int 是最危险的一类 bug`）相悖；决策内容不变，仅记录实际覆盖面。
