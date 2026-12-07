@@ -6,9 +6,8 @@ Accepted（2026-11-03，交易数据架构调整）
 
 决策 2 中「持仓 / 资金按该账户**四表** `MAX(date)` 过滤」的取值表集合已被 [ADR 0046](0046-anchor-day-from-snapshot-tables-only.md) 修正为「两张快照表」；本 ADR 其余决策不变。
 
-> **决策 1 的库划分已由 [ADR 0073](0073-market-db-split-and-version-policy.md) 落地（2026-12-06）**：`instruments` 迁入
-> `market.db`（本 ADR 里「预留」的那个文件），`trade.db` 只剩四张账户交易表（schema v3）。文件命名表里 `market.db`
-> 从「预留」转为「已落地」；`platform.db` 保留其余配置表。
+> 决策 1 中「`market.db` 预留」已由 [ADR 0073](0073-market-db-split-and-version-policy.md) 落地（2026-12-06：`instruments`
+> 迁入 `market.db`，`trade.db` 只剩四张账户交易表）。
 >
 > 另被 [ADR 0071](0071-instrument-schema-v2.md)（2026-12-04，instruments 表 schema v2）部分取代：决策 1 中「`instruments` 暂留，行情域落地后迁 `market.db`」的后半句、决策 3 中 `instruments` 的 `ext` 语义、决策 4 中 DB 日期表示层 `YYYYMMDD` 对 `instruments` 两列的适用、Consequences 中「`instruments` 多柜台同名冲突本轮不处理」。本 ADR 其余决策与句子全部保留（含四张交易表、trade.db 单库、无迁移链、`instruments` 主键 `(instrument_id)`）——精确范围见 ADR 0071 的 Supersedes 段。
 

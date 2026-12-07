@@ -256,6 +256,24 @@ export function tdMarketHintText(reason: TdMarketReason | null): string {
 }
 
 /**
+ * 列表可用时的精度轻提示文案（空串 = 无需提示）——**唯一实现**，委托/成交工厂与持仓 store 共用。
+ *
+ * 三条规则只写这一处：① 交易库降级时不叠加（那时降级条已说明一切）；② 无 reason 不出提示；
+ * ③ 有 reason 才出轻提示。各 store 各写一遍，改一处忘另一处就会出现两个面板对同一故障
+ * 一个提示、一个不提示。
+ *
+ * @param available 该 store 的 `available`（交易库是否可读）
+ * @param reason    信封的可选字段 `market_reason`
+ */
+export function tdMarketHintFor(
+  available: boolean,
+  reason: TdMarketReason | null,
+): string {
+  if (!available || reason === null) return ''
+  return tdMarketHintText(reason)
+}
+
+/**
  * 统一降级提示文案（契约 webui-ws §5 第 13 条：降级展示统一提示、按退避重试、不用 0 冒充数据）。
  *
  * 导出给**持仓** store 共用：持仓与委托/成交是不同的 store（绝对态 vs 追加流），但同一个
@@ -434,11 +452,7 @@ export function createTdListStore<Row extends TdListRow>(
    * 行情库不可用的**轻提示**文案（列表可用时才有内容；交易库降级时复用降级条、不叠加）。
    * 契约 rest §2.9.8：行情库不可用只让 `price_decimals` 走兜底，列表照常渲染。
    */
-  const marketHintText = computed<string>(() => {
-    if (!available.value) return ''
-    if (marketReason.value === null) return ''
-    return tdMarketHintText(marketReason.value)
-  })
+  const marketHintText = computed<string>(() => tdMarketHintFor(available.value, marketReason.value))
 
   /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部在线账户） */
   function accountsParam(): string[] | undefined {

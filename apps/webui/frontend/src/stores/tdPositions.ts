@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { tdApi } from '@/api/td'
-import { TD_LIST_PAGE_SIZE, createTdRetryTimer, tdDegradedText, tdMarketHintText } from '@/composables/tdListStore'
+import { TD_LIST_PAGE_SIZE, createTdRetryTimer, tdDegradedText, tdMarketHintFor } from '@/composables/tdListStore'
 import type { TdListQuery } from '@/composables/tdListStore'
 import {
   groupPositionRows,
@@ -116,10 +116,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 降级提示文案（可用时为空串；与委托/成交共用 `tdDegradedText`，同一故障同一句话） */
   const degradedText = computed<string>(() => (available.value ? '' : tdDegradedText(degradedReason.value)))
   /** 行情库不可用的轻提示文案（列表可用时才有内容；交易库降级时不叠加） */
-  const marketHintText = computed<string>(() => {
-    if (!available.value || marketReason.value === null) return ''
-    return tdMarketHintText(marketReason.value)
-  })
+  const marketHintText = computed<string>(() => tdMarketHintFor(available.value, marketReason.value))
 
   /** 行内数据日期的去重集合（升序）；多个 = 各账户锚点日不同，面板不得只标一个日期 */
   const anchorDates = computed<string[]>(() => {

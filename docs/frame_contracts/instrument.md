@@ -249,7 +249,8 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 4. 平今昨拆分由 AUTO 顺序表在 td 内解析（ADR 0069）；旧的独立拆分实现已删除（#581），无并行能力。
 5. SDK `.so` 分发形态的 PIC 缺口（独立待办）。
 6. 旧 dev 库清理：旧 `db/td.db`（含旧 schema 与按 td 进程分库的旧文件）**直接丢弃**，无迁移链（ADR 0041）；
-   交易库 `db/trade.db` 与行情库 `db/market.db` 都由主进程（master）建库/重建，子进程打开失败时等待重试或降级。
+   交易库 `db/trade.db` 与行情库 `db/market.db` 都由主进程（master）启动期建库；改名重建的权限按库分档——行情库
+   只有 master 能重建，交易库 master 建库 + td 侧幂等兜底（见 §13）。子进程打开失败时等待重试或降级。
    `instruments` 表随 #646 迁出交易库后，交易库残留的旧同名表不会自动清理——`trade.db` 的 schema 版本升到 3
    时触发一次整体重建从而清掉它（ADR 0073 决策 8）。
    清理旧网关库：`rm -f $DZTRADER_HOME/flow/*/*.db`（仅旧网关库 `.db`；`$DZTRADER_HOME/flow/<gw>/`

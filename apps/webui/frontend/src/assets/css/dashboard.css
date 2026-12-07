@@ -457,23 +457,6 @@
   font-size: var(--body-xs-font-size);
 }
 
-/* 行情库不可用的轻提示（契约 rest §2.9.8）：只降精度、不降列表可用性，因此**不用告警色**——
-   列表本身完好，染成 warning 会与「交易库降级」抢同一视觉语义，让人以为看不到数据。
-   中性色，与 `.dashboard-pos-unknown`（未知态）同一档：都是「数据在，但有一个事实不确定」。 */
-.dashboard-pos-market-hint {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  gap: var(--spacer-8);
-  margin: var(--spacer-4) var(--spacer-8) 0;
-  padding: var(--spacer-4) var(--spacer-8);
-  border: 1px solid var(--border-neutral-l1);
-  border-radius: var(--radius-8);
-  background: var(--bg-base-default);
-  color: var(--text-secondary);
-  font-size: var(--body-xs-font-size);
-}
-
 .dashboard-pos-truncated {
   flex-shrink: 0;
   margin: var(--spacer-4) var(--spacer-8) 0;
@@ -508,8 +491,11 @@
    「Neutral」段），拿来画静态表面属借用。
    不复用 `.ds-alert` 基类：基类是 13px 正文 + 12/16px 内边距的多行警示块，本提示条要
    压成锁高面板内的单行（11px + 4/8px），需要覆盖的声明比自写更多。 */
+/* 行情库不可用的轻提示（契约 rest §2.9.8）与本块的未知态共用同一条规则：两者都是「数据在，
+   但有一个事实不确定」——中性色、单行、贴面阶。轻提示不单独写一份，否则改一处忘另一处。 */
 .dashboard-pos-unknown,
-.dashboard-fund-unknown {
+.dashboard-fund-unknown,
+.dashboard-pos-market-hint {
   display: flex;
   flex-shrink: 0;
   align-items: center;
