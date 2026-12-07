@@ -6,6 +6,8 @@
 **`write`/`edit` 已有文件之前必须先 `read` 打开它一次**——这是宿主的硬性写守卫，不满足就报 `file has not been read` / `file changed since it was read`，无法靠 codegraph 绕过（codegraph 返回的是内容等价的 read，但不满足守卫）。这是本仓最高频的工具失败（三票复盘：#246 11 次、#260 5 次、#258 1 次），批量重写（python/sed）之后尤其要重读一次再改。
 
 **查某符号的定义/调用方、或「这个概念在哪实现/谁在消费」时用 `codegraph_explore <符号或概念>`**（MCP 工具；shell 兜底 `codegraph explore "<符号>"`）：一次返回源码 + 调用方 + 影响面。指向前置词是**概念级**的——找 `strategy_id` 的语义归属、找某状态在哪定义，也算本条（#554 实测：该 session 446 次 bash grep、0 次 codegraph，其中 turn 1 有 13 次连续 grep 才找到目标）。**不要用于**配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 会产生大量词法噪声）；单次调用只问一个符号族，不要堆自然语言长 query。其余场景（配置、文档、`.cache/`）用 grep/read。
+**读契约/大文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲；无编号小节按标题名切）——**不要 `sed -n '<行号>p' docs/frame_contracts/*.md`**：契约已 105 KB 级，行号每改一次就失效。同一规则**覆盖所有 >200 行的 `docs/` 文档**（`contract_slice.py docs/agents/ticket-closeout.md §8` 也成立）。（#640–#651 复盘实测：12 票共 637 次 `sed -n`、其中 20 次直接打在契约上，而 `contract_slice.py` 只有 35 次——规则原本只写在 §六、全文 89% 处，读不到。）
+
 
 
 ---
@@ -50,7 +52,7 @@
 
 **agent 侧构建/测试的唯一入口是 `./scripts/gate.sh build|test`**（日志落盘、退出码正确、分命令槽留证）。人类 4 命令工作流（`setup` / `build` / `run-dev` / `clean`）仍以 [README.md](README.md) 为准，其中 `build`/`test` 由 `gate.sh` 统一驱动。**不要 `./scripts/build.sh 2>&1 | tail -N`**——管道把退出码变成 `tail` 的，构建/测试失败会被记成 exit 0 造成假绿（#465 复盘实测：后台 job 显示 `completed, exit code: 0`，输出里却是 `ninja: build stopped: subcommand failed`）。判绿看 `gate: OK` 行或 `.cache/gate/last-status-<cmd>` 槽。
 
-**只改前端时内循环用 `./scripts/gate.sh frontend`**（~55s，跑前端五件套），不要为一处前端改动跑 `build`+`test`——`gate test` 跑的是 1564 个 ctest 用例，与前端零相关（#557 复盘：一张前端票 5 轮门禁白花 ~23 min）。收尾仍走 `preflight`，它已包含同一份五件套。
+**只改前端时内循环用 `./scripts/gate.sh frontend`**（~55s，跑前端五件套），不要为一处前端改动跑 `build`+`test`——`gate test` 跑的是 1564 个 ctest 用例，与前端零相关（#557 复盘：一张前端票 5 轮门禁白花 ~23 min）。收尾仍走 `preflight`，它已包含同一份五件套。 同理**只改某个 lib 时内循环用 `./scripts/gate.sh test --test-name "<regex>"`**（脚本早已支持 `--test-name`，本仓 `gate test` 是 1 664 个用例的全量；#640–#651 复盘实测：12 票跑了 38 次全量 `gate test`，其中 #646 只是 schema 声明搬迁、#640 只是单函数改名——两票的真实验证面是三个 ctest 目录子集，全量每次白付 ~180 s）。
 
 三条容易漏的附带事实：
 
@@ -199,11 +201,12 @@
 - worktree 内**需重新跑 `setup`**（conan 缓存按 git common dir 共享：`~/.conan2` 只读时 `setup.sh` 自动回退到**共享**仓库 `.cache/conan2`（跨 worktree 复用，播种加 flock），见 [build-appendix](docs/agents/build-appendix.md)）
 - **前端依赖不能跨 worktree 共享**（与 conan 缓存相反）：worktree 里跑 `cd apps/webui/frontend && npm ci`（约 1 分钟）。**禁止 `ln -s` 指到主仓的 `node_modules`**——`npm ci` 会先删内容再重建，删的是**符号链接目标**里的东西，等于静默清空主工作区依赖（#471 实测 299 个包归零、破坏面跨会话）；`npm-ci-if-needed.cmake` 与 `preflight` 都会硬拒并提示本地安装
 - **并行波（同一时间多个 ticket）必须一票一 worktree**；禁止在共享工作区同时改两条线。**同一时间只有一条线时不建 worktree**——直接 `git switch -c <branch>` 在当前工作区做：worktree 每个都是冷构建（≈17 min/个），#495/#496 串行却各建一个，多付 34 min（同波共享工作区的 #497 首构建仅 181s）
+- **写作用域不重叠的票对应当并行**（#670）：上面两条约束的是「并行时怎么建 worktree / 上限几条」，本条回答「什么时候该拆成并行」。判据 = **两票的写作用域（`git diff --name-only` 预期集合）不相交**且**互不在 `blocked_by` 链上**——满足就在波次计划里标 `∥` 并各起一个 worktree；不满足就串行。**典型可并行**：纯文档票 ∥ 任何代码票（#640–#651 实测：12 票严格串行 16.8 h，其中 #651 纯文档票 1.7 h 完全可以被 #650 吸收）、两个不同 `libs/*` 的子票（#640 改 `libs/strategy_api` ∥ #641 改 `libs/marketstore` 无需互相等待）。**典型不可并行**：同一 lib 的表数组/版本常量改动（#645 降表 ∥ #646 迁声明会互相打架）、同一份契约的三处修订（#651 的三份契约必须一次改完，拆开就是改三遍）。判不准时的默认仍是串行——并行错一次（构建互踩 + 超时用例假红）比串行多花的墙钟更贵。
 - **8 核机器同时最多 2 条实现线**（#633 C8）：本波 #623/#624/#625 在 60 s 内先后启动、3 条 gate/构建同时抢一台 8 核 / 15 GB 机器，冷首建实测 599–1844 s（AGENTS 基线 ~17 min，实测 1.5–1.8×）。>2 条除了拖慢构建，还会引入**绝对超时用例假红**——`wait_for(1000)` 这类 1 s 级等待在 `libs/` 下有 11 处（`libs/shm` 9 处、`libs/platform` 2 处），#624 实测 `PlatformFrameWriterTest.WriteExtJsonNotifiesSubscriber` 在一次全量 `gate test` 中偶发超时、隔离与复跑均绿。第 3 条以后排队，不要并行起第 3 个 worktree 构建
 - **共享工作区只允许当前票的 WIP**：收尾最后一步 `git switch main && git pull --ff-only`，并让 `git status` 除**已登记的并行线**外干净；把工作区留在 feature 分支就结束会话 = 直接阻塞下一条线（本波 #91→#92）
 - **跨会话（>1 个会话）不提交的文档批次**：开 `docs/*` 分支提交/推送，或移出共享工作区；不要让未提交 docs 长期占着 `git status`（本波 ADR 0026–0030 从 10-22 挂到 10-23）
 - 分支名 `^(feat|fix|docs|test|chore|ci|refactor|perf|style|build)/issue-<n>-<slug>`（**两处守卫、两种粒度**：`setup.sh` 开头按完整约定早检，判定在 `scripts/check_branch_name.py`；`.githooks/pre-push` 只用 `^(feat|fix|…)/` 前缀白名单兜一道——类型集合两处同步，`setup` 的检查器有 unittest 钉住）；push 前跑 `./scripts/check-push-scope.sh <issue>`，确认 `@{u}..HEAD` 只含本票 commit
-- **禁止裸 `git stash pop`**（#424 AC3）：stash 是 **repo 级、跨 worktree 共享**的，裸 pop 弹的是栈顶——可能是几天前另一条线的产物。先 `git stash list`，按 `stash@{n}` 的 message / 分支确认身份再 `git stash pop stash@{n}`；反向验证（拿旧版本跑一遍）优先 `git show <ref>:<path> > /tmp/...` 或临时 worktree，**不用 stash + checkout**。#411 实测：无条件 `git stash pop` 弹出了 2026-11-15 的 `fix/issue-322-dirty` stash（6 文件 +78/−20），污染了 worktree，收尾报告还把它写成「内容重复的 stash@{0}」。
+- **禁止裸 `git stash pop`**（#424 AC3）：stash 是 **repo 级、跨 worktree 共享**的，裸 pop 弹的是栈顶——可能是几天前另一条线的产物。先 `git stash list`，按 `stash@{n}` 的 message / 分支确认身份再 `git stash pop stash@{n}`；反向验证（拿旧版本跑一遍）优先 `git show <ref>:<path> > /tmp/...` 或临时 worktree，**不用 stash + checkout**。#411 实测：无条件 `git stash pop` 弹出了 2026-11-15 的 `fix/issue-322-dirty` stash（6 文件 +78/−20），污染了 worktree，收尾报告还把它写成「内容重复的 stash@{0}」。**串行波（无并行线）里不需要任何回滚机制**：整段时间只有本票 WIP，改错了直接 `edit` 改回、或 `git show HEAD:<path> > <path>` 取回原版；`git reset --hard` / `git stash` 在这里只会把「改回一个文件」升级成「动整个工作区」。#640–#651 实测：#642 出现过 `git reset --hard <sha>` + `git branch backup/pre-adr-rewrite` 的整套备份仪式、#642 还有一次 `git branch -D` 被沙箱拦——那一票从头到尾只有一条线，这些动作净收益为零。
 - **被安全网 BLOCKED 的调用零副作用**（#424 AC3）：CC Safety Net 拦下的是**整条命令**（含 `&&` 前段），所以「前半段已经执行」是错觉——不要去清理它的假想副作用。#411 的 `git stash push … && git checkout <sha> -- …` 整条被拦，agent 却接着 pop 了 stash；正确动作是原样重跑（换成被允许的安全形态）或换路径，不是补救。
 - 多终端可在不同 worktree 并行；**禁止同一 worktree 同时操作**
 - 合并前确认共同祖先：`git merge-base main HEAD`，无则 cherry-pick
@@ -238,7 +241,7 @@
 
 **`.agents/worktrees/` 内不要走 codegraph**：索引按**主工作区**建，worktree 下 codegraph 会提示 stale/查不到本分支（#465 复盘实测）；改用 Read/grep（见本文开头的读文件规则）。
 
-**按节取契约用 `python3 scripts/contract_slice.py <stem> §N [--children]`**；**无编号契约按标题名切：`contract_slice.py <stem> <标题名>`**（`docs/frame_contracts/` 25 份里 17 份没有编号小节，如 `md-config` / `md-status` / `process`；工具会剥编号前缀并给候选标题）；**列单份的大纲用 `--outline [<stem | docs 路径>]`**（值可省略，`<stem> --outline` 等价；`--list` 只列**全部**契约的编号标题，**不接受 stem**）；大文档同样可按节切与列大纲（`--outline docs/agents/ticket-closeout.md`、`ticket-closeout §1`、`docs/components/dzweb.md` 都接受）。**不要用 `sed -n` 按行号分页**——行号在改契约后即失效，契约已 105 KB 级；`sed -n` 只允许用在**非契约、非大文档**的小文件上（#316 AC3）。
+**按节取契约用 `contract_slice.py`（触发规则见本文开头「读契约/大文档」那条）。**本节只记用法细节：`python3 scripts/contract_slice.py <stem> §N [--children]`；**无编号契约按标题名切：`contract_slice.py <stem> <标题名>`**（`docs/frame_contracts/` 25 份里 17 份没有编号小节，如 `md-config` / `md-status` / `process`；工具会剥编号前缀并给候选标题）；**列单份的大纲用 `--outline [<stem | docs 路径>]`**（值可省略，`<stem> --outline` 等价；`--list` 只列**全部**契约的编号标题，**不接受 stem**）；大文档同样可按节切与列大纲（`--outline docs/agents/ticket-closeout.md`、`ticket-closeout §1`、`docs/components/dzweb.md` 都接受）。
 
 ---
 
