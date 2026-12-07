@@ -25,8 +25,8 @@ namespace {
 
 /// SDK 只读连接入口（ADR 0073 决策 2：SDK 只读档 5000 ms）。
 ///
-/// 交易域（`db_open_readonly` / 默认库入口缓存 / `trade_session`）与行情域
-/// （`market_session`）共用同一份连接配置——策略值只在这里写一次，避免各域各自抄参数。
+/// 交易域（`db_open_readonly` / `trade_session`）与行情域（`market_session`）共用同一份
+/// 连接配置——策略值只在这里写一次，避免各域各自抄参数。
 std::shared_ptr<db::Database> open_readonly_entry(const std::string& path,
                                                   std::span<const db::ResourceSchema> schemas) {
     return db::Database::open(
@@ -173,22 +173,20 @@ IngestDbCache& ingest_db_cache() {
     return cache;
 }
 
-/// `dz_db_open_default` 的进程级**入口**缓存。
+/// 旧「默认库」入口（`dz_db_open_default`）的打开尝试计数（测试观测钩子）。
 ///
-/// 只缓存 `db::Database`（无状态入口，文档明确为"线程安全，进程内共享"）；**每次调用
-/// 新建 Session**——`Session` 文档要求"一线程一 Session"、非线程安全，且 SQLite 会话
-/// 各自持有独立连接。缓存键 = 库路径: `DZTRADER_HOME` 变化（测试换 home）时重开,
-/// 避免读到上一个 home 的库。
-struct DefaultDbCache {
+/// #648 起该入口只是「空句柄 + 立即打开交易域」的薄包装——内部实现收敛到
+/// `dz_db_open_lazy()` 的句柄：**不再有进程级 `db::Database` 入口缓存**，也没有第二套
+/// 打开逻辑。每次调用都是一次真实打开尝试（含失败），计数只供既有用例断言
+/// 「`dz_init` 没有提前建立默认查询库」。入口本身随 #649 删除。
+struct DefaultDbEntryStats {
     std::mutex mutex;
-    std::optional<std::string> path;
-    std::shared_ptr<db::Database> database;
-    uint64_t open_attempts = 0;  ///< 真实打开尝试次数（含失败; 测试断言"初始化未打开"用）
+    uint64_t open_attempts = 0;
 };
 
-DefaultDbCache& default_db_cache() {
-    static DefaultDbCache cache;
-    return cache;
+DefaultDbEntryStats& default_db_entry_stats() {
+    static DefaultDbEntryStats stats;
+    return stats;
 }
 
 /// 只用 schema 业务键做过滤（`date` 列是 TEXT `YYYYMMDD`，与锚点日同表示）
@@ -314,39 +312,29 @@ db::Session& market_session(DzDatabase& handle) {
 }
 
 std::unique_ptr<DzDatabase> default_db_handle() {
-    DefaultDbCache& cache = default_db_cache();
-    const std::string path = trade_db_path();
-    std::shared_ptr<db::Database> database;
+    DefaultDbEntryStats& stats = default_db_entry_stats();
     {
-        const std::lock_guard<std::mutex> lock(cache.mutex);
-        // 懒打开: 首次调用才建入口（SDK 初始化不打开默认库，ADR 0044 决策 3）;
-        // 路径变化（换 DZTRADER_HOME）时重开, 不读到上一个 home 的库。
-        if (cache.database == nullptr || !cache.path.has_value() || *cache.path != path) {
-            cache.database = open_readonly_entry(path, db::td_schemas());
-            cache.path = path;
-        }
-        database = cache.database;
-        ++cache.open_attempts;  // 建 Session（真正打开库）的尝试次数, 失败也计入
+        const std::lock_guard<std::mutex> lock(stats.mutex);
+        ++stats.open_attempts;  // 真实打开尝试次数, 失败也计入
     }
-    // 每次调用独立 Session（一线程一 Session）: 库不存在/不可读在这里抛, 调用方转 LastError
-    auto handle = std::make_unique<DzDatabase>();
-    handle->trade.database = std::move(database);
-    handle->trade.session = handle->trade.database->session(/*read_only=*/true);
+    std::unique_ptr<DzDatabase> handle = db_open_lazy_handle();
+    // 保留旧入口的**可观察语义**：打开时就绑定交易库（库不存在/不可读 → 本次调用即失败,
+    // 而不是拖到首次查询）。迁移期已无生产调用点（策略框架改用 `dz_db_open_lazy`），
+    // 入口随 #649 删除。
+    (void)trade_session(*handle);
     return handle;
 }
 
-void reset_default_db_cache_for_test() {
-    DefaultDbCache& cache = default_db_cache();
-    const std::lock_guard<std::mutex> lock(cache.mutex);
-    cache.path.reset();
-    cache.database.reset();
-    cache.open_attempts = 0;
+void reset_default_db_open_attempts_for_test() {
+    DefaultDbEntryStats& stats = default_db_entry_stats();
+    const std::lock_guard<std::mutex> lock(stats.mutex);
+    stats.open_attempts = 0;
 }
 
 uint64_t default_db_open_attempts_for_test() {
-    DefaultDbCache& cache = default_db_cache();
-    const std::lock_guard<std::mutex> lock(cache.mutex);
-    return cache.open_attempts;
+    DefaultDbEntryStats& stats = default_db_entry_stats();
+    const std::lock_guard<std::mutex> lock(stats.mutex);
+    return stats.open_attempts;
 }
 
 IngestDbAcquire acquire_ingest_db(const std::string& path) {

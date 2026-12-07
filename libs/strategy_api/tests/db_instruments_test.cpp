@@ -7,7 +7,6 @@
 #include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
-#include <dztrader/tdstore/trade_db.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -19,7 +18,6 @@
 #include <vector>
 
 #include "scoped_home.h"
-#include "test_temp_dir.h"
 
 namespace {
 
@@ -27,14 +25,13 @@ namespace {
 /// 建库走 tdstore schema 平台自有声明（单源），不出现测试副本。
 ///
 /// #645 起 `instruments` 住在行情库：合约表建在 `<DZTRADER_HOME>/db/market.db`（SDK 合约
-/// 查询走句柄的**行情域**连接、按域懒打开，见 `db_database.h`），交易库只作为 `dz_db_open`
-/// 显式路径句柄的宿主。故本夹具用 `ScopedHome` 自管临时 `DZTRADER_HOME`（共享 RAII，
-/// `docs/unit-test-standard.md` §5.4）。
+/// 查询走句柄的**行情域**连接、按域懒打开，见 `db_database.h`）。夹具用共享 `ScopedHome`
+/// 自管临时 `DZTRADER_HOME`（`docs/unit-test-standard.md` §5.4），句柄走无参入口（#648）——
+/// 路径只由部署环境决定，夹具不再按路径打开库。
 class DbInstrumentsTest : public ::testing::Test {
 protected:
     std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string market_db_path_;
-    std::string trade_db_path_;
     DzDatabase* db_ = nullptr;
 
     void SetUp() override {
@@ -42,8 +39,6 @@ protected:
         const std::filesystem::path db_dir = home_->home() / "db";
         std::filesystem::create_directories(db_dir);
         market_db_path_ = (db_dir / "market.db").string();
-        trade_db_path_ = (db_dir / "trade.db").string();
-        (void)dztrader::tdstore::ensure_trade_db(trade_db_path_);
 
         {
             auto database = dztrader::db::Database::open(
@@ -58,8 +53,8 @@ protected:
             dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
         }
 
-        db_ = dz_db_open(trade_db_path_.c_str());
-        ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
+        db_ = dz_db_open_lazy();
+        ASSERT_NE(nullptr, db_) << "dz_db_open_lazy failed: " << dz_errmsg();
     }
 
     void TearDown() override {
@@ -352,7 +347,7 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsCommaOnlyFieldsReturnsAll) {
 }
 
 /// AC（#645）：合约表已迁行情库 —— 行情库缺失时查询明确失败（NULL + DB_OPEN_FAILED），
-/// 不得返回「看起来正常的空结果」。句柄本身可用（交易库在），失败只归因行情库。
+/// 不得返回「看起来正常的空结果」。失败只归因行情库：无参句柄本身不依赖任何库。
 TEST_F(DbInstrumentsTest, QueryInstrumentsFailsWhenMarketDbMissing) {
     std::error_code ec;
     std::filesystem::remove(market_db_path_, ec);

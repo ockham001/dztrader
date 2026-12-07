@@ -5,8 +5,8 @@
  * 框架的三件外部数据（历史 bar / 交易小节表 / 合约元数据）都经内部接缝注入。本文件验证
  * **默认实现**——也就是生产路径实际会走的两条：
  *
- *   1. `load_archive_metadata`：`dz_db_query_instruments` 解码。用真实 td 库（SQLite +
- *      tdstore schema）构造平台侧快照，断言「必需字段齐 → Loaded」「没有该合约 → Missing」
+ *   1. `load_archive_metadata`：`dz_db_query_instruments` 解码。用真实行情库（SQLite +
+ *      marketstore schema）构造平台侧快照，断言「必需字段齐 → Loaded」「没有该合约 → Missing」
  *      「字段非法 → Invalid」「库不可达 → SourceUnavailable」四种结局。四条必须区分开：
  *      启动时前一条会被当作**该实例创建失败**（进程继续），后一条才是「本部署没有元数据
  *      源」的降级（`InstrumentSpec` 全 0 + 已知限制诊断）。
@@ -32,7 +32,6 @@
 #include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
-#include <dztrader/tdstore/trade_db.h>
 
 #include <filesystem>
 #include <memory>
@@ -41,7 +40,6 @@
 #include <vector>
 
 #include "scoped_home.h"
-#include "test_temp_dir.h"
 
 namespace {
 
@@ -56,18 +54,16 @@ using dztrader::bar_strategy_internal::query_archive_history;
 /// @brief 依赖缝默认实现测试夹具：临时 `DZTRADER_HOME` 里建行情库（instruments 表）
 ///
 /// #645 起合约表住在 `market.db`：默认元数据来源走句柄的行情域连接（按域懒打开，见
-/// `db_database.h`），故本夹具必须把 `DZTRADER_HOME` 指向临时目录；交易库只作为
-/// `dz_db_open` 显式路径句柄的宿主。
+/// `db_database.h`），故本夹具必须把 `DZTRADER_HOME` 指向临时目录；句柄走无参入口
+/// （#648）——路径只由部署环境决定，夹具不再按路径打开库。
 class BarStrategyDependenciesTest : public ::testing::Test {
 protected:
     void SetUp() override {
         home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_bar_dependencies");
         const std::filesystem::path db_dir = home_->home() / "db";
         std::filesystem::create_directories(db_dir);
-        const std::string trade_db_path = (db_dir / "trade.db").string();
         const std::string market_db_path = (db_dir / "market.db").string();
 
-        (void)dztrader::tdstore::ensure_trade_db(trade_db_path);
         {
             auto database = dztrader::db::Database::open(
                 dztrader::db::Config{.backend = "sqlite", .options = {{"path", market_db_path}}},
@@ -84,8 +80,8 @@ protected:
             dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
         }
 
-        db_ = dz_db_open(trade_db_path.c_str());
-        ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
+        db_ = dz_db_open_lazy();
+        ASSERT_NE(nullptr, db_) << "dz_db_open_lazy failed: " << dz_errmsg();
     }
 
     void TearDown() override {

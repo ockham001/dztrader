@@ -23,11 +23,12 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "test_temp_dir.h"
+#include "scoped_home.h"
 
 namespace {
 
@@ -44,14 +45,15 @@ DzDate day(int y, int m, int d) {
 ///   **不看** orders/trades（ADR 0046 的核心区分点）
 class DbQueryDateTest : public ::testing::Test {
 protected:
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string db_path_;
     DzDatabase* db_ = nullptr;
 
     void SetUp() override {
-        const auto dir = dztrader::test::unique_temp_dir("dz_test_db_query_date");
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
-        db_path_ = (dir / "trade.db").string();
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_db_query_date");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        db_path_ = (db_dir / "trade.db").string();
         (void)dztrader::tdstore::ensure_trade_db(db_path_);
 
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
@@ -71,7 +73,7 @@ protected:
         insert_account(db, "A", "20260902", 2);
         insert_account(db, "B", "20260901", 3);
 
-        db_ = dz_db_open(db_path_.c_str());
+        db_ = dz_db_open_lazy();
         ASSERT_NE(nullptr, db_) << dz_errmsg();
     }
 
@@ -80,7 +82,7 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
-        std::filesystem::remove_all(std::filesystem::path(db_path_).parent_path());
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
     }
 
     static void insert_order(SQLite::Database& db,

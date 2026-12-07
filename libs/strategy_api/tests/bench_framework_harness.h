@@ -178,7 +178,7 @@ inline const char* dz_errmsg(void) { return ""; }
 
 inline int32_t dz_errcode(void) { return 0; }
 
-inline DzDatabase* dz_db_open_default(void) {
+inline DzDatabase* dz_db_open_lazy(void) {
     return nullptr;  // 归档库不可用：历史/元数据由注入的假来源提供
 }
 

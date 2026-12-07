@@ -37,10 +37,11 @@
  * 连接，关闭一个不影响另一个仍在用的句柄。
  *
  * 三个打开入口共用本结构，差别只在**初始状态**：
- * - `dz_db_open_lazy()`：空句柄（两个槽都空，不打开任何库；#647 新增）；
- * - `dz_db_open(path)`：交易域在给定路径上**立即**打开，行情域仍懒打开（旧入口，调用点
- *   迁移完成后删除）；
- * - `dz_db_open_default()`：交易域用进程级入口缓存 + 每句柄新 Session（旧入口，同上）。
+ * - `dz_db_open_lazy()`：空句柄（两个槽都空，不打开任何库；#647 新增，生产调用点已迁到它）；
+ * - `dz_db_open(path)`：交易域在给定路径上**立即**打开，行情域仍懒打开（过渡期入口，已无
+ *   生产调用点，随 #649 删除）；
+ * - `dz_db_open_default()`：旧「默认库」入口，现为「空句柄 + 立即打开交易域」的薄包装
+ *   （#648 内部实现收敛到本结构，不再有进程级入口缓存；过渡期入口，随 #649 删除）。
  */
 struct DzDatabase {
     /// 单域连接槽：打开前两个指针都为空。
@@ -119,30 +120,32 @@ dztrader::db::Session& market_session(DzDatabase& handle);
 /**
  * @brief 交易库固定路径（`<DZTRADER_HOME>/db/trade.db`, ADR 0041）
  *
- * `dz_db_open_default` 与 SDK 内部 ingest 都只用这一个路径：交易库不再按配置选择
- * 后端/路径（ADR 0044 决策 3），`database.json` 的交易段不再生效。
+ * 交易域的懒打开（`trade_session`）、旧「默认库」入口（`dz_db_open_default`，过渡期）与
+ * SDK 内部 ingest 都只用这一个路径：交易库不再按配置选择后端/路径（ADR 0044 决策 3），
+ * `database.json` 的交易段不再生效。
  */
 [[nodiscard]] std::string trade_db_path();
 
 /**
- * @brief 默认库的新句柄（底层入口进程级懒打开并缓存，Session 每次新建）
+ * @brief 默认库的新句柄（旧「默认库」入口的实现体：空句柄 + 立即打开交易域）
  *
- * 旧「默认库」入口（`dz_db_open_default`）的实现体，调用点迁移完成后随入口一起删除。
- * **首次调用**才建立 `db::Database` 入口（`dz_init` 不打开默认查询库，ADR 0044 决策 3），
- * 此后同进程内复用该入口；**每次调用新建 Session**（`Session` 非线程安全、一线程一
- * Session），因此每次返回的句柄都可独立使用、可跨线程各持一个、并可独立 `dz_db_close`。
- * 返回的句柄交易域已打开（行情域仍懒打开）。与 ingest 句柄分开缓存：ingest 是内部借用
- * 句柄（永不 close），本入口返回给调用方。
+ * #648 起内部实现**收敛到无参入口的句柄**（`db_open_lazy_handle` + `trade_session`）：
+ * 不再有进程级 `db::Database` 入口缓存，也没有第二套打开逻辑。为保留旧入口对外可观察的
+ * 语义，本函数在调用时就打开交易域——库不存在/不可读时本次调用即抛异常（而不是拖到首次
+ * 查询）。**每次调用新建独立句柄与 Session**（`Session` 非线程安全、一线程一 Session），
+ * 可跨线程各持一个、可独立 `dz_db_close`；返回的句柄交易域已打开（行情域仍懒打开）。
+ *
+ * 生产调用点已全部迁到 `dz_db_open_lazy`（策略框架 #648），本函数与入口随 #649 删除。
  *
  * @return 非空句柄所有权（失败抛异常）
  */
 std::unique_ptr<DzDatabase> default_db_handle();
 
 /**
- * @brief 仅测试: 释放默认库的进程级连接缓存（测试换 `DZTRADER_HOME` 后调用,
- *        否则 Windows 上被占用的库文件删不掉）; 生产代码不调用
+ * @brief 仅测试: 清零默认库入口的打开尝试计数（#648 起本入口已无连接缓存，
+ *        不再需要「换 `DZTRADER_HOME` 前释放缓存」）；生产代码不调用
  */
-void reset_default_db_cache_for_test();
+void reset_default_db_open_attempts_for_test();
 
 /**
  * @brief 仅测试: 默认库入口的真实打开尝试次数（含失败；证明 `dz_init` 没有提前打开它）
