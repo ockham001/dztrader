@@ -4,7 +4,7 @@
  * 目的：把内部 C++（dztrader::db / shm / Exception …）与第三方（OpenSSL / zlib /
  * SQLite / Boost / nlohmann）符号隔离在库内，避免策略作者意外依赖随时会消失的符号。
  *
- * 实测效果：导出从 13038 收敛到 51（全部 dz_*；此后 #175 删除 dz_version_hex 降到 49，
+ * 实测效果：导出从 13038 收敛到 50（全部 dz_*；此后 #175 删除 dz_version_hex 降到 49，
  * #627 新增 dz_db_query_trading_sessions 升到 50，#647 新增 dz_db_open_lazy 升到 51，
  * #649 删除两个旧数据库打开入口后为 49）。
  *

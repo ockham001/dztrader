@@ -76,15 +76,16 @@ protected:
     }
 };
 
-// ADR 0044 决策 3: `dz_init` 不提前打开查询库（查询库只在调用方句柄首次访问某域时才打开，
-// 而 `dz_init` 不持有任何句柄）；ADR 0074 决策 1: 无参入口返回空句柄、不打开任何库，
-// 库不存在时首次查询失败且不自动建库。
-TEST_F(IngestNoDbTest, InitDoesNotOpenQueryDbAndOpenIsLazy) {
+// ADR 0074 决策 1: 无参入口返回空句柄、不打开任何库——库只在句柄第一次访问某域时才打开；
+// 库不存在时首次查询失败且不自动建库。旧「默认库」打开尝试计数钩子随入口删除，本用例只断言
+// 可观察事实：无库部署下 `dz_init` 不失败、不建库，入口返回非空句柄（若在 open 时就打开
+// trade.db，本部署无库必然失败返回 NULL）。
+TEST_F(IngestNoDbTest, InitDoesNotCreateQueryDbAndOpenIsLazy) {
     // dz_init 只走 ingest 路径: 无库时水位装载降级（不失败），且不建 trade.db。
     const std::filesystem::path trade_db = std::filesystem::path(home_) / "db" / "trade.db";
     EXPECT_FALSE(std::filesystem::exists(trade_db));
 
-    // 无参入口不要求库存在、不打开库、不建文件。
+    // 无参入口不要求库存在、不建文件。
     DzDatabase* db = dz_db_open();
     ASSERT_NE(nullptr, db) << dz_errmsg();
     EXPECT_FALSE(std::filesystem::exists(trade_db));
