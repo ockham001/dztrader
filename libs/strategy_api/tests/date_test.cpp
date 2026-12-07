@@ -9,6 +9,7 @@
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <sstream>
 #include <type_traits>
@@ -93,6 +94,15 @@ static_assert(std::is_trivially_copyable_v<MimicTickCpp>);
 static_assert(std::is_standard_layout_v<MimicTickCpp>);
 static_assert(sizeof(MimicBarDateC) == sizeof(MimicBarDateCpp));
 static_assert(alignof(MimicBarDateC) == alignof(MimicBarDateCpp));
+// 「只换 date、不改 ABI」的硬证据：mimic 的 C 版就是真实 `bar::Bar` 的同尺寸同布局副本，
+// 因此下面两版等价就等价于「把 `Bar::date` 换成 `Date` 不需要重排」。
+static_assert(sizeof(MimicBarDateC) == sizeof(bar::Bar));
+static_assert(alignof(MimicBarDateC) == alignof(bar::Bar));
+static_assert(offsetof(MimicBarDateC, date) == offsetof(bar::Bar, date));
+static_assert(std::is_same_v<decltype(MimicBarDateC::date), decltype(bar::Bar::date)>);
+// memcmp 依赖这两个性质，得钉住
+static_assert(std::is_trivially_copyable_v<MimicBarDateCpp>);
+static_assert(std::is_standard_layout_v<MimicBarDateCpp>);
 
 class DateTest : public ::testing::Test {
 protected:

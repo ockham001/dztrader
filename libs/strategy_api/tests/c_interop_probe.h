@@ -9,17 +9,19 @@
  * 增删都会与另一份静默分叉——`time_test` 封 `* / % << >> & | ^` 而 `date_test` 只封
  * `+ - *` 时，读者无法判断是覆盖有意收窄还是漏写。放一份在这里，两边引用同一组断言源。
  *
- * 本头不含 gtest 断言、不含业务语义：只提供「能否编译」的探测模板，以及一个**布局事实**
- * 模型（`MimicTickC` / `MimicTickCpp`）——它的字段顺序/类型宽度是这两版结构的定义本身，
- * 用例断言的是「两者逐字节等价」，不是任何被测函数的行为。
+ * 本头不含 gtest 断言、不含业务语义：只提供「能否编译」的探测模板，以及两个**布局事实**
+ * 模型（`MimicTickC/Cpp` 与 `MimicBarDateC/Cpp`）——它们的字段顺序/类型宽度是各自结构的
+ * 定义本身，用例断言的是「两版逐字节等价」，不是任何被测函数的行为。
  */
 #ifndef DZTRADER_STRATEGY_API_TESTS_C_INTEROP_PROBE_H_
 #define DZTRADER_STRATEGY_API_TESTS_C_INTEROP_PROBE_H_
 
+#include <dztrader/bar/types.h>
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/date_time/time.h>
 
+#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -176,18 +178,44 @@ struct MimicTickCpp {
     double last_price = 0.0;
 };
 
-/// @brief `bar::Bar` 的日期字段形态（`DzDate date` 是 `Bar` 里唯一可用 `Date` 替换的字段；
-/// 时间字段是交易日内秒，不属本类型族，故不在此列）。
+/// @brief `bar::Bar` 的字段清单照抄一份，只把 `date` 换成 `Date`（`Bar` 里唯一属本类型族的字段）。
+///
+/// 其余字段原样保留（含 `begin_sec`/`last_tick_sec` 这类交易日内秒，ADR 0031 决策 2 的
+/// 独立坐标，语义与布局都不动）：这样 `sizeof`/`alignof`/`offsetof` 与真实 `bar::Bar` 的
+/// 对比才有意义——它证明的是「把 `Bar::date` 换成 `Date` 不需要重排、不改 ABI」，而不是
+/// 一个自造的近似结构。
 struct MimicBarDateC {
     DzDate date = DZ_DATE_NA;
-    int32_t begin_sec = 0;  ///< 交易日内秒（ADR 0031 决策 2），保持裸 int32_t 不动
+    std::int32_t begin_sec = 0;
+    std::int32_t last_tick_sec = 0;
+    std::int32_t period_sec = 0;
     double open = 0.0;
+    double high = 0.0;
+    double low = 0.0;
+    double close = 0.0;
+    std::int64_t volume = 0;
+    double turnover = 0.0;
+    DzLargeVolume open_interest = 0;
+    std::int64_t cum_volume = 0;
+    double cum_turnover = 0.0;
+    bool is_final = false;
 };
 
 struct MimicBarDateCpp {
     Date date;
-    int32_t begin_sec = 0;
+    std::int32_t begin_sec = 0;
+    std::int32_t last_tick_sec = 0;
+    std::int32_t period_sec = 0;
     double open = 0.0;
+    double high = 0.0;
+    double low = 0.0;
+    double close = 0.0;
+    std::int64_t volume = 0;
+    double turnover = 0.0;
+    DzLargeVolume open_interest = 0;
+    std::int64_t cum_volume = 0;
+    double cum_turnover = 0.0;
+    bool is_final = false;
 };
 
 }  // namespace dztrader::strategy_api::test
