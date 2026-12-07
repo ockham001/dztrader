@@ -19,7 +19,7 @@
  */
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
-import type { TdDegradedReason, TdRecentPayload } from '@/types/api'
+import type { TdDegradedReason, TdMarketReason, TdRecentPayload } from '@/types/api'
 
 /** 交易列表行的共同字段（契约 rest §2.9.3：委托行与成交行共有） */
 export interface TdListRow {
@@ -87,6 +87,8 @@ export interface TdListQuery {
 export type TdListResponse<Row> =
   | {
       available: true
+      /** 可选：行情库不可用时出现，只降精度（契约 rest §2.9.8） */
+      market_reason?: TdMarketReason
       trading_day: string | null
       online_accounts: string[]
       items: Row[]
@@ -123,6 +125,10 @@ export interface TdListStoreApi<Row extends TdListRow> {
   available: Ref<boolean>
   degradedReason: Ref<TdDegradedReason | null>
   degradedText: ComputedRef<string>
+  /** 行情库不可用原因（可选字段 `market_reason`；只降精度、不降 available） */
+  marketReason: Ref<TdMarketReason | null>
+  /** 行情库不可用的轻提示文案（空串 = 无需提示） */
+  marketHintText: ComputedRef<string>
   windowTruncated: Ref<boolean>
   atTop: Ref<boolean>
   newCount: Ref<number>
@@ -226,6 +232,27 @@ export const TD_DEGRADED_REASON_TEXT: Record<TdDegradedReason, string> = {
   open_failed: '交易库打开失败',
   busy: '交易库繁忙',
   query_failed: '交易数据查询失败',
+}
+
+/** 行情库不可用原因文案（契约 rest §2.9.8 的 `market_reason`；只降精度、不降列表可用性） */
+export const TD_MARKET_REASON_TEXT: Record<TdMarketReason, string> = {
+  not_found: '行情库尚未建立',
+  schema_mismatch: '行情库版本与当前程序不符',
+  open_failed: '行情库打开失败',
+  busy: '行情库繁忙',
+}
+
+/**
+ * 行情库不可用的**轻提示**文案（契约 rest §2.9.8 / webui-ws §5 第 13 条）。
+ *
+ * **这不是降级**：`available` 仍为 true、列表照常渲染，只有 `price_decimals` 走了「按价格自身
+ * 小数位」的兜底。所以文案只说「精度可能不准」，绝不能说成「数据不可用」——把精度降级描述成
+ * 功能降级会让操作者以为看不到委托，而那正是最需要看到列表的时候。也不进退避重试：
+ * 重试没有意义（列表本身是好的），刷新列表自然会重新取一次 `price_tick`。
+ */
+export function tdMarketHintText(reason: TdMarketReason | null): string {
+  const detail = reason ? TD_MARKET_REASON_TEXT[reason] : '未知原因'
+  return `行情库不可用（${detail}），价格小数位按价格本身推断，可能有偏差`
 }
 
 /**
@@ -345,6 +372,8 @@ export function createTdListStore<Row extends TdListRow>(
   // === 降级 ===
   const available = ref(true)
   const degradedReason = ref<TdDegradedReason | null>(null)
+  /** 行情库不可用原因（可选字段 `market_reason`）：只降精度、不降 `available`，见 marketHintText */
+  const marketReason = ref<TdMarketReason | null>(null)
 
   // === 新数据气泡 ===
   const atTop = ref(true)
@@ -399,6 +428,16 @@ export function createTdListStore<Row extends TdListRow>(
   const degradedText = computed<string>(() => {
     if (available.value) return ''
     return tdDegradedText(degradedReason.value)
+  })
+
+  /**
+   * 行情库不可用的**轻提示**文案（列表可用时才有内容；交易库降级时复用降级条、不叠加）。
+   * 契约 rest §2.9.8：行情库不可用只让 `price_decimals` 走兜底，列表照常渲染。
+   */
+  const marketHintText = computed<string>(() => {
+    if (!available.value) return ''
+    if (marketReason.value === null) return ''
+    return tdMarketHintText(marketReason.value)
   })
 
   /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部在线账户） */
@@ -478,6 +517,8 @@ export function createTdListStore<Row extends TdListRow>(
       retryAttempt = 0
       clearRetry()
       error.value = null
+      // 可选字段：行情库不可用只降精度（契约 rest §2.9.8），缺席 = 行情库可用
+      marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
       onlineAccounts.value = response.online_accounts
       if (!filterTouched) accountFilter.value = new Set(response.online_accounts)
@@ -524,6 +565,7 @@ export function createTdListStore<Row extends TdListRow>(
       available.value = true
       degradedReason.value = null
       error.value = null
+      marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
       onlineAccounts.value = response.online_accounts
       if (!filterTouched) accountFilter.value = new Set(response.online_accounts)
@@ -757,6 +799,8 @@ export function createTdListStore<Row extends TdListRow>(
     available,
     degradedReason,
     degradedText,
+    marketReason,
+    marketHintText,
     windowTruncated,
     atTop,
     newCount,

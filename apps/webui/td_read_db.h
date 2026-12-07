@@ -6,9 +6,8 @@
  * @brief dzweb 只读数据库访问层：交易库（trade.db）与行情库（market.db）的**独立**
  *        只读连接 / schema 探测 / 降级原因码 / 两段式取价（ADR 0073 决策 3/5/7）。
  *
- * **契约文本的对应更新在 #651**（该票把前序各票落地后一次性对齐，避免改十遍）：本票只落
- * 代码，`market_reason` 与「小数位来源改为行情库」两条尚未写进契约 rest §2.9.6 /
- * §2.9.8。离线分支的契约文本因此暂时落后于代码，**不是**本文件宣称契约已如此。
+ * 契约文本（rest §2.9.2 / §2.9.6 / §2.9.8）已随 #651 与代码对齐：`market_reason` 是列表
+ * 可用响应上的可选字段，「小数位来源改为行情库」两条均已写进契约。
  *
  * 两个库各开一条只读连接，**不用 `ATTACH`**（ADR 0073 决策 3）：`ATTACH` 下未限定表名
  * 按 `main` 优先解析，交易库残留旧同名表时 `JOIN` 会静默读到旧值、不报错也不降级；
@@ -51,8 +50,7 @@ inline constexpr const char* kTdReasonQueryFailed = "query_failed";
 /// 统计计数器未就绪（契约 rest §2.9.5，只有 stats 用；与 §2.9.8 的库降级区分）。
 inline constexpr const char* kTdReasonNotReady = "not_ready";
 
-/// 行情库不可用原因码（ADR 0073 决策 7；契约 rest §2.9.8 的 `market_reason` 文本更新在
-/// #651）。
+/// 行情库不可用原因码（ADR 0073 决策 7；契约 rest §2.9.8 的 `market_reason`）。
 ///
 /// 与 `kTdReason*` 是**两套语义**，不复用：取值只覆盖库级不可用（不存在 / 版本不符 /
 /// 打开失败 / 繁忙），**不含 `query_failed`**——行情库查询失败只让精度走价格兜底，
@@ -63,7 +61,7 @@ inline constexpr const char* kTdMarketReasonOpenFailed = "open_failed";
 inline constexpr const char* kTdMarketReasonBusy = "busy";
 
 /// 行情库不可用原因的响应字段名：**可选字段**，只在行情库不可用时出现（前端据它显示精度
-/// 降级的轻提示，不整页报错）。契约 rest §2.9.8 的文本更新在 #651。
+/// 降级的轻提示，不整页报错）。契约 rest §2.9.2 / §2.9.8。
 inline constexpr const char* kTdMarketReasonField = "market_reason";
 
 /// dzweb 只读端认可的行情库 schema 版本（SQLite `PRAGMA user_version`）。
@@ -163,7 +161,7 @@ TdMarketTicks td_market_price_ticks(const std::string& market_db_path,
                                     const std::vector<std::string>& instrument_ids);
 
 /// 两段式第 2 段的列表侧入口：取当页合约的 price_tick，并把行情库不可用原因写进响应体的
-/// 可选字段 `market_reason`（ADR 0073 决策 7；契约文本更新在 #651）。
+/// 可选字段 `market_reason`（ADR 0073 决策 7；契约 rest §2.9.2 / §2.9.8）。
 ///
 /// 三个列表端点（委托 / 成交 / 持仓）共用：三者的行内部形态都带 `instrument_id`，而
 /// 「取哪些合约」与「不可用时怎么标注」必须三处一致——各写一份会随契约修订漂移

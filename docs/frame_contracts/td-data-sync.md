@@ -1,6 +1,6 @@
 # 帧契约：TD 数据同步
 
-本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema；`instruments` 表 v2 见 ADR 0071）与 ADR 0045（快照生命周期与准确性边界）。
+本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，四张账户交易表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
 
 **覆盖帧**：
 

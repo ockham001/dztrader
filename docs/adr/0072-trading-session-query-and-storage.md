@@ -4,6 +4,12 @@
 
 Accepted（2026-12-05，来自 #627）
 
+> **库名与模块名已由 [ADR 0073](0073-market-db-split-and-version-policy.md) 迁移（2026-12-06）**：本文中的 `platform.db`
+> 一律读作 `market.db`、`libs/platformstore`（`dzplatformstore`）一律读作 `libs/marketstore`（`dzmarketstore`），且
+> 「dzweb 的 `run_schema` 建库时写入」的**写入方**改为 master 启动期建库并播种。三张表的定义、结构、时间单位、
+> 种子策略与四态加载语义全部不变。`libs/platformstore` 已随 #641 删除（不保留）；下文出现的该模块名与文件路径
+> 是**历史记录**，不是当前代码结构。
+
 Supersedes（精确到措辞；未列出的决策与句子全部保留）：
 - [ADR 0018](0018-strategy-side-kline-and-trading-sessions.md) 决策 3 的查询参数措辞「策略经新 C API 按 `instrument_id` 查询（SDK 内部解析 `exchange_id + product_code`）」——改为按 `(product_id, exchange_id)` 查询；同决策「返回定长 POD 结构而非结果集」以及决策 2/4/5 全部保留。
 

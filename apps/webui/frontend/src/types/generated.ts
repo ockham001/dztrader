@@ -524,6 +524,9 @@ export type TdOrderStatus = 'Submitting' | 'NotTraded' | 'PartTraded' | 'AllTrad
 // 交易库读端点降级原因（契约 rest §2.9.8）
 export type TdDegradedReason = 'not_found' | 'schema_mismatch' | 'open_failed' | 'busy' | 'query_failed'
 
+// 行情库不可用原因（契约 rest §2.9.8 的 market_reason；只降精度、不降列表可用性）。与 TdDegradedReason 是两套语义，不复用
+export type TdMarketReason = 'not_found' | 'schema_mismatch' | 'open_failed' | 'busy'
+
 // 委托行（契约 rest §2.9.3；WS td_order_report 与 REST items 同一 schema）
 export interface TdOrderRow {
     /** 账户 ID */
@@ -600,6 +603,8 @@ export interface TdTradeRow {
 export interface TdOrderListResponse {
     /** true = 交易库可读 */
     available: boolean
+    /** 可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8） */
+    market_reason?: TdMarketReason
     /** 当前交易日 YYYYMMDD；无在线账户时 null */
     trading_day: string | null
     /** 在线（Ready）账户集合；顺序不承诺 */
@@ -621,6 +626,8 @@ export interface TdOrderDegradedResponse {
 export interface TdTradeListResponse {
     /** true = 交易库可读 */
     available: boolean
+    /** 可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8） */
+    market_reason?: TdMarketReason
     /** 当前交易日 YYYYMMDD；无在线账户时 null */
     trading_day: string | null
     /** 在线（Ready）账户集合；顺序不承诺 */
@@ -669,6 +676,8 @@ export interface TdPositionRow {
 export interface TdPositionListResponse {
     /** true = 交易库可读 */
     available: boolean
+    /** 可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8） */
+    market_reason?: TdMarketReason
     /** 当前交易日 YYYYMMDD；无在线账户时 null（持仓行自身的 date 是各账户锚点日，两者不同） */
     trading_day: string | null
     /** 在线（Ready）账户集合；顺序不承诺（不是持仓的账户全集，见契约 webui-ws §5 第 11 条） */

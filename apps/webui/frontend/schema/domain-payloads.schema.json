@@ -543,6 +543,11 @@
       "enum": ["not_found", "schema_mismatch", "open_failed", "busy", "query_failed"],
       "description": "交易库读端点降级原因（契约 rest §2.9.8）"
     },
+    "TdMarketReason": {
+      "type": "string",
+      "enum": ["not_found", "schema_mismatch", "open_failed", "busy"],
+      "description": "行情库不可用原因（契约 rest §2.9.8 的 market_reason；只降精度、不降列表可用性）。与 TdDegradedReason 是两套语义，不复用"
+    },
     "TdOrderRow": {
       "type": "object",
       "required": ["account_id", "date", "order_id", "strategy_id", "instrument_id", "exchange_id", "direction", "position_effect", "price_type", "status", "price", "volume", "volume_traded", "remark", "time", "avg_price", "price_decimals", "avg_price_decimals", "seq", "sort_key"],
@@ -601,6 +606,10 @@
       "description": "GET /api/td/orders 可用响应信封（契约 rest §2.9.2）",
       "properties": {
         "available": { "type": "boolean", "description": "true = 交易库可读" },
+        "market_reason": {
+          "description": "可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8）",
+          "$ref": "#/$defs/TdMarketReason"
+        },
         "trading_day": {
           "description": "当前交易日 YYYYMMDD；无在线账户时 null",
           "anyOf": [{ "type": "string" }, { "type": "null" }]
@@ -628,6 +637,10 @@
       "description": "GET /api/td/trades 可用响应信封（契约 rest §2.9.2，与委托列表同形）",
       "properties": {
         "available": { "type": "boolean", "description": "true = 交易库可读" },
+        "market_reason": {
+          "description": "可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8）",
+          "$ref": "#/$defs/TdMarketReason"
+        },
         "trading_day": {
           "description": "当前交易日 YYYYMMDD；无在线账户时 null",
           "anyOf": [{ "type": "string" }, { "type": "null" }]
@@ -674,6 +687,10 @@
       "description": "GET /api/td/positions 可用响应信封（契约 rest §2.9.2，与委托/成交同形；items 覆盖全部已登记账户含离线）",
       "properties": {
         "available": { "type": "boolean", "description": "true = 交易库可读" },
+        "market_reason": {
+          "description": "可选；只在行情库不可用时出现，price_decimals 走兜底（契约 rest §2.9.8）",
+          "$ref": "#/$defs/TdMarketReason"
+        },
         "trading_day": {
           "description": "当前交易日 YYYYMMDD；无在线账户时 null（持仓行自身的 date 是各账户锚点日，两者不同）",
           "anyOf": [{ "type": "string" }, { "type": "null" }]

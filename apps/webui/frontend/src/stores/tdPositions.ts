@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { tdApi } from '@/api/td'
-import { TD_LIST_PAGE_SIZE, createTdRetryTimer, tdDegradedText } from '@/composables/tdListStore'
+import { TD_LIST_PAGE_SIZE, createTdRetryTimer, tdDegradedText, tdMarketHintText } from '@/composables/tdListStore'
 import type { TdListQuery } from '@/composables/tdListStore'
 import {
   groupPositionRows,
@@ -9,7 +9,7 @@ import {
   reconcilePositionBaseline,
   tdPositionBusinessKey,
 } from '@/composables/tdPositionView'
-import type { TdDegradedReason, TdPositionRow, TdRecentPayload } from '@/types/api'
+import type { TdDegradedReason, TdMarketReason, TdPositionRow, TdRecentPayload } from '@/types/api'
 
 /**
  * 交易数据 · 持仓 store（契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.8，契约 webui-ws §2.5/§5）。
@@ -68,6 +68,8 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   const error = ref<string | null>(null)
   const available = ref(true)
   const degradedReason = ref<TdDegradedReason | null>(null)
+  /** 行情库不可用原因（可选字段 `market_reason`）：只降精度、不降 `available`（契约 rest §2.9.8） */
+  const marketReason = ref<TdMarketReason | null>(null)
   /** true = 行数超过 {@link TD_POSITIONS_MAX_PAGES} 页上限，列表不完整（不得宣称完整） */
   const truncated = ref(false)
 
@@ -113,6 +115,11 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
 
   /** 降级提示文案（可用时为空串；与委托/成交共用 `tdDegradedText`，同一故障同一句话） */
   const degradedText = computed<string>(() => (available.value ? '' : tdDegradedText(degradedReason.value)))
+  /** 行情库不可用的轻提示文案（列表可用时才有内容；交易库降级时不叠加） */
+  const marketHintText = computed<string>(() => {
+    if (!available.value || marketReason.value === null) return ''
+    return tdMarketHintText(marketReason.value)
+  })
 
   /** 行内数据日期的去重集合（升序）；多个 = 各账户锚点日不同，面板不得只标一个日期 */
   const anchorDates = computed<string[]>(() => {
@@ -214,6 +221,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
         }
         available.value = true
         degradedReason.value = null
+        marketReason.value = response.market_reason ?? null
         error.value = null
         retryAttempt = 0
         clearRetry()
@@ -417,6 +425,8 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
     available,
     degradedReason,
     degradedText,
+    marketReason,
+    marketHintText,
     truncated,
     isEmpty,
     effectiveAccounts,

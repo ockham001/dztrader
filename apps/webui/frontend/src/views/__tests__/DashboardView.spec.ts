@@ -409,6 +409,22 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
+  it('positions 带 market_reason → 精度轻提示，列表照常（不是降级）', async () => {
+    // 契约 rest §2.9.8：行情库不可用只降精度。面板必须同时满足：不出现降级条、
+    // 不出现假空态、行照常渲染、只多一条轻提示。
+    vi.mocked(tdApi.getPositions).mockResolvedValue(
+      positionListResponse([position({ instrument_id: 'rb2601' })], { market_reason: 'not_found' }),
+    )
+    const w = await mountDashboard()
+
+    expect(w.find('[data-test="position-degraded-banner"]').exists()).toBe(false)
+    const hint = w.find('[data-test="position-market-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('行情库尚未建立')
+    expect(hint.text()).toContain('价格小数位')
+    w.unmount()
+  })
+
   it('成功读到空基线时显示「暂无持仓」空态（与降级区分）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([]))
     const w = await mountDashboard()

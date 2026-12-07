@@ -577,6 +577,33 @@ describe('useTdOrdersStore · 降级（契约 rest §2.9.8 / webui-ws §5 第 13
     expect(store.degradedText).toContain('交易数据')
   })
 
+  it('market_reason → 精度轻提示，列表仍可用（不是降级）', async () => {
+    // 契约 rest §2.9.8：行情库不可用只降精度。可用性与轻提示必须能同时成立——
+    // 若 store 把 market_reason 当成降级，就会出现「列表有行却说不可用」的自相矛盾。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(
+      listResponse([row({ order_id: 1 })], { market_reason: 'busy' }),
+    )
+    const store = useTdOrdersStore()
+    await store.init()
+
+    expect(store.available).toBe(true)
+    expect(store.degradedReason).toBeNull()
+    expect(store.degradedText).toBe('')
+    expect(store.rows).toHaveLength(1)
+    expect(store.marketReason).toBe('busy')
+    expect(store.marketHintText).toContain('行情库繁忙')
+    expect(store.marketHintText).toContain('价格小数位')
+  })
+
+  it('行情库可用 → 无轻提示', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 1 })]))
+    const store = useTdOrdersStore()
+    await store.init()
+
+    expect(store.marketReason).toBeNull()
+    expect(store.marketHintText).toBe('')
+  })
+
   it('降级后按退避重试，恢复后回到可用态', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue({ available: false, reason: 'busy' })
     const store = useTdOrdersStore()

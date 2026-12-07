@@ -75,15 +75,38 @@ master 是唯一发起方（周期 `check_interval_min` tick / `preload_points` 
   [dzsysmon.md](dzsysmon.md) 的「历史查询」节——查询语义由 schema 形状决定，属共享模块，
   不是 dzweb 的私有逻辑。
 
-## 平台库（platform.db）建库（#627）
+## 数据库（四库并列）
 
-dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platform.db`；自 #627 起该流程还经 `libs/marketstore`（`dzmarketstore`）创建交易小节/集合竞价三张表——`trading_sessions`（品种级 `product` / 交易所级 `exchange` 默认）、`trading_session_segments`（小节段）、`auction_windows`（竞价窗口）——并写入 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所默认种子（ADR 0071 决策 6、ADR 0072）。种子按「只补缺失 key」更新：已有库重启时只补缺失品种/交易所，已存在的行（含用户手工修改）一律不动。
+dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[ADR 0073](../adr/0073-market-db-split-and-version-policy.md)）：
+
+| 库 | 文件 | dzweb 的角色 | 建库方 |
+|---|---|---|---|
+| 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像） | dzweb（`db_init.cpp` 的 `run_schema`） |
+| 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金四表） | master 启动期 |
+| 行情库 | `db/market.db` | **只读**（取 `price_tick`） | master 启动期 |
+| 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
+
+### 平台库（platform.db）建库
+
+dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platform.db`，承载 `users` / `login_history` /
+`security_config` / `ip_blacklist` / `ip_whitelist` / `market_sources` / `td_account_registry`。
+
+> **交易小节/集合竞价三表已不在这里**（ADR 0073 决策 4）：它们连同 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所
+> 默认种子一起搬到**行情库** `market.db`，改由 master 启动期的 `marketstore::ensure_market_db()` 建库并写入。
+> 种子仍按「只补缺失 key」更新：已有库重启时只补缺失品种/交易所，已存在的行（含用户手工修改）一律不动。
+> dzweb 曾有两条入口（`init_database` 与 `Repository` 构造函数）会调三表建表与播种，**已删除**——否则 dzweb 会
+> 继续把三张表建回 `platform.db`，与 `market.db` 形成两份数据分叉。
+
+**dzweb 不建交易库与行情库**：两个库都由 master 启动期统一建库、且只有 master 能「版本不符就改名重建」
+（ADR 0073 决策 4）。dzweb 只探测、按各自降级语义处理，**不得自行改名重建**——它是多读者之一，改名会让其他进程
+持有旧 inode（裂脑）。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 
 交易记录（委托 / 成交 / 持仓 / 资金）**不进 `MirrorStore`、不做记录镜像**：
 
-- **REST 直查交易库**：`GET /api/td/*`（契约 rest §2.9）每请求新建只读连接、`busy_timeout=200ms`、请求结束即关闭；游标分页（默认 200 / 上限 1000，禁 OFFSET 深翻页）。库缺失 / 版本不符 / 打开失败 / 锁等待 / 查询失败一律 `200 + {"available":false,"reason":...}`，不 5xx、不阻塞单 IO 线程（②）。只读连接与 schema 探测只实现一份（`apps/webui/td_read_db.{h,cpp}`），全部列表端点与统计重算共用；列表参数解析 / 游标（`apps/webui/td_list_query.{h,cpp}`）与行形状 / 派生字段（`apps/webui/td_row_json.{h,cpp}`）同样各只有一份——**委托、成交、持仓与资金共用同一套**，成交、持仓与资金不另写一份。
+- **REST 直查两库（不 `ATTACH`、不 JOIN）**：`GET /api/td/*`（契约 rest §2.9）每请求新建只读连接、`busy_timeout=200ms`、请求结束即关闭；游标分页（默认 200 / 上限 1000，禁 OFFSET 深翻页）。三个列表端点（委托 / 成交 / 持仓）还要取 `price_tick` 算价格小数位，因此**再开一条独立的行情库只读连接**（#644，ADR 0073 决策 3）。**不用 `ATTACH`**：它下未限定表名按 `main` 优先解析，交易库残留旧同名 `instruments` 时会静默读旧值、不报错也不降级；两个独立连接下两张表在各自连接里都是裸名，物理上不可能互相遮蔽（性能不是理由——实测每请求差异在噪声内）。查询是**两段式**：先在交易库完成分页（不 JOIN），再对当页出现的合约（≤ 分页上限）批量查行情库的最小变动价位；取不到或行情库不可用时该值按 0 处理，落到既有的「按价格自身小数位」兜底。连接与 schema 探测只实现一份（`apps/webui/td_read_db.{h,cpp}`，两个库共用同一套「打开 + 版本校验」实现，差别只在期望版本与原因码集合），全部列表端点与统计重算共用；列表参数解析 / 游标（`apps/webui/td_list_query.{h,cpp}`）与行形状 / 派生字段（`apps/webui/td_row_json.{h,cpp}`）同样各只有一份——**委托、成交、持仓与资金共用同一套**，成交、持仓与资金不另写一份。
+- **两类降级、两套原因码**：交易库不可用 = **功能降级**（`200 + {"available":false,"reason":...}`，不 5xx、不阻塞单 IO 线程（②））；行情库不可用 = **精度降级**（列表照常 `available:true`，只多一个可选字段 `market_reason`）。两套 reason **不复用**：一个枚举承载两个库的语义会让运维分不清该修哪个库（契约 rest §2.9.8）。行情库原因码没有 `query_failed`——查询失败只让精度走兜底。
 - **契约要求除端点差异外只写一份的实现**（#249 抽出，资金端点 #250 共用，注册表第三源 #251 接入）：账户全集与锚点日在 `apps/webui/td_account_scope.{h,cpp}`——账户全集 = 在线（Ready）账户 ∪ **账户注册表** ∪ 四表中出现过的 `account_id`（含离线，三源取并集，契约 rest §2.9.1）；第三源由 `TdCtrl` 从 `TdAccountRegistry` 取 `account_ids()` 传入，两个 query 的 `execute` 都有 `registry_accounts` 入参（默认空 = 注册表未就绪，前两源兜底）。**锚点日 = 该账户 `positions` 与 `trading_accounts` 两张快照表的 `MAX(date)`**（ADR 0046；追加流表不参与，否则「查询失败」会被显示成「空仓」）。锚点日取行的 `(account_id, date)` 条件与绑定由同文件的 `td_anchor_pairs` / `td_bind_anchor_pairs` 生成（持仓与资金共用，禁止两份同形 SQL）。
 - **持仓 / 资金端点口径与委托/成交不同**（契约 rest §2.9.1）：两者都覆盖**全部已登记账户（含离线）+ 各账户锚点日**；委托/成交才是「在线 + 当前交易日 + 18:00 时间锚」。持仓游标坐标 `(account_id, instrument_id, direction)` 升序，`volume=0` 的行在 SQL 层过滤（清零帧是库内残留、不是持仓事实）；资金端点**不分页**（`next_cursor` 恒 null、`limit`/`cursor` 被忽略），每个账户一行（无资金记录的账户返回 `has_data:false` 占位行，`date`/`seq`/资金字段全 null——不用 0 或更早日期的旧行冒充锚点日数据，契约 rest §2.9.4）。两行都没有 `sort_key`（表无 `time` 列）。
 - **WS 只推增量**：委托事件 `td_order_report`、成交事件 `td_trade_report`、持仓事件 `td_position_info` 与资金事件 `td_trading_account`（帧转发，payload = 契约 rest §2.9.3 / §2.9.4 的行，与 REST 同 schema），以及建连补发 `td_recent`（每在线账户最近 300 条，**同一环容纳四类事件**、按入环先后从旧到新）；记录基线一律由 REST 拉取，`snapshot` 不含交易记录（契约 webui-ws §2.5）。
