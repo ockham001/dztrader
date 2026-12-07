@@ -610,7 +610,7 @@ check_issue_create() {
 check_stale_worktrees() {
     # 已合并票的 worktree / 本地分支残留（#676，复盘 #656–#659）：收尾 §7 要求清，但没有守卫，
     # #656 合并后其 worktree 与多条历史分支一直躺着。只警告不删除（动别人的 worktree/分支
-    # 属于需确认动作），所以本步恒返回 0——残留不阻塞门禁，只在 preflight 输出里提示。
+    # 属于需确认动作），所以残留告警不阻塞门禁（步骤本身仍会因 selftest/检查器报错而红）。
     # 先跑夹具自测（临时仓库，不碰工作区），再扫真实仓库。
     "$PYTHON" scripts/check_stale_worktrees.py --selftest || return $?
     "$PYTHON" scripts/check_stale_worktrees.py

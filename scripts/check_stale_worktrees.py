@@ -124,8 +124,9 @@ def detect(repo: Path) -> list[str]:
         if not match or int(match.group(1)) not in merged:
             continue
         warnings.append(
-            f"warning: stale worktree | branch={branch} path={path} "
-            f"issue=#{match.group(1)} fix=\"git worktree remove {path}\" (check clean first)"
+            f"warning: stale worktree of merged ticket (check clean before removing) | "
+            f"branch={branch} path={path} issue=#{match.group(1)} "
+            f"fix=\"git worktree remove {path}\""
         )
 
     for branch in local_branches(repo):
@@ -135,8 +136,9 @@ def detect(repo: Path) -> list[str]:
         if not match or int(match.group(1)) not in merged:
             continue
         warnings.append(
-            f"warning: stale local branch | branch={branch} issue=#{match.group(1)} "
-            f"fix=\"git update-ref -d refs/heads/{branch}\" (squash merge makes 'git branch -d' refuse; see ticket-closeout §7)"
+            f"warning: stale local branch of merged ticket (squash merge makes 'git branch -d' "
+            f"refuse; migrate via update-ref per ticket-closeout §7) | branch={branch} "
+            f"issue=#{match.group(1)} fix=\"git update-ref -d refs/heads/{branch}\""
         )
     return warnings
 

@@ -405,7 +405,7 @@ def is_read_only_command(command: str) -> bool:
 # `print(f"FAIL: ...")` 或 `docs/agents/retro-evidence.md` 里的 `FAILED` 只是内容。
 # `cat log.txt` 是 #656 复盘里读 CI artifact 的形态（保留原口径），所以 `log.txt` 也算日志目标。
 LOG_ARTIFACT_RE = re.compile(
-    r"\.log\b|LastTest|Testing/Temporary|\.cache/ci\b|artifacts?/|log\.txt|ci-log"
+    r"\.log\b|LastTest|Testing/Temporary|\.cache/ci\b|artifacts?/|log\.txt"
 )
 
 
