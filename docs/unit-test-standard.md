@@ -91,7 +91,7 @@
 | `libs/strategy_api/tests/bar_diff_cases.h` | 差分验收的用例执行器 |
 | `libs/strategy_api/tests/legacy_bar_oracle.h` | 旧版 tick→bar 参考实现（差分 oracle） |
 | `libs/strategy_api/tests/date_range.h` / `date_exhaustive_cases.h` / `date_time_exhaustive_cases.h` | 穷举/抽样共用的日期范围与用例数据集 |
-| `libs/strategy_api/tests/c_interop_probe.h` | C/C++ 基本类型互转（`Time`/`Date` ↔ `DzTime`/`DzDate`）的编译期探针：detection-idiom 良构性模板（`CanAdd` / `CanSub` / `CanEq` / `CanSpaceship` 等 13 个）、`round_trip`、mimic K 线字段布局的 `MimicBarC` / `MimicBarCpp`。`time_test` / `date_test` 共用（#658）：两份内联副本已实质分叉（`time_test` 封全部位运算、`date_test` 只封三段），且「哪些拒绝项被钉住」本身是 ADR 0075 决策 4 的可回归证据，不能一处漏写 |
+| `libs/strategy_api/tests/c_interop_probe.h` | C/C++ 基本类型互转（`Time`/`Date` ↔ `DzTime`/`DzDate`）的编译期探针：17 个 detection-idiom 良构性模板（13 个二元 `CanAdd` / `CanSub` / `CanEq` / `CanSpaceship` … + 4 个一元 `CanUnaryMinus` / `CanUnaryPlus` / `CanComplement` / `CanLogicalNot`）、两个方向的 `round_trip<T>(value)`（显式形参类型才有意义），以及两个字段布局事实模型：`DzTick` 帧形态的 `MimicTickC`/`MimicTickCpp`（date + time + price）与 `bar::Bar` 日期字段形态的 `MimicBarDateC`/`MimicBarDateCpp`（`Bar` 的时间字段是交易日内秒，属 ADR 0031 决策 2 的独立坐标，故不参与）。`time_test` / `date_test` 共用（#658）：两份内联副本已实质分叉（`time_test` 封全部位运算、`date_test` 只封三段），且「哪些拒绝项被钉住」本身是 ADR 0075 决策 4 的可回归证据，不能一处漏写 |
 | `libs/strategy_api/tests/bench_support.h` | RDTSC 计时、TSC 标定、分布统计、报告头（所有 `bench_*` 共用） |
 | `libs/strategy_api/tests/bench_framework_harness.h` | 框架基准的假 SDK 边界 + 假依赖 + 配置 home（`bench_tick_update` / `bench_bar_close_dual_ma` / `bench_warmup_replay` 共用） |
 | `apps/webui/tests/td_order_row_writer.h` | 按交易库 `orders` 表列清单写一行委托（`TdOrderRowSeed` + `insert_td_order_row`）：委托列表 / 统计 / WS 转发测试共用，列清单唯一实现 |

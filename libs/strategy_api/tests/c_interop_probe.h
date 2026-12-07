@@ -9,8 +9,9 @@
  * 增删都会与另一份静默分叉——`time_test` 封 `* / % << >> & | ^` 而 `date_test` 只封
  * `+ - *` 时，读者无法判断是覆盖有意收窄还是漏写。放一份在这里，两边引用同一组断言源。
  *
- * 本头不含 gtest 断言、不含任何被测语义（常量与结构布局由各用例自己给）：只提供
- * 「能否编译」的探测模板与占位结构。
+ * 本头不含 gtest 断言、不含业务语义：只提供「能否编译」的探测模板，以及一个**布局事实**
+ * 模型（`MimicTickC` / `MimicTickCpp`）——它的字段顺序/类型宽度是这两版结构的定义本身，
+ * 用例断言的是「两者逐字节等价」，不是任何被测函数的行为。
  */
 #ifndef DZTRADER_STRATEGY_API_TESTS_C_INTEROP_PROBE_H_
 #define DZTRADER_STRATEGY_API_TESTS_C_INTEROP_PROBE_H_
@@ -19,7 +20,6 @@
 #include <dztrader/date_time/date.h>
 #include <dztrader/date_time/time.h>
 
-#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -116,7 +116,7 @@ struct CanSpaceship<L, R, std::void_t<decltype(std::declval<L>() <=> std::declva
 //
 // 二元护栏挡不住一元：`Time a = -t;` 会经 `operator DzTime` 取负再隐式构造回 `Time`，
 // 得到越界值（违反 0..86399 不变量）。这一组把「取负/取反/按位取反被拒」钉成可回归断言，
-// 同时说明 `!t` 是有意保留的（真值化属于 ADR 0075 Consequences 的固有残留风险）。
+// 同时说明 `!t` 是有意保留的（真值化是固有残留风险，权威说明见 time.h 的同名护栏）。
 // ============================================================
 
 template <typename T, typename = void>
@@ -140,6 +140,10 @@ template <typename T>
 struct CanLogicalNot<T, std::void_t<decltype(!std::declval<T>())>> : std::true_type {};
 
 /// @brief 按值往返：证明「函数传参/返回无需显式 cast」而不是只证明赋值成立。
+///
+/// 必须**显式指定形参类型**调用（`round_trip<Time>(dz)`）：推导版本会让实参类型决定
+/// `T`，隐式转换根本不会发生，断言就退化成恒真。显式实参类型把「实参能否隐式转成形参」
+/// 变成编译条件，两个方向都能钉住。
 template <typename T>
 constexpr T round_trip(T value) noexcept {
     return value;
@@ -153,9 +157,11 @@ constexpr T round_trip(T value) noexcept {
 // 「把 shm 帧里的 `DzDate`/`DzTime` 字段换成 `Date`/`Time` 不需要重排或改 ABI」的
 // 机器证据（`DzTick` 与 `DzOrderReport`/`DzTradeReport` 等帧共用同一对字段类型）。
 //
-// **不模拟 `Bar`**：`bar::Bar` 的时间字段是 `begin_sec`/`last_tick_sec`，语义是**交易日内秒**
-// （18:00 锚点，ADR 0031 决策 2），与本类型族的**墙钟秒**是两个坐标；ADR 0075 明确不改那
-// 条线，用 `Time` 去 mimic `Bar` 会给出误导性证据（#658 审查发现）。
+// `Bar` 的时间字段是 `begin_sec`/`last_tick_sec`，语义是**交易日内秒**（18:00 锚点，
+// ADR 0031 决策 2），与本类型族的**墙钟秒**是两个坐标；ADR 0075 明确不改那条线，用 `Time`
+// 去 mimic `Bar` 会给出误导性证据。`Bar` 的日期字段 `DzDate date` 则可以照字面对应（同为
+// 距纪元天数），所以 AC 的 `Bar` 证据由 `MimicBarDateC/Cpp` 专门覆盖，时间部分由下面的
+// `DzTick` 形态覆盖——两者合起来才是「帧与 K 线字段都能原位互换」的完整证据。
 // ============================================================
 
 struct MimicTickC {
@@ -168,6 +174,20 @@ struct MimicTickCpp {
     Date date;
     Time time;
     double last_price = 0.0;
+};
+
+/// @brief `bar::Bar` 的日期字段形态（`DzDate date` 是 `Bar` 里唯一可用 `Date` 替换的字段；
+/// 时间字段是交易日内秒，不属本类型族，故不在此列）。
+struct MimicBarDateC {
+    DzDate date = DZ_DATE_NA;
+    int32_t begin_sec = 0;  ///< 交易日内秒（ADR 0031 决策 2），保持裸 int32_t 不动
+    double open = 0.0;
+};
+
+struct MimicBarDateCpp {
+    Date date;
+    int32_t begin_sec = 0;
+    double open = 0.0;
 };
 
 }  // namespace dztrader::strategy_api::test

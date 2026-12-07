@@ -61,6 +61,22 @@ static_assert(!CanSub<Date, int>::value);
 static_assert(!CanSub<int, Date>::value);
 static_assert(!CanMul<Date, int>::value);
 static_assert(!CanMul<int, Date>::value);
+// 位运算与除法同样封死（与 Time 同构，见 date.h 护栏注释）：只断言 `+ - *` 会让
+// `d / 2`、`d & 7` 这类静默退化在护栏被误删时无人发现。
+static_assert(!CanDiv<Date, int>::value);
+static_assert(!CanDiv<int, Date>::value);
+static_assert(!CanMod<Date, int>::value);
+static_assert(!CanMod<int, Date>::value);
+static_assert(!CanShl<Date, int>::value);
+static_assert(!CanShl<int, Date>::value);
+static_assert(!CanShr<Date, int>::value);
+static_assert(!CanShr<int, Date>::value);
+static_assert(!CanBand<Date, int>::value);
+static_assert(!CanBand<int, Date>::value);
+static_assert(!CanBor<Date, int>::value);
+static_assert(!CanBor<int, Date>::value);
+static_assert(!CanXor<Date, int>::value);
+static_assert(!CanXor<int, Date>::value);
 static_assert(CanAdd<Date, std::chrono::days>::value);
 static_assert(CanAdd<Date, std::chrono::months>::value);
 static_assert(CanAdd<Date, std::chrono::years>::value);
@@ -69,11 +85,14 @@ static_assert(CanSub<Date, Date>::value);
 static_assert(
     std::is_same_v<decltype(std::declval<Date>() - std::declval<Date>()), std::chrono::days>);
 
-// 模拟 shm 帧（`DzTick` 形态）的字段布局：Date/Time 与裸 C 类型逐字节可互换
+// 模拟 shm 帧（`DzTick` 形态）与 `bar::Bar` 的日期字段布局：Date/Time 与裸 C 类型
+// 逐字节可互换（`Bar` 的时间字段是交易日内秒，不属本类型族，见 c_interop_probe.h 说明）。
 static_assert(sizeof(MimicTickC) == sizeof(MimicTickCpp));
 static_assert(alignof(MimicTickC) == alignof(MimicTickCpp));
 static_assert(std::is_trivially_copyable_v<MimicTickCpp>);
 static_assert(std::is_standard_layout_v<MimicTickCpp>);
+static_assert(sizeof(MimicBarDateC) == sizeof(MimicBarDateCpp));
+static_assert(alignof(MimicBarDateC) == alignof(MimicBarDateCpp));
 
 class DateTest : public ::testing::Test {
 protected:
@@ -603,7 +622,9 @@ TEST_F(DateTest, ImplicitConversionBothDirections) {
     EXPECT_EQ(dz, d.days_since_epoch());
     const Date back = dz;  // C -> C++ 隐式
     EXPECT_EQ(back, d);
-    EXPECT_EQ(round_trip(Date{dz}), d);
+    // 函数传参两个方向都无需 cast，且形参类型显式钉住（见 round_trip 注释）
+    EXPECT_EQ(round_trip<Date>(dz), d);
+    EXPECT_EQ(round_trip<DzDate>(d), d.days_since_epoch());
 }
 
 TEST_F(DateTest, WritesIntoShmFieldWithoutCast) {
@@ -654,7 +675,7 @@ TEST_F(DateTest, BitCastRoundTripIsLossless) {
 }
 
 // 一元运算同样会经 `operator DzDate` 静默退化成内建 int 运算（`Date d = -x;`）。
-// `!d` 有意保留——真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+// `!d` 有意保留——真值化是固有残留风险，权威说明见 time.h 同名护栏。
 TEST_F(DateTest, UnaryOperatorsAreRejected) {
     static_assert(!CanUnaryMinus<Date>::value);
     static_assert(!CanUnaryPlus<Date>::value);
@@ -664,6 +685,24 @@ TEST_F(DateTest, UnaryOperatorsAreRejected) {
     static_assert(CanUnaryMinus<std::chrono::days>::value);
     EXPECT_EQ((Date{2024, 6, 15} - std::chrono::days{15}), (Date{2024, 5, 31}));
     SUCCEED();
+}
+
+TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
+    // AC 原文要「mimic `Bar` 字段布局」——`Bar` 里能用 Date 替换的字段只有 `date`；
+    // 时间字段是交易日内秒（ADR 0031 决策 2），不属 Time 的坐标，保持裸 int32_t 不动。
+    MimicBarDateC c_row;
+    c_row.date = Date{2024, 6, 15};
+    c_row.begin_sec = 34200;
+    c_row.open = 4000.5;
+
+    MimicBarDateCpp cpp_row;
+    cpp_row.date = Date{2024, 6, 15};
+    cpp_row.begin_sec = 34200;
+    cpp_row.open = 4000.5;
+
+    EXPECT_EQ(std::memcmp(&c_row, &cpp_row, sizeof(c_row)), 0);
+    EXPECT_EQ(c_row.date, cpp_row.date);
+    EXPECT_EQ(cpp_row.date, (Date{2024, 6, 15}));
 }
 
 TEST_F(DateTest, MimicTickLayoutIsByteIdenticalToCStruct) {

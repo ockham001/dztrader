@@ -93,11 +93,6 @@ template <typename D>
 struct CanSubAssignDuration<D, std::void_t<decltype(std::declval<Time&>() -= std::declval<D>())>>
     : std::true_type {};
 
-// ---------------------------------------------------------------------------
-// 互转 / 混合比较 / 裸整数算术拒绝项（#658 AC）同样用 detection idiom 固化。
-// 拒绝项不是靠「没写测试」维持：表达式不良构就为 false，随重构立刻可回归。
-// ---------------------------------------------------------------------------
-
 }  // namespace
 
 // ============================================================
@@ -331,7 +326,9 @@ TEST_F(TimeTest, ImplicitConversionBothDirections) {
     EXPECT_EQ(dz, 34215);
     const Time back = dz;  // C -> C++ 隐式
     EXPECT_EQ(back, t);
-    EXPECT_EQ(round_trip(Time{dz}), t);
+    // 函数传参两个方向都无需 cast，且形参类型显式钉住（见 round_trip 注释）
+    EXPECT_EQ(round_trip<Time>(dz), t);
+    EXPECT_EQ(round_trip<DzTime>(t), 34215);
 }
 
 TEST_F(TimeTest, WritesIntoShmFieldWithoutCast) {
@@ -632,7 +629,7 @@ TEST_F(TimeTest, BareIntegerArithmeticIsRejected) {
 // ---------------------------------------------------------------------------
 // 一元运算同样会经 `operator DzTime` 静默退化成内建 int 运算，且比二元更隐蔽：
 // `Time a = -t;` 先取负再隐式构造回 Time，得到**越界**值（违反 0..86399 不变量）。
-// `!t` 有意保留——真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+// `!t` 有意保留——真值化是固有残留风险，权威说明见 time.h 同名护栏。
 // ---------------------------------------------------------------------------
 TEST_F(TimeTest, UnaryOperatorsAreRejected) {
     static_assert(!CanUnaryMinus<Time>::value);

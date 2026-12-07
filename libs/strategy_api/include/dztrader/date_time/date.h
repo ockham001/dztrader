@@ -420,7 +420,8 @@ public:
 
     // 一元运算同样会经 `operator DzDate` 静默退化成内建 `int` 运算（`Date d = -x;`）。
     // 只封接受 Date 自身的那一版，`-std::chrono::days{3}` 等真实 duration 取负不受影响。
-    // `!d` 有意保留：真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+    // `!d` 有意保留（真值化是固有残留风险，ADR 0075 Consequences 第 2 条，权威说明在
+    // time.h 同名护栏处）。
     friend Date operator-(const Date&) = delete;
     friend Date operator+(const Date&) = delete;
     friend Date operator~(const Date&) = delete;

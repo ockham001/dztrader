@@ -248,8 +248,10 @@ public:
     // 模板封死——一条声明覆盖全部非 duration 类型，比逐个具体重载更彻底（后者要 20+ 条
     // 声明，且 `int64_t` / `uint32_t` 实参仍会漏）。
     //
-    // 例外两处：`Time - Time` 是合法差值（返回 duration，见上方 operator-），故 (Time, T)
-    // 方向的 `-` 不封 Time；`std::ostream << Time` 是合法输出，故反向 `<<` 放行 ostream 家族。
+    // 例外两处：
+    // 1) `Time - Time` 是合法差值（返回 duration，见上方 operator-）。`Time` 出现左右任一侧
+    //    都可能命中它，故两个方向的 `-` 模板都加 `!is_same_v<T, Time>`；
+    // 2) `std::ostream << Time` 是合法输出，故反向 `<<` 放行 ostream 家族。
     template <class T>
         requires(!details::ChronoDuration<T>)
     friend Time operator+(const Time&, const T&) = delete;
@@ -317,6 +319,7 @@ public:
     // 本类型的 0..86399 不变量，把 ADR 0075 决策 8「只有 shm 承载坏位模式」的前提破掉）。
     // 只封接受 Time 自身的那一版，`-std::chrono::seconds{5}` 等真实 duration 取负不受影响。
     // `!t` 有意保留：真值化是双向隐式的固有残留风险（ADR 0075 Consequences 第 2 条）。
+    // 这是本仓对该残留风险的唯一详述处，`Date` 与两个测试文件只引用不重述。
     friend Time operator-(const Time&) = delete;
     friend Time operator+(const Time&) = delete;
     friend Time operator~(const Time&) = delete;
