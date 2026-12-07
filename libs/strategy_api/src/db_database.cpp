@@ -173,22 +173,6 @@ IngestDbCache& ingest_db_cache() {
     return cache;
 }
 
-/// 旧「默认库」入口（`dz_db_open_default`）的打开尝试计数（测试观测钩子）。
-///
-/// #648 起该入口只是「空句柄 + 立即打开交易域」的薄包装——内部实现收敛到
-/// `dz_db_open_lazy()` 的句柄：**不再有进程级 `db::Database` 入口缓存**，也没有第二套
-/// 打开逻辑。每次调用都是一次真实打开尝试（含失败），计数只供既有用例断言
-/// 「`dz_init` 没有提前建立默认查询库」。入口本身随 #649 删除。
-struct DefaultDbEntryStats {
-    std::mutex mutex;
-    uint64_t open_attempts = 0;
-};
-
-DefaultDbEntryStats& default_db_entry_stats() {
-    static DefaultDbEntryStats stats;
-    return stats;
-}
-
 /// 只用 schema 业务键做过滤（`date` 列是 TEXT `YYYYMMDD`，与锚点日同表示）
 void add_date_filter(db::Filter* filter, DzDate date) {
     const std::string day = format_trading_day(date);
@@ -300,7 +284,7 @@ std::unique_ptr<DzDatabase> db_open_readonly(const std::string& path) {
     return handle;
 }
 
-std::unique_ptr<DzDatabase> db_open_lazy_handle() { return std::make_unique<DzDatabase>(); }
+std::unique_ptr<DzDatabase> db_open_handle() { return std::make_unique<DzDatabase>(); }
 
 db::Session& trade_session(DzDatabase& handle) {
     return require_domain_session(handle.trade, "trade", trade_db_path, db::td_schemas());
@@ -309,32 +293,6 @@ db::Session& trade_session(DzDatabase& handle) {
 db::Session& market_session(DzDatabase& handle) {
     return require_domain_session(
         handle.market, "market", [] { return paths::market_db().string(); }, db::market_schemas());
-}
-
-std::unique_ptr<DzDatabase> default_db_handle() {
-    DefaultDbEntryStats& stats = default_db_entry_stats();
-    {
-        const std::lock_guard<std::mutex> lock(stats.mutex);
-        ++stats.open_attempts;  // 真实打开尝试次数, 失败也计入
-    }
-    std::unique_ptr<DzDatabase> handle = db_open_lazy_handle();
-    // 保留旧入口的**可观察语义**：打开时就绑定交易库（库不存在/不可读 → 本次调用即失败,
-    // 而不是拖到首次查询）。迁移期已无生产调用点（策略框架改用 `dz_db_open_lazy`），
-    // 入口随 #649 删除。
-    (void)trade_session(*handle);
-    return handle;
-}
-
-void reset_default_db_open_attempts_for_test() {
-    DefaultDbEntryStats& stats = default_db_entry_stats();
-    const std::lock_guard<std::mutex> lock(stats.mutex);
-    stats.open_attempts = 0;
-}
-
-uint64_t default_db_open_attempts_for_test() {
-    DefaultDbEntryStats& stats = default_db_entry_stats();
-    const std::lock_guard<std::mutex> lock(stats.mutex);
-    return stats.open_attempts;
 }
 
 IngestDbAcquire acquire_ingest_db(const std::string& path) {

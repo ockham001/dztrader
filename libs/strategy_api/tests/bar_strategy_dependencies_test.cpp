@@ -80,8 +80,8 @@ protected:
             dztrader::strategy_api_internal::upsert_instruments(*session, records, "test_gateway");
         }
 
-        db_ = dz_db_open_lazy();
-        ASSERT_NE(nullptr, db_) << "dz_db_open_lazy failed: " << dz_errmsg();
+        db_ = dz_db_open();
+        ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
     }
 
     void TearDown() override {

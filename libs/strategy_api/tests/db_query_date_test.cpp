@@ -73,7 +73,7 @@ protected:
         insert_account(db, "A", "20260902", 2);
         insert_account(db, "B", "20260901", 3);
 
-        db_ = dz_db_open_lazy();
+        db_ = dz_db_open();
         ASSERT_NE(nullptr, db_) << dz_errmsg();
     }
 
