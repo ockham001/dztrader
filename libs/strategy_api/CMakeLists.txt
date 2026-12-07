@@ -305,6 +305,44 @@ foreach(bench ${DZ_BAR_STRATEGY_BENCH_FRAMEWORK})
 endforeach()
 
 # ============================================================
+# Time 文本化/解析对比基准 (#659, ADR 0075「性能护栏」): perf 标签, report-only
+#
+# 对照「我们 vs 标准库」的同形态路径：格式化 `Time::to_string` vs `std::vformat`（运行时
+# 格式串）、解析 `Time::from_string` vs `std::chrono::parse`（流式 API）。只报告数值、
+# 不做阈值断言, 与上面六个 perf 基准同口径 (LABELS perf + RUN_SERIAL, 不进默认 fast 门禁)。
+#
+# `std::chrono::parse` 是 C++20 <chrono> 的解析设施：libstdc++ 到 GCC 14 才实现（GCC 13
+# 的 bits/chrono_io.h 里 from_stream 还是 TODO, 只有格式化）, 本仓 Linux 钉 GCC 13、Windows
+# 是 MSVC。故用 check_cxx_source_compiles 探测真实的 API 表达式（不靠编译器版本宏）并传
+# -DDZ_HAS_CHRONO_PARSE：不支持时基准照常构建运行、只是标准库解析半边不打印。**不静默换成
+# `std::get_time`**——那是 `std::tm` + locale 的另一条路径, 与 `string_view` 解析不可比,
+# #659 明确排除；也不因此跳过整个基准（格式化半边在 GCC 13 起即完整可用）。
+# ============================================================
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles([=[
+#include <chrono>
+#include <sstream>
+int main() {
+    std::istringstream stream{"093015"};
+    std::chrono::seconds parsed{};
+    stream >> std::chrono::parse("%H%M%S", parsed);
+    return parsed.count() == 34215 ? 0 : 1;
+}
+]=] DZ_HAS_CHRONO_PARSE)
+message(STATUS "bench_time_format_parse: std::chrono::parse available = ${DZ_HAS_CHRONO_PARSE}")
+add_executable(bench_time_format_parse tests/bench_time_format_parse.cpp)
+target_link_libraries(bench_time_format_parse PRIVATE strategy_api_headers)
+set_target_properties(bench_time_format_parse PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${DZ_TESTS_DIR}
+)
+# 探测结果转成 0/1 传给源码里的 #if（源码侧缺这个宏会 #error, 不允许静默降级）
+target_compile_definitions(bench_time_format_parse PRIVATE
+    DZ_HAS_CHRONO_PARSE=$<BOOL:${DZ_HAS_CHRONO_PARSE}>)
+add_test(NAME bench_time_format_parse COMMAND bench_time_format_parse)
+# RUN_SERIAL: 同 BarPerfBench——p99 基准不能与其它进程并行 (test.sh 默认并行度 4)
+set_tests_properties(bench_time_format_parse PROPERTIES LABELS perf RUN_SERIAL TRUE)
+
+# ============================================================
 # 「仅凭 SDK include 路径可编译」双模检查 (#154, ADR 0026 决策 6)
 #
 # builtin 探针只链 strategy_api_headers 也能编译 + 运行, 即证明外部策略作者把 SDK 的
