@@ -10,73 +10,75 @@
 
 namespace dztrader {
 
+/**
+ * @brief 日内时间：距午夜秒数（墙钟秒，0..86399）
+ *
+ * 精度口径是**秒**，与 shm 侧的 `DzTime` 同语义；亚秒能力属于通用日期时间库
+ * `DateTime`，不在本基本类型上（ADR 0075 决策 1、6）。与 `DzTime` 的双向隐式互转
+ * 属于后续票，本类型当前不提供。
+ *
+ * 裸 `int32_t` 构造**不校验且 noexcept**：shm 边界必须能承载任意位模式（如
+ * `parse_ctp_time` 的哨兵 `-1`），校验职责归唯一命名工厂
+ * `from_seconds_since_midnight()`（ADR 0075 决策 8）。
+ */
 class Time {
     using Parser = details::DateTimeParser;
 
 public:
     constexpr Time() = default;
 
-    constexpr explicit Time(int32_t millisecs_since_midnight) noexcept
-        : duration_(millisecs_since_midnight) {}
+    /// @brief 裸秒值构造：不校验、noexcept（承载 shm 哨兵；校验入口见
+    /// from_seconds_since_midnight）
+    constexpr explicit Time(int32_t secs_since_midnight) noexcept
+        : secs_(secs_since_midnight) {}
 
-    constexpr Time(int32_t h, int32_t m, int32_t s = 0, int32_t ms = 0) noexcept
-        : duration_{static_cast<int32_t>((static_cast<int64_t>(h) * MSECS_PER_HOUR) +
-                                         (static_cast<int64_t>(m) * MSECS_PER_MIN) +
-                                         (static_cast<int64_t>(s) * MSECS_PER_SEC) +
-                                         static_cast<int64_t>(ms))} {}
+    /// @brief 时/分/秒构造（不校验，如需校验用 from_hh_mm_ss）
+    constexpr Time(int32_t h, int32_t m, int32_t s = 0) noexcept
+        : secs_{static_cast<int32_t>((static_cast<int64_t>(h) * SECS_PER_HOUR) +
+                                     (static_cast<int64_t>(m) * SECS_PER_MIN) + s)} {}
 
+    /// @brief chrono 时/分/秒构造（不校验，如需校验用 from_hh_mm_ss）
     constexpr Time(std::chrono::hours h,
                    std::chrono::minutes m,
-                   std::chrono::seconds s = std::chrono::seconds{0},
-                   std::chrono::milliseconds ms = std::chrono::milliseconds{0}) noexcept
+                   std::chrono::seconds s = std::chrono::seconds{0}) noexcept
         : Time(static_cast<int32_t>(h.count()),
                static_cast<int32_t>(m.count()),
-               static_cast<int32_t>(s.count()),
-               static_cast<int32_t>(ms.count())) {}
+               static_cast<int32_t>(s.count())) {}
 
+    /// @brief 由 hh_mm_ss 构造（亚秒精度的时长编译期拒绝）
     template <class Rep, class Period>
+        requires(std::ratio_less_equal_v<std::ratio<1>, Period>)
     constexpr Time(  // NOLINT
         const std::chrono::hh_mm_ss<std::chrono::duration<Rep, Period>>& hms) noexcept
-        : duration_{static_cast<int32_t>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(hms.to_duration()).count())} {}
+        : secs_{static_cast<int32_t>(
+              std::chrono::duration_cast<std::chrono::seconds>(hms.to_duration()).count())} {}
 
     //
 
-    [[nodiscard]] constexpr int32_t hour() const noexcept { return duration_ / MSECS_PER_HOUR; }
+    [[nodiscard]] constexpr int32_t hour() const noexcept { return secs_ / SECS_PER_HOUR; }
 
     [[nodiscard]] constexpr int32_t minute() const noexcept {
-        return (duration_ % MSECS_PER_HOUR) / MSECS_PER_MIN;
+        return (secs_ % SECS_PER_HOUR) / SECS_PER_MIN;
     }
 
-    [[nodiscard]] constexpr int32_t second() const noexcept {
-        return (duration_ / MSECS_PER_SEC) % SECS_PER_MIN;
-    }
-
-    [[nodiscard]] constexpr int32_t millisec() const noexcept { return duration_ % MSECS_PER_SEC; }
-
-    [[nodiscard]] constexpr std::chrono::milliseconds subsecond() const noexcept {
-        return std::chrono::milliseconds{millisec()};
-    }
+    [[nodiscard]] constexpr int32_t second() const noexcept { return secs_ % SECS_PER_MIN; }
 
     //
 
-    template <details::CoarseTimeDuration DurationType = std::chrono::milliseconds>
+    template <details::CoarseTimeDuration DurationType = std::chrono::seconds>
     [[nodiscard]] constexpr DurationType time_since_midnight() const noexcept {
-        return std::chrono::duration_cast<DurationType>(std::chrono::milliseconds{duration_});
+        return std::chrono::duration_cast<DurationType>(std::chrono::seconds{secs_});
     }
 
-    [[nodiscard]] constexpr int32_t millisecs_since_midnight() const noexcept { return duration_; }
-
-    [[nodiscard]] constexpr int32_t seconds_since_midnight() const noexcept {
-        return duration_ / MSECS_PER_SEC;
-    }
+    /// @brief 距午夜秒数（命名与 DateTime 的同名访问器一致）
+    [[nodiscard]] constexpr int32_t seconds_since_midnight() const noexcept { return secs_; }
 
     [[nodiscard]] constexpr int32_t minutes_since_midnight() const noexcept {
-        return duration_ / MSECS_PER_MIN;
+        return secs_ / SECS_PER_MIN;
     }
 
     [[nodiscard]] constexpr int32_t hours_since_midnight() const noexcept {
-        return duration_ / MSECS_PER_HOUR;
+        return secs_ / SECS_PER_HOUR;
     }
 
     //
@@ -93,83 +95,84 @@ public:
         return (*this) + std::chrono::seconds{s};
     }
 
-    [[nodiscard]] constexpr Time add_millisecs(int32_t ms) const noexcept {
-        return (*this) + std::chrono::milliseconds{ms};
-    }
-
     [[nodiscard]] constexpr int32_t hours_to(const Time& other) const noexcept {
-        return millisecs_to(other) / MSECS_PER_HOUR;
+        return seconds_to(other) / SECS_PER_HOUR;
     }
 
     [[nodiscard]] constexpr int32_t minutes_to(const Time& other) const noexcept {
-        return millisecs_to(other) / MSECS_PER_MIN;
+        return seconds_to(other) / SECS_PER_MIN;
     }
 
     [[nodiscard]] constexpr int32_t seconds_to(const Time& other) const noexcept {
-        return millisecs_to(other) / MSECS_PER_SEC;
+        return other.secs_ - secs_;
     }
 
-    [[nodiscard]] constexpr int32_t millisecs_to(const Time& other) const noexcept {
-        return other.duration_ - duration_;
-    }
-
+    /// @brief 按格式串输出（`%S` 恒输出整数秒；亚秒格式化请用 DateTime）
     template <typename StringType = std::string>
-    [[nodiscard]] StringType to_string(std::string_view fmt = DEFAULT_FORMAT,
-                                       int32_t fraction = DEFAULT_FRACTION) const {
-        using Formatter = details::DateTimeFormatter<StringType, std::chrono::milliseconds>;
-        return Formatter{
-            .hour = hour(), .minute = minute(), .second = second(), .subsecond = subsecond()}
-            .format(fmt, fraction);
+    [[nodiscard]] StringType to_string(std::string_view fmt = DEFAULT_FORMAT) const {
+        // 秒精度类型没有子秒分量：subsecond 保持 nullopt，%S/%T 恒输出整数秒。
+        using Formatter = details::DateTimeFormatter<StringType, std::chrono::nanoseconds>;
+        return Formatter{.hour = hour(), .minute = minute(), .second = second()}.format(fmt, 0);
     }
 
     //
 
+    /**
+     * @brief 按格式串解析（只接受整秒；带小数部分抛 std::invalid_argument）
+     * @throw std::invalid_argument 格式串/输入不匹配、缺时间分量，或输入含小数秒
+     * @throw std::out_of_range 时/分/秒越界
+     */
     static Time from_string(std::string_view str, std::string_view fmt = DEFAULT_FORMAT) {
         auto fields = Parser::parse(str, fmt);
-        // 至少有一个时间分量（时、分、秒、子秒）被解析
-        if (!fields.hour && !fields.minute && !fields.second && !fields.subsecond) {
+        // 秒精度类型不承载亚秒：小数部分必须显式拒绝，不能静默截断（ADR 0075 决策 6）
+        if (fields.subsecond) {
+            throw std::invalid_argument("time fraction is not supported");
+        }
+        // 至少有一个时间分量（时、分、秒）被解析
+        if (!fields.hour && !fields.minute && !fields.second) {
             throw std::invalid_argument("no time components provided");
         }
         Parser::check_hh_mm_ss(fields);
 
         return Time::from_hh_mm_ss(fields.hour.value_or(std::chrono::hours{0}),
                                    fields.minute.value_or(std::chrono::minutes{0}),
-                                   fields.second.value_or(std::chrono::seconds{0}),
-                                   std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       fields.subsecond.value_or(std::chrono::nanoseconds{0})));
+                                   fields.second.value_or(std::chrono::seconds{0}));
     }
 
-    static constexpr Time from_hh_mm_ss(int32_t h, int32_t m, int32_t s = 0, int32_t ms = 0) {
-        if (is_valid(h, m, s, ms)) [[likely]] {
-            return {h, m, s, ms};
+    /// @brief 校验后的时/分/秒构造（越界抛 std::invalid_argument）
+    static constexpr Time from_hh_mm_ss(int32_t h, int32_t m, int32_t s = 0) {
+        if (is_valid(h, m, s)) [[likely]] {
+            return {h, m, s};
         } else [[unlikely]] {
             throw std::invalid_argument("invalid time");
         }
     }
 
+    /// @brief 校验后的 chrono 时/分/秒构造（越界抛 std::invalid_argument）
     static constexpr Time from_hh_mm_ss(std::chrono::hours h,
                                         std::chrono::minutes m,
-                                        std::chrono::seconds s = std::chrono::seconds{0},
-                                        std::chrono::milliseconds ms = std::chrono::milliseconds{
-                                            0}) {
+                                        std::chrono::seconds s = std::chrono::seconds{0}) {
         return from_hh_mm_ss(static_cast<int32_t>(h.count()), static_cast<int32_t>(m.count()),
-                             static_cast<int32_t>(s.count()), static_cast<int32_t>(ms.count()));
+                             static_cast<int32_t>(s.count()));
     }
 
+    /// @brief 校验后的 hh_mm_ss 构造（亚秒精度的时长编译期拒绝；越界抛 std::invalid_argument）
     template <class Rep, class Period>
+        requires(std::ratio_less_equal_v<std::ratio<1>, Period>)
     static constexpr Time from_hh_mm_ss(
         const std::chrono::hh_mm_ss<std::chrono::duration<Rep, Period>>& hms) {
-        const int32_t ms_since_midnight = static_cast<int32_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(hms.to_duration()).count());
-        if (!is_valid(ms_since_midnight)) [[unlikely]] {
+        const int32_t secs_since_midnight = static_cast<int32_t>(
+            std::chrono::duration_cast<std::chrono::seconds>(hms.to_duration()).count());
+        if (!is_valid(secs_since_midnight)) [[unlikely]] {
             throw std::invalid_argument("invalid time");
         }
-        return Time{ms_since_midnight};
+        return Time{secs_since_midnight};
     }
 
-    static constexpr Time from_millisecs_since_midnight(int32_t millisecs) {
-        if (is_valid(millisecs)) [[likely]] {
-            return Time{millisecs};
+    /// @brief 唯一带校验的秒值填充入口（越界抛 std::invalid_argument）
+    static constexpr Time from_seconds_since_midnight(int32_t secs) {
+        if (is_valid(secs)) [[likely]] {
+            return Time{secs};
         } else [[unlikely]] {
             throw std::invalid_argument("invalid time");
         }
@@ -178,11 +181,11 @@ public:
     friend constexpr bool operator==(const Time&, const Time&) = default;
     friend constexpr auto operator<=>(const Time&, const Time&) = default;
 
-    template <details::CoarseTimeDuration DurationType>
+    template <details::WholeSecondDuration DurationType>
     constexpr Time operator+(const DurationType& duration) const noexcept {
-        const std::chrono::milliseconds total = std::chrono::milliseconds{duration_} + duration;
+        const std::chrono::seconds total = std::chrono::seconds{secs_} + duration;
         const auto days = std::chrono::floor<std::chrono::days>(total);
-        const std::chrono::milliseconds new_dur = total - days;
+        const std::chrono::seconds new_dur = total - days;
         return Time{static_cast<int32_t>(new_dur.count())};
     }
 
@@ -203,42 +206,33 @@ public:
         return *this;
     }
 
-    template <details::CoarseTimeDuration DurationType = std::chrono::milliseconds>
+    /// @brief 两个时刻的差值（显式 duration；默认秒）
+    template <details::CoarseTimeDuration DurationType = std::chrono::seconds>
     constexpr DurationType operator-(const Time& rhs) const noexcept {
-        return std::chrono::duration_cast<DurationType>(
-            std::chrono::milliseconds{duration_ - rhs.duration_});
+        return std::chrono::duration_cast<DurationType>(std::chrono::seconds{secs_ - rhs.secs_});
     }
 
     friend std::ostream& operator<<(std::ostream& os, const Time& t) { return os << t.to_string(); }
 
 private:
-    static constexpr bool is_valid(int32_t h, int32_t m, int32_t s, int32_t ms) noexcept {
-        return (
-            static_cast<uint32_t>(h) < HOURS_PER_DAY && static_cast<uint32_t>(m) < MINS_PER_HOUR &&
-            static_cast<uint32_t>(s) < SECS_PER_MIN && static_cast<uint32_t>(ms) < MSECS_PER_SEC);
+    static constexpr bool is_valid(int32_t h, int32_t m, int32_t s) noexcept {
+        return static_cast<uint32_t>(h) < HOURS_PER_DAY &&
+               static_cast<uint32_t>(m) < MINS_PER_HOUR && static_cast<uint32_t>(s) < SECS_PER_MIN;
     }
 
-    static constexpr bool is_valid(int32_t millisecs_since_midnight) noexcept {
-        return millisecs_since_midnight >= 0 && millisecs_since_midnight < MSECS_PER_DAY;
+    static constexpr bool is_valid(int32_t secs_since_midnight) noexcept {
+        return secs_since_midnight >= 0 && secs_since_midnight < SECS_PER_DAY;
     }
 
     static constexpr char DEFAULT_FORMAT[] = "%H:%M:%S";
-    static constexpr int32_t DEFAULT_FRACTION = -1;
 
-    static constexpr int32_t HOURS_PER_DAY = 24;
     static constexpr int32_t SECS_PER_MIN = std::chrono::minutes::period::num;
     static constexpr int32_t SECS_PER_HOUR = std::chrono::hours::period::num;
     static constexpr int32_t SECS_PER_DAY = std::chrono::days::period::num;
+    static constexpr int32_t HOURS_PER_DAY = SECS_PER_DAY / SECS_PER_HOUR;
+    static constexpr int32_t MINS_PER_HOUR = SECS_PER_HOUR / SECS_PER_MIN;
 
-    static constexpr int32_t MINS_PER_HOUR =
-        std::ratio_divide<std::chrono::hours::period, std::chrono::minutes::period>::num;
-
-    static constexpr int32_t MSECS_PER_SEC = std::chrono::milliseconds::period::den;
-    static constexpr int32_t MSECS_PER_MIN = SECS_PER_MIN * MSECS_PER_SEC;
-    static constexpr int32_t MSECS_PER_HOUR = SECS_PER_HOUR * MSECS_PER_SEC;
-    static constexpr int32_t MSECS_PER_DAY = SECS_PER_DAY * MSECS_PER_SEC;
-
-    int32_t duration_ = 0;  ///< 距离午夜以来的毫秒数
+    int32_t secs_ = 0;  ///< 距离午夜以来的秒数（语义同 DzTime）
 };
 }  // namespace dztrader
 

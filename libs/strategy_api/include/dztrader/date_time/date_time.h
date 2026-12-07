@@ -41,9 +41,14 @@ public:
 
     [[nodiscard]] constexpr Date date() const noexcept { return Date{days_since_epoch()}; }
 
+    /// @brief 当天时间，截断到秒精度
+    /// @note 秒精度 `Time` 必然丢弃亚秒，截断口径为 `std::chrono::floor`（向负无穷），
+    ///       与 `DateTime` 既有精度访问器一致；`12:30:45.9` 得 `12:30:45`，不进位。
+    ///       需要亚秒时改用 `hh_mm_ss()` / `subseconds()`。
     [[nodiscard]] constexpr Time time() const noexcept {
-        return Time{
-            static_cast<int32_t>(duration_since_midnight<std::chrono::milliseconds>().count())};
+        return Time{static_cast<int32_t>(std::chrono::floor<std::chrono::seconds>(
+                                             duration_since_midnight<std::chrono::nanoseconds>())
+                                             .count())};
     }
 
     [[nodiscard]] constexpr int32_t year() const noexcept {

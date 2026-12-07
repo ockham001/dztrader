@@ -85,10 +85,37 @@ TEST_F(DateTimeTest, ConstructorFromYMDAndHMS) {
 
 TEST_F(DateTimeTest, DateAndTime) {
     Date d{2024, 6, 15};
-    Time t{14, 30, 45, 123};
+    Time t{14, 30, 45};
     DateTime dt{d, t};
     EXPECT_EQ(dt.date(), d);
     EXPECT_EQ(dt.time(), t);
+}
+
+TEST_F(DateTimeTest, TimeAccessorTruncatesSubsecond) {
+    // 秒精度 Time 必然丢弃亚秒；口径是 floor（向负无穷），.9 不进位到下一秒。
+    DateTime dt = DateTime::from_ymd_hms(2024, 6, 15, 12, 30, 45, 900);
+    EXPECT_EQ(dt.time(), (Time{12, 30, 45}));
+    EXPECT_EQ(dt.time().seconds_since_midnight(), 45045);
+    EXPECT_EQ(dt.millisec(), 900);  // DateTime 自身的亚秒精度不受影响
+}
+
+TEST_F(DateTimeTest, TimeAccessorKeepsWholeSecond) {
+    DateTime dt = DateTime::from_ymd_hms(2024, 6, 15, 0, 0, 0, 0);
+    EXPECT_EQ(dt.time(), (Time{0, 0, 0}));
+}
+
+TEST_F(DateTimeTest, TimeAccessorFloorOnEntireDay) {
+    // 23:59:59.999 仍是当天 23:59:59，floor 不会进位到次日 00:00:00。
+    DateTime dt = DateTime::from_ymd_hms(2024, 6, 15, 23, 59, 59, 999);
+    EXPECT_EQ(dt.time(), (Time{23, 59, 59}));
+    EXPECT_EQ(dt.day(), 15);
+}
+
+TEST_F(DateTimeTest, TimeAccessorPreEpoch) {
+    // 纪元前 1ns 属于 1969-12-31 23:59:59.999999999：floor 口径下仍是 23:59:59，
+    // 不会因向零截断或进位落到 00:00:00。
+    DateTime dt{-1};
+    EXPECT_EQ(dt.time(), (Time{23, 59, 59}));
 }
 
 TEST_F(DateTimeTest, YearMonthDayWeekday) {
@@ -141,13 +168,13 @@ TEST_F(DateTimeTest, SinceEpochVarious) {
 }
 
 TEST_F(DateTimeTest, SinceMidnightVarious) {
-    DateTime dt{Date{2024, 1, 1}, Time{1, 30, 15, 500}};
+    DateTime dt{Date{2024, 1, 1}, Time{1, 30, 15}};
     EXPECT_EQ(dt.hours_since_midnight(), 1);
     EXPECT_EQ(dt.minutes_since_midnight(), 90);
     EXPECT_EQ(dt.seconds_since_midnight(), 5415);
-    EXPECT_EQ(dt.millisecs_since_midnight(), 5415500);
-    EXPECT_EQ(dt.microsecs_since_midnight(), 5415500000LL);
-    EXPECT_EQ(dt.nanosecs_since_midnight(), 5415500000000LL);
+    EXPECT_EQ(dt.millisecs_since_midnight(), 5415000);
+    EXPECT_EQ(dt.microsecs_since_midnight(), 5415000000LL);
+    EXPECT_EQ(dt.nanosecs_since_midnight(), 5415000000000LL);
 }
 
 TEST_F(DateTimeTest, NegativeNanosecondDecomposition) {
@@ -484,14 +511,14 @@ TEST_F(DateTimeTest, SystemToLocalRoundTrip) {
 // 通过模板参数暴露注入点（date_time.h），以下用例注入失败实现，直接执行生产
 // fallback 分支并与正常路径交叉比对（正常路径是独立实现，不是测试内复刻）。
 TEST_F(DateTimeTest, SystemToLocalFallbackMatchesNormalPath) {
-    DateTime sys{Date{2024, 6, 15}, Time{12, 30, 45, 500}};
+    DateTime sys{Date{2024, 6, 15}, Time{12, 30, 45}};
     const auto normal = DateTime::system_to_local(sys);
     const auto fallback = DateTime::system_to_local<always_failing_local_time>(sys);
     EXPECT_EQ(normal.nanosecs_since_epoch(), fallback.nanosecs_since_epoch());
 }
 
 TEST_F(DateTimeTest, LocalToSystemFallbackMatchesNormalPath) {
-    DateTime local{Date{2024, 6, 15}, Time{12, 30, 45, 500}};
+    DateTime local{Date{2024, 6, 15}, Time{12, 30, 45}};
     const auto normal = DateTime::local_to_system(local);
     const auto fallback = DateTime::local_to_system<always_failing_mktime>(local);
     EXPECT_EQ(normal.nanosecs_since_epoch(), fallback.nanosecs_since_epoch());
