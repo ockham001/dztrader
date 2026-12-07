@@ -379,7 +379,8 @@ add_executable(dz_live_cli
     tools/live_frame_build.cpp
 )
 target_include_directories(dz_live_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-# 同时链交易库（place/cancel 走 td 帧）与行情库（quote 子命令用 CThostFtdcMdApi）
+# 同时链交易 API 库（place/cancel 走 td 帧）与行情 API 库（quote 子命令用 CThostFtdcMdApi）
+# 注：这里的「行情 API 库」是 CTP 第三方动态库，与数据库 `market.db`（行情库）无关——见 GLOSSARY「行情库」词条。
 target_link_libraries(dz_live_cli PRIVATE
     dzcore dzshm dzplatform_headers dztd_ctp_api dzmd_ctp_api
     spdlog::spdlog nlohmann_json::nlohmann_json

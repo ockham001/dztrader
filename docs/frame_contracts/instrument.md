@@ -7,7 +7,7 @@
 类型层真相源：`libs/marketstore/include/dztrader/marketstore/instruments.h`（`InstrumentRecord`，写端契约/行绑定）、
 `libs/marketstore/include/dztrader/marketstore/instrument_schema.h`（`instruments_schema()` 声明；`instruments` 表 15 列随 [ADR 0071](../adr/0071-instrument-schema-v2.md) 重建，归属行情存储层随 #646 落地）。总则见《帧契约：通用规则》。
 
-**实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；数据库句柄懒打开（#252 起）、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口），公开面收口为唯一无参入口 `dz_db_open()` 随 #649 落地（ADR 0074 决策 1）。
+**实现注记**：交易库文件名（`trade.db`）、平台自有 schema 声明与 master 建库/重建已随 #244 落地（旧 v5 迁移链删除）；`instruments` 表 15 列重建随 #626 落地（schema v2，ADR 0071）；数据库句柄懒打开（#252 起）、SDK DB 层私有化（`libs/strategy_api/src/db/`）与四类 `dz_db_query_*` 的 `date` 参数已随 #252 落地（当前平台侧不再依赖公共 DB 端口），公开面收口为唯一无参入口 `dz_db_open()` 随 #649 落地（ADR 0074 决策 1）。**`instruments` 表自 #646 起住在行情库（`market.db`）、不再属于交易库**：schema 声明/写端契约/建库门面归 `libs/marketstore`（`dzmarketstore`），`market.db` 由 master 启动期建库（#642，ADR 0073）。
 
 ## 1. 覆盖帧
 
@@ -15,12 +15,12 @@
 
 ## 2. 语义 / 数据流 / 路由
 
-**数据流**（无帧通路；数据在交易库，经 DB 查询）：
+**数据流**（无帧通路；数据在行情库，经 DB 查询）：
 
 ```
-登录（含重连重登）:  td 全量查合约 ─→ tdstore 落库交易库 trade.db 的 instruments 表   （不再广播合约帧）
+登录（含重连重登）:  td 全量查合约 ─→ marketstore 落库行情库 market.db 的 instruments 表   （不再广播合约帧）
 读数据:              策略 dz_db_query_instruments(db, instrument_id, fields)
-                      └─ SDK 内部 DB 层 → tdstore 投影查询 → DzResultSet
+                      └─ SDK 内部 DB 层 → marketstore 投影查询 → DzResultSet
 ```
 
 - **前端入口**：无（无帧通路，无 REST/WS 入口）。
@@ -233,8 +233,9 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 
 - **更新节奏**：合约数据只在**账户登录/重连**时全量查询并 upsert（见下条）；数据一律经
   `dz_db_query_instruments` 读取，完成观测点 = 目标行 `updated_at` 推进（重新查询可见）。
-- **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报经 tdstore upsert
-  交易库（同键覆盖、`updated_at` 每次推进）；`is_last` 时整批入队（#624 / ADR 0071 决策 5）。查询完成或失败
+- **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报经 marketstore upsert
+  行情库（同键覆盖、`updated_at` 每次推进）；`is_last` 时整批入队（#624 / ADR 0071 决策 5）。合约批次由 td 的
+  **行情写入者**独立落库（独立队列/线程/连接，#643 / ADR 0073 决策 6），与四张交易表的写入者分开。查询完成或失败
   驱动账户状态机（契约 account-status）。
 - **不响应** `QUERY_FULL_SNAPSHOT`（合约信息无快照协议；数据在库中随时可查）。
 
@@ -248,7 +249,10 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 4. 平今昨拆分由 AUTO 顺序表在 td 内解析（ADR 0069）；旧的独立拆分实现已删除（#581），无并行能力。
 5. SDK `.so` 分发形态的 PIC 缺口（独立待办）。
 6. 旧 dev 库清理：旧 `db/td.db`（含旧 schema 与按 td 进程分库的旧文件）**直接丢弃**，无迁移链（ADR 0041）；
-   交易库 `db/trade.db` 由主进程（master）建库/重建，子进程打开失败时等待重试或降级。
+   交易库 `db/trade.db` 与行情库 `db/market.db` 都由主进程（master）启动期建库；改名重建的权限按库分档——行情库
+   只有 master 能重建，交易库 master 建库 + td 侧幂等兜底（见 §13）。子进程打开失败时等待重试或降级。
+   `instruments` 表随 #646 迁出交易库后，交易库残留的旧同名表不会自动清理——`trade.db` 的 schema 版本升到 3
+   时触发一次整体重建从而清掉它（ADR 0073 决策 8）。
    清理旧网关库：`rm -f $DZTRADER_HOME/flow/*/*.db`（仅旧网关库 `.db`；`$DZTRADER_HOME/flow/<gw>/`
    下 CTP 流文件不动——不确定时先 `ls` 确认）。
 7. 第 2、3 条原为 `TODO(ctp-verify)` 代码标记，已随 #626 结案并移除（`grep -rn "TODO(ctp-verify)" apps libs` 应为空）。
@@ -259,11 +263,33 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 
 ## 13. 运维约束
 
-- **进程运行中禁止删除/替换/还原覆盖 `db/trade.db`**（`rm`、`mv` 覆盖、从备份 `cp` 回滚等）：写连接持有旧 inode
-  继续写已被替换的文件，而新读者打开的是新路径文件，两侧看到不同数据（裂脑），无自动收敛机制。
-  清库/还原/备份回滚必须停全部 td 与策略进程后操作。
-- **建库与升级次序**：交易库 schema（`PRAGMA user_version` = 2）**无迁移链**；版本不符/文件损坏时由 master
-  启动时把旧库改名保留并新建（`instruments` 数据不保留，登录时从柜台重查；旧 dev 库直接丢弃，ADR 0041 决策 5）。
+本契约的数据住在**行情库**（`$DZTRADER_HOME/db/market.db`），与**交易库**（`db/trade.db`）是两个文件、两条
+独立的故障域（ADR 0073）。下面是**双库口径**的运维约束——凡是同时提到两个库的条目，两库各自成立，不因另一个
+库健康而豁免。
+
+- **进程运行中禁止删除/替换/还原覆盖 `db/market.db` 或 `db/trade.db`**（`rm`、`mv` 覆盖、从备份 `cp` 回滚等）：
+  写连接持有旧 inode 继续写已被替换的文件，而新读者打开的是新路径文件，两侧看到不同数据（裂脑），无自动收敛机制。
+  清库/还原/备份回滚必须停全部 td 与策略进程后操作。**行情库是多写入者文件**（td 写合约字典、master 建库并播种
+  交易小节、将来的第三方数据提供商也写它），裂脑的代价比交易库更高。
+- **两个库都由 master 在启动期创建；改名重建的权限分档**：
+  - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、将来的第三方数据提供商
+    也写），任一写入者各自改名重建会让其他进程仍持旧 inode，即上一条的裂脑。dzweb 与 td 的行情侧**只探测不重建**
+    ——版本不符/文件缺失就按各自降级语义处理、等 master 重建后重连。
+  - **交易库：建库归 master，td 侧有幂等兜底。** 缺失即补建、版本不符/坏库改名保留后新建（ADR 0041 决策 5 /
+    ADR 0042 决策 3）——交易库只有一个写入者（td 交易写入者），没有多写入者裂脑问题。
+  - 两者都**不阻塞启动**：master 建库失败只记 ERROR 继续——平台整体起不来的代价远大于行情元数据缺失。
+- **建库与升级次序**：两个库都**无迁移链**（1.0.0 之前）；版本不符/文件损坏时由 master 启动时把旧库改名保留并新建
+  （`instruments` 数据不保留，登录时从柜台重查；旧 dev 库直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。当前版本：
+  行情库 `PRAGMA user_version` = 2（三张交易小节表 + `instruments`）、交易库 = 3（只剩四张账户交易表）。
   升级须先停全部 td 与策略进程，再启动新版本（master 先建库/重建，再启动 td 与策略）。
-- **新旧 td 不得混跑**：schema v1 → v2 无兼容义务——旧版进程与新版进程对库版本号/表结构预期不同，混跑会产生
-  不可信结果；升级必须先停旧进程再启新进程。
+- **两个库之间不得有跨库事务**：SQLite 的事务是单文件语义，跨文件 `COMMIT` 不原子（断电可能只有一个文件生效，
+  且不报错）。行情元数据与账户交易数据的一致性靠**各自库内的领域不变量**保证，不靠跨库原子性——写端本就是
+  两个独立的 `PersistWriter`（ADR 0073 决策 6）。
+- **跨库取数用独立连接，不用 `ATTACH`**：`ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名 `instruments`
+  时会静默读到旧值，不报错也不降级。dzweb 的列表读路径因此每请求各开一条只读连接（ADR 0073 决策 3）；
+  策略 SDK 经句柄的按域懒打开同样一个域一条连接（ADR 0074 决策 1）。
+- **新旧 td 不得混跑**：schema v1 → v2（`instruments` 15 列）与本次分库（交易库 v2 → v3、行情库从无到 v2）
+  都无兼容义务——旧版进程与新版进程对库版本号/表结构/文件位置的预期不同，混跑会产生不可信结果；升级必须先停
+  旧进程再启新进程。
+- **行情库默认是空表**：`sync_instruments` 默认 `false`（契约 td-config §2.2），新部署下 `market.db` 的库与表
+  一定存在、`instruments` 数据可以没有。所有消费方（含将来的数据存储进程）必须能处理空表，不得假设有数据。

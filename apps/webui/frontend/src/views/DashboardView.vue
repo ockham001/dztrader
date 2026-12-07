@@ -788,6 +788,17 @@ onUnmounted(() => {
             <span class="ds-alert__icon"><Icon name="Tips" :size="14" /></span>
             <span>{{ positionsStore.degradedText }}</span>
           </div>
+          <!-- 行情库不可用的**轻提示**（契约 rest §2.9.8）：只降精度、不降列表可用性。
+               中性色、常驻可见——它表达的是「精度可能有偏差」，不是「持仓数据出问题」。 -->
+          <div
+            v-if="positionsStore.marketHintText"
+            class="dashboard-pos-market-hint"
+            role="status"
+            data-test="position-market-hint"
+          >
+            <span class="ds-alert__icon"><Icon name="Tips" :size="14" /></span>
+            <span>{{ positionsStore.marketHintText }}</span>
+          </div>
           <!-- 未知态提示条（#358 AC2）：账户全集为空 = 无法确认持仓，不是「空仓」。
                中性色（不用 status 色族）：尚未配置账户也可能是初始态，染成告警色会让
                常绿告警失去意义（#358 拍板记录）。可见性靠措辞 + 面板级位置保证。 -->
@@ -1029,6 +1040,16 @@ onUnmounted(() => {
             >
               <span class="ds-alert__icon"><Icon name="Tips" :size="14" /></span>
               <span>{{ ordersStore.degradedText }}</span>
+            </div>
+            <!-- 行情库不可用的轻提示（契约 rest §2.9.8）：只降精度，列表照常 -->
+            <div
+              v-if="ordersStore.marketHintText"
+              class="dashboard-pos-market-hint"
+              role="status"
+              data-test="orders-market-hint"
+            >
+              <span class="ds-alert__icon"><Icon name="Tips" :size="14" /></span>
+              <span>{{ ordersStore.marketHintText }}</span>
             </div>
             <div
               v-if="orderPanelState === 'no-accounts'"

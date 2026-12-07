@@ -1,6 +1,6 @@
 # 帧契约：TD 数据同步
 
-本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema；`instruments` 表 v2 见 ADR 0071）与 ADR 0045（快照生命周期与准确性边界）。
+本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，四张账户交易表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
 
 **覆盖帧**：
 
@@ -197,7 +197,7 @@ SDK ingest 是**记录**水位的唯一消费方；dzweb 不维护记录水位�
 | 交易所套利 / 组合合约 | `product_class == DZ_PRODUCT_SPREAD` 的持仓行**不推帧、不落库**（DEBUG 日志），成交照常记录但不参与持仓统计；单腿是普通期货合约，照常增量。不支持组合动作（`ReqCombActionInsert`）与郑商所套利/套保确认（`ReqSpdApply` / `ReqHedgeCfm`）（ADR 0049） |
 | `PosiDirection` 为净持仓（`'1'`） | **跳过该行 + 记 WARN**，不产生持仓记录；**不按未知方向处置**（那会作废整轮快照→账户登录失败），也不静默归为多头。CTP 持仓查询实际按多/空返回，此值为死分支（ADR 0049） |
 | 交割 | **不支持**（不处理交割配对产生的持仓变化，遇则依赖次日登录基准吸收）（ADR 0049） |
-| 旧 dev 库 | 旧 schema 库（含旧 `td.db`）无迁移链、直接丢弃；`trade.db` 由 master 建库/重建 |
+| 旧 dev 库 | 旧 schema 库（含旧 `td.db`）无迁移链、直接丢弃；`trade.db` 与 `market.db` 都由 master 启动期建库（`trade.db` 的 td 侧兜底见《帧契约：合约信息》§13） |
 
 ## 8. dzweb 消费与镜像
 

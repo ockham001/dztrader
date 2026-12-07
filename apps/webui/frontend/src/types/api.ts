@@ -5,7 +5,7 @@ export type { BrokerFrontend, BrokerEntry, LogLine, MdConfigPayload, MdRtnConfig
 // 交易数据行/信封（契约 rest §2.9.2/§2.9.3/§2.9.8）：委托 + 成交行与两组响应信封同为生成物，
 // 前端不得手写重复类型。
 import type {
-  TdDirection, TdPositionEffect, TdPriceType, TdOrderStatus, TdDegradedReason,
+  TdDirection, TdPositionEffect, TdPriceType, TdOrderStatus, TdDegradedReason, TdMarketReason,
   TdOrderRow, TdTradeRow, TdPositionRow, TdOrderListResponse, TdOrderDegradedResponse,
   TdRecentPayload, TdRecentEvent,
   TdTradeListResponse, TdTradeDegradedResponse,
@@ -19,7 +19,7 @@ import type {
   TdState, TdStatusPayload,
 } from './generated'
 export type {
-  TdDirection, TdPositionEffect, TdPriceType, TdOrderStatus, TdDegradedReason,
+  TdDirection, TdPositionEffect, TdPriceType, TdOrderStatus, TdDegradedReason, TdMarketReason,
   TdOrderRow, TdTradeRow, TdPositionRow, TdOrderListResponse, TdOrderDegradedResponse,
   TdRecentPayload, TdRecentEvent,
   TdTradeListResponse, TdTradeDegradedResponse,
@@ -41,6 +41,9 @@ export type {
  * 生成物把 `available` 声明为 `boolean`（契约就是 bool），这里用交叉类型把它收窄成字面量，
  * 从而得到真正的判别联合：`response.available === false` 后可直接读 `reason`，=== true 分支
  * 里 `items` / `next_cursor` 均可用，无需 as 断言。
+ *
+ * 可用分支另有**可选**字段 `market_reason`（契约 rest §2.9.8）：行情库不可用只降精度，
+ * `price_decimals` 走价格兜底；它不是降级——`available` 仍是 true，列表照常渲染，只多一条轻提示。
  */
 export type TdOrdersResponse =
   | (TdOrderListResponse & { available: true })

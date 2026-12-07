@@ -129,6 +129,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 交易数据端点直查交易库（`$DZTRADER_HOME/db/trade.db`，ADR 0041/0043）：每请求独立只读连接、`busy_timeout` 200ms，游标分页、禁止 OFFSET 深翻页；dzweb 不保留委托/成交/持仓/资金记录镜像。端点分四类：只读直查（委托/成交/持仓/资金）、内存计数器（统计）、账户配置写与会话控制、交易动作（资金刷新 / 下单 / 撤单）——后两类转发 SHM 帧；不读任何记录镜像。
 
+**三个列表端点还要读行情库**（`$DZTRADER_HOME/db/market.db`）：委托 / 成交 / 持仓的价格小数位来自 `market.db.instruments.price_tick`（§2.9.6），因此每请求**再**开一条独立的行情库只读连接（`busy_timeout` 同样 200ms），不 `ATTACH`、不 JOIN（ADR 0073 决策 3/5）。行情库不可用是**精度降级**、不是功能降级（§2.9.8）：列表照常 `available:true`，只多一个可选字段 `market_reason`。资金端点不取 `price_tick`，不碰行情库。
+
 | 方法/路径 | 语义 | 帧/镜像联动 |
 |---|---|---|
 | GET `/api/td/orders` | 当日委托列表（在线账户 + 当前交易日，游标分页） | 直查交易库（§3） |
@@ -184,6 +186,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | available | bool | true = 交易库可读；false = 降级（此时响应只有 available 与 reason，§2.9.8） |
+| market_reason | string | **可选**；只在行情库不可用时出现（`price_decimals` 走兜底）。取值见 §2.9.8；与 `reason` 不同时出现 |
 | trading_day | string\|null | 当前交易日 "YYYYMMDD"（§2.9.1）；无在线账户时 null |
 | online_accounts | array\<string\> | 在线（Ready）账户集合；顺序不承诺 |
 | items | array\<object\> | 行对象（§2.9.3 / §2.9.4）；空数组 = 无数据 |
@@ -425,8 +428,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 #### 2.9.6 精度、排序键与 seq
 
 - 所有价格字段统一带显示精度（ADR 0043 决策 2 的精度语义适用于全部价格展示；委托行另有成交均价精度）。
-- **价格小数位（price_decimals）**：由合约 `instruments.price_tick` 推导——取最小整数 d ∈ [0, 8]，使 `price_tick × 10^d` 与最近整数之差 ≤ 1e-9（浮点安全，不做字符串猜测）。查不到合约或 `price_tick ≤ 0` 时，用**该行价格**（委托价 / 成交价 / 持仓均价）的最短十进制表示的小数位数兜底；仍无法确定时取 0。交易库不可用（WS 转发事件无法查合约）时同样走兜底。
+- **价格小数位（price_decimals）**：由合约 `instruments.price_tick` 推导——取最小整数 d ∈ [0, 8]，使 `price_tick × 10^d` 与最近整数之差 ≤ 1e-9（浮点安全，不做字符串猜测）。**该 `price_tick` 来自行情库（`market.db`）的 `instruments` 表，不来自交易库**（ADR 0073 决策 1/5）。查不到合约或 `price_tick ≤ 0` 时，用**该行价格**（委托价 / 成交价 / 持仓均价）的最短十进制表示的小数位数兜底；仍无法确定时取 0。**行情库不可用（缺失 / 版本不符 / 打开失败 / 繁忙）时同样走兜底**——这只是精度降级，列表照常返回 `available:true`（§2.9.8）。
   - 例：`price_tick` = 0.5 → 1；0.01 → 2；1 → 0；0.00001 → 5。成交均价小数位例：0.5 → 3；0.01 → 4；1 → 2；0.00001 → 6（封顶）。
+- **取价方式（两段式，不是 JOIN）**：先在交易库完成分页（不 JOIN），再对**当页出现的合约**（≤ 分页上限）批量查行情库的 `price_tick`。两库**各开一条独立的只读连接，不用 `ATTACH`**（ADR 0073 决策 3）：`ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名 `instruments` 时会静默读到旧值、不报错也不降级。
 - **成交均价小数位（avg_price_decimals，仅委托行）**：`clamp(price_decimals + 2, 2, 6)`。dzweb **不做字符串舍入**，只回原始数值与精度整数；前端用 `toFixed(price_decimals / avg_price_decimals)` 格式化（契约 webui-ws §5）。
 - **sort_key（仅委托 / 成交行）**：不透明字符串，满足三条性质：
   1. 同一查询作用域内（同一端点 + 同一 accounts + 同一交易日），items 按 sort_key **字符串降序**排列（首项最大），即列表顺序；
@@ -474,10 +478,23 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.9.8 降级
 
+读端点有两类降级，**故障域与后果都不同，原因码是两套、不复用**（ADR 0073 决策 7）：
+
+**一、交易库不可用 → 功能降级**（本节原有语义不变）
+
 - 读端点读交易库失败时统一回 **200** `{"available":false,"reason":<code>}`：响应只有 available 与 reason 两个键，不含 items / next_cursor / trading_day / online_accounts。
-- reason 取值：not_found（库文件不存在/尚未建库）、schema_mismatch（库版本不符）、open_failed（打开失败）、busy（200ms 内未取得读锁）、query_failed（查询执行失败）。
+- reason 取值：not_found（库文件不存在/尚未建库）、schema_mismatch（库版本不符）、open_failed（打开失败，含只读 / 无法打开）、busy（200ms 内未取得读锁）、query_failed（查询执行失败）。
 - 不使用 5xx、不阻塞 dzweb 单 IO 线程（ADR 0043）；前端按退避重试并展示统一降级提示（契约 webui-ws §5）。
 - 写端点不经交易库读取，不因交易库降级而失败；stats 的降级条件（计数器未就绪，reason=not_ready）见 §2.9.5，不适用本节。
+
+**二、行情库不可用 → 精度降级**（ADR 0073 决策 7）
+
+- **不是功能降级**：委托 / 成交 / 持仓列表**照常返回 `available:true` 与完整 items**（数据在交易库，完好），只有 `price_decimals` / `avg_price_decimals` 按 §2.9.6 的价格兜底。
+- 可用响应信封**新增可选字段 `market_reason`**，只在行情库不可用时出现，取值独立于上面的 `reason`：`not_found`（库文件不存在）、`schema_mismatch`（库版本不符）、`open_failed`（打开失败，含只读 / 无法打开）、`busy`（200ms 内未取得读锁）。**没有 `query_failed`**——行情库查询失败只让精度走兜底，不构成「行情库不可用」（合约表缺行、缺表按查不到处理）。
+- **为什么不复用 `reason`**：它的 description 就是「交易库读端点降级原因」，塞入行情库的值会让一个枚举承载两个库的语义，运维无法判断该修哪个库。
+- 哪些端点带该字段：`GET /api/td/orders`、`GET /api/td/trades`、`GET /api/td/positions`（三者都要取 `price_tick`）；资金端点无价格精度依赖，不出现该字段。stats 也不出现。
+- `market_reason` 与 `reason` **不同时出现**：前者只在 `available:true` 的信封上，后者只在 `available:false` 的降级体上。
+- 前端据 `market_reason` 显示**轻提示**（不整页报错、不清空列表、不进入退避重试），文案与交互见契约 webui-ws §5 第 13 条。
 
 #### 2.9.9 账户注册表读
 
@@ -847,7 +864,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **进程存在性与运行状态**：master 进程配置为真相源（契约 process）；REST 列表是投影。
 - **配置与状态数据**：进程镜像（MirrorStore）为投影，真相源为对应帧契约的 RTN。
 - **用户/安全**：DB 为真相源，变更经 `data_changed` 广播。
-- **交易数据**：交易库 `trade.db` 为唯一真相源，dzweb 只读直查（ADR 0043）；WS 交易事件是帧转发（不落记录镜像），不构成记录快照；§2.9 的 REST 读端点是记录基线的唯一查询通路。
+- **交易数据**：交易库 `trade.db` 是**账户交易数据**的唯一真相源（委托 / 成交 / 持仓 / 资金四表），dzweb 只读直查（ADR 0043）；**行情元数据**（合约字典 `instruments`）的唯一真相源是行情库 `market.db`（ADR 0073），列表的 `price_decimals` 由它派生（§2.9.6）。WS 交易事件是帧转发（不落记录镜像），不构成记录快照；§2.9 的 REST 读端点是记录基线的唯一查询通路。
 - **交易接口进程**：master 进程配置（`$DZTRADER_HOME/configs/dztraderd.json`，契约 process）为存在性唯一真相源；dzweb 的进程配置镜像与 §2.10 列表是投影。
 - **交易账户配置**：目标 td 网关的配置文件为真相源（契约 td-config §6）；dzweb 的配置镜像与账户注册表是投影（契约 td-config §5）。
 
@@ -863,6 +880,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 删除接口前前端先确认该卡片无账户，有账户时禁用删除并提示「先删除账户」（体验优化；权威 guard 在服务端 409 `gateway_has_accounts`）。
 - 交易数据（委托/成交/持仓/资金）基线一律由 REST 拉取（§2.9）：WS 交易事件与 `snapshot` 都不能替代基线（`snapshot` 不含交易记录，WS 只推增量）。合并、有界窗口、批量刷新、日切清空、精度格式化等行为义务见契约 webui-ws §5。
 - 账户筛选变化必须丢弃 cursor 从首页重拉；`available:false` 时展示统一降级提示（不得显示 0 冒充数据），按退避重试。
+- **精度降级不是功能降级**（§2.9.8）：可用响应带 `market_reason` 时列表照常渲染，只展示一条轻提示说明价格小数位走兜底；不得把它当成降级/错误态、不得清空列表、不得退避重试（契约 webui-ws §5 第 13 条）。
 - 统计（§2.9.5）无 WS 推送：前端按需轮询，建议与列表批量刷新同节流（≤1Hz），日切或 `data_changed{scope:"td"}` 后必须重拉。
 - **账户配置页**（§2.9.7/§2.9.9）：
   - 账户列表以 `GET /api/td/accounts` 的注册表为视角（跨网关全集），按网关分发到各交易接口卡片；`available:false` 时展示降级提示，**不得**当作"无账户"。

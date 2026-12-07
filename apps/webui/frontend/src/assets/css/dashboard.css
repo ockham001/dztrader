@@ -491,8 +491,11 @@
    「Neutral」段），拿来画静态表面属借用。
    不复用 `.ds-alert` 基类：基类是 13px 正文 + 12/16px 内边距的多行警示块，本提示条要
    压成锁高面板内的单行（11px + 4/8px），需要覆盖的声明比自写更多。 */
+/* 行情库不可用的轻提示（契约 rest §2.9.8）与本块的未知态共用同一条规则：两者都是「数据在，
+   但有一个事实不确定」——中性色、单行、贴面阶。轻提示不单独写一份，否则改一处忘另一处。 */
 .dashboard-pos-unknown,
-.dashboard-fund-unknown {
+.dashboard-fund-unknown,
+.dashboard-pos-market-hint {
   display: flex;
   flex-shrink: 0;
   align-items: center;

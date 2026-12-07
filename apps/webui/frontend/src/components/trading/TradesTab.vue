@@ -207,6 +207,17 @@ watch(accountOptions, options => {
       <span>{{ store.degradedText }}</span>
     </div>
 
+    <!-- 行情库不可用的**轻提示**（契约 rest §2.9.8）：只降精度、不降列表可用性 -->
+    <div
+      v-if="store.marketHintText"
+      class="td-trades__market-hint"
+      role="status"
+      data-test="td-market-hint"
+    >
+      <Icon name="Tips" :size="14" />
+      <span>{{ store.marketHintText }}</span>
+    </div>
+
     <div v-if="store.error" class="td-trades__error" role="alert">{{ store.error }}</div>
 
     <div class="td-trades__table">
@@ -368,6 +379,19 @@ watch(accountOptions, options => {
   border-radius: var(--radius-8);
   background: var(--status-warning-surface-l1);
   color: var(--status-warning-default);
+  font-size: var(--body-sm-font-size);
+}
+
+/* 行情库不可用的轻提示：中性色（不是告警），理由同 OrdersTab。 */
+.td-trades__market-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+  background: var(--bg-base-secondary);
+  color: var(--text-secondary);
   font-size: var(--body-sm-font-size);
 }
 

@@ -235,6 +235,35 @@ describe('OrdersTab 渲染与交互（#246 契约 webui-ws §5）', () => {
     wrapper.unmount()
   })
 
+  it('行情库不可用（market_reason）→ 列表照常渲染 + 精度轻提示，不进降级态', async () => {
+    // 契约 rest §2.9.8：行情库不可用只降精度、不降列表可用性。因此必须同时断言两件事：
+    // ① 行照常渲染（不是降级）；② 只多一条轻提示，且**不是**降级条。
+    vi.mocked(tdApi.getOrders).mockResolvedValue(
+      listResponse([row({ order_id: 1 })], { market_reason: 'not_found' }),
+    )
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="td-degraded-banner"]').exists()).toBe(false)
+    const hint = wrapper.find('[data-test="td-market-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('行情库尚未建立')
+    // 文案必须说清「只是小数位可能不准」，而不是「数据不可用」；也不得用「行情源」
+    // 这个已被 md 网关占用的术语（GLOSSARY「行情源」）
+    expect(hint.text()).toContain('价格小数位')
+    expect(hint.text()).toContain('偏差')
+    expect(hint.text()).not.toContain('行情源')
+    wrapper.unmount()
+  })
+
+  it('行情库可用（无 market_reason）→ 不出现轻提示', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 1 })]))
+    const wrapper = mount(OrdersTab)
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-market-hint"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('可用但无行 → 空态文案（区分「无在线账户」与「当日无委托」）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([], { trading_day: null, online_accounts: [] }))
     const wrapper = mount(OrdersTab)

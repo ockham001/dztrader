@@ -36,21 +36,44 @@
 
 ## 数据库
 
-交易数据固定为本地 SQLite 单库（ADR 0041）：`$DZTRADER_HOME/db/trade.db`。交易库 schema（当前 v2，
-`instruments` 15 列重建，ADR 0071）由 `libs/tdstore` 平台自有声明（`schema_catalog.h`）单源生成，
-`PRAGMA user_version` 即版本；
-**无迁移链**——版本不符/损坏时 master 启动期把旧库改名保留并新建。td 写入、dzweb 只读直查、
-策略 SDK 只读查询共用这个文件；**不再为交易数据选择后端**（原 `database.json` `td` 段与
-MySQL 交易路线按 ADR 0041 废弃；SDK 侧收尾已随 #252 完成——`database.json` 交易段不再生效，
-公开面只有一个无参的数据库打开入口 `dz_db_open()`（#649）：空句柄，第一次访问某个域时才按
-`DZTRADER_HOME` 懒打开对应库，ADR 0074 决策 1）。
+数据分**两个本地 SQLite 库并列**，各有自己的 schema 版本与故障域（[ADR 0073](adr/0073-market-db-split-and-version-policy.md)）：
+
+| 库 | 文件 | 承载 | schema | 写入方 | 读方 |
+|---|---|---|---|---|---|
+| 交易库 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` 四张账户交易表（[ADR 0041](adr/0041-sqlite-only-trade-store-schema-v1.md)） | v3（`libs/tdstore` 单源声明，`PRAGMA user_version`） | td 的交易写入者 | dzweb 只读直查、策略 SDK、ingest |
+| 行情库 | `$DZTRADER_HOME/db/market.db` | `instruments`（合约字典，15 列，[ADR 0071](adr/0071-instrument-schema-v2.md)）+ `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价，[ADR 0072](adr/0072-trading-session-query-and-storage.md)） | v2（`libs/marketstore` 单源声明） | td 的行情写入者；master 建库并播种小节 | dzweb 只读（取 `price_tick`）、策略 SDK 只读 |
+
+**为什么分开**：行情元数据丢失是**盘中风险**（不知道该订阅什么、无法合成 K 线，且只能向数据提供商回补），
+账户交易数据丢失只需重新交易——两者不该共享「版本不符就改名重建」这条路径；且将来会有第三方数据提供商
+（TqSdk / 掘金 / openctp）写同一份合约字典，需要独立的 schema 与版本纪律。
+
+**两个库都无迁移链**（1.0.0 之前）：版本不符/损坏时把旧库改名保留并新建——行情库只能由 master 做，交易库由
+master 建库、td 侧有幂等兜底（见不变量 1）。dzweb 只读直查；策略 SDK 公开面只有一个无参的数据库打开入口
+`dz_db_open()`（#649）：空句柄，第一次访问某个域时才按 `DZTRADER_HOME` 懒打开对应库
+（[ADR 0074](adr/0074-sdk-db-handle-and-schema-whitelist.md) 决策 1）。
+
+**三条不变量**：
+
+1. **两个库都由主进程（master）在启动期创建；改名重建的权限按写入者数量分档。**
+   - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、将来的第三方数据提供商
+     也写），任一写入者各自重建会让其他进程仍持旧 inode（裂脑）。dzweb 与 td 的行情侧只探测、不重建。
+   - **交易库：建库归 master，td 侧有幂等兜底。** 缺失即补建、版本不符/坏库改名保留后新建——它只有一个写入者
+     （td 的交易写入者），不存在多写入者裂脑。
+   - 两者都**不阻塞启动**：master 建库失败只记 ERROR 继续。
+2. **两库之间不得跨库事务。** SQLite 事务是单文件语义，跨文件 `COMMIT` 不原子（断电可能只有一个文件生效且不报错）。
+   一致性靠各库内的领域不变量，不靠跨库原子性——写端本就是两个独立的 `PersistWriter`。
+3. **跨库取数用独立连接，不用 `ATTACH`。** `ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名表时会
+   **静默读错值**、不报错也不降级。dzweb 每请求各开一条只读连接（ADR 0073 决策 3），SDK 按域懒打开
+   （ADR 0074 决策 1）。性能不是理由（实测差异在噪声内），正确性才是。
 
 策略 SDK 内部保留端口-适配器 DB 层（`sqlite` + `mysql`，ADR 0016/0019/0020），自 #252 起**私有化**
 在 `libs/strategy_api/src/db/`（target `dzsdkdb`，不安装、不导出符号，头文件不在公开 include 面内）：
 平台进程（td / tdstore / dzweb）不再链接它；MySQL 仅为将来行情/归档用途保留，不承载账户交易数据。
+schema 白名单**按域拆两份**（`td_schemas()` 4 张交易表 / `market_schemas()` 行情元数据表），每个打开的库
+只注册自己那份——合并成一份等于放弃「这个库有哪些表」的约束（ADR 0074 决策 2）。
 
-不变量：**同一部署只有一个交易库文件**（`trade.db`），写端（td）与读端（dzweb/SDK）必须
-指向同一路径——路径只由 `DZTRADER_HOME` 决定，运行期不提供切换。
+不变量：**同一部署内每个库只有一个文件**，写端与读端必须指向同一路径——路径只由 `DZTRADER_HOME` 决定，
+运行期不提供切换。
 
 ## IPC通道详情
 
@@ -93,7 +116,7 @@ md(N-1个,单进程写,自旋锁仅订阅者列表)：写帧→原子更新next_
 
 ## 依赖禁止
 
-- `dztrader`（target `dztrader_sdk`）面向策略分发，为自包含动态库：第三方依赖静态吸收、运行时只依赖系统基础库（ADR 0020）；导出符号已收敛为仅 `dz_*`（49 个，`--version-script` 白名单，ADR 0038）；SONAME 为 `libdztrader.so.<MAJOR>`；实现依赖 dztrading/dzcore/dzshm/dzsdkdb/dztdstore/dzmarketstore（内部库静态链入：`LastError`、shm writer/reader、SDK 私有 DB 层、td schema 声明/数据同步，以及交易小节三表 schema/种子/只读查找——由建库方写入与 SDK 读表共用一份），依赖方向为内部库，非 ABI 暴露面
+- `dztrader`（target `dztrader_sdk`）面向策略分发，为自包含动态库：第三方依赖静态吸收、运行时只依赖系统基础库（ADR 0020）；导出符号已收敛为仅 `dz_*`（49 个，`--version-script` 白名单，ADR 0038）；SONAME 为 `libdztrader.so.<MAJOR>`；实现依赖 dztrading/dzcore/dzshm/dzsdkdb/dztdstore/dzmarketstore（内部库静态链入：`LastError`、shm writer/reader、SDK 私有 DB 层、交易库 schema 声明/数据同步（`dztdstore`），以及行情库的合约表声明与三张交易小节表 schema/种子/只读查找（`dzmarketstore`）——由建库方写入与 SDK 读表共用一份），依赖方向为内部库，非 ABI 暴露面
 - dzlog独立库,仅平台进程使用
 
 ## Reference Projects

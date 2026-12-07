@@ -338,6 +338,18 @@ watch(accountOptions, options => {
       <span>{{ store.degradedText }}</span>
     </div>
 
+    <!-- 行情库不可用的**轻提示**（契约 rest §2.9.8）：只降精度、不降列表可用性——
+         不用降级样式、不进退避重试（重试没有意义，列表本身是好的）。 -->
+    <div
+      v-if="store.marketHintText"
+      class="td-orders__market-hint"
+      role="status"
+      data-test="td-market-hint"
+    >
+      <Icon name="Tips" :size="14" />
+      <span>{{ store.marketHintText }}</span>
+    </div>
+
     <div v-if="store.error" class="td-orders__error" role="alert">{{ store.error }}</div>
 
     <!-- 批量撤单结果（合规 5.5.2 留证物要求「已受理 n 笔 / 已跳过 m 笔」）：
@@ -554,6 +566,20 @@ watch(accountOptions, options => {
   border-radius: var(--radius-8);
   background: var(--status-warning-surface-l1);
   color: var(--status-warning-default);
+  font-size: var(--body-sm-font-size);
+}
+
+/* 行情库不可用的轻提示：中性色（不是告警）——列表本身完好，只是精度兜底。
+   用 warning 色会把「精度可能不准」读成「交易数据出问题」，与降级条抢同一视觉语义。 */
+.td-orders__market-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+  background: var(--bg-base-secondary);
+  color: var(--text-secondary);
   font-size: var(--body-sm-font-size);
 }
 

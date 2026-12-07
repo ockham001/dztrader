@@ -144,7 +144,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 ### 已知限制（持仓）
 
-- **今昨冻结未拆分落库**：**交易库 `positions` 表只有 `frozen_volume` 单列**（schema v2 只改了 `instruments`，这张表不变）。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（今仓优先、溢出到昨），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
+- **今昨冻结未拆分落库**：**交易库 `positions` 表只有 `frozen_volume` 单列**（schema v3 只把 `instruments` 迁出交易库，这张表不变）。td 内存里冻结是 `frozen_td` / `frozen_yd` 拆分维护的（今仓优先、溢出到昨），但落库与 `POSITION_INFO` 帧只带合计值；读端（REST / WebUI）只看得到总冻结，无法分别展示今/昨冻结。窗口 = 本轮 schema。
 - **旧会话残留写入无自愈路径**：跨进程旧会话已入队未提交的 persist 任务可能晚于新会话整组替换落地 → 当日持仓回到旧值，**要等到下一次完整成功查询（下一次登录 / 重连）才被替换**；不丢行、不产生键冲突（《帧契约：TD 数据同步》§7、ADR 0049）。
 - 其余持仓准确性边界（增量累积误差与私有流缺口无自愈、非 SHFE generic 平仓今昨归属为本地约定、期权行权/履约/到期与盘后自动组合依赖次日登录吸收、套利组合行不统计、资金刷新的事件缺失窗口）见《帧契约：TD 数据同步》§7。
 
@@ -198,35 +198,73 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 要拿到编译期防线，需要把自有枚举改成真枚举（`enum : int8_t`）——那是独立的源码级不兼容变更，另票（#368）并需 ADR；**CTP 侧无论如何都拿不到**。改动映射层时请照此约定：`default` 只有两种合法行为——返回 `UNKNOWN` 并上报，或者返回失败由调用方拒单。
 
-## 持久化（trade.db）
+## 持久化（trade.db + market.db）
 
-交易数据（委托 / 成交 / 持仓 / 资金，以及暂留的合约字典）由本进程异步写入 `$DZTRADER_HOME/db/trade.db`。**`trade.db` 不是交易真相源**（真相在柜台回报与 td 内存态）：持久化失败只降级，不阻塞交易、帧推送与 WebSocket。schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.md)，失败策略见 [ADR 0042](../adr/0042-persist-failure-backpressure-and-retry.md)，账户快照生命周期见 [ADR 0045](../adr/0045-trading-account-identity-lifecycle-and-accuracy.md)。
+本进程有**两个独立的持久化写入者**（`apps/ctp/td/td_persist_writer.{h,cpp}`，`PersistRole::Trade` / `PersistRole::Market`，
+#643 / [ADR 0073](../adr/0073-market-db-split-and-version-policy.md) 决策 6）：
+
+| 写入者 | 库 | 写什么 |
+|---|---|---|
+| 交易写入者 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` 四张账户交易表（schema v3） |
+| 行情写入者 | `$DZTRADER_HOME/db/market.db` | 合约字典 `instruments`（schema v2） |
+
+**`trade.db` 不是交易真相源**（真相在柜台回报与 td 内存态）：持久化失败只降级，不阻塞交易、帧推送与 WebSocket。
+schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.md)，失败策略见
+[ADR 0042](../adr/0042-persist-failure-backpressure-and-retry.md)，账户快照生命周期见
+[ADR 0045](../adr/0045-trading-account-identity-lifecycle-and-accuracy.md)，分库与写入者拓扑见
+[ADR 0073](../adr/0073-market-db-split-and-version-policy.md)。
+
+**为什么拆两个写入者**（两条理由都**不是**「跨文件不原子」）：① 登录收尾「已提交」屏障的语义是「此前全部任务已
+提交」、跨表合一，拆库后单个哨兵不再覆盖合约字典，故屏障改为两个哨兵并行等待（见「登录 flush 屏障」）；② 损坏
+重建只能按库隔离——共用一套路径会让一个库的损坏误伤另一个。合约批次的写种类从交易写入者的语句映射里**移除**，
+不留两套。
 
 ### 写入模型
 
-- **进程级单 Writer 线程**（`apps/ctp/td/td_persist_writer.{h,cpp}`）：本进程全部账户共用同一任务队列与同一 Writer 线程；主线程只做内存入队，Writer 线程独占 SQLite 连接与预编译语句并串行提交——单写者按序提交是账户级 `seq` 前缀不变量的前提（《帧契约：TD 数据同步》§2）。
-- **任务类型**：委托 / 成交 / **合约字典整批** / 持仓单行 upsert / 资金单行 upsert / 持仓整组重建 / flush 哨兵。行的 upsert 由 tdstore 表声明单源生成幂等 SQL（同键覆盖最新态）；`PositionRebuild` 在批内**原位**先 `DELETE` 该账户当日持仓行再写入本组，单事务原子替换（只碰当日行，历史交易日行不可变，ADR 0045）。业务侧何时产生哪种任务（持仓基准重建、日切等）见「持仓维护与偏移转换」。
-- **合约加载攒批（#624 / ADR 0071 决策 5）**：登录装载的合约行**不再逐行入队**，而是在会话内的待写缓冲里攒齐，`is_last` 时以 `PersistTask::Kind::InstrumentBatch` **一次性入队整批**（`apps/ctp/td/td_account_session.cpp` 的 `flush_instrument_persist_buffer`）。收益全部来自 `synchronous=FULL` 下「一批 = 一次 fsync」：逐行入队时消费者比生产者快、批次永远只有约 10 行，29811 行 ≈ 2981 次 fsync ≈ 107s（实盘实测）；攒成一批后同样数据量只提交一次事务（基准 0.4s）。三条附带约定：**缓冲上限 10 万行（约 20MB）**，超限即分批 flush（正常路径永不触发）；**失败路径也 flush**（柜台中途报错时已攒的行本身有效）；**`generation_` 变化时清空缓冲**（断连重连后陈旧行不得落库）。`orders` / `trades` 的逐条入队**刻意不动**——它们是真低频（实盘当日 59 条回报）。
-- **多账户写入去重（#624 / 契约 td-config §2.2 的 `sync_instruments`）**：`instruments` 是登录时全量覆盖的字典表，而 Writer 是多账户共享的；多账户同时登录会让同一 `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。因此账户级新增 `sync_instruments`（bool，**默认 false**）：`true` 的账户落库，`false` 的账户**照常查合约、照常填内存合约表**（下单要用），只是不持久化。通常只配一个账户为 `true`，其余作备用。它在会话建立时下发（`TdApi::connect_account_by_id`），**改后下一次登录生效**。
-- **建连**：首次建连（`open()`）与 Writer 线程重连都经 `tdstore::ensure_trade_db` 幂等门面（建库职责归 master，td 侧兜底：缺失库补建 / 旧版本 / 坏库改名重建），随后以读写方式打开并设 `busy_timeout=10s`、WAL、`synchronous=FULL`、缓存 8MB、`temp_store=memory`；WAL 切换遇锁视为可重试的建连失败。`open()` 失败不抛异常（只记 ERROR + 通知），由 Writer 线程按退避重连（ADR 0042 决策 3）。
-- **交易库 schema（当前 v2）无迁移链**：DDL 由 tdstore 表声明单源生成，`user_version` 不符或库损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5）。行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；`date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
+- **每库一个 Writer 线程**（`apps/ctp/td/td_persist_writer.{h,cpp}`）：两个实例各自持有独立队列、线程、SQLite 连接
+  与 `busy_timeout` 状态，互不共享——任一库的卡顿、损坏、重建都不影响另一个库的写入。本进程全部账户共用同一对
+  写入者；主线程只做内存入队，Writer 线程独占各自连接与预编译语句并串行提交——单写者按序提交是账户级 `seq`
+  前缀不变量的前提（《帧契约：TD 数据同步》§2）。
+- **任务类型**：交易写入者认委托 / 成交 / 持仓单行 upsert / 资金单行 upsert / 持仓整组重建；行情写入者只认
+  **合约字典整批**。两个角色的写种类**互不相交**（只有 `FlushSignal` 屏障哨兵共用）；入队不属于本角色的写种类
+  时记 ERROR 后丢弃——路由错误不得让数据写进错误的库。行的 upsert 由对应存储层的表声明单源生成幂等 SQL
+  （同键覆盖最新态）；`PositionRebuild` 在批内**原位**先 `DELETE` 该账户当日持仓行再写入本组，单事务原子替换
+  （只碰当日行，历史交易日行不可变，ADR 0045）。业务侧何时产生哪种任务（持仓基准重建、日切等）见「持仓维护与
+  偏移转换」。
+- **合约加载攒批（#624 / ADR 0071 决策 5）**：登录装载的合约行**不再逐行入队**，而是在会话内的待写缓冲里攒齐，`is_last` 时以 `PersistTask::Kind::InstrumentBatch` **一次性入队整批**（`apps/ctp/td/td_account_session.cpp` 的 `flush_instrument_persist_buffer`），交给**行情写入者**。收益全部来自 `synchronous=FULL` 下「一批 = 一次 fsync」：逐行入队时消费者比生产者快、批次永远只有约 10 行，29811 行 ≈ 2981 次 fsync ≈ 107s（实盘实测）；攒成一批后同样数据量只提交一次事务（基准 0.4s）。三条附带约定：**缓冲上限 10 万行（约 20MB）**，超限即分批 flush（正常路径永不触发）；**失败路径也 flush**（柜台中途报错时已攒的行本身有效）；**`generation_` 变化时清空缓冲**（断连重连后陈旧行不得落库）。`orders` / `trades` 的逐条入队**刻意不动**——它们是真低频（实盘当日 59 条回报）。
+- **多账户写入去重（#624 / 契约 td-config §2.2 的 `sync_instruments`）**：`instruments` 是登录时全量覆盖的字典表，而行情写入者是多账户共享的；多账户同时登录会让同一 `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。因此账户级新增 `sync_instruments`（bool，**默认 false**）：`true` 的账户落库（写入 `market.db`），`false` 的账户**照常查合约、照常填内存合约表**（下单要用），只是不持久化。通常只配一个账户为 `true`，其余作备用。它在会话建立时下发（`TdApi::connect_account_by_id`），**改后下一次登录生效**。
+- **建连**：首次建连（`open()`）与 Writer 线程重连都经各自建库门面——交易写入者走 `tdstore::ensure_trade_db`
+  幂等门面（建库职责归 master，td 侧兜底：缺失库补建 / 旧版本 / 坏库改名重建），行情写入者**只打开既有库**
+  （不建库、不改名重建，见「坏库重建」）。随后以读写方式打开并设 `busy_timeout=15s`、WAL、`synchronous=FULL`、
+  缓存 8MB、`temp_store=memory`；WAL 切换遇锁视为可重试的建连失败。`open()` 失败不抛异常（只记 ERROR + 通知），
+  由 Writer 线程按退避重连（ADR 0042 决策 3）。
+- **两个库都无迁移链**：DDL 由各自存储层（`tdstore` / `marketstore`）的表声明单源生成，`user_version` 不符或库
+  损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。**当前版本：
+  交易库 v3（只剩四张交易表，`instruments` 自 #645 起不在其中）、行情库 v2（三张交易小节表 + `instruments`）**。
+  行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；
+  `date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
 
 ### 提交、积压与重试
 
-- **单事务批提交**：Writer 线程把队列排空为一批，按任务原始序在单事务内执行；**提交成功才出队**并放行批内 flush 哨兵。失败则整批回滚、批保留在 Writer 线程，按退避序列主动重试**同一批**：1s → 2s → 5s → 10s → 30s（末值封顶），不依赖下一次业务事件触发（ADR 0042 决策 2）。
+- **单事务批提交**：每个 Writer 线程把队列排空为一批，按任务原始序在单事务内执行；**提交成功才出队**并放行批内 flush 哨兵。失败则整批回滚、批保留在 Writer 线程，按退避序列主动重试**同一批**：1s → 2s → 5s → 10s → 30s（末值封顶），不依赖下一次业务事件触发（ADR 0042 决策 2）。
 - **队列不设上限、入队不阻塞**：调用线程只做内存入队；积压达阈值（默认 10 万条）时发一次 WARN 通知（不弹窗）+ 日志，回落到阈值一半以下后重新武装（迟滞）。这是内存兜底告警，不是对交易链路的背压（ADR 0042 决策 1）。
-- **重试期间新任务继续入队**，FIFO 不被破坏；DB 修复后自动追平。打开失败、锁等待、磁盘满等连接 / 执行错误走同一退避重试路径；`busy_timeout=10s` 吸收与并发只读连接（dzweb / SDK）的锁等待（ADR 0042 决策 3；《帧契约：TD 数据同步》§5）。
+- **重试期间新任务继续入队**，FIFO 不被破坏；DB 修复后自动追平。打开失败、锁等待、磁盘满等连接 / 执行错误走同一退避重试路径；`busy_timeout=15s` 吸收与并发只读连接（dzweb / SDK）的锁等待（ADR 0042 决策 3；《帧契约：TD 数据同步》§5）。这个 15 s 是**写端**档位：写锁在 SQLite 里是库级全局的，写者越多单次事务等待越久（10 写者实测最坏 6.08 s），读端保持 200ms 不受影响（WAL 下读者不参与写者竞争）。
 
 ### 坏库重建
 
-- 建库/写事务命中主 result code `SQLITE_CORRUPT`（11）/ `SQLITE_NOTADB`（26）（覆盖文件头非法、非 SQLite 文件）→ 关闭连接，由下一轮建连经 `ensure_trade_db` 重建：旧库（含 `-wal` / `-shm` 伴生文件）改名 `.old-<timestamp>` 保留 + 新建空库，记 ERROR 并通知；**不在同一坏文件上无限重试**（ADR 0042 决策 3）。
+- **按库隔离**：建库/写事务命中主 result code `SQLITE_CORRUPT`（11）/ `SQLITE_NOTADB`（26）（覆盖文件头非法、非 SQLite 文件）→ 关闭连接，由下一轮建连按角色处理。
+  - **交易写入者**：经 `ensure_trade_db` 重建——旧库（含 `-wal` / `-shm` 伴生文件）改名 `.old-<timestamp>` 保留 + 新建空库，记 ERROR 并通知。
+  - **行情写入者**：**只降级、不重建**——`market.db` 是多写入者文件（td 写合约、master 建库并播种小节、将来还有第三方数据提供商），改名重建只能由 master 执行（ADR 0073 决策 4）。写入者关闭连接、退避重连；master 建好/重建后按路径重新打开并追平积压。
+  - 两者都**不在同一坏文件上无限重试**（ADR 0042 决策 3），且**一个库的损坏不触发另一个库的重建**（#643 AC）。
 - `SQLITE_BUSY` / `SQLITE_LOCKED` 属锁竞争（可重试），**不**判定为损坏库——避免并发读者持锁时把健康库改名；建库门面探测遇 busy / locked 抛可重试错误。
 - 同一批连续损坏重建设有上限（当前 3 次），达上限后只退避重试，防止坏盘无限改名（`.old-*` 副本风暴）。
 - 重建后交易路径照常可用；重建前的历史查询缺口由备份 / 归档兜底（本轮不实现）。
 
 ### 通知分级
 
-只定义通知语义，不新增持久化状态字段 / 常驻横幅（ADR 0042 决策 4）：
+只定义通知语义，不新增持久化状态字段 / 常驻横幅（ADR 0042 决策 4）。**两个写入者的失败文案按库区分**——交易库
+持久化失败是「交易数据暂未落盘」，行情库是「合约字典暂未落库」，两者不能共用一句话，否则运维分不清该修哪个库
+（与契约 rest §2.9.8 两套原因码同一口径）：
 
 - **首次失败**：ERROR + 弹窗 1 次；
 - **持续失败**：每 5 分钟最多 1 次 **ERROR**（级别由 ADR 0060 决策 5 收敛为单一级别；dzweb 按指纹折叠成一条 ×N，不重复弹窗。去重冷却默认 10 分钟，见 ADR 0061）；
@@ -236,13 +274,18 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 ### 登录 flush 屏障
 
-登录收尾链 `kReplay → kFlush → kReady` 的 `kFlush` 阶段：入队 flush 哨兵，等待此前任务全部提交后才推进 Ready；等待超时 5s 兜底——超时仍照常推进 Ready 并记 ERROR + 弹窗通知（ADR 0042 决策 5）。因此 **Ready 的语义是"登录完成、可交易"，不再承诺"DB 已稳定"**；失败批的哨兵在重试期间保持 pending，持久化降级不阻塞交易、帧推送与 WS（《帧契约：TD 数据同步》§4）。
+登录收尾链 `kReplay → kFlush → kReady` 的 `kFlush` 阶段：对**两个写入者各入队一个 flush 哨兵**，两个都等到此前任务
+全部提交后才推进 Ready——`sync_instruments=true` 的账户登录 Ready 之后立刻查合约一定查得到（《帧契约：合约信息》
+§10 的落库承诺）。两个等待**并行**（不是串行），**总超时 5s**：串行最坏会变成 10s，而超时仍照常推进 Ready 并记
+ERROR + 弹窗通知（ADR 0042 决策 5）。因此 **Ready 的语义是"登录完成、可交易"，不再承诺"DB 已稳定"**；失败批的
+哨兵在重试期间保持 pending，持久化降级不阻塞交易、帧推送与 WS（《帧契约：TD 数据同步》§4）。
 
 ### 退出与已知限制
 
-- `stop()`：通知 Writer 停止，对失败批做最后一次立即重试；成功则继续排空队列后退出；仍失败只记 ERROR 并退出——未提交的内存积压丢弃，登记为已知限制（ADR 0042 决策 6）。等待 Writer 退出设 30s 上限（大事务 fsync 兜底；超时则快速退出进程、跳过析构）；正常路径必须显式 `stop()`，析构仅作 best-effort 兜底。
+- `stop()`：**两个写入者各自**通知 Writer 停止，对失败批做最后一次立即重试；成功则继续排空队列后退出；仍失败只记 ERROR 并退出——未提交的内存积压丢弃，登记为已知限制（ADR 0042 决策 6）。等待 Writer 退出设 30s 上限（大事务 fsync 兜底；超时则快速退出进程、跳过析构）；正常路径必须显式 `stop()`，析构仅作 best-effort 兜底。
 - **关停时必须先析构 `TdApi` 再 `spdlog::shutdown()`**（`td_main.cpp` 显式 `api.reset()`）：`~TdApi` → `PersistWriter::stop()` 在"已经停止"的确认路径上会打 info 日志，而 shutdown 之后 default logger 为 null → SIGSEGV（退出码 11）。后果是 master 把正常关停上报成 `Crashed` 并弹「child crashed」错误通知（#440 E2E 实测；`SmokeTest` 已加 Crashed 回归断言：逐轮 drain 记录 Crashed、不依赖与快照兜底 Stopped 的先后，并在收尾留 1s 晚到观察窗）。md 侧同型风险已在 #449 对齐修复（`md_main.cpp` 同样先析构 `MdApi`；`~MdApi` 入口的关停日志让该守卫对 md 同样可红），删掉任一侧的 `api.reset()` 都会使守卫变红。
 - 坏库重建后历史查询缺口由备份 / 归档兜底（本轮不实现，ADR 0042）。
+- **行情库不可用不阻塞交易**：`market.db` 缺失 / 版本不符 / 损坏时，行情写入者退避重连（只降级、不重建），四张交易表照常写入、交易与帧推送不受影响；合约数据在内存里仍可用于下单，只是暂不落盘（ADR 0073 决策 4/6）。
 - 跨进程旧会话已入队未提交的任务可能晚于新会话的整组替换落地：当日持仓回到旧值后**无自愈路径**，需等下一次完整成功查询（下一次登录 / 重连）替换，不丢行、不产生键冲突（《帧契约：TD 数据同步》§7；ADR 0049）。
 
 ### order_id 与外部标识

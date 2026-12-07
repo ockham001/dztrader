@@ -4,6 +4,10 @@
 
 Accepted（2026-10-18）。决策 1 已由 [ADR 0031](0031-tick-bar-synthesis-component.md) 取代（2026-10-22）；决策 2/3/4/5 继续有效。
 
+> 决策 2 中「放独立 `platform.db`」的库名与「dzweb 写」的写入方已由
+> [ADR 0073](0073-market-db-split-and-version-policy.md) supersede（2026-12-06：`market.db`、master 建库期播种）；
+> 「用户可直接改库」「大类优先」等其余内容继续有效。
+
 ## Context
 
 - 策略进程只收到 tick（`dz_next_md`），K 线由各策略自行计算（`architecture.md`「K线各策略自行计算」）。

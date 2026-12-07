@@ -4,6 +4,10 @@
 
 Accepted（2026-12-05，来自 #627）
 
+> Superseded by [ADR 0073](0073-market-db-split-and-version-policy.md)（2026-12-06，库名 `platform.db` → `market.db`、存储层
+> `libs/platformstore` → `libs/marketstore`、写入方 dzweb `run_schema` → master 建库期播种）。本文其余决策继续有效，
+> 逐条 supersede 范围以 ADR 0073 的 Supersedes 段为准。
+
 Supersedes（精确到措辞；未列出的决策与句子全部保留）：
 - [ADR 0018](0018-strategy-side-kline-and-trading-sessions.md) 决策 3 的查询参数措辞「策略经新 C API 按 `instrument_id` 查询（SDK 内部解析 `exchange_id + product_code`）」——改为按 `(product_id, exchange_id)` 查询；同决策「返回定长 POD 结构而非结果集」以及决策 2/4/5 全部保留。
 

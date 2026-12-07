@@ -4,6 +4,10 @@
 
 Accepted（2026-12-04，来自 #603；用户 2026-12-03/04 逐条拍板）
 
+> 决策 1 中「`instruments` 与四张交易表同生命周期」的结论已由 [ADR 0073](0073-market-db-split-and-version-policy.md)
+> supersede（2026-12-06：表改住 `market.db`、schema 声明归 `libs/marketstore`，随 #646 落地）。15 列声明、身份规则、
+> 哨兵、TEXT 枚举、攒批入队等其余决策继续有效。
+
 Supersedes（精确到句；未列出的决策与句子全部保留）：
 - [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 决策 1 中「`instruments` 暂留，行情域落地后迁 `market.db`」的**后半句**（本 ADR 起 `instruments` 与四张交易表同生命周期，不再规划迁 `market.db`）；决策 3 的通用 `ext` 规则**本会波及 `instruments`**（该表实际从未引入 `ext`，本 ADR 明确保持零 `ext`）；决策 4 中 DB 日期表示层 `YYYYMMDD` **对 `instruments` 两列的适用**（改 TEXT `YYYY-MM-DD`；四张交易表的 `date` 列不受影响）；Consequences 中「`instruments` 多柜台同名冲突本轮不处理」
 - [ADR 0011](0011-instrument-info-query-model.md) 中 `product_code`（改名 `product_id` 并保留）与 `settle_cycle`（删除）两个字段的决定；决策 3 中 `listed_date` / `delisted_date` 两列的命名与 INTEGER 类型（改 `list_date` / `last_trade_date` + TEXT）
