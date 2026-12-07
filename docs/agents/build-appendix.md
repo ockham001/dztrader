@@ -133,7 +133,7 @@ test 预设另有两档后缀：`-slow`（穷举/慢速）与 `-perf`（无阈�
 
 ## 性能基准
 
-基准与秒级单测分层（[单元测试判据 §4.3](../unit-test-standard.md)）：基准只**报告数值**、不做阈值断言，稳定后才升级为 CI 门禁。当前八项，都在 `perf` 标签下：
+基准与秒级单测分层（[单元测试判据 §4.3](../unit-test-standard.md)）：基准只**报告数值**、不做阈值断言，稳定后才升级为 CI 门禁。当前九项，都在 `perf` 标签下：
 
 | 基准 | 源码 | ctest 名 | 测什么 |
 |---|---|---|---|
@@ -145,6 +145,7 @@ test 预设另有两档后缀：`-slow`（穷举/慢速）与 `-perf`（无阈�
 | `bench_relocate` | `libs/strategy_api/tests/bench_relocate.cpp` | `bench_relocate` | 18:00 回卷（memmove 布局变换）成本与停顿：单品种 + 50 品种预算两口径（#164） |
 | `bench_warmup_replay` | `libs/strategy_api/tests/bench_warmup_replay.cpp` | `bench_warmup_replay` | 历史预热回放吞吐（bars/s、µs/bar，含 B 回调与虚拟成交）（#164） |
 | `bench_td_read_path` | `apps/webui/bench_td_read_path.cpp` | `bench_td_read_path` | 交易库读路径（`TdOrdersQuery` 游标分页 / 18:00 排序表达式 / `MAX(order_id)` 播种）在 20 账户 20 万行下的 ms 与行/秒（#253） |
+| `bench_time_format_parse` | `libs/strategy_api/tests/bench_time_format_parse.cpp` | `bench_time_format_parse` | `Time` 文本化/解析 vs 标准库同形态路径（`std::vformat` / `std::chrono::parse`）的单操作 ns、TSC 周期与倍数（#659） |
 
 ### 五个框架基准（#164）的测量边界
 
@@ -156,6 +157,17 @@ test 预设另有两档后缀：`-slow`（穷举/慢速）与 `-perf`（无阈�
 - `bench_series_read` / `bench_relocate` 不碰 SDK：经 `context_internal::ContextAccess` 构造脱离引擎的 ctx（与纯单元测试同一条构造缝）。
 
 `bench_series_read` 的单次读只有几 ns（低于成对读 RDTSC 约 8.8ns 的开销），故它的 p99 是**组均值的 p99**（`[n]` 每 1000 次读一组、`span()` 每 10 次整窗扫描一组），按「聚合成本」读，不要当单操作尾部。`bench_relocate` 有三个场景：单品种 `max_lookback=500`（§10 基准参数）、50 品种 `max_lookback=500`、50 品种 `max_lookback=1440`（与 §4.4 的 6.3MB 预算估算同口径）。`bench_warmup_replay` 用 `steady_clock` 量整段 `on_start`，并以「历史源不可用的冷启动」为基线扣掉与回放无关的固定启动成本；轮数少（15 warm + 5 cold），报 p50 与最大值而不是 p99。
+
+### 对比基准 `bench_time_format_parse`（#659）的工具链矩阵
+
+它对照「我们 vs 标准库」的同形态路径：格式化 `Time::to_string(fmt)` vs `std::vformat`（两侧都是**运行时格式串**，不是编译期被特化的 `std::format`），解析 `Time::from_string` vs `std::chrono::parse`（流式 API，每次调用新建 `std::istringstream` 的成本计入标准库侧）。两类各取 `%H%M%S` 与 `%H:%M:%S` 两个代表格式串，只报告数值、无阈值断言。
+
+`std::chrono::parse` 是 C++20 `<chrono>` 的解析设施，**libstdc++ 到 GCC 14 才实现**（GCC 13 的 `bits/chrono_io.h` 里 `from_stream` 仍是 `TODO`，只有格式化）。本仓 Linux 工具链钉 GCC 13、Windows 是 MSVC，因此标准库解析半边由 CMake 的 `check_cxx_source_compiles` 探测真实 API（`DZ_HAS_CHRONO_PARSE`）后条件编译：
+
+- GCC 13（本仓 Linux）：基准照常构建、运行，打印格式化对照与我方解析成本，并打印一行 `unsupported | path=std::chrono::parse ...`；
+- MSVC（Windows）/ GCC 14+：打印完整四路对照（含倍数关系）。
+
+**不静默换成 `std::get_time`**——它是 `std::tm` + locale 的另一条历史路径，与 `string_view` 解析不可比（#659 明确排除）；也不跳过整个基准（格式化半边在 GCC 13 起即完整可用）。改这个基准时保持「两侧同形态」这条性质，否则倍数没有意义。
 
 ### 运行命令
 
@@ -170,11 +182,13 @@ DZTRADER_HOME=$PWD/.dztrader_dev ./build/linux/x86_64/Release/tests/bench_bar_cl
 DZTRADER_HOME=$PWD/.dztrader_dev ./build/linux/x86_64/Release/tests/bench_series_read
 DZTRADER_HOME=$PWD/.dztrader_dev ./build/linux/x86_64/Release/tests/bench_relocate
 DZTRADER_HOME=$PWD/.dztrader_dev ./build/linux/x86_64/Release/tests/bench_warmup_replay
+./build/linux/x86_64/Release/tests/bench_time_format_parse   # 只碰 header-only 的 Time，不读 DZTRADER_HOME
 
-# 快速自测（改完基准是否还能跑通）：五个基准都接受 --quick，小样本、秒级内跑完，数值不作对比
+# 快速自测（改完基准是否还能跑通）：这些都接受 --quick，小样本、秒级内跑完，数值不作对比
 DZTRADER_HOME=$PWD/.dztrader_dev ./build/linux/x86_64/Release/tests/bench_tick_update --quick
 ./build/linux/x86_64/Release/tests/bench_series_read --quick   # 纯 ctx 基准不读 DZTRADER_HOME
 ./build/linux/x86_64/Release/tests/bench_relocate --quick
+./build/linux/x86_64/Release/tests/bench_time_format_parse --quick
 ```
 
 Windows：`.\scripts\build.ps1` → `.\scripts\test.ps1 -Label perf`，可执行文件在 `build\windows\x86_64\Release\tests\`。
@@ -185,9 +199,9 @@ Windows：`.\scripts\build.ps1` → `.\scripts\test.ps1 -Label perf`，可执行
 gh workflow run CI --ref <branch> -f run_perf=true
 ```
 
-经框架启动的三个基准（`bench_tick_update` / `bench_bar_close_dual_ma` / `bench_warmup_replay`）把临时配置写在 `$DZTRADER_HOME/bench/<基准名>/`（跑完删除），未设置 `DZTRADER_HOME` 时直接报错退出，不退化到系统临时目录；`bench_series_read` / `bench_relocate` 只经 `ContextAccess` 构造 ctx，不需要 `DZTRADER_HOME`。
+经框架启动的三个基准（`bench_tick_update` / `bench_bar_close_dual_ma` / `bench_warmup_replay`）把临时配置写在 `$DZTRADER_HOME/bench/<基准名>/`（跑完删除），未设置 `DZTRADER_HOME` 时直接报错退出，不退化到系统临时目录；`bench_series_read` / `bench_relocate` 只经 `ContextAccess` 构造 ctx、`bench_time_format_parse` 只碰 header-only 的 `Time`，都不需要 `DZTRADER_HOME`。
 
-**必须用 Release**（`-Werror` 与优化同时开启；Debug 数值无参考价值，基准会在报告头打印 `warning: debug build`）。`perf` 档的 8 个基准都带 `RUN_SERIAL`（串行执行，避免并行进程互相污染 p99）；即便如此，跑之前仍建议关闭其它重负载。
+**必须用 Release**（`-Werror` 与优化同时开启；Debug 数值无参考价值，基准会在报告头打印 `warning: debug build`）。`perf` 档的 9 个基准都带 `RUN_SERIAL`（串行执行，避免并行进程互相污染 p99）；即便如此，跑之前仍建议关闭其它重负载。
 
 **看完整输出要直接跑可执行文件，或给 ctest 加 `-V`**：`ctest` 默认只在**失败时**回显输出，`--output-on-failure` 同样只在失败时回显（实测通过时 `amortized|fingerprint` 命中 0）；`--label perf` 跑完只给一行 Passed。要读数值加 `-V`（verbose，实测命中 3 处），或直接跑二进制。
 
@@ -332,6 +346,25 @@ close tick = close 分发 + B 回调体（指标 + 意图 + fanout + 上报）+ 
 派生：replay_only ≈ 4.71ms（warm − cold）→ **2.02M bars/s、0.495µs/bar**（9,500 根进入回调期的 bar，含 38,000 个合成 builder tick 与 57,000 次 B 回调）。§10 估算 = 20.9ms（0.1µs/tick × 38,000 + 0.3µs/回调 × 57,000）→ 实测为估算的 **0.23x（约 4.3 倍快）**；50 品种折算 0.235s（串行，单实例成本 × 50）vs 预算 0.5–1s → **达标（低于预算）**。估算偏保守的原因同 §5.3 的 0.1–0.4µs 区间：实测 builder tick 与回调都在该区间下沿。回放期 B 照常运行、意图只虚拟成交（自检断言零订单），故不含 fanout/上报。
 
 **结论**：§10 的 1µs 两条预算均达标（tick 路径余量约 17 倍、close 路径约 3.6 倍）。预热回放优于预算估算（预算为保守上界）。**回卷是本次唯一的偏差项**：单品种（v1 常态）0.97µs/次无问题，但「50 品种 × max_lookback=1440」的 §4.4 预算场景实测 p99 0.62ms，超 60–130µs 预算 4–10 倍、超 0.2ms 停顿上限 3 倍；原因与后续优化项（§10 的 B 镜像环形升级路径 / 限制单进程品种数或 max_lookback）已记录在组件文档 §10 与 §4.4。本组基准仍为 report-only、未升级为 CI 门禁；升级时按上文「升级为 CI 门禁时的约定」取 CI runner 上的 5 次中位数基线。
+
+#### 2026-12-07 · Intel Core i7-6700 @ 3.40GHz · Linux x86_64 · GCC 13.4 Release
+
+新增 #659 的 `bench_time_format_parse`，9 次运行取中位数（9/9 全部 exit 0、自检通过）。本机 TSC 3.408 GHz，空区间成对读时钟 p50 = 8.80ns、p99 = 9.39ns。口径：Release、10 万元素铺满 `Time` 定义域（0..86399 秒，步长 7919 与 86400 互质）、批式 50 轮；`batch_p50` = 50 个**轮均值**的中位数（即 ADR 0075 参考值所用统计量），`std_cyc = ns × 3.408`；`ratio = 标准库 / 我们`，>1 表示我们更快。
+
+| 场景 | batch_mean | batch_p50 | batch_p99 | batch_p50（cycles） | std batch_p50 | std batch_p99 | std batch_p50（cycles） | ratio（p50 / p99） |
+|---|---|---|---|---|---|---|---|---|
+| 格式化 `%H%M%S` | 36.31 | 36.17 | 39.33 | 123.3 | 98.74 | 106.21 | 336.5 | **2.72x / 2.71x** |
+| 格式化 `%H:%M:%S` | 43.12 | 43.00 | 47.22 | 146.6 | 109.77 | 124.42 | 374.1 | **2.53x / 2.50x** |
+| 解析 `%H%M%S` | 25.32 | 24.80 | 29.53 | 84.5 | n/a | n/a | n/a | n/a |
+| 解析 `%H:%M:%S` | 26.28 | 25.97 | 28.92 | 88.5 | n/a | n/a | n/a | n/a |
+
+（单位 ns；`n/a` 见下段工具链说明。）
+
+**标准库解析半边在本工具链不可用**：`std::chrono::parse` 在 libstdc++ 到 GCC 14 才实现，GCC 13 只有格式化，故 `ctest -L perf` 在本机会打印 `unsupported | path=std::chrono::parse ...`，解析行只有我方数值。要拿完整四路对照（含解析倍数）需在 MSVC（Windows）或 GCC 14+ 上跑同一基准（探测逻辑见上文「对比基准 `bench_time_format_parse` 的工具链矩阵」）；本机用 GCC 15 直接编译同一 TU 验证过该条件编译分支可工作、量级与 ADR 0075 记录一致（该临时构建的数值不进入本仓基线）。
+
+格式化的两行可以直接对照 ADR 0075「性能护栏」的参考值（`%H%M%S` 188 vs 367 cycles）：标准库侧本次 336.5 cycles 与参考同量级，我方侧本次 123.3 cycles 比参考的 188 更快（参考值来自设计会话的原型测量，工具链与测量口径未固化，按 spec 口径只作量级对照，**不是门禁阈值**）。解析侧我方 84.5 / 88.5 cycles 与参考的 89 cycles 同量级。p99 用的是**轮均值的 p99**（同「基准怎么测」第 3 条的口径：逐元素 p99 在 25–110ns 量级会被计时开销尾部与调度噪声放大到 ±2 倍抖动，基准里仍打印但只作交叉校验）。
+
+自检指纹 9/9 次一致，可用于「两次运行是否真的跑了同一份工作」的复核：`format %H%M%S` = `1276d2c846b93503`、`format %H:%M:%S` = `79cbe156df7c0b03`、`parse`（两个格式串回读的秒值相同）= `75a33552a08a25a3`。
 
 <!-- 下一条基线记录（追加到这里，保持时间顺序） -->
 
