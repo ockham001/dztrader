@@ -94,12 +94,33 @@ static_assert(std::is_trivially_copyable_v<MimicTickCpp>);
 static_assert(std::is_standard_layout_v<MimicTickCpp>);
 static_assert(sizeof(MimicBarDateC) == sizeof(MimicBarDateCpp));
 static_assert(alignof(MimicBarDateC) == alignof(MimicBarDateCpp));
-// 「只换 date、不改 ABI」的硬证据：mimic 的 C 版就是真实 `bar::Bar` 的同尺寸同布局副本，
-// 因此下面两版等价就等价于「把 `Bar::date` 换成 `Date` 不需要重排」。
+// 「只换 date、不改 ABI」的硬证据：mimic 的 C 版照抄真实 `bar::Bar` 的字段与顺序，
+// 因此两版等价就等价于「把 `Bar::date` 换成 `Date` 不需要重排」。
+//
+// 只比 `sizeof`/`alignof` 是不够的（等宽字段互换位置、改名、尾部多一个 padding 字段都能
+// 骗过它们），故逐字段钉 `offsetof` + 类型：任何一处偏移或宽度变化都会编译失败。
+#define DZ_TEST_ASSERT_FIELD_LAYOUT(field)                                                   \
+    static_assert(offsetof(MimicBarDateC, field) == offsetof(bar::Bar, field),               \
+                  "field " #field " moved in mimic Bar layout");                             \
+    static_assert(std::is_same_v<decltype(MimicBarDateC::field), decltype(bar::Bar::field)>, \
+                  "field " #field " changed type in mimic Bar layout")
 static_assert(sizeof(MimicBarDateC) == sizeof(bar::Bar));
 static_assert(alignof(MimicBarDateC) == alignof(bar::Bar));
-static_assert(offsetof(MimicBarDateC, date) == offsetof(bar::Bar, date));
-static_assert(std::is_same_v<decltype(MimicBarDateC::date), decltype(bar::Bar::date)>);
+DZ_TEST_ASSERT_FIELD_LAYOUT(date);
+DZ_TEST_ASSERT_FIELD_LAYOUT(begin_sec);
+DZ_TEST_ASSERT_FIELD_LAYOUT(last_tick_sec);
+DZ_TEST_ASSERT_FIELD_LAYOUT(period_sec);
+DZ_TEST_ASSERT_FIELD_LAYOUT(open);
+DZ_TEST_ASSERT_FIELD_LAYOUT(high);
+DZ_TEST_ASSERT_FIELD_LAYOUT(low);
+DZ_TEST_ASSERT_FIELD_LAYOUT(close);
+DZ_TEST_ASSERT_FIELD_LAYOUT(volume);
+DZ_TEST_ASSERT_FIELD_LAYOUT(turnover);
+DZ_TEST_ASSERT_FIELD_LAYOUT(open_interest);
+DZ_TEST_ASSERT_FIELD_LAYOUT(cum_volume);
+DZ_TEST_ASSERT_FIELD_LAYOUT(cum_turnover);
+DZ_TEST_ASSERT_FIELD_LAYOUT(is_final);
+#undef DZ_TEST_ASSERT_FIELD_LAYOUT
 // memcmp 依赖这两个性质，得钉住
 static_assert(std::is_trivially_copyable_v<MimicBarDateCpp>);
 static_assert(std::is_standard_layout_v<MimicBarDateCpp>);
@@ -699,13 +720,21 @@ TEST_F(DateTest, UnaryOperatorsAreRejected) {
 
 TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
     // AC 原文要「mimic `Bar` 字段布局」——`Bar` 里能用 Date 替换的字段只有 `date`；
-    // 时间字段是交易日内秒（ADR 0031 决策 2），不属 Time 的坐标，保持裸 int32_t 不动。
+    // 时间字段是交易日内秒（ADR 0031 决策 2），不属 `Time` 的坐标，保持裸 `int32_t` 不动。
+    //
+    // 必须先 memset：`Bar` 有 7 字节尾部 padding（is_final@88 之后），两版结构各建一个
+    // **独立局部对象**时这些字节的值未指定，直接整块 memcmp 会把 padding 当字段比。
+    // 实测 clang -O0/-O2 会因 padding 不同而判失败、gcc 恰好清零——这是可移植性缺陷，
+    // 不是断言太严。先清零再比，比的就只剩「字段偏移 + 字段值」，正是要证的东西。
     MimicBarDateC c_row;
+    MimicBarDateCpp cpp_row;
+    std::memset(static_cast<void*>(&c_row), 0, sizeof(c_row));
+    std::memset(static_cast<void*>(&cpp_row), 0, sizeof(cpp_row));
+
     c_row.date = Date{2024, 6, 15};
     c_row.begin_sec = 34200;
     c_row.open = 4000.5;
 
-    MimicBarDateCpp cpp_row;
     cpp_row.date = Date{2024, 6, 15};
     cpp_row.begin_sec = 34200;
     cpp_row.open = 4000.5;
@@ -713,6 +742,14 @@ TEST_F(DateTest, MimicBarDateLayoutIsByteIdenticalToCStruct) {
     EXPECT_EQ(std::memcmp(&c_row, &cpp_row, sizeof(c_row)), 0);
     EXPECT_EQ(c_row.date, cpp_row.date);
     EXPECT_EQ(cpp_row.date, (Date{2024, 6, 15}));
+
+    // 反向：把 C 行整块搬进 C++ 行，字段语义等价
+    MimicBarDateCpp copied;
+    std::memset(static_cast<void*>(&copied), 0, sizeof(copied));
+    std::memcpy(static_cast<void*>(&copied), &c_row, sizeof(c_row));
+    EXPECT_EQ(copied.date, c_row.date);
+    EXPECT_EQ(copied.begin_sec, c_row.begin_sec);
+    EXPECT_EQ(copied.open, c_row.open);
 }
 
 TEST_F(DateTest, MimicTickLayoutIsByteIdenticalToCStruct) {
