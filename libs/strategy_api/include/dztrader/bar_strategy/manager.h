@@ -1827,18 +1827,20 @@ private:
     // ==== 合约元数据来源（#161 接缝 2；组件文档 §3/§8）====
 
     /**
-     * @brief 懒开默认交易库句柄（`dz_db_open_default`：固定本地 `trade.db`，首次调用懒打开）
+     * @brief 懒开数据库句柄（`dz_db_open_lazy`：空句柄，第一次访问某域才打开对应库）
      *
-     * 历史 bar 与合约元数据都在同一个交易库里，因此只开一次、进程内复用。打开失败
-     * 只记一次（`archive_db_attempted_`），不反复尝试——归档域尚未落地时无历史数据是常态，
-     * 每次启动尝试一次足够；数据源恢复要重启进程（与配置加载同口径）。
+     * 历史 bar（归档域）与合约元数据（行情域）分属不同的库（ADR 0073/0074），句柄按域
+     * 懒打开——只用到其中一个域的部署不会被另一个库的不可用牵连。句柄只开一次、进程内
+     * 复用（`archive_db_attempted_`）；各域首次访问打开失败后由句柄逐句柄记住、不再重试，
+     * 因此不反复尝试——归档域尚未落地时无历史数据是常态，每次启动尝试一次足够；数据源
+     * 恢复要重启进程（与配置加载同口径）。
      *
-     * @return 库句柄；nullptr = 库不可用（调用方据此降级）
+     * @return 库句柄；nullptr = 句柄创建失败（调用方据此降级）
      */
     DzDatabase* archive_db() {
         if (!archive_db_attempted_) {
             archive_db_attempted_ = true;
-            archive_db_ = dz_db_open_default();
+            archive_db_ = dz_db_open_lazy();
         }
         return archive_db_;
     }
@@ -2371,9 +2373,10 @@ private:
     std::size_t session_missing_count_ = 0;    ///< 两级 key 都查不到
     std::size_t session_invalid_count_ = 0;    ///< 行非法（无法构成合法表）
     bool session_source_unavailable_ = false;  ///< 数据源不可用（部署级降级）
-    /// 默认交易库句柄（懒开：`dz_db_open_default`；`on_stop` 关闭）。历史与元数据共用。
+    /// 数据库句柄（懒开：`dz_db_open_lazy`，按域懒打开；`on_stop` 关闭）。
+    /// 历史 bar（归档域）与合约元数据（行情域）共用这一个句柄，各域连接按需建立。
     DzDatabase* archive_db_ = nullptr;
-    bool archive_db_attempted_ = false;         ///< 已尝试打开（失败也只试一次）
+    bool archive_db_attempted_ = false;         ///< 已尝试创建句柄（只试一次）
     bool metadata_source_unavailable_ = false;  ///< 元数据源不可用（部署级降级口径）
     std::size_t metadata_loaded_count_ = 0;     ///< 元数据齐全的实例数（诊断）
     std::size_t metadata_failed_count_ = 0;     ///< 元数据缺失/非法而跳过的实例数（诊断）

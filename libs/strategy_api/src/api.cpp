@@ -1536,7 +1536,8 @@ DZ_API DzDatabase* dz_db_open(const char* path) {
         return NULL;
     }
     try {
-        // 只读打开: 库文件不存在时报错返回 NULL (策略自行降级)。
+        // 过渡期入口（已无生产调用点）: 只读打开给定路径的交易库, 库文件不存在时报错返回
+        // NULL (策略自行降级)。入口随 #649 删除。
         return db_open_readonly(path).release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
@@ -1549,9 +1550,10 @@ DZ_API DzDatabase* dz_db_open(const char* path) {
 }
 DZ_API DzDatabase* dz_db_open_default(void) {
     try {
-        // 固定本地交易库 + 首次调用懒打开 + 进程级连接缓存（ADR 0044 决策 3）:
-        // 路径只由 DZTRADER_HOME 决定, 不读 database.json / DZTRADER_DB_* 环境变量。
-        // 每次调用返回独立句柄（共享入口、各自一个 Session），按普通句柄 dz_db_close。
+        // 过渡期入口（已无生产调用点）: 内部实现收敛到无参入口的句柄——空句柄 + 调用时立即
+        // 打开交易域，保留「库不存在则本次调用失败」的旧可观察语义；路径只由 DZTRADER_HOME
+        // 决定。每次调用返回独立句柄（各自一个 Session），按普通句柄 dz_db_close。
+        // 入口随 #649 删除。
         return strategy_api_internal::default_db_handle().release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());
@@ -1565,6 +1567,7 @@ DZ_API DzDatabase* dz_db_open_default(void) {
 DZ_API DzDatabase* dz_db_open_lazy(void) {
     try {
         // 空句柄（ADR 0074 决策 1）：不打开任何库，第一次通过句柄访问某域时才打开对应库。
+        // 生产调用点唯一入口（#648 迁移完成）；#649 删除两个旧入口后本函数更名为 dz_db_open。
         return db_open_lazy_handle().release();
     } catch (const Exception& e) {
         LastError::set(e.code(), e.what());

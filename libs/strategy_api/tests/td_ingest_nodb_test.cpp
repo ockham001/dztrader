@@ -61,7 +61,7 @@ protected:
 
     void TearDown() override {
         dz_release(ctx_);
-        dztrader::strategy_api_internal::reset_default_db_cache_for_test();
+        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         std::filesystem::remove_all(home_);
     }
 

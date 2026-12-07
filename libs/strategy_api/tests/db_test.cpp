@@ -19,11 +19,13 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
 
 #include "db_database.h"
+#include "scoped_home.h"
 #include "td_schema.h"
 #include "test_temp_dir.h"
 
@@ -34,17 +36,19 @@ DzDate day(int y, int m, int d) {
     return dztrader::Date::from_year_month_day(y, m, d).days_since_epoch();
 }
 
-/// 在临时目录建 td 库 (schema_catalog 声明 + 驱动迁移) 并写入样例行。
+/// 临时部署目录（`DZTRADER_HOME`）+ `<home>/db/trade.db`（tdstore 建库门面 + 驱动迁移），
+/// 句柄走无参入口（#648）：路径只由部署环境决定，夹具不再按路径打开库。
 class DbTest : public ::testing::Test {
 protected:
+    std::unique_ptr<dztrader::test::ScopedHome> home_;
     std::string db_path_;
     DzDatabase* db_ = nullptr;
 
     void SetUp() override {
-        const auto dir = dztrader::test::unique_temp_dir("dz_test_strategy_db");
-        std::filesystem::remove_all(dir);
-        std::filesystem::create_directories(dir);
-        db_path_ = (dir / "trade.db").string();
+        home_ = std::make_unique<dztrader::test::ScopedHome>("dz_test_strategy_db");
+        const std::filesystem::path db_dir = home_->home() / "db";
+        std::filesystem::create_directories(db_dir);
+        db_path_ = (db_dir / "trade.db").string();
 
         // 交易库 schema 由 tdstore 建库门面创建 (master 同路径; 测试直接用)。
         (void)dztrader::tdstore::ensure_trade_db(db_path_);
@@ -57,8 +61,8 @@ protected:
             dztrader::db::td_schemas());
         database->migrate();
 
-        db_ = dz_db_open(db_path_.c_str());
-        ASSERT_NE(nullptr, db_) << "dz_db_open failed: " << dz_errmsg();
+        db_ = dz_db_open_lazy();
+        ASSERT_NE(nullptr, db_) << "dz_db_open_lazy failed: " << dz_errmsg();
     }
 
     void TearDown() override {
@@ -66,11 +70,15 @@ protected:
             dz_db_close(db_);
             db_ = nullptr;
         }
+        home_.reset();  // 先关句柄再恢复环境（ScopedHome 析构内部先清缓存后恢复）
     }
 };
 
 }  // namespace
 
+// 过渡期入口 `dz_db_open`（按路径打开；随 #649 删除）自己的错误路径覆盖。本票把**夹具**全部
+// 迁到了「临时部署目录 + 无参入口」，但该入口在迁移期仍保留、语义未变，故其断言原样保留；
+// 随 #649 删除入口时一并删除这两例。
 // 打开不存在的库文件应失败返回 NULL (策略据此降级), 错误码为 DZ_EC_DB_OPEN_FAILED。
 TEST_F(DbTest, OpenReadOnlyMissingFileFails) {
     EXPECT_EQ(nullptr, dz_db_open("/nonexistent/dz_does_not_exist.db"));
@@ -221,7 +229,7 @@ TEST_F(DbTest, QueryNullHandleRejected) {
 // 否则 SDK 水位装载/断档回补在 td Writer 批量提交 (持写锁) 窗口内立即 SQLITE_BUSY →
 // 查询返回 NULL (DZ_EC_SYSTEM), 消费端降级不过滤。
 // 前置: fixture 以回滚日志模式建库 (WAL 下写锁不阻塞读快照, BEGIN EXCLUSIVE 无法触发
-// SQLITE_BUSY)。测试: 只读连接先开启 (走 db_open_readonly, busy_timeout=5000 已生效),
+// SQLITE_BUSY)。测试: 只读连接先开启 (busy_timeout=5000 已生效),
 // 另一连接 BEGIN EXCLUSIVE 抢写锁, 释放线程 200ms 后 COMMIT — 查询阻塞等待锁释放后
 // 成功返回; 无 busy_timeout 则查询在持锁窗口内立即 SQLITE_BUSY 失败。
 TEST_F(DbTest, ReadOnlyQueryWaitsOutWriteLockWindow) {
@@ -239,10 +247,13 @@ TEST_F(DbTest, ReadOnlyQueryWaitsOutWriteLockWindow) {
         ins.exec();
     }
 
-    // 先开只读连接 (走 db_open_readonly): busy_timeout 在抢锁前已设置;
-    // 只读连接无法转 WAL, 库保持回滚日志模式。
-    DzDatabase* ro = dz_db_open(db_path_.c_str());
+    // 先开只读连接: busy_timeout 在抢锁前已设置; 只读连接无法转 WAL, 库保持回滚日志模式。
+    // 句柄按域懒打开, 先做一次查询把交易域连接真正建立起来（在抢写锁之前）。
+    DzDatabase* ro = dz_db_open_lazy();
     ASSERT_NE(nullptr, ro) << dz_errmsg();
+    DzResultSet* warm = dz_db_query_position(ro, "warmup", nullptr, day(2026, 9, 1));
+    ASSERT_NE(nullptr, warm) << dz_errmsg();
+    dz_resultset_close(warm);
 
     // 抢占写锁 (回滚日志模式下 BEGIN EXCLUSIVE 阻塞新读者 →
     // 无 busy_timeout 时查询立即 SQLITE_BUSY)。
@@ -361,8 +372,8 @@ protected:
     }
 
     void TearDown() override {
-        // 释放默认库的进程级连接缓存 (否则 Windows 上连接占住临时目录, remove_all 失败)
-        dztrader::strategy_api_internal::reset_default_db_cache_for_test();
+        // 清零默认库入口的打开计数（#648 起本入口已无连接缓存，句柄由用例自行关闭）
+        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         if (orig_home_) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
         } else {
@@ -396,8 +407,8 @@ TEST_F(DbOpenDefaultTest, OpensFixedLocalTradeDb) {
     EXPECT_FALSE(std::filesystem::exists(home_ + "/configs/database.json"));
 }
 
-// 懒打开 + 进程级入口复用: 首次调用才建立入口; 每次调用返回独立句柄（各自一个只读
-// Session）, 都可独立关闭, 关闭一个不影响另一个仍在用的句柄。
+// 每次调用返回独立句柄（各自一个只读 Session）, 都可独立关闭, 关闭一个不影响另一个仍在用
+// 的句柄。#648 起入口内部实现收敛到无参句柄，不再缓存进程级入口。
 TEST_F(DbOpenDefaultTest, LazilyOpensAndGivesIndependentSessions) {
     create_td_db(db_path_);
     insert_order_row(db_path_, "A", 1001, 1);
@@ -416,7 +427,7 @@ TEST_F(DbOpenDefaultTest, LazilyOpensAndGivesIndependentSessions) {
     dz_resultset_close(rs);
     dz_db_close(second);
 
-    // 全部关闭后再打开: 仍能懒打开（连接仍在缓存里, 无需重建, 也不泄漏）
+    // 全部关闭后再打开: 新句柄照常可用（不泄漏）
     DzDatabase* reopened = dz_db_open_default();
     ASSERT_NE(nullptr, reopened) << dz_errmsg();
     rs = dz_db_query_order(reopened, "A", nullptr, day(2026, 9, 1));
@@ -690,7 +701,7 @@ protected:
             ctx_ = nullptr;
         }
         dztrader::strategy_api_internal::reset_ingest_cache_for_test();
-        dztrader::strategy_api_internal::reset_default_db_cache_for_test();
+        dztrader::strategy_api_internal::reset_default_db_open_attempts_for_test();
         if (orig_home_) {
             dztrader::env::set("DZTRADER_HOME", *orig_home_);
         } else {
