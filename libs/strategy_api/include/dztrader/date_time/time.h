@@ -14,12 +14,12 @@ namespace dztrader {
  * @brief 日内时间：距午夜秒数（墙钟秒，0..86399）
  *
  * 精度口径是**秒**，与 shm 侧的 `DzTime` 同语义；亚秒能力属于通用日期时间库
- * `DateTime`，不在本基本类型上（ADR 0075 决策 1、6）。与 `DzTime` 的双向隐式互转
- * 属于后续票，本类型当前不提供。
+ * `DateTime`，不在本基本类型上（issue #655）。与 `DzTime` 的双向隐式互转属于后续票
+ * （#658），本类型当前不提供。
  *
  * 裸 `int32_t` 构造**不校验且 noexcept**：shm 边界必须能承载任意位模式（如
  * `parse_ctp_time` 的哨兵 `-1`），校验职责归唯一命名工厂
- * `from_seconds_since_midnight()`（ADR 0075 决策 8）。
+ * `from_seconds_since_midnight()`。
  */
 class Time {
     using Parser = details::DateTimeParser;
@@ -112,7 +112,8 @@ public:
     [[nodiscard]] StringType to_string(std::string_view fmt = DEFAULT_FORMAT) const {
         // 秒精度类型没有子秒分量：subsecond 保持 nullopt，%S/%T 恒输出整数秒。
         using Formatter = details::DateTimeFormatter<StringType, std::chrono::nanoseconds>;
-        return Formatter{.hour = hour(), .minute = minute(), .second = second()}.format(fmt, 0);
+        return Formatter{.hour = hour(), .minute = minute(), .second = second()}.format(
+            fmt, NO_FRACTION);
     }
 
     //
@@ -124,7 +125,7 @@ public:
      */
     static Time from_string(std::string_view str, std::string_view fmt = DEFAULT_FORMAT) {
         auto fields = Parser::parse(str, fmt);
-        // 秒精度类型不承载亚秒：小数部分必须显式拒绝，不能静默截断（ADR 0075 决策 6）
+        // 秒精度类型不承载亚秒：小数部分必须显式拒绝，不能静默截断
         if (fields.subsecond) {
             throw std::invalid_argument("time fraction is not supported");
         }
@@ -189,18 +190,18 @@ public:
         return Time{static_cast<int32_t>(new_dur.count())};
     }
 
-    template <details::CoarseTimeDuration DurationType>
+    template <details::WholeSecondDuration DurationType>
     constexpr Time operator-(const DurationType& duration) const noexcept {
         return (*this) + (-duration);
     }
 
-    template <details::CoarseTimeDuration DurationType>
+    template <details::WholeSecondDuration DurationType>
     constexpr Time& operator+=(const DurationType& duration) noexcept {
         *this = *this + duration;
         return *this;
     }
 
-    template <details::CoarseTimeDuration DurationType>
+    template <details::WholeSecondDuration DurationType>
     constexpr Time& operator-=(const DurationType& duration) noexcept {
         *this = *this - duration;
         return *this;
@@ -226,11 +227,16 @@ private:
 
     static constexpr char DEFAULT_FORMAT[] = "%H:%M:%S";
 
+    /// 不输出小数位：格式化器里 fraction<=0 表示「%S/%T 只给整数秒」。
+    static constexpr int32_t NO_FRACTION = 0;
+
+    static constexpr int32_t HOURS_PER_DAY = 24;
     static constexpr int32_t SECS_PER_MIN = std::chrono::minutes::period::num;
     static constexpr int32_t SECS_PER_HOUR = std::chrono::hours::period::num;
     static constexpr int32_t SECS_PER_DAY = std::chrono::days::period::num;
-    static constexpr int32_t HOURS_PER_DAY = SECS_PER_DAY / SECS_PER_HOUR;
-    static constexpr int32_t MINS_PER_HOUR = SECS_PER_HOUR / SECS_PER_MIN;
+
+    static constexpr int32_t MINS_PER_HOUR =
+        std::ratio_divide<std::chrono::hours::period, std::chrono::minutes::period>::num;
 
     int32_t secs_ = 0;  ///< 距离午夜以来的秒数（语义同 DzTime）
 };

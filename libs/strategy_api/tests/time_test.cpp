@@ -61,6 +61,31 @@ struct HasToStringWithFraction<T,
                                std::void_t<decltype(std::declval<const T&>().to_string("%S", 0))>>
     : std::true_type {};
 
+/// Time 的 duration 算术接受哪些时长：秒/分/时可用，毫秒及更细必须被约束挡住。
+template <typename D, typename = void>
+struct CanAddDuration : std::false_type {};
+template <typename D>
+struct CanAddDuration<D, std::void_t<decltype(std::declval<Time>() + std::declval<D>())>>
+    : std::true_type {};
+
+template <typename D, typename = void>
+struct CanSubDuration : std::false_type {};
+template <typename D>
+struct CanSubDuration<D, std::void_t<decltype(std::declval<Time>() - std::declval<D>())>>
+    : std::true_type {};
+
+template <typename D, typename = void>
+struct CanAddAssignDuration : std::false_type {};
+template <typename D>
+struct CanAddAssignDuration<D, std::void_t<decltype(std::declval<Time&>() += std::declval<D>())>>
+    : std::true_type {};
+
+template <typename D, typename = void>
+struct CanSubAssignDuration : std::false_type {};
+template <typename D>
+struct CanSubAssignDuration<D, std::void_t<decltype(std::declval<Time&>() -= std::declval<D>())>>
+    : std::true_type {};
+
 }  // namespace
 
 class TimeTest : public ::testing::Test {
@@ -407,4 +432,51 @@ TEST_F(TimeTest, SubsecondApiRemoved) {
     static_assert(!HasMillisecsTo<Time>::value);
     static_assert(!HasToStringWithFraction<Time>::value);
     SUCCEED();
+}
+
+// ---------------------------------------------------------------------------
+// duration 算术收窄（issue #655）：秒精度的 Time 只接受秒/分/时。
+// 毫秒及更细若在约束层放行、靠函数体里静默取整，是最难发现的一类错误，
+// 所以四个运算符都必须在重载决议阶段就拒绝。dt_common_test 按 #656 AC
+// 保持零改动，故该约束的行为证据落在这里。
+// ---------------------------------------------------------------------------
+TEST_F(TimeTest, DurationArithmeticAcceptsWholeSeconds) {
+    static_assert(CanAddDuration<std::chrono::seconds>::value);
+    static_assert(CanAddDuration<std::chrono::minutes>::value);
+    static_assert(CanAddDuration<std::chrono::hours>::value);
+    static_assert(CanSubDuration<std::chrono::seconds>::value);
+    static_assert(CanSubDuration<std::chrono::minutes>::value);
+    static_assert(CanSubDuration<std::chrono::hours>::value);
+    static_assert(CanAddAssignDuration<std::chrono::seconds>::value);
+    static_assert(CanAddAssignDuration<std::chrono::minutes>::value);
+    static_assert(CanAddAssignDuration<std::chrono::hours>::value);
+    static_assert(CanSubAssignDuration<std::chrono::seconds>::value);
+    static_assert(CanSubAssignDuration<std::chrono::minutes>::value);
+    static_assert(CanSubAssignDuration<std::chrono::hours>::value);
+    SUCCEED();
+}
+
+TEST_F(TimeTest, DurationArithmeticRejectsSubsecond) {
+    static_assert(!CanAddDuration<std::chrono::milliseconds>::value);
+    static_assert(!CanAddDuration<std::chrono::microseconds>::value);
+    static_assert(!CanAddDuration<std::chrono::nanoseconds>::value);
+    static_assert(!CanSubDuration<std::chrono::milliseconds>::value);
+    static_assert(!CanSubDuration<std::chrono::microseconds>::value);
+    static_assert(!CanSubDuration<std::chrono::nanoseconds>::value);
+    static_assert(!CanAddAssignDuration<std::chrono::milliseconds>::value);
+    static_assert(!CanAddAssignDuration<std::chrono::microseconds>::value);
+    static_assert(!CanAddAssignDuration<std::chrono::nanoseconds>::value);
+    static_assert(!CanSubAssignDuration<std::chrono::milliseconds>::value);
+    static_assert(!CanSubAssignDuration<std::chrono::microseconds>::value);
+    static_assert(!CanSubAssignDuration<std::chrono::nanoseconds>::value);
+    SUCCEED();
+}
+
+// Time - Time 仍是合法的时刻差值（返回 duration），不能被上面的收窄误伤。
+TEST_F(TimeTest, TimeDifferenceYieldsDuration) {
+    static_assert(std::is_same_v<decltype(std::declval<Time>() - std::declval<Time>()),
+                                 std::chrono::seconds>);
+    Time a{9, 0, 0};
+    Time b{10, 30, 0};
+    EXPECT_EQ((b - a).count(), 5400);
 }

@@ -49,7 +49,7 @@ concept CoarseTimeDuration =
     std::is_same_v<T, std::chrono::minutes> || std::is_same_v<T, std::chrono::hours>;
 
 // 整秒及更粗的时长（秒/分/时）：秒精度的 `Time` 只接受这三档做算术。
-// 毫秒及更细会让「加半秒」静默取整，故不在其中（ADR 0075 决策 5）。
+// 毫秒及更细会让「加半秒」静默取整，故不在其中。
 template <typename T>
 concept WholeSecondDuration =
     std::is_same_v<T, std::chrono::seconds> || std::is_same_v<T, std::chrono::minutes> ||

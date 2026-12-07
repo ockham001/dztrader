@@ -92,11 +92,23 @@ TEST_F(DateTimeTest, DateAndTime) {
 }
 
 TEST_F(DateTimeTest, TimeAccessorTruncatesSubsecond) {
-    // 秒精度 Time 必然丢弃亚秒；口径是 floor（向负无穷），.9 不进位到下一秒。
+    // 秒精度 Time 必然丢弃亚秒；口径是 floor（向负无穷）。
+    // .9 若用 round 会进位到 46——「这一秒尚未开始就宣称到了」是错误语义。
     DateTime dt = DateTime::from_ymd_hms(2024, 6, 15, 12, 30, 45, 900);
     EXPECT_EQ(dt.time(), (Time{12, 30, 45}));
     EXPECT_EQ(dt.time().seconds_since_midnight(), 45045);
     EXPECT_EQ(dt.millisec(), 900);  // DateTime 自身的亚秒精度不受影响
+}
+
+TEST_F(DateTimeTest, TimeAccessorFloorNotRound) {
+    // 逐毫秒钉住 floor 与 round/ceil 的分歧点：900ms 处 round 得 46、floor 得 45。
+    for (int32_t ms = 0; ms < 1000; ++ms) {
+        DateTime dt = DateTime::from_ymd_hms(2024, 6, 15, 12, 30, 45, ms);
+        EXPECT_EQ(dt.time().second(), 45) << "ms=" << ms;
+    }
+    // 临界点：999ms 仍属 45 这一秒，不能跨过去。
+    DateTime edge = DateTime::from_ymd_hms(2024, 6, 15, 12, 30, 45, 999);
+    EXPECT_EQ(edge.time(), (Time{12, 30, 45}));
 }
 
 TEST_F(DateTimeTest, TimeAccessorKeepsWholeSecond) {
@@ -112,10 +124,12 @@ TEST_F(DateTimeTest, TimeAccessorFloorOnEntireDay) {
 }
 
 TEST_F(DateTimeTest, TimeAccessorPreEpoch) {
-    // 纪元前 1ns 属于 1969-12-31 23:59:59.999999999：floor 口径下仍是 23:59:59，
-    // 不会因向零截断或进位落到 00:00:00。
+    // 纪元前 1ns 属于 1969-12-31 23:59:59.999999999。
+    // 这里 floor 与 round/ceil 会分歧到越界：亚秒余数接近整秒上沿时，
+    // round/ceil 得 86400（Time 的非法值），floor 得 86399。
     DateTime dt{-1};
     EXPECT_EQ(dt.time(), (Time{23, 59, 59}));
+    EXPECT_EQ(dt.time().seconds_since_midnight(), 86399);
 }
 
 TEST_F(DateTimeTest, YearMonthDayWeekday) {
