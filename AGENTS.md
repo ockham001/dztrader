@@ -52,7 +52,14 @@
 
 **agent 侧构建/测试的唯一入口是 `./scripts/gate.sh build|test`**（日志落盘、退出码正确、分命令槽留证）。人类 4 命令工作流（`setup` / `build` / `run-dev` / `clean`）仍以 [README.md](README.md) 为准，其中 `build`/`test` 由 `gate.sh` 统一驱动。**不要 `./scripts/build.sh 2>&1 | tail -N`**——管道把退出码变成 `tail` 的，构建/测试失败会被记成 exit 0 造成假绿（#465 复盘实测：后台 job 显示 `completed, exit code: 0`，输出里却是 `ninja: build stopped: subcommand failed`）。判绿看 `gate: OK` 行或 `.cache/gate/last-status-<cmd>` 槽。
 
-**只改前端时内循环用 `./scripts/gate.sh frontend`**（~55s，跑前端五件套），不要为一处前端改动跑 `build`+`test`——`gate test` 跑的是 1564 个 ctest 用例，与前端零相关（#557 复盘：一张前端票 5 轮门禁白花 ~23 min）。收尾仍走 `preflight`，它已包含同一份五件套。 同理**只改某个 lib 时内循环用 `./scripts/gate.sh test --test-name "<regex>"`**（脚本早已支持 `--test-name`，本仓 `gate test` 是 1 664 个用例的全量；#640–#651 复盘实测：12 票跑了 38 次全量 `gate test`，其中 #646 只是 schema 声明搬迁、#640 只是单函数改名——两票的真实验证面是三个 ctest 目录子集，全量每次白付 ~180 s）。
+**内循环按改动面选口子，不要每轮全量**（#557 复盘：一张前端票 5 轮门禁白花 ~23 min；#656–#659 复盘：只 #658 一票的 7 次全量构建就白付 ~46 min）：
+
+- 只改前端：`./scripts/gate.sh frontend`（~55s，前端五件套；收尾 `preflight` 已含同一份）。
+- 改头文件 / 单模块：`./scripts/gate.sh build --target <target>`——target 名 = 模块前缀 + 测试源文件名去 `.cpp`（保留 `_test`），命名规则见 [ticket-closeout](docs/agents/ticket-closeout.md) §2；实测同一头文件改动全量构建 363–423 s/次，定向 3 个测试 target **4 s**。
+- 只验某个 lib 的用例面：`./scripts/gate.sh test --test-name "<regex>"`（本仓 `gate test` 是 4815 个用例的全量；#640–#651 复盘实测：12 票跑了 38 次全量 `gate test`，其中 #646 只是 schema 声明搬迁、#640 只是单函数改名——两票的真实验证面只是三个 ctest 目录，全量每次白付 ~180 s）。
+- 局部检查：`./scripts/gate.sh preflight --only "<step>"`（部分运行**不写**放行槽位，只供内循环；整轮 `preflight` 只在收尾跑）。
+
+内循环之后**收尾仍必须整轮 `gate build` + `gate test` + `gate preflight`**。
 
 三条容易漏的附带事实：
 
@@ -225,7 +232,7 @@
 ### 本机沙箱（DSH）
 
 - **等 CI 只允许 `./scripts/wait-ci.sh`，禁止手写 `gh api actions/runs` / `gh pr checks` 轮询**（#618 复盘，实测代价见 [ticket-closeout](docs/agents/ticket-closeout.md) §8）。等待用后台作业跑 `./scripts/wait-ci.sh --pr <n>`（`job_output(wait=true)` 取结果；不要 `sleep` 轮询、不要 `gh run watch`）；**`--pr` 在 CI 绿后默认继续等到 PR 真合并**（#633 C3：已 MERGED → 报 MERGED；仍 OPEN 且 armed → 等一轮、未合并重 arm 一次再等；最终报 MERGED 或明确「仍未合并」提示。只想确认 CI 绿、合并之后手工处理时加 `--no-await-merge`（或 `WAIT_CI_AWAIT_MERGE=0`）退回旧行为）；单次快照用 `--status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑，**`--status --pr` 另打一行 `merge_state=`**（OPEN/MERGED/CLOSED + armed + mergeStatus），不再需要裸 `gh pr view` 轮询）；**job 级信息用 `--status --jobs`**（逐 job 的 name/status/conclusion/耗时/当前 step/失败 step——不要再手写 `gh api runs/<id>/jobs`）；刚 push 完的竞态用 `--new-run`（按 head commit 取 **ci.yml** 的 run，不命中旧 run / 不误命中其它 workflow）。**CI 红用 `./scripts/ci-log.sh <run-id>` 定位**：artifact 证据覆盖的 job 走快路径，未覆盖的自动回退 job 日志（先给失败 step，再给失败用例段）；`--json` 供 agent 消费；**exit 0=绿 / 1=找到失败证据 / 2=参数或环境错误 / 3=inconclusive（查不到证据，不是成功）**。**不要** `gh run view --log` / `gh api jobs/logs`（Windows 日志可达数十 MB，#494 实测连续超时 ~25 min）。
-- **判定 CI 红是 flaky 后要重跑，用 `./scripts/wait-ci.sh --rerun-failed <target>`**：裸 `gh run rerun --failed` 在 run 仍未结束时报 `cannot be rerun; This workflow is already running`（#557 实测，白等一轮）。该子命令把「等 run 结束 → 只重跑失败 job → 继续等结论」串成一条命令。
+- **判定 CI 红是 flaky 后要重跑，用 `./scripts/wait-ci.sh --rerun-failed <target>`**：裸 `gh run rerun --failed` 在 run 仍未结束时报 `cannot be rerun; This workflow is already running`（#557 实测，白等一轮）。该子命令把「等 run 结束 → 只重跑失败 job → 继续等结论」串成一条命令。**rerun 绿 = flaky 确认**：登记到 [flaky-tests](docs/agents/flaky-tests.md)（判定口径、登记格式与二次复发的处置只在该文件维护；#656 曾为一个无关的 Windows 用例白付两轮 31 min）。
 - **`job_output(wait=true)` 有宿主侧等待上限**（上限值随宿主配置，以实际返回文案为准）：等可能超过 10 分钟的作业按分段循环等，**分段方法与「为什么必须分段」只在 [ticket-closeout](docs/agents/ticket-closeout.md) §8**（唯一详述处，此处不重复）；判断是否还值得等用 `wait-ci.sh --status`。
 - **每个 bash 调用是独立 PID namespace**：跨调用 `ps`/`pgrep` 看不到宿主栈与兄弟调用的进程（为空 ≠ 没在跑）。验证栈用 `run_in_background` 作业持有生命周期、收尾 `job_kill`；杀本沙箱进程用 **`pgrep -x`**（`pgrep -f` 会命中自身命令行）。细节与隔离栈 recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（唯一详述处）。
 - **仓内搜索用 `git grep`**（只扫版本控制内的文件，天然跳过 `build/`、`install/`、`.cache/`）：`grep -rn --include=*` 全仓跑会扫到编译产物与缓存（#253 实测单次 131.8s、`find .cache` 94.2s）。要搜运行产物再显式指定 `.cache/` 路径。
@@ -259,7 +266,7 @@
 | [docs/ui-trading.md](docs/ui-trading.md) | UI 系统与交易接口规划（蓝图级） |
 | [docs/adr/](docs/adr/) | 架构决策记录，按编号追溯 |
 | [GLOSSARY.md](GLOSSARY.md) | 领域术语表（`domain-modeling` 随改随更） |
-| [docs/agents/](docs/agents/) | 技能配置（issue 载体 / 域文档规则 / 分诊标签）、**标准开发循环（dev-loop）**、构建外围细节（build-appendix）、每票收尾（ticket-closeout）、审查清单（review-checklist）、复盘取证（retro-evidence） |
+| [docs/agents/](docs/agents/) | 技能配置（issue 载体 / 域文档规则 / 分诊标签）、**标准开发循环（dev-loop）**、构建外围细节（build-appendix）、每票收尾（ticket-closeout）、审查清单（review-checklist）、**派审查/验证 verifier 前必读的 prompt 模板与派发规则（verifier-prompt）**、CI flaky 登记（flaky-tests）、复盘取证（retro-evidence） |
 | [third_party/ctp/VENDORED.md](third_party/ctp/VENDORED.md) | CTP 发布包 vendored 与升级流程（`scripts/vendor_ctp.py --sync/--check`）。**收到新的 CTP 发布包压缩包时，先读此文件并按「升级纪律」执行** |
 
 `docs/specs/`、`docs/plans/`、`docs/superpowers/` 是**本地归档**（不在版本控制内）且**已冻结** —— 新设计与计划走 GitHub Issues；与现状冲突时以帧契约与代码为准，**不修改**。

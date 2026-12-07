@@ -35,8 +35,9 @@
 | [agents/triage-labels.md](agents/triage-labels.md) | 分诊五标签的角色↔实际标签映射，以及「拍板闭环」（`ready-for-agent` 的前置条件与 `## 拍板记录` 模板） |
 | [agents/domain.md](agents/domain.md) | 域文档规则：技能的域文档消费约定 + 本仓 ADR 现行模板与编号规则 |
 | [agents/ticket-closeout.md](agents/ticket-closeout.md) | 每票收尾流程：冻结审查 / 门禁 / push scope / PR 与合并 / CI 等待 / 关 issue / 清理与工作区交还 |
-| [agents/verifier-prompt.md](agents/verifier-prompt.md) | verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序 |
-| [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动），每类附本波实例 |
+| [agents/verifier-prompt.md](agents/verifier-prompt.md) | verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序；顶部有「派发前 checklist」（DSH 用 fresh `subagent` 非 fork、五份必带标准源、验证轮一个 verifier 覆盖两轴） |
+| [agents/flaky-tests.md](agents/flaky-tests.md) | CI flaky 测试登记表与处置规则（rerun 绿即登记、二次复发开 bug 票、修复优先 poll-with-timeout 而非放大 sleep） |
+| [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动 / 数值断言口径 §2.9），每类附本波实例 |
 | [agents/retro-evidence.md](agents/retro-evidence.md) | 复盘取证：本项目 DSH 会话日志位置、事件格式、按票号映射会话与提取命令 |
 | [agents/dev-loop.md](agents/dev-loop.md) | 标准开发循环：七步全序列（设计定稿 → 立 spec → 拆票 → 实现 → 审查 → 收尾 → 交接）、上下文纪律、`to-tickets` 停点与被跳过的根因、停点失守的机制根因（5 个技能不可自调用）、备选入口、维护节奏（含技能升级后如何同步派生文档） |
 

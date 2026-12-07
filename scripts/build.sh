@@ -89,6 +89,11 @@ CMAKE_ARGS=(--build --preset "$PRESET")
 if [ ${#TARGETS[@]} -gt 0 ]; then
     # 一个 --target 跟多个值：cmake --build 支持多 target，不需要重复 flag。
     CMAKE_ARGS+=(--target "${TARGETS[@]}")
+else
+    # 内循环提示（#676 复盘 #656–#659）：头文件改动全量重建实测 363–423 s/次，
+    # 而定向编 3 个相关测试 target 只需 4 s。提示放在痛点发生处，避免只写在文档里没人读到。
+    echo "hint: no --target given -> building ALL targets (inner loop: ./scripts/build.sh --target <target>;"
+    echo "      target naming rule in docs/agents/ticket-closeout.md §2)"
 fi
 
 echo "cmake ${CMAKE_ARGS[*]}"

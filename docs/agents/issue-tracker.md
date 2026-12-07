@@ -30,6 +30,7 @@
 
 - **每张票都做成母票的 sub-issue**（`./scripts/issue-create.sh --parent <spec> ...`）：这是台账 R1 与 spec 收口的机器判据——`check_ledger.py` 靠 `subIssuesSummary` 判「子票全关、母票还开着」，用 `Part of #<parent>` 正文行的票**它看不见**，母票会静默空挂（#41、#153 就是这样挂了两天）。源码是既有 issue 时尤其必须做。
 - **每条决策至少落一张子票 AC**（#424 AC4）：spec 里每条 ADR 决策、契约里每条声称的行为，拆票时都要能指向某张子票的某条 AC。缺了这一步，决策会静默地「只实现一半」——ADR 0049 决策 5（回报交易日不一致 ⇒ 报错 + 主动登出）没有任何子票 AC 覆盖，直到 #410 收口才发现，只能补开 #423（#416 取证）。
+- **AC 必须能在本仓 CI 工具链上验证；不能的在建票时写明验证环境**（#676 复盘 #659）：例如「用 `std::chrono::parse` 解析」这类 AC 在 GCC 13 上无法验证（见 [build-appendix](build-appendix.md) 的 libstdc++ 13 特性边界），建票时就要标出「需 GCC 14+/MSVC 验证」并把验证工具链写进拍板记录——否则实现完才发现只能挂 `⏳`，`check_ledger.py` 的 R6 对带 `⏳` 的 AC 一律跳过，债务在台账里永远是绿的（该脚本 docstring「已知盲区 R6」）。
 - **spec 收口时逐条核对**：母票收口评论按 [ticket-closeout.md](ticket-closeout.md) §6「决策逐条符合性表 + 差异清单」逐行核对，差异列的每一行要么有后续票号，要么写明不跟踪理由。
 
 ## spec 复述 ADR 决策：用 ADR 自己的编号

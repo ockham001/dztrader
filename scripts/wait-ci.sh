@@ -1459,7 +1459,15 @@ rerun_failed() {
     # 3) 重跑是**同一个 run id 的第二次 attempt**，因此继续用 wait_run 等它出结论。
     #    首次查询可能仍读到旧的 completed 状态，等一小段再开始。
     sleep "$INTERVAL"
-    wait_run "$rid"
+    # 用子 shell 承接 wait_run 的 exit（它的终态路径是 exit 不是 return），好让本函数
+    # 在「重跑成功」时补一条登记提示（#676：#656 白付两轮 31 分钟给一个 flaky 测试）。
+    local rerun_rc=0
+    ( wait_run "$rid" ) || rerun_rc=$?
+    if [ "$rerun_rc" -eq 0 ]; then
+        echo "hint: rerun green on the same commit -> the first attempt's failure was likely flaky;"
+        echo "      record the test + both attempt links in docs/agents/flaky-tests.md"
+    fi
+    return "$rerun_rc"
 }
 
 # ---- --status：单次快照（#192；不 fork、不循环、立即返回） ----

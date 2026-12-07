@@ -231,7 +231,7 @@ run_step() {
     local name="$1"
     shift
     STEP_SEEN=$((STEP_SEEN + 1))
-    # 步骤选择的**唯一**实现点：29 条 `run_step "name" func` 调用逐行保持原样，
+    # 步骤选择的**唯一**实现点：30 条 `run_step "name" func` 调用逐行保持原样，
     # 所以 `--help` 的 grep 提取与 scripts/tests/test_preflight_chaining.py 的
     # 步骤清单审计都不受影响（#633 C7）。被跳过的步骤不占 STEP 计数——汇总里
     # "all N checks passed" 的 N 才是真正执行过的步数。
@@ -607,12 +607,21 @@ check_issue_create() {
     "$ROOT/scripts/issue-create.sh" --selftest
 }
 
+check_stale_worktrees() {
+    # 已合并票的 worktree / 本地分支残留（#676，复盘 #656–#659）：收尾 §7 要求清，但没有守卫，
+    # #656 合并后其 worktree 与多条历史分支一直躺着。只警告不删除（动别人的 worktree/分支
+    # 属于需确认动作），所以残留告警不阻塞门禁（步骤本身仍会因 selftest/检查器报错而红）。
+    # 先跑夹具自测（临时仓库，不碰工作区），再扫真实仓库。
+    "$PYTHON" scripts/check_stale_worktrees.py --selftest || return $?
+    "$PYTHON" scripts/check_stale_worktrees.py
+}
+
 # ---- 前端 ----------------------------------------------------------------
 
 check_frontend() {
     # 五件套的**唯一实现**在 scripts/frontend-check.sh（#557 复盘）：它同时是
     # `./scripts/gate.sh frontend` 的目标（纯前端票的内循环入口，跳过与前端零相关的
-    # 1564 个 ctest 用例）。这里只做**薄调用**，不重写命令链——两处各写一份，迟早只改
+    # 4815 个 ctest 用例）。这里只做**薄调用**，不重写命令链——两处各写一份，迟早只改
     # 一处（同 #289「denylist 只定义一处」的理由）。
     #
     # 环境前提的全部诊断（缺 npm / 缺 node_modules / node_modules 是符号链接 / ~/.npm
@@ -651,6 +660,7 @@ run_step "review verification marker (#289)" check_review_marker
 run_step "pr create wrapper (#504)" check_pr_create
 run_step "closeout entry (#617)" check_closeout
 run_step "issue create guard (#617)" check_issue_create
+run_step "stale worktrees/branches (#676)" check_stale_worktrees
 if [ "$C_ONLY" -eq 0 ]; then
     run_step "frontend (type-check/lint/lint:css/test/gen:types)" check_frontend
 fi

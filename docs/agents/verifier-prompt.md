@@ -3,6 +3,12 @@
 > 用途：`code-review` 双轴 verifier 的 **prompt 骨架**。[ticket-closeout.md](ticket-closeout.md) §1 第 5 条只留指针，规则正文在这里。
 > 直接复制下面对应的块、替换 `<>` 占位符即可。**不要**写「严格 N 分钟 / 最多 M 次工具调用」这类上限——那是已证伪的失效形态（#309 AC2：107 个历史子会话实测时间盒拦不住长尾，却又逼 verifier 提前分心；见末节「为什么删时间盒」）。
 
+## 派发前 checklist（先过这三条，再复制模板）
+
+1. **用 fresh `subagent`，不用 `subagent_fork`（DSH）**：fork 会把主会话整份上下文种进 verifier，审查失去独立视角；opencode 侧用 `spawn_teammate`。派完后**到最后一个 verifier 返回前不改文件、不 amend、不 push**（ticket-closeout §1.3–1.4）。
+2. **标准源清单五份必带**（缺一份就少一个判据）：清单本身只在下面 §1 的「标准源清单」维护，派发前逐份核——`AGENTS.md` / `CONTRIBUTING.md` / `docs/development-checklist.md` / `docs/unit-test-standard.md` / `docs/agents/review-checklist.md` §2，外加本票触及的契约/ADR 节。
+3. **验证轮用一个 verifier 覆盖两轴**：只修 NON-BLOCKING 的轮次由 Lead 自查后重写标记、不派新 verifier；最多 3 轮修复，第 3 轮仍有 BLOCKING 时修完再跑**一轮只读验证**（ticket-closeout §1.8）。
+
 ---
 
 ## 按 diff 规模选档（§1 / §2 复制前先算）
@@ -55,7 +61,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - `CONTRIBUTING.md`
 - `docs/development-checklist.md`（A 段前端 token 与 stylelint、B 段后台、C 段门禁）
 - `docs/unit-test-standard.md`（测试有效性判据）
-- `docs/agents/review-checklist.md` §2（本仓高频 finding 分类，按 2.1–2.8 逐类主动搜）
+- `docs/agents/review-checklist.md` §2（本仓高频 finding 分类，按 2.1–2.9 逐类主动搜）
 - 本票触及的 `docs/frame_contracts/<topic>.md`（用 `contract_slice.py` 按节取，不要整份读）
 
 步骤如下。

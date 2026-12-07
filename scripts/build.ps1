@@ -44,7 +44,14 @@ try {
 
     $cmakeArgs = @('--build', '--preset', $preset)
     $targets = @($Target | Where-Object { $_ })
-    if ($targets.Count -gt 0) { $cmakeArgs += @('--target') + $targets }
+    if ($targets.Count -gt 0) {
+        $cmakeArgs += @('--target') + $targets
+    }
+    else {
+        # 内循环提示（#676 复盘 #656–#659）：全量重建实测 363–423 s/次，定向编相关 target 只需数秒。
+        Write-Host 'hint: no -Target given -> building ALL targets (inner loop: .\scripts\build.ps1 -Target <target>;'
+        Write-Host '      target naming rule in docs/agents/ticket-closeout.md §2)'
+    }
     & cmake @cmakeArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
