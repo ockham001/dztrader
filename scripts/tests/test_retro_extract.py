@@ -82,7 +82,8 @@ class MaskedFailureLineTest(unittest.TestCase):
         self.assertEqual(
             retro_extract.masked_failure_line("rc=1\n", "./scripts/gate.sh test")[0], "rc!=0"
         )
-        # 只读命令的 FAILED / FAIL: 仍报：管道吞掉退出码，实红只能靠它们补捞。
+        # 读日志的只读命令（cat log.txt）里 FAILED 仍报：管道吞掉退出码时实红靠它补捞；
+        # 读源码/文档的只读命令里则不算（#676，见 test_content_read_of_source_and_docs_is_not_a_failure）。
         self.assertEqual(
             retro_extract.masked_failure_line("FAILED tests/x.py::test_a\n", "cat log.txt")[0],
             "FAILED",
@@ -98,6 +99,64 @@ class MaskedFailureLineTest(unittest.TestCase):
         self.assertIsNone(
             retro_extract.masked_failure_line("rc=1\n", "sed -n '1,20p' scripts/preflight.sh")
         )
+
+    def test_content_read_of_source_and_docs_is_not_a_failure(self) -> None:
+        # #676（复盘 #656–#659）：读源码/文档读到的 FAILED / FAIL: 是内容，不是失败——
+        # #657 digest 的两条（读到 check_docs_links.py 的 print(f"FAIL: ...")）、#659 的一条
+        # （读到 retro-evidence.md 里的 FAILED）全是这种。日志目标仍照常计数（见上一条）。
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                'print(f"FAIL: {len(errors)} broken link(s)")\n',
+                "sed -n '1248,1330p' scripts/check_docs_links.py",
+            )
+        )
+        self.assertIsNone(
+            retro_extract.masked_failure_line(
+                "`FAILED` / `FAIL:` 仍照常计入。\n",
+                "sed -n '128,140p' docs/agents/retro-evidence.md",
+            )
+        )
+        # 读日志/CI artifact 时 FAILED 仍是补捞证据：这条口径不能放宽成「只读一律不看」。
+        self.assertEqual(
+            retro_extract.masked_failure_line(
+                "[  FAILED  ] TimeTest.DurationArithmeticWrapsWithinDay (0 ms)\n",
+                "cat .cache/ci/672/art/build/windows/LastTest.log",
+            )[0],
+            "FAILED",
+        )
+        self.assertEqual(
+            retro_extract.masked_failure_line(
+                "FAILED tests/x.py::test_a\n", "grep FAILED .cache/ci/672/last-test-log.txt"
+            )[0],
+            "FAILED",
+        )
+
+    def test_hand_poll_metric_counts_only_real_gh_calls(self) -> None:
+        # #676：旧口径把 URL、引文、复盘分析命令都算成轮询（#656 报 19 实为 5，#659 报 1 实为 0）。
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("cd repo && gh run list --branch main --limit 5"),
+            ["gh run list"],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds("gh pr checks 672"), ["gh pr checks"]
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds(
+                "gh api repos/o/r/actions/runs/47771334860/jobs --jq '.[]'"
+            ),
+            ["gh api actions/runs"],
+        )
+        # URL / 引文 / description 里的字样不算。
+        self.assertEqual(
+            retro_extract.hand_poll_kinds(
+                'echo "https://github.com/ockham001/dztrader/actions/runs/47771334860/job/1"'
+            ),
+            [],
+        )
+        self.assertEqual(
+            retro_extract.hand_poll_kinds('grep -n "gh run view" AGENTS.md'), []
+        )
+        self.assertEqual(retro_extract.hand_poll_kinds("cat docs/agents/retro-evidence.md"), [])
 
     def test_selftest_command_is_not_a_failure(self) -> None:
         # #413 digest 3/3 条都是 `review_marker.py --selftest` 的预期拒绝输出。

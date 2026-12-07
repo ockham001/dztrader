@@ -31,6 +31,8 @@ agent 会话可能跑在 workspace-write 沙箱里：只有仓库目录可写，
 
 Linux profile（`profiles/linux-gcc`）用 `tools.build:compiler_executables` 把编译器**显式钉在 `/usr/bin/gcc-13`**。这不是冗余配置：它让 conan 源码包（boost / drogon / spdlog / gtest / sqlitecpp）的 `package_id` 与 CI 的 gcc-13 预编译包保持一致。**不要"顺手"改成系统默认编译器** —— 那会造成混链，CI 才暴露。
 
+**libstdc++ 13 的 C++20 库特性边界（#659 实测，2026-12-07）**：GCC 13 的语言核心已够 C++20，但**库**没全跟上——`<format>` / `std::format` ✅、chrono 格式化（`std::formatter<std::chrono::duration>`）✅，**chrono 解析（`std::chrono::parse` / `from_stream`）❌**：libstdc++ 13.4 的 `bits/chrono_io.h` 里仍是 `TODO`，要到 **GCC 14** 才实现（MSVC 一直有）。**写依赖某个 C++20 库特性的代码/基准/测试前，先在本工具链探一下**（`check_cxx_source_compiles` 或直接编一个 TU），不要按「C++20 应该有」写；本仓 CI 是 GCC 13，MSVC 侧的差异会变成 Windows-only 红。同类已知差异：`std::chrono` 的时区/`std::format` 扩展同理按版本核。
+
 工具版本对齐（本地与 CI 必须一致；升级时同一次提交改两边）：
 
 - **clang-format 固定 21.x**：本机从 Ubuntu 官方归档取 `clang-format-21`（`apt-get download clang-format-21` 后 `dpkg -x` 解包，二进制放 `~/.local/bin/clang-format`）；CI 从 [apt.llvm.org](https://apt.llvm.org/) 的 `llvm-toolchain-noble-21` 安装。CI 对 `libs/`+`apps/` 全量 `--dry-run --Werror`
@@ -229,6 +231,8 @@ gh workflow run CI --ref <branch> -f run_perf=true
 - **阈值来自届时 CI runner 的实测基线**，不是 ADR 的 50ns 设计目标，也不是本机基线记录里的数字（机器代差可达数倍）。首次升级时把「哪台 runner、多少样本、算出多少」写进基线记录。
 
 比对本机改动前后时用同一台机器、同一 config，同样取多次运行的中位数。
+
+**同样口径适用于写进 ADR / issue / 文档的数值**（#676）：参考值、收益数字、代价数字都要能指出「机器 + 编译器版本 + 编译选项 + 测量方法」四要素；缺一项就是不可复现的数字（#659 对账 ADR 0075 的 `-O2`/188 cycles 花了 20–30 分钟，而项目 Release 实际是 `-O3 -DNDEBUG`）。一次性数字至少写「实测于 <机器>/<编译选项>」，进基线记录的按本节格式写全。审查侧判据见 [review-checklist](review-checklist.md) §2.9。
 
 ### 基线记录
 

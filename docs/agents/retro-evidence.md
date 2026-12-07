@@ -125,13 +125,16 @@ done < <(find "$BASE" -maxdepth 2 -path '*/session-*/session.v4.jsonl.zstd' -pri
 
 **注意**：`.cache/` 不在版本控制内，跨会话保留但可随时被 `rm -rf`；需要长期保留的结论写进 issue/ADR，不写进 `.cache/`。
 
-### 4.2 digest 里的「预期红」与只读噪声（#424 AC5）
+### 4.2 digest 里的「预期红」与只读噪声（#424 AC5，口径 #676 收窄）
 
-`## masked failures` 只收**交付面**的实红（`isError` 为 false、但输出里有 `rc=[1-9]` / `FAILED` / `FAIL:` / 行首 `error:`）。三类不算：
+`## masked failures` 只收**交付面**的实红（`isError` 为 false、但输出里有 `rc=[1-9]` / `FAILED` / `FAIL:` / 行首 `error:`）。四类不算：
 
 - **`--selftest` 命令整条跳过**：每个检查器都有「必须拒绝」的自测（`review_marker.py --selftest` 预期打印 `-> refuse -> rc=3`）。#413 的 digest 3/3 条全是这种预期输出——逐条排除本身就要花掉复盘的注意力。输出行以 `selftest` 开头的同样忽略。
-- **只读命令的 `rc=[1-9]` 不计**：`sed -n` / `cat` / `grep` / `git show` / `contract_slice.py` 的输出是被引用的文本（#412 的一条就是 `sed` 读到 preflight 注释里的 `rc!=0`）。`FAILED` / `FAIL:` 仍照常计入。
+- **只读命令的 `rc=[1-9]` / 行首 `error:` 不计**：`sed -n` / `cat` / `grep` / `git show` / `contract_slice.py` 的输出是被引用的文本（#412 的一条就是 `sed` 读到 preflight 注释里的 `rc!=0`）。
+- **读源码/文档的只读命令连 `FAILED` / `FAIL:` 也不计**（#676 复盘 #656–#659）：`sed -n … scripts/check_docs_links.py` 读到 `print(f"FAIL: ...")`、`cat docs/agents/retro-evidence.md` 读到本节的 `FAILED`，都不是失败——#657 digest 2 条、#659 digest 1 条全是这种。**但读日志/CI artifact 仍照常计入**（`.log` / `LastTest` / `Testing/Temporary` / `.cache/ci` / artifact 路径、`cat log.txt`）：那才是管道吞掉退出码时补捞实红的证据来源。
 - **反向验证用 `DZ_EXPECT_RED=1` 标注**：拿旧代码跑一遍、确认新测试真的会红，是**有意取到的证据**，不是交付失败。命令前加 `DZ_EXPECT_RED=1`，条目仍进 digest 但带 `expected=expect-red`（#411 的「旧代码测试失败」就是这种）。不标注就只能靠人读 digest 判断。
+
+**手写 CI 轮询指标的口径**（#676）：只数 bash/shell 工具的 `command` 里**真实调用形态**（`gh run list|view` / `gh pr checks` / `gh api … actions/runs`），先剥掉引号内文本——URL（`…/actions/runs/<id>`）、AGENTS 引文、复盘自己 grep 指标名的命令都不再计入（旧口径下 #656 报 19 而实际 gh 端点调用 5 次、#659 报 1 而实际 0 次）。
 
 ## 5. 其他取证源
 

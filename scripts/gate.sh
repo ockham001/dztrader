@@ -106,7 +106,7 @@ if [ "$CMD" = "--selftest" ]; then
     printf '#!/usr/bin/env bash\nexit 0\n' >"$sel_tmp/scripts/check_ledger.py"
     chmod +x "$sel_tmp/scripts/check_ledger.py"
     # 假 preflight.sh（#633 C7）：只为断言「部分运行不落槽 / 整轮落槽」。
-    # 真脚本跑一轮 29 步要 4–5 min，且需要 clang-format / node_modules——端到端断言要的
+    # 真脚本跑一轮 30 步要 4–5 min，且需要 clang-format / node_modules——端到端断言要的
     # 只是「gate.sh 在什么条件下调 record_last_status」，假脚本 echo 一行即可。
     # 它照抄真脚本对 `--only/--from` 的处理口径：不因选择参数报错，直接成功。
     cat >"$sel_tmp/scripts/preflight.sh" <<'SEL_FAKE_PREFLIGHT'
@@ -501,7 +501,7 @@ case "$CMD" in
         # 前端五件套（#570 复盘）：纯前端票的内循环验证面。
         #
         # **为什么要这个子命令**：#557 一张票经历了 5 轮「改 → gate build+test+preflight」，
-        # 每轮 ~545s，其中 `gate test` 的 158–170s 跑 1564 个 ctest 用例——与前端改动零相关。
+        # 每轮 ~545s，其中 `gate test` 的 158–170s 跑 4815 个 ctest 用例——与前端改动零相关。
         # 5 轮 ≈ 23 分钟纯浪费。本子命令把内循环压到 ~55s，收尾仍走 preflight（它已包含
         # 同一份五件套，见 scripts/preflight.sh 的 check_frontend）。
         #

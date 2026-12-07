@@ -1,0 +1,30 @@
+# Flaky 测试登记
+
+CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口：rerun 绿之后**没有登记处**，
+同一个测试下次再红只能从头排查一遍——#656 就为一个与改动无关的 Windows 测试白付两轮
+`--rerun-failed`（975 s + 868 s）。
+
+## 规则
+
+1. **判定 flaky 的唯一口径**：同一个 commit 上 CI 红，`./scripts/wait-ci.sh --rerun-failed <target>`
+   重跑后绿。**一次红就开票是噪音**，只有 rerun 绿才登记。
+2. 登记到下面的表：测试名（文件:用例）、平台/分片、症状、**两次 attempt 的 run/job 链接**、处置状态。
+   `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。
+3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
+   `GTEST_SKIP()` 并写明票号——**不要**静默删断言、也不要只把固定 `sleep` 放大。
+4. **修复形态**：优先「poll 到判据成立即早退」的等待（参照
+   `apps/master/tests/io_context_wait.h` 的 `run_io_until`），避免拿绝对时间赌 CI 机器负载。
+5. 本表是**复盘与排障的索引**，不是门禁：不要求每次 CI 红都来登记（只有 rerun 绿才登记）；
+   `gate preflight` 不检查本表格式。
+
+## 登记表
+
+| 测试 | 平台 / 分片 | 症状 | 证据（两次 attempt） | 处置 |
+|---|---|---|---|---|
+| `TdPersistWriterTest.MarketWriterRecoversWhenMasterRebuildsDatabase`（`apps/ctp/tests/td_persist_writer_test.cpp`） | Windows / `ctp-master` | 同一 commit 连续两次失败（634 ms / 681 ms），同 run 的 Linux `ctp-master` 分片与本地复跑均绿；与当时 #656 的 `date_time` 头改动无关（该用例只碰 tdstore 写入者） | run 47771334860：attempt 1 job 146470805063、attempt 2 job 146477739769（#656 / PR #672，2026-12-07） | 待开 `bug` 票（#676 只登记不修；该用例的 10 s `wait_flush` + 200 ms 反证在慢 Windows runner 上偏紧，修复优先换 poll-with-timeout） |
+
+## 相关
+
+- 重跑入口：[`scripts/wait-ci.sh`](../../scripts/wait-ci.sh) 的 `--rerun-failed`（等 run 结束 → 只重跑失败 job → 继续等）。
+- 排障入口：[`scripts/ci-log.sh`](../../scripts/ci-log.sh)（artifact 快路径 + job 日志回退）。
+- 测试判据：[unit-test-standard.md](../unit-test-standard.md)（有效性 / 覆盖 / 一致性 / 成本 / 基建）。

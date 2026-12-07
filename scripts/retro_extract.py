@@ -94,14 +94,30 @@ MASKED_FAILURE_RES = (
 # 手写 CI 轮询指标（#618 AC：可选量化，供下一轮复盘对比「等 CI 只允许 wait-ci.sh」纪律）。
 # 背景：CI 专题会话 10 turns / 56.4 ks 里手写轮询 91 条（`gh api runs/<id>/jobs`、
 # `gh pr checks` + sleep），是 `wait-ci.sh` 12 次的 7 倍，9 个手写循环合计 109 分钟。
-# 这里只统计**查询端点出现在命令文本里的次数**——会话事件不足以可靠还原循环边界，
-# 重复次数已足以量化纪律执行情况；digest 里与 wait-ci 次数并排打印，比值即指标。
-HAND_POLL_PATTERNS = (
-    ("gh api actions/runs", "actions/runs"),
-    ("gh run view", "gh run view"),
-    ("gh run list", "gh run list"),
-    ("gh pr checks", "gh pr checks"),
+# 这里只统计**真实轮询调用**的次数——会话事件不足以可靠还原循环边界，重复次数已足以量化
+# 纪律执行情况；digest 里与 wait-ci 次数并排打印，比值即指标。
+#
+# #676（复盘 #656–#659）收窄口径：旧实现用子串匹配整条 `arguments`（含 description / prompt），
+# 于是 URL（`https://github.com/.../actions/runs/<id>`）、AGENTS 里被引用的规则原文、以及
+# 「引用指标名」的分析命令全被算成轮询（#656 digest 报 19，实际 gh 端点调用 5 次；#659 报 1，
+# 实为复盘自己 grep 指标名）。现在只认 bash/shell 工具的 `command`，先剥掉引号内文本，再按
+# 真实调用形态（`gh run list|view` / `gh pr checks` / `gh api ... actions/runs`）匹配。
+HAND_POLL_RES = (
+    ("gh run list", re.compile(r"(?<![/\w])gh\s+run\s+list\b")),
+    ("gh run view", re.compile(r"(?<![/\w])gh\s+run\s+view\b")),
+    ("gh pr checks", re.compile(r"(?<![/\w])gh\s+pr\s+checks\b")),
+    ("gh api actions/runs", re.compile(r"(?<![/\w])gh\s+api\b[^\n]*\bactions/runs\b")),
 )
+HAND_POLL_TOOL_NAMES = frozenset({"bash", "shell"})
+_QUOTED_TEXT_RE = re.compile(r'"[^"]*"|\'[^\']*\'')
+
+
+def hand_poll_kinds(command: str) -> list[str]:
+    """命令文本里真实出现的 CI 轮询调用种类（引号内文本与 URL 不算）。"""
+    if not command.strip():
+        return []
+    stripped = _QUOTED_TEXT_RE.sub("", command)
+    return [label for label, pattern in HAND_POLL_RES if pattern.search(stripped)]
 
 # 预期红（#424 AC5）：下列命令的「失败」是**设计内**的，不能算交付失败。
 #   - `--selftest`：仓库里每个检查器都有「必须拒绝」的自测（`review_marker.py --selftest`
@@ -384,6 +400,19 @@ def is_read_only_command(command: str) -> bool:
     return True
 
 
+# 「读的是日志/CI artifact 而不是源码/文档」的判据（#676）：只读命令读到 `FAILED` / `FAIL:`
+# 时，只有日志类目标才算「失败证据」——读 `scripts/check_docs_links.py` 里的
+# `print(f"FAIL: ...")` 或 `docs/agents/retro-evidence.md` 里的 `FAILED` 只是内容。
+# `cat log.txt` 是 #656 复盘里读 CI artifact 的形态（保留原口径），所以 `log.txt` 也算日志目标。
+LOG_ARTIFACT_RE = re.compile(
+    r"\.log\b|LastTest|Testing/Temporary|\.cache/ci\b|artifacts?/|log\.txt|ci-log"
+)
+
+
+def _reads_log_artifacts(command: str) -> bool:
+    return bool(LOG_ARTIFACT_RE.search(command))
+
+
 def _is_type_declaration_error_line(line: str) -> bool:
     """`error:` 行是否是契约/源码里的类型声明（与命令类型无关，#316 AC6）。
 
@@ -429,11 +458,16 @@ def masked_failure_line(text: str, command: str = "") -> tuple[str, str] | None:
     调用方必须先用 `MASKED_FAILURE_TOOL_NAMES` 过滤工具类型——被 read/grep 出来的
     `FAILED` 文本是内容，不是本次调用的失败。
 
-    `command` 是 tool call 的命令文本（默认空 = 旧口径），三类豁免都用它判定：
+    `command` 是 tool call 的命令文本（默认空 = 旧口径），豁免都用它判定：
 
     - **预期红命令**（`expected_red_kind == 'selftest'`）整条返回 None（#424 AC5）；
     - **只读命令**（见 `is_read_only_command`）的行首 `error:` **与 `rc=[1-9]` 都不计**
-      ——那是被引用的内容（#316 AC6 / #424 AC5）；`FAILED` / `FAIL:` 仍照常计入；
+      ——那是被引用的内容（#316 AC6 / #424 AC5）；
+    - **读源码/文档的只读命令**（读的目标不是日志/CI artifact，见 `_reads_log_artifacts`）
+      连 `FAILED` / `FAIL:` 也不计：`scripts/check_docs_links.py` 里写着 `print(f"FAIL: ...")`、
+      `docs/agents/retro-evidence.md` 里写着 `FAILED`，读到它们不是本次调用的失败
+      （#676 复盘 #656–#659 的 digest 假阳性）；**读日志（`.log` / `LastTest` / `.cache/ci`
+      / artifact）仍照常计入**——那才是被管道吞掉退出码时补捞实红的证据来源。
     - 类型声明形状的 `error:` 行（见 `_is_type_declaration_error_line`）与命令无关，
       一律不计入（#316 AC6）。
 
@@ -442,6 +476,7 @@ def masked_failure_line(text: str, command: str = "") -> tuple[str, str] | None:
     if expected_red_kind(command) == EXPECTED_RED_SELFTEST:
         return None
     read_only = is_read_only_command(command)
+    content_read = read_only and not _reads_log_artifacts(command)
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith(SELFTEST_OUTPUT_PREFIX):
@@ -453,6 +488,8 @@ def masked_failure_line(text: str, command: str = "") -> tuple[str, str] | None:
                 continue  # 内容/类型声明，不是本次调用的失败；同一行其它模式仍然生效
             if label == "rc!=0" and read_only:
                 continue  # 只读输出里的 rc=1 是被引用的文本（#424 AC5）
+            if label in ("FAILED", "FAIL:") and content_read:
+                continue  # 读源码/文档读到的字面量是内容（#676）
             return label, stripped[:160].replace("\n", " ")
     return None
 
@@ -710,8 +747,13 @@ def extract(path: Path, decompose: bool = False) -> str:
                 ("gh pr", "gh pr"),
                 ("gh issue", "gh issue"),
                 ("git worktree", "git worktree"),
-            ) + HAND_POLL_PATTERNS:
+            ):
                 if needle in lowered:
+                    patterns[key] += 1
+            # 手写 CI 轮询单独计数（#676）：只认 bash/shell 的 command，且只认真实 gh 调用
+            # 形态——URL、AGENTS 引文、复盘里引用指标名的命令都不算。
+            if name in HAND_POLL_TOOL_NAMES:
+                for key in hand_poll_kinds(args.get("command") or ""):
                     patterns[key] += 1
         elif kind == "tool/result":
             message = data.get("message") or {}
@@ -774,8 +816,8 @@ def extract(path: Path, decompose: bool = False) -> str:
     out.append(f"- tools: {dict(tools.most_common())}")
     out.append(f"- command patterns: {dict(patterns)}")
     # #618：「等 CI 只允许 wait-ci.sh」的量化对照。比值 >1 说明手写轮询比唯一入口用得多，
-    # 下一轮复盘据此判断纪律是否真的被执行（详见 HAND_POLL_PATTERNS 注释）。
-    hand_polls = sum(patterns.get(key, 0) for key, _needle in HAND_POLL_PATTERNS)
+    # 下一轮复盘据此判断纪律是否真的被执行（口径与假阳性修正见 HAND_POLL_RES 注释）。
+    hand_polls = sum(patterns.get(key, 0) for key, _pattern in HAND_POLL_RES)
     out.append(
         f"- hand-written CI polling: {hand_polls} (wait-ci calls: {patterns.get('wait-ci', 0)})"
     )
