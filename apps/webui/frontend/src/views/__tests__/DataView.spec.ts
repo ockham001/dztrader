@@ -4,7 +4,9 @@ import { mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
+import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { dataBrowserApi } from '@/api/dataBrowser'
+import { ApiError } from '@/api/client'
 import type { DataBrowserTable } from '@/types/dataBrowser'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
@@ -13,8 +15,10 @@ import type { DataBrowserTable } from '@/types/dataBrowser'
 // 以同型 stub 替代（先例 components/logs/__tests__/LogViewerTab.spec.ts）：
 // 根节点把原生 scroll 事件转发成组件事件（本页的防抖逻辑挂在这里），
 // 并把 items 全量渲染出来——测试要能断言「渲染的是 offset 那一段行」。
+// #699：stub 额外暴露 scrollToItem（真实组件同名 API），用于断言过滤/排序变化后
+// 滚动位置回到首行——否则深位置过滤后视口会停在旧行号、只看到骨架。
 vi.mock('vue-virtual-scroller', async () => {
-  const { defineComponent, h } = await import('vue')
+  const { defineComponent, h, ref } = await import('vue')
   const RecycleScroller = defineComponent({
     name: 'RecycleScroller',
     props: {
@@ -23,10 +27,17 @@ vi.mock('vue-virtual-scroller', async () => {
       keyField: { type: [String, Function], default: 'id' },
     },
     emits: ['scroll'],
-    setup(props, { slots, emit }) {
+    setup(props, { slots, emit, expose }) {
+      const root = ref<HTMLElement | null>(null)
+      expose({
+        scrollToItem: (index: number) => {
+          if (root.value) root.value.scrollTop = index * (props.itemSize as number)
+        },
+      })
       return () => h(
         'div',
         {
+          ref: root,
           class: 'recycle-scroller-stub',
           onScroll: (event: Event) => { emit('scroll', event) },
         },
@@ -318,6 +329,58 @@ describe('DataView（#698 数据管理页）', () => {
     wrapper.unmount()
   })
 
+  it('无过滤且 total=0：仍走原空态分支（empty_hint），不出现「无匹配行」提示', async () => {
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 0, items: [] })
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-empty-hint"]').text()).toContain('sync_instruments')
+    // 「无匹配行」只属于过滤态；无过滤的空表是「表为空」，两者不得混
+    expect(wrapper.find('[data-test="data-no-matches"]').exists()).toBe(false)
+    // 空表态维持 #698 版式：不渲染表头/过滤行
+    expect(wrapper.find('[data-test="data-filter-row"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('有过滤且 total=0：保留表头/过滤行，数据区提示「无匹配行」而非空态', async () => {
+    const wrapper = await mountLoadedView()
+    vi.useFakeTimers()
+    // 过滤后命中 0 行（不是表为空）
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 0, items: [] })
+
+    await wrapper.find(TEXT_INPUT).setValue('zzz')
+    await wrapper.find(TEXT_INPUT).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+
+    // 过滤行仍在：用户可以在当前结果上继续调整，而不是被迫先全部清空
+    expect(wrapper.find('[data-test="data-columns"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-filter-row"]').exists()).toBe(true)
+    const noMatches = wrapper.find('[data-test="data-no-matches"]')
+    expect(noMatches.exists()).toBe(true)
+    expect(noMatches.text()).toBe('无匹配行，调整过滤条件或点『清空过滤』')
+    // 不显示「表为空 / empty_hint」——那不是本表的事实
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('sync_instruments')
+    // 页头「共 0 行」与清空按钮保持可用
+    expect(wrapper.find('[data-test="data-total"]').text()).toBe('共 0 行')
+    expect(wrapper.find('[data-test="data-clear-filters"]').attributes('disabled')).toBeUndefined()
+
+    // 清空过滤后回到无过滤口径：本表实际非空 → 表格恢复
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({
+      available: true,
+      total: 1000,
+      items: Array.from({ length: PAGE_SIZE }, (_, i) => ({
+        instrument_id: `row-${i}`,
+        contract_size: i,
+      })),
+    })
+    await wrapper.find('[data-test="data-clear-filters"]').trigger('click')
+    await flushAsync()
+    expect(wrapper.find('[data-test="data-no-matches"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('无 empty_hint 的表为空时回落到通用空态文案（不硬编码 sync_instruments）', async () => {
     vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ table, limit = PAGE_SIZE }) => {
       if (table === 'trading_sessions') return { available: true, total: 0, items: [] }
@@ -365,6 +428,370 @@ describe('DataView（#698 数据管理页）', () => {
     expect(wrapper.find('[data-test="data-rows-error"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="data-degraded"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // ===== #699：表头排序 + 过滤行（契约 rest §2.11.3 + §4）=====
+
+  /** 文本列过滤输入框（instrument_id） */
+  const TEXT_INPUT = '[data-test="data-filter-input-instrument_id"]'
+  /** 数值列过滤输入框（contract_size） */
+  const NUM_INPUT = '[data-test="data-filter-input-contract_size"]'
+
+  it('过滤行按列类型裁剪运算符：text 6 种、数值 7 种（不出现对方类型运算符）', async () => {
+    const wrapper = await mountLoadedView()
+
+    // 过滤行每列一个单元格，运算符下拉是契约 token（显示中文标签、发送 token）
+    expect(wrapper.find('[data-test="data-filter-row"]').exists()).toBe(true)
+    const textOps = wrapper.findAll('[data-test="data-filter-op-instrument_id"] option')
+      .map(option => option.attributes('value'))
+    expect(textOps).toEqual(['contains', 'eq', 'ne', 'begins', 'ends', 'is_null'])
+
+    const numericOps = wrapper.findAll('[data-test="data-filter-op-contract_size"] option')
+      .map(option => option.attributes('value'))
+    expect(numericOps).toEqual(['eq', 'ne', 'gt', 'ge', 'lt', 'le', 'between'])
+    // 文本列不出现数值专用运算符，反之亦然
+    expect(textOps).not.toContain('between')
+    expect(textOps).not.toContain('gt')
+    expect(numericOps).not.toContain('contains')
+    expect(numericOps).not.toContain('is_null')
+    wrapper.unmount()
+  })
+
+  it('过滤输入防抖 300ms：连续输入只在停顿后发一次（中间无逐字符请求）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 首屏第一页
+    vi.useFakeTimers()
+
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('r')
+    await input.setValue('rb')
+    await input.setValue('rb2')
+
+    // 停顿未满 300ms：一次请求都不发（否则 dzweb 单 IO 线程会被逐字符请求挤爆）
+    await vi.advanceTimersByTimeAsync(299)
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+
+    // 停顿满 300ms：只发一次，且带最后输入的过滤条件、offset=0
+    await vi.advanceTimersByTimeAsync(1)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb2' }],
+    })
+    wrapper.unmount()
+  })
+
+  it('过滤输入回车立即发请求（不等防抖 300ms，且不再补发一次）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('ag')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'ag' }],
+    })
+
+    // 回车已清掉该列的防抖计时器：300ms 后不得再补一次
+    await vi.advanceTimersByTimeAsync(400)
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('视图重挂载（路由离开再回来）：过滤输入按 store.filters 回填，不出现「查询带过滤、输入框空白」', async () => {
+    const wrapper = await mountLoadedView()
+    vi.useFakeTimers()
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('rb2')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+
+    const store = useDataBrowserStore()
+    expect(store.filters).toEqual([
+      { column: 'instrument_id', op: 'contains', value: 'rb2' },
+    ])
+    wrapper.unmount()
+
+    // 模拟路由重新进入：同一 Pinia 实例（store 是单例、条件跨组件生命周期保留）、新组件实例
+    const remounted = await mountLoadedView()
+    expect(store.filters).toHaveLength(1)
+    expect((remounted.find(TEXT_INPUT).element as HTMLInputElement).value).toBe('rb2')
+    // 重拉第一页仍带同一过滤条件（不是「输入框空白但查询还在过滤」的错位）
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb2' }],
+    })
+    remounted.unmount()
+  })
+
+  it('过滤变化后 offset 归零：深位置滚动后输入过滤，新请求从 0 开始且滚动回到首行', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 先滚到第 600 行触发一次深位置请求
+    ;(scroller.element as HTMLElement).scrollTop = 21600
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 600,
+      limit: PAGE_SIZE,
+    })
+
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('rb')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+
+    // 结果集行号已变：必须从 offset=0 重拉（不是沿用 600）
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    // 视口回到首行：否则深位置过滤后只会看到骨架
+    expect((scroller.element as HTMLElement).scrollTop).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('表头点击三态循环：none→asc→desc→none，显示 ▲/▼ 指示', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const header = (): ReturnType<VueWrapper['find']> =>
+      wrapper.find('[data-test="data-sort-contract_size"]')
+
+    await header().trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'contract_size',
+      dir: 'asc',
+    })
+    expect(header().text()).toContain('▲')
+
+    await header().trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'contract_size',
+      dir: 'desc',
+    })
+    expect(header().text()).toContain('▼')
+
+    // 第三次点击回默认业务键升序：请求里不再带 sort/dir，指示消失
+    await header().trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect(header().text()).not.toContain('▲')
+    expect(header().text()).not.toContain('▼')
+    expect(rowsMock).toHaveBeenCalledTimes(4)  // 首屏 + 三次点击
+    wrapper.unmount()
+  })
+
+  it('过滤与排序叠加：合并进同一请求（服务端 AND + 排序），不从 offset 600 续用', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    await wrapper.find('[data-test="data-sort-contract_size"]').trigger('click')
+    await flushAsync()
+
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('rb')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      sort: 'contract_size',
+      dir: 'asc',
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    wrapper.unmount()
+  })
+
+  it('is_null 隐藏值输入框，选中即按无 value 条件过滤', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const select = wrapper.find('[data-test="data-filter-op-instrument_id"]')
+    expect(wrapper.find(TEXT_INPUT).exists()).toBe(true)
+
+    await select.setValue('is_null')
+    await flushAsync()
+
+    expect(wrapper.find(TEXT_INPUT).exists()).toBe(false)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'is_null' }],
+    })
+    wrapper.unmount()
+  })
+
+  it('between：两个输入框，两端都填才生效（只填一端不发请求）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    await wrapper.find('[data-test="data-filter-op-contract_size"]').setValue('between')
+    await flushAsync()
+    const low = wrapper.find('[data-test="data-filter-low-contract_size"]')
+    const high = wrapper.find('[data-test="data-filter-high-contract_size"]')
+    expect(low.exists()).toBe(true)
+    expect(high.exists()).toBe(true)
+
+    await low.setValue('10')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 只填一端 = 不生效，不发请求
+
+    await high.setValue('20')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'contract_size', op: 'between', value: [10, 20] }],
+    })
+
+    // 下限 > 上限：闭区间非法，前端兜底不发请求（权威校验在后端 400）
+    await low.setValue('30')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    // 改回合法区间后重新生效
+    await low.setValue('5')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'contract_size', op: 'between', value: [5, 20] }],
+    })
+    wrapper.unmount()
+  })
+
+  it('数值框空串视为该列无过滤；非数字不发请求（前端兜底，权威校验在后端）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    await wrapper.find(NUM_INPUT).setValue('10')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'contract_size', op: 'eq', value: 10 }],
+    })
+
+    // 非数字：不发请求（不发非法参数去换后端 400）
+    await wrapper.find(NUM_INPUT).setValue('abc')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    // 清空：该列回到「无过滤」，请求里不再有 filters
+    await wrapper.find(NUM_INPUT).setValue('')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    wrapper.unmount()
+  })
+
+  it('一键清空过滤：清空全部条件 + 输入框复位 + offset 归零重拉', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    vi.useFakeTimers()
+
+    const clear = (): ReturnType<VueWrapper['find']> =>
+      wrapper.find('[data-test="data-clear-filters"]')
+    expect(clear().exists()).toBe(true)
+    // 无过滤时按钮禁用
+    expect(clear().attributes('disabled')).toBeDefined()
+
+    await wrapper.find(TEXT_INPUT).setValue('rb')
+    await wrapper.find(TEXT_INPUT).trigger('keydown', { key: 'Enter' })
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(clear().attributes('disabled')).toBeUndefined()
+
+    await clear().trigger('click')
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(3)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    expect((wrapper.find(TEXT_INPUT).element as HTMLInputElement).value).toBe('')
+    expect(clear().attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('504（查询超时）：行错误区显示「排序太慢，请先加过滤」', async () => {
+    vi.mocked(dataBrowserApi.rows).mockRejectedValue(
+      new ApiError(504, { error: 'query timeout, add filters first', code: 'query_timeout' }),
+    )
+    const wrapper = await mountLoadedView()
+
+    const error = wrapper.find('[data-test="data-rows-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toBe('排序太慢，请先加过滤')
+    wrapper.unmount()
+  })
+
+  it('过滤行与表头/数据行共用 .data-view__cell 布局类，虚拟滚动行高仍为 36px', async () => {
+    const wrapper = await mountLoadedView()
+
+    const filterCells = wrapper.findAll('[data-test="data-filter-row"] .data-view__cell')
+    expect(filterCells).toHaveLength(2)  // 每列一个，与列数一致
+    // 列对齐只靠同一组 .data-view__cell：过滤行不得另写一套列宽
+    for (const cell of filterCells) expect(cell.classes()).toContain('data-view__cell')
+    // 既有行高不变（#698 AC）：虚拟滚动 item-size 仍是 36
+    const scroller = wrapper.findComponent({ name: 'RecycleScroller' })
+    expect(scroller.props('itemSize')).toBe(36)
     wrapper.unmount()
   })
 })

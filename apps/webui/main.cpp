@@ -504,7 +504,8 @@ int main(int argc, char* argv[]) {
         repo, td_account_registry, process_mirror, shm_writer));
     // 数据浏览器（契约 rest §2.11）：只读直查行情库四张平台自有表（合约字典 + 小节三表）。
     // 表清单来自编译期注册表（dzmarketstore 的 dbschema 声明，无 PRAGMA 反射）；行查询每请求
-    // 独立只读连接、200 ms busy 档，库不可用回 200 降级（§2.11.3）。本票只支持 offset/limit。
+    // 独立只读连接、200 ms busy 档，库不可用回 200 降级（§2.11.3）。支持 offset/limit 分页、
+    // sort/dir 服务端排序与 filters 多列过滤（#699；COUNT 与分页共用同一 WHERE，5 s 中止回 504）。
     auto data_browser_query =
         std::make_shared<dztrader::webui::DataBrowserQuery>(market_db_path_cb);
     drogon::app().registerController(

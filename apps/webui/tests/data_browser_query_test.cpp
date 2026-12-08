@@ -1,7 +1,9 @@
 /**
  * @file data_browser_query_test.cpp
- * @brief 数据浏览器行查询（契约 rest §2.11.1 / §2.11.3）：offset/limit 参数校验、
- *        count + 分页、默认业务键升序、类型映射、降级、深翻页护栏与单查询超时。
+ * @brief 数据浏览器行查询（契约 rest §2.11.1 / §2.11.3）：offset/limit/sort/dir/filters
+ *        参数校验、文本与数值运算符过滤（LIKE 字面量转义 / 数值比较 / between）、多列 AND、
+ *        排序与业务键 tie-break、total 与 items 同源、count + 分页、类型映射、降级、
+ *        深翻页护栏与单查询超时。
  *
  * 库一律用**真 schema** 建库（`td_market_db_fixture.h` 的 `ensure_market_db`，不手抄 DDL）；
  * 行数据用夹具写入。深翻页护栏与 5 s 超时用可注入阈值触发（生产量级今天永不触发）。
@@ -20,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -151,6 +154,75 @@ protected:
         EXPECT_TRUE(result.body.contains("total"));
         EXPECT_TRUE(result.body["items"].is_array());
     }
+
+    /// 契约 rest §2.11.3 的 400 `{"error":"bad request"}`（无 code）。
+    static void expect_bad_request(const DataBrowserQueryResult& result) {
+        EXPECT_EQ(result.status, DataBrowserQueryStatus::BadRequest);
+        ASSERT_TRUE(result.body.is_object());
+        EXPECT_EQ(result.body.value("error", ""), "bad request");
+        EXPECT_FALSE(result.body.contains("code"));
+        EXPECT_EQ(result.body.size(), 1U) << result.body.dump();
+    }
+
+    /// 用生产同一条 parse 校验构造参数（合法用例专用；非法用例直接断 parse）。
+    static DataBrowserQueryParams parsed(const std::map<std::string, std::string>& raw) {
+        const auto params = parse_params(raw);
+        EXPECT_TRUE(params.has_value()) << nlohmann::json(raw).dump();
+        return params.value_or(DataBrowserQueryParams{});
+    }
+
+    /// 只给 filters 的合法参数（JSON 文本按契约「URL 解码后」形态给出）。
+    static DataBrowserQueryParams parsed_filters(const std::string& filters_json) {
+        return parsed({{"filters", filters_json}});
+    }
+
+    /// items 里的合约 id 序列（按返回顺序）。
+    static std::vector<std::string> item_ids(const DataBrowserQueryResult& result) {
+        std::vector<std::string> ids;
+        for (const auto& item : result.body["items"]) {
+            ids.push_back(item["instrument_id"].get<std::string>());
+        }
+        return ids;
+    }
+
+    /// 文本过滤夹具：ASCII 大小写、`%` / `_` / `\` 字面量与可空文本列（NULL 三值逻辑）。
+    void seed_text_fixture() {
+        create_db();
+        insert_instrument("INST0001");
+        insert_instrument("inst%01");
+        insert_instrument("inst_01");
+        insert_instrument("inst\\01");
+        insert_instrument("inst0002", "CFFEX");
+        // 可空文本列：只有两行有值，其余 NULL（is_null / ne 三值逻辑用）。
+        ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_,
+                                             "UPDATE instruments SET instrument_name = 'alpha'"
+                                             " WHERE instrument_id = 'INST0001'")
+                        .empty());
+        ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_,
+                                             "UPDATE instruments SET instrument_name = 'beta'"
+                                             " WHERE instrument_id = 'inst0002'")
+                        .empty());
+    }
+
+    /// 数值过滤 / 排序夹具：contract_size = 1.0 / 2.0 / 2.0 / 3.0（含同值行以验 tie-break）。
+    void seed_numeric_fixture() {
+        create_db();
+        insert_instrument("inst0001", "SHFE", /*contract_size=*/1.0);
+        insert_instrument("inst0002", "CFFEX", /*contract_size=*/2.0);
+        insert_instrument("inst0003", "SHFE", /*contract_size=*/2.0);
+        insert_instrument("inst0004", "SHFE", /*contract_size=*/3.0);
+    }
+
+    /// 往小节段表写一行（整型列过滤用；该表无共享插入夹具）。
+    void insert_segment(const std::string& key, int seq, int begin_sec, int end_sec) {
+        const std::string sql =
+            "INSERT INTO trading_session_segments (key, seq, begin_sec, end_sec)"
+            " VALUES ('" +
+            key + "', " + std::to_string(seq) + ", " + std::to_string(begin_sec) + ", " +
+            std::to_string(end_sec) + ")";
+        const std::string error = dztrader::test::exec_sql(market_db_path_, sql);
+        ASSERT_TRUE(error.empty()) << error;
+    }
 };
 
 // ===== 参数解析（契约 rest §2.11.3：offset 默认 0、limit 默认 200 / 1..1000） =====
@@ -189,18 +261,105 @@ TEST_F(DataBrowserQueryTest, ParseRejectsInvalidOffsetAndLimit) {
     }
 }
 
-TEST_F(DataBrowserQueryTest, ParseRejectsUnsupportedSortParameters) {
-    // 本票只支持 offset/limit（issue #698）：sort/dir/filters 属 #699，出现即 400，
-    // 静默忽略会让调用方误判「排序/过滤已生效」（契约 rest §2.11.3）。
-    const std::vector<std::pair<std::string, std::string>> unsupported = {
-        {"sort", "instrument_id"},
-        {"dir", "desc"},
-        {"filters", "[]"},
-    };
-    for (const auto& [key, value] : unsupported) {
-        const auto params = parse_params({{key, value}});
-        EXPECT_FALSE(params.has_value()) << key;
+// ===== sort / dir / filters 参数解析（契约 rest §2.11.3） =====
+
+TEST_F(DataBrowserQueryTest, ParseAcceptsSortDirAndFilters) {
+    const auto params =
+        parse_params({{"sort", "instrument_id"},
+                      {"dir", "desc"},
+                      {"filters", R"([{"column":"instrument_id","op":"contains","value":"rb"}])"}});
+    ASSERT_TRUE(params.has_value());
+    EXPECT_EQ(params->sort, "instrument_id");
+    EXPECT_TRUE(params->sort_descending);
+    ASSERT_EQ(params->filters.size(), 1U);
+    EXPECT_EQ(params->filters[0].column, "instrument_id");
+    EXPECT_EQ(params->filters[0].op, DataBrowserFilterOp::Contains);
+    EXPECT_EQ(params->filters[0].value, "rb");
+}
+
+TEST_F(DataBrowserQueryTest, ParseDefaultsSortDirAndFilters) {
+    const auto params = parse_params({});
+    ASSERT_TRUE(params.has_value());
+    EXPECT_TRUE(params->sort.empty());
+    EXPECT_FALSE(params->sort_descending);
+    EXPECT_TRUE(params->filters.empty());
+}
+
+TEST_F(DataBrowserQueryTest, ParseTreatsEmptyFiltersAndDirAsAbsent) {
+    // `filters=` / `sort=` / `dir=` 与「缺省」同义（drogon getParameter 对两者都返回空串）。
+    for (const char* key : {"filters", "sort", "dir"}) {
+        const auto params = parse_params({{key, ""}});
+        EXPECT_TRUE(params.has_value()) << key;
     }
+    // `filters=[]` 合法且 = 无过滤（契约 rest §2.11.3；#698 的「出现即 400」已撤销）。
+    const auto empty_filters = parse_params({{"filters", "[]"}});
+    ASSERT_TRUE(empty_filters.has_value());
+    EXPECT_TRUE(empty_filters->filters.empty());
+    // dir 无 sort 时接受但忽略（契约：仅在给出 sort 时生效）。
+    const auto dir_only = parse_params({{"dir", "desc"}});
+    ASSERT_TRUE(dir_only.has_value());
+    EXPECT_TRUE(dir_only->sort.empty());
+    EXPECT_TRUE(dir_only->sort_descending);
+}
+
+TEST_F(DataBrowserQueryTest, ParseMapsAllKnownOperators) {
+    // 运算符全集（文本 6 + 数值 7，eq/ne 共用）：语法层只认 token，类型裁剪在 execute。
+    const std::vector<std::pair<std::string, DataBrowserFilterOp>> known = {
+        {"contains", DataBrowserFilterOp::Contains},
+        {"eq", DataBrowserFilterOp::Eq},
+        {"ne", DataBrowserFilterOp::Ne},
+        {"begins", DataBrowserFilterOp::Begins},
+        {"ends", DataBrowserFilterOp::Ends},
+        {"is_null", DataBrowserFilterOp::IsNull},
+        {"gt", DataBrowserFilterOp::Gt},
+        {"ge", DataBrowserFilterOp::Ge},
+        {"lt", DataBrowserFilterOp::Lt},
+        {"le", DataBrowserFilterOp::Le},
+        {"between", DataBrowserFilterOp::Between},
+    };
+    for (const auto& [token, op] : known) {
+        const std::string filters_json =
+            "[{\"column\":\"c\",\"op\":\"" + token + "\",\"value\":1}]";
+        const auto params = parse_params({{"filters", filters_json}});
+        ASSERT_TRUE(params.has_value()) << token;
+        ASSERT_EQ(params->filters.size(), 1U) << token;
+        EXPECT_EQ(params->filters[0].op, op) << token;
+    }
+}
+
+TEST_F(DataBrowserQueryTest, ParseRejectsInvalidDir) {
+    for (const char* dir : {"up", "descending", "1"}) {
+        EXPECT_FALSE(parse_params({{"dir", dir}}).has_value()) << dir;
+        // 给出合法 sort 时 dir 照样校验（非法 dir 仍是 400）。
+        EXPECT_FALSE(parse_params({{"sort", "instrument_id"}, {"dir", dir}}).has_value()) << dir;
+    }
+}
+
+TEST_F(DataBrowserQueryTest, ParseRejectsInvalidFilterSyntax) {
+    const std::vector<std::string> bad_filters = {
+        "not json",                                  // 非法 JSON
+        R"({"column":"a","op":"eq","value":"x"})",   // 非数组
+        R"([1])",                                    // 元素非对象
+        R"([null])",                                 // 元素非对象
+        R"([{"op":"eq","value":"x"}])",              // 缺 column
+        R"([{"column":"","op":"eq","value":"x"}])",  // column 空串
+        R"([{"column":1,"op":"eq","value":"x"}])",   // column 非字符串
+        R"([{"column":"a"}])",                       // 缺 op
+        R"([{"column":"a","op":""}])",               // op 空串
+        R"([{"column":"a","op":"lte","value":1}])",  // 未知 op
+        R"([{"column":"a","op":1,"value":1}])",      // op 非字符串
+        R"([{"column":"a","op":"eq","value":"x"},)"
+        R"({"column":"a","op":"ne","value":"y"}])",  // 同一列重复
+    };
+    for (const auto& filters : bad_filters) {
+        EXPECT_FALSE(parse_params({{"filters", filters}}).has_value()) << filters;
+    }
+}
+
+TEST_F(DataBrowserQueryTest, ParseAcceptsMissingValueForSemanticLayer) {
+    // value 缺失 / 类型是 schema 语义问题（execute 判 400），语法层放行。
+    EXPECT_TRUE(parse_params({{"filters", R"([{"column":"a","op":"eq"}])"}}).has_value());
+    EXPECT_TRUE(parse_params({{"filters", R"([{"column":"a","op":"is_null"}])"}}).has_value());
 }
 
 // ===== 表名与降级（契约 rest §2.11.2 / §2.11.3） =====
@@ -443,6 +602,325 @@ TEST_F(DataBrowserQueryTest, QueryTimeoutIsReportedAsTimeout) {
     EXPECT_EQ(result.status, DataBrowserQueryStatus::QueryTimeout);
     EXPECT_EQ(result.body.value("error", ""), "query timeout, add filters first");
     EXPECT_EQ(result.body.value("code", ""), "query_timeout");
+}
+
+// ===== 文本过滤（契约 rest §2.11.3：6 运算符 / LIKE 语义 / `%` `_` `\` 字面量 / NULL 三值逻辑）
+// =====
+
+TEST_F(DataBrowserQueryTest, TextEqUsesLikeSemanticsWithLiteralWildcards) {
+    seed_text_fixture();
+    const DataBrowserQuery query = make_query();
+    // eq 走 LIKE 语义：ASCII 大小写不敏感。
+    const DataBrowserQueryResult insensitive = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"eq","value":"inst0001"}])"));
+    expect_available(insensitive);
+    EXPECT_EQ(item_ids(insensitive), (std::vector<std::string>{"INST0001"}));
+    // 值里的 `%` / `_` 按字面量（后端转义，不做通配解释）。
+    const DataBrowserQueryResult percent = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"eq","value":"inst%01"}])"));
+    EXPECT_EQ(item_ids(percent), (std::vector<std::string>{"inst%01"}));
+    const DataBrowserQueryResult underscore = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"eq","value":"inst_01"}])"));
+    EXPECT_EQ(item_ids(underscore), (std::vector<std::string>{"inst_01"}));
+}
+
+TEST_F(DataBrowserQueryTest, TextNeDoesNotMatchNullRows) {
+    seed_text_fixture();
+    // instrument_name 只有 alpha / beta，其余 NULL：ne alpha 只命中 beta（NULL 行不参与三值逻辑）。
+    const DataBrowserQueryResult result = make_query().execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_name","op":"ne","value":"alpha"}])"));
+    expect_available(result);
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"inst0002"}));
+}
+
+TEST_F(DataBrowserQueryTest, TextContainsTreatsWildcardsLiterally) {
+    seed_text_fixture();
+    const DataBrowserQuery query = make_query();
+    // 大小写不敏感：INST 命中全部 5 行。
+    const DataBrowserQueryResult insensitive = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"contains","value":"INST"}])"));
+    expect_available(insensitive);
+    EXPECT_EQ(insensitive.body["total"].get<std::int64_t>(), 5);
+    // `_` 字面量：只命中 inst_01。
+    const DataBrowserQueryResult underscore = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"contains","value":"_"}])"));
+    EXPECT_EQ(item_ids(underscore), (std::vector<std::string>{"inst_01"}));
+    // `\` 字面量：只命中 inst\01。
+    const DataBrowserQueryResult backslash = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"contains","value":"\\"}])"));
+    EXPECT_EQ(item_ids(backslash), (std::vector<std::string>{"inst\\01"}));
+}
+
+TEST_F(DataBrowserQueryTest, TextBeginsAndEndsUseLikeSemantics) {
+    seed_text_fixture();
+    const DataBrowserQuery query = make_query();
+    // begins 大小写不敏感（值写成大写也命中存储的小写 id）。
+    const DataBrowserQueryResult begins = query.execute(
+        "instruments",
+        parsed_filters(R"([{"column":"instrument_id","op":"begins","value":"INST0002"}])"));
+    EXPECT_EQ(item_ids(begins), (std::vector<std::string>{"inst0002"}));
+    const DataBrowserQueryResult ends = query.execute(
+        "instruments", parsed_filters(R"([{"column":"instrument_id","op":"ends","value":"02"}])"));
+    EXPECT_EQ(item_ids(ends), (std::vector<std::string>{"inst0002"}));
+}
+
+TEST_F(DataBrowserQueryTest, TextIsNullMatchesNullRowsOnly) {
+    seed_text_fixture();
+    const DataBrowserQueryResult result = make_query().execute(
+        "instruments", parsed_filters(R"([{"column":"instrument_name","op":"is_null"}])"));
+    expect_available(result);
+    ASSERT_EQ(result.body["total"].get<std::int64_t>(), 3);
+    std::set<std::string> ids;
+    for (const auto& item : result.body["items"]) {
+        EXPECT_TRUE(item["instrument_name"].is_null());
+        ids.insert(item["instrument_id"].get<std::string>());
+    }
+    EXPECT_EQ(ids, (std::set<std::string>{"inst%01", "inst_01", "inst\\01"}));
+}
+
+// ===== 数值过滤（契约 rest §2.11.3：7 运算符 / between 闭区间 / NULL 不匹配） =====
+
+TEST_F(DataBrowserQueryTest, NumericComparisonOperators) {
+    seed_numeric_fixture();
+    const DataBrowserQuery query = make_query();
+    const auto ids = [&query](const std::string& filters_json) {
+        const DataBrowserQueryResult result =
+            query.execute("instruments", parsed_filters(filters_json));
+        EXPECT_EQ(result.status, DataBrowserQueryStatus::Ok) << filters_json;
+        return item_ids(result);
+    };
+    // eq / ne（JSON integer number 也可绑定到 real 列）。
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"eq","value":2}])"),
+              (std::vector<std::string>{"inst0002", "inst0003"}));
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"ne","value":2}])"),
+              (std::vector<std::string>{"inst0001", "inst0004"}));
+    // gt / ge / lt / le。
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"gt","value":2}])"),
+              (std::vector<std::string>{"inst0004"}));
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"ge","value":2}])"),
+              (std::vector<std::string>{"inst0002", "inst0003", "inst0004"}));
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"lt","value":2}])"),
+              (std::vector<std::string>{"inst0001"}));
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"le","value":2}])"),
+              (std::vector<std::string>{"inst0001", "inst0002", "inst0003"}));
+    // between 闭区间：下界 1.0 与上界 2.0 都取到。
+    EXPECT_EQ(ids(R"([{"column":"contract_size","op":"between","value":[1.0,2.0]}])"),
+              (std::vector<std::string>{"inst0001", "inst0002", "inst0003"}));
+}
+
+TEST_F(DataBrowserQueryTest, NumericComparisonDoesNotMatchNullValues) {
+    seed_numeric_fixture();
+    // option_strike 是可空 real 列：夹具默认全 NULL，这里让 inst0004 有值——
+    // 既证明「值比较能命中非 NULL 行」，也证明「NULL 行不被匹配」（total=0 无法区分两者）。
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_,
+                                         "UPDATE instruments SET option_strike = 5.0"
+                                         " WHERE instrument_id = 'inst0004'")
+                    .empty());
+    const DataBrowserQueryResult result = make_query().execute(
+        "instruments", parsed_filters(R"([{"column":"option_strike","op":"gt","value":0.0}])"));
+    expect_available(result);
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"inst0004"}));
+}
+
+TEST_F(DataBrowserQueryTest, HugeUnsignedJsonIntegerValuesDoNotFailQuery) {
+    seed_numeric_fixture();
+    // 超出 int64 的非负整数 token 在 nlohmann 里是 number_unsigned，直接 get<int64_t>()
+    // 会抛 out_of_range（未捕获 → 500）。契约只要求 value 是 JSON number，因此极端取值
+    // 必须落成 200（无匹配 / 正常区间），不得把合法请求变成 500。
+    const DataBrowserQueryResult huge_eq = make_query().execute(
+        "instruments",
+        parsed_filters(R"([{"column":"contract_size","op":"eq","value":9223372036854775808}])"));
+    expect_available(huge_eq);
+    EXPECT_EQ(huge_eq.body["total"].get<std::int64_t>(), 0);
+
+    // between 的上界同样可以是 number_unsigned（1.0 ≤ 1.0/2.0/3.0 ≤ 1.8e19 → 4 行全命中）。
+    const DataBrowserQueryResult huge_between = make_query().execute(
+        "instruments",
+        parsed_filters(
+            R"([{"column":"contract_size","op":"between","value":[1.0,18446744073709551615]}])"));
+    expect_available(huge_between);
+    EXPECT_EQ(huge_between.body["total"].get<std::int64_t>(), 4);
+}
+
+TEST_F(DataBrowserQueryTest, IntegerColumnFilterBindsIntegerValue) {
+    create_db();
+    insert_segment("zzz_filter_test", 4242, 100, 200);
+    const DataBrowserQueryResult result = make_query().execute(
+        "trading_session_segments", parsed_filters(R"([{"column":"seq","op":"eq","value":4242}])"));
+    expect_available(result);
+    ASSERT_EQ(result.body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(result.body["items"][0]["key"], "zzz_filter_test");
+}
+
+// ===== 多列 AND / total 同源（契约 rest §2.11.3） =====
+
+TEST_F(DataBrowserQueryTest, FiltersAcrossColumnsAreCombinedWithAnd) {
+    seed_numeric_fixture();
+    // exchange_id == SHFE 且 contract_size >= 2 → 交集 inst0003 / inst0004。
+    const DataBrowserQueryResult result = make_query().execute(
+        "instruments", parsed_filters(R"([{"column":"exchange_id","op":"eq","value":"SHFE"},)"
+                                      R"({"column":"contract_size","op":"ge","value":2.0}])"));
+    expect_available(result);
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 2);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"inst0003", "inst0004"}));
+}
+
+TEST_F(DataBrowserQueryTest, FilteredTotalMatchesResultSetSize) {
+    seed_numeric_fixture();
+    const DataBrowserQuery query = make_query();
+    const std::string filter = R"([{"column":"contract_size","op":"ge","value":2.0}])";
+    // 一次取尽：过滤后 total == items.size()。
+    const DataBrowserQueryResult all =
+        query.execute("instruments", parsed({{"filters", filter}, {"limit", "1000"}}));
+    expect_available(all);
+    const std::int64_t total = all.body["total"].get<std::int64_t>();
+    EXPECT_EQ(total, 3);
+    EXPECT_EQ(static_cast<std::int64_t>(all.body["items"].size()), total);
+    // 逐页取尽：每页 total 相同，拼接顺序 = 一次取尽（total 与 items 同源）。
+    std::vector<std::string> concatenated;
+    for (int offset = 0; offset < static_cast<int>(total); ++offset) {
+        const DataBrowserQueryResult page = query.execute(
+            "instruments",
+            parsed({{"filters", filter}, {"offset", std::to_string(offset)}, {"limit", "1"}}));
+        expect_available(page);
+        EXPECT_EQ(page.body["total"].get<std::int64_t>(), total) << offset;
+        const std::vector<std::string> ids = item_ids(page);
+        ASSERT_EQ(ids.size(), 1U) << offset;
+        concatenated.insert(concatenated.end(), ids.begin(), ids.end());
+    }
+    EXPECT_EQ(concatenated, item_ids(all));
+}
+
+// ===== 排序（契约 rest §2.11.3：ORDER BY sort dir + 业务键升序 tie-break） =====
+
+TEST_F(DataBrowserQueryTest, SortsByRequestedColumnInBothDirections) {
+    seed_numeric_fixture();
+    const DataBrowserQuery query = make_query();
+    const DataBrowserQueryResult ascending =
+        query.execute("instruments", parsed({{"sort", "contract_size"}}));
+    EXPECT_EQ(item_ids(ascending),
+              (std::vector<std::string>{"inst0001", "inst0002", "inst0003", "inst0004"}));
+    // desc 时同值行仍按业务键升序（tie-break 恒为 ASC）：2.0 组 → inst0002 先于 inst0003。
+    const DataBrowserQueryResult descending =
+        query.execute("instruments", parsed({{"sort", "contract_size"}, {"dir", "desc"}}));
+    EXPECT_EQ(item_ids(descending),
+              (std::vector<std::string>{"inst0004", "inst0002", "inst0003", "inst0001"}));
+    // 文本列排序 = SQLite 默认（二进制）序。
+    const DataBrowserQueryResult text_descending =
+        query.execute("instruments", parsed({{"sort", "instrument_id"}, {"dir", "desc"}}));
+    EXPECT_EQ(item_ids(text_descending),
+              (std::vector<std::string>{"inst0004", "inst0003", "inst0002", "inst0001"}));
+}
+
+TEST_F(DataBrowserQueryTest, DirWithoutSortIsIgnored) {
+    seed_numeric_fixture();
+    // 契约：dir 仅在给出 sort 时生效；无 sort 时忽略 dir（200，不报错）。
+    const DataBrowserQueryResult result =
+        make_query().execute("instruments", parsed({{"dir", "desc"}}));
+    expect_available(result);
+    EXPECT_EQ(item_ids(result),
+              (std::vector<std::string>{"inst0001", "inst0002", "inst0003", "inst0004"}));
+}
+
+TEST_F(DataBrowserQueryTest, SortCombinesWithFilters) {
+    seed_numeric_fixture();
+    // 过滤 SHFE（3 行）+ 按 contract_size 降序。
+    const DataBrowserQueryResult result = make_query().execute(
+        "instruments",
+        parsed({{"sort", "contract_size"},
+                {"dir", "desc"},
+                {"filters", R"([{"column":"exchange_id","op":"eq","value":"SHFE"}])"}}));
+    expect_available(result);
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 3);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"inst0004", "inst0003", "inst0001"}));
+}
+
+TEST_F(DataBrowserQueryTest, PaginationTieBreakIsStableOnEqualSortValues) {
+    seed_numeric_fixture();
+    const DataBrowserQuery query = make_query();
+    const auto page = [&query](int offset, int limit, const std::string& dir) {
+        return item_ids(query.execute("instruments", parsed({{"sort", "contract_size"},
+                                                             {"dir", dir},
+                                                             {"offset", std::to_string(offset)},
+                                                             {"limit", std::to_string(limit)}})));
+    };
+    for (const char* dir : {"asc", "desc"}) {
+        std::vector<std::string> concatenated;
+        for (const std::vector<std::string>& ids : {page(0, 2, dir), page(2, 2, dir)}) {
+            concatenated.insert(concatenated.end(), ids.begin(), ids.end());
+        }
+        const std::vector<std::string> all = page(0, 4, dir);
+        EXPECT_EQ(concatenated, all) << dir;  // 两页拼接 = 全量：无重复、无遗漏。
+        EXPECT_EQ(std::set<std::string>(all.begin(), all.end()).size(), all.size()) << dir;
+        EXPECT_EQ(all.size(), 4U) << dir;
+    }
+}
+
+// ===== schema 语义 400（契约 rest §2.11.3：`{"error":"bad request"}` 无 code） =====
+
+TEST_F(DataBrowserQueryTest, BadRequestForUnknownSortOrFilterColumn) {
+    create_db();
+    const DataBrowserQuery query = make_query();
+    expect_bad_request(query.execute("instruments", parsed({{"sort", "unknown_column"}})));
+    expect_bad_request(query.execute(
+        "instruments", parsed_filters(R"([{"column":"unknown_column","op":"eq","value":"x"}])")));
+}
+
+TEST_F(DataBrowserQueryTest, BadRequestForOperatorColumnTypeMismatch) {
+    create_db();
+    const DataBrowserQuery query = make_query();
+    const std::vector<std::string> bad_filters = {
+        R"([{"column":"contract_size","op":"contains","value":"10"}])",  // 数值列传文本 op
+        R"([{"column":"contract_size","op":"begins","value":"10"}])",    // 数值列传文本 op
+        R"([{"column":"instrument_id","op":"gt","value":1}])",           // 文本列传数值 op
+        R"([{"column":"instrument_id","op":"between","value":[1,2]}])",  // 文本列传数值 op
+        R"([{"column":"contract_size","op":"is_null"}])",                // 非文本列 is_null
+    };
+    for (const auto& filters : bad_filters) {
+        expect_bad_request(query.execute("instruments", parsed_filters(filters)));
+    }
+}
+
+TEST_F(DataBrowserQueryTest, BadRequestForFilterValueTypeMismatch) {
+    create_db();
+    const DataBrowserQuery query = make_query();
+    const std::vector<std::string> bad_filters = {
+        R"([{"column":"instrument_id","op":"eq","value":1}])",               // 文本列传 number
+        R"([{"column":"contract_size","op":"eq","value":"10"}])",            // 数值列传 string
+        R"([{"column":"contract_size","op":"eq","value":null}])",            // 数值列传 null
+        R"([{"column":"instrument_id","op":"eq"}])",                         // 非 is_null 缺 value
+        R"([{"column":"contract_size","op":"between","value":[1.0]}])",      // 只给一端
+        R"([{"column":"contract_size","op":"between","value":[2.0,1.0]}])",  // low > high
+        R"([{"column":"contract_size","op":"between","value":[1.0,2.0,3.0]}])",  // 三元素
+        R"([{"column":"contract_size","op":"between","value":["a","b"]}])",      // 非 number
+        R"([{"column":"instrument_id","op":"is_null","value":"x"}])",  // is_null 带非 null
+    };
+    for (const auto& filters : bad_filters) {
+        expect_bad_request(query.execute("instruments", parsed_filters(filters)));
+    }
+}
+
+TEST_F(DataBrowserQueryTest, InvalidTableTakesPriorityOverBadParameters) {
+    create_db();
+    const DataBrowserQueryResult result = make_query().execute(
+        "trade_orders",
+        parsed({{"sort", "unknown_column"},
+                {"filters", R"([{"column":"unknown_column","op":"eq","value":"x"}])"}}));
+    EXPECT_EQ(result.status, DataBrowserQueryStatus::InvalidTable);
+}
+
+TEST_F(DataBrowserQueryTest, BadRequestIsDecidedBeforeOpeningDatabase) {
+    // 不建库：参数语义错误仍是 400（不是降级 200）——semantic 校验只读 schema 声明。
+    expect_bad_request(make_query().execute("instruments", parsed({{"sort", "unknown_column"}})));
 }
 
 }  // namespace

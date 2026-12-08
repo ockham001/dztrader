@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { ApiError } from '../client'
 import { DATA_BROWSER_PAGE_SIZE, dataBrowserApi } from '../dataBrowser'
-import type { DataBrowserRowsAvailable, DataBrowserTable } from '@/types/dataBrowser'
+import type {
+  DataBrowserFilter,
+  DataBrowserRowsAvailable,
+  DataBrowserTable,
+} from '@/types/dataBrowser'
 
 // 数据浏览器端点的**路径 / query 编码 / 响应解析 / 非 2xx**（契约 rest §2.11）：
 // 表清单 = GET /api/data-browser/tables；行查询 = GET /api/data-browser/tables/{table}/rows。
@@ -122,5 +126,87 @@ describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
     stubFetch({ error: 'internal error' }, 500)
 
     await expect(dataBrowserApi.tables()).rejects.toBeInstanceOf(ApiError)
+  })
+
+  // ===== #699：sort / dir / filters（契约 rest §2.11.3）=====
+  it('rows 带 sort/dir：query 串按 offset→limit→sort→dir 顺序编码', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({
+      table: 'instruments',
+      offset: 0,
+      limit: 50,
+      sort: 'contract_size',
+      dir: 'desc',
+    })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/data-browser/tables/instruments/rows?offset=0&limit=50&sort=contract_size&dir=desc')
+  })
+
+  it('rows 带 sort 未给 dir：显式按契约默认 asc 发送（不依赖后端缺省推断）', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({ table: 'instruments', sort: 'instrument_id' })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe(`/api/data-browser/tables/instruments/rows?offset=0&limit=${DATA_BROWSER_PAGE_SIZE}&sort=instrument_id&dir=asc`)
+  })
+
+  it('rows 带 filters：JSON 数组编码进 filters 参数（自动转义，解码可还原）', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+    const filters: DataBrowserFilter[] = [
+      { column: 'instrument_id', op: 'contains', value: 'rb%_' },
+      { column: 'contract_size', op: 'between', value: [10, 20] },
+    ]
+
+    await dataBrowserApi.rows({ table: 'instruments', filters })
+
+    const url = fetchMock.mock.calls[0][0] as string
+    expect(url.startsWith('/api/data-browser/tables/instruments/rows?')).toBe(true)
+    // JSON 结构字符必须被转义（URLSearchParams 负责；后端收到的是解码后的 JSON 文本）
+    expect(url).not.toContain('[{')
+    const query = new URLSearchParams(url.split('?')[1])
+    expect(query.get('offset')).toBe('0')
+    expect(query.get('filters')).toBe(JSON.stringify(filters))
+  })
+
+  it('rows 的 filters 保持契约 token：is_null 不带 value、between 为两端 number', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({
+      table: 'trading_session_segments',
+      filters: [
+        { column: 'begin_sec', op: 'between', value: [34200, 57600] },
+        { column: 'key', op: 'is_null' },
+      ],
+    })
+
+    const query = new URLSearchParams((fetchMock.mock.calls[0][0] as string).split('?')[1])
+    expect(JSON.parse(query.get('filters') ?? '')).toEqual([
+      { column: 'begin_sec', op: 'between', value: [34200, 57600] },
+      { column: 'key', op: 'is_null' },
+    ])
+  })
+
+  it('rows 未给 sort/filters 时 query 不出现 sort/dir/filters（缺省形态与 #698 一致）', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({ table: 'instruments' })
+
+    const url = fetchMock.mock.calls[0][0] as string
+    expect(url).toBe(`/api/data-browser/tables/instruments/rows?offset=0&limit=${DATA_BROWSER_PAGE_SIZE}`)
+    expect(url).not.toContain('sort=')
+    expect(url).not.toContain('dir=')
+    expect(url).not.toContain('filters=')
+  })
+
+  it('rows 空 filters 数组视为无过滤（不发 filters 参数）', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({ table: 'instruments', filters: [] })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe(`/api/data-browser/tables/instruments/rows?offset=0&limit=${DATA_BROWSER_PAGE_SIZE}`)
   })
 })
