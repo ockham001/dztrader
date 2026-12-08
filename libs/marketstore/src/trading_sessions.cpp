@@ -146,7 +146,7 @@ void exec(sqlite3* db, const char* sql, std::string_view what) {
     return statement.step_row("lookup_key");
 }
 
-/// 该 key 的段行/竞价行是否有残留（用户可能只删了主表行；见 `insert_seed_key` 的防御）
+/// 该 key 的段行/竞价行是否有残留（用户可能只删了主表行；见 `seed_rows` 的防御）
 [[nodiscard]] bool any_child_rows(sqlite3* db, std::string_view key) {
     {
         Statement statement(db, "SELECT 1 FROM trading_session_segments WHERE key = ?1 LIMIT 1");
@@ -229,6 +229,22 @@ const SessionPattern& session_pattern_for(ProductPattern pattern) {
 /// 全部三张表的播种目标（全量契约 `seed_trading_sessions` 用）
 constexpr TradingSessionSeedTargets kAllSeedTargets{true, true, true};
 
+/// 目标表是否被选中（表名口径与 `trading_session_schemas()` 同源；未知表名视为声明漂移）
+[[nodiscard]] bool seed_target_selected(const TradingSessionSeedTargets& targets,
+                                        std::string_view table_name) {
+    if (table_name == kTradingSessionsTable) {
+        return targets.trading_sessions;
+    }
+    if (table_name == kTradingSessionSegmentsTable) {
+        return targets.trading_session_segments;
+    }
+    if (table_name == kAuctionWindowsTable) {
+        return targets.auction_windows;
+    }
+    throw std::runtime_error(
+        std::format("market store unknown session table | name={}", table_name));
+}
+
 /// 统一播种循环（调用方保证在事务内）。
 ///
 /// `missing_keys_only = true`（`seed_trading_sessions` 的全量契约）：已存在的 key 整组跳过；
@@ -240,8 +256,9 @@ void seed_rows(sqlite3* db, const TradingSessionSeedTargets& targets, bool missi
         if (missing_keys_only) {
             // 已存在的 key 一律不动（用户手工改的行优先）：主表行存在即整组跳过。
             // **主表行缺失但子行残留**（用户只删了主表行）也按「已存在」跳过：照常插子行会撞
-            // `(key, seq)` 主键 → 整个种子事务回滚 → dzweb 每次启动都失败。用户直接改库是
-            // ADR 0018 的承诺，必须容忍「删一半」的形态（该 key 的查找按 Missing 降级并记诊断）。
+            // `(key, seq)` 主键 → 整个种子事务回滚 → 建库启动失败（master 记 ERROR 降级）。
+            // 用户直接改库是 ADR 0018 的承诺，必须容忍「删一半」的形态（该 key 的查找按
+            // Missing 降级并记诊断）。
             if (key_exists(db, key, key_type) || any_child_rows(db, key)) {
                 return;
             }
@@ -298,26 +315,32 @@ void seed_trading_sessions(sqlite3* db) {
     exec(db, "COMMIT", "seed transaction commit");
 }
 
-void seed_new_trading_sessions(sqlite3* db, const TradingSessionSeedTargets& targets) {
+void create_and_seed_trading_sessions(sqlite3* db, const TradingSessionSeedTargets& targets) {
     if (db == nullptr) {
         throw std::runtime_error("market store unavailable | reason=null_handle");
     }
-    // 目标表全 false = 没有本次新建的表：不开事务（建库门面的「只建缺失表」路径要求
-    // 已存在的表零写入，空事务也不该开）。
+    // 目标表全 false = 没有本次缺失的表：不开事务（齐全路径要求已存在的表零写入）。
     if (!targets.any()) {
         return;
     }
     ensure_min_busy_timeout(db);
-    // 只有确有表新建时才开写事务：`BEGIN IMMEDIATE` 持写锁期间第二个写者会被拒
-    // （`database is locked`），而 market.db 是多写入者文件（#697）。
-    exec(db, "BEGIN IMMEDIATE", "seed transaction begin");
+    // 建表与播种同一事务：任一步失败即回滚、表回到缺失态，下次启动仍会补建补播——不会
+    // 留下「表建出但没播种、四表齐全后永久零写入」的半成品（#697）。
+    exec(db, "BEGIN IMMEDIATE", "schema build transaction begin");
     try {
+        for (const dbschema::TableSchema& table : trading_session_schemas()) {
+            if (!seed_target_selected(targets, table.name)) {
+                continue;
+            }
+            // DDL 由声明机械生成（幂等 `IF NOT EXISTS`）：目标表已被只读探测判为缺失
+            exec(db, dbschema::build_table_ddl(table).c_str(), "create trading session schema");
+        }
         seed_rows(db, targets, false);
     } catch (...) {
-        exec(db, "ROLLBACK", "seed transaction rollback");
+        exec(db, "ROLLBACK", "schema build transaction rollback");
         throw;
     }
-    exec(db, "COMMIT", "seed transaction commit");
+    exec(db, "COMMIT", "schema build transaction commit");
 }
 
 }  // namespace dztrader::marketstore

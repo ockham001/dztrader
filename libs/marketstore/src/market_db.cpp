@@ -18,7 +18,6 @@
 #include <dztrader/marketstore/market_db.h>
 
 #include <dztrader/marketstore/instrument_schema.h>
-#include <dztrader/marketstore/trading_session_schema.h>
 #include <dztrader/marketstore/trading_sessions.h>
 
 #include <dztrader/dbschema/table_schema.h>
@@ -165,46 +164,17 @@ void create_instruments_table(sqlite3* db, const std::filesystem::path& path) {
     exec(db, ddl.c_str(), "instruments schema build failed", path);
 }
 
-/// 建单张小节表（DDL 由 `trading_session_schemas()` 的声明机械生成；#697 逐表建）
-void create_trading_session_table(sqlite3* db,
-                                  const dbschema::TableSchema& table,
-                                  const std::filesystem::path& path) {
-    const std::string ddl = dbschema::build_table_ddl(table);
-    exec(db, ddl.c_str(), "trading session schema build failed", path);
-}
-
-/// 该小节表是否缺失；缺失时登记为本次播种目标（表名口径与 `trading_session_schemas()` 同源）
-bool mark_missing_session_table(const dbschema::TableSchema& table,
-                                const TablePresence& tables,
-                                TradingSessionSeedTargets& targets,
-                                const std::filesystem::path& path) {
-    if (table.name == kTradingSessionsTable) {
-        targets.trading_sessions = !tables.trading_sessions;
-        return targets.trading_sessions;
-    }
-    if (table.name == kTradingSessionSegmentsTable) {
-        targets.trading_session_segments = !tables.trading_session_segments;
-        return targets.trading_session_segments;
-    }
-    if (table.name == kAuctionWindowsTable) {
-        targets.auction_windows = !tables.auction_windows;
-        return targets.auction_windows;
-    }
-    // 声明里出现门面不认识的小节表：建库门面会漏建它，必须按声明漂移报错而不是静默跳过
-    throw std::runtime_error(
-        error_text(path, "unknown trading session table", std::string(table.name)));
-}
-
 /// 建表 + 播种 + 写版本（新文件路径）。调用方负责打开与 WAL/超时。
+///
+/// 新库路径三张表全建、全量播种；`user_version` 最后写——中途失败时文件无版本，下次启动
+/// 按「版本不符」改名重建，天然回到干净状态（不需要逐表事务的中间态保护）。
 void build_contents(sqlite3* db, const std::filesystem::path& path) {
     try {
         // 合约字典表：DDL 由声明机械生成（与 SDK 投影、td 写端共用同一份列清单；
         // 声明见 instrument_schema.h）。先于小节表——它是行情域的核心元数据。
         create_instruments_table(db, path);
-        // 本连接的写等待超时已由 apply_write_pragmas 设成 15 s（ADR 0073 决策 2 的建库档）
-        for (const dbschema::TableSchema& table : trading_session_schemas()) {
-            create_trading_session_table(db, table, path);
-        }
+        // 小节建表与播种自带 5 s 等待超时（它们的契约，任何调用方都安全）
+        create_trading_session_schema(db);
         seed_trading_sessions(db);
     } catch (const std::exception& e) {
         throw std::runtime_error(error_text(path, "schema build failed", e.what()));
@@ -229,8 +199,8 @@ void create_new(const std::filesystem::path& path) {
 /// 版本一致的既有库：**只建缺失的表，并只往本次新建的表播种**（#697）。
 ///
 /// 已存在的表一律零写入——不重播种子、不改 `user_version`、不碰内容；只有确有缺失表时
-/// 才开写连接与播种事务（`BEGIN IMMEDIATE` 持写锁会阻塞第二个写者，market.db 是多写入者
-/// 文件）。`instruments` 保持自愈建表：它是 td 写的数据表，不是种子表。
+/// 才开写连接与建表/播种事务（`BEGIN IMMEDIATE` 持写锁会阻塞第二个写者，market.db 是
+/// 多写入者文件）。`instruments` 保持自愈建表：它是 td 写的数据表，不是种子表。
 void ensure_existing(const std::filesystem::path& path, const TablePresence& tables) {
     sqlite3* db = open_write(path, SQLITE_OPEN_READWRITE);
     try {
@@ -239,14 +209,14 @@ void ensure_existing(const std::filesystem::path& path, const TablePresence& tab
             if (!tables.instruments) {
                 create_instruments_table(db, path);
             }
-            TradingSessionSeedTargets targets;
-            for (const dbschema::TableSchema& table : trading_session_schemas()) {
-                if (!mark_missing_session_table(table, tables, targets, path)) {
-                    continue;
-                }
-                create_trading_session_table(db, table, path);
-            }
-            seed_new_trading_sessions(db, targets);
+            // 缺失的小节表：建表 + 播种在同一事务（失败回滚后表回到缺失态，下次启动仍可
+            // 自愈；已存在的表不在 targets 里 = 零写入）
+            const TradingSessionSeedTargets targets{
+                .trading_sessions = !tables.trading_sessions,
+                .trading_session_segments = !tables.trading_session_segments,
+                .auction_windows = !tables.auction_windows,
+            };
+            create_and_seed_trading_sessions(db, targets);
         } catch (const std::exception& e) {
             throw std::runtime_error(error_text(path, "schema build failed", e.what()));
         }
