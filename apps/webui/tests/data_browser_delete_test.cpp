@@ -4,8 +4,9 @@
  *        复合主键、集合语义、1,000 行上限、503 原因码（not_found / schema_mismatch / busy）、
  *        不建库不降级、绑定参数防注入。
  *
- * 库一律用**真 schema** 建库（`td_market_db_fixture.h` 的 `ensure_market_db`，不手抄 DDL）；
- * 行数据用夹具写入。写锁 busy 用 `HeldExclusiveLock`（另一写连接持 EXCLUSIVE 事务）。
+ * 库一律用**真 schema** 建库（`td_market_db_fixture.h` 的 `create_market_db`——内部走
+ * master 建库门面 `ensure_market_db`，不手抄 DDL）；行数据用夹具写入。写锁 busy 用
+ * `HeldExclusiveLock`（另一写连接持 EXCLUSIVE 事务）。
  *
  * 每个用例同时断言**返回体形态**与**库中真实行数**：删除是写路径，「接口说删了」不等于
  * 「行没了」（契约 §2.11.4 的失败语义核心）。

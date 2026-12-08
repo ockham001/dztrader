@@ -92,14 +92,16 @@ void DataBrowserCtrl::post_delete_rows(
     // 契约 rest §2.11.4：删除端点**仅 admin**（读端点不判权限，行为一字不变）。
     // `repo_` 空时 is_admin 会解引用空指针，故先短路（装配缺失按非 admin 处理）。
     if (repo_ == nullptr || !is_admin(req)) {
-        SPDLOG_WARN("data browser delete forbidden | table={} user={} code=admin_required", table,
-                    user);
+        // table 是 URL 路径段（未进注册表白名单），日志里按自由文本加引号，
+        // 避免含空格 / 等号的值破坏 `prose | k=v` 行结构（审查 finding）。
+        SPDLOG_WARN("data browser delete forbidden | table=\"{}\" user={} code=admin_required",
+                    table, user);
         callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
         return;
     }
     if (!deleter_) {
         // 装配缺失（测试/异常装配）：真错误而非降级（与 get_rows 的 query_ 空处理同型）。
-        SPDLOG_ERROR("data browser delete not wired | table={}", table);
+        SPDLOG_ERROR("data browser delete not wired | table=\"{}\"", table);
         callback(
             json_response(drogon::k500InternalServerError,
                           nlohmann::json{{"error", "delete failed"}, {"code", "delete_failed"}}));

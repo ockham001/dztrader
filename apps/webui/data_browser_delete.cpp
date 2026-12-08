@@ -234,7 +234,11 @@ DataBrowserDeleteResult DataBrowserDelete::execute(const std::string& table,
     // 1) 表校验（契约 rest §2.11.4：不在注册表或 deletable=false → 400 invalid_table）。
     const DataBrowserTable* registered = find_browsable_table(table);
     if (registered == nullptr || !registered->deletable) {
-        log_failure(table, 0, operator_name, DataBrowserDeleteStatus::InvalidTable);
+        // 未进白名单的 table 是 URL 路径段（用户可控）：日志里按自由文本加引号，
+        // 否则含空格 / 等号的值会破坏 `prose | k=v` 行结构；其余路径的 table 已等于注册表名。
+        SPDLOG_WARN(
+            "data browser delete failed | table=\"{}\" requested=0 user={} code=invalid_table",
+            table, operator_name);
         return {DataBrowserDeleteStatus::InvalidTable,
                 error_body(DataBrowserDeleteStatus::InvalidTable)};
     }

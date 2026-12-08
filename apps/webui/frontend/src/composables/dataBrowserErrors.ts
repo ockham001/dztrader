@@ -39,15 +39,6 @@ export function dataBrowserDegradedText(reason: DataBrowserDegradedReason | null
 
 // ===== 删除行失败文案（契约 rest §2.11.4 的 code 族 + 超时/网络）=====
 
-/** 删除端点可能返回的机器码（契约 rest §2.11.4 错误表） */
-export type DataBrowserDeleteErrorCode =
-  | 'admin_required'
-  | 'invalid_table'
-  | 'invalid_rows'
-  | 'too_many_rows'
-  | 'store_unavailable'
-  | 'delete_failed'
-
 /** 403：非 admin（体验优化入口已禁用；服务端 403 是权威兜底） */
 export const DATA_BROWSER_DELETE_ADMIN_TEXT = '仅管理员可删除行'
 

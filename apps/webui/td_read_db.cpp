@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -77,8 +78,9 @@ const char* db_failure_reason(int code, const ReasonSet& reasons) {
 const char* td_market_db_reason(int code) { return db_failure_reason(code, kMarketReasons); }
 
 bool td_is_busy_error(int code) {
-    const int primary = primary_code(code);
-    return primary == SQLITE_BUSY || primary == SQLITE_LOCKED;
+    // 单一事实源：等锁类判定复用行情库错误码映射（busy 的语义只在 `db_failure_reason` 定义一次）。
+    const char* reason = td_market_db_reason(code);
+    return reason != nullptr && std::strcmp(reason, kTdMarketReasonBusy) == 0;
 }
 
 TdSchemaProbeOutcome td_probe_schema_version(sqlite3* db, int expected_version, int* error_code) {
