@@ -15,8 +15,14 @@
  *
  * 实现方式是**文本扫描**而非包含：包含全部头会制造一个巨型 TU（编译时间与失败定位都变差），
  * 且本探针要断言的正是「某个 TU 包含了它」这件事本身，扫源码是最直接的证据。
+ *
+ * 排除清单（哪个头不算公开承诺面）**不在这里维护**：它与 CMake 侧的逐头自包含编译检查
+ * 共用 configure 期生成的 `sdk_public_header_exclusions.h`（#688），避免两处判据漂移。
  */
 #include <gtest/gtest.h>
+
+// 生成头（build/.../header_selfcontained/）：与 CMake 侧逐头自包含编译检查共用的排除清单
+#include "sdk_public_header_exclusions.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -24,6 +30,7 @@
 #include <regex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -43,10 +50,9 @@ constexpr const char* kSdkOnlyProbes[] = {
     "libs/strategy_api/tests/aggregate_header_probe.cpp",
 };
 
-/// 非公开头：内部实现面与第三方 vendored 代码，不进公开承诺面
-constexpr const char* kExcludedPaths[] = {
-    "third_party/",
-};
+/// 非公开头（内部实现面 / vendored 第三方）的排除清单见生成头
+/// `sdk_public_header_exclusions.h`：单一真相源是 libs/strategy_api/CMakeLists.txt 的
+/// `DZ_SDK_PUBLIC_HEADER_EXCLUDED_FRAGMENTS`，与 CMake 侧逐头自包含编译检查共用（#688）。
 
 /// @brief 仓库根（测试从 build 目录运行，向上找 .git）
 std::filesystem::path repo_root() {
@@ -62,6 +68,17 @@ std::filesystem::path repo_root() {
     }
 }
 
+/**
+ * @brief 从 `libs/strategy_api/include/` 推导某个公开头的可包含形式
+ *
+ * `libs/strategy_api/include/dztrader/bar/types.h` → `<dztrader/bar/types.h>`；
+ * 聚合头 `libs/strategy_api/include/dztrader.h` → `<dztrader.h>`。
+ */
+std::string include_name(const std::string& header_rel) {
+    const std::string prefix = std::string(kPublicIncludeDir) + "/";
+    return header_rel.substr(prefix.size());
+}
+
 /// @brief 收集全部公开头（相对仓库根的路径，正斜杠）
 std::vector<std::string> public_headers(const std::filesystem::path& root) {
     std::vector<std::string> headers;
@@ -74,26 +91,18 @@ std::vector<std::string> public_headers(const std::filesystem::path& root) {
             continue;
         }
         const std::string rel = std::filesystem::relative(entry.path(), root).generic_string();
-        const bool excluded = std::ranges::any_of(kExcludedPaths, [&rel](const char* prefix) {
-            return rel.find(prefix) != std::string::npos;
-        });
+        const std::string include = include_name(rel);
+        const bool excluded = std::ranges::any_of(
+            dztrader::sdk_header_check::kExcludedPathFragments,
+            [&include](std::string_view fragment) {
+                return std::string_view(include).find(fragment) != std::string_view::npos;
+            });
         if (!excluded) {
             headers.push_back(rel);
         }
     }
     std::ranges::sort(headers);
     return headers;
-}
-
-/**
- * @brief 从 `libs/strategy_api/include/` 推导某个公开头的可包含形式
- *
- * `libs/strategy_api/include/dztrader/bar/types.h` → `<dztrader/bar/types.h>`；
- * 聚合头 `libs/strategy_api/include/dztrader.h` → `<dztrader.h>`。
- */
-std::string include_name(const std::string& header_rel) {
-    const std::string prefix = std::string(kPublicIncludeDir) + "/";
-    return header_rel.substr(prefix.size());
 }
 
 /// @brief 探针 TU 是否直接包含了该头
