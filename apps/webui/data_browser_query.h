@@ -15,13 +15,15 @@
  * - **`td_read_db`** 是行情库只读连接 / schema 探测 / 降级原因码 / `td_degraded_body`
  *   的唯一实现（§2.9 与 §2.11 共用，不允许第三份）。
  *
- * 本票**只支持 offset / limit**（issue #698 范围）：`sort` / `dir` / `filters` 是契约
- * §2.11.3 的**最终参数面**，由 #699 实现；在 #699 落地前出现即回 400
- * `{"error":"bad request"}`（不静默忽略——否则调用方会误以为排序/过滤已生效）。
+ * 本票（#699）实现契约 §2.11.3 的**完整参数面**：`offset` / `limit` 之外增加
+ * `sort` / `dir`（服务端排序）与 `filters`（文本 6 运算符 / 数值 7 运算符，多列 AND）。
+ * `parse` 只做**语法**校验（返回 `nullopt` = 400 `{"error":"bad request"}`）；依赖 schema
+ * 的**语义**校验（列名 / 运算符与列类型 / value 类型）在 `execute` 里回
+ * `DataBrowserQueryStatus::BadRequest`（同一 400 正文，无 code）。
  * 默认排序 = `business_key_columns()` 声明序升序（分页稳定、无重复无遗漏）。
  *
  * SQL 的表名 / 列名只取自注册表与 `dbschema` 声明（白名单），标识符一律双引号；表名不来自
- * 请求字符串的直接拼接。
+ * 请求字符串的直接拼接。过滤值一律 `sqlite3_bind`，不拼接进 SQL 文本。
  *
  * 线程约定：与 §2.9 读路径相同——每次调用独立打开只读连接（REST 回调在同一 IO 线程
  * 串行），无共享可变状态。
@@ -33,6 +35,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "td_read_db.h"
 
@@ -42,18 +45,44 @@ namespace dztrader::webui {
 inline constexpr int kDataBrowserDefaultLimit = 200;
 inline constexpr int kDataBrowserMaxLimit = 1000;
 
-/// 已校验的行查询参数（本票只有 offset / limit；sort / dir / filters 留给 #699）。
+/// 过滤运算符（契约 rest §2.11.3 的全部 11 个 token；按列类型裁剪在 `execute` 做）。
+enum class DataBrowserFilterOp : std::uint8_t {
+    Contains,  ///< text：LIKE `%value%`
+    Eq,        ///< text：LIKE `value`；integer / real：`=`
+    Ne,        ///< text：NOT LIKE `value`；integer / real：`<>`
+    Begins,    ///< text：LIKE `value%`
+    Ends,      ///< text：LIKE `%value`
+    IsNull,    ///< text：`IS NULL`（不带 value）
+    Gt,        ///< integer / real：`>`
+    Ge,        ///< integer / real：`>=`
+    Lt,        ///< integer / real：`<`
+    Le,        ///< integer / real：`<=`
+    Between,   ///< integer / real：`BETWEEN value[0] AND value[1]`（闭区间，low ≤ high）
+};
+
+/// 一条过滤条件（契约 rest §2.11.3：`{"column": 列名, "op": 运算符, "value": 值}`）。
+struct DataBrowserFilter {
+    std::string column;                                ///< 列名（schema 校验在 execute）
+    DataBrowserFilterOp op = DataBrowserFilterOp::Eq;  ///< 运算符（token 已在 parse 映射）
+    nlohmann::json value;                              ///< is_null 时缺省（null）
+};
+
+/// 已校验的行查询参数（契约 rest §2.11.3 的参数面）。
+/// `sort` / `filters` 的 `= {}` 是刻意的：既有调用方用 `{.offset, .limit}` 指定初始化，
+/// 缺省成员初始化器避免 `-Wmissing-field-initializers`（Release 下 -Werror）。
 struct DataBrowserQueryParams {
     int offset = 0;  ///< 结果集起始行号（≥ 0；超过 total 返回空 items，不是错误）
     int limit = kDataBrowserDefaultLimit;
+    std::string sort = {};                        ///< 排序列名；空 = 业务键升序
+    bool sort_descending = false;                 ///< dir = desc（仅在 sort 非空时生效）
+    std::vector<DataBrowserFilter> filters = {};  ///< 多列条件按 AND 叠加；空 = 无过滤
 };
 
 /// 行查询结果状态（契约 rest §2.11.3 错误表；controller 据此选 HTTP 状态码）。
-/// 参数非法的 `{"error":"bad request"}`（无 code）由 controller 在 parse 失败时直接回，
-/// 不进入本枚举——避免同一正文两处定义。
 enum class DataBrowserQueryStatus : std::uint8_t {
     Ok,                   ///< 200：`available:true` 正常体或 `available:false` 降级体
     InvalidTable,         ///< 400 `{"error":"invalid table","code":"invalid_table"}`
+    BadRequest,           ///< 400 `{"error":"bad request"}`（schema 相关的参数非法，无 code）
     DeepOffsetForbidden,  ///< 400 `deep_offset_forbidden`（§2.11.1 深翻页护栏）
     QueryFailed,          ///< 500 `{"error":"query failed"}`（查询执行失败，不是降级）
     QueryTimeout,  ///< 504 `{"error":"query timeout, add filters first","code":"query_timeout"}`
@@ -90,11 +119,14 @@ public:
                               int busy_timeout_ms = kTdReadBusyTimeoutMs,
                               DataBrowserQueryLimits limits = {});
 
-    /// 解析并校验 query 参数：`nullopt` = 应回 400 `{"error":"bad request"}`。
+    /// 解析并校验 query 参数（**语法层**）：`nullopt` = 应回 400 `{"error":"bad request"}`。
     ///
-    /// `offset` 缺省 0（非负整数）；`limit` 缺省 200（1..1000 的整数）；`sort` / `dir` /
-    /// `filters` 本票未支持，**有值即回 400**（issue #698 范围，留给 #699）。
-    /// 注：drogon 的 `getParameter` 对「缺省」与「空串」返回同一个空串，故空值视同未提供。
+    /// `offset` 缺省 0（非负整数）；`limit` 缺省 200（1..1000 的整数）；`dir` 非空时只允许
+    /// `asc` / `desc`；`filters` 非空时必须是 JSON 数组、元素为对象且 `column` / `op` 为非空
+    /// 字符串、同一列不重复、`op` 属于契约全集。依赖 schema 的语义校验（列名 / 类型 / value）
+    /// 在 `execute` 里回 `BadRequest`。
+    /// 注：drogon 的 `getParameter` 对「缺省」与「空串」返回同一个空串，故空值视同未提供
+    /// （`filters=[]` / `filters=` / `sort=` / `dir=` 都 = 未给出）。
     /// @param param 按 key 取原始 query 值（缺省返回空串）
     [[nodiscard]] static std::optional<DataBrowserQueryParams> parse(
         const std::function<std::string(std::string_view)>& param);

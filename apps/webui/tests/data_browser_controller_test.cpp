@@ -156,9 +156,25 @@ TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidTable) {
 
 TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidParameters) {
     create_db();
+    // 语法层（parse）与 schema 语义层（execute）的 400 都走同一条 `{"error":"bad request"}`
+    // 通路（契约 rest §2.11.3，无 code）。
     const std::vector<std::map<std::string, std::string>> bad_queries = {
-        {{"limit", "0"}},    {{"limit", "1001"}},         {{"limit", "abc"}}, {{"offset", "-1"}},
-        {{"offset", "abc"}}, {{"sort", "instrument_id"}}, {{"dir", "desc"}},  {{"filters", "[]"}},
+        {{"limit", "0"}},
+        {{"limit", "1001"}},
+        {{"limit", "abc"}},
+        {{"offset", "-1"}},
+        {{"offset", "abc"}},
+        {{"dir", "up"}},
+        {{"filters", "not-json"}},
+        {{"filters", "{}"}},
+        {{"filters", "[1]"}},
+        {{"filters",
+          R"([{"column":"a","op":"eq","value":"x"},{"column":"a","op":"ne","value":"y"}])"}},
+        {{"filters", R"([{"column":"instrument_id","op":"eq"}])"}},
+        {{"filters", R"([{"column":"contract_size","op":"between","value":[2.0,1.0]}])"}},
+        {{"sort", "unknown_column"}},
+        {{"filters", R"([{"column":"unknown_column","op":"eq","value":"x"}])"}},
+        {{"filters", R"([{"column":"instrument_id","op":"gt","value":1}])"}},
     };
     for (const auto& query : bad_queries) {
         const auto resp = invoke_rows("instruments", query);
@@ -169,6 +185,39 @@ TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidParameters) {
         // 参数错误不带 code（契约 rest §2.11.3）。
         EXPECT_FALSE(body.contains("code"));
     }
+}
+
+TEST_F(DataBrowserControllerTest, RowsAcceptsSortAndFilters) {
+    create_db();
+    insert_instrument("inst0001", /*contract_size=*/1.0);
+    insert_instrument("inst0002", /*contract_size=*/2.0);
+    insert_instrument("inst0003", /*contract_size=*/3.0);
+
+    const auto resp = invoke_rows(
+        "instruments", {{"sort", "contract_size"},
+                        {"dir", "desc"},
+                        {"filters", R"([{"column":"contract_size","op":"ge","value":2.0}])"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body.value("available", false));
+    EXPECT_EQ(body["total"].get<std::int64_t>(), 2);
+    ASSERT_EQ(body["items"].size(), 2U);
+    EXPECT_EQ(body["items"][0]["instrument_id"], "inst0003");
+    EXPECT_EQ(body["items"][1]["instrument_id"], "inst0002");
+}
+
+TEST_F(DataBrowserControllerTest, RowsAcceptsEmptyFiltersAsNoFilter) {
+    create_db();
+    insert_instrument("inst0001");
+    // 契约 rest §2.11.3：filters 缺省或空数组 = 无过滤（#698 的「出现即 400」已撤销）。
+    const auto resp = invoke_rows("instruments", {{"filters", "[]"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body.value("available", false));
+    EXPECT_EQ(body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(body["items"].size(), 1U);
 }
 
 TEST_F(DataBrowserControllerTest, RowsReturns400ForDeepOffsetGuard) {

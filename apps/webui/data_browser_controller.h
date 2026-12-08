@@ -7,7 +7,8 @@
  *
  * 两个端点：
  * - `GET /api/data-browser/tables`：表清单（编译期注册表，**不打开库**、无降级体）；
- * - `GET /api/data-browser/tables/{table}/rows`：行查询（offset / limit；库不可用走 200 降级）。
+ * - `GET /api/data-browser/tables/{table}/rows`：行查询（offset / limit / sort / dir / filters；
+ *   库不可用走 200 降级）。
  *
  * 权限：两个读端点对**所有已认证用户**可读——认证在 JWT advice 层完成，handler 内不判
  * 权限（与 §2.9 读端点同型）。删除端点（§2.11.4）不在本票范围（#700）。
@@ -48,7 +49,8 @@ public:
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// GET `/api/data-browser/tables/{table}/rows`：参数 `offset`（默认 0，≥ 0）、
-    /// `limit`（默认 200，1..1000）。
+    /// `limit`（默认 200，1..1000）、`sort`（列名，缺省 = 业务键）、`dir`（asc / desc，仅在给出
+    /// `sort` 时生效）、`filters`（URL 编码 JSON 数组，缺省或空数组 = 无过滤；多列 AND）。
     /// - 200：`{"available":true,"total":N,"items":[...]}`，或降级
     ///   `{"available":false,"reason":<code>}`（只有两个键）；
     /// - 400：`invalid_table` / `bad request`（无 code）/ `deep_offset_forbidden`；

@@ -1,9 +1,13 @@
-// 数据浏览器类型（契约 rest §2.11）：表注册表 / 列元数据 / 行查询信封。
+// 数据浏览器类型（契约 rest §2.11）：表注册表 / 列元数据 / 行查询信封 / 过滤与排序。
 //
-// 本票（#698）只打通读路径：表清单与列元数据**全部来自后端注册表**
-// （`GET /api/data-browser/tables`），前端零硬编码表名与列清单——新增可浏览表 =
-// 后端注册表加一条，本页不改。行查询 `available:false` 是降级（行情库不可用），
-// 与 `available:true,total=0`（表为空）是两个不同事实，类型上用判别联合强制区分。
+// 表清单与列元数据**全部来自后端注册表**（`GET /api/data-browser/tables`），前端零硬编码
+// 表名与列清单——新增可浏览表 = 后端注册表加一条，本页不改。行查询 `available:false` 是
+// 降级（行情库不可用），与 `available:true,total=0`（表为空）是两个不同事实，类型上用
+// 判别联合强制区分。
+//
+// #699 增补过滤与排序（契约 rest §2.11.3）：`sort`/`dir` 是服务端排序，`filters` 是
+// **URL 编码的 JSON 数组**（多列 AND，同列最多一个条件）。这里定义的是 **wire 形态**
+// （与后端契约逐字段一致），UI 的输入态（草稿/下拉标签）留在视图层，不进 wire 类型。
 
 /** 列声明类型（契约 rest §2.11.2：`text` / `integer` / `real`） */
 export type DataBrowserColumnType = 'text' | 'integer' | 'real'
@@ -65,3 +69,62 @@ export interface DataBrowserRowsDegraded {
 
 /** 行查询响应：降级与可用共用 `available` 判别位（契约 rest §2.11.3） */
 export type DataBrowserRowsResponse = DataBrowserRowsAvailable | DataBrowserRowsDegraded
+
+// ===== 过滤与排序（#699 / 契约 rest §2.11.3）=====
+
+/**
+ * 文本列运算符（契约 rest §2.11.3 表）：`value` 为 JSON string，`is_null` 省略 value。
+ *
+ * 取值是**线上 token**——UI 下拉显示中文标签，但发送给后端的必须是这里的值。
+ */
+export type DataBrowserTextFilterOp = 'contains' | 'eq' | 'ne' | 'begins' | 'ends' | 'is_null'
+
+/** 数值列运算符（integer / real）：`value` 为 JSON number，`between` 为 `[low, high]` 闭区间 */
+export type DataBrowserNumericFilterOp = 'eq' | 'ne' | 'gt' | 'ge' | 'lt' | 'le' | 'between'
+
+/** 运算符全集（按列类型裁剪后才是某列可用的子集） */
+export type DataBrowserFilterOp = DataBrowserTextFilterOp | DataBrowserNumericFilterOp
+
+/** `between` 的闭区间两端（JSON number 数组，low ≤ high 由后端权威校验） */
+export type DataBrowserBetweenValue = [low: number, high: number]
+
+/** 过滤条件的值：文本 string / 数值 number / between 两端；`is_null` 不带 value */
+export type DataBrowserFilterValue = string | number | DataBrowserBetweenValue
+
+/**
+ * 一条过滤条件（契约 rest §2.11.3 wire 形态）：`{"column": 列名, "op": 运算符, "value": 值}`。
+ *
+ * 多列条件在服务端叠加为 **AND**；同一列最多一个条件（前端 upsert，后端权威校验）。
+ */
+export interface DataBrowserFilter {
+  /** 列名（必须在该表列元数据内，后端校验） */
+  column: string
+  /** 运算符 token（按列类型裁剪后的可用集，见 {@link DataBrowserTextFilterOp} 等） */
+  op: DataBrowserFilterOp
+  /** 比较值；`is_null` 省略该字段 */
+  value?: DataBrowserFilterValue
+}
+
+/** 排序方向（契约 rest §2.11.3：`asc` / `desc`，`dir` 仅在给出 `sort` 时生效） */
+export type DataBrowserSortDirection = 'asc' | 'desc'
+
+/** 服务端排序状态：缺省（`null`）= 后端业务键升序（契约 rest §2.11.3） */
+export interface DataBrowserSort {
+  /** 排序列名（必须在该表列元数据内，后端校验） */
+  column: string
+  /** 方向；同方向内服务端恒追加业务键升序作 tie-break */
+  dir: DataBrowserSortDirection
+}
+
+/** 行查询请求参数（契约 rest §2.11.3）：offset/limit 恒带，sort/dir/filters 可选 */
+export interface DataBrowserRowsQuery {
+  table: string
+  offset?: number
+  limit?: number
+  /** 排序列名；缺省 = 业务键升序 */
+  sort?: string
+  /** 排序方向；仅在给出 `sort` 时发送 */
+  dir?: DataBrowserSortDirection
+  /** 过滤条件数组；缺省或空数组 = 无过滤 */
+  filters?: DataBrowserFilter[]
+}

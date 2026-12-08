@@ -6,7 +6,9 @@ import {
   useDataBrowserStore,
 } from '../dataBrowser'
 import { dataBrowserApi } from '@/api/dataBrowser'
+import { ApiError } from '@/api/client'
 import type {
+  DataBrowserFilter,
   DataBrowserRowsAvailable,
   DataBrowserRowsDegraded,
   DataBrowserTable,
@@ -254,6 +256,263 @@ describe('useDataBrowserStore（#698 数据浏览器）', () => {
     expect(store.rowsError).toContain('加载失败')
     expect(store.total).toBe(1000)
     expect(store.rows[0].row).not.toBeNull()
+  })
+
+  // ===== #699：服务端排序 + 过滤（契约 rest §2.11.3）=====
+
+  it('setSort：三态循环 none→asc→desc→none，每次变化都从 offset=0 重拉', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    expect(store.sort).toBeNull()
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(1)
+
+    await store.setSort('contract_size')
+    expect(store.sort).toEqual({ column: 'contract_size', dir: 'asc' })
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      sort: 'contract_size',
+      dir: 'asc',
+    })
+
+    await store.setSort('contract_size')
+    expect(store.sort).toEqual({ column: 'contract_size', dir: 'desc' })
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      sort: 'contract_size',
+      dir: 'desc',
+    })
+
+    // 第三次回默认业务键序：请求里不再带 sort/dir
+    await store.setSort('contract_size')
+    expect(store.sort).toBeNull()
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+    })
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(4)
+  })
+
+  it('setSort 切到另一列：从 asc 重新开始（不沿用上一列的 desc）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setSort('contract_size')
+    await store.setSort('contract_size')
+
+    await store.setSort('instrument_id')
+
+    expect(store.sort).toEqual({ column: 'instrument_id', dir: 'asc' })
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      sort: 'instrument_id',
+      dir: 'asc',
+    })
+  })
+
+  it('过滤变化：清空已加载窗口并从 offset=0 重拉（offset 归零）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.loadRows(600)  // 先滚到深位置：已加载窗口不再是第一页
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(2)
+
+    await store.setFilter('instrument_id', 'contains', 'rb')
+
+    expect(store.filters).toEqual([{ column: 'instrument_id', op: 'contains', value: 'rb' }])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    // resetRows 清空旧窗口 → 重新加载的就是第一页
+    expect(store.loadedStart).toBe(0)
+    expect(store.loadedEnd).toBe(200)
+  })
+
+  it('setFilter 同列再次设置：替换而不是追加（同一列最多一个条件）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+
+    await store.setFilter('instrument_id', 'contains', 'rb')
+    await store.setFilter('instrument_id', 'begins', 'ag')
+
+    expect(store.filters).toEqual([{ column: 'instrument_id', op: 'begins', value: 'ag' }])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: [{ column: 'instrument_id', op: 'begins', value: 'ag' }],
+    })
+
+    // 不同列 → 叠加为两条 AND
+    await store.setFilter('contract_size', 'gt', 10)
+    expect(store.filters).toEqual([
+      { column: 'instrument_id', op: 'begins', value: 'ag' },
+      { column: 'contract_size', op: 'gt', value: 10 },
+    ])
+  })
+
+  it('setFilter 的 is_null 不带 value；between 为两端 number 数组', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+
+    await store.setFilter('instrument_id', 'is_null')
+    expect(store.filters).toEqual([{ column: 'instrument_id', op: 'is_null' }])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: [{ column: 'instrument_id', op: 'is_null' }],
+    })
+
+    await store.setFilter('contract_size', 'between', [10, 20])
+    expect(store.filters[1]).toEqual({ column: 'contract_size', op: 'between', value: [10, 20] })
+  })
+
+  it('removeFilter：只移除该列条件，其它列仍在，并从 offset=0 重拉', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setFilter('instrument_id', 'contains', 'rb')
+    await store.setFilter('contract_size', 'gt', 10)
+
+    await store.removeFilter('instrument_id')
+
+    expect(store.filters).toEqual([{ column: 'contract_size', op: 'gt', value: 10 }])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: [{ column: 'contract_size', op: 'gt', value: 10 }],
+    })
+  })
+
+  it('clearFilters：清空全部过滤 + offset 归零重拉（请求里不再带 filters）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setFilter('instrument_id', 'contains', 'rb')
+    await store.setFilter('contract_size', 'between', [1, 2])
+
+    await store.clearFilters()
+
+    expect(store.filters).toEqual([])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+    })
+    expect(store.loadedStart).toBe(0)
+  })
+
+  it('setFilters：整体替换过滤条件（同一入口，视图清空/恢复共用）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setFilter('instrument_id', 'contains', 'rb')
+
+    const next: DataBrowserFilter[] = [{ column: 'contract_size', op: 'le', value: 5 }]
+    await store.setFilters(next)
+
+    expect(store.filters).toEqual(next)
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: next,
+    })
+  })
+
+  it('排序与过滤叠加：合并进同一请求（服务端 AND），且都从 offset=0 重拉', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+
+    await store.setSort('contract_size')
+    await store.setFilter('instrument_id', 'begins', 'rb')
+
+    expect(store.sort).toEqual({ column: 'contract_size', dir: 'asc' })
+    expect(store.filters).toHaveLength(1)
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      sort: 'contract_size',
+      dir: 'asc',
+      filters: [{ column: 'instrument_id', op: 'begins', value: 'rb' }],
+    })
+  })
+
+  it('504：rowsError 提示「排序太慢，请先加过滤」；其它错误保留原文案', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    vi.mocked(dataBrowserApi.rows).mockRejectedValueOnce(
+      new ApiError(504, { error: 'query timeout, add filters first', code: 'query_timeout' }),
+    )
+
+    await store.loadRows(600)
+    expect(store.rowsError).toBe('排序太慢，请先加过滤')
+
+    vi.mocked(dataBrowserApi.rows).mockRejectedValueOnce(
+      new ApiError(500, { error: 'query failed' }),
+    )
+    await store.loadRows(600)
+    expect(store.rowsError).toBe('行数据加载失败')
+    // 错误不清空已有窗口（沿用 #698 行为）
+    expect(store.total).toBe(1000)
+  })
+
+  it('过滤变化丢弃过期响应：先发的慢响应不得覆盖新过滤结果', async () => {
+    const first = deferred<DataBrowserRowsAvailable>()
+    const filtered = deferred<DataBrowserRowsAvailable>()
+    vi.mocked(dataBrowserApi.rows).mockReturnValueOnce(first.promise)
+    const store = useDataBrowserStore()
+
+    void store.init()
+    await flushAsync()
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(1)  // 未过滤的首屏在飞
+
+    vi.mocked(dataBrowserApi.rows).mockReturnValueOnce(filtered.promise)
+    void store.setFilter('instrument_id', 'contains', 'rb')
+    await flushAsync()
+    expect(dataBrowserApi.rows).toHaveBeenCalledTimes(2)
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+
+    // 新过滤结果先回
+    filtered.resolve(availableRows(3, 0, 3))
+    await flushAsync()
+    expect(store.total).toBe(3)
+
+    // 旧的首屏响应后回：序号已过期，必须丢弃（不能把 1000 行盖回来）
+    first.resolve(availableRows(1000, 0, 200))
+    await flushAsync()
+    expect(store.total).toBe(3)
+    expect(store.rows).toHaveLength(3)
+  })
+
+  it('切表：清空排序与过滤（条件是列作用域的，不把旧列条件带到新表）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setSort('contract_size')
+    await store.setFilter('instrument_id', 'contains', 'rb')
+
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(5, 0, 5))
+    await store.selectTable('trading_sessions')
+
+    expect(store.sort).toBeNull()
+    expect(store.filters).toEqual([])
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'trading_sessions',
+      offset: 0,
+      limit: 200,
+    })
   })
 })
 

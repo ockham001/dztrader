@@ -35,6 +35,7 @@ drogon::HttpStatusCode http_status_of(DataBrowserQueryStatus status) {
         case DataBrowserQueryStatus::Ok:
             return drogon::k200OK;
         case DataBrowserQueryStatus::InvalidTable:
+        case DataBrowserQueryStatus::BadRequest:
         case DataBrowserQueryStatus::DeepOffsetForbidden:
             return drogon::k400BadRequest;
         case DataBrowserQueryStatus::QueryFailed:

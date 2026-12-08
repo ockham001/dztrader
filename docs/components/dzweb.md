@@ -121,7 +121,14 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 - **OFFSET 深翻页是本节例外**（契约 rest §2.11.1）：行号由前端滚动条映射 `total` 行号，
   允许 `LIMIT/OFFSET`；深翻页护栏（`total > 100,000 && 100,000 ≤ offset < total` → 400
   `deep_offset_forbidden`）与 5 s 查询中止（504 `query_timeout`）已就位，今天量级永不触发。
-- **本票范围**：只读，仅 `offset` / `limit`（`sort` / `dir` / `filters` 出现即 400，留给 #699）；
+- **过滤与排序**（#699，契约 rest §2.11.3）：行查询支持 `sort` / `dir` 服务端排序（`ORDER BY`
+  `<sort 列或业务键> <dir>`，末尾**恒追加**业务键升序 tie-break，分页无重复无遗漏）与 `filters`
+  （URL 编码 JSON 数组，多列条件按 AND 叠加、同一列最多一条；缺省或空数组 = 无过滤）。运算符按
+  列类型裁剪：文本列 6 个 `contains` / `eq` / `ne` / `begins` / `ends` / `is_null`（SQLite `LIKE`
+  语义、ASCII 大小写不敏感，用户输入的 `%` / `_` 按字面量转义）；数值列 7 个 `eq` / `ne` / `gt` /
+  `ge` / `lt` / `le` / `between`（闭区间）。`COUNT(*)` 与分页**共用同一 WHERE**，`total` 与 items
+  同源；非法列名、运算符与列类型不符、value 类型不符 → 400 `{"error":"bad request"}`（无 code）。
+  排序/过滤变重时仍由 5 s 中止回 504 `query_timeout`，前端提示「排序太慢，请先加过滤」。
   删除端点属 #700（届时 dzweb 才成为 `market.db` 的第三个写入者，ADR 0078）。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
