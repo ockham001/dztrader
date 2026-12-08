@@ -53,6 +53,7 @@
 #include <dztrader/date_time/dt_parser.h>
 #include <dztrader/date_time/time.h>
 #include <dztrader/error.h>
+#include <dztrader/io/atomic_file.h>
 #include <dztrader/json.h>
 #include <dztrader/series.h>
 #include <dztrader/series_internal.h>
