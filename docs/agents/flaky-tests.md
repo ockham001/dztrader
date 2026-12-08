@@ -22,7 +22,7 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
 | 测试 | 平台 / 分片 | 症状 | 证据（两次 attempt） | 处置 |
 |---|---|---|---|---|
 | `TdPersistWriterTest.MarketWriterRecoversWhenMasterRebuildsDatabase`（`apps/ctp/tests/td_persist_writer_test.cpp`） | Windows / `ctp-master` | 同一 commit 连续两次失败（634 ms / 681 ms），同 run 的 Linux `ctp-master` 分片与本地复跑均绿；与当时 #656 的 `date_time` 头改动无关（该用例只碰 tdstore 写入者） | run 47771334860：attempt 1 job 146470805063、attempt 2 job 146477739769（#656 / PR #672，2026-12-07） | 已开 `bug` 票修复：#694。首次登记时「`wait_flush` 等待窗口偏紧」的假设已被实抛点否定——根因见下行 |
-| 同上一用例（二次复发） | Windows / `ctp-master` | 同一 commit attempt 1/2 连续失败（637 ms），Linux 分片与本地复跑全绿。实抛点是测试体的 `std::filesystem::remove(market_db_path_)`：行情写入者对坏库按退避序列反复建连探测，每次探测短暂持有句柄，Windows 上删除撞上探测窗口即抛 sharing violation（SQLite 以无 `FILE_SHARE_DELETE` 方式打开；POSIX 允许 unlink 打开中的文件，故 Linux 无此语义） | run 48095977959：attempt 1 job 147584644817、attempt 2 job 147593801215（#688 / PR #693，2026-12-08） | 已修：#694——删除改 poll-with-timeout（判据=删除成功，即 OS 确认无其他句柄；flaky-tests.md 规则 4），生产 persist writer 语义不变 |
+| 同上一用例（二次复发） | Windows / `ctp-master` | 同一 commit attempt 1 失败（637 ms），attempt 2（rerun）同症状；同 run 的 Linux 分片与本地（Linux）复跑全绿。实抛点是测试体的 `std::filesystem::remove(market_db_path_)`：行情写入者对坏库按退避序列反复建连探测，每次探测短暂持有句柄，Windows 上删除撞上探测窗口即抛 sharing violation（SQLite 以无 `FILE_SHARE_DELETE` 方式打开；POSIX 允许 unlink 打开中的文件，故 Linux 无此语义） | run 48095977959：attempt 1 job 147584644817、attempt 2 job 147593801215（#688 / PR #693，2026-12-08；PR 号见 `git log d18b6f8b` 标题） | 已修：#694——删除改 poll-with-timeout（判据=删除成功，即 OS 确认无其他句柄；flaky-tests.md 规则 4），生产 persist writer 语义不变；修复后 Windows ctp-master 取证见 issue #694 关闭评论 |
 
 ## 相关
 

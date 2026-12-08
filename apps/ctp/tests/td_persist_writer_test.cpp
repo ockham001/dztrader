@@ -115,29 +115,27 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds timeout) {
     return true;
 }
 
-/// 删除可能正被 Writer 短暂打开的库文件, poll 到「OS 确认无其他句柄」即早退.
+/// 删除可能正被 Writer 短暂打开的库文件, 轮询到「OS 确认无其他句柄」即早退.
 ///
 /// 为什么不能裸 `std::filesystem::remove`: 行情写入者在坏库窗口里按退避序列反复做建连
 /// 探测, 每次探测都短暂打开文件; Windows 上撞上该探测窗口的删除会抛
 /// `The process cannot access the file ...`, 而 POSIX 允许 unlink 打开中的文件, 所以
-/// Linux 分片与本地复跑全绿 (#694)。判据是「删除成功」不是固定等待时长: poll 到即返回,
-/// 超时才返回最后一次错误 (flaky-tests.md 规则 4: 不拿固定 sleep 放大观测窗口).
+/// Linux 分片与本地复跑全绿 (#694)。复用上面的 `wait_until` 让 poll 节奏与 deadline
+/// 口径保持单一: 谓词的副作用就是一次删除尝试, 判据是「删除成功」而不是固定等待时长
+/// (flaky-tests.md 规则 4: poll 到判据成立即早退).
 ///
 /// @return 删除成功 (或文件本就不存在) 时为空 error_code, 超时返回最后一次错误.
 std::error_code remove_when_released(const std::filesystem::path& path,
                                      std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-        if (!ec) {
-            return {};
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return ec;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    }
+    std::error_code last_error;
+    (void)wait_until(
+        [&path, &last_error] {
+            last_error.clear();
+            std::filesystem::remove(path, last_error);
+            return !last_error;
+        },
+        timeout);
+    return last_error;
 }
 
 // ============================================================================
@@ -307,7 +305,12 @@ protected:
         (void)dztrader::marketstore::ensure_market_db(market_db_path_);
     }
 
-    void TearDown() override { std::filesystem::remove_all(tmp_dir_); }
+    // 删除失败只降噪、不改变红绿: 断言提前中止时 Writer 可能未 stop, Windows 上 throw
+    // 的 remove_all 会叠一条同型 sharing violation 噪音.
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir_, ec);
+    }
 
     int64_t scalar_int(const std::string& sql) { return query_int(db_path_, sql); }
 
