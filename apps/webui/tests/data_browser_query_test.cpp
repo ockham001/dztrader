@@ -718,12 +718,37 @@ TEST_F(DataBrowserQueryTest, NumericComparisonOperators) {
 
 TEST_F(DataBrowserQueryTest, NumericComparisonDoesNotMatchNullValues) {
     seed_numeric_fixture();
-    // option_strike 是可空 real 列，夹具未写值 = NULL：值比较不匹配 NULL 行。
+    // option_strike 是可空 real 列：夹具默认全 NULL，这里让 inst0004 有值——
+    // 既证明「值比较能命中非 NULL 行」，也证明「NULL 行不被匹配」（total=0 无法区分两者）。
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_,
+                                         "UPDATE instruments SET option_strike = 5.0"
+                                         " WHERE instrument_id = 'inst0004'")
+                    .empty());
     const DataBrowserQueryResult result = make_query().execute(
         "instruments", parsed_filters(R"([{"column":"option_strike","op":"gt","value":0.0}])"));
     expect_available(result);
-    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 0);
-    EXPECT_TRUE(result.body["items"].empty());
+    EXPECT_EQ(result.body["total"].get<std::int64_t>(), 1);
+    EXPECT_EQ(item_ids(result), (std::vector<std::string>{"inst0004"}));
+}
+
+TEST_F(DataBrowserQueryTest, HugeUnsignedJsonIntegerValuesDoNotFailQuery) {
+    seed_numeric_fixture();
+    // 超出 int64 的非负整数 token 在 nlohmann 里是 number_unsigned，直接 get<int64_t>()
+    // 会抛 out_of_range（未捕获 → 500）。契约只要求 value 是 JSON number，因此极端取值
+    // 必须落成 200（无匹配 / 正常区间），不得把合法请求变成 500。
+    const DataBrowserQueryResult huge_eq = make_query().execute(
+        "instruments",
+        parsed_filters(R"([{"column":"contract_size","op":"eq","value":9223372036854775808}])"));
+    expect_available(huge_eq);
+    EXPECT_EQ(huge_eq.body["total"].get<std::int64_t>(), 0);
+
+    // between 的上界同样可以是 number_unsigned（1.0 ≤ 1.0/2.0/3.0 ≤ 1.8e19 → 4 行全命中）。
+    const DataBrowserQueryResult huge_between = make_query().execute(
+        "instruments",
+        parsed_filters(
+            R"([{"column":"contract_size","op":"between","value":[1.0,18446744073709551615]}])"));
+    expect_available(huge_between);
+    EXPECT_EQ(huge_between.body["total"].get<std::int64_t>(), 4);
 }
 
 TEST_F(DataBrowserQueryTest, IntegerColumnFilterBindsIntegerValue) {

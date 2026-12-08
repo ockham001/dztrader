@@ -175,6 +175,14 @@ TEST_F(DataBrowserControllerTest, RowsReturns400ForInvalidParameters) {
         {{"sort", "unknown_column"}},
         {{"filters", R"([{"column":"unknown_column","op":"eq","value":"x"}])"}},
         {{"filters", R"([{"column":"instrument_id","op":"gt","value":1}])"}},
+        // 语义层 400 的其余形态也在 HTTP 层钉住（AC14「HTTP handler 400 全谱」）：
+        // 数值列用文本运算符、文本列用数值运算符、数值列传非数字、between 只给一端、
+        // 文本列传 null 值。
+        {{"filters", R"([{"column":"contract_size","op":"contains","value":"x"}])"}},
+        {{"filters", R"([{"column":"instrument_id","op":"gt","value":"x"}])"}},
+        {{"filters", R"([{"column":"contract_size","op":"gt","value":"2"}])"}},
+        {{"filters", R"([{"column":"contract_size","op":"between","value":[2.0]}])"}},
+        {{"filters", R"([{"column":"instrument_id","op":"eq","value":null}])"}},
     };
     for (const auto& query : bad_queries) {
         const auto resp = invoke_rows("instruments", query);

@@ -43,6 +43,7 @@ import { useDataBrowserStore } from '@/stores/dataBrowser'
 import type {
   DataBrowserBetweenValue,
   DataBrowserColumn,
+  DataBrowserFilter,
   DataBrowserFilterOp,
   DataBrowserFilterValue,
   DataBrowserRow,
@@ -121,6 +122,10 @@ const emptyHintText = computed<string>(() => store.emptyHintText || '当前表�
  * 有过滤且命中 0 行：与「表为空」是不同事实（契约 rest §2.11.3）。
  * 此时保留表头/过滤行让用户在结果上继续调整，数据区只提示「无匹配行」；
  * 只有**无过滤**的 total=0 才走 #698 的空态分支（empty_hint/通用空态文案）。
+ *
+ * 与契约 §4 的偏差记录（#699 拍板）：§4 原文只写「`available:true` 且 `total=0` 时展示空态」；
+ * 本页把「无匹配行」与「表为空」再分一层——两者都仍是空态（**不冒充**降级），只是文案不同，
+ * 目的是避免过滤后过滤行消失、用户只能全部清空才能继续调整。决策记录见 issue #699 收尾评论。
  */
 const hasNoMatchingRows = computed<boolean>(
   () => store.filters.length > 0 && store.total === 0,
@@ -151,8 +156,27 @@ function defaultFilterInput(column: DataBrowserColumn): ColumnFilterInput {
   }
 }
 
-/** 取某列过滤草稿；极端时序（列刚出现）下按列类型补建，保证模板绑定的是同一对象 */
+/** 组件重挂载（路由离开再回来）后 store 仍可能保留过滤条件：把它还原成输入态 */
+function inputFromFilter(column: DataBrowserColumn, filter: DataBrowserFilter): ColumnFilterInput {
+  const input = defaultFilterInput(column)
+  input.op = filter.op
+  if (filter.op === 'is_null' || filter.value === undefined) return input
+  if (Array.isArray(filter.value)) {
+    input.low = String(filter.value[0])
+    input.high = String(filter.value[1])
+    return input
+  }
+  input.value = String(filter.value)
+  return input
+}
+
+/** 取某列过滤草稿（渲染期只读：缺省时返回默认值，不写响应式状态） */
 function filterInputFor(column: DataBrowserColumn): ColumnFilterInput {
+  return filterInputs.value[column.name] ?? defaultFilterInput(column)
+}
+
+/** 取某列过滤草稿并确保落进响应式表（只在事件处理里调用，避免渲染期改状态） */
+function ensureFilterInput(column: DataBrowserColumn): ColumnFilterInput {
   const existing = filterInputs.value[column.name]
   if (existing) return existing
   const created = defaultFilterInput(column)
@@ -160,11 +184,20 @@ function filterInputFor(column: DataBrowserColumn): ColumnFilterInput {
   return created
 }
 
-/** 列清单/表变化：过滤草稿整体重置（旧列条件不适用新表）并取消待提交防抖 */
+/**
+ * 列清单/表变化：过滤草稿整体重建并取消待提交防抖。
+ *
+ * 草稿不是唯一真相——store 是单例，`filters` 会跨路由重挂载保留；因此这里按
+ * `store.filters` 回填，否则离开 `/data` 再回来会出现「查询仍带过滤、输入框却空白」的错位。
+ * 换表时 store 已先清空条件（`selectTable`），所以换表自然回落到默认草稿。
+ */
 function resetFilterInputs(): void {
   cancelAllFilterTimers()
   const next: Record<string, ColumnFilterInput> = {}
-  for (const column of store.columns) next[column.name] = defaultFilterInput(column)
+  for (const column of store.columns) {
+    const filter = store.filters.find(candidate => candidate.column === column.name)
+    next[column.name] = filter ? inputFromFilter(column, filter) : defaultFilterInput(column)
+  }
   filterInputs.value = next
 }
 
@@ -325,14 +358,14 @@ function scheduleFilterCommit(column: DataBrowserColumn): void {
 /** 运算符切换：立即提交（下拉本身不是逐字符输入，无需防抖） */
 function handleOperatorChange(column: DataBrowserColumn, event: Event): void {
   const target = event.target as HTMLSelectElement
-  filterInputFor(column).op = target.value as DataBrowserFilterOp
+  ensureFilterInput(column).op = target.value as DataBrowserFilterOp
   cancelFilterTimer(column.name)
   void commitFilter(column)
 }
 
 /** 输入框 typing：更新草稿 + 重置该列 300ms 防抖 */
 function handleFilterFieldInput(column: DataBrowserColumn, field: FilterField, event: Event): void {
-  filterInputFor(column)[field] = (event.target as HTMLInputElement).value
+  ensureFilterInput(column)[field] = (event.target as HTMLInputElement).value
   // 输入期间不走滚动查询：避免 150ms 后拿旧 offset 发一次与本次过滤无关的请求
   cancelScrollIdle()
   scheduleFilterCommit(column)
@@ -344,9 +377,17 @@ function handleFilterCommitNow(column: DataBrowserColumn): void {
   void commitFilter(column)
 }
 
+/** 过滤草稿全部回到默认（一键清空过滤时用；不读 store.filters——它此刻还没被清空） */
+function clearFilterInputs(): void {
+  cancelAllFilterTimers()
+  const next: Record<string, ColumnFilterInput> = {}
+  for (const column of store.columns) next[column.name] = defaultFilterInput(column)
+  filterInputs.value = next
+}
+
 /** 一键清空过滤：清空全部条件 + 输入框复位 + offset 归零重拉（契约 rest §4） */
 function handleClearFilters(): void {
-  resetFilterInputs()
+  clearFilterInputs()
   prepareQueryChange()
   void store.clearFilters()
 }

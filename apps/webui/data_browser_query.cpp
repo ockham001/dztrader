@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -76,13 +77,14 @@ DataBrowserQueryStatus status_for_error(int extended_code) {
                                                       : DataBrowserQueryStatus::QueryFailed;
 }
 
-/// 契约 rest §2.11.3 的错误体（文案只在本文定义一次）。
+/// 契约 rest §2.11.3 的错误体（文案只在本文定义一次；参数非法的正文由
+/// `data_browser_bad_request_body()` 提供，controller 的 parse 失败路径复用同一份）。
 nlohmann::json error_body(DataBrowserQueryStatus status) {
     switch (status) {
         case DataBrowserQueryStatus::InvalidTable:
             return nlohmann::json{{"error", "invalid table"}, {"code", "invalid_table"}};
         case DataBrowserQueryStatus::BadRequest:
-            return nlohmann::json{{"error", "bad request"}};
+            return data_browser_bad_request_body();
         case DataBrowserQueryStatus::DeepOffsetForbidden:
             return nlohmann::json{{"error", "deep offset rejected, add filters first"},
                                   {"code", "deep_offset_forbidden"}};
@@ -189,6 +191,20 @@ struct SqlBinding {
 
     static SqlBinding from_number(const nlohmann::json& value) {
         SqlBinding binding;
+        // nlohmann 把超出 int64 的非负整数 token 存成 number_unsigned：直接 get<int64_t>()
+        // 会抛 out_of_range（未捕获 → 500）。这类值按 double 绑定（SQLite 侧仍按数值比较），
+        // 契约只要求「JSON number」，不因取值大小把合法请求变成 500。
+        if (value.is_number_unsigned()) {
+            const auto magnitude = value.get<std::uint64_t>();
+            if (magnitude <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+                binding.kind = Kind::Integer;
+                binding.integer = static_cast<std::int64_t>(magnitude);
+            } else {
+                binding.kind = Kind::Real;
+                binding.real = static_cast<double>(magnitude);
+            }
+            return binding;
+        }
         if (value.is_number_integer()) {
             binding.kind = Kind::Integer;
             binding.integer = value.get<std::int64_t>();
@@ -223,9 +239,14 @@ void bind_value(sqlite3_stmt* stmt, int index, const SqlBinding& binding) {
     }
 }
 
-/// between 的 low ≤ high 校验（JSON number 可能是 integer 或 real）。
+/// between 的 low ≤ high 校验（JSON number 可能是 integer / unsigned / real）。
+///
+/// 只在两端都是 int64 可表示的整数时走精确整数比较；出现 number_unsigned（超出 int64 的
+/// 非负整数 token）时退回 double——`get<int64_t>()` 对它抛 out_of_range，且闭区间判定
+/// 在这个量级上用 double 足够（只用于「非法区间 → 400」的护栏）。
 bool json_number_less_equal(const nlohmann::json& low, const nlohmann::json& high) {
-    if (low.is_number_integer() && high.is_number_integer()) {
+    if (low.is_number_integer() && high.is_number_integer() && !low.is_number_unsigned() &&
+        !high.is_number_unsigned()) {
         return low.get<std::int64_t>() <= high.get<std::int64_t>();
     }
     return low.get<double>() <= high.get<double>();
@@ -424,6 +445,8 @@ nlohmann::json column_value(sqlite3_stmt* stmt, int index, dbschema::ColumnType 
 }
 
 }  // namespace
+
+nlohmann::json data_browser_bad_request_body() { return nlohmann::json{{"error", "bad request"}}; }
 
 DataBrowserQuery::DataBrowserQuery(std::function<std::string()> market_db_path,
                                    int busy_timeout_ms,

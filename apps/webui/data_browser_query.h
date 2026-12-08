@@ -88,6 +88,12 @@ enum class DataBrowserQueryStatus : std::uint8_t {
     QueryTimeout,  ///< 504 `{"error":"query timeout, add filters first","code":"query_timeout"}`
 };
 
+/// 参数非法（400）的统一响应体：`{"error":"bad request"}`，无 `code`（契约 rest §2.11.3）。
+///
+/// `parse` 语法失败（controller 在拿到 `nullopt` 时直接回）与 `execute` 的 schema 语义校验
+/// 共用这一份定义——同一正文不两处手写（review-checklist §2.4 同一事实两处定义）。
+[[nodiscard]] nlohmann::json data_browser_bad_request_body();
+
 /// 行查询结果：`body` 恒为可直接回给客户端的响应体
 /// （Ok = 200 正常/降级体；其余 = 契约错误体）。
 struct DataBrowserQueryResult {

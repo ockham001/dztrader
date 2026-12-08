@@ -4,6 +4,7 @@ import { mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
+import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { ApiError } from '@/api/client'
 import type { DataBrowserTable } from '@/types/dataBrowser'
@@ -507,6 +508,34 @@ describe('DataView（#698 数据管理页）', () => {
     await vi.advanceTimersByTimeAsync(400)
     expect(rowsMock).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('视图重挂载（路由离开再回来）：过滤输入按 store.filters 回填，不出现「查询带过滤、输入框空白」', async () => {
+    const wrapper = await mountLoadedView()
+    vi.useFakeTimers()
+    const input = wrapper.find(TEXT_INPUT)
+    await input.setValue('rb2')
+    await vi.advanceTimersByTimeAsync(300)
+    await flushAsync()
+
+    const store = useDataBrowserStore()
+    expect(store.filters).toEqual([
+      { column: 'instrument_id', op: 'contains', value: 'rb2' },
+    ])
+    wrapper.unmount()
+
+    // 模拟路由重新进入：同一 Pinia 实例（store 是单例、条件跨组件生命周期保留）、新组件实例
+    const remounted = await mountLoadedView()
+    expect(store.filters).toHaveLength(1)
+    expect((remounted.find(TEXT_INPUT).element as HTMLInputElement).value).toBe('rb2')
+    // 重拉第一页仍带同一过滤条件（不是「输入框空白但查询还在过滤」的错位）
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb2' }],
+    })
+    remounted.unmount()
   })
 
   it('过滤变化后 offset 归零：深位置滚动后输入过滤，新请求从 0 开始且滚动回到首行', async () => {

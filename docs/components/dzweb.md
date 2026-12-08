@@ -128,7 +128,7 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
   语义、ASCII 大小写不敏感，用户输入的 `%` / `_` 按字面量转义）；数值列 7 个 `eq` / `ne` / `gt` /
   `ge` / `lt` / `le` / `between`（闭区间）。`COUNT(*)` 与分页**共用同一 WHERE**，`total` 与 items
   同源；非法列名、运算符与列类型不符、value 类型不符 → 400 `{"error":"bad request"}`（无 code）。
-  排序/过滤变重时仍由 5 s 中止回 504 `query_timeout`，前端提示「排序太慢，请先加过滤」。
+  排序/过滤变更时仍由 5 s 中止回 504 `query_timeout`，前端提示「排序太慢，请先加过滤」。
   删除端点属 #700（届时 dzweb 才成为 `market.db` 的第三个写入者，ADR 0078）。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）

@@ -280,7 +280,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     await reloadWithQueryChange()
   }
 
-  /** 整体替换过滤条件（视图清空/恢复共用同一入口） */
+  /** 整体替换过滤条件（清空 / 恢复等批量变更的共用入口） */
   async function setFilters(next: DataBrowserFilter[]): Promise<void> {
     filters.value = next.map(filter => ({ ...filter }))
     await reloadWithQueryChange()
@@ -288,8 +288,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
 
   /** 一键清空全部过滤：清空条件 + offset 归零重拉（契约 rest §4） */
   async function clearFilters(): Promise<void> {
-    filters.value = []
-    await reloadWithQueryChange()
+    await setFilters([])
   }
 
   /** 切表（也用于同表刷新）：offset 归零、清空旧行、重拉第一页（契约 rest §4） */
