@@ -38,6 +38,7 @@
 删功能/改口径后残留的引用、注释、测试夹具、配置键——有的编译不过，有的复用旧名藏很久。
 
 - 搜法：按被删符号/字段/旧术语全仓 grep（源码、测试、schema、文档；`.cache/`、`.dztrader_dev/` 等运行产物除外）；保留下来的 include/常量逐个确认"谁还在用"。
+- **已有机械防线（先跑，不要靠肉眼）——include 孤儿**：`preflight` 的 `include hygiene` 步（#685）会自动报「include 了但删掉照样编得过、且正文没有该头的规范符号」的标准头。判据是**编译器自证**：用 `compile_commands.json` 里的真实参数把该行 include 删掉后重做 `-fsyntax-only`，编得过才算多余；再叠一道「正文有该头规范符号则不报」的闸挡住传递包含的合法使用。覆盖 `<chrono>` / `<fstream>` / `<stdexcept>` / `<cstddef>` / `<string_view>` / `<system_error>` / `<optional>` / `<iterator>` / `<type_traits>` / `<utility>` 十个头（`--print-headers` 打印全集）。**规则边界是实测出来的**：单靠手抄符号表白名单两个方向都撞过墙——抄宽了全漏（`<chrono>` 经 `<sstream>` 把 `std::string` 吸进设施，#682 的孤儿一条都报不出来），抄窄了 200+ 条候选、抽检即误报。存量由 `scripts/include_hygiene_baseline.txt` 豁免（只许收缩，新增违规写不进去），**边界与判据的唯一维护处是 `scripts/check_include_hygiene.py` 的模块注释**——这里只留结论，不抄细节副本。
 - 本波实例：#124 删关注路径链时 AC 要求"无 `watch_path`/`watched` 残留"，全仓仍有 7 处命中（契约的"字段不存在"否定条款 + 不可修改的 ADR 0034）——判定口径是"删干净实现与文档描述，否定条款保留，并在报告记录例外"；#123 确认 `formatBytes()` 虽曾服务已删字段，但 `history.max_bytes` 仍在用，不是孤儿。
 
 ### 2.4 同一事实两处定义

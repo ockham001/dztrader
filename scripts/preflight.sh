@@ -431,6 +431,20 @@ check_orphan_exports() {
     "$PYTHON" scripts/check_orphan_exports.py
 }
 
+check_include_hygiene() {
+    # include 卫生（#685）：C++ 没有 `-Wunused-include`，本仓也没有任何机械防线，于是
+    # 「include 了但没人用」只能靠 review 人肉抓，同一会话里两个方向各踩过一次
+    # （#678 把还在用的 `<stdexcept>` 删了靠传递包含侥幸编过；#682 五处 `<chrono>`
+    # 变成孤儿没删）。
+    # 判据是**编译器自证**：删掉这行 include，用 compile_commands.json 里的真实参数重做
+    # `-fsyntax-only`，还编得过才算多余；再叠一道「正文有该头规范符号则不报」的闸挡住
+    # 传递包含的合法使用（`<utility>` 的 `std::move` 几乎到处都能编过）。
+    # 先跑自测（正/反样本），再扫真实树。存量由 scripts/include_hygiene_baseline.txt
+    # 豁免（只许收缩），新增违规才红。
+    "$PYTHON" scripts/check_include_hygiene.py --selftest || return $?
+    "$PYTHON" scripts/check_include_hygiene.py
+}
+
 check_ci_budget() {
     # Windows CI 墙钟分档口径（#267）：档位边界与预算由真实 PR 数据校准，改错了会让
     # 「CI 绿」这个信号失真（#260 的单一 ≤15min 目标就把 35min 的正常大改动判成失败）。
@@ -648,6 +662,7 @@ run_step "push-scope base resolution (#265)" check_push_scope_selftest
 run_step "gate script arg parsing (#281)" check_script_args
 run_step "Windows CI budget bands (#267)" check_ci_budget
 run_step "orphan exports (#274)" check_orphan_exports
+run_step "include hygiene (#685)" check_include_hygiene
 run_step "ci scope fast path (#289)" check_ci_scope
 run_step "ci gate aggregation + wiring (#596)" check_ci_gate
 run_step "ci shards coverage (#597)" check_ci_shards
