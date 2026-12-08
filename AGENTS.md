@@ -138,6 +138,8 @@
 
 **约束**：一经 **Accepted 不修改** —— 新的推翻写新 ADR，旧 ADR 加 Supersedes 引用。契约重编号的 old→new 映射见 ADR 0003。历史文档（`docs/specs/`、`docs/plans/`）不改。**唯一例外**：修正失效链接指向与错别字（随提交说明，不改决策内容）。
 
+**机械守卫（#687）**：`preflight` 的 `adr immutability` 步（`scripts/check_adr_immutable.py`）对 base 上已存在的 `docs/adr/NNNN-*.md` 按二级标题切段——`Status` 与 `Amend`/`修订` 段不检查，其余段**只拦删除行**，纯追加放行。判据与豁免（文件内 `<!-- adr-immutable-exempt: <理由> -->` / `--allow-text-only`）只维护在脚本的模块注释里，这里不抄副本。变更一律写进文末 `## Amend (#<issue>)` 段（先例：ADR 0006 / 0010 / 0051 / 0077）。
+
 ---
 
 ## 四、代码约定
