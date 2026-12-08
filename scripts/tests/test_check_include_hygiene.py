@@ -64,7 +64,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / "scripts" / "check_include_hygiene.py"
-SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 
 def find_compiler() -> str | None:
@@ -84,12 +83,8 @@ class IncludeHygieneTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="ih-test-")
         self.root = Path(self._tmp.name)
-        self.sys_path_backup = list(sys.path)
-        if str(SCRIPTS_DIR) not in sys.path:
-            sys.path.insert(0, str(SCRIPTS_DIR))
 
     def tearDown(self) -> None:
-        sys.path[:] = self.sys_path_backup
         self._tmp.cleanup()
 
     # -- 夹具 ---------------------------------------------------------
@@ -270,6 +265,30 @@ class IncludeHygieneTest(unittest.TestCase):
 
     # -- 覆盖集合边界 ---------------------------------------------------
 
+    def test_every_covered_header_is_actually_detectable(self) -> None:
+        """10 个承诺覆盖的头必须**真的都能报**，不是只有 6 个能报。
+
+        `<optional>` / `<string_view>` / `<fstream>` / `<system_error>` 的规范符号里
+        含与头同名的串。若规范符号检查不剥掉 `#include` 行，`#include <optional>`
+        自己就构成「用了 optional」，这四个头的闸门恒开、永远报不出孤儿——覆盖数
+        看着是 10，实际只有 6。本用例逐个头验证「只有 include 行、正文零使用」时
+        都能报出来。
+        """
+        headers = ["chrono", "fstream", "stdexcept", "cstddef", "string_view",
+                   "system_error", "optional", "iterator", "type_traits", "utility"]
+        self.assertEqual(len(headers), 10)
+        for header in headers:
+            with self.subTest(header=header):
+                self.tearDown()
+                self.setUp()
+                self.setup_repo(f"#include <{header}>\nint answer() {{ return 42; }}\n")
+                result = self.run_checker("--report-only")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"orphan include <{header}>", result.stdout,
+                              f"<{header}> is advertised as covered but was not "
+                              "detected - its canonical tokens probably match the "
+                              "include line itself")
+
     def test_uncovered_header_ignored(self) -> None:
         self.setup_repo(
             "#include <vector>\n"
@@ -280,16 +299,37 @@ class IncludeHygieneTest(unittest.TestCase):
         self.assertNotIn("orphan include", result.stdout)
 
 
-class NoCompileCommandsTest(unittest.TestCase):
-    """缺 compile_commands.json 时必须 exit 2 —— 不许静默通过。"""
+class MissingCompileCommandsTest(unittest.TestCase):
+    """缺编译数据库时的两种行为，二者必须**可区分**（不能都当通过）。
 
-    def test_missing_compile_commands_is_env_error(self) -> None:
+    CI 的 `linux` / `linux-pr` job 把 `Repo preflight (C 段)` 排在 `Setup (conan install
+    + cmake configure)` **之前**，全新 checkout 既没有 `build/` 也没有
+    `compile_commands.json`。所以自动探测不到时必须**跳过而不是判红**（否则每张 PR 直接
+    红）；但也不许静默 pass —— 要打印为什么跳过。同 preflight 里 `check_build_info` 的
+    既有口径（「CI 与本地都可能没有 install/……用 `|| true`」）。
+
+    反过来，用户**显式**用 `--compile-commands` 指了一个不存在的路径时，那是配置错误，
+    必须 exit 2 —— 静默忽略会让人以为检查跑过了。
+    """
+
+    def test_auto_missing_compile_commands_skips_loudly(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ih-empty-") as tmp:
             result = subprocess.run(
                 [sys.executable, str(CHECKER), "--root", tmp],
                 capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SKIP", result.stdout)
+        self.assertIn("compile_commands.json not found", result.stdout)
+
+    def test_explicit_missing_compile_commands_is_env_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ih-empty-") as tmp:
+            missing = Path(tmp) / "nope" / "compile_commands.json"
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "--root", tmp,
+                 "--compile-commands", str(missing)],
+                capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-        self.assertIn("compile_commands.json missing", result.stderr)
+        self.assertIn("compile_commands.json not found", result.stderr)
 
 
 class SelftestTest(unittest.TestCase):

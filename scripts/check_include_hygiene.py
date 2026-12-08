@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """check_include_hygiene.py — include 卫生机械检查（#685）
 
-为什么需要：C++ 没有 `-Wunused-include`（GCC / Clang 均不提供），本仓 17 个
-`scripts/check_*.py` 里也没有 include 相关的检查。结果是「include 了但没人用」只能靠
-review 人肉抓，而同一会话里两个方向各踩过一次：
+为什么需要：C++ 没有 `-Wunused-include`（GCC / Clang 均不提供），本仓的
+`scripts/check_*.py` 里也没有任何管「include 了但没用」的检查（`check_msvc_hazards.py`
+管的是 Windows 头**顺序**，`check_orphan_exports.py` 管的是导出符号，都不是这件事）。
+结果是这件事只能靠 review 人肉抓，而同一会话里两个方向各踩过一次：
 
   - #678：把 `<stdexcept>` 当孤儿**删了**，但文件里还有 4 处 `throw std::runtime_error`
     ——靠 `<format>` / `<string>` 传递包含才编过，**换编译器或标准库版本就炸**。
@@ -42,8 +43,21 @@ include 对这个 TU 确实是多余的**——这是 `clang-include-cleaner` �
     收录，看起来「正文零命中」；但还要再过「删了仍编得过」那关才会报——所以漏收大多
     停在闸门之前，方向上偏向少报。
   - 误报面被「删了还编得过」压到极小。实测全仓 546 个 (文件, 头) 组合：
-    报出 14 条，人工抽检 **14/14 全是真孤儿**（误报率 0%，票面 AC 要求 ≤10%）。
-    抽检表见 PR 正文。
+    报出 28 条，**28/28 逐条核对全是真孤儿**（误报率 0%，票面 AC 要求 ≤10%，
+    票面要求至少抽检 20 条）。抽检表见 PR 正文。
+
+**规范符号闸必须剥掉 `#include` 行**：`<optional>` / `<string_view>` / `<fstream>` /
+`<system_error>` 的规范符号里有与头同名的串，若不剥，`#include <optional>` 这一行自己
+就构成「用了 optional」，这四个头永远报不出孤儿——覆盖数看着是 10，实际只有 6。
+`--selftest` 与 `scripts/tests/test_check_include_hygiene.py` 各有一条用例逐个头钉住这件事。
+
+## 判据的边界：为什么问的是「多余」而不是「没人用」
+
+删掉还能编过，严格说是「这行 include 对**本 TU** 多余」，不完全等于「没人用」：一个头
+完全可能经传递包含仍然可用。本脚本把这类**一律不报**（规范符号闸）而不是报出来让人
+逐个判断——宁可漏，不可误。票面正文对此有明确取舍：误报成本远高于漏报，漏报由
+review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.py` 误拦 79% 被撤回的
+教训，AGENTS §五）。
 
 ## 覆盖率
 
@@ -91,10 +105,8 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
@@ -135,8 +147,6 @@ CANONICAL: dict[str, tuple[str, ...]] = {
 
 INCLUDE_RE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*<([^>]+)>[^\n]*$", re.M)
 NOLINT_RE = re.compile(r"NOLINT\(\s*include-hygiene\s*\)")
-BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
-LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 
 
 class EnvError(RuntimeError):
@@ -195,7 +205,13 @@ def strip_comments(text: str) -> str:
 
 
 def has_canonical_use(text: str, header: str) -> bool:
-    code = strip_comments(text)
+    """正文里是否用了该头的规范符号。
+
+    **必须先剥掉 `#include` 行**：`"fstream"` / `"string_view"` / `"optional"` /
+    `"system_error"` 这四个头的名字本身就是规范符号，若不剥，`#include <optional>`
+    自己就构成了「用了 optional」，那四个头的闸门恒开、永远报不出孤儿（等效于没覆盖）。
+    """
+    code = INCLUDE_RE.sub("", strip_comments(text))
     return any(tok in code for tok in CANONICAL[header])
 
 
@@ -239,7 +255,19 @@ def drop_include(text: str, header: str) -> str:
 # -- 编译证伪 ---------------------------------------------------------
 
 
-def find_compile_commands(root: Path, explicit: str | None) -> Path:
+def find_compile_commands(root: Path, explicit: str | None) -> Path | None:
+    """找编译数据库。**找不到时返回 None，不是错误。**
+
+    CI 的 `linux` / `linux-pr` job 里 `Repo preflight (C 段)` 跑在 `Setup (conan install
+    + cmake configure)` **之前**，全新 checkout 既没有 `build/` 也没有
+    `compile_commands.json`（两者都 gitignore）。把它当失败条件会让每一张 PR 直接红——
+    这与 `check_build_info()` 的既有口径一致（见 preflight.sh 里那段「CI 与本地都可能
+    没有 install/……用 `|| true` 而不是 `|| return`」）。所以本函数区分三种情况：
+
+      - 显式 `--compile-commands` 给了却不存在 → EnvError（用户明确要求了，不能忽略）；
+      - 自动探测不到 → None（调用方按「跳过」处理，并打印为什么跳过）；
+      - 探测到 → 路径。
+    """
     if explicit:
         path = Path(explicit).resolve()
         if not path.is_file():
@@ -250,11 +278,7 @@ def find_compile_commands(root: Path, explicit: str | None) -> Path:
     for path in candidates:
         if path.is_file():
             return path.resolve()
-    raise EnvError(
-        "compile_commands.json missing - run ./scripts/setup.sh first "
-        "(CMAKE_EXPORT_COMPILE_COMMANDS is on, the file lands in "
-        "build/<plat>/<arch>/<cfg>/)"
-    )
+    return None
 
 
 def compiler_argv(entry: dict) -> list[str]:
@@ -298,16 +322,15 @@ class Prover:
     """在临时副本上做「删掉这行还编不编得过」的判定；从不写工作区。"""
 
     def __init__(self, root: Path, cache_dir: Path) -> None:
-        self.root = root
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def still_compiles(self, rel: str, text: str, header: str,
-                       entry: dict, tag: str) -> tuple[bool, str]:
-        """返回 (删后是否编得过, 失败首行)。"""
+    def still_compiles(self, text: str, header: str,
+                       entry: dict, tag: str) -> bool:
+        """删掉这行 include 后用真实参数重做语法检查，是否仍然编得过。"""
         stripped = drop_include(text, header)
         if stripped == text:
-            return False, "include line not found"
+            return False
         tmp = self.cache_dir / f"{tag}.cpp"
         tmp.write_text(stripped)
         try:
@@ -316,10 +339,7 @@ class Prover:
                 argv, capture_output=True, text=True, cwd=entry.get("directory"))
         finally:
             tmp.unlink(missing_ok=True)
-        first = ""
-        if proc.returncode != 0 and proc.stderr.strip():
-            first = proc.stderr.strip().splitlines()[0]
-        return proc.returncode == 0, first
+        return proc.returncode == 0
 
 
 # -- 扫描 -------------------------------------------------------------
@@ -360,7 +380,6 @@ def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
     prover = Prover(root, cache_dir)
 
     work: list[tuple[str, str, dict, str]] = []
-    texts: dict[str, str] = {}
     for path, entry in entries.items():
         try:
             rel = path.relative_to(root).as_posix()
@@ -370,7 +389,6 @@ def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
             text = path.read_text(errors="ignore")
         except OSError:
             continue
-        texts[rel] = text
         for header, _offset in find_candidates(text):
             work.append((rel, header, entry, text))
 
@@ -378,12 +396,12 @@ def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
         rel, header, entry, text = item
         tag = re.sub(r"[^A-Za-z0-9]+", "_", f"{rel}_{header}")
         try:
-            compiled, detail = prover.still_compiles(rel, text, header, entry, tag)
+            redundant = prover.still_compiles(text, header, entry, tag)
         except EnvError:
             raise
         except Exception as exc:  # 单条失败不该让整轮崩掉，但也不许静默当通过
             return (rel, header, f"probe error: {exc}")
-        if compiled:
+        if redundant:
             return (rel, header, "redundant")
         return None
 
@@ -495,10 +513,17 @@ def run_selftest() -> int:
           find_candidates("#include <chrono>\nusing std::chrono::seconds;\n"
                           "auto f() { return seconds(1); }\n"), [])
 
-    # 反样本：宏体内的使用也算命中
+    # 反样本：宏体内的使用也算命中（宏体在别处展开，符号不在「正常语句」位置）。
+    # 断言方向必须是「不报」——宏体里出现 `std::chrono::` 就是真在用它。
     check("use inside macro body",
-          find_candidates("#include <chrono>\n#define ADVANCE(d) (d).now()\n"),
-          [("chrono", 0)])
+          find_candidates("#include <chrono>\n"
+                          "#define TICK() std::chrono::steady_clock::now()\n"), [])
+
+    # 正样本：宏体里出现的是**别的东西**，不算 chrono 的使用 → 仍报
+    check("macro body unrelated still reported",
+          [h for h, _ in find_candidates(
+              "#include <chrono>\n#define ADVANCE(d) (d).tick()\n")],
+          ["chrono"])
 
     # 正样本：NOLINT 豁免（行尾 / 上一行两种写法）
     check("nolint same line",
@@ -529,6 +554,15 @@ def run_selftest() -> int:
 
     # 覆盖集合自检：CANONICAL 的键就是承诺覆盖的头
     check("ten headers covered", len(CANONICAL), 10)
+
+    # **每个头都必须真的可判定**：`<optional>` / `<string_view>` / `<fstream>` /
+    # `<system_error>` 的规范符号里含与头同名的串，若 `has_canonical_use` 不剥掉
+    # `#include` 行，这四个头的闸门恒开、永远报不出孤儿（等效于没覆盖）。
+    # 这条用例锁住「10 个声明 = 10 个能报」，防止覆盖数虚高。
+    for header in CANONICAL:
+        bare = f"#include <{header}>\nint f();\n"
+        check(f"bare include detectable: <{header}>",
+              [h for h, _ in find_candidates(bare)], [header])
 
     if failures:
         for item in failures:
@@ -584,6 +618,14 @@ def main(argv: list[str] | None = None) -> int:
     except EnvError as exc:
         print(f"include-hygiene: {exc}", file=sys.stderr)
         return 2
+
+    if cc_path is None:
+        # CI 的 preflight 跑在 setup 之前（见 find_compile_commands 注释）。没有编译数据库
+        # 就**没有判据**——此时静默 pass 会让人误以为检查跑过了，所以显式说明跳过原因。
+        print("include-hygiene: SKIP - compile_commands.json not found "
+              "(run ./scripts/setup.sh first; CI runs preflight before setup, "
+              "so this step is a no-op there)")
+        return 0
 
     jobs = max(1, min(args.jobs, 8))
     try:
