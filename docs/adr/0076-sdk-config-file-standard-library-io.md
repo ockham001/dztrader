@@ -10,7 +10,7 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) 的「文件 `fsync`
 
 - `libs/strategy_api/include/dztrader/bar_strategy/config_file.h` 曾是全仓唯一用 OS 原语写配置的头：3 个 OS 头（`<io.h>` / `<fcntl.h>` / `<unistd.h>`）、10 个平台/架构宏、一个 `#error` 平台守卫，加 8 个裸 OS 调用（`_wfopen_s` / `_fileno` / `_commit` / `fsync` / `open` / `close` / `O_RDONLY|O_DIRECTORY`）。
 - 这份复杂度的唯一来源是 ADR 0039 引用的 issue #156 AC 措辞：「临时文件 + `fsync` + `rename`」。它是单张票的验收条款，不是架构评估结论。
-- 平台侧 9 处配置写实现（`libs/core/.../json_section.h`、`apps/sysmon`、`apps/webui` ×2、`libs/platform/src/{auto_login,ctp_md_config,log_config,shm_config}.cpp`、`apps/ctp/td`）**全部**是纯标准库 `std::ofstream` + `std::filesystem::rename`，**没有一处 `fsync`**。全仓非 SDK 代码里的 `fsync` 只出现在 SQLite `synchronous=FULL`（数据库持久化，非配置文件）。
+- 平台侧 9 处配置写实现（`libs/core/.../json_section.h`、`apps/sysmon`、`apps/webui` ×2、`libs/platform/src/{auto_login,ctp_md_config,log_config,shm_config}.cpp`、`apps/ctp/td`）**全部**是纯标准库，**没有一处 `fsync`**。其中 8 处是 `std::ofstream` + `std::filesystem::rename`（tmp + 原子替换，显式 close 检查），`apps/webui/config.cpp` 只在**缺失生成默认配置**时直接 `ofstream` 写（不涉及替换既有文件，故无 tmp/rename）。全仓非 SDK 代码里的 `fsync` 只出现在 SQLite `synchronous=FULL`（数据库持久化，非配置文件）。
 - 实测代价（本机机械盘 ext4，1KB 配置）：`fsync` 路径 **61.6 ms/次**，纯标准库 **0.12 ms/次**。且 `commit()` 与 `on_tick` 在同一 `pump_once` 线程上，一次 `param set` 会让行情回调阻塞 60 ms。
 - 平台侧已经证明「原子性 + 写失败报错」不需要 `fsync`：`json_section.h` 用「**显式 `close()` 后再查流状态**」覆盖磁盘满/配额耗尽，避免截断文件被 `rename` 提升为正式配置。
 
@@ -32,8 +32,8 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) 的「文件 `fsync`
 
 ## Consequences
 
-- 正面：SDK 公开 include 树**再无任何 OS 头 / 平台宏 / 平台守卫**；`bar_strategy` 面不再被 `config_file.h` 的 `#error` 锁死在 x86_64；配置写盘 61.6 ms → 0.12 ms，盘中命令不再阻塞行情回调；与平台侧口径统一，「同一能力两套实现」的分叉消除。
+- 正面：`config_file.h` **自身**再无任何 OS 头 / 平台宏 / 平台守卫（平台约束仍来自它传递包含的 `data_type.h`：`DZ_API` 与 `DZ_PACK_TYPE` 需要编译器与位宽守卫，那里的守卫照旧生效）；`bar_strategy` 面不再被本头的 `#error` 锁死在 x86_64；配置写盘 61.6 ms → 0.12 ms，盘中命令不再阻塞行情回调；落盘原语与平台侧口径统一。
 - 负面：**`ConfigStore::commit()` 返回后掉电可能丢配置**（`ofstream` 只到页缓存）。若将来确需掉电持久性，正确做法是把它做成平台级共享实现并全仓一起升，而不是只收紧 SDK。
-- 负面：流失败的诊断粒度从 `errno=<n>`（可区分路径不存在 / 磁盘满 / 无权限）退化为 `reason=<iostate 位>`。这是标准库 `ofstream` 接口的固有限制。
-- 测试责任不变：`libs/strategy_api/tests/bar_strategy_config_file_test.cpp`（29 用例，含 4 条失败路径）。
-- 组件文档 §7 的「写回」条目同步口径：`fsync` 表述删除，改为「临时文件 + 原子替换 + 显式 close 检查」。
+- 负面：流失败的诊断粒度从 `errno=<n>`（可区分路径不存在 / 磁盘满 / 无权限）退化为符号化的流状态（`reason=badbit` / `badbit|failbit`）。这是标准库 `ofstream` 接口的固有限制；旧消息 `config sync failed` 这个 prose 一并消失（刷盘阶段已不存在，全仓 0 处引用）。
+- **收敛方向（AGENTS §三.1）**：两份原子写**仍然并存**，但分歧面已从「`fsync` + 错误语义」收窄到十余行策略差异（整文件替换 vs section 补丁、建不建父目录、损坏时拒绝 vs 备份）。下一步收敛的入口是把「读整文件 → 换一个 section 或整文件 → 原子写回」抽成一份不依赖 nlohmann 来源的落盘原语，让两侧只保留自己的 document 组装逻辑；触及 `json_section.h` 的 8 个调用方时按 §三.1 例外先登记再动。
+- 测试责任：`libs/strategy_api/tests/bar_strategy_config_file_test.cpp`（30 用例，5 条失败路径：tmp 被目录占住 / 父目录缺失 / 目标是目录 / **写入阶段 /dev/full（覆盖 flush 与显式 close 两段检查）** / commit 写失败状态不变）。

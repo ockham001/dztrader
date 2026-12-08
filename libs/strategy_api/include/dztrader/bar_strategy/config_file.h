@@ -38,7 +38,9 @@
  * 配额耗尽不静默产生截断文件），但**不承诺掉电持久性**——`ofstream` 只到操作系统页缓存。
  * 这是全仓配置写盘的统一口径，取舍见 ADR 0076。
  *
- * 跨平台：本头不含任何 OS 头、不依赖平台宏，凡有 C++20 标准库的 64 位平台皆可编译。
+ * 跨平台：本头自身不含任何 OS 头、不依赖平台宏（落盘走纯标准库）。平台约束仍来自传递
+ * 包含的 `dztrader/data_type.h`（`DZ_API` / `DZ_PACK_TYPE` 需要编译器与位宽守卫），那里
+ * 的守卫照旧生效——本头只是不再额外加一层。
  */
 #ifndef DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
 #define DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
@@ -46,7 +48,6 @@
 #include <dztrader/bar_strategy/config.h>
 #include <dztrader/json.h>
 
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <format>
@@ -136,9 +137,24 @@ inline constexpr std::string_view TMP_SUFFIX = ".tmp";
     return quote_value(path.string());
 }
 
-/// @brief 流失败的机器可读原因：` reason=<iostate 位>`（标准库只给状态位，无 errno）
-[[nodiscard]] inline std::string stream_state_clause(std::ios_base::iostate state) {
-    return " reason=" + std::to_string(static_cast<int>(state));
+/// @brief 流状态的符号形态：`badbit` / `failbit` / `eofbit`，多位置同时命中用 `|` 连接
+///
+/// 用符号名而不是位掩码数字：本文件另一处 `reason=root_not_object` 也是符号值，同一个
+/// key 保持一种值型（数字位掩码对排障者不可读）。空状态返回 `none`。
+[[nodiscard]] inline std::string stream_state_name(std::ios_base::iostate state) {
+    std::string name;
+    if ((state & std::ios_base::badbit) != 0) {
+        name += "badbit";
+    }
+    if ((state & std::ios_base::failbit) != 0) {
+        name += (name.empty() ? "" : "|");
+        name += "failbit";
+    }
+    if ((state & std::ios_base::eofbit) != 0) {
+        name += (name.empty() ? "" : "|");
+        name += "eofbit";
+    }
+    return name.empty() ? "none" : name;
 }
 
 /// @brief 错误码的 ` error="..."` 片段
@@ -246,21 +262,25 @@ inline void apply_config(nlohmann::json& document, const BarStrategyConfig& conf
  */
 inline void write_file_contents(const std::filesystem::path& tmp_path, std::string_view text) {
     const std::string path_clause = " path=" + quoted_path(tmp_path);
+
+    /// 三段的失败面完全相同（prose + path + 流状态），只有触发时机不同
+    const auto fail_write = [&path_clause](std::ios_base::iostate state) {
+        throw std::runtime_error("config write failed |" + path_clause +
+                                 " reason=" + stream_state_name(state));
+    };
+
     std::ofstream stream(tmp_path, std::ios::binary | std::ios::trunc);
     if (!stream) {
-        throw std::runtime_error("config write failed |" + path_clause +
-                                 stream_state_clause(stream.rdstate()));
+        fail_write(stream.rdstate());
     }
     stream.write(text.data(), static_cast<std::streamsize>(text.size()));
     stream.flush();
     if (!stream) {
-        throw std::runtime_error("config write failed |" + path_clause +
-                                 stream_state_clause(stream.rdstate()));
+        fail_write(stream.rdstate());
     }
     stream.close();
     if (!stream) {
-        throw std::runtime_error("config write failed |" + path_clause +
-                                 stream_state_clause(stream.rdstate()));
+        fail_write(stream.rdstate());
     }
 }
 
@@ -329,7 +349,7 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
                            std::istreambuf_iterator<char>()};
     if (stream.bad()) {
         throw std::runtime_error("config read failed | path=" + quoted_path(path) +
-                                 stream_state_clause(stream.rdstate()));
+                                 " reason=" + stream_state_name(stream.rdstate()));
     }
 
     nlohmann::json document;
