@@ -83,7 +83,7 @@ dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[AD
 |---|---|---|---|
 | 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像） | dzweb（`db_init.cpp` 的 `run_schema`） |
 | 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金四表） | master 启动期 |
-| 行情库 | `db/market.db` | **只读**（取 `price_tick`；数据浏览器整表只读直查，#698） | master 启动期 |
+| 行情库 | `db/market.db` | **只读 + 可删行**（取 `price_tick`；数据浏览器整表浏览 #698、admin 按主键删行 #700，ADR 0078） | master 启动期 |
 | 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
 
 ### 平台库（platform.db）建库
@@ -103,10 +103,17 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 （ADR 0073 决策 4）。dzweb 只探测、按各自降级语义处理，**不得自行改名重建**——它是多读者之一，改名会让其他进程
 持有旧 inode（裂脑）。
 
-## 数据浏览（#698，契约 rest §2.11）
+**对行情库的唯一写能力是数据浏览器的删行（#700，ADR 0078）**：dzweb 由此成为 `market.db` 的第 3 个写入者
+（master 建库播种、td 写合约、dzweb 删行）。写能力严格限定为「按表声明业务键 DELETE 既存行」——**不** INSERT /
+UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_timeout`（ADR 0073 决策 2 的写者档，只读路径
+的 200 ms 档不动），单事务、单请求行数上限 1000；库不存在 / 版本不符时删除回真错误 503，**不建库、不改名重建**
+（边界与只读路径同一条）。删除不广播 `data_changed`（契约 rest §2.11 的已知例外，其他客户端不会自动刷新）。
 
-`/data` 页的只读数据浏览器：**可浏览表注册表**驱动，直查行情库四张平台自有表（`instruments` +
-`trading_sessions` / `trading_session_segments` / `auction_windows`），不新增任何帧。
+## 数据浏览（#698 / #699 / #700，契约 rest §2.11）
+
+`/data` 页的数据浏览器：**可浏览表注册表**驱动，直查行情库四张平台自有表（`instruments` +
+`trading_sessions` / `trading_session_segments` / `auction_windows`），不新增任何帧。写能力**只有删行**
+（#700，仅 admin）——不做单元格编辑、新增行、导出与 SQL 窗口，编辑一律用外部工具。
 
 - **注册表**（`apps/webui/data_browser_registry.{h,cpp}`）：表名 / 中文标签 / `deletable` / 空态文案在
   dzweb 声明一次；**列元数据不抄写**，直接取 `marketstore::instruments_schema()` 与
@@ -129,7 +136,18 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
   `ge` / `lt` / `le` / `between`（闭区间）。`COUNT(*)` 与分页**共用同一 WHERE**，`total` 与 items
   同源；非法列名、运算符与列类型不符、value 类型不符 → 400 `{"error":"bad request"}`（无 code）。
   排序/过滤变更时仍由 5 s 中止回 504 `query_timeout`，前端提示「排序太慢，请先加过滤」。
-  删除端点属 #700（届时 dzweb 才成为 `market.db` 的第三个写入者，ADR 0078）。
+- **删除行**（#700，契约 rest §2.11.4）：`POST /api/data-browser/tables/{table}/rows/delete`（POST 动作端点，
+  不逐行发请求），body `{"rows":[{业务键列: 值}, ...]}`。**仅 admin**（非 admin → 403
+  `{"error":"admin required","code":"admin_required"}`；读端点权限不变），行标识由后端从表声明的
+  `dbschema::business_key_columns()` 推导 `WHERE`（`instruments` 单列 `instrument_id`；小节三表 `key` 或
+  `key + seq`）——前端不拼 SQL 条件。单次 ≤ 1000 行（超限 400 `too_many_rows`）、单事务；响应
+  `{"deleted":<int>}`（可小于请求数、可为 0，0 不是错误；同一业务键重复只发生一次）。错误**全部是真错误**
+  （403 / 400 `invalid_table` / 400 `invalid_rows` / 400 `too_many_rows` / 503 `store_unavailable` + `reason` /
+  500 `delete_failed`），**不**返回 `{"available":false}` 降级体——「删了」与「以为删了」后果不同。
+  写连接用 **15 s 写档**（ADR 0073 决策 2 / ADR 0078 决策 4），`open` 不带 `SQLITE_OPEN_CREATE`，库不存在 /
+  版本不符只回 503、不建库不重建。每次删除记审计日志（请求 WARN + 成功 INFO，含表名 / 请求行数 / 实际删除数 /
+  操作人），**不广播** `data_changed`。删除语义不对称：`instruments` 是尽力而为（td 下次同步会 upsert 回来，
+  UI 有提示），三张小节表是持久的（#697 播种门禁：四表齐全时 master 启动零写入，被删行不复活）。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 

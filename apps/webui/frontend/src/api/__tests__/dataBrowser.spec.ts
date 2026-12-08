@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { ApiError } from '../client'
-import { DATA_BROWSER_PAGE_SIZE, dataBrowserApi } from '../dataBrowser'
+import { ApiError, ApiTimeoutError, API_TIMEOUT_MS } from '../client'
+import {
+  DATA_BROWSER_DELETE_TIMEOUT_MS,
+  DATA_BROWSER_PAGE_SIZE,
+  dataBrowserApi,
+} from '../dataBrowser'
 import type {
   DataBrowserFilter,
   DataBrowserRowsAvailable,
@@ -8,10 +12,12 @@ import type {
 } from '@/types/dataBrowser'
 
 // 数据浏览器端点的**路径 / query 编码 / 响应解析 / 非 2xx**（契约 rest §2.11）：
-// 表清单 = GET /api/data-browser/tables；行查询 = GET /api/data-browser/tables/{table}/rows。
+// 表清单 = GET /api/data-browser/tables；行查询 = GET /api/data-browser/tables/{table}/rows；
+// 删除行 = POST /api/data-browser/tables/{table}/rows/delete（#700，仅 admin）。
 // 这里只断言可观察的请求与解析结果，不 mock 业务层（store/view 行为由各自用例覆盖）。
 describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
   afterEach(() => {
+    vi.useRealTimers()
     vi.unstubAllGlobals()
     localStorage.clear()
   })
@@ -208,5 +214,94 @@ describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
 
     expect(fetchMock.mock.calls[0][0])
       .toBe(`/api/data-browser/tables/instruments/rows?offset=0&limit=${DATA_BROWSER_PAGE_SIZE}`)
+  })
+
+  // ===== #700：删除行（契约 rest §2.11.4）=====
+
+  it('rowsDelete 打 POST .../rows/delete，table 进路径且被编码，body 为 {rows}', async () => {
+    const fetchMock = stubFetch({ deleted: 2 })
+
+    const result = await dataBrowserApi.rowsDelete('a b&c', [
+      { instrument_id: 'rb2601' },
+      { instrument_id: 'rb2602' },
+    ])
+
+    expect(result).toEqual({ deleted: 2 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0])
+      .toBe(`/api/data-browser/tables/${encodeURIComponent('a b&c')}/rows/delete`)
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(init.body as string)).toEqual({
+      rows: [{ instrument_id: 'rb2601' }, { instrument_id: 'rb2602' }],
+    })
+  })
+
+  it('rowsDelete 原样发送复合主键（key + seq），不拼 SQL / 不加其它列', async () => {
+    const fetchMock = stubFetch({ deleted: 1 })
+
+    await dataBrowserApi.rowsDelete('trading_session_segments', [{ key: 'morning', seq: 2 }])
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(JSON.parse(init.body as string)).toEqual({ rows: [{ key: 'morning', seq: 2 }] })
+  })
+
+  it('rowsDelete 覆盖超时为 20s（服务端写锁档 15s，默认 10s 不够）', async () => {
+    vi.useFakeTimers()
+    // 网络层黑洞：永不回包，只响应 abort 信号（与 client.spec 同型桩）
+    vi.stubGlobal('fetch', vi.fn((_url: string, opts?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted')
+          err.name = 'AbortError'
+          reject(err)
+        })
+      })))
+
+    const pending = dataBrowserApi
+      .rowsDelete('instruments', [{ instrument_id: 'rb1' }])
+      .catch((error: unknown) => error)
+
+    // 默认 10s 已过：若没有覆盖超时，此时已经被判超时
+    await vi.advanceTimersByTimeAsync(API_TIMEOUT_MS + 1_000)
+    let settled = false
+    void pending.then(() => { settled = true })
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+    expect(settled).toBe(false)
+
+    // 契约：20s（15s 写锁上限 + 余量）——到点才抛 ApiTimeoutError（不是 ApiError）
+    expect(DATA_BROWSER_DELETE_TIMEOUT_MS).toBe(20_000)
+    await vi.advanceTimersByTimeAsync(DATA_BROWSER_DELETE_TIMEOUT_MS)
+    const error = await pending
+    expect(error).toBeInstanceOf(ApiTimeoutError)
+    expect(error).not.toBeInstanceOf(ApiError)
+  })
+
+  it('rowsDelete 非 2xx 透传 ApiError 与 code（delete_failed / store_unavailable 是**真错误**）', async () => {
+    stubFetch({ error: 'delete failed', code: 'delete_failed' }, 500)
+
+    const error = await dataBrowserApi
+      .rowsDelete('instruments', [{ instrument_id: 'rb1' }])
+      .catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(500)
+    expect((error as ApiError).body).toEqual({ error: 'delete failed', code: 'delete_failed' })
+  })
+
+  it('rowsDelete 503 store_unavailable 原样保留 reason（不降级成 available:false）', async () => {
+    stubFetch({ error: 'market db unavailable', code: 'store_unavailable', reason: 'busy' }, 503)
+
+    const error = await dataBrowserApi
+      .rowsDelete('instruments', [{ instrument_id: 'rb1' }])
+      .catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(503)
+    expect((error as ApiError).body).toEqual({
+      error: 'market db unavailable',
+      code: 'store_unavailable',
+      reason: 'busy',
+    })
   })
 })

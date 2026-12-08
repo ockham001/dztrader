@@ -71,6 +71,15 @@ const DataBrowserTable* find_browsable_table(std::string_view name) {
     return nullptr;
 }
 
+std::string quoted_identifier(std::string_view identifier) {
+    std::string quoted;
+    quoted.reserve(identifier.size() + 2);
+    quoted += '"';
+    quoted += identifier;
+    quoted += '"';
+    return quoted;
+}
+
 std::string_view data_browser_column_type(ColumnType type) {
     switch (type) {
         case ColumnType::Integer:

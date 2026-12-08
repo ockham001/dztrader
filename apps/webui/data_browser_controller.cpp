@@ -12,18 +12,6 @@ namespace dztrader::webui {
 
 namespace {
 
-/// 契约 rest §1 的 JSON 响应体（UTF-8 容错与其它 controller 一致）。
-///
-/// 本控制器不继承 `ControllerBase`（见头文件「不继承」的理由），这个 3 行构造器在本文件内
-/// 自持；它不涉及任何业务语义，重复风险低于引入空 `Repository` 的地雷。
-drogon::HttpResponsePtr json_response(drogon::HttpStatusCode code, const nlohmann::json& body) {
-    auto resp = drogon::HttpResponse::newHttpResponse();
-    resp->setStatusCode(code);
-    resp->setContentTypeCode(drogon::CT_APPLICATION_JSON);
-    resp->setBody(body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
-    return resp;
-}
-
 /// 行查询状态 → HTTP 状态码（契约 rest §2.11.3 错误表；正文由查询对象给）。
 drogon::HttpStatusCode http_status_of(DataBrowserQueryStatus status) {
     switch (status) {
@@ -37,6 +25,23 @@ drogon::HttpStatusCode http_status_of(DataBrowserQueryStatus status) {
             return drogon::k500InternalServerError;
         case DataBrowserQueryStatus::QueryTimeout:
             return drogon::k504GatewayTimeout;
+    }
+    return drogon::k500InternalServerError;
+}
+
+/// 删除状态 → HTTP 状态码（契约 rest §2.11.4 错误表；正文由删除对象给）。
+drogon::HttpStatusCode http_status_of(DataBrowserDeleteStatus status) {
+    switch (status) {
+        case DataBrowserDeleteStatus::Ok:
+            return drogon::k200OK;
+        case DataBrowserDeleteStatus::InvalidTable:
+        case DataBrowserDeleteStatus::InvalidRows:
+        case DataBrowserDeleteStatus::TooManyRows:
+            return drogon::k400BadRequest;
+        case DataBrowserDeleteStatus::StoreUnavailable:
+            return drogon::k503ServiceUnavailable;
+        case DataBrowserDeleteStatus::DeleteFailed:
+            return drogon::k500InternalServerError;
     }
     return drogon::k500InternalServerError;
 }
@@ -69,6 +74,38 @@ void DataBrowserCtrl::get_rows(const drogon::HttpRequestPtr& req,
         return;
     }
     const DataBrowserQueryResult result = query_->execute(table, *parsed);
+    callback(json_response(http_status_of(result.status), result.body));
+}
+
+void DataBrowserCtrl::post_delete_rows(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+    const std::string& table) {
+    // 操作人来自 JWT advice 写入的 `user_id` attribute；缺失 / 空串 = 未认证身份（`unknown`）。
+    std::string user = "unknown";
+    if (req->getAttributes()->find("user_id")) {
+        const std::string user_id = req->getAttributes()->get<std::string>("user_id");
+        if (!user_id.empty()) {
+            user = user_id;
+        }
+    }
+    // 契约 rest §2.11.4：删除端点**仅 admin**（读端点不判权限，行为一字不变）。
+    // `repo_` 空时 is_admin 会解引用空指针，故先短路（装配缺失按非 admin 处理）。
+    if (repo_ == nullptr || !is_admin(req)) {
+        SPDLOG_WARN("data browser delete forbidden | table={} user={} code=admin_required", table,
+                    user);
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    if (!deleter_) {
+        // 装配缺失（测试/异常装配）：真错误而非降级（与 get_rows 的 query_ 空处理同型）。
+        SPDLOG_ERROR("data browser delete not wired | table={}", table);
+        callback(
+            json_response(drogon::k500InternalServerError,
+                          nlohmann::json{{"error", "delete failed"}, {"code", "delete_failed"}}));
+        return;
+    }
+    const DataBrowserDeleteResult result = deleter_->execute(table, std::string(req->body()), user);
     callback(json_response(http_status_of(result.status), result.body));
 }
 

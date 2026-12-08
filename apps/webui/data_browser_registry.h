@@ -22,6 +22,7 @@
 #include <nlohmann/json.hpp>
 
 #include <span>
+#include <string>
 #include <string_view>
 
 #include <dztrader/dbschema/table_schema.h>
@@ -43,6 +44,12 @@ struct DataBrowserTable {
 
 /// 按真实表名查注册项；`nullptr` = 不在注册表（行查询回 400 `invalid_table`）。
 [[nodiscard]] const DataBrowserTable* find_browsable_table(std::string_view name);
+
+/// 双引号限定 SQL 标识符（表名 / 列名只来自注册表与 `dbschema` 声明，白名单，无内部引号）。
+///
+/// 单一实现：行查询（`data_browser_query.cpp`）与删除行（`data_browser_delete.cpp`）的
+/// SQL 构造路径共用（review-checklist §2.4「同一事实两处定义」）。
+[[nodiscard]] std::string quoted_identifier(std::string_view identifier);
 
 /// 列声明类型 → 契约 rest §2.11.2 的 `type` 字符串（`integer` / `real` / `text`）。
 [[nodiscard]] std::string_view data_browser_column_type(dbschema::ColumnType type);

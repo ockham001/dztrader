@@ -41,29 +41,32 @@
 | 库 | 文件 | 承载 | schema | 写入方 | 读方 |
 |---|---|---|---|---|---|
 | 交易库 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` 四张账户交易表（[ADR 0041](adr/0041-sqlite-only-trade-store-schema-v1.md)） | v3（`libs/tdstore` 单源声明，`PRAGMA user_version`） | td 的交易写入者 | dzweb 只读直查、策略 SDK、ingest |
-| 行情库 | `$DZTRADER_HOME/db/market.db` | `instruments`（合约字典，15 列，[ADR 0071](adr/0071-instrument-schema-v2.md)）+ `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价，[ADR 0072](adr/0072-trading-session-query-and-storage.md)） | v2（`libs/marketstore` 单源声明） | td 的行情写入者；master 建库并播种小节 | dzweb 只读（取 `price_tick`；数据浏览器按注册表整表浏览 #698）、策略 SDK 只读 |
+| 行情库 | `$DZTRADER_HOME/db/market.db` | `instruments`（合约字典，15 列，[ADR 0071](adr/0071-instrument-schema-v2.md)）+ `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价，[ADR 0072](adr/0072-trading-session-query-and-storage.md)） | v2（`libs/marketstore` 单源声明） | td 的行情写入者；master 建库并播种小节；dzweb 数据浏览器删行（#700，ADR 0078） | dzweb（取 `price_tick`；数据浏览器按注册表整表浏览与 admin 删行 #698/#700）、策略 SDK 只读 |
 
 **为什么分开**：行情元数据丢失是**盘中风险**（不知道该订阅什么、无法合成 K 线，且只能向数据提供商回补），
 账户交易数据丢失只需重新交易——两者不该共享「版本不符就改名重建」这条路径；且将来会有第三方数据提供商
 （TqSdk / 掘金 / openctp）写同一份合约字典，需要独立的 schema 与版本纪律。
 
 **两个库都无迁移链**（1.0.0 之前）：版本不符/损坏时把旧库改名保留并新建——行情库只能由 master 做，交易库由
-master 建库、td 侧有幂等兜底（见不变量 1）。dzweb 只读直查；策略 SDK 公开面只有一个无参的数据库打开入口
+master 建库、td 侧有幂等兜底（见不变量 1）。dzweb 只读直查（数据浏览器的 admin 删行是它对该库的唯一写能力，
+ADR 0078）；策略 SDK 公开面只有一个无参的数据库打开入口
 `dz_db_open()`（#649）：空句柄，第一次访问某个域时才按 `DZTRADER_HOME` 懒打开对应库
 （[ADR 0074](adr/0074-sdk-db-handle-and-schema-whitelist.md) 决策 1）。
 
 **三条不变量**：
 
 1. **两个库都由主进程（master）在启动期创建；改名重建的权限按写入者数量分档。**
-   - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、将来的第三方数据提供商
-     也写），任一写入者各自重建会让其他进程仍持旧 inode（裂脑）。dzweb 与 td 的行情侧只探测、不重建。
+   - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、dzweb 数据浏览器删行
+     #700、将来的第三方数据提供商也写），任一写入者各自重建会让其他进程仍持旧 inode（裂脑）。dzweb 与 td 的
+     行情侧只探测、不重建。
    - **交易库：建库归 master，td 侧有幂等兜底。** 缺失即补建、版本不符/坏库改名保留后新建——它只有一个写入者
      （td 的交易写入者），不存在多写入者裂脑。
    - 两者都**不阻塞启动**：master 建库失败只记 ERROR 继续。
 2. **两库之间不得跨库事务。** SQLite 事务是单文件语义，跨文件 `COMMIT` 不原子（断电可能只有一个文件生效且不报错）。
    一致性靠各库内的领域不变量，不靠跨库原子性——写端本就是两个独立的 `PersistWriter`。
 3. **跨库取数用独立连接，不用 `ATTACH`。** `ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名表时会
-   **静默读错值**、不报错也不降级。dzweb 每请求各开一条只读连接（ADR 0073 决策 3），SDK 按域懒打开
+   **静默读错值**、不报错也不降级。dzweb 每请求各开一条只读连接（ADR 0073 决策 3；数据浏览器的删行另开一条
+   独立写连接、15 s 写档，ADR 0078），SDK 按域懒打开
    （ADR 0074 决策 1）。性能不是理由（实测差异在噪声内），正确性才是。
 
 策略 SDK 内部保留端口-适配器 DB 层（`sqlite` + `mysql`，ADR 0016/0019/0020），自 #252 起**私有化**
