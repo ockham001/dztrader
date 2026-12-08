@@ -3,7 +3,8 @@
 
 /**
  * @file td_market_db_fixture.h
- * @brief webui TD 读路径测试的**行情库**夹具（#644 双库读）：建真库 + 写合约行。
+ * @brief webui TD 读路径测试的**行情库**夹具（#644 双库读）：建真库 + 写合约行 +
+ *        直接执行 SQL（造/改库形态用）。
  *
  * 为什么必须只有一份：`market.db` 的形态（WAL / `user_version` / 四张表）由 master 的建库
  * 门面 `marketstore::ensure_market_db` 决定，合约表的声明与 DDL 由行情存储层单源提供
@@ -27,8 +28,9 @@
 
 namespace dztrader::test {
 
-// dzweb 生产链接不引入 dzmarketstore（只读库，不需要建库/声明门面）：行情库只读版本常量
-// 与建库单源声明不一致时本文件编不过，而不是运行时静默降级（与交易库同一条守卫）。
+// 行情库只读版本常量与建库单源声明不一致时本文件编不过，而不是运行时静默降级（与交易库
+// 同一条守卫）。#698 起 dzweb 生产链接已引入 dzmarketstore（数据浏览器注册表读表声明），
+// 但只读版本常量仍在 `td_read_db.h` 独立声明，本守卫继续按「声明漂移即编译失败」生效。
 static_assert(dztrader::webui::kTdMarketReadSchemaVersion ==
                   dztrader::marketstore::kMarketSchemaVersion,
               "dzweb market read schema version drifted from marketstore::kMarketSchemaVersion");
@@ -42,6 +44,31 @@ static_assert(dztrader::webui::kTdMarketReadSchemaVersion ==
         return std::string("ensure_market_db failed: ") + e.what();
     }
     return {};
+}
+
+/// 直接执行一条 SQL（测试侧造/改库形态用；建库门面仍是 `ensure_market_db`，不手抄 DDL）。
+///
+/// 唯一实现：数据浏览器用例造降级/坏表形态（改 `user_version`、DROP TABLE）与其它 webui
+/// 读写路径测试共用，避免每个 TU 各抄一份 sqlite3_exec 包装（#698 审查收敛）。
+/// @return 空串 = 成功；否则为可直接放进断言消息的错误描述
+[[nodiscard]] inline std::string exec_sql(const std::string& db_path, const std::string& sql) {
+    sqlite3* db = nullptr;
+    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+        const std::string error = db != nullptr ? sqlite3_errmsg(db) : "open failed";
+        if (db != nullptr) {
+            sqlite3_close(db);
+        }
+        return error;
+    }
+    char* message = nullptr;
+    const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &message);
+    std::string error;
+    if (rc != SQLITE_OK) {
+        error = message != nullptr ? message : "sql failed";
+    }
+    sqlite3_free(message);
+    sqlite3_close(db);
+    return error;
 }
 
 /// 一条合约行的构造参数（默认值 = 用例常见形态，只改关心的字段）。

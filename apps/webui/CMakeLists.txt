@@ -57,6 +57,9 @@ add_library(dzweb_obj OBJECT
     td_gateway_controller.cpp
     sysmon_controller.cpp
     sysmon_history_service.cpp
+    data_browser_registry.cpp
+    data_browser_query.cpp
+    data_browser_controller.cpp
 )
 target_link_libraries(dzweb_obj PUBLIC
     Drogon::Drogon
@@ -73,6 +76,10 @@ target_link_libraries(dzweb_obj PUBLIC
     SQLite::SQLite3
     spdlog::spdlog
 )
+# 数据浏览器（契约 rest §2.11）：注册表的列元数据来自行情库表声明（`dbschema`），
+# 因此只需拿声明/类型，**不**引入建库门面的运行时使用（#698）。PRIVATE：消费方
+# （dzweb 与测试目标）不需要 marketstore 的 include 面。
+target_link_libraries(dzweb_obj PRIVATE dzmarketstore)
 target_include_directories(dzweb_obj PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${SQLITE3_INCLUDE_DIR}
@@ -123,10 +130,11 @@ foreach(testfile ${WEBUI_TESTS})
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
-    if(testname MATCHES "^td_")
-        # 契约 rest §2.9 的读路径测试必须用**真 schema** 建库（tdstore / marketstore 单源
-        # 声明）：手抄 DDL 会让 schema 漂移在测试里静默通过。仅在需要建库的用例上引入
-        # 这两个依赖（生产 dzweb 不链接它们，只读库不需要建库/声明门面）。
+    if(testname MATCHES "^(td_|data_browser)")
+        # 契约 rest §2.9 / §2.11 的读路径测试必须用**真 schema** 建库（tdstore / marketstore
+        # 单源声明）：手抄 DDL 会让 schema 漂移在测试里静默通过。data_browser_* 用例只用
+        # marketstore 建行情库（不建 trade.db），与 td_* 共用同一条件，保持「读路径测试 =
+        # 真 schema 建库」一处判定、不另立第二套链接规则。
         target_link_libraries(dzweb_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # MSVC C4702（gtest + nlohmann::json）豁免已收敛到 cmake/DzTest.cmake 的

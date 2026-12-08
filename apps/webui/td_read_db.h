@@ -67,8 +67,10 @@ inline constexpr const char* kTdMarketReasonField = "market_reason";
 /// dzweb 只读端认可的行情库 schema 版本（SQLite `PRAGMA user_version`）。
 ///
 /// **必须等于** `dztrader::marketstore::kMarketSchemaVersion`：与交易库只读版本常量同一条
-/// 纪律——dzweb 生产链接不引入 dzmarketstore（只读库，不需要建库/声明门面），这条耦合由
-/// 测试守卫（`tests/td_market_db_fixture.h` 的 static_assert）。
+/// 纪律——本常量按只读契约独立声明，一致性由测试守卫
+/// （`tests/td_market_db_fixture.h` 的 static_assert）。#698 起 dzweb 生产链接已引入
+/// dzmarketstore（数据浏览器注册表读表声明），但版本常量仍留在此处而不改为直接引用：
+/// 它表达的是 dzweb 读端契约，声明漂移由上述守卫在编译期拦住。
 inline constexpr int kTdMarketReadSchemaVersion = 2;
 
 /// sqlite 错误码 → 契约 rest §2.9.8 的**交易库** `reason` 码。

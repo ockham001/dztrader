@@ -1,0 +1,370 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { nextTick } from 'vue'
+import { mount } from '@vue/test-utils'
+import type { VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import DataView from '../DataView.vue'
+import { dataBrowserApi } from '@/api/dataBrowser'
+import type { DataBrowserTable } from '@/types/dataBrowser'
+
+// 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
+//
+// 虚拟滚动容器：真实 RecycleScroller 依赖 DOM 尺寸/虚拟化逻辑（jsdom 无布局），
+// 以同型 stub 替代（先例 components/logs/__tests__/LogViewerTab.spec.ts）：
+// 根节点把原生 scroll 事件转发成组件事件（本页的防抖逻辑挂在这里），
+// 并把 items 全量渲染出来——测试要能断言「渲染的是 offset 那一段行」。
+vi.mock('vue-virtual-scroller', async () => {
+  const { defineComponent, h } = await import('vue')
+  const RecycleScroller = defineComponent({
+    name: 'RecycleScroller',
+    props: {
+      items: { type: Array, default: () => [] },
+      itemSize: { type: Number, default: 0 },
+      keyField: { type: [String, Function], default: 'id' },
+    },
+    emits: ['scroll'],
+    setup(props, { slots, emit }) {
+      return () => h(
+        'div',
+        {
+          class: 'recycle-scroller-stub',
+          onScroll: (event: Event) => { emit('scroll', event) },
+        },
+        (props.items as unknown[]).map((item, index) => h(
+          'div',
+          { class: 'recycle-scroller-stub__item' },
+          slots.default?.({ item, index, active: true }),
+        )),
+      )
+    },
+  })
+  return { RecycleScroller }
+})
+
+// 表清单 / 行查询走 REST：mock 掉端点模块，用例只观察「发了什么请求」与渲染结果。
+vi.mock('@/api/dataBrowser', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/dataBrowser')>()
+  return {
+    ...actual,
+    dataBrowserApi: { tables: vi.fn(), rows: vi.fn() },
+  }
+})
+
+const INSTRUMENTS: DataBrowserTable = {
+  name: 'instruments',
+  label: '合约信息',
+  deletable: true,
+  empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
+  columns: [
+    { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
+    { name: 'contract_size', type: 'real', primary_key: false, not_null: true },
+  ],
+}
+
+const SESSIONS: DataBrowserTable = {
+  name: 'trading_sessions',
+  label: '交易小节',
+  deletable: true,
+  columns: [
+    { name: 'key', type: 'text', primary_key: true, not_null: true },
+    { name: 'label', type: 'text', primary_key: false, not_null: true },
+  ],
+}
+
+const TABLES = [INSTRUMENTS, SESSIONS]
+
+/** 契约默认页大小（与 api/dataBrowser 的 DATA_BROWSER_PAGE_SIZE 一致） */
+const PAGE_SIZE = 200
+
+/**
+ * 等待「多级 await 的 store 动作 + Vue 渲染」走完。
+ * 不用 flushPromises：滚动防抖用例会安装 fake timers，而 flushPromises 依赖 setTimeout/setImmediate。
+ */
+async function flushAsync(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+  await nextTick()
+}
+
+/** 安装默认 mock：instruments 有 1000 行、trading_sessions 有 10 行 */
+function stubRowsByTable(): void {
+  vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ table, offset = 0, limit = PAGE_SIZE }) => {
+    if (table === 'trading_sessions') {
+      return {
+        available: true,
+        total: 10,
+        items: Array.from({ length: Math.min(limit, 10) }, (_, i) => ({
+          key: `row-${offset + i}`,
+          label: `第 ${offset + i} 行`,
+        })),
+      }
+    }
+    return {
+      available: true,
+      total: 1000,
+      items: Array.from({ length: Math.min(limit, PAGE_SIZE) }, (_, i) => ({
+        instrument_id: `row-${offset + i}`,
+        contract_size: offset + i,
+      })),
+    }
+  })
+}
+
+/** 挂载页面并等首屏（表清单 + 第一页行）落地 */
+async function mountLoadedView(): Promise<VueWrapper> {
+  const wrapper = mount(DataView)
+  await flushAsync()
+  return wrapper
+}
+
+describe('DataView（#698 数据管理页）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    stubRowsByTable()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('首屏：标题「数据管理」+ 表清单来自 REST + 选第一张表并显示真实表名与总行数', async () => {
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('h1').text()).toBe('数据管理')
+    // 下拉文案 = 注册表中文标签（不是硬编码）
+    expect(wrapper.find('.ds-dropdown__trigger').text()).toContain('合约信息')
+    // 标题旁小字 = 真实表名（与 DB Browser 对照）
+    expect(wrapper.find('[data-test="data-table-name"]').text()).toBe('instruments')
+    // 总行数（AC：显示当前表总行数）
+    expect(wrapper.find('[data-test="data-total"]').text()).toBe('共 1000 行')
+    expect(dataBrowserApi.tables).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    wrapper.unmount()
+  })
+
+  it('列由 API 列元数据顺序渲染（不过滤不重排），主键列带标记', async () => {
+    const wrapper = await mountLoadedView()
+
+    const headers = wrapper.findAll('[data-test="data-columns"] > span')
+    expect(headers).toHaveLength(2)
+    expect(headers[0].text()).toContain('instrument_id')
+    expect(headers[1].text()).toContain('contract_size')
+    // 主键标记来自 primary_key 字段（不是前端按列名猜）
+    const pk = wrapper.findAll('[data-test="data-column-pk"]')
+    expect(pk).toHaveLength(1)
+    expect(headers[0].find('[data-test="data-column-pk"]').exists()).toBe(true)
+    expect(pk[0].text()).toBe('主键')
+    wrapper.unmount()
+  })
+
+  it('Dropdown 选表：切表后重拉 offset=0，表名小字与列头同步更新', async () => {
+    const wrapper = await mountLoadedView()
+
+    await wrapper.find('.ds-dropdown__trigger').trigger('click')
+    const option = wrapper.findAll('.ds-dropdown__item').find(item => item.text().includes('交易小节'))
+    expect(option, '下拉里缺少第二张表的选项').toBeTruthy()
+    await option!.trigger('click')
+    await flushAsync()
+
+    expect(wrapper.find('[data-test="data-table-name"]').text()).toBe('trading_sessions')
+    expect(wrapper.find('.ds-dropdown__trigger').text()).toContain('交易小节')
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenLastCalledWith({
+      table: 'trading_sessions',
+      offset: 0,
+      limit: PAGE_SIZE,
+    })
+    // 列清单换成新表的（来自 responses 前的 tables 端点，不残留旧表列）
+    const headers = wrapper.findAll('[data-test="data-columns"] > span')
+    expect(headers.map(header => header.text())).toEqual(['key 主键', 'label'])
+    wrapper.unmount()
+  })
+
+  it('拖拽期间零请求；停顿 150ms 后只发一次，offset = floor(比例 × total)，并渲染该段行', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 首屏第一页
+
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    const scrollerElement = scroller.element as HTMLElement
+    vi.useFakeTimers()
+
+    // 拖到 60%：total=1000、行高 36 → scrollTop = 0.6 × 1000 × 36 = 21600 → offset 600
+    scrollerElement.scrollTop = 21600
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(100)
+    // 拖拽中持续来事件：每次重置停顿计时器
+    scrollerElement.scrollTop = 21600
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(149)
+
+    // 拖拽期间零请求；目标行尚未加载 → 骨架
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-row-index="600"] [data-test="data-skeleton"]').exists()).toBe(true)
+
+    // 停顿满 150ms：只发一次请求，offset 由滚动位置映射数据库行号
+    await vi.advanceTimersByTimeAsync(1)
+    await flushAsync()
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 600,
+      limit: PAGE_SIZE,
+    })
+
+    // 渲染的是该段行（不是已加载数组的前 200 行）
+    const row600 = wrapper.find('[data-row-index="600"]')
+    expect(row600.exists()).toBe(true)
+    expect(row600.text()).toContain('row-600')
+    expect(row600.find('[data-test="data-skeleton"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('停在已加载窗口末尾：松手后补拉，视口内的行不是永久骨架', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 首屏 [0, 200)
+
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 停在数据库第 190 行：视口会看到 200–210 行（尚未加载）——若只按「首行已在窗口内」
+    // 去重，这些行会恒为骨架且永不发请求；必须补拉。
+    ;(scroller.element as HTMLElement).scrollTop = 190 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 190,
+      limit: PAGE_SIZE,
+    })
+    const row200 = wrapper.find('[data-row-index="200"]')
+    expect(row200.text()).toContain('row-200')
+    expect(row200.find('[data-test="data-skeleton"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('滚到底部：offset clamp 到 total-1（不请求越界行号）', async () => {
+    const wrapper = await mountLoadedView()
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 远超内容高度：位置映射必须收敛到最后一行（total-1），不是越界的巨大 offset
+    ;(scroller.element as HTMLElement).scrollTop = 10_000_000
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+
+    expect(vi.mocked(dataBrowserApi.rows)).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 999,
+      limit: PAGE_SIZE,
+    })
+    wrapper.unmount()
+  })
+
+  it('NULL 显示为 NULL（空串与 NULL 可区分，同页口径一致）', async () => {
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({
+      available: true,
+      total: 2,
+      items: [
+        { instrument_id: 'rb1', contract_size: null },
+        { instrument_id: '', contract_size: 0 },
+      ],
+    })
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-row-index="0"]').text()).toContain('NULL')
+    // 空串不是 NULL：不得渲染成 NULL 字样
+    expect(wrapper.find('[data-row-index="1"]').text()).not.toContain('NULL')
+    wrapper.unmount()
+  })
+
+  it('降级（available:false）：显示降级提示，不渲染空态、不显示 0 行', async () => {
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: false, reason: 'not_found' })
+    const wrapper = await mountLoadedView()
+
+    const degraded = wrapper.find('[data-test="data-degraded"]')
+    expect(degraded.exists()).toBe(true)
+    expect(degraded.text()).toContain('行情库不可用')
+    expect(degraded.text()).toContain('尚未建立')
+    // 与空表严格区分：不得同时渲染空态，也不得用「共 0 行」冒充
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-total"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('共 0 行')
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('空表（available:true,total=0）：显示注册表的 empty_hint（含 sync_instruments 说明）', async () => {
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 0, items: [] })
+    const wrapper = await mountLoadedView()
+
+    const empty = wrapper.find('[data-test="data-empty"]')
+    expect(empty.exists()).toBe(true)
+    // empty_hint 原样来自注册表（合约字典为空 → 解释 sync_instruments 未开启）
+    expect(wrapper.find('[data-test="data-empty-hint"]').text()).toContain('sync_instruments')
+    // 空表不是降级
+    expect(wrapper.find('[data-test="data-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-total"]').text()).toBe('共 0 行')
+    expect(wrapper.find('[data-test="data-row"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('无 empty_hint 的表为空时回落到通用空态文案（不硬编码 sync_instruments）', async () => {
+    vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ table, limit = PAGE_SIZE }) => {
+      if (table === 'trading_sessions') return { available: true, total: 0, items: [] }
+      return {
+        available: true,
+        total: 1000,
+        items: Array.from({ length: Math.min(limit, PAGE_SIZE) }, (_, i) => ({
+          instrument_id: `row-${i}`,
+          contract_size: i,
+        })),
+      }
+    })
+    const wrapper = await mountLoadedView()
+
+    await wrapper.find('.ds-dropdown__trigger').trigger('click')
+    const option = wrapper.findAll('.ds-dropdown__item').find(item => item.text().includes('交易小节'))
+    await option!.trigger('click')
+    await flushAsync()
+
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(true)
+    const hint = wrapper.find('[data-test="data-empty-hint"]').text()
+    expect(hint).toBe('当前表没有数据')
+    expect(hint).not.toContain('sync_instruments')
+    wrapper.unmount()
+  })
+
+  it('卸载时取消未到期的滚动停顿计时器（不在卸载后打请求）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    ;(scroller.element as HTMLElement).scrollTop = 3600
+    await scroller.trigger('scroll')
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(200)
+
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 仅首屏第一页
+  })
+
+  it('行查询失败：显示错误提示，不把已有首屏行清成空态', async () => {
+    vi.mocked(dataBrowserApi.rows).mockRejectedValue(new Error('timeout'))
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="data-rows-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-empty"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})

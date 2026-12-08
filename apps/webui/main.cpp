@@ -57,6 +57,8 @@
 #include "td_trades_query.h"
 #include "sysmon_domain_service.h"
 #include "sysmon_controller.h"
+#include "data_browser_controller.h"
+#include "data_browser_query.h"
 
 #include <dztrader/sysmonstore/records.h>
 
@@ -500,6 +502,13 @@ int main(int argc, char* argv[]) {
     // 移除前置 guard 查账户注册表「该网关有无账户」。
     drogon::app().registerController(std::make_shared<dztrader::webui::TdGatewayCtrl>(
         repo, td_account_registry, process_mirror, shm_writer));
+    // 数据浏览器（契约 rest §2.11）：只读直查行情库四张平台自有表（合约字典 + 小节三表）。
+    // 表清单来自编译期注册表（dzmarketstore 的 dbschema 声明，无 PRAGMA 反射）；行查询每请求
+    // 独立只读连接、200 ms busy 档，库不可用回 200 降级（§2.11.3）。本票只支持 offset/limit。
+    auto data_browser_query =
+        std::make_shared<dztrader::webui::DataBrowserQuery>(market_db_path_cb);
+    drogon::app().registerController(
+        std::make_shared<dztrader::webui::DataBrowserCtrl>(data_browser_query));
 
     // EventMonitor 由 main 持有并直调 start/stop（WsController 不再涉及）。
     // 生命周期：main 栈上 router 先声明、event_monitor 后声明（析构相反），
