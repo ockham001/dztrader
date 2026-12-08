@@ -93,7 +93,9 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 
 > **交易小节/集合竞价三表已不在这里**（ADR 0073 决策 4）：它们连同 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所
 > 默认种子一起搬到**行情库** `market.db`，改由 master 启动期的 `marketstore::ensure_market_db()` 建库并写入。
-> 种子仍按「只补缺失 key」更新：已有库重启时只补缺失品种/交易所，已存在的行（含用户手工修改）一律不动。
+> 种子只在建库 / 自愈新建表时写入：四张表齐全时 master 启动对 `market.db` **零写入**（#697，
+> 不重播、不重写 `user_version`），用户手工删掉的小节行不会复活；只有整张表缺失才重建并
+> 重新播种。已存在的行（含用户手工修改）一律不动。
 > dzweb 曾有两条入口（`init_database` 与 `Repository` 构造函数）会调三表建表与播种，**已删除**——否则 dzweb 会
 > 继续把三张表建回 `platform.db`，与 `market.db` 形成两份数据分叉。
 

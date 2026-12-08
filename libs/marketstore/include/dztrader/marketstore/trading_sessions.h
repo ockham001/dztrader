@@ -5,7 +5,8 @@
  * 依据：ADR 0018 决策 2（交易小节是平台维护元数据、放独立库、用户可直接改库 / SDK 只读）
  * 与决策 3（整数秒 + 定长 POD 的查询形态）、ADR 0071 决策 6（三张表 + 90 品种种子 +
  * 「只补缺失 key、用户改的行优先」）、ADR 0072 决策 2/3（墙钟秒存储、四态加载），
- * 以及 issue #627（初建）、#639（行情库分库设计）、#641（搬迁）与 #650（读端收句柄）。
+ * 以及 issue #627（初建）、#639（行情库分库设计）、#641（搬迁）、#650（读端收句柄）与
+ * #697（建库门面逐表播种门禁、齐全时零写入）。
  *
  * ## 归属
  *
@@ -57,9 +58,10 @@
  * 6 种「小节 + 竞价」组合，因此种子用 6 个 `SessionPattern` + 90 行
  * `(key, exchange_id, pattern)` 表达，避免 90 份重复的段数组。
  *
- * **版本更新只补缺失的 key**：`seed_trading_sessions()` 对已存在的 `key` 一律不动
- * （用户手工改的行优先，ADR 0071 决策 6）。新增品种/新交易所默认时只改本库的种子表，
- * 已有部署下次启动自动补齐缺失 key。
+ * **函数层契约：`seed_trading_sessions()` 只补缺失的 key**（已存在的 `key` 一律不动，用户
+ * 手工改的行优先，ADR 0071 决策 6）。**建库门面只在建库 / 自愈新建表时播种**（#697：四张
+ * 表齐全时零写入、用户删掉的行不复活）；同一版本的既有库不会自动补齐新种子 key——新增
+ * 品种 / 交易所默认需随 `kMarketSchemaVersion` 一起发布（旧库按既有策略改名重建后全量播种）。
  *
  * **wr（线材）数据修正**：源表 `wr` 的 `callAuction1 = 20:59:00`（声明夜盘竞价）但
  * `sessionStart` 无夜盘小节——线材已无夜盘，是 2021 年数据残留。种子按 `08:59:00` 写入
@@ -164,11 +166,48 @@ struct ExchangeSessionSeed {
 void create_trading_session_schema(sqlite3* db);
 
 /**
+ * @brief 逐表播种目标（建库门面「只建缺失的表、只播新建的表」用，#697）
+ *
+ * 与 `seed_trading_sessions()` 的区别：本集合里的表必须**刚由建库门面建出、必为空**，
+ * 因此不做「已存在 key 及其行一律不动」门禁——否则删表自愈后该表会一直空着。已存在的表
+ * 必须保持 false：建库门面据此保证「已存在的表零写入」。
+ */
+struct TradingSessionSeedTargets {
+    bool trading_sessions = false;          ///< 主表 `trading_sessions`
+    bool trading_session_segments = false;  ///< 段表 `trading_session_segments`
+    bool auction_windows = false;           ///< 竞价表 `auction_windows`
+
+    [[nodiscard]] bool any() const noexcept {
+        return trading_sessions || trading_session_segments || auction_windows;
+    }
+};
+
+/**
+ * @brief 建出本次缺失的小节表并播种（**单事务**：建表 + 播种原子；#697）
+ *
+ * 建库门面的逐表自愈路径用它：`targets` 由「只读探测到的缺失表」构造，已存在的表必须
+ * 保持 false（建库门面据此保证已存在的表零写入）。目标表必须确实缺失——DDL 由
+ * `trading_session_schemas()` 的声明机械生成，播种按 93 个 key 写入全部种子行（不做
+ * 「已存在 key 不动」门禁，否则删表自愈后该表会一直空着）。
+ *
+ * 建表与播种放在同一事务：任一步失败即回滚、表回到缺失态，下次启动仍按「缺哪张建哪张」
+ * 自愈——不会留下「表已建出但没播种、四表齐全后永久零写入」的半成品。
+ *
+ * @param db 已打开的库连接（非只读）
+ * @param targets 目标表集合；全 false 时直接返回（不开事务）
+ * @throws std::runtime_error 建表 / 写库失败（已回滚；消息含 sqlite 错误原文）
+ */
+void create_and_seed_trading_sessions(sqlite3* db, const TradingSessionSeedTargets& targets);
+
+/**
  * @brief 写入缺失的种子 key（已存在的 key 及其行一律不动）
  *
  * 单个事务：要么全部补齐、要么全部回滚。已存在 `key` 时不写任何 `seq` 行（即使该 key 的
  * 段行缺失——那是用户删过的数据，按「用户手工优先」不复活）。缺失 key 写成
  * 「trading_sessions 一行 + 小节 seq 行 + 竞价 seq 行」。
+ *
+ * **建库门面不再对版本一致的既有库调用本函数**（#697：齐全时零写入、删行不复活）；
+ * 现有调用方是首次建库与直接使用本层的测试。
  *
  * @param db 已打开的库连接（须先调用 `create_trading_session_schema`）
  * @throws std::runtime_error 写库失败（已回滚；消息含 sqlite 错误原文）

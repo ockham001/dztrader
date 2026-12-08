@@ -6,7 +6,10 @@
  * - 首次启动建库：WAL + 四张表（`instruments` 合约字典 + 三张交易小节表）+ 90 品种/3
  *   交易所默认种子，`PRAGMA user_version = kMarketSchemaVersion`；
  * - 旧版本库 / 损坏库：改名保留（不删除）后新建空库——开发期无迁移链，旧 dev 库直接丢弃；
- * - 重复启动幂等：版本一致则只做幂等建表自愈 + 只补缺失种子 key（用户手改的行不动）。
+ * - 重复启动幂等：版本一致时先**只读探测**四张表（查 `sqlite_master`），齐全则**零写入**
+ *   直接返回（不开写连接、不开事务、不写 `user_version`）；有缺失才只建缺失的表、只往
+ *   新建的表播种。已存在的表与行一律不动——用户手工删掉的小节行不会复活（#697）。
+ *   `instruments` 保持自愈建表。
  *
  * 只有 master 能建库与改名重建（ADR 0073 决策 4）：market.db 是多写入者文件，
  * 任一子进程各自改名重建会让持有旧 inode 的进程看到不同文件（裂脑）。
@@ -55,8 +58,9 @@ struct MarketDbInitReport {
 /// 建库/重建 + 版本校验（幂等）。
 ///
 /// 分类（ADR 0073 决策 4）：
-/// - Created / Existing / Rebuilt：缺失建库、版本一致幂等自愈、旧版本或明确损坏
-///   （SQLITE_CORRUPT / SQLITE_NOTADB）改名保留后新建；
+/// - Created / Existing / Rebuilt：缺失建库、版本一致幂等自愈（#697：四张表齐全时零写入，
+///   有缺失才逐表补建/补播）、旧版本或明确损坏（SQLITE_CORRUPT / SQLITE_NOTADB）改名
+///   保留后新建；
 /// - 可重试失败（并发锁 busy/locked、路径非普通文件、打开失败等）抛
 ///   std::runtime_error 且不改名、不建库 —— 调用方（master）记 ERROR 并降级启动。
 ///
