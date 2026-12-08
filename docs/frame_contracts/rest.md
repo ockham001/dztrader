@@ -862,7 +862,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 「数据管理」页（路由 `/data`，侧边栏导航项）的**数据浏览器**：schema 驱动、按「可浏览表注册表」读取**行情库** `market.db` 的四张平台自有表——`instruments`（合约字典）与 `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价）。三个 REST 端点，全部直连 SQLite；**不新增任何帧**（不涉及跨进程协议、不占帧号）。
 
-**权限**：两个 GET 端点对**所有已认证用户**可读（已认证由 §1 的全局 pre-handling advice 保证，handler 不重复判权限，与 §2.9 读端点同型）；删除端点**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。
+**权限**：两个 GET 端点对**所有已认证用户**可读（已认证由 §1 的全局规则保证，handler 不重复判权限，与 §2.9 读端点同型）；删除端点**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。
 
 **只读 + 删行**：本页对数据的写能力**只有删除**；不提供新增、修改与单元格编辑——编辑一律用外部工具（如 DB Browser for SQLite）。删除**不广播** `data_changed`，是 §1「数据变更联动」的**已知例外**（其他客户端不会自动刷新；前端删除成功后自行刷新当前查询）。
 
@@ -870,14 +870,14 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.11.1 OFFSET 深翻页例外与边界
 
-**例外**：本页行查询是**按数据库行号随机定位**——前端滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段。因此本节端点**允许 OFFSET 深翻页**（`LIMIT/OFFSET`），作用域**仅限本节**：
+**例外**：本页行查询是**按结果集行号随机定位**——无过滤无排序时行号即表行序（默认按业务键升序），有过滤 / 排序时是结果集内的行序。前端滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段。因此本节端点**允许 OFFSET 深翻页**（`LIMIT/OFFSET`），作用域**仅限本节**：
 
 - 只允许 `market.db` 的上述四张表；
-- 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行），其余三张是编译期种子（93 / 343 / 153 行）；实测 `LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
+- 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行），其余三张是编译期种子（93 / 343 / 153 行）；3 万行档实测（WAL、2 MB cache、每请求新连接）`LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
 
 **边界**：§1「交易数据端点通用规则」与 §2.9.2 的「禁止 OFFSET 深翻页」**原文不变、继续有效**，仍只约束 §2.9 交易数据列表。那条禁令的事实前提是「百万行 + dzweb 单 IO 线程 + 游标顺序分页」；本页前提不同（小表、行号定位是产品要求），故在本节说明例外，不改通则。**例外不是先例**：将来把 `trade.db`（百万行级）或任何超过 10 万行的表接进注册表，必须另立 ADR 并改用锚点 / 游标方案，不得直接复用本节的 OFFSET。
 
-**深翻页护栏**：行查询在 `total` 超过 100,000 **且** `offset` 达到 100,000 时拒绝，回 **400** `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}`，提示先加过滤缩小结果集。今天永不触发（最大表 29,816 行），是为将来接入大表留的护栏；`limit` 不参与该判据。
+**深翻页护栏**：行查询在 `total` 超过 100,000 **且** `offset` 达到 100,000 **且** `offset < total` 时拒绝，回 **400** `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}`，提示先加过滤缩小结果集；`offset >= total` 的请求直接返回空 items，不触发护栏。今天永不触发（最大表 29,816 行），是为将来接入大表留的护栏；`limit` 不参与该判据。
 
 #### 2.11.2 表清单
 
@@ -975,7 +975,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | 400 | `{"error":"invalid table","code":"invalid_table"}` | table 不在注册表 |
 | 400 | `{"error":"bad request"}` | offset / limit / sort / dir / filters 非法（无 `code`） |
-| 400 | `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}` | 深翻页护栏（§2.11.1） |
+| 400 | `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}` | 深翻页护栏（§2.11.1：`total` > 100,000 且 100,000 ≤ `offset` < `total`） |
 | 500 | `{"error":"query failed"}` | 查询执行失败（无 `code`；不是降级——不返回 `{available:false}`） |
 | 504 | `{"error":"query timeout, add filters first","code":"query_timeout"}` | 单次查询超过 5 s（服务端中止；3 万行内不会触发） |
 
@@ -1008,10 +1008,10 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 400 | `{"error":"invalid table","code":"invalid_table"}` | table 不在注册表或 deletable=false |
 | 400 | `{"error":"invalid rows","code":"invalid_rows"}` | body 非 JSON object；rows 缺失 / 非数组 / 空数组；元素缺业务键、多出非业务键列或值类型不符 |
 | 400 | `{"error":"too many rows, split into batches","code":"too_many_rows"}` | 单次超过 1,000 行 |
-| 503 | `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}` | 行情库不可用（not_found / schema_mismatch / open_failed / busy）；**不**返回降级体，也不创建或重建库 |
+| 503 | `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}` | 行情库不可用（not_found / schema_mismatch / open_failed / busy；其中 busy = 15 s 写档内未取得写锁，与读端「200 ms 内未取得读锁」同名不同档）；**不**返回降级体，也不创建或重建库 |
 | 500 | `{"error":"delete failed","code":"delete_failed"}` | 事务执行或提交失败（结果未知：前端不得声称删除成功） |
 
-**审计日志**：每次删除必须记日志，含表名、请求行数、实际删除行数、操作人；请求记 WARN（安全敏感操作），成功再记 INFO；失败记 WARN / ERROR 并带 code。格式遵循 §1 的日志约定。
+**审计日志**：每次删除必须记日志，含表名、请求行数、实际删除行数、操作人；请求记 WARN（安全敏感操作），成功再记 INFO；失败记 WARN / ERROR 并带 code。格式遵循仓日志规范（小写英文开头、无句号、`prose | k=v`，`scripts/check_log_format.py` 机械校验）。
 
 #### 2.11.5 写入路径与数据一致性
 
