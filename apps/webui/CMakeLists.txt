@@ -59,6 +59,7 @@ add_library(dzweb_obj OBJECT
     sysmon_history_service.cpp
     data_browser_registry.cpp
     data_browser_query.cpp
+    data_browser_delete.cpp
     data_browser_controller.cpp
 )
 target_link_libraries(dzweb_obj PUBLIC

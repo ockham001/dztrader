@@ -1,5 +1,7 @@
 import { api } from './client'
 import type {
+  DataBrowserDeleteResponse,
+  DataBrowserRowKey,
   DataBrowserRowsQuery,
   DataBrowserRowsResponse,
   DataBrowserTablesResponse,
@@ -13,6 +15,17 @@ import type {
  * 页大小按契约默认值即可。
  */
 export const DATA_BROWSER_PAGE_SIZE = 200
+
+/**
+ * 删除请求的超时（#700 / 契约 rest §2.11.4 + §2.11.5）：默认 10 s **不够**。
+ *
+ * 删除是 `market.db` 的唯一写路径，服务端写连接使用 15 s 写档 `sqlite3_busy_timeout`
+ * （ADR 0073 决策 2 的写者档）——等锁上限就有 15 s，客户端必须给到它之上，
+ * 否则会在服务端还没结论时先判超时，把「可能已提交」误报成网络故障。
+ *
+ * 20 s = 15 s 写锁上限 + 事务与响应余量。
+ */
+export const DATA_BROWSER_DELETE_TIMEOUT_MS = 20_000
 
 /**
  * 数据浏览器端点（契约 rest §2.11）：两个 GET 端点对**所有已认证用户**可读，
@@ -56,4 +69,22 @@ export const dataBrowserApi = {
       `/api/data-browser/tables/${encodeURIComponent(params.table)}/rows?${query.toString()}`,
     )
   },
+
+  /**
+   * 批量删除行（契约 rest §2.11.4 / #700）：**仅 admin**。
+   *
+   * - 用 POST 动作端点（不是 `DELETE` + body）：行标识集合放 JSON body，避免 DELETE
+   *   请求体在代理 / 客户端被丢弃；批量一次请求，不逐行发（逐行会变成 N 次写锁）。
+   * - `rows` 每个元素**必须且只能**含该表业务键列（`columns[].primary_key`），
+   *   由 store 从行元数据组装——前端不拼 SQL 条件。
+   * - 单次上限 1000 行（超限 → 400 `too_many_rows`，前端按 code 提示分批、不重试）。
+   * - 失败一律是**真错误**（4xx/5xx + `code`），不是 `{available:false}` 降级体：
+   *   调用方必须按 `code` 展示文案、不得静默吞掉、不得自动重试。
+   * - 超时按「结果未确认」处理（{@link DATA_BROWSER_DELETE_TIMEOUT_MS}）。
+   */
+  rowsDelete: (table: string, rows: DataBrowserRowKey[]) => api.post<DataBrowserDeleteResponse>(
+    `/api/data-browser/tables/${encodeURIComponent(table)}/rows/delete`,
+    { rows },
+    { timeoutMs: DATA_BROWSER_DELETE_TIMEOUT_MS },
+  ),
 }

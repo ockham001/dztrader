@@ -21,16 +21,6 @@ namespace dztrader::webui {
 
 namespace {
 
-/// 双引号限定标识符：表名 / 列名只来自注册表与 `dbschema` 声明（白名单），无内部引号。
-std::string quoted(std::string_view identifier) {
-    std::string quoted_identifier;
-    quoted_identifier.reserve(identifier.size() + 2);
-    quoted_identifier += '"';
-    quoted_identifier += identifier;
-    quoted_identifier += '"';
-    return quoted_identifier;
-}
-
 /// 默认排序 = 业务键列按声明序升序（契约 rest §2.11.3；业务键唯一，分页无重复无遗漏）。
 std::string business_key_order_by(const dbschema::TableSchema& schema) {
     const std::span<const std::string_view> key_columns = dbschema::business_key_columns(schema);
@@ -39,7 +29,7 @@ std::string business_key_order_by(const dbschema::TableSchema& schema) {
         if (i > 0) {
             order_by += ", ";
         }
-        order_by += quoted(key_columns[i]);
+        order_by += quoted_identifier(key_columns[i]);
         order_by += " ASC";
     }
     return order_by;
@@ -294,7 +284,7 @@ bool build_filter_condition(const dbschema::ColumnSchema& column,
     if (!filter_op_matches_column(filter.op, column.type)) {
         return false;
     }
-    const std::string identifier = quoted(column.name);
+    const std::string identifier = quoted_identifier(column.name);
     if (filter.op == DataBrowserFilterOp::IsNull) {
         // 契约：is_null 的 value 必须缺省或 JSON null。
         if (!filter.value.is_null()) {
@@ -535,7 +525,7 @@ DataBrowserQueryResult DataBrowserQuery::execute(const std::string& table,
         if (sort_column == nullptr) {
             return bad_request_result(registered->name);
         }
-        order_by += quoted(sort_column->name);
+        order_by += quoted_identifier(sort_column->name);
         order_by += params.sort_descending ? " DESC" : " ASC";
         order_by += ", ";
     }
@@ -562,7 +552,7 @@ DataBrowserQueryResult DataBrowserQuery::execute(const std::string& table,
 
     // 1) total：与 items **共用同一 WHERE**（契约 rest §2.11.3：total 与 items 同源）。
     sqlite3_stmt* stmt = nullptr;
-    std::string count_sql = "SELECT COUNT(*) FROM " + quoted(schema.name);
+    std::string count_sql = "SELECT COUNT(*) FROM " + quoted_identifier(schema.name);
     if (!where_sql.empty()) {
         count_sql += " WHERE ";
         count_sql += where_sql;
@@ -606,10 +596,10 @@ DataBrowserQueryResult DataBrowserQuery::execute(const std::string& table,
         if (i > 0) {
             sql += ", ";
         }
-        sql += quoted(schema.columns[i].name);
+        sql += quoted_identifier(schema.columns[i].name);
     }
     sql += " FROM ";
-    sql += quoted(schema.name);
+    sql += quoted_identifier(schema.name);
     if (!where_sql.empty()) {
         sql += " WHERE ";
         sql += where_sql;

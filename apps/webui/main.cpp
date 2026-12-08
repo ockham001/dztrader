@@ -58,6 +58,7 @@
 #include "sysmon_domain_service.h"
 #include "sysmon_controller.h"
 #include "data_browser_controller.h"
+#include "data_browser_delete.h"
 #include "data_browser_query.h"
 
 #include <dztrader/sysmonstore/records.h>
@@ -502,14 +503,20 @@ int main(int argc, char* argv[]) {
     // 移除前置 guard 查账户注册表「该网关有无账户」。
     drogon::app().registerController(std::make_shared<dztrader::webui::TdGatewayCtrl>(
         repo, td_account_registry, process_mirror, shm_writer));
-    // 数据浏览器（契约 rest §2.11）：只读直查行情库四张平台自有表（合约字典 + 小节三表）。
-    // 表清单来自编译期注册表（dzmarketstore 的 dbschema 声明，无 PRAGMA 反射）；行查询每请求
-    // 独立只读连接、200 ms busy 档，库不可用回 200 降级（§2.11.3）。支持 offset/limit 分页、
-    // sort/dir 服务端排序与 filters 多列过滤（#699；COUNT 与分页共用同一 WHERE，5 s 中止回 504）。
+    // 数据浏览器（契约 rest §2.11）：只读直查 + admin 删除行，行情库路径用同一个提供者。
+    // - 读：表清单来自编译期注册表（dzmarketstore 的 dbschema 声明，无 PRAGMA 反射）；行查询
+    //   每请求独立只读连接、200 ms busy 档，库不可用回 200 降级（§2.11.3）。支持 offset/limit
+    //   分页、sort/dir 服务端排序与 filters 多列过滤（#699；COUNT 与分页共用同一 WHERE，
+    //   5 s 中止回 504）。
+    // - 删除（#700；契约 §2.11.4 / §2.11.5）：dzweb 对行情库的首次写路径——仅 admin、单事务、
+    //   15 s 写者档（写者从 2 个变 3 个，ADR 0078），失败回 503/500 真错误、不降级、不建库，
+    //   成功后不广播 data_changed。
     auto data_browser_query =
         std::make_shared<dztrader::webui::DataBrowserQuery>(market_db_path_cb);
-    drogon::app().registerController(
-        std::make_shared<dztrader::webui::DataBrowserCtrl>(data_browser_query));
+    auto data_browser_delete =
+        std::make_shared<dztrader::webui::DataBrowserDelete>(market_db_path_cb);
+    drogon::app().registerController(std::make_shared<dztrader::webui::DataBrowserCtrl>(
+        repo, data_browser_query, data_browser_delete));
 
     // EventMonitor 由 main 持有并直调 start/stop（WsController 不再涉及）。
     // 生命周期：main 栈上 router 先声明、event_monitor 后声明（析构相反），

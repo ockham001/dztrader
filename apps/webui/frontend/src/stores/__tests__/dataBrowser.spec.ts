@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import {
   DATA_BROWSER_REASON_TEXT,
@@ -6,7 +6,8 @@ import {
   useDataBrowserStore,
 } from '../dataBrowser'
 import { dataBrowserApi } from '@/api/dataBrowser'
-import { ApiError } from '@/api/client'
+import { ApiError, ApiTimeoutError } from '@/api/client'
+import { useToastStore } from '@/stores/toast'
 import type {
   DataBrowserFilter,
   DataBrowserRowsAvailable,
@@ -18,7 +19,7 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/dataBrowser')>()
   return {
     ...actual,
-    dataBrowserApi: { tables: vi.fn(), rows: vi.fn() },
+    dataBrowserApi: { tables: vi.fn(), rows: vi.fn(), rowsDelete: vi.fn() },
   }
 })
 
@@ -530,5 +531,264 @@ describe('数据浏览器降级文案（契约 rest §2.11.3 的 reason 取值�
 
   it('无 reason 时也有可读文案（不显示 undefined）', () => {
     expect(dataBrowserDegradedText(null)).toContain('未知原因')
+  })
+})
+
+// ===== #700：删除行（契约 rest §2.11.4 / §2.11.5 / §4）=====
+describe('useDataBrowserStore #700 删除行', () => {
+  /** 复合主键表（key + seq）：删除 body 必须同时含两列，前端不得硬编码 */
+  const TABLE_SEGMENTS: DataBrowserTable = {
+    name: 'trading_session_segments',
+    label: '小节时段',
+    deletable: true,
+    columns: [
+      { name: 'key', type: 'text', primary_key: true, not_null: true },
+      { name: 'seq', type: 'integer', primary_key: true, not_null: true },
+      { name: 'begin_sec', type: 'integer', primary_key: false, not_null: true },
+    ],
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue(availableRows(1000, 0, 200))
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+  })
+
+  afterEach(() => {
+    useToastStore().clear()
+  })
+
+  it('单行删除：body 恰含业务键列（instruments 只有 instrument_id），成功后刷新并保留排序/过滤', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    await store.setSort('contract_size')
+    await store.setFilter('instrument_id', 'contains', 'rb')
+    const row = store.rows[0].row
+    expect(row).not.toBeNull()
+    store.toggleRowSelection(row!)
+    expect(store.selectedCount).toBe(1)
+
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(999, 0, 200))
+    const ok = await store.deleteSelectedRows(0)
+
+    expect(ok).toBe(true)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledWith('instruments', [
+      { instrument_id: 'rb0' },
+    ])
+    // 成功后清选择 + 刷新当前查询：sort/filters **保留**（不归零成分页第一页的默认查询）
+    expect(store.selectedCount).toBe(0)
+    expect(store.deleteError).toBe('')
+    expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 0,
+      limit: 200,
+      sort: 'contract_size',
+      dir: 'asc',
+      filters: [{ column: 'instrument_id', op: 'contains', value: 'rb' }],
+    })
+    expect(store.total).toBe(999)
+    expect(store.scrollToRow).toBe(0)
+    const toast = useToastStore()
+    expect(toast.items.some(item => item.level === 'success' && item.message === '已删除 1 行'))
+      .toBe(true)
+  })
+
+  it('复合主键：body 同时含 key + seq，多选批量只发一次请求（不是 N 次）', async () => {
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [TABLE_SEGMENTS] })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({
+      available: true,
+      total: 3,
+      items: [
+        { key: 'morning', seq: 1, begin_sec: 34200 },
+        { key: 'morning', seq: 2, begin_sec: 36000 },
+        { key: 'night', seq: 1, begin_sec: 72000 },
+      ],
+    })
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    store.toggleRowSelection(store.rows[1].row!)
+    expect(store.selectedCount).toBe(2)
+    // 复合主键的展示串 = 值拼接（确认对话框可区分两行）
+    expect(store.selectedRowKeys.map(item => item.label)).toEqual(['morning / 1', 'morning / 2'])
+
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce({
+      available: true,
+      total: 1,
+      items: [{ key: 'night', seq: 1, begin_sec: 72000 }],
+    })
+    await store.deleteSelectedRows(0)
+
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledWith('trading_session_segments', [
+      { key: 'morning', seq: 1 },
+      { key: 'morning', seq: 2 },
+    ])
+  })
+
+  it('删除成功后按 anchorIndex 重载；total 变小导致锚点越界时再加载 total-1', async () => {
+    const store = useDataBrowserStore()
+    await store.init()  // total = 1000
+    store.toggleRowSelection(store.rows[0].row!)
+    // 删除后 total 变小：offset 999 已越界 → 第一次回空 items，第二次拉最后一页
+    vi.mocked(dataBrowserApi.rows)
+      .mockResolvedValueOnce({ available: true, total: 900, items: [] })
+      .mockResolvedValueOnce(availableRows(900, 899, 1))
+
+    await store.deleteSelectedRows(999)
+
+    const calls = vi.mocked(dataBrowserApi.rows).mock.calls
+    expect(calls[calls.length - 2][0]).toMatchObject({ table: 'instruments', offset: 999, limit: 200 })
+    expect(calls[calls.length - 1][0]).toMatchObject({ table: 'instruments', offset: 899, limit: 200 })
+    expect(store.total).toBe(900)
+    // 视口定位到 clamp 后的行号，而不是越界的 999
+    expect(store.scrollToRow).toBe(899)
+  })
+
+  it('deleted=0 不冒充删除成功：toast 明确说「没有行被删除（可能已被删除）」', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValueOnce({ deleted: 0 })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(1000, 0, 200))
+
+    const ok = await store.deleteSelectedRows(0)
+
+    expect(ok).toBe(true)
+    const toast = useToastStore()
+    expect(toast.items).toHaveLength(1)
+    expect(toast.items[0].level).toBe('info')
+    expect(toast.items[0].message).toBe('没有行被删除（可能已被删除）')
+  })
+
+  it.each([
+    [new ApiError(403, { error: 'admin required', code: 'admin_required' }), '仅管理员可删除行'],
+    [new ApiError(400, { error: 'too many rows', code: 'too_many_rows' }), '一次最多删除 1000 行'],
+    [new ApiError(400, { error: 'invalid rows', code: 'invalid_rows' }), '删除请求无效'],
+    [new ApiError(400, { error: 'invalid table', code: 'invalid_table' }), '删除请求无效'],
+    [
+      new ApiError(503, { error: 'market db unavailable', code: 'store_unavailable', reason: 'busy' }),
+      '写锁等待超时',
+    ],
+  ] as const)('失败按 code 展示真错误文案且不自动重试（%#）', async (error, expected) => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    const rowsCalls = vi.mocked(dataBrowserApi.rows).mock.calls.length
+    vi.mocked(dataBrowserApi.rowsDelete).mockRejectedValueOnce(error)
+
+    const ok = await store.deleteSelectedRows(0)
+
+    expect(ok).toBe(false)
+    expect(store.deleteError).toContain(expected)
+    // 不自动重试删除（只发了这一次），列表也不清空
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dataBrowserApi.rows).mock.calls.length).toBe(rowsCalls)
+    expect(store.total).toBe(1000)
+    expect(store.rows[0].row).not.toBeNull()
+    // 选择保留（失败后用户可自行决定是否重新选择/重试）
+    expect(store.selectedCount).toBe(1)
+  })
+
+  it('500 delete_failed：文案「结果未确认」+ 自动刷新列表（GET），删除请求不重发', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    const rowsCalls = vi.mocked(dataBrowserApi.rows).mock.calls.length
+    vi.mocked(dataBrowserApi.rowsDelete).mockRejectedValueOnce(
+      new ApiError(500, { error: 'delete failed', code: 'delete_failed' }),
+    )
+
+    const ok = await store.deleteSelectedRows(0)
+
+    expect(ok).toBe(false)
+    expect(store.deleteError).toBe('删除结果未确认，请刷新后查看实际数据')
+    // 刷新 = GET 行查询（不是重试删除）：rowsDelete 仍只被调用一次
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dataBrowserApi.rows).mock.calls.length).toBe(rowsCalls + 1)
+  })
+
+  it('超时（ApiTimeoutError）= 结果未确认：说明未确认并刷新列表，不重试删除', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    const rowsCalls = vi.mocked(dataBrowserApi.rows).mock.calls.length
+    vi.mocked(dataBrowserApi.rowsDelete).mockRejectedValueOnce(new ApiTimeoutError(20_000))
+
+    const ok = await store.deleteSelectedRows(0)
+
+    expect(ok).toBe(false)
+    expect(store.deleteError).toContain('未确认')
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(dataBrowserApi.rows).mock.calls.length).toBe(rowsCalls + 1)
+  })
+
+  it('无选择时直接返回：不发删除请求', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+
+    await expect(store.deleteSelectedRows(0)).resolves.toBe(false)
+
+    expect(dataBrowserApi.rowsDelete).not.toHaveBeenCalled()
+  })
+
+  it('删除进行中防重入：第二次调用直接返回 false，只发一次请求', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    const pendingDelete = deferred<{ deleted: number }>()
+    vi.mocked(dataBrowserApi.rowsDelete).mockReturnValueOnce(pendingDelete.promise)
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(999, 0, 200))
+
+    const first = store.deleteSelectedRows(0)
+    expect(store.deletePending).toBe(true)
+    await expect(store.deleteSelectedRows(0)).resolves.toBe(false)
+
+    pendingDelete.resolve({ deleted: 1 })
+    await expect(first).resolves.toBe(true)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(store.deletePending).toBe(false)
+  })
+
+  it('选择按业务键值去重（重复勾选 = 取消），切表/过滤/排序变化后清空', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    const row0 = store.rows[0].row!
+    const row1 = store.rows[1].row!
+
+    store.toggleRowSelection(row0)
+    expect(store.isRowSelected(row0)).toBe(true)
+    store.toggleRowSelection(row0)  // 再点一次 = 取消
+    expect(store.isRowSelected(row0)).toBe(false)
+    expect(store.selectedCount).toBe(0)
+
+    store.toggleRowSelection(row0)
+    store.toggleRowSelection(row1)  // 不同行各一条（按业务键值身份去重）
+    expect(store.selectedCount).toBe(2)
+    store.toggleRowSelection(row1)
+    expect(store.selectedCount).toBe(1)
+
+    await store.setSort('contract_size')
+    expect(store.selectedCount).toBe(0)
+    store.toggleRowSelection(row1)
+    await store.setFilter('instrument_id', 'contains', 'rb')
+    expect(store.selectedCount).toBe(0)
+    store.toggleRowSelection(store.rows[2].row!)
+    await store.selectTable('trading_sessions')
+    expect(store.selectedCount).toBe(0)
+  })
+
+  it('主键列来自列元数据 primary_key（不硬编码列名）：复合表两列、单列表一列', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    expect(store.primaryKeyColumns.map(column => column.name)).toEqual(['instrument_id'])
+
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [TABLE_SEGMENTS] })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue({ available: true, total: 1, items: [] })
+    await store.init()
+    expect(store.primaryKeyColumns.map(column => column.name)).toEqual(['key', 'seq'])
   })
 })

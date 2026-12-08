@@ -23,10 +23,16 @@
  * 析构即 `sqlite3_close`。打开成功后再校验 schema 版本——交易库
  * `kTdOrdersReadSchemaVersion`（唯一声明在 `td_orders_query.h`），行情库
  * `kTdMarketReadSchemaVersion`（本文件）。
+ *
+ * 本文件另外导出**读 / 写路径共用**的两件基础设施：行情库 SQLite 错误码 → 原因码分类
+ * （`td_market_db_reason` / `td_is_busy_error`）与 `PRAGMA user_version` 探测
+ * （`td_probe_schema_version`）。数据浏览器删除行的写连接（`data_browser_delete.cpp`）
+ * 与只读连接共用同一实现，禁止第二份映射 / 探测（review-checklist §2.4）。
  */
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <optional>
@@ -72,6 +78,37 @@ inline constexpr const char* kTdMarketReasonField = "market_reason";
 /// dzmarketstore（数据浏览器注册表读表声明），但版本常量仍留在此处而不改为直接引用：
 /// 它表达的是 dzweb 读端契约，声明漂移由上述守卫在编译期拦住。
 inline constexpr int kTdMarketReadSchemaVersion = 2;
+
+/// 行情库 SQLite 错误码 → `kTdMarketReason*` 原因码（**读 / 写路径共用的唯一实现**）。
+///
+/// 分类：`SQLITE_BUSY` / `SQLITE_LOCKED` → busy；`SQLITE_CORRUPT` / `SQLITE_NOTADB` /
+/// `SQLITE_READONLY` / `SQLITE_CANTOPEN` → open_failed；其余（SQL 语法错 / 缺表等）返回
+/// `nullptr`——不属于「库不可用」分类，由调用方决定兜底（行情库类路径按 open_failed）。
+///
+/// 只读连接（`TdReadConnection::open_market` 内部）与删除行的写连接
+/// （`data_browser_delete.cpp` 的 `MarketWriteConnection`）共用；禁止第二份映射。
+const char* td_market_db_reason(int sqlite_error_code);
+
+/// 是否等锁类 SQLite 错误（BUSY / LOCKED；**读 / 写路径共用**）。
+///
+/// 读路径归 busy 降级（200 ms 档），删除写路径归 503 busy（15 s 写者档）——档位不同，
+/// 分类相同。
+bool td_is_busy_error(int sqlite_error_code);
+
+/// `PRAGMA user_version` 探测结局（**读 / 写连接共用**）。
+enum class TdSchemaProbeOutcome : std::uint8_t {
+    Match,     ///< 版本与期望一致
+    Mismatch,  ///< 版本不符（schema_mismatch）
+    Failed,    ///< 探测本身失败（`*error_code` 有效）
+};
+
+/// `PRAGMA user_version` 探测（**读 / 写路径共用的唯一实现**）。
+///
+/// @param db 已打开（只读或可写）的连接
+/// @param expected_version 期望版本（交易库 / 行情库各自的只读版本常量）
+/// @param error_code `Failed` 时写入 `sqlite3_extended_errcode(db)`
+/// @return 探测结局；`Failed` 时调用方按库的原因码集合兜底
+TdSchemaProbeOutcome td_probe_schema_version(sqlite3* db, int expected_version, int* error_code);
 
 /// sqlite 错误码 → 契约 rest §2.9.8 的**交易库** `reason` 码。
 ///

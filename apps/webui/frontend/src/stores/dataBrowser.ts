@@ -2,6 +2,13 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { DATA_BROWSER_PAGE_SIZE, dataBrowserApi } from '@/api/dataBrowser'
 import { ApiError } from '@/api/client'
+import {
+  DATA_BROWSER_REASON_TEXT,
+  dataBrowserDegradedText,
+  dataBrowserDeleteErrorText,
+  isDataBrowserDeleteOutcomeUnknown,
+} from '@/composables/dataBrowserErrors'
+import { useToastStore } from '@/stores/toast'
 import type {
   DataBrowserColumn,
   DataBrowserDegradedReason,
@@ -9,35 +16,16 @@ import type {
   DataBrowserFilterOp,
   DataBrowserFilterValue,
   DataBrowserRow,
+  DataBrowserRowKey,
   DataBrowserRowsAvailable,
   DataBrowserRowsQuery,
   DataBrowserSort,
   DataBrowserTable,
 } from '@/types/dataBrowser'
 
-/**
- * 行情库不可用原因 → 用户可读中文（契约 rest §2.11.3 的 `reason` 取值）。
- *
- * 与 `composables/tdListStore` 的 `TD_DEGRADED_REASON_TEXT` 同型：只映射原因，
- * 不在这里拼「共 0 行」之类会冒充数据的文案（契约 rest §4：可用性降级不得显示 0 行）。
- */
-export const DATA_BROWSER_REASON_TEXT: Record<DataBrowserDegradedReason, string> = {
-  not_found: '行情库尚未建立',
-  schema_mismatch: '行情库版本与当前程序不符',
-  open_failed: '行情库打开失败',
-  busy: '行情库繁忙',
-}
-
-/**
- * 行查询降级提示文案（`available:false` 时展示）。
- *
- * **降级 ≠ 空表**：行情库不可读时没有任何行数事实，文案只说「读不到」，
- * 不提行数、不显示表格（契约 rest §2.11.3 / §4）。
- */
-export function dataBrowserDegradedText(reason: DataBrowserDegradedReason | null): string {
-  const detail = reason ? DATA_BROWSER_REASON_TEXT[reason] : '未知原因'
-  return `行情库不可用（${detail}），暂时无法读取数据`
-}
+// 降级文案与删除失败码文案的单一真相源在 composables/dataBrowserErrors.ts；
+// 这里 re-export 保持既有导出面（#698 起测试从 store 模块导入这两个符号）。
+export { DATA_BROWSER_REASON_TEXT, dataBrowserDegradedText }
 
 /**
  * 虚拟滚动的一格：`row === null` = 该行尚未加载（视图渲染骨架）。
@@ -59,7 +47,8 @@ export interface DataBrowserRowSlot {
 export const DATA_BROWSER_TIMEOUT_TEXT = '排序太慢，请先加过滤'
 
 /**
- * 数据浏览器 store（#698 只读浏览 / #699 服务端过滤与排序；契约 rest §2.11 + §4）。
+ * 数据浏览器 store（#698 只读浏览 / #699 服务端过滤与排序 / #700 删除行；
+ * 契约 rest §2.11 + §4）。
  *
  * 三条前端义务的落点（契约 rest §4）：
  * 1. 表清单/中文标签/列清单/主键标记/empty_hint **全部来自** `GET /api/data-browser/tables`；
@@ -103,6 +92,28 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   /** 过滤条件（多列 AND；同一列最多一个条件）；空数组 = 无过滤 */
   const filters = ref<DataBrowserFilter[]>([])
 
+  // ===== 行选择与删除（#700 / 契约 rest §2.11.4 + §4）=====
+  /**
+   * 已选行（行身份 = 业务键值）。
+   *
+   * 为什么不存整行：行内容会随刷新变化（过滤/排序/删除后同一行号可能是另一条数据），
+   * 选择必须跟着**行身份**走——`key` 只含该表业务键列（`columns[].primary_key`），
+   * `label` 是给确认对话框用的展示串（单列 = 值，复合 = 「值1 / 值2」）。
+   * 去重按业务键值 JSON（同一次批量里重复勾选同一行不产生重复元素）。
+   */
+  const selectedRowKeys = ref<Array<{ key: DataBrowserRowKey; label: string }>>([])
+  /** 删除请求进行中（防重复提交；视图据此禁用按钮） */
+  const deletePending = ref(false)
+  /** 删除失败文案（按 code 映射的真错误；成功/新请求开始时清空） */
+  const deleteError = ref('')
+  /**
+   * 删除成功后视图应滚动到的**数据库行号**（`null` = 无待处理定位）。
+   *
+   * 由 store 算好（删除后 total 可能变小，原 offset 越界要 clamp），视图 watch 后
+   * `scroller.scrollToItem` 再置回 `null`——滚动是视图职责，store 不碰 DOM。
+   */
+  const scrollToRow = ref<number | null>(null)
+
   /**
    * 查询序号（单调递增，非响应式）：每次发起行查询 +1；响应回来时与当前值比对，
    * 不是最新就丢弃。切表时 `resetRows` 也会 +1，使旧表的在飞响应失效。
@@ -114,6 +125,15 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     () => tables.value.find(table => table.name === selectedTableName.value) ?? null,
   )
   const columns = computed<DataBrowserColumn[]>(() => selectedTable.value?.columns ?? [])
+  /**
+   * 业务键列（契约 rest §2.11.2 的 `primary_key` 标记）：删除的行标识由它推导，
+   * **不是前端按列名猜**（instruments 单列 / 小节三表复合）。
+   */
+  const primaryKeyColumns = computed<DataBrowserColumn[]>(
+    () => columns.value.filter(column => column.primary_key),
+  )
+  /** 已选行数（工具条与确认对话框共用） */
+  const selectedCount = computed<number>(() => selectedRowKeys.value.length)
   /** 空表：行情库可读且确实 0 行（降级时 total 为 null，不会落进这里） */
   const isEmpty = computed<boolean>(() => available.value && total.value === 0)
   /** 降级：行情库不可读（与空表是**不同事实**，视图据此分别渲染） */
@@ -134,6 +154,11 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     rowsError.value = ''
     loadedStart.value = -1
     loadedEnd.value = -1
+    // 结果集已经变了（切表/过滤/排序/删除后刷新）：已选行身份不再有对应行，必须清空
+    // （契约 rest §4；#700 拍板「选择在切表/过滤/排序变化/删除成功后清空」）。
+    // deleteError 刻意不清：500/超时后的自动刷新若把错误文案清掉，用户就看不到
+    // 「结果未确认」了——它只在新的删除请求开始时清。
+    clearSelection()
   }
 
   /** 把可用响应写进行窗口：`items[i]` 落在数据库行号 `offset + i` 上 */
@@ -291,6 +316,131 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     await setFilters([])
   }
 
+  // ===== 行选择（#700）=====
+
+  /** 单元格值 → 展示串（NULL 与空串可区分，与本页表格口径一致） */
+  function formatKeyValue(value: DataBrowserRow[string] | undefined): string {
+    return value === null || value === undefined ? 'NULL' : String(value)
+  }
+
+  /**
+   * 行身份串：按**业务键列顺序**（列元数据声明序）取值的 JSON。
+   * 用于选择去重与 `isRowSelected` 比较——列顺序稳定，因此同一行恒得同一串。
+   */
+  function rowKeyIdentity(key: DataBrowserRowKey): string {
+    return JSON.stringify(primaryKeyColumns.value.map(column => key[column.name] ?? null))
+  }
+
+  /** 从一行数据里取出业务键（只含 `primary_key:true` 的列，前端不拼 SQL） */
+  function rowKeyOf(row: DataBrowserRow): DataBrowserRowKey {
+    const key: DataBrowserRowKey = {}
+    for (const column of primaryKeyColumns.value) key[column.name] = row[column.name] ?? null
+    return key
+  }
+
+  /** 业务键展示串：单列 = 值；复合 = 「值1 / 值2」（列名在确认对话框里另行显示） */
+  function rowKeyLabel(key: DataBrowserRowKey): string {
+    return Object.values(key).map(formatKeyValue).join(' / ')
+  }
+
+  /** 该行是否已被选中（按业务键值比对，不按行号/对象引用） */
+  function isRowSelected(row: DataBrowserRow): boolean {
+    const identity = rowKeyIdentity(rowKeyOf(row))
+    return selectedRowKeys.value.some(item => rowKeyIdentity(item.key) === identity)
+  }
+
+  /** 勾选/取消勾选一行（行身份 = 业务键值；重复勾选不会产生重复元素） */
+  function toggleRowSelection(row: DataBrowserRow): void {
+    if (primaryKeyColumns.value.length === 0) return
+    const key = rowKeyOf(row)
+    const identity = rowKeyIdentity(key)
+    const existing = selectedRowKeys.value.findIndex(item => rowKeyIdentity(item.key) === identity)
+    if (existing >= 0) {
+      selectedRowKeys.value = selectedRowKeys.value.filter((_, index) => index !== existing)
+      return
+    }
+    selectedRowKeys.value = [...selectedRowKeys.value, { key, label: rowKeyLabel(key) }]
+  }
+
+  /** 清空选择（切表/过滤/排序变化与删除成功后由 resetRows 调用） */
+  function clearSelection(): void {
+    if (selectedRowKeys.value.length > 0) selectedRowKeys.value = []
+  }
+
+  /** 清删除错误（视图打开确认对话框时调用；不在多级刷新里清，见 resetRows 注释） */
+  function clearDeleteError(): void {
+    deleteError.value = ''
+  }
+
+  /**
+   * 删除后的刷新 + offset 重算（契约 rest §2.11.4 / §4；#700）。
+   *
+   * - **保留 sort / filters**：走本专用路径而不是 `selectTable`（同表会归零 offset）
+   *   或 `reloadWithQueryChange`（会归零 offset）——删除后要停在用户原来的位置；
+   * - 先按删除前锚点行号加载；删除后 `total` 变小导致锚点越界时，再加载最后一页
+   *   （`offset = total - 1`），避免只剩骨架；
+   * - 最后算出视图应滚到的行号 `scrollToRow`（`total=0` 时 0）。
+   */
+  async function refreshAfterDelete(anchorIndex: number): Promise<void> {
+    const previousTotal = total.value ?? 0
+    const anchor = Math.max(0, Math.floor(anchorIndex))
+    const target = previousTotal > 0 ? Math.min(anchor, previousTotal - 1) : 0
+    resetRows()
+    await loadRows(target)
+    if (total.value !== null && total.value > 0 && anchor > total.value - 1) {
+      await loadRows(Math.max(0, total.value - 1))
+    }
+    const nextTotal = total.value ?? 0
+    scrollToRow.value = nextTotal > 0 ? Math.min(anchor, nextTotal - 1) : 0
+  }
+
+  /**
+   * 删除已选行（契约 rest §2.11.4 + §4；#700）。
+   *
+   * 单行是 `rows=1` 的特例：单行与多选走**同一条路径、一次请求**（不逐行发）。
+   *
+   * - 成功（`deleted` 可以为 0，0 不是错误）：toast 真实删除行数 → 清选择 →
+   *   刷新当前查询（保留 sort/filters）→ 按 `anchorIndex` 重算 offset；
+   * - 失败：按 `code` 映射真错误文案写进 `deleteError`，不清空列表、**不自动重试**；
+   *   500 `delete_failed` / 超时 / 网络 = 结果未确认，仅自动刷新列表（GET）让用户
+   *   看到实际数据（刷新失败不影响错误文案）。
+   *
+   * @param anchorIndex 删除前视口首行对应的数据库行号（视图用 scrollTop 换算）
+   * @returns 是否删除成功（false = 失败，错误文案见 `deleteError`）
+   */
+  async function deleteSelectedRows(anchorIndex: number): Promise<boolean> {
+    if (deletePending.value) return false
+    const table = selectedTableName.value
+    const keys = selectedRowKeys.value.map(item => ({ ...item.key }))
+    if (!table || keys.length === 0) return false
+    deletePending.value = true
+    deleteError.value = ''
+    try {
+      const response = await dataBrowserApi.rowsDelete(table, keys)
+      const deleted = Math.max(0, Math.floor(Number(response?.deleted ?? 0)))
+      clearSelection()
+      const toast = useToastStore()
+      if (deleted > 0) {
+        toast.success(`已删除 ${deleted} 行`)
+      } else {
+        // 0 不是错误：行可能已被并发删除——不得说成「已删除」
+        toast.info('没有行被删除（可能已被删除）')
+      }
+      // 删除期间用户可能已切表：刷新只作用于发起删除的那张表
+      if (selectedTableName.value === table) await refreshAfterDelete(anchorIndex)
+      return true
+    } catch (error) {
+      deleteError.value = dataBrowserDeleteErrorText(error)
+      if (isDataBrowserDeleteOutcomeUnknown(error) && selectedTableName.value === table) {
+        // 结果未知：刷新（GET）展示真相；这不是「重试删除」，删除请求永远不自动重发
+        await refreshAfterDelete(anchorIndex)
+      }
+      return false
+    } finally {
+      deletePending.value = false
+    }
+  }
+
   /** 切表（也用于同表刷新）：offset 归零、清空旧行、重拉第一页（契约 rest §4） */
   async function selectTable(name: string): Promise<void> {
     if (!tables.value.some(table => table.name === name)) return
@@ -336,10 +486,13 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,
     sort, filters,
+    selectedRowKeys, deletePending, deleteError, scrollToRow,
     // computed
-    selectedTable, columns, isEmpty, isDegraded, degradedText, emptyHintText,
+    selectedTable, columns, primaryKeyColumns, isEmpty, isDegraded, degradedText, emptyHintText,
+    selectedCount,
     // actions
     init, selectTable, loadRows,
     setSort, setFilter, removeFilter, setFilters, clearFilters,
+    toggleRowSelection, isRowSelected, clearSelection, clearDeleteError, deleteSelectedRows,
   }
 })

@@ -116,6 +116,26 @@ export interface DataBrowserSort {
   dir: DataBrowserSortDirection
 }
 
+// ===== 删除行（#700 / 契约 rest §2.11.4）=====
+
+/**
+ * 行标识（删除请求 `rows` 元素，契约 rest §2.11.4）：键 = 该表**业务键列名**
+ * （列元数据 `primary_key:true` 的那几列），值 = 该列的值。
+ *
+ * 前端不拼 SQL 条件、不硬编码列清单：业务键列由 `GET /api/data-browser/tables`
+ * 的列元数据给出（单列主键 `instruments` 与复合主键小节三表共用这一形态）。
+ */
+export type DataBrowserRowKey = Record<string, DataBrowserRow[string]>
+
+/**
+ * 删除响应（契约 rest §2.11.4）：`deleted` = 实际删除行数。
+ *
+ * **0 不是错误**（行可能已被并发删除）：前端刷新当前查询即可，不得当成失败。
+ */
+export interface DataBrowserDeleteResponse {
+  deleted: number
+}
+
 /** 行查询请求参数（契约 rest §2.11.3）：offset/limit 恒带，sort/dir/filters 可选 */
 export interface DataBrowserRowsQuery {
   table: string

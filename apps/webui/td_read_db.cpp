@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -72,21 +73,23 @@ const char* db_failure_reason(int code, const ReasonSet& reasons) {
     }
 }
 
-/// `PRAGMA user_version` 探测结局。
-enum class ProbeOutcome : std::uint8_t {
-    Match,     ///< 版本与期望一致
-    Mismatch,  ///< 版本不符（schema_mismatch）
-    Failed,    ///< 探测本身失败（`*error_code` 有效）
-};
+}  // namespace
 
-/// `PRAGMA user_version` 探测（两个库共用）。
-ProbeOutcome probe_schema_version(sqlite3* db, int expected_version, int* error_code) {
+const char* td_market_db_reason(int code) { return db_failure_reason(code, kMarketReasons); }
+
+bool td_is_busy_error(int code) {
+    // 单一事实源：等锁类判定复用行情库错误码映射（busy 的语义只在 `db_failure_reason` 定义一次）。
+    const char* reason = td_market_db_reason(code);
+    return reason != nullptr && std::strcmp(reason, kTdMarketReasonBusy) == 0;
+}
+
+TdSchemaProbeOutcome td_probe_schema_version(sqlite3* db, int expected_version, int* error_code) {
     sqlite3_stmt* stmt = nullptr;
     if (sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, nullptr) != SQLITE_OK) {
         *error_code = sqlite3_extended_errcode(db);
         SPDLOG_WARN("read db schema probe failed | error=\"{}\"", sqlite3_errmsg(db));
         sqlite3_finalize(stmt);
-        return ProbeOutcome::Failed;
+        return TdSchemaProbeOutcome::Failed;
     }
     int version = -1;
     const int step = sqlite3_step(stmt);
@@ -99,16 +102,14 @@ ProbeOutcome probe_schema_version(sqlite3* db, int expected_version, int* error_
         SPDLOG_WARN("read db schema probe step failed | error=\"{}\"", sqlite3_errmsg(db));
         // 非 SQLite 文件 / 页损坏：`sqlite3_open` 是惰性的，失败只在首次读页暴露，
         // 契约 rest §2.9.8 把这类归 open_failed（不是 query_failed）。
-        return ProbeOutcome::Failed;
+        return TdSchemaProbeOutcome::Failed;
     }
     if (version != expected_version) {
         SPDLOG_WARN("read db schema mismatch | found={} expected={}", version, expected_version);
-        return ProbeOutcome::Mismatch;
+        return TdSchemaProbeOutcome::Mismatch;
     }
-    return ProbeOutcome::Match;
+    return TdSchemaProbeOutcome::Match;
 }
-
-}  // namespace
 
 const char* td_sqlite_error_reason(int code) {
     const char* reason = db_failure_reason(code, kTradeReasons);
@@ -179,13 +180,13 @@ TdReadConnection TdReadConnection::open_with(const std::string& db_path,
     }
     sqlite3_busy_timeout(db, busy_timeout_ms);
     int probe_code = 0;
-    switch (probe_schema_version(db, expected_version, &probe_code)) {
-        case ProbeOutcome::Match:
+    switch (td_probe_schema_version(db, expected_version, &probe_code)) {
+        case TdSchemaProbeOutcome::Match:
             return TdReadConnection(db, nullptr);
-        case ProbeOutcome::Mismatch:
+        case TdSchemaProbeOutcome::Mismatch:
             sqlite3_close(db);
             return TdReadConnection(nullptr, reasons.schema_mismatch);
-        case ProbeOutcome::Failed:
+        case TdSchemaProbeOutcome::Failed:
             break;
     }
     sqlite3_close(db);

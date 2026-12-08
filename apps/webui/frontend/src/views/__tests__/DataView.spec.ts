@@ -5,6 +5,7 @@ import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
+import { useAuthStore } from '@/stores/auth'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { ApiError } from '@/api/client'
 import type { DataBrowserTable } from '@/types/dataBrowser'
@@ -57,7 +58,7 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/dataBrowser')>()
   return {
     ...actual,
-    dataBrowserApi: { tables: vi.fn(), rows: vi.fn() },
+    dataBrowserApi: { tables: vi.fn(), rows: vi.fn(), rowsDelete: vi.fn() },
   }
 })
 
@@ -127,11 +128,63 @@ async function mountLoadedView(): Promise<VueWrapper> {
   return wrapper
 }
 
+// ===== #700 删除行用例的辅助函数 =====
+
+/** 登录为指定角色（DataView 的删除入口只读 auth.isAdmin） */
+function loginAs(role: 'admin' | 'user'): void {
+  useAuthStore().user = {
+    id: 1,
+    username: role,
+    display_name: role,
+    email: `${role}@example.com`,
+    role,
+    status: 'online',
+    created_at: '2026-01-01',
+  }
+}
+
+/**
+ * 小结果集行查询 mock：选择/对话框用例只需少量行。
+ * 真实 RecycleScroller 的 stub 会全量渲染 items（骨架也算），1000 行会让每个用例慢 0.5s+。
+ */
+function stubSmallRows(total: number): void {
+  vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ offset = 0, limit = PAGE_SIZE }) => ({
+    available: true,
+    total,
+    items: Array.from(
+      { length: Math.max(0, Math.min(limit, total - offset)) },
+      (_, i) => ({ instrument_id: `row-${offset + i}`, contract_size: offset + i }),
+    ),
+  }))
+}
+
+/** 勾选表格第 rowIndex 行（行号 = data-row-index，不是已加载数组下标） */
+async function toggleRow(wrapper: VueWrapper, rowIndex: number): Promise<void> {
+  const box = wrapper.find(`[data-row-index="${rowIndex}"] [data-test="data-row-select"]`)
+  expect(box.exists(), `第 ${rowIndex} 行缺少选择框`).toBe(true)
+  await box.setValue(true)
+  await flushAsync()
+}
+
+/** 点击「删除所选」打开统一确认对话框（需已登录 admin 且已选行） */
+async function openDeleteDialog(wrapper: VueWrapper): Promise<void> {
+  await wrapper.find('[data-test="data-delete-selected"]').trigger('click')
+  await flushAsync()
+}
+
+/** 手工控制的 promise（pending 用例固定回包时机） */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(resolved => { resolve = resolved })
+  return { promise, resolve }
+}
+
 describe('DataView（#698 数据管理页）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
     stubRowsByTable()
   })
 
@@ -792,6 +845,193 @@ describe('DataView（#698 数据管理页）', () => {
     // 既有行高不变（#698 AC）：虚拟滚动 item-size 仍是 36
     const scroller = wrapper.findComponent({ name: 'RecycleScroller' })
     expect(scroller.props('itemSize')).toBe(36)
+    wrapper.unmount()
+  })
+
+  // ===== #700：删除行（契约 rest §2.11.4 / §2.11.5 + §4）=====
+
+  it('非 admin：删除入口禁用，并在工具条用可见文案说明原因（不靠 title 属性）', async () => {
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+
+    const button = wrapper.find('[data-test="data-delete-selected"]')
+    expect(button.exists()).toBe(true)
+    expect(button.attributes('disabled')).toBeDefined()
+    const hint = wrapper.find('[data-test="data-delete-admin-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toBe('仅管理员可删除行')
+    wrapper.unmount()
+  })
+
+  it('admin：勾选两行显示「已选 2 行」，删除按钮可用且原因文案消失', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="data-delete-admin-hint"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    expect(wrapper.find('[data-test="data-delete-selected"]').attributes('disabled')).toBeDefined()
+
+    await toggleRow(wrapper, 0)
+    await toggleRow(wrapper, 1)
+
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 2 行')
+    expect(wrapper.find('[data-test="data-delete-selected"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('单行对话框显示业务键值（instrument_id = 值），且**没有**「不再提示」', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+
+    await toggleRow(wrapper, 0)
+    await openDeleteDialog(wrapper)
+
+    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="data-delete-single-key"]').text())
+      .toBe('instrument_id = row-0')
+    // 破坏性操作每次都确认：不得出现「不再提示」入口
+    expect(wrapper.text()).not.toContain('不再提示')
+    expect(wrapper.find('[data-test="data-delete-dont-ask"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('批量对话框：「已选 6 行」+ 前 5 个主键 + 「等 6 项」', async () => {
+    loginAs('admin')
+    stubSmallRows(8)
+    const wrapper = await mountLoadedView()
+
+    for (const index of [0, 1, 2, 3, 4, 5]) await toggleRow(wrapper, index)
+    await openDeleteDialog(wrapper)
+
+    expect(wrapper.find('[data-test="data-delete-batch-count"]').text()).toBe('6')
+    const preview = wrapper.findAll('[data-test="data-delete-preview-key"]')
+      .map(node => node.text())
+    expect(preview).toEqual(['row-0', 'row-1', 'row-2', 'row-3', 'row-4'])
+    expect(wrapper.find('[data-test="data-delete-more"]').text()).toBe('等 6 项')
+    expect(wrapper.text()).not.toContain('不再提示')
+    wrapper.unmount()
+  })
+
+  it('确认删除：调用删除端点、关闭弹窗、清空选择并按当前查询刷新列表', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const rowsCallsBefore = rowsMock.mock.calls.length
+
+    await toggleRow(wrapper, 0)
+    await toggleRow(wrapper, 1)
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    // 单行/多选走同一条路径：一次批量请求，body 只含业务键列
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledWith('instruments', [
+      { instrument_id: 'row-0' },
+      { instrument_id: 'row-1' },
+    ])
+    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    // 删除成功自行刷新当前查询（本页不广播 data_changed）
+    expect(rowsMock.mock.calls.length).toBeGreaterThan(rowsCallsBefore)
+    expect(wrapper.find('[data-test="data-selected-count"]').text()).toBe('已选 0 行')
+    wrapper.unmount()
+  })
+
+  it('pending 期间确认按钮禁用，重复点击不会重复提交', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+    await toggleRow(wrapper, 0)
+
+    const pendingDelete = deferred<{ deleted: number }>()
+    vi.mocked(dataBrowserApi.rowsDelete).mockReturnValueOnce(pendingDelete.promise)
+    await openDeleteDialog(wrapper)
+    const confirm = (): ReturnType<VueWrapper['find']> =>
+      wrapper.find('[data-test="data-delete-confirm"]')
+
+    await confirm().trigger('click')
+    await nextTick()
+    expect(confirm().attributes('disabled')).toBeDefined()
+    await confirm().trigger('click')
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+
+    pendingDelete.resolve({ deleted: 1 })
+    await flushAsync()
+    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('删除失败（500 delete_failed）：关闭弹窗并显示「结果未确认」真错误，列表仍被刷新', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+    const rowsCallsBefore = vi.mocked(dataBrowserApi.rows).mock.calls.length
+    await toggleRow(wrapper, 0)
+    vi.mocked(dataBrowserApi.rowsDelete).mockRejectedValueOnce(
+      new ApiError(500, { error: 'delete failed', code: 'delete_failed' }),
+    )
+
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    expect(wrapper.find('[data-test="data-delete-dialog"]').exists()).toBe(false)
+    const banner = wrapper.find('[data-test="data-delete-error"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('未确认')
+    expect(banner.text()).not.toContain('已删除')
+    // 结果未知 → 自动刷新（GET），但不重试删除
+    expect(vi.mocked(dataBrowserApi.rows).mock.calls.length).toBeGreaterThan(rowsCallsBefore)
+    expect(dataBrowserApi.rowsDelete).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('删除成功后按删除前滚动位置重算 offset（不是归零），并定位到该行', async () => {
+    loginAs('admin')
+    stubSmallRows(200)
+    const wrapper = await mountLoadedView()
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 滚到第 20 行并停顿（触发一次该段加载）
+    ;(scroller.element as HTMLElement).scrollTop = 20 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+    vi.useRealTimers()
+
+    await toggleRow(wrapper, 20)
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    const calls = vi.mocked(dataBrowserApi.rows).mock.calls
+    const lastQuery = calls[calls.length - 1][0] as { offset: number }
+    expect(lastQuery.offset).toBe(20)
+    expect((scroller.element as HTMLElement).scrollTop).toBe(20 * 36)
+    wrapper.unmount()
+  })
+
+  it('instruments 显示「td 下次同步会写回」提示，其它表不显示（语义不对称）', async () => {
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+
+    const hint = wrapper.find('[data-test="data-instruments-delete-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('td 下次全量同步')
+    expect(hint.text()).toContain('写回')
+
+    // 切到小节表：删除是持久的，不得显示「尽力而为」提示（契约 rest §2.11.5）
+    await wrapper.find('.ds-dropdown__trigger').trigger('click')
+    const option = wrapper.findAll('.ds-dropdown__item')
+      .find(item => item.text().includes('交易小节'))
+    await option!.trigger('click')
+    await flushAsync()
+
+    expect(wrapper.find('[data-test="data-instruments-delete-hint"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

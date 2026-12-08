@@ -1,15 +1,19 @@
 /**
  * @file data_browser_controller_test.cpp
- * @brief 数据浏览器 REST handler（契约 rest §2.11.2 / §2.11.3）：表清单与行查询的
- *        HTTP 信封、错误码、降级体与值形态。
+ * @brief 数据浏览器 REST handler（契约 rest §2.11.2 / §2.11.3 / §2.11.4）：表清单、行查询
+ *        与删除行的 HTTP 信封、错误码、降级体、admin 权限与值形态。
  *
- * 真 handler 直调 + 捕获响应（与 td_data_controller_test 同型）；库用真 schema 建库。
- * 请求不带 `user_id` attribute：契约 §2.11 的读端点权限由 JWT advice 层保证，handler 内
- * 不得再判权限——用例能直接跑通即证明 handler 没有隐藏的角色检查。
+ * 真 handler 直调 + 捕获响应（与 td_data_controller_test 同型）；库用真 schema 建库，
+ * admin 判定用真 `platform.db`（`Repository::get_user_by_username`）。
+ * 两个读端点对**所有已认证用户**可读（认证由 JWT advice 层保证、handler 内不判权限）：
+ * 用例既覆盖「无 user_id attribute 的读请求仍 200」，也覆盖「普通用户读请求仍 200」——
+ * 证明删除端点的 admin 判断没有泄漏到读端点。
  */
 
 #include "data_browser_controller.h"
+#include "data_browser_delete.h"
 #include "data_browser_query.h"
+#include "repository.h"
 #include "td_market_db_fixture.h"
 #include "td_read_db.h"
 #include "test_temp_dir.h"
@@ -18,8 +22,11 @@
 #include <drogon/HttpResponse.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <sqlite3.h>
 
+#include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -31,24 +38,35 @@ class DataBrowserControllerTest : public ::testing::Test {
 protected:
     std::filesystem::path dir_;
     std::string market_db_path_;
+    std::shared_ptr<Repository> repo_;
     std::shared_ptr<DataBrowserQuery> query_;
+    std::shared_ptr<DataBrowserDelete> deleter_;
     std::shared_ptr<DataBrowserCtrl> ctrl_;
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_data_browser_controller_test");
         std::filesystem::create_directories(dir_);
         market_db_path_ = (dir_ / "market.db").string();
+        // 真 platform.db：删除端点的 admin 判定走 ControllerBase → Repository（契约 §2.11.4）。
+        repo_ = std::make_shared<Repository>(dir_ / "platform.db");
+        repo_->create_user("admin", "Administrator", "admin@test.com", "pass", "admin");
+        repo_->create_user("regular", "Regular User", "reg@test.com", "pass", "user");
         query_ = std::make_shared<DataBrowserQuery>([this]() { return market_db_path_; },
                                                     kTdReadBusyTimeoutMs);
-        ctrl_ = std::make_shared<DataBrowserCtrl>(query_);
+        deleter_ = std::make_shared<DataBrowserDelete>([this]() { return market_db_path_; });
+        rebuild_ctrl();
     }
 
     void TearDown() override {
         ctrl_.reset();
+        deleter_.reset();
         query_.reset();
+        repo_.reset();
         std::error_code ec;
         std::filesystem::remove_all(dir_, ec);
     }
+
+    void rebuild_ctrl() { ctrl_ = std::make_shared<DataBrowserCtrl>(repo_, query_, deleter_); }
 
     void create_db() {
         const std::string error = dztrader::test::create_market_db(market_db_path_);
@@ -70,34 +88,99 @@ protected:
     void use_query(DataBrowserQueryLimits limits) {
         query_ = std::make_shared<DataBrowserQuery>([this]() { return market_db_path_; },
                                                     kTdReadBusyTimeoutMs, limits);
-        ctrl_ = std::make_shared<DataBrowserCtrl>(query_);
+        rebuild_ctrl();
     }
 
+    /// 读请求（GET）；`user` 非空时写入 `user_id` attribute（JWT advice 的等价物）。
     static drogon::HttpRequestPtr request(const std::string& path,
-                                          const std::map<std::string, std::string>& query = {}) {
+                                          const std::map<std::string, std::string>& query = {},
+                                          const std::string& user = {}) {
         auto req = drogon::HttpRequest::newHttpRequest();
         req->setMethod(drogon::Get);
         req->setPath(path);
+        if (!user.empty()) {
+            req->getAttributes()->insert("user_id", user);
+        }
         for (const auto& [key, value] : query) {
             req->setParameter(key, value);
         }
         return req;
     }
 
-    drogon::HttpResponsePtr invoke_tables() {
+    drogon::HttpResponsePtr invoke_tables(const std::string& user = {}) {
         drogon::HttpResponsePtr captured;
-        ctrl_->get_tables(request("/api/data-browser/tables"),
+        ctrl_->get_tables(request("/api/data-browser/tables", {}, user),
                           [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
         return captured;
     }
 
     drogon::HttpResponsePtr invoke_rows(const std::string& table,
-                                        const std::map<std::string, std::string>& query = {}) {
+                                        const std::map<std::string, std::string>& query = {},
+                                        const std::string& user = {}) {
         drogon::HttpResponsePtr captured;
         ctrl_->get_rows(
-            request("/api/data-browser/tables/" + table + "/rows", query),
+            request("/api/data-browser/tables/" + table + "/rows", query, user),
             [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; }, table);
         return captured;
+    }
+
+    /// 删除请求（POST，body 为原始字符串）；`user` 为空 = 不带 `user_id` attribute。
+    static drogon::HttpRequestPtr delete_request(const std::string& table,
+                                                 const std::string& body,
+                                                 const std::string& user) {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->setPath("/api/data-browser/tables/" + table + "/rows/delete");
+        if (!user.empty()) {
+            req->getAttributes()->insert("user_id", user);
+        }
+        req->setBody(body);
+        return req;
+    }
+
+    /// rows 入参构造：`{"rows":[...]}`（契约 rest §2.11.4 的请求体）。
+    static nlohmann::json rows_body(std::initializer_list<nlohmann::json> rows) {
+        return nlohmann::json{{"rows", nlohmann::json(rows)}};
+    }
+
+    drogon::HttpResponsePtr invoke_delete(const std::string& table,
+                                          const nlohmann::json& body,
+                                          const std::string& user = "admin") {
+        return invoke_delete_raw(table, body.dump(), user);
+    }
+
+    drogon::HttpResponsePtr invoke_delete_raw(const std::string& table,
+                                              const std::string& body,
+                                              const std::string& user = "admin") {
+        drogon::HttpResponsePtr captured;
+        ctrl_->post_delete_rows(
+            delete_request(table, body, user),
+            [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; }, table);
+        return captured;
+    }
+
+    /// 库里某表的真实行数（删除成功与否的独立证据，不读响应体）。
+    std::int64_t count_rows(const std::string& table) const {
+        sqlite3* db = nullptr;
+        if (sqlite3_open_v2(market_db_path_.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) !=
+            SQLITE_OK) {
+            sqlite3_close(db);
+            return -1;
+        }
+        const std::string sql = "SELECT COUNT(*) FROM \"" + table + "\"";
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            sqlite3_finalize(stmt);
+            sqlite3_close(db);
+            return -1;
+        }
+        std::int64_t count = -1;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            count = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        return count;
     }
 
     static nlohmann::json body_of(const drogon::HttpResponsePtr& resp) {
@@ -301,6 +384,159 @@ TEST_F(DataBrowserControllerTest, RowsReturnsIntegerValuesForIntegerColumns) {
     ASSERT_EQ(body["items"].size(), 1U);
     EXPECT_TRUE(body["items"][0]["begin_sec"].is_number_integer());
     EXPECT_TRUE(body["items"][0]["key"].is_string());
+}
+
+// ===== POST /api/data-browser/tables/{table}/rows/delete（契约 rest §2.11.4） =====
+
+TEST_F(DataBrowserControllerTest, DeleteRowsAsAdminDeletesSingleRow) {
+    create_db();
+    insert_instrument("inst0001");
+    insert_instrument("inst0002");
+
+    const auto resp =
+        invoke_delete("instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}}}));
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_EQ(body.size(), 1U) << body.dump();
+    EXPECT_EQ(body["deleted"].get<std::int64_t>(), 1);
+    // 响应说删了 1 行，库里也必须真的只剩 1 行。
+    EXPECT_EQ(count_rows("instruments"), 1);
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsAsAdminDeletesBatch) {
+    create_db();
+    insert_instrument("inst0001");
+    insert_instrument("inst0002");
+    insert_instrument("inst0003");
+
+    const auto resp =
+        invoke_delete("instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}},
+                                                nlohmann::json{{"instrument_id", "inst0003"}}}));
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_EQ(body["deleted"].get<std::int64_t>(), 2);
+    EXPECT_EQ(count_rows("instruments"), 1);
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsRejectsRegularUserAndKeepsRows) {
+    create_db();
+    insert_instrument("inst0001");
+    insert_instrument("inst0002");
+
+    const auto resp = invoke_delete(
+        "instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}}}), "regular");
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k403Forbidden);
+    // 契约 rest §2.11.4：403 正文恰为 {"error":"admin required","code":"admin_required"}。
+    const auto body = body_of(resp);
+    EXPECT_EQ(body.size(), 2U) << body.dump();
+    EXPECT_EQ(body.value("error", ""), "admin required");
+    EXPECT_EQ(body.value("code", ""), "admin_required");
+    // 关键：403 必须在执行前拦下——行未被删。
+    EXPECT_EQ(count_rows("instruments"), 2);
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsRejectsMissingUserIdAttribute) {
+    create_db();
+    insert_instrument("inst0001");
+
+    const auto resp =
+        invoke_delete("instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}}}),
+                      /*user=*/{});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k403Forbidden);
+    const auto body = body_of(resp);
+    EXPECT_EQ(body.value("code", ""), "admin_required");
+    EXPECT_EQ(count_rows("instruments"), 1);
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsReturns400Envelopes) {
+    create_db();
+    insert_instrument("inst0001");
+
+    // invalid_table：不在注册表（契约 rest §2.11.4）。
+    const auto invalid_table =
+        invoke_delete("trade_orders", rows_body({nlohmann::json{{"order_id", 1}}}));
+    ASSERT_NE(invalid_table, nullptr);
+    EXPECT_EQ(invalid_table->getStatusCode(), drogon::k400BadRequest);
+    const auto table_body = body_of(invalid_table);
+    EXPECT_EQ(table_body.value("error", ""), "invalid table");
+    EXPECT_EQ(table_body.value("code", ""), "invalid_table");
+
+    // invalid_rows：rows 空数组。
+    const auto invalid_rows = invoke_delete_raw("instruments", R"({"rows":[]})");
+    ASSERT_NE(invalid_rows, nullptr);
+    EXPECT_EQ(invalid_rows->getStatusCode(), drogon::k400BadRequest);
+    const auto rows_body_json = body_of(invalid_rows);
+    EXPECT_EQ(rows_body_json.value("error", ""), "invalid rows");
+    EXPECT_EQ(rows_body_json.value("code", ""), "invalid_rows");
+
+    // too_many_rows：单次超过 1,000 行。
+    nlohmann::json rows = nlohmann::json::array();
+    for (int i = 0; i < kDataBrowserDeleteMaxRows + 1; ++i) {
+        rows.push_back(nlohmann::json{{"instrument_id", "inst0001"}});
+    }
+    const auto too_many = invoke_delete("instruments", {{"rows", rows}});
+    ASSERT_NE(too_many, nullptr);
+    EXPECT_EQ(too_many->getStatusCode(), drogon::k400BadRequest);
+    const auto too_many_body = body_of(too_many);
+    EXPECT_EQ(too_many_body.value("error", ""), "too many rows, split into batches");
+    EXPECT_EQ(too_many_body.value("code", ""), "too_many_rows");
+    // 三个 400 都没有执行删除。
+    EXPECT_EQ(count_rows("instruments"), 1);
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsReturns503WithoutDegradedBody) {
+    // 不建库：行情库不可用 → 503 `{error,code,reason}`，**不是**降级体（契约 §2.11.4）。
+    const auto resp =
+        invoke_delete("instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}}}));
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k503ServiceUnavailable);
+    const auto body = body_of(resp);
+    EXPECT_EQ(body.value("error", ""), "market db unavailable");
+    EXPECT_EQ(body.value("code", ""), "store_unavailable");
+    EXPECT_EQ(body.value("reason", ""), kTdMarketReasonNotFound);
+    EXPECT_FALSE(body.contains("available"));
+    EXPECT_FALSE(body.contains("items"));
+    EXPECT_EQ(body.size(), 3U) << body.dump();
+}
+
+TEST_F(DataBrowserControllerTest, DeleteRowsReturns500WhenDeleteFails) {
+    create_db();
+    insert_instrument("inst0001");
+    // 注册表内的表在库里缺失：DELETE prepare 失败 = 真错误 500（不是降级、不是 503）。
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, "DROP TABLE instruments").empty());
+
+    const auto resp =
+        invoke_delete("instruments", rows_body({nlohmann::json{{"instrument_id", "inst0001"}}}));
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k500InternalServerError);
+    const auto body = body_of(resp);
+    EXPECT_EQ(body.value("error", ""), "delete failed");
+    EXPECT_EQ(body.value("code", ""), "delete_failed");
+    EXPECT_FALSE(body.contains("available"));
+}
+
+TEST_F(DataBrowserControllerTest, ReadEndpointsRemainAccessibleForRegularUser) {
+    create_db();
+    insert_instrument("inst0001");
+
+    // 普通用户（带 user_id attribute）读端点照常 200：删除端点的 admin 判断不得渗到读端点。
+    const auto tables = invoke_tables("regular");
+    ASSERT_NE(tables, nullptr);
+    EXPECT_EQ(tables->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(body_of(tables)["tables"].size(), 4U);
+
+    const auto rows = invoke_rows("instruments", {}, "regular");
+    ASSERT_NE(rows, nullptr);
+    EXPECT_EQ(rows->getStatusCode(), drogon::k200OK);
+    EXPECT_TRUE(body_of(rows).value("available", false));
+
+    // 无 user_id attribute 的读请求同样 200（认证在 JWT advice 层，handler 不判权限）。
+    EXPECT_EQ(invoke_tables()->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(invoke_rows("instruments")->getStatusCode(), drogon::k200OK);
 }
 
 }  // namespace
