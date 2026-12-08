@@ -27,8 +27,9 @@
 
 namespace dztrader::test {
 
-// dzweb 生产链接不引入 dzmarketstore（只读库，不需要建库/声明门面）：行情库只读版本常量
-// 与建库单源声明不一致时本文件编不过，而不是运行时静默降级（与交易库同一条守卫）。
+// 行情库只读版本常量与建库单源声明不一致时本文件编不过，而不是运行时静默降级（与交易库
+// 同一条守卫）。#698 起 dzweb 生产链接已引入 dzmarketstore（数据浏览器注册表读表声明），
+// 但只读版本常量仍在 `td_read_db.h` 独立声明，本守卫继续按「声明漂移即编译失败」生效。
 static_assert(dztrader::webui::kTdMarketReadSchemaVersion ==
                   dztrader::marketstore::kMarketSchemaVersion,
               "dzweb market read schema version drifted from marketstore::kMarketSchemaVersion");

@@ -1,0 +1,126 @@
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { ApiError } from '../client'
+import { DATA_BROWSER_PAGE_SIZE, dataBrowserApi } from '../dataBrowser'
+import type { DataBrowserRowsAvailable, DataBrowserTable } from '@/types/dataBrowser'
+
+// 数据浏览器端点的**路径 / query 编码 / 响应解析 / 非 2xx**（契约 rest §2.11）：
+// 表清单 = GET /api/data-browser/tables；行查询 = GET /api/data-browser/tables/{table}/rows。
+// 这里只断言可观察的请求与解析结果，不 mock 业务层（store/view 行为由各自用例覆盖）。
+describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 打桩 fetch 并返回 spy；默认 200 JSON */
+  function stubFetch(body: unknown, status = 200): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  const instrumentsTable: DataBrowserTable = {
+    name: 'instruments',
+    label: '合约信息',
+    deletable: true,
+    empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
+    columns: [
+      { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
+      { name: 'contract_size', type: 'real', primary_key: false, not_null: true },
+    ],
+  }
+
+  it('tables 打 GET /api/data-browser/tables（无请求参数）', async () => {
+    const fetchMock = stubFetch({ tables: [instrumentsTable] })
+
+    const result = await dataBrowserApi.tables()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/data-browser/tables')
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBeUndefined()  // GET 不显式写 method
+    // 响应原样解析：注册表字段（含列元数据与可选 empty_hint）一个不少
+    expect(result.tables).toHaveLength(1)
+    expect(result.tables[0].label).toBe('合约信息')
+    expect(result.tables[0].empty_hint).toContain('sync_instruments')
+    expect(result.tables[0].columns.map(column => column.name))
+      .toEqual(['instrument_id', 'contract_size'])
+    expect(result.tables[0].columns[0]).toMatchObject({
+      type: 'text',
+      primary_key: true,
+      not_null: true,
+    })
+  })
+
+  it('rows 打 GET /api/data-browser/tables/{table}/rows，table 进路径且被编码', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({ table: 'a b&c', offset: 0, limit: 1 })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0])
+      .toBe(`/api/data-browser/tables/${encodeURIComponent('a b&c')}/rows?offset=0&limit=1`)
+  })
+
+  it('rows 的 offset/limit 编码（深翻页位置原样发出，不做静默钳制）', async () => {
+    const fetchMock = stubFetch({ available: true, total: 29816, items: [] })
+
+    await dataBrowserApi.rows({ table: 'instruments', offset: 29800, limit: 50 })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/data-browser/tables/instruments/rows?offset=29800&limit=50')
+  })
+
+  it('rows 缺省参数 = offset 0 / 契约默认页大小', async () => {
+    const fetchMock = stubFetch({ available: true, total: 0, items: [] })
+
+    await dataBrowserApi.rows({ table: 'instruments' })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe(`/api/data-browser/tables/instruments/rows?offset=0&limit=${DATA_BROWSER_PAGE_SIZE}`)
+  })
+
+  it('rows 解析可用响应：total 与 items（NULL 保持 null）', async () => {
+    stubFetch({
+      available: true,
+      total: 2,
+      items: [
+        { instrument_id: 'rb2601', contract_size: 10 },
+        { instrument_id: null, contract_size: 0 },
+      ],
+    })
+
+    const result = await dataBrowserApi.rows({ table: 'instruments' })
+
+    expect(result.available).toBe(true)
+    const available = result as DataBrowserRowsAvailable
+    expect(available.total).toBe(2)
+    expect(available.items[1].instrument_id).toBeNull()
+  })
+
+  it('rows 解析降级响应：available:false 只带 reason（不是 5xx，不抛错）', async () => {
+    stubFetch({ available: false, reason: 'busy' })
+
+    const result = await dataBrowserApi.rows({ table: 'instruments' })
+
+    expect(result).toEqual({ available: false, reason: 'busy' })
+  })
+
+  it('非 2xx 抛 ApiError，并保留服务端 code（如 invalid_table）', async () => {
+    stubFetch({ error: 'invalid table', code: 'invalid_table' }, 400)
+
+    const error = await dataBrowserApi.rows({ table: 'nope' }).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(400)
+    expect((error as ApiError).body).toEqual({ error: 'invalid table', code: 'invalid_table' })
+  })
+
+  it('tables 服务端 500 同样抛 ApiError（不是降级体）', async () => {
+    stubFetch({ error: 'internal error' }, 500)
+
+    await expect(dataBrowserApi.tables()).rejects.toBeInstanceOf(ApiError)
+  })
+})

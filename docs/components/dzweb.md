@@ -83,7 +83,7 @@ dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[AD
 |---|---|---|---|
 | 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像） | dzweb（`db_init.cpp` 的 `run_schema`） |
 | 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金四表） | master 启动期 |
-| 行情库 | `db/market.db` | **只读**（取 `price_tick`） | master 启动期 |
+| 行情库 | `db/market.db` | **只读**（取 `price_tick`；数据浏览器整表只读直查，#698） | master 启动期 |
 | 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
 
 ### 平台库（platform.db）建库
@@ -102,6 +102,27 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 **dzweb 不建交易库与行情库**：两个库都由 master 启动期统一建库、且只有 master 能「版本不符就改名重建」
 （ADR 0073 决策 4）。dzweb 只探测、按各自降级语义处理，**不得自行改名重建**——它是多读者之一，改名会让其他进程
 持有旧 inode（裂脑）。
+
+## 数据浏览（#698，契约 rest §2.11）
+
+`/data` 页的只读数据浏览器：**可浏览表注册表**驱动，直查行情库四张平台自有表（`instruments` +
+`trading_sessions` / `trading_session_segments` / `auction_windows`），不新增任何帧。
+
+- **注册表**（`apps/webui/data_browser_registry.{h,cpp}`）：表名 / 中文标签 / `deletable` / 空态文案在
+  dzweb 声明一次；**列元数据不抄写**，直接取 `marketstore::instruments_schema()` 与
+  `marketstore::trading_session_schemas()` 的 `dbschema::ColumnSchema` 声明（列序 = 声明序，含平台内部列），
+  主键标记用 `dbschema::business_key_columns()`。不用 `PRAGMA table_info` 反射——前端零硬编码表名与列清单。
+  为此 `dzweb_obj` **PRIVATE** 链接 `dzmarketstore`（只取声明与类型，不调用建库门面）。
+- **两个 GET 端点**（`GET /api/data-browser/tables`、`GET /api/data-browser/tables/{table}/rows`）：
+  任意已认证用户（认证在 JWT advice 层）。行查询每请求独立只读连接，复用
+  `td_read_db.{h,cpp}` 的 `TdReadConnection::open_market`（200 ms busy 档 + `user_version` 校验 +
+  `not_found` / `schema_mismatch` / `open_failed` / `busy` 原因码），库不可用回 200
+  `{"available":false,"reason":...}`，与「表为空」（`available:true,total:0`）严格区分。
+- **OFFSET 深翻页是本节例外**（契约 rest §2.11.1）：行号由前端滚动条映射 `total` 行号，
+  允许 `LIMIT/OFFSET`；深翻页护栏（`total > 100,000 && 100,000 ≤ offset < total` → 400
+  `deep_offset_forbidden`）与 5 s 查询中止（504 `query_timeout`）已就位，今天量级永不触发。
+- **本票范围**：只读，仅 `offset` / `limit`（`sort` / `dir` / `filters` 出现即 400，留给 #699）；
+  删除端点属 #700（届时 dzweb 才成为 `market.db` 的第三个写入者，ADR 0078）。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 

@@ -40,7 +40,7 @@ describe('Sidebar 导航「开发中」标识（#207 C4）', () => {
     setActivePinia(createPinia())
   })
 
-  it('占位页导航项带「开发中」标签，已实现页面不带（含 #251 /trading、#587 /risk）', async () => {
+  it('占位页导航项带「开发中」标签，已实现页面不带（含 #251 /trading、#587 /risk、#698 /data）', async () => {
     const wrapper = await mountSidebar()
 
     // 每个导航项一个 .nav-link；按文案定位，避免依赖顺序
@@ -50,13 +50,13 @@ describe('Sidebar 导航「开发中」标识（#207 C4）', () => {
       return link!
     }
 
-    // 占位页（#207 C4）：仍带「开发中」标签（/risk 已于 #587 交付，见下方反向断言）
-    for (const label of ['策略管理', '数据管理', '结算']) {
+    // 占位页（#207 C4）：仍带「开发中」标签（/trading、/risk、/data 已交付，见下方反向断言）
+    for (const label of ['策略管理', '结算']) {
       const tag = navByLabel(label).find('[data-test="nav-wip-tag"]')
       expect(tag.exists(), `${label} 缺「开发中」标签`).toBe(true)
       expect(tag.text()).toBe('开发中')
     }
-    for (const label of ['仪表盘', '行情源', '交易账户', '交易数据', '日志', '资源监控', '访问控制', '系统设置']) {
+    for (const label of ['仪表盘', '行情源', '交易账户', '交易数据', '数据管理', '日志', '资源监控', '访问控制', '系统设置']) {
       expect(navByLabel(label).find('[data-test="nav-wip-tag"]').exists(), `${label} 不应有标签`).toBe(false)
     }
     // 仍可点入：标签只是标识，不改变 link 目标（路由未安装时 router-link 保留 to 属性）
@@ -76,6 +76,15 @@ describe('Sidebar 导航「开发中」标识（#207 C4）', () => {
     const wrapper = await mountSidebar()
     const link = wrapper.findAll('.nav-link').find(l => l.text().includes('风控'))
     expect(link, '缺少导航项 风控').toBeTruthy()
+    expect(link!.find('[data-test="nav-wip-tag"]').exists()).toBe(false)
+  })
+
+  it('/data（数据管理）已交付真实页面：导航项不得带「开发中」标签（#698）', async () => {
+    // #698：数据浏览器页替换 PlaceholderView 后，导航上不能残留「开发中」（反向断言，
+    // 防止只断言「其它占位页带标签」的单边覆盖）
+    const wrapper = await mountSidebar()
+    const link = wrapper.findAll('.nav-link').find(l => l.text().includes('数据管理'))
+    expect(link, '缺少导航项 数据管理').toBeTruthy()
     expect(link!.find('[data-test="nav-wip-tag"]').exists()).toBe(false)
   })
 })
