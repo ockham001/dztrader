@@ -43,15 +43,35 @@
 
 ## 用法
 
+    # JS/TS（默认，行为与 #684 之前完全一致）
     python3 scripts/mutation_probe.py <源文件> --test <测试文件> [--max N] [--baseline]
 
+    # C++（#684）
+    python3 scripts/mutation_probe.py <源文件> --lang cpp --target <cmake-target> \\
+        [--build-dir <dir>] [--max N] [--baseline]
+
 `--baseline` 先确认基线是绿的：基线不绿时任何「变异存活」都没有意义（本来就红）。
+
+### C++ 分支怎么做到「不改工作区」
+
+JS 分支是**就地改文件再还原**（`_restore_source` + 信号守卫）。这条路在 C++ 侧不可
+用，#678 实测过后果：备份放 `/tmp`，跨 bash 调用丢失，只能靠 git 恢复；变异让测试
+**挂死**而不是失败。C++ 分支因此**完全不碰工作区**：
+
+1. 变异写进 `<repo>/.cache/mutation/<hash>/` 下的**副本**（仓内、跨调用可见）
+2. 从 `build/.../compile_commands.json` 取该 TU 的真实编译命令，`-o` 指向副本目录，
+   并在 `-I` 最前面插入副本目录对应的 include 前缀（变异的是头文件时靠它优先命中）
+3. 从 `ninja -t commands <target>` 取链接/归档边，把被变异对象换成本地副本后重链到
+   `<hash>/<target>`，跑它
+4. 头文件变异只重编**该 target 内**受影响的 TU（`ninja -t deps` 的依赖图），不是全仓
+
+跑完 `git status --porcelain` 为空由本脚本自己断言（AC4），不留「应该没改」的口头承诺。
 
 ## 退出码
 
     0 = 探测完成（**不代表测试够好**，结论在读输出）
     2 = 参数/环境错误，或基线测试不绿
-    3 = node/npm 不可用
+    3 = node/npm 不可用（JS 分支）／cmake、ninja 或 build 树不可用（C++ 分支）
 
 ## 已知局限（写在这里，免得被当成完备工具）
 
@@ -64,13 +84,21 @@
 - 算子覆盖面窄：抓不到「实现逻辑与需求反向但测试也反向」这类（#557 的 D2 就是：测试
   断言了文案里的 `0 手`，而 0 本身就是错的——变异救不了错的 oracle）。
 - 每个变异跑一次全量测试文件，代价 = 变异数 × 测试耗时。用 `--max` 控制。
+- C++ 分支的算子**按行**选点，跳过单行语句/块删除之外的语法定界（跨行的 if 条件、
+  宏展开体、模板特化不选）。它找的是「这个判定有没有人管」，不是完备的变异生成器。
+- C++ 分支只支持**单文件**变异（一次一个 TU 或一个头）：头文件变异会让多个 TU 重编，
+  但仍只针对 `--target` 这一个测试目标。
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
+import json
+import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -80,13 +108,22 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FE_DIR = REPO_ROOT / "apps" / "webui" / "frontend"
-
-
 @dataclass(frozen=True)
 class Mutation:
     """一处可变异点：原文片段 → 变异片段。"""
 
     lineno: int
+    original: str
+    mutated: str
+    kind: str
+
+
+@dataclass(frozen=True)
+class RangeMutation:
+    """C++ 侧的可变异点：按**行跨度**替换（删语句/删块要吃掉多行，不能只换一行）。"""
+
+    start_line: int
+    end_line: int
     original: str
     mutated: str
     kind: str
@@ -221,6 +258,504 @@ def find_mutations(source: str) -> list[Mutation]:
     return cleaned
 
 
+# ============================================================
+# C++ 变异选点（#684）
+# ============================================================
+# 设计约束与 JS 侧同源：**只选「改了就该有测试变红」的位置**。C++ 比 TS 更宽容
+# （类型在运行时不在），但噪声面也不同：字符串字面量里满是对数文案、预处理行不可变异、
+# 单行 `int x = 1;` 删掉就是编译错误。三条都在下面各有一条判据与对应的回归用例。
+
+# 预处理行整个不参与：`#if FOO > 0` 里的 `>` 不是运行时判定（而且删掉会把代码改坏）。
+_PREPROCESSOR = re.compile(r"^\s*#")
+
+# 比较运算符翻转。**顺序有意义**：先长后短，否则 `>=` 会被 `>` 的规则先吃掉。
+# C++ 侧少了 `===`/`!==`：那在 C++ 里不是合法运算符，选出来只会产生编译错误。
+CPP_COMPARISON_FLIPS = [
+    (">=", ">"), (">", ">="),
+    ("<=", "<"), ("<", "<="),
+    ("!=", "=="), ("==", "!="),
+]
+
+# 单行注释 / 块注释标记：行内出现即不选比较符与布尔字面量（`// if (x >= 1) ...`）。
+_COMMENT = re.compile(r"//|/\*")
+
+# 块注释区间：`/* ... */` 里的内容不参与选点（可能跨行）。用行号集合表示。
+_BLOCK_COMMENT_SPAN = re.compile(r"/\*.*?\*/", re.DOTALL)
+
+# 独立的 `if (...) { <单条语句>; }` 块：整块删除是 C++ 侧**最有判别力**的算子——
+# #682 实测删掉 sysmon 的 `create_directories` 后 **24 个用例仍全绿**，正是这类
+# 「守卫删了没人管」的缺陷。
+#
+# 块体限定为**单条语句**，两种形态都收：
+#   - `throw ...;`（守卫的经典形态：参数校验、状态校验）
+#   - 一条调用语句（`fail_write(stream.rdstate());`、`create_directories(p, ec);`）
+# 更复杂的函数体删掉后多半是编译错误或语义等价，会污染信号，故意不选。
+_GUARDED_BLOCK = re.compile(
+    r"^(?P<indent>\s*)if\s*\((?P<cond>[^{}]*)\)\s*\{\s*\n"
+    r"(?P<body>\s*(?:throw\s+)?[^{}]*?;\s*)\n"
+    r"\s*\}\s*$",
+    re.MULTILINE,
+)
+
+# 块体必须是「throw 或单条调用」——用来挡掉 `if (x) { a(); b(); }` 这类多语句块。
+_BLOCK_BODY = re.compile(
+    r"^\s*(?:throw\b[^{}]*|(?:[A-Za-z_]\w*(?:::|\.|->))*[A-Za-z_]\w*\s*\([^{};]*\))\s*;\s*$"
+)
+
+# 可删的独立语句：以 `return` 开头的单行语句（`return X;` / `return;`）。
+# **不含声明**（`const int k = 1;`）：删了后续引用会变成编译错误，那不是行为变异。
+# **不含裸布尔字面量**（`return true;`）：那种行由 bool-flip 表达同一处判定，
+# 且删掉非 void 函数的 return 会被 -Werror=return-type 打成编译错误。
+_DELETABLE_RETURN = re.compile(r"^(?P<indent>\s*)return\b(?P<rest>[^{};]*);\s*$")
+_LITERAL_RETURN = re.compile(r"^\s*return\s+(?:true|false)\s*;\s*$")
+
+# 单行**调用语句**删除（`std::filesystem::create_directories(parent, ec);`）。
+#
+# 这是本票最想要的那个算子：#682 实测删掉 sysmon 的 `create_directories` 后
+# **24 个用例仍全绿**——「守卫/副作用被删了没人管」正是回归测试最容易漏的形态，
+# 而 `if (...) { throw ...; }` 的块删除抓不到它（那条语句不在 throw 块里）。
+#
+# 判据（宁可少选，不要选出声明）：
+#   - 整行就是一条语句（`;` 结尾、无 `{}`、无 `=`——排掉赋值与带初始化的声明）
+#   - 以调用形态结尾：`<...>(...);`，括号前的名字前面紧邻 `::` / `.` / `->`
+#     （`create_directories`）或该行以单个名字开头（自由函数调用）
+# `Foo bar(1);`（构造式声明）会被最后一条挡不住，但猜错只会变成编译失败 → 跳过，
+# 不计入分母——失败方向是安全的。
+_CALL_STATEMENT = re.compile(
+    r"^(?P<indent>\s*)(?P<callee>(?:[A-Za-z_]\w*(?:::|\.|->))*[A-Za-z_]\w*)\s*"
+    r"\((?P<args>[^{};]*)\)\s*;\s*$"
+)
+_CALL_QUALIFIED = re.compile(r"(?:::|\.|->)\s*$")
+
+# 前置 `!` 的增删：`if (!ready)` ↔ `if (ready)`。只认「判定括号 / return 之后**整段
+# 表达式就是这一个操作数**」的形态，避免两种垃圾候选：
+#   - `if (n != 0)` → `if (!n != 0)`：表达式里有比较符时，`!` 只作用于左侧操作数，
+#     语义变成「取反 n 再比 0」，既不是原判定的取反、也几乎总是编译警告/错误。
+#   - `return p != nullptr` → `return !p != nullptr`：同上。
+# 判据是「操作数之后行内不能再有运算符」——见 `_bang_is_whole_expression`。
+_BANG_ANCHORS = re.compile(
+    r"(?:\bif\s*\(|\bwhile\s*\(|\breturn)\s*(?P<bang>!?)\s*"
+    r"(?P<expr>[A-Za-z_]\w*(?:\s*\([^()]*\))?(?:\s*\.\s*\w+)*|\([^()]*\))"
+)
+
+# 操作数之后若紧跟这些符号，说明它只是更长表达式的一部分（不是整个判定/返回值）
+_EXPR_CONTINUATION = re.compile(r"^\s*(?:[=!<>+\-*/%&|^]|&&|\|\||\?|,|\.|->)")
+
+# 模板实参 / 模板形参位置：那里的 `>` 是**闭合尖括号**，不是比较运算符。
+# 翻它得到 `std::array<const char*, 5>= kX = {`（`>` + `=` 拼成 `>=`），
+# 编译失败被跳过；虽然不计入分母（安全方向），但每处都白花一次 10 s 级编译。
+# 与 JS 侧 `is_type_position` 同源判据：行内出现模板参数表特征就不选比较符。
+_TEMPLATE_POSITION = re.compile(
+    r"\b(?:std::)?(?:array|vector|map|set|pair|tuple|optional|unique_ptr|shared_ptr|"
+    r"function|variant|basic_string|span|string_view|chrono)\s*<"
+    r"|\b(?:template|typename)\b"
+    # 显式模板实参调用 `cfg.get<T>()` / `make_unique<T>(...)`：`>` 紧跟 `(` 或 `::`
+    r"|>\s*(?:\(|::)"
+    # 模板类型后接变量名 / 引用符 / 赋值（`std::array<int, 5> kX = ...`、
+    # `const std::vector<T>& keys`）——注意这里同时覆盖「闭合尖括号 + 空格 + 标识符」
+    r"|>\s*(?:[&*]\s*)?[A-Za-z_]\w*\s*(?:[=;({]|$)"
+)
+
+
+def _bang_is_whole_expression(after_operand: str) -> bool:
+    """`!` 前的操作数之后是否就到判定的结尾（而不是更长表达式的一段）。
+
+    合法结尾三种：`if (...) {` / `while (...) {` 的 `)`、`return x;` 的 `;`、
+    以及行内 `&&`/`||`/`?` 之外的纯空白。判据用「反例黑名单」而非正例白名单：
+    `_EXPR_CONTINUATION` 命中即说明后面还有运算符，这个 `!` 不是整体取反。
+    """
+    stripped = after_operand.strip()
+    if not stripped:
+        return True
+    if stripped[0] in ");":
+        return True
+    return not _EXPR_CONTINUATION.match(after_operand)
+
+
+def _stop_comment_lines(source: str) -> set[int]:
+    """块注释覆盖的行号集合（1-based）。"""
+    covered: set[int] = set()
+    for match in _BLOCK_COMMENT_SPAN.finditer(source):
+        first = source.count("\n", 0, match.start()) + 1
+        last = source.count("\n", 0, match.end()) + 1
+        covered.update(range(first, last + 1))
+    return covered
+
+
+def find_cpp_mutations(source: str) -> list[RangeMutation]:
+    """确定性枚举 C++ 可变异点（同一输入永远同样顺序、同样集合）。
+
+    算子：
+      - `cmp A->B`：比较运算符翻转（每个判定行取第一处）
+      - `bool-flip`：`true` ↔ `false`
+      - `delete-block`：`if (...) { throw ...; }` 整块删除
+      - `delete-stmt`：单行 `return X;` 删除
+      - `delete-call`：单行调用语句删除（`create_directories(parent, ec);`）
+      - `negate`：判定括号 / return 后的前置 `!` 增删
+
+    **一行可以出多个候选**（与 JS 侧一致）：`return p != nullptr;` 既值得删整句、
+    也值得翻运算符，两种缺陷形态不同。变异的绝对数由 `--max` 兜住。
+    """
+    out: list[RangeMutation] = []
+    lines = source.splitlines()
+    comment_lines = _stop_comment_lines(source)
+
+    # 先选块级候选（delete-block），并记下它们吃掉的行——块内不再出单行候选，
+    # 否则两个候选会互相打断（先删块再翻块里的运算符 = 无效变异）。
+    block_covered: set[int] = set()
+    for match in _GUARDED_BLOCK.finditer(source):
+        if not _BLOCK_BODY.match(match.group("body")):
+            # 多语句块 / 不像单条语句的块体：删掉多半是编译错误或等价变异，不选
+            continue
+        first = source.count("\n", 0, match.start()) + 1
+        last = first + match.group(0).count("\n")
+        indent = match.group("indent")
+        # 变异后原地留一行注释占位。注意：多行块被压成一行，**其后的行号会前移**
+        # （人对着原文件读行号时以 `start_line` 为准）。
+        replacement = f"{indent}// MUTANT: guarded block removed"
+        out.append(RangeMutation(first, last, match.group(0), replacement, "delete-block"))
+        block_covered.update(range(first, last + 1))
+
+    for idx, line in enumerate(lines, start=1):
+        if idx in block_covered or idx in comment_lines:
+            continue
+        stripped = line.strip()
+        if not stripped or _PREPROCESSOR.match(line):
+            continue
+        if _COMMENT.search(line):
+            # 行内有注释：保守整行跳过（注释里的符号最容易造成等价变异）
+            continue
+        # 行内有字符串字面量时，比较符/布尔字面量可能是文案内容（`"a >= b"`）。
+        # 只在第一个引号**之前**的代码段里选点，尾部原样拼回。
+        code_part = line.split('"', 1)[0]
+        tail = line[len(code_part):]
+
+        # 1) delete-stmt：单行 return 删除（裸布尔字面量除外，见 _LITERAL_RETURN）
+        if _DELETABLE_RETURN.match(line) and not _LITERAL_RETURN.match(line):
+            indent = _DELETABLE_RETURN.match(line).group("indent")
+            out.append(RangeMutation(
+                idx, idx, line, f"{indent}// MUTANT: statement removed", "delete-stmt",
+            ))
+        else:
+            # 1b) delete-call：单行调用语句删除（`create_directories(parent, ec);`）。
+            #   与 `=` 同行的一律排除：那可能是带初始化的声明，删了是编译错误。
+            m_call = _CALL_STATEMENT.match(line)
+            if m_call and "=" not in m_call.group("callee") and "=" not in line:
+                out.append(RangeMutation(
+                    idx, idx, line,
+                    f"{m_call.group('indent')}// MUTANT: call removed", "delete-call",
+                ))
+
+        # 2) negate：`if (` / `while (` / `return` 后的前置 `!` 增删
+        m_bang = _BANG_ANCHORS.search(code_part)
+        if m_bang and m_bang.group("expr") and m_bang.group("expr") not in ("true", "false"):
+            after_operand = code_part[m_bang.end("expr"):]
+            # 操作数之后必须就到判定括号 / 语句结尾——否则它只是更长表达式的一段
+            if _bang_is_whole_expression(after_operand):
+                if m_bang.group("bang"):
+                    new_code = code_part[:m_bang.start("bang")] + code_part[m_bang.end("bang"):]
+                else:
+                    new_code = (code_part[:m_bang.start("expr")] + "!"
+                                + code_part[m_bang.start("expr"):])
+                if new_code != code_part:
+                    out.append(RangeMutation(idx, idx, line, new_code + tail, "negate"))
+
+        # 3) bool-flip：行内含 true/false 字面量（判定位置的）。
+        #    只认独立单词，避免 `true_value` / `is_true()` 之类被改。
+        flipped_bool = None
+        for lit, flipped in (("true", "false"), ("false", "true")):
+            if re.search(rf"(?<![\w]){lit}(?![\w])", code_part):
+                flipped_bool = re.sub(rf"(?<![\w]){lit}(?![\w])", flipped, code_part, count=1)
+                break
+        if flipped_bool is not None:
+            out.append(RangeMutation(idx, idx, line, flipped_bool + tail, "bool-flip"))
+
+        # 4) cmp：比较运算符翻转（每行只取第一处，控制变异总数）
+        #    模板实参/形参位置不选：那里的 `>` 是闭合尖括号，翻它必编译失败。
+        if _TEMPLATE_POSITION.search(code_part):
+            continue
+        for op, flip in CPP_COMPARISON_FLIPS:
+            pos = _find_operator(code_part, op)
+            if pos < 0:
+                continue
+            # 跳过模板/指针噪声：`->`（成员访问）、`>>`（嵌套模板实参闭合）、
+            # `<<`（流与移位）都不是比较符，翻它们是语法错误而非行为变异。
+            if op == ">" and pos > 0 and code_part[pos - 1] == "-":
+                continue
+            if op == ">" and pos + 1 < len(code_part) and code_part[pos + 1] == ">":
+                continue
+            if op == "<" and pos + 1 < len(code_part) and code_part[pos + 1] == "<":
+                continue
+            out.append(RangeMutation(
+                idx, idx, line,
+                code_part[:pos] + flip + code_part[pos + len(op):] + tail,
+                f"cmp {op}->{flip}",
+            ))
+            break
+    return _prioritize_by_operator_value(out)
+
+
+# 算子按**判别力**排序，不按文件顺序。理由：`--max` 默认 15，而一个中等文件有 30+
+# 候选，跑到的候选就是「探针实际回答了什么」。#684 审查实测：`atomic_file.h` 的
+# `stream.close();` 删除（正是 AC8 要验的那处）在文件顺序里排第 20，默认 `--max`
+# 根本跑不到——结论看起来是「都验过了」，实际上最有价值的一条没跑。
+#
+# 顺序依据（前面的最容易被测试漏掉，因此最该先跑）：
+#   1. delete-block  守卫/副作用整块被删——#682 的 24 例全绿就是这一类，最隐蔽
+#   2. delete-call   单条副作用语句被删（`create_directories` / `close`），同上
+#   3. delete-stmt   单行 return 被删
+#   4. cmp / negate  判定翻反——最常见，测试通常也能抓到，判别力信息量最低
+#                      但仍排在 bool-flip 前：`!= 0` ↔ `== 0` 这类是真判定
+#   5. bool-flip     `true` ↔ `false`，多数是等价的默认值，噪音率最高
+_OPERATOR_RANK = {
+    "delete-block": 0,
+    "delete-call": 1,
+    "delete-stmt": 2,
+    "cmp": 3,
+    "negate": 4,
+    "bool-flip": 5,
+}
+
+
+def _prioritize_by_operator_value(mutations: list[RangeMutation]) -> list[RangeMutation]:
+    """按算子判别力排序（同算子内保持文件顺序，保证确定性）。
+
+    `sorted` 是稳定排序：同一算子内仍按出现顺序，所以同一输入的枚举结果完全确定
+    （`find_cpp_mutations` 的契约，有回归用例钉住）。
+    """
+    return sorted(mutations, key=lambda m: (_OPERATOR_RANK.get(m.kind.split()[0], 99),
+                                            m.start_line))
+
+
+def _find_operator(code_part: str, op: str) -> int:
+    """在代码段里找 `op` 的位置，返回首个**非相邻多字符运算符**命中的下标。"""
+    start = 0
+    while True:
+        pos = code_part.find(op, start)
+        if pos < 0:
+            return -1
+        after = code_part[pos + len(op)] if pos + len(op) < len(code_part) else ""
+        # `>=` 是 `>` + `=` 的组合：找裸 `>` 时若紧跟 `=`，该处的真运算符是 `>=`，跳过
+        if op in (">", "<") and after == "=":
+            start = pos + 1
+            continue
+        return pos
+
+
+def apply_cpp_mutation(source: str, mutation: RangeMutation) -> str:
+    """把 RangeMutation 落到源码文本上（按 `[start_line, end_line]` 跨度替换）。
+
+    单行变异（cmp/bool-flip/negate/delete-stmt/delete-call）不改行数；
+    `delete-block` 把多行块压成一行，其后的行号会前移——`RangeMutation` 记录的是
+    **原文件**的行号，报告一律用那个，不回读变异后的文本。
+    """
+    lines = source.splitlines(keepends=True)
+    if not 1 <= mutation.start_line <= len(lines):
+        raise ValueError(f"mutation line out of range: {mutation.start_line}")
+    newline = "\n" if lines[mutation.start_line - 1].endswith("\n") else ""
+    replacement = mutation.mutated + newline
+    replaced = lines[: mutation.start_line - 1] + [replacement] + lines[mutation.end_line:]
+    return "".join(replaced)
+
+
+# ============================================================
+# C++ 运行器：从构建图取命令、在副本上重编重链（#684）
+# ============================================================
+# **为什么不改工作区**：JS 分支是「就地改文件 + 信号守卫还原」。C++ 侧那次（#678）
+# 实测的失败形态是备份放 `/tmp`、跨调用丢失 + 测试挂死后文件留在半变异状态。这里改成
+# 「只编译副本」，工作区从头到尾没被写过——AC4 的 `git status --porcelain` 为空因此是
+# 结构保证，不是承诺。
+
+# `ninja -t commands` 输出的复合边：CMake 把 `rm -f libx.a && ar qc ... && :` 写成
+# 一条 shell 串，直接执行会绕过我们的改写。按 `&&` 拆开逐段判定。
+_EDGE_SEPARATOR = " && "
+
+# 归档命令的识别：可执行文件名是 `ar`（`/usr/bin/ar`、`ar`、llvm-ar），后跟 `qc`/`rc`。
+# 只按 basename 判，不匹配 `argv[1]`——参数列表里的 `ar` 字样（路径片段）不能触发。
+_AR_COMMAND = re.compile(r"^(?:llvm-)?ar$")
+
+# 编译缓存 launcher（`setup.sh` 把 ccache 写进了 CMakeCache 的编译器 launcher）。
+# shadow 编译**剥掉它**：`CCACHE_DIR` 是每个进程的环境变量、不持久（见
+# scripts/ccache-env.sh 的说明），探针不替调用者猜缓存目录；而且变异体的编译结果
+# 每次都不相同、命中率≈0，缓存对它没有收益，只有「Read-only file system」这类
+# 与探测无关的失败面。
+_COMPILER_LAUNCHERS = frozenset({"ccache", "sccache", "distcc", "buildcache", "icecc"})
+
+
+@dataclass(frozen=True)
+class NinjaEdge:
+    """`ninja -t commands` 里的一条构建边（已拆成命令 + 参数字典）。"""
+
+    raw: str
+    kind: str          # "compile" / "archive" / "link" / "other"
+    argv: tuple[str, ...]
+    cwd: Path
+    outputs: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    source: str = ""
+
+    def rewritten(self, *, output: dict[str, str] | None = None,
+                  inputs: dict[str, str] | None = None,
+                  include_prefix: str | None = None) -> list[str]:
+        """按映射改写路径后返回可直接执行的 argv。
+
+        `include_prefix` 插在**编译器选项区的最前面**（源码原有 `-I` 之前）——shadow
+        头只在「先于原 include 根被搜到」时生效，追加到末尾会被原头抢先命中（实测过）。
+        插在 `argv[0]` 之后是错的：真实命令形如 `ccache g++ -D...`，插在 `ccache`
+        后面会变成 `ccache -I...`（`ccache: invalid option -- 'I'`）。所以定位到第一个
+        `-` 开头的 token 前面——那之前是 launcher 链（ccache/sccache/distcc）与编译器本体。
+        """
+        out_map = output or {}
+        in_map = inputs or {}
+        argv = list(self.argv)
+        if include_prefix:
+            anchor = next((i for i, tok in enumerate(argv) if tok.startswith("-")), len(argv))
+            argv.insert(anchor, f"-I{include_prefix}")
+        for i, tok in enumerate(argv):
+            if tok in out_map:
+                argv[i] = out_map[tok]
+            elif tok in in_map:
+                argv[i] = in_map[tok]
+        return argv
+
+
+def _split_edge(raw: str, cwd: Path) -> list[NinjaEdge]:
+    """把一条（可能带 `&&` 串联的）ninja 命令拆成若干条边并分类。"""
+    edges: list[NinjaEdge] = []
+    for chunk in raw.split(_EDGE_SEPARATOR):
+        text = chunk.strip().lstrip(":").strip()
+        if not text:
+            continue
+        try:
+            argv = shlex.split(text)
+        except ValueError:
+            continue
+        if not argv:
+            continue
+        edge = _classify_edge(argv, cwd, text)
+        if edge.kind != "other":
+            edges.append(edge)
+    return edges
+
+
+def _classify_edge(argv: list[str], cwd: Path, raw: str) -> NinjaEdge:
+    """识别编译 / 归档 / 链接三类边，并抽出它们的输入输出路径。"""
+    if "-c" in argv:
+        src = argv[-1]
+        objs = tuple(argv[i + 1] for i, tok in enumerate(argv[:-1]) if tok == "-o")
+        return NinjaEdge(raw=raw, kind="compile", argv=tuple(argv), cwd=cwd,
+                         outputs=objs, source=src)
+    if _AR_COMMAND.match(Path(argv[0]).name):
+        # `ar qc <archive> <objs...>`：`qc` 是操作码，其后第一个非选项参数是归档名
+        members = [tok for tok in argv[1:] if not tok.startswith("-")]
+        if members and members[0] in ("qc", "rc", "q"):
+            members = members[1:]
+        archive = members[0] if members else ""
+        return NinjaEdge(raw=raw, kind="archive", argv=tuple(argv), cwd=cwd,
+                         outputs=(archive,) if archive else (),
+                         inputs=tuple(members[1:]))
+    if "-o" in argv:
+        idx = argv.index("-o")
+        if idx + 1 < len(argv):
+            target = argv[idx + 1]
+            # 链接边的输入是「不带选项的参数」里以 .o/.a 结尾的那些
+            objs = tuple(tok for tok in argv
+                         if not tok.startswith("-") and tok.endswith((".o", ".a")))
+            return NinjaEdge(raw=raw, kind="link", argv=tuple(argv), cwd=cwd,
+                             outputs=(target,), inputs=objs)
+    return NinjaEdge(raw=raw, kind="other", argv=tuple(argv), cwd=cwd)
+
+
+def parse_ninja_edges(text: str, cwd: Path | None = None) -> list[NinjaEdge]:
+    """解析 `ninja -t commands <target>` 的全部输出为边列表（顺序保持）。"""
+    base = cwd or REPO_ROOT
+    edges: list[NinjaEdge] = []
+    for raw in text.splitlines():
+        if not raw.strip():
+            continue
+        edges.extend(_split_edge(raw, base))
+    return edges
+
+
+def parse_ninja_deps(text: str) -> dict[str, tuple[str, ...]]:
+    """解析 `ninja -t deps` 输出：`<obj>: #deps N, ...` + 缩进的依赖行。"""
+    deps: dict[str, tuple[str, ...]] = {}
+    current: str | None = None
+    collected: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith(" "):
+            # 头部行：`<obj>: #deps ...`（`deps not found` 也算头部，值为空）
+            if current is not None:
+                deps[current] = tuple(collected)
+            current = line.split(":", 1)[0].strip()
+            collected = []
+            continue
+        if current is not None:
+            dep = line.strip()
+            if dep:
+                collected.append(dep)
+    if current is not None:
+        deps[current] = tuple(collected)
+    return deps
+
+
+def affected_objects(dep_map: dict[str, tuple[str, ...]], candidates: set[str],
+                     *, mutated_files: set[str]) -> set[str]:
+    """`candidates`（该 target 的对象文件）里依赖了任一 `mutated_files` 的那些。"""
+    normalized = {str(Path(p).resolve()) for p in mutated_files}
+    affected: set[str] = set()
+    for obj in candidates:
+        deps = dep_map.get(obj)
+        if not deps:
+            # deps 里没有条目 = 它不依赖被变异文件；不要顺手重编（会白花编译时间，
+            # 也让「只重编受影响 TU」这个结论失真）
+            continue
+        if any(str(Path(dep).resolve()) in normalized for dep in deps):
+            affected.add(obj)
+    return affected
+
+
+# gtest 失败行。**只认行首的 `[  FAILED  ]`**：`[  PASSED  ] 24 tests.` 里也含
+# "test"，宽松匹配会把绿的行数统计误当用例名。
+# 结尾可选的时间后缀 `(1 ms)` / `(12 ms)` 必须吃掉：gtest 打印 `[  FAILED  ]` 时
+# 常带它（实测 `[  FAILED  ] AtomicFileTest.SaveFailureWhenDeviceIsFull (1 ms)`）。
+# 第一版用 `\s*$` 收尾，于是带时间的失败行一个都匹配不到 —— 表现为「被杀死但
+# 说不出被谁抓到的」，正好丢掉本票最有价值的那一列信息。
+_GTEST_FAILED = re.compile(
+    r"^\[  FAILED  \]\s+(?P<name>[\w./]+\.\w+)(?:\s+\(\d+\s*ms\))?\s*$",
+    re.MULTILINE,
+)
+
+
+def parse_gtest_failures(output: str) -> list[str]:
+    """从 gtest 输出里抽失败的用例名（去重、保序）。
+
+    只认 `[  FAILED  ] Suite.Case` 形态：末尾那句 `[  FAILED  ] 1 test, listed below:`
+    的 `1 test` 不含 `.`，天然不匹配。`[  SKIPPED ]` 不是失败——跳过用例没跑，
+    算成「抓到了」会虚高判别力。
+    """
+    seen: list[str] = []
+    for match in _GTEST_FAILED.finditer(output):
+        name = match.group("name")
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def cpp_workdir(repo_root: Path, target: str, source: Path) -> Path:
+    """变异副本目录：`.cache/mutation/<target>-<source 标识>-<hash>/`（稳定、仓内）。
+
+    稳定性有两层用处：跨调用可见（AGENTS §五：`/tmp` 不跨 bash 调用），以及
+    重复观察同一处变异时复用已编译的副本目录（`--max` 之间的编译产物仍有效）。
+    """
+    digest = hashlib.sha256(f"{target}:{source}".encode()).hexdigest()[:12]
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{target}-{source.stem}")
+    return repo_root / ".cache" / "mutation" / f"{stem}-{digest}"
+
+
+
 def _is_syntactically_valid(source: str) -> bool | None:
     """整份源码能否通过 TS 解析器。`None` = 校验器不可用（无 node/typescript）。"""
     node = shutil.which("node")
@@ -269,6 +804,66 @@ def _install_restore_guards() -> None:
             pass  # 无该信号（如 Windows 部分信号）时跳过
 
 
+def _skipped_note(compile_skipped: int, timed_out: int) -> str | None:
+    """跳过项的分母说明。两类跳过的**原因不同**，必须分别报数。
+
+    编译失败 = 变异本身不合法（不是行为变异）；测试超时 = 变异让测试挂死（#678 的
+    形态，结论不可得）。合成一句话会让人以为挂死也是「非法变异」，从而忽略它。
+    """
+    parts: list[str] = []
+    if compile_skipped:
+        parts.append(f"{compile_skipped} 个候选因变异后编译/链接失败被跳过（不是行为变异）")
+    if timed_out:
+        parts.append(f"{timed_out} 个候选因变异让测试挂死被跳过（结论不可得，"
+                     f"可加大 --per-test-timeout 重试）")
+    if not parts:
+        return None
+    return "（" + "；".join(parts) + "，均不计入分母）"
+
+
+def _span_label(start_line: int, end_line: int) -> str:
+    """变异点的行号标签：单行 `L12`、跨行 `L12-14`。"""
+    return f"L{start_line}" if start_line == end_line else f"L{start_line}-{end_line}"
+
+
+def report_results(*, survived: list[tuple[str, str, str, str]], killed: int,
+                   skipped_note: str | None = None,
+                   pre_result_note: str | None = None,
+                   empty_survived_message: bool = True) -> None:
+    """两条分支共用的结果段（存活明细 / 判读提示 / 分母）。
+
+    JS 与 C++ 只在**变异点的表示**上不同（行号 vs 行号跨度），措辞与判读提示必须一致——
+    它们是给人看的部分，措辞漂移会让两份输出对同一件事说法不同。
+
+    `survived` 每项是 `(行号标签, 算子, 原文, 变异后)`。
+    `skipped_note` 与 `pre_result_note` 的先后**有语义**：前者是分母说明（紧跟在空行后），
+    后者是「读数不可信」的告警（靠近结果行）。JS 分支的历史输出就是这个顺序，#684 要求
+    不改它，所以顺序由这两个参数表达而不是合并成一段。
+    `empty_survived_message` 控制「全部变异被杀死」那句的打印条件：JS 分支历史行为是
+    `survived` 为空就打（包括一个变异都没跑成的 0/0 情况），#684 明确要求不改 JS 行为，
+    所以这条差异由调用方传参决定，不在这里统一。
+    """
+    total = killed + len(survived)
+    print()
+    if skipped_note:
+        print(skipped_note)
+    if pre_result_note:
+        print(pre_result_note)
+    print(f"== 结果：{total} 个有效变异，{killed} 被杀死，{len(survived)} 存活 / {total} ==")
+    if survived:
+        print("\n存活变异（这些改动**没有**任何测试变红 —— 测试对它们没有判别力）：")
+        for label, kind, original, mutated in survived:
+            print(f"  {label} [{kind}]")
+            for line in original.strip().splitlines():
+                print(f"     原： {line}")
+            print(f"     改： {mutated.strip()}")
+        print("\n判读：逐个问「这处改错会导致什么用户可见的错误行为？」")
+        print("  - 能答出来 → 补一条针对该行为的测试（不是补断言数量）")
+        print("  - 答不出来（等价变异）→ 忽略，这是探针的正常噪音")
+    elif empty_survived_message:
+        print("\n全部变异被杀死：这批测试对该模块的判定逻辑有判别力。")
+
+
 def run_suite(test_file: str, timeout: int) -> bool:
     """跑一次测试文件，返回是否全绿。"""
     result = subprocess.run(
@@ -282,10 +877,534 @@ def run_suite(test_file: str, timeout: int) -> bool:
     return result.returncode == 0
 
 
+# ============================================================
+# C++ 分支的编排（#684）
+# ============================================================
+
+
+@dataclass
+class CppRunResult:
+    """一次（变异后）测试运行的结论。"""
+
+    green: bool
+    failed_cases: list[str]
+    compiled: bool
+    timed_out: bool = False
+
+
+@dataclass
+class CppContext:
+    """C++ 分支的构建上下文：一次探测内不变的东西。"""
+
+    build_dir: Path
+    target: str
+    workdir: Path
+    edges: list[NinjaEdge]
+    target_exe: Path
+    test_working_dir: Path
+    include_roots: tuple[Path, ...]
+
+
+# 构建目录布局是 `build/<plat>/<arch>/<config>/`（AGENTS.md §一.4 / 输出目录布局）。
+# 探测按 `build/*/*/Release` 走**布局契约**而不是写死 `x86_64`：arch 段随平台变化
+# （Windows CI 上是其它取值），写死会让探针只在 Linux 本地「恰好」可用。
+# 只在含 `compile_commands.json` 的目录里取——那是 runner 取编译命令的前提，
+# 没有它的目录（已 clean / 只 configure 过一半）选了也用不了。
+_BUILD_DIR_GLOB = "*/*/Release"
+
+
+def find_build_dir(explicit: str | None) -> Path | None:
+    """定位构建目录：显式值优先，否则按 `build/*/*/Release` 探测。"""
+    if explicit:
+        candidate = Path(explicit)
+        if not candidate.is_absolute():
+            candidate = REPO_ROOT / candidate
+        return candidate if candidate.is_dir() else None
+    for candidate in sorted((REPO_ROOT / "build").glob(_BUILD_DIR_GLOB)):
+        if (candidate / "compile_commands.json").is_file():
+            return candidate
+    return None
+
+
+def _ninja(build_dir: Path, *args: str, timeout: int = 300) -> str:
+    result = subprocess.run(["ninja", *args], cwd=build_dir, capture_output=True,
+                            text=True, timeout=timeout, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ninja {' '.join(args)} failed in {build_dir}: {result.stderr.strip()[:500]}")
+    return result.stdout
+
+
+def _tu_sources(build_dir: Path) -> set[str]:
+    """`compile_commands.json` 里登记过的 TU 绝对路径集合（判「这文件是 TU 还是头」）。"""
+    db = json.loads((build_dir / "compile_commands.json").read_text(encoding="utf-8"))
+    sources: set[str] = set()
+    for entry in db:
+        try:
+            sources.add(str(Path(entry["file"]).resolve()))
+        except (KeyError, OSError, TypeError):
+            continue
+    return sources
+
+
+def _include_roots(edge: NinjaEdge) -> tuple[Path, ...]:
+    """该编译边的 `-I` 根（按出现顺序，含 `-isystem`）。"""
+    roots: list[Path] = []
+    argv = list(edge.argv)
+    for i, tok in enumerate(argv):
+        if tok in ("-I", "-isystem") and i + 1 < len(argv):
+            roots.append(Path(argv[i + 1]))
+        elif tok.startswith("-I") and len(tok) > 2:
+            roots.append(Path(tok[2:]))
+        elif tok.startswith("-isystem") and len(tok) > len("-isystem"):
+            roots.append(Path(tok[len("-isystem"):]))
+    return tuple(root.resolve() if root.is_absolute() else edge.cwd / root for root in roots)
+
+
+def _drop_compiler_launcher(argv: list[str]) -> list[str]:
+    """剥掉 argv 最前面的编译器缓存 launcher（`ccache g++ ...` → `g++ ...`）。
+
+    判据是 basename 在 `_COMPILER_LAUNCHERS` 里——只在**最前面连续出现**时剥，
+    不碰参数里的同名路径片段。
+    """
+    out = list(argv)
+    while out and Path(out[0]).name in _COMPILER_LAUNCHERS:
+        out.pop(0)
+    return out
+
+
+def _strip_depfile_flags(argv: list[str]) -> list[str]:
+    """去掉 `-MD` / `-MF <path>` / `-MT <path>` / `-Wl,--dependency-file=...`。
+
+    这些参数会把依赖文件写回**构建树**——变异只应产出 `workdir` 下的副本，写回构建
+    树会让 ninja 的增量状态与我们没改过源码的事实不一致（下次真实构建可能跳过重编）。
+    """
+    out: list[str] = []
+    skip_next = False
+    for tok in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-MF", "-MT", "-MQ"):
+            skip_next = True
+            continue
+        if tok == "-MD" or tok == "-MMD":
+            continue
+        if tok.startswith("-Wl,--dependency-file"):
+            continue
+        out.append(tok)
+    return out
+
+
+def _prepare_context(build_dir: Path, target: str, source: Path, workdir: Path) -> CppContext:
+    """取构建图、目标产物路径与测试工作目录（一次探测只做一次）。"""
+    raw = _ninja(build_dir, "-t", "commands", target)
+    edges = parse_ninja_edges(raw, build_dir)
+
+    link_edges = [e for e in edges if e.kind == "link"]
+    exe_rel = ""
+    if link_edges:
+        # 目标自身的产物在**最后**一条链接边里（前面的链接边是它依赖的可执行文件）
+        exe_rel = link_edges[-1].outputs[0] if link_edges[-1].outputs else ""
+    if not exe_rel:
+        raise RuntimeError(f"cannot locate executable for target {target} in build graph")
+    target_exe = (build_dir / exe_rel).resolve()
+    if not target_exe.is_file():
+        raise RuntimeError(f"target binary missing: {target_exe} (did the build fail?)")
+
+    # gtest 用例发现那条 POST_BUILD 命令里带着 CMake 给该目标设定的工作目录。
+    # 有些用例按工作目录找 fixture，所以 shadow 运行时要用同一个目录。
+    match = re.search(r"-D\s*TEST_WORKING_DIR=(\S+)", raw)
+    test_working_dir = Path(match.group(1)) if match else target_exe.parent
+    if not test_working_dir.is_dir():
+        test_working_dir = target_exe.parent
+
+    # include 根的来源：优先用「编译该 source 的那条边」，头文件不在任何编译边的
+    # `-c` 位置上，所以退化为把 target 内所有编译边的根合起来（去重后顺序稳定）。
+    is_tu = str(source.resolve()) in _tu_sources(build_dir)
+    roots: list[Path] = []
+    if is_tu:
+        tu_edge = next((e for e in edges if e.kind == "compile"
+                        and Path(e.source).resolve() == source.resolve()), None)
+        if tu_edge is not None:
+            roots = list(_include_roots(tu_edge))
+    if not roots:
+        for edge in edges:
+            if edge.kind == "compile":
+                roots.extend(_include_roots(edge))
+    deduped: list[Path] = []
+    for root in roots:
+        if root not in deduped:
+            deduped.append(root)
+
+    return CppContext(build_dir=build_dir, target=target, workdir=workdir, edges=edges,
+                      target_exe=target_exe, test_working_dir=test_working_dir,
+                      include_roots=tuple(deduped))
+
+
+def _deps_for_objects(build_dir: Path, objects: list[str]) -> dict[str, tuple[str, ...]]:
+    """查若干对象文件的依赖（`ninja -t deps <objs...>` 一次问完）。"""
+    if not objects:
+        return {}
+    try:
+        return parse_ninja_deps(_ninja(build_dir, "-t", "deps", *objects))
+    except RuntimeError:
+        # ninja 的 deps 遇到缺失条目会整条命令失败；退化为逐个问，跳过问不到的那些。
+        merged: dict[str, tuple[str, ...]] = {}
+        for obj in objects:
+            try:
+                merged.update(parse_ninja_deps(_ninja(build_dir, "-t", "deps", obj)))
+            except RuntimeError:
+                continue
+        return merged
+
+
+def _shadow_layout(ctx: CppContext, source: Path) -> tuple[Path, Path | None, bool]:
+    """变异副本的落位：返回（副本文件路径, 前置 include 前缀或 None, 是否替换编译输入）。
+
+    **两种情形必须分开**（第一版混在一起，实测让全部编译产出 PCH）：
+      - 变异的是**一个 TU**（`config.cpp`）：编译输入换成副本（`-c <shadow>`）。
+        直接编译 `.cpp` 不走 `-I` 查找，所以不可能用 include 前缀命中。
+      - 变异的是**头文件**（`atomic_file.h`）：编译输入**保持原 TU 不变**，只把副本
+        目录插到 `-I` 最前面。若把 `-c` 也指向副本头，gcc 会把 `.h` 当 PCH 编译，
+        产出一个 `.gch`（实测 135 MB 的 `GCC precompiled header`，链接时报
+        `file format not recognized`）。
+    """
+    if str(source.resolve()) in _tu_sources(ctx.build_dir):
+        return ctx.workdir / "src" / source.name, None, True
+    for root in ctx.include_roots:
+        try:
+            rel = source.resolve().relative_to(root)
+        except ValueError:
+            continue
+        shadow_root = ctx.workdir / "include" / root.name
+        return shadow_root / rel, str(shadow_root), False
+    # 回退：不在任何 include 根下，按 TU 处理（编译输入替换）
+    return ctx.workdir / "src" / source.name, None, True
+
+
+def _build_mutant(ctx: CppContext, source: Path, mutated_text: str, timeout: int) -> Path | None:
+    """编译+重链出变异后的测试二进制；返回路径（编译失败返回 None）。"""
+    shadow_file, include_prefix, replace_input = _shadow_layout(ctx, source)
+    shadow_file.parent.mkdir(parents=True, exist_ok=True)
+    shadow_file.write_text(mutated_text, encoding="utf-8")
+
+    compile_edges = [e for e in ctx.edges if e.kind == "compile"]
+    object_by_source = {
+        str(Path(e.source).resolve()) if Path(e.source).is_absolute()
+        else str((ctx.build_dir / e.source).resolve()): e.outputs[0]
+        for e in compile_edges if e.outputs
+    }
+
+    # 哪些对象需要重编：TU 变异 → 只它自己；头变异 → 依赖该头的对象（且在本 target 内）
+    mutated_files = {str(source.resolve())}
+    if str(source.resolve()) in object_by_source:
+        affected = {object_by_source[str(source.resolve())]}
+    else:
+        dep_map = _deps_for_objects(ctx.build_dir, sorted(object_by_source.values()))
+        affected = affected_objects(dep_map, set(object_by_source.values()),
+                                    mutated_files=mutated_files)
+        if not affected:
+            raise RuntimeError(
+                f"no object in target {ctx.target} depends on {source}; "
+                f"is --target the test that covers this file?")
+
+    shadow_objects: dict[str, str] = {}
+    for obj_rel in sorted(affected):
+        edge = next((e for e in compile_edges if e.outputs and e.outputs[0] == obj_rel), None)
+        if edge is None:
+            continue
+        shadow_obj = ctx.workdir / "obj" / Path(obj_rel).name
+        shadow_obj.parent.mkdir(parents=True, exist_ok=True)
+        # 先删掉上一轮（另一处变异）留下的同名副本：编译失败时 gcc 可能留下半截文件，
+        # 下一次链接会把它当成合法输入（实测报 file format not recognized）
+        shadow_obj.unlink(missing_ok=True)
+        argv = _strip_depfile_flags(_drop_compiler_launcher(edge.rewritten(
+            output={obj_rel: str(shadow_obj)},
+            include_prefix=include_prefix,
+        )))
+        if replace_input:
+            # 编译的是副本：把 `-c <原源码>` 指向 shadow 文件
+            for i, tok in enumerate(argv):
+                if tok == "-c" and i + 1 < len(argv):
+                    argv[i + 1] = str(shadow_file)
+        result = subprocess.run(argv, cwd=edge.cwd, capture_output=True, text=True,
+                                timeout=timeout, check=False)
+        if result.returncode != 0:
+            # 编译不过**不是**「测试抓到了」——与 JS 侧的语法闸同一条理由：
+            # 算成 killed 会虚高判别力（假的好消息），必须跳过且不计入分母。
+            return None
+        shadow_objects[obj_rel] = str(shadow_obj)
+
+    return _relink(ctx, shadow_objects)
+
+
+def _relink(ctx: CppContext, shadow_objects: dict[str, str]) -> Path:
+    """把变异对象换进归档/链接边，产出 `workdir/tests/<target>`。"""
+    archive_map: dict[str, str] = {}
+    for edge in ctx.edges:
+        if edge.kind != "archive" or not edge.outputs:
+            continue
+        archive_rel = edge.outputs[0]
+        if not any(obj in shadow_objects for obj in edge.inputs):
+            continue
+        shadow_archive = ctx.workdir / "lib" / Path(archive_rel).name
+        shadow_archive.parent.mkdir(parents=True, exist_ok=True)
+        shadow_archive.unlink(missing_ok=True)
+        argv = _strip_depfile_flags(_drop_compiler_launcher(edge.rewritten(
+            output={archive_rel: str(shadow_archive)},
+            inputs=shadow_objects,
+        )))
+        result = subprocess.run(argv, cwd=ctx.build_dir, capture_output=True, text=True,
+                                check=False)
+        if result.returncode != 0:
+            raise RuntimeError(f"archive failed: {result.stderr.strip()[:500]}")
+        archive_map[archive_rel] = str(shadow_archive)
+
+    link_edge = next((e for e in reversed(ctx.edges) if e.kind == "link"), None)
+    if link_edge is None or not link_edge.outputs:
+        raise RuntimeError(f"no link edge for target {ctx.target}")
+    exe_rel = link_edge.outputs[0]
+    shadow_exe = ctx.workdir / "tests" / ctx.target
+    shadow_exe.parent.mkdir(parents=True, exist_ok=True)
+    argv = _strip_depfile_flags(link_edge.rewritten(
+        output={exe_rel: str(shadow_exe)},
+        inputs={**shadow_objects, **archive_map},
+    ))
+    result = subprocess.run(argv, cwd=ctx.build_dir, capture_output=True, text=True,
+                            check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"link failed: {result.stderr.strip()[:500]}")
+    return shadow_exe
+
+
+def _run_gtest(ctx: CppContext, exe: Path, timeout: int, filter_expr: str) -> CppRunResult:
+    """跑一次测试二进制，返回（是否全绿、失败用例名）。"""
+    argv = [str(exe)]
+    if filter_expr:
+        argv.append(f"--gtest_filter={filter_expr}")
+    env = dict(os.environ)
+    # AGENTS §一.2 硬门禁：DZTRADER_HOME 必须指向项目内。探针自己指定一个隔离目录，
+    # 不继承调用者可能落在真实 home 的取值。
+    home = ctx.workdir / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env["DZTRADER_HOME"] = str(home)
+    try:
+        result = subprocess.run(argv, cwd=ctx.test_working_dir, capture_output=True,
+                                text=True, timeout=timeout, check=False, env=env)
+    except subprocess.TimeoutExpired:
+        # **挂死不是「被杀死」**。#678 那次手写变异的失败形态正是这个：变异让测试挂死
+        # 而非失败，于是「测试有判别力」与「测试根本跑不完」不可区分。算成 killed 会
+        # 虚高判别力（假的好消息），所以单独一档 `timed_out`，由调用方报成 skipped。
+        return CppRunResult(green=False, failed_cases=[], compiled=True, timed_out=True)
+    return CppRunResult(green=result.returncode == 0,
+                        failed_cases=parse_gtest_failures(result.stdout + result.stderr),
+                        compiled=True)
+
+
+# 构建超时与单次测试超时**不能共用一个数**：`--per-test-timeout` 是「一个测试进程跑
+# 多久算挂死」（默认 180 s），而冷构建一个未构建过的大 target 实测 363–423 s、整树首建
+# ~17 min（AGENTS §五 C8 基线）。共用会让「target 还没编过」这件事以
+# `subprocess.TimeoutExpired` 未捕获的形式炸成 traceback，而不是干净的 exit 3。
+BUILD_TIMEOUT_SEC = 1800
+
+
+def _ensure_built(target: str, timeout: int) -> bool:
+    """先确认目标已构建（走封装脚本，遵守「只能通过封装脚本驱动构建」）。"""
+    script = REPO_ROOT / "scripts" / "build.sh"
+    try:
+        result = subprocess.run([str(script), "--target", target], cwd=REPO_ROOT,
+                                capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        print(f"error: build timed out after {timeout}s; build the target yourself first "
+              f"(`./scripts/build.sh --target {target}`)", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        print(result.stdout[-2000:], file=sys.stderr)
+        print(result.stderr[-2000:], file=sys.stderr)
+    return result.returncode == 0
+
+
+def _git_status() -> str:
+    """`git status --porcelain` 全量快照（AC4 用；含 untracked）。
+
+    取不到快照（不在 git 工作区）时返回空串，此时「前后一致」自然成立——这是
+    有意选择的失败方向：探针是审查工具，不在 git 仓库里跑时不该因此崩溃。
+    """
+    result = subprocess.run(["git", "status", "--porcelain"], cwd=REPO_ROOT,
+                            capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return ""
+    return result.stdout
+
+
+def worktree_untouched(before: str, after: str, *, clean_at_start: bool) -> bool:
+    """两次快照是否一致（AC4 的机械断言）。
+
+    **AC 原文是「跑完后 `git status --porcelain` 为空」**。直接这么断言在两种情况下
+    会误报，而误报的代价是「人把这条断言关掉」，所以两件事都做：
+
+      1. 快照比的是**前后差**——调用者自己的 WIP 改动（正在改的探针源码、别的 ticket
+         正在写的文件）本来就在 `git status` 里，那不是探针干的；
+      2. 开跑时工作区本来是**干净**的（`clean_at_start`），就按 AC 原文要求跑完**为空**。
+         这是最严格也最直观的形式，干净的 CI / 收尾复验场景都走这一支。
+
+    工作区开跑前就不干净时只判「没有新增改动」，并在输出里说清楚这一点（见
+    `run_cpp_probe` 的收尾打印），不假装满足了 AC 的字面形态。
+    """
+    if clean_at_start:
+        return not after.strip()
+    return before == after
+
+
+def run_cpp_probe(args: argparse.Namespace, src: Path) -> int:
+    """C++ 分支主流程（不写工作区：变异只落在 `.cache/mutation/<hash>/`）。"""
+    if not args.target:
+        print("error: --lang cpp requires --target <cmake-test-target>", file=sys.stderr)
+        print("usage: --lang cpp --target <target> [--build-dir <dir>] [--filter <regex>]",
+              file=sys.stderr)
+        return 2
+    build_dir = find_build_dir(args.build_dir)
+    if build_dir is None:
+        print(f"error: build dir not found (looked for build/{_BUILD_DIR_GLOB} with "
+              f"compile_commands.json); run ./scripts/build.sh first, or pass --build-dir",
+              file=sys.stderr)
+        return 3
+    for tool in ("ninja", "cmake"):
+        if shutil.which(tool) is None:
+            print(f"error: {tool} not available on PATH", file=sys.stderr)
+            return 3
+
+    workdir = cpp_workdir(REPO_ROOT, args.target, src)
+    workdir.mkdir(parents=True, exist_ok=True)
+    # AC4 的基线快照。`clean_at_start` 决定收尾按 AC 的字面形态（跑完为空）判，
+    # 还是退而判「没有新增改动」——见 worktree_untouched 的注释。
+    status_before = _git_status()
+    clean_at_start = not status_before.strip()
+
+    print("  build: ensuring target is built ...", end=" ", flush=True)
+    if not _ensure_built(args.target, BUILD_TIMEOUT_SEC):
+        print("FAILED")
+        print(f"error: cannot build target {args.target}", file=sys.stderr)
+        return 3
+    print("ok")
+
+    try:
+        ctx = _prepare_context(build_dir, args.target, src, workdir)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 3
+
+    original_text = src.read_text(encoding="utf-8")
+    mutations = find_cpp_mutations(original_text)
+    if not mutations:
+        print("error: no mutable sites found (unexpected for a logic module)", file=sys.stderr)
+        return 2
+
+    print(f"mutation probe (cpp): {src.relative_to(REPO_ROOT)}")
+    print(f"  candidates: {len(mutations)}；will try: {min(len(mutations), args.max)}")
+    print(f"  target: {args.target}  build-dir: {build_dir.relative_to(REPO_ROOT)}")
+    print(f"  work dir: {workdir.relative_to(REPO_ROOT)}  (工作区不会被修改)")
+
+    if args.baseline:
+        print("  baseline: running unmodified binary ...", end=" ", flush=True)
+        baseline = _run_gtest(ctx, ctx.target_exe, args.per_test_timeout, args.filter)
+        if not baseline.green:
+            print("RED")
+            for case in baseline.failed_cases:
+                print(f"    {case}")
+            print("error: baseline is red; a surviving mutant would prove nothing",
+                  file=sys.stderr)
+            return 2
+        print("green")
+
+    survived: list[RangeMutation] = []
+    killed: list[tuple[RangeMutation, list[str]]] = []
+    compile_skipped = 0
+    timed_out_count = 0
+    tried = mutations[: args.max]
+
+    for i, mut in enumerate(tried, start=1):
+        mutated_text = apply_cpp_mutation(original_text, mut)
+        label = (f"L{mut.start_line}" if mut.start_line == mut.end_line
+                 else f"L{mut.start_line}-{mut.end_line}")
+        try:
+            exe = _build_mutant(ctx, src, mutated_text, args.per_test_timeout)
+        except RuntimeError as exc:
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: skipped ({exc})")
+            compile_skipped += 1
+            continue
+        if exe is None:
+            compile_skipped += 1
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: skipped (compile failed)")
+            continue
+        try:
+            outcome = _run_gtest(ctx, exe, args.per_test_timeout, args.filter)
+        except RuntimeError as exc:
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: skipped ({exc})")
+            compile_skipped += 1
+            continue
+        if outcome.timed_out:
+            # 挂死单独一档、跳过且不计入分母：它既不能算「被杀死」（那不是判别力证据），
+            # 也不能算「存活」（测试根本没给出结论）。与编译失败同属「本次无有效结论」。
+            timed_out_count += 1
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: skipped (test timed out)")
+            continue
+        if outcome.green:
+            survived.append(mut)
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: SURVIVED")
+        else:
+            killed.append((mut, outcome.failed_cases))
+            caught = ", ".join(outcome.failed_cases) or "进程非零退出（无失败用例名）"
+            print(f"  [{i}/{len(tried)}] {label} {mut.kind}: killed by {caught}")
+
+    report_results(
+        survived=[(_span_label(m.start_line, m.end_line), m.kind, m.original, m.mutated)
+                  for m in survived],
+        killed=len(killed),
+        skipped_note=_skipped_note(compile_skipped, timed_out_count),
+        empty_survived_message=bool(killed),
+    )
+    if killed:
+        print("\n被杀死明细（哪个用例抓到的——粒度比计数更有用）：")
+        for mut, cases in killed:
+            print(f"  {_span_label(mut.start_line, mut.end_line)} [{mut.kind}] ← "
+                  f"{', '.join(cases) or '(进程非零退出)'}")
+
+    if not worktree_untouched(status_before, _git_status(), clean_at_start=clean_at_start):
+        print("\nerror: the probe changed the worktree — it must never modify any file "
+              "(AC4 of #684); run `git status --porcelain` to see what changed",
+              file=sys.stderr)
+        return 2
+    if src.read_text(encoding="utf-8") != original_text:
+        # 最强形态的断言：被变异的那个文件本身必须字节级未变。git status 只在
+        # 「内容与 HEAD 不同」时报警，工作区里本来就有 WIP 改动时它看不出来。
+        print(f"\nerror: source file was modified by the probe: "
+              f"{src.relative_to(REPO_ROOT)}", file=sys.stderr)
+        return 2
+    print("\n工作区未被改动（" +
+          ("git status --porcelain 为空" if clean_at_start
+           else "开跑前已有改动，前后一致（无新增）") +
+          "；源文件字节相同）：变异只落在 "
+          f"{workdir.relative_to(REPO_ROOT)}")
+    print("注意：本探针**不**判定「测试够不够」，只列出哪些改动没人管。结论由人看。")
+    return 0
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="变异探针：改坏实现，看测试抓不抓得到")
+    ap = argparse.ArgumentParser(
+        description="变异探针：改坏实现，看测试抓不抓得到",
+        epilog="C++ 用法: mutation_probe.py <源文件> --lang cpp --target <cmake-target> "
+               "[--build-dir build/linux/x86_64/Release]",
+    )
     ap.add_argument("source", help="要变异的源文件（相对仓库根或绝对路径）")
-    ap.add_argument("--test", required=True, help="对应的测试文件（相对 apps/webui/frontend）")
+    ap.add_argument("--lang", choices=("js", "cpp"), default="js",
+                    help="目标语言（默认 js，行为与 #684 之前一致）")
+    ap.add_argument("--test", help="对应的测试文件（JS 侧必填；相对 apps/webui/frontend）")
+    ap.add_argument("--target", help="C++ 侧的 cmake 测试 target（如 dzsysmon_config_test）")
+    ap.add_argument("--build-dir",
+                    help="C++ 侧构建目录（默认探测 build/*/x86_64/Release）")
+    ap.add_argument("--filter", default="", help="C++ 侧 --gtest_filter 表达式（可选）")
     ap.add_argument("--max", type=int, default=15, help="最多试几个变异（默认 15，控制耗时）")
     ap.add_argument("--per-test-timeout", type=int, default=180, help="单次测试超时秒数")
     ap.add_argument("--baseline", action="store_true",
@@ -298,6 +1417,24 @@ def main() -> int:
     if not src.is_file():
         print(f"error: source not found: {src}", file=sys.stderr)
         return 2
+
+    if args.lang == "cpp":
+        if sys.platform != "linux":
+            # 本仓的 C++ 测试只在 Linux gate 跑（Windows 由 CI 接管），探针不进 CI；
+            # 指令采集依赖 ninja -t commands/deps 的输出形态，未在 Windows 上验证过。
+            print("error: --lang cpp is Linux-only (see #684)", file=sys.stderr)
+            return 3
+        return run_cpp_probe(args, src)
+
+    if not args.test:
+        print("error: --test is required for the JS/TS path", file=sys.stderr)
+        print("usage: mutation_probe.py <源文件> --test <测试文件> [--baseline]", file=sys.stderr)
+        return 2
+    return run_js_probe(args, src)
+
+
+def run_js_probe(args: argparse.Namespace, src: Path) -> int:
+    """JS/TS 分支（#684 之前的行为，原样保留）。"""
     if not (FE_DIR / "node_modules").is_dir():
         print(f"error: {FE_DIR}/node_modules missing; run npm ci there first", file=sys.stderr)
         return 3
@@ -364,28 +1501,20 @@ def main() -> int:
     src.write_text(original_text, encoding="utf-8")
     _RESTORE.pop(str(src), None)
 
-    total = killed + len(survived)
-    print()
-    if syntax_skipped:
-        print(f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母——那些不是行为变异）")
-    if not syntax_checked:
+    report_results(
+        survived=[(f"L{m.lineno}", m.kind, m.original, m.mutated) for m in survived],
+        killed=killed,
+        skipped_note=(
+            f"（{syntax_skipped} 个候选因变异后语法非法被跳过，不计入分母"
+            f"——那些不是行为变异）" if syntax_skipped else None),
         # 校验器不可用（无 node / 缺 typescript）时**必须独立告警**：此时"被杀死"里
         # 混有"编译失败"，读数偏高。不能只在有跳过项时才提——那会让「一个都没跳过」
-        # 与「根本没校验」看起来一样。
-        print("⚠️ 语法校验不可用（无 node 或缺 typescript）：被杀死数可能虚高，"
-              "本次读数不区分「行为错」与「编译失败」。装上前端依赖再跑更可信。")
-    print(f"== 结果：{total} 个有效变异，{killed} 被杀死，{len(survived)} 存活 / {total} ==")
-    if survived:
-        print("\n存活变异（这些改动**没有**任何测试变红 —— 测试对它们没有判别力）：")
-        for mut in survived:
-            print(f"  L{mut.lineno} [{mut.kind}]")
-            print(f"     原： {mut.original.strip()}")
-            print(f"     改： {mut.mutated.strip()}")
-        print("\n判读：逐个问「这处改错会导致什么用户可见的错误行为？」")
-        print("  - 能答出来 → 补一条针对该行为的测试（不是补断言数量）")
-        print("  - 答不出来（等价变异）→ 忽略，这是探针的正常噪音")
-    else:
-        print("\n全部变异被杀死：这批测试对该模块的判定逻辑有判别力。")
+        # 与「根本没校验」看起来一样。位置紧邻结果行，与历史输出一致。
+        pre_result_note=None if syntax_checked else (
+            "⚠️ 语法校验不可用（无 node 或缺 typescript）：被杀死数可能虚高，"
+            "本次读数不区分「行为错」与「编译失败」。装上前端依赖再跑更可信。"),
+        empty_survived_message=True,
+    )
     print("\n注意：本探针**不**判定「测试够不够」，只列出哪些改动没人管。结论由人看。")
     return 0
 

@@ -19,8 +19,10 @@ node_modules，不适合进 preflight 的 unittest discovery）。
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -275,6 +277,624 @@ class NoCandidatesIsDetectable(unittest.TestCase):
         """纯类型文件选不出变异——调用方据此报错而不是静默跑 0 个。"""
         src = "export type A = 'x' | 'y'\nexport interface B {\n  v: number\n}\n"
         self.assertEqual(mutation_probe.find_mutations(src), [])
+
+
+# ============================================================
+# C++ 侧（#684）
+# ============================================================
+# 下面三组是**纯函数**用例（选点 / ninja 命令解析 / gtest 输出解析），不编译、不跑
+# 测试二进制、不依赖 build 树——所以能进 preflight 的 unittest discovery。真正的
+# 端到端用法见票正文的 AC 实例（手工跑 `--lang cpp`）。
+
+
+def cpp_kinds_at(source: str, line_1based: int) -> list[str]:
+    """C++ 某一行被选中的变异种类。"""
+    return [m.kind for m in mutation_probe.find_cpp_mutations(source) if m.start_line == line_1based]
+
+
+class CppComparisonFlips(unittest.TestCase):
+    def test_ge_and_le_flip(self):
+        src = "int f(int x) {\n  if (x >= 1) { return 1; }\n  return 0;\n}\n"
+        self.assertTrue(any(k.startswith("cmp >=") for k in cpp_kinds_at(src, 2)))
+
+    def test_eq_flips_to_ne(self):
+        src = "bool f(int x) {\n  return x == 0;\n}\n"
+        self.assertTrue(any(k == "cmp ==->!=" for k in cpp_kinds_at(src, 2)))
+
+    def test_comparison_flip_changes_only_that_operator(self):
+        """变异必须落到运算符本身，不能顺手改掉同一行的其它字符。
+
+        断言用**精确期望值**而不是 `assertIn("<", ...)`：后者对 `cmp <=-><` 恒真
+        （`<` 本来就在），是典型的恒真断言。
+        """
+        src = "int f(int a) {\n  return a <= 10;\n}\n"
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind.startswith("cmp <=")]
+        self.assertEqual([m.mutated for m in muts], ["  return a < 10;"])
+
+    def test_eq_flip_produces_exact_text(self):
+        """精确期望值：翻 `==` 只把那个运算符换成 `!=`，缩进与操作数原样。"""
+        src = "bool f(int x) {\n  return x == 0;\n}\n"
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "cmp ==->!="]
+        self.assertEqual([m.mutated for m in muts], ["  return x != 0;"])
+
+
+class CppBoolConstants(unittest.TestCase):
+    def test_true_flips_to_false(self):
+        src = "bool f() {\n  return true;\n}\n"
+        self.assertTrue(any(k == "bool-flip" for k in cpp_kinds_at(src, 2)))
+
+    def test_nonzero_comparison_flips_to_zero(self):
+        """`!= 0` ↔ `== 0`：空指针 / 位掩码判定是 C++ 最常见的判定写法之一。
+
+        断言必须打在**真正的 `0` 字面量**上（AC 的原文就是 `!= 0` ↔ `== 0`）；
+        旧版拿 `p != nullptr` 冒充，测的是同一算子但没测到 AC 说的那个形态。
+        """
+        src = "bool f(int n) {\n  return n != 0;\n}\n"
+        kinds = cpp_kinds_at(src, 2)
+        self.assertTrue(any(k == "cmp !=->==" for k in kinds), kinds)
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "cmp !=->=="]
+        self.assertEqual([m.mutated for m in muts], ["  return n == 0;"])
+
+    def test_bitmask_nonzero_flips_to_zero(self):
+        """位掩码形态 `(state & badbit) != 0` 同样必须被选中——这是真实代码里的常见写法。"""
+        src = ("bool f(int state) {\n"
+               "  return (state & 4) != 0;\n"
+               "}\n")
+        kinds = [m.kind for m in mutation_probe.find_cpp_mutations(src) if m.start_line == 2]
+        self.assertIn("cmp !=->==", kinds)
+
+    def test_nullptr_check_flips_too(self):
+        """空指针判定是同一算子的另一形态（不能因为 AC 只写了 `0` 就漏掉它）。"""
+        src = "bool f(const char* p) {\n  return p != nullptr;\n}\n"
+        self.assertTrue(any(k == "cmp !=->==" for k in cpp_kinds_at(src, 2)))
+
+
+class CppStatementDeletion(unittest.TestCase):
+    """删语句比翻运算符更能暴露「测试只验 happy path」——#682 的 24 例全绿就出自这里。"""
+
+    def test_throw_block_deleted(self):
+        src = (
+            "void f(bool bad) {\n"
+            "  if (bad) {\n"
+            "    throw std::runtime_error(\"boom\");\n"
+            "  }\n"
+            "}\n"
+        )
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "delete-block"]
+        self.assertTrue(muts, "if(...){ throw ...; } 整个块必须是一个删除候选")
+        # 删除的跨度覆盖 if 与 throw 所在的两行，且变异后不再含 throw
+        mut = muts[0]
+        self.assertLessEqual(mut.start_line, 2)
+        self.assertGreaterEqual(mut.end_line, 3)
+        self.assertNotIn("throw", mut.mutated)
+        self.assertIn("throw", mut.original)
+
+    def test_single_statement_return_deleted(self):
+        src = "int f(int x) {\n  return x;\n}\n"
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "delete-stmt"]
+        self.assertTrue(muts, "'return X;' 是可删的独立语句")
+        self.assertNotIn("return", muts[0].mutated)
+
+    def test_declaration_not_deleted(self):
+        """`int x = 1;` 这类声明删了就是编译错误（后续引用），不是行为变异。"""
+        src = "void f() {\n  const int k = 1;\n  (void)k;\n}\n"
+        kinds = cpp_kinds_at(src, 2)
+        self.assertNotIn("delete-stmt", kinds)
+
+    def test_call_statement_deleted(self):
+        """#682 实测的那个形态：删掉 `create_directories(...)` 后 24 例仍全绿。
+
+        这才是本票最有价值的算子——`if (...) { throw ...; }` 的块删除抓不到它，
+        因为那条语句根本不在 throw 块里。
+        """
+        src = (
+            "void write(const std::filesystem::path& path) {\n"
+            "  const auto parent = path.parent_path();\n"
+            "  std::filesystem::create_directories(parent, ec);\n"
+            "  save(path);\n"
+            "}\n"
+        )
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "delete-call"]
+        self.assertTrue(muts, "单行调用语句必须是一个删除候选")
+        self.assertIn("create_directories", muts[0].original)
+        self.assertNotIn("create_directories", muts[0].mutated)
+
+    def test_assignment_not_treated_as_call_statement(self):
+        """`x = f(a);` 是赋值不是调用语句——删了后续引用未定义，属编译错误。"""
+        src = "void f() {\n  value = compute(arg);\n}\n"
+        self.assertNotIn("delete-call", cpp_kinds_at(src, 2))
+
+
+class CppNegationAddRemove(unittest.TestCase):
+    def test_leading_not_added_or_removed(self):
+        src = "bool f(bool ready) {\n  if (!ready) { return false; }\n  return true;\n}\n"
+        self.assertTrue(any(k == "negate" for k in cpp_kinds_at(src, 2)))
+
+    def test_negation_of_condition_without_parens(self):
+        """无括号的 `return ok;` 也能被取反成 `return !ok;`——精确期望值。
+
+        旧版写成 `for mut in muts: assertNotEqual(original, mutated)`，那是恒真的：
+        实现只在 `new_code != code_part` 时才产出候选，断言与实现同构，抓不到任何东西。
+        """
+        src = "bool f(bool ok) {\n  return ok;\n}\n"
+        muts = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "negate"]
+        self.assertEqual([m.mutated for m in muts], ["  return !ok;"])
+
+    def test_negation_not_applied_to_operand_of_a_comparison(self):
+        """`if (n != 0)` 上加 `!` 得到 `if (!n != 0)`——那不是取反判定。
+
+        这类候选有两重坏处：语义变成「先取反 n 再比 0」（与「判定取反」无关），
+        且 `bool` 参与 `!= 0` 比较在 GCC 上常有告警。首版实测每次都在 `!= 0` 行
+        生成它，把真候选（`cmp !=->==`）挤到后面。
+        """
+        src = "bool f(int n) {\n  if (n != 0) { return true; }\n  return false;\n}\n"
+        for mut in mutation_probe.find_cpp_mutations(src):
+            self.assertNotIn("!n !=", mut.mutated)
+            self.assertNotIn("!n ==", mut.mutated)
+
+    def test_negation_not_applied_to_operand_of_null_check(self):
+        """`return p != nullptr;` 同样不能被加成 `return !p != nullptr;`。"""
+        src = "bool f(const char* p) {\n  return p != nullptr;\n}\n"
+        for mut in mutation_probe.find_cpp_mutations(src):
+            self.assertNotIn("!p !=", mut.mutated)
+            self.assertNotIn("!p ==", mut.mutated)
+
+
+class CppNoiseIsExcluded(unittest.TestCase):
+    """等价变异 / 非法变异会淹掉信号：注释、预处理、字符串字面量、include 一律不选。"""
+
+    def test_comment_line_not_selected(self):
+        src = "// if (x >= 1) return true;\nint f(int x) {\n  return x;\n}\n"
+        self.assertEqual(cpp_kinds_at(src, 1), [])
+
+    def test_preprocessor_line_not_selected(self):
+        src = "#if FOOBAR > 0\nint f();\n#endif\n"
+        self.assertEqual(cpp_kinds_at(src, 1), [])
+
+    def test_include_line_not_selected(self):
+        src = "#include <string>\nint f() { return 0; }\n"
+        self.assertEqual(cpp_kinds_at(src, 1), [])
+
+    def test_string_literal_content_not_mutated(self):
+        """日志/异常消息里的 `>=` 是文本，不是判定——翻它不改变行为。"""
+        src = "void f() {\n  throw std::runtime_error(\"x >= y is required\");\n}\n"
+        for mut in mutation_probe.find_cpp_mutations(src):
+            if "x >= y" in mut.original:
+                self.assertIn("x >= y", mut.mutated, "字符串字面量内容被改掉了")
+
+    def test_template_comparison_position_not_mutated(self):
+        """`std::array<const char*, 5> kX = ...` 的 `>` 是闭合尖括号，不是比较符。
+
+        翻它得到 `std::array<const char*, 5>= kX = {`——编译失败被跳过。虽然不计入
+        分母（安全方向），但每处白花一次 10 s 级编译。实测在 `apps/sysmon/config.cpp`
+        上这一类占掉了全部 5 个 cmp 候选中的 4 个。
+        """
+        src = (
+            "constexpr std::array<const char*, 5> kKeys = {\"a\", \"b\"};\n"
+            "std::string f(const std::vector<std::string>& keys) { return {}; }\n"
+        )
+        for mut in mutation_probe.find_cpp_mutations(src):
+            self.assertNotEqual(mut.kind, "cmp >->>=", f"模板位置被当成比较符: {mut.mutated}")
+
+    def test_explicit_template_arg_call_not_mutated(self):
+        """`cfg.get<T>()` 的 `>` 同样不能被翻成 `cfg.get<T>=()`。"""
+        src = "void f() {\n  const auto typed = cfg.get<platform::Config>();\n}\n"
+        for mut in mutation_probe.find_cpp_mutations(src):
+            self.assertNotIn(">=()", mut.mutated)
+            self.assertNotIn(">=(", mut.mutated)
+
+    def test_real_comparison_still_selected_next_to_template(self):
+        """排除模板位置不能把同文件的真判定一起吃掉。"""
+        src = (
+            "constexpr std::array<int, 2> kKeys = {1, 2};\n"
+            "bool f(int n) {\n  return n != 0;\n}\n"
+        )
+        kinds = [m.kind for m in mutation_probe.find_cpp_mutations(src) if m.start_line == 3]
+        self.assertIn("cmp !=->==", kinds)
+
+    def test_deterministic_same_input_same_output(self):
+        src = (
+            "int f(int x) {\n"
+            "  if (x > 1) return 1;\n"
+            "  if (x >= 2 && x != 0) return 2;\n"
+            "  return 0;\n"
+            "}\n"
+        )
+        self.assertEqual(mutation_probe.find_cpp_mutations(src),
+                         mutation_probe.find_cpp_mutations(src))
+
+
+class CandidateOrderingServesTheDefaultMax(unittest.TestCase):
+    """候选按**判别力**排序，不按文件顺序——否则 `--max 15` 跑不到最有价值的那些。
+
+    审查实测：`atomic_file.h` 的 `stream.close();` 删除（正是 AC8 要验的那处）在文件
+    顺序里排第 20，默认 `--max 15` 根本跑不到，结论看起来「都验过了」而实际漏了。
+    """
+
+    def test_delete_block_and_call_come_before_comparisons(self):
+        src = (
+            "bool f(int a) {\n"
+            "  if (a != 0) { return true; }\n"
+            "  return a == 1;\n"
+            "}\n"
+            "void g() {\n"
+            "  cleanup(dir);\n"
+            "  if (bad) {\n"
+            "    throw std::runtime_error(\"x\");\n"
+            "  }\n"
+            "}\n"
+        )
+        kinds = [m.kind.split()[0] for m in mutation_probe.find_cpp_mutations(src)]
+        self.assertGreaterEqual(kinds.count("delete-block"), 1)
+        self.assertGreaterEqual(kinds.count("delete-call"), 1)
+        # 所有 delete-* 必须整体排在 cmp/negate 之前
+        last_delete = max(i for i, k in enumerate(kinds) if k.startswith("delete-"))
+        first_other = min(i for i, k in enumerate(kinds) if not k.startswith("delete-"))
+        self.assertLess(last_delete, first_other, f"排序错误: {kinds}")
+
+    def test_within_same_operator_file_order_is_preserved(self):
+        """同算子内保持行号顺序（确定性 + 人读起来顺）。"""
+        src = "void g() {\n  a();\n  b();\n  c();\n}\n"
+        calls = [m for m in mutation_probe.find_cpp_mutations(src) if m.kind == "delete-call"]
+        self.assertEqual([m.start_line for m in calls], sorted(m.start_line for m in calls))
+
+    def test_sorting_does_not_drop_or_duplicate_candidates(self):
+        src = (
+            "bool f(int a) {\n"
+            "  if (a != 0) { return true; }\n"
+            "  cleanup(a);\n"
+            "  return a >= 1;\n"
+            "}\n"
+        )
+        ordered = mutation_probe.find_cpp_mutations(src)
+        by_identity = [(m.start_line, m.kind, m.mutated) for m in ordered]
+        self.assertEqual(len(by_identity), len(set(by_identity)))
+
+
+class NinjaCommandParsing(unittest.TestCase):
+    """runner 靠解析 `ninja -t commands <target>` 拿到目标自己的编译/归档/链接命令。"""
+
+    def test_parses_compile_archive_and_link_edges(self):
+        text = (
+            "/usr/bin/g++ -O2 -o a.o -c /src/a.cpp\n"
+            ": && /usr/bin/cmake -E rm -f libx.a && /usr/bin/ar qc libx.a a.o && :\n"
+            ": && /usr/bin/g++ a.o -o tests/probe_target\n"
+        )
+        edges = mutation_probe.parse_ninja_edges(text)
+        self.assertEqual([e.kind for e in edges], ["compile", "archive", "link"])
+
+    def test_outputs_recovered_for_each_kind(self):
+        text = (
+            "/usr/bin/g++ -O2 -o apps/x/a.o -c /src/a.cpp\n"
+            "/usr/bin/g++ apps/x/a.o -o tests/probe_target\n"
+        )
+        edges = mutation_probe.parse_ninja_edges(text)
+        self.assertEqual(edges[0].outputs, ("apps/x/a.o",))
+        self.assertEqual(edges[1].outputs, ("tests/probe_target",))
+
+    def test_source_recovered_from_compile_edge(self):
+        text = "/usr/bin/g++ -O2 -o a.o -c /src/a.cpp\n"
+        edges = mutation_probe.parse_ninja_edges(text)
+        self.assertEqual(edges[0].source, "/src/a.cpp")
+
+    def test_rewrite_swaps_output_and_injects_include_prefix(self):
+        """副本目录靠 `-I` 前置插入——改原文件是 #678 那次丢文件的根因，绝不重犯。"""
+        text = "/usr/bin/g++ -I/source/include -o a.o -c /src/a.cpp\n"
+        edge = mutation_probe.parse_ninja_edges(text)[0]
+        argv = edge.rewritten(output={"a.o": "/shadow/a.o"},
+                              include_prefix="/shadow/include")
+        self.assertIn("/shadow/a.o", argv)
+        self.assertNotIn("a.o", argv)
+        # 前缀必须排在源码原有 -I 之前（否则 shadow 头不会被优先命中）
+        self.assertLess(argv.index("-I/shadow/include"),
+                        argv.index("-I/source/include"))
+
+    def test_rewrite_replaces_object_input_in_link_edge(self):
+        text = "/usr/bin/g++ a.o b.o -o tests/t\n"
+        edge = mutation_probe.parse_ninja_edges(text)[0]
+        argv = edge.rewritten(inputs={"a.o": "/shadow/a.o"}, output={"tests/t": "/shadow/t"})
+        self.assertIn("/shadow/a.o", argv)
+        self.assertIn("b.o", argv)          # 未被变异的对象保持原路径
+        self.assertIn("/shadow/t", argv)
+
+
+class NinjaDependencySelection(unittest.TestCase):
+    """变异的是头文件时，只重编**该 target 内**受影响的 TU——不是全仓 66 个。"""
+
+    DEPS = (
+        "libs/a/CMakeFiles/liba.dir/x.cpp.o: #deps 3, deps mtime 1 (VALID)\n"
+        "    /src/libs/a/x.cpp\n"
+        "    /src/libs/a/include/a.h\n"
+        "libs/a/CMakeFiles/liba.dir/y.cpp.o: #deps 2, deps mtime 1 (VALID)\n"
+        "    /src/libs/a/y.cpp\n"
+    )
+
+    def test_objects_depending_on_header_are_selected(self):
+        dep_map = mutation_probe.parse_ninja_deps(self.DEPS)
+        affected = mutation_probe.affected_objects(
+            dep_map, {"libs/a/CMakeFiles/liba.dir/x.cpp.o",
+                      "libs/a/CMakeFiles/liba.dir/y.cpp.o"},
+            mutated_files={"/src/libs/a/include/a.h"},
+        )
+        self.assertEqual(affected, {"libs/a/CMakeFiles/liba.dir/x.cpp.o"})
+
+    def test_source_itself_counts_as_affected(self):
+        dep_map = mutation_probe.parse_ninja_deps(self.DEPS)
+        affected = mutation_probe.affected_objects(
+            dep_map, {"libs/a/CMakeFiles/liba.dir/y.cpp.o"},
+            mutated_files={"/src/libs/a/y.cpp"},
+        )
+        self.assertEqual(affected, {"libs/a/CMakeFiles/liba.dir/y.cpp.o"})
+
+    def test_unknown_object_without_deps_is_not_silently_rebuilt(self):
+        """deps 里没有条目的对象说明它不依赖被变异文件——不要把它算成受影响。"""
+        dep_map = mutation_probe.parse_ninja_deps(self.DEPS)
+        affected = mutation_probe.affected_objects(
+            dep_map, {"libs/a/CMakeFiles/liba.dir/missing.cpp.o"},
+            mutated_files={"/src/libs/a/include/a.h"},
+        )
+        self.assertEqual(affected, set())
+
+
+class GtestFailureParsing(unittest.TestCase):
+    """判「被哪个用例捕获」靠解析 gtest 输出——「被杀死」这个计数不足以定位判别力来源。"""
+
+    def test_failed_case_names_are_reported(self):
+        out = (
+            "[==========] Running 25 tests from 1 test suite.\n"
+            "[  FAILED  ] ConfigTest.GenerateDefaultCreatesMissingParentDirectory\n"
+            "[==========] 25 tests from 1 test suite ran. (9 ms total)\n"
+            "[  PASSED  ] 24 tests.\n"
+            "[  FAILED  ] 1 test, listed below:\n"
+            "[  FAILED  ] ConfigTest.GenerateDefaultCreatesMissingParentDirectory\n"
+        )
+        self.assertEqual(mutation_probe.parse_gtest_failures(out),
+                         ["ConfigTest.GenerateDefaultCreatesMissingParentDirectory"])
+
+    def test_duplicate_failed_lines_collapse(self):
+        out = "[  FAILED  ] A.b\n[  FAILED  ] A.b\n"
+        self.assertEqual(mutation_probe.parse_gtest_failures(out), ["A.b"])
+
+    def test_green_output_yields_nothing(self):
+        out = "[==========] 25 tests from 1 test suite ran. (9 ms total)\n[  PASSED  ] 25 tests.\n"
+        self.assertEqual(mutation_probe.parse_gtest_failures(out), [])
+
+    def test_skipped_case_is_not_a_catch(self):
+        """GTEST_SKIP 的用例没跑，不构成「抓到了」——算成抓到会虚高判别力。"""
+        out = "[  SKIPPED ] AtomicFileTest.SaveFailureWhenDeviceIsFull\n"
+        self.assertEqual(mutation_probe.parse_gtest_failures(out), [])
+
+
+class CppProbeArgs(unittest.TestCase):
+    """参数校验：`--lang cpp` 缺 `--target` 必须是 exit 2 + 用法，不能静默跑空。"""
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"), *argv],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+
+    def test_help_lists_cpp_options(self):
+        result = self._run(["--help"])
+        self.assertEqual(result.returncode, 0)
+        for flag in ("--lang", "--target", "--build-dir"):
+            self.assertIn(flag, result.stdout)
+
+    def test_cpp_without_target_exits_2(self):
+        result = self._run(["--lang", "cpp", "apps/sysmon/config.cpp"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--target", result.stderr)
+
+    def test_js_without_test_still_exits_2(self):
+        """JS 路径零回归：缺 `--test` 仍旧是参数错误（且先于环境检查报出）。"""
+        result = self._run(["apps/webui/frontend/src/composables/orderReprice.ts"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--test", result.stderr)
+
+
+class CppWorkdirIsInsideRepoCache(unittest.TestCase):
+    """变异副本必须落在 `.cache/`（AGENTS §五：跨调用临时文件写仓内，`/tmp` 不跨调用）。"""
+
+    def test_workdir_under_cache_mutation(self):
+        work = mutation_probe.cpp_workdir(REPO_ROOT, "dzsysmon_config_test",
+                                          REPO_ROOT / "apps/sysmon/config.cpp")
+        self.assertTrue(str(work).startswith(str(REPO_ROOT / ".cache" / "mutation")))
+        self.assertNotIn("/tmp", str(work))
+
+    def test_workdir_is_stable_for_same_inputs(self):
+        a = mutation_probe.cpp_workdir(REPO_ROOT, "t", REPO_ROOT / "a.cpp")
+        b = mutation_probe.cpp_workdir(REPO_ROOT, "t", REPO_ROOT / "a.cpp")
+        self.assertEqual(a, b)
+
+    def test_workdir_distinct_across_targets(self):
+        """同一源文件、不同 target 不能共用副本目录（对象/二进制会互相覆盖）。"""
+        a = mutation_probe.cpp_workdir(REPO_ROOT, "t_one", REPO_ROOT / "a.cpp")
+        b = mutation_probe.cpp_workdir(REPO_ROOT, "t_two", REPO_ROOT / "a.cpp")
+        self.assertNotEqual(a, b)
+
+    def test_cache_dir_is_gitignored(self):
+        """AC5：副本目录必须被 `.gitignore` 覆盖，否则每次探测都污染 `git status`。
+
+        这条钉的是「`.cache/` 整目录被忽略」这个前提——它是 AC4 那条断言能成立的基础
+        （副本存在 + 工作区干净同时为真，只有 gitignore 覆盖才不矛盾）。
+        """
+        result = subprocess.run(
+            ["git", "check-ignore", "-v", ".cache/mutation/some-target/hash/src/a.cpp"],
+            cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0,
+                         f".cache/ 未被 gitignore 覆盖：{result.stdout}{result.stderr}")
+
+
+class CompileCommandRewriting(unittest.TestCase):
+    """shadow 编译命令的两处改写，各对应一个实测踩到的坑。"""
+
+    def test_launcher_is_stripped_from_front(self):
+        """`ccache g++ ...` → `g++ ...`：CCACHE_DIR 不持久，探针不替调用者猜缓存目录。
+
+        不剥掉时实测报 `ccache: error: Read-only file system`（沙箱下 ~/.cache 只读），
+        整个探测变成「候选全部跳过、0 个有效变异」——看起来像「没有可变异点」的假绿。
+        """
+        argv = mutation_probe._drop_compiler_launcher(["ccache", "/usr/bin/g++", "-O2", "-c", "a.cpp"])
+        self.assertEqual(argv, ["/usr/bin/g++", "-O2", "-c", "a.cpp"])
+
+    def test_launcher_strip_does_not_touch_arguments(self):
+        """只在最前面连续剥；参数里的同名路径片段不动（`-I/opt/ccache`）。"""
+        argv = mutation_probe._drop_compiler_launcher(["/usr/bin/g++", "-I/opt/ccache", "-c", "a.cpp"])
+        self.assertIn("-I/opt/ccache", argv)
+
+    def test_include_prefix_lands_before_compiler_options_not_before_launcher(self):
+        """`-I` 必须插在**编译器选项区**最前，不能插到 launcher 后面。
+
+        插到 `ccache` 后面实测报 `ccache: invalid option -- 'I'`——那不是变异的结果，
+        是命令行构造错误，会让每个候选都「编译失败」。
+        """
+        text = "/usr/bin/ccache /usr/bin/g++ -O2 -I/source/include -o a.o -c /src/a.cpp\n"
+        edge = mutation_probe.parse_ninja_edges(text)[0]
+        argv = edge.rewritten(output={"a.o": "/shadow/a.o"}, include_prefix="/shadow/include")
+        self.assertEqual(argv[0], "/usr/bin/ccache")
+        self.assertEqual(argv[1], "/usr/bin/g++")
+        self.assertIn("-I/shadow/include", argv)
+        self.assertLess(argv.index("-I/shadow/include"), argv.index("-I/source/include"))
+
+    def test_depfile_flags_are_stripped(self):
+        """`-MD` / `-MF x` / `-Wl,--dependency-file=...` 会写回**构建树**，必须剥掉。
+
+        变异只应产出 workdir 下的副本；写回构建树会让 ninja 的增量状态与「源码没改」
+        的事实不一致（下次真实构建可能跳过重编）。
+        """
+        argv = mutation_probe._strip_depfile_flags(
+            ["g++", "-MD", "-MT", "x.o", "-MF", "x.o.d", "-Wl,--dependency-file=link.d",
+             "-o", "x.o", "-c", "x.cpp"])
+        self.assertEqual(argv, ["g++", "-o", "x.o", "-c", "x.cpp"])
+
+
+class ShadowLayoutSeparatesTuFromHeader(unittest.TestCase):
+    """TU 变异替换编译输入；头变异只加 `-I` 前缀——混用会把头当 PCH 编译。
+
+    实测：把头文件路径塞进 `-c` 后 gcc 产出一个 135 MB 的
+    `GCC precompiled header`，链接报 `file not recognized: file format not recognized`，
+    于是**每一个**候选都「编译失败」被跳过——探测静默失效。
+    """
+
+    def _context(self, tmp: Path, *, include_root: Path, tu_files: set[str]):
+        build_dir = tmp / "build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        entries = [{"directory": str(build_dir), "command": "g++ -c x.cpp",
+                    "file": f, "output": "x.o"} for f in tu_files]
+        (build_dir / "compile_commands.json").write_text(json.dumps(entries), encoding="utf-8")
+        edge = mutation_probe.NinjaEdge(
+            raw="g++ -I" + str(include_root) + " -o a.o -c a.cpp",
+            kind="compile", argv=("g++", "-I" + str(include_root), "-o", "a.o", "-c", "a.cpp"),
+            cwd=build_dir, outputs=("a.o",), source="a.cpp",
+        )
+        return mutation_probe.CppContext(
+            build_dir=build_dir, target="t", workdir=tmp / "work", edges=[edge],
+            target_exe=tmp / "exe", test_working_dir=tmp, include_roots=(include_root,),
+        )
+
+    def test_translation_unit_replaces_compile_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            tu = tmp / "src" / "config.cpp"
+            tu.parent.mkdir()
+            tu.write_text("int f() { return 0; }\n", encoding="utf-8")
+            ctx = self._context(tmp, include_root=tmp / "include", tu_files={str(tu)})
+            _, prefix, replace_input = mutation_probe._shadow_layout(ctx, tu)
+            self.assertIsNone(prefix)
+            self.assertTrue(replace_input, "TU 变异必须替换编译输入，否则编的还是原文件")
+
+    def test_header_only_injects_include_prefix(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            include_root = tmp / "include"
+            header = include_root / "dztrader" / "io" / "atomic_file.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("inline void f() {}\n", encoding="utf-8")
+            ctx = self._context(tmp, include_root=include_root, tu_files=set())
+            shadow, prefix, replace_input = mutation_probe._shadow_layout(ctx, header)
+            self.assertIsNotNone(prefix, "头变异必须注入 -I 前缀才可能命中副本")
+            self.assertFalse(replace_input,
+                             "头变异**不能**替换编译输入——gcc 会把 .h 当 PCH 编译")
+            self.assertTrue(str(shadow).endswith("dztrader/io/atomic_file.h"))
+
+
+class CppExitCodes(unittest.TestCase):
+    """C++ 分支的三类退出码（0 完成 / 2 参数或基线 / 3 环境不可用）。
+
+    这些路径是审查最容易漏的：实现里 `return 3` 分散在四处（无 build dir、无 ninja/cmake、
+    构建失败、构建图解析失败），任何一处写成 `return 0` 都会让「环境坏了」被读成
+    「探测完成、0 个存活变异」——那是最危险的一种假绿。
+    """
+
+    def _run(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "mutation_probe.py"), *argv],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+
+    def test_missing_build_dir_exits_3(self):
+        result = self._run(["apps/sysmon/config.cpp", "--lang", "cpp", "--target", "t",
+                            "--build-dir", ".cache/definitely-not-a-build-dir"])
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("build dir not found", result.stderr)
+
+    def test_missing_source_exits_2_before_any_build_check(self):
+        """源文件不存在时先报 2：不该为一个不存在的输入去找构建树。"""
+        result = self._run(["no/such/file.cpp", "--lang", "cpp", "--target", "t"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("source not found", result.stderr)
+
+    def test_find_build_dir_returns_none_for_bad_explicit_path(self):
+        self.assertIsNone(mutation_probe.find_build_dir(".cache/definitely-not-a-build-dir"))
+
+    def test_find_build_dir_rejects_explicit_file(self):
+        """显式路径指向文件（不是目录）时同样返回 None，不静默降级为探测默认值。"""
+        self.assertIsNone(mutation_probe.find_build_dir("scripts/mutation_probe.py"))
+
+
+class WorktreeUntouchedAssertion(unittest.TestCase):
+    """AC4 的断言函数本身要被钉住——它错了整条隔离保证就没有可观测形式。"""
+
+    def test_clean_start_requires_empty_status_after(self):
+        """AC4 的字面形态：开跑干净 → 跑完 `git status --porcelain` 必须为空。"""
+        self.assertTrue(mutation_probe.worktree_untouched("", "", clean_at_start=True))
+        self.assertFalse(mutation_probe.worktree_untouched(
+            "", " M apps/sysmon/config.cpp\n", clean_at_start=True))
+        # 连 untracked 出现也算（AC4 原文是「为空」，不是「已跟踪文件没变」）
+        self.assertFalse(mutation_probe.worktree_untouched("", "?? new_file\n",
+                                                           clean_at_start=True))
+
+    def test_dirty_start_only_requires_no_new_change(self):
+        """开跑前就脏（共享工作区 / WIP 改动）时判「无新增」，否则人会把断言关掉。"""
+        self.assertTrue(mutation_probe.worktree_untouched(
+            " M a.py\n", " M a.py\n", clean_at_start=False))
+        self.assertFalse(mutation_probe.worktree_untouched(
+            " M a.py\n", " M a.py\n M b.py\n", clean_at_start=False))
+
+    def test_changed_snapshot_is_detected(self):
+        self.assertFalse(mutation_probe.worktree_untouched(
+            " M a.py\n", " M b.py\n", clean_at_start=False))
+
+
+class GtestFailureParsingIsGranular(unittest.TestCase):
+    """AC8 要的是「如实报告该变异只被 /dev/full 用例捕获」——粒度靠这个解析器。"""
+
+    def test_only_the_device_full_case_is_reported(self):
+        """两段检查都删时被 /dev/full 用例抓到，报告里必须**只有**它。
+
+        实现在 `atomic_file_test.cpp` 的注释里已诚实说明「本用例只能证明 flush 后与
+        close 后两段至少一段在工作」——探针要能复现这个粒度，而不是笼统报「被杀死」。
+        """
+        out = (
+            "[==========] Running 3 tests from 1 test suite.\n"
+            "[ RUN      ] AtomicFileTest.SaveFailureWhenTempPathBlocked\n"
+            "[       OK ] AtomicFileTest.SaveFailureWhenTempPathBlocked (0 ms)\n"
+            "[  FAILED  ] AtomicFileTest.SaveFailureWhenDeviceIsFull (1 ms)\n"
+            "[==========] 3 tests from 1 test suite ran. (2 ms total)\n"
+            "[  PASSED  ] 2 tests.\n"
+        )
+        self.assertEqual(mutation_probe.parse_gtest_failures(out),
+                         ["AtomicFileTest.SaveFailureWhenDeviceIsFull"])
 
 
 if __name__ == "__main__":
