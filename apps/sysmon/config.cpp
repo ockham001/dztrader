@@ -1,5 +1,6 @@
 #include "config.h"
 
+#include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/sysmon.h>
 
 #include <spdlog/spdlog.h>
@@ -27,47 +28,23 @@ json extract_sections(const json& full) {
     return cfg;
 }
 
-/// 原子写 JSON 文件（tmp + rename）：失败清理 tmp，不留下半截文件。
+/// 原子写 JSON 文件：先建父目录（缺失自愈），再走共享落盘原语（ADR 0077）。
 /// @throws std::runtime_error 目录创建/写入/close/rename 失败
+///
+/// 与其余 7 处的差异只有「建父目录」这一步：sysmon 是缺失自愈语义（配置不存在就
+/// 生成默认文件），所以父目录不存在时要建出来。落盘三步检查与 rename 原子替换
+/// 统一在 `dztrader::io::save_json_atomic`。
 void write_json_atomic(const std::filesystem::path& path, const json& full) {
-    std::error_code ec;
     const auto parent = path.parent_path();
     if (!parent.empty()) {
+        std::error_code ec;
         std::filesystem::create_directories(parent, ec);
         if (ec) {
             throw std::runtime_error("config dir create failed | path=" + parent.string() +
                                      " error=\"" + ec.message() + "\"");
         }
     }
-    auto tmp = path;
-    tmp += ".tmp";
-    try {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            throw std::runtime_error("config write failed | path=" + tmp.string());
-        }
-        ofs << full.dump(2);
-        ofs.flush();
-        if (!ofs) {
-            throw std::runtime_error("config write failed | path=" + tmp.string());
-        }
-        // 显式 close 并检查：磁盘满/配额耗尽时 ofstream 析构会丢弃错误，
-        // 直接 rename 会把截断文件提升为正式配置文件。
-        ofs.close();
-        if (!ofs) {
-            throw std::runtime_error("config write failed | path=" + tmp.string());
-        }
-        std::error_code rename_ec;
-        std::filesystem::rename(tmp, path, rename_ec);
-        if (rename_ec) {
-            throw std::runtime_error("config rename failed | from=" + tmp.string() + " to=" +
-                                     path.string() + " error=\"" + rename_ec.message() + "\"");
-        }
-    } catch (const std::exception&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        throw;
-    }
+    dztrader::io::save_json_atomic(path, full);
 }
 
 /// 读取并解析 JSON 对象文件（不检查存在性；调用方负责）。

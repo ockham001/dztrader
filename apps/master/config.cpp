@@ -4,6 +4,7 @@
 #include <dztrader/core/exception.h>
 #include <dztrader/core/json_section.h>
 #include <dztrader/error.h>
+#include <dztrader/io/atomic_file.h>
 #include <spdlog/spdlog.h>
 #include <nlohmann/json.hpp>
 
@@ -341,36 +342,8 @@ void remove_webui_section(const std::filesystem::path& config_path) {
     if (!full.is_object() || !full.contains("webui")) return;
     full.erase("webui");
 
-    // 原子写回整个文件 (tmp+rename)，错误处理与 save_json_section 一致
-    auto tmp = config_path;
-    tmp += ".tmp";
-    try {
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                throw std::runtime_error("open failed | path=" + tmp.string());
-            }
-            ofs << full.dump(2);
-            ofs.flush();
-            if (!ofs) {
-                throw std::runtime_error("write failed | path=" + tmp.string());
-            }
-            ofs.close();
-            if (!ofs) {
-                throw std::runtime_error("close failed | path=" + tmp.string());
-            }
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, config_path, ec);
-        if (ec) {
-            throw std::runtime_error("rename failed | from=" + tmp.string() +
-                                     " to=" + config_path.string());
-        }
-    } catch (const std::exception&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        throw;
-    }
+    // 原子写回整个文件：走共享落盘原语（ADR 0077）
+    dztrader::io::save_json_atomic(config_path, full);
 }
 
 void write_strategy_section(const std::filesystem::path& config_path,
@@ -483,11 +456,9 @@ void generate_default_config(const std::filesystem::path& json_path) {
                            {"internal", internal},
                            {"shm", {{"meta_file_size", 1 * 1024 * 1024}, {"event", shm_event}}}};
 
-    std::ofstream ofs(json_path);
-    if (!ofs) {
-        throw std::runtime_error("create config file failed | path=\"" + json_path.string() + "\"");
-    }
-    ofs << full.dump(2);
+    // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件——
+    // 进程拿到一份截断的 default 配置会比"文件不存在"更难排查。
+    dztrader::io::save_json_atomic(json_path, full);
 }
 
 // ---- MasterConfig ----

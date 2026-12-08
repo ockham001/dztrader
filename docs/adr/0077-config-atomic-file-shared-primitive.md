@@ -67,3 +67,28 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) Decision 2 的「两
 - 负面：`libs/core` 对 `strategy_api_headers` 的 PUBLIC 依赖从「仅用 `DzDate` 等契约类型」扩大到「用 SDK 的实现型头」。方向未变（架构文档本就如此规定），但耦合面变大——若将来 SDK 公开面要裁剪，这个头会被牵连。
 - **收敛方向（AGENTS §三.1）**：本 ADR 完成后**尚有 7 处未接入**（Decision 3 列出）。按 §三.1「下一张动这块的票必须先收口」，下一张触及配置写盘的票应优先完成这 7 处的接入，而不是继续新增实现。接入时 `json_section.h` 的 9 个调用方签名不变，改动仅在其内部实现。
 - 测试责任：`atomic_file.h` 需要独立的单测（落在 `libs/strategy_api/tests/`，复用 `bar_strategy_config_file_test.cpp` 的失败路径手法，含 `/dev/full` 覆盖写入段）；`json_section.h` 与其 9 个调用方的既有测试是行为不变的回归证据。
+
+## Amend（#682，2026-12-08）：其余 8 处接入完成 + 签名修订
+
+> Decision 3 的「本票只落地原语 + 第一个消费方」是 #680 当时的范围决策，**保留原文不改**（AGENTS §三 ADR 纪律）。本段记录 #682 完成接入后的实际状态。
+
+**实际接入 8 处**（原 Decision 3 列 7 处 + 实施时发现的第 8 处）：
+
+| 位置 | 保留的语义差异 |
+|---|---|
+| `libs/core/.../json_section.h` | section 补丁、损坏时备份后继续（**9 个调用方签名不变**，改动仅在其内部实现） |
+| `apps/sysmon/config.cpp` | **建父目录**（缺失自愈）、整文件写 |
+| `apps/webui/settings_controller.cpp` | 损坏备份 + `spdlog::warn` 记 `ec.message()` |
+| `libs/platform/src/auto_login.cpp` | 备份后继续，静默 |
+| `libs/platform/src/ctp_md_config.cpp` | 同上 |
+| `libs/platform/src/log_config.cpp` | 备份后继续 + `SPDLOG_ERROR` 记 `ec.message()` |
+| `libs/platform/src/shm_config.cpp` | 同上（静默） |
+| `apps/master/config.cpp` | 整文件替换（**Decision 3 清单外**，`remove_webui_section` 里逐字复制的落盘序列） |
+
+**签名修订**：`try_backup_corrupt_file` 返回类型 `bool` → `std::error_code`。原 `bool` 把「备份失败」与「源不存在」混成一个 `false`，且丢掉 `ec.message()`——而 `webui` 与 `log_config` 需要把原因记进日志。不需要原因的调用方 `(void)` 忽略。这让 Decision 3 登记的「已知缺口」得以关闭。
+
+**收敛指标（代码中，排除测试）**：`ofstream.*ios::binary` 只剩 `io/atomic_file.h` 一处；`.corrupt.` 只剩该头的实现与注释。`libs/shm/` 的 3 处 `ofstream` 是 SHM 页文件创建（`channel_meta` / `page_pool`），非配置写。
+
+**仍然存在的重复（不在本 ADR 承诺面内）**：`apps/master/config.cpp` 的 `generate_default_config` 与 `apps/webui/config.cpp` 的同名函数仍是裸 `std::ofstream + dump(2)`（无 close 检查、非原子写）。它们的语义是「文件不存在时创建默认配置」，与「原子替换已有文件」不同，且都在 `create_directories` + 存在性守卫之后。是否纳入共享原语属下一次决策。
+
+**可观测行为变化**：各处的失败 prose 从 `open failed | ...` / `write failed | ...` / `close failed | ...` 统一为 `config write failed | path=... reason=...`。全仓测试与调用方均未依赖旧 prose（`git grep 'open failed\|write failed\|close failed'` 在 apps/libs 无命中），故无兼容影响。

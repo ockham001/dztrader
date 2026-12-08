@@ -315,7 +315,7 @@ TEST_F(AtomicFileTest, TryBackupCorruptFileRenamesWithTimestamp) {
     const std::string corrupt = R"({"broken": )";
     write_text(path, corrupt);
 
-    EXPECT_TRUE(dztrader::io::try_backup_corrupt_file(path));
+    EXPECT_FALSE(dztrader::io::try_backup_corrupt_file(path)) << "empty error_code means success";
 
     EXPECT_FALSE(fs::exists(path));
     // 备份文件名 = `<原名>.corrupt.<秒级时间戳>`
@@ -330,11 +330,17 @@ TEST_F(AtomicFileTest, TryBackupCorruptFileRenamesWithTimestamp) {
     EXPECT_EQ(read_text(backups.front()), corrupt);
 }
 
-// 备份失败（源文件不存在）→ 返回 false，不抛异常（尽力而为语义）。
-TEST_F(AtomicFileTest, TryBackupCorruptFileReturnsFalseWhenSourceMissing) {
+// 备份失败（源文件不存在）→ 返回非空 error_code（带原因），不抛异常（尽力而为语义）。
+//
+// 返回 error_code 而非 bool 的理由：`webui/settings_controller.cpp` 与 `log_config.cpp`
+// 需要把 `ec.message()` 记进日志（ADR 0077 决策 3 修订）。
+TEST_F(AtomicFileTest, TryBackupCorruptFileReturnsErrorCodeWhenSourceMissing) {
     const fs::path path = path_in_root("absent.json");
 
-    EXPECT_FALSE(dztrader::io::try_backup_corrupt_file(path));
+    const std::error_code ec = dztrader::io::try_backup_corrupt_file(path);
+
+    EXPECT_TRUE(ec) << "missing source must report an error";
+    EXPECT_FALSE(ec.message().empty()) << "reason must be carried for log lines";
     EXPECT_FALSE(fs::exists(path));
 }
 

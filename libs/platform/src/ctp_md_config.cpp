@@ -1,3 +1,4 @@
+#include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/ctp_md_config.h>
 
 #include <algorithm>
@@ -5,7 +6,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <chrono>
 #include <fstream>
 
 namespace dztrader::platform {
@@ -397,22 +397,16 @@ void CtpMdConfig::save_cfg_to_file(const CtpMdConfigData& cfg) const {
     if (std::filesystem::exists(cfg_path_)) {
         std::ifstream ifs(cfg_path_);
         if (ifs) {
-            auto backup_corrupt = [this]() {
-                std::error_code ec;
-                auto backup = cfg_path_;
-                backup += ".corrupt." + std::to_string(std::chrono::system_clock::to_time_t(
-                                            std::chrono::system_clock::now()));
-                std::filesystem::rename(cfg_path_, backup, ec);
-            };
+            // 备份失败不阻断 save（可能 permission denied），此处静默（改造前行为）。
             try {
                 ifs >> full;
             } catch (const std::exception&) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
             if (!section_.empty() && !full.is_object()) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
         }
     }
@@ -421,29 +415,8 @@ void CtpMdConfig::save_cfg_to_file(const CtpMdConfigData& cfg) const {
     } else {
         full[section_] = cfg;
     }
-    auto tmp = cfg_path_;
-    tmp += ".tmp";
-    try {
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) throw std::runtime_error("open failed | path=" + tmp.string());
-            ofs << full.dump(2);
-            ofs.flush();
-            if (!ofs) throw std::runtime_error("write failed | path=" + tmp.string());
-            ofs.close();
-            if (!ofs) throw std::runtime_error("close failed | path=" + tmp.string());
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, cfg_path_, ec);
-        if (ec) {
-            throw std::runtime_error("rename failed | from=" + tmp.string() +
-                                     " to=" + cfg_path_.string());
-        }
-    } catch (const std::exception&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        throw;
-    }
+    // 落盘走共享原语（ADR 0077）：三步流状态检查 + rename 原子替换 + 失败清理 tmp
+    dztrader::io::save_json_atomic(cfg_path_, full);
 }
 
 void CtpMdConfig::load() {

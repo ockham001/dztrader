@@ -1,6 +1,6 @@
+#include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/log_config.h>
 
-#include <chrono>
 #include <fstream>
 #include <stdexcept>
 
@@ -148,11 +148,7 @@ void LogConfig::save_cfg_to_file(const nlohmann::json& cfg) const {
             // 损坏备份（解析失败或根非 object）：备份后用空 object 起步
             // （复用 core::save_json_section 模式，防单 section 写入丢失全部配置）
             auto backup_corrupt = [this]() {
-                std::error_code ec;
-                auto backup = cfg_path_;
-                backup += ".corrupt." + std::to_string(std::chrono::system_clock::to_time_t(
-                                            std::chrono::system_clock::now()));
-                std::filesystem::rename(cfg_path_, backup, ec);
+                const std::error_code ec = dztrader::io::try_backup_corrupt_file(cfg_path_);
                 if (ec) {
                     SPDLOG_ERROR("backup corrupt config failed | path={} error=\"{}\"",
                                  cfg_path_.string(), ec.message());
@@ -177,36 +173,8 @@ void LogConfig::save_cfg_to_file(const nlohmann::json& cfg) const {
     } else {
         full[section_] = cfg;
     }
-    // tmp + rename 原子写，显式 close 检查（复用 core::save_json_section 模式）
-    auto tmp = cfg_path_;
-    tmp += ".tmp";
-    try {
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) {
-                throw std::runtime_error("open failed | path=" + tmp.string());
-            }
-            ofs << full.dump(2);
-            ofs.flush();
-            if (!ofs) {
-                throw std::runtime_error("write failed | path=" + tmp.string());
-            }
-            ofs.close();
-            if (!ofs) {
-                throw std::runtime_error("close failed | path=" + tmp.string());
-            }
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, cfg_path_, ec);
-        if (ec) {
-            throw std::runtime_error("rename failed | from=" + tmp.string() +
-                                     " to=" + cfg_path_.string());
-        }
-    } catch (const std::exception&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        throw;
-    }
+    // 落盘走共享原语（ADR 0077）：三步流状态检查 + rename 原子替换 + 失败清理 tmp
+    dztrader::io::save_json_atomic(cfg_path_, full);
 }
 
 void LogConfig::load() {
