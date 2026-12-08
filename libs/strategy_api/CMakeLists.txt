@@ -403,3 +403,157 @@ foreach(probe
     add_test(NAME ${probe} COMMAND ${probe})
     set_tests_properties(${probe} PROPERTIES LABELS fast)
 endforeach()
+
+# ============================================================
+# 公开头逐头自包含编译检查 (#688)
+#
+# 缺口：上面的 json_sdk_probe 把**所有**公开头塞进同一 TU，只证明「每个头被某个 TU
+# 包含过」，**不证明「每个头能独立编译」**——头 A 少 include 了 `<stdexcept>`，只要
+# 它在探针里排在恰好（传递）提供该头的头 B 之后，探针依旧绿；而下游策略作者单独
+# include A 时编译失败。本检查为 include/ 下每个公开头生成一个**只包含它**的 TU，并只链
+# `strategy_api_headers`（编译命令里没有任何内部 / 第三方 include 路径），即「下游策略
+# 作者自己的工程」等价环境——与上面两个探针相同的连接口径，并沿用同一份遮蔽门禁
+# （DZ_SDK_HEADER_PROBE_WARNINGS）。
+# 逐头独立 target（而非一个 target 多 source）是**失败形态**要求：某个头坏掉时 ninja
+# 输出里的 target 名直接就是哪个头，例如 sdk_hdr_selfcontained_io_atomic_file。
+#
+# 判据边界（#688 审查补充）：本检查证明的是「单独 include 该头能编译」。头**自己的**
+# include 图（如 atomic_file.h → json.h → 内置 nlohmann 单头）提供的符号不算缺陷——那是
+# 该头声明的依赖面，下游同样会拿到。所以失败注入要删「没有其它传递来源的 include」：
+# 实测删 atomic_file.h 的 `<string>` 仍绿（json.h 传递提供），删 `<fstream>` 才红。
+# #678 的 `<stdexcept>` 事故（`bar_strategy/config_file.h`，它本身也是公开头）属于
+# 「头自己的 include 图掩盖缺失」，本检查看不到——那是 include-what-you-use 的范畴，
+# 票面明确不做；本检查专治「靠探针里其它头先被包含」这种**下游单独 include 会失败**的
+# 形态，而本仓探针顺序固定、永远发现不了它。
+#
+# 覆盖范围**只有** libs/strategy_api/include/：内部头（libs/core 等）依赖 Conan 提供的
+# `<nlohmann/json.hpp>` 等路径，没有 Conan 上下文编不过，不适用本检查（#688 范围说明）。
+#
+# 排除清单的**单一真相源是 DZ_SDK_PUBLIC_HEADER_EXCLUDED_FRAGMENTS**：configure 期把
+# 「实际检查的公开头」与「被排除的非公开头」两份**分类结果**生成成
+# sdk_public_header_check_manifest.h；public_header_coverage_test.cpp 只读这份清单，
+# C++ 侧不再重复实现排除判据（review-checklist §2.4：同一判定不许两处定义）。
+#
+# version.h **纳入**：它是上方 version 段 configure_file 生成到源码树的公开头，
+# libs/strategy_api 在其后 add_subdirectory，故本段 glob 时它已存在；内容只有版本宏，
+# 逐头编译应恒绿。不排除它——外部策略作者会 include 它，排除等于漏掉一个真实门面。
+# ============================================================
+set(DZ_SDK_PUBLIC_HEADER_EXCLUDED_FRAGMENTS "third_party/")
+set(DZ_SDK_HEADER_CHECK_DIR "${CMAKE_BINARY_DIR}/header_selfcontained")
+file(MAKE_DIRECTORY "${DZ_SDK_HEADER_CHECK_DIR}")
+
+# 只在内容变化时写生成文件：configure 每次都会跑，无条件 file(WRITE) 会刷新 mtime，
+# 让「只改了无关 CMakeLists」的 reconfigure 也把全部生成 TU 重编一遍（#688 审查）。
+# 生成物内容只依赖头文件路径列表，不变则 mtime 保持，增量构建不被打断。
+function(dz_sdk_write_if_different path content)
+    if(EXISTS "${path}")
+        file(READ "${path}" existing_content)
+        if(existing_content STREQUAL "${content}")
+            return()
+        endif()
+    endif()
+    file(WRITE "${path}" "${content}")
+endfunction()
+
+# 公开头分类：include 名包含排除片段 → 非公开面；其余逐个进入自包含编译检查
+file(GLOB_RECURSE DZ_SDK_PUBLIC_HEADERS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h")
+set(DZ_SDK_HEADER_CHECK_INCLUDE_NAMES "")
+set(DZ_SDK_HEADER_CHECK_EXCLUDED_NAMES "")
+foreach(header IN LISTS DZ_SDK_PUBLIC_HEADERS)
+    file(RELATIVE_PATH include_rel "${CMAKE_CURRENT_SOURCE_DIR}/include" "${header}")
+    set(is_excluded FALSE)
+    foreach(fragment IN LISTS DZ_SDK_PUBLIC_HEADER_EXCLUDED_FRAGMENTS)
+        string(FIND "${include_rel}" "${fragment}" fragment_pos)
+        if(NOT fragment_pos EQUAL -1)
+            set(is_excluded TRUE)
+        endif()
+    endforeach()
+    if(is_excluded)
+        list(APPEND DZ_SDK_HEADER_CHECK_EXCLUDED_NAMES "${include_rel}")
+    else()
+        list(APPEND DZ_SDK_HEADER_CHECK_INCLUDE_NAMES "${include_rel}")
+    endif()
+endforeach()
+list(SORT DZ_SDK_HEADER_CHECK_INCLUDE_NAMES)
+list(SORT DZ_SDK_HEADER_CHECK_EXCLUDED_NAMES)
+list(LENGTH DZ_SDK_HEADER_CHECK_INCLUDE_NAMES _dz_checked_count)
+list(LENGTH DZ_SDK_HEADER_CHECK_EXCLUDED_NAMES _dz_excluded_count)
+
+# 生成共用清单头（CMake → C++ 的唯一交接面）：两份清单都是**最终分类结果**，C++ 侧
+# 只做集合一致性与探针覆盖断言，不再实现排除判据。
+set(_dz_checked_entries "")
+foreach(include_name IN LISTS DZ_SDK_HEADER_CHECK_INCLUDE_NAMES)
+    string(APPEND _dz_checked_entries "    \"${include_name}\",\n")
+endforeach()
+set(_dz_excluded_entries "")
+foreach(include_name IN LISTS DZ_SDK_HEADER_CHECK_EXCLUDED_NAMES)
+    string(APPEND _dz_excluded_entries "    \"${include_name}\",\n")
+endforeach()
+dz_sdk_write_if_different("${DZ_SDK_HEADER_CHECK_DIR}/sdk_public_header_check_manifest.h"
+"// 由 libs/strategy_api/CMakeLists.txt 在 configure 期生成 (#688)，不要手改。
+//
+// 公开头逐头自包含编译检查（CMake 侧）与 public_header_coverage_test.cpp（C++ 侧）的
+// 唯一交接面：本次 configure 实际编译检查的公开头清单 + 被排除的非公开头清单。
+// 划分判据（排除片段）只存在于 CMake 变量 DZ_SDK_PUBLIC_HEADER_EXCLUDED_FRAGMENTS。
+#ifndef DZTRADER_SDK_PUBLIC_HEADER_CHECK_MANIFEST_H_
+#define DZTRADER_SDK_PUBLIC_HEADER_CHECK_MANIFEST_H_
+
+#include <array>
+#include <string_view>
+
+namespace dztrader::sdk_header_check {
+
+/// @brief 逐头自包含检查实际编译的公开头（include 名，已排序）
+inline constexpr std::array<std::string_view, ${_dz_checked_count}> SDK_CHECKED_INCLUDES = {
+${_dz_checked_entries}};
+
+/// @brief 被排除的非公开头（include 名，已排序）；划分判据见 CMake 侧
+inline constexpr std::array<std::string_view, ${_dz_excluded_count}> SDK_EXCLUDED_INCLUDES = {
+${_dz_excluded_entries}};
+
+}  // namespace dztrader::sdk_header_check
+
+#endif /* DZTRADER_SDK_PUBLIC_HEADER_CHECK_MANIFEST_H_ */
+")
+
+# 每个待检查公开头一个独立 TU + 独立 OBJECT target（只链 strategy_api_headers + 遮蔽门禁）
+set(DZ_SDK_HEADER_CHECK_TARGETS "")
+foreach(include_name IN LISTS DZ_SDK_HEADER_CHECK_INCLUDE_NAMES)
+    # include 名 → target / 生成 TU 的文件名：
+    #   `dztrader/io/atomic_file.h` → `io_atomic_file`（与票面示例一致，去掉公共根）
+    #   聚合头 `dztrader.h` 去掉 .h 会与公共根同名，故保留 `_h`（dztrader_h）
+    string(REGEX REPLACE "^dztrader/" "" header_stem "${include_name}")
+    string(REGEX REPLACE "\\.h$" "" header_stem "${header_stem}")
+    if(header_stem STREQUAL "dztrader")
+        set(header_stem "dztrader_h")
+    endif()
+    string(REPLACE "/" "_" header_stem "${header_stem}")
+    set(check_target "sdk_hdr_selfcontained_${header_stem}")
+    set(generated_tu "${DZ_SDK_HEADER_CHECK_DIR}/${header_stem}.cpp")
+    dz_sdk_write_if_different("${generated_tu}"
+"// 由 libs/strategy_api/CMakeLists.txt 在 configure 期生成 (#688)，不要手改。
+// 逐头自包含检查：本 TU 只包含一个公开头，target 只链 strategy_api_headers。
+#include <${include_name}>
+")
+    add_library(${check_target} OBJECT "${generated_tu}")
+    target_link_libraries(${check_target} PRIVATE strategy_api_headers)
+    target_compile_options(${check_target} PRIVATE ${DZ_SDK_HEADER_PROBE_WARNINGS})
+    list(APPEND DZ_SDK_HEADER_CHECK_TARGETS ${check_target})
+endforeach()
+message(STATUS "sdk public header self-contained check: ${_dz_checked_count} checked, ${_dz_excluded_count} excluded")
+
+# 公开头覆盖探针与逐头自包含检查是同一道门禁的两半：
+#   - 本测试 include 生成清单（分类结果），断言「清单里的每个头都被探针包含」+
+#     「清单与目录内容一致」+「被排除的头不出现在公开面探针里（防误排除）」；
+#   - CI 分片只构建本片 target（`cmake --build --target` 不构建 ALL，见
+#     cmake/DzShards.cmake），「在 ALL 里」不等于「在 PR CI 里」。把逐头检查挂到本片
+#     的测试上，分片构建它时也会编译这些 TU —— 否则改坏公开头要等 main push 的全量
+#     构建才发现，PR 与固定顺序的探针都还是绿的（本票要消除的正是这种盲区）。
+#     `gate build` 全量构建天然覆盖，此处只补分片路径。
+# 刻意不用 if(TARGET ...) 兜底：测试目标由上方 SDK_TESTS 循环按文件 glob 创建，若源文件
+# 改名，configure 期直接报「target 不存在」比静默少挂依赖更早、更明确。
+target_include_directories(dztrader_sdk_public_header_coverage_test PRIVATE
+    "${DZ_SDK_HEADER_CHECK_DIR}")
+add_dependencies(dztrader_sdk_public_header_coverage_test
+    ${DZ_SDK_HEADER_CHECK_TARGETS})

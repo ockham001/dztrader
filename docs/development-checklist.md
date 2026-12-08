@@ -61,3 +61,4 @@
 | D5 | 策略 SDK 变更（无前端/契约联动时） | 仍须跑 C 段的本地预检：log-format / clang-format / test-portability / docs-links / JSON vendor version |
 | D6 | 改内置第三方头（`dztrader/third_party/`，当前只有 nlohmann/json 单头） | **整文件替换**，不做局部补丁；`conanfile.py` 与单头版本**同一次提交**升级（ADR 0026 决策 6）；`scripts/check_json_vendor_version.py --selftest` + 无参校验三方一致（conanfile / 版本宏 / `VENDORED.md` 的版本与 SHA-256），已接入 preflight |
 | D7 | 改 `dztrader/json.h`（JSON 取用入口）或增删内置头 | 双模编译检查 `ctest -R "json_probe"`（`json_sdk_probe_builtin` / `_external` 各编译并运行一次，**只链 SDK include 路径**）+ `aggregate_header_probe`（`<dztrader.h>` 不得引入内置单头）；两种模式都必须绿 |
+| D8 | 新增/修改 `libs/strategy_api/include/` 公开头 | 构建期**逐头自包含编译检查**（`libs/strategy_api/CMakeLists.txt`）：每个公开头一个独立 TU，只链 `strategy_api_headers`（下游策略作者等价环境）；新增头由 glob 自动纳入。`public_header_coverage_test.cpp` 断言生成清单里的头都被探针包含，且清单与目录内容一致（#688） |
