@@ -858,6 +858,177 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ---
 
+### 2.11 数据浏览
+
+「数据管理」页（路由 `/data`，侧边栏导航项）的**数据浏览器**：schema 驱动、按「可浏览表注册表」读取**行情库** `market.db` 的四张平台自有表——`instruments`（合约字典）与 `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价）。三个 REST 端点，全部直连 SQLite；**不新增任何帧**（不涉及跨进程协议、不占帧号）。
+
+**权限**：两个 GET 端点对**所有已认证用户**可读（已认证由 §1 的全局规则保证，handler 不重复判权限，与 §2.9 读端点同型）；删除端点**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。
+
+**只读 + 删行**：本页对数据的写能力**只有删除**；不提供新增、修改与单元格编辑——编辑一律用外部工具（如 DB Browser for SQLite）。删除**不广播** `data_changed`，是 §1「数据变更联动」的**已知例外**（其他客户端不会自动刷新；前端删除成功后自行刷新当前查询）。
+
+**降级与真错误的分界**：读端点读行情库失败走 200 `{"available":false,"reason":<code>}`（与 §2.9.8 同形；本页只有行情库一个故障域，故字段名是 `reason`，取值就是行情库那套 not_found / schema_mismatch / open_failed / busy，**不含 query_failed**）。**删除失败必须是真错误**（4xx/5xx + `code`，见 §2.11.4），不得返回 `{available:false}` 降级体——「删了」与「以为删了」后果不同，降级语义会让用户误判。
+
+#### 2.11.1 OFFSET 深翻页例外与边界
+
+**例外**：本页行查询是**按结果集行号随机定位**——无过滤无排序时行号即表行序（默认按业务键升序），有过滤 / 排序时是结果集内的行序。前端滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段。因此本节端点**允许 OFFSET 深翻页**（`LIMIT/OFFSET`），作用域**仅限本节**：
+
+- 只允许 `market.db` 的上述四张表；
+- 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行），其余三张是编译期种子（93 / 343 / 153 行）；3 万行档实测（WAL、2 MB cache、每请求新连接）`LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
+
+**边界**：§1「交易数据端点通用规则」与 §2.9.2 的「禁止 OFFSET 深翻页」**原文不变、继续有效**，仍只约束 §2.9 交易数据列表。那条禁令的事实前提是「百万行 + dzweb 单 IO 线程 + 游标顺序分页」；本页前提不同（小表、行号定位是产品要求），故在本节说明例外，不改通则。**例外不是先例**：将来把 `trade.db`（百万行级）或任何超过 10 万行的表接进注册表，必须另立 ADR 并改用锚点 / 游标方案，不得直接复用本节的 OFFSET。
+
+**深翻页护栏**：行查询在 `total` 超过 100,000 **且** `offset` 达到 100,000 **且** `offset < total` 时拒绝，回 **400** `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}`，提示先加过滤缩小结果集；`offset >= total` 的请求直接返回空 items，不触发护栏。今天永不触发（最大表 29,816 行），是为将来接入大表留的护栏；`limit` 不参与该判据。
+
+#### 2.11.2 表清单
+
+`GET /api/data-browser/tables`——任意已认证用户。
+
+返回可浏览表注册表。无请求参数；除 §1 全局认证的 401 外无其它错误。本端点**只读编译期声明、不打开行情库**，因此不降级（没有 `available` 字段）：
+
+```json
+{
+  "tables": [
+    {
+      "name": "instruments",
+      "label": "合约信息",
+      "deletable": true,
+      "empty_hint": "合约字典为空——td 的 sync_instruments 未开启，登录后才会同步",
+      "columns": [
+        { "name": "instrument_id", "type": "text", "primary_key": true, "not_null": true },
+        { "name": "contract_size", "type": "real", "primary_key": false, "not_null": true }
+      ]
+    }
+  ]
+}
+```
+
+（示例省略了其余表与剩余列。）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| tables | array\<object\> | 按注册表声明序：`instruments` → `trading_sessions` → `trading_session_segments` → `auction_windows`；四张表全部注册 |
+| tables[].name | string | 真实表名（与 DB Browser 对照用） |
+| tables[].label | string | 中文标签：合约信息 / 交易小节 / 小节时段 / 集合竞价 |
+| tables[].deletable | bool | 该表是否允许删除行（删除端点的权威判据；四张表当前均为 true，字段为将来只读表预留） |
+| tables[].empty_hint | string | 可选；表为空时展示给用户的说明（仅合约字典需要——空表是「sync_instruments 未开启」而非页面故障）；缺省时前端显示通用空态 |
+| tables[].columns | array\<object\> | 列元数据，顺序 = `TableSchema` 声明序；含平台内部列（与 DB Browser 可见列一致），前端不得过滤或重排 |
+| tables[].columns[].name | string | 列名 |
+| tables[].columns[].type | string | `text` / `integer` / `real`（列声明类型） |
+| tables[].columns[].primary_key | bool | 是否主键列（`business_key_columns()`；删除的行标识由它推导） |
+| tables[].columns[].not_null | bool | 是否 `NOT NULL`（仅供前端提示，不参与请求构造） |
+
+**列元数据来源**：`dbschema::TableSchema` / `ColumnSchema` 的编译期声明（`instruments_schema()` 与 `trading_session_schemas()`），**不用 `PRAGMA table_info` 运行时反射，前端不硬编码表名与列清单**。新增可浏览表 = 注册表加一条，不改前端。
+
+#### 2.11.3 行查询
+
+`GET /api/data-browser/tables/{table}/rows`——任意已认证用户。
+
+参数（query string）：
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| offset | int | 0 | 结果集起始行号（过滤与排序之后），≥ 0；超过 `total` 返回空 items（不是错误） |
+| limit | int | 200 | 单页行数，1–1000；越界或非整数 → 400 |
+| sort | string | 业务键 | 排序列名，必须在列元数据内；缺省 = 业务键（`business_key_columns()`）升序 |
+| dir | string | asc | `asc` / `desc`，仅在给出 `sort` 时生效 |
+| filters | string | 空 | URL 编码的 JSON 数组（见下）；缺省或空数组 = 无过滤 |
+
+**过滤（filters）**：JSON 数组，元素 `{"column": 列名, "op": 运算符, "value": 值}`，多列条件**叠加为 AND**。同一列最多一个条件（重复 → 400）。运算符按列类型裁剪：
+
+| 列类型 | 运算符 | value |
+|---|---|---|
+| text | contains / eq / ne / begins / ends / is_null | 字符串；is_null 省略 value |
+| integer / real | eq / ne / gt / ge / lt / le / between | JSON number；between 为 `[low, high]` 两元素数组，闭区间且 low ≤ high |
+
+- 文本匹配按 **SQLite `LIKE` 语义**（ASCII 大小写不敏感）；用户输入中的 `%` / `_` 按字面量匹配（后端负责转义），不做通配符解释。
+- 数值条件 value 必须是 JSON number（字符串 / null / 对象 → 400）；文本条件必须是 JSON string。
+- 未知列名、未知运算符、运算符与列类型不符、between 只给一端或 low > high、非文本列传 is_null → 400 `{"error":"bad request"}`（无 `code`，与 §2.9.2 的参数错误同口径）。
+- NULL 按 SQL 三值逻辑：值比较运算符（eq / ne / gt / …）**不匹配** NULL 行；文本列用 is_null 显式筛 NULL。
+
+**响应**：200
+
+```json
+{
+  "available": true,
+  "total": 29816,
+  "items": [
+    { "instrument_id": "rb2601", "exchange_id": "SHFE", "contract_size": 10.0 }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| available | bool | true = 行情库可读；false = 降级（此时响应只有 available 与 reason 两个键） |
+| total | int | 当前过滤条件下的总行数（与 offset / limit 无关；前端据此算滚动条比例）；与 items 同源 |
+| items | array\<object\> | 当前页行：键 = 列名，值按列类型映射（text → string、integer → JSON integer、real → JSON number、NULL → null）；空数组 = 无数据 |
+
+- 排序：`ORDER BY <sort 列或业务键> <dir>`，**末尾恒追加业务键升序作为稳定 tie-break**，保证同一查询的分页无重复、无遗漏。文本排序按 SQLite 默认（二进制）序。
+- `offset` 是**结果集**行号而非物理表行号；过滤或排序变化时前端必须把 offset 归零。
+- `total` 与分页同条件、每次重算，不做缓存（删除后下一请求自然变小）。
+
+**降级**（200 `{"available":false,"reason":<code>}`）：行情库不可用时响应只有这两个键，不含 items / total。reason 取值 = 行情库那套：not_found（库文件不存在 / 尚未建库）、schema_mismatch（版本不符）、open_failed（打开失败，含只读 / 无法打开）、busy（200 ms 内未取得读锁）。**没有 query_failed**——查询执行失败不是库不可用，见下。前端必须展示降级提示，**不得**用 0 行冒充。
+
+**错误**：
+
+| 状态 | 响应 | 触发 |
+|---|---|---|
+| 400 | `{"error":"invalid table","code":"invalid_table"}` | table 不在注册表 |
+| 400 | `{"error":"bad request"}` | offset / limit / sort / dir / filters 非法（无 `code`） |
+| 400 | `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}` | 深翻页护栏（§2.11.1：`total` > 100,000 且 100,000 ≤ `offset` < `total`） |
+| 500 | `{"error":"query failed"}` | 查询执行失败（无 `code`；不是降级——不返回 `{available:false}`） |
+| 504 | `{"error":"query timeout, add filters first","code":"query_timeout"}` | 单次查询超过 5 s（服务端中止；3 万行内不会触发） |
+
+服务端在 5 s 处中止慢查询并回 504，前端提示「排序太慢，请先加过滤」；不得无限等待（dzweb 只有单 IO 线程）。
+
+#### 2.11.4 删除行
+
+`POST /api/data-browser/tables/{table}/rows/delete`——**仅 admin**；非 admin → 403 `{"error":"admin required","code":"admin_required"}`。
+
+用 POST 动作端点而不是 `DELETE` + body：行标识集合放在 JSON body（批量删多行），避免 DELETE 请求体在代理 / 客户端被丢弃；也不逐行发请求（批量会变成 N 次写锁）。
+
+**请求体**：
+
+```json
+{ "rows": [ { "instrument_id": "rb2601" }, { "instrument_id": "rb2602" } ] }
+```
+
+- rows 为非空数组；每个元素是对象，**必须且只能**包含该表的业务键列（`business_key_columns()`：`instruments` 为单列 instrument_id；小节三表为 key，或 key + seq），值类型按列类型。
+- 同一业务键重复出现不报错（集合语义，效果发生一次）。
+- 单次上限 **1,000 行**，超过 → 400 `{"error":"too many rows, split into batches","code":"too_many_rows"}`。上限依据：一次删除持写锁，需在 15 s 写档与同库读端（200 ms）之间留余量；取值与行查询 limit 上限同档。
+- WHERE 由后端按表声明的业务键推导，**前端不拼 SQL 条件**。
+
+**响应**：200 `{"deleted": <int>}`——实际删除行数。deleted 可以小于 rows 长度，甚至为 0（行已被并发删除）：**0 不是错误**，前端刷新当前查询即可。删除在**单事务**内完成；成功后不广播 `data_changed`（见本节开头）。
+
+**错误**（全部为真错误，不得降级）：
+
+| 状态 | 响应 | 触发 |
+|---|---|---|
+| 403 | `{"error":"admin required","code":"admin_required"}` | 非 admin |
+| 400 | `{"error":"invalid table","code":"invalid_table"}` | table 不在注册表或 deletable=false |
+| 400 | `{"error":"invalid rows","code":"invalid_rows"}` | body 非 JSON object；rows 缺失 / 非数组 / 空数组；元素缺业务键、多出非业务键列或值类型不符 |
+| 400 | `{"error":"too many rows, split into batches","code":"too_many_rows"}` | 单次超过 1,000 行 |
+| 503 | `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}` | 行情库不可用（not_found / schema_mismatch / open_failed / busy；其中 busy = 15 s 写档内未取得写锁，与读端「200 ms 内未取得读锁」同名不同档）；**不**返回降级体，也不创建或重建库 |
+| 500 | `{"error":"delete failed","code":"delete_failed"}` | 事务执行或提交失败（结果未知：前端不得声称删除成功） |
+
+**审计日志**：每次删除必须记日志，含表名、请求行数、实际删除行数、操作人；请求记 WARN（安全敏感操作），成功再记 INFO；失败记 WARN / ERROR 并带 code。格式遵循仓日志规范（小写英文开头、无句号、`prose | k=v`，`scripts/check_log_format.py` 机械校验）。
+
+#### 2.11.5 写入路径与数据一致性
+
+- **dzweb 直写 `market.db`**：这是 dzweb 对该库的首次写入，`market.db` 的写入者从 2 个（master 建库 / 播种、td 写合约）变为 3 个（ADR 0078）。删除连接使用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；**只读路径的 200 ms 档不变**。
+- **dzweb 仍不得建库或改名重建**（ADR 0073 决策 4 的边界不变）：行查询遇库不存在 / 版本不符只降级，删除只回 503；创建、播种与「改名保留 + 新建」仍只有 master 能在启动期执行。
+- **删除语义不对称（必须写清）**：
+  - `instruments` 的删除是**尽力而为**：td 下次全量同步会把它 upsert 回来（`build_upsert_sql` 语义写死）；契约与 UI 都不得说成「永久删除」。
+  - 三张小节表的删除是**持久的**：播种门禁按表判定、四张表齐全时 master 启动对 `market.db` 零写入；只有整张表缺失才重建并重新播种，**已删的行不会下次启动被种子复活**。
+- 本页不提供新增 / 修改 / 单元格编辑。「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口（用外部工具删表，不经本页）。
+- 删除是**低频 admin 操作**；写入者 3 个时 15 s 写档足以容纳锁竞争（ADR 0073 实施依据：20 写者才在 15 s 档下开始失败）。
+
+**不新增任何帧**：本节端点都是 REST + SQLite 直连，不涉及跨进程协议、不需要 WS 广播（删除不推 `data_changed`）。
+
+前端义务见 §4。
+
+---
+
 ## 3. 真相源声明
 
 - **行情源列表**：DB（repository）为真相源。行情进程上报 `RTN_MD_CONFIG` 时，dzweb 对未入库的 `dzmd_*` 来源自动对账补录（幂等）。DB 与 master 进程配置（契约 process）的同步通过帧联动实现：添加行情源 + Start 由 master 动态注册（契约 process）。列表条目的生命周期由 DB `is_added` 标记承载（remove 下发成功置 0、再次添加复位 1）。
@@ -894,3 +1065,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
+- **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案。
+- 删除入口仅 admin 可用；删除失败必须按 `code` 展示真错误（尤其 500 delete_failed 的「结果未确认」，不得说成已删除），**不得**当作降级静默吞掉、不得自动重试；删除成功后前端自行刷新当前查询（本页删除不广播 `data_changed`）。
+- 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。
