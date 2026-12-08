@@ -8,10 +8,9 @@
  *
  * 职责边界（落盘字段、解析、校验、推导见 `dztrader/bar_strategy/config.h`）：
  *
- *   - `write_json_file_atomic`：同目录 `<path>.tmp` → 写全 → fflush → fsync（POSIX）
- *     / `_commit`（Windows）→ close → `std::filesystem::rename` 原子替换；POSIX 再
- *     best-effort fsync 父目录。失败清理 tmp、旧文件保持原样。**不创建父目录**
- *     （缺失配置的父目录创建由 `load_config_file` 负责）。
+ *   - `write_json_file_atomic`：同目录 `<path>.tmp` → `std::ofstream` 写全 → 显式
+ *     close 并检查 → `std::filesystem::rename` 原子替换。失败清理 tmp、旧文件保持原样。
+ *     **不创建父目录**（缺失配置的父目录创建由 `load_config_file` 负责）。
  *   - `read_json_file`：读 + JSON 语法 + 根必须是 object（IO/语法错误抛
  *     `std::runtime_error`）。
  *   - `load_config_file`：缺失 → 建父目录 + 原子写最小默认配置 + `GeneratedDefault`
@@ -32,13 +31,16 @@
  *
  * 文件字节格式：`value.dump(2)`（2 空格缩进、**不追加**结尾换行），与
  * `libs/core/include/dztrader/core/json_section.h` / `apps/sysmon/config.cpp` 先例一致。
- * 与平台 `json_section.h` 的原子写**有意不共用**（SDK 公开头不能依赖内部库，且本票要求
- * 文件 `fsync`），取舍见 ADR 0039。
  *
- * 跨平台：仅 Windows x86_64 / MSVC 与 Linux x86_64 / GCC；其它组合 `#error`
- * （AGENTS 跨平台硬规则，禁止静默回退）。Windows 落盘用 `_wfopen_s` 走宽路径（不用
- * 弃用的 `_wfopen`，避免依赖使用方是否定义 `_CRT_SECURE_NO_WARNINGS`），不包含
- * `<windows.h>`。
+ * 落盘原语与平台侧一致：纯标准库 `std::ofstream` + `std::filesystem::rename`，**不做
+ * `fsync`**（与 `json_section.h` / `apps/sysmon/config.cpp` / `apps/webui` 同口径）。
+ * 提供原子性（不会出现半截文件）与写失败报错（显式 `close()` 后再查流状态，磁盘满 /
+ * 配额耗尽不静默产生截断文件），但**不承诺掉电持久性**——`ofstream` 只到操作系统页缓存。
+ * 这是全仓配置写盘的统一口径，取舍见 ADR 0076。
+ *
+ * 跨平台：本头自身不含任何 OS 头、不依赖平台宏（落盘走纯标准库）。平台约束仍来自传递
+ * 包含的 `dztrader/data_type.h`（`DZ_API` / `DZ_PACK_TYPE` 需要编译器与位宽守卫），那里
+ * 的守卫照旧生效——本头只是不再额外加一层。
  */
 #ifndef DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
 #define DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
@@ -46,10 +48,7 @@
 #include <dztrader/bar_strategy/config.h>
 #include <dztrader/json.h>
 
-#include <cerrno>
-#include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -61,27 +60,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-
-// 跨平台守卫（docs/agents/build-appendix.md「跨平台编译期检查模板」）：
-// 只有 Windows x86_64 / MSVC 与 Linux x86_64 / GCC 两种组合，其它一律 #error，禁止静默回退。
-#if defined(_M_IX86) || defined(__i386__) || defined(_M_ARM) || defined(__arm__) || \
-    defined(_M_ARM64) || defined(__aarch64__)
-#error "unsupported: config_file.h requires 64-bit x86 (Windows MSVC or Linux GCC)"
-#endif
-#if defined(_WIN32) && defined(_M_X64)
-#define DZTRADER_CONFIG_FILE_PLATFORM_WINDOWS 1
-#elif defined(__linux__) && defined(__x86_64__)
-#define DZTRADER_CONFIG_FILE_PLATFORM_LINUX 1
-#else
-#error "unsupported: config_file.h requires Windows x86_64 (MSVC) or Linux x86_64 (GCC)"
-#endif
-
-#ifdef DZTRADER_CONFIG_FILE_PLATFORM_WINDOWS
-#include <io.h>
-#else
-#include <fcntl.h>
-#include <unistd.h>
-#endif
 
 namespace dztrader {
 
@@ -159,9 +137,24 @@ inline constexpr std::string_view TMP_SUFFIX = ".tmp";
     return quote_value(path.string());
 }
 
-/// @brief stdio 失败的机器可读原因：` errno=<n>`（不引 strerror，MSVC 下为废弃函数）
-[[nodiscard]] inline std::string errno_clause(int error_number) {
-    return " errno=" + std::to_string(error_number);
+/// @brief 流状态的符号形态：`badbit` / `failbit` / `eofbit`，多位置同时命中用 `|` 连接
+///
+/// 用符号名而不是位掩码数字：本文件另一处 `reason=root_not_object` 也是符号值，同一个
+/// key 保持一种值型（数字位掩码对排障者不可读）。空状态返回 `none`。
+[[nodiscard]] inline std::string stream_state_name(std::ios_base::iostate state) {
+    std::string name;
+    if ((state & std::ios_base::badbit) != 0) {
+        name += "badbit";
+    }
+    if ((state & std::ios_base::failbit) != 0) {
+        name += (name.empty() ? "" : "|");
+        name += "failbit";
+    }
+    if ((state & std::ios_base::eofbit) != 0) {
+        name += (name.empty() ? "" : "|");
+        name += "eofbit";
+    }
+    return name.empty() ? "none" : name;
 }
 
 /// @brief 错误码的 ` error="..."` 片段
@@ -244,92 +237,73 @@ inline void apply_config(nlohmann::json& document, const BarStrategyConfig& conf
 }
 
 // ============================================================
-// 平台相关的落盘原语（Windows：_wfopen_s / _commit；Linux：fopen / fsync）
+// 落盘原语（纯标准库：std::ofstream + std::filesystem::rename）
 // ============================================================
 
 /**
- * @brief 打开同目录临时文件做二进制写（Windows 宽路径：非 ASCII 目录名不丢）
+ * @brief 把内容写满同目录临时文件并关闭（不 rename）
  *
- * Windows 侧用 `_wfopen_s` 而非 `_wfopen`：后者在 MSVC 上是 C4996 弃用项，而本头是
- * **header-only 公开 SDK**——不能指望使用方定义 `_CRT_SECURE_NO_WARNINGS`（本仓内部 target
- * 定义了，外部策略工程不会，`/WX` 下会直接编译失败）。
+ * 三步都必须检查，缺一个就会让「磁盘满 / 配额耗尽」静默产生截断文件、随后被 rename
+ * 提升为正式配置（`json_section.h` 同款注释）：
+ *   1. 打开：`!stream` → 抛；
+ *   2. 写入后 `flush` + `!stream` → 抛（缓冲区到文件的写入失败在这里暴露）；
+ *   3. **显式 `close()` 后再查一次** —— `ofstream` 析构调用的 `close()` 会丢弃错误，
+ *      排查不到就会把不完整内容当成功。
  *
- * @param path 目标文件路径
- * @return 打开失败返回 nullptr（调用方按 errno 报错）
+ * `std::ofstream(const std::filesystem::path&)` 直接吃 path，Windows 侧走原生宽路径，
+ * 无需 `path.string()` 转换（非 ASCII 目录名不丢），也不需要任何 OS 头。
+ *
+ * 不做 `fsync`：`ofstream` 只到操作系统页缓存，掉电后的持久性不在本原语承诺内（与平台
+ * 侧 `json_section.h` 一致，见 ADR 0076）。
+ *
+ * @param tmp_path 临时文件路径（调用方负责清理）
+ * @param text     已序列化好的字节
+ * @throw std::runtime_error 打开 / 写入 / close 失败
  */
-[[nodiscard]] inline std::FILE* open_write_stream(const std::filesystem::path& path) {
-#ifdef DZTRADER_CONFIG_FILE_PLATFORM_WINDOWS
-    std::FILE* stream = nullptr;
-    if (::_wfopen_s(&stream, path.wstring().c_str(), L"wb") != 0) {
-        return nullptr;
-    }
-    return stream;
-#else
-    return std::fopen(path.string().c_str(), "wb");
-#endif
-}
-
-/// @brief 写全并刷盘：fflush → fsync（POSIX）/ `_commit`（Windows）；失败抛 runtime_error
-///
-/// 文件 fsync 失败必须抛：rename 之后才发现数据没落盘就晚了（磁盘满 / 配额耗尽）。
-inline void flush_and_sync(std::FILE* stream, const std::filesystem::path& tmp_path) {
+inline void write_file_contents(const std::filesystem::path& tmp_path, std::string_view text) {
     const std::string path_clause = " path=" + quoted_path(tmp_path);
-    if (std::fflush(stream) != 0) {
-        throw std::runtime_error("config write failed |" + path_clause + errno_clause(errno));
-    }
-#ifdef DZTRADER_CONFIG_FILE_PLATFORM_WINDOWS
-    const int file_descriptor = ::_fileno(stream);
-    if (file_descriptor < 0) {
-        throw std::runtime_error("config sync failed |" + path_clause);
-    }
-    if (::_commit(file_descriptor) != 0) {
-        throw std::runtime_error("config sync failed |" + path_clause + errno_clause(errno));
-    }
-#else
-    if (::fsync(::fileno(stream)) != 0) {
-        throw std::runtime_error("config sync failed |" + path_clause + errno_clause(errno));
-    }
-#endif
-}
 
-/// @brief rename 成功后 best-effort 刷父目录（POSIX 持久化目录项）；失败不抛
-///
-/// 此时文件已成功原子替换，把目录 fsync 失败判成写失败会误导调用方（本票 AC 只要求文件
-/// 落盘失败必须报错）；Windows 没有目录 fsync，由文件系统负责 rename 的元数据持久化。
-inline void sync_parent_directory_best_effort(const std::filesystem::path& path) noexcept {
-#ifdef DZTRADER_CONFIG_FILE_PLATFORM_WINDOWS
-    (void)path;  // Windows 无目录 fsync
-#else
-    std::filesystem::path parent = path.parent_path();
-    if (parent.empty()) {
-        parent = ".";
+    /// 三段的失败面完全相同（prose + path + 流状态），只有触发时机不同
+    const auto fail_write = [&path_clause](std::ios_base::iostate state) {
+        throw std::runtime_error("config write failed |" + path_clause +
+                                 " reason=" + stream_state_name(state));
+    };
+
+    std::ofstream stream(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        fail_write(stream.rdstate());
     }
-    const int directory_fd = ::open(parent.string().c_str(), O_RDONLY | O_DIRECTORY);
-    if (directory_fd < 0) {
-        return;
+    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+    stream.flush();
+    if (!stream) {
+        fail_write(stream.rdstate());
     }
-    (void)::fsync(directory_fd);
-    (void)::close(directory_fd);
-#endif
+    stream.close();
+    if (!stream) {
+        fail_write(stream.rdstate());
+    }
 }
 
 }  // namespace config_file_internal
 
 // ============================================================
-// 原子写 / 读（组件文档 §7「写回：临时文件 + fsync + 原子替换」）
+// 原子写 / 读（组件文档 §7「写回：临时文件 + 原子替换」）
 // ============================================================
 
 /**
  * @brief 原子写 JSON 文件（2 空格缩进、不追加结尾换行）
  *
- * 流程：同目录 `<path>.tmp` → 写全 → fflush → fsync（POSIX）/ `_commit`（Windows）→
- * close → `std::filesystem::rename` 原子替换 → POSIX best-effort fsync 父目录。
- * 失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**（primitive 严格；
- * 缺失配置的父目录创建由 `load_config_file` 负责，strategy_home 通常已存在）。
+ * 流程：同目录 `<path>.tmp` → 写满并显式 close（检查流状态）→ `std::filesystem::rename`
+ * 原子替换。失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**
+ * （primitive 严格；缺失配置的父目录创建由 `load_config_file` 负责，strategy_home 通常
+ * 已存在）。
+ *
+ * `rename` 在 Windows 与 POSIX 上的语义都由标准规定为「目标存在则不可见地替换」
+ * （as if by the POSIX `rename`），因此原子性不需要平台分支。
  *
  * @param path     目标文件路径
  * @param document 要写入的 JSON（通常为整份 document）
- * @throw std::runtime_error 打开 / 写入 / 刷盘 / close / rename 失败
+ * @throw std::runtime_error 打开 / 写入 / close / rename 失败
  */
 inline void write_json_file_atomic(const std::filesystem::path& path,
                                    const nlohmann::json& document) {
@@ -341,30 +315,11 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
     // 先序列化再落盘：dump 失败（含非法 UTF-8）不会留下半截临时文件
     const std::string text = document.dump(2);
 
-    std::FILE* stream = open_write_stream(tmp_path);
-    if (stream == nullptr) {
-        const int open_error = errno;
-        remove_temp_file_best_effort(tmp_path);
-        throw std::runtime_error("config write failed | path=" + quoted_path(tmp_path) +
-                                 errno_clause(open_error));
-    }
     try {
-        const std::size_t written = std::fwrite(text.data(), 1, text.size(), stream);
-        if (written != text.size()) {
-            throw std::runtime_error("config write failed | path=" + quoted_path(tmp_path) +
-                                     errno_clause(errno));
-        }
-        flush_and_sync(stream, tmp_path);
+        write_file_contents(tmp_path, text);
     } catch (...) {
-        (void)std::fclose(stream);
         remove_temp_file_best_effort(tmp_path);
         throw;
-    }
-    if (std::fclose(stream) != 0) {
-        const int close_error = errno;
-        remove_temp_file_best_effort(tmp_path);
-        throw std::runtime_error("config write failed | path=" + quoted_path(tmp_path) +
-                                 errno_clause(close_error));
     }
 
     std::error_code rename_error;
@@ -374,7 +329,6 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
         throw std::runtime_error("config rename failed | from=" + quoted_path(tmp_path) +
                                  " to=" + quoted_path(path) + error_clause(rename_error));
     }
-    sync_parent_directory_best_effort(path);
 }
 
 /**
@@ -395,7 +349,7 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
                            std::istreambuf_iterator<char>()};
     if (stream.bad()) {
         throw std::runtime_error("config read failed | path=" + quoted_path(path) +
-                                 errno_clause(errno));
+                                 " reason=" + stream_state_name(stream.rdstate()));
     }
 
     nlohmann::json document;

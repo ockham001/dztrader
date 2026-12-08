@@ -255,6 +255,51 @@ TEST_F(BarStrategyConfigFileTest, WriteAtomicFailureWhenTargetPathIsDirectory) {
     EXPECT_TRUE(regular_files(root_).empty());
 }
 
+// 失败：写入阶段失败（`<path>.tmp` 指向 /dev/full）→ 抛错、旧文件逐字节不变、无 tmp 残留。
+//
+// 为什么必须单独覆盖：另外三条失败用例分别止于「打开」与「rename」，**open 之后的
+// write / flush / 显式 close 三段检查是零覆盖**——而那三段正是「磁盘满不得静默产生
+// 截断文件」的全部依据（ADR 0076 / 组件文档 §7）。/dev/full 写入恒 ENOSPC，实测
+// flush 后 badbit、close 后 badbit|failbit，正好落在被测的两段上。
+// 仅 Linux 有 /dev/full；其它平台 `GTEST_SKIP`（本仓跨平台守卫纪律允许测试跳过，
+// 不静默通过——跳过的用例在 ctest 里显式可见）。
+TEST_F(BarStrategyConfigFileTest, WriteAtomicFailureWhenDeviceIsFull) {
+#if defined(__linux__)
+    if (!fs::exists("/dev/full")) {
+        GTEST_SKIP() << "/dev/full unavailable on this host";
+    }
+    const fs::path path = path_in_root("strategy.json");
+    const std::string original = valid_document().dump(2);
+    write_text(path, original);
+    const fs::path temp = temp_path_of(path);
+    // 把 tmp 路径做成指向 /dev/full 的符号链接：open 成功、写入才失败
+    std::error_code link_error;
+    fs::create_symlink("/dev/full", temp, link_error);
+    ASSERT_FALSE(link_error) << link_error.message();
+
+    const std::string message = capture_exception<std::runtime_error>(
+        [&] { dztrader::write_json_file_atomic(path, valid_document()); });
+
+    EXPECT_TRUE(contains(message, "config write failed")) << message;
+    EXPECT_TRUE(contains(message, temp.string())) << message;
+    EXPECT_TRUE(contains(message, "reason=")) << message;
+    // 旧文件必须逐字节不变：截断内容绝不能顶替它。
+    // 用 read_text 前先确认 path 还是普通文件——若实现回归成「把截断内容 rename 到位」，
+    // path 会变成指向 /dev/full 的符号链接，直接 read_text 会无界读取挂死测试进程
+    // （实测：删掉 flush/close 两段检查后，该断言点挂死而非干净失败）。
+    ASSERT_TRUE(fs::is_regular_file(path)) << "target replaced by a non-regular file";
+    EXPECT_EQ(read_text(path), original);
+    // remove_temp_file_best_effort 只删普通文件 / 符号链接 → /dev/full 链接被清理，
+    // 但 /dev/full 本身不受影响（断言它仍是字符设备）
+    EXPECT_FALSE(fs::exists(temp));
+    EXPECT_TRUE(fs::exists("/dev/full"));
+    ASSERT_EQ(regular_files(root_).size(), std::size_t{1});
+    EXPECT_EQ(regular_files(root_).front(), path);
+#else
+    GTEST_SKIP() << "/dev/full is Linux-only";
+#endif
+}
+
 // ============================================================
 // 读取
 // ============================================================
