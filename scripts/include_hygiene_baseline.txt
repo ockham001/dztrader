@@ -1,0 +1,32 @@
+# include 卫生存量基线（#685）
+#
+# 每行 `<path>|<standard-header>`：该组合已被人工确认是「include 了但没用」的存量，
+# 暂不判红。基线存在之后**只许收缩**——新增违规写进来会被拒绝（不是风格约束，
+# 是检查器硬拒），因为往基线里塞一条就能静默废掉整个检查。
+#
+# 收窄方式：`python3 scripts/check_include_hygiene.py --update-baseline`
+# 不再命中的条目会打成 `note: baseline entry no longer matches`，删掉那些行即可。
+apps/ctp/md/md_api.cpp|optional
+apps/ctp/td/td_api_config.cpp|string_view
+apps/ctp/tests/md_state_test.cpp|optional
+apps/ctp/tests/td_api_pure_test.cpp|string_view
+apps/master/shm_manager_frame.cpp|optional
+apps/sysmon/disk_io.cpp|cstddef
+apps/sysmon/network.cpp|cstddef
+apps/sysmon/probe_schedule.cpp|cstddef
+apps/sysmon/tests/clock_thresholds_test.cpp|utility
+apps/sysmon/tests/probe_schedule_test.cpp|optional
+apps/webui/td_domain_service.cpp|cstddef
+apps/webui/td_stats.cpp|utility
+apps/webui/td_trading_accounts_query.cpp|cstddef
+apps/webui/tests/td_account_controller_test.cpp|optional
+apps/webui/tests/td_control_domain_service_test.cpp|optional
+apps/webui/tests/td_gateway_controller_test.cpp|optional
+libs/platform/tests/process_test.cpp|optional
+libs/strategy_api/src/trading_sessions.cpp|utility
+libs/strategy_api/tests/td_ingest_test.cpp|optional
+libs/sysmonstore/src/history_writer.cpp|stdexcept
+libs/sysmonstore/tests/records_test.cpp|optional
+libs/tdstore/src/trade_db.cpp|chrono
+libs/tdstore/src/trade_db.cpp|cstddef
+libs/tdstore/tests/schema_catalog_test.cpp|iterator
