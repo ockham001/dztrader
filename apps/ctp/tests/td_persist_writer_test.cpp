@@ -11,6 +11,7 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -112,6 +113,31 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds timeout) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     return true;
+}
+
+/// 删除可能正被 Writer 短暂打开的库文件, poll 到「OS 确认无其他句柄」即早退.
+///
+/// 为什么不能裸 `std::filesystem::remove`: 行情写入者在坏库窗口里按退避序列反复做建连
+/// 探测, 每次探测都短暂打开文件; Windows 上撞上该探测窗口的删除会抛
+/// `The process cannot access the file ...`, 而 POSIX 允许 unlink 打开中的文件, 所以
+/// Linux 分片与本地复跑全绿 (#694)。判据是「删除成功」不是固定等待时长: poll 到即返回,
+/// 超时才返回最后一次错误 (flaky-tests.md 规则 4: 不拿固定 sleep 放大观测窗口).
+///
+/// @return 删除成功 (或文件本就不存在) 时为空 error_code, 超时返回最后一次错误.
+std::error_code remove_when_released(const std::filesystem::path& path,
+                                     std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        if (!ec) {
+            return {};
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return ec;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
 }
 
 // ============================================================================
@@ -1922,7 +1948,14 @@ TEST_F(TdPersistWriterTest, MarketWriterRecoversWhenMasterRebuildsDatabase) {
         << "premise: td must not quarantine/rebuild the corrupt market db";
 
     // 模拟 master 重建：坏文件被移走、新库由建库门面建出（td 不参与这一步）。
-    std::filesystem::remove(market_db_path_);
+    // 删除用 poll-with-timeout（#694）：Writer 正对坏文件退避重连，Windows 上探测窗口内
+    // 会短暂持有文件句柄；判据是「删除成功」，不放大固定 sleep。fast_policy 退避封顶
+    // 50ms，10s 观测窗口留足余量，超时即说明句柄真的没释放。
+    const std::error_code remove_ec =
+        remove_when_released(market_db_path_, std::chrono::seconds(10));
+    ASSERT_FALSE(remove_ec) << "the corrupt market db must become removable once the writer's "
+                               "failed connect probe releases the file handle: "
+                            << remove_ec.message();
     ASSERT_NO_THROW(dztrader::marketstore::ensure_market_db(market_db_path_));
 
     // 写入者下一轮重连按路径打开新库，并追平故障期间积压的任务。
