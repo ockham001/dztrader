@@ -5,7 +5,10 @@
 
 **`write`/`edit` 已有文件之前必须先 `read` 打开它一次**——这是宿主的硬性写守卫，不满足就报 `file has not been read` / `file changed since it was read`，无法靠 codegraph 绕过（codegraph 返回的是内容等价的 read，但不满足守卫）。这是本仓最高频的工具失败（三票复盘：#246 11 次、#260 5 次、#258 1 次），批量重写（python/sed）之后尤其要重读一次再改。
 
-**查某符号的定义/调用方、或「这个概念在哪实现/谁在消费」时用 `codegraph_explore <符号或概念>`**（MCP 工具；shell 兜底 `codegraph explore "<符号>"`）：一次返回源码 + 调用方 + 影响面。指向前置词是**概念级**的——找 `strategy_id` 的语义归属、找某状态在哪定义，也算本条（#554 实测：该 session 446 次 bash grep、0 次 codegraph，其中 turn 1 有 13 次连续 grep 才找到目标）。**不要用于**配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 会产生大量词法噪声）；单次调用只问一个符号族，不要堆自然语言长 query。其余场景（配置、文档、`.cache/`）用 grep/read。
+**查一个符号的调用方 / 影响面 / 跨文件调用链 → `codegraph_explore <符号>`**（MCP；shell 兜底 `codegraph explore "<符号>"`）：一次返回源码 + 调用方 + 影响面，比 grep 反复追快。算概念级的——找 `strategy_id` 的语义归属、找某状态在哪定义，也走这条。单次只问一个符号族，不堆自然语言长 query。#554 实测过一次代价：一票里 446 次 bash grep、0 次 codegraph，turn 1 有 13 次连续 grep 才找到目标。
+
+**按字面特征全仓扫描 → `git grep`**：如「哪些文件含 `std::ofstream`」「哪里有 `.corrupt.`」「谁 include 了这个头」。codegraph 按**符号名**检索，这类按**字面串**找的它给不出结果。版本控制外的东西（`.cache/`、`build/`、运行产物）它扫不到，用 `read` 或显式指定路径的 `grep`；配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 词法噪声大）同样走 `git grep` 或 `read`。（#678–#683 三票会话复盘：1 次 codegraph vs 60+ 次 `git grep`，绝大多数是字面特征扫描。）
+
 **读契约/大文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲；无编号小节按标题名切）——**不要 `sed -n '<行号>p' docs/frame_contracts/*.md`**：契约已 105 KB 级，行号每改一次就失效。同一规则**覆盖所有 >200 行的 `docs/` 文档**（`contract_slice.py docs/agents/ticket-closeout.md §8` 也成立）。（#640–#651 复盘实测：12 票共 637 次 `sed -n`、其中 20 次直接打在契约上，而 `contract_slice.py` 只有 35 次——规则原本只写在 §六、全文 89% 处，读不到。）
 
 
@@ -118,7 +121,8 @@
    - **例外：复用成本高时可新建，但必须当场登记收敛方向。** 判据：让旧实现可复用需要**触及 >2 个既有测试文件**或**改变既有对外行为**。此时允许新建实现，但必须在票正文里写明「两份实现的分工 + 收敛成一份的方向」，且**下一张动这块的票必须先收口**。不得只是"两份都留着"。实测例：#524 的 `TdAutoLoginPanel` 与 `marketSources/ScheduleManager`（后者绑死 `useMarketSourcesStore`，泛化会改行情侧 3 个测试文件）——收敛方向是把时段编辑器抽成无 store 依赖的纯展示组件（`props` + `emit`），两边各自接 store
 2. **接口/协议只有一个真相源**（帧契约目录、类型头文件）。新实现**先改契约再改代码**（`general.md` §11.3 变更 checklist）
 3. **删除旧方案前：全仓 grep 确认无引用。** 删除本身值得记录时，作为对应 ADR 的 Consequences
-4. **发现文档与代码漂移：以代码/契约为准，当场修文档，随同一次提交**，不留"以后再说"
+4. **收敛「N 处同型实现」时，清单先用 `git grep -l <特征>` 枚举出来，再写进票/ADR。** 人肉回忆清单必漏。实测三连（#678/#680/#682）：每次「其余 7 处／8 处」都在实施时发现还有第 9、10、11 处（`apps/master/config.cpp` 的 `remove_webui_section`、`master` 与 `webui` 的 `generate_default_config`），每漏一处就是一轮返工：改 ADR Amend + 重查 + 多一次审查轮次。判据：**先 grep 出全集 → 人工标注哪些在范围内（这才是判断）→ 把全集与标注一起写进正文**，而不是先写数字再撞见漏项。脚本替代不了人工分类（`std::ofstream` 3 个命中里 shm 页文件与锁文件都不算配置写），但能保证起点是全的
+5. **发现文档与代码漂移：以代码/契约为准，当场修文档，随同一次提交**，不留"以后再说"
 
 **仓库（含其 GitHub Issues）是唯一记忆。** 决策落 `docs/`（ADR / 契约 / 文档），设计与计划落 GitHub Issues（见「标准开发循环」）；不做工具私有 plans。工具目录只有 `.opencode/`；其他工具的历史产物归档到 `docs/plans/`（前缀 `legacy-tool-`）。
 
@@ -173,7 +177,7 @@
 
 1. **外科手术式改动。** 只碰必须碰的；不要"顺手改进"相邻代码、注释或格式；不要重构没坏的东西；匹配现有风格。**发现无关死代码只提示，不删除**；只清理**你自己**的改动造成的孤儿（多余的 import / 变量 / 函数）。判据：每一行改动都能直接追溯到用户这次的请求
 2. **先说假设再动手。** 不假设、不掩饰困惑。多种解释时**全部列出**而不是默默选一个；有更简单的方案就直说；不清楚就停下来问
-3. **发现文档与代码漂移：当场修文档**（见第三节收敛规则 4）
+3. **发现文档与代码漂移：当场修文档**（见第三节收敛规则 5）
 4. **源码改动优先 `edit`/`write`**：批量重写（python/sed）后必须重新读取再改；常规路径不要用 `sed -i` / heredoc 直接写 `libs/`、`docs/`
    - **动作级一条（#633 C4）**：批量替换（python `str.replace` / `sed -i`）**必须逐条 `assert old in s`**——命中不了要炸，不能静默 no-op。逐条 assert 写在同一处批量脚本里，别指望事后 `git diff` 发现。**review 定点修复（改 1–3 处、已知道具体位置）用 `edit` 工具**（失配会报错），不要用 python/sed。#627 实测：clang-format 早已把 TearDown 折成单行，python `replace` 两处 `old` 未命中且无 assert → 静默 no-op → 交付一轮假修复 → Windows CI 红 14 用例 + 多一轮排障
 

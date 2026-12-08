@@ -97,7 +97,7 @@
 - 只 `git add` 本票路径；`git status` 核对，**严禁捎带另一条线的产物**（本波踩过：提交父节点落在另一条线未 push 的 commit 上）。
 - 提交信息中文，前缀 `fix:` / `feat:` / `refactor:` / `docs:` / `test:` / `chore:` / `perf:` / `style:` / `build:` / `ci:`。
 - **票号写进作用域**：`fix(#246): ...`，不要 `fix: #246 ...`。后者是 GitHub closing keyword 形态，PR 合并即提前关单、关闭评论被静默丢弃（§6）。`scripts/check_commit_subject.py` 在 pre-commit / CI / preflight 三处强制。
-- 契约、组件文档、ADR、GLOSSARY、docs 地图随同提交（第三节收敛规则 4）。
+- 契约、组件文档、ADR、GLOSSARY、docs 地图随同提交（第三节收敛规则 5）。
 
 ## 4. 推送、PR 与合并（收尾唯一入口 `closeout.sh`）
 
