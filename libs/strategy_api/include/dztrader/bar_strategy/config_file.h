@@ -51,6 +51,7 @@
 #include <filesystem>
 #include <format>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -114,14 +115,12 @@ namespace config_file_internal {
     return options.today.has_value() ? *options.today : DateTime::local_now().date();
 }
 
-// 落盘相关的辅助（tmp 后缀 / 引号包裹 / 流状态符号名 / 临时文件清理）统一在
-// `dztrader/io/atomic_file.h`（ADR 0077）。这里只转发，避免第二份实现。
-using dztrader::io::atomic_file_internal::quote_value;
-using dztrader::io::atomic_file_internal::quoted_path;
+/// @brief 日志值的引号包裹 / 路径的消息形态：统一用 `io` 的实现（ADR 0077），不再重导出
+namespace atomic_file_internal = dztrader::io::atomic_file_internal;
 
 /// @brief 错误码的 ` error="..."` 片段
 [[nodiscard]] inline std::string error_clause(const std::error_code& error) {
-    return " error=" + quote_value(error.message());
+    return " error=" + atomic_file_internal::quote_value(error.message());
 }
 
 // ============================================================
@@ -258,8 +257,9 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
     std::error_code exists_error;
     const bool file_exists = std::filesystem::exists(path, exists_error);
     if (exists_error) {
-        throw std::runtime_error("config read failed | path=" + quoted_path(path) +
-                                 error_clause(exists_error));
+        throw std::runtime_error(
+            "config read failed | path=" + atomic_file_internal::quoted_path(path) +
+            error_clause(exists_error));
     }
 
     ConfigLoadResult result;
@@ -269,16 +269,19 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
             std::error_code directory_error;
             std::filesystem::create_directories(parent, directory_error);
             if (directory_error) {
-                throw std::runtime_error("config dir create failed | path=" + quoted_path(parent) +
-                                         error_clause(directory_error));
+                throw std::runtime_error(
+                    "config dir create failed | path=" + atomic_file_internal::quoted_path(parent) +
+                    error_clause(directory_error));
             }
         }
         nlohmann::json document = make_minimal_default_config();
         write_json_file_atomic(path, document);
         result.status = ConfigLoadStatus::GeneratedDefault;
         result.document = std::move(document);
-        result.message = "config file missing, wrote minimal default | path=" + quoted_path(path) +
-                         " action=" + quote_value("edit the file and restart the strategy");
+        result.message =
+            "config file missing, wrote minimal default | path=" +
+            atomic_file_internal::quoted_path(path) + " action=" +
+            atomic_file_internal::quote_value("edit the file and restart the strategy");
         return result;
     }
 

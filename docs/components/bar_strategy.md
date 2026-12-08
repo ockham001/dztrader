@@ -799,7 +799,7 @@ scale_min_one：目标非零时至少 1 手（默认关）
 - **时间注入**：文件层 `load_config_file(path, ConfigLoadOptions{today})` 与 `ConfigStore(..., ConfigLoadOptions)` 可注入「今天」（文件层测试确定性）；`ConfigStore::commit` 重算校验沿用构造时的注入值，不读墙钟；省略 = 本机本地日期（与启动时一致）。
 - **派生值不标来源**：`buffer_bars` 是纯派生值（= `max_lookback` + `reserve_bars`），日志不单列来源；`max_scale` / `scale_rounding` / `scale_min_one` 省略即默认、非推导值，日志同样不带 source（以上示例为准）。
 - **有效配置日志**：`warmup` 用 `from` 模式时把 `warmup_bars=` 换成 `warmup_from=YYYY-MM-DD`；0 个挂靠账户时账户行输出 `accounts effective | -`。框架启动时经 stderr 打印一行有效配置 + 一行账户表（header-only 公开代码不引入 spdlog，ADR 0020/0021）。
-- **原子写与既有实现的关系**：SDK 公开头不能依赖 `libs/core` 的 `json_section.h`（分层约束），故文件层自带一份原子写；落盘原语与平台侧同口径——纯标准库 `std::ofstream` + `std::filesystem::rename`，不做 `fsync`（[ADR 0076](../adr/0076-sdk-config-file-standard-library-io.md) supersede 了 ADR 0039 的 fsync 要求）。两份实现并存的分层理由见 [ADR 0039](../adr/0039-sdk-config-file-atomic-write.md)。JSON 字节格式沿用 `dump(2)`、**不追加结尾换行**。
+- **原子写与既有实现的关系**：落盘原语统一在 SDK 公共头 `dztrader/io/atomic_file.h`（[ADR 0077](../adr/0077-config-atomic-file-shared-primitive.md)）——纯标准库 `std::ofstream` + `std::filesystem::rename`、三步流状态检查、不做 `fsync`（[ADR 0076](../adr/0076-sdk-config-file-standard-library-io.md) supersede 了 ADR 0039 的 fsync 要求）。`config_file.h` 只转发、不再自带实现；`libs/core` 的 `json_section.h` 仍是平台内部实现（不进入 SDK include 目录的分层约束见 [ADR 0039](../adr/0039-sdk-config-file-atomic-write.md)），后续票改为调用同一原语。JSON 字节格式沿用 `dump(2)`、**不追加结尾换行**。
 
 **C++ 侧配置类型（A 内部）**：
 

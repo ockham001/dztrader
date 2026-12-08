@@ -212,8 +212,16 @@ TEST_F(AtomicFileTest, SaveFailureWhenTargetPathIsDirectory) {
 //
 // 为什么必须单独覆盖：另外三条失败用例分别止于「打开」与「rename」，**open 之后的
 // write / flush / close 三段检查在那里是零覆盖**——而那三段正是「磁盘满不得静默产生
-// 截断文件」的全部依据。`/dev/full` 写入恒 ENOSPC，实测 flush 后 badbit、close 后
-// badbit|failbit，正好落在被测的两段上。
+// 截断文件」的全部依据。`/dev/full` 写入恒 ENOSPC，open 成功、写入失败。
+//
+// 覆盖边界的诚实说明（变异验证实测）：本用例只能证明「flush 后与 close 后两段检查
+// **至少有一段**在工作」——两段都删才会红，删任一段仍然绿。原因是在 ENOSPC 场景下
+// `flush()` 就已经置 badbit，`close()` 只是把它升级成 badbit|failbit，段 2 必然先命中，
+// 段 3 在该场景下观测不到独立信号。要单独观测段 3 需要一个「flush 成功但 close 失败」
+// 的文件系统（延迟上报写的网络 FS 之类），标准库接口无法注入。因此：
+//   - 段 2 的事件覆盖 = 本用例（真覆盖）
+//   - 段 3 的事件覆盖 = **无**（只能靠代码审查 + 平台侧既有注释佐证其必要性）
+// 保留段 3 的理由是它防的是另一类故障（析构丢错误 / 延迟写错误），不是本用例能覆盖的。
 TEST_F(AtomicFileTest, SaveFailureWhenDeviceIsFull) {
 #if defined(__linux__)
     if (!fs::exists("/dev/full")) {
@@ -302,12 +310,12 @@ TEST_F(AtomicFileTest, ReadObjectThrowsOnNonObjectRoot) {
 // ============================================================
 
 // 备份成功后：原路径不存在、出现 `<path>.corrupt.<ts>`、内容逐字节保留。
-TEST_F(AtomicFileTest, BackupCorruptFileRenamesWithTimestamp) {
+TEST_F(AtomicFileTest, TryBackupCorruptFileRenamesWithTimestamp) {
     const fs::path path = path_in_root("cfg.json");
     const std::string corrupt = R"({"broken": )";
     write_text(path, corrupt);
 
-    EXPECT_TRUE(dztrader::io::backup_corrupt_file(path));
+    EXPECT_TRUE(dztrader::io::try_backup_corrupt_file(path));
 
     EXPECT_FALSE(fs::exists(path));
     // 备份文件名 = `<原名>.corrupt.<秒级时间戳>`
@@ -323,10 +331,10 @@ TEST_F(AtomicFileTest, BackupCorruptFileRenamesWithTimestamp) {
 }
 
 // 备份失败（源文件不存在）→ 返回 false，不抛异常（尽力而为语义）。
-TEST_F(AtomicFileTest, BackupCorruptFileReturnsFalseWhenSourceMissing) {
+TEST_F(AtomicFileTest, TryBackupCorruptFileReturnsFalseWhenSourceMissing) {
     const fs::path path = path_in_root("absent.json");
 
-    EXPECT_FALSE(dztrader::io::backup_corrupt_file(path));
+    EXPECT_FALSE(dztrader::io::try_backup_corrupt_file(path));
     EXPECT_FALSE(fs::exists(path));
 }
 

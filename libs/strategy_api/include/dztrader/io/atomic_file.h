@@ -11,7 +11,7 @@
  *   - {@link save_json_atomic}：同目录 `<path>.tmp` → 写全 → 三步流状态检查 → `rename`
  *     原子替换 → 失败清理 tmp、**旧文件保持原样**。**不创建父目录**、**不备份损坏
  *     文件**——这两项是调用方的策略差异（缺失自愈 vs 严格拒绝），不在此处定夺。
- *   - {@link backup_corrupt_file}：把损坏文件改名为 `<path>.corrupt.<秒级时间戳>`，
+ *   - {@link try_backup_corrupt_file}：把损坏文件改名为 `<path>.corrupt.<秒级时间戳>`，
  *     尽力而为（失败不抛，由调用方决定记日志还是忽略）。
  *   - {@link read_json_object}：读 + 解析 + 根必须是 object。
  *
@@ -44,9 +44,9 @@
 #include <dztrader/json.h>
 
 #include <chrono>
-#include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -103,8 +103,6 @@ inline void remove_temp_file_best_effort(const std::filesystem::path& tmp_path) 
     }
 }
 
-}  // namespace atomic_file_internal
-
 /**
  * @brief 把内容写满同目录临时文件并关闭（不 rename）
  *
@@ -142,13 +140,15 @@ inline void write_file_contents(const std::filesystem::path& tmp_path, std::stri
     }
 }
 
+}  // namespace atomic_file_internal
+
 /**
  * @brief 原子写 JSON 文件（2 空格缩进、不追加结尾换行）
  *
  * 流程：同目录 `<path>.tmp` → 写满并显式 close（检查流状态）→ `std::filesystem::rename`
  * 原子替换。失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**
  * （缺失配置的父目录创建由调用方的缺失自愈逻辑负责）、**不备份损坏文件**
- * （是否备份由调用方按自己的策略决定，见 {@link backup_corrupt_file}）。
+ * （是否备份由调用方按自己的策略决定，见 {@link try_backup_corrupt_file}）。
  *
  * 字节格式 `dump(2)` 在此收口：2 空格缩进、不追加结尾换行。此前 8 处各写一次，是
  * 格式漂移的隐患（ADR 0077）。
@@ -167,7 +167,7 @@ inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::
     const std::string text = document.dump(2);
 
     try {
-        write_file_contents(tmp_path, text);
+        atomic_file_internal::write_file_contents(tmp_path, text);
     } catch (...) {
         remove_temp_file_best_effort(tmp_path);
         throw;
@@ -184,20 +184,26 @@ inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::
 }
 
 /**
- * @brief 把损坏的配置文件改名为 `<path>.corrupt.<秒级时间戳>`
+ * @brief 尝试把损坏的配置文件改名为 `<path>.corrupt.<秒级时间戳>`
  *
  * 用于「解析失败 / 根不是 object」时保留现场，让用户能从备份恢复，而不是让后续写回
  * 静默清空其他 section。
  *
- * **尽力而为**：rename 失败（例如权限不足）不抛异常，只返回失败状态——此时调用方
- * 通常仍要继续以空 document 起步，把「备份失败」判成致命错误会让进程无法启动。
+ * **尽力而为**：`rename` 失败（权限不足 / 路径不可写）不抛异常，只返回 false——此时
+ * 调用方通常仍要继续以空 document 起步，把「备份失败」判成致命错误会让进程无法启动。
+ * 与 `std::filesystem::try_lock` / `try_open` 同族的 `try_` 前缀：调用方看返回值决定
+ * 是否记日志，不需要 try/catch。
+ *
+ * 注意**不是** `noexcept`：路径拼接与时间戳格式化都会分配内存，`std::bad_alloc` 应当
+ * 照常传播，而不是在 `noexcept` 边界上触发 `std::terminate`。真正「不抛」的只有
+ * `rename` 这一步（走 `error_code` 重载）。
  *
  * 时间戳取墙钟秒级：`<path>.corrupt.<ts>` 的命名规则在此收口（此前 6 处逐字重复）。
  *
  * @param path 损坏文件路径
- * @return true = 已备份；false = rename 失败（未抛异常）
+ * @return true = 已备份；false = rename 失败（源文件不存在也落在这里）
  */
-[[nodiscard]] inline bool backup_corrupt_file(const std::filesystem::path& path) noexcept {
+[[nodiscard]] inline bool try_backup_corrupt_file(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::path backup = path;
     backup +=
