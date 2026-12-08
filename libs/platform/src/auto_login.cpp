@@ -1,7 +1,6 @@
 #include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/auto_login.h>
 
-#include <chrono>
 #include <fstream>
 #include <stdexcept>
 
@@ -178,20 +177,17 @@ void AutoLoginConfig::save_cfg_to_file(const nlohmann::json& cfg) const {
     if (std::filesystem::exists(cfg_path_)) {
         std::ifstream ifs(cfg_path_);
         if (ifs) {
-            // 损坏备份（解析失败或根非 object）：备份后用空 object 起步
-            auto backup_corrupt = [this]() {
-                // 备份失败不阻断 save（可能 permission denied），此处静默（改造前行为）
-                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
-            };
+            // 损坏备份（解析失败或根非 object）：备份后用空 object 起步。
+            // 备份失败不阻断 save（可能 permission denied），此处静默（改造前行为）。
             try {
                 ifs >> full;
             } catch (const std::exception&) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
             if (!section_.empty() && !full.is_object()) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
         }
     }

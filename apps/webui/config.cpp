@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <dztrader/io/atomic_file.h>
+
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -187,10 +189,7 @@ void generate_default_config(const std::filesystem::path& json_path) {
         // 去重只有一个可配时间参数（#539 M1 / ADR 0064）：旧的 dedup_window_sec 从未参与判定
         {"notify", {{"cache_size", 100}, {"dedup_cooldown_sec", 600}}}};
 
-    std::ofstream ofs(json_path);
-    if (!ofs) {
-        throw std::runtime_error("create config file failed | path=\"" + json_path.string() + "\"");
-    }
-    ofs << data.dump(2);
+    // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件
+    dztrader::io::save_json_atomic(json_path, data);
 }
 }  // namespace dztrader::webui

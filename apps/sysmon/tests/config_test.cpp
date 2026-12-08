@@ -80,6 +80,26 @@ TEST_F(ConfigTest, GenerateDefaultWritesCompleteConfig) {
     EXPECT_EQ(platform::SysmonConfig::validate(cfg), std::nullopt);
 }
 
+// 缺失自愈时父目录不存在：write_json_atomic 必须先 create_directories，
+// 否则在全新 home（首次启动）下生成默认配置会失败。
+//
+// 为什么必须单独覆盖：其余用例的 cfg_path_ 都落在 fixture 已建好的 tmp_dir_ 下，
+// 「父目录缺失」这条路径零覆盖 —— 实测删掉 write_json_atomic 里的
+// create_directories，24 个用例仍然全绿。
+TEST_F(ConfigTest, GenerateDefaultCreatesMissingParentDirectory) {
+    const fs::path nested = tmp_dir_ / "configs" / "deeper" / "dzsysmon.json";
+    ASSERT_FALSE(fs::exists(nested.parent_path()));
+
+    // 经公开入口 generate_default_config（内部走 write_json_atomic）
+    generate_default_config(nested);
+
+    ASSERT_TRUE(fs::exists(nested));
+    EXPECT_TRUE(fs::is_directory(nested.parent_path()));
+    // 内容是完整默认配置，不是空文件
+    const auto full = read_json(nested);
+    EXPECT_TRUE(full.contains("thresholds"));
+}
+
 TEST_F(ConfigTest, GenerateDefaultDoesNotOverwriteExisting) {
     generate_default_config(cfg_path_);
     auto edited = read_json(cfg_path_);

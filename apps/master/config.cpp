@@ -456,11 +456,9 @@ void generate_default_config(const std::filesystem::path& json_path) {
                            {"internal", internal},
                            {"shm", {{"meta_file_size", 1 * 1024 * 1024}, {"event", shm_event}}}};
 
-    std::ofstream ofs(json_path);
-    if (!ofs) {
-        throw std::runtime_error("create config file failed | path=\"" + json_path.string() + "\"");
-    }
-    ofs << full.dump(2);
+    // 原子写（ADR 0077 共享原语）：默认配置首次生成也要避免半截文件——
+    // 进程拿到一份截断的 default 配置会比"文件不存在"更难排查。
+    dztrader::io::save_json_atomic(json_path, full);
 }
 
 // ---- MasterConfig ----

@@ -6,7 +6,6 @@
 
 #include <spdlog/spdlog.h>
 
-#include <chrono>
 #include <fstream>
 
 namespace dztrader::platform {
@@ -398,19 +397,16 @@ void CtpMdConfig::save_cfg_to_file(const CtpMdConfigData& cfg) const {
     if (std::filesystem::exists(cfg_path_)) {
         std::ifstream ifs(cfg_path_);
         if (ifs) {
-            auto backup_corrupt = [this]() {
-                // 备份失败不阻断 save（可能 permission denied），此处静默（改造前行为）
-                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
-            };
+            // 备份失败不阻断 save（可能 permission denied），此处静默（改造前行为）。
             try {
                 ifs >> full;
             } catch (const std::exception&) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
             if (!section_.empty() && !full.is_object()) {
                 full = nlohmann::json::object();
-                backup_corrupt();
+                (void)dztrader::io::try_backup_corrupt_file(cfg_path_);
             }
         }
     }

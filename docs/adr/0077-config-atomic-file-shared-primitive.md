@@ -46,18 +46,10 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) Decision 2 的「两
 
 2. **落点选 `dztrader/io/`，不塞进 `bar_strategy/`**：`bar_strategy` 是策略框架的业务命名空间，而 sysmon / webui / master / platform 都要用这个原语。放进业务命名空间等于让监控进程依赖「策略框架」。`io` 是场景词，不绑业务。
 
-3. **8 处消费方改为调用共享原语**（本 ADR 落地原语与首个消费方，其余由 #682 接入完成），各自只保留**自己的策略**——这些差异是真实语义差异，不合并：
-
-   | 位置 | 保留的差异 |
-   |---|---|
-   | `config_file.h` | 整文件替换、不建父目录、损坏时拒绝 |
-   | `json_section.h` | section 补丁、损坏时备份后继续 |
-   | `sysmon/config.cpp` | **建父目录**（缺失自愈）、整文件写 |
-   | `webui/settings_controller.cpp` | 损坏备份 + `spdlog::warn` 记 `ec.message()` |
-   | `platform/{auto_login,ctp_md_config,log_config,shm_config}.cpp` | 备份后继续（`log_config` 记 `SPDLOG_ERROR`，其余静默） |
-   | `apps/master/config.cpp`（原清单外，实施时发现） | 整文件替换 |
-
-   **签名修订**：`try_backup_corrupt_file` 的返回类型从 `bool` 改为 `std::error_code`——`webui` 与 `log_config` 需要把 `ec.message()` 记进日志，`bool` 会丢掉原因。不需要原因的调用方 `(void)` 忽略。
+3. **本票只落地原语 + 第一个消费方**，其余 7 处**不在本票范围**：
+   - **本票已改**：`config_file.h` → 转发 `io::save_json_atomic` / `io::read_json_object`（整文件替换、不建父目录、损坏时拒绝）；
+   - **后续票（未改）**：`json_section.h`、`sysmon/config.cpp`、`webui/settings_controller.cpp`、`platform/{auto_login,ctp_md_config,log_config,shm_config}.cpp`。这 7 处的**策略差异是真实语义差异，不合并**：section 补丁 vs 整文件替换、建不建父目录、损坏时拒绝 vs 备份后继续。它们改调共享原语是机械替换，但要动 `json_section.h` 的 9 个调用方，按 AGENTS §三.1 的例外判据（>2 个既有测试文件）单独成票。
+   - **已知缺口（后续票要一并解决）**：`try_backup_corrupt_file` 返回 `bool`，丢掉了 `std::error_code` 的 `message()`；而现有 6 处调用方里 `log_config.cpp` 与 `webui/settings_controller.cpp` 需要把 `ec.message()` 记进日志。改调时要么扩签名回传 `error_code`，要么各调用方自行构造路径再 rename。
 
 4. **公开面纪律**：该头进入 `libs/strategy_api/include/` 即属对外承诺面（ADR 0020 决策 2）。已有 `public_header_coverage_test.cpp` 会强制它被某个 SDK-only 探针包含，等于免费获得下游等价编译的护栏；头注释需写明「供 SDK 与平台侧共用，语义变更按公开面流程走」。
 
@@ -69,9 +61,34 @@ Supersedes [ADR 0039](0039-sdk-config-file-atomic-write.md) Decision 2 的「两
 
 ## Consequences
 
-- 正面：落盘序列（含三步检查）、`.corrupt` 备份、`dump(2)` 格式、统一的错误消息，**从 8 份变成 1 份**。将来要收紧写盘语义（例如重新引入持久化、或加强 close 检查）只需改共享头一处。
+- 正面：落盘序列（含三步检查）、`.corrupt` 备份、`dump(2)` 格式、统一的错误消息，**从 8 份变成「1 份实现 + 1 处已接入」**。将来要收紧写盘语义（例如重新引入持久化、或加强 close 检查）只需改共享头一处——但前提是后续 7 处完成接入，否则新旧仍在并存。
 - 正面：`dztrader/io/atomic_file.h` 是纯标准库实现，**不引入任何第三方或 OS 依赖**，不改变 ADR 0076 的「不做 fsync」结论。
 - 负面：`atomic_file.h` 成为对外承诺面的一部分。缓解：它只是个 60 行左右的落盘原语，语义边界清晰；CI 已有双模探针与公开头覆盖检查。
 - 负面：`libs/core` 对 `strategy_api_headers` 的 PUBLIC 依赖从「仅用 `DzDate` 等契约类型」扩大到「用 SDK 的实现型头」。方向未变（架构文档本就如此规定），但耦合面变大——若将来 SDK 公开面要裁剪，这个头会被牵连。
-- **收敛状态（AGENTS §三.1）**：8 处已全部接入共享原语，收敛完成。`json_section.h` 的 9 个调用方签名不变（改动仅在其内部实现），既有测试（289 个 config 相关用例）全绿作为行为不变的证据。
+- **收敛方向（AGENTS §三.1）**：本 ADR 完成后**尚有 7 处未接入**（Decision 3 列出）。按 §三.1「下一张动这块的票必须先收口」，下一张触及配置写盘的票应优先完成这 7 处的接入，而不是继续新增实现。接入时 `json_section.h` 的 9 个调用方签名不变，改动仅在其内部实现。
 - 测试责任：`atomic_file.h` 需要独立的单测（落在 `libs/strategy_api/tests/`，复用 `bar_strategy_config_file_test.cpp` 的失败路径手法，含 `/dev/full` 覆盖写入段）；`json_section.h` 与其 9 个调用方的既有测试是行为不变的回归证据。
+
+## Amend（#682，2026-12-08）：其余 8 处接入完成 + 签名修订
+
+> Decision 3 的「本票只落地原语 + 第一个消费方」是 #680 当时的范围决策，**保留原文不改**（AGENTS §三 ADR 纪律）。本段记录 #682 完成接入后的实际状态。
+
+**实际接入 8 处**（原 Decision 3 列 7 处 + 实施时发现的第 8 处）：
+
+| 位置 | 保留的语义差异 |
+|---|---|
+| `libs/core/.../json_section.h` | section 补丁、损坏时备份后继续（**9 个调用方签名不变**，改动仅在其内部实现） |
+| `apps/sysmon/config.cpp` | **建父目录**（缺失自愈）、整文件写 |
+| `apps/webui/settings_controller.cpp` | 损坏备份 + `spdlog::warn` 记 `ec.message()` |
+| `libs/platform/src/auto_login.cpp` | 备份后继续，静默 |
+| `libs/platform/src/ctp_md_config.cpp` | 同上 |
+| `libs/platform/src/log_config.cpp` | 备份后继续 + `SPDLOG_ERROR` 记 `ec.message()` |
+| `libs/platform/src/shm_config.cpp` | 同上（静默） |
+| `apps/master/config.cpp` | 整文件替换（**Decision 3 清单外**，`remove_webui_section` 里逐字复制的落盘序列） |
+
+**签名修订**：`try_backup_corrupt_file` 返回类型 `bool` → `std::error_code`。原 `bool` 把「备份失败」与「源不存在」混成一个 `false`，且丢掉 `ec.message()`——而 `webui` 与 `log_config` 需要把原因记进日志。不需要原因的调用方 `(void)` 忽略。这让 Decision 3 登记的「已知缺口」得以关闭。
+
+**收敛指标（代码中，排除测试）**：`ofstream.*ios::binary` 只剩 `io/atomic_file.h` 一处；`.corrupt.` 只剩该头的实现与注释。`libs/shm/` 的 3 处 `ofstream` 是 SHM 页文件创建（`channel_meta` / `page_pool`），非配置写。
+
+**仍然存在的重复（不在本 ADR 承诺面内）**：`apps/master/config.cpp` 的 `generate_default_config` 与 `apps/webui/config.cpp` 的同名函数仍是裸 `std::ofstream + dump(2)`（无 close 检查、非原子写）。它们的语义是「文件不存在时创建默认配置」，与「原子替换已有文件」不同，且都在 `create_directories` + 存在性守卫之后。是否纳入共享原语属下一次决策。
+
+**可观测行为变化**：各处的失败 prose 从 `open failed | ...` / `write failed | ...` / `close failed | ...` 统一为 `config write failed | path=... reason=...`。全仓测试与调用方均未依赖旧 prose（`git grep 'open failed\|write failed\|close failed'` 在 apps/libs 无命中），故无兼容影响。

@@ -1,7 +1,6 @@
 #include <dztrader/io/atomic_file.h>
 #include <dztrader/platform/log_config.h>
 
-#include <chrono>
 #include <fstream>
 #include <stdexcept>
 
@@ -174,7 +173,6 @@ void LogConfig::save_cfg_to_file(const nlohmann::json& cfg) const {
     } else {
         full[section_] = cfg;
     }
-    // tmp + rename 原子写，显式 close 检查（复用 core::save_json_section 模式）
     // 落盘走共享原语（ADR 0077）：三步流状态检查 + rename 原子替换 + 失败清理 tmp
     dztrader::io::save_json_atomic(cfg_path_, full);
 }
