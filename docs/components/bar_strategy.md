@@ -761,7 +761,7 @@ scale_min_one：目标非零时至少 1 手（默认关）
 - 为什么带 `strategy_id` 前缀：部署时同一目录可能放多个策略可执行文件，前缀保证配置不冲突。
 - **调试/Release 不区分文件**：配置是数据不是构建产物；Debug/Release 的 exe 目录天然不同，已自动隔离。
 - **回测预留**：`<strategy_id>.backtest.json`（可选，覆盖合并到基础配置）；v1 不实现，不建模式子目录。
-- 写回：同目录临时文件 + `fsync`（Windows `_commit`）+ 原子替换（POSIX `rename` / Windows `MoveFileEx`）；文件 `fsync` 失败必须报错，POSIX 父目录 `fsync` 为尽力而为（部分文件系统不支持）；任何一步失败都清理临时文件、旧配置保持不变。WebUI 严禁直接读写。
+- 写回：同目录临时文件 + 原子替换（`std::filesystem::rename`，两平台都保证「目标存在则不可见地替换」）；纯标准库 `std::ofstream`，**不做 `fsync`**（与平台侧 `json_section.h` / `apps/sysmon` / `apps/webui` 同口径，ADR 0076）。打开 / flush / **显式 close** 三步都检查流状态——磁盘满或配额耗尽必须在 rename 之前报错，否则截断文件会被提升为正式配置；任何一步失败都清理临时文件、旧配置保持不变。WebUI 严禁直接读写。
 - 缺失：自动生成**最小默认配置**（五个键：`schema_version=1`、`period_sec=60`、`instruments=[]`、`accounts=[]`、`params={}`；不含 `max_scale` / `scale_rounding` / `scale_min_one` / `max_lookback` / `reserve_bars` / `warmup` 这六个可选字段），输出错误提示后以非 0 退出，等用户编辑后重启。生成的配置**故意不是可运行配置**（`instruments` 为空，重启仍会报错退出），避免框架拿一份空配置静默启动。
 - `schema_version` 字段用于后续迁移（当前只接受 1；缺失或非 1 一律报错）。
 
@@ -799,7 +799,7 @@ scale_min_one：目标非零时至少 1 手（默认关）
 - **时间注入**：文件层 `load_config_file(path, ConfigLoadOptions{today})` 与 `ConfigStore(..., ConfigLoadOptions)` 可注入「今天」（文件层测试确定性）；`ConfigStore::commit` 重算校验沿用构造时的注入值，不读墙钟；省略 = 本机本地日期（与启动时一致）。
 - **派生值不标来源**：`buffer_bars` 是纯派生值（= `max_lookback` + `reserve_bars`），日志不单列来源；`max_scale` / `scale_rounding` / `scale_min_one` 省略即默认、非推导值，日志同样不带 source（以上示例为准）。
 - **有效配置日志**：`warmup` 用 `from` 模式时把 `warmup_bars=` 换成 `warmup_from=YYYY-MM-DD`；0 个挂靠账户时账户行输出 `accounts effective | -`。框架启动时经 stderr 打印一行有效配置 + 一行账户表（header-only 公开代码不引入 spdlog，ADR 0020/0021）。
-- **原子写与既有实现的关系**：SDK 公开头不能依赖 `libs/core` 的 `json_section.h`（分层约束），故文件层自带一份原子写；相对先例额外满足本票 AC 的 `fsync`（文件 `fsync` 硬要求、POSIX 父目录尽力而为），JSON 字节格式沿用 `dump(2)`、**不追加结尾换行**。两份实现并存的取舍见 [ADR 0039](../adr/0039-sdk-config-file-atomic-write.md)。
+- **原子写与既有实现的关系**：SDK 公开头不能依赖 `libs/core` 的 `json_section.h`（分层约束），故文件层自带一份原子写；落盘原语与平台侧同口径——纯标准库 `std::ofstream` + `std::filesystem::rename`，不做 `fsync`（[ADR 0076](../adr/0076-sdk-config-file-standard-library-io.md) supersede 了 ADR 0039 的 fsync 要求）。两份实现并存的分层理由见 [ADR 0039](../adr/0039-sdk-config-file-atomic-write.md)。JSON 字节格式沿用 `dump(2)`、**不追加结尾换行**。
 
 **C++ 侧配置类型（A 内部）**：
 

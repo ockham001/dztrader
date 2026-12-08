@@ -4,6 +4,8 @@
 
 Accepted（2026-10-28，issue #156 实现期决策）
 
+**Superseded in part by [ADR 0076](0076-sdk-config-file-standard-library-io.md)**（2026-12-08）：Decision 1 的「文件 `fsync` 为硬要求 + 平台落盘原语」已撤销，`config_file.h` 改为纯标准库 IO。Decision 2（不共用 `json_section.h` 的分层结论）继续有效。
+
 ## Context
 
 - BarStrategy 配置层（#156）要求配置写回是「临时文件 + `fsync` + 原子替换」，写盘失败时内存与旧文件都不变；该层是 header-only、随策略 SDK 公开 include 目录分发的代码。
