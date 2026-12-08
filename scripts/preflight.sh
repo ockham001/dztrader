@@ -232,10 +232,12 @@ run_step() {
     local name="$1"
     shift
     STEP_SEEN=$((STEP_SEEN + 1))
-    # 步骤选择的**唯一**实现点：30 条 `run_step "name" func` 调用逐行保持原样，
+    # 步骤选择的**唯一**实现点：每条 `run_step "name" func` 调用逐行保持原样，
     # 所以 `--help` 的 grep 提取与 scripts/tests/test_preflight_chaining.py 的
     # 步骤清单审计都不受影响（#633 C7）。被跳过的步骤不占 STEP 计数——汇总里
     # "all N checks passed" 的 N 才是真正执行过的步数。
+    # （#687 起不再在这里手抄步数：原先写的「30 条」在加入第 31/32 步时就地过期，
+    #   而真实步数由 `--help` 从 run_step 行提取，这里写数字只会漂移。）
     if [ "$SELECTION" -eq 1 ] && ! step_selected "$name"; then
         printf '[skip] %s\n' "$name"
         return 0
@@ -636,10 +638,11 @@ check_adr_immutable() {
     # #687 之前没有任何机械守卫——#682 实测把 ADR 0077 的 Decision 3 正文从「7 处未接入」
     # 改写成「8 处已接入」，靠 Standards 轴审查才发现，之后才按仓内先例还原原文、把变更
     # 移入文末 `## Amend (#682)`。
-    # 判据是机械的：按二级标题切段，Status 与 Amend/修订 段不检查（前者是 AGENTS 要求写
-    # Supersedes 引用的地方，后者是本仓指定的变更记录位置），其余段**只拦删除行**，纯追加
-    # 放行。不判「是不是错别字」——那需要语义理解，必然误判（#535 的 check_flow.py 误拦
-    # 79% 后撤回）。错别字修正走文件内豁免标记或 --allow-text-only。
+    # 判据是机械的：按二级标题切段，只有 Status 段不检查（AGENTS 要求 Supersedes 引用写在
+    # 那里），其余段（含已存在的 Amend/修订 段）**只拦删除行**，纯追加放行——文末新增
+    # `## Amend (#<issue>)` 因此天然放行，但改旧的 Amend 同样会红。不判「是不是错别字」——
+    # 那需要语义理解，必然误判（#535 的 check_flow.py 误拦 79% 后撤回）。错别字修正走
+    # 文件内豁免标记；纯空白重排走 --allow-text-only（脚本会单独提示这条）。
     # 先跑夹具自测（临时仓库，不碰工作区），再把真实仓库与 base 比：**没有 base 就 exit 0**
     # （浅克隆 / 离线），与 check-push-scope.sh 的降级同口径。
     "$PYTHON" scripts/check_adr_immutable.py --selftest || return $?
