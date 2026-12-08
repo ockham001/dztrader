@@ -5,7 +5,9 @@
 Accepted（2026-10-28，issue #156 实现期决策）
 
 **Superseded in part by [ADR 0076](0076-sdk-config-file-standard-library-io.md)**（2026-12-08）：以下三处已失效——Decision 1 的「文件 `fsync`（Windows `_commit`）为硬要求 + POSIX 父目录 `fsync` + 保留平台落盘原语」；Alternatives 里「放弃 `fsync` 改用 `json_section` 的行为 → 否决」那条理由（它的唯一依据是 #156 的 fsync AC，现已被用户拍板推翻）；Consequences 里的「配置层的 `fsync` 语义可以按 AC 收紧」。
-**继续有效**：Decision 2（`libs/core` 的 `json_section.h` 保持平台内部使用、不进入 SDK include 目录）及其分层理由——ADR 0076 只统一落盘原语口径，不合并两份实现。
+
+**Superseded in part by [ADR 0077](0077-config-atomic-file-shared-primitive.md)**（2026-12-08）：Decision 2 里「两份实现**不互引**」这一半已失效——落盘原语现由 SDK 公共头 `dztrader/io/atomic_file.h` 统一提供，平台侧也将改为调用它。
+**仍继续有效**：Decision 2 的**分层理由**——`libs/core` 的 `json_section.h` 不进入 SDK include 目录、也不被 SDK 头包含（SDK 头不得依赖内部库）；以及两份实现各自面向不同语义（section 补丁 vs 整文件替换）的边界划分。
 
 ## Context
 

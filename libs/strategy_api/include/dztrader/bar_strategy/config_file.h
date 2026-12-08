@@ -8,9 +8,10 @@
  *
  * 职责边界（落盘字段、解析、校验、推导见 `dztrader/bar_strategy/config.h`）：
  *
- *   - `write_json_file_atomic`：同目录 `<path>.tmp` → `std::ofstream` 写全 → 显式
- *     close 并检查 → `std::filesystem::rename` 原子替换。失败清理 tmp、旧文件保持原样。
- *     **不创建父目录**（缺失配置的父目录创建由 `load_config_file` 负责）。
+ *   - `write_json_file_atomic`：转发 `dztrader/io/atomic_file.h` 的 `save_json_atomic`
+ *     （同目录 `<path>.tmp` → 写全 → 三步流状态检查 → `rename` 原子替换；失败清理
+ *     tmp、旧文件保持原样）。**不创建父目录**（缺失配置的父目录创建由
+ *     `load_config_file` 负责）。
  *   - `read_json_file`：读 + JSON 语法 + 根必须是 object（IO/语法错误抛
  *     `std::runtime_error`）。
  *   - `load_config_file`：缺失 → 建父目录 + 原子写最小默认配置 + `GeneratedDefault`
@@ -29,14 +30,11 @@
  *     `period_sec`（启动期架构参数，换周期需重启重建实例）。`commit` 在写盘前拒绝修改，
  *     消息给出当前值（命令层据此返回错误行）。
  *
- * 文件字节格式：`value.dump(2)`（2 空格缩进、**不追加**结尾换行），与
- * `libs/core/include/dztrader/core/json_section.h` / `apps/sysmon/config.cpp` 先例一致。
+ * 文件字节格式：`value.dump(2)`（2 空格缩进、**不追加**结尾换行）。
  *
- * 落盘原语与平台侧一致：纯标准库 `std::ofstream` + `std::filesystem::rename`，**不做
- * `fsync`**（与 `json_section.h` / `apps/sysmon/config.cpp` / `apps/webui` 同口径）。
- * 提供原子性（不会出现半截文件）与写失败报错（显式 `close()` 后再查流状态，磁盘满 /
- * 配额耗尽不静默产生截断文件），但**不承诺掉电持久性**——`ofstream` 只到操作系统页缓存。
- * 这是全仓配置写盘的统一口径，取舍见 ADR 0076。
+ * 落盘走 `dztrader/io/atomic_file.h`（ADR 0077）：纯标准库、**不做 `fsync`**、三步流
+ * 状态检查（含显式 `close()` 后）、`rename` 原子替换，但**不承诺掉电持久性**。该实现
+ * 是 SDK 与平台侧共用的唯一一份（此前全仓 8 处各抄一遍）。
  *
  * 跨平台：本头自身不含任何 OS 头、不依赖平台宏（落盘走纯标准库）。平台约束仍来自传递
  * 包含的 `dztrader/data_type.h`（`DZ_API` / `DZ_PACK_TYPE` 需要编译器与位宽守卫），那里
@@ -46,17 +44,15 @@
 #define DZTRADER_BAR_STRATEGY_CONFIG_FILE_H_
 
 #include <dztrader/bar_strategy/config.h>
+#include <dztrader/io/atomic_file.h>
 #include <dztrader/json.h>
 
 #include <cstdint>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -119,57 +115,12 @@ namespace config_file_internal {
     return options.today.has_value() ? *options.today : DateTime::local_now().date();
 }
 
-/// @brief 原子写的同目录临时文件后缀（`<path>.tmp`）
-inline constexpr std::string_view TMP_SUFFIX = ".tmp";
-
-/// @brief 日志/错误消息里的值：含空格 / 等号 / 引号的一律双引号包裹（`k="v"`）
-[[nodiscard]] inline std::string quote_value(std::string_view value) {
-    std::string quoted_value;
-    quoted_value.reserve(value.size() + 2);
-    quoted_value += '"';
-    quoted_value += value;
-    quoted_value += '"';
-    return quoted_value;
-}
-
-/// @brief 路径值的消息形态：`path="..."`（path 值加双引号）
-[[nodiscard]] inline std::string quoted_path(const std::filesystem::path& path) {
-    return quote_value(path.string());
-}
-
-/// @brief 流状态的符号形态：`badbit` / `failbit` / `eofbit`，多位置同时命中用 `|` 连接
-///
-/// 用符号名而不是位掩码数字：本文件另一处 `reason=root_not_object` 也是符号值，同一个
-/// key 保持一种值型（数字位掩码对排障者不可读）。空状态返回 `none`。
-[[nodiscard]] inline std::string stream_state_name(std::ios_base::iostate state) {
-    std::string name;
-    if ((state & std::ios_base::badbit) != 0) {
-        name += "badbit";
-    }
-    if ((state & std::ios_base::failbit) != 0) {
-        name += (name.empty() ? "" : "|");
-        name += "failbit";
-    }
-    if ((state & std::ios_base::eofbit) != 0) {
-        name += (name.empty() ? "" : "|");
-        name += "eofbit";
-    }
-    return name.empty() ? "none" : name;
-}
+/// @brief 日志值的引号包裹 / 路径的消息形态：统一用 `io` 的实现（ADR 0077），不再重导出
+namespace atomic_file_internal = dztrader::io::atomic_file_internal;
 
 /// @brief 错误码的 ` error="..."` 片段
 [[nodiscard]] inline std::string error_clause(const std::error_code& error) {
-    return " error=" + quote_value(error.message());
-}
-
-/// @brief 清理自己创建的临时文件；失败忽略（清理不能掩盖原始写盘错误）
-inline void remove_temp_file_best_effort(const std::filesystem::path& tmp_path) noexcept {
-    std::error_code ec;
-    // 只删自己创建的普通文件 / 符号链接：tmp 位置被目录占住时不得替用户删目录
-    if (std::filesystem::is_regular_file(tmp_path, ec) ||
-        std::filesystem::is_symlink(tmp_path, ec)) {
-        std::filesystem::remove(tmp_path, ec);
-    }
+    return " error=" + atomic_file_internal::quote_value(error.message());
 }
 
 // ============================================================
@@ -236,70 +187,22 @@ inline void apply_config(nlohmann::json& document, const BarStrategyConfig& conf
     }
 }
 
-// ============================================================
-// 落盘原语（纯标准库：std::ofstream + std::filesystem::rename）
-// ============================================================
-
-/**
- * @brief 把内容写满同目录临时文件并关闭（不 rename）
- *
- * 三步都必须检查，缺一个就会让「磁盘满 / 配额耗尽」静默产生截断文件、随后被 rename
- * 提升为正式配置（`json_section.h` 同款注释）：
- *   1. 打开：`!stream` → 抛；
- *   2. 写入后 `flush` + `!stream` → 抛（缓冲区到文件的写入失败在这里暴露）；
- *   3. **显式 `close()` 后再查一次** —— `ofstream` 析构调用的 `close()` 会丢弃错误，
- *      排查不到就会把不完整内容当成功。
- *
- * `std::ofstream(const std::filesystem::path&)` 直接吃 path，Windows 侧走原生宽路径，
- * 无需 `path.string()` 转换（非 ASCII 目录名不丢），也不需要任何 OS 头。
- *
- * 不做 `fsync`：`ofstream` 只到操作系统页缓存，掉电后的持久性不在本原语承诺内（与平台
- * 侧 `json_section.h` 一致，见 ADR 0076）。
- *
- * @param tmp_path 临时文件路径（调用方负责清理）
- * @param text     已序列化好的字节
- * @throw std::runtime_error 打开 / 写入 / close 失败
- */
-inline void write_file_contents(const std::filesystem::path& tmp_path, std::string_view text) {
-    const std::string path_clause = " path=" + quoted_path(tmp_path);
-
-    /// 三段的失败面完全相同（prose + path + 流状态），只有触发时机不同
-    const auto fail_write = [&path_clause](std::ios_base::iostate state) {
-        throw std::runtime_error("config write failed |" + path_clause +
-                                 " reason=" + stream_state_name(state));
-    };
-
-    std::ofstream stream(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!stream) {
-        fail_write(stream.rdstate());
-    }
-    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
-    stream.flush();
-    if (!stream) {
-        fail_write(stream.rdstate());
-    }
-    stream.close();
-    if (!stream) {
-        fail_write(stream.rdstate());
-    }
-}
-
 }  // namespace config_file_internal
 
 // ============================================================
 // 原子写 / 读（组件文档 §7「写回：临时文件 + 原子替换」）
 // ============================================================
+//
+// 落盘实现统一在 `dztrader/io/atomic_file.h`（ADR 0077）：8 处配置写曾经各抄一遍
+// 「写 tmp → 三步检查 → rename」，逐字重复且 `dump(2)` 格式可能各自漂移。本文件的
+// 两个入口只做转发，不变量留给调用方（本文件是整文件替换、不建父目录、损坏时拒绝）。
 
 /**
- * @brief 原子写 JSON 文件（2 空格缩进、不追加结尾换行）
+ * @brief 原子写 JSON 文件（转发 `io::save_json_atomic`）
  *
- * 流程：同目录 `<path>.tmp` → 写满并显式 close（检查流状态）→ `std::filesystem::rename`
- * 原子替换。失败清理 tmp、旧文件保持原样（不会出现半截文件）。**不创建父目录**
- * （primitive 严格；缺失配置的父目录创建由 `load_config_file` 负责，strategy_home 通常
- * 已存在）。
- *
- * `rename` 在 Windows 与 POSIX 上的语义都由标准规定为「目标存在则不可见地替换」
- * （as if by the POSIX `rename`），因此原子性不需要平台分支。
+ * 语义细节（2 空格缩进、三步流状态检查、`rename` 原子替换、失败清理 tmp）见
+ * `dztrader/io/atomic_file.h`。**不创建父目录**（缺失配置的父目录创建由
+ * `load_config_file` 负责，strategy_home 通常已存在）。
  *
  * @param path     目标文件路径
  * @param document 要写入的 JSON（通常为整份 document）
@@ -307,63 +210,18 @@ inline void write_file_contents(const std::filesystem::path& tmp_path, std::stri
  */
 inline void write_json_file_atomic(const std::filesystem::path& path,
                                    const nlohmann::json& document) {
-    using namespace config_file_internal;
-
-    std::filesystem::path tmp_path = path;
-    tmp_path += std::string(TMP_SUFFIX);
-
-    // 先序列化再落盘：dump 失败（含非法 UTF-8）不会留下半截临时文件
-    const std::string text = document.dump(2);
-
-    try {
-        write_file_contents(tmp_path, text);
-    } catch (...) {
-        remove_temp_file_best_effort(tmp_path);
-        throw;
-    }
-
-    std::error_code rename_error;
-    std::filesystem::rename(tmp_path, path, rename_error);
-    if (rename_error) {
-        remove_temp_file_best_effort(tmp_path);
-        throw std::runtime_error("config rename failed | from=" + quoted_path(tmp_path) +
-                                 " to=" + quoted_path(path) + error_clause(rename_error));
-    }
+    dztrader::io::save_json_atomic(path, document);
 }
 
 /**
- * @brief 读取并解析 JSON object 文件
+ * @brief 读取并解析 JSON object 文件（转发 `io::read_json_object`）
  *
  * @param path 文件路径
  * @return 根 JSON object
  * @throw std::runtime_error 打开/读取失败、JSON 语法错误、根不是 object
  */
 [[nodiscard]] inline nlohmann::json read_json_file(const std::filesystem::path& path) {
-    using namespace config_file_internal;
-
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        throw std::runtime_error("config read failed | path=" + quoted_path(path));
-    }
-    const std::string text{std::istreambuf_iterator<char>(stream),
-                           std::istreambuf_iterator<char>()};
-    if (stream.bad()) {
-        throw std::runtime_error("config read failed | path=" + quoted_path(path) +
-                                 " reason=" + stream_state_name(stream.rdstate()));
-    }
-
-    nlohmann::json document;
-    try {
-        document = nlohmann::json::parse(text);
-    } catch (const std::exception& error) {
-        throw std::runtime_error("config parse failed | path=" + quoted_path(path) +
-                                 " error=" + quote_value(error.what()));
-    }
-    if (!document.is_object()) {
-        throw std::runtime_error("config parse failed | path=" + quoted_path(path) +
-                                 " reason=root_not_object");
-    }
-    return document;
+    return dztrader::io::read_json_object(path);
 }
 
 // ============================================================
@@ -399,8 +257,9 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
     std::error_code exists_error;
     const bool file_exists = std::filesystem::exists(path, exists_error);
     if (exists_error) {
-        throw std::runtime_error("config read failed | path=" + quoted_path(path) +
-                                 error_clause(exists_error));
+        throw std::runtime_error(
+            "config read failed | path=" + atomic_file_internal::quoted_path(path) +
+            error_clause(exists_error));
     }
 
     ConfigLoadResult result;
@@ -410,16 +269,19 @@ inline void write_json_file_atomic(const std::filesystem::path& path,
             std::error_code directory_error;
             std::filesystem::create_directories(parent, directory_error);
             if (directory_error) {
-                throw std::runtime_error("config dir create failed | path=" + quoted_path(parent) +
-                                         error_clause(directory_error));
+                throw std::runtime_error(
+                    "config dir create failed | path=" + atomic_file_internal::quoted_path(parent) +
+                    error_clause(directory_error));
             }
         }
         nlohmann::json document = make_minimal_default_config();
         write_json_file_atomic(path, document);
         result.status = ConfigLoadStatus::GeneratedDefault;
         result.document = std::move(document);
-        result.message = "config file missing, wrote minimal default | path=" + quoted_path(path) +
-                         " action=" + quote_value("edit the file and restart the strategy");
+        result.message =
+            "config file missing, wrote minimal default | path=" +
+            atomic_file_internal::quoted_path(path) + " action=" +
+            atomic_file_internal::quote_value("edit the file and restart the strategy");
         return result;
     }
 
