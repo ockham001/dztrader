@@ -22,15 +22,11 @@ apps/webui/td_trading_accounts_query.cpp|cstddef
 apps/webui/tests/td_account_controller_test.cpp|optional
 apps/webui/tests/td_control_domain_service_test.cpp|optional
 apps/webui/tests/td_gateway_controller_test.cpp|optional
-libs/core/tests/last_error_test.cpp|iterator
-libs/platform/src/platform_requirements.cpp|system_error
 libs/platform/tests/process_test.cpp|optional
 libs/strategy_api/src/trading_sessions.cpp|utility
-libs/strategy_api/tests/db_instruments_test.cpp|iterator
 libs/strategy_api/tests/td_ingest_test.cpp|optional
 libs/sysmonstore/src/history_writer.cpp|stdexcept
 libs/sysmonstore/tests/records_test.cpp|optional
 libs/tdstore/src/trade_db.cpp|chrono
 libs/tdstore/src/trade_db.cpp|cstddef
 libs/tdstore/tests/schema_catalog_test.cpp|iterator
-strategies/demo/stg_demo_strategy.cpp|system_error

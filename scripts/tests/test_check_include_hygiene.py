@@ -94,21 +94,29 @@ class IncludeHygieneTest(unittest.TestCase):
         path.write_text(text)
         return path
 
-    def write_compile_commands(self, source: Path) -> Path:
+    @staticmethod
+    def write_compile_commands_at(root: Path, source: Path) -> Path:
         """最小但真实的编译命令：只 #include 标准库，无需项目 include 路径。"""
         entry = [{
-            "directory": str(self.root),
+            "directory": str(root),
             "file": str(source),
-            "command": f"{COMPILER} -std=c++20 -c {source} -o {self.root}/probe.o",
+            "command": f"{COMPILER} -std=c++20 -c {source} -o {root}/probe.o",
         }]
-        path = self.root / "compile_commands.json"
+        path = root / "compile_commands.json"
         path.write_text(json.dumps(entry))
         return path
 
-    def run_checker(self, *extra: str) -> subprocess.CompletedProcess:
-        argv = [sys.executable, str(CHECKER), "--root", str(self.root), "--jobs", "1", *extra]
+    def write_compile_commands(self, source: Path) -> Path:
+        return self.write_compile_commands_at(self.root, source)
+
+    @staticmethod
+    def run_checker_at(root: Path, *extra: str) -> subprocess.CompletedProcess:
+        argv = [sys.executable, str(CHECKER), "--root", str(root), "--jobs", "1", *extra]
         return subprocess.run(argv, capture_output=True, text=True,
-                              cwd=str(self.root), timeout=300)
+                              cwd=str(root), timeout=300)
+
+    def run_checker(self, *extra: str) -> subprocess.CompletedProcess:
+        return self.run_checker_at(self.root, *extra)
 
     def setup_repo(self, text: str) -> None:
         source = self.write_tu(text)
@@ -278,11 +286,15 @@ class IncludeHygieneTest(unittest.TestCase):
                    "system_error", "optional", "iterator", "type_traits", "utility"]
         self.assertEqual(len(headers), 10)
         for header in headers:
-            with self.subTest(header=header):
-                self.tearDown()
-                self.setUp()
-                self.setup_repo(f"#include <{header}>\nint answer() {{ return 42; }}\n")
-                result = self.run_checker("--report-only")
+            with self.subTest(header=header), \
+                    tempfile.TemporaryDirectory(prefix="ih-detect-") as tmp:
+                # 每个头用独立目录：不手工调 tearDown/setUp（那会把 fixture 的
+                # 生命周期从 unittest 手里抢过来，且 TemporaryDirectory 在中途被拆）。
+                root = Path(tmp)
+                source = root / "probe.cpp"
+                source.write_text(f"#include <{header}>\nint answer() {{ return 42; }}\n")
+                self.write_compile_commands_at(root, source)
+                result = self.run_checker_at(root, "--report-only")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"orphan include <{header}>", result.stdout,
                               f"<{header}> is advertised as covered but was not "

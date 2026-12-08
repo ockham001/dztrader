@@ -42,9 +42,14 @@ include 对这个 TU 确实是多余的**——这是 `clang-include-cleaner` �
   - 符号表不完整只会造成**漏报**：某个真在用的文件，因为它的用法没被 `CANONICAL`
     收录，看起来「正文零命中」；但还要再过「删了仍编得过」那关才会报——所以漏收大多
     停在闸门之前，方向上偏向少报。
-  - 误报面被「删了还编得过」压到极小。实测全仓 546 个 (文件, 头) 组合：
-    报出 28 条，**28/28 逐条核对全是真孤儿**（误报率 0%，票面 AC 要求 ≤10%，
-    票面要求至少抽检 20 条）。抽检表见 PR 正文。
+  - 误报面被「删了还编得过」压到极小，但**不是零**：`CANONICAL` 的漏收会直接变成
+    误报（这一点与「漏收只造成少报」相反，实施时踩过）。实测两轮：
+    首轮 28 条里 4 条是误报（14.3%，超票面 10% 上限），全部是 `CANONICAL` 漏收了
+    `std::errc`（`<system_error>`）与 `std::size`（`<iterator>`）这类由别名/内联命名空间
+    暴露的符号，方向正是 #678 那一类（建议删掉仍在用的 include）。补齐后 24 条，
+    **24/24 逐条核对全是真孤儿**（0%）。抽检表与两轮数据见 PR 正文。
+    所以要新增/修改 `CANONICAL` 时，**补符号是降误报，删符号是增误报**；
+    每条已知形态都应有对应的 selftest 样本（见 `run_selftest` 里的 errc / std::size 两条）。
 
 **规范符号闸必须剥掉 `#include` 行**：`<optional>` / `<string_view>` / `<fstream>` /
 `<system_error>` 的规范符号里有与头同名的串，若不剥，`#include <optional>` 这一行自己
@@ -70,10 +75,16 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
 ## 前提与降级
 
   - 需要 `compile_commands.json`（`CMakeLists.txt` 已开 `CMAKE_EXPORT_COMPILE_COMMANDS`，
-    `setup` 后落在 `build/<plat>/<arch>/<cfg>/`，并软链到项目根）。缺失时**不静默通过**：
-    报环境错误 exit 2，并提示先跑 `./scripts/setup.sh`。
-  - 只判定 `compile_commands.json` 里**有编译命令**的 TU。头文件本身不在里面——头文件的
-    孤儿由「包含它的 TU 变红」间接暴露，不单独判定（首版边界，见票的「不做」段）。
+    `setup` 后落在 `build/<plat>/<arch>/<cfg>/`，并软链到项目根）。**自动探测不到时打印
+    `SKIP` 并 exit 0，不判红**——CI 的 `linux` / `linux-pr` job 把 `Repo preflight (C 段)`
+    排在 `Setup (conan install + cmake configure)` **之前**，全新 checkout 两者都没有
+    （均 gitignore），判红会让每张 PR 直接红。口径与同文件的 `check_build_info()` 一致
+    （「CI 与本地都可能没有 install/……用 `|| true` 而不是 `|| return`」）。
+    只有**显式**给了 `--compile-commands` 却指到不存在的文件时才 exit 2（那是配置错误，
+    静默忽略会让人以为检查跑过了）。
+  - 只判定 `compile_commands.json` 里**有编译命令**的 TU（本仓约 438 个）。头文件本身不在
+    里面——头文件的孤儿由「包含它的 TU 变红」间接暴露，不单独判定（首版边界，见票的「不做」段）。
+    所以统计口径是「该文件集里的 (TU, 头) 组合」，不是字面意义的「全仓所有文件」。
   - 判定在**临时副本**上做，绝不改工作区：改写后的 TU 落在
     `.cache/include_hygiene/` 下的副本里，编译参数里的 `-I` / `-isystem` 指向原树
     （只读）。跑完断言源文件字节未变。
@@ -94,7 +105,8 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
   python3 scripts/check_include_hygiene.py --print-headers # 打印覆盖的头集合
   python3 scripts/check_include_hygiene.py --jobs 8        # 并发度（默认 CPU 数，上限 8）
 
-退出码: 0=通过, 1=有新增违规, 2=环境错误（缺 compile_commands.json / 编译失败）
+退出码: 0=通过（含自动探测不到编译数据库时的跳过）, 1=有新增违规, 2=环境错误
+        （显式 --compile-commands 指到不存在的文件 / 编译数据库读不出）
 """
 
 from __future__ import annotations
@@ -132,11 +144,13 @@ CANONICAL: dict[str, tuple[str, ...]] = {
     "string_view": ("string_view",),
     "system_error": ("error_code", "error_condition", "error_category",
                      "system_error", "make_error_code", "generic_category",
-                     "system_category"),
+                     "system_category", "std::errc", "errc{}", "errc()"),
     "optional": ("optional", "nullopt"),
     "iterator": ("istreambuf_iterator", "iterator_traits", "back_inserter",
                  "front_inserter", "reverse_iterator", "iterator_tag",
-                 "std::distance", "std::advance", "std::next", "std::prev"),
+                 "std::distance", "std::advance", "std::next", "std::prev",
+                 # `<iterator>` 也是 `std::size` / `std::ssize` 的规范归属头
+                 "std::size", "std::ssize", "ssize("),
     "type_traits": ("_v<", "_v ", "enable_if", "conditional_t", "decay_t",
                     "remove_reference", "remove_cvref", "remove_pointer",
                     "is_same", "is_integral", "is_arithmetic", "underlying_type"),
@@ -321,7 +335,7 @@ def compiler_argv(entry: dict) -> list[str]:
 class Prover:
     """在临时副本上做「删掉这行还编不编得过」的判定；从不写工作区。"""
 
-    def __init__(self, root: Path, cache_dir: Path) -> None:
+    def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -377,7 +391,7 @@ def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
     """返回 [(rel_path, header, detail)]。"""
     entries = load_entries(cc_path)
     cache_dir = root / CACHE_REL
-    prover = Prover(root, cache_dir)
+    prover = Prover(cache_dir)
 
     work: list[tuple[str, str, dict, str]] = []
     for path, entry in entries.items():
@@ -413,7 +427,7 @@ def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
     return sorted(found)
 
 
-def verify_untouched(root: Path, before: dict[str, int]) -> list[str]:
+def verify_untouched(root: Path, before: dict[str, tuple[int, int]]) -> list[str]:
     """收尾断言：扫描没有改工作区（按 mtime+size 粗验，成本可忽略）。"""
     changed = []
     for rel, stamp in before.items():
@@ -554,6 +568,23 @@ def run_selftest() -> int:
 
     # 覆盖集合自检：CANONICAL 的键就是承诺覆盖的头
     check("ten headers covered", len(CANONICAL), 10)
+
+    # **`CANONICAL` 漏收的代价是误报，不是漏报** —— 这条要钉住。
+    # 实测踩过四例（首轮误报率审计抓出，14.3%）：`<system_error>` 的 `std::errc`、
+    # `<iterator>` 的 `std::size`/`std::ssize` 都是该头的规范归属符号，但一开始没收录，
+    # 于是「真在用却删了还能编过」的文件被判成孤儿。误报成本远高于漏报（#685 正文），
+    # 所以每个已知的「别名/内联命名空间暴露」形态都要有样本。
+    # 样本只含 `std::errc`、不含 `error_code` 一类已被收录的符号，否则本用例
+    # 会被别的 token 满足而失去判别力（实测过：写成 `error_code{} != std::errc()`
+    # 时删掉 `std::errc` 用例仍然绿）。
+    check("system_error: std::errc counts as use",
+          find_candidates("#include <system_error>\n"
+                          "bool ok() { return code != std::errc(); }\n"),
+          [])
+    check("iterator: std::size counts as use",
+          find_candidates("#include <iterator>\n"
+                          "auto n(const int (&a)[3]) { return std::size(a); }\n"),
+          [])
 
     # **每个头都必须真的可判定**：`<optional>` / `<string_view>` / `<fstream>` /
     # `<system_error>` 的规范符号里含与头同名的串，若 `has_canonical_use` 不剥掉
