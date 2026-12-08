@@ -189,10 +189,15 @@ inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::
  * 用于「解析失败 / 根不是 object」时保留现场，让用户能从备份恢复，而不是让后续写回
  * 静默清空其他 section。
  *
- * **尽力而为**：`rename` 失败（权限不足 / 路径不可写）不抛异常，只返回 false——此时
- * 调用方通常仍要继续以空 document 起步，把「备份失败」判成致命错误会让进程无法启动。
- * 与 `std::filesystem::try_lock` / `try_open` 同族的 `try_` 前缀：调用方看返回值决定
- * 是否记日志，不需要 try/catch。
+ * **尽力而为**：`rename` 失败（权限不足 / 路径不可写 / 源文件不存在）不抛异常，而是
+ * 通过返回值报告——此时调用方通常仍要继续以空 document 起步，把「备份失败」判成致命
+ * 错误会让进程无法启动。与 `std::filesystem::try_lock` / `try_open` 同族的 `try_`
+ * 前缀：调用方看返回值决定是否记日志，不需要 try/catch。
+ *
+ * 返回 `std::error_code` 而非 `bool`（ADR 0077 决策 3 修订）：现有 6 处调用方里
+ * `webui/settings_controller.cpp` 与 `log_config.cpp` 需要把 `ec.message()` 记进日志
+ * （`backup corrupt config failed | path=... error="..."`），`bool` 会把原因丢掉。
+ * 不需要原因的调用方按 `(void)` 忽略返回值即可。
  *
  * 注意**不是** `noexcept`：路径拼接与时间戳格式化都会分配内存，`std::bad_alloc` 应当
  * 照常传播，而不是在 `noexcept` 边界上触发 `std::terminate`。真正「不抛」的只有
@@ -201,16 +206,17 @@ inline void save_json_atomic(const std::filesystem::path& path, const nlohmann::
  * 时间戳取墙钟秒级：`<path>.corrupt.<ts>` 的命名规则在此收口（此前 6 处逐字重复）。
  *
  * @param path 损坏文件路径
- * @return true = 已备份；false = rename 失败（源文件不存在也落在这里）
+ * @return 空 `error_code` = 已备份；非空 = 失败原因（源文件不存在也会返回非空，
+ *         通常是 `no_such_file_or_directory`）
  */
-[[nodiscard]] inline bool try_backup_corrupt_file(const std::filesystem::path& path) {
-    std::error_code ec;
+[[nodiscard]] inline std::error_code try_backup_corrupt_file(const std::filesystem::path& path) {
     std::filesystem::path backup = path;
     backup +=
         ".corrupt." +
         std::to_string(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    std::error_code ec;
     std::filesystem::rename(path, backup, ec);
-    return !ec;
+    return ec;
 }
 
 /**

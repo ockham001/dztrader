@@ -1,6 +1,7 @@
 #include "settings_controller.h"
 
 #include <dztrader/core/json_section.h>
+#include <dztrader/io/atomic_file.h>
 #include <spdlog/spdlog.h>
 
 #include <chrono>
@@ -134,13 +135,10 @@ void save_webui_json(const std::filesystem::path& path, const nlohmann::json& pa
            // process")
         if (corrupted) {
             full = nlohmann::json::object();
-            auto backup = path;
-            backup += ".corrupt." + std::to_string(std::chrono::system_clock::to_time_t(
-                                        std::chrono::system_clock::now()));
-            std::error_code ec;
-            std::filesystem::rename(path, backup, ec);
-            // 备份失败不阻断 save (可能 permission denied), 但至少尝试备份
-            if (ec) spdlog::warn("backup corrupt webui.json failed | error=\"{}\"", ec.message());
+            // 备份失败不阻断 save (可能 permission denied), 但至少尝试并记日志
+            if (const std::error_code ec = dztrader::io::try_backup_corrupt_file(path)) {
+                spdlog::warn("backup corrupt webui.json failed | error=\"{}\"", ec.message());
+            }
         }
     }
     // auth/notify 段守卫: 旧文件存在但对应段缺失/非 object (如数组) 时, 先规整为 object 再写子字段
@@ -152,30 +150,8 @@ void save_webui_json(const std::filesystem::path& path, const nlohmann::json& pa
     if (patch.contains("notify_cache_size"))
         full["notify"]["cache_size"] = patch["notify_cache_size"];
 
-    auto tmp = path;
-    tmp += ".tmp";
-    try {
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs) throw std::runtime_error("open failed | path=" + tmp.string());
-            ofs << full.dump(2);
-            ofs.flush();
-            if (!ofs) throw std::runtime_error("write failed | path=" + tmp.string());
-            // 显式 close 并检查: ofstream 析构调用的 close() 会丢弃错误,
-            // 磁盘满/配额耗尽时可能写入不完整, rename 会把截断文件提升为正式配置。
-            ofs.close();
-            if (!ofs) throw std::runtime_error("close failed | path=" + tmp.string());
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec)
-            throw std::runtime_error("rename failed | from=" + tmp.string() +
-                                     " to=" + path.string());
-    } catch (const std::exception&) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
-        throw;
-    }
+    // 落盘走共享原语（ADR 0077）：三步流状态检查 + rename 原子替换 + 失败清理 tmp
+    dztrader::io::save_json_atomic(path, full);
 }
 
 }  // namespace
