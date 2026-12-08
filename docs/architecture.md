@@ -41,7 +41,7 @@
 | 库 | 文件 | 承载 | schema | 写入方 | 读方 |
 |---|---|---|---|---|---|
 | 交易库 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` 四张账户交易表（[ADR 0041](adr/0041-sqlite-only-trade-store-schema-v1.md)） | v3（`libs/tdstore` 单源声明，`PRAGMA user_version`） | td 的交易写入者 | dzweb 只读直查、策略 SDK、ingest |
-| 行情库 | `$DZTRADER_HOME/db/market.db` | `instruments`（合约字典，15 列，[ADR 0071](adr/0071-instrument-schema-v2.md)）+ `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价，[ADR 0072](adr/0072-trading-session-query-and-storage.md)） | v2（`libs/marketstore` 单源声明） | td 的行情写入者；master 建库并播种小节 | dzweb 只读（取 `price_tick`）、策略 SDK 只读 |
+| 行情库 | `$DZTRADER_HOME/db/market.db` | `instruments`（合约字典，15 列，[ADR 0071](adr/0071-instrument-schema-v2.md)）+ `trading_sessions` / `trading_session_segments` / `auction_windows`（交易小节与集合竞价，[ADR 0072](adr/0072-trading-session-query-and-storage.md)） | v2（`libs/marketstore` 单源声明） | td 的行情写入者；master 建库并播种小节 | dzweb 只读（取 `price_tick`；数据浏览器按注册表整表浏览 #698）、策略 SDK 只读 |
 
 **为什么分开**：行情元数据丢失是**盘中风险**（不知道该订阅什么、无法合成 K 线，且只能向数据提供商回补），
 账户交易数据丢失只需重新交易——两者不该共享「版本不符就改名重建」这条路径；且将来会有第三方数据提供商

@@ -72,7 +72,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   /** true = 行情库可读；false = 降级（响应只有 available 与 reason） */
   const available = ref(true)
   const degradedReason = ref<DataBrowserDegradedReason | null>(null)
-  const rowsLoading = ref(false)
   const rowsError = ref('')
   /** 已加载窗口 `[loadedStart, loadedEnd)`：命中的位置不重复请求（保护 dzweb 单 IO 线程） */
   const loadedStart = ref(-1)
@@ -107,7 +106,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     available.value = true
     degradedReason.value = null
     rowsError.value = ''
-    rowsLoading.value = false
     loadedStart.value = -1
     loadedEnd.value = -1
   }
@@ -149,17 +147,21 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   /**
    * 加载一段行窗口（`offset` = 数据库行号，clamp 后进请求）。
    *
-   * - 该段已完整落在已加载窗口内 → 直接返回（滚动条回到看过的位置不重复打请求）；
+   * - 该页**完整落在已加载窗口内**才跳过：只看「首行已在窗口内」会留下窗口末尾的缺口
+   *   （停在第 190 行时 200+ 行恒为骨架且永不补拉），违反「松手后渲染该段行」；因此
+   *   窗口尾部不足一页即重拉，每次松手最多一次请求（拖拽期间的零请求由视图防抖保证）。
    * - 响应带序号，过期即丢弃（以最后一次查询为准）；切表由 `resetRows` 递增序号兜底。
    */
   async function loadRows(offset: number): Promise<void> {
     const table = selectedTableName.value
     if (!table) return
     const start = Math.max(0, Math.floor(offset))
-    if (start >= loadedStart.value && start < loadedEnd.value) return
+    const pageEnd = total.value === null
+      ? start + DATA_BROWSER_PAGE_SIZE
+      : Math.min(start + DATA_BROWSER_PAGE_SIZE, total.value)
+    if (total.value !== null && start >= loadedStart.value && pageEnd <= loadedEnd.value) return
 
     const seq = ++requestSeq
-    rowsLoading.value = true
     rowsError.value = ''
     try {
       const response = await dataBrowserApi.rows({
@@ -178,8 +180,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     } catch {
       if (seq !== requestSeq) return
       rowsError.value = '行数据加载失败'
-    } finally {
-      if (seq === requestSeq) rowsLoading.value = false
     }
   }
 
@@ -219,7 +219,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   return {
     // state
     tables, tablesLoading, tablesError, selectedTableName,
-    rows, total, available, degradedReason, rowsLoading, rowsError,
+    rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,
     // computed
     selectedTable, columns, isEmpty, isDegraded, degradedText, emptyHintText,

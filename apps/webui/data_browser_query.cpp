@@ -81,8 +81,6 @@ nlohmann::json error_body(DataBrowserQueryStatus status) {
     switch (status) {
         case DataBrowserQueryStatus::InvalidTable:
             return nlohmann::json{{"error", "invalid table"}, {"code", "invalid_table"}};
-        case DataBrowserQueryStatus::BadRequest:
-            return nlohmann::json{{"error", "bad request"}};
         case DataBrowserQueryStatus::DeepOffsetForbidden:
             return nlohmann::json{{"error", "deep offset rejected, add filters first"},
                                   {"code", "deep_offset_forbidden"}};
@@ -150,8 +148,9 @@ DataBrowserQuery::DataBrowserQuery(std::function<std::string()> market_db_path,
 
 std::optional<DataBrowserQueryParams> DataBrowserQuery::parse(
     const std::function<std::string(std::string_view)>& param) {
-    // 本票只支持 offset / limit（issue #698）：sort / dir / filters 属 #699，有值即 400。
-    // 静默忽略会让调用方误以为排序/过滤已生效（契约 rest §2.11.3 参数错误口径）。
+    // 本票只支持 offset / limit（issue #698 范围）：sort / dir / filters 是契约 §2.11.3 的
+    // 最终参数面、由 #699 实现；在 #699 落地前出现即回 400（不静默忽略——否则调用方会
+    // 误以为排序/过滤已生效）。
     for (const char* unsupported : {"sort", "dir", "filters"}) {
         if (!param(unsupported).empty()) {
             return std::nullopt;

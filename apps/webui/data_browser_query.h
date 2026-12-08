@@ -15,9 +15,10 @@
  * - **`td_read_db`** 是行情库只读连接 / schema 探测 / 降级原因码 / `td_degraded_body`
  *   的唯一实现（§2.9 与 §2.11 共用，不允许第三份）。
  *
- * 本票**只支持 offset / limit**（issue #698）：`sort` / `dir` / `filters` 出现即回 400
- * `{"error":"bad request"}` 而不是静默忽略——静默忽略会让调用方误以为排序/过滤已生效
- * （#699 实现）。默认排序 = `business_key_columns()` 声明序升序（分页稳定、无重复无遗漏）。
+ * 本票**只支持 offset / limit**（issue #698 范围）：`sort` / `dir` / `filters` 是契约
+ * §2.11.3 的**最终参数面**，由 #699 实现；在 #699 落地前出现即回 400
+ * `{"error":"bad request"}`（不静默忽略——否则调用方会误以为排序/过滤已生效）。
+ * 默认排序 = `business_key_columns()` 声明序升序（分页稳定、无重复无遗漏）。
  *
  * SQL 的表名 / 列名只取自注册表与 `dbschema` 声明（白名单），标识符一律双引号；表名不来自
  * 请求字符串的直接拼接。
@@ -48,10 +49,11 @@ struct DataBrowserQueryParams {
 };
 
 /// 行查询结果状态（契约 rest §2.11.3 错误表；controller 据此选 HTTP 状态码）。
+/// 参数非法的 `{"error":"bad request"}`（无 code）由 controller 在 parse 失败时直接回，
+/// 不进入本枚举——避免同一正文两处定义。
 enum class DataBrowserQueryStatus : std::uint8_t {
     Ok,                   ///< 200：`available:true` 正常体或 `available:false` 降级体
     InvalidTable,         ///< 400 `{"error":"invalid table","code":"invalid_table"}`
-    BadRequest,           ///< 400 `{"error":"bad request"}`（无 code）
     DeepOffsetForbidden,  ///< 400 `deep_offset_forbidden`（§2.11.1 深翻页护栏）
     QueryFailed,          ///< 500 `{"error":"query failed"}`（查询执行失败，不是降级）
     QueryTimeout,  ///< 504 `{"error":"query timeout, add filters first","code":"query_timeout"}`

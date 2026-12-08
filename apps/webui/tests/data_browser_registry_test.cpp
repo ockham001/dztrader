@@ -56,7 +56,8 @@ std::vector<ExpectedTable> expected_tables() {
              {"option_strike", "real", false, false},
              {"underlying_id", "text", false, false},
              {"updated_at", "text", false, true},
-             // 平台内部列（ADR 0044）：与 DB Browser 可见列一致，前端不得过滤
+             // 平台内部列（`gateway`：ADR 0071 新增并须标 platform_internal）：与 DB
+             // Browser 可见列一致，前端不得过滤
              {"gateway", "text", false, true},
          }},
         {"trading_sessions",

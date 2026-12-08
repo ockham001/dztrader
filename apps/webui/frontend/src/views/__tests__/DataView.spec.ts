@@ -224,6 +224,33 @@ describe('DataView（#698 数据管理页）', () => {
     wrapper.unmount()
   })
 
+  it('停在已加载窗口末尾：松手后补拉，视口内的行不是永久骨架', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    expect(rowsMock).toHaveBeenCalledTimes(1)  // 首屏 [0, 200)
+
+    const scroller = wrapper.find('.recycle-scroller-stub')
+    vi.useFakeTimers()
+
+    // 停在数据库第 190 行：视口会看到 200–210 行（尚未加载）——若只按「首行已在窗口内」
+    // 去重，这些行会恒为骨架且永不发请求；必须补拉。
+    ;(scroller.element as HTMLElement).scrollTop = 190 * 36
+    await scroller.trigger('scroll')
+    await vi.advanceTimersByTimeAsync(150)
+    await flushAsync()
+
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+    expect(rowsMock).toHaveBeenLastCalledWith({
+      table: 'instruments',
+      offset: 190,
+      limit: PAGE_SIZE,
+    })
+    const row200 = wrapper.find('[data-row-index="200"]')
+    expect(row200.text()).toContain('row-200')
+    expect(row200.find('[data-test="data-skeleton"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('滚到底部：offset clamp 到 total-1（不请求越界行号）', async () => {
     const wrapper = await mountLoadedView()
     const scroller = wrapper.find('.recycle-scroller-stub')

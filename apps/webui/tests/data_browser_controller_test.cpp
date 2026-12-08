@@ -18,7 +18,6 @@
 #include <drogon/HttpResponse.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <sqlite3.h>
 
 #include <cstddef>
 #include <filesystem>
@@ -29,28 +28,6 @@
 
 namespace dztrader::webui {
 namespace {
-
-/// 直接执行一条 SQL（测试侧造/改库形态用；建库门面仍是 fixture 的 `ensure_market_db`）。
-/// @return 空串 = 成功；否则为可直接放进断言消息的错误描述
-std::string exec_sql(const std::string& db_path, const std::string& sql) {
-    sqlite3* db = nullptr;
-    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
-        const std::string error = db != nullptr ? sqlite3_errmsg(db) : "open failed";
-        if (db != nullptr) {
-            sqlite3_close(db);
-        }
-        return error;
-    }
-    char* message = nullptr;
-    const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &message);
-    std::string error;
-    if (rc != SQLITE_OK) {
-        error = message != nullptr ? message : "sql failed";
-    }
-    sqlite3_free(message);
-    sqlite3_close(db);
-    return error;
-}
 
 class DataBrowserControllerTest : public ::testing::Test {
 protected:
@@ -213,7 +190,7 @@ TEST_F(DataBrowserControllerTest, RowsReturns400ForDeepOffsetGuard) {
 TEST_F(DataBrowserControllerTest, RowsReturns500WhenQueryFails) {
     create_db();
     // 注册表内表在库里缺失：查询执行失败是真错误（500），不得返回降级体。
-    ASSERT_TRUE(exec_sql(market_db_path_, "DROP TABLE instruments").empty());
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, "DROP TABLE instruments").empty());
     const auto resp = invoke_rows("instruments");
     ASSERT_NE(resp, nullptr);
     EXPECT_EQ(resp->getStatusCode(), drogon::k500InternalServerError);

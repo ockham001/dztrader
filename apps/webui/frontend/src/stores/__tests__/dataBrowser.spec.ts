@@ -118,8 +118,6 @@ describe('useDataBrowserStore（#698 数据浏览器）', () => {
     expect(store.rows[604].row).toEqual({ instrument_id: 'rb604', contract_size: 604 })
     expect(store.rows[599].row).toBeNull()
     expect(store.rows[605].row).toBeNull()
-    expect(store.loadedStart).toBe(600)
-    expect(store.loadedEnd).toBe(605)
     // offset 原样发出（不是按已加载数组下标）
     expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
       table: 'instruments',
@@ -128,16 +126,19 @@ describe('useDataBrowserStore（#698 数据浏览器）', () => {
     })
   })
 
-  it('已加载窗口内的位置不重复请求（保护 dzweb 单 IO 线程）', async () => {
+  it('整页已被已加载窗口覆盖才不重复请求；窗口尾部不足一页即补拉', async () => {
     const store = useDataBrowserStore()
     await store.init()
-
-    await store.loadRows(50)
+    // 首屏已加载 [0, 200)：同一位置重复松手不重复请求
+    await store.loadRows(0)
     expect(dataBrowserApi.rows).toHaveBeenCalledTimes(1)
 
-    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(1000, 600, 5))
-    await store.loadRows(600)
+    // 停在已加载窗口末尾（190）：视口会看到 200+ 行（尚未加载），必须补拉——
+    // 只看「首行在窗口内」的旧判据会让这些行恒为骨架且永不请求。
+    vi.mocked(dataBrowserApi.rows).mockResolvedValueOnce(availableRows(1000, 190, 200))
+    await store.loadRows(190)
     expect(dataBrowserApi.rows).toHaveBeenCalledTimes(2)
+    expect(store.rows[200].row).not.toBeNull()
   })
 
   it('空表：available:true + total=0 → isEmpty（与降级是不同事实）', async () => {
@@ -196,7 +197,6 @@ describe('useDataBrowserStore（#698 数据浏览器）', () => {
     expect(store.total).toBe(5)
     expect(store.rows).toHaveLength(5)
     expect(store.rows[0].row).not.toBeNull()
-    expect(store.loadedStart).toBe(0)
     expect(dataBrowserApi.rows).toHaveBeenLastCalledWith({
       table: 'trading_sessions',
       offset: 0,

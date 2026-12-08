@@ -10,8 +10,11 @@
  * - `GET /api/data-browser/tables/{table}/rows`：行查询（offset / limit；库不可用走 200 降级）。
  *
  * 权限：两个读端点对**所有已认证用户**可读——认证在 JWT advice 层完成，handler 内不判
- * 权限（与 §2.9 读端点同型）。删除端点（§2.11.4）不在本票范围（#700），故本控制器不持有
- * `Repository`。
+ * 权限（与 §2.9 读端点同型）。删除端点（§2.11.4）不在本票范围（#700）。
+ *
+ * 不继承 `ControllerBase`：基类携带 `Repository`（用户数据源 + admin 判定），而本票只有两个
+ * 读端点、不需要角色判断；空 `Repository` 只会留下 `is_admin()` 的空指针地雷。#700 的删除
+ * 端点需要 admin 时再按当时的依赖形态引入。
  *
  * 线程：drogon 固定单 IO 线程、同步只读查询（每请求独立只读连接 + 200 ms busy 档），
  * 与 §2.9 读路径同型；无共享可变状态。
@@ -24,19 +27,16 @@
 #include <string>
 #include <utility>
 
-#include "controller_base.h"
 #include "data_browser_query.h"
 
 namespace dztrader::webui {
 
 /// 数据浏览器 REST（契约 rest §2.11.2 / §2.11.3）。
-class DataBrowserCtrl : public drogon::HttpController<DataBrowserCtrl, false>,
-                        public ControllerBase {
+class DataBrowserCtrl : public drogon::HttpController<DataBrowserCtrl, false> {
 public:
     /// @param query 行情库行查询（只读直查；nullptr = 未装配 → 行查询回 500 query failed）
     explicit DataBrowserCtrl(std::shared_ptr<DataBrowserQuery> query)
-        : ControllerBase(nullptr),
-          query_(std::move(query)) {}
+        : query_(std::move(query)) {}
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(DataBrowserCtrl::get_tables, "/api/data-browser/tables", drogon::Get);

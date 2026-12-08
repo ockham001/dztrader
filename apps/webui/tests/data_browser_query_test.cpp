@@ -28,28 +28,6 @@
 namespace dztrader::webui {
 namespace {
 
-/// 直接执行一条 SQL（测试侧造/改库形态用；建库门面仍是 fixture 的 `ensure_market_db`）。
-/// @return 空串 = 成功；否则为可直接放进断言消息的错误描述
-std::string exec_sql(const std::string& db_path, const std::string& sql) {
-    sqlite3* db = nullptr;
-    if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
-        const std::string error = db != nullptr ? sqlite3_errmsg(db) : "open failed";
-        if (db != nullptr) {
-            sqlite3_close(db);
-        }
-        return error;
-    }
-    char* message = nullptr;
-    const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &message);
-    std::string error;
-    if (rc != SQLITE_OK) {
-        error = message != nullptr ? message : "sql failed";
-    }
-    sqlite3_free(message);
-    sqlite3_close(db);
-    return error;
-}
-
 /// 持有一个写连接上的 `EXCLUSIVE` 事务（rollback journal 模式下读者会被拒）：
 /// 用来覆盖降级的 `busy` 原因码（生产里其余写者持锁时读连接 200 ms 等不到锁）。
 class HeldExclusiveLock {
@@ -243,7 +221,7 @@ TEST_F(DataBrowserQueryTest, MissingDatabaseDegradesWithNotFound) {
 
 TEST_F(DataBrowserQueryTest, SchemaMismatchDegradesWithReason) {
     create_db();
-    ASSERT_TRUE(exec_sql(market_db_path_, "PRAGMA user_version = 99").empty());
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, "PRAGMA user_version = 99").empty());
     const DataBrowserQueryResult result = make_query().execute("instruments", {});
     expect_degraded(result, kTdMarketReasonSchemaMismatch);
 }
@@ -448,7 +426,7 @@ TEST_F(DataBrowserQueryTest, DeepOffsetGuardDoesNotApplyAtOrBeyondTotal) {
 TEST_F(DataBrowserQueryTest, MissingTableIsQueryFailedNotDegraded) {
     create_db();
     // 注册表内表在库里缺失：查询执行失败是**真错误**（500），不是降级体。
-    ASSERT_TRUE(exec_sql(market_db_path_, "DROP TABLE instruments").empty());
+    ASSERT_TRUE(dztrader::test::exec_sql(market_db_path_, "DROP TABLE instruments").empty());
     const DataBrowserQueryResult result = make_query().execute("instruments", {});
     EXPECT_EQ(result.status, DataBrowserQueryStatus::QueryFailed);
     EXPECT_EQ(result.body.value("error", ""), "query failed");
