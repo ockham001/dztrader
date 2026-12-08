@@ -40,6 +40,16 @@ std::string read_file(const std::filesystem::path& file) {
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
+/// FNV-1a 64 位摘要（只用于「文件字节是否变化」的相等判定；不引第三方哈希依赖）
+std::uint64_t fnv1a64(std::string_view bytes) {
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const char byte : bytes) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 class MarketDbTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -88,6 +98,55 @@ protected:
     [[nodiscard]] bool table_exists(std::string_view name) const {
         SqliteDb db(path_, SQLITE_OPEN_READONLY);
         return db.ok() && test::table_exists(db.get(), name);
+    }
+
+    /// SQLite 主文件头的 `user_version`（offset 60，大端 4 字节）。**不打开连接**：
+    /// 断言工具本身不得创建 -wal/-shm 扰动「零写入」断言。
+    [[nodiscard]] std::int32_t raw_user_version() const {
+        const std::string bytes = read_file(path_);
+        if (bytes.size() < 64) {
+            return -1;
+        }
+        const auto byte_at = [&bytes](std::size_t index) {
+            return static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[index]));
+        };
+        return static_cast<std::int32_t>((byte_at(60) << 24) | (byte_at(61) << 16) |
+                                         (byte_at(62) << 8) | byte_at(63));
+    }
+
+    /// `-wal` 伴生文件长度（不存在 = 0）
+    [[nodiscard]] std::uintmax_t wal_size() const {
+        std::error_code ec;
+        const std::filesystem::path wal{path_.string() + "-wal"};
+        if (!std::filesystem::exists(wal, ec)) {
+            return 0;
+        }
+        return std::filesystem::file_size(wal, ec);
+    }
+
+    /// 一张表的全部行序列化成确定性文本（`ORDER BY` 由调用方 SQL 保证）：
+    /// 用于断言「其余表零写入」——比只断行数更强（行内容被覆盖也会红）。
+    [[nodiscard]] std::string table_dump(const std::string& sql) const {
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
+        if (!db.ok()) {
+            return "<open failed>";
+        }
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db.get(), sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+            return "<prepare failed>";
+        }
+        std::string dump;
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const int columns = sqlite3_column_count(stmt);
+            for (int index = 0; index < columns; ++index) {
+                const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, index));
+                dump += text != nullptr ? std::string(text) : std::string("<null>");
+                dump.push_back('\x1f');
+            }
+            dump.push_back('\n');
+        }
+        sqlite3_finalize(stmt);
+        return dump;
     }
 
     std::filesystem::path dir_;
@@ -165,7 +224,61 @@ TEST_F(MarketDbTest, RepeatedStartIsIdempotent) {
     EXPECT_TRUE(quarantine_backups().empty());
 }
 
-/// 版本一致但表缺失：幂等建表自愈（可重试失败的库不该被当成重建对象）
+/// AC(#697)：四张表齐全时 `ensure_market_db` **零写入**——主文件字节摘要与 WAL 大小前后
+/// 完全不变，连开两次都不变。旧实现每次启动都写 `PRAGMA user_version`，实测让 WAL 增长
+/// 4152 字节（#697 实测依据）。
+///
+/// 断言必须让 WAL 真实存在才有判别力：WAL 不存在时「-wal 大小不变」退化成「没建文件」。
+/// 因此持有一个写连接（模拟 master 启动时的多写入者现场）并先写一笔，让 WAL 落盘；
+/// 两次 `ensure_market_db` 期间该连接一直打开。
+TEST_F(MarketDbTest, CompleteDbRepeatStartIsZeroWrite) {
+    (void)ensure_market_db(path_);
+    SqliteDb keeper(path_);
+    ASSERT_TRUE(keeper.ok());
+    ASSERT_EQ(exec_sql(keeper.get(), "CREATE TABLE zero_write_probe (id INTEGER PRIMARY KEY)"),
+              SQLITE_OK);
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::exists(std::filesystem::path(path_.string() + "-wal"), ec))
+        << "WAL must exist for this assertion to be meaningful";
+    const std::uint64_t main_hash_before = fnv1a64(read_file(path_));
+    const std::uintmax_t wal_size_before = wal_size();
+    ASSERT_GT(wal_size_before, 0u);
+
+    // AC：含重复调用两次（防「首次探测缓存」之类的实现取巧）
+    const MarketDbInitReport second = ensure_market_db(path_);
+    const MarketDbInitReport third = ensure_market_db(path_);
+    EXPECT_EQ(second.status, MarketDbInitReport::Status::Existing);
+    EXPECT_EQ(third.status, MarketDbInitReport::Status::Existing);
+
+    EXPECT_EQ(fnv1a64(read_file(path_)), main_hash_before) << "main db file changed";
+    EXPECT_EQ(wal_size(), wal_size_before)
+        << "wal size before=" << wal_size_before << " after=" << wal_size();
+    // user_version 不重写：值仍是当前版本（直接读库头，不打开连接扰动 WAL）
+    EXPECT_EQ(raw_user_version(), kMarketSchemaVersion);
+}
+
+/// AC(#697)：`BEGIN IMMEDIATE` 只在确有表缺失时才开——齐全库上**另一连接持写事务**时，
+/// `ensure_market_db` 仍须立刻返回 `Existing`。
+///
+/// 这是「齐全时不打开写连接、不开事务」的可观察形态：若门面在齐全库上仍走播种路径，
+/// `BEGIN IMMEDIATE` 会等满 busy_timeout 后抛 `database is locked`（旧形态实测 #697）。
+TEST_F(MarketDbTest, CompleteDbDoesNotNeedSeedTransaction) {
+    (void)ensure_market_db(path_);
+    SqliteDb locker(path_);
+    ASSERT_TRUE(locker.ok());
+    ASSERT_EQ(exec_sql(locker.get(), "BEGIN IMMEDIATE"), SQLITE_OK);
+
+    MarketDbInitReport report;
+    ASSERT_NO_THROW(report = ensure_market_db(path_));
+    EXPECT_EQ(report.status, MarketDbInitReport::Status::Existing);
+
+    ASSERT_EQ(exec_sql(locker.get(), "ROLLBACK"), SQLITE_OK);
+}
+
+/// 版本一致但表缺失：幂等建表自愈（可重试失败的库不该被当成重建对象）。
+///
+/// AC(#697)：四张表全缺失时全建全播——三张小节表按 93 / 343 / 153 行播种（与首次建库
+/// 一致），`instruments` 无种子（空表）。
 TEST_F(MarketDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
@@ -180,11 +293,87 @@ TEST_F(MarketDbTest, MissingTablesInCurrentVersionDbAreSelfHealed) {
     EXPECT_TRUE(table_exists("trading_sessions"));
     EXPECT_TRUE(table_exists("trading_session_segments"));
     EXPECT_TRUE(table_exists("auction_windows"));
+
+    SqliteDb db(path_, SQLITE_OPEN_READONLY);
+    ASSERT_TRUE(db.ok());
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM instruments"), 0);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM trading_sessions"), 93);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM trading_session_segments"), 343);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM auction_windows"), 153);
 }
 
-/// 版本一致但**合约表被手工删掉**：幂等建表自愈补建（不触发整体重建，数据不丢）
+/// AC(#697)：缺失单张小节表时只建那张、只播它的种子；其余表零写入（内容与 user_version
+/// 都不变）。逐表验证三张小节表——被重建的表按 93 个 key 重新播种（既有自愈语义）。
+TEST_F(MarketDbTest, MissingSingleSessionTableIsRebuiltAndSeededAlone) {
+    struct Case {
+        const char* table;
+        std::int64_t expected_rows;
+    };
+    const Case cases[] = {
+        {"trading_sessions", 93},
+        {"trading_session_segments", 343},
+        {"auction_windows", 153},
+    };
+    for (const Case& test_case : cases) {
+        SCOPED_TRACE(std::string("dropped table: ") + test_case.table);
+        // 每个子场景一张全新库（逐表验证，互不污染）
+        std::filesystem::remove_all(dir_);
+        std::filesystem::create_directories(dir_);
+        (void)ensure_market_db(path_);
+        {
+            SqliteDb db(path_, SQLITE_OPEN_READWRITE);
+            ASSERT_TRUE(db.ok());
+            ASSERT_EQ(exec_sql(db.get(), std::string("DROP TABLE ") + test_case.table), SQLITE_OK);
+        }
+        const std::int32_t version_before = raw_user_version();
+        const std::string sessions_before =
+            table_dump("SELECT * FROM trading_sessions ORDER BY key, key_type");
+        const std::string segments_before =
+            table_dump("SELECT * FROM trading_session_segments ORDER BY key, seq");
+        const std::string auctions_before =
+            table_dump("SELECT * FROM auction_windows ORDER BY key, seq");
+
+        const MarketDbInitReport report = ensure_market_db(path_);
+        EXPECT_EQ(report.status, MarketDbInitReport::Status::Existing);
+
+        SqliteDb db(path_, SQLITE_OPEN_READONLY);
+        ASSERT_TRUE(db.ok());
+        EXPECT_TRUE(test::table_exists(db.get(), test_case.table));
+        // 建出的那张表按 93 个 key 重新播种
+        EXPECT_EQ(query_count(db.get(), std::string("SELECT COUNT(*) FROM ") + test_case.table),
+                  test_case.expected_rows);
+        // user_version 不变（本实现连重写都不做）
+        EXPECT_EQ(raw_user_version(), version_before);
+        EXPECT_EQ(raw_user_version(), kMarketSchemaVersion);
+        // 其余三张表零写入：逐行内容不变
+        if (std::string(test_case.table) != "trading_sessions") {
+            EXPECT_EQ(table_dump("SELECT * FROM trading_sessions ORDER BY key, key_type"),
+                      sessions_before);
+        }
+        if (std::string(test_case.table) != "trading_session_segments") {
+            EXPECT_EQ(table_dump("SELECT * FROM trading_session_segments ORDER BY key, seq"),
+                      segments_before);
+        }
+        if (std::string(test_case.table) != "auction_windows") {
+            EXPECT_EQ(table_dump("SELECT * FROM auction_windows ORDER BY key, seq"),
+                      auctions_before);
+        }
+    }
+}
+
+/// 版本一致但**合约表被手工删掉**：幂等建表自愈补建（不触发整体重建，数据不丢）。
+///
+/// AC(#697)：`instruments` 是 td 写的数据表、不是种子表——单独被删时仍自愈建表（空表 +
+/// 4 个索引），且不影响三张小节表的种子（其余表零写入）。
 TEST_F(MarketDbTest, MissingInstrumentsTableInCurrentVersionDbIsSelfHealed) {
     (void)ensure_market_db(path_);
+    const std::int32_t version_before = raw_user_version();
+    const std::string sessions_before =
+        table_dump("SELECT * FROM trading_sessions ORDER BY key, key_type");
+    const std::string segments_before =
+        table_dump("SELECT * FROM trading_session_segments ORDER BY key, seq");
+    const std::string auctions_before =
+        table_dump("SELECT * FROM auction_windows ORDER BY key, seq");
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE);
         ASSERT_TRUE(db.ok());
@@ -198,13 +387,18 @@ TEST_F(MarketDbTest, MissingInstrumentsTableInCurrentVersionDbIsSelfHealed) {
     // 小节种子不被这次自愈影响（版本一致时只补缺失，不重播）
     SqliteDb db(path_, SQLITE_OPEN_READONLY);
     ASSERT_TRUE(db.ok());
-    EXPECT_EQ(
-        query_count(db.get(), "SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"),
-        90);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM instruments"), 0);
+    EXPECT_EQ(table_dump("SELECT * FROM trading_sessions ORDER BY key, key_type"), sessions_before);
+    EXPECT_EQ(table_dump("SELECT * FROM trading_session_segments ORDER BY key, seq"),
+              segments_before);
+    EXPECT_EQ(table_dump("SELECT * FROM auction_windows ORDER BY key, seq"), auctions_before);
+    EXPECT_EQ(raw_user_version(), version_before);
 }
 
-/// 已存在库二次启动只补缺失 key，用户手改的行保持不动（ADR 0071 决策 6）
-TEST_F(MarketDbTest, SeedOnlyFillsMissingKeysAndKeepsUserEdits) {
+/// 已存在库重启**不再重播种**：用户手改的行保留，被删掉的行不复活（#697 语义变化；
+/// 改写自 `SeedOnlyFillsMissingKeysAndKeepsUserEdits`——原名描述的是旧「每次启动补缺失
+/// key」行为，也是本票要消除的形态）。
+TEST_F(MarketDbTest, ExistingDbKeepsUserEditsAndDoesNotResurrectDeletedRows) {
     (void)ensure_market_db(path_);
     {
         SqliteDb db(path_, SQLITE_OPEN_READWRITE);
@@ -223,18 +417,24 @@ TEST_F(MarketDbTest, SeedOnlyFillsMissingKeysAndKeepsUserEdits) {
 
     SqliteDb db(path_);
     ASSERT_TRUE(db.ok());
+    // 用户改过的行被保留
     EXPECT_EQ(query_scalar(db.get(),
                            "SELECT begin_sec FROM trading_session_segments WHERE "
                            "key='rb' AND seq=0")
                   .integer,
               12345);
+    // 被删除的行**不复活**（#697 的正向语义变化：手删行是用户的合法重置路径）
     EXPECT_EQ(query_count(db.get(),
                           "SELECT COUNT(*) FROM trading_sessions WHERE key='hc' AND "
                           "key_type='product'"),
-              1);
+              0);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM trading_session_segments WHERE key='hc'"),
+              0);
+    EXPECT_EQ(query_count(db.get(), "SELECT COUNT(*) FROM auction_windows WHERE key='hc'"), 0);
+    // 总数保持为删除后的 89（不是重新播种回的 90）
     EXPECT_EQ(
         query_count(db.get(), "SELECT COUNT(*) FROM trading_sessions WHERE key_type='product'"),
-        90);
+        89);
 }
 
 // ============================================================
