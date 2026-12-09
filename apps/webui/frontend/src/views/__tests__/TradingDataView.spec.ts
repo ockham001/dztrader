@@ -9,8 +9,9 @@ import { tdApi } from '@/api/td'
 // #737：交易数据页首先是**历史查询入口**——先拉「有数据的交易日」与「交易库中出现过的账户」，
 // 默认选最近一个交易日，再把 date/accountOptions 下发给各 tab（tab 内部走 REST 直查）。
 // #738 追加「持仓」「资金」两个 tab（资金 tab 还需要 today = 当前交易日来门控「刷新资金」）。
+// #739 追加第 5 个 tab「结算单」（tab 内自带单账户下拉，页面只下发 date/accountOptions/accountMeta）。
 // 子 tab 各自有独立测试（OrdersTab.spec.ts / TradesTab.spec.ts / PositionsTab.spec.ts /
-// FundsTab.spec.ts 覆盖各自列表），这里只验证页壳 bootstrap、交易日选择器、统计条门控与 tab 结构。
+// FundsTab.spec.ts / SettlementTab.spec.ts 覆盖各自列表），这里只验证页壳 bootstrap、交易日选择器、统计条门控与 tab 结构。
 // 断言用面板的内联 display 而非 VTU 的 isVisible：jsdom 无布局，isVisible 依赖 offsetWidth
 // 回退，跨用例不稳定。
 const stubs = {
@@ -30,6 +31,10 @@ const stubs = {
     props: ['date', 'accountOptions', 'accountMeta', 'today'],
     template: `<div class="funds-tab-stub" :data-date="date" :data-today="today ?? ''">资金面板</div>`,
   },
+  SettlementTab: {
+    props: ['date', 'accountOptions', 'accountMeta', 'today'],
+    template: `<div class="settlements-tab-stub" :data-date="date">结算单面板</div>`,
+  },
 }
 
 // 统计条挂载即拉 REST 基线（#247）；页面同时拉历史端点与账户注册表（ADR 0056 决策 9）。
@@ -41,6 +46,7 @@ vi.mock('@/api/td', () => ({
     getPositions: vi.fn(),
     getTradingAccounts: vi.fn(),
     refreshAllTradingAccounts: vi.fn(),
+    getSettlementStatement: vi.fn(),
     listAccounts: vi.fn(),
     getHistoryDays: vi.fn(),
     getHistoryAccounts: vi.fn(),
@@ -126,7 +132,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     wrapper.unmount()
   })
 
-  it('渲染页头「交易数据」与委托/成交/持仓/资金四个 tab（默认选中委托）', async () => {
+  it('渲染页头「交易数据」与委托/成交/持仓/资金/结算单五个 tab（默认选中委托）', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
     await flushPromises()
 
@@ -135,14 +141,16 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('[data-test="td-tab-trades"]').text()).toBe('成交')
     expect(wrapper.find('[data-test="td-tab-positions"]').text()).toBe('持仓')
     expect(wrapper.find('[data-test="td-tab-funds"]').text()).toBe('资金')
-    // #738：新增 tab 追加在「成交」之后，顺序仍由 TAB_DEFS 唯一出口决定
+    expect(wrapper.find('[data-test="td-tab-settlements"]').text()).toBe('结算单')
+    // #738/#739：新增 tab 追加在既有序列之后，顺序仍由 TAB_DEFS 唯一出口决定
     expect(wrapper.findAll('.ds-tab').map(node => node.text()))
-      .toEqual(['委托', '成交', '持仓', '资金'])
+      .toEqual(['委托', '成交', '持仓', '资金', '结算单'])
     expect(wrapper.find('[data-test="td-tab-orders"]').classes()).toContain('is-active')
     expect(panelVisible(wrapper, '.orders-tab-stub')).toBe(true)
     expect(panelVisible(wrapper, '.trades-tab-stub')).toBe(false)
     expect(panelVisible(wrapper, '.positions-tab-stub')).toBe(false)
     expect(panelVisible(wrapper, '.funds-tab-stub')).toBe(false)
+    expect(panelVisible(wrapper, '.settlements-tab-stub')).toBe(false)
     wrapper.unmount()
   })
 
@@ -154,6 +162,8 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261009')
     expect(wrapper.find('.positions-tab-stub').attributes('data-date')).toBe('20261009')
     expect(wrapper.find('.funds-tab-stub').attributes('data-date')).toBe('20261009')
+    // #739：结算单 tab 也收到同一交易日作用域（tab 内自带单账户下拉）
+    expect(wrapper.find('.settlements-tab-stub').attributes('data-date')).toBe('20261009')
     // #738：today = 当前交易日（历史端点 trading_day），资金 tab 的「刷新资金」按钮门控用
     expect(wrapper.find('.funds-tab-stub').attributes('data-today')).toBe('20261009')
     expect(wrapper.find('.positions-tab-stub').attributes('data-today')).toBe('20261009')
@@ -183,7 +193,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     wrapper.unmount()
   })
 
-  it('切换交易日：四个 tab 收到新 date（历史直查作用域下发），资金 tab 的 today 不变', async () => {
+  it('切换交易日：五个 tab 收到新 date（历史直查作用域下发），资金 tab 的 today 不变', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
     await flushPromises()
 
@@ -193,6 +203,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('.trades-tab-stub').attributes('data-date')).toBe('20261008')
     expect(wrapper.find('.positions-tab-stub').attributes('data-date')).toBe('20261008')
     expect(wrapper.find('.funds-tab-stub').attributes('data-date')).toBe('20261008')
+    expect(wrapper.find('.settlements-tab-stub').attributes('data-date')).toBe('20261008')
     // today 是「当前交易日」事实，不随所选历史日变化（否则历史日期也能点刷新资金）
     expect(wrapper.find('.funds-tab-stub').attributes('data-today')).toBe('20261009')
     wrapper.unmount()
@@ -212,6 +223,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('[data-test="td-tab-trades"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-positions"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-funds"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-settlements"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -229,6 +241,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-positions"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-funds"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-settlements"]').exists()).toBe(false)
 
     // 重试：库恢复后可进入正常页
     vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
@@ -244,6 +257,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="td-tab-positions"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="td-tab-funds"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-tab-settlements"]').exists()).toBe(true)
     wrapper.unmount()
   })
 
@@ -261,6 +275,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-positions"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-tab-funds"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-settlements"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -286,7 +301,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     wrapper.unmount()
   })
 
-  it('点击「成交」「持仓」「资金」切换面板（已挂载面板保留在 DOM 但隐藏，v-show 不销毁）', async () => {
+  it('点击「成交」「持仓」「资金」「结算单」切换面板（已挂载面板保留在 DOM 但隐藏，v-show 不销毁）', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
     await flushPromises()
 
@@ -306,9 +321,16 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     expect(panelVisible(wrapper, '.funds-tab-stub')).toBe(true)
     expect(panelVisible(wrapper, '.positions-tab-stub')).toBe(false)
 
+    // #739：结算单 tab 是 TAB_DEFS 的第 5 项，切换语义与其它 tab 完全一致
+    await wrapper.find('[data-test="td-tab-settlements"]').trigger('click')
+    expect(wrapper.find('[data-test="td-tab-settlements"]').classes()).toContain('is-active')
+    expect(panelVisible(wrapper, '.settlements-tab-stub')).toBe(true)
+    expect(panelVisible(wrapper, '.funds-tab-stub')).toBe(false)
+
     await wrapper.find('[data-test="td-tab-orders"]').trigger('click')
     expect(panelVisible(wrapper, '.orders-tab-stub')).toBe(true)
     expect(panelVisible(wrapper, '.funds-tab-stub')).toBe(false)
+    expect(panelVisible(wrapper, '.settlements-tab-stub')).toBe(false)
     wrapper.unmount()
   })
 
@@ -321,6 +343,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
           OrdersTab: stubs.OrdersTab,
           PositionsTab: stubs.PositionsTab,
           FundsTab: stubs.FundsTab,
+          SettlementTab: stubs.SettlementTab,
         },
       },
     })

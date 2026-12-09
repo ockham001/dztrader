@@ -241,12 +241,13 @@ TEST_F(DbHandleLazyTest, FailedDomainIsRememberedPerHandle) {
 // 白名单内容没有公开观测面（C API 按函数名路由到域），这一条直接断言 SDK 私有 DB 层的
 // 投影契约；句柄的真实连接再验证跨域拒绝，两者合起来才是 AC4 的完整语义。
 TEST_F(DbHandleLazyTest, SchemaWhitelistIsSplitPerDomain) {
-    // 交易域 = 恰好四张交易表（不含合约表）
+    // 交易域 = 恰好五张交易表（不含合约表）
     std::set<std::string> trade_tables;
     for (const dztrader::db::ResourceSchema& schema : dztrader::db::td_schemas()) {
         trade_tables.insert(std::string(schema.name));
     }
-    const std::set<std::string> expected_trade{"orders", "positions", "trades", "trading_accounts"};
+    const std::set<std::string> expected_trade{"orders", "positions", "trades", "trading_accounts",
+                                               "settlement_statements"};
     EXPECT_EQ(expected_trade, trade_tables);
 
     // 行情域 = 行情库的四张表（合约表 + 交易小节三表，#650 起小节表接进句柄），

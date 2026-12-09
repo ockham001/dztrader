@@ -31,6 +31,9 @@
 #include <nlohmann/json.hpp>
 #include <sqlite3.h>
 
+#include <SQLiteCpp/Database.h>
+#include <SQLiteCpp/Statement.h>
+
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -203,6 +206,29 @@ protected:
         ASSERT_TRUE(error.empty()) << error;
     }
 
+    /// 一条结算单归档行（#739 的 `settlement_statements` 表；本文件只测读端点，写入路径由
+    /// 归档侧用例覆盖）。参数绑定直插：列清单只取端点消费的 account_id/date/content。
+    void insert_settlement_statement(const std::string& account_id,
+                                     const std::string& date,
+                                     const std::string& content) {
+        ASSERT_TRUE(std::filesystem::exists(db_path_)) << "create_db() must run first";
+        SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
+        SQLite::Statement stmt(db,
+                               "INSERT INTO settlement_statements"
+                               " (account_id, date, content, seq, gateway)"
+                               " VALUES (?, ?, ?, 0, 'dztd_ctp')");
+        stmt.bind(1, account_id);
+        stmt.bind(2, date);
+        stmt.bind(3, content);
+        stmt.exec();
+    }
+
+    /// 把 trade.db 的 `PRAGMA user_version` 改成不匹配值（构造「交易库不可读」降级用例）。
+    void set_db_schema_version(int version) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
+        db.exec(std::format("PRAGMA user_version = {}", version));
+    }
+
     /// 装配账户注册表（历史 accounts 端点用例）：重建 ctrl 注入 registry。
     /// @param accounts 注册表条目（gateway 统一 `dztd_ctp`）
     void wire_registry(std::vector<TdAccountRegistryEntry> accounts) {
@@ -235,6 +261,22 @@ protected:
         req->getAttributes()->insert("user_id", std::string("admin"));
         drogon::HttpResponsePtr captured;
         ctrl_->get_history_accounts(
+            req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
+    }
+
+    /// `GET /api/td/settlement_statements`（真 handler 直调；#739）。
+    drogon::HttpResponsePtr invoke_settlement(
+        const std::map<std::string, std::string>& query = {}) {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath("/api/td/settlement_statements");
+        for (const auto& [key, value] : query) {
+            req->setParameter(key, value);
+        }
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->get_settlement_statements(
             req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
         return captured;
     }
@@ -1237,6 +1279,144 @@ TEST_F(TdDataControllerTest, HistoryEndpointsDegradeWhenOrdersQueryNotWired) {
     ASSERT_NE(captured, nullptr);
     EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
     EXPECT_EQ(body_of(captured)["reason"].get<std::string>(), "query_failed");
+}
+
+// ===== GET /api/td/settlement_statements（#739 新增；契约 rest §2.9.17）=====
+
+TEST_F(TdDataControllerTest, SettlementStatementsReturnsArchivedContentVerbatim) {
+    create_db();
+    // 原文含中文 / 换行 / 行内空格 / 末尾换行：期望值逐字手写，验证「不 JSON 包装、
+    // 不做解析/结构化、不换行归一」（#739 端点契约）。
+    const std::string content =
+        "结算单\n"
+        "客户号: 000001  交易日: 20261008\n"
+        "  rb2601  买开  2 手  成交价 3500.00\n";
+    insert_settlement_statement("ACC1", "20261008", content);
+    insert_settlement_statement("ACC1", "20261009", "另一日的结算单");
+
+    const auto resp = invoke_settlement({{"account_id", "ACC1"}, {"date", "20261008"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(resp->getContentType(), drogon::CT_TEXT_PLAIN);
+    EXPECT_EQ(resp->contentTypeString(), "text/plain; charset=utf-8");
+    EXPECT_EQ(std::string(resp->getBody()), content);
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsDefaultsToLatestRecordedDate) {
+    create_db();
+    // 先插较早、后插较晚：若实现漏了 `ORDER BY date DESC`（按 rowid / 插入序取第一行），
+    // 会返回较早那日 → 本断言失败。日期文本 "YYYYMMDD" 的字典序 = 时间序。
+    insert_settlement_statement("ACC1", "20261008", "较早一日 20261008");
+    insert_settlement_statement("ACC1", "20261009", "最新一日 20261009");
+
+    const auto resp = invoke_settlement({{"account_id", "ACC1"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(std::string(resp->getBody()), "最新一日 20261009");
+
+    // 空串 date 等价缺省（端点契约）：与不传完全同值。
+    const auto empty_date = invoke_settlement({{"account_id", "ACC1"}, {"date", ""}});
+    ASSERT_NE(empty_date, nullptr);
+    EXPECT_EQ(empty_date->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(std::string(empty_date->getBody()), "最新一日 20261009");
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsReturns404WithoutRecordForAccountOrDate) {
+    create_db();
+    insert_settlement_statement("ACC1", "20261008", "只有 20261008 有归档");
+
+    // 该账户任何交易日都没有归档。
+    const auto unknown_account = invoke_settlement({{"account_id", "ACC_GONE"}});
+    ASSERT_NE(unknown_account, nullptr);
+    EXPECT_EQ(unknown_account->getStatusCode(), drogon::k404NotFound);
+    EXPECT_EQ(body_of(unknown_account), (nlohmann::json{{"error", "not found"}}));
+
+    // 库可读、账户有归档，但请求的交易日没有：同样是 404，不是 §2.9.8 降级体。
+    const auto other_date = invoke_settlement({{"account_id", "ACC1"}, {"date", "20261009"}});
+    ASSERT_NE(other_date, nullptr);
+    EXPECT_EQ(other_date->getStatusCode(), drogon::k404NotFound);
+    EXPECT_EQ(body_of(other_date), (nlohmann::json{{"error", "not found"}}));
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsReturns400OnMissingAccountIdOrInvalidDate) {
+    create_db();
+    const std::map<std::string, std::map<std::string, std::string>> bad_cases = {
+        {"missing account_id", {}},
+        {"empty account_id", {{"account_id", ""}}},
+        {"missing account_id with date", {{"date", "20261008"}}},
+        {"date with dashes", {{"account_id", "ACC1"}, {"date", "2026-11-03"}}},
+        {"calendar invalid", {{"account_id", "ACC1"}, {"date", "20261301"}}},
+        {"short date", {{"account_id", "ACC1"}, {"date", "2026113"}}},
+    };
+    for (const auto& [label, query] : bad_cases) {
+        const auto resp = invoke_settlement(query);
+        ASSERT_NE(resp, nullptr) << label;
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << label;
+        EXPECT_EQ(body_of(resp), (nlohmann::json{{"error", "bad request"}})) << label;
+    }
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsIsolatesAccounts) {
+    create_db();
+    insert_settlement_statement("ACC_B", "20261008", "ACC_B 的 20261008 结算单");
+    insert_settlement_statement("ACC_A", "20261009", "ACC_A 的 20261009 结算单");
+
+    // A 在 20261008 没有归档（该日只有 B 的）→ 404，不得串账户返回 B 的原文。
+    const auto cross_date = invoke_settlement({{"account_id", "ACC_A"}, {"date", "20261008"}});
+    ASSERT_NE(cross_date, nullptr);
+    EXPECT_EQ(cross_date->getStatusCode(), drogon::k404NotFound);
+
+    // 缺省 date 的「最近一日」也只在本账户范围内：B 的 20261008 不能顶替 A 的 20261009。
+    const auto latest_a = invoke_settlement({{"account_id", "ACC_A"}});
+    ASSERT_NE(latest_a, nullptr);
+    EXPECT_EQ(std::string(latest_a->getBody()), "ACC_A 的 20261009 结算单");
+    const auto latest_b = invoke_settlement({{"account_id", "ACC_B"}});
+    ASSERT_NE(latest_b, nullptr);
+    EXPECT_EQ(std::string(latest_b->getBody()), "ACC_B 的 20261008 结算单");
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsDegradesTo200WhenDatabaseUnreadable) {
+    create_db();
+    insert_settlement_statement("ACC1", "20261008", "结算单");
+    set_db_schema_version(99);  // 版本不符 = 交易库不可读（§2.9.8 schema_mismatch）
+
+    const auto resp = invoke_settlement({{"account_id", "ACC1"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    // 降级体只有 available/reason 两键（§2.9.8）：不得混入原文或其它信封字段。
+    ASSERT_EQ(body.size(), 2U);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "schema_mismatch");
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsDegradesWhenDatabaseMissing) {
+    // 未建库：200 降级 not_found（与其它读端点同款，不 5xx）。
+    const auto resp = invoke_settlement({{"account_id", "ACC1"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    ASSERT_EQ(body.size(), 2U);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
+}
+
+TEST_F(TdDataControllerTest, SettlementStatementsWithoutWiredQueryDegradesInsteadOf5xx) {
+    // 装配缺失（交易库路径来源 = 委托查询对象为空）：200 降级 query_failed，不 5xx。
+    auto ctrl = std::make_shared<TdCtrl>(nullptr, domain_, nullptr, nullptr, nullptr, nullptr);
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/api/td/settlement_statements");
+    req->setParameter("account_id", "ACC1");
+    drogon::HttpResponsePtr captured;
+    ctrl->get_settlement_statements(
+        req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(captured);
+    ASSERT_EQ(body.size(), 2U);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "query_failed");
 }
 
 }  // namespace

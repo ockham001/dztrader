@@ -65,7 +65,17 @@ void LoginFinalizer::on_account_done() noexcept {
         return;
     }
     account_done_ = true;
-    phase_ = Phase::kReplay;  // 两查询齐, 进入收尾序列
+    // #739: 两笔基准查询完成后进入结算单查询段 —— 它非致命 (失败也照常收尾), 但仍在
+    // kFlush 之前, 归档任务因此被 flush 屏障覆盖。
+    phase_ = Phase::kQuerySettlement;
+}
+
+void LoginFinalizer::on_settlement_done() noexcept {
+    if (phase_ != Phase::kQuerySettlement) {
+        // 防重复/乱序回调: 迟到/重复的结算单响应 (或超时与真响应竞争) 忽略 (幂等).
+        return;
+    }
+    phase_ = Phase::kReplay;  // 结算单查询收口, 进入收尾序列
 }
 
 bool LoginFinalizer::can_reach_ready() const noexcept {
@@ -78,7 +88,8 @@ Phase LoginFinalizer::next() noexcept {
     switch (phase_) {
         case Phase::kQueryPosition:
         case Phase::kQueryAccount:
-            // 查询未完成: 停留 (等 SPI 回调推进).
+        case Phase::kQuerySettlement:
+            // 查询未完成: 停留 (等 SPI 回调 / 失败降级推进).
             break;
         case Phase::kReplay:
             // 缓冲重放后进入 flush 屏障阶段 (kReady 前必经 kFlush).

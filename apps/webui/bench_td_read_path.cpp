@@ -858,13 +858,13 @@ int main(int argc, char** argv) {
     int exit_code = 0;
 
     try {
-        // ---- 建库（两个门面：交易库 schema v3 + 表达式索引；行情库 WAL + 合约表）----
+        // ---- 建库（两个门面：交易库 schema v4 + 表达式索引；行情库 WAL + 合约表）----
         const auto db_begin = steady_clock::now();
         const auto report = dztrader::tdstore::ensure_trade_db(db_path);
         const std::string market_error = dztrader::test::create_market_db(market_db_path);
         const double db_ms = ms_between(db_begin, steady_clock::now());
         std::printf(
-            "[setup] ensure_trade_db (schema v3 + 4 tables + indexes incl. idx_orders_sort) + "
+            "[setup] ensure_trade_db (schema v4 + 5 tables + indexes incl. idx_orders_sort) + "
             "ensure_market_db\n");
         std::printf(
             "  created=%s wall=%.3f ms path=%s market=%s\n",

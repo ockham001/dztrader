@@ -42,13 +42,14 @@ namespace dztrader::webui {
 
 /// dzweb 只读端认可的 trade.db schema 版本（SQLite `PRAGMA user_version`，契约 rest §2.9.8）。
 /// v3 = `trade.db` 降为四张交易表、`instruments` 迁往行情库（ADR 0073 决策 8，#645）；
-/// 四张交易表声明不变，dzweb 只读路径无需其它改动。
+/// v4 = 新增 `settlement_statements` 结算单归档表（#739）——读端由
+///      `GET /api/td/settlement_statements` 消费（只读该表的新端点，其余表声明不变）。
 ///
 /// **必须等于** `dztrader::tdstore::kTdSchemaVersion`：dzweb 的生产链接不引入 dztdstore
 /// （只是读库，不需要建库/声明门面），因此这条耦合由测试守卫——
 /// `td_orders_query_test.cpp` 里 `static_assert(kTdOrdersReadSchemaVersion ==
 /// tdstore::kTdSchemaVersion)` 会在 schema 升版而此处忘改时直接编译失败。
-inline constexpr int kTdOrdersReadSchemaVersion = 3;
+inline constexpr int kTdOrdersReadSchemaVersion = 4;
 
 /// 委托列表查询（`GET /api/td/orders`）。
 class TdOrdersQuery {

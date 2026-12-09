@@ -83,6 +83,11 @@ public:
                             CThostFtdcRspInfoField* pRspInfo,
                             int nRequestID,
                             bool bIsLast) override;
+    /// 结算单查询响应（#739）：`Content` 分片返回，消费方按 `bIsLast` 拼接完整原文。
+    void OnRspQrySettlementInfo(CThostFtdcSettlementInfoField* pSettlementInfo,
+                                CThostFtdcRspInfoField* pRspInfo,
+                                int nRequestID,
+                                bool bIsLast) override;
 
     // === 报单录入 / 操作 ===
     void OnRspOrderInsert(CThostFtdcInputOrderField* pInputOrder,

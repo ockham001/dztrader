@@ -139,6 +139,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/td/trading_accounts` | 资金列表（缺省 = 在线账户 + 各账户锚点日；指定 `date` = 该交易日历史直查；不分页） | 直查交易库 |
 | GET `/api/td/history/days` | 交易库中有数据的交易日列表（降序；历史页日期选择器用，§2.9.16） | 直查交易库 |
 | GET `/api/td/history/accounts` | 交易库中出现过的账户列表（含 `deleted` 与展示名；历史页账户筛选用，§2.9.16） | 直查交易库 + dzweb 账户注册表（§2.9.9） |
+| GET `/api/td/settlement_statements` | 结算单原文（历史视图；`account_id` 必填、`date` 缺省 = 该账户最近有记录的交易日；原文文本直出、无解析，§2.9.17） | 直查交易库（原文文本；不读行情库） |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/trading_accounts/refresh_all` | 手动刷新**全部在线账户**资金快照（任意已认证用户；fire-and-forget，离线账户跳过） | → 每个在线账户各一帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account`；响应 `{ok, requested, skipped[, failed]}`（§2.9.11） |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
@@ -873,6 +874,36 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 - `days` 是交易库事实的投影：四表无滚动删除（ADR 0045 决策 5），交易日集合随时间单调增长；单次查询为全表扫描量级（不新增索引、不做分页性能优化）——端点供页面进入 / 刷新时一次拉取，**不在每次列表翻页时调用**。
 - 前端义务（ADR 0079 决策 4）：交易数据页**不注册 `td_order_report` / `td_trade_report` 的 WS 订阅**，页面数据一律由 §2.9 的列表端点 REST 直查；WS 实时推送只喂仪表盘。
+
+#### 2.9.17 结算单原文（历史视图）
+
+`GET /api/td/settlement_statements?account_id=<id>&date=<YYYYMMDD>`——柜台结算单**原文**归档（`trade.db.settlement_statements`，由登录收尾的 `ReqQrySettlementInfo` 写入，见《帧契约：TD 数据同步》§4）。服务**交易数据页的「结算单」tab**（历史视图，ADR 0079 决策 1/4）：只读直查交易库，**不做任何解析 / 结构化**，命中即原样返回柜台报文文本；不读行情库（无价格字段、不出现 `market_reason`）、不触发帧、不写任何数据。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `account_id` | string | 是 | 账户 ID（柜台真实投资者代码）；必填非空 |
+| `date` | string | 否 | 交易日 `"YYYYMMDD"`。**空串等价缺省**；缺省 = **该账户**最近有记录的交易日的结算单（`ORDER BY date DESC LIMIT 1`）；非空时必须是合法 8 位日历日 |
+
+参数非法（`account_id` 缺失 / 为空，或 `date` 非空但不是合法 8 位日历日）→ **400** `{"error":"bad request"}`。
+
+响应按状态码分三种形态（不共用信封）：
+
+| 形态 | 状态码 / Content-Type | body | 触发条件 |
+|---|---|---|---|
+| 命中 | `200`，`text/plain; charset=utf-8` | 结算单**原文**（逐字返回：不 trim、不改写、不加 JSON 包装） | 该账户在该日有归档；`date` 缺省时 = 该账户任一有记录的日 |
+| 无记录 | `404`，`application/json` | `{"error":"not found"}` | 库可读，但该账户该日（或缺省时该账户任何日）无归档 |
+| 交易库不可读 | `200`，`application/json` | `{"available":false,"reason":<code>}` | 见下 |
+
+交易库不可读时按 §2.9.8 的**功能降级**：响应只有 `available` / `reason` 两键，`reason` 取 §2.9.8 的五个原因码（`not_found` / `schema_mismatch` / `open_failed` / `busy` / `query_failed`）。注意这里的 `reason=not_found` 指**交易库文件不存在**（§2.9.8 原义），不是「该日无结算单」——后者走上面的 404。端点不使用 5xx、不阻塞 dzweb 单 IO 线程。
+
+**权限**：任意已认证用户可读**全部账户**的结算单（含离线 / 已删除账户的历史），与 §2.9.1 交易读端点同口径；不要求 admin，也不与在线集合求交。账户是否仍在账户注册表不影响查询——按 `account_id` 直查交易库，查不到即 404，不报错。
+
+**约束**：
+
+- **历史视图不接 WS**（ADR 0079 决策 4）：结算单是静态原文，页面数据一律由本端点 REST 直查；不注册 WS 订阅、不参与 `seq` 合并（该表不推帧、`seq` 不进水位，见《帧契约：TD 数据同步》§1/§4）。
+- **原文逐字返回**：不解析、不结构化、不 trim、不改写；分片拼接与 GBK→UTF-8 转换是登录归档时的写入侧职责，读端点只把已归档 `content` 原样输出。
+- **不新增索引**：查询形态只有主键 `(account_id, date)` 等值与「该账户按 `date` 降序取一行」两种，既有主键索引即可覆盖；单账户数据量小，不做分页与额外优化。
+- **前端义务（ADR 0079 决策 4）**：结算单 tab **复用页面交易日**（`date` 取自交易数据页的日期选择器，不另建日历）、tab 内提供**单账户选择**（不是页面级账户多选）、以**等宽字体**展示原文（保留柜台报文排版）、提供**复制**按钮（复制原文全文）。
 
 ---
 

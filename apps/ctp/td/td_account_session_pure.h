@@ -143,17 +143,20 @@ enum class QueryErrorTarget : uint8_t {
     Instrument,
     Position,
     TradingAccount,
+    Settlement,  ///< 结算单查询 (#739): 失败非致命, 处理完照常推进登录收尾
 };
 
 /// 按 request_id 匹配在途查询的 request id 表。生产环境 request id 从 1 递增,
 /// 0 视为无效 (测试 / 未登录会话默认值), 不参与匹配; 未匹配返回 None。
 /// @param runtime_account_request_id 运行期资金刷新的在途 id (与登录链共用
 ///        `TradingAccount` 目标, 调用方再按 id 区分登录 / 运行期)
+/// @param settlement_request_id 登录收尾结算单查询的在途 id (#739)
 QueryErrorTarget route_query_error(int request_id,
                                    int instrument_request_id,
                                    int position_request_id,
                                    int account_request_id,
-                                   int runtime_account_request_id = 0) noexcept;
+                                   int runtime_account_request_id = 0,
+                                   int settlement_request_id = 0) noexcept;
 
 /// order_ref 同步公式 (设计 §9.4): new = max(current+1, ctp_max+1)
 /// 解决重连后 CTP 端 MaxOrderRef 大于本地计数器的问题.
@@ -289,6 +292,20 @@ inline constexpr int kPositionQueryMaxRetries = 3;
 /// 基准持仓查询重试间隔 (ADR 0049 决策 3: 3 秒; 沿用旧版 DzTrader3 的节奏, 见 #413).
 inline constexpr std::chrono::milliseconds kPositionQueryRetryInterval{3000};
 
+// ============================================================================
+// 登录收尾：结算单查询预算 (#739)
+// ============================================================================
+
+/// 结算单查询看门狗时长 (#739)。结算单正文量级为几 KB, 柜台正常秒级返回; 取 10s 与
+/// 运行期资金刷新同一量级。超时按**非致命失败**处理并照常推进登录收尾到 Ready.
+inline constexpr std::chrono::seconds kSettlementQueryTimeout{10};
+
+/// 结算单查询 `-3`（流控）重试次数上限 (#739)。
+///
+/// 与合约查询同形态（1.5s 后重发）但预算更小: 结算单归档不阻塞交易, 丢一份只是少一条
+/// 归档, 重试太多只会拖慢登录收尾（该段还有 10s 看门狗封顶）。
+inline constexpr int kSettlementQueryMaxFlowControlRetries = 2;
+
 /// 基准持仓查询本次失败后是否还应再重试一次.
 /// @param retries_done 已重试次数 (0 = 首次尝试刚失败, 尚未重试过)
 /// @return true = 还可用剩余重试预算; false = 预算已用尽, 调用方应判登录失败
@@ -301,6 +318,51 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 /// 去做一件界面上做不到的事 (与 login_failed_message 同一口径).
 /// @return 固定文案「持仓查询失败，账户未就绪（已重试 3 次）」(N = kPositionQueryMaxRetries)
 std::string position_query_failed_message();
+
+// ============================================================================
+// 结算单原文拼接 (#739, 契约 td-data-sync §4 / td-status §2.2)
+// ============================================================================
+// CTP 的 `OnRspQrySettlementInfo` 把结算单正文按 `Content` **分片**返回, 最后一片
+// `bIsLast = true`。每个分片是正文的一段(按字节切, 可能切在 GBK 多字节字符中间),
+// 因此逐片不做任何 trim / 转码, 只在收齐后按 `SequenceNo` **稳定排序**再逐字节拼接:
+// 柜台正常按序号递增回调, 但协议不承诺到达顺序, 不排序会得到乱序文本
+// (ctp-6713-api 技能 patterns.md §8)。序号相同 / 缺失 0 的分片保持到达顺序。
+// 等全部拼完才做一次 GBK→UTF-8 转换 —— 逐片转码会在分片边界把多字节字符切成替换符。
+// 抽出纯逻辑的理由同本文件其余纯函数: 会话级用例要驱动完整登录链才能验一次拼接, 而
+// 「多片顺序 / 空片 / 零分片」本身是纯逻辑, 两处各写一遍必然漂移。
+
+/// 柜台结算单正文分片 → 完整原文（纯字节拼接，不做转码）。
+/// @param fragments 已按最终顺序排列的分片（原始字节，通常是 GBK）；空串项不引入任何字符
+/// @return 拼接后的完整原文; 无任何非空分片时返回空串
+[[nodiscard]] std::string concat_settlement_fragments(const std::vector<std::string>& fragments);
+
+/// 结算单分片累积器: SPI 回调逐片喂入, `bIsLast` 时取完整原文 (#739)。
+///
+/// 与会话成员分离的纯对象: 不依赖 CTP / 时间 / IO, 单测可直接验证「多片 / 单片 / 空内容」。
+/// `text()` 按柜台 `SequenceNo` 稳定排序（同序号保持到达顺序），见上方说明。
+class SettlementStatementAccumulator {
+public:
+    /// 追加一片正文 (空片忽略, 不计入分片数)。
+    /// @param sequence_no 柜台 `CThostFtdcSettlementInfoField::SequenceNo`（分片序号；0 = 未知）
+    /// @param fragment 原始字节分片（GBK，不做转码）
+    void add(int sequence_no, std::string_view fragment);
+    /// 已收到的非空分片数 (落 `settlement_statements.ext.fragments` 供诊断)。
+    [[nodiscard]] std::size_t fragment_count() const noexcept { return fragments_.size(); }
+    /// 按 `SequenceNo` 稳定排序后拼接完整原文 (不修改累积器; 重复调用返回同一结果)。
+    [[nodiscard]] std::string text() const;
+    /// 是否一个非空分片都没收到 (零分片 = 柜台没给正文, 不落库)。
+    [[nodiscard]] bool empty() const noexcept { return fragments_.empty(); }
+    /// 清空 (下一次查询 / 重连前调用)。
+    void clear() noexcept { fragments_.clear(); }
+
+private:
+    struct Fragment {
+        int sequence_no = 0;  ///< 柜台分片序号 (0 = 未知)
+        std::string content;  ///< 原始字节分片
+    };
+
+    std::vector<Fragment> fragments_;
+};
 
 // ============================================================================
 // 账户维度通知（ADR 0080 决策 3/5/6、ADR 0056 决策 3/4）

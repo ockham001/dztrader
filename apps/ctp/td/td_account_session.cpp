@@ -9,6 +9,7 @@
 #include <utility>
 
 #include <magic_enum/magic_enum.hpp>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <dztrader/core/core_data_type.h>
@@ -217,8 +218,8 @@ QueryPacer::TimePoint AccountSession::query_now() const {
     return query_clock_ ? query_clock_() : QueryPacer::Clock::now();
 }
 
-void AccountSession::advance_login_chain_for_test(TdState target) {
-    // 测试夹具专用：从 Idle 逐条重放生产登录链的状态迁移，停在 target。
+void AccountSession::advance_login_chain_for_test(
+    TdState target) {  // 测试夹具专用：从 Idle 逐条重放生产登录链的状态迁移，停在 target。
     // 纯状态机调用（不触网 / 不落库 / 不推帧）；迁移失败当场抛 —— 防止夹具与生产链漂移，
     // 也防止用例静默测到错误状态。
     const auto stop_at = [this, target](TdState reached) {
@@ -247,7 +248,11 @@ void AccountSession::advance_login_chain_for_test(TdState target) {
     if (stop_at(TdState::Confirming)) return;
     state_machine_.on_settlement_confirmed();
     if (stop_at(TdState::LoadingInstruments)) return;
-    state_machine_.on_instruments_loaded();
+    // #739: 登录收尾最后一段 —— 结算单查询段 (9/10)。停在 QueryingSettlement 可供
+    // 「查询失败仍到 Ready」类用例摆位; Ready 目标必须走完收口迁移。
+    state_machine_.on_req_settlement_query();
+    if (stop_at(TdState::QueryingSettlement)) return;
+    state_machine_.on_settlement_query_done();
     if (!stop_at(TdState::Ready)) {
         throw std::logic_error("advance_login_chain_for_test failed | reason=unsupported_target");
     }
@@ -319,6 +324,10 @@ void AccountSession::reset_query_channel() {
     instrument_query_request_id_ = 0;
     account_query_request_id_ = 0;
     runtime_account_request_id_ = 0;
+    // #739: 结算单查询属于同一条查询通道, 复位时一并作废在途 id 与已收分片。
+    settlement_query_request_id_ = 0;
+    settlement_query_retries_ = 0;
+    settlement_content_.clear();
 }
 
 bool AccountSession::request_fund_refresh() { return mark_fund_refresh_dirty(); }
@@ -685,6 +694,7 @@ void AccountSession::disconnect(bool notify_user) {
     cancel_account_query_watchdog();
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
+    cancel_settlement_query_watchdog();
     ++generation_;  // 使已挂起定时器回调失效
     api_->RegisterSpi(nullptr);
     api_->Release();
@@ -756,6 +766,7 @@ void AccountSession::on_front_disconnected(int reason) {
     cancel_account_query_watchdog();
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
+    cancel_settlement_query_watchdog();
     ++generation_;  // 使已挂起定时器回调失效
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
@@ -938,7 +949,8 @@ void AccountSession::on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmF
     state_machine_.on_settlement_confirmed();
     SPDLOG_INFO("td settlement confirmed | account={}", account_id_);
     // C2: 启动合约查询 (设计 §7.2), 进入 LoadingInstruments 状态.
-    // 查询完成 (on_rsp_qry_instrument is_last) 或失败时调 on_instruments_loaded 转 Ready.
+    // 合约加载完成后依次走持仓/资金/结算单查询 -> 重放 -> flush, 最后由收尾状态机转 Ready
+    // (#739 起结算单查询是登录收尾的最后一段, 失败不阻塞 Ready).
     req_qry_instrument();
 }
 
@@ -1103,6 +1115,80 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         position_query_group_.clear();
         req_qry_investor_position();
     }
+}
+
+void AccountSession::on_rsp_qry_settlement_info(const OnRspQrySettlementInfoField& f) {
+    // 陈旧响应防护: 断连重连后旧会话迟到的结算单响应按「代际 + request_id」双重丢弃,
+    // 与 on_rsp_qry_instrument 同一口径。
+    if (query_gen_ != generation_) {
+        return;
+    }
+    if (settlement_query_request_id_ == 0 || f.request_id != settlement_query_request_id_) {
+        return;  // 迟到 / 重复 / 非本链响应
+    }
+    // 柜台拒绝 (ErrorID != 0): 非致命失败 —— 本段没有失败态, 照常推进登录收尾
+    // (契约 td-status §2.2 / #739)。
+    if (f.rsp_info && f.rsp_info->ErrorID != 0) {
+        const std::string err = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
+        SPDLOG_WARN("td qry settlement info rejected | account={} error_id={} error=\"{}\"",
+                    account_id_, f.rsp_info->ErrorID, err);
+        on_settlement_query_failed("counter_rejected");
+        return;
+    }
+    if (f.settlement_info) {
+        const CThostFtdcSettlementInfoField& info = *f.settlement_info;
+        // Content 是**分片**：按柜台 SequenceNo 累积原始字节，is_last 时稳定排序拼接、
+        // 再统一转 UTF-8。不能逐片转码 —— 分片按字节切，GBK 多字节字符会被切在边界上。
+        settlement_content_.add(info.SequenceNo, std::string(info.Content));
+        // 柜台元数据：各片通常一致，以最后一片为准（日期取首个非空 TradingDay）。
+        if (settlement_trading_day_.empty() && info.TradingDay[0] != '\0') {
+            settlement_trading_day_ = info.TradingDay;
+        }
+        settlement_broker_id_ = info.BrokerID;
+        settlement_currency_id_ = info.CurrencyID;
+        settlement_id_ = info.SettlementID;
+        settlement_sequence_no_ = info.SequenceNo;
+    }
+    if (!f.is_last) {
+        return;
+    }
+    cancel_settlement_query_watchdog();
+    note_query_done();
+    settlement_query_request_id_ = 0;
+    // is_last: 拼接完整原文并归档（同账户同日重登覆盖为最新一份, PK upsert）。
+    const std::string raw_text = settlement_content_.text();
+    std::string statement_day = settlement_trading_day_;
+    if (statement_day.empty() && trading_day_ > 0) {
+        // 柜台没给 TradingDay（理论不该发生）→ 回落会话交易日, 保证主键可用。
+        statement_day = format_day_text(trading_day_);
+    }
+    if (raw_text.empty()) {
+        SPDLOG_INFO("td settlement statement empty, nothing archived | account={}", account_id_);
+    } else if (statement_day.size() != 8) {
+        // 日期不可用时不落库：用伪造日期覆盖主键比少一份归档更危险（fail-closed）。
+        SPDLOG_WARN("td settlement statement skipped, trading day unusable | account={} day=\"{}\"",
+                    account_id_, statement_day);
+    } else {
+        SettlementStatementRecord rec{};
+        std::copy_n(statement_day.c_str(), 9, rec.date);  // "YYYYMMDD" + '\0'
+        rec.content = dztrader::to_utf8_from_gbk(raw_text);
+        rec.seq = settlement_sequence_no_;
+        // ext = 柜台诊断元数据（内容只给人看，读端不解析；契约 td-data-sync §4）。
+        rec.ext = nlohmann::json{{"settlement_id", settlement_id_},
+                                 {"broker_id", settlement_broker_id_},
+                                 {"currency_id", settlement_currency_id_},
+                                 {"fragments", settlement_content_.fragment_count()}}
+                      .dump();
+        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::SettlementStatement,
+                                                   .data = std::move(rec),
+                                                   .account_id = account_id_});
+        SPDLOG_INFO("td settlement statement archived | account={} date={} bytes={} fragments={}",
+                    account_id_, statement_day, settlement_content_.text().size(),
+                    settlement_content_.fragment_count());
+    }
+    // 该段非致命: 成功也走同一条收尾推进 (重放 -> flush -> Ready)。
+    finalizer_.on_settlement_done();
+    finalize_login();
 }
 
 void AccountSession::flush_instrument_persist_buffer() {
@@ -2419,6 +2505,144 @@ void AccountSession::req_qry_instrument() {
     arm_instruments_load_watchdog();
 }
 
+// === 登录收尾：结算单查询 (#739, 契约 td-status §2.2 / td-data-sync §4) ===
+void AccountSession::set_settlement_info_send_hook(SettlementInfoSendFn hook) {
+    settlement_info_send_hook_ = std::move(hook);
+}
+
+void AccountSession::set_settlement_query_timeout_for_test(std::chrono::seconds timeout) {
+    settlement_query_timeout_ = timeout;
+}
+
+void AccountSession::request_settlement_query_for_test() { req_qry_settlement_info(); }
+
+void AccountSession::begin_settlement_query() {
+    // 登录收尾进入结算单查询段 (#739): 状态机 LoadingInstruments -> QueryingSettlement
+    // (9/10「查询结算单...」). 与持仓/资金查询同为登录链查询, 共用同一条 pacer 闸门。
+    if (state_machine_.state() == TdState::LoadingInstruments) {
+        (void)state_machine_.on_req_settlement_query();
+    }
+    settlement_query_retries_ = 0;
+    req_qry_settlement_info();
+}
+
+void AccountSession::req_qry_settlement_info() {
+    // ADR 0055: 查询通道闸门 —— 与合约/持仓/资金查询共用「在途 1 笔 + 最小发送间隔」。
+    if (defer_query_if_pacer_busy(
+            [this]() {
+                if (state_machine_.state() == TdState::QueryingSettlement) {
+                    req_qry_settlement_info();
+                }
+            },
+            "settlement")) {
+        return;
+    }
+    // 测试注入的发送钩子优先（空 = 走 api_）; 与其它查询同形态 —— 没有它,
+    // 「发送被拒 / OnRspError / 超时」三条失败出口在测试里不可达。
+    if (api_ == nullptr && !settlement_info_send_hook_) {
+        on_settlement_query_failed("api_not_available");
+        return;
+    }
+    // TradingDay 留空 = 查询柜台**当前交易日**的结算单; 落库日期取响应里的
+    // SettlementInfo.TradingDay（issue #739 的真机验证项）。
+    CThostFtdcQrySettlementInfoField qry{};
+    settlement_query_request_id_ = ++request_id_;
+    // 新一轮查询: 清掉流控重试轮次可能残留的分片与元数据.
+    settlement_content_.clear();
+    settlement_trading_day_.clear();
+    settlement_broker_id_.clear();
+    settlement_currency_id_.clear();
+    settlement_id_ = 0;
+    settlement_sequence_no_ = 0;
+    query_gen_ = generation_;
+    int ret = settlement_info_send_hook_
+                  ? settlement_info_send_hook_(qry, settlement_query_request_id_)
+                  : api_->ReqQrySettlementInfo(&qry, settlement_query_request_id_);
+    if (ret != 0) {
+        settlement_query_request_id_ = 0;
+        if (ret == -3 && settlement_query_retries_ < kSettlementQueryMaxFlowControlRetries) {
+            // 流控 (-3): 1.5s 后重发（与合约查询同一形态）。看门狗幂等 ——
+            // 流控重试不续命，整段仍受 10s 上限封顶。
+            ++settlement_query_retries_;
+            note_query_done();
+            SPDLOG_WARN("td qry settlement info flow control, retry in 1.5s | account={} retry={}",
+                        account_id_, settlement_query_retries_);
+            arm_settlement_query_watchdog();
+            uint64_t gen = generation_;
+            std::weak_ptr<void> weak = alive_token_;
+            timer_queue_.schedule_after(std::chrono::milliseconds(1500), [this, weak, gen]() {
+                if (weak.expired()) return;
+                if (gen != generation_) return;
+                // 断连 / 已收尾时不再重试 (与持仓查询重试同一道防御).
+                if (state_machine_.state() == TdState::QueryingSettlement) {
+                    req_qry_settlement_info();
+                }
+            });
+            return;
+        }
+        // 非 -3 或重试预算用尽: 非致命失败, WARN + 通知后照常收尾 (#739).
+        // 日志只写英文码（AGENTS §四）；中文原因只进用户可见的通知正文。
+        SPDLOG_WARN("td qry settlement info send rejected | account={} ret={}", account_id_, ret);
+        on_settlement_query_failed("send_rejected");
+        return;
+    }
+    note_query_sent();
+    arm_settlement_query_watchdog();
+}
+
+void AccountSession::on_settlement_query_failed(std::string_view reason) {
+    // 幂等: 超时、OnRspError 与迟到响应可能先后到达, 只收口一次。
+    if (finalizer_.phase() != Phase::kQuerySettlement) {
+        return;
+    }
+    cancel_settlement_query_watchdog();
+    note_query_done();
+    settlement_query_request_id_ = 0;
+    // #739 / 契约 td-status §2.2: **非致命** —— 结算单归档不影响交易, 只记 WARN + 一条
+    // popup=false 通知（消息中心可见、不打扰盯盘）, 然后照常进入重放/flush/Ready。
+    SPDLOG_WARN("td settlement info query failed, continuing login | account={} reason={}",
+                account_id_, reason);
+    if (notify_) {
+        try {
+            notify_(DZ_NOTIFY_WARN, "结算单查询失败，不影响登录", /*popup=*/false);
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("td settlement query failed notify failed | account={} error=\"{}\"",
+                         account_id_, e.what());
+        } catch (...) {
+            SPDLOG_ERROR(
+                "td settlement query failed notify failed | account={} error=unknown_exception",
+                account_id_);
+        }
+    }
+    finalizer_.on_settlement_done();
+    finalize_login();
+}
+
+void AccountSession::arm_settlement_query_watchdog() {
+    // 幂等: 已在计时就不动 deadline —— 看门狗量的是整段查询过程, 流控 -3 重试不续命。
+    if (settlement_query_timer_id_ != 0) {
+        return;
+    }
+    uint64_t gen = generation_;
+    settlement_query_timer_id_ =
+        timer_queue_.schedule_after(settlement_query_timeout_, [this, gen]() {
+            // 先清 id: 本回调已消费, 无论后续是否收口都不能让 id 卡在非零状态。
+            settlement_query_timer_id_ = 0;
+            if (gen != generation_) return;
+            if (state_machine_.state() != TdState::QueryingSettlement) return;
+            SPDLOG_WARN("td qry settlement info timeout | account={} timeout_s={}", account_id_,
+                        settlement_query_timeout_.count());
+            on_settlement_query_failed("query_timeout");
+        });
+}
+
+void AccountSession::cancel_settlement_query_watchdog() {
+    if (settlement_query_timer_id_ != 0) {
+        timer_queue_.cancel(settlement_query_timer_id_);
+        settlement_query_timer_id_ = 0;
+    }
+}
+
 void AccountSession::cancel_connect_timer() {
     if (connect_timer_id_ != 0) {
         timer_queue_.cancel(connect_timer_id_);
@@ -2667,6 +2891,13 @@ void AccountSession::drive_finalizer() {
             case Phase::kQueryAccount:
                 // 查询阶段由 SPI 回调 (on_rsp_qry_* is_last/失败) 驱动, 这里不推进.
                 return;
+            case Phase::kQuerySettlement:
+                // #739: 结算单查询 —— 状态机进 QueryingSettlement (9/10) 并发起查询;
+                // 收口由 SPI 回调 / 看门狗 / 发送失败驱动 (都调 on_settlement_done 后
+                // 再回到本函数继续 kReplay -> kFlush -> kReady)。**非致命**: 失败不改变
+                // 收尾路径 (契约 td-status §2.2)。
+                begin_settlement_query();
+                return;
             case Phase::kReplay:
                 replay_buffered_reports();
                 break;
@@ -2686,11 +2917,12 @@ void AccountSession::drive_finalizer() {
                 // flush 屏障已放行 (成功提交或超时降级). Ready 语义 = 登录完成、可交易,
                 // 不承诺 DB 稳定 (ADR 0042 §5). 状态机翻转 Ready (设计 §5.8);
                 // handler 返回后 TdApi 检测 Ready 翻转 -> 广播 2018.
-                if (state_machine_.state() == TdState::LoadingInstruments) {
+                // #739: 走完结算单查询段后状态是 QueryingSettlement; 由
+                // on_settlement_query_done() 转 Ready (并清 last_error)。
+                if (state_machine_.state() == TdState::QueryingSettlement) {
                     // 返回值刻意丢弃（ADR 0080 决策 5）：「交易就绪」与「登录成功」合并为
                     // 一条，登录成功时已推送；这里再发一条高度重复的 INFO 只是刷屏。
-                    // 状态迁移本身照常执行（Ready 语义不变）。
-                    (void)state_machine_.on_instruments_loaded();
+                    (void)state_machine_.on_settlement_query_done();
                 }
                 break;
             case Phase::kDone:
@@ -3917,7 +4149,7 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
                                              : std::string("rsp_info is null");
     switch (route_query_error(f.request_id, instrument_query_request_id_,
                               position_query_request_id_, account_query_request_id_,
-                              runtime_account_request_id_)) {
+                              runtime_account_request_id_, settlement_query_request_id_)) {
         case QueryErrorTarget::Instrument:
             if (state_machine_.state() != TdState::LoadingInstruments ||
                 instrument_query_request_id_ == 0) {
@@ -3970,6 +4202,20 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
             account_query_request_id_ = 0;
             finalizer_.on_account_failed();
             finalize_login();
+            return;
+        case QueryErrorTarget::Settlement:
+            // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——
+            // WARN + 通知后照常收尾；迟到错误（已收口 / 已断连）按 request_id + phase 忽略。
+            if (settlement_query_request_id_ == 0 ||
+                finalizer_.phase() != Phase::kQuerySettlement) {
+                SPDLOG_WARN("td stale settlement query error ignored | account={} request_id={}",
+                            account_id_, f.request_id);
+                return;
+            }
+            SPDLOG_WARN(
+                "td qry settlement info error response | account={} error_id={} error=\"{}\"",
+                account_id_, error_id, error_msg);
+            on_settlement_query_failed("counter_error_response");
             return;
         case QueryErrorTarget::None:
             // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。

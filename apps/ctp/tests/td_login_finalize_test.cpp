@@ -15,8 +15,10 @@ using namespace dztrader::ctp;
 // 持仓查询成功 (零行也算成功) + 资金查询完结 才可进入收尾序列;
 // 持仓查询重试耗尽 = 本次登录失败, 停留 kQueryPosition、不再可收尾 (ADR 0049 决策 3);
 // 资金查询失败降级仍不阻塞 Ready (资金行只在持仓成功后写入, ADR 0045 决策 4).
-// 收尾序列线性推进 kQueryPosition -> kQueryAccount -> kReplay -> kFlush
-// -> kReady -> kDone (kReady 前必须经过 kFlush, 保证 flush 屏障先于 Ready).
+// 收尾序列线性推进 kQueryPosition -> kQueryAccount -> kQuerySettlement -> kReplay
+// -> kFlush -> kReady -> kDone (kReady 前必须经过 kFlush, 保证 flush 屏障先于 Ready;
+// #739 起两笔基准查询之后多一段结算单查询, 它**非致命**: 失败也照常经
+// on_settlement_done 推进, 不阻塞 Ready).
 // 覆盖边界: 本文件测状态机相位 + run_flush_barrier 纯逻辑 (ADR 0042 §5: 超时发
 // ERROR popup 一次后仍返回, 成功不通知); AccountSession 级接线 (实际
 // enqueue_flush_signal/wait_flush) 属会话层 — 该层无测试基建 (需 CTP/SHM 全套),
@@ -31,7 +33,10 @@ TEST(LoginFinalizer, TwoQueriesCompleteBeforeReplay) {
     EXPECT_EQ(Phase::kQueryAccount, fin.phase());
     fin.on_account_done();
     EXPECT_TRUE(fin.can_reach_ready());
-    EXPECT_EQ(Phase::kReplay, fin.phase());  // 账毕即入收尾序列
+    // #739: 两笔基准查询之后先结算单查询, 再入重放序列。
+    EXPECT_EQ(Phase::kQuerySettlement, fin.phase());
+    fin.on_settlement_done();
+    EXPECT_EQ(Phase::kReplay, fin.phase());
     EXPECT_EQ(Phase::kFlush, fin.next());
     EXPECT_EQ(Phase::kReady, fin.next());
     EXPECT_EQ(Phase::kDone, fin.next());
@@ -61,6 +66,8 @@ TEST(LoginFinalizer, AccountFailureDoesNotBlockFinalize) {
     fin.on_account_failed();
     EXPECT_FALSE(fin.position_failed());
     EXPECT_TRUE(fin.can_reach_ready());
+    EXPECT_EQ(Phase::kQuerySettlement, fin.phase());
+    fin.on_settlement_done();
     EXPECT_EQ(Phase::kReplay, fin.phase());
 }
 
@@ -70,14 +77,42 @@ TEST(LoginFinalizer, StaysInQueryPhaseUntilCallback) {
     EXPECT_EQ(Phase::kQueryPosition, fin.next());
     fin.on_position_done();
     EXPECT_EQ(Phase::kQueryAccount, fin.next());
+    fin.on_account_done();
+    EXPECT_EQ(Phase::kQuerySettlement, fin.next());
 }
 
 TEST(LoginFinalizer, AccountDoneTwiceIsIdempotent) {
     LoginFinalizer fin;
     fin.on_position_done();
     fin.on_account_done();
-    EXPECT_EQ(Phase::kReplay, fin.phase());
+    EXPECT_EQ(Phase::kQuerySettlement, fin.phase());
     fin.on_account_done();  // 迟到/重复 is_last 不破坏相位
+    EXPECT_EQ(Phase::kQuerySettlement, fin.phase());
+    EXPECT_TRUE(fin.can_reach_ready());
+}
+
+// #739: 结算单查询段的收口回调幂等 —— 迟到的重复 is_last / 超时与真响应竞争时,
+// 已进入重放/收尾序列的相位不得被打回查询阶段。
+TEST(LoginFinalizer, SettlementDoneTwiceIsIdempotent) {
+    LoginFinalizer fin;
+    fin.on_position_done();
+    fin.on_account_done();
+    ASSERT_EQ(Phase::kQuerySettlement, fin.phase());
+    fin.on_settlement_done();
+    ASSERT_EQ(Phase::kReplay, fin.phase());
+    fin.on_settlement_done();  // 迟到/重复: 不破坏相位
+    EXPECT_EQ(Phase::kReplay, fin.phase());
+    EXPECT_EQ(Phase::kFlush, fin.next());
+}
+
+// #739: 结算单查询**没有失败态** —— 该段失败也照常走同一条推进 (非致命),
+// 因此 on_settlement_done 无论来自成功响应、柜台拒绝还是看门狗超时都等价推进。
+TEST(LoginFinalizer, SettlementQueryFailureStillAdvancesToReplay) {
+    LoginFinalizer fin;
+    fin.on_position_done();
+    fin.on_account_done();
+    EXPECT_TRUE(fin.can_reach_ready()) << "结算单段不得改变 Ready 前置条件";
+    fin.on_settlement_done();
     EXPECT_EQ(Phase::kReplay, fin.phase());
     EXPECT_TRUE(fin.can_reach_ready());
 }
@@ -92,6 +127,8 @@ TEST(LoginFinalizer, PositionDoneTwiceIsIdempotent) {
     EXPECT_EQ(Phase::kQueryAccount, fin.phase());
 
     fin.on_account_done();
+    ASSERT_EQ(Phase::kQuerySettlement, fin.phase());
+    fin.on_settlement_done();
     ASSERT_EQ(Phase::kReplay, fin.phase());
     fin.on_position_done();  // kReplay 后再次到达: 不破坏收尾相位
     EXPECT_EQ(Phase::kReplay, fin.phase());
@@ -105,6 +142,7 @@ TEST(LoginFinalizer, ReassignmentAfterDoneRestartsQueryPhase) {
     LoginFinalizer fin;
     fin.on_position_done();
     fin.on_account_done();
+    fin.on_settlement_done();
     (void)fin.next();  // kFlush
     (void)fin.next();  // kReady
     (void)fin.next();  // kDone
@@ -117,6 +155,8 @@ TEST(LoginFinalizer, ReassignmentAfterDoneRestartsQueryPhase) {
     fin.on_position_done();
     fin.on_account_done();
     EXPECT_TRUE(fin.can_reach_ready());
+    EXPECT_EQ(Phase::kQuerySettlement, fin.phase());
+    fin.on_settlement_done();
     EXPECT_EQ(Phase::kReplay, fin.phase());
 }
 

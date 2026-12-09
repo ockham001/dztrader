@@ -213,7 +213,7 @@ export function tdInterfaceType(gateway: string): string {
   return underscore < 0 ? tail : tail.slice(0, underscore)
 }
 
-/** 细状态展示文案（契约 td-status §2.2 十五态；未知值原样显示，不吞掉事实） */
+/** 细状态展示文案（契约 td-status §2.2 十六态；未知值原样显示，不吞掉事实） */
 const TD_STATE_TEXT: Record<TdState, string> = {
   Idle: '未启动',
   Connecting: '连接中',
@@ -228,6 +228,7 @@ const TD_STATE_TEXT: Record<TdState, string> = {
   SettlementConfirmFailed: '结算单确认失败',
   LoadingInstruments: '加载合约',
   InstrumentsLoadFailed: '合约加载失败',
+  QueryingSettlement: '查询结算单',
   Ready: '就绪',
   Disconnected: '连接断开',
 }
@@ -1334,7 +1335,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     // payload 冗余携带 account_id 供消费方定位与自校验（契约 td-status §3）：与帧头不一致
     // 说明来源错乱，按非法帧丢弃，避免把 A 账户的状态挂到 B 账户行上。
     if (payload.account_id !== instanceId) return
-    // state 是契约 td-status §2.2 的 15 态枚举名；运行时不可信，非字符串/空串的帧丢弃
+    // state 是契约 td-status §2.2 的 16 态枚举名；运行时不可信，非字符串/空串的帧丢弃
     //（类型声明已收窄为 TdState，因此先转 unknown 再判，避免与类型系统打架）
     const rawState: unknown = payload.state
     if (typeof rawState !== 'string' || rawState === '') return

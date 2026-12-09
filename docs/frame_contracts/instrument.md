@@ -235,7 +235,7 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   `dz_db_query_instruments` 读取，完成观测点 = 目标行 `updated_at` 推进（重新查询可见）。
 - **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报经 marketstore upsert
   行情库（同键覆盖、`updated_at` 每次推进）；`is_last` 时整批入队（#624 / ADR 0071 决策 5）。合约批次由 td 的
-  **行情写入者**独立落库（独立队列/线程/连接，#643 / ADR 0073 决策 6），与四张交易表的写入者分开。查询完成或失败
+  **行情写入者**独立落库（独立队列/线程/连接，#643 / ADR 0073 决策 6），与五张交易表的写入者分开（#739 起含结算单归档表）。查询完成或失败
   驱动账户状态机（契约 account-status）。
 - **不响应** `QUERY_FULL_SNAPSHOT`（合约信息无快照协议；数据在库中随时可查）。
 
@@ -280,7 +280,8 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   - 两者都**不阻塞启动**：master 建库失败只记 ERROR 继续——平台整体起不来的代价远大于行情元数据缺失。
 - **建库与升级次序**：两个库都**无迁移链**（1.0.0 之前）；版本不符/文件损坏时由 master 启动时把旧库改名保留并新建
   （`instruments` 数据不保留，登录时从柜台重查；旧 dev 库直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。当前版本：
-  行情库 `PRAGMA user_version` = 2（三张交易小节表 + `instruments`）、交易库 = 3（只剩四张账户交易表）。
+  行情库 `PRAGMA user_version` = 2（三张交易小节表 + `instruments`）、交易库 = 4（只剩五张账户交易表，
+  #739 新增 `settlement_statements`）。
   升级须先停全部 td 与策略进程，再启动新版本（master 先建库/重建，再启动 td 与策略）。
 - **两个库之间不得有跨库事务**：SQLite 的事务是单文件语义，跨文件 `COMMIT` 不原子（断电可能只有一个文件生效，
   且不报错）。行情元数据与账户交易数据的一致性靠**各自库内的领域不变量**保证，不靠跨库原子性——写端本就是

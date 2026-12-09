@@ -10,7 +10,7 @@
  * 后续收敛方向：把响应形状登记到 `schema/domain-payloads.schema.json` 后改走 `gen:types`，
  * 与委托/成交/持仓信封一致（届时删除本文件的手写定义，只保留端点函数）。
  */
-import { api } from './client'
+import { api, ApiError, requestText } from './client'
 import type { TdListQuery } from '@/composables/tdListStore'
 import type {
   TdAccountsDegradedReason,
@@ -110,6 +110,44 @@ export interface TdRefreshAllResponse {
   requested: number
   skipped: number
   failed?: number
+}
+
+// ===== 结算单（#739，契约 rest §2.9.17 / 接口文档 §1.8）=====
+
+/**
+ * 结算单查询参数（#739）：`account_id` 必填，`date` 可选。
+ *
+ * - `accountId`：账户 ID（必填非空；空串由服务端判 400，前端不静默兜底）；
+ * - `date`：交易日 YYYYMMDD；缺省 = 该账户最近有结算单记录的交易日的原文。
+ *   交易数据页总会带页面选中的交易日，因此结算单 tab 不依赖缺省语义。
+ */
+export interface TdSettlementStatementQuery {
+  accountId: string
+  date?: string
+}
+
+/**
+ * 结算单查询结果（#739）：**三态判别联合**，各自语义互斥。
+ *
+ * - `available`：命中，`content` = 服务端返回的 `text/plain` **原文**（不做任何解析，
+ *   前端原样展示/复制）；
+ * - `empty`：该账户在该交易日没有结算单（HTTP 404，正常业务态，不重试）；
+ * - `degraded`：交易库不可读（HTTP 200 + JSON `{available:false, reason}`），
+ *   `reason` 是契约 rest §2.9.8 的五码之一；调用方须提示原因并退避重试。
+ */
+export type TdSettlementStatement =
+  | { kind: 'available'; content: string }
+  | { kind: 'empty' }
+  | { kind: 'degraded'; reason: string }
+
+/** 从 200 JSON 降级信封 `{available:false, reason}` 取 reason（形状异常回落空串，展示层给未知原因） */
+function settlementDegradedReason(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { reason?: unknown }
+    return typeof parsed.reason === 'string' ? parsed.reason : ''
+  } catch {
+    return ''
+  }
 }
 
 /**
@@ -289,6 +327,40 @@ export const tdApi = {
    * 且 `accounts` 为空表示「没有数据」而不是「数据是 0」（契约 §2.9.14 单字段缺失/账户口径）。
    */
   getRiskStats: () => api.get<TdRiskStatsResponse>('/api/td/risk/stats'),
+
+  // ===== 结算单（#739，契约 rest §2.9.17）=====
+
+  /**
+   * 结算单原文（#739，契约 rest §2.9.17，`GET /api/td/settlement_statements?account_id=&date=`）：
+   * 命中回 `text/plain; charset=utf-8` **原文**；该日无记录回 404；交易库不可读回
+   * 200 JSON `{"available":false,"reason":...}`（与其它读端点同口径）。
+   *
+   * 不能走 `api.get`：本端点不是 JSON 信封，`api.get` 的无条件 `resp.json()` 会把原文解析炸掉。
+   * 这里用 {@link requestText} 拿原文 + Content-Type，再收敛成三态判别联合：
+   * - 200 + `application/json` → 降级（绝不把 JSON 文本当结算单原文展示）；
+   * - 200 + 其它（`text/plain`）→ 原文；
+   * - 404 → 无记录（正常业务态，不当作错误）；
+   * - 其余 HTTP/网络/超时错误照既有约定抛出 `ApiError` / `ApiTimeoutError`。
+   */
+  getSettlementStatement: async (
+    query: TdSettlementStatementQuery,
+  ): Promise<TdSettlementStatement> => {
+    const search = new URLSearchParams()
+    search.set('account_id', query.accountId)
+    // date 条件展开：缺省时不得出现该键（服务端回落「该账户最近有记录日」）
+    if (query.date) search.set('date', query.date)
+    try {
+      const response = await requestText(
+        `/api/td/settlement_statements?${search.toString()}`)
+      if (response.contentType.toLowerCase().includes('application/json')) {
+        return { kind: 'degraded', reason: settlementDegradedReason(response.body) }
+      }
+      return { kind: 'available', content: response.body }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return { kind: 'empty' }
+      throw e
+    }
+  },
 
   // ===== 账户配置（契约 rest §2.9.7/§2.9.9）=====
 

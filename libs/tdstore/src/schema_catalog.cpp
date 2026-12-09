@@ -15,7 +15,7 @@ using dbschema::IndexSchema;
 using dbschema::TableSchema;
 
 // ============================================================================
-// 四张交易表（ADR 0041 §1）：业务列 = 帧业务字段 + seq + gateway + ext
+// 五张交易表（ADR 0041 §1）：业务列 = 帧业务字段 + seq + gateway + ext
 // 列序 = 建表列序 = 端口侧 `db::Row` 的位置序（SDK 层机械投影本声明）。
 // ============================================================================
 
@@ -185,17 +185,35 @@ constexpr TableSchema kTradingAccounts = {
     .expression_indexes = {},
 };
 
+// settlement_statements：结算单归档原文（#739；PRIMARY KEY(account_id, date)，不参与 seq 水位）
+constexpr ColumnSchema kSettlementStatementsColumns[] = {
+    {"account_id", ColumnType::Text, true, true, ""},
+    {"date", ColumnType::Text, true, true, ""},
+    {"content", ColumnType::Text, true, false, ""},
+    {"seq", ColumnType::Integer, true, false, "0"},
+    {"gateway", ColumnType::Text, true, false, "", true},
+    {"ext", ColumnType::Text, false, false, "'{}'", true},
+};
+
+constexpr TableSchema kSettlementStatements = {
+    .name = "settlement_statements",
+    .columns = std::span<const ColumnSchema>(kSettlementStatementsColumns),
+    .indexes = {},
+    .expression_indexes = {},
+};
+
 }  // namespace
 
 const dbschema::TableSchema& orders_schema() { return kOrders; }
 const dbschema::TableSchema& trades_schema() { return kTrades; }
 const dbschema::TableSchema& positions_schema() { return kPositions; }
 const dbschema::TableSchema& trading_accounts_schema() { return kTradingAccounts; }
+const dbschema::TableSchema& settlement_statements_schema() { return kSettlementStatements; }
 
 std::span<const dbschema::TableSchema> tables() {
-    // 四张交易表（ADR 0073 决策 8 / #645）。
-    static const std::array<dbschema::TableSchema, 4> kAll = {kOrders, kTrades, kPositions,
-                                                              kTradingAccounts};
+    // 五张交易表（ADR 0073 决策 8 / #645；#739 追加 settlement_statements）。
+    static const std::array<dbschema::TableSchema, 5> kAll = {
+        kOrders, kTrades, kPositions, kTradingAccounts, kSettlementStatements};
     return kAll;
 }
 

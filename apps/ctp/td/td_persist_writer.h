@@ -31,14 +31,14 @@ namespace dztrader::ctp {
 
 /// 持久化写入者的库归属（#643 / ADR 0073 决策 6：td 拆两个独立写入者）。
 ///
-/// - `Trade`：四张账户交易表 → `trade.db`。缺失/旧版本/损坏时经 tdstore 建库门面恢复
+/// - `Trade`：五张账户交易表 → `trade.db`。缺失/旧版本/损坏时经 tdstore 建库门面恢复
 ///   （master 负责建库，td 侧兜底为幂等 + 按库隔离的改名重建）。
 /// - `Market`：合约字典 `instruments` → `market.db`。**只探测不建库、不改名重建**
 ///   （ADR 0073 决策 4：market.db 是多写入者文件，改名重建只能由 master 执行；
 ///   文件缺失/损坏时本写入者退避重连，master 建好/重建后自动恢复）。
 ///
 /// 两个角色的写入种类**互不相交**（只有 `FlushSignal` 两者共有，它是屏障哨兵而非数据行）：
-/// 交易写入者不认识 `InstrumentBatch`，行情写入者不认识四张交易表的 Kind。
+/// 交易写入者不认识 `InstrumentBatch`，行情写入者不认识五张交易表的 Kind。
 enum class PersistRole : uint8_t { Trade, Market };
 
 /// 持久化任务 (队列元素). `data` 一律**值拷贝**入队（`OrderRecord` 自 #583 起带 leg 明细
@@ -55,6 +55,8 @@ struct PersistTask {
         Position,         // 单行绝对态 upsert (盘中有变化时走它)
         TradingAccount,   // 单行绝对态 upsert
         PositionRebuild,  // 单事务重灌: 清该账户当日持仓行 + upsert 本组 (ADR 0045)
+        /// 结算单归档（#739）：同账户同日覆盖原文（PK account_id + date）。
+        SettlementStatement,
         /// @}
         FlushSignal,  // FIFO 哨兵: 此前任务必已提交 (flush 屏障; 两个角色共用)
         /// 整批合约 upsert（#624 / ADR 0071 决策 5）：登录装载在 `is_last` 时一次性入队
@@ -65,19 +67,21 @@ struct PersistTask {
     } kind;
 
     /// Position / PositionRebuild / TradingAccount 用 (绝对态). TradingAccount 用单记录.
+    /// SettlementStatement 用 `SettlementStatementRecord`。
     /// InstrumentBatch 用 `vector<marketstore::InstrumentRecord>`。
     /// NSDMI: FlushSignal 等不带 data 的 Kind 默认构造 (variant 第一个 alternative).
     std::variant<OrderRecord,
                  TradeRecord,
                  std::vector<DzPositionInfo>,
                  DzTradingAccount,
+                 SettlementStatementRecord,
                  std::vector<marketstore::InstrumentRecord>>
         data = {};
 
-    /// PositionRebuild / FlushSignal 用: 目标账户.
+    /// PositionRebuild / FlushSignal / SettlementStatement 用: 目标账户.
     /// NSDMI 使其在位置初始化 {Kind, rec} 时默认空串; 仅需 account_id 的
-    /// Kind (TradingAccount/PositionRebuild) 走 designated 初始化显式填值 (见
-    /// td_account_session.cpp).
+    /// Kind (TradingAccount/PositionRebuild/SettlementStatement) 走 designated 初始化显式填值
+    /// (见 td_account_session.cpp).
     std::string account_id = {};
     /// Position / PositionRebuild / TradingAccount 用: 交易日 (DzDate 距纪元天数).
     int64_t trading_day = 0;
@@ -196,7 +200,7 @@ private:
     void reset_statements();
     /// 该角色是否拥有这个写种类 (FlushSignal 两者共有; 数据行一一归属).
     [[nodiscard]] bool owns_kind(PersistTask::Kind kind) const noexcept;
-    /// 交易写入者的语句映射: 四张交易表 (+ 持仓整组删除), **不含合约表**.
+    /// 交易写入者的语句映射: 五张交易表 (+ 持仓整组删除), **不含合约表**.
     [[nodiscard]] SQLite::Statement& trade_statement_for(PersistTask::Kind kind);
     /// 行情写入者的语句映射: **只有合约表**整批 upsert.
     [[nodiscard]] SQLite::Statement& market_statement_for(PersistTask::Kind kind);
@@ -255,6 +259,7 @@ private:
     std::unique_ptr<SQLite::Statement> stmt_instrument_;
     std::unique_ptr<SQLite::Statement> stmt_position_;
     std::unique_ptr<SQLite::Statement> stmt_trading_account_;
+    std::unique_ptr<SQLite::Statement> stmt_settlement_statement_;
     std::unique_ptr<SQLite::Statement> stmt_position_delete_;
     bool connected_ = false;
     /// 连续损坏重建计数 (成功提交后清零; 超过上限不再改名重建, 只退避重试).
@@ -292,7 +297,7 @@ private:
 /// 「这笔数据属于哪个库」——交易写入者不认识 `InstrumentBatch`，行情写入者不认识交易表，
 /// 路由错误在 enqueue 处就会被拒（不静默落错库）。
 struct PersistWriters {
-    PersistWriter& trade;   ///< 四张账户交易表 → trade.db
+    PersistWriter& trade;   ///< 五张账户交易表 → trade.db
     PersistWriter& market;  ///< 合约字典 → market.db
 };
 

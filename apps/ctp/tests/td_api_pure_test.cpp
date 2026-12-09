@@ -967,7 +967,8 @@ TEST(SessionShouldBeReapedTest, LiveStatesAreNotReaped) {
          {TdState::Connecting, TdState::Connected, TdState::Authenticating, TdState::AuthFailed,
           TdState::Authenticated, TdState::LoggingIn, TdState::LoginFailed, TdState::LoggedIn,
           TdState::Confirming, TdState::SettlementConfirmFailed, TdState::LoadingInstruments,
-          TdState::InstrumentsLoadFailed, TdState::Ready, TdState::Disconnected}) {
+          TdState::InstrumentsLoadFailed, TdState::QueryingSettlement, TdState::Ready,
+          TdState::Disconnected}) {
         EXPECT_FALSE(session_should_be_reaped(state))
             << "must not reap a live session: " << magic_enum::enum_name(state);
     }

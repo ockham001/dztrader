@@ -342,10 +342,11 @@ protected:
 TEST_F(TdPersistWriterTest, OpenCreatesAllTables) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
-    // #645：trade.db 降为四张交易表（`instruments` 迁 market.db）
+    // #645：trade.db 降为四张交易表（`instruments` 迁 market.db）；#739 起加结算单归档表
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                         "name IN ('orders','trades','positions','trading_accounts')"),
-              4);
+                         "name IN ('orders','trades','positions','trading_accounts',"
+                         "'settlement_statements')"),
+              5);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name = 'instruments'"),
               0);
@@ -402,7 +403,7 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
 }
 
 // ============================================================================
-// 四类任务逐列写入正确
+// 五类任务逐列写入正确
 //
 // 逐列断言: 列序错位/漏绑/枚举表示错误都必须变红; 只有 COUNT(*)==1 的旧断言不会红.
 // ============================================================================
@@ -613,6 +614,48 @@ TEST_F(TdPersistWriterTest, TradingAccountPersistedColumnsExact) {
     EXPECT_EQ(scalar_int("SELECT seq FROM trading_accounts"), 45);
     EXPECT_EQ(scalar_text("SELECT gateway FROM trading_accounts"), "gateway_d");
     EXPECT_EQ(scalar_text("SELECT ext FROM trading_accounts"), "{}");
+}
+
+// #739 结算单归档（schema v4）：逐列回读——content 原文逐字节保留（不 trim/不解析）、
+// seq 是最后一片的柜台序号、gateway 是写入来源、ext 是会话侧组装的柜台扩展 JSON。
+TEST_F(TdPersistWriterTest, SettlementStatementPersistedColumnsExact) {
+    PersistWriter writer(db_path_, "gateway_settle", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    SettlementStatementRecord record{};
+    std::strcpy(record.date, "20260901");
+    record.content = "结算单\n交易日: 20260901\n客户号: 000001\n平仓盈亏: 123.45\n手续费: 6.78\n";
+    record.seq = 7;
+    record.ext = R"({"settlement_id":9007,"broker_id":"9999","currency_id":"CNY","fragments":3})";
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::SettlementStatement, .data = record, .account_id = "acc1"});
+    // 默认 ext（未组装柜台扩展）：落 schema 默认值 "{}"，不是 NULL。
+    SettlementStatementRecord default_ext{};
+    std::strcpy(default_ext.date, "20260902");
+    default_ext.content = "second day statement";
+    default_ext.seq = 8;
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::SettlementStatement, .data = default_ext, .account_id = "acc1"});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 2);
+    EXPECT_EQ(scalar_text("SELECT account_id FROM settlement_statements WHERE date='20260901'"),
+              "acc1");
+    EXPECT_EQ(scalar_text("SELECT date FROM settlement_statements ORDER BY date LIMIT 1"),
+              "20260901");
+    // 原文是归档的唯一价值：换行/标点/空白都必须逐字节保留。
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE date='20260901'"),
+              record.content);
+    EXPECT_EQ(scalar_int("SELECT seq FROM settlement_statements WHERE date='20260901'"), 7);
+    EXPECT_EQ(scalar_text("SELECT gateway FROM settlement_statements WHERE date='20260901'"),
+              "gateway_settle");
+    nlohmann::json ext;
+    ASSERT_NO_THROW(ext = nlohmann::json::parse(scalar_text(
+                        "SELECT ext FROM settlement_statements WHERE date='20260901'")));
+    EXPECT_EQ(ext, nlohmann::json::parse(record.ext));
+    EXPECT_EQ(scalar_text("SELECT ext FROM settlement_statements WHERE date='20260902'"), "{}");
 }
 
 // instruments（schema v2 / ADR 0071）：15 列、零 ext；逐列回读 A/B/C 三类表示层约定。
@@ -1177,10 +1220,12 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
               std::string::npos)
         << "rebuilt notification body must be prose: "
         << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
-    // 新库 schema 完整（#645：trade.db 降为四张交易表，`instruments` 迁 market.db）.
+    // 新库 schema 完整（#645：trade.db 降为四张交易表，`instruments` 迁 market.db；
+    // #739 起加 settlement_statements）.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
-                         "name IN ('orders','trades','positions','trading_accounts')"),
-              4);
+                         "name IN ('orders','trades','positions','trading_accounts',"
+                         "'settlement_statements')"),
+              5);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name = 'instruments'"),
               0);
@@ -1766,6 +1811,82 @@ TEST_F(TdPersistWriterTest, TradingAccountRowsAreScopedToAccountAndTradingDay) {
 }
 
 // ============================================================================
+// #739：结算单归档——业务键 (account_id, date) 的覆盖 / 多行语义
+// ============================================================================
+
+// AC（#739）：同账户同日两次落库只留一行，且 content/seq/ext 是最新一份（重登覆盖，不追加）。
+TEST_F(TdPersistWriterTest, SettlementStatementSameAccountSameDateKeepsLatestContent) {
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    const auto enqueue = [&writer](const char* date, const char* content, int64_t seq,
+                                   const char* ext) {
+        SettlementStatementRecord record{};
+        std::strcpy(record.date, date);
+        record.content = content;
+        record.seq = seq;
+        record.ext = ext;
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::SettlementStatement,
+                                   .data = std::move(record),
+                                   .account_id = "acc1"});
+    };
+
+    enqueue("20260901", "old statement", 3, R"({"fragments":1})");
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    // premise：第一份真的落成了一行（否则下面的「只有一行」断言不成立）。
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 1);
+    ASSERT_EQ(scalar_text("SELECT content FROM settlement_statements"), "old statement");
+
+    enqueue("20260901", "new statement", 9, R"({"fragments":4})");
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 1)
+        << "same (account_id, date) must overwrite, not append";
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements"), "new statement");
+    EXPECT_EQ(scalar_int("SELECT seq FROM settlement_statements"), 9);
+    nlohmann::json ext;
+    ASSERT_NO_THROW(
+        ext = nlohmann::json::parse(scalar_text("SELECT ext FROM settlement_statements")));
+    EXPECT_EQ(ext.at("fragments").get<int>(), 4);
+}
+
+// #739：业务键作用域 = (account_id, date)——不同交易日、不同账户各占一行，互不覆盖。
+TEST_F(TdPersistWriterTest, SettlementStatementRowsAreScopedToAccountAndDate) {
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    const auto enqueue = [&writer](const char* account_id, const char* date, const char* content,
+                                   int64_t seq) {
+        SettlementStatementRecord record{};
+        std::strcpy(record.date, date);
+        record.content = content;
+        record.seq = seq;
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::SettlementStatement,
+                                   .data = std::move(record),
+                                   .account_id = account_id});
+    };
+    enqueue("acc1", "20260901", "acc1 d1", 1);
+    enqueue("acc1", "20260902", "acc1 d2", 2);
+    enqueue("acc2", "20260901", "acc2 d1", 3);
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 3);
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc1' "
+                          "AND date='20260901'"),
+              "acc1 d1");
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc1' "
+                          "AND date='20260902'"),
+              "acc1 d2");
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc2' "
+                          "AND date='20260901'"),
+              "acc2 d1");
+}
+
+// ============================================================================
 // #643：td 拆两个独立写入者（交易 / 行情，ADR 0073 决策 6）
 //
 // 断言面：两个库各自的**已提交内容**与**文件系统状态**（备份副本），不是内部队列/线程数。
@@ -1816,6 +1937,13 @@ TEST_F(TdPersistWriterTest, WritersRejectKindsTheyDoNotOwn) {
         .data = std::vector<marketstore::InstrumentRecord>{make_instrument_row("RB643")}});
     // 行情写入者收到委托 → 拒（market.db 里没有委托表，更没有行）。
     market.enqueue(PersistTask{PersistTask::Kind::Order, make_order(643, 1)});
+    // 结算单归档是交易写入者的写种类（#739）→ 行情写入者同样拒（行情库没有这张表）。
+    SettlementStatementRecord statement{};
+    std::strcpy(statement.date, "20260901");
+    statement.content = "settlement";
+    market.enqueue(PersistTask{.kind = PersistTask::Kind::SettlementStatement,
+                               .data = std::move(statement),
+                               .account_id = "acc1"});
 
     ASSERT_TRUE(flush_writer(trade, std::chrono::seconds(5)));
     ASSERT_TRUE(flush_writer(market, std::chrono::seconds(5)));
@@ -1824,6 +1952,8 @@ TEST_F(TdPersistWriterTest, WritersRejectKindsTheyDoNotOwn) {
 
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0)
         << "an order routed to the market writer must not be persisted";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0)
+        << "a settlement statement routed to the market writer must not be persisted";
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), 0)
         << "an instrument batch routed to the trade writer must not be persisted";
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "

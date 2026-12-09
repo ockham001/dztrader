@@ -82,7 +82,7 @@ dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[AD
 | 库 | 文件 | dzweb 的角色 | 建库方 |
 |---|---|---|---|
 | 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像） | dzweb（`db_init.cpp` 的 `run_schema`） |
-| 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金四表） | master 启动期 |
+| 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金/结算单五表） | master 启动期 |
 | 行情库 | `db/market.db` | **只读 + 可删行**（取 `price_tick`；数据浏览器整表浏览 #698、admin 按主键删行 #700，ADR 0078） | master 启动期 |
 | 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
 
@@ -165,6 +165,7 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **前端列表行为只有一份实现**：`apps/webui/frontend/src/composables/tdListStore.ts` 的 `createTdListStore`（REST 基线 + 游标预取 + WS 增量 10Hz 批量合并 + 有界窗口 + 重置触发 + 降级退避），委托（`stores/tdOrders`）与成交（`stores/tdTrades`）是它的两份配置而非两份实现。**持仓不走该工厂**：它是绝对态（按业务键覆盖、无 `sort_key` 排序插入），工厂的合并算法依赖 `sort_key`；持仓 store 因此另写一份（`stores/tdPositions`）。**共用的是降级行为的两块唯一实现**：统一降级文案 `tdDegradedText` 与退避重试定时器 `createTdRetryTimer`（`tdRetryDelay` 定退避口径）——两个 store 各写一份退避会出现同一时刻两个面板用不同节奏重试；**不共用的**是合并算法（持仓是绝对态、无 `sort_key`，语义不兼容）。
 - **前端持仓 / 资金 store**（#249/#250）：两者都是绝对态（按业务键覆盖、无 `sort_key` 排序插入），不走 `createTdListStore`；持仓（`stores/tdPositions`）与资金（`stores/tdTradingAccounts`）各一份 store。**共用的是降级行为的两块唯一实现**：统一降级文案 `tdDegradedText` 与退避重试定时器 `createTdRetryTimer`（`tdRetryDelay` 定退避口径；`dispose()` 卸载停用、`init()` → `reset()` 重新武装）——各写一份退避会出现同一时刻两个面板用不同节奏重试；**不共用的**是合并算法（各自业务键与行形状不同）与 `loadBaseline`（持仓要翻完全部分页、资金是单请求，分页语义不同，抽成同一生命周期反而要参数化行形状与信封解析）。
 - **已知限制**：`td_recent` 有界（300 条/账户，四类事件共享），dzweb 重启后为空——记录基线以 REST 为准，补发只是收敛窗口内的加速；帧可能先于库提交到达（异步持久化），同一记录由前端按 `seq` 合并（契约 webui-ws §5）。持仓/资金帧只在账户 Ready 之后转发——登录查询阶段（Ready 前）产生的快照帧不进补发环，前端靠 Ready 后的 REST 基线拿到同一批数据；资金快照由 td 按事件 / UI 手动刷新更新（ADR 0055；每行刷新按钮见契约 rest §2.9.11），经既有 `td_trading_account` 推送，dzweb 不参与查询调度。
+- **结算单原文端点（#739）**：`GET /api/td/settlement_statements?account_id=&date=`（契约 rest §2.9.17）直查交易库 `settlement_statements`（td 登录收尾归档的柜台原文）。`account_id` 必填、`date` 可选（缺省 = 该账户最近有记录交易日）；命中 **`200` `text/plain; charset=utf-8` 原样返回全文**（不解析、不结构化、不 trim），无记录 **404** `{"error":"not found"}`，交易库不可读 → **200** `{"available":false,"reason":...}`（§2.9.8 五码，与其它读端点共用同一套探测 / 降级实现），不返回 5xx、不阻塞单 IO 线程。该端点**不读行情库**（无价格字段、不出现 `market_reason`）、不发帧、不写镜像；交易数据页结算单 tab 复用页面交易日 + tab 内单账户选择，等宽展示 + 复制（ADR 0079 决策 4：历史视图不接 WS）。
 
 - **手动刷新（ADR 0055）**：`POST /api/td/trading_accounts/{account_id}/refresh` 写 `DZ_FRAME_TD_REFRESH_REQ`（契约 rest §2.9.11 / td-refresh）；dzweb 只做预检与写帧，不查库、不返回数据；结果经 WS `td_trading_account` 到达。
 - **资金全部刷新（#738，ADR 0055 Amend）**：`POST /api/td/trading_accounts/refresh_all` 对**全部在线（`Ready`）账户**逐个写同一 `DZ_FRAME_TD_REFRESH_REQ`（**不新增帧**、td 侧不改——`handle_refresh_req` 按 payload `account_id` 归属过滤），离线账户跳过不报错。无路径/请求体参数，因此**不做**注册表解析与网关 Running 预检（写帧对象 = dzweb 在线集合）；写通道不可用 → 503 `shm writer not available`。响应 `{ok, requested, skipped[, failed]}`：`skipped` = 账户注册表里已配置但当前离线的账户数（注册表不可用时为 0，不猜测）；部分写帧失败仍 200 并带 `failed` + 逐账户 WARN，在线集合非空但全部失败 → 503 `shm write failed`。dzweb 同样只写帧、不查库、不返回数据；批量入口只在交易数据页资金 tab、且仅所选交易日 = 当前交易日时可用（契约 rest §2.9.11）。

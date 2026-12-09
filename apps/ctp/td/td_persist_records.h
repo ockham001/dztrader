@@ -2,6 +2,7 @@
 #define DZTRADER_CTP_TD_PERSIST_RECORDS_H_
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <dztrader/struct.h>  // DzOrderReport/DzTradeReport
@@ -155,6 +156,21 @@ struct OrderRecord {
 struct TradeRecord {
     DzTradeReport base;   ///< SHM 帧字段
     char trading_day[9];  ///< "YYYYMMDD" 文本 (交易库 date 列)
+};
+
+// ============================================================================
+// #739 结算单归档（对应 settlement_statements 表, PK = account_id + date）：
+// 柜台返回的全部分片按 SequenceNo 稳定排序拼接后的一次性 GBK→UTF8 原文（会话侧完成），
+// 同账户同日重登覆盖为最新一份（upsert, 不追加行）。
+//
+// 与事件流的区别：结算单不推帧、不参与共享 seq 计数器，`seq` 只记最后一片的柜台
+// SequenceNo（接口文档 §1 决策 3），因此读端不能用它做数据同步水位。
+// ============================================================================
+struct SettlementStatementRecord {
+    char date[9];            ///< "YYYYMMDD" (柜台返回的结算单交易日)
+    std::string content;     ///< 拼接后的结算单原文 (UTF-8)
+    int64_t seq = 0;         ///< 最后一片的柜台 SequenceNo
+    std::string ext = "{}";  ///< 柜台扩展 JSON (settlement_id/broker_id/currency_id/fragments)
 };
 
 }  // namespace dztrader::ctp
