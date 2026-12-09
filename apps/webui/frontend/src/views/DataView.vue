@@ -64,7 +64,11 @@ import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
-import { useDataBrowserColumnWidths } from '@/composables/dataBrowserColumnWidths'
+import {
+  COLUMN_MAX_WIDTH,
+  COLUMN_MIN_WIDTH,
+  useDataBrowserColumnWidths,
+} from '@/composables/dataBrowserColumnWidths'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import type {
@@ -145,6 +149,7 @@ const auth = useAuthStore()
  * 表名 / 列清单都来自 store（注册表驱动），换表后宽度自动按新表的列元数据重算。
  */
 const {
+  widthOf: columnWidth,
   columnWidthStyle,
   hasOverrides: hasColumnWidthOverrides,
   isResizing: isColumnResizing,
@@ -152,10 +157,21 @@ const {
   nudgeWidth: nudgeColumnWidth,
   resetColumnWidths,
   dispose: disposeColumnWidths,
-} = useDataBrowserColumnWidths({
-  tableName: computed(() => store.selectedTableName),
-  columns: computed(() => store.columns),
-})
+} = useDataBrowserColumnWidths({ tableName: computed(() => store.selectedTableName) })
+
+/**
+ * 横向滚动容器引用：换表时把 scrollLeft 与 `--data-view-scroll-x` 一起清零——
+ * 否则从宽表横滚到中间后切窄表，浏览器不保证补发 scroll 事件，数据行冻结列会残留旧偏移。
+ */
+const gridScrollRef = ref<HTMLElement | null>(null)
+
+/** 切表后横向滚动位置归零（含冻结列反向平移变量），与 store 的 offset 归零语义一致 */
+function resetGridScroll(): void {
+  const element = gridScrollRef.value
+  if (element === null) return
+  element.scrollLeft = 0
+  element.style.setProperty('--data-view-scroll-x', '0px')
+}
 
 /** 删除入口仅 admin 可用（契约 rest §4；服务端 403 是权威兜底） */
 const canDelete = computed<boolean>(() => auth.isAdmin)
@@ -400,6 +416,7 @@ async function confirmDelete(): Promise<void> {
 function handleTableChange(value: string | number): void {
   cancelScrollIdle()
   cancelAllFilterTimers()
+  resetGridScroll()
   void store.selectTable(String(value))
 }
 
@@ -710,6 +727,7 @@ onBeforeUnmount(() => {
            横向滚动时表头不跟滚）。列宽由 columnWidthStyle(column) 显式给出，三行逐列对齐；
            首列（选择列）sticky left:0，横向滚动时冻结。 -->
       <div
+        ref="gridScrollRef"
         class="data-view__scroll"
         :class="{ 'data-view__scroll--compact': hasNoMatchingRows }"
         data-test="data-grid-scroll"
@@ -720,32 +738,38 @@ onBeforeUnmount(() => {
                首列是选择列占位（固定宽），保证表头/过滤行/数据行三行对齐 -->
           <div class="data-view__columns" data-test="data-columns">
             <div class="data-view__select-cell" aria-hidden="true"></div>
+            <!-- 表头单元格（#734 重构）：排序按钮与列宽手柄是**同级**，不再把
+                 role="button" 套在 role="separator" 外层（嵌套交互控件会破坏读屏语义） -->
             <span
               v-for="column in store.columns"
               :key="column.name"
               class="data-view__cell data-view__cell--head"
               :class="{ 'data-view__cell--num': isNumericColumn(column) }"
               :style="columnWidthStyle(column)"
-              role="button"
-              tabindex="0"
-              :data-test="`data-sort-${column.name}`"
-              title="点击排序：升序 → 降序 → 默认"
-              @click="handleSort(column)"
-              @keydown.enter.prevent="handleSort(column)"
-              @keydown.space.prevent="handleSort(column)"
-            >{{ column.name }}
+            >
               <span
-                class="data-view__sort"
-                data-test="data-sort-indicator"
-                aria-hidden="true"
-              >{{ sortIndicator(column) }}</span><span
-                v-if="column.primary_key"
-                class="data-view__pk"
-                data-test="data-column-pk"
-                title="主键"
-                aria-label="主键"
-              >主键</span><!-- #734 列宽拖拽手柄：绝对定位在表头右边界；mousedown 开始拖拽，
-                    ArrowLeft / ArrowRight 是拖拽的键盘等价入口（拖拽无键盘路径会被 a11y 审查拦） -->
+                class="data-view__head-button"
+                role="button"
+                tabindex="0"
+                :data-test="`data-sort-${column.name}`"
+                title="点击排序：升序 → 降序 → 默认"
+                @click="handleSort(column)"
+                @keydown.enter.prevent="handleSort(column)"
+                @keydown.space.prevent="handleSort(column)"
+              >{{ column.name }}
+                <span
+                  class="data-view__sort"
+                  data-test="data-sort-indicator"
+                  aria-hidden="true"
+                >{{ sortIndicator(column) }}</span><span
+                  v-if="column.primary_key"
+                  class="data-view__pk"
+                  data-test="data-column-pk"
+                  title="主键"
+                  aria-label="主键"
+                >主键</span></span><!-- #734 列宽拖拽手柄：绝对定位在表头右边界；mousedown 开始拖拽，
+                  ArrowLeft / ArrowRight 是拖拽的键盘等价入口（拖拽无键盘路径会被 a11y 审查拦），
+                  aria-valuenow 让读屏播报当前列宽（WAI-ARIA 对可聚焦 separator 的强制项） -->
               <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：`role="separator"` 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft/Right -->
               <span
                 class="data-view__resizer"
@@ -753,6 +777,9 @@ onBeforeUnmount(() => {
                 aria-orientation="vertical"
                 tabindex="0"
                 :aria-label="`调整 ${column.name} 列宽`"
+                :aria-valuenow="columnWidth(column)"
+                :aria-valuemin="COLUMN_MIN_WIDTH"
+                :aria-valuemax="COLUMN_MAX_WIDTH"
                 :data-test="`data-column-resize-${column.name}`"
                 @mousedown.prevent.stop="startColumnResize($event, column)"
                 @click.stop
@@ -1129,6 +1156,10 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  /* 数据行冻结首列的反向平移量（#734）：CSS 给默认值 0，横向滚动时 handleGridScroll
+     把 scrollLeft 写进同一自定义属性（元素行内样式优先级更高）。默认值写在 CSS 里而不是
+     只靠 JS 注入，token 引用完整性门禁才能看到定义（否则是「悬空 token」）。 */
+  --data-view-scroll-x: 0;
 }
 
 /* 有过滤但 0 行：表头/过滤行照常渲染，但不占满整块高度（状态文案在容器外按视口居中） */
@@ -1193,7 +1224,7 @@ onBeforeUnmount(() => {
    改为把整列反向平移回视口左侧（横向滚动时由 handleGridScroll 更新变量）。 */
 .data-view__row .data-view__select-cell {
   position: relative;
-  transform: translateX(var(--data-view-scroll-x, 0));
+  transform: translateX(var(--data-view-scroll-x));
 }
 
 /* 表头 / 过滤行的行底色是 bg-base-secondary，冻结列跟随（否则横滚时那两行露出一条白底） */
@@ -1210,15 +1241,25 @@ onBeforeUnmount(() => {
 }
 
 /* 表头可点排序（#699）：高度仍由 .data-view__columns 的 32px 决定，不在此改。
-   #734：相对定位给列宽拖拽手柄做锚点 */
+   #734：相对定位给列宽拖拽手柄做锚点；role="button" 下移到内层排序按钮，
+   与外层的 role="separator" 手柄成为同级（避免嵌套交互控件）。 */
 .data-view__cell--head {
   position: relative;
-  cursor: pointer;
   user-select: none;
 }
 
-.data-view__cell--head:hover,
-.data-view__cell--head:focus-visible {
+/* 排序按钮：撑满单元格（整格可点的既有行为不变），右侧留出拖拽手柄的 6px 命中区 */
+.data-view__head-button {
+  display: block;
+  overflow: hidden;
+  padding-right: var(--spacer-6);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.data-view__head-button:hover,
+.data-view__head-button:focus-visible {
   color: var(--text-secondary);
 }
 

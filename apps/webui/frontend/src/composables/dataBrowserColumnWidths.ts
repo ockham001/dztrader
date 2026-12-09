@@ -15,8 +15,9 @@
 // 3. **重置列宽**只清当前表的覆盖、回到默认自适应（#734 AC6）；全局无覆盖时顺带删除
 //    存储键，避免 localStorage 里留一个空对象。
 //
-// 容器无关：本模块不读 DOM、不依赖 store，输入是 `tableName` / `columns` 两个 ref，
-// 事件处理只改内存状态；localStorage 通过参数注入，单元测试无需挂载组件。
+// 容器无关：本模块不读 DOM、不依赖 store，输入是当前表名 ref，列元数据由调用点在
+// `widthOf(column)` / `columnWidthStyle(column)` 里逐列传入；事件处理只改内存状态；
+// localStorage 通过参数注入，单元测试无需挂载组件。
 
 import type { CSSProperties, Ref } from 'vue'
 import { computed, ref } from 'vue'
@@ -133,10 +134,9 @@ export function saveColumnWidthOverrides(
   }
 }
 
-/** 组合式函数的输入：当前表名 + 当前列元数据（都来自 store） */
+/** 组合式函数的输入：当前表名（来自 store）+ 可选的 localStorage 注入 */
 export interface DataBrowserColumnWidthsOptions {
   tableName: Ref<string>
-  columns: Ref<DataBrowserColumn[]>
   /** 可选注入（单测用）；缺省 = window.localStorage */
   storage?: ColumnWidthStorage | null
 }

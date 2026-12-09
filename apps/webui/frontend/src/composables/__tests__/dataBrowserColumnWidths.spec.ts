@@ -50,11 +50,10 @@ function column(
 }
 
 /** 造一个 widthOf 可用的列宽组合式函数实例（纯内存 storage，不依赖 jsdom 全局） */
-function setup(table = 'instruments', columns: DataBrowserColumn[] = [], storage = new MemoryStorage()) {
+function setup(table = 'instruments', storage = new MemoryStorage()) {
   const tableName = ref(table)
-  const columnList = ref(columns)
-  const widths = useDataBrowserColumnWidths({ tableName, columns: columnList, storage })
-  return { tableName, columnList, storage, ...widths }
+  const widths = useDataBrowserColumnWidths({ tableName, storage })
+  return { tableName, storage, ...widths }
 }
 
 describe('autoColumnWidth 默认自适应列宽', () => {
@@ -167,14 +166,14 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   const INSTRUMENTS_COLUMNS = [column('instrument_id', 'text', true), column('contract_size', 'real')]
 
   it('默认宽度取自 autoColumnWidth；未拖拽时无覆盖、无持久化记录', () => {
-    const { widthOf, hasOverrides, storage } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, hasOverrides, storage } = setup('instruments')
     expect(widthOf(INSTRUMENTS_COLUMNS[0])).toBe(autoColumnWidth(INSTRUMENTS_COLUMNS[0]))
     expect(hasOverrides.value).toBe(false)
     expect(storage.raw(COLUMN_WIDTHS_STORAGE_KEY)).toBeUndefined()
   })
 
   it('拖拽 +40px：拖动中实时生效，鼠标抬起后持久化到 localStorage', () => {
-    const { widthOf, hasOverrides, storage, startResize } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, hasOverrides, storage, startResize } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[0]
     const startWidth = widthOf(columnUnderTest)
 
@@ -192,7 +191,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   })
 
   it('拖拽宽度夹在 [MIN, MAX]：狂拉到两端不会越界', () => {
-    const { widthOf, startResize } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, startResize } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[0]
 
     startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), columnUnderTest)
@@ -204,7 +203,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   })
 
   it('鼠标抬起后解除监听：后续 mousemove 不再改宽度', () => {
-    const { widthOf, startResize } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, startResize } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[0]
     startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), columnUnderTest)
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
@@ -216,7 +215,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   })
 
   it('非左键按下不进入拖拽', () => {
-    const { widthOf, isResizing, startResize } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, isResizing, startResize } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[0]
     startResize(new MouseEvent('mousedown', { clientX: 100, button: 2 }), columnUnderTest)
     expect(isResizing.value).toBe(false)
@@ -225,7 +224,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   })
 
   it('键盘 ArrowRight / ArrowLeft 微调列宽并立即持久化（拖拽的等价入口）', () => {
-    const { widthOf, hasOverrides, storage, nudgeWidth } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, hasOverrides, storage, nudgeWidth } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[1]
     const startWidth = widthOf(columnUnderTest)
 
@@ -246,9 +245,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
     const storage = new MemoryStorage()
     const sessionsColumns = [column('key'), column('label')]
     const instrumentsColumns = [column('instrument_id', 'text', true)]
-    const { tableName, columnList, widthOf, startResize, resetColumnWidths } = setup(
-      'instruments', instrumentsColumns, storage,
-    )
+    const { tableName, widthOf, startResize, resetColumnWidths } = setup('instruments', storage)
 
     // 在 instruments 上加宽第一列
     startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), instrumentsColumns[0])
@@ -259,12 +256,10 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
 
     // 换到 trading_sessions：列宽是它自己的默认值（不是 instruments 的覆盖）
     tableName.value = 'trading_sessions'
-    columnList.value = sessionsColumns
     expect(widthOf(sessionsColumns[0])).toBe(autoColumnWidth(sessionsColumns[0]))
 
     // 换回 instruments：覆盖还在
     tableName.value = 'instruments'
-    columnList.value = instrumentsColumns
     expect(widthOf(instrumentsColumns[0])).toBe(instrumentsWidth)
 
     // 重置只清当前表：切回 trading_sessions 时它本来就没有覆盖
@@ -276,7 +271,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   it('重置列宽：清掉当前表覆盖、回到自适应并立即持久化；刷新后不恢复', () => {
     const storage = new MemoryStorage()
     const columns = INSTRUMENTS_COLUMNS
-    const first = setup('instruments', columns, storage)
+    const first = setup('instruments', storage)
     first.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), columns[0])
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
@@ -288,25 +283,25 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
     expect(storage.raw(COLUMN_WIDTHS_STORAGE_KEY)).toBeUndefined()
 
     // 模拟刷新：新实例读同一份 storage → 仍是默认宽度
-    const refreshed = setup('instruments', columns, storage)
+    const refreshed = setup('instruments', storage)
     expect(refreshed.widthOf(columns[0])).toBe(autoColumnWidth(columns[0]))
   })
 
   it('刷新后保持：新实例从 localStorage 读回上一会话的拖拽结果', () => {
     const storage = new MemoryStorage()
     const columns = INSTRUMENTS_COLUMNS
-    const first = setup('instruments', columns, storage)
+    const first = setup('instruments', storage)
     first.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), columns[1])
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
     window.dispatchEvent(new MouseEvent('mouseup'))
 
     // 模拟刷新页面：同表同列的新实例读到持久化宽度
-    const refreshed = setup('instruments', columns, storage)
+    const refreshed = setup('instruments', storage)
     expect(refreshed.widthOf(columns[1])).toBe(autoColumnWidth(columns[1]) + 60)
   })
 
   it('dispose 解除全局监听：组件卸载后 mousemove 不再改宽度', () => {
-    const { widthOf, startResize, dispose } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { widthOf, startResize, dispose } = setup('instruments')
     const columnUnderTest = INSTRUMENTS_COLUMNS[0]
     startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), columnUnderTest)
     dispose()
@@ -315,7 +310,7 @@ describe('useDataBrowserColumnWidths 拖拽 / 持久化 / 重置', () => {
   })
 
   it('columnWidthStyle 返回显式 px 宽度（三处模板共同的列宽来源）', () => {
-    const { columnWidthStyle, widthOf } = setup('instruments', INSTRUMENTS_COLUMNS)
+    const { columnWidthStyle, widthOf } = setup('instruments')
     expect(columnWidthStyle(INSTRUMENTS_COLUMNS[0])).toEqual({
       width: `${widthOf(INSTRUMENTS_COLUMNS[0])}px`,
     })

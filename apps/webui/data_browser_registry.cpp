@@ -28,9 +28,9 @@ std::span<const DataBrowserTable> make_browsable_tables() {
                 .name = marketstore::kInstrumentsTable,
                 .label = "合约信息",
                 .deletable = true,
-                // 契约 rest §2.11.5：instruments 的删除是尽力而为（td 下次全量同步会 upsert
-                // 回来），不得说成永久删除；三张小节表的删除是持久的。
                 // 契约 rest §2.11.2 原文：空表是「sync_instruments 未开启」而非页面故障。
+                // 删除语义的不对称（instruments 尽力而为 / 三张小节表持久）见 §2.11.5；
+                // 自 #734 起只是契约事实，不再有 UI 提示载体（本结构无对应字段）。
                 .empty_hint = "合约字典为空——td 的 sync_instruments 未开启，登录后才会同步",
                 .schema = &marketstore::instruments_schema(),
             },

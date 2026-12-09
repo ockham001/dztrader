@@ -84,7 +84,13 @@ const dataViewSource = readFileSync(
   'utf8',
 )
 
-/** 取 DataView.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
+/**
+ * 取 DataView.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配）。
+ *
+ * jsdom 不注入 scoped 样式、也没有布局引擎，无法断言「滚动后列是否真的对齐」；
+ * 因此横向滚动容器 / 冻结列的 CSS 只做**规则文本**断言（本仓既有做法，见
+ * MonitorViewTrend.spec.ts 的 ruleBody）；真实渲染与滚动联动由实机 viewport 验收覆盖。
+ */
 function styleRuleBody(selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const match = dataViewSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
@@ -1271,6 +1277,48 @@ describe('DataView（#734 列宽与横向滚动）', () => {
     expect(Number.parseFloat((header.element as HTMLElement).style.width)).toBe(autoWidth)
     expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
     expect(reset.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('列宽手柄是同级交互控件：role=separator + aria-valuenow/min/max 随宽度更新（a11y）', async () => {
+    const wrapper = await mountLoadedView()
+    const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
+    expect(resizer.attributes('role')).toBe('separator')
+    expect(resizer.attributes('aria-orientation')).toBe('vertical')
+    const headerWidth = Number.parseFloat(
+      (wrapper.find('[data-test="data-columns"] .data-view__cell').element as HTMLElement).style.width,
+    )
+    // 可聚焦 separator 必须能播报当前值 / 边界（WAI-ARIA 1.2）
+    expect(resizer.attributes('aria-valuenow')).toBe(String(headerWidth))
+    expect(resizer.attributes('aria-valuemin')).toBe('80')
+    expect(resizer.attributes('aria-valuemax')).toBe('420')
+    // 手柄不在 role=button 的排序按钮内部（避免嵌套交互控件）
+    expect(resizer.element.closest('[role="button"]')).toBeNull()
+
+    // 键盘微调后 aria-valuenow 同步（读屏用户能感知宽度变化）
+    resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    await nextTick()
+    expect(resizer.attributes('aria-valuenow')).toBe(String(headerWidth + 16))
+    wrapper.unmount()
+  })
+
+  it('从宽表横滚后切窄表：横向滚动位置与冻结列偏移变量一起归零', async () => {
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [WIDE_INSTRUMENTS, SESSIONS] })
+    const wrapper = await mountLoadedView()
+    const scroll = wrapper.find('[data-test="data-grid-scroll"]')
+    const element = scroll.element as HTMLElement
+    element.scrollLeft = 300
+    element.dispatchEvent(new Event('scroll'))
+    expect(element.style.getPropertyValue('--data-view-scroll-x')).toBe('300px')
+
+    await wrapper.find('.ds-dropdown__trigger').trigger('click')
+    const option = wrapper.findAll('.ds-dropdown__item').find(item => item.text().includes('交易小节'))
+    expect(option, '下拉里缺少第二张表的选项').toBeTruthy()
+    await option!.trigger('click')
+    await flushAsync()
+
+    expect(element.scrollLeft).toBe(0)
+    expect(element.style.getPropertyValue('--data-view-scroll-x')).toBe('0px')
     wrapper.unmount()
   })
 })
