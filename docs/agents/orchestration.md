@@ -2,7 +2,7 @@
 
 > 用途：一轮多票（同一会话连跑 N 张票）时的分层与派发约定。**Lead 只编排、不写码**；每票一个**单票负责人**（L1，本波唯一写者），L1 再派**二级 reviewer/verifier**（L2，只读）。
 > 分工：本文只写「谁做什么、怎么派」——七步流程序列在 [dev-loop.md](dev-loop.md)，审查模板/档位/工具路由在 [verifier-prompt.md](verifier-prompt.md)，冻结纪律与收尾动作在 [ticket-closeout.md](ticket-closeout.md)。这三处正文不在这里复制。
-> 实测规模：2026-12-09 一轮串行 6 票（#694、#696–#700）零人工干预——root 40 次工具调用（24 bash + 8 `subagent` + 7 待办清单）、7h07m 里 97.4% 在等子代理，29 个 L2 全部 completed、审查 1–2 轮收敛。取证口径与原始日志见 `.cache/retro/2026-12-09-retro.md`（gitignore 的本机产物，此处只引用结论）。
+> 实测规模：2026-12-09 一轮串行 6 票（#694、#696–#700）零人工干预——root ≈40 次工具调用（24 bash + 8 `subagent` + 7 待办清单，另有 1 次未归类）、7h07m 里 97.4% 在等子代理，29 个 L2 全部 completed、审查 1–2 轮收敛。取证口径与原始日志见 `.cache/retro/2026-12-09-retro.md`（gitignore 的本机产物，此处只引用结论）。
 
 ## 1. 三层角色
 
@@ -19,7 +19,7 @@
 - **不写工作区**：不用 `write` / `edit`、不 commit / push、不跑门禁、不改 issue 正文（勾 AC 也由 L1 做）。发现要改的地方 → 退回 L1，或记进波末报告，不自己动手。
 - **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 里不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对。
-- **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 全出自这种 prompt。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
+- **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **等，不轮询**：L1 完成会自动通知；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。
 
 ## 2. 派发前 checklist（任一条未定就不派）
@@ -27,15 +27,15 @@
 1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
 2. **AC 现取**：条数用上面那条命令现取；不凭 issue 标题、不凭上一票的记忆。
 3. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。
-4. **分支名**：`<type>/issue-<n>-<slug>`，`<type>` 取自白名单（`feat` / `fix` / `docs` / `test` / `chore` / `ci` / `refactor` / `perf` / `style` / `build`）。
+4. **分支名**：`<type>/issue-<n>-<slug>`；`<type>` 白名单与判定在 `scripts/check_branch_name.py`（`setup.sh` 开头早检，见 [AGENTS.md](../../AGENTS.md) §五），**不要在本文另抄一份**。
 5. **门禁档**：代码票整轮 `build` + `test` + `preflight`；纯文档/脚本票 `preflight --c-only`（[ticket-closeout.md](ticket-closeout.md) §2）。
-6. **证据路径**：上一票的 `.cache/handoff/2026-12-09-<n>-close.md`（本票要接的接缝）+ 本票契约节（`contract_slice.py <stem> §N`）+ 相关 ADR。
+6. **证据路径**：上一票的 `.cache/handoff/<date>-<n>-close.md`（本票要接的接缝）+ 本票契约节（`contract_slice.py <stem> §N`）+ 相关 ADR。
 7. **二级子代理建议**：默认「并行派 2 个（standards / spec）+ 收敛后一轮只读验证」；纯 `docs/` 小票至多 2 个（[ticket-closeout.md](ticket-closeout.md) §1 第 13 条）。这条要写进 prompt，L1 不会自己猜。
 8. **报告格式**：四段 ≤300 字（模板末段），写明「给 Lead」。
 
 ## 3. 单票负责人 prompt 模板
 
-复制下面整块，替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、相邻票号、本票性质摘要、写作用域、分支名、提交 `type`、门禁档、证据路径**。
+复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、相邻票号、本票性质摘要（本节由 Lead 起草 3–8 行，其余槽位都是可直接填的值）、写作用域、分支名、提交 `type`、门禁档、证据路径**。
 
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
@@ -46,7 +46,7 @@
 用户已明确授权：**遇到需要拍板的问题，按最佳实践 / 本仓惯例 / 主流方案自行决定**，记录决策依据，不要停下来等用户。真正的硬阻塞（需用户确认改 `apps/ctp/md/`、凭证/网络不可用）才在最终报告里标 BLOCKED。用户还要求：尽量用二级子智能体、最小化你自己的上下文占用。
 
 ## 本票性质（issue 正文是完整 spec，必须逐条读；本段只是导读）
-<3–8 行：交付什么、边界在哪（明确不做什么）、关键拍板口径>
+<Lead 起草 3–8 行：交付什么、边界在哪（明确不做什么）、关键拍板口径>
 - **AC 条数与清单以 `gh issue view <n> --json body -q .body` 现取，本段不写数字、不复制清单**（复制过的数字曾与 issue 不符，spec 审查者为此花调用核对）
 - 证据路径：<契约节 / 上一票 handoff / 相关 ADR>
 
@@ -60,9 +60,9 @@
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
 5. **门禁**：<代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
-6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec`（可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；CI 红用 `./scripts/ci-log.sh <run-id>`。
+6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；CI 红用 `./scripts/ci-log.sh <run-id>`。
 7. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`、标题 ≤72 字符。
-8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/2026-12-09-<n>-close.md` 交接（给下一票：接缝 + 验证 recipe + 环境断言取证）。
+8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/<date>-<n>-close.md` 交接（给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
 ## 上下文纪律
 - 重活派二级子智能体：既有实现探索、独立审查、spec 符合性核验、大范围日志/文档盘点。你只保留决策与集成结论。
