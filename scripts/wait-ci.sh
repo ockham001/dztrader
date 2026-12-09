@@ -173,6 +173,11 @@ usage() {
 # 夹具内联在本文件（不抽共享库）：与 pr-create.sh / closeout.sh 的 selftest 同一惯例——
 # 自包含、preflight 只需调用单文件、不新增跨脚本依赖面；代价是两处 `_begin/_want_*` 形态
 # 相似（#618 审查的 Duplicated Code 判断项，接受：共享化会引入新的库文件与加载顺序约束）。
+#
+# **FAKE_GH_BODY 是单引号字符串，内部只能用双引号 printf**（#710 实测）：body 里写
+# `printf '%s\n'` 会让单引号提前终止字符串，`%s\n` 退化成裸词 `%sn`——夹具输出被静默
+# 损坏（少换行、`\t` 格式串错位），而子串匹配的断言仍是绿的。改 body 时先 `bash -n`
+# 再看生成文件（selftest 的 `$tmp/bin/gh`）里 printf 格式串是否完整。
 FAKE_GH_BODY='
 {
     printf -- "--CALL--\n"
@@ -227,13 +232,13 @@ case "${1:-}/${2:-}" in
             #   * 单值环境变量（FAKE_GH_PR_STATE / _ARMED / _MERGE_STATUS / _MERGED_AT）
             # 都没设时按 PR 已合并返回（多数夹具只关心 CI 结论）。
             if [ -n "${FAKE_GH_MERGE_ERR:-}" ]; then
-                printf '%s\n' "$FAKE_GH_MERGE_ERR" >&2
+                printf "%s\n" "$FAKE_GH_MERGE_ERR" >&2
                 exit 1
             fi
             if [ -d "${FAKE_GH_SEQ_DIR:?}/prview_merge" ]; then
                 seq_get prview_merge
             else
-                printf '%s\t%s\t%s\t%s\n' \
+                printf "%s\t%s\t%s\t%s\n" \
                     "${FAKE_GH_PR_STATE:-MERGED}" \
                     "${FAKE_GH_PR_ARMED:-yes}" \
                     "${FAKE_GH_PR_MERGE_STATUS:-CLEAN}" \
@@ -253,7 +258,7 @@ case "${1:-}/${2:-}" in
             # 表格输出 META/JOB 行，--json 输出单个 JSON 对象。
             *",headSha,"*)
                 if [ -n "${FAKE_GH_EVIDENCE_ERR:-}" ]; then
-                    printf '%s\n' "$FAKE_GH_EVIDENCE_ERR" >&2
+                    printf "%s\n" "$FAKE_GH_EVIDENCE_ERR" >&2
                     exit 1
                 fi
                 case "$jq_expr" in
@@ -266,7 +271,7 @@ case "${1:-}/${2:-}" in
             *)
                 if [ "$is_snapshot" -eq 1 ]; then
                     if [ -n "${FAKE_GH_RUNVIEW_ERR:-}" ]; then
-                        printf '%s\n' "$FAKE_GH_RUNVIEW_ERR" >&2
+                        printf "%s\n" "$FAKE_GH_RUNVIEW_ERR" >&2
                         exit 1
                     fi
                     seq_get runview_snapshot
@@ -281,7 +286,7 @@ case "${1:-}/${2:-}" in
         # `job <id> cannot be rerun`，run 未结束报 `cannot be rerun; ... already running`。
         # 一律走 stderr + 非 0（生产实现把 gh stderr 原样透出）。
         if [ -n "${FAKE_GH_RERUN_ERR:-}" ]; then
-            printf '%s\n' "$FAKE_GH_RERUN_ERR" >&2
+            printf "%s\n" "$FAKE_GH_RERUN_ERR" >&2
             exit "${FAKE_GH_RERUN_RC:-1}"
         fi
         printf "rerun queued\n"
@@ -929,7 +934,14 @@ EOF
 2
 Windows (ctp-master)	147662765568	completed	success	469	-
 EOF
+    # PR 处于 OPEN+armed（没合并）：钉住「等 run 结束 ≠ 等 PR 合并」。若 rerun_job 的
+    # wait_run 子 shell 不强制 AWAIT_MERGE=0，这里会进 await_pr_merge——按默认合并间隔
+    # 白等 2 轮、并调用 `gh pr merge --auto --squash` 重 arm（standards 审查实测复现）。
+    # 这三行走假 gh 的默认单值分支，同时回归「FAKE_GH_BODY 单引号 printf 损坏」的修复：
+    # 默认值必须是 MERGED/yes/CLEAN/- 四列 tab，其他形态说明夹具格式串又被写坏了。
+    export FAKE_GH_PR_STATE=OPEN FAKE_GH_PR_ARMED=yes FAKE_GH_PR_MERGE_STATUS=CLEAN
     _wrun --rerun-job "Windows (ctp-master)" --pr 694
+    unset FAKE_GH_PR_STATE FAKE_GH_PR_ARMED FAKE_GH_PR_MERGE_STATUS
     _want_rc 0
     _want_out "waiting for run 999 to finish"
     _want_out 'rerun #1 of job "Windows (ctp-master)" queued'
@@ -938,6 +950,8 @@ EOF
     _want_call "run rerun 999 --job 147654982507"
     _want_call_count "run view 999 --json status,conclusion,jobs" 2
     _want_call_before "run view 999 --json status,conclusion,jobs" "run rerun 999 --job"
+    _want_no_call "pr merge"
+    _want_no_call "mergeStateStatus"
     _end
 
     # 每次 rerun 都 +1 attempt、job databaseId 每个 attempt 一套：第二轮必须用
@@ -1038,6 +1052,20 @@ EOF
     _want_err "cannot be combined"
     _end
 
+    # 回归（#710 standards 审查）：FAKE_GH_BODY 里曾用单引号 printf，单引号提前终止
+    # body 字符串、`\t`/`\n` 退化，假 gh 的默认合并态单值输出成 `MERGEDtyestCLEANt-n`，
+    # 被解析成「OPEN 未 armed」——夹具一直静默地假绿。这里钉住默认单值的完整四列。
+    _begin "fake gh default merge state parses as MERGED (fixture format regression)"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _wrun --status --pr 694
+    _want_rc 0
+    _want_out "state=MERGED"
+    _want_out "armed=yes"
+    _want_out "merge_status=CLEAN"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
         return 1
@@ -1062,9 +1090,20 @@ while [ $# -gt 0 ]; do
         --rerun-failed) RERUN_FAILED=1; shift ;;
         --evidence) EVIDENCE=1; shift ;;
         --json) EVIDENCE_JSON=1; shift ;;
-        --attempt) ATTEMPT="${2:?--attempt needs a value}"; shift 2 ;;
-        --rerun-job) RERUN_JOB="${2:?--rerun-job needs a job name}"; shift 2 ;;
-        --times) TIMES="${2:?--times needs a value}"; TIMES_SET=1; shift 2 ;;
+        # 新增 flag 缺值一律 exit 2（usage 头声明的参数错误口径）；既有 flag 的
+        # `${2:?}` 是 rc=1，不在本票范围内改（避免顺带改坏历史行为）。
+        --attempt)
+            [ $# -ge 2 ] || { echo "error: --attempt needs a value" >&2; exit 2; }
+            ATTEMPT="$2"; shift 2
+            ;;
+        --rerun-job)
+            [ $# -ge 2 ] || { echo "error: --rerun-job needs a job name" >&2; exit 2; }
+            RERUN_JOB="$2"; shift 2
+            ;;
+        --times)
+            [ $# -ge 2 ] || { echo "error: --times needs a value" >&2; exit 2; }
+            TIMES="$2"; TIMES_SET=1; shift 2
+            ;;
         -*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
             # 位置参数延后判定：--evidence 的 target 既可以是 PR 号也可以是 run id/url
@@ -1129,6 +1168,10 @@ if [ "$EVIDENCE" -eq 1 ] && [ "$STATUS" -eq 1 ]; then
 fi
 if [ "$EVIDENCE" -eq 1 ] && [ "$RERUN_FAILED" -eq 1 ]; then
     echo "error: --evidence cannot be combined with --rerun-failed" >&2
+    exit 2
+fi
+if [ "$EVIDENCE" -eq 1 ] && [ -n "$RERUN_JOB" ]; then
+    echo "error: --evidence cannot be combined with --rerun-job (run one of them)" >&2
     exit 2
 fi
 if [ -n "$RERUN_JOB" ] && [ "$STATUS" -eq 1 ]; then
@@ -1902,8 +1945,10 @@ rerun_failed() {
 # 解析「当前 run」（与 --rerun-failed 的 _newest_failed_run 相对：这里要**最新** run，
 # 不管绿红——取证与重跑已绿 job 都要它）。
 _current_run() {
+    # 不吞 gh 的 stderr（#710 审查）：取数失败时让 gh 的根因直接出现在 stderr，
+    # 与调用方的 "cannot resolve a run" 并列（#621 先例：只报 cannot read 会把根因藏住）。
     "$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
-        --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true
+        --json databaseId --jq '.[0].databaseId // empty' || true
 }
 
 resolve_current_run() {
@@ -1911,7 +1956,8 @@ resolve_current_run() {
     case "$mode" in
         run) printf '%s\n' "${target##*/}" ;;
         pr)
-            full_sha="$("$GH_BIN" pr view "$target" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)"
+            # 同样不吞 stderr：PR 不存在/无权限时把 gh 的错误透出
+            full_sha="$("$GH_BIN" pr view "$target" --json headRefOid --jq '.headRefOid' || true)"
             [ -n "$full_sha" ] || return 0
             _current_run --commit "$full_sha"
             ;;
@@ -1937,8 +1983,11 @@ def secs: if . == null or . == "" or (startswith("0001-")) then null
 def non_empty: if . == null or . == "" then "-" else . end;
 def ts: if . == null or . == "" or (startswith("0001-")) then "-" else . end;
 (.attempt | tostring) as $att | (.startedAt | ts) as $astart |
+# run url 去掉 /attempts/N 后缀（--attempt N 时 gh 返回 attempt URL，回喂 --evidence
+# 会被解析成 run id N 而 404）；attempt 号已在第二列单独给出。
 (["META", (.status // "-"), (.conclusion | non_empty), (.headSha // "-"),
-  (.url // "-"), $att, $astart, (.workflowName // "-"), (.databaseId | tostring)] | @tsv),
+  ((.url // "-") | sub("/attempts/[0-9]+$"; "")), $att, $astart, (.workflowName // "-"),
+  (.databaseId | tostring)] | @tsv),
 (.jobs | sort_by(.databaseId)[] | . as $j |
   ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | join(", ") | non_empty) as $fail |
   (($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
@@ -1963,7 +2012,7 @@ def secs: if . == null or . == "" or (startswith("0001-")) then null
 def non_empty: if . == null or . == "" then null else . end;
 . as $run | (.startedAt // "") as $astart |
 {
-  run: {id: .databaseId, url: .url, headSha: .headSha, workflow: .workflowName,
+  run: {id: .databaseId, url: ((.url // "-") | sub("/attempts/[0-9]+$"; "")), headSha: .headSha, workflow: .workflowName,
         attempt: .attempt, attemptStart: .startedAt, status: .status,
         conclusion: .conclusion},
   jobs: [ (.jobs | sort_by(.databaseId)[]) | . as $j |
@@ -2159,7 +2208,12 @@ rerun_job() {
     echo "wait-ci: waiting for run $rid to finish before rerunning job \"$name\"..."
     # 与 rerun_failed 同一条保护：wait_run 的终态路径用 exit，必须放子 shell；
     # 这里只关心「等到结束」，不关心它当时绿还是红。
-    ( wait_run "$rid" >/dev/null 2>&1 ) || true
+    # **必须 AWAIT_MERGE=0**：--rerun-job 的语义是「等 run 结束」，不是「等 PR 合并」。
+    # wait_run 在 MODE=pr 且 AWAIT_MERGE=1 时绿了会进 await_pr_merge（PR OPEN+armed 时
+    # 静默等 2×WAIT_CI_MERGE_INTERVAL、还可能 `gh pr merge --auto --squash` 重 arm 一次），
+    # 那样 --rerun-job 会在 rerun 前白等 3 分钟并对外部 CI 状态动手（#710 standards 审查
+    # 实测：默认间隔下 4s 完成是假象，间隔压到 1s 时复现 2 轮等待 + 1 次 pr merge 调用）。
+    ( AWAIT_MERGE=0; wait_run "$rid" >/dev/null 2>&1 ) || true
     raw="$(read_attempt_jobs "$rid")" || raw=""
     if [ -z "$raw" ]; then
         echo "wait-ci: cannot read the jobs of run $rid" >&2

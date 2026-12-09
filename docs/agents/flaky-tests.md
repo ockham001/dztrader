@@ -9,8 +9,9 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
 1. **判定 flaky 的唯一口径**：同一个 commit 上 CI 红，`./scripts/wait-ci.sh --rerun-failed <target>`
    重跑后绿。**一次红就开票是噪音**，只有 rerun 绿才登记。
 2. 登记到下面的表：测试名（文件:用例）、平台/分片、症状、**两次 attempt 的 run/job 链接**、处置状态。
-   `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。两次 attempt 的 run/job 链接与 job
-   databaseId 用 `./scripts/wait-ci.sh --evidence <run|pr> --attempt <n>`（#710）取证。
+   `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。两次 attempt 的 run 链接与
+   job databaseId 用 `./scripts/wait-ci.sh --evidence <run|pr> --attempt <n>`（#710）取证
+   （job 链接按 `<run-url>/job/<databaseId>` 自拼）。
 3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
    `GTEST_SKIP()` 并写明票号。这是 [unit-test-standard](../unit-test-standard.md) §1.6「SKIP 只用于环境不满足」的**显式例外**：quarantine 必须带票号并登记在本表，不得用它掩盖未实现功能——**不要**静默删断言、也不要只把固定 `sleep` 放大。
 4. **修复形态**：优先「poll 到判据成立即早退」的等待（参照

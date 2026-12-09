@@ -372,7 +372,7 @@ check_wait_ci_jobs() {
     # 上一个 commit 的旧 run」的竞态。#710 起还覆盖 --evidence（只读取证表：run/head/
     # attempt、逐 job 的 job databaseId/conclusion/ran/失败 step + rerun 命令）与
     # --rerun-job（重跑已绿单 job：先等 run 结束 → 取当前 attempt 的 job id → rerun →
-    # 等取值结论，逐次记录）。这些都是状态机 + 时序逻辑，靠真实 CI 验证一轮要 10+ 分钟，
+    # 等该 job 结论，逐次记录）。这些都是状态机 + 时序逻辑，靠真实 CI 验证一轮要 10+ 分钟，
     # 而错判会把 agent 引回手写轮询；selftest 用假 gh/git 的响应序列钉住，不联网。
     "$ROOT/scripts/wait-ci.sh" --selftest
 }
