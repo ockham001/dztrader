@@ -8,7 +8,7 @@ Superseded-in-part：[ADR 0061](0061-notify-dedup-cooldown-default.md) 取代本
 
 > 另被 [ADR 0080](0080-notify-presentation-popup-only-toast.md)（2026-12-09，#732，通知呈现面收窄）部分取代：决策 3 的 `popup` 语义改为「**是否出 toast**」（连同决策 6 中「其余按级别短暂呈现」这条路径一并废止——`popup=false` 不再出 toast，只进消息中心）；`NotifyUi` 三个便捷方法的 `popup` 默认值统一改为 false。决策 6 的「消息中心 = 留档面 / toast = 即时面」分工**保留**，但即时面改为**仅由 `popup=true` 触发**。本 ADR 决策 1（显式白名单、不从日志桥接）、决策 2（同一事件一个级别）、决策 4（dzweb 唯一折叠漏斗）、决策 5（转发日志 DEBUG）、决策 6 的容量口径（ADR 0063）与仪表盘 50 条等其余内容继续有效。
 
-> 本 ADR 正文按「Accepted 不修改」原则保持原样（含决策 4 的双阈值表述与决策 6 的单配额表述）——以上三条后继 ADR 是对应部分的现行口径。另：Consequences 中的一处失效描述已按 #539 M4 修正（`UserManagementView` 的局部 toast 已改走全局 store），属 AGENTS §三 ADR 例外（**失效描述修正，不改决策内容**），未触碰决策正文。
+> 本 ADR 正文按「Accepted 不修改」原则保持原样（含决策 4 的双阈值表述与决策 6 的单配额表述）——以上后继 ADR 是对应部分的现行口径。另：Consequences 中的一处失效描述已按 #539 M4 修正（`UserManagementView` 的局部 toast 已改走全局 store），属 AGENTS §三 ADR 例外（**失效描述修正，不改决策内容**），未触碰决策正文。
 
 契约同步：《帧契约：UI 通知》payload 追加可选 `count` 字段、「前端义务」改写（阻断式展示 → 常驻展示）；`GLOSSARY.md` 新增「消息中心」「即时提示」「常驻通知」「通知去重」，改写「UI 通知」词条。实现票：通知体系票（T3）。
 
