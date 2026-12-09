@@ -57,7 +57,6 @@ const props = defineProps<{
   date: string
   accountOptions: string[]
   accountMeta: TdHistoryAccountEntry[]
-  today: string | null
 }>()
 
 /**

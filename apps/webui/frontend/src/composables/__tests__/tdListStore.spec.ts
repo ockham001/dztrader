@@ -156,6 +156,48 @@ describe('tdListStore · 查询作用域 date（#737 AC：作用域含 date）',
     expect(store.loading.value).toBe(false)
     store.dispose()
   })
+
+  it('在途翻页被切作用域抢占：旧响应丢弃、loadingMore 复位、随后翻页仍可发出（BLOCKING-1 回归）', async () => {
+    // 回归：#737 首版 loadMore 的 finally 也按 epoch 守卫跳过复位 → 切日期/切筛选/dispose
+    // 抢占在途翻页后 loadingMore 永久 true，之后 loadMore/prefetchIfNeeded 永远提前返回
+    // （分页永久失效）。旧响应的**写入**仍必须被 epoch 守卫拦住，两者不能捆在一起。
+    const { store, fetch } = historyStore({ date: '20261009', accounts: [] })
+    fetch.mockResolvedValueOnce(listResponse([row(1, '20261009')], { next_cursor: 'c1' }))
+    await store.init()
+
+    // 第 2 页在途（可控 deferred）：此刻 loadingMore = true
+    const stalePage = deferred<TdListResponse<TestRow>>()
+    fetch.mockReturnValueOnce(stalePage.promise)
+    store.prefetchIfNeeded(0)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    expect(store.loadingMore.value).toBe(true)
+
+    // 第 2 页返回前切日期：新作用域首屏先到（epoch 递增），旧游标响应随后才到
+    fetch.mockResolvedValueOnce(listResponse([row(5, '20261008')], { next_cursor: 'c2' }))
+    await store.setScope({ date: '20261008', accounts: [] })
+    expect(store.rows.value.map(item => item.order_id)).toEqual([5])
+
+    stalePage.resolve(listResponse([row(2, '20261009')]))
+    await vi.waitFor(() => expect(store.loadingMore.value).toBe(false))
+
+    // 旧响应被丢弃：列表仍是新作用域首屏，没有被旧页行覆盖
+    // （请求数 3 = 首屏 + 在途旧第 2 页 + 新作用域首屏；旧响应到达不再新增请求）
+    expect(store.rows.value.map(item => item.order_id)).toEqual([5])
+    expect(fetch).toHaveBeenCalledTimes(3)
+
+    // 复位后分页恢复：下一次翻页按**新作用域的游标**正常发出并写回
+    fetch.mockResolvedValueOnce(listResponse([row(4, '20261008')]))
+    store.prefetchIfNeeded(0)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(4))
+    expect(fetch).toHaveBeenLastCalledWith({
+      limit: 200,
+      cursor: 'c2',
+      date: '20261008',
+      accounts: undefined,
+    })
+    expect(store.rows.value.map(item => item.order_id)).toEqual([5, 4])
+    store.dispose()
+  })
 })
 
 describe('tdListStore · 账户选项可注入（#737 AC：不硬绑信封 online_accounts）', () => {

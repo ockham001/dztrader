@@ -13,7 +13,6 @@
 #include "repository.h"
 #include "td_account_registry.h"
 #include "td_domain_service.h"
-#include "td_history_query.h"
 #include "td_orders_query.h"
 #include "td_positions_query.h"
 #include "td_trading_accounts_query.h"

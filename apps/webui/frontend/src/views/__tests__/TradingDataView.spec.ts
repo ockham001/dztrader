@@ -14,12 +14,12 @@ import { tdApi } from '@/api/td'
 // 回退，跨用例不稳定。
 const stubs = {
   OrdersTab: {
-    props: ['date', 'accountOptions', 'accountMeta', 'today'],
-    template: '<div class="orders-tab-stub" :data-date="date" :data-today="today">委托面板</div>',
+    props: ['date', 'accountOptions', 'accountMeta'],
+    template: '<div class="orders-tab-stub" :data-date="date">委托面板</div>',
   },
   TradesTab: {
-    props: ['date', 'accountOptions', 'accountMeta', 'today'],
-    template: '<div class="trades-tab-stub" :data-date="date" :data-today="today">成交面板</div>',
+    props: ['date', 'accountOptions', 'accountMeta'],
+    template: '<div class="trades-tab-stub" :data-date="date">成交面板</div>',
   },
 }
 
@@ -167,8 +167,6 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
 
     expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261008')
     expect(wrapper.find('.trades-tab-stub').attributes('data-date')).toBe('20261008')
-    // 当前交易日（撤单门控基准日）不随选择变化
-    expect(wrapper.find('.orders-tab-stub').attributes('data-today')).toBe('20261009')
     wrapper.unmount()
   })
 

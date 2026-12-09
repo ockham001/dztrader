@@ -54,7 +54,6 @@ vi.mock('vue-virtual-scroller', () => ({
 }))
 
 const SELECTED_DAY = '20261009'
-const TODAY = '20261009'
 
 function meta(overrides: Partial<TdHistoryAccountEntry> = {}): TdHistoryAccountEntry {
   return { account_id: 'acc_a', account_name: '', deleted: false, ...overrides }
@@ -66,7 +65,6 @@ function props(overrides: Record<string, unknown> = {}) {
     date: SELECTED_DAY,
     accountOptions: ['acc_a', 'acc_b'],
     accountMeta: [meta(), meta({ account_id: 'acc_b' })],
-    today: TODAY,
     ...overrides,
   }
 }
@@ -428,6 +426,11 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
   })
 
   // ===== WS 隔离（#737 AC：委托/成交 tab 不再注册/消费 WS）=====
+  // 本仓**没有页面级 registerHandler 入口**：WS 注册集中在 main.ts import 的模块级
+  // `composables/wsHandlers.ts`（全局、喂仪表盘实时 store）。所以「不注册」无法用
+  // `registered.has(...)` 直接断言（那两个 type 为仪表盘注册着，恒真恒假都没意义）；
+  // 替代判据 = 本组件不实例化实时 store + 历史实例无 eventType（store 层 no-op 用例见
+  // tdListStore.spec）+ 下面的端到端隔离：实时事件改变实时 store，但本列表行与请求数不变。
 
   it('实时 store 收到 td_trade_report 不影响历史列表、也不触发重拉（两套实例隔离）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 't1', seq: 1 })]))

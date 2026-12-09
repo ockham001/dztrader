@@ -664,7 +664,12 @@ export function createTdListStore<Row extends TdListRow>(
       if (disposed || epoch !== scopeEpoch) return
       error.value = e instanceof Error ? e.message : String(e)
     } finally {
-      if (!disposed && epoch === scopeEpoch) loadingMore.value = false
+      // **无条件**复位：`clearList()`（切日期/切筛选/handleDataChanged）会递增 epoch，
+      // 旧游标响应因此被上面的守卫丢弃；但若这里也按 epoch 守卫跳过复位，`loadingMore`
+      // 会永久停在 true——之后 `loadMore` / `prefetchIfNeeded` 全部提前返回，分页永久失效。
+      // 同一时刻只可能有一个 `loadMore` 在途（入口处 `loadingMore` 守卫），因此无条件复位
+      // 不会踩到新一轮翻页的 `loadingMore`。
+      loadingMore.value = false
     }
   }
 

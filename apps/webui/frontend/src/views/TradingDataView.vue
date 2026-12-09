@@ -137,12 +137,11 @@ const accountOptions = computed<string[]>(() => (
   historyAccounts.value.map(entry => entry.account_id)
 ))
 
-/** 两个列表 tab 的共同 props（#737 查询作用域 + 展示元信息 + 撤单门控基准日） */
+/** 两个列表 tab 的共同 props（#737 查询作用域 + 展示元信息） */
 const tabProps = computed<Record<string, unknown>>(() => ({
   date: selectedDate.value ?? '',
   accountOptions: accountOptions.value,
   accountMeta: historyAccounts.value,
-  today: currentTradingDay.value,
 }))
 
 /** tab 定义（#738 接缝：新增 tab 只需往这个数组加一项） */

@@ -10,13 +10,12 @@ import {
 } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useAuthStore } from '@/stores/auth'
-import { ApiTimeoutError } from '@/api/client'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdOrderRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
-  tdApi: { getOrders: vi.fn(), batchCancel: vi.fn() },
+  tdApi: { getOrders: vi.fn() },
 }))
 
 // 虚拟滚动容器：真实 RecycleScroller 依赖 DOM 尺寸/虚拟化计算，测试以「全量渲染 + 暴露
@@ -58,8 +57,6 @@ vi.mock('vue-virtual-scroller', () => ({
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'
-/** 当前交易日（撤单门控基准日；默认 = 选中日 → 撤单入口可用） */
-const TODAY = '20261009'
 
 function meta(overrides: Partial<TdHistoryAccountEntry> = {}): TdHistoryAccountEntry {
   return { account_id: 'acc_a', account_name: '', deleted: false, ...overrides }
@@ -71,7 +68,6 @@ function props(overrides: Record<string, unknown> = {}) {
     date: SELECTED_DAY,
     accountOptions: ['acc_a', 'acc_b'],
     accountMeta: [meta(), meta({ account_id: 'acc_b' })],
-    today: TODAY,
     ...overrides,
   }
 }
@@ -114,17 +110,6 @@ function listResponse(items: TdOrderRow[], overrides: Record<string, unknown> = 
   }
 }
 
-/**
- * 以管理员身份登录（撤单入口的界面层条件；服务端 403 才是权威边界）。
- *
- * `authStore.isAdmin` 读 `user.role`，而 `user` 由 `localStorage.user_info` 恢复——
- * 因此在挂载**之前**写 localStorage 再 `restoreUser()`，与真实登录后的状态一致。
- */
-function seedAdmin(): void {
-  localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
-  useAuthStore().restoreUser()
-}
-
 const LIST_PROPS = props()
 
 describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', () => {
@@ -134,9 +119,6 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     vi.useFakeTimers()
     vi.resetAllMocks()
     scrollToItem.mockClear()
-    // 撤单入口仅 admin（契约 rest §2.9.13 预检 1 是权威边界，这里是界面层收敛）：
-    // 默认以 admin 身份跑，撤单相关用例才有入口可断言。
-    seedAdmin()
   })
   afterEach(() => {
     vi.useRealTimers()
@@ -476,257 +458,41 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     wrapper.unmount()
   })
 
-  // ===== 撤单（#556，仅「今天」可用：#737 安全门控）=====
-
-  it('双击委托行打开撤单对话框，显示这一单（与仪表盘同一行为，仅当天）', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
-      row({ order_id: 42, instrument_id: 'rb2601', status: 'NotTraded' }),
-    ]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    await wrapper.find('.td-order').trigger('dblclick')
-    await nextTick()
-
-    const dialog = wrapper.find('[role="dialog"]')
-    expect(dialog.exists()).toBe(true)
-    expect(dialog.text()).toContain('rb2601')
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('键盘等效：委托行可聚焦，选中后按 Enter 与双击一致', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    const rowEl = wrapper.find('.td-order')
-    expect(rowEl.attributes('tabindex')).toBe('0')
-
-    await rowEl.trigger('keydown', { key: 'Enter' })
-    await nextTick()
-
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('行内另有可发现的撤单入口（双击不可键盘化，纯键盘用户需要按钮路径）', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    const entry = wrapper.find('[data-test="order-cancel-entry"]')
-    expect(entry.exists()).toBe(true)
-    expect(entry.element.tagName).toBe('BUTTON')
-    expect(entry.attributes('aria-label')).toContain('rb2601')
-
-    await entry.trigger('click')
-    await nextTick()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('普通用户（非 admin）：无行内入口、行不可聚焦、双击不打开对话框', async () => {
-    // 与仪表盘委托面板同一判定（composable 提供 canCancel），两页行为必须一致
-    localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
+  it('历史视图不提供撤单/批量撤单入口（ADR 0079 决策 4：不接 WS → 只能等超时的撤单不得提供）', async () => {
+    // 契约依据：撤单确认信号只能来自 WS `td_order_report`（契约 webui-ws §5 第 18 条），
+    // 而本页是纯 REST 历史视图（不接 WS）——在这里提供撤单会让用户面对永远不更新的台账。
+    // 以 admin 身份挂载：若有人把「仅 admin」的撤单入口加回来，下面的不存在断言会红。
+    localStorage.setItem('user_info', JSON.stringify({ role: 'admin', username: 'admin' }))
     useAuthStore().restoreUser()
     try {
       vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
       const wrapper = mount(OrdersTab, { props: LIST_PROPS })
       await flushPromises()
 
+      // 无「操作」列、无行内撤单按钮、无批量撤单按钮
+      expect(wrapper.text()).not.toContain('操作')
+      expect(wrapper.find('[data-test="order-cancel-entry"]').exists()).toBe(false)
+      expect(wrapper.find('[data-test="td-batch-cancel"]').exists()).toBe(false)
+
+      // 行只读：不可聚焦、无「双击/Enter 撤单」语义
       const rowEl = wrapper.find('.td-order')
       expect(rowEl.attributes('tabindex')).toBeUndefined()
-      expect(wrapper.find('[data-test="order-cancel-entry"]').exists()).toBe(false)
-      // 表头也不该有「操作」列
-      expect(wrapper.text()).not.toContain('操作')
-
+      expect(rowEl.attributes('title')).toBeUndefined()
       await rowEl.trigger('dblclick')
       await nextTick()
       expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
       wrapper.unmount()
     } finally {
-      seedAdmin()
+      localStorage.removeItem('user_info')
     }
-  })
-
-  it('历史交易日（date != today）：隐藏操作列/撤单入口/批量撤单，双击不打开对话框', async () => {
-    // #737 安全门控：历史行只是库里的记录，撤单请求会作用于**当前会话**的真实委托。
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42, date: '20261008' })]))
-    const wrapper = mount(OrdersTab, {
-      props: props({ date: '20261008', today: '20261009' }),
-    })
-    await flushPromises()
-
-    expect(wrapper.text()).not.toContain('操作')
-    expect(wrapper.find('[data-test="order-cancel-entry"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="td-batch-cancel"]').exists()).toBe(false)
-    const rowEl = wrapper.find('.td-order')
-    expect(rowEl.attributes('tabindex')).toBeUndefined()
-    expect(rowEl.attributes('title')).toBeUndefined()
-
-    await rowEl.trigger('dblclick')
-    await nextTick()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('当前交易日无在线账户（today = null）：同样不提供撤单入口', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    const wrapper = mount(OrdersTab, { props: props({ today: null }) })
-    await flushPromises()
-
-    expect(wrapper.find('[data-test="order-cancel-entry"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="td-batch-cancel"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('不可撤的单也能打开对话框（原因只能在框里说，点了不能没反应）', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
-      row({ order_id: 42, status: 'AllTraded', volume_traded: 2 }),
-    ]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    await wrapper.find('.td-order').trigger('dblclick')
-    await nextTick()
-
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('已全部成交')
-    wrapper.unmount()
-  })
-
-  it('对话框关闭后不再渲染（点关闭按钮）', async () => {
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    await wrapper.find('.td-order').trigger('dblclick')
-    await nextTick()
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
-
-    await wrapper.find('[data-test="cancel-order-close"]').trigger('click')
-    await nextTick()
-
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  // ===== 批量撤单（合规 5.5.2 / #586 / 契约 rest §2.9.15）=====
-
-  it('批量撤单仅 admin 可见；全选状态下禁用并说明原因', async () => {
-    // 范围按**条件**（账户 + 可选合约），而本页的账户条件来源是筛选。全选 = 全部账户，
-    // 一键撤掉所有账户的委托误触代价过大 —— 因此全选时按钮 disabled 且 title 说明。
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    const entry = wrapper.find('[data-test="td-batch-cancel"]')
-    expect(entry.exists()).toBe(true)
-    expect(entry.attributes('disabled')).toBeDefined()
-    expect(entry.attributes('title')).toContain('单个账户')
-    wrapper.unmount()
-  })
-
-  it('非 admin 无批量撤单入口', async () => {
-    localStorage.setItem('user_info', JSON.stringify({ role: 'user', username: 'op' }))
-    useAuthStore().restoreUser()
-    try {
-      vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-      await flushPromises()
-      expect(wrapper.find('[data-test="td-batch-cancel"]').exists()).toBe(false)
-      wrapper.unmount()
-    } finally {
-      seedAdmin()
-    }
-  })
-
-  it('筛成单个账户后批量撤单可用，响应体按「已受理 n 笔 / 已跳过 m 笔」展示', async () => {
-    // 合规留证物要求这条文案形态（契约 rest §2.9.15 / ADR 0070 决策 1「可截图举证」）：
-    // `skipped` 必须说成「已结束，无需撤」——跳过是正常竞态，不是失败。
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
-      row({ order_id: 42 }), row({ order_id: 43 }),
-    ]))
-    vi.mocked(tdApi.batchCancel).mockResolvedValue({
-      matched: 4, accepted: 2, skipped: 2, failed: 0, leg_failed: 0,
-    })
-
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-
-    // 筛成单账户：打开筛选面板，取消勾选第二个账户。
-    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
-    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
-    const accB = boxes.find(box => box.attributes('title') === 'acc_b')
-    expect(accB).toBeTruthy()
-    await accB!.setValue(false)
-    await flushPromises()
-
-    const entry = wrapper.find('[data-test="td-batch-cancel"]')
-    expect(entry.attributes('disabled')).toBeUndefined()
-    await entry.trigger('click')
-    await flushPromises()
-
-    expect(tdApi.batchCancel).toHaveBeenCalledWith({ account_id: 'acc_a' })
-    const result = wrapper.find('[data-test="td-batch-cancel-result"]')
-    expect(result.exists()).toBe(true)
-    const text = result.text()
-    expect(text).toContain('已受理 2 笔')
-    expect(text).toContain('已跳过 2 笔')
-    expect(text).toContain('已结束，无需撤')
-    wrapper.unmount()
-  })
-
-  it('批量撤单超时（504）文案是「结果未确认」，不得说成失败', async () => {
-    // 契约 rest §1/§2.9.15：504 的语义是**结果不明**——请求可能已发出。说成「失败」会让
-    // 用户以为没撤，进而手动重试（重试会对同一批委托重复发撤单请求，端点不幂等）。
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    vi.mocked(tdApi.batchCancel).mockRejectedValue(
-      Object.assign(new Error('timeout'), { status: 504 }))
-
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
-    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
-    await boxes.find(box => box.attributes('title') === 'acc_b')!.setValue(false)
-    await flushPromises()
-
-    await wrapper.find('[data-test="td-batch-cancel"]').trigger('click')
-    await flushPromises()
-
-    const error = wrapper.find('[data-test="td-batch-cancel-error"]')
-    expect(error.exists()).toBe(true)
-    expect(error.text()).toContain('未确认')
-    expect(error.text()).not.toContain('失败')
-    expect(wrapper.find('[data-test="td-batch-cancel-result"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('批量撤单客户端超时（ApiTimeoutError，无 status）也说「未确认」而非失败', async () => {
-    // 契约 rest §1：写端点超时的语义是**结果不明**，不得说成「失败」，也不得自动重试。
-    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42 })]))
-    vi.mocked(tdApi.batchCancel).mockRejectedValue(new ApiTimeoutError(10_000))
-
-    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
-    await flushPromises()
-    await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
-    const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
-    await boxes.find(box => box.attributes('title') === 'acc_b')!.setValue(false)
-    await flushPromises()
-
-    await wrapper.find('[data-test="td-batch-cancel"]').trigger('click')
-    await flushPromises()
-
-    const error = wrapper.find('[data-test="td-batch-cancel-error"]')
-    expect(error.exists()).toBe(true)
-    expect(error.text()).toContain('未确认')
-    expect(error.text()).not.toContain('失败')
-    wrapper.unmount()
   })
 
   // ===== WS 隔离（#737 AC：委托/成交 tab 不再注册/消费 WS）=====
+  // 本仓**没有页面级 registerHandler 入口**：WS 注册集中在 main.ts import 的模块级
+  // `composables/wsHandlers.ts`（全局、喂仪表盘实时 store）。所以「不注册」无法用
+  // `registered.has(...)` 直接断言（那两个 type 为仪表盘注册着，恒真恒假都没意义）；
+  // 替代判据 = 本组件不实例化实时 store + 历史实例无 eventType（store 层 no-op 用例见
+  // tdListStore.spec）+ 下面的端到端隔离：实时事件改变实时 store，但本列表行与请求数不变。
 
   it('实时 store 收到 td_order_report 不影响历史列表、也不触发重拉（两套实例隔离）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 1 })]))

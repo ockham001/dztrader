@@ -7,6 +7,7 @@
 #include <optional>
 #include <string_view>
 
+#include "td_history_query.h"
 #include "td_read_db.h"
 #include "td_session_guard.h"
 
