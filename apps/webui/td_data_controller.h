@@ -253,6 +253,13 @@ public:
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
 private:
+    /// 写通道是否可用：`ShmWriter` 已装配**且**底层 writer 已打开（`is_ready()`）。
+    ///
+    /// **单源条件**：§2.9.11 单账户入口（作为账户在线守卫的 `writer_ready` 入参，经
+    /// {@link check_account_online}）与全部账户入口（写通道不可用 → 503）共用同一谓词，
+    /// 避免同一判定在 handler 里出现第三份；错误体仍由 `td_account_online_guard_error` 单源给出。
+    [[nodiscard]] bool write_channel_ready() const;
+
     /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。
     /// **唯一实现**：资金刷新（§2.9.11）、手工下单（§2.9.12）与手工撤单（§2.9.13）共用，
     /// 各写一份会让日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。

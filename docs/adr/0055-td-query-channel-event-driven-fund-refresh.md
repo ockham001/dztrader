@@ -83,3 +83,11 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 - 被修订的决策：[ADR 0045](0045-trading-account-identity-lifecycle-and-accuracy.md) 决策 6、[ADR 0049](0049-position-pure-incremental-no-periodic-query.md) Consequences
 - 旧版参考实现：仓外副本 DzTrader3 改用共享内存之前实盘版本 20230813（其 mainGateWay::timerReqQryLater 实现，不在本仓版本控制内）
 - spec 与实现票：[#455](https://github.com/ockham001/dztrader/issues/455)
+
+## Amend (#738)
+
+**决策 5 中「前端资金面板每行一个刷新图标（离线行禁用），**不做「全部刷新」**」的后半句废止。**
+
+#738 按用户拍板新增批量刷新入口：REST `POST /api/td/trading_accounts/refresh_all`（契约 rest §2.9.11「全部账户入口」）对**全部在线（`Ready`）账户**各写一帧**既有** `DZ_FRAME_TD_REFRESH_REQ`（**不新增帧**；td 侧不改——`handle_refresh_req` 已按 payload `account_id` 归属过滤），离线账户跳过、不报错；响应 `{ok, requested, skipped[, failed]}`（部分写帧失败带 `failed` + WARN，全部失败 → 503）。前端批量入口**只在交易数据页资金 tab**、且**仅所选交易日 = 当前交易日**时可用（历史日期为已入库快照，按钮置灰 + title 说明）；点击为 fire-and-forget，**不聚合 pending、不自动重拉**（用户自行等待数秒后重新查询）。
+
+本 Amend 只取代决策 5 的「不做『全部刷新』」禁令：决策 5 其余内容（新增 `DZ_FRAME_TD_REFRESH_REQ`、REST 单账户端点、结果经既有 `TRADING_ACCOUNT` 帧 → WS `td_trading_account` 推送、不新增 ack 帧、pending 由同账户新 `seq` 清除 + 3s 超时兜底）全部保留；仪表盘资金面板仍**只有**每行单账户刷新（「每行一个刷新图标、离线行禁用」不变）。ADR 0055 的 Decision 正文不改（ADR 一经 Accepted 不修改）。

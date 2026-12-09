@@ -62,7 +62,12 @@ function fund(overrides: Partial<TdTradingAccountRow> = {}): TdTradingAccountRow
   }
 }
 
-/** 无资金记录的账户行（has_data:false；字段全 null，契约 rest §2.9.4） */
+/**
+ * 无资金记录账户行（`has_data:false`、资金字段全 null）。
+ *
+ * **历史直查不会返回它**：占位行只属于缺省（实时）口径，历史模式只返回该日有资金行的账户
+ * （契约 rest §2.9.1/§2.9.4）。这里仅作为「服务端形状异常」的防御性渲染夹具，不对应历史语义。
+ */
 function emptyFund(accountId: string): TdTradingAccountRow {
   return {
     account_id: accountId,
@@ -100,10 +105,22 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     vi.useRealTimers()
   })
 
-  it('每账户一行，金额走 formatTdMoney / formatDepositWithdraw；has_data:false 显示占位而不是 0', async () => {
+  it('历史口径每账户一行：金额走 formatTdMoney / formatDepositWithdraw（0 是真实值，不是占位）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
       fund(),
-      emptyFund('acc_b'),
+      // 全零资金行：历史快照里 0 是真实数值，必须显示 0.00 而不是占位「—」
+      fund({
+        account_id: 'acc_b',
+        balance: 0,
+        available: 0,
+        frozen: 0,
+        commission: 0,
+        margin: 0,
+        withdraw_quota: 0,
+        deposit: 0,
+        withdraw: 500,
+        seq: 4,
+      }),
     ]))
     const wrapper = mount(FundsTab, { props: props() })
     await flushPromises()
@@ -118,8 +135,7 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     expect(wrapper.text()).toContain('交易日 2026-10-09')
 
     // 金额口径：2 位小数 + 千分位（纯函数在 tdFundView，组件不另写格式化）
-    const money = rows[0].findAll('.td-fund__col--money').map(cell => cell.text())
-    expect(money).toEqual([
+    expect(rows[0].findAll('.td-fund__col--money').map(cell => cell.text())).toEqual([
       '1,234,567.89',
       '1,000,000.00',
       '2,000.50',
@@ -131,6 +147,26 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     expect(rows[0].find('.td-fund__col--flow').text()).toBe('入 +10,000.00 / 出 -0')
     expect(rows[0].find('.td-fund__col--date').text()).toBe('2026-10-09')
 
+    // 每账户一行：展示名回落 accountMeta（account_name 空则 account_id）
+    expect(rows[1].find('.td-fund__col--account').text()).toBe('乙账户')
+    expect(rows[1].findAll('.td-fund__col--money').map(cell => cell.text()))
+      .toEqual(['0.00', '0.00', '0.00', '0.00', '0.00', '0.00'])
+    expect(rows[1].find('.td-fund__col--flow').text()).toBe('入 +0 / 出 -500.00')
+    wrapper.unmount()
+  })
+
+  it('防御性渲染：历史口径契约不返回 has_data:false 占位行（§2.9.4）；若形状异常也不拿 0 冒充', async () => {
+    // 历史直查只返回该日**有资金行**的账户，不生成占位行（契约 rest §2.9.1/§2.9.4）；
+    // 本用例仅防御服务端形状异常（或未来实时口径复用本组件），**不是**历史语义断言。
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
+      fund(),
+      emptyFund('acc_b'),
+    ]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const rows = wrapper.findAll('.td-fund')
+    expect(rows).toHaveLength(2)
     // has_data:false：整行占位（不把 null 当 0），展示名仍回落 accountMeta → id
     expect(rows[1].find('.td-fund__col--account').text()).toBe('乙账户')
     expect(rows[1].findAll('.td-fund__col--money').map(cell => cell.text()))

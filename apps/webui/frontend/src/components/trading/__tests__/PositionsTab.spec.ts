@@ -198,10 +198,13 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     wrapper.unmount()
   })
 
-  it('跟随 next_cursor 拉完整基线（持仓是绝对态，缺页 = 少持仓）', async () => {
+  it('跟随 next_cursor 拉完整基线：两页都并入（页拼接不丢行），展示保持服务端升序', async () => {
+    // 第 2 页 key 必须**大于**第 1 页最后的 key（契约 rest §2.9.2 游标口径 =
+    // (account_id, instrument_id, direction) 升序），否则断言证明的是本地重排而不是页拼接
     vi.mocked(tdApi.getPositions)
-      .mockResolvedValueOnce(listResponse([position()], { next_cursor: 'c1' }))
-      .mockResolvedValueOnce(listResponse([position({ instrument_id: 'ag2601', seq: 9 })]))
+      .mockResolvedValueOnce(
+        listResponse([position({ instrument_id: 'rb2601' })], { next_cursor: 'c1' }))
+      .mockResolvedValueOnce(listResponse([position({ instrument_id: 'rb2610', seq: 9 })]))
     const wrapper = mount(PositionsTab, { props: LIST_PROPS })
     await flushPromises()
 
@@ -212,9 +215,25 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       date: SELECTED_DAY,
       accounts: undefined,
     })
-    // 合并后按服务端顺序排序：ag2601 < rb2601
+    // (a) 页拼接完整：两页的行都在（缺一页 = 少持仓）
     const instruments = wrapper.findAll('.stub-row .td-position__col--instrument').map(cell => cell.text())
-    expect(instruments).toEqual(['ag2601', 'rb2601'])
+    expect(instruments).toEqual(['rb2601', 'rb2610'])
+    wrapper.unmount()
+  })
+
+  it('本地合并：同业务键重复行按 seq 大者胜（防御服务端分页重叠/重复行）', async () => {
+    // 历史端点按契约不该返回重复业务键；这里构造同键不同 seq 的两行，证明合并不静默产生双行
+    // 也不是先到者胜——与列表工厂「同键 seq 大者胜」同一口径。
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
+      position({ volume: 5, seq: 3 }),
+      position({ volume: 7, seq: 5 }),
+    ]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // (b) 去重：同 (account, instrument, direction) 只保留一行，且取 seq 更大的版本
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    expect(wrapper.find('.stub-row .td-position__col--volume').text()).toBe('7')
     wrapper.unmount()
   })
 })

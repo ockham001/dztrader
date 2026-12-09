@@ -164,6 +164,11 @@ std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
 
 }  // namespace
 
+bool TdCtrl::write_channel_ready() const {
+    // §2.9.11 写通道可用性的唯一谓词：装配（非空）与就绪（底层 writer 已打开）缺一不可。
+    return shm_writer_ != nullptr && shm_writer_->is_ready();
+}
+
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,
                                                                     std::string_view action,
                                                                     const std::string& account_id) {
@@ -188,8 +193,7 @@ drogon::HttpResponsePtr TdCtrl::check_account_online(std::string_view account_id
     const auto online = domain_->online_accounts();
     const bool account_online = std::find(online.begin(), online.end(), account_id) != online.end();
     const auto guard = evaluate_td_account_online_guard(
-        registry_.get(), process_mirror_.get(), account_id, account_online,
-        shm_writer_ != nullptr && shm_writer_->is_ready());
+        registry_.get(), process_mirror_.get(), account_id, account_online, write_channel_ready());
     return account_online_guard_error_response(guard, action, std::string(account_id));
 }
 
@@ -467,12 +471,14 @@ void TdCtrl::refresh_all_trading_accounts(
         callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
         return;
     }
-    if (!shm_writer_ || !shm_writer_->is_ready()) {
-        // 写通道不可用（未装配，或已装配但底层未就绪）→ 503：未装配与未就绪同属契约
-        // §2.9.11 全部账户入口预检 3 的「写通道不可用」（`shm writer not available`），
-        // 与单账户入口经账户在线守卫的判定一致；不降级为「一帧不写但 200」。
+    if (!write_channel_ready()) {
+        // 写通道不可用（未装配，或已装配但底层未就绪）→ 503：错误体复用 §2.9.11 写通道
+        // 不可用的唯一映射（与单账户入口经在线守卫的 `ChannelUnavailable` 同源），不降级为
+        // 「一帧不写但 200」。
+        const auto channel_error =
+            td_account_online_guard_error(TdAccountOnlineGuard::ChannelUnavailable);
         SPDLOG_ERROR("td refresh all trading accounts rejected: shm writer not available");
-        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        callback(error_response(channel_error->status, std::string(channel_error->error)));
         return;
     }
     // 写帧对象 = dzweb 在线（Ready）集合（契约 §2.9.11 全部账户入口预检 2）：在线即代表网关
@@ -504,15 +510,18 @@ void TdCtrl::refresh_all_trading_accounts(
     }
     // 写通道就绪时的真·写帧失败防御分支：在线集合非空但全部写帧失败 → 503 `shm write
     // failed`（一帧也没生效，契约 §2.9.11 全部账户入口预检 3 的另一半）。未就绪已在上面
-    // 拦掉，因此正常路径几乎不可达，保留以防 writer 在就绪检查与写帧之间失效。在线集合为空
-    // 是正常状态（没有要刷新的账户）→ 200 requested:0。
+    // 拦掉，因此正常路径几乎不可达，保留以防 writer 在就绪检查与写帧之间失效。防御分支：
+    // 就绪通道上的写帧失败在单测里不可确定性构造，故本分支无用例覆盖，行为由契约 §2.9.11
+    // 规定。在线集合为空是正常状态（没有要刷新的账户）→ 200 requested:0。
     if (!online.empty() && requested == 0) {
         SPDLOG_ERROR("td refresh all trading accounts dispatch failed | online={}", online.size());
         callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
         return;
     }
     nlohmann::json body{{"ok", true}, {"requested", requested}, {"skipped", skipped}};
-    // `failed` 只在部分写帧失败时出现（全部成功不带该键，契约 §2.9.11 响应节）。
+    // `failed` 只在部分写帧失败时出现（全部成功不带该键，契约 §2.9.11 响应节）。防御分支：
+    // `write_td_refresh_req` 非虚、就绪通道上的写帧失败在单测里不可确定性构造，故
+    // 「部分失败 200+failed」无用例覆盖，行为由契约 §2.9.11 规定。
     if (failed > 0) {
         body["failed"] = failed;
     }
@@ -710,8 +719,8 @@ void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
         callback(err);
         return;
     }
-    // 预检 5：写通道（与写帧失败分开，语义同 §2.9.13）。
-    if (!shm_writer_ || !shm_writer_->is_ready()) {
+    // 预检 5：写通道（与写帧失败分开，语义同 §2.9.13；就绪谓词与其余写端点单源）。
+    if (!write_channel_ready()) {
         callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
         return;
     }
