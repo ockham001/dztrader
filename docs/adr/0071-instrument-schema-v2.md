@@ -129,8 +129,8 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 决策 6 的「**种子**」句分两层理解：
 
 - **函数层契约不变**：直接调用 `seed_trading_sessions()`（`libs/marketstore/include/dztrader/marketstore/trading_sessions.h`）仍「只补缺失的 key」——已存在的 `key` 一律不动、用户手工改的行优先。当前仓库内只有新库首次建库路径（`libs/marketstore/src/market_db.cpp`）与直接调用它的测试走这条契约。
-- **建库门面已变**：master 启动期的 `ensure_market_db()` 在版本一致时逐表判定——四张表（`instruments` + 三张小节表）齐全即**零写入**（不开写连接、不写 `user_version`，WAL 不增长）；缺哪张只建哪张、只播该表的种子（新表必为空，按全量播种）；`instruments` 自愈建表但**不播种**（它是 td 全量同步写入的数据表，不是种子表）。
+- **建库门面已变**：master 启动期的 `ensure_market_db()` 在版本一致时逐表判定——四张表（`instruments` + 三张小节表）齐全即**零写入**（不开写连接、不写 `user_version`，WAL 不增长）；缺哪张只建哪张、只播该表的种子（新表必为空，按全量播种）；`instruments` 自愈建表但**不播种**（它是 td 全量同步写入的数据表，不是种子表）。自愈新建表另走 `create_and_seed_trading_sessions()`（建表 + 播种同一事务），不经过上面的函数层契约。
 - **后果**：同版本既有库不再有任何补种路径——用户手工删掉的小节行**不会**在下次启动复活；只有整张表缺失才重建并重新播种，「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口。
 - **新增 / 变更内置种子 key 必须随 `kMarketSchemaVersion` 一起发布**（旧库按既有改名重建策略全量播种），同版本既有库不会自动补齐。
 
-依据：测试 `CompleteDbRepeatStartIsZeroWrite`、`MissingSingleSessionTableIsRebuiltAndSeededAlone`、`ExistingDbKeepsUserEditsAndDoesNotResurrectDeletedRows`（`libs/marketstore/tests/market_db_test.cpp`）。
+依据：测试 `CompleteDbRepeatStartIsZeroWrite`、`MissingSingleSessionTableIsRebuiltAndSeededAlone`、`MissingInstrumentsTableInCurrentVersionDbIsSelfHealed`、`ExistingDbKeepsUserEditsAndDoesNotResurrectDeletedRows`（`libs/marketstore/tests/market_db_test.cpp`）。
