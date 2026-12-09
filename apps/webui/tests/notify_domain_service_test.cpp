@@ -43,12 +43,17 @@ public:
 nlohmann::json make_payload(std::string_view source,
                             std::string_view level,
                             std::string_view message,
-                            int64_t ts) {
-    return nlohmann::json{{"source", source},
-                          {"level", level},
-                          {"message", message},
-                          {"timestamp", ts},
-                          {"popup", false}};
+                            int64_t ts,
+                            std::string_view account_id = {}) {
+    nlohmann::json payload = {{"source", source},
+                              {"level", level},
+                              {"message", message},
+                              {"timestamp", ts},
+                              {"popup", false}};
+    if (!account_id.empty()) {
+        payload["account_id"] = account_id;  // 可选账户维度（契约 notify-ui）
+    }
+    return payload;
 }
 
 TEST(NotifyDomainServiceTest, BroadcastsNotifyUiTypeWithEmptyInstanceId) {
@@ -104,6 +109,44 @@ TEST(NotifyDomainServiceTest, DifferentLevelsAreNotFolded) {
 
     // 指纹含 level：两个级别是两条不同事件（ADR 0060 决策 2 的直接后果）
     ASSERT_EQ(cache.get_all().size(), 2U);
+}
+
+// ADR 0080 决策 7 的服务层回归：两个不同 account_id 的「登录成功」都进缓存、都广播，
+// 不因文本归一化同形而被折叠成一条（前端消息中心应是两条独立记录）。
+TEST(NotifyDomainServiceTest, DifferentAccountIdsBothCachedAndBroadcast) {
+    NotifyCache cache(100, 600);
+    FakeBroadcaster ws;
+    NotifyDomainService svc(cache, ws);
+
+    svc.on_notify_ui(
+        make_payload("dztd_ctp", "info", "账户 960390088 登录成功", 1000, "960390088"));
+    svc.on_notify_ui(
+        make_payload("dztd_ctp", "info", "账户 960390116 登录成功", 1010, "960390116"));
+
+    ASSERT_EQ(cache.get_all().size(), 2U);
+    ASSERT_EQ(ws.messages.size(), 2U);
+    EXPECT_EQ(ws.messages[0].data.value("account_id", ""), "960390088");
+    EXPECT_EQ(ws.messages[1].data.value("account_id", ""), "960390116");
+    EXPECT_EQ(ws.messages[0].data.value("count", 0), 1);
+    EXPECT_EQ(ws.messages[1].data.value("count", 0), 1);
+}
+
+// 折叠后的广播必须保留 account_id：前端就地更新已有条目时靠它对齐 identity，
+// 丢了它会在同文案不同账户之间串条。
+TEST(NotifyDomainServiceTest, FoldedBroadcastKeepsAccountId) {
+    NotifyCache cache(100, 600);
+    FakeBroadcaster ws;
+    NotifyDomainService svc(cache, ws);
+
+    svc.on_notify_ui(
+        make_payload("dztd_ctp", "info", "账户 960390088 查询到 11 个合约", 1000, "960390088"));
+    svc.on_notify_ui(
+        make_payload("dztd_ctp", "info", "账户 960390088 查询到 12 个合约", 1010, "960390088"));
+
+    ASSERT_EQ(cache.get_all().size(), 1U);
+    ASSERT_EQ(ws.messages.size(), 2U);
+    EXPECT_EQ(ws.messages[1].data.value("count", 0), 2);
+    EXPECT_EQ(ws.messages[1].data.value("account_id", ""), "960390088");
 }
 
 TEST(NotifyDomainServiceTest, ForwardingLogIsNotWarnOrError) {

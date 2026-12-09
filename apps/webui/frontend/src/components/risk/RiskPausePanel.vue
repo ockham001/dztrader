@@ -58,13 +58,13 @@ async function togglePaused(row: TdAccountRow): Promise<void> {
   if (!canWrite.value || !row.gatewayRunning || accounts.accountPending(row.account_id)) return
   const wasPaused = row.tradingPaused
   const result = await accounts.setTradingPaused(row.account_id, !wasPaused)
-  toastTradingPausedResult(toast, result, wasPaused)
+  toastTradingPausedResult(toast, result)
 }
 
 async function forceLogout(row: TdAccountRow): Promise<void> {
   if (!canWrite.value) return
   const result = await accounts.logout(row.account_id)
-  toastTdLogoutResult(toast, result, accounts.displayName(row.account_id))
+  toastTdLogoutResult(toast, result)
 }
 </script>
 

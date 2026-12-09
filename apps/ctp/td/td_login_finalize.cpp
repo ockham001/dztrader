@@ -1,8 +1,6 @@
 #include "td/td_login_finalize.h"
 
-#include <format>
 #include <future>
-#include <string>
 
 #include <spdlog/spdlog.h>
 
@@ -16,11 +14,14 @@ FlushBarrierResult run_flush_barrier(const FlushWaitFn& wait_flushed,
         return FlushBarrierResult::Committed;
     }
     // 超时放行 Ready (ADR 0042 §5): 持久化降级不得阻塞交易, 只发分级 ERROR 通知.
-    const std::string message = std::format(
-        "persist flush timeout during login, proceeding to ready | account={}", account_id);
-    SPDLOG_ERROR("{}", message);
+    // 日志与通知正文**分开**：日志保持英文 `prose | k=v`；通知正文会进常驻 toast，必须是
+    // 中文纯 prose、不得内嵌 `| k=v`（review-checklist §2.6 / ADR 0080 决策 3）。
+    // 正文不再带账户号：会话的 notify 回调已把 account_id 写进 payload（ADR 0080 决策 7）。
+    SPDLOG_ERROR("persist flush timeout during login, proceeding to ready | account={}",
+                 account_id);
     if (notify) {
-        notify(DZ_NOTIFY_ERROR, message, true);
+        notify(DZ_NOTIFY_ERROR,
+               "登录收尾：持久化数据 flush 超时，已继续进入就绪（数据可能稍后补齐）", true);
     }
     return FlushBarrierResult::TimedOut;
 }

@@ -2405,6 +2405,126 @@ TEST_F(TdPositionLifecycleTest, LastErrorSurvivesDisconnectForReview) {
 }
 
 // ============================================================================
+// ADR 0080 决策 5/6：登录成功与合约查询条数进消息中心（INFO, 不打扰）
+//
+// 这两条是「业务事件进消息中心」的首个非错误类实例，也是本票唯一「接上被丢弃的状态机
+// 返回值」的改动 —— 判据必须落在真会话的完整登录链上，而不是纯函数替身：
+// - 「登录成功」只发一条，且收尾转 Ready 时**不再**单独发「交易就绪」（合并口径）；
+// - 文案用展示名（account_name trim 后优先，空回落 account_id）；
+// - 「查询到 N 个合约」的 N 取自内存合约表；文案不承诺「已写入」（sync_instruments
+//   默认 false 时只查不落库）。
+// ============================================================================
+
+TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) {
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    session_->set_query_clock([&fake_now]() { return fake_now; });
+
+    // 展示名带首尾空白：正文必须用 trim 后的名字（ADR 0056 决策 3/4）。
+    session_->set_account_display_name("  主力账户\t");
+
+    // 登录日装载要读交易库（ADR 0045 决策 5）：不注入会在登录成功前判 day_load_failed。
+    SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+    db.exec("PRAGMA busy_timeout=5000");
+    session_->set_read_db_provider([&db]() -> SQLite::Database* { return &db; });
+
+    int settlement_request_id = -1;
+    session_->set_settlement_send_hook(
+        [&settlement_request_id](CThostFtdcSettlementInfoConfirmField&, int request_id) {
+            settlement_request_id = request_id;
+            return 0;
+        });
+    int instrument_request_id = -1;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
+    int position_request_id = -1;
+    session_->set_position_query_send_hook(
+        [&position_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
+            position_request_id = request_id;
+            return 0;
+        });
+    int account_request_id = -1;
+    session_->set_trading_account_send_hook(
+        [&account_request_id](CThostFtdcQryTradingAccountField&, int request_id) {
+            account_request_id = request_id;
+            return 0;
+        });
+
+    session_->set_login_send_hook([](CThostFtdcReqUserLoginField&, int) { return 0; });
+    session_->advance_login_chain_for_test(TdState::Authenticated);
+    session_->request_login_for_test();
+    ASSERT_EQ(session_->state(), TdState::LoggingIn);
+
+    OnRspTdUserLoginField login{};
+    CThostFtdcRspUserLoginField login_ok{};
+    std::strcpy(login_ok.TradingDay, kTradingDayText);
+    std::strcpy(login_ok.LoginTime, "09:00:00");
+    login.rsp_user_login = login_ok;
+    CThostFtdcRspInfoField ok_info{};
+    ok_info.ErrorID = 0;
+    login.rsp_info = ok_info;
+    login.days_since_epoch = kDay;
+    session_->on_rsp_user_login(login);
+
+    // 登录成功 = 第一条消息，且此刻只有这一条。
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_EQ(notifications_.size(), 1u) << "login success must be exactly one message";
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_.front().message, "账户 主力账户 登录成功")
+        << "display name must be account_name (trimmed) when set";
+    EXPECT_FALSE(notifications_.front().popup)
+        << "login success is a business event: message center only (ADR 0080 decision 5)";
+    ASSERT_GT(settlement_request_id, 0) << "premise: the settlement confirm must be sent";
+
+    OnRspSettlementInfoConfirmField settlement{};
+    settlement.rsp_info = ok_info;
+    settlement.request_id = settlement_request_id;
+    session_->on_rsp_settlement_confirm(settlement);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+    ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must be sent";
+
+    // is_last 收口行**必须携带合约数据**（`is_last && !instrument` 是失败形态之一）。
+    // 前推假时钟越过查询闸门最小间隔，让 is_last 后发起的持仓查询立即发出（不排定时器）。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInstrumentField instrument_last =
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id);
+    instrument_last.is_last = true;
+    instrument_last.rsp_info = ok_info;
+    session_->on_rsp_qry_instrument(instrument_last);
+    ASSERT_GT(position_request_id, 0) << "premise: the position query must be sent after is_last";
+
+    // 合约查询收口 INFO：N = 内存合约表条数（本用例 1 条）；不承诺「已写入」。
+    ASSERT_EQ(notifications_.size(), 2u);
+    EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[1].message, "账户 主力账户 查询到 1 个合约");
+    EXPECT_EQ(notifications_[1].message.find("已写入"), std::string::npos)
+        << notifications_[1].message;
+    EXPECT_FALSE(notifications_[1].popup);
+
+    // 持仓 → 资金查询收尾：整条链在无柜台环境真实走到 Ready。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInvestorPositionField position =
+        position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true);
+    position.request_id = position_request_id;
+    session_->on_rsp_qry_investor_position(position);
+    ASSERT_GT(account_request_id, 0) << "premise: the account query must be sent";
+    session_->on_rsp_qry_trading_account(
+        trading_account_row(/*is_last=*/true, 100000.0, 85000.0, account_request_id));
+
+    // 收尾链走完：Ready 已翻转，但**没有**第二条「交易就绪」——登录成功与就绪合并为一条。
+    ASSERT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), 2u)
+        << "the ready transition must not emit a second, near-duplicate INFO";
+    for (const auto& note : notifications_) {
+        EXPECT_EQ(note.level, DZ_NOTIFY_INFO);
+        EXPECT_FALSE(note.popup);
+        EXPECT_EQ(note.message.find("交易就绪"), std::string::npos) << note.message;
+    }
+}
+
+// ============================================================================
 // AC(#522 决策 1 / #539 B3): 柜台拒单进消息中心（4 路接线）
 //
 // #522 把 CTP 拒单接入 DZ_FRAME_NOTIFY_UI，但当时**一条单测都没有**（`git grep
@@ -2418,8 +2538,10 @@ TEST_F(TdPositionLifecycleTest, LastErrorSurvivesDisconnectForReview) {
 //   4. on_err_rtn_order_action    撤单被拒（错误回报）
 //
 // 断言口径: 级别 **WARN**（单笔拒单不是系统故障）、`popup=false`（**不常驻**——策略试探/
-// 套利会高频触发同类拒单，常驻会把界面堆满）。正文用纯 prose + 关键字段（合约/错误码），
-// 不带日志 `| k=v`。
+// 套利会高频触发同类拒单，常驻会把界面堆满）。ADR 0080 决策 3 起 popup 是「是否出常驻
+// toast」的唯一判据：下面四路都是**普通**拒单（错误码/文本均不属「资金不足」），因此必须
+// 只进消息中心；「资金不足」类拒单的 `popup=true` 由紧随其后的两条用例钉住。正文用纯
+// prose + 关键字段（合约/错误码），不带日志 `| k=v`。
 //
 // 驱动方式（两条路径的入口条件不同，不要混为一谈）:
 // - **下单被拒的两路**（1/2）先按 OrderRef 查本地单，查不到就 return（既不写回报也不通知）。
@@ -2486,12 +2608,14 @@ TEST_F(TdPositionLifecycleTest, RejectedOrderInsertNotifiesAsNonPersistentWarn) 
 
 TEST_F(TdPositionLifecycleTest, RejectedErrRtnOrderInsertNotifiesAsNonPersistentWarn) {
     // 路径 2: OnErrRtnOrderInsert（交易所拒单，设计 §11.1）。
+    // 错误码刻意取 16（非资金不足）：31 = CTP INSUFFICIENT_MONEY 属 ADR 0080 决策 3 的
+    // toast 白名单，用 31 会把「普通拒单不常驻」的断言引到资金不足那一支上去。
     constexpr const char* kOrderRef = "000000000043";
     session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/43);
 
     OnErrRtnOrderInsertField f{};
     f.input_order = rejected_input_order("ag2602", kOrderRef);
-    f.rsp_info = rsp_error(31, "exchange rejected");
+    f.rsp_info = rsp_error(16, "exchange rejected");
     f.account_id = "acc1";
     session_->on_err_rtn_order_insert(f);
     // #581 起父单聚合行在轮末 flush 时才落库（同轮合并推帧）。
@@ -2559,6 +2683,76 @@ TEST_F(TdPositionLifecycleTest, UnknownOrderRefRejectionIsNotNotified) {
 
     EXPECT_TRUE(notifications_.empty()) << "unmapped OrderRef is not a local order";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 0);
+}
+
+// ============================================================================
+// ADR 0080 决策 3：柜台「资金不足」类拒单是 toast 白名单唯一的新增项
+//
+// popup 语义收紧为「是否出常驻 toast」后，拒单不再一律不常驻：资金不足必须打断操作员
+// （否则他会以为单已经下出去了）。判据 = CTP 错误码 31（INSUFFICIENT_MONEY）**或**原因
+// 文本含「资金不足」——交易所拒单可能不复用 CTP 码、只给文本，因此两条判据都要在真会话
+// 路径上验一遍。白名单外的拒单仍 popup=false（上面四路与下面第二条）。
+// ============================================================================
+
+TEST_F(TdPositionLifecycleTest, InsufficientFundsOrderRejectPopups) {
+    // 路径 1（OnRspOrderInsert）+ 错误码 31 → 常驻 toast。
+    constexpr const char* kOrderRef = "000000000046";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/46);
+
+    OnRspOrderInsertField f{};
+    f.input_order = rejected_input_order("cu2412", kOrderRef);
+    f.rsp_info = rsp_error(31, "CTP:资金不足");
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(notifications_.front().popup)
+        << "insufficient-money rejections must interrupt (ADR 0080 decision 3)";
+    EXPECT_NE(notifications_.front().message.find("下单被拒"), std::string::npos)
+        << notifications_.front().message;
+}
+
+TEST_F(TdPositionLifecycleTest, InsufficientFundsRejectByMessageTextPopups) {
+    // 路径 2（OnErrRtnOrderInsert）+ 非 31 错误码，但原因文本含「资金不足」→ 同样 toast。
+    // 这一条钉的是判据的「或」：只判 31 的实现会在这里红（交易所拒单常只给文本）。
+    constexpr const char* kOrderRef = "000000000047";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/47);
+
+    OnErrRtnOrderInsertField f{};
+    f.input_order = rejected_input_order("ag2602", kOrderRef);
+    f.rsp_info = rsp_error(16, "CTP:资金不足");
+    f.account_id = "acc1";
+    session_->on_err_rtn_order_insert(f);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
+    EXPECT_TRUE(notifications_.front().popup)
+        << "the funds-insufficiency text alone must trigger the toast (exchange may not reuse 31)";
+}
+
+TEST_F(TdPositionLifecycleTest, OrdinaryOrderRejectStaysNonPopup) {
+    // 反向自证：同一条路径、非 31 且文本不含「资金不足」→ 只进消息中心（不打扰）。
+    // 与上两条构成 popup 判据的两向断言，避免「凡拒单都 toast」的弱实现混过去。
+    constexpr const char* kOrderRef = "000000000048";
+    session_->seed_order_ref_for_test(kOrderRef, /*order_id=*/48);
+
+    OnRspOrderInsertField f{};
+    f.input_order = rejected_input_order("cu2412", kOrderRef);
+    f.rsp_info = rsp_error(16, "exchange rejected");
+    f.account_id = "acc1";
+    session_->on_rsp_order_insert(f);
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(notifications_.front().popup)
+        << "ordinary rejections must not pop up (high-frequency, ADR 0080 decision 3)";
 }
 
 // ============================================================================

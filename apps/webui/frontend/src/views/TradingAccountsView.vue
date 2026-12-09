@@ -125,8 +125,8 @@ async function confirmAdd(): Promise<void> {
   try {
     const result = await store.addGateway(addTargetName.value, addTargetDisplayName.value)
     if (result.ok) {
+      // 成功不弹本地 toast（ADR 0080 决策 4）；失败/忙/超时一律走 addError 行内说明
       addOpen.value = false
-      toast.success(`已提交添加请求：${addTargetName.value}`)
       void store.refreshAvailableGateways()
       return
     }

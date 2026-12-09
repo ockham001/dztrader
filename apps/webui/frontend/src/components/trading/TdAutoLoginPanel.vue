@@ -19,7 +19,6 @@ import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import TimePicker from '@/components/shared/TimePicker.vue'
 import { useFieldId } from '@/composables/useFieldId'
-import { useToastStore } from '@/stores/toast'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import type { TdAutoLoginSchedule } from '@/api/tdGateways'
 
@@ -31,7 +30,6 @@ const props = defineProps<{
 }>()
 
 const store = useTdAccountsStore()
-const toast = useToastStore()
 const fieldId = useFieldId()
 
 const view = computed(() => store.autoLogins[props.gateway])
@@ -74,8 +72,8 @@ async function submit(
     enabled: enabledNext,
     schedules: schedulesNext,
   })
-  // 超时由 usePending 统一 toast；HTTP 失败才由这里出文案，避免双 toast（与 md 侧同口径）
-  if (!ok && store.error) toast.error(store.error)
+  // 超时由 usePending 统一 toast；成功不弹本地 toast（ADR 0080 决策 4），
+  // HTTP 失败写 store.error，由页面统一 error toast 承载（单一失败出口，不在此重复弹）
   return ok
 }
 
@@ -97,12 +95,10 @@ async function removeSchedule(sch: TdAutoLoginSchedule): Promise<void> {
   const next = schedules.value.filter(
     (s) => !(s.login_time === sch.login_time && s.logout_time === sch.logout_time),
   )
-  const ok = await submit(next, enabled.value)
+  await submit(next, enabled.value)
   // 契约 auto-login：`schedules: []` 的语义是**回落到网关内置默认排程**，不是清空。
-  // 删掉最后一条后列表会「自己长回来」——不给提示会被误认为保存失败（#530 M4）。
-  if (ok && next.length === 0) {
-    toast.info('已清空自定义时段：网关会回落到内置默认排程')
-  }
+  // 删掉最后一条后列表会「自己长回来」——由模板的空态文案（td-auto-login-empty）
+  // 说明「使用网关内置默认排程」（#530 M4），不再用成功 toast 打断（ADR 0080 决策 4）。
 }
 
 async function toggleEnabled(): Promise<void> {

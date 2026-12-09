@@ -71,8 +71,9 @@
         "level": { "type": "string", "enum": ["info", "warning", "error"], "description": "通知级别" },
         "message": { "type": "string", "description": "通知正文" },
         "timestamp": { "type": "integer", "description": "Unix 秒级时间戳" },
-        "popup": { "type": "boolean", "description": "是否常驻呈现（不自动消失，不阻断操作）" },
-        "count": { "type": "integer", "description": "同一事件被去重折叠的次数；1 表示未折叠（dzweb 填，契约 notify-ui）" }
+        "popup": { "type": "boolean", "description": "是否出常驻 toast（呈现面唯一判据；false 只进消息中心，不弹 toast）" },
+        "count": { "type": "integer", "description": "同一事件被去重折叠的次数；1 表示未折叠（dzweb 填，契约 notify-ui）" },
+        "account_id": { "type": "string", "description": "账户 ID（可选，仅账户相关通知携带；参与 dzweb 折叠指纹，缺省表示与账户无关）" }
       }
     },
     "BrokerFrontend": {

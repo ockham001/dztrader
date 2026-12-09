@@ -1,5 +1,6 @@
-// App.vue 的通知呈现（ADR 0060 决策 3）
-// 覆盖：popup=true 走**常驻 toast**（不自动消失），且**不再渲染**全屏遮罩弹窗。
+// App.vue 的通知呈现（ADR 0060 决策 3 / ADR 0080 决策 1/2）
+// 覆盖：popup=true 走**常驻 toast**（不自动消失）且**不再渲染**全屏遮罩弹窗；
+// popup=false 只进消息中心（items），**不出任何 toast**（含不排自动消失定时器）。
 // 原先的 alertdialog + 焦点陷阱 + 滚动锁实现随遮罩弹窗一并删除——它阻挡行情/持仓，
 // 与盯盘场景冲突；焦点口径改由 ToastContainer 的普通可关闭卡片承担。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
@@ -77,15 +78,21 @@ describe('App 通知呈现（ADR 0060）', () => {
     expect(toast.items[0].timer).toBeNull()
   })
 
-  it('popup=false 的 error 按分级时长自动消失（10s）', async () => {
+  // ADR 0080 决策 2：popup 是 toast 的唯一判据——false 连自动消失的分级 toast 都不出。
+  // 分级时长（error 10s 等）仍在 toast store 里供其它业务 toast 使用，由 toast.spec 覆盖，
+  // 本 app 层不再断言时长。
+  it('popup=false 只进消息中心、不出 toast', async () => {
     const notify = useNotifyStore()
     const toast = useToastStore()
     wrapper = mount(App, { global: { stubs }, attachTo: document.body })
     notify.push('下单被拒', 'dztd_ctp', 'error', false)
+    notify.push('磁盘空间不足', 'dzsysmon', 'warning', false)
+    notify.push('登录成功', 'dztd_ctp', 'info', false)
     await flushPromises()
-    expect(toast.items).toHaveLength(1)
-    expect(toast.items[0].duration).toBe(10000)
-    expect(toast.items[0].timer).not.toBeNull()
+    expect(toast.items).toHaveLength(0)
+    expect(toast.queue).toHaveLength(0)
+    expect(notify.items).toHaveLength(3)
+    expect(notify.unreadCount).toBe(3)
   })
 
   // #539 M2：原断言只查 `.popup-overlay` 不存在，而这个元素在 ADR 0060 决策 3 里已被**整段删除**

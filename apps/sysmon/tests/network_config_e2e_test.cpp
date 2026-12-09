@@ -336,7 +336,8 @@ TEST_F(NetworkConfigE2ETest, SetConfigPushesSnapshotImmediately) {
 }
 
 // 契约 sysmon §3.3 四件套：非法 patch 被拒绝时旧值不变（内存镜像回滚）、记日志、
-// `NOTIFY_UI` error+popup、回推全量旧值，且失败**不**触发 §4 触发 4 的立即快照。
+// `NOTIFY_UI` error（ADR 0080 决策 2 起默认只进消息中心、不 toast）、回推全量旧值，
+// 且失败**不**触发 §4 触发 4 的立即快照。
 TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapshot) {
     start_child();
     ASSERT_TRUE(wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 15s).has_value());
@@ -347,13 +348,14 @@ TEST_F(NetworkConfigE2ETest, RejectedPatchNotifiesRollsBackAndDoesNotPushSnapsho
     // hide_virtual 必须是 bool：给字符串 → SysmonConfig::validate 拒绝。
     ASSERT_TRUE(send_set_config({{"network", {{"hide_virtual", "yes"}}}}));
 
-    // 四件套之一：error 级通知 + popup=true。配置失败是需要人处理的真故障，与资源越限的
-    // 「只写日志、不弹窗」（ADR 0034）正好相反。
+    // 四件套之一：error 级通知 + **不弹窗**（ADR 0080 决策 2 起 popup 默认 false）。
+    // 资源越限「只写日志、不弹窗」（ADR 0034）与配置失败现在同属「不打断盯盘」一侧，
+    // 区别只剩通知本身必发（消息中心必达面）。
     const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s);
     ASSERT_TRUE(notify.has_value()) << "a rejected SET must notify the ui";
     EXPECT_EQ(notify->value("source", std::string()), "dzsysmon");
     EXPECT_EQ(notify->value("level", std::string()), "error");
-    EXPECT_TRUE(notify->value("popup", false));
+    EXPECT_FALSE(notify->value("popup", true));
     // 通知必须能归因到本次配置失败，而不是任意一条 dzsysmon error（否则断言对别的故障也成立）。
     const std::string body = notify->value("message", std::string());
     EXPECT_NE(body.find("监控配置未能生效"), std::string::npos);

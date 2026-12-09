@@ -13,8 +13,10 @@ namespace dztrader::platform {
 /// payload）。
 ///
 /// 无状态（source/writer 除外），fire-and-forget：内部吞异常并 spdlog::error。
-/// 便捷方法 error/warn/info 按级别预设 popup 默认值（ERROR 弹窗，WARN/INFO 不弹窗），
-/// 调用方可显式传 popup 覆盖。
+/// `error` / `warn` / `info` 三个便捷方法的 `popup` 默认值**统一为 false**（ADR 0080 决策 2）：
+/// 所有通知都进消息中心（必达面），只有产生侧显式传 `popup=true` 才额外出常驻 toast
+/// （可选增强面）。白名单由调用点显式声明——当前只有登录链失败 7 处与柜台「资金不足」类拒单
+/// （ADR 0080 决策 3）。
 class NotifyUi {
 public:
     /// @param source 通知来源（进程名/策略 ID），填入 payload 的 source 字段
@@ -30,20 +32,26 @@ public:
     NotifyUi& operator=(NotifyUi&&) = delete;
     ~NotifyUi() = default;
 
-    /// 通用发送。popup 默认 false
-    void notify(DzNotifyLevel level, std::string msg, bool popup = false);
+    /// 通用发送。popup 默认 false（只进消息中心，不出 toast）
+    /// @param account_id 可选账户维度（契约 notify-ui 的可选 payload 字段）。非空时写入
+    ///        payload，参与 dzweb 折叠指纹——不同账户的同类消息不被折叠成一条（ADR 0080
+    ///        决策 7）。
+    void notify(DzNotifyLevel level,
+                std::string msg,
+                bool popup = false,
+                std::string account_id = {});
 
-    /// 错误通知。popup 默认 true（打断用户）
-    void error(std::string msg, bool popup = true) {
-        notify(DZ_NOTIFY_ERROR, std::move(msg), popup);
+    /// 错误通知。popup 默认 false（只进消息中心）；仅 ADR 0080 白名单站点显式传 true。
+    void error(std::string msg, bool popup = false, std::string account_id = {}) {
+        notify(DZ_NOTIFY_ERROR, std::move(msg), popup, std::move(account_id));
     }
-    /// 警告通知。popup 默认 false
-    void warn(std::string msg, bool popup = false) {
-        notify(DZ_NOTIFY_WARN, std::move(msg), popup);
+    /// 警告通知。popup 默认 false（只进消息中心）；仅 ADR 0080 白名单站点显式传 true。
+    void warn(std::string msg, bool popup = false, std::string account_id = {}) {
+        notify(DZ_NOTIFY_WARN, std::move(msg), popup, std::move(account_id));
     }
-    /// 信息通知。popup 默认 false
-    void info(std::string msg, bool popup = false) {
-        notify(DZ_NOTIFY_INFO, std::move(msg), popup);
+    /// 信息通知。popup 默认 false（只进消息中心）；仅 ADR 0080 白名单站点显式传 true。
+    void info(std::string msg, bool popup = false, std::string account_id = {}) {
+        notify(DZ_NOTIFY_INFO, std::move(msg), popup, std::move(account_id));
     }
 
 private:

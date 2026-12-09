@@ -707,12 +707,13 @@ TEST_F(ConfigE2ETest, RuntimeHistoryEnableFailureNotifiesAndKeepsRealtime) {
     ASSERT_TRUE(config.has_value());
     EXPECT_EQ((*config)["history"]["enabled"], true);
 
-    // 错误通知（四件套之一）：trigger 级 error + popup。
+    // 错误通知（四件套之一）：error 级 + **不弹窗**（ADR 0080 决策 2 起 popup 默认 false：
+    // 运行期历史降级只需进消息中心，不必打断盯盘）。通知本身仍必发。
     const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 5s);
     ASSERT_TRUE(notify.has_value()) << "history open failure must notify the ui";
     EXPECT_EQ(notify->value("source", std::string()), "dzsysmon");
     EXPECT_EQ(notify->value("level", std::string()), "error");
-    EXPECT_TRUE(notify->value("popup", false));
+    EXPECT_FALSE(notify->value("popup", true));
 
     // 实时链路继续：SET 成功后仍立即推送一帧合法快照。
     const auto snapshot = wait_for_frame(DZ_FRAME_RTN_SYSMON_SNAPSHOT, 5s);
@@ -851,14 +852,15 @@ TEST_F(ConfigE2ETest, InvalidClockPatchRejectedAndRolledBack) {
     for (const auto& item : rejected) {
         ASSERT_TRUE(send_set_config(item.patch)) << item.label;
 
-        // 四件套之一：error 级通知 + popup，且能归因到本次配置失败。
+        // 四件套之一：error 级通知（ADR 0080 决策 2 起 popup 默认 false = 只进消息中心；
+        // 非法配置 SET 不是需要打断盯盘的故障），且能归因到本次配置失败。
         //
         // 等待预算取 15s：预算只是**上限**（条件等待命中即早退，正常路径不增加墙钟），
         // 而 CI / 与构建并行的机器上帧推送可能被调度延迟数秒（#335 的 flaky 取证）。
         const auto notify = wait_for_frame(DZ_FRAME_NOTIFY_UI, 15s);
         ASSERT_TRUE(notify.has_value()) << "rejected SET must notify the ui: " << item.label;
         EXPECT_EQ(notify->value("level", std::string()), "error") << item.label;
-        EXPECT_TRUE(notify->value("popup", false)) << item.label;
+        EXPECT_FALSE(notify->value("popup", true)) << item.label;
         // 通知必须能归因到本次配置失败，而不是任意一条 dzsysmon error
         // （否则断言对别的故障也成立）。
         const std::string body = notify->value("message", std::string());

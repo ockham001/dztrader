@@ -67,13 +67,15 @@ public:
                 try {
                     self_log_.set_log_config(payload);
                 } catch (const std::exception& e) {
-                    // 契约 log: 失败必须日志 + NOTIFY_UI 错误弹窗；API-only 无 writer 时跳过
+                    // 契约 log / 总则 §8: 失败必须日志 + NOTIFY_UI 错误通知。ADR 0080 起
+                    // 通知默认只进消息中心（不出 toast），且正文必须是纯中文 prose ——
+                    // 异常文本是英文/含字段形态，只留在上面那行日志里。
                     applied = false;
                     SPDLOG_WARN("webui set log config failed | error=\"{}\"", e.what());
                     if (event_writer_) {
                         dztrader::platform::NotifyUi(dztrader::this_process::exe_stem(),
                                                      *event_writer_)
-                            .error(std::string("日志配置更新失败: ") + e.what());
+                            .error("日志配置更新失败，已保留原有配置");
                     }
                 }
                 // 无论成败都回推当前生效值（成功=new，失败=rollback 旧值）

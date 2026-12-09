@@ -28,7 +28,7 @@ const char* notify_level_to_string(DzNotifyLevel level) {
 
 }  // namespace
 
-void NotifyUi::notify(DzNotifyLevel level, std::string msg, bool popup) {
+void NotifyUi::notify(DzNotifyLevel level, std::string msg, bool popup, std::string account_id) {
     try {
         nlohmann::json payload = {
             {"source", source_},
@@ -37,6 +37,11 @@ void NotifyUi::notify(DzNotifyLevel level, std::string msg, bool popup) {
             {"timestamp", std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())},
             {"popup", popup},
         };
+        // 可选字段（契约 notify-ui payload 表）：缺失 = 与账户无关的进程级通知；
+        // 存在时参与 dzweb 折叠指纹，保证两个账户的同类消息不被折叠成一条（ADR 0080 决策 7）。
+        if (!account_id.empty()) {
+            payload["account_id"] = std::move(account_id);
+        }
         if (!shm::write_ext_json(writer_, DZ_FRAME_NOTIFY_UI, payload)) {
             spdlog::error("notify_ui frame write failed | source={}", source_);
             return;

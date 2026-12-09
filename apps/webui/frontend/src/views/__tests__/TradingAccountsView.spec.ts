@@ -371,7 +371,7 @@ describe('TradingAccountsView · 非 Running 与删除 guard（ADR 0053 / 契约
     expect(tdGatewaysApi.remove).toHaveBeenCalledWith('dztd_ctp')
   })
 
-  it('删除成功提示「等待进程配置回报」；卡片由 WS 条目消失移除（不本地伪造）', async () => {
+  it('删除成功不弹本地 toast（ADR 0080 决策 4）；卡片由 WS 条目消失移除（不本地伪造）', async () => {
     registerGateway('dztd_ctp', { displayName: 'CTP 交易接口' })
     mockRegistry([])
     vi.mocked(tdGatewaysApi.remove).mockResolvedValue({ ok: true })
@@ -385,7 +385,8 @@ describe('TradingAccountsView · 非 Running 与删除 guard（ADR 0053 / 契约
     await w.find('[data-test="td-interface-remove-confirm"]').trigger('click')
     await flushPromises()
 
-    expect(successSpy).toHaveBeenCalledWith(expect.stringContaining('已提交移除请求') as unknown as string)
+    // 操作受理回执不属 UI 通知面：成功后不得再弹「已提交移除请求」
+    expect(successSpy).not.toHaveBeenCalled()
     // HTTP 200 不代表已生效：卡片仍在，等 process_config 条目消失
     expect(w.find('[data-test="td-interface-card-dztd_ctp"]').exists()).toBe(true)
 

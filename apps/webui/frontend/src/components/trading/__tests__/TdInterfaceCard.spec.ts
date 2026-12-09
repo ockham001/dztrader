@@ -650,14 +650,12 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
     await flushPromises()
     expect(tdGatewaysApi.remove).not.toHaveBeenCalled()
 
-    // 重新打开并确认 → 发 DELETE，成功后提示已提交
+    // 重新打开并确认 → 发 DELETE；成功不弹本地 toast（ADR 0080 决策 4：操作受理回执不进 toast 面）
     await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     await wrapper.find('[data-test="td-interface-remove-confirm"]').trigger('click')
     await flushPromises()
 
     expect(tdGatewaysApi.remove).toHaveBeenCalledWith('dztd_ctp')
-    expect(successSpy).toHaveBeenCalledWith(expect.stringContaining('已提交移除请求') as unknown as string)
     expect(wrapper.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(false)
   })
 
@@ -932,7 +930,7 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(cells[2].findAll('button')).toHaveLength(0)
   })
 
-  it('启停走 UpdateAccount 的 {enabled}（契约 rest §2.9.7 唯一写端点）并提示等待回报', async () => {
+  it('启停走 UpdateAccount 的 {enabled}（契约 rest §2.9.7 唯一写端点），成功不弹本地 toast', async () => {
     const store = await prepare()
     vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
     const successSpy = vi.spyOn(useToastStore(), 'success')
@@ -942,8 +940,23 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     await flushPromises()
 
     expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { enabled: false })
-    expect(successSpy).toHaveBeenCalledWith(
-      expect.stringContaining('等待交易接口回报配置') as unknown as string)
+    // ADR 0080 决策 4：操作受理回执不属 UI 通知面，成功不再弹 toast
+    expect(successSpy).not.toHaveBeenCalled()
+  })
+
+  // 失败出口收敛：账户写失败由 store.error → 页面统一 error toast 承载，
+  // 组件不再自己弹一条（否则同一条失败在交易账户页弹两遍）。
+  it('账户写失败不弹本地 toast：失败文案走 store.error（页面统一出口）', async () => {
+    const store = await prepare()
+    vi.mocked(tdApi.updateAccount).mockRejectedValue(new Error('boom'))
+    const errorSpy = vi.spyOn(useToastStore(), 'error')
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-toggle-account_001"]').trigger('click')
+    await flushPromises()
+
+    expect(store.error).toBeTruthy()
+    expect(errorSpy).not.toHaveBeenCalled()
   })
 
   // ===== 暂停交易（合规 5.5.1 / #586 / 契约 td-config §2.2）=====
@@ -985,18 +998,23 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(button.text()).toBe('恢复交易')
   })
 
-  it('暂停成功提示说明「撤单不受影响」（这个差异必须讲清，否则会被当成缺陷）', async () => {
+  it('暂停差异「撤单不受影响」由按钮 title 承载（成功 toast 已删，文案不得丢）', async () => {
     // 票面原话：暂停只拦报单、不拦撤单，这个行为差异要在 UI 文案里讲清楚，
-    // 否则验收方可能以为「暂停了还能撤单」是缺陷。
+    // 否则验收方可能以为「暂停了还能撤单」是缺陷。ADR 0080 决策 4 删除成功 toast 后，
+    // 该差异改由暂停按钮的 title 承载（#586）。
     const store = await prepare()
     vi.mocked(tdApi.updateAccount).mockResolvedValue({ ok: true })
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     const { wrapper } = mountCard(store)
 
-    await wrapper.find('[data-test="td-toggle-paused-account_001"]').trigger('click')
+    const button = wrapper.find('[data-test="td-toggle-paused-account_001"]')
+    expect(button.attributes('title')).toContain('撤单不受影响')
+
+    await button.trigger('click')
     await flushPromises()
 
-    expect(successSpy).toHaveBeenCalledWith(expect.stringContaining('撤单不受影响') as unknown as string)
+    expect(tdApi.updateAccount).toHaveBeenCalledWith('account_001', { trading_paused: true })
+    // 成功不再弹本地 toast（含暂停/恢复的「已提交」文案）
+    expect(useToastStore().items).toHaveLength(0)
   })
 
   it('progress 中间态（current < max）登出可点 = 强制中断，登录禁用（ADR 0051）', async () => {
