@@ -9,7 +9,9 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
 1. **判定 flaky 的唯一口径**：同一个 commit 上 CI 红，`./scripts/wait-ci.sh --rerun-failed <target>`
    重跑后绿。**一次红就开票是噪音**，只有 rerun 绿才登记。
 2. 登记到下面的表：测试名（文件:用例）、平台/分片、症状、**两次 attempt 的 run/job 链接**、处置状态。
-   `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。
+   `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。两次 attempt 的 run 链接与
+   job databaseId 用 `./scripts/wait-ci.sh --evidence <run|pr> --attempt <n>`（#710）取证
+   （job 链接按 `<run-url>/job/<databaseId>` 自拼）。
 3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
    `GTEST_SKIP()` 并写明票号。这是 [unit-test-standard](../unit-test-standard.md) §1.6「SKIP 只用于环境不满足」的**显式例外**：quarantine 必须带票号并登记在本表，不得用它掩盖未实现功能——**不要**静默删断言、也不要只把固定 `sleep` 放大。
 4. **修复形态**：优先「poll 到判据成立即早退」的等待（参照
@@ -26,6 +28,15 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
 
 ## 相关
 
-- 重跑入口：[`scripts/wait-ci.sh`](../../scripts/wait-ci.sh) 的 `--rerun-failed`（等 run 结束 → 只重跑失败 job → 继续等）。
+- 重跑入口（红 → 只重跑失败 job）：[`scripts/wait-ci.sh`](../../scripts/wait-ci.sh) 的 `--rerun-failed`（等 run 结束 → 只重跑失败 job → 继续等）。
+- **取证入口**（#710）：`wait-ci.sh --evidence <pr|run> [--attempt N] [--json]` —— 只读快照，输出可直接贴
+  issue/PR 的 Markdown 表：run id/url、head sha、attempt、每 job 的 name / job databaseId / conclusion /
+  起止时间 / `ran` / 失败 step，以及 `gh run rerun <run> --job <id>` 命令模板。`ran=yes` 表示该 job 在本
+  attempt 真执行过（其余是沿用更早 attempt 的快照或 skipped）；它**只是取证形态，不是 flaky 判定口径**（判定见规则 1）。
+- **单 job 重跑入口**（#710，已绿 job 也要重跑时——`--rerun-failed` 只重跑失败 job）：
+  `wait-ci.sh --rerun-job <job-name> --pr <n> [--times N]` —— 等 run 结束 → 取**当前 attempt** 的 job
+  databaseId → rerun → 等该 job 结论，逐次记录；N 次后输出「连续 N 次全绿 / 第 k 次红」。
+  **不要手写 `gh run view` / `gh api .../jobs` / `gh run rerun --job` + `sleep`**（#694 实测手写 13 次、
+  1 次被 GitHub 拒、取证约 31min）。
 - 排障入口：[`scripts/ci-log.sh`](../../scripts/ci-log.sh)（artifact 快路径 + job 日志回退）。
 - 测试判据：[unit-test-standard.md](../unit-test-standard.md)（有效性 / 覆盖 / 一致性 / 成本 / 基建）。

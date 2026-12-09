@@ -40,7 +40,7 @@
 工具路由（本仓读取约定对子代理同样生效）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；
 - 搜内容用 `grep` 工具（或一条 `git grep -n` 扫全仓）；契约与大文档用 `python3 scripts/contract_slice.py`；
-- bash 只用于 `git` / `gh` / `ls` / `python3 scripts/...`；
+- bash 只用于 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令，见白名单）；
 - **全量 `git diff <base>...<HEAD>` 只跑一次**（禁止逐文件 `git diff <base> -- <file>`，会成倍放大调用数）；`git diff --stat` 允许一次（确认范围）；怀疑某文件被截断才允许 `git show <sha>:<path>` 一次。
 
 **正例：一次 bash 拿全机械上下文**（比逐条翻文件便宜，也不违反上面任何一条）——把这三件事合成**一条**命令，之后再只做定向查询：
@@ -54,6 +54,9 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
 - 允许：`git diff` / `git show` / `git log` / `git status` / `git grep` / `gh issue view` / `ls` /
   `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+  与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
+  无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 
 **标准源清单（必须全部带上，缺一份就少一个判据）**——上游 `code-review` 要求 `CONTRIBUTING.md` / `CODING_STANDARDS.md` 一定在 Standards 轴的输入里，本仓对应的是这五份 + 本票触达的契约：
@@ -90,13 +93,16 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 审查对象：**已冻结的 commit**，固定点 <base>，HEAD = `<HEAD>`。
 
 工具路由（同 §1）：文件用 `read` 工具、搜内容用 `grep` 工具、契约用 `contract_slice.py`；bash 只跑
-`git` / `gh` / `ls` / `python3 scripts/...`；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次）。
+`git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次）。
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
 
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+  与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
+  无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 
 步骤（照做即可，不要扩展）：
@@ -123,13 +129,16 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 （#496 为 1 个修复 commit 派了 3 个验证成员、其中 2 个 failed；#497 单验证器 1.4min 完成），交付时两个轴的标记都写。
 
 工具路由（同 §1）：文件用 `read` 工具、搜内容用 `grep` 工具、契约用 `contract_slice.py`；bash 只跑
-`git` / `gh` / `ls` / `python3 scripts/...`；`git diff <fixbase>...<fixhead>` 只跑一次。
+`git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；`git diff <fixbase>...<fixhead>` 只跑一次。
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
 
 只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
+- 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
+  与 `./scripts/wait-ci.sh --status [--jobs] --pr <n>`（只读快照；**不要**用 `--rerun-job` / `--rerun-failed` /
+  无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）
 
 步骤（照做，不要扩展）：
