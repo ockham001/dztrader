@@ -166,3 +166,12 @@ dzweb 每次请求各开一个只读连接（一个 `trade.db`、一个 `market.
 - 帧契约：[instrument](../frame_contracts/instrument.md) §4/§7/§13、[rest](../frame_contracts/rest.md) §2.9.6/§2.9.8、[td-config](../frame_contracts/td-config.md) §2.2
 - 组件文档：[dztd_ctp](../components/dztd_ctp.md)、[dzweb](../components/dzweb.md)、[bar_strategy](../components/bar_strategy.md) §5.5
 - 术语：[GLOSSARY](../../GLOSSARY.md)
+
+## Amend (#708)：播种门禁的最终形态（#697）
+
+> 原文保留不改（AGENTS §三 ADR 纪律）。Status 段的 [ADR 0072](0072-trading-session-query-and-storage.md) 条里「语义『只补缺失 key、已存在的不动』保留」现按下面两层理解；决策 4 的「只有 master 能建库 / 改名重建」与决策 2 的超时分档全部不变。
+
+- **函数层**：`seed_trading_sessions()` 仍只补缺失的 key（已存在的 key 及其行一律不动，用户手工改的行优先）——这是直接调用方与测试的契约。
+- **门面层**：master 启动期的 `ensure_market_db()` 在版本一致时改为逐表判定——四张表（`instruments` + 三张小节表）齐全即**零写入**（不开写连接、不写 `user_version`，WAL 不增长）；缺哪张只建哪张、只播该表；`instruments` 自愈建表不播种（td 全量同步写入）。dzweb 与 td 仍**只探测不重建**（决策 4 不变）。
+- **后果**：同版本既有库不再补种，用户手工删掉的行不复活；「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口；新增 / 变更内置种子 key 必须随 `kMarketSchemaVersion` 一起发布（旧库按既有改名重建策略全量播种）。
+- **本段范围限于播种门禁**：决策 2 的写入者枚举与「dzweb 只读」是 [#700](https://github.com/ockham001/dztrader/issues/700) 之前的形态；dzweb 删行带来的第 3 个写入者、15 s 写档、只读档 200 ms 不变、仍不得建库 / 重建，已由 [ADR 0078](0078-market-db-dzweb-delete-writer.md) 记录（该 ADR 明确「不 supersede 本 ADR 任何决策」），写入者纪律以其为准。
