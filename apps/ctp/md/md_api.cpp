@@ -311,12 +311,13 @@ void MdApi::handle_set_md_config(const shm::FrameView& view) {
         return;
     }
     // catch 范围 std::exception: set_md_config 可能抛 std::runtime_error,
-    // 统一回 RTN (旧值, 无 error 字段) + notify_ui 错误级别弹窗
+    // 统一回 RTN (旧值, 无 error 字段) + notify_ui 错误级别通知（默认只进消息中心，ADR 0080）
     try {
         apply_config_change(req);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("config op failed | error=\"{}\"", e.what());
-        // 契约 md-config: 失败原因由 NOTIFY_UI (错误级别弹窗) 传达, RTN 回旧值 (无 error 字段)。
+        // 契约 md-config: 失败原因由 NOTIFY_UI (错误级别通知, 默认只进消息中心) 传达,
+        // RTN 回旧值 (无 error 字段)。
         // 正文纯 prose（review-checklist §2.6）：e.what() 是日志形态，原样拼进去等于把日志行
         // 端给用户。正文说明**在做什么时失败了**，具体哪个字段非法留在上面那行日志里。
         notify_ui_.error(std::format("{}失败，已保留原有配置", md_config_op_label(req.op)));

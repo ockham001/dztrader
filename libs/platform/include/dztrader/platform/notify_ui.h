@@ -15,8 +15,10 @@ namespace dztrader::platform {
 /// 无状态（source/writer 除外），fire-and-forget：内部吞异常并 spdlog::error。
 /// `error` / `warn` / `info` 三个便捷方法的 `popup` 默认值**统一为 false**（ADR 0080 决策 2）：
 /// 所有通知都进消息中心（必达面），只有产生侧显式传 `popup=true` 才额外出常驻 toast
-/// （可选增强面）。白名单由调用点显式声明——当前只有登录链失败 7 处与柜台「资金不足」类拒单
-/// （ADR 0080 决策 3）。
+/// （可选增强面）。白名单由调用点显式声明：**首批** = 登录链失败 7 处与柜台「资金不足」类
+/// 拒单（ADR 0080 决策 3）；此外既有 Accepted ADR / 合规验收强制要求常驻 toast 的站点
+/// 保持显式 `popup=true`（sysmon 时钟 error 档 ADR 0047、td 合规预警 ADR 0070 + TZQX-0004、
+/// 持久化首次失败 ADR 0042、跨网关重复账户 ADR 0056/契约 td-config §5）。其余一律 false。
 class NotifyUi {
 public:
     /// @param source 通知来源（进程名/策略 ID），填入 payload 的 source 字段

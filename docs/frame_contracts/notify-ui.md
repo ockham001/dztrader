@@ -31,7 +31,7 @@
 - `source` 在 payload，不在帧头；dzweb 收到后直接转发 payload，不注入/改写 `source`（`count` 除外，它是 dzweb 的唯一写入字段；`account_id` 由发送侧写）
 - 发送侧 fire-and-forget：写入失败仅记日志，无重试、无反馈
 - **同一事件只有一个级别**：禁止同一事件既发 `warning` 又发 `error`。持续故障靠 `count` 折叠表达，不靠降级级别（ADR 0060 决策 2）
-- 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：当前只有登录链失败 7 处与柜台「资金不足」类拒单等需要操作员第一时间知道的事件（ADR 0080 决策 3）；其余通知 `popup=false`、只进消息中心
+- 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：首批 = 登录链失败 7 处与柜台「资金不足」类拒单（ADR 0080 决策 3），另有既有 ADR / 合规验收强制要求常驻 toast 的站点（sysmon 时钟 error 档 ADR 0047、td 合规预警 ADR 0070 + TZQX-0004、持久化首次失败 ADR 0042、跨网关重复账户 ADR 0056）；其余通知 `popup=false`、只进消息中心
 
 **dzweb 处理**：
 - 收到后 WS 广播（消息名 `notify_ui`，见契约 webui-ws）

@@ -438,7 +438,8 @@ std::string instruments_queried_message(const std::string& display_name, std::si
 bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {
     // ADR 0080 决策 3 toast 白名单: CTP 错误码 31 (INSUFFICIENT_MONEY) 或原因文本命中。
     // 交易所拒单可能不复用 CTP 码、只给文本, 因此两条判据是「或」不是「且」。
-    return error_id == 31 || error_msg.find("资金不足") != std::string_view::npos;
+    return error_id == kCtpInsufficientMoneyErrorId ||
+           error_msg.find("资金不足") != std::string_view::npos;
 }
 
 }  // namespace dztrader::ctp

@@ -704,7 +704,8 @@ private:
     ///
     /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
     /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
-    /// `popup = true`：验收要求「对接警示」可截图，非弹窗的通知不可见。
+    /// `popup = true`：验收要求「对接警示」可截图（常驻 toast），非 toast 的通知只有消息
+    /// 中心可见——ADR 0070 / TZQX-0004 的验收形态依赖它，属 ADR 0080 白名单之外的既有强制项。
     /// 异常不逃逸（通知是辅助通道；与 `notify_order_rejected` 同口径）。
     void emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts);
 

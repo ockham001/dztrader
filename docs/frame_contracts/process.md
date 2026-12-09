@@ -111,13 +111,13 @@
 
 **约束**：
 
-- `target` 必须为已注册进程：Stop / Remove 对未注册 `target` 分别回 `StopFailed` / `RemoveFailed`，附 `message` 与 NOTIFY_UI 错误弹窗（四件套，总则 §8）
+- `target` 必须为已注册进程：Stop / Remove 对未注册 `target` 分别回 `StopFailed` / `RemoveFailed`，附 `message` 与 NOTIFY_UI 错误通知（四件套，总则 §8；默认只进消息中心）
 - **Start 的动态注册**（"添加行情源"场景）：`target` 未注册时，master 实时扫描 App Root 下的同名网关可执行文件（`dzmd_*`/`dztd_*`）；找到则先动态注册（写配置条目、持久化、推 `RTN_PROCESS_CONFIG` 全量新值），再走正常启动流程；exe 不存在或非网关进程（策略有独立注册流程）则回 `StartFailed`。扫描/存储机制是实现细节，协议语义仅为：未注册 `target` 的 Start 可能成功，且成功时先推 `RTN_PROCESS_CONFIG` 再推 `RTN_PROCESS_STATUS`
 - `config` 仅 `action=Start` 时有效，其余动作忽略
 - `config` 携带时，master 先应用配置（等价于 SET_PROCESS_CONFIG），再启动进程；配置应用失败按 SET_PROCESS_CONFIG 失败处理，不启动进程
 - **帧顺序固定**：`config` 应用成功 → 先推 `RTN_PROCESS_CONFIG`（全量新值），再推 `RTN_PROCESS_STATUS`（`StartSucceeded`）
-- 配置应用成功但 spawn 失败：配置**保留**（不回滚），推 `RTN_PROCESS_CONFIG`（新值）+ `RTN_PROCESS_STATUS{StartFailed}` + NOTIFY_UI 错误弹窗
-- 配置应用失败：推 `RTN_PROCESS_CONFIG`（回滚旧值）+ `RTN_PROCESS_STATUS{StartFailed}` + NOTIFY_UI 错误弹窗，不启动进程
+- 配置应用成功但 spawn 失败：配置**保留**（不回滚），推 `RTN_PROCESS_CONFIG`（新值）+ `RTN_PROCESS_STATUS{StartFailed}` + NOTIFY_UI 错误通知（默认只进消息中心）
+- 配置应用失败：推 `RTN_PROCESS_CONFIG`（回滚旧值）+ `RTN_PROCESS_STATUS{StartFailed}` + NOTIFY_UI 错误通知（默认只进消息中心），不启动进程
 - **幂等**：目标状态已达视为成功（Start 已 Running → `StartSucceeded`；Stop 已 Stopped → `StopSucceeded`），前端超时重发安全；Remove 目标不存在 → `RemoveFailed`（不幂等，用于区分"已移除"与"名字错误"）
 - master 关闭期间不保证处理/响应请求，前端以 pending 超时兜底
 
@@ -190,7 +190,7 @@
 
 - 合并语义见 ProcessConfig 增量角色；`null` 规则见总则 §8（仅 `env` 内部 key 的 value 为 null 合法 = 删除）
 - `target` 不存在时校验失败
-- 校验失败/持久化失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_PROCESS_CONFIG` 旧值）
+- 校验失败/持久化失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误通知 + 回 `RTN_PROCESS_CONFIG` 旧值）
 - 空对象 `config: {}` 视为无操作，仍回 RTN（当前值）
 - **生效时机**：配置修改对运行中进程不生效（不重启进程），进程下次启动（含自动重启）时按新配置启动；`restart` 策略变更对后续崩溃处理立即生效
 

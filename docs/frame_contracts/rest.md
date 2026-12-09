@@ -460,11 +460,11 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
    - `account_name`（提供且非空时）：`trim` 后 ≤ 64 字节 UTF-8、无控制字符；否则 400 `{"error":"invalid account name","code":"invalid_account_name"}`。
 5. POST 唯一性：`account_id` 已在账户注册表中（**任何**网关，含已禁用/离线账户）→ 409 `{"error":"account already exists","code":"account_exists"}`。`account_name` 与任何已登记账户的 `account_id` 或 `account_name` 冲突（**展平判定**；留空的名字按 `account_id` 参与判定，NFC 规范化后字节比较）→ 409 `{"error":"account name already exists","code":"account_name_exists"}`。
 6. PUT / DELETE：`account_id` 由账户注册表解析网关（`account_id → gateway`）；注册表无该账户 → 404 `{"error":"account not found","code":"account_not_found"}`。PUT 改名的 `account_name` 唯一性同第 5 条（排除自身）。
-7. 其余字段（含 `ext`）dzweb 不校验，透传给目标网关；业务校验失败由目标网关走四件套（契约 td-config §2、总则 §8）。**CTP 特有的是 `account_id` ≤ 12 字节（`InvestorID` 容量）：dzweb 不解析 `ext` 因此不查这一条，超限由网关报**（走 `NOTIFY_UI` 弹窗，不是 REST 错误码）——这是分层的固有结果，不是遗漏。
+7. 其余字段（含 `ext`）dzweb 不校验，透传给目标网关；业务校验失败由目标网关走四件套（契约 td-config §2、总则 §8）。**CTP 特有的是 `account_id` ≤ 12 字节（`InvestorID` 容量）：dzweb 不解析 `ext` 因此不查这一条，超限由网关报**（走 `NOTIFY_UI` 错误通知，不是 REST 错误码；默认只进消息中心）——这是分层的固有结果，不是遗漏。
 
 **预检顺序的端点差异**：POST 严格按 1→2→3→4→5（`gateway` 来自 body，可先行判定）。PUT / DELETE 的 `gateway` **只能从注册表解析**，因此顺序是 1→6→2→3→4（admin → 注册表解析 404 → `dztd_*` 校验 400 → Running 409 → 字段与唯一性校验）；PUT 的字段校验（4）在 6 之后（需先定位账户才能排除自身）、DELETE 无字段校验。契约 §2.9.7 的编号是语义清单，不是 PUT/DELETE 的机械执行序。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道，**不代表业务已生效**（与 §1 设置类请求语义一致）。生效/失败以 `RTN_TD_CONFIG`（契约 td-config §4）为准：成功推新值，失败推回滚旧值并经 `NOTIFY_UI` 弹窗；前端 pending 以该回报清除（WS 映射见契约 webui-ws §2.2）。
+**响应**：200 `{"ok":true}`——仅表示已写入事件通道，**不代表业务已生效**（与 §1 设置类请求语义一致）。生效/失败以 `RTN_TD_CONFIG`（契约 td-config §4）为准：成功推新值，失败推回滚旧值并经 `NOTIFY_UI` 错误通知（默认只进消息中心）；前端 pending 以该回报清除（WS 映射见契约 webui-ws §2.2）。
 
 **写通道不可用**：dzweb 的事件通道 writer 未就绪或写帧失败时回 503 `{"error":"shm writer not available"}` / `{"error":"shm write failed"}`（**不带 `code`**）。这是"请求未被受理"的基础设施失败，不属于上面 6 条预检的 `code` 族——前端按通用失败处理（不得展示为预检失败或业务校验失败），pending 不设（没有帧会被写出，等不到 `RTN_TD_CONFIG`）。
 
@@ -553,7 +553,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 3. 目标网关必须是已注册的 `dztd_*` 进程且当前 Running（`process_status` 镜像，契约 process）；否则 409 `{"error":"td gateway not running","code":"gateway_not_running"}`。
 4. 写通道不可用：503 `{"error":"shm writer not available"}` / `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道，**不代表业务已生效**；成败以该账户的 `progress` / `td_rtn_status` 为准。业务拒绝（账户不在该网关配置 / 已禁用 / 无可用前置 / 当前状态不接受连接）由目标网关经 `NOTIFY_UI` 错误级弹窗表达，无 RTN（契约 td-connection）。
+**响应**：200 `{"ok":true}`——仅表示已写入事件通道，**不代表业务已生效**；成败以该账户的 `progress` / `td_rtn_status` 为准。业务拒绝（账户不在该网关配置 / 已禁用 / 无可用前置 / 当前状态不接受连接）由目标网关经 `NOTIFY_UI` 错误级通知表达（默认只进消息中心），无 RTN（契约 td-connection）。
 
 **约束**：
 

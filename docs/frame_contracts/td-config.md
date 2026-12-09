@@ -61,13 +61,13 @@
 
 > `*` 标注的字段为必填，缺失或类型不匹配为校验失败。
 
-> **已删除的 op**：`SetAccountCurrency` 已随 [ADR 0065](../adr/0065-account-currency-not-platform-config.md) 删除——**平台不持有账户币种**（资金回报的 `CurrencyID` 当前未映射，币种为未知）。该 op 从无生产方，残留值属**非法枚举**：payload 解码即失败，走「日志 + `NOTIFY_UI` 错误弹窗」，**不排 RTN**（前端以 pending 超时兜底）——这是解码失败路径，与 params 校验失败的四件套不同（§3）。
+> **已删除的 op**：`SetAccountCurrency` 已随 [ADR 0065](../adr/0065-account-currency-not-platform-config.md) 删除——**平台不持有账户币种**（资金回报的 `CurrencyID` 当前未映射，币种为未知）。该 op 从无生产方，残留值属**非法枚举**：payload 解码即失败，走「日志 + `NOTIFY_UI` 错误通知（默认只进消息中心）」，**不排 RTN**（前端以 pending 超时兜底）——这是解码失败路径，与 params 校验失败的四件套不同（§3）。
 
 > **三层交易规则**（[ADR 0068](../../docs/adr/0068-trading-rules-tiered-config.md)）：全局层在 `ext.rules`（复用 `SetExt`）、品种层与合约层各一个 op。合并顺序为**合约层 > 品种层 > 全局层 > 出厂默认**，逐字段取第一个「写了」的层。**盘中可改**：规则只影响下一笔下单，不改变在飞委托的回报与撤单，因此这三个入口都不要求 Idle。**拍平的输入**（三层规则、账户风控开关）发生变化时一次性拍平，下单热路径读拍平结果（§4）；与规则无关的配置 op 不触发重拍。
 >
 > **合约层与品种层条目删除**：`rules: null` 删除该 key 的整层条目（回到继承上层）；把某条目的每个字段都清成「继承」后条目自动删除（空条目与「没配」等价）。没有删除语义就永远无法撤销一条覆盖，只能手改配置文件。
 >
-> **状态保护**：`UpdateAccount` 触及**连接参数**（`ext` 内任何键）时，目标账户存在活跃会话（登录中/已登录/断线重连中）即拒绝，仅 `Idle` 允许（连接参数不可热改）；只改通用层字段（`account_name` 等）时不要求 `Idle`——展示名不是连接参数，改名不该逼用户先登出。`RemoveAccount` 不受状态保护，删除时销毁会话并推 Offline。拒绝走总则 §8 四件套（回滚 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
+> **状态保护**：`UpdateAccount` 触及**连接参数**（`ext` 内任何键）时，目标账户存在活跃会话（登录中/已登录/断线重连中）即拒绝，仅 `Idle` 允许（连接参数不可热改）；只改通用层字段（`account_name` 等）时不要求 `Idle`——展示名不是连接参数，改名不该逼用户先登出。`RemoveAccount` 不受状态保护，删除时销毁会话并推 Offline。拒绝走总则 §8 四件套（回滚 + 日志 + NOTIFY_UI 错误通知（默认只进消息中心）+ 回 `RTN_TD_CONFIG` 旧值）。
 
 ### 2.2 账户配置（通用层）
 
@@ -215,8 +215,8 @@
 - **暂停交易只拦报单、不拦撤单**（§2.2 的 `trading_paused` / `SetTradingPaused`）：暂停的目的是应急处置，而应急时往往更需要撤单降敞口。暂停状态**不影响**：撤单、回报处理、持仓/资金查询、行情。实现上是「限制账号交易权限」（账户级 bool）而非断开连接——会话保持在线，因此无需重登即可恢复。**不做「暂停策略执行」**：那是策略进程职责，td 管不到（ADR 0070 决策 7）。
 - **`null` 语义**：`params` 内任何位置出现 `null` 均为校验失败（总则 §8）。
 - 校验失败场景（**params 级**，走四件套）：`params` 缺失或非 object；必填字段缺失或类型不匹配（如 `account_id` 为空串）；字段值违反约束（如查询间隔 <= 0；`account_id` 超长 / 含非法字符；`account_name` 超长 / 含控制字符；`account_name` 与任何已配置账户的 id 或 name 重复；`compliance_thresholds` 任一值为负或类型不是整数）；op 目标不存在（`UpdateAccount`/`RemoveAccount`/`SetAccountEnabled` 等的 `account_id` 不在本进程配置中）或已存在（`AddAccount` 重复）；状态保护拒绝。
-- **解码失败场景（payload 级，不排 RTN）**：payload JSON 解析失败；`op` 缺失或非合法枚举值（含已删除的 `SetAccountCurrency`）。此时整帧无法构成 `TdConfigOpReq`，只有日志 + `NOTIFY_UI` 错误弹窗，前端以 pending 超时兜底——**没有可回滚的旧值，也不存在「回 RTN」的语义**。
-- 失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值）。
+- **解码失败场景（payload 级，不排 RTN）**：payload JSON 解析失败；`op` 缺失或非合法枚举值（含已删除的 `SetAccountCurrency`）。此时整帧无法构成 `TdConfigOpReq`，只有日志 + `NOTIFY_UI` 错误通知（默认只进消息中心），前端以 pending 超时兜底——**没有可回滚的旧值，也不存在「回 RTN」的语义**。
+- 失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误通知 + 回 `RTN_TD_CONFIG` 旧值）。
 - 持久化必须先于回报（§6）。
 
 ---

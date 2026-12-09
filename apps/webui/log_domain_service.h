@@ -28,7 +28,8 @@ enum class LogControlResult {
 /// handle_log_control()：日志控制请求分发（HTTP set_level/flush 的日志配置核心，
 /// 原 log_control.cpp 的 dispatch_log_control 迁入）：
 ///   target == 本进程(exe_stem)：直调 self_log_（不走 SHM），SET 成功后（或失败回退）
-///     经 publish 回推 WS；失败时 event_writer_ 非空则发 NOTIFY_UI 错误弹窗（契约 log
+///     经 publish 回推 WS；失败时 event_writer_ 非空则发 NOTIFY_UI 错误通知（默认只进
+///     消息中心，ADR 0080；契约 log
 ///     失败四件套）。
 ///   否则写 SHM 帧（SET_LOG_CONFIG / FLUSH_LOG），event_writer_ 为空时跳过（API-only
 ///   下其他进程不可达）。

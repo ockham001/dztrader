@@ -68,7 +68,7 @@
 - **`null` 语义**（本契约唯一允许 null 的位置）：仅 `preload_points` 内部某个时间点 key 的 value 为 `null` 时表示删除该 key；其余任何位置 `null` 均为校验失败
 - 校验失败场景：payload 非 object；字段类型不匹配；值超范围（`check_interval_min` ∉ [0,1440]、`pages` ∉ [0,8]、`bytes` ∉ [0,2^40]）；`preload_points` 的 key 不符合 `"HH:MM"` 格式或其 value 非 object 且非 null
 - `preload_points` 的 key 数量上限由实现限制（防御性），契约不规定具体值
-- 校验失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 RTN 旧值）
+- 校验失败四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误通知 + 回 RTN 旧值）
 
 ---
 

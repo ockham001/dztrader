@@ -83,18 +83,20 @@ TEST(NotifyFingerprintTest, DifferentAccountIdDiffersFingerprint) {
 // 可选字段的兼容契约：缺失 / 空串与「没有这个维度」完全等价（缓存纯内存、不持久化）。
 TEST(NotifyFingerprintTest, MissingOrEmptyAccountIdMatchesLegacyFingerprint) {
     const auto legacy = make_payload("dztd_ctp", "warning", "连接失败 1", 100);
-    const auto empty = make_payload("dztd_ctp", "warning", "连接失败 1", 100, "");
-    nlohmann::json explicit_empty = legacy;
-    explicit_empty["account_id"] = "";
+    // 显式写出空串（不是走 helper 的「空则不写字段」分支，否则与 legacy 字节相同、断言恒真）。
+    const auto empty_string = [&legacy] {
+        nlohmann::json p = legacy;
+        p["account_id"] = std::string{};
+        return p;
+    }();
     const auto non_string = [&legacy] {
         nlohmann::json p = legacy;
         p["account_id"] = 42;  // 类型不符按缺失处理（防御，不抛）
         return p;
     }();
     const std::string fp = NotifyCache::fingerprint(legacy);
-    EXPECT_EQ(NotifyCache::fingerprint(empty), fp);
-    EXPECT_EQ(NotifyCache::fingerprint(explicit_empty), fp);
-    EXPECT_EQ(NotifyCache::fingerprint(non_string), fp);
+    EXPECT_EQ(NotifyCache::fingerprint(empty_string), fp) << "显式空串与字段缺失等价";
+    EXPECT_EQ(NotifyCache::fingerprint(non_string), fp) << "类型不符按缺失处理";
 }
 
 TEST(NotifyFingerprintTest, DifferentLevelDiffersFingerprint) {

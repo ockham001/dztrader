@@ -351,6 +351,13 @@ std::string position_query_failed_message();
 [[nodiscard]] std::string instruments_queried_message(const std::string& display_name,
                                                       std::size_t count);
 
+/// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
+///
+/// 唯一出处：vendored `third_party/ctp/{linux,windows}/error.xml` 的
+/// `<error id="INSUFFICIENT_MONEY" value="31" prompt="CTP:资金不足"/>`；CTP 头文件只定义
+/// 枚举类型/宏、不定义错误码数值，因此这里显式登记为常量，避免在判据、日志、测试里各写一遍。
+inline constexpr int kCtpInsufficientMoneyErrorId = 31;
+
 /// 柜台「资金不足」类拒单判据（ADR 0080 决策 3 的 toast 白名单）。
 ///
 /// 判据 = CTP 错误码 31（`INSUFFICIENT_MONEY`，见

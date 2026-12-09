@@ -128,7 +128,7 @@ MD 网关配置（全量结构，RTN payload 用）。
 - op-based 语义：每个 op 仅修改自身语义范围内的字段
 - **`null` 语义**：`params` 内任何位置出现 `null` 均为校验失败（总则 §8）
 - 校验失败场景：payload JSON 解析失败；`op` 缺失或非合法枚举值；`params` 缺失或非 object；`params` 内必填字段缺失或类型不匹配（如 `name` 为空字符串）；字段值违反约束（如 `subscribe_batch_size` <= 0）；op 目标不存在（`RemoveBroker`/`UpdateBroker`/`SetFrontends` 的 `name` 不在列表中；`SetCurrentBroker` 的 `name` 非空且不在列表中）；op 目标已存在（`AddBroker` 的 `name` 重复）
-- 失败（校验失败/状态保护拒绝/持久化失败）四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误弹窗 + 回 `RTN_MD_CONFIG` 旧值）
+- 失败（校验失败/状态保护拒绝/持久化失败）四件套：总则 §8（回滚旧值 + 日志 + NOTIFY_UI 错误通知（默认只进消息中心）+ 回 `RTN_MD_CONFIG` 旧值）
 
 ---
 
