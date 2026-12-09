@@ -683,7 +683,13 @@ class HookWiringTest(unittest.TestCase):
       - staged `apps/`/`libs/` 的 `.cpp` 会以 `--files` 调用脚本（传了哪些路径）；
       - 脚本报红（桩 rc=1）时 hook **阻断**；
       - staged 只有 docs 时**不调用**脚本（反例，防「无条件跑」的退化实现也通过）；
-      - `DZ_SKIP_HOOKS=1` 仍然完全不跑（逃生口不能丢）。
+      - `DZ_SKIP_HOOKS=1` 仍然完全不跑（逃生口不能丢）；
+      - 检查器说「跳过/没判」时提示必须到达用户（两路输出都不许被过滤）；
+      - 没有 python 时告警 + 放行，不崩溃。
+    **不在这里断言「≤2s」**：`docs/unit-test-standard.md` §1.5 明确要求用例不依赖墙钟
+    时间，计时断言在慢机/CI 抖动下会变成假红（本仓曾为绝对超时用例付过代价）。新增开销
+    的口径与实测值记在 `.githooks/pre-commit` 的 `#711` 段与 ticket-closeout §2，属
+    「人工计时 + 设计约束」，不转成机器断言。
     """
 
     @staticmethod
