@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
@@ -7,8 +10,9 @@ import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useAuthStore } from '@/stores/auth'
 import { dataBrowserApi } from '@/api/dataBrowser'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
-import type { DataBrowserTable } from '@/types/dataBrowser'
+import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
 //
@@ -62,20 +66,70 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   }
 })
 
-/** instruments 的删除语义提示（注册表下发；契约 rest §2.11.2 / §2.11.5） */
-const INSTRUMENTS_DELETE_HINT = '删除为尽力而为：td 下次全量同步会把这些合约写回'
-
 const INSTRUMENTS: DataBrowserTable = {
   name: 'instruments',
   label: '合约信息',
   deletable: true,
-  // 删除语义提示由注册表下发（契约 rest §2.11.2 的 delete_hint；语义见 §2.11.5，#707）
-  delete_hint: INSTRUMENTS_DELETE_HINT,
+  // 删除语义（契约 rest §2.11.5）自 #734 起不再有 UI 载体：表对象没有 delete_hint 字段
   empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
   columns: [
     { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
     { name: 'contract_size', type: 'real', primary_key: false, not_null: true },
   ],
+}
+
+/** DataView.vue 源码：样式断言用（scoped style 在 jsdom 里不注入，只能读源文件） */
+const dataViewSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'DataView.vue'),
+  'utf8',
+)
+
+/** 取 DataView.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
+function styleRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = dataViewSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
+  expect(match, `DataView.vue 缺少样式规则 ${selector}`).not.toBeNull()
+  return match![1]
+}
+
+// ===== #734 宽表 fixture：instruments 真实 15 列（列序 / 类型与 marketstore 声明一致）=====
+const INSTRUMENT_COLUMNS: DataBrowserColumn[] = [
+  { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
+  { name: 'exchange_id', type: 'text', primary_key: false, not_null: true },
+  { name: 'instrument_name', type: 'text', primary_key: false, not_null: false },
+  { name: 'product_class', type: 'text', primary_key: false, not_null: true },
+  { name: 'product_id', type: 'text', primary_key: false, not_null: false },
+  { name: 'contract_size', type: 'real', primary_key: false, not_null: true },
+  { name: 'step_size', type: 'real', primary_key: false, not_null: true },
+  { name: 'price_tick', type: 'real', primary_key: false, not_null: true },
+  { name: 'list_date', type: 'text', primary_key: false, not_null: true },
+  { name: 'last_trade_date', type: 'text', primary_key: false, not_null: true },
+  { name: 'option_type', type: 'text', primary_key: false, not_null: false },
+  { name: 'option_strike', type: 'real', primary_key: false, not_null: false },
+  { name: 'underlying_id', type: 'text', primary_key: false, not_null: false },
+  { name: 'updated_at', type: 'text', primary_key: false, not_null: true },
+  { name: 'gateway', type: 'text', primary_key: false, not_null: true },
+]
+
+const WIDE_INSTRUMENTS: DataBrowserTable = {
+  name: 'instruments',
+  label: '合约信息',
+  deletable: true,
+  columns: INSTRUMENT_COLUMNS,
+}
+
+/** 宽表行：15 列都有值（列宽 / 横滚用例只关心行能渲染） */
+function stubWideRows(total = 30): void {
+  vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ offset = 0, limit = PAGE_SIZE }) => ({
+    available: true,
+    total,
+    items: Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, i) => (
+      Object.fromEntries(INSTRUMENT_COLUMNS.map(column => [
+        column.name,
+        column.type === 'text' ? `${column.name}-${offset + i}` : offset + i,
+      ]))
+    )),
+  }))
 }
 
 const SESSIONS: DataBrowserTable = {
@@ -188,6 +242,8 @@ describe('DataView（#698 数据管理页）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    // 列宽覆盖会持久化到 localStorage：用例之间必须隔离（#734）
+    localStorage.clear()
     vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
     vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
     stubRowsByTable()
@@ -1020,60 +1076,201 @@ describe('DataView（#698 数据管理页）', () => {
     wrapper.unmount()
   })
 
-  it('删除语义提示由表对象 delete_hint 驱动：有值渲染、缺省不渲染（不按表名判定）', async () => {
+  it('删除语义提示全链删除：页面不再出现「尽力而为」提示，确认框为中性通用文案', async () => {
+    loginAs('admin')
     stubSmallRows(3)
     const wrapper = await mountLoadedView()
 
-    // 工具条：instruments 的 delete_hint 原样渲染（契约 rest §2.11.2；语义见 §2.11.5）
-    const hint = wrapper.find('[data-test="data-delete-hint"]')
-    expect(hint.exists()).toBe(true)
-    expect(hint.text()).toBe(INSTRUMENTS_DELETE_HINT)
-    expect(hint.text()).toContain('td 下次全量同步')
-    expect(hint.text()).toContain('写回')
-    // 契约 §2.11.5：不得说成永久删除
-    expect(hint.text()).not.toContain('永久')
+    // #734：工具条的逐表提示（原 delete_hint 渲染点）已删除
+    expect(wrapper.find('[data-test="data-delete-hint"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('尽力而为')
+    expect(wrapper.text()).not.toContain('td 下次全量同步')
 
-    // 确认对话框是同一字段的第二个展示点：文案必须同源
-    loginAs('admin')
     await toggleRow(wrapper, 0)
     await openDeleteDialog(wrapper)
-    expect(wrapper.find('[data-test="data-delete-semantics"]').text())
-      .toBe(INSTRUMENTS_DELETE_HINT)
-    await wrapper.find('[data-test="data-delete-cancel"]').trigger('click')
-    await flushAsync()
+    const note = wrapper.find('[data-test="data-delete-note"]')
+    expect(note.exists()).toBe(true)
+    // 中性通用提示：不声称「不可撤销」（对 instruments 不成立——td 下次同步会写回），
+    // 也不承载任何逐表语义（原 data-delete-semantics 逐表渲染点已删除）
+    expect(note.text()).not.toContain('不可撤销')
+    expect(note.text()).not.toContain('尽力而为')
+    expect(note.text()).not.toContain('永久')
+    expect(note.text()).not.toContain('td 下次全量同步')
+    expect(note.text()).toContain('请确认')
+    expect(wrapper.find('[data-test="data-delete-semantics"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
 
-    // 切到小节表（delete_hint 缺省）：删除是持久的，不得显示尽力而为提示
-    await wrapper.find('.ds-dropdown__trigger').trigger('click')
-    const option = wrapper.findAll('.ds-dropdown__item')
-      .find(item => item.text().includes('交易小节'))
-    await option!.trigger('click')
-    await flushAsync()
+// ===== #734：表格可横滚 + 列宽自适应 / 拖拽持久化 / 重置（AC 1–8）=====
+describe('DataView（#734 列宽与横向滚动）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [WIDE_INSTRUMENTS] })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubWideRows()
+  })
 
-    expect(wrapper.find('[data-test="data-delete-hint"]').exists()).toBe(false)
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('表头 / 过滤行 / 数据行在同一个横向滚动容器内（不再互为兄弟节点）', async () => {
+    const wrapper = await mountLoadedView()
+    const scroll = wrapper.find('[data-test="data-grid-scroll"]')
+    expect(scroll.exists()).toBe(true)
+
+    for (const selector of [
+      '[data-test="data-columns"]',
+      '[data-test="data-filter-row"]',
+      '[data-test="data-row"]',
+    ]) {
+      const node = wrapper.find(selector)
+      expect(node.exists(), `${selector} 未渲染`).toBe(true)
+      expect(node.element.closest('[data-test="data-grid-scroll"]')).toBe(scroll.element)
+    }
+    // 三行都在同一个 grid 内：横滚只可能有一个滚动源
+    expect(wrapper.findAll('[data-test="data-grid-scroll"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('instruments 15 列：每列有显式宽度（表头/过滤行/数据行同宽），总宽超出视口可横滚', async () => {
+    const wrapper = await mountLoadedView()
+
+    const headers = wrapper.findAll('[data-test="data-columns"] .data-view__cell')
+    const filterCells = wrapper.findAll('[data-test="data-filter-row"] .data-view__cell')
+    const rowCells = wrapper.find('[data-test="data-row"]').findAll('.data-view__cell')
+    expect(headers).toHaveLength(15)
+    expect(filterCells).toHaveLength(15)
+    expect(rowCells).toHaveLength(15)
+
+    const widthOf = (cells: ReturnType<typeof wrapper.findAll>): number[] => cells.map(
+      cell => Number.parseFloat((cell.element as HTMLElement).style.width),
+    )
+    const headerWidths = widthOf(headers)
+    // 每列都有正宽度：不再被 flex: 1 1 120px 压扁（AC1）
+    for (const width of headerWidths) expect(width).toBeGreaterThan(0)
+    // 15 列总宽 > 页面上限 1600px：横向滚动必然出现（AC1）
+    expect(headerWidths.reduce((sum, width) => sum + width, 0)).toBeGreaterThan(1600)
+    // 过滤行与数据行逐列同宽（AC2：列始终对齐）
+    expect(widthOf(filterCells)).toEqual(headerWidths)
+    expect(widthOf(rowCells)).toEqual(headerWidths)
+
+    // 按列类型自适应：文本列（instrument_id）比数值列（contract_size）宽（AC4）
+    const textWidth = headerWidths[INSTRUMENT_COLUMNS.findIndex(column => column.name === 'instrument_id')]
+    const numberWidth = headerWidths[INSTRUMENT_COLUMNS.findIndex(column => column.name === 'contract_size')]
+    expect(textWidth).toBeGreaterThan(numberWidth)
+    wrapper.unmount()
+  })
+
+  it('首列（选择列）横向冻结：表头/过滤行原生 sticky，数据行由 --data-view-scroll-x 反向平移', async () => {
+    // 表头 / 过滤行：原生 sticky 贴左 + 不透明背景（内容从冻结列下方滚过）
+    const rule = styleRuleBody('.data-view__select-cell')
+    expect(rule).toContain('position: sticky')
+    expect(rule).toMatch(/left:\s*0/)
+    expect(rule).toContain('background: var(--bg-base-default)')
+
+    // 数据行在 RecycleScroller 子树内（祖先 overflow 会让 sticky 失效）：改用 CSS 变量反向平移
+    const rowRule = styleRuleBody('.data-view__row .data-view__select-cell')
+    expect(rowRule).toContain('transform: translateX(var(--data-view-scroll-x')
+    expect(rowRule).toContain('position: relative')
+
+    const wrapper = await mountLoadedView()
+    // 三行（表头 / 过滤行 / 数据行）都渲染冻结首列
+    for (const selector of ['[data-test="data-columns"]', '[data-test="data-filter-row"]', '[data-test="data-row"]']) {
+      expect(wrapper.find(`${selector} .data-view__select-cell`).exists(), selector).toBe(true)
+    }
+    // 横向滚动把 scrollLeft 写进 CSS 变量（数据行冻结列跟着反向平移，始终停在视口左侧）
+    const scroll = wrapper.find('[data-test="data-grid-scroll"]')
+    const element = scroll.element as HTMLElement
+    element.scrollLeft = 240
+    element.dispatchEvent(new Event('scroll'))
+    expect(element.style.getPropertyValue('--data-view-scroll-x')).toBe('240px')
+    wrapper.unmount()
+  })
+
+  it('横向滚动容器本身：overflow-x:auto + overflow-y:hidden（竖向滚动仍归 RecycleScroller）', () => {
+    const rule = styleRuleBody('.data-view__scroll')
+    expect(rule).toContain('overflow-x: auto')
+    expect(rule).toContain('overflow-y: hidden')
+    // 内容宽度由 max-content 决定：列宽显式 px 撑出横滚
+    expect(styleRuleBody('.data-view__grid')).toContain('width: max-content')
+  })
+
+  it('拖拽表头右边界改宽：拖动中实时生效，松手后按「表名 + 列名」写入 localStorage', async () => {
+    const wrapper = await mountLoadedView()
+    const header = wrapper.find('[data-test="data-columns"] .data-view__cell')
+    const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
+    expect(resizer.exists()).toBe(true)
+    const startWidth = Number.parseFloat((header.element as HTMLElement).style.width)
+
+    // 按下手柄（真实 MouseEvent：handler 读 clientX / button）
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    expect(Number.parseFloat((header.element as HTMLElement).style.width)).toBe(startWidth + 60)
+    // 拖动中不写存储（松手才落盘）
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      instruments: { instrument_id: startWidth + 60 },
+    })
     wrapper.unmount()
 
-    // 反向：给非 instruments 表也下发 delete_hint → 照样渲染（证明只由字段决定，与表名无关）
-    stubRowsByTable()
-    vi.mocked(dataBrowserApi.tables).mockResolvedValue({
-      tables: [{ ...SESSIONS, delete_hint: '本表删除会立即生效' }, INSTRUMENTS],
-    })
-    const reversed = await mountLoadedView()
-    const custom = reversed.find('[data-test="data-delete-hint"]')
-    expect(custom.exists()).toBe(true)
-    expect(custom.text()).toBe('本表删除会立即生效')
-    reversed.unmount()
+    // 刷新页面（重新挂载同一组件 + 同一份 localStorage）：宽度保持（AC5）
+    const refreshed = await mountLoadedView()
+    const refreshedHeader = refreshed.find('[data-test="data-columns"] .data-view__cell')
+    expect(Number.parseFloat((refreshedHeader.element as HTMLElement).style.width)).toBe(startWidth + 60)
+    refreshed.unmount()
+  })
 
-    // 缺省 delete_hint 的表：确认对话框回落到**页面级通用提示**，不承载任何逐表语义
-    // （「已删的小节数据不会下次启动被种子恢复」曾是第二份逐表文案，会误导无删除语义的新表）
-    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [SESSIONS, INSTRUMENTS] })
-    const plain = await mountLoadedView()
-    await toggleRow(plain, 0)
-    await openDeleteDialog(plain)
-    const fallback = plain.find('[data-test="data-delete-semantics"]')
-    expect(fallback.text()).toBe('删除后不可撤销。')
-    expect(fallback.text()).not.toContain('种子恢复')
-    await plain.find('[data-test="data-delete-cancel"]').trigger('click')
+  it('拖拽手柄的点击 / 键盘微调不触发表头排序（stopPropagation）', async () => {
+    const wrapper = await mountLoadedView()
+    const rowsMock = vi.mocked(dataBrowserApi.rows)
+    const callsBefore = rowsMock.mock.calls.length
+    const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
+    const header = wrapper.find('[data-test="data-columns"] .data-view__cell')
+    const startWidth = Number.parseFloat((header.element as HTMLElement).style.width)
+
+    // 点击手柄不排序：排序会触发重查（rows 调用 +1）
+    resizer.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushAsync()
-    plain.unmount()
+    expect(rowsMock.mock.calls.length).toBe(callsBefore)
+    expect(wrapper.find('[data-test="data-sort-indicator"]').text()).toBe('')
+
+    // 键盘 ArrowRight 加宽 16px 并持久化（拖拽的无障碍等价入口）
+    resizer.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+    await nextTick()
+    expect(Number.parseFloat((header.element as HTMLElement).style.width)).toBe(startWidth + 16)
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toContain('instrument_id')
+    expect(rowsMock.mock.calls.length).toBe(callsBefore)
+    wrapper.unmount()
+  })
+
+  it('重置列宽：清掉当前表覆盖回到自适应、清空存储，按钮恢复禁用（AC6）', async () => {
+    const wrapper = await mountLoadedView()
+    const reset = wrapper.find('[data-test="data-reset-column-widths"]')
+    // 无覆盖时按钮禁用
+    expect(reset.exists()).toBe(true)
+    expect(reset.attributes('disabled')).toBeDefined()
+
+    const header = wrapper.find('[data-test="data-columns"] .data-view__cell')
+    const autoWidth = Number.parseFloat((header.element as HTMLElement).style.width)
+    const resizer = wrapper.find('[data-test="data-column-resize-instrument_id"]')
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 150 }))
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    await nextTick()
+    expect(Number.parseFloat((header.element as HTMLElement).style.width)).toBe(autoWidth + 50)
+    expect(reset.attributes('disabled')).toBeUndefined()
+
+    await reset.trigger('click')
+    expect(Number.parseFloat((header.element as HTMLElement).style.width)).toBe(autoWidth)
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+    expect(reset.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
   })
 })

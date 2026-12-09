@@ -1,7 +1,7 @@
 /**
  * @file data_browser_registry_test.cpp
  * @brief 可浏览表注册表（契约 rest §2.11.2）：四表顺序 / 中文标签 / deletable /
- *        delete_hint / empty_hint / 列元数据（列序、类型映射、业务键标记）。
+ *        empty_hint / 列元数据（列序、类型映射、业务键标记）。
  *
  * **oracle 独立性**（单元测试判据 §1.3）：本文件的期望值全部按契约 §2.11.2 与库实际列形状
  * **逐字硬编码**，不从被测实现（`marketstore` 的 `dbschema` 声明）反推。实现读声明、测试钉
@@ -115,22 +115,6 @@ TEST(DataBrowserRegistryTest, AllTablesDeletableAndOnlyInstrumentsHasEmptyHint) 
     }
 }
 
-TEST(DataBrowserRegistryTest, OnlyInstrumentsHasBestEffortDeleteHint) {
-    const DataBrowserTable* instruments = find_browsable_table("instruments");
-    ASSERT_NE(instruments, nullptr);
-    // 契约 rest §2.11.5：instruments 的删除是尽力而为（td 下次全量同步会写回）——
-    // 文案由注册表下发，前端按字段渲染、不按表名硬编码（§2.11.2，#707）。
-    EXPECT_EQ(instruments->delete_hint, "删除为尽力而为：td 下次全量同步会把这些合约写回");
-    // 不得说成永久删除（契约 §2.11.5 原文）。
-    EXPECT_EQ(instruments->delete_hint.find("永久"), std::string_view::npos);
-    for (const char* name : {"trading_sessions", "trading_session_segments", "auction_windows"}) {
-        const DataBrowserTable* table = find_browsable_table(name);
-        ASSERT_NE(table, nullptr) << name;
-        // 三张小节表的删除是持久的（§2.11.5），故无尽力而为提示。
-        EXPECT_TRUE(table->delete_hint.empty()) << name;
-    }
-}
-
 TEST(DataBrowserRegistryTest, FindTableByNameRejectsUnknownTable) {
     for (const ExpectedTable& expected : expected_tables()) {
         const DataBrowserTable* table = find_browsable_table(expected.name);
@@ -181,14 +165,8 @@ TEST(DataBrowserRegistryTest, TablesBodyCarriesRegisteredTablesAndColumnMetadata
         EXPECT_EQ(entry.value("name", ""), expected[t].name);
         EXPECT_EQ(entry.value("label", ""), expected[t].label);
         EXPECT_TRUE(entry.value("deletable", false)) << expected[t].name;
-        // delete_hint 是可选字段：仅 instruments 需要（缺省 = 无该表专属提示，#707）。
-        if (expected[t].name == "instruments") {
-            ASSERT_TRUE(entry.contains("delete_hint"));
-            EXPECT_EQ(entry["delete_hint"].get<std::string>(),
-                      "删除为尽力而为：td 下次全量同步会把这些合约写回");
-        } else {
-            EXPECT_FALSE(entry.contains("delete_hint")) << expected[t].name;
-        }
+        // 本票 #734 已删除该字段：端点不得再下发该键（契约 §2.11.5 语义仍在）。
+        EXPECT_FALSE(entry.contains("delete_hint")) << expected[t].name;
         // empty_hint 是可选字段：仅 instruments 需要（缺省 = 前端显示通用空态）。
         if (expected[t].name == "instruments") {
             ASSERT_TRUE(entry.contains("empty_hint"));

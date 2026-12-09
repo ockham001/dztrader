@@ -51,7 +51,7 @@ export const DATA_BROWSER_TIMEOUT_TEXT = '排序太慢，请先加过滤'
  * 契约 rest §2.11 + §4）。
  *
  * 三条前端义务的落点（契约 rest §4）：
- * 1. 表清单/中文标签/列清单/主键标记/delete_hint/empty_hint **全部来自**
+ * 1. 表清单/中文标签/列清单/主键标记/empty_hint **全部来自**
  *    `GET /api/data-browser/tables`（前端零表名硬编码，#707）；
  * 2. `available:false`（降级）与 `available:true,total=0`（空表）必须可区分——本 store 用
  *    `available` / `total=null` 两个字段分开表达，视图分别渲染；
@@ -144,13 +144,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   )
   /** 注册表声明的空态说明（可能为空串，视图回落到通用空态文案） */
   const emptyHintText = computed<string>(() => selectedTable.value?.empty_hint?.trim() ?? '')
-  /**
-   * 注册表声明的删除语义提示（契约 rest §2.11.2 的 `delete_hint`；缺省 = 无提示）。
-   *
-   * 文案**由注册表下发**：`instruments` 是尽力而为、三张小节表持久（§2.11.5），
-   * 视图只按字段渲染，前端不得按表名判定（#707）。
-   */
-  const deleteHintText = computed<string>(() => selectedTable.value?.delete_hint?.trim() ?? '')
 
   /** 切表/重载前清空旧行：offset 归零、旧响应全部失效（契约 rest §4 / §2.11.3） */
   function resetRows(): void {
@@ -497,7 +490,6 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     selectedRowKeys, deletePending, deleteError, scrollToRow,
     // computed
     selectedTable, columns, primaryKeyColumns, isEmpty, isDegraded, degradedText, emptyHintText,
-    deleteHintText,
     selectedCount,
     // actions
     init, selectTable, loadRows,

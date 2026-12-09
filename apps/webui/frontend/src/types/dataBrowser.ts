@@ -32,13 +32,6 @@ export interface DataBrowserTable {
   label: string
   /** 该表是否允许删除行（删除端点的权威判据；本票无删除 UI） */
   deletable: boolean
-  /**
-   * 可选：删除入口旁的语义说明（缺省 = 无该表专属提示）。
-   *
-   * 语义以契约 rest §2.11.5 为准（`instruments` 尽力而为 / 三张小节表持久），
-   * **文案由注册表下发**——前端不得按表名判定（#707）。
-   */
-  delete_hint?: string
   /** 可选：表为空时展示给用户的说明；缺省时前端显示通用空态 */
   empty_hint?: string
   /** 列元数据，顺序即渲染顺序 */
