@@ -7,7 +7,8 @@
  *        各自的中文标签 / 删除许可 / 空态文案，以及列元数据的声明来源。
  *
  * 单一真相源分工：
- * - **表清单与展示元数据**（表名 / 标签 / deletable / empty_hint）只在本文件声明一次；
+ * - **表清单与展示元数据**（表名 / 标签 / deletable / delete_hint /
+ * empty_hint）只在本文件声明一次；
  * - **列元数据**（列名、列序、类型、可空、业务键）不在这里抄写，直接引用
  *   `marketstore::instruments_schema()` 与 `marketstore::trading_session_schemas()` 的
  *   `dbschema::TableSchema` 声明（含 platform_internal 列）。新增可浏览表 = 注册表加一条，
@@ -34,6 +35,7 @@ struct DataBrowserTable {
     std::string_view name;                          ///< 真实表名（与 DB Browser 对照用）
     std::string_view label;                         ///< 中文标签
     bool deletable = true;                          ///< 是否允许删除行（删除端点权威判据）
+    std::string_view delete_hint;                   ///< 删除入口旁的语义说明；空 = 无该表专属提示
     std::string_view empty_hint;                    ///< 表为空时的说明；空 = 前端显示通用空态
     const dbschema::TableSchema* schema = nullptr;  ///< 列元数据声明（marketstore 单源）
 };

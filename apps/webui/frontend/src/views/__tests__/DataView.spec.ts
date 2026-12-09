@@ -62,10 +62,15 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   }
 })
 
+/** instruments 的删除语义提示（注册表下发；契约 rest §2.11.2 / §2.11.5） */
+const INSTRUMENTS_DELETE_HINT = '删除为尽力而为：td 下次全量同步会把这些合约写回'
+
 const INSTRUMENTS: DataBrowserTable = {
   name: 'instruments',
   label: '合约信息',
   deletable: true,
+  // 删除语义提示由注册表下发（契约 rest §2.11.2 的 delete_hint；语义见 §2.11.5，#707）
+  delete_hint: INSTRUMENTS_DELETE_HINT,
   empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
   columns: [
     { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
@@ -1015,23 +1020,47 @@ describe('DataView（#698 数据管理页）', () => {
     wrapper.unmount()
   })
 
-  it('instruments 显示「td 下次同步会写回」提示，其它表不显示（语义不对称）', async () => {
+  it('删除语义提示由表对象 delete_hint 驱动：有值渲染、缺省不渲染（不按表名判定）', async () => {
     stubSmallRows(3)
     const wrapper = await mountLoadedView()
 
-    const hint = wrapper.find('[data-test="data-instruments-delete-hint"]')
+    // 工具条：instruments 的 delete_hint 原样渲染（契约 rest §2.11.2；语义见 §2.11.5）
+    const hint = wrapper.find('[data-test="data-delete-hint"]')
     expect(hint.exists()).toBe(true)
+    expect(hint.text()).toBe(INSTRUMENTS_DELETE_HINT)
     expect(hint.text()).toContain('td 下次全量同步')
     expect(hint.text()).toContain('写回')
+    // 契约 §2.11.5：不得说成永久删除
+    expect(hint.text()).not.toContain('永久')
 
-    // 切到小节表：删除是持久的，不得显示「尽力而为」提示（契约 rest §2.11.5）
+    // 确认对话框是同一字段的第二个展示点：文案必须同源
+    loginAs('admin')
+    await toggleRow(wrapper, 0)
+    await openDeleteDialog(wrapper)
+    expect(wrapper.find('[data-test="data-delete-semantics"]').text())
+      .toBe(INSTRUMENTS_DELETE_HINT)
+    await wrapper.find('[data-test="data-delete-cancel"]').trigger('click')
+    await flushAsync()
+
+    // 切到小节表（delete_hint 缺省）：删除是持久的，不得显示尽力而为提示
     await wrapper.find('.ds-dropdown__trigger').trigger('click')
     const option = wrapper.findAll('.ds-dropdown__item')
       .find(item => item.text().includes('交易小节'))
     await option!.trigger('click')
     await flushAsync()
 
-    expect(wrapper.find('[data-test="data-instruments-delete-hint"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="data-delete-hint"]').exists()).toBe(false)
     wrapper.unmount()
+
+    // 反向：给非 instruments 表也下发 delete_hint → 照样渲染（证明只由字段决定，与表名无关）
+    stubRowsByTable()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({
+      tables: [{ ...SESSIONS, delete_hint: '本表删除会立即生效' }, INSTRUMENTS],
+    })
+    const reversed = await mountLoadedView()
+    const custom = reversed.find('[data-test="data-delete-hint"]')
+    expect(custom.exists()).toBe(true)
+    expect(custom.text()).toBe('本表删除会立即生效')
+    reversed.unmount()
   })
 })

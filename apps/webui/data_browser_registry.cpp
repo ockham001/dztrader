@@ -28,6 +28,10 @@ std::span<const DataBrowserTable> make_browsable_tables() {
                 .name = marketstore::kInstrumentsTable,
                 .label = "合约信息",
                 .deletable = true,
+                // 契约 rest §2.11.5：instruments 的删除是尽力而为（td 下次全量同步会 upsert
+                // 回来），不得说成永久删除；三张小节表的删除是持久的，故 delete_hint 留空
+                // （§2.11.2）。
+                .delete_hint = "删除为尽力而为：td 下次全量同步会把这些合约写回",
                 // 契约 rest §2.11.2 原文：空表是「sync_instruments 未开启」而非页面故障。
                 .empty_hint = "合约字典为空——td 的 sync_instruments 未开启，登录后才会同步",
                 .schema = &marketstore::instruments_schema(),
@@ -36,6 +40,7 @@ std::span<const DataBrowserTable> make_browsable_tables() {
                 .name = sessions[0].name,
                 .label = "交易小节",
                 .deletable = true,
+                .delete_hint = {},
                 .empty_hint = {},
                 .schema = &sessions[0],
             },
@@ -43,6 +48,7 @@ std::span<const DataBrowserTable> make_browsable_tables() {
                 .name = sessions[1].name,
                 .label = "小节时段",
                 .deletable = true,
+                .delete_hint = {},
                 .empty_hint = {},
                 .schema = &sessions[1],
             },
@@ -50,6 +56,7 @@ std::span<const DataBrowserTable> make_browsable_tables() {
                 .name = sessions[2].name,
                 .label = "集合竞价",
                 .deletable = true,
+                .delete_hint = {},
                 .empty_hint = {},
                 .schema = &sessions[2],
             },
@@ -117,7 +124,11 @@ nlohmann::json data_browser_tables_body() {
             {"deletable", table.deletable},
             {"columns", std::move(columns)},
         };
-        // empty_hint 是可选字段：缺省 = 前端显示通用空态（契约 rest §2.11.2）。
+        // delete_hint / empty_hint 都是可选字段：缺省 = 前端不展示该表专属提示 / 通用空态。
+        // （契约 rest §2.11.2；`instruments` 的删除语义提示走 delete_hint，#707）
+        if (!table.delete_hint.empty()) {
+            entry["delete_hint"] = std::string(table.delete_hint);
+        }
         if (!table.empty_hint.empty()) {
             entry["empty_hint"] = std::string(table.empty_hint);
         }

@@ -892,6 +892,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
       "name": "instruments",
       "label": "合约信息",
       "deletable": true,
+      "delete_hint": "删除为尽力而为：td 下次全量同步会把这些合约写回",
       "empty_hint": "合约字典为空——td 的 sync_instruments 未开启，登录后才会同步",
       "columns": [
         { "name": "instrument_id", "type": "text", "primary_key": true, "not_null": true },
@@ -910,6 +911,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | tables[].name | string | 真实表名（与 DB Browser 对照用） |
 | tables[].label | string | 中文标签：合约信息 / 交易小节 / 小节时段 / 集合竞价 |
 | tables[].deletable | bool | 该表是否允许删除行（删除端点的权威判据；四张表当前均为 true，字段为将来只读表预留） |
+| tables[].delete_hint | string | 可选；**删除入口旁**展示的语义说明，缺省 = 无该表专属提示（确认对话框的通用「删除不可撤销」提示不受本字段影响）。语义以 §2.11.5 为准：`instruments` 填「删除为尽力而为（td 下次全量同步会写回）」，三张小节表的删除是持久的、不填；前端不得按表名硬编码该文案 |
 | tables[].empty_hint | string | 可选；表为空时展示给用户的说明（仅合约字典需要——空表是「sync_instruments 未开启」而非页面故障）；缺省时前端显示通用空态 |
 | tables[].columns | array\<object\> | 列元数据，顺序 = `TableSchema` 声明序；含平台内部列（与 DB Browser 可见列一致），前端不得过滤或重排 |
 | tables[].columns[].name | string | 列名 |
@@ -918,6 +920,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | tables[].columns[].not_null | bool | 是否 `NOT NULL`（仅供前端提示，不参与请求构造） |
 
 **列元数据来源**：`dbschema::TableSchema` / `ColumnSchema` 的编译期声明（`instruments_schema()` 与 `trading_session_schemas()`），**不用 `PRAGMA table_info` 运行时反射，前端不硬编码表名与列清单**。新增可浏览表 = 注册表加一条，不改前端。
+
+**展示文案来源**：`label` / `delete_hint` / `empty_hint` 与 `deletable` 一样只由注册表声明（dzweb 侧 `DataBrowserTable`），前端按字段渲染、**不得按表名硬编码任何文案**；可选字段缺省即不展示该文案（新增可浏览表默认既无空态说明、也无删除语义提示）。
 
 #### 2.11.3 行查询
 
@@ -1020,6 +1024,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **删除语义不对称（必须写清）**：
   - `instruments` 的删除是**尽力而为**：td 下次全量同步会把它 upsert 回来（`build_upsert_sql` 语义写死）；契约与 UI 都不得说成「永久删除」。
   - 三张小节表的删除是**持久的**：播种门禁按表判定、四张表齐全时 master 启动对 `market.db` 零写入；只有整张表缺失才重建并重新播种，**已删的行不会下次启动被种子复活**。
+  - 两条语义在 UI 上的**唯一展示通路**是 §2.11.2 表对象的可选 `delete_hint`（`instruments` 填尽力而为文案，三张小节表缺省）；该字段只是本节语义的展示载体，**语义本身以本节为准**，前端不得按表名判定。
 - 本页不提供新增 / 修改 / 单元格编辑。「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口（用外部工具删表，不经本页）。
 - 删除是**低频 admin 操作**；写入者 3 个时 15 s 写档足以容纳锁竞争（ADR 0073 实施依据：20 写者才在 15 s 档下开始失败）。
 
@@ -1065,6 +1070,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **手工撤单**（§2.9.13）：仅 admin 可见入口；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与外部单不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
-- **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案。
+- **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除入口旁的语义提示取表对象的 `delete_hint`（缺省 = 无该表专属提示），**不得按表名硬编码**。
 - 删除入口仅 admin 可用；删除失败必须按 `code` 展示真错误（尤其 500 delete_failed 的「结果未确认」，不得说成已删除），**不得**当作降级静默吞掉、不得自动重试；删除成功后前端自行刷新当前查询（本页删除不广播 `data_changed`）。
 - 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。

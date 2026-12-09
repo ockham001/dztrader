@@ -7,9 +7,7 @@ import {
   DATA_BROWSER_DELETE_TOO_MANY_TEXT,
   DATA_BROWSER_DELETE_UNAUTHORIZED_TEXT,
   DATA_BROWSER_DELETE_UNCONFIRMED_TEXT,
-  DATA_BROWSER_EPHEMERAL_DELETE_HINT,
   dataBrowserDeleteErrorText,
-  dataBrowserDeleteHint,
   dataBrowserDeleteStoreUnavailableText,
   isDataBrowserDeleteOutcomeUnknown,
 } from '../dataBrowserErrors'
@@ -18,8 +16,11 @@ import {
  * 数据浏览器删除失败码 → 中文文案（#700；契约 rest §2.11.4 + §4）。
  *
  * `code` / HTTP 状态是唯一分支依据：英文 `error` 与 snake_case code 一律不回显。
- * 重点固定三件事：500/超时/网络 = 「结果未确认」（不得说成已删除）；
- * 503 是**预检拒绝**（删除未执行，结论确定）；`instruments` 的删除提示不得说成永久删除。
+ * 重点固定两件事：500/超时/网络 = 「结果未确认」（不得说成已删除）；
+ * 503 是**预检拒绝**（删除未执行，结论确定）。
+ *
+ * 删除语义提示（§2.11.5）自 #707 起由注册表 `delete_hint` 字段下发、不在本模块，
+ * 渲染用例见 `views/__tests__/DataView.spec.ts`。
  */
 describe('dataBrowserErrors（契约 rest §2.11.4 删除错误码）', () => {
   it('403 / admin_required → 仅管理员可删除行', () => {
@@ -115,26 +116,5 @@ describe('删除结果是否「未确认」（决定是否自动刷新列表，�
     expect(isDataBrowserDeleteOutcomeUnknown(
       new ApiError(400, { error: 'too many rows', code: 'too_many_rows' }),
     )).toBe(false)
-  })
-})
-
-describe('删除语义提示（契约 rest §2.11.5 语义不对称）', () => {
-  it('instruments 提示「td 下次同步会写回」——不得说成永久删除', () => {
-    expect(dataBrowserDeleteHint('instruments')).toBe(DATA_BROWSER_EPHEMERAL_DELETE_HINT)
-    expect(DATA_BROWSER_EPHEMERAL_DELETE_HINT).toContain('td 下次全量同步')
-    expect(DATA_BROWSER_EPHEMERAL_DELETE_HINT).toContain('写回')
-    expect(DATA_BROWSER_EPHEMERAL_DELETE_HINT).not.toContain('永久')
-  })
-
-  it('三张小节表与未知表不显示该提示（其删除是持久的，提示会误导）', () => {
-    for (const table of [
-      'trading_sessions',
-      'trading_session_segments',
-      'auction_windows',
-      'future_table',
-      '',
-    ]) {
-      expect(dataBrowserDeleteHint(table)).toBe('')
-    }
   })
 })

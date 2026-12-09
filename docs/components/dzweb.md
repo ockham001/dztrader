@@ -109,16 +109,18 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 的 200 ms 档不动），单事务、单请求行数上限 1000；库不存在 / 版本不符时删除回真错误 503，**不建库、不改名重建**
 （边界与只读路径同一条）。删除不广播 `data_changed`（契约 rest §2.11 的已知例外，其他客户端不会自动刷新）。
 
-## 数据浏览（#698 / #699 / #700，契约 rest §2.11）
+## 数据浏览（#698 / #699 / #700 / #707，契约 rest §2.11）
 
 `/data` 页的数据浏览器：**可浏览表注册表**驱动，直查行情库四张平台自有表（`instruments` +
 `trading_sessions` / `trading_session_segments` / `auction_windows`），不新增任何帧。写能力**只有删行**
 （#700，仅 admin）——不做单元格编辑、新增行、导出与 SQL 窗口，编辑一律用外部工具。
 
-- **注册表**（`apps/webui/data_browser_registry.{h,cpp}`）：表名 / 中文标签 / `deletable` / 空态文案在
-  dzweb 声明一次；**列元数据不抄写**，直接取 `marketstore::instruments_schema()` 与
-  `marketstore::trading_session_schemas()` 的 `dbschema::ColumnSchema` 声明（列序 = 声明序，含平台内部列），
-  主键标记用 `dbschema::business_key_columns()`。不用 `PRAGMA table_info` 反射——前端零硬编码表名与列清单。
+- **注册表**（`apps/webui/data_browser_registry.{h,cpp}`）：表名 / 中文标签 / `deletable` / 删除语义提示
+  （`delete_hint`，#707）/ 空态文案在 dzweb 声明一次；**列元数据不抄写**，直接取
+  `marketstore::instruments_schema()` 与 `marketstore::trading_session_schemas()` 的
+  `dbschema::ColumnSchema` 声明（列序 = 声明序，含平台内部列），
+  主键标记用 `dbschema::business_key_columns()`。不用 `PRAGMA table_info` 反射——前端零硬编码表名与列清单
+  （`delete_hint` 同理：前端按字段渲染，不按表名判定）。
   为此 `dzweb_obj` **PRIVATE** 链接 `dzmarketstore`（只取声明与类型，不调用建库门面）。
 - **两个 GET 端点**（`GET /api/data-browser/tables`、`GET /api/data-browser/tables/{table}/rows`）：
   任意已认证用户（认证在 JWT advice 层）。行查询每请求独立只读连接，复用
@@ -147,7 +149,8 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   写连接用 **15 s 写档**（ADR 0073 决策 2 / ADR 0078 决策 4），`open` 不带 `SQLITE_OPEN_CREATE`，库不存在 /
   版本不符只回 503、不建库不重建。每次删除记审计日志（请求 WARN + 成功 INFO，含表名 / 请求行数 / 实际删除数 /
   操作人），**不广播** `data_changed`。删除语义不对称：`instruments` 是尽力而为（td 下次同步会 upsert 回来，
-  UI 有提示），三张小节表是持久的（#697 播种门禁：四表齐全时 master 启动零写入，被删行不复活）。
+  UI 有提示），三张小节表是持久的（#697 播种门禁：四表齐全时 master 启动零写入，被删行不复活）——
+  该提示的**文案与是否展示**由 §2.11.2 表对象的 `delete_hint` 字段承载（#707），前端不按表名判定。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 
