@@ -454,6 +454,73 @@ void TdCtrl::refresh_trading_account(const drogon::HttpRequestPtr& req,
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
 }
 
+// 契约 rest §2.9.11：资金批量手动刷新（写端点，fire-and-forget，全部在线账户）。
+void TdCtrl::refresh_all_trading_accounts(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 认证由 JWT advice 处理；本端点权限 = 任意已认证用户（与单账户刷新一致，非 admin）。
+    // 无路径/请求体参数：req 只用于保持 handler 签名。
+    (void)req;
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「在线集合为空」的正常 200。
+        SPDLOG_ERROR("td refresh all trading accounts rejected: td domain not wired");
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    if (!shm_writer_ || !shm_writer_->is_ready()) {
+        // 写通道不可用（未装配，或已装配但底层未就绪）→ 503：未装配与未就绪同属契约
+        // §2.9.11 全部账户入口预检 3 的「写通道不可用」（`shm writer not available`），
+        // 与单账户入口经账户在线守卫的判定一致；不降级为「一帧不写但 200」。
+        SPDLOG_ERROR("td refresh all trading accounts rejected: shm writer not available");
+        callback(error_response(drogon::k503ServiceUnavailable, "shm writer not available"));
+        return;
+    }
+    // 写帧对象 = dzweb 在线（Ready）集合（契约 §2.9.11 全部账户入口预检 2）：在线即代表网关
+    // 会话存在，因此**不做**注册表解析与网关 Running 预检；离线账户不写帧、不报错。
+    const auto online = domain_->online_accounts();
+    int requested = 0;
+    int failed = 0;
+    for (const auto& account_id : online) {
+        if (shm_writer_->write_td_refresh_req(account_id, /*request_id=*/0)) {
+            ++requested;
+        } else {
+            // 契约 §2.9.11：部分失败仍写其余帧，并对每个失败账户记 WARN。
+            ++failed;
+            SPDLOG_WARN("td refresh all trading accounts dispatch failed | account={}", account_id);
+        }
+    }
+    // skipped = 已配置（账户注册表，契约 §2.9.9）但当前不在线的账户数。注册表未装配 /
+    // 降级时无法知道「配置了哪些账户」，按契约 §2.9.11 响应节记为 0（不猜测）。
+    int skipped = 0;
+    if (registry_ != nullptr && registry_->available()) {
+        for (const auto& account_id : registry_->account_ids()) {
+            if (std::find(online.begin(), online.end(), account_id) == online.end()) {
+                ++skipped;
+            }
+        }
+    } else {
+        SPDLOG_WARN(
+            "td refresh all trading accounts skipped count unavailable: registry not ready");
+    }
+    // 写通道就绪时的真·写帧失败防御分支：在线集合非空但全部写帧失败 → 503 `shm write
+    // failed`（一帧也没生效，契约 §2.9.11 全部账户入口预检 3 的另一半）。未就绪已在上面
+    // 拦掉，因此正常路径几乎不可达，保留以防 writer 在就绪检查与写帧之间失效。在线集合为空
+    // 是正常状态（没有要刷新的账户）→ 200 requested:0。
+    if (!online.empty() && requested == 0) {
+        SPDLOG_ERROR("td refresh all trading accounts dispatch failed | online={}", online.size());
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    nlohmann::json body{{"ok", true}, {"requested", requested}, {"skipped", skipped}};
+    // `failed` 只在部分写帧失败时出现（全部成功不带该键，契约 §2.9.11 响应节）。
+    if (failed > 0) {
+        body["failed"] = failed;
+    }
+    SPDLOG_INFO("td refresh all trading accounts dispatched | requested={} skipped={} failed={}",
+                requested, skipped, failed);
+    callback(json_response(drogon::k200OK, body));
+}
+
 // 契约 rest §2.9.12：手工下单（写端点，fire-and-forget，仅 admin）。
 void TdCtrl::place_order(const drogon::HttpRequestPtr& req,
                          std::function<void(const drogon::HttpResponsePtr&)>&& callback) {

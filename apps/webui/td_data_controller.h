@@ -52,7 +52,9 @@ namespace dztrader::webui {
 /// 展示名）。二者纯只读、无请求参数、不依赖在线集合与行情库，供交易数据页的历史视图使用。
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
-/// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；
+/// 读注册表 + 进程镜像做预检，`POST /api/td/trading_accounts/refresh_all`（同节）则对全部
+/// 在线账户逐个下发、离线账户跳过；两者都经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`
+/// （fire-and-forget）；
 /// `POST /api/td/orders`（§2.9.12，仅 admin）同一套账户在线预检，再从跨进程共享计数器取
 /// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）；
 /// `POST /api/td/orders/{order_id}/cancel`（§2.9.13，仅 admin）同一套账户在线预检，写
@@ -113,6 +115,9 @@ public:
     ADD_METHOD_TO(TdCtrl::get_history_accounts, "/api/td/history/accounts", drogon::Get);
     ADD_METHOD_TO(TdCtrl::refresh_trading_account,
                   "/api/td/trading_accounts/{1}/refresh",
+                  drogon::Post);
+    ADD_METHOD_TO(TdCtrl::refresh_all_trading_accounts,
+                  "/api/td/trading_accounts/refresh_all",
                   drogon::Post);
     ADD_METHOD_TO(TdCtrl::place_order, "/api/td/orders", drogon::Post);
     ADD_METHOD_TO(TdCtrl::cancel_order, "/api/td/orders/{1}/cancel", drogon::Post);
@@ -191,6 +196,24 @@ public:
     void refresh_trading_account(const drogon::HttpRequestPtr& req,
                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                  const std::string& account_id);
+
+    /// POST `/api/td/trading_accounts/refresh_all`（契约 rest §2.9.11）：手动刷新**全部在线
+    /// （Ready）账户**的资金快照（任意已认证用户，非 admin）→ 每个在线账户各写一帧
+    /// `DZ_FRAME_TD_REFRESH_REQ`（payload 带该账户 `account_id`，`request_id` 固定 0，
+    /// fire-and-forget）。
+    ///
+    /// 预检：domain 装配（503 `td domain unavailable`）→ 写通道不可用（未装配或未就绪）→
+    /// 503 `shm writer not available`。**不做**注册表解析与网关 Running 预检：写帧对象 =
+    /// dzweb 在线集合，在线即代表网关会话存在（同节「全部账户入口」预检 2）；离线账户不写
+    /// 帧、不报错。
+    ///
+    /// 响应：200 `{"ok":true,"requested":N,"skipped":M}`——`requested` = 写帧成功数、
+    /// `skipped` = 注册表已配置但不在线的账户数（注册表不可用 → 0，不猜测）；部分写帧失败
+    /// 仍 200 并附 `failed`；在线集合非空但全部写帧失败 → 503 `shm write failed`；在线集合
+    /// 为空 → 200 `requested:0`。响应只表示已写入事件通道，不返回资金数据、不等待查询完成。
+    void refresh_all_trading_accounts(
+        const drogon::HttpRequestPtr& req,
+        std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/orders`（契约 rest §2.9.12）：手工下单（**仅 admin**），只发限价单。
     /// body `{account_id, instrument_id, direction, position_effect, price, volume,

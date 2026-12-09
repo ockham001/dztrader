@@ -2,11 +2,11 @@
 /**
  * 交易数据页（#246/#247/#248；#737 起为**历史直查入口**）。
  *
- * ## 页面口径（#737，ADR 0079 决策 3/4/6）
+ * ## 页面口径（#737，ADR 0079 决策 3/4/6；#738 追加持仓/资金 tab）
  *
  * 先并行拉「有数据的交易日」与「交易库中出现过的账户」，默认选中最近一个有数据的交易日；
- * 两个 tab 各自按选中交易日 + 账户集走 REST 直查（委托/成交 tab 内是组件局部历史 store，
- * 不接 WS）。实时成交/委托只推给仪表盘，不再喂本页。
+ * 各 tab 按选中交易日 + 账户集走 REST 直查（tab 内是组件局部历史查询状态，不接 WS）。
+ * 实时成交/委托只推给仪表盘，不再喂本页。
  *
  * 三个页面级状态各有独立语义，不能互相冒充：
  * - **降级**（历史端点 `available:false`）：交易库/账户注册表不可读，给提示 + 重试；
@@ -18,15 +18,21 @@
  * StatsBar 只在「选中日期 = 当前交易日」时渲染：统计端点没有 `date` 参数、口径固定为
  * 「当前交易日 + 全部在线账户」，历史日显示今日统计会误导（#737 设计 §3.3）。
  *
+ * 同一个「当前交易日」事实也下发给各 tab（`today`）：资金 tab 的「刷新资金」只在
+ * 「选中日期 = 今天」时可用（#738，契约 rest §2.9.11）。
+ *
  * ## tab 结构
  *
- * `TAB_DEFS` 数组是唯一出口：#738 新增持仓/资金/结算单 tab 只需往数组加一项，
- * 不用改按钮/面板两处结构。`v-show` 保留（切换 tab 不销毁面板，保留滚动位置与 store 窗口）。
+ * `TAB_DEFS` 数组是唯一出口：新增 tab 只往数组加一项，不用改按钮/面板两处结构
+ * （#738 的持仓/资金 tab 即按此追加）。`v-show` 保留（切换 tab 不销毁面板，保留滚动位置与
+ * store 窗口）。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { Component } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import FundsTab from '@/components/trading/FundsTab.vue'
 import OrdersTab from '@/components/trading/OrdersTab.vue'
+import PositionsTab from '@/components/trading/PositionsTab.vue'
 import StatsBar from '@/components/trading/StatsBar.vue'
 import TradesTab from '@/components/trading/TradesTab.vue'
 import TradingDaySelect from '@/components/trading/TradingDaySelect.vue'
@@ -50,7 +56,7 @@ function historyDegradedText(reason: string): string {
 /**
  * 账户注册表（展示名来源之一，ADR 0056 决策 9）：委托/成交的账户列与筛选面板里
  * **未删除**账户的名字按 `account_id` 现查 `account_name`（改名即时生效）。
- * 已删除账户不在注册表里，展示名回落历史端点的 `account_name`/`account_id`（见两个 tab）。
+ * 已删除账户不在注册表里，展示名回落历史端点的 `account_name`/`account_id`（见各 tab）。
  */
 const tdAccounts = useTdAccountsStore()
 
@@ -137,11 +143,14 @@ const accountOptions = computed<string[]>(() => (
   historyAccounts.value.map(entry => entry.account_id)
 ))
 
-/** 两个列表 tab 的共同 props（#737 查询作用域 + 展示元信息） */
+/** 列表 tab 的共同 props（#737 查询作用域 + 展示元信息；#738 追加「今天」判定来源） */
 const tabProps = computed<Record<string, unknown>>(() => ({
   date: selectedDate.value ?? '',
   accountOptions: accountOptions.value,
   accountMeta: historyAccounts.value,
+  // 「今天」= 当前交易日（历史端点的 trading_day，与列表信封同口径；null = 无在线账户）。
+  // 资金 tab 的「刷新资金」按钮只在「选中日期 = 今天」时可用（#738，契约 rest §2.9.11）。
+  today: currentTradingDay.value,
 }))
 
 /** tab 定义（#738 接缝：新增 tab 只需往这个数组加一项） */
@@ -166,6 +175,20 @@ const TAB_DEFS = computed<TradingDataTabDef[]>(() => [
     label: '成交',
     dataTest: 'td-tab-trades',
     component: TradesTab,
+    props: tabProps.value,
+  },
+  {
+    key: 'positions',
+    label: '持仓',
+    dataTest: 'td-tab-positions',
+    component: PositionsTab,
+    props: tabProps.value,
+  },
+  {
+    key: 'funds',
+    label: '资金',
+    dataTest: 'td-tab-funds',
+    component: FundsTab,
     props: tabProps.value,
   },
 ])
