@@ -39,8 +39,10 @@
 #     票要 preflight；`ledger` 永不参与放行判定。旧实现所有子命令写同一个 last-status 且
 #     hook 不看 cmd，于是 `gate ledger`（必然绿）能覆盖掉 build 的红——闭环漏洞（#316 AC2）。
 #     应急逃生 `DZ_ALLOW_RED_GATE=1` 仍把拒绝降级为 WARNING（issue #190）。
-#   - `./scripts/gate.sh --selftest`：分槽写入 + 票型放行判定的三态自测（临时 git 仓库，
-#     不碰工作区；判定逻辑实现在 scripts/gate_status.py，pre-push 共用同一份）。
+#   - `./scripts/gate.sh --selftest`：分槽写入 + 票型放行判定的自测（临时 git 仓库，
+#     不碰工作区；判定逻辑实现在 scripts/gate_status.py，pre-push 共用同一份）。覆盖
+#     部分运行不落槽（preflight --only / --help、build --target、test --test-name）
+#     与整轮落槽（preflight / build / test）两侧。#633 C7 / #712。
 #   - preflight 不取构建锁（只读检查 + 前端 lint），其前端阶段与构建里的 npm 安装
 #     可能重叠 —— 由 preflight.sh 自身的 npm 门控脚本处理。
 #   - **preflight 的部分运行不写放行槽位（#633 C7）**：`gate.sh preflight --only <step>` /
@@ -49,6 +51,11 @@
 #     原样返回真实退出码。理由与 #316 AC2 修的「ledger 覆盖 build 红」同类：pre-push 的
 #     `gate_status.py` 把 preflight 槽当作**纯文档/脚本票的放行依据**，让 `--only docs links`
 #     落槽就等于用一两个检查授权了全量推送。整轮 `gate.sh preflight` 才落槽。
+#   - **局部 build/test 同样不写放行槽位（#712）**：`build --target`、`test --test-name` /
+#     `test --list` 只覆盖改动的很小一面，落槽就等于「一条过滤用例的绿授权全量推送」
+#     ——实测有「红记录被绿过滤用例覆盖」与「从未跑全量却有 rc=0 记录」两种形态。
+#     检测到这些参数时置 `RECORD_SLOT=0`，分命令槽与兼容视图都不写，首尾各打一行说明；
+#     退出码仍是被包装命令的真实退出码。推送前必须跑无局部参数的整轮。
 #   - ledger 透传给 `scripts/check_ledger.py`（需要 `gh` 登录态与网络）。它是 spec 母票
 #     收口前的必跑体检（issue #213）：子票全关后母票必须单独收口，靠记忆发现不了。
 #     R4（#309 AC1）另报「open + ready-for-agent 但正文缺非空 `## 拍板记录` 段」的票
@@ -121,6 +128,21 @@ done
 exit 0
 SEL_FAKE_PREFLIGHT
     chmod +x "$sel_tmp/scripts/preflight.sh"
+    # 假 build.sh / test.sh（#712）：同 preflight，只为断言「gate.sh 在什么条件下调
+    # record_last_status」。真构建 / 全量测试要几分钟，而这里要断言的只是落槽条件，
+    # 故 echo 一行参数即可；参数不校验（真脚本的用法报错由各自的 --selftest 覆盖）。
+    cat >"$sel_tmp/scripts/build.sh" <<'SEL_FAKE_BUILD'
+#!/usr/bin/env bash
+echo "fake build: args=$*"
+exit 0
+SEL_FAKE_BUILD
+    chmod +x "$sel_tmp/scripts/build.sh"
+    cat >"$sel_tmp/scripts/test.sh" <<'SEL_FAKE_TEST'
+#!/usr/bin/env bash
+echo "fake test: args=$*"
+exit 0
+SEL_FAKE_TEST
+    chmod +x "$sel_tmp/scripts/test.sh"
     (
         cd "$sel_tmp" || exit 1
         git init -q -b main .
@@ -277,6 +299,75 @@ SEL_FAKE_PREFLIGHT
         echo "selftest FAIL full preflight slot: rc=${sel_full_rc:-<none>} cmd=${sel_full_cmd:-<none>} head=${sel_full_head:-<none>} (expected rc=0 cmd=preflight head=<HEAD>)" >&2
         sel_fails=$((sel_fails + 1))
     fi
+    # 局部 build/test 不落槽（#712）：与 preflight --only 同类的闭环洞——`gate build --target`
+    # 只编一个 target、`gate test --test-name` 只跑几条用例，却会写 pre-push 读的放行槽。
+    # 后果有两条实测形态：① 全量 test 红（flaky）后跑一条绿的过滤用例即覆盖红记录、解除阻断；
+    # ② 从未跑过全量的票只要跑过一条过滤用例，就有 rc=0 记录 → 「缺记录只警告」变成
+    # 「有记录且绿」直接放行。
+    #
+    # 四态断言（每态**先清槽**，判据是「本次运行没写」而不是「从来没写过」）：
+    #   a) test --test-name 局部 → 分命令槽与兼容视图都不写，且打印「不构成放行证据」；
+    #   b) test 全量 → last-status-test 内容 cmd=test rc=0（全量路径行为不变）；
+    #   c) build --target 局部 → 两处槽位都不写；
+    #   d) build 全量 → last-status-build 内容 cmd=build rc=0。
+    # 兼容视图 `last-status` 一并断言：它虽是「最近一次任意门禁」的提示视图，但只要被局部
+    # 运行改写，人工 `cat .cache/gate/last-status` 就会读到一条假的绿记录。
+    sel_case_cmds=(test test build build test test test test)
+    sel_case_args=("--test-name TimeTest" "" "--target dzcore" "" "--list" "--test-dir libs/core" "--label slow" "--label fast")
+    # skip = 不落槽且打印「不构成放行证据」；skip-quiet = 不落槽即可（`--list` 走上方
+    # 直通分支 exec 掉 test.sh，本就不经过 dispatch，故没有那两行说明）；record = 落槽。
+    sel_case_expect=(skip record skip record skip-quiet skip skip record)
+    sel_case_idx=0
+    while [ "$sel_case_idx" -lt "${#sel_case_cmds[@]}" ]; do
+        sel_case_cmd="${sel_case_cmds[$sel_case_idx]}"
+        sel_case_arg="${sel_case_args[$sel_case_idx]}"
+        sel_case_want="${sel_case_expect[$sel_case_idx]}"
+        sel_case_argv=()
+        if [ -n "$sel_case_arg" ]; then
+            read -r -a sel_case_argv <<<"$sel_case_arg"
+        fi
+        sel_case_label="$sel_case_cmd${sel_case_arg:+ $sel_case_arg}"
+        rm -f "$sel_tmp/.cache/gate/last-status-$sel_case_cmd" "$sel_tmp/.cache/gate/last-status"
+        sel_case_out="$sel_tmp/.seltest_local_$sel_case_idx.out"
+        (
+            cd "$sel_tmp" || exit 1
+            ./scripts/gate.sh "$sel_case_cmd" ${sel_case_argv[@]+"${sel_case_argv[@]}"}
+        ) >"$sel_case_out" 2>&1
+        sel_case_rc=$?
+        sel_case_slot="$sel_tmp/.cache/gate/last-status-$sel_case_cmd"
+        sel_case_legacy="$sel_tmp/.cache/gate/last-status"
+        if [ "$sel_case_want" != "record" ]; then
+            sel_case_written=""
+            for sel_case_file in "$sel_case_slot" "$sel_case_legacy"; do
+                if [ -e "$sel_case_file" ]; then
+                    sel_case_written="$sel_case_written $(basename "$sel_case_file")"
+                fi
+            done
+            sel_case_msg_ok=1
+            if [ "$sel_case_want" = "skip" ] &&
+                ! grep -q 'gate record NOT recorded' "$sel_case_out"; then
+                sel_case_msg_ok=0
+            fi
+            if [ -z "$sel_case_written" ] && [ "$sel_case_rc" = "0" ] && [ "$sel_case_msg_ok" = "1" ]; then
+                echo "selftest ok local run does not record a gate slot ($sel_case_label)"
+            else
+                echo "selftest FAIL local run wrote slot(s):${sel_case_written:- <none>} ($sel_case_label, rc=${sel_case_rc:-<none>}, notice_ok=$sel_case_msg_ok); a partial run must not authorize a push" >&2
+                sel_fails=$((sel_fails + 1))
+            fi
+        else
+            sel_case_slot_cmd="$(sed -n 's/^cmd=//p' "$sel_case_slot" 2>/dev/null | head -1)"
+            sel_case_slot_rc="$(sed -n 's/^rc=//p' "$sel_case_slot" 2>/dev/null | head -1)"
+            sel_case_legacy_cmd="$(sed -n 's/^cmd=//p' "$sel_case_legacy" 2>/dev/null | head -1)"
+            if [ "$sel_case_rc" = "0" ] && [ "$sel_case_slot_cmd" = "$sel_case_cmd" ] &&
+                [ "$sel_case_slot_rc" = "0" ] && [ "$sel_case_legacy_cmd" = "$sel_case_cmd" ]; then
+                echo "selftest ok full run records the slot ($sel_case_label, cmd=$sel_case_slot_cmd rc=$sel_case_slot_rc + compat view)"
+            else
+                echo "selftest FAIL full run slot ($sel_case_label): rc=${sel_case_rc:-<none>} slot_cmd=${sel_case_slot_cmd:-<none>} slot_rc=${sel_case_slot_rc:-<none>} legacy_cmd=${sel_case_legacy_cmd:-<none>} (expected rc=0 and both slots cmd=$sel_case_cmd rc=0)" >&2
+                sel_fails=$((sel_fails + 1))
+            fi
+        fi
+        sel_case_idx=$((sel_case_idx + 1))
+    done
     rm -rf "$sel_tmp"
     if [ "$sel_fails" -ne 0 ]; then
         echo "selftest FAILED: $sel_fails case(s)" >&2
@@ -389,6 +480,41 @@ worktree_content_tree() {
     fi
     rm -f "$tmp_idx"
     echo "${tree_hash:-unknown}"
+}
+
+# 局部运行参数探测（#712）：命中即表示「这条命令只覆盖改动面的一小部分」，因此**不构成
+# 放行证据**，不能写 pre-push 读的槽位（#633 C7 对 preflight 的同一口径，build/test 漏了）。
+#
+# 判据是「验证面被缩小」，不是「带了某个 flag」：
+#   - build：`--target` / `-t` 只编若干 target（#281 起可重复）；
+#   - test：`--test-name` / `-t`（→ ctest -R）、`--test-dir` / `-d`（→ 只发现该目录，CI
+#     分片用）、`--exclude` / `-x`（→ ctest -E，剔掉一些用例）、`--list`（→ ctest -N 只列
+#     不跑）。`-t` 在 build.sh 是 `--target`、在 test.sh 是 `--test-name`，两处都算局部。
+#   - test `--label slow|perf`：只跑穷举/基准档，不是默认 fast 全量；而 `--label fast`
+#     **等于默认整轮**（PRESET 不变），把它判成局部会让真正的全量无法成为放行证据、
+#     反而逼人用 DZ_ALLOW_RED_GATE 逃生口，故只认 slow/perf。
+#   - `--config` 不在此列：debug 跑的是另一套产物，但验证面仍是全量（不是局部运行）。
+#
+# 只做「是否命中 + 命中项」的判定；说明文本由调用方打印（首尾各一次，尾部那份让
+# `| tail -2` 也能看到）。
+detect_local_run_params() {
+    local -a argv=("$@")
+    local i=0 found="" next=""
+    while [ "$i" -lt "${#argv[@]}" ]; do
+        case "${argv[$i]}" in
+            --target|--test-name|--list|--test-dir|--exclude|-t|-d|-x)
+                [ -n "$found" ] || found="${argv[$i]}"
+                ;;
+            --label|-L)
+                next="${argv[$((i + 1))]:-}"
+                case "$next" in
+                    slow|perf) [ -n "$found" ] || found="${argv[$i]} $next" ;;
+                esac
+                ;;
+        esac
+        i=$((i + 1))
+    done
+    printf '%s\n' "$found"
 }
 
 # 前端子命令的报告（**不写分命令槽**，理由见 dispatch 处）。
@@ -521,8 +647,29 @@ case "$CMD" in
         # 不在此处持锁：build.sh / test.sh 自己会取 .cache/build.lock。
         # 若这里先 flock 再调它们，子进程打开同一文件是另一个 open file description，
         # flock 仍然互斥 —— 父子互等，必然死锁（#168 审查发现）。
+        #
+        # **局部运行不落槽（#712）**：`build --target` 与 `test --test-name` / `--list` 等
+        # 只覆盖改动的很小一面，写进 pre-push 读的放行槽就等于「局部绿授权全量推送」
+        # ——与 #633 C7 修的 preflight --only 是同一类闭环洞，build/test 当时漏了。实测形态：
+        # 全量 test 红后一条 `ctest -R "DataBrowser|MarketDbTest"`（107/4925 用例）就把
+        # `last-status-test` 改写成 rc=0；从未跑全量的票也因此拿到 rc=0 记录。
+        # 命中口径（含 `--test-dir` / `--exclude` / `--label slow|perf` 等把验证面缩小的
+        # 参数）集中在 detect_local_run_params，一处维护。检测到局部参数 → RECORD_SLOT=0
+        # （分命令槽与兼容视图都不写）+ 首尾各一行说明；退出码仍是被包装命令的真实退出码。
         dz_export_ccache_env "$ROOT"
+        LOCAL_RUN_PARAM="$(detect_local_run_params ${ARGS[@]+"${ARGS[@]}"})"
+        if [ -n "$LOCAL_RUN_PARAM" ]; then
+            RECORD_SLOT=0
+            echo "gate: $CMD local run ($LOCAL_RUN_PARAM); gate record NOT recorded — a partial run is not push evidence, run a full ./scripts/gate.sh $CMD before pushing" >&2
+        fi
         run_and_report "$CMD" "$ROOT/scripts/$CMD.sh" "${ARGS[@]}"
+        rc=$?
+        if [ -n "$LOCAL_RUN_PARAM" ]; then
+            # verdict 行已在上面打出；这一行放最后，`tail -2` 也能看到「这次不算放行证据」，
+            # 避免把局部运行读成全量全绿（与 preflight 部分运行的收尾行同风格）。
+            echo "gate: $CMD local run ($LOCAL_RUN_PARAM); gate record NOT recorded (.cache/gate/last-status-$CMD untouched)" >&2
+        fi
+        exit "$rc"
         ;;
     preflight)
         # preflight.sh 不加锁：它只做只读检查 + 前端 lint，不与 ninja 争构建树。
