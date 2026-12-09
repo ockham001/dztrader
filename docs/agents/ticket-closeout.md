@@ -88,6 +88,17 @@
 
 `./scripts/preflight.sh` 的**检查清单只有一个真相源：脚本自身的 `run_step` 行**（`./scripts/preflight.sh --help` 直接打印全部步骤名与数量；#289 AC7——此前 AGENTS / 本文 / development-checklist 三处手抄，`AGENTS.md` 漏了「gtest 发现超时」让 #284 终轮验证判 FAIL，白跑 229s + 作废 150s 机时）。每项检查的细节（为什么需要 / 规则 / `--selftest`）写在各检查脚本的文件头。任一项红就停，**先修红，不叠加新改动**。CI linux job 复用同一脚本的 C 段（`--c-only`）。
 
+> **整轮门禁只在最终 HEAD 跑一次（#711）。** `gate build` + `gate test` + `gate preflight` 是「一件交付物的最终体检」，**不是每轮内循环的一部分**：审查前的整轮会被审查修复提交取代，那部分算力直接作废。2026-12-09 串行六票复盘实测——整轮门禁链 3,423s 里 **1,208s（≈587s 墙钟）被作废**，3/6 票在审查前跑整轮后被修复提交取代（#698 506.8s、#700 492.2s、#697 208.8s）。**这些数字的取证口径与原始日志见 `.cache/retro/mine-a-economy.md` §9**（`.cache/` 是 gitignore 的本机证据目录，故此处只引用结论；数字本身可用各票的 `.cache/gate/` 日志复算）。正确节奏是：**最后一轮审查收敛、所有修复 commit 都已提交之后**，在最终 HEAD 上跑一次整轮。审查冻结期间（§1 第 3 条）只跑 `preflight --only` 快检：
+>
+> ```bash
+> ./scripts/gate.sh preflight --tail 8 \
+>     --only "include hygiene" --only "clang-format" --only "log format"
+> ```
+>
+> 三步合计 ≈25s（含 include hygiene 的编译器自证 17–20s；实测口径：Linux x86_64 / g++-13 / Release 编译库 / 1,192 条编译命令 / `preflight --only` 墙钟），且**不写放行槽位**（局部运行不构成推送证据，见「门禁结果可追溯」）。#698 那次的教训是具体的：17 次 `preflight --only` 本轮共 159.7s（同上取证口径）但一次没跑，于是 3 处**本票新增文件**的孤儿 include 拖到收尾才红。
+>
+> **新增/改 include 后先跑 include hygiene 单步**（`./scripts/gate.sh preflight --only "include hygiene"`，17–20s）。这条是上面那条的定点版：`include hygiene` 是 preflight 里**唯一**会因「本票新增文件里的孤儿 include」而红的步骤，而它是 31 个 C 段步骤里的第 17 步（全量 32 步含前端；`preflight --help` 打印真实数量）——整轮跑到那里时前面 400s+ 的 build/test 已经白付。#698 的 fix commit `4ab3084e` 只删 3 行，随后整轮重跑 439.8s（同口径）。`.githooks/pre-commit` 已接同一判据的 staged 版（`check_include_hygiene.py --files`，干净 staged 上相对旧 hook 的增量实测 +0.1s 量级、命中孤儿时 +1 次 `-fsyntax-only`），但 hook 是本地护栏、可被 `DZ_SKIP_HOOKS=1` 绕过，**推送前仍以这一步为准**。
+
 > **门禁结果可追溯（#190 / #316 AC2）**：`gate.sh` 的最终 `gate: OK|FAILED` 行固定打在输出**末尾**（`| tail -2` 也可见），每次结果原子写入**分命令槽** `.cache/gate/last-status-<cmd>`（`build` / `test` / `preflight` / `ledger`），并同步写兼容视图 `last-status`（= 最近一次任意门禁，只用于提示）。`.githooks/pre-push` 调 `scripts/gate_status.py check` 按**票型**放行：代码票要求 `build` 与 `test` 都停在当前 HEAD 且 rc=0，纯文档/脚本票要求 `preflight`，**`ledger` 永不参与判定**（旧实现所有子命令写同一个槽且 hook 不看 `cmd`，于是「build 红 → 跑 ledger → 放行」成立，本波 #303 push 后跑 2 次 ledger 实测覆盖掉 preflight 记录）。记录缺失/HEAD 不符只警告；当前 HEAD 上失败才拦截；应急逃生 `DZ_ALLOW_RED_GATE=1`。
 
 > preflight 是**只读**门禁：它不得改动工作区任何受版本控制的文件。新增检查若需要"注入已知错误形态"来自测，必须在临时副本上做（参照 `scripts/check_json_vendor_version.py`），否则一次 Ctrl-C / SIGKILL 就会把工作区留在改坏的状态——而审查冻结窗口恰好禁止这种改动。

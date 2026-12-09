@@ -3,6 +3,9 @@
 #
 # 按 staged 文件触发（目标 <5 秒）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
+#   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
+#     （只判 staged 的 TU；找不到 build/**/compile_commands.json 时打印一次提示后跳过，
+#      不阻断——全新 clone 没有构建树，见下方 #711 段）
 #   - apps/、libs/ 或 strategies/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
 #   - docs/ 与根文档：scripts/check_docs_links.py（工作区全仓扫描）
 #
@@ -11,6 +14,14 @@
 #
 # 权威门禁仍是 ./scripts/preflight.sh 与 CI（见 docs/development-checklist.md C 段）：
 # hook 是快速护栏，不是 preflight 的替代品。
+#
+# include hygiene 为什么在这里（#711）：2026-12-09 六票复盘实测 1,208s 算力被作废，
+# 其中 #698 的整轮门禁在 preflight 的 include hygiene 步（第 17 步）才红——3 处**本票
+# 新增文件**的孤儿 include，fix 只删 3 行、随后整轮重跑 439.8s。全仓 include hygiene
+# 单步 17–20s（实测口径：Linux x86_64 / g++-13 / Release 编译库，1,192 条编译命令，
+# `preflight --only "include hygiene"` 墙钟），进不了这个 <5s 的 hook；但 `--files`
+# 只判 staged 的 TU，干净 staged 上脚本自身约 0.1s、hook 相对 HEAD 版本的增量实测
+# +0.1s 量级（同机、同一 staged 文件、5 次取中位），命中孤儿时 +1 次 -fsyntax-only。
 #
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
 
@@ -34,6 +45,7 @@ fail=0
 detail() { printf 'pre-commit: %s\n' "$*" >&2; }
 
 cpp=()
+tu=()
 need_log=0
 need_docs=0
 for f in "${staged[@]}"; do
@@ -42,6 +54,9 @@ for f in "${staged[@]}"; do
             need_log=1
             case "$f" in
                 *.h|*.hpp|*.c|*.cc|*.cpp) cpp+=("$f") ;;
+            esac
+            case "$f" in
+                *.c|*.cc|*.cpp) tu+=("$f") ;;
             esac
             ;;
         # strategies/ 只触发日志格式检查（#215）：策略代码与 libs/strategy_api 同属
@@ -53,6 +68,13 @@ for f in "${staged[@]}"; do
         docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
     esac
 done
+
+PY=""
+if command -v python3 >/dev/null 2>&1; then
+    PY=python3
+elif command -v python >/dev/null 2>&1; then
+    PY=python
+fi
 
 if [ "${#cpp[@]}" -gt 0 ]; then
     CF="${CLANG_FORMAT:-}"
@@ -82,11 +104,39 @@ if [ "${#cpp[@]}" -gt 0 ]; then
     fi
 fi
 
-PY=""
-if command -v python3 >/dev/null 2>&1; then
-    PY=python3
-elif command -v python >/dev/null 2>&1; then
-    PY=python
+# include hygiene（#711）：只判 staged 的 TU，判据与全仓 step 完全一致（同一脚本、同一份
+# 编译数据库、同一套基线/NOLINT）。三条设计约束：
+#   1. **不阻断不可判定的场景**：找不到编译数据库 → 打印一次提示后跳过（全新 clone 没有
+#      build/，判红会让每个仓库的第一次提交都被挡）。口径与 `check_build_info` 的
+#      「|| true 而不是 || return」一致。
+#   2. staged 的新文件还没进 compile_commands.json（还没重新 configure）是常态 →
+#      `--allow-missing-files` 让脚本自己跳过它并说明；**不在 hook 里重复实现**「哪些
+#      路径在编译库里」的判定（判据只有脚本一处真相源）。CI/手工调用不加这个 flag，
+#      仍是「判不了就 exit 2」。
+#   3. 判红了要阻断（fail=1）：这正是本检查存在的理由——孤儿 include 不该等到收尾整轮
+#      preflight 才发现（#698 为此白付 439.8s 重跑）。
+# 与 clang-format 的口径差异（有意的）：clang-format 校验 **index 内容**，而 include
+# hygiene 用编译器判据、必须有磁盘上的真实文件，所以判的是**工作区内容**。两者只在
+# 「staged 后又改了工作区且没重新 add」时分歧，那一刻提交进去的正是 index 版本——
+# 这种半暂存形态本身已经越过了「一次提交一个自洽改动」，收尾的整轮 preflight 会兜底。
+if [ "${#tu[@]}" -gt 0 ]; then
+    if [ -z "$PY" ] || [ ! -f scripts/check_include_hygiene.py ]; then
+        detail "warning: python or scripts/check_include_hygiene.py missing; skipping include hygiene"
+    else
+        # --allow-missing-files 已涵盖「无编译库」的降级（shell 不必自己探测）：
+        # 脚本缺编译库时打印 SKIP 并 exit 0。
+        # 输出合并后**原样转发**、不按文本形态过滤：静默吞掉「跳过了哪些文件」会让
+        # 「没判」看起来像「判过了」；而用 `grep '^note:'` 认输出前缀等于把脚本的文案
+        # 变成隐式契约，改名即静默失效。成功时只有 1–2 行（OK / SKIP / not judged）。
+        hy_out="$("$PY" scripts/check_include_hygiene.py --allow-missing-files \
+                        --files "${tu[@]}" 2>&1)"
+        hy_rc=$?
+        printf '%s\n' "$hy_out" >&2
+        if [ "$hy_rc" -ne 0 ]; then
+            detail "include hygiene violation (run: python3 scripts/check_include_hygiene.py --files ${tu[*]})"
+            fail=1
+        fi
+    fi
 fi
 
 if [ "$need_log" = 1 ]; then
