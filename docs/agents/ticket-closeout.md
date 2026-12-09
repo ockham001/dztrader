@@ -81,7 +81,14 @@
 
 `gate.sh` 只解析自己的 `--tail N`，其余参数原样透传：`build.sh` 支持 `-t|--target`（→ `cmake --build --target`）、`test.sh` 支持 `-t|--test-name <regex>`（→ `ctest -R`）与 `--list`（→ `ctest -N`，只读列出用例名，不取构建锁）。**票内并行期间用 `--target` / `--test-name` 迭代；所有写作用域完成后才跑全量 build/test**——build 树中间态（他人在途文件未收敛）下的全量构建会因别人的半成品而红，纯浪费（#243/#244/#245 门禁墙钟 13–23 min，其中多轮全量 build 落在写作用域未完成期间）。`--target` / `--test-name` 都**可重复**，重复值累积后一次透传（#281；修复前是覆盖式赋值，只留最后一个且退出码 0，造成门禁假绿）。**唯一例外是 `--list`**：它直通 `ctest -N`，不落 gate 日志、不写 `last-status`（它不是门禁判定）。
 
-**局部 build/test 不构成放行证据（#712）**：`gate build --target` 与 `gate test --test-name` / `--list` 只覆盖改动的很小一面，因此**不写**分命令槽（`.cache/gate/last-status-<cmd>`）与兼容视图 `last-status`，并在输出首尾各打一行 `gate record NOT recorded`。原因与 preflight `--only` 同源：pre-push 的 `gate_status.py` 按票型把 `build` / `test` 槽当作代码票的放行依据，让局部运行落槽就等于「一条过滤用例的绿授权全量推送」——实测形态有两种：全量 test 红（flaky）后一条 `ctest -R` 会覆盖红记录解除阻断；从未跑全量的票也会凭空拿到 rc=0 记录（「缺记录只警告」变「有记录且绿」）。**推送前必须跑无 `--target` / 无 `--test-name` 的整轮**——与 `preflight --only` 同类，局部运行只是内循环。
+**局部 build/test 不构成放行证据（#712）**：凡是把验证面缩小、或一步不跑的参数，都**不写**分命令槽（`.cache/gate/last-status-<cmd>`）与兼容视图 `last-status`，并打一行 `gate record NOT recorded` 说明：
+
+- `build --target` / `-t`（只编若干 target）；
+- `test --test-name` / `-t`、`--test-dir` / `-d`、`--exclude` / `-x`、`--list`（只跑/只列一部分用例）、`--label slow|perf`（只跑穷举/基准档，`--label fast` 等于默认整轮，仍落槽）；
+- `build --help` / `test --help`（一步检查都不跑，落槽等于凭空写绿记录）；
+- build/test 的**用法错误**（rc=2：未知选项 / 缺值 / `--test-dir` 不是测试目录 / 取构建锁失败）——一次都没验证到东西，既不覆盖真实红记录也不制造证据。
+
+原因与 preflight `--only` 同源：pre-push 的 `gate_status.py` 按票型把 `build` / `test` 槽当作代码票的放行依据，让局部运行落槽就等于「一条过滤用例的绿授权全量推送」——实测形态有两种：全量 test 红（flaky）后一条 `ctest -R` 会覆盖红记录解除阻断；从未跑全量的票也会凭空拿到 rc=0 记录（「缺记录只警告」变「有记录且绿」）。**推送前必须跑无局部参数的整轮**——局部运行只是内循环。
 
 定向迭代的两个高频踩坑（#249–#251 合计浪费 10 次 gate 调用）：
 

@@ -130,16 +130,30 @@ SEL_FAKE_PREFLIGHT
     chmod +x "$sel_tmp/scripts/preflight.sh"
     # 假 build.sh / test.sh（#712）：同 preflight，只为断言「gate.sh 在什么条件下调
     # record_last_status」。真构建 / 全量测试要几分钟，而这里要断言的只是落槽条件，
-    # 故 echo 一行参数即可；参数不校验（真脚本的用法报错由各自的 --selftest 覆盖）。
+    # 故 echo 一行参数即可；只额外照抄一条真实语义——未知选项 / 非法 --label 归 rc=2
+    # （build.sh / test.sh 的用法错误码，用来钉住「用法错误不写放行槽」）。
     cat >"$sel_tmp/scripts/build.sh" <<'SEL_FAKE_BUILD'
 #!/usr/bin/env bash
 echo "fake build: args=$*"
+for arg in "$@"; do
+    case "$arg" in --bogus) exit 2 ;; esac
+done
 exit 0
 SEL_FAKE_BUILD
     chmod +x "$sel_tmp/scripts/build.sh"
     cat >"$sel_tmp/scripts/test.sh" <<'SEL_FAKE_TEST'
 #!/usr/bin/env bash
 echo "fake test: args=$*"
+prev=""
+for arg in "$@"; do
+    case "$arg" in
+        --bogus) exit 2 ;;
+    esac
+    case "$prev" in
+        --label|-L) case "$arg" in fast|slow|perf) ;; *) exit 2 ;; esac ;;
+    esac
+    prev="$arg"
+done
 exit 0
 SEL_FAKE_TEST
     chmod +x "$sel_tmp/scripts/test.sh"
@@ -305,23 +319,30 @@ SEL_FAKE_TEST
     # ② 从未跑过全量的票只要跑过一条过滤用例，就有 rc=0 记录 → 「缺记录只警告」变成
     # 「有记录且绿」直接放行。
     #
-    # 四态断言（每态**先清槽**，判据是「本次运行没写」而不是「从来没写过」）：
-    #   a) test --test-name 局部 → 分命令槽与兼容视图都不写，且打印「不构成放行证据」；
-    #   b) test 全量 → last-status-test 内容 cmd=test rc=0（全量路径行为不变）；
-    #   c) build --target 局部 → 两处槽位都不写；
-    #   d) build 全量 → last-status-build 内容 cmd=build rc=0。
+    # 断言分两组（每态**先清槽**，判据是「本次运行没写」而不是「从来没写过」）：
+    #   【四态，issue #712 的 AC】a) test --test-name 局部 → 两处槽位都不写 + 打说明；
+    #                              b) test 全量 → last-status-test 内容 cmd=test rc=0；
+    #                              c) build --target 局部 → 两处槽位都不写 + 打说明；
+    #                              d) build 全量 → last-status-build 内容 cmd=build rc=0。
+    #   【参数口径回归】`--list` / `--test-dir` / `--label slow` 也是局部（不落槽），
+    #                    `--label fast` 等于默认整轮（必须落槽）；`--help` 一步不跑（不落槽）。
     # 兼容视图 `last-status` 一并断言：它虽是「最近一次任意门禁」的提示视图，但只要被局部
     # 运行改写，人工 `cat .cache/gate/last-status` 就会读到一条假的绿记录。
-    sel_case_cmds=(test test build build test test test test)
-    sel_case_args=("--test-name TimeTest" "" "--target dzcore" "" "--list" "--test-dir libs/core" "--label slow" "--label fast")
-    # skip = 不落槽且打印「不构成放行证据」；skip-quiet = 不落槽即可（`--list` 走上方
-    # 直通分支 exec 掉 test.sh，本就不经过 dispatch，故没有那两行说明）；record = 落槽。
-    sel_case_expect=(skip record skip record skip-quiet skip skip record)
+    #
+    # 【用法错误不落槽】`--bogus` / `--label bogus` 让叶子脚本 rc=2（一次都没验证到东西）：
+    # 既不能覆盖掉真实的红记录，也不能凭空造证据。
+    sel_case_cmds=(test test build build test test test test build test test test)
+    sel_case_args=("--test-name TimeTest" "" "--target dzcore" "" "--list" "--test-dir libs/core" "--label slow" "--label fast" "--help" "--help" "--bogus" "--label bogus")
+    # skip = 不落槽且打印「不构成放行证据」；skip-usage = 不落槽 + rc=2 + 打 usage 说明；
+    # record = 落槽。
+    sel_case_expect=(skip record skip record skip skip skip record skip skip skip-usage skip-usage)
+    sel_case_rc_expect=(0 0 0 0 0 0 0 0 0 0 2 2)
     sel_case_idx=0
     while [ "$sel_case_idx" -lt "${#sel_case_cmds[@]}" ]; do
         sel_case_cmd="${sel_case_cmds[$sel_case_idx]}"
         sel_case_arg="${sel_case_args[$sel_case_idx]}"
         sel_case_want="${sel_case_expect[$sel_case_idx]}"
+        sel_case_want_rc="${sel_case_rc_expect[$sel_case_idx]}"
         sel_case_argv=()
         if [ -n "$sel_case_arg" ]; then
             read -r -a sel_case_argv <<<"$sel_case_arg"
@@ -343,26 +364,28 @@ SEL_FAKE_TEST
                     sel_case_written="$sel_case_written $(basename "$sel_case_file")"
                 fi
             done
+            # 说明行文：「不构成放行证据」。skip 与 skip-usage 都必须打（只是措辞不同，
+            # 都含 "gate record NOT recorded"），故用同一个判据。
             sel_case_msg_ok=1
-            if [ "$sel_case_want" = "skip" ] &&
-                ! grep -q 'gate record NOT recorded' "$sel_case_out"; then
+            if ! grep -q 'gate record NOT recorded' "$sel_case_out"; then
                 sel_case_msg_ok=0
             fi
-            if [ -z "$sel_case_written" ] && [ "$sel_case_rc" = "0" ] && [ "$sel_case_msg_ok" = "1" ]; then
-                echo "selftest ok local run does not record a gate slot ($sel_case_label)"
+            if [ -z "$sel_case_written" ] && [ "$sel_case_rc" = "$sel_case_want_rc" ] &&
+                [ "$sel_case_msg_ok" = "1" ]; then
+                echo "selftest ok local run does not record a gate slot ($sel_case_label, rc=$sel_case_rc)"
             else
-                echo "selftest FAIL local run wrote slot(s):${sel_case_written:- <none>} ($sel_case_label, rc=${sel_case_rc:-<none>}, notice_ok=$sel_case_msg_ok); a partial run must not authorize a push" >&2
+                echo "selftest FAIL local run wrote slot(s):${sel_case_written:- <none>} ($sel_case_label, rc=${sel_case_rc:-<none>} want=$sel_case_want_rc, notice_ok=$sel_case_msg_ok); a partial run must not authorize a push" >&2
                 sel_fails=$((sel_fails + 1))
             fi
         else
             sel_case_slot_cmd="$(sed -n 's/^cmd=//p' "$sel_case_slot" 2>/dev/null | head -1)"
             sel_case_slot_rc="$(sed -n 's/^rc=//p' "$sel_case_slot" 2>/dev/null | head -1)"
             sel_case_legacy_cmd="$(sed -n 's/^cmd=//p' "$sel_case_legacy" 2>/dev/null | head -1)"
-            if [ "$sel_case_rc" = "0" ] && [ "$sel_case_slot_cmd" = "$sel_case_cmd" ] &&
-                [ "$sel_case_slot_rc" = "0" ] && [ "$sel_case_legacy_cmd" = "$sel_case_cmd" ]; then
+            if [ "$sel_case_rc" = "$sel_case_want_rc" ] && [ "$sel_case_slot_cmd" = "$sel_case_cmd" ] &&
+                [ "$sel_case_slot_rc" = "$sel_case_want_rc" ] && [ "$sel_case_legacy_cmd" = "$sel_case_cmd" ]; then
                 echo "selftest ok full run records the slot ($sel_case_label, cmd=$sel_case_slot_cmd rc=$sel_case_slot_rc + compat view)"
             else
-                echo "selftest FAIL full run slot ($sel_case_label): rc=${sel_case_rc:-<none>} slot_cmd=${sel_case_slot_cmd:-<none>} slot_rc=${sel_case_slot_rc:-<none>} legacy_cmd=${sel_case_legacy_cmd:-<none>} (expected rc=0 and both slots cmd=$sel_case_cmd rc=0)" >&2
+                echo "selftest FAIL full run slot ($sel_case_label): rc=${sel_case_rc:-<none>} slot_cmd=${sel_case_slot_cmd:-<none>} slot_rc=${sel_case_slot_rc:-<none>} legacy_cmd=${sel_case_legacy_cmd:-<none>} (expected rc=$sel_case_want_rc and both slots cmd=$sel_case_cmd rc=$sel_case_want_rc)" >&2
                 sel_fails=$((sel_fails + 1))
             fi
         fi
@@ -418,9 +441,14 @@ fi
 # 门禁判定——不写 last-status，免得把「查用例名」写进 pre-push 守卫的历史（#281）。
 # 放在 --tail 解析之后：--list 是查询，--tail N 没有意义，但一起传时不应把它漏给
 # test.sh 变成 "unknown option"。
+#
+# 直通 `exec` 绕过了下面的 dispatch，因此「不构成放行证据」的说明也在这里补一句（#712
+# 审查：文档说 `--list` 会打这行，而它根本到不了 dispatch）。它本就不写槽，说明只是让
+# 「这次运行没有放行证据」对人和对脚本都可见。
 if [ "$CMD" = "test" ]; then
     for arg in "${ARGS[@]}"; do
         if [ "$arg" = "--list" ]; then
+            echo "gate: test local run (--list); gate record NOT recorded — a partial run is not push evidence, run a full ./scripts/gate.sh test before pushing" >&2
             exec "$ROOT/scripts/test.sh" "${ARGS[@]}"
         fi
     done
@@ -485,7 +513,7 @@ worktree_content_tree() {
 # 局部运行参数探测（#712）：命中即表示「这条命令只覆盖改动面的一小部分」，因此**不构成
 # 放行证据**，不能写 pre-push 读的槽位（#633 C7 对 preflight 的同一口径，build/test 漏了）。
 #
-# 判据是「验证面被缩小」，不是「带了某个 flag」：
+# 判据是「验证面被缩小 / 一步都没跑」，不是「带了某个 flag」：
 #   - build：`--target` / `-t` 只编若干 target（#281 起可重复）；
 #   - test：`--test-name` / `-t`（→ ctest -R）、`--test-dir` / `-d`（→ 只发现该目录，CI
 #     分片用）、`--exclude` / `-x`（→ ctest -E，剔掉一些用例）、`--list`（→ ctest -N 只列
@@ -493,6 +521,10 @@ worktree_content_tree() {
 #   - test `--label slow|perf`：只跑穷举/基准档，不是默认 fast 全量；而 `--label fast`
 #     **等于默认整轮**（PRESET 不变），把它判成局部会让真正的全量无法成为放行证据、
 #     反而逼人用 DZ_ALLOW_RED_GATE 逃生口，故只认 slow/perf。
+#   - `-h|--help`（build.sh / test.sh）：**一步检查都不跑**、直接 exit 0，落槽等于凭空写下
+#     一条绿的放行证据——与 preflight 的 `PREFLIGHT_NOOP` 同型（#633 C7 修的是 preflight
+#     那一支，#712 审查发现 build/test 这一支漏了：实测先放一条 rc=1 的红记录，再跑
+#     `gate test --help` 就被改写成 rc=0）。也识别 `--help=...` 之外的未知选项与此无关。
 #   - `--config` 不在此列：debug 跑的是另一套产物，但验证面仍是全量（不是局部运行）。
 #
 # 只做「是否命中 + 命中项」的判定；说明文本由调用方打印（首尾各一次，尾部那份让
@@ -502,7 +534,7 @@ detect_local_run_params() {
     local i=0 found="" next=""
     while [ "$i" -lt "${#argv[@]}" ]; do
         case "${argv[$i]}" in
-            --target|--test-name|--list|--test-dir|--exclude|-t|-d|-x)
+            --target|--test-name|--list|--test-dir|--exclude|-t|-d|-x|-h|--help)
                 [ -n "$found" ] || found="${argv[$i]}"
                 ;;
             --label|-L)
@@ -552,8 +584,21 @@ run_and_report() {
     shift
     "$@" >"$LOG" 2>&1
     local rc=$?
-    # 落槽由调用方决定：RECORD_SLOT=0 表示「这次运行不构成放行证据」（目前只有 preflight 的
-    # 部分运行用）。默认落槽，build/test/ledger 的既有行为不变。
+    # 用法错误（rc=2）不是「验证结果」，不该写放行槽（#712 审查 NON-BLOCKING）：build.sh /
+    # test.sh 用 rc=2 表示「未知选项 / 缺值 / --test-dir 不是测试目录 / 取构建锁失败」——
+    # 一次都没验证到东西。记成「当前 HEAD 上 build/test 红」会误拦推送，而记成别的又会
+    # 制造假证据。跳过落槽后 gate_status 的处置是「缺记录 → 只警告」，不会变成假绿。
+    # 只对 build/test 生效：其它子命令（preflight/ledger/smoke-live）的 rc=2 语义由各自
+    # 脚本定义，不在本票范围。
+    if [ "$rc" -eq 2 ] && { [ "$cmd" = "build" ] || [ "$cmd" = "test" ]; }; then
+        RECORD_SLOT=0
+        echo "gate: $cmd exited rc=2 (usage / environment error); gate record NOT recorded — nothing was verified" >&2
+    fi
+    # 落槽由调用方决定：RECORD_SLOT=0 表示「这次运行不构成放行证据」。用它的有三处：
+    # preflight 的部分运行（--only/--from，以及一步不跑的 --help，#633 C7）、build/test 的
+    # 局部运行（--target / --test-name / --test-dir / --exclude / --list / --help，#712）、
+    # 以及上面的用法错误。其余情形默认落槽——ledger 与整轮 build/test/preflight 的既有
+    # 行为不变。
     if [ "${RECORD_SLOT:-1}" -eq 1 ]; then
         record_last_status "$cmd" "$rc"
     fi
