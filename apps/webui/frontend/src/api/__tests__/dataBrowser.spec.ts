@@ -36,6 +36,8 @@ describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
     name: 'instruments',
     label: '合约信息',
     deletable: true,
+    // 删除语义提示由注册表下发（契约 rest §2.11.2 可选字段，#707）
+    delete_hint: '删除为尽力而为：td 下次全量同步会把这些合约写回',
     empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
     columns: [
       { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
@@ -51,9 +53,10 @@ describe('dataBrowserApi 数据浏览器端点（契约 rest §2.11）', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/data-browser/tables')
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBeUndefined()  // GET 不显式写 method
-    // 响应原样解析：注册表字段（含列元数据与可选 empty_hint）一个不少
+    // 响应原样解析：注册表字段（含列元数据与可选 delete_hint / empty_hint）一个不少
     expect(result.tables).toHaveLength(1)
     expect(result.tables[0].label).toBe('合约信息')
+    expect(result.tables[0].delete_hint).toBe('删除为尽力而为：td 下次全量同步会把这些合约写回')
     expect(result.tables[0].empty_hint).toContain('sync_instruments')
     expect(result.tables[0].columns.map(column => column.name))
       .toEqual(['instrument_id', 'contract_size'])

@@ -35,8 +35,9 @@
  *   「已选 n 行」+ 前 5 个主键 + 「等 n 项」；**不提供「不再提示」**——破坏性操作每次都确认；
  * - 确认后按钮进入 pending（禁用防重复提交），完成后关闭；失败按 `code` 展示真错误
  *   （500 delete_failed / 超时 / 网络 = 「结果未确认」，不得说成已删除、不得静默降级）；
- * - `instruments` 表在工具条下方持久显示「删除为尽力而为：td 下次全量同步会把这些合约
- *   写回」（契约 §2.11.5 的语义不对称；三张小节表的删除是持久的，不显示该提示）；
+ * - 删除语义提示**由注册表 `delete_hint` 字段驱动**（契约 §2.11.2；语义见 §2.11.5）：有值即在
+ *   工具条下方持久显示（`instruments` 填「删除为尽力而为」文案、三张小节表缺省不显示），
+ *   前端不按表名判定（#707）；
  * - 删除成功后由 store 刷新当前查询（保留过滤与排序）并算好 `scrollToRow`，视图负责把
  *   视口定位到该行（删除前锚点行号由 scrollTop 换算，越界 clamp 在 store）。
  *
@@ -51,7 +52,6 @@ import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
-import { dataBrowserDeleteHint } from '@/composables/dataBrowserErrors'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import type {
@@ -129,8 +129,6 @@ const auth = useAuthStore()
 
 /** 删除入口仅 admin 可用（契约 rest §4；服务端 403 是权威兜底） */
 const canDelete = computed<boolean>(() => auth.isAdmin)
-/** `instruments` 删除的「尽力而为」提示（契约 rest §2.11.5；其余表为空串） */
-const deleteHintText = computed<string>(() => dataBrowserDeleteHint(store.selectedTableName))
 
 /** 删除确认对话框开关；**不提供「不再提示」**——破坏性操作每次都确认（#700 拍板） */
 const deleteDialogOpen = ref(false)
@@ -646,15 +644,16 @@ onBeforeUnmount(() => {
         >仅管理员可删除行</span>
       </div>
 
-      <!-- `instruments` 删除的尽力而为语义（契约 rest §2.11.5）：持久提示，其余表不显示 -->
+      <!-- 删除语义提示：注册表 `delete_hint` 字段驱动（契约 rest §2.11.2；语义见 §2.11.5），
+           缺省不显示——前端不按表名判定（#707） -->
       <div
-        v-if="deleteHintText"
+        v-if="store.deleteHintText"
         class="data-view__delete-hint"
         role="note"
-        data-test="data-instruments-delete-hint"
+        data-test="data-delete-hint"
       >
         <Icon name="Tips" :size="14" />
-        <span>{{ deleteHintText }}</span>
+        <span>{{ store.deleteHintText }}</span>
       </div>
 
       <div
@@ -835,12 +834,17 @@ onBeforeUnmount(() => {
           </p>
         </template>
 
-        <!-- 删除语义（契约 rest §2.11.5）：instruments 不得说成永久删除 -->
-        <p v-if="deleteHintText" class="data-view__confirm-note" data-test="data-delete-semantics">
-          {{ deleteHintText }}
+        <!-- 删除语义提示：有 `delete_hint` 用注册表文案（§2.11.5 语义）；缺省回落到
+             页面级通用提示——不承载任何逐表语义，新增可浏览表默认看到它（契约 rest §2.11.2） -->
+        <p
+          v-if="store.deleteHintText"
+          class="data-view__confirm-note"
+          data-test="data-delete-semantics"
+        >
+          {{ store.deleteHintText }}
         </p>
         <p v-else class="data-view__confirm-note" data-test="data-delete-semantics">
-          删除后不可撤销：已删的小节数据不会在下次启动时被种子恢复。
+          删除后不可撤销。
         </p>
       </div>
       <template #footer>
@@ -982,7 +986,7 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
-/* `instruments` 删除的尽力而为语义（契约 rest §2.11.5）：持久提示，其余表不渲染 */
+/* 删除语义提示：注册表 `delete_hint` 字段驱动（契约 rest §2.11.2），缺省不渲染 */
 .data-view__delete-hint {
   display: flex;
   align-items: center;

@@ -1,10 +1,11 @@
-// 数据浏览器的用户可读文案（单一真相源）：行情库不可用原因 / 删除失败码 / 删除语义提示。
+// 数据浏览器的用户可读文案（单一真相源）：行情库不可用原因 / 删除失败码。
 //
 // 契约来源：契约 rest §2.11.3（读端点的降级 reason）、§2.11.4（删除端点的真错误 code 族）、
-// §2.11.5（两张表的删除语义不对称）、§4「前端义务」的数据浏览器段：
+// §4「前端义务」的数据浏览器段：
 // - 删除失败必须按 `code` 展示真错误（尤其 500 `delete_failed` 的「结果未确认」，
 //   不得说成已删除），不得当降级静默吞掉、不得自动重试；
-// - `instruments` 的删除是尽力而为（td 下次全量同步会写回），UI 必须说清。
+// - `instruments` 删除尽力而为 / 三张小节表删除持久（§2.11.5）的**文案由注册表
+//   `delete_hint` 字段下发**（§2.11.2），不在本模块按表名硬编码（#707）。
 //
 // 为什么独立成 composable 模块：store 与视图必须同源（与 `tdAccountErrors.ts` 同型）；
 // 删除端点 503 的 `reason` 与读端点是同一套原因码，文案也从这里取。
@@ -128,23 +129,4 @@ export function isDataBrowserDeleteOutcomeUnknown(error: unknown): boolean {
   if (code === 'store_unavailable' || error.status === 503) return false
   if (code === 'delete_failed') return true
   return error.status >= 500
-}
-
-// ===== 删除语义提示（契约 rest §2.11.5）=====
-
-/**
- * `instruments` 表删除的**尽力而为**提示。
- *
- * 契约 rest §2.11.5：td 下次全量同步会把这些合约 upsert 回来，UI 不得说成永久删除；
- * 三张小节表的删除相反是持久的（播种门禁按表判定，已删行不会下次启动复活）。
- *
- * 为什么按表名标注：表注册表（§2.11.2）没有承载这条语义的字段，这是契约明文指定的
- * 唯一一处语义例外；新增可浏览表默认无提示，不影响「注册表加一条即可浏览」。
- */
-export const DATA_BROWSER_EPHEMERAL_DELETE_HINT =
-  '删除为尽力而为：td 下次全量同步会把这些合约写回'
-
-/** 某表是否需要在删除入口旁展示「尽力而为」提示（当前只有合约字典） */
-export function dataBrowserDeleteHint(tableName: string): string {
-  return tableName === 'instruments' ? DATA_BROWSER_EPHEMERAL_DELETE_HINT : ''
 }
