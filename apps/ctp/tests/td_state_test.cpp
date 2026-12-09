@@ -81,8 +81,15 @@ TEST_F(TdStateMachineTest, FullHappyPath) {
     EXPECT_EQ(sm.status().progress_current, 8);
     EXPECT_EQ(sm.status().progress_desc, "加载合约...");
 
-    // LoadingInstruments -> Ready
-    notif = sm.on_instruments_loaded();
+    // LoadingInstruments -> QueryingSettlement (#739, 9/10)
+    notif = sm.on_req_settlement_query();
+    EXPECT_EQ(sm.state(), TdState::QueryingSettlement);
+    EXPECT_EQ(sm.status().progress_current, 9);
+    EXPECT_EQ(sm.status().progress_desc, "查询结算单...");
+    EXPECT_FALSE(notif.has_value());
+
+    // QueryingSettlement -> Ready
+    notif = sm.on_settlement_query_done();
     EXPECT_EQ(sm.state(), TdState::Ready);
     ASSERT_TRUE(notif.has_value());
     EXPECT_EQ(notif->message, "交易就绪");
@@ -531,10 +538,39 @@ TEST_F(TdStateMachineTest, AuthenticateFromLoggingInRejected) {
     EXPECT_FALSE(notif.has_value());
 }
 
-TEST_F(TdStateMachineTest, InstrumentsLoadedFromNonLoadingRejected) {
+TEST_F(TdStateMachineTest, SettlementQueryFromNonLoadingRejected) {
     sm.on_connect();
     sm.on_front_connected();
-    auto notif = sm.on_instruments_loaded();  // Connected 状态拒绝
+    auto notif = sm.on_req_settlement_query();  // Connected 状态拒绝
+    EXPECT_EQ(sm.state(), TdState::Connected);
+    EXPECT_FALSE(notif.has_value());
+}
+
+/// #739: 结算单查询段进度 9/10「查询结算单...」，且**没有失败态** —— 状态机只有
+/// 「发起 -> Ready」两步，任何非线路由都不会把它推进到失败态。
+TEST_F(TdStateMachineTest, SettlementQueryStepHasProgressNineAndNoFailureState) {
+    sm.on_connect();
+    sm.on_front_connected();
+    sm.on_req_authenticate();
+    sm.on_authenticate_success();
+    sm.on_req_login();
+    sm.on_login_success("v", "20260726", "09:00:00");
+    sm.on_req_settlement_confirm();
+    sm.on_settlement_confirmed();
+    const auto notif = sm.on_req_settlement_query();
+    EXPECT_FALSE(notif.has_value());
+    EXPECT_EQ(sm.state(), TdState::QueryingSettlement);
+    EXPECT_EQ(sm.status().progress_current, 9);
+    EXPECT_EQ(sm.status().progress_max, 10);
+    EXPECT_EQ(sm.status().progress_desc, "查询结算单...");
+    // 失败态集合不含它（契约 td-status §2.2：它是唯一没有失败态的登录段）。
+    EXPECT_FALSE(sm.status().last_error.has_value());
+}
+
+TEST_F(TdStateMachineTest, SettlementQueryDoneFromNonQueryingRejected) {
+    sm.on_connect();
+    sm.on_front_connected();
+    auto notif = sm.on_settlement_query_done();  // Connected 状态拒绝
     EXPECT_EQ(sm.state(), TdState::Connected);
     EXPECT_FALSE(notif.has_value());
 }
@@ -595,7 +631,8 @@ TEST_F(TdStateMachineTest, ReadyStateProgressIsMax) {
     sm.on_login_success("v", "d", "t");
     sm.on_req_settlement_confirm();
     sm.on_settlement_confirmed();
-    sm.on_instruments_loaded();
+    sm.on_req_settlement_query();
+    sm.on_settlement_query_done();
     EXPECT_EQ(sm.status().progress_current, sm.status().progress_max);
     EXPECT_EQ(sm.status().progress_current, 10);
 }
@@ -643,7 +680,8 @@ TEST_F(TdStateMachineTest, LastErrorClearedOnReady) {
     sm.on_login_success("v1.0", "20260726", "09:00:00");
     sm.on_req_settlement_confirm();
     sm.on_settlement_confirmed();
-    sm.on_instruments_loaded();
+    sm.on_req_settlement_query();
+    sm.on_settlement_query_done();
     ASSERT_EQ(sm.state(), TdState::Ready);
     EXPECT_FALSE(sm.status().last_error.has_value());
 }

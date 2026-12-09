@@ -479,6 +479,10 @@ void TdApi::process_event(Event& event) {
         case EventType::OnRspQryInstrument:
             dispatch<OnRspQryInstrumentField>(event, &AccountSession::on_rsp_qry_instrument);
             return;
+        case EventType::OnRspQrySettlementInfo:
+            dispatch<OnRspQrySettlementInfoField>(event,
+                                                  &AccountSession::on_rsp_qry_settlement_info);
+            return;
         case EventType::OnRtnOrder:
             dispatch<OnRtnOrderField>(event, &AccountSession::on_rtn_order);
             return;

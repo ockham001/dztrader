@@ -161,6 +161,8 @@ public:
     void on_rsp_user_login(const OnRspTdUserLoginField& f);
     void on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmField& f);
     void on_rsp_qry_instrument(const OnRspQryInstrumentField& f);
+    /// 结算单查询响应 (#739)：`Content` 分片累加，`is_last` 时拼接落库并推进登录收尾。
+    void on_rsp_qry_settlement_info(const OnRspQrySettlementInfoField& f);
     void on_rtn_order(const OnRtnOrderField& f);
     void on_rtn_trade(const OnRtnTradeField& f);
 
@@ -417,6 +419,18 @@ public:
     void set_instrument_send_hook(InstrumentSendFn hook);
     /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
     void request_instrument_query_for_test();
+
+    /// 结算单查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQrySettlementInfo` 返回码。
+    /// 与 `set_instrument_send_hook` 同形：没有它，「发送被拒 / OnRspError / 超时」三条失败
+    /// 出口在测试里不可达，只能靠读代码确认（docs/unit-test-standard.md §1.1）。
+    using SettlementInfoSendFn = std::function<int(CThostFtdcQrySettlementInfoField&, int)>;
+    void set_settlement_info_send_hook(SettlementInfoSendFn hook);
+    /// 测试夹具专用：驱动生产结算单查询（会话须在 `QueryingSettlement`）。
+    void request_settlement_query_for_test();
+    /// 测试夹具专用：缩短结算单查询看门狗（生产 = kSettlementQueryTimeout）。
+    /// 与 `set_settlement_confirm_timeout_for_test` 同一手法：用 0 时长让真 TimerQueue
+    /// `tick()` 立即触发，验证的是真回调而不是「定时器排上了」。
+    void set_settlement_query_timeout_for_test(std::chrono::seconds timeout);
 
     /// 待写缓冲的**内存上限**（#624 / ADR 0071 决策 5）：10 万行，约 20MB。
     ///
@@ -856,6 +870,21 @@ private:
     /// 取消基准持仓查询单次尝试的超时定时器.
     void cancel_position_query_timeout_timer();
 
+    // === 登录收尾：结算单查询 (#739, 契约 td-status §2.2 / td-data-sync §4) ===
+    /// 由登录收尾状态机进入 `kQuerySettlement` 时调用：状态机 LoadingInstruments ->
+    /// QueryingSettlement (9/10) 并发起 `ReqQrySettlementInfo`。
+    void begin_settlement_query();
+    /// 发起结算单查询（与合约/持仓/资金查询共用 pacer 闸门 + request_id + 看门狗）。
+    /// `TradingDay` 留空 = 查柜台当前交易日的结算单；落库日期取响应里的 TradingDay。
+    void req_qry_settlement_info();
+    /// 结算单查询失败/超时收口（**非致命**）：WARN + 一条 popup=false 通知，随后照常
+    /// 推进登录收尾到 Ready（契约 td-status §2.2）。重复调用幂等。
+    void on_settlement_query_failed(std::string_view reason);
+    /// 武装结算单查询看门狗（幂等：已在计时则不动；流控 -3 重试不续命）。
+    void arm_settlement_query_watchdog();
+    /// 取消结算单查询看门狗（查询收口 / 断连 / 登出时清理）。
+    void cancel_settlement_query_watchdog();
+
     /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
     void write_order_rpt(const DzOrderReport& rpt);
 
@@ -1039,7 +1068,7 @@ private:
     /// 发起资金查询 (登录收尾阶段二; 只在持仓查询成功后发起).
     void req_qry_trading_account();
     /// 持仓查询成功 + 资金查询完结后的统一收尾:
-    /// 缓冲重放 -> flush 屏障 -> on_instruments_loaded 转 Ready.
+    /// 结算单查询 -> 缓冲重放 -> flush 屏障 -> on_settlement_query_done 转 Ready (#739)。
     /// 查询阶段未完成时调用 no-op (防御: 持仓查询重试耗尽后不会走到这里).
     void finalize_login();
 
@@ -1315,7 +1344,7 @@ private:
     /// 彻底覆盖 "查询在途断连重连" 交错。
     uint64_t query_gen_ = 0;
 
-    /// CTP 查询闸门（ADR 0055 决策 1）：登录链三查询与运行期资金刷新共用
+    /// CTP 查询闸门（ADR 0055 决策 1）：登录链查询与运行期资金刷新共用
     /// 「同一时刻至多 1 笔在途 + 任意两笔发送间隔 >= 最小间隔」。
     QueryPacer query_pacer_;
     /// 运行期按需查询调度（ADR 0055 决策 2；#458 接入触发源，当前只建类与单测）。
@@ -1344,6 +1373,7 @@ private:
     OrderActionSendFn order_action_send_hook_;
     OrderInsertSendFn order_insert_send_hook_;
     PositionQuerySendFn position_query_send_hook_;
+    SettlementInfoSendFn settlement_info_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。
@@ -1356,6 +1386,25 @@ private:
     std::chrono::seconds trading_account_query_timeout_ = std::chrono::minutes(5);
     /// 结算单确认在途 request id（0 = 未在途）。响应侧校验它, 丢弃旧链接的迟到响应。
     int settlement_confirm_request_id_ = 0;
+
+    // === 登录收尾：结算单查询 (#739) ===
+    /// 结算单查询看门狗时长（生产 = kSettlementQueryTimeout；测试可缩短）。
+    std::chrono::seconds settlement_query_timeout_ = kSettlementQueryTimeout;
+    /// 结算单查询在途 request id（0 = 未在途）。响应/OnRspError 侧校验它。
+    int settlement_query_request_id_ = 0;
+    /// 结算单查询 `-3` 流控重试计数（本段最多 kSettlementQueryMaxFlowControlRetries 次）。
+    int settlement_query_retries_ = 0;
+    /// 结算单查询看门狗定时器 id（0 = 无挂起；本会话独占，理由同 account_query_timer_id_）。
+    dztrader::core::TimerQueue::TimerId settlement_query_timer_id_ = 0;
+    /// 结算单正文分片累积器：按**原始字节**累积（GBK 分片可能切在多字节字符中间，
+    /// 逐片转码会在边界产生替换符），`is_last` 时一次拼接再统一转 UTF-8（#739）。
+    SettlementStatementAccumulator settlement_content_;
+    /// 结算单查询响应携带的柜台元数据（最后一片为准；落 `settlement_statements.ext`）。
+    std::string settlement_trading_day_;  ///< 柜台返回的结算单交易日 "YYYYMMDD"（落库 date）
+    std::string settlement_broker_id_;    ///< 柜台 BrokerID（诊断）
+    std::string settlement_currency_id_;  ///< 柜台币种（诊断）
+    int64_t settlement_id_ = 0;           ///< 柜台 SettlementID（结算编号，诊断）
+    int64_t settlement_sequence_no_ = 0;  ///< 最后一片的柜台 SequenceNo（落库 seq）
 
     /// CTP 登录诊断字段 (open 时保存, 用于 ReqAuthenticate/ReqUserLogin)
     std::string broker_id_;

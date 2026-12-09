@@ -60,6 +60,7 @@ enum class EventType : int16_t {
     OnRspUserPasswordUpdate = 119,            ///< 修改登录密码响应
     OnRspTradingAccountPasswordUpdate = 120,  ///< 修改资金密码响应
     OnRspErrorTd = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
+    OnRspQrySettlementInfo = 122,             ///< 结算单查询响应 (多次回调, #739)
 };
 
 /// SPI 线程到主线程的事件载体。

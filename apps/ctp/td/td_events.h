@@ -113,6 +113,16 @@ struct OnRspQryInvestorPositionField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
 };
 
+/// OnRspQrySettlementInfo 回调数据 (#739)：柜台结算单原文**按 Content 分片返回**，
+/// 最后一片 `is_last = true`；消费方必须按到达顺序拼接全部 Content 才是完整原文。
+struct OnRspQrySettlementInfoField {
+    std::optional<CThostFtdcSettlementInfoField> settlement_info;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    int request_id = -1;
+    bool is_last = true;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
 /// OnRspQryOrder 回调数据 (RESTART 补登用)
 struct OnRspQryOrderField {
     std::optional<CThostFtdcOrderField> order;
@@ -256,6 +266,9 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnRspQryInvestorPosition:
             delete static_cast<OnRspQryInvestorPositionField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRspQrySettlementInfo:
+            delete static_cast<OnRspQrySettlementInfoField*>(event.data);  // NOLINT
             break;
         case EventType::OnRspQryOrder:
             delete static_cast<OnRspQryOrderField*>(event.data);  // NOLINT

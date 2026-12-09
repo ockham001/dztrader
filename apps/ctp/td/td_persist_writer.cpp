@@ -497,6 +497,17 @@ void PersistWriter::apply_trade_task(PersistTask& task) {
             stmt.exec();
             break;
         }
+        case PersistTask::Kind::SettlementStatement: {
+            // #739: 结算单归档 (PK account_id + date)。同账户同日重登覆盖为最新一份，
+            // 不追加行; 冲突键来自 schema 声明的列级 PK (build_upsert_sql 机械生成)。
+            SQLite::Statement& stmt = trade_statement_for(task.kind);
+            stmt.reset();
+            stmt.clearBindings();
+            bind_settlement_statement(stmt, std::get<SettlementStatementRecord>(task.data),
+                                      task.account_id, gateway_);
+            stmt.exec();
+            break;
+        }
         case PersistTask::Kind::PositionRebuild: {
             // 单事务重灌 (ADR 0045): 先删该账户当日行再 upsert 本组. 按批内原始序
             // 原位执行 — 早于它的 Position 行被清除, 晚于它的 Position 行覆盖
@@ -558,6 +569,7 @@ void PersistWriter::apply_market_task(PersistTask& task) {
         case PersistTask::Kind::Position:
         case PersistTask::Kind::TradingAccount:
         case PersistTask::Kind::PositionRebuild:
+        case PersistTask::Kind::SettlementStatement:
             // 不可能到达（enqueue 的角色守卫已拒）；放进 switch 只为让 -Wswitch 完整。
             throw std::logic_error("trade task routed to market persist writer");
     }
@@ -719,6 +731,7 @@ void PersistWriter::reset_statements() {
     stmt_instrument_.reset();
     stmt_position_.reset();
     stmt_trading_account_.reset();
+    stmt_settlement_statement_.reset();
     stmt_position_delete_.reset();
 }
 
@@ -729,6 +742,7 @@ bool PersistWriter::owns_kind(PersistTask::Kind kind) const noexcept {
         case PersistTask::Kind::Position:
         case PersistTask::Kind::TradingAccount:
         case PersistTask::Kind::PositionRebuild:
+        case PersistTask::Kind::SettlementStatement:
             return role_ == PersistRole::Trade;
         case PersistTask::Kind::InstrumentBatch:
             return role_ == PersistRole::Market;
@@ -758,6 +772,10 @@ SQLite::Statement& PersistWriter::trade_statement_for(PersistTask::Kind kind) {
         case PersistTask::Kind::TradingAccount:
             slot = &stmt_trading_account_;
             sql = dbschema::build_upsert_sql(tdstore::trading_accounts_schema());
+            break;
+        case PersistTask::Kind::SettlementStatement:
+            slot = &stmt_settlement_statement_;
+            sql = dbschema::build_upsert_sql(tdstore::settlement_statements_schema());
             break;
         case PersistTask::Kind::InstrumentBatch:
             // 合约表不属于交易写入者的语句映射（#643 / ADR 0073 决策 6：只留行情侧一份）。

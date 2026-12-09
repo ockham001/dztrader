@@ -22,8 +22,8 @@ class TdInstrumentQueryTest : public ::testing::Test {
 protected:
     void SetUp() override {
         path_ = dztrader::test::unique_temp_path("dz_td_store", "db");
-        // #645 起 `instruments` 住在行情库（trade.db 降为四张交易表）：本用例只测 SDK 私有
-        // DB 层的编解码/投影，直接按行情域白名单建库；行情库路径由部署环境决定属 `db` 层
+        // #645 起 `instruments` 住在行情库（trade.db 为四张账户交易表，#739 起五张）：本用例只测
+        // SDK 私有 DB 层的编解码/投影，直接按行情域白名单建库；行情库路径由部署环境决定属 `db` 层
         // 测试之外（C API 侧见 `db_instruments_test`）。
         database_ = dztrader::db::Database::open(
             dztrader::db::Config{.backend = "sqlite", .options = {{"path", path_.string()}}},

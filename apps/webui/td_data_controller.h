@@ -51,6 +51,11 @@ namespace dztrader::webui {
 /// 降序）与 `GET /api/td/history/accounts`（交易库中出现过的账户，升序，带 `deleted` /
 /// 展示名）。二者纯只读、无请求参数、不依赖在线集合与行情库，供交易数据页的历史视图使用。
 ///
+/// 结算单归档（#739 新增；契约 rest §2.9.17）：`GET /api/td/settlement_statements`
+/// 返回该账户某交易日（缺省 = 该账户最近有记录的一日）的结算单原文（纯文本
+/// `text/plain; charset=utf-8`）；无记录 → 404，交易库不可读 → §2.9.8 降级体。
+/// 只读交易库、不读行情库、不返回 5xx。
+///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，`POST /api/td/trading_accounts/refresh_all`（同节）则对全部
 /// 在线账户逐个下发、离线账户跳过；两者都经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`
@@ -113,6 +118,7 @@ public:
     ADD_METHOD_TO(TdCtrl::get_risk_stats, "/api/td/risk/stats", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_history_days, "/api/td/history/days", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_history_accounts, "/api/td/history/accounts", drogon::Get);
+    ADD_METHOD_TO(TdCtrl::get_settlement_statements, "/api/td/settlement_statements", drogon::Get);
     ADD_METHOD_TO(TdCtrl::refresh_trading_account,
                   "/api/td/trading_accounts/{1}/refresh",
                   drogon::Post);
@@ -188,6 +194,20 @@ public:
     /// （此时 `deleted` 不可信，不伪造空数组或 `deleted:false`）。
     void get_history_accounts(const drogon::HttpRequestPtr& req,
                               std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
+    /// GET `/api/td/settlement_statements`（#739 新增；契约 rest §2.9.17）：结算单归档原文。
+    ///
+    /// 参数：`account_id` 必填非空（缺失 / 空串 → 400 `{"error":"bad request"}`）；
+    /// `date` 可选，空串等价缺省，非空必须是合法 8 位日历日（否则同样 400）。
+    /// 缺省 `date` = 该账户最近有结算单记录的交易日的原文（`ORDER BY date DESC LIMIT 1`）；
+    /// 指定 `date` 时按 `(account_id, date)` 精确取行（参数绑定，不拼 SQL）。
+    ///
+    /// 命中 → 200 `text/plain; charset=utf-8` + 原文（不 JSON 包装、不解析、不结构化）；
+    /// 该账户无记录 → 404 `{"error":"not found"}`（库可读，不是降级）；
+    /// 交易库不可读 → 200 降级体（只有 available/reason 两键，§2.9.8 五码）。
+    /// `orders_` 未装配（交易库路径来源缺失）→ 200 `query_failed` 降级，不 5xx。
+    void get_settlement_statements(const drogon::HttpRequestPtr& req,
+                                   std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11）：
     /// 手动刷新单账户资金快照（任意已认证用户，非 admin）→ `DZ_FRAME_TD_REFRESH_REQ`。

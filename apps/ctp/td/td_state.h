@@ -32,13 +32,17 @@ struct UnknownEnumCounts {
     }
 };
 
-/// CTP 交易网关状态机状态 (15 状态: 连接/登录链 11 段 + 四个失败态)。
-/// 参考 mdctp MdState, 扩展以覆盖认证/结算确认/合约加载。
+/// CTP 交易网关状态机状态 (16 状态: 连接/登录链 12 段 + 四个失败态)。
+/// 参考 mdctp MdState, 扩展以覆盖认证/结算确认/合约加载/结算单查询。
 ///
 /// 失败态 (ADR 0059 / 契约 td-status §2.2): 登录链上任一段失败后**停在它自己那一段**,
 /// `progress.current` 取该段数值、不回退到上一段 —— 失败只回答「在哪一段」, 段内原因由
-/// `last_error` 承载。四条可失败段各有一个失败态, 常量为 11 + 4 = 15; 链上再没有
+/// `last_error` 承载。四条可失败段各有一个失败态, 常量为 12 + 4 = 16; 链上再没有
 /// 「失败就退回上一段」的路径 (连接超时是唯一例外, 它回 `Idle` 且无失败态)。
+///
+/// 「结算单查询」段 (#739) 刻意**没有失败态**: 它失败只影响归档这一个附加功能, 不影响
+/// 交易, 因此失败时只记 WARN + 一条 `popup=false` 通知并照常推进到 `Ready`
+/// (契约 td-status §2.2)。
 enum class TdState {
     Idle,            ///< 未启动, 初始状态
     Connecting,      ///< API 已 Init, 等待 OnFrontConnected
@@ -53,7 +57,8 @@ enum class TdState {
     SettlementConfirmFailed,  ///< 结算单确认失败, 停在 7/10 (不再回退 LoggedIn); 原因见 last_error
     LoadingInstruments,       ///< ReqQryInstrument 进行中 (流控重试)
     InstrumentsLoadFailed,    ///< 合约加载失败, 停在 8/10 (不再回退 LoggedIn); 原因见 last_error
-    Ready,                    ///< 合约加载完成, 可下单
+    QueryingSettlement,       ///< ReqQrySettlementInfo 进行中 (登录收尾, 9/10); **无失败态** (#739)
+    Ready,                    ///< 登录收尾完成, 可下单
     Disconnected              ///< 网络断开, CTP 自动重连中
 };
 
@@ -292,8 +297,14 @@ public:
                                                                const std::string& message,
                                                                int error_id = 0);
 
-    /// 合约加载完成时调用。
-    std::optional<TdNotification> on_instruments_loaded();
+    /// ReqQrySettlementInfo 发送时调用 (#739)。LoadingInstruments -> QueryingSettlement。
+    /// 进度 9/10「查询结算单...」; **没有失败态** —— 查询失败/超时由调用方 WARN +
+    /// `popup=false` 通知后调用 {@link on_settlement_query_done} 继续收尾。
+    std::optional<TdNotification> on_req_settlement_query();
+
+    /// 结算单查询收口时调用 (#739, 成功 / 失败 / 超时**都**调用)。
+    /// QueryingSettlement -> Ready; 转 Ready 时清空 last_error (契约 td-status §2.5)。
+    std::optional<TdNotification> on_settlement_query_done();
 
     /// 合约加载失败时调用 (查询发送被拒 / `OnRspError` 错误响应 / `is_last` 带错误 / 5 分钟超时)。
     /// 停在 `InstrumentsLoadFailed` (8/10「合约加载失败」), **不再回退到 `LoggedIn`(6)**

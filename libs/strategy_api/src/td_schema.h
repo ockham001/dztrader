@@ -8,10 +8,10 @@
  * **不产生第二份列清单**——列名/列序/主键/索引全部来自两个存储层的声明，声明类型与生成
  * 规则由 `libs/dbschema` 提供。
  *
- * 分域（ADR 0073 决策 8 / ADR 0074 决策 2）：`td_schemas()` 是**交易域**白名单（四张交易表，
- * #645 起 `trade.db` 只有这四张）；`market_schemas()` 是**行情域**白名单（`instruments` +
- * 交易小节三表，声明全在 `libs/marketstore`，#646/#650 起逐张归入）。每个打开的库只注册
- * 自己那份。
+ * 分域（ADR 0073 决策 8 / ADR 0074 决策 2）：`td_schemas()` 是**交易域**白名单（五张交易表，
+ * #645 起 `trade.db` 只有四张交易表，#739 起加 `settlement_statements`）；`market_schemas()`
+ * 是**行情域**白名单（`instruments` + 交易小节三表，声明全在 `libs/marketstore`，#646/#650 起
+ * 逐张归入）。每个打开的库只注册自己那份。
  *
  * 为什么放在 SDK 私有层而不是两个存储层：依赖方向是「SDK DB 层 → 平台 schema 声明」。
  * 反过来（存储层 → DB 端口）会让平台侧重新背上端口依赖，正是 ADR 0041 决策 5 /
@@ -29,7 +29,7 @@
 
 namespace dztrader::db {
 
-/// 交易域全部表声明的投影（`tdstore::tables()`，四张交易表；字段序 = Row 位置序）
+/// 交易域全部表声明的投影（`tdstore::tables()`，五张交易表；字段序 = Row 位置序）
 [[nodiscard]] std::span<const ResourceSchema> td_schemas();
 
 /// 行情域表声明的投影（`marketstore`：合约字典 + 交易小节三表；供行情库只读连接注册白名单）

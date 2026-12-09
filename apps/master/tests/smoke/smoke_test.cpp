@@ -1077,7 +1077,8 @@ protected:
                     return "missing table: " + std::string(table.name);
                 }
             }
-            // AC(#645): 交易库降为四张交易表, 合约字典在行情库 -> 不得残留 instruments 表
+            // AC(#645): 交易库降为四张交易表 (#739 起为五张), 合约字典在行情库
+            // -> 不得残留 instruments 表
             if (present.contains("instruments")) {
                 return "trade db must not contain the instruments table";
             }

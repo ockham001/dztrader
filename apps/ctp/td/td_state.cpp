@@ -242,16 +242,31 @@ std::optional<TdNotification> TdStateMachine::on_settlement_confirm_failed(
     return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "结算单确认失败"};
 }
 
-std::optional<TdNotification> TdStateMachine::on_instruments_loaded() {
+std::optional<TdNotification> TdStateMachine::on_req_settlement_query() {
     if (status_.state != TdState::LoadingInstruments) {
-        SPDLOG_WARN("instruments loaded: unexpected state | state={}",
+        SPDLOG_WARN("settlement query req rejected | state={}",
+                    magic_enum::enum_name(status_.state));
+        return std::nullopt;
+    }
+    // #739: 登录收尾最后一步查询 (进度 9/10「查询结算单...」). 它**没有失败态** ——
+    // 结算单归档失败不影响交易, 失败时调用方只记 WARN + popup=false 通知, 随后仍调
+    // on_settlement_query_done() 转 Ready (契约 td-status §2.2).
+    set_state(TdState::QueryingSettlement);
+    return std::nullopt;
+}
+
+std::optional<TdNotification> TdStateMachine::on_settlement_query_done() {
+    if (status_.state != TdState::QueryingSettlement) {
+        SPDLOG_WARN("settlement query done: unexpected state | state={}",
                     magic_enum::enum_name(status_.state));
         return std::nullopt;
     }
     // 转 Ready = 本次会话建立成功: 清空最近一次失败 (契约 td-status §2.5 清空时机).
     status_.last_error.reset();
     set_state(TdState::Ready);
-    SPDLOG_INFO("instruments loaded, ready to trade");
+    SPDLOG_INFO("settlement query done, ready to trade");
+    // 返回值由调用方丢弃: 「交易就绪」与登录成功合并为一条通知 (ADR 0080 决策 5),
+    // 见 AccountSession::drive_finalizer 的 kReady 分支。
     return TdNotification{.level = DZ_NOTIFY_INFO, .popup = false, .message = "交易就绪"};
 }
 
@@ -285,8 +300,12 @@ void TdStateMachine::set_state(TdState new_state) {
 
     // progress_max=10: Idle=0, Connecting/Disconnected=1, Connected=2,
     // Authenticating/AuthFailed=3, Authenticated=4, LoggingIn/LoginFailed=5, LoggedIn=6,
-    // Confirming/SettlementConfirmFailed=7, LoadingInstruments/InstrumentsLoadFailed=8, Ready=10
+    // Confirming/SettlementConfirmFailed=7, LoadingInstruments/InstrumentsLoadFailed=8,
+    // QueryingSettlement=9, Ready=10
     // 失败态取**它停住的那一段**的数值 (ADR 0059 决策 1): 不回退到上一段, 也不占用端点.
+    // 进度必须**单调前进**: 前端把中间态 `current` 回退当作「会话尝试被主动中止」并清登录
+    // pending (composable/sessionProgress.ts), 因此 9 只能排在 8 之后 —— 结算单查询放在
+    // 合约加载完成后的登录收尾里 (#739).
     switch (new_state) {
         case TdState::Idle:
             status_.progress_desc = "未启动";
@@ -373,6 +392,14 @@ void TdStateMachine::set_state(TdState new_state) {
             status_.progress_max = 10;
             status_.progress_current = 8;
             break;
+        case TdState::QueryingSettlement:
+            // #739: 登录收尾的结算单查询段 (9/10). 与其它段不同, 它**没有失败态**:
+            // 失败不改变进度文案, 只记 WARN + popup=false 通知后照常转 Ready.
+            status_.progress_desc = "查询结算单...";
+            status_.progress_min = 0;
+            status_.progress_max = 10;
+            status_.progress_current = 9;
+            break;
         case TdState::Ready:
             status_.progress_desc = "就绪";
             status_.progress_min = 0;
@@ -405,6 +432,7 @@ DzAccountState account_state_of(TdState state) noexcept {
         case TdState::SettlementConfirmFailed:  // 失败态属会话未就绪
         case TdState::LoadingInstruments:
         case TdState::InstrumentsLoadFailed:  // 失败态属会话未就绪
+        case TdState::QueryingSettlement:     // 登录收尾查询段仍属会话未就绪
             return DZ_ACCOUNT_LOGGING_IN;
         case TdState::Ready:
             return DZ_ACCOUNT_READY;

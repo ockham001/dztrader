@@ -39,3 +39,9 @@ Accepted（2026-11-03，交易数据架构调整）
 ## References
 
 - 账户身份 / 生命周期 / 准确性边界：[ADR 0045](0045-trading-account-identity-lifecycle-and-accuracy.md)；读路径：[ADR 0043](0043-dzweb-direct-db-query-and-ws-push.md)；SDK 侧：[ADR 0044](0044-strategy-sdk-db-layer-privatized.md)；持久化失败策略：[ADR 0042](0042-persist-failure-backpressure-and-retry.md)。
+
+## Amend (#739)
+
+**决策 2「四表统一带 `date`」在事实层面扩为五表**：`trade.db` 新增第五张交易表 `settlement_statements`（柜台结算单原文归档，schema 版本 4）——主键 `(account_id, date)`、`content` 为 TEXT 原文（登录收尾按柜台 `bIsLast` 拼接的 UTF-8 报文）、`seq` 为**柜台分片序号**（最后一片的 `SequenceNo`），**不是**决策 7 的账户级共享 `seq`。该表不推帧、不参与登录日装载与 `MAX(seq)` 水位，故决策 7 与《帧契约：TD 数据同步》§1 的共享 `seq` 口径**不受影响**；`date` 取柜台返回的结算单交易日（`YYYYMMDD`），同一 `(account_id, date)` 重登覆盖为最新一份（upsert）。
+
+本 ADR 其余决策全部不变：单库 `trade.db`（决策 1）、无迁移链——版本不符即旧库改名保留 + 新建空库（决策 5；schema 3 → 4 的后果与用户批准来源见 [ADR 0073](0073-market-db-split-and-version-policy.md) 的 Amend (#739)）、`gateway` 仅审计列不进唯一键、`date` 表示层 `YYYYMMDD` 等。决策 2 中「持仓 / 资金按四表 `MAX(date)`」已被 ADR 0046 修正为两张快照表，本 Amend 不改变该修正。

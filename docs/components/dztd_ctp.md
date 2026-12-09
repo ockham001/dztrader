@@ -48,12 +48,13 @@
 
 ### 登录流程
 
-连接 → 认证（`ReqAuthenticate`）→ 登录（`ReqUserLogin`）→ 结算确认（`ReqSettlementInfoConfirm`）→ 合约加载（`ReqQryInstrument`）→ Ready。状态保护：仅特定状态可发起下一步；合约加载受流控约束重试。
+连接 → 认证（`ReqAuthenticate`）→ 登录（`ReqUserLogin`）→ 结算确认（`ReqSettlementInfoConfirm`）→ 合约加载（`ReqQryInstrument`）→ 持仓 / 资金查询 → 结算单查询（`ReqQrySettlementInfo`，状态 `QueryingSettlement`，9/10「查询结算单...」）→ Ready。状态保护：仅特定状态可发起下一步；合约加载受流控约束重试。
 
 - **本进程暂无登录链自动重试**（缺口，见 #406）：认证失败停在 `AuthFailed`、登录失败停在 `LoginFailed`、结算确认失败停在 `SettlementConfirmFailed`、合约加载失败停在 `InstrumentsLoadFailed`（#494 / #495 / #496 起四段都不再回退），且从这些状态**没有任何路径重发请求**——`AccountSession::req_login()` 只在前置刚连上（`on_front_connected`）与认证刚成功（`on_rsp_authenticate`）两处被调用；`on_sched_timer` / `try_recover_login` / `connect_account_by_id` 都按 `find_session() == nullptr` 过滤，session 已存在时一律跳过。因此失败后账户停在帧侧 `LoggingIn`（`account_state_of` 把链上全部中间态与四个失败态都映射为 `LoggingIn`）。md 侧有 `can_login()` 重登能力（契约 md-status 失败语义），td 尚未对齐。
 - **登录失败停在 5/10 并上浮**（#407 → #495）：五条失败路径（柜台拒绝 / 交易日无效 / 当日基准装载失败 / 登录超时 / **发送被拒**）统一经 `notify_login_failed()` 出口——先 `on_login_failed(code, message, error_id)` 转状态（停在 `LoginFailed`，5/10「登录失败」，**不回退**到 `Authenticated`(4) 或 `Connected`(2)）并写 `last_error`，再以 `DZ_NOTIFY_ERROR` + 弹窗推送 `NOTIFY_UI`。正文带上**具体场景**，不用状态机的通用文案「交易登录失败」——只说失败不说原因，用户拿不到可用信息；超时用「交易登录超时」前缀（与 `auth_failed_message` 同构，ADR 0059 决策 5）。文案构造在 `login_failed_message(code, reason)`（纯函数可单测）。段内原因码五种：`login_rejected`（带 CTP `error_id`；缺 `rsp_info` 时 `-1`）/ `login_timeout` / `login_parse_error`（交易日无效或响应缺登录数据）/ `day_load_failed` / `login_send_failed`（`ReqUserLogin` 返回非 0，非柜台裁决）。状态机拒绝转移（非 `LoggingIn`，如前置已断线或已登出）时不推送，避免弹一条对不上界面状态的告警。
 - **登录链后段失败同样必须让用户看得见，且停在自己那一段**（#488 + #496）：结算单确认失败停在 `SettlementConfirmFailed`（7/10「结算单确认失败」）、合约加载失败停在 `InstrumentsLoadFailed`（8/10「合约加载失败」）——#496 之前两者都回滚到 `LoggedIn`（6/10「已登录」），**和「登录成功、正在初始化」是同一个状态**，前端无法区分。七处失败调用点统一经两个出口：`notify_settlement_confirm_failed(code, reason, error_id)`（结算确认响应被拒 / 发送被拒 → `settlement_rejected`；60 秒看门狗超时 → `settlement_timeout`）与 `notify_instruments_load_failed(code, reason, error_id)`（合约查询发送被拒 / `on_rsp_error` 的合约错误响应 / 合约加载 `is_last` 带错误 → 同为 `instruments_rejected`；查询超时无响应（默认 5 分钟）→ `instruments_timeout`）。两个出口都是：先取消对应定时器，再转状态（含写 `last_error`），再以 `DZ_NOTIFY_ERROR` + 弹窗推送，正文 = 具体场景 + 「本进程不会自动重试该账户；请先登出再重新登录」，由纯函数 `settlement_confirm_failed_message()` / `instruments_load_failed_message()` 构造。此前这两处状态机的 `TdNotification` 在**全部 5 个调用点被丢弃**，失败完全无痕（与 #407 修的是同一类缺陷，只是位置在登录链后段）。状态机拒绝转移（非 `Confirming` / 非 `LoadingInstruments`）时同样不推送。
 - **结算确认有 60 秒看门狗**（#488）：柜台不回 `OnRspSettlementInfoConfirm` 时状态机会永久停在 `Confirming`（7/10），且没有别的路径推进——定时器（`kSettlementConfirmTimeout`）到期即走上面的结算失败出口（转 `SettlementConfirmFailed` + 弹窗，`last_error.code` = `settlement_timeout`）。取值依据是实测：同一丢包前置上该响应耗时 13.5 s / 4.3 s，60 s 留 4.4 倍余量；看门狗误判的代价是用户被迫重登（本进程不自动恢复），故宁可偏长。**迟到响应**（超时转失败态之后才到的真响应）按陈旧响应丢弃——否则会发起一次没有收尾归属的合约查询，账户停在一个既非「已通知失败」也非「正常初始化」的中间态。同理，`ReqSettlementInfoConfirm` 返回非 0 也先转 `Confirming` 再发送，使「发送被拒 / 响应失败 / 超时」共用一个失败出口（此前只记日志，状态停在 6/10 且回调永不到来）。
+- **结算单查询段没有失败态**（#739）：登录收尾最后的 `ReqQrySettlementInfo` 期间状态为 `QueryingSettlement`（9/10「查询结算单...」）；查询失败 / 超时**不中断登录**——只记 WARN + 一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常转 `Ready`。不写 `last_error`、不改变账户状态，`TD_FAILED_STATES` 不增加成员（契约 td-status §2.2/§2.5）。状态转移只有两跳：`LoadingInstruments -> QueryingSettlement`（发送时）、`QueryingSettlement -> Ready`（收口时，成功 / 失败 / 超时都走同一出口）。
 - **连接超时不进失败态，且会拆除会话**（#495 / ADR 0059 决策 7）：30 秒未收到 `OnFrontConnected` 时状态机回 `Idle`（仍是 Offline 三态、仍是唯一允许直接发起登录的端点），`on_connect_timeout()` 写 `last_error.code` = `connect_timeout` 并推出 `NOTIFY_UI` 通知（`connect_timeout_message()`：账户保持在未登录、可直接重新登录——**不说**「请先登出再重新登录」，那是链内失败的恢复路径）。此前这条路径既不写 `last_error`、也**丢弃了状态机返回的通知**（`on_connect_timeout()` 的返回值未接），用户事后在卡片上看不到原因。通知沿用状态机的 ERROR + 弹窗（比 md 同路径的 WARN + 不弹更醒目）：连接超时是用户主动发起登录后 30 s 无回应，值得打断；自动调度补登路径的连不上另有日志可查。给它失败态会把「从未连上」报成「登录中」，改变 `ACCOUNT_STATUS` 对策略侧的语义。**会话随后由主循环 sweep 拆除**（`reap_terminated_sessions()`，判据 = 状态回 `Idle`；不在定时器回调里自毁，那会在成员函数栈帧内 delete this）：不拆会让下一次 `TD_CONNECT` 被 `connect_account_by_id` 的幂等守卫静默跳过，而 `Idle` 下登出按钮又不可用，账户既登录不了也登不出。拆除走 `disconnect_account_by_id`（推终态 + erase），`last_error` 不在拆除时清空。
 - **失败原因持久化**（#427 → #494，契约 td-status §2.5）：`RTN_TD_STATUS` 带 `last_error`（`code` / `message` / `error_id` / `timestamp`），前端在账户卡片持久展示「上次失败：原因（时间）」，并在 `last_error.timestamp` 变化时立即清登录 pending（不再等兜底超时）。清空时机：下一次登录尝试被受理、转 `Ready`；进入 `Idle`（登出）**不清空**——保留供回看。`code` 是机器码，展示层按 `message` 优先、空则按 `code` 映射中文，**不外泄**机器码。
 - **状态帧自带 `account_id`**（#508）：`update_status` 是唯一写帧点，经纯函数 `td_status_payload_for` 取状态机快照的副本填上账户标识再序列化（不修改状态机自身状态）——状态机刻意不持有 account_id（per-account 实例由 `AccountSession` 管理），写帧点补一次即覆盖主循环 sweep / `report_state` / 快照三条路径。此前该字段恒为空串，而前端按「空 = 非法帧」整帧丢弃（契约 td-status §3 的自校验位点），导致交易日 / 登录时间 / 上次失败三处在 UI 上**从来不显示**，只有 `progress` 域（独立帧）正常。
@@ -94,7 +95,7 @@
 
 CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔在途、前置按每秒限额。td 因此给**每个账户一条查询通道**（`QueryPacer` + 运行期 `QueryLane`）：
 
-- **登录链（#457）**：结算确认后查合约、合约加载后查持仓、持仓收口后查资金；三笔共享同一闸门（发送间隔 ≥ 查询通道最小间隔，配置项见契约 td-config），不足间隔用 `TimerQueue` 延后发送（登录收尾状态机与失败语义不变）。持仓基准建立与盘中增量见《持仓维护与偏移转换》——**无周期重查**（ADR 0049）。
+- **登录链（#457 / #739）**：结算确认后查合约、合约加载后查持仓、持仓收口后查资金、资金收口后查结算单原文（`ReqQrySettlementInfo`，状态转 `QueryingSettlement`（9/10「查询结算单...」））；四笔共享同一闸门（`QueryPacer`：发送间隔 ≥ 查询通道最小间隔，配置项见契约 td-config），不足间隔用 `TimerQueue` 延后发送。结算单查询同样走 `defer_query_if_pacer_busy(..., "settlement")` / `note_query_sent` / `note_query_done` + 独立 `request_id` + 10s 看门狗、不接运行期 `QueryLane`；发送返回 `-3`（流控）时 WARN + 1.5s 重试（最多 2 次），其它非 0 视为失败。**结算单查询失败不阻塞登录**：失败 / 超时只记 WARN + 一条 `popup=false` 通知（「结算单查询失败，不影响登录」），随后照常转 `Ready`；不写 `last_error`（契约 td-status §2.2/§2.5）。持仓基准建立与盘中增量见《持仓维护与偏移转换》——**无周期重查**（ADR 0049）。
 - **运行期资金刷新（#458，已落地）**：账户 Ready 后，`OnRtnOrder`（任意状态）/ `OnRtnTrade` / 出入金 `RSP`/`RTN` 置脏；窗口内事件合并，空闲且满足间隔时发一笔，发送后到达的事件在收口后补一笔（不丢）。**无周期查询、无轮询**——只有事件与绝对时间定时器（`TimerQueue`，主循环 `next_timeout` 驱动）。UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样走该置脏入口（#459 已落地：dzweb 端点 + 前端每行刷新）。
 - **失败**：有界退避（≤3 次，10s 超时；#458 已落地），失败不改变账户状态、不阻塞交易；`OnRspError` 入队并按在途 `nRequestID` 路由（#457 已落地，查询被流控拒绝不再悬挂到超时）。
 
@@ -205,7 +206,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 | 写入者 | 库 | 写什么 |
 |---|---|---|
-| 交易写入者 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` 四张账户交易表（schema v3） |
+| 交易写入者 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` / `settlement_statements` 五张账户交易表（schema v4；#739 新增结算单归档表） |
 | 行情写入者 | `$DZTRADER_HOME/db/market.db` | 合约字典 `instruments`（schema v2） |
 
 **`trade.db` 不是交易真相源**（真相在柜台回报与 td 内存态）：持久化失败只降级，不阻塞交易、帧推送与 WebSocket。
@@ -225,7 +226,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
   与 `busy_timeout` 状态，互不共享——任一库的卡顿、损坏、重建都不影响另一个库的写入。本进程全部账户共用同一对
   写入者；主线程只做内存入队，Writer 线程独占各自连接与预编译语句并串行提交——单写者按序提交是账户级 `seq`
   前缀不变量的前提（《帧契约：TD 数据同步》§2）。
-- **任务类型**：交易写入者认委托 / 成交 / 持仓单行 upsert / 资金单行 upsert / 持仓整组重建；行情写入者只认
+- **任务类型**：交易写入者认委托 / 成交 / 持仓单行 upsert / 资金单行 upsert / **结算单单行 upsert（`SettlementStatement`，PK `(account_id, date)`，登录链写入，同账户同日覆盖）** / 持仓整组重建；行情写入者只认
   **合约字典整批**。两个角色的写种类**互不相交**（只有 `FlushSignal` 屏障哨兵共用）；入队不属于本角色的写种类
   时记 ERROR 后丢弃——路由错误不得让数据写进错误的库。行的 upsert 由对应存储层的表声明单源生成幂等 SQL
   （同键覆盖最新态）；`PositionRebuild` 在批内**原位**先 `DELETE` 该账户当日持仓行再写入本组，单事务原子替换
@@ -240,7 +241,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
   由 Writer 线程按退避重连（ADR 0042 决策 3）。
 - **两个库都无迁移链**：DDL 由各自存储层（`tdstore` / `marketstore`）的表声明单源生成，`user_version` 不符或库
   损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。**当前版本：
-  交易库 v3（只剩四张交易表，`instruments` 自 #645 起不在其中）、行情库 v2（三张交易小节表 + `instruments`）**。
+  交易库 v4（五张交易表，新增 `settlement_statements`；`instruments` 自 #645 起不在其中）、行情库 v2（三张交易小节表 + `instruments`）**。
   行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；
   `date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
 
@@ -278,7 +279,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
 全部提交后才推进 Ready——`sync_instruments=true` 的账户登录 Ready 之后立刻查合约一定查得到（《帧契约：合约信息》
 §10 的落库承诺）。两个等待**并行**（不是串行），**总超时 5s**：串行最坏会变成 10s，而超时仍照常推进 Ready 并记
 ERROR + 弹窗通知（ADR 0042 决策 5）。因此 **Ready 的语义是"登录完成、可交易"，不再承诺"DB 已稳定"**；失败批的
-哨兵在重试期间保持 pending，持久化降级不阻塞交易、帧推送与 WS（《帧契约：TD 数据同步》§4）。
+哨兵在重试期间保持 pending，持久化降级不阻塞交易、帧推送与 WS（《帧契约：TD 数据同步》§4）。登录收尾的结算单归档写入也在 `kFlush` 之前入队，因此被同一屏障覆盖（结算单落库承诺与其它登录日写入相同；查询失败 / 超时不改变屏障语义）。
 
 ### 退出与已知限制
 

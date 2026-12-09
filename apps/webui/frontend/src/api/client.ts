@@ -88,9 +88,18 @@ async function parse_error_body(resp: Response): Promise<ApiErrorBody | null> {
   }
 }
 
-async function request<T>(
+/**
+ * 请求内核（#739 从 `request` 抽出）：认证头、超时（含响应体读取）、401 会话失效、
+ * 非 2xx 抛 `ApiError`；响应体解析交给 `parse`。
+ *
+ * 解析必须收进这个函数而不是返回 `Response` 之后再由调用方执行：超时定时器要罩住
+ * **响应体读取**（见下方注释），先返回 `Response` 会把读取放到 `finally` 之后，等于漏罩。
+ * JSON 请求与文本请求（{@link requestText}）的唯一差异就是这一步。
+ */
+async function requestParsed<T>(
   path: string,
-  options: RequestOptions = {}
+  options: RequestOptions,
+  parse: (resp: Response) => Promise<T> | T,
 ): Promise<T> {
   const token = localStorage.getItem('jwt_token')
   const headers: Record<string, string> = {
@@ -150,9 +159,7 @@ async function request<T>(
       throw new ApiError(resp.status, await parse_error_body(resp))
     }
 
-    // 204 No Content
-    if (resp.status === 204) return undefined as T
-    return await (resp.json() as Promise<T>)
+    return await parse(resp)
   } catch (error) {
     // 自己的超时已 abort 过：把底层各种 abort 形态（`AbortError` / `AbortSignal` 取消）
     // 统一成有语义的 ApiTimeoutError，否则调用点只会看到 "The operation was aborted"。
@@ -163,6 +170,50 @@ async function request<T>(
     clearTimeout(timer)
     externalSignal?.removeEventListener('abort', onExternalAbort)
   }
+}
+
+/** 解析 JSON 响应体（204 No Content 返回 undefined，与既有 `api.*` 语义一致） */
+function parseJsonResponse<T>(resp: Response): Promise<T> | T {
+  if (resp.status === 204) return undefined as T
+  return resp.json() as Promise<T>
+}
+
+/** JSON 响应请求（`api.*` 的唯一底层入口；响应体按 JSON 解析） */
+async function request<T>(
+  path: string,
+  options: RequestOptions = {}
+): Promise<T> {
+  return requestParsed(path, options, parseJsonResponse<T>)
+}
+
+/**
+ * 文本响应（#739）：{@link requestText} 的返回形状。
+ *
+ * 与 JSON 请求共用认证头、超时（含响应体读取）、401 会话失效与非 2xx 错误处理；唯一差异是
+ * 响应体不解析。`contentType` 让调用方能区分同一 200 下的「纯文本原文」与「降级 JSON 信封」
+ * （结算单端点即如此：命中 = `text/plain`，交易库不可读 = `application/json`）。
+ */
+export interface TextResponse {
+  /** 响应体原文（不做任何解析/结构化） */
+  body: string
+  /** 响应头 `Content-Type` 原值；缺失时为空串（调用方自行按前缀判断） */
+  contentType: string
+}
+
+/**
+ * 文本请求（#739 新增）：认证/超时/401 处理与 JSON 请求完全同源，响应体按原文返回。
+ *
+ * 为什么不能复用 `api.get`：它无条件 `resp.json()`（见 {@link parseJsonResponse}），
+ * 对 `text/plain` 响应会把原文扔进 JSON 解析器直接报错。
+ */
+export function requestText(
+  path: string,
+  options: RequestOptions = {},
+): Promise<TextResponse> {
+  return requestParsed(path, options, async resp => ({
+    body: await resp.text(),
+    contentType: resp.headers.get('content-type') ?? '',
+  }))
 }
 
 export const api = {

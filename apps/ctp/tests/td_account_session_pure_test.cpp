@@ -889,6 +889,61 @@ TEST(RouteQueryErrorTest, FirstMatchWinsInFixedOrder) {
     EXPECT_EQ(route_query_error(7, 7, 7, 7), QueryErrorTarget::Position);
 }
 
+TEST(RouteQueryErrorTest, RoutesSettlementQueryRequestId) {
+    // #739: 登录收尾的结算单查询有独立在途 id，OnRspError 必须能归位到它，
+    // 否则「查询未就绪」类通用错误会被当成无关请求只记日志、结算单查询只能等超时。
+    EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 15), QueryErrorTarget::Settlement);
+    EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 0), QueryErrorTarget::None);
+}
+
+// ============================================================================
+// 结算单原文拼接 (#739): 分片按到达顺序**逐字节**拼接, 空片不引入字符
+// ============================================================================
+
+TEST(SettlementContentTest, ConcatenatesMultipleFragmentsInArrivalOrder) {
+    // 分片是按字节切开的, 单个分片自身可能不是完整 UTF-8 字符 —— 拼接结果必须是
+    // 原样字节流的串联, 不得插入分隔符 / 不得 trim。
+    EXPECT_EQ(concat_settlement_fragments({"第一段\n", "第二段", "\nEND"}), "第一段\n第二段\nEND");
+}
+
+TEST(SettlementContentTest, SingleFragmentIsReturnedVerbatim) {
+    EXPECT_EQ(concat_settlement_fragments({"  单一分片 内容  "}), "  单一分片 内容  ");
+}
+
+TEST(SettlementContentTest, EmptyFragmentsProduceEmptyText) {
+    EXPECT_EQ(concat_settlement_fragments({}), "");
+    EXPECT_EQ(concat_settlement_fragments({"", "", ""}), "");
+}
+
+TEST(SettlementContentTest, AccumulatorIgnoresEmptyFragmentsButKeepsOrder) {
+    SettlementStatementAccumulator acc;
+    EXPECT_TRUE(acc.empty());
+    acc.add("");
+    EXPECT_TRUE(acc.empty()) << "空片不计入分片数";
+    EXPECT_EQ(acc.fragment_count(), 0u);
+    acc.add("A");
+    acc.add("");
+    acc.add("B");
+    EXPECT_FALSE(acc.empty());
+    EXPECT_EQ(acc.fragment_count(), 2u);
+    EXPECT_EQ(acc.text(), "AB");
+    EXPECT_EQ(acc.text(), "AB") << "text() 不得消费累积器（重复取同一结果）";
+    acc.clear();
+    EXPECT_TRUE(acc.empty());
+    EXPECT_EQ(acc.text(), "");
+}
+
+TEST(SettlementContentTest, AccumulatorKeepsRawBytesSpanningFragmentBoundary) {
+    // 模拟 GBK「中」被切在两个分片边界（0xD6 / 0xD0）：拼接必须还原原始字节串，
+    // 至于整体能否解码由会话层一次性转换负责（逐片转码会在这里产生替换符）。
+    const std::string first_byte("\xD6", 1);
+    const std::string second_byte("\xD0", 1);
+    SettlementStatementAccumulator acc;
+    acc.add(first_byte);
+    acc.add(second_byte);
+    EXPECT_EQ(acc.text(), first_byte + second_byte);
+}
+
 // ============================================================================
 // 账户维度通知（ADR 0080 决策 3/5/6）+ 展示名回落（ADR 0056 决策 3/4）
 // ============================================================================

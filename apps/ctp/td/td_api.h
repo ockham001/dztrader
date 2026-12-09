@@ -265,7 +265,8 @@ private:
     shm::MultiWriter event_writer_;                 ///< 事件通道 writer (主线程)
     dztrader::core::TimerQueue timer_queue_;        ///< 单线程定时器队列, 主循环 tick()
 
-    /// 交易库写入者（四张账户交易表 → trade.db；进程级单例，TdApi 拥有）
+    /// 交易库写入者（五张账户交易表 → trade.db；#739 新增 settlement_statements；
+    /// 进程级单例，TdApi 拥有）
     std::unique_ptr<PersistWriter> trade_persist_writer_;
     /// 行情库写入者（合约字典 → market.db；独立队列/线程/连接，#643 / ADR 0073 决策 6）
     std::unique_ptr<PersistWriter> market_persist_writer_;

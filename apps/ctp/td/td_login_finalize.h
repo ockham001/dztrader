@@ -13,10 +13,14 @@
 // on_position_failed() —— 本次登录终止, 停留 kQueryPosition, 不再进入收尾序列.
 // 资金查询失败仍不阻塞 Ready (资金行只在持仓查询成功后写入, ADR 0045 决策 4).
 // 收尾序列由 next() 线性推进:
-//   kQueryPosition -> kQueryAccount -> kReplay -> kFlush -> kReady -> kDone
-// kReady 前必经 kFlush —— 保证 AccountSession 在调 on_instruments_loaded()
-// (转 Ready) 之前先执行 persist flush 屏障. Ready 的语义是 "登录完成、可交易"
-// (不承诺 DB 稳定): 屏障超时 5s 放行 Ready, 由 ERROR 通知表达持久化降级 (ADR 0042 §5).
+//   kQueryPosition -> kQueryAccount -> kQuerySettlement -> kReplay -> kFlush -> kReady -> kDone
+// #739 起在两笔基准查询之后、重放/flush 之前多一段结算单查询 (kQuerySettlement): 它**不阻塞
+// Ready** —— 失败/超时由调用方按非致命处理 (WARN + popup=false 通知) 后照常调
+// on_settlement_done() 推进; 归档任务在 kFlush 之前入队, 因此仍被 flush 屏障覆盖。
+// kReady 前必经 kFlush —— 保证 AccountSession 在调 on_settlement_query_done()
+// (转 Ready, 状态机 QueryingSettlement -> Ready) 之前先执行 persist flush 屏障. Ready 的
+// 语义是 "登录完成、可交易" (不承诺 DB 稳定): 屏障超时 5s 放行 Ready, 由 ERROR 通知表达
+// 持久化降级 (ADR 0042 §5).
 //
 // run_flush_barrier: kFlush 阶段的屏障纯逻辑 (ADR 0042 §5). 超时只发 ERROR 通知
 // 并返回 TimedOut, 由调用方照常推进 Ready —— 持久化降级不得阻塞交易.
@@ -32,12 +36,13 @@ namespace dztrader::ctp {
 
 /// 登录收尾阶段 (线性推进).
 enum class Phase : uint8_t {
-    kQueryPosition,  ///< 持仓查询发起/响应中
-    kQueryAccount,   ///< 资金查询发起/响应中 (持仓完成后发起)
-    kReplay,         ///< 缓冲回报重放 (经过滤器)
-    kFlush,          ///< persist flush 屏障 (排空后才允许 Ready)
-    kReady,          ///< 状态机翻转 Ready (on_instruments_loaded)
-    kDone,           ///< 收尾完成
+    kQueryPosition,    ///< 持仓查询发起/响应中
+    kQueryAccount,     ///< 资金查询发起/响应中 (持仓完成后发起)
+    kQuerySettlement,  ///< 结算单查询发起/响应中 (#739；两笔基准查询之后、重放之前)
+    kReplay,           ///< 缓冲回报重放 (经过滤器)
+    kFlush,            ///< persist flush 屏障 (排空后才允许 Ready)
+    kReady,            ///< 状态机翻转 Ready (on_settlement_query_done)
+    kDone,             ///< 收尾完成
 };
 
 // ============================================================================
@@ -99,6 +104,10 @@ public:
     void on_account_done() noexcept;
     /// 资金查询失败 (等价 done; 资金查询失败不阻塞 Ready).
     void on_account_failed() noexcept { on_account_done(); }
+
+    /// 结算单查询收口 (#739): 成功 / 柜台拒绝 / 超时**都**调用 —— 该段失败非致命,
+    /// 只影响结算单归档, 不影响 Ready。kQuerySettlement -> kReplay。
+    void on_settlement_done() noexcept;
 
     /// 持仓查询成功 + 资金查询完结 才 true —— 持仓查询失败后恒 false.
     [[nodiscard]] bool can_reach_ready() const noexcept;

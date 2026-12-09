@@ -230,7 +230,8 @@ QueryErrorTarget route_query_error(int request_id,
                                    int instrument_request_id,
                                    int position_request_id,
                                    int account_request_id,
-                                   int runtime_account_request_id) noexcept {
+                                   int runtime_account_request_id,
+                                   int settlement_request_id) noexcept {
     if (request_id <= 0) {
         return QueryErrorTarget::None;
     }
@@ -242,6 +243,9 @@ QueryErrorTarget route_query_error(int request_id,
     }
     if (request_id == account_request_id || request_id == runtime_account_request_id) {
         return QueryErrorTarget::TradingAccount;
+    }
+    if (request_id == settlement_request_id) {
+        return QueryErrorTarget::Settlement;
     }
     return QueryErrorTarget::None;
 }
@@ -408,6 +412,27 @@ bool position_query_retry_allowed(int retries_done) noexcept {
 std::string position_query_failed_message() {
     // 与 login_failed_message 同一口径: 只陈述事实, 不承诺 UI 上不存在的操作 (#409).
     return std::format("持仓查询失败，账户未就绪（已重试 {} 次）", kPositionQueryMaxRetries);
+}
+
+std::string concat_settlement_fragments(const std::vector<std::string>& fragments) {
+    // 按到达顺序逐片字节拼接: 分片可能切在多字节 UTF-8 字符中间, 任何 per-fragment 的
+    // 编解码/trim 都会破坏原文 (#739)。空串片本身不引入字符, 直接跳过即可。
+    std::string text;
+    for (const std::string& fragment : fragments) {
+        text += fragment;
+    }
+    return text;
+}
+
+void SettlementStatementAccumulator::add(std::string_view fragment) {
+    if (fragment.empty()) {
+        return;  // 柜台偶尔先发一片空 Content; 空片不算一个分片 (ext.fragments 口径)
+    }
+    fragments_.emplace_back(fragment);
+}
+
+std::string SettlementStatementAccumulator::text() const {
+    return concat_settlement_fragments(fragments_);
 }
 
 std::string account_display_name(const std::string& account_id, const std::string& account_name) {

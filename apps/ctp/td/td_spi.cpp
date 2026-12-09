@@ -323,6 +323,26 @@ void TdSpi::OnRspQryInstrument(CThostFtdcInstrumentField* pInstrument,
     }
 }
 
+void TdSpi::OnRspQrySettlementInfo(CThostFtdcSettlementInfoField* pSettlementInfo,
+                                   CThostFtdcRspInfoField* pRspInfo,
+                                   int nRequestID,
+                                   bool bIsLast) {
+    try {
+        event_queue_->push(
+            EventType::OnRspQrySettlementInfo,
+            new OnRspQrySettlementInfoField{
+                .settlement_info =
+                    pSettlementInfo ? std::make_optional(*pSettlementInfo) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .request_id = nRequestID,
+                .is_last = bIsLast,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td qry settlement info push failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
 // ============================================================================
 // 报单录入 / 操作
 // ============================================================================

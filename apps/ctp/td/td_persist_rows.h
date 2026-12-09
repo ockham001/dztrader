@@ -37,6 +37,13 @@ void bind_trading_account(SQLite::Statement& stmt,
                           std::string_view date,
                           std::string_view gateway);
 
+/// SettlementStatementRecord -> settlement_statements upsert 参数（PK account_id + date；
+/// account_id 取会话账户、date/content/seq/ext 取记录、gateway 取写入来源 td 实例名）。
+void bind_settlement_statement(SQLite::Statement& stmt,
+                               const SettlementStatementRecord& record,
+                               std::string_view account_id,
+                               std::string_view gateway);
+
 }  // namespace dztrader::ctp
 
 #endif  // DZTRADER_CTP_TD_PERSIST_ROWS_H_

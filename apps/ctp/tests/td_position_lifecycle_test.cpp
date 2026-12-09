@@ -246,6 +246,105 @@ protected:
         return request_id;
     }
 
+    /// 把会话从 `LoadingInstruments` 真实驱动到**结算单查询段**（#739）：合约 → 持仓 → 资金
+    /// 三笔查询全走真会话 + 发送钩子（不连柜台、不 sleep，假时钟越过 pacer 最小间隔）。
+    ///
+    /// 为什么抽成这里：登录收尾链在 #739 之后多了一段结算单查询，要验证「失败仍到 Ready」
+    /// 必须先把收尾状态机推到 `kQuerySettlement`；三笔查询的摆位若各用例复制粘贴，会有一条
+    /// 忘了推进、断言静默退化成恒真（unit-test-standard §1.1）。
+    ///
+    /// @param fake_now 假时钟（调用方持有；每笔查询之间推进 >= pacer 最小间隔）
+    /// @param settlement_send_ret 结算单查询发送钩子的返回码（0 = 发出；-2 = 发送被拒）
+    /// @param out_settlement_request_id 结算单查询在途 request id（未发出时 -1）
+    void drive_login_chain_to_settlement_query(QueryPacer::TimePoint& fake_now,
+                                               int settlement_send_ret,
+                                               int* out_settlement_request_id) {
+        *out_settlement_request_id = -1;
+        session_->set_query_clock([&fake_now]() { return fake_now; });
+        session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+
+        int instrument_request_id = -1;
+        session_->set_instrument_send_hook(
+            [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+                instrument_request_id = request_id;
+                return 0;
+            });
+        int position_request_id = -1;
+        session_->set_position_query_send_hook(
+            [&position_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
+                position_request_id = request_id;
+                return 0;
+            });
+        int account_request_id = -1;
+        session_->set_trading_account_send_hook(
+            [&account_request_id](CThostFtdcQryTradingAccountField&, int request_id) {
+                account_request_id = request_id;
+                return 0;
+            });
+        session_->set_settlement_info_send_hook(
+            [out_settlement_request_id, settlement_send_ret](CThostFtdcQrySettlementInfoField&,
+                                                             int request_id) {
+                *out_settlement_request_id = request_id;
+                return settlement_send_ret;
+            });
+
+        session_->request_instrument_query_for_test();
+        ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must be sent";
+
+        // 越过 pacer 最小发送间隔，让 is_last 收口后发起的持仓查询立即发出（不排定时器）。
+        fake_now += std::chrono::milliseconds(1100);
+        CThostFtdcRspInfoField ok{};
+        OnRspQryInstrumentField instrument_last =
+            instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id);
+        instrument_last.is_last = true;
+        instrument_last.rsp_info = ok;
+        session_->on_rsp_qry_instrument(instrument_last);
+        ASSERT_GT(position_request_id, 0) << "premise: the position query must be sent";
+
+        fake_now += std::chrono::milliseconds(1100);
+        OnRspQryInvestorPositionField position =
+            position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true);
+        position.request_id = position_request_id;
+        session_->on_rsp_qry_investor_position(position);
+        ASSERT_GT(account_request_id, 0) << "premise: the account query must be sent";
+
+        fake_now += std::chrono::milliseconds(1100);
+        session_->on_rsp_qry_trading_account(
+            trading_account_row(/*is_last=*/true, 100000.0, 85000.0, account_request_id));
+        if (settlement_send_ret == 0) {
+            // 查询发出：收尾链等 SPI 响应/看门狗, 停在结算单查询段 (9/10)。
+            EXPECT_EQ(session_->state(), TdState::QueryingSettlement)
+                << "the account query completion must enter the settlement query step";
+            EXPECT_EQ(session_->state_machine().status().progress_current, 9);
+        } else {
+            // 发送被拒 = 非致命失败, 收尾链在同一调用栈内同步走完 -> Ready。
+            EXPECT_EQ(session_->state(), TdState::Ready);
+        }
+    }
+
+    /// 一条结算单查询响应：`content` 分片，`is_last` 标记最后一片（#739）。
+    static OnRspQrySettlementInfoField settlement_statement_row(const char* content,
+                                                                int request_id,
+                                                                bool is_last,
+                                                                int sequence_no = 1) {
+        OnRspQrySettlementInfoField f{};
+        CThostFtdcSettlementInfoField info{};
+        std::strcpy(info.TradingDay, kTradingDayText);
+        std::strcpy(info.BrokerID, "9999");
+        std::strcpy(info.CurrencyID, "CNY");
+        std::strcpy(info.Content, content);
+        info.SettlementID = 7;
+        info.SequenceNo = sequence_no;
+        f.settlement_info = info;
+        CThostFtdcRspInfoField ok{};
+        ok.ErrorID = 0;
+        f.rsp_info = ok;
+        f.is_last = is_last;
+        f.request_id = request_id;
+        f.account_id = "acc1";
+        return f;
+    }
+
     /// 等两个 persist 队列都排空且末批已提交（确定性同步点，不用 sleep）。
     ///
     /// #643 起数据分两个库：交易行在 trade.db、合约字典在 market.db，各有独立队列。
@@ -907,7 +1006,12 @@ TEST_F(TdPositionLifecycleTest, ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNo
     EXPECT_TRUE(session_->position_query_ok())
         << "zero rows with a clean is_last is a successful query, not a failure";
     EXPECT_TRUE(timer_queue_.empty()) << "a successful zero-row query must not schedule retries";
-    EXPECT_TRUE(notifications_.empty()) << "success must not raise any notification";
+    // #739 起登录收尾还会发一笔结算单查询；无柜台夹具下它按非致命失败处理（WARN 一条）。
+    // 本用例要守的是「零行不是失败」——因此只断言没有 ERROR 级通知。
+    for (const auto& note : notifications_) {
+        EXPECT_NE(note.level, DZ_NOTIFY_ERROR)
+            << "a successful zero-row query must not raise an error notification";
+    }
     // 成功查询整组替换为当日空集 (当日旧行被删, 历史不受影响).
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0);
 }
@@ -1004,7 +1108,11 @@ TEST_F(TdPositionLifecycleTest, NetDirectionRowIsSkippedWithoutFailingTheQuery) 
     EXPECT_TRUE(session_->position_query_ok())
         << "net direction is a legal enum and must not invalidate the snapshot";
     EXPECT_TRUE(timer_queue_.empty()) << "a legal enum must not schedule a query retry";
-    EXPECT_TRUE(notifications_.empty()) << "a legal enum must not raise an ERROR notification";
+    for (const auto& note : notifications_) {
+        // #739 起结算单查询的非致命 WARN 也会出现在通知列表里，但合法枚举不得产生 ERROR。
+        EXPECT_NE(note.level, DZ_NOTIFY_ERROR)
+            << "a legal enum must not raise an ERROR notification";
+    }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM positions WHERE date='20261009'"), "rb2510");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE instrument_id='IF2506'"), 0)
@@ -1023,7 +1131,10 @@ TEST_F(TdPositionLifecycleTest, NetAndSpreadRowsAreBothSkippedInTheSameQuery) {
 
     EXPECT_TRUE(session_->position_query_ok());
     EXPECT_TRUE(timer_queue_.empty()) << "neither skip path may schedule a query retry";
-    EXPECT_TRUE(notifications_.empty()) << "neither skip path is an unknown-enum error";
+    for (const auto& note : notifications_) {
+        // #739 起登录收尾的结算单查询非致命失败也会产生 WARN；跳过路径不得产生 ERROR。
+        EXPECT_NE(note.level, DZ_NOTIFY_ERROR) << "neither skip path is an unknown-enum error";
+    }
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM positions WHERE date='20261009'"), "rb2510");
 }
@@ -2451,6 +2562,12 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
             account_request_id = request_id;
             return 0;
         });
+    int settlement_info_request_id = -1;
+    session_->set_settlement_info_send_hook(
+        [&settlement_info_request_id](CThostFtdcQrySettlementInfoField&, int request_id) {
+            settlement_info_request_id = request_id;
+            return 0;
+        });
 
     session_->set_login_send_hook([](CThostFtdcReqUserLoginField&, int) { return 0; });
     session_->advance_login_chain_for_test(TdState::Authenticated);
@@ -2510,11 +2627,29 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     position.request_id = position_request_id;
     session_->on_rsp_qry_investor_position(position);
     ASSERT_GT(account_request_id, 0) << "premise: the account query must be sent";
+
+    // #739：资金响应收口后进入**结算单查询段**（9/10）。前推假时钟越过查询闸门最小间隔，
+    // 让该查询在收口同一轮内立即发出（否则会被 pacer 延后，需要再 tick 定时器）。
+    fake_now += std::chrono::milliseconds(1100);
     session_->on_rsp_qry_trading_account(
         trading_account_row(/*is_last=*/true, 100000.0, 85000.0, account_request_id));
+    ASSERT_EQ(session_->state(), TdState::QueryingSettlement)
+        << "the account query completion must enter the settlement query step";
+    EXPECT_EQ(session_->state_machine().status().progress_current, 9);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "查询结算单...");
+    ASSERT_GT(settlement_info_request_id, 0) << "premise: the settlement query must be sent";
+
+    // 分片 1（非末片）→ 分片 2（末片）：原文必须是两片按到达顺序的拼接。
+    session_->on_rsp_qry_settlement_info(
+        settlement_statement_row("line one\n", settlement_info_request_id, /*is_last=*/false, 1));
+    session_->on_rsp_qry_settlement_info(
+        settlement_statement_row("line two\n", settlement_info_request_id, /*is_last=*/true, 2));
 
     // 收尾链走完：Ready 已翻转，但**没有**第二条「交易就绪」——登录成功与就绪合并为一条。
     ASSERT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(session_->state_machine().status().progress_current, 10);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
+        << "a successful settlement query must clear/keep last_error null";
     EXPECT_EQ(notifications_.size(), 2u)
         << "the ready transition must not emit a second, near-duplicate INFO";
     for (const auto& note : notifications_) {
@@ -2522,6 +2657,79 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
         EXPECT_FALSE(note.popup);
         EXPECT_EQ(note.message.find("交易就绪"), std::string::npos) << note.message;
     }
+
+    // 落库：原文按分片拼接、date 取柜台返回的 TradingDay、seq 取最后一片的 SequenceNo。
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 1);
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements"
+                          " WHERE account_id='acc1' AND date='20261009'"),
+              "line one\nline two\n");
+    EXPECT_EQ(scalar_int("SELECT seq FROM settlement_statements"
+                         " WHERE account_id='acc1' AND date='20261009'"),
+              2);
+    const std::string ext = scalar_text(
+        "SELECT ext FROM settlement_statements WHERE account_id='acc1' AND date='20261009'");
+    const nlohmann::json ext_json = nlohmann::json::parse(ext);
+    EXPECT_EQ(ext_json.at("settlement_id").get<int>(), 7);
+    EXPECT_EQ(ext_json.at("fragments").get<int>(), 2);
+}
+
+// ============================================================================
+// #739：结算单查询失败**不影响登录** —— 只 WARN + popup=false 一条通知，照常到 Ready
+// （契约 td-status §2.2：该段没有失败态；issue #739 AC 明写「登录照常推进到就绪」）
+// ============================================================================
+
+TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWithWarn) {
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    int settlement_info_request_id = -1;
+    // 发送被拒（ret = -2：非流控、非柜台裁决）：走非致命失败出口。
+    drive_login_chain_to_settlement_query(fake_now, /*settlement_send_ret=*/-2,
+                                          &settlement_info_request_id);
+
+    // 失败出口在同一次调用里推进完重放/flush：账户照常 Ready，且**没有**失败态/last_error。
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(session_->state_machine().status().progress_current, 10);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "就绪");
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
+        << "the settlement query is not a login-chain failure stage: nothing may be written there";
+    EXPECT_TRUE(timer_queue_.empty()) << "the failed send must not leave a watchdog armed";
+
+    // 通知 = 合约查询收口 INFO（登录链既有）+ 本次结算单 WARN（popup=false：归档是
+    // 附加功能，不打扰盯盘）；除此之外不得有任何 ERROR。
+    ASSERT_EQ(notifications_.size(), 2u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    const auto& note = notifications_.back();
+    EXPECT_EQ(note.level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(note.popup);
+    EXPECT_EQ(note.message, "结算单查询失败，不影响登录");
+    // 查询失败不落库。
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn) {
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    int settlement_info_request_id = -1;
+    // 查询发出但柜台永不应答：看门狗到点（0 秒 + 真 TimerQueue::tick 执行排定的回调本身，
+    // 不是只验「定时器排上了」——unit-test-standard §1.1）。
+    session_->set_settlement_query_timeout_for_test(std::chrono::seconds(0));
+    drive_login_chain_to_settlement_query(fake_now, /*settlement_send_ret=*/0,
+                                          &settlement_info_request_id);
+    ASSERT_GT(settlement_info_request_id, 0) << "premise: the settlement query must be in flight";
+    ASSERT_EQ(session_->state(), TdState::QueryingSettlement);
+
+    timer_queue_.tick();  // 看门狗到点
+
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    ASSERT_EQ(notifications_.size(), 2u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(notifications_.back().popup);
+    EXPECT_EQ(notifications_.back().message, "结算单查询失败，不影响登录");
+    EXPECT_TRUE(timer_queue_.empty()) << "the watchdog callback must clear its own timer id";
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
 }
 
 // ============================================================================
@@ -3124,6 +3332,10 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
             account_request_id = request_id;
             return 0;
         });
+    // #739：资金查询收口后登录收尾还要发一笔结算单查询。本用例只关心 flush 屏障，让它
+    // 发送失败（非致命：WARN 后照常推进）——整段仍在同一调用栈内同步完成。
+    session_->set_settlement_info_send_hook(
+        [](CThostFtdcQrySettlementInfoField&, int) { return -2; });
 
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);
     session_->request_instrument_query_for_test();
@@ -3176,8 +3388,10 @@ TEST_F(TdPositionLifecycleTest, ReadyOnlyAfterBothWritersCommitted) {
     ASSERT_GT(account_request_id, 0)
         << "premise: the account query must really be sent after the position is done";
 
-    // 资金查询成功 → on_account_done → finalize_login → replay → kFlush（两写入者）→ Ready。
-    // 整段在同一调用栈内同步完成：本行返回时屏障已放行、Ready 已翻转。
+    // 资金查询成功 → on_account_done → 结算单查询（本用例发送被拒，非致命）→ replay →
+    // kFlush（两写入者）→ Ready。整段在同一调用栈内同步完成：本行返回时屏障已放行、Ready
+    // 已翻转。进入结算单查询前再越过一次闸门间隔（该查询与其它查询共用 pacer）。
+    fake_now += std::chrono::milliseconds(1100);
     OnRspQryTradingAccountField account =
         trading_account_row(/*is_last=*/true, 100000.0, 85000.0, account_request_id);
     session_->on_rsp_qry_trading_account(account);

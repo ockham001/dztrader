@@ -164,4 +164,16 @@ void bind_trading_account(SQLite::Statement& stmt,
     stmt.bind(":ext", std::string("{}"));  // ext: 暂无柜台扩展字段
 }
 
+void bind_settlement_statement(SQLite::Statement& stmt,
+                               const SettlementStatementRecord& r,
+                               std::string_view account_id,
+                               std::string_view gateway) {
+    stmt.bind(":account_id", std::string(account_id));
+    stmt.bind(":date", std::string(r.date));
+    stmt.bind(":content", r.content);
+    stmt.bind(":seq", static_cast<int64_t>(r.seq));
+    stmt.bind(":gateway", std::string(gateway));
+    stmt.bind(":ext", r.ext);
+}
+
 }  // namespace dztrader::ctp

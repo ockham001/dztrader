@@ -67,7 +67,7 @@ void append_projection(ProjectionStorage& out, const dbschema::TableSchema& tabl
     out.schemas.push_back(std::move(projected));
 }
 
-/// 交易域投影：`tdstore::tables()`（四张交易表；ADR 0073 决策 8 / #645）
+/// 交易域投影：`tdstore::tables()`（五张交易表；ADR 0073 决策 8 / #645 / #739）
 ProjectionStorage build_trade_storage() {
     ProjectionStorage out;
     for (const dbschema::TableSchema& table : tdstore::tables()) {

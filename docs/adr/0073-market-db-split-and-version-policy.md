@@ -175,3 +175,9 @@ dzweb 每次请求各开一个只读连接（一个 `trade.db`、一个 `market.
 - **门面层**：master 启动期的 `ensure_market_db()` 在版本一致时改为逐表判定——四张表（`instruments` + 三张小节表）齐全即**零写入**（不开写连接、不写 `user_version`，WAL 不增长）；缺哪张只建哪张、只播该表；`instruments` 自愈建表不播种（td 全量同步写入）。dzweb 与 td 仍**只探测不重建**（决策 4 不变）。
 - **后果**：同版本既有库不再补种，用户手工删掉的行不复活；「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口；新增 / 变更内置种子 key 必须随 `kMarketSchemaVersion` 一起发布（旧库按既有改名重建策略全量播种）。
 - **本段范围限于播种门禁**：决策 2 的写入者枚举与「dzweb 只读」是 [#700](https://github.com/ockham001/dztrader/issues/700) 之前的形态；dzweb 删行带来的第 3 个写入者、15 s 写档、只读档 200 ms 不变、仍不得建库 / 重建，已由 [ADR 0078](0078-market-db-dzweb-delete-writer.md) 记录（该 ADR 明确「不 supersede 其任何决策」），写入者纪律以其为准。
+
+## Amend (#739)
+
+**决策 8 的 `trade.db` schema 版本 3 → 4、`tdstore::tables()` 4 → 5**：新增 `settlement_statements` 表（柜台结算单原文归档；表定义、主键与 `seq` 语义见 [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 的 Amend (#739)），`tdstore::tables()` 回到 5 张；`apps/webui/td_orders_query.h` 的 `kTdOrdersReadSchemaVersion` 同步改 4，4 处 `static_assert` **保留**（它们正是「版本升了而 dzweb 忘了改」的编译期拦截，决策 8 的其余表述不变）。
+
+版本 bump 直接触发 [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 决策 5（本 ADR Status 段确认继续有效）的既有策略「版本不符 → 旧库改名保留（quarantine）+ 新建空库」：**升级后界面上的历史交易数据清空、旧 `trade.db` 文件留在 quarantine**，不做迁移、不保留旧库可读路径（1.0.0 前无迁移链，本 ADR Consequences 待办 1 不变）。该后果用户已明确批准——2026-12-09 当面拍板，issue [#739](https://github.com/ockham001/dztrader/issues/739) 拍板记录 Q24「a」（同一决定亦记在 ADR 0041 的 Amend (#739)）。

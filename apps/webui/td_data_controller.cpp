@@ -16,6 +16,7 @@
 #include <dztrader/data_type.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
+#include <sqlite3.h>
 
 #include <utility>
 
@@ -160,6 +161,75 @@ std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
         return std::nullopt;
     }
     return value;
+}
+
+// ===== 结算单归档端点（#739）：只读 `settlement_statements` 的实现 =====
+
+/// `GET /api/td/settlement_statements` 的读库结局（三态互斥）：命中 = `content` 有值；
+/// 无记录 = 两者皆空；交易库不可读 = `reason` 非空。
+struct TdSettlementStatementRead {
+    std::optional<std::string> content;  ///< 命中：结算单原文（UTF-8）
+    const char* reason = nullptr;        ///< 非空 = 交易库不可读（§2.9.8 原因码）
+};
+
+/// 结算单归档查询 SQL：`date` 列是 TEXT "YYYYMMDD"，字典序 = 时间序（与 history/* 同一假设）。
+/// 两条 SQL 的账户 / 日期全部参数绑定，**不拼接**任何请求文本。
+constexpr const char* kSettlementStatementDatedSql =
+    "SELECT content FROM settlement_statements WHERE account_id = ? AND date = ? LIMIT 1";
+constexpr const char* kSettlementStatementLatestSql =
+    "SELECT content FROM settlement_statements WHERE account_id = ?"
+    " ORDER BY date DESC LIMIT 1";
+
+/// 读一条结算单原文（#739；`settlement_statements` 由 td 归档侧写入，本端点是纯读）。
+///
+/// 降级与其它交易库读端点同源（`TdReadConnection` + §2.9.8 原因码）：库不存在 / 版本不符 /
+/// 打开失败 / 等锁 → `reason` 非空，调用方回 200 降级体；查询期失败按
+/// `td_sqlite_error_reason` 归码，不返回值伪装成「无记录」。
+///
+/// @param trade_db_path 交易库路径提供者（空 = 库不可用；与 history/* 共用
+///        `TdOrdersQuery::db_paths().trade` 同一来源）
+/// @param account_id 已校验非空的账户
+/// @param date 已校验的交易日；`nullopt` = 缺省（该账户最近有记录的一日）
+/// @param busy_timeout_ms 只读连接等锁上限（契约 rest §2.9：200ms）
+TdSettlementStatementRead td_read_settlement_statement(
+    const std::function<std::string()>& trade_db_path,
+    const std::string& account_id,
+    const std::optional<std::string>& date,
+    int busy_timeout_ms) {
+    TdSettlementStatementRead result;
+    const std::string db_path = trade_db_path ? trade_db_path() : std::string();
+    const TdReadConnection conn = TdReadConnection::open(db_path, busy_timeout_ms);
+    if (!conn.connected()) {
+        result.reason = conn.reason();
+        return result;
+    }
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        date.has_value() ? kSettlementStatementDatedSql : kSettlementStatementLatestSql;
+    if (sqlite3_prepare_v2(conn.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        const int code = sqlite3_extended_errcode(conn.handle());
+        SPDLOG_WARN("td settlement statement query prepare failed | error=\"{}\"",
+                    sqlite3_errmsg(conn.handle()));
+        sqlite3_finalize(stmt);
+        result.reason = td_sqlite_error_reason(code);
+        return result;
+    }
+    sqlite3_bind_text(stmt, 1, account_id.c_str(), -1, SQLITE_TRANSIENT);
+    if (date.has_value()) {
+        sqlite3_bind_text(stmt, 2, date->c_str(), -1, SQLITE_TRANSIENT);
+    }
+    const int step = sqlite3_step(stmt);
+    if (step == SQLITE_ROW) {
+        result.content = td_column_text(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+        const int code = sqlite3_extended_errcode(conn.handle());
+        SPDLOG_WARN("td settlement statement query step failed | error=\"{}\"",
+                    sqlite3_errmsg(conn.handle()));
+        result.reason = td_sqlite_error_reason(code);
+    }
+    return result;
 }
 
 }  // namespace
@@ -427,6 +497,55 @@ void TdCtrl::get_history_accounts(const drogon::HttpRequestPtr& req,
     }
     callback(json_response(drogon::k200OK,
                            td_history_accounts_body(orders_->db_paths().trade, registry_.get())));
+}
+
+// #739：结算单归档原文（纯文本响应；契约 rest §2.9.17）。
+void TdCtrl::get_settlement_statements(
+    const drogon::HttpRequestPtr& req,
+    std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 认证由 JWT advice 处理；读端点全部已认证用户可读（契约 rest §2.9.1）。
+    if (!orders_) {
+        // 交易库路径来源来自委托查询对象（与 history/* 同款）：未装配 → 降级而非 5xx
+        // （契约 rest §2.9.8 精神）。
+        SPDLOG_WARN("td settlement statements query not wired");
+        callback(json_response(drogon::k200OK, td_degraded_body(kTdReasonQueryFailed)));
+        return;
+    }
+    // 参数（#739 端点契约）：`account_id` 必填非空；`date` 可选，空串等价缺省，非空必须是
+    // 合法 8 位日历日。日期校验复用列表端点的唯一实现（`td_parse_date_param`），不新造一套。
+    const std::string account_id = req->getParameter("account_id");
+    if (account_id.empty()) {
+        SPDLOG_WARN("td settlement statements rejected: missing account id");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    std::optional<std::string> date;
+    if (!td_parse_date_param(req->getParameter("date"), &date)) {
+        SPDLOG_WARN("td settlement statements rejected: bad date | account={}", account_id);
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    TdSettlementStatementRead read = td_read_settlement_statement(
+        orders_->db_paths().trade, account_id, date, kTdReadBusyTimeoutMs);
+    if (read.reason != nullptr) {
+        // 交易库不可读：200 + 降级体（只有 available/reason 两键，契约 rest §2.9.8），
+        // 不返回 5xx、不阻塞 IO 线程。
+        SPDLOG_WARN("td settlement statements degraded | account={} reason=\"{}\"", account_id,
+                    read.reason);
+        callback(json_response(drogon::k200OK, td_degraded_body(read.reason)));
+        return;
+    }
+    if (!read.content.has_value()) {
+        // 库可读但没有归档行：404（「没有记录」与「库读不了」必须可区分，不能降级成 200）。
+        callback(error_response(drogon::k404NotFound, "not found"));
+        return;
+    }
+    auto resp = drogon::HttpResponse::newHttpResponse();
+    // 原文是 UTF-8（会话侧已 GBK→UTF8 并拼接分片）：显式带 charset 的纯文本，不 JSON 包装、
+    // 不做任何解析/结构化（#739 端点契约）。
+    resp->setContentTypeString("text/plain; charset=utf-8");
+    resp->setBody(std::move(*read.content));
+    callback(resp);
 }
 
 // 契约 rest §2.9.11：资金手动刷新（写端点，fire-and-forget）。

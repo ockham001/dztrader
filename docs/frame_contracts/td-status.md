@@ -82,7 +82,7 @@ JSON 示例：
 
 ### 2.2 状态枚举（`state`）
 
-`state` 取值为交易网关内部状态机（15 态，值以发送方进程状态机定义为唯一真相源；CTP：`apps/ctp/td/td_state.h` 的 `TdState`，JSON 为枚举名字符串）：
+`state` 取值为交易网关内部状态机（16 态，值以发送方进程状态机定义为唯一真相源；CTP：`apps/ctp/td/td_state.h` 的 `TdState`，JSON 为枚举名字符串）：
 
 | 值 | 说明 |
 |---|---|
@@ -99,8 +99,13 @@ JSON 示例：
 | `SettlementConfirmFailed` | **结算单确认失败态**：停在 7/10，原因见 2.5 `last_error` |
 | `LoadingInstruments` | 合约加载进行中 |
 | `InstrumentsLoadFailed` | **合约加载失败态**：停在 8/10，原因见 2.5 `last_error` |
+| `QueryingSettlement` | 结算单原文查询进行中（`ReqQrySettlementInfo`，进度 9/10，`desc`「查询结算单...」）：**无失败态**（见下） |
 | `Ready` | 初始化完成，可下单可查询 |
 | `Disconnected` | 网络断开，接口库自动重连中 |
+
+**`QueryingSettlement`（进度 9/10）**：登录收尾查询柜台结算单原文（`ReqQrySettlementInfo`）进行中的中间态，`progress_desc` = 「查询结算单...」。它**没有失败态**，不属于下方 ADR 0059 的四条可失败段：查询失败 / 超时只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常推进到 `Ready`——结算单是留档数据，不是可交易的前提。
+
+**位置固定在 8 之后**：`progress_current` 必须**单调前进**（前端把中间态 `current` 回退当作「主动中止」并清登录 pending，见 2.5 前端义务 2），因此本状态只能排在「合约加载完成之后、`Ready` 之前」（9 → 10）；`Confirming` 之后的登录链顺序以本表**进度序**为准——依次是 `LoadingInstruments`（8）、`QueryingSettlement`（9）、`Ready`（10）。
 
 **失败态语义**（ADR 0059）：登录链上任一段失败后**停在它自己那一段**——`progress_current` 取该段的数值、**不回退**到上一段，`desc` 描述该段失败。失败态只回答「在哪一段失败」，段内具体原因由 `last_error` 承载（2.5），二者在同一次状态转移写出、同一帧发布。失败态**不占端点**：既不是 `progress_min` 也不是 `progress_max`。
 
@@ -215,6 +220,8 @@ JSON 示例：
 **发送被拒与柜台拒绝同码**（`settlement_rejected` / `instruments_rejected`）：发送被拒（`ret != 0`：网络 / 未登录 / 流控）不是柜台裁决，但对用户是同一件事——**这次请求被拒了**。区分它们只对排查方有意义，靠 `error_id`（发送被拒为 0）+ `message` 里已带出的 `ret=` 读；为它单开码会让码表按「谁的锅」分裂，而 ADR 0059 决策 5 要的正是「不必关心是谁没成」。登录段是唯一例外（`login_send_failed` 与 `login_rejected` 分开）：那里「发送根本没出去」与「柜台看过并拒绝」在**处置**上不同（前者多为网络/流控，值得稍后重试；后者要改密码/权限），且该码已随 #495 落地。
 
 **超时与柜台拒绝同等对待**（ADR 0059 决策 5）：两者进同一失败态、写同一 `last_error`，靠 `code` 区分。用户不需要关心「柜台拒了」还是「没人理」——两者对处置的差别远小于「停在哪一段」。
+
+**结算单归档查询失败不进本码表**（#739）：`QueryingSettlement`（2.2）是登录链上唯一**没有失败态**的查询段，失败 / 超时**不写 `last_error`**——只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常转 `Ready`。因此本码表不为它新增 `code`，事后也无法从本帧回看该失败（与 2.2 已知缺口的持仓收尾查询同一可见性限制）；排查读日志。
 
 **设置与清空**：
 

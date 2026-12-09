@@ -173,12 +173,12 @@ describe('tdInterfaceType（契约 td-config §1 接口类型派生）', () => {
   })
 })
 
-describe('tdStateText（契约 td-status §2.2 十五态）', () => {
-  it('15 个状态值都有中文文案，且互不相同（不漏映射、不撞文案）', () => {
+describe('tdStateText（契约 td-status §2.2 十六态）', () => {
+  it('16 个状态值都有中文文案，且互不相同（不漏映射、不撞文案）', () => {
     const states = ['Idle', 'Connecting', 'Connected', 'Authenticating', 'AuthFailed',
       'Authenticated', 'LoggingIn', 'LoginFailed', 'LoggedIn', 'Confirming',
-      'SettlementConfirmFailed', 'LoadingInstruments', 'InstrumentsLoadFailed', 'Ready',
-      'Disconnected'] as const
+      'SettlementConfirmFailed', 'LoadingInstruments', 'InstrumentsLoadFailed',
+      'QueryingSettlement', 'Ready', 'Disconnected'] as const
     const texts = states.map(state => tdStateText(state))
     for (const text of texts) {
       expect(text).not.toBe('')

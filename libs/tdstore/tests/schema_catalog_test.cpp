@@ -509,7 +509,7 @@ protected:
 
 TEST_F(SchemaCatalogTest, DeclaredColumnsMatchCreatedTables) {
     const TableSchema* cases[] = {&orders_schema(), &trades_schema(), &positions_schema(),
-                                  &trading_accounts_schema()};
+                                  &trading_accounts_schema(), &settlement_statements_schema()};
     for (const TableSchema* schema : cases) {
         EXPECT_EQ(declared_columns(*schema), table_columns(path_, std::string(schema->name)))
             << "schema drift: table=" << schema->name;
@@ -521,9 +521,10 @@ TEST_F(SchemaCatalogTest, SchemaVersionAndTables) {
     EXPECT_EQ(db.execAndGet("PRAGMA user_version").getInt(), kTdSchemaVersion);
     SQLite::Statement query(db,
                             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
-                            "('orders','trades','positions','trading_accounts')");
+                            "('orders','trades','positions','trading_accounts',"
+                            "'settlement_statements')");
     ASSERT_TRUE(query.executeStep());
-    EXPECT_EQ(query.getColumn(0).getInt(), 4);
+    EXPECT_EQ(query.getColumn(0).getInt(), 5);
     // AC（#645）：trade.db 中不存在 `instruments` 表（版本升位触发重建后也如此）
     EXPECT_EQ(db.execAndGet("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                             "name='instruments'")
@@ -577,6 +578,17 @@ TEST_F(SchemaCatalogTest, TradingAccountsColumnsAndKeys) {
     EXPECT_TRUE(unique_key_signatures(path_, "trading_accounts").empty());
 }
 
+// #739：结算单归档是原文 + 柜台扩展，列少而固定；主键 (account_id, date) 表达
+// 「同账户同日只留最新一份」，不再另建唯一索引。
+TEST_F(SchemaCatalogTest, SettlementStatementsColumnsAndKeys) {
+    const std::vector<std::string> expected = {"account_id", "date",    "content",
+                                               "seq",        "gateway", "ext"};
+    EXPECT_EQ(table_columns(path_, "settlement_statements"), expected);
+    EXPECT_EQ(primary_key_columns(path_, "settlement_statements"),
+              (std::vector<std::string>{"account_id", "date"}));
+    EXPECT_TRUE(unique_key_signatures(path_, "settlement_statements").empty());
+}
+
 // 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
 // "可见列是声明序的一段前缀"实现（span 直接指向声明本身，不复制），夹在中间的内部列
 // 会抛异常。这条不变量把"策略可见列"与声明序绑死（ADR 0044 决策 2/4）。
@@ -600,11 +612,12 @@ TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
             EXPECT_FALSE(column.platform_internal) << table.name << ": " << column.name;
         }
     }
-    // 四张交易表各 2 个内部列（`gateway`/`ext`）
+    // 五张交易表各 2 个内部列（`gateway`/`ext`）
     EXPECT_EQ(strategy_visible_columns(orders_schema()).size(), 17u);
     EXPECT_EQ(strategy_visible_columns(trades_schema()).size(), 13u);
     EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(trading_accounts_schema()).size(), 11u);
+    EXPECT_EQ(strategy_visible_columns(settlement_statements_schema()).size(), 4u);
 }
 
 TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {
@@ -620,6 +633,8 @@ TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {
                                      "idx_positions_account_date", "idx_positions_date_instr"}));
     EXPECT_EQ(index_names(path_, "trading_accounts"),
               (std::set<std::string>{"idx_taccount_acct_seq", "idx_taccount_account_date"}));
+    // #739：主键 (account_id, date) 已承担唯一性，不另建索引。
+    EXPECT_TRUE(index_names(path_, "settlement_statements").empty());
 }
 
 TEST_F(SchemaCatalogTest, SortIndexesUse18AnchorExpression) {
@@ -666,6 +681,8 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDeclaredKeys) {
               (std::vector<std::string>{"account_id", "date", "instrument_id", "direction"}));
     EXPECT_EQ(business_key_names(trading_accounts_schema()),
               (std::vector<std::string>{"account_id", "date"}));
+    EXPECT_EQ(business_key_names(settlement_statements_schema()),
+              (std::vector<std::string>{"account_id", "date"}));
 }
 
 TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
@@ -684,6 +701,9 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
 
     EXPECT_EQ(join_columns(business_key_names(trading_accounts_schema())),
               join_columns(primary_key_columns(path_, "trading_accounts")));
+
+    EXPECT_EQ(join_columns(business_key_names(settlement_statements_schema())),
+              join_columns(primary_key_columns(path_, "settlement_statements")));
 }
 
 // 每张表一条结构断言，覆盖四件事（INSERT 列序 / :param 对应 / 冲突目标 / SET 覆盖）。
