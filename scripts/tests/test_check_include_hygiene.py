@@ -698,7 +698,9 @@ class HookWiringTest(unittest.TestCase):
             f"p = pathlib.Path({str(record)!r})\n"
             "prev = p.read_text() if p.exists() else ''\n"
             "p.write_text(prev + ' '.join(sys.argv[1:]) + '\\n')\n"
-            + (f"print({stderr_text!r}, file=sys.stderr)\n" if stderr_text else "")
+            + (f"print({stderr_text!r} + ' [on-stdout]')\n" if stderr_text else "")
+            + (f"print({stderr_text!r} + ' [on-stderr]', file=sys.stderr)\n"
+               if stderr_text else "")
             + f"sys.exit({exit_code})\n",
             encoding="utf-8",
         )
@@ -786,13 +788,20 @@ class HookWiringTest(unittest.TestCase):
         转发 SKIP／not judged 行，一次「没有编译库」的提交看起来与「检查通过」完全一样。
         反向验证：把 hook 的输出转发改回 `>/dev/null 2>&1`，本用例红。
         """
+        # 真实脚本两种流都会用：无编译库的 SKIP 在 stdout、not judged 在 stderr。
+        # 桩同时打两路，hook 必须两路都转（任何一路被 `2>/dev/null` / `grep '^note:'`
+        # 之类的过滤丢掉，本用例都红）。
         proc, calls = self._run_hook(["apps/webui/some_tu.cpp"], stub_exit=0,
-                                     stub_stderr="include-hygiene: SKIP - no db\n")
+                                     stub_stderr="include-hygiene: SKIP - no db")
         self.assertTrue(calls, "checker was not invoked at all")
         self.assertEqual(proc.returncode, 0)
-        self.assertIn("SKIP - no db", proc.stderr,
-                      "hook swallowed the checker's SKIP message - a skipped "
-                      "check must not look like a passing one")
+        # hook 把检查器的两路输出都汇到自己的 stderr（对用户而言是同一条诊断流）。
+        # 两个标记必须**都**在：任何一个流被过滤掉，本用例就红。
+        self.assertIn("SKIP - no db [on-stdout]", proc.stderr,
+                      "hook swallowed the checker's stdout - a skipped check "
+                      "must not look like a passing one")
+        self.assertIn("SKIP - no db [on-stderr]", proc.stderr,
+                      "hook swallowed the checker's stderr")
 
     def test_hook_warns_and_continues_without_python(self) -> None:
         """没有 python 时降级为告警 + 放行，不是崩溃也不是静默。
