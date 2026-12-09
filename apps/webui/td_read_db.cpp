@@ -14,6 +14,8 @@
 #include <system_error>
 #include <vector>
 
+#include <dztrader/marketstore/market_db.h>
+
 namespace dztrader::webui {
 
 namespace {
@@ -154,7 +156,7 @@ TdReadConnection TdReadConnection::open(const std::string& trade_db_path, int bu
 
 TdReadConnection TdReadConnection::open_market(const std::string& market_db_path,
                                                int busy_timeout_ms) {
-    return open_with(market_db_path, busy_timeout_ms, kTdMarketReadSchemaVersion,
+    return open_with(market_db_path, busy_timeout_ms, marketstore::kMarketSchemaVersion,
                      /*market_reasons=*/true);
 }
 

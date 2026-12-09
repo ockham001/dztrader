@@ -21,8 +21,8 @@
  *
  * 连接语义：每次查询独立打开（REST 回调在同一 IO 线程串行）、`busy_timeout` 200ms，
  * 析构即 `sqlite3_close`。打开成功后再校验 schema 版本——交易库
- * `kTdOrdersReadSchemaVersion`（唯一声明在 `td_orders_query.h`），行情库
- * `kTdMarketReadSchemaVersion`（本文件）。
+ * `kTdOrdersReadSchemaVersion`（唯一声明在 `td_orders_query.h`），行情库直接引用
+ * `marketstore::kMarketSchemaVersion`（建库单源；dzweb 不再声明本地版本常量，#709）。
  *
  * 本文件另外导出**读 / 写路径共用**的两件基础设施：行情库 SQLite 错误码 → 原因码分类
  * （`td_market_db_reason` / `td_is_busy_error`）与 `PRAGMA user_version` 探测
@@ -70,15 +70,6 @@ inline constexpr const char* kTdMarketReasonBusy = "busy";
 /// 降级的轻提示，不整页报错）。契约 rest §2.9.2 / §2.9.8。
 inline constexpr const char* kTdMarketReasonField = "market_reason";
 
-/// dzweb 只读端认可的行情库 schema 版本（SQLite `PRAGMA user_version`）。
-///
-/// **必须等于** `dztrader::marketstore::kMarketSchemaVersion`：与交易库只读版本常量同一条
-/// 纪律——本常量按只读契约独立声明，一致性由测试守卫
-/// （`tests/td_market_db_fixture.h` 的 static_assert）。#698 起 dzweb 生产链接已引入
-/// dzmarketstore（数据浏览器注册表读表声明），但版本常量仍留在此处而不改为直接引用：
-/// 它表达的是 dzweb 读端契约，声明漂移由上述守卫在编译期拦住。
-inline constexpr int kTdMarketReadSchemaVersion = 2;
-
 /// 行情库 SQLite 错误码 → `kTdMarketReason*` 原因码（**读 / 写路径共用的唯一实现**）。
 ///
 /// 分类：`SQLITE_BUSY` / `SQLITE_LOCKED` → busy；`SQLITE_CORRUPT` / `SQLITE_NOTADB` /
@@ -125,7 +116,7 @@ public:
     /// 打开失败 / 库不存在 / schema 版本不符 → `connected()==false` 且 `reason()` 有效。
     static TdReadConnection open(const std::string& trade_db_path, int busy_timeout_ms);
 
-    /// 打开**行情库**只读连接（期望版本 = `kTdMarketReadSchemaVersion`）。
+    /// 打开**行情库**只读连接（期望版本 = `marketstore::kMarketSchemaVersion`）。
     ///
     /// 失败原因取 `kTdMarketReason*` 一套（与交易库的原因码语义独立）。
     static TdReadConnection open_market(const std::string& market_db_path, int busy_timeout_ms);
