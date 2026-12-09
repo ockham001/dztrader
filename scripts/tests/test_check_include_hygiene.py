@@ -109,6 +109,17 @@ class IncludeHygieneTest(unittest.TestCase):
     def write_compile_commands(self, source: Path) -> Path:
         return self.write_compile_commands_at(self.root, source)
 
+    def write_compile_commands_multi(self, sources: list[Path]) -> Path:
+        """多条编译命令的编译数据库（`--files` 模式用例需要多个 TU）。"""
+        entries = [{
+            "directory": str(self.root),
+            "file": str(source),
+            "command": f"{COMPILER} -std=c++20 -c {source} -o {self.root}/{source.stem}.o",
+        } for source in sources]
+        path = self.root / "compile_commands.json"
+        path.write_text(json.dumps(entries))
+        return path
+
     @staticmethod
     def run_checker_at(root: Path, *extra: str) -> subprocess.CompletedProcess:
         argv = [sys.executable, str(CHECKER), "--root", str(root), "--jobs", "1", *extra]
@@ -309,6 +320,267 @@ class IncludeHygieneTest(unittest.TestCase):
         result = self.run_checker()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("orphan include", result.stdout)
+
+
+class FilesModeTest(unittest.TestCase):
+    """`--files <path>...` 模式（#711）：只对给定 TU 判定，判据与全仓**完全一致**。
+
+    为什么需要：2026-12-09 六票复盘实测 1,208s 算力被作废——3/6 票在审查前跑整轮门禁，
+    被审查修复提交取代；其中 #698 的整轮在 preflight 第 17/31 步 `include hygiene` 才红
+    （3 处**本票新增文件**的孤儿 include），fix 只删 3 行、随后整轮重跑 439.8s。全仓扫描
+    17–20s 没法进 pre-commit（目标 <5s），但按 staged 文件过滤后单次 <2s。
+
+    本组用例锁四件事（票面 AC 前三条）：
+
+    1. **判据不打折**：同一个孤儿 include，`--files` 报出的 finding 与全量扫描逐字相同
+       （`test_files_reports_same_finding_as_full_scan`）。
+    2. **真使用不报**：正常文件在 `--files` 下同样不报
+       （`test_files_clean_file_not_reported`）。
+    3. **只判给定子集**：不在 `--files` 里的 TU 即使有孤儿也不报——这是「过滤」而非
+       「另一套判据」的定义（`test_files_ignores_paths_outside_the_set`）。
+    4. **不在编译库 → exit 2 + 明确提示**，不静默通过（票面 AC 第三条）：
+       `test_files_path_without_compile_command_is_exit_2`。pre-commit 会先用
+       `git diff --cached` 过滤出真实路径，所以这条只在「路径写错/该文件没进构建」
+       时触发——静默 0 会让 hook 假装检查过。
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ih-files-")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, name: str, text: str) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def _commands(self, sources: list[Path]) -> None:
+        entries = [{
+            "directory": str(self.root),
+            "file": str(source),
+            "command": f"{COMPILER} -std=c++20 -c {source} -o {source.stem}.o",
+        } for source in sources]
+        (self.root / "compile_commands.json").write_text(json.dumps(entries))
+
+    def run_checker(self, *extra: str) -> subprocess.CompletedProcess:
+        argv = [sys.executable, str(CHECKER), "--root", str(self.root),
+                "--jobs", "1", *extra]
+        return subprocess.run(argv, capture_output=True, text=True,
+                              cwd=str(self.root), timeout=300)
+
+    ORPHAN = "#include <chrono>\nint answer() { return 42; }\n"
+    CLEAN = ("#include <chrono>\n"
+             "long long tick() { return std::chrono::steady_clock::now()"
+             ".time_since_epoch().count(); }\n")
+
+    # -- 1. 判据与全仓一致 ---------------------------------------------
+
+    def test_files_reports_same_finding_as_full_scan(self) -> None:
+        """`--files` 的 finding 必须与全量扫描**逐字相同**——它只是过滤子集。
+
+        #698 那次漏检的形态就是这个：新增 `.cpp` 里 3 个孤儿 include（`<cstddef>` ×2、
+        `<utility>` ×1），全量扫能报、但收尾才跑。反向验证：把 `--files` 实现成
+        「跳过判定直接放行」，本用例立刻红。
+        """
+        orphan = self._write("new_orphan.cpp", self.ORPHAN)
+        self._commands([orphan])
+
+        full = self.run_checker("--report-only")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn("orphan include <chrono>", full.stdout)
+
+        scoped = self.run_checker("--report-only", "--files", str(orphan))
+        self.assertEqual(scoped.returncode, 0, scoped.stderr)
+        self.assertIn("orphan include <chrono>", scoped.stdout)
+        self.assertEqual(
+            [line for line in scoped.stdout.splitlines() if "orphan include" in line],
+            [line for line in full.stdout.splitlines() if "orphan include" in line],
+            "--files must report exactly what the full scan reports for that TU",
+        )
+
+    def test_files_clean_file_not_reported(self) -> None:
+        """正常文件（真在用 `<chrono>`）在 `--files` 下同样不报——与全仓判据一致。"""
+        clean = self._write("clean.cpp", self.CLEAN)
+        self._commands([clean])
+        result = self.run_checker("--files", str(clean))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("orphan include", result.stdout)
+
+    def test_files_multiple_paths(self) -> None:
+        """多个 `--files` 路径逐个判定（pre-commit 会一次传多个 staged 文件）。"""
+        a = self._write("a.cpp", self.ORPHAN)
+        b = self._write("b.cpp", "#include <stdexcept>\nint bad() { return 1; }\n")
+        c = self._write("clean.cpp", self.CLEAN)
+        self._commands([a, b, c])
+        result = self.run_checker("--files", str(a), str(b), str(c))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("orphan include <chrono>", result.stdout)
+        self.assertIn("orphan include <stdexcept>", result.stdout)
+        self.assertIn("new_violations=2", result.stderr)
+
+    def test_files_accepts_repo_relative_paths(self) -> None:
+        """pre-commit 传的是 `git diff --cached` 的相对路径，不是绝对路径。
+
+        相对路径按 `--root` 解析；`./` 前缀也要接受（`git` 两种形态都可能出现）。
+        """
+        orphan = self._write("src/new_orphan.cpp", self.ORPHAN)
+        self._commands([orphan])
+        result = self.run_checker("--files", "src/new_orphan.cpp")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("orphan include <chrono>", result.stdout)
+
+        dot = self.run_checker("--files", "./src/new_orphan.cpp")
+        self.assertEqual(dot.returncode, 1, dot.stdout + dot.stderr)
+        self.assertIn("orphan include <chrono>", dot.stdout)
+
+    # -- 2. 只判给定子集 -------------------------------------------------
+
+    def test_files_ignores_paths_outside_the_set(self) -> None:
+        """不在 `--files` 里的 TU 有孤儿也不报：`--files` 是过滤，不是放宽判据。
+
+        反向验证：把过滤删掉（`--files` 退化成全仓扫描），本用例红——那意味着
+        pre-commit 仍在扫全仓（17–20s），票面的「新增开销 ≤2s」不成立。
+        """
+        wanted = self._write("wanted.cpp", "#include <cstddef>\nint ok() { return 1; }\n")
+        other = self._write("other.cpp", self.ORPHAN)
+        self._commands([wanted, other])
+        result = self.run_checker("--files", str(wanted))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("orphan include <cstddef>", result.stdout)
+        self.assertNotIn("other.cpp", result.stdout,
+                         "--files must not scan TUs outside the given set")
+
+    def test_files_respects_baseline(self) -> None:
+        """`--files` 模式照样读存量基线：基线内的组合不判红（口径与全仓一致）。"""
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        baseline = self.root / "scripts" / "include_hygiene_baseline.txt"
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text("probe.cpp|chrono\n")
+        result = self.run_checker("--files", str(orphan))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("baselined=1", result.stdout + result.stderr)
+
+    def test_files_respects_nolint(self) -> None:
+        """`--files` 模式照样认 `// NOLINT(include-hygiene)` 豁免。"""
+        path = self._write("probe.cpp",
+                           "#include <chrono>  // NOLINT(include-hygiene)\n"
+                           "int answer() { return 42; }\n")
+        self._commands([path])
+        result = self.run_checker("--files", str(path))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("orphan include", result.stdout)
+
+    # -- 3. 不在编译库 → exit 2（不静默通过） ----------------------------
+
+    def test_files_path_without_compile_command_is_exit_2(self) -> None:
+        """给定路径没有编译命令 → **exit 2 + 明确提示**，不是 exit 0。
+
+        票面 AC 第三条。这是 pre-commit 场景的核心安全性质：staged 一个未进构建的
+        新文件时，静默 0 会让 hook 显示「检查过了」而实际什么都没判。
+        """
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        unknown = self._write("not_in_build.cpp", self.ORPHAN)
+        result = self.run_checker("--files", str(unknown))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("not_in_build.cpp", result.stderr)
+        self.assertIn("no compile command", result.stderr)
+
+    def test_files_all_paths_unknown_is_exit_2(self) -> None:
+        """一个都不命中时同样是 exit 2，且提示要能指导动作（跑 setup / 指定 TU）。"""
+        self._commands([])
+        missing = self._write("orphan.cpp", self.ORPHAN)
+        result = self.run_checker("--files", str(missing))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("no compile command", result.stderr)
+        self.assertIn("compile_commands.json", result.stderr)
+
+    def test_files_path_missing_from_disk_is_exit_2(self) -> None:
+        """路径根本不存在（staged 删除/改名）→ exit 2，不静默跳过。"""
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        result = self.run_checker("--files", str(self.root / "gone.cpp"))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("gone.cpp", result.stderr)
+
+    def test_files_with_explicit_compile_commands(self) -> None:
+        """`--files` 与 `--compile-commands` 可组合（pre-commit 显式定位编译库）。"""
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        result = self.run_checker(
+            "--files", str(orphan),
+            "--compile-commands", str(self.root / "compile_commands.json"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("orphan include <chrono>", result.stdout)
+
+    def test_files_without_compile_commands_still_skips(self) -> None:
+        """无编译库时 `--files` 沿用既有降级口径：**SKIP + exit 0**（不是 exit 2）。
+
+        区分两种「没有编译库」：自动探测不到 → 跳过（CI 在 setup 前跑 preflight，
+        判红会让每张 PR 直接红）；显式 `--compile-commands` 指到不存在的文件 →
+        exit 2（配置错误）。`--files` 不改变这个口径——pre-commit 靠 exit 0 + 打印
+        提示实现「不阻断」。
+        """
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        result = self.run_checker("--files", str(orphan))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SKIP", result.stdout)
+
+    # -- 4. --allow-missing-files（pre-commit 专用降级） -----------------
+
+    def test_allow_missing_files_skips_unjudgeable_paths(self) -> None:
+        """`--allow-missing-files` 把「不在编译库」降级为跳过，其余路径照判。
+
+        这是 pre-commit 的形态：staged 一个新 `.cpp`（还没重新 configure）不该让整次
+        检查作废——那会误拦每一次「新增文件」提交。判据集合里没有它本身不构成漏检
+        （它还没进任何编译目标，收尾整轮 preflight 覆盖）。
+        """
+        orphan = self._write("known_orphan.cpp", self.ORPHAN)
+        new_file = self._write("brand_new.cpp", self.ORPHAN)
+        self._commands([orphan])
+
+        strict = self.run_checker("--files", str(orphan), str(new_file))
+        self.assertEqual(strict.returncode, 2, strict.stdout + strict.stderr)
+
+        lenient = self.run_checker("--allow-missing-files",
+                                   "--files", str(orphan), str(new_file))
+        self.assertEqual(lenient.returncode, 1, lenient.stdout + lenient.stderr)
+        self.assertIn("orphan include <chrono>", lenient.stdout)
+        self.assertIn("not judged (absent from compile database)", lenient.stdout)
+        self.assertIn("brand_new.cpp", lenient.stdout)
+
+    def test_allow_missing_files_all_absent_is_skip(self) -> None:
+        """全部路径都不在编译库 → SKIP + exit 0（hook 场景：一批全新文件）。"""
+        new_file = self._write("brand_new.cpp", self.ORPHAN)
+        self._commands([])
+        result = self.run_checker("--allow-missing-files", "--files", str(new_file))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SKIP", result.stdout)
+
+    def test_allow_missing_files_still_errors_on_vanished_path(self) -> None:
+        """路径不在磁盘上（staged 删除/改名）**仍然** exit 2——那不是常态，是错。
+
+        `--allow-missing-files` 只放宽「不在编译数据库里」这一类；放宽到「路径不存在
+        也算通过」会让 hook 对写错的路径静默通过。
+        """
+        probe = self._write("probe.cpp", self.ORPHAN)
+        self._commands([probe])
+        result = self.run_checker("--allow-missing-files",
+                                  "--files", str(self.root / "gone.cpp"))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("gone.cpp", result.stderr)
+
+    def test_update_baseline_rejected_with_files(self) -> None:
+        """`--files` 与 `--update-baseline` 互斥（子集写盘会删掉子集外的全部基线）。"""
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        result = self.run_checker("--files", str(orphan), "--update-baseline")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("cannot be combined", result.stderr)
 
 
 class MissingCompileCommandsTest(unittest.TestCase):

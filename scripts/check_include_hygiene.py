@@ -101,6 +101,8 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
 
 用法:
   python3 scripts/check_include_hygiene.py                 # 扫本仓（有新增违规 exit 1）
+  python3 scripts/check_include_hygiene.py --files a.cpp b.cpp
+                                                          # 只判给定 TU（pre-commit 用）
   python3 scripts/check_include_hygiene.py --report-only   # 只列不判红（首次接入用）
   python3 scripts/check_include_hygiene.py --update-baseline  # 收窄存量基线（只许缩）
   python3 scripts/check_include_hygiene.py --selftest      # 检查器自测
@@ -108,7 +110,37 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
   python3 scripts/check_include_hygiene.py --jobs 8        # 并发度（默认 CPU 数，上限 8）
 
 退出码: 0=通过（含自动探测不到编译数据库时的跳过）, 1=有新增违规, 2=环境错误
-        （显式 --compile-commands 指到不存在的文件 / 编译数据库读不出）
+        （显式 --compile-commands 指到不存在的文件 / 编译数据库读不出 / `--files`
+        给定的路径不在编译数据库里）
+
+## `--files`：只判给定 TU（#711）
+
+全仓扫描单步 17–20s（约 1,200 条编译命令），进不了 pre-commit（目标 <5s）。但 staged
+文件通常只有个位数，只判这些 TU 时绝大多数文件**零候选**（没有孤儿 include 的形态），
+真正要编译证伪的 probe 只在有候选时才发生——所以干净 staged 上新增开销 <1s，命中孤儿
+时 +1 个 TU 的 `-fsyntax-only`（约 1–3s）。
+
+**判据零变化**：`--files` 只过滤 TU 集合，后续流程与全仓模式逐字相同（同一份
+`find_candidates` / `Prover` / 基线 / NOLINT）。所以它报出的 finding 与全量扫描对同一
+文件的结果**必须完全一致**（`scripts/tests/test_check_include_hygiene.py::FilesModeTest`
+钉住这一点）。
+
+**给定集合必须全部可判定，否则退化为 exit 2**，这是本模式的安全性质：
+  - 路径不在 `compile_commands.json` 里（新建文件还没重新 configure，或写错了路径）→
+    逐个打印 `no compile command`，**不判任何 TU**、exit 2。不给「部分结论」——否则
+    「只判了 4/5 个文件」会显示成通过，而这正是本检查存在的理由（#698 的收尾才发现）。
+  - 路径不在磁盘上（staged 删除 / 改名）→ 同样 exit 2。
+  自动探测不到编译数据库时仍是 **SKIP + exit 0**（与全仓模式同口径，见上），因为
+  pre-commit 在全新 clone 上找不到 `build/**/compile_commands.json` 时不能拦提交。
+
+`--files` 与 `--update-baseline` 互斥（exit 2）：在子集上写基线会把子集外的存量条目
+全部删掉，「只许收缩」的子集断言反而会放行——那等于静默废掉其余文件的基线。
+
+`--allow-missing-files`：把上面那条「有路径判不了就整体 exit 2」降级为「跳过并逐条打印
+`not judged`，其余照判」。**只给 pre-commit 用**：staged 一个新 `.cpp`（还没重新
+configure，`compile_commands.json` 里自然没有它）是极常见的形态，让 hook 因此拦提交就是
+误拦；而「判据集合里没有它」本身不构成漏检——它还没进任何编译目标，收尾的整轮 preflight
+会覆盖。CI 与手工调用**不加**这个 flag，保持「判不了就 exit 2、不静默通过」。
 """
 
 from __future__ import annotations
@@ -389,9 +421,67 @@ def load_baseline(root: Path) -> set[tuple[str, str]]:
     return entries
 
 
-def scan(root: Path, cc_path: Path, jobs: int) -> list[tuple[str, str, str]]:
-    """返回 [(rel_path, header, detail)]。"""
-    entries = load_entries(cc_path)
+def resolve_given_files(root: Path, raw_paths: list[str]) -> list[Path]:
+    """把 `--files` 的路径规范成绝对路径。
+
+    pre-commit 传的是 `git diff --cached --name-only` 的相对路径，手工调用时可能是绝对
+    路径或带 `./` 前缀。一律先按 `--root` 解析（`Path.resolve()` 本身能处理绝对路径），
+    不做存在性判断——缺少由 `select_entries` 统一报，报错文案里带上用户给的原样路径。
+    """
+    resolved: list[Path] = []
+    for raw in raw_paths:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = root / path
+        resolved.append(path.resolve())
+    return resolved
+
+
+def select_entries(entries: dict[Path, dict], given: list[Path],
+                   allow_missing: bool = False) -> tuple[dict[Path, dict],
+                                                         list[str], list[Path]]:
+    """按 `--files` 过滤编译数据库，返回 (选中的条目, 致命问题, 跳过的路径)。
+
+    **不静默通过**是本函数存在的理由（票面 AC 第三条）：staged 一个还没进构建的新文件
+    时，静默 0 会让 pre-commit 显示「检查过了」而实际什么都没判。所以默认（CI / 手工
+    调用）下：
+      - 路径不在编译数据库里 → 致命问题（`no compile command`）；
+      - 路径不在磁盘上（staged 删除/改名）→ 致命问题；
+      - 编译数据库里有该条目、但文件读不出 → 也致命（判不了就是判不了）。
+    调用方拿到非空致命问题必须 exit 2，**不给部分结论**。
+
+    `allow_missing=True`（只有 pre-commit 传 `--allow-missing-files`）只把
+    「不在编译数据库里」降级为「跳过 + 逐条说明」，其余两类仍致命：staged 一个新 `.cpp`
+    而编译库还没刷新是常态，hook 不该因此拦提交；而路径不在磁盘上/读不出不是常态。
+    """
+    selected: dict[Path, dict] = {}
+    errors: list[str] = []
+    skipped: list[Path] = []
+    for path in given:
+        if not path.is_file():
+            errors.append(f"path not found on disk | path={path}")
+            continue
+        entry = entries.get(path)
+        if entry is None:
+            if allow_missing:
+                skipped.append(path)
+                continue
+            errors.append(f"no compile command for path | path={path} "
+                          "(new file? re-run ./scripts/setup.sh to refresh "
+                          "compile_commands.json)")
+            continue
+        try:
+            path.read_text(errors="ignore")
+        except OSError as exc:
+            errors.append(f"cannot read path | path={path} error=\"{exc}\"")
+            continue
+        selected[path] = entry
+    return selected, errors, skipped
+
+
+def scan(root: Path, entries: dict[Path, dict],
+         jobs: int) -> list[tuple[str, str, str]]:
+    """返回 [(rel_path, header, detail)]。`entries` 是待判定的 TU 集合。"""
     cache_dir = root / CACHE_REL
     prover = Prover(cache_dir)
 
@@ -625,6 +715,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="compile_commands.json 路径（默认自动在 build/*/*/*/ 下找）")
     parser.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4),
                         help="并发度（默认 CPU 数，上限 8）")
+    parser.add_argument("--files", nargs="+", default=None, metavar="PATH",
+                        help="只判定给定 TU（相对 --root 或绝对路径）；判据与全仓模式一致。"
+                             "任一路径不在编译数据库/磁盘上时 exit 2（不静默通过）")
+    parser.add_argument("--allow-missing-files", action="store_true",
+                        help="配合 --files：把「不在编译数据库里」降级为跳过并打印"
+                             "（pre-commit 用；默认 exit 2）")
     parser.add_argument("--report-only", action="store_true",
                         help="只列出候选、不判红（首次接入统计存量用）")
     parser.add_argument("--update-baseline", action="store_true",
@@ -646,6 +742,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     root = Path(args.root).resolve()
+    if args.allow_missing_files and not args.files:
+        print("include-hygiene: --allow-missing-files only applies together with "
+              "--files", file=sys.stderr)
+        return 2
+    # `--files` 与 `--update-baseline` 互斥：在子集上写基线会把子集外的存量条目全删掉，
+    # 「只许收缩」的子集断言反而放行——等于静默废掉其余文件的基线。
+    if args.files and args.update_baseline:
+        print("include-hygiene: --update-baseline cannot be combined with --files "
+              "(a baseline written from a subset would drop every other entry)",
+              file=sys.stderr)
+        return 2
+
     try:
         cc_path = find_compile_commands(root, args.compile_commands)
     except EnvError as exc:
@@ -655,6 +763,8 @@ def main(argv: list[str] | None = None) -> int:
     if cc_path is None:
         # CI 的 preflight 跑在 setup 之前（见 find_compile_commands 注释）。没有编译数据库
         # 就**没有判据**——此时静默 pass 会让人误以为检查跑过了，所以显式说明跳过原因。
+        # `--files` 沿用同一降级口径：pre-commit 在全新 clone 上找不到编译库时不能拦提交
+        # （否则每个仓库的第一次提交都会被挡）。此时 hook 打印一次提示后放行。
         print("include-hygiene: SKIP - compile_commands.json not found "
               "(run ./scripts/setup.sh first; CI runs preflight before setup, "
               "so this step is a no-op there)")
@@ -663,10 +773,33 @@ def main(argv: list[str] | None = None) -> int:
     jobs = max(1, min(args.jobs, 8))
     try:
         entries = load_entries(cc_path)
+        if args.files:
+            given = resolve_given_files(root, args.files)
+            selected, errors, skipped = select_entries(
+                entries, given, allow_missing=args.allow_missing_files)
+            for path in skipped:
+                print(f"note: not judged (absent from compile database) | path={path}")
+            if errors:
+                for problem in errors:
+                    print(f"include-hygiene: {problem}", file=sys.stderr)
+                print(f"include-hygiene: cannot judge {len(errors)} of "
+                      f"{len(given)} given file(s) - nothing was checked "
+                      "(no silent pass)", file=sys.stderr)
+                return 2
+            if not selected:
+                # 全部路径都在编译库之外（典型：全新文件的第一批提交）。没有可判定的 TU
+                # ——在 `--allow-missing-files` 下这是正常的空集，其余模式已在上面报错。
+                print(f"include-hygiene: SKIP - none of the {len(given)} given file(s) "
+                      "has a compile command (run ./scripts/setup.sh to refresh "
+                      "compile_commands.json)")
+                return 0
+            scan_entries = selected
+        else:
+            scan_entries = entries
         before = snapshot(root, [Path(e["file"]).resolve().relative_to(root).as_posix()
-                                 for e in entries.values()
+                                 for e in scan_entries.values()
                                  if Path(e["file"]).resolve().is_relative_to(root)])
-        found = scan(root, cc_path, jobs)
+        found = scan(root, scan_entries, jobs)
     except EnvError as exc:
         print(f"include-hygiene: {exc}", file=sys.stderr)
         return 2
@@ -682,7 +815,10 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline = load_baseline(root)
     new_issues = [item for item in found if (item[0], item[1]) not in baseline]
-    stale = baseline - {(rel, header) for rel, header, _ in found}
+    # 「基线条目不再命中」只在全仓模式报：子集扫描天然看不到其余文件的既有违规，
+    # 拿子集算 stale 会把「没扫到」误报成「可以删掉」。
+    stale = (baseline - {(rel, header) for rel, header, _ in found}
+             if not args.files else set())
 
     for rel, header, _detail in found:
         suffix = " (baselined)" if (rel, header) in baseline else ""
@@ -691,20 +827,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"note: baseline entry no longer matches (safe to drop) | "
               f"file={rel} header={header}")
 
+    scope = f" files={len(scan_entries)}" if args.files else ""
     if args.report_only:
-        print(f"include-hygiene: report-only | total={len(found)} "
+        print(f"include-hygiene: report-only{scope} | total={len(found)} "
               f"baselined={len(found) - len(new_issues)} new={len(new_issues)}")
         return 0
 
     if new_issues:
-        print(f"include-hygiene: FAIL | new_violations={len(new_issues)} "
+        print(f"include-hygiene: FAIL{scope} | new_violations={len(new_issues)} "
               f"baselined={len(found) - len(new_issues)}", file=sys.stderr)
         print("  fix: delete the include, or keep it intentionally with "
               "`// NOLINT(include-hygiene)` when a downstream header relies on it",
               file=sys.stderr)
         return 1
 
-    print(f"include-hygiene: OK | baselined={len(found)}")
+    print(f"include-hygiene: OK{scope} | baselined={len(found)}")
     return 0
 
 
