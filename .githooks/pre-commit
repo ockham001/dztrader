@@ -125,23 +125,17 @@ if [ "${#tu[@]}" -gt 0 ]; then
     else
         # --allow-missing-files 已涵盖「无编译库」的降级（shell 不必自己探测）：
         # 脚本缺编译库时打印 SKIP 并 exit 0。
-        # 输出分离：**结论行在 stdout、诊断/「没判」在 stderr**。成功时原样转发 stderr，
-        # 让「跳过了哪些文件」始终可见（静默吞掉它们会让「没判」看起来像「判过了」），
-        # 同时不必匹配脚本的输出文本形态——那种 pattern 匹配是一条改名即静默失效的
-        # 隐式契约。失败时全量转发两路。
-        hy_err="$(mktemp)"
+        # 输出合并后**原样转发**、不按文本形态过滤：静默吞掉「跳过了哪些文件」会让
+        # 「没判」看起来像「判过了」；而用 `grep '^note:'` 认输出前缀等于把脚本的文案
+        # 变成隐式契约，改名即静默失效。成功时只有 1–2 行（OK / SKIP / not judged）。
         hy_out="$("$PY" scripts/check_include_hygiene.py --allow-missing-files \
-                        --files "${tu[@]}" 2>"$hy_err")"
+                        --files "${tu[@]}" 2>&1)"
         hy_rc=$?
+        printf '%s\n' "$hy_out" >&2
         if [ "$hy_rc" -ne 0 ]; then
-            printf '%s\n' "$hy_out" >&2
-            cat "$hy_err" >&2
             detail "include hygiene violation (run: python3 scripts/check_include_hygiene.py --files ${tu[*]})"
             fail=1
-        else
-            cat "$hy_err" >&2
         fi
-        rm -f "$hy_err"
     fi
 fi
 

@@ -687,7 +687,7 @@ class HookWiringTest(unittest.TestCase):
     """
 
     @staticmethod
-    def _stub_script(repo: Path, exit_code: int) -> Path:
+    def _stub_script(repo: Path, exit_code: int, stderr_text: str = "") -> Path:
         scripts = repo / "scripts"
         scripts.mkdir(exist_ok=True)
         record = repo / "hygiene-args.txt"
@@ -698,12 +698,14 @@ class HookWiringTest(unittest.TestCase):
             f"p = pathlib.Path({str(record)!r})\n"
             "prev = p.read_text() if p.exists() else ''\n"
             "p.write_text(prev + ' '.join(sys.argv[1:]) + '\\n')\n"
-            f"sys.exit({exit_code})\n",
+            + (f"print({stderr_text!r}, file=sys.stderr)\n" if stderr_text else "")
+            + f"sys.exit({exit_code})\n",
             encoding="utf-8",
         )
         return record
 
     def _run_hook(self, staged: list[str], *, stub_exit: int = 0,
+                  stub_stderr: str = "",
                   env_extra: dict[str, str] | None = None
                   ) -> tuple[subprocess.CompletedProcess, list[str]]:
         with tempfile.TemporaryDirectory(prefix="ih-hook-") as tmp:
@@ -712,7 +714,7 @@ class HookWiringTest(unittest.TestCase):
             hook_dir.mkdir()
             shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit",
                          hook_dir / "pre-commit")
-            record = self._stub_script(repo, stub_exit)
+            record = self._stub_script(repo, stub_exit, stub_stderr)
             # 编译数据库桩：hook 只把它传给脚本，内容/真实性由脚本自己判。
             (repo / "compile_commands.json").write_text("[]", encoding="utf-8")
             for name in staged:
@@ -776,6 +778,40 @@ class HookWiringTest(unittest.TestCase):
                                      env_extra={"DZ_SKIP_HOOKS": "1"})
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(calls, [])
+
+    def test_hook_forwards_checker_skip_message(self) -> None:
+        """脚本说「跳过 / 没判」时，hook 必须把该提示转给用户。
+
+        这是「不静默通过」在 hook 侧的另一半：脚本 exit 0 不等于「判过了」。hook 若不
+        转发 SKIP／not judged 行，一次「没有编译库」的提交看起来与「检查通过」完全一样。
+        反向验证：把 hook 的输出转发改回 `>/dev/null 2>&1`，本用例红。
+        """
+        proc, calls = self._run_hook(["apps/webui/some_tu.cpp"], stub_exit=0,
+                                     stub_stderr="include-hygiene: SKIP - no db\n")
+        self.assertTrue(calls, "checker was not invoked at all")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("SKIP - no db", proc.stderr,
+                      "hook swallowed the checker's SKIP message - a skipped "
+                      "check must not look like a passing one")
+
+    def test_hook_warns_and_continues_without_python(self) -> None:
+        """没有 python 时降级为告警 + 放行，不是崩溃也不是静默。
+
+        PATH 不能整条清掉（hook 自己要靠 PATH 找到 bash/util），所以做一个只含系统
+        bin、但没有 `python3` / `python` 的 shim 目录：hook 里 `command -v python3`
+        因此失败，走降级分支。
+        """
+        with tempfile.TemporaryDirectory(prefix="ih-nopy-") as shim:
+            for tool in ("bash", "git", "sh", "grep", "cat", "mktemp", "rm"):
+                src = shutil.which(tool)
+                if src:
+                    (Path(shim) / tool).symlink_to(src)
+            proc, calls = self._run_hook(["apps/webui/some_tu.cpp"],
+                                         env_extra={"PATH": shim})
+        self.assertEqual(calls, [], "checker cannot run without python")
+        self.assertEqual(proc.returncode, 0,
+                         "a missing python interpreter must not block commits")
+        self.assertIn("skipping include hygiene", proc.stderr)
 
 
 if __name__ == "__main__":
