@@ -95,9 +95,9 @@
 >     --only "include hygiene" --only "clang-format" --only "log format"
 > ```
 >
-> 三步合计 ≈25s（含 include hygiene 的编译器自证 17–20s），且**不写放行槽位**（局部运行不构成推送证据，见「门禁结果可追溯」）。#698 那次的教训是具体的：17 次 `preflight --only` 本轮共 159.7s（很便宜）但一次没跑，于是 3 处**本票新增文件**的孤儿 include 拖到收尾才红。
+> 三步合计 ≈25s（含 include hygiene 的编译器自证 17–20s；实测口径：Linux x86_64 / g++-13 / Release 编译库 / 1,192 条编译命令 / `preflight --only` 墙钟），且**不写放行槽位**（局部运行不构成推送证据，见「门禁结果可追溯」）。#698 那次的教训是具体的：17 次 `preflight --only` 本轮共 159.7s（很便宜）但一次没跑，于是 3 处**本票新增文件**的孤儿 include 拖到收尾才红。
 >
-> **新增/改 include 后先跑 include hygiene 单步**（`./scripts/gate.sh preflight --only "include hygiene"`，17–20s）。这条是上面那条的定点版：`include hygiene` 是 preflight 里**唯一**会因「本票新增文件里的孤儿 include」而红的步骤，而它只在 32 步里的第 17 步才跑到——整轮跑到那里时前面 400s+ 的 build/test 已经白付。#698 的 fix commit `4ab3084e` 只删 3 行，随后整轮重跑 439.8s。`.githooks/pre-commit` 已接同一判据的 staged 版（`check_include_hygiene.py --files`，干净提交新增约 0.15s、命中孤儿时 +1 次 `-fsyntax-only`），但 hook 是本地护栏、可被 `DZ_SKIP_HOOKS=1` 绕过，**推送前仍以这一步为准**。
+> **新增/改 include 后先跑 include hygiene 单步**（`./scripts/gate.sh preflight --only "include hygiene"`，17–20s）。这条是上面那条的定点版：`include hygiene` 是 preflight 里**唯一**会因「本票新增文件里的孤儿 include」而红的步骤，而它是 31 个 C 段步骤里的第 17 步（全量 32 步含前端；`preflight --help` 打印真实数量）——整轮跑到那里时前面 400s+ 的 build/test 已经白付。#698 的 fix commit `4ab3084e` 只删 3 行，随后整轮重跑 439.8s。`.githooks/pre-commit` 已接同一判据的 staged 版（`check_include_hygiene.py --files`，干净 staged 上相对旧 hook 的增量实测 +0.1s 量级、命中孤儿时 +1 次 `-fsyntax-only`），但 hook 是本地护栏、可被 `DZ_SKIP_HOOKS=1` 绕过，**推送前仍以这一步为准**。
 
 > **门禁结果可追溯（#190 / #316 AC2）**：`gate.sh` 的最终 `gate: OK|FAILED` 行固定打在输出**末尾**（`| tail -2` 也可见），每次结果原子写入**分命令槽** `.cache/gate/last-status-<cmd>`（`build` / `test` / `preflight` / `ledger`），并同步写兼容视图 `last-status`（= 最近一次任意门禁，只用于提示）。`.githooks/pre-push` 调 `scripts/gate_status.py check` 按**票型**放行：代码票要求 `build` 与 `test` 都停在当前 HEAD 且 rc=0，纯文档/脚本票要求 `preflight`，**`ledger` 永不参与判定**（旧实现所有子命令写同一个槽且 hook 不看 `cmd`，于是「build 红 → 跑 ledger → 放行」成立，本波 #303 push 后跑 2 次 ledger 实测覆盖掉 preflight 记录）。记录缺失/HEAD 不符只警告；当前 HEAD 上失败才拦截；应急逃生 `DZ_ALLOW_RED_GATE=1`。
 

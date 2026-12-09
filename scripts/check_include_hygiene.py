@@ -109,16 +109,18 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
   python3 scripts/check_include_hygiene.py --print-headers # 打印覆盖的头集合
   python3 scripts/check_include_hygiene.py --jobs 8        # 并发度（默认 CPU 数，上限 8）
 
-退出码: 0=通过（含自动探测不到编译数据库时的跳过）, 1=有新增违规, 2=环境错误
-        （显式 --compile-commands 指到不存在的文件 / 编译数据库读不出 / `--files`
-        给定的路径不在编译数据库里）
+退出码: 0=通过（含自动探测不到编译数据库时的跳过）, 1=有新增违规, 2=环境/用法错误
+        （显式 `--compile-commands` 指到不存在的文件 / 编译数据库读不出 / `--files`
+        给定的路径在 root 外、不在编译数据库里、或不在磁盘上 / `--allow-missing-files`
+        单独使用 / `--files` 与 `--update-baseline` 同用）
 
 ## `--files`：只判给定 TU（#711）
 
-全仓扫描单步 17–20s（约 1,200 条编译命令），进不了 pre-commit（目标 <5s）。但 staged
+全仓扫描单步 17–20s（实测口径：Linux x86_64 / g++-13 / Release 编译库 / 1,192 条编译
+命令 / `preflight --only "include hygiene"` 墙钟），进不了 pre-commit（目标 <5s）。但 staged
 文件通常只有个位数，只判这些 TU 时绝大多数文件**零候选**（没有孤儿 include 的形态），
-真正要编译证伪的 probe 只在有候选时才发生——所以干净 staged 上新增开销 <1s，命中孤儿
-时 +1 个 TU 的 `-fsyntax-only`（约 1–3s）。
+真正要编译证伪的 probe 只在有候选时才发生——所以干净 staged 上新增开销 <1s（实测脚本
+自身约 0.1s），命中孤儿时 +1 个 TU 的 `-fsyntax-only`（约 1–3s）。
 
 **判据零变化**：`--files` 只过滤 TU 集合，后续流程与全仓模式逐字相同（同一份
 `find_candidates` / `Prover` / 基线 / NOLINT）。所以它报出的 finding 与全量扫描对同一
@@ -437,27 +439,35 @@ def resolve_given_files(root: Path, raw_paths: list[str]) -> list[Path]:
     return resolved
 
 
-def select_entries(entries: dict[Path, dict], given: list[Path],
-                   allow_missing: bool = False) -> tuple[dict[Path, dict],
-                                                         list[str], list[Path]]:
+def select_entries(root: Path, entries: dict[Path, dict], given: list[Path],
+                   allow_missing: bool = False
+                   ) -> tuple[dict[Path, dict], list[str], list[Path]]:
     """按 `--files` 过滤编译数据库，返回 (选中的条目, 致命问题, 跳过的路径)。
 
     **不静默通过**是本函数存在的理由（票面 AC 第三条）：staged 一个还没进构建的新文件
     时，静默 0 会让 pre-commit 显示「检查过了」而实际什么都没判。所以默认（CI / 手工
     调用）下：
+      - 路径在 `--root` 之外 → 致命问题。`scan()` 只报 root 相对路径，root 外的 TU 会被
+        它静默跳过；混进 `--files` 就等于「给了却什么都没判」（#711 审查实测：不拦时
+        rc=0）。而 `--files` 的调用方（pre-commit / 手工）给的都是仓内路径。
       - 路径不在编译数据库里 → 致命问题（`no compile command`）；
       - 路径不在磁盘上（staged 删除/改名）→ 致命问题；
       - 编译数据库里有该条目、但文件读不出 → 也致命（判不了就是判不了）。
     调用方拿到非空致命问题必须 exit 2，**不给部分结论**。
 
     `allow_missing=True`（只有 pre-commit 传 `--allow-missing-files`）只把
-    「不在编译数据库里」降级为「跳过 + 逐条说明」，其余两类仍致命：staged 一个新 `.cpp`
-    而编译库还没刷新是常态，hook 不该因此拦提交；而路径不在磁盘上/读不出不是常态。
+    「不在编译数据库里」降级为「跳过 + 逐条说明」，其余三类仍致命：staged 一个新 `.cpp`
+    而编译库还没刷新是常态，hook 不该因此拦提交；而 root 外路径、不存在路径、读不出
+    都不是常态。
     """
     selected: dict[Path, dict] = {}
     errors: list[str] = []
     skipped: list[Path] = []
     for path in given:
+        if not path.is_relative_to(root):
+            errors.append(f"path outside --root cannot be judged | path={path} "
+                          f"root={root}")
+            continue
         if not path.is_file():
             errors.append(f"path not found on disk | path={path}")
             continue
@@ -776,9 +786,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.files:
             given = resolve_given_files(root, args.files)
             selected, errors, skipped = select_entries(
-                entries, given, allow_missing=args.allow_missing_files)
+                root, entries, given, allow_missing=args.allow_missing_files)
             for path in skipped:
-                print(f"note: not judged (absent from compile database) | path={path}")
+                # 走 stderr 是刻意的：这是「没判」的告警而不是结果。pre-commit 在成功时
+                # 原样转发 stderr、只看 stdout 的结论行——hook 因此不必匹配本脚本的输出
+                # 文本形态（那会变成一条改名即静默失效的隐式契约）。
+                print(f"note: not judged (absent from compile database) | path={path}",
+                      file=sys.stderr)
             if errors:
                 for problem in errors:
                     print(f"include-hygiene: {problem}", file=sys.stderr)
@@ -789,9 +803,10 @@ def main(argv: list[str] | None = None) -> int:
             if not selected:
                 # 全部路径都在编译库之外（典型：全新文件的第一批提交）。没有可判定的 TU
                 # ——在 `--allow-missing-files` 下这是正常的空集，其余模式已在上面报错。
+                # 同 `not judged` 行：这是「没判」的告警，走 stderr 让 hook 原样转发。
                 print(f"include-hygiene: SKIP - none of the {len(given)} given file(s) "
                       "has a compile command (run ./scripts/setup.sh to refresh "
-                      "compile_commands.json)")
+                      "compile_commands.json)", file=sys.stderr)
                 return 0
             scan_entries = selected
         else:

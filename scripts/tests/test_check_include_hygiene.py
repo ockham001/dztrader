@@ -55,6 +55,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -108,17 +109,6 @@ class IncludeHygieneTest(unittest.TestCase):
 
     def write_compile_commands(self, source: Path) -> Path:
         return self.write_compile_commands_at(self.root, source)
-
-    def write_compile_commands_multi(self, sources: list[Path]) -> Path:
-        """多条编译命令的编译数据库（`--files` 模式用例需要多个 TU）。"""
-        entries = [{
-            "directory": str(self.root),
-            "file": str(source),
-            "command": f"{COMPILER} -std=c++20 -c {source} -o {self.root}/{source.stem}.o",
-        } for source in sources]
-        path = self.root / "compile_commands.json"
-        path.write_text(json.dumps(entries))
-        return path
 
     @staticmethod
     def run_checker_at(root: Path, *extra: str) -> subprocess.CompletedProcess:
@@ -322,6 +312,7 @@ class IncludeHygieneTest(unittest.TestCase):
         self.assertNotIn("orphan include", result.stdout)
 
 
+@unittest.skipIf(COMPILER is None, "no C++ compiler available")
 class FilesModeTest(unittest.TestCase):
     """`--files <path>...` 模式（#711）：只对给定 TU 判定，判据与全仓**完全一致**。
 
@@ -550,8 +541,9 @@ class FilesModeTest(unittest.TestCase):
                                    "--files", str(orphan), str(new_file))
         self.assertEqual(lenient.returncode, 1, lenient.stdout + lenient.stderr)
         self.assertIn("orphan include <chrono>", lenient.stdout)
-        self.assertIn("not judged (absent from compile database)", lenient.stdout)
-        self.assertIn("brand_new.cpp", lenient.stdout)
+        # 诊断行走 stderr（hook 原样转发，不必匹配 stdout 文本形态）
+        self.assertIn("not judged (absent from compile database)", lenient.stderr)
+        self.assertIn("brand_new.cpp", lenient.stderr)
 
     def test_allow_missing_files_all_absent_is_skip(self) -> None:
         """全部路径都不在编译库 → SKIP + exit 0（hook 场景：一批全新文件）。"""
@@ -559,7 +551,7 @@ class FilesModeTest(unittest.TestCase):
         self._commands([])
         result = self.run_checker("--allow-missing-files", "--files", str(new_file))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("SKIP", result.stdout)
+        self.assertIn("SKIP", result.stderr)
 
     def test_allow_missing_files_still_errors_on_vanished_path(self) -> None:
         """路径不在磁盘上（staged 删除/改名）**仍然** exit 2——那不是常态，是错。
@@ -573,6 +565,61 @@ class FilesModeTest(unittest.TestCase):
                                   "--files", str(self.root / "gone.cpp"))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("gone.cpp", result.stderr)
+
+    def test_files_path_outside_root_is_exit_2(self) -> None:
+        """`--root` 之外的路径必须 exit 2，不能静默 rc=0。
+
+        `scan()` 只产出 root 相对路径，root 外的 TU 会被它 `continue` 掉。若
+        `select_entries` 不先拦，`--files /tmp/x.cpp` 会「接受了但什么都没判」→ rc=0，
+        正是本模式要防的静默通过（#711 审查实测复现）。`--files` 的真实调用方
+        （pre-commit / 手工）给的都是仓内路径，所以这不是正常输入。
+        """
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        with tempfile.TemporaryDirectory(prefix="ih-outside-") as other:
+            outside = Path(other) / "outside.cpp"
+            outside.write_text(self.ORPHAN)
+            for flags in (("--files", str(outside)),
+                          ("--allow-missing-files", "--files", str(outside))):
+                with self.subTest(flags=flags):
+                    result = self.run_checker(*flags)
+                    self.assertEqual(result.returncode, 2,
+                                     result.stdout + result.stderr)
+                    self.assertIn("outside --root", result.stderr)
+
+    def test_files_does_not_report_stale_baseline_entries(self) -> None:
+        """子集模式**不报**「基线条目不再命中」——那是全仓模式的结论。
+
+        基线含子集外的条目是常态（子集扫描天然看不到其余文件）。拿子集算 stale 会把
+        「没扫到」误报成「可以删掉」，诱导人去删掉仍然有效的存量豁免。
+        """
+        orphan = self._write("probe.cpp", self.ORPHAN)
+        self._commands([orphan])
+        baseline = self.root / "scripts" / "include_hygiene_baseline.txt"
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text("probe.cpp|chrono\nother/outside.cpp|fstream\n")
+        result = self.run_checker("--files", str(orphan))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("no longer matches", result.stdout,
+                         "a subset scan must not judge baseline entries it "
+                         "never looked at")
+
+    def test_files_reports_utility_orphan_form(self) -> None:
+        """#698 的第三处形态：`<utility>` 孤儿（`data_browser_controller_test.cpp`）。
+
+        前两处（`<cstddef>` ×2）由 `test_files_reports_same_finding_as_full_scan` 与
+        `test_files_multiple_paths` 覆盖；`<utility>` 的判别力不同——它是「删掉仍编得过
+        （libstdc++ 经 `<bits/move.h>` 提供）但正文零命中」的典型，必须靠规范符号闸先放行、
+        再由编译器证伪才报。反向验证：把 `find_candidates` 里的 `<utility>` 分支去掉，
+        本用例红。
+        """
+        utility_orphan = self._write(
+            "utility_orphan.cpp",
+            "#include <utility>\nint answer() { return 42; }\n")
+        self._commands([utility_orphan])
+        result = self.run_checker("--files", str(utility_orphan))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("orphan include <utility>", result.stdout)
 
     def test_update_baseline_rejected_with_files(self) -> None:
         """`--files` 与 `--update-baseline` 互斥（子集写盘会删掉子集外的全部基线）。"""
@@ -622,6 +669,113 @@ class SelftestTest(unittest.TestCase):
                                 capture_output=True, text=True, timeout=300)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("selftest: OK", result.stdout)
+
+
+class HookWiringTest(unittest.TestCase):
+    """`.githooks/pre-commit` 的 include hygiene 接线（#711）。
+
+    断言的是 **hook 的行为**，不是 hook 源码里有没有某段字符串——后者在调用形态变化后
+    会静默失效（`docs/unit-test-standard.md` §1.1「断言能失败」）。先例是
+    `test_check_log_format.py::ScanScopeTest`（真跑 hook + 桩检查器）。
+
+    做法：临时 mini 仓库里放真 hook + 一个**桩** `scripts/check_include_hygiene.py`
+    （把收到的 argv 记进文件、按预置退出码退出），然后断言：
+      - staged `apps/`/`libs/` 的 `.cpp` 会以 `--files` 调用脚本（传了哪些路径）；
+      - 脚本报红（桩 rc=1）时 hook **阻断**；
+      - staged 只有 docs 时**不调用**脚本（反例，防「无条件跑」的退化实现也通过）；
+      - `DZ_SKIP_HOOKS=1` 仍然完全不跑（逃生口不能丢）。
+    """
+
+    @staticmethod
+    def _stub_script(repo: Path, exit_code: int) -> Path:
+        scripts = repo / "scripts"
+        scripts.mkdir(exist_ok=True)
+        record = repo / "hygiene-args.txt"
+        stub = scripts / "check_include_hygiene.py"
+        stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, pathlib\n"
+            f"p = pathlib.Path({str(record)!r})\n"
+            "prev = p.read_text() if p.exists() else ''\n"
+            "p.write_text(prev + ' '.join(sys.argv[1:]) + '\\n')\n"
+            f"sys.exit({exit_code})\n",
+            encoding="utf-8",
+        )
+        return record
+
+    def _run_hook(self, staged: list[str], *, stub_exit: int = 0,
+                  env_extra: dict[str, str] | None = None
+                  ) -> tuple[subprocess.CompletedProcess, list[str]]:
+        with tempfile.TemporaryDirectory(prefix="ih-hook-") as tmp:
+            repo = Path(tmp)
+            hook_dir = repo / ".githooks"
+            hook_dir.mkdir()
+            shutil.copy2(REPO_ROOT / ".githooks" / "pre-commit",
+                         hook_dir / "pre-commit")
+            record = self._stub_script(repo, stub_exit)
+            # 编译数据库桩：hook 只把它传给脚本，内容/真实性由脚本自己判。
+            (repo / "compile_commands.json").write_text("[]", encoding="utf-8")
+            for name in staged:
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                # 内容要让 clang-format 段无告警（真实编译器不参与本类用例）。
+                path.write_text("int f() { return 1; }\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(repo)],
+                           capture_output=True, check=False)
+            subprocess.run(["git", "-C", str(repo), "add"] + staged,
+                           capture_output=True, check=False)
+            env = dict(os.environ)
+            env.update(env_extra or {})
+            proc = subprocess.run(["bash", str(hook_dir / "pre-commit")],
+                                  capture_output=True, text=True,
+                                  cwd=str(repo), env=env, timeout=120)
+            text = record.read_text(encoding="utf-8") if record.exists() else ""
+            calls = [" ".join(line.split()) for line in text.splitlines()
+                     if line.strip()]
+            return proc, calls
+
+    def test_hook_calls_checker_with_files_for_staged_cpp(self) -> None:
+        """staged 的 `apps/` `.cpp` → 脚本以 `--allow-missing-files --files <path>` 调用。"""
+        _, calls = self._run_hook(["apps/webui/some_tu.cpp"])
+        self.assertTrue(calls, "pre-commit did not invoke include hygiene for a "
+                               "staged apps/ translation unit")
+        joined = " ".join(calls)
+        self.assertIn("--files", joined)
+        self.assertIn("apps/webui/some_tu.cpp", joined,
+                      f"staged path was not passed to the checker: {joined}")
+        self.assertIn("--allow-missing-files", joined,
+                      "hook must let the script skip files absent from the "
+                      "compile database instead of blocking on them")
+
+    def test_hook_checks_libs_cpp_too(self) -> None:
+        """`libs/` 与 `apps/` 同等对待（include hygiene 的覆盖面是两者）。"""
+        _, calls = self._run_hook(["libs/core/src/some_tu.cpp"])
+        self.assertIn("libs/core/src/some_tu.cpp", " ".join(calls))
+
+    def test_hook_blocks_when_checker_fails(self) -> None:
+        """脚本报红（rc=1）→ hook 退出码非 0（孤儿 include 必须挡住提交）。"""
+        proc, calls = self._run_hook(["apps/webui/some_tu.cpp"], stub_exit=1)
+        self.assertTrue(calls, "checker was not invoked at all")
+        self.assertNotEqual(proc.returncode, 0,
+                            "hook must block when include hygiene fails")
+        self.assertIn("include hygiene", proc.stderr)
+
+    def test_hook_does_not_invoke_checker_for_docs_only(self) -> None:
+        """反例：只有文档改动时不调用脚本（防「无条件跑」的退化实现也通过）。"""
+        _, calls = self._run_hook(["docs/agents/review-checklist.md"])
+        self.assertEqual(calls, [])
+
+    def test_hook_does_not_invoke_checker_for_cpp_headers(self) -> None:
+        """头文件不是 TU：只有 staged `.h` 时不触发（判据集合里没有头文件）。"""
+        _, calls = self._run_hook(["libs/core/include/dztrader/core.h"])
+        self.assertEqual(calls, [])
+
+    def test_skip_hooks_env_still_bypasses_everything(self) -> None:
+        """`DZ_SKIP_HOOKS=1` 逃生口不能被新分支破坏。"""
+        proc, calls = self._run_hook(["apps/webui/some_tu.cpp"], stub_exit=1,
+                                     env_extra={"DZ_SKIP_HOOKS": "1"})
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
