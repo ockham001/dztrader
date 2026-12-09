@@ -20,7 +20,7 @@ vi.mock('@/api/td', () => ({
  * 与委托/成交 store 的关键差异在此被逐条固定：
  * - 绝对态：REST 基线**替换**（消失的业务键必须丢），不是有界窗口追加；
  * - 无 sort_key：顺序 = 服务端 `(account_id, instrument_id, direction)` 升序；
- * - 账户全集含离线（不是 online_accounts）；
+ * - 账户全集 = 在线集合 ∪ 行内 account_id（服务端只返回在线账户，行内并集是对信封缺口的防御）；
  * - `volume=0` 零帧 = 删行，不是插入 0 行。
  */
 function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
@@ -79,7 +79,7 @@ describe('useTdPositionsStore · REST 基线（契约 rest §2.9.2/§2.9.4）', 
     expect(store.rows).toHaveLength(2)
     expect(store.tradingDay).toBe('20260808')
     expect(store.onlineAccounts).toEqual(['acc_a'])
-    // 账户全集 = 在线 ∪ 行内出现（含离线）；此处两者一致
+    // 账户全集 = 在线 ∪ 行内出现；此处两者一致
     expect(store.accounts).toEqual(['acc_a'])
     expect(store.available).toBe(true)
     expect(store.isEmpty).toBe(false)
@@ -223,16 +223,16 @@ describe('useTdPositionsStore · 绝对态 WS 合并（契约 webui-ws §5 第 8
     expect(store.rows.map(r => r.instrument_id)).toEqual(['ag2601'])
   })
 
-  it('离线账户的增量事件也并入并进入账户全集（持仓覆盖全部已登记账户）', async () => {
+  it('行内账户（信封未列出）的增量事件也并入账户全集（对信封缺口的防御，ADR 0079 决策 2）', async () => {
     const store = await storeWithBaseline([
       position({ account_id: 'acc_a', instrument_id: 'rb2601', seq: 10 }),
     ])
 
     store.applyPositionEvent(
-      position({ account_id: 'acc_offline', instrument_id: 'ag2601', seq: 11, volume: 1 }))
+      position({ account_id: 'acc_b', instrument_id: 'ag2601', seq: 11, volume: 1 }))
 
-    expect(store.rows.map(r => r.account_id)).toEqual(['acc_a', 'acc_offline'])
-    expect(store.accounts).toEqual(['acc_a', 'acc_offline'])
+    expect(store.rows.map(r => r.account_id)).toEqual(['acc_a', 'acc_b'])
+    expect(store.accounts).toEqual(['acc_a', 'acc_b'])
   })
 })
 
@@ -273,18 +273,19 @@ describe('useTdPositionsStore · 分组与展示面（用户确认口径：一�
     expect(store.groups[0].short?.volume).toBe(4)
   })
 
-  it('账户全集按数据推导：含离线账户（不是 online_accounts）', async () => {
+  it('账户全集按数据推导：在线集合 ∪ 行内 account_id（不是只看 online_accounts）', async () => {
+    // 服务端只返回在线账户；行内并集覆盖「基线翻页中 / 信封缺口」的中间窗口
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(
       [
         position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
-        position({ account_id: 'acc_offline', instrument_id: 'ag2601' }),
+        position({ account_id: 'acc_b', instrument_id: 'ag2601' }),
       ],
       { online_accounts: ['acc_a'] }))
     const store = useTdPositionsStore()
     await store.init()
 
     expect(store.onlineAccounts).toEqual(['acc_a'])
-    expect(store.accounts).toEqual(['acc_a', 'acc_offline'])
+    expect(store.accounts).toEqual(['acc_a', 'acc_b'])
   })
 
   it('anchorDates 去重升序：多账户锚点日不同时面板不得只标一个日期', async () => {
@@ -349,7 +350,7 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
     expect(store.effectiveAccounts).toEqual(['acc_b'])
   })
 
-  it('全选恢复：省略 accounts 参数（契约缺省 = 全部已登记账户）', async () => {
+  it('全选恢复：省略 accounts 参数（契约缺省 = 全部在线账户）', async () => {
     const store = await initialized()
 
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(
@@ -590,5 +591,101 @@ describe('useTdPositionsStore · 降级（契约 rest §2.9.8 / webui-ws §5 第
     await vi.advanceTimersByTimeAsync(TD_RETRY_BASE_DELAY_MS * 10)
 
     expect(tdApi.getPositions).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ============================================================================
+// 按账户即时清除（#736 / ADR 0079 决策 2：仪表盘=实时视图，只展示在线账户；
+// 账户登出 / 删除 / 会话失效后，其持仓行必须立即从 store 清除，不等下一次 REST 重拉）
+// ============================================================================
+
+describe('useTdPositionsStore · clearAccount 按账户即时清除（#736 / ADR 0079 决策 2）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+  })
+  afterEach(() => {
+    useTdPositionsStore().dispose()
+    vi.useRealTimers()
+  })
+
+  /** 两账户基线：acc_a 两行、acc_b 一行；在线集合 = 两账户 */
+  async function storeWithTwoAccounts(): Promise<ReturnType<typeof useTdPositionsStore>> {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
+      position({ account_id: 'acc_a', instrument_id: 'rb2601', seq: 10 }),
+      position({ account_id: 'acc_a', instrument_id: 'ag2601', seq: 11 }),
+      position({ account_id: 'acc_b', instrument_id: 'rb2601', seq: 12 }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    const store = useTdPositionsStore()
+    await store.init()
+    return store
+  }
+
+  it('只清目标账户的行：其它账户行、交易日与初始化/错误态不变，不触发 REST', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.rows).toHaveLength(3)
+
+    store.clearAccount('acc_a')
+
+    expect(store.rows.map(row => `${row.account_id}/${row.instrument_id}`)).toEqual(['acc_b/rb2601'])
+    expect(store.tradingDay).toBe('20260808')
+    expect(store.initialized).toBe(true)
+    expect(store.error).toBeNull()
+    expect(store.isEmpty).toBe(false)
+    // 清理不制造基线流量（下一次基线由既有重置触发负责）
+    expect(tdApi.getPositions).toHaveBeenCalledTimes(1)
+  })
+
+  it('accounts / onlineAccounts / accountFilter 同步移除该账户，筛选状态机不被破坏', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.accounts).toEqual(['acc_a', 'acc_b'])
+    expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
+    expect([...store.accountFilter]).toEqual(['acc_a', 'acc_b'])
+
+    store.clearAccount('acc_a')
+
+    expect(store.accounts).toEqual(['acc_b'])
+    expect(store.onlineAccounts).toEqual(['acc_b'])
+    expect(store.accountFilter.has('acc_a')).toBe(false)
+    expect([...store.accountFilter]).toEqual(['acc_b'])
+    // 未改过筛选 = 全选：有效账户收敛到剩余全集（不会把账户全集清空成「全选空集」）
+    expect(store.effectiveAccounts).toEqual(['acc_b'])
+    expect(store.allAccountsSelected).toBe(true)
+  })
+
+  it('重建 maxSeq 水位：清除后同账户首帧低 seq 不被误判成数据重置', async () => {
+    const store = await storeWithTwoAccounts()
+    const callsBefore = vi.mocked(tdApi.getPositions).mock.calls.length
+    store.clearAccount('acc_a')
+
+    // acc_a 原水位 seq=11；若水位未随行清除，seq=3 的新业务键会触发「重置→清空重拉基线」
+    store.applyPositionEvent(position({ account_id: 'acc_a', instrument_id: 'cu2601', seq: 3 }))
+
+    expect(store.rows.some(row => row.account_id === 'acc_a' && row.instrument_id === 'cu2601')).toBe(true)
+    expect(tdApi.getPositions).toHaveBeenCalledTimes(callsBefore)
+  })
+
+  it('未初始化时调用安全：不抛错、不发请求、状态保持为空', () => {
+    const store = useTdPositionsStore()
+
+    expect(() => store.clearAccount('acc_a')).not.toThrow()
+
+    expect(store.rows).toEqual([])
+    expect(store.accounts).toEqual([])
+    expect(store.onlineAccounts).toEqual([])
+    expect(store.initialized).toBe(false)
+    expect(tdApi.getPositions).not.toHaveBeenCalled()
+  })
+
+  it('幂等：对已清除的账户重复调用不改变任何状态', async () => {
+    const store = await storeWithTwoAccounts()
+    store.clearAccount('acc_a')
+    const snapshot = JSON.stringify({ rows: store.rows, accounts: store.accounts, online: store.onlineAccounts })
+
+    store.clearAccount('acc_a')
+
+    expect(JSON.stringify({ rows: store.rows, accounts: store.accounts, online: store.onlineAccounts }))
+      .toBe(snapshot)
   })
 })

@@ -12,10 +12,12 @@ import type { TdDegradedReason, TdRecentPayload, TdTradingAccountRow } from '@/t
  * - 列表工厂按 `sort_key` 字符串降序插入、跟随 `cursor` 分页；资金行**没有 `sort_key`**
  *   （契约 rest §2.9.4 字段表），端点**不分页**（`next_cursor` 恒 null、`limit`/`cursor` 被
  *   忽略，契约 rest §2.9.2）。
- * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；资金是**绝对态**——一行 = 一个已登记账户，
- *   丢一行就是向用户宣告一个并不存在的账户（契约 webui-ws §5 第 13 条：不用假数据冒充）。
- * - 资金行集合本身就是**账户全集**（含离线与 `has_data:false` 的无记录账户，契约 rest
- *   §2.9.4），不存在列表工厂那种「在线集合 vs 已返回账户全集」的筛选推导。
+ * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；资金是**绝对态**——一行 = 一个在线
+ *   （Ready）账户，丢一行就是向用户宣告一个并不存在的账户（契约 webui-ws §5 第 13 条：
+ *   不用假数据冒充）。
+ * - 资金行集合本身就是**在线账户集合**（含 `has_data:false` 的无资金记录账户，契约 rest
+ *   §2.9.4；#736 / ADR 0079 决策 2 起端点只返回在线账户），不存在列表工厂那种
+ *   「在线集合 vs 已返回账户全集」的筛选推导。
  *
  * 因此本文件是资金**更小的一份** store：REST 基线（单请求）+ WS 单行绝对态覆盖（同键
  * `seq` 大者胜）+ 降级退避 + `data_changed` 重置。展示/格式化纯函数在
@@ -85,11 +87,11 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
 
   /**
    * 在线账户数（= 信封 online_accounts 的长度，契约 rest §2.9.2；面板聚合数「在线/总」的分子）。
-   * 「总」= 已登记账户数 = 资金行数（每账户一行，含离线，契约 rest §2.9.4）。
+   * 「总」= 资金行数（端点只返回在线账户，每账户一行，契约 rest §2.9.4 / #736）。
    */
   const onlineCount = computed<number>(() => onlineAccounts.value.length)
 
-  /** 已登记账户总数 = 资金行数（含离线与 has_data:false） */
+  /** 资金行数 = 响应内的在线账户数（含 has_data:false 的无记录账户） */
   const totalAccounts = computed<number>(() => rows.value.length)
 
   /** 服务端顺序（契约 rest §2.9.2）：items 按 `account_id` 升序；字符串按原值比较（账户 ID 为 ASCII） */
@@ -229,7 +231,8 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
       tradingDay.value = response.trading_day
       onlineAccounts.value = [...response.online_accounts]
       // 基线 = 权威快照（账户集合 + 各账户锚点日）：**整体替换**而不是合并——REST 没返回的
-      // 账户 = 已不在已登记账户集合里（契约 rest §2.9.1/§2.9.4），保留旧行会留下幽灵资金卡。
+      // 账户 = 已不在在线账户集合里（契约 rest §2.9.1/§2.9.4，ADR 0079 决策 2 后端点只返回
+      // 在线账户），保留旧行会留下幽灵资金卡。
       rows.value = [...response.items].sort(compareTradingAccountRows)
       rebuildMaxSeq()
     } catch (e) {
@@ -349,6 +352,32 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
     await resetAndReload()
   }
 
+  /**
+   * 按账户立即清除该账户的资金行（#736 / ADR 0079 决策 2）。
+   *
+   * 仪表盘是**实时视图**、只展示在线账户；账户登出 / 删除 / 会话失效后，其资金行必须
+   * 立即消失，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。清理由交易账户
+   * store（`stores/tdAccounts`）在对应事件受理后调用，本函数不发起任何请求。
+   *
+   * 同步维护的不变量：
+   * - 从 `rows` 删除该账户行并**重建 `maxSeq` 水位**（水位随行消失，避免重新登录后首帧
+   *   低 seq 被误判成「数据重置」）；
+   * - 从 `onlineAccounts` 移除；清该账户的刷新 pending / 超时定时器（7×24 长跑不得泄漏）；
+   * - `initialized` / `tradingDay` / 错误态保持不变（清行不是基线重置）。
+   *
+   * 刻意**不** gate 在 `initialized` 上：未初始化时 store 里也可能已有 WS 增量行（单例
+   * store 在页面卸载期间仍收帧），清理路径必须总是安全且幂等。
+   */
+  function clearAccount(accountId: string): void {
+    if (accountId === '') return
+    rows.value = rows.value.filter(row => row.account_id !== accountId)
+    rebuildMaxSeq()
+    if (onlineAccounts.value.includes(accountId)) {
+      onlineAccounts.value = onlineAccounts.value.filter(account => account !== accountId)
+    }
+    clearRefreshPending(accountId)
+  }
+
   /** 页面卸载：停退避重试与在途响应写入（卸载只停流量；重新挂载由 `init()` 重新武装定时器） */
   function dispose(): void {
     disposed = true
@@ -378,6 +407,7 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
     applyTradingAccountEvent,
     applyRecent,
     handleDataChanged,
+    clearAccount,
     dispose,
   }
 })

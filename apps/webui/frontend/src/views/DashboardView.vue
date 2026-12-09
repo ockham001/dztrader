@@ -7,6 +7,7 @@ import { formatSignedVolume, formatTdDate, positionDetailTexts } from '@/composa
 import { TD_POSITION_DETAIL_COLUMNS, type TdPositionGroup } from '@/composables/tdPositionView'
 import {
   tdPanelEmptyText,
+  tdPanelNoOnlineBannerText,
   tdPanelState,
   tdPanelUnknownBannerText,
   type TdPanelState,
@@ -182,7 +183,7 @@ function netVolumeTitle(group: TdPositionGroup): string {
 }
 
 // === 持仓账户筛选（契约 webui-ws §5 第 11 条）===
-// 选项来源 = 返回的账户全集（含离线），**不是** online_accounts；筛选变化丢弃游标从首页重拉
+// 选项来源 = 账户全集（在线集合 ∪ 行内账户），不是仅 online_accounts；筛选变化丢弃游标从首页重拉
 // （由 store 的 setAccountFilter 负责）。
 const positionFilterOpen = ref(false)
 
@@ -201,7 +202,7 @@ function isPositionAccountSelected(account: string): boolean {
   return positionsStore.accountFilter.has(account)
 }
 
-/** 唯一生效账户时禁用取消：空筛选在契约里 = 全部已登记账户（rest §2.9.2），会显示更多数据 */
+/** 唯一生效账户时禁用取消：空筛选在契约里 = 全部在线账户（rest §2.9.2），会显示更多数据 */
 function isLastPositionAccount(account: string): boolean {
   const effective = positionsStore.effectiveAccounts
   return effective.length === 1 && effective[0] === account
@@ -234,7 +235,7 @@ const positionColumnCount = computed(
 
 // === 资金面板：真实数据（#250，契约 rest §2.9.1/§2.9.4 / 契约 webui-ws §2.5/§5）===
 // 面板接的是 `stores/tdTradingAccounts`（REST 基线 + WS 绝对态增量 + 降级退避）。
-// 一行 = 一个已登记账户（含离线与 `has_data:false` 的无记录账户）：契约资金行的 date 是
+// 一行 = 一个在线账户（含 `has_data:false` 的无记录账户；#736 / ADR 0079 决策 2）；契约资金行的 date 是
 // 各账户锚点日，可能早于当前交易日，读者必须从「数据日期」列/标签看得出这是旧快照。
 //
 // 金额一律用 `formatTdMoney`：null（无记录/不可用）显示占位「—」，绝不用 0 冒充。
@@ -242,7 +243,7 @@ const positionColumnCount = computed(
 /** 面板级数据日期标签：各账户锚点日可能不同，只标一个日期会说谎 */
 const fundDateLabel = computed<string>(() => formatFundDateLabel(fundsStore.dataDates))
 
-/** 标题栏聚合数：在线账户 / 已登记账户（无行时 0/0，不拿在线集合冒充分母） */
+/** 标题栏聚合数：在线账户 / 资金行数（无行时 0/0，不拿在线集合冒充分母） */
 const fundAggregate = computed<string>(() => (
   fundsStore.totalAccounts === 0
     ? '0/0'
@@ -272,28 +273,37 @@ const fundRowsView = computed(() => fundsStore.rows.map(row => ({
   login: fundStatusById.value.get(row.account_id) ?? TD_ACCOUNT_STATUS_NO_DATA,
 })))
 
-// === 交易面板空态状态机（#358，契约 webui-ws §5 第 13 条）===
+// === 交易面板空态状态机（#358，契约 webui-ws §5 第 13 条；#736 增「无在线账户」态）===
 // 评审实测（2026-11-18 仪表盘评审 P0-1）：`/api/td/accounts` 回 available:false 而
 // `/api/td/positions` 回 available:true + items:[] 时，屏幕渲染成「暂无持仓 + 绿 0/0」——
 // 「无法确认数据」被说成「空仓正常」。判定抽到 `composables/tdPanelState` 纯函数里，
-// 持仓/资金/委托三个面板消费同一个状态机（五态互斥，优先级 degraded → loading → error →
-// no-accounts → empty）；三个 store 的公共字段映射收敛在 panelStateOf（同一事实只有一处）。
+// 持仓/资金/委托三个面板消费同一个状态机（六态互斥，优先级 degraded → loading → error →
+// no-online-accounts → no-accounts → empty）；三个 store 的公共字段映射收敛在 panelStateOf
+// （同一事实只有一处）。
 //
 // 「账户全集」的取法（各面板按其 store 的账户真相源）：
-// - 持仓：`accounts`（在线 ∪ 已返回行的 account_id，契约 webui-ws §5 第 11 条）；
-// - 资金：`rows`（一行 = 一个已登记账户，含离线与 has_data:false，契约 rest §2.9.4）；
+// - 持仓：`accounts`（在线集合 ∪ 行内 account_id，服务端只返回在线账户）；
+// - 资金：`rows`（一行 = 一个在线账户，含 has_data:false，契约 rest §2.9.4）；
 // - 委托：`rows`（有委托行即已知账户）/ `onlineAccounts`（无行但有在线账户 = 已知空数据）。
 // 三者都并入 `onlineAccounts`：信封声明有在线账户时，即使行集为空也是「已知账户，无数据」。
 // 这个兜底在稳态下是冗余的（store 保证账户全集 ⊇ 在线集合），保留是为了覆盖基线翻页的
 // 中间窗口——`loadBaseline` 逐页 await 期间先写 `onlineAccounts`、翻完才重建账户全集，
 // 那一瞬「在线集合非空而账户全集还是空的」确实成立。
+//
+// #736 / ADR 0079 决策 1：仪表盘是**实时视图**，只展示在线（Ready）账户。因此「有已登记
+// 账户但都不在线」是确定事实（`no-online-accounts`），不能落进「账户未知」或「暂无」。
+
+/** 账户注册表是否已知且非空（`no-online-accounts` 判定的必要前提，ADR 0079 决策 1） */
+const hasRegisteredAccounts = computed<boolean>(
+  () => tdAccountsStore.available && tdAccountsStore.registry.length > 0,
+)
 
 /** 持仓面板是否已知账户（账户全集或在线集合非空） */
 const positionHasAccounts = computed<boolean>(
   () => positionsStore.accounts.length > 0 || positionsStore.onlineAccounts.length > 0,
 )
 
-/** 资金面板是否已知账户（资金行集合即账户全集，含离线；信封在线集合兜底，理由同上） */
+/** 资金面板是否已知账户（资金行集合即在线账户集合；信封在线集合兜底，理由同上） */
 const fundHasAccounts = computed<boolean>(
   () => fundsStore.rows.length > 0 || fundsStore.onlineAccounts.length > 0,
 )
@@ -306,28 +316,34 @@ interface TdPanelStateSource {
   error: string | null
 }
 
-/** store 字段 → 五态状态机的唯一映射（避免三份逐字同构的 computed） */
-function panelStateOf(source: TdPanelStateSource, hasAccounts: boolean): TdPanelState {
+/** store 字段 → 六态状态机的唯一映射（避免三份逐字同构的 computed） */
+function panelStateOf(
+  source: TdPanelStateSource,
+  hasAccounts: boolean,
+  hasOnlineAccounts: boolean,
+): TdPanelState {
   return tdPanelState({
     available: source.available,
     loading: source.loading,
     initialized: source.initialized,
     error: source.error,
     hasAccounts,
+    hasOnlineAccounts,
+    hasRegisteredAccounts: hasRegisteredAccounts.value,
   })
 }
 
 /** 持仓面板空态状态（仅在无行可渲染时消费；有行时空态槽位不渲染） */
 const positionPanelState = computed<TdPanelState>(
-  () => panelStateOf(positionsStore, positionHasAccounts.value),
+  () => panelStateOf(positionsStore, positionHasAccounts.value, positionsStore.onlineAccounts.length > 0),
 )
 
 /** 资金面板空态状态（同上） */
 const fundPanelState = computed<TdPanelState>(
-  () => panelStateOf(fundsStore, fundHasAccounts.value),
+  () => panelStateOf(fundsStore, fundHasAccounts.value, fundsStore.onlineAccounts.length > 0),
 )
 
-/** 持仓空态槽位文案（降级 / 加载中 / 加载失败 / 持仓未知 / 暂无持仓 五选一） */
+/** 持仓空态槽位文案（降级 / 加载中 / 加载失败 / 无在线账户 / 持仓未知 / 暂无持仓 六选一） */
 const positionEmptyText = computed<string>(() => tdPanelEmptyText(positionPanelState.value, 'position'))
 
 /** 资金空态槽位文案（同上，资金口径） */
@@ -338,6 +354,12 @@ const positionUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('p
 
 /** 资金未知态提示条文案（同上） */
 const fundUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('fund'))
+
+/** 持仓「无在线账户」提示条文案（no-online-accounts 时渲染，与未知条同位置/同中性色，#736） */
+const positionNoOnlineBanner = computed<string>(() => tdPanelNoOnlineBannerText('position'))
+
+/** 资金「无在线账户」提示条文案（同上） */
+const fundNoOnlineBanner = computed<string>(() => tdPanelNoOnlineBannerText('fund'))
 
 /** 该账户资金行是否可手动刷新（契约 webui-ws §5 第 15 条：离线行不得发起） */
 function canRefreshFunds(accountId: string): boolean {
@@ -474,16 +496,19 @@ const orderHasAccounts = computed<boolean>(
   () => ordersStore.rows.length > 0 || ordersStore.onlineAccounts.length > 0,
 )
 
-/** 委托面板空态状态（与持仓/资金同一状态机：degraded → loading → error → no-accounts → empty） */
+/** 委托面板空态状态（与持仓/资金同一状态机：degraded → loading → error → no-online-accounts → no-accounts → empty） */
 const orderPanelState = computed<TdPanelState>(
-  () => panelStateOf(ordersStore, orderHasAccounts.value),
+  () => panelStateOf(ordersStore, orderHasAccounts.value, ordersStore.onlineAccounts.length > 0),
 )
 
-/** 委托空态槽位文案（降级 / 加载中 / 加载失败 / 委托未知 / 暂无委托 五选一） */
+/** 委托空态槽位文案（降级 / 加载中 / 加载失败 / 无在线账户 / 委托未知 / 暂无委托 六选一） */
 const orderEmptyText = computed<string>(() => tdPanelEmptyText(orderPanelState.value, 'order'))
 
 /** 委托未知态提示条文案（no-accounts 时渲染，中性色，与持仓/资金同口径） */
 const orderUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('order'))
+
+/** 委托「无在线账户」提示条文案（no-online-accounts 时渲染，与未知条同位置/同中性色，#736） */
+const orderNoOnlineBanner = computed<string>(() => tdPanelNoOnlineBannerText('order'))
 
 /** 空表槽位文案：只有「状态机确认 empty + 仅挂单过滤」时「无挂单」才是已知事实；
  *  降级/加载/失败/未知时必须先说状态（不得把「无法确认」说成「无挂单」）。 */
@@ -663,7 +688,7 @@ function onHSplitterDown(e: MouseEvent): void {
 // 持仓 / 资金 / 委托三个面板消费交易数据：挂载即拉各自 REST 基线，卸载即停降级重试
 // （store 是单例，无视图时不该产生流量）。
 // 账户注册表同样在挂载时重拉：它是展示名的来源之一（配置镜像只覆盖在线网关的账户，
-// 资金行含离线账户，名字只能从注册表取；契约 rest §2.9.9）。
+// 资金行只含在线账户，名字仍只能从注册表取；契约 rest §2.9.9）。
 onMounted(() => {
   void positionsStore.init()
   void fundsStore.init()
@@ -744,7 +769,7 @@ onUnmounted(() => {
                        「在线集合非空、账户全集尚未重建」的中间窗口渲染出一个空的选项列表。
                        那类中间窗口处于 `loading` 态（面板显示「加载中...」），因此不会与
                        面板的空态文案同时出现、不构成同一事实的相反说法。 -->
-                  <p v-if="positionsStore.accounts.length === 0" class="dashboard-pos-filter__empty">暂无已登记账户</p>
+                  <p v-if="positionsStore.accounts.length === 0" class="dashboard-pos-filter__empty">暂无在线账户</p>
                   <div v-else data-test="position-account-filter" class="dashboard-pos-filter__list">
                     <label v-for="account in positionsStore.accounts" :key="account" class="ds-check">
                       <input
@@ -810,6 +835,18 @@ onUnmounted(() => {
           >
             <span class="dashboard-pos-unknown__icon"><Icon name="Tips" :size="14" /></span>
             <span>{{ positionUnknownBanner }}</span>
+          </div>
+          <!-- 「无在线账户」提示条（#736 / ADR 0079 决策 1/2）：有已登记账户但当前都不在线 =
+                实时视图确实没有可展示的账户。与未知条同位置、同中性色——它不是故障，只是
+                账户未登录；措辞必须区分于「持仓未知」（排查网关）与「暂无持仓」（空仓）。 -->
+          <div
+            v-if="positionPanelState === 'no-online-accounts' && positionsStore.rows.length === 0"
+            class="dashboard-pos-unknown"
+            role="status"
+            data-test="position-no-online-banner"
+          >
+            <span class="dashboard-pos-unknown__icon"><Icon name="Tips" :size="14" /></span>
+            <span>{{ positionNoOnlineBanner }}</span>
           </div>
           <div v-if="positionsStore.truncated" class="dashboard-pos-truncated" role="status" data-test="position-truncated">
             持仓行数超过单次拉取上限，列表不完整；请用账户筛选缩小范围
@@ -880,7 +917,7 @@ onUnmounted(() => {
                     >下单</button>
                   </td>
                 </tr>
-                <!-- 空态：五态互斥（#358）——降级 / 加载中 / 加载失败 / 持仓未知 / 暂无持仓。
+                <!-- 空态：六态互斥（#358/#736）——降级 / 加载中 / 加载失败 / 无在线账户 / 持仓未知 / 暂无持仓。
                      原先 `v-if="!loading"` 把「加载中」分支变成死代码（tbody 空白），
                      且 error 态因 initialized 在 finally 里置 true 而落到「暂无持仓」——
                      两处都是把「无法确认」说成「没有」。状态判定统一由 tdPanelState 给出。 -->
@@ -911,7 +948,7 @@ onUnmounted(() => {
                   class="dashboard-panel__meta"
                 >{{ fundDateLabel }}</span>
               </span>
-              <span data-test="fund-aggregate" class="dashboard-panel__aggregate" title="在线账户/已登记账户">{{ fundAggregate }}</span>
+              <span data-test="fund-aggregate" class="dashboard-panel__aggregate" title="在线账户/资金行数">{{ fundAggregate }}</span>
             </div>
             <!-- 降级提示条（契约 webui-ws §5 第 13 条：统一提示 + 自动退避重试，不用 0 冒充数据） -->
             <div
@@ -935,6 +972,16 @@ onUnmounted(() => {
               <span class="dashboard-fund-unknown__icon"><Icon name="Tips" :size="14" /></span>
               <span>{{ fundUnknownBanner }}</span>
             </div>
+            <!-- 「无在线账户」提示条（#736 / ADR 0079 决策 1/2）：与持仓面板同口径 -->
+            <div
+              v-if="fundPanelState === 'no-online-accounts' && fundsStore.rows.length === 0"
+              class="dashboard-fund-unknown"
+              role="status"
+              data-test="fund-no-online-banner"
+            >
+              <span class="dashboard-fund-unknown__icon"><Icon name="Tips" :size="14" /></span>
+              <span>{{ fundNoOnlineBanner }}</span>
+            </div>
             <div class="auto-scroll">
               <table class="ds-table ds-table--normal dashboard-panel__table">
                 <thead class="dashboard-panel__thead">
@@ -953,7 +1000,7 @@ onUnmounted(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <!-- 每个已登记账户一行（含离线与 has_data:false）；无记录行的金额/日期显示占位，
+                  <!-- 每个在线账户一行（含 has_data:false 的无记录账户）；无记录行的金额/日期显示占位，
                        title 说明原因——不用 0 冒充「无资金记录」（契约 webui-ws §5 第 13 条）。 -->
                   <tr
                     v-for="row in fundRowsView"
@@ -1001,7 +1048,7 @@ onUnmounted(() => {
                       </button>
                     </td>
                   </tr>
-                  <!-- 空态：五态互斥（#358）——降级 / 加载中 / 加载失败 / 资金未知 / 暂无资金数据。
+                  <!-- 空态：六态互斥（#358/#736）——降级 / 加载中 / 加载失败 / 无在线账户 / 资金未知 / 暂无资金数据。
                        原先分两条规则（`!loading` 一条 + 兜底一条），语义正确但文案来源两处；
                        统一由 tdPanelState 给出，与持仓面板同一判定逻辑（契约 webui-ws §5 第 13 条）。 -->
                   <tr v-if="fundsStore.rows.length === 0">
@@ -1059,6 +1106,16 @@ onUnmounted(() => {
             >
               <span class="dashboard-pos-unknown__icon"><Icon name="Tips" :size="14" /></span>
               <span>{{ orderUnknownBanner }}</span>
+            </div>
+            <!-- 「无在线账户」提示条（#736 / ADR 0079 决策 1/2）：与持仓/资金面板同口径 -->
+            <div
+              v-if="orderPanelState === 'no-online-accounts' && ordersStore.rows.length === 0"
+              class="dashboard-pos-unknown"
+              role="status"
+              data-test="orders-no-online-banner"
+            >
+              <span class="dashboard-pos-unknown__icon"><Icon name="Tips" :size="14" /></span>
+              <span>{{ orderNoOnlineBanner }}</span>
             </div>
             <div v-if="ordersStore.error" class="dashboard-pos-error" role="alert" data-test="orders-error">
               {{ ordersStore.error }}
@@ -1122,7 +1179,7 @@ onUnmounted(() => {
                       >撤单</button>
                     </td>
                   </tr>
-                  <!-- 空态：五态互斥（降级 / 加载中 / 加载失败 / 委托未知 / 暂无委托），
+                  <!-- 空态：六态互斥（降级 / 加载中 / 加载失败 / 无在线账户 / 委托未知 / 暂无委托），
                        与持仓/资金面板同一判定逻辑；不显示假数据（#530 M2）。 -->
                   <tr v-if="visibleOrderRows.length === 0">
                     <td :colspan="canCancel ? 10 : 9" class="cell-muted cell-center" data-test="orders-empty">

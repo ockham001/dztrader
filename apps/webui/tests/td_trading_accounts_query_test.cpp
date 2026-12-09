@@ -4,7 +4,7 @@
  *        ADR 0045/0046）。
  *
  * 测试准则（docs/unit-test-standard.md）：断言外部可观察行为——响应信封、行 JSON、
- * 账户范围（含离线）、锚点日与「无记录占位行」、`accounts` 过滤、不分页语义、降级 reason 码。
+ * 账户范围（只在线账户）、锚点日与「无记录占位行」、`accounts` 过滤、不分页语义、降级 reason 码。
  * 不断言 SQL 文本与私有成员。
  *
  * 库形态用**真 schema**（`tdstore::ensure_trade_db` 建库）：测试若与 schema 漂移
@@ -110,13 +110,11 @@ protected:
     }
 
     /// 执行查询（资金端点没有 400 路径：`parse` 恒定成功、`execute` 恒定返回响应体）。
-    /// @param registry 账户注册表账户集合（契约 rest §2.9.1 第三源），默认空 = 未接入
     nlohmann::json run(const std::map<std::string, std::string>& raw = {},
                        const std::vector<std::string>& online = {"ACC1"},
-                       std::optional<std::string> day = std::string("20261009"),
-                       const std::vector<std::string>& registry = {}) {
+                       std::optional<std::string> day = std::string("20261009")) {
         const auto parsed = TdTradingAccountsQuery::parse(params(raw));
-        return query().execute(parsed, online, day, registry);
+        return query().execute(parsed, online, day);
     }
 
     static const nlohmann::json& row_for(const nlohmann::json& body, const std::string& account) {
@@ -131,9 +129,9 @@ protected:
     }
 };
 
-// ===== 账户范围：全部已登记账户（含离线）与 has_data 占位行（契约 rest §2.9.1/§2.9.4）=====
+// ===== 账户范围：在线（Ready）账户与 has_data 占位行（ADR 0079 决策 2 / 契约 §2.9.1/§2.9.4）=====
 
-TEST_F(TdTradingAccountsQueryTest, ReturnsRegisteredAccountsIncludingOffline) {
+TEST_F(TdTradingAccountsQueryTest, ReturnsOnlyOnlineAccounts) {
     create_db();
     // ACC1 在线且有资金行；ACC2 离线（从不 Ready）但库里有资金行；ACC3 在线但还没有任何行。
     insert_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
@@ -143,17 +141,15 @@ TEST_F(TdTradingAccountsQueryTest, ReturnsRegisteredAccountsIncludingOffline) {
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
     ASSERT_EQ(body["online_accounts"].size(), 2U);
-    ASSERT_EQ(body["items"].size(), 3U) << "every registered account gets a row";
+    ASSERT_EQ(body["items"].size(), 2U) << "only online accounts get a row";
 
     // 行序 = account_id 升序（契约 rest §2.9.2 资金端点顺序）。
     EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
-    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "ACC2");
-    EXPECT_EQ(body["items"][2]["account_id"].get<std::string>(), "ACC3");
-
-    const auto& offline = row_for(body, "ACC2");
-    EXPECT_TRUE(offline["has_data"].get<bool>());
-    EXPECT_EQ(offline["date"].get<std::string>(), "20261008")
-        << "offline account keeps its own anchor day";
+    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "ACC3");
+    for (const auto& row : body["items"]) {
+        EXPECT_NE(row["account_id"].get<std::string>(), "ACC2")
+            << "offline account rows stay in the database but must not appear in the realtime list";
+    }
 
     const auto& no_data = row_for(body, "ACC3");
     EXPECT_FALSE(no_data["has_data"].get<bool>()) << "online account with no rows still gets a row";
@@ -169,44 +165,25 @@ TEST_F(TdTradingAccountsQueryTest, ReturnsRegisteredAccountsIncludingOffline) {
     EXPECT_TRUE(no_data["seq"].is_null());
 }
 
-TEST_F(TdTradingAccountsQueryTest, RegistryOnlyAccountGetsPlaceholderRow) {
-    // 契约 rest §2.9.1：账户全集第三源 = 账户注册表。REG1 只在注册表里（网关停机、
-    // 库里无任何行）——资金端点仍须为它返回 has_data:false 占位行，否则账户配置页
-    // 能看到它、资金面板却当它不存在（同一个账户两种视角）。
+TEST_F(TdTradingAccountsQueryTest, OfflineAccountFundsAreNotListedEvenWhenNoOnlineAccounts) {
     create_db();
-    insert_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
+    // 库里只有离线账户的资金行；在线集合为空 → items 必须为空（账户范围不能从库里反推）。
+    insert_account({.account_id = "ACC2", .date = "20261009", .seq = 5});
 
-    const auto body = run(/*raw=*/{}, /*online=*/{}, "20261009", /*registry=*/{"ACC1", "REG1"});
+    const auto body = run(/*raw=*/{}, /*online=*/{}, "20261009");
     EXPECT_TRUE(body["available"].get<bool>());
-    ASSERT_EQ(body["items"].size(), 2U) << "registry-only account still gets a row";
-    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
-    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "REG1");
-    EXPECT_FALSE(body["items"][1]["has_data"].get<bool>());
-    EXPECT_TRUE(body["items"][1]["date"].is_null());
-    EXPECT_TRUE(body["items"][1]["seq"].is_null());
+    EXPECT_TRUE(body["items"].empty());
 }
 
-TEST_F(TdTradingAccountsQueryTest, RegistrySourceDoesNotDuplicateExistingAccounts) {
-    // 三源取并集 = 去重：同账户出现在在线集合与注册表里仍然只有一行。
+TEST_F(TdTradingAccountsQueryTest, AccountsFilterCannotSelectOfflineAccount) {
     create_db();
     insert_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
+    insert_account({.account_id = "ACC2", .date = "20261009", .seq = 6});
 
-    const auto body = run(/*raw=*/{}, /*online=*/{"ACC1"}, "20261009",
-                          /*registry=*/{"ACC1"});
-    ASSERT_EQ(body["items"].size(), 1U);
-    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
-}
-
-TEST_F(TdTradingAccountsQueryTest, AccountsFilterCanSelectRegistryOnlyAccount) {
-    // accounts 过滤作用于已登记账户全集（契约 rest §2.9.2），包含第三源。
-    create_db();
-    insert_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
-
-    const auto body = run(/*raw=*/{{"accounts", "REG1"}}, /*online=*/{"ACC1"}, "20261009",
-                          /*registry=*/{"REG1"});
-    ASSERT_EQ(body["items"].size(), 1U);
-    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "REG1");
-    EXPECT_FALSE(body["items"][0]["has_data"].get<bool>());
+    // accounts 过滤与在线集合求交（契约 rest §2.9.2）：离线账户选不出来。
+    const auto body = run(/*raw=*/{{"accounts", "ACC2"}}, /*online=*/{"ACC1"}, "20261009");
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_TRUE(body["items"].empty());
 }
 
 TEST_F(TdTradingAccountsQueryTest, RowCarriesExactFundFieldsAndNoSortKey) {
@@ -330,19 +307,19 @@ TEST_F(TdTradingAccountsQueryTest, AnchorDayComesFromFundsWhenPositionsAreOlder)
 
 // ===== 参数：accounts 过滤 / limit、cursor 被忽略（契约 rest §2.9.2）=====
 
-TEST_F(TdTradingAccountsQueryTest, AccountsFilterAppliesToRegisteredUniverse) {
+TEST_F(TdTradingAccountsQueryTest, AccountsFilterAppliesToOnlineSet) {
     create_db();
     insert_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
     insert_account({.account_id = "ACC2", .date = "20261009", .seq = 6});
 
-    const auto filtered = run({{"accounts", "ACC2,UNKNOWN"}});
+    const auto filtered = run({{"accounts", "ACC2,UNKNOWN"}}, /*online=*/{"ACC1", "ACC2"});
     ASSERT_EQ(filtered["items"].size(), 1U);
     EXPECT_EQ(filtered["items"][0]["account_id"].get<std::string>(), "ACC2");
-    ASSERT_EQ(filtered["online_accounts"].size(), 1U)
+    ASSERT_EQ(filtered["online_accounts"].size(), 2U)
         << "online_accounts remains the envelope fact, not the filtered scope";
     EXPECT_EQ(filtered["online_accounts"][0].get<std::string>(), "ACC1");
 
-    const auto all = run({{"accounts", ""}});
+    const auto all = run({{"accounts", ""}}, /*online=*/{"ACC1", "ACC2"});
     ASSERT_EQ(all["items"].size(), 2U) << "empty accounts == no filter";
 }
 
@@ -352,7 +329,8 @@ TEST_F(TdTradingAccountsQueryTest, LimitAndCursorAreIgnoredAndNextCursorIsAlways
     insert_account({.account_id = "ACC2", .date = "20261009", .seq = 6});
 
     // 契约 rest §2.9.2：资金端点不适用 cursor——limit/cursor 被忽略，非法值也不 400。
-    const auto body = run({{"limit", "0"}, {"cursor", "nonsense"}, {"accounts", ""}});
+    const auto body = run({{"limit", "0"}, {"cursor", "nonsense"}, {"accounts", ""}},
+                          /*online=*/{"ACC1", "ACC2"});
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_TRUE(body["next_cursor"].is_null()) << "fund endpoint never paginates";
     ASSERT_EQ(body["items"].size(), 2U) << "limit must be ignored (no pagination)";
@@ -360,7 +338,7 @@ TEST_F(TdTradingAccountsQueryTest, LimitAndCursorAreIgnoredAndNextCursorIsAlways
 
 // ===== 信封与降级（契约 rest §2.9.2/§2.9.8）=====
 
-TEST_F(TdTradingAccountsQueryTest, EmptyItemsWhenNoRegisteredAccounts) {
+TEST_F(TdTradingAccountsQueryTest, EmptyItemsWhenNoOnlineAccounts) {
     create_db();
     const auto body = run(/*raw=*/{}, /*online=*/{}, std::nullopt);
     EXPECT_TRUE(body["available"].get<bool>());
@@ -368,6 +346,13 @@ TEST_F(TdTradingAccountsQueryTest, EmptyItemsWhenNoRegisteredAccounts) {
     EXPECT_TRUE(body["online_accounts"].empty());
     EXPECT_TRUE(body["items"].empty());
     EXPECT_TRUE(body["next_cursor"].is_null());
+}
+
+TEST_F(TdTradingAccountsQueryTest, EmptyOnlineSetStillDegradesWhenDatabaseMissing) {
+    // 不建库，且无在线账户：仍要探测交易库可用性——「库不可读」不能冒充「没有数据」。
+    const auto body = run(/*raw=*/{}, /*online=*/{}, "20261009");
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
 }
 
 TEST_F(TdTradingAccountsQueryTest, DegradesWithNotFoundWhenDatabaseMissing) {
@@ -389,7 +374,7 @@ TEST_F(TdTradingAccountsQueryTest, DegradesWithSchemaMismatchWhenVersionDrifted)
 
 TEST_F(TdTradingAccountsQueryTest, DegradesWithQueryFailedWhenTableIsUnreadable) {
     create_db();
-    // 模拟半损坏库：账户全集与锚点日查询的各表仍在，取资金行的表读不了 → query_failed。
+    // 模拟半损坏库：锚点日查询要读的两张快照表中，trading_accounts 读不了 → query_failed。
     exec_sql("DROP TABLE trading_accounts");
     const auto body = run();
     EXPECT_FALSE(body["available"].get<bool>());

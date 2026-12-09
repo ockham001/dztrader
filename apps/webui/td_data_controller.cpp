@@ -250,8 +250,8 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
                            std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与 get_orders 同构（参数解析/游标作用域/降级语义的唯一真相源是契约 §2.9），
-    // 差异只在查询对象：持仓的账户全集与锚点日由 TdPositionsQuery 自己从库里取
-    // （全部已登记账户，含离线；ADR 0045/0046）。
+    // 差异只在查询对象：账户范围同为在线（Ready）账户（ADR 0079 决策 2），持仓的锚点日
+    // 由 TdPositionsQuery 自己从库里取（ADR 0046）。
     if (!positions_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
         // （契约 rest §2.9.8：读端点不上 5xx）。
@@ -265,9 +265,10 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    // 账户全集第三源：注册表账户（网关停机/配置镜像未到时仍在全集里，契约 rest §2.9.1）。
-    auto body = positions_->execute(*parsed, domain_->online_accounts(),
-                                    domain_->current_trading_day(), registry_accounts());
+    // 账户范围只来自在线集合（契约 rest §2.9.1 / ADR 0079 决策 2）；离线账户不出现在
+    // 实时列表，历史数据由交易数据页按交易日直查。
+    auto body =
+        positions_->execute(*parsed, domain_->online_accounts(), domain_->current_trading_day());
     if (!body.has_value()) {
         // 游标非法 / 作用域不符（契约 rest §2.9.2）：必须从首页重拉，属请求错误不是降级。
         callback(error_response(drogon::k400BadRequest, "bad request"));
@@ -290,10 +291,9 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
     }
     const auto params = TdTradingAccountsQuery::parse(
         [&req](std::string_view key) { return req->getParameter(std::string(key)); });
-    callback(json_response(
-        drogon::k200OK,
-        trading_accounts_->execute(params, domain_->online_accounts(),
-                                   domain_->current_trading_day(), registry_accounts())));
+    callback(
+        json_response(drogon::k200OK, trading_accounts_->execute(params, domain_->online_accounts(),
+                                                                 domain_->current_trading_day())));
 }
 
 void TdCtrl::get_stats(const drogon::HttpRequestPtr& req,

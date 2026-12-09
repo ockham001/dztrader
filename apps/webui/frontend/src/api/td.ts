@@ -33,7 +33,7 @@ export type TdOrdersQuery = TdListQuery
 
 /**
  * 资金端点查询参数（契约 rest §2.9.2）：端点**不分页**（`next_cursor` 恒 null，
- * `limit`/`cursor` 被忽略），因此只承载账户过滤；缺省 / 空串 = 全部已登记账户。
+ * `limit`/`cursor` 被忽略），因此只承载账户过滤；缺省 / 空串 = 全部在线账户。
  */
 export interface TdTradingAccountsQuery {
   accounts?: string[]
@@ -86,7 +86,8 @@ export const tdApi = {
   /**
    * 持仓列表（契约 rest §2.9.1/§2.9.2/§2.9.4）：信封与委托/成交**同形**，分页参数编码也与
    * 它们同源（共用 `toQueryString`）。差异在口径（不是签名）：
-   * - 覆盖**全部已登记账户（含离线）**，`accounts` 过滤作用于该全集（缺省 = 全部）；
+   * - 只覆盖**在线（Ready）账户**（与委托/成交/统计一致；ADR 0079 决策 2 / #736），
+   *   `accounts` 过滤与该集合求交（缺省 = 全部在线）；
    * - 行 `date` 是各账户**锚点日**，不是信封 `trading_day`；
    * - 行没有 `sort_key`，列表顺序 = 服务端 `(account_id, instrument_id, direction)` 升序。
    */
@@ -94,8 +95,8 @@ export const tdApi = {
     api.get<TdPositionsResponse>(`/api/td/positions${toQueryString(query)}`),
   /**
    * 资金列表（契约 rest §2.9.1/§2.9.2/§2.9.4）：**不分页**——`next_cursor` 恒 null，
-   * `limit`/`cursor` 被忽略，因此只接受 `accounts` 过滤（缺省 = 全部已登记账户）。
-   * 每个已登记账户一行（含离线与无资金记录账户）：无记录行 `has_data:false` 且
+   * `limit`/`cursor` 被忽略，因此只接受 `accounts` 过滤（缺省 = 全部在线账户）。
+   * 每个在线（Ready）账户一行（含无资金记录账户，离线账户不返回）：无记录行 `has_data:false` 且
    * `date`/`seq`/资金字段全 null；行 `date` 是各账户**锚点日**，不是信封 `trading_day`。
    */
   getTradingAccounts: (query: TdTradingAccountsQuery = {}) =>

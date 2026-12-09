@@ -6,9 +6,10 @@
  * @brief `GET /api/td/positions` 的只读直查实现
  *        （契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.6/§2.9.8）。
  *
- * 与 `TdOrdersQuery` / `TdTradesQuery` 的差异面只有三条，其余全部复用既有唯一实现：
- * - **账户范围不是「在线集合求交」**：持仓覆盖**全部已登记账户（含离线）**，按各账户
- *   锚点日取最新行（`td_account_scope.h`）；委托/成交才是「在线 + 当前交易日」。
+ * 与 `TdOrdersQuery` / `TdTradesQuery` 的差异面有三条，其余全部复用既有唯一实现：
+ * - **账户范围同样是「在线集合求交」**（ADR 0079 决策 2：持仓/资金与委托/成交/统计口径
+ *   一致），差异在**时间锚**：持仓按各在线账户的**锚点日**取最新行，而不是当前交易日
+ *   （`td_account_scope.h`，ADR 0046）。
  * - **没有时间序与 sort_key**：`positions` 表无 `time` 列，契约 rest §2.9.2 规定游标坐标 =
  *   `(account_id, instrument_id, direction)` **升序**元组，`direction` 的全序是**存储文本序**
  *   `Short("-1") < Unknown("-128") < Net("0") < Long("1")`（`positions.direction` 是 TEXT
@@ -53,18 +54,15 @@ public:
 
     /// 执行查询并返回响应体（信封与委托/成交同形，契约 rest §2.9.2）。
     ///
-    /// @param online_accounts 在线（Ready）账户集合——**只是账户全集的一个来源**，
-    ///        与库里出现过的 account_id 求并（契约 §2.9.1），不是范围上限。
+    /// @param online_accounts 在线（Ready）账户集合——**账户范围的唯一来源**，与
+    ///        `accounts` 过滤求交（缺省 = 全部在线；未知/离线账户忽略），与委托/成交/统计
+    ///        同一口径（ADR 0079 决策 2、契约 §2.9.1）
     /// @param trading_day 当前交易日（持仓端点不用它过滤，仅用于**保持信封形状一致**；
     ///        持仓行的 `date` 是各账户锚点日，不是列表作用域的当前交易日）
-    /// @param registry_accounts 账户注册表账户集合（契约 rest §2.9.1 第三源；默认空 =
-    ///        注册表未就绪，在线集合与库内四表照常兜底）
     /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（应回 400）
-    std::optional<nlohmann::json> execute(
-        const Params& params,
-        const std::vector<std::string>& online_accounts,
-        const std::optional<std::string>& trading_day,
-        const std::vector<std::string>& registry_accounts = {}) const;
+    std::optional<nlohmann::json> execute(const Params& params,
+                                          const std::vector<std::string>& online_accounts,
+                                          const std::optional<std::string>& trading_day) const;
 
 private:
     TdDbPaths db_paths_;

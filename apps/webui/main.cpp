@@ -463,10 +463,10 @@ int main(int argc, char* argv[]) {
                                                  .market = market_db_path_cb};
     auto td_query = std::make_shared<dztrader::webui::TdOrdersQuery>(td_db_paths);
     auto td_trades_query = std::make_shared<dztrader::webui::TdTradesQuery>(td_db_paths);
-    // 持仓：账户范围是全部已登记账户（含离线）+ 各账户锚点日（ADR 0045/0046），
-    // 与委托/成交的「在线 + 当前交易日」口径不同；账户全集与锚点日由查询自己从库里取。
+    // 持仓：账户范围与委托/成交同为在线（Ready）账户（ADR 0079 决策 2 / 契约 rest §2.9.1），
+    // 时间锚换成各账户锚点日（ADR 0046）；锚点日由查询自己从库里取。
     auto td_positions_query = std::make_shared<dztrader::webui::TdPositionsQuery>(td_db_paths);
-    // 资金：与持仓同一类口径（全部已登记账户含离线 + 各账户锚点日），但**不分页**
+    // 资金：与持仓同一类口径（在线账户 + 各账户锚点日），但**不分页**
     // （契约 rest §2.9.2：next_cursor 恒 null、limit/cursor 被忽略）；无记录账户仍返回
     // has_data:false 占位行（§2.9.4）。
     auto td_trading_accounts_query =
@@ -490,7 +490,7 @@ int main(int argc, char* argv[]) {
         SPDLOG_ERROR("order id counter open failed, manual orders disabled | error=\"{}\"",
                      e.what());
     }
-    // 账户注册表参与持仓/资金的账户全集（契约 rest §2.9.1 第三源）
+    // 账户注册表供写端点解析网关/账户与账户在线守卫（不再是读端点的账户范围来源）
     drogon::app().registerController(std::make_shared<dztrader::webui::TdCtrl>(
         repo, td_domain, td_query, td_trades_query, td_positions_query, td_trading_accounts_query,
         td_account_registry, process_mirror, shm_writer, order_id_meta,

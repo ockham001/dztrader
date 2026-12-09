@@ -26,6 +26,8 @@ import {
 } from '@/composables/tdAccountErrors'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
+import { useTdPositionsStore } from '@/stores/tdPositions'
+import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import type {
   ProcessState,
   TdAccountConfig,
@@ -1036,6 +1038,27 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     return { ok: true }
   }
 
+  // === 实时视图即时清除（#736 / ADR 0079 决策 2） ===
+
+  /**
+   * 账户离开在线集合后，立即清除它在仪表盘（实时视图）的残留持仓 / 资金行。
+   *
+   * 三个触发点（都在本 store 内，单向依赖两个数据 store，无循环）：
+   * - `logout` 成功受理：账户即将离开在线集合；
+   * - `removeAccount` 成功受理：账户已从注册表消失；
+   * - `applyTdStatus` 观察到 `Ready → 非 Ready`：覆盖登录失败、断线、Offline、LoggingIn
+   *   等所有离开在线的路径（状态帧是唯一权威信号）。不断言「非 Ready → 非 Ready」，
+   *   那只会把已经清除过的账户重复清一遍（幂等但无意义，且会掩盖状态机 bug）。
+   *
+   * 为什么不能只靠下一次 REST 重拉：WS 旧行会一直挂在列表里，而重拉只在 `data_changed` /
+   * 页面挂载等时机发生（ADR 0079 决策 2）。没有在线账户时仪表盘应落到
+   * `no-online-accounts`（`composables/tdPanelState`），而不是残留旧行。
+   */
+  function clearRealtimeAccountRows(accountId: string): void {
+    useTdPositionsStore().clearAccount(accountId)
+    useTdTradingAccountsStore().clearAccount(accountId)
+  }
+
   // === 写操作（契约 rest §2.9.7）===
 
   /**
@@ -1077,6 +1100,9 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
   /**
    * 删除账户（`DELETE /api/td/accounts/{account_id}`，契约 rest §2.9.7）。
    * 不删交易数据（ADR 0045）；pending 由该网关的 `td_rtn_config` 到达清除（不是「账户消失」判定）。
+   *
+   * 成功受理后立即清除该账户在实时视图（仪表盘持仓/资金）的残留行（#736 / ADR 0079
+   * 决策 2）：删除账户与登出的交易数据语义一致，区别只在「是否出现在实时视图」。
    */
   async function removeAccount(accountId: string): Promise<TdAccountSubmitResult> {
     const gateway = gatewayOf(accountId)
@@ -1085,8 +1111,10 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       error.value = message
       return { ok: false, kind: 'failed', message }
     }
-    return submit(opKey(gateway, accountId, 'remove'), OP_LABELS.remove, () =>
+    const result = await submit(opKey(gateway, accountId, 'remove'), OP_LABELS.remove, () =>
       tdApi.removeAccount(accountId))
+    if (result.ok) clearRealtimeAccountRows(accountId)
+    return result
   }
 
   /**
@@ -1182,6 +1210,10 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
   /**
    * 登出交易账户（`POST /api/td/accounts/{id}/logout`）：任意非未登录状态可发（= 强制中断）。
    * pending 以 `progress` 到 `min` 或 10s 超时清除（登出不看 `current` 回退）。
+   *
+   * 成功受理后立即清除该账户在实时视图的残留行（#736 / ADR 0079 决策 2）：登出即离开在线
+   * 集合，持仓/资金不得等下一次 REST 重拉才消失。**不在 progress watcher 里重复接**：
+   * 状态帧（Ready → 非 Ready）会到，`applyTdStatus` 是唯一权威清理点。
    */
   async function logout(accountId: string): Promise<TdAccountSubmitResult> {
     const gateway = gatewayOf(accountId)
@@ -1190,8 +1222,10 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       error.value = message
       return { ok: false, kind: 'failed', message }
     }
-    return submit(opKey(gateway, accountId, 'logout'), OP_LABELS.logout, () =>
+    const result = await submit(opKey(gateway, accountId, 'logout'), OP_LABELS.logout, () =>
       tdApi.logoutAccount(accountId), TD_SESSION_LOGOUT_TIMEOUT_MS)
+    if (result.ok) clearRealtimeAccountRows(accountId)
+    return result
   }
 
   // === WS 镜像 apply（快照分发与增量共用，幂等覆盖）===
@@ -1287,6 +1321,11 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 全量覆盖（ADR 0056 决策 7：账户级帧不再用 `网关名:账户ID` 复合键）。
    * 缺 instance_id、payload 自校验不一致或字段非法的帧忽略；**不做字段清空推断**
    *（契约 td-status §2.4/§3：清空时机由发送方决定，前端以字段值变化为准）。
+   *
+   * #736 / ADR 0079 决策 2：观察到 `Ready → 非 Ready`（登出、断线、Offline、登录失败、
+   * LoggingIn 等一切离开在线的路径）时，立即清除该账户在实时视图的残留行。旧状态必须
+   * **在写入新状态前**读取——写后旧值已被覆盖。非 Ready → 非 Ready 不清（已清过，
+   * 重复清只会掩盖状态机问题）。
    */
   function applyTdStatus(instanceId: string | undefined, payload: TdStatusPayload | undefined): void {
     if (!instanceId) return
@@ -1299,7 +1338,9 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     //（类型声明已收窄为 TdState，因此先转 unknown 再判，避免与类型系统打架）
     const rawState: unknown = payload.state
     if (typeof rawState !== 'string' || rawState === '') return
+    const previousState = statuses.value[instanceId]?.state
     statuses.value[instanceId] = payload
+    if (previousState === 'Ready' && rawState !== 'Ready') clearRealtimeAccountRows(instanceId)
   }
 
   // === 注册表加载 ===

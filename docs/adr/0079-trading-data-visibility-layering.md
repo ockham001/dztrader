@@ -67,3 +67,10 @@ ADR 0043 的其余决策（不保留记录镜像、REST 直查、WS 增量 + `se
 - [ADR 0043](0043-dzweb-direct-db-query-and-ws-push.md)：REST 直查 + WS 推送 + `seq` 合并（本 ADR 保留其全部读路径决策）
 - [ADR 0045](0045-trading-account-identity-lifecycle-and-accuracy.md) 决策 5：删除账户不删数据
 - [ADR 0046](0046-anchor-day-from-snapshot-tables-only.md)：账户锚点日
+
+## Amend (#736)
+
+**决策 2 第二句「『全部已登记账户含离线』的三源并集只保留给账户配置页的唯一性预检」——实现时整体删除，而非保留。**
+#736 收尾核实：该并集实现（`td_registered_accounts`）在 base 上的唯一调用方就是持仓 / 资金两个实时列表端点；账户配置页的唯一性预检一直直接使用账户注册表投影（`TdAccountRegistry` 的 `entries()` / `contains()`，契约 rest §2.9.7 预检 5），不依赖交易库扫描。保留一个无调用方的并集实现违反 AGENTS §三.1「同一能力不允许两套实现并存」，故随 #736 删除；账户配置页的校验能力与行为不变。
+
+本 Amend 同时取代 [ADR 0046](0046-anchor-day-from-snapshot-tables-only.md) 决策段中「账户全集仍按契约 rest §2.9.1：在线账户 ∪ 注册表 ∪ 四表」这一**账户集合**表述——ADR 0046 关于「锚点日只取两张快照表、追加流表不参与」的决策不受影响，仍然全部有效。

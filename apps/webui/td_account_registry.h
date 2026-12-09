@@ -19,8 +19,9 @@
  *   内禁用账户会显示为启用，比反过来危害小，rest §2.9.9）。随后该网关配置帧到达即
  *   reconcile 出真实值。
  * - **网关被移除时清掉该网关条目**（内存 + platform.db，§5）。
- * - **注册表是投影不是真相源**：真相源是各 td 网关配置文件（td-config §6）；注册表丢失时
- *   账户全集的前两个来源（在线集合 ∪ 交易库四表）仍能兜底（rest §2.9.1）。
+ * - **注册表是投影不是真相源**：真相源是各 td 网关配置文件（td-config §6）。注册表丢失只
+ *   影响账户配置页的全集展示（读端点降级 `available:false`）；实时交易列表的账户范围来自
+ *   在线集合，不依赖注册表（rest §2.9.1 / ADR 0079 决策 2）。
  * - **跨网关重复 = CRITICAL + NOTIFY_UI 弹窗，不阻断**（ADR 0056、契约 td-config §5）：
  *   同一 `account_id` 出现在两个网关的配置帧里时以帧为权威改判归属，同时告警；只可能由手改
  *   配置文件造成，平台的责任是检测并告警，不自动登出、不阻断网关启动。
@@ -148,7 +149,8 @@ public:
     /// 全部账户（按 account_id 升序，契约 rest §2.9.9）。
     [[nodiscard]] std::vector<TdAccountRegistryEntry> entries() const;
 
-    /// 全部账户 ID（按 account_id 升序）——账户全集第三源（rest §2.9.1）。
+    /// 全部账户 ID（按 account_id 升序）——配置域服务用它检测账户集合增减；
+    /// **不再是实时列表的账户来源**（ADR 0079 决策 2）。
     [[nodiscard]] std::vector<std::string> account_ids() const;
 
     [[nodiscard]] size_t size() const noexcept { return entries_.size(); }

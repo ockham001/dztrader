@@ -468,21 +468,20 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('账户筛选选项来自账户全集（含离线账户），不是 online_accounts', async () => {
+  it('账户筛选选项来自账户全集（在线集合 ∪ 行内账户），不是仅 online_accounts', async () => {
+    // ADR 0079 决策 2 起服务端只返回在线账户；行内并集是对信封缺口的防御（基线翻页窗口 /
+    // 帧异常）。这里用「信封多一个在线账户、行只覆盖其一」验证筛选选项取的是全集。
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse(
-      [
-        position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
-        position({ account_id: 'acc_offline', instrument_id: 'ag2601' }),
-      ],
-      { online_accounts: ['acc_a'] }))
+      [position({ account_id: 'acc_a', instrument_id: 'rb2601' })],
+      { online_accounts: ['acc_a', 'acc_b'] }))
     const w = await mountDashboard()
 
     await w.get('[data-test="position-account-filter-trigger"]').trigger('click')
 
     const filter = w.get('[data-test="position-account-filter"]')
     expect(filter.text()).toContain('acc_a')
-    // 离线账户也必须在筛选项里（契约 webui-ws §5 第 11 条）
-    expect(filter.text()).toContain('acc_offline')
+    // 无持仓行的在线账户也必须出现在筛选项里（账户全集 = 在线集合 ∪ 行内账户）
+    expect(filter.text()).toContain('acc_b')
 
     w.unmount()
   })
@@ -976,17 +975,17 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('资金聚合数为 在线账户/已登记账户（含离线与无记录账户）', async () => {
+  it('资金聚合数为 在线账户/资金行数（在线口径下两者一致，无记录账户也占一行）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
       [
         account({ account_id: 'acc_a' }),
         account({ account_id: 'acc_b', seq: 11 }),
-        emptyAccount({ account_id: 'acc_offline' }),
+        emptyAccount({ account_id: 'acc_c' }),
       ],
-      { online_accounts: ['acc_a', 'acc_b'] }))
+      { online_accounts: ['acc_a', 'acc_b', 'acc_c'] }))
     const w = await mountDashboard()
 
-    expect(w.get('[data-test="fund-aggregate"]').text()).toBe('2/3')
+    expect(w.get('[data-test="fund-aggregate"]').text()).toBe('3/3')
     w.unmount()
   })
 
@@ -1093,6 +1092,85 @@ describe('DashboardView', () => {
     expect(banner.text()).toContain('交易网关')
     expect(w.text()).not.toContain('暂无资金数据')
     expect(w.find('[data-test="fund-degraded-banner"]').exists()).toBe(false)
+
+    w.unmount()
+  })
+
+  // ---- #736 / ADR 0079 决策 1/2：仪表盘=实时视图，只展示在线（Ready）账户 ----
+  // 「有已登记账户但都不在线」是确定事实，必须与「账户未知」「暂无数据」区分开。
+
+  it('全部交易账户离线（注册表非空、online_accounts 为空）→ 三面板「无在线账户」，不出现「暂无」', async () => {
+    // 注册表有账户（不是「未配置」），但当前无在线账户（不是「空仓」）
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [{ account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true }],
+    })
+    vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([], { online_accounts: [] }))
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([], { online_accounts: [] }))
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([], { online_accounts: [] }))
+    const w = await mountDashboard()
+
+    // 空态槽位文案：三个面板都说「无在线账户」
+    expect(w.get('[data-test="position-empty"]').text()).toBe('无在线账户')
+    expect(w.get('[data-test="fund-empty"]').text()).toBe('无在线账户')
+    expect(w.get('[data-test="orders-empty"]').text()).toBe('无在线账户')
+
+    // 面板级提示条（与未知条同位置/同中性色），按面板种类说明实时对象
+    const positionBanner = w.get('[data-test="position-no-online-banner"]')
+    expect(positionBanner.text()).toContain('全部交易账户均未在线')
+    expect(positionBanner.text()).toContain('实时持仓')
+    expect(positionBanner.text()).toContain('历史数据仍保留在交易库中')
+    expect(w.get('[data-test="fund-no-online-banner"]').text()).toContain('实时资金')
+    expect(w.get('[data-test="orders-no-online-banner"]').text()).toContain('实时委托')
+
+    // 不是「账户未知」（注册表已知）、也不是「暂无」（实时视图没有可展示的账户 ≠ 空仓）
+    expect(w.find('[data-test="position-unknown-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-unknown-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="orders-unknown-banner"]').exists()).toBe(false)
+    const text = w.text()
+    expect(text).not.toContain('暂无持仓')
+    expect(text).not.toContain('暂无资金数据')
+    expect(text).not.toContain('暂无委托')
+
+    w.unmount()
+  })
+
+  it('有在线账户但无数据行 → 三面板「暂无…」（账户无数据），不是「无在线账户」', async () => {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [{ account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true }],
+    })
+    vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([], { online_accounts: ['acc_a'] }))
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([], { online_accounts: ['acc_a'] }))
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([], { online_accounts: ['acc_a'] }))
+    const w = await mountDashboard()
+
+    expect(w.get('[data-test="position-empty"]').text()).toBe('暂无持仓')
+    expect(w.get('[data-test="fund-empty"]').text()).toBe('暂无资金数据')
+    expect(w.get('[data-test="orders-empty"]').text()).toBe('暂无委托')
+    expect(w.find('[data-test="position-no-online-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-no-online-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="orders-no-online-banner"]').exists()).toBe(false)
+
+    w.unmount()
+  })
+
+  it('无注册表账户且无在线账户 → 三面板保持既有「未知」态，不是「无在线账户」', async () => {
+    // beforeEach 已把注册表 mock 成空：账户集合未知（不是「都离线」）
+    vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([], { online_accounts: [] }))
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([], { online_accounts: [] }))
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([], { online_accounts: [] }))
+    const w = await mountDashboard()
+
+    expect(w.get('[data-test="position-empty"]').text()).toBe('持仓未知')
+    expect(w.get('[data-test="fund-empty"]').text()).toBe('资金未知')
+    expect(w.get('[data-test="orders-empty"]').text()).toBe('委托未知')
+    expect(w.find('[data-test="position-unknown-banner"]').exists()).toBe(true)
+    expect(w.find('[data-test="fund-unknown-banner"]').exists()).toBe(true)
+    expect(w.find('[data-test="orders-unknown-banner"]').exists()).toBe(true)
+    expect(w.find('[data-test="position-no-online-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-no-online-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="orders-no-online-banner"]').exists()).toBe(false)
 
     w.unmount()
   })

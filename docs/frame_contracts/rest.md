@@ -6,7 +6,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 交易数据读端点（§2.9）直查交易库，不读镜像、不走帧：dzweb 不保留委托/成交/持仓/资金记录镜像，库是唯一真相源（ADR 0043）。
 
-> **实现注记**：`TdDataService` 记录镜像已随 #246 删除；委托列表端点（`GET /api/td/orders`）与 WS 委托事件 / 建连补发已随 #246 落地；统计端点（`GET /api/td/stats`，§2.9.5）与 dzweb 统计计数器已随 #247 落地（`apps/webui/td_stats{,_query}.{h,cpp}`，重算查询与委托列表共用只读连接抽取 `td_read_db.{h,cpp}`）；成交列表端点（`GET /api/td/trades`）与 WS 成交事件已随 #248 落地（`apps/webui/td_trades_query.{h,cpp}`，列表参数 / 游标抽为 `apps/webui/td_list_query.{h,cpp}`、行形状与派生字段抽为 `apps/webui/td_row_json.{h,cpp}`，委托与成交共用同一份）。持仓列表端点（`GET /api/td/positions`，§2.9.4）、WS 持仓事件 `td_position_info` 与 `td_recent` 持仓事件已随 #249 落地（`apps/webui/td_positions_query.{h,cpp}`；账户全集与锚点日来源抽为 `apps/webui/td_account_scope.{h,cpp}`）。资金端点（`GET /api/td/trading_accounts`，§2.9.4）与 WS 资金事件 `td_trading_account`（含 `td_recent` 第四类事件）已随 #250 落地（`apps/webui/td_trading_accounts_query.{h,cpp}`，与持仓共用 `td_account_scope` / `td_row_json` / `td_read_db`；资金端点不分页，`limit`/`cursor` 被忽略）。账户注册表读端点（`GET /api/td/accounts`，§2.9.9）与账户配置写端点（§2.9.7）已随 #251 落地（`apps/webui/td_account_registry.{h,cpp}`；账户全集第三个来源接入 `td_account_scope`）。
+> **实现注记**：`TdDataService` 记录镜像已随 #246 删除；委托列表端点（`GET /api/td/orders`）与 WS 委托事件 / 建连补发已随 #246 落地；统计端点（`GET /api/td/stats`，§2.9.5）与 dzweb 统计计数器已随 #247 落地（`apps/webui/td_stats{,_query}.{h,cpp}`，重算查询与委托列表共用只读连接抽取 `td_read_db.{h,cpp}`）；成交列表端点（`GET /api/td/trades`）与 WS 成交事件已随 #248 落地（`apps/webui/td_trades_query.{h,cpp}`，列表参数 / 游标抽为 `apps/webui/td_list_query.{h,cpp}`、行形状与派生字段抽为 `apps/webui/td_row_json.{h,cpp}`，委托与成交共用同一份）。持仓列表端点（`GET /api/td/positions`，§2.9.4）、WS 持仓事件 `td_position_info` 与 `td_recent` 持仓事件已随 #249 落地（`apps/webui/td_positions_query.{h,cpp}`；锚点日来源抽为 `apps/webui/td_account_scope.{h,cpp}`；账户范围已随 #736 收为在线集合，与委托/成交一致，ADR 0079 决策 2）。资金端点（`GET /api/td/trading_accounts`，§2.9.4）与 WS 资金事件 `td_trading_account`（含 `td_recent` 第四类事件）已随 #250 落地（`apps/webui/td_trading_accounts_query.{h,cpp}`，与持仓共用 `td_account_scope` / `td_row_json` / `td_read_db`；资金端点不分页，`limit`/`cursor` 被忽略）。账户注册表读端点（`GET /api/td/accounts`，§2.9.9）与账户配置写端点（§2.9.7）已随 #251 落地（`apps/webui/td_account_registry.{h,cpp}`）。
 
 
 ---
@@ -135,8 +135,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | GET `/api/td/orders` | 当日委托列表（在线账户 + 当前交易日，游标分页） | 直查交易库（§3） |
 | GET `/api/td/trades` | 当日成交列表（在线账户 + 当前交易日，游标分页） | 直查交易库 |
-| GET `/api/td/positions` | 持仓列表（全部已登记账户，各账户锚点日，游标分页） | 直查交易库 |
-| GET `/api/td/trading_accounts` | 资金列表（全部已登记账户，各账户锚点日，不分页） | 直查交易库 |
+| GET `/api/td/positions` | 持仓列表（在线账户，各账户锚点日，游标分页） | 直查交易库 |
+| GET `/api/td/trading_accounts` | 资金列表（在线账户，各账户锚点日，不分页） | 直查交易库 |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
@@ -158,8 +158,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **当前交易日**（信封 trading_day）：在线（Ready）账户 `date` 的最大值（会话交易日，不是自然日）；无在线账户时为 null。日切窗口内各账户可能短暂处于不同交易日，以最大值为准（列表只含已切到该日的账户，不混入上一交易日数据）。
 - **在线账户集合**（信封 online_accounts）：`ACCOUNT_STATUS` 为 Ready 的账户；Ready/Offline 翻转与日切感知由 dzweb 维护（《帧契约：账户登录状态》）。
 - **委托 / 成交 / 统计**：只覆盖在线账户 + 当前交易日（记录 `date` = 当前交易日）。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户。
-- **持仓 / 资金**：覆盖全部已登记账户（在线 ∪ td 配置已知账户/账户注册表 ∪ 交易库四表中出现过的 account_id，含离线；后两者防注册表丢失时漏账户），按**账户锚点日**取该账户最新行；记录 `date` = 该账户锚点日。`accounts` 过滤作用于已登记账户全集，缺省 = 全部已登记账户；未知账户忽略。
-  - **账户注册表**（第三个来源）随 #251 落地：dzweb 消费 `TD_RTN_CONFIG` 后按网关整组 reconcile `account_id → gateway`（契约 td-config §5），使网关停机/配置镜像尚未到达时账户仍在全集里。三个来源**取并集**——注册表是投影，不是唯一真相源，缺它时前两个来源仍能兜底。
+- **持仓 / 资金**：只覆盖**在线（Ready）账户**，与委托/成交/统计同一口径（ADR 0079 决策 2）；按**账户锚点日**取该账户最新行；记录 `date` = 该账户锚点日。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户；离线 / 未知账户忽略。登出、删除账户、会话失效后该账户**立即**从实时列表消失——离线账户的行不返回，**库内交易数据一行不动**（ADR 0045 决策 5 / ADR 0079 决策 5）。历史查询入口是**交易数据页**：按交易日在交易库直查，可查已删除账户（ADR 0079 决策 1/3；`date` 参数与两个历史端点由 #737 在 §2.9.2 落地）——实时视图不再承担历史留档职责。
+  - **在线但无快照行**：在线账户出现在信封 `online_accounts` 中；持仓 items 不含它（无行），资金 items 仍返回 `has_data:false` 占位行（§2.9.4）。
   - **锚点日 = 该账户 `positions` 与 `trading_accounts` 两张快照表的 `MAX(date)`**（不含 `orders` / `trades` 追加流表；`null` = 该账户无任何快照行）。这两张表只在**完整成功的柜台查询**上写入（ADR 0045 决策 2/4，其中资金行的写入受 `position_query_ok_` 守卫），因此锚点日恒等于"最近一次成功查询所属交易日"。
   - **为什么不是四表 `MAX(date)`**：委托 / 成交是追加流，登录重放与实时回报会先于持仓 / 资金查询落库。若锚点含追加流表，登录当天只要有一笔委托/成交，锚点就推进到当日——而持仓查询失败时 `positions` 当日无行，列表将返回**空**。这与 ADR 0045 决策 3「登录不清零、不预置 0、首个成功查询前保留上次已知快照」直接冲突：读者看到的"空仓"是假断言，比带日期的旧快照更危险。改用两张快照表后，查询失败期锚点仍停在上一成功日，列表照常返回旧快照（前端用行内 `date` 标注数据日期）。
   - 当日全平后不显示昨日幽灵持仓仍然成立：平仓走整组原子替换（当日行删除），且资金行只在持仓查询成功后写入、二者同属快照表，锚点推进到当日 + 当日持仓行为空 = 真空仓。
@@ -204,7 +204,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 分页**禁止 OFFSET 深翻页**；各端点的游标坐标固定如下：
   - 委托 / 成交：坐标 = 与 sort_key 同源的 (排序时间, 业务唯一键) 降序；下一页从该坐标**之后**（排序更旧）继续。
   - 持仓：坐标 = (account_id, instrument_id, direction) 升序元组，下一页从该元组之后继续。`direction` 的实际排序序是**存储文本序**（`positions.direction` 为 TEXT 列）：`Short("-1") < Unknown("-128") < Net("0") < Long("1")`——注意它与枚举数值序（Unknown(-128) < Short(-1) < Net(0) < Long(1)）不同，`"-128"` 在字典序上大于 `"-1"`。游标比较与 `ORDER BY` 使用同一序，因此分页仍然无重复、无遗漏；读端不得假定 direction 的排序等于枚举数值序。
-  - 资金（trading_accounts）：不适用 cursor——不分页，返回全部已登记账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。
+  - 资金（trading_accounts）：不适用 cursor——不分页，返回全部在线（Ready）账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。
 - 同一记录在翻页过程中不得重复或遗漏；翻页期间新写入的委托/成交只会出现在首页之前，不影响已取页面。
 
 #### 2.9.3 委托行与成交行
@@ -357,7 +357,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | price_decimals | int | 持仓均价显示小数位（§2.9.6） |
 | seq | int | 不透明版本号（§2.9.6） |
 
-**资金行**（trading_accounts）：每个已登记账户一行，含离线与无数据账户。
+**资金行**（trading_accounts）：每个账户范围内的账户一行（实时视图 = 在线账户，§2.9.1），无资金记录的账户同样返回一行。
 
 ```json
 {
@@ -380,7 +380,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | account_id | string | 账户标识 |
 | date | string\|null | 该账户锚点日 "YYYYMMDD"；无资金记录时 null |
-| has_data | bool | false = 该账户无资金记录（离线且从未查询成功等）；此时余额类字段全为 null |
+| has_data | bool | false = 该账户在锚点日无资金记录（如在线但尚未查询成功）；此时余额类字段全为 null |
 | balance | number\|null | 权益 |
 | available | number\|null | 可用资金 |
 | frozen | number\|null | 冻结资金 |
@@ -472,7 +472,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **约束**：
 
-- 删除账户不删除交易数据（ADR 0045）；离线账户的持仓/资金仍按锚点日可查。
+- 删除账户不删除交易数据（ADR 0045）；离线账户的持仓/资金不出现在实时列表（§2.9.1），历史数据仍保留在交易库中（ADR 0079 决策 1/2/5）。
 - 手工修改配置文件可绕过平台校验，属用户自担风险（契约 td-config §5）。
 - 持久化由目标网关负责（契约 td-config §6）。
 

@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { tdPanelEmptyText, tdPanelState, tdPanelUnknownBannerText } from '../tdPanelState'
+import {
+  tdPanelEmptyText,
+  tdPanelNoOnlineBannerText,
+  tdPanelState,
+  tdPanelUnknownBannerText,
+} from '../tdPanelState'
 import type { TdPanelStateInput } from '../tdPanelState'
 
 /**
@@ -99,5 +104,94 @@ describe('tdPanelUnknownBannerText（面板级未知态提示条文案）', () =
     expect(text).toContain('交易网关')
     expect(text).toContain('账户')
     expect(text).not.toContain('暂无')
+  })
+})
+
+// ============================================================================
+// #736 / ADR 0079 决策 1/2：仪表盘=实时视图，只展示在线（Ready）账户。
+// 「有已登记账户但都不在线」是**确定**事实（no-online-accounts），既不是「账户未知」
+// （no-accounts，要排查网关进程）也不是「暂无」（empty，正常空仓），必须单列一态。
+// ============================================================================
+
+describe('tdPanelState · no-online-accounts（#736 / ADR 0079 决策 1/2）', () => {
+  /** 只描述「已登记账户非空 + 在线账户为空」这一事实的输入 */
+  const offlineInput: Partial<TdPanelStateInput> = {
+    hasRegisteredAccounts: true,
+    hasOnlineAccounts: false,
+    hasAccounts: false,
+  }
+
+  it('degraded / loading / error 压过 no-online-accounts（优先级不变）', () => {
+    expect(tdPanelState(input({ ...offlineInput, available: false }))).toBe('degraded')
+    expect(tdPanelState(input({ ...offlineInput, loading: true }))).toBe('loading')
+    expect(tdPanelState(input({ ...offlineInput, initialized: false }))).toBe('loading')
+    expect(tdPanelState(input({ ...offlineInput, error: 'HTTP 500' }))).toBe('error')
+  })
+
+  it('已登记账户非空 + 在线账户为空 → no-online-accounts（不得落到 no-accounts/empty）', () => {
+    expect(tdPanelState(input(offlineInput))).toBe('no-online-accounts')
+    // 账户全集非空但都离线也是同一事实（行集可能来自旧快照，不能据此说「暂无」）
+    expect(tdPanelState(input({ ...offlineInput, hasAccounts: true }))).toBe('no-online-accounts')
+  })
+
+  it('缺省新字段时退回既有判定（hasOnlineAccounts 未提供 → 不产生新状态）', () => {
+    // 既有调用方（未提供两字段）行为必须与 #358 时完全一致：无账户全集 = no-accounts
+    expect(tdPanelState(input({ hasAccounts: false }))).toBe('no-accounts')
+    // 只有 hasAccounts 的既有路径不受影响
+    expect(tdPanelState(input({ hasAccounts: true }))).toBe('empty')
+  })
+
+  it('账户注册表未知（!registered）时全离线仍算「账户未知」，不能冒充 no-online-accounts', () => {
+    expect(tdPanelState(input({ hasRegisteredAccounts: false, hasOnlineAccounts: false, hasAccounts: false })))
+      .toBe('no-accounts')
+    expect(tdPanelState(input({ hasOnlineAccounts: false, hasAccounts: false })))
+      .toBe('no-accounts')
+  })
+
+  it('有在线账户（信封 online_accounts 非空）且无行 → empty（账户无数据），不是 no-online-accounts', () => {
+    // 视图调用方把 onlineAccounts 并入 hasAccounts，因此「在线集合非空 + 行集为空」= empty
+    expect(tdPanelState(input({ hasRegisteredAccounts: true, hasOnlineAccounts: true, hasAccounts: true })))
+      .toBe('empty')
+  })
+})
+
+describe('tdPanelEmptyText · no-online-accounts 文案（#736）', () => {
+  it('三个面板都说「无在线账户」，绝不说「暂无」', () => {
+    for (const kind of ['position', 'fund', 'order'] as const) {
+      expect(tdPanelEmptyText('no-online-accounts', kind)).toBe('无在线账户')
+      expect(tdPanelEmptyText('no-online-accounts', kind)).not.toContain('暂无')
+    }
+  })
+
+  it('与「未知」「暂无」是三条不同的事实（文案互不相同）', () => {
+    for (const kind of ['position', 'fund', 'order'] as const) {
+      const noOnline = tdPanelEmptyText('no-online-accounts', kind)
+      expect(noOnline).not.toBe(tdPanelEmptyText('no-accounts', kind))
+      expect(noOnline).not.toBe(tdPanelEmptyText('empty', kind))
+    }
+  })
+})
+
+describe('tdPanelNoOnlineBannerText（面板级「无在线账户」提示条文案，#736）', () => {
+  it('说明「全部交易账户均未在线」与「历史数据仍保留」，按面板种类给出实时对象', () => {
+    expect(tdPanelNoOnlineBannerText('position')).toContain('全部交易账户均未在线')
+    expect(tdPanelNoOnlineBannerText('position')).toContain('实时持仓')
+    expect(tdPanelNoOnlineBannerText('fund')).toContain('实时资金')
+    expect(tdPanelNoOnlineBannerText('order')).toContain('实时委托')
+    for (const kind of ['position', 'fund', 'order'] as const) {
+      const text = tdPanelNoOnlineBannerText(kind)
+      expect(text).toContain('历史数据仍保留在交易库中')
+      // 中性文案：不得把「账户未登录」说成空仓/暂无，也不承诺尚未实现的页面入口
+      expect(text).not.toContain('暂无')
+      expect(text).not.toContain('交易数据页')
+      expect(text).not.toContain('可查')
+    }
+  })
+
+  it('与未知态提示条区分：不引导排查网关进程（此时账户只是未登录，不是进程故障）', () => {
+    for (const kind of ['position', 'fund', 'order'] as const) {
+      expect(tdPanelNoOnlineBannerText(kind)).not.toContain('交易网关进程')
+      expect(tdPanelNoOnlineBannerText(kind)).not.toBe(tdPanelUnknownBannerText(kind))
+    }
   })
 })
