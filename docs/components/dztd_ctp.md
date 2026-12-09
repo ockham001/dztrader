@@ -173,7 +173,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
   - **盘中改配置只管下一笔下单**（ADR 0068 决策 13）：规则在 `place_order` 入口读、不在委托生命周期里回读，在飞委托的回报与撤单不受影响。
   - **规则块的消费方**：`AUTO 顺序表` 自 #580 起由 `place_order` → `plan_order` 真实消费（下单热路径一次指针解引用取全）；风控开关与两个阈值自 #584 起由 `place_order` → `check_order_risk` 消费（`RiskContext` 一次填全，风控层不再查表）。测试经 `instrument_brief_for_test` 的 `resolved_rules` 断言「值来自拍平而非现场推导」。
 - **状态保护**（契约 td-config §2.1）：`UpdateAccount` 仅当请求触及连接参数（`ext` 内任何键）时拒绝——只改 `account_name` 等通用层字段任意会话状态可改（ADR 0056 决策 3）。`RemoveAccount` **不受状态保护**：配置持久化成功后，若目标账户仍有活跃会话，立即销毁会话并推终态 Offline（ADR 0045 决策 5；交易数据不删）。其余 op 不受状态保护。
-- **失败四件套**（总则 §8）：回滚旧值 + 日志 + `NOTIFY_UI` 错误弹窗 + 回 `RTN_TD_CONFIG` 旧值，清前端 pending。
+- **失败四件套**（总则 §8）：回滚旧值 + 日志 + `NOTIFY_UI` 错误通知（默认只进消息中心）+ 回 `RTN_TD_CONFIG` 旧值，清前端 pending。
 - **唯一性边界**：本进程只查自身配置文件内 `account_id` 重复与 `account_name` 的展平唯一（与 `account_id` 同一命名空间、NFC 比较），**不是**跨网关防线——跨网关唯一性由 dzweb 权威校验（契约 td-config §5 / §7，ADR 0045 / ADR 0056）。
 
 ### 状态上报

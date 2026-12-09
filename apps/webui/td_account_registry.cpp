@@ -250,7 +250,11 @@ void TdAccountRegistry::alert_cross_gateway_duplicate(const std::string& account
                                 new_gateway + "，已按最新配置归属 " + new_gateway +
                                 "。请修改配置文件消除重复（同一账户 ID 只能属于"
                                 "一个交易接口）。";
-    dztrader::platform::NotifyUi(dztrader::this_process::exe_stem(), *event_writer_).error(message);
+    // ADR 0080 决策 2 起 `NotifyUi::error` 的 popup 默认 false：本站在 toast 白名单里
+    // （ADR 0056 / 契约 td-config §5 要求 NOTIFY_UI 弹窗 —— 重复账户是必须当场处理的配置
+    // 错误），因此显式传 true。
+    dztrader::platform::NotifyUi(dztrader::this_process::exe_stem(), *event_writer_)
+        .error(message, /*popup=*/true);
 }
 
 void TdAccountRegistry::persist_delete_gateway(const std::string& gateway) {

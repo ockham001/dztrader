@@ -17,12 +17,18 @@ namespace {
 nlohmann::json make_payload(const std::string& source,
                             const std::string& level,
                             const std::string& message,
-                            int64_t ts) {
-    return nlohmann::json{{"source", source},
-                          {"level", level},
-                          {"message", message},
-                          {"timestamp", ts},
-                          {"popup", false}};
+                            int64_t ts,
+                            const std::string& account_id = {}) {
+    nlohmann::json payload = {{"source", source},
+                              {"level", level},
+                              {"message", message},
+                              {"timestamp", ts},
+                              {"popup", false}};
+    // 可选账户维度（契约 notify-ui / ADR 0080 决策 7）：非空才写出，空 = 与加入前同形。
+    if (!account_id.empty()) {
+        payload["account_id"] = account_id;
+    }
+    return payload;
 }
 
 // === 归一化 ===
@@ -61,6 +67,36 @@ TEST(NotifyFingerprintTest, DifferentSourceDiffersFingerprint) {
     const auto a = make_payload("dztd_ctp", "warning", "连接失败", 100);
     const auto b = make_payload("dzmd_ctp", "warning", "连接失败", 100);
     EXPECT_NE(NotifyCache::fingerprint(a), NotifyCache::fingerprint(b));
+}
+
+// ADR 0080 决策 7：account_id 参与指纹。文本归一化会把账户号抹成 `#`，所以
+// 「账户 960390088 登录成功」与「账户 960390116 登录成功」纯文本层同形，只有这一维能区分。
+TEST(NotifyFingerprintTest, DifferentAccountIdDiffersFingerprint) {
+    const auto a = make_payload("dztd_ctp", "info", "账户 960390088 登录成功", 100, "960390088");
+    const auto b = make_payload("dztd_ctp", "info", "账户 960390116 登录成功", 100, "960390116");
+    EXPECT_EQ(NotifyCache::normalize(a.value("message", "")),
+              NotifyCache::normalize(b.value("message", "")))
+        << "不同账户号的正文归一化后同形——这是本维度存在的理由";
+    EXPECT_NE(NotifyCache::fingerprint(a), NotifyCache::fingerprint(b));
+}
+
+// 可选字段的兼容契约：缺失 / 空串与「没有这个维度」完全等价（缓存纯内存、不持久化）。
+TEST(NotifyFingerprintTest, MissingOrEmptyAccountIdMatchesLegacyFingerprint) {
+    const auto legacy = make_payload("dztd_ctp", "warning", "连接失败 1", 100);
+    // 显式写出空串（不是走 helper 的「空则不写字段」分支，否则与 legacy 字节相同、断言恒真）。
+    const auto empty_string = [&legacy] {
+        nlohmann::json p = legacy;
+        p["account_id"] = std::string{};
+        return p;
+    }();
+    const auto non_string = [&legacy] {
+        nlohmann::json p = legacy;
+        p["account_id"] = 42;  // 类型不符按缺失处理（防御，不抛）
+        return p;
+    }();
+    const std::string fp = NotifyCache::fingerprint(legacy);
+    EXPECT_EQ(NotifyCache::fingerprint(empty_string), fp) << "显式空串与字段缺失等价";
+    EXPECT_EQ(NotifyCache::fingerprint(non_string), fp) << "类型不符按缺失处理";
 }
 
 TEST(NotifyFingerprintTest, DifferentLevelDiffersFingerprint) {
@@ -165,6 +201,32 @@ TEST(NotifyCacheFoldTest, EmptySourceStillFoldsOnText) {
     const auto folded = cache.try_fold(make_payload("", "error", "未知错误 2", 1010), 1010);
     ASSERT_TRUE(folded.has_value());
     EXPECT_EQ(folded->value("count", 0), 2);
+}
+
+// **本票唯一直接锁住「张冠李戴」bug 的回归**（AC）：两个不同 account_id 的
+// 「登录成功」在冷却内不得折叠——否则消息中心会显示成一条 ×2，把 A 账户的登录挂到 B 上。
+TEST(NotifyCacheFoldTest, DifferentAccountIdsLoginSuccessNotFolded) {
+    NotifyCache cache(100, 600);
+    const auto a = make_payload("dztd_ctp", "info", "账户 960390088 登录成功", 1000, "960390088");
+    cache.add(a);
+    ASSERT_EQ(cache.get_all().size(), 1U);
+
+    // 不同账户、同一分钟：不折叠 → 调用方 add() 新增独立条目。
+    const auto b = make_payload("dztd_ctp", "info", "账户 960390116 登录成功", 1010, "960390116");
+    EXPECT_FALSE(cache.try_fold(b, 1010).has_value());
+    cache.add(b);
+    ASSERT_EQ(cache.get_all().size(), 2U);
+    EXPECT_EQ(cache.get_all()[0].value("account_id", ""), "960390088");
+    EXPECT_EQ(cache.get_all()[1].value("account_id", ""), "960390116");
+    EXPECT_EQ(cache.get_all()[0].value("count", 0), 1);
+    EXPECT_EQ(cache.get_all()[1].value("count", 0), 1);
+
+    // 同一账户再次登录成功（文案里的展示名不变、账户号被归一化）→ 仍折叠成 ×2。
+    const auto a2 = make_payload("dztd_ctp", "info", "账户 960390088 登录成功", 1020, "960390088");
+    const auto folded = cache.try_fold(a2, 1020);
+    ASSERT_TRUE(folded.has_value());
+    EXPECT_EQ(folded->value("count", 0), 2);
+    EXPECT_EQ(cache.get_all().size(), 2U);
 }
 
 // === 开关与上限 ===

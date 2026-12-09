@@ -92,9 +92,9 @@ export const useProcessStore = defineStore('process', () => {
     if (!op) return
     const key = opKey(sourceId, op)
     if (event.endsWith('Failed')) {
-      // 只清 pending, 不弹 toast: 失败反馈由 NOTIFY_UI 错误级别弹窗承载
-      // （契约 notify-ui 要求失败路径必推 NOTIFY_UI popup=true, master 已实现）,
-      // 此处再 toast 会造成双提示（弹窗 + 小 toast 并存, P4 §5.4 单出口原则）
+      // 只清 pending, 不弹本地 toast: 失败反馈由 NOTIFY_UI 通知承载（契约 notify-ui /
+      // ADR 0080: popup 由后端白名单决定, 默认 false 只进消息中心）, 此处再 toast 会造成
+      // 双出口（通知面 + 本地 toast 并存, P4 §5.4 单出口原则）
       fail(key)
     } else {
       resolve(key)

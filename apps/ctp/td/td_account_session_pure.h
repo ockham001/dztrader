@@ -2,8 +2,10 @@
 #define DZTRADER_CTP_TD_ACCOUNT_SESSION_PURE_H_
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -299,6 +301,74 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 /// 去做一件界面上做不到的事 (与 login_failed_message 同一口径).
 /// @return 固定文案「持仓查询失败，账户未就绪（已重试 3 次）」(N = kPositionQueryMaxRetries)
 std::string position_query_failed_message();
+
+// ============================================================================
+// 账户维度通知（ADR 0080 决策 3/5/6、ADR 0056 决策 3/4）
+// ============================================================================
+// 登录成功 / 登出成功 / 合约查询条数三类 INFO 首次接进消息中心。文案与判据抽成纯函数，
+// 理由同上面的失败文案：会话级用例要驱动完整登录链才能断言一条字符串，而「文案里到底写了
+// 什么账户名、多少个合约、是否该 toast」本身是纯逻辑——两处各写一遍必然漂移。
+
+/// 账户**展示名**（ADR 0056 决策 3/4）：`account_name` trim 后非空 → 用它；空 → 回落
+/// `account_id`。
+///
+/// 配置层存原值、不做写入时规范化（ADR 0056 决策 3），因此 trim 在**读取时**做；空名
+/// （未设置 / 只有空白）回落 `account_id`，与配置唯一性比较键 `effective_account_name_key`
+/// 的回落口径一致。
+///
+/// @param account_id 账户 ID（非空；调用方已校验）
+/// @param account_name 配置里的 `account_name` 原值（未 trim；可空）
+/// @return 可用于通知正文的展示名（非空：`account_id` 非空时保证有值）
+[[nodiscard]] std::string account_display_name(const std::string& account_id,
+                                               const std::string& account_name);
+
+/// 登录成功的 UI 通知正文（ADR 0080 决策 5）。
+///
+/// **与「交易就绪」合并为一条**：登录链收尾（持仓/资金查询 → flush → Ready）完成时不再
+/// 单独发「交易就绪」——每次登录两条高度重复的记录只是刷屏（ADR 0080 决策 5）。
+///
+/// @param display_name 展示名（`account_display_name` 的返回值）
+/// @return 固定文案「账户 {展示名} 登录成功」
+[[nodiscard]] std::string account_login_success_message(const std::string& display_name);
+
+/// 用户主动登出的 UI 通知正文（ADR 0080 决策 5）。
+///
+/// 只在**用户登出**路径发送；进程关闭 / 析构清理不发（那不是用户操作，见
+/// `AccountSession::disconnect` 的 `notify_user` 参数）。
+///
+/// @param display_name 展示名（`account_display_name` 的返回值）
+/// @return 固定文案「账户 {展示名} 已登出」
+[[nodiscard]] std::string account_logout_message(const std::string& display_name);
+
+/// 合约查询收口的 UI 通知正文（ADR 0080 决策 6）。
+///
+/// **不承诺「已写入」**：`sync_instruments` 默认 false 时只查不落库（ADR 0071 决策 5），
+/// 说「已写入」是假话；文案只报查询到的条数。
+///
+/// @param display_name 展示名（`account_display_name` 的返回值）
+/// @param count 本轮装载到的合约条数（`instrument_exchange_map_.size()`；0 也照报）
+/// @return 固定文案「账户 {展示名} 查询到 {N} 个合约」
+[[nodiscard]] std::string instruments_queried_message(const std::string& display_name,
+                                                      std::size_t count);
+
+/// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
+///
+/// 唯一出处：vendored `third_party/ctp/{linux,windows}/error.xml` 的
+/// `<error id="INSUFFICIENT_MONEY" value="31" prompt="CTP:资金不足"/>`；CTP 头文件只定义
+/// 枚举类型/宏、不定义错误码数值，因此这里显式登记为常量，避免在判据、日志、测试里各写一遍。
+inline constexpr int kCtpInsufficientMoneyErrorId = 31;
+
+/// 柜台「资金不足」类拒单判据（ADR 0080 决策 3 的 toast 白名单）。
+///
+/// 判据 = CTP 错误码 31（`INSUFFICIENT_MONEY`，见
+/// `third_party/ctp/{linux,windows}/error.xml`）**或**原因文本含「资金不足」——交易所拒单
+/// 可能不复用 CTP 码，只给文本（如「CTP:资金不足」以外的交易所自有措辞）。
+/// 命中时通知 `popup=true`（操作员需要第一时间补资金）；其余拒单 `popup=false`。
+///
+/// @param error_id CTP ErrorID（0 = 无错误码；负值 = 响应缺 rsp_info）
+/// @param error_msg 已从 GBK 解码的 UTF-8 错误原因（可为空）
+/// @return true = 资金不足类拒单，应出常驻 toast
+[[nodiscard]] bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept;
 
 // ============================================================================
 // 回报交易日校验 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7)

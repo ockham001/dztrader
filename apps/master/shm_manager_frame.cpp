@@ -452,7 +452,9 @@ void ShmManager::handle_process_remove(const platform::ProcessControlReq& req) {
     if (!child && !entry) {
         const std::string err = std::format("target not found | name={}", req.target);
         SPDLOG_WARN("{}", err);
-        // 契约 process: Remove 对未注册 target 必须 NOTIFY_UI 错误级别弹窗 (popup=true)
+        // 契约 process: Remove 对未注册 target 必须发 NOTIFY_UI 错误级别通知（四件套，
+        // 总则 §8）。ADR 0080 起默认只进消息中心、不出 toast（本条属配置/校验类失败，
+        // 不在 toast 白名单），因此不传 popup。
         // 正文纯 prose（review-checklist §2.6）：err 仍按日志形态进日志与 status。
         notify_ui_.error(std::format("未注册的进程 {} 无法移除", req.target));
         supervisor_->send_process_status(

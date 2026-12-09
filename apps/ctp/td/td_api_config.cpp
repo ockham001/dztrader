@@ -185,6 +185,9 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
             // 5.2 暂停交易热更新（#586 / 合规 5.5.1）：只改会话里的一个 bool，不碰连接、不碰
             //     在飞委托。放在同一个循环里（两者都是账户级、都必须在保存成功之后、都与三层
             //     拍平无关），避免对同一份 accounts 走两遍。`set_trading_paused` 同样是幂等的。
+            // 5.3 展示名热更新（ADR 0056 决策 3 / ADR 0080 决策 5）：`account_name` 是通用层
+            //     字段，活跃会话允许改名（上面 3.5 的状态保护只拦连接参数）——会话的通知正文
+            //     要立刻用新名字，否则「账户 A 登录成功」会一直用旧展示名。
             for (const AccountConfig& account : config_.accounts) {
                 if (AccountSession* session = find_session(account.account_id);
                     session != nullptr) {
@@ -192,6 +195,7 @@ void TdApi::apply_config_change(const TdConfigOpReq& req) {
                         effective_risk_enabled(config_, account.account_id),
                         account.compliance_thresholds);
                     session->set_trading_paused(account.trading_paused);
+                    session->set_account_display_name(account.account_name);
                 }
             }
         },

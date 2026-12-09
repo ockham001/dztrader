@@ -105,9 +105,9 @@ const startProcessTitle = computed(() => {
 async function startProcess(): Promise<void> {
   if (startPending.value || removePending.value) return
   const result = await store.startGateway(props.tdInterface.name)
-  if (result.ok) {
-    toast.success(`已提交启动请求：${props.tdInterface.name}`)
-  } else if (result.kind === 'failed') {
+  // 成功不弹本地 toast（ADR 0080 决策 4：操作反馈不属 UI 通知面）。
+  // 失败必须就地呈现：submitGateway 不写 store.error，页面 watcher 收不到，只能由本卡片提示。
+  if (!result.ok && result.kind === 'failed') {
     toast.error(result.message)
   }
   // timeout：usePending 已 toast，调用方不重复提示
@@ -182,8 +182,8 @@ async function submitForm(value: TdAccountFormValue): Promise<void> {
         if (result.kind === 'timeout') formError.value = '提交超时：交易接口未在预期时间内回报配置，请稍后刷新确认'
         return
       }
+      // 成功不弹本地 toast（ADR 0080 决策 4）；失败已走 formError 行内
       formOpen.value = false
-      toast.success('已提交添加请求，等待交易接口回报配置')
       return
     }
 
@@ -195,7 +195,6 @@ async function submitForm(value: TdAccountFormValue): Promise<void> {
       return
     }
     formOpen.value = false
-    toast.success('已提交修改请求，等待交易接口回报配置')
   } finally {
     formSubmitting.value = false
   }
@@ -264,12 +263,11 @@ function buildUpdatePatch(value: TdAccountFormValue, row: TdAccountRow): TdUpdat
 async function toggleEnabled(row: TdAccountRow): Promise<void> {
   if (accountWriteBlockedText.value !== '' || store.accountPending(row.account_id)) return
   const result = await store.setAccountEnabled(row.account_id, !row.enabled)
-  if (!result.ok && (result.kind === 'conflict' || result.kind === 'failed')) {
-    toast.error(result.message)
-  } else if (!result.ok && result.kind === 'timeout') {
+  // 成功不弹本地 toast（ADR 0080 决策 4）；conflict/failed 的失败文案由 store.error →
+  // 页面统一 error toast 承载（单一失败出口，避免同一条失败弹两遍）。
+  // 超时 usePending 已弹「超时」，这里的 warning 只补充「已下发」这一事实。
+  if (!result.ok && result.kind === 'timeout') {
     toast.warning('启停请求已下发，但交易接口未在预期时间内回报配置')
-  } else if (result.ok) {
-    toast.success(`已提交${row.enabled ? '禁用' : '启用'}请求，等待交易接口回报配置`)
   }
 }
 
@@ -280,7 +278,7 @@ async function togglePaused(row: TdAccountRow): Promise<void> {
   if (accountWriteBlockedText.value !== '' || store.accountPending(row.account_id)) return
   const wasPaused = row.tradingPaused
   const result = await store.setTradingPaused(row.account_id, !wasPaused)
-  toastTradingPausedResult(toast, result, wasPaused)
+  toastTradingPausedResult(toast, result)
 }
 
 // ===== 删除账户二次确认（含影响范围，ADR 0045：不删交易数据）=====
@@ -306,12 +304,12 @@ async function confirmRemove(): Promise<void> {
   try {
     const result = await store.removeAccount(row.account_id)
     if (result.ok) {
+      // 成功不弹本地 toast（ADR 0080 决策 4）
       removingRow.value = null
-      toast.success(`已提交删除请求：${store.displayName(row.account_id)}`)
       return
     }
     if (result.kind === 'conflict' || result.kind === 'failed') {
-      toast.error(result.message)
+      // 失败文案由 store.error → 页面统一 error toast 承载（单一失败出口，不在此重复弹）
       removingRow.value = null
     } else if (result.kind === 'timeout') {
       toast.warning('删除请求已下发，但交易接口未在预期时间内回报配置')
@@ -355,8 +353,8 @@ async function confirmRemoveInterface(): Promise<void> {
   try {
     const result = await store.removeGateway(props.tdInterface.name)
     if (result.ok) {
+      // 成功不弹本地 toast（ADR 0080 决策 4）；失败/超时/忙一律留在确认框内用行内文案说明
       removeInterfaceOpen.value = false
-      toast.success(`已提交移除请求：${props.tdInterface.name}`)
       return
     }
     if (result.kind === 'failed') {
@@ -469,11 +467,9 @@ function logoutDisabledTitle(row: TdAccountRow): string {
 /** 登录请求：HTTP 200 只表示已写通道，成败以 progress / td_status 为准（页面不假定结果） */
 async function loginSession(row: TdAccountRow): Promise<void> {
   const result = await store.login(row.account_id)
-  if (result.ok) {
-    toast.success(`已下发登录请求：${store.displayName(row.account_id)}`)
-  } else if (result.kind === 'conflict' || result.kind === 'failed') {
-    toast.error(result.message)
-  } else if (result.kind === 'timeout') {
+  // 成功不弹本地 toast（ADR 0080 决策 4：登录结果由消息中心的系统通知承载）；
+  // conflict/failed 的失败文案由 store.error → 页面统一 error toast 承载（单一失败出口）。
+  if (!result.ok && result.kind === 'timeout') {
     toast.warning('登录请求已下发，但未在预期时间内收到进度回报，请检查网关与柜台连接')
   }
 }
@@ -481,7 +477,7 @@ async function loginSession(row: TdAccountRow): Promise<void> {
 /** 登出请求：任意非未登录状态可发（含强制中断在途登录） */
 async function logoutSession(row: TdAccountRow): Promise<void> {
   const result = await store.logout(row.account_id)
-  toastTdLogoutResult(toast, result, store.displayName(row.account_id))
+  toastTdLogoutResult(toast, result)
 }
 
 /** 交易日：细状态的 date 是会话交易日（YYYYMMDD），空串 = 未登录（契约 td-status §2.1） */

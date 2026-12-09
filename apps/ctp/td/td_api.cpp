@@ -145,7 +145,8 @@ TdApi::~TdApi() {
     //    PersistWriter
     for (auto& [account_id, session] : sessions_) {
         try {
-            session->disconnect();
+            // 进程关闭清理不是用户登出：不发「已登出」通知（ADR 0080 决策 5）。
+            session->disconnect(/*notify_user=*/false);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td session disconnect failed during shutdown | account={} error=\"{}\"",
                          account_id, e.what());
@@ -608,7 +609,8 @@ void TdApi::handle_shutdown() {
     //    异常不传播, 仅记日志 (符合 "宁肯乱码也不能崩溃")
     for (auto& [account_id, session] : sessions_) {
         try {
-            session->disconnect();
+            // 进程关闭清理不是用户登出：不发「已登出」通知（ADR 0080 决策 5）。
+            session->disconnect(/*notify_user=*/false);
         } catch (const std::exception& e) {
             SPDLOG_ERROR("disconnect failed on shutdown | account={} error=\"{}\"", account_id,
                          e.what());
@@ -718,10 +720,16 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
             },
             // 无会话拒单分配器指针: 登录日装载用 max(DB MAX, 该分配器已分配值) 抬高 seq 起点
             &no_session_seq_,
-            [this](DzNotifyLevel level, std::string message, bool popup) {
+            [this, account_id](DzNotifyLevel level, std::string message, bool popup) {
                 // 持久化通知 (登录 flush 屏障超时 ERROR) 转发 UI; 主循环线程同步调用 (安全)
-                notify_ui_.notify(level, std::move(message), popup);
+                // ADR 0080 决策 7: 带上账户维度 —— 该会话的所有通知都进消息中心，折叠指纹
+                // 需要 account_id 才能把不同账户的同类消息区分开（PersistWriter 的进程级
+                // 回调不带账户维度，保持 3 参）。
+                notify_ui_.notify(level, std::move(message), popup, account_id);
             });
+        // ADR 0056 决策 3/4 / ADR 0080 决策 5: 展示名下发给会话（通知正文用），
+        // 必须在 open() 之前 —— 登录链第一次成功通知就可能用到它。
+        session->set_account_display_name(cfg->account_name);
         // ADR 0055: 查询通道最小发送间隔（契约 td-config qry_min_interval_ms）
         session->set_query_min_interval(std::chrono::milliseconds(config_.qry_min_interval_ms));
         // #579: 注入本次登录要用的三层交易规则快照（拍平结果按内容去重，装载期按合约挂指针）。
@@ -790,6 +798,9 @@ void TdApi::disconnect_account_by_id(const std::string& account_id) {
         return;
     }
     try {
+        // 用户主动登出入口（含跨日主动登出 / RemoveAccount 的会话销毁）：默认
+        // `notify_user=true`，会话发一条「账户 X 已登出」INFO 进消息中心（ADR 0080 决策 5）。
+        // 进程关闭的两处显式传 false（见 ~TdApi / handle_shutdown）。
         session->disconnect();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td disconnect failed | account={} error=\"{}\"", account_id, e.what());

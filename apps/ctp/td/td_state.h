@@ -182,9 +182,15 @@ nlohmann::json td_status_payload_for(const TdStatus& status,
 
 /// 状态转移返回的通知信息。
 /// 与 mdctp MdNotification 模式一致, 调用方应通过 notify_ui 发送给前端。
+///
+/// **登录链失败（popup=true）是 ADR 0080 的 toast 白名单**；成功/就绪/断开等 INFO 的通知
+/// 传 popup=false（只进消息中心）。`message` 只是通用的兜底文案：登录成功 / 登出两条 INFO
+/// 的正文由 `AccountSession` 用账户展示名重写（「账户 {展示名} 登录成功」等）；「交易就绪」
+/// 与登录成功合并为一条、不再单独发送（返回值被刻意丢弃）；失败链则用 `*_failed_message()`
+/// 拼具体场景（见 `push_notification`）。
 struct TdNotification {
     DzNotifyLevel level = DZ_NOTIFY_INFO;  ///< INFO/WARN/ERROR
-    bool popup = false;                    ///< 是否弹窗
+    bool popup = false;                    ///< 是否出常驻 toast（ADR 0080：唯一的呈现面判据）
     std::string message;                   ///< 中文消息
 };
 

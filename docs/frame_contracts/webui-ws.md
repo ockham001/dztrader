@@ -77,7 +77,7 @@ domain 清单与挂载实例：
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
-| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup }` | 空 | notify-ui |
+| `notify_ui` | `NOTIFY_UI` | 原 payload 整体透传 `{ source, level, message, timestamp, popup, account_id?, count }`（`count` 由 dzweb 补，`account_id` 可选） | 空 | notify-ui |
 | `log_config` | `RTN_LOG_CONFIG` | `{ level, flush_on }`，始终全量 | 目标/来源进程名 | log |
 | `event_shm_config` | `RTN_EVENT_SHM_CONFIG` | SHM 事件通道配置 | 空（镜像挂 `dztraderd`） | shm |
 | `md_shm_config` | `RTN_MD_SHM_CONFIG` | SHM 行情通道配置 | 行情进程名 | shm |
@@ -183,7 +183,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 
 1. **pending 生命周期**：设置/控制请求发出后设 pending → 收到对应领域消息（RTN 推送）后清除；`*_ack` 的 `ok=false` 立即清除并提示；**所有请求必须有超时兜底**（建议 5s，超时视为目标进程无响应并提示），总则 §7。
 2. **pending 清除信号的唯一来源**：由各契约声明（如进程操作用 `process_status` 的 `event` 字段，日志配置用 `log_config` 推送，行情登录失败用 `md_rtn_status` 的 `last_error` 变化，交易账户会话控制的登录 pending 用 `td_rtn_status` 的 `last_error` 变化——`progress` 回退只覆盖主动中止；见契约 md-status / td-status / td-connection）；`notify_ui` 是纯通知，**永不**清除 pending（契约 notify-ui）。
-3. **错误展示来源**：业务失败经 `NOTIFY_UI`（`popup=true` 必须打断展示）或领域消息的错误字段（如 `md_rtn_subscriptions.error`）表达；`error`（WS 协议错误）只表示请求未被受理。
+3. **错误展示来源**：业务失败经 `NOTIFY_UI`（必进消息中心；`popup=true` 时额外出常驻 toast，不打断操作——契约 notify-ui / ADR 0080）或领域消息的错误字段（如 `md_rtn_subscriptions.error`）表达；`error`（WS 协议错误）只表示请求未被受理。
 4. **刷新来源**：镜像数据以 WS 推送为准（不本地缓存镜像）；`data_changed` 只提示按 `scope` 重新 REST 拉取对应列表。交易数据例外：记录基线以 REST 为准（第 7 条）。
 5. **幂等覆盖**：所有领域消息按"后到覆盖先到"处理（含快照分发与增量 apply），重复消息无害；对已移除进程的后续 `process_status` 忽略（契约 process）。
 6. **订阅查询结果处理**：以 `md_rtn_subscriptions` 的 `error` 字段判定成功/失败（`null`=成功），`truncated=true` 时按契约 md-subscription 的截断语义展示。

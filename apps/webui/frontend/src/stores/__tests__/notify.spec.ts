@@ -46,22 +46,27 @@ describe('useNotifyStore', () => {
     expect(typeof store.items[0].timestamp).toBe('number')
   })
 
-  it('push 按 level 分发到对应 toast 方法', () => {
+  // ADR 0080 决策 2：popup 是 toast 的唯一判据——true 才出常驻 toast，且按 level 传递级别
+  it('popup=true 按 level 分发到对应常驻 toast', () => {
     const store = useNotifyStore()
-    store.push('错误', undefined, 'error')
-    expect(toastMocks.error).toHaveBeenCalledWith('错误')
+    store.push('错误', undefined, 'error', true)
+    expect(toastMocks.persistent).toHaveBeenCalledWith('错误', 'error')
 
-    store.push('警告', undefined, 'warning')
-    expect(toastMocks.warning).toHaveBeenCalledWith('警告')
+    store.push('警告', undefined, 'warning', true)
+    expect(toastMocks.persistent).toHaveBeenCalledWith('警告', 'warning')
 
-    store.push('信息', undefined, 'info')
-    expect(toastMocks.info).toHaveBeenCalledWith('信息')
+    store.push('信息', undefined, 'info', true)
+    expect(toastMocks.persistent).toHaveBeenCalledWith('信息', 'info')
+    // 常驻路径不再调分级瞬时方法
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
   })
 
   it('level 缺失时默认 error', () => {
     const store = useNotifyStore()
-    store.push('未分级消息')
-    expect(toastMocks.error).toHaveBeenCalledWith('未分级消息')
+    store.push('未分级消息', undefined, undefined, true)
+    expect(toastMocks.persistent).toHaveBeenCalledWith('未分级消息', 'error')
     expect(store.items[0].level).toBe('error')
   })
 
@@ -99,10 +104,19 @@ describe('useNotifyStore', () => {
     expect(toastMocks.error).not.toHaveBeenCalled()
   })
 
-  it('popup=false 走普通分级 toast', () => {
+  // ADR 0080 决策 1/2：消息中心是必达面，toast 只由 popup=true 触发。
+  // 原「popup=false 走普通分级 toast」即被本语义取代——三个级别都必须是零 toast。
+  it('popup=false 只进消息中心，不出任何 toast', () => {
     const store = useNotifyStore()
     store.push('下单被拒', 'dztd_ctp', 'warning', false)
-    expect(toastMocks.warning).toHaveBeenCalledWith('下单被拒')
+    store.push('磁盘空间不足', 'dzsysmon', 'error', false)
+    store.push('登录成功', 'dztd_ctp', 'info', false, undefined, undefined, '00001')
+
+    expect(store.items).toHaveLength(3)
+    expect(store.unreadCount).toBe(3)
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
     expect(toastMocks.persistent).not.toHaveBeenCalled()
   })
 
@@ -140,6 +154,31 @@ describe('useNotifyStore', () => {
     store.push('连接异常', 'dztd_ctp', 'warning')
     store.push('连接异常', 'dztd_ctp', 'error')
     expect(store.items).toHaveLength(2)
+  })
+
+  // ADR 0080 决策 7：account_id 参与折叠指纹——两个账户的同文案消息各自成行。
+  // 这是本票「张冠李戴」的直接前端锁：A 账户的折叠广播不得更新到 B 账户的行上。
+  it('不同 account_id 的同文案不折叠，折叠广播各行其道', () => {
+    const store = useNotifyStore()
+    store.push('交易登录成功', 'dztd_ctp', 'info', false, 100, 1, '00001')
+    store.push('交易登录成功', 'dztd_ctp', 'info', false, 101, 1, '00002')
+    expect(store.items).toHaveLength(2)
+
+    // 账户 A 的后端折叠广播：只更新 A 行
+    store.push('交易登录成功', 'dztd_ctp', 'info', false, 130, 3, '00001')
+    expect(store.items).toHaveLength(2)
+    expect(store.items[0].account_id).toBe('00001')
+    expect(store.items[0].count).toBe(3)
+    expect(store.items[1].account_id).toBe('00002')
+    expect(store.items[1].count).toBe(1)
+  })
+
+  it('同 account_id 的同文案才折叠（就地更新 count）', () => {
+    const store = useNotifyStore()
+    store.push('持仓查询失败', 'dztd_ctp', 'warning', false, 100, 1, '00001')
+    store.push('持仓查询失败', 'dztd_ctp', 'warning', false, 130, 2, '00001')
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0].count).toBe(2)
   })
 
   // 未读与已读（纯前端内存）
@@ -223,12 +262,14 @@ describe('useNotifyStore', () => {
     const store = useNotifyStore()
     store.push('旧消息', undefined, 'info') // 制造脏状态
     store.applyBaseline([
-      { source: 'dztd_ctp', level: 'error', message: '历史错误', timestamp: 1700000000, popup: false },
-      { source: 'dzmd_ctp', level: 'warning', message: '历史警告', timestamp: 1700000100, popup: false, count: 5 },
+      { source: 'dztd_ctp', level: 'error', message: '历史错误', timestamp: 1700000000, popup: false, account_id: '00001' },
+      { source: 'dzmd_ctp', level: 'warning', message: '历史警告', timestamp: 1700000100, popup: false, count: 5, account_id: '00002' },
     ])
     expect(store.items).toHaveLength(2)
     expect(store.items[0].message).toBe('历史错误')
+    expect(store.items[0].account_id).toBe('00001') // account_id 透传（折叠对齐用）
     expect(store.items[1].count).toBe(5) // count 透传
+    expect(store.items[1].account_id).toBe('00002')
     expect(store.unreadCount).toBe(0) // 基线视为已读
   })
 
@@ -238,14 +279,16 @@ describe('useNotifyStore', () => {
     const notify = useNotifyStore()
     expect(ms.error).toBeNull()
 
-    notify.push('错误消息', 'dzmd_ctp', 'error')
-    notify.push('警告消息', 'dzmd_ctp', 'warning')
-    notify.push('信息消息', 'dzmd_ctp', 'info')
+    notify.push('错误消息', 'dzmd_ctp', 'error', true)
+    notify.push('警告消息', 'dzmd_ctp', 'warning', true)
+    notify.push('信息消息', 'dzmd_ctp', 'info', true)
 
     expect(ms.error).toBeNull()
-    expect(toastMocks.error).toHaveBeenCalledTimes(1)
-    expect(toastMocks.warning).toHaveBeenCalledTimes(1)
-    expect(toastMocks.info).toHaveBeenCalledTimes(1)
+    expect(toastMocks.persistent).toHaveBeenCalledTimes(3)
+    // 常驻路径不落下分级瞬时 toast
+    expect(toastMocks.error).not.toHaveBeenCalled()
+    expect(toastMocks.warning).not.toHaveBeenCalled()
+    expect(toastMocks.info).not.toHaveBeenCalled()
   })
 
   // 契约 notify-ui: payload 为 Unix 秒级 timestamp；store 统一换算为毫秒，缺省回退本地毫秒

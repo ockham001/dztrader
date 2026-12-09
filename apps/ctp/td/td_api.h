@@ -146,8 +146,9 @@ private:
     void disconnect_account(const shm::FrameView& view);
     /// 按 account_id 直接连接 (TD_CONNECT 帧路径 + 自动调度 / try_recover_login 共用)。
     /// 查 config_.accounts -> 构造 AccountSession -> open()。异常不传播 (仅记日志)。
-    /// @param user_initiated 用户经 dzweb 发起 (true) 时前置条件拒绝会额外 NOTIFY_UI 错误弹窗;
-    ///        自动调度 / --recover 补登 (false) 只记日志, 避免非用户动作弹窗刷屏 (对齐 md)。
+    /// @param user_initiated 用户经 dzweb 发起 (true) 时前置条件拒绝会额外发 NOTIFY_UI 错误
+    ///        通知（ADR 0080 起默认只进消息中心）; 自动调度 / --recover 补登 (false) 只记
+    ///        日志, 避免非用户动作刷消息中心 (对齐 md)。
     void connect_account_by_id(const std::string& account_id, bool user_initiated = false);
     /// 按 account_id 直接断开 (TD_DISCONNECT 帧路径 + 自动调度共用)。
     /// find_session -> disconnect() -> erase。无 session 时 no-op。

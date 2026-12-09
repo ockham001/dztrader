@@ -888,3 +888,73 @@ TEST(RouteQueryErrorTest, FirstMatchWinsInFixedOrder) {
     // （持仓 -> 合约 -> 资金）取第一个，行为确定、可测试。
     EXPECT_EQ(route_query_error(7, 7, 7, 7), QueryErrorTarget::Position);
 }
+
+// ============================================================================
+// 账户维度通知（ADR 0080 决策 3/5/6）+ 展示名回落（ADR 0056 决策 3/4）
+// ============================================================================
+
+TEST(AccountDisplayNameTest, TrimsAccountName) {
+    // trim 在读取时做（配置层存原值，ADR 0056 决策 3）：正文里不得出现首尾空白。
+    EXPECT_EQ(account_display_name("960390088", "  主力账户\t"), "主力账户");
+}
+
+TEST(AccountDisplayNameTest, FallsBackToAccountIdWhenNameEmpty) {
+    // 未设置 account_name = 用 account_id；这是「账户 X 登录成功」默认形态。
+    EXPECT_EQ(account_display_name("960390088", ""), "960390088");
+}
+
+TEST(AccountDisplayNameTest, FallsBackToAccountIdWhenNameIsOnlyWhitespace) {
+    // 只有空白 = 未设置（trim 后为空），同样回落 account_id —— 与配置唯一性键
+    // effective_account_name_key 的回落口径一致，避免正文出现「账户   登录成功」。
+    EXPECT_EQ(account_display_name("960390088", " \t\r\n\f\v "), "960390088");
+}
+
+TEST(AccountNotificationMessageTest, LoginSuccessUsesDisplayName) {
+    EXPECT_EQ(account_login_success_message("主力账户"), "账户 主力账户 登录成功");
+}
+
+TEST(AccountNotificationMessageTest, LogoutUsesDisplayName) {
+    EXPECT_EQ(account_logout_message("主力账户"), "账户 主力账户 已登出");
+}
+
+TEST(AccountNotificationMessageTest, InstrumentsQueriedReportsCountOnly) {
+    // ADR 0080 决策 6：只报条数，**不承诺「已写入」**——sync_instruments 默认 false 时不落库。
+    const std::string message = instruments_queried_message("主力账户", 17465);
+    EXPECT_EQ(message, "账户 主力账户 查询到 17465 个合约");
+    EXPECT_EQ(message.find("已写入"), std::string::npos) << message;
+}
+
+TEST(AccountNotificationMessageTest, InstrumentsQueriedZeroIsStillReported) {
+    // 0 条也是查询结果（账户没权限 / 无合约），不能因为「没数据」就不发通知。
+    EXPECT_EQ(instruments_queried_message("acc1", 0), "账户 acc1 查询到 0 个合约");
+}
+
+TEST(AccountNotificationMessageTest, MessagesAreProseWithoutLogFields) {
+    // 通知正文是纯 prose（review-checklist §2.6）：不得混进 `| k=v` 日志形态。
+    for (const std::string& message :
+         {account_login_success_message("acc1"), account_logout_message("acc1"),
+          instruments_queried_message("acc1", 3)}) {
+        EXPECT_EQ(message.find(" | "), std::string::npos) << message;
+    }
+}
+
+TEST(InsufficientFundsRejectTest, CtpInsufficientMoneyCodeIsWhitelisted) {
+    // 31 = CTP INSUFFICIENT_MONEY（third_party/ctp/{linux,windows}/error.xml）。
+    EXPECT_TRUE(is_insufficient_funds_reject(31, "CTP:资金不足"));
+    // 码本身就够：柜台可能只回码、文本是别的措辞（或空）。
+    EXPECT_TRUE(is_insufficient_funds_reject(31, ""));
+}
+
+TEST(InsufficientFundsRejectTest, ReasonTextMatchingIsWhitelisted) {
+    // 交易所拒单可能不复用 CTP 码（如 ErrorID=16），只给「资金不足」文本 —— 同样要 toast。
+    EXPECT_TRUE(is_insufficient_funds_reject(16, "CTP:资金不足，无法开仓"));
+    EXPECT_TRUE(is_insufficient_funds_reject(0, "可用资金不足"));
+}
+
+TEST(InsufficientFundsRejectTest, OtherRejectionsAreNotWhitelisted) {
+    // 反向自证：非资金不足的拒单不得 toast（策略试探/套利高频触发，常驻会堆满界面）。
+    EXPECT_FALSE(is_insufficient_funds_reject(30, "close today position insufficient"));
+    EXPECT_FALSE(is_insufficient_funds_reject(16, "exchange rejected"));
+    EXPECT_FALSE(is_insufficient_funds_reject(-1, "rsp_info is null"));
+    EXPECT_FALSE(is_insufficient_funds_reject(0, ""));
+}

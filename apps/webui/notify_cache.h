@@ -13,7 +13,11 @@ namespace dztrader::webui {
 /// max_size from WebuiConfig, 0 = disabled (add is no-op)。
 ///
 /// 去重语义（唯一漏斗在 dzweb）：
-/// - 指纹 = `source + "\x1f" + level + "\x1f" + 归一化文本`；
+/// - 指纹 = `source + "\x1f" + level + "\x1f" + account_id + "\x1f" + 归一化文本`；
+///   `account_id` 是 payload 的可选字段（契约 notify-ui / ADR 0080 决策 7）：缺失或空串
+///   落成空段，与加入该维度前的两两比较结果完全一致（缓存纯内存、不持久化，兼容成立）。
+///   必须有这一维：归一化会把文本里的数字抹成 `#`，`账户 960390088 登录成功` 与
+///   `账户 960390116 登录成功` 否则会落成同一指纹、在冷却内被折叠成一条（张冠李戴）。
 /// - 归一化文本 = 把连续数字、`HH:MM:SS` 类时间串、价格类小数替换为占位符，
 ///   使「同一事件、不同订单号/时间戳」落成同一指纹；
 /// - 同指纹在该指纹**最后一次出现**之后 `cooldown` 秒内**合并为一条**：`count++`、
@@ -102,8 +106,10 @@ public:
 
     std::vector<nlohmann::json> get_all() const { return {messages_.begin(), messages_.end()}; }
 
-    /// 指纹归一化（公开供测试）：`source\x1flevel\x1f归一化文本`。
+    /// 指纹归一化（公开供测试）：`source\x1flevel\x1faccount_id\x1f归一化文本`。
     /// 归一化把连续数字 / 时间串 / 小数替换为 `#`，使订单号、时间戳、价格不影响指纹。
+    /// `account_id`（可选字段，ADR 0080 决策 7）参与指纹：不同账户的同类消息不得折叠成
+    /// 一条；字段缺失 / 非字符串 / 空串时该段为空，指纹与加入该维度前一致。
     [[nodiscard]] static std::string fingerprint(const nlohmann::json& payload) {
         const std::string source = payload.value("source", "");
         const std::string level = payload.value("level", "");
@@ -111,7 +117,11 @@ public:
         if (source.empty() && level.empty() && message.empty()) {
             return {};
         }
-        return source + '\x1f' + level + '\x1f' + normalize(message);
+        const std::string account_id =
+            payload.contains("account_id") && payload["account_id"].is_string()
+                ? payload["account_id"].get<std::string>()
+                : std::string{};
+        return source + '\x1f' + level + '\x1f' + account_id + '\x1f' + normalize(message);
     }
 
     /// 文本归一化：连续数字（含小数、带千分位逗号、时间串）统一替换为单个 `#`。

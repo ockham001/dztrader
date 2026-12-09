@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/account_identity.h>
 
 namespace dztrader::ctp {
 
@@ -407,6 +408,38 @@ bool position_query_retry_allowed(int retries_done) noexcept {
 std::string position_query_failed_message() {
     // 与 login_failed_message 同一口径: 只陈述事实, 不承诺 UI 上不存在的操作 (#409).
     return std::format("持仓查询失败，账户未就绪（已重试 {} 次）", kPositionQueryMaxRetries);
+}
+
+std::string account_display_name(const std::string& account_id, const std::string& account_name) {
+    // ADR 0056 决策 3/4: 配置层存原值、不做写入时规范化, 因此 trim 在读取时做;
+    // trim 后为空 = 未设置, 回落 account_id (与 effective_account_name_key 的回落口径一致)。
+    const std::string_view trimmed = dztrader::platform::trim_account_name(account_name);
+    if (trimmed.empty()) {
+        return account_id;
+    }
+    return std::string(trimmed);
+}
+
+std::string account_login_success_message(const std::string& display_name) {
+    // ADR 0080 决策 5: 登录成功与「交易就绪」合并为一条 (就绪不再单独发)。
+    return std::format("账户 {} 登录成功", display_name);
+}
+
+std::string account_logout_message(const std::string& display_name) {
+    return std::format("账户 {} 已登出", display_name);
+}
+
+std::string instruments_queried_message(const std::string& display_name, std::size_t count) {
+    // ADR 0080 决策 6: 只报查询条数, **不承诺**「已写入」——sync_instruments 默认 false 时
+    // 只查不落库 (ADR 0071 决策 5), 写「已写入」是假话。
+    return std::format("账户 {} 查询到 {} 个合约", display_name, count);
+}
+
+bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {
+    // ADR 0080 决策 3 toast 白名单: CTP 错误码 31 (INSUFFICIENT_MONEY) 或原因文本命中。
+    // 交易所拒单可能不复用 CTP 码、只给文本, 因此两条判据是「或」不是「且」。
+    return error_id == kCtpInsufficientMoneyErrorId ||
+           error_msg.find("资金不足") != std::string_view::npos;
 }
 
 }  // namespace dztrader::ctp

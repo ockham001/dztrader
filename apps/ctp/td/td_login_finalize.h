@@ -58,8 +58,10 @@ using FlushWaitFn = std::function<bool(std::chrono::milliseconds timeout)>;
 using FlushNotifyFn = TdNotifyFn;
 
 /// 登录 flush 屏障: 等待 persist 排空. 超时发 ERROR 通知 (popup=true) 并返回 TimedOut
-/// (调用方照常推进 Ready; ADR 0042 §5). 通知文本固定为
-/// "persist flush timeout during login, proceeding to ready | account=<id>"; notify 为空仅日志.
+/// (调用方照常推进 Ready; ADR 0042 §5). 日志与通知正文**分离**：日志保持英文
+/// `prose | k=v`（带 account_id）；通知正文是中文纯 prose（它进常驻 toast，不得内嵌
+/// `| k=v`，review-checklist §2.6），账户维度由会话的 notify 回调写进 payload
+/// （ADR 0080 决策 7），正文不重复账户号。notify 为空仅日志.
 [[nodiscard]] FlushBarrierResult run_flush_barrier(const FlushWaitFn& wait_flushed,
                                                    std::chrono::milliseconds timeout,
                                                    const FlushNotifyFn& notify,

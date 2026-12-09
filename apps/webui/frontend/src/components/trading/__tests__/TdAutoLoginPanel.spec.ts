@@ -160,8 +160,9 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
   })
 
   // #530 M4：契约 auto-login 的 `schedules: []` = 回落网关内置默认排程，不是「清空」。
-  // 删掉最后一条时段后列表会自己长回来，必须给出提示，否则用户会认为保存失败。
-  it('删光最后一个时段：提交空表 + 提示「回落到内置默认排程」', async () => {
+  // 删掉最后一条时段后列表会自己长回来——该说明改由面板空态文案承载（ADR 0080 决策 4
+  // 删除操作回执 toast），本用例钉住「提交空表 + 不弹本地 toast + 空态文案仍在」三段。
+  it('删光最后一个时段：提交空表，说明由空态文案承载（不弹本地 toast）', async () => {
     seedAutoLogin({ schedules: [{ login_time: '08:45', logout_time: '15:45' }] })
     vi.mocked(tdGatewaysApi.setAutoLogin).mockResolvedValue({ ok: true })
     const toast = useToastStore()
@@ -175,8 +176,13 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
       enabled: true,
       schedules: [],
     })
-    expect(infoSpy).toHaveBeenCalledTimes(1)
-    expect(String(infoSpy.mock.calls[0][0])).toContain('内置默认排程')
+    // ADR 0080 决策 4：操作受理回执不弹本地 toast
+    expect(infoSpy).not.toHaveBeenCalled()
+
+    // RTN 到达后镜像为空 → 空态文案负责说明「回落到内置默认排程」（#530 M4 的防误解提示）
+    useTdAccountsStore().applyAutoLogin(GATEWAY, { enabled: true, schedules: [] })
+    await flushPromises()
+    expect(w.get('[data-test="td-auto-login-empty"]').text()).toContain('内置默认排程')
   })
 
   it('mirror 为空表时文案说明「使用内置默认排程」，不写「不会自动登录」', () => {
@@ -235,14 +241,17 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
     expect(w.findAll('.td-auto-login__remove')[0].attributes('disabled')).toBeDefined()
   })
 
-  it('提交失败时弹出错误提示', async () => {
+  it('提交失败：失败文案写 store.error（页面统一 error toast 承载），面板不重复弹', async () => {
     seedAutoLogin()
     vi.mocked(tdGatewaysApi.setAutoLogin).mockRejectedValue(new Error('boom'))
+    const store = useTdAccountsStore()
     const w = mountPanel()
     await w.get('[data-test="td-auto-login-toggle"]').trigger('click')
     await flushPromises()
-    const { useToastStore } = await import('@/stores/toast')
-    expect(useToastStore().items.some(t => t.level === 'error')).toBe(true)
+    // 失败反馈仍在：store.error 由交易账户页的 watcher 转成唯一一条 error toast（不静默）
+    expect(store.error).toBe('boom')
+    // 组件不再自己弹一条（单一失败出口，避免同一条失败弹两遍）
+    expect(useToastStore().items.some(t => t.level === 'error')).toBe(false)
   })
 })
 

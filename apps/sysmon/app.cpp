@@ -1093,7 +1093,10 @@ private:
             spdlog::log(spdlog::source_loc{__FILE__, __LINE__, SPDLOG_FUNCTION}, record.level, "{}",
                         record.message);
             if (record.notify_popup) {
-                notify_ui_->error(record.notify_message);
+                // ADR 0047 的 error 档是常驻 toast 白名单项（时钟偏差需要值班人员立刻处置）。
+                // ADR 0080 决策 2 起 `NotifyUi::error` 的 popup 默认 false，白名单必须显式传
+                // true —— 隐式继承默认值会让这条唯一的例外悄悄退化成「只进消息中心」。
+                notify_ui_->error(record.notify_message, /*popup=*/true);
             }
         }
     }

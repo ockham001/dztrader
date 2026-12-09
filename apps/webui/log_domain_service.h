@@ -28,7 +28,8 @@ enum class LogControlResult {
 /// handle_log_control()：日志控制请求分发（HTTP set_level/flush 的日志配置核心，
 /// 原 log_control.cpp 的 dispatch_log_control 迁入）：
 ///   target == 本进程(exe_stem)：直调 self_log_（不走 SHM），SET 成功后（或失败回退）
-///     经 publish 回推 WS；失败时 event_writer_ 非空则发 NOTIFY_UI 错误弹窗（契约 log
+///     经 publish 回推 WS；失败时 event_writer_ 非空则发 NOTIFY_UI 错误通知（默认只进
+///     消息中心，ADR 0080；契约 log
 ///     失败四件套）。
 ///   否则写 SHM 帧（SET_LOG_CONFIG / FLUSH_LOG），event_writer_ 为空时跳过（API-only
 ///   下其他进程不可达）。
@@ -67,13 +68,15 @@ public:
                 try {
                     self_log_.set_log_config(payload);
                 } catch (const std::exception& e) {
-                    // 契约 log: 失败必须日志 + NOTIFY_UI 错误弹窗；API-only 无 writer 时跳过
+                    // 契约 log / 总则 §8: 失败必须日志 + NOTIFY_UI 错误通知。ADR 0080 起
+                    // 通知默认只进消息中心（不出 toast），且正文必须是纯中文 prose ——
+                    // 异常文本是英文/含字段形态，只留在上面那行日志里。
                     applied = false;
                     SPDLOG_WARN("webui set log config failed | error=\"{}\"", e.what());
                     if (event_writer_) {
                         dztrader::platform::NotifyUi(dztrader::this_process::exe_stem(),
                                                      *event_writer_)
-                            .error(std::string("日志配置更新失败: ") + e.what());
+                            .error("日志配置更新失败，已保留原有配置");
                     }
                 }
                 // 无论成败都回推当前生效值（成功=new，失败=rollback 旧值）

@@ -180,13 +180,15 @@ TEST(LogDomainServiceTest, SelfTargetSetFailureNotifiesUi) {
     // publish 回推旧值
     ASSERT_EQ(ws.messages.size(), 1u);
     EXPECT_EQ(ws.messages[0].data["level"], "debug");
-    // 失败四件套 (契约 log + 总则 §8): 必发 NOTIFY_UI 错误弹窗 — source/level/popup/message
-    // 逐字段锁定
+    // 失败四件套 (契约 log + 总则 §8): 必发 NOTIFY_UI 错误 — source/level/popup/message
+    // 逐字段锁定。ADR 0080 决策 2 起 `popup` 默认 false（只进消息中心、不出 toast）：
+    // 自身日志配置写失败不是需要打断盯盘的事件，因此这里断言 **false**（通知仍必发）。
     const auto frame = fx.last_frame(/*has_inst_id=*/false);
     EXPECT_EQ(frame.type, DZ_FRAME_NOTIFY_UI);
     EXPECT_EQ(frame.payload["source"], dztrader::this_process::exe_stem());
     EXPECT_EQ(frame.payload["level"], "error");
-    EXPECT_TRUE(frame.payload["popup"].get<bool>());
+    EXPECT_FALSE(frame.payload["popup"].get<bool>())
+        << "log config failure only enters the message center (ADR 0080 decision 2)";
     EXPECT_FALSE(frame.payload["message"].get<std::string>().empty());
 }
 

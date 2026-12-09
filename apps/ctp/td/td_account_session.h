@@ -147,7 +147,12 @@ public:
               const std::string& app_id = "");
 
     /// 断开 CTP 连接 (幂等). Release API, 释放 SPI, 取消定时器.
-    void disconnect();
+    /// @param notify_user 是否为**用户主动登出**（默认 true）：true 时把状态机的
+    ///   「交易已断开」通知接上，发一条「账户 {展示名} 已登出」INFO 进消息中心
+    ///   （ADR 0080 决策 5）。析构与进程关闭清理（`~AccountSession` / `TdApi::~TdApi` /
+    ///   `handle_shutdown`）显式传 false——那是进程退出而不是用户操作，留一条登出记录
+    ///   只会让消息中心误导读者。
+    void disconnect(bool notify_user = true);
 
     // === SPI 事件处理 (主线程, 由 TdApi 主循环 dispatch 调用) ===
     void on_front_connected();
@@ -281,6 +286,20 @@ public:
     TdState state() const noexcept { return state_machine_.state(); }
     bool is_ready() const noexcept { return state() == TdState::Ready; }
     const std::string& account_id() const noexcept { return account_id_; }
+
+    /// 设置账户展示名（ADR 0056 决策 3/4、ADR 0080 决策 5）。
+    ///
+    /// 展示名口径：`account_name` trim 后非空 → 用它；空 → 回落 `account_id`。三条账户
+    /// 维度通知（「账户 X 登录成功」「账户 X 已登出」「账户 X 查询到 N 个合约」）都用它，
+    /// 否则用户只能在消息中心看到一串裸投资者代码。
+    ///
+    /// `account_name` 是通用层字段，允许活跃会话期间热改（契约 td-config §2.1，改名不该
+    /// 逼用户先登出），因此 `TdApi` 在两处下发：会话构造后、`open()` 之前（首次登录），
+    /// 以及配置保存成功后的活跃会话下发循环（与合规/暂停配置同一处）。
+    ///
+    /// @param name 配置里的 `account_name` 原值（未 trim；空串 = 未设置）；读取时才 trim
+    ///   ——配置层存原值，不做写入时规范化（ADR 0056 决策 3）
+    void set_account_display_name(std::string name);
     const TdStateMachine& state_machine() const noexcept { return state_machine_; }
 
     /// 设置当前交易日 (DzDate, 距纪元天数). 日切/登录时由 TdApi 调用.
@@ -685,19 +704,30 @@ private:
     ///
     /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
     /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
-    /// `popup = true`：验收要求「对接警示」可截图，非弹窗的通知不可见。
+    /// `popup = true`：验收要求「对接警示」可截图（常驻 toast），非 toast 的通知只有消息
+    /// 中心可见——ADR 0070 / TZQX-0004 的验收形态依赖它，属 ADR 0080 白名单之外的既有强制项。
     /// 异常不逃逸（通知是辅助通道；与 `notify_order_rejected` 同口径）。
     void emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts);
 
-    /// 柜台拒单统一出口（契约 notify-ui / ADR 0060 决策 1 白名单）：级别 WARN、不常驻。
+    /// 柜台拒单统一出口（契约 notify-ui / ADR 0060 决策 1 白名单）：级别 WARN。
     ///
     /// 覆盖四条路径：`OnRspOrderInsert`（同步拒单）、`OnErrRtnOrderInsert`（交易所拒单）、
     /// `OnRspOrderAction` / `OnErrRtnOrderAction`（撤单被拒）。此前这些路径**只写日志**，
     /// 拒单原因（如「CTP:平今仓位不足」）到不了 UI——用户看不到策略为什么没成交。
     ///
-    /// 不常驻的理由：策略试探、跨期套利会高频触发同类拒单，常驻会堆满界面；去重折叠由
-    /// dzweb 统一做（ADR 0060 决策 4），本函数不限频。异常不逃逸（通知是辅助通道）。
-    void notify_order_rejected(const std::string& message);
+    /// 是否出常驻 toast 由 {@link is_insufficient_funds_reject} 判据在调用点决定
+    /// （ADR 0080 决策 3 的 toast 白名单）：柜台「资金不足」类拒单需要操作员第一时间补资金，
+    /// 传 `popup = true`；其余拒单（策略试探、跨期套利的高频同类拒单）只进消息中心
+    /// （`popup = false`），常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），
+    /// 本函数不限频。异常不逃逸（通知是辅助通道）。
+    ///
+    /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
+    /// @param popup 是否出常驻 toast（false = 只进消息中心）
+    void notify_order_rejected(const std::string& message, bool popup);
+
+    /// 账户展示名（ADR 0056 决策 3/4）：`account_display_name_` trim 后非空则用它，
+    /// 空则回落 `account_id_`。只给通知正文用，不参与路由 / 交易库 / 状态机。
+    [[nodiscard]] std::string display_name() const;
 
     /// 认证失败统一出口 (#489 并入 #494): 状态机转 AuthFailed + 写 last_error + 上浮 UI 通知.
     ///
@@ -1082,6 +1112,9 @@ private:
 
     // === 成员 ===
     std::string account_id_;
+    /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置）。只供 `display_name()` 读取，
+    /// 见 ADR 0056 决策 3/4 的展示回落口径。
+    std::string account_display_name_;
     shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
     PersistWriters persist_writers_;

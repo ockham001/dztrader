@@ -135,12 +135,22 @@ AccountSession::AccountSession(std::string account_id,
 
 AccountSession::~AccountSession() {
     try {
-        disconnect();
+        // 析构 = 进程关闭清理，不是用户登出：不发「已登出」通知（ADR 0080 决策 5）。
+        disconnect(/*notify_user=*/false);
     } catch (...) {
         // 析构不抛异常
     }
     // 兜底: disconnect 早退 (api_ 已空) 时也须让未跟踪定时器回调即刻失效.
     alive_token_.reset();
+}
+
+void AccountSession::set_account_display_name(std::string name) {
+    account_display_name_ = std::move(name);
+}
+
+std::string AccountSession::display_name() const {
+    // 口径见 account_display_name (ADR 0056 决策 3/4): 配置原值 → trim → 空回落 account_id。
+    return account_display_name(account_id_, account_display_name_);
 }
 
 void AccountSession::set_query_min_interval(std::chrono::milliseconds interval) {
@@ -663,7 +673,7 @@ void AccountSession::open(const std::string& flow_dir,
     api_->Init();
 }
 
-void AccountSession::disconnect() {
+void AccountSession::disconnect(bool notify_user) {
     if (api_ == nullptr) return;
     // 未跟踪的查询链定时器回调经弱引用检查即刻失效 (TdApi 随后 sessions_.erase,
     // 队列中按原始 this 排定的回调若不检查会 UAF).
@@ -680,7 +690,13 @@ void AccountSession::disconnect() {
     api_->Release();
     api_ = nullptr;
     spi_.reset();
-    state_machine_.on_disconnect();
+    const auto notif = state_machine_.on_disconnect();
+    if (notify_user) {
+        // ADR 0080 决策 5：用户主动登出进消息中心（与登录成功对称）。进程关闭 / 析构走
+        // `notify_user=false`——那不是用户操作，留一条「已登出」只会让消息中心误导读者。
+        // popup 由状态机给出（INFO / false：登出是业务事件，不打扰）。
+        push_notification(notif, account_logout_message(display_name()), "td logout notify failed");
+    }
     // 断线持仓基准失效: 重连后重新查询重建; 在途查询响应变陈旧 (代际已失效).
     position_baseline_ready_ = false;
     position_query_in_flight_ = false;
@@ -870,7 +886,14 @@ void AccountSession::on_rsp_user_login(const OnRspTdUserLoginField& f) {
     const std::string& sys_version = api_version_;
     std::string trading_day_str = f.rsp_user_login ? f.rsp_user_login->TradingDay : "";
     std::string login_time = f.rsp_user_login ? f.rsp_user_login->LoginTime : "";
-    state_machine_.on_login_success(sys_version, trading_day_str, login_time);
+    // ADR 0080 决策 5: 此前状态机返回值被丢弃, 「登录成功」从未出现在任何呈现面上。
+    // 现在接上并进消息中心（INFO / popup=false —— 业务事件, 不打扰）。
+    // **与「交易就绪」合并为一条**: 登录链收尾转 Ready 时不再单独推送 (见 drive_finalizer
+    // 的 kReady 分支), 否则每次登录刷两条高度重复的记录。
+    const auto login_notif =
+        state_machine_.on_login_success(sys_version, trading_day_str, login_time);
+    push_notification(login_notif, account_login_success_message(display_name()),
+                      "td login success notify failed");
     SPDLOG_INFO("td login success | account={} order_ref={} trading_day={}", account_id_,
                 order_ref_, trading_day_str);
     req_settlement_confirm();
@@ -1051,6 +1074,24 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         cancel_instruments_load_timer();
         SPDLOG_INFO("td instruments loaded, start login finalize | account={} count={}",
                     account_id_, instrument_exchange_map_.size());
+        // ADR 0080 决策 6: 合约查询收口进消息中心（INFO / popup=false —— 业务事件, 不打扰）。
+        // **不承诺「已写入」**: `sync_instruments` 默认 false 时只查不落库（ADR 0071 决策 5）,
+        // 文案只报查询条数。裸 notify_ 站点（与本文件其它直接推送处同形）自带异常兜底。
+        if (notify_) {
+            try {
+                notify_(
+                    DZ_NOTIFY_INFO,
+                    instruments_queried_message(display_name(), instrument_exchange_map_.size()),
+                    /*popup=*/false);
+            } catch (const std::exception& e) {
+                SPDLOG_ERROR("td instruments loaded notify failed | account={} error=\"{}\"",
+                             account_id_, e.what());
+            } catch (...) {
+                SPDLOG_ERROR(
+                    "td instruments loaded notify failed | account={} error=unknown_exception",
+                    account_id_);
+            }
+        }
         // 日切/重连后的持仓为绝对态: 解除基准就绪标志, 新登录链查询重建基准.
         position_baseline_ready_ = false;
         // 终检发现 1 (双保险 b): 二次进入收尾前防御性复位收尾状态机 + ok 标志 —
@@ -2135,16 +2176,17 @@ void AccountSession::push_notification(const std::optional<TdNotification>& noti
     }
 }
 
-void AccountSession::notify_order_rejected(const std::string& message) {
-    // 拒单通知（ADR 0060 决策 1 白名单）：级别 WARN、**不常驻**（popup=false）。
-    // 与登录链失败的区别：单笔拒单不是系统故障，策略试探/套利会高频触发；常驻会把界面堆满。
-    // 去重折叠由 dzweb 统一做（ADR 0060 决策 4），这里不做限频。
+void AccountSession::notify_order_rejected(const std::string& message, bool popup) {
+    // 拒单通知（ADR 0060 决策 1 白名单 + ADR 0080 决策 3 的 toast 白名单）：级别 WARN。
+    // `popup` 由调用点按 is_insufficient_funds_reject 判据给出 —— 柜台「资金不足」类拒单
+    // 需要操作员第一时间补资金（常驻 toast）；其余拒单（策略试探/套利会高频触发同类拒单）
+    // 只进消息中心，常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），不限频。
     // 通知是辅助通道：失败只记日志，不得让主循环抛出（与 notify_runtime_fund_failure 同口径）。
     if (!notify_) {
         return;  // 未注入（测试 / 无 UI）：仅少一条通知，不产生日志噪音
     }
     try {
-        notify_(DZ_NOTIFY_WARN, message, /*popup=*/false);
+        notify_(DZ_NOTIFY_WARN, message, popup);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td order rejected notify failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -2645,7 +2687,10 @@ void AccountSession::drive_finalizer() {
                 // 不承诺 DB 稳定 (ADR 0042 §5). 状态机翻转 Ready (设计 §5.8);
                 // handler 返回后 TdApi 检测 Ready 翻转 -> 广播 2018.
                 if (state_machine_.state() == TdState::LoadingInstruments) {
-                    state_machine_.on_instruments_loaded();
+                    // 返回值刻意丢弃（ADR 0080 决策 5）：「交易就绪」与「登录成功」合并为
+                    // 一条，登录成功时已推送；这里再发一条高度重复的 INFO 只是刷屏。
+                    // 状态迁移本身照常执行（Ready 语义不变）。
+                    (void)state_machine_.on_instruments_loaded();
                 }
                 break;
             case Phase::kDone:
@@ -3588,12 +3633,13 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
             "error=\"{}\"",
             account_id_, *local, f.input_order->OrderRef, error_id, error_msg);
         // 拒单是用户要能看到的业务结果（契约 notify-ui / ADR 0060 决策 1 白名单）:
-        // 进消息中心但**不常驻**(popup=false) —— 策略试探/套利会高频触发同类拒单,
-        // 常驻会把界面堆满; 去重折叠由 dzweb 统一做。级别 WARN: 单笔被拒不是系统故障,
-        // 用户可采取行动(查仓位/查权限)但不必立刻中断。
-        notify_order_rejected(std::format("下单被拒：{} {} 错误码 {}：{}",
-                                          f.input_order->InstrumentID, f.input_order->OrderRef,
-                                          error_id, error_msg));
+        // 进消息中心；是否出常驻 toast 由柜台「资金不足」判据决定（ADR 0080 决策 3）——
+        // 资金不足需要操作员第一时间补资金, 其余拒单（策略试探/套利会高频触发）不常驻。
+        // 去重折叠由 dzweb 统一做。级别 WARN: 单笔被拒不是系统故障。
+        notify_order_rejected(
+            std::format("下单被拒：{} {} 错误码 {}：{}", f.input_order->InstrumentID,
+                        f.input_order->OrderRef, error_id, error_msg),
+            is_insufficient_funds_reject(error_id, error_msg));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_order_insert failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -3610,11 +3656,13 @@ void AccountSession::on_rsp_order_action(const OnRspOrderActionField& f) {
                 "td rsp order action error | account={} error_id={} error=\"{}\" order_ref={}",
                 account_id_, f.rsp_info->ErrorID, error_msg,
                 f.input_order_action ? f.input_order_action->OrderRef : "");
-            // 撤单被拒与下单被拒对称入消息中心（ADR 0060 决策 1），不常驻。
+            // 撤单被拒与下单被拒对称入消息中心（ADR 0060 决策 1）；popup=false ——
+            // 「资金不足」白名单只针对下单（ADR 0080 决策 3），撤单被拒基本是定位/状态竞态。
             notify_order_rejected(
                 std::format("撤单被拒：{} 错误码 {}：{}",
                             f.input_order_action ? f.input_order_action->OrderRef : "",
-                            f.rsp_info->ErrorID, error_msg));
+                            f.rsp_info->ErrorID, error_msg),
+                /*popup=*/false);
         }
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_order_action failed | account={} error=\"{}\"", account_id_,
@@ -3714,10 +3762,12 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
             "td err rtn order insert rejected | account={} order_id={} order_ref={} error_id={} "
             "error=\"{}\"",
             account_id_, *local, f.input_order->OrderRef, error_id, error_msg);
-        // 同 on_rsp_order_insert: 交易所拒单也要进消息中心（ADR 0060 决策 1）。
-        notify_order_rejected(std::format("下单被拒：{} {} 错误码 {}：{}",
-                                          f.input_order->InstrumentID, f.input_order->OrderRef,
-                                          error_id, error_msg));
+        // 同 on_rsp_order_insert: 交易所拒单也要进消息中心（ADR 0060 决策 1）；
+        // 交易所可能不复用 CTP 码、只给「资金不足」文本，判据同时看码与文本（ADR 0080 决策 3）。
+        notify_order_rejected(
+            std::format("下单被拒：{} {} 错误码 {}：{}", f.input_order->InstrumentID,
+                        f.input_order->OrderRef, error_id, error_msg),
+            is_insufficient_funds_reject(error_id, error_msg));
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_order_insert failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -3734,10 +3784,12 @@ void AccountSession::on_err_rtn_order_action(const OnErrRtnOrderActionField& f) 
                 "td err rtn order action | account={} error_id={} error=\"{}\" order_ref={}",
                 account_id_, f.rsp_info->ErrorID, error_msg,
                 f.order_action ? f.order_action->OrderRef : "");
-            // 对称入消息中心（ADR 0060 决策 1），不常驻。
+            // 对称入消息中心（ADR 0060 决策 1）；popup=false —— 撤单被拒不在
+            // 「资金不足」白名单里（ADR 0080 决策 3）。
             notify_order_rejected(std::format("撤单被拒：{} 错误码 {}：{}",
                                               f.order_action ? f.order_action->OrderRef : "",
-                                              f.rsp_info->ErrorID, error_msg));
+                                              f.rsp_info->ErrorID, error_msg),
+                                  /*popup=*/false);
         }
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_order_action failed | account={} error=\"{}\"", account_id_,

@@ -60,10 +60,12 @@ export interface NotifyUiPayload {
     message: string
     /** Unix 秒级时间戳 */
     timestamp: number
-    /** 是否常驻呈现（不自动消失，不阻断操作） */
+    /** 是否出常驻 toast（呈现面唯一判据；false 只进消息中心，不弹 toast） */
     popup: boolean
     /** 同一事件被去重折叠的次数；1 表示未折叠（dzweb 填，契约 notify-ui） */
     count?: number
+    /** 账户 ID（可选，仅账户相关通知携带；参与 dzweb 折叠指纹，缺省表示与账户无关） */
+    account_id?: string
 }
 
 export interface BrokerFrontend {

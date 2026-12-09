@@ -157,10 +157,15 @@ TEST(LoginFlushBarrier, TimeoutReturnsTimedOutAndEmitsErrorOnce) {
     EXPECT_EQ(result, FlushBarrierResult::TimedOut);
     ASSERT_EQ(recorder.records().size(), 1u);
     const auto& rec = recorder.records().front();
+    // 白名单行为不变：级别 ERROR + popup=true（ADR 0042 §5 / ADR 0080 决策 3）。
     EXPECT_EQ(rec.level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(rec.popup);
-    EXPECT_EQ(rec.message,
-              "persist flush timeout during login, proceeding to ready | account=acc1");
+    // 正文是**中文纯 prose**（进常驻 toast，review-checklist §2.6）：不得内嵌日志
+    // `| k=v`，也不再重复账户号——账户维度由会话的 notify 回调写进 payload（ADR 0080
+    // 决策 7），正文里带一次既冗余又会被折叠指纹归一化成 `#`。
+    EXPECT_EQ(rec.message, "登录收尾：持久化数据 flush 超时，已继续进入就绪（数据可能稍后补齐）");
+    EXPECT_EQ(rec.message.find(" | "), std::string::npos) << rec.message;
+    EXPECT_EQ(rec.message.find("account="), std::string::npos) << rec.message;
 }
 
 TEST(LoginFlushBarrier, CommittedReturnsCommittedWithoutNotification) {

@@ -62,24 +62,70 @@ protected:
     }
 };
 
+/// 读下一条 NotifyUi 帧的 payload (经 reader_).
+nlohmann::json next_notify_payload(Reader& reader) {
+    auto* frame = reader.next_frame();
+    EXPECT_NE(frame, nullptr);
+    if (frame == nullptr) {
+        return {};
+    }
+    auto view = dztrader::shm::FrameView(frame);
+    EXPECT_EQ(view.type(), DZ_FRAME_NOTIFY_UI);
+    // 无 instance_id 帧: 用 ext_payload 解析
+    return nlohmann::json::parse(
+        reinterpret_cast<const char*>(view.ext_payload()),
+        reinterpret_cast<const char*>(view.ext_payload()) + view.ext_payload_size());
+}
+
 // 测试 NotifyUi：验证无 instance_id 帧 JSON payload 正确 (source 在 payload, 不在帧头)
 TEST_F(PlatformFrameWriterTest, WriteNotifyUi) {
     dztrader::platform::NotifyUi notifier("src1", *writer_);
     notifier.error("test msg");
 
-    auto* frame = reader_->next_frame();
-    ASSERT_NE(frame, nullptr);
-    auto view = dztrader::shm::FrameView(frame);
-    EXPECT_EQ(view.type(), DZ_FRAME_NOTIFY_UI);
-    // 无 instance_id 帧: 用 ext_payload 解析
-    auto payload = nlohmann::json::parse(
-        reinterpret_cast<const char*>(view.ext_payload()),
-        reinterpret_cast<const char*>(view.ext_payload()) + view.ext_payload_size());
+    auto payload = next_notify_payload(*reader_);
     EXPECT_EQ(payload["source"], "src1");
     EXPECT_EQ(payload["level"], "error");
     EXPECT_EQ(payload["message"], "test msg");
-    EXPECT_EQ(payload["popup"], true);
     EXPECT_TRUE(payload.contains("timestamp"));
+    // 账户维度未提供时不写该可选字段（契约 notify-ui payload 表）
+    EXPECT_FALSE(payload.contains("account_id"));
+}
+
+// ADR 0080 决策 2：error/warn/info 的 popup 默认值统一 false —— 都只进消息中心，
+// 不再「error 默认常驻弹窗」。三个级别一起钉住，防止某个便捷方法漏改。
+TEST_F(PlatformFrameWriterTest, NotifyUiPopupDefaultsToFalseForAllLevels) {
+    dztrader::platform::NotifyUi notifier("src1", *writer_);
+    notifier.error("e");
+    notifier.warn("w");
+    notifier.info("i");
+    notifier.notify(DZ_NOTIFY_INFO, "n");
+
+    for (const char* expected_message : {"e", "w", "i", "n"}) {
+        const auto payload = next_notify_payload(*reader_);
+        EXPECT_EQ(payload["message"], expected_message);
+        EXPECT_EQ(payload["popup"], false) << "popup must default to false: " << expected_message;
+    }
+}
+
+// ADR 0080 决策 3：白名单站点显式 popup=true 时必须序列化为 true（常驻 toast 的唯一判据）。
+TEST_F(PlatformFrameWriterTest, NotifyUiExplicitPopupTrueSerialized) {
+    dztrader::platform::NotifyUi notifier("src1", *writer_);
+    notifier.error("login failed", /*popup=*/true);
+
+    const auto payload = next_notify_payload(*reader_);
+    EXPECT_EQ(payload["popup"], true);
+}
+
+// ADR 0080 决策 7：可选 account_id 只有在提供时才进 payload，且值原样保留
+// （dzweb 折叠指纹按它区分账户，纯文本里的账户号会被归一化成 `#`）。
+TEST_F(PlatformFrameWriterTest, NotifyUiAccountIdEmittedWhenProvided) {
+    dztrader::platform::NotifyUi notifier("dztd_ctp", *writer_);
+    notifier.info("账户 主账户 登录成功", /*popup=*/false, "960390088");
+
+    const auto payload = next_notify_payload(*reader_);
+    ASSERT_TRUE(payload.contains("account_id"));
+    EXPECT_EQ(payload["account_id"], "960390088");
+    EXPECT_EQ(payload["popup"], false);
 }
 
 // 测试 write_request_shutdown：空 payload 控制帧
