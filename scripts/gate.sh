@@ -130,8 +130,12 @@ SEL_FAKE_PREFLIGHT
     chmod +x "$sel_tmp/scripts/preflight.sh"
     # 假 build.sh / test.sh（#712）：同 preflight，只为断言「gate.sh 在什么条件下调
     # record_last_status」。真构建 / 全量测试要几分钟，而这里要断言的只是落槽条件，
-    # 故 echo 一行参数即可；只额外照抄一条真实语义——未知选项 / 非法 --label 归 rc=2
-    # （build.sh / test.sh 的用法错误码，用来钉住「用法错误不写放行槽」）。
+    # 故 echo 一行参数即可。
+    #
+    # **退出码必须照抄真脚本、不要自己发明**：假脚本声称 `--label bogus` 是 rc=2 而真
+    # test.sh 是 rc=1 时，一条 selftest 断言就会绿在假前提上（#712 验证轮实测抓到的假绿）。
+    # 这里只保留一个真实且稳定的行为——未知选项 `--bogus` → rc=2，用它钉住「用法错误仍
+    # 落一条红记录（fail-safe）」，不模拟 gate.sh 分辨不了的那部分参数校验。
     cat >"$sel_tmp/scripts/build.sh" <<'SEL_FAKE_BUILD'
 #!/usr/bin/env bash
 echo "fake build: args=$*"
@@ -144,15 +148,8 @@ SEL_FAKE_BUILD
     cat >"$sel_tmp/scripts/test.sh" <<'SEL_FAKE_TEST'
 #!/usr/bin/env bash
 echo "fake test: args=$*"
-prev=""
 for arg in "$@"; do
-    case "$arg" in
-        --bogus) exit 2 ;;
-    esac
-    case "$prev" in
-        --label|-L) case "$arg" in fast|slow|perf) ;; *) exit 2 ;; esac ;;
-    esac
-    prev="$arg"
+    case "$arg" in --bogus) exit 2 ;; esac
 done
 exit 0
 SEL_FAKE_TEST
@@ -329,14 +326,14 @@ SEL_FAKE_TEST
     # 兼容视图 `last-status` 一并断言：它虽是「最近一次任意门禁」的提示视图，但只要被局部
     # 运行改写，人工 `cat .cache/gate/last-status` 就会读到一条假的绿记录。
     #
-    # 【用法错误不落槽】`--bogus` / `--label bogus` 让叶子脚本 rc=2（一次都没验证到东西）：
-    # 既不能覆盖掉真实的红记录，也不能凭空造证据。
-    sel_case_cmds=(test test build build test test test test build test test test)
-    sel_case_args=("--test-name TimeTest" "" "--target dzcore" "" "--list" "--test-dir libs/core" "--label slow" "--label fast" "--help" "--help" "--bogus" "--label bogus")
-    # skip = 不落槽且打印「不构成放行证据」；skip-usage = 不落槽 + rc=2 + 打 usage 说明；
-    # record = 落槽。
-    sel_case_expect=(skip record skip record skip skip skip record skip skip skip-usage skip-usage)
-    sel_case_rc_expect=(0 0 0 0 0 0 0 0 0 0 2 2)
+    # 【用法错误】`--bogus` 让叶子脚本报 unknown option：**基线行为是写一条红记录**（fail-safe，
+    # 阻断推送而非授权）。这里断言它不被当成「局部运行」而跳过落槽——两个叶子脚本对参数错误的
+    # 退出码并不统一（`--bogus` rc=2，`--label bogus` rc=1），gate.sh 无法可靠区分，故一律落槽。
+    sel_case_cmds=(test test build build test test test test build test test)
+    sel_case_args=("--test-name TimeTest" "" "--target dzcore" "" "--list" "--test-dir libs/core" "--label slow" "--label fast" "--help" "--help" "--bogus")
+    # skip = 不落槽且打印「不构成放行证据」；record = 落槽且槽内 rc 等于用例给的期望值。
+    sel_case_expect=(skip record skip record skip skip skip record skip skip record)
+    sel_case_rc_expect=(0 0 0 0 0 0 0 0 0 0 2)
     sel_case_idx=0
     while [ "$sel_case_idx" -lt "${#sel_case_cmds[@]}" ]; do
         sel_case_cmd="${sel_case_cmds[$sel_case_idx]}"
@@ -584,21 +581,17 @@ run_and_report() {
     shift
     "$@" >"$LOG" 2>&1
     local rc=$?
-    # 用法错误（rc=2）不是「验证结果」，不该写放行槽（#712 审查 NON-BLOCKING）：build.sh /
-    # test.sh 用 rc=2 表示「未知选项 / 缺值 / --test-dir 不是测试目录 / 取构建锁失败」——
-    # 一次都没验证到东西。记成「当前 HEAD 上 build/test 红」会误拦推送，而记成别的又会
-    # 制造假证据。跳过落槽后 gate_status 的处置是「缺记录 → 只警告」，不会变成假绿。
-    # 只对 build/test 生效：其它子命令（preflight/ledger/smoke-live）的 rc=2 语义由各自
-    # 脚本定义，不在本票范围。
-    if [ "$rc" -eq 2 ] && { [ "$cmd" = "build" ] || [ "$cmd" = "test" ]; }; then
-        RECORD_SLOT=0
-        echo "gate: $cmd exited rc=2 (usage / environment error); gate record NOT recorded — nothing was verified" >&2
-    fi
-    # 落槽由调用方决定：RECORD_SLOT=0 表示「这次运行不构成放行证据」。用它的有三处：
-    # preflight 的部分运行（--only/--from，以及一步不跑的 --help，#633 C7）、build/test 的
-    # 局部运行（--target / --test-name / --test-dir / --exclude / --list / --help，#712）、
-    # 以及上面的用法错误。其余情形默认落槽——ledger 与整轮 build/test/preflight 的既有
-    # 行为不变。
+    # 落槽由调用方决定：RECORD_SLOT=0 表示「这次运行不构成放行证据」。用它的有两处：
+    # preflight 的部分运行（--only/--from，以及一步不跑的 --help，#633 C7）与 build/test 的
+    # 局部运行（--target / --test-name / --test-dir / --exclude / --list / --help，#712）。
+    # 其余情形默认落槽——ledger 与整轮 build/test/preflight 的既有行为不变。
+    #
+    # **用法错误（参数写错）不做特殊处理**，落一条真实 rc 的红记录。曾试过「rc=2 视为没验证、
+    # 跳过落槽」，但两个叶子脚本的退出码分类并不同一（`--bogus` 是 rc=2，而 `--label bogus` /
+    # `--config bogus` 是 rc=1），gate.sh 只能靠猜或复制一份叶子校验——猜测的结果是 selftest
+    # 里用假脚本「证明」了一个真脚本不成立的结论（#712 验证轮实测抓到的假绿）。保持基线更安全：
+    # 用法错误写红记录 = pre-push 阻断，属 fail-safe（不会凭空授权推送，代价只是修好参数后再跑
+    # 一次整轮）。
     if [ "${RECORD_SLOT:-1}" -eq 1 ]; then
         record_last_status "$cmd" "$rc"
     fi
