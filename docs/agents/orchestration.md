@@ -1,0 +1,98 @@
+# 多子代理编排（Lead 只编排 + 单票负责人 + 二级 reviewer/verifier）
+
+> 用途：一轮多票（同一会话连跑 N 张票）时的分层与派发约定。**Lead 只编排、不写码**；每票一个**单票负责人**（L1，本波唯一写者），L1 再派**二级 reviewer/verifier**（L2，只读）。
+> 分工：本文只写「谁做什么、怎么派」——七步流程序列在 [dev-loop.md](dev-loop.md)，审查模板/档位/工具路由在 [verifier-prompt.md](verifier-prompt.md)，冻结纪律与收尾动作在 [ticket-closeout.md](ticket-closeout.md)。这三处正文不在这里复制。
+> 实测规模：2026-12-09 一轮串行 6 票（#694、#696–#700）零人工干预——root ≈40 次工具调用（24 bash + 8 `subagent` + 7 待办清单，另有 1 次未归类）、7h07m 里 97.4% 在等子代理，29 个 L2 全部 completed、审查 1–2 轮收敛。取证口径与原始日志见 `.cache/retro/2026-12-09-retro.md`（gitignore 的本机产物，此处只引用结论）。
+
+## 1. 三层角色
+
+| 角色 | 谁 | 写工作区 | 只做这些 | 调用预算 |
+|---|---|---|---|---|
+| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写** | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 每票 5–7 次 |
+| **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者** | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告 ≤300 字 |
+| **二级 reviewer/verifier**（L2） | L1 派的 `subagent`，名 = `ticket-<n>/<role>` | 只读（默认） | 双轴审查 / 只读验证，照 [verifier-prompt.md](verifier-prompt.md) 模板 | 步骤序写死，不设上限 |
+
+**串行波只有一个写者**：L1 是这条线上唯一改工作区的人。跨票并行的判据（写作用域是否相交）在 [AGENTS.md](../../AGENTS.md) §五，本模式默认串行——串行时**不建 worktree**，L1 直接 `git switch -c <branch>`。
+
+### Lead 的硬约束
+
+- **不写工作区**：不用 `write` / `edit`、不 commit / push、不跑门禁、不改 issue 正文（勾 AC 也由 L1 做）。发现要改的地方 → 退回 L1，或记进波末报告，不自己动手。
+- **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文。
+- **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 里不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对。
+- **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
+- **等，不轮询**：L1 完成会自动通知；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。
+
+## 2. 派发前 checklist（任一条未定就不派）
+
+1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
+2. **AC 现取**：条数用上面那条命令现取；不凭 issue 标题、不凭上一票的记忆。
+3. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。
+4. **分支名**：`<type>/issue-<n>-<slug>`；`<type>` 白名单与判定在 `scripts/check_branch_name.py`（`setup.sh` 开头早检，见 [AGENTS.md](../../AGENTS.md) §五），**不要在本文另抄一份**。
+5. **门禁档**：代码票整轮 `build` + `test` + `preflight`；纯文档/脚本票 `preflight --c-only`（[ticket-closeout.md](ticket-closeout.md) §2）。
+6. **证据路径**：上一票的 `.cache/handoff/<date>-<n>-close.md`（本票要接的接缝）+ 本票契约节（`contract_slice.py <stem> §N`）+ 相关 ADR。
+7. **二级子代理建议**：默认「并行派 2 个（standards / spec）+ 收敛后一轮只读验证」；纯 `docs/` 小票至多 2 个（[ticket-closeout.md](ticket-closeout.md) §1 第 13 条）。这条要写进 prompt，L1 不会自己猜。
+8. **报告格式**：四段 ≤300 字（模板末段），写明「给 Lead」。
+
+## 3. 单票负责人 prompt 模板
+
+复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、门禁档（代码票 / 纯文档脚本票二选一）、证据路径、交接文件名里的日期**——其余文字整块照发，不需要再改。命令里的 `<stem>` / `<run-id>` 是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。
+
+```text
+你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
+
+你是一条**串行实现线**上当前唯一的写者：同一时刻没有其他 agent 会写这个仓库；但你只改下面「写作用域」列出的路径，不碰其它票的范围。你下面可以再派二级子智能体（`subagent` 工具）——这是本环境的建议做法，重活派给它们。
+
+## 用户授权（重要）
+用户已明确授权：**遇到需要拍板的问题，按最佳实践 / 本仓惯例 / 主流方案自行决定**，记录决策依据，不要停下来等用户。真正的硬阻塞（需用户确认改 `apps/ctp/md/`、凭证/网络不可用）才在最终报告里标 BLOCKED。用户还要求：尽量用二级子智能体、最小化你自己的上下文占用。
+
+## 本票性质（issue 正文是完整 spec，必须逐条读；本段只是导读）
+<Lead 起草 3–8 行：交付什么、边界在哪（明确不做什么）、关键拍板口径>
+- **AC 条数与清单以 `gh issue view <n> --json body -q .body` 现取，本段不写数字、不复制清单**（复制过的数字曾与 issue 不符，spec 审查者为此花调用核对）
+- 证据路径：<契约节 / 上一票 handoff / 相关 ADR>
+
+## 写作用域（只允许改这些路径，其它文件一律不碰）
+- <path 1>（<改动性质>）
+- <path 2>（<改动性质>）
+
+## 硬性流程（仓库文档是唯一真相源，必须自己读）
+1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/ticket-closeout.md`（§0–§8）、`docs/agents/review-checklist.md`、`docs/agents/verifier-prompt.md`；读契约用 `python3 scripts/contract_slice.py <stem> §N`（**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。
+2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
+3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
+4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
+5. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
+6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；CI 红用 `./scripts/ci-log.sh <run-id>`。
+7. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
+8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/<date>-<n>-close.md` 交接（给下一票：接缝 + 验证 recipe + 环境断言取证）。
+
+## 上下文纪律
+- 重活派二级子智能体：既有实现探索、独立审查、spec 符合性核验、大范围日志/文档盘点。你只保留决策与集成结论。
+- 二级子智能体默认**只读**；必须写时显式划唯一写者与互斥文件集，git / 门禁 / 审查 / 提交统一由你负责，禁止两个 agent 同时改同一文件。
+- 长任务用后台作业；不把大段构建/测试日志读进上下文。
+- 不做 retro；不顺手重构无关代码；发现应另开票的问题只写进报告。
+
+## 最终报告（给 Lead，中文 ≤300 字，只写下面四段，不写散文）
+1. **交付**：branch / commits（sha + 标题）/ PR# / merge state / CI 结论；
+2. **证据**：门禁数字（build / test / preflight 或 preflight --c-only）/ AC 逐条勾选状态 / 双轴审查结论（轮次 + BLOCKING 数）；
+3. **拍板记录**：你自行决定的事项 + 一句依据（2–5 条）；
+4. **风险与现场**：残留风险 / 待后续票 / 工作区状态。
+现在开始。
+```
+
+## 4. 二级 reviewer/verifier 派发（L1 侧）
+
+模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它。这里只留三条最容易漏的：
+
+- **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
+- **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
+- **L2 的 prompt 里必须有工具路由块**：照抄模板，不要临场写。
+
+## 5. 反模式（本轮实测）
+
+| 形态 | 后果 | 正确动作 |
+|---|---|---|
+| 派发 prompt 写「X 条 AC」 | 与 issue 不符，spec 审查者花调用核对（#696 写 14、实为 12） | 写现取命令 |
+| L2 用短名 `send_message` | 1 次不可解析（`frontend-impl` 需 `ticket-699/frontend-impl`） | 完整 agent 名 |
+| interim 发给 `lead` | 3/12 条误投 root，root 3 轮 ~15s 纯读，L1 失联 | 发给派发你的 agent |
+| L2 prompt 无工具路由块 | L2 用 `sed -n` 直打契约、整读 >200 行 docs | 照抄模板 |
+| Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
+| L1 每轮跑整轮门禁 | 审查修复提交让整轮作废（本波 1,208s 算力白花） | 整轮只在最终 HEAD 跑一次（[ticket-closeout.md](ticket-closeout.md) §2） |

@@ -38,6 +38,7 @@
 | [agents/domain.md](agents/domain.md) | 域文档规则：技能的域文档消费约定 + 本仓 ADR 现行模板与编号规则 |
 | [agents/ticket-closeout.md](agents/ticket-closeout.md) | 每票收尾流程：冻结审查 / 门禁 / push scope / PR 与合并 / CI 等待 / 关 issue / 清理与工作区交还 |
 | [agents/verifier-prompt.md](agents/verifier-prompt.md) | **派审查/验证 verifier 前必读**（触发型，不是按需）：verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序；顶部有「派发前 checklist」（DSH 用 fresh `subagent` 非 fork、五份必带标准源、验证轮一个 verifier 覆盖两轴） |
+| [agents/orchestration.md](agents/orchestration.md) | **一轮多票 / 多子代理编排**：三层角色（Lead 只编排不写码 / 单票负责人是唯一写者 / 二级 reviewer 只读）、派发前 checklist、可直接粘贴的单票负责人 prompt 模板、L2 派发指针（模板与档位在 verifier-prompt） |
 | [agents/flaky-tests.md](agents/flaky-tests.md) | CI flaky 测试登记表与处置规则（rerun 绿即登记、二次复发开 bug 票、修复优先 poll-with-timeout 而非放大 sleep） |
 | [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动 / 数值断言口径 §2.9），每类附本波实例 |
 | [agents/retro-evidence.md](agents/retro-evidence.md) | 复盘取证：本项目 DSH 会话日志位置、事件格式、按票号映射会话与提取命令 |
