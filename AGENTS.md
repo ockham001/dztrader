@@ -9,7 +9,7 @@
 
 **按字面特征全仓扫描 → `git grep`**：如「哪些文件含 `std::ofstream`」「哪里有 `.corrupt.`」「谁 include 了这个头」。codegraph 按**符号名**检索，这类按**字面串**找的它给不出结果。版本控制外的东西（`.cache/`、`build/`、运行产物）它扫不到，用 `read` 或显式指定路径的 `grep`；配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 词法噪声大）同样走 `git grep` 或 `read`。（#678–#683 三票会话复盘：1 次 codegraph vs 60+ 次 `git grep`，绝大多数是字面特征扫描。）
 
-**读契约/大文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲；无编号小节按标题名切）——**不要 `sed -n '<行号>p' docs/frame_contracts/*.md`**：契约已百 KB 级，行号每改一次就失效。同一规则**覆盖所有 >200 行的 `docs/` 文档**（`contract_slice.py docs/agents/ticket-closeout.md §8` 也成立）。其余用法细节以 `contract_slice.py --help` 为准：无编号契约按标题名切（工具会剥编号前缀并给候选标题）、`--outline [<stem | docs 路径>]` 列单份大纲（值可省略）、`--list` 只列**全部**契约的编号标题且**不接受 stem**。（#640–#651 复盘实测：12 票共 637 次 `sed -n`、其中 20 次直接打在契约上，而 `contract_slice.py` 只有 35 次。）
+**读契约/大文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）——**不要 `sed -n '<行号>p' docs/frame_contracts/*.md`**：契约已百 KB 级，行号每改一次就失效。同一规则**覆盖所有 >200 行的 `docs/` 文档**（`contract_slice.py docs/agents/ticket-closeout.md §8` 也成立）。两条 `--help` 不讲的 gotcha：**无编号小节按标题名切**（工具会剥编号前缀并给候选标题）、**`--list` 只列全部契约的编号标题且不接受 stem**。（#640–#651 复盘实测：12 票共 637 次 `sed -n`、其中 20 次直接打在契约上，而 `contract_slice.py` 只有 35 次。）
 
 ---
 
@@ -223,8 +223,8 @@
 
 ### 本机沙箱（DSH）
 
-- **等 CI / 取证 / 重跑只允许 `./scripts/wait-ci.sh`，排障只允许 `./scripts/ci-log.sh`，禁止手写 `gh api actions/runs` / `gh pr checks` / `gh run view --log` 轮询**（#618/#710 复盘：手写轮询 91 条 / 109 分钟，是 wait-ci 的 7 倍；Windows 日志可达数十 MB，`gh run view --log` 实测连续超时 ~25 min）。**`--help` 即用法**，完整 flag / 退出码 / 为什么只在 [ticket-closeout](docs/agents/ticket-closeout.md) §8 与本脚本头部注释。必记判据：等待用**后台作业**跑 `--pr <n>`（`job_output(wait=true)` 取结果，不要 `sleep`；`--pr` 在 CI 绿后默认继续等到 PR 真合并，只想判绿加 `--no-await-merge`）；单次快照 `--status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑）、job 级明细 `--status --jobs`、刚 push 完用 `--new-run` 防命中旧 run；`ci-log.sh` 的 **exit 3 = inconclusive 不是绿**。
-- **flake 取证 / 单 job 重跑用 `--evidence` / `--rerun-job`**（#710）：`--evidence <pr|run>` 输出可直接贴 issue/PR 的 Markdown 表（job databaseId / conclusion / 失败 step）+ `gh run rerun` 命令模板；`--rerun-job <job-name> --times N` 重跑**已绿** job 并逐次记录结论（`--rerun-failed` 只重跑失败 job）。**rerun 绿 = flaky 确认**，登记到 [flaky-tests](docs/agents/flaky-tests.md)（判定与处置只在该文件维护）。
+- **等 CI / 取证 / 重跑只允许 `./scripts/wait-ci.sh`，排障只允许 `./scripts/ci-log.sh`，禁止手写 `gh api actions/runs` / `gh pr checks` / `gh run view --log` 轮询**（#618/#710 复盘：手写轮询 91 条 / 109 分钟，是 wait-ci 的 7 倍；Windows 日志可达数十 MB，`gh run view --log` 实测连续超时 ~25 min）。**`--help` 即完整用法**（flag / 退出码 / 为什么长这样都写在 `wait-ci.sh` 与 `ci-log.sh` 的头部注释）；场景口径见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（等 CI / 后台作业 / 分段等待），flake 取证与登记的判据在 [flaky-tests](docs/agents/flaky-tests.md)。必记判据：等待用**后台作业**跑 `--pr <n>`（`job_output(wait=true)` 取结果，不要 `sleep`；`--pr` 在 CI 绿后默认继续等到 PR 真合并，只想判绿加 `--no-await-merge`）；单次快照 `--status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑）、job 级明细 `--status --jobs`、刚 push 完用 `--new-run` 防命中旧 run；`ci-log.sh` 的 **exit 3 = inconclusive 不是绿**。
+- **flake 取证 / 单 job 重跑用 `--evidence` / `--rerun-job`**（#710；用法与判定见 [flaky-tests](docs/agents/flaky-tests.md) 的「取证入口」）：`--evidence <pr|run>` 输出可直接贴 issue/PR 的 Markdown 表（job databaseId / conclusion / 失败 step）+ `gh run rerun` 命令模板；`--rerun-job <job-name> --times N` 重跑**已绿** job 并逐次记录结论（`--rerun-failed` 只重跑失败 job）。**rerun 绿 = flaky 确认**，按 flaky-tests 登记。
 - **`job_output(wait=true)` 有宿主侧等待上限**（上限值随宿主配置，以实际返回文案为准）：等可能超过 10 分钟的作业按分段循环等，**分段方法与「为什么必须分段」只在 [ticket-closeout](docs/agents/ticket-closeout.md) §8**（唯一详述处，此处不重复）；判断是否还值得等用 `wait-ci.sh --status`。
 - **每个 bash 调用是独立 PID namespace**：跨调用 `ps`/`pgrep` 看不到宿主栈与兄弟调用的进程（为空 ≠ 没在跑）。验证栈用 `run_in_background` 作业持有生命周期、收尾 `job_kill`；杀本沙箱进程用 **`pgrep -x`**（`pgrep -f` 会命中自身命令行）。细节与隔离栈 recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8（唯一详述处）。
 - **仓内搜索用 `git grep`**（只扫版本控制内的文件，天然跳过 `build/`、`install/`、`.cache/`）：`grep -rn --include=*` 全仓跑会扫到编译产物与缓存（#253 实测单次 131.8s、`find .cache` 94.2s）。要搜运行产物再显式指定 `.cache/` 路径。
@@ -236,10 +236,10 @@
 
 ## 六、按需查阅
 
-**文档地图（每份文档放什么、活跃真相源 / 架构参考分层、冲突裁决规则、工程技能配置）见 [docs/README.md](docs/README.md)** —— 本文不再抄第二份。`docs/specs/`、`docs/plans/`、`docs/superpowers/` 是**本地归档**（不在版本控制内）且**已冻结**：新设计与计划走 GitHub Issues，与现状冲突时以帧契约与代码为准，**不修改**。
+**文档地图（每份文档放什么、活跃真相源 / 架构参考分层、冲突裁决规则）见 [docs/README.md](docs/README.md)** —— 本文不再抄第二份。`docs/specs/`、`docs/plans/`、`docs/superpowers/` 是**本地归档**（不在版本控制内）且**已冻结**：新设计与计划走 GitHub Issues，与现状冲突时以帧契约与代码为准，**不修改**。
 
-两条**触发型**入口（到条件就得先读，不是"按需"）：
+三条**触发型**入口（到条件就得先读，不是"按需"）：
 
 - **收到新的 CTP 发布包压缩包** → 先读 [third_party/ctp/VENDORED.md](third_party/ctp/VENDORED.md) 的「升级纪律」，再跑 `scripts/vendor_ctp.py --sync/--check`
 - **派审查 / 验证 verifier 前** → 先读 [docs/agents/verifier-prompt.md](docs/agents/verifier-prompt.md)（可复制 prompt 骨架 + 派发前 checklist；别照全局技能的通用提示临场写）
-- **Issue 载体 / 分诊标签 / 域文档** → [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)、[triage-labels.md](docs/agents/triage-labels.md)、[domain.md](docs/agents/domain.md)（域文档消费约定 + ADR 现行规则）
+- **开票 / 打标签 / 动领域术语或 ADR 前** → [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)（`gh` 与阻塞边）、[triage-labels.md](docs/agents/triage-labels.md)（拍板闭环）、[domain.md](docs/agents/domain.md)（域文档消费约定 + ADR 现行规则）；工程技能（mattpocock skills，全局装在 `~/.agents/skills/`）的链路与升级节奏见 [docs/agents/dev-loop.md](docs/agents/dev-loop.md)

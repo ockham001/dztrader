@@ -13,7 +13,7 @@
 | 仓库根 [PRODUCT.md](../PRODUCT.md) | **产品真值与产品原则的唯一来源**（用户 / 场景 / 定位 / 约束 / 品牌承诺）。**不重复架构**——硬门禁指向根 `AGENTS.md`，帧协议指向 `frame_contracts/`，决策指向 `adr/` |
 | 仓库根 [DESIGN.md](../DESIGN.md) | **视觉系统的唯一来源**（色 / 字阶 / 间距 / 圆角 / 组件 / 具名规则），机器可读 token 在 YAML frontmatter，扩展在 `.impeccable/design.json`。实现真相源仍是 `apps/webui/frontend/src/assets/css/design-tokens.css` 与 `theme.css`，二者冲突以 token 文件为准 |
 | 仓库根 `README.md` | 构建/运行/部署指南 |
-| 仓库根 [GLOSSARY.md](../GLOSSARY.md) | **领域术语表**（`domain-modeling` 随改随更）；输出里出现领域概念时用这里定义的词 |
+| 仓库根 [GLOSSARY.md](../GLOSSARY.md) | **领域术语表**（`domain-modeling` 随改随更；用法见 [agents/domain.md](agents/domain.md)） |
 | [third_party/ctp/VENDORED.md](../third_party/ctp/VENDORED.md) | CTP 发布包 vendored 与升级流程（`scripts/vendor_ctp.py --sync/--check`）。**收到新的 CTP 发布包压缩包时，先读此文件的「升级纪律」再动手** |
 
 ## 架构参考（蓝图级，方向性）
