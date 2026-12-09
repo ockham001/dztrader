@@ -59,7 +59,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   const accounts = ref<string[]>([])
   /** 在线（Ready）账户集合（信封 online_accounts；仅用于展示与推导全集，不是筛选上限） */
   const onlineAccounts = ref<string[]>([])
-  /** 用户选中的账户（默认全选；空 Set 且未改过筛选 = 全部已登记账户） */
+  /** 用户选中的账户（默认全选；空 Set 且未改过筛选 = 全部在线账户） */
   const accountFilter = ref<Set<string>>(new Set())
   /** 当前交易日（信封 trading_day；持仓行 date 是各账户锚点日，两者不同） */
   const tradingDay = ref<string | null>(null)
@@ -127,7 +127,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
     return [...dates].sort()
   })
 
-  /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部已登记账户） */
+  /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部在线账户） */
   function accountsParam(): string[] | undefined {
     if (allAccountsSelected.value) return undefined
     return effectiveAccounts.value

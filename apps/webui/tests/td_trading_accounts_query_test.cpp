@@ -4,7 +4,7 @@
  *        ADR 0045/0046）。
  *
  * 测试准则（docs/unit-test-standard.md）：断言外部可观察行为——响应信封、行 JSON、
- * 账户范围（含离线）、锚点日与「无记录占位行」、`accounts` 过滤、不分页语义、降级 reason 码。
+ * 账户范围（只在线账户）、锚点日与「无记录占位行」、`accounts` 过滤、不分页语义、降级 reason 码。
  * 不断言 SQL 文本与私有成员。
  *
  * 库形态用**真 schema**（`tdstore::ensure_trade_db` 建库）：测试若与 schema 漂移
@@ -346,6 +346,13 @@ TEST_F(TdTradingAccountsQueryTest, EmptyItemsWhenNoOnlineAccounts) {
     EXPECT_TRUE(body["online_accounts"].empty());
     EXPECT_TRUE(body["items"].empty());
     EXPECT_TRUE(body["next_cursor"].is_null());
+}
+
+TEST_F(TdTradingAccountsQueryTest, EmptyOnlineSetStillDegradesWhenDatabaseMissing) {
+    // 不建库，且无在线账户：仍要探测交易库可用性——「库不可读」不能冒充「没有数据」。
+    const auto body = run(/*raw=*/{}, /*online=*/{}, "20261009");
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
 }
 
 TEST_F(TdTradingAccountsQueryTest, DegradesWithNotFoundWhenDatabaseMissing) {

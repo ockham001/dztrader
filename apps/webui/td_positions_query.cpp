@@ -124,38 +124,27 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     const std::vector<std::string> scope_accounts =
         td_scope_accounts(params.accounts, online_accounts);
 
-    // 无在线账户：空列表语义（不是错误），但仍先校验游标（作用域 = 端点 + accounts + 空
-    // 锚点集合；非法/作用域不符一律 400，契约 rest §2.9.2），再探测交易库可用性——
-    // 「库不可读」与「没有数据」是不同事实（契约 rest §2.9.8）。
-    if (scope_accounts.empty()) {
-        if (!params.cursor.empty()) {
-            const uint64_t empty_scope =
-                td_cursor_scope(kPositionsEndpoint, params.accounts, /*anchor_scope=*/"");
-            const std::optional<std::string> coord = td_decode_cursor(params.cursor, empty_scope);
-            if (!coord.has_value() || !decode_positions_coord(*coord).has_value()) {
-                return std::nullopt;
-            }
+    // 锚点日（ADR 0046：positions / trading_accounts 两张快照表 MAX(date)）。无在线账户时
+    // 锚点集合必为空（无账户可查），因此不必开库；否则先开只读连接取锚点日——它同时是
+    // 游标作用域的输入（见下）。
+    std::map<std::string, std::string> anchors;
+    std::optional<TdReadConnection> conn;
+    if (!scope_accounts.empty()) {
+        // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，与统计重算共用。
+        conn.emplace(TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_));
+        if (!conn->connected()) {
+            return td_degraded_body(conn->reason());
         }
-        return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
+        bool anchors_ok = true;
+        anchors = td_account_anchor_days(conn->handle(), scope_accounts, &anchors_ok);
+        if (!anchors_ok) {
+            return td_degraded_body(kTdReasonQueryFailed);
+        }
     }
 
-    // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，与统计重算共用。
-    TdReadConnection conn = TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_);
-    if (!conn.connected()) {
-        return td_degraded_body(conn.reason());
-    }
-    sqlite3* db = conn.handle();
-
-    // 锚点日（ADR 0046：positions / trading_accounts 两张快照表 MAX(date)）。
-    bool anchors_ok = true;
-    const std::map<std::string, std::string> anchors =
-        td_account_anchor_days(db, scope_accounts, &anchors_ok);
-    if (!anchors_ok) {
-        return td_degraded_body(kTdReasonQueryFailed);
-    }
-
-    // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 各账户锚点日集合。
-    // 校验在「空列表」早退之前——作用域不符/非法游标一律 400，不静默返回空页。
+    // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 各账户锚点日集合。校验在「空列表」
+    // 早退之前，且空 / 非空两条路径共用同一份实现（无在线账户时锚点集合为空，作用域同样
+    // 可确定）——作用域不符/非法游标一律 400，不静默返回空页。
     const std::string scope_token = anchor_scope_token(anchors, scope_accounts);
     const uint64_t scope = td_cursor_scope(kPositionsEndpoint, params.accounts, scope_token);
     std::optional<PositionsCursor> cursor;
@@ -170,11 +159,19 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         }
     }
 
+    // 无在线账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
+    // 「没有数据」是不同事实（契约 rest §2.9.8）。
+    if (scope_accounts.empty()) {
+        return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
+    }
+
     // 无锚点日：空列表语义（不是错误）。
     if (anchors.empty()) {
         body["items"] = nlohmann::json::array();
         return body;
     }
+
+    sqlite3* db = conn->handle();
 
     // 主查询：按账户逐个锚点日取行（行 `date` 必须等于该账户自己的锚点日）。
     // 交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段）；

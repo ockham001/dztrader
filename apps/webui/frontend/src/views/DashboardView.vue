@@ -202,7 +202,7 @@ function isPositionAccountSelected(account: string): boolean {
   return positionsStore.accountFilter.has(account)
 }
 
-/** 唯一生效账户时禁用取消：空筛选在契约里 = 全部已登记账户（rest §2.9.2），会显示更多数据 */
+/** 唯一生效账户时禁用取消：空筛选在契约里 = 全部在线账户（rest §2.9.2），会显示更多数据 */
 function isLastPositionAccount(account: string): boolean {
   const effective = positionsStore.effectiveAccounts
   return effective.length === 1 && effective[0] === account
@@ -769,7 +769,7 @@ onUnmounted(() => {
                        「在线集合非空、账户全集尚未重建」的中间窗口渲染出一个空的选项列表。
                        那类中间窗口处于 `loading` 态（面板显示「加载中...」），因此不会与
                        面板的空态文案同时出现、不构成同一事实的相反说法。 -->
-                  <p v-if="positionsStore.accounts.length === 0" class="dashboard-pos-filter__empty">暂无已登记账户</p>
+                  <p v-if="positionsStore.accounts.length === 0" class="dashboard-pos-filter__empty">暂无在线账户</p>
                   <div v-else data-test="position-account-filter" class="dashboard-pos-filter__list">
                     <label v-for="account in positionsStore.accounts" :key="account" class="ds-check">
                       <input
@@ -840,7 +840,7 @@ onUnmounted(() => {
                 实时视图确实没有可展示的账户。与未知条同位置、同中性色——它不是故障，只是
                 账户未登录；措辞必须区分于「持仓未知」（排查网关）与「暂无持仓」（空仓）。 -->
           <div
-            v-if="positionPanelState === 'no-online-accounts'"
+            v-if="positionPanelState === 'no-online-accounts' && positionsStore.rows.length === 0"
             class="dashboard-pos-unknown"
             role="status"
             data-test="position-no-online-banner"
@@ -917,7 +917,7 @@ onUnmounted(() => {
                     >下单</button>
                   </td>
                 </tr>
-                <!-- 空态：五态互斥（#358）——降级 / 加载中 / 加载失败 / 持仓未知 / 暂无持仓。
+                <!-- 空态：六态互斥（#358/#736）——降级 / 加载中 / 加载失败 / 无在线账户 / 持仓未知 / 暂无持仓。
                      原先 `v-if="!loading"` 把「加载中」分支变成死代码（tbody 空白），
                      且 error 态因 initialized 在 finally 里置 true 而落到「暂无持仓」——
                      两处都是把「无法确认」说成「没有」。状态判定统一由 tdPanelState 给出。 -->
@@ -974,7 +974,7 @@ onUnmounted(() => {
             </div>
             <!-- 「无在线账户」提示条（#736 / ADR 0079 决策 1/2）：与持仓面板同口径 -->
             <div
-              v-if="fundPanelState === 'no-online-accounts'"
+              v-if="fundPanelState === 'no-online-accounts' && fundsStore.rows.length === 0"
               class="dashboard-fund-unknown"
               role="status"
               data-test="fund-no-online-banner"
@@ -1048,7 +1048,7 @@ onUnmounted(() => {
                       </button>
                     </td>
                   </tr>
-                  <!-- 空态：五态互斥（#358）——降级 / 加载中 / 加载失败 / 资金未知 / 暂无资金数据。
+                  <!-- 空态：六态互斥（#358/#736）——降级 / 加载中 / 加载失败 / 无在线账户 / 资金未知 / 暂无资金数据。
                        原先分两条规则（`!loading` 一条 + 兜底一条），语义正确但文案来源两处；
                        统一由 tdPanelState 给出，与持仓面板同一判定逻辑（契约 webui-ws §5 第 13 条）。 -->
                   <tr v-if="fundsStore.rows.length === 0">
@@ -1109,7 +1109,7 @@ onUnmounted(() => {
             </div>
             <!-- 「无在线账户」提示条（#736 / ADR 0079 决策 1/2）：与持仓/资金面板同口径 -->
             <div
-              v-if="orderPanelState === 'no-online-accounts'"
+              v-if="orderPanelState === 'no-online-accounts' && ordersStore.rows.length === 0"
               class="dashboard-pos-unknown"
               role="status"
               data-test="orders-no-online-banner"
@@ -1179,7 +1179,7 @@ onUnmounted(() => {
                       >撤单</button>
                     </td>
                   </tr>
-                  <!-- 空态：五态互斥（降级 / 加载中 / 加载失败 / 委托未知 / 暂无委托），
+                  <!-- 空态：六态互斥（降级 / 加载中 / 加载失败 / 无在线账户 / 委托未知 / 暂无委托），
                        与持仓/资金面板同一判定逻辑；不显示假数据（#530 M2）。 -->
                   <tr v-if="visibleOrderRows.length === 0">
                     <td :colspan="canCancel ? 10 : 9" class="cell-muted cell-center" data-test="orders-empty">

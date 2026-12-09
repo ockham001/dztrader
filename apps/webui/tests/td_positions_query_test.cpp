@@ -220,6 +220,22 @@ TEST_F(TdPositionsQueryTest, NoAccountsAtAllIsEmptyListNotDegraded) {
     EXPECT_TRUE(body->at("next_cursor").is_null());
 }
 
+TEST_F(TdPositionsQueryTest, EmptyOnlineSetWithMalformedCursorIsRejected) {
+    create_db();
+    // 无在线账户 ≠ 跳过参数校验：非法 / 作用域不符的游标仍必须 400（契约 rest §2.9.2），
+    // 不得静默返回空页。
+    EXPECT_FALSE(run({{"cursor", "not-a-valid-cursor"}}, /*online=*/{}).has_value());
+}
+
+TEST_F(TdPositionsQueryTest, EmptyOnlineSetStillDegradesWhenDatabaseMissing) {
+    // 不建库，且无在线账户：仍要探测交易库可用性——「库不可读」不能冒充「没有数据」
+    // （契约 rest §2.9.8）。
+    const auto body = run({}, /*online=*/{});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_FALSE(body->at("available").get<bool>());
+    EXPECT_EQ(body->at("reason").get<std::string>(), "not_found");
+}
+
 TEST_F(TdPositionsQueryTest, AccountsFilterNarrowsOnlineSet) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});

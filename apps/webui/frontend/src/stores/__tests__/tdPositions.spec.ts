@@ -350,7 +350,7 @@ describe('useTdPositionsStore · 账户筛选（契约 webui-ws §5 第 11 条�
     expect(store.effectiveAccounts).toEqual(['acc_b'])
   })
 
-  it('全选恢复：省略 accounts 参数（契约缺省 = 全部已登记账户）', async () => {
+  it('全选恢复：省略 accounts 参数（契约缺省 = 全部在线账户）', async () => {
     const store = await initialized()
 
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(

@@ -135,8 +135,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | GET `/api/td/orders` | 当日委托列表（在线账户 + 当前交易日，游标分页） | 直查交易库（§3） |
 | GET `/api/td/trades` | 当日成交列表（在线账户 + 当前交易日，游标分页） | 直查交易库 |
-| GET `/api/td/positions` | 持仓列表（全部已登记账户，各账户锚点日，游标分页） | 直查交易库 |
-| GET `/api/td/trading_accounts` | 资金列表（全部已登记账户，各账户锚点日，不分页） | 直查交易库 |
+| GET `/api/td/positions` | 持仓列表（在线账户，各账户锚点日，游标分页） | 直查交易库 |
+| GET `/api/td/trading_accounts` | 资金列表（在线账户，各账户锚点日，不分页） | 直查交易库 |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
@@ -204,7 +204,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 分页**禁止 OFFSET 深翻页**；各端点的游标坐标固定如下：
   - 委托 / 成交：坐标 = 与 sort_key 同源的 (排序时间, 业务唯一键) 降序；下一页从该坐标**之后**（排序更旧）继续。
   - 持仓：坐标 = (account_id, instrument_id, direction) 升序元组，下一页从该元组之后继续。`direction` 的实际排序序是**存储文本序**（`positions.direction` 为 TEXT 列）：`Short("-1") < Unknown("-128") < Net("0") < Long("1")`——注意它与枚举数值序（Unknown(-128) < Short(-1) < Net(0) < Long(1)）不同，`"-128"` 在字典序上大于 `"-1"`。游标比较与 `ORDER BY` 使用同一序，因此分页仍然无重复、无遗漏；读端不得假定 direction 的排序等于枚举数值序。
-  - 资金（trading_accounts）：不适用 cursor——不分页，返回全部已登记账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。
+  - 资金（trading_accounts）：不适用 cursor——不分页，返回全部在线（Ready）账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。
 - 同一记录在翻页过程中不得重复或遗漏；翻页期间新写入的委托/成交只会出现在首页之前，不影响已取页面。
 
 #### 2.9.3 委托行与成交行
