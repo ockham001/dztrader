@@ -96,7 +96,8 @@ enum class TdSchemaProbeOutcome : std::uint8_t {
 /// `PRAGMA user_version` 探测（**读 / 写路径共用的唯一实现**）。
 ///
 /// @param db 已打开（只读或可写）的连接
-/// @param expected_version 期望版本（交易库 / 行情库各自的只读版本常量）
+/// @param expected_version 期望版本（交易库 `kTdOrdersReadSchemaVersion` / 行情库建库版本常量
+///        `marketstore::kMarketSchemaVersion`）
 /// @param error_code `Failed` 时写入 `sqlite3_extended_errcode(db)`
 /// @return 探测结局；`Failed` 时调用方按库的原因码集合兜底
 TdSchemaProbeOutcome td_probe_schema_version(sqlite3* db, int expected_version, int* error_code);
