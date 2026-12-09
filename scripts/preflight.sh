@@ -637,11 +637,12 @@ check_stale_worktrees() {
 }
 
 check_adr_immutable() {
-    # ADR 不可变性（#687）：AGENTS §三「ADR」写明「一经 Accepted 不修改」，但这条规则到
+    # ADR 不可变性（#687）：`docs/agents/domain.md`「本仓 ADR 规则」写明「一经 Accepted 不
+    # 修改」（入口在 AGENTS §三「ADR」），但这条规则到
     # #687 之前没有任何机械守卫——#682 实测把 ADR 0077 的 Decision 3 正文从「7 处未接入」
     # 改写成「8 处已接入」，靠 Standards 轴审查才发现，之后才按仓内先例还原原文、把变更
     # 移入文末 `## Amend (#682)`。
-    # 判据是机械的：按二级标题切段，只有 Status 段不检查（AGENTS 要求 Supersedes 引用写在
+    # 判据是机械的：按二级标题切段，只有 Status 段不检查（ADR 规则要求 Supersedes 引用写在
     # 那里），其余段（含已存在的 Amend/修订 段）**只拦删除行**，纯追加放行——文末新增
     # `## Amend (#<issue>)` 因此天然放行，但改旧的 Amend 同样会红。不判「是不是错别字」——
     # 那需要语义理解，必然误判（#535 的 check_flow.py 误拦 79% 后撤回）。错别字修正走

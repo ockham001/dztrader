@@ -13,6 +13,8 @@
 | 仓库根 [PRODUCT.md](../PRODUCT.md) | **产品真值与产品原则的唯一来源**（用户 / 场景 / 定位 / 约束 / 品牌承诺）。**不重复架构**——硬门禁指向根 `AGENTS.md`，帧协议指向 `frame_contracts/`，决策指向 `adr/` |
 | 仓库根 [DESIGN.md](../DESIGN.md) | **视觉系统的唯一来源**（色 / 字阶 / 间距 / 圆角 / 组件 / 具名规则），机器可读 token 在 YAML frontmatter，扩展在 `.impeccable/design.json`。实现真相源仍是 `apps/webui/frontend/src/assets/css/design-tokens.css` 与 `theme.css`，二者冲突以 token 文件为准 |
 | 仓库根 `README.md` | 构建/运行/部署指南 |
+| 仓库根 [GLOSSARY.md](../GLOSSARY.md) | **领域术语表**（`domain-modeling` 随改随更；用法见 [agents/domain.md](agents/domain.md)） |
+| [third_party/ctp/VENDORED.md](../third_party/ctp/VENDORED.md) | CTP 发布包 vendored 与升级流程（`scripts/vendor_ctp.py --sync/--check`）。**收到新的 CTP 发布包压缩包时，先读此文件的「升级纪律」再动手** |
 
 ## 架构参考（蓝图级，方向性）
 
@@ -35,7 +37,7 @@
 | [agents/triage-labels.md](agents/triage-labels.md) | 分诊五标签的角色↔实际标签映射，以及「拍板闭环」（`ready-for-agent` 的前置条件与 `## 拍板记录` 模板） |
 | [agents/domain.md](agents/domain.md) | 域文档规则：技能的域文档消费约定 + 本仓 ADR 现行模板与编号规则 |
 | [agents/ticket-closeout.md](agents/ticket-closeout.md) | 每票收尾流程：冻结审查 / 门禁 / push scope / PR 与合并 / CI 等待 / 关 issue / 清理与工作区交还 |
-| [agents/verifier-prompt.md](agents/verifier-prompt.md) | verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序；顶部有「派发前 checklist」（DSH 用 fresh `subagent` 非 fork、五份必带标准源、验证轮一个 verifier 覆盖两轴） |
+| [agents/verifier-prompt.md](agents/verifier-prompt.md) | **派审查/验证 verifier 前必读**（触发型，不是按需）：verifier prompt 骨架：Standards / Spec / 只读验证三个可复制块、按 diff 规模选档、成本封套、为什么必须写步骤序；顶部有「派发前 checklist」（DSH 用 fresh `subagent` 非 fork、五份必带标准源、验证轮一个 verifier 覆盖两轴） |
 | [agents/flaky-tests.md](agents/flaky-tests.md) | CI flaky 测试登记表与处置规则（rerun 绿即登记、二次复发开 bug 票、修复优先 poll-with-timeout 而非放大 sleep） |
 | [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动 / 数值断言口径 §2.9），每类附本波实例 |
 | [agents/retro-evidence.md](agents/retro-evidence.md) | 复盘取证：本项目 DSH 会话日志位置、事件格式、按票号映射会话与提取命令 |

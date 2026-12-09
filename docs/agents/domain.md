@@ -17,9 +17,15 @@
 
 ## 本仓 ADR 规则（覆盖技能默认格式）
 
-- 格式与摆放：`docs/adr/NNNN-<slug>.md`，模板 = Status / Context / Decision / Consequences（+ 需要时的 Supersedes）；决策 20 行内讲清，Decision 必须写明**为什么不用另一个方案**
-- **编号只增不回收**；一经 Accepted 不修改——推翻写新 ADR，旧 ADR 加 Supersedes 引用
-- **不引用本地归档路径**：`docs/plans/`、`docs/specs/`、`docs/superpowers/` 不在版本控制内（公开仓库不可见），新 ADR 引用它们等于制造悬空链接
+**何时必须写**：判据（三条触发条件）只在根 [AGENTS.md](../../AGENTS.md) §三「ADR」维护，此处不抄副本。
+
+**写法**：`docs/adr/NNNN-<slug>.md`，编号**只增不回收**。模板 = Status / Context / Decision / Consequences（+ 需要时的 Supersedes 段，结构参考 0002、0003）。Decision 必须写明**为什么不用另一个方案**；20 行内讲清，超过说明决策不聚焦。
+
+**约束**：一经 **Accepted 不修改** —— 推翻写新 ADR，旧 ADR 加 Supersedes 引用；契约重编号的 old→new 映射见 ADR 0003。历史文档（`docs/specs/`、`docs/plans/`）不改。**唯一例外**：修正失效链接指向与错别字（随提交说明，不改决策内容）。
+
+**机械守卫（#687）**：`preflight` 的 `adr immutability` 步（`scripts/check_adr_immutable.py`）对 base 上已存在的 `docs/adr/NNNN-*.md` 按二级标题切段——只有 `Status` 段不检查（Supersedes 引用写在那里），其余段**只拦删除行**，纯追加放行；文末**新增** `## Amend (#<issue>)` 属纯追加故放行，改**已存在的** Amend 段中的行同样会红。判据与豁免（文件内 `<!-- adr-immutable-exempt: <理由> -->` / `--allow-text-only`）只维护在脚本的模块注释里，本文件不抄副本。变更一律写进文末新的 `## Amend (#<issue>)` 段（先例：ADR 0006 / 0051 / 0077 用 `## Amend`，0010 用 `## 修订`，两种形态都按「文末新段」处理）。
+
+**不引用本地归档路径**：`docs/plans/`、`docs/specs/`、`docs/superpowers/` 不在版本控制内（公开仓库不可见），新 ADR 引用它们等于制造悬空链接。
 
 ## 与 ADR 冲突时
 

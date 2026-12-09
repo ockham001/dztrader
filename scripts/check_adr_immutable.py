@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """check_adr_immutable.py — 已 Accepted 的 ADR 不可删改的机械守卫（#687）
 
-为什么需要：`AGENTS.md` §三「ADR」有一条硬约束——「一经 Accepted 不修改」，推翻要写新 ADR、
-旧 ADR 只加 Supersedes 引用；唯一例外是修正失效链接与错别字。这条约束在本票之前**没有任何
+为什么需要：`AGENTS.md` §三「ADR」只是入口——「一经 Accepted 不修改」的完整规则在
+`docs/agents/domain.md`「本仓 ADR 规则」：推翻要写新 ADR、旧 ADR 只加 Supersedes 引用；唯一例外是修正失效链接与错别字。这条约束在本票之前**没有任何
 机械守卫**（18 个 `scripts/check_*.py` 里没有 ADR 相关的），只能靠 review 人肉抓。#682 实测
 就违反了它：ADR 0077 的 Decision 3 正文被从「7 处未接入」改写成「8 处已接入」，Standards 轴
 审查才发现，之后按仓内先例（ADR 0006 / 0051 的 `## Amend` 段、ADR 0010 的 `## 修订` 段）
@@ -14,7 +14,7 @@
 
 | 段 | 允许的改动 |
 |---|---|
-| `## Status` | 不检查（Supersedes 引用写在这里，是 AGENTS 的显式要求） |
+| `## Status` | 不检查（Supersedes 引用写在这里，是 ADR 规则的显式要求） |
 | 其他段（含文首 `# 标题`、`## Amend` / `## 修订`） | **删除行 → 报错**；纯追加放行 |
 
 只认「删除行」不认「追加行」，这是票面拍板的取舍：删除意味着改变了原有决策的**表述**，追加
@@ -46,7 +46,7 @@
 **实测误报面**（#687 实施记录，口径 = 守卫实际看到的「PR base → squash commit」）：main 上
 最近 200 个 first-parent 提交里 14 个动过 docs/adr，其中 2 个会报红（14.3%）。两条都是把
 Consequences 里的一句话**改写**成更准确的表述（e249c60d 的 ADR 0075、f8184eef 的 ADR 0041）——
-按「删除行」判据它们确实是删行，属**真实拦截**而非误判：AGENTS 要求的正是把这类修订写进
+按「删除行」判据它们确实是删行，属**真实拦截**而非误判：ADR 规则要求的正是把这类修订写进
 Amend + 保留原文。所以这个比例是「历史上有多少 PR 需要按新纪律补 Amend」，不是规则的噪音。
 
 ## 离线降级
@@ -88,7 +88,7 @@ from pathlib import Path
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 
 ADR_DIR = "docs/adr"
-# ADR 文件名约定：NNNN-<slug>.md（AGENTS §三「ADR」：编号只增不回收）。
+# ADR 文件名约定：NNNN-<slug>.md（编号只增不回收；规则见 docs/agents/domain.md）。
 ADR_NAME_RE = re.compile(r"^\d{4}-[^/]+\.md$")
 HEADING_RE = re.compile(r"^##[ \t]+(.*?)[ \t]*$")
 FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
@@ -540,7 +540,7 @@ def run_selftest() -> int:
         case("decision-removal-flagged", 1, 'section="## Decision" removed_lines=1')
         restore()
 
-        # ② 只改 Status 段（Supersedes 引用是 AGENTS 的显式要求）→ 通过
+        # ② 只改 Status 段（Supersedes 引用是 ADR 规则的显式要求）→ 通过
         rewrite(
             lambda text: text.replace(
                 "Accepted\n", "Accepted\n\nSuperseded by ADR 0002.\n", 1
@@ -793,7 +793,7 @@ def build_parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(
         prog="check_adr_immutable.py",
         description=(
-            "已 Accepted 的 ADR 不可删改（AGENTS §三「ADR」的机械守卫）。"
+            "已 Accepted 的 ADR 不可删改（docs/agents/domain.md「本仓 ADR 规则」的机械守卫）。"
             "对 base 上已存在的 docs/adr/NNNN-*.md 按二级标题切段：只有 Status 段不检查，"
             "其余段（含已存在的 Amend/修订 段）「删除行 → 报错」，纯追加放行。"
         ),
