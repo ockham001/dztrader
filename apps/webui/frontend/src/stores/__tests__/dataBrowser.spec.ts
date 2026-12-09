@@ -27,8 +27,6 @@ const TABLE_INSTRUMENTS: DataBrowserTable = {
   name: 'instruments',
   label: '合约信息',
   deletable: true,
-  // 删除语义提示由注册表下发（契约 rest §2.11.2 可选字段；语义见 §2.11.5，#707）
-  delete_hint: '删除为尽力而为：td 下次全量同步会把这些合约写回',
   empty_hint: '合约字典为空——td 的 sync_instruments 未开启，登录后才会同步',
   columns: [
     { name: 'instrument_id', type: 'text', primary_key: true, not_null: true },
@@ -97,8 +95,6 @@ describe('useDataBrowserStore（#698 数据浏览器）', () => {
     expect(store.columns.map(column => column.name)).toEqual(['instrument_id', 'contract_size'])
     expect(store.columns[0].primary_key).toBe(true)
     expect(store.emptyHintText).toContain('sync_instruments')
-    // 删除语义提示来自注册表字段（契约 rest §2.11.2 的 delete_hint；#707）
-    expect(store.deleteHintText).toContain('td 下次全量同步')
     expect(dataBrowserApi.rows).toHaveBeenCalledTimes(1)
     expect(dataBrowserApi.rows).toHaveBeenCalledWith({
       table: 'instruments',

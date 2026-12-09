@@ -206,12 +206,8 @@ TEST_F(DataBrowserControllerTest, TablesReturnsFourTablesWithoutAvailableField) 
     ASSERT_TRUE(body["tables"][0].contains("columns"));
     EXPECT_FALSE(body["tables"][0]["columns"].empty());
     EXPECT_TRUE(body["tables"][0]["columns"][0]["primary_key"].get<bool>());
-    // #707：删除语义提示由注册表字段下发（契约 rest §2.11.2 / §2.11.5）——
-    // instruments 有值，其余三表为空/缺省（前端按字段渲染，零表名硬编码）。
-    ASSERT_TRUE(body["tables"][0].contains("delete_hint"));
-    EXPECT_EQ(body["tables"][0]["delete_hint"].get<std::string>(),
-              "删除为尽力而为：td 下次全量同步会把这些合约写回");
-    for (std::size_t i = 1; i < body["tables"].size(); ++i) {
+    // 本票 #734 已删除该字段，端点不得再下发（契约 §2.11.5 语义仍在，但不再有 UI 载体）。
+    for (std::size_t i = 0; i < body["tables"].size(); ++i) {
         EXPECT_FALSE(body["tables"][i].contains("delete_hint")) << body["tables"][i]["name"];
     }
 }

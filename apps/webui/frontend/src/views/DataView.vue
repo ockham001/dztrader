@@ -35,11 +35,23 @@
  *   「已选 n 行」+ 前 5 个主键 + 「等 n 项」；**不提供「不再提示」**——破坏性操作每次都确认；
  * - 确认后按钮进入 pending（禁用防重复提交），完成后关闭；失败按 `code` 展示真错误
  *   （500 delete_failed / 超时 / 网络 = 「结果未确认」，不得说成已删除、不得静默降级）；
- * - 删除语义提示**由注册表 `delete_hint` 字段驱动**（契约 §2.11.2；语义见 §2.11.5）：有值即在
- *   工具条下方持久显示（`instruments` 填「删除为尽力而为」文案、三张小节表缺省不显示），
- *   前端不按表名判定（#707）；
+ * - 删除确认框只展示**中性通用提示**（不承载逐表语义，也不声称「不可撤销」——对
+ *   `instruments` 不成立，td 下次全量同步会写回）；逐表语义仍是契约 rest §2.11.5 的事实，
+ *   但自 #734 起**不再有 UI 载体**（注册表 `delete_hint` 字段已删）；
  * - 删除成功后由 store 刷新当前查询（保留过滤与排序）并算好 `scrollToRow`，视图负责把
  *   视口定位到该行（删除前锚点行号由 scrollTop 换算，越界 clamp 在 store）。
+ *
+ * #734 增补（表格可横滚 + 列宽自适应 / 拖拽 / 持久化 / 重置）：
+ * - **表头 / 过滤行 / 数据行装进同一个横向滚动容器**（此前是三个兄弟节点，横向滚动时
+ *   表头不跟滚、列会错位）：三者同属 `.data-view__scroll`，列宽由
+ *   `composables/dataBrowserColumnWidths` 统一给出，逐列显式宽度保证三行对齐；
+ * - **首列（行选择列）横向冻结**：表头/过滤行原生 sticky `left: 0`，数据行（在
+ *   RecycleScroller 子树里，sticky 会被祖先 overflow 截断）用 `--data-view-scroll-x`
+ *   反向平移；三行都带同一固定宽度的选择列；
+ * - **列宽自适应**：默认宽度按列类型 + 表头文本 + 主键徽标推算（见 composable 注释），
+ *   拖动表头右边界可改宽，按「表名 + 列名」持久化到 localStorage（刷新后保持）；
+ * - **重置列宽**：工具条入口清掉当前表的本地覆盖、回到默认自适应；
+ * - 竖向滚动仍由 `RecycleScroller` 承担（item-size 36 不变、handleScroll 逻辑不碰）。
  *
  * 为什么用 `scroll` + 150ms 防抖，而不用 RecycleScroller 的 `scroll-start`/`scroll-end`：
  * vue-virtual-scroller 3.x 的这两个事件在「可见区到达列表首/尾」时触发（不是指针松手时），
@@ -52,6 +64,11 @@ import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import {
+  COLUMN_MAX_WIDTH,
+  COLUMN_MIN_WIDTH,
+  useDataBrowserColumnWidths,
+} from '@/composables/dataBrowserColumnWidths'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import type {
@@ -126,6 +143,35 @@ interface ScrollableScroller {
 
 const store = useDataBrowserStore()
 const auth = useAuthStore()
+
+/**
+ * 列宽（#734）：默认自适应 + 拖拽覆盖 + 「表名 + 列名」localStorage 持久化。
+ * 表名 / 列清单都来自 store（注册表驱动），换表后宽度自动按新表的列元数据重算。
+ */
+const {
+  widthOf: columnWidth,
+  columnWidthStyle,
+  hasOverrides: hasColumnWidthOverrides,
+  isResizing: isColumnResizing,
+  startResize: startColumnResize,
+  nudgeWidth: nudgeColumnWidth,
+  resetColumnWidths,
+  dispose: disposeColumnWidths,
+} = useDataBrowserColumnWidths({ tableName: computed(() => store.selectedTableName) })
+
+/**
+ * 横向滚动容器引用：换表时把 scrollLeft 与 `--data-view-scroll-x` 一起清零——
+ * 否则从宽表横滚到中间后切窄表，浏览器不保证补发 scroll 事件，数据行冻结列会残留旧偏移。
+ */
+const gridScrollRef = ref<HTMLElement | null>(null)
+
+/** 切表后横向滚动位置归零（含冻结列反向平移变量），与 store 的 offset 归零语义一致 */
+function resetGridScroll(): void {
+  const element = gridScrollRef.value
+  if (element === null) return
+  element.scrollLeft = 0
+  element.style.setProperty('--data-view-scroll-x', '0px')
+}
 
 /** 删除入口仅 admin 可用（契约 rest §4；服务端 403 是权威兜底） */
 const canDelete = computed<boolean>(() => auth.isAdmin)
@@ -281,6 +327,21 @@ function offsetAtScrollTop(scrollTop: number): number {
   return Math.max(0, Math.min(total - 1, Math.floor(scrollTop / ROW_HEIGHT)))
 }
 
+/**
+ * 横向滚动（#734）：把 scrollLeft 写进 CSS 变量，供数据行的冻结首列做反向平移。
+ *
+ * 为什么数据行首列不能用原生 sticky：数据行在 RecycleScroller 的 item-view 里，
+ * 而 `.vue-recycle-scroller`（overflow-y: auto）与 item-wrapper（overflow: hidden）都是
+ * 「滚动容器」，sticky 会相对它们定位（它们不横向滚动）→ 冻结列会跟着内容一起跑。
+ * 因此数据行改为 `transform: translateX(var(--data-view-scroll-x))` 反向抵消内容位移；
+ * 表头 / 过滤行不在虚拟滚动子树内，仍用原生 sticky（无 JS 逐帧开销）。
+ * 直接写 DOM 样式属性而不是每帧触发响应式重渲染——滚动热路径上不产生 Vue 更新。
+ */
+function handleGridScroll(event: Event): void {
+  const element = event.target as HTMLElement | null
+  if (element) element.style.setProperty('--data-view-scroll-x', `${element.scrollLeft}px`)
+}
+
 /** 滚动事件（拖拽/滚轮都会来）：只重置 150ms 计时器，**停顿后**才发一次请求 */
 function handleScroll(event: Event): void {
   const element = (event.target ?? event.currentTarget) as HTMLElement | null
@@ -355,6 +416,7 @@ async function confirmDelete(): Promise<void> {
 function handleTableChange(value: string | number): void {
   cancelScrollIdle()
   cancelAllFilterTimers()
+  resetGridScroll()
   void store.selectTable(String(value))
 }
 
@@ -526,11 +588,12 @@ onMounted(() => { void store.init() })
 onBeforeUnmount(() => {
   cancelScrollIdle()
   cancelAllFilterTimers()
+  disposeColumnWidths()
 })
 </script>
 
 <template>
-  <div class="data-view">
+  <div class="data-view" :class="{ 'data-view--resizing': isColumnResizing }">
     <div class="page-header data-view__header">
       <div class="data-view__heading">
         <h1 class="data-view__title">数据管理</h1>
@@ -636,24 +699,21 @@ onBeforeUnmount(() => {
           <Icon v-else name="Delete" :size="14" />
           {{ store.deletePending ? '删除中…' : '删除所选' }}
         </button>
+        <!-- 重置列宽（#734）：清掉当前表的本地覆盖、回到默认自适应；无覆盖时禁用 -->
+        <button
+          class="ds-btn ds-btn--secondary ds-btn--sm"
+          type="button"
+          data-test="data-reset-column-widths"
+          :disabled="!hasColumnWidthOverrides"
+          title="清空当前表的列宽调整，恢复按类型/表头自适应"
+          @click="resetColumnWidths"
+        >重置列宽</button>
         <!-- 非 admin 的原因文案必须是**可见文本**，不能只靠 title 属性（契约 rest §4） -->
         <span
           v-if="!canDelete"
           class="data-view__admin-hint"
           data-test="data-delete-admin-hint"
         >仅管理员可删除行</span>
-      </div>
-
-      <!-- 删除语义提示：注册表 `delete_hint` 字段驱动（契约 rest §2.11.2；语义见 §2.11.5），
-           缺省不显示——前端不按表名判定（#707） -->
-      <div
-        v-if="store.deleteHintText"
-        class="data-view__delete-hint"
-        role="note"
-        data-test="data-delete-hint"
-      >
-        <Icon name="Tips" :size="14" />
-        <span>{{ store.deleteHintText }}</span>
       </div>
 
       <div
@@ -663,145 +723,187 @@ onBeforeUnmount(() => {
         data-test="data-rows-error"
       >{{ store.rowsError }}</div>
 
-      <!-- 列由 API 列元数据顺序渲染：不过滤、不重排（契约 rest §2.11.2）。
-           首列是选择列占位（固定宽），保证表头/过滤行/数据行三行对齐 -->
-      <div class="data-view__columns" data-test="data-columns">
-        <div class="data-view__select-cell" aria-hidden="true"></div>
-        <span
-          v-for="column in store.columns"
-          :key="column.name"
-          class="data-view__cell data-view__cell--head"
-          :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-          role="button"
-          tabindex="0"
-          :data-test="`data-sort-${column.name}`"
-          title="点击排序：升序 → 降序 → 默认"
-          @click="handleSort(column)"
-          @keydown.enter.prevent="handleSort(column)"
-          @keydown.space.prevent="handleSort(column)"
-        >{{ column.name }}
-          <span
-            class="data-view__sort"
-            data-test="data-sort-indicator"
-            aria-hidden="true"
-          >{{ sortIndicator(column) }}</span><span
-            v-if="column.primary_key"
-            class="data-view__pk"
-            data-test="data-column-pk"
-            title="主键"
-            aria-label="主键"
-          >主键</span></span>
-      </div>
-
-      <!-- 过滤行（#699）：每列一个运算符下拉 + 值输入框；与表头/数据行共用
-           `.data-view__cell` 保证列对齐（不另写一套列宽），行高不动 36px / 表头 32px -->
-      <div class="data-view__filters" data-test="data-filter-row">
-        <div class="data-view__select-cell" aria-hidden="true"></div>
-        <div
-          v-for="column in store.columns"
-          :key="column.name"
-          class="data-view__cell data-view__cell--filter"
-          :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-        >
-          <select
-            class="data-view__filter-select"
-            :data-test="`data-filter-op-${column.name}`"
-            :value="filterInputFor(column).op"
-            :aria-label="`${column.name} 过滤运算符`"
-            @change="handleOperatorChange(column, $event)"
-          >
-            <option
-              v-for="operator in operatorOptions(column)"
-              :key="operator.value"
-              :value="operator.value"
-            >{{ operator.label }}</option>
-          </select>
-
-          <!-- between：两个输入框；is_null 不渲染输入框（契约 rest §2.11.3） -->
-          <span v-if="filterInputFor(column).op === 'between'" class="data-view__filter-range">
-            <input
-              class="data-view__filter-input"
-              type="text"
-              inputmode="decimal"
-              placeholder="下限"
-              :data-test="`data-filter-low-${column.name}`"
-              :aria-label="`${column.name} 过滤下限`"
-              :value="filterInputFor(column).low"
-              @input="handleFilterFieldInput(column, 'low', $event)"
-              @keydown.enter.prevent="handleFilterCommitNow(column)"
+      <!-- #734：表头 / 过滤行 / 数据行装进**同一个横向滚动容器**（此前是三个兄弟节点，
+           横向滚动时表头不跟滚）。列宽由 columnWidthStyle(column) 显式给出，三行逐列对齐；
+           首列（选择列）sticky left:0，横向滚动时冻结。 -->
+      <div
+        ref="gridScrollRef"
+        class="data-view__scroll"
+        :class="{ 'data-view__scroll--compact': hasNoMatchingRows }"
+        data-test="data-grid-scroll"
+        @scroll="handleGridScroll"
+      >
+        <div class="data-view__grid">
+          <!-- 列由 API 列元数据顺序渲染：不过滤、不重排（契约 rest §2.11.2）。
+               首列是选择列占位（固定宽），保证表头/过滤行/数据行三行对齐 -->
+          <div class="data-view__columns" data-test="data-columns">
+            <div class="data-view__select-cell" aria-hidden="true"></div>
+            <!-- 表头单元格（#734 重构）：排序按钮与列宽手柄是**同级**，不再把
+                 role="button" 套在 role="separator" 外层（嵌套交互控件会破坏读屏语义） -->
+            <span
+              v-for="column in store.columns"
+              :key="column.name"
+              class="data-view__cell data-view__cell--head"
+              :class="{ 'data-view__cell--num': isNumericColumn(column) }"
+              :style="columnWidthStyle(column)"
             >
-            <input
-              class="data-view__filter-input"
-              type="text"
-              inputmode="decimal"
-              placeholder="上限"
-              :data-test="`data-filter-high-${column.name}`"
-              :aria-label="`${column.name} 过滤上限`"
-              :value="filterInputFor(column).high"
-              @input="handleFilterFieldInput(column, 'high', $event)"
-              @keydown.enter.prevent="handleFilterCommitNow(column)"
+              <span
+                class="data-view__head-button"
+                role="button"
+                tabindex="0"
+                :data-test="`data-sort-${column.name}`"
+                title="点击排序：升序 → 降序 → 默认"
+                @click="handleSort(column)"
+                @keydown.enter.prevent="handleSort(column)"
+                @keydown.space.prevent="handleSort(column)"
+              >{{ column.name }}
+                <span
+                  class="data-view__sort"
+                  data-test="data-sort-indicator"
+                  aria-hidden="true"
+                >{{ sortIndicator(column) }}</span><span
+                  v-if="column.primary_key"
+                  class="data-view__pk"
+                  data-test="data-column-pk"
+                  title="主键"
+                  aria-label="主键"
+                >主键</span></span><!-- #734 列宽拖拽手柄：绝对定位在表头右边界；mousedown 开始拖拽，
+                  ArrowLeft / ArrowRight 是拖拽的键盘等价入口（拖拽无键盘路径会被 a11y 审查拦），
+                  aria-valuenow 让读屏播报当前列宽（WAI-ARIA 对可聚焦 separator 的强制项） -->
+              <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：`role="separator"` 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft/Right -->
+              <span
+                class="data-view__resizer"
+                role="separator"
+                aria-orientation="vertical"
+                tabindex="0"
+                :aria-label="`调整 ${column.name} 列宽`"
+                :aria-valuenow="columnWidth(column)"
+                :aria-valuemin="COLUMN_MIN_WIDTH"
+                :aria-valuemax="COLUMN_MAX_WIDTH"
+                :data-test="`data-column-resize-${column.name}`"
+                @mousedown.prevent.stop="startColumnResize($event, column)"
+                @click.stop
+                @keydown.stop
+                @keydown.left.prevent="nudgeColumnWidth($event, column)"
+                @keydown.right.prevent="nudgeColumnWidth($event, column)"
+              ></span></span>
+          </div>
+
+          <!-- 过滤行（#699）：每列一个运算符下拉 + 值输入框；与表头/数据行共用
+               `.data-view__cell` 保证列对齐（不另写一套列宽），行高不动 36px / 表头 32px -->
+          <div class="data-view__filters" data-test="data-filter-row">
+            <div class="data-view__select-cell" aria-hidden="true"></div>
+            <div
+              v-for="column in store.columns"
+              :key="column.name"
+              class="data-view__cell data-view__cell--filter"
+              :class="{ 'data-view__cell--num': isNumericColumn(column) }"
+              :style="columnWidthStyle(column)"
             >
-          </span>
-          <input
-            v-else-if="filterInputFor(column).op !== 'is_null'"
-            class="data-view__filter-input"
-            type="text"
-            :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
-            placeholder="过滤"
-            :data-test="`data-filter-input-${column.name}`"
-            :aria-label="`${column.name} 过滤值`"
-            :value="filterInputFor(column).value"
-            @input="handleFilterFieldInput(column, 'value', $event)"
-            @keydown.enter.prevent="handleFilterCommitNow(column)"
-          >
+              <select
+                class="data-view__filter-select"
+                :data-test="`data-filter-op-${column.name}`"
+                :value="filterInputFor(column).op"
+                :aria-label="`${column.name} 过滤运算符`"
+                @change="handleOperatorChange(column, $event)"
+              >
+                <option
+                  v-for="operator in operatorOptions(column)"
+                  :key="operator.value"
+                  :value="operator.value"
+                >{{ operator.label }}</option>
+              </select>
+
+              <!-- between：两个输入框；is_null 不渲染输入框（契约 rest §2.11.3） -->
+              <span v-if="filterInputFor(column).op === 'between'" class="data-view__filter-range">
+                <input
+                  class="data-view__filter-input"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="下限"
+                  :data-test="`data-filter-low-${column.name}`"
+                  :aria-label="`${column.name} 过滤下限`"
+                  :value="filterInputFor(column).low"
+                  @input="handleFilterFieldInput(column, 'low', $event)"
+                  @keydown.enter.prevent="handleFilterCommitNow(column)"
+                >
+                <input
+                  class="data-view__filter-input"
+                  type="text"
+                  inputmode="decimal"
+                  placeholder="上限"
+                  :data-test="`data-filter-high-${column.name}`"
+                  :aria-label="`${column.name} 过滤上限`"
+                  :value="filterInputFor(column).high"
+                  @input="handleFilterFieldInput(column, 'high', $event)"
+                  @keydown.enter.prevent="handleFilterCommitNow(column)"
+                >
+              </span>
+              <input
+                v-else-if="filterInputFor(column).op !== 'is_null'"
+                class="data-view__filter-input"
+                type="text"
+                :inputmode="isNumericColumn(column) ? 'decimal' : undefined"
+                placeholder="过滤"
+                :data-test="`data-filter-input-${column.name}`"
+                :aria-label="`${column.name} 过滤值`"
+                :value="filterInputFor(column).value"
+                @input="handleFilterFieldInput(column, 'value', $event)"
+                @keydown.enter.prevent="handleFilterCommitNow(column)"
+              >
+            </div>
+          </div>
+
+          <!-- 数据区：竖向滚动仍由 RecycleScroller 承担（#734 不碰虚拟滚动与 item-size） -->
+          <div v-if="!hasNoMatchingRows" class="data-view__body">
+            <!-- items 长度 = total：总高映射数据库行号；未加载项由默认插槽渲染骨架 -->
+            <RecycleScroller
+              ref="scrollerRef"
+              class="data-view__scroller"
+              :items="store.rows"
+              :item-size="ROW_HEIGHT"
+              key-field="index"
+              @scroll="handleScroll"
+            >
+              <template #default="{ item }">
+                <div class="data-view__row" data-test="data-row" :data-row-index="item.index">
+                  <!-- 行选择（#700）：未加载的行（骨架）没有身份，不给复选框 -->
+                  <span class="data-view__select-cell">
+                    <input
+                      v-if="item.row !== null"
+                      type="checkbox"
+                      class="data-view__row-select"
+                      data-test="data-row-select"
+                      :checked="store.isRowSelected(item.row)"
+                      :aria-label="`选择第 ${item.index + 1} 行`"
+                      @change="handleRowSelect(item.row)"
+                    >
+                  </span>
+                  <span
+                    v-for="column in store.columns"
+                    :key="column.name"
+                    class="data-view__cell"
+                    :class="{ 'data-view__cell--num': isNumericColumn(column) }"
+                    :style="columnWidthStyle(column)"
+                    :title="item.row !== null ? formatCell(item.row[column.name]) : undefined"
+                  >
+                    <template v-if="item.row !== null">{{ formatCell(item.row[column.name]) }}</template>
+                    <span v-else class="data-view__skeleton" data-test="data-skeleton" aria-hidden="true"></span>
+                  </span>
+                </div>
+              </template>
+            </RecycleScroller>
+          </div>
         </div>
       </div>
 
-      <div class="data-view__body">
-        <!-- 有过滤且 0 行：不是「表为空」——保留表头/过滤行，提示调整条件而不是整页空态 -->
-        <div
-          v-if="hasNoMatchingRows"
-          class="data-view__status"
-          data-test="data-no-matches"
-        >无匹配行，调整过滤条件或点『清空过滤』</div>
-        <!-- items 长度 = total：总高映射数据库行号；未加载项由默认插槽渲染骨架 -->
-        <RecycleScroller
-          v-else
-          ref="scrollerRef"
-          class="data-view__scroller"
-          :items="store.rows"
-          :item-size="ROW_HEIGHT"
-          key-field="index"
-          @scroll="handleScroll"
-        >
-          <template #default="{ item }">
-            <div class="data-view__row" data-test="data-row" :data-row-index="item.index">
-              <!-- 行选择（#700）：未加载的行（骨架）没有身份，不给复选框 -->
-              <span class="data-view__select-cell">
-                <input
-                  v-if="item.row !== null"
-                  type="checkbox"
-                  class="data-view__row-select"
-                  data-test="data-row-select"
-                  :checked="store.isRowSelected(item.row)"
-                  :aria-label="`选择第 ${item.index + 1} 行`"
-                  @change="handleRowSelect(item.row)"
-                >
-              </span>
-              <span
-                v-for="column in store.columns"
-                :key="column.name"
-                class="data-view__cell"
-                :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-                :title="item.row !== null ? formatCell(item.row[column.name]) : undefined"
-              >
-                <template v-if="item.row !== null">{{ formatCell(item.row[column.name]) }}</template>
-                <span v-else class="data-view__skeleton" data-test="data-skeleton" aria-hidden="true"></span>
-              </span>
-            </div>
-          </template>
-        </RecycleScroller>
-      </div>
+      <!-- 有过滤且 0 行：不是「表为空」——保留表头/过滤行，提示调整条件而不是整页空态。
+           放在横向滚动容器之外：状态文案按视口居中，不被超宽列带出视野 -->
+      <div
+        v-if="hasNoMatchingRows"
+        class="data-view__status"
+        data-test="data-no-matches"
+      >无匹配行，调整过滤条件或点『清空过滤』</div>
     </div>
 
     <!-- 删除确认对话框（#700 / 契约 rest §2.11.4 + §4）：单行与多选共用同一入口；
@@ -834,17 +936,11 @@ onBeforeUnmount(() => {
           </p>
         </template>
 
-        <!-- 删除语义提示：有 `delete_hint` 用注册表文案（§2.11.5 语义）；缺省回落到
-             页面级通用提示——不承载任何逐表语义，新增可浏览表默认看到它（契约 rest §2.11.2） -->
-        <p
-          v-if="store.deleteHintText"
-          class="data-view__confirm-note"
-          data-test="data-delete-semantics"
-        >
-          {{ store.deleteHintText }}
-        </p>
-        <p v-else class="data-view__confirm-note" data-test="data-delete-semantics">
-          删除后不可撤销。
+        <!-- 中性通用提示（#734）：只提醒「直接改库、核对目标」，**不**声称不可撤销
+             （对 instruments 不成立，td 下次全量同步会写回），也**不**承载任何逐表语义
+             （逐表语义是契约 rest §2.11.5 的事实，但已无 UI 载体） -->
+        <p class="data-view__confirm-note" data-test="data-delete-note">
+          此操作直接修改行情库，请确认删除目标无误。
         </p>
       </div>
       <template #footer>
@@ -986,20 +1082,6 @@ onBeforeUnmount(() => {
   color: var(--text-tertiary);
 }
 
-/* 删除语义提示：注册表 `delete_hint` 字段驱动（契约 rest §2.11.2），缺省不渲染 */
-.data-view__delete-hint {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-  gap: var(--spacer-8);
-  padding: var(--spacer-8) var(--spacer-12);
-  border-bottom: 1px solid var(--border-neutral-l1);
-  background: var(--status-warning-surface-l1);
-  color: var(--status-warning-default);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-}
-
 /* 删除确认对话框内容（#700）：单行显示主键值；批量显示前 5 个 + 「等 n 项」 */
 .data-view__confirm {
   display: flex;
@@ -1064,14 +1146,50 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-/* 表头/过滤行/数据行共用同一组布局规则与单元格类：列宽对齐只靠这一份定义 */
+/* #734 横向滚动容器：表头 / 过滤行 / 数据行**同属这一个滚动上下文**，横滚时列始终对齐。
+   x 轴滚动由本容器承担；y 轴滚动仍由内部 RecycleScroller 负责（这里 overflow-y: hidden，
+   不再出现第二条竖向滚动条）。内容宽度由 `.data-view__grid` 的 max-content 决定：列宽是
+   显式 px，`instruments` 15 列自然超出视口产生横滚；窄表（如 2 列）用 min-width: 100%
+   撑满容器，不出现无意义的横滚条。 */
+.data-view__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 数据行冻结首列的反向平移量（#734）：CSS 给默认值 0，横向滚动时 handleGridScroll
+     把 scrollLeft 写进同一自定义属性（元素行内样式优先级更高）。默认值写在 CSS 里而不是
+     只靠 JS 注入，token 引用完整性门禁才能看到定义（否则是「悬空 token」）。 */
+  --data-view-scroll-x: 0;
+}
+
+/* 有过滤但 0 行：表头/过滤行照常渲染，但不占满整块高度（状态文案在容器外按视口居中） */
+.data-view__scroll--compact {
+  flex: 0 0 auto;
+}
+
+.data-view__grid {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+  height: 100%;
+}
+
+/* 列宽拖拽进行中：禁掉文本选择（拖拽手柄可能已被甩出表头），光标保持 col-resize */
+.data-view--resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* 表头/过滤行/数据行共用同一组布局规则与单元格类：列宽对齐只靠这一份定义。
+   左右内缩由首列选择列自己承担（见 .data-view__select-cell），否则横滚时冻结列
+   会相对视口漂移 12px。 */
 .data-view__columns,
 .data-view__filters,
 .data-view__row {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
-  padding: 0 var(--spacer-12);
   white-space: nowrap;
 }
 
@@ -1085,12 +1203,34 @@ onBeforeUnmount(() => {
   font-weight: var(--font-weight-medium);
 }
 
-/* 选择列（#700）：表头/过滤行/数据行三行都用同一固定宽度，保证其余列仍然对齐 */
+/* 选择列（#700 / #734）：表头/过滤行/数据行三行都用同一固定宽度（24px + 左侧 12px 内缩
+   = 36px），保证其余列仍然对齐。横向滚动时冻结在视口左侧——表头 / 过滤行用原生
+   `position: sticky`；数据行在 RecycleScroller 子树里（祖先 overflow 会截断 sticky），
+   改用 `--data-view-scroll-x` 反向平移，见 handleGridScroll。
+   背景必须是**不透明**的：列内容会从冻结列下方滚过，透明会让文字透出来。 */
 .data-view__select-cell {
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 24px;
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: 0 0 36px;
+  padding-left: var(--spacer-12);
+  background: var(--bg-base-default);
+}
+
+/* 数据行的冻结首列：RecycleScroller 的 item-wrapper / 自身 overflow 会让 sticky 失效，
+   改为把整列反向平移回视口左侧（横向滚动时由 handleGridScroll 更新变量）。 */
+.data-view__row .data-view__select-cell {
+  position: relative;
+  transform: translateX(var(--data-view-scroll-x));
+}
+
+/* 表头 / 过滤行的行底色是 bg-base-secondary，冻结列跟随（否则横滚时那两行露出一条白底） */
+.data-view__columns .data-view__select-cell,
+.data-view__filters .data-view__select-cell {
+  background: var(--bg-base-secondary);
 }
 
 .data-view__row-select {
@@ -1100,14 +1240,26 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-/* 表头可点排序（#699）：高度仍由 .data-view__columns 的 32px 决定，不在此改 */
+/* 表头可点排序（#699）：高度仍由 .data-view__columns 的 32px 决定，不在此改。
+   #734：相对定位给列宽拖拽手柄做锚点；role="button" 下移到内层排序按钮，
+   与外层的 role="separator" 手柄成为同级（避免嵌套交互控件）。 */
 .data-view__cell--head {
-  cursor: pointer;
+  position: relative;
   user-select: none;
 }
 
-.data-view__cell--head:hover,
-.data-view__cell--head:focus-visible {
+/* 排序按钮：撑满单元格（整格可点的既有行为不变），右侧留出拖拽手柄的 6px 命中区 */
+.data-view__head-button {
+  display: block;
+  overflow: hidden;
+  padding-right: var(--spacer-6);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.data-view__head-button:hover,
+.data-view__head-button:focus-visible {
   color: var(--text-secondary);
 }
 
@@ -1116,9 +1268,27 @@ onBeforeUnmount(() => {
   color: var(--text-secondary);
 }
 
+/* #734 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线。
+   宽度用 px 是布局尺寸（不属 token 红线覆盖的间距 / 圆角属性）。 */
+.data-view__resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  border-right: 1px solid transparent;
+}
+
+.data-view__resizer:hover,
+.data-view__resizer:focus-visible {
+  border-right-color: var(--border-neutral-l3);
+  background: var(--bg-overlay-l1);
+}
+
 /* 过滤行：与表头/数据行共用 flex 布局与 .data-view__cell 列宽，列对齐只靠这一份。
-   单元格内「运算符 + 值」纵向排列：instruments 有 15 列（每列约 94px），横排会把值
-   输入框挤到不可用；纵向排列后每列仍有整列宽度的输入框，between 的两端落在同一行。 */
+   单元格内「运算符 + 值」纵向排列：列宽 96–168px 时横排要同时塞下运算符与输入框，
+   between 还要两个输入框；纵向排列后输入框能用满整列宽度，between 的两端落在同一行。 */
 .data-view__filters {
   flex-shrink: 0;
   align-items: stretch;
@@ -1190,8 +1360,10 @@ onBeforeUnmount(() => {
   background: var(--bg-overlay-l1);
 }
 
+/* 列宽由 columnWidthStyle(column) 的行内 width 统一给出（表头/过滤行/数据行同源）：
+   不再参与 flex 分配——`flex: 1 1 120px` 会把 15 列压扁成每列 94px（#734 AC1 的根因）。 */
 .data-view__cell {
-  flex: 1 1 120px;
+  flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
