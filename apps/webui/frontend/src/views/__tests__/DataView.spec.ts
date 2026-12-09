@@ -1062,5 +1062,18 @@ describe('DataView（#698 数据管理页）', () => {
     expect(custom.exists()).toBe(true)
     expect(custom.text()).toBe('本表删除会立即生效')
     reversed.unmount()
+
+    // 缺省 delete_hint 的表：确认对话框回落到**页面级通用提示**，不承载任何逐表语义
+    // （「已删的小节数据不会下次启动被种子恢复」曾是第二份逐表文案，会误导无删除语义的新表）
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [SESSIONS, INSTRUMENTS] })
+    const plain = await mountLoadedView()
+    await toggleRow(plain, 0)
+    await openDeleteDialog(plain)
+    const fallback = plain.find('[data-test="data-delete-semantics"]')
+    expect(fallback.text()).toBe('删除后不可撤销。')
+    expect(fallback.text()).not.toContain('种子恢复')
+    await plain.find('[data-test="data-delete-cancel"]').trigger('click')
+    await flushAsync()
+    plain.unmount()
   })
 })

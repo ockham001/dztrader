@@ -115,7 +115,7 @@ TEST(DataBrowserRegistryTest, AllTablesDeletableAndOnlyInstrumentsHasEmptyHint) 
     }
 }
 
-TEST(DataBrowserRegistryTest, OnlyInstrumentsHasDeleteHintForEphemeralSemantics) {
+TEST(DataBrowserRegistryTest, OnlyInstrumentsHasBestEffortDeleteHint) {
     const DataBrowserTable* instruments = find_browsable_table("instruments");
     ASSERT_NE(instruments, nullptr);
     // 契约 rest §2.11.5：instruments 的删除是尽力而为（td 下次全量同步会写回）——

@@ -834,7 +834,8 @@ onBeforeUnmount(() => {
           </p>
         </template>
 
-        <!-- 删除语义提示：有 `delete_hint` 用注册表文案（§2.11.5 语义），否则通用持久删除提示 -->
+        <!-- 删除语义提示：有 `delete_hint` 用注册表文案（§2.11.5 语义）；缺省回落到
+             页面级通用提示——不承载任何逐表语义，新增可浏览表默认看到它（契约 rest §2.11.2） -->
         <p
           v-if="store.deleteHintText"
           class="data-view__confirm-note"
@@ -843,7 +844,7 @@ onBeforeUnmount(() => {
           {{ store.deleteHintText }}
         </p>
         <p v-else class="data-view__confirm-note" data-test="data-delete-semantics">
-          删除后不可撤销：已删的小节数据不会在下次启动时被种子恢复。
+          删除后不可撤销。
         </p>
       </div>
       <template #footer>
