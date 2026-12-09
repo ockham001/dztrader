@@ -675,9 +675,10 @@ TEST_F(TdDataControllerTest, OrdersAndTradesEndpointsAreIndependent) {
 
 // ===== GET /api/td/positions（契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.8）=====
 
-TEST_F(TdDataControllerTest, PositionsReturnsOfflineAccountsToo) {
+TEST_F(TdDataControllerTest, PositionsExcludeOfflineAccounts) {
     create_db();
-    // ACC2 从不 Ready（离线），但库里有持仓行 → 必须出现在持仓列表（契约 §2.9.1）。
+    // ACC2 从不 Ready（离线 / 已登出 / 已删除），库里有持仓行但实时列表不返回它
+    // （ADR 0079 决策 2 / 契约 §2.9.1）。
     insert_position("ACC1", "rb2601", 2, 1);
     insert_position("ACC2", "rb2610", 3, 2);
     ready("ACC1", day_epoch(2026, 10, 9));
@@ -687,7 +688,8 @@ TEST_F(TdDataControllerTest, PositionsReturnsOfflineAccountsToo) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto body = body_of(resp);
     EXPECT_TRUE(body["available"].get<bool>());
-    EXPECT_EQ(body["items"].size(), 2U);
+    ASSERT_EQ(body["items"].size(), 1U);
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
 }
 
 TEST_F(TdDataControllerTest, PositionsRowHasNoSortKeyAndCarriesAnchorDate) {
@@ -768,7 +770,7 @@ TEST_F(TdDataControllerTest, PositionsCursorIsRejectedByOrdersEndpoint) {
 
 // ===== GET /api/td/trading_accounts（契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.8）=====
 
-TEST_F(TdDataControllerTest, TradingAccountsReturnsEveryRegisteredAccountWithHasDataFlag) {
+TEST_F(TdDataControllerTest, TradingAccountsReturnsOnlyOnlineAccountsWithHasDataFlag) {
     create_db();
     insert_trading_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
     insert_trading_account({.account_id = "ACC2", .date = "20261008", .seq = 3});
@@ -783,18 +785,15 @@ TEST_F(TdDataControllerTest, TradingAccountsReturnsEveryRegisteredAccountWithHas
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
     EXPECT_TRUE(body["next_cursor"].is_null()) << "fund endpoint never paginates";
-    EXPECT_EQ(body["items"].size(), 3U);
+    // 只有在线账户（ACC1 / ACC3）各一行；离线 ACC2 的历史资金行不出现（ADR 0079 决策 2）。
+    ASSERT_EQ(body["items"].size(), 2U);
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "ACC3");
 
-    bool saw_no_data = false;
-    for (const auto& row : body["items"]) {
-        if (row["account_id"].get<std::string>() == "ACC3") {
-            saw_no_data = true;
-            EXPECT_FALSE(row["has_data"].get<bool>());
-            EXPECT_TRUE(row["date"].is_null());
-            EXPECT_TRUE(row["balance"].is_null());
-        }
-    }
-    EXPECT_TRUE(saw_no_data);
+    const auto& no_data = body["items"][1];
+    EXPECT_FALSE(no_data["has_data"].get<bool>());
+    EXPECT_TRUE(no_data["date"].is_null());
+    EXPECT_TRUE(no_data["balance"].is_null());
 }
 
 TEST_F(TdDataControllerTest, TradingAccountsRowUsesAnchorDayAndIgnoresLimitAndCursor) {
@@ -821,6 +820,7 @@ TEST_F(TdDataControllerTest, TradingAccountsFiltersByAccountsParameter) {
     insert_trading_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
     insert_trading_account({.account_id = "ACC2", .date = "20261009", .seq = 6});
     ready("ACC1", day_epoch(2026, 10, 9));
+    ready("ACC2", day_epoch(2026, 10, 9));
 
     const auto body = body_of(invoke_trading_accounts({{"accounts", "ACC2"}}));
     ASSERT_EQ(body["items"].size(), 1U);

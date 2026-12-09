@@ -136,16 +136,14 @@ protected:
     }
 
     /// 以默认在线集合（ACC1）与当前交易日执行查询；非法游标/参数时返回 nullopt。
-    /// @param registry 账户注册表账户集合（契约 rest §2.9.1 第三源），默认空 = 未接入
     std::optional<nlohmann::json> run(const std::map<std::string, std::string>& raw,
                                       std::vector<std::string> online = {"ACC1"},
-                                      std::optional<std::string> day = std::string("20261009"),
-                                      std::vector<std::string> registry = {}) {
+                                      std::optional<std::string> day = std::string("20261009")) {
         const auto parsed = TdPositionsQuery::parse(params(raw));
         if (!parsed.has_value()) {
             return std::nullopt;
         }
-        return query().execute(*parsed, online, day, registry);
+        return query().execute(*parsed, online, day);
     }
 
     /// 行里的 instrument 集合（顺序无关断言用）。
@@ -159,12 +157,13 @@ protected:
 };
 
 // ============================================================================
-// 账户范围（契约 rest §2.9.1：全部已登记账户，含离线）
+// 账户范围（ADR 0079 决策 2 / 契约 rest §2.9.1：只覆盖在线（Ready）账户）
 // ============================================================================
 
-TEST_F(TdPositionsQueryTest, OfflineAccountsVisibleBecauseScopeIsAllRegistered) {
+TEST_F(TdPositionsQueryTest, OfflineAccountRowsAreNotReturned) {
     create_db();
-    // ACC2 不在在线集合里（离线），但库里有持仓行 → 必须返回。
+    // ACC2 不在在线集合里（离线 / 已登出 / 已删除）：库里的历史持仓行一行不动，
+    // 但实时列表不返回它（历史由交易数据页按交易日直查）。
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
 
@@ -175,70 +174,41 @@ TEST_F(TdPositionsQueryTest, OfflineAccountsVisibleBecauseScopeIsAllRegistered) 
     for (const auto& item : body->at("items")) {
         accounts.insert(item.at("account_id").get<std::string>());
     }
-    EXPECT_EQ(accounts, (std::set<std::string>{"ACC1", "ACC2"}));
+    EXPECT_EQ(accounts, (std::set<std::string>{"ACC1"}));
 }
 
-TEST_F(TdPositionsQueryTest, OnlineAccountWithoutRowsStillContributesToUniverse) {
+TEST_F(TdPositionsQueryTest, OfflineAccountRowsAreNotListedEvenWhenNoOnlineAccounts) {
+    create_db();
+    // 库里只有离线账户的快照行；在线集合为空 → items 必须为空（账户范围不能从库里反推）。
+    insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
+    insert_account({.account_id = "ACC2", .date = "20261009", .seq = 2});
+
+    const auto body = run({}, /*online=*/{});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE(body->at("available").get<bool>());
+    EXPECT_TRUE(body->at("items").empty());
+}
+
+TEST_F(TdPositionsQueryTest, OnlineAccountWithoutRowsStaysInEnvelopeButNotInItems) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
-    // ACC9 刚登录、库里还没有任何行：账户全集仍含它（信封 online_accounts 也是这样）。
+    // ACC9 刚登录、库里还没有任何行：仍在信封 online_accounts 里，但不产生持仓行。
     const auto body = run({}, /*online=*/{"ACC1", "ACC9"});
     ASSERT_TRUE(body.has_value());
     EXPECT_EQ(body->at("online_accounts").size(), 2U);
-    // 但它没有持仓行 → 不出现在 items 里。
     EXPECT_EQ(instruments(*body), std::vector<std::string>{"rb2601"});
 }
 
-TEST_F(TdPositionsQueryTest, RegistryAccountContributesToUniverseAsThirdSource) {
-    // 契约 rest §2.9.1：账户全集 = 在线 ∪ **注册表** ∪ 四表。
-    // REG1 只在注册表里（网关停机、库里也无任何行）——它必须出现在全集里，
-    // 否则账户配置页能看到它、持仓/资金面板却看不见（同一个账户两种视角）。
+TEST_F(TdPositionsQueryTest, AccountsFilterCannotSelectOfflineAccount) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC2", .instrument_id = "rb2610", .seq = 2});
 
-    const auto body = run({}, /*online=*/{"ACC1"}, std::string("20261009"),
-                          /*registry=*/{"REG1"});
+    // accounts 过滤与在线集合求交（契约 rest §2.9.2）：离线账户即使库里有行也选不出来。
+    const auto body = run({{"accounts", "ACC2"}}, /*online=*/{"ACC1"});
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE(body->at("available").get<bool>());
-    // 无快照行 → 不产生 holdings 行，但账户集合本身包含了它（与在线账户同口径）。
-    ASSERT_EQ(body->at("items").size(), 1U);
-    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "ACC1");
-}
-
-TEST_F(TdPositionsQueryTest, RegistryAccountWithSnapshotRowsIsListed) {
-    // 注册表账户在此前有过持仓快照（离线后仍在）：两条来源同时命中，行照常返回。
-    create_db();
-    insert_position({.account_id = "REG1", .instrument_id = "rb2601"});
-
-    const auto body = run({}, /*online=*/{}, std::string("20261009"), /*registry=*/{"REG1"});
-    ASSERT_TRUE(body.has_value());
-    ASSERT_EQ(body->at("items").size(), 1U);
-    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "REG1");
-}
-
-TEST_F(TdPositionsQueryTest, RegistryAccountsAreDeduplicatedAgainstOtherSources) {
-    // 三源取并集 = 去重，不是一个账户多行（持仓按 (account, instrument, direction) 唯一）。
-    create_db();
-    insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
-
-    const auto body = run({}, /*online=*/{"ACC1"}, std::string("20261009"),
-                          /*registry=*/{"ACC1", "REG1"});
-    ASSERT_TRUE(body.has_value());
-    ASSERT_EQ(body->at("items").size(), 1U);
-    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "ACC1");
-}
-
-TEST_F(TdPositionsQueryTest, AccountsFilterCanSelectRegistryOnlyAccount) {
-    // accounts 过滤作用于已登记账户全集（契约 rest §2.9.2），包含第三源。
-    create_db();
-    insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
-    insert_position({.account_id = "REG1", .instrument_id = "rb2610", .seq = 2});
-
-    const auto body = run({{"accounts", "REG1"}}, /*online=*/{"ACC1"}, std::string("20261009"),
-                          /*registry=*/{"REG1"});
-    ASSERT_TRUE(body.has_value());
-    ASSERT_EQ(body->at("items").size(), 1U);
-    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "REG1");
+    EXPECT_TRUE(body->at("items").empty());
 }
 
 TEST_F(TdPositionsQueryTest, NoAccountsAtAllIsEmptyListNotDegraded) {
@@ -250,7 +220,7 @@ TEST_F(TdPositionsQueryTest, NoAccountsAtAllIsEmptyListNotDegraded) {
     EXPECT_TRUE(body->at("next_cursor").is_null());
 }
 
-TEST_F(TdPositionsQueryTest, AccountsFilterNarrowsUniverse) {
+TEST_F(TdPositionsQueryTest, AccountsFilterNarrowsOnlineSet) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
@@ -434,7 +404,8 @@ TEST_F(TdPositionsQueryTest, OrderIsAccountThenInstrumentThenDirectionAscending)
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601", .direction = 1, .seq = 3});
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601", .direction = -1, .seq = 4});
 
-    const auto body = run({});
+    // 两个账户都在线：行序是跨账户的 (account_id, instrument_id, direction) 升序。
+    const auto body = run({}, /*online=*/{"ACC1", "ACC2"});
     ASSERT_TRUE(body.has_value());
     ASSERT_EQ(body->at("items").size(), 4U);
     // (ACC1, rb2601, -1) < (ACC1, rb2601, 1) < (ACC1, rb2610, 1) < (ACC2, rb2601, 1)

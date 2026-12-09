@@ -30,11 +30,13 @@ namespace dztrader::webui {
 /// `GET /api/td/trading_accounts` + 统计 `GET /api/td/stats` + 合规统计
 /// `GET /api/td/risk/stats`。
 ///
-/// 委托/成交列表口径（§2.9.1）：在线（Ready）账户 + 当前交易日，由 `TdDomainService` 解析；
-/// 持仓/资金列表口径不同：**全部已登记账户（含离线）+ 各账户锚点日**，账户全集与锚点日由
-/// 查询对象自己从库里取（ADR 0045/0046）。记录一律只读直查交易库（ADR 0043），
-/// 不读镜像、不走帧。降级（§2.9.8）由查询对象返回 200 + `available:false`，controller
-/// 不加自己的错误码。
+/// 委托/成交/持仓/资金四个**实时列表**口径统一：只覆盖在线（Ready）账户
+/// （ADR 0079 决策 2、契约 rest §2.9.1）——委托/成交 = 在线 + 当前交易日（由
+/// `TdDomainService` 解析），持仓/资金 = 在线 + 各账户锚点日（锚点日由查询对象自己从
+/// 库里取，ADR 0046）。**离线账户不返回**：仪表盘是实时视图，离线（已登出 / 已删除）
+/// 账户的历史数据由交易数据页按交易日直查（ADR 0079 决策 1/3）。记录一律只读直查交易库
+/// （ADR 0043），不读镜像、不走帧。降级（§2.9.8）由查询对象返回 200 + `available:false`，
+/// controller 不加自己的错误码。
 ///
 /// 统计（§2.9.5）：读 dzweb 内存计数器（`TdDomainService::stats_body()`），不直查库、
 /// 不接受 `accounts` 过滤；未装配 / 未就绪 → 200 `{"available":false,"reason":"not_ready"}`。
@@ -62,8 +64,9 @@ public:
     /// @param trades 成交列表只读查询
     /// @param positions 持仓列表只读查询
     /// @param trading_accounts 资金列表只读查询（不分页，契约 rest §2.9.2）
-    /// @param registry 账户注册表（持仓/资金的账户全集**第三源**，契约 rest §2.9.1；
-    ///        nullptr = 未装配，此时两源兜底，行为与接入注册表前一致）
+    /// @param registry 账户注册表（写端点的网关/账户解析与账户在线守卫；**不是**读端点的
+    ///        账户范围来源——实时列表只用在线集合（ADR 0079 决策 2）。nullptr = 未装配，
+    ///        仅影响依赖它的写端点预检）
     /// @param process_mirror 进程镜像（刷新端点预检：网关是否已注册且 Running）
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
@@ -122,16 +125,16 @@ public:
     void get_trades(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
-    /// GET `/api/td/positions`：参数与 `get_orders` 同构（`limit`/`cursor`/`accounts`），
-    /// 但**账户范围是全部已登记账户（含离线）**、游标坐标是
+    /// GET `/api/td/positions`：参数与 `get_orders` 同构（`limit`/`cursor`/`accounts`）、
+    /// 账户范围同为**在线（Ready）账户**（ADR 0079 决策 2），但游标坐标是
     /// `(account_id, instrument_id, direction)` 升序（契约 §2.9.1/§2.9.2）。
     /// 参数非法 / 游标非法或作用域不符 → 400；列表可用/降级 → 200（契约 §2.9.8）。
     void get_positions(const drogon::HttpRequestPtr& req,
                        std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// GET `/api/td/trading_accounts`：**只接受 `accounts`**（`limit`/`cursor` 被忽略，
-    /// 契约 §2.9.2：资金不分页、`next_cursor` 恒 null）；账户范围 = 全部已登记账户
-    /// （含离线），按各账户锚点日取行，无记录账户返回 `has_data:false` 占位行
+    /// 契约 §2.9.2：资金不分页、`next_cursor` 恒 null）；账户范围 = 在线（Ready）账户
+    /// （ADR 0079 决策 2），按各账户锚点日取行，无记录账户返回 `has_data:false` 占位行
     /// （契约 §2.9.4）。该端点没有 400 参数错误；可用/降级 → 200（契约 §2.9.8）。
     void get_trading_accounts(const drogon::HttpRequestPtr& req,
                               std::function<void(const drogon::HttpResponsePtr&)>&& callback);
@@ -220,11 +223,6 @@ private:
     /// @param action 日志 prose 前缀（如 `td cancel order rejected`），保持各端点可辨识
     drogon::HttpResponsePtr check_account_online(std::string_view account_id,
                                                  std::string_view action);
-
-    /// 账户注册表账户集合（契约 rest §2.9.1 第三源）；未装配 = 空集合（两源兜底）。
-    [[nodiscard]] std::vector<std::string> registry_accounts() const {
-        return registry_ ? registry_->account_ids() : std::vector<std::string>{};
-    }
 
     std::shared_ptr<TdDomainService> domain_;
     std::shared_ptr<TdOrdersQuery> orders_;

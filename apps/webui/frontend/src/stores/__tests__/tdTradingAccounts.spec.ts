@@ -16,7 +16,8 @@ vi.mock('@/api/td', () => ({
  *
  * 与委托/成交/持仓的关键差异在此被逐条固定：
  * - **不分页**：单请求拿全量账户（`next_cursor` 恒 null，非 null 也不跟随）；
- * - 一笔 = 一个已登记账户（含离线与 `has_data:false`），整体替换而不是有界窗口合并；
+ * - 一笔 = 一个在线账户（含 `has_data:false` 的无记录账户；#736 / ADR 0079 决策 2 后端点
+ *   只返回在线账户），整体替换而不是有界窗口合并；
  * - 业务键 = account_id，`has_data:false` 行是有效数据（不能被「资金字段全 null」筛掉）；
  * - 同账户 seq **严格回退** = 数据重置 → 清空重拉基线；相等 = 重复消息忽略。
  */
@@ -83,7 +84,7 @@ describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
       account({ account_id: 'acc_a' }),
       account({ account_id: 'acc_b', has_data: false, date: null, seq: null, balance: null }),
-    ]))
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
     const store = useTdTradingAccountsStore()
 
     await store.init()
@@ -91,28 +92,28 @@ describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2
     expect(tdApi.getTradingAccounts).toHaveBeenCalledTimes(1)
     expect(store.rows).toHaveLength(2)
     expect(store.tradingDay).toBe('20260808')
-    expect(store.onlineAccounts).toEqual(['acc_a'])
+    expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
     expect(store.available).toBe(true)
     expect(store.isEmpty).toBe(false)
-    // 聚合数：在线 1 / 已登记 2（含离线与无记录账户）
-    expect(store.onlineCount).toBe(1)
+    // 聚合数：在线账户 / 资金行数（在线口径下两者一致；无记录账户也占一行）
+    expect(store.onlineCount).toBe(2)
     expect(store.totalAccounts).toBe(2)
   })
 
-  it('行按 account_id 升序，且 has_data:false 的离线账户不被筛掉', async () => {
+  it('行按 account_id 升序，且 has_data:false 的无记录账户不被筛掉', async () => {
     // 故意乱序返回：前端按服务端顺序归一，而不是「信任到达顺序」
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse(
       [
         account({ account_id: 'acc_b', seq: 11 }),
-        emptyAccount({ account_id: 'acc_offline' }),
+        emptyAccount({ account_id: 'acc_c' }),
         account({ account_id: 'acc_a', seq: 10 }),
       ],
-      { online_accounts: ['acc_a', 'acc_b'] }))
+      { online_accounts: ['acc_a', 'acc_b', 'acc_c'] }))
     const store = useTdTradingAccountsStore()
 
     await store.init()
 
-    expect(store.rows.map(row => row.account_id)).toEqual(['acc_a', 'acc_b', 'acc_offline'])
+    expect(store.rows.map(row => row.account_id)).toEqual(['acc_a', 'acc_b', 'acc_c'])
     const noData = store.rows[2]
     expect(noData.has_data).toBe(false)
     expect(noData.date).toBeNull()
@@ -470,22 +471,22 @@ describe('useTdTradingAccountsStore · 手动刷新（契约 rest §2.9.11 / web
     vi.useFakeTimers()
     vi.resetAllMocks()
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(
-      listResponse([account()], { online_accounts: ['acc_a', 'acc_offline'] }))
+      listResponse([account()], { online_accounts: ['acc_a', 'acc_b'] }))
   })
   afterEach(() => {
     useTdTradingAccountsStore().dispose()
     vi.useRealTimers()
   })
 
-  it('离线账户不发起刷新（REST 会 409）', async () => {
+  it('不在在线集合的账户不发起刷新（REST 会 409；信封与行集短暂不一致时的防御）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(
-      listResponse([account(), account({ account_id: 'acc_offline' })],
+      listResponse([account(), account({ account_id: 'acc_b' })],
         { online_accounts: ['acc_a'] }))
     const store = useTdTradingAccountsStore()
     await store.init()
-    expect(await store.refreshAccount('acc_offline')).toBe(false)
+    expect(await store.refreshAccount('acc_b')).toBe(false)
     expect(tdApi.refreshTradingAccount).not.toHaveBeenCalled()
-    expect(store.refreshPending.acc_offline).toBeFalsy()
+    expect(store.refreshPending.acc_b).toBeFalsy()
   })
 
   it('成功请求保持 pending，同账户新 seq 到达后清除', async () => {
@@ -558,5 +559,84 @@ describe('useTdTradingAccountsStore · 手动刷新（契约 rest §2.9.11 / web
     expect(store.refreshPending.acc_a).toBe(true)
     await store.handleDataChanged('td')
     expect(store.refreshPending.acc_a).toBeFalsy()
+  })
+})
+
+// ============================================================================
+// 按账户即时清除（#736 / ADR 0079 决策 2：仪表盘=实时视图，只展示在线账户；
+// 账户登出 / 删除 / 会话失效后，其资金行必须立即从 store 清除，不等下一次 REST 重拉）
+// ============================================================================
+
+describe('useTdTradingAccountsStore · clearAccount 按账户即时清除（#736 / ADR 0079 决策 2）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+  })
+  afterEach(() => {
+    useTdTradingAccountsStore().dispose()
+    vi.useRealTimers()
+  })
+
+  /** 两账户基线（在线集合 = 两账户） */
+  async function storeWithTwoAccounts(): Promise<ReturnType<typeof useTdTradingAccountsStore>> {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse(
+      [account({ account_id: 'acc_a' }), account({ account_id: 'acc_b', seq: 11 })],
+      { online_accounts: ['acc_a', 'acc_b'] }))
+    const store = useTdTradingAccountsStore()
+    await store.init()
+    return store
+  }
+
+  it('只删目标账户资金行：其它账户行、交易日与初始化/错误态不变，不触发 REST', async () => {
+    const store = await storeWithTwoAccounts()
+
+    store.clearAccount('acc_a')
+
+    expect(store.rows.map(row => row.account_id)).toEqual(['acc_b'])
+    expect(store.tradingDay).toBe('20260808')
+    expect(store.initialized).toBe(true)
+    expect(store.error).toBeNull()
+    expect(store.isEmpty).toBe(false)
+    expect(tdApi.getTradingAccounts).toHaveBeenCalledTimes(1)
+  })
+
+  it('同步从 onlineAccounts 移除并清刷新 pending（超时定时器一并清掉）', async () => {
+    vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+    const store = await storeWithTwoAccounts()
+    await store.refreshAccount('acc_a')
+    expect(store.refreshPending.acc_a).toBe(true)
+    expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
+
+    store.clearAccount('acc_a')
+
+    expect(store.onlineAccounts).toEqual(['acc_b'])
+    expect(store.refreshPending.acc_a).toBeFalsy()
+    // 3s 超时定时器必须随清除释放：越过原超时点不得再弹「刷新超时」
+    vi.advanceTimersByTime(4000)
+    expect(useToastStore().items.some(item => item.message === '刷新超时，稍后自动更新')).toBe(false)
+  })
+
+  it('重建 maxSeq 水位：清除后同账户首帧低 seq 不被误判成数据重置', async () => {
+    const store = await storeWithTwoAccounts()
+    const callsBefore = vi.mocked(tdApi.getTradingAccounts).mock.calls.length
+    store.clearAccount('acc_a')
+
+    // acc_a 原水位 seq=10；若水位未随行清除，seq=3 会触发「重置→清空重拉基线」
+    store.applyTradingAccountEvent(account({ account_id: 'acc_a', seq: 3, balance: 500 }))
+
+    expect(store.rows.some(row => row.account_id === 'acc_a' && row.seq === 3)).toBe(true)
+    expect(tdApi.getTradingAccounts).toHaveBeenCalledTimes(callsBefore)
+  })
+
+  it('未初始化时调用安全：不抛错、不发请求、状态保持为空', () => {
+    const store = useTdTradingAccountsStore()
+
+    expect(() => store.clearAccount('acc_a')).not.toThrow()
+
+    expect(store.rows).toEqual([])
+    expect(store.onlineAccounts).toEqual([])
+    expect(store.initialized).toBe(false)
+    expect(tdApi.getTradingAccounts).not.toHaveBeenCalled()
   })
 })

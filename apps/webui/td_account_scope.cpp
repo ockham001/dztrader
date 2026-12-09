@@ -3,17 +3,12 @@
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
 
-#include <algorithm>
 #include <format>
-#include <set>
 #include <string>
 
 namespace dztrader::webui {
 
 namespace {
-
-/// 账户全集来源：四表（契约 rest §2.9.1）。追加流表也要算——删户后历史数据仍要能被看到。
-constexpr const char* kAccountTables[] = {"orders", "trades", "positions", "trading_accounts"};
 
 /// 锚点日来源：只有两张快照表（ADR 0046）。
 constexpr const char* kSnapshotTables[] = {"positions", "trading_accounts"};
@@ -29,67 +24,6 @@ std::string placeholders(size_t count) {
 }
 
 }  // namespace
-
-std::vector<std::string> td_registered_accounts(sqlite3* db,
-                                                const std::vector<std::string>& online_accounts,
-                                                const std::vector<std::string>& registry_accounts,
-                                                bool* ok) {
-    if (ok != nullptr) {
-        *ok = true;
-    }
-    // 起点 = 在线账户 ∪ 注册表账户（契约 rest §2.9.1：在线 ∪ 注册表 ∪ 四表）。
-    // 在线账户即使库里还没有任何行也要出现在全集里——刚登录、尚未落首条记录的账户不该从
-    // UI 里消失；注册表账户即使网关停机、库里也还没行同样要出现（第三源的全部意义）。
-    std::set<std::string> accounts;
-    for (const auto& account : online_accounts) {
-        if (!account.empty()) {
-            accounts.insert(account);
-        }
-    }
-    for (const auto& account : registry_accounts) {
-        if (!account.empty()) {
-            accounts.insert(account);
-        }
-    }
-    if (db == nullptr) {
-        if (ok != nullptr) {
-            *ok = false;
-        }
-        return {accounts.begin(), accounts.end()};
-    }
-    for (const char* table : kAccountTables) {
-        const std::string sql = std::format("SELECT DISTINCT account_id FROM \"{}\"", table);
-        sqlite3_stmt* stmt = nullptr;
-        if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
-            SPDLOG_WARN("td account scope prepare failed | table={} error=\"{}\"", table,
-                        sqlite3_errmsg(db));
-            sqlite3_finalize(stmt);
-            if (ok != nullptr) {
-                *ok = false;
-            }
-            continue;
-        }
-        int step = SQLITE_OK;
-        while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
-            const auto* text = sqlite3_column_text(stmt, 0);
-            if (text != nullptr) {
-                const std::string account(reinterpret_cast<const char*>(text));
-                if (!account.empty()) {
-                    accounts.insert(account);
-                }
-            }
-        }
-        if (step != SQLITE_DONE) {
-            SPDLOG_WARN("td account scope step failed | table={} error=\"{}\"", table,
-                        sqlite3_errmsg(db));
-            if (ok != nullptr) {
-                *ok = false;
-            }
-        }
-        sqlite3_finalize(stmt);
-    }
-    return {accounts.begin(), accounts.end()};
-}
 
 std::map<std::string, std::string> td_account_anchor_days(
     sqlite3* db, const std::vector<std::string>& account_ids, bool* ok) {

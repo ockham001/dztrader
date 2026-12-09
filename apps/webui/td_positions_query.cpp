@@ -113,29 +113,38 @@ std::optional<TdPositionsQuery::Params> TdPositionsQuery::parse(
 std::optional<nlohmann::json> TdPositionsQuery::execute(
     const Params& params,
     const std::vector<std::string>& online_accounts,
-    const std::optional<std::string>& trading_day,
-    const std::vector<std::string>& registry_accounts) const {
+    const std::optional<std::string>& trading_day) const {
     // 信封：持仓端点的 trading_day 是「列表作用域的当前交易日」，与委托/成交同义
     // （契约 rest §2.9.2）。持仓行自己的 date 是各账户锚点日（§2.9.4），两者不同。
     nlohmann::json body = td_list_envelope(trading_day, online_accounts);
 
-    // 无在线账户时仍要探测库可用性并可能返回离线账户的持仓——账户全集不只来自在线集合。
-    // 因此这里**不能**像委托/成交那样提前返回空列表（契约 rest §2.9.1 持仓口径）。
+    // 账户范围 = 请求过滤 ∩ 在线集合（缺省 = 全部在线；未知 / 离线账户忽略）——与委托/
+    // 成交同一实现，持仓不另立口径（ADR 0079 决策 2：仪表盘是实时视图，只显示在线账户；
+    // 离线账户的历史持仓由交易数据页按交易日直查，不走本端点）。
+    const std::vector<std::string> scope_accounts =
+        td_scope_accounts(params.accounts, online_accounts);
+
+    // 无在线账户：空列表语义（不是错误），但仍先校验游标（作用域 = 端点 + accounts + 空
+    // 锚点集合；非法/作用域不符一律 400，契约 rest §2.9.2），再探测交易库可用性——
+    // 「库不可读」与「没有数据」是不同事实（契约 rest §2.9.8）。
+    if (scope_accounts.empty()) {
+        if (!params.cursor.empty()) {
+            const uint64_t empty_scope =
+                td_cursor_scope(kPositionsEndpoint, params.accounts, /*anchor_scope=*/"");
+            const std::optional<std::string> coord = td_decode_cursor(params.cursor, empty_scope);
+            if (!coord.has_value() || !decode_positions_coord(*coord).has_value()) {
+                return std::nullopt;
+            }
+        }
+        return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
+    }
+
+    // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，与统计重算共用。
     TdReadConnection conn = TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_);
     if (!conn.connected()) {
         return td_degraded_body(conn.reason());
     }
     sqlite3* db = conn.handle();
-
-    // 账户全集 = 在线 ∪ 注册表 ∪ 库中四表出现过的 account_id（含离线），再过 accounts
-    // 过滤。三源并集在 `td_account_scope` 单点实现（契约 rest §2.9.1）。
-    bool accounts_ok = true;
-    const std::vector<std::string> registered =
-        td_registered_accounts(db, online_accounts, registry_accounts, &accounts_ok);
-    if (!accounts_ok) {
-        return td_degraded_body(kTdReasonQueryFailed);
-    }
-    const std::vector<std::string> scope_accounts = td_scope_accounts(params.accounts, registered);
 
     // 锚点日（ADR 0046：positions / trading_accounts 两张快照表 MAX(date)）。
     bool anchors_ok = true;
@@ -161,8 +170,8 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         }
     }
 
-    // 无账户 / 无锚点日：空列表语义（不是错误）。
-    if (scope_accounts.empty() || anchors.empty()) {
+    // 无锚点日：空列表语义（不是错误）。
+    if (anchors.empty()) {
         body["items"] = nlohmann::json::array();
         return body;
     }

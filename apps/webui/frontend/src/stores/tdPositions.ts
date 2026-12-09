@@ -19,8 +19,9 @@ import type { TdDegradedReason, TdMarketReason, TdPositionRow, TdRecentPayload }
  *   §2.9.4 字段表），列表顺序是服务端 `(account_id, instrument_id, direction)` 升序。
  * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；持仓是**绝对态**，丢一行就是向用户宣告
  *   一份并不存在的空仓（契约 webui-ws §5 第 13 条：不用假数据/假空态冒充）。
- * - 列表工厂的账户筛选选项来自信封 `online_accounts`；持仓的账户全集**含离线**账户
- *   （§5 第 11 条），必须由数据自身推导（见 {@link useTdPositionsStore} 的 `accounts`）。
+ * - 列表工厂的账户筛选选项来自信封 `online_accounts`；持仓的账户全集由**在线集合 ∪ 行内
+ *   account_id** 推导（服务端只返回在线账户，行内并集是对信封缺口的防御；见
+ *   {@link useTdPositionsStore} 的 `accounts`）。
  *
  * 因此本文件是持仓**更小的一份** store：REST 基线 + 全量分页、WS 单行绝对态覆盖（同键
  * `seq` 大者胜，`volume=0` 删行）、降级退避、`data_changed` 重置。合并/分组纯函数在
@@ -51,8 +52,9 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 持仓行（绝对态；按服务端 `(account_id, instrument_id, direction)` 升序） */
   const rows = ref<TdPositionRow[]>([])
   /**
-   * 账户全集（含离线；契约 webui-ws §5 第 11 条）：在线集合 ∪ 已返回行的 account_id。
-   * 信封没有独立的账户全集字段，因此由数据推导；筛选生效期间只增不减（见 `ingestResponse`）。
+   * 账户全集：在线集合 ∪ 已返回行的 account_id（服务端只返回在线账户；并集是对信封缺口的
+   * 防御，见 `ingestAccountUniverse`）。信封没有独立的账户全集字段，因此由数据推导；
+   * 筛选生效期间只增不减。
    */
   const accounts = ref<string[]>([])
   /** 在线（Ready）账户集合（信封 online_accounts；仅用于展示与推导全集，不是筛选上限） */
@@ -169,9 +171,8 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   }
 
   /**
-   * 账户全集推导（契约 webui-ws §5 第 11 条：持仓/资金用返回的账户全集，含离线）。
+   * 账户全集推导（服务端只返回在线账户；信封没有独立的账户全集字段，因此由数据推导）。
    *
-   * 信封没有独立的账户全集字段，因此：
    * - **未筛选**时响应即全集：在线集合 ∪ 本页行出现的账户（权威，可增可减）；
    * - **筛选生效**时响应只含被选中账户，用它重建全集会把其他账户从筛选项里抹掉：
    *   只做「并入在线集合」，不缩小已知道的全集。用户回到全选后由权威来源重建。
@@ -295,7 +296,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
    * - `volume === 0` → **删除**该业务键（零帧 = 持仓已消失，不是「持仓 0 手」）；
    * - 同键 `seq` 更大才覆盖；同键 `date` 更旧的事件视为过期快照丢弃；
    * - 同账户 `seq` 回退且业务键未知 → 数据重置（进程重启/库重置），清空重拉基线；
-   * - 账户全集并入该行账户（离线账户也可能推进量）。
+   * - 账户全集并入该行账户（服务端只推在线账户，这是信封之外的防御性并集）。
    *
    * 不做 10Hz 批量：持仓事件由查询/成交驱动，量级远低于委托成交，逐条覆盖是安全的；
    * 引入批量只会让「零帧删行」与「基线到达」的竞态更难解释。
@@ -402,6 +403,42 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
     await resetAndReload()
   }
 
+  /**
+   * 按账户立即清除该账户的实时行（#736 / ADR 0079 决策 2）。
+   *
+   * 仪表盘是**实时视图**、只展示在线账户；账户登出 / 删除 / 会话失效后，其持仓行必须
+   * 立即消失，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。清理由交易账户
+   * store（`stores/tdAccounts`）在对应事件受理后调用，本函数不发起任何请求。
+   *
+   * 同步维护的不变量：
+   * - 行删除后**重建 `maxSeq` 水位**：该账户的水位随行一起消失，避免重新登录后首帧
+   *   低 seq 被误判成「数据重置」而多拉一次基线；
+   * - 从 `accounts` / `onlineAccounts` 移除；若 `accountFilter` 选中了它则移除该项
+   *   （「空 Set + 未改过 = 全选」的筛选状态机不变，未改过筛选时 `accountFilter` 仍与
+   *   `accounts` 保持一致）；
+   * - `initialized` / `tradingDay` / 错误态**保持不变**：清行是实时视图的账户集合变化，
+   *   不是基线重置，不得借此宣告「无数据」（空态由 `composables/tdPanelState` 判定）。
+   *
+   * 刻意**不** gate 在 `initialized` 上：未初始化时 store 里也可能已有 WS 增量行（单例
+   * store 在页面卸载期间仍收帧），清理路径必须总是安全且幂等。
+   */
+  function clearAccount(accountId: string): void {
+    if (accountId === '') return
+    rows.value = rows.value.filter(row => row.account_id !== accountId)
+    rebuildMaxSeq()
+    if (accounts.value.includes(accountId)) {
+      accounts.value = accounts.value.filter(account => account !== accountId)
+    }
+    if (onlineAccounts.value.includes(accountId)) {
+      onlineAccounts.value = onlineAccounts.value.filter(account => account !== accountId)
+    }
+    if (accountFilter.value.has(accountId)) {
+      const next = new Set(accountFilter.value)
+      next.delete(accountId)
+      accountFilter.value = next
+    }
+  }
+
   /** 页面卸载：停退避重试与在途响应写入（卸载只停流量；重新挂载由 `init()` 重新武装定时器） */
   function dispose(): void {
     disposed = true
@@ -437,6 +474,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
     handleDataChanged,
     setAccountFilter,
     selectAllAccounts,
+    clearAccount,
     dispose,
   }
 })

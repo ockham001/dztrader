@@ -1,10 +1,15 @@
 /**
- * 仪表盘交易面板（持仓 / 资金 / 委托）的空态状态机（#358，委托于 #530 接入）。
+ * 仪表盘交易面板（持仓 / 资金 / 委托）的空态状态机（#358，委托于 #530 接入；
+ * #736 按 ADR 0079 决策 1/2 增加「无在线账户」态）。
  *
  * 为什么单独成模块：各面板的空态判定必须**同源**——「无法确认数据」和「确实没有数据」
  * 在下游不可区分时会渲染成同一句「暂无」，而两者对盯盘读者的含义完全相反
  * （一个要排查网关，一个是正常的空仓）。把判定抽成纯函数后，各面板只负责渲染，
  * 判定逻辑只有一份、可被 spec 逐态固定（契约 webui-ws §5 第 13 条）。
+ *
+ * #736 起仪表盘是**实时视图**，只展示在线（Ready）账户（ADR 0079 决策 1）：账户全部离线
+ * 与「账户集合未知」是两件事——前者是**确定**的「现在没有实时数据可看」，后者是「不知道有
+ * 没有账户」。两者都不能落进「暂无」（那会被读成「空仓/没有资金」）。
  */
 
 /** 面板种类：仅影响空态/提示条文案，不影响状态判定 */
@@ -16,10 +21,19 @@ export type TdPanelKind = 'position' | 'fund' | 'order'
  * - `degraded`：`!available`，交易库不可读（空态槽位给统一降级文案，降级横幅另渲染）；
  * - `loading`：请求在途或尚未初始化（不得显示「暂无…」，也不得留空白 tbody）；
  * - `error`：请求失败（不得显示「暂无…」）；
+ * - `no-online-accounts`：账户注册表已知有账户，但**当前没有在线（Ready）账户**——
+ *   实时视图确实没有可展示的账户（#736 / ADR 0079 决策 1/2），不是「账户未知」也不是
+ *   「空仓」；
  * - `no-accounts`：成功读到基线，但**账户全集为空**——无法判断持仓/资金，属未知态；
  * - `empty`：已知账户集合下的正常空数据（确实没有持仓行 / 资金行）。
  */
-export type TdPanelState = 'degraded' | 'loading' | 'error' | 'no-accounts' | 'empty'
+export type TdPanelState =
+  | 'degraded'
+  | 'loading'
+  | 'error'
+  | 'no-online-accounts'
+  | 'no-accounts'
+  | 'empty'
 
 /** {@link tdPanelState} 的输入：全部来自持仓/资金 store 的公开字段 */
 export interface TdPanelStateInput {
@@ -34,18 +48,29 @@ export interface TdPanelStateInput {
   /** 账户全集是否非空（持仓 = accounts；资金 = rows；委托 = rows ∪ 在线账户；
    *  三者都含 envelope 的 `online_accounts` 兜底） */
   hasAccounts: boolean
+  /**
+   * 账户注册表是否已知且非空（`tdAccountsStore.available && registry.length > 0`）。
+   * 缺省（undefined）= 调用方未提供该事实，不产生 `no-online-accounts` 态（既有 spec 全部
+   * 不传该字段仍走原判定）。
+   */
+  hasRegisteredAccounts?: boolean
+  /** 该 store 信封的 `online_accounts` 是否非空（缺省 = 未提供，同 `hasRegisteredAccounts`） */
+  hasOnlineAccounts?: boolean
 }
 
 /**
  * 判定面板空态状态（互斥，优先级固定）。
  *
  * 优先级：**degraded（!available）→ loading（loading || !initialized）→ error →
- * no-accounts（无账户全集）→ empty**。
+ * no-online-accounts（已登记账户非空且在线账户为空）→ no-accounts（无账户全集）→ empty**。
  *
  * 排序理由：
  * - 「交易库不可读」比「加载中 / 失败 / 无账户」更根本——它是降级而非普通失败；
  * - 请求在途 / 未初始化时还没有任何可判断的事实，必须先说「加载中」；
  * - 请求失败后账户全集是**不可信**的（可能只是没拉到），必须说「加载失败」而不是「未知」；
+ * - 「有已登记账户但都不在线」是**确定**的实时视图空态（ADR 0079 决策 1：仪表盘只展示
+ *   在线账户），必须先于「无账户全集」（未知态）说清楚——全离线时若落进 `no-accounts`，
+ *   读者会被引导去排查网关进程，而事实上只是没登录；
  * - 「无账户全集」= 没有可判断的对象，是未知态；只有账户集合已知且确实无行才是正常空态。
  *
  * 本函数只判定「没有行可渲染时该说什么」；**有行时视图不渲染空态槽位**（旧快照照常展示，
@@ -55,6 +80,9 @@ export function tdPanelState(input: TdPanelStateInput): TdPanelState {
   if (!input.available) return 'degraded'
   if (input.loading || !input.initialized) return 'loading'
   if (input.error !== null) return 'error'
+  if (input.hasRegisteredAccounts === true && input.hasOnlineAccounts === false) {
+    return 'no-online-accounts'
+  }
   if (!input.hasAccounts) return 'no-accounts'
   return 'empty'
 }
@@ -64,6 +92,7 @@ export function tdPanelState(input: TdPanelStateInput): TdPanelState {
  *
  * `no-accounts` 必须说「未知」——账户全集为空意味着**无法确认**有没有持仓/资金，
  * 与成功读到基线的「暂无」是两条相反的事实（#358 AC2/AC5）。
+ * `no-online-accounts` 说「无在线账户」——实时视图确实没有在线账户可展示（#736）。
  */
 export function tdPanelEmptyText(state: TdPanelState, kind: TdPanelKind): string {
   switch (state) {
@@ -73,6 +102,8 @@ export function tdPanelEmptyText(state: TdPanelState, kind: TdPanelKind): string
       return '加载中...'
     case 'error':
       return '加载失败'
+    case 'no-online-accounts':
+      return '无在线账户'
     case 'no-accounts':
       return kind === 'position' ? '持仓未知' : kind === 'fund' ? '资金未知' : '委托未知'
     case 'empty':
@@ -92,4 +123,16 @@ export function tdPanelUnknownBannerText(kind: TdPanelKind): string {
   const subject = kind === 'position' ? '持仓' : kind === 'fund' ? '资金' : '委托'
   return `${subject}未知：交易账户未就绪（交易网关进程未运行或无已登记账户），无法确认当前${subject}；`
     + '请检查交易网关进程与账户配置'
+}
+
+/**
+ * 面板级「无在线账户」提示条文案（#736 / ADR 0079 决策 1/2）。
+ *
+ * 与未知态提示条同位置、同中性色，但说的是**确定**事实：账户注册表有账户，只是当前都
+ * 不在线（未登录 / 登出 / 断线 / 会话失效）。因此不引导排查网关进程，也不承诺任何页面
+ * 入口（历史视图入口是后续票，不在本票实现范围内），只说明历史数据仍在交易库中。
+ */
+export function tdPanelNoOnlineBannerText(kind: TdPanelKind): string {
+  const subject = kind === 'position' ? '持仓' : kind === 'fund' ? '资金' : '委托'
+  return `全部交易账户均未在线，无法显示实时${subject}；历史数据仍保留在交易库中`
 }

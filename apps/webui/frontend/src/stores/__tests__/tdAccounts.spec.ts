@@ -20,13 +20,17 @@ import { tdGatewaysApi } from '@/api/tdGateways'
 import { useProgressStore } from '@/stores/progress'
 import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
+import { useTdPositionsStore } from '@/stores/tdPositions'
+import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { TD_ACCOUNT_ERROR_TEXT } from '@/composables/tdAccountErrors'
 import type {
   TdAccountsDegradedResponse,
   TdAccountsListResponse,
   TdConfigAccountList,
   TdConfigPayload,
+  TdPositionRow,
   TdStatusPayload,
+  TdTradingAccountRow,
 } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
@@ -117,6 +121,42 @@ function registerGateway(name: string, running = true): void {
     state: running ? 'Running' : 'Stopped',
     pid: running ? 100 : 0,
   })
+}
+
+/** 持仓行（#736 清理用例造数：直接走 store 的 WS 入口，不 mock REST） */
+function positionRow(accountId: string): TdPositionRow {
+  return {
+    account_id: accountId,
+    date: '20260808',
+    instrument_id: 'rb2601',
+    exchange_id: 'SHFE',
+    direction: 'Long',
+    volume: 2,
+    frozen_volume: 0,
+    today_volume: 1,
+    yd_volume: 1,
+    price: 3500,
+    price_decimals: 1,
+    seq: 10,
+  }
+}
+
+/** 资金行（同上；`seq` 非 null 才能作为后续 seq 判据的水位） */
+function fundRow(accountId: string): TdTradingAccountRow {
+  return {
+    account_id: accountId,
+    date: '20260808',
+    has_data: true,
+    balance: 100_000,
+    available: 85_000,
+    frozen: 0,
+    commission: 12.5,
+    margin: 15_000,
+    withdraw_quota: 80_000,
+    deposit: 0,
+    withdraw: 0,
+    seq: 10,
+  }
 }
 
 describe('tdInterfaceType（契约 td-config §1 接口类型派生）', () => {
@@ -1825,5 +1865,169 @@ describe('useTdAccountsStore · 自动登录排程 pending 兜底（#530 M6）',
     await store.loadAutoLogin('dztd_ctp')
     expect(store.autoLogins.dztd_ctp?.source).toBe('mirror')
     expect(store.autoLogins.dztd_ctp?.schedules).toHaveLength(1)
+  })
+})
+
+// ============================================================================
+// #736 / ADR 0079 决策 2：账户登出 / 删除 / 会话失效后，实时视图（仪表盘持仓+资金）
+// 必须**立即**清除该账户的残留行，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。
+// 造数直接喂 WS 事件（两个数据 store 的公开入口），不 mock 它们的 REST——清理路径本来
+// 就不该发请求，若实现偷偷重拉基线会直接炸在未 mock 的 API 上。
+// ============================================================================
+
+describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行（#736 / ADR 0079 决策 2）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAccountsPending.__resetForTests()
+    registerGateway('dztd_ctp')
+  })
+
+  afterEach(() => {
+    useTdAccountsStore().dispose()
+    useTdPositionsStore().dispose()
+    useTdTradingAccountsStore().dispose()
+  })
+
+  /** 注册表两账户并初始化（`gatewayOf` 依赖注册表定位网关） */
+  async function storeWithTwoAccounts(): Promise<ReturnType<typeof useTdAccountsStore>> {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [
+        registryEntry({ account_id: 'account_001' }),
+        registryEntry({ account_id: 'account_002' }),
+      ],
+    } satisfies TdAccountsListResponse)
+    const store = useTdAccountsStore()
+    await store.init()
+    return store
+  }
+
+  /** 直接向两个实时 store 喂 WS 事件造数 */
+  function seedRealtimeRows(...accountIds: string[]): void {
+    const positions = useTdPositionsStore()
+    const funds = useTdTradingAccountsStore()
+    for (const accountId of accountIds) {
+      positions.applyPositionEvent(positionRow(accountId))
+      funds.applyTradingAccountEvent(fundRow(accountId))
+    }
+  }
+
+  function positionAccounts(): string[] {
+    return useTdPositionsStore().rows.map(row => row.account_id)
+  }
+
+  function fundAccounts(): string[] {
+    return useTdTradingAccountsStore().rows.map(row => row.account_id)
+  }
+
+  // ---- (a) 会话失效：状态帧离开 Ready ----
+
+  it('applyTdStatus Ready→Disconnected（断线）：目标账户持仓+资金行立即消失，其它账户不受影响', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001', 'account_002')
+    store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
+    store.applyTdStatus('account_002', statusPayload({ account_id: 'account_002', state: 'Ready' }))
+
+    store.applyTdStatus('account_001', statusPayload({ state: 'Disconnected' }))
+
+    expect(positionAccounts()).toEqual(['account_002'])
+    expect(fundAccounts()).toEqual(['account_002'])
+    // 资金 store 的在线集合同步收窄：仪表盘据此判定「无在线账户」而不是「账户无数据」
+    expect(useTdTradingAccountsStore().onlineAccounts).not.toContain('account_001')
+    expect(useTdTradingAccountsStore().onlineAccounts).toContain('account_002')
+  })
+
+  it('applyTdStatus Ready→LoginFailed（登录链失败）：同样立即清除', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001')
+    store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
+
+    store.applyTdStatus('account_001', statusPayload({
+      state: 'LoginFailed',
+      last_error: { code: 'login_rejected', message: '', error_id: 3, timestamp: 1_700_000_000 },
+    }))
+
+    expect(positionAccounts()).toEqual([])
+    expect(fundAccounts()).toEqual([])
+  })
+
+  it('非 Ready→非 Ready 不误清（登录失败→断线不是一次「离开在线」迁移）', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001')
+
+    store.applyTdStatus('account_001', statusPayload({ state: 'LoginFailed' }))
+    store.applyTdStatus('account_001', statusPayload({ state: 'Disconnected' }))
+
+    expect(positionAccounts()).toEqual(['account_001'])
+    expect(fundAccounts()).toEqual(['account_001'])
+  })
+
+  it('Ready→Ready 不清（重推同一状态不是离开在线）', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001')
+
+    store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
+    store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
+
+    expect(positionAccounts()).toEqual(['account_001'])
+    expect(fundAccounts()).toEqual(['account_001'])
+  })
+
+  // ---- (b) 登出：HTTP 200 = 已受理 ----
+
+  it('logout 成功受理后立即清除该账户实时行（不等下一次 REST 重拉）', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001', 'account_002')
+    vi.mocked(tdApi.logoutAccount).mockResolvedValue({ ok: true })
+
+    const result = await store.logout('account_001')
+
+    expect(result.ok).toBe(true)
+    expect(tdApi.logoutAccount).toHaveBeenCalledWith('account_001')
+    expect(positionAccounts()).toEqual(['account_002'])
+    expect(fundAccounts()).toEqual(['account_002'])
+  })
+
+  it('logout 未受理（HTTP 失败）不清除实时行（避免把「没登出」显示成「已离线」）', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001', 'account_002')
+    vi.mocked(tdApi.logoutAccount).mockRejectedValue(new Error('boom'))
+
+    const result = await store.logout('account_001')
+
+    expect(result.ok).toBe(false)
+    expect(positionAccounts()).toEqual(['account_001', 'account_002'])
+    expect(fundAccounts()).toEqual(['account_001', 'account_002'])
+  })
+
+  // ---- (c) 删除账户：HTTP 200 = 已受理 ----
+
+  it('removeAccount 成功受理后立即清除该账户实时行，其它账户不受影响', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001', 'account_002')
+    vi.mocked(tdApi.removeAccount).mockResolvedValue({ ok: true })
+
+    const result = await store.removeAccount('account_001')
+
+    expect(result.ok).toBe(true)
+    expect(tdApi.removeAccount).toHaveBeenCalledWith('account_001')
+    expect(positionAccounts()).toEqual(['account_002'])
+    expect(fundAccounts()).toEqual(['account_002'])
+  })
+
+  it('removeAccount 未受理（预检失败 / HTTP 失败）不清除实时行', async () => {
+    const store = await storeWithTwoAccounts()
+    seedRealtimeRows('account_001')
+    const message = TD_ACCOUNT_ERROR_TEXT.account_not_found
+
+    // 解析不到网关 = 前端直接拒绝，不发请求、不清理
+    const result = await store.removeAccount('account_unknown')
+
+    expect(result.ok).toBe(false)
+    expect(result).toMatchObject({ kind: 'failed', message })
+    expect(tdApi.removeAccount).not.toHaveBeenCalled()
+    expect(positionAccounts()).toEqual(['account_001'])
+    expect(fundAccounts()).toEqual(['account_001'])
   })
 })
