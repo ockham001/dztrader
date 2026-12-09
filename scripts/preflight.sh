@@ -8,7 +8,7 @@
 #       （#227）/ commit subject（#265）/ push-scope 自测（#265）/ 门禁脚本参数自测
 #       （#281，build.sh/test.sh 重复 flag 必须累积）/ Windows CI 预算分档（#267）/
 #       CI 排障入口自测（#618：ci-log 证据判定与回退夹具、wait-ci --status --jobs /
-#       --new-run 状态机）/
+#       --new-run 状态机 / #710 的 --evidence 取证表与 --rerun-job 单 job 重跑状态机）/
 #       孤儿导出（#274）/ CI 快路径分类（#289，与 ci.yml scope job 共用一份 denylist）/
 #       SYSMON 指标键集合（#309，4 处数据副本 + snapshot_builder 的 15 分支镜像）/ push 纪律
 #       （#309，push-ticket.sh 的 scope+验证标记+md 锁定+push 串联）/ md 生产锁定确认标记
@@ -369,8 +369,11 @@ check_ci_log_pattern() {
 check_wait_ci_jobs() {
     # wait-ci.sh 的 --status --jobs / --new-run（#618）：前者是 job 级单次快照（复盘里
     # 手写 `gh api runs/<id>/jobs` 轮询 91 次的替代入口），后者解决「刚 push 就查、命中
-    # 上一个 commit 的旧 run」的竞态。两者都是状态机 + 时序逻辑，靠真实 CI 验证一轮要
-    # 10+ 分钟，而错判会把 agent 引回手写轮询；selftest 用假 gh/git 的响应序列钉住。
+    # 上一个 commit 的旧 run」的竞态。#710 起还覆盖 --evidence（只读取证表：run/head/
+    # attempt、逐 job 的 job databaseId/conclusion/ran/失败 step + rerun 命令）与
+    # --rerun-job（重跑已绿单 job：先等 run 结束 → 取当前 attempt 的 job id → rerun →
+    # 等取值结论，逐次记录）。这些都是状态机 + 时序逻辑，靠真实 CI 验证一轮要 10+ 分钟，
+    # 而错判会把 agent 引回手写轮询；selftest 用假 gh/git 的响应序列钉住，不联网。
     "$ROOT/scripts/wait-ci.sh" --selftest
 }
 
@@ -673,7 +676,7 @@ run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
 run_step "vendored JSON version consistency" check_json_vendor_version
 run_step "ci-log error pattern" check_ci_log_pattern
-run_step "wait-ci job snapshot + new-run (#618)" check_wait_ci_jobs
+run_step "wait-ci job snapshot + evidence/rerun-job (#618/#710)" check_wait_ci_jobs
 run_step "gtest discovery timeout (#227)" check_gtest_discovery_timeout
 run_step "commit subject rules (#265)" check_commit_subject
 run_step "gate status slots + push admission (#316)" check_gate_status

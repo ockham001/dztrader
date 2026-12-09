@@ -75,6 +75,44 @@
 #
 # 退出码: 0=全部通过, 1=有失败（--fail-on-cancel 时取消也算）, 2=超时/无 run/参数或环境错误,
 #         3=仅 --status 下：检查仍在跑（非失败；稍后再查一次即可）
+#
+# flake 取证 / 单 job 重跑（#710；#694 复盘要求，**禁止手写 gh 轮询 + sleep**）:
+#   ./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]
+#                                             # **只读快照**，输出可直接贴 issue/PR 的
+#                                             # Markdown 表：run id/url、head sha、attempt、
+#                                             # 每 job 的 name / job databaseId / conclusion /
+#                                             # 起止时间 / ran / 失败 step，以及
+#                                             # `gh run rerun <run> --job <id>` 命令模板。
+#                                             # <pr|run>：≥8 位数字或含 /runs/ 视为 run，
+#                                             # 其余按 PR；也可用 --pr/--run/--sha/--branch
+#                                             # 显式指定。默认取最新 attempt，历史 attempt
+#                                             # 用 --attempt N 取。
+#                                             # ran=yes 表示该 job 在本 attempt 真正执行过；
+#                                             # no = 沿用更早 attempt 的快照（GitHub 每个
+#                                             # attempt 都会物化全部 job，未重跑的沿用旧时间）
+#                                             # 或 skipped（时间戳不可信）。
+#                                             # --json：同数据的结构化 JSON（agent 消费）。
+#                                             # 退出码：0=快照已输出（**不判定 CI 结论**，
+#                                             # 红 run 也返回 0）/ 2=参数或取数错误。
+#   ./scripts/wait-ci.sh --rerun-job <job-name> --pr <n> [--times N]
+#                                             # 重跑**指定单个 job**（已绿也可——flake 取证
+#                                             # 要重跑已绿 job；--rerun-failed 只重跑失败 job）。
+#                                             # 流程：解析当前 run → 等 run 结束（复用 #557
+#                                             # 的保护，避免 cannot be rerun）→ 取**当前
+#                                             # attempt** 的 job databaseId（浏览器 URL 里的
+#                                             # number 不是 id，用旧 attempt 的 id 会被拒）→
+#                                             # rerun → 等该 job 出结论 → 逐次记录。
+#                                             # N 次后输出「连续 N 次全绿 / 第 k 次红」。
+#                                             # --times 默认 1；也可用 --run <id> 指定 run。
+#                                             # 退出码：0=连续 N 次全绿 / 1=第 k 次红 /
+#                                             # 2=参数、解析、rerun 被拒或超时。
+#
+# 为什么需要 --evidence / --rerun-job（#694 复盘 §2 P1-1）：AGENTS 要求「等 CI 只允许
+# wait-ci.sh、禁止手写 gh 轮询」，但 flake 取证要重跑已绿 job，且 --status --jobs 不带
+# job databaseId / attempt，产不出可贴 issue 的证据。结果父代理手写 gh run view×7 +
+# gh api .../jobs + gh run rerun --job×3 + sleep（13 次调用、1 次被 GitHub 拒），CI 取证
+# 约 31min（占该票 45% 墙钟）。这两条子命令把该流程收敛为唯一入口；--selftest 用离线
+# 假 gh 夹具钉住状态机与证据表形态（不联网）。
 
 set -uo pipefail
 
@@ -93,6 +131,15 @@ HEARTBEAT="${WAIT_CI_HEARTBEAT:-300}"
 CI_WORKFLOW="${WAIT_CI_WORKFLOW:-ci.yml}"
 FAIL_ON_CANCEL=0
 RERUN_FAILED=0   # --rerun-failed：等到 run 结束 → 只重跑失败 job → 继续等
+# --evidence / --rerun-job（#710）：flake 取证的两个唯一入口。两者互斥于
+# --status / --rerun-failed，参数解析后统一校验（见 main）。
+EVIDENCE=0       # --evidence：只读取证快照（Markdown 表 / --json）
+EVIDENCE_JSON=0  # --json：--evidence 输出结构化 JSON（agent 消费）
+ATTEMPT=""       # --attempt N：--evidence 取第 N 个 attempt（默认最新）
+RERUN_JOB=""     # --rerun-job <job-name>：重跑单个 job 并逐次记录结论
+TIMES=1          # --times N：--rerun-job 的重跑次数（默认 1）
+TIMES_SET=0      # 是否显式给了 --times（用于「--times 只能配 --rerun-job」校验）
+POSARG=""        # 位置参数：延后判定（--evidence 下 ≥8 位数字/带 /runs/ 视为 run）
 JOBS=0           # --jobs：逐 job 明细（--status 单次快照 / 等待模式失败时）
 NEW_RUN=0        # --new-run：只等目标 head commit 的 run（push 竞态）
 # --no-await-merge / WAIT_CI_AWAIT_MERGE=0：CI 绿即退出，不查 PR 合并态（#633 C3 逃生口）
@@ -143,18 +190,23 @@ seq_get() {
 }
 is_snapshot=0
 json_fields=""
+jq_expr=""
+# 取 --json / --jq 的值（--json a,b 与 --jq <expr> 的形态）。
+# 注意：本段整体在单引号字符串 FAKE_GH_BODY 内，**注释里不能再出现单引号**——
+# 它会提前终止字符串并把后半段当命令执行（#710 实现时踩过）。
+# 三处分流都靠它们：
+#   * pr view 合并态 vs head sha（state/mergeStateStatus/autoMergeRequest/mergedAt）
+#   * run view 的 --evidence（#710）：同一个 --json 字段集，表格输出 @tsv、--json 输出对象，
+#     因此再按 --jq 是否含 @tsv 分流
+#   * --rerun-job（#710）：`--json attempt,jobs` 形态（取当前 attempt + job databaseId）
+prev=""
 for a in "$@"; do
     case "$a" in
         *"\"RUN\""*) is_snapshot=1 ;;
     esac
-done
-# 取 --json 的值（`gh ... --json a,b` ）。pr view 有两类查询形态：合并态（state/
-# mergeStateStatus/autoMergeRequest/mergedAt）与 head sha（headRefOid），必须分流，
-# 否则合并态查询会拿到一个裸 sha（#633 C3 夹具）。
-prev=""
-for a in "$@"; do
     case "$prev" in
         --json) json_fields="$a" ;;
+        --jq) jq_expr="$a" ;;
     esac
     prev="$a"
 done
@@ -195,17 +247,45 @@ case "${1:-}/${2:-}" in
     pr/list) seq_get prlist ;;
     run/list) seq_get runlist ;;
     run/view)
-        if [ "$is_snapshot" -eq 1 ]; then
-            if [ -n "${FAKE_GH_RUNVIEW_ERR:-}" ]; then
-                printf '%s\n' "$FAKE_GH_RUNVIEW_ERR" >&2
-                exit 1
-            fi
-            seq_get runview_snapshot
-        else
-            seq_get runview
-        fi
+        case ",$json_fields," in
+            # --evidence（#710）：一次调用同时拿 run 元数据 + 逐 job 明细（含 steps）。
+            # 表格与 --json 共用同一 --json 字段集，按 --jq 是否含 @tsv 分流：
+            # 表格输出 META/JOB 行，--json 输出单个 JSON 对象。
+            *",headSha,"*)
+                if [ -n "${FAKE_GH_EVIDENCE_ERR:-}" ]; then
+                    printf '%s\n' "$FAKE_GH_EVIDENCE_ERR" >&2
+                    exit 1
+                fi
+                case "$jq_expr" in
+                    *@tsv*) seq_get runevidence ;;
+                    *) seq_get runevidence_json ;;
+                esac
+                ;;
+            # --rerun-job（#710）：取当前 attempt + job databaseId，以及重跑后的轮询。
+            *",attempt,"*) seq_get runattempt ;;
+            *)
+                if [ "$is_snapshot" -eq 1 ]; then
+                    if [ -n "${FAKE_GH_RUNVIEW_ERR:-}" ]; then
+                        printf '%s\n' "$FAKE_GH_RUNVIEW_ERR" >&2
+                        exit 1
+                    fi
+                    seq_get runview_snapshot
+                else
+                    seq_get runview
+                fi
+                ;;
+        esac
         ;;
-    run/rerun) printf "rerun queued\n" ;;
+    run/rerun)
+        # --rerun-job（#710）的拒绝路径：当前 attempt 之外的 job id 报
+        # `job <id> cannot be rerun`，run 未结束报 `cannot be rerun; ... already running`。
+        # 一律走 stderr + 非 0（生产实现把 gh stderr 原样透出）。
+        if [ -n "${FAKE_GH_RERUN_ERR:-}" ]; then
+            printf '%s\n' "$FAKE_GH_RERUN_ERR" >&2
+            exit "${FAKE_GH_RERUN_RC:-1}"
+        fi
+        printf "rerun queued\n"
+        ;;
     api/*) seq_get api ;;
     *) exit 1 ;;
 esac
@@ -295,6 +375,23 @@ selftest_wait_ci() {
         if [ -f "$tmp/gh-calls" ] && grep -q -- "$1" "$tmp/gh-calls"; then
             _fail "fake gh must not be called with: $1"
         fi
+        return 0
+    }
+    # 调用时序断言（#710）：`--rerun-job` 的核心不变量是「先等 run 结束、再 rerun」，
+    # 而 _want_call 只看累积日志、断不了顺序。gh-calls 是逐次追加的文本，行号即时间序。
+    _want_call_before() { # <first-pattern> <later-pattern>
+        local line_a line_b
+        line_a="$(grep -n -F -- "$1" "$tmp/gh-calls" 2>/dev/null | head -1 | cut -d: -f1)"
+        line_b="$(grep -n -F -- "$2" "$tmp/gh-calls" 2>/dev/null | head -1 | cut -d: -f1)"
+        if [ -z "$line_a" ] || [ -z "$line_b" ] || [ "$line_a" -ge "$line_b" ]; then
+            _fail "expected call order: \"$1\" (line ${line_a:-none}) before \"$2\" (line ${line_b:-none})"
+        fi
+        return 0
+    }
+    _want_call_count() { # <pattern> <expected-count>
+        local got
+        got="$(grep -c -F -- "$1" "$tmp/gh-calls" 2>/dev/null || true)"
+        [ "$got" = "$2" ] || _fail "fake gh call count for \"$1\": got ${got:-0}, want $2"
         return 0
     }
     _begin() {
@@ -712,6 +809,235 @@ EOF
     _want_err "timeout after"
     _end
 
+    # ===== #710：--evidence / --rerun-job（flake 取证唯一入口）===============
+    # 夹具按 #694 的真实形态构造：run 48115473326 的 attempt 1/2/3 全绿（Windows
+    # (ctp-master) 的 3 个 job id 见 .cache/handoff/2026-12-09-694-close.md）；
+    # run 48095977959 的 attempt 1/2 红、失败 step = C++ Tests (shard)。
+    #
+    # 假 gh 不执行 jq：响应文件就是生产实现 `--jq` 之后的**原始输出行**，列序必须与
+    # 生产 jq 一致（表格 = META/JOB @tsv 行；rerun-job 轮询 = attempt 行 + job @tsv 行）。
+    # 这是刻意取舍：离线钉状态机与输出形态，jq 表达式本身由 AC1 的真 run 实测覆盖。
+
+    _begin "--evidence prints a markdown table with job ids and rerun command"
+    _resp runevidence 001 <<'EOF'
+META	completed	success	8bc2202e19785b9fb24307b57c470d45b271e88a	https://github.com/ockham001/dztrader/actions/runs/48115473326	3	2026-12-08T17:37:28Z	CI	48115473326
+JOB	Windows (ctp-master)	147669531709	completed	success	2026-12-08T17:37:34Z	2026-12-08T17:45:43Z	489	-	yes
+JOB	Linux (webui)	147669533911	completed	success	2026-12-08T17:13:32Z	2026-12-08T17:21:43Z	491	-	no
+JOB	Linux (GCC Release)	147669605937	completed	skipped	2026-12-08T17:37:38Z	2026-12-08T17:12:52Z	-	-	no
+EOF
+    _wrun --evidence 48115473326
+    _want_rc 0
+    _want_out "CI evidence: run 48115473326 attempt 3"
+    _want_out "| 1 | Windows (ctp-master) | 147669531709 | success | yes |"
+    _want_out "| 3 | Linux (GCC Release) | 147669605937 | skipped | no |"
+    _want_out "gh run rerun 48115473326 --job <job-id>"
+    _want_out "hint: run is at attempt 3"
+    _want_call "run view 48115473326 --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs"
+    _want_no_call "pr view"
+    _end
+
+    _begin "--evidence --attempt passes the attempt through to gh"
+    _resp runevidence 001 <<'EOF'
+META	completed	success	8bc2202e19785b9fb24307b57c470d45b271e88a	https://github.com/ockham001/dztrader/actions/runs/48115473326	1	2026-12-08T17:12:37Z	CI	48115473326
+JOB	Windows (ctp-master)	147654982507	completed	success	2026-12-08T17:17:20Z	2026-12-08T17:26:10Z	530	-	yes
+EOF
+    _wrun --evidence 48115473326 --attempt 1
+    _want_rc 0
+    _want_out "| 1 | Windows (ctp-master) | 147654982507 | success | yes |"
+    _want_call "run view 48115473326 --attempt 1 --json attempt,status"
+    _want_no_out "hint: run is at attempt"
+    _end
+
+    # 快照只负责取证，不判定 CI 结论：红 run 也要 exit 0（否则 agent 会把它当失败重试）
+    _begin "--evidence on a red run still exits 0 and shows the failed step"
+    _resp runevidence 001 <<'EOF'
+META	completed	failure	4a19d94ec938be02465056e91a6a83c99267a04e	https://github.com/ockham001/dztrader/actions/runs/48095977959	1	2026-12-08T15:38:09Z	CI	48095977959
+JOB	Windows (ctp-master)	147584644817	completed	failure	2026-12-08T15:41:46Z	2026-12-08T15:49:27Z	461	C++ Tests (shard)	yes
+EOF
+    _wrun --evidence 48095977959
+    _want_rc 0
+    _want_out "conclusion: failure"
+    _want_out "C++ Tests (shard)"
+    _end
+
+    _begin "--evidence --json prints the structured snapshot"
+    _resp runevidence_json 001 <<'EOF'
+{"run":{"id":48115473326,"attempt":3,"conclusion":"success"},"jobs":[{"name":"Windows (ctp-master)","databaseId":147669531709,"ranThisAttempt":true}],"rerunCommand":"gh run rerun 48115473326 --job <job-id>"}
+EOF
+    _wrun --evidence 48115473326 --json
+    _want_rc 0
+    _want_out '"rerunCommand"'
+    _want_out '"ranThisAttempt":true'
+    _end
+
+    # 不存在的 attempt：gh 报 failed to get run: HTTP 404 ...，错误行必须带出来，
+    # 否则「为什么没有 attempt 4」会变成不可见（#621 同类问题）。
+    _begin "--evidence surfaces the gh error for a missing attempt"
+    export FAKE_GH_EVIDENCE_ERR="failed to get run: HTTP 404: Not Found (https://api.github.com/repos/ockham001/dztrader/actions/runs/48115473326/attempts/4?exclude_pull_requests=true)"
+    _wrun --evidence 48115473326 --attempt 4
+    unset FAKE_GH_EVIDENCE_ERR
+    _want_rc 2
+    _want_err "cannot read run 48115473326 attempt 4"
+    _want_err "HTTP 404"
+    _end
+
+    # 位置参数自动判别：3 位 = PR（取 head commit 的 run），11 位 = run id
+    _begin "--evidence <pr> resolves the run of the PR head commit"
+    _resp runlist 001 <<'EOF'
+999888
+EOF
+    _resp runevidence 001 <<'EOF'
+META	completed	success	0123456789abcdef	https://github.com/o/r/actions/runs/999888	1	2026-12-08T10:00:00Z	CI	999888
+JOB	Linux (GCC Release)	147651768098	completed	success	2026-12-08T10:00:10Z	2026-12-08T10:19:41Z	1171	-	yes
+EOF
+    _wrun --evidence 718
+    _want_rc 0
+    _want_out "run 999888 attempt 1"
+    _want_call "pr view 718 --json headRefOid"
+    _end
+
+    _begin "--evidence without a target is a usage error"
+    _wrun --evidence
+    _want_rc 2
+    _end
+
+    _begin "--json without --evidence is a usage error"
+    _wrun --json --pr 5
+    _want_rc 2
+    _want_err "only valid with --evidence"
+    _end
+
+    # ---- --rerun-job：AC2 核心——run 未结束时先等再 rerun --------------------
+    # 夹具：run 999 先 in_progress（wait_run 第一轮）→ 1s 后 completed success
+    # （第二轮）；之后才允许出现 run rerun。gh-calls 是逐次追加的文本，行号即时间序，
+    # 用 _want_call_before 钉「先等后 rerun」，_want_call_count 钉住了两轮轮询。
+    _begin "--rerun-job waits for the run to finish before rerunning (AC2)"
+    _resp runlist 001 <<'EOF'
+999
+EOF
+    _resp runview 001 <<'EOF'
+in_progress		Windows (ctp-master)=in_progress
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _resp runattempt 001 <<'EOF'
+1
+Windows (ctp-master)	147654982507	completed	success	530	-
+EOF
+    _resp runattempt 002 <<'EOF'
+2
+Windows (ctp-master)	147662765568	completed	success	469	-
+EOF
+    _wrun --rerun-job "Windows (ctp-master)" --pr 694
+    _want_rc 0
+    _want_out "waiting for run 999 to finish"
+    _want_out 'rerun #1 of job "Windows (ctp-master)" queued'
+    _want_out 'attempt 2: job "Windows (ctp-master)" id=147662765568'
+    _want_out 'is green for 1 consecutive rerun(s) in run 999'
+    _want_call "run rerun 999 --job 147654982507"
+    _want_call_count "run view 999 --json status,conclusion,jobs" 2
+    _want_call_before "run view 999 --json status,conclusion,jobs" "run rerun 999 --job"
+    _end
+
+    # 每次 rerun 都 +1 attempt、job databaseId 每个 attempt 一套：第二轮必须用
+    # 刚等到的 attempt 2 的 id（222），复用第一轮 id（111）会被 GitHub 拒。
+    _begin "--rerun-job --times 2 reruns with the fresh attempt's job id each time"
+    _resp runlist 001 <<'EOF'
+999
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _resp runattempt 001 <<'EOF'
+1
+Windows (ctp-master)	111	completed	success	530	-
+EOF
+    _resp runattempt 002 <<'EOF'
+2
+Windows (ctp-master)	222	completed	success	469	-
+EOF
+    _resp runattempt 003 <<'EOF'
+3
+Windows (ctp-master)	333	completed	success	471	-
+EOF
+    _wrun --rerun-job "Windows (ctp-master)" --pr 694 --times 2
+    _want_rc 0
+    _want_out 'is green for 2 consecutive rerun(s) in run 999'
+    _want_call "run rerun 999 --job 111"
+    _want_call "run rerun 999 --job 222"
+    _want_call_count "run rerun 999 --job" 2
+    _end
+
+    _begin "--rerun-job reports the red rerun and exits 1"
+    _resp runlist 001 <<'EOF'
+999
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _resp runattempt 001 <<'EOF'
+1
+Windows (ctp-master)	111	completed	success	530	-
+EOF
+    _resp runattempt 002 <<'EOF'
+2
+Windows (ctp-master)	222	completed	success	469	-
+EOF
+    _resp runattempt 003 <<'EOF'
+3
+Windows (ctp-master)	333	completed	failure	461	C++ Tests (shard)
+EOF
+    _wrun --rerun-job "Windows (ctp-master)" --pr 694 --times 2
+    _want_rc 1
+    _want_err 'turned red at rerun 2 of 2'
+    _end
+
+    # GitHub 的拒绝形态（#694 实测：旧 attempt 的 id → `job <id> cannot be rerun`；
+    # run 未结束 → `cannot be rerun; This workflow is already running`）：必须 exit 2
+    # 且把 gh 的原文透出，不能静默当成功。
+    _begin "--rerun-job surfaces the rerun rejection"
+    _resp runlist 001 <<'EOF'
+999
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _resp runattempt 001 <<'EOF'
+1
+Windows (ctp-master)	147654982507	completed	success	530	-
+EOF
+    export FAKE_GH_RERUN_ERR="job 147654982507 cannot be rerun"
+    _wrun --rerun-job "Windows (ctp-master)" --pr 694
+    unset FAKE_GH_RERUN_ERR
+    _want_rc 2
+    _want_err "rerun rejected for job 147654982507"
+    _want_err "cannot be rerun"
+    _end
+
+    _begin "--rerun-job fails fast on an unknown job name"
+    _resp runlist 001 <<'EOF'
+999
+EOF
+    _resp runview 001 <<'EOF'
+completed	success	Linux (webui)=success
+EOF
+    _resp runattempt 001 <<'EOF'
+1
+Linux (webui)	555	completed	success	491	-
+EOF
+    _wrun --rerun-job "Windows (ctp-master)" --pr 694
+    _want_rc 2
+    _want_err 'no job named "Windows (ctp-master)"'
+    _want_err "--evidence 999"
+    _end
+
+    _begin "--rerun-job with --rerun-failed is a usage error"
+    _wrun --rerun-job "X" --pr 5 --rerun-failed
+    _want_rc 2
+    _want_err "cannot be combined"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
         return 1
@@ -734,11 +1060,17 @@ while [ $# -gt 0 ]; do
         --new-run) NEW_RUN=1; shift ;;
         --no-await-merge) AWAIT_MERGE=0; shift ;;
         --rerun-failed) RERUN_FAILED=1; shift ;;
+        --evidence) EVIDENCE=1; shift ;;
+        --json) EVIDENCE_JSON=1; shift ;;
+        --attempt) ATTEMPT="${2:?--attempt needs a value}"; shift 2 ;;
+        --rerun-job) RERUN_JOB="${2:?--rerun-job needs a job name}"; shift 2 ;;
+        --times) TIMES="${2:?--times needs a value}"; TIMES_SET=1; shift 2 ;;
         -*) echo "error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
-            if [ -z "$MODE" ]; then
-                MODE=pr
-                TARGET="$1"
+            # 位置参数延后判定：--evidence 的 target 既可以是 PR 号也可以是 run id/url
+            # （见下方「≥8 位数字或含 /runs/ 视为 run」），其它模式仍是 PR 号。
+            if [ -z "$POSARG" ]; then
+                POSARG="$1"
                 shift
             else
                 echo "error: unexpected argument: $1" >&2
@@ -749,16 +1081,92 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# 位置参数 → target（普通模式 = PR 号，与历史行为一致）
+if [ -n "$POSARG" ]; then
+    if [ -n "$MODE" ]; then
+        echo "error: unexpected argument: $POSARG (target already set by --$MODE)" >&2
+        usage >&2
+        exit 2
+    fi
+    if [ "$EVIDENCE" -eq 1 ]; then
+        case "$POSARG" in
+            *"/runs/"*) MODE=run; TARGET="$POSARG" ;;
+            *[!0-9]*)
+                echo "error: --evidence needs a PR number or a run id/url (got: $POSARG)" >&2
+                exit 2
+                ;;
+            *)
+                # GitHub Actions 的 run id 是 9–11 位（本仓实测 48115473326），PR 号是
+                # 3 位数（#717）；8 位阈值留足余量。歧义时用 --pr / --run 显式指定。
+                if [ "${#POSARG}" -ge 8 ]; then MODE=run; else MODE=pr; fi
+                TARGET="$POSARG"
+                ;;
+        esac
+    else
+        MODE=pr
+        TARGET="$POSARG"
+    fi
+fi
+
 # --selftest 不联网、不需要 gh：在目标/超时校验之前返回，供 preflight / CI 调用
 if [ "$SELFTEST" -eq 1 ]; then
     selftest_wait_ci
     rc=$?
-    [ "$rc" -eq 0 ] && printf 'selftest: wait-ci status --jobs + new-run ok\n'
+    [ "$rc" -eq 0 ] && printf 'selftest: wait-ci status --jobs + new-run + evidence/rerun-job ok\n'
     exit "$rc"
 fi
 
 if [ -z "$MODE" ]; then
     usage >&2
+    exit 2
+fi
+
+# --evidence / --rerun-job（#710）的组合校验：两者互斥于 --status / --rerun-failed /
+# --new-run（它们的语义与目标选择都不同，静默取一个会让调用方以为另一个生效了）。
+if [ "$EVIDENCE" -eq 1 ] && [ "$STATUS" -eq 1 ]; then
+    echo "error: --evidence cannot be combined with --status" >&2
+    exit 2
+fi
+if [ "$EVIDENCE" -eq 1 ] && [ "$RERUN_FAILED" -eq 1 ]; then
+    echo "error: --evidence cannot be combined with --rerun-failed" >&2
+    exit 2
+fi
+if [ -n "$RERUN_JOB" ] && [ "$STATUS" -eq 1 ]; then
+    echo "error: --rerun-job cannot be combined with --status" >&2
+    exit 2
+fi
+if [ -n "$RERUN_JOB" ] && [ "$RERUN_FAILED" -eq 1 ]; then
+    echo "error: --rerun-job cannot be combined with --rerun-failed (use one of them)" >&2
+    exit 2
+fi
+if [ "$EVIDENCE_JSON" -eq 1 ] && [ "$EVIDENCE" -ne 1 ]; then
+    echo "error: --json is only valid with --evidence" >&2
+    exit 2
+fi
+if [ -n "$ATTEMPT" ] && [ "$EVIDENCE" -ne 1 ]; then
+    echo "error: --attempt is only valid with --evidence (use --run <id> to pick a run)" >&2
+    exit 2
+fi
+if [ "$TIMES_SET" -eq 1 ] && [ -z "$RERUN_JOB" ]; then
+    echo "error: --times is only valid with --rerun-job" >&2
+    exit 2
+fi
+# --attempt 只认 >=1：gh 的 --attempt 0 等价于「最新 attempt」（uint 零值），静默接受会
+# 让调用方以为取到了 attempt 0 的证据。
+if [ -n "$ATTEMPT" ]; then
+    case "$ATTEMPT" in
+        ''|*[!0-9]*) echo "error: --attempt must be a positive integer (got: $ATTEMPT)" >&2; exit 2 ;;
+    esac
+    if [ "$ATTEMPT" -lt 1 ]; then
+        echo "error: --attempt must be >= 1 (got: $ATTEMPT)" >&2
+        exit 2
+    fi
+fi
+case "$TIMES" in
+    ''|*[!0-9]*) echo "error: --times must be a positive integer (got: $TIMES)" >&2; exit 2 ;;
+esac
+if [ "$TIMES" -lt 1 ]; then
+    echo "error: --times must be >= 1 (got: $TIMES)" >&2
     exit 2
 fi
 
@@ -1470,6 +1878,353 @@ rerun_failed() {
     return "$rerun_rc"
 }
 
+# ---- --evidence：flake 取证只读快照（#710）----
+#
+# 一次 gh 调用拿 run 元数据 + 逐 job 明细（含 steps），输出可直接贴 issue/PR 的 Markdown
+# 表（或 --json）。#694 复盘：父代理为了取证手写 gh run view×7 + gh api .../jobs + sleep
+# （13 次调用、1 次被 GitHub 拒），因为没有「job databaseId + attempt + 失败 step 一次拿全」
+# 的入口。--evidence 就是这条入口。
+#
+# **只读**：绝不触发 rerun（那是 --rerun-job 的职责），所以审查者也能用（verifier-prompt
+# 的只读白名单）。
+#
+# 关键事实（gh 2.x 实测，决定实现形态）：
+#   * `gh run view <run> --attempt N --json attempt,status,conclusion,startedAt,headSha,url,
+#     workflowName,databaseId,jobs` 一条命令同时给 run 级与 job 级数据；--attempt N 时
+#     `.attempt == N`。
+#   * `/runs/<id>/attempts` 列表端点在本仓 GitHub 上 404，**不要用它**枚举 attempt；
+#     历史 attempt 只能靠 --attempt N 逐个取。
+#   * GitHub 的每个 attempt 都会物化**全部** job（未重跑的 job 沿用更早 attempt 的时间戳与
+#     结论），所以必须标 `ran`：job.startedAt >= attempt.startedAt 且非 skipped 才是本
+#     attempt 真执行过。没有这一列，attempt 2/3 的表会被误读成「全部 job 又跑了一遍」。
+#   * jobs[] 的数组顺序跨 attempt 不一致，输出按 databaseId 升序，保证产物可复现。
+
+# 解析「当前 run」（与 --rerun-failed 的 _newest_failed_run 相对：这里要**最新** run，
+# 不管绿红——取证与重跑已绿 job 都要它）。
+_current_run() {
+    "$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
+        --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true
+}
+
+resolve_current_run() {
+    local mode="$1" target="$2" full_sha=""
+    case "$mode" in
+        run) printf '%s\n' "${target##*/}" ;;
+        pr)
+            full_sha="$("$GH_BIN" pr view "$target" --json headRefOid --jq '.headRefOid' 2>/dev/null || true)"
+            [ -n "$full_sha" ] || return 0
+            _current_run --commit "$full_sha"
+            ;;
+        sha)
+            full_sha="$(git -C "$ROOT" rev-parse --verify --quiet "${target}^{commit}" 2>/dev/null || true)"
+            [ -n "$full_sha" ] || return 0
+            _current_run --commit "$full_sha"
+            ;;
+        branch)
+            _current_run --branch "$target"
+            ;;
+    esac
+}
+
+# evidence 的 jq 表达式：表格（META/JOB 行）与 JSON 各一份。两段共用 secs/non_empty 定义，
+# 与 print_job_snapshot 的口径一致（零值时间戳 0001-01-01 视为无时间；空串统一成 "-"）。
+# 为什么不共用一次 gh 调用再在 bash 里重组 JSON：gh --jq 是唯一可用的 jq（不假设系统有
+# jq），一次调用只能给一种输出形态；表格/JSON 各调一次、各自一次 API 是最少依赖的形态。
+_evidence_jq_table() {
+    cat <<'JQ'
+def secs: if . == null or . == "" or (startswith("0001-")) then null
+          else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+def non_empty: if . == null or . == "" then "-" else . end;
+def ts: if . == null or . == "" or (startswith("0001-")) then "-" else . end;
+(.attempt | tostring) as $att | (.startedAt | ts) as $astart |
+(["META", (.status // "-"), (.conclusion | non_empty), (.headSha // "-"),
+  (.url // "-"), $att, $astart, (.workflowName // "-"), (.databaseId | tostring)] | @tsv),
+(.jobs | sort_by(.databaseId)[] | . as $j |
+  ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | join(", ") | non_empty) as $fail |
+  (($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
+     (if $e != null and $s != null then ($e - $s)
+      elif $s != null then ((now | floor) - $s) else null end)) as $dur |
+  # skipped job 的 startedAt/completedAt 不可信（实测 finished 早于 started，duration 为负），
+  # 一律显示 "-"；非正 duration 同理（fmt_duration 的口径）。
+  ["JOB", $j.name, ($j.databaseId | tostring), $j.status, ($j.conclusion | non_empty),
+   (if $j.conclusion == "skipped" then "-" else ($j.startedAt | ts) end),
+   (if $j.conclusion == "skipped" then "-" else ($j.completedAt | ts) end),
+   (if $dur != null and $dur > 0 then ($dur | tostring) else "-" end), $fail,
+   (if $j.conclusion == "skipped" then "no"
+    elif $astart != "-" and ($j.startedAt // "") != "" and $j.startedAt >= $astart then "yes"
+    else "no" end)] | @tsv)
+JQ
+}
+
+_evidence_jq_json() {
+    cat <<'JQ'
+def secs: if . == null or . == "" or (startswith("0001-")) then null
+          else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+def non_empty: if . == null or . == "" then null else . end;
+. as $run | (.startedAt // "") as $astart |
+{
+  run: {id: .databaseId, url: .url, headSha: .headSha, workflow: .workflowName,
+        attempt: .attempt, attemptStart: .startedAt, status: .status,
+        conclusion: .conclusion},
+  jobs: [ (.jobs | sort_by(.databaseId)[]) | . as $j |
+    {name: .name, databaseId: .databaseId, status: .status,
+     conclusion: .conclusion,
+     ranThisAttempt: (if .conclusion == "skipped" then false
+                      elif ($astart != "" and (.startedAt // "") != "" and .startedAt >= $astart) then true
+                      else false end),
+     startedAt: .startedAt, completedAt: .completedAt,
+     durationSecs: (if .conclusion == "skipped" then null
+                    else ($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
+                      if $s == null then null
+                      elif $e != null then (if ($e - $s) > 0 then ($e - $s) else null end)
+                      else ((now | floor) - $s) end
+                    end),
+     failedStep: ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | first | non_empty)} ],
+  rerunCommand: ("gh run rerun " + (.databaseId | tostring) + " --job <job-id>")
+}
+JQ
+}
+
+# 输出取证快照。退出码：0=已输出（**不判定 CI 结论**，红 run 也 0）/ 2=参数或取数错误。
+evidence_main() {
+    local rid raw err rc=0 line _kind jq_expr
+    local status conclusion head url att astart wf _dbid
+    local _n=0 name jid jstatus jconclusion jstarted jfinished jdur jfail jran meta_seen=0
+    rid="$(resolve_current_run "$MODE" "$TARGET" | head -1)"
+    if [ -z "$rid" ]; then
+        echo "wait-ci: cannot resolve a run for $MODE $TARGET" >&2
+        return 2
+    fi
+    if [ "$EVIDENCE_JSON" -eq 1 ]; then
+        jq_expr="$(_evidence_jq_json)"
+    else
+        jq_expr="$(_evidence_jq_table)"
+    fi
+    err="$(mktemp 2>/dev/null)" || err="/dev/null"
+    # gh 的 stdout 为空 + 非 0 = 读不到（如 --attempt 超出实际 attempt 数：gh 报
+    # `failed to get run: HTTP 404 ...`）。把 stderr 首行进错误行（#621 先例：只报
+    # cannot read 会把根因藏住）。
+    if [ -n "$ATTEMPT" ]; then
+        raw="$("$GH_BIN" run view "$rid" --attempt "$ATTEMPT" \
+            --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs \
+            --jq "$jq_expr" 2>"$err")" || rc=$?
+    else
+        raw="$("$GH_BIN" run view "$rid" \
+            --json attempt,status,conclusion,startedAt,headSha,url,workflowName,databaseId,jobs \
+            --jq "$jq_expr" 2>"$err")" || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] || [ -z "$raw" ]; then
+        local detail
+        detail="$(head -n 1 "$err" 2>/dev/null)"
+        if [ -n "$ATTEMPT" ]; then
+            echo "wait-ci: cannot read run $rid attempt $ATTEMPT (exit $rc${detail:+: $detail})" >&2
+        else
+            echo "wait-ci: cannot read run $rid (exit $rc${detail:+: $detail})" >&2
+        fi
+        [ "$err" = "/dev/null" ] || rm -f "$err"
+        return 2
+    fi
+    [ "$err" = "/dev/null" ] || rm -f "$err"
+    if [ "$EVIDENCE_JSON" -eq 1 ]; then
+        # 一行 JSON：供 agent 用 jq 消费（字段名与 gh 一致，ranThisAttempt 是 gh 没有的
+        # 派生判定，见函数头注释）。
+        printf '%s\n' "$raw"
+        return 0
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            META$'\t'*)
+                meta_seen=1
+                IFS=$'\t' read -r _kind status conclusion head url att astart wf _dbid <<<"$line"
+                printf 'CI evidence: run %s attempt %s\n' "$rid" "$att"
+                printf 'run:             %s\n' "$url"
+                printf 'head:            %s\n' "$head"
+                printf 'workflow:        %s\n' "$wf"
+                printf 'status:          %s (conclusion: %s)\n' "$status" "$conclusion"
+                printf 'attempt started: %s\n' "$astart"
+                printf '\n'
+                printf '| # | job | job id | conclusion | ran | started | finished | duration | failed step |\n'
+                printf '|---|---|---|---|---|---|---|---|---|\n'
+                ;;
+            JOB$'\t'*)
+                IFS=$'\t' read -r _kind name jid jstatus jconclusion jstarted jfinished jdur jfail jran <<<"$line"
+                _n=$((_n + 1))
+                # in_progress job 没有 conclusion（"-"）时显示 status，避免一列全空
+                [ "$jconclusion" = "-" ] && jconclusion="$jstatus"
+                printf '| %d | %s | %s | %s | %s | %s | %s | %s | %s |\n' \
+                    "$_n" "$name" "$jid" "$jconclusion" "$jran" "$jstarted" "$jfinished" "$jdur" "$jfail"
+                ;;
+        esac
+    done <<<"$raw"
+    if [ "$meta_seen" -eq 0 ]; then
+        echo "wait-ci: unexpected response from gh for run $rid" >&2
+        return 2
+    fi
+    printf '\nran=yes: the job actually executed in this attempt; no: snapshot carried over from an earlier attempt, or skipped\n'
+    printf 'rerun a single job (job id from the table above): gh run rerun %s --job <job-id>\n' "$rid"
+    if [ -z "$ATTEMPT" ] && [ "$att" != "1" ]; then
+        printf 'hint: run is at attempt %s; add --attempt <n> to inspect an earlier attempt\n' "$att"
+    fi
+    return 0
+}
+
+# ---- --rerun-job：重跑指定单个 job（已绿也可），逐次记录结论（#710）----
+#
+# 与 --rerun-failed 的分工（别混用，混了会让 flaky 判定口径失效）：
+#   * --rerun-failed：**红** → 只重跑失败 job → 判 flaky（flaky-tests.md 规则 1 的唯一口径）
+#   * --rerun-job：**已绿** job 也要重跑（复现 / 取证 flake），按 --times N 连续跑 N 次
+# 共同点：都必须在 run 结束后才 rerun（#557：run 未结束时 gh 报
+# "cannot be rerun; This workflow is already running"），都取**当前 attempt** 的 job
+# databaseId（旧 attempt 的 id 会被 GitHub 拒：`job <id> cannot be rerun`）。
+#
+# 为什么不能用浏览器 URL 里的 job number：#694 实测 `gh run rerun --job <number>` 返回
+# 404；--job 只认 databaseId。
+#
+# 等待 job 结论的判据：**attempt 号严格递增** AND 该 job status=completed。只看 job 状态
+# 不够——rerun 刚发出时读到的还是旧 attempt 的 completed 结论，会把上一轮的绿当成这一轮
+# 的绿（#694 取证若这么做就是假证据）。
+
+# 读当前 attempt 的 job 列表：第一行 attempt 号，后续每行
+#   name \t databaseId \t status \t conclusion \t durationSecs \t failedStep
+# 用当前（不带 --attempt 的）run view：那个 attempt 的 job id 才是可 rerun 的。
+read_attempt_jobs() { # <run-id>
+    "$GH_BIN" run view "$1" --json attempt,jobs --jq '
+        def secs: if . == null or . == "" or (startswith("0001-")) then null
+                  else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+        def non_empty: if . == null or . == "" then "-" else . end;
+        (.attempt | tostring),
+        (.jobs | sort_by(.databaseId)[] | . as $j |
+            ([.steps[] | select(.conclusion=="failure" or .conclusion=="timed_out" or .conclusion=="cancelled") | .name] | join(", ") | non_empty) as $fail |
+            (($j.completedAt | secs) as $e | ($j.startedAt | secs) as $s |
+                (if $e != null and $s != null then ($e - $s)
+                 elif $s != null then ((now | floor) - $s) else null end)) as $dur |
+            [.name, (.databaseId | tostring), .status, ($j.conclusion | non_empty),
+             ($dur | non_empty), $fail] | @tsv)
+    ' 2>/dev/null
+}
+
+# 等待指定 job 在**新 attempt** 里出结论。直接调用（不要用 $() 捕获）：结果通过
+# RJ_ATTEMPT / RJ_LINES 回传——用命令替换会 fork 子 shell，全局赋值丢在子 shell 里。
+# 返回：0=全部绿 / 1=有 job 红 / 2=读不到或超时。
+RJ_ATTEMPT=""
+RJ_LINES=""
+wait_job_conclusion() { # <run-id> <job-name> <after-attempt>
+    local rid="$1" name="$2" after="$3" raw att deadline now matched
+    local all_done red
+    deadline=$(( $(date +%s) + TIMEOUT ))
+    while :; do
+        raw="$(read_attempt_jobs "$rid")" || raw=""
+        if [ -z "$raw" ]; then
+            echo "wait-ci: cannot read the jobs of run $rid while waiting for job \"$name\"" >&2
+            return 2
+        fi
+        att="$(printf '%s\n' "$raw" | head -n 1)"
+        case "$att" in
+            ''|*[!0-9]*)
+                echo "wait-ci: unexpected attempt value from gh: $att" >&2
+                return 2
+                ;;
+        esac
+        # attempt 未递增 = rerun 还没被 GitHub 接受/物化，读到的是上一轮结论，必须继续等
+        if [ "$att" -gt "$after" ]; then
+            matched="$(printf '%s\n' "$raw" | awk -F'\t' -v n="$name" '$1 == n')"
+            if [ -n "$matched" ]; then
+                all_done="$(printf '%s\n' "$matched" | awk -F'\t' '$3 != "completed" {c++} END {print (c+0 == 0 ? 1 : 0)}')"
+                if [ "$all_done" -eq 1 ]; then
+                    RJ_ATTEMPT="$att"
+                    RJ_LINES="$matched"
+                    red="$(printf '%s\n' "$matched" | awk -F'\t' \
+                        '$4 == "failure" || $4 == "timed_out" || $4 == "cancelled" {c++} END {print c+0}')"
+                    [ "$red" -eq 0 ] && return 0
+                    return 1
+                fi
+            fi
+        fi
+        now=$(date +%s)
+        if [ "$now" -ge "$deadline" ]; then
+            echo "wait-ci: timeout after ${TIMEOUT}s waiting for job \"$name\" in run $rid (attempt $after+)" >&2
+            return 2
+        fi
+        sleep "$INTERVAL"
+    done
+}
+
+rerun_job() {
+    local rid name="$RERUN_JOB" k=0 attempt_before raw jids jid out rc=0
+    rid="$(resolve_current_run "$MODE" "$TARGET" | head -1)"
+    if [ -z "$rid" ]; then
+        echo "wait-ci: cannot resolve a run for $MODE $TARGET" >&2
+        return 2
+    fi
+    echo "wait-ci: waiting for run $rid to finish before rerunning job \"$name\"..."
+    # 与 rerun_failed 同一条保护：wait_run 的终态路径用 exit，必须放子 shell；
+    # 这里只关心「等到结束」，不关心它当时绿还是红。
+    ( wait_run "$rid" >/dev/null 2>&1 ) || true
+    raw="$(read_attempt_jobs "$rid")" || raw=""
+    if [ -z "$raw" ]; then
+        echo "wait-ci: cannot read the jobs of run $rid" >&2
+        return 2
+    fi
+    attempt_before="$(printf '%s\n' "$raw" | head -n 1)"
+    case "$attempt_before" in
+        ''|*[!0-9]*)
+            echo "wait-ci: unexpected attempt value from gh: $attempt_before" >&2
+            return 2
+            ;;
+    esac
+    # 同名 job 在矩阵里可能出现多条（如分片后缀被去掉时）：全部重跑、全部等结论，
+    # 只要有一条红就算红——只挑一条会让取证漏掉另一条的实际结论。
+    jids="$(printf '%s\n' "$raw" | awk -F'\t' -v n="$name" '$1 == n {print $2}')"
+    if [ -z "$jids" ]; then
+        echo "wait-ci: no job named \"$name\" in run $rid (attempt $attempt_before)" >&2
+        echo "hint: ./scripts/wait-ci.sh --evidence $rid  # lists job names and ids" >&2
+        return 2
+    fi
+    echo "wait-ci: run $rid is at attempt $attempt_before; job \"$name\" id(s): $(printf '%s' "$jids" | tr '\n' ' ')"
+    while [ "$k" -lt "$TIMES" ]; do
+        k=$((k + 1))
+        while IFS= read -r jid; do
+            [ -n "$jid" ] || continue
+            if ! out="$("$GH_BIN" run rerun "$rid" --job "$jid" 2>&1)"; then
+                echo "wait-ci: rerun rejected for job $jid in run $rid: $out" >&2
+                return 2
+            fi
+        done <<<"$jids"
+        echo "wait-ci: rerun #$k of job \"$name\" queued (run $rid, attempt $attempt_before)"
+        # rerun 是异步的：先等一个轮询间隔再查，避免立刻读到旧 attempt 的 completed
+        # 结论（与 rerun_failed 的 sleep 同理）。
+        sleep "$INTERVAL"
+        RJ_ATTEMPT=""
+        RJ_LINES=""
+        wait_job_conclusion "$rid" "$name" "$attempt_before"
+        rc=$?
+        if [ "$rc" -eq 2 ]; then
+            return 2
+        fi
+        attempt_before="$RJ_ATTEMPT"
+        # 每次 rerun 都会 +1 attempt，job databaseId **每个 attempt 一套**（#710 实测），
+        # 所以下一轮必须用刚等到的这个 attempt 的 id，不能复用第一轮的旧 id
+        # （旧 id 会被 GitHub 拒：`job <id> cannot be rerun`）。
+        jids="$(printf '%s\n' "$RJ_LINES" | awk -F'\t' '{print $2}')"
+        printf '%s\n' "$RJ_LINES" | while IFS=$'\t' read -r jname jid jstatus jconclusion jdur jfail; do
+            [ -n "$jname" ] || continue
+            if [ "$jconclusion" = "success" ]; then
+                printf 'wait-ci: attempt %s: job "%s" id=%s | %s/%s | %s | failed_step=%s\n' \
+                    "$RJ_ATTEMPT" "$jname" "$jid" "$jstatus" "$jconclusion" "$jdur" "$jfail"
+            else
+                printf 'wait-ci: attempt %s: job "%s" id=%s | %s/%s | %s | failed_step=%s\n' \
+                    "$RJ_ATTEMPT" "$jname" "$jid" "$jstatus" "$jconclusion" "$jdur" "$jfail" >&2
+            fi
+        done
+        if [ "$rc" -eq 1 ]; then
+            echo "rerun-job: \"$name\" turned red at rerun $k of $TIMES (run $rid)" >&2
+            return 1
+        fi
+    done
+    echo "rerun-job: \"$name\" is green for $TIMES consecutive rerun(s) in run $rid"
+    return 0
+}
+
 # ---- --status：单次快照（#192；不 fork、不循环、立即返回） ----
 
 # 打印一个 run 的状态并返回 0/1/3（run 维度的单次查询，pr/sha/branch 共用）。
@@ -1604,6 +2359,18 @@ status_once() {
     esac
     return 2
 }
+
+# --evidence / --rerun-job（#710）在 --status / --rerun-failed 之前分流：三者互斥，
+# 组合校验已在上方拒绝混合用法。
+if [ "$EVIDENCE" = "1" ]; then
+    evidence_main
+    exit $?
+fi
+
+if [ -n "$RERUN_JOB" ]; then
+    rerun_job
+    exit $?
+fi
 
 if [ "$STATUS" = "1" ]; then
     if [ -z "$MODE" ]; then
