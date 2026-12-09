@@ -2701,7 +2701,9 @@ TEST_F(TdPositionLifecycleTest, InsufficientFundsOrderRejectPopups) {
 
     OnRspOrderInsertField f{};
     f.input_order = rejected_input_order("cu2412", kOrderRef);
-    f.rsp_info = rsp_error(31, "CTP:资金不足");
+    // **ASCII 正文**（同本文件已有的 CTP ErrorMsg 约定，见 AuthRejected 用例）：判据走
+    // ErrorID=31，正文不参与判定；写中文会让断言文本依赖平台编码转换（#512 / #735 Windows CI）。
+    f.rsp_info = rsp_error(31, "CTP:insufficient money");
     f.account_id = "acc1";
     session_->on_rsp_order_insert(f);
     session_->flush_pending_order_reports_for_test();
@@ -2723,7 +2725,12 @@ TEST_F(TdPositionLifecycleTest, InsufficientFundsRejectByMessageTextPopups) {
 
     OnErrRtnOrderInsertField f{};
     f.input_order = rejected_input_order("ag2602", kOrderRef);
-    f.rsp_info = rsp_error(16, "CTP:资金不足");
+    // CTP 的 `ErrorMsg` 在 Windows 与 Linux 上都是 GBK（Linux 实测见 #512），生产经
+    // `to_utf8_from_gbk` 转 UTF-8；本用例钉的正是「转完之后的文本命中『资金不足』」，因此
+    // 必须喂 **GBK 字节**而不是 UTF-8 字面量——后者在 Windows 会被当成 GBK 再转一次成乱码，
+    // 文本判据失配（#735 Windows CI 实测）。GBK: 资=d7ca 金=bdf0 不=b2bb 足=d7e3。
+    constexpr const char* kGbkLackDeposit = "\xD7\xCA\xBD\xF0\xB2\xBB\xD7\xE3";
+    f.rsp_info = rsp_error(16, kGbkLackDeposit);
     f.account_id = "acc1";
     session_->on_err_rtn_order_insert(f);
     session_->flush_pending_order_reports_for_test();
