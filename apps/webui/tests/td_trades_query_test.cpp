@@ -650,5 +650,111 @@ TEST(TdTradeSortKeyTest, HexEncodingPreservesByteOrderAndSeparatorIsSafe) {
     EXPECT_EQ(with_control, "54000-411f5a-53484645-31");
 }
 
+// ===== 历史直查：date 参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST_F(TdTradesQueryTest, InvalidDateIsBadRequest) {
+    create_db();
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "abcd"}) {
+        EXPECT_FALSE(run({{"date", bad}}).has_value()) << bad;
+    }
+}
+
+TEST_F(TdTradesQueryTest, HistoricalDateReturnsRowsForOfflineAccountWithoutOnlineIntersection) {
+    create_db();
+    dztrader::test::TdTradeRowSeed seed;
+    seed.account_id = "ACC9";
+    seed.date = "20261008";
+    seed.trade_id = "T1";
+    insert_trade(seed);
+
+    const auto body = run({{"date", "20261008"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["trading_day"].get<std::string>(), "20261008");
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["account_id"].get<std::string>(), "ACC9");
+    EXPECT_EQ((*body)["items"][0]["date"].get<std::string>(), "20261008");
+}
+
+TEST_F(TdTradesQueryTest, DefaultPathStillUsesCurrentTradingDayOnly) {
+    create_db();
+    dztrader::test::TdTradeRowSeed previous;
+    previous.date = "20261008";
+    previous.trade_id = "T1";
+    insert_trade(previous);
+    dztrader::test::TdTradeRowSeed current;
+    current.date = "20261009";
+    current.trade_id = "T2";
+    insert_trade(current);
+
+    const auto body = run({});
+    ASSERT_TRUE(body.has_value());
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["date"].get<std::string>(), "20261009");
+}
+
+TEST_F(TdTradesQueryTest, HistoricalDateAccountsFilterDoesNotIntersectOnlineSet) {
+    create_db();
+    dztrader::test::TdTradeRowSeed gone;
+    gone.account_id = "ACC_GONE";
+    gone.date = "20261008";
+    gone.trade_id = "T1";
+    insert_trade(gone);
+    dztrader::test::TdTradeRowSeed live;
+    live.account_id = "ACC1";
+    live.date = "20261008";
+    live.trade_id = "T2";
+    insert_trade(live);
+
+    const auto selected = run({{"date", "20261008"}, {"accounts", "ACC_GONE"}},
+                              /*online=*/{"ACC1"});
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_EQ((*selected)["items"].size(), 1U);
+    EXPECT_EQ((*selected)["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+
+    const auto other = run({{"date", "20261008"}, {"accounts", "ACC1"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(other.has_value());
+    ASSERT_EQ((*other)["items"].size(), 1U);
+    EXPECT_EQ((*other)["items"][0]["account_id"].get<std::string>(), "ACC1");
+}
+
+TEST_F(TdTradesQueryTest, HistoricalEmptyDayReturnsAvailableEnvelope) {
+    create_db();
+    const auto body = run({{"date", "20261007"}}, /*online=*/{}, /*day=*/std::nullopt);
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    EXPECT_TRUE((*body)["items"].empty());
+    EXPECT_TRUE((*body)["next_cursor"].is_null());
+}
+
+TEST_F(TdTradesQueryTest, HistoricalModeDegradesWhenDatabaseMissing) {
+    const auto body = run({{"date", "20261008"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_FALSE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["reason"].get<std::string>(), "not_found");
+}
+
+TEST_F(TdTradesQueryTest, HistoricalCursorIsRejectedAcrossDates) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        dztrader::test::TdTradeRowSeed seed;
+        seed.date = "20261008";
+        seed.trade_id = std::format("T{}", i + 1);
+        seed.time = 32400 + i;
+        insert_trade(seed);
+    }
+    const auto first = run({{"date", "20261008"}, {"limit", "2"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ((*first)["items"].size(), 2U);
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    const auto second = run({{"date", "20261008"}, {"limit", "2"}, {"cursor", cursor}});
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ((*second)["items"].size(), 1U);
+
+    EXPECT_FALSE(run({{"date", "20261009"}, {"limit", "2"}, {"cursor", cursor}}).has_value());
+    EXPECT_FALSE(run({{"limit", "2"}, {"cursor", cursor}}).has_value());
+}
+
 }  // namespace
 }  // namespace dztrader::webui

@@ -1,11 +1,25 @@
+/**
+ * 交易数据 REST 端点（契约 rest §2.9）。
+ *
+ * ## 手写响应类型（#737 历史端点）
+ *
+ * `GET /api/td/history/days` / `GET /api/td/history/accounts` 的响应类型
+ * （{@link TdHistoryDaysResponse} / {@link TdHistoryAccountsResponse} /
+ * {@link TdHistoryAccountEntry}）**手写在本文件并导出**，没有进 `schema/` + `types/generated.ts`：
+ * 这两个端点是 #737 的 REST-only 新增面，而 schema 与生成物不在该票写作用域内（禁止改）。
+ * 后续收敛方向：把响应形状登记到 `schema/domain-payloads.schema.json` 后改走 `gen:types`，
+ * 与委托/成交/持仓信封一致（届时删除本文件的手写定义，只保留端点函数）。
+ */
 import { api } from './client'
 import type { TdListQuery } from '@/composables/tdListStore'
 import type {
+  TdAccountsDegradedReason,
   TdAccountsResponse,
   TdAddAccountBody,
   TdBatchCancelBody,
   TdBatchCancelResponse,
   TdCancelOrderBody,
+  TdDegradedReason,
   TdOrdersResponse,
   TdPlaceOrderBody,
   TdPlaceOrderResponse,
@@ -25,11 +39,46 @@ import type {
  * - `limit`：默认 200，允许 1–1000；越界或非整数由服务端回 400，前端不做静默钳制。
  * - `cursor`：上一页的 `next_cursor`；与查询作用域（端点 + accounts + 交易日）绑定，
  *   作用域变化必须从首页开始（本 store 丢弃游标重拉，契约 webui-ws §5 第 9 条）。
- * - `accounts`：逗号分隔账户过滤；缺省 / 空串 = 全部在线账户。
- *
- * 列表**不接受交易日参数**：当前交易日由 dzweb 解析（契约 rest §2.9.1）。
+ * - `date`：交易日 YYYYMMDD（#737，契约 rest §2.9.2）；缺省 = 服务端当前交易日。
+ *   缺省时**不出现该键**（实时路径请求形状不变）。
+ * - `accounts`：逗号分隔账户过滤；缺省 / 空串 = 全部在线账户（指定 `date` 时 = 该日全部账户）。
  */
 export type TdOrdersQuery = TdListQuery
+
+/**
+ * 交易日选择器数据（#737，契约 rest §2.9.16）：交易库中出现过数据的交易日，降序。
+ *
+ * `trading_day` = 当前交易日（与列表信封同口径，无在线账户时 null）；选它 = 「今日」，
+ * 统计条只在这一天渲染（统计端点没有 date 参数）。
+ *
+ * 降级（库不可读）：`available:false` + 五码，调用方必须判断 `available`，不得把空 `days`
+ * 当作「没有历史数据」。
+ */
+export type TdHistoryDaysResponse =
+  | { available: true; trading_day: string | null; days: string[] }
+  | { available: false; reason: TdDegradedReason }
+
+/**
+ * 历史账户条目（#737，契约 rest §2.9.16）：交易库中出现过的 `account_id`。
+ *
+ * - `account_name`：账户注册表的 `account_name`（空串 = 无/未设置，前端回落 `account_id`）；
+ * - `deleted`：不在账户注册表 = 已删除（历史行仍可查询，筛选里标灰 + 「已删除」）。
+ */
+export interface TdHistoryAccountEntry {
+  account_id: string
+  account_name: string
+  deleted: boolean
+}
+
+/**
+ * 历史账户列表（#737，契约 rest §2.9.16）：交易库中出现过的账户，按 `account_id` 升序。
+ *
+ * 降级原因除交易库五码外，多一个 `no_gateway_snapshot`（账户注册表尚未装配——此时
+ * `deleted` 不可信，契约要求整体降级而不是伪造 `deleted`）。
+ */
+export type TdHistoryAccountsResponse =
+  | { available: true; accounts: TdHistoryAccountEntry[] }
+  | { available: false; reason: TdDegradedReason | TdAccountsDegradedReason }
 
 /**
  * 资金端点查询参数（契约 rest §2.9.2）：端点**不分页**（`next_cursor` 恒 null，
@@ -55,6 +104,8 @@ function toQueryString(query: TdListQuery): string {
   const search = new URLSearchParams()
   if (query.limit !== undefined) search.set('limit', String(query.limit))
   if (query.cursor) search.set('cursor', query.cursor)
+  // #737：交易日（条件展开——缺省时不得出现该键，实时路径请求形状与 #737 前一致）
+  if (query.date) search.set('date', query.date)
   appendAccountsParam(search, query.accounts)
   const text = search.toString()
   return text ? `?${text}` : ''
@@ -176,6 +227,16 @@ export const tdApi = {
    * （reason 只有 not_ready），调用方必须判断 `available`。
    */
   getStats: () => api.get<TdStatsResponse>('/api/td/stats'),
+  /**
+   * 历史交易日列表（#737，契约 rest §2.9.16）：交易库中**出现过数据的交易日**，降序。
+   * 交易数据页的日期选择器数据源；`trading_day` 同时给出当前交易日（统计条门控用）。
+   */
+  getHistoryDays: () => api.get<TdHistoryDaysResponse>('/api/td/history/days'),
+  /**
+   * 历史账户列表（#737，契约 rest §2.9.16）：交易库中出现过的账户（含已删除），升序。
+   * 交易数据页的账户筛选选项数据源：`deleted` 标灰 + 「已删除」，`account_name` 用作展示名。
+   */
+  getHistoryAccounts: () => api.get<TdHistoryAccountsResponse>('/api/td/history/accounts'),
   /**
    * 合规统计（契约 rest §2.9.14 / #585 / ADR 0070 决策 3）：**无参数**——口径固定为
    * 「全部在线账户 + 当前交易日」，不接受 accounts/limit/cursor（与 §2.9.5 同口径）。

@@ -777,5 +777,126 @@ TEST(TdAvgPriceDecimalsTest, ClampsIntoTwoToSix) {
     EXPECT_EQ(td_avg_price_decimals(8), 6);
 }
 
+// ===== 历史直查：date 参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST_F(TdOrdersQueryTest, InvalidDateIsBadRequest) {
+    create_db();
+    // 契约 §2.9.2：非 8 位数字 / 非真实日历日 → parse 失败（controller 回 400）。
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "20260230", "abcd"}) {
+        EXPECT_FALSE(run({{"date", bad}}).has_value()) << bad;
+    }
+    // 空串等价缺省：不是错误。
+    const auto parsed = TdOrdersQuery::parse(params({{"date", ""}}));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_FALSE(parsed->date.has_value());
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalDateReturnsRowsForOfflineAccountWithoutOnlineIntersection) {
+    create_db();
+    // 该日只有 ACC9 的委托；ACC9 从不在线（已登出 / 已删除）。在线集合只有 ACC1。
+    OrderSeed seed;
+    seed.account_id = "ACC9";
+    seed.date = "20261008";
+    seed.order_id = 7;
+    insert_order(seed);
+
+    const auto body = run({{"date", "20261008"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    // 历史模式信封 trading_day = 请求日；online_accounts 仍是实时在线集合。
+    EXPECT_EQ((*body)["trading_day"].get<std::string>(), "20261008");
+    ASSERT_EQ((*body)["online_accounts"].size(), 1U);
+    EXPECT_EQ((*body)["online_accounts"][0].get<std::string>(), "ACC1");
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["account_id"].get<std::string>(), "ACC9");
+    EXPECT_EQ((*body)["items"][0]["date"].get<std::string>(), "20261008");
+}
+
+TEST_F(TdOrdersQueryTest, DefaultPathStillUsesCurrentTradingDayOnly) {
+    create_db();
+    OrderSeed previous;
+    previous.date = "20261008";
+    previous.order_id = 1;
+    insert_order(previous);
+    OrderSeed current;
+    current.date = "20261009";
+    current.order_id = 2;
+    insert_order(current);
+
+    // 缺省路径（无 date）行为不变：只返回当前交易日 20261009 的行。
+    const auto body = run({});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_EQ((*body)["trading_day"].get<std::string>(), "20261009");
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["date"].get<std::string>(), "20261009");
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalDateAccountsFilterDoesNotIntersectOnlineSet) {
+    create_db();
+    OrderSeed row;
+    row.account_id = "ACC_GONE";
+    row.date = "20261008";
+    row.order_id = 1;
+    insert_order(row);
+
+    // accounts 过滤按请求参数本身生效：离线 / 已删除账户也能查。
+    const auto selected = run({{"date", "20261008"}, {"accounts", "ACC_GONE"}},
+                              /*online=*/{"ACC1"});
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_EQ((*selected)["items"].size(), 1U);
+    EXPECT_EQ((*selected)["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+
+    // 请求了别的账户 → 自然无行（未知账户忽略，不报错）。
+    const auto other = run({{"date", "20261008"}, {"accounts", "ACC1"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(other.has_value());
+    EXPECT_TRUE((*other)["items"].empty());
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalEmptyDayReturnsAvailableEnvelopeEvenWithoutOnlineAccounts) {
+    create_db();
+    // 无在线账户（trading_day = nullopt）且该日无数据：历史模式仍必须正常查库。
+    const auto body = run({{"date", "20261007"}}, /*online=*/{}, /*day=*/std::nullopt);
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());  // 不是降级
+    EXPECT_EQ((*body)["trading_day"].get<std::string>(), "20261007");
+    EXPECT_TRUE((*body)["items"].is_array());
+    EXPECT_TRUE((*body)["items"].empty());
+    EXPECT_TRUE((*body)["next_cursor"].is_null());
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalModeDegradesOnlyWhenDatabaseUnreadable) {
+    // 未建库：库不可读 → 降级（不是空列表）。
+    const auto body = run({{"date", "20261008"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_FALSE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["reason"].get<std::string>(), "not_found");
+}
+
+TEST_F(TdOrdersQueryTest, HistoricalCursorPaginatesAndIsRejectedAcrossDates) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        OrderSeed seed;
+        seed.date = "20261008";
+        seed.order_id = 100 + i;
+        seed.time = 32400 + i;
+        insert_order(seed);
+    }
+    const auto first = run({{"date", "20261008"}, {"limit", "2"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ((*first)["items"].size(), 2U);
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    // 同 date + 同 accounts：游标有效，第二页无重复。
+    const auto second = run({{"date", "20261008"}, {"limit", "2"}, {"cursor", cursor}});
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ((*second)["items"].size(), 1U);
+    EXPECT_TRUE((*second)["next_cursor"].is_null());
+
+    // 跨 date：作用域变化 → 游标被拒（nullopt → 400，契约 §2.9.2）。
+    EXPECT_FALSE(run({{"date", "20261009"}, {"limit", "2"}, {"cursor", cursor}}).has_value());
+    // 历史游标拿到实时模式（无 date）：同样被拒。
+    EXPECT_FALSE(run({{"limit", "2"}, {"cursor", cursor}}).has_value());
+}
+
 }  // namespace
 }  // namespace dztrader::webui

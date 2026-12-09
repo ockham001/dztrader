@@ -37,10 +37,14 @@ namespace dztrader::webui {
 /// 资金列表查询（`GET /api/td/trading_accounts`）。
 class TdTradingAccountsQuery {
 public:
-    /// 已校验的请求参数：资金端点**只接受 `accounts` 过滤**——`limit` / `cursor` 被契约
-    /// 规定忽略（§2.9.2：资金不分页，next_cursor 恒 null），因此不解析、不校验它们。
+    /// 已校验的请求参数：资金端点**只接受 `accounts` 过滤与可选 `date`**——`limit` /
+    /// `cursor` 被契约规定忽略（§2.9.2：资金不分页，next_cursor 恒 null），因此不解析、
+    /// 不校验它们。
     struct Params {
         std::vector<std::string> accounts;  ///< 已去空白/去空项/去重排序；空 = 全部在线账户
+        /// 可选历史交易日 "YYYYMMDD"（契约 rest §2.9.2）；`nullopt` = 缺省（各账户锚点日），
+        /// 给定时进入历史直查模式（按该日取行、不与在线集合求交、可查已删除账户）。
+        std::optional<std::string> date;
     };
 
     /// @param trade_db_path 回调返回交易库绝对路径（空串 = 库不可用，降级 not_found）
@@ -48,18 +52,19 @@ public:
     explicit TdTradingAccountsQuery(std::function<std::string()> trade_db_path,
                                     int busy_timeout_ms = kTdReadBusyTimeoutMs);
 
-    /// 解析 `accounts` 参数（契约 rest §2.9.2）。该端点没有会失败的参数校验：
-    /// 非法/未知账户由账户范围求交时忽略，`limit` / `cursor` 被忽略。
-    static Params parse(const std::function<std::string(std::string_view)>& param);
+    /// 解析 `accounts` 与可选 `date` 参数（契约 rest §2.9.2）。`date` 非空但非法
+    /// （非 8 位日历日）→ `nullopt`（controller 回 400）；`limit` / `cursor` 被忽略。
+    static std::optional<Params> parse(const std::function<std::string(std::string_view)>& param);
 
     /// 执行查询并返回响应体（信封与持仓同形，契约 rest §2.9.2；`next_cursor` 恒 null）。
     ///
-    /// @param online_accounts 在线（Ready）账户集合——**账户范围的唯一来源**，与
+    /// @param online_accounts 在线（Ready）账户集合——**实时路径**的账户范围唯一来源，与
     ///        `accounts` 过滤求交（缺省 = 全部在线；未知/离线账户忽略），与委托/成交/统计
-    ///        同一口径（ADR 0079 决策 2、契约 §2.9.1）
+    ///        同一口径（ADR 0079 决策 2、契约 §2.9.1）。历史模式（`params.date` 有值）不
+    ///        求交，可查已删除账户。
     /// @param trading_day 当前交易日（资金端点不用它过滤，仅用于保持信封形状一致；
-    ///        资金行的 `date` 是各账户锚点日，不是列表作用域的当前交易日）
-    /// @return 正常/降级响应体（不会因参数返回 400——资金端点没有游标）
+    ///        资金行的 `date` 实时路径是各账户锚点日、历史模式是请求日）
+    /// @return 正常/降级响应体（不会因参数返回 400——非法参数在 `parse` 阶段拒绝）
     nlohmann::json execute(const Params& params,
                            const std::vector<std::string>& online_accounts,
                            const std::optional<std::string>& trading_day) const;

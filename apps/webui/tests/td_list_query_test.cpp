@@ -75,6 +75,64 @@ TEST(TdListParamsTest, CursorIsTrimmedButKeptOpaque) {
     EXPECT_EQ(parsed->cursor, "abc123");
 }
 
+// ===== 历史交易日参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST(TdTradingDateTest, AcceptsOnlyCanonicalRealCalendarDays) {
+    // 合法：8 位数字且是真实日历日（含闰年 2 月 29 日）。
+    for (const char* good : {"20261009", "20260228", "20240229", "19700101"}) {
+        EXPECT_EQ(td_parse_trading_date(good), std::optional<std::string>(good)) << good;
+    }
+    // 非法：带分隔符 / 位数不对 / 非日历日（13 月、2 月 30 日）/ 非数字 / 空串。
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "20260230", "20260229",
+                            "abcd1234", "", " 20261009"}) {
+        EXPECT_FALSE(td_parse_trading_date(bad).has_value()) << bad;
+    }
+}
+
+TEST(TdListParamsTest, DateIsOptionalAndRejectsInvalidValues) {
+    // 缺省 / 空串 / 纯空白 = 未给出（不是错误，契约 §2.9.2「空串等价缺省」）。
+    for (const char* absent : {"", "   "}) {
+        const auto parsed = td_parse_list_params(params({{"date", absent}}));
+        ASSERT_TRUE(parsed.has_value()) << absent;
+        EXPECT_FALSE(parsed->date.has_value()) << absent;
+    }
+    // 合法值：trim 后规范化保存。
+    const auto valid = td_parse_list_params(params({{"date", " 20261008 "}}));
+    ASSERT_TRUE(valid.has_value());
+    ASSERT_TRUE(valid->date.has_value());
+    EXPECT_EQ(*valid->date, "20261008");
+    // 非空但非法 → nullopt（controller 回 400）。
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "abcd"}) {
+        EXPECT_FALSE(td_parse_list_params(params({{"date", bad}})).has_value()) << bad;
+    }
+}
+
+TEST(TdHistoryScopeTokenTest, HistoryTokenIsDistinctFromRealtimeDayToken) {
+    // 历史模式 token = "h\x1f" + date，与实时模式的纯日期 token 不同。
+    const std::string history = td_history_scope_token("20261009");
+    EXPECT_NE(history, "20261009");
+    EXPECT_EQ(history, std::string("h\x1f") + "20261009");
+    EXPECT_EQ(td_history_scope_token("20261009"), history);  // 稳定
+    EXPECT_NE(td_history_scope_token("20261010"), history);  // 日期不同
+}
+
+TEST(TdCursorTest, HistoryAndRealtimeScopesDoNotValidateEachOthersCursors) {
+    const std::vector<std::string> accounts = {"ACC1"};
+    // date == 当前交易日时两者 token 不同：跨模式游标必须被拒。
+    const uint64_t realtime = td_cursor_scope("GET /api/td/orders", accounts, "20261009");
+    const uint64_t history =
+        td_cursor_scope("GET /api/td/orders", accounts, td_history_scope_token("20261009"));
+    EXPECT_NE(realtime, history);
+
+    const std::string realtime_cursor = td_encode_cursor(realtime, "54000|1");
+    EXPECT_TRUE(td_decode_cursor(realtime_cursor, realtime).has_value());
+    EXPECT_FALSE(td_decode_cursor(realtime_cursor, history).has_value());
+
+    const std::string history_cursor = td_encode_cursor(history, "54000|1");
+    EXPECT_TRUE(td_decode_cursor(history_cursor, history).has_value());
+    EXPECT_FALSE(td_decode_cursor(history_cursor, realtime).has_value());
+}
+
 // ===== 账户范围（契约 rest §2.9.1）=====
 
 TEST(TdScopeAccountsTest, EmptyRequestMeansAllOnlineSortedAndDeduped) {

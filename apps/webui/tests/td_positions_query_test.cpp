@@ -606,5 +606,110 @@ TEST_F(TdPositionsQueryTest, InvalidLimitIsRequestError) {
     EXPECT_FALSE(run({{"limit", "abc"}}).has_value());
 }
 
+// ===== 历史直查：date 参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST_F(TdPositionsQueryTest, InvalidDateIsBadRequest) {
+    create_db();
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "abcd"}) {
+        EXPECT_FALSE(run({{"date", bad}}).has_value()) << bad;
+    }
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalDateUsesRequestedDateInsteadOfAnchorDay) {
+    create_db();
+    // ACC1 在 20261009（锚点日）有 cu2601，在 20261008 有 rb2601。
+    insert_position({.account_id = "ACC1",
+                     .date = "20261009",
+                     .instrument_id = "cu2601",
+                     .volume = 2,
+                     .seq = 2});
+    insert_position({.account_id = "ACC1",
+                     .date = "20261008",
+                     .instrument_id = "rb2601",
+                     .volume = 3,
+                     .seq = 1});
+
+    const auto body = run({{"date", "20261008"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["trading_day"].get<std::string>(), "20261008");
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["date"].get<std::string>(), "20261008");
+    EXPECT_EQ((*body)["items"][0]["instrument_id"].get<std::string>(), "rb2601");
+    EXPECT_EQ((*body)["items"][0]["volume"].get<int>(), 3);
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalDateIncludesOfflineAccountEvenWithoutOnlineAccounts) {
+    create_db();
+    insert_position({.account_id = "ACC_GONE",
+                     .date = "20261008",
+                     .instrument_id = "rb2601",
+                     .volume = 4,
+                     .seq = 1});
+
+    const auto body = run({{"date", "20261008"}}, /*online=*/{}, /*day=*/std::nullopt);
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    ASSERT_EQ((*body)["items"].size(), 1U);
+    EXPECT_EQ((*body)["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalDateAccountsFilterDoesNotIntersectOnlineSet) {
+    create_db();
+    insert_position({.account_id = "ACC_GONE", .date = "20261008", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC1", .date = "20261008", .instrument_id = "cu2601"});
+
+    const auto selected =
+        run({{"date", "20261008"}, {"accounts", "ACC_GONE"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(selected.has_value());
+    ASSERT_EQ((*selected)["items"].size(), 1U);
+    EXPECT_EQ((*selected)["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+
+    const auto other = run({{"date", "20261008"}, {"accounts", "ACC1"}}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(other.has_value());
+    ASSERT_EQ((*other)["items"].size(), 1U);
+    EXPECT_EQ((*other)["items"][0]["account_id"].get<std::string>(), "ACC1");
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalDateStillFiltersZeroVolumeRows) {
+    create_db();
+    insert_position({.account_id = "ACC1", .date = "20261008", .volume = 0, .seq = 1});
+    const auto body = run({{"date", "20261008"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["items"].empty());
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalEmptyDayReturnsAvailableEnvelope) {
+    create_db();
+    const auto body = run({{"date", "20261007"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE((*body)["available"].get<bool>());
+    EXPECT_TRUE((*body)["items"].empty());
+    EXPECT_TRUE((*body)["next_cursor"].is_null());
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalModeDegradesWhenDatabaseMissing) {
+    const auto body = run({{"date", "20261008"}});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_FALSE((*body)["available"].get<bool>());
+    EXPECT_EQ((*body)["reason"].get<std::string>(), "not_found");
+}
+
+TEST_F(TdPositionsQueryTest, HistoricalCursorIsRejectedAcrossDates) {
+    create_db();
+    insert_position({.account_id = "ACC1", .date = "20261008", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC1", .date = "20261008", .instrument_id = "cu2601"});
+    const auto first = run({{"date", "20261008"}, {"limit", "1"}});
+    ASSERT_TRUE(first.has_value());
+    ASSERT_EQ((*first)["items"].size(), 1U);
+    const auto cursor = (*first)["next_cursor"].get<std::string>();
+
+    const auto second = run({{"date", "20261008"}, {"limit", "1"}, {"cursor", cursor}});
+    ASSERT_TRUE(second.has_value());
+    ASSERT_EQ((*second)["items"].size(), 1U);
+
+    EXPECT_FALSE(run({{"date", "20261009"}, {"limit", "1"}, {"cursor", cursor}}).has_value());
+}
+
 }  // namespace
 }  // namespace dztrader::webui

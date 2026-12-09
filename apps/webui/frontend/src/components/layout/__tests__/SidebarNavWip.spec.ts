@@ -51,7 +51,8 @@ describe('Sidebar 导航「开发中」标识（#207 C4）', () => {
     }
 
     // 占位页（#207 C4）：仍带「开发中」标签（/trading、/risk、/data 已交付，见下方反向断言）
-    for (const label of ['策略管理', '结算']) {
+    // #737：/settlement 占位路由已删除 → 侧栏不再有「结算」
+    for (const label of ['策略管理']) {
       const tag = navByLabel(label).find('[data-test="nav-wip-tag"]')
       expect(tag.exists(), `${label} 缺「开发中」标签`).toBe(true)
       expect(tag.text()).toBe('开发中')
@@ -61,6 +62,12 @@ describe('Sidebar 导航「开发中」标识（#207 C4）', () => {
     }
     // 仍可点入：标签只是标识，不改变 link 目标（路由未安装时 router-link 保留 to 属性）
     expect(navByLabel('交易账户').attributes('to')).toBe('/trading')
+  })
+
+  it('/settlement（结算）已删除：侧栏不存在该导航项（#737）', async () => {
+    // 反向断言：删掉占位路由后不能残留「结算」入口（路由派生侧栏，删除路由即消失）
+    const wrapper = await mountSidebar()
+    expect(wrapper.findAll('.nav-link').some(link => link.text().includes('结算'))).toBe(false)
   })
 
   it('/trading（交易账户）已交付真实页面：导航项不得带「开发中」标签', async () => {

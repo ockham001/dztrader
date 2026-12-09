@@ -20,7 +20,7 @@ import type { TdListStoreView } from './tdListStore'
 export type TdListTabStore = Pick<
   TdListStoreView,
   | 'tradingDay'
-  | 'onlineAccounts'
+  | 'accountOptions'
   | 'accountFilter'
   | 'loading'
   | 'allAccountsSelected'
@@ -61,19 +61,22 @@ export function jumpListToTop(store: TdListTabStore, scrollToTop: () => void): v
 }
 
 /**
- * 账户筛选按钮文案：空筛选 = 契约 rest §2.9.2 缺省语义「全部在线账户」，
+ * 账户筛选按钮文案：空筛选 = 契约 rest §2.9.2 缺省语义「全部账户」，
  * 此时显示「全部」而不是 0/N。
+ *
+ * #737：选项全集改读 `store.accountOptions`（历史列表注入历史账户集合；实时 store 的
+ * accountOptions 回落 = 信封 online_accounts，行为等价）。
  */
 export function tdListFilterLabel(store: TdListTabStore): string {
-  const total = store.onlineAccounts.length
+  const total = store.accountOptions.length
   if (total === 0) return '账户 0'
   if (store.allAccountsSelected || store.effectiveAccounts.length === 0) return `全部账户（${total}）`
   return `账户 ${store.effectiveAccounts.length}/${total}`
 }
 
-/** 账户选项：在线集合排序（已下线账户不列，契约 webui-ws §5 第 11 条） */
+/** 账户选项：选项全集排序（历史列表 = 历史账户集合；实时 = 在线集合，契约 webui-ws §5 第 11 条） */
 export function tdListAccountOptions(store: TdListTabStore): string[] {
-  return [...store.onlineAccounts].sort()
+  return [...store.accountOptions].sort()
 }
 
 /** 账户是否被选中（未改过筛选时视为全选） */
@@ -83,9 +86,9 @@ export function isTdListAccountSelected(store: TdListTabStore, account: string):
 }
 
 /**
- * 唯一生效账户时禁用取消——取消它会让筛选变成 0 个账户，而空筛选在契约里 = 全部在线账户
+ * 唯一生效账户时禁用取消——取消它会让筛选变成 0 个账户，而空筛选在契约里 = 全部账户
  * （契约 rest §2.9.2），用户会因此看到比原来更多的数据。判定用「当前生效筛选只剩这一个」，
- * 覆盖两种来源：只剩一个在线账户（默认全选），或用户已筛到只剩它。
+ * 覆盖两种来源：只剩一个账户（默认全选），或用户已筛到只剩它。
  */
 export function isTdListLastSelectedAccount(store: TdListTabStore, account: string): boolean {
   return store.effectiveAccounts.length === 1 && store.effectiveAccounts[0] === account
@@ -94,13 +97,13 @@ export function isTdListLastSelectedAccount(store: TdListTabStore, account: stri
 /**
  * 切换单个账户（重置游标重拉由 store 负责）。
  *
- * 不允许取消最后一个账户：空列表在契约里的语义是「缺省 = 全部在线账户」（rest §2.9.2），
+ * 不允许取消最后一个账户：空列表在契约里的语义是「缺省 = 全部账户」（rest §2.9.2），
  * 用户取消到 0 个却看到全部数据会非常反直觉。要回到全部请用「全选」。
  */
 export function toggleTdListAccount(store: TdListTabStore, account: string): void {
   const next = store.allAccountsSelected
-    ? store.onlineAccounts.filter(item => item !== account)
-    : store.onlineAccounts.filter(item => (
+    ? store.accountOptions.filter(item => item !== account)
+    : store.accountOptions.filter(item => (
         item === account ? !store.accountFilter.has(item) : store.accountFilter.has(item)
       ))
   if (next.length === 0) return

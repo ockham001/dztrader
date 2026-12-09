@@ -10,6 +10,7 @@ import {
 } from '@/stores/tdTrades'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { tdApi } from '@/api/td'
+import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdTradeRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
@@ -52,11 +53,27 @@ vi.mock('vue-virtual-scroller', () => ({
   },
 }))
 
+const SELECTED_DAY = '20261009'
+
+function meta(overrides: Partial<TdHistoryAccountEntry> = {}): TdHistoryAccountEntry {
+  return { account_id: 'acc_a', account_name: '', deleted: false, ...overrides }
+}
+
+/** 页面下发的最小 props（与 TradingDataView 实际传入同形，#737） */
+function props(overrides: Record<string, unknown> = {}) {
+  return {
+    date: SELECTED_DAY,
+    accountOptions: ['acc_a', 'acc_b'],
+    accountMeta: [meta(), meta({ account_id: 'acc_b' })],
+    ...overrides,
+  }
+}
+
 function trade(overrides: Partial<TdTradeRow> = {}): TdTradeRow {
   const tradeId = overrides.trade_id ?? 't1'
   return {
     account_id: 'acc_a',
-    date: '20260808',
+    date: '20261009',
     trade_id: tradeId,
     order_id: 10231,
     strategy_id: 'stg_demo',
@@ -77,7 +94,7 @@ function trade(overrides: Partial<TdTradeRow> = {}): TdTradeRow {
 function listResponse(items: TdTradeRow[], overrides: Record<string, unknown> = {}) {
   return {
     available: true as const,
-    trading_day: '20260808',
+    trading_day: '20261009',
     online_accounts: ['acc_a'],
     items,
     next_cursor: null,
@@ -85,7 +102,9 @@ function listResponse(items: TdTradeRow[], overrides: Record<string, unknown> = 
   }
 }
 
-describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）', () => {
+const LIST_PROPS = props()
+
+describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     __resetTdBatchSchedulerForTests()
@@ -98,12 +117,17 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     __resetTdBatchSchedulerForTests()
   })
 
-  it('挂载时用成交端点拉基线并渲染列（时间/账户/合约/方向/开平/成交价/成交量/委托号/策略）', async () => {
+  it('挂载时按历史作用域（date + 历史账户集）拉成交基线并渲染列', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
-    expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
+    // 历史直查：请求带 date（作用域），不带 accounts = 该交易日全部账户
+    expect(tdApi.getTrades).toHaveBeenCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
     // 成交 tab 绝不拉委托端点
     expect(tdApi.getOrders).not.toHaveBeenCalled()
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
@@ -114,6 +138,7 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     }
 
     const text = wrapper.text()
+    expect(text).toContain('交易日 2026-10-09')
     expect(text).toContain('09:00:05')  // 32405s
     expect(text).toContain('acc_a')
     expect(text).toContain('rb2601')
@@ -131,8 +156,8 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
       accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
       ext: {},
     })
-    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()], { online_accounts: ['acc_a', 'acc_b'] }))
-    const wrapper = mount(TradesTab)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const accountCell = wrapper.find('.stub-row .td-trade__col--account')
@@ -149,6 +174,47 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     wrapper.unmount()
   })
 
+  it('已删除账户：标灰 + 「已删除」徽标，且仍可筛选（历史数据必须可回看）', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, {
+      props: props({
+        accountOptions: ['acc_a', 'acc_gone'],
+        accountMeta: [
+          meta({ account_id: 'acc_a' }),
+          meta({ account_id: 'acc_gone', account_name: '', deleted: true }),
+        ],
+      }),
+    })
+    await flushPromises()
+
+    await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
+    const labels = wrapper.findAll('.td-trades__filter-label')
+    expect(labels).toHaveLength(2)
+
+    const goneLabel = labels[1]
+    expect(goneLabel.text()).toContain('acc_gone')
+    expect(goneLabel.text()).toContain('已删除')
+    expect(goneLabel.classes()).toContain('td-trades__filter-label--deleted')
+    expect(goneLabel.find('[data-test="td-account-deleted-badge"]').exists()).toBe(true)
+    expect(labels[0].find('[data-test="td-account-deleted-badge"]').exists()).toBe(false)
+
+    // 仍可勾选：取消 acc_a 后按已删除账户过滤重拉
+    const boxes = wrapper.findAll('[data-test="td-trade-account-filter"] input[type="checkbox"]')
+    expect((boxes[1].element as HTMLInputElement).disabled).toBe(false)
+    vi.mocked(tdApi.getTrades).mockResolvedValueOnce(
+      listResponse([trade({ trade_id: 't2', account_id: 'acc_gone' })]))
+    await boxes[0].setValue(false)
+    await flushPromises()
+
+    expect(tdApi.getTrades).toHaveBeenLastCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: ['acc_gone'],
+    })
+    expect(wrapper.find('.stub-row').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('成交价按行内 price_decimals 做 toFixed（不自行推断小数位）', async () => {
     // 同一成交价、三种行内精度：输出必须跟着 price_decimals 走（契约 rest §2.9.6）
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
@@ -156,7 +222,7 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
       trade({ trade_id: 't2', price: 3512.5, price_decimals: 3, sort_key: 'k2' }),
       trade({ trade_id: 't3', price: 3512.5, price_decimals: 0, sort_key: 'k1' }),
     ]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const cells = wrapper.findAll('.stub-row .td-trade__col').map(cell => cell.text())
@@ -171,22 +237,22 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
       trade({ trade_id: '1', exchange_id: 'SHFE' }),
       trade({ trade_id: '1', exchange_id: 'CZCE', sort_key: 'k2' }),
     ]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const keyField = wrapper.findComponent({ name: 'RecycleScroller' }).props('keyField') as
       (row: TdTradeRow) => string
-    expect(keyField(trade({ trade_id: '9', exchange_id: 'DCE' }))).toBe('acc_a|20260808|DCE|9')
+    expect(keyField(trade({ trade_id: '9', exchange_id: 'DCE' }))).toBe('acc_a|20261009|DCE|9')
     expect(wrapper.findAll('.stub-row')).toHaveLength(2)
     wrapper.unmount()
   })
 
-  it('首屏加载中显示加载态，不抢先显示「当日暂无成交」', async () => {
+  it('首屏加载中显示加载态，不抢先显示空态', async () => {
     let resolveRequest: (value: unknown) => void = () => {}
     vi.mocked(tdApi.getTrades).mockReturnValue(new Promise((resolve) => {
       resolveRequest = resolve as (value: unknown) => void
     }) as never)
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await nextTick()
 
     expect(wrapper.text()).toContain('加载中')
@@ -198,32 +264,32 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     wrapper.unmount()
   })
 
-  it('可用但无行 → 空态两文案（区分「无在线账户」与「当日无成交」）', async () => {
+  it('无历史账户 → 「暂无历史账户」空态（不再有「无在线交易账户」历史页文案）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(
       listResponse([], { trading_day: null, online_accounts: [] }))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: props({ accountOptions: [], accountMeta: [] }) })
     await flushPromises()
 
     const empty = wrapper.find('[data-test="td-trades-empty"]')
-    expect(empty.text()).toContain('无在线交易账户')
-    expect(empty.text()).toContain('交易账户登录后')
+    expect(empty.text()).toContain('暂无历史账户')
+    expect(empty.text()).not.toContain('无在线交易账户')
     wrapper.unmount()
   })
 
-  it('有交易日但无行 → 当日无成交空态', async () => {
+  it('有历史账户但该日无行 → 「该交易日暂无成交」空态', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const empty = wrapper.find('[data-test="td-trades-empty"]')
-    expect(empty.text()).toContain('当日暂无成交')
-    expect(empty.text()).toContain('当前交易日还没有成交记录')
+    expect(empty.text()).toContain('该交易日暂无成交')
+    expect(empty.text()).not.toContain('无在线交易账户')
     wrapper.unmount()
   })
 
   it('降级响应展示统一降级提示条（不白屏、不显示 0 冒充数据、不显示空态）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue({ available: false, reason: 'not_found' })
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const banner = wrapper.find('[data-test="td-degraded-banner"]')
@@ -236,17 +302,17 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
 
   it('虚拟滚动开启 update 事件（否则预取永不触发）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     expect(wrapper.findComponent({ name: 'RecycleScroller' }).props('emitUpdate')).toBe(true)
     wrapper.unmount()
   })
 
-  it('滚动接近底部时按游标预取下一页', async () => {
+  it('滚动接近底部时按游标预取下一页（作用域 date 不丢）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValueOnce(
       listResponse([trade({ trade_id: 't1', sort_key: 'k2' })], { next_cursor: 'c1' }))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
     expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
 
@@ -255,39 +321,19 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     await wrapper.find('[data-test="stub-scroll-end"]').trigger('click')
     await flushPromises()
 
-    expect(tdApi.getTrades).toHaveBeenLastCalledWith({ limit: 200, cursor: 'c1', accounts: undefined })
+    expect(tdApi.getTrades).toHaveBeenLastCalledWith({
+      limit: 200,
+      cursor: 'c1',
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
     expect(wrapper.findAll('.stub-row')).toHaveLength(2)
     wrapper.unmount()
   })
 
-  it('「N 条新数据」气泡：不在顶部时显示计数，点击回顶部并清零', async () => {
-    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 't1', seq: 10 })]))
-    const wrapper = mount(TradesTab)
-    await flushPromises()
-
-    const store = useTdTradesStore()
-    store.setAtTop(false)
-    store.applyTradeEvent(trade({ trade_id: 't2', seq: 11, sort_key: 'k2' }))
-    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
-    await nextTick()
-
-    const bubble = wrapper.find('[data-test="td-new-rows-bubble"]')
-    expect(bubble.exists()).toBe(true)
-    expect(bubble.text()).toContain('1 条新数据')
-
-    await bubble.trigger('click')
-    await flushPromises()
-
-    expect(scrollToItem).toHaveBeenCalledWith(0)
-    expect(useTdTradesStore().newCount).toBe(0)
-    expect(wrapper.find('[data-test="td-new-rows-bubble"]').exists()).toBe(false)
-    wrapper.unmount()
-  })
-
-  it('账户筛选：默认全选，取消一个账户后按 accounts 重拉（契约 webui-ws §5 第 11 条）', async () => {
-    vi.mocked(tdApi.getTrades).mockResolvedValue(
-      listResponse([trade()], { online_accounts: ['acc_a', 'acc_b'] }))
-    const wrapper = mount(TradesTab)
+  it('账户筛选：默认全选（选项来自历史账户集），取消一个账户后按 accounts + date 重拉', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
@@ -295,20 +341,24 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     expect(boxes).toHaveLength(2)
     expect(boxes.every(box => (box.element as HTMLInputElement).checked)).toBe(true)
 
-    vi.mocked(tdApi.getTrades).mockResolvedValueOnce(
-      listResponse([trade({ trade_id: 't2' })], { online_accounts: ['acc_a', 'acc_b'] }))
+    vi.mocked(tdApi.getTrades).mockResolvedValueOnce(listResponse([trade({ trade_id: 't2' })]))
     await boxes[1].trigger('change')
     await flushPromises()
 
-    expect(tdApi.getTrades).toHaveBeenLastCalledWith({ limit: 200, accounts: ['acc_a'] })
+    expect(tdApi.getTrades).toHaveBeenLastCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: ['acc_a'],
+    })
     expect(wrapper.text()).toContain('账户 1/2')
     wrapper.unmount()
   })
 
   it('不允许取消最后一个账户（空筛选在契约里等价于「全部」，会造成歧义）', async () => {
-    vi.mocked(tdApi.getTrades).mockResolvedValue(
-      listResponse([trade()], { online_accounts: ['acc_a'] }))
-    const wrapper = mount(TradesTab)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, {
+      props: props({ accountOptions: ['acc_a'], accountMeta: [meta()] }),
+    })
     await flushPromises()
     await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
 
@@ -323,14 +373,33 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
   })
 
   it('多账户时允许取消（禁用规则只作用于「唯一生效账户」）', async () => {
-    vi.mocked(tdApi.getTrades).mockResolvedValue(
-      listResponse([trade()], { online_accounts: ['acc_a', 'acc_b'] }))
-    const wrapper = mount(TradesTab)
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
     await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
 
     const boxes = wrapper.findAll('[data-test="td-trade-account-filter"] input[type="checkbox"]')
     expect(boxes.every(box => (box.element as HTMLInputElement).disabled)).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('切换交易日（props.date 变化）→ 新作用域丢游标从首页重拉', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValueOnce(
+      listResponse([trade()], { next_cursor: 'c1' }))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    vi.mocked(tdApi.getTrades).mockResolvedValueOnce(
+      listResponse([trade({ trade_id: 't9', date: '20261008' })]))
+    await wrapper.setProps({ date: '20261008' })
+    await flushPromises()
+
+    expect(tdApi.getTrades).toHaveBeenLastCalledWith({
+      limit: 200,
+      date: '20261008',
+      accounts: undefined,
+    })
+    expect(wrapper.text()).toContain('交易日 2026-10-08')
     wrapper.unmount()
   })
 
@@ -340,7 +409,7 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
 
   it('双击成交行不做任何动作（不打开撤单对话框，行也不可聚焦）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 'T1' })]))
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
     const rowEl = wrapper.find('.td-trade')
@@ -356,9 +425,35 @@ describe('TradesTab 渲染与交互（#248 契约 rest §2.9 / webui-ws §5）',
     wrapper.unmount()
   })
 
+  // ===== WS 隔离（#737 AC：委托/成交 tab 不再注册/消费 WS）=====
+  // 本仓**没有页面级 registerHandler 入口**：WS 注册集中在 main.ts import 的模块级
+  // `composables/wsHandlers.ts`（全局、喂仪表盘实时 store）。所以「不注册」无法用
+  // `registered.has(...)` 直接断言（那两个 type 为仪表盘注册着，恒真恒假都没意义）；
+  // 替代判据 = 本组件不实例化实时 store + 历史实例无 eventType（store 层 no-op 用例见
+  // tdListStore.spec）+ 下面的端到端隔离：实时事件改变实时 store，但本列表行与请求数不变。
+
+  it('实时 store 收到 td_trade_report 不影响历史列表、也不触发重拉（两套实例隔离）', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 't1', seq: 1 })]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 模拟 wsHandlers 把实时事件投给实时 store（与仪表盘同一条链路）
+    const realtime = useTdTradesStore()
+    realtime.applyTradeEvent(trade({ trade_id: 't2', seq: 2, sort_key: 'k-t2' }))
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+    await nextTick()
+
+    // 实时 store（仪表盘口径）收到；历史 tab 的列表与请求都没变
+    expect(realtime.rows).toHaveLength(1)
+    expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    expect(wrapper.find('[data-test="td-new-rows-bubble"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('卸载时清理 store 定时器（离开页面后不再请求）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue({ available: false, reason: 'busy' })
-    const wrapper = mount(TradesTab)
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
     expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
 

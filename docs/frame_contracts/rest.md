@@ -20,7 +20,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
-  - 游标分页：默认 200 行/页、上限 1000 行/页，**禁止 OFFSET 深翻页**；分页游标为不透明字符串，与查询作用域（端点 + 账户过滤 + 当前交易日）绑定，作用域变化必须从首页重新开始（§2.9.2）。
+  - 游标分页：默认 200 行/页、上限 1000 行/页，**禁止 OFFSET 深翻页**；分页游标为不透明字符串，与查询作用域（端点 + 账户过滤 + 该端点的日期口径）绑定，作用域变化必须从首页重新开始（§2.9.2）。
   - 降级：只读端点读交易库失败时统一回 200 `{"available":false,"reason":<code>}`（§2.9.8），不返回 5xx、不阻塞 IO 线程。
   - 权限：读端点全部已认证用户可读全部账户（账户级过滤后续，ADR 0045）；账户配置写端点仅 admin（403 `code=admin_required`，§2.9.7）。
 - **密码策略**：凡设置口令的端点（`POST /api/user`、`PUT /api/user/{id}/password`、`POST /api/auth/change-password`）一律由**服务端**强制最小长度 12（唯一常量 `kMinPasswordLength`，`apps/webui/password_policy.h`）；不合格回 400 `{"error":"password too weak","code":"password_too_weak"}`。前端只做提示与按钮禁用，**不是安全边界**。口令值永不出现在响应体、日志与任何用户可见文案中。
@@ -133,10 +133,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 | 方法/路径 | 语义 | 帧/镜像联动 |
 |---|---|---|
-| GET `/api/td/orders` | 当日委托列表（在线账户 + 当前交易日，游标分页） | 直查交易库（§3） |
-| GET `/api/td/trades` | 当日成交列表（在线账户 + 当前交易日，游标分页） | 直查交易库 |
-| GET `/api/td/positions` | 持仓列表（在线账户，各账户锚点日，游标分页） | 直查交易库 |
-| GET `/api/td/trading_accounts` | 资金列表（在线账户，各账户锚点日，不分页） | 直查交易库 |
+| GET `/api/td/orders` | 委托列表（缺省 = 在线账户 + 当前交易日；指定 `date` = 该交易日历史直查，含已删除账户；游标分页） | 直查交易库（§3） |
+| GET `/api/td/trades` | 成交列表（口径同委托列表） | 直查交易库 |
+| GET `/api/td/positions` | 持仓列表（缺省 = 在线账户 + 各账户锚点日；指定 `date` = 该交易日历史直查；游标分页） | 直查交易库 |
+| GET `/api/td/trading_accounts` | 资金列表（缺省 = 在线账户 + 各账户锚点日；指定 `date` = 该交易日历史直查；不分页） | 直查交易库 |
+| GET `/api/td/history/days` | 交易库中有数据的交易日列表（降序；历史页日期选择器用，§2.9.16） | 直查交易库 |
+| GET `/api/td/history/accounts` | 交易库中出现过的账户列表（含 `deleted` 与展示名；历史页账户筛选用，§2.9.16） | 直查交易库 + dzweb 账户注册表（§2.9.9） |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
@@ -155,19 +157,24 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 #### 2.9.1 口径与账户范围
 
 - **真相源**：交易库为唯一真相源（master 建库/重建，dzweb 只读直查）。读端点不读镜像、不走帧；`gateway`/`ext` 等平台内部列不返回（ADR 0045）。
-- **当前交易日**（信封 trading_day）：在线（Ready）账户 `date` 的最大值（会话交易日，不是自然日）；无在线账户时为 null。日切窗口内各账户可能短暂处于不同交易日，以最大值为准（列表只含已切到该日的账户，不混入上一交易日数据）。
+- **当前交易日**（信封 trading_day，缺省口径）：在线（Ready）账户 `date` 的最大值（会话交易日，不是自然日）；无在线账户时为 null。日切窗口内各账户可能短暂处于不同交易日，以最大值为准（列表只含已切到该日的账户，不混入上一交易日数据）。**历史直查（指定 `date`）时信封 trading_day = 请求日**，见下条。
 - **在线账户集合**（信封 online_accounts）：`ACCOUNT_STATUS` 为 Ready 的账户；Ready/Offline 翻转与日切感知由 dzweb 维护（《帧契约：账户登录状态》）。
-- **委托 / 成交 / 统计**：只覆盖在线账户 + 当前交易日（记录 `date` = 当前交易日）。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户。
-- **持仓 / 资金**：只覆盖**在线（Ready）账户**，与委托/成交/统计同一口径（ADR 0079 决策 2）；按**账户锚点日**取该账户最新行；记录 `date` = 该账户锚点日。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户；离线 / 未知账户忽略。登出、删除账户、会话失效后该账户**立即**从实时列表消失——离线账户的行不返回，**库内交易数据一行不动**（ADR 0045 决策 5 / ADR 0079 决策 5）。历史查询入口是**交易数据页**：按交易日在交易库直查，可查已删除账户（ADR 0079 决策 1/3；`date` 参数与两个历史端点由 #737 在 §2.9.2 落地）——实时视图不再承担历史留档职责。
+- **委托 / 成交 / 统计（缺省口径）**：只覆盖在线账户 + 当前交易日（记录 `date` = 当前交易日）。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户。**指定 `date` 时**委托 / 成交 / 持仓 / 资金改为历史直查（见下条「交易日参数 `date`」）；统计**不接受** `date`，口径固定（§2.9.5）。
+- **持仓 / 资金（缺省口径）**：只覆盖**在线（Ready）账户**，与委托/成交/统计同一口径（ADR 0079 决策 2）；按**账户锚点日**取该账户最新行；记录 `date` = 该账户锚点日。`accounts` 过滤与在线集合求交，缺省 = 全部在线账户；离线 / 未知账户忽略。登出、删除账户、会话失效后该账户**立即**从实时列表消失——离线账户的行不返回，**库内交易数据一行不动**（ADR 0045 决策 5 / ADR 0079 决策 5）。历史查询入口是**交易数据页**：按交易日（`date` 参数）在交易库直查，可查已删除账户（ADR 0079 决策 1/3；两个历史辅助端点见 §2.9.16）——实时视图不再承担历史留档职责。
   - **在线但无快照行**：在线账户出现在信封 `online_accounts` 中；持仓 items 不含它（无行），资金 items 仍返回 `has_data:false` 占位行（§2.9.4）。
-  - **锚点日 = 该账户 `positions` 与 `trading_accounts` 两张快照表的 `MAX(date)`**（不含 `orders` / `trades` 追加流表；`null` = 该账户无任何快照行）。这两张表只在**完整成功的柜台查询**上写入（ADR 0045 决策 2/4，其中资金行的写入受 `position_query_ok_` 守卫），因此锚点日恒等于"最近一次成功查询所属交易日"。
+  - **锚点日 = 该账户 `positions` 与 `trading_accounts` 两张快照表的 `MAX(date)`**（不含 `orders` / `trades` 追加流表；`null` = 该账户无任何快照行）。这两张表只在**完整成功的柜台查询**上写入（ADR 0045 决策 2/4，其中资金行的写入受 `position_query_ok_` 守卫），因此锚点日恒等于"最近一次成功查询所属交易日"。**仅缺省（无 `date`）路径使用锚点日**；指定 `date` 时按请求日在交易库直查，不做锚点推进。
   - **为什么不是四表 `MAX(date)`**：委托 / 成交是追加流，登录重放与实时回报会先于持仓 / 资金查询落库。若锚点含追加流表，登录当天只要有一笔委托/成交，锚点就推进到当日——而持仓查询失败时 `positions` 当日无行，列表将返回**空**。这与 ADR 0045 决策 3「登录不清零、不预置 0、首个成功查询前保留上次已知快照」直接冲突：读者看到的"空仓"是假断言，比带日期的旧快照更危险。改用两张快照表后，查询失败期锚点仍停在上一成功日，列表照常返回旧快照（前端用行内 `date` 标注数据日期）。
   - 当日全平后不显示昨日幽灵持仓仍然成立：平仓走整组原子替换（当日行删除），且资金行只在持仓查询成功后写入、二者同属快照表，锚点推进到当日 + 当日持仓行为空 = 真空仓。
-- **列表不接受交易日参数**：委托/成交/统计的当前交易日由 dzweb 解析（见上），客户端不得按自然日或历史交易日查询（跨会话历史回看后续另定）。
+- **交易日参数 `date`（委托 / 成交 / 持仓 / 资金接受，统计不接受）**：
+  - 可选 query 参数 `date=YYYYMMDD`；空串等价缺省；非法格式或非日历日期 → 400 `{"error":"bad request"}`。缺省 = 上述实时口径（委托/成交为当前交易日、持仓/资金为各账户锚点日），行为与旧版完全一致（向后兼容）。
+  - 指定 `date` = **历史直查**：行过滤为记录自身 `date == 请求 date`；账户范围**不再与在线集合求交**——`accounts` 缺省 = 该日全部账户（含离线 / 已删除账户），指定时仅按该过滤生效（未知账户自然无行，不报错）；记录行 `date` 恒等于请求日；信封 `trading_day` = 请求日（账户全集以 items / §2.9.16 为准）。
+  - 历史直查**不受在线账户集合影响**：无在线账户（`trading_day` 为 null）时仍可查询；该日无数据 = `available:true` + 空 items（不是降级）。
+  - 历史直查的信封 `online_accounts` 仍是**实时在线集合**（字段语义不变，历史视图不依赖它）。
+  - 交易数据页是历史视图（ADR 0079 决策 1/4）：页面数据一律 REST 直查，**不接 WS 实时增量**；实时推送只喂仪表盘。
 - **权限**：全部已认证用户可读全部账户（账户级过滤后续，ADR 0045）；账户配置写端点仅 admin（§2.9.7）。
-- **空语义**：items 空数组 = 无数据（不是错误）；资金无记录行 → has_data:false 且资金字段全为 null；持仓 volume=0 的行不返回（绝对态清零帧的库内残留，不是持仓事实）。
+- **空语义**：items 空数组 = 无数据（不是错误）；缺省口径下资金无记录行 → has_data:false 且资金字段全为 null；持仓 volume=0 的行不返回（绝对态清零帧的库内残留，不是持仓事实）。**历史直查（指定 `date`）下资金只返回该日有记录的行，不生成 `has_data:false` 占位行**。
 - **新鲜度**：交易库是已提交数据（异步持久化，ADR 0042）。WS 交易事件可能先于库提交到达，同一记录按 `seq` 合并（契约 webui-ws §5）；REST 稍后可见属预期，不是丢数据。
-- **交易日表示与命名**：帧/DB 内部交易日为 `DzDate`（距纪元天数）或 DB TEXT，REST/WS JSON 一律输出 `"YYYYMMDD"` 字符串（ADR 0041 决策 4 表示层约定）。记录行键名统一为 `date`（记录自身交易日）；信封键名 trading_day 表达**列表作用域的当前交易日**，是 ADR 0041 决策 4「REST/WS 键统一 date」的**登记例外**（非记录字段；改名需新 ADR/契约修订）。委托/成交/统计记录的 `date` 恒等于 trading_day，持仓/资金行 `date` 取该账户锚点日。
+- **交易日表示与命名**：帧/DB 内部交易日为 `DzDate`（距纪元天数）或 DB TEXT，REST/WS JSON 一律输出 `"YYYYMMDD"` 字符串（ADR 0041 决策 4 表示层约定）。记录行键名统一为 `date`（记录自身交易日）；信封键名 trading_day 表达**列表作用域的当前交易日**，是 ADR 0041 决策 4「REST/WS 键统一 date」的**登记例外**（非记录字段；改名需新 ADR/契约修订）。委托/成交/统计记录的 `date` 恒等于 trading_day，持仓/资金行 `date` 取该账户锚点日。**历史直查（指定 `date`）时**：四类记录行 `date` 恒等于请求的 `date`，信封 `trading_day` = 请求日（缺省路径的 `trading_day` 语义不变）。
 
 #### 2.9.2 响应信封与游标分页
 
@@ -187,8 +194,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|
 | available | bool | true = 交易库可读；false = 降级（此时响应只有 available 与 reason，§2.9.8） |
 | market_reason | string | **可选**；只在行情库不可用时出现（`price_decimals` 走兜底）。取值见 §2.9.8；与 `reason` 不同时出现 |
-| trading_day | string\|null | 当前交易日 "YYYYMMDD"（§2.9.1）；无在线账户时 null |
-| online_accounts | array\<string\> | 在线（Ready）账户集合；顺序不承诺 |
+| trading_day | string\|null | 列表作用域日期 "YYYYMMDD"：缺省 = 当前交易日（§2.9.1），指定 `date` 时 = 请求日；缺省口径无在线账户时 null |
+| online_accounts | array\<string\> | 在线（Ready）账户集合；顺序不承诺。指定 `date` 的历史直查下仍是**实时在线集合**，历史账户全集以 items / §2.9.16 为准 |
 | items | array\<object\> | 行对象（§2.9.3 / §2.9.4）；空数组 = 无数据 |
 | next_cursor | string\|null | 下一页游标；null = 没有更多 |
 
@@ -199,13 +206,15 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | limit | int | 可选；默认 200，允许 1–1000；越界或非整数 → 400 `{"error":"bad request"}` |
 | cursor | string | 可选；上一页返回的 next_cursor。与查询作用域（端点 + accounts + 该端点的日期口径）绑定；作用域变化必须从首页开始；资金端点忽略本参数；非法或作用域不符 → 400 bad request |
 | accounts | string | 可选；逗号分隔账户过滤。空串等价缺省；每项去首尾空白、空项跳过、重复忽略；未知/越界账户忽略（不报错） |
+| date | string | 可选；交易日 `"YYYYMMDD"`。空串等价缺省；缺省 = 当前交易日（委托/成交）/ 各账户锚点日（持仓/资金）；指定时改为该交易日历史直查（§2.9.1）。非法格式或非日历日期 → 400 `{"error":"bad request"}`；资金端点同样适用（历史直查时仍忽略 limit/cursor） |
 
-- 查询作用域 = 端点 + accounts + 该端点的日期口径（委托/成交为当前交易日；持仓/资金为各账户锚点日集合）。作用域变化必须丢弃 cursor 从首页重拉。
+- 查询作用域 = 端点 + accounts + 该端点的日期口径：日期口径 = **请求的 `date`（若给出）**；未给出时 = 缺省口径（委托/成交为当前交易日；持仓/资金为各账户锚点日集合）。作用域变化必须丢弃 cursor 从首页重拉；跨 `date` 的游标 → 400（与缺省口径同日也不互通：实时模式与历史模式的游标不通用）。
 - 分页**禁止 OFFSET 深翻页**；各端点的游标坐标固定如下：
   - 委托 / 成交：坐标 = 与 sort_key 同源的 (排序时间, 业务唯一键) 降序；下一页从该坐标**之后**（排序更旧）继续。
   - 持仓：坐标 = (account_id, instrument_id, direction) 升序元组，下一页从该元组之后继续。`direction` 的实际排序序是**存储文本序**（`positions.direction` 为 TEXT 列）：`Short("-1") < Unknown("-128") < Net("0") < Long("1")`——注意它与枚举数值序（Unknown(-128) < Short(-1) < Net(0) < Long(1)）不同，`"-128"` 在字典序上大于 `"-1"`。游标比较与 `ORDER BY` 使用同一序，因此分页仍然无重复、无遗漏；读端不得假定 direction 的排序等于枚举数值序。
-  - 资金（trading_accounts）：不适用 cursor——不分页，返回全部在线（Ready）账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。
+  - 资金（trading_accounts）：不适用 cursor——不分页，返回账户范围内的全部账户（next_cursor 恒 null，limit/cursor 被忽略），按 account_id 升序。缺省口径 = 全部在线（Ready）账户（无记录也返回 `has_data:false` 占位行，§2.9.4）；指定 `date` 的历史直查只返回该日有记录的行，不生成占位行。
 - 同一记录在翻页过程中不得重复或遗漏；翻页期间新写入的委托/成交只会出现在首页之前，不影响已取页面。
+- 历史直查的两个辅助端点（交易日列表 / 历史账户列表，均无参数、不分页）见 §2.9.16。
 
 #### 2.9.3 委托行与成交行
 
@@ -345,7 +354,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | account_id | string | 账户标识 |
-| date | string | 该账户锚点日 "YYYYMMDD"（不是全局当前交易日） |
+| date | string | 记录自身交易日 "YYYYMMDD"：缺省口径 = 该账户锚点日；指定 `date` 时 = 请求日（§2.9.2） |
 | instrument_id | string | 合约代码 |
 | exchange_id | string | 交易所 ID |
 | direction | string | 持仓方向（Long / Short / Net / Unknown） |
@@ -357,7 +366,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | price_decimals | int | 持仓均价显示小数位（§2.9.6） |
 | seq | int | 不透明版本号（§2.9.6） |
 
-**资金行**（trading_accounts）：每个账户范围内的账户一行（实时视图 = 在线账户，§2.9.1），无资金记录的账户同样返回一行。
+**资金行**（trading_accounts）：缺省口径下账户范围内的每个账户一行（实时视图 = 在线账户，§2.9.1），无资金记录的账户同样返回一行；**指定 `date` 的历史直查只返回该日有记录的行，不补占位行**。
 
 ```json
 {
@@ -379,8 +388,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | account_id | string | 账户标识 |
-| date | string\|null | 该账户锚点日 "YYYYMMDD"；无资金记录时 null |
-| has_data | bool | false = 该账户在锚点日无资金记录（如在线但尚未查询成功）；此时余额类字段全为 null |
+| date | string\|null | 记录自身交易日 "YYYYMMDD"：缺省口径 = 该账户锚点日（无资金记录时 null）；指定 `date` 时 = 请求日 |
+| has_data | bool | false = 该账户在锚点日（缺省口径）无资金记录（如在线但尚未查询成功）；此时余额类字段全为 null。**历史直查（指定 `date`）下不返回无记录账户，因此消费方只在缺省口径见到 false** |
 | balance | number\|null | 权益 |
 | available | number\|null | 可用资金 |
 | frozen | number\|null | 冻结资金 |
@@ -391,7 +400,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | withdraw | number\|null | 出金金额 |
 | seq | int\|null | 不透明版本号（§2.9.6）；无记录时 null |
 
-> 无记录账户仍返回一行（has_data:false、date/seq 与全部资金字段为 null），使前端能按账户全集展示「无数据」而不是缺失该账户。
+> 无记录账户仍返回一行（has_data:false、date/seq 与全部资金字段为 null），使前端能按账户全集展示「无数据」而不是缺失该账户。**占位行只属于缺省实时口径**：指定 `date` 的历史直查不生成占位行（该日无记录 = items 不含该账户，§2.9.2）。
 
 #### 2.9.5 统计
 
@@ -433,7 +442,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **取价方式（两段式，不是 JOIN）**：先在交易库完成分页（不 JOIN），再对**当页出现的合约**（≤ 分页上限）批量查行情库的 `price_tick`。两库**各开一条独立的只读连接，不用 `ATTACH`**（ADR 0073 决策 3）：`ATTACH` 下未限定表名按 `main` 优先解析，交易库残留旧同名 `instruments` 时会静默读到旧值、不报错也不降级。
 - **成交均价小数位（avg_price_decimals，仅委托行）**：`clamp(price_decimals + 2, 2, 6)`。dzweb **不做字符串舍入**，只回原始数值与精度整数；前端用 `toFixed(price_decimals / avg_price_decimals)` 格式化（契约 webui-ws §5）。
 - **sort_key（仅委托 / 成交行）**：不透明字符串，满足三条性质：
-  1. 同一查询作用域内（同一端点 + 同一 accounts + 同一交易日），items 按 sort_key **字符串降序**排列（首项最大），即列表顺序；
+  1. 同一查询作用域内（同一端点 + 同一 accounts + 同一日期口径——当前交易日或请求的 `date`），items 按 sort_key **字符串降序**排列（首项最大），即列表顺序；
   2. 同一记录在 REST 与 WS 事件中 sort_key 相同（前端据此把增量事件插入正确位置）；
   3. 前端只可做字符串比较，不得解析其结构、不得跨作用域比较。
 
@@ -799,6 +808,57 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 不查交易库、不校验委托存在与状态——范围由 td 侧按进程内活委托表判定（§2.9.13 同款取舍）。
 - 外部单（`/external`）不在范围内：td 不为它们登记撤单定位上下文，因此既不计 `accepted` 也不计 `skipped`（不进 `matched`）。
 - 与 §2.9.8 降级无关（不读交易库）。
+
+#### 2.9.16 历史直查辅助端点（交易日列表 / 历史账户列表）
+
+两个只读端点服务**交易数据页（历史视图，ADR 0079 决策 1/3/4）**：单日交易日选择器与账户筛选。二者都直查交易库、**不读行情库**（无价格字段，不出现 `market_reason`）、不触发帧、不写任何数据；权限同 §2.9.1（全部已认证用户可读）。无请求参数。降级复用 §2.9.8：交易库不可读 → **200** `{"available":false,"reason":<code>}`（只有 available / reason 两键）；库可读但无数据 → `available:true` + 空数组（「没数据」与「库读不了」必须可区分）。
+
+**`GET /api/td/history/days`**——交易库中有数据的交易日列表：
+
+```json
+{
+  "available": true,
+  "trading_day": "20261009",
+  "days": ["20261009", "20261008"]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| available | bool | true = 交易库可读；false = 降级（此时响应只有 available 与 reason） |
+| trading_day | string\|null | **当前交易日** "YYYYMMDD"（§2.9.1：在线 Ready 账户会话交易日的最大值）；无在线账户时 null。与列表信封同义，供前端判断「今天」（历史查询本身不依赖它） |
+| days | array\<string\> | 交易库四表（`orders` / `trades` / `positions` / `trading_accounts`）出现过的交易日并集，去重、**降序**；空数组 = 库可读但无任何数据 |
+
+**`GET /api/td/history/accounts`**——交易库中出现过的账户列表：
+
+```json
+{
+  "available": true,
+  "accounts": [
+    { "account_id": "00001", "account_name": "主账户", "deleted": false },
+    { "account_id": "00002", "account_name": "", "deleted": true }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| available | bool | true = 交易库与账户注册表都可用；false = 降级（此时响应只有 available 与 reason） |
+| accounts | array\<object\> | 交易库四表出现的 `account_id` 并集，去重、按 `account_id` **升序**；空数组 = 无数据 |
+| accounts[].account_id | string | 账户 ID（柜台真实投资者代码） |
+| accounts[].account_name | string | 展示名：账户注册表条目的 `account_name`；**空串 = 未设置或该账户已删除**，前端回落 `account_id`（与 §2.9.9 同一服务端/前端分工，服务端不规范化） |
+| accounts[].deleted | bool | true = 该 `account_id` 不在账户注册表（ADR 0079 决策 3：已删除账户；注册表是当前投影，无删除历史） |
+
+降级原因（`reason`）：
+
+- 交易库不可读：§2.9.8 的五个原因码（`not_found` / `schema_mismatch` / `open_failed` / `busy` / `query_failed`），两个端点相同。
+- `GET /api/td/history/accounts` 额外一种：**账户注册表尚未可用**（未装配，或 §2.9.9 的 `no_gateway_snapshot` 条件成立）→ `{"available":false,"reason":"no_gateway_snapshot"}`。此时「不在注册表」不等于「已删除」，**不得**伪造 `deleted` 值；前端应展示降级而不是把列表当作空（§2.9.9 同一原则）。
+- `GET /api/td/history/days` 不受账户注册表状态影响。
+
+约束：
+
+- `days` 是交易库事实的投影：四表无滚动删除（ADR 0045 决策 5），交易日集合随时间单调增长；单次查询为全表扫描量级（不新增索引、不做分页性能优化）——端点供页面进入 / 刷新时一次拉取，**不在每次列表翻页时调用**。
+- 前端义务（ADR 0079 决策 4）：交易数据页**不注册 `td_order_report` / `td_trade_report` 的 WS 订阅**，页面数据一律由 §2.9 的列表端点 REST 直查；WS 实时推送只喂仪表盘。
 
 ---
 

@@ -64,6 +64,9 @@ protected:
     std::shared_ptr<TdTradesQuery> trades_query_;
     std::shared_ptr<TdPositionsQuery> positions_query_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_query_;
+    /// 账户注册表（历史 accounts 端点的 `deleted` / `account_name` 来源；默认 nullptr =
+    /// 未装配 → 该端点降级 no_gateway_snapshot）。
+    std::shared_ptr<TdAccountRegistry> registry_;
     /// 细状态领域服务 + 镜像（合规统计端点 §2.9.14 的数据源）。
     MirrorStore mirror_;
     std::shared_ptr<TdStatusDomainService> status_domain_;
@@ -93,6 +96,7 @@ protected:
 
     void TearDown() override {
         ctrl_.reset();
+        registry_.reset();
         status_domain_.reset();
         trading_accounts_query_.reset();
         positions_query_.reset();
@@ -135,6 +139,20 @@ protected:
         ASSERT_TRUE(error.empty()) << error;
     }
 
+    /// 一条指定交易日的委托（历史模式用例用）。
+    void insert_order_on_day(const std::string& account_id,
+                             const std::string& date,
+                             int64_t order_id,
+                             int32_t time_sec) {
+        dztrader::test::TdOrderRowSeed seed;
+        seed.account_id = account_id;
+        seed.date = date;
+        seed.order_id = order_id;
+        seed.time = time_sec;
+        const std::string error = dztrader::test::insert_td_order_row(db_path_, seed);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
     /// 一条 NotTraded 委托，只指定报单时间（游标分页用例用）。
     void insert_order(const std::string& account_id, int64_t order_id, int32_t time_sec) {
         dztrader::test::TdOrderRowSeed seed;
@@ -149,9 +167,11 @@ protected:
     void insert_trade(const std::string& account_id,
                       const std::string& trade_id,
                       int32_t time_sec,
-                      int64_t order_id = 1) {
+                      int64_t order_id = 1,
+                      const std::string& date = "20261009") {
         dztrader::test::TdTradeRowSeed seed;
         seed.account_id = account_id;
+        seed.date = date;
         seed.trade_id = trade_id;
         seed.order_id = order_id;
         seed.time = time_sec;
@@ -163,9 +183,11 @@ protected:
     void insert_position(const std::string& account_id,
                          const std::string& instrument_id,
                          int volume,
-                         uint64_t seq) {
+                         uint64_t seq,
+                         const std::string& date = "20261009") {
         dztrader::test::TdPositionRowSeed seed;
         seed.account_id = account_id;
+        seed.date = date;
         seed.instrument_id = instrument_id;
         seed.volume = volume;
         seed.today_volume = volume;
@@ -179,6 +201,42 @@ protected:
     void insert_trading_account(dztrader::test::TdTradingAccountRowSeed seed) {
         const std::string error = dztrader::test::insert_td_trading_account_row(db_path_, seed);
         ASSERT_TRUE(error.empty()) << error;
+    }
+
+    /// 装配账户注册表（历史 accounts 端点用例）：重建 ctrl 注入 registry。
+    /// @param accounts 注册表条目（gateway 统一 `dztd_ctp`）
+    void wire_registry(std::vector<TdAccountRegistryEntry> accounts) {
+        registry_ = std::make_shared<TdAccountRegistry>();
+        registry_->note_config_frame_received();
+        if (!accounts.empty()) {
+            ASSERT_TRUE(registry_->reconcile_gateway("dztd_ctp", accounts));
+        }
+        ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
+                                         trading_accounts_query_, registry_);
+    }
+
+    /// `GET /api/td/history/days`（真 handler 直调）。
+    drogon::HttpResponsePtr invoke_history_days() {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath("/api/td/history/days");
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->get_history_days(
+            req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
+    }
+
+    /// `GET /api/td/history/accounts`（真 handler 直调）。
+    drogon::HttpResponsePtr invoke_history_accounts() {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath("/api/td/history/accounts");
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->get_history_accounts(
+            req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
     }
 
     void ready(const std::string& account_id, int32_t date) {
@@ -995,6 +1053,190 @@ TEST_F(TdDataControllerTest, RiskStatsNotReadyWhenDomainNotWired) {
     const auto body = body_of(captured);
     EXPECT_FALSE(body["available"].get<bool>());
     EXPECT_EQ(body["reason"].get<std::string>(), "not_ready");
+}
+
+// ===== 历史直查：date 参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST_F(TdDataControllerTest, HistoryDateReturnsRequestedDayWithoutOnlineAccounts) {
+    create_db();
+    // 只有离线 / 已删除账户在该日的数据（账户从不在线）：历史模式仍必须查库。
+    insert_order_on_day("ACC_GONE", "20261008", 7, 32400);
+
+    const auto resp = invoke({{"date", "20261008"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261008");
+    EXPECT_TRUE(body["online_accounts"].empty());
+    ASSERT_EQ(body["items"].size(), 1U);
+    EXPECT_EQ(body["items"][0]["date"].get<std::string>(), "20261008");
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+}
+
+TEST_F(TdDataControllerTest, HistoryDateBadRequestOnAllFourListEndpoints) {
+    create_db();
+    // 契约 rest §2.9.2：非 8 位数字 / 非真实日历日 → 400（与 limit/cursor 同档）。
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "abcd"}) {
+        const std::map<std::string, std::string> query = {{"date", bad}};
+        EXPECT_EQ(invoke(query)->getStatusCode(), drogon::k400BadRequest) << "orders " << bad;
+        EXPECT_EQ(invoke_trades(query)->getStatusCode(), drogon::k400BadRequest)
+            << "trades " << bad;
+        EXPECT_EQ(invoke_positions(query)->getStatusCode(), drogon::k400BadRequest)
+            << "positions " << bad;
+        EXPECT_EQ(invoke_trading_accounts(query)->getStatusCode(), drogon::k400BadRequest)
+            << "funds " << bad;
+    }
+}
+
+TEST_F(TdDataControllerTest, HistoryCursorFromOtherDateIsRejected) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        insert_order_on_day("ACC1", "20261008", 1 + i, 32400 + i);
+    }
+    const auto first = invoke({{"date", "20261008"}, {"limit", "1"}});
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first->getStatusCode(), drogon::k200OK);
+    const auto cursor = body_of(first)["next_cursor"].get<std::string>();
+    // 同一 date + 同一 accounts：游标有效。
+    EXPECT_EQ(invoke({{"date", "20261008"}, {"limit", "1"}, {"cursor", cursor}})->getStatusCode(),
+              drogon::k200OK);
+    // 跨 date：作用域变化 → 400（契约 §2.9.2：必须从首页重拉）。
+    EXPECT_EQ(invoke({{"date", "20261009"}, {"limit", "1"}, {"cursor", cursor}})->getStatusCode(),
+              drogon::k400BadRequest);
+    // 历史游标拿到实时模式：作用域不同 → 400。
+    ready("ACC1", day_epoch(2026, 10, 9));
+    EXPECT_EQ(invoke({{"limit", "1"}, {"cursor", cursor}})->getStatusCode(),
+              drogon::k400BadRequest);
+}
+
+TEST_F(TdDataControllerTest, TradesAndPositionsRejectCursorFromOtherDate) {
+    create_db();
+    insert_trade("ACC1", "T1", 32400, 1, "20261008");
+    insert_trade("ACC1", "T2", 32401, 1, "20261008");
+    const auto trades_first = invoke_trades({{"date", "20261008"}, {"limit", "1"}});
+    ASSERT_NE(trades_first, nullptr);
+    ASSERT_EQ(trades_first->getStatusCode(), drogon::k200OK);
+    const auto trades_cursor = body_of(trades_first)["next_cursor"].get<std::string>();
+    EXPECT_EQ(invoke_trades({{"date", "20261009"}, {"limit", "1"}, {"cursor", trades_cursor}})
+                  ->getStatusCode(),
+              drogon::k400BadRequest);
+
+    insert_position("ACC1", "rb2601", 2, 1, "20261008");
+    insert_position("ACC1", "cu2601", 2, 2, "20261008");
+    const auto pos_first = invoke_positions({{"date", "20261008"}, {"limit", "1"}});
+    ASSERT_NE(pos_first, nullptr);
+    ASSERT_EQ(pos_first->getStatusCode(), drogon::k200OK);
+    const auto pos_cursor = body_of(pos_first)["next_cursor"].get<std::string>();
+    EXPECT_EQ(invoke_positions({{"date", "20261009"}, {"limit", "1"}, {"cursor", pos_cursor}})
+                  ->getStatusCode(),
+              drogon::k400BadRequest);
+}
+
+// ===== 历史直查辅助端点（契约 rest §2.9.16）=====
+
+TEST_F(TdDataControllerTest, HistoryDaysListsDistinctDaysDescendingWithCurrentTradingDay) {
+    create_db();
+    insert_order_on_day("ACC1", "20261008", 1, 32400);
+    insert_order_on_day("ACC1", "20261009", 2, 32400);
+    insert_trade("ACC1", "T1", 32400, 1, "20261007");
+    ready("ACC1", day_epoch(2026, 10, 9));
+
+    const auto resp = invoke_history_days();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
+    EXPECT_EQ(body["days"], (nlohmann::json{"20261009", "20261008", "20261007"}));
+}
+
+TEST_F(TdDataControllerTest, HistoryDaysDegradesWhenDatabaseMissing) {
+    // 未建库：200 + available:false + not_found（不上 5xx，契约 §2.9.8）。
+    const auto resp = invoke_history_days();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
+    // 降级体只有 available/reason 两键（§2.9.8），不携带历史端点字段。
+    EXPECT_FALSE(body.contains("trading_day"));
+    EXPECT_FALSE(body.contains("days"));
+}
+
+TEST_F(TdDataControllerTest, HistoryAccountsMarksDeletedAndCarriesRegistryName) {
+    create_db();
+    insert_order_on_day("ACC1", "20261009", 1, 32400);
+    insert_trade("ACC_GONE", "T1", 32400, 1, "20261008");
+    wire_registry(
+        {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "主账户", .enabled = true}});
+
+    const auto resp = invoke_history_accounts();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    ASSERT_EQ(body["accounts"].size(), 2U);
+    // 升序：ACC1 < ACC_GONE
+    EXPECT_EQ(body["accounts"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_EQ(body["accounts"][0]["account_name"].get<std::string>(), "主账户");
+    EXPECT_FALSE(body["accounts"][0]["deleted"].get<bool>());
+    EXPECT_EQ(body["accounts"][1]["account_id"].get<std::string>(), "ACC_GONE");
+    EXPECT_EQ(body["accounts"][1]["account_name"].get<std::string>(), "");
+    EXPECT_TRUE(body["accounts"][1]["deleted"].get<bool>());
+}
+
+TEST_F(TdDataControllerTest, HistoryAccountsDegradesWithoutRegistry) {
+    create_db();
+    insert_order_on_day("ACC1", "20261009", 1, 32400);
+    // 默认 fixture registry = nullptr：`deleted` 不可信 → available:false + no_gateway_snapshot。
+    const auto resp = invoke_history_accounts();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "no_gateway_snapshot");
+    EXPECT_FALSE(body.contains("accounts"));
+}
+
+TEST_F(TdDataControllerTest, HistoryAccountsDegradesWhenRegistryNotReady) {
+    create_db();
+    insert_order_on_day("ACC1", "20261009", 1, 32400);
+    // 注册表已装配但未收到任何配置帧 / 未恢复条目：available()==false → 同一原因码。
+    registry_ = std::make_shared<TdAccountRegistry>();
+    ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
+                                     trading_accounts_query_, registry_);
+    const auto body = body_of(invoke_history_accounts());
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "no_gateway_snapshot");
+}
+
+TEST_F(TdDataControllerTest, HistoryAccountsDegradesWhenDatabaseMissing) {
+    wire_registry(
+        {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "主账户", .enabled = true}});
+    const auto body = body_of(invoke_history_accounts());
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
+}
+
+TEST_F(TdDataControllerTest, HistoryEndpointsDegradeWhenOrdersQueryNotWired) {
+    // 装配缺失（交易库路径来源 = 委托查询对象）：200 降级 query_failed，不 5xx。
+    auto ctrl = std::make_shared<TdCtrl>(nullptr, domain_, nullptr, nullptr, nullptr, nullptr);
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    drogon::HttpResponsePtr captured;
+    ctrl->get_history_days(req,
+                           [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(body_of(captured)["reason"].get<std::string>(), "query_failed");
+
+    captured.reset();
+    ctrl->get_history_accounts(
+        req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(body_of(captured)["reason"].get<std::string>(), "query_failed");
 }
 
 }  // namespace

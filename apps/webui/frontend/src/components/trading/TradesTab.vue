@@ -1,22 +1,35 @@
 <script setup lang="ts">
 /**
- * 成交 tab（#248；契约 rest §2.9、契约 webui-ws §2.5/§5，ADR 0043 决策 7）。
+ * 成交 tab（#248；#737 起为**历史直查**列表）。
  *
- * 展示职责全部在 `stores/tdTrades` 与 `composables/tdTradeView`（合并/精度/排序都是纯函数或
- * store 状态）；交互逻辑（筛选/视口/预取/气泡）与委托 tab 共用
- * `composables/tdListTab`——两份 tab 只有「哪一份 store、哪几列」的差别，不为成交另写一套。
+ * 展示职责全部在组件局部的历史 store（`createTdListStore` 的实例，见下）与
+ * `composables/tdTradeView`（合并/精度/排序都是纯函数或 store 状态）；交互逻辑（筛选/
+ * 视口/预取/气泡）与委托 tab 共用 `composables/tdListTab`——两份 tab 只有「哪一份 store、
+ * 哪几列」的差别，不为成交另写一套。
  *
- * 虚拟滚动：`RecycleScroller` 只渲染可视行（先例 OrdersTab.vue），有界窗口 2000 行由 store 保证。
+ * ## 数据来源（#737，ADR 0079 决策 3/4/6）
+ *
+ * 成交 tab 全部走 **REST 直查历史交易日**：本组件**不实例化实时 store
+ * （`stores/tdTrades`，只从它 import 窗口容量常量）、不注册任何 WS 订阅**。实时
+ * `td_trade_report` 只喂仪表盘（wsHandlers 不变）；本实例没有 `eventType`，`applyRowEvent`
+ * 是 no-op。
+ *
+ * 虚拟滚动：`RecycleScroller` 只渲染可视行，有界窗口 2000 行由 store 保证。
  * 精度：一律 `toFixed(price_decimals)`（契约 webui-ws §5 第 12 条，禁止自行推断小数位）。
  * 行 key：成交业务键 `account|date|exchange|trade_id`（`trade_id` 仅交易所内唯一，不能用它单键）。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
-import { useTdTradesStore } from '@/stores/tdTrades'
+import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import { TD_TRADES_WINDOW_CAPACITY } from '@/stores/tdTrades'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { createTdListStore } from '@/composables/tdListStore'
+import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
+import type { TdHistoryAccountEntry } from '@/api/td'
+import { tdApi } from '@/api/td'
 import {
   formatTdPrice,
   formatTdTime,
@@ -37,7 +50,28 @@ import {
 import type { TdListColumn } from '@/composables/tdListTab'
 import type { TdTradeRow } from '@/types/api'
 
-const store = useTdTradesStore()
+/**
+ * 页面下发的查询作用域与展示元信息（#737）：与委托 tab 同形（见 OrdersTab.vue 同名字段）。
+ */
+const props = defineProps<{
+  date: string
+  accountOptions: string[]
+  accountMeta: TdHistoryAccountEntry[]
+}>()
+
+/**
+ * 历史列表实例（#737）：**组件局部**（不新建 store 文件、不进 `stores/**`）。
+ * `eventType` 缺省 → 不消费任何 WS 事件；`scope` 注入交易日与账户选项全集。
+ */
+const scope = ref<TdListScope>({ date: props.date, accounts: props.accountOptions })
+const store = reactive(createTdListStore<TdTradeRow>({
+  fetch: (query: TdListQuery) =>
+    tdApi.getTrades(query) as Promise<TdListResponse<TdTradeRow>>,
+  keyOf: tdTradeBusinessKey,
+  capacity: TD_TRADES_WINDOW_CAPACITY,
+  scope,
+}))
+
 const scroller = ref<RecycleScrollerExposed<TdTradeRow> | null>(null)
 
 /**
@@ -48,16 +82,36 @@ const scroller = ref<RecycleScrollerExposed<TdTradeRow> | null>(null)
  */
 const tdAccounts = useTdAccountsStore()
 
+/** 历史账户元信息索引（已删除账户的标灰/徽标与展示名回落用，见下） */
+const accountMetaById = computed<Map<string, TdHistoryAccountEntry>>(
+  () => new Map(props.accountMeta.map(entry => [entry.account_id, entry])),
+)
+
+/** 账户是否已删除（不在账户注册表 = 已删除；历史行仍可查询） */
+function isDeletedAccount(account: string): boolean {
+  return accountMetaById.value.get(account)?.deleted === true
+}
+
+/**
+ * 账户展示名（#737 历史口径）：
+ * - 未删除账户优先注册表最新名字（改名即时生效，`displayName` 空名回落 id）；
+ * - 已删除账户注册表已无记录，回落历史端点给的 `account_name`（通常为空）→ `account_id`。
+ */
+function accountLabel(account: string): string {
+  if (!isDeletedAccount(account)) return tdAccounts.displayName(account)
+  return accountMetaById.value.get(account)?.account_name || account
+}
+
 /** 行高固定 36px：RecycleScroller 据此算可视窗口（列多、单行不可换行） */
 const ROW_HEIGHT = 36
 
 /** 账户筛选面板开合（面板本身常驻 DOM 会挤压表格宽度，默认收起） */
 const filterOpen = ref(false)
 
-/** 筛选面板里的账户选项（与委托 tab 同一口径：在线集合排序） */
-const accountOptions = computed<string[]>(() => tdListAccountOptions(store))
+/** 筛选面板里的账户选项（历史账户全集排序；#737 注入集合） */
+const filterAccountOptions = computed<string[]>(() => tdListAccountOptions(store))
 
-/** 按钮文案（空筛选 = 契约缺省语义「全部在线账户」） */
+/** 按钮文案（空筛选 = 契约缺省语义「全部账户」） */
 const filterLabel = computed<string>(() => tdListFilterLabel(store))
 
 function isAccountSelected(account: string): boolean {
@@ -124,6 +178,7 @@ const COLUMNS: TdListColumn[] = [
 ]
 
 onMounted(() => {
+  // 挂载即按当前作用域拉首屏（页面在 ready 后才挂载本组件，props 已就位）
   void store.init()
 })
 
@@ -132,8 +187,19 @@ onUnmounted(() => {
   store.dispose()
 })
 
-// 筛选面板在无在线账户时没有内容可展示，自动收起（避免留一个空浮层）
-watch(accountOptions, options => {
+/**
+ * 交易日 / 历史账户集变化 = 新查询作用域（#737）：丢游标从首页重拉。
+ * 请求代次守卫在 store 内（旧响应不会覆盖新作用域）。
+ */
+watch(
+  () => [props.date, props.accountOptions] as const,
+  ([date, accounts]) => {
+    void store.setScope({ date, accounts }, { reload: true })
+  },
+)
+
+// 筛选面板在无账户时没有内容可展示，自动收起（避免留一个空浮层）
+watch(filterAccountOptions, options => {
   if (options.length === 0) filterOpen.value = false
 })
 </script>
@@ -143,8 +209,8 @@ watch(accountOptions, options => {
     <div class="td-trades__toolbar">
       <div class="td-trades__toolbar-left">
         <span class="td-trades__meta">
-          <template v-if="store.tradingDay">交易日 {{ store.tradingDay }}</template>
-          <template v-else>无在线交易账户</template>
+          <template v-if="date">交易日 {{ formatTradingDay(date) }}</template>
+          <template v-else>未选择交易日</template>
           <template v-if="store.rows.length > 0"> · 显示 {{ store.rows.length }} 条</template>
         </span>
         <span v-if="store.loading" class="td-trades__loading">加载中...</span>
@@ -168,21 +234,30 @@ watch(accountOptions, options => {
                 @click="selectAll"
               >全选</button>
             </div>
-            <p v-if="accountOptions.length === 0" class="td-trades__filter-empty">暂无在线账户</p>
+            <p v-if="filterAccountOptions.length === 0" class="td-trades__filter-empty">暂无历史账户</p>
             <div v-else data-test="td-trade-account-filter" class="td-trades__filter-list">
-              <label v-for="account in accountOptions" :key="account" class="ds-check">
+              <label v-for="account in filterAccountOptions" :key="account" class="ds-check">
                 <input
                   type="checkbox"
                   :checked="isAccountSelected(account)"
                   :disabled="isLastSelectedAccount(account)"
-                  :aria-label="`筛选账户 ${tdAccounts.displayName(account)}`"
+                  :aria-label="isDeletedAccount(account)
+                    ? `筛选账户 ${accountLabel(account)}（已删除）`
+                    : `筛选账户 ${accountLabel(account)}`"
                   :title="isLastSelectedAccount(account)
                     ? `至少保留一个账户；要显示全部请用「全选」（账户 ID ${account}）`
                     : account"
                   @change="toggleAccount(account)"
                 >
                 <span class="ds-check__box"></span>
-                <span class="td-trades__filter-label">{{ tdAccounts.displayName(account) }}</span>
+                <span
+                  class="td-trades__filter-label"
+                  :class="{ 'td-trades__filter-label--deleted': isDeletedAccount(account) }"
+                >{{ accountLabel(account) }}<span
+                  v-if="isDeletedAccount(account)"
+                  class="ds-tag td-trades__deleted-badge"
+                  data-test="td-account-deleted-badge"
+                >已删除</span></span>
               </label>
             </div>
           </div>
@@ -236,12 +311,12 @@ watch(accountOptions, options => {
         <div v-else-if="store.isEmpty" class="td-trades__empty" data-test="td-trades-empty">
           <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
           <p class="ds-empty__title">
-            {{ store.onlineAccounts.length === 0 ? '无在线交易账户' : '当日暂无成交' }}
+            {{ store.accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无成交' }}
           </p>
           <p class="ds-empty__desc">
-            {{ store.onlineAccounts.length === 0
-              ? '交易账户登录后，成交记录将在此显示'
-              : '当前交易日还没有成交记录' }}
+            {{ store.accountOptions.length === 0
+              ? '交易库中没有该交易日的账户记录'
+              : '该交易日还没有成交记录' }}
           </p>
         </div>
         <RecycleScroller
@@ -361,6 +436,18 @@ watch(accountOptions, options => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 已删除账户（#737）：标灰但仍可勾选查询（历史数据必须可回看）。 */
+.td-trades__filter-label--deleted {
+  color: var(--text-tertiary);
+}
+
+.td-trades__deleted-badge {
+  margin-left: var(--spacer-4);
+  padding: 0 var(--spacer-4);
+  font-size: var(--body-xs-font-size);
+  color: var(--text-tertiary);
 }
 
 .td-trades__filter-empty {

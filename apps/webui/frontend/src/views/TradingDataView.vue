@@ -1,68 +1,278 @@
 <script setup lang="ts">
 /**
- * 交易数据页（#246/#247/#248）：页头 + 统计条 + 「委托」（默认）/「成交」两个 tab。
+ * 交易数据页（#246/#247/#248；#737 起为**历史直查入口**）。
  *
- * 两个 tab 都是真实列表：委托 = #246（REST 基线 + WS 增量 + 虚拟滚动 + 有界窗口），
- * 成交 = #248（同型行为，共用 `createTdListStore` 与 `tdListTab`）。两个 tab 用 v-show 而非
- * v-if：切到成交再切回时保留委托 tab 的滚动位置与 store 窗口，不重建订阅、不重拉基线。
+ * ## 页面口径（#737，ADR 0079 决策 3/4/6）
  *
- * 统计条（#247，契约 rest §2.9.5）放在 tab 栏**上方**：统计是整页口径（不随 tab 切换），
- * 且与 tab 无关，放在 tab 上方才能一眼看到。StatsBar 自行 init/dispose（与两个列表 tab 同型）。
+ * 先并行拉「有数据的交易日」与「交易库中出现过的账户」，默认选中最近一个有数据的交易日；
+ * 两个 tab 各自按选中交易日 + 账户集走 REST 直查（委托/成交 tab 内是组件局部历史 store，
+ * 不接 WS）。实时成交/委托只推给仪表盘，不再喂本页。
+ *
+ * 三个页面级状态各有独立语义，不能互相冒充：
+ * - **降级**（历史端点 `available:false`）：交易库/账户注册表不可读，给提示 + 重试；
+ * - **错误**（HTTP/网络失败）：给错误文案 + 重试；
+ * - **空态**（`days` 为空但库可读）：「交易库暂无历史数据」，**不挂 tab**。
+ *
+ * ## 统计条
+ *
+ * StatsBar 只在「选中日期 = 当前交易日」时渲染：统计端点没有 `date` 参数、口径固定为
+ * 「当前交易日 + 全部在线账户」，历史日显示今日统计会误导（#737 设计 §3.3）。
+ *
+ * ## tab 结构
+ *
+ * `TAB_DEFS` 数组是唯一出口：#738 新增持仓/资金/结算单 tab 只需往数组加一项，
+ * 不用改按钮/面板两处结构。`v-show` 保留（切换 tab 不销毁面板，保留滚动位置与 store 窗口）。
  */
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import type { Component } from 'vue'
+import Icon from '@/components/shared/Icon.vue'
 import OrdersTab from '@/components/trading/OrdersTab.vue'
 import StatsBar from '@/components/trading/StatsBar.vue'
 import TradesTab from '@/components/trading/TradesTab.vue'
+import TradingDaySelect from '@/components/trading/TradingDaySelect.vue'
+import { tdApi } from '@/api/td'
+import type { TdHistoryAccountEntry } from '@/api/td'
+import { TD_DEGRADED_REASON_TEXT } from '@/composables/tdListStore'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 
-/** 当前 tab（委托默认，design §4.1） */
-const tab = ref<'orders' | 'trades'>('orders')
+/** 历史端点降级原因文案（五码 + 账户注册表未装配；`no_gateway_snapshot` 只在 accounts 出现） */
+const HISTORY_DEGRADED_TEXT: Record<string, string> = {
+  ...TD_DEGRADED_REASON_TEXT,
+  no_gateway_snapshot: '账户注册表尚未就绪',
+}
+
+/** 降级文案（未知 code 也给出可读兜底，不把机器码直接丢给用户） */
+function historyDegradedText(reason: string): string {
+  const detail = HISTORY_DEGRADED_TEXT[reason] ?? '未知原因'
+  return `交易历史暂不可用（${detail}）`
+}
 
 /**
- * 账户注册表（展示名来源之一，ADR 0056 决策 9）：委托/成交的账户列与筛选面板按
- * `account_id` 现查 `account_name`。配置镜像（WS `td_rtn_config`）覆盖在线网关的账户；
- * 历史行可能属于已停机的网关，名字只剩注册表能提供，因此页面挂载时重拉一次。
- * 页面间共用同一 store 实例，卸载即停自愈重试（与交易账户页同型）。
+ * 账户注册表（展示名来源之一，ADR 0056 决策 9）：委托/成交的账户列与筛选面板里
+ * **未删除**账户的名字按 `account_id` 现查 `account_name`（改名即时生效）。
+ * 已删除账户不在注册表里，展示名回落历史端点的 `account_name`/`account_id`（见两个 tab）。
  */
 const tdAccounts = useTdAccountsStore()
 
-onMounted(() => { void tdAccounts.init() })
+// ===== 历史数据 bootstrap（#737）=====
+
+/** 库中有数据的交易日（降序，服务端顺序即选择器顺序） */
+const historyDays = ref<string[]>([])
+/** 交易库中出现过的账户（含已删除；筛选项 + 展示名元信息来源） */
+const historyAccounts = ref<TdHistoryAccountEntry[]>([])
+/** 选中交易日 YYYYMMDD；null = 尚未选中（加载中/降级/无数据） */
+const selectedDate = ref<string | null>(null)
+/** 当前交易日（历史端点的 `trading_day`；null = 无在线账户）：统计条门控用 */
+const currentTradingDay = ref<string | null>(null)
+/** bootstrap 进行中 */
+const loadingHistory = ref(true)
+/** 降级文案（非 null = 页面级降级态，不挂 tab） */
+const degradedText = ref<string | null>(null)
+/** HTTP/网络错误文案（非 null = 页面级错误态，不挂 tab） */
+const historyError = ref<string | null>(null)
+
+/** 页面就绪：可挂载交易日选择器与列表 tab */
+const ready = computed<boolean>(() => (
+  !loadingHistory.value
+  && degradedText.value === null
+  && historyError.value === null
+  && historyDays.value.length > 0
+  && selectedDate.value !== null
+))
+
+/**
+ * 统计条是否渲染：只在「选中日期 = 当前交易日」时（统计端点无 date 参数，#737 设计 §3.3）。
+ * `currentTradingDay` 为 null（无在线账户）时同样不渲染——没有「今日统计」可言。
+ */
+const statsVisible = computed<boolean>(() => (
+  currentTradingDay.value !== null && selectedDate.value === currentTradingDay.value
+))
+
+/**
+ * 拉历史 bootstrap（挂载 + 重试按钮共用）：
+ * 两个端点 `Promise.all`——日期选择器与账户筛选项是同一屏的两块事实，分两轮到达会闪。
+ * `available:false` 是**降级**（200 信封，不是 HTTP 错误），单独呈现 + 重试。
+ */
+async function loadHistory(): Promise<void> {
+  loadingHistory.value = true
+  degradedText.value = null
+  historyError.value = null
+  try {
+    const [daysResponse, accountsResponse] = await Promise.all([
+      tdApi.getHistoryDays(),
+      tdApi.getHistoryAccounts(),
+    ])
+    if (daysResponse.available === false) {
+      degradedText.value = historyDegradedText(daysResponse.reason)
+      return
+    }
+    currentTradingDay.value = daysResponse.trading_day
+    historyDays.value = daysResponse.days
+    if (accountsResponse.available === false) {
+      // 注册表不可用时 `deleted` 不可信（契约 rest §2.9.16）：整体降级，不伪造账户列表
+      degradedText.value = historyDegradedText(accountsResponse.reason)
+      return
+    }
+    historyAccounts.value = accountsResponse.accounts
+    // 默认选中最近一个有数据的交易日；重试后若旧选择仍有效则保留（不打断用户的选择）
+    const days = daysResponse.days
+    const previous = selectedDate.value
+    selectedDate.value = previous !== null && days.includes(previous)
+      ? previous
+      : (days[0] ?? null)
+  } catch (e) {
+    historyError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    loadingHistory.value = false
+  }
+}
+
+/** 日期选择器变更：只改页面状态，两个 tab 各自 watch props 后按新作用域重拉 */
+function handleDateChange(value: string): void {
+  selectedDate.value = value
+}
+
+/** 账户 id 全集（筛选项来源；传给两个 tab 的 props） */
+const accountOptions = computed<string[]>(() => (
+  historyAccounts.value.map(entry => entry.account_id)
+))
+
+/** 两个列表 tab 的共同 props（#737 查询作用域 + 展示元信息） */
+const tabProps = computed<Record<string, unknown>>(() => ({
+  date: selectedDate.value ?? '',
+  accountOptions: accountOptions.value,
+  accountMeta: historyAccounts.value,
+}))
+
+/** tab 定义（#738 接缝：新增 tab 只需往这个数组加一项） */
+interface TradingDataTabDef {
+  key: string
+  label: string
+  dataTest: string
+  component: Component
+  props: Record<string, unknown>
+}
+
+const TAB_DEFS = computed<TradingDataTabDef[]>(() => [
+  {
+    key: 'orders',
+    label: '委托',
+    dataTest: 'td-tab-orders',
+    component: OrdersTab,
+    props: tabProps.value,
+  },
+  {
+    key: 'trades',
+    label: '成交',
+    dataTest: 'td-tab-trades',
+    component: TradesTab,
+    props: tabProps.value,
+  },
+])
+
+/** 当前 tab（委托默认，design §4.1） */
+const tab = ref<string>('orders')
+
+onMounted(() => {
+  void loadHistory()
+  void tdAccounts.init()
+})
 onBeforeUnmount(() => { tdAccounts.dispose() })
 </script>
 
 <template>
   <div class="trading-data-view">
     <div class="page-header">
-      <h1 class="trading-data-view__title">交易数据</h1>
-    </div>
-
-    <StatsBar class="trading-data-view__stats" />
-
-    <div class="ds-tabs trading-data-view__tabs">
-      <button
-        class="ds-tab"
-        :class="{ 'is-active': tab === 'orders' }"
-        type="button"
-        data-test="td-tab-orders"
-        @click="tab = 'orders'"
-      >委托</button>
-      <button
-        class="ds-tab"
-        :class="{ 'is-active': tab === 'trades' }"
-        type="button"
-        data-test="td-tab-trades"
-        @click="tab = 'trades'"
-      >成交</button>
-    </div>
-
-    <div class="trading-data-view__body">
-      <div v-show="tab === 'orders'" class="trading-data-view__panel">
-        <OrdersTab />
-      </div>
-      <div v-show="tab === 'trades'" class="trading-data-view__panel">
-        <TradesTab />
+      <div class="page-header__row">
+        <h1 class="trading-data-view__title">交易数据</h1>
+        <div v-if="ready" class="trading-data-view__day">
+          <label class="trading-data-view__day-label" for="td-trading-day-select">交易日</label>
+          <TradingDaySelect
+            :days="historyDays"
+            :model-value="selectedDate"
+            @update:model-value="handleDateChange"
+          />
+        </div>
       </div>
     </div>
+
+    <div
+      v-if="loadingHistory"
+      class="trading-data-view__status"
+      data-test="td-history-loading"
+    >加载中...</div>
+
+    <!-- 降级（库/注册表不可读）：200 + available:false，给原因 + 重试；不挂 tab -->
+    <div
+      v-else-if="degradedText !== null"
+      class="trading-data-view__degraded"
+      role="status"
+      data-test="td-history-degraded"
+    >
+      <Icon name="Tips" :size="14" />
+      <span>{{ degradedText }}</span>
+      <button
+        class="ds-btn ds-btn--secondary ds-btn--sm"
+        type="button"
+        data-test="td-history-retry"
+        @click="loadHistory"
+      >重试</button>
+    </div>
+
+    <!-- HTTP/网络错误：与降级区分（错误是请求没拿到结论，降级是库不可读） -->
+    <div
+      v-else-if="historyError !== null"
+      class="trading-data-view__error"
+      role="alert"
+      data-test="td-history-error"
+    >
+      <span>{{ historyError }}</span>
+      <button
+        class="ds-btn ds-btn--secondary ds-btn--sm"
+        type="button"
+        data-test="td-history-retry"
+        @click="loadHistory"
+      >重试</button>
+    </div>
+
+    <!-- 库可读但没有任何历史交易日：页面空态，不挂 tab（没有可查询的作用域） -->
+    <div
+      v-else-if="historyDays.length === 0"
+      class="trading-data-view__empty ds-empty"
+      data-test="td-history-empty"
+    >
+      <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
+      <p class="ds-empty__title">交易库暂无历史数据</p>
+      <p class="ds-empty__desc">登录交易账户并产生委托或成交后，这里会出现可查询的交易日</p>
+    </div>
+
+    <template v-else>
+      <!-- 统计是「当前交易日 + 全部在线账户」口径（无 date 参数）：只在今日显示 -->
+      <StatsBar v-if="statsVisible" class="trading-data-view__stats" />
+
+      <div class="ds-tabs trading-data-view__tabs">
+        <button
+          v-for="item in TAB_DEFS"
+          :key="item.key"
+          class="ds-tab"
+          :class="{ 'is-active': tab === item.key }"
+          type="button"
+          :data-test="item.dataTest"
+          @click="tab = item.key"
+        >{{ item.label }}</button>
+      </div>
+
+      <div class="trading-data-view__body">
+        <div
+          v-for="item in TAB_DEFS"
+          :key="item.key"
+          v-show="tab === item.key"
+          class="trading-data-view__panel"
+        >
+          <component :is="item.component" v-bind="item.props" />
+        </div>
+      </div>
+    </template>
   </div>
 </template>
 
@@ -82,12 +292,65 @@ onBeforeUnmount(() => { tdAccounts.dispose() })
   margin-bottom: var(--spacer-24);
 }
 
+.page-header__row {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-16);
+  flex-wrap: wrap;
+}
+
 .trading-data-view__title {
   margin: 0;
   font-size: var(--heading-xl-font-size);
   line-height: var(--heading-xl-line-height);
   font-weight: var(--heading-xl-font-weight);
   color: var(--text-default);
+}
+
+/* 交易日选择器：标题右侧（与标题同一行，窄屏换行） */
+.trading-data-view__day {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+}
+
+.trading-data-view__day-label {
+  font-size: var(--body-sm-font-size);
+  color: var(--text-secondary);
+}
+
+.trading-data-view__status,
+.trading-data-view__empty {
+  color: var(--text-tertiary);
+}
+
+.trading-data-view__status {
+  font-size: var(--body-sm-font-size);
+}
+
+/* 降级条与错误条：中性/告警两套语义，不互相冒充 */
+.trading-data-view__degraded {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+  background: var(--bg-base-secondary);
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+}
+
+.trading-data-view__error {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-8) var(--spacer-12);
+  border: 1px solid var(--status-error-default);
+  border-radius: var(--radius-8);
+  background: var(--status-error-surface-l1);
+  color: var(--status-error-default);
+  font-size: var(--body-sm-font-size);
 }
 
 /* 统计条与 tab 栏之间的间距（tab 栏自带 marginBottom 到面板） */

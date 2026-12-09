@@ -73,6 +73,10 @@ public:
                                           const std::vector<std::string>& online_accounts,
                                           const std::optional<std::string>& trading_day) const;
 
+    /// 两库路径提供者（历史辅助端点 `GET /api/td/history/*` 只有交易库需求，复用本对象的
+    /// 路径来源而不是给 controller 新增第二套路径注入；契约 rest §2.9.16）。
+    [[nodiscard]] const TdDbPaths& db_paths() const noexcept { return db_paths_; }
+
 private:
     TdDbPaths db_paths_;
     int busy_timeout_ms_ = kTdReadBusyTimeoutMs;

@@ -38,9 +38,25 @@ struct TdListParams {
     int limit = kTdListDefaultLimit;
     std::string cursor;                 ///< 空 = 首页
     std::vector<std::string> accounts;  ///< 已去空白/去空项/去重排序；空 = 全部在线
+    /// 可选历史交易日 "YYYYMMDD"（契约 rest §2.9.2）；`nullopt` = 缺省（当前交易日 /
+    /// 各账户锚点日），给定时进入历史直查模式（不与在线集合求交、可查已删除账户）。
+    std::optional<std::string> date;
 };
 
-/// 解析并校验 query：`limit` 越界/非整数、`accounts` 无法解码 → nullopt（应回 400）。
+/// 严格校验交易日文本（契约 rest §2.9.1/§2.9.2）：必须是 8 位数字且是真实日历日
+/// （`20261009` 合法；`2026-11-03` / `2026113` / `20261301` / 空串均返回 nullopt）。
+/// 首尾空白由调用方处理；本函数只做规范形态校验。
+std::optional<std::string> td_parse_trading_date(std::string_view text);
+
+/// 解析可选 `date` 参数（契约 rest §2.9.2：空串等价缺省）。
+///
+/// @param text 原始 query 值（内部 trim）
+/// @param date 输出：合法时写入规范化后的 "YYYYMMDD"；未给出时保持原值（应为 nullopt）
+/// @return false = 非空但非法（调用方回 400）；true = 未给出或合法
+bool td_parse_date_param(std::string_view text, std::optional<std::string>* date);
+
+/// 解析并校验 query：`limit` 越界/非整数、`accounts` 无法解码、`date` 非合法交易日 → nullopt
+/// （应回 400）。
 /// @param param 按 key 取原始 query 值（缺省返回空串）
 std::optional<TdListParams> td_parse_list_params(
     const std::function<std::string(std::string_view)>& param);
@@ -63,9 +79,20 @@ std::string td_encode_cursor(uint64_t scope, std::string_view coord);
 std::optional<std::string> td_decode_cursor(std::string_view text, uint64_t scope);
 
 /// 作用域指纹 = 端点 + 已归一化 accounts + 交易日（FNV-1a，跨进程稳定）。
+///
+/// `trading_day` 是端点的**日期口径 token**：实时模式 = 当前交易日 / 各账户锚点日集合；
+/// 历史模式（请求带 `date`）= `td_history_scope_token(date)`。两种模式的 token 形态不同，
+/// 因此跨模式 / 跨日期的游标天然无法通过作用域校验（→ 400）。
 uint64_t td_cursor_scope(std::string_view endpoint,
                          const std::vector<std::string>& accounts,
                          std::string_view trading_day);
+
+/// 历史模式（请求带 `date`）的游标作用域 token：`"h\x1f" + date`。
+///
+/// 加前缀的唯一理由是让 `date == 当前交易日` 时历史游标与实时游标仍属于不同作用域——
+/// 二者 SQL 坐标同源，不加前缀不会重复/遗漏，但作用域语义会被混在一起（契约 rest
+/// §2.9.2：作用域变化必须从首页重拉；跨模式游标必须被拒）。
+std::string td_history_scope_token(std::string_view date);
 
 /// byte → 2 位小写 hex（游标外层编码与成交排序键/坐标共用；hex 字符序 = 字节序）。
 std::string td_hex_encode(std::string_view raw);
