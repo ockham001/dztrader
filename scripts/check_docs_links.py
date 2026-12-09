@@ -89,7 +89,8 @@ SYMBOL_ALLOWLIST = {
     "bench_relocate", "bench_series_read", "bench_tick_update", "bench_warmup_replay",
     # 示例数据/平台遥测字段（文档示例，不是本仓符号）
     "bip_buffer", "ios_in_progress", "iwlwifi_1",
-    # GitHub / DSH / issue 字段与工具名（含 MCP 外部工具名：AGENTS §六 引用 codegraph_explore，
+    # GitHub / DSH / issue 字段与工具名（含 MCP 外部工具名：AGENTS 开头「查一个符号的调用方」
+    # 那段引用 codegraph_explore，
     # 它是宿主提供的工具而非本仓符号）。spawn_teammate / send_message / job_output 同理：
     # ticket-closeout §1 的审查派工流程必须按名字引用它们（#213）。
     "node_id", "package_id", "run_in_background", "wait_agent",

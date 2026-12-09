@@ -44,7 +44,7 @@ dztrader 是一个由一位作者维护的开源量化交易系统。Issue 与 P
 
 ## 6. 架构决策与协议
 
-- 重大架构变更写 ADR，落 `docs/adr/`（`NNNN-<slug>.md`）；触发条件、编号规则、"Accepted 后不可修改"见 [AGENTS.md 第三节](AGENTS.md)
+- 重大架构变更写 ADR，落 `docs/adr/`（`NNNN-<slug>.md`）；触发条件见 [AGENTS.md 第三节](AGENTS.md)，编号规则与"Accepted 后不可修改"见 [docs/agents/domain.md](docs/agents/domain.md)「本仓 ADR 规则」
 - 改帧协议**先改 [docs/frame_contracts/](docs/frame_contracts/README.md)**（先读 general 总则），再按其 §11.3 checklist 逐项同步；契约编号规则见 ADR 0003
 
 ## 7. 如何贡献
