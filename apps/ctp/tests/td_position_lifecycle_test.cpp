@@ -322,6 +322,29 @@ protected:
         }
     }
 
+    /// #739：持仓快照/登录链用例驱动的收尾链会附带一笔结算单查询。这些用例不关心它，
+    /// 用「成功但空正文」的响应收口 —— 保持「成功路径不产生任何通知」的既有强断言，
+    /// 而不是把断言放宽成「没有 ERROR」。
+    void install_settlement_query_success_hook() {
+        settlement_query_request_id_ = -1;
+        session_->set_settlement_info_send_hook(
+            [this](CThostFtdcQrySettlementInfoField&, int request_id) {
+                settlement_query_request_id_ = request_id;
+                return 0;
+            });
+    }
+
+    /// 把在途的结算单查询按成功收口（末尾一片、空正文 → 不落库、不通知）。
+    void complete_settlement_query() {
+        ASSERT_GT(settlement_query_request_id_, 0)
+            << "premise: the settlement query must be in flight";
+        session_->on_rsp_qry_settlement_info(
+            settlement_statement_row("", settlement_query_request_id_, /*is_last=*/true));
+    }
+
+    /// 最近一次结算单查询的在途 request id（install_settlement_query_success_hook 写入）。
+    int settlement_query_request_id_ = -1;
+
     /// 一条结算单查询响应：`content` 分片，`is_last` 标记最后一片（#739）。
     static OnRspQrySettlementInfoField settlement_statement_row(const char* content,
                                                                 int request_id,
@@ -1001,17 +1024,14 @@ TEST_F(TdPositionLifecycleTest, ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNo
         " frozen_volume, today_volume, yd_volume, price, seq, gateway)"
         " VALUES ('acc1','20261009','IF2506','CFFEX',1,3,0,3,0,3910.0,20,'dztd_test')");
 
+    install_settlement_query_success_hook();
     feed_position_snapshot({});  // 只有 is_last, 无行, 无 ErrorID
+    complete_settlement_query();
 
     EXPECT_TRUE(session_->position_query_ok())
         << "zero rows with a clean is_last is a successful query, not a failure";
     EXPECT_TRUE(timer_queue_.empty()) << "a successful zero-row query must not schedule retries";
-    // #739 起登录收尾还会发一笔结算单查询；无柜台夹具下它按非致命失败处理（WARN 一条）。
-    // 本用例要守的是「零行不是失败」——因此只断言没有 ERROR 级通知。
-    for (const auto& note : notifications_) {
-        EXPECT_NE(note.level, DZ_NOTIFY_ERROR)
-            << "a successful zero-row query must not raise an error notification";
-    }
+    EXPECT_TRUE(notifications_.empty()) << "success must not raise any notification";
     // 成功查询整组替换为当日空集 (当日旧行被删, 历史不受影响).
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0);
 }
@@ -1099,20 +1119,18 @@ TEST_F(TdPositionLifecycleTest, NetDirectionRowIsSkippedWithoutFailingTheQuery) 
     // 喂一行净持仓('1') + 一行正常多头：正常行照常入库、净持仓行不出现，该轮查询**仍判成功**
     // —— 净持仓是合法 CTP 枚举，不能落进「未知方向 → 整轮快照不可信」分支，否则账户会因
     // 一个实际不存在的输入登录不上（ADR 0049 决策 9）。
+    install_settlement_query_success_hook();
     feed_position_snapshot({
         position_row("IF2506", 4, 0, 4.0 * 300.0 * 3900.0, /*is_last=*/false, THOST_FTDC_PD_Net),
         position_row("rb2510", 2, 1, 2.0 * 10.0 * 3500.0, /*is_last=*/true, THOST_FTDC_PD_Long,
                      "SHFE"),
     });
+    complete_settlement_query();
 
     EXPECT_TRUE(session_->position_query_ok())
         << "net direction is a legal enum and must not invalidate the snapshot";
     EXPECT_TRUE(timer_queue_.empty()) << "a legal enum must not schedule a query retry";
-    for (const auto& note : notifications_) {
-        // #739 起结算单查询的非致命 WARN 也会出现在通知列表里，但合法枚举不得产生 ERROR。
-        EXPECT_NE(note.level, DZ_NOTIFY_ERROR)
-            << "a legal enum must not raise an ERROR notification";
-    }
+    EXPECT_TRUE(notifications_.empty()) << "a legal enum must not raise an ERROR notification";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM positions WHERE date='20261009'"), "rb2510");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE instrument_id='IF2506'"), 0)
@@ -1122,19 +1140,18 @@ TEST_F(TdPositionLifecycleTest, NetDirectionRowIsSkippedWithoutFailingTheQuery) 
 TEST_F(TdPositionLifecycleTest, NetAndSpreadRowsAreBothSkippedInTheSameQuery) {
     // 组合行与净持仓行同时出现：两条跳过路径互不干扰，都不登记未知枚举，整轮查询仍成功。
     register_instrument("SP m2501&m2505", "DCE", THOST_FTDC_PC_Combination);
+    install_settlement_query_success_hook();
     feed_position_snapshot({
         position_row("SP m2501&m2505", 2, 0, 0.0, /*is_last=*/false, THOST_FTDC_PD_Long, "DCE"),
         position_row("IF2506", 4, 0, 4.0 * 300.0 * 3900.0, /*is_last=*/false, THOST_FTDC_PD_Net),
         position_row("rb2510", 2, 1, 2.0 * 10.0 * 3500.0, /*is_last=*/true, THOST_FTDC_PD_Long,
                      "SHFE"),
     });
+    complete_settlement_query();
 
     EXPECT_TRUE(session_->position_query_ok());
     EXPECT_TRUE(timer_queue_.empty()) << "neither skip path may schedule a query retry";
-    for (const auto& note : notifications_) {
-        // #739 起登录收尾的结算单查询非致命失败也会产生 WARN；跳过路径不得产生 ERROR。
-        EXPECT_NE(note.level, DZ_NOTIFY_ERROR) << "neither skip path is an unknown-enum error";
-    }
+    EXPECT_TRUE(notifications_.empty()) << "neither skip path is an unknown-enum error";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     EXPECT_EQ(scalar_text("SELECT instrument_id FROM positions WHERE date='20261009'"), "rb2510");
 }
@@ -2639,7 +2656,7 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     EXPECT_EQ(session_->state_machine().status().progress_desc, "查询结算单...");
     ASSERT_GT(settlement_info_request_id, 0) << "premise: the settlement query must be sent";
 
-    // 分片 1（非末片）→ 分片 2（末片）：原文必须是两片按到达顺序的拼接。
+    // 分片 1（非末片）→ 分片 2（末片）：原文必须是两片按 SequenceNo 排序后的拼接。
     session_->on_rsp_qry_settlement_info(
         settlement_statement_row("line one\n", settlement_info_request_id, /*is_last=*/false, 1));
     session_->on_rsp_qry_settlement_info(
@@ -2705,6 +2722,28 @@ TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWit
     // 查询失败不落库。
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
+}
+
+// #739：拼接后**一次性** GBK→UTF-8 的会话级证据。纯函数单测只能证明字节拼接；若实现改回
+// 逐片转码，GBK 多字节字符被分片边界切开时会产生替换符 —— 只有落库内容能抓到。
+TEST_F(TdPositionLifecycleTest, SettlementStatementArchivesGbkFragmentsAcrossBoundaryAsUtf8) {
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    int settlement_info_request_id = -1;
+    drive_login_chain_to_settlement_query(fake_now, /*settlement_send_ret=*/0,
+                                          &settlement_info_request_id);
+    ASSERT_GT(settlement_info_request_id, 0) << "premise: the settlement query must be in flight";
+
+    // GBK「中」= D6 D0，柜台把它切在两片边界（D6 一片、D0 一片）。
+    session_->on_rsp_qry_settlement_info(
+        settlement_statement_row("\xD6", settlement_info_request_id, /*is_last=*/false, 1));
+    session_->on_rsp_qry_settlement_info(
+        settlement_statement_row("\xD0", settlement_info_request_id, /*is_last=*/true, 2));
+    ASSERT_EQ(session_->state(), TdState::Ready);
+
+    flush_persist();
+    EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc1'"),
+              "中")
+        << "fragments must be joined first and converted as one GBK stream";
 }
 
 TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn) {

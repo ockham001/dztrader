@@ -1132,15 +1132,14 @@ void AccountSession::on_rsp_qry_settlement_info(const OnRspQrySettlementInfoFiel
         const std::string err = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
         SPDLOG_WARN("td qry settlement info rejected | account={} error_id={} error=\"{}\"",
                     account_id_, f.rsp_info->ErrorID, err);
-        on_settlement_query_failed(
-            std::format("柜台拒绝，错误码 {}：{}", f.rsp_info->ErrorID, err));
+        on_settlement_query_failed("counter_rejected");
         return;
     }
     if (f.settlement_info) {
         const CThostFtdcSettlementInfoField& info = *f.settlement_info;
-        // Content 是**分片**：累积原始字节，is_last 时一次拼接再统一转 UTF-8。
-        // 不能逐片转码 —— 分片按字节切，GBK 多字节字符会被切在分片边界上。
-        settlement_content_.add(std::string(info.Content));
+        // Content 是**分片**：按柜台 SequenceNo 累积原始字节，is_last 时稳定排序拼接、
+        // 再统一转 UTF-8。不能逐片转码 —— 分片按字节切，GBK 多字节字符会被切在边界上。
+        settlement_content_.add(info.SequenceNo, std::string(info.Content));
         // 柜台元数据：各片通常一致，以最后一片为准（日期取首个非空 TradingDay）。
         if (settlement_trading_day_.empty() && info.TradingDay[0] != '\0') {
             settlement_trading_day_ = info.TradingDay;
@@ -2541,7 +2540,7 @@ void AccountSession::req_qry_settlement_info() {
     // 测试注入的发送钩子优先（空 = 走 api_）; 与其它查询同形态 —— 没有它,
     // 「发送被拒 / OnRspError / 超时」三条失败出口在测试里不可达。
     if (api_ == nullptr && !settlement_info_send_hook_) {
-        on_settlement_query_failed("trader api is null");
+        on_settlement_query_failed("api_not_available");
         return;
     }
     // TradingDay 留空 = 查询柜台**当前交易日**的结算单; 落库日期取响应里的
@@ -2582,7 +2581,9 @@ void AccountSession::req_qry_settlement_info() {
             return;
         }
         // 非 -3 或重试预算用尽: 非致命失败, WARN + 通知后照常收尾 (#739).
-        on_settlement_query_failed(std::format("ReqQrySettlementInfo ret={}", ret));
+        // 日志只写英文码（AGENTS §四）；中文原因只进用户可见的通知正文。
+        SPDLOG_WARN("td qry settlement info send rejected | account={} ret={}", account_id_, ret);
+        on_settlement_query_failed("send_rejected");
         return;
     }
     note_query_sent();
@@ -2599,7 +2600,7 @@ void AccountSession::on_settlement_query_failed(std::string_view reason) {
     settlement_query_request_id_ = 0;
     // #739 / 契约 td-status §2.2: **非致命** —— 结算单归档不影响交易, 只记 WARN + 一条
     // popup=false 通知（消息中心可见、不打扰盯盘）, 然后照常进入重放/flush/Ready。
-    SPDLOG_WARN("td settlement info query failed, continuing login | account={} reason=\"{}\"",
+    SPDLOG_WARN("td settlement info query failed, continuing login | account={} reason={}",
                 account_id_, reason);
     if (notify_) {
         try {
@@ -2631,8 +2632,7 @@ void AccountSession::arm_settlement_query_watchdog() {
             if (state_machine_.state() != TdState::QueryingSettlement) return;
             SPDLOG_WARN("td qry settlement info timeout | account={} timeout_s={}", account_id_,
                         settlement_query_timeout_.count());
-            on_settlement_query_failed(
-                std::format("查询 {} 秒未收到响应", settlement_query_timeout_.count()));
+            on_settlement_query_failed("query_timeout");
         });
 }
 
@@ -4215,8 +4215,7 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
             SPDLOG_WARN(
                 "td qry settlement info error response | account={} error_id={} error=\"{}\"",
                 account_id_, error_id, error_msg);
-            on_settlement_query_failed(
-                std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg));
+            on_settlement_query_failed("counter_error_response");
             return;
         case QueryErrorTarget::None:
             // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。

@@ -1,5 +1,6 @@
 #include "td/td_account_session_pure.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -415,8 +416,8 @@ std::string position_query_failed_message() {
 }
 
 std::string concat_settlement_fragments(const std::vector<std::string>& fragments) {
-    // 按到达顺序逐片字节拼接: 分片可能切在多字节 UTF-8 字符中间, 任何 per-fragment 的
-    // 编解码/trim 都会破坏原文 (#739)。空串片本身不引入字符, 直接跳过即可。
+    // 逐片字节拼接: 分片可能切在 GBK 多字节字符中间, 任何 per-fragment 的编解码/trim 都会
+    // 破坏原文 (#739)。空串片本身不引入字符, 直接跳过即可。
     std::string text;
     for (const std::string& fragment : fragments) {
         text += fragment;
@@ -424,15 +425,27 @@ std::string concat_settlement_fragments(const std::vector<std::string>& fragment
     return text;
 }
 
-void SettlementStatementAccumulator::add(std::string_view fragment) {
+void SettlementStatementAccumulator::add(int sequence_no, std::string_view fragment) {
     if (fragment.empty()) {
         return;  // 柜台偶尔先发一片空 Content; 空片不算一个分片 (ext.fragments 口径)
     }
-    fragments_.emplace_back(fragment);
+    fragments_.push_back(Fragment{sequence_no, std::string(fragment)});
 }
 
 std::string SettlementStatementAccumulator::text() const {
-    return concat_settlement_fragments(fragments_);
+    // 按 `SequenceNo` **稳定**排序后再拼接: 柜台通常按序号递增回调, 但协议不承诺到达
+    // 顺序, 不排序会得到乱序文本 (ctp-6713-api 技能 patterns.md §8)。stable_sort 保证
+    // 序号相同 / 缺失 (0) 的分片保持到达顺序 —— 那些场景与「按到达顺序拼接」等价。
+    std::vector<Fragment> ordered = fragments_;
+    std::stable_sort(ordered.begin(), ordered.end(), [](const Fragment& lhs, const Fragment& rhs) {
+        return lhs.sequence_no < rhs.sequence_no;
+    });
+    std::vector<std::string> contents;
+    contents.reserve(ordered.size());
+    for (Fragment& fragment : ordered) {
+        contents.push_back(std::move(fragment.content));
+    }
+    return concat_settlement_fragments(contents);
 }
 
 std::string account_display_name(const std::string& account_id, const std::string& account_name) {

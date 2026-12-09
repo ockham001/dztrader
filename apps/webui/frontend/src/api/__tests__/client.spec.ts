@@ -6,6 +6,7 @@ import {
   API_TIMEOUT_MS,
   isOnLoginPage,
   redirectToLogin,
+  requestText,
 } from '../client'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from '@/composables/tdAccountErrors'
 
@@ -236,5 +237,72 @@ describe('api client 请求超时', () => {
     const error = await api.post('/api/td/orders', {}).catch((e: unknown) => e)
     expect(error).toBeInstanceOf(ApiError)
     expect((error as ApiError).status).toBe(409)
+  })
+})
+
+// 文本请求（#739）：结算单端点命中回 `text/plain` 原文，不能走无条件的 `resp.json()`。
+// requestText 必须与 JSON 路径共用认证 / 超时 / 401 处理，只是响应体不解析（#739 审阅补测）。
+describe('api client requestText（#739 文本响应）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+    window.history.replaceState({}, '', '/')
+  })
+
+  it('成功：返回原文 + Content-Type，逐字保留、不做 JSON 解析', async () => {
+    // body 不是 JSON（含换行/中文）：若实现误走 resp.json() 会直接失败或改写内容
+    const body = '交易结算单\n账户：acc_a\n\n  期初权益：1,000,000.00\n'
+    const contentType = 'text/plain; charset=utf-8'
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(body, {
+      status: 200,
+      headers: { 'Content-Type': contentType },
+    })))
+
+    const result = await requestText('/api/td/settlement_statements?account_id=acc_a')
+
+    expect(result).toEqual({ body, contentType })
+    expect(typeof result.body).toBe('string')
+  })
+
+  it('401 走既有会话失效路径（清 token/user_info）并抛 ApiError', async () => {
+    // 停在登录页：避免触发 jsdom 未实现的页面跳转（与上方 401 用例同一口径）
+    window.history.replaceState({}, '', '/login')
+    localStorage.setItem('jwt_token', 'token-1')
+    localStorage.setItem('user_info', '{"username":"admin"}')
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'unauthorized' }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } },
+    )))
+
+    const error = await requestText('/api/td/settlement_statements?account_id=acc_a')
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(401)
+    expect(localStorage.getItem('jwt_token')).toBeNull()
+    expect(localStorage.getItem('user_info')).toBeNull()
+  })
+
+  it('响应体读取挂住时同样超时（超时定时器罩住文本解析，不只是 fetch resolve）', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, opts?: RequestInit) => ({
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'Content-Type': 'text/plain; charset=utf-8' }),
+      text: () => new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+        })
+      }),
+    } as unknown as Response)))
+
+    const pending = requestText('/api/td/settlement_statements?account_id=acc_a')
+      .catch((e: unknown) => e)
+    await vi.advanceTimersByTimeAsync(API_TIMEOUT_MS)
+
+    expect(await pending).toBeInstanceOf(ApiTimeoutError)
   })
 })

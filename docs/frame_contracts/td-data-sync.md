@@ -1,6 +1,6 @@
 # 帧契约：TD 数据同步
 
-本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，四张账户交易表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
+本文件覆盖 `DZ_FRAME_ORDER_REPORT`、`DZ_FRAME_TRADE_REPORT`、`DZ_FRAME_POSITION_INFO`、`DZ_FRAME_TRADING_ACCOUNT` 四个交易推送帧，及其账户级 `seq` 同步机制（衔接交易库查询快照与 SHM 实时推送两条数据通路）。总则见《帧契约：通用规则》；语义依据见 ADR 0041（交易库 schema，五张账户交易表；#739 新增 `settlement_statements` 结算单归档表）与 ADR 0045（快照生命周期与准确性边界）；`instruments` 表 v2（ADR 0071）自 #646 起住在**行情库** `market.db`，不属本契约的四个推送帧（ADR 0073）。
 
 **覆盖帧**：
 
@@ -124,7 +124,7 @@
 
 - **登录日装载先于首条重放**：见 §3（装载失败按登录失败路径处理，重试登录）。
 - **查询链路**：Ready 前发起 `ReqQryInstrument`/`ReqQryInvestorPosition`/`ReqQryTradingAccount`/`ReqQrySettlementInfo`，四笔与运行期资金刷新**共用账户级查询通道**（同一时刻至多 1 笔在途、任意两笔 `ReqQry*` 发送间隔 ≥ `qry_min_interval_ms`（默认值见契约 td-config），见 §4.1 / ADR 0055；登录不在热路径，耗时秒级可接受）。**基准（持仓）查询失败即登录失败**：链路内重试 3 次、间隔 3 秒；仍失败则停在当前进度、**不转 Ready**、推 ERROR 通知，由用户处理（ADR 0049）。**"查不到"不是失败**：`is_last` 正常到达但零行 = 成功（空账户合法）。**无定时补查链**——取消周期查询后没有基准就没有账，把"没有持仓"伪装成 Ready 只有害处。资金查询失败降级收尾、不阻塞 Ready（资金行只在持仓查询成功后写入，ADR 0045 决策 4）。
-- **结算单归档（#739）**：查询链路最后一步 `ReqQrySettlementInfo`（与其余三笔共用同一账户级查询通道）。发起时机 = 持仓 / 资金查询成功收口之后、缓冲重放与 flush 屏障之前；查询收口后**同一账户同一交易日 upsert 覆盖**（键 `(account_id, date)`）：`content` = 全部分片按到达顺序拼接的柜台原文（UTF-8；分片边界由柜台 `bIsLast` 标记），`date` 取柜台返回的 `TradingDay`（为空回落会话交易日），零分片不落库；`seq` = **最后一片柜台的 `SequenceNo`（分片序号）**，**不是 §1 的共享 seq**——该表不推帧、不进 `MAX(seq)` 水位、不改 §1 的任何口径。**失败不阻塞登录**：查询失败 / 超时只记 WARN + 推一条 `popup=false` 通知（正文「结算单查询失败，不影响登录」），随后照常推进到 `Ready`；不写 `last_error`、不改变账户状态（契约 td-status §2.2）。该归档写入的 persist 任务在 **`kFlush` 屏障之前入队**，因此同一屏障覆盖它（与委托 / 成交 / 持仓 / 资金一致）。
+- **结算单归档（#739）**：查询链路最后一步 `ReqQrySettlementInfo`（与其余三笔共用同一账户级查询通道）。发起时机 = 持仓 / 资金查询成功收口之后、缓冲重放与 flush 屏障之前；查询收口后**同一账户同一交易日 upsert 覆盖**（键 `(account_id, date)`）：`content` = 全部分片按柜台 `SequenceNo` **稳定排序后**拼接的原文（UTF-8；分片到达边界由柜台 `bIsLast` 标记；序号相同/缺失时保持到达顺序——不排序会得到乱序文本），`date` 取柜台返回的 `TradingDay`（为空回落会话交易日），零分片不落库；`seq` = **最后一片柜台的 `SequenceNo`（分片序号）**，**不是 §1 的共享 seq**——该表不推帧、不进 `MAX(seq)` 水位、不改 §1 的任何口径。**失败不阻塞登录**：查询失败 / 超时只记 WARN + 推一条 `popup=false` 通知（正文「结算单查询失败，不影响登录」），随后照常推进到 `Ready`；不写 `last_error`、不改变账户状态（契约 td-status §2.2）。该归档写入的 persist 任务在 **`kFlush` 屏障之前入队**，因此同一屏障覆盖它（与委托 / 成交 / 持仓 / 资金一致）。
 - **flush 屏障**：登录路径 persist 排空后才广播 Ready（等待队列空且末批已提交），**超时 5s 兜底**：超时仍照常广播 Ready 并记 ERROR（ADR 0042）。因此 **Ready 的语义是"登录完成、可交易"，不再承诺"DB 已稳定"**；持久化失败由独立的分级 ERROR 通知表达（首次 / 持续每 5 分钟最多一次 / 恢复一次），且**不阻塞交易、帧推送与 WS**。
 - **最后一条重推带原 seq**（同一事实重投）：已同步消费者被 `seq ≤ last_applied` 过滤；未同步者拿它当触发器。真正角色 = **保证到达的触发帧**——重放全被吞、行情再安静，登录后必有一帧带 seq 到来，把"断档挂到开盘"收成"登录完成即自愈"。
 - "最后一条"只对委托/成交（追加流）有意义；持仓为多记录绝对态（登录查询推送基准 + 盘中变化增量），资金由查询响应推送覆盖（`POSITION_INFO`/`TRADING_ACCOUNT` 写端）。

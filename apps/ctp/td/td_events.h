@@ -114,7 +114,8 @@ struct OnRspQryInvestorPositionField {
 };
 
 /// OnRspQrySettlementInfo 回调数据 (#739)：柜台结算单原文**按 Content 分片返回**，
-/// 最后一片 `is_last = true`；消费方必须按到达顺序拼接全部 Content 才是完整原文。
+/// 最后一片 `is_last = true`；消费方必须拼接全部 Content（按 `SequenceNo` 稳定排序，
+/// 同序号保持到达顺序）才是完整原文。
 struct OnRspQrySettlementInfoField {
     std::optional<CThostFtdcSettlementInfoField> settlement_info;
     std::optional<CThostFtdcRspInfoField> rsp_info;

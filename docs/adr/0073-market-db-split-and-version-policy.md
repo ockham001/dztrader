@@ -178,6 +178,6 @@ dzweb 每次请求各开一个只读连接（一个 `trade.db`、一个 `market.
 
 ## Amend (#739)
 
-**决策 8 的 `trade.db` schema 版本 3 → 4、`tdstore::tables()` 4 → 5**：新增 `settlement_statements` 表（柜台结算单原文归档；表定义、主键与 `seq` 语义见 [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 的 Amend (#739)），`tdstore::tables()` 回到 5 张；`apps/webui/td_orders_query.h` 的 `kTdOrdersReadSchemaVersion` 同步改 4，4 处 `static_assert` **保留**（它们正是「版本升了而 dzweb 忘了改」的编译期拦截，决策 8 的其余表述不变）。
+**决策 8 的 `trade.db` schema 版本 3 → 4、`tdstore::tables()` 4 → 5**：新增 `settlement_statements` 表（柜台结算单原文归档；表定义、主键与 `seq` 语义见 [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 的 Amend (#739)），`tdstore::tables()` 回到 5 张；`apps/webui/td_orders_query.h` 的 `kTdOrdersReadSchemaVersion` 同步改 4，5 处 `static_assert` **保留**（它们正是「版本升了而 dzweb 忘了改」的编译期拦截，决策 8 的其余表述不变）。
 
 版本 bump 直接触发 [ADR 0041](0041-sqlite-only-trade-store-schema-v1.md) 决策 5（本 ADR Status 段确认继续有效）的既有策略「版本不符 → 旧库改名保留（quarantine）+ 新建空库」：**升级后界面上的历史交易数据清空、旧 `trade.db` 文件留在 quarantine**，不做迁移、不保留旧库可读路径（1.0.0 前无迁移链，本 ADR Consequences 待办 1 不变）。该后果用户已明确批准——2026-12-09 当面拍板，issue [#739](https://github.com/ockham001/dztrader/issues/739) 拍板记录 Q24「a」（同一决定亦记在 ADR 0041 的 Amend (#739)）。

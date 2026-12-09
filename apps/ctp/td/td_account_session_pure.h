@@ -323,26 +323,32 @@ std::string position_query_failed_message();
 // 结算单原文拼接 (#739, 契约 td-data-sync §4 / td-status §2.2)
 // ============================================================================
 // CTP 的 `OnRspQrySettlementInfo` 把结算单正文按 `Content` **分片**返回, 最后一片
-// `bIsLast = true`。每个分片是 UTF-8 正文的一段(按字节切, 可能切在多字节字符中间),
-// 因此**只能按到达顺序逐片字节拼接**, 不能对单片 trim / 重排 / 校验编码。
+// `bIsLast = true`。每个分片是正文的一段(按字节切, 可能切在 GBK 多字节字符中间),
+// 因此逐片不做任何 trim / 转码, 只在收齐后按 `SequenceNo` **稳定排序**再逐字节拼接:
+// 柜台正常按序号递增回调, 但协议不承诺到达顺序, 不排序会得到乱序文本
+// (ctp-6713-api 技能 patterns.md §8)。序号相同 / 缺失 0 的分片保持到达顺序。
+// 等全部拼完才做一次 GBK→UTF-8 转换 —— 逐片转码会在分片边界把多字节字符切成替换符。
 // 抽出纯逻辑的理由同本文件其余纯函数: 会话级用例要驱动完整登录链才能验一次拼接, 而
 // 「多片顺序 / 空片 / 零分片」本身是纯逻辑, 两处各写一遍必然漂移。
 
-/// 柜台结算单正文分片 → 完整原文。
-/// @param fragments 已按到达顺序排列的分片 (UTF-8); 空串项不引入任何字符
+/// 柜台结算单正文分片 → 完整原文（纯字节拼接，不做转码）。
+/// @param fragments 已按最终顺序排列的分片（原始字节，通常是 GBK）；空串项不引入任何字符
 /// @return 拼接后的完整原文; 无任何非空分片时返回空串
 [[nodiscard]] std::string concat_settlement_fragments(const std::vector<std::string>& fragments);
 
 /// 结算单分片累积器: SPI 回调逐片喂入, `bIsLast` 时取完整原文 (#739)。
 ///
 /// 与会话成员分离的纯对象: 不依赖 CTP / 时间 / IO, 单测可直接验证「多片 / 单片 / 空内容」。
+/// `text()` 按柜台 `SequenceNo` 稳定排序（同序号保持到达顺序），见上方说明。
 class SettlementStatementAccumulator {
 public:
     /// 追加一片正文 (空片忽略, 不计入分片数)。
-    void add(std::string_view fragment);
+    /// @param sequence_no 柜台 `CThostFtdcSettlementInfoField::SequenceNo`（分片序号；0 = 未知）
+    /// @param fragment 原始字节分片（GBK，不做转码）
+    void add(int sequence_no, std::string_view fragment);
     /// 已收到的非空分片数 (落 `settlement_statements.ext.fragments` 供诊断)。
     [[nodiscard]] std::size_t fragment_count() const noexcept { return fragments_.size(); }
-    /// 拼接完整原文 (不修改累积器; 重复调用返回同一结果)。
+    /// 按 `SequenceNo` 稳定排序后拼接完整原文 (不修改累积器; 重复调用返回同一结果)。
     [[nodiscard]] std::string text() const;
     /// 是否一个非空分片都没收到 (零分片 = 柜台没给正文, 不落库)。
     [[nodiscard]] bool empty() const noexcept { return fragments_.empty(); }
@@ -350,7 +356,12 @@ public:
     void clear() noexcept { fragments_.clear(); }
 
 private:
-    std::vector<std::string> fragments_;
+    struct Fragment {
+        int sequence_no = 0;  ///< 柜台分片序号 (0 = 未知)
+        std::string content;  ///< 原始字节分片
+    };
+
+    std::vector<Fragment> fragments_;
 };
 
 // ============================================================================

@@ -897,7 +897,7 @@ TEST(RouteQueryErrorTest, RoutesSettlementQueryRequestId) {
 }
 
 // ============================================================================
-// 结算单原文拼接 (#739): 分片按到达顺序**逐字节**拼接, 空片不引入字符
+// 结算单原文拼接 (#739): 分片按 SequenceNo 稳定排序后**逐字节**拼接, 空片不引入字符
 // ============================================================================
 
 TEST(SettlementContentTest, ConcatenatesMultipleFragmentsInArrivalOrder) {
@@ -918,12 +918,12 @@ TEST(SettlementContentTest, EmptyFragmentsProduceEmptyText) {
 TEST(SettlementContentTest, AccumulatorIgnoresEmptyFragmentsButKeepsOrder) {
     SettlementStatementAccumulator acc;
     EXPECT_TRUE(acc.empty());
-    acc.add("");
+    acc.add(1, "");
     EXPECT_TRUE(acc.empty()) << "空片不计入分片数";
     EXPECT_EQ(acc.fragment_count(), 0u);
-    acc.add("A");
-    acc.add("");
-    acc.add("B");
+    acc.add(1, "A");
+    acc.add(2, "");
+    acc.add(3, "B");
     EXPECT_FALSE(acc.empty());
     EXPECT_EQ(acc.fragment_count(), 2u);
     EXPECT_EQ(acc.text(), "AB");
@@ -933,15 +933,38 @@ TEST(SettlementContentTest, AccumulatorIgnoresEmptyFragmentsButKeepsOrder) {
     EXPECT_EQ(acc.text(), "");
 }
 
+TEST(SettlementContentTest, AccumulatorSortsFragmentsBySequenceNo) {
+    // CTP 不承诺分片到达顺序（ctp-6713-api 技能 patterns.md §8）：乱序到达时必须按
+    // SequenceNo 重排后再拼接，否则得到乱序文本。
+    SettlementStatementAccumulator acc;
+    acc.add(3, "third");
+    acc.add(1, "first");
+    acc.add(2, "second");
+    EXPECT_EQ(acc.text(), "firstsecondthird");
+
+    // 序号相同 / 缺失（0）时 stable_sort 保持到达顺序 —— 与「按到达顺序拼接」等价。
+    SettlementStatementAccumulator same_seq;
+    same_seq.add(0, "A");
+    same_seq.add(0, "B");
+    same_seq.add(0, "C");
+    EXPECT_EQ(same_seq.text(), "ABC");
+}
+
 TEST(SettlementContentTest, AccumulatorKeepsRawBytesSpanningFragmentBoundary) {
     // 模拟 GBK「中」被切在两个分片边界（0xD6 / 0xD0）：拼接必须还原原始字节串，
     // 至于整体能否解码由会话层一次性转换负责（逐片转码会在这里产生替换符）。
     const std::string first_byte("\xD6", 1);
     const std::string second_byte("\xD0", 1);
     SettlementStatementAccumulator acc;
-    acc.add(first_byte);
-    acc.add(second_byte);
+    acc.add(1, first_byte);
+    acc.add(2, second_byte);
     EXPECT_EQ(acc.text(), first_byte + second_byte);
+
+    // 乱序到达时按 SequenceNo 重排后仍是同一原始字节流。
+    SettlementStatementAccumulator reversed;
+    reversed.add(2, second_byte);
+    reversed.add(1, first_byte);
+    EXPECT_EQ(reversed.text(), first_byte + second_byte);
 }
 
 // ============================================================================

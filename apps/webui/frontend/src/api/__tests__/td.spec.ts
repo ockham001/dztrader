@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { tdApi } from '../td'
+import { ApiError } from '../client'
 
 // 交易数据读端点的**路径与 query string**（契约 rest §2.9.2）：
 // 委托与成交共用同一份参数编码，端点路径不同。这里断言可观察的请求 URL，
@@ -192,5 +193,90 @@ describe('tdApi 手工撤单端点（契约 rest §2.9.13）', () => {
 
     // 不 trunc 成 42：撤回一笔别的单比让请求失败危险得多
     expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders/42.7/cancel')
+  })
+})
+
+// 结算单端点（#739，契约 rest §2.9.17）：响应**不是 JSON 信封**——命中是 `text/plain` 原文，
+// 无记录是 404，交易库不可读是 200 + JSON `{available:false,reason}`。这里按状态码 /
+// Content-Type 断言 `getSettlementStatement` 的三态收敛（组件用例已 mock 该函数，不覆盖 HTTP 面）。
+describe('tdApi 结算单端点（#739 契约 rest §2.9.17）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 按给定 body / 状态码 / Content-Type 安装 fetch 桩，返回 mock（用于断言请求 URL 与 method） */
+  function stubResponse(
+    body: string,
+    init: { status?: number; contentType?: string } = {},
+  ): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(body, {
+      status: init.status ?? 200,
+      headers: { 'Content-Type': init.contentType ?? 'text/plain; charset=utf-8' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('200 text/plain → 原文逐字返回（available），URL 编码 account_id 与 date、方法 = GET', async () => {
+    // 含换行/缩进/全角字符：前端不做任何解析或 trim（契约 §2.9.17「原文逐字返回」）
+    const statement = '交易结算单\r\n账户：acc_a\r\n\r\n  期初权益：1,000,000.00\r\n'
+    const fetchMock = stubResponse(statement)
+
+    const result = await tdApi.getSettlementStatement({ accountId: 'acc_a', date: '20261009' })
+
+    expect(result).toEqual({ kind: 'available', content: statement })
+    const url = fetchMock.mock.calls[0][0] as string
+    expect(url).toBe('/api/td/settlement_statements?account_id=acc_a&date=20261009')
+    // 两个查询参数都在 query string 里（端点 404 判据是 account_id + date 等值）
+    const search = new URLSearchParams(url.split('?')[1])
+    expect(search.get('account_id')).toBe('acc_a')
+    expect(search.get('date')).toBe('20261009')
+    // 不带 method = 默认 GET（读端点不写数据）
+    expect((fetchMock.mock.calls[0][1] as RequestInit | undefined)?.method).toBeUndefined()
+  })
+
+  it('缺省 date 不拼该键（服务端回落该账户最近有记录日）', async () => {
+    const fetchMock = stubResponse('原文')
+
+    await tdApi.getSettlementStatement({ accountId: 'acc_a' })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/settlement_statements?account_id=acc_a')
+    expect(fetchMock.mock.calls[0][0]).not.toContain('date=')
+  })
+
+  it('200 application/json + {available:false,reason} → 降级（不当原文、不抛错）', async () => {
+    stubResponse(JSON.stringify({ available: false, reason: 'busy' }), {
+      contentType: 'application/json',
+    })
+
+    const result = await tdApi.getSettlementStatement({ accountId: 'acc_a', date: '20261009' })
+
+    expect(result).toEqual({ kind: 'degraded', reason: 'busy' })
+  })
+
+  it('404 → 无记录（正常业务态，不当作错误抛出）', async () => {
+    stubResponse(JSON.stringify({ error: 'not found' }), {
+      status: 404,
+      contentType: 'application/json',
+    })
+
+    const result = await tdApi.getSettlementStatement({ accountId: 'acc_a', date: '20261009' })
+
+    expect(result).toEqual({ kind: 'empty' })
+  })
+
+  it('其它非 2xx（500）照既有约定抛 ApiError，不吞成三态之一', async () => {
+    stubResponse(JSON.stringify({ error: 'boom' }), {
+      status: 500,
+      contentType: 'application/json',
+    })
+
+    const error = await tdApi.getSettlementStatement({ accountId: 'acc_a', date: '20261009' })
+      .catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(500)
   })
 })
