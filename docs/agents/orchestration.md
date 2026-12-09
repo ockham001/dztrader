@@ -35,12 +35,12 @@
 
 ## 3. 单票负责人 prompt 模板
 
-复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、相邻票号、本票性质摘要（本节由 Lead 起草 3–8 行，其余槽位都是可直接填的值）、写作用域、分支名、提交 `type`、门禁档、证据路径**。
+复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、5 选 1 的门禁档、证据路径、交接文件名里的日期**——其余文字整块照发，不需要再改。命令里的 `<stem>` / `<run-id>` 是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。
 
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
 
-你是一条**串行实现线**上当前唯一的写者：同一时刻没有其他 agent 会写这个仓库<；不要触碰 #<相邻票> 的范围（有相邻票时保留这句）>。你下面可以再派二级子智能体（`subagent` 工具）——这是本环境的建议做法，重活派给它们。
+你是一条**串行实现线**上当前唯一的写者：同一时刻没有其他 agent 会写这个仓库；但你只改下面「写作用域」列出的路径，不碰其它票的范围。你下面可以再派二级子智能体（`subagent` 工具）——这是本环境的建议做法，重活派给它们。
 
 ## 用户授权（重要）
 用户已明确授权：**遇到需要拍板的问题，按最佳实践 / 本仓惯例 / 主流方案自行决定**，记录决策依据，不要停下来等用户。真正的硬阻塞（需用户确认改 `apps/ctp/md/`、凭证/网络不可用）才在最终报告里标 BLOCKED。用户还要求：尽量用二级子智能体、最小化你自己的上下文占用。
@@ -59,9 +59,9 @@
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
-5. **门禁**：<代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
+5. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
 6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；CI 红用 `./scripts/ci-log.sh <run-id>`。
-7. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`、标题 ≤72 字符。
+7. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
 8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/<date>-<n>-close.md` 交接（给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
 ## 上下文纪律
