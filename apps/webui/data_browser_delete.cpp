@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/market_db.h>
 
 namespace dztrader::webui {
 
@@ -57,7 +58,7 @@ public:
         }
         sqlite3_busy_timeout(db, busy_timeout_ms);
         int probe_code = 0;
-        switch (td_probe_schema_version(db, kTdMarketReadSchemaVersion, &probe_code)) {
+        switch (td_probe_schema_version(db, marketstore::kMarketSchemaVersion, &probe_code)) {
             case TdSchemaProbeOutcome::Match:
                 return MarketWriteConnection(db, nullptr);
             case TdSchemaProbeOutcome::Mismatch:
