@@ -14,7 +14,7 @@
 
 4. **实现** —— `implement` 单票（默认）或 `implement-spec` 大特性（worktree 内先跑 `setup`）；提交 review 前按 [review-checklist](review-checklist.md) §2 自搜高频 finding。
 
-5. **审查** —— `code-review`：从固定点起，双轴（仓库规范 / spec 一致性），**按宿主派**：opencode 用 `spawn_teammate`（那里 `subagent` 的 id 不可寻址、报告易整份丢失）；DSH 用 `subagent`，靠 `wait_agent` 阻塞或等 `subagent-settled` 通知，报告正常到达（#411–#416 六票实测）。冻结纪律见 [ticket-closeout](ticket-closeout.md) §1.3–1.4；**verifier prompt 模板与派发前 checklist 在 [verifier-prompt](verifier-prompt.md)（派 verifier 前先读，别照全局技能的通用提示临场写）**。
+5. **审查** —— `code-review`：从固定点起，双轴（仓库规范 / spec 一致性），**按宿主派**：opencode 用 `spawn_teammate`（那里 `subagent` 的 id 不可寻址、报告易整份丢失）；DSH 用 `subagent`，靠 `wait_agent` 阻塞或等 `subagent-settled` 通知，报告正常到达（#411–#416 六票实测）。冻结纪律见 [ticket-closeout](ticket-closeout.md) §1 第 3–4 条；**verifier prompt 模板与派发前 checklist 在 [verifier-prompt](verifier-prompt.md)（派 verifier 前先读，别照全局技能的通用提示临场写）**。一轮多票、Lead 只编排的分层与「单票负责人」派发模板见 [orchestration](orchestration.md)。
 
 6. **收尾** —— 动契约或有决策：契约、docs 地图、ADR 随同提交（`general.md` §11.3 checklist）；等 CI 绿；波末 `retro`。每票的冻结审查→门禁→**收尾（唯一入口 `./scripts/closeout.sh <issue>`：台账 → 验证标记 → push → PR → auto-merge）**→关 issue 见 [ticket-closeout](ticket-closeout.md)。
 
