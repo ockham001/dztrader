@@ -71,3 +71,11 @@ C API 返回 `Loaded` / `Missing` / `Invalid` / `SourceUnavailable`；框架逐�
 - 继承规则设计上下文：[#603](https://github.com/ockham001/dztrader/issues/603) spec 接缝 5
 - 组件文档：[bar_strategy](../components/bar_strategy.md) §5.5、[dzweb](../components/dzweb.md)
 - 代码：`libs/platformstore/include/dztrader/platformstore/trading_sessions.h`、`libs/strategy_api/src/trading_sessions.cpp`、`libs/strategy_api/include/dztrader/api.h`
+
+## Amend (#708)：播种只在建库 / 自愈新建表时发生
+
+> 原文保留不改（AGENTS §三 ADR 纪律）。决策 4 的「调用方」已由 [ADR 0073](0073-market-db-split-and-version-policy.md) 改为 master 建库期；本段补 [#697](https://github.com/ockham001/dztrader/issues/697) 之后「只补缺失 key」的确切适用范围与触发时机。
+
+- **函数层契约不变**：直接调用 `seed_trading_sessions()`（`libs/marketstore/include/dztrader/marketstore/trading_sessions.h`）仍只写缺失的 `key`（主表一行 + 小节/竞价段行），已存在的 `key` 及其行一律不动、包括用户手工改过的值；主表行缺失但子行残留也按「已存在」跳过。
+- **建库门面已变**：master 启动期的 `ensure_market_db()` 在版本一致时逐表判定——四张表齐全即零写入（不重播、不重写 `user_version`）；缺单张只建 / 只播该表；`instruments` 自愈建表不播种。门面只在新库首次建库时调用 `seed_trading_sessions()`；自愈新建表走 `create_and_seed_trading_sessions()`（建表 + 播种同一事务，绕过「已存在 key 不动」门禁按全量播种——目标表必刚建出、必为空）。
+- **Consequences 的「种子只补缺失 key」现状**：同版本既有库不会自动更新已有行、也不会补新增的内置 key；用户手删的行不复活，「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口。修改内置小节内容 / 新增品种或交易所默认须随 `kMarketSchemaVersion` 一起发布（旧库按既有改名重建策略全量播种）。
