@@ -82,10 +82,34 @@ export type TdHistoryAccountsResponse =
 
 /**
  * 资金端点查询参数（契约 rest §2.9.2）：端点**不分页**（`next_cursor` 恒 null，
- * `limit`/`cursor` 被忽略），因此只承载账户过滤；缺省 / 空串 = 全部在线账户。
+ * `limit`/`cursor` 被忽略），因此只承载账户过滤与可选交易日。
+ *
+ * - `accounts`：缺省 / 空串 = 全部账户（指定 `date` 时 = 该日全部账户）；
+ * - `date`：交易日 YYYYMMDD（#738，契约 rest §2.9.2/§2.9.4）：缺省 = 各账户锚点日（实时口径），
+ *   给定时按该日直查交易库（历史口径，不与在线集合求交，可查已删除账户）。
+ *   缺省时**不出现该键**（实时路径请求形状不变）。
  */
 export interface TdTradingAccountsQuery {
+  date?: string
   accounts?: string[]
+}
+
+/**
+ * 「刷新全部在线账户资金」响应（#738，契约 rest §2.9.11 `POST /api/td/trading_accounts/refresh_all`）。
+ *
+ * 手写并导出（#737 先例）：该端点是 #738 的 REST 新增面，schema 与生成物不在该票写作用域内
+ * （禁止改），因此不进 `schema/` + `types/generated.ts`。后续收敛方向：把响应形状登记到
+ * `schema/domain-payloads.schema.json` 后改走 `gen:types`（届时删除本手写定义）。
+ *
+ * - `requested`：成功写入 `TD_REFRESH_REQ` 帧的在线（Ready）账户数；
+ * - `skipped`：已配置（账户注册表）但当前不在线的账户数（注册表不可用时为 0，不猜测）；
+ * - `failed`：**仅在部分写帧失败时出现**（在线账户中写帧失败的个数；其余帧照常写入）。
+ */
+export interface TdRefreshAllResponse {
+  ok: boolean
+  requested: number
+  skipped: number
+  failed?: number
 }
 
 /**
@@ -111,9 +135,12 @@ function toQueryString(query: TdListQuery): string {
   return text ? `?${text}` : ''
 }
 
-/** 资金端点 query string：只编码 accounts（端点不分页，limit/cursor 被契约忽略） */
+/** 资金端点 query string：编码 date（可选，在 accounts 之前）与 accounts（端点不分页） */
 function toTradingAccountsQueryString(query: TdTradingAccountsQuery): string {
   const search = new URLSearchParams()
+  // #738：交易日（条件展开）——顺序与 `toQueryString` 一致：date 在 accounts 之前。
+  // 缺省时不得出现该键，实时路径请求形状不变。
+  if (query.date) search.set('date', query.date)
   appendAccountsParam(search, query.accounts)
   const text = search.toString()
   return text ? `?${text}` : ''
@@ -146,9 +173,13 @@ export const tdApi = {
     api.get<TdPositionsResponse>(`/api/td/positions${toQueryString(query)}`),
   /**
    * 资金列表（契约 rest §2.9.1/§2.9.2/§2.9.4）：**不分页**——`next_cursor` 恒 null，
-   * `limit`/`cursor` 被忽略，因此只接受 `accounts` 过滤（缺省 = 全部在线账户）。
-   * 每个在线（Ready）账户一行（含无资金记录账户，离线账户不返回）：无记录行 `has_data:false` 且
-   * `date`/`seq`/资金字段全 null；行 `date` 是各账户**锚点日**，不是信封 `trading_day`。
+   * `limit`/`cursor` 被忽略，因此只接受 `date` 与 `accounts` 过滤。
+   *
+   * 两种口径（#738）：
+   * - 缺省 `date` = 实时口径：每个在线（Ready）账户一行（含无资金记录账户，离线账户不返回），
+   *   无记录行 `has_data:false` 且 `date`/`seq`/资金字段全 null；行 `date` 是各账户**锚点日**。
+   * - 指定 `date` = 历史口径：按该日直查交易库、不与在线集合求交（可查离线/已删除账户），
+   *   只返回该日**有资金行**的账户（不生成 `has_data:false` 占位行）；行 `date` = 请求日。
    */
   getTradingAccounts: (query: TdTradingAccountsQuery = {}) =>
     api.get<TdTradingAccountsResponse>(
@@ -163,6 +194,17 @@ export const tdApi = {
   refreshTradingAccount: (accountId: string) =>
     api.post<TdWriteOkResponse>(
       `/api/td/trading_accounts/${encodeURIComponent(accountId)}/refresh`, {}),
+  /**
+   * 手动刷新**全部在线账户**资金快照（#738，契约 rest §2.9.11）：写端点，fire-and-forget——
+   * 200 响应只表示 dzweb 已把每个在线（Ready）账户的 `DZ_FRAME_TD_REFRESH_REQ` 写入事件通道，
+   * **不表示查询已完成**（离线账户跳过，不报错）。响应计数见 {@link TdRefreshAllResponse}。
+   *
+   * 前端调用义务（契约 §2.9.11 约束段）：**不聚合 pending、不自动重拉**——生效信号是各账户
+   * 各自的 WS `td_trading_account` 新 `seq`，但历史直查页不接 WS（ADR 0079），所以点击后只
+   * 展示回执，由用户自行等待数秒后手动重新查询；**不得**起定时器/轮询补拉。
+   */
+  refreshAllTradingAccounts: () =>
+    api.post<TdRefreshAllResponse>('/api/td/trading_accounts/refresh_all', {}),
   /**
    * 手工下单（契约 rest §2.9.12，admin）：写端点，fire-and-forget——200 `{ok:true, order_id}`
    * 只表示 dzweb 已把 `DZ_FRAME_TD_ORDER_REQ` 写入事件通道，**不代表柜台已接受**。

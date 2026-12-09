@@ -140,6 +140,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/td/history/days` | 交易库中有数据的交易日列表（降序；历史页日期选择器用，§2.9.16） | 直查交易库 |
 | GET `/api/td/history/accounts` | 交易库中出现过的账户列表（含 `deleted` 与展示名；历史页账户筛选用，§2.9.16） | 直查交易库 + dzweb 账户注册表（§2.9.9） |
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单账户资金快照（任意已认证用户；fire-and-forget） | → `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account` |
+| POST `/api/td/trading_accounts/refresh_all` | 手动刷新**全部在线账户**资金快照（任意已认证用户；fire-and-forget，离线账户跳过） | → 每个在线账户各一帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）；生效信号 = WS `td_trading_account`；响应 `{ok, requested, skipped[, failed]}`（§2.9.11） |
 | POST `/api/td/orders` | 手工下单（admin；fire-and-forget，返回平台分配的 `order_id`） | → `DZ_FRAME_TD_ORDER_REQ`（契约 td-order）；生效信号 = WS `td_order_report`（契约 webui-ws §2.5；pending 清除规则见 webui-ws §5 第 17 条） |
 | POST `/api/td/orders/{order_id}/cancel` | 手工撤单（admin；fire-and-forget，**不分配新编号**） | → `DZ_FRAME_TD_ORDER_CANCEL_REQ`（契约 td-order）；**无独立确认帧**，生效信号 = WS `td_order_report`（原 `order_id` 状态**离开可撤集合**——正常是转 `Cancelled`，也可能因在途成交转 `AllTraded`；pending 清除规则见 webui-ws §5 第 18 条），见 §2.9.13 |
 | POST `/api/td/orders/batch_cancel` | **批量撤单**（admin；按账户/可选按合约，**同步等待计数**） | → `DZ_FRAME_TD_BATCH_CANCEL_REQ`，等 `DZ_FRAME_TD_BATCH_CANCEL_RSP`（契约 td-order「批量撤单」）；返回 `{matched, accepted, skipped, failed, leg_failed}`，见 §2.9.15 |
@@ -573,13 +574,16 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.9.11 资金刷新
 
-写端点，请求目标交易网关对指定账户做一次 CTP 资金查询（`DZ_FRAME_TD_REFRESH_REQ`，契约 td-refresh）。与 §2.9.10 同属「写帧 + 生效信号」的 fire-and-forget 形态：响应只表示已写入事件通道。
+写端点，请求交易网关对账户做一次 CTP 资金查询（`DZ_FRAME_TD_REFRESH_REQ`，契约 td-refresh）。与 §2.9.10 同属「写帧 + 生效信号」的 fire-and-forget 形态：响应只表示已写入事件通道。两个入口：单账户（路径参数）与**全部在线账户**（无路径参数，离线账户跳过、不报错）。
 
 | 方法/路径 | 语义 | 帧/生效信号 |
 |---|---|---|
 | POST `/api/td/trading_accounts/{account_id}/refresh` | 手动刷新单个账户资金快照（**任意已认证用户**，非 admin） | → `TD_REFRESH_REQ`（payload `{"account_id":…}`）；生效信号 = WS `td_trading_account`（同账户 `seq` 前进，契约 webui-ws §2.5） |
+| POST `/api/td/trading_accounts/refresh_all` | 手动刷新**全部在线账户**的资金快照（**任意已认证用户**，非 admin；离线账户跳过、不报错） | 每个在线账户各写一帧 `TD_REFRESH_REQ`（payload `{"account_id":…}`）；生效信号 = 各账户各自的 WS `td_trading_account` |
 
 **预检**（失败时不写帧）：
+
+单账户入口（`{account_id}`）：
 
 1. 已认证用户；未认证按全局规则 401。**不需要 admin**——只读语义的按需刷新，与资金读端点权限一致。
 2. `account_id` 由账户注册表解析网关（§2.9.9）；注册表无该账户 → 404 `{"error":"account not found","code":"account_not_found"}`；注册表降级（`available:false`）→ 503 `{"error":"account registry unavailable"}`。
@@ -587,15 +591,25 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 4. 账户必须在线（`ACCOUNT_STATUS` Ready，dzweb 在线集合）；离线账户无会话可查询 → 409 `{"error":"account offline","code":"account_offline"}`。前端离线行禁用刷新按钮。
 5. 写通道不可用：503 `{"error":"shm writer not available"}` / `{"error":"shm write failed"}`（不带 `code`，同 §2.9.7）。
 
-**响应**：200 `{"ok":true}`——仅表示已写入事件通道；实际查询受 td 账户查询通道合并 / 限速（契约 td-data-sync §4.1），不保证立即发出。
+全部账户入口（`refresh_all`）：
+
+1. 已认证用户；未认证按全局规则 401。**不需要 admin**——与单账户刷新同一权限。
+2. 无路径/请求体参数。写帧对象 = dzweb 在线（`Ready`）账户集合（§2.9.1），因此**不做**账户注册表解析与网关 Running 预检（在线即代表网关会话存在）；离线账户不写帧、不报错，不因「存在离线账户」而失败。
+3. 写通道不可用：503 `{"error":"shm writer not available"}`；在线集合非空但**全部**写帧失败 → 503 `{"error":"shm write failed"}`（均不带 `code`，同单账户入口）。
+
+**响应**：
+
+- 单账户：200 `{"ok":true}`。
+- 全部账户：200 `{"ok":true,"requested":N,"skipped":M}`——`requested` = 成功写帧的在线账户数，`skipped` = 已配置（账户注册表，§2.9.9）但当前不在线的账户数（注册表不可用时为 0，不猜测）；在线集合为空 → 200 且 `requested:0`。**部分**写帧失败时在线账户仍照常写其余帧，响应另带 `failed`（在线账户中写帧失败的个数）并对每个失败账户记 WARN 日志，仍为 200（部分生效）。
+- 两者均仅表示已写入事件通道；实际查询受 td 账户查询通道合并 / 限速（契约 td-data-sync §4.1），不保证立即发出。
 
 **约束**：
 
 - 不返回新鲜资金数据、不等待查询完成（避免 REST 长挂）；前端 pending 清除 = 同账户资金事件新 `seq` 到达，超时兜底 3s（契约 webui-ws §5）。
 - dzweb 写帧时生成 `request_id`（当前固定 0 = 不追踪，仅日志预留字段）。
 - 查询失败不产生 RTN：td 记日志 + 限频 ERROR 通知；UI 侧展示超时提示「刷新超时，稍后自动更新」。
-- 本端点不改变账户配置、不读交易库、不受 §2.9.8 降级影响；重复点击 / 多客户端并发在 td 侧按最小间隔合并，不放大查询次数。
-- 每行一个刷新入口，不做「全部账户刷新」；账户行是否可点由在线状态决定（前端义务，契约 webui-ws §5）。
+- 两端点不改变账户配置、不读交易库、不受 §2.9.8 降级影响；重复点击 / 多客户端并发在 td 侧按最小间隔合并，不放大查询次数。
+- 单账户入口是否可点由账户在线状态决定（前端义务，契约 webui-ws §5）。批量入口**只在交易数据页资金 tab** 提供（仪表盘资金面板不提供），且**仅当所选交易日 = 当前交易日**时可用，看历史日期时置灰并给 title 说明。批量入口同为 fire-and-forget：前端**不聚合 pending、不自动重拉**，点击后提示「已请求 N 个在线账户刷新资金，M 个离线已跳过」，由用户自行等待数秒后重新查询。
 
 #### 2.9.12 手工下单
 

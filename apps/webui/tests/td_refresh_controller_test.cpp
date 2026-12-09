@@ -1,6 +1,7 @@
 /**
  * @file td_refresh_controller_test.cpp
- * @brief 资金手动刷新 REST 端点（契约 rest §2.9.11 / 契约 td-refresh）。
+ * @brief 资金手动刷新 REST 端点（契约 rest §2.9.11 / 契约 td-refresh）：本文件同时覆盖
+ *        单账户 `/{account_id}/refresh` 与全部账户 `refresh_all` 两个入口。
  *
  * 真 handler 直调 + 捕获响应（与 `td_account_controller_test` 同型），真 SHM 通道做帧断言，
  * 真账户注册表 + 进程镜像做预检。断言 HTTP 语义：预检失败码（404/409/503）与失败时不写帧。
@@ -26,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace dztrader::webui {
 namespace {
@@ -65,14 +67,17 @@ protected:
         domain_.reset();
     }
 
-    /// 用当前依赖重建 Ctrl（用例中途替换 writer / 撤掉 registry 时用）。
-    void rebuild_ctrl() {
-        shm_writer_ = std::make_shared<ShmWriter>(shm_.writer);
+    /// 用指定写通道重建 Ctrl（替换 writer 的用例：nullptr = 未装配，未就绪 writer = 通道不可用）。
+    void rebuild_ctrl_with_writer(std::shared_ptr<ShmWriter> writer) {
+        shm_writer_ = writer;
         ctrl_ = std::make_shared<TdCtrl>(/*repo=*/nullptr, domain_, /*orders=*/nullptr,
                                          /*trades=*/nullptr, /*positions=*/nullptr,
                                          /*trading_accounts=*/nullptr, registry_, process_mirror_,
                                          shm_writer_);
     }
+
+    /// 用当前依赖重建 Ctrl（用例中途替换 writer / 撤掉 registry 时用）。
+    void rebuild_ctrl() { rebuild_ctrl_with_writer(std::make_shared<ShmWriter>(shm_.writer)); }
 
     /// 目标网关注册 + Running（共享实现见 td_write_endpoint_fixture.h）。
     void prime_gateway(const std::string& gateway) {
@@ -97,6 +102,29 @@ protected:
         ctrl_->refresh_trading_account(
             req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; }, account_id);
         return captured;
+    }
+
+    /// 任意已认证用户（非 admin）POST 全部账户入口（契约 rest §2.9.11 `refresh_all`）。
+    drogon::HttpResponsePtr invoke_refresh_all() {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Post);
+        req->setPath("/api/td/trading_accounts/refresh_all");
+        req->getAttributes()->insert("user_id", std::string("regular"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->refresh_all_trading_accounts(
+            req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
+    }
+
+    /// 收集通道里全部 `DZ_FRAME_TD_REFRESH_REQ` 帧的 payload：`capture_ext_frame` 每次只排到
+    /// 第一个匹配帧，多帧必须循环调用到 `found == false`。
+    std::vector<nlohmann::json> captured_refresh_payloads() {
+        std::vector<nlohmann::json> payloads;
+        for (auto frame = shm_.capture_ext_frame(DZ_FRAME_TD_REFRESH_REQ); frame.found;
+             frame = shm_.capture_ext_frame(DZ_FRAME_TD_REFRESH_REQ)) {
+            payloads.push_back(frame.payload);
+        }
+        return payloads;
     }
 
     static nlohmann::json parse_body(const drogon::HttpResponsePtr& resp) {
@@ -211,6 +239,115 @@ TEST_F(TdRefreshControllerTest, ShmWriterNotAvailableReturns503AndWritesNoFrame)
     ASSERT_NE(resp, nullptr);
     EXPECT_EQ(resp->getStatusCode(), drogon::k503ServiceUnavailable);
     EXPECT_EQ(parse_body(resp).at("error").get<std::string>(), "shm writer not available");
+    EXPECT_FALSE(shm_.has_any_frame());
+}
+
+// ===== 全部账户入口（POST /api/td/trading_accounts/refresh_all，契约 rest §2.9.11）=====
+
+TEST_F(TdRefreshControllerTest,
+       RefreshAllDispatchesFrameForEachOnlineAccountAndCountsSkippedOffline) {
+    // 3 个已配置账户：2 个在线、1 个离线（同网关整组 reconcile 会互相覆盖 → 按网关分开播种）。
+    seed_account("dztd_ctp_a", "acc_a");
+    seed_account("dztd_ctp_b", "acc_b");
+    seed_account("dztd_ctp_c", "acc_offline");
+    mark_ready("acc_a");
+    mark_ready("acc_b");
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    EXPECT_EQ(body, (nlohmann::json{{"ok", true}, {"requested", 2}, {"skipped", 1}}));
+    // 成功路径不带 `failed` 键（契约 §2.9.11：只有部分写帧失败才出现）。
+    EXPECT_FALSE(body.contains("failed"));
+
+    // 每个在线账户各一帧；顺序 = 在线集合（按 account_id 升序）。
+    const auto payloads = captured_refresh_payloads();
+    ASSERT_EQ(payloads.size(), 2U);
+    EXPECT_EQ(payloads[0], (nlohmann::json{{"account_id", "acc_a"}, {"request_id", 0}}));
+    EXPECT_EQ(payloads[1], (nlohmann::json{{"account_id", "acc_b"}, {"request_id", 0}}));
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllEmptyOnlineSetReturns200WithoutFrames) {
+    // 只有已配置的离线账户：在线集合为空 → 200 requested:0，一帧不写（不是 4xx/5xx）。
+    seed_account("dztd_ctp", "acc_offline");
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"requested", 0}, {"skipped", 1}}));
+    EXPECT_FALSE(shm_.has_any_frame());
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllRegistryNotAvailableCountsZeroSkippedInsteadOfGuessing) {
+    // 注册表已装配但未收到配置帧（available=false）：配置集合不可信 → skipped 记 0（不猜测）。
+    mark_ready("acc_a");
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"requested", 1}, {"skipped", 0}}));
+    const auto payloads = captured_refresh_payloads();
+    ASSERT_EQ(payloads.size(), 1U);
+    EXPECT_EQ(payloads[0], (nlohmann::json{{"account_id", "acc_a"}, {"request_id", 0}}));
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllRegistryNotWiredCountsZeroSkipped) {
+    // 注册表未装配（nullptr）同样按 0 计，不是「所有账户都离线」。
+    mark_ready("acc_a");
+    registry_.reset();
+    rebuild_ctrl();
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"ok", true}, {"requested", 1}, {"skipped", 0}}));
+    EXPECT_EQ(captured_refresh_payloads().size(), 1U);
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllDomainNotWiredReturns503AndWritesNoFrame) {
+    // domain 未装配（装配故障）：503，不冒充「在线集合为空」的 200。
+    ctrl_ = std::make_shared<TdCtrl>(/*repo=*/nullptr, /*domain=*/nullptr, /*orders=*/nullptr,
+                                     /*trades=*/nullptr, /*positions=*/nullptr,
+                                     /*trading_accounts=*/nullptr, registry_, process_mirror_,
+                                     shm_writer_);
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k503ServiceUnavailable);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"error", "td domain unavailable"}}));
+    EXPECT_FALSE(shm_.has_any_frame());
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllShmWriterNotWiredReturns503AndWritesNoFrame) {
+    mark_ready("acc_a");
+    rebuild_ctrl_with_writer(/*writer=*/nullptr);
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k503ServiceUnavailable);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"error", "shm writer not available"}}));
+    EXPECT_FALSE(shm_.has_any_frame());
+}
+
+TEST_F(TdRefreshControllerTest, RefreshAllShmWriterNotReadyReturns503) {
+    mark_ready("acc_a");
+    mark_ready("acc_b");
+    // writer 已装配但底层 MultiWriter 为空（is_ready()==false）→ 写通道不可用，与单账户
+    // 入口同一文案 503 shm writer not available（不进入写帧循环）。
+    rebuild_ctrl_with_writer(std::make_shared<ShmWriter>(std::shared_ptr<shm::MultiWriter>()));
+
+    const auto resp = invoke_refresh_all();
+
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k503ServiceUnavailable);
+    EXPECT_EQ(parse_body(resp), (nlohmann::json{{"error", "shm writer not available"}}));
     EXPECT_FALSE(shm_.has_any_frame());
 }
 
