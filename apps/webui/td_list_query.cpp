@@ -1,11 +1,21 @@
 #include "td_list_query.h"
 
+#include <dztrader/date_time/date.h>
+
+#include <spdlog/spdlog.h>
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <cstdint>
 #include <format>
+#include <optional>
 #include <string>
 #include <utility>
+
+#include "td_account_registry.h"
+#include "td_history_query.h"
 
 namespace dztrader::webui {
 
@@ -83,6 +93,50 @@ std::string td_hex_encode(std::string_view raw) { return hex_encode_impl(raw); }
 
 std::optional<std::string> td_hex_decode(std::string_view text) { return hex_decode_impl(text); }
 
+std::optional<std::string> td_parse_trading_date(std::string_view text) {
+    // 契约 rest §2.9.2：date 必须是规范 "YYYYMMDD"——只查 8 位数字不够（20261301 会入库为
+    // 一个永不命中的字符串），还要是真实日历日。
+    if (text.size() != 8) {
+        return std::nullopt;
+    }
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+    }
+    const auto parse_component = [](std::string_view digits) -> int32_t {
+        int32_t value = 0;
+        const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+        return result.ec == std::errc{} ? value : -1;
+    };
+    const int32_t year = parse_component(text.substr(0, 4));
+    const int32_t month = parse_component(text.substr(4, 2));
+    const int32_t day = parse_component(text.substr(6, 2));
+    if (year < 0 || month < 1 || day < 1) {
+        return std::nullopt;
+    }
+    try {
+        // 真实日历日校验（2 月 30 日 / 13 月等由 `std::chrono::year_month_day::ok()` 拒绝）。
+        (void)Date::from_year_month_day(year, month, day);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;
+    }
+    return std::string(text);
+}
+
+bool td_parse_date_param(std::string_view text, std::optional<std::string>* date) {
+    const std::string trimmed = trim(text);
+    if (trimmed.empty()) {
+        return true;  // 空串等价缺省（契约 rest §2.9.2）
+    }
+    std::optional<std::string> parsed = td_parse_trading_date(trimmed);
+    if (!parsed.has_value()) {
+        return false;
+    }
+    *date = std::move(parsed);
+    return true;
+}
+
 std::optional<TdListParams> td_parse_list_params(
     const std::function<std::string(std::string_view)>& param) {
     TdListParams params;
@@ -99,6 +153,9 @@ std::optional<TdListParams> td_parse_list_params(
     }
     params.cursor = trim(param("cursor"));
     params.accounts = td_parse_accounts(param("accounts"));
+    if (!td_parse_date_param(param("date"), &params.date)) {
+        return std::nullopt;
+    }
     return params;
 }
 
@@ -212,6 +269,114 @@ nlohmann::json td_list_with_availability(nlohmann::json body,
                                          int busy_timeout_ms) {
     const TdReadConnection conn = TdReadConnection::open(trade_db_path, busy_timeout_ms);
     return conn.connected() ? std::move(body) : td_degraded_body(conn.reason());
+}
+
+std::string td_history_scope_token(std::string_view date) {
+    std::string token("h\x1f");
+    token += date;
+    return token;
+}
+
+namespace {
+
+/// 历史辅助端点的单条 UNION 查询（days / accounts 两处共用打开连接 + prepare/step/收尾，
+/// 只有 SQL 与行取值不同）：库不可读 → 降级体；查询失败 → degraded query_failed。
+/// @param sql 单条 SELECT，返回单个 TEXT 列（按 SQL 的 ORDER BY 顺序）
+/// @param rows 输出：按结果顺序的列值
+std::optional<nlohmann::json> query_history_text_column(const std::string& trade_db_path,
+                                                        int busy_timeout_ms,
+                                                        const char* sql,
+                                                        std::vector<std::string>* rows) {
+    const TdReadConnection conn = TdReadConnection::open(trade_db_path, busy_timeout_ms);
+    if (!conn.connected()) {
+        return td_degraded_body(conn.reason());
+    }
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(conn.handle(), sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        const int code = sqlite3_extended_errcode(conn.handle());
+        SPDLOG_WARN("td history query prepare failed | error=\"{}\"",
+                    sqlite3_errmsg(conn.handle()));
+        sqlite3_finalize(stmt);
+        return td_degraded_body(td_sqlite_error_reason(code));
+    }
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(stmt)) == SQLITE_ROW) {
+        rows->push_back(td_column_text(stmt, 0));
+    }
+    sqlite3_finalize(stmt);
+    if (step != SQLITE_DONE) {
+        const int code = sqlite3_extended_errcode(conn.handle());
+        SPDLOG_WARN("td history query step failed | error=\"{}\"", sqlite3_errmsg(conn.handle()));
+        return td_degraded_body(td_sqlite_error_reason(code));
+    }
+    return std::nullopt;  // 查询成功（rows 已填充）
+}
+
+/// 历史 days 端点的 SQL（契约 rest §2.9.16）：四表 date 并集去重、降序。
+/// `UNION` 隐含去重；`YYYYMMDD` 文本的字典序 = 时间序，故 ORDER BY 用文本比较即可。
+constexpr const char* kHistoryDaysSql =
+    "SELECT date FROM orders"
+    " UNION SELECT date FROM trades"
+    " UNION SELECT date FROM positions"
+    " UNION SELECT date FROM trading_accounts"
+    " ORDER BY date DESC";
+
+/// 历史 accounts 端点的 SQL（契约 rest §2.9.16）：四表 account_id 并集去重、升序。
+constexpr const char* kHistoryAccountsSql =
+    "SELECT account_id FROM orders"
+    " UNION SELECT account_id FROM trades"
+    " UNION SELECT account_id FROM positions"
+    " UNION SELECT account_id FROM trading_accounts"
+    " ORDER BY account_id ASC";
+
+/// 注册表不可用时历史 accounts 端点的降级原因码（契约 rest §2.9.9/§2.9.16：
+/// 「不在注册表」≠「已删除」，此时 deleted 不可信，不得伪造）。
+constexpr const char* kTdReasonNoGatewaySnapshot = "no_gateway_snapshot";
+
+}  // namespace
+
+nlohmann::json td_history_days_body(const std::function<std::string()>& trade_db_path,
+                                    const std::optional<std::string>& trading_day,
+                                    int busy_timeout_ms) {
+    std::vector<std::string> days;
+    const auto degraded = query_history_text_column(trade_db_path ? trade_db_path() : std::string(),
+                                                    busy_timeout_ms, kHistoryDaysSql, &days);
+    if (degraded.has_value()) {
+        return *degraded;
+    }
+    nlohmann::json body = {{"available", true},
+                           {"trading_day", trading_day.has_value() ? nlohmann::json(*trading_day)
+                                                                   : nlohmann::json(nullptr)},
+                           {"days", nlohmann::json::array()}};
+    body["days"] = std::move(days);
+    return body;
+}
+
+nlohmann::json td_history_accounts_body(const std::function<std::string()>& trade_db_path,
+                                        const TdAccountRegistry* registry,
+                                        int busy_timeout_ms) {
+    std::vector<std::string> account_ids;
+    const auto degraded =
+        query_history_text_column(trade_db_path ? trade_db_path() : std::string(), busy_timeout_ms,
+                                  kHistoryAccountsSql, &account_ids);
+    if (degraded.has_value()) {
+        return *degraded;
+    }
+    // 库可读但注册表未装配 / 未就绪：`deleted` 不可信（启动窗口内「不在注册表」≠ 已删除），
+    // 按 §2.9.9 同一原因码降级而不是伪造 deleted:false。
+    if (registry == nullptr || !registry->available()) {
+        return td_degraded_body(kTdReasonNoGatewaySnapshot);
+    }
+    nlohmann::json accounts = nlohmann::json::array();
+    for (const std::string& account_id : account_ids) {
+        const std::optional<TdAccountRegistryEntry> entry = registry->find(account_id);
+        accounts.push_back(
+            {{"account_id", account_id},
+             // 空串 = 未设置（服务端不规范化，前端回落 account_id；契约 rest §2.9.9）。
+             {"account_name", entry.has_value() ? entry->account_name : std::string()},
+             {"deleted", !entry.has_value()}});
+    }
+    return {{"available", true}, {"accounts", std::move(accounts)}};
 }
 
 }  // namespace dztrader::webui

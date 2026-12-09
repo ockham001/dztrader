@@ -80,7 +80,27 @@ export function __resetTdBatchSchedulerForTests(): void {
 export interface TdListQuery {
   limit?: number
   cursor?: string
+  /**
+   * 交易日 YYYYMMDD（#737，契约 rest §2.9.2）：缺省 = 服务端当前交易日（实时口径）。
+   * **条件展开**：实时 store 不注入作用域时请求里不得出现该键（既有请求形状断言依赖）。
+   */
+  date?: string
   accounts?: string[]
+}
+
+/**
+ * 查询作用域（#737 预先行）：可注入的「交易日 + 账户选项全集」。
+ *
+ * - `date` 缺省（null/undefined）→ 请求不带 `date`，即实时口径（服务端当前交易日）；
+ * - `accounts` 缺省（null/undefined）→ 选项全集回落信封 `online_accounts`（实时口径）；
+ * - `accounts` 为数组（**含空数组**）→ 用注入集合作为选项全集，不与在线集合求交
+ *   （历史口径：可查询已删除/离线账户）。
+ *
+ * 实时 store（`stores/tdOrders.ts` / `stores/tdTrades.ts`）不传 scope，行为与 #737 前一致。
+ */
+export interface TdListScope {
+  date?: string | null
+  accounts?: string[] | null
 }
 
 /** 列表响应信封（委托与成交同形，契约 rest §2.9.2/§2.9.8） */
@@ -103,12 +123,18 @@ export type TdListEventType = 'td_order_report' | 'td_trade_report'
 export interface TdListStoreConfig<Row extends TdListRow> {
   /** 拉取一页（注入 tdApi 方法） */
   fetch: (query: TdListQuery) => Promise<TdListResponse<Row>>
-  /** WS 事件 type（td_recent 事件与实时事件同名） */
-  eventType: TdListEventType
+  /**
+   * WS 事件 type（td_recent 事件与实时事件同名）。
+   * **可选**（#737）：缺省 = 本实例不消费任何 WS 事件（历史直查实例），
+   * `applyRowEvent` / `applyRecent` 直接 no-op。
+   */
+  eventType?: TdListEventType
   /** 业务键（契约 rest §2.9.6）：委托 = order_id；成交 = account|date|exchange|trade_id */
   keyOf: (row: Row) => string | number
   /** 有界窗口容量 */
   capacity: number
+  /** 查询作用域（#737）：历史实例注入；缺省 = 实时口径（信封 online_accounts + 当前交易日） */
+  scope?: Ref<TdListScope>
 }
 
 /** 有界列表 store 的公开面（委托与成交 store 都是它的包装） */
@@ -134,7 +160,13 @@ export interface TdListStoreApi<Row extends TdListRow> {
   newCount: Ref<number>
   allAccountsSelected: ComputedRef<boolean>
   effectiveAccounts: ComputedRef<string[]>
+  /** 账户筛选的选项全集（#737）：注入集合优先，未注入回落 `onlineAccounts` */
+  accountOptions: ComputedRef<string[]>
+  /** 当前查询交易日（#737）：null = 实时口径（服务端当前交易日） */
+  queryDate: ComputedRef<string | null>
   isEmpty: ComputedRef<boolean>
+  /** 设置查询作用域并（默认）丢弃游标从首页重拉（#737：切日期/切账户集） */
+  setScope: (next: TdListScope, opts?: { reload?: boolean }) => Promise<void>
   init: () => Promise<void>
   resetAndReload: (seed?: Row[]) => Promise<void>
   applyRowEvent: (row: Row) => void
@@ -367,14 +399,17 @@ export function mergeTdRows<Row extends TdListRow>(
 export function createTdListStore<Row extends TdListRow>(
   config: TdListStoreConfig<Row>,
 ): TdListStoreApi<Row> {
-  const { fetch, eventType, keyOf, capacity } = config
+  const { fetch, eventType, keyOf, capacity, scope } = config
 
   // === 列表数据 ===
   /** 有界窗口内的行（按 sort_key 字符串降序：索引 0 最新） */
   const rows = ref<Row[]>([]) as Ref<Row[]>
   /** 列表作用域的当前交易日；null = 无在线账户（契约 rest §2.9.1） */
   const tradingDay = ref<string | null>(null)
-  /** 在线（Ready）账户集合；账户筛选选项来源（契约 webui-ws §5 第 11 条） */
+  /**
+   * 在线（Ready）账户集合（信封 `online_accounts` 镜像，契约 webui-ws §5 第 11 条）。
+   * #737：未注入作用域时它兼任账户筛选选项全集；注入 `scope.accounts` 后只作信封镜像保留。
+   */
   const onlineAccounts = ref<string[]>([])
   /** 用户选中的账户（默认全选；空 Set = 未筛选但无在线账户） */
   const accountFilter = ref<Set<string>>(new Set())
@@ -410,15 +445,37 @@ export function createTdListStore<Row extends TdListRow>(
   const retryTimer = createTdRetryTimer()
   let retryAttempt = 0
   let disposed = false
+  /**
+   * 请求代次（#737）：每次清空/重置递增。`loadFirstPage` / `loadMore` 在 `await` 后比对代次，
+   * 代次已变（快速切日期/切账户触发的新一轮重置）就丢弃旧响应——否则旧日期的响应会覆盖
+   * 新日期的列表，或把旧游标写回（后到者覆盖 ≠ 最新作用域胜）。
+   */
+  let scopeEpoch = 0
 
   // === 派生状态 ===
-  /** 筛选后实际参与查询的账户（与在线集合求交；空数组 = 全选 → 不传 accounts） */
+  /**
+   * 账户筛选的**选项全集**（#737）：注入的 `scope.accounts`（数组，含空数组）优先；
+   * 未注入则回落信封 `online_accounts`（实时口径，与 #737 前完全一致）。
+   */
+  const optionIds = computed<string[]>(() => {
+    const injected = scope?.value.accounts
+    if (Array.isArray(injected)) return injected
+    return onlineAccounts.value
+  })
+
+  /** 历史实例的查询交易日；null = 实时口径（服务端当前交易日） */
+  const queryDate = computed<string | null>(() => scope?.value.date ?? null)
+
+  /** 账户筛选选项（供 `tdListTab` 的按钮文案/选项列表读取；实时口径等价于 onlineAccounts） */
+  const accountOptions = computed<string[]>(() => optionIds.value)
+
+  /** 筛选后实际参与查询的账户（与选项全集求交；空数组 = 全选 → 不传 accounts） */
   const effectiveAccounts = computed<string[]>(() => {
-    const online = onlineAccounts.value
+    const options = optionIds.value
     const selected = accountFilter.value
-    if (online.length === 0) return []
-    // 未改过筛选时视为全选（信封里的在线集合即全集）
-    const chosen = filterTouched ? [...selected].filter(a => online.includes(a)) : online
+    if (options.length === 0) return []
+    // 未改过筛选时视为全选（选项全集即全集）
+    const chosen = filterTouched ? [...selected].filter(a => options.includes(a)) : options
     return chosen.sort()
   })
 
@@ -428,10 +485,10 @@ export function createTdListStore<Row extends TdListRow>(
    * 请求却没带」的分裂状态。
    */
   const allAccountsSelected = computed<boolean>(() => {
-    const online = onlineAccounts.value.length
-    if (online === 0) return true
+    const total = optionIds.value.length
+    if (total === 0) return true
     const effective = effectiveAccounts.value.length
-    return effective === 0 || effective === online
+    return effective === 0 || effective === total
   })
 
   /**
@@ -481,6 +538,8 @@ export function createTdListStore<Row extends TdListRow>(
 
   /** 清空列表与游标（重置触发共用；不发起请求） */
   function clearList(): void {
+    // 代次递增：在途响应（旧作用域）从此作废（#737）
+    scopeEpoch += 1
     rows.value = []
     nextCursor.value = null
     windowTruncated.value = false
@@ -515,11 +574,19 @@ export function createTdListStore<Row extends TdListRow>(
   async function loadFirstPage(reset: boolean, seed: Row[] = []): Promise<void> {
     if (disposed) return
     if (reset) clearList()
+    const epoch = scopeEpoch
+    // 作用域交易日（#737）：null/undefined 时**不出现 date 键**（实时请求形状不得变化）
+    const date = scope?.value.date ?? null
     loading.value = true
     try {
-      const response = await fetch({ limit: TD_LIST_PAGE_SIZE, accounts: accountsParam() })
-      // 请求在途时页面被卸载（dispose）：丢弃响应，别在无视图时写状态
-      if (disposed) return
+      const response = await fetch({
+        limit: TD_LIST_PAGE_SIZE,
+        ...(date ? { date } : {}),
+        accounts: accountsParam(),
+      })
+      // 请求在途时页面被卸载（dispose）或作用域已被新一轮重置（切日期）：丢弃响应，
+      // 不让旧作用域的响应覆盖新作用域的状态（#737 请求代次守卫）
+      if (disposed || epoch !== scopeEpoch) return
       if (response.available === false) {
         available.value = false
         degradedReason.value = response.reason
@@ -535,7 +602,7 @@ export function createTdListStore<Row extends TdListRow>(
       marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
       onlineAccounts.value = response.online_accounts
-      if (!filterTouched) accountFilter.value = new Set(response.online_accounts)
+      if (!filterTouched) accountFilter.value = new Set(optionIds.value)
       nextCursor.value = response.next_cursor
       windowTruncated.value = false
       // REST 基线与已有行合并：同键 seq 大者胜（异步持久化窗口内 WS 行可能更新）。
@@ -549,27 +616,34 @@ export function createTdListStore<Row extends TdListRow>(
       )
       rebuildMaxSeq()
     } catch (e) {
-      if (disposed) return
+      if (disposed || epoch !== scopeEpoch) return
       error.value = e instanceof Error ? e.message : String(e)
       // 交易库不可读之外的失败同样按退避重试（dzweb 重启/网络抖动）
       scheduleRetry()
     } finally {
-      loading.value = false
-      initialized.value = true
+      // 旧代次的 finally 不得把新作用域的 loading 关掉（否则 UI 提前显示「加载完」）
+      if (!disposed && epoch === scopeEpoch) {
+        loading.value = false
+        initialized.value = true
+      }
     }
   }
 
   /** 拉下一页（游标分页，禁 OFFSET；契约 rest §2.9.2） */
   async function loadMore(): Promise<void> {
     if (disposed || loading.value || loadingMore.value || !nextCursor.value) return
+    const epoch = scopeEpoch
+    const date = scope?.value.date ?? null
     loadingMore.value = true
     try {
       const response = await fetch({
         limit: TD_LIST_PAGE_SIZE,
         cursor: nextCursor.value,
+        ...(date ? { date } : {}),
         accounts: accountsParam(),
       })
-      if (disposed) return
+      // 作用域已重置（切日期/切账户）或已卸载：旧游标的响应不得写回（#737）
+      if (disposed || epoch !== scopeEpoch) return
       if (response.available === false) {
         available.value = false
         degradedReason.value = response.reason
@@ -582,15 +656,15 @@ export function createTdListStore<Row extends TdListRow>(
       marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
       onlineAccounts.value = response.online_accounts
-      if (!filterTouched) accountFilter.value = new Set(response.online_accounts)
+      if (!filterTouched) accountFilter.value = new Set(optionIds.value)
       nextCursor.value = response.next_cursor
       rows.value = mergeTdRows(rows.value, response.items, capacity, keyOf)
       rebuildMaxSeq()
     } catch (e) {
-      if (disposed) return
+      if (disposed || epoch !== scopeEpoch) return
       error.value = e instanceof Error ? e.message : String(e)
     } finally {
-      loadingMore.value = false
+      if (!disposed && epoch === scopeEpoch) loadingMore.value = false
     }
   }
 
@@ -704,6 +778,8 @@ export function createTdListStore<Row extends TdListRow>(
    * 避免逐条事件触发重渲染。
    */
   function applyRowEvent(row: Row): void {
+    // 历史直查实例不接 WS（eventType 缺省，#737）：即使全局分发误投也绝不改列表
+    if (eventType === undefined) return
     if (disposed || !isValidEventRow(row)) return
     pendingRows.push(row)
     if (batchHandle === null) {
@@ -726,6 +802,8 @@ export function createTdListStore<Row extends TdListRow>(
    * 页面未打开时不做任何请求（store 是单例，无视图时不该产生流量）。
    */
   function applyRecent(payload: TdRecentLike | undefined): void {
+    // 历史直查实例不消费 `td_recent`（eventType 缺省，#737）
+    if (eventType === undefined) return
     if (disposed || !initialized.value) return
     if (!Array.isArray(payload?.events)) return
     // 先合并补发事件（同一合并规则），再重拉基线——基线到达后按同键 seq 大者胜，补发的
@@ -756,7 +834,20 @@ export function createTdListStore<Row extends TdListRow>(
   /** 恢复默认全选（筛选面板「全选」） */
   async function selectAllAccounts(): Promise<void> {
     filterTouched = false
-    accountFilter.value = new Set(onlineAccounts.value)
+    accountFilter.value = new Set(optionIds.value)
+    await resetAndReload()
+  }
+
+  /**
+   * 设置查询作用域（#737）：写 scope 后默认「丢弃游标从首页重拉」。
+   *
+   * - `reload:false` 只改作用域、不发请求（调用方随后自行 `init()` 的场景）；
+   * - 未传 scope 的实时 store 调用它是 no-op（不改变实时行为）。
+   */
+  async function setScope(next: TdListScope, opts: { reload?: boolean } = {}): Promise<void> {
+    if (!scope) return
+    scope.value = { ...next }
+    if (opts.reload === false) return
     await resetAndReload()
   }
 
@@ -820,7 +911,10 @@ export function createTdListStore<Row extends TdListRow>(
     newCount,
     allAccountsSelected,
     effectiveAccounts,
+    accountOptions,
+    queryDate,
     isEmpty,
+    setScope,
     init,
     resetAndReload,
     applyRowEvent,

@@ -28,7 +28,7 @@ function tabStore(overrides: Partial<TdListTabStore> = {}): TdListTabStore & {
 } {
   const store = {
     tradingDay: '20260808',
-    onlineAccounts: ['acc_a', 'acc_b'],
+    accountOptions: ['acc_a', 'acc_b'],
     accountFilter: new Set(['acc_a', 'acc_b']),
     loading: false,
     allAccountsSelected: true,
@@ -48,7 +48,7 @@ function tabStore(overrides: Partial<TdListTabStore> = {}): TdListTabStore & {
 describe('tdListTab · 账户筛选文案（契约 rest §2.9.2：空筛选 = 全部在线账户）', () => {
   it('无在线账户 → 账户 0（不说「全部」以免暗示有数据）', () => {
     expect(tdListFilterLabel(tabStore({
-      onlineAccounts: [], effectiveAccounts: [], accountFilter: new Set(), allAccountsSelected: true,
+      accountOptions: [], effectiveAccounts: [], accountFilter: new Set(), allAccountsSelected: true,
     }))).toBe('账户 0')
   })
 
@@ -74,22 +74,22 @@ describe('tdListTab · 账户筛选文案（契约 rest §2.9.2：空筛选 = �
 })
 
 describe('tdListTab · 账户选项与选中态（契约 webui-ws §5 第 11 条）', () => {
-  it('选项 = 在线集合排序（未排序的信封顺序不外泄到 UI）', () => {
-    expect(tdListAccountOptions(tabStore({ onlineAccounts: ['acc_c', 'acc_a', 'acc_b'] })))
+  it('选项 = 账户选项全集排序（未排序的顺序不外泄到 UI）', () => {
+    expect(tdListAccountOptions(tabStore({ accountOptions: ['acc_c', 'acc_a', 'acc_b'] })))
       .toEqual(['acc_a', 'acc_b', 'acc_c'])
   })
 
-  it('已下线账户不列：选项只取在线集合，不看 accountFilter', () => {
+  it('选项只取账户选项全集，不看 accountFilter', () => {
     // accountFilter 里残留 acc_gone，但在线集合已无它 → 不出现在选项里
     expect(tdListAccountOptions(tabStore({
-      onlineAccounts: ['acc_a'],
+      accountOptions: ['acc_a'],
       accountFilter: new Set(['acc_a', 'acc_gone']),
       allAccountsSelected: false,
       effectiveAccounts: ['acc_a'],
     }))).toEqual(['acc_a'])
   })
 
-  it('全选态下任何在线账户都显示为选中', () => {
+  it('全选态下任何账户都显示为选中', () => {
     const store = tabStore()
     expect(isTdListAccountSelected(store, 'acc_a')).toBe(true)
     expect(isTdListAccountSelected(store, 'acc_b')).toBe(true)
@@ -109,7 +109,7 @@ describe('tdListTab · 账户选项与选中态（契约 webui-ws §5 第 11 条
 describe('tdListTab · 唯一生效账户禁用取消（契约 rest §2.9.2：空筛选 = 全部）', () => {
   it('唯一生效账户 → 禁用取消（true）', () => {
     const store = tabStore({
-      onlineAccounts: ['acc_a'],
+      accountOptions: ['acc_a'],
       accountFilter: new Set(['acc_a']),
       allAccountsSelected: true,
       effectiveAccounts: ['acc_a'],
@@ -160,7 +160,7 @@ describe('tdListTab · 切换账户（不允许取消最后一个）', () => {
 
   it('取消最后一个账户 → 不发请求（空筛选在契约里 = 全部，会看到更多数据）', () => {
     const store = tabStore({
-      onlineAccounts: ['acc_a'],
+      accountOptions: ['acc_a'],
       accountFilter: new Set(['acc_a']),
       allAccountsSelected: false,
       effectiveAccounts: ['acc_a'],

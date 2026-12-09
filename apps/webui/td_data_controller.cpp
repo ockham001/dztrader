@@ -281,7 +281,7 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
                                   std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与持仓端点同型（唯一真相源是契约 §2.9），差异只在查询对象：资金**不分页**，
-    // `limit`/`cursor` 被忽略（契约 §2.9.2），因此这里没有 400 路径——只有可用/降级 200。
+    // `limit`/`cursor` 被忽略（契约 §2.9.2），只有非法 `date` 是请求错误（400）。
     if (!trading_accounts_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
         // （契约 rest §2.9.8：读端点不上 5xx）。
@@ -291,9 +291,14 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
     }
     const auto params = TdTradingAccountsQuery::parse(
         [&req](std::string_view key) { return req->getParameter(std::string(key)); });
-    callback(
-        json_response(drogon::k200OK, trading_accounts_->execute(params, domain_->online_accounts(),
-                                                                 domain_->current_trading_day())));
+    if (!params.has_value()) {
+        // 非法 `date`（契约 rest §2.9.2）：与 limit/cursor 同档的请求错误。
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    callback(json_response(drogon::k200OK,
+                           trading_accounts_->execute(*params, domain_->online_accounts(),
+                                                      domain_->current_trading_day())));
 }
 
 void TdCtrl::get_stats(const drogon::HttpRequestPtr& req,
@@ -383,6 +388,40 @@ void TdCtrl::get_risk_stats(const drogon::HttpRequestPtr& req,
                             {"online_accounts", online},
                             {"accounts", std::move(accounts)},
                             {"totals", std::move(totals_json)}}));
+}
+
+// 契约 rest §2.9.16：历史直查辅助端点——有数据的交易日列表（降序）。
+void TdCtrl::get_history_days(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 认证由 JWT advice 处理；任意已认证用户可读（契约 rest §2.9.1/§2.9.16）。
+    // 无参数：本端点忽略全部 query 参数（传了也不 400）。req 只用于保持 handler 签名。
+    (void)req;
+    if (!orders_) {
+        // 交易库路径来源来自委托查询对象（`TdOrdersQuery::db_paths()`）：未装配 → 降级而非
+        // 5xx（契约 rest §2.9.8 精神）。
+        SPDLOG_WARN("td history days query not wired");
+        callback(json_response(drogon::k200OK, td_degraded_body(kTdReasonQueryFailed)));
+        return;
+    }
+    const std::optional<std::string> trading_day =
+        domain_ ? domain_->current_trading_day() : std::nullopt;
+    callback(json_response(drogon::k200OK,
+                           td_history_days_body(orders_->db_paths().trade, trading_day)));
+}
+
+// 契约 rest §2.9.16：历史直查辅助端点——交易库中出现过的账户（升序，带 deleted/展示名）。
+void TdCtrl::get_history_accounts(const drogon::HttpRequestPtr& req,
+                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    // 认证由 JWT advice 处理；任意已认证用户可读（契约 rest §2.9.1/§2.9.16）。
+    // 无参数：忽略全部 query 参数；降级语义见 `td_history_accounts_body`。
+    (void)req;
+    if (!orders_) {
+        SPDLOG_WARN("td history accounts query not wired");
+        callback(json_response(drogon::k200OK, td_degraded_body(kTdReasonQueryFailed)));
+        return;
+    }
+    callback(json_response(drogon::k200OK,
+                           td_history_accounts_body(orders_->db_paths().trade, registry_.get())));
 }
 
 // 契约 rest §2.9.11：资金手动刷新（写端点，fire-and-forget）。

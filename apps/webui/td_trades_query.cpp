@@ -85,17 +85,30 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     const Params& params,
     const std::vector<std::string>& online_accounts,
     const std::optional<std::string>& trading_day) const {
-    // 账户范围 = 请求过滤 ∩ 在线集合（缺省 = 全部在线；未知账户忽略）。
-    std::vector<std::string> scope_accounts = td_scope_accounts(params.accounts, online_accounts);
+    // 历史模式（请求带 `date`，契约 rest §2.9.1/§2.9.2、两新端点见 §2.9.16）：按该交易日
+    // 直查交易库，**不与在线集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
+    const bool history = params.date.has_value();
+    // 账户范围 = 实时：请求过滤 ∩ 在线集合；历史：请求过滤本身（空 = 不限账户，
+    // 非空 = 只按这些账户过滤——未知账户自然无行，不报错，契约 rest §2.9.1/§2.9.2）。
+    std::vector<std::string> scope_accounts;
+    if (history) {
+        scope_accounts = params.accounts;
+    } else {
+        scope_accounts = td_scope_accounts(params.accounts, online_accounts);
+    }
 
-    nlohmann::json body = td_list_envelope(trading_day, online_accounts);
+    // 信封：历史模式 `trading_day` = 请求的 date；`online_accounts` 仍是实时在线集合。
+    nlohmann::json body = td_list_envelope(history ? params.date : trading_day, online_accounts);
 
-    // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 当前交易日。任一项变化都必须从
-    // 首页重拉。校验在「空列表」早退之前——作用域不符/非法游标一律 400，不静默返回空页。
-    const std::optional<uint64_t> scope = trading_day.has_value()
-                                              ? std::optional<uint64_t>(td_cursor_scope(
-                                                    kTradesEndpoint, params.accounts, *trading_day))
-                                              : std::nullopt;
+    // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 端点日期口径。历史模式 token 带
+    // `h\x1f` 前缀，实时模式仍是当前交易日文本 → 跨模式 / 跨日期游标一律 400。校验在
+    // 「空列表」早退之前——作用域不符 / 非法游标不静默返回空页。
+    const std::optional<uint64_t> scope =
+        history ? std::optional<uint64_t>(td_cursor_scope(kTradesEndpoint, params.accounts,
+                                                          td_history_scope_token(*params.date)))
+                : (trading_day.has_value() ? std::optional<uint64_t>(td_cursor_scope(
+                                                 kTradesEndpoint, params.accounts, *trading_day))
+                                           : std::nullopt);
     std::optional<TradesCursor> cursor;
     if (!params.cursor.empty()) {
         if (!scope.has_value()) {
@@ -112,8 +125,9 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
     }
 
     // 无在线账户 / 无当前交易日：空列表语义（不是错误）。但仍需探测交易库可用性——
-    // 「库不可读」与「今天没数据」是不同事实（契约 rest §2.9.8）。
-    if (!scope.has_value() || scope_accounts.empty()) {
+    // 「库不可读」与「今天没数据」是不同事实（契约 rest §2.9.8）。历史模式无此早退：
+    // 即使无在线账户也要查库。
+    if (!history && (!scope.has_value() || scope_accounts.empty())) {
         return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
     }
 
@@ -131,11 +145,15 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         " t.instrument_id, t.exchange_id, t.direction, t.position_effect, t.price,"
         " t.volume, t.time, t.seq"
         " FROM trades t"
-        " WHERE t.date = ? AND t.account_id IN (";
-    for (size_t i = 0; i < scope_accounts.size(); ++i) {
-        sql += i == 0 ? "?" : ",?";
+        " WHERE t.date = ?";
+    if (!scope_accounts.empty()) {
+        // 实时模式恒非空（上面已早退）；历史模式空 = 该日全部账户（含已删除）。
+        sql += " AND t.account_id IN (";
+        for (size_t i = 0; i < scope_accounts.size(); ++i) {
+            sql += i == 0 ? "?" : ",?";
+        }
+        sql += ")";
     }
-    sql += ")";
     const std::string anchor_sql = td_time_anchor_sql("t");
     if (cursor.has_value()) {
         // 游标坐标 = 与 sort_key 同源的 (时间锚, account_id, exchange_id, trade_id) 降序元组，
@@ -158,9 +176,11 @@ std::optional<nlohmann::json> TdTradesQuery::execute(
         return td_degraded_body(td_sqlite_error_reason(code));
     }
 
-    // 绑定顺序 = SQL 出现顺序：交易日、账户集合、游标坐标（时间锚 ×2 + 三业务键）。
+    // 绑定顺序 = SQL 出现顺序：交易日（历史模式 = 请求 date）、账户集合（历史模式可空）、
+    // 游标坐标（时间锚 ×2 + 三业务键）。
     int bind_index = 1;
-    sqlite3_bind_text(stmt, bind_index++, trading_day->c_str(), -1, SQLITE_TRANSIENT);
+    const std::string& day_text = history ? *params.date : *trading_day;
+    sqlite3_bind_text(stmt, bind_index++, day_text.c_str(), -1, SQLITE_TRANSIENT);
     for (const auto& account : scope_accounts) {
         sqlite3_bind_text(stmt, bind_index++, account.c_str(), -1, SQLITE_TRANSIENT);
     }

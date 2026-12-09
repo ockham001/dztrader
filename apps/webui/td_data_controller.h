@@ -13,6 +13,7 @@
 #include "repository.h"
 #include "td_account_registry.h"
 #include "td_domain_service.h"
+#include "td_history_query.h"
 #include "td_orders_query.h"
 #include "td_positions_query.h"
 #include "td_trading_accounts_query.h"
@@ -46,6 +47,10 @@ namespace dztrader::webui {
 /// ADR 0043 禁止的是保留委托/成交等**记录镜像**；计数器是允许持有的状态（ADR 0070
 /// 决策 3：合规计数按报文数、与 §2.9.5 的父单计数器并存），而 `td_status` 镜像是既有
 /// WS 状态通道（契约 td-status §3），不是新增记录镜像。
+///
+/// 历史直查辅助端点（契约 rest §2.9.16）：`GET /api/td/history/days`（交易库中有数据的交易日，
+/// 降序）与 `GET /api/td/history/accounts`（交易库中出现过的账户，升序，带 `deleted` /
+/// 展示名）。二者纯只读、无请求参数、不依赖在线集合与行情库，供交易数据页的历史视图使用。
 ///
 /// 写端点：`POST /api/td/trading_accounts/{account_id}/refresh`（§2.9.11，任意已认证用户）
 /// 读注册表 + 进程镜像做预检，再经 `ShmWriter` 写 `DZ_FRAME_TD_REFRESH_REQ`（fire-and-forget）；
@@ -105,6 +110,8 @@ public:
     ADD_METHOD_TO(TdCtrl::get_trading_accounts, "/api/td/trading_accounts", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_stats, "/api/td/stats", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_risk_stats, "/api/td/risk/stats", drogon::Get);
+    ADD_METHOD_TO(TdCtrl::get_history_days, "/api/td/history/days", drogon::Get);
+    ADD_METHOD_TO(TdCtrl::get_history_accounts, "/api/td/history/accounts", drogon::Get);
     ADD_METHOD_TO(TdCtrl::refresh_trading_account,
                   "/api/td/trading_accounts/{1}/refresh",
                   drogon::Post);
@@ -132,10 +139,11 @@ public:
     void get_positions(const drogon::HttpRequestPtr& req,
                        std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
-    /// GET `/api/td/trading_accounts`：**只接受 `accounts`**（`limit`/`cursor` 被忽略，
-    /// 契约 §2.9.2：资金不分页、`next_cursor` 恒 null）；账户范围 = 在线（Ready）账户
-    /// （ADR 0079 决策 2），按各账户锚点日取行，无记录账户返回 `has_data:false` 占位行
-    /// （契约 §2.9.4）。该端点没有 400 参数错误；可用/降级 → 200（契约 §2.9.8）。
+    /// GET `/api/td/trading_accounts`：**只接受 `accounts` 与可选 `date`**（`limit`/`cursor`
+    /// 被忽略，契约 §2.9.2：资金不分页、`next_cursor` 恒 null）；缺省 `date` 时账户范围 =
+    /// 在线（Ready）账户（ADR 0079 决策 2），按各账户锚点日取行，无记录账户返回
+    /// `has_data:false` 占位行（契约 §2.9.4）；指定 `date` 时按该交易日直查、不与在线集合
+    /// 求交、只返回该日有行的账户。参数非法（含 `date`）→ 400；可用/降级 → 200（§2.9.8）。
     void get_trading_accounts(const drogon::HttpRequestPtr& req,
                               std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
@@ -160,6 +168,22 @@ public:
     /// 未装配 domain / status_domain → 200 `{"available":false,"reason":"not_ready"}`。
     void get_risk_stats(const drogon::HttpRequestPtr& req,
                         std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
+    /// GET `/api/td/history/days`（契约 rest §2.9.16）：交易库中有数据的交易日列表（降序）。
+    ///
+    /// 无请求参数、不读行情库、不走 WS；`trading_day` = 当前交易日（§2.9.1，无在线账户 null）。
+    /// 交易库不可读 → 200 降级（§2.9.8 五码）；库可读但无数据 → `available:true` + 空数组。
+    /// 装配缺失（`orders_` 未注入，交易库路径来源缺失）→ 200 `query_failed` 降级，不 5xx。
+    void get_history_days(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
+    /// GET `/api/td/history/accounts`（契约 rest §2.9.16）：交易库中出现过的账户（升序），
+    /// 带 `deleted`（不在账户注册表 = 已删除）与展示名（注册表有则给、无则空串由前端回落）。
+    ///
+    /// 降级：交易库不可读 → §2.9.8 五码；注册表未装配 / 不可用 → `no_gateway_snapshot`
+    /// （此时 `deleted` 不可信，不伪造空数组或 `deleted:false`）。
+    void get_history_accounts(const drogon::HttpRequestPtr& req,
+                              std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// POST `/api/td/trading_accounts/{account_id}/refresh`（契约 rest §2.9.11）：
     /// 手动刷新单账户资金快照（任意已认证用户，非 admin）→ `DZ_FRAME_TD_REFRESH_REQ`。

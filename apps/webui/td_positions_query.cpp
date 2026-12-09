@@ -114,22 +114,33 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     const Params& params,
     const std::vector<std::string>& online_accounts,
     const std::optional<std::string>& trading_day) const {
-    // 信封：持仓端点的 trading_day 是「列表作用域的当前交易日」，与委托/成交同义
-    // （契约 rest §2.9.2）。持仓行自己的 date 是各账户锚点日（§2.9.4），两者不同。
-    nlohmann::json body = td_list_envelope(trading_day, online_accounts);
+    // 历史模式（请求带 `date`，契约 rest §2.9.1/§2.9.2）：按**请求日**直查交易库，
+    // **不套用锚点日、不与在线集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
+    const bool history = params.date.has_value();
 
-    // 账户范围 = 请求过滤 ∩ 在线集合（缺省 = 全部在线；未知 / 离线账户忽略）——与委托/
-    // 成交同一实现，持仓不另立口径（ADR 0079 决策 2：仪表盘是实时视图，只显示在线账户；
-    // 离线账户的历史持仓由交易数据页按交易日直查，不走本端点）。
-    const std::vector<std::string> scope_accounts =
-        td_scope_accounts(params.accounts, online_accounts);
+    // 信封：历史模式 `trading_day` = 请求的 date；`online_accounts` 仍是实时在线集合。
+    // 持仓行自己的 date 在历史模式 = 请求日（§2.9.4），不是锚点日。
+    nlohmann::json body = td_list_envelope(history ? params.date : trading_day, online_accounts);
 
-    // 锚点日（ADR 0046：positions / trading_accounts 两张快照表 MAX(date)）。无在线账户时
-    // 锚点集合必为空（无账户可查），因此不必开库；否则先开只读连接取锚点日——它同时是
-    // 游标作用域的输入（见下）。
+    // 账户范围：实时 = 请求过滤 ∩ 在线集合（ADR 0079 决策 2）；历史 = 请求过滤本身
+    // （空 = 该日全部账户，含已删除；非空 = 只按这些账户过滤）。
+    std::vector<std::string> scope_accounts;
+    if (history) {
+        scope_accounts = params.accounts;
+    } else {
+        scope_accounts = td_scope_accounts(params.accounts, online_accounts);
+    }
+
+    // 锚点日（ADR 0046）只服务实时路径；历史模式不取锚点日（否则查旧日会被「最近一次
+    // 成功查询日」覆盖）。历史模式即使无在线账户也必须开库查。
     std::map<std::string, std::string> anchors;
     std::optional<TdReadConnection> conn;
-    if (!scope_accounts.empty()) {
+    if (history) {
+        conn.emplace(TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_));
+        if (!conn->connected()) {
+            return td_degraded_body(conn->reason());
+        }
+    } else if (!scope_accounts.empty()) {
         // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，与统计重算共用。
         conn.emplace(TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_));
         if (!conn->connected()) {
@@ -142,10 +153,11 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         }
     }
 
-    // 游标作用域（契约 rest §2.9.2）：端点 + accounts + 各账户锚点日集合。校验在「空列表」
-    // 早退之前，且空 / 非空两条路径共用同一份实现（无在线账户时锚点集合为空，作用域同样
-    // 可确定）——作用域不符/非法游标一律 400，不静默返回空页。
-    const std::string scope_token = anchor_scope_token(anchors, scope_accounts);
+    // 游标作用域（契约 rest §2.9.2）：实时 = 端点 + accounts + 各账户锚点日集合；
+    // 历史 = 端点 + accounts + `td_history_scope_token(date)`。校验在「空列表」早退之前，
+    // 且空 / 非空两条路径共用同一份实现——作用域不符/非法游标一律 400，不静默返回空页。
+    const std::string scope_token = history ? td_history_scope_token(*params.date)
+                                            : anchor_scope_token(anchors, scope_accounts);
     const uint64_t scope = td_cursor_scope(kPositionsEndpoint, params.accounts, scope_token);
     std::optional<PositionsCursor> cursor;
     if (!params.cursor.empty()) {
@@ -160,39 +172,56 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     }
 
     // 无在线账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
-    // 「没有数据」是不同事实（契约 rest §2.9.8）。
-    if (scope_accounts.empty()) {
+    // 「没有数据」是不同事实（契约 rest §2.9.8）。仅实时路径有该早退。
+    if (!history && scope_accounts.empty()) {
         return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
     }
 
-    // 无锚点日：空列表语义（不是错误）。
-    if (anchors.empty()) {
+    // 无锚点日：空列表语义（不是错误）——仅实时路径（历史模式不取锚点日）。
+    if (!history && anchors.empty()) {
         body["items"] = nlohmann::json::array();
         return body;
     }
 
     sqlite3* db = conn->handle();
 
-    // 主查询：按账户逐个锚点日取行（行 `date` 必须等于该账户自己的锚点日）。
+    // 锚点对条件（实时路径；历史模式用请求日直接过滤 `date`）。
+    TdAnchorPairs anchor_pairs;
+    if (!history) {
+        anchor_pairs = td_anchor_pairs(scope_accounts, anchors, "p.");
+        if (anchor_pairs.empty()) {
+            body["items"] = nlohmann::json::array();
+            return body;
+        }
+    }
+
+    // 主查询：实时按账户逐个锚点日取行，历史按请求日取行。
     // 交易库内完成分页，**不 JOIN 合约表**（ADR 0073 决策 5 的两段式第 1 段）；
     // `volume > 0` 在 SQL 过滤（契约 §2.9.1 空语义）。
     // 锚点日条件与绑定由 `td_anchor_pairs` 生成（与资金端点共用，避免同形实现两处维护）。
-    const TdAnchorPairs anchor_pairs = td_anchor_pairs(scope_accounts, anchors, "p.");
-    if (anchor_pairs.empty()) {
-        body["items"] = nlohmann::json::array();
-        return body;
-    }
     std::string sql =
         "SELECT p.account_id, p.date, p.instrument_id, p.exchange_id, p.direction,"
         " p.volume, p.frozen_volume, p.today_volume, p.yd_volume, p.price, p.seq"
         " FROM positions p"
-        " WHERE p.volume > 0 AND p.account_id IN (";
-    for (size_t i = 0; i < scope_accounts.size(); ++i) {
-        sql += i == 0 ? "?" : ",?";
+        " WHERE p.volume > 0";
+    if (history) {
+        sql += " AND p.date = ?";
+        if (!scope_accounts.empty()) {
+            sql += " AND p.account_id IN (";
+            for (size_t i = 0; i < scope_accounts.size(); ++i) {
+                sql += i == 0 ? "?" : ",?";
+            }
+            sql += ")";
+        }
+    } else {
+        sql += " AND p.account_id IN (";
+        for (size_t i = 0; i < scope_accounts.size(); ++i) {
+            sql += i == 0 ? "?" : ",?";
+        }
+        sql += ") AND (";
+        sql += anchor_pairs.sql;
+        sql += ")";
     }
-    sql += ") AND (";
-    sql += anchor_pairs.sql;
-    sql += ")";
     if (cursor.has_value()) {
         // 游标坐标 = (account_id, instrument_id, direction) 升序元组，下一页取「更大」的行
         // （严格大于）。禁用 OFFSET（契约 rest §2.9.2）。
@@ -210,12 +239,18 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         return td_degraded_body(td_sqlite_error_reason(code));
     }
 
-    // 绑定顺序 = SQL 出现顺序：账户集合、各账户锚点日对、游标坐标、limit+1。
+    // 绑定顺序 = SQL 出现顺序：历史模式 = 请求日、账户集合；实时模式 = 账户集合、
+    // 各账户锚点日对；之后共用游标坐标、limit+1。
     int bind_index = 1;
+    if (history) {
+        sqlite3_bind_text(stmt, bind_index++, params.date->c_str(), -1, SQLITE_TRANSIENT);
+    }
     for (const auto& account : scope_accounts) {
         sqlite3_bind_text(stmt, bind_index++, account.c_str(), -1, SQLITE_TRANSIENT);
     }
-    bind_index = td_bind_anchor_pairs(stmt, anchor_pairs, bind_index);
+    if (!history) {
+        bind_index = td_bind_anchor_pairs(stmt, anchor_pairs, bind_index);
+    }
     if (cursor.has_value()) {
         sqlite3_bind_text(stmt, bind_index++, cursor->account_id.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(stmt, bind_index++, cursor->account_id.c_str(), -1, SQLITE_TRANSIENT);

@@ -1,30 +1,48 @@
 <script setup lang="ts">
 /**
- * 委托 tab（#246；契约 rest §2.9、契约 webui-ws §2.5/§5，ADR 0043 决策 7）。
+ * 委托 tab（#246；#737 起为**历史直查**列表）。
  *
- * 展示职责全部在 `stores/tdOrders` 与 `composables/tdOrderView`（合并/精度/排序都是纯函数或
- * store 状态）；交互逻辑（筛选/视口/预取/气泡）与成交 tab 共用
- * `composables/tdListTab`——两份 tab 只有「哪一份 store、哪几列」的差别。
+ * 展示职责全部在组件局部的历史 store（`createTdListStore` 的实例，见下）与
+ * `composables/tdOrderView`（合并/精度/排序都是纯函数或 store 状态）；交互逻辑（筛选/视口/
+ * 预取/气泡）与成交 tab 共用 `composables/tdListTab`——两份 tab 只有「哪一份 store、哪几列」
+ * 的差别。
  *
- * 虚拟滚动：`RecycleScroller` 只渲染可视行（先例 LogViewerTab.vue），有界窗口 2000 行由 store 保证。
- * 精度：一律 `toFixed(price_decimals / avg_price_decimals)`，`avg_price === null` 显示占位破折号
- * （契约 webui-ws §5 第 12 条，禁止自行推断小数位）。
+ * ## 数据来源（#737，ADR 0079 决策 3/4/6）
+ *
+ * 委托与成交 tab 全部走 **REST 直查历史交易日**：本组件**不实例化实时 store
+ * （`stores/tdOrders`，只从它 import 窗口容量常量）、不注册任何 WS 订阅**。实时
+ * `td_order_report` / `td_trade_report` 只喂仪表盘（wsHandlers 不变）；即便全局分发误投，
+ * 本实例没有 `eventType`，`applyRowEvent` 也是 no-op。切换交易日 = 新查询作用域（丢游标从
+ * 首页重拉，请求代次守卫防旧响应串数据）。
  *
  * 撤单（#556）：行上双击 = 打开撤单对话框（票面「双击语义在同一页面内必须唯一」——本页的
  * **成交** tab 双击不做任何事，因为成交是既成事实）。双击不可键盘化，因此同时提供
  * `tabindex` + Enter 等效与行内可发现的「撤单」按钮。打开状态与目标行解析在
  * `composables/useOrderCancelDialog`——与仪表盘的委托面板**共用同一份语义**。
+ *
+ * ## 撤单安全门控（#737）
+ *
+ * 撤单与批量撤单只作用于**当前会话的真实委托**（批量撤单端点只有账户/合约条件，撤的是
+ * 会话内当前委托）。历史交易日的行只是库里的历史记录，**绝不可**在这里发起撤单——
+ * 因此行级入口与批量撤单区仅在「选中日期 == 当前交易日」时出现。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
-import { useTdOrdersStore } from '@/stores/tdOrders'
+import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { batchCancelSummaryText, useBatchCancel } from '@/composables/useBatchCancel'
 import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
+import {
+  createTdListStore,
+} from '@/composables/tdListStore'
+import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
+import type { TdHistoryAccountEntry } from '@/api/td'
+import { tdApi } from '@/api/td'
 import {
   formatTdAvgPrice,
   formatTdPrice,
@@ -46,7 +64,36 @@ import {
 import type { TdListColumn } from '@/composables/tdListTab'
 import type { TdOrderRow } from '@/types/api'
 
-const store = useTdOrdersStore()
+/**
+ * 页面下发的查询作用域与展示元信息（#737）：
+ * - `date`：选中交易日 YYYYMMDD（历史直查的查询作用域）；
+ * - `accountOptions`：该记录库中出现过的账户 id 全集（筛选选项来源，含已删除账户）；
+ * - `accountMeta`：账户元信息（展示名 + 已删除标记）；
+ * - `today`：当前交易日（null = 无在线账户）；撤单/批量撤单仅在这一天可用。
+ */
+const props = defineProps<{
+  date: string
+  accountOptions: string[]
+  accountMeta: TdHistoryAccountEntry[]
+  today: string | null
+}>()
+
+/**
+ * 历史列表实例（#737）：**组件局部**（不新建 store 文件、不进 `stores/**`）。
+ *
+ * - `eventType` 缺省 → 不消费任何 WS 事件（委托/成交 tab 全部 REST 直查）；
+ * - `scope` 注入交易日与账户选项全集 → 历史口径不与在线集合求交（可查已删除账户）；
+ * - `reactive()` 包一层让模板按 Pinia 形态自动解包 ref。
+ */
+const scope = ref<TdListScope>({ date: props.date, accounts: props.accountOptions })
+const store = reactive(createTdListStore<TdOrderRow>({
+  fetch: (query: TdListQuery) =>
+    tdApi.getOrders(query) as Promise<TdListResponse<TdOrderRow>>,
+  keyOf: row => row.order_id,
+  capacity: TD_ORDERS_WINDOW_CAPACITY,
+  scope,
+}))
+
 const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
 
 /**
@@ -56,9 +103,14 @@ const scroller = ref<RecycleScrollerExposed<TdOrderRow> | null>(null)
  * `canCancel` 由 composable 提供而**不在本组件另写一份**：票面要求两个页面的委托行行为
  * 一致，条件本身也是行为的一部分——两份 `computed(() => authStore.isAdmin)` 各写一遍，
  * 某天只改一处就出现「仪表盘能撤、交易数据页不能」的错位。
+ *
+ * #737 再叠加「选中日期 = 当前交易日」：历史日期的行是库里的历史记录，撤单入口在那里
+ * 只会对**今天的会话委托**生效（批量撤单更危险，它只看账户/合约条件）。
  */
 const cancelDialog = useOrderCancelDialog()
-const canCancel = cancelDialog.canCancel
+const canCancel = computed<boolean>(() => (
+  cancelDialog.canCancel.value && props.today !== null && props.date === props.today
+))
 
 /**
  * 账户展示名解析（ADR 0056 决策 9 / 契约 td-config §8）：模板里按 `account_id` 现查
@@ -68,16 +120,36 @@ const canCancel = cancelDialog.canCancel
  */
 const tdAccounts = useTdAccountsStore()
 
+/** 历史账户元信息索引（已删除账户的标灰/徽标与展示名回落用，见下） */
+const accountMetaById = computed<Map<string, TdHistoryAccountEntry>>(
+  () => new Map(props.accountMeta.map(entry => [entry.account_id, entry])),
+)
+
+/** 账户是否已删除（不在账户注册表 = 已删除；历史行仍可查询） */
+function isDeletedAccount(account: string): boolean {
+  return accountMetaById.value.get(account)?.deleted === true
+}
+
+/**
+ * 账户展示名（#737 历史口径）：
+ * - 未删除账户优先注册表最新名字（改名即时生效，`displayName` 空名回落 id）；
+ * - 已删除账户注册表已无记录，回落历史端点给的 `account_name`（通常为空）→ `account_id`。
+ */
+function accountLabel(account: string): string {
+  if (!isDeletedAccount(account)) return tdAccounts.displayName(account)
+  return accountMetaById.value.get(account)?.account_name || account
+}
+
 /** 行高固定 36px：RecycleScroller 据此算可视窗口（列多、单行不可换行） */
 const ROW_HEIGHT = 36
 
 /** 账户筛选面板开合（面板本身常驻 DOM 会挤压表格宽度，默认收起） */
 const filterOpen = ref(false)
 
-/** 筛选面板里的账户选项（在线集合 + 已选但已下线的账户不列：契约 webui-ws §5 第 11 条） */
-const accountOptions = computed<string[]>(() => tdListAccountOptions(store))
+/** 筛选面板里的账户选项（历史账户全集排序；#737 注入集合，不再依赖信封 online_accounts） */
+const filterAccountOptions = computed<string[]>(() => tdListAccountOptions(store))
 
-/** 按钮文案（空筛选 = 契约缺省语义「全部在线账户」） */
+/** 按钮文案（空筛选 = 契约缺省语义「全部账户」） */
 const filterLabel = computed<string>(() => tdListFilterLabel(store))
 
 /** 账户是否被选中（未改过筛选时视为全选） */
@@ -208,27 +280,30 @@ const { running: batchCancelRunning, result: batchCancelResult, error: batchCanc
  * 批量撤单入口可用性。
  *
  * 契约要求范围**按条件**（账户 + 可选合约），而本页的两个条件来源是：
- * - 账户：当前账户筛选。未筛选（= 全部在线账户）时**不提供**批量撤单——那会一次撤掉所有
- *   在线账户的委托，误触代价过大，也不是留证物要求的形态（截图要按账户/按合约）。
+ * - 账户：当前账户筛选。未筛选（= 全部账户）时**不提供**批量撤单——那会一次撤掉所有
+ *   账户的委托，误触代价过大，也不是留证物要求的形态（截图要按账户/按合约）。
  * - 合约：本页没有合约筛选控件，因此批量撤单在合约维度退化为「该账户全部合约」。
  *   按合约撤由风控页（#587）承载，那里有明确的合约输入。
  *
- * 因此这里的可用条件 = 恰好选中一个账户。这比「按当前筛选里的 N 个账户逐个撤」更安全：
- * 后者会发出 N 次请求，任一次失败都会让「已受理几笔」变成一段难读的拼接。
+ * 因此这里的可用条件 = 恰好选中一个账户。取 `effectiveAccounts` 而不是 `accountFilter`：
+ * 切换交易日后旧筛选可能与新账户集无交集（退化为全选），此时绝不能凭残留的
+ * `accountFilter` 认为「筛成了单账户」而发出批量撤单（#737 历史口径）。
  */
 const batchCancelAccount = computed<string | null>(() => {
-  const selected = [...store.accountFilter]
+  if (store.allAccountsSelected) return null
+  const selected = store.effectiveAccounts
   return selected.length === 1 ? selected[0] : null
 })
 
 const batchCancelAvailable = computed<boolean>(() => (
-  !batchCancelRunning.value && batchCancelAccount.value !== null
+  canCancel.value && !batchCancelRunning.value && batchCancelAccount.value !== null
 ))
 
 const batchCancelTitle = computed<string>(() => {
+  if (!canCancel.value) return '历史交易日不提供批量撤单（只作用于当前会话的委托）'
   if (batchCancelRunning.value) return '批量撤单进行中'
   if (batchCancelAccount.value === null) {
-    return '先筛成单个账户（全选状态下不提供批量撤单：会一次撤掉所有在线账户的委托）'
+    return '先筛成单个账户（全选状态下不提供批量撤单：会一次撤掉所有账户的委托）'
   }
   return `批量撤单：撤掉账户 ${tdAccounts.displayName(batchCancelAccount.value)} 的全部可撤委托`
 })
@@ -242,6 +317,7 @@ async function openBatchCancel(): Promise<void> {
 }
 
 onMounted(() => {
+  // 挂载即按当前作用域拉首屏（页面在 ready 后才挂载本组件，props 已就位）
   void store.init()
 })
 
@@ -250,8 +326,19 @@ onUnmounted(() => {
   store.dispose()
 })
 
-// 筛选面板在无在线账户时没有内容可展示，自动收起（避免留一个空浮层）
-watch(accountOptions, options => {
+/**
+ * 交易日 / 历史账户集变化 = 新查询作用域（#737）：丢游标从首页重拉。
+ * 请求代次守卫在 store 内（旧响应不会覆盖新作用域）。
+ */
+watch(
+  () => [props.date, props.accountOptions] as const,
+  ([date, accounts]) => {
+    void store.setScope({ date, accounts }, { reload: true })
+  },
+)
+
+// 筛选面板在无账户时没有内容可展示，自动收起（避免留一个空浮层）
+watch(filterAccountOptions, options => {
   if (options.length === 0) filterOpen.value = false
 })
 </script>
@@ -261,8 +348,8 @@ watch(accountOptions, options => {
     <div class="td-orders__toolbar">
       <div class="td-orders__toolbar-left">
         <span class="td-orders__meta">
-          <template v-if="store.tradingDay">交易日 {{ store.tradingDay }}</template>
-          <template v-else>无在线交易账户</template>
+          <template v-if="date">交易日 {{ formatTradingDay(date) }}</template>
+          <template v-else>未选择交易日</template>
           <template v-if="store.rows.length > 0"> · 显示 {{ store.rows.length }} 条</template>
         </span>
         <span v-if="store.loading" class="td-orders__loading">加载中...</span>
@@ -286,21 +373,30 @@ watch(accountOptions, options => {
                 @click="selectAll"
               >全选</button>
             </div>
-            <p v-if="accountOptions.length === 0" class="td-orders__filter-empty">暂无在线账户</p>
+            <p v-if="filterAccountOptions.length === 0" class="td-orders__filter-empty">暂无历史账户</p>
             <div v-else data-test="td-account-filter" class="td-orders__filter-list">
-              <label v-for="account in accountOptions" :key="account" class="ds-check">
+              <label v-for="account in filterAccountOptions" :key="account" class="ds-check">
                 <input
                   type="checkbox"
                   :checked="isAccountSelected(account)"
                   :disabled="isLastSelectedAccount(account)"
-                  :aria-label="`筛选账户 ${tdAccounts.displayName(account)}`"
+                  :aria-label="isDeletedAccount(account)
+                    ? `筛选账户 ${accountLabel(account)}（已删除）`
+                    : `筛选账户 ${accountLabel(account)}`"
                   :title="isLastSelectedAccount(account)
                     ? `至少保留一个账户；要显示全部请用「全选」（账户 ID ${account}）`
                     : account"
                   @change="toggleAccount(account)"
                 >
                 <span class="ds-check__box"></span>
-                <span class="td-orders__filter-label">{{ tdAccounts.displayName(account) }}</span>
+                <span
+                  class="td-orders__filter-label"
+                  :class="{ 'td-orders__filter-label--deleted': isDeletedAccount(account) }"
+                >{{ accountLabel(account) }}<span
+                  v-if="isDeletedAccount(account)"
+                  class="ds-tag td-orders__deleted-badge"
+                  data-test="td-account-deleted-badge"
+                >已删除</span></span>
               </label>
             </div>
           </div>
@@ -354,9 +450,10 @@ watch(accountOptions, options => {
 
     <!-- 批量撤单结果（合规 5.5.2 留证物要求「已受理 n 笔 / 已跳过 m 笔」）：
          这不是 toast，是**常驻**的结果区——验收方要能截图，而 toast 会自己消失。
-         `skipped` 必须标注为「已结束，无需撤」而不是失败：跳过是正常竞态（委托已成交/已撤）。 -->
+         `skipped` 必须标注为「已结束，无需撤」而不是失败：跳过是正常竞态（委托已成交/已撤）。
+         #737：历史交易日整块不渲染（撤单入口只在「选中日期 = 今天」出现）。 -->
     <div
-      v-if="batchCancelResult"
+      v-if="canCancel && batchCancelResult"
       class="td-orders__degraded"
       role="status"
       data-test="td-batch-cancel-result"
@@ -370,7 +467,7 @@ watch(accountOptions, options => {
       >关闭</button>
     </div>
     <div
-      v-if="batchCancelError"
+      v-if="canCancel && batchCancelError"
       class="td-orders__error"
       role="alert"
       data-test="td-batch-cancel-error"
@@ -392,12 +489,12 @@ watch(accountOptions, options => {
         <div v-else-if="store.isEmpty" class="td-orders__empty" data-test="td-orders-empty">
           <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
           <p class="ds-empty__title">
-            {{ store.onlineAccounts.length === 0 ? '无在线交易账户' : '当日暂无委托' }}
+            {{ store.accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无委托' }}
           </p>
           <p class="ds-empty__desc">
-            {{ store.onlineAccounts.length === 0
-              ? '交易账户登录后，委托记录将在此显示'
-              : '当前交易日还没有委托记录' }}
+            {{ store.accountOptions.length === 0
+              ? '交易库中没有该交易日的账户记录'
+              : '该交易日还没有委托记录' }}
           </p>
         </div>
         <RecycleScroller
@@ -548,6 +645,18 @@ watch(accountOptions, options => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 已删除账户（#737）：标灰但仍可勾选查询（历史数据必须可回看）。 */
+.td-orders__filter-label--deleted {
+  color: var(--text-tertiary);
+}
+
+.td-orders__deleted-badge {
+  margin-left: var(--spacer-4);
+  padding: 0 var(--spacer-4);
+  font-size: var(--body-xs-font-size);
+  color: var(--text-tertiary);
 }
 
 .td-orders__filter-empty {

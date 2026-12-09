@@ -6,21 +6,33 @@ import { __resetTdStatsSchedulerForTests } from '@/stores/tdStats'
 import { __resetTdBatchSchedulerForTests } from '@/stores/tdTrades'
 import { tdApi } from '@/api/td'
 
+// #737：交易数据页首先是**历史查询入口**——先拉「有数据的交易日」与「交易库中出现过的账户」，
+// 默认选最近一个交易日，再把 date/accountOptions 下发给两个 tab（tab 内部走 REST 直查）。
 // 子 tab 各自有独立测试（OrdersTab.spec.ts / TradesTab.spec.ts 覆盖各自列表），
-// 这里只验证页壳、统计条位置与 tab 切换。断言用面板的内联 display 而非 VTU 的 isVisible：
-// jsdom 无布局，isVisible 依赖 offsetWidth 回退，跨用例不稳定。
-//
-// #248 起成交面板是**真实组件**（不再是占位）：stub 掉只为隔离其 store/API 依赖，
-// 并额外断言「挂的是真实列表组件而不是占位文案」。
+// 这里只验证页壳 bootstrap、交易日选择器、统计条门控与 tab 结构。
+// 断言用面板的内联 display 而非 VTU 的 isVisible：jsdom 无布局，isVisible 依赖 offsetWidth
+// 回退，跨用例不稳定。
 const stubs = {
-  OrdersTab: { template: '<div class="orders-tab-stub">委托面板</div>' },
-  TradesTab: { template: '<div class="trades-tab-stub">成交面板</div>' },
+  OrdersTab: {
+    props: ['date', 'accountOptions', 'accountMeta', 'today'],
+    template: '<div class="orders-tab-stub" :data-date="date" :data-today="today">委托面板</div>',
+  },
+  TradesTab: {
+    props: ['date', 'accountOptions', 'accountMeta', 'today'],
+    template: '<div class="trades-tab-stub" :data-date="date" :data-today="today">成交面板</div>',
+  },
 }
 
-// 统计条挂载即拉 REST 基线（#247）：mock 掉 API，避免真实 fetch。
-// 页面同时拉账户注册表（委托/成交账户列的展示名来源，ADR 0056 决策 9）。
+// 统计条挂载即拉 REST 基线（#247）；页面同时拉历史端点与账户注册表（ADR 0056 决策 9）。
 vi.mock('@/api/td', () => ({
-  tdApi: { getStats: vi.fn(), getOrders: vi.fn(), getTrades: vi.fn(), listAccounts: vi.fn() },
+  tdApi: {
+    getStats: vi.fn(),
+    getOrders: vi.fn(),
+    getTrades: vi.fn(),
+    listAccounts: vi.fn(),
+    getHistoryDays: vi.fn(),
+    getHistoryAccounts: vi.fn(),
+  },
 }))
 
 /** 面板在当前 tab 下是否显示（v-show 以内联 display:none 隐藏） */
@@ -38,18 +50,51 @@ function childIndex(wrapper: ReturnType<typeof mount>, selector: string): number
   return [...root.children].indexOf(target as Element)
 }
 
-describe('TradingDataView（#246/#247/#248 交易数据页壳）', () => {
+/** 默认 mock：两个历史交易日（降序）+ 一个历史账户 + 当前交易日 = 最近一天 */
+function mockHistoryReady(): void {
+  vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
+    available: true,
+    trading_day: '20261009',
+    days: ['20261009', '20261008'],
+  })
+  vi.mocked(tdApi.getHistoryAccounts).mockResolvedValue({
+    available: true,
+    accounts: [
+      { account_id: 'acc_a', account_name: '主账户', deleted: false },
+      { account_id: 'acc_gone', account_name: '', deleted: true },
+    ],
+  })
+}
+
+/** 打开交易日下拉并点第 index 个选项（0 基，days 降序） */
+async function selectDay(wrapper: ReturnType<typeof mount>, index: number): Promise<void> {
+  await wrapper.find('#td-trading-day-select').trigger('click')
+  const items = wrapper.findAll('.ds-dropdown__item')
+  expect(items.length, '交易日选项数').toBeGreaterThan(index)
+  await items[index].trigger('click')
+  await flushPromises()
+}
+
+describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直查）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     __resetTdStatsSchedulerForTests()
     __resetTdBatchSchedulerForTests()
     vi.useFakeTimers()
     vi.resetAllMocks()
+    mockHistoryReady()
     vi.mocked(tdApi.getStats).mockResolvedValue({
       available: true as const,
-      trading_day: '20260808',
+      trading_day: '20261009',
       online_accounts: ['acc_a'],
       stats: { total_orders: 1240, total_volume: 2480, unfilled_orders: 12, unfilled_volume: 21 },
+    })
+    vi.mocked(tdApi.getTrades).mockResolvedValue({
+      available: true as const,
+      trading_day: '20261009',
+      online_accounts: ['acc_a'],
+      items: [],
+      next_cursor: null,
     })
     vi.mocked(tdApi.listAccounts).mockResolvedValue({ available: true, accounts: [] })
   })
@@ -59,54 +104,162 @@ describe('TradingDataView（#246/#247/#248 交易数据页壳）', () => {
     __resetTdBatchSchedulerForTests()
   })
 
-  it('挂载时拉账户注册表（委托/成交账户列的展示名来源之一，ADR 0056 决策 9）', async () => {
+  it('挂载时并行拉历史交易日、历史账户与账户注册表（ADR 0056 决策 9）', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
     await flushPromises()
 
+    expect(tdApi.getHistoryDays).toHaveBeenCalledTimes(1)
+    expect(tdApi.getHistoryAccounts).toHaveBeenCalledTimes(1)
     expect(tdApi.listAccounts).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 
-  it('渲染页头「交易数据」与委托/成交两个 tab', () => {
+  it('渲染页头「交易数据」与委托/成交两个 tab（默认选中委托）', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
 
     expect(wrapper.find('h1').text()).toBe('交易数据')
     expect(wrapper.find('[data-test="td-tab-orders"]').text()).toBe('委托')
     expect(wrapper.find('[data-test="td-tab-trades"]').text()).toBe('成交')
-    wrapper.unmount()
-  })
-
-  it('统计条存在且位于 tab 栏上方（spec：UI 在交易数据页显示统计条）', async () => {
-    const wrapper = mount(TradingDataView, { global: { stubs } })
-    await flushPromises()
-
-    expect(wrapper.find('[data-test="td-stats-bar"]').exists()).toBe(true)
-    expect(childIndex(wrapper, '[data-test="td-stats-bar"]'))
-      .toBeLessThan(childIndex(wrapper, '.ds-tabs'))
-    // 统计条是页级口径：切 tab 不重建（它在 tab 栏之外）
-    expect(wrapper.findAll('[data-test="td-stats-values"]')).toHaveLength(1)
-    wrapper.unmount()
-  })
-
-  it('默认选中「委托」tab，成交面板隐藏', () => {
-    const wrapper = mount(TradingDataView, { global: { stubs } })
-
     expect(wrapper.find('[data-test="td-tab-orders"]').classes()).toContain('is-active')
-    expect(wrapper.find('[data-test="td-tab-trades"]').classes()).not.toContain('is-active')
     expect(panelVisible(wrapper, '.orders-tab-stub')).toBe(true)
     expect(panelVisible(wrapper, '.trades-tab-stub')).toBe(false)
     wrapper.unmount()
   })
 
-  it('点击「成交」切到成交 tab（委托面板保留在 DOM 但隐藏）', async () => {
+  it('默认选中最近一个有数据的交易日（选择器显示 YYYY-MM-DD）', async () => {
     const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('.ds-dropdown__trigger-label').text()).toBe('2026-10-09')
+    expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261009')
+    wrapper.unmount()
+  })
+
+  it('统计条仅在「选中日期 = 当前交易日」时渲染，且位于 tab 栏上方', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    // 默认选中 days[0] = 当前交易日 → 统计条渲染
+    expect(wrapper.find('[data-test="td-stats-bar"]').exists()).toBe(true)
+    expect(childIndex(wrapper, '[data-test="td-stats-bar"]'))
+      .toBeLessThan(childIndex(wrapper, '.ds-tabs'))
+    // 统计条是页级口径：切 tab 不重建（它在 tab 栏之外）
+    expect(wrapper.findAll('[data-test="td-stats-values"]')).toHaveLength(1)
+
+    // 切到历史日 → 统计端点没有 date 参数（口径固定「当前交易日」），不得显示今日统计
+    await selectDay(wrapper, 1)
+    expect(wrapper.find('[data-test="td-stats-bar"]').exists()).toBe(false)
+    // 但列表照常渲染（历史日仍可查询）
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
+
+    // 切回当前交易日 → 统计条恢复
+    await selectDay(wrapper, 0)
+    expect(wrapper.find('[data-test="td-stats-bar"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('切换交易日：两个 tab 收到新 date 与历史账户集字符串（历史直查作用域下发）', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    await selectDay(wrapper, 1)
+
+    expect(wrapper.find('.orders-tab-stub').attributes('data-date')).toBe('20261008')
+    expect(wrapper.find('.trades-tab-stub').attributes('data-date')).toBe('20261008')
+    // 当前交易日（撤单门控基准日）不随选择变化
+    expect(wrapper.find('.orders-tab-stub').attributes('data-today')).toBe('20261009')
+    wrapper.unmount()
+  })
+
+  it('交易库可读但无历史交易日 → 页面空态，不挂 tab（没有可查询的作用域）', async () => {
+    vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
+      available: true,
+      trading_day: '20261009',
+      days: [],
+    })
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="td-history-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-trades"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('历史端点降级（available:false）→ 页面级降级提示 + 重试；重试成功后挂 tab', async () => {
+    vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
+      available: false,
+      reason: 'not_found',
+    })
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    const degraded = wrapper.find('[data-test="td-history-degraded"]')
+    expect(degraded.exists()).toBe(true)
+    expect(degraded.text()).toContain('交易库尚未建立')
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
+
+    // 重试：库恢复后可进入正常页
+    vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
+      available: true,
+      trading_day: '20261009',
+      days: ['20261009'],
+    })
+    await wrapper.find('[data-test="td-history-retry"]').trigger('click')
+    await flushPromises()
+
+    expect(tdApi.getHistoryDays).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="td-history-degraded"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('账户注册表未装配（no_gateway_snapshot）→ 整体降级，不伪造已删除标记', async () => {
+    vi.mocked(tdApi.getHistoryAccounts).mockResolvedValue({
+      available: false,
+      reason: 'no_gateway_snapshot',
+    })
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    const degraded = wrapper.find('[data-test="td-history-degraded"]')
+    expect(degraded.exists()).toBe(true)
+    expect(degraded.text()).toContain('账户注册表尚未就绪')
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('HTTP 失败 → 页面错误态 + 重试（与降级区分：请求没拿到结论）', async () => {
+    vi.mocked(tdApi.getHistoryDays).mockRejectedValue(new Error('network down'))
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
+
+    const error = wrapper.find('[data-test="td-history-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('network down')
+    expect(wrapper.find('[data-test="td-history-degraded"]').exists()).toBe(false)
+
+    vi.mocked(tdApi.getHistoryDays).mockResolvedValue({
+      available: true,
+      trading_day: '20261009',
+      days: ['20261009'],
+    })
+    await wrapper.find('[data-test="td-history-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-history-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-tab-orders"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('点击「成交」切到成交 tab（委托面板保留在 DOM 但隐藏，v-show 不销毁）', async () => {
+    const wrapper = mount(TradingDataView, { global: { stubs } })
+    await flushPromises()
 
     await wrapper.find('[data-test="td-tab-trades"]').trigger('click')
 
     expect(wrapper.find('[data-test="td-tab-trades"]').classes()).toContain('is-active')
-    expect(wrapper.find('[data-test="td-tab-orders"]').classes()).not.toContain('is-active')
     expect(panelVisible(wrapper, '.trades-tab-stub')).toBe(true)
-    // v-show：切换不销毁委托面板（保留滚动位置与 store 窗口，不重拉基线）
     expect(wrapper.find('.orders-tab-stub').exists()).toBe(true)
     expect(panelVisible(wrapper, '.orders-tab-stub')).toBe(false)
 
@@ -115,17 +268,10 @@ describe('TradingDataView（#246/#247/#248 交易数据页壳）', () => {
     wrapper.unmount()
   })
 
-  it('成交面板挂的是真实成交列表组件，不再是「后续版本提供」占位', async () => {
-    // 不 stub TradesTab：断言真实组件挂载（占位实现会有 td-trades-placeholder 标记与
-    // 「成交列表将在后续版本提供」文案；真实列表在无数据时给出「当日暂无成交」空态）。
-    vi.mocked(tdApi.getTrades).mockResolvedValue({
-      available: true as const,
-      trading_day: '20260808',
-      online_accounts: ['acc_a'],
-      items: [],
-      next_cursor: null,
-    })
+  it('成交面板挂的是真实成交列表组件（历史直查，不再有占位文案）', async () => {
+    // 不 stub TradesTab：断言真实组件挂载（真实列表在无数据时给出「该交易日暂无成交」空态）。
     const wrapper = mount(TradingDataView, { global: { stubs: { OrdersTab: stubs.OrdersTab } } })
+    await flushPromises()
 
     await wrapper.find('[data-test="td-tab-trades"]').trigger('click')
     await flushPromises()
@@ -133,8 +279,8 @@ describe('TradingDataView（#246/#247/#248 交易数据页壳）', () => {
     expect(wrapper.find('[data-test="td-trades-placeholder"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('成交列表将在后续版本提供')
     expect(wrapper.find('[data-test="td-trades-empty"]').exists()).toBe(true)
-    // 真实成交列表走成交端点，不误用委托端点
-    expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
+    // 真实成交列表按历史作用域（date + 历史账户集）直查成交端点，不误用委托端点
+    expect(tdApi.getTrades).toHaveBeenCalledWith({ limit: 200, date: '20261009', accounts: undefined })
     expect(tdApi.getOrders).not.toHaveBeenCalled()
     wrapper.unmount()
   })

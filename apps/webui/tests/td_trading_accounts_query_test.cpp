@@ -109,12 +109,16 @@ protected:
         };
     }
 
-    /// 执行查询（资金端点没有 400 路径：`parse` 恒定成功、`execute` 恒定返回响应体）。
+    /// 执行查询（非法 `date` 由 `parse` 拒绝 → 用例侧应先断言 parse；这里按成功路径执行）。
     nlohmann::json run(const std::map<std::string, std::string>& raw = {},
                        const std::vector<std::string>& online = {"ACC1"},
                        std::optional<std::string> day = std::string("20261009")) {
         const auto parsed = TdTradingAccountsQuery::parse(params(raw));
-        return query().execute(parsed, online, day);
+        if (!parsed.has_value()) {
+            ADD_FAILURE() << "unexpected parse failure (invalid date?)";
+            return nlohmann::json::object();
+        }
+        return query().execute(*parsed, online, day);
     }
 
     static const nlohmann::json& row_for(const nlohmann::json& body, const std::string& account) {
@@ -379,6 +383,76 @@ TEST_F(TdTradingAccountsQueryTest, DegradesWithQueryFailedWhenTableIsUnreadable)
     const auto body = run();
     EXPECT_FALSE(body["available"].get<bool>());
     EXPECT_EQ(body["reason"].get<std::string>(), "query_failed");
+}
+
+// ===== 历史直查：date 参数（契约 rest §2.9.1/§2.9.2）=====
+
+TEST_F(TdTradingAccountsQueryTest, ParseRejectsInvalidDateAndAcceptsOmittedOrEmptyDate) {
+    // 空串等价缺省（契约 §2.9.2）；非法日期 → nullopt（controller 回 400）。
+    for (const char* absent : {"", "   "}) {
+        const auto parsed = TdTradingAccountsQuery::parse(params({{"date", absent}}));
+        ASSERT_TRUE(parsed.has_value()) << absent;
+        EXPECT_FALSE(parsed->date.has_value()) << absent;
+    }
+    const auto valid =
+        TdTradingAccountsQuery::parse(params({{"date", " 20261008 "}, {"accounts", "ACC2,ACC1"}}));
+    ASSERT_TRUE(valid.has_value());
+    ASSERT_TRUE(valid->date.has_value());
+    EXPECT_EQ(*valid->date, "20261008");
+    EXPECT_EQ(valid->accounts, (std::vector<std::string>{"ACC1", "ACC2"}));
+    for (const char* bad : {"2026-11-03", "2026113", "20261301", "20261309", "abcd"}) {
+        EXPECT_FALSE(TdTradingAccountsQuery::parse(params({{"date", bad}})).has_value()) << bad;
+    }
+}
+
+TEST_F(TdTradingAccountsQueryTest, HistoricalDateReturnsOnlyAccountsWithRowsOnThatDay) {
+    create_db();
+    // ACC1 在该日有资金行；ACC2 该日无行（只在另一日有）；ACC3 离线但该日有行。
+    insert_account({.account_id = "ACC1", .date = "20261008", .seq = 3});
+    insert_account({.account_id = "ACC2", .date = "20261009", .seq = 4});
+    insert_account({.account_id = "ACC3", .date = "20261008", .seq = 5});
+
+    const auto body = run({{"date", "20261008"}}, /*online=*/{"ACC1", "ACC2"});
+    EXPECT_TRUE(body["available"].get<bool>());
+    // 历史模式信封 trading_day = 请求日。
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261008");
+    // 只有该日有行的账户，且**不生成 has_data:false 占位行**；离线/已删除账户照样返回。
+    std::vector<std::string> accounts;
+    for (const auto& row : body["items"]) {
+        accounts.push_back(row["account_id"].get<std::string>());
+        EXPECT_TRUE(row["has_data"].get<bool>());
+        EXPECT_EQ(row["date"].get<std::string>(), "20261008");
+    }
+    EXPECT_EQ(accounts, (std::vector<std::string>{"ACC1", "ACC3"}));
+}
+
+TEST_F(TdTradingAccountsQueryTest, HistoricalDateAccountsFilterDoesNotIntersectOnlineSet) {
+    create_db();
+    insert_account({.account_id = "ACC1", .date = "20261008", .seq = 3});
+    insert_account({.account_id = "ACC3", .date = "20261008", .seq = 5});
+
+    // accounts 过滤按请求参数本身生效（不与在线集合求交）：ACC3 不在线也能查。
+    const auto body = run({{"date", "20261008"}, {"accounts", "ACC3"}}, /*online=*/{"ACC1"});
+    ASSERT_EQ(body["items"].size(), 1U);
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC3");
+}
+
+TEST_F(TdTradingAccountsQueryTest, HistoricalEmptyDayReturnsAvailableEmptyItems) {
+    create_db();
+    insert_account({.account_id = "ACC1", .date = "20261009", .seq = 3});
+    const auto body = run({{"date", "20261007"}});
+    EXPECT_TRUE(body["available"].get<bool>());  // 不是降级
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261007");
+    EXPECT_TRUE(body["items"].is_array());
+    EXPECT_TRUE(body["items"].empty());
+    EXPECT_TRUE(body["next_cursor"].is_null());
+}
+
+TEST_F(TdTradingAccountsQueryTest, HistoricalModeDegradesWhenDatabaseMissing) {
+    // 未建库：历史模式也必须降级 rather than 空列表（契约 §2.9.8）。
+    const auto body = run({{"date", "20261008"}});
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "not_found");
 }
 
 }  // namespace

@@ -53,6 +53,23 @@ describe('tdApi 交易数据端点（契约 rest §2.9）', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/td/orders?limit=200')
   })
 
+  it('date 编码在 limit/cursor 之后、accounts 之前（#737 交易日查询）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getTrades({ limit: 200, cursor: 'c1', date: '20261008', accounts: [' acc_b ', '', 'acc_a'] })
+
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/trades?limit=200&cursor=c1&date=20261008&accounts=acc_b%2Cacc_a')
+  })
+
+  it('缺省 date 不拼该键（实时路径请求形状与 #737 前一致）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getOrders({ limit: 200 })
+
+    expect(fetchMock.mock.calls[0][0]).not.toContain('date=')
+  })
+
   it('getPositions 打 /api/td/positions（不是委托/成交端点）', async () => {
     const fetchMock = stubFetch()
 
@@ -87,6 +104,41 @@ describe('tdApi 交易数据端点（契约 rest §2.9）', () => {
 
     expect(fetchMock.mock.calls[0][0])
       .toBe('/api/td/trading_accounts?accounts=acc_b%2Cacc_a')
+  })
+})
+
+// 历史交易日端点（#737，契约 rest §2.9.16）：日期选择器与历史账户筛选项的数据源。
+describe('tdApi 历史交易日端点（#737 契约 rest §2.9.16）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function stubFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response('{}', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('getHistoryDays 打 /api/td/history/days（无 query 参数）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getHistoryDays()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/history/days')
+  })
+
+  it('getHistoryAccounts 打 /api/td/history/accounts（无 query 参数）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getHistoryAccounts()
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/history/accounts')
   })
 })
 
