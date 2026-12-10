@@ -230,7 +230,7 @@ const lastOrderId = ref<number | null>(null)
  * 消失，因此用**常驻行内文本**。回报本身的结果（拒单 / 超时）仍走 toast——那是事件而不是
  * 提交回执。下一次提交/换合约重置时清空（见 `watch(ticket.prefill)` 与提交失败分支）。
  */
-const submitResult = ref('')
+const submitResultText = ref('')
 
 let reportTimer: ReturnType<typeof setTimeout> | null = null
 let unsubscribeReport: (() => void) | null = null
@@ -295,7 +295,7 @@ async function submit(): Promise<void> {
     // （要拿去对账、报给柜台），瞬态 toast 会自己消失——
     // 面板 2026-12-01 验收时去掉的是「常驻状态行承载回报结果」，不是「不显示委托编号」；
     // 回报结果仍走 toast（拒单 / 超时是事件，不是提交回执）。
-    submitResult.value = `已提交，委托编号 ${response.order_id}`
+    submitResultText.value = `已提交，委托编号 ${response.order_id}`
     clearReportTimer()
     reportTimer = setTimeout(() => {
       reportTimer = null
@@ -305,7 +305,7 @@ async function submit(): Promise<void> {
       toast.warning(ORDER_TICKET_REPORT_TIMEOUT_TEXT)
     }, ORDER_TICKET_REPORT_TIMEOUT_MS)
   } catch (error) {
-    submitResult.value = ''
+    submitResultText.value = ''
     toast.error(orderTicketPlaceErrorText(error))
   } finally {
     submitting.value = false
@@ -321,7 +321,7 @@ watch(() => ticket.prefill.value, (incoming) => {
   touched.value = false
   pendingOrderId.value = null
   lastOrderId.value = null
-  submitResult.value = ''
+  submitResultText.value = ''
   earlyReports.clear()
   clearReportTimer()
 })
@@ -543,11 +543,11 @@ function onFormKeydown(event: KeyboardEvent): void {
     <!-- 提交结果行（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息，
          走常驻行内文本而不是瞬态 toast。回报结果（拒单 / 超时）仍走 toast。 -->
     <p
-      v-if="submitResult"
+      v-if="submitResultText"
       class="order-ticket__result"
       role="status"
       data-test="order-ticket-result"
-    >{{ submitResult }}</p>
+    >{{ submitResultText }}</p>
 
     <!-- 无二次确认：按钮文案本身就是这一单的动作摘要，颜色跟随买卖方向 -->
     <button

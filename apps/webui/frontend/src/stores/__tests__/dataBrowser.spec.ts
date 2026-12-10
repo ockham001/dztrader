@@ -592,7 +592,7 @@ describe('useDataBrowserStore #700 删除行', () => {
     expect(store.total).toBe(999)
     expect(store.scrollToRow).toBe(0)
     // 删除条数是常驻结果文案（ADR 0080 决策 4），不再走瞬态 toast
-    expect(store.deleteResult).toBe('已删除 1 行')
+    expect(store.deleteResultText).toBe('已删除 1 行')
     expect(useToastStore().items).toHaveLength(0)
   })
 
@@ -648,6 +648,21 @@ describe('useDataBrowserStore #700 删除行', () => {
     expect(store.scrollToRow).toBe(899)
   })
 
+  it('切换表时清除上一张表的删除结果文案（表作用域，不跨表残留）', async () => {
+    const store = useDataBrowserStore()
+    await store.init()
+    store.toggleRowSelection(store.rows[0].row!)
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValueOnce({ deleted: 2 })
+    vi.mocked(dataBrowserApi.rows).mockResolvedValue(availableRows(100, 0, 200))
+    await store.deleteSelectedRows(0)
+    expect(store.deleteResultText).toBe('已删除 2 行')
+
+    // 换表：上一张表的「已删除 N 行」不再成立，必须清（deleteError 出于同样理由也留到打开对话框时清）
+    await store.selectTable(TABLE_SESSIONS.name)
+    expect(store.selectedTableName).toBe(TABLE_SESSIONS.name)
+    expect(store.deleteResultText).toBe('')
+  })
+
   it('deleted=0 不冒充删除成功：结果文案明确说「没有行被删除（可能已被删除）」', async () => {
     const store = useDataBrowserStore()
     await store.init()
@@ -659,7 +674,7 @@ describe('useDataBrowserStore #700 删除行', () => {
 
     expect(ok).toBe(true)
     // 0 不是错误，也不得说成「已删除」；结果文案是常驻行内文本（ADR 0080 决策 4）
-    expect(store.deleteResult).toBe('没有行被删除（可能已被删除）')
+    expect(store.deleteResultText).toBe('没有行被删除（可能已被删除）')
     expect(store.deleteError).toBe('')
     expect(useToastStore().items).toHaveLength(0)
   })

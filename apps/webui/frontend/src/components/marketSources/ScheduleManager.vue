@@ -66,7 +66,7 @@ const isOvernight = (sch: { login_time: string; logout_time: string }): boolean 
   sch.login_time > sch.logout_time
 
 /** 删空排程后的常驻提示（空串 = 不显示；下一次删除时清空） */
-const restoreNotice = ref<string>('')
+const restoreNoticeText = ref<string>('')
 
 /// #394: 删除时段；本次提交把排程删空时提示「已恢复默认排程」。
 /// 契约 auto-login：空数组 = 网关回落内置默认排程并回推 RTN_AUTO_LOGIN，列表由镜像自动恢复。
@@ -75,14 +75,14 @@ const restoreNotice = ref<string>('')
 /// 已知边界：enabled=false 时删空同样提示「已恢复默认排程」——排程确实被恢复，
 /// 但自动登录仍关着。如需按状态区分文案（如附「自动登录当前为关闭状态」），另行开票。
 ///
-/// ADR 0080 决策 4：提示走**常驻行内文本**（`restoreNotice`），不再是瞬态 toast——
+/// ADR 0080 决策 4：提示走**常驻行内文本**（`restoreNoticeText`），不再是瞬态 toast——
 /// 它携带「排程已回落到内置默认表」这个用户需要核对的事实，不是「请求已发出」的回执。
 /// 失败反馈不变：提交失败写 `store.error`（由 MarketSourcesView 的 watcher 统一 toast.error），
 /// 超时走 store 内既有的超时 toast——本组件只是删除自己那条成功回执。
 async function removeSchedule(sourceId: number, loginTime: string, logoutTime: string): Promise<void> {
-  restoreNotice.value = ''
+  restoreNoticeText.value = ''
   const result = await store.removeSchedule(sourceId, loginTime, logoutTime)
-  if (result === RESET_TO_DEFAULT) restoreNotice.value = '已恢复默认排程'
+  if (result === RESET_TO_DEFAULT) restoreNoticeText.value = '已恢复默认排程'
 }
 
 const scheduleAddPending = computed(() => {
@@ -119,11 +119,11 @@ const scheduleAddPending = computed(() => {
     </div>
     <!-- ADR 0080 决策 4：删空排程的结果用常驻行内文本承载（不用瞬态 toast） -->
     <div
-      v-if="restoreNotice"
+      v-if="restoreNoticeText"
       class="card-hint schedule-manager__notice"
       role="status"
       data-test="schedule-restore-notice"
-    >{{ restoreNotice }}</div>
+    >{{ restoreNoticeText }}</div>
     <!-- #394: 新语义下网关永不上报空排程（空数组=归一为内置默认表），空列表只剩「镜像还没到」 -->
     <div v-else-if="src.schedules.length === 0" class="card-hint">
       等待网关上报排程

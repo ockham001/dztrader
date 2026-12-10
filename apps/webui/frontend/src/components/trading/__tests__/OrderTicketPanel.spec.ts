@@ -578,8 +578,9 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await flushPromises()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    // 回报先到：不产生「已提交」结果行（只可能在收口前写入，这里断言不出现）
-    expect(toastMessages().some(message => message.includes('已提交'))).toBe(false)
+    // 回报先到：不产生「已提交」结果行（只可能在收口前写入，这里断言不出现）。
+    // 断言的是**结果行节点**而不是 toast——成功回执已不走 toast，断言 toast 会恒真。
+    expect(wrapper.find('[data-test="order-ticket-result"]').exists()).toBe(false)
   })
 
   it('提交失败（账户离线）立刻退出等待并给出可读原因（toast）', async () => {

@@ -9,6 +9,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useAuthStore } from '@/stores/auth'
+import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
@@ -1079,6 +1080,46 @@ describe('DataView（#698 数据管理页）', () => {
     const lastQuery = calls[calls.length - 1][0] as { offset: number }
     expect(lastQuery.offset).toBe(20)
     expect((scroller.element as HTMLElement).scrollTop).toBe(20 * 36)
+    wrapper.unmount()
+  })
+
+  it('删除成功 → 删除条数进常驻结果节点；与失败条互斥（ADR 0080 决策 4）', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValueOnce({ deleted: 1 })
+
+    await toggleRow(wrapper, 0)
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    // 删除条数是用户要留存/核对的信息 → 常驻行内文本（不再走瞬态 toast）
+    const result = wrapper.find('[data-test="data-delete-result"]')
+    expect(result.exists()).toBe(true)
+    expect(result.text()).toBe('已删除 1 行')
+    expect(result.attributes('role')).toBe('status')
+    // 成功 / 失败互斥：成功时不渲染错误条
+    expect(wrapper.find('[data-test="data-delete-error"]').exists()).toBe(false)
+    expect(useToastStore().items).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('deleted=0 → 结果节点说「没有行被删除」，不说成「已删除」', async () => {
+    loginAs('admin')
+    stubSmallRows(3)
+    const wrapper = await mountLoadedView()
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValueOnce({ deleted: 0 })
+
+    await toggleRow(wrapper, 0)
+    await openDeleteDialog(wrapper)
+    await wrapper.find('[data-test="data-delete-confirm"]').trigger('click')
+    await flushAsync()
+
+    const result = wrapper.find('[data-test="data-delete-result"]')
+    expect(result.text()).toBe('没有行被删除（可能已被删除）')
+    expect(result.text()).not.toContain('已删除 ')
+    expect(wrapper.find('[data-test="data-delete-error"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
