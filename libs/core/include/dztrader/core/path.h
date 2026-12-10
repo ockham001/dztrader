@@ -13,8 +13,13 @@ namespace dztrader::paths {
 /**
  * @brief DZTRADER_HOME 根目录（缓存，线程安全）
  *
- * 优先读环境变量 DZTRADER_HOME，未设置则用系统默认。
+ * 优先读环境变量 DZTRADER_HOME——该值**必须是绝对路径**，相对值直接抛异常
+ * （多进程布局下同样相对值会按各自 cwd 解析到不同目录，不猜基准目录）；
+ * 未设置则回退到系统用户主目录下的 `.dztrader`。
  * 首次调用时自动创建所有子目录。
+ *
+ * @throws Exception DZTRADER_HOME 非空且为相对路径（DZ_EC_INVALID_PARAM）；
+ *         目录创建失败（DZ_EC_SYSTEM）；无法确定系统用户主目录。
  */
 const std::filesystem::path& home();
 

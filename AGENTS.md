@@ -30,7 +30,7 @@
 测试/调试期间**所有** `DZTRADER_HOME` 必须指向项目内目录，禁止落到真实 home：
 
 - **测试**：`<项目根>/.cache/test_home`，由 `CMakePresets.json` 的 `test-base` 强制注入，无需手动设置；`test.sh` / `test.ps1` 每次运行前清空重建（避免上一轮残留 shm/DB 让无关测试失败）
-- **手动运行任何 `dz*` 可执行文件**（`dztraderd` / `dzweb` / `dzmd_*` / `dztd_*` / `stg_*`）前**必须显式设置** `DZTRADER_HOME=<项目根>/.dztrader_dev`；**隔离验证栈**（多栈并行 / 不碰宿主会话）可用项目内 `<项目根>/.cache/verify_home`，recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8
+- **手动运行任何 `dz*` 可执行文件**（`dztraderd` / `dzweb` / `dzmd_*` / `dztd_*` / `stg_*`）前**必须显式设置** `DZTRADER_HOME=<项目根>/.dztrader_dev`；该值**必须是绝对路径**（相对值启动即失败，不按 cwd 归一化）；**隔离验证栈**（多栈并行 / 不碰宿主会话）可用项目内 `<项目根>/.cache/verify_home`，recipe 见 [ticket-closeout](docs/agents/ticket-closeout.md) §8
 - **禁止依赖系统级环境变量**。漏设会在真实 home 目录里创建 `shm/`、`db/`、`configs/`、`flow/`、`cache/`（`.gitignore` 专门锚了这五条路径，正是因为它们一定会出现），且难以清理
 
 唯一豁免：在 `SetUp` 内自管临时目录的测试自行覆盖该变量，不受此限。

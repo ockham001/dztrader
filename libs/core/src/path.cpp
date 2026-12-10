@@ -26,16 +26,14 @@ std::filesystem::path compute_home() {
     auto env_home = env::get(ENV_DZTRADER_HOME);
     if (env_home.has_value() && !env_home->empty()) {
         auto p = std::filesystem::path(std::move(*env_home));
-        if (p.is_absolute()) {
-            return p;
+        // 相对值在多进程布局下会按各自 cwd 解析到不同目录（ADR 0081 决策 7），
+        // 且不报错；这里拒绝相对值而不是猜一个基准目录。
+        if (!p.is_absolute()) {
+            throw Exception(
+                DZ_EC_INVALID_PARAM,
+                std::format("dztrader_home must be an absolute path | path=\"{}\"", p.string()));
         }
-        std::error_code ec;
-        auto abs_p = std::filesystem::absolute(p, ec);
-        if (ec) {
-            throw Exception(DZ_EC_SYSTEM, std::format("path=\"{}\" err=\"{}\"", p.string(),
-                                                      dztrader::to_utf8_from_system(ec.message())));
-        }
-        return abs_p;
+        return p;
     }
 
     // 2. 回退到 OS 用户主目录下的 .dztrader

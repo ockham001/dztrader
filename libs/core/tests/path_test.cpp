@@ -72,22 +72,27 @@ TEST_F(PathsTest, HomeFromEnvVar) {
 }
 
 // ---------------------------------------------------------------------------
-// home() — DZTRADER_HOME 是相对路径时归一化为绝对路径
+// home() — DZTRADER_HOME 是相对路径时启动即失败（fail-fast）
+//
+// 历史：本用例原先断言「相对值被 cwd 归一化为绝对路径」（compute_home() 曾用
+// std::filesystem::absolute() 补全）；#767 起改为拒绝相对值。用例名保留，
+// 作为「这里曾经在测相对路径解析」的历史线索。
 // ---------------------------------------------------------------------------
 
 TEST_F(PathsTest, RelativeHomeIsNormalized) {
-    const auto relative =
-        std::filesystem::path(dztrader::test::unique_temp_dir("dztrader_test_rel_home").filename());
-    const auto expected = std::filesystem::absolute(relative);
-
-    env::set("DZTRADER_HOME", relative.string());
+    env::set("DZTRADER_HOME", "dztrader_test_rel_home");
     paths::reset_for_test();
 
-    EXPECT_TRUE(paths::home().is_absolute());
-    EXPECT_EQ(paths::home(), expected);
+    EXPECT_THROW(paths::home(), dztrader::Exception);
 
-    std::error_code ec;
-    std::filesystem::remove_all(expected, ec);
+    // AC：错误信息必须明确指出该变量必须是绝对路径（同时钉住错误码）。
+    try {
+        (void)paths::home();
+        FAIL() << "relative DZTRADER_HOME must not resolve";
+    } catch (const dztrader::Exception& e) {
+        EXPECT_EQ(e.code(), DZ_EC_INVALID_PARAM);
+        EXPECT_NE(std::string(e.what()).find("absolute"), std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------
