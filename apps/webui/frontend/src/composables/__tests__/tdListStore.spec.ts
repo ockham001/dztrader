@@ -288,3 +288,265 @@ describe('tdListStore · 可不消费 WS 事件（#737 AC：历史实例不接 W
     store.dispose()
   })
 })
+
+// ============================================================================
+// 按账户即时清行（#749 / ADR 0079 决策 2 补全面）
+// 登出 / 删除 / 会话失效后，残留行必须立即消失——不等 `data_changed{scope:"td"}` → reset。
+// 清行不是基线重置：不宣告空态、不触发重拉、不作废在途响应（写回处过滤）。
+// ============================================================================
+
+/** 两账户行（默认 acc_a 两行、acc_b 一行，sort_key 与 order_id 对齐便于断言顺序） */
+function twoAccountRow(orderId: number, accountId: string, seq = orderId, date = '20261009'): TestRow {
+  return {
+    account_id: accountId,
+    date,
+    order_id: orderId,
+    seq,
+    sort_key: `k-${String(orderId).padStart(6, '0')}`,
+  }
+}
+
+/** 实时形态的 store（不注入 scope、消费 WS 事件：与委托/成交 store 同形） */
+function realtimeStore() {
+  const fetch = vi.fn<(query: unknown) => Promise<TdListResponse<TestRow>>>()
+  const store = createTdListStore<TestRow>({
+    fetch: fetch as unknown as TdListStoreConfig<TestRow>['fetch'],
+    eventType: 'td_order_report',
+    keyOf: item => item.order_id,
+    capacity: 100,
+  })
+  return { store, fetch }
+}
+
+describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 决策 2）', () => {
+  it('只清目标账户的行：其它账户行、交易日、初始化/错误态不变，且不触发 REST', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([
+      twoAccountRow(3, 'acc_a'),
+      twoAccountRow(2, 'acc_b'),
+      twoAccountRow(1, 'acc_a'),
+    ], { trading_day: '20261009', online_accounts: ['acc_a', 'acc_b'] }))
+    await store.init()
+    expect(store.rows.value.map(item => item.order_id)).toEqual([3, 2, 1])
+
+    store.clearAccount('acc_a')
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/2'])
+    expect(store.tradingDay.value).toBe('20261009')
+    expect(store.initialized.value).toBe(true)
+    expect(store.error.value).toBeNull()
+    expect(store.isEmpty.value).toBe(false)
+    // 清行不制造基线流量（下一次基线由既有重置触发负责）
+    expect(fetch).toHaveBeenCalledTimes(1)
+    store.dispose()
+  })
+
+  it('onlineAccounts / accountFilter 同步收窄，筛选状态机不被破坏', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([
+      twoAccountRow(2, 'acc_a'),
+      twoAccountRow(1, 'acc_b'),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.init()
+    expect(store.onlineAccounts.value).toEqual(['acc_a', 'acc_b'])
+    expect([...store.accountFilter.value]).toEqual(['acc_a', 'acc_b'])
+
+    store.clearAccount('acc_a')
+
+    expect(store.onlineAccounts.value).toEqual(['acc_b'])
+    expect(store.accountFilter.value.has('acc_a')).toBe(false)
+    expect([...store.accountFilter.value]).toEqual(['acc_b'])
+    // 未改过筛选 = 全选：有效账户收敛到剩余全集（不会变成「全选空集」）
+    expect(store.effectiveAccounts.value).toEqual(['acc_b'])
+    expect(store.allAccountsSelected.value).toBe(true)
+    store.dispose()
+  })
+
+  it('清行后 isEmpty 仍按 available && error === null && rows.length === 0 计算（不宣告空态）', async () => {
+    const { store, fetch } = realtimeStore()
+    // 降级态：清行不得把降级改写成「无数据」
+    fetch.mockResolvedValue({ available: false, reason: 'busy' })
+    await store.init()
+    store.clearAccount('acc_a')
+    expect(store.available.value).toBe(false)
+    expect(store.isEmpty.value).toBe(false)
+
+    // 可用但请求失败态：error 非 null 同样不是「无数据」
+    const failed = realtimeStore()
+    failed.fetch.mockRejectedValue(new Error('boom'))
+    await failed.store.init()
+    failed.store.clearAccount('acc_a')
+    expect(failed.store.error.value).toBe('boom')
+    expect(failed.store.isEmpty.value).toBe(false)
+
+    // 只有「可用 + 无错误 + 已无行」三条件同时成立才是空态；清空最后一个账户后该条件自然成立
+    const healthy = realtimeStore()
+    healthy.fetch.mockResolvedValue(listResponse([twoAccountRow(1, 'acc_a')]))
+    await healthy.store.init()
+    expect(healthy.store.isEmpty.value).toBe(false)
+    healthy.store.clearAccount('acc_a')
+    expect(healthy.store.available.value).toBe(true)
+    expect(healthy.store.error.value).toBeNull()
+    expect(healthy.store.isEmpty.value).toBe(true)
+    store.dispose()
+    failed.store.dispose()
+    healthy.store.dispose()
+  })
+
+  it('水位被清：重登后小 seq 的新业务键不触发「数据重置→整表重拉」', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([
+      twoAccountRow(2, 'acc_a', 20),
+      twoAccountRow(1, 'acc_b', 20),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.init()
+    const callsBefore = fetch.mock.calls.length
+
+    store.clearAccount('acc_a')
+    // acc_a 原水位 20；若水位未清，seq=3 的新业务键会被判成 seq 回退 → 清空并重拉基线
+    store.applyRowEvent(twoAccountRow(3, 'acc_a', 3))
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    expect(store.rows.value.some(item => item.account_id === 'acc_a' && item.order_id === 3)).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(callsBefore)
+    store.dispose()
+  })
+
+  it('空串 no-op：不抛错、不改任何状态', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([twoAccountRow(1, 'acc_a')]))
+    await store.init()
+    const snapshot = JSON.stringify({
+      rows: store.rows.value,
+      online: store.onlineAccounts.value,
+      filter: [...store.accountFilter.value],
+    })
+
+    expect(() => store.clearAccount('')).not.toThrow()
+
+    expect(JSON.stringify({
+      rows: store.rows.value,
+      online: store.onlineAccounts.value,
+      filter: [...store.accountFilter.value],
+    })).toBe(snapshot)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    store.dispose()
+  })
+
+  it('幂等：对已清除的账户重复调用不改变状态、不报错', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([twoAccountRow(1, 'acc_a')]))
+    await store.init()
+    store.clearAccount('acc_a')
+    const snapshot = JSON.stringify({ rows: store.rows.value, online: store.onlineAccounts.value })
+
+    store.clearAccount('acc_a')
+
+    expect(JSON.stringify({ rows: store.rows.value, online: store.onlineAccounts.value })).toBe(snapshot)
+    store.dispose()
+  })
+
+  it('未初始化时调用安全（不抛错、不发请求），已入队的 WS 增量也不写回', async () => {
+    const { store, fetch } = realtimeStore()
+    // dispose 之前已入队但尚未批量刷新的增量：清行后不得在批量 flush 时写回
+    store.applyRowEvent(twoAccountRow(1, 'acc_a'))
+    store.applyRowEvent(twoAccountRow(2, 'acc_b'))
+
+    expect(() => store.clearAccount('acc_a')).not.toThrow()
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/2'])
+    expect(store.initialized.value).toBe(false)
+    expect(fetch).not.toHaveBeenCalled()
+    store.dispose()
+  })
+
+  it('清除之后到达的 WS 增量照常写回（新事实，不误伤重登后的新行）', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValue(listResponse([twoAccountRow(1, 'acc_a')]))
+    await store.init()
+
+    store.clearAccount('acc_a')
+    store.applyRowEvent(twoAccountRow(9, 'acc_a', 30))
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    // 只有「清除前发出的响应」才是陈旧快照；清除后的增量不是——否则重登后的新行会被吃掉
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_a/9'])
+    expect(fetch).toHaveBeenCalledTimes(1)
+    store.dispose()
+  })
+
+  it('在途首页响应返回后被清账户的行不复活（清除前发出的陈旧快照）', async () => {
+    const { store, fetch } = realtimeStore()
+    const inflight = deferred<TdListResponse<TestRow>>()
+    fetch.mockReturnValueOnce(inflight.promise)
+
+    const initial = store.init()
+    // 首页响应在途时账户离开在线集合（登出 / 删 / 会话失效）
+    store.clearAccount('acc_a')
+    inflight.resolve(listResponse([
+      twoAccountRow(2, 'acc_a'),
+      twoAccountRow(1, 'acc_b'),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    await initial
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/1'])
+    // 在线集合也不得把已清除账户塞回来
+    expect(store.onlineAccounts.value).toEqual(['acc_b'])
+    store.dispose()
+  })
+
+  it('在途翻页响应返回后被清账户的行不复活', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValueOnce(listResponse([twoAccountRow(1, 'acc_b')], { next_cursor: 'c1' }))
+    await store.init()
+
+    const stalePage = deferred<TdListResponse<TestRow>>()
+    fetch.mockReturnValueOnce(stalePage.promise)
+    store.prefetchIfNeeded(0)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+
+    store.clearAccount('acc_a')
+    stalePage.resolve(listResponse([twoAccountRow(2, 'acc_a')]))
+    await vi.waitFor(() => expect(store.loadingMore.value).toBe(false))
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/1'])
+    store.dispose()
+  })
+
+  it('清除之后发出的基线响应重新列出该账户 = 已回到在线集合（重登）→ 解除抑制', async () => {
+    const { store, fetch } = realtimeStore()
+    fetch.mockResolvedValueOnce(listResponse([twoAccountRow(1, 'acc_a')]))
+    await store.init()
+    store.clearAccount('acc_a')
+    expect(store.rows.value).toEqual([])
+
+    // 重登后由既有重置触发（data_changed / td_recent / 页面挂载）重拉基线
+    fetch.mockResolvedValueOnce(listResponse([
+      twoAccountRow(2, 'acc_a', 40),
+      twoAccountRow(3, 'acc_b', 41),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    await store.resetAndReload()
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/3', 'acc_a/2'])
+    expect(store.onlineAccounts.value).toEqual(['acc_a', 'acc_b'])
+    store.dispose()
+  })
+
+  it('清行不递增请求代次：在途响应照常写回其它账户的行（清行不是作用域切换）', async () => {
+    const { store, fetch } = realtimeStore()
+    const inflight = deferred<TdListResponse<TestRow>>()
+    fetch.mockReturnValueOnce(inflight.promise)
+
+    const initial = store.init()
+    store.clearAccount('acc_a')
+    inflight.resolve(listResponse([twoAccountRow(1, 'acc_b')]))
+    await initial
+
+    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/1'])
+    // 代次未变 → finally 正常收尾（未被当作旧作用域丢弃）
+    expect(store.initialized.value).toBe(true)
+    expect(store.loading.value).toBe(false)
+    store.dispose()
+  })
+})

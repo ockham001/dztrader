@@ -26,8 +26,10 @@ import {
 } from '@/composables/tdAccountErrors'
 import { useProcessStore } from '@/stores/process'
 import { useProgressStore } from '@/stores/progress'
+import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
+import { useTdTradesStore } from '@/stores/tdTrades'
 import type {
   ProcessState,
   TdAccountConfig,
@@ -1042,9 +1044,13 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
   // === 实时视图即时清除（#736 / ADR 0079 决策 2） ===
 
   /**
-   * 账户离开在线集合后，立即清除它在仪表盘（实时视图）的残留持仓 / 资金行。
+   * 账户离开在线集合后，立即清除它在仪表盘（实时视图）的残留行。
    *
-   * 三个触发点（都在本 store 内，单向依赖两个数据 store，无循环）：
+   * 四个 store 都清：持仓 / 资金（#736）与委托 / 成交（#749，ADR 0079 决策 2 补全面）。
+   * 委托 / 成交两个列表 store 的清行实现只有一份（`composables/tdListStore` 工厂的
+   * `clearAccount`），两个 store 只是经 `...store` 透出。
+   *
+   * 三个触发点（都在本 store 内，单向依赖四个数据 store，无循环）：
    * - `logout` 成功受理：账户即将离开在线集合；
    * - `removeAccount` 成功受理：账户已从注册表消失；
    * - `applyTdStatus` 观察到 `Ready → 非 Ready`：覆盖登录失败、断线、Offline、LoggingIn
@@ -1054,10 +1060,15 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 为什么不能只靠下一次 REST 重拉：WS 旧行会一直挂在列表里，而重拉只在 `data_changed` /
    * 页面挂载等时机发生（ADR 0079 决策 2）。没有在线账户时仪表盘应落到
    * `no-online-accounts`（`composables/tdPanelState`），而不是残留旧行。
+   *
+   * 委托 / 成交仍需保留 `data_changed{scope:"td"}` → reset + 重拉作为兜底（本入口不替换它，
+   * 只是让即时清行覆盖到四个 store，取消对它的**隐式依赖**）。
    */
   function clearRealtimeAccountRows(accountId: string): void {
     useTdPositionsStore().clearAccount(accountId)
     useTdTradingAccountsStore().clearAccount(accountId)
+    useTdOrdersStore().clearAccount(accountId)
+    useTdTradesStore().clearAccount(accountId)
   }
 
   // === 写操作（契约 rest §2.9.7）===

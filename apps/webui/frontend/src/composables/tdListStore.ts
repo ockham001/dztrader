@@ -15,6 +15,9 @@
  *   淘汰后向上滚动从首页重拉基线。
  * - **重置触发**：日切 / `data_changed{scope:"td"}` / 重连（td_recent 到达）/ 同账户 seq 回退
  *   → 清空 + 丢游标从首页重拉（§5 第 8/10 条）。
+ * - **按账户清行**：`clearAccount` 立即移除该账户的残留行 / seq 水位 / 在线集合与筛选项
+ *   （账户登出、删除、会话失效；ADR 0079 决策 2 补全面）。清行不是基线重置：不宣告空态、
+ *   不触发重拉、不作废在途响应（旧快照的写回在写回处过滤）。
  * - **降级**：`available:false` 时进降级态 + 退避重试，绝不用 0 冒充数据（§5 第 13 条）。
  */
 import { computed, ref } from 'vue'
@@ -169,6 +172,11 @@ export interface TdListStoreApi<Row extends TdListRow> {
   setScope: (next: TdListScope, opts?: { reload?: boolean }) => Promise<void>
   init: () => Promise<void>
   resetAndReload: (seed?: Row[]) => Promise<void>
+  /**
+   * 按账户即时清行（#749 / ADR 0079 决策 2）：账户离开在线集合后立刻移除它的残留行，
+   * 不等下一次 `data_changed{scope:"td"}` → reset + 重拉。空串 = no-op（幂等）。
+   */
+  clearAccount: (accountId: string) => void
   applyRowEvent: (row: Row) => void
   applyRecent: (payload: TdRecentLike | undefined) => void
   handleDataChanged: (scope: string) => Promise<void>
@@ -451,6 +459,18 @@ export function createTdListStore<Row extends TdListRow>(
    * 新日期的列表，或把旧游标写回（后到者覆盖 ≠ 最新作用域胜）。
    */
   let scopeEpoch = 0
+  /**
+   * 清除序号（#749）：`clearAccount` 每次递增。请求发出时留一份快照（`clearSeqAtRequest`），
+   * 写回时与「该账户最后一次被清除的序号」比较——`快照 < 清除序号` 即「这个响应是清除之前
+   * 发出的陈旧快照」，必须丢掉该账户的行，否则在途首页/翻页响应会把刚清掉的账户又挂回列表。
+   *
+   * 为什么只抑制「清除前发出的响应」而不做整段式抑制：清除之后到达的 WS 增量是**新**事实
+   * （重登后柜台开始回报），整段抑制会连带吃掉这些新行；而水位已随行清除，重登后的小 seq
+   * 新业务键也不会再被误判成数据重置——两者合起来既堵住复活、又不误伤重登。
+   */
+  const clearedAtSeq = new Map<string, number>()
+  /** 清除序号：单调递增；与请求发出时的快照比较，判定响应是「清除前发出」还是「清除后发出」 */
+  let clearSeq = 0
 
   // === 派生状态 ===
   /**
@@ -557,6 +577,71 @@ export function createTdListStore<Row extends TdListRow>(
     retryTimer.clear()
   }
 
+  /**
+   * 丢弃写回路径上属于「已清除账户」的**陈旧**行（#749）：`seqAtRequest` 是请求发出时的
+   * `clearSeq` 快照，只有早于该账户最后一次清除的响应才会被过滤。清除之后发出的响应是
+   * 权威快照（重登后基线会重新列出该账户），不抑制。
+   */
+  function dropClearedRows(incoming: Row[], seqAtRequest: number): Row[] {
+    if (clearedAtSeq.size === 0) return incoming
+    return incoming.filter((row) => {
+      const clearedAt = clearedAtSeq.get(row.account_id)
+      return clearedAt === undefined || seqAtRequest >= clearedAt
+    })
+  }
+
+  /**
+   * 清理写回路径上的在线账户集合（#749）：清除之前发出的陈旧快照里仍列着已被清除的账户，
+   * 不得把它塞回 `onlineAccounts`（否则筛选全集/空态判定又把它算成在线）。
+   */
+  function settleOnlineAccounts(accountIds: string[], seqAtRequest: number): string[] {
+    if (clearedAtSeq.size === 0) return accountIds
+    return accountIds.filter((accountId) => {
+      const clearedAt = clearedAtSeq.get(accountId)
+      return clearedAt === undefined || seqAtRequest >= clearedAt
+    })
+  }
+
+  /**
+   * 按账户即时清行（#749 / ADR 0079 决策 2 补全面）：账户**离开在线集合**后立刻移除它的残留行，
+   * 不等下一次 `data_changed{scope:"td"}` → reset + 重拉。
+   *
+   * 语义与持仓 / 资金 store 的既有 `clearAccount` 对齐，但列表 store 多一层「写回」义务：
+   * - 只清该账户的行，其它账户与 `tradingDay` 不动；空串直接 no-op（幂等）；
+   * - 清该账户的 seq 水位——否则重登后 seq 从小值重启，新业务键比旧水位小，会被 `ingest`
+   *   误判成「数据重置」而整表重拉（水位重登后由基线重建）；
+   * - `onlineAccounts` / `accountFilter` 同步收窄，保持筛选状态机自洽；
+   * - **不**动 `initialized` / `tradingDay` / `error` / `available` / `degradedReason`：
+   *   清行是账户集合变化，不是基线重置，不得借此宣告「无数据」（沿用 #736 的既有约定）；
+   * - **不**递增 `scopeEpoch`、不取消在途请求（清行不是作用域切换）：清除**之前**发出的
+   *   首页 / 翻页响应在写回处按 `clearedAtSeq` 快照过滤，该账户的陈旧行不会复活；清除
+   *   **之后**到达的 WS 增量是新事实，照常写回（与持仓 / 资金 `clearAccount` 的语义一致）。
+   *
+   * 刻意**不** gate 在 `initialized` 上：未初始化时 store 里也可能已有 WS 增量行（单例
+   * store 在页面卸载期间仍收帧），清理路径必须总是安全且幂等。
+   */
+  function clearAccount(accountId: string): void {
+    if (accountId === '') return
+    clearSeq += 1
+    clearedAtSeq.set(accountId, clearSeq)
+    rows.value = rows.value.filter(row => row.account_id !== accountId)
+    // 水位必须一起清（否则重登的小 seq 新业务键会被判成数据重置）
+    maxSeqByAccount.delete(accountId)
+    // 已入队但尚未批量刷新的增量同样不得写回（它们早于本次清除）
+    if (pendingRows.length > 0) {
+      pendingRows = pendingRows.filter(row => row.account_id !== accountId)
+      pendingKeys = new Set(pendingRows.map(row => keyOf(row)))
+    }
+    if (onlineAccounts.value.includes(accountId)) {
+      onlineAccounts.value = onlineAccounts.value.filter(account => account !== accountId)
+    }
+    if (accountFilter.value.has(accountId)) {
+      const next = new Set(accountFilter.value)
+      next.delete(accountId)
+      accountFilter.value = next
+    }
+  }
+
   function scheduleRetry(): void {
     if (disposed) return
     retryTimer.schedule(retryAttempt, () => {
@@ -575,6 +660,8 @@ export function createTdListStore<Row extends TdListRow>(
     if (disposed) return
     if (reset) clearList()
     const epoch = scopeEpoch
+    // 清除序号快照（#749）：清除之前发出的响应不得让被清账户的行复活
+    const clearSeqAtRequest = clearSeq
     // 作用域交易日（#737）：null/undefined 时**不出现 date 键**（实时请求形状不得变化）
     const date = scope?.value.date ?? null
     loading.value = true
@@ -601,19 +688,18 @@ export function createTdListStore<Row extends TdListRow>(
       // 可选字段：行情库不可用只降精度（契约 rest §2.9.8），缺席 = 行情库可用
       marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
-      onlineAccounts.value = response.online_accounts
+      // 在线集合不得被「清除之前发出的陈旧快照」塞回已清除账户（#749）
+      onlineAccounts.value = settleOnlineAccounts(response.online_accounts, clearSeqAtRequest)
       if (!filterTouched) accountFilter.value = new Set(optionIds.value)
       nextCursor.value = response.next_cursor
       windowTruncated.value = false
       // REST 基线与已有行合并：同键 seq 大者胜（异步持久化窗口内 WS 行可能更新）。
       // seed = 建连补发事件（td_recent）：与基线走同一合并规则，同键 seq 大者胜——
       // 补发的旧行若基线已有更新版本，会被基线的 seq 覆盖，不会写回旧状态。
-      rows.value = mergeTdRows(
-        rows.value,
-        seed.length > 0 ? [...response.items, ...seed] : response.items,
-        capacity,
-        keyOf,
-      )
+      // #749：清除之前发出的响应里该账户的行不写回（不递增 scopeEpoch，靠快照比对兜底）。
+      const incoming = dropClearedRows(
+        seed.length > 0 ? [...response.items, ...seed] : response.items, clearSeqAtRequest)
+      rows.value = mergeTdRows(rows.value, incoming, capacity, keyOf)
       rebuildMaxSeq()
     } catch (e) {
       if (disposed || epoch !== scopeEpoch) return
@@ -633,6 +719,8 @@ export function createTdListStore<Row extends TdListRow>(
   async function loadMore(): Promise<void> {
     if (disposed || loading.value || loadingMore.value || !nextCursor.value) return
     const epoch = scopeEpoch
+    // 清除序号快照（#749）：与 loadFirstPage 同一判据（清除前发出的响应不得复活被清账户）
+    const clearSeqAtRequest = clearSeq
     const date = scope?.value.date ?? null
     loadingMore.value = true
     try {
@@ -655,10 +743,11 @@ export function createTdListStore<Row extends TdListRow>(
       error.value = null
       marketReason.value = response.market_reason ?? null
       tradingDay.value = response.trading_day
-      onlineAccounts.value = response.online_accounts
+      onlineAccounts.value = settleOnlineAccounts(response.online_accounts, clearSeqAtRequest)
       if (!filterTouched) accountFilter.value = new Set(optionIds.value)
       nextCursor.value = response.next_cursor
-      rows.value = mergeTdRows(rows.value, response.items, capacity, keyOf)
+      rows.value = mergeTdRows(
+        rows.value, dropClearedRows(response.items, clearSeqAtRequest), capacity, keyOf)
       rebuildMaxSeq()
     } catch (e) {
       if (disposed || epoch !== scopeEpoch) return
@@ -922,6 +1011,7 @@ export function createTdListStore<Row extends TdListRow>(
     setScope,
     init,
     resetAndReload,
+    clearAccount,
     applyRowEvent,
     applyRecent,
     handleDataChanged,

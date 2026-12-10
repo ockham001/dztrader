@@ -20,16 +20,21 @@ import { tdGatewaysApi } from '@/api/tdGateways'
 import { useProgressStore } from '@/stores/progress'
 import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
+import { __resetTdBatchSchedulerForTests, __setTdBatchSchedulerForTests } from '@/composables/tdListStore'
+import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
+import { useTdTradesStore } from '@/stores/tdTrades'
 import { TD_ACCOUNT_ERROR_TEXT } from '@/composables/tdAccountErrors'
 import type {
   TdAccountsDegradedResponse,
   TdAccountsListResponse,
   TdConfigAccountList,
   TdConfigPayload,
+  TdOrderRow,
   TdPositionRow,
   TdStatusPayload,
+  TdTradeRow,
   TdTradingAccountRow,
 } from '@/types/api'
 
@@ -156,6 +161,60 @@ function fundRow(accountId: string): TdTradingAccountRow {
     deposit: 0,
     withdraw: 0,
     seq: 10,
+  }
+}
+
+/** 账户尾号（造数用：让不同账户的业务键互不相同，避免多账户行在合并时互相去重） */
+function accountSuffix(accountId: string): number {
+  return Number(accountId.slice(accountId.lastIndexOf('_') + 1))
+}
+
+/** 委托行（#749 清理用例造数：直接走 store 的 WS 入口，不 mock REST） */
+function orderRow(accountId: string): TdOrderRow {
+  const suffix = accountSuffix(accountId)
+  return {
+    account_id: accountId,
+    date: '20260808',
+    order_id: suffix,
+    strategy_id: 'stg_demo',
+    instrument_id: 'rb2601',
+    exchange_id: 'SHFE',
+    direction: 'Long',
+    position_effect: 'Open',
+    price_type: 'Limit',
+    status: 'NotTraded',
+    price: 3512.5,
+    volume: 1,
+    volume_traded: 0,
+    remark: '',
+    time: 32400,
+    avg_price: 3512.5,
+    price_decimals: 1,
+    avg_price_decimals: 1,
+    seq: 10,
+    sort_key: `k-${String(suffix).padStart(6, '0')}`,
+  }
+}
+
+/** 成交行（同上：走 store 的 WS 入口造数） */
+function tradeRow(accountId: string): TdTradeRow {
+  const suffix = accountSuffix(accountId)
+  return {
+    account_id: accountId,
+    date: '20260808',
+    trade_id: `t${suffix}`,
+    order_id: suffix,
+    strategy_id: 'stg_demo',
+    instrument_id: 'rb2601',
+    exchange_id: 'SHFE',
+    direction: 'Long',
+    position_effect: 'Open',
+    price: 3512.5,
+    volume: 1,
+    time: 32400,
+    price_decimals: 1,
+    seq: 10,
+    sort_key: `k-t${suffix}`,
   }
 }
 
@@ -1869,24 +1928,36 @@ describe('useTdAccountsStore · 自动登录排程 pending 兜底（#530 M6）',
 })
 
 // ============================================================================
-// #736 / ADR 0079 决策 2：账户登出 / 删除 / 会话失效后，实时视图（仪表盘持仓+资金）
-// 必须**立即**清除该账户的残留行，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。
-// 造数直接喂 WS 事件（两个数据 store 的公开入口），不 mock 它们的 REST——清理路径本来
+// #736 / #749 / ADR 0079 决策 2：账户登出 / 删除 / 会话失效后，实时视图（持仓 + 资金 +
+// 委托 + 成交）必须**立即**清除该账户的残留行，不能只靠下一次 REST 重拉（WS 旧行会一直
+// 挂在列表里）。#736 覆盖持仓 / 资金，#749 把同一入口扩到委托 / 成交。
+// 造数直接喂 WS 事件（四个数据 store 的公开入口），不 mock 它们的 REST——清理路径本来
 // 就不该发请求，若实现偷偷重拉基线会直接炸在未 mock 的 API 上。
 // ============================================================================
 
-describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行（#736 / ADR 0079 决策 2）', () => {
+/** 委托/成交工厂的批量合并回调（约 10Hz）：本套用可注入调度器同步驱散，不依赖真实定时器 */
+let pendingBatchCallbacks: Array<() => void> = []
+
+describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行（#736 / #749 / ADR 0079 决策 2）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
     tdAccountsPending.__resetForTests()
     registerGateway('dztd_ctp')
+    pendingBatchCallbacks = []
+    __setTdBatchSchedulerForTests({
+      set: (callback) => { pendingBatchCallbacks.push(callback); return pendingBatchCallbacks.length },
+      clear: () => {},
+    })
   })
 
   afterEach(() => {
     useTdAccountsStore().dispose()
     useTdPositionsStore().dispose()
     useTdTradingAccountsStore().dispose()
+    useTdOrdersStore().dispose()
+    useTdTradesStore().dispose()
+    __resetTdBatchSchedulerForTests()
   })
 
   /** 注册表两账户并初始化（`gatewayOf` 依赖注册表定位网关） */
@@ -1903,13 +1974,30 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
     return store
   }
 
-  /** 直接向两个实时 store 喂 WS 事件造数 */
+  /**
+   * 直接向四个实时 store 喂 WS 事件造数（清行路径不该发请求，故不 mock 它们的 REST）。
+   * 委托/成交走工厂的批量合并（约 10Hz）：用注入调度器同步驱散，断言才能读到最后写入的行。
+   */
   function seedRealtimeRows(...accountIds: string[]): void {
     const positions = useTdPositionsStore()
     const funds = useTdTradingAccountsStore()
+    const orders = useTdOrdersStore()
+    const trades = useTdTradesStore()
     for (const accountId of accountIds) {
       positions.applyPositionEvent(positionRow(accountId))
       funds.applyTradingAccountEvent(fundRow(accountId))
+      orders.applyOrderEvent(orderRow(accountId))
+      trades.applyTradeEvent(tradeRow(accountId))
+    }
+    flushTdBatches()
+  }
+
+  /** 同步跑掉待批量合并的 WS 增量（生产环境由 ~10Hz 定时器触发） */
+  function flushTdBatches(): void {
+    while (pendingBatchCallbacks.length > 0) {
+      const callbacks = pendingBatchCallbacks
+      pendingBatchCallbacks = []
+      for (const callback of callbacks) callback()
     }
   }
 
@@ -1919,6 +2007,14 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
   function fundAccounts(): string[] {
     return useTdTradingAccountsStore().rows.map(row => row.account_id)
+  }
+
+  function orderAccounts(): string[] {
+    return useTdOrdersStore().rows.map(row => row.account_id)
+  }
+
+  function tradeAccounts(): string[] {
+    return useTdTradesStore().rows.map(row => row.account_id)
   }
 
   // ---- (a) 会话失效：状态帧离开 Ready ----
@@ -1933,6 +2029,9 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     expect(positionAccounts()).toEqual(['account_002'])
     expect(fundAccounts()).toEqual(['account_002'])
+    // #749：委托 / 成交与持仓 / 资金同一入口（不新增第三份「谁该清」判定）
+    expect(orderAccounts()).toEqual(['account_002'])
+    expect(tradeAccounts()).toEqual(['account_002'])
     // 资金 store 的在线集合同步收窄：仪表盘据此判定「无在线账户」而不是「账户无数据」
     expect(useTdTradingAccountsStore().onlineAccounts).not.toContain('account_001')
     expect(useTdTradingAccountsStore().onlineAccounts).toContain('account_002')
@@ -1950,6 +2049,8 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     expect(positionAccounts()).toEqual([])
     expect(fundAccounts()).toEqual([])
+    expect(orderAccounts()).toEqual([])
+    expect(tradeAccounts()).toEqual([])
   })
 
   it('非 Ready→非 Ready 不误清（登录失败→断线不是一次「离开在线」迁移）', async () => {
@@ -1961,6 +2062,8 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     expect(positionAccounts()).toEqual(['account_001'])
     expect(fundAccounts()).toEqual(['account_001'])
+    expect(orderAccounts()).toEqual(['account_001'])
+    expect(tradeAccounts()).toEqual(['account_001'])
   })
 
   it('Ready→Ready 不清（重推同一状态不是离开在线）', async () => {
@@ -1972,6 +2075,8 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     expect(positionAccounts()).toEqual(['account_001'])
     expect(fundAccounts()).toEqual(['account_001'])
+    expect(orderAccounts()).toEqual(['account_001'])
+    expect(tradeAccounts()).toEqual(['account_001'])
   })
 
   // ---- (b) 登出：HTTP 200 = 已受理 ----
@@ -1987,6 +2092,8 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
     expect(tdApi.logoutAccount).toHaveBeenCalledWith('account_001')
     expect(positionAccounts()).toEqual(['account_002'])
     expect(fundAccounts()).toEqual(['account_002'])
+    expect(orderAccounts()).toEqual(['account_002'])
+    expect(tradeAccounts()).toEqual(['account_002'])
   })
 
   it('logout 未受理（HTTP 失败）不清除实时行（避免把「没登出」显示成「已离线」）', async () => {
@@ -1999,6 +2106,9 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
     expect(result.ok).toBe(false)
     expect(positionAccounts()).toEqual(['account_001', 'account_002'])
     expect(fundAccounts()).toEqual(['account_001', 'account_002'])
+    // 列表按 sort_key 降序（order_id / trade_id 由账户尾号派生）：只断言集合，不锁顺序
+    expect([...orderAccounts()].sort()).toEqual(['account_001', 'account_002'])
+    expect([...tradeAccounts()].sort()).toEqual(['account_001', 'account_002'])
   })
 
   // ---- (c) 删除账户：HTTP 200 = 已受理 ----
@@ -2014,6 +2124,8 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
     expect(tdApi.removeAccount).toHaveBeenCalledWith('account_001')
     expect(positionAccounts()).toEqual(['account_002'])
     expect(fundAccounts()).toEqual(['account_002'])
+    expect(orderAccounts()).toEqual(['account_002'])
+    expect(tradeAccounts()).toEqual(['account_002'])
   })
 
   it('removeAccount 未受理（预检失败 / HTTP 失败）不清除实时行', async () => {
@@ -2029,5 +2141,7 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
     expect(tdApi.removeAccount).not.toHaveBeenCalled()
     expect(positionAccounts()).toEqual(['account_001'])
     expect(fundAccounts()).toEqual(['account_001'])
+    expect(orderAccounts()).toEqual(['account_001'])
+    expect(tradeAccounts()).toEqual(['account_001'])
   })
 })

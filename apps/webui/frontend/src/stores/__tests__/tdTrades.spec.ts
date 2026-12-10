@@ -509,3 +509,93 @@ describe('useTdTradesStore · 批量定时器可注入', () => {
     expect(store.rows.map(r => r.trade_id)).toEqual(['t1'])
   })
 })
+
+// ============================================================================
+// 按账户即时清行（#749 / ADR 0079 决策 2 补全面）：委托与成交共用同一工厂实现，
+// 本套钉住成交 store 的透出面（业务键是四段式 account|date|exchange|trade_id）。
+// ============================================================================
+
+describe('useTdTradesStore · clearAccount 按账户即时清除（#749 / ADR 0079 决策 2）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+  })
+  afterEach(() => {
+    useTdTradesStore().dispose()
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+  })
+
+  /** 两账户基线：acc_a 两笔、acc_b 一笔；在线集合 = 两账户 */
+  async function storeWithTwoAccounts(): Promise<ReturnType<typeof useTdTradesStore>> {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't3', account_id: 'acc_a', seq: 10, sort_key: 'k-t3' }),
+      trade({ trade_id: 't2', account_id: 'acc_b', seq: 11, sort_key: 'k-t2' }),
+      trade({ trade_id: 't1', account_id: 'acc_a', seq: 12, sort_key: 'k-t1' }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    const store = useTdTradesStore()
+    await store.init()
+    return store
+  }
+
+  it('只清目标账户的行：其它账户行、交易日与初始化/错误态不变，不触发 REST', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.rows).toHaveLength(3)
+
+    store.clearAccount('acc_a')
+
+    expect(store.rows.map(r => `${r.account_id}/${r.trade_id}`)).toEqual(['acc_b/t2'])
+    expect(store.tradingDay).toBe('20260808')
+    expect(store.initialized).toBe(true)
+    expect(store.error).toBeNull()
+    expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
+  })
+
+  it('onlineAccounts / accountFilter 同步移除该账户（筛选状态机不被破坏）', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
+
+    store.clearAccount('acc_a')
+
+    expect(store.onlineAccounts).toEqual(['acc_b'])
+    expect(store.accountFilter.has('acc_a')).toBe(false)
+    expect(store.effectiveAccounts).toEqual(['acc_b'])
+    expect(store.allAccountsSelected).toBe(true)
+  })
+
+  it('水位被清：清除后同账户小 seq 的新成交不触发「数据重置→整表重拉」', async () => {
+    const store = await storeWithTwoAccounts()
+    const callsBefore = vi.mocked(tdApi.getTrades).mock.calls.length
+    store.clearAccount('acc_a')
+
+    // acc_a 原水位 seq=12；若水位未随行清除，seq=3 的新业务键会触发重置
+    store.applyTradeEvent(trade({ trade_id: 't90', account_id: 'acc_a', seq: 3, sort_key: 'k-t90' }))
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+
+    expect(store.rows.some(r => r.account_id === 'acc_a' && r.trade_id === 't90')).toBe(true)
+    expect(tdApi.getTrades).toHaveBeenCalledTimes(callsBefore)
+  })
+
+  it('空串 no-op：不抛错、不改状态、不发请求', async () => {
+    const store = await storeWithTwoAccounts()
+    const snapshot = JSON.stringify({ rows: store.rows, online: store.onlineAccounts })
+
+    expect(() => store.clearAccount('')).not.toThrow()
+
+    expect(JSON.stringify({ rows: store.rows, online: store.onlineAccounts })).toBe(snapshot)
+    expect(tdApi.getTrades).toHaveBeenCalledTimes(1)
+  })
+
+  it('未初始化时调用安全：不抛错、不发请求、状态保持为空', () => {
+    const store = useTdTradesStore()
+
+    expect(() => store.clearAccount('acc_a')).not.toThrow()
+
+    expect(store.rows).toEqual([])
+    expect(store.onlineAccounts).toEqual([])
+    expect(store.initialized).toBe(false)
+    expect(tdApi.getTrades).not.toHaveBeenCalled()
+  })
+})
