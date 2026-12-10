@@ -10,15 +10,15 @@
  * - 「按钮文案 / 选项排序 / 勾选切换 / 不允许取消最后一个账户」→ 复用
  *   `composables/tdListTab` 的纯函数：它们只消费 {@link TdListTabStore} 接口，历史 tab 没有
  *   store 实例，因此由本适配器提供该接口；
- * - 「未改过筛选 = 全选」与「`effectiveAccounts`（与选项全集求交）」这两条判定 **不在**
- *   `tdListTab`：它们现有的唯一实现在 `composables/tdListStore.ts` 的工厂闭包里
- *   （`optionIds` / `effectiveAccounts` / `allAccountsSelected` 是 getter，未导出），历史 tab
- *   没有列表工厂实例可用，本适配器只能按同一口径重新实现。这是本票唯一被复制的判定。
- *
- * 收敛方向：把这两条提成 `tdListTab` 的纯函数（例如 `tdListEffectiveAccounts` /
- * `tdListAllAccountsSelected`）后删掉这里的实现——需要改 `composables/`，不在本票写作用域。
+ * - 「未改过筛选 = 全选」与「`effectiveAccounts`（与选项全集求交）」两条判定已收敛到
+ *   `composables/tdListTab` 的 `tdListEffectiveAccounts` / `tdListAllAccountsSelected`
+ *   （#750）——两条判定只有一份实现，列表工厂与历史 tab 适配器都调它，本适配器不再重写。
  */
 import type { TdListTabStore } from '@/composables/tdListTab'
+import {
+  tdListAllAccountsSelected,
+  tdListEffectiveAccounts,
+} from '@/composables/tdListTab'
 
 /** 适配历史 tab 筛选状态所需的最小输入（数据加载由各组件自己负责，不在此处耦合） */
 export interface TdHistoryListFilterOptions {
@@ -42,21 +42,11 @@ export interface TdHistoryListFilterOptions {
  * 把历史 tab 的筛选状态适配成 {@link TdListTabStore}（`tdListTab` 纯函数的入参形状）。
  *
  * 历史 tab 没有 WS 增量、没有有界窗口、没有游标预取，因此视口位置/气泡计数辅助是 no-op。
- * 其中「未改过筛选 = 全选」与 `effectiveAccounts` 与列表工厂同口径（工厂闭包内的 getter 未
- * 导出，见文件头注释）；其余筛选交互（文案/排序/勾选/禁止取消最后一个账户）全部来自
- * `tdListTab` 纯函数。
+ * 其中「未改过筛选 = 全选」与 `effectiveAccounts` 与列表工厂共用 `tdListTab` 的同一份判定
+ * （`tdListEffectiveAccounts` / `tdListAllAccountsSelected`，#750）；其余筛选交互（文案/排序/
+ * 勾选/禁止取消最后一个账户）同样全部来自 `tdListTab` 纯函数。
  */
 export function createTdHistoryListFilter(options: TdHistoryListFilterOptions): TdListTabStore {
-  /** 筛选后实际参与查询的账户（与选项全集求交；空数组 = 全选 → 不传 accounts） */
-  function effectiveAccounts(): string[] {
-    const all = options.accountOptions()
-    if (all.length === 0) return []
-    const chosen = options.filterTouched()
-      ? [...options.accountFilter()].filter(account => all.includes(account))
-      : all
-    return chosen.sort()
-  }
-
   return {
     // 历史直查没有「当前交易日」概念（信封 trading_day = 请求日），共用纯函数不使用该字段
     get tradingDay() { return null },
@@ -64,12 +54,16 @@ export function createTdHistoryListFilter(options: TdHistoryListFilterOptions): 
     get accountFilter() { return options.accountFilter() },
     get loading() { return options.loading() },
     get allAccountsSelected() {
-      const total = options.accountOptions().length
-      if (total === 0) return true
-      const effective = effectiveAccounts().length
-      return effective === 0 || effective === total
+      // 选项全集只求一次；生效账户与「是否全选」用同一份判定（#750 唯一实现）
+      const optionIds = options.accountOptions()
+      const effective = tdListEffectiveAccounts(
+        optionIds, options.accountFilter(), options.filterTouched())
+      return tdListAllAccountsSelected(optionIds, effective)
     },
-    get effectiveAccounts() { return effectiveAccounts() },
+    get effectiveAccounts() {
+      return tdListEffectiveAccounts(
+        options.accountOptions(), options.accountFilter(), options.filterTouched())
+    },
     setAccountFilter: accounts => options.setAccountFilter(accounts),
     selectAllAccounts: () => options.selectAllAccounts(),
     prefetchIfNeeded: () => {},

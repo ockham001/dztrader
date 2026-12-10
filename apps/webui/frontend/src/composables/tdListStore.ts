@@ -22,7 +22,10 @@
  */
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
+import { tdListAllAccountsSelected, tdListEffectiveAccounts } from './tdListTab'
 import type { TdDegradedReason, TdMarketReason, TdRecentPayload } from '@/types/api'
+// 注意 `tdListTab` 对本文件只有 `import type`（编译期擦除），本处是它反过来 import 本文件的
+// 唯一 value 依赖，因此**不构成运行时循环依赖**（#750）。
 
 /** 交易列表行的共同字段（契约 rest §2.9.3：委托行与成交行共有） */
 export interface TdListRow {
@@ -489,27 +492,24 @@ export function createTdListStore<Row extends TdListRow>(
   /** 账户筛选选项（供 `tdListTab` 的按钮文案/选项列表读取；实时口径等价于 onlineAccounts） */
   const accountOptions = computed<string[]>(() => optionIds.value)
 
-  /** 筛选后实际参与查询的账户（与选项全集求交；空数组 = 全选 → 不传 accounts） */
-  const effectiveAccounts = computed<string[]>(() => {
-    const options = optionIds.value
-    const selected = accountFilter.value
-    if (options.length === 0) return []
-    // 未改过筛选时视为全选（选项全集即全集）
-    const chosen = filterTouched ? [...selected].filter(a => options.includes(a)) : options
-    return chosen.sort()
-  })
+  /**
+   * 筛选后实际参与查询的账户（与选项全集求交；空数组 = 全选 → 不传 accounts）。
+   *
+   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListEffectiveAccounts}（唯一实现，历史 tab
+   * 适配器共用同一份），这里只保留响应式包装。
+   */
+  const effectiveAccounts = computed<string[]>(
+    () => tdListEffectiveAccounts(optionIds.value, accountFilter.value, filterTouched))
 
   /**
    * 是否全选（决定请求是否省略 accounts 参数）。
    * 空筛选等价于全选：契约 rest §2.9.2 缺省 = 全部在线账户，两者不能出现「UI 说筛了、
    * 请求却没带」的分裂状态。
+   *
+   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListAllAccountsSelected}（唯一实现）。
    */
-  const allAccountsSelected = computed<boolean>(() => {
-    const total = optionIds.value.length
-    if (total === 0) return true
-    const effective = effectiveAccounts.value.length
-    return effective === 0 || effective === total
-  })
+  const allAccountsSelected = computed<boolean>(
+    () => tdListAllAccountsSelected(optionIds.value, effectiveAccounts.value))
 
   /**
    * 是否「无数据」空态：**成功**读到基线且列表为空。

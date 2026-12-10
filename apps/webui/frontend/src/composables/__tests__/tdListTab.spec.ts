@@ -6,6 +6,8 @@ import {
   jumpListToTop,
   refreshTdList,
   tdListAccountOptions,
+  tdListAllAccountsSelected,
+  tdListEffectiveAccounts,
   tdListFilterLabel,
   toggleTdListAccount,
 } from '../tdListTab'
@@ -206,5 +208,87 @@ describe('tdListTab · 气泡回顶与刷新', () => {
     const store = tabStore()
     refreshTdList(store)
     expect(store.resetAndReload).toHaveBeenCalledTimes(1)
+  })
+})
+
+/**
+ * #750 收敛：`tdListEffectiveAccounts` / `tdListAllAccountsSelected` 是这两条判定的唯一实现
+ * （`createTdListStore` 工厂与历史 tab 适配器都调它）。用例直接钉纯函数的契约，不经 Vue/
+ * Pinia——工厂与适配器的口径一致性由这一处保证。
+ */
+describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 唯一实现）', () => {
+  it('选项全集为空 → 生效账户为空数组且判定为全选（没有可筛对象）', () => {
+    expect(tdListEffectiveAccounts([], new Set(), false)).toEqual([])
+    expect(tdListAllAccountsSelected([], [])).toBe(true)
+    // 半途态：筛过但选项集为空，结果同样是空 + 全选
+    expect(tdListEffectiveAccounts([], new Set(['acc_a']), true)).toEqual([])
+    expect(tdListAllAccountsSelected([], [])).toBe(true)
+  })
+
+  it('未改过筛选 → 选项全集（已升序），且判定为全选', () => {
+    expect(tdListEffectiveAccounts(['acc_c', 'acc_a', 'acc_b'], new Set(), false))
+      .toEqual(['acc_a', 'acc_b', 'acc_c'])
+    expect(tdListAllAccountsSelected(['acc_c', 'acc_a', 'acc_b'], ['acc_a', 'acc_b', 'acc_c']))
+      .toBe(true)
+    // 同上，但 accountFilter 里只有一个账户：未改过筛选时它与结果无关
+    expect(tdListEffectiveAccounts(['acc_a', 'acc_b'], new Set(['acc_b']), false))
+      .toEqual(['acc_a', 'acc_b'])
+  })
+
+  it('未改过筛选且 accountFilter 含选项外账户 → 仍是选项全集（与勾选集无关）', () => {
+    expect(tdListEffectiveAccounts(['acc_a', 'acc_b'], new Set(['acc_gone']), false))
+      .toEqual(['acc_a', 'acc_b'])
+    expect(tdListAllAccountsSelected(['acc_a', 'acc_b'], ['acc_a', 'acc_b'])).toBe(true)
+  })
+
+  it('改过筛选 → 与选项全集求交：只保留交集、去重、升序', () => {
+    const effective = tdListEffectiveAccounts(
+      ['acc_b', 'acc_a', 'acc_c'],
+      new Set(['acc_c', 'acc_gone', 'acc_a', 'acc_a']),
+      true,
+    )
+    expect(effective).toEqual(['acc_a', 'acc_c'])
+    expect(tdListAllAccountsSelected(['acc_b', 'acc_a', 'acc_c'], effective)).toBe(false)
+  })
+
+  it('改过筛选但勾选集为空 → 空数组（= 契约缺省「全部账户」）且判定为全选', () => {
+    const effective = tdListEffectiveAccounts(['acc_a', 'acc_b'], new Set(), true)
+    expect(effective).toEqual([])
+    expect(tdListAllAccountsSelected(['acc_a', 'acc_b'], effective)).toBe(true)
+  })
+
+  it('改过筛选且只选一个 → 判定为不全选', () => {
+    const effective = tdListEffectiveAccounts(['acc_a', 'acc_b'], new Set(['acc_b']), true)
+    expect(effective).toEqual(['acc_b'])
+    expect(tdListAllAccountsSelected(['acc_a', 'acc_b'], effective)).toBe(false)
+  })
+
+  it('改过筛选且全选 → 判定为全选（请求会省略 accounts）', () => {
+    const effective = tdListEffectiveAccounts(['acc_a', 'acc_b'], new Set(['acc_a', 'acc_b']), true)
+    expect(effective).toEqual(['acc_a', 'acc_b'])
+    expect(tdListAllAccountsSelected(['acc_a', 'acc_b'], effective)).toBe(true)
+  })
+
+  it('无副作用：不原地排序调用方传入的选项全集（纯函数不得修改入参）', () => {
+    const options = ['acc_c', 'acc_a', 'acc_b']
+    expect(tdListEffectiveAccounts(options, new Set(), false)).toEqual(['acc_a', 'acc_b', 'acc_c'])
+    // 入参数组顺序保持不变——原实现 `chosen.sort()` 会原地改写它
+    expect(options).toEqual(['acc_c', 'acc_a', 'acc_b'])
+  })
+
+  it('无副作用：不原地改写 accountFilter（只读勾选集）', () => {
+    const selected = new Set(['acc_b', 'acc_a'])
+    tdListEffectiveAccounts(['acc_a', 'acc_b'], selected, true)
+    expect([...selected]).toEqual(['acc_b', 'acc_a'])
+  })
+
+  it('输出稳定：同一输入两次调用结果相等（纯函数无内部状态）', () => {
+    const call = () => tdListAllAccountsSelected(
+      ['acc_c', 'acc_a', 'acc_b'],
+      tdListEffectiveAccounts(['acc_c', 'acc_a', 'acc_b'], new Set(['acc_b']), true),
+    )
+    expect(call()).toBe(call())
+    expect(tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true))
+      .toEqual(tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true))
   })
 })
