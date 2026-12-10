@@ -42,7 +42,7 @@
 | [agents/flaky-tests.md](agents/flaky-tests.md) | CI flaky 测试登记表与处置规则（rerun 绿即登记、二次复发开 bug 票、修复优先 poll-with-timeout 而非放大 sleep） |
 | [agents/review-checklist.md](agents/review-checklist.md) | 审查清单：AC 逐条核对 + 高频 finding 分类（注释漂移 / 恒真弱断言 / 删除不彻底 / 同一事实两处定义 / 术语口径 / 诊断消息形态 / 共用 helper 改动 / 数值断言口径 §2.9），每类附本波实例 |
 | [agents/retro-evidence.md](agents/retro-evidence.md) | 复盘取证：本项目 DSH 会话日志位置、事件格式、按票号映射会话与提取命令 |
-| [agents/dev-loop.md](agents/dev-loop.md) | 标准开发循环：七步全序列（设计定稿 → 立 spec → 拆票 → 实现 → 审查 → 收尾 → 交接）、上下文纪律、`to-tickets` 停点与被跳过的根因、停点失守的机制根因（5 个技能不可自调用）、备选入口、维护节奏（含技能升级后如何同步派生文档） |
+| [agents/dev-loop.md](agents/dev-loop.md) | 标准开发循环：七步全序列（设计定稿 → 立 spec → 拆票 → 实现 → 审查 → 收尾 → 交接）、**停点边界表**（设计→spec→拆票三个边界各等哪个斜杠命令）、**改动前确认工作区归属**的开工前置、上下文纪律、停点被跳过的根因与机制（5 个技能不可自调用、#535 守卫为何撤回）、备选入口、维护节奏（含技能升级后如何同步派生文档） |
 
 与 [development-checklist.md](development-checklist.md) 的分工：checklist 是**门禁清单的权威来源**（前端/后台/提交前三段），AGENTS.md 是硬门禁与工作方式的权威来源。
 
