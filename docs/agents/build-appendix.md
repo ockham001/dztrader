@@ -453,7 +453,9 @@ Linux 默认 `DZ_WITH_MYSQL=ON`（根 `CMakeLists.txt`）；关掉它时 mysql �
 CTP 是闭源库，无法用 conan 统一管理：
 
 - `third_party/ctp/<plat>/` —— 编译期链接的 import lib（`.lib` / `.so`）
-- `<output>/`（build 根）—— 运行时由 `POST_BUILD` 拷贝（`.dll` / `.so`），与网关 exe 同目录
+- `<output>/`（build 根）—— 运行时由 `POST_BUILD` 拷贝（`.dll` / `.so`），与网关 exe 同目录；
+  `dztd_ctp_tts` 变体用的是 openctp 库，拷到它自己的输出子目录 `<output>/dztd_ctp_tts/`
+  （[ADR 0081](../adr/0081-openctp-tts-compat-gateway.md) 决策 5）
 
 ---
 

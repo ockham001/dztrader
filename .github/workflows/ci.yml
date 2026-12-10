@@ -747,7 +747,7 @@ jobs:
       - name: Build production exes + smoke
         run: |
           set -euo pipefail
-          targets="dztraderd dzmd_ctp dztd_ctp dzweb stg_demo dz_smoke_test dzweb_frontend"
+          targets="dztraderd dzmd_ctp dztd_ctp dztd_ctp_tts dzweb stg_demo dz_smoke_test dzweb_frontend"
           args=()
           for t in $targets; do args+=(--target "$t"); done
           ./scripts/build.sh --config release "${args[@]}"
@@ -1226,13 +1226,13 @@ jobs:
         shell: pwsh
         run: .\scripts\setup.ps1
 
-      # 构建 smoke 需要的全部：5 个真实 exe + smoke 自身。
+      # 构建 smoke 需要的全部：6 个真实 exe（#766 起含 dztd_ctp_tts）+ smoke 自身。
       # 显式列出而不是"全量 ALL"：ALL 会连带编译 200+ 测试目标，白花时间。
       - name: Build production exes + smoke
         shell: pwsh
         run: |
           $targets = @(
-            "dztraderd", "dzmd_ctp", "dztd_ctp", "dzweb", "stg_demo",
+            "dztraderd", "dzmd_ctp", "dztd_ctp", "dztd_ctp_tts", "dzweb", "stg_demo",
             "dz_smoke_test", "dzweb_frontend"
           )
           Write-Output "smoke targets: $($targets -join ' ')"

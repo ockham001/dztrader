@@ -152,3 +152,9 @@ handle 时才对——比编译期隔离脆弱得多，且把「哪个库生效�
 - [ADR 0038](0038-version-strategy-and-sdk-artifact-naming.md)：SONAME / 动态库交付的既有口径
 - [third_party/ctp/VENDORED.md](../../third_party/ctp/VENDORED.md)：vendored 机械事实与升级纪律
 - [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)：厂商二进制的许可登记与再分发口径
+
+## Amend (#766)
+
+**决策 6 括号内「openctp 包本身是 UTF-8 + LF」经 #764 实测不成立**：发布包头文件实为 **GB18030 + CRLF**（`iconv -f GB18030` 可完整解码）。#766 落地时按 Lead 拍板 A 将 8 个 vendored 头文件（两平台各 4 份）规范化为 **UTF-8（无 BOM）+ LF**——MSVC `/utf-8 /W4 /WX` 对非 UTF-8 源文件报 **C4828**，Windows Release CI 必红。二进制不变，两平台头文件副本逐字节相同；逐文件 SHA 已按新字节更新于 [third_party/openctp/tts/VENDORED.md](../../third_party/openctp/tts/VENDORED.md)。
+
+本 Amend 不改变决策 6 的其他口径：只做逐文件 SHA 对账、不做 zip 同步（`scripts/check_openctp_vendored.py` 仍只跑 R1–R3，转码是升级者手工步骤），头文件从 openctp 包取、不含行情库——全部照旧。

@@ -10,8 +10,8 @@ ADR 0081 的许可决策为唯一依据。
 
 本文件是 vendored **机械事实的唯一记录**（上游版本、发布包哈希、逐文件 SHA-256），由
 `scripts/check_openctp_vendored.py --check` 校验。机器守卫只做**逐文件 SHA 对账**：不做 zip
-同步、不做编码规范化——升级时人手动替换文件并更新本记录（见「升级纪律」）。与许可声明分开：
-法律文档不承载易失的机械细节。
+同步、不代做编码转换——编码规范化是升级者手工步骤（见「已知偏离 1」「升级纪律」）。与许可
+声明分开：法律文档不承载易失的机械细节。
 
 ## 上游与版本
 
@@ -44,13 +44,14 @@ ADR 0081 的许可决策为唯一依据。
 
 ## 已知偏离（与发布包原始字节的差异）
 
-1. **行尾**：发布包内 4 个头文件是 **CRLF**；入库后为 **LF**。这不是本票的选择——仓库根
-   `.gitattributes` 对 `*.h` 强制 `eol=lf`，文本文件无法以 CRLF 入库（`git add` 的 clean
-   filter 会规范化）。**字符编码不做转换**（见下条）。复核方式（把 `<发布包文件>` 换成发布包内
-   同名文件的路径，`<入库文件>` 换成 `linux/` 或 `windows/` 下的同名文件）：
+1. **编码与行尾**：发布包内 4 个头文件是 **GB18030 + CRLF**；入库后为 **UTF-8（无 BOM）+ LF**。
+   行尾差异另有仓库层面的原因——仓库根 `.gitattributes` 对 `*.h` 强制 `eol=lf`，`git add` 的
+   clean filter 会规范化掉 CRLF；编码差异来自 #766 的一次性转码（见下方「编码事实」）。复核
+   方式（把 `<发布包文件>` 换成发布包内同名文件的路径，`<入库文件>` 换成 `linux/` 或
+   `windows/` 下的同名文件；已对发布包实测）：
 
    ```bash
-   tr -d '\r' < "<发布包文件>" | cmp - "third_party/openctp/tts/<入库文件>"
+   iconv -f GB18030 -t UTF-8 "<发布包文件>" | sed 's/\r$//' | cmp - "third_party/openctp/tts/<入库文件>"
    ```
 
 2. **两平台头文件逐字节相同**：发布包只在根目录提供一份 4 个头文件，入库时两平台各存一份，
@@ -59,27 +60,27 @@ ADR 0081 的许可决策为唯一依据。
 3. **二进制**逐字节复制，与发布包内 `lin64/thosttraderapi_se.so`、`win64/thosttraderapi_se.{dll,lib}`
    完全一致，无任何偏离。
 
-> **编码事实（与 ADR 0081 决策 6 的括号不一致，以发布包实测为准）**：ADR 0081 决策 6 写
-> 「openctp 包本身是 UTF-8 + LF」，但发布包实测为 **GB18030 + CRLF**（`iconv -f GB18030` 可
-> 完整解码；`file` 报 ISO-8859 + CRLF）。本记录按发布包**原始字节**处置：只去 CRLF，
-> **不做 GB18030 → UTF-8 转换**（决策 6 的规范部分「不做编码规范化」照旧执行）。入库头文件因此
-> 是 GB18030 字节，自行按 `GB18030` 读取注释；下游编译面（MSVC `/utf-8` 下非 UTF-8 注释的
-> 告警）由 #765 / #766 验证，若需转码须先走 ADR Amend，并同步更新本记录与清单。
+> **编码事实（#766 收口）**：发布包实测为 **GB18030 + CRLF**（`iconv -f GB18030` 可完整解码；
+> `file` 报 ISO-8859 + CRLF），ADR 0081 决策 6 括号里的「openctp 包本身是 UTF-8 + LF」假设
+> **不成立**。入库头文件按 **#766 Lead 拍板 A** 规范化为 **UTF-8（无 BOM）+ LF**，原因是 MSVC
+> `/utf-8 /W4 /WX` 对非 UTF-8 源文件报 **C4828**，Windows Release CI 必红。两平台副本逐字节
+> 相同；决策 6 的其余口径（只做逐文件 SHA 对账、不做 zip 同步）不变，ADR 侧的修正记录见
+> [ADR 0081](../../../docs/adr/0081-openctp-tts-compat-gateway.md) 文末 `## Amend (#766)`。
 
 ## 文件清单（11）
 
 <!-- vendor-openctp-tts:manifest:start -->
 | 文件 | SHA-256 |
 |---|---|
-| `linux/ThostFtdcMdApi.h` | `26b0550108248489b489bc0fc2b641e075bf1dcba78aea7be6e6d8e6dbc7f734` |
-| `linux/ThostFtdcTraderApi.h` | `e9f22062255fc64c54cb90dd8301728fd9d8a7e157f977ed8fbff699b264f7e8` |
-| `linux/ThostFtdcUserApiDataType.h` | `85c3de55e4da21bde844e1d66946653f17803529db7ef507faf5efc2f5aeb357` |
-| `linux/ThostFtdcUserApiStruct.h` | `6060d6ac7c3e846b4cfbced41dcdfc0722f71088fed6ec254b313ea5bfaaf914` |
+| `linux/ThostFtdcMdApi.h` | `01f88eee8fff335db79cc42a7276a26fa7ed1292ef543dbc7ea76c1444548718` |
+| `linux/ThostFtdcTraderApi.h` | `7c103ec179716dacee6d6991291c96d42d943dbde6f15452875067c522d02507` |
+| `linux/ThostFtdcUserApiDataType.h` | `314fa937100aad9918efb410cb9a71ffa7c25e25e8ce529e09a08551419eac33` |
+| `linux/ThostFtdcUserApiStruct.h` | `92f0b70c3b84f0e2d7c32bc622f301e2289db9ad6b9d42267e5d7f31723f920d` |
 | `linux/thosttraderapi_se.so` | `6f4b31f178be5433d12deb8533f9cb3876f5429e8bbd76ed0d4e64fadb1486ad` |
-| `windows/ThostFtdcMdApi.h` | `26b0550108248489b489bc0fc2b641e075bf1dcba78aea7be6e6d8e6dbc7f734` |
-| `windows/ThostFtdcTraderApi.h` | `e9f22062255fc64c54cb90dd8301728fd9d8a7e157f977ed8fbff699b264f7e8` |
-| `windows/ThostFtdcUserApiDataType.h` | `85c3de55e4da21bde844e1d66946653f17803529db7ef507faf5efc2f5aeb357` |
-| `windows/ThostFtdcUserApiStruct.h` | `6060d6ac7c3e846b4cfbced41dcdfc0722f71088fed6ec254b313ea5bfaaf914` |
+| `windows/ThostFtdcMdApi.h` | `01f88eee8fff335db79cc42a7276a26fa7ed1292ef543dbc7ea76c1444548718` |
+| `windows/ThostFtdcTraderApi.h` | `7c103ec179716dacee6d6991291c96d42d943dbde6f15452875067c522d02507` |
+| `windows/ThostFtdcUserApiDataType.h` | `314fa937100aad9918efb410cb9a71ffa7c25e25e8ce529e09a08551419eac33` |
+| `windows/ThostFtdcUserApiStruct.h` | `92f0b70c3b84f0e2d7c32bc622f301e2289db9ad6b9d42267e5d7f31723f920d` |
 | `windows/thosttraderapi_se.dll` | `b09a8088786f9c919b92bdbfc40344b1435a9f345704ea964ab0bb51ec1a6939` |
 | `windows/thosttraderapi_se.lib` | `dbafc97e15c1b63c241dcf5c392e21087aef209a881bca17654d363dbb422be1` |
 <!-- vendor-openctp-tts:manifest:end -->
@@ -106,7 +107,7 @@ ADR 0081 的许可决策为唯一依据。
 sha256sum <新发布包>
 
 # 2) 解包，按「入库取舍」取 11 个文件覆盖 third_party/openctp/tts/{linux,windows}/：
-#    二进制逐字节复制；头文件按「已知偏离 1」只去 CRLF，不做编码转换。
+#    二进制逐字节复制；头文件按「已知偏离 1」去 CRLF 并转 UTF-8（无 BOM）。
 #    不含行情库、win32、mac64、error.xml、error.dtd。
 
 # 3) 重算 11 个文件哈希，更新本文件的「版本」/「发布包 SHA-256」与「文件清单」；

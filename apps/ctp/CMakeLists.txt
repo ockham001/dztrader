@@ -67,6 +67,39 @@ else()
 endif()
 
 # ============================================================
+# openctp TTS 柜台（third_party/openctp/tts/<plat>/，版本 6.7.11）
+# 只有交易侧（openctp 不提供行情库），与官方 CTP 交易 API 同形封装；供 dztd_ctp_tts
+# 使用——与 dztd_ctp 同一套 apps/ctp/td/ 源码，各自链接自己的柜台库（ADR 0081 决策 1/6）。
+# ============================================================
+if(WIN32)
+    set(OCTP_DIR ${CMAKE_SOURCE_DIR}/third_party/openctp/tts/windows)
+    set(OCTP_TD_LIB ${OCTP_DIR}/thosttraderapi_se.lib)
+    set(OCTP_TD_DLL ${OCTP_DIR}/thosttraderapi_se.dll)
+else()
+    set(OCTP_DIR ${CMAKE_SOURCE_DIR}/third_party/openctp/tts/linux)
+    set(OCTP_TD_SO ${OCTP_DIR}/thosttraderapi_se.so)
+endif()
+
+# 封装目标：openctp TTS 交易 API（thosttraderapi_se）
+if(WIN32)
+    add_library(dztd_ctp_tts_api SHARED IMPORTED)
+    set_target_properties(dztd_ctp_tts_api PROPERTIES
+        IMPORTED_LOCATION "${OCTP_TD_DLL}"
+        IMPORTED_IMPLIB "${OCTP_TD_LIB}"
+    )
+    target_include_directories(dztd_ctp_tts_api INTERFACE ${OCTP_DIR})
+else()
+    # Linux 形态与 dztd_ctp_api 相同（裸文件名 NEEDED + RPATH，ADR 0081 决策 4）。
+    # SYSTEM 不可漏：openctp 头与官方头同型（内联虚函数带未使用参数），非 SYSTEM 的
+    # INTERFACE 目标会让 Release 的 -Werror 把厂商头告警升级为编译失败。
+    add_library(dztd_ctp_tts_api INTERFACE)
+    target_include_directories(dztd_ctp_tts_api SYSTEM INTERFACE ${OCTP_DIR})
+    target_link_directories(dztd_ctp_tts_api INTERFACE ${OCTP_DIR})
+    target_link_libraries(dztd_ctp_tts_api INTERFACE "-l:thosttraderapi_se.so")
+    target_link_options(dztd_ctp_tts_api INTERFACE "LINKER:--disable-new-dtags")
+endif()
+
+# ============================================================
 # dzmd_ctp: 行情网关可执行文件
 # 输出到构建目录根（DZ_OUTPUT_DIR），与主进程同目录
 # ============================================================
@@ -116,9 +149,10 @@ else()
 endif()
 
 # ============================================================
-# dztd_ctp: 交易网关可执行文件 (占位, 后续 plan 实现)
+# dztd_ctp: 交易网关可执行文件（官方 CTP 6.7.13）
 # ============================================================
-add_executable(dztd_ctp
+# 源清单提到变量：dztd_ctp 与 dztd_ctp_tts 同源（ADR 0081 决策 1），只维护一份。
+set(DZTD_CTP_SOURCES
     td/td_main.cpp
     td/td_state.cpp
     td/td_config.cpp
@@ -145,6 +179,7 @@ add_executable(dztd_ctp
     td/td_query_lane.cpp
     common/trading_calendar.cpp
 )
+add_executable(dztd_ctp ${DZTD_CTP_SOURCES})
 target_include_directories(dztd_ctp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # dzmarketstore：#646 起合约字典的记录类型/写端契约/表声明归行情存储层（行情写入者与
 # td_ctp_mapping 的 to_instrument_record 都用它）。
@@ -177,6 +212,45 @@ else()
             "${CTP_TD_SO}" "${DZ_OUTPUT_DIR}"
         COMMENT "Copying CTP TD SO to output directory")
     install(FILES ${CTP_TD_SO} DESTINATION ${DZ_INSTALL_DIR})
+endif()
+
+# ============================================================
+# dztd_ctp_tts: openctp TTS 兼容柜台交易网关（ADR 0081）
+# 与 dztd_ctp 同源，只换柜台库/头文件目录。产物住**子目录**（部署布局「一进程一目录」，
+# ADR 0081 决策 5）：根目录那份 thosttraderapi_se.so 是官方 6.7.13，同名不同源，绝不能
+# 与它共用目录，否则互相覆盖。
+# ============================================================
+add_executable(dztd_ctp_tts ${DZTD_CTP_SOURCES})
+target_include_directories(dztd_ctp_tts PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(dztd_ctp_tts PRIVATE dzlog dzshm dzcore dztdstore dzmarketstore
+    dzplatform_headers dztd_ctp_tts_api)
+if(WIN32)
+    target_compile_definitions(dztd_ctp_tts PRIVATE _CRT_SECURE_NO_WARNINGS _WIN32_WINNT=0x0602)
+endif()
+set_target_properties(dztd_ctp_tts PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${DZ_OUTPUT_DIR}/dztd_ctp_tts
+)
+if(UNIX)
+    set_target_properties(dztd_ctp_tts PROPERTIES
+        BUILD_RPATH "$ORIGIN"
+        INSTALL_RPATH "$ORIGIN"
+    )
+endif()
+install(TARGETS dztd_ctp_tts RUNTIME DESTINATION ${DZ_INSTALL_DIR}/dztd_ctp_tts)
+
+# 构建后拷贝 openctp 柜台库到子目录（运行时依赖，exe 与它同目录，$ORIGIN 命中）
+if(WIN32)
+    add_custom_command(TARGET dztd_ctp_tts POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${OCTP_TD_DLL}" "${DZ_OUTPUT_DIR}/dztd_ctp_tts"
+        COMMENT "Copying openctp TTS TD DLL to output directory")
+    install(FILES ${OCTP_TD_DLL} DESTINATION ${DZ_INSTALL_DIR}/dztd_ctp_tts)
+else()
+    add_custom_command(TARGET dztd_ctp_tts POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${OCTP_TD_SO}" "${DZ_OUTPUT_DIR}/dztd_ctp_tts"
+        COMMENT "Copying openctp TTS TD SO to output directory")
+    install(FILES ${OCTP_TD_SO} DESTINATION ${DZ_INSTALL_DIR}/dztd_ctp_tts)
 endif()
 
 # ============================================================
