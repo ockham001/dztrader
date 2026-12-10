@@ -134,7 +134,7 @@ def run_checker(*args: str, cwd: Path | None = None) -> subprocess.CompletedProc
 
 
 class OpenctpVendoredCliTest(unittest.TestCase):
-    """进程级契约：退出码 + stdout/stderr 文案 + 四类违例的检出。"""
+    """进程级契约：退出码 + stdout/stderr 文案 + 各类违例（含 R4 编码）的检出。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="dz_openctp_checker_")
@@ -349,7 +349,7 @@ class OpenctpVendoredCliTest(unittest.TestCase):
         ) is not None
         self.assertTrue(
             result.returncode == 0 and summary_ok,
-            "仓库外 cwd 下 --selftest 必须退出码 0 且末行含四类覆盖标签："
+            "仓库外 cwd 下 --selftest 必须退出码 0 且末行含 coverage 覆盖标签："
             f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
         )
 

@@ -11,9 +11,9 @@ denylist 命中即 full 是安全方向：误判 fast = 绕过构建验证，所
 类别都有用例，未知路径必须 full。反向验证：把 `scripts/build.sh` 从 denylist
 临时删掉，`test_build_entrypoint_is_full` 立即红。
 
-`third_party/**` 是 #780 新增的 fast 面：非 C/C++ 变更走 fast（vendored 内容的验证面
-是 preflight 里的 `check_openctp_vendored`），C/C++ 后缀与构建文件仍由 denylist 先命中
-→ full。
+`third_party/**` 是 #780 新增的 fast 面：非 C/C++ 变更走 fast（这类改动没有构建验证面；
+openctp/tts 子树另有 preflight 的 `check_openctp_vendored` 守着 R1–R4），C/C++ 后缀与构建
+文件仍由 denylist 先命中 → full。
 
 跑法（会被 preflight 的 unittest discovery 与 ci_budget step 一起跑）：
     python3 -m unittest discover -s scripts/tests -k ci_scope -v
@@ -52,7 +52,6 @@ REQUIRED_COVERAGE_LABELS = (
     "构建锁脚本",
     "未知路径",
     "third_party 非源文件",
-    "third_party 记录文档",
     "third_party 头文件",
     "third_party 构建文件",
 )
@@ -209,8 +208,9 @@ class TestThirdPartyFastFace(ScopeAssertions):
     def test_third_party_binary_is_fast(self):
         self.assert_mode(run_files_from(["third_party/ctp/linux/thosttraderapi_se.so"]), "fast")
 
-    def test_third_party_record_is_fast(self):
-        self.assert_mode(run_files_from(["third_party/openctp/tts/VENDORED.md"]), "fast")
+    def test_third_party_xml_is_fast(self):
+        # 非 *.md 路径：fast 必须来自 third_party/ 前缀，而不是全局 markdown 面。
+        self.assert_mode(run_files_from(["third_party/ctp/linux/error.xml"]), "fast")
 
     def test_third_party_header_is_full(self):
         # 头文件仍 full：C/C++ 编译面不能被 fast 路径绕过（denylist 先于 fast 面）。

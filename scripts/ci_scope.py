@@ -28,8 +28,9 @@ denylist（任意命中 → full）—— 这些文件只有真实构建/测试�
 fast 允许面（denylist 之外才成立）：
   - docs/**、任意 *.md
   - scripts/**（denylist 之外）、.githooks/**
-  - third_party/**（非 C/C++；由 preflight 的 openctp vendored 检查守护，C/C++ 后缀与构建
-    文件仍 full——`classify()` 先跑 denylist，再判 fast 面）
+  - third_party/**（非 C/C++；这类改动没有构建验证面，openctp/tts 子树另由 preflight 的
+    check_openctp_vendored 守着 R1–R4。C/C++ 后缀与构建文件仍 full——`classify()` 先跑
+    denylist，再判 fast 面）
 
 其余路径（未知）一律按 full —— 保守优先：只有**明确**属于 fast 面才走快路径，
 新增目录不会被默认信任。空 diff（两端相同）→ fast。
@@ -92,9 +93,10 @@ DENY_SCRIPT_EXACT = frozenset({
 })
 
 # fast 允许面：只有这些前缀下的文件（且未命中 denylist）才允许 fast。
-# `third_party/`（#780）：非 C/C++ 变更（如厂商 `.so` 与 VENDORED.md）的验证面是 preflight 的
-# check_openctp_vendored，无需构建；安全性由分类顺序保证——`classify()` 先跑 deny_rule，
-# `third_party/**/*.h/.c/.cpp`、`third_party/**/CMakeLists.txt`、`conanfile.*` 仍 full。
+# `third_party/`（#780）：非 C/C++ 变更（厂商二进制 / VENDORED.md 等）没有构建验证面，判 fast；
+# 安全性由分类顺序保证——`classify()` 先跑 deny_rule，`third_party/**/*.h/.c/.cpp`、
+# `third_party/**/CMakeLists.txt`、`conanfile.*` 仍 full。注意 `third_party/ctp/**` 目前没有
+# preflight 机械校验（`vendor_ctp.py --check` 仍是手工步骤）——这是本票登记的验证缺口。
 FAST_PATH_PREFIXES = ("docs/", "scripts/", ".githooks/", "third_party/")
 FAST_MARKDOWN_SUFFIX = ".md"
 
@@ -233,10 +235,10 @@ SELFTEST_CASES: tuple[tuple[tuple[str, ...], str, str], ...] = (
     # 未知路径保守按 full
     (("unknown/dir/file.txt",), "full", "未知路径"),
     (("libs/core/src/foo.txt",), "full", "未知扩展名"),
-    # third_party/**（#780）：非 C/C++ 变更走 fast（vendored 内容的验证面是 preflight 的
-    # check_openctp_vendored）；C/C++ 后缀与构建文件仍由 denylist 先命中 → full。
+    # third_party/**（#780）：非 C/C++ 变更走 fast；C/C++ 后缀与构建文件仍由 denylist 先
+    # 命中 → full。刻意用非 *.md 路径，证明 fast 来自 third_party/ 前缀而不是全局 markdown 面。
     (("third_party/ctp/linux/thosttraderapi_se.so",), "fast", "third_party 非源文件（.so）"),
-    (("third_party/openctp/tts/VENDORED.md",), "fast", "third_party 记录文档（VENDORED.md）"),
+    (("third_party/ctp/linux/error.xml",), "fast", "third_party 非源文件（.xml）"),
     (("third_party/openctp/tts/linux/ThostFtdcTraderApi.h",), "full", "third_party 头文件（.h 仍 full）"),
     (("third_party/CMakeLists.txt",), "full", "third_party 构建文件（CMakeLists.txt 仍 full）"),
 )
