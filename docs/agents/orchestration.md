@@ -20,13 +20,13 @@
 - **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 里不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对。
 - **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
-- **等，不轮询**：L1 完成会自动通知；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。
+- **等，不轮询**：L1 完成会自动通知；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
 
 ## 2. 派发前 checklist（任一条未定就不派）
 
 1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
 2. **AC 现取**：条数用上面那条命令现取；不凭 issue 标题、不凭上一票的记忆。
-3. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。
+3. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。**先列全本票「直接后果」的 docs / 注释**——改了 X 就要一起改引用 X 的 Y（文档、模板、脚本注释都算）：#739 一票为此 **4 次**请示写作用域（976+778+726+1,007B 的往返），其中 **3 次是同一批文档的机械漂移**，本该在派发时一次列完。判据是「本票改了什么 → `git grep -n '<被改的字面串>'` 的全部命中里，哪些必须同票修」，而不是等 L1 遇到再回来问。
 4. **分支名**：`<type>/issue-<n>-<slug>`；`<type>` 白名单与判定在 `scripts/check_branch_name.py`（`setup.sh` 开头早检，见 [AGENTS.md](../../AGENTS.md) §五），**不要在本文另抄一份**。
 5. **门禁档**：代码票整轮 `build` + `test` + `preflight`；纯文档/脚本票 `preflight --c-only`（[ticket-closeout.md](ticket-closeout.md) §2）。
 6. **证据路径**：上一票的 `.cache/handoff/<date>-<n>-close.md`（本票要接的接缝）+ 本票契约节（`contract_slice.py <stem> §N`）+ 相关 ADR。
@@ -55,7 +55,7 @@
 - <path 2>（<改动性质>）
 
 ## 硬性流程（仓库文档是唯一真相源，必须自己读）
-1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/ticket-closeout.md`（§0–§8）、`docs/agents/review-checklist.md`、`docs/agents/verifier-prompt.md`；读契约用 `python3 scripts/contract_slice.py <stem> §N`（**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
+1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/review-checklist.md`；**两份长文档按节取、不要整份 read**——先用 `python3 scripts/contract_slice.py <stem> --outline` 看节号，再按本票需要取：`python3 scripts/contract_slice.py docs/agents/ticket-closeout.md §2`（门禁）/ 同命令 `§8`（沙箱与等待）/ `§1`（冻结与审查）、`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§4`（实现类）/ `§5`（盘点类）。**整读的代价（口径：本票开工时的 base commit `0af8ada8`，复现方式：整读用 `git show 0af8ada8:<path> | wc -c`；按节用 `python3 scripts/contract_slice.py <stem> §N | wc -c`，但该工具**只收仓内相对路径**（绝对路径直接报 `target must be a repo-relative path`），要量历史版本就先落一份仓内副本：`git show 0af8ada8:<path> > .cache/x-base.md && python3 scripts/contract_slice.py .cache/x-base.md §N | wc -c`（用完删）**；**本段的数字是全仓唯一维护处**，vp §5 与 §5 反模式表只留指针）**：`ticket-closeout.md` 整读 **68,242B**、`verifier-prompt.md` 整读 **23,328B**；按节是 **1–14KB**（tc §0 1,049B / §1 12,122B / §2 10,100B / §8 14,028B；vp §1 5,284B / §2 2,761B / §3 4,637B / §4 4,803B）——retro #731 实测 `ticket-closeout.md` 整份 read **11 次 = 215KB**、`verifier-prompt.md` 整读 **6 次 = 86KB**，而两份**都有编号节、都能切**。（retro §2 P1-4 引的「整读 31KB + 9KB」是 12-09 版本文档的旧值，别再用；retro 取证界 `f771c288` 上 tc 是 67,222B，之后 #753 又加了 ~1KB——**引字节数前先重量，别引二手值**。）量级关系（按节是整读的 1/2–1/6）比具体字节数稳定。读契约用同一工具（`python3 scripts/contract_slice.py <stem> §N`，**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
@@ -80,11 +80,15 @@
 
 ## 4. 二级 reviewer/verifier 派发（L1 侧）
 
-模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它。这里只留三条最容易漏的：
+模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它——但**按节取，不要整份 read**（本文件被本票改过之后 vp 已到 ≈34KB；按节每节 3–8KB）：`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§3`（只读验证）/ `§4`（实现类）/ `§5`（盘点类），再加文件头那段「派发前 checklist」。**具体字节数只在 §3 开工前置第 1 条维护**，此处不再抄第二份。这里只留四条最容易漏的：
 
 - **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
 - **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
-- **L2 的 prompt 里必须有工具路由块**：照抄模板，不要临场写。
+- **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类分别照抄，**不要临场写**：
+  - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
+  - **实现类**（写代码 / 写脚本 / 写文档）→ [verifier-prompt.md](verifier-prompt.md) §4，并且**必须补两样**：`codegraph_explore <符号>`（一次拿源码 + 调用方 + 影响面，别让 L2 靠整读大文件自学接线）与**参考实现路径**（「照 `libs/x/y.cpp:42` 的写法」这种一句定位——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）**10 次 / 202KB**，就是因为 prompt 里只写了「实现这个」）。
+  - **盘点类**（recon / 影响面 / 文档漂移）→ [verifier-prompt.md](verifier-prompt.md) §5。
+- **`wait_agent` 超时后先 `list_agents`**：L1 等 L2 与 Lead 等 L1 同一条口径——超时只表示这一段没新输入；先 `list_agents` 确认子代理还在树上（`running` / `inactive` 都在），活着就继续做只读准备，**不要立刻原样重等**（retro #731：8/9 次超时后立刻重等，多付 1,013s）。
 
 ## 5. 反模式（本轮实测）
 
@@ -94,5 +98,8 @@
 | L2 用短名 `send_message` | 1 次不可解析（`frontend-impl` 需 `ticket-699/frontend-impl`） | 完整 agent 名 |
 | interim 发给 `lead` | 3/12 条误投 root，root 3 轮 ~15s 纯读，L1 失联 | 发给派发你的 agent |
 | L2 prompt 无工具路由块 | L2 用 `sed -n` 直打契约、整读 >200 行 docs | 照抄模板 |
+| `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
+| `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
+| 整份 `read` 长文档 | tc 整读 **68,242B** / vp 整读 **23,328B**（base `0af8ada8` 实量），本波分别整读 11 次 = 215KB / 6 次 = 86KB；按节 1–14KB | `contract_slice.py <stem> §N` 按节取（数字口径与逐节明细见 §3 开工前置第 1 条，**只在那里维护**） |
 | Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
 | L1 每轮跑整轮门禁 | 审查修复提交让整轮作废（本波 1,208s 算力白花） | 整轮只在最终 HEAD 跑一次（[ticket-closeout.md](ticket-closeout.md) §2） |
