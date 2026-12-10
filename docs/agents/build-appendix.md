@@ -418,7 +418,7 @@ Linux 默认 `DZ_WITH_MYSQL=ON`（根 `CMakeLists.txt`）；关掉它时 mysql �
 
 **`install/` 是唯一产物源**（#168）：运行、部署、打包都从这里取，`build/` 降为中间产物目录、禁止直接运行。
 
-**调试符号分离**：Release 带 `-g`，`scripts/install-artifacts.sh` 用 `objcopy --only-keep-debug` + `--strip-debug` + `--add-gnu-debuglink` 把符号抽到 `install/<plat>/<arch>/<cfg>-debug-symbols/`（约 345MB，不进部署包）。部署包因此从 401MB 降到约 66MB。崩溃分析用 `addr2line -e <symbols>/<name>.debug`。Windows 的 `.pdb` 同样不进包，由 tag 流水线单独归档。
+**调试符号分离**：Release 带 `-g`，`scripts/install-artifacts.sh` 用 `objcopy --only-keep-debug` + `--strip-debug` + `--add-gnu-debuglink` 把符号抽到 `install/<plat>/<arch>/<cfg>-debug-symbols/`（约 345MB，不进部署包）。部署包因此从 401MB 降到约 66MB。崩溃分析用 `addr2line -e <symbols>/<name>.debug`。Windows 的 `.pdb` 同样不进包，由 tag 流水线单独归档。**厂商二进制不参与分离**：install 树里的 ELF 若 SHA-256 命中 `third_party/` 下文件的集合（git 工作区含已跟踪与未忽略的新文件），即原样跳过（无人工文件名名单，新增厂商文件入库后自动生效），分离前后重新对账、变化即失败（#771 机械守卫）。
 
 ### 构建身份 BUILD_INFO（#515）
 

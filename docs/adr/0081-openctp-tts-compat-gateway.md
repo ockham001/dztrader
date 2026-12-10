@@ -158,3 +158,11 @@ handle 时才对——比编译期隔离脆弱得多，且把「哪个库生效�
 **决策 6 括号内「openctp 包本身是 UTF-8 + LF」经 #764 实测不成立**：发布包头文件实为 **GB18030 + CRLF**（`iconv -f GB18030` 可完整解码）。#766 落地时按 Lead 拍板 A 将 8 个 vendored 头文件（两平台各 4 份）规范化为 **UTF-8（无 BOM）+ LF**——MSVC `/utf-8 /W4 /WX` 对非 UTF-8 源文件报 **C4828**，Windows Release CI 必红。二进制不变，两平台头文件副本逐字节相同；逐文件 SHA 已按新字节更新于 [third_party/openctp/tts/VENDORED.md](../../third_party/openctp/tts/VENDORED.md)。
 
 本 Amend 不改变决策 6 的其他口径：只做逐文件 SHA 对账、不做 zip 同步（`scripts/check_openctp_vendored.py` 仍只跑 R1–R3，转码是升级者手工步骤），头文件从 openctp 包取、不含行情库——全部照旧。
+
+## Amend (#771)
+
+**Consequences「已知未处理」所列的 install-artifacts 既存问题已修复。** `scripts/install-artifacts.sh` 不再对 install 树内**所有** ELF 跑 `objcopy`：脚本先取 `third_party/` 下文件的 SHA-256 集合（git 工作区含已跟踪与未忽略的新文件），install 树里的 ELF 若 SHA 命中即视为厂商二进制、原样跳过（新增厂商文件入库后自动生效，无人工文件名名单）；分离调试符号后对跳过的厂商文件重新算 SHA 并与 `third_party/` 源文件比对，任何变化即非 0 退出并报出文件路径——「不修改厂商二进制」由此有机械守卫，与 `THIRD_PARTY_NOTICES.md` 的表述一致。
+
+实测（Linux x86_64 / GCC 13 / Release，2026-12-11，改动前后各跑一次 `./scripts/install-artifacts.sh`）：install 树中 `thostmduserapi_se.so`、`thosttraderapi_se.so`、`dztd_ctp_tts/thosttraderapi_se.so` 三个厂商二进制的 SHA-256 与 `third_party/` 对应源文件逐一相同，且均无 `.gnu_debuglink` 段；自产 ELF 仍 `--strip-debug` + debuglink、符号归档照常生成，摘要计数由改动前 `split=11` 变为 `split=8 vendor_kept=3`。反向验证：去掉「跳过厂商二进制」分支后跑同一脚本，守卫以非 0 退出并逐条报出被改写的厂商文件。
+
+本 Amend 不改变决策 1–7 与 Consequences 的其他口径。
