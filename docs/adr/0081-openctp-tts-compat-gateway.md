@@ -4,6 +4,8 @@
 
 Accepted（2026-12-10，设计会话；用户逐条拍板）
 
+部分取代 [ADR 0002](0002-migrate-to-cmake-conan.md) 决策 4（CTP 以 IMPORTED target 封装）：厂商库无 SONAME 时的链接形态由本 ADR 决策 4 修正——不用 `IMPORTED_NO_SONAME`，改为裸文件名 `-l:` + RPATH，IMPORTED target 退化为只提供 include 的 INTERFACE 目标。
+
 ## Context
 
 要接入 openctp 的 TTS 柜台（模拟交易环境），它提供「CTPAPI 兼容接口」：程序只替换
@@ -166,3 +168,15 @@ handle 时才对——比编译期隔离脆弱得多，且把「哪个库生效�
 实测（Linux x86_64 / GCC 13 / Release，2026-12-11，改动前后各跑一次 `./scripts/install-artifacts.sh`）：install 树中 `thostmduserapi_se.so`、`thosttraderapi_se.so`、`dztd_ctp_tts/thosttraderapi_se.so` 三个厂商二进制的 SHA-256 与 `third_party/` 对应源文件逐一相同，且均无 `.gnu_debuglink` 段；自产 ELF 仍 `--strip-debug` + debuglink、符号归档照常生成，摘要计数由改动前 `split=11` 变为 `split=8 vendor_kept=3`。反向验证：去掉「跳过厂商二进制」分支后跑同一脚本，守卫以非 0 退出并逐条报出被改写的厂商文件。
 
 本 Amend 不改变决策 1–7 与 Consequences 的其他口径。
+
+## Amend (#772)
+
+**决策 3 中 `isCtp` 的事实论证与实现不符，更正如下；决策本体（网关命名 `dztd_ctp_tts`、后缀取柜台名）不变。**
+
+前端判定（`apps/webui/frontend/src/components/trading/TdAccountFormModal.vue` 的 `isCtp`）与契约《td-config》§1 同规则：去掉 `dztd_` 前缀后取**第一个 `_` 之前**的一段作 `interface_type`，仅当它等于 `ctp` 时才渲染 CTP 字段区。据此：
+
+- `dztd_ctp_tts` → tail `ctp_tts` → `ctp`，**通过**（决策 3 选该命名正是为此）；
+- `dztd_ctp_openctp` → tail `ctp_openctp` → `ctp`，**通过**；
+- `dztd_openctp` → tail `openctp`（不含 `_`）→ `openctp`，**失败**——CTP 字段区被 `v-if` 隐藏、UI 无法建账户。
+
+决策 3 原文「`dztd_openctp` / `dztd_ctp_openctp` 之外的形态都会让前端 `isCtp` 判定失败」与上述实现不符：`dztd_openctp` 实际会失败，而 `dztd_ctp_tts` 这类 `ctp_` 前缀形态实际会通过。命名体系的结论不受影响——要派生 `ctp`，`ctp` 后必须紧接下划线，后缀取柜台名（`tts`）的决策照旧。

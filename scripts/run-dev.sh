@@ -6,8 +6,9 @@
 #   LNK1168（文件被运行中的进程占用），Linux 上虽因链接器先 unlink 而侥幸成功，
 #   但「跑的是哪一版」就说不清了。install/ 是唯一产物源：运行、部署、打包同源。
 #
-# DZTRADER_HOME 默认 <repo>/.dztrader_dev；已设置则尊重调用方（并行跑多个栈时
-# 直接 DZTRADER_HOME=... ./scripts/run-dev.sh，不需要额外参数）。
+# DZTRADER_HOME 默认 <repo>/.dztrader_dev；已设置则尊重调用方，但值必须是绝对路径
+# （相对值在 dz* 进程启动时即失败，不按 cwd 归一化；并行跑多个栈时直接
+# DZTRADER_HOME=/abs/path ./scripts/run-dev.sh，不需要额外参数）。
 #
 # 用法:
 #   ./scripts/run-dev.sh                # build + install + 启动
@@ -34,7 +35,7 @@ while [ $# -gt 0 ]; do
             echo "  默认: build + install + 启动 master"
             echo "  --no-build: 跳过 build/install，直接启动"
             echo "  --stop: 停止 master 及其子进程"
-            echo "  DZTRADER_HOME 已设置时尊重调用方（默认 <repo>/.dztrader_dev）"
+            echo "  DZTRADER_HOME 已设置时尊重调用方（必须是绝对路径；默认 <repo>/.dztrader_dev）"
             exit 0
             ;;
         *) echo "错误: 未知参数 $1" >&2; exit 1 ;;
