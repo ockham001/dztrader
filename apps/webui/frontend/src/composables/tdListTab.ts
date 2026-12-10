@@ -95,6 +95,60 @@ export function isTdListLastSelectedAccount(store: TdListTabStore, account: stri
 }
 
 /**
+ * 筛选后**实际参与查询的账户**（`createTdListStore` 工厂与历史 tab 适配器共用同一实现）。
+ *
+ * 语义（三条，缺一不可）：
+ * - 选项全集为空 → 返回空数组（没有可比对的集合）；
+ * - 未改过筛选（`filterTouched === false`）→ 选项全集即全集（账户集合变化自动跟随全选）；
+ * - 改过筛选 → 勾选集与选项全集**求交**（已删除/离线的历史账户不会被选项全集剔掉以外的东西
+ *   放过——选项全集是唯一裁决者）。
+ *
+ * 输出恒为**字典序升序**，且**不修改任何入参数组**：纯函数不应有副作用，因此排序前先复制
+ * （调用方可能直接把 props/响应里的数组传进来）。
+ *
+ * 空数组的现实含义是契约 rest §2.9.2 的缺省语义「全部账户」——请求省略 accounts 时由
+ * {@link tdListAllAccountsSelected} 判定，两者口径必须一致。
+ *
+ * #750 收敛：此前工厂闭包与历史 tab 适配器各有一份内联实现，两侧口径必须逐字一致，否则
+ * 「UI 显示筛了 2/N、请求却没带 accounts」这类分裂状态会随一侧的修补悄悄回归。
+ *
+ * 范围说明：本函数收敛的是**列表工厂与历史 tab 适配器**这一对（#737 / #738 遗留）。
+ * `stores/tdPositions.ts` 里另有一份同口径的实现（面板净仓口径，`filterTouched` 分支不排序），
+ * 那是另一个消费面、不在 #750 写作用域内，未在此收敛。
+ */
+export function tdListEffectiveAccounts(
+  accountOptions: string[],
+  accountFilter: Set<string>,
+  filterTouched: boolean,
+): string[] {
+  if (accountOptions.length === 0) return []
+  const chosen = filterTouched
+    ? [...accountFilter].filter(account => accountOptions.includes(account))
+    : accountOptions
+  // 复制后排序：`chosen` 在未改过筛选时就是入参数组本身，原地排序会把副作用泄给调用方
+  return [...chosen].sort()
+}
+
+/**
+ * 是否**全选**（决定请求是否省略 accounts 参数）：工厂与历史 tab 适配器共用同一实现。
+ *
+ * 空筛选等价于全选：契约 rest §2.9.2 缺省 = 该作用域全部账户，两者不能出现「UI 说筛了、
+ * 请求却没带」的分裂状态；选项全集为空也算全选（没有可筛的对象）。
+ *
+ * 与 {@link tdListEffectiveAccounts} 配套使用：`effectiveAccounts` 传 {@link tdListEffectiveAccounts}
+ * 的结果。#750 收敛：两处调用点共用同一份判定。
+ */
+export function tdListAllAccountsSelected(
+  accountOptions: string[],
+  effectiveAccounts: string[],
+): boolean {
+  const total = accountOptions.length
+  if (total === 0) return true
+  const effective = effectiveAccounts.length
+  return effective === 0 || effective === total
+}
+
+/**
  * 切换单个账户（重置游标重拉由 store 负责）。
  *
  * 不允许取消最后一个账户：空列表在契约里的语义是「缺省 = 全部账户」（rest §2.9.2），
