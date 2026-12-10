@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import FundsTab from '../FundsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
+import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
+import { useToastStore } from '@/stores/toast'
 import type { TdTradingAccountRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
@@ -98,6 +103,8 @@ function listResponse(items: TdTradingAccountRow[], overrides: Record<string, un
 
 describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest §2.9.4/§2.9.11）', () => {
   beforeEach(() => {
+    // #740：组件内 useTableExport 会取 toast store，挂载前必须有活动 Pinia
+    setActivePinia(createPinia())
     vi.useFakeTimers()
     vi.resetAllMocks()
   })
@@ -334,6 +341,160 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     expect(empty.exists()).toBe(true)
     expect(empty.text()).toContain('该交易日暂无资金数据')
     expect(empty.text()).not.toContain('暂无历史账户')
+    wrapper.unmount()
+  })
+})
+
+describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 TSV）', () => {
+
+  let download: DownloadStub | null = null
+
+  /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
+  function stubDownload(): DownloadStub {
+    download = installDownloadStub()
+    return download
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    // FileReader 在假定时器下不可靠：导出用例一律用真实定时器
+    vi.useRealTimers()
+  })
+
+  afterEach(() => {
+    download?.restore()
+    download = null
+    restoreClipboard()
+    vi.restoreAllMocks()
+  })
+
+  it('导出 CSV：按当前筛选调资金端点（date + accounts，一页即全量），文件名/中文表头/数据行齐备', async () => {
+    const download = stubDownload()
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
+      fund(),
+      fund({
+        account_id: 'acc_b',
+        balance: 0,
+        available: 0,
+        frozen: 0,
+        commission: 0,
+        margin: 0,
+        withdraw_quota: 0,
+        deposit: 0,
+        withdraw: 500,
+        seq: 4,
+      }),
+    ]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    // 资金端点不分页：导出请求只带当前作用域（date + 生效账户筛选），不出现 limit/cursor
+    expect(tdApi.getTradingAccounts).toHaveBeenLastCalledWith({
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
+    expect(download.blobs).toHaveLength(1)
+    expect(download.filename()).toMatch(/^资金-20261009-\d{8}-\d{6}\.csv$/)
+
+    const csv = await readCsvBlob(download.blobs[0]!)
+    // 表头 = 页面中文列标签；两行数据；金额含逗号 → RFC 4180 引号包裹
+    expect(csv).toContain('账户,权益,可用,冻结,保证金,手续费,可取,出入金,数据日期')
+    expect(csv.split('\r\n').filter(Boolean)).toHaveLength(3)
+    expect(csv).toContain('乙账户')
+    expect(csv).toContain('"1,234,567.89"')
+    expect(csv).toContain('入 +10,000.00 / 出 -0')
+    // 完成后回到 idle：进度提示消失、提示成功
+    expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+    expect(useToastStore().items.map(item => item.message)).toContain('已导出 2 行')
+    wrapper.unmount()
+  })
+
+  it('导出失败可见：降级原因进错误条 + toast，且全家桶里没有「已导出」', async () => {
+    stubDownload()
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue({ available: false, reason: 'busy' })
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.get('[data-test="td-export-error"]')
+    expect(error.text()).toBe('导出失败：交易库繁忙')
+    expect(error.attributes('role')).toBe('alert')
+    const messages = useToastStore().items.map(item => item.message)
+    expect(messages).toContain('导出失败：交易库繁忙')
+    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('导出中取消：请求挂起时点取消 → resolve 后不生成文件、提示已取消（不说成已导出）', async () => {
+    const download = stubDownload()
+    const initial = listResponse([fund()])
+    let resolveExport: ((value: Awaited<ReturnType<typeof tdApi.getTradingAccounts>>) => void) | null = null
+    vi.mocked(tdApi.getTradingAccounts)
+      .mockResolvedValueOnce(initial)
+      .mockImplementationOnce(() => new Promise(resolve => { resolveExport = resolve }))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="td-export-progress"]').text()).toContain('已拉 0 行')
+
+    await wrapper.find('[data-test="td-export-cancel"]').trigger('click')
+    resolveExport!(initial)
+    await flushPromises()
+
+    expect(download.blobs).toHaveLength(0)
+    expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-export-error"]').exists()).toBe(false)
+    const messages = useToastStore().items.map(item => item.message)
+    expect(messages.some(message => message.includes('已取消导出'))).toBe(true)
+    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('复制选中行：无选中禁用；勾选一行后 TSV 带中文表头并提示已复制；表头复选框全选/取消', async () => {
+    const writeText = vi.fn(async (_text: string) => true)
+    installClipboardStub({ writeText })
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
+      fund(),
+      fund({ account_id: 'acc_b', seq: 4 }),
+    ]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const copyButton = () => wrapper.get('[data-test="td-copy-selected"]')
+    expect(copyButton().attributes('disabled')).toBeDefined()
+    const boxes = wrapper.findAll('[data-test="td-fund-select"]')
+    expect(boxes).toHaveLength(2)
+    // 行选择复选框必须有可读标签（图标/位置都不足以让屏幕阅读器识别）
+    expect(boxes[0]!.attributes('aria-label')).toContain('选择资金行')
+
+    // 表头复选框：全选已加载行 → 再点取消
+    const selectAll = wrapper.get('[data-test="td-funds-select-all"]')
+    expect(selectAll.attributes('aria-label')).toBe('全选已加载的资金行')
+    await selectAll.trigger('change')
+    expect(copyButton().text()).toContain('2')
+    await selectAll.trigger('change')
+    expect(copyButton().attributes('disabled')).toBeDefined()
+
+    // 单行勾选 → 复制（TSV 首行是中文表头，1 行数据）
+    await wrapper.findAll('[data-test="td-fund-select"]')[0]!.trigger('change')
+    expect(copyButton().attributes('disabled')).toBeUndefined()
+    await copyButton().trigger('click')
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const text = writeText.mock.calls[0]![0] as string
+    expect(text.split('\r\n')[0]).toBe('账户\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金\t数据日期')
+    expect(text.split('\r\n')).toHaveLength(2)
+    expect(text).toContain('1,234,567.89')
+    expect(useToastStore().items.map(item => item.message)).toContain('已复制 1 行')
     wrapper.unmount()
   })
 })

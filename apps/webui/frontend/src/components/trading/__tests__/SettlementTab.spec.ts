@@ -3,8 +3,10 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import SettlementTab from '../SettlementTab.vue'
 import { tdApi } from '@/api/td'
-import type { TdHistoryAccountEntry } from '@/api/td'
+import type { TdHistoryAccountEntry, TdSettlementStatement } from '@/api/td'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
 import { useToastStore } from '@/stores/toast'
 
 // #739：结算单 tab 是**纯文本三态**组件——命中（200 text/plain 原文）/ 无记录（404）/
@@ -250,6 +252,111 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
     expect(empty.text()).toContain('暂无账户')
     expect(tdApi.getSettlementStatement).not.toHaveBeenCalled()
     expect(wrapper.find('[data-test="td-settlement-account"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单原文，一行一份）', () => {
+
+  let download: DownloadStub | null = null
+
+  /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
+  function stubDownload(): DownloadStub {
+    download = installDownloadStub()
+    return download
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    // FileReader 在假定时器下不可靠：导出用例一律用真实定时器
+    vi.useRealTimers()
+  })
+
+  afterEach(() => {
+    download?.restore()
+    download = null
+    restoreClipboard()
+    vi.restoreAllMocks()
+  })
+
+  it('导出 CSV：遍历该日全部账户，available 收一行、empty（404）跳过；文件名/表头/原文引号包裹', async () => {
+    const download = stubDownload()
+    vi.mocked(tdApi.getSettlementStatement).mockImplementation(
+      async ({ accountId }): Promise<TdSettlementStatement> => (
+        accountId === 'acc_b' ? { kind: 'empty' } : { kind: 'available', content: STATEMENT }
+      ),
+    )
+    const wrapper = mount(SettlementTab, { props: props() })
+    await flushPromises()
+
+    // 只导出、不参与行复制：共用操作条里没有「复制选中行」
+    expect(wrapper.find('[data-test="td-copy-selected"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-export-start"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    // 挂载时查过一次 acc_a；导出按 accountOptions 顺序逐个查（acc_b 的 404 被跳过）
+    expect(vi.mocked(tdApi.getSettlementStatement).mock.calls.map(call => call[0]))
+      .toEqual([
+        { accountId: 'acc_a', date: DATE },
+        { accountId: 'acc_a', date: DATE },
+        { accountId: 'acc_b', date: DATE },
+      ])
+    expect(download.blobs).toHaveLength(1)
+    expect(download.filename()).toMatch(/^结算单-20261009-\d{8}-\d{6}\.csv$/)
+
+    const csv = await readCsvBlob(download.blobs[0]!)
+    // 4 列中文表头；acc_b 无结算单被跳过 → 表头 + 1 行 = 2 条记录
+    expect(csv).toContain('账户,账户名称,交易日,结算单原文')
+    expect(csv.split('\r\n').filter(Boolean)).toHaveLength(2)
+    // 原文里的换行/逗号不做 trim/替换，由 RFC 4180 引号包裹
+    expect(csv).toContain(',"交易结算单\n账户：acc_a')
+    expect(csv).toContain('平仓盈亏：-2,500.50')
+    // 完成后回到 idle + 成功提示
+    expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+    expect(useToastStore().items.map(item => item.message)).toContain('已导出 1 行')
+    wrapper.unmount()
+  })
+
+  it('导出失败可见：降级账户抛可读原因 → 错误条 + toast 含「导出失败」，不含「已导出」', async () => {
+    stubDownload()
+    vi.mocked(tdApi.getSettlementStatement)
+      .mockResolvedValueOnce({ kind: 'available', content: STATEMENT })
+      .mockResolvedValue({ kind: 'degraded', reason: 'busy' })
+    const wrapper = mount(SettlementTab, { props: props() })
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.get('[data-test="td-export-error"]')
+    expect(error.text()).toBe('导出失败：交易库繁忙')
+    expect(error.attributes('role')).toBe('alert')
+    const messages = useToastStore().items.map(item => item.message)
+    expect(messages).toContain('导出失败：交易库繁忙')
+    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    // 复制原文按钮仍在（导出失败不影响当前单账户正文的复制能力）
+    expect(wrapper.find('[data-test="td-settlement-copy"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('复制原文是独立路径：仍写剪贴板原文、不进 CSV 逻辑', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    installClipboardStub({ writeText })
+    vi.mocked(tdApi.getSettlementStatement).mockResolvedValue({
+      kind: 'available',
+      content: STATEMENT,
+    })
+    const wrapper = mount(SettlementTab, { props: props() })
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-settlement-copy"]').trigger('click')
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledWith(STATEMENT)
+    expect(useToastStore().items.map(item => item.message)).toContain('已复制结算单')
     wrapper.unmount()
   })
 })

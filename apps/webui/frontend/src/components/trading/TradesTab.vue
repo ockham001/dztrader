@@ -24,10 +24,19 @@ import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { TD_TRADES_WINDOW_CAPACITY } from '@/stores/tdTrades'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { createTdListStore } from '@/composables/tdListStore'
 import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
+import {
+  collectPagedRows,
+  degradedReasonText,
+  exportColumnsFromTable,
+  useRowSelection,
+  useTableExport,
+} from '@/composables/tableExport'
+import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { tdApi } from '@/api/td'
 import {
@@ -123,10 +132,12 @@ function isLastSelectedAccount(account: string): boolean {
 }
 
 function toggleAccount(account: string): void {
+  clearSelection()
   toggleTdListAccount(store, account)
 }
 
 function selectAll(): void {
+  clearSelection()
   void store.selectAllAccounts()
 }
 
@@ -156,6 +167,7 @@ function jumpToTop(): void {
 
 /** 手动刷新：丢弃游标从首页重拉（与日切/data_changed 同一路径） */
 function refresh(): void {
+  clearSelection()
   refreshTdList(store)
 }
 
@@ -177,6 +189,64 @@ const COLUMNS: TdListColumn[] = [
   { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy' },
 ]
 
+// ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
+
+const {
+  selectedKeys, selectedRows, allSelected, someSelected,
+  toggleRowSelection, toggleSelectAll, clearSelection,
+} = useRowSelection<TdTradeRow>(() => store.rows, row => tradeKey(row))
+
+// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+
+/**
+ * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
+ * 小数位；账户名走 `tdAccounts.displayName`，改名即时生效）。
+ */
+const EXPORT_CELLS: Record<string, (row: TdTradeRow) => string> = {
+  time: row => formatTdTime(row.time),
+  account: row => tdAccounts.displayName(row.account_id),
+  instrument: row => row.instrument_id,
+  direction: row => tdDirectionText(row.direction),
+  effect: row => tdPositionEffectText(row.position_effect),
+  price: row => formatTdPrice(row.price, row.price_decimals),
+  volume: row => String(row.volume),
+  orderId: row => String(row.order_id),
+  strategy: row => row.strategy_id,
+}
+
+/** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
+const EXPORT_COLUMNS: readonly ExportColumn<TdTradeRow>[] =
+  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
+
+/**
+ * 导出数据源：**当前筛选条件（交易日 + 账户筛选）下的全部行**——按游标翻完全部分页
+ * （`limit=1000`，契约允许的最大值），不是只导屏幕上已加载的窗口。
+ */
+function collectTradesForExport(ctx: ExportRunContext): Promise<readonly TdTradeRow[]> {
+  return collectPagedRows(async (query) => {
+    const response = await tdApi.getTrades({
+      ...query,
+      date: props.date,
+      accounts: store.allAccountsSelected ? undefined : store.effectiveAccounts,
+    })
+    if (response.available === false) {
+      // 降级不得当成空结果导出：抛可读原因，由 composable 统一提示「导出失败：…」
+      throw new Error(degradedReasonText(response.reason))
+    }
+    return response
+  }, ctx)
+}
+
+const {
+  exporting, collectedRows, errorText, canExport,
+  startExport, cancelExport, copyRows,
+} = useTableExport<TdTradeRow>({
+  tabLabel: '成交',
+  tradingDay: () => props.date,
+  columns: () => EXPORT_COLUMNS,
+  collect: collectTradesForExport,
+})
+
 onMounted(() => {
   // 挂载即按当前作用域拉首屏（页面在 ready 后才挂载本组件，props 已就位）
   void store.init()
@@ -194,6 +264,7 @@ onUnmounted(() => {
 watch(
   () => [props.date, props.accountOptions] as const,
   ([date, accounts]) => {
+    clearSelection()
     void store.setScope({ date, accounts }, { reload: true })
   },
 )
@@ -216,6 +287,16 @@ watch(filterAccountOptions, options => {
         <span v-if="store.loading" class="td-trades__loading">加载中...</span>
       </div>
       <div class="td-trades__toolbar-right">
+        <TdExportToolbar
+          :exporting="exporting"
+          :exported-rows="collectedRows"
+          :error-text="errorText"
+          :selected-count="selectedRows.length"
+          :export-disabled="!canExport"
+          @export="startExport"
+          @cancel="cancelExport"
+          @copy-selected="copyRows(selectedRows)"
+        />
         <div class="td-trades__filter">
           <button
             class="ds-btn ds-btn--secondary ds-btn--sm"
@@ -297,6 +378,17 @@ watch(filterAccountOptions, options => {
 
     <div class="td-trades__table">
       <div class="td-trades__header" data-test="td-trades-header">
+        <span class="td-trade__col td-trade__col--select">
+          <input
+            type="checkbox"
+            :checked="allSelected"
+            :indeterminate.prop="someSelected"
+            :disabled="store.rows.length === 0"
+            aria-label="全选已加载的成交行"
+            data-test="td-trades-select-all"
+            @change="toggleSelectAll"
+          >
+        </span>
         <span
           v-for="column in COLUMNS"
           :key="column.key"
@@ -331,6 +423,15 @@ watch(filterAccountOptions, options => {
         >
           <template #default="{ item }">
             <div class="td-trade" :data-trade-id="item.trade_id">
+              <span class="td-trade__col td-trade__col--select">
+                <input
+                  type="checkbox"
+                  :checked="selectedKeys.has(tradeKey(item))"
+                  :aria-label="`选择成交 ${tradeKey(item)}`"
+                  data-test="td-trade-select"
+                  @change="toggleRowSelection(item)"
+                >
+              </span>
               <span class="td-trade__col td-trade__col--time">{{ formatTdTime(item.time) }}</span>
               <span class="td-trade__col td-trade__col--account" :title="item.account_id">{{ tdAccounts.displayName(item.account_id) }}</span>
               <span class="td-trade__col td-trade__col--instrument" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
@@ -545,6 +646,9 @@ watch(filterAccountOptions, options => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+.td-trade__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
 .td-trade__col--time { flex: 0 0 72px; color: var(--text-secondary); }
 .td-trade__col--account { flex: 0 0 110px; }

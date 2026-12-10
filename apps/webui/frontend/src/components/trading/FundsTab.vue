@@ -25,10 +25,22 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { createTdHistoryListFilter } from './PositionsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
-import { createTdRetryTimer, tdDegradedText } from '@/composables/tdListStore'
+import {
+  createTdRetryTimer,
+  tdDegradedText,
+} from '@/composables/tdListStore'
+import {
+  collectPagedRows,
+  degradedReasonText,
+  exportColumnsFromTable,
+  useRowSelection,
+  useTableExport,
+} from '@/composables/tableExport'
+import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { formatDepositWithdraw, formatTdMoney } from '@/composables/tdFundView'
 import { formatTdDate } from '@/composables/tdPositionView'
@@ -145,6 +157,8 @@ async function loadRows(reset: boolean): Promise<void> {
 
 /** 重拉当前作用域（切日期 / 切筛选 / 手动刷新共用的同一入口） */
 function reload(): Promise<void> {
+  // 作用域/筛选变了，旧选择不再可信（#740：复制选中行只作用于当前已加载行）
+  clearSelection()
   return loadRows(true)
 }
 
@@ -180,15 +194,18 @@ function isLastSelectedAccount(account: string): boolean {
 }
 
 function toggleAccount(account: string): void {
+  clearSelection()
   toggleTdListAccount(filterStore, account)
 }
 
 function selectAll(): void {
+  clearSelection()
   void filterStore.selectAllAccounts()
 }
 
 /** 手动刷新列表：从首页重拉（与切日期/切筛选同一路径） */
 function refresh(): void {
+  clearSelection()
   refreshTdList(filterStore)
 }
 
@@ -222,6 +239,8 @@ const refreshError = ref<string | null>(null)
  */
 async function handleRefreshAll(): Promise<void> {
   if (!refreshAvailable.value || refreshing.value) return
+  // 请求只表示帧已入通道、不会自动重拉：列表还是上一份快照，选择先清空（#740）
+  clearSelection()
   refreshing.value = true
   receipt.value = null
   refreshError.value = null
@@ -276,6 +295,65 @@ const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '数据日期', className: 'td-fund__col td-fund__col--date' },
 ]
 
+// ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
+
+const {
+  selectedKeys, selectedRows, allSelected, someSelected,
+  toggleRowSelection, toggleSelectAll, clearSelection,
+} = useRowSelection<TdTradingAccountRow>(() => rows.value, row => row.account_id)
+
+// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+
+/**
+ * 导出单元格取值：与行模板**同一组展示纯函数**（`has_data:false` 整行占位、无记录行日期占位；
+ * 不在导出路径另写一套格式化）。
+ */
+const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
+  account: row => accountLabel(row.account_id),
+  balance: row => fundMoney(row, row.balance),
+  available: row => fundMoney(row, row.available),
+  frozen: row => fundMoney(row, row.frozen),
+  margin: row => fundMoney(row, row.margin),
+  commission: row => fundMoney(row, row.commission),
+  withdraw: row => fundMoney(row, row.withdraw_quota),
+  flow: row => fundFlow(row),
+  date: row => fundDate(row),
+}
+
+/** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
+const EXPORT_COLUMNS: readonly ExportColumn<TdTradingAccountRow>[] =
+  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
+
+/**
+ * 导出数据源：当前筛选条件（交易日 + 账户筛选）下的**全部资金行**。
+ *
+ * 资金端点**不分页**（`next_cursor` 恒 null，契约 rest §2.9.2），`collectPagedRows` 一页即全量；
+ * 这里复用同一收集器只为与其它 tab 共用降级/取消/进度口径，不自写轨迹循环。
+ */
+function collectFundsForExport(ctx: ExportRunContext): Promise<readonly TdTradingAccountRow[]> {
+  return collectPagedRows(async () => {
+    const response = await tdApi.getTradingAccounts({
+      date: props.date,
+      accounts: accountsParam(),
+    })
+    if (response.available === false) {
+      // 降级不得当成空结果导出：抛可读原因，由 composable 统一提示「导出失败：…」
+      throw new Error(degradedReasonText(response.reason))
+    }
+    return response
+  }, ctx)
+}
+
+const {
+  exporting, collectedRows, errorText, canExport,
+  startExport, cancelExport, copyRows,
+} = useTableExport<TdTradingAccountRow>({
+  tabLabel: '资金',
+  tradingDay: () => props.date,
+  columns: () => EXPORT_COLUMNS,
+  collect: collectFundsForExport,
+})
+
 onMounted(() => {
   // 页面在 ready 后才挂载本组件，props 已就位；重新武装降级重试定时器（卸载只停流量）
   retryTimer.reset()
@@ -318,6 +396,16 @@ watch(filterAccountOptions, options => {
         <span v-if="loading" class="td-funds__loading">加载中...</span>
       </div>
       <div class="td-funds__toolbar-right">
+        <TdExportToolbar
+          :exporting="exporting"
+          :exported-rows="collectedRows"
+          :error-text="errorText"
+          :selected-count="selectedRows.length"
+          :export-disabled="!canExport"
+          @export="startExport"
+          @cancel="cancelExport"
+          @copy-selected="copyRows(selectedRows)"
+        />
         <div class="td-funds__filter">
           <button
             class="ds-btn ds-btn--secondary ds-btn--sm"
@@ -412,6 +500,17 @@ watch(filterAccountOptions, options => {
 
     <div class="td-funds__table">
       <div class="td-funds__header">
+        <span class="td-fund__col td-fund__col--select">
+          <input
+            type="checkbox"
+            :checked="allSelected"
+            :indeterminate.prop="someSelected"
+            :disabled="rows.length === 0"
+            aria-label="全选已加载的资金行"
+            data-test="td-funds-select-all"
+            @change="toggleSelectAll"
+          >
+        </span>
         <span
           v-for="column in COLUMNS"
           :key="column.key"
@@ -442,6 +541,15 @@ watch(filterAccountOptions, options => {
             :data-account-id="row.account_id"
             :title="row.has_data ? undefined : '该账户无资金记录'"
           >
+            <span class="td-fund__col td-fund__col--select">
+              <input
+                type="checkbox"
+                :checked="selectedKeys.has(row.account_id)"
+                :aria-label="`选择资金行 ${accountLabel(row.account_id)}`"
+                data-test="td-fund-select"
+                @change="toggleRowSelection(row)"
+              >
+            </span>
             <span class="td-fund__col td-fund__col--account" :title="row.account_id">{{ accountLabel(row.account_id) }}</span>
             <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.balance) }}</span>
             <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.available) }}</span>
@@ -639,6 +747,9 @@ watch(filterAccountOptions, options => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+.td-fund__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
 .td-fund__col--account { flex: 0 0 120px; }
 .td-fund__col--money { flex: 0 0 110px; text-align: right; }

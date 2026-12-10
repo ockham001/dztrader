@@ -10,6 +10,10 @@ import {
 } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useAuthStore } from '@/stores/auth'
+import { useToastStore } from '@/stores/toast'
+import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdOrderRow } from '@/types/api'
@@ -523,5 +527,193 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     await vi.advanceTimersByTimeAsync(60_000)
 
     expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
+  })
+
+  // ===== 导出 / 复制（#740：导出全部筛选结果 CSV + 复制选中行 TSV）=====
+
+  describe('导出与复制（#740）', () => {
+
+    let download: DownloadStub | null = null
+
+    /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
+    function stubDownload(): DownloadStub {
+      download = installDownloadStub()
+      return download
+    }
+
+    afterEach(() => {
+      download?.restore()
+      download = null
+      restoreClipboard()
+      vi.restoreAllMocks()
+    })
+
+    it('导出 CSV：按游标拉全量（limit=1000，不是只导已加载页），文件名/中文表头/CRLF 齐备', async () => {
+      // FileReader 在假定时器下不可靠：本用例用真实定时器
+      vi.useRealTimers()
+      const download = stubDownload()
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query = {}) => {
+        if (query.limit !== 1000) return listResponse([row({ order_id: 1 })])
+        if (query.cursor === undefined) {
+          return listResponse([row({ order_id: 1 }), row({ order_id: 2 })], { next_cursor: 'c1' })
+        }
+        return listResponse([row({ order_id: 3 })])
+      })
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+
+      const exportQueries = vi.mocked(tdApi.getOrders).mock.calls
+        .map(call => call[0])
+        .filter(query => query?.limit === 1000)
+      expect(exportQueries).toEqual([
+        { limit: 1000, date: SELECTED_DAY, accounts: undefined },
+        { limit: 1000, cursor: 'c1', date: SELECTED_DAY, accounts: undefined },
+      ])
+      expect(download.blobs).toHaveLength(1)
+      expect(download.filename()).toMatch(/^委托-20261009-\d{8}-\d{6}\.csv$/)
+      const csv = await readCsvBlob(download.blobs[0]!)
+      // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
+      expect(csv).toContain('时间,账户,合约,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略')
+      expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
+      expect(csv).toContain('rb2601')
+      // 完成后回到 idle：进度提示消失、提示成功
+      expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+      expect(useToastStore().items.map(item => item.message)).toContain('已导出 3 行')
+    })
+
+    it('导出范围跟随当前账户筛选（accounts 参数 = 生效筛选，不是全部）', async () => {
+      vi.useRealTimers()
+      stubDownload()
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query = {}) => {
+        if (query.limit === 1000) return listResponse([row({ order_id: 1 })])
+        return listResponse([row({ order_id: 1, account_id: 'acc_a' })])
+      })
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+      // 取消勾选 acc_a → 生效筛选只剩 acc_b
+      await wrapper.find('[aria-controls="td-order-account-filter"]').trigger('click')
+      const boxes = wrapper.findAll('[data-test="td-account-filter"] input[type="checkbox"]')
+      await boxes[0]!.trigger('change')
+      await flushPromises()
+
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+      expect(vi.mocked(tdApi.getOrders)).toHaveBeenLastCalledWith({
+        limit: 1000,
+        date: SELECTED_DAY,
+        accounts: ['acc_b'],
+      })
+    })
+
+    it('导出一页后显示「已拉 N 行」进度，取消则不生成文件（且不报成功）', async () => {
+      stubDownload()
+      let resolveSecond: ((value: Awaited<ReturnType<typeof tdApi.getOrders>>) => void) | null = null
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query = {}) => {
+        if (query.limit !== 1000) return listResponse([row({ order_id: 1 })])
+        if (query.cursor === undefined) {
+          return listResponse([row({ order_id: 1 })], { next_cursor: 'c1' })
+        }
+        return new Promise(resolve => { resolveSecond = resolve })
+      })
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+
+      const progress = wrapper.get('[data-test="td-export-progress"]')
+      expect(progress.text()).toContain('已拉 1 行')
+      expect(wrapper.find('[data-test="td-export-start"]').exists()).toBe(false)
+
+      await wrapper.find('[data-test="td-export-cancel"]').trigger('click')
+      resolveSecond!(listResponse([row({ order_id: 2 })]))
+      await flushPromises()
+
+      expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+      expect(wrapper.find('[data-test="td-export-error"]').exists()).toBe(false)
+      const messages = useToastStore().items.map(item => item.message)
+      expect(messages.some(message => message.includes('已取消导出'))).toBe(true)
+      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    })
+
+    it('导出失败可见且文案不说成成功（降级与网络失败两条路径）', async () => {
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query = {}) => {
+        if (query.limit === 1000) return { available: false, reason: 'busy' }
+        return listResponse([row({ order_id: 1 })])
+      })
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+
+      const error = wrapper.get('[data-test="td-export-error"]')
+      expect(error.text()).toBe('导出失败：交易库繁忙')
+      expect(error.attributes('role')).toBe('alert')
+      let messages = useToastStore().items.map(item => item.message)
+      expect(messages).toContain('导出失败：交易库繁忙')
+      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+
+      // 网络失败同样可见；错误文案不被上一条覆盖成「成功」
+      vi.mocked(tdApi.getOrders).mockImplementation(async (query = {}) => {
+        if (query.limit === 1000) throw new Error('网络错误')
+        return listResponse([row({ order_id: 1 })])
+      })
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-test="td-export-error"]').text()).toBe('导出失败：网络错误')
+      messages = useToastStore().items.map(item => item.message)
+      expect(messages).toContain('导出失败：网络错误')
+      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    })
+
+    it('复制选中行：无选中禁用；选中后输出带中文表头的 TSV 并提示成功', async () => {
+      const writeText = vi.fn(async (_text: string) => true)
+      installClipboardStub({ writeText })
+      vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+        row({ order_id: 1 }),
+        row({ order_id: 2 }),
+      ]))
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+
+      const copyButton = () => wrapper.get('[data-test="td-copy-selected"]')
+      expect(copyButton().attributes('disabled')).toBeDefined()
+      const boxes = wrapper.findAll('[data-test="td-order-select"]')
+      expect(boxes).toHaveLength(2)
+
+      await boxes[0]!.trigger('change')
+      expect(copyButton().attributes('disabled')).toBeUndefined()
+      expect(copyButton().text()).toContain('1')
+      await copyButton().trigger('click')
+      await flushPromises()
+
+      expect(writeText).toHaveBeenCalledTimes(1)
+      const text = writeText.mock.calls[0]![0] as string
+      expect(text.split('\r\n')[0]).toBe('时间\t账户\t合约\t方向\t开平\t价格\t数量\t已成交\t成交均价\t状态\t委托号\t策略')
+      expect(text.split('\r\n')[1]).toContain('rb2601')
+      expect(text.split('\r\n')).toHaveLength(2)
+      expect(useToastStore().items.map(item => item.message)).toContain('已复制 1 行')
+    })
+
+    it('表头复选框全选已加载行 / 再点取消全选', async () => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+        row({ order_id: 1 }),
+        row({ order_id: 2 }),
+      ]))
+      const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+      await flushPromises()
+      const selectAll = () => wrapper.get('[data-test="td-orders-select-all"]')
+      const checkedCount = () => wrapper
+        .findAll('[data-test="td-order-select"]')
+        .filter(box => (box.element as HTMLInputElement).checked).length
+
+      await selectAll().trigger('change')
+      expect(checkedCount()).toBe(2)
+      expect(wrapper.get('[data-test="td-copy-selected"]').text()).toContain('2')
+      await selectAll().trigger('change')
+      expect(checkedCount()).toBe(0)
+      expect(wrapper.get('[data-test="td-copy-selected"]').attributes('disabled')).toBeDefined()
+    })
   })
 })

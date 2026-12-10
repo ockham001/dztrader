@@ -21,10 +21,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { copyTextToClipboard } from '@/composables/clipboard'
 import { createTdRetryTimer, tdDegradedText } from '@/composables/tdListStore'
+import { degradedReasonText, throwIfExportCancelled, useTableExport } from '@/composables/tableExport'
+import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import { useToastStore } from '@/stores/toast'
 import type { TdDegradedReason } from '@/types/api'
 
@@ -183,6 +186,66 @@ async function handleCopy(): Promise<void> {
   }
 }
 
+// ===== 导出 CSV（#740：复制原文按钮独立保留；CSV = 该交易日全部账户的结算单原文，一行一份）=====
+
+/** 导出行：一行 = 一个账户在该交易日的一份结算单原文 */
+interface SettlementExportRow {
+  account_id: string
+  account_name: string
+  content: string
+}
+
+/**
+ * CSV 列 = 账户 / 账户名称 / 交易日 / 结算单原文。
+ * 原文里的换行/逗号由 CSV 纯函数按 RFC 4180 引号包裹，**不在这里 trim/替换**。
+ */
+const EXPORT_COLUMNS: readonly ExportColumn<SettlementExportRow>[] = [
+  { label: '账户', value: row => row.account_id },
+  { label: '账户名称', value: row => row.account_name },
+  { label: '交易日', value: () => props.date },
+  { label: '结算单原文', value: row => row.content },
+]
+
+/**
+ * 导出数据源：遍历页面下发的该交易日**全部历史账户**，逐个直查结算单原文。
+ *
+ * - `empty`（404）= 该账户该日无结算单，跳过（不是失败）；
+ * - `degraded` = 交易库不可读，抛可读原因由 composable 统一提示「导出失败：…」；
+ * - 每账户前后查一次取消、每收集一行回报进度（长循环可取消，不生成半份文件）。
+ */
+async function collectSettlementsForExport(
+  ctx: ExportRunContext,
+): Promise<readonly SettlementExportRow[]> {
+  const rows: SettlementExportRow[] = []
+  for (const accountId of props.accountOptions) {
+    throwIfExportCancelled(ctx)
+    const response = await tdApi.getSettlementStatement({ accountId, date: props.date })
+    if (response.kind === 'degraded') {
+      throw new Error(degradedReasonText(response.reason))
+    }
+    if (response.kind === 'available') {
+      rows.push({
+        account_id: accountId,
+        account_name: accountLabel(accountId),
+        content: response.content,
+      })
+      ctx.reportRows(rows.length)
+    }
+    throwIfExportCancelled(ctx)
+  }
+  return rows
+}
+
+const {
+  exporting, collectedRows, errorText, canExport,
+  startExport, cancelExport,
+} = useTableExport<SettlementExportRow>({
+  tabLabel: '结算单',
+  tradingDay: () => props.date,
+  columns: () => EXPORT_COLUMNS,
+  collect: collectSettlementsForExport,
+})
+
 // ===== 账户下拉 =====
 
 /** 账户切换：新作用域重拉（请求代次守卫丢弃旧响应） */
@@ -243,6 +306,16 @@ watch(
         </div>
       </div>
       <div class="td-settlement__toolbar-right">
+        <TdExportToolbar
+          :exporting="exporting"
+          :exported-rows="collectedRows"
+          :error-text="errorText"
+          :selected-count="0"
+          :export-disabled="!canExport"
+          :show-copy-selected="false"
+          @export="startExport"
+          @cancel="cancelExport"
+        />
         <button
           class="ds-btn ds-btn--secondary ds-btn--sm"
           type="button"
