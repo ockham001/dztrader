@@ -24,7 +24,13 @@
 #   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定自测（不碰工作区）
 #
 # 行为:
-#   - 输出落 `.cache/gate/<cmd>-<时间戳>.log`（gitignored）；
+#   - 输出落 `.cache/gate/<cmd>-<时间戳>.log`（gitignored）；真实命名见下方 LOG= 行：
+#     `${CMD}-$(date +%Y%m%d-%H%M%S)-$$.log`，即 `<cmd>-<ts8>-<ts6>-<pid>.log`。
+#     **统计口径**：复盘按 `<cmd>-<ts8>-<ts6>-*.log` 这个正则计数；agent 自己
+#     `> .cache/gate/<name>.log` 另存的**具名副本**（如 `preflight-739.log`）是**同一次运行**
+#     的副本，**不计**。本波按文件名统计 preflight 12 次 / 2,211s，去重后 11 次 / 2,027s
+#     ——第 12 条 `preflight-739.log`（184s）≡ `preflight-20261210-070145-3.log`（184s），
+#     是 #739 为 `--tail` 留证另存的（retro #731 §1.4）；
 #   - 成功打末尾 8 行（`--tail N` 改为 N 行）；失败打错误行 + 末尾 max(N,30) 行，
 #     并**原样返回被包装命令的退出码**；
 #   - `--tail N` 由 gate.sh 自己解析，不传给被包装命令；要短输出就用它。
