@@ -26,6 +26,7 @@ fixture 用**本文件自己**的 ELF64 合成器（不复用被测实现的常�
 
 from __future__ import annotations
 
+import ast
 import re
 import struct
 import subprocess
@@ -324,6 +325,25 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, f"RPATH 不含 $ORIGIN 必须 rc=1：{result!r}")
         self.assertIn("$ORIGIN", result.stderr)
 
+    def test_rpath_with_origin_among_multiple_entries_passes(self) -> None:
+        """RPATH 多条目时只要**含** $ORIGIN 即通过：判据是 any() 而不是 all()。"""
+        self.overwrite(
+            "dzmd_ctp",
+            make_elf(rpath=("$ORIGIN/../lib", "/usr/local/lib")),
+        )
+        result = self.check_root()
+        self.assertEqual(
+            result.returncode,
+            0,
+            "RPATH 多条目中一条含 $ORIGIN 必须通过（判据是 any 不是 all）："
+            f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
+        )
+        self.assertIn(
+            "RPATH=[$ORIGIN/../lib /usr/local/lib]",
+            result.stdout,
+            f"多条目 RPATH 必须按条目渲染：{result.stdout!r}",
+        )
+
     def test_runpath_fails(self) -> None:
         self.overwrite("dzmd_ctp", make_elf(rpath=None, runpath=("$ORIGIN",)))
         result = self.check_root()
@@ -413,6 +433,11 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         )
 
     def test_selftest_passes(self) -> None:
+        """AC：`--selftest` 真的跑起来（三坑覆盖标签 + 有实质检查数），不能只会 rc=0。
+
+        只断言 rc=0 是弱断言：selftest 被掏空成一个空函数也照样绿。这里同时锁覆盖标签
+        与检查数下限（当前 34，下限取 30 避免每加一条夹具就改测试）。
+        """
         result = run_checker("--selftest")
         self.assertEqual(
             result.returncode,
@@ -420,6 +445,19 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
             f"--selftest 必须 rc=0： rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
         )
         self.assertIn("selftest:", result.stdout)
+        self.assertIn(
+            "coverage: section-header-fallback, tag-typing, bad-string-offset, cli-contract",
+            result.stdout,
+            f"selftest 覆盖标签必须覆盖解析器三个已知坑 + CLI 契约：{result.stdout!r}",
+        )
+        match = re.search(r"selftest: (\d+) check\(s\)", result.stdout)
+        self.assertIsNotNone(match, f"selftest 必须报检查数：{result.stdout!r}")
+        assert match is not None  # for type checkers / 上一行已断言
+        self.assertGreaterEqual(
+            int(match.group(1)),
+            30,
+            f"selftest 检查数异常偏少（疑似被掏空）：{result.stdout!r}",
+        )
 
     def test_selftest_works_from_foreign_cwd(self) -> None:
         """selftest 只碰临时目录，仓库外 cwd 下也必须绿（不依赖真实仓库内容）。"""
@@ -438,28 +476,50 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         self.assertTrue((result.stdout + result.stderr).strip() != "")
 
     def test_checker_uses_no_external_tools(self) -> None:
-        """AC：纯 Python 解析，禁止依赖外部命令或子进程。"""
+        """AC：纯 Python 解析，禁止依赖外部命令或子进程。
+
+        判据用 AST 而不是源码 token 扫描：注释/文档里提到 `readelf` 本就不该假红（说明文字
+        需要引用这些工具名），真正的风险是 import 了 subprocess/os 或动态执行代码。import
+        白名单只放 ELF 解析用到的标准库模块——实现若改走子进程方案，import 侧必然新增模块。
+        """
         source = CHECKER.read_text(encoding="utf-8")
-        hits = [
-            token
-            for token in (
-                "subprocess",
-                "readelf",
-                "objdump",
-                "dumpbin",
-                "nm ",
-                "os.system",
-                "popen",
-                "shutil.which",
-            )
-            if token in source
-        ]
+        tree = ast.parse(source, filename=str(CHECKER))
+        imported: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0 or node.module is None:
+                    imported.add("<relative-import>")
+                else:
+                    imported.add(node.module.split(".")[0])
+        allowed = {
+            "__future__",
+            "argparse",
+            "contextlib",
+            "dataclasses",
+            "io",
+            "pathlib",
+            "struct",
+            "sys",
+            "tempfile",
+            "typing",
+        }
         self.assertEqual(
-            hits,
+            sorted(imported - allowed),
             [],
-            f"checker 不得依赖外部命令或子进程（命中 {hits}）——"
-            "ELF 解析只用标准库 struct/pathlib 读字节",
+            f"checker 只能 import ELF 解析所需的标准库模块（实际 import {sorted(imported)}）——"
+            "不得依赖 subprocess / os 或任何外部命令",
         )
+        dynamic = sorted(
+            {
+                node.id
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Name)
+                and node.id in {"__import__", "eval", "exec", "compile"}
+            }
+        )
+        self.assertEqual(dynamic, [], f"checker 不得动态导入/执行代码：{dynamic}")
 
     def test_targets_are_checked_all_three(self) -> None:
         """三个目标必须都被真正检查：每个目标各注入一条违例 → 三行违例（防只查第一个）。"""

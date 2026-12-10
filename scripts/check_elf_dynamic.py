@@ -9,8 +9,10 @@ Linux 私有厂商库（CTP / openctp TTS）的 `.so` 没有 SONAME。链接器�
 
 1. `DT_NEEDED` 的每个条目都是**裸文件名**（不含 `/`）；
 2. `DT_RPATH` **存在**，且条目中含 `$ORIGIN`。整条动态段只应有一个 RPATH，值按 `:` / `;`
-   分隔成条目列表。构建树二进制的 RPATH 除 `$ORIGIN` 外允许 CMake 自动追加 conan 构建期路径，
-   不判失败；安装树产物（去掉构建期条目）由发版流程另行取证，不在本校验器范围；
+   分隔成条目列表。**本校验器只覆盖构建树产物**（`build/linux/x86_64/Release`）：其 RPATH 除
+   `$ORIGIN` 外允许 CMake/conan 自动追加的构建期绝对路径，不判失败。**安装树产物的精确取值
+   （应恰为 `$ORIGIN`）不在本校验器范围**——preflight 跑在构建之前，install/ 可能缺失或陈旧；
+   目前由发版验证人工 `readelf` 取证，尚无机械守卫（后续票可加 install 模式）。
 3. `DT_RUNPATH` **不存在**。RUNPATH 会被 `LD_LIBRARY_PATH` 覆盖、RPATH 不会（ADR 0081 决策 4）。
 
 ## 解析方式：纯标准库、无外部命令
@@ -41,6 +43,9 @@ Linux 私有厂商库（CTP / openctp TTS）的 `.so` 没有 SONAME。链接器�
 非 Linux 平台）时 stderr 一行
 `warning: build artifacts not ready, skipping ELF dynamic checks | <detail>`，退出码 0。
 
+产物**陈旧**（当前工作区没重建、还是旧形态）时判红而不是跳过：fail-closed 是有意选择——旧形态
+（绝对路径 NEEDED）正是本守卫要拦的东西，`./scripts/gate.sh build` 后重跑即恢复。
+
 退出码: 0=通过（含产物缺失跳过）, 1=有违例 / selftest 失败, 2=参数或环境错误（如 --root 不存在）。
 """
 
@@ -61,8 +66,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # 产物根（相对 repo 根）。CI preflight 跑在构建之前，目录不存在时走 warning 跳过路径。
 ARTIFACTS_REL = Path("build") / "linux" / "x86_64" / "Release"
 
-# 目标清单：唯一真相源。新增目标（如 #766 的 dztd_ctp_tts，产物在子目录）只加一行。
-# (显示名, 相对产物根的路径)
+# 目标清单：`--check` 的期望侧唯一真相源。unittest 里另存一份独立硬编码的期望（刻意不复用——
+# 实现与期望一起写错时仍能判红），新增目标时**两处都要加**。新增目标（如 #766 的 dztd_ctp_tts，
+# 产物在子目录）在本常量里只加一行（显示名, 相对产物根路径）。
 TARGETS: tuple[tuple[str, str], ...] = (
     ("dzmd_ctp", "dzmd_ctp"),
     ("dztd_ctp", "dztd_ctp"),
@@ -373,7 +379,7 @@ def parse_elf_dynamic(data: bytes) -> DynamicInfo:
 
 @dataclass(frozen=True)
 class Violation:
-    """一条违例：目标名 + 英文小写开头的消息（仓库日志文本约定）。"""
+    """一条违例：目标名 + 英文消息（tag 名保持大写，其余按仓库日志文本约定小写开头）。"""
 
     target: str
     message: str
