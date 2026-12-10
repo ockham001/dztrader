@@ -4,6 +4,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import PositionsTab from '../PositionsTab.vue'
 import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdPositionRow } from '@/types/api'
@@ -244,37 +246,18 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
   // ===== 导出 / 复制（#740：导出全部筛选结果 CSV + 复制选中行 TSV）=====
 
   describe('导出与复制（#740）', () => {
-    const originalCreateObjectURL = URL.createObjectURL
-    const originalRevokeObjectURL = URL.revokeObjectURL
 
-    /** 安装下载桩：收集 Blob 文本与 <a download> 的文件名（jsdom 无 URL.createObjectURL） */
-    function stubDownload(): { blobs: Blob[]; filename: () => string } {
-      const blobs: Blob[] = []
-      let downloadedName = ''
-      URL.createObjectURL = vi.fn((blob: Blob) => {
-        blobs.push(blob)
-        return 'blob:mock-csv'
-      }) as typeof URL.createObjectURL
-      URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
-      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-        downloadedName = this.download
-      })
-      return { blobs, filename: () => downloadedName }
-    }
+    let download: DownloadStub | null = null
 
-    /** 读取下载的 Blob 文本（jsdom 的 Blob 无 text()，用 FileReader） */
-    function readBlob(blob: Blob): Promise<string> {
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => resolve(String(reader.result ?? ''))
-        reader.onerror = () => reject(new Error('read blob failed'))
-        reader.readAsText(blob)
-      })
+    /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
+    function stubDownload(): DownloadStub {
+      download = installDownloadStub()
+      return download
     }
 
     afterEach(() => {
-      URL.createObjectURL = originalCreateObjectURL
-      URL.revokeObjectURL = originalRevokeObjectURL
+      download?.restore()
+      download = null
       restoreClipboard()
       vi.restoreAllMocks()
     })
@@ -307,7 +290,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       ])
       expect(download.blobs).toHaveLength(1)
       expect(download.filename()).toMatch(/^持仓-20261009-\d{8}-\d{6}\.csv$/)
-      const csv = await readBlob(download.blobs[0]!)
+      const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
       expect(csv).toContain('账户,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)

@@ -30,11 +30,16 @@ import { createTdHistoryListFilter } from './PositionsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import {
-  TD_DEGRADED_REASON_TEXT,
   createTdRetryTimer,
   tdDegradedText,
 } from '@/composables/tdListStore'
-import { collectPagedRows, exportColumnsFromTable, useTableExport } from '@/composables/tableExport'
+import {
+  collectPagedRows,
+  degradedReasonText,
+  exportColumnsFromTable,
+  useRowSelection,
+  useTableExport,
+} from '@/composables/tableExport'
 import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { formatDepositWithdraw, formatTdMoney } from '@/composables/tdFundView'
@@ -290,40 +295,12 @@ const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '数据日期', className: 'td-fund__col td-fund__col--date' },
 ]
 
-// ===== 行选择（#740：「复制选中行」的数据来源；只作用于已加载行，不重新拉取）=====
+// ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
-/** 选中行的业务键（`account_id`）；只存 key 不存行对象——重拉后按当前行重新求交 */
-const selectedKeys = ref<Set<string>>(new Set())
-
-/** 已加载行是否全部选中（表头复选框的勾选态） */
-const allSelected = computed<boolean>(() => (
-  rows.value.length > 0 && rows.value.every(row => selectedKeys.value.has(row.account_id))
-))
-
-/** 当前选中的行（顺序跟随列表；行已不在列表里时自然剔除） */
-const selectedRows = computed<TdTradingAccountRow[]>(() => (
-  rows.value.filter(row => selectedKeys.value.has(row.account_id))
-))
-
-/** 切换单行选中 */
-function toggleRowSelection(row: TdTradingAccountRow): void {
-  const next = new Set(selectedKeys.value)
-  if (next.has(row.account_id)) next.delete(row.account_id)
-  else next.add(row.account_id)
-  selectedKeys.value = next
-}
-
-/** 表头复选框：全选已加载行 / 取消全选 */
-function toggleSelectAll(): void {
-  selectedKeys.value = allSelected.value
-    ? new Set()
-    : new Set(rows.value.map(row => row.account_id))
-}
-
-/** 清空选择（作用域或筛选变化后旧选择不再可信） */
-function clearSelection(): void {
-  selectedKeys.value = new Set()
-}
+const {
+  selectedKeys, selectedRows, allSelected, someSelected,
+  toggleRowSelection, toggleSelectAll, clearSelection,
+} = useRowSelection<TdTradingAccountRow>(() => rows.value, row => row.account_id)
 
 // ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
 
@@ -361,7 +338,7 @@ function collectFundsForExport(ctx: ExportRunContext): Promise<readonly TdTradin
     })
     if (response.available === false) {
       // 降级不得当成空结果导出：抛可读原因，由 composable 统一提示「导出失败：…」
-      throw new Error(TD_DEGRADED_REASON_TEXT[response.reason] ?? '未知原因')
+      throw new Error(degradedReasonText(response.reason))
     }
     return response
   }, ctx)
@@ -527,6 +504,7 @@ watch(filterAccountOptions, options => {
           <input
             type="checkbox"
             :checked="allSelected"
+            :indeterminate.prop="someSelected"
             :disabled="rows.length === 0"
             aria-label="全选已加载的资金行"
             data-test="td-funds-select-all"

@@ -5,6 +5,8 @@ import SettlementTab from '../SettlementTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry, TdSettlementStatement } from '@/api/td'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
 import { useToastStore } from '@/stores/toast'
 
 // #739：结算单 tab 是**纯文本三态**组件——命中（200 text/plain 原文）/ 无记录（404）/
@@ -255,32 +257,13 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
 })
 
 describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单原文，一行一份）', () => {
-  const originalCreateObjectURL = URL.createObjectURL
-  const originalRevokeObjectURL = URL.revokeObjectURL
 
-  /** 安装下载桩：收集 Blob 文本与 <a download> 的文件名（jsdom 无 URL.createObjectURL） */
-  function stubDownload(): { blobs: Blob[]; filename: () => string } {
-    const blobs: Blob[] = []
-    let downloadedName = ''
-    URL.createObjectURL = vi.fn((blob: Blob) => {
-      blobs.push(blob)
-      return 'blob:mock-csv'
-    }) as typeof URL.createObjectURL
-    URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
-      downloadedName = this.download
-    })
-    return { blobs, filename: () => downloadedName }
-  }
+  let download: DownloadStub | null = null
 
-  /** 读取下载的 Blob 文本（jsdom 的 Blob 无 text()，用 FileReader） */
-  function readBlob(blob: Blob): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader()
-      reader.onload = () => resolve(String(reader.result ?? ''))
-      reader.onerror = () => reject(new Error('read blob failed'))
-      reader.readAsText(blob)
-    })
+  /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
+  function stubDownload(): DownloadStub {
+    download = installDownloadStub()
+    return download
   }
 
   beforeEach(() => {
@@ -291,8 +274,8 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
   })
 
   afterEach(() => {
-    URL.createObjectURL = originalCreateObjectURL
-    URL.revokeObjectURL = originalRevokeObjectURL
+    download?.restore()
+    download = null
     restoreClipboard()
     vi.restoreAllMocks()
   })
@@ -324,7 +307,7 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     expect(download.blobs).toHaveLength(1)
     expect(download.filename()).toMatch(/^结算单-20261009-\d{8}-\d{6}\.csv$/)
 
-    const csv = await readBlob(download.blobs[0]!)
+    const csv = await readCsvBlob(download.blobs[0]!)
     // 4 列中文表头；acc_b 无结算单被跳过 → 表头 + 1 行 = 2 条记录
     expect(csv).toContain('账户,账户名称,交易日,结算单原文')
     expect(csv.split('\r\n').filter(Boolean)).toHaveLength(2)
@@ -359,7 +342,7 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     wrapper.unmount()
   })
 
-  it('导出成功与「复制原文」互不影响：复制按钮仍写剪贴板原文，不进 CSV 逻辑', async () => {
+  it('复制原文是独立路径：仍写剪贴板原文、不进 CSV 逻辑', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     installClipboardStub({ writeText })
     vi.mocked(tdApi.getSettlementStatement).mockResolvedValue({

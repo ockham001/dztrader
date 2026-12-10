@@ -23,8 +23,14 @@
  */
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
+import { escapeCsvField } from './sysmonHistoryCsv'
+import { TD_DEGRADED_REASON_TEXT } from './tdListStore'
 import { copyTextToClipboard } from './clipboard'
 import { useToastStore } from '@/stores/toast'
+
+// CSV 字段转义复用 #327 先例 `sysmonHistoryCsv.escapeCsvField`（AC 指定的同型纯函数）：
+// 本票**不复制第二份**，全仓 CSV 转义只有这一份实现。再导出便于表内测试与调用方直接引用。
+export { escapeCsvField }
 
 /** 导出分页页大小：契约 rest §2.9.2 允许的最大 `limit`（1–1000） */
 export const EXPORT_PAGE_SIZE = 1000
@@ -48,10 +54,17 @@ export interface ExportPageQuery {
   cursor?: string
 }
 
-/** 一页响应（契约 rest §2.9.2 列表信封的最小面；降级分支只有 available + reason） */
-export type ExportPageResult<Row> =
-  | { available: true; items: Row[]; next_cursor: string | null }
-  | { available: false; reason?: string }
+/**
+ * 一页响应（契约 rest §2.9.2 列表信封的最小面）。
+ *
+ * **只有可用页**：降级（`available:false`）不是「空页」，各 tab 的收集器在拿到响应后立刻
+ * 抛可读原因（{@link degradedReasonText}），不进入翻页循环——这样「降级」只有一处处理，
+ * 不会出现「通用层把降级当空结果」与「tab 层另抛一次」两份语义。
+ */
+export interface ExportPage<Row> {
+  items: Row[]
+  next_cursor: string | null
+}
 
 /** 收集过程中的上下文：回报进度（已拉 N 行）与查询取消 */
 export interface ExportRunContext {
@@ -78,11 +91,11 @@ export function throwIfExportCancelled(ctx: ExportRunContext): void {
  * 按游标翻完**全部分页**（委托 / 成交 / 持仓等列表端点通用）。
  *
  * 每页：`limit=1000`（契约允许的最大值）→ 累积行 → 回报进度 → 取消检查。
- * 降级（`available:false`）直接抛出（由 composable 统一转成可见的「导出失败」提示），
+ * 降级（`available:false`）由调用方的 `fetchPage` 在返回前抛可读原因（见 {@link ExportPage}），
  * 不把降级当成空结果导出（那会把「库读不了」说成「没有数据」）。
  */
 export async function collectPagedRows<Row>(
-  fetchPage: (query: ExportPageQuery) => Promise<ExportPageResult<Row>>,
+  fetchPage: (query: ExportPageQuery) => Promise<ExportPage<Row>>,
   ctx: ExportRunContext,
 ): Promise<Row[]> {
   const collected: Row[] = []
@@ -91,9 +104,6 @@ export async function collectPagedRows<Row>(
     const response = await fetchPage(cursor === undefined
       ? { limit: EXPORT_PAGE_SIZE }
       : { limit: EXPORT_PAGE_SIZE, cursor })
-    if (!response.available) {
-      throw new Error(response.reason ?? '')
-    }
     collected.push(...response.items)
     ctx.reportRows(collected.length)
     throwIfExportCancelled(ctx)
@@ -132,14 +142,6 @@ export function exportColumnsFromTable<Row>(
 function cellText<Row>(column: ExportColumn<Row>, row: Row): string {
   const value = column.value(row)
   return value === null || value === undefined ? '' : value
-}
-
-/** 单个字段的 CSV 转义：含逗号 / 双引号 / 换行时用双引号包裹，内部双引号翻倍（RFC 4180）。 */
-export function escapeCsvField(value: string): string {
-  if (!/[",\r\n]/.test(value)) {
-    return value
-  }
-  return `"${value.replace(/"/g, '""')}"`
 }
 
 /**
@@ -208,6 +210,11 @@ export function exportFilename(tabLabel: string, tradingDay: string, now: Date):
  *
  * 临时 `<a>` 需挂到 DOM 再点击（Firefox/Safari 对游离节点可能不触发下载）；
  * revoke 延后一拍——部分浏览器在 click 返回后才真正开始读取 blob。
+ *
+ * **收敛登记（#740）**：sysmon 历史导出（`SysmonHistoryTab.vue` 的内联同一动作，来自 #327）
+ * 与本函数是同一浏览器下载动作的两处代码。本票写作用域不含 sysmon 文件，未在此票合并；
+ * 收敛方向 = sysmon 导出改为调用本函数（届时全仓下载动作只剩这一份）。下一步见 #740 的
+ * 关闭评论「已知限制」。
  */
 export function downloadTextFile(filename: string, text: string): void {
   const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
@@ -219,6 +226,72 @@ export function downloadTextFile(filename: string, text: string): void {
   link.click()
   link.remove()
   setTimeout(() => URL.revokeObjectURL(url), 0)
+}
+
+/**
+ * 降级原因（契约 rest §2.9.8 五码）→ 可读文案：五个 tab 的导出收集器共用这一份映射。
+ *
+ * 未识别的码回落「未知原因」，不把机器码直接丢给用户。注意与 `tdListStore.tdDegradedText`
+ * 的区别：后者的文案带「正在自动重试」，而导出失败后不会自动重试，不能直接复用。
+ */
+export function degradedReasonText(reason: string | null | undefined): string {
+  if (!reason) return '未知原因'
+  return TD_DEGRADED_REASON_TEXT[reason as keyof typeof TD_DEGRADED_REASON_TEXT] ?? '未知原因'
+}
+
+/** 表格行选择（#740：四个列表 tab 的唯一实现；行源与业务键由调用方给） */
+export interface RowSelection<Row> {
+  /** 选中行的业务键集合（只存 key，不存行对象） */
+  selectedKeys: Ref<Set<string>>
+  /** 当前选中的行（顺序跟随列表；行已不在列表里时自然剔除） */
+  selectedRows: ComputedRef<Row[]>
+  /** 已加载行是否全部选中（表头复选框的勾选态） */
+  allSelected: ComputedRef<boolean>
+  /** 是否有部分选中（表头复选框的 indeterminate 态） */
+  someSelected: ComputedRef<boolean>
+  /** 切换单行选中 */
+  toggleRowSelection: (row: Row) => void
+  /** 表头复选框：全选已加载行 / 取消全选 */
+  toggleSelectAll: () => void
+  /** 清空选择（作用域或筛选变化后旧选择不再可信） */
+  clearSelection: () => void
+}
+
+/**
+ * 行选择状态机（#740）：`selectedKeys` / `allSelected` / `someSelected` / 三个动作
+ * 在四个列表 tab 之间**逐字相同**，差别只有「行从哪来」与「业务键怎么算」（#248 的同一理由）。
+ */
+export function useRowSelection<Row>(
+  rows: () => readonly Row[],
+  keyOf: (row: Row) => string,
+): RowSelection<Row> {
+  const selectedKeys = ref<Set<string>>(new Set())
+  const selectedRows = computed<Row[]>(() => (
+    rows().filter(row => selectedKeys.value.has(keyOf(row)))
+  ))
+  const allSelected = computed<boolean>(() => (
+    rows().length > 0 && rows().every(row => selectedKeys.value.has(keyOf(row)))
+  ))
+  const someSelected = computed<boolean>(() => (
+    selectedRows.value.length > 0 && !allSelected.value
+  ))
+  function toggleRowSelection(row: Row): void {
+    const next = new Set(selectedKeys.value)
+    const key = keyOf(row)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    selectedKeys.value = next
+  }
+  function toggleSelectAll(): void {
+    selectedKeys.value = allSelected.value ? new Set() : new Set(rows().map(keyOf))
+  }
+  function clearSelection(): void {
+    selectedKeys.value = new Set()
+  }
+  return {
+    selectedKeys, selectedRows, allSelected, someSelected,
+    toggleRowSelection, toggleSelectAll, clearSelection,
+  }
 }
 
 /** 提示端口（默认 = 全仓 toast store；测试注入替身，避免断言真实定时器） */

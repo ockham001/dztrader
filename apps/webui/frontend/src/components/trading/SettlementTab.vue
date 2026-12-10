@@ -25,12 +25,8 @@ import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { copyTextToClipboard } from '@/composables/clipboard'
-import {
-  TD_DEGRADED_REASON_TEXT,
-  createTdRetryTimer,
-  tdDegradedText,
-} from '@/composables/tdListStore'
-import { throwIfExportCancelled, useTableExport } from '@/composables/tableExport'
+import { createTdRetryTimer, tdDegradedText } from '@/composables/tdListStore'
+import { degradedReasonText, throwIfExportCancelled, useTableExport } from '@/composables/tableExport'
 import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import { useToastStore } from '@/stores/toast'
 import type { TdDegradedReason } from '@/types/api'
@@ -225,7 +221,7 @@ async function collectSettlementsForExport(
     throwIfExportCancelled(ctx)
     const response = await tdApi.getSettlementStatement({ accountId, date: props.date })
     if (response.kind === 'degraded') {
-      throw new Error(TD_DEGRADED_REASON_TEXT[response.reason as TdDegradedReason] ?? '未知原因')
+      throw new Error(degradedReasonText(response.reason))
     }
     if (response.kind === 'available') {
       rows.push({

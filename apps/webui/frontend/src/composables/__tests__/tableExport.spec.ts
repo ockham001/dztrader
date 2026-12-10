@@ -1,18 +1,21 @@
 import { describe, it, expect, vi } from 'vitest'
+import { ref } from 'vue'
 import {
   CSV_BOM,
   EXPORT_PAGE_SIZE,
   ExportCancelledError,
   collectPagedRows,
   csvText,
+  degradedReasonText,
   escapeCsvField,
   escapeTsvField,
   exportColumnsFromTable,
   exportFilename,
   tsvText,
+  useRowSelection,
   useTableExport,
 } from '../tableExport'
-import type { ExportColumn, ExportPageQuery, ExportPageResult, ExportRunContext } from '../tableExport'
+import type { ExportColumn, ExportPage, ExportPageQuery, ExportRunContext } from '../tableExport'
 
 // #740：交易数据页导出/复制的纯函数与通用 composable 判据（先例 sysmonHistoryCsv.spec.ts）。
 interface Row { id: number; name: string; price: number | null }
@@ -31,8 +34,8 @@ const ROWS: Row[] = [
 /** 固定文件名时间戳用（本地时间，避免依赖运行机时区偏移之外的东西） */
 const FIXED_NOW = new Date(2026, 11, 10, 8, 5, 9)
 
-function page(items: Row[], nextCursor: string | null): ExportPageResult<Row> {
-  return { available: true, items, next_cursor: nextCursor }
+function page(items: Row[], nextCursor: string | null): ExportPage<Row> {
+  return { items, next_cursor: nextCursor }
 }
 
 function runContext(overrides: Partial<ExportRunContext> = {}): ExportRunContext {
@@ -110,6 +113,68 @@ describe('exportColumnsFromTable（#740：CSV 列 = 当前 tab 的可见列）',
   })
 })
 
+describe('degradedReasonText（#740：降级文案唯一映射）', () => {
+  it('rest §2.9.8 五码映射为可读中文（不带「正在重试」——导出失败不会自动重试）', () => {
+    expect(degradedReasonText('busy')).toBe('交易库繁忙')
+    expect(degradedReasonText('not_found')).toBe('交易库尚未建立')
+    expect(degradedReasonText('schema_mismatch')).toBe('交易库版本与当前程序不符')
+  })
+
+  it('空/未知码回落「未知原因」，不把机器码丢给用户', () => {
+    expect(degradedReasonText(null)).toBe('未知原因')
+    expect(degradedReasonText('')).toBe('未知原因')
+    expect(degradedReasonText('some_future_code')).toBe('未知原因')
+  })
+})
+
+describe('useRowSelection（#740：四个列表 tab 共用的行选择状态机）', () => {
+  function selectable() {
+    const rows = ref<Row[]>([...ROWS, { id: 3, name: 'ag2601', price: 2 }])
+    const selection = useRowSelection<Row>(() => rows.value, row => String(row.id))
+    return { rows, selection }
+  }
+
+  it('单行切换 / 全选 / 取消全选 / 清空，及 allSelected、someSelected 判定', () => {
+    const { selection } = selectable()
+    expect(selection.allSelected.value).toBe(false)
+    expect(selection.someSelected.value).toBe(false)
+    expect(selection.selectedRows.value).toEqual([])
+
+    selection.toggleRowSelection(ROWS[0]!)
+    expect(selection.selectedRows.value.map(row => row.id)).toEqual([1])
+    expect(selection.someSelected.value).toBe(true)
+
+    selection.toggleSelectAll()
+    expect(selection.selectedRows.value).toHaveLength(3)
+    expect(selection.allSelected.value).toBe(true)
+    expect(selection.someSelected.value).toBe(false)
+
+    selection.toggleSelectAll()
+    expect(selection.selectedRows.value).toEqual([])
+
+    selection.toggleRowSelection(ROWS[1]!)
+    selection.clearSelection()
+    expect(selection.selectedRows.value).toEqual([])
+    expect(selection.selectedKeys.value.size).toBe(0)
+  })
+
+  it('行源变化后按业务键重新求交（已消失的旧选择不再计入）', () => {
+    const { rows, selection } = selectable()
+    selection.toggleSelectAll()
+    expect(selection.selectedRows.value).toHaveLength(3)
+    rows.value = [ROWS[0]!]
+    expect(selection.selectedRows.value.map(row => row.id)).toEqual([1])
+    expect(selection.allSelected.value).toBe(true)
+  })
+
+  it('空行源时 allSelected 为 false（表头复选框不显示为全选）', () => {
+    const selection = useRowSelection<Row>(() => [], row => String(row.id))
+    expect(selection.allSelected.value).toBe(false)
+    selection.toggleSelectAll()
+    expect(selection.selectedKeys.value.size).toBe(0)
+  })
+})
+
 describe('escapeTsvField / tsvText（#740：复制选中行，可直接粘进 Excel）', () => {
   it('制表 / 换行替换为空格（粘贴后不破坏表格结构），其它字段原样', () => {
     expect(escapeTsvField('plain')).toBe('plain')
@@ -156,7 +221,7 @@ describe('exportFilename（#740：{tab名}-{交易日}-{时间戳}.csv）', () =
 
 describe('collectPagedRows（#740：按游标拉全量，页大小 = 契约允许的最大 1000）', () => {
   it('首页 limit=1000 且不带 cursor，之后按 next_cursor 翻直到 null', async () => {
-    const fetchPage = vi.fn(async (query: ExportPageQuery): Promise<ExportPageResult<Row>> => {
+    const fetchPage = vi.fn(async (query: ExportPageQuery): Promise<ExportPage<Row>> => {
       if (query.cursor === undefined) return page([ROWS[0]!], 'c1')
       return page([ROWS[1]!], null)
     })
@@ -177,14 +242,15 @@ describe('collectPagedRows（#740：按游标拉全量，页大小 = 契约允�
     expect(reportRows.mock.calls).toEqual([[1], [2]])
   })
 
-  it('降级（available:false）抛出而不是当成空结果（库读不了 ≠ 没有数据）', async () => {
-    const fetchPage = vi.fn(async (): Promise<ExportPageResult<Row>> =>
-      ({ available: false, reason: 'not_ready' }))
-    await expect(collectPagedRows(fetchPage, runContext())).rejects.toThrow('not_ready')
+  it('收集器抛出的错误（含降级原因）原样传播，不被吞成空结果（库读不了 ≠ 没有数据）', async () => {
+    const fetchPage = vi.fn(async (): Promise<ExportPage<Row>> => {
+      throw new Error('交易库繁忙')
+    })
+    await expect(collectPagedRows(fetchPage, runContext())).rejects.toThrow('交易库繁忙')
   })
 
   it('取消后抛出 ExportCancelledError（不产出半份文件）', async () => {
-    const fetchPage = vi.fn(async (): Promise<ExportPageResult<Row>> => page(ROWS, 'c1'))
+    const fetchPage = vi.fn(async (): Promise<ExportPage<Row>> => page(ROWS, 'c1'))
     const ctx = runContext({ isCancelled: () => true })
     await expect(collectPagedRows(fetchPage, ctx)).rejects.toBeInstanceOf(ExportCancelledError)
   })
