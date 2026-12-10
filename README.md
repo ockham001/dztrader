@@ -97,7 +97,7 @@ cat install/linux/x86_64/Release/BUILD_INFO
 Ninja 树。`test` 与 `build` 共用同一把锁。并行跑多个服务栈时用 `DZTRADER_HOME` 隔离：
 
 ```bash
-DZTRADER_HOME=.cache/home-b ./scripts/run-dev.sh
+DZTRADER_HOME="$PWD/.cache/home-b" ./scripts/run-dev.sh
 ```
 
 ### 调试符号
@@ -127,7 +127,7 @@ Windows 侧的 `.pdb` 不进部署包，由 tag 流水线单独归档。
 
 **run-dev** — `.\scripts\run-dev.ps1 [-Stop] [-NoBuild] [-Config Release|Debug]`
 - 默认含 build（先增量 build 再启动）
-- 自动设置 `DZTRADER_HOME=.dztrader_dev`（避免污染生产配置）
+- 自动把 `DZTRADER_HOME` 设为 `<仓库根>/.dztrader_dev` 的绝对路径（避免污染生产配置）
 - 启动 master（读 `$DZTRADER_HOME/configs/dztraderd.json`，缺失时自动生成默认配置；按其中 md/td/internal 段自动拉起 dzweb + 网关 + 内部进程等子进程）
 - `-Stop`：强杀 master + `dztraderd --cleanup-orphans` 清理僵尸子进程
 - `-NoBuild`：跳过 build/install 直接启动（快，但可能跑旧代码）
@@ -304,12 +304,13 @@ glibc 版本需 ≥ 构建机（或同等）。
 
 ### DZTRADER_HOME 是什么
 
-数据目录（配置、共享内存、日志）。
-- `run-dev` 脚本默认指向项目内 `.dztrader_dev`（调试用，避免污染生产）
-- **已设置则尊重调用方**：`DZTRADER_HOME=.cache/home-b ./scripts/run-dev.sh`
+数据目录（配置、共享内存、日志）。**该变量的值必须是绝对路径**——相对值会在启动时被拒绝
+（多进程布局下同一个相对值会按各自 cwd 解析到不同目录，故不猜基准目录）。
+- `run-dev` 脚本默认指向项目内 `.dztrader_dev` 的绝对路径（调试用，避免污染生产）
+- **已设置则尊重调用方**：`DZTRADER_HOME="$PWD/.cache/home-b" ./scripts/run-dev.sh`
   可并行跑第二个栈
 - 未设置且不经过脚本时默认 `~/.dztrader/`
-- 部署到其他电脑时，目标机需要设置此环境变量或用默认路径
+- 部署到其他电脑时，目标机需要设置此环境变量（绝对路径）或用默认路径
 
 ## 贡献
 
