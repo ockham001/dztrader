@@ -38,7 +38,7 @@ Linux 私有厂商库（CTP / openctp TTS）的 `.so` 没有 SONAME。链接器�
 
 `--root` 覆盖的是 **repo 根**（不是 build 根）；产物根 = `<root>/build/linux/x86_64/Release`。
 
-成功时 stdout 每个目标一行摘要 + 末行 `OK: 3 ELF artifact(s) match (...)`；失败时每条违例一行
+成功时 stdout 每个目标一行摘要 + 末行 `OK: 4 ELF artifact(s) match (...)`；失败时每条违例一行
 到 stderr，末行 `FAIL: N violation(s) in <artifacts>`。构建产物缺失（preflight 跑在构建之前 /
 非 Linux 平台）时 stderr 一行
 `warning: build artifacts not ready, skipping ELF dynamic checks | <detail>`，退出码 0。
@@ -67,13 +67,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS_REL = Path("build") / "linux" / "x86_64" / "Release"
 
 # 目标清单：`--check` 的期望侧唯一真相源。unittest 里另存一份独立硬编码的期望（刻意不复用——
-# 实现与期望一起写错时仍能判红），新增目标时**两处都要加**。新增目标（如 #766 的 dztd_ctp_tts，
-# 产物在子目录）在本常量里只加一行（显示名, 相对产物根路径）。
+# 实现与期望一起写错时仍能判红），新增目标时**两处都要加**。新增目标（如产物在子目录的
+# dztd_ctp_tts）在本常量里只加一行（显示名, 相对产物根路径）。
 TARGETS: tuple[tuple[str, str], ...] = (
     ("dzmd_ctp", "dzmd_ctp"),
     ("dztd_ctp", "dztd_ctp"),
     ("dz_live_cli", "dz_live_cli"),
-    # #766: ("dztd_ctp_tts", "dztd_ctp_tts/dztd_ctp_tts"),
+    # #766：openctp TTS 兼容柜台网关，产物住子目录（ADR 0081 决策 5）。
+    ("dztd_ctp_tts", "dztd_ctp_tts/dztd_ctp_tts"),
 )
 
 # ---- ELF64 常量（只列解析需要的；数值取自 Elf64 规范） ----------------------

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """test_check_elf_dynamic.py — ELF 动态段校验器的守卫（#765）
 
-为什么需要：Linux 生产二进制 `dzmd_ctp` / `dztd_ctp` / `dz_live_cli` 必须在动态段里同时满足：
+为什么需要：Linux 生产二进制 `dzmd_ctp` / `dztd_ctp` / `dztd_ctp_tts` / `dz_live_cli` 必须在动态段里同时满足：
 
 1. `DT_NEEDED` 每个条目都是**裸文件名**（厂商 `.so` 无 SONAME，链接器曾把绝对路径写进 NEEDED，
    使 `$ORIGIN` 形同虚设）；
@@ -39,8 +39,15 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKER = REPO_ROOT / "scripts" / "check_elf_dynamic.py"
 
 # ---- 独立硬编码的期望侧真相（不 import 被测实现的任何常量） -----------------
-# 目标清单：issue #765 的三个生产二进制（#766 若新增目标，这里也要独立加一份期望）。
-TARGETS = ("dzmd_ctp", "dztd_ctp", "dz_live_cli")
+# 目标清单 + 各自产物相对路径（#765 的三个生产二进制；#766 增补 openctp TTS 网关，
+# 其产物在子目录）。本文件刻意独立硬编码一份，实现常量写错时这里仍能判红。
+TARGETS = (
+    ("dzmd_ctp", "dzmd_ctp"),
+    ("dztd_ctp", "dztd_ctp"),
+    ("dz_live_cli", "dz_live_cli"),
+    ("dztd_ctp_tts", "dztd_ctp_tts/dztd_ctp_tts"),
+)
+TARGET_NAMES = tuple(name for name, _relative in TARGETS)
 # `--root` 是 repo 根（不是 build 根）；产物根 = <root>/build/linux/x86_64/Release。
 ARTIFACTS_REL = Path("build") / "linux" / "x86_64" / "Release"
 
@@ -69,8 +76,8 @@ PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")  # Elf64_Phdr（56 字节）
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")  # Elf64_Shdr（64 字节）
 DYNAMIC_ENTRY = struct.Struct("<qQ")  # Elf64_Dyn（16 字节）
 
-# 期望的 CLI 契约文案（issue #765 正文规定的形态）。
-OK_PREFIX = "OK: 3 ELF artifact(s) match"
+# 期望的 CLI 契约文案（issue #765 正文规定的形态，目标数随 #766 增补到 4）。
+OK_PREFIX = "OK: 4 ELF artifact(s) match"
 WARNING_PREFIX = "warning: build artifacts not ready, skipping ELF dynamic checks"
 FAIL_PREFIX = "FAIL:"
 
@@ -243,13 +250,19 @@ def make_out_of_range_string_elf() -> bytes:
     return build_program_header_elf(strtab, tags)
 
 
+def artifact_path(artifacts_root: Path, name: str) -> Path:
+    """把显示名映射到产物路径：相对路径由 TARGETS 数据表达（子目录目标不特判）。"""
+    return artifacts_root / dict(TARGETS)[name]
+
+
 def write_artifact_fixture(repo_root: Path, overrides: dict[str, bytes] | None = None) -> Path:
-    """在临时 repo 根下写三个目标产物，返回产物根。"""
+    """在临时 repo 根下写全部目标产物（含子目录目标），返回产物根。"""
     artifacts = repo_root / ARTIFACTS_REL
-    artifacts.mkdir(parents=True, exist_ok=True)
-    for name in TARGETS:
+    for name, relative in TARGETS:
+        target = artifacts / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
         data = overrides.get(name) if overrides else None
-        (artifacts / name).write_bytes(data if data is not None else make_elf())
+        target.write_bytes(data if data is not None else make_elf())
     return artifacts
 
 
@@ -278,7 +291,7 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         return run_checker("--check", "--root", str(self.repo_root))
 
     def overwrite(self, name: str, data: bytes) -> None:
-        (self.artifacts / name).write_bytes(data)
+        artifact_path(self.artifacts, name).write_bytes(data)
 
     def test_clean_artifacts_pass_with_evidence_summary(self) -> None:
         """AC：合法产物 rc=0，stdout 每个目标一行摘要，含 $ORIGIN 与 OK 汇总行。"""
@@ -289,7 +302,7 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
             "合法产物必须退出码 0："
             f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
         )
-        for name in TARGETS:
+        for name in TARGET_NAMES:
             self.assertIsNotNone(
                 re.search(
                     rf"^{re.escape(name)}: NEEDED=\[.*\] RPATH=\[.*\$ORIGIN.*\] RUNPATH=\[\]$",
@@ -436,7 +449,7 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         """AC：`--selftest` 真的跑起来（三坑覆盖标签 + 有实质检查数），不能只会 rc=0。
 
         只断言 rc=0 是弱断言：selftest 被掏空成一个空函数也照样绿。这里同时锁覆盖标签
-        与检查数下限（当前 34，下限取 30 避免每加一条夹具就改测试）。
+        与检查数下限（当前 35，下限取 30 避免每加一条夹具就改测试）。
         """
         result = run_checker("--selftest")
         self.assertEqual(
@@ -521,18 +534,20 @@ class ElfDynamicCheckerCliTest(unittest.TestCase):
         )
         self.assertEqual(dynamic, [], f"checker 不得动态导入/执行代码：{dynamic}")
 
-    def test_targets_are_checked_all_three(self) -> None:
-        """三个目标必须都被真正检查：每个目标各注入一条违例 → 三行违例（防只查第一个）。"""
-        for name in TARGETS:
+    def test_all_targets_are_checked(self) -> None:
+        """四个目标必须都被真正检查：每个目标各注入一条违例 → 四行违例（防只查第一个）。"""
+        for name in TARGET_NAMES:
             self.overwrite(name, make_elf(needed=("/abs/libx.so",)))
         result = self.check_root()
-        self.assertEqual(result.returncode, 1, f"三目标全坏必须 rc=1：{result!r}")
-        for name in TARGETS:
+        self.assertEqual(
+            result.returncode, 1, f"全部目标全坏必须 rc=1：{result!r}"
+        )
+        for name in TARGET_NAMES:
             self.assertIsNotNone(
                 re.search(rf"^{re.escape(name)}: ", result.stderr, re.MULTILINE),
                 f"stderr 必须逐目标报违例（缺 {name}）：{result.stderr!r}",
             )
-        self.assertIn("FAIL: 3 violation(s)", result.stderr)
+        self.assertIn(f"FAIL: {len(TARGET_NAMES)} violation(s)", result.stderr)
 
 
 if __name__ == "__main__":
