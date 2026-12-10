@@ -4,7 +4,8 @@
 # 覆盖：日志格式 / clang-format 21.x / 文档链接（含活跃文档里反引号路径**与代码符号**的
 #       存在性，以及 apps/libs 源码注释里显式契约 §N 引用的目标存在性）/ 测试可移植性+
 #       临时目录隔离 / 共享测试头登记（#284，§5.4 索引的确定性校验）/ MSVC hazard lint /
-#       内置 nlohmann/json 版本一致性 / ci-log 错误模式（#200）/ gtest 发现超时纪律
+#       内置 nlohmann/json 版本一致性 / third_party/ctp vendored 清单一致性（#782，
+#       scripts/vendor_ctp.py --check）/ ci-log 错误模式（#200）/ gtest 发现超时纪律
 #       （#227）/ commit subject（#265）/ push-scope 自测（#265）/ 门禁脚本参数自测
 #       （#281，build.sh/test.sh 重复 flag 必须累积）/ Windows CI 预算分档（#267）/
 #       CI 排障入口自测（#618：ci-log 证据判定与回退夹具、wait-ci --status --jobs /
@@ -359,11 +360,23 @@ check_openctp_vendored() {
     # openctp TTS vendored 逐文件 SHA 守卫（#764）：third_party/openctp/tts/ 的 11 个文件
     # （3 个二进制 + 两平台各 4 个头文件）由 VENDORED.md 清单锁定。纯 Python 读哈希，
     # 不依赖 readelf / nm / dumpbin / 解压工具，所以能跑在构建之前（CI 里 preflight 先于
-    # 构建）。先跑自测（临时目录注入四类违例：文件缺失 / 多出文件 / SHA 不匹配 / 记录格式
-    # 非法），再校验真实仓库。显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条
-    # 的 0 覆盖（#281/#284/#289 修过的同形态）。
+    # 构建）。先跑自测（临时目录注入已知违例：文件缺失 / 多出文件 / SHA 不匹配 / 记录格式
+    # 非法 / 文本编码——#780 起 R4 含 encoding 三类 + 合法负例，共 14 cases），再校验真实
+    # 仓库。显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖
+    # （#281/#284/#289 修过的同形态）。
     "$PYTHON" "$ROOT/scripts/check_openctp_vendored.py" --selftest || return $?
     "$PYTHON" "$ROOT/scripts/check_openctp_vendored.py" --check
+}
+
+check_vendor_ctp() {
+    # third_party/ctp/ vendored 发布包守卫（#782）：18 个厂商文件（.h / .so / .dll / .lib /
+    # error.xml 等）由 third_party/ctp/VENDORED.md 清单锁定，此前只有手工跑
+    # `scripts/vendor_ctp.py --check`，CI 与 push 门禁都拦不住文件/记录漂移（#780 登记的
+    # 验证缺口）。升级（--sync）仍走人工流程；这里先跑自测（注入文件缺失 / SHA 漂移 / CRLF /
+    # BOM / XML 声明 / 记录字段等已知违例并验证 sync 路径），再校验真实仓库。显式串联：
+    # `set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖（#281/#284/#289 同形态）。
+    "$PYTHON" "$ROOT/scripts/vendor_ctp.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/vendor_ctp.py" --check
 }
 
 check_ci_log_pattern() {
@@ -701,6 +714,7 @@ run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
 run_step "vendored JSON version consistency" check_json_vendor_version
 run_step "openctp TTS vendored files (#764)" check_openctp_vendored
+run_step "ctp vendored manifest (#782)" check_vendor_ctp
 run_step "ci-log error pattern" check_ci_log_pattern
 run_step "wait-ci job snapshot + evidence/rerun-job (#618/#710)" check_wait_ci_jobs
 run_step "gtest discovery timeout (#227)" check_gtest_discovery_timeout
