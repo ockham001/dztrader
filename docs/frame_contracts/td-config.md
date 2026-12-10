@@ -73,7 +73,7 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `account_id` | string | **柜台真实投资者代码**，不可变 key，全局唯一（跨接口类型，ADR 0045 / ADR 0056）。它是账户身份：下单 / 撤单路由键、交易库四表唯一键、账户级 `instance_id`（总则 §5）。字符集 ASCII 可见字符 `0x21`–`0x7E`（禁空格、禁 `:`、禁 `/`、禁 `\`、禁 `.`；后三者因 td 网关以 `account_id` 作每账户 CTP 流文件目录名，ADR 0057）；平台侧 ≤ 31 字节，CTP 侧 ≤ 12 字节（§2.3） |
+| `account_id` | string | **柜台真实投资者代码**，不可变 key，全局唯一（跨接口类型，ADR 0045 / ADR 0056）。它是账户身份：下单 / 撤单路由键、交易库各表唯一键（五张表的主键都含 `account_id`，含 #739 的 `settlement_statements`）、账户级 `instance_id`（总则 §5）。字符集 ASCII 可见字符 `0x21`–`0x7E`（禁空格、禁 `:`、禁 `/`、禁 `\`、禁 `.`；后三者因 td 网关以 `account_id` 作每账户 CTP 流文件目录名，ADR 0057）；平台侧 ≤ 31 字节，CTP 侧 ≤ 12 字节（§2.3） |
 | `account_name` | string | **展示名**，选填。留空 = 显示时回落 `account_id`（**不做写入时规范化**）。`trim` 后 ≤ 64 字节 UTF-8，无控制字符；比较前 NFC 规范化、字节精确比较（大小写敏感）。全局唯一且与 `account_id` **展平判定**（任意两账户的 id 与 name 两两不等；留空按 `account_id` 参与判定）。纯展示字段：**不参与路由、不进交易库、任何情况下不得影响交易**；取不到就回落 `account_id`。可修改 |
 | `enabled` | bool | 是否启用，默认 `true`；禁用后连接请求被拒（**连接**语义，不影响已建立的会话） |
 | `trading_paused` | bool | **暂停交易开关**（合规文档 5.5.1 条「限制账号交易权限」方式，[ADR 0070](../adr/0070-td-compliance-risk-control.md) 决策 7），默认 `false`。`true` 时该账户的**新报单在本地被拒**（推 `ORDER_REPORT(status=Rejected)`，`remark` 说明原因；不写 `DZ_FRAME_TD_RISK_REJECT`——它不是风控拦截，见契约 td-risk-reject）。**只拦报单、不拦撤单**：暂停的目的是应急处置，而应急时往往更需要撤单来降低敞口，一起拦掉会在最需要降风险的时刻堵死唯一手段。与 `enabled` 的区别：`enabled=false` 拦的是**连接**（不接受新会话），`trading_paused=true` 拦的是**报单**（会话保持在线，行情/回报/查询/撤单全部正常）。盘中可改（不要求 Idle），Accepted 后立即对下一笔生效；不参与三层拍平、不进规则块 |
