@@ -1,6 +1,7 @@
 # ============================================================
 # CTP 行情网关（dzmd_ctp）
-# 第三方 CTP API 在 third_party/ctp/<plat>/，用 IMPORTED 目标封装
+# 第三方 CTP API 在 third_party/ctp/<plat>/：Windows 用 SHARED IMPORTED 目标封装，
+# Linux 用 INTERFACE 目标封装裸文件名链接 + RPATH（厂商 .so 无 SONAME，ADR 0081 决策 4）
 # 输出到构建目录根（DZ_OUTPUT_DIR），运行时 CTP DLL/SO 在同目录
 # ============================================================
 
@@ -14,24 +15,33 @@ else()
     set(CTP_MD_SO ${CTP_DIR}/thostmduserapi_se.so)
 endif()
 
-# IMPORTED 目标：CTP 行情 API（thostmduserapi_se）
-# 提供 include 目录 + 链接 import lib
-add_library(dzmd_ctp_api SHARED IMPORTED)
+# 封装目标：CTP 行情 API（thostmduserapi_se）
 if(WIN32)
+    # Windows: SHARED IMPORTED 提供 import lib + DLL 位置
+    add_library(dzmd_ctp_api SHARED IMPORTED)
     set_target_properties(dzmd_ctp_api PROPERTIES
         IMPORTED_LOCATION "${CTP_MD_DLL}"
         IMPORTED_IMPLIB "${CTP_MD_LIB}"
     )
+    target_include_directories(dzmd_ctp_api INTERFACE ${CTP_DIR})
 else()
-    set_target_properties(dzmd_ctp_api PROPERTIES
-        IMPORTED_LOCATION "${CTP_MD_SO}"
-    )
+    # Linux: 厂商 .so 无 SONAME（ADR 0081 决策 4）。IMPORTED_NO_SONAME 会把库名翻成
+    # `-l<名>`，而厂商库无 `lib` 前缀 → `cannot find -lthostmduserapi_se`；IMPORTED_SONAME
+    # 实测仍把绝对路径写进 DT_NEEDED，令 $ORIGIN 形同虚设。可行形态是 INTERFACE 目标：
+    # 提供 include/链接目录 + `-l:<裸文件名>`，链接器在 NEEDED 里只记裸文件名。
+    add_library(dzmd_ctp_api INTERFACE)
+    # 厂商头文件里的内联虚函数带未使用参数（-Wunused-parameter）。原先 IMPORTED 目标的
+    # include 目录默认按 SYSTEM 处理、告警被抑制；改成非 IMPORTED 的 INTERFACE 目标后
+    # 默认不再是 SYSTEM，Release 的 -Werror 会把厂商头告警升级为编译失败，故显式声明 SYSTEM。
+    target_include_directories(dzmd_ctp_api SYSTEM INTERFACE ${CTP_DIR})
+    target_link_directories(dzmd_ctp_api INTERFACE ${CTP_DIR})
+    target_link_libraries(dzmd_ctp_api INTERFACE "-l:thostmduserapi_se.so")
+    # RPATH 而非 RUNPATH：LD_LIBRARY_PATH 会覆盖 RUNPATH、不覆盖 RPATH（ADR 0081
+    # 决策 4）。cmake 默认用新 dtags，显式关掉才产出 DT_RPATH。
+    target_link_options(dzmd_ctp_api INTERFACE "LINKER:--disable-new-dtags")
 endif()
-target_include_directories(dzmd_ctp_api INTERFACE ${CTP_DIR})
 
-# ============================================================
-# IMPORTED 目标：CTP 交易 API (thosttraderapi_se)
-# ============================================================
+# 封装目标：CTP 交易 API (thosttraderapi_se)
 if(WIN32)
     set(CTP_TD_LIB ${CTP_DIR}/thosttraderapi_se.lib)
     set(CTP_TD_DLL ${CTP_DIR}/thosttraderapi_se.dll)
@@ -39,18 +49,22 @@ else()
     set(CTP_TD_SO ${CTP_DIR}/thosttraderapi_se.so)
 endif()
 
-add_library(dztd_ctp_api SHARED IMPORTED)
 if(WIN32)
+    add_library(dztd_ctp_api SHARED IMPORTED)
     set_target_properties(dztd_ctp_api PROPERTIES
         IMPORTED_LOCATION "${CTP_TD_DLL}"
         IMPORTED_IMPLIB "${CTP_TD_LIB}"
     )
+    target_include_directories(dztd_ctp_api INTERFACE ${CTP_DIR})
 else()
-    set_target_properties(dztd_ctp_api PROPERTIES
-        IMPORTED_LOCATION "${CTP_TD_SO}"
-    )
+    # Linux 形态与 dzmd_ctp_api 相同（裸文件名 NEEDED + RPATH），理由见上方注释与 ADR 0081 决策 4。
+    add_library(dztd_ctp_api INTERFACE)
+    # 厂商头文件包含未使用参数的内联虚函数，语义同 dzmd_ctp_api：必须按 SYSTEM 包含。
+    target_include_directories(dztd_ctp_api SYSTEM INTERFACE ${CTP_DIR})
+    target_link_directories(dztd_ctp_api INTERFACE ${CTP_DIR})
+    target_link_libraries(dztd_ctp_api INTERFACE "-l:thosttraderapi_se.so")
+    target_link_options(dztd_ctp_api INTERFACE "LINKER:--disable-new-dtags")
 endif()
-target_include_directories(dztd_ctp_api INTERFACE ${CTP_DIR})
 
 # ============================================================
 # dzmd_ctp: 行情网关可执行文件

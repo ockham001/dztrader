@@ -17,6 +17,7 @@
 #       PR 正文 auto-close 守卫（#316 AC4，与提交标题共用 check_commit_subject.py）/
 #       门禁分槽 + 票型放行判定（#316 AC2，scripts/gate_status.py，pre-push 共用）/
 #       构建身份比对逻辑（#515，check_build_info.py 的 commit/HEAD 判定与 run-dev 接线）/
+#       生产二进制 ELF 动态段形态（#765，NEEDED 裸文件名 + RPATH + 无 RUNPATH）/
 #       收尾唯一入口（#617，closeout.sh 把台账/授权/验证标记/push/PR/auto-merge 串成一条
 #       默认拒绝的路径）/ 开票守卫（#617，issue-create.sh 在 gh issue create 前校验
 #       「## 拍板记录」+ AC）/ ADR 不可变性（#687，check_adr_immutable.py：已 Accepted 的
@@ -578,6 +579,18 @@ check_push_ticket() {
     "$ROOT/scripts/push-ticket.sh" --selftest
 }
 
+check_elf_dynamic() {
+    # 生产二进制的 ELF 动态段守卫（#765）：Linux 私有厂商库没有 SONAME，链接器曾把绝对
+    # 路径写进 DT_NEEDED，令 $ORIGIN 形同虚设——部署包换路径即起不来；且 CMake 默认产出
+    # DT_RUNPATH，而 LD_LIBRARY_PATH 能覆盖 RUNPATH、不能覆盖 RPATH（ADR 0081 决策 4）。
+    # 三条断言：NEEDED 无含 / 的条目、有含 $ORIGIN 的 DT_RPATH、无 DT_RUNPATH。
+    # 纯 Python 解析 ELF（不依赖 readelf / nm / dumpbin），所以 Windows 也能跑。产物缺失时
+    # 脚本自己 warning 跳过、退出 0（CI 的 preflight 跑在构建之前，不能因此假红）。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖（#281/#284/#289）。
+    "$PYTHON" "$ROOT/scripts/check_elf_dynamic.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_elf_dynamic.py" --check
+}
+
 check_build_info() {
     # 构建身份校验器（#515 AC4「单测/自测覆盖比对逻辑」）：install 树原先没有任何 commit
     # 标识（#508 关单时只能靠 mtime/sha256 手工推断，宿主栈跑着旧二进制而前端已刷新）。
@@ -704,6 +717,7 @@ run_step "ci shards coverage (#597)" check_ci_shards
 run_step "ci cache writers (#606)" check_ci_cache_writers
 run_step "sysmon metric key set (#309)" check_sysmon_metric_keys
 run_step "push ticket discipline (#309)" check_push_ticket
+run_step "ELF dynamic sections (NEEDED/RPATH) (#765)" check_elf_dynamic
 run_step "build identity (#515)" check_build_info
 run_step "md production lock marker (#480)" check_md_lock_marker
 run_step "review verification marker (#289)" check_review_marker
