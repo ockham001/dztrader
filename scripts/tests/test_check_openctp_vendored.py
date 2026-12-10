@@ -302,13 +302,36 @@ class OpenctpVendoredCliTest(unittest.TestCase):
         )
 
 
-class PreflightWiringTest(unittest.TestCase):
-    """preflight 必须同时跑 `--selftest`（校验器自检）与 `--check`（真实仓库守卫）。"""
+    def test_manifest_missing_entry_is_r1(self) -> None:
+        """清单少一条（11 个文件都在）必须报 R1 `manifest missing entry:`，不能静默少管一条。"""
+        text = read_doc(self.root)
+        row_re = re.compile(r"^\| `linux/ThostFtdcMdApi\.h` \| `[0-9a-f]{64}` \|$", re.MULTILINE)
+        self.assertIsNotNone(row_re.search(text), f"fixture 清单行形态异常，无法注入违例：{text!r}")
+        write_doc(self.root, row_re.sub("", text, count=1))
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 1
+            and "R1" in result.stderr
+            and "manifest missing entry:" in result.stderr,
+            "清单少条目必须报 R1 `manifest missing entry:` 且退出码 1："
+            f" rc={result.returncode}, stderr={result.stderr!r}",
+        )
 
-    @unittest.skipUnless(
-        "check_openctp_vendored" in PREFLIGHT_TEXT,
-        "preflight wiring pending (owner: dispatching agent)",
-    )
+
+class PreflightWiringTest(unittest.TestCase):
+    """preflight 必须把 `check_openctp_vendored` 真正挂成一步，并在该步里跑 `--selftest` 与 `--check`。
+
+    两处都要断言：只查函数体里的两条调用，「删掉 run_step 行」会让检查器永不执行而测试仍绿
+    （恒真）；只查 run_step 行，则步骤函数体漏跑某一条也发现不了。
+    """
+
+    def test_preflight_has_run_step(self) -> None:
+        self.assertIsNotNone(
+            re.search(r'^\s*run_step "[^"]+" check_openctp_vendored$', PREFLIGHT_TEXT, re.MULTILINE),
+            "preflight.sh 必须有一条 `run_step \"...\" check_openctp_vendored`"
+            "（否则检查器从未被执行，接线等于没有）",
+        )
+
     def test_preflight_runs_selftest_and_check(self) -> None:
         # 兼容 preflight 的两种调用形态：`"$PYTHON" scripts/x.py --check` 与
         # `"$PYTHON" "$ROOT/scripts/x.py" --check`（引号在 .py 之后）。

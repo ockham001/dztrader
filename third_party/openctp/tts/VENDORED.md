@@ -1,9 +1,11 @@
 # openctp TTS 发布包 vendored 记录
 
 `third_party/openctp/tts/` 是**随部署物分发**的 openctp TTS 柜台（CTPAPI 兼容接口）二进制与
-头文件；许可与再分发口径见 [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md) 与
-[ADR 0081](../../../docs/adr/0081-openctp-tts-compat-gateway.md)「Consequences（许可）」一节
-（原样随附、不修改、不单独分发，沿用官方 CTP 厂商二进制的先例）。
+头文件；许可与再分发口径沿用官方 CTP 厂商二进制的先例——**原样随附、不修改、不单独分发**，
+决策依据见 [ADR 0081](../../../docs/adr/0081-openctp-tts-compat-gateway.md)「Consequences（许可）」
+一节（openctp 未提供明示授权文本，GitHub 的 BSD-3 只覆盖其自有代码、不覆盖 TTS 二进制）。
+[THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md) 中的 openctp 登记**尚未完成**（该文件不在
+本票写作用域，留待后续票补登）；补登前以 ADR 0081 的许可决策为唯一依据。
 
 本文件是 vendored **机械事实的唯一记录**（上游版本、发布包哈希、逐文件 SHA-256），由
 `scripts/check_openctp_vendored.py --check` 校验。机器守卫只做**逐文件 SHA 对账**：不做 zip
@@ -107,7 +109,9 @@ sha256sum <新发布包>
 #    不含行情库、win32、mac64、error.xml、error.dtd。
 
 # 3) 重算 11 个文件哈希，更新本文件的「版本」/「发布包 SHA-256」与「文件清单」；
-#    版本、文件、本记录必须同一次提交。
+#    版本、文件、本记录必须同一次提交。若文件集合本身变化（增删平台或文件），
+#    同步改 scripts/check_openctp_vendored.py 的 EXPECTED_FILES（R1 的期望侧真相）
+#    与本文件「校验规则」里的「固定 11 个文件」措辞。
 
 # 4) 校验（必须绿）
 python3 scripts/check_openctp_vendored.py --selftest
