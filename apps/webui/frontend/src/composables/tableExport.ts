@@ -103,6 +103,31 @@ export async function collectPagedRows<Row>(
   throw new Error('导出页数超过上限')
 }
 
+/** 表格列的最小面（与 tab 的 `TdListColumn` 结构兼容；本模块不反向依赖具体 tab） */
+export interface ExportTableColumn {
+  key: string
+  label: string
+}
+
+/**
+ * 从 tab 的**表格列定义**派生导出列：`label` 直接取页面表头（不写第二份中文标签），
+ * 单元格取值按列 key 绑定（与行模板同一组展示格式化纯函数）。
+ *
+ * 某个可见列没有绑定取值函数属于**编程错误**（新增了一列却忘了决定它怎么导出）：
+ * 当场抛错让测试红，而不是静默导出一列空字段——空 CSV 字段看起来像「数据为空」，
+ * 会把「忘了接线」伪装成业务事实。
+ */
+export function exportColumnsFromTable<Row>(
+  columns: readonly ExportTableColumn[],
+  cells: Record<string, (row: Row) => string>,
+): readonly ExportColumn<Row>[] {
+  return columns.map((column) => {
+    const cell = cells[column.key]
+    if (!cell) throw new Error(`missing export cell for column: ${column.key}`)
+    return { label: column.label, value: cell }
+  })
+}
+
 /** 单元格文本：null / undefined 导出为空字段（空字符串原样） */
 function cellText<Row>(column: ExportColumn<Row>, row: Row): string {
   const value = column.value(row)

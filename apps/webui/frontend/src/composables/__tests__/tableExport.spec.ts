@@ -7,6 +7,7 @@ import {
   csvText,
   escapeCsvField,
   escapeTsvField,
+  exportColumnsFromTable,
   exportFilename,
   tsvText,
   useTableExport,
@@ -84,6 +85,28 @@ describe('escapeCsvField / csvText（#740：RFC 4180 + CRLF + Excel BOM）', () 
     const csv = csvText(COLUMNS, [{ id: 1, name: 'a\r\nb', price: null }])
     // 行数由解析器决定，这里断言原始形态：换行被包裹在引号里
     expect(csv).toContain('"a\r\nb"')
+  })
+})
+
+describe('exportColumnsFromTable（#740：CSV 列 = 当前 tab 的可见列）', () => {
+  const tableColumns = [
+    { key: 'id', label: '编号' },
+    { key: 'name', label: '名称' },
+  ]
+
+  it('表头直接取页面列标签，取值按 key 绑定（不写第二份中文标签）', () => {
+    const columns = exportColumnsFromTable(tableColumns, {
+      id: (row: Row) => String(row.id),
+      name: (row: Row) => row.name,
+    })
+    expect(columns.map(column => column.label)).toEqual(['编号', '名称'])
+    expect(columns.map(column => column.value(ROWS[0]!))).toEqual(['1', 'rb2601'])
+  })
+
+  it('可见列缺取值函数 = 编程错误，当场抛错（不静默导出一列空字段）', () => {
+    expect(() => exportColumnsFromTable(tableColumns, {
+      id: (row: Row) => String(row.id),
+    })).toThrow('missing export cell for column: name')
   })
 })
 

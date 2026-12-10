@@ -34,7 +34,7 @@ import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { TD_DEGRADED_REASON_TEXT, createTdListStore } from '@/composables/tdListStore'
 import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
-import { collectPagedRows, useTableExport } from '@/composables/tableExport'
+import { collectPagedRows, exportColumnsFromTable, useTableExport } from '@/composables/tableExport'
 import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { tdApi } from '@/api/td'
@@ -277,10 +277,8 @@ const EXPORT_CELLS: Record<string, (row: TdOrderRow) => string> = {
 }
 
 /** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
-const EXPORT_COLUMNS: readonly ExportColumn<TdOrderRow>[] = COLUMNS.map(column => ({
-  label: column.label,
-  value: row => EXPORT_CELLS[column.key]?.(row) ?? '',
-}))
+const EXPORT_COLUMNS: readonly ExportColumn<TdOrderRow>[] =
+  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
 
 /**
  * 导出数据源：**当前筛选条件（交易日 + 账户筛选）下的全部行**——按游标翻完全部分页

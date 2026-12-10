@@ -105,16 +105,20 @@ import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
+import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { TD_POSITIONS_MAX_PAGES } from '@/stores/tdPositions'
 import {
+  TD_DEGRADED_REASON_TEXT,
   TD_LIST_PAGE_SIZE,
   createTdRetryTimer,
   tdDegradedText,
   tdMarketHintFor,
 } from '@/composables/tdListStore'
 import type { TdListQuery } from '@/composables/tdListStore'
+import { collectPagedRows, exportColumnsFromTable, useTableExport } from '@/composables/tableExport'
+import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
 import { formatTdPrice } from '@/composables/tdOrderView'
 import {
   formatTdDate,
@@ -269,8 +273,9 @@ async function loadRows(reset: boolean): Promise<void> {
   }
 }
 
-/** 重拉当前作用域（切日期 / 切筛选 / 手动刷新共用的同一入口） */
+/** 重拉当前作用域（切日期 / 切筛选 / 手动刷新共用的同一入口；选择随重载作废） */
 function reload(): Promise<void> {
+  clearSelection()
   return loadRows(true)
 }
 
@@ -357,6 +362,93 @@ const COLUMNS: TdListColumn[] = [
   { key: 'price', label: '均价', className: 'td-position__col td-position__col--price' },
 ]
 
+// ===== 行选择（#740：「复制选中行」的数据来源；只作用于已加载行，不重新拉取）=====
+
+/** 选中行的业务键（持仓业务键）；只存 key 不存行对象——刷新/重载后按当前列表重新求交 */
+const selectedKeys = ref<Set<string>>(new Set())
+
+/** 已加载行是否全部选中（表头复选框的勾选态） */
+const allSelected = computed<boolean>(() => (
+  rows.value.length > 0 && rows.value.every(row => selectedKeys.value.has(positionKey(row)))
+))
+
+/** 当前选中的行（顺序跟随列表；行已不在列表内时自然剔除） */
+const selectedRows = computed<TdPositionRow[]>(() => (
+  rows.value.filter(row => selectedKeys.value.has(positionKey(row)))
+))
+
+/** 切换单行选中 */
+function toggleRowSelection(row: TdPositionRow): void {
+  const next = new Set(selectedKeys.value)
+  const key = positionKey(row)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  selectedKeys.value = next
+}
+
+/** 表头复选框：全选已加载行 / 取消全选 */
+function toggleSelectAll(): void {
+  selectedKeys.value = allSelected.value
+    ? new Set()
+    : new Set(rows.value.map(row => positionKey(row)))
+}
+
+/** 清空选择（作用域或筛选变化后旧选择不再可信） */
+function clearSelection(): void {
+  selectedKeys.value = new Set()
+}
+
+// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+
+/**
+ * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
+ * 小数位；账户名走历史口径 `accountLabel`，含已删除账户回落）。
+ */
+const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
+  account: row => accountLabel(row.account_id),
+  instrument: row => row.instrument_id,
+  exchange: row => row.exchange_id,
+  direction: row => tdPositionDirectionText(row.direction),
+  volume: row => String(row.volume),
+  today: row => String(row.today_volume),
+  yesterday: row => String(row.yd_volume),
+  frozen: row => String(row.frozen_volume),
+  price: row => formatTdPrice(row.price, row.price_decimals),
+}
+
+/** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
+const EXPORT_COLUMNS: readonly ExportColumn<TdPositionRow>[] =
+  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
+
+/**
+ * 导出数据源：**当前筛选条件（交易日 + 账户筛选）下的全部行**——按游标翻完全部分页
+ * （`limit=1000`，契约允许的最大值），不是只导屏幕上已加载的窗口。
+ */
+function collectPositionsForExport(ctx: ExportRunContext): Promise<readonly TdPositionRow[]> {
+  return collectPagedRows(async (query) => {
+    const response = await tdApi.getPositions({
+      ...query,
+      date: props.date,
+      accounts: accountsParam(),
+    })
+    if (response.available === false) {
+      // 降级不得当成空结果导出：抛可读原因，由 composable 统一提示「导出失败：…」
+      throw new Error(TD_DEGRADED_REASON_TEXT[response.reason] ?? '未知原因')
+    }
+    return response
+  }, ctx)
+}
+
+const {
+  exporting, collectedRows, errorText, canExport,
+  startExport, cancelExport, copyRows,
+} = useTableExport<TdPositionRow>({
+  tabLabel: '持仓',
+  tradingDay: () => props.date,
+  columns: () => EXPORT_COLUMNS,
+  collect: collectPositionsForExport,
+})
+
 onMounted(() => {
   // 页面在 ready 后才挂载本组件，props 已就位；重新武装降级重试定时器（卸载只停流量）
   retryTimer.reset()
@@ -397,6 +489,16 @@ watch(filterAccountOptions, options => {
         <span v-if="loading" class="td-positions__loading">加载中...</span>
       </div>
       <div class="td-positions__toolbar-right">
+        <TdExportToolbar
+          :exporting="exporting"
+          :exported-rows="collectedRows"
+          :error-text="errorText"
+          :selected-count="selectedRows.length"
+          :export-disabled="!canExport"
+          @export="startExport"
+          @cancel="cancelExport"
+          @copy-selected="copyRows(selectedRows)"
+        />
         <div class="td-positions__filter">
           <button
             class="ds-btn ds-btn--secondary ds-btn--sm"
@@ -489,6 +591,16 @@ watch(filterAccountOptions, options => {
 
     <div class="td-positions__table">
       <div class="td-positions__header">
+        <span class="td-position__col td-position__col--select">
+          <input
+            type="checkbox"
+            :checked="allSelected"
+            :disabled="rows.length === 0"
+            aria-label="全选已加载的持仓行"
+            data-test="td-positions-select-all"
+            @change="toggleSelectAll"
+          >
+        </span>
         <span
           v-for="column in COLUMNS"
           :key="column.key"
@@ -521,6 +633,15 @@ watch(filterAccountOptions, options => {
           <template #default="{ item }">
             <!-- 历史视图行是只读的（ADR 0079 决策 4：不接 WS，无行内操作） -->
             <div class="td-position" :data-position-key="positionKey(item)">
+              <span class="td-position__col td-position__col--select">
+                <input
+                  type="checkbox"
+                  :checked="selectedKeys.has(positionKey(item))"
+                  :aria-label="`选择持仓 ${positionKey(item)}`"
+                  data-test="td-position-select"
+                  @change="toggleRowSelection(item)"
+                >
+              </span>
               <span
                 class="td-position__col td-position__col--account"
                 :title="`${item.account_id} · 数据日期 ${formatTdDate(item.date)}`"
@@ -733,6 +854,9 @@ watch(filterAccountOptions, options => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
+.td-position__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
 .td-position__col--account { flex: 0 0 120px; }
 .td-position__col--instrument { flex: 0 0 100px; }
