@@ -354,6 +354,17 @@ check_json_vendor_version() {
     "$PYTHON" scripts/check_json_vendor_version.py
 }
 
+check_openctp_vendored() {
+    # openctp TTS vendored 逐文件 SHA 守卫（#764）：third_party/openctp/tts/ 的 11 个文件
+    # （3 个二进制 + 两平台各 4 个头文件）由 VENDORED.md 清单锁定。纯 Python 读哈希，
+    # 不依赖 readelf / nm / dumpbin / 解压工具，所以能跑在构建之前（CI 里 preflight 先于
+    # 构建）。先跑自测（临时目录注入四类违例：文件缺失 / 多出文件 / SHA 不匹配 / 记录格式
+    # 非法），再校验真实仓库。显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条
+    # 的 0 覆盖（#281/#284/#289 修过的同形态）。
+    "$PYTHON" "$ROOT/scripts/check_openctp_vendored.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_openctp_vendored.py" --check
+}
+
 check_ci_log_pattern() {
     # ci-log.sh 的 ERROR_PATTERN 是「CI 红类别登记表」：漏掉一类错误会让整条排查链
     # 退化成翻几十 MB 日志（#200 实测多耗约 28 分钟），过宽则被 env dump 噪声占满窗口
@@ -676,6 +687,7 @@ run_step "test portability + temp-dir isolation" check_test_portability
 run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards
 run_step "vendored JSON version consistency" check_json_vendor_version
+run_step "openctp TTS vendored files (#764)" check_openctp_vendored
 run_step "ci-log error pattern" check_ci_log_pattern
 run_step "wait-ci job snapshot + evidence/rerun-job (#618/#710)" check_wait_ci_jobs
 run_step "gtest discovery timeout (#227)" check_gtest_discovery_timeout

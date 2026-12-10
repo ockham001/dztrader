@@ -15,6 +15,7 @@
 | 仓库根 `README.md` | 构建/运行/部署指南 |
 | 仓库根 [GLOSSARY.md](../GLOSSARY.md) | **领域术语表**（`domain-modeling` 随改随更；用法见 [agents/domain.md](agents/domain.md)） |
 | [third_party/ctp/VENDORED.md](../third_party/ctp/VENDORED.md) | CTP 发布包 vendored 与升级流程（`scripts/vendor_ctp.py --sync/--check`）。**收到新的 CTP 发布包压缩包时，先读此文件的「升级纪律」再动手** |
+| [third_party/openctp/tts/VENDORED.md](../third_party/openctp/tts/VENDORED.md) | openctp TTS 柜台（CTPAPI 兼容接口 6.7.11）vendored 机械事实与升级纪律（`scripts/check_openctp_vendored.py --check`，无 sync 脚本）。**收到新的 openctp TTS 发布包时，先读此文件的「升级纪律」再动手** |
 
 ## 架构参考（蓝图级，方向性）
 

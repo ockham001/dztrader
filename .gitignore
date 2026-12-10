@@ -116,6 +116,7 @@ third_party/**/*.dll
 third_party/**/*.lib
 third_party/**/*.pdb
 !third_party/ctp/**
+!third_party/openctp/**
 
 # === OS files ===
 .DS_Store
