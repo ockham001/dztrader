@@ -312,7 +312,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
   2. `git stash push --include-untracked` 保存现场（**不要** `git checkout -- .` / `git worktree remove --force`，两者都会永久丢弃未提交内容，且被 CC 安全网拦截）；
   3. 再 `git worktree remove`（不带 `--force`）+ `git branch -d`（**不是** `-D`）。
 
-  **安全网会拦的四个形态**：`--force` / `checkout --` / `branch -D` / `stash drop`。遇到就换安全路径，不要找绕过办法。stash 里只剩那些假删除记录时，丢弃它需要人工执行（agent 侧被拦）。**删分支不靠 `-D`**：走上面「squash 合并的分支删不掉」那条的 `update-ref` 备份 + 删 head；本情形（半提交现场）先 `stash push` 保现场再删。
+  **安全网会拦的五个形态**（括号内是 rule 名，撞上时错误文案里会带）：`--force`（`git.worktree-remove-force` 等）/ `checkout --`（`git.checkout-double-dash`）/ `checkout <ref> -- <path>`（`git.checkout-ref-path`）/ `branch -D`（`git.branch-force-delete`）/ `stash drop`。遇到就换安全路径，不要找绕过办法——**取旧版本内容用 `git show <ref>:<path> > <path>`**（#735 实测被 `git.checkout-ref-path` 拦后 6 秒改用这个即成功）。stash 里只剩那些假删除记录时，丢弃它需要人工执行（agent 侧被拦）。**删分支不靠 `-D`**：走上面「squash 合并的分支删不掉」那条的 `update-ref` 备份 + 删 head；本情形（半提交现场）先 `stash push` 保现场再删。
 
 - 远端分支：**由仓库设置 `delete_branch_on_merge=true` 在 PR 合并时自动删除，agent 不要执行 `git push origin --delete <branch>`**（#633 C5：该命令被 DSH 沙箱 CC Safety Net 按 `git.push-delete` 硬拦，#624/#626 各白耗 1 次）。正确动作只有一条：合并后 `git ls-remote --heads origin <branch>` **复核输出为空**即完成。`gh pr merge --delete-branch` 也不必显式加（默认设置已经删）。本地分支同样不要 `git branch -D`（`git.branch-force-delete` 被拦），路径见上一条。**合并后残留有守卫**：preflight 的 `stale worktrees/branches (#676)` 步骤会按「分支名里的票号已出现在 main 提交标题筛」告警已合并票的 worktree / 本地分支（只警告不删除；清理前先按上两条确认内容已在 main，别动其它会话的现场）。
 - **UI / 进程实测起栈后立即停栈**：只要本票起过 dev 栈（`./scripts/run-dev.sh`，含 `--no-build`），收尾必须执行 `./scripts/run-dev.sh --stop` 并确认无遗留 dev 栈进程——用 `pgrep -x dztraderd` / `pgrep -x dzweb`，**不要 `pgrep -f '…dztraderd…'`**（`-f` 会命中命令行含该词的 shell/自身；`kill $(pgrep -f …)` 实测误杀沙箱内 PID 1，见 §8）。**DSH 下另起隔离验证栈时**：生命周期由 `run_in_background` 作业持有，收尾用 `job_kill`（`run-dev --stop` 与跨调用 `pgrep` 都看不到别的调用起的进程，见 §8）。#302 的 digest 里最长作业是 **11,992s（3.3h）** 的 `scripts/run-dev.sh --no-build`，比该票真实 CI（1,374s）大一个量级——报告里的「长作业」若不分归属就会把实测成本记成 wait 成本（#316 AC7）。
@@ -358,7 +358,7 @@ AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，�
   永远证明不了「柜台接受这个请求」；凡是改报单/撤单字段组合的票，收尾都该跑一次。
   它需要 `DZ_SMOKE_ACCOUNT` / `DZ_SMOKE_INSTRUMENT` / `DZ_SMOKE_PRICE`，且**必须与
   栈在同一 shell / IPC 命名空间**（脚本自带该前置检查）。
-- **读写守卫**：宿主文件守卫按「读过才可改」判定，批量重写后直接改会报 stale；此时重新读取再改，不要反复重试同一改动。
+- **写完读回来的纪律（本宿主没有守卫）**：本 profile 的 `fs-observation-policy` 是 `disabled: true`，`edit`/`write` 不要求先 `read`——不读直接改会**静默成功**，没有报错替你兜底（口径同 [AGENTS.md](../../AGENTS.md) 开头那段）。所以：改之前自己 `read` 一次目标文件；**批量重写（python/sed）之后必须重读再改**（读后内容被并发改过时，只有重读才拿得到当前字节）；失配时**重新读取再改**，不要反复重试同一改动。
 - **全量 ctest rc=8 的两种形态要分开看（#516）**：`Subprocess aborted` 既可能是**真失败**（断言失败），也可能是**退出期 abort**——用例 gtest 输出已是 `[ OK ]` / `[ PASSED ]`，进程却在退出阶段 `terminate called after throwing ... std::bad_alloc` 之类崩掉。二者同为 rc=8，处置完全不同：前者要修代码，后者是退出期 UB（曾经的一次实例是 `test_temp_dir.h` 的 `atexit` 回调跑在静态 vector 析构之后）。判据命令（看用例是否已 PASSED 再看退出期输出）：
   ```bash
   grep -nE 'Subprocess aborted|terminate called|std::bad_alloc' .cache/gate/test-*.log | tail
