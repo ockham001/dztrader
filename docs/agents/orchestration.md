@@ -8,7 +8,7 @@
 
 | 角色 | 谁 | 写工作区 | 只做这些 | 调用预算 |
 |---|---|---|---|---|
-| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写** | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 每票 5–7 次 |
+| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写** | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 非等待 ≤7 次/票、等待 ≤3 次/票 |
 | **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者** | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告 ≤300 字 |
 | **二级 reviewer/verifier**（L2） | L1 派的 `subagent`，名 = `ticket-<n>/<role>` | 只读（默认） | 双轴审查 / 只读验证，照 [verifier-prompt.md](verifier-prompt.md) 模板 | 步骤序写死，不设上限 |
 
@@ -20,7 +20,7 @@
 - **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 里不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对。
 - **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
-- **等，不轮询**：L1 完成会自动通知；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
+- **等，不轮询**：L1 完成会自动通知；串行波 `wait_agent` 的 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒，完成 / 消息会**立即唤醒**，长超时不多等），**不要用 300s 步长轮询**——波 763 实测 root 88 次 wait / 77 次超时，根因是把 `job_output` 的 120–180s 分段口径外推到了 `wait_agent`（两工具语义的详述处是 [ticket-closeout.md](ticket-closeout.md) §8）；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
 
 ## 2. 派发前 checklist（任一条未定就不派）
 
@@ -35,7 +35,7 @@
 
 ## 3. 单票负责人 prompt 模板
 
-复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、门禁档（代码票 / 纯文档脚本票二选一）、证据路径、交接文件名里的日期**——其余文字整块照发，不需要再改。命令里的 `<stem>` / `<run-id>` 是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。
+复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、门禁档（代码票 / 纯文档脚本票二选一）、证据路径**——其余文字整块照发，不需要再改。**handoff 的日期由 L1 执行时 `date +%F` 现取，Lead 不预填**（retro P3-1：9 份 handoff 中 6 份写于 12-11 仍叫 `2026-12-10-*`，根因就是它曾被列成槽位）。命令里的 `<stem>` / `<run-id>` 是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。
 
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
@@ -58,11 +58,11 @@
 1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/review-checklist.md`；**两份长文档按节取、不要整份 read**——先用 `python3 scripts/contract_slice.py <stem> --outline` 看节号，再按本票需要取：`python3 scripts/contract_slice.py docs/agents/ticket-closeout.md §2`（门禁）/ 同命令 `§8`（沙箱与等待）/ `§1`（冻结与审查）、`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§4`（实现类）/ `§5`（盘点类）。**整读的代价（口径：本票开工时的 base commit `0af8ada8`，复现方式：整读用 `git show 0af8ada8:<path> | wc -c`；按节用 `python3 scripts/contract_slice.py <stem> §N | wc -c`，但该工具**只收仓内相对路径**（绝对路径直接报 `target must be a repo-relative path`），要量历史版本就先落一份仓内副本：`git show 0af8ada8:<path> > .cache/x-base.md && python3 scripts/contract_slice.py .cache/x-base.md §N | wc -c`（用完删）**；**本段的数字是全仓唯一维护处**，vp §5 与 §5 反模式表只留指针）**：`ticket-closeout.md` 整读 **68,242B**、`verifier-prompt.md` 整读 **23,328B**；按节是 **1–14KB**（tc §0 1,049B / §1 12,122B / §2 10,100B / §8 14,028B；vp §1 5,284B / §2 2,761B / §3 4,637B / §4 4,803B）——retro #731 实测 `ticket-closeout.md` 整份 read **11 次 = 215KB**、`verifier-prompt.md` 整读 **6 次 = 86KB**，而两份**都有编号节、都能切**。（retro §2 P1-4 引的「整读 31KB + 9KB」是 12-09 版本文档的旧值，别再用；retro 取证界 `f771c288` 上 tc 是 67,222B，之后 #753 又加了 ~1KB——**引字节数前先重量，别引二手值**。）量级关系（按节是整读的 1/2–1/6）比具体字节数稳定。读契约用同一工具（`python3 scripts/contract_slice.py <stem> §N`，**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
-4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
+4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。派完后用 **`wait_agent`** 等：串行波 `timeout_ms` 取 900–1800 秒（完成 / 消息会立即唤醒，见 §1「等，不轮询」）；超时先 `list_agents` 再继续只读准备，**不要原样重等**。
 5. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
-6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；CI 红用 `./scripts/ci-log.sh <run-id>`。
+6. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
 7. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
-8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/<date>-<n>-close.md` 交接（给下一票：接缝 + 验证 recipe + 环境断言取证）。
+8. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/$(date +%F)-<n>-close.md` 交接（日期执行时现取；给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
 ## 上下文纪律
 - 重活派二级子智能体：既有实现探索、独立审查、spec 符合性核验、大范围日志/文档盘点。你只保留决策与集成结论。

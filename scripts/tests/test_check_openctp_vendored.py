@@ -2,7 +2,7 @@
 """test_check_openctp_vendored.py — openctp TTS vendored 记录校验器的守卫（#764）
 
 为什么需要：`third_party/openctp/tts/` 下的 11 个文件是**随部署物分发**的厂商二进制与头文件，
-`VENDORED.md` 是它们唯一的机械记录。记录会以四种方式静默失真，而失真后编译器/运行时都不会报错：
+`VENDORED.md` 是它们唯一的机械记录。记录会以五种方式静默失真，而失真后编译器/运行时都不会报错：
 
 1. **记录被改**：有人为了让一个手改过的文件「校验通过」，直接改清单里的 SHA-256——校验器必须
    证明「文件字节 = 记录」，而不是反过来。
@@ -12,6 +12,9 @@
    格式漂移时校验器读不到条目就会「无违例」地放过一切（静默假绿），所以 R3 必须自己红。
 4. **行情库误入库**：只有交易侧要 vendor（ADR 0081 决策 6）；`thostmduserapi_se*` 出现必须给
    明示错误，不能只报一句「多了一个文件」让人猜。
+5. **编码漂移**：vendored `.h` 必须是 UTF-8（无 BOM）+ LF。发布包原始字节是 GB18030 + CRLF
+   （#766 实测），转码漏跑 / 编辑器存成 BOM / CRLF 时 Linux 全绿，Windows Release
+   `/utf-8 /W4 /WX` 才报 MSVC C4828——所以必须在入库侧机械拦截。
 
 本文件就是「守卫的守卫」：进程级跑 CLI 锁退出码与文案，fixture 的 11 个路径在测试里**独立硬编码
 一份**（不复用被测实现的常量），防止实现与测试一起错。
@@ -56,7 +59,7 @@ EXPECTED_FILES = (
 DOC_NAME = "VENDORED.md"
 MANIFEST_START = "<!-- vendor-openctp-tts:manifest:start -->"
 MANIFEST_END = "<!-- vendor-openctp-tts:manifest:end -->"
-SELFTEST_COVERAGE = "missing, extra, sha-mismatch, bad-record"
+SELFTEST_COVERAGE = "missing, extra, sha-mismatch, bad-record, encoding"
 
 PREFLIGHT_TEXT = PREFLIGHT.read_text(encoding="utf-8") if PREFLIGHT.is_file() else ""
 
@@ -113,6 +116,12 @@ def write_doc(root: Path, text: str) -> None:
     (root / DOC_NAME).write_text(text, encoding="utf-8")
 
 
+def rewrite_fixture_file(root: Path, rel: str, data: bytes) -> None:
+    """改一个 fixture 文件的字节并重写记录（否则 R2 的 sha 对账会抢先报错）。"""
+    (root / rel).write_bytes(data)
+    write_doc(root, _render_doc(root))
+
+
 def run_checker(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(CHECKER), *args],
@@ -125,7 +134,7 @@ def run_checker(*args: str, cwd: Path | None = None) -> subprocess.CompletedProc
 
 
 class OpenctpVendoredCliTest(unittest.TestCase):
-    """进程级契约：退出码 + stdout/stderr 文案 + 四类违例的检出。"""
+    """进程级契约：退出码 + stdout/stderr 文案 + 各类违例（含 R4 编码）的检出。"""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="dz_openctp_checker_")
@@ -192,6 +201,64 @@ class OpenctpVendoredCliTest(unittest.TestCase):
             result.returncode == 1 and "R2" in result.stderr and "sha256 mismatch:" in result.stderr,
             "文件字节与清单不一致必须报 R2 `sha256 mismatch:` 且退出码 1："
             f" rc={result.returncode}, stderr={result.stderr!r}",
+        )
+
+    # ---- R4 文本编码（#780）：8 个 .h 必须 UTF-8（无 BOM）+ LF，二进制豁免 ----
+
+    def test_non_utf8_header_is_r4(self) -> None:
+        rewrite_fixture_file(self.root, "linux/ThostFtdcMdApi.h", b"\xff\xfe// not utf-8\n")
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 1 and "R4" in result.stderr and "is not valid utf-8" in result.stderr,
+            "非 UTF-8 头文件必须报 R4 `is not valid utf-8` 且退出码 1："
+            f" rc={result.returncode}, stderr={result.stderr!r}",
+        )
+
+    def test_bom_header_is_r4(self) -> None:
+        rewrite_fixture_file(
+            self.root, "windows/ThostFtdcTraderApi.h", b"\xef\xbb\xbf// fixture with bom\n"
+        )
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 1
+            and "R4" in result.stderr
+            and "starts with a utf-8 BOM" in result.stderr,
+            "UTF-8 BOM 头文件必须报 R4 `starts with a utf-8 BOM` 且退出码 1："
+            f" rc={result.returncode}, stderr={result.stderr!r}",
+        )
+
+    def test_crlf_header_is_r4(self) -> None:
+        rewrite_fixture_file(self.root, "linux/ThostFtdcUserApiDataType.h", b"// fixture\r\n")
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 1 and "R4" in result.stderr and "contains CR" in result.stderr,
+            "CRLF 头文件必须报 R4 `contains CR` 且退出码 1："
+            f" rc={result.returncode}, stderr={result.stderr!r}",
+        )
+
+    def test_legal_non_ascii_utf8_header_passes(self) -> None:
+        rewrite_fixture_file(
+            self.root,
+            "windows/ThostFtdcUserApiStruct.h",
+            "// 中文注释：合法 UTF-8 不应被 R4 误报\n".encode("utf-8"),
+        )
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 0 and "OK: 11 vendor files match" in result.stdout,
+            "合法非 ASCII UTF-8 头文件必须退出码 0（R4 不得误报非 ASCII）："
+            f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
+        )
+
+    def test_binary_files_are_exempt_from_encoding(self) -> None:
+        """`.so/.dll/.lib` 豁免 R4：任意字节都不许报编码违例。"""
+        rewrite_fixture_file(
+            self.root, "linux/thosttraderapi_se.so", b"\xff\xfe\x00binary\r\nbytes"
+        )
+        result = self.check_root()
+        self.assertTrue(
+            result.returncode == 0 and "OK: 11 vendor files match" in result.stdout,
+            "二进制文件必须豁免 R4（不得按 UTF-8 / BOM / CRLF 检查）："
+            f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
         )
 
     def test_missing_manifest_markers_is_r3(self) -> None:
@@ -282,7 +349,7 @@ class OpenctpVendoredCliTest(unittest.TestCase):
         ) is not None
         self.assertTrue(
             result.returncode == 0 and summary_ok,
-            "仓库外 cwd 下 --selftest 必须退出码 0 且末行含四类覆盖标签："
+            "仓库外 cwd 下 --selftest 必须退出码 0 且末行含 coverage 覆盖标签："
             f" rc={result.returncode}, stdout={result.stdout!r}, stderr={result.stderr!r}",
         )
 
