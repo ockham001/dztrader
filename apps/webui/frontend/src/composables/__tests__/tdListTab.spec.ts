@@ -212,11 +212,11 @@ describe('tdListTab · 气泡回顶与刷新', () => {
 })
 
 /**
- * #750 收敛：`tdListEffectiveAccounts` / `tdListAllAccountsSelected` 是这两条判定的唯一实现
- * （`createTdListStore` 工厂与历史 tab 适配器都调它）。用例直接钉纯函数的契约，不经 Vue/
- * Pinia——工厂与适配器的口径一致性由这一处保证。
+ * #750 收敛：`tdListEffectiveAccounts` / `tdListAllAccountsSelected` 是列表工厂与历史 tab
+ * 适配器共用的同一份实现（`tdPositions` 另有面板口径的同名判定，不在本票范围）。用例直接钉
+ * 纯函数的契约，不经 Vue/Pinia——工厂与适配器的口径一致性由这一处保证。
  */
-describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 唯一实现）', () => {
+describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 共用实现）', () => {
   it('选项全集为空 → 生效账户为空数组且判定为全选（没有可筛对象）', () => {
     expect(tdListEffectiveAccounts([], new Set(), false)).toEqual([])
     expect(tdListAllAccountsSelected([], [])).toBe(true)
@@ -282,13 +282,23 @@ describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 唯一实�
     expect([...selected]).toEqual(['acc_b', 'acc_a'])
   })
 
-  it('输出稳定：同一输入两次调用结果相等（纯函数无内部状态）', () => {
-    const call = () => tdListAllAccountsSelected(
-      ['acc_c', 'acc_a', 'acc_b'],
-      tdListEffectiveAccounts(['acc_c', 'acc_a', 'acc_b'], new Set(['acc_b']), true),
-    )
-    expect(call()).toBe(call())
-    expect(tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true))
-      .toEqual(tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true))
+  it('返回新数组：结果不是入参的同一引用（调用方改结果不会反噬选项全集）', () => {
+    // 未改过筛选时 `chosen` 就是入参数组本身，若直接返回同一引用则「纯函数」名不副实：
+    // 调用方（工厂 computed / 适配器 getter）拿到的必须是可安全改写的副本
+    const options = ['acc_b', 'acc_a']
+    const effective = tdListEffectiveAccounts(options, new Set(), false)
+    expect(effective).not.toBe(options)
+    expect(effective).toEqual(['acc_a', 'acc_b'])
+
+    // 改过筛选分支本来就新建了数组，同样断言非同一引用（防止日后改回共享）
+    const selected = new Set(['acc_a', 'acc_b'])
+    expect(tdListEffectiveAccounts(options, selected, true)).not.toBe(options)
+  })
+
+  it('结果与调用次数无关：两次调用各自返回内容相同的新数组', () => {
+    const first = tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true)
+    const second = tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true)
+    expect(first).toEqual(second)
+    expect(first).not.toBe(second)
   })
 })

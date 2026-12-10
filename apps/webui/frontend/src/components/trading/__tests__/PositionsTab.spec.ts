@@ -182,6 +182,25 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     wrapper.unmount()
   })
 
+  it('账户选项集为空：不传 accounts、文案为「账户 0」且不出现空态误导', async () => {
+    // #750：适配器 getter 走 `tdListEffectiveAccounts` 的空选项分支（返回 []）——
+    // 该分支此前只有纯函数级用例，没有组件级观测点：全选判定必须为 true（不传 accounts）
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([]))
+    const wrapper = mount(PositionsTab, {
+      props: props({ accountOptions: [], accountMeta: [] }),
+    })
+    await flushPromises()
+
+    expect(tdApi.getPositions).toHaveBeenCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
+    expect(wrapper.text()).toContain('账户 0')
+    expect(wrapper.text()).not.toContain('全部账户（0）')
+    wrapper.unmount()
+  })
+
   it('切换交易日（props.date 变化）→ 新作用域从首页重拉，旧行不残留', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValueOnce(listResponse([position()]))
     const wrapper = mount(PositionsTab, { props: LIST_PROPS })

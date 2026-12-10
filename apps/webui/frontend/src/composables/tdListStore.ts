@@ -495,8 +495,8 @@ export function createTdListStore<Row extends TdListRow>(
   /**
    * 筛选后实际参与查询的账户（与选项全集求交；空数组 = 全选 → 不传 accounts）。
    *
-   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListEffectiveAccounts}（唯一实现，历史 tab
-   * 适配器共用同一份），这里只保留响应式包装。
+   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListEffectiveAccounts}（历史 tab 适配器
+   * 共用同一份），这里只保留响应式包装。
    */
   const effectiveAccounts = computed<string[]>(
     () => tdListEffectiveAccounts(optionIds.value, accountFilter.value, filterTouched))
@@ -506,7 +506,7 @@ export function createTdListStore<Row extends TdListRow>(
    * 空筛选等价于全选：契约 rest §2.9.2 缺省 = 全部在线账户，两者不能出现「UI 说筛了、
    * 请求却没带」的分裂状态。
    *
-   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListAllAccountsSelected}（唯一实现）。
+   * #750 收敛：判定本身在 `tdListTab` 的 {@link tdListAllAccountsSelected}。
    */
   const allAccountsSelected = computed<boolean>(
     () => tdListAllAccountsSelected(optionIds.value, effectiveAccounts.value))

@@ -95,7 +95,7 @@ export function isTdListLastSelectedAccount(store: TdListTabStore, account: stri
 }
 
 /**
- * 筛选后**实际参与查询的账户**（唯一实现，`createTdListStore` 工厂与历史 tab 适配器共用）。
+ * 筛选后**实际参与查询的账户**（`createTdListStore` 工厂与历史 tab 适配器共用同一实现）。
  *
  * 语义（三条，缺一不可）：
  * - 选项全集为空 → 返回空数组（没有可比对的集合）；
@@ -111,6 +111,10 @@ export function isTdListLastSelectedAccount(store: TdListTabStore, account: stri
  *
  * #750 收敛：此前工厂闭包与历史 tab 适配器各有一份内联实现，两侧口径必须逐字一致，否则
  * 「UI 显示筛了 2/N、请求却没带 accounts」这类分裂状态会随一侧的修补悄悄回归。
+ *
+ * 范围说明：本函数收敛的是**列表工厂与历史 tab 适配器**这一对（#737 / #738 遗留）。
+ * `stores/tdPositions.ts` 里另有一份同口径的实现（面板净仓口径，`filterTouched` 分支不排序），
+ * 那是另一个消费面、不在 #750 写作用域内，未在此收敛。
  */
 export function tdListEffectiveAccounts(
   accountOptions: string[],
@@ -126,7 +130,7 @@ export function tdListEffectiveAccounts(
 }
 
 /**
- * 是否**全选**（决定请求是否省略 accounts 参数）：唯一实现，工厂与历史 tab 适配器共用。
+ * 是否**全选**（决定请求是否省略 accounts 参数）：工厂与历史 tab 适配器共用同一实现。
  *
  * 空筛选等价于全选：契约 rest §2.9.2 缺省 = 该作用域全部账户，两者不能出现「UI 说筛了、
  * 请求却没带」的分裂状态；选项全集为空也算全选（没有可筛的对象）。

@@ -12,7 +12,7 @@
  *   store 实例，因此由本适配器提供该接口；
  * - 「未改过筛选 = 全选」与「`effectiveAccounts`（与选项全集求交）」两条判定已收敛到
  *   `composables/tdListTab` 的 `tdListEffectiveAccounts` / `tdListAllAccountsSelected`
- *   （#750）——两条判定只有一份实现，列表工厂与历史 tab 适配器都调它，本适配器不再重写。
+ *   （#750）——列表工厂与历史 tab 适配器调的是同一份实现，本适配器不再重写。
  */
 import type { TdListTabStore } from '@/composables/tdListTab'
 import {
@@ -54,7 +54,7 @@ export function createTdHistoryListFilter(options: TdHistoryListFilterOptions): 
     get accountFilter() { return options.accountFilter() },
     get loading() { return options.loading() },
     get allAccountsSelected() {
-      // 选项全集只求一次；生效账户与「是否全选」用同一份判定（#750 唯一实现）
+      // 选项全集只求一次；生效账户与「是否全选」用 `tdListTab` 的同一份判定（#750）
       const optionIds = options.accountOptions()
       const effective = tdListEffectiveAccounts(
         optionIds, options.accountFilter(), options.filterTouched())
@@ -278,7 +278,7 @@ function reload(): Promise<void> {
   return loadRows(true)
 }
 
-// ===== 共用筛选纯函数的适配（tdListTab 唯一实现）=====
+// ===== 共用筛选纯函数的适配（筛选交互与判定均为 tdListTab 纯函数）=====
 
 const filterStore = createTdHistoryListFilter({
   accountOptions: () => props.accountOptions,
