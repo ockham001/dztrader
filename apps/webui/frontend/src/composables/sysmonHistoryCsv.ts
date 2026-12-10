@@ -1,3 +1,4 @@
+import { escapeCsvField } from './csvExport'
 import type { SysmonHistoryPoint } from '@/types/api'
 
 /**
@@ -11,13 +12,9 @@ import type { SysmonHistoryPoint } from '@/types/api'
  */
 export const SYSMON_HISTORY_CSV_HEADER = ['timestamp', 'min', 'avg', 'max', 'n'] as const
 
-/** 单个字段的 CSV 转义：含逗号 / 双引号 / 换行时用双引号包裹，内部双引号翻倍（RFC 4180）。 */
-export function escapeCsvField(value: string): string {
-  if (!/[",\r\n]/.test(value)) {
-    return value
-  }
-  return `"${value.replace(/"/g, '""')}"`
-}
+// 单个字段的 CSV 转义复用全仓唯一实现（#740 收敛到 `composables/csvExport.ts`）：
+// 本模块对外导出名与输出字节保持不变，历史导出的行为不变。
+export { escapeCsvField }
 
 /**
  * 把一组历史桶导出为 CSV 文本（行尾 CRLF，便于 Excel 直接打开）。

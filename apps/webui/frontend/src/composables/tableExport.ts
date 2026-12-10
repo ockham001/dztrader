@@ -23,20 +23,17 @@
  */
 import { computed, ref } from 'vue'
 import type { ComputedRef, Ref } from 'vue'
-import { escapeCsvField } from './sysmonHistoryCsv'
+import { CSV_BOM, CSV_LINE_BREAK, downloadTextFile, escapeCsvField } from './csvExport'
 import { TD_DEGRADED_REASON_TEXT } from './tdListStore'
 import { copyTextToClipboard } from './clipboard'
 import { useToastStore } from '@/stores/toast'
 
-// CSV 字段转义复用 #327 先例 `sysmonHistoryCsv.escapeCsvField`（AC 指定的同型纯函数）：
-// 本票**不复制第二份**，全仓 CSV 转义只有这一份实现。再导出便于表内测试与调用方直接引用。
-export { escapeCsvField }
+// CSV 文本/下载动作的单源实现见 `composables/csvExport.ts`（#740 收敛）：本模块只做表格导出层，
+// 再导出便于本模块测试与调用方直接引用。
+export { CSV_BOM, escapeCsvField }
 
 /** 导出分页页大小：契约 rest §2.9.2 允许的最大 `limit`（1–1000） */
 export const EXPORT_PAGE_SIZE = 1000
-
-/** Excel 需要的 UTF-8 BOM 前缀（CSV 文本的一部分，纯函数即可断言） */
-export const CSV_BOM = '\uFEFF'
 
 /** 防止服务端异常游标导致无限翻页的页数上限（1000 页 × 1000 行 = 100 万行） */
 const EXPORT_MAX_PAGES = 1000
@@ -156,7 +153,7 @@ export function csvText<Row>(
   for (const row of rows) {
     lines.push(columns.map(column => escapeCsvField(cellText(column, row))).join(','))
   }
-  return `${CSV_BOM}${lines.join('\r\n')}\r\n`
+  return `${CSV_BOM}${lines.join(CSV_LINE_BREAK)}${CSV_LINE_BREAK}`
 }
 
 /**
@@ -181,7 +178,7 @@ export function tsvText<Row>(
   for (const row of rows) {
     lines.push(columns.map(column => escapeTsvField(cellText(column, row))).join('\t'))
   }
-  return lines.join('\r\n')
+  return lines.join(CSV_LINE_BREAK)
 }
 
 /** 文件名里的时间戳：本地时间 `YYYYMMDD-HHmmss`（可排序、不含 Windows 非法字符） */
@@ -203,29 +200,6 @@ export function exportFilename(tabLabel: string, tradingDay: string, now: Date):
   const tab = tabLabel.replace(/[\\/:*?"<>|\r\n]+/g, '-').replace(/^-+|-+$/g, '') || 'export'
   const day = /^\d{8}$/.test(tradingDay) ? tradingDay : 'unknown-day'
   return `${tab}-${day}-${filenameTimestamp(now)}.csv`
-}
-
-/**
- * 触发浏览器下载（Blob + 临时 `<a download>`，纯前端，不新增 REST 端点）。
- *
- * 临时 `<a>` 需挂到 DOM 再点击（Firefox/Safari 对游离节点可能不触发下载）；
- * revoke 延后一拍——部分浏览器在 click 返回后才真正开始读取 blob。
- *
- * **收敛登记（#740）**：sysmon 历史导出（`SysmonHistoryTab.vue` 的内联同一动作，来自 #327）
- * 与本函数是同一浏览器下载动作的两处代码。本票写作用域不含 sysmon 文件，未在此票合并；
- * 收敛方向 = sysmon 导出改为调用本函数（届时全仓下载动作只剩这一份）。下一步见 #740 的
- * 关闭评论「已知限制」。
- */
-export function downloadTextFile(filename: string, text: string): void {
-  const blob = new Blob([text], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 /**

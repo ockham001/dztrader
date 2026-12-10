@@ -5,6 +5,7 @@ import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
 import SysmonHistoryChart from '@/components/sysmon/SysmonHistoryChart.vue'
 import { copyTextToClipboard } from '@/composables/clipboard'
+import { downloadTextFile } from '@/composables/csvExport'
 import { formatDuration } from '@/composables/format'
 import { historyCsv, historyCsvFilename } from '@/composables/sysmonHistoryCsv'
 import {
@@ -112,19 +113,13 @@ async function onCopyCsv(): Promise<void> {
   }
 }
 
-/** 导出 CSV 文件（#327）：Blob + 临时 <a download>，纯前端，不新增 REST 端点。
- * 临时 `<a>` 需挂到 DOM 再点击（Firefox/Safari 对游离节点可能不触发下载）；
- * revoke 延后一拍——部分浏览器在 click 返回后才真正开始读取 blob。 */
+/** 导出 CSV 文件（#327；#740 起下载动作走全仓唯一实现 `csvExport.downloadTextFile`）：
+ * 纯前端，不新增 REST 端点。 */
 function onExportCsv(): void {
-  const blob = new Blob([currentCsvText()], { type: 'text/csv;charset=utf-8' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = historyCsvFilename(history.metricKey, history.rangeSeconds)
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  setTimeout(() => URL.revokeObjectURL(url), 0)
+  downloadTextFile(
+    historyCsvFilename(history.metricKey, history.rangeSeconds),
+    currentCsvText(),
+  )
 }
 </script>
 
