@@ -117,7 +117,8 @@ std::optional<TdNotification> TdStateMachine::on_connect_timeout() {
     set_last_error(TdFailureCode::ConnectTimeout, std::string(kConnectTimeoutReason), 0);
     set_state(TdState::Idle);
     SPDLOG_ERROR("connect timeout | state=Connecting");
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "交易连接超时"};
+    return TdNotification{
+        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "交易连接超时"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_authenticate() {
@@ -152,7 +153,7 @@ std::optional<TdNotification> TdStateMachine::on_authenticate_failed(TdFailureCo
     set_last_error(code, message, error_id);
     set_state(TdState::AuthFailed);
     SPDLOG_ERROR("authenticate failed | code={} error_id={}", td_failure_code_str(code), error_id);
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "认证失败"};
+    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "认证失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_login() {
@@ -199,7 +200,8 @@ std::optional<TdNotification> TdStateMachine::on_login_failed(TdFailureCode code
     SPDLOG_ERROR("login failed | code={} error_id={}", td_failure_code_str(code), error_id);
     // message 保留通用文案: AccountSession 侧改用 login_failed_message() 构造带场景的正文,
     // 只取本结构的 level/popup (#407).
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "交易登录失败"};
+    return TdNotification{
+        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "交易登录失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_settlement_confirm() {
@@ -239,7 +241,8 @@ std::optional<TdNotification> TdStateMachine::on_settlement_confirm_failed(
                  error_id);
     // message 保留通用文案: AccountSession 侧改用 settlement_confirm_failed_message()
     // 构造带场景的正文, 只取本结构的 level/popup (#488)。
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "结算单确认失败"};
+    return TdNotification{
+        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "结算单确认失败"};
 }
 
 std::optional<TdNotification> TdStateMachine::on_req_settlement_query() {
@@ -285,7 +288,8 @@ std::optional<TdNotification> TdStateMachine::on_instruments_load_failed(TdFailu
     set_state(TdState::InstrumentsLoadFailed);
     SPDLOG_ERROR("instruments load failed | code={} error_id={}", td_failure_code_str(code),
                  error_id);
-    return TdNotification{.level = DZ_NOTIFY_ERROR, .popup = true, .message = "合约加载失败"};
+    return TdNotification{
+        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "合约加载失败"};
 }
 
 void TdStateMachine::set_state(TdState new_state) {

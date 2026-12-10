@@ -277,7 +277,7 @@ function collectOrdersForExport(ctx: ExportRunContext): Promise<readonly TdOrder
 }
 
 const {
-  exporting, collectedRows, errorText, canExport,
+  exporting, collectedRows, errorText, resultText, canExport,
   startExport, cancelExport, copyRows,
 } = useTableExport<TdOrderRow>({
   tabLabel: '委托',
@@ -330,6 +330,7 @@ watch(filterAccountOptions, options => {
           :exporting="exporting"
           :exported-rows="collectedRows"
           :error-text="errorText"
+          :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
           @export="startExport"

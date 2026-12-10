@@ -591,9 +591,9 @@ describe('useDataBrowserStore #700 删除行', () => {
     })
     expect(store.total).toBe(999)
     expect(store.scrollToRow).toBe(0)
-    const toast = useToastStore()
-    expect(toast.items.some(item => item.level === 'success' && item.message === '已删除 1 行'))
-      .toBe(true)
+    // 删除条数是常驻结果文案（ADR 0080 决策 4），不再走瞬态 toast
+    expect(store.deleteResult).toBe('已删除 1 行')
+    expect(useToastStore().items).toHaveLength(0)
   })
 
   it('复合主键：body 同时含 key + seq，多选批量只发一次请求（不是 N 次）', async () => {
@@ -648,7 +648,7 @@ describe('useDataBrowserStore #700 删除行', () => {
     expect(store.scrollToRow).toBe(899)
   })
 
-  it('deleted=0 不冒充删除成功：toast 明确说「没有行被删除（可能已被删除）」', async () => {
+  it('deleted=0 不冒充删除成功：结果文案明确说「没有行被删除（可能已被删除）」', async () => {
     const store = useDataBrowserStore()
     await store.init()
     store.toggleRowSelection(store.rows[0].row!)
@@ -658,10 +658,10 @@ describe('useDataBrowserStore #700 删除行', () => {
     const ok = await store.deleteSelectedRows(0)
 
     expect(ok).toBe(true)
-    const toast = useToastStore()
-    expect(toast.items).toHaveLength(1)
-    expect(toast.items[0].level).toBe('info')
-    expect(toast.items[0].message).toBe('没有行被删除（可能已被删除）')
+    // 0 不是错误，也不得说成「已删除」；结果文案是常驻行内文本（ADR 0080 决策 4）
+    expect(store.deleteResult).toBe('没有行被删除（可能已被删除）')
+    expect(store.deleteError).toBe('')
+    expect(useToastStore().items).toHaveLength(0)
   })
 
   it.each([

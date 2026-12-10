@@ -223,6 +223,15 @@ const submitClass = computed<string>(() => (
 /** 最近一次提交的 order_id（超时后迟到的回报仍能认领，只用于提示拒单） */
 const lastOrderId = ref<number | null>(null)
 
+/**
+ * 提交结果行（空串 = 不显示）：「已提交，委托编号 N」。
+ *
+ * ADR 0080 决策 4：委托编号是用户必须留存/核对的信息（对账、报柜台），瞬态 toast 会自己
+ * 消失，因此用**常驻行内文本**。回报本身的结果（拒单 / 超时）仍走 toast——那是事件而不是
+ * 提交回执。下一次提交/换合约重置时清空（见 `watch(ticket.prefill)` 与提交失败分支）。
+ */
+const submitResult = ref('')
+
 let reportTimer: ReturnType<typeof setTimeout> | null = null
 let unsubscribeReport: (() => void) | null = null
 
@@ -282,8 +291,11 @@ async function submit(): Promise<void> {
       settleWithReport(early)
       return
     }
-    // 即时反馈走瞬态 toast（面板不再有常驻状态行，用户验收反馈）
-    toast.success(`已提交，委托编号 ${response.order_id}`)
+    // 即时反馈走**常驻行内结果行**（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息
+    // （要拿去对账、报给柜台），瞬态 toast 会自己消失——
+    // 面板 2026-12-01 验收时去掉的是「常驻状态行承载回报结果」，不是「不显示委托编号」；
+    // 回报结果仍走 toast（拒单 / 超时是事件，不是提交回执）。
+    submitResult.value = `已提交，委托编号 ${response.order_id}`
     clearReportTimer()
     reportTimer = setTimeout(() => {
       reportTimer = null
@@ -293,6 +305,7 @@ async function submit(): Promise<void> {
       toast.warning(ORDER_TICKET_REPORT_TIMEOUT_TEXT)
     }, ORDER_TICKET_REPORT_TIMEOUT_MS)
   } catch (error) {
+    submitResult.value = ''
     toast.error(orderTicketPlaceErrorText(error))
   } finally {
     submitting.value = false
@@ -308,6 +321,7 @@ watch(() => ticket.prefill.value, (incoming) => {
   touched.value = false
   pendingOrderId.value = null
   lastOrderId.value = null
+  submitResult.value = ''
   earlyReports.clear()
   clearReportTimer()
 })
@@ -526,6 +540,15 @@ function onFormKeydown(event: KeyboardEvent): void {
       data-test="order-ticket-validation"
     >{{ validationError }}</p>
 
+    <!-- 提交结果行（ADR 0080 决策 4）：委托编号是用户必须留存/核对的信息，
+         走常驻行内文本而不是瞬态 toast。回报结果（拒单 / 超时）仍走 toast。 -->
+    <p
+      v-if="submitResult"
+      class="order-ticket__result"
+      role="status"
+      data-test="order-ticket-result"
+    >{{ submitResult }}</p>
+
     <!-- 无二次确认：按钮文案本身就是这一单的动作摘要，颜色跟随买卖方向 -->
     <button
       type="submit"
@@ -701,6 +724,15 @@ function onFormKeydown(event: KeyboardEvent): void {
   color: var(--status-warning-default);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
+}
+
+/* ===== 提交结果行（ADR 0080 决策 4）：委托编号常驻可截图，不是瞬态 toast ===== */
+.order-ticket__result {
+  margin: 0;
+  color: var(--status-success-default);
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  font-variant-numeric: tabular-nums;
 }
 
 /* ===== 提交按钮：跟随买卖方向用红/绿 ===== */

@@ -91,7 +91,7 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
     wrapper.unmount()
   })
 
-  it('复制成功：剪贴板写入原文，并 toast「已复制结算单」', async () => {
+  it('复制成功：剪贴板写入原文，不弹 toast（成功回执不构成系统状态）', async () => {
     vi.mocked(tdApi.getSettlementStatement).mockResolvedValue({
       kind: 'available',
       content: STATEMENT,
@@ -108,7 +108,8 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
 
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(writeText).toHaveBeenCalledWith(STATEMENT)
-    expect(useToastStore().items.map(item => item.message)).toContain('已复制结算单')
+    // 成功不弹 toast（ADR 0080 决策 4：纯操作回执）；失败才可见
+    expect(useToastStore().items).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -316,11 +317,11 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     expect(csv).toContain('平仓盈亏：-2,500.50')
     // 完成后回到 idle + 成功提示
     expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
-    expect(useToastStore().items.map(item => item.message)).toContain('已导出 1 行')
+    expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已导出 1 行')
     wrapper.unmount()
   })
 
-  it('导出失败可见：降级账户抛可读原因 → 错误条 + toast 含「导出失败」，不含「已导出」', async () => {
+  it('导出失败可见：降级账户抛可读原因 → 错误条 + toast 含「导出失败」，不渲染结果节点', async () => {
     stubDownload()
     vi.mocked(tdApi.getSettlementStatement)
       .mockResolvedValueOnce({ kind: 'available', content: STATEMENT })
@@ -336,7 +337,7 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     expect(error.attributes('role')).toBe('alert')
     const messages = useToastStore().items.map(item => item.message)
     expect(messages).toContain('导出失败：交易库繁忙')
-    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
     // 复制原文按钮仍在（导出失败不影响当前单账户正文的复制能力）
     expect(wrapper.find('[data-test="td-settlement-copy"]').exists()).toBe(true)
     wrapper.unmount()
@@ -356,7 +357,8 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     await flushPromises()
 
     expect(writeText).toHaveBeenCalledWith(STATEMENT)
-    expect(useToastStore().items.map(item => item.message)).toContain('已复制结算单')
+    // 成功不弹 toast（ADR 0080 决策 4：纯操作回执）；失败才可见
+    expect(useToastStore().items).toHaveLength(0)
     wrapper.unmount()
   })
 })

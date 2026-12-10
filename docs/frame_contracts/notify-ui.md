@@ -31,7 +31,7 @@
 - `source` 在 payload，不在帧头；dzweb 收到后直接转发 payload，不注入/改写 `source`（`count` 除外，它是 dzweb 的唯一写入字段；`account_id` 由发送侧写）
 - 发送侧 fire-and-forget：写入失败仅记日志，无重试、无反馈
 - **同一事件只有一个级别**：禁止同一事件既发 `warning` 又发 `error`。持续故障靠 `count` 折叠表达，不靠降级级别（ADR 0060 决策 2）
-- 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：首批 = 登录链失败 7 处与柜台「资金不足」类拒单（ADR 0080 决策 3），另有既有 ADR / 合规验收强制要求常驻 toast 的站点（sysmon 时钟 error 档 ADR 0047、td 合规预警 ADR 0070 + TZQX-0004、持久化首次失败 ADR 0042、跨网关重复账户 ADR 0056）；其余通知 `popup=false`、只进消息中心
+- 产生侧是**显式白名单**，不从日志级别自动桥接（ADR 0060 决策 1）。**toast 白名单同样由产生侧显式声明**（`popup=true`）：明细见下面「toast 白名单」表；其余通知 `popup=false`、只进消息中心
 
 **dzweb 处理**：
 - 收到后 WS 广播（消息名 `notify_ui`，见契约 webui-ws）
@@ -44,6 +44,49 @@
 - 「已转发」轨迹日志用 DEBUG：转发不是独立事件，不得以 `warning` 形态再报一次（ADR 0060 决策 5）
 - 广播的 payload 必须**含补齐后的 `count`**（未折叠时 `count=1`）：首条与折叠后的形状一致，REST 基线与 WS 增量同形，前端无需区分两条路径
 - `account_id` 原样透传（不注入、不改写）：缓存条目与 REST 基线 / WS 增量同形
+
+## toast 白名单（US33：可被单条 grep 看全）
+
+白名单 = **16 处字面站点**（下表逐条）+ **1 处具名动态判据**。判据是「操作员需要第一时间知道，否则可能误判系统状态」（ADR 0080 决策 3）；白名单的增删由用户决定，本表随实现同步维护。
+
+### 可审查的写法（唯一）
+
+白名单站点一律写成 `/*popup=*/true` 标记形态（`true` 前放该注释），于是：
+
+```
+git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
+```
+
+命中数**恰好等于**下表字面站点数（命令的 `-- apps libs` 路径限定了扫描面，文档里出现该标记不算站点）。**为什么必须标记**：`popup` 在生产代码里有四种形状（位置实参 / `/*popup=*/` 实参 / 指定初始化器 / JSON 字面量键），未标记时**没有任何单条 grep 能看全**——实测最宽模式 `popup[^;]*true` 只覆盖 12/16（4 处位置实参的 `true` 所在行根本没有 `popup` 字样），`popup=.*true` 只覆盖 5/16。标记把「是否打扰」写在 `true` 旁边，审计面才闭合。负向写法 `/*popup=*/false` 与「不写」**行为完全相同**（都只进消息中心）；它只是**显式豁免**，用于同一函数既有 true 又有 false 调用点的形状（如 `notify_order_rejected`），不要用 `/\*popup=\*/` 前缀模式去统计负向站点。
+
+### 字面站点（16 处）
+
+| # | 站点 | 依据 |
+|---|---|---|
+| 1 | `apps/ctp/td/td_state.cpp:121` 交易连接超时 | ADR 0080 决策 3「登录链失败」；ADR 0059 决策 1（失败停在该段） |
+| 2 | `apps/ctp/td/td_state.cpp:156` 认证失败 | 同上 |
+| 3 | `apps/ctp/td/td_state.cpp:204` 交易登录失败 | 同上 |
+| 4 | `apps/ctp/td/td_state.cpp:245` 结算单确认失败 | 同上 |
+| 5 | `apps/ctp/td/td_state.cpp:292` 合约加载失败 | 同上 |
+| 6 | `apps/ctp/td/td_login_finalize.cpp:25` 登录 flush 屏障超时 | ADR 0080 决策 3「持久化 flush 超时」；ADR 0042 决策 5 |
+| 7 | `apps/ctp/td/td_account_session.cpp:2766` 持仓基准查询失败 | ADR 0080 决策 3「持仓基准查询失败」；ADR 0049 决策 3 |
+| 8 | `apps/ctp/td/td_account_session.cpp:285` td 合规预警 | ADR 0070 决策 8（阈值告警复用 `NOTIFY_UI`）+ TZQX-0004 留证物（可截图）；ADR 0080 决策 3 的既有 ADR 类 |
+| 9 | `apps/ctp/td/td_account_session.cpp:2137` 跨交易日主动登出 | ADR 0049 决策 5（会话不得跨交易日 → 主动登出）；ADR 0080 决策 3 的既有 ADR 类理由：登出是破坏性事件，不立刻知道会误判账户状态 |
+| 10 | `apps/ctp/td/td_persist_writer.cpp:658` 交易库损坏后重建（首次失败） | ADR 0042 决策 4（「首次失败 ERROR 弹窗 1 次」）；ADR 0080 决策 3 的既有 ADR 类 |
+| 11 | `apps/ctp/td/td_persist_writer.cpp:866` 持久化首次失败 | 同上 |
+| 12 | `apps/ctp/td/td_persist_writer.cpp:873` 持久化持续失败（每 5 分钟 1 次） | 同上（ADR 0042 决策 4 的「持续失败」档） |
+| 13 | `apps/sysmon/app.cpp:1099` sysmon 时钟 error 档 | ADR 0047（唯一例外）；ADR 0034 静默原则的唯一例外 |
+| 14 | `apps/webui/td_account_registry.cpp:257` 跨网关重复账户 | ADR 0056；契约 td-config §5 要求 `NOTIFY_UI` 弹窗 |
+| 15 | `apps/ctp/md/md_state.cpp:190` 行情登录失败 / 超时 | **ADR 0080 决策 3 的存量例外**：无可引 ADR，登记理由 = 「行情登录失败是用户主动动作的直接否定结果，不立刻知道会误判行情可用性」（本票 #751 登记，此前只有代码注释） |
+| 16 | `apps/ctp/md/md_state.cpp:202` 行情被服务器登出 | **ADR 0080 决策 3 的存量例外**：同上；登出使行情静默失效，不立刻知道会把「数据停了」误判成「没行情」（本票 #751 登记） |
+
+### 动态判据（1 处，**不在上面的 grep 结果里**）
+
+| 符号 | 调用点 | 为什么 grep 看不到 |
+|---|---|---|
+| `is_insufficient_funds_reject`（`apps/ctp/td/td_account_session_pure.cpp:476`） | `apps/ctp/td/td_account_session.cpp:3874`（`on_rsp_order_insert`）、`:4002`（`on_err_rtn_order_insert`） | `popup` 的值是**运行时判据**（CTP `ErrorID == 31` 或 `ErrorMsg` 含「资金不足」），不是字面 `true`。站点写的是 `notify_order_rejected(msg, is_insufficient_funds_reject(...))`——**任何按字面 `true` 的 grep 都永远看不到这一处**。 |
+
+这是 US33 的**结构性成因**，不是漏写：白名单的完整答案是「16 处字面条目 + 1 处具名动态判据」，**grep 命令 + `is_insufficient_funds_reject` 这个符号名合起来才是完整白名单**。只做 grep 计数会得出「16 = 16 全对」的自欺结论。ADR 0080 决策 3 明写「柜台『资金不足』类拒单（其余拒单保持不 toast）」——判据必须看错误码与原因文本两条（交易所可能不复用 CTP 码），因此「是否打扰」由值决定，不是由站点决定。
 
 **前端义务**：
 - **消息中心是必达面**：所有 `NOTIFY_UI` 一律进入消息中心（及未读计数），与 `popup` 取值无关

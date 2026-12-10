@@ -55,6 +55,25 @@ describe('TdExportToolbar（#740）', () => {
     const error = wrapper.get('[data-test="td-export-error"]')
     expect(error.text()).toBe('导出失败：交易库暂不可用')
     expect(error.attributes('role')).toBe('alert')
+    expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
+  })
+
+  it('成功/取消：结果文案常驻可见（role=status），与错误互斥（ADR 0080 决策 4）', () => {
+    const ok = mountToolbar({ resultText: '已导出 2 行' })
+    const result = ok.get('[data-test="td-export-result"]')
+    expect(result.text()).toBe('已导出 2 行')
+    expect(result.attributes('role')).toBe('status')
+    expect(ok.find('[data-test="td-export-error"]').exists()).toBe(false)
+
+    // 错误优先：同时给两个文案时只渲染错误（失败不得被成功文案盖住）
+    const both = mountToolbar({ resultText: '已导出 2 行', errorText: '导出失败：交易库暂不可用' })
+    expect(both.find('[data-test="td-export-result"]').exists()).toBe(false)
+    expect(both.get('[data-test="td-export-error"]').text()).toBe('导出失败：交易库暂不可用')
+  })
+
+  it('结果文案为空串时不渲染结果节点（默认形态不出空节点）', () => {
+    const wrapper = mountToolbar({ resultText: '' })
+    expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
   })
 
   it('结算单模式：不显示「复制选中行」（复制原文是独立按钮）', () => {

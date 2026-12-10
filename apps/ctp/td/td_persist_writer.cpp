@@ -655,7 +655,7 @@ void PersistWriter::open_trade_database() {
         if (!failing_) {
             failing_ = true;
             last_notify_ = std::chrono::steady_clock::now();
-            emit_notify(DZ_NOTIFY_ERROR, kTradeRebuiltText, true);
+            emit_notify(DZ_NOTIFY_ERROR, kTradeRebuiltText, /*popup=*/true);
         }
     }
     auto db = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READWRITE);
@@ -863,14 +863,14 @@ void PersistWriter::note_failure(const std::string& message) {
         failing_ = true;
         last_notify_ = now;
         SPDLOG_ERROR("{} db persist failed | path={} error=\"{}\"", db_label(), db_path_, message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
+        emit_notify(DZ_NOTIFY_ERROR, notify_text, /*popup=*/true);
         return;
     }
     if (now - last_notify_ >= policy_.sustained_notify_interval) {
         last_notify_ = now;
         SPDLOG_ERROR("{} db persist still failing | path={} error=\"{}\"", db_label(), db_path_,
                      message);
-        emit_notify(DZ_NOTIFY_ERROR, notify_text, true);
+        emit_notify(DZ_NOTIFY_ERROR, notify_text, /*popup=*/true);
         return;
     }
     // 首次 ERROR / 每 5 分钟 ERROR 之外不刷屏: 只留 DEBUG 轨迹.

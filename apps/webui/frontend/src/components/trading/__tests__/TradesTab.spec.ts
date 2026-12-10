@@ -521,7 +521,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
       expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
-      expect(useToastStore().items.map(item => item.message)).toContain('已导出 3 行')
+      expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已导出 3 行')
       wrapper.unmount()
     })
 
@@ -576,9 +576,8 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.blobs).toHaveLength(0)
       expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
       expect(wrapper.find('[data-test="td-export-error"]').exists()).toBe(false)
-      const messages = useToastStore().items.map(item => item.message)
-      expect(messages.some(message => message.includes('已取消导出'))).toBe(true)
-      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+      expect(wrapper.get('[data-test="td-export-result"]').text())
+        .toBe('已取消导出（已拉 2 行，未生成文件）')
       wrapper.unmount()
     })
 
@@ -597,7 +596,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(error.attributes('role')).toBe('alert')
       let messages = useToastStore().items.map(item => item.message)
       expect(messages).toContain('导出失败：交易库繁忙')
-      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+      expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
 
       // 网络失败同样可见；错误文案不被上一条覆盖成「成功」
       vi.mocked(tdApi.getTrades).mockImplementation(async (query = {}) => {
@@ -609,7 +608,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(wrapper.get('[data-test="td-export-error"]').text()).toBe('导出失败：网络错误')
       messages = useToastStore().items.map(item => item.message)
       expect(messages).toContain('导出失败：网络错误')
-      expect(messages.some(message => message.includes('已导出'))).toBe(false)
+      expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
       wrapper.unmount()
     })
 
@@ -639,7 +638,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(text.split('\r\n')[0]).toBe('时间\t账户\t合约\t方向\t开平\t成交价\t成交量\t委托号\t策略')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
-      expect(useToastStore().items.map(item => item.message)).toContain('已复制 1 行')
+      expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
       wrapper.unmount()
     })
 

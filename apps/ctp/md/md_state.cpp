@@ -187,7 +187,7 @@ std::optional<nlohmann::json> MdStateMachine::on_login_failed(MdFailureCode code
         code == MdFailureCode::LoginTimeout ? "行情登录超时: " : "行情登录失败: ";
     const std::string detail = message.empty() ? std::format("错误码 {}", error_id) : message;
     return nlohmann::json{
-        {"level", DZ_NOTIFY_ERROR}, {"message", prefix + detail}, {"popup", true}};
+        {"level", DZ_NOTIFY_ERROR}, {"message", prefix + detail}, {"popup", /*popup=*/true}};
 }
 
 std::optional<nlohmann::json> MdStateMachine::on_server_logout() {
@@ -199,7 +199,7 @@ std::optional<nlohmann::json> MdStateMachine::on_server_logout() {
     set_state(MdState::Connected);
     SPDLOG_WARN("server logout | state=LoggedIn");
     return nlohmann::json{
-        {"level", DZ_NOTIFY_WARN}, {"message", "行情被服务器登出"}, {"popup", true}};
+        {"level", DZ_NOTIFY_WARN}, {"message", "行情被服务器登出"}, {"popup", /*popup=*/true}};
 }
 
 void MdStateMachine::set_state(MdState new_state) {

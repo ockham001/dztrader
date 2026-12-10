@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useLogsStore, LOG_LEVELS } from '@/stores/logs'
 import { LEVEL_COLORS } from '@/composables/useLogLevelColors'
 import { useToastStore } from '@/stores/toast'
@@ -14,6 +15,15 @@ const auth = useAuthStore()
 
 const isAdmin = () => auth.isAdmin
 
+/**
+ * 批量操作的结果区（ADR 0080 决策 4）。
+ *
+ * 计数是用户要**留存/核对**的信息（「已下发 N 个进程级别为 X」），不是「请求已发出」的
+ * 回执——瞬态 toast 会自己消失，用户看不清也没法截图。因此改常驻行内文本：下一次批量操作
+ * 开始时清空，失败分支的文案仍走 toast.error / toast.warning（失败反馈一律保留）。
+ */
+const batchResult = ref<string>('')
+
 const levelItems: DropdownItem[] = LOG_LEVELS.map(lvl => ({
   value: lvl,
   label: lvl,
@@ -28,20 +38,17 @@ function isStrategy(proc: LogProcess): boolean {
 // === Per-row level change ===
 async function handleLevelChange(proc: LogProcess, value: string | number): Promise<void> {
   const level = String(value)
-  const ok = await store.setProcessLevel(proc.name, level)
-  if (ok) {
-    toast.success(`${proc.name} 级别设置已下发`)
-  } else {
+  // 成功回执不弹 toast（ADR 0080 决策 4：纯「请求已发出」不构成系统状态）；
+  // 失败仍保留 toast.error（失败反馈必须可见）
+  if (!await store.setProcessLevel(proc.name, level)) {
     toast.error(`${proc.name} 级别设置失败`)
   }
 }
 
 // === Per-row flush ===
 async function handleFlush(proc: LogProcess): Promise<void> {
-  const ok = await store.flushProcess(proc.name)
-  if (ok) {
-    toast.success(`${proc.name} 日志已刷新`)
-  } else {
+  // 同上：成功不弹，失败保留
+  if (!await store.flushProcess(proc.name)) {
     toast.error(`${proc.name} 日志刷新失败`)
   }
 }
@@ -52,10 +59,13 @@ async function handleBatchSetLevel(): Promise<void> {
     toast.warning('请先选择进程')
     return
   }
+  batchResult.value = ''
   const result = await store.batchSetLevel()
   if (result.fail === 0) {
-    toast.success(`已下发 ${result.ok} 个进程级别为 ${store.batchLevel}`)
+    batchResult.value = `已下发 ${result.ok} 个进程级别为 ${store.batchLevel}`
   } else if (result.ok > 0) {
+    // 部分失败：计数进结果区留档，同时保留 warning（失败反馈不因有结果区而消失）
+    batchResult.value = `已下发 ${result.ok} 个，${result.fail} 个失败`
     toast.warning(`${result.ok} 已下发, ${result.fail} 失败`)
   } else {
     toast.error('批量设置级别失败')
@@ -70,8 +80,9 @@ async function handleBatchFlush(): Promise<void> {
   }
   const result = await store.batchFlush()
   if (result.fail === 0) {
-    toast.success(`已刷新 ${result.ok} 个进程日志`)
+    batchResult.value = `已刷新 ${result.ok} 个进程日志`
   } else if (result.ok > 0) {
+    batchResult.value = `已刷新 ${result.ok} 个，${result.fail} 个失败`
     toast.warning(`${result.ok} 成功, ${result.fail} 失败`)
   } else {
     toast.error('批量刷新失败')
@@ -124,6 +135,15 @@ function handleSelectAll(event: Event): void {
       </div>
       <span class="log-control__batch-label">进程列表由 WebSocket 实时同步</span>
     </div>
+
+    <!-- 批量操作结果区（ADR 0080 决策 4）：计数要能留存/截图，不用瞬态 toast 承载。
+         role=status（非 alert）：这是成功计数，不是失败告警。 -->
+    <div
+      v-if="batchResult"
+      class="log-control__batch-result"
+      role="status"
+      data-test="log-batch-result"
+    >{{ batchResult }}</div>
 
     <!-- Process Table -->
     <div class="log-control__table-wrap">
@@ -254,6 +274,11 @@ function handleSelectAll(event: Event): void {
 .log-control__batch-label {
   font-size: var(--body-sm-font-size);
   color: var(--text-tertiary);
+}
+
+.log-control__batch-result {
+  font-size: var(--body-sm-font-size);
+  color: var(--status-success-default);
 }
 
 .log-control__batch .ds-dropdown {

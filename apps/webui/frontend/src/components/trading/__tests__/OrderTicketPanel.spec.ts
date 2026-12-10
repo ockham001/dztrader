@@ -468,7 +468,7 @@ describe('字段校验（#554 AC：价格/手数非法不可提交）', () => {
 })
 
 describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () => {
-  it('提交请求体符合契约，成功后进入等待态、toast 即时反馈、表单内容保留', async () => {
+  it('提交请求体符合契约，成功后进入等待态、委托编号进常驻结果行、表单内容保留', async () => {
     const wrapper = await mountPanel()
     await fillValidOrder(wrapper, { volume: '3' })
     await wrapper.get('[data-test="order-ticket"]').trigger('submit')
@@ -486,8 +486,11 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     })
     expect(submitButton(wrapper).attributes('disabled')).toBeDefined()
     expect(submitButton(wrapper).text()).toBe('提交中…')
-    // 即时反馈走瞬态 toast（面板不再有常驻状态行）
-    expect(toastMessages()).toContain('已提交，委托编号 42')
+    // 委托编号是要留存/核对的信息 → 常驻行内结果行（ADR 0080 决策 4），不再是瞬态 toast
+    const result = wrapper.get('[data-test="order-ticket-result"]')
+    expect(result.text()).toBe('已提交，委托编号 42')
+    expect(result.attributes('role')).toBe('status')
+    expect(toastMessages()).not.toContain('已提交，委托编号 42')
     // 表单内容保留（便于连续下几笔相似的单）
     expect((wrapper.get('[data-test="order-ticket-price"]').element as HTMLInputElement).value).toBe('3512.5')
     expect((wrapper.get('[data-test="order-ticket-volume"]').element as HTMLInputElement).value).toBe('3')
@@ -575,7 +578,7 @@ describe('提交与等待态（#554 AC + 契约 webui-ws §5 第 17 条）', () 
     await flushPromises()
 
     expect(submitButton(wrapper).attributes('disabled')).toBeUndefined()
-    // 结果已拿到：不再展示「已提交…等待回报」的 toast（只可能在收口前发出，这里断言不出现）
+    // 回报先到：不产生「已提交」结果行（只可能在收口前写入，这里断言不出现）
     expect(toastMessages().some(message => message.includes('已提交'))).toBe(false)
   })
 

@@ -510,8 +510,10 @@ const maxBytesHint = computed<string>(() => {
 })
 
 /**
- * 保存：只下发差异 patch。成功（REST 已写事件通道）后 toast「配置已保存」并保持 pending，
- * 生效信号仍是 WS `sysmon_config` 回推（校验失败时发送方回推旧值，表单随镜像回退）。
+ * 保存：只下发差异 patch。成功后**不弹 toast**（ADR 0080 决策 4：保存成功是「请求已发出」，
+ * 不构成系统状态），保存按钮的 pending 态与表单 dirty 归零即是可见回执；生效信号仍是
+ * WS `sysmon_config` 回推（校验失败时发送方回推旧值，表单随镜像回退）。
+ * 失败反馈（无效数字 / 下发失败）全部保留 toast.error —— 那是必须可见的失败。
  */
 async function onSave(): Promise<void> {
   if (saveDisabled.value) return
@@ -525,9 +527,7 @@ async function onSave(): Promise<void> {
   if (result === PENDING_TIMEOUT) return
   if (result === false) {
     toast.error('系统监控配置保存下发失败')
-    return
   }
-  toast.success('配置已保存')
 }
 
 // 草稿是否未保存（#322）：切视图不再卸载本组件，因此「有未保存改动」这个事实必须交给

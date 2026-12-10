@@ -21,7 +21,8 @@ FlushBarrierResult run_flush_barrier(const FlushWaitFn& wait_flushed,
                  account_id);
     if (notify) {
         notify(DZ_NOTIFY_ERROR,
-               "登录收尾：持久化数据 flush 超时，已继续进入就绪（数据可能稍后补齐）", true);
+               "登录收尾：持久化数据 flush 超时，已继续进入就绪（数据可能稍后补齐）",
+               /*popup=*/true);
     }
     return FlushBarrierResult::TimedOut;
 }

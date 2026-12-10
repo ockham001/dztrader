@@ -104,11 +104,10 @@ function currentCsvText(): string {
   return historyCsv(history.points)
 }
 
-/** 复制到剪贴板（#327）：失败必须可见（toast），不静默、不弹原生 alert。 */
+/** 复制到剪贴板（#327）：失败必须可见（toast），不静默、不弹原生 alert。
+ *  成功不弹 toast（ADR 0080 决策 4：「已复制」是纯操作回执，不构成系统状态）。 */
 async function onCopyCsv(): Promise<void> {
-  if (await copyTextToClipboard(currentCsvText())) {
-    toast.success('已复制 CSV')
-  } else {
+  if (!await copyTextToClipboard(currentCsvText())) {
     toast.error('复制失败：浏览器不允许访问剪贴板')
   }
 }

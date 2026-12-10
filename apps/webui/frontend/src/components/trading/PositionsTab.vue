@@ -410,7 +410,7 @@ function collectPositionsForExport(ctx: ExportRunContext): Promise<readonly TdPo
 }
 
 const {
-  exporting, collectedRows, errorText, canExport,
+  exporting, collectedRows, errorText, resultText, canExport,
   startExport, cancelExport, copyRows,
 } = useTableExport<TdPositionRow>({
   tabLabel: '持仓',
@@ -463,6 +463,7 @@ watch(filterAccountOptions, options => {
           :exporting="exporting"
           :exported-rows="collectedRows"
           :error-text="errorText"
+          :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
           @export="startExport"
