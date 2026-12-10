@@ -1034,3 +1034,58 @@ export interface TdStatusPayload {
     /** 柜台特有字段 */
     ext: TdCtpStatusExt
 }
+
+// GET /api/td/history/days 可用响应（契约 rest §2.9.16；降级形状见 TdHistoryDaysDegraded；不是列表，无 items/next_cursor）
+export interface TdHistoryDaysAvailable {
+    /** true = 交易库可读 */
+    available: boolean
+    /** 当前交易日 YYYYMMDD（与列表信封同口径：在线 Ready 账户会话交易日的最大值）；无在线账户时 null。历史查询本身不依赖它，供前端判断「今天」 */
+    trading_day: string | null
+    /** 交易库四表（orders/trades/positions/trading_accounts）出现过的交易日并集，去重、降序；空数组 = 库可读但无任何数据（≠ 降级） */
+    days: string[]
+}
+
+// GET /api/td/history/days 降级响应（200 + available=false，契约 rest §2.9.16/§2.9.8；只有 available 与 reason）。本端点不受账户注册表状态影响，降级原因只有交易库五码
+export interface TdHistoryDaysDegraded {
+    /** false = 降级（响应只有 available 与 reason） */
+    available: boolean
+    reason: TdDegradedReason
+}
+
+// 历史账户条目（契约 rest §2.9.16）：交易库中出现过的 account_id，交易数据页账户筛选项
+export interface TdHistoryAccountEntry {
+    /** 账户 ID（柜台真实投资者代码） */
+    account_id: string
+    /** 展示名 = 账户注册表条目的 account_name；空串 = 未设置或该账户已删除，前端回落 account_id（服务端不规范化） */
+    account_name: string
+    /** true = 该 account_id 不在账户注册表（注册表是当前投影、无删除历史，ADR 0079 决策 3）；账户注册表降级时该值不可信，故整体降级、不伪造 */
+    deleted: boolean
+}
+
+// GET /api/td/history/accounts 可用响应（契约 rest §2.9.16；降级形状见 TdHistoryAccountsDegraded）
+export interface TdHistoryAccountsAvailable {
+    /** true = 交易库与账户注册表都可用 */
+    available: boolean
+    /** 交易库四表出现的 account_id 并集，去重、按 account_id 升序；空数组 = 无数据（≠ 降级） */
+    accounts: TdHistoryAccountEntry[]
+}
+
+// GET /api/td/history/accounts 降级响应（200 + available=false，契约 rest §2.9.16/§2.9.8/§2.9.9；只有 available 与 reason）。降级原因是交易库五码与账户注册表 no_gateway_snapshot 的并集（days 端点没有后者）
+export interface TdHistoryAccountsDegraded {
+    /** false = 降级（响应只有 available 与 reason） */
+    available: boolean
+    /** 交易库不可读 → §2.9.8 五码；账户注册表尚未装配 → no_gateway_snapshot（此时「不在注册表」不等于「已删除」，前端必须展示降级而不是把列表当空） */
+    reason: TdDegradedReason | TdAccountsDegradedReason
+}
+
+// POST /api/td/trading_accounts/refresh_all 响应（契约 rest §2.9.11；fire-and-forget，只表示已写入事件通道，不返回新鲜资金数据）
+export interface TdRefreshAllResponse {
+    /** true = 刷新帧已写入事件通道（不代表查询已完成） */
+    ok: boolean
+    /** 成功写入 TD_REFRESH_REQ 帧的在线（Ready）账户数；在线集合为空时为 0 */
+    requested: number
+    /** 已配置（账户注册表，契约 rest §2.9.9）但当前不在线的账户数；注册表不可用时为 0（不猜测）。跳过是正常路径，不是失败 */
+    skipped: number
+    /** 仅在部分写帧失败时出现：在线账户中写帧失败的个数（其余帧照常写入，仍回 200 = 部分生效）；故不列 required */
+    failed?: number
+}

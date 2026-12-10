@@ -1,29 +1,34 @@
 /**
  * 交易数据 REST 端点（契约 rest §2.9）。
  *
- * ## 手写响应类型（#737 历史端点）
+ * ## 响应类型（#750 已收敛进 schema）
  *
- * `GET /api/td/history/days` / `GET /api/td/history/accounts` 的响应类型
- * （{@link TdHistoryDaysResponse} / {@link TdHistoryAccountsResponse} /
- * {@link TdHistoryAccountEntry}）**手写在本文件并导出**，没有进 `schema/` + `types/generated.ts`：
- * 这两个端点是 #737 的 REST-only 新增面，而 schema 与生成物不在该票写作用域内（禁止改）。
- * 后续收敛方向：把响应形状登记到 `schema/domain-payloads.schema.json` 后改走 `gen:types`，
- * 与委托/成交/持仓信封一致（届时删除本文件的手写定义，只保留端点函数）。
+ * `GET /api/td/history/days` / `GET /api/td/history/accounts` 与
+ * `POST /api/td/trading_accounts/refresh_all` 的响应形状登记在
+ * `schema/domain-payloads.schema.json`（`$defs`）并由 `npm run gen:types` 生成到
+ * `types/generated.ts`；本文件不再手写响应类型，对外经 `@/types/api` 的
+ * {@link TdHistoryDaysResponse} / {@link TdHistoryAccountsResponse} /
+ * {@link TdRefreshAllResponse} 引用。
+ *
+ * 本文件仍手写且**不进** schema 的三类（按本仓约定）：请求/查询参数
+ * （`TdOrdersQuery` / `TdTradingAccountsQuery` / `TdSettlementStatementQuery`）与
+ * `text/plain` 解析后的本地三态判别联合（`TdSettlementStatement`）。
  */
 import { api, ApiError, requestText } from './client'
 import type { TdListQuery } from '@/composables/tdListStore'
 import type {
-  TdAccountsDegradedReason,
   TdAccountsResponse,
   TdAddAccountBody,
   TdBatchCancelBody,
   TdBatchCancelResponse,
   TdCancelOrderBody,
-  TdDegradedReason,
+  TdHistoryAccountsResponse,
+  TdHistoryDaysResponse,
   TdOrdersResponse,
   TdPlaceOrderBody,
   TdPlaceOrderResponse,
   TdPositionsResponse,
+  TdRefreshAllResponse,
   TdRiskStatsResponse,
   TdStatsResponse,
   TdTradesResponse,
@@ -46,39 +51,16 @@ import type {
 export type TdOrdersQuery = TdListQuery
 
 /**
- * 交易日选择器数据（#737，契约 rest §2.9.16）：交易库中出现过数据的交易日，降序。
+ * 交易日选择器 / 历史账户列表的响应类型（#737，契约 rest §2.9.16）已收敛进 schema（#750）：
+ * 形状见 `types/api.ts` 的 {@link TdHistoryDaysResponse} / {@link TdHistoryAccountsResponse}
+ * （由 `schema/domain-payloads.schema.json` + `gen:types` 生成），本文件不再手写。
  *
- * `trading_day` = 当前交易日（与列表信封同口径，无在线账户时 null）；选它 = 「今日」，
- * 统计条只在这一天渲染（统计端点没有 date 参数）。
- *
- * 降级（库不可读）：`available:false` + 五码，调用方必须判断 `available`，不得把空 `days`
- * 当作「没有历史数据」。
+ * 兼容再导出 {@link TdHistoryAccountEntry}：`@/api/td` 是该名字的**历史 import 点**（委托/成交/
+ * 持仓/资金/结算 tab 与交易数据页均按 `import type { TdHistoryAccountEntry } from '@/api/td'`
+ * 引入），那些文件不在本票写作用域内。定义已在 `types/api.ts`（生成物），本文件不再手写。
+ * 收敛方向：后续票把那些 import 改为 `@/types/api` 后，删除本行。
  */
-export type TdHistoryDaysResponse =
-  | { available: true; trading_day: string | null; days: string[] }
-  | { available: false; reason: TdDegradedReason }
-
-/**
- * 历史账户条目（#737，契约 rest §2.9.16）：交易库中出现过的 `account_id`。
- *
- * - `account_name`：账户注册表的 `account_name`（空串 = 无/未设置，前端回落 `account_id`）；
- * - `deleted`：不在账户注册表 = 已删除（历史行仍可查询，筛选里标灰 + 「已删除」）。
- */
-export interface TdHistoryAccountEntry {
-  account_id: string
-  account_name: string
-  deleted: boolean
-}
-
-/**
- * 历史账户列表（#737，契约 rest §2.9.16）：交易库中出现过的账户，按 `account_id` 升序。
- *
- * 降级原因除交易库五码外，多一个 `no_gateway_snapshot`（账户注册表尚未装配——此时
- * `deleted` 不可信，契约要求整体降级而不是伪造 `deleted`）。
- */
-export type TdHistoryAccountsResponse =
-  | { available: true; accounts: TdHistoryAccountEntry[] }
-  | { available: false; reason: TdDegradedReason | TdAccountsDegradedReason }
+export type { TdHistoryAccountEntry } from '@/types/api'
 
 /**
  * 资金端点查询参数（契约 rest §2.9.2）：端点**不分页**（`next_cursor` 恒 null，
@@ -94,23 +76,12 @@ export interface TdTradingAccountsQuery {
   accounts?: string[]
 }
 
-/**
- * 「刷新全部在线账户资金」响应（#738，契约 rest §2.9.11 `POST /api/td/trading_accounts/refresh_all`）。
- *
- * 手写并导出（#737 先例）：该端点是 #738 的 REST 新增面，schema 与生成物不在该票写作用域内
- * （禁止改），因此不进 `schema/` + `types/generated.ts`。后续收敛方向：把响应形状登记到
- * `schema/domain-payloads.schema.json` 后改走 `gen:types`（届时删除本手写定义）。
- *
- * - `requested`：成功写入 `TD_REFRESH_REQ` 帧的在线（Ready）账户数；
- * - `skipped`：已配置（账户注册表）但当前不在线的账户数（注册表不可用时为 0，不猜测）；
- * - `failed`：**仅在部分写帧失败时出现**（在线账户中写帧失败的个数；其余帧照常写入）。
- */
-export interface TdRefreshAllResponse {
-  ok: boolean
-  requested: number
-  skipped: number
-  failed?: number
-}
+// 「刷新全部在线账户资金」的响应计数（#738，契约 rest §2.9.11
+// `POST /api/td/trading_accounts/refresh_all`）形状见 `types/api.ts` 的
+// `TdRefreshAllResponse`（schema 生成，契约 rest §2.9.11），本文件不再手写。
+// 语义要点（前端义务）：`skipped` 是**正常路径**（离线账户跳过，不报错），不是失败；
+// `failed` 仅**部分**写帧失败时出现，仍是 200（部分生效）；响应只表示已写入事件通道，
+// 不返回新鲜资金数据。
 
 // ===== 结算单（#739，契约 rest §2.9.17 / 接口文档 §1.8）=====
 

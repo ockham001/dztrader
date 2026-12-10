@@ -17,6 +17,8 @@ import type {
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
   TdState, TdStatusPayload,
+  TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
+  TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 } from './generated'
 export type {
   TdDirection, TdPositionEffect, TdPriceType, TdOrderStatus, TdDegradedReason, TdMarketReason,
@@ -31,6 +33,8 @@ export type {
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
   TdState, TdStatusPayload,
+  TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
+  TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 }
 
 /**
@@ -127,6 +131,36 @@ export type TdTradingAccountsResponse =
 export type TdAccountsResponse =
   | (TdAccountsListResponse & { available: true })
   | (TdAccountsDegradedResponse & { available: false })
+
+/**
+ * `GET /api/td/history/days` 的响应（#737/#750，契约 rest §2.9.16）：交易数据页单日历史视图的
+ * 交易日选择器数据源——交易库中**出现过数据的交易日**，去重、**降序**。
+ *
+ * 与其它交易列表同一判别位写法：生成物把 `available` 声明为 `boolean`（契约就是 bool），
+ * 这里用交叉类型收窄成字面量，从而得到真正的判别联合——`available === false` 后可读 `reason`，
+ * `=== true` 分支里 `days` / `trading_day` 均可用，无需 as 断言。
+ *
+ * **降级 ≠ 没有历史数据**：`available:false` 时 `days` 不存在（只有 available 与 reason），
+ * 调用方不得把空数组当作「没有历史数据」；降级原因只有交易库 §2.9.8 五码
+ * （本端点不受账户注册表状态影响）。
+ */
+export type TdHistoryDaysResponse =
+  | (TdHistoryDaysAvailable & { available: true })
+  | (TdHistoryDaysDegraded & { available: false })
+
+/**
+ * `GET /api/td/history/accounts` 的响应（#737/#750，契约 rest §2.9.16）：交易数据页账户筛选的
+ * 选项数据源——交易库中出现过的账户（含已删除），去重、按 `account_id` **升序**。
+ *
+ * 与 `TdHistoryDaysResponse` **同形同写法**（`available` 收窄成字面量得到判别联合）。
+ *
+ * 与 days 端点唯一的差异在降级原因集合：除交易库 §2.9.8 五码外，多一个 `no_gateway_snapshot`
+ * （账户注册表尚未装配/降级，契约 rest §2.9.9）——此时「不在注册表」不等于「已删除」，
+ * 契约要求整体降级而不是伪造 `deleted`，因此前端必须展示降级提示，不得把 `accounts` 当空数组。
+ */
+export type TdHistoryAccountsResponse =
+  | (TdHistoryAccountsAvailable & { available: true })
+  | (TdHistoryAccountsDegraded & { available: false })
 
 /**
  * `POST /api/td/accounts` 请求体（契约 rest §2.9.7）：`gateway` 为目标交易网关进程名，
