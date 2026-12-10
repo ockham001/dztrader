@@ -1723,7 +1723,7 @@ DZ_API DzResultSet* dz_db_query_instruments(DzDatabase* db,
                 }
             }
         }
-        // 合约表住在行情库（trade.db 只剩四张交易表）：行情域连接由句柄按需打开，
+        // 合约表住在行情库（trade.db 只剩五张交易表）：行情域连接由句柄按需打开，
         // 白名单只注册合约表（ADR 0074 决策 1/2）。
         auto result = strategy_api_internal::query_instruments(
             market_session(*db), instrument_id != nullptr ? instrument_id : "", requested);

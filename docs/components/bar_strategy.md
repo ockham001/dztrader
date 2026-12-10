@@ -954,7 +954,7 @@ status | quit
     命令是常态，报错会让脚本化运维很难写）。
   - **命令结果的输出通道**：成功结果与错误行都写 `dz_output_ui`（`DZ_FRAME_OUTPUT_UI`）；
     `quit` 与关键错误（如 `instrument add` 元数据缺失）**额外** `dz_notify_ui`（WARN/ERROR，
-    不弹窗）。语法错误不弹通知——那是操作员当场可改的。超长结果由 SDK 按单页上限截断
+    不出 toast，只进消息中心）。语法错误不推通知——那是操作员当场可改的。超长结果由 SDK 按单页上限截断
 （`api.h` 的 `dz_output_ui` 口径），命令层不自行分片。
   - **`status` 的输出字段**：一行 `status | instrument_count=… account_count=… period_sec=…
     max_lookback=… buffer_bars=… net_position=… failed_instances=… param_count=… live=…`。
