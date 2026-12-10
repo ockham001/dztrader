@@ -16,8 +16,9 @@
 #
 # 厂商二进制必须逐字节不变（#771）：THIRD_PARTY_NOTICES.md 承诺「不修改厂商二进制」，
 # 而上面三步都会改写 ELF 字节（--strip-debug 动符号表、--add-gnu-debuglink 加段）。
-# 判据是机械的、不靠文件名名单：取 third_party/ 下受版本控制文件的 SHA-256 集合，
-# install 树里的 ELF 若 SHA 命中集合即视为厂商文件、原样跳过（新增厂商文件自然生效）。
+# 判据是机械的、不靠文件名名单：取 third_party/ 下全部文件的 SHA-256 集合（git 工作区
+# 含已跟踪与未忽略的新文件；无 git 回退整目录扫描），install 树里的 ELF 若 SHA 命中集合
+# 即视为厂商文件、原样跳过（新增厂商文件入库后自然生效）。
 # 分离结束后对跳过的厂商文件重新算 SHA 并与 third_party/ 源文件比对，变化即非 0 退出。
 #
 # Windows 走另一条路（Q25=B 决定）：MSVC 的 .pdb 不进发布包，由 tag 流水线
@@ -26,8 +27,8 @@
 # 用法:
 #   ./scripts/install-artifacts.sh [--config release|debug]
 #
-# 环境: 需要 objcopy（binutils）与 sha256sum（coreutils）。objcopy 缺失时降级为
-#       「不 strip 也不分离」并告警（此时也不会碰厂商二进制）。
+# 环境: Linux 侧需要 bash ≥ 4、objcopy（binutils）与 sha256sum（coreutils）。objcopy
+#       缺失时降级为「不 strip 也不分离」并告警（此时也不会碰厂商二进制）。
 
 set -euo pipefail
 
@@ -80,6 +81,10 @@ if ! command -v objcopy >/dev/null 2>&1; then
     exit 0
 fi
 
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+    echo "error: bash >= 4 required (associative arrays); current=${BASH_VERSION:-unknown}" >&2
+    exit 1
+fi
 if ! command -v sha256sum >/dev/null 2>&1; then
     echo "error: sha256sum not found (coreutils); cannot guard vendor binaries" >&2
     exit 1
@@ -87,8 +92,9 @@ fi
 
 # ---- 厂商二进制判据（#771）--------------------------------------------------
 # SHA-256 → third_party/ 相对路径。install 树里的 ELF 命中集合即厂商文件、跳过分离。
-# 用 `git ls-files` 只收受版本控制文件（升级包等未跟踪文件不入集合）；非 git 工作区
-# （源码 tarball）回退为遍历 third_party/——两者都是机械判据，没有人工文件名名单。
+# git 工作区取「已跟踪 + 未忽略的新文件」——已替换但尚未提交的新厂商 .so 也在集合内
+# （升级窗口不留裸奔）；非 git 工作区（源码 tarball）回退为遍历 third_party/。
+# 两者都是机械判据，没有人工文件名名单。
 declare -A VENDOR_SRC=()
 if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     while IFS= read -r -d '' rel; do
@@ -96,7 +102,7 @@ if git -C "$REPO_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         [ -f "$src" ] || continue
         sha="$(sha256sum "$src" | cut -d' ' -f1)"
         [ -n "${VENDOR_SRC["$sha"]:-}" ] || VENDOR_SRC["$sha"]="$rel"
-    done < <(git -C "$REPO_ROOT" ls-files -z -- third_party)
+    done < <(git -C "$REPO_ROOT" ls-files -z --cached --others --exclude-standard -- third_party)
 else
     echo "warning: not a git work tree; hashing third_party/ by directory scan" >&2
     while IFS= read -r -d '' src; do
