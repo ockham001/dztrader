@@ -166,15 +166,14 @@ watch(selectedThresholds, () => {
 
 function handleSaveResult(
   result: Awaited<ReturnType<typeof accounts.saveRiskConfig>>,
-  successText: string,
 ): void {
   if (!result.ok && (result.kind === 'conflict' || result.kind === 'failed')) {
     toast.error(result.message)
   } else if (!result.ok && result.kind === 'timeout') {
     toast.warning('风控配置请求已下发，但交易接口未在预期时间内回报配置')
-  } else if (result.ok) {
-    toast.success(successText)
   }
+  // 成功不弹 toast（ADR 0080 决策 4：纯「请求已发出」不构成系统状态）。
+  // 生效信号由配置镜像（WS `td_rtn_config`）回推——「生效值」列就地变化，无需瞬时回执。
 }
 
 async function saveThresholds(): Promise<void> {
@@ -197,19 +196,14 @@ async function saveThresholds(): Promise<void> {
     // 否则后续外部改配置不再回填、且 dirty 会误报「有未保存的修改」。
     markDraftsLoaded()
   }
-  handleSaveResult(result, '阈值保存请求已下发，等待交易接口回报配置（回报后立即生效）')
+  handleSaveResult(result)
 }
 
 async function toggleRiskControl(next: boolean): Promise<void> {
   const row = selectedRow.value
   if (row === null || !canWrite.value) return
   const result = await accounts.saveRiskConfig(row.account_id, { risk_control_enabled: next })
-  handleSaveResult(
-    result,
-    next
-      ? '已提交启用风控请求，等待交易接口回报配置'
-      : '已提交关闭风控请求，等待交易接口回报配置',
-  )
+  handleSaveResult(result)
 }
 
 // === 越限预警（S6「警示」截图对象） ===

@@ -343,7 +343,8 @@ describe('MonitorView 历史视图序列导出（#327）', () => {
     expect(lines[1]).toBe('1790000000,0.1,0.3,0.5,5')
     expect(lines[2]).toBe('1790000060,,,,')
     expect(csv).not.toContain(',0,0,0,0')
-    expect(useToastStore().items.map(item => item.message)).toContain('已复制 CSV')
+    // 复制成功不弹 toast（ADR 0080 决策 4：纯操作回执）
+    expect(useToastStore().items).toHaveLength(0)
     // 导出不发请求、不改查询参数（历史查询次数不因复制/导出增加）
     expect(vi.mocked(sysmonApi.getHistory).mock.calls.length).toBe(historyCallsBefore)
   })

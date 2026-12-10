@@ -47,7 +47,8 @@ function deps() {
   return {
     download: vi.fn(),
     copy: vi.fn(async (_text: string) => true),
-    toast: { success: vi.fn(), info: vi.fn(), error: vi.fn() },
+    // 成功/取消回执不再走 toast（ADR 0080 决策 4），端口只剩失败通道 error
+    toast: { error: vi.fn() },
     now: () => FIXED_NOW,
   }
 }
@@ -275,7 +276,7 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     expect(filename).toBe('委托-20261009-20261210-080509.csv')
     expect(text).toContain(`${CSV_BOM}编号,名称,价格`)
     expect(text).toContain('1,rb2601,3512.50')
-    expect(overrides.toast.success).toHaveBeenCalledWith('已导出 2 行')
+    expect(ctl.resultText.value).toBe('已导出 2 行')
     expect(ctl.exporting.value).toBe(false)
     expect(ctl.collectedRows.value).toBe(0)
     expect(ctl.errorText.value).toBeNull()
@@ -286,7 +287,7 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     await ctl.startExport()
     const [, text] = overrides.download.mock.calls[0]!
     expect(text).toBe(`${CSV_BOM}编号,名称,价格\r\n`)
-    expect(overrides.toast.success).toHaveBeenCalledWith('已导出 0 行')
+    expect(ctl.resultText.value).toBe('已导出 0 行')
     expect(overrides.toast.error).not.toHaveBeenCalled()
   })
 
@@ -298,7 +299,7 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     expect(ctl.errorText.value).toBe('导出失败：交易库暂不可用')
     expect(overrides.toast.error).toHaveBeenCalledWith('导出失败：交易库暂不可用')
     expect(overrides.download).not.toHaveBeenCalled()
-    expect(overrides.toast.success).not.toHaveBeenCalled()
+    expect(ctl.resultText.value).toBe('')
     expect(ctl.exporting.value).toBe(false)
   })
 
@@ -311,7 +312,7 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     ctlRef = ctl
     await ctl.startExport()
     expect(overrides.download).not.toHaveBeenCalled()
-    expect(overrides.toast.info).toHaveBeenCalledWith('已取消导出（已拉 0 行，未生成文件）')
+    expect(ctl.resultText.value).toBe('已取消导出（已拉 0 行，未生成文件）')
     expect(overrides.toast.error).not.toHaveBeenCalled()
     expect(ctl.errorText.value).toBeNull()
     expect(ctl.exporting.value).toBe(false)
@@ -356,7 +357,7 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     expect(overrides.copy).toHaveBeenCalledTimes(1)
     const text = overrides.copy.mock.calls[0]![0] as string
     expect(text.split('\r\n')).toEqual(['编号\t名称\t价格', '1\trb2601\t3512.50', '2\t含,逗号\t'])
-    expect(overrides.toast.success).toHaveBeenCalledWith('已复制 2 行')
+    expect(ctl.resultText.value).toBe('已复制 2 行')
   })
 
   it('复制失败必须可见，文案不得说成成功；空选择不写剪贴板', async () => {
@@ -370,6 +371,6 @@ describe('useTableExport（#740：五个 tab 共用的导出/复制 composable�
     expect(overrides.copy).not.toHaveBeenCalled()
     await ctl.copyRows(ROWS)
     expect(overrides.toast.error).toHaveBeenCalledWith('复制失败：浏览器不允许访问剪贴板')
-    expect(overrides.toast.success).not.toHaveBeenCalled()
+    expect(ctl.resultText.value).toBe('')
   })
 })

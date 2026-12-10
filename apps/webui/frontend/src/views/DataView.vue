@@ -639,6 +639,15 @@ onBeforeUnmount(() => {
       data-test="data-delete-error"
     >{{ store.deleteError }}</div>
 
+    <!-- 删除结果（ADR 0080 决策 4）：删除条数是用户要留存/核对的信息，走常驻行内文本，
+         不再用瞬态 toast。deleted=0 的「没有行被删除」也在此呈现（0 不是错误）。 -->
+    <div
+      v-else-if="store.deleteResultText"
+      class="data-view__status"
+      role="status"
+      data-test="data-delete-result"
+    >{{ store.deleteResultText }}</div>
+
     <div
       v-if="store.tablesError"
       class="data-view__alert"

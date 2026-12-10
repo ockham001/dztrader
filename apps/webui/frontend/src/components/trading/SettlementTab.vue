@@ -176,12 +176,11 @@ const degradedText = computed<string>(
 /** 有正文才可复制（加载中/无记录/降级/错误都不可用） */
 const canCopy = computed<boolean>(() => content.value !== null && content.value !== '')
 
-/** 复制结算单原文：失败必须可见（toast），不静默、不弹原生 alert（照 SysmonHistoryTab 先例） */
+/** 复制结算单原文：失败必须可见（toast），不静默、不弹原生 alert（照 SysmonHistoryTab 先例）。
+ *  成功不弹 toast（ADR 0080 决策 4：「已复制」是纯操作回执，不构成系统状态）。 */
 async function handleCopy(): Promise<void> {
   if (content.value === null || content.value === '') return
-  if (await copyTextToClipboard(content.value)) {
-    toast.success('已复制结算单')
-  } else {
+  if (!await copyTextToClipboard(content.value)) {
     toast.error('复制失败：浏览器不允许访问剪贴板')
   }
 }
@@ -237,7 +236,7 @@ async function collectSettlementsForExport(
 }
 
 const {
-  exporting, collectedRows, errorText, canExport,
+  exporting, collectedRows, errorText, resultText, canExport,
   startExport, cancelExport,
 } = useTableExport<SettlementExportRow>({
   tabLabel: '结算单',
@@ -310,6 +309,7 @@ watch(
           :exporting="exporting"
           :exported-rows="collectedRows"
           :error-text="errorText"
+          :result-text="resultText"
           :selected-count="0"
           :export-disabled="!canExport"
           :show-copy-selected="false"

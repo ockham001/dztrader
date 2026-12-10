@@ -70,10 +70,10 @@ export function useBatchCancel(): UseBatchCancel {
     result.value = null
     try {
       const response = await tdApi.batchCancel(body)
+      // 计数**不**用 toast 承载：本文件头注释第 1 条不变量就是「结果区常驻」——留证物要求
+      // 「已受理 n 笔 / 已跳过 m 笔」可截图，瞬态 toast 会自己消失（ADR 0080 决策 4）。
+      // 结果区由入口的 result 分支渲染（`batchCancelSummaryText`）。
       result.value = response
-      toast.success(
-        `批量撤单已受理 ${response.accepted} 笔，跳过 ${response.skipped} 笔`,
-      )
     } catch (err) {
       // **「结果不明」与「失败」必须分开**（契约 rest §1 写端点超时规则 / §2.9.15）：
       // 1. 504：服务端等 td 的计数响应超时（请求可能已经发出去了）；

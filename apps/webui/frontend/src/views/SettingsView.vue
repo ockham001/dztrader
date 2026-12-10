@@ -130,9 +130,9 @@ async function saveWebui(): Promise<void> {
       token_ttl_sec: Number(webuiForm.token_ttl_sec),
       notify_cache_size: Number(webuiForm.notify_cache_size),
     })
-    if (ok) {
-      toast.success('WebUI 配置已保存')
-    } else {
+    // 成功不弹 toast（ADR 0080 决策 4：保存成功是纯「请求已发出」，不构成系统状态；
+    // 生效镜像刷新后表单 dirty 归零即是可见回执）。失败保留 toast.error。
+    if (!ok) {
       toast.error('WebUI 配置保存失败')
     }
   } finally {

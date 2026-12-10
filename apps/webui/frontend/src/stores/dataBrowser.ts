@@ -8,7 +8,6 @@ import {
   dataBrowserDeleteErrorText,
   isDataBrowserDeleteOutcomeUnknown,
 } from '@/composables/dataBrowserErrors'
-import { useToastStore } from '@/stores/toast'
 import type {
   DataBrowserColumn,
   DataBrowserDegradedReason,
@@ -107,6 +106,14 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   const deletePending = ref(false)
   /** 删除失败文案（按 code 映射的真错误；成功/新请求开始时清空） */
   const deleteError = ref('')
+  /**
+   * 删除结果文案（空串 = 不显示；成功/新请求开始时清空）。
+   *
+   * ADR 0080 决策 4：删除条数是用户要留存/核对的信息（「已删除 N 行」/「没有行被删除」），
+   * 因此走**常驻行内文本**（由视图渲染），不用瞬态 toast。`deleted === 0` 单独成文案是
+   * 刻意的——它不是错误，也不得说成「已删除」。
+   */
+  const deleteResultText = ref('')
   /**
    * 删除成功后视图应滚动到的**数据库行号**（`null` = 无待处理定位）。
    *
@@ -371,6 +378,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
   /** 清删除错误（视图打开确认对话框时调用；不在多级刷新里清，见 resetRows 注释） */
   function clearDeleteError(): void {
     deleteError.value = ''
+    deleteResultText.value = ''
   }
 
   /**
@@ -400,11 +408,14 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
    *
    * 单行是 `rows=1` 的特例：单行与多选走**同一条路径、一次请求**（不逐行发）。
    *
-   * - 成功（`deleted` 可以为 0，0 不是错误）：toast 真实删除行数 → 清选择 →
+   * - 成功（`deleted` 可以为 0，0 不是错误）：**常驻结果文案**给出真实删除行数 → 清选择 →
    *   刷新当前查询（保留 sort/filters）→ 按 `anchorIndex` 重算 offset；
    * - 失败：按 `code` 映射真错误文案写进 `deleteError`，不清空列表、**不自动重试**；
    *   500 `delete_failed` / 超时 / 网络 = 结果未确认，仅自动刷新列表（GET）让用户
    *   看到实际数据（刷新失败不影响错误文案）。
+   *
+   * 成功回执走 `deleteResultText`（视图渲染的常驻行内文本）而非 toast：删除条数是用户要
+   * 留存/核对的信息，瞬态 toast 会自己消失（ADR 0080 决策 4）。
    *
    * @param anchorIndex 删除前视口首行对应的数据库行号（视图用 scrollTop 换算）
    * @returns 是否删除成功（false = 失败，错误文案见 `deleteError`）
@@ -416,16 +427,16 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     if (!table || keys.length === 0) return false
     deletePending.value = true
     deleteError.value = ''
+    deleteResultText.value = ''
     try {
       const response = await dataBrowserApi.rowsDelete(table, keys)
       const deleted = Math.max(0, Math.floor(Number(response?.deleted ?? 0)))
       clearSelection()
-      const toast = useToastStore()
       if (deleted > 0) {
-        toast.success(`已删除 ${deleted} 行`)
+        deleteResultText.value = `已删除 ${deleted} 行`
       } else {
         // 0 不是错误：行可能已被并发删除——不得说成「已删除」
-        toast.info('没有行被删除（可能已被删除）')
+        deleteResultText.value = '没有行被删除（可能已被删除）'
       }
       // 删除期间用户可能已切表：刷新只作用于发起删除的那张表
       if (selectedTableName.value === table) await refreshAfterDelete(anchorIndex)
@@ -450,6 +461,10 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     if (selectedTableName.value !== name) {
       sort.value = null
       filters.value = []
+      // 删除结果文案是**表作用域**的：换表后上一张表的「已删除 N 行」不再成立，必须清。
+      // 刻意**不**放进 `resetRows()`——删除后的自动刷新也走 resetRows，放进去会把刚写好的
+      // 结果文案立刻清掉（`deleteError` 出于同样的理由也不在那里清，见 resetRows 注释）。
+      deleteResultText.value = ''
     }
     selectedTableName.value = name
     resetRows()
@@ -487,7 +502,7 @@ export const useDataBrowserStore = defineStore('dataBrowser', () => {
     rows, total, available, degradedReason, rowsError,
     loadedStart, loadedEnd,
     sort, filters,
-    selectedRowKeys, deletePending, deleteError, scrollToRow,
+    selectedRowKeys, deletePending, deleteError, deleteResultText, scrollToRow,
     // computed
     selectedTable, columns, primaryKeyColumns, isEmpty, isDegraded, degradedText, emptyHintText,
     selectedCount,

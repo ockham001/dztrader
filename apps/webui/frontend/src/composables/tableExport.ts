@@ -268,10 +268,14 @@ export function useRowSelection<Row>(
   }
 }
 
-/** 提示端口（默认 = 全仓 toast store；测试注入替身，避免断言真实定时器） */
+/**
+ * 提示端口（默认 = 全仓 toast store；测试注入替身，避免断言真实定时器）。
+ *
+ * 只有 `error`：导出/复制的**成功回执与取消提示不再走 toast**（ADR 0080 决策 4）——
+ * 它们是「请求已发出 / 已发生」的操作反馈，改由 {@link TableExportController.resultText}
+ * 常驻行内文本承载（带行数，用户可留存/截图）。失败必须可见，仍走 `error`。
+ */
 export interface ExportToastPort {
-  success: (message: string) => void
-  info: (message: string) => void
   error: (message: string) => void
 }
 
@@ -307,6 +311,13 @@ export interface TableExportController<Row> {
   collectedRows: Ref<number>
   /** 错误文案（非 null = 可见的失败提示；清空只在下一次导出开始时） */
   errorText: Ref<string | null>
+  /**
+   * 成功/取消结果文案（空串 = 不显示；每次导出或复制开始时清空）。
+   *
+   * ADR 0080 决策 4：这几条回执都带用户要留存/核对的信息（行数、是否生成了文件），
+   * 因此走**常驻行内文本**，不用瞬态 toast。`errorText` 仍是失败的唯一出口。
+   */
+  resultText: Ref<string>
   /** 是否可以导出（有交易日且当前没有导出在途） */
   canExport: ComputedRef<boolean>
   /** 导出 CSV：翻全量 → 生成文件 → 下载；取消/失败都有可见提示 */
@@ -320,8 +331,9 @@ export interface TableExportController<Row> {
 /**
  * 通用导出/复制 composable（#740）：五个 tab 各建一个实例，行为只有这一份实现。
  *
- * 状态机：idle → exporting（可 cancel）→ idle（成功 → 下载；失败 → errorText + error toast；
- * 取消 → info toast，不下载、不写错误态）。
+ * 状态机：idle → exporting（可 cancel）→ idle（成功 → 下载 + `resultText`；失败 →
+ * `errorText` + error toast；取消 → `resultText`，不下载、不写错误态）。
+ * 成功与取消都**不弹 toast**（ADR 0080 决策 4）。
  */
 export function useTableExport<Row>(
   options: TableExportOptions<Row>,
@@ -335,6 +347,7 @@ export function useTableExport<Row>(
   const exporting = ref(false)
   const collectedRows = ref(0)
   const errorText = ref<string | null>(null)
+  const resultText = ref('')
   let cancelRequested = false
 
   const canExport = computed<boolean>(() => {
@@ -343,7 +356,7 @@ export function useTableExport<Row>(
   })
 
   function cancelNotice(): void {
-    toast.info(`已取消导出（已拉 ${collectedRows.value} 行，未生成文件）`)
+    resultText.value = `已取消导出（已拉 ${collectedRows.value} 行，未生成文件）`
   }
 
   async function startExport(): Promise<void> {
@@ -357,6 +370,7 @@ export function useTableExport<Row>(
     exporting.value = true
     collectedRows.value = 0
     errorText.value = null
+    resultText.value = ''
     cancelRequested = false
     try {
       const rows = await options.collect({
@@ -368,7 +382,7 @@ export function useTableExport<Row>(
         return
       }
       download(exportFilename(options.tabLabel, tradingDay, now()), csvText(options.columns(), rows))
-      toast.success(`已导出 ${rows.length} 行`)
+      resultText.value = `已导出 ${rows.length} 行`
     } catch (error) {
       if (error instanceof ExportCancelledError) {
         cancelNotice()
@@ -390,12 +404,15 @@ export function useTableExport<Row>(
 
   async function copyRows(rows: readonly Row[]): Promise<void> {
     if (rows.length === 0) return
+    resultText.value = ''
     if (await copy(tsvText(options.columns(), rows))) {
-      toast.success(`已复制 ${rows.length} 行`)
+      resultText.value = `已复制 ${rows.length} 行`
     } else {
       toast.error('复制失败：浏览器不允许访问剪贴板')
     }
   }
 
-  return { exporting, collectedRows, errorText, canExport, startExport, cancelExport, copyRows }
+  return {
+    exporting, collectedRows, errorText, resultText, canExport, startExport, cancelExport, copyRows,
+  }
 }

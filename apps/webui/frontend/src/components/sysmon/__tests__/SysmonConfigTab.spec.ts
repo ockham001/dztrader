@@ -155,7 +155,6 @@ describe('SysmonConfigTab 编辑与保存（#81，仅 admin）', () => {
 
   it('只下发与原镜像的差异：改一个数字 → patch 只含该字段；pending 到 WS 回推才清', async () => {
     vi.mocked(sysmonApi.setConfig).mockResolvedValue({ ok: true, message: 'dispatched' })
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     const { wrapper, store } = await mountTab({ config: makeSysmonConfig() })
 
     await wrapper.find('[data-test="sysmon-config-input-measure_interval_ms"]').setValue('500')
@@ -167,7 +166,8 @@ describe('SysmonConfigTab 编辑与保存（#81，仅 admin）', () => {
     // 深度 diff：只带改动字段，其余段/键不出现（RFC 7386 merge patch）
     expect(sysmonApi.setConfig).toHaveBeenCalledTimes(1)
     expect(sysmonApi.setConfig).toHaveBeenCalledWith({ sampling: { measure_interval_ms: 500 } })
-    expect(successSpy).toHaveBeenCalledWith('配置已保存')
+    // 保存成功不弹 toast（ADR 0080 决策 4）：可见回执 = pending 态 + dirty 归零
+    expect(useToastStore().items).toHaveLength(0)
     // REST 只是「已下发」：pending 期间输入与保存均禁用，展示仍是生效镜像旧值（无乐观更新）
     expect(store.configPending).toBe(true)
     expect(wrapper.find('[data-test="sysmon-config-save"]').attributes('disabled')).toBeDefined()

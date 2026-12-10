@@ -345,7 +345,7 @@ function collectFundsForExport(ctx: ExportRunContext): Promise<readonly TdTradin
 }
 
 const {
-  exporting, collectedRows, errorText, canExport,
+  exporting, collectedRows, errorText, resultText, canExport,
   startExport, cancelExport, copyRows,
 } = useTableExport<TdTradingAccountRow>({
   tabLabel: '资金',
@@ -400,6 +400,7 @@ watch(filterAccountOptions, options => {
           :exporting="exporting"
           :exported-rows="collectedRows"
           :error-text="errorText"
+          :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
           @export="startExport"

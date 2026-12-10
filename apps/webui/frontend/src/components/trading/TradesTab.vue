@@ -238,7 +238,7 @@ function collectTradesForExport(ctx: ExportRunContext): Promise<readonly TdTrade
 }
 
 const {
-  exporting, collectedRows, errorText, canExport,
+  exporting, collectedRows, errorText, resultText, canExport,
   startExport, cancelExport, copyRows,
 } = useTableExport<TdTradeRow>({
   tabLabel: '成交',
@@ -291,6 +291,7 @@ watch(filterAccountOptions, options => {
           :exporting="exporting"
           :exported-rows="collectedRows"
           :error-text="errorText"
+          :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
           @export="startExport"

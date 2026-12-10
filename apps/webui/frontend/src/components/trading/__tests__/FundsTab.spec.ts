@@ -409,7 +409,7 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(csv).toContain('入 +10,000.00 / 出 -0')
     // 完成后回到 idle：进度提示消失、提示成功
     expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
-    expect(useToastStore().items.map(item => item.message)).toContain('已导出 2 行')
+    expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已导出 2 行')
     wrapper.unmount()
   })
 
@@ -427,7 +427,8 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(error.attributes('role')).toBe('alert')
     const messages = useToastStore().items.map(item => item.message)
     expect(messages).toContain('导出失败：交易库繁忙')
-    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    // 失败态覆盖成功态：没有结果节点（成功不再走 toast，ADR 0080 决策 4）
+    expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -452,9 +453,8 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(download.blobs).toHaveLength(0)
     expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-export-error"]').exists()).toBe(false)
-    const messages = useToastStore().items.map(item => item.message)
-    expect(messages.some(message => message.includes('已取消导出'))).toBe(true)
-    expect(messages.some(message => message.includes('已导出'))).toBe(false)
+    expect(wrapper.get('[data-test="td-export-result"]').text())
+      .toBe('已取消导出（已拉 1 行，未生成文件）')
     wrapper.unmount()
   })
 
@@ -494,7 +494,7 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(text.split('\r\n')[0]).toBe('账户\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金\t数据日期')
     expect(text.split('\r\n')).toHaveLength(2)
     expect(text).toContain('1,234,567.89')
-    expect(useToastStore().items.map(item => item.message)).toContain('已复制 1 行')
+    expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
     wrapper.unmount()
   })
 })

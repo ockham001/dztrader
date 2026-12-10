@@ -154,10 +154,9 @@ describe('ScheduleManager', () => {
     expect(w.text()).not.toContain('未设置时段')
   })
 
-  it('本次删空排程并成功下发 → 提示「已恢复默认排程」', async () => {
+  it('本次删空排程并成功下发 → 常驻行内提示「已恢复默认排程」（不是瞬态 toast）', async () => {
     const store = useMarketSourcesStore()
     const removeSpy = vi.spyOn(store, 'removeSchedule').mockResolvedValue(RESET_TO_DEFAULT)
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     const source = makeSource({
       id: 1, source_type: 'CTP', source_name: 'dzmd_ctp', display_name: 'CTP',
       schedules: [{ id: 0, source_id: 1, login_time: '09:00', logout_time: '15:00' }],
@@ -167,13 +166,16 @@ describe('ScheduleManager', () => {
     await flushPromises()
 
     expect(removeSpy).toHaveBeenCalledWith(1, '09:00', '15:00')
-    expect(successSpy).toHaveBeenCalledWith('已恢复默认排程')
+    // ADR 0080 决策 4：成功回执改常驻行内文本，不留瞬态 toast
+    const notice = w.get('[data-test="schedule-restore-notice"]')
+    expect(notice.text()).toBe('已恢复默认排程')
+    expect(notice.attributes('role')).toBe('status')
+    expect(useToastStore().items).toHaveLength(0)
   })
 
   it('删非最后一条（仍有剩余）→ 不提示「已恢复默认排程」', async () => {
     const store = useMarketSourcesStore()
     vi.spyOn(store, 'removeSchedule').mockResolvedValue(true)
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     const source = makeSource({
       id: 1, source_type: 'CTP', source_name: 'dzmd_ctp', display_name: 'CTP',
       schedules: [
@@ -185,13 +187,12 @@ describe('ScheduleManager', () => {
     await w.find('.schedule-item button.ds-btn--danger-icon').trigger('click')
     await flushPromises()
 
-    expect(successSpy).not.toHaveBeenCalled()
+    expect(w.find('[data-test="schedule-restore-notice"]').exists()).toBe(false)
   })
 
   it('提交失败（false）→ 不提示「已恢复默认排程」', async () => {
     const store = useMarketSourcesStore()
     vi.spyOn(store, 'removeSchedule').mockResolvedValue(false)
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     const source = makeSource({
       id: 1, source_type: 'CTP', source_name: 'dzmd_ctp', display_name: 'CTP',
       schedules: [{ id: 0, source_id: 1, login_time: '09:00', logout_time: '15:00' }],
@@ -200,11 +201,10 @@ describe('ScheduleManager', () => {
     await w.find('.schedule-item button.ds-btn--danger-icon').trigger('click')
     await flushPromises()
 
-    expect(successSpy).not.toHaveBeenCalled()
+    expect(w.find('[data-test="schedule-restore-notice"]').exists()).toBe(false)
   })
 
   it('排程上报后列表显示网关默认两条，且上报本身不弹提示（提示只由提交侧删空触发）', () => {
-    const successSpy = vi.spyOn(useToastStore(), 'success')
     // 网关回落默认排程并回推 RTN_AUTO_LOGIN 后的聚合视图（镜像已被全量覆盖）
     const source = makeSource({
       id: 1, source_type: 'CTP', source_name: 'dzmd_ctp', display_name: 'CTP',
@@ -216,6 +216,7 @@ describe('ScheduleManager', () => {
     })
     const w = mount(ScheduleManager, { props: { source }, global: { stubs } })
     expect(w.findAll('.schedule-item')).toHaveLength(2)
-    expect(successSpy).not.toHaveBeenCalled()
+    expect(w.find('[data-test="schedule-restore-notice"]').exists()).toBe(false)
+    expect(useToastStore().items).toHaveLength(0)
   })
 })
