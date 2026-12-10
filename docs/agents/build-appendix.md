@@ -98,10 +98,10 @@ test 预设另有两档后缀：`-slow`（穷举/慢速）与 `-perf`（无阈�
 
 | 变量 | 路径 | 用途 |
 |---|---|---|
-| `DZ_OUTPUT_DIR` | `${CMAKE_BINARY_DIR}` | 主进程、网关、webui、CTP DLL（扁平化） |
+| `DZ_OUTPUT_DIR` | `${CMAKE_BINARY_DIR}` | 主进程、网关、webui、CTP DLL（根目录；`dztd_ctp_tts` 例外，住 `dztd_ctp_tts/` 子目录） |
 | `DZ_TESTS_DIR` | `${DZ_OUTPUT_DIR}/tests` | 单元测试、test_worker |
 
-**网关扫描**：主进程从 `this_process::exe_dir()` 直接扫描（扁平化，**不是** `DZTRADER_HOME`），按 `dzmd_` / `dztd_` 前缀识别网关二进制。
+**网关扫描**：主进程经 `libs/process` 的 `scan_all_exes` 扫描 App Root（`this_process::app_root()`，根目录 + 一级子目录，根目录优先、同 stem 去重；**不是** `DZTRADER_HOME`），按 `dzmd_` / `dztd_` 前缀识别网关二进制。`dztd_ctp_tts` 就是住 `<output>/dztd_ctp_tts/` 一级子目录的变体（[ADR 0081](../adr/0081-openctp-tts-compat-gateway.md) 决策 5），master 与 dzweb 的网关发现依赖这条两级扫描规则。
 
 ---
 

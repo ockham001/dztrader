@@ -3,6 +3,7 @@
 # 第三方 CTP API 在 third_party/ctp/<plat>/：Windows 用 SHARED IMPORTED 目标封装，
 # Linux 用 INTERFACE 目标封装裸文件名链接 + RPATH（厂商 .so 无 SONAME，ADR 0081 决策 4）
 # 输出到构建目录根（DZ_OUTPUT_DIR），运行时 CTP DLL/SO 在同目录
+# 唯一例外：openctp TTS 变体 dztd_ctp_tts 住 <output>/dztd_ctp_tts/ 子目录（ADR 0081 决策 5）
 # ============================================================
 
 # 平台相关 CTP 目录
