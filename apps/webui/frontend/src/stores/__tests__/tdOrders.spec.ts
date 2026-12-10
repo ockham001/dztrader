@@ -735,3 +735,99 @@ describe('useTdOrdersStore · 批量定时器可注入', () => {
     expect(cleared).toEqual([])
   })
 })
+
+// ============================================================================
+// 按账户即时清行（#749 / ADR 0079 决策 2 补全面）：账户登出 / 删除 / 会话失效后，
+// 该账户的委托行必须立即从 store 清除。实现只有一份（`composables/tdListStore` 工厂），
+// 本 store 经 `...store` 透出——这里钉住「透出面可用且行为符合既有 clearAccount 约定」。
+// ============================================================================
+
+describe('useTdOrdersStore · clearAccount 按账户即时清除（#749 / ADR 0079 决策 2）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+  })
+  afterEach(() => {
+    useTdOrdersStore().dispose()
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+  })
+
+  /** 两账户基线：acc_a 两行、acc_b 一行；在线集合 = 两账户 */
+  async function storeWithTwoAccounts(): Promise<ReturnType<typeof useTdOrdersStore>> {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 3, account_id: 'acc_a', seq: 10 }),
+      row({ order_id: 2, account_id: 'acc_b', seq: 11, sort_key: 'k-000002' }),
+      row({ order_id: 1, account_id: 'acc_a', seq: 12, sort_key: 'k-000001' }),
+    ], { online_accounts: ['acc_a', 'acc_b'] }))
+    const store = useTdOrdersStore()
+    await store.init()
+    return store
+  }
+
+  it('只清目标账户的行：其它账户行、交易日与初始化/错误态不变，不触发 REST', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.rows).toHaveLength(3)
+
+    store.clearAccount('acc_a')
+
+    expect(store.rows.map(r => `${r.account_id}/${r.order_id}`)).toEqual(['acc_b/2'])
+    expect(store.tradingDay).toBe('20260808')
+    expect(store.initialized).toBe(true)
+    expect(store.error).toBeNull()
+    // 清行不制造基线流量
+    expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
+  })
+
+  it('onlineAccounts / accountFilter 同步移除该账户（筛选状态机不被破坏）', async () => {
+    const store = await storeWithTwoAccounts()
+    expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
+
+    store.clearAccount('acc_a')
+
+    expect(store.onlineAccounts).toEqual(['acc_b'])
+    expect(store.accountFilter.has('acc_a')).toBe(false)
+    expect(store.effectiveAccounts).toEqual(['acc_b'])
+    expect(store.allAccountsSelected).toBe(true)
+  })
+
+  it('水位被清：清除后同账户小 seq 的新委托不触发「数据重置→整表重拉」', async () => {
+    const store = await storeWithTwoAccounts()
+    const callsBefore = vi.mocked(tdApi.getOrders).mock.calls.length
+    store.clearAccount('acc_a')
+
+    // acc_a 原水位 seq=12；若水位未随行清除，seq=3 的新业务键会触发重置
+    store.applyOrderEvent(row({ order_id: 90, account_id: 'acc_a', seq: 3, sort_key: 'k-000090' }))
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+
+    expect(store.rows.some(r => r.account_id === 'acc_a' && r.order_id === 90)).toBe(true)
+    expect(tdApi.getOrders).toHaveBeenCalledTimes(callsBefore)
+  })
+
+  it('空串 no-op：不抛错、不改状态、不发请求', async () => {
+    const store = await storeWithTwoAccounts()
+    const snapshot = JSON.stringify({ rows: store.rows, online: store.onlineAccounts })
+
+    expect(() => store.clearAccount('')).not.toThrow()
+
+    expect(JSON.stringify({ rows: store.rows, online: store.onlineAccounts })).toBe(snapshot)
+    expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
+  })
+
+  it('未初始化时调用安全：不抛错、不发请求、已入队的增量也不写回', async () => {
+    const store = useTdOrdersStore()
+    // 未初始化时 store 里也可能已有 WS 增量行（单例 store 在页面卸载期间仍收帧）：
+    // 清行必须把已入队未刷新的那批一起挡掉，不能只看 rows 为空这种恒真断言
+    store.applyOrderEvent(row({ order_id: 1, account_id: 'acc_a' }))
+    store.applyOrderEvent(row({ order_id: 2, account_id: 'acc_b', sort_key: 'k-000002' }))
+
+    expect(() => store.clearAccount('acc_a')).not.toThrow()
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+
+    expect(store.rows.map(r => `${r.account_id}/${r.order_id}`)).toEqual(['acc_b/2'])
+    expect(store.initialized).toBe(false)
+    expect(tdApi.getOrders).not.toHaveBeenCalled()
+  })
+})
