@@ -1,0 +1,73 @@
+import { describe, it, expect } from 'vitest'
+import { mount } from '@vue/test-utils'
+import TdExportToolbar from '../TdExportToolbar.vue'
+
+// #740：五个交易数据 tab 共用的导出/复制操作条（只做呈现与 emit，状态机在 useTableExport）。
+function mountToolbar(props: Record<string, unknown> = {}) {
+  return mount(TdExportToolbar, {
+    props: {
+      exporting: false,
+      exportedRows: 0,
+      errorText: null,
+      selectedCount: 0,
+      ...props,
+    },
+  })
+}
+
+describe('TdExportToolbar（#740）', () => {
+  it('idle：显示导出 CSV 与复制选中行；无选中时复制按钮禁用', () => {
+    const wrapper = mountToolbar()
+    const exportButton = wrapper.get('[data-test="td-export-start"]')
+    const copyButton = wrapper.get('[data-test="td-copy-selected"]')
+    expect(exportButton.text()).toBe('导出 CSV')
+    expect(exportButton.attributes('disabled')).toBeUndefined()
+    expect(copyButton.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-test="td-export-progress"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-export-error"]').exists()).toBe(false)
+  })
+
+  it('有选中行时复制按钮可用，且文案带数量', () => {
+    const wrapper = mountToolbar({ selectedCount: 3 })
+    const copyButton = wrapper.get('[data-test="td-copy-selected"]')
+    expect(copyButton.attributes('disabled')).toBeUndefined()
+    expect(copyButton.text()).toContain('复制选中行')
+    expect(copyButton.text()).toContain('3')
+  })
+
+  it('无交易日（exportDisabled）时导出按钮禁用', () => {
+    const wrapper = mountToolbar({ exportDisabled: true })
+    expect(wrapper.get('[data-test="td-export-start"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('导出中：显示「已拉 N 行」进度与取消按钮，导出/复制按钮让位', async () => {
+    const wrapper = mountToolbar({ exporting: true, exportedRows: 2500 })
+    expect(wrapper.get('[data-test="td-export-progress"]').text()).toContain('已拉 2500 行')
+    expect(wrapper.get('[data-test="td-export-progress"]').attributes('role')).toBe('status')
+    expect(wrapper.find('[data-test="td-export-start"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-copy-selected"]').exists()).toBe(false)
+    await wrapper.get('[data-test="td-export-cancel"]').trigger('click')
+    expect(wrapper.emitted('cancel')).toHaveLength(1)
+  })
+
+  it('失败：错误文案可见（role=alert），不显示成功类按钮文案之外的信号', () => {
+    const wrapper = mountToolbar({ errorText: '导出失败：交易库暂不可用' })
+    const error = wrapper.get('[data-test="td-export-error"]')
+    expect(error.text()).toBe('导出失败：交易库暂不可用')
+    expect(error.attributes('role')).toBe('alert')
+  })
+
+  it('结算单模式：不显示「复制选中行」（复制原文是独立按钮）', () => {
+    const wrapper = mountToolbar({ showCopySelected: false })
+    expect(wrapper.find('[data-test="td-copy-selected"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-export-start"]').exists()).toBe(true)
+  })
+
+  it('点击导出/复制选中行分别 emit 对应事件', async () => {
+    const wrapper = mountToolbar({ selectedCount: 2 })
+    await wrapper.get('[data-test="td-export-start"]').trigger('click')
+    await wrapper.get('[data-test="td-copy-selected"]').trigger('click')
+    expect(wrapper.emitted('export')).toHaveLength(1)
+    expect(wrapper.emitted('copy-selected')).toHaveLength(1)
+  })
+})
