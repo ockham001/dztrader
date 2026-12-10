@@ -560,6 +560,10 @@ export function createTdListStore<Row extends TdListRow>(
   function clearList(): void {
     // 代次递增：在途响应（旧作用域）从此作废（#737）
     scopeEpoch += 1
+    // 重置 = 从头重拉权威基线：清除记录随之作废（在途旧响应已被上面的代次守卫整体丢弃，
+    // 不需要再靠清除记录兜底）。`clearSeq` 保持单调：它只与请求发出时的快照比较，
+    // 回绕会让「重置前发出、重置后返回」的响应被误判成有效。
+    clearedAtSeq.clear()
     rows.value = []
     nextCursor.value = null
     windowTruncated.value = false
@@ -578,16 +582,21 @@ export function createTdListStore<Row extends TdListRow>(
   }
 
   /**
-   * 丢弃写回路径上属于「已清除账户」的**陈旧**行（#749）：`seqAtRequest` 是请求发出时的
-   * `clearSeq` 快照，只有早于该账户最后一次清除的响应才会被过滤。清除之后发出的响应是
-   * 权威快照（重登后基线会重新列出该账户），不抑制。
+   * 该账户的这次写回是否仍然有效（#749）：`seqAtRequest` 是请求发出时的 `clearSeq` 快照，
+   * 早于该账户最后一次清除即「清除之前发出的陈旧快照」，必须丢弃。
+   *
+   * 行过滤（{@link dropClearedRows}）与在线集合过滤（{@link settleOnlineAccounts}）共用
+   * 这一个谓词——两处各写一份比较会在改判据时漂移。
    */
+  function isWriteBackValid(accountId: string, seqAtRequest: number): boolean {
+    const clearedAt = clearedAtSeq.get(accountId)
+    return clearedAt === undefined || seqAtRequest >= clearedAt
+  }
+
+  /** 丢弃写回路径上属于「已清除账户」的**陈旧**行（#749；REST 响应 / td_recent 种子共用） */
   function dropClearedRows(incoming: Row[], seqAtRequest: number): Row[] {
     if (clearedAtSeq.size === 0) return incoming
-    return incoming.filter((row) => {
-      const clearedAt = clearedAtSeq.get(row.account_id)
-      return clearedAt === undefined || seqAtRequest >= clearedAt
-    })
+    return incoming.filter(row => isWriteBackValid(row.account_id, seqAtRequest))
   }
 
   /**
@@ -596,10 +605,7 @@ export function createTdListStore<Row extends TdListRow>(
    */
   function settleOnlineAccounts(accountIds: string[], seqAtRequest: number): string[] {
     if (clearedAtSeq.size === 0) return accountIds
-    return accountIds.filter((accountId) => {
-      const clearedAt = clearedAtSeq.get(accountId)
-      return clearedAt === undefined || seqAtRequest >= clearedAt
-    })
+    return accountIds.filter(accountId => isWriteBackValid(accountId, seqAtRequest))
   }
 
   /**

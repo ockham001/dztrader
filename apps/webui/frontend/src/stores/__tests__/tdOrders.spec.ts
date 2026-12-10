@@ -816,13 +816,17 @@ describe('useTdOrdersStore · clearAccount 按账户即时清除（#749 / ADR 00
     expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
   })
 
-  it('未初始化时调用安全：不抛错、不发请求、状态保持为空', () => {
+  it('未初始化时调用安全：不抛错、不发请求、已入队的增量也不写回', async () => {
     const store = useTdOrdersStore()
+    // 未初始化时 store 里也可能已有 WS 增量行（单例 store 在页面卸载期间仍收帧）：
+    // 清行必须把已入队未刷新的那批一起挡掉，不能只看 rows 为空这种恒真断言
+    store.applyOrderEvent(row({ order_id: 1, account_id: 'acc_a' }))
+    store.applyOrderEvent(row({ order_id: 2, account_id: 'acc_b', sort_key: 'k-000002' }))
 
     expect(() => store.clearAccount('acc_a')).not.toThrow()
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
 
-    expect(store.rows).toEqual([])
-    expect(store.onlineAccounts).toEqual([])
+    expect(store.rows.map(r => `${r.account_id}/${r.order_id}`)).toEqual(['acc_b/2'])
     expect(store.initialized).toBe(false)
     expect(tdApi.getOrders).not.toHaveBeenCalled()
   })

@@ -405,9 +405,10 @@ describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 �
     store.clearAccount('acc_a')
     // acc_a 原水位 20；若水位未清，seq=3 的新业务键会被判成 seq 回退 → 清空并重拉基线
     store.applyRowEvent(twoAccountRow(3, 'acc_a', 3))
-    await new Promise(resolve => setTimeout(resolve, 150))
+    // 等 10Hz 批量窗口把增量写进列表（本仓口径：vi.waitFor，不用墙钟 sleep）
+    await vi.waitFor(() => expect(
+      store.rows.value.some(item => item.account_id === 'acc_a' && item.order_id === 3)).toBe(true))
 
-    expect(store.rows.value.some(item => item.account_id === 'acc_a' && item.order_id === 3)).toBe(true)
     expect(fetch).toHaveBeenCalledTimes(callsBefore)
     store.dispose()
   })
@@ -453,9 +454,10 @@ describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 �
     store.applyRowEvent(twoAccountRow(2, 'acc_b'))
 
     expect(() => store.clearAccount('acc_a')).not.toThrow()
-    await new Promise(resolve => setTimeout(resolve, 150))
+    // 等批量窗口刷一次：acc_a 已入队的增量被清掉、acc_b 的正常写回
+    await vi.waitFor(() => expect(
+      store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/2']))
 
-    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_b/2'])
     expect(store.initialized.value).toBe(false)
     expect(fetch).not.toHaveBeenCalled()
     store.dispose()
@@ -468,10 +470,10 @@ describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 �
 
     store.clearAccount('acc_a')
     store.applyRowEvent(twoAccountRow(9, 'acc_a', 30))
-    await new Promise(resolve => setTimeout(resolve, 150))
-
     // 只有「清除前发出的响应」才是陈旧快照；清除后的增量不是——否则重登后的新行会被吃掉
-    expect(store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_a/9'])
+    await vi.waitFor(() => expect(
+      store.rows.value.map(item => `${item.account_id}/${item.order_id}`)).toEqual(['acc_a/9']))
+
     expect(fetch).toHaveBeenCalledTimes(1)
     store.dispose()
   })
@@ -514,7 +516,7 @@ describe('tdListStore · clearAccount 按账户即时清行（#749 / ADR 0079 �
     store.dispose()
   })
 
-  it('清除之后发出的基线响应重新列出该账户 = 已回到在线集合（重登）→ 解除抑制', async () => {
+  it('清除之后发出的基线响应重新列出该账户 = 已回到在线集合（重登）→ 行照常写回', async () => {
     const { store, fetch } = realtimeStore()
     fetch.mockResolvedValueOnce(listResponse([twoAccountRow(1, 'acc_a')]))
     await store.init()

@@ -2019,7 +2019,7 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
   // ---- (a) 会话失效：状态帧离开 Ready ----
 
-  it('applyTdStatus Ready→Disconnected（断线）：目标账户持仓+资金行立即消失，其它账户不受影响', async () => {
+  it('applyTdStatus Ready→Disconnected（断线）：目标账户的持仓+资金+委托+成交行立即消失，其它账户不受影响', async () => {
     const store = await storeWithTwoAccounts()
     seedRealtimeRows('account_001', 'account_002')
     store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
