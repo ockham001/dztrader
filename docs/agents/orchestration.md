@@ -55,7 +55,7 @@
 - <path 2>（<改动性质>）
 
 ## 硬性流程（仓库文档是唯一真相源，必须自己读）
-1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/ticket-closeout.md`（§0–§8）、`docs/agents/review-checklist.md`、`docs/agents/verifier-prompt.md`；读契约用 `python3 scripts/contract_slice.py <stem> §N`（**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。
+1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/ticket-closeout.md`（§0–§8）、`docs/agents/review-checklist.md`、`docs/agents/verifier-prompt.md`；读契约用 `python3 scripts/contract_slice.py <stem> §N`（**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人。
