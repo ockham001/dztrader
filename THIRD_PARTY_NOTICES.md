@@ -173,8 +173,8 @@ API 许可文本，只有采集库合规文档。
 | 厂商 | openctp 开放平台（以 CTP 生态为依托的技术服务平台；TTS 柜台为其自研系统，非交易所 / 期货公司） |
 | 上游 | 官网 http://www.openctp.cn/ ，下载页 http://www.openctp.cn/TTS-CTPAPI.html ，社区仓库 https://github.com/openctp/openctp |
 | 版本 | 见 [third_party/openctp/tts/VENDORED.md](third_party/openctp/tts/VENDORED.md)「上游与版本」（不在此重复，避免升级时漂移） |
-| 许可 | **openctp 未提供任何明示授权文本**：官网（http://www.openctp.cn/ ）仅页脚版权行 `© openctp. All rights reserved.`；GitHub 仓库的 BSD-3-Clause 许可只覆盖其自有代码、**不覆盖 TTS 二进制**；发布包内无 LICENSE / EULA（包检查结论见 #764 与 [ADR 0081](docs/adr/0081-openctp-tts-compat-gateway.md)「Consequences（许可）」）。未取得可引用的再分发授权 |
-| 在本项目中的角色 | **运行时依赖**（非参考实现）：`apps/ctp` 的 `dztd_ctp_tts` 目标链接 IMPORTED 目标，二进制随 `install/` 部署物安装 |
+| 许可 | **openctp 未提供任何明示授权文本**：官网（http://www.openctp.cn/ ）仅页脚版权行 `© openctp. All rights reserved.`；GitHub 仓库的 BSD-3-Clause 许可只覆盖其自有代码、**不覆盖 TTS 二进制**；发布包内无 LICENSE / EULA（包检查记录见本节「核实记录」；许可决策见 [ADR 0081](docs/adr/0081-openctp-tts-compat-gateway.md) 的 `## Consequences`「许可」条）。未取得可引用的再分发授权 |
+| 在本项目中的角色 | **运行时依赖**（非参考实现）：`apps/ctp` 的 `dztd_ctp_tts` 目标链接柜台封装目标（Windows `SHARED IMPORTED`；Linux `INTERFACE`：裸文件名 + RPATH，ADR 0081 决策 4），二进制随 `install/` 部署物安装 |
 | 本项目的分发方式 | **原样随附**：随本项目部署物一起分发，详见「再分发条件」 |
 
 ### 结论
