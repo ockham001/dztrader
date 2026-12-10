@@ -165,12 +165,93 @@ API 许可文本，只有采集库合规文档。
 
 > 本口径的决策与证据记录同时见 issue #166（2026-10-27 评论）。
 
+## openctp TTS CTPAPI 兼容接口（厂商二进制，未附许可文本）
+
+| 项 | 内容 |
+|---|---|
+| 项目 | openctp TTS（TickTradingSystem）模拟柜台的 CTPAPI 兼容接口——交易 API `thosttraderapi_se` |
+| 厂商 | openctp 开放平台（以 CTP 生态为依托的技术服务平台；TTS 柜台为其自研系统，非交易所 / 期货公司） |
+| 上游 | 官网 http://www.openctp.cn/ ，下载页 http://www.openctp.cn/TTS-CTPAPI.html ，社区仓库 https://github.com/openctp/openctp |
+| 版本 | 见 [third_party/openctp/tts/VENDORED.md](third_party/openctp/tts/VENDORED.md)「上游与版本」（不在此重复，避免升级时漂移） |
+| 许可 | **openctp 未提供任何明示授权文本**：官网（http://www.openctp.cn/ ）仅页脚版权行 `© openctp. All rights reserved.`；GitHub 仓库的 BSD-3-Clause 许可只覆盖其自有代码、**不覆盖 TTS 二进制**；发布包内无 LICENSE / EULA（包检查记录见本节「核实记录」；许可决策见 [ADR 0081](docs/adr/0081-openctp-tts-compat-gateway.md) 的 `## Consequences`「许可」条）。未取得可引用的再分发授权 |
+| 在本项目中的角色 | **运行时依赖**（非参考实现）：`apps/ctp` 的 `dztd_ctp_tts` 目标链接柜台封装目标（Windows `SHARED IMPORTED`；Linux `INTERFACE`：裸文件名 + RPATH，ADR 0081 决策 4），二进制随 `install/` 部署物安装 |
+| 本项目的分发方式 | **原样随附**：随本项目部署物一起分发，详见「再分发条件」 |
+
+### 结论
+
+**沿用官方 CTP 的既有先例，采用「原样随附分发」口径，不登记为「不可分发项」**，现有部署流程（随
+`install/` 分发）不变；同时**如实登记「未提供许可文本」，不美化为「已获授权」**。
+
+口径依据与理由：
+
+1. **既有先例**：2026-10-27 决策（见本节上方「上期技术 CTP 行情 / 交易 API」的「结论」）——同意
+   按社区先例采用可分发口径，不采用「无法确认 → 不可分发」的兜底；
+2. CTPAPI 兼容接口的既定用途就是替换同版本 CTP 动态库、接入对应柜台；openctp 通过官网公开下载
+   向开发者发放 TTS 兼容包；
+3. 发布包内不含禁止再分发条款，也未附需签署的许可文本；
+4. 本项目不单独售卖，也不以 openctp 名义对外授权，不修改厂商二进制（头文件只做编码 / 行尾归一，
+   见「来源可复核」）。「不修改厂商二进制」的机械守卫由后续 #771 引入（install-artifacts 分离调试
+   符号时的 SHA 对账；**尚未实现**，当前既存偏差见 ADR 0081「Consequences」）。
+
+「对外正式分发前建议取得 openctp 书面确认」只是合规建议，**不改变**上述分发口径，也不需要构建 /
+启动侧的任何限制。
+
+### 入库文件
+
+`third_party/openctp/tts/{windows,linux}/` 共 11 个受版本控制的文件（只取交易侧，与
+`third_party/ctp/` 同形态）：
+
+- 二进制 3 个：`linux/thosttraderapi_se.so`；`windows/thosttraderapi_se.{dll,lib}`；
+- 头文件 8 个（两平台副本，各 4 个）：`ThostFtdc{Trader,Md}Api.h`、
+  `ThostFtdcUserApi{DataType,Struct}.h`——仅编译期使用，不入部署物；
+- **不含行情库**（`thostmduserapi_se`）：openctp 不提供行情，行情侧继续用官方厂商库（ADR 0081
+  决策 6）；也不取发布包内的 `win32/`、`mac64/`、`error.xml`、`error.dtd`。
+
+### 来源可复核
+
+全部文件来自 openctp 官方发布包（发布包版本 / SHA-256 与逐文件 SHA-256 见
+[third_party/openctp/tts/VENDORED.md](third_party/openctp/tts/VENDORED.md)；发布包不随仓库入库）：
+
+- 3 个二进制与发布包 `lin64/` / `win64/` 内对应文件**逐字节相同**；
+- 8 个头文件（两平台副本逐字节相同）只做编码与行尾归一：`GB18030 → UTF-8`（无 BOM）、
+  `CRLF → LF`（#766 拍板，修 MSVC `/utf-8 /W4 /WX` 的 C4828；可逆复核命令见 `VENDORED.md`
+  「已知偏离 1」）；
+- 机械步骤、校验规则（R1–R3）与升级纪律见上述 `VENDORED.md`（由
+  `scripts/check_openctp_vendored.py --check` 校验）。
+
+### 再分发条件（本项目口径）
+
+1. 只能随本项目部署物分发：openctp 二进制不修改、不改名、不逆向，不单独出售或单独提供 TTS
+   CTPAPI 兼容接口。
+2. 保留版权信息：`ThostFtdc*Api.h` 的版权注释不变（头文件仅编译期使用，不入部署物）；二进制
+   不重命名以掩盖来源。
+3. 不得以 openctp 名义推广本项目，或暗示隶属、合作、背书关系（同 psutil / CTP 节的「不得背书」
+   要求）。
+4. 分发对象自行遵守与 openctp 的约定（模拟账号注册与使用、环境接入等）。
+5. 若 openctp 书面要求停止分发：改为「用户自备 TTS 兼容库」，从 `third_party/openctp/tts/`
+   移除二进制并调整构建（应急预案，本票登记）。
+
+**残余风险**：以上是工程判断与既有先例的沿用，**不是 openctp 书面授权**；openctp 是社区技术
+服务平台（非交易所 / 期货公司），授权链条弱于官方 CTP；本项目不就 TTS 二进制与兼容接口的合法性
+与可用性作任何保证。跨组织、商业化等正式对外分发前建议取得 openctp 书面确认。
+
+### 核实记录
+
+| 日期 | 内容 |
+|---|---|
+| 2026-12-11 | 官网 http://www.openctp.cn/ ：首页仅见服务介绍，页脚版权行为 `© openctp. All rights reserved.`；无许可 / 使用协议文本 |
+| 2026-12-11 | 下载页 http://www.openctp.cn/TTS-CTPAPI.html ：仅见 TTS 介绍、下载入口与模拟环境参数，无许可 / EULA / 再分发条款 |
+| 2026-12-11 | GitHub 仓库 https://github.com/openctp/openctp ：`LICENSE` 为 BSD-3-Clause（Copyright (c) 2022, krenx），只覆盖其自有代码；`TTS-CTPAPI/` 目录仅 `readme.md`，无许可文件 |
+| 2026-12-11 | 复核发布包 `tts.zip` 的 SHA-256 与 `VENDORED.md`「上游与版本」记录一致（哈希值不在本文件重复维护）；解包复核 23 个条目（18 个文件 + 5 个目录）、无 LICENSE / EULA / NOTICE；11 个入库文件逐文件 SHA-256 见 `VENDORED.md`，`check_openctp_vendored.py --check` 绿 |
+
 ## 范围说明
 
 - 本文件记录第三方内容与参考实现的归属与许可，覆盖三类：
   - **仅作规格参考、不随本项目分发**：psutil（`dzsysmon` 的参考实现）；
   - **随部署物分发**：上期技术 CTP API——`third_party/ctp/` 的厂商二进制（见「上期技术 CTP
-    行情 / 交易 API」一节；头文件仅编译期使用，不入部署物）；
+    行情 / 交易 API」一节；头文件仅编译期使用，不入部署物）；openctp TTS CTPAPI 兼容接口——
+    `third_party/openctp/tts/` 的厂商二进制（见「openctp TTS CTPAPI 兼容接口（厂商二进制，未附
+    许可文本）」一节；头文件仅编译期使用，不入部署物）；
   - **随源码入库**：nlohmann/json 官方单头（`libs/strategy_api/include/dztrader/third_party/nlohmann/json.hpp`，
     MIT）：其 SPDX 许可头随文件本身入库，版本 / SHA-256 / 升级纪律见同目录 `VENDORED.md`；
     **随 SDK 分发包**的许可声明与打包归 issue #7
