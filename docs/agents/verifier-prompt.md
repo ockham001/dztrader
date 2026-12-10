@@ -123,7 +123,8 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 1. 跑一次 `gh issue view <N> --json title,body` 取 AC 原文
 2. 跑一次 `git diff --stat <base>...<HEAD>` 确认改动范围
 3. 跑一次 `git diff <base>...<HEAD>` 取全量（**此后不再 diff**）
-4. 按 AC 逐条判定，直接输出报告
+4. **逐条复算 AC 里的可数 / 可验证机械事实**：文件数（`ls` / `wc -l`）、编码与类型（`file` / `iconv`）、SHA（`sha256sum`）、版本号、命令输出——报告里写**实际值**；AC 自身矛盾也列为 finding（实例 #763：issue 写「7 个 vendored 文件」实际 11），**不接受「原文如此」**
+5. 按 AC 逐条判定，直接输出报告
 
 禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
 `sed -i` / heredoc 写文件。不要通读旧版全文（只在怀疑某条真相丢失时 `git show <base>:<file>` 看对应段落，一次性例外）。

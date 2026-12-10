@@ -12,8 +12,13 @@
   - 清单格式漂移（markers / 必需字段行 / 表格行格式）→ 机器读不到条目时会「无违例」放过一切，
     这是静默假绿，所以 R3 必须自己红；
   - 行情库误入库（`thostmduserapi_se*`）→ 只有交易侧要 vendor（ADR 0081 决策 6），必须给明示错误。
+  - 头文件编码漂移（GB18030 / BOM / CRLF）→ Linux 全绿、Windows Release 的 `/utf-8 /W4 /WX`
+    才报 MSVC C4828（#766 实测：发布包原始字节是 GB18030 + CRLF，入库须 UTF-8 + LF）。
 
-## 规则（与 VENDORED.md「校验规则（R1–R3）」一一对应）
+## 规则
+
+R1–R3 与 `VENDORED.md`「校验规则（R1–R3）」一一对应；R4 是本检查器新增的机械守卫，
+依据是 `VENDORED.md` 的「编码事实（#766 收口）」与「已知偏离 1」（该文件的规则清单本票未改）。
 
   - **R1 集合一致**：目录下全部文件（递归，排除 `VENDORED.md` 本身）= 清单条目 = 固定 11 个文件。
     多一个少一个都红；出现行情库时消息追加 `(market-data library must not be vendored)`。
@@ -21,6 +26,9 @@
   - **R3 记录格式**：清单 markers 存在且顺序正确；清单表格行格式合法、路径不重复；
     `版本` / `发布包文件` / `发布包 SHA-256` 三个字段行合法。`VENDORED.md` 缺失或非 UTF-8 也是 R3
     （记录违例，退出码 1，不是 2）。
+  - **R4 文本编码**：`EXPECTED_FILES` 里的 8 个 `.h`（文本文件；3 个 `.so/.dll/.lib` 二进制豁免，
+    `VENDORED.md` 自身由 R3 管）必须能按 UTF-8 解码、无 BOM、无 CR（LF 行尾）。三类违例各一条：
+    非法 UTF-8 / UTF-8 BOM / CR。现实动因见上「为什么需要」最后一条（#766→MSVC C4828）。
 
 违例按规则号排序输出（R1 在前，规则内按消息排序）。
 
@@ -35,7 +43,8 @@
 
 成功时 stdout 一行 `OK: 11 vendor files match <root>/VENDORED.md`；失败时每条违例一行到 stderr，
 末行 `FAIL: N violation(s) in <root>`。`--selftest` 在 `tempfile.TemporaryDirectory()` 里合成 fixture
-并注入四类违例，不依赖真实仓库内容（任意 cwd 都能跑）。
+并注入各类违例（含 R4 编码：非法 UTF-8 / BOM / CRLF 三类 + 合法负例），不依赖真实仓库内容
+（任意 cwd 都能跑）。
 
 退出码: 0=通过（check 无违例 / selftest 全部检出）, 1=有违例 / selftest 有未检出或异常,
         2=参数或环境错误（如 root 不存在或不是目录）。
@@ -76,6 +85,11 @@ EXPECTED_FILES: tuple[str, ...] = (
 # 行情库基名：出现即 AC「目录下不含行情库」违例（消息必须点明，不能只说「多了一个文件」）。
 MARKET_DATA_PREFIX = "thostmduserapi_se"
 
+# R4 文本编码规则的适用后缀：11 个 vendored 文件中 8 个 `.h` 是文本，3 个 `.so/.dll/.lib`
+# 二进制豁免；`VENDORED.md` 自身由 R3 管，不在 EXPECTED_FILES 里，故不在此集合。
+TEXT_SUFFIXES = frozenset({".h"})
+UTF8_BOM = b"\xef\xbb\xbf"
+
 MANIFEST_START = "<!-- vendor-openctp-tts:manifest:start -->"
 MANIFEST_END = "<!-- vendor-openctp-tts:manifest:end -->"
 
@@ -89,7 +103,7 @@ DOC_PKG_NAME_RE = re.compile(r"^\|\s*发布包文件\s*\|\s*`([^`]+)`\s*\|$", re
 DOC_PKG_SHA_RE = re.compile(r"^\|\s*发布包 SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|$", re.MULTILINE)
 
 # selftest 覆盖语义（写进 stdout 末行；用例被成对删除时靠它而不是计数发现问题）。
-SELFTEST_COVERAGE = "missing, extra, sha-mismatch, bad-record"
+SELFTEST_COVERAGE = "missing, extra, sha-mismatch, bad-record, encoding"
 
 
 @dataclass(frozen=True)
@@ -112,6 +126,20 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def encoding_violations(relative: str, path: Path) -> list[Violation]:
+    """R4：单个文本文件的编码守卫（UTF-8 可解码 / 无 BOM / 无 CR），最多返回一条违例。"""
+    data = path.read_bytes()
+    if data.startswith(UTF8_BOM):
+        return [Violation("R4", f"{relative} starts with a utf-8 BOM")]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [Violation("R4", f"{relative} is not valid utf-8: {exc.reason}")]
+    if "\r" in text:
+        return [Violation("R4", f"{relative} contains CR (line endings must be LF)")]
+    return []
 
 
 def display_root(root: Path) -> str:
@@ -185,7 +213,7 @@ def parse_manifest(doc: str) -> tuple[dict[str, str], list[str]]:
     return entries, errors
 
 
-# ---- 校验（R1–R3，规则说明见 VENDORED.md「校验规则」） ---------------------
+# ---- 校验（R1–R4；R1–R3 说明见 VENDORED.md「校验规则」，R4 见模块 docstring） ----------
 
 
 def check(root: Path) -> list[Violation]:
@@ -239,10 +267,16 @@ def check(root: Path) -> list[Violation]:
                 )
             )
 
+    # R4 文本编码：8 个 .h 必须 UTF-8（无 BOM）+ LF；二进制按后缀豁免，缺失文件已由 R1 报过。
+    for relative in sorted(expected & actual):
+        if Path(relative).suffix not in TEXT_SUFFIXES:
+            continue
+        violations.extend(encoding_violations(relative, root / relative))
+
     return sorted(violations, key=lambda violation: (violation.rule, violation.message))
 
 
-# ---- selftest：临时目录合成 fixture + 四类已知违例 --------------------------
+# ---- selftest：临时目录合成 fixture + 各类已知违例（R4 含三类违例 + 合法负例） ----
 
 
 # selftest fixture 自用的记录字段（与真实 VENDORED.md 无关，形状相同即可）。
@@ -282,6 +316,13 @@ def _write_fixture(root: Path) -> None:
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(_fixture_file_bytes(relative))
+    (root / DOC_NAME).write_text(_render_fixture_doc(root), encoding="utf-8")
+
+
+def _write_text_fixture(root: Path, relative: str, data: bytes) -> None:
+    """改写一个 fixture 文件字节并重渲染记录：只让目标规则报错，不牵连 R2 的 sha 对账。"""
+    target = root / relative
+    target.write_bytes(data)
     (root / DOC_NAME).write_text(_render_fixture_doc(root), encoding="utf-8")
 
 
@@ -350,6 +391,27 @@ def _mutate_version_row(root: Path) -> None:
     path.write_text(text.replace(old, f"| 版本 | {EXPECTED_VERSION} |", 1), encoding="utf-8")
 
 
+def _mutate_invalid_utf8_header(root: Path) -> None:
+    _write_text_fixture(root, "linux/ThostFtdcMdApi.h", b"\xff\xfe// not utf-8\n")
+
+
+def _mutate_bom_header(root: Path) -> None:
+    _write_text_fixture(root, "windows/ThostFtdcTraderApi.h", b"\xef\xbb\xbf// fixture with bom\n")
+
+
+def _mutate_crlf_header(root: Path) -> None:
+    _write_text_fixture(root, "linux/ThostFtdcUserApiDataType.h", b"// fixture\r\n")
+
+
+def _mutate_legal_non_ascii_header(root: Path) -> None:
+    """负例：合法非 ASCII UTF-8 不得被 R4 误报。"""
+    _write_text_fixture(
+        root,
+        "windows/ThostFtdcUserApiStruct.h",
+        "// 中文注释：合法 UTF-8\n".encode("utf-8"),
+    )
+
+
 @dataclass(frozen=True)
 class SelftestCase:
     """一类已知违例：注入方式 + 期望精确命中的规则集合 + 必须出现的消息片段。"""
@@ -401,6 +463,26 @@ SELFTEST_CASES: tuple[SelftestCase, ...] = (
         frozenset({"R3"}),
         ("`版本`",),
     ),
+    # R4 文本编码（#780）：三类违例各一例 + 合法非 ASCII UTF-8 负例。
+    SelftestCase(
+        "invalid utf-8 header",
+        _mutate_invalid_utf8_header,
+        frozenset({"R4"}),
+        ("is not valid utf-8:",),
+    ),
+    SelftestCase(
+        "utf-8 BOM header",
+        _mutate_bom_header,
+        frozenset({"R4"}),
+        ("starts with a utf-8 BOM",),
+    ),
+    SelftestCase(
+        "CRLF header",
+        _mutate_crlf_header,
+        frozenset({"R4"}),
+        ("contains CR (line endings must be LF)",),
+    ),
+    SelftestCase("legal non-ascii utf-8 header", _mutate_legal_non_ascii_header, frozenset(), ()),
 )
 
 
@@ -455,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument("--check", action="store_true", help="只读校验文件集合 / SHA-256 / 记录格式")
+    action.add_argument("--check", action="store_true", help="只读校验文件集合 / SHA-256 / 记录格式 / 编码")
     action.add_argument("--selftest", action="store_true", help="临时目录注入已知违例自测（不碰工作区）")
     parser.add_argument("--root", help="扫描根目录（默认 third_party/openctp/tts，仅 --check 使用）")
     args = parser.parse_args(argv)
