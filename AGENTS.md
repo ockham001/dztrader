@@ -240,8 +240,9 @@
 
 **文档地图（每份文档放什么、活跃真相源 / 架构参考分层、冲突裁决规则）见 [docs/README.md](docs/README.md)** —— 本文不再抄第二份。`docs/specs/`、`docs/plans/`、`docs/superpowers/` 是**本地归档**（不在版本控制内）且**已冻结**：新设计与计划走 GitHub Issues，与现状冲突时以帧契约与代码为准，**不修改**。
 
-三条**触发型**入口（到条件就得先读，不是"按需"）：
+四条**触发型**入口（到条件就得先读，不是"按需"）：
 
 - **收到新的 CTP 发布包压缩包** → 先读 [third_party/ctp/VENDORED.md](third_party/ctp/VENDORED.md) 的「升级纪律」，再跑 `scripts/vendor_ctp.py --sync/--check`
+- **收到新的 openctp TTS 发布包** → 先读 [third_party/openctp/tts/VENDORED.md](third_party/openctp/tts/VENDORED.md) 的「升级纪律」（无 sync 脚本：人工替换后跑 `scripts/check_openctp_vendored.py --check`）
 - **派审查 / 验证 verifier 前** → 先读 [docs/agents/verifier-prompt.md](docs/agents/verifier-prompt.md)（可复制 prompt 骨架 + 派发前 checklist；别照全局技能的通用提示临场写）
 - **开票 / 打标签 / 动领域术语或 ADR 前** → [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md)（`gh` 与阻塞边）、[triage-labels.md](docs/agents/triage-labels.md)（拍板闭环）、[domain.md](docs/agents/domain.md)（域文档消费约定 + ADR 现行规则）；工程技能（mattpocock skills，全局装在 `~/.agents/skills/`）的链路与升级节奏见 [docs/agents/dev-loop.md](docs/agents/dev-loop.md)
