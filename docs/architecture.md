@@ -31,7 +31,7 @@
 
 ## DZTRADER_HOME
 
-环境变量DZTRADER_HOME指定数据根，未设置用系统默认(Win:%USERPROFILE%\.dztrader，Linux:$HOME/.dztrader)。
+环境变量DZTRADER_HOME指定数据根，未设置用系统默认(Win:%USERPROFILE%\.dztrader，Linux:$HOME/.dztrader)；**必须是绝对路径**——相对值在进程启动时即失败，不按当前工作目录归一化（#767）。
 子目录：configs/ shm/ logs/ cache/ strategies/ db/
 
 ## 数据库

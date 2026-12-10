@@ -8,7 +8,8 @@
     LNK1168（文件被运行中的进程占用）。install/ 是唯一产物源：运行、部署、
     打包同源。
 
-  DZTRADER_HOME 默认 <repo>\.dztrader_dev；已设置则尊重调用方。
+  DZTRADER_HOME 默认 <repo>\.dztrader_dev；已设置则尊重调用方，但值必须是绝对路径
+  （相对值在 dz* 进程启动时即失败，不按 cwd 归一化）。
 
   启动前比对 install\<plat>\<arch>\<cfg>\BUILD_INFO 与当前 HEAD（#515）：不一致或缺失
   时打 warning（含两侧 commit 与 built_at）并提示重建，**不阻断启动**——旧产物仍可启动，
