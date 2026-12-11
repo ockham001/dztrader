@@ -1999,8 +1999,10 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmFailureResponseStopsAtFailedSta
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_EQ(notifications_.front().message,
-              settlement_confirm_failed_message("柜台拒绝，错误码 3：CTP:结算单确认失败"));
+    // 只比平台无关前缀，理由同 SettlementConfirmErrorResponseKeepsErrorCode（Windows 的
+    // GBK→UTF-8 转换会把测试里的 UTF-8 中文字节变成 mojibake；Linux 不会）。
+    EXPECT_EQ(notifications_.front().message.find("结算单确认失败（柜台拒绝，错误码 3："), 0u)
+        << notifications_.front().message;
     EXPECT_TRUE(timer_queue_.empty()) << "the response must cancel the watchdog";
 }
 
@@ -2067,8 +2069,12 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
         << notifications_.front().message;
-    EXPECT_EQ(notifications_.front().message,
-              settlement_confirm_failed_message("柜台返回错误，错误码 7：CTP:未到结算确认时间"));
+    // 只断言平台无关的**前缀**，不逐字比较柜台 ErrorMsg 尾巴：Windows 侧 `to_utf8_from_gbk`
+    // 会把测试里写的 UTF-8 中文字节按 GBK 解码（Linux 侧是恒等转换），逐字断言会在 Windows
+    // 因 mojibake 误红 —— 与既有 instruments 失败用例同一口径（同样只比前缀）。
+    EXPECT_EQ(notifications_.front().message.find("结算单确认失败（柜台返回错误，错误码 7："), 0u)
+        << notifications_.front().message;
+    EXPECT_NE(notifications_.front().message.find("本进程不会自动重试该账户"), std::string::npos);
     // 定时器已取消: 不会再补一条看门狗「超时」误报。
     EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
 }
