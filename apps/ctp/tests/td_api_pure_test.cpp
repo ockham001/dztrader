@@ -5,6 +5,7 @@
 #include "td/td_api_pure.h"  // 纯函数声明唯一源（不依赖 TdApi 类和 CTP 头文件）
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1058,6 +1059,520 @@ TEST(ApplyConfigOpTest, UpdateAccountRejectsNonObjectThresholds) {
     auto req =
         make_req(TdConfigOp::UpdateAccount, {{"account_id", "a1"}, {"compliance_thresholds", 5}});
     EXPECT_THROW(apply_config_op(cfg, req), std::invalid_argument);
+}
+
+}  // namespace dztrader::ctp
+
+namespace dztrader::ctp {
+
+// ============================================================================
+// #791 登录失败自动恢复与柜台锁号
+// （契约《帧契约：交易账户连接控制》「登录失败自动恢复」/《帧契约：自动登录/登出排程》
+//   「运行时排程语义」）
+//
+// 恢复机制只有一条判据链：失败态 → 登录时刻 → Recover；锁号三码 → 停止自动重试。
+// 判错的两个方向都不可接受 —— 漏判失败态 = 账户挂死到登出时刻（#791 实测 1 小时 15 分钟）；
+// 误判进行中态 = 恢复动作把正常登录打断。判据的接线在 td_api.cpp（不参与任何测试目标），
+// 所以本文件的纯函数断言是它唯一的回归网。
+// ============================================================================
+
+namespace {
+
+// 三组状态清单（顺序 = TdState 声明顺序；magic_enum::enum_values 亦按值升序）。
+// 「清单数量 + 另一侧数量 = enum_count」的断言让「枚举新增状态却忘补判据」可失败。
+constexpr std::array<TdState, 5> kLoginFailureStates{
+    TdState::AuthFailed,
+    TdState::LoginFailed,
+    TdState::SettlementConfirmFailed,
+    TdState::InstrumentsLoadFailed,
+    TdState::PositionQueryFailed,
+};
+
+constexpr std::array<TdState, 9> kLoginInProgressStates{
+    TdState::Connecting,    TdState::Connected,          TdState::Authenticating,
+    TdState::Authenticated, TdState::LoggingIn,          TdState::LoggedIn,
+    TdState::Confirming,    TdState::LoadingInstruments, TdState::QueryingSettlement,
+};
+
+constexpr std::array<TdState, 8> kLoginEstablishedStates{
+    TdState::LoggedIn,
+    TdState::Confirming,
+    TdState::SettlementConfirmFailed,
+    TdState::LoadingInstruments,
+    TdState::InstrumentsLoadFailed,
+    TdState::PositionQueryFailed,
+    TdState::QueryingSettlement,
+    TdState::Ready,
+};
+
+/// 构造单段自动登录排程视图；`enable = false` 用于「关闭自动登录 = 零动作」用例。
+AutoLoginSchedView make_td_auto_login_sched(const std::string& login,
+                                            const std::string& logout,
+                                            bool enable = true) {
+    AutoLoginSchedView sched;
+    sched.enable_auto_login_logout = enable;
+    sched.schedules.push_back({login, logout});
+    return sched;
+}
+
+}  // namespace
+
+// ============================================================================
+// 失败态集合（契约 td-status §2.2 五态）
+// ============================================================================
+
+/// 失败态是自动恢复的唯一触发条件：恢复机制只在这五个状态动手。
+TEST(TdStateIsLoginFailureTest, FiveFailureStatesReturnTrue) {
+    for (const TdState state : kLoginFailureStates) {
+        EXPECT_TRUE(td_state_is_login_failure(state)) << magic_enum::enum_name(state);
+    }
+}
+
+TEST(TdStateIsLoginFailureTest, OtherTwelveStatesReturnFalse) {
+    const std::vector<TdState> non_failure_states{
+        TdState::Idle,
+        TdState::Connecting,
+        TdState::Connected,
+        TdState::Authenticating,
+        TdState::Authenticated,
+        TdState::LoggingIn,
+        TdState::LoggedIn,
+        TdState::Confirming,
+        TdState::LoadingInstruments,
+        TdState::QueryingSettlement,
+        TdState::Ready,
+        TdState::Disconnected,
+    };
+    for (const TdState state : non_failure_states) {
+        EXPECT_FALSE(td_state_is_login_failure(state)) << magic_enum::enum_name(state);
+    }
+    // 5 + 12 必须覆盖全部 17 态：新增状态若两边都没进，判据的默认值会把它静默归入
+    // 「非失败态」——恢复动作永远不会为它触发，这正是本票要修的死锁形态。
+    EXPECT_EQ(kLoginFailureStates.size() + non_failure_states.size(),
+              magic_enum::enum_count<TdState>());
+}
+
+TEST(TdStateIsLoginFailureTest, EnumerationHitsExactlyFiveStates) {
+    // 17 态穷举（magic_enum::enum_values 遍历全部枚举值）：这样能同时防住两类回归——
+    // 实现少写一个 case（漏判 → 恢复不触发）与多写一个 case（误判 → 打断正常登录）。
+    // 只断言上面的手写清单无法发现「清单对而实现错」。
+    std::vector<TdState> hits;
+    for (const TdState state : magic_enum::enum_values<TdState>()) {
+        if (td_state_is_login_failure(state)) {
+            hits.push_back(state);
+        }
+    }
+    EXPECT_EQ(hits, std::vector<TdState>(kLoginFailureStates.begin(), kLoginFailureStates.end()));
+    EXPECT_EQ(hits.size(), 5u) << "enum_values hit count must stay at the five documented states";
+}
+
+// ============================================================================
+// 进行中态集合（连接中 → 收尾查询）
+// ============================================================================
+
+/// 恢复机制**只**在失败态动手：这些状态为真的一律不得打断。
+TEST(TdStateIsLoginInProgressTest, InProgressStatesReturnTrue) {
+    for (const TdState state : kLoginInProgressStates) {
+        EXPECT_TRUE(td_state_is_login_in_progress(state)) << magic_enum::enum_name(state);
+    }
+}
+
+TEST(TdStateIsLoginInProgressTest, IdleFailuresReadyAndDisconnectedReturnFalse) {
+    const std::vector<TdState> non_in_progress{
+        TdState::Idle,
+        TdState::AuthFailed,
+        TdState::LoginFailed,
+        TdState::SettlementConfirmFailed,
+        TdState::InstrumentsLoadFailed,
+        TdState::PositionQueryFailed,
+        TdState::Ready,
+        TdState::Disconnected,
+    };
+    for (const TdState state : non_in_progress) {
+        EXPECT_FALSE(td_state_is_login_in_progress(state)) << magic_enum::enum_name(state);
+    }
+    EXPECT_EQ(kLoginInProgressStates.size() + non_in_progress.size(),
+              magic_enum::enum_count<TdState>());
+}
+
+TEST(TdStateIsLoginInProgressTest, DisjointFromLoginFailureSet) {
+    // 不变量：没有任何状态同时是「失败态」和「进行中态」。两个判据若相交，同一状态会
+    // 既被判「该恢复」又被判「不得打断」——恢复规则自相矛盾，而两条规则都不可放松。
+    for (const TdState state : magic_enum::enum_values<TdState>()) {
+        EXPECT_FALSE(td_state_is_login_failure(state) && td_state_is_login_in_progress(state))
+            << magic_enum::enum_name(state);
+    }
+}
+
+// ============================================================================
+// 登录已建立集合（越过柜台受理 ReqUserLogin 的成功点：LoggedIn 及其后链段）
+// ============================================================================
+
+TEST(TdStateLoginEstablishedTest, EstablishedStatesReturnTrue) {
+    for (const TdState state : kLoginEstablishedStates) {
+        EXPECT_TRUE(td_state_login_established(state)) << magic_enum::enum_name(state);
+    }
+}
+
+TEST(TdStateLoginEstablishedTest, BeforeLoginSuccessReturnFalse) {
+    const std::vector<TdState> not_established{
+        TdState::Idle,           TdState::Connecting,  TdState::Connected,
+        TdState::Authenticating, TdState::AuthFailed,  TdState::Authenticated,
+        TdState::LoggingIn,      TdState::LoginFailed, TdState::Disconnected,
+    };
+    for (const TdState state : not_established) {
+        EXPECT_FALSE(td_state_login_established(state)) << magic_enum::enum_name(state);
+    }
+    EXPECT_EQ(kLoginEstablishedStates.size() + not_established.size(),
+              magic_enum::enum_count<TdState>());
+}
+
+TEST(TdStateLoginEstablishedTest, FailureOverlapIsExactlyPostLoginStates) {
+    // 失败态与「登录已建立」**不是**互斥的：登录链后段的三态（结算确认 / 合约加载 /
+    // 持仓基准查询）都发生在柜台受理登录之后，所以同时是「失败态」与「登录已建立」。
+    // 这个交集正是 TdLoginLockout 的关键：后段失败不得被当成「本次登录成功」这条迁移
+    // 去清锁号标记（见 TdLoginLockoutTest.PostLoginFailureDoesNotCountAsLoginEstablished）。
+    // 只有登录前失败的两态（认证被拒 / 登录被拒）从未建立过登录。
+    const std::vector<TdState> pre_login_failures{TdState::AuthFailed, TdState::LoginFailed};
+    const std::vector<TdState> post_login_failures{TdState::SettlementConfirmFailed,
+                                                   TdState::InstrumentsLoadFailed,
+                                                   TdState::PositionQueryFailed};
+    for (const TdState state : pre_login_failures) {
+        EXPECT_TRUE(td_state_is_login_failure(state)) << magic_enum::enum_name(state);
+        EXPECT_FALSE(td_state_login_established(state)) << magic_enum::enum_name(state);
+    }
+    for (const TdState state : post_login_failures) {
+        EXPECT_TRUE(td_state_is_login_failure(state)) << magic_enum::enum_name(state);
+        EXPECT_TRUE(td_state_login_established(state)) << magic_enum::enum_name(state);
+    }
+    EXPECT_EQ(pre_login_failures.size() + post_login_failures.size(), kLoginFailureStates.size());
+    // 逐态统计交集：必须恰好等于后段失败的三态。少一个 = 判据把已建立的链段错判成未建立
+    // （锁号标记会被一次「登录成功之前」的快照误清）；多一个 = 有新的登录后失败态没登记，
+    // 锁号标记同样会在它上面被误清。
+    std::vector<TdState> both;
+    for (const TdState state : magic_enum::enum_values<TdState>()) {
+        if (td_state_is_login_failure(state) && td_state_login_established(state)) {
+            both.push_back(state);
+        }
+    }
+    EXPECT_EQ(both, post_login_failures);
+}
+
+// ============================================================================
+// 柜台锁号错误码（third_party/ctp/{linux,windows}/error.xml，两平台同值同文案）
+// ============================================================================
+
+TEST(TdIsLoginLockoutErrorTest, ThreeLockoutCodesReturnTrue) {
+    // 常量是 CTP 码表值，钉住它们防止「适配别的柜台」时静默漂移。
+    EXPECT_EQ(kCtpLoginForbiddenErrorId, 75);
+    EXPECT_EQ(kCtpIpForbiddenErrorId, 143);
+    EXPECT_EQ(kCtpAuthIpForbiddenErrorId, 4060);
+    for (const int code :
+         {kCtpLoginForbiddenErrorId, kCtpIpForbiddenErrorId, kCtpAuthIpForbiddenErrorId}) {
+        EXPECT_TRUE(td_is_login_lockout_error(code)) << "code=" << code;
+    }
+}
+
+TEST(TdIsLoginLockoutErrorTest, OtherErrorCodesReturnFalse) {
+    // 144 = IP_BLACK「当前IP在黑名单中」**不纳入**：issue #791 拍板只列三码（失败次数超限 /
+    // IP 被禁止登入 / 认证失败次数过多）。144 是黑名单封禁，不是「重试把失败计数打得更死」，
+    // 停止自动重试的理由不同，归人工处理。相邻的 142 / 4059 / 4061 同样不是锁号码。
+    const std::vector<int> non_lockout_codes{0, -1, 1, 3, 31, 74, 76, 142, 144, 4059, 4061};
+    for (const int code : non_lockout_codes) {
+        EXPECT_FALSE(td_is_login_lockout_error(code)) << "code=" << code;
+    }
+}
+
+TEST(TdIsLoginLockoutErrorTest, ReasonNamesTheLockoutStage) {
+    // 原因文案是 NOTIFY_UI 正文的一部分（用户靠它知道要人工改配置 / 联系柜台）。
+    // 这些是纯函数返回的源码字面量（UTF-8，不经过柜台 GBK 转换），可安全逐字断言。
+    const std::string login_forbidden = std::string(td_login_lockout_reason(75));
+    ASSERT_FALSE(login_forbidden.empty());
+    EXPECT_NE(login_forbidden.find("连续登录失败次数超限"), std::string::npos) << login_forbidden;
+
+    const std::string ip_forbidden = std::string(td_login_lockout_reason(143));
+    ASSERT_FALSE(ip_forbidden.empty());
+    EXPECT_NE(ip_forbidden.find("IP 被禁止登入"), std::string::npos) << ip_forbidden;
+
+    const std::string auth_ip_forbidden = std::string(td_login_lockout_reason(4060));
+    ASSERT_FALSE(auth_ip_forbidden.empty());
+    EXPECT_NE(auth_ip_forbidden.find("认证失败次数过多"), std::string::npos) << auth_ip_forbidden;
+}
+
+TEST(TdIsLoginLockoutErrorTest, ReasonForNonLockoutCodeIsEmpty) {
+    for (const int code : {0, -1, 31, 144, 4061}) {
+        EXPECT_TRUE(td_login_lockout_reason(code).empty()) << "code=" << code;
+    }
+}
+
+// ============================================================================
+// TdLoginLockout 状态机（进程级标记，跨会话保持，只在登录成功后清除）
+// ============================================================================
+
+TEST(TdLoginLockoutTest, StartsUnlocked) {
+    TdLoginLockout lockout;
+    EXPECT_FALSE(lockout.locked());
+    // 未置位时任何迁移都不构成「清除」——返回值语义是「本次是否清除」。
+    EXPECT_FALSE(lockout.observe_login_established(TdState::Connecting, TdState::LoggedIn));
+    EXPECT_FALSE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, LocksOnEveryFailureStateWithEveryLockoutCode) {
+    // 置位条件 = 「失败态」且「锁号码」，两者缺一不可；矩阵覆盖 5 个失败态 × 3 个锁号码。
+    for (const TdState state : kLoginFailureStates) {
+        for (const int code :
+             {kCtpLoginForbiddenErrorId, kCtpIpForbiddenErrorId, kCtpAuthIpForbiddenErrorId}) {
+            TdLoginLockout lockout;
+            EXPECT_TRUE(lockout.observe_login_failure(state, code))
+                << magic_enum::enum_name(state) << " code=" << code;
+            EXPECT_TRUE(lockout.locked()) << magic_enum::enum_name(state) << " code=" << code;
+        }
+    }
+}
+
+TEST(TdLoginLockoutTest, AlreadyLockedFailureIsNotReportedTwice) {
+    // 返回值语义是「本次是否**新置位**」：调用方据此只推一条告知（已置位时不重复打扰），
+    // 而不是每轮 sweep 都弹一次窗。
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpLoginForbiddenErrorId));
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::AuthFailed, kCtpAuthIpForbiddenErrorId));
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::LoginFailed, kCtpIpForbiddenErrorId));
+    EXPECT_TRUE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, IgnoresNonLockoutError) {
+    // 普通登录失败（0 = 无失败记录、31 = 前置不合法等）不置位：自动重试仍是正确动作。
+    TdLoginLockout lockout;
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::LoginFailed, 0));
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::LoginFailed, 31));
+    // 144 IP_BLACK 按 #791 拍板不纳入锁号三码（见 OtherErrorCodesReturnFalse 的注释）。
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::LoginFailed, 144));
+    EXPECT_FALSE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, IgnoresLockoutErrorOutsideFailureState) {
+    // 锁号码只对「停在失败阶段」有意义：正常链上的快照即使带锁号码也不置位——否则一次
+    // 误解析的 error_id 会把整个进程的自动恢复永久关掉。
+    const std::vector<TdState> non_failure_states{TdState::Idle, TdState::Connecting,
+                                                  TdState::LoggedIn, TdState::Ready};
+    for (const TdState state : non_failure_states) {
+        TdLoginLockout lockout;
+        EXPECT_FALSE(lockout.observe_login_failure(state, kCtpLoginForbiddenErrorId))
+            << magic_enum::enum_name(state);
+        EXPECT_FALSE(lockout.locked()) << magic_enum::enum_name(state);
+    }
+}
+
+TEST(TdLoginLockoutTest, KeepsLockedAcrossSessionTeardown) {
+    // 标记是进程级：会话对象登出即销毁（失败态 -> Idle），而柜台锁号不会因本地登出解除——
+    // 标记放会话里等于每次重登就忘掉，自动重试继续打柜台。
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpLoginForbiddenErrorId));
+    EXPECT_FALSE(lockout.observe_login_established(TdState::AuthFailed, TdState::Idle));
+    EXPECT_TRUE(lockout.locked());
+    // 之后的 sweep 只看得到「无会话」：既不是失败态也不是已建立态，标记保持。
+    EXPECT_FALSE(lockout.observe_login_failure(TdState::Idle, 0));
+    EXPECT_FALSE(lockout.observe_login_established(TdState::Idle, TdState::Idle));
+    EXPECT_TRUE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, DoesNotClearBeforeLoginEstablished) {
+    // 清除判据是**迁移**「未建立 -> 已建立」，不是当前态：置位后的下一轮 sweep 若看到的是
+    // 连接 / 认证 / 登录中的快照，按当前态判定会把标记立刻清掉，等于没置位。
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpIpForbiddenErrorId));
+    struct Transition {
+        TdState previous;
+        TdState current;
+    };
+    const std::vector<Transition> transitions{
+        {TdState::Connecting, TdState::Authenticating},
+        {TdState::Idle, TdState::Connecting},
+        {TdState::LoggingIn, TdState::LoginFailed},
+        {TdState::Ready, TdState::Disconnected},
+        {TdState::Ready, TdState::Ready},
+        {TdState::AuthFailed, TdState::LoginFailed},
+    };
+    for (const Transition& transition : transitions) {
+        EXPECT_FALSE(lockout.observe_login_established(transition.previous, transition.current))
+            << magic_enum::enum_name(transition.previous) << " -> "
+            << magic_enum::enum_name(transition.current);
+        EXPECT_TRUE(lockout.locked());
+    }
+}
+
+TEST(TdLoginLockoutTest, ClearsOnLoginEstablishedTransition) {
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpLoginForbiddenErrorId));
+    EXPECT_TRUE(lockout.observe_login_established(TdState::Connecting, TdState::LoggedIn));
+    EXPECT_FALSE(lockout.locked());
+    // 已是已建立态之间的迁移不再算「登录成功」：清除只发生一次。
+    EXPECT_FALSE(lockout.observe_login_established(TdState::LoggedIn, TdState::Ready));
+    EXPECT_FALSE(lockout.observe_login_established(TdState::Ready, TdState::Ready));
+    EXPECT_FALSE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, PostLoginFailureDoesNotCountAsLoginEstablished) {
+    // 后段失败态（结算确认 / 合约加载 / 持仓查询）本身属于「登录已建立」，从已建立态转入
+    // 它们不构成「未建立 -> 已建立」的登录成功迁移，因此不得清除锁号标记。
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpAuthIpForbiddenErrorId));
+    EXPECT_FALSE(
+        lockout.observe_login_established(TdState::LoggedIn, TdState::SettlementConfirmFailed));
+    EXPECT_FALSE(
+        lockout.observe_login_established(TdState::Confirming, TdState::InstrumentsLoadFailed));
+    EXPECT_FALSE(lockout.observe_login_established(TdState::LoadingInstruments,
+                                                   TdState::PositionQueryFailed));
+    EXPECT_TRUE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, CanRelockAfterCleared) {
+    // 清除后可再次置位：柜台失败计数随登录成功复位，之后再打满仍要停止重试。
+    TdLoginLockout lockout;
+    ASSERT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpLoginForbiddenErrorId));
+    ASSERT_TRUE(lockout.observe_login_established(TdState::Idle, TdState::LoggedIn));
+    ASSERT_FALSE(lockout.locked());
+    EXPECT_TRUE(lockout.observe_login_failure(TdState::LoginFailed, kCtpLoginForbiddenErrorId));
+    EXPECT_TRUE(lockout.locked());
+}
+
+TEST(TdLoginLockoutTest, UnlockedDoesNotReportEstablished) {
+    TdLoginLockout lockout;
+    EXPECT_FALSE(lockout.observe_login_established(TdState::Connecting, TdState::LoggedIn));
+    EXPECT_FALSE(lockout.observe_login_established(TdState::Idle, TdState::Ready));
+    EXPECT_FALSE(lockout.locked());
+}
+
+// ============================================================================
+// evaluate_td_sched_decision（契约《帧契约：自动登录/登出排程》「运行时排程语义」）
+//
+// 正常语义与 evaluate_sched_action 逐字一致；#791 只新增 Recover 分支：登录时刻已有会话、
+// 且其中有会话停在登录链失败态 → 只对失败态会话执行「先登出、再登录」。
+// 核心回归是「有会话 + 有失败」在登录时刻曾返回 None——判据把「会话对象存在」当
+// 「已登录」，账户挂到登出时刻（issue 实测 1 小时 15 分钟）。
+// ============================================================================
+
+TEST(EvaluateTdSchedDecisionTest, DisabledAutoLoginReturnsNone) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30", false);
+    // 关闭自动登录 = 零动作：4 种 (has_any_session, has_failed_session) 组合都不得动手，
+    // 包括新增的恢复分支。
+    for (const bool has_any_session : {false, true}) {
+        for (const bool has_failed_session : {false, true}) {
+            EXPECT_EQ(
+                evaluate_td_sched_decision(sched, 2, "09:00", has_any_session, has_failed_session),
+                TdSchedDecision::None)
+                << "has_any_session=" << has_any_session
+                << " has_failed_session=" << has_failed_session;
+        }
+    }
+    // 登出时刻同样零动作（既有语义：enable=false 时 evaluate_sched_action 恒 None）。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "15:30", true, true), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, NonTradingWindowReturnsNone) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    // 交易日窗口 = 周一 06:00 ~ 周六 06:00 前；周日全天与周六 06:00 起都在窗口外。
+    for (const bool has_failed_session : {false, true}) {
+        EXPECT_EQ(evaluate_td_sched_decision(sched, 7, "09:00", false, has_failed_session),
+                  TdSchedDecision::None)
+            << "sunday has_failed_session=" << has_failed_session;
+        EXPECT_EQ(evaluate_td_sched_decision(sched, 6, "06:00", false, has_failed_session),
+                  TdSchedDecision::None)
+            << "saturday has_failed_session=" << has_failed_session;
+    }
+    // 窗口外的失败态会话同样不动手（既不是登录时刻，也不是登出时刻）。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 7, "09:00", true, true), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, LoginTimeWithoutSessionReturnsLogin) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "09:00", false, false), TdSchedDecision::Login);
+    // 非登录时刻：无会话也没有要恢复的东西。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "10:00", false, false), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, LoginTimeWithHealthySessionReturnsNone) {
+    // 「失败态以外不动手」：就绪 / 进行中的会话不重建（打断进行中 = 把正常登录打断）。
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "09:00", true, false), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, LoginTimeWithFailedSessionReturnsRecover) {
+    // #791 核心回归：此前这里返回 None——「会话对象存在」被当成「已登录」，账户在失败态
+    // 一路挂到 15:30 登出时刻。现在登录时刻发现失败态会话即进 Recover（先登出、再登录）。
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "09:00", true, true), TdSchedDecision::Recover);
+}
+
+TEST(EvaluateTdSchedDecisionTest, LogoutTimeKeepsExistingSemantics) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    // 登出优先于恢复：15:30 有失败态会话仍是 Logout（既有行为逐字不变）。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "15:30", true, true), TdSchedDecision::Logout);
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "15:30", true, false), TdSchedDecision::Logout);
+    // 登出判据是「存在会话」而不是「就绪」：失败态会话也必须在登出时刻清理。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "15:30", false, false), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, FailedSessionOutsideLoginTimeReturnsNone) {
+    // 失败态只在登录时刻恢复，不做周期重试：排程本身每天多个登录时刻就是天然的重试节奏，
+    // 额外定时器只会掩盖「配置错了」这个真实原因（issue 明确不做）。
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "10:00", true, true), TdSchedDecision::None);
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "08:59", true, true), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, CrossMidnightLoginTimeReturnsLoginOrRecover) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("21:00", "02:30");
+    // 21:00 登录时刻：无会话 → Login；有失败态会话 → Recover。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "21:00", false, false), TdSchedDecision::Login);
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "21:00", true, true), TdSchedDecision::Recover);
+    // 23:00 不是登录时刻：失败态不动手。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 2, "23:00", true, true), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, CrossMidnightLogoutTimeAndIdleMinutes) {
+    const AutoLoginSchedView sched = make_td_auto_login_sched("21:00", "02:30");
+    // 02:30 是跨午夜后的登出时刻（已进入次日周三）：有会话（含失败态）→ Logout。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 3, "02:30", true, true), TdSchedDecision::Logout);
+    // 01:00 位于 [21:00, 02:30) 区间内但不是登录时刻：失败态不动手。
+    EXPECT_EQ(evaluate_td_sched_decision(sched, 3, "01:00", true, true), TdSchedDecision::None);
+}
+
+TEST(EvaluateTdSchedDecisionTest, MatchesEvaluateSchedActionForNormalScheduling) {
+    // 既有行为等价性（AC「正常排程行为逐字不变」）：has_failed_session=false 时，td 决策
+    // 必须与 evaluate_sched_action 的既有语义逐项一致（Login / Logout / None 三值）。
+    //
+    // 期望值**手写**，不拿 evaluate_sched_action 当 oracle：被测实现内部就调用它，用同一份
+    // 排程逻辑两边对比等于恒真——两边一起写错（例如登出优先级被改反）仍会「一致」通过，
+    // 钉不住这条 AC。
+    const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
+    struct Sample {
+        int weekday;
+        const char* hh_mm;
+        bool has_any_session;
+        TdSchedDecision expected;
+    };
+    const std::vector<Sample> samples{
+        {2, "09:00", false, TdSchedDecision::Login},  // 登录时刻且无会话
+        {2, "09:00", true, TdSchedDecision::None},    // 已有会话: 不重建
+        {2, "10:00", false, TdSchedDecision::None},   // 非登录/登出时刻
+        {2, "10:00", true, TdSchedDecision::None},
+        {2, "15:30", true, TdSchedDecision::Logout},  // 登出时刻且有会话
+        {2, "15:30", false, TdSchedDecision::None},   // 无会话: 无需登出
+        {1, "05:59", false, TdSchedDecision::None},   // 周一 06:00 窗口前
+        {1, "06:00", false, TdSchedDecision::None},   // 窗口内但非登录时刻
+        {6, "05:59", true, TdSchedDecision::None},    // 周六 05:59 仍在窗口内, 无匹配时刻
+        {6, "06:00", true, TdSchedDecision::None},    // 周六 06:00 = 窗口结束 (不含)
+        {7, "09:00", false, TdSchedDecision::None},   // 周日窗口外
+        {7, "15:30", true, TdSchedDecision::None},    // 周日窗口外
+    };
+    for (const Sample& sample : samples) {
+        EXPECT_EQ(evaluate_td_sched_decision(sched, sample.weekday, sample.hh_mm,
+                                             sample.has_any_session, false),
+                  sample.expected)
+            << "weekday=" << sample.weekday << " hh_mm=" << sample.hh_mm
+            << " has_any_session=" << sample.has_any_session;
+    }
 }
 
 }  // namespace dztrader::ctp

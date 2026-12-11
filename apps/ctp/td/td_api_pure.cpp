@@ -380,4 +380,148 @@ bool session_should_be_reaped(TdState state) noexcept {
     return state == TdState::Idle;
 }
 
+// ============================================================================
+// #791 登录失败自动恢复与柜台锁号
+// ============================================================================
+
+bool td_state_is_login_failure(TdState state) noexcept {
+    switch (state) {
+        case TdState::AuthFailed:
+        case TdState::LoginFailed:
+        case TdState::SettlementConfirmFailed:
+        case TdState::InstrumentsLoadFailed:
+        case TdState::PositionQueryFailed:
+            return true;
+        case TdState::Idle:
+        case TdState::Connecting:
+        case TdState::Connected:
+        case TdState::Authenticating:
+        case TdState::Authenticated:
+        case TdState::LoggingIn:
+        case TdState::LoggedIn:
+        case TdState::Confirming:
+        case TdState::LoadingInstruments:
+        case TdState::QueryingSettlement:
+        case TdState::Ready:
+        case TdState::Disconnected:
+            return false;
+    }
+    return false;  // 枚举扩充时到此: 不把未知状态当失败态 (恢复不是安全的默认动作)
+}
+
+bool td_state_is_login_in_progress(TdState state) noexcept {
+    // 登录链各段 (失败态之外)。Connected / Authenticated / LoggedIn 是「上一步已成功、
+    // 下一步未发出」的中间态, 它们同属「链还在走」——打断它们的代价与打断认证中一样。
+    switch (state) {
+        case TdState::Connecting:
+        case TdState::Connected:
+        case TdState::Authenticating:
+        case TdState::Authenticated:
+        case TdState::LoggingIn:
+        case TdState::LoggedIn:
+        case TdState::Confirming:
+        case TdState::LoadingInstruments:
+        case TdState::QueryingSettlement:
+            return true;
+        case TdState::Idle:
+        case TdState::AuthFailed:
+        case TdState::LoginFailed:
+        case TdState::SettlementConfirmFailed:
+        case TdState::InstrumentsLoadFailed:
+        case TdState::PositionQueryFailed:
+        case TdState::Ready:
+        case TdState::Disconnected:
+            return false;
+    }
+    return false;
+}
+
+bool td_state_login_established(TdState state) noexcept {
+    // LoggedIn 是「柜台受理了 ReqUserLogin」的状态机落点 (td_state.h 注释), 之后的链段
+    // (确认/加载/查询/就绪) 都建立在这次成功登录之上。
+    switch (state) {
+        case TdState::LoggedIn:
+        case TdState::Confirming:
+        case TdState::SettlementConfirmFailed:
+        case TdState::LoadingInstruments:
+        case TdState::InstrumentsLoadFailed:
+        case TdState::PositionQueryFailed:
+        case TdState::QueryingSettlement:
+        case TdState::Ready:
+            return true;
+        case TdState::Idle:
+        case TdState::Connecting:
+        case TdState::Connected:
+        case TdState::Authenticating:
+        case TdState::AuthFailed:
+        case TdState::Authenticated:
+        case TdState::LoggingIn:
+        case TdState::LoginFailed:
+        case TdState::Disconnected:
+            return false;
+    }
+    return false;
+}
+
+bool td_is_login_lockout_error(int error_id) noexcept {
+    return error_id == kCtpLoginForbiddenErrorId || error_id == kCtpIpForbiddenErrorId ||
+           error_id == kCtpAuthIpForbiddenErrorId;
+}
+
+std::string_view td_login_lockout_reason(int error_id) noexcept {
+    switch (error_id) {
+        case kCtpLoginForbiddenErrorId:
+            return "连续登录失败次数超限，登录被禁止";
+        case kCtpIpForbiddenErrorId:
+            return "登录失败次数过多，IP 被禁止登入";
+        case kCtpAuthIpForbiddenErrorId:
+            return "认证失败次数过多，IP 进入认证禁止列表";
+        default:
+            return {};
+    }
+}
+
+bool TdLoginLockout::observe_login_failure(TdState state, int error_id) noexcept {
+    if (locked_ || !td_state_is_login_failure(state) || !td_is_login_lockout_error(error_id)) {
+        return false;
+    }
+    locked_ = true;
+    return true;
+}
+
+bool TdLoginLockout::observe_login_established(TdState previous, TdState current) noexcept {
+    if (!locked_ || !td_state_login_established(current) || td_state_login_established(previous)) {
+        return false;
+    }
+    locked_ = false;
+    return true;
+}
+
+TdSchedDecision evaluate_td_sched_decision(const AutoLoginSchedView& sched,
+                                           int weekday,
+                                           std::string_view hh_mm,
+                                           bool has_any_session,
+                                           bool has_failed_session) {
+    // 正常语义逐字复用既有评估器: enabled 门控 / 交易日窗口 / 登出优先都在它内部。
+    // 登出判据保持「存在会话」(不是「就绪」)——失败态会话也必须在登出时刻被清理。
+    const AutoSchedAction action = evaluate_sched_action(sched, weekday, hh_mm, has_any_session);
+    if (action == AutoSchedAction::Logout) {
+        return TdSchedDecision::Logout;
+    }
+    if (action == AutoSchedAction::Login) {
+        return TdSchedDecision::Login;
+    }
+    if (!has_any_session || !has_failed_session) {
+        return TdSchedDecision::None;
+    }
+    // 登录时刻但已有会话: 既有评估器按「已登录」返回 None。#791 起, 若其中含失败态会话,
+    // 这一分钟正是恢复窗口 (排程本身每天多个登录时刻 = 天然的重试节奏, 不另加定时器)。
+    // 用 is_logged_in=false 再求一次值, 只为拿「当前分钟是否为登录时刻」——排程匹配逻辑的
+    // 单一真相源在 trading_calendar.h (与 md 共享), 这里不抄第二份。
+    if (evaluate_sched_action(sched, weekday, hh_mm, false) == AutoSchedAction::Login) {
+        return TdSchedDecision::Recover;
+    }
+    return TdSchedDecision::None;
+}
+
 }  // namespace dztrader::ctp

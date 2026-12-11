@@ -49,7 +49,8 @@ namespace dztrader::ctp {
 /// - 事件 dispatch: 按 Field.account_id 路由到对应 AccountSession::on_*
 /// - 配置热更新 (op-based, 副本 + 回滚): td/log 两 section
 /// - 健康度广播 (per-account TdHealth 翻转检测)
-/// - 自动调度 (登录/登出时间表, 复用 trading_calendar)
+/// - 自动调度 (登录/登出时间表, 复用 trading_calendar); 登录时刻对失败态会话自动执行
+///   「先登出、再登录」两段式恢复 (#791); 柜台锁号后停止自动重试 (#791)
 /// - 事件通道预加载 (被动, 响应 master 的 PRELOAD_EVENT_SHM 广播, 与 md 端一致)
 /// - 优雅退出 (信号 / SHUTDOWN 帧)
 ///
@@ -192,6 +193,14 @@ private:
     /// 连接超时是唯一「会话还在、状态机回 Idle」的组合: 不拆掉会让下一次登录被幂等守卫
     /// 静默跳过 (既登录不了、也登不出), 账户死锁。判据与完整理由见实现处注释。
     void reap_terminated_sessions();
+
+    /// 进程级柜台锁号标记扫描 (#791, 契约《帧契约：交易账户连接控制》「柜台锁号停止重试」)。
+    ///
+    /// 失败态会话的 `last_error.error_id` 命中锁号三码 (75 / 143 / 4060) 时置位并推一条
+    /// ERROR 级 NOTIFY_UI (需人工处理); 会话从「未建立」迁移到「登录已建立」时清除
+    /// (柜台侧失败计数随登录成功复位)。每轮 {@link publish_changed_states} 调用一次,
+    /// 只在**新置位 / 新清除**时记日志与通知。
+    void update_login_lockout_marker();
     /// 账户状态统一写出口 (spec §3.1): 2018 三态去重推送。
     /// 状态与该账户上次推送相同、且帧内交易日也相同时跳过; 同态但日切 (date 变化) 重推
     /// (契约场景 3)。date 为空串或 state!=READY 时帧内 date=0。
@@ -243,8 +252,13 @@ private:
     // === 自动调度 (实现在 td_api_scheduled.cpp) ===
     /// 对齐到下个分钟 25 秒排定定时器 (错峰, 避开整分钟 0 秒)。复用 trading_calendar。
     void schedule_auto_sched_timer();
-    /// 自动调度定时器回调: 读 system_clock, 评估动作 (自动登录/登出), 重排定时器
+    /// 自动调度定时器回调: 读 system_clock, 评估动作 (自动登录/登出/失败态恢复), 重排定时器
     void on_sched_timer();
+    /// 登录时刻对失败态会话执行「先登出、再登录」两段式恢复 (#791)。
+    /// 只动登录链失败态 (契约 td-status §2.2 五态); 进行中 / 就绪会话不打断。
+    /// 调用方负责先判锁号标记 (置位时不恢复, 见 {@link login_lockout_}).
+    /// 必须在会话对象已 erase 之后才 connect (失败态会话不拆除会被幂等守卫跳过)。
+    void recover_failed_login_sessions(const std::string& hh_mm);
     /// 崩溃恢复补登 (--recover): 启动时若在会话区间内, 对所有 enabled 账户调用 connect_account
     void try_recover_login();
 
@@ -291,6 +305,14 @@ private:
     std::unordered_map<std::string, std::unique_ptr<AccountSession>>
         sessions_;                                              ///< account_id -> 会话
     std::unordered_map<std::string, TdHealth> account_health_;  ///< account_id -> 上次广播健康度
+    /// 进程级柜台锁号标记 (#791): 命中锁号三码后停止自动登录与自动恢复, 跨会话保持,
+    /// 登录成功后清除。判据与状态机见 td_api_pure.h 的 TdLoginLockout。
+    TdLoginLockout login_lockout_;
+    /// 锁号扫描自己记的「上一次观察到的会话状态」(account_id -> state; #791)。
+    /// 不用 `account_last_published_` 当迁移前状态: 那个键会被 report_state / 快照 / 连接
+    /// 等非 sweep 路径的 update_status 提前改写成当前状态，会吞掉「LoggingIn → LoggedIn」
+    /// 这一次迁移，使锁号标记永远清不掉。
+    std::unordered_map<std::string, TdState> login_last_observed_state_;
     /// 账户上次推送的三态 + 交易日 (去重缓存; 键=account_id)。
     /// 同态 READY 但交易日变化 (日切) 需重推, 故缓存含 date (契约 account-status 场景 3)。
     std::unordered_map<std::string, AccountStatusCache> account_last_state_;
