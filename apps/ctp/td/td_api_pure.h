@@ -124,7 +124,11 @@ struct AccountStatusCache {
 bool td_state_is_login_failure(TdState state) noexcept;
 
 /// 登录链进行中态（连接中 → 收尾查询，含登录成功后尚未就绪的各段）。
-/// 判据用途：测试与审计面——恢复机制**只**在失败态动手，本函数为真的状态一律不得打断。
+///
+/// **test-only 接缝**：生产代码只用失败态判据 {@link td_state_is_login_failure} 决定是否
+/// 动手（进行中态不在该集合里，天然不被恢复机制触碰）；本函数的存在是为了让
+/// 「进行中状态一律不打断」这条不变量在纯函数测试里被显式穷举，而不是只靠「失败态清单
+/// 补集」间接表达——补集会被将来新增的状态悄悄扩大。
 bool td_state_is_login_in_progress(TdState state) noexcept;
 
 /// 登录是否已成功建立（状态机已越过柜台受理 `ReqUserLogin` 的成功点：`LoggedIn` 及其后的

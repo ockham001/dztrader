@@ -1539,44 +1539,39 @@ TEST(EvaluateTdSchedDecisionTest, CrossMidnightLogoutTimeAndIdleMinutes) {
 }
 
 TEST(EvaluateTdSchedDecisionTest, MatchesEvaluateSchedActionForNormalScheduling) {
-    // 既有行为等价性（AC「正常排程行为逐字不变」）：正常语义的唯一真相源是
-    // evaluate_sched_action，td 版本只在它返回 None 后追加 Recover 分支。因此传
-    // has_failed_session=false 时，None / Login / Logout 三个结果必须逐项一致。
+    // 既有行为等价性（AC「正常排程行为逐字不变」）：has_failed_session=false 时，td 决策
+    // 必须与 evaluate_sched_action 的既有语义逐项一致（Login / Logout / None 三值）。
+    //
+    // 期望值**手写**，不拿 evaluate_sched_action 当 oracle：被测实现内部就调用它，用同一份
+    // 排程逻辑两边对比等于恒真——两边一起写错（例如登出优先级被改反）仍会「一致」通过，
+    // 钉不住这条 AC。
     const AutoLoginSchedView sched = make_td_auto_login_sched("09:00", "15:30");
     struct Sample {
         int weekday;
         const char* hh_mm;
         bool has_any_session;
+        TdSchedDecision expected;
     };
     const std::vector<Sample> samples{
-        {2, "09:00", false},  // Login
-        {2, "09:00", true},   // None（已有会话）
-        {2, "10:00", false},  // None
-        {2, "10:00", true},   // None
-        {2, "15:30", true},   // Logout
-        {2, "15:30", false},  // None
-        {1, "05:59", false},  // None（周一窗口前）
-        {1, "06:00", false},  // None（09:00 才是登录时刻）
-        {6, "05:59", true},   // None（周六窗口内但无匹配时刻）
-        {6, "06:00", true},   // None（窗口外）
-        {7, "09:00", false},  // None（周日窗口外）
-        {7, "15:30", true},   // None（周日窗口外）
+        {2, "09:00", false, TdSchedDecision::Login},  // 登录时刻且无会话
+        {2, "09:00", true, TdSchedDecision::None},    // 已有会话: 不重建
+        {2, "10:00", false, TdSchedDecision::None},   // 非登录/登出时刻
+        {2, "10:00", true, TdSchedDecision::None},
+        {2, "15:30", true, TdSchedDecision::Logout},  // 登出时刻且有会话
+        {2, "15:30", false, TdSchedDecision::None},   // 无会话: 无需登出
+        {1, "05:59", false, TdSchedDecision::None},   // 周一 06:00 窗口前
+        {1, "06:00", false, TdSchedDecision::None},   // 窗口内但非登录时刻
+        {6, "05:59", true, TdSchedDecision::None},    // 周六 05:59 仍在窗口内, 无匹配时刻
+        {6, "06:00", true, TdSchedDecision::None},    // 周六 06:00 = 窗口结束 (不含)
+        {7, "09:00", false, TdSchedDecision::None},   // 周日窗口外
+        {7, "15:30", true, TdSchedDecision::None},    // 周日窗口外
     };
     for (const Sample& sample : samples) {
-        const AutoSchedAction action =
-            evaluate_sched_action(sched, sample.weekday, sample.hh_mm, sample.has_any_session);
-        TdSchedDecision expected = TdSchedDecision::None;
-        if (action == AutoSchedAction::Login) {
-            expected = TdSchedDecision::Login;
-        } else if (action == AutoSchedAction::Logout) {
-            expected = TdSchedDecision::Logout;
-        }
         EXPECT_EQ(evaluate_td_sched_decision(sched, sample.weekday, sample.hh_mm,
                                              sample.has_any_session, false),
-                  expected)
+                  sample.expected)
             << "weekday=" << sample.weekday << " hh_mm=" << sample.hh_mm
-            << " has_any_session=" << sample.has_any_session
-            << " action=" << magic_enum::enum_name(action);
+            << " has_any_session=" << sample.has_any_session;
     }
 }
 

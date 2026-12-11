@@ -1243,8 +1243,8 @@ void TdApi::update_login_lockout_marker() {
         if (login_lockout_.observe_login_failure(status.state, error_id)) {
             SPDLOG_ERROR("td login lockout detected, auto retry stopped | account={} error_id={}",
                          account_id, error_id);
-            // ERROR 级 / popup=false：只进消息中心（ADR 0080 决策 2 的必达面）。toast 白名单
-            // 新增站点要同步契约 notify-ui 的站点表与计数，不在本票写作用域；账户卡片上
+            // ERROR 级 / popup=false：只进消息中心（消息中心是必达面，ADR 0080 决策 1）。
+            // 本站点不进 toast 白名单，因此无需改动契约 notify-ui 的站点表与计数；账户卡片上
             // 「上次失败：原因（时间）」由既有 last_error 承担，两处合起来是明确告知。
             notify_ui_.error(
                 std::format("账户 {} 被柜台锁定（{}，错误码 {}），已停止自动登录与自动恢复；"
