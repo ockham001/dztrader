@@ -4,6 +4,7 @@
 
 #include "td/td_api_pure.h"  // 纯函数声明唯一源（不依赖 TdApi 类和 CTP 头文件）
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -963,14 +964,38 @@ TEST(SessionShouldBeReapedTest, IdleIsTerminal) {
 
 TEST(SessionShouldBeReapedTest, LiveStatesAreNotReaped) {
     // 其余任何状态都还在链上或已就绪: 拆掉它们等于把正常会话连坐。
-    for (const TdState state :
-         {TdState::Connecting, TdState::Connected, TdState::Authenticating, TdState::AuthFailed,
-          TdState::Authenticated, TdState::LoggingIn, TdState::LoginFailed, TdState::LoggedIn,
-          TdState::Confirming, TdState::SettlementConfirmFailed, TdState::LoadingInstruments,
-          TdState::InstrumentsLoadFailed, TdState::QueryingSettlement, TdState::Ready,
-          TdState::Disconnected}) {
+    // #790: 新增 PositionQueryFailed (失败态属会话未就绪, 不是可拆的端点)。
+    const std::vector<TdState> live_states{TdState::Connecting,
+                                           TdState::Connected,
+                                           TdState::Authenticating,
+                                           TdState::AuthFailed,
+                                           TdState::Authenticated,
+                                           TdState::LoggingIn,
+                                           TdState::LoginFailed,
+                                           TdState::LoggedIn,
+                                           TdState::Confirming,
+                                           TdState::SettlementConfirmFailed,
+                                           TdState::LoadingInstruments,
+                                           TdState::InstrumentsLoadFailed,
+                                           TdState::PositionQueryFailed,
+                                           TdState::QueryingSettlement,
+                                           TdState::Ready,
+                                           TdState::Disconnected};
+    for (const TdState state : live_states) {
         EXPECT_FALSE(session_should_be_reaped(state))
             << "must not reap a live session: " << magic_enum::enum_name(state);
+    }
+    // 名单必须与 TdState 枚举一一对应（Idle 是唯一可拆状态）: 新增状态漏进名单 = 漏测,
+    // 若它被误判可拆就会销毁活会话。逐值集合比对 + 计数让「枚举加值却忘补名单」可失败。
+    EXPECT_EQ(live_states.size() + 1u, magic_enum::enum_count<TdState>())
+        << "live list + Idle must cover every TdState; enum_count="
+        << magic_enum::enum_count<TdState>();
+    for (const TdState state : magic_enum::enum_values<TdState>()) {
+        if (state == TdState::Idle) {
+            continue;
+        }
+        EXPECT_NE(std::find(live_states.begin(), live_states.end(), state), live_states.end())
+            << "state missing from the live list: " << magic_enum::enum_name(state);
     }
 }
 

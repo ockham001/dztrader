@@ -4,7 +4,7 @@
 
 帧使用 `DzExtInstFrameHeader` 扩展头，**账户级帧**：`instance_id` = **账户 ID**（如 `"00001"`，柜台真实投资者代码，总则 §5），不携带网关名（[ADR 0056](../adr/0056-td-account-identity-investor-code-and-display-name.md)）。仅 RTN 推送，无 SET、无持久化、无文件 IO；交易网关在状态或状态字段变化时主动推送。
 
-与《帧契约：账户登录状态》的分工：`ACCOUNT_STATUS` 面向策略/master 的三态聚合（Offline/LoggingIn/Ready）；本帧面向 UI 的细状态（16 态 + 登录信息 + 进度 + 最近一次失败），按账户上报。
+与《帧契约：账户登录状态》的分工：`ACCOUNT_STATUS` 面向策略/master 的三态聚合（Offline/LoggingIn/Ready）；本帧面向 UI 的细状态（17 态 + 登录信息 + 进度 + 最近一次失败 + 结算单未确认标记），按账户上报。
 
 **实现注记**：扁平结构（`date`/`api_version`/`sys_version` 在顶层、无 `ext`）与通用化 schema（`interface_type` + `ext`）的分层已随 #251 落地（`date` 改名随 #243）；dzweb 已消费本帧：按 `instance_id`（= 账户 ID）维护镜像 domain `td_status` 并 WS 推送 `td_rtn_status`（映射见契约 webui-ws §2.2）。
 
@@ -45,6 +45,7 @@
 | `progress_max` | int | 进度最大值（交易网关为 10） |
 | `progress_current` | int | 当前进度值 |
 | `last_error` | object \| null | 最近一次登录链失败；`null` = 无未清空的失败。结构见 2.5 |
+| `settlement_unconfirmed` | boolean | 本会话「结算单未确认」降级标记（#790）：结算确认两次尝试均无响应后继续登录时置 `true`。**与 `last_error` 是两个独立字段**，不复用「上次失败」语义；清空时机与前端义务见 2.4 |
 | `ext` | object | 柜台特有字段（CTP schema 见 2.3） |
 
 > `progress_*` 与 `RTN_PROGRESS`（契约 progress）同源同值；本帧携带是历史兼容，前端进度展示以契约 progress 为唯一入口。
@@ -62,6 +63,7 @@ JSON 示例：
   "progress_max": 10,
   "progress_current": 10,
   "last_error": null,
+  "settlement_unconfirmed": false,
   "ext": {
     "api_version": "v6.7.2",
     "sys_version": "v6.7.2_20240105",
@@ -82,7 +84,7 @@ JSON 示例：
 
 ### 2.2 状态枚举（`state`）
 
-`state` 取值为交易网关内部状态机（16 态，值以发送方进程状态机定义为唯一真相源；CTP：`apps/ctp/td/td_state.h` 的 `TdState`，JSON 为枚举名字符串）：
+`state` 取值为交易网关内部状态机（17 态，值以发送方进程状态机定义为唯一真相源；CTP：`apps/ctp/td/td_state.h` 的 `TdState`，JSON 为枚举名字符串）：
 
 | 值 | 说明 |
 |---|---|
@@ -95,21 +97,22 @@ JSON 示例：
 | `LoggingIn` | 登录请求已发，等待响应 |
 | `LoginFailed` | **登录失败态**：停在 5/10，原因见 2.5 `last_error` |
 | `LoggedIn` | 登录成功，准备确认结算单 |
-| `Confirming` | 结算单确认已发，等待响应 |
-| `SettlementConfirmFailed` | **结算单确认失败态**：停在 7/10，原因见 2.5 `last_error` |
+| `Confirming` | 结算单确认已发，等待响应（60 秒看门狗超时后**重发一次**，见下「结算单确认超时」） |
+| `SettlementConfirmFailed` | **结算单确认失败态**：停在 7/10（仅柜台明确拒绝 / 发送被拒；超时**不再**进本态，见下），原因见 2.5 `last_error` |
 | `LoadingInstruments` | 合约加载进行中 |
 | `InstrumentsLoadFailed` | **合约加载失败态**：停在 8/10，原因见 2.5 `last_error` |
+| `PositionQueryFailed` | **持仓基准查询失败态**：停在 8/10（该段无独立进度格，与 `LoadingInstruments` 同格），原因见 2.5 `last_error` |
 | `QueryingSettlement` | 结算单原文查询进行中（`ReqQrySettlementInfo`，进度 9/10，`desc`「查询结算单...」）：**无失败态**（见下） |
 | `Ready` | 初始化完成，可下单可查询 |
 | `Disconnected` | 网络断开，接口库自动重连中 |
 
-**`QueryingSettlement`（进度 9/10）**：登录收尾查询柜台结算单原文（`ReqQrySettlementInfo`）进行中的中间态，`progress_desc` = 「查询结算单...」。它**没有失败态**，不属于下方 ADR 0059 的四条可失败段：查询失败 / 超时只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常推进到 `Ready`——结算单是留档数据，不是可交易的前提。
+**`QueryingSettlement`（进度 9/10）**：登录收尾查询柜台结算单原文（`ReqQrySettlementInfo`）进行中的中间态，`progress_desc` = 「查询结算单...」。它**没有失败态**，不属于下方 ADR 0059 定义的可失败段：查询失败 / 超时只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常推进到 `Ready`——结算单是留档数据，不是可交易的前提。
 
-**位置固定在 8 之后**：`progress_current` 必须**单调前进**（前端把中间态 `current` 回退当作「主动中止」并清登录 pending，见 2.5 前端义务 2），因此本状态只能排在「合约加载完成之后、`Ready` 之前」（9 → 10）；`Confirming` 之后的登录链顺序以本表**进度序**为准——依次是 `LoadingInstruments`（8）、`QueryingSettlement`（9）、`Ready`（10）。
+**位置固定在 8 之后**：`progress_current` 必须**单调前进**（前端把中间态 `current` 回退当作「主动中止」并清登录 pending，见 2.5 前端义务 2），因此本状态只能排在「合约加载完成之后、`Ready` 之前」（9 → 10）；`Confirming` 之后的登录链顺序以本表**进度序**为准——依次是 `LoadingInstruments`（8）、`QueryingSettlement`（9）、`Ready`（10）。合约加载完成后的持仓/资金查询段**没有独立进度格**（仍显示 8/10）：持仓基准查询失败时停在 `PositionQueryFailed`（同为 8/10，见下），不新增数值、也不回退。
 
 **失败态语义**（ADR 0059）：登录链上任一段失败后**停在它自己那一段**——`progress_current` 取该段的数值、**不回退**到上一段，`desc` 描述该段失败。失败态只回答「在哪一段失败」，段内具体原因由 `last_error` 承载（2.5），二者在同一次状态转移写出、同一帧发布。失败态**不占端点**：既不是 `progress_min` 也不是 `progress_max`。
 
-**失败态集合与取值**（ADR 0059 决策 1 定义的四条可失败段各一个）：
+**失败态集合与取值**（ADR 0059 决策 1 定义的可失败段各一个；#790 起五条）：
 
 | 失败态 | `progress_current` | `progress_desc` | 原先回退到 |
 |---|---|---|---|
@@ -117,16 +120,19 @@ JSON 示例：
 | `LoginFailed` | 5 | 登录失败 | `Authenticated`（4），无认证路径时 `Connected`（2） |
 | `SettlementConfirmFailed` | 7 | 结算单确认失败 | `LoggedIn`（6） |
 | `InstrumentsLoadFailed` | 8 | 合约加载失败 | `LoggedIn`（6） |
+| `PositionQueryFailed` | 8 | 持仓查询失败 | `LoadingInstruments`（8，该段无独立进度格） |
 
-**链内失败一律不回退**：上表四段覆盖登录链的四个失败阶段（连接之后的认证 / 登录 / 结算确认 / 合约加载），四条路径都停在各自的失败态，没有一条仍回退到上一段。`progress_current` 回退只剩两类含义（ADR 0059 决策 3）：**主动中止**（登出 → 0、前置断线 → 1）与**前置连接超时**（→ 0，见下方例外）——两者都表示「这次会话尝试打出链外就结束了」，不是链内失败。
+**链内失败一律不回退**：上表五段覆盖登录链的五个失败阶段（连接之后的认证 / 登录 / 结算确认 / 合约加载 / 持仓基准查询），五条路径都停在各自的失败态，没有一条仍回退到上一段。`progress_current` 回退只剩两类含义（ADR 0059 决策 3）：**主动中止**（登出 → 0、前置断线 → 1）与**前置连接超时**（→ 0，见下方例外）——两者都表示「这次会话尝试打出链外就结束了」，不是链内失败。
 
-**已知缺口（不在本帧的失败态集合内）**：合约加载成功之后还有一段登录收尾查询（`ReqQryInvestorPosition`，契约 td-connection「登录链」的「初始查询」段）。它失败时按 ADR 0049 决策 3 停在原地——状态仍是 `LoadingInstruments`（8/10）、**不写 `last_error`**、只推 `NOTIFY_UI` 错误通知（常驻 toast，ADR 0080 白名单），因此事后无法从本帧回看原因。它不属于 ADR 0059 列出的四段，未纳入本帧失败态；补齐它需要为该段引入失败态与对应码，属尚未开票的缺口（现状以代码为准：`notify_position_query_failed()`）。
+**结算单确认超时不是失败态**（#790）：柜台可能晚于 60 秒看门狗才给出成功响应（2026-12-11 现场实测迟到 75–199 秒）。因此看门狗超时**不转 `SettlementConfirmFailed`**，而是保持 `Confirming` 重发一次；两次尝试均无响应时**继续登录**（`Confirming` → `LoadingInstruments`），同时置 `settlement_unconfirmed = true`（见 2.4）。响应接受判据是**会话代际 + 同一会话交易日**（不再用请求号）：柜台返回的 `CThostFtdcSettlementInfoConfirmField` 没有 `TradingDay` 字段，用其 `ConfirmDate`（确认日期）与会话交易日比对，任一方为空时按可接受处理（避免把唯一一条拒绝响应丢掉）。只有柜台**明确拒绝**（`OnRspSettlementInfoConfirm` 的 `ErrorID != 0` / 经 `OnRspError` 拒绝 / 发送被拒）才停在 `SettlementConfirmFailed`。
+
+**持仓基准查询失败是失败态**（#790）：合约加载成功之后的登录收尾查询（`ReqQryInvestorPosition`，契约 td-connection「登录链」的「初始查询」段）按 ADR 0049 决策 3 有限重试（3 次、间隔 3 秒）；预算用尽后停在 `PositionQueryFailed`（8/10「持仓查询失败」）、写 `last_error`（码见 2.5）、推 `NOTIFY_UI` 错误通知，不转 `Ready`。失败判据（#790 收紧）：请求发送被拒 / 单次尝试 5 分钟超时 / `OnRspError` 错误响应 / `is_last` 带错误 / **响应缺少错误信息（无 `rsp_info`）** / 未知持仓方向（整轮快照不可信）。**零行不是失败**：`is_last` 无错且带干净 `rsp_info` 时零行 = 成功（空账户合法）；错误落在**非末片**上时置粘滞标记，后续干净分片不得覆盖。
 
 **`LoginFailed` 的失败位置与「是否经过认证」无关**：链走到 `LoggingIn` 就停在同一格（5/10），无认证路径（`auth_code` 为空，`Connected` 直接进登录）与有认证路径的失败态完全一致——失败只回答「在哪一段」，不回答「从哪来」。
 
 **`InstrumentsLoadFailed` 的三种拒绝来源同格**：查询发送被拒、`OnRspError` 错误响应、`is_last` 带错误都停在 8/10，`last_error.code` 统一为 `instruments_rejected`——对用户是同一件事（柜台侧拒绝了这次加载），不必按来源分摊到不同文案。
 
-三态聚合映射（Offline/LoggingIn/Ready）以《帧契约：账户登录状态》为准：四个失败态都归 `LoggingIn`（会话未就绪）。
+三态聚合映射（Offline/LoggingIn/Ready）以《帧契约：账户登录状态》为准：五个失败态都归 `LoggingIn`（会话未就绪）。
 
 **连接超时是唯一的例外：不进失败态**（ADR 0059 决策 7）。前置连接超时（30 秒内未收到 `OnFrontConnected`）发生在登录链第一段之前，没有失败阶段可停——进程回 `Idle`（`progress_current` = 0、三态为 Offline），**不产生任何失败态**，因此：
 
@@ -188,6 +194,9 @@ JSON 示例：
 - **登录失败/登录响应解析失败**：`login_time` 清空并推送（防止前端误显示过期登录信息）。
 - **断线（`Disconnected`，接口库自动重连中）期间**：上述字段**不清空**——`date` 的语义是当前会话交易日（由登录响应确定，是本交易日全部业务数据的时间锚），断线不改变交易日；`sys_version`/`login_time` 同样保留，重连成功后由新登录响应覆盖。
 - **日切**：会话交易日变化（含日切后重新登录）时以新 `date` 全量推送；前端以字段值变化为准，不自行推断清空时机。
+- **`settlement_unconfirmed`（#790）**：结算确认两次尝试均无响应后置 `true` 并继续登录；清空时机 = **下一次登录尝试被受理**（`on_connect`）、**结算确认成功**（含迟到响应被接受）、**进入 `Idle`**（会话结束）。它与 `last_error` 独立：转 `Ready` 清 `last_error` 时**不清空**本标记（「上次失败」是历史回看，「本会话降级运行」是当前状态）。
+
+**`settlement_unconfirmed` 前端义务**：值为 `true` 时账户卡片与资金行状态列均须显示固定文案「结算单未确认」（与「上次失败」行是两个独立呈现，不得混用同一元素或互相覆盖）；账户仍可能可交易，但下单可能被柜台拒绝。
 
 ### 2.5 失败语义（`last_error`）
 
@@ -197,10 +206,10 @@ JSON 示例：
 |---|---|---|
 | `code` | string | 机器码，取值见下表 |
 | `message` | string | 用户可读原因（中文）。CTP 返回的 `ErrorMsg` 原文（已转 UTF-8）；空串表示无详情，前端按 `code` 映射固定文案 |
-| `error_id` | int | CTP `ErrorID`；仅 `auth_rejected` / `login_rejected` / `settlement_rejected` / `instruments_rejected` 携带（无 `rsp_info` 时为 `-1`），其余为 0 |
+| `error_id` | int | CTP `ErrorID`；仅 `auth_rejected` / `login_rejected` / `settlement_rejected` / `instruments_rejected` / `position_rejected` 携带（无 `rsp_info` 时为 `-1`），其余为 0 |
 | `timestamp` | int | 失败发生时间，Unix 秒级时间戳 |
 
-`code` 取值（12 项，全部可达）：
+`code` 取值（13 项，全部可达）：
 
 | code | 触发场景 | 对应失败态 |
 |---|---|---|
@@ -212,8 +221,9 @@ JSON 示例：
 | `login_parse_error` | 登录响应**缺少登录数据**（无 `rsp_user_login`）/ 交易日无效（响应解析失败） | `LoginFailed` |
 | `day_load_failed` | 当日订单/成交基准装载失败 | `LoginFailed` |
 | `login_send_failed` | `ReqUserLogin` 返回非 0（发送被拒：网络 / 未登录 / 流控），非柜台裁决 | `LoginFailed` |
-| `settlement_rejected` | `OnRspSettlementInfoConfirm` 的 `ErrorID != 0`（柜台拒绝，缺 `rsp_info` 时 `error_id` = `-1`）；`ReqSettlementInfoConfirm` 返回非 0（发送被拒）也归此码，`error_id` = 0 | `SettlementConfirmFailed` |
-| `settlement_timeout` | 60 秒内未收到结算单确认响应（响应看门狗） | `SettlementConfirmFailed` |
+| `settlement_rejected` | 柜台拒绝结算确认：`OnRspSettlementInfoConfirm` 的 `ErrorID != 0`（缺 `rsp_info` 时 `error_id` = `-1`）、柜台经 `OnRspError` 拒绝（保留 `ErrorID`）或 `ReqSettlementInfoConfirm` 返回非 0（发送被拒，`error_id` = 0） | `SettlementConfirmFailed` |
+| `position_rejected` | 持仓基准查询失败：`ReqQryInvestorPosition` 返回非 0（发送被拒，`error_id` = 0）/ `OnRspError` 错误响应 / `is_last` 带错误 / **响应缺少错误信息**（无 `rsp_info`，`error_id` = `-1`）/ 未知持仓方向（`error_id` = 0） | `PositionQueryFailed` |
+| `position_timeout` | 持仓基准查询单次尝试 5 分钟超时（计入重试预算，预算用尽才进失败态） | `PositionQueryFailed` |
 | `instruments_rejected` | 合约查询三种拒绝来源：`ReqQryInstrument` 返回非 0（发送被拒，`error_id` = 0）/ `OnRspError` 的错误响应 / `is_last` 带错误或未携带合约数据（后两者 `error_id` 为 CTP `ErrorID`，无 `rsp_info` 时 `-1`） | `InstrumentsLoadFailed` |
 | `instruments_timeout` | 合约加载超时（查询发出后未收到最后一批响应，默认 5 分钟） | `InstrumentsLoadFailed` |
 
@@ -221,7 +231,9 @@ JSON 示例：
 
 **超时与柜台拒绝同等对待**（ADR 0059 决策 5）：两者进同一失败态、写同一 `last_error`，靠 `code` 区分。用户不需要关心「柜台拒了」还是「没人理」——两者对处置的差别远小于「停在哪一段」。
 
-**结算单归档查询失败不进本码表**（#739）：`QueryingSettlement`（2.2）是登录链上唯一**没有失败态**的查询段，失败 / 超时**不写 `last_error`**——只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常转 `Ready`。因此本码表不为它新增 `code`，事后也无法从本帧回看该失败（与 2.2 已知缺口的持仓收尾查询同一可见性限制）；排查读日志。
+**例外：结算单确认超时不写 `last_error`、不进失败态**（#790，见 2.2）：两次尝试均无响应时继续登录，降级运行由 `settlement_unconfirmed` 标记表达。因此码表中**没有** `settlement_timeout` —— 删掉它而不是保留一个永不产生的码（码表口径是「全部可达」，留死码会让排查方误以为能找到这条记录）。
+
+**结算单归档查询失败不进本码表**（#739）：`QueryingSettlement`（2.2）是登录链上唯一**没有失败态**的查询段，失败 / 超时**不写 `last_error`**——只记 WARN + 推一条 `popup=false` 的 `NOTIFY_UI` 通知（正文「结算单查询失败，不影响登录」），随后照常转 `Ready`。因此本码表不为它新增 `code`，事后也无法从本帧回看该失败；排查读日志。持仓收尾查询失败已由 `PositionQueryFailed` 承载（#790），不再是可见性缺口。
 
 **设置与清空**：
 
@@ -236,9 +248,9 @@ JSON 示例：
 1. **登录 pending 的清除主信号 = `last_error` 的新身份（`code` + `timestamp`）且非 `null`**（表示一次登录尝试已结束），不等待兜底超时。失败态下 `progress_current` 停在失败阶段、不回退，`current` 回退不再是失败信号。
 2. `progress_current` 回退降级为「**主动中止**」信号保留：登出（→ `min`）与前置断线（回到连接阶段）仍使 `current` 回退，`current` 回退时同样清登录 pending。`last_error` 缺失（如进程刚启动）时兜底超时是最后一道信号。
 
-   **兜底超时对 td 是「无进展 N 秒」而不是「总共 N 秒」**（#508）。td 登录链上界 30（连接）+10（认证）+10（登录）+60（结算）+300（合约）秒，绝对时长必然把正常的慢登录判成超时——实测一次成功登录耗时 110 秒（其中 100 秒在等 `is_last` 合约响应），绝对 45 秒的兜底在那一刻就已经误报。因此前端约定：进度 `current` 相对上一推送**前进**即续期，**连续 330 秒无任何推进**才判超时。
+   **兜底超时对 td 是「无进展 N 秒」而不是「总共 N 秒」**（#508）。td 登录链上界 30（连接）+10（认证）+10（登录）+120（结算确认：60 秒看门狗 × 2 次尝试，见 2.2）+300（合约）秒，绝对时长必然把正常的慢登录判成超时——实测一次成功登录耗时 110 秒（其中 100 秒在等 `is_last` 合约响应），绝对 45 秒的兜底在那一刻就已经误报。因此前端约定：进度 `current` 相对上一推送**前进**即续期，**连续 330 秒无任何推进**才判超时。
 
-   330 秒的依据是**合约加载段没有进度帧**：该段 `progress_current` 停在 8，只有转 `Ready` 时才变 10，静默长度由后端合约看门狗（300 秒）封顶。兜底阈值必须排在其后，否则慢合约加载仍会被判成卡死。它只负责「后端看门狗也失灵」的极端情况；正常失败由各段自己的看门狗在 ≤300 秒内转失败态、推 `last_error` 清 pending。已知限制：登录收尾的持仓查询在失败重试期间同样不推进度（该段失败态是契约 §2.2 记录的已知缺口），极端情形下静默可超过 330 秒，此时前端兜底会先报一次「超时」而后端仍在重试——频次与时序见实现注释。
+   330 秒的依据是**合约加载段没有进度帧**：该段 `progress_current` 停在 8，只有转 `Ready` 时才变 10，静默长度由后端合约看门狗（300 秒）封顶。兜底阈值必须排在其后，否则慢合约加载仍会被判成卡死。它只负责「后端看门狗也失灵」的极端情况；正常失败由各段自己的看门狗在 ≤300 秒内转失败态、推 `last_error` 清 pending。已知限制：登录收尾的持仓查询在失败重试期间同样不推进度（失败终态是 `PositionQueryFailed`，见 2.2，但重试期间状态仍是 `LoadingInstruments`），极端情形下静默可超过 330 秒，此时前端兜底会先报一次「超时」而后端仍在重试——频次与时序见实现注释。
 
    行情侧（《帧契约：行情网关状态》）仍是绝对 45 秒——md 登录链上界 30+10=40 秒，绝对时长足够且实现更简单；两侧差异是有意的，不要为了统一而把 md 改成停滞检测。
 3. 卡片持久展示「上次失败：`message` + 时间」；`message` 为空时按 `code` 映射固定文案；**不得把 `code` 原文直接展示给用户**。`timestamp` 非法/缺失时不展示时间（不得渲染 1970）。
@@ -256,7 +268,7 @@ JSON 示例：
 
 **触发场景**：
 
-1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」）；**合规计数（`ext.compliance`）变化也触发重推**（#585：`T/ZQX 0004—2025` 5.2.3 条 要求实时统计，计数在 ext 里；此时状态字段与进度未变，实现只重推本帧、不重复推 `RTN_PROGRESS`）
+1. 状态或任何状态字段变化时推送（状态机翻转、登录信息填充/清空、`date` 变化、进度变化、`last_error` 的**身份**（`code` + `timestamp`）变化——判据见 2.5「重推判据」；`settlement_unconfirmed` 变化同样参与重推判定——它可以在 state / 进度 / `last_error` 全都不变的情况下翻转）；**合规计数（`ext.compliance`）变化也触发重推**（#585：`T/ZQX 0004—2025` 5.2.3 条 要求实时统计，计数在 ext 里；此时状态字段与进度未变，实现只重推本帧、不重复推 `RTN_PROGRESS`）
 2. 交易网关启动初始化完成后按账户各上报一次
 3. `QUERY_FULL_SNAPSHOT` 响应（总则 §7）
 

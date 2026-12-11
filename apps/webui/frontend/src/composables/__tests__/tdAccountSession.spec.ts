@@ -52,7 +52,7 @@ describe('sessionStateOfTdState（td_status.state 兜底）', () => {
     for (const state of ['Connecting', 'Connected', 'Authenticating', 'AuthFailed',
       'Authenticated', 'LoggingIn', 'LoginFailed', 'LoggedIn', 'Confirming',
       'SettlementConfirmFailed', 'LoadingInstruments', 'InstrumentsLoadFailed',
-      'Disconnected'] as const) {
+      'PositionQueryFailed', 'Disconnected'] as const) {
       expect(sessionStateOfTdState(state)).toBe('forming')
     }
   })
@@ -103,9 +103,9 @@ describe('tdSessionState / canLoginTd / canLogoutTd（账户行）', () => {
 })
 
 describe('isTdFailureState / tdAccountStatusView（#509 状态列）', () => {
-  it('四个登录链失败态为 true；正常态/中间态/未知/缺失为 false', () => {
+  it('五个登录链失败态为 true；正常态/中间态/未知/缺失为 false', () => {
     for (const state of ['AuthFailed', 'LoginFailed', 'SettlementConfirmFailed',
-      'InstrumentsLoadFailed'] as const) {
+      'InstrumentsLoadFailed', 'PositionQueryFailed'] as const) {
       expect(isTdFailureState(state)).toBe(true)
     }
     for (const state of ['Idle', 'Connecting', 'Authenticating', 'LoggingIn', 'LoggedIn',
@@ -154,10 +154,15 @@ describe('isTdFailureState / tdAccountStatusView（#509 状态列）', () => {
     expect(ready.desc).toBeUndefined()
   })
 
-  it('失败结论取行上的 isFailed（四个失败态）；connect_timeout 这类 last_error 不算失败', () => {
+  it('失败结论取行上的 isFailed（五个失败态）；connect_timeout 这类 last_error 不算失败', () => {
     expect(tdAccountStatusView(statusRow({
       progress: { min: 0, max: 10, current: 3, desc: '认证失败' },
       state: 'AuthFailed',
+    })).failed).toBe(true)
+    // #790：持仓查询失败是登录收尾查询段的失败态（停在 8/10，与合约加载失败同格）
+    expect(tdAccountStatusView(statusRow({
+      progress: { min: 0, max: 10, current: 8, desc: '持仓查询失败' },
+      state: 'PositionQueryFailed',
     })).failed).toBe(true)
     // connect_timeout：state 回 Idle + last_error 保留 → 不是失败态（契约 td-status §2.2）
     expect(tdAccountStatusView(statusRow({

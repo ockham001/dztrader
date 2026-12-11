@@ -141,7 +141,8 @@ enum class QueryErrorTarget : uint8_t {
     Instrument,
     Position,
     TradingAccount,
-    Settlement,  ///< 结算单查询 (#739): 失败非致命, 处理完照常推进登录收尾
+    Settlement,         ///< 结算单查询 (#739): 失败非致命, 处理完照常推进登录收尾
+    SettlementConfirm,  ///< 结算单确认 (#790): 柜台经错误响应拒绝时保留错误码, 走结算失败出口
 };
 
 /// 按 request_id 匹配在途查询的 request id 表。生产环境 request id 从 1 递增,
@@ -149,12 +150,47 @@ enum class QueryErrorTarget : uint8_t {
 /// @param runtime_account_request_id 运行期资金刷新的在途 id (与登录链共用
 ///        `TradingAccount` 目标, 调用方再按 id 区分登录 / 运行期)
 /// @param settlement_request_id 登录收尾结算单查询的在途 id (#739)
+/// @param settlement_confirm_request_id 登录链结算单确认的在途 id (#790; 该请求不是查询,
+///        但柜台也可能经 `OnRspError` 拒绝它 —— 不归位就会被误报成超时)
 QueryErrorTarget route_query_error(int request_id,
                                    int instrument_request_id,
                                    int position_request_id,
                                    int account_request_id,
                                    int runtime_account_request_id = 0,
-                                   int settlement_request_id = 0) noexcept;
+                                   int settlement_request_id = 0,
+                                   int settlement_confirm_request_id = 0) noexcept;
+
+/// 结算单确认响应的接受判据 (#790, 契约 td-status §2.2/§2.5)。
+///
+/// 结算单确认是「每交易日一次」的**幂等**操作: 判据不能用请求号 —— 超时重发会换号, 失败出口
+/// 会把在途号清零, 迟到响应必然对不上 (实测柜台成功响应晚于 60 秒看门狗 75–199 秒才到)。
+/// 正确判据 = **会话代际 + 同一会话交易日**, 且状态仍在等待它 (`Confirming`)。
+enum class SettlementConfirmResponseVerdict : uint8_t {
+    Accept = 0,       ///< 接受: 按响应内容收口 (成功推进登录链 / 柜台拒绝停在失败态)
+    StaleGeneration,  ///< 会话代际不符: 断线重连后旧会话的迟到响应, 丢弃
+    NotWaiting,       ///< 已不在确认段: 已收口 / 已转失败态 / 已带标记继续登录, 丢弃
+    OtherTradingDay,  ///< 响应自带交易日 ≠ 会话交易日 (跨日残留的旧响应), 丢弃
+};
+
+/// 判定结算确认响应是否接受 (纯函数, 便于逐条断言)。
+///
+/// 判定顺序: 会话代际 → 是否仍在等待 → 会话交易日。交易日只在**双方都非空**时比较:
+/// 柜台拒绝响应可能不带 `settlement_info_confirm` (无交易日可读), 此时不能因此把唯一一条
+/// 拒绝响应丢掉 —— 那会把「柜台明确拒绝」误报成超时, 正是本票要消灭的形态。
+/// @param same_generation 响应到达时的 `generation_` 是否等于发送时快照
+/// @param state 当前状态机状态 (只有 `Confirming` 才在等待结算确认响应)
+/// @param response_trading_day 响应自带的确认日期 (`CThostFtdcSettlementInfoConfirmField::
+///   ConfirmDate`, 8 位 "YYYYMMDD"; 空串 = 响应无实体, 无法自证)。
+///   该结构**没有** TradingDay 字段(6.7.13 头文件核实), ConfirmDate 是唯一能自证交易日的字段。
+/// @param session_trading_day 会话交易日 (登录响应确定, `TdStatus::date`; 空串 = 会话交易日未建立)
+SettlementConfirmResponseVerdict judge_settlement_confirm_response(
+    bool same_generation,
+    TdState state,
+    std::string_view response_trading_day,
+    std::string_view session_trading_day) noexcept;
+
+/// 上述判定值的稳定字符串 (小写下划线; 与枚举名解耦, 便于日志检索)。
+const char* settlement_confirm_response_reason(SettlementConfirmResponseVerdict verdict) noexcept;
 
 /// order_ref 同步公式 (设计 §9.4): new = max(current+1, ctp_max+1)
 /// 解决重连后 CTP 端 MaxOrderRef 大于本地计数器的问题.
@@ -253,21 +289,29 @@ std::string auth_failed_message(TdFailureCode code, const std::string& reason);
 // 因此正文不再需要解释「界面看起来像正常」(界面上现在显示的就是失败态), 只需
 // 「发生了什么 + 会怎样 + 下一步」; 恢复路径同链内失败 = 先登出再登录 (本进程不自动重试, #406)。
 
-/// 结算单确认的响应看门狗时长 (#488).
+/// 结算单确认的响应看门狗时长 (#488; #790 起为**单次尝试**的看门狗).
 ///
-/// 柜台不回 `OnRspSettlementInfoConfirm` 时状态机会永久停在 `Confirming` (7/10),
-/// 而本进程不自动重试登录链 —— 没有看门狗就是静默卡死。取值依据: 实测同一丢包前置上
-/// 该响应耗时 13.5 s / 4.3 s (2026-11-26 诊断), 取 60 s 留 4.4 倍余量;
-/// 误判代价 = 用户被迫重登且本进程不自动恢复, 故宁可偏长。
+/// 柜台不回 `OnRspSettlementInfoConfirm` 时状态机会停在 `Confirming` (7/10); 本进程不自动
+/// 重试登录链, 但有本看门狗收口 (超时后重发一次, 见 kSettlementConfirmMaxAttempts)。
+/// 取值依据: 实测同一丢包前置上该响应耗时 13.5 s / 4.3 s (2026-11-26 诊断), 取 60 s 留 4.4 倍
+/// 余量; 但 2026-12-11 现场实测有 75–199 秒的迟到成功响应 —— 单看门狗必然误判, 因此超时后
+/// 重发一次 (重发同样接受同一会话代际 + 同一会话交易日的成功响应, #790)。
 inline constexpr std::chrono::seconds kSettlementConfirmTimeout{60};
 
-/// 结算单确认失败的通知正文 (纯构造便于断言, #488 / #496).
-/// @param code 段内原因码 (settlement_rejected / settlement_timeout; 决定前缀措辞)
+/// 结算单确认的最大尝试次数 (#790): 首次 + 超时后重发一次。两次尝试均无响应才继续登录,
+/// 并在状态帧上置「结算单未确认」标记 (不再把超时当失败态)。
+inline constexpr int kSettlementConfirmMaxAttempts = 2;
+
+/// 结算单确认失败的通知正文 (纯构造便于断言, #488 / #496 / #790).
+///
+/// #790 起本出口只剩**柜台明确拒绝 / 发送被拒**一条路径 (均归 `settlement_rejected`):
+/// 看门狗超时不再进失败态 (先重发一次, 两次皆无响应则继续登录并置 `settlement_unconfirmed`
+/// 标记), 因此不再有 `settlement_timeout` 文案分支。
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:结算单确认失败」/
-///   「60 秒内未收到柜台的结算单确认响应」)
+///   「发送结算单确认请求失败（ret=-1）」)
 /// @return 形如「结算单确认失败（<原因>），本进程不会自动重试该账户；请先登出再重新登录」;
 ///   reason 为空时不产出残缺括号
-std::string settlement_confirm_failed_message(TdFailureCode code, const std::string& reason);
+std::string settlement_confirm_failed_message(const std::string& reason);
 
 /// 合约加载失败的通知正文 (纯构造便于断言, #488 / #496).
 /// @param code 段内原因码 (instruments_rejected / instruments_timeout; 决定前缀措辞)
@@ -290,6 +334,12 @@ inline constexpr int kPositionQueryMaxRetries = 3;
 /// 基准持仓查询重试间隔 (ADR 0049 决策 3: 3 秒; 沿用旧版 DzTrader3 的节奏, 见 #413).
 inline constexpr std::chrono::milliseconds kPositionQueryRetryInterval{3000};
 
+/// 基准持仓查询的响应看门狗时长 (#790; 登录阶段 5 分钟, 与资金查询看门狗同量级).
+///
+/// 查询只在登录收尾链发起 (不存在 Ready 阶段的持仓查询), 5 分钟兜底柜台不回的情况。
+/// 超时按单次尝试失败处理, 计入重试预算; 预算用尽才转 `PositionQueryFailed`。
+inline constexpr std::chrono::minutes kPositionQueryTimeout{5};
+
 // ============================================================================
 // 登录收尾：结算单查询预算 (#739)
 // ============================================================================
@@ -311,11 +361,17 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 
 /// 基准持仓查询重试耗尽的通知正文 (纯构造便于断言).
 ///
-/// 只陈述事实 (「查询失败 + 账户未就绪 + 已重试几次」), **不承诺** UI 上不存在的操作:
-/// WebUI 目前没有 td 的连接/断开入口 (见 #409), 写「请登出后重新登录」等于让用户
-/// 去做一件界面上做不到的事 (与 login_failed_message 同一口径).
-/// @return 固定文案「持仓查询失败，账户未就绪（已重试 3 次）」(N = kPositionQueryMaxRetries)
-std::string position_query_failed_message();
+/// 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」, **不承诺** UI 上不存在的
+/// 操作 (WebUI 无 td 连接/断开入口, 见 #409)。#790 起该失败不再是「停在加载合约那一格」的
+/// 静默降级 —— 状态机停在 `PositionQueryFailed` 并写 `last_error`, 卡片由后者显示原因,
+/// 本通知只负责第一时间弹出。
+/// @param code 失败原因码 (决定前缀措辞: PositionTimeout → 「持仓查询超时」, 否则
+///   「持仓查询失败」)
+/// @param reason 失败场景的中文说明 (柜台原文 / 超时时长 / 「柜台未返回错误信息」等;
+///   为空时不产出残缺括号)
+/// @return 形如「持仓查询失败（柜台返回错误，错误码 3：…），本进程不会自动重试该账户；
+///   请先登出再重新登录」
+std::string position_query_failed_message(TdFailureCode code, const std::string& reason);
 
 // ============================================================================
 // 结算单原文拼接 (#739, 契约 td-data-sync §4 / td-status §2.2)

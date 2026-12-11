@@ -35,12 +35,14 @@ const char* td_failure_code_str(TdFailureCode code) {
             return "login_send_failed";
         case TdFailureCode::SettlementRejected:
             return "settlement_rejected";
-        case TdFailureCode::SettlementTimeout:
-            return "settlement_timeout";
         case TdFailureCode::InstrumentsRejected:
             return "instruments_rejected";
         case TdFailureCode::InstrumentsTimeout:
             return "instruments_timeout";
+        case TdFailureCode::PositionRejected:
+            return "position_rejected";
+        case TdFailureCode::PositionTimeout:
+            return "position_timeout";
     }
     return "unknown";
 }
@@ -62,6 +64,9 @@ std::optional<TdNotification> TdStateMachine::on_connect() {
     // 新连接/登录尝试被受理: 清空最近一次失败 (契约 td-status §2.5 清空时机).
     // 与 md 的 on_connect 同一口径 —— 前端据此撤下「上次失败」展示.
     status_.last_error.reset();
+    // #790: 「结算单未确认」是**本次会话**的降级标记, 新登录尝试开始时一并清空
+    // (契约 td-status §2.4), 否则上一会话的降级会被新会话冒名继承。
+    status_.settlement_unconfirmed = false;
     set_state(TdState::Connecting);
     return std::nullopt;
 }
@@ -220,6 +225,24 @@ std::optional<TdNotification> TdStateMachine::on_settlement_confirmed() {
                     magic_enum::enum_name(status_.state));
         return std::nullopt;
     }
+    // #790: 确认成功即撤下降级标记 —— 若本次会话曾重发后成功 (迟到响应被接受), 标记不应
+    // 残留到就绪 (契约 td-status §2.4)。
+    status_.settlement_unconfirmed = false;
+    set_state(TdState::LoadingInstruments);
+    return std::nullopt;
+}
+
+std::optional<TdNotification> TdStateMachine::on_settlement_unconfirmed() {
+    if (status_.state != TdState::Confirming) {
+        SPDLOG_WARN("settlement unconfirmed: unexpected state | state={}",
+                    magic_enum::enum_name(status_.state));
+        return std::nullopt;
+    }
+    // #790: 两次尝试均无响应 —— 不伪装成正常就绪, 也不进失败态:
+    // 置显式标记后照常继续登录链 (契约 td-status §2.2/§2.4)。
+    // 不写 last_error: 那是「上次失败」语义、且转 Ready 时会清空, 复用会让标记丢掉。
+    status_.settlement_unconfirmed = true;
+    SPDLOG_WARN("settlement unconfirmed, continuing login");
     set_state(TdState::LoadingInstruments);
     return std::nullopt;
 }
@@ -292,6 +315,27 @@ std::optional<TdNotification> TdStateMachine::on_instruments_load_failed(TdFailu
         .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "合约加载失败"};
 }
 
+std::optional<TdNotification> TdStateMachine::on_position_query_failed(TdFailureCode code,
+                                                                       const std::string& message,
+                                                                       int error_id) {
+    if (status_.state != TdState::LoadingInstruments) {
+        SPDLOG_WARN("position query failed: unexpected state | state={}",
+                    magic_enum::enum_name(status_.state));
+        return std::nullopt;
+    }
+    // #790: 登录收尾的持仓基准查询失败 (重试预算用尽) 是**真正的失败态**, 不再停在
+    // LoadingInstruments (8/10) 这个「看起来还在初始化」的正常中间态:
+    // 停在 PositionQueryFailed (同为 8/10, 该段没有独立进度格), 写 last_error 供卡片回看。
+    set_last_error(code, message, error_id);
+    set_state(TdState::PositionQueryFailed);
+    SPDLOG_ERROR("position query failed | code={} error_id={}", td_failure_code_str(code),
+                 error_id);
+    // message 保留通用文案: AccountSession 侧改用 position_query_failed_message() 构造
+    // 带场景的正文, 只取本结构的 level/popup (与其余失败态同形态)。
+    return TdNotification{
+        .level = DZ_NOTIFY_ERROR, .popup = /*popup=*/true, .message = "持仓查询失败"};
+}
+
 void TdStateMachine::set_state(TdState new_state) {
     auto old_state = status_.state;
     if (old_state == new_state) {
@@ -304,8 +348,8 @@ void TdStateMachine::set_state(TdState new_state) {
 
     // progress_max=10: Idle=0, Connecting/Disconnected=1, Connected=2,
     // Authenticating/AuthFailed=3, Authenticated=4, LoggingIn/LoginFailed=5, LoggedIn=6,
-    // Confirming/SettlementConfirmFailed=7, LoadingInstruments/InstrumentsLoadFailed=8,
-    // QueryingSettlement=9, Ready=10
+    // Confirming/SettlementConfirmFailed=7, LoadingInstruments/InstrumentsLoadFailed/
+    // PositionQueryFailed=8, QueryingSettlement=9, Ready=10
     // 失败态取**它停住的那一段**的数值 (ADR 0059 决策 1): 不回退到上一段, 也不占用端点.
     // 进度必须**单调前进**: 前端把中间态 `current` 回退当作「会话尝试被主动中止」并清登录
     // pending (composable/sessionProgress.ts), 因此 9 只能排在 8 之后 —— 结算单查询放在
@@ -319,6 +363,9 @@ void TdStateMachine::set_state(TdState new_state) {
             status_.login_time.clear();
             status_.ext.sys_version.clear();
             status_.date.clear();
+            // #790: 进入 Idle = 会话结束, 「结算单未确认」只描述当前会话的降级运行状态,
+            // 不跨会话保留 (与 last_error 的保留语义刻意不同, 契约 td-status §2.4)。
+            status_.settlement_unconfirmed = false;
             break;
         case TdState::Connecting:
             status_.progress_desc = "前置连接...";
@@ -396,6 +443,14 @@ void TdStateMachine::set_state(TdState new_state) {
             status_.progress_max = 10;
             status_.progress_current = 8;
             break;
+        case TdState::PositionQueryFailed:
+            // #790: 与 LoadingInstruments 同格 (8/10) —— 持仓基准查询是合约加载完成后的
+            // 登录收尾查询段, 没有独立进度格; 停在既有格, 不回退、也不前进到结算单查询。
+            status_.progress_desc = "持仓查询失败";
+            status_.progress_min = 0;
+            status_.progress_max = 10;
+            status_.progress_current = 8;
+            break;
         case TdState::QueryingSettlement:
             // #739: 登录收尾的结算单查询段 (9/10). 与其它段不同, 它**没有失败态**:
             // 失败不改变进度文案, 只记 WARN + popup=false 通知后照常转 Ready.
@@ -436,6 +491,7 @@ DzAccountState account_state_of(TdState state) noexcept {
         case TdState::SettlementConfirmFailed:  // 失败态属会话未就绪
         case TdState::LoadingInstruments:
         case TdState::InstrumentsLoadFailed:  // 失败态属会话未就绪
+        case TdState::PositionQueryFailed:    // 失败态属会话未就绪
         case TdState::QueryingSettlement:     // 登录收尾查询段仍属会话未就绪
             return DZ_ACCOUNT_LOGGING_IN;
         case TdState::Ready:

@@ -234,6 +234,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 10,
+      settlement_unconfirmed: false,
       last_error: null,
       ext: {},
     })
@@ -273,6 +274,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 3,
+      settlement_unconfirmed: false,
       last_error: {
         code: 'auth_rejected', message: 'CTP:用户认证失败', error_id: 3, timestamp: 1_700_000_000,
       },
@@ -308,6 +310,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 3,
+      settlement_unconfirmed: false,
       last_error: { code: 'auth_timeout', message: '', error_id: 0, timestamp: 0 },
       ext: {},
     })
@@ -337,6 +340,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 5,
+      settlement_unconfirmed: false,
       last_error: {
         code: 'login_rejected', message: 'CTP:用户密码错误', error_id: 3, timestamp: 1_700_000_000,
       },
@@ -369,8 +373,9 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 7,
+      settlement_unconfirmed: false,
       last_error: {
-        code: 'settlement_timeout', message: '', error_id: 0, timestamp: 1_700_000_000,
+        code: 'settlement_rejected', message: '', error_id: 3, timestamp: 1_700_000_000,
       },
       ext: {},
     })
@@ -386,8 +391,8 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
     const failed = row.find('[data-test="td-last-error-account_001"]')
     expect(failed.exists()).toBe(true)
     // message 为空 -> 按 code 兜底中文, 绝不展示机器码
-    expect(failed.text()).toMatch(/^上次失败：结算单确认超时（60 秒内未收到响应）（\d{2}:\d{2}:\d{2}）$/)
-    expect(row.text()).not.toContain('settlement_timeout')
+    expect(failed.text()).toMatch(/^上次失败：结算单确认被拒（\d{2}:\d{2}:\d{2}）$/)
+    expect(row.text()).not.toContain('settlement_rejected')
   })
 
   it('合约加载失败停在 8/10：不显示「已登录」；次级行 + 原因行照常展示', async () => {
@@ -402,6 +407,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 8,
+      settlement_unconfirmed: false,
       last_error: {
         code: 'instruments_rejected', message: '柜台拒绝，错误码 7：CTP:未到合约加载时段',
         error_id: 7, timestamp: 1_700_000_000,
@@ -437,6 +443,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 0,
+      settlement_unconfirmed: false,
       last_error: { code: 'connect_timeout', message: '', error_id: 0, timestamp: 1_700_000_000 },
       ext: {},
     })
@@ -468,6 +475,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 5,
+      settlement_unconfirmed: false,
       last_error: {
         code: 'login_rejected', message: '柜台未返回错误信息', error_id: -1, timestamp: 1_700_000_000,
       },
@@ -494,12 +502,95 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
       progress_min: 0,
       progress_max: 10,
       progress_current: 10,
+      settlement_unconfirmed: false,
       last_error: null,
       ext: {},
     })
     const { wrapper } = mountCard(store)
 
     expect(wrapper.find('[data-test="td-last-error-account_001"]').exists()).toBe(false)
+  })
+
+  // ===== #790：本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）=====
+  // 两次结算确认尝试均无响应后继续登录链：会话能运行、下单可能被柜台拒绝。它既不是
+  // 失败态（无失败徽章），也不复用「上次失败」行（那是历史原因，两者可同时存在）。
+
+  it('settlement_unconfirmed=true 时卡片显示「结算单未确认」并给出风险说明', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    store.applyTdStatus('account_001', {
+      account_id: 'account_001',
+      state: 'Ready',
+      date: '20260808',
+      login_time: '2026-08-08 08:45:32',
+      progress_desc: '就绪',
+      progress_min: 0,
+      progress_max: 10,
+      progress_current: 10,
+      settlement_unconfirmed: true,
+      last_error: null,
+      ext: {},
+    })
+    useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 10, desc: '就绪' })
+    const { wrapper } = mountCard(store)
+
+    const row = wrapper.find('[data-test="td-account-row-account_001"]')
+    const marker = row.find('[data-test="td-settlement-unconfirmed-account_001"]')
+    expect(marker.exists()).toBe(true)
+    expect(marker.text()).toBe('结算单未确认')
+    expect(marker.attributes('title')).toContain('下单可能被拒')
+    // 它是会话降级标记，不是失败态：徽章仍是「已登录」，失败徽章不出现
+    expect(row.find('[data-test="td-account-state"]').classes()).toContain('ds-status--done')
+    expect(row.find('[data-test="td-account-state"]').classes()).not.toContain('ds-status--failed')
+    expect(row.find('[data-test="td-last-error-account_001"]').exists()).toBe(false)
+  })
+
+  it('settlement_unconfirmed=false 时不显示「结算单未确认」', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    store.applyTdStatus('account_001', {
+      account_id: 'account_001',
+      state: 'Ready',
+      date: '20260808',
+      login_time: '2026-08-08 08:45:32',
+      progress_desc: '就绪',
+      progress_min: 0,
+      progress_max: 10,
+      progress_current: 10,
+      settlement_unconfirmed: false,
+      last_error: null,
+      ext: {},
+    })
+    const { wrapper } = mountCard(store)
+
+    expect(wrapper.find('[data-test="td-settlement-unconfirmed-account_001"]').exists()).toBe(false)
+  })
+
+  it('未确认标记与「上次失败」是两行独立信息（同时存在时不互相顶掉）', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    store.applyTdStatus('account_001', {
+      account_id: 'account_001',
+      state: 'PositionQueryFailed',
+      date: '20260808',
+      login_time: '2026-08-08 08:45:32',
+      progress_desc: '持仓查询失败',
+      progress_min: 0,
+      progress_max: 10,
+      progress_current: 8,
+      settlement_unconfirmed: true,
+      last_error: {
+        code: 'position_rejected', message: '', error_id: 7, timestamp: 1_700_000_000,
+      },
+      ext: {},
+    })
+    useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 8, desc: '持仓查询失败' })
+    const { wrapper } = mountCard(store)
+
+    const row = wrapper.find('[data-test="td-account-row-account_001"]')
+    expect(row.find('[data-test="td-settlement-unconfirmed-account_001"]').text()).toBe('结算单未确认')
+    const failed = row.find('[data-test="td-last-error-account_001"]')
+    expect(failed.exists()).toBe(true)
+    expect(failed.text()).toContain('上次失败：持仓查询失败')
+    // 失败态徽章同时成立：三个结论各说各的，不与标记混成一行
+    expect(row.find('[data-test="td-account-state"]').classes()).toContain('ds-status--failed')
   })
 })
 
@@ -586,6 +677,7 @@ describe('TdInterfaceCard · 接口非 Running（ADR 0053 / 契约 rest §4）',
       progress_min: 0,
       progress_max: 10,
       progress_current: 5,
+      settlement_unconfirmed: false,
       last_error: { code: 'login_rejected', message: 'CTP:用户密码错误', error_id: 3, timestamp: 1_700_000_000 },
       ext: {},
     })
@@ -844,6 +936,7 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
       progress_min: 0,
       progress_max: 10,
       progress_current: 10,
+      settlement_unconfirmed: false,
       last_error: null,
       ext: {},
     })

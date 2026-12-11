@@ -71,6 +71,8 @@ function status(overrides: Partial<TdStatusPayload> = {}): TdStatusPayload {
     // 显式收口：`Partial<TdStatusPayload>` 的 last_error 是可选，展开后会带 undefined，
     // 而线上契约恒为 `TdLastError | null`（契约 td-status §2.5：缺键与 null 同义）。
     last_error: overrides.last_error ?? null,
+    // #790：settlement_unconfirmed 是 required 字段（契约 td-status §2.1），默认正常
+    settlement_unconfirmed: overrides.settlement_unconfirmed ?? false,
   }
 }
 

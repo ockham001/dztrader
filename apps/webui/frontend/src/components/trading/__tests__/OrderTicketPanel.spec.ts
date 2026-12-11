@@ -103,6 +103,8 @@ function statusPayload(accountId: string, state: TdStatusPayload['state']): TdSt
     progress_max: 10,
     progress_current: state === 'Ready' ? 10 : 0,
     last_error: null,
+    // #790：settlement_unconfirmed 是 required 字段（契约 td-status §2.1），测试恒为正常
+    settlement_unconfirmed: false,
     ext: {},
   }
 }

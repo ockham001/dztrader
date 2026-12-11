@@ -215,7 +215,7 @@ export function tdInterfaceType(gateway: string): string {
   return underscore < 0 ? tail : tail.slice(0, underscore)
 }
 
-/** 细状态展示文案（契约 td-status §2.2 十六态；未知值原样显示，不吞掉事实） */
+/** 细状态展示文案（契约 td-status §2.2 十七态；未知值原样显示，不吞掉事实） */
 const TD_STATE_TEXT: Record<TdState, string> = {
   Idle: '未启动',
   Connecting: '连接中',
@@ -230,6 +230,7 @@ const TD_STATE_TEXT: Record<TdState, string> = {
   SettlementConfirmFailed: '结算单确认失败',
   LoadingInstruments: '加载合约',
   InstrumentsLoadFailed: '合约加载失败',
+  PositionQueryFailed: '持仓查询失败',
   QueryingSettlement: '查询结算单',
   Ready: '就绪',
   Disconnected: '连接断开',
@@ -247,7 +248,7 @@ export function tdStateText(state: TdState | string | null | undefined): string 
  * 转换只发生在 {@link parseTdLastError}，组件不接触后端字段形状。
  */
 export interface TdLastErrorView {
-  code: string // connect_timeout | auth_rejected | auth_timeout | login_rejected | login_timeout | login_parse_error | day_load_failed | login_send_failed | settlement_rejected | settlement_timeout | instruments_rejected | instruments_timeout（未知码也保留原文，仅用于映射兜底）
+  code: string // connect_timeout | auth_rejected | auth_timeout | login_rejected | login_timeout | login_parse_error | day_load_failed | login_send_failed | settlement_rejected | instruments_rejected | instruments_timeout | position_rejected | position_timeout（未知码也保留原文，仅用于映射兜底）
   message: string // 中文用户可读原因；空串 = 无详情，展示时按 code 映射固定文案
   errorId: number // CTP ErrorID；仅 *_rejected 非 0
   timestamp: number // 失败发生时间，Unix 秒
@@ -290,9 +291,10 @@ const TD_LAST_ERROR_TEXT: Record<string, string> = {
   day_load_failed: '当日订单/成交基准装载失败',
   login_send_failed: '登录请求发送失败',
   settlement_rejected: '结算单确认被拒',
-  settlement_timeout: '结算单确认超时（60 秒内未收到响应）',
   instruments_rejected: '合约加载被拒',
   instruments_timeout: '合约加载超时（5 分钟内未收到最后一批响应）',
+  position_rejected: '持仓查询失败',
+  position_timeout: '持仓查询超时',
 }
 
 export function tdLastErrorText(e: TdLastErrorView | null): string {
@@ -331,10 +333,17 @@ export interface TdAccountRow {
    * null = 无未清空的失败（含镜像未到达、字段非法）。
    */
   lastError: TdLastErrorView | null
+  /**
+   * 本会话「结算单未确认」降级标记（#790，契约 td-status §2.1/§2.4，从
+   * `status.settlement_unconfirmed` 派生）：true = 两次结算单确认尝试均无响应后
+   * 继续登录链降级运行，下单可能被柜台拒绝。它是**会话状态**，与 `lastError`
+   * 的「上次失败」独立——两者可以同时存在，组件不得把二者混成一行。
+   */
+  settlementUnconfirmed: boolean
   /** 进度（契约 progress；账户级 `instance_id` = 账户 ID）；未到达为 null */
   progress: ProgressView | null
   /**
-   * 是否处于失败态（#509 状态列的唯一结论）：细状态是四个登录链失败态之一。
+   * 是否处于失败态（#509 状态列的唯一结论）：细状态是五个登录链失败态之一。
    * 判定实现见 `composables/tdAccountSession.isTdFailureState`（交易账户页与仪表盘共用）。
    * **不看 `last_error`**：`connect_timeout` 也写 `last_error` 但账户回 `Idle`（契约 td-status §2.2），
    * 登出也不清 `last_error`——拿它当失败判据会把「未登录」永久说成「失败」。
@@ -573,6 +582,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       config: null,
       status: null,
       lastError: null,
+      settlementUnconfirmed: false,
       progress: null,
       isFailed: false,
       gatewayRunning: isGatewayRunning(gateway),
@@ -619,7 +629,10 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       // 失败原因随状态帧全量到达（契约 td-status §2.5）：按 code 采纳、逐字段防御回落，
       // null = 无未清空失败。解析只在这一处，组件不接触后端字段形状。
       row.lastError = parseTdLastError(status.last_error)
-      // 状态列的失败结论（#509）：只有四个登录链失败态算失败（connect_timeout 不算，
+      // 「结算单未确认」降级标记随状态帧全量到达（#790，契约 td-status §2.1/§2.4）：
+      // 布尔字段，缺省/非 true 一律 false（不猜、不让旧标记残留——帧恒为全量）。
+      row.settlementUnconfirmed = status.settlement_unconfirmed === true
+      // 状态列的失败结论（#509）：只有五个登录链失败态算失败（connect_timeout 不算，
       // 它没有失败态、账户回 Idle，契约 td-status §2.2）
       row.isFailed = isTdFailureState(status.state)
     }
@@ -1346,7 +1359,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     // payload 冗余携带 account_id 供消费方定位与自校验（契约 td-status §3）：与帧头不一致
     // 说明来源错乱，按非法帧丢弃，避免把 A 账户的状态挂到 B 账户行上。
     if (payload.account_id !== instanceId) return
-    // state 是契约 td-status §2.2 的 16 态枚举名；运行时不可信，非字符串/空串的帧丢弃
+    // state 是契约 td-status §2.2 的 17 态枚举名；运行时不可信，非字符串/空串的帧丢弃
     //（类型声明已收窄为 TdState，因此先转 unknown 再判，避免与类型系统打架）
     const rawState: unknown = payload.state
     if (typeof rawState !== 'string' || rawState === '') return

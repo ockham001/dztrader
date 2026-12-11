@@ -268,10 +268,28 @@ const fundStatusById = computed<Map<string, TdAccountStatusView>>(() => {
   return byId
 })
 
-/** 资金行 + 登录态：模板一处取全（`cells[1]` = StatusIndicator，刷新按钮仍走 online_accounts） */
+/**
+ * 「结算单未确认」降级标记按账户（#790，契约 td-status §2.1/§2.4）：取 `tdAccounts` 行镜像的
+ * 派生字段 `settlementUnconfirmed`（会话级降级，不是失败态）。资金行只按 id 取布尔，
+ * 不深挖状态帧形状。
+ */
+const fundSettlementUnconfirmedById = computed<Set<string>>(() => {
+  const ids = new Set<string>()
+  for (const row of tdAccountsStore.rows) {
+    if (row.settlementUnconfirmed) ids.add(row.account_id)
+  }
+  return ids
+})
+
+/**
+ * 资金行 + 登录态：模板一处取全（`cells[1]` = StatusIndicator，刷新按钮仍走 online_accounts）。
+ * `settlementUnconfirmed` 是本会话「结算单未确认」降级标记（#790，契约 td-status §2.1/§2.4），
+ * 与失败徽章独立——别把两者混成同一格结论。
+ */
 const fundRowsView = computed(() => fundsStore.rows.map(row => ({
   ...row,
   login: fundStatusById.value.get(row.account_id) ?? TD_ACCOUNT_STATUS_NO_DATA,
+  settlementUnconfirmed: fundSettlementUnconfirmedById.value.has(row.account_id),
 })))
 
 // === 交易面板空态状态机（#358，契约 webui-ws §5 第 13 条；#736 增「无在线账户」态）===
@@ -1033,6 +1051,14 @@ onUnmounted(() => {
                         done-text="已登录"
                         data-test="fund-status"
                       />
+                      <!-- #790：本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）——
+                           两次结算确认尝试均无响应后继续登录链，会话照常可用但下单可能被拒。
+                           与失败徽章独立：两者可同时出现，不能合成一个结论。 -->
+                      <div
+                        v-if="row.settlementUnconfirmed"
+                        class="dashboard-fund-settlement-warn"
+                        data-test="fund-settlement-unconfirmed"
+                      >结算单未确认</div>
                     </td>
                     <td class="cell-num">{{ formatTdMoney(row.balance) }}</td>
                     <td class="cell-num">{{ formatTdMoney(row.available) }}</td>
@@ -1329,3 +1355,12 @@ onUnmounted(() => {
       </div>
     </div>
 </template>
+
+<style scoped>
+/* 资金行「结算单未确认」降级标记（#790）：warning 语义色，与失败徽章（error 语义）区分 */
+.dashboard-fund-settlement-warn {
+  margin-top: var(--spacer-2);
+  font-size: var(--body-xs-font-size);
+  color: var(--status-warning-default);
+}
+</style>

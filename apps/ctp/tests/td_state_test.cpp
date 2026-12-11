@@ -11,6 +11,27 @@ protected:
     TdStateMachine sm;
 };
 
+namespace {
+
+/// 正常登录链推进到 Confirming (7/10, 已写登录信息), 供 #790 结算未确认用例复用。
+void drive_to_confirming(TdStateMachine& sm) {
+    sm.on_connect();
+    sm.on_front_connected();
+    sm.on_req_authenticate();
+    sm.on_authenticate_success();
+    sm.on_req_login();
+    sm.on_login_success("v", "20260726", "09:00:00");
+    sm.on_req_settlement_confirm();
+}
+
+/// 正常登录链推进到 LoadingInstruments (8/10), 供 #790 持仓查询失败用例复用。
+void drive_to_loading_instruments(TdStateMachine& sm) {
+    drive_to_confirming(sm);
+    sm.on_settlement_confirmed();
+}
+
+}  // namespace
+
 // --- 初始状态 ---
 
 TEST_F(TdStateMachineTest, InitialStateIsIdle) {
@@ -352,6 +373,80 @@ TEST_F(TdStateMachineTest, InstrumentsLoadFailedFromNonLoadingRejected) {
     EXPECT_FALSE(sm.status().last_error.has_value()) << "a rejected transfer must not record";
 }
 
+// --- 持仓基准查询失败: 停在 8/10 失败态 (#790 / ADR 0049 决策 3) ---
+
+TEST_F(TdStateMachineTest, PositionQueryFailedStopsAtFailedStage) {
+    drive_to_loading_instruments(sm);
+    ASSERT_EQ(sm.status().progress_current, 8) << "premise: LoadingInstruments is 8/10";
+
+    const auto notif = sm.on_position_query_failed(TdFailureCode::PositionRejected,
+                                                   "柜台返回错误，错误码 3：查询不可用", 3);
+
+    // 停在失败阶段: 与 LoadingInstruments 同格 (8/10), 不回退也不前进到结算单查询 (9/10)。
+    EXPECT_EQ(sm.state(), TdState::PositionQueryFailed);
+    EXPECT_EQ(sm.status().progress_current, 8);
+    EXPECT_EQ(sm.status().progress_desc, "持仓查询失败");
+    // 失败态不占端点 (ADR 0059 决策 1)
+    EXPECT_LT(sm.status().progress_current, sm.status().progress_max);
+    EXPECT_GT(sm.status().progress_current, sm.status().progress_min);
+    ASSERT_TRUE(notif.has_value());
+    EXPECT_EQ(notif->level, DZ_NOTIFY_ERROR);
+    EXPECT_TRUE(notif->popup);
+    EXPECT_EQ(notif->message, "持仓查询失败");
+    // 段内原因写入 last_error (契约 td-status §2.5)
+    ASSERT_TRUE(sm.status().last_error.has_value());
+    EXPECT_EQ(sm.status().last_error->code, "position_rejected");
+    EXPECT_EQ(sm.status().last_error->message, "柜台返回错误，错误码 3：查询不可用");
+    EXPECT_EQ(sm.status().last_error->error_id, 3);
+    EXPECT_GT(sm.status().last_error->timestamp, 0);
+    // 失败态不移除登录信息 (会话仍有效), 也不把结算未确认标记误置位
+    EXPECT_EQ(sm.status().date, "20260726");
+    EXPECT_EQ(sm.status().login_time, "09:00:00");
+    EXPECT_FALSE(sm.status().settlement_unconfirmed);
+}
+
+TEST_F(TdStateMachineTest, PositionQueryTimeoutWritesSameFailurePathAsRejection) {
+    // 超时与柜台拒绝同等对待 (ADR 0059 决策 5): 同一失败态、同一 last_error 写入,
+    // 只靠 code 区分。
+    drive_to_loading_instruments(sm);
+    sm.on_position_query_failed(TdFailureCode::PositionTimeout, "", 0);
+    EXPECT_EQ(sm.state(), TdState::PositionQueryFailed);
+    ASSERT_TRUE(sm.status().last_error.has_value());
+    EXPECT_EQ(sm.status().last_error->code, "position_timeout");
+    EXPECT_EQ(sm.status().last_error->message, "");  // 空串 = 无详情, 前端按 code 兜底
+    EXPECT_EQ(sm.status().last_error->error_id, 0) << "a timeout has no CTP error id";
+    EXPECT_EQ(sm.status().progress_current, 8);
+    EXPECT_EQ(sm.status().progress_desc, "持仓查询失败");
+}
+
+TEST_F(TdStateMachineTest, PositionQueryFailedFromNonLoadingRejected) {
+    // Idle: 拒绝 —— 不转移、不写 last_error、不推通知
+    EXPECT_FALSE(
+        sm.on_position_query_failed(TdFailureCode::PositionRejected, "err", 1).has_value());
+    EXPECT_EQ(sm.state(), TdState::Idle);
+    EXPECT_FALSE(sm.status().last_error.has_value()) << "a rejected transfer writes nothing";
+
+    // Confirming (登录链上另一个非 LoadingInstruments 中间态) 同样拒绝
+    drive_to_confirming(sm);
+    ASSERT_EQ(sm.state(), TdState::Confirming);
+    EXPECT_FALSE(
+        sm.on_position_query_failed(TdFailureCode::PositionRejected, "err", 1).has_value());
+    EXPECT_EQ(sm.state(), TdState::Confirming);
+    EXPECT_EQ(sm.status().progress_current, 7);
+    EXPECT_FALSE(sm.status().last_error.has_value());
+}
+
+TEST_F(TdStateMachineTest, PositionQueryFailedDoesNotAutoRecover) {
+    // 失败态不自动恢复 (ADR 0049 决策 3 / ADR 0059): 后续登录收尾步骤不得把它推进过去。
+    drive_to_loading_instruments(sm);
+    sm.on_position_query_failed(TdFailureCode::PositionTimeout, "", 0);
+    ASSERT_EQ(sm.state(), TdState::PositionQueryFailed);
+    EXPECT_FALSE(sm.on_req_settlement_query().has_value())
+        << "a failed position query must not advance to the settlement query step";
+    EXPECT_EQ(sm.state(), TdState::PositionQueryFailed);
+    EXPECT_EQ(sm.status().progress_current, 8);
+}
+
 // --- 结算单确认失败: 停在失败阶段 (#496 / ADR 0059 决策 1) ---
 
 TEST_F(TdStateMachineTest, SettlementConfirmFailedStopsAtFailedStage) {
@@ -383,22 +478,6 @@ TEST_F(TdStateMachineTest, SettlementConfirmFailedStopsAtFailedStage) {
     EXPECT_EQ(sm.status().login_time, "09:00:00");
 }
 
-TEST_F(TdStateMachineTest, SettlementConfirmTimeoutStopsAtFailedStage) {
-    sm.on_connect();
-    sm.on_front_connected();
-    sm.on_req_authenticate();
-    sm.on_authenticate_success();
-    sm.on_req_login();
-    sm.on_login_success("v", "20260726", "09:00:00");
-    sm.on_req_settlement_confirm();
-    sm.on_settlement_confirm_failed(TdFailureCode::SettlementTimeout, "", 0);
-    EXPECT_EQ(sm.state(), TdState::SettlementConfirmFailed);
-    ASSERT_TRUE(sm.status().last_error.has_value());
-    EXPECT_EQ(sm.status().last_error->code, "settlement_timeout");
-    EXPECT_EQ(sm.status().progress_current, 7);
-    EXPECT_EQ(sm.status().progress_desc, "结算单确认失败");
-}
-
 TEST_F(TdStateMachineTest, SettlementConfirmFailedFromNonConfirmingRejected) {
     sm.on_connect();
     sm.on_front_connected();
@@ -417,6 +496,117 @@ TEST_F(TdStateMachineTest, SettlementConfirmFailedFromNonConfirmingRejected) {
     EXPECT_FALSE(
         idle_sm.on_settlement_confirm_failed(TdFailureCode::SettlementRejected, "err").has_value());
     EXPECT_EQ(idle_sm.state(), TdState::Idle);
+}
+
+// --- 结算单未确认: 继续登录并置降级标记 (#790 / 契约 td-status §2.2/§2.4) ---
+//
+// #790 起结算确认超时**不再进失败态、也不写 last_error**: 第一次超时重发一次, 两次皆无
+// 响应时置 settlement_unconfirmed 标记后照常继续登录链。失败态只由柜台明确拒绝覆盖。
+
+TEST_F(TdStateMachineTest, SettlementUnconfirmedContinuesLoginWithMarker) {
+    drive_to_confirming(sm);
+    ASSERT_EQ(sm.state(), TdState::Confirming);
+    ASSERT_EQ(sm.status().progress_current, 7);
+    ASSERT_FALSE(sm.status().settlement_unconfirmed) << "premise: fresh session starts clear";
+
+    const auto notif = sm.on_settlement_unconfirmed();
+
+    // 不是失败: 不推通知、不写 last_error, 照常进合约加载段 (8/10)
+    EXPECT_FALSE(notif.has_value()) << "unconfirmed is a degraded success, not a failure";
+    EXPECT_EQ(sm.state(), TdState::LoadingInstruments);
+    EXPECT_EQ(sm.status().progress_current, 8);
+    EXPECT_EQ(sm.status().progress_desc, "加载合约...");
+    EXPECT_TRUE(sm.status().settlement_unconfirmed)
+        << "operators must see that this session runs with an unconfirmed settlement";
+    EXPECT_FALSE(sm.status().last_error.has_value())
+        << "the marker is not a failure reason; reusing last_error would be cleared on Ready";
+    // 登录信息保留: 会话仍有效, 只是结算确认这一步没有回音
+    EXPECT_EQ(sm.status().date, "20260726");
+    EXPECT_EQ(sm.status().login_time, "09:00:00");
+    // 标记进 RTN_TD_STATUS 顶层 (NLOHMANN 宏路径), 不是 ext
+    const nlohmann::json j = sm.status();
+    EXPECT_TRUE(j["settlement_unconfirmed"].get<bool>());
+    EXPECT_FALSE(j["ext"].contains("settlement_unconfirmed"));
+}
+
+TEST_F(TdStateMachineTest, SettlementUnconfirmedSurvivesUntilReady) {
+    // 标记必须能活到 Ready: 「可以交易, 但本次会话的结算确认没有回音」正是要展示给运维的
+    // 状态。与 last_error 分开的理由也在这里 —— last_error 转 Ready 时被清空 (契约 §2.5),
+    // 复用它会让降级标记在账户就绪那一刻消失。
+    drive_to_confirming(sm);
+    sm.on_settlement_unconfirmed();
+    sm.on_req_settlement_query();
+    ASSERT_EQ(sm.state(), TdState::QueryingSettlement);
+    ASSERT_TRUE(sm.status().settlement_unconfirmed) << "premise: still set mid-chain";
+
+    sm.on_settlement_query_done();
+    ASSERT_EQ(sm.state(), TdState::Ready);
+    EXPECT_TRUE(sm.status().settlement_unconfirmed)
+        << "a Ready account must still advertise the degraded settlement confirmation";
+    EXPECT_FALSE(sm.status().last_error.has_value()) << "premise: last_error is cleared on Ready";
+    // 降级不等于不可交易: 三态聚合仍是 Ready (运维从标记看风险, 策略侧照常可用)
+    EXPECT_EQ(account_state_of(sm.state()), DZ_ACCOUNT_READY);
+}
+
+TEST_F(TdStateMachineTest, SettlementUnconfirmedRejectedOutsideConfirming) {
+    // Idle: 拒绝 —— 不转移、不置标记
+    EXPECT_FALSE(sm.on_settlement_unconfirmed().has_value());
+    EXPECT_EQ(sm.state(), TdState::Idle);
+    EXPECT_FALSE(sm.status().settlement_unconfirmed);
+
+    // LoadingInstruments (正常中间态): 也拒绝, 只允许从 Confirming 出链
+    drive_to_loading_instruments(sm);
+    ASSERT_EQ(sm.state(), TdState::LoadingInstruments);
+    EXPECT_FALSE(sm.on_settlement_unconfirmed().has_value());
+    EXPECT_EQ(sm.state(), TdState::LoadingInstruments);
+    EXPECT_EQ(sm.status().progress_current, 8);
+    EXPECT_FALSE(sm.status().settlement_unconfirmed);
+}
+
+TEST_F(TdStateMachineTest, SettlementUnconfirmedClearedOnEnteringIdle) {
+    drive_to_confirming(sm);
+    sm.on_settlement_unconfirmed();
+    ASSERT_TRUE(sm.status().settlement_unconfirmed);
+
+    sm.on_disconnect();  // 进入 Idle = 会话结束
+
+    EXPECT_EQ(sm.state(), TdState::Idle);
+    EXPECT_FALSE(sm.status().settlement_unconfirmed)
+        << "the marker describes this session only; it must not leak into the next one";
+    // 与 last_error 的保留语义刻意不同: last_error 进 Idle 不清空 (ADR 0059 决策 6)
+    // 下一次登录尝试被受理 (on_connect) 时同样不继承标记 —— 这是第二道防线
+    // (经公开 API 进入 Idle 已清空, 单测无法单独隔离 on_connect 分支的赋值)。
+    sm.on_connect();
+    EXPECT_EQ(sm.state(), TdState::Connecting);
+    EXPECT_FALSE(sm.status().settlement_unconfirmed);
+}
+
+TEST_F(TdStateMachineTest, SettlementUnconfirmedClearedWhenConfirmSucceedsLater) {
+    // 断线重连后, 同一会话交易日内的迟到成功响应被接受时降级标记必须撤下 (契约 §2.4),
+    // 否则账户会带着「结算未确认」永久降级运行。
+    drive_to_confirming(sm);
+    sm.on_settlement_unconfirmed();
+    ASSERT_TRUE(sm.status().settlement_unconfirmed);
+    ASSERT_EQ(sm.state(), TdState::LoadingInstruments);
+
+    // 断线 (Disconnected 不清空标记: 它不是会话结束) → 重连 → 重新走登录链到 Confirming
+    sm.on_front_disconnected(0x1001);
+    ASSERT_EQ(sm.state(), TdState::Disconnected);
+    ASSERT_TRUE(sm.status().settlement_unconfirmed)
+        << "premise: only Idle clears the marker; a disconnect must keep it";
+    sm.on_front_connected();
+    sm.on_req_authenticate();
+    sm.on_authenticate_success();
+    sm.on_req_login();
+    sm.on_login_success("v", "20260726", "09:00:00");
+    sm.on_req_settlement_confirm();
+    ASSERT_EQ(sm.state(), TdState::Confirming);
+    ASSERT_TRUE(sm.status().settlement_unconfirmed) << "premise: still set before the success";
+
+    sm.on_settlement_confirmed();
+    EXPECT_EQ(sm.state(), TdState::LoadingInstruments);
+    EXPECT_FALSE(sm.status().settlement_unconfirmed)
+        << "a late but accepted confirm success must retract the degraded marker";
 }
 
 // --- 连接超时: 回 Idle, 不进失败态 (ADR 0059 决策 7 的例外) ---
@@ -731,7 +921,24 @@ TEST(AccountStateMapping, TripleStateAggregation) {
     EXPECT_EQ(account_state_of(TdState::SettlementConfirmFailed), DZ_ACCOUNT_LOGGING_IN);
     EXPECT_EQ(account_state_of(TdState::LoadingInstruments), DZ_ACCOUNT_LOGGING_IN);
     EXPECT_EQ(account_state_of(TdState::InstrumentsLoadFailed), DZ_ACCOUNT_LOGGING_IN);
+    EXPECT_EQ(account_state_of(TdState::PositionQueryFailed), DZ_ACCOUNT_LOGGING_IN);
+    EXPECT_EQ(account_state_of(TdState::QueryingSettlement), DZ_ACCOUNT_LOGGING_IN);
     EXPECT_EQ(account_state_of(TdState::Ready), DZ_ACCOUNT_READY);
+}
+
+/// #790: 枚举全集必须与聚合断言同步 —— 逐值断言不会因为「多了一个状态」而红,
+/// 只有计数 + 逐值循环能钉住漏映射 (account_state_of 的 switch 无 default 分支)。
+TEST(AccountStateMapping, EveryStateIsEnumerated) {
+    using namespace dztrader::ctp;
+    int mapped = 0;
+    for (const auto state : magic_enum::enum_values<TdState>()) {
+        const auto aggregated = account_state_of(state);
+        EXPECT_TRUE(aggregated == DZ_ACCOUNT_OFFLINE || aggregated == DZ_ACCOUNT_LOGGING_IN ||
+                    aggregated == DZ_ACCOUNT_READY)
+            << "unexpected aggregation for " << magic_enum::enum_name(state);
+        ++mapped;
+    }
+    EXPECT_EQ(mapped, 17) << "contract td-status §2.2 lists 17 states; keep them in sync";
 }
 
 // --- TdStatus JSON 形状（契约 td-status §2.1：通用层 + ext 分层）---
@@ -851,6 +1058,52 @@ TEST(TdStatusPayloadTest, LastErrorCarriesCodeMessageErrorIdAndTimestamp) {
     EXPECT_EQ(j["last_error"]["timestamp"], 1'700'000'000);
 }
 
+TEST(TdStatusPayloadTest, SettlementUnconfirmedIsTopLevelBooleanBothWays) {
+    using namespace dztrader::ctp;
+    // 契约 td-status §2.1: 标记是**通用层**字段, 在 payload 顶层 (不是 ext); 前端/运维按它
+    // 判断「本次会话降级运行」, 因此 true / false 两向都必须显式带出。
+    TdStatus status;
+    status.state = TdState::LoadingInstruments;
+    status.progress_current = 8;
+
+    const nlohmann::json confirmed = td_status_payload(status, UnknownEnumCounts{});
+    ASSERT_TRUE(confirmed.contains("settlement_unconfirmed"));
+    EXPECT_FALSE(confirmed["settlement_unconfirmed"].get<bool>());
+    EXPECT_FALSE(confirmed["ext"].contains("settlement_unconfirmed"))
+        << "a generic status field must not be smuggled under ext";
+
+    status.settlement_unconfirmed = true;
+    const nlohmann::json unconfirmed = td_status_payload(status, UnknownEnumCounts{});
+    ASSERT_TRUE(unconfirmed.contains("settlement_unconfirmed"));
+    EXPECT_TRUE(unconfirmed["settlement_unconfirmed"].get<bool>());
+}
+
+TEST(TdStatusPayloadTest, PositionFailureCodesSerializeToWireStrings) {
+    using namespace dztrader::ctp;
+    // 新码的线上字符串即协议 (契约 td-status §2.5): 从**状态机真实失败出口**到 payload 的
+    // 链路逐字校验 —— 手搓 TdLastError 会绕过 td_failure_code_str, 漏掉「枚举 → 字符串」映射。
+    struct Case {
+        TdFailureCode code;
+        const char* wire;
+        int error_id;
+    };
+    for (const Case& c : {Case{TdFailureCode::PositionRejected, "position_rejected", 3},
+                          Case{TdFailureCode::PositionTimeout, "position_timeout", 0}}) {
+        TdStateMachine sm;
+        drive_to_loading_instruments(sm);
+        sm.on_position_query_failed(c.code, "detail", c.error_id);
+        ASSERT_EQ(sm.state(), TdState::PositionQueryFailed);
+
+        const nlohmann::json j = td_status_payload(sm.status(), UnknownEnumCounts{});
+        ASSERT_TRUE(j["last_error"].is_object());
+        EXPECT_EQ(j["last_error"]["code"], c.wire);
+        EXPECT_EQ(j["last_error"]["error_id"], c.error_id);
+        EXPECT_EQ(j["state"], "PositionQueryFailed");
+        EXPECT_EQ(j["progress_current"], 8);
+        EXPECT_EQ(j["progress_desc"], "持仓查询失败");
+    }
+}
+
 TEST(TdStatusJsonTest, LastErrorIsSerializedWithStatus) {
     using namespace dztrader::ctp;
     // NLOHMANN 宏路径也要能带出 last_error（Payload 构造里 json = status 走这条）。
@@ -897,6 +1150,8 @@ TEST(TdStatusPayloadTest, PayloadForDoesNotMutateCallerStatus) {
 TEST(TdFailureCodeTest, CodeStringsMatchContract) {
     using namespace dztrader::ctp;
     // 线上码表（契约 td-status §2.5）：字符串即协议, 改名是破坏性变更。
+    // #790: settlement_timeout 已删除 —— 结算确认超时改为重发一次, 两次皆无响应时继续登录
+    // 并置 settlement_unconfirmed 标记 (不写 last_error), 该码不再可达。
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::ConnectTimeout)), "connect_timeout");
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::AuthRejected)), "auth_rejected");
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::AuthTimeout)), "auth_timeout");
@@ -909,24 +1164,26 @@ TEST(TdFailureCodeTest, CodeStringsMatchContract) {
               "login_send_failed");
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::SettlementRejected)),
               "settlement_rejected");
-    EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::SettlementTimeout)),
-              "settlement_timeout");
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::InstrumentsRejected)),
               "instruments_rejected");
     EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::InstrumentsTimeout)),
               "instruments_timeout");
+    EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::PositionRejected)),
+              "position_rejected");
+    EXPECT_EQ(std::string(td_failure_code_str(TdFailureCode::PositionTimeout)), "position_timeout");
 }
 
 TEST(TdFailureCodeTest, EveryCodeIsCoveredByTheContractTable) {
-    // 契约 td-status §2.5 码表是 12 项；枚举漏一个码或改名, 上面那条逐项断言会红,
-    // 但「新增枚举值却忘了补契约表」只有计数能钉住 —— 逐项断言不会因为多了一个值而失败。
+    // 契约 td-status §2.5 码表是 13 项 (#790: 删 settlement_timeout, 增 position_rejected /
+    // position_timeout)；枚举漏一个码或改名, 上面那条逐项断言会红, 但「新增枚举值却忘了
+    // 补契约表」只有计数能钉住 —— 逐项断言不会因为多了一个值而失败。
     int reachable = 0;
     for (const auto code : magic_enum::enum_values<TdFailureCode>()) {
         EXPECT_NE(std::string(td_failure_code_str(code)), "unknown")
             << "every enum value must have a wire string: " << magic_enum::enum_name(code);
         ++reachable;
     }
-    EXPECT_EQ(reachable, 12) << "contract td-status §2.5 lists 12 codes; keep them in sync";
+    EXPECT_EQ(reachable, 13) << "contract td-status §2.5 lists 13 codes; keep them in sync";
 }
 
 // ============================================================================
