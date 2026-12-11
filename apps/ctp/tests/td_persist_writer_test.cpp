@@ -492,6 +492,25 @@ TEST_F(TdPersistWriterTest, ExternalOrderUsesReservedStrategyId) {
               DZ_STRATEGY_ID_EXTERNAL);
 }
 
+// 成交落库补同一归一（#787）：帧构造先写保留值、落库再调用同一函数，因此落库侧是幂等的
+// （本用例覆盖「输入仍是空串」这一幂等边界；帧侧归一的用例在 session 级测试里）。
+// 历史已落库的空串行不迁移、不追改。
+TEST_F(TdPersistWriterTest, ExternalTradeUsesReservedStrategyId) {
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    TradeRecord record = make_trade("T901", 44);
+    record.is_external = 1;
+    record.base.strategy_id[0] = '\0';
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades WHERE trade_id='T901'"),
+              DZ_STRATEGY_ID_EXTERNAL);
+}
+
 TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
     PersistWriter writer(db_path_, "gateway_b", PersistRole::Trade);
     writer.open();

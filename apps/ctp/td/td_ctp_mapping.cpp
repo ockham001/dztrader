@@ -484,6 +484,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     r.base.time = parse_ctp_time(t.TradeTime);
 
     // ---- CTP 扩展字段 ----
+    r.is_external = 0;  // 留 0, AccountSession 按 OrderRefMap 是否有策略归属后填（#787 归一输入）
     // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
     {
         dztrader::Date d{trading_day};

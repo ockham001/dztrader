@@ -14,14 +14,6 @@ namespace dztrader::ctp {
 
 namespace {
 
-/// 外部单/手工单/同步单用保留策略标识表达（不再有 is_external 列；ADR 0041 §1）。
-std::string order_strategy_id(const OrderRecord& r) {
-    if (r.is_external != 0 && r.base.strategy_id[0] == '\0') {
-        return std::string(DZ_STRATEGY_ID_EXTERNAL);
-    }
-    return std::string(r.base.strategy_id);
-}
-
 /// CTP 扩展字段 -> ext JSON（ADR 0041 §1：柜台差异不进列；登录日装载/重放过滤读 ext）。
 std::string build_order_ext(const OrderRecord& r) {
     nlohmann::json ext = nlohmann::json::object();
@@ -90,7 +82,10 @@ void bind_order(SQLite::Statement& stmt, const OrderRecord& r, std::string_view 
     stmt.bind(":account_id", std::string(r.base.account_id));
     stmt.bind(":date", std::string(r.trading_day));
     stmt.bind(":order_id", static_cast<int64_t>(r.base.order_id));
-    stmt.bind(":strategy_id", order_strategy_id(r));
+    // 归属归一与帧构造共用唯一实现（#787）：外部单的空归属落 `/external` 而不是空串；
+    // 帧侧已先写对值，这里再调用一次因此是幂等的（最终写入结果不变）。
+    stmt.bind(":strategy_id",
+              normalize_external_strategy_id(r.base.strategy_id, r.is_external != 0));
     stmt.bind(":instrument_id", std::string(r.base.instrument_id));
     stmt.bind(":exchange_id", std::string(r.base.exchange_id));
     stmt.bind(":direction", static_cast<int64_t>(r.base.direction));
@@ -113,7 +108,10 @@ void bind_trade(SQLite::Statement& stmt, const TradeRecord& r, std::string_view 
     stmt.bind(":date", std::string(r.trading_day));
     stmt.bind(":trade_id", std::string(r.base.trade_id));
     stmt.bind(":order_id", static_cast<int64_t>(r.base.order_id));
-    stmt.bind(":strategy_id", std::string(r.base.strategy_id));
+    // 成交落库补同一归一（#787，此前**从未**做过：外部单成交在库里永久空串，刷新也救不回来）。
+    // 与 bind_order / 帧构造共用唯一实现，因此仍是幂等的。
+    stmt.bind(":strategy_id",
+              normalize_external_strategy_id(r.base.strategy_id, r.is_external != 0));
     stmt.bind(":instrument_id", std::string(r.base.instrument_id));
     stmt.bind(":exchange_id", std::string(r.base.exchange_id));
     stmt.bind(":direction", static_cast<int64_t>(r.base.direction));

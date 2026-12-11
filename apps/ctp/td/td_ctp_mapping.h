@@ -182,6 +182,7 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
 
 /// CTP TradeField -> TradeRecord (含 DzTradeReport base + 扩展字段).
 /// commission 留 0（平台不查询费率，ADR 0013）.
+/// is_external 留 0, 由 AccountSession 按「OrderRefMap 里有没有策略归属」覆写（#787 归一输入）.
 /// 未知的开平标志落成 DZ_POSITION_EFFECT_UNKNOWN, 原始字符登记到 `unknown`.
 TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             const std::string& account_id,
