@@ -88,20 +88,22 @@ public:
     void erase_by_order_ref(const std::string& order_ref);
 
     /// C4/#583: 登记**一条 leg** 的撤单上下文 (place_order 每条 leg 发送成功后 /
-    /// 登录日装载按 leg 数组重建时调用).
+    /// 登录日装载按 leg 数组重建时 / on_rtn_order 的首条外部单回报时调用, #788).
     ///
     /// 键 = (父单 `order_id`, 归一化 `order_ref`)：同父单可挂 N 条 leg，互不覆盖；
     /// 同一 `order_ref` 重复登记只更新该 leg（重连重发同一 leg 的场景）。
     void insert_cancel_context(DzOrderId order_id, const CancelContext& ctx);
     /// C4/#583: 用柜台回报里的定位字段更新**该 leg** 的 CancelContext (on_rtn_order 调用)。
     ///
-    /// 按回报的 `OrderRef` 找到对应 leg；找不到（外部单 / 未登记 leg）时 no-op。
+    /// 按回报的 `OrderRef` 找到对应 leg；找不到（该 leg 未登记）时 no-op。外部单与本地单同
+    /// 路径（#788）：首条回报由 `insert_cancel_context` 登记，后续回报经本函数刷新。
     /// 只覆盖非空串 / 非 0 字段: CTP 早期回报可能缺字段, 空值不得擦掉已登记的有效值.
     void update_cancel_context(DzOrderId order_id, const CancelContext& from_report);
 
     /// 登记 DzOrderId -> 裸策略名 (place_order 时记录, 回报回填 strategy_id 用)
     void insert_strategy(DzOrderId order_id, const std::string& strategy_id);
-    /// 按 DzOrderId 查策略名, 未找到 (外部单) 返回 nullptr
+    /// 按 DzOrderId 查策略名, 未登记返回 nullptr（外部单首条回报不登记策略；
+    /// 登录日装载恢复的行会带 `/external`）。
     const std::string* find_strategy(DzOrderId order_id) const;
     void erase_strategy(DzOrderId order_id);
 
@@ -131,7 +133,7 @@ private:
     /// 父单一槽装不下 N 条 leg: 单槽版本下 AUTO 拆 3 leg 只留得下最后一笔的定位,
     /// 撤单只能撤 1 个 leg（#583 修的就是它）。
     std::unordered_map<DzOrderId, std::vector<CancelContext>> id_to_ctx_;
-    /// DzOrderId -> 裸策略名 (回报回填 strategy_id; 外部单无条目)
+    /// DzOrderId -> 裸策略名 (回报回填 strategy_id; 未登记时无条目)
     std::unordered_map<DzOrderId, std::string> id_to_strategy_;
     /// DzOrderId -> 调用方传入的开平标志（仅 AUTO 时登记，见 insert_parent_effect）
     std::unordered_map<DzOrderId, DzPositionEffect> id_to_parent_effect_;

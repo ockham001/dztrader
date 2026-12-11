@@ -52,7 +52,7 @@ function seedRole(role: 'admin' | 'user'): void {
   useAuthStore().restoreUser()
 }
 
-describe('useOrderCancelDialog（#556 两页共用的撤单对话框语义）', () => {
+describe('useOrderCancelDialog（#556 撤单对话框语义；入口在仪表盘）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
@@ -137,5 +137,48 @@ describe('useOrderCancelDialog（#556 两页共用的撤单对话框语义）', 
     dialog.open(original)
     original.status = 'Cancelled'
     expect(dialog.selectedOrder.value?.status).toBe('NotTraded')
+  })
+
+  // ===== 打开判据（#788：终态不打开，Unknown 打开，来源不是判据）=====
+
+  it.each(['AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled'] as const)(
+    '%s 是终态：open 是 no-op，不打开对话框（连入口都不该有）',
+    (status) => {
+      const dialog = useOrderCancelDialog()
+      dialog.open(row({ status }))
+      expect(dialog.selectedOrder.value).toBeNull()
+    },
+  )
+
+  it.each(['Submitting', 'NotTraded', 'PartTraded', 'Unknown'] as const)(
+    '%s 不是终态：照常打开（Unknown 要展示不可撤原因）',
+    (status) => {
+      const dialog = useOrderCancelDialog()
+      dialog.open(row({ status }))
+      expect(dialog.selectedOrder.value?.status).toBe(status)
+    },
+  )
+
+  it('来源不是打开判据（#788）：外部单的挂单同样能打开', () => {
+    const dialog = useOrderCancelDialog()
+    dialog.open(row({ status: 'NotTraded', strategy_id: '/external' }))
+    expect(dialog.selectedOrder.value?.order_id).toBe(42)
+    expect(dialog.selectedOrder.value?.strategy_id).toBe('/external')
+  })
+
+  it('已打开后活行转终态不会自动关闭（那正是需要展示原因的时刻）', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([row({ order_id: 42, seq: 1 })]))
+    const store = useTdOrdersStore()
+    await store.init()
+
+    const dialog = useOrderCancelDialog()
+    dialog.open(store.rows[0])
+
+    store.applyOrderEvent(row({ order_id: 42, status: 'AllTraded', volume_traded: 3, seq: 2 }))
+    await vi.waitFor(() => {
+      expect(dialog.selectedOrder.value?.status).toBe('AllTraded')
+    }, { timeout: 1000, interval: 20 })
+    // 窗口仍然指向该行（对话框据此展示不可撤原因）
+    expect(dialog.selectedOrder.value?.order_id).toBe(42)
   })
 })

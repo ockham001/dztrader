@@ -170,12 +170,14 @@ protected:
 
     /// 写入一条当日委托行（schema v1 列清单；只填重建撤单定位需要的列）。
     /// 等价于「td 进程重启前这笔委托已经落库」，ext 里带 CTP 回报的 order_ref / OrderSysID。
+    /// `strategy_id` 默认本地单；#788 的外部单用例显式传 `/external`（装载按该列还原归属）。
     void insert_day_order(int64_t order_id,
                           const std::string& order_ref,
                           const std::string& order_sys_id,
                           const nlohmann::json& extra_ext = nlohmann::json::object(),
                           int8_t status = DZ_ORDER_NOT_TRADED,
-                          int32_t volume = 1) {
+                          int32_t volume = 1,
+                          const char* strategy_id = "strat1") {
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
         db.exec("PRAGMA busy_timeout=5000");
         nlohmann::json ext = extra_ext;
@@ -191,7 +193,7 @@ protected:
         s.bind(1, "acc1");
         s.bind(2, kTradingDayText);
         s.bind(3, order_id);
-        s.bind(4, "strat1");
+        s.bind(4, strategy_id);
         s.bind(5, "IF2506");
         s.bind(6, "CFFEX");
         s.bind(7, static_cast<int>(DZ_DIRECTION_LONG));
@@ -623,6 +625,63 @@ TEST_F(TdCancelOrderTest, ReconnectDayLoadDoesNotOverwriteRuntimeLocator) {
 }
 
 // ============================================================================
+// #788: 外部单与本地单走同一条撤单定位登记路径
+//
+// 撤单能力只由「有没有定位信息」决定，**与来源无关**（`is_external` 只是首条回报时映射未
+// 命中的瞬时标签，不参与能力判定）。外部单的首条委托回报同样登记 `CancelContext`，登录日
+// 装载也按定位字段重建它 —— 因此外部单可撤、进批量撤单范围。
+// ============================================================================
+
+TEST_F(TdCancelOrderTest, ExternalLiveReportRegistersCancelContextThenCancelUsesMethodA) {
+    // 外部单（映射未命中）的**首条**委托回报也登记撤单定位（#788）：
+    // 回报里的 OrderSysID / ExchangeID / InstrumentID 写进该父单 leg 的 CancelContext，
+    // 随后单笔撤单即可走与会话无关的方式 A。
+    load_day_for_restart();  // 空库基准：本会话没发过单，这条回报必然是外部单
+    // 生产由 td 进程启动时按 DB MAX(order_id)+1 播种共享计数器（td_api.cpp）；本夹具没有
+    // 那段启动链，空库等价于从 1 开始。
+    order_id_meta_->ensure_at_least(/*value=*/1);
+
+    session_->on_rtn_order(make_rtn_order("000000000901", "    900901", 9, 99));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    const int64_t order_id = scalar_int("SELECT order_id FROM orders");
+    ASSERT_GT(order_id, 0) << "the external report must be persisted as a parent row";
+
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(order_id))
+        << "an external order with a counter locator must be cancellable";
+    ASSERT_EQ(sent_.size(), 1u);
+    const auto& f = sent_.front().field;
+    // 方式 A：OrderSysID 按回报原样，会话级字段不得混进请求（旧会话值对新会话无意义）。
+    EXPECT_STREQ(f.OrderSysID, "    900901");
+    EXPECT_STREQ(f.ExchangeID, "CFFEX");
+    EXPECT_STREQ(f.InstrumentID, "IF2506");
+    EXPECT_STREQ(f.OrderRef, "");
+    EXPECT_EQ(f.FrontID, 0);
+    EXPECT_EQ(f.SessionID, 0);
+}
+
+TEST_F(TdCancelOrderTest, ExternalRestartDayLoadRebuildsLocatorAndCancelStillWorks) {
+    // 外部单的当日委托行带定位字段（策略列 `/external`）：重启后登录日装载同样重建映射与
+    // 撤单上下文（#788），重启前的挂单仍可撤 —— 与本地单同一路径。
+    insert_day_order(/*order_id=*/301, "000000000301", "    900301",
+                     /*extra_ext=*/nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED,
+                     /*volume=*/1, /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+    load_day_for_restart();
+
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
+        << "a restarted external order with a persisted locator must be cancellable";
+    ASSERT_EQ(sent_.size(), 1u);
+    const auto& f = sent_.front().field;
+    EXPECT_STREQ(f.OrderSysID, "    900301");
+    EXPECT_STREQ(f.ExchangeID, "CFFEX");
+    EXPECT_STREQ(f.InstrumentID, "IF2506");
+    EXPECT_STREQ(f.OrderRef, "");
+    EXPECT_EQ(f.FrontID, 0);
+    EXPECT_EQ(f.SessionID, 0);
+}
+
+// ============================================================================
 // #583: 多 leg 撤单 —— 一次撤单 = 对该父单全部未终态 leg 各发一次请求
 // ============================================================================
 
@@ -852,6 +911,47 @@ TEST_F(TdCancelOrderTest, BatchCancelFiltersByInstrument) {
     EXPECT_EQ(sent_.size(), 1u);
 }
 
+TEST_F(TdCancelOrderTest, BatchCancelCoversExternalOrdersWithLocator) {
+    // #788: 批量撤单不再按来源排除外部单 —— 范围与能力只看定位信息（与单笔撤单同一判据）。
+    insert_day_order(/*order_id=*/401, "000000000401", "    900401",
+                     /*extra_ext=*/nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED,
+                     /*volume=*/1, /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+    load_day_for_restart();
+    sent_.clear();
+
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_TRUE(counts.executed);
+    EXPECT_EQ(counts.matched, 1) << "an external parent must be inside the batch scope";
+    EXPECT_EQ(counts.accepted, 1) << "its persisted locator makes it cancellable";
+    EXPECT_EQ(counts.skipped, 0);
+    EXPECT_EQ(counts.failed, 0);
+    EXPECT_EQ(counts.leg_failed, 0);
+    ASSERT_EQ(sent_.size(), 1u) << "the batch must send one method-A request for that leg";
+    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900401");
+}
+
+TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) {
+    // #788: 外部单**没有**定位信息时仍进范围（不按来源排除），但一条都发不出去 ——
+    // 必须计 `failed` 而不是 `skipped`：「不是本平台下的单」不等于「已结束，无需撤」，
+    // 用户看到的应是需要排查的失败，而不是被静默吞掉。
+    insert_day_order(/*order_id=*/402, /*order_ref=*/"", /*order_sys_id=*/"",
+                     nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
+                     /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+    load_day_for_restart();
+    sent_.clear();
+
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_TRUE(counts.executed);
+    EXPECT_EQ(counts.matched, 1) << "the external parent is still a batch-scope candidate";
+    EXPECT_EQ(counts.accepted, 0);
+    EXPECT_EQ(counts.skipped, 0) << "missing locator is a failure, not 'already finished'";
+    EXPECT_EQ(counts.failed, 1);
+    EXPECT_EQ(counts.leg_failed, 0);
+    EXPECT_TRUE(sent_.empty()) << "no half-filled cancel request may be sent";
+}
+
 TEST_F(TdCancelOrderTest, BatchCancelWhenNotReadyReportsNotExecuted) {
     // **「没执行」与「匹配到 0 笔」必须是两件事**（契约 td-order「批量撤单」校验表）：
     // 未就绪时一条都没尝试，`executed == false` 让调用方回 `error_id != 0`，而不是报
@@ -921,6 +1021,41 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
     // 映射仍完好：撤单照常对 3 条 leg 各发一次。
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(205));
     EXPECT_EQ(sent_.size(), 3u);
+}
+
+TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttribution) {
+    // #788: 重启后登录日装载把**带定位字段的外部单**也重建进映射（本票唯一的行为变化）。
+    // 因此它的重放回报走「本地单」分支、瞬态 `is_external` 翻 0 —— 可观察结果必须不变：
+    // 重放被去重基准吞掉（不推帧 / 不落库 / 不分配 seq），库内归属仍是 `/external`。
+    // 这是决策 6 接受的形态：`is_external` 不参与任何能力判定（#789 删除该字段）。
+    insert_day_order(/*order_id=*/501, "000000000501", "    900501",
+                     /*extra_ext=*/{{kOrderExtUpdateTime, kReportEpoch}},
+                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
+                     /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
+    load_day_for_restart();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+
+    // Reader 从创建时刻起读：必须建在喂重放回报之前。
+    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "external_reader"));
+    session_->on_rtn_order(make_rtn_order("000000000501", "    900501", 1, 1234));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    int order_frames = 0;
+    for (const auto& frame : dztrader::test::read_frames(*reader_)) {
+        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+            ++order_frames;
+        }
+    }
+    EXPECT_EQ(order_frames, 0) << "a replayed DB-known external order must be swallowed";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "the rebuild must not generate a second order row for a known external order";
+    SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+    db.exec("PRAGMA busy_timeout=5000");
+    SQLite::Statement q(db, "SELECT strategy_id FROM orders WHERE order_id = 501");
+    ASSERT_TRUE(q.executeStep());
+    EXPECT_EQ(q.getColumn(0).getString(), DZ_STRATEGY_ID_EXTERNAL)
+        << "attribution must not be rewritten by the transient is_external flip";
 }
 
 }  // namespace

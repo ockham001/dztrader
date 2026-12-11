@@ -76,10 +76,11 @@ describe('CancelOrderDialog · 改价入口（#557 票面 AC：只有未成交/�
     allTraded.unmount()
   })
 
-  it('外部单不提供改价入口（平台没有撤单定位信息）', () => {
+  it('外部单与本地单一视同仁（#788）：挂单状态照常提供改价入口', () => {
     const wrapper = mountDialog(makeTdOrderRow({ strategy_id: '/external' }))
-    expect(wrapper.find('[data-test="reprice-submit"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('外部委托')
+    expect(wrapper.find('[data-test="reprice-price"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="reprice-submit"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -164,6 +165,30 @@ describe('CancelOrderDialog · 改价串行编排（#557 状态图逐条）', ()
       strategy_id: 'stg_demo',
     })
     expect(wrapper.find('[data-test="reprice-stage"]').text()).toContain('88')
+    wrapper.unmount()
+  })
+
+  it('外部单改价：新单归属原样透传 /external（#788 AC）', async () => {
+    vi.mocked(tdApi.cancelOrder).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.placeOrder).mockResolvedValue({ ok: true, order_id: 88 })
+    const external = makeTdOrderRow({
+      order_id: 42,
+      status: 'PartTraded',
+      volume: 5,
+      volume_traded: 2,
+      strategy_id: '/external',
+    })
+    const wrapper = mountDialog(external)
+
+    await repriceWith(wrapper, '3600.5')
+    await wrapper.setProps({ order: { ...external, status: 'Cancelled' } })
+    await flushPromises()
+
+    expect(tdApi.placeOrder).toHaveBeenCalledWith(expect.objectContaining({
+      strategy_id: '/external',
+      volume: 3,
+      price: 3600.5,
+    }))
     wrapper.unmount()
   })
 

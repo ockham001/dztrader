@@ -383,6 +383,49 @@ protected:
         return f;
     }
 
+    /// #788 AC2/AC3 的公共链路：按指定归属 `place_order` → 柜台回报（本地单分支）→ 撤单。
+    /// 断言三条可观察结果：增量帧归属 / 落库归属 / 撤单按回报里的 OrderSysID 真的发出。
+    /// 之所以要「先回报再撤」：方式 A 的 OrderSysID 只有回报才有（place_order 登记的是
+    /// 方式 B 的会话字段，本夹具 front/session 恒 0），缺了它撤单会本地失败 ——
+    /// 那样断言就退化成恒真。
+    void expect_attribution_pinned_and_cancellable(const char* strategy_id, DzOrderId order_id) {
+        DzOrderReq req =
+            make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, order_id);
+        std::strcpy(req.strategy_id, strategy_id);
+        session_->place_order(req);
+        ASSERT_EQ(sent_orders_.size(), 1u) << "the order must be sent before its report";
+        session_->on_rtn_order(order_report_for(sent_orders_.front().field));
+        session_->flush_pending_order_reports_for_test();
+        flush_persist();
+
+        // ① 增量帧（首次推送）的归属逐字保持：保留值不是「外部单归一」的产物，
+        //    而是 place_order 传入值经映射回填——不依赖刷新。
+        std::vector<DzOrderReport> frames;
+        for (const auto& frame : read_frames()) {
+            const shm::FrameView view(frame.get());
+            if (view.type() == DZ_FRAME_ORDER_REPORT) {
+                frames.push_back(view.payload<DzOrderReport>());
+            }
+        }
+        ASSERT_EQ(frames.size(), 1u);
+        EXPECT_STREQ(frames.front().strategy_id, strategy_id);
+
+        // ② 落库取同一个值（重定价 = 撤单 + REST 重下单，归属不能漂移）。
+        EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), strategy_id);
+
+        // ③ 回报补齐 OrderSysID → 撤单走方式 A 真的到达发送点（AC3）。
+        std::vector<CThostFtdcInputOrderActionField> cancels;
+        session_->set_order_action_send_hook(
+            [&cancels](CThostFtdcInputOrderActionField& f, int /*request_id*/) {
+                cancels.push_back(f);
+                return 0;
+            });
+        EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(order_id));
+        ASSERT_EQ(cancels.size(), 1u);
+        EXPECT_STREQ(cancels.front().OrderSysID, "    900540")
+            << "cancel must use the report-provided locator, not the source label";
+    }
+
     /// 一条成交回报（`trade_id` 全局唯一；开仓买）。
     static OnRtnTradeField trade_report(const char* order_ref, const char* trade_id) {
         OnRtnTradeField f{};
@@ -853,6 +896,27 @@ TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFram
     // 成交落库此前**从未**归一（外部单成交在库里永久空串，刷新也救不回来）——本票补上同一归一。
     // 历史空串行不迁移、不追改（只影响本票之后新写入的行）。
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), DZ_STRATEGY_ID_EXTERNAL);
+}
+
+// ============================================================================
+// #788: 外部 / 手工归属单的撤单能力（能力只看定位信息，与来源无关）
+//
+// 重新定价 = 前端撤单 + REST 重新下单（后端无新接口）：`place_order` 对 `/external` /
+// `/manual` 归属**原样**发送并登记撤单定位上下文，回报到达后补 OrderSysID —— 因此这类单
+// （含重定价后的新单）可撤。本组钉 AC2/AC3 的三个可观察结果：
+// ① 增量帧归属保持传入的保留值；② 落库归属同值；③ 撤单真的发出（方式 A）。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, ExternalAttributionOrderIsReportedAndCancellable) {
+    // AC2：`/external` 归属的（重定价）新单同样可撤，归属不被改写（#787 的归一保持不变）。
+    enter_ready_with_instrument();
+    expect_attribution_pinned_and_cancellable(DZ_STRATEGY_ID_EXTERNAL, /*order_id=*/788);
+}
+
+TEST_F(TdPlaceOrderValidationTest, ManualAttributionOrderIsReportedAndCancellable) {
+    // AC3：`/manual` 归属（手工单重定价）同样透传且可撤。
+    enter_ready_with_instrument();
+    expect_attribution_pinned_and_cancellable(DZ_STRATEGY_ID_MANUAL, /*order_id=*/789);
 }
 
 TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {

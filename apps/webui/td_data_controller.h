@@ -249,7 +249,8 @@ public:
     /// 预检：admin(403 `admin_required`) → 路径/body(400) → 账户在线守卫（404/409/503，与
     /// 下单/刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true}` 只表示已写入事件通道，
     /// 结果经 WS `td_order_report` 状态转已撤异步到达（**无独立确认帧**）；不查库、不校验
-    /// 委托存在与归属（未知编号与外部单由 td 本地失败，契约 §2.9.13「不可撤 / 未知委托编号」）。
+    /// 委托存在与归属（未知编号与没有撤单定位上下文的委托由 td 本地失败，
+    /// 契约 §2.9.13「不可撤 / 未知委托编号」）。
     void cancel_order(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                       const std::string& order_id);

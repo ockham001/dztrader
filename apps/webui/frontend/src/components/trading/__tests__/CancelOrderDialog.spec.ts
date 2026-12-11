@@ -103,10 +103,23 @@ describe('CancelOrderDialog · 信息与可撤判定（#556 契约 rest §2.9.13
     wrapper.unmount()
   })
 
-  it('外部单不提供撤单按钮并说明是外部委托', () => {
+  it('外部单与本地单一视同仁（#788）：挂单状态照常提供撤单按钮', () => {
     const wrapper = mountDialog(makeTdOrderRow({ status: 'NotTraded', strategy_id: '/external' }))
+    const submit = wrapper.find('[data-test="cancel-order-submit"]')
+    expect(submit.exists()).toBe(true)
+    expect(submit.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-test="cancel-order-blocked"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('Unknown 的窗口照常渲染（#788）：不给提交按钮，但必须展示不可撤原因', () => {
+    const wrapper = mountDialog(makeTdOrderRow({ status: 'Unknown' }))
     expect(wrapper.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    expect(wrapper.find('[data-test="cancel-order-blocked"]').text()).toContain('外部委托')
+    const blocked = wrapper.find('[data-test="cancel-order-blocked"]')
+    expect(blocked.exists()).toBe(true)
+    expect(blocked.text()).toContain('状态未知')
+    // 「读不懂状态」≠「已结束」：窗口能开，原因要能读到（不是灰按钮）
+    expect(blocked.text()).toContain('不可撤单')
     wrapper.unmount()
   })
 

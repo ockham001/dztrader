@@ -26,6 +26,7 @@ import {
 import { formatAgeAgo } from '@/composables/format'
 import { formatTdAvgPrice, formatTdPrice, formatTdTime, tdOrderStatusText } from '@/composables/tdOrderView'
 import { closePrefillFromPosition } from '@/composables/orderTicket'
+import { isCancelDialogOpenable } from '@/composables/orderCancel'
 import { useOrderCancelDialog } from '@/composables/useOrderCancelDialog'
 import { useOrderTicket } from '@/composables/useOrderTicket'
 import { useMarketSourcesStore } from '@/stores/marketSources'
@@ -432,17 +433,19 @@ interface OrderPanelRow {
   tagText: string
   tagClass: string
   rowClass: string
+  /** 是否给撤单入口（终态行不给，见 `isCancelDialogOpenable`；#788） */
+  openable: boolean
 }
 
 const PLACEHOLDER = '—'
 
 /**
- * 撤单对话框（#556）：与「交易数据」页的委托 tab **共用同一个 composable**，因此两处的
- * 「哪一行能双击 / 打开哪一笔 / 关掉什么」是同一份语义（票面要求两处行为一致）。
+ * 撤单对话框（#556）：对话框语义收在 composable 里，「哪一行能双击 / 打开哪一笔 / 关掉什么」
+ * 只有一份（交易数据页委托 tab 自 #737 / ADR 0079 决策 4 起只读，当前入口只在仪表盘）。
  *
  * **仅 admin**（契约 rest §2.9.13 预检 1 回 403 是权威边界，这里只是界面层收敛）：
  * `canCancel` 也由该 composable 提供，**不在这里另写一份 `authStore.isAdmin`**——两份判定
- * 迟早只改一处，就会出现「仪表盘能撤、交易数据页不能」的错位。
+ * 迟早只改一处，就会出现「这个入口能撤、那个入口不能」的错位。
  */
 const cancelDialog = useOrderCancelDialog()
 const canCancel = cancelDialog.canCancel
@@ -450,14 +453,17 @@ const canCancel = cancelDialog.canCancel
 /**
  * 双击 / Enter / 行内按钮的**唯一入口**。
  *
- * 不做可撤过滤：不可撤的单也必须能打开——**「为什么不可撤」只能在对话框里说**
- * （票面：不给灰按钮让人猜）。参数是 `order_id`，由 composable 从 store 现查活行，
- * 因此撤单结果经 WS 推送到达时对话框里的状态会自动更新。
+ * 两道守卫：**终态行不打开**（#788：入口本身就不渲染，这里再按现查的活行判一次——投影行与
+ * store 之间可能隔着一次推送，点击落到的是 store 的当前状态）；其余不可撤状态照常打开，由
+ * 对话框说明原因（票面：不给灰按钮让人猜）。参数是 `order_id`，由 composable 从 store 现查
+ * 活行，因此撤单结果经 WS 推送到达时对话框里的状态会自动更新。
  */
 function openCancelDialog(orderId: number): void {
   if (!canCancel.value) return
   const row = ordersStore.rows.find(item => item.order_id === orderId)
-  if (row) cancelDialog.open(row)
+  if (!row) return
+  if (!isCancelDialogOpenable(row)) return
+  cancelDialog.open(row)
 }
 
 const orderRows = computed<OrderPanelRow[]>(() =>
@@ -479,6 +485,8 @@ const orderRows = computed<OrderPanelRow[]>(() =>
       tagText: tdOrderStatusText(row.status),
       tagClass: visual.tagClass,
       rowClass: visual.rowClass,
+      // 入口判据与「窗口是否打开」共用同一个纯函数（#788），模板里不再各写一份状态比较
+      openable: isCancelDialogOpenable(row),
     }
   }),
 )
@@ -1133,25 +1141,29 @@ onUnmounted(() => {
                     <th>均价</th>
                     <th>时间</th>
                     <th>状态</th>
-                    <!-- 行内「撤单」入口（仅 admin）：双击不可键盘化，因此除 tabindex+Enter 外
-                         另给一个可被发现的操作列（票面「行内另有可发现的『撤单』入口」）。 -->
+                    <!-- 行内「撤单」入口（仅 admin，且仅非终态行）：双击不可键盘化，因此除 tabindex+Enter
+                         外另给一个可被发现的操作列（票面「行内另有可发现的『撤单』入口」）。终态行的这一格
+                         留空（#788：这四个状态已无可执行动作，给入口等于开一个无事可做的窗口）。 -->
                     <th v-if="canCancel">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   <!-- 双击 = 撤单对话框（#556）。行不是控件，双击是便捷路径；键盘等效 =
-                       tabindex + Enter，另由行内「撤单」按钮提供可发现入口。
-                       与「交易数据」页委托 tab 共用 useOrderCancelDialog，语义只有一份。 -->
+                       tabindex + Enter，另由行内「撤单」按钮提供可发现入口。打开语义由
+                       useOrderCancelDialog 唯一持有（本面板是当前唯一入口）。
+                       #788：终态行（AllTraded / Cancelled / Rejected / PartTradedCancelled）不给任何
+                       入口——不渲染按钮、不加 tabindex/title，双击与 Enter 也不打开窗口；Unknown 等
+                       其余不可撤状态照常打开并说明原因。 -->
                   <!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 行不是控件：双击是便捷路径，键盘等效路径由 tabindex=0 + Enter 与行内「撤单」按钮共同提供（#549 user story 18） -->
                   <tr
                     v-for="ord in visibleOrderRows"
                     :key="ord.orderId"
                     :class="ord.rowClass"
-                    :tabindex="canCancel ? 0 : undefined"
-                    :title="canCancel ? '双击或按 Enter 撤单' : undefined"
+                    :tabindex="canCancel && ord.openable ? 0 : undefined"
+                    :title="canCancel && ord.openable ? '双击或按 Enter 撤单' : undefined"
                     data-test="dashboard-order-row"
-                    @dblclick="openCancelDialog(ord.orderId)"
-                    @keydown.enter.self="openCancelDialog(ord.orderId)"
+                    @dblclick="ord.openable && openCancelDialog(ord.orderId)"
+                    @keydown.enter.self="ord.openable && openCancelDialog(ord.orderId)"
                   >
                     <td class="frozen frozen-last cell-text dashboard-panel__cell-strong">
                       <span class="order-status-icon" :class="`order-status-icon--${ord.icon}`">{{ ord.icon === 'filled' ? '✓' : ord.icon === 'cancelled' ? '✗' : ord.icon === 'rejected' ? '✗' : '◷' }}</span>
@@ -1170,6 +1182,7 @@ onUnmounted(() => {
                     </td>
                     <td v-if="canCancel" class="cell-center">
                       <button
+                        v-if="ord.openable"
                         type="button"
                         class="ds-btn ds-btn--ghost ds-btn--sm dashboard-order-cancel"
                         data-test="dashboard-order-cancel-entry"
@@ -1190,8 +1203,8 @@ onUnmounted(() => {
               </table>
             </div>
 
-            <!-- 撤单对话框（#556）：与「交易数据」页委托 tab 是同一组件、同一 composable。
-                 目标行按 order_id 从 store 现查，因此撤单结果经 WS 推送到达时这里自动更新。 -->
+            <!-- 撤单对话框（#556）：目标行按 order_id 从 store 现查，因此撤单结果经 WS 推送
+                 到达时这里自动更新。打开判据（终态不给入口）在 composable 与模板里共用同一份。 -->
             <CancelOrderDialog
               :order="cancelDialog.selectedOrder.value"
               @close="cancelDialog.close()"

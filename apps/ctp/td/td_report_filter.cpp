@@ -604,13 +604,10 @@ std::vector<int64_t> ReportFilter::parents_in_batch_cancel_scope(
         if (!instrument_id.empty() && instrument_id != entry.row.base.instrument_id) {
             continue;
         }
-        // **外部单（`/external`，其他交易终端下的单）必须排除**（契约 td-order「批量撤单」
-        // 约束 + ADR 0066 产品边界）：td 不为外部单登记撤单定位上下文，因此它撤不了——
-        // 收进范围会让它落进 `skipped`，用户看到「已跳过 1 笔」却以为是「已结束」，
-        // 而真实原因是「不是本平台下的单」。这类单既不计 accepted 也不计 skipped。
-        if (entry.row.is_external != 0) {
-            continue;
-        }
+        // **不按来源筛**（#788）：撤单能力只看有没有撤单定位信息，而那是会话层（`OrderRefMap`）
+        // 的事实、不是本层的判定。外部单同样进范围，由调用方按定位上下文分类：有定位 →
+        // accepted / failed；没有定位 → failed（而不是静默跳过——「不是本平台下的单」不等于
+        // 「已结束，无需撤」）。见 `td_account_session.cpp` 的 `cancel_orders_batch`。
         // **不在这里按终态筛**（#586 审查收敛）：终态父单留在范围里，由调用方分类成
         // `skipped`——否则「已跳过 m 笔」永远是 0，而留证物要求的正是这对数字。
         // 空 legs 的父单（本地拒单 / 报单未发出就失败）也一并收：调用方按 candidates==0

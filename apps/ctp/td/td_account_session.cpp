@@ -1246,6 +1246,16 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         //    order_id 找到基准行 → kSkip 吞掉重复重放.
         // OrderRef 在映射表中 = 本地发出, 否则外部订单
         const DzOrderId* local = order_ref_map_.find_by_order_ref(f.order.OrderRef);
+        // C4: 撤单定位字段按回报原样（OrderSysID 只有回报才有；front_id/session_id 也以回报
+        // 为准——方式 B 兜底用，回报未到时 place_order 登记的是登录响应的会话值）。
+        // #788: 本地单与外部单**共用这一份**回报字段：能力只看有没有定位信息，不看来源。
+        CancelContext from_report{};
+        from_report.order_ref = f.order.OrderRef;
+        from_report.order_sys_id = f.order.OrderSysID;
+        from_report.exchange_id = f.order.ExchangeID;
+        from_report.instrument_id = f.order.InstrumentID;
+        from_report.front_id = f.order.FrontID;
+        from_report.session_id = f.order.SessionID;
         if (local != nullptr) {
             rpt.base.order_id = *local;
             rpt.is_external = 0;
@@ -1253,26 +1263,27 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             if (const std::string* sid = order_ref_map_.find_strategy(*local)) {
                 copy_string(rpt.base.strategy_id, sid->c_str(), true);
             }
-            // C4: 收到 CTP 回报后按回报原样覆盖撤单定位字段 —— OrderSysID 只有回报才有,
-            // 拿到后撤单即可走方式 A (与会话无关); front_id/session_id 也以回报为准
-            // (方式 B 兜底用, 回报未到时 place_order 登记的是登录响应的会话值).
-            CancelContext from_report{};
-            from_report.order_ref = f.order.OrderRef;
-            from_report.order_sys_id = f.order.OrderSysID;
-            from_report.exchange_id = f.order.ExchangeID;
-            from_report.instrument_id = f.order.InstrumentID;
-            from_report.front_id = f.order.FrontID;
-            from_report.session_id = f.order.SessionID;
+            // C4: 收到 CTP 回报后按回报原样覆盖撤单定位字段 —— 拿到 OrderSysID 后撤单即可走
+            // 方式 A (与会话无关); 早期回报缺字段时 update 只覆盖非空值, 不擦掉已登记的有效值.
             order_ref_map_.update_cancel_context(*local, from_report);
         } else {
             rpt.base.order_id = order_id_meta_.generate();
             rpt.is_external = 1;
             order_ref_map_.insert_by_order_ref(f.order.OrderRef, rpt.base.order_id);
+            // #788: 外部单的首条回报与本地单走**同一条**登记路径 —— 把回报里的定位字段写成
+            // 该父单 leg 的 CancelContext（OrderRef 为空时没有 leg 身份，不登记）。此后它可撤
+            // （单笔 / 批量），能力只看定位信息、不看来源。后续回报会命中上面分支，经
+            // update_cancel_context 刷新定位。
+            //
             // 外部单判定只在**首条**回报（映射未命中）成立：本单后续回报会命中上面分支、
-            // is_external 变成 0（映射只登记索引，不登记策略归属）。这不影响可观察结果——
-            // 推帧/落库的是父单聚合行，其归属在首条回报经 `accept_leg_report` 播种时已归一为
-            // `/external`。成交侧的判定口径不同（映射里有没有策略名，见 `on_rtn_trade`）：
+            // is_external 变成 0（映射只登记索引，不登记策略归属）。这是**有意的瞬态**，
+            // #788 起不参与任何能力判定：归属在首条回报的帧构造时就已归一为 `/external`，
+            // 落库/重放归一同源且幂等，因此可观察结果不变（`is_external` 将在 #789 删除）。
+            // 成交侧的判定口径不同（映射里有没有策略名，见 `on_rtn_trade`）：
             // 成交的 OrderRef 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
+            if (f.order.OrderRef[0] != '\0') {
+                order_ref_map_.insert_cancel_context(rpt.base.order_id, from_report);
+            }
         }
         // OrderSysID 非空时建立反向映射 (供外部订单识别)
         if (f.order.OrderSysID[0] != '\0') {
