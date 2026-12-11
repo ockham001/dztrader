@@ -137,13 +137,14 @@ export function tdPanelUnknownBannerText(kind: TdPanelKind): string {
  * 面板级「无在线账户」提示条文案（#736 / ADR 0079 决策 1/2）。
  *
  * #792 起**只服务委托面板**（委托维持在线口径，未登录即清空列表）；持仓 / 资金面板展示
- * 离线账户快照，不再渲染该提示条。
+ * 离线账户快照，不再渲染该提示条。因此本函数**固定返回委托口径文案、不收 `kind`**——
+ * 参数保留三个面板种类只会让「持仓 / 资金也可能进入该态」这个已被推翻的假设留在 API 上
+ * （#792 审查 finding：不可达组合不得留在生产调用面上）。
  *
  * 与未知态提示条同位置、同中性色，但说的是**确定**事实：账户注册表有账户，只是当前都
  * 不在线（未登录 / 登出 / 断线 / 会话失效）。因此不引导排查网关进程，也不承诺任何页面
  * 入口（历史视图入口是后续票，不在本票实现范围内），只说明历史数据仍在交易库中。
  */
-export function tdPanelNoOnlineBannerText(kind: TdPanelKind): string {
-  const subject = kind === 'position' ? '持仓' : kind === 'fund' ? '资金' : '委托'
-  return `全部交易账户均未在线，无法显示实时${subject}；历史数据仍保留在交易库中`
+export function tdPanelNoOnlineBannerText(): string {
+  return '全部交易账户均未在线，无法显示实时委托；历史数据仍保留在交易库中'
 }

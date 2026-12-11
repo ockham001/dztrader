@@ -155,43 +155,35 @@ describe('tdPanelState · no-online-accounts（#736 / ADR 0079 决策 1/2）', (
   })
 })
 
-describe('tdPanelEmptyText · no-online-accounts 文案（#736）', () => {
-  it('三个面板都说「无在线账户」，绝不说「暂无」', () => {
-    for (const kind of ['position', 'fund', 'order'] as const) {
-      expect(tdPanelEmptyText('no-online-accounts', kind)).toBe('无在线账户')
-      expect(tdPanelEmptyText('no-online-accounts', kind)).not.toContain('暂无')
-    }
+describe('tdPanelEmptyText · no-online-accounts 文案（#736 / #792 收窄到委托面板）', () => {
+  // #792 起只有委托面板维持在线口径（未登录即清空），该态只能由委托面板产生；持仓 / 资金
+  // 展示离线快照，生产调用面不再传 `hasOnlineAccounts`——测试不得再钉住不可达组合。
+  it('委托面板说「无在线账户」，绝不说「暂无」', () => {
+    expect(tdPanelEmptyText('no-online-accounts', 'order')).toBe('无在线账户')
+    expect(tdPanelEmptyText('no-online-accounts', 'order')).not.toContain('暂无')
   })
 
   it('与「未知」「暂无」是三条不同的事实（文案互不相同）', () => {
-    for (const kind of ['position', 'fund', 'order'] as const) {
-      const noOnline = tdPanelEmptyText('no-online-accounts', kind)
-      expect(noOnline).not.toBe(tdPanelEmptyText('no-accounts', kind))
-      expect(noOnline).not.toBe(tdPanelEmptyText('empty', kind))
-    }
+    const noOnline = tdPanelEmptyText('no-online-accounts', 'order')
+    expect(noOnline).not.toBe(tdPanelEmptyText('no-accounts', 'order'))
+    expect(noOnline).not.toBe(tdPanelEmptyText('empty', 'order'))
   })
 })
 
-describe('tdPanelNoOnlineBannerText（面板级「无在线账户」提示条文案，#736）', () => {
-  it('说明「全部交易账户均未在线」与「历史数据仍保留」，按面板种类给出实时对象', () => {
-    expect(tdPanelNoOnlineBannerText('position')).toContain('全部交易账户均未在线')
-    expect(tdPanelNoOnlineBannerText('position')).toContain('实时持仓')
-    expect(tdPanelNoOnlineBannerText('fund')).toContain('实时资金')
-    expect(tdPanelNoOnlineBannerText('order')).toContain('实时委托')
-    for (const kind of ['position', 'fund', 'order'] as const) {
-      const text = tdPanelNoOnlineBannerText(kind)
-      expect(text).toContain('历史数据仍保留在交易库中')
-      // 中性文案：不得把「账户未登录」说成空仓/暂无，也不承诺尚未实现的页面入口
-      expect(text).not.toContain('暂无')
-      expect(text).not.toContain('交易数据页')
-      expect(text).not.toContain('可查')
-    }
+describe('tdPanelNoOnlineBannerText（面板级「无在线账户」提示条文案，#736 / #792）', () => {
+  it('说明「全部交易账户均未在线」与「历史数据仍保留」，固定为委托口径（#792）', () => {
+    const text = tdPanelNoOnlineBannerText()
+    expect(text).toContain('全部交易账户均未在线')
+    expect(text).toContain('实时委托')
+    expect(text).toContain('历史数据仍保留在交易库中')
+    // 中性文案：不得把「账户未登录」说成空仓/暂无，也不承诺尚未实现的页面入口
+    expect(text).not.toContain('暂无')
+    expect(text).not.toContain('交易数据页')
+    expect(text).not.toContain('可查')
   })
 
   it('与未知态提示条区分：不引导排查网关进程（此时账户只是未登录，不是进程故障）', () => {
-    for (const kind of ['position', 'fund', 'order'] as const) {
-      expect(tdPanelNoOnlineBannerText(kind)).not.toContain('交易网关进程')
-      expect(tdPanelNoOnlineBannerText(kind)).not.toBe(tdPanelUnknownBannerText(kind))
-    }
+    expect(tdPanelNoOnlineBannerText()).not.toContain('交易网关进程')
+    expect(tdPanelNoOnlineBannerText()).not.toBe(tdPanelUnknownBannerText('order'))
   })
 })

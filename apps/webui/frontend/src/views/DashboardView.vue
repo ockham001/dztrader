@@ -556,7 +556,7 @@ const orderEmptyText = computed<string>(() => tdPanelEmptyText(orderPanelState.v
 const orderUnknownBanner = computed<string>(() => tdPanelUnknownBannerText('order'))
 
 /** 委托「无在线账户」提示条文案（no-online-accounts 时渲染，与未知条同位置/同中性色，#736） */
-const orderNoOnlineBanner = computed<string>(() => tdPanelNoOnlineBannerText('order'))
+const orderNoOnlineBanner = tdPanelNoOnlineBannerText()
 
 /** 空表槽位文案：只有「状态机确认 empty + 仅挂单过滤」时「无挂单」才是已知事实；
  *  降级/加载/失败/未知时必须先说状态（不得把「无法确认」说成「无挂单」）。 */
