@@ -1,7 +1,13 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { tdApi } from '@/api/td'
+import { isTdAccountReady } from '@/composables/tdAccountSession'
 import { createTdRetryTimer, tdDegradedText } from '@/composables/tdListStore'
+// `tdAccounts ↔ tdTradingAccounts` 是一对**静态 ESM 环**：`tdAccounts` 顶部静态 import 本
+// store（`clearAccountRows` 内取 `useTdTradingAccountsStore`），本文件反向 import 它只为读状态
+// 镜像。两侧都只在**函数体内**取用对方导出，ESM live binding 下安全（Pinia 跨 store 常规做法）
+// ——不得把 `useTdAccountsStore()` 提到模块求值期。
+import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useToastStore } from '@/stores/toast'
 import type { TdDegradedReason, TdRecentPayload, TdTradingAccountRow } from '@/types/api'
 
@@ -17,8 +23,9 @@ import type { TdDegradedReason, TdRecentPayload, TdTradingAccountRow } from '@/t
  *   或 `has_data:false` 占位行），丢一行就是向用户宣告一个并不存在的账户（契约 webui-ws
  *   §5 第 13 条：不用假数据冒充）。
  * - 资金行集合已经就是仪表盘账户范围的账户集合，信封 `online_accounts` 是独立的 Ready
- *   集合（仅用于离线判据兜底 / 刷新可点性），不存在列表工厂那种「在线集合 vs 已返回账户
- *   全集」的筛选推导。
+ *   集合（仅作离线判据的**兜底**——状态镜像未到达时回落；判据函数在 `composables/
+ *   tdAccountSession`，刷新守卫与视图 `canRefreshFunds` 同源，#792/#801），不存在列表工厂
+ *   那种「在线集合 vs 已返回账户全集」的筛选推导。
  *
  * 因此本文件是资金**更小的一份** store：REST 基线（单请求）+ WS 单行绝对态覆盖（同键
  * `seq` 大者胜）+ 降级退避 + `data_changed` 重置。展示/格式化纯函数在
@@ -36,7 +43,7 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
   // === 数据 ===
   /** 资金行（仪表盘账户范围每账户一行；按服务端 `account_id` 升序） */
   const rows = ref<TdTradingAccountRow[]>([])
-  /** 在线（Ready）账户集合（信封 online_accounts；离线判据兜底与刷新可点性，#792） */
+  /** 信封在线（Ready）账户集合（`online_accounts`；仅作离线判据兜底——状态镜像未到达时回落，#792/#801） */
   const onlineAccounts = ref<string[]>([])
   /** 当前交易日（信封 trading_day；资金行 date 是各账户锚点日，两者不同） */
   const tradingDay = ref<string | null>(null)
@@ -158,12 +165,16 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
    * 手动刷新单账户资金（契约 rest §2.9.11 / webui-ws §5 第 15 条）。
    *
    * - 离线（非 Ready）账户不得发起（REST 会 409）；返回值 false 表示未发起或失败。
+   *   可刷新判据与视图 `canRefreshFunds` **同源**：唯一判据函数 `isTdAccountReady`
+   *   （状态镜像优先、信封 `online_accounts` 只兜底，#792/#801），本处不另写一份。
    * - 成功只代表已写入事件通道：保持 pending，等**同账户新 seq** 清除（失败清 pending + 错误提示）。
    * - 3s 超时兜底提示「刷新超时，稍后自动更新」（与契约文案一致）。
    */
   async function refreshAccount(accountId: string): Promise<boolean> {
     if (disposed || accountId === '') return false
-    if (!onlineAccounts.value.includes(accountId)) return false
+    // 状态镜像优先、信封只兜底：只看信封会与视图漂移——状态帧已 Ready 而信封尚未刷新时，
+    // 视图按钮可点而这里会静默返回 false（#792/#801 同一判据的收敛）。
+    if (!isTdAccountReady(accountId, useTdAccountsStore().statuses, onlineAccounts.value)) return false
     if (refreshPending.value[accountId]) return false
     refreshPending.value = { ...refreshPending.value, [accountId]: true }
     const timer = setTimeout(() => {

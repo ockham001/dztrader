@@ -12,6 +12,7 @@ import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { createStyleRuleBody } from './styleRuleBody'
 import { useToastStore } from '@/stores/toast'
 import type { TdTradingAccountRow } from '@/types/api'
 
@@ -521,12 +522,7 @@ const fundsSource = readFileSync(
 )
 
 /** 取 FundsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
-function styleRuleBody(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = fundsSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
-  expect(match, `FundsTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
-  return match![1]
-}
+const styleRuleBody = createStyleRuleBody(fundsSource, 'FundsTab.vue')
 
 describe('FundsTab 列宽与横向滚动（#793）', () => {
   beforeEach(() => {

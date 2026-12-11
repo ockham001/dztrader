@@ -239,8 +239,10 @@ export interface TdWriteOkResponse {
  * - `position_effect` 只允许四个真实开平（本端点不接受 `Auto`：运维态手工单 v1 只出显式开平，
  *   ADR 0066；td 网关自 #580 起对策略侧的 AUTO 已支持，不是能力缺失。`Unknown` 非法）；
  * - 字符串字段超长服务端一律 400（不静默截断），前端提交前按字节校验；
- * - `strategy_id` 表达**归属**而非来源：缺省/空串由服务端回落保留值 `/manual`，
- *   任意文本（含不存在的策略名）都合法，副作用见契约 §2.9.12「约束」。
+ * - `strategy_id` 表达**归属**而非来源：缺省由服务端回落保留值 `/manual`；显式空串
+ *   （#787 之前落库、无归属字段的历史行在改价重报时原样透传）由服务端归一为 `/external`
+ *   （#801/#786：不回落成手工单）。任意文本（含不存在的策略名）都合法，副作用见契约
+ *   §2.9.12「约束」。
  */
 export interface TdPlaceOrderBody {
   account_id: string

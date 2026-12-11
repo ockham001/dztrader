@@ -34,7 +34,7 @@ struct TdPlaceOrderInput {
     DzPositionEffect position_effect = DZ_POSITION_EFFECT_OPEN;
     double price = 0.0;
     DzVolume volume = 0;
-    std::string strategy_id;  ///< 已按缺省规则填好（空串 → `/manual`）
+    std::string strategy_id;  ///< 缺省 /manual、空串 /external（#801）
 };
 
 /// 契约 §2.9.3 的 PascalCase 出账方向 → `DzDirection`。
@@ -76,7 +76,8 @@ std::optional<std::string> read_bounded_string(const nlohmann::json& body,
 }
 
 /// 契约 rest §2.9.12 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
-/// `strategy_id` 选填，缺失或空串 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）。
+/// `strategy_id` 选填：缺省 → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`）；显式空串 →
+/// 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`，历史空归属行改价重报，#801/#786）。
 std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& body) {
     if (!body.is_object()) {
         return std::nullopt;
@@ -130,20 +131,25 @@ std::optional<TdPlaceOrderInput> parse_place_order_body(const nlohmann::json& bo
     }
     input.volume = static_cast<DzVolume>(volume_value);
 
-    // strategy_id：选填；缺失 / 空串 → 保留值 `/manual`；非 string 或超长 → 400
+    // strategy_id：选填。**缺省** → 保留值 `/manual`（手工单默认归属）；**显式空串** →
+    // 保留值 `/external`（#801/#786：空串只可能来自 #787 之前落库、无归属字段的历史行——
+    // 改价重报原样透传原归属，服务端不得把它回落成手工单）；非 string 或超长 → 400。
     const auto strategy_it = body.find("strategy_id");
-    if (strategy_it == body.end() ||
-        (strategy_it->is_string() && strategy_it->get<std::string>().empty())) {
+    if (strategy_it == body.end()) {
         input.strategy_id = DZ_STRATEGY_ID_MANUAL;
     } else {
         if (!strategy_it->is_string()) {
             return std::nullopt;
         }
-        auto value = read_bounded_string(body, "strategy_id", sizeof(DzStrategyId) - 1);
-        if (!value.has_value()) {
-            return std::nullopt;
+        if (strategy_it->get<std::string>().empty()) {
+            input.strategy_id = DZ_STRATEGY_ID_EXTERNAL;
+        } else {
+            auto value = read_bounded_string(body, "strategy_id", sizeof(DzStrategyId) - 1);
+            if (!value.has_value()) {
+                return std::nullopt;
+            }
+            input.strategy_id = *value;
         }
-        input.strategy_id = *value;
     }
     return input;
 }
