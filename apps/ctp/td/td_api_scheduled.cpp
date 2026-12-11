@@ -79,15 +79,38 @@ void TdApi::on_sched_timer() {
         auto hh_mm = now.to_string("%H:%M");
         int weekday = static_cast<int>(now.weekday());  // ISO 8601: 1=周一...7=周日
 
-        // 多账户: is_logged_in 取 "是否存在任意 session" (与 md 单 session 的差异)
-        // 评估结果: Login 时连接所有未连接的 enabled 账户, Logout 时断开所有 sessions
+        // 多账户: 「是否已登录」不再等于「是否存在会话对象」(#791)。停在失败态的会话对象
+        // 不会被回收（回收判据只认 Idle），把它当「已登录」会让登录时刻永远等不到 ——
+        // 2026-12-11 实测账户因此挂了 1 小时 15 分钟直到排程登出。
+        //
+        // 两个判据分开, 原因见 evaluate_td_sched_decision 的注释:
+        // - 登出用「存在任意会话」(既有语义, 失败态会话也必须在登出时刻清理);
+        // - 恢复用「存在失败态的启用账户会话」(只对这些账户动手, 进行中/就绪都不碰)。
+        const bool has_any_session = !sessions_.empty();
+        bool has_failed_session = false;
+        for (const auto& [account_id, session] : sessions_) {
+            if (!td_state_is_login_failure(session->state())) {
+                continue;
+            }
+            const auto* account = find_account_in(config_, account_id);
+            if (account != nullptr && account->enabled) {
+                has_failed_session = true;
+                break;
+            }
+        }
         // 排程单一真相源：auto_login_config_（契约 auto-login 迁移完成）
-        bool is_logged_in = !sessions_.empty();
         auto sched = to_sched_view(auto_login_config_.config());
-        auto action = evaluate_sched_action(sched, weekday, hh_mm, is_logged_in);
+        const TdSchedDecision decision =
+            evaluate_td_sched_decision(sched, weekday, hh_mm, has_any_session, has_failed_session);
 
-        switch (action) {
-            case AutoSchedAction::Login: {
+        switch (decision) {
+            case TdSchedDecision::Login: {
+                // 锁号后停止自动重试 (#791): 柜台已明确禁止登录/认证, 再试只会更糟,
+                // 必须人工改配置或联系柜台解除 —— 自动恢复同样被拦 (见下个分支)。
+                if (login_lockout_.locked()) {
+                    SPDLOG_WARN("auto sched login skipped | reason=login_lockout time={}", hh_mm);
+                    break;
+                }
                 SPDLOG_INFO("auto sched login | time={} weekday={}", hh_mm, weekday);
                 // 对所有 enabled 且未连接的账户调用 connect_account_by_id
                 // (已连接的跳过, 幂等)
@@ -98,7 +121,16 @@ void TdApi::on_sched_timer() {
                 }
                 break;
             }
-            case AutoSchedAction::Logout: {
+            case TdSchedDecision::Recover: {
+                if (login_lockout_.locked()) {
+                    SPDLOG_WARN("auto sched recover skipped | reason=login_lockout time={}", hh_mm);
+                    break;
+                }
+                SPDLOG_INFO("auto sched login recover | time={} weekday={}", hh_mm, weekday);
+                recover_failed_login_sessions(hh_mm);
+                break;
+            }
+            case TdSchedDecision::Logout: {
                 SPDLOG_INFO("auto sched logout | time={} weekday={}", hh_mm, weekday);
                 // 收集 account_id 列表, 避免迭代器失效 (disconnect_account_by_id 会 erase)
                 std::vector<std::string> ids;
@@ -111,7 +143,7 @@ void TdApi::on_sched_timer() {
                 }
                 break;
             }
-            case AutoSchedAction::None:
+            case TdSchedDecision::None:
                 break;
         }
     } catch (const std::exception& e) {
@@ -122,6 +154,40 @@ void TdApi::on_sched_timer() {
         schedule_auto_sched_timer();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("schedule_auto_sched_timer failed | error=\"{}\"", e.what());
+    }
+}
+
+void TdApi::recover_failed_login_sessions(const std::string& hh_mm) {
+    // #791: 登录时刻发现失败态 → 自动执行既有恢复两段式「先登出、再登录」
+    // (ADR 0051 决策 4 的自动化版)。只动登录链失败态五态 (契约 td-status §2.2);
+    // 进行中 (连接中 → 收尾查询) 与就绪会话不在名单里, 绝不打断。
+    //
+    // 为什么不能只调 connect_account_by_id: 失败态的会话对象仍在 sessions_ 里, 它的幂等
+    // 守卫 (find_session != nullptr → skip) 会静默跳过 —— 这正是 2026-12-11 现场账户
+    // 「挂到下一个登出时刻」的直接机制。
+    struct RecoverTarget {
+        std::string account_id;
+        TdState state;
+    };
+    std::vector<RecoverTarget> targets;
+    for (const auto& [account_id, session] : sessions_) {
+        if (!td_state_is_login_failure(session->state())) {
+            continue;
+        }
+        const auto* account = find_account_in(config_, account_id);
+        if (account == nullptr || !account->enabled) {
+            SPDLOG_INFO("auto sched recover skipped | account={} reason=account_disabled",
+                        account_id);
+            continue;
+        }
+        targets.push_back({account_id, session->state()});
+    }
+    for (const auto& target : targets) {
+        SPDLOG_INFO("auto sched recover | account={} state={} time={}", target.account_id,
+                    magic_enum::enum_name(target.state), hh_mm);
+        // 先登出 (推终态 + 销毁会话) 再登录: 顺序不能反, 反了会被上面的幂等守卫跳过。
+        disconnect_account_by_id(target.account_id);
+        connect_account_by_id(target.account_id);
     }
 }
 

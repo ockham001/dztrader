@@ -1194,6 +1194,9 @@ void TdApi::broadcast_health(const std::string& account_id, TdHealth now) {
 }
 
 void TdApi::publish_changed_states() {
+    // #791: 先扫锁号标记 —— 它要读「上一次发布键里的状态」当迁移前的状态, 而下面的
+    // update_status 会用本轮状态覆盖发布键, 放在后面就只看到同一个状态、永远判不出迁移。
+    update_login_lockout_marker();
     std::vector<TdSessionStatusSnapshot> snapshots;
     snapshots.reserve(sessions_.size());
     for (const auto& [account_id, session] : sessions_) {
@@ -1219,6 +1222,43 @@ void TdApi::publish_changed_states() {
         update_status(account_id, /*publish_progress=*/!only_compliance);
     }
     reap_terminated_sessions();
+}
+
+void TdApi::update_login_lockout_marker() {
+    // #791: 柜台锁号（连续登录失败次数超限 / IP 被禁止登入 / 认证失败进入禁止列表）一旦出现，
+    // 自动重试只会把账户 / IP 打得更死 —— 置进程级锁号标记，由 on_sched_timer 拦下自动登录
+    // 与自动恢复（#786 拍板：停止重试的作用域是进程级）。标记放 TdApi 而不是 AccountSession：
+    // 会话对象登出即销毁，而柜台锁号不会因本地登出解除（放会话里等于每次重登就忘掉，
+    // 自动重试继续打柜台）。
+    //
+    // 检测点选在主循环 sweep 而不给 AccountSession 再加一路回调/构造参数：auth/login 失败
+    // 已经把 CTP ErrorID 落在 last_error.error_id 上（契约 td-status §2.5），sweep 紧跟事件
+    // 批处理、早于下一分钟的排程评估，因此命中的那次失败不会漏出一次自动重试。
+    for (const auto& [account_id, session] : sessions_) {
+        const TdStatus& status = session->state_machine().status();
+        const int error_id = status.last_error ? status.last_error->error_id : 0;
+        if (login_lockout_.observe_login_failure(status.state, error_id)) {
+            SPDLOG_ERROR("td login lockout detected, auto retry stopped | account={} error_id={}",
+                         account_id, error_id);
+            // ERROR 级 / popup=false：只进消息中心（ADR 0080 决策 2 的必达面）。toast 白名单
+            // 新增站点要同步契约 notify-ui 的站点表与计数，不在本票写作用域；账户卡片上
+            // 「上次失败：原因（时间）」由既有 last_error 承担，两处合起来是明确告知。
+            notify_ui_.error(
+                std::format("账户 {} 被柜台锁定（{}，错误码 {}），已停止自动登录与自动恢复；"
+                            "需要人工处理：请核对登录配置并联系期货公司解除限制后再登录",
+                            account_id, td_login_lockout_reason(error_id), error_id),
+                /*popup=*/false, account_id);
+        }
+        // 登录成功（未建立 → 已建立）清除标记：柜台侧失败计数随登录成功复位。
+        // 「上一次状态」取上次发布键里的 state（本函数在 update_status 之前调用，见
+        // publish_changed_states）；无历史记录时传当前状态 = 不构成迁移。
+        const auto published = account_last_published_.find(account_id);
+        const TdState previous =
+            published != account_last_published_.end() ? published->second.state : status.state;
+        if (login_lockout_.observe_login_established(previous, status.state)) {
+            SPDLOG_INFO("td login lockout cleared | account={}", account_id);
+        }
+    }
 }
 
 void TdApi::reap_terminated_sessions() {

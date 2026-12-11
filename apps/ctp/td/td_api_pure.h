@@ -8,6 +8,7 @@
 
 #include <dztrader/data_type.h>  // DzAccountState
 
+#include "common/trading_calendar.h"  // AutoLoginSchedView (自动调度决策入参)
 #include "td/td_config.h"
 #include "td/td_state.h"  // TdState (会话拆除判据)
 
@@ -107,6 +108,100 @@ struct AccountStatusCache {
     DzAccountState state = DZ_ACCOUNT_OFFLINE;  ///< 上次推送的三态
     int32_t date = 0;                           ///< 上次推送的帧内交易日 (account_status_date)
 };
+
+// ============================================================================
+// #791 登录失败自动恢复与柜台锁号
+// （契约《帧契约：交易账户连接控制》「登录失败自动恢复」/《帧契约：自动登录/登出排程》
+//   「运行时排程语义」）
+// ============================================================================
+
+/// 登录链失败态（契约 td-status §2.2 五态）：`AuthFailed` / `LoginFailed` /
+/// `SettlementConfirmFailed` / `InstrumentsLoadFailed` / `PositionQueryFailed`。
+///
+/// **判据用途**：自动登录排程的「该不该恢复」只看这五个状态。停在失败态的会话对象仍在
+/// `sessions_` 里（回收判据只认 `Idle`），把它当成「已登录」正是 #791 修掉的缺陷；
+/// 反过来，进行中的状态也绝不能被打断，所以恢复动作只能由本函数命中时触发。
+bool td_state_is_login_failure(TdState state) noexcept;
+
+/// 登录链进行中态（连接中 → 收尾查询，含登录成功后尚未就绪的各段）。
+/// 判据用途：测试与审计面——恢复机制**只**在失败态动手，本函数为真的状态一律不得打断。
+bool td_state_is_login_in_progress(TdState state) noexcept;
+
+/// 登录是否已成功建立（状态机已越过柜台受理 `ReqUserLogin` 的成功点：`LoggedIn` 及其后的
+/// 链段）。判据用途：柜台锁号标记只在登录成功后清除（柜台侧失败计数随登录成功复位）。
+/// `Disconnected` 不算——它可能来自 `Ready`，也可能来自连接中，不构成「登录成功过」的证据。
+bool td_state_login_established(TdState state) noexcept;
+
+/// 柜台锁号错误码（`third_party/ctp/{linux,windows}/error.xml`，两平台同值同文案）：
+/// - 75  `LOGIN_FORBIDDEN`「连续登录失败次数超限，登录被禁止」
+/// - 143 `IP_FORBIDDEN`「您登录失败次数过多，IP 被禁止登入CTP」
+/// - 4060 `AUTH_IP_FORBIDDEN`「您认证失败次数过多，IP 进入认证禁止列表」
+inline constexpr int kCtpLoginForbiddenErrorId = 75;
+inline constexpr int kCtpIpForbiddenErrorId = 143;
+inline constexpr int kCtpAuthIpForbiddenErrorId = 4060;
+
+/// 是否柜台锁号错误码（75 / 143 / 4060）。命中 = 必须人工改配置或联系柜台解除，自动重试
+/// 只会把账户 / IP 打得更死——这是 #791「不做周期性定时重试」的直接理由。
+bool td_is_login_lockout_error(int error_id) noexcept;
+
+/// 锁号错误码的用户可读原因（中文，用于 NOTIFY_UI 正文）；非锁号码返回空串。
+std::string_view td_login_lockout_reason(int error_id) noexcept;
+
+/// 进程级柜台锁号标记（#791）。
+///
+/// **为什么是进程级**：会话对象登出即销毁，而柜台锁号不会因本地登出解除——标记放会话里
+/// 等于每次重登就忘掉，自动重试继续打柜台。按 #786 拍板，「命中即停止自动重试」的作用域
+/// 也是进程级：IP 级锁号（143 / 4060）本就约束同一 IP 上的全部账户，且必须人工改配置，
+/// 半自动地跳过某一个账户只会让人误以为系统还在工作。
+///
+/// 状态只有两条迁移：观察到登录链失败态且 `last_error.error_id` 命中锁号三码 → 置位；
+/// 观察到**登录成功迁移**（{@link td_state_login_established} 未建立 → 已建立）→ 清除。
+class TdLoginLockout {
+public:
+    /// 观察一条会话状态快照（主循环 sweep 每轮每账户调用一次）。
+    /// @param error_id `last_error.error_id`（无失败记录传 0）
+    /// @return 本次是否**新置位**——调用方据此只推一条告知（已置位时不重复打扰）
+    bool observe_login_failure(TdState state, int error_id) noexcept;
+
+    /// 观察一条会话状态迁移，登录成功时清除标记。
+    ///
+    /// 判据是**迁移**而不是当前态：锁号命中时进程里可能本来就有别的就绪账户，若按当前态
+    /// 判定，标记会在置位后的下一轮 sweep 被那个既有就绪账户立刻清掉，等于没置位。
+    /// @param previous 上一次观察到的状态（无历史时传与 current 相同的值，不构成迁移）
+    /// @param current 当前状态
+    /// @return 本次是否清除
+    bool observe_login_established(TdState previous, TdState current) noexcept;
+
+    [[nodiscard]] bool locked() const noexcept { return locked_; }
+
+private:
+    bool locked_ = false;
+};
+
+/// 自动调度决策（td 多账户版，契约《帧契约：自动登录/登出排程》「运行时排程语义」）。
+///
+/// 正常语义与 `evaluate_sched_action` 逐字一致（`enabled=false` 零动作 / 交易日窗口 /
+/// 登出优先 / 跨午夜区间）；`Recover` 是 #791 新增的第四种结果：**登录时刻**已有会话、
+/// 且其中有会话停在登录链失败态 → 只对这些会话执行「先登出、再登录」。
+///
+/// 为什么不是把 `is_logged_in` 改成「会话就绪」直接喂 `evaluate_sched_action`：那个布尔
+/// 同时门控登出（`is_logged_in` 为真才在 `logout_time` 拆会话），改口径会让「有会话但
+/// 没就绪」的进程在登出时刻不再清理。本函数把两个方向拆开，登出判据保持「存在会话」。
+enum class TdSchedDecision {
+    None,     ///< 无动作
+    Login,    ///< 登录时刻且无会话：为 enabled 且无会话的账户发起登录（既有行为）
+    Logout,   ///< 登出时刻且存在会话：断开全部会话（既有行为，登出优先）
+    Recover,  ///< 登录时刻且存在失败态会话：仅对失败态会话执行「先登出、再登录」（#791）
+};
+
+/// 评估当前分钟的自动调度决策。
+/// @param has_any_session 当前是否存在任意会话（登出判据，保持既有语义）
+/// @param has_failed_session 是否存在停在登录链失败态的**启用**账户会话（恢复判据）
+TdSchedDecision evaluate_td_sched_decision(const AutoLoginSchedView& sched,
+                                           int weekday,
+                                           std::string_view hh_mm,
+                                           bool has_any_session,
+                                           bool has_failed_session);
 
 }  // namespace dztrader::ctp
 
