@@ -9,9 +9,9 @@
 「openctp TTS CTPAPI 兼容接口（厂商二进制，未附许可文本）」一节。
 
 本文件是 vendored **机械事实的唯一记录**（上游版本、发布包哈希、逐文件 SHA-256），由
-`scripts/check_openctp_vendored.py --check` 校验。机器守卫只做**逐文件 SHA 对账**：不做 zip
-同步、不代做编码转换——编码规范化是升级者手工步骤（见「已知偏离 1」「升级纪律」）。与许可
-声明分开：法律文档不承载易失的机械细节。
+`scripts/check_openctp_vendored.py --check` 校验。机器守卫做**集合、逐文件 SHA、记录格式、
+文本编码四类对账（R1–R4）**：不做 zip 同步、不代做编码转换——编码规范化是升级者手工步骤
+（见「已知偏离 1」「升级纪律」）。与许可声明分开：法律文档不承载易失的机械细节。
 
 ## 上游与版本
 
@@ -64,7 +64,7 @@
 > `file` 报 ISO-8859 + CRLF），ADR 0081 决策 6 括号里的「openctp 包本身是 UTF-8 + LF」假设
 > **不成立**。入库头文件按 **#766 Lead 拍板 A** 规范化为 **UTF-8（无 BOM）+ LF**，原因是 MSVC
 > `/utf-8 /W4 /WX` 对非 UTF-8 源文件报 **C4828**，Windows Release CI 必红。两平台副本逐字节
-> 相同；决策 6 的其余口径（只做逐文件 SHA 对账、不做 zip 同步）不变，ADR 侧的修正记录见
+> 相同；决策 6 的其余口径（不做 zip 同步、不做编码转换；文本编码现由 R4 机械校验）不变，ADR 侧的修正记录见
 > [ADR 0081](../../../docs/adr/0081-openctp-tts-compat-gateway.md) 文末 `## Amend (#766)`。
 
 ## 文件清单（11）
@@ -85,7 +85,7 @@
 | `windows/thosttraderapi_se.lib` | `dbafc97e15c1b63c241dcf5c392e21087aef209a881bca17654d363dbb422be1` |
 <!-- vendor-openctp-tts:manifest:end -->
 
-## 校验规则（R1–R3）
+## 校验规则（R1–R4）
 
 `--check` 与 `--selftest` 都跑这套规则；`--selftest` 逐类注入已知违例验证检出能力。
 
@@ -94,6 +94,7 @@
 | R1 | 仓库文件集合 = 清单条目 = 固定 11 个文件（多一个少一个都红；出现行情库 `thostmduserapi_se` 时给出明示错误） |
 | R2 | 逐文件 SHA-256 与清单一致 |
 | R3 | 本记录可机械解析字段格式合法：清单 markers、`版本` / `发布包文件` / `发布包 SHA-256` 行、清单行格式 |
+| R4 | 文本编码：8 个 `.h` 必须能按 UTF-8 解码、无 BOM、无 CR（LF 行尾）；3 个厂商二进制（`.so` / `.dll` / `.lib`）豁免，`VENDORED.md` 自身由 R3 管 |
 
 ## 升级纪律
 
@@ -123,12 +124,13 @@ python3 scripts/check_openctp_vendored.py --check
 
 期望输出：
 
-- `--selftest`：`selftest: N cases (coverage: missing, extra, sha-mismatch, bad-record)`，退出码 0；
+- `--selftest`：逐 case 打印 `selftest ok ...`，末行
+  `selftest: 14 cases (coverage: missing, extra, sha-mismatch, bad-record, encoding)`，退出码 0；
 - `--check`：`OK: 11 vendor files match third_party/openctp/tts/VENDORED.md`，退出码 0。
 
 硬约束：
 
-1. **没有 sync 生成器**：清单由升级者手工更新，`--check` 的 R1 / R2 / R3 是唯一守卫，
+1. **没有 sync 生成器**：清单由升级者手工更新，`--check` 的 R1–R4 是唯一守卫，
    不许为了「让校验通过」去改清单——文件与清单不一致时先查文件；
 2. **版本、文件、本记录同一次提交**（与 `third_party/ctp/VENDORED.md`、nlohmann/json 的
    vendored 纪律一致）；
@@ -138,7 +140,7 @@ python3 scripts/check_openctp_vendored.py --check
 ## 校验
 
 ```bash
-python3 scripts/check_openctp_vendored.py --check            # R1–R3（只读，不需要发布包）
-python3 scripts/check_openctp_vendored.py --selftest         # 临时目录注入四类违例（不碰工作区）
+python3 scripts/check_openctp_vendored.py --check            # R1–R4（只读，不需要发布包）
+python3 scripts/check_openctp_vendored.py --selftest         # 临时目录注入各类违例（missing / extra / sha-mismatch / bad-record / encoding；不碰工作区）
 python3 scripts/check_openctp_vendored.py --check --root <dir>  # 指定扫描根（单测 / 排障）
 ```
