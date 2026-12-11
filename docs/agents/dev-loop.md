@@ -18,11 +18,11 @@
 
 ### 拆票 → 实现交接（design-close handoff）
 
-拆票完成时**先写交接、再停**：`.cache/handoff/$(date +%F)-design-close.md`。文件名日期**执行时现取**，不预填、不复用模板里别人的日期。逐票实现另开新会话，这份文件是下游唯一的设计侧上下文——没有它，实现会话只能考古会话日志（波 763 实测 5.5 min / ≈25 次调用）。
+拆票完成时**先写交接、再停**：`.cache/handoff/$(date +%F)-design-close.md`。文件名日期**执行时现取**，不预填、不复用模板里别人的日期；同一天有多个设计会话时加 spec 号区分（`$(date +%F)-<spec#>-design-close.md`）。逐票实现另开新会话，这份文件是下游唯一的设计侧上下文——没有它，实现会话只能考古会话日志（波 763 实测 5.5 min / ≈25 次调用）。
 
 三项必备，缺一不可：
 
-1. **机械事实核验**：spec / AC 里的可数事实逐条给出**命令 + 输出**（文件数、编码、版本、SHA），供下游与 verifier 直接复用，不再「原文如此」（判据见 [verifier-prompt](verifier-prompt.md) §2 第 1 步）。
+1. **机械事实核验**：spec / AC 里的可数事实逐条给出**命令 + 输出**（文件数、编码、版本、SHA），供下游与 verifier 直接复用，不再「原文如此」（判据见 [verifier-prompt](verifier-prompt.md) §2 第 4 步）。
 2. **凭据 / 端点的持久化位置**：用户口头给出的凭据 / 端点**当场**落 `.cache/<wave>/env.sh`（gitignore、`chmod 600`），handoff 只写路径与变量名（`source .cache/<wave>/env.sh`；如 `OPENCTP_USER`），**不写值**。
 3. **环境断言 + 取证命令**：二进制新旧、端口、进程、配置位置，逐条附命令 / mtime / hash（下游据此前先复核，规则同步骤 7）。
 

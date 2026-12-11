@@ -183,6 +183,6 @@ handle 时才对——比编译期隔离脆弱得多，且把「哪个库生效�
 
 ## Amend (#782)
 
-**Amend (#766) 末句「`scripts/check_openctp_vendored.py` 仍只跑 R1–R3」就当前状态不再成立（原文保留，ADR 不可变）。** #780 给该检查器新增 **R4 文本编码**规则：8 个 vendored `.h` 必须能按 UTF-8 解码、无 BOM、无 CR（3 个厂商二进制豁免，`VENDORED.md` 自身仍由 R3 管），三类违例（非法 UTF-8 / BOM / CR），`--selftest` 现 14 cases、coverage 含 `encoding`。规则口径真相源是 `scripts/check_openctp_vendored.py` 模块 docstring 与 [third_party/openctp/tts/VENDORED.md](../../third_party/openctp/tts/VENDORED.md) 的「校验规则（R1–R4）」。
+**Amend (#766) 末段括号内「`scripts/check_openctp_vendored.py` 仍只跑 R1–R3」就当前状态不再成立（原文保留，ADR 不可变）。** #780 给该检查器新增 **R4 文本编码**规则：8 个 vendored `.h` 必须能按 UTF-8 解码、无 BOM、无 CR（3 个厂商二进制豁免，`VENDORED.md` 自身仍由 R3 管），三类违例（非法 UTF-8 / BOM / CR），`--selftest` 现 14 cases、coverage 含 `encoding`。规则口径真相源是 `scripts/check_openctp_vendored.py` 模块 docstring 与 [third_party/openctp/tts/VENDORED.md](../../third_party/openctp/tts/VENDORED.md) 的「校验规则（R1–R4）」。
 
 本 Amend 不改变决策 1–7 与既有 Amend 的其他口径：不做 zip 同步、不做编码转换（R4 只校验，转码仍是升级者手工步骤）。
