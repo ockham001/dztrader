@@ -627,9 +627,8 @@ TEST_F(TdCancelOrderTest, ReconnectDayLoadDoesNotOverwriteRuntimeLocator) {
 // ============================================================================
 // #788: 外部单与本地单走同一条撤单定位登记路径
 //
-// 撤单能力只由「有没有定位信息」决定，**与来源无关**（`is_external` 只是首条回报时映射未
-// 命中的瞬时标签，不参与能力判定）。外部单的首条委托回报同样登记 `CancelContext`，登录日
-// 装载也按定位字段重建它 —— 因此外部单可撤、进批量撤单范围。
+// 撤单能力只由「有没有定位信息」决定，**与来源无关**。外部单的首条委托回报同样登记
+// `CancelContext`，登录日装载也按定位字段重建它 —— 因此外部单可撤、进批量撤单范围。
 // ============================================================================
 
 TEST_F(TdCancelOrderTest, ExternalLiveReportRegistersCancelContextThenCancelUsesMethodA) {
@@ -1036,7 +1035,7 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
         }
     }
     EXPECT_EQ(order_frames, 0) << "replayed legs must be swallowed, never re-forwarded";
-    // 无新行、无 is_external 假行（orders 表唯一键是 order_id；外部单会生成新 id）。
+    // 无新行、无外部单假行（orders 表唯一键是 order_id；外部单会生成新 id）。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '/external'"), 0);
     // 映射仍完好：撤单照常对 3 条 leg 各发一次。
@@ -1046,10 +1045,8 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
 
 TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttribution) {
     // #788: 重启后登录日装载把**带定位字段的外部单**也重建进映射（本票唯一的行为变化）。
-    // 因此它的重放回报走「本地单」分支、瞬态 `is_external` 翻 0 —— 可观察结果必须不变：
+    // 因此它的重放回报走「本地单」分支 —— 可观察结果必须不变：
     // 重放被去重基准吞掉（不推帧 / 不落库 / 不分配 seq），库内归属仍是 `/external`。
-    // 这是本票故意接受的形态（#786 Implementation Decisions 第一层：`is_external` 不参与
-    // 任何能力判据，`is_external` 字段本身由 #789 删除）。
     insert_day_order(/*order_id=*/501, "000000000501", "    900501",
                      /*extra_ext=*/{{kOrderExtUpdateTime, kReportEpoch}},
                      /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
@@ -1077,7 +1074,7 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     SQLite::Statement q(db, "SELECT strategy_id FROM orders WHERE order_id = 501");
     ASSERT_TRUE(q.executeStep());
     EXPECT_EQ(q.getColumn(0).getString(), DZ_STRATEGY_ID_EXTERNAL)
-        << "attribution must not be rewritten by the transient is_external flip";
+        << "attribution must not be rewritten by a replayed report";
 }
 
 }  // namespace

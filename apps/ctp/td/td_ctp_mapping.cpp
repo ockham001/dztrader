@@ -396,7 +396,6 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     // ---- CTP 扩展字段 ----
     copy_to_dz(r.order_ref, o.OrderRef);
     copy_to_dz(r.external_order_id, o.OrderSysID);
-    r.is_external = 0;      // 留 0, AccountSession 后填
     r.volume_canceled = 0;  // 留 0, AccountSession 在 on_rtn_order 中推导
     r.error_id = 0;         // OnRtnOrder 不带 ErrorID, 留 0; 拒单场景由 OnErrRtnOrderInsert 填
 
@@ -484,7 +483,6 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     r.base.time = parse_ctp_time(t.TradeTime);
 
     // ---- CTP 扩展字段 ----
-    r.is_external = 0;  // 留 0, AccountSession 按 OrderRefMap 是否有策略归属后填（#787 归一输入）
     // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
     {
         dztrader::Date d{trading_day};

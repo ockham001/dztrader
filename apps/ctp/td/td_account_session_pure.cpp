@@ -104,17 +104,8 @@ const DzOrderId* OrderRefMap::find_by_order_ref(const std::string& order_ref) co
     return (it != ref_to_id_.end()) ? &it->second : nullptr;
 }
 
-const DzOrderId* OrderRefMap::find_by_sys_id(const std::string& sys_id) const {
-    auto it = sys_to_id_.find(sys_id);
-    return (it != sys_to_id_.end()) ? &it->second : nullptr;
-}
-
 void OrderRefMap::insert_by_order_ref(const std::string& order_ref, DzOrderId order_id) {
     ref_to_id_[normalize_order_ref(order_ref)] = order_id;
-}
-
-void OrderRefMap::insert_by_sys_id(const std::string& sys_id, DzOrderId order_id) {
-    sys_to_id_[sys_id] = order_id;
 }
 
 void OrderRefMap::erase_by_order_ref(const std::string& order_ref) {
@@ -221,7 +212,6 @@ void OrderRefMap::erase_parent_effect(DzOrderId order_id) { id_to_parent_effect_
 
 void OrderRefMap::clear() noexcept {
     ref_to_id_.clear();
-    sys_to_id_.clear();
     id_to_ctx_.clear();
     id_to_strategy_.clear();
     id_to_parent_effect_.clear();

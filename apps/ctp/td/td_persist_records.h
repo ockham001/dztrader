@@ -3,7 +3,6 @@
 
 #include <cstdint>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include <dztrader/struct.h>  // DzOrderReport/DzTradeReport
@@ -110,7 +109,6 @@ struct OrderRecord {
     char trading_day[9];         ///< "YYYYMMDD" 文本 (交易库 date 列, base.date 是 DzDate)
     char order_ref[13];          ///< CTP OrderRef (12 位 + null；父单**主 leg**)
     char external_order_id[21];  ///< CTP OrderSysID (20 位 + null；父单**主 leg**)
-    int8_t is_external;          ///< 是否外部订单 (CTP 返回的, 非本系统发出)
     /// 父单拆单后该 leg 的**真实开平**（#580 / ADR 0069 Consequences）。
     ///
     /// `base.position_effect` 是**父单语义**（AUTO 委托对外就是 AUTO）；本字段是内部事实：
@@ -126,7 +124,7 @@ struct OrderRecord {
     /// 只认平仓开平（`PositionHolding::apply_order` 对 AUTO 直接 return）。只恢复父单 AUTO
     /// 会让在飞平仓腿的冻结凭空消失 → 可用量虚高 → 超平。
     int8_t leg_position_effect;  ///< 见上；AUTO（= 0）= 与父单相同（不重复存）
-    char reserved[6];            ///< 对齐 int32_t volume_canceled 到 8 字节边界
+    char reserved[7];            ///< 对齐 int32_t volume_canceled 到 8 字节边界
     int32_t volume_canceled;     ///< 已撤数量
     int64_t insert_time;         ///< epoch seconds (会话交易日 + CTP InsertTime, 不采信 InsertDate)
     int64_t update_time;         ///< epoch seconds (会话交易日 + CTP UpdateTime)
@@ -157,33 +155,7 @@ struct OrderRecord {
 struct TradeRecord {
     DzTradeReport base;   ///< SHM 帧字段
     char trading_day[9];  ///< "YYYYMMDD" 文本 (交易库 date 列)
-    /// 是否外部单（非本系统发出，映射里查不到策略归属）。**归属归一的输入**（#787）：
-    /// 为 1 且 `base.strategy_id` 为空时，帧与落库都写保留值 `/external`（不再是空串）。
-    /// 无对应 DB 列——只决定 `strategy_id` 列的值（ADR 0041 决策 3 的保留标识表达方式）；
-    /// 由 AccountSession 在回报到达时判定（本地单在 place_order / 登录日装载必登记策略名）。
-    /// 读端（登录日装载的 `load_day_trades`）不重建该标志：它只服务写端归一，读端直接用列值。
-    int8_t is_external = 0;
 };
-
-// ============================================================================
-// 归属字段归一（#787）：外部单的空归属写成保留策略标识 `/external`。
-//
-// **唯一实现**：帧构造（`AccountSession::on_rtn_order` / `on_rtn_trade`）与落库
-// （`bind_order` / `bind_trade`）都调用它。帧侧先把值写对，落库侧再调用一次因此**幂等**；
-// 两条路径不可能对「空串何时算外部单」各写一套规则而漂移（ADR 0041 决策 3：外部单/手工单/
-// 同步单都用保留标识表达，没有 is_external 列）。
-// ============================================================================
-
-/// @param strategy_id 记录当前的策略标识（可以为空串）
-/// @param is_external 该记录是否外部单（非本系统发出 / 映射里没有策略归属）
-/// @return 应写进帧 / 落库的策略标识：外部单且为空 → `DZ_STRATEGY_ID_EXTERNAL`；否则原样返回
-[[nodiscard]] inline std::string normalize_external_strategy_id(std::string_view strategy_id,
-                                                                bool is_external) {
-    if (is_external && strategy_id.empty()) {
-        return std::string(DZ_STRATEGY_ID_EXTERNAL);
-    }
-    return std::string(strategy_id);
-}
 
 // ============================================================================
 // #739 结算单归档（对应 settlement_statements 表, PK = account_id + date）：

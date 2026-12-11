@@ -656,7 +656,7 @@ TEST(ReportFilterBatchScope, IncludesExternalOrders) {
     // 上下文分类（有定位 → accepted / failed，没有 → failed，绝不静默跳过）。
     auto f = ReportFilter::load({}, {});
     OrderRecord parent = make_parent(41, /*volume=*/2);
-    parent.is_external = 1;
+    std::strcpy(parent.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
     f.seed_parent(parent);
     f.add_planned_leg(
         41, ReportFilter::PlannedLeg{

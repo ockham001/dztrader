@@ -137,7 +137,6 @@ OrderRecord ReportFilter::leg_row_from_ext(const OrderRecord& parent, const Orde
     row.volume_canceled = leg.volume_canceled;
     row.insert_time = leg.insert_time;
     row.update_time = leg.update_time;
-    row.is_external = parent.is_external;
     return row;
 }
 
@@ -481,7 +480,6 @@ const OrderRecord& ReportFilter::accept_leg_report(const OrderRecord& rec, uint6
         const double kept_avg = parent.row.base.avg_price;
         const uint64_t kept_seq = parent.row.base.seq;
         parent.row.base = rec.base;
-        parent.row.is_external = rec.is_external;
         copy_into(parent.row.trading_day, std::string(rec.trading_day));
         parent.row.base.status = kept_status;
         parent.row.base.volume = kept_volume > 0 ? kept_volume : rec.base.volume;

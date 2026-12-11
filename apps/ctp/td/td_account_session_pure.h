@@ -57,7 +57,7 @@ struct CancelContext {
 /// 非数字 / 空串**原样返回**（外部单的 OrderRef 可能是任意字符串，强制补零会造出假键）。
 [[nodiscard]] std::string normalize_order_ref(const std::string& order_ref);
 
-/// order_ref / OrderSysID -> DzOrderId 映射表 (设计 §9.3)
+/// order_ref -> DzOrderId 映射表 (设计 §9.3)
 ///
 /// 线程模型: 仅主线程访问, 无锁
 /// 生命周期: 进程生命周期内累积, 不清空 (设计 §9.4 RESTART 重传去重)
@@ -68,8 +68,6 @@ class OrderRefMap {
 public:
     /// 按 order_ref 查 DzOrderId, 未找到返回 nullptr
     const DzOrderId* find_by_order_ref(const std::string& order_ref) const;
-    /// 按 OrderSysID 查 DzOrderId, 未找到返回 nullptr
-    const DzOrderId* find_by_sys_id(const std::string& sys_id) const;
     /// 按 DzOrderId 查该父单**全部 leg** 的撤单上下文 (登记顺序 = 发单顺序); 未登记返回
     /// nullptr。
     ///
@@ -84,7 +82,6 @@ public:
                                              const std::string& order_ref) const;
 
     void insert_by_order_ref(const std::string& order_ref, DzOrderId order_id);
-    void insert_by_sys_id(const std::string& sys_id, DzOrderId order_id);
     void erase_by_order_ref(const std::string& order_ref);
 
     /// C4/#583: 登记**一条 leg** 的撤单上下文 (place_order 每条 leg 发送成功后 /
@@ -128,7 +125,6 @@ public:
 
 private:
     std::unordered_map<std::string, DzOrderId> ref_to_id_;
-    std::unordered_map<std::string, DzOrderId> sys_to_id_;
     /// C4/#583: DzOrderId -> 该父单**全部 leg** 的 CancelContext (按登记顺序).
     /// 父单一槽装不下 N 条 leg: 单槽版本下 AUTO 拆 3 leg 只留得下最后一笔的定位,
     /// 撤单只能撤 1 个 leg（#583 修的就是它）。

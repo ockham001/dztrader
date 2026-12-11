@@ -178,7 +178,6 @@ std::vector<OrderRecord> load_day_orders(SQLite::Database& db,
         r.base.avg_price = stmt.getColumn(14).getDouble();
         r.base.seq = static_cast<uint64_t>(stmt.getColumn(15).getInt64());
         fill_order_ext(r, stmt.getColumn(16).getString());
-        r.is_external = (std::string_view(r.base.strategy_id) == DZ_STRATEGY_ID_EXTERNAL) ? 1 : 0;
         r.base.date = parse_yyyymmdd_to_epoch(row_day);
         out.push_back(r);
     }
@@ -348,13 +347,9 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
         const std::string order_ref(order.order_ref);
         const std::string order_sys_id(order.external_order_id);
 
-        // CTP 重放旧委托时按 OrderRef 查回原 order_id (不 generate 新号);
-        // OrderSysID 反向映射同样恢复, 供外部单识别与撤单定位使用.
+        // CTP 重放旧委托时按 OrderRef 查回原 order_id (不 generate 新号)。
         if (!order_ref.empty()) {
             map.insert_by_order_ref(order_ref, order.base.order_id);
-        }
-        if (!order_sys_id.empty()) {
-            map.insert_by_sys_id(order_sys_id, order.base.order_id);
         }
         if (order.base.strategy_id[0] != '\0') {
             // 重放回报的 strategy_id 回填依赖它; 不重建会让重启后的回报丢掉策略归因.
@@ -388,9 +383,6 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
                 const std::string leg_sys_id(leg.external_order_id);
                 if (!leg_ref.empty()) {
                     map.insert_by_order_ref(leg_ref, order.base.order_id);
-                }
-                if (!leg_sys_id.empty()) {
-                    map.insert_by_sys_id(leg_sys_id, order.base.order_id);
                 }
                 insert_leg_context(leg_ref, leg_sys_id);
             }
@@ -471,7 +463,6 @@ OrderRecord build_no_session_reject(const DzOrderReq& req,
     rec.base.time = time;
     copy_to_fixed(rec.base.remark, std::string(reason));
     rec.base.seq = 0;  // 由调用方分配
-    rec.is_external = 0;
     rec.volume_canceled = req.volume;
     rec.error_id = -1;  // 本地拒绝, 与 CTP 错误码区分
     copy_to_fixed(rec.error_msg, std::string(reason));
