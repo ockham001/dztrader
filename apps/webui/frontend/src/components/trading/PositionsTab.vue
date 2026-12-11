@@ -3,8 +3,8 @@
  * 历史直查列表 tab 的**共用账户筛选状态**（#738；PositionsTab 与 FundsTab 共用）。
  *
  * 为什么放在这里而不是 `composables/`：本票写作用域只含两个新建 tab 组件（不新增 composable
- * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay` 给委托/成交 tab 共用；后续若要
- * 收敛到 `composables/`，新建文件即可、调用点不变。
+ * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay`（#793 起只剩结算单 tab 的
+ * 「交易日」行与选择器消费）；后续若要收敛到 `composables/`，新建文件即可、调用点不变。
  *
  * 职责边界（不要理解成「筛选判定全部复用」）：
  * - 「按钮文案 / 选项排序 / 勾选切换 / 不允许取消最后一个账户」→ 复用
@@ -95,7 +95,6 @@ export function createTdHistoryListFilter(options: TdHistoryListFilterOptions): 
  * 查询作用域。
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { CSSProperties } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
@@ -130,16 +129,12 @@ import {
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
-  tdListColumnWidthSpec,
   tdListFilterLabel,
   toggleTdListAccount,
+  useTdListColumnWidths,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
-  useTableColumnWidths,
-} from '@/composables/dataBrowserColumnWidths'
+import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import type { TdDegradedReason, TdMarketReason, TdPositionRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交 tab 同形，#737） */
@@ -342,7 +337,7 @@ const isEmpty = computed<boolean>(
   () => available.value && error.value === null && rows.value.length === 0)
 
 /**
- * 方向单元格类名（列宽类必须一并给上，否则该列不参与 flex 定宽）。
+ * 方向单元格类名（语义样式类：列宽由 useTdListColumnWidths 的行内 width 给出）。
  * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
  */
 function directionClass(direction: TdPositionRow['direction']): string {
@@ -378,27 +373,11 @@ const COLUMNS: TdListColumn[] = [
 /** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
 const COLUMN_WIDTH_PAGE_ID = 'trading-data:positions'
 
+// 列宽接线与其余三个列表 tab 逐字相同（#793）：页面标识 + 列数组 → 共用实现，只这一份接线。
 const {
-  widthOf: columnWidth,
-  columnWidthStyle,
-  isResizing: isColumnResizing,
-  startResize: startColumnResize,
-  nudgeWidth: nudgeColumnWidth,
-  dispose: disposeColumnWidths,
-} = useTableColumnWidths({ pageId: computed(() => COLUMN_WIDTH_PAGE_ID) })
-
-/** 列 key → 列描述（数据行在模板里逐列硬编码，按 key 取同一份列宽） */
-const COLUMN_BY_KEY = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
-
-/**
- * 数据行单元格的列宽 style：与表头**同源**（同一份 `widthOf`），拖拽改宽时两处一起变。
- * 列 key 来自与 COLUMNS 同一份字面量，查不到是编程错误（不是运行期数据问题）。
- */
-function cellStyle(key: string): CSSProperties {
-  const column = COLUMN_BY_KEY.get(key)
-  if (column === undefined) throw new Error(`unknown column: ${key}`)
-  return columnWidthStyle(tdListColumnWidthSpec(column))
-}
+  isColumnResizing, columnWidthOf, columnStyleOf, cellStyle,
+  startColumnResize, nudgeColumnWidth, disposeColumnWidths,
+} = useTdListColumnWidths(COLUMN_WIDTH_PAGE_ID, COLUMNS)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -628,7 +607,7 @@ watch(filterAccountOptions, options => {
               :key="column.key"
               class="td-position__col td-position__col--head"
               :class="column.className"
-              :style="columnWidthStyle(tdListColumnWidthSpec(column))"
+              :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
                 class="td-position__resizer"
@@ -636,15 +615,15 @@ watch(filterAccountOptions, options => {
                 aria-orientation="vertical"
                 tabindex="0"
                 :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidth(tdListColumnWidthSpec(column))"
+                :aria-valuenow="columnWidthOf(column)"
                 :aria-valuemin="COLUMN_MIN_WIDTH"
                 :aria-valuemax="COLUMN_MAX_WIDTH"
                 :data-test="`td-positions-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, tdListColumnWidthSpec(column))"
+                @mousedown.prevent.stop="startColumnResize($event, column)"
                 @click.stop
                 @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
-                @keydown.right.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+                @keydown.left.prevent="nudgeColumnWidth($event, column)"
+                @keydown.right.prevent="nudgeColumnWidth($event, column)"
               ></span></span>
           </div>
 
@@ -671,7 +650,7 @@ watch(filterAccountOptions, options => {
                   <span
                     class="td-position__col td-position__col--account"
                     :style="cellStyle('account')"
-                    :title="`${item.account_id} · 数据日期 ${formatTdDate(item.date)}`"
+                    :title="item.account_id"
                   >{{ accountLabel(item.account_id) }}</span>
                   <span
                     class="td-position__col td-position__col--instrument"

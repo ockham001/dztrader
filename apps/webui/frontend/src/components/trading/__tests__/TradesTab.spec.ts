@@ -200,7 +200,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     const buy = cell('买')
     expect(buy.classes()).toContain('trade-buy')
     expect(buy.classes()).not.toContain('trade-sell')
-    // 列宽类仍在（否则该列不参与 flex 定宽，后面所有列错位）
+    // 方向语义类仍在（列宽自 #793 起由行内 width 给出，不再由 CSS flex 类承担）
     expect(buy.classes()).toContain('td-trade__col--direction')
 
     const sell = cell('卖')
@@ -581,6 +581,10 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列（#793：日期 / 交易所 / 成交编号 + 价格 / 数量改名），表头 = 页面中文标签；3 行数据（跨两页）
       expect(csv).toContain('日期,时间,账户,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
+      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+      const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
+        .map(cell => cell.text())
+      expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功

@@ -23,7 +23,6 @@
  * 是已入库快照，刷新它没有意义（会把今天的数据写进今天，历史行不会变）。
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
-import type { CSSProperties } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { createTdHistoryListFilter } from './PositionsTab.vue'
@@ -49,16 +48,12 @@ import {
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
-  tdListColumnWidthSpec,
   tdListFilterLabel,
   toggleTdListAccount,
+  useTdListColumnWidths,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
-  useTableColumnWidths,
-} from '@/composables/dataBrowserColumnWidths'
+import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交 tab 同形，#737；#738 追加「今天」） */
@@ -283,7 +278,7 @@ function fundFlow(row: TdTradingAccountRow): string {
   return row.has_data ? formatDepositWithdraw(row.deposit, row.withdraw) : TD_UNAVAILABLE_TEXT
 }
 
-/** 数据日期单元格：无记录行的 `date` 为 null → 占位（不猜测日期） */
+/** 日期单元格（#793：原「数据日期」列改名并前移）：无记录行的 `date` 为 null → 占位（不猜测日期） */
 function fundDate(row: TdTradingAccountRow): string {
   return row.has_data && row.date !== null ? formatTdDate(row.date) : TD_UNAVAILABLE_TEXT
 }
@@ -310,27 +305,11 @@ const COLUMNS: TdListColumn[] = [
 /** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
 const COLUMN_WIDTH_PAGE_ID = 'trading-data:funds'
 
+// 列宽接线与其余三个列表 tab 逐字相同（#793）：页面标识 + 列数组 → 共用实现，只这一份接线。
 const {
-  widthOf: columnWidth,
-  columnWidthStyle,
-  isResizing: isColumnResizing,
-  startResize: startColumnResize,
-  nudgeWidth: nudgeColumnWidth,
-  dispose: disposeColumnWidths,
-} = useTableColumnWidths({ pageId: computed(() => COLUMN_WIDTH_PAGE_ID) })
-
-/** 列 key → 列描述（数据行在模板里逐列硬编码，按 key 取同一份列宽） */
-const COLUMN_BY_KEY = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
-
-/**
- * 数据行单元格的列宽 style：与表头**同源**（同一份 `widthOf`），拖拽改宽时两处一起变。
- * 列 key 来自与 COLUMNS 同一份字面量，查不到是编程错误（不是运行期数据问题）。
- */
-function cellStyle(key: string): CSSProperties {
-  const column = COLUMN_BY_KEY.get(key)
-  if (column === undefined) throw new Error(`unknown column: ${key}`)
-  return columnWidthStyle(tdListColumnWidthSpec(column))
-}
+  isColumnResizing, columnWidthOf, columnStyleOf, cellStyle,
+  startColumnResize, nudgeColumnWidth, disposeColumnWidths,
+} = useTdListColumnWidths(COLUMN_WIDTH_PAGE_ID, COLUMNS)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -564,7 +543,7 @@ watch(filterAccountOptions, options => {
               :key="column.key"
               class="td-fund__col td-fund__col--head"
               :class="column.className"
-              :style="columnWidthStyle(tdListColumnWidthSpec(column))"
+              :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
                 class="td-fund__resizer"
@@ -572,15 +551,15 @@ watch(filterAccountOptions, options => {
                 aria-orientation="vertical"
                 tabindex="0"
                 :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidth(tdListColumnWidthSpec(column))"
+                :aria-valuenow="columnWidthOf(column)"
                 :aria-valuemin="COLUMN_MIN_WIDTH"
                 :aria-valuemax="COLUMN_MAX_WIDTH"
                 :data-test="`td-funds-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, tdListColumnWidthSpec(column))"
+                @mousedown.prevent.stop="startColumnResize($event, column)"
                 @click.stop
                 @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
-                @keydown.right.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+                @keydown.left.prevent="nudgeColumnWidth($event, column)"
+                @keydown.right.prevent="nudgeColumnWidth($event, column)"
               ></span></span>
           </div>
 

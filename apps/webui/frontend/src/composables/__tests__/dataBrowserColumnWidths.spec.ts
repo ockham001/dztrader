@@ -369,12 +369,9 @@ describe('交易数据页消费方（#793：与数据查询页共用同一份实
 
   it('默认宽度按列 key 与中文表头推导（同一张表的列各按类型取基线）', () => {
     const { widthOf } = setup(ORDERS_PAGE)
-    const widths = ORDERS_COLUMNS.map(widthOf)
-    for (const width of widths) {
-      expect(width).toBeGreaterThanOrEqual(COLUMN_MIN_WIDTH)
-      expect(width).toBeLessThanOrEqual(COLUMN_MAX_WIDTH)
-    }
-    // 自由文本 / 标识列宽于数字列（价格按 real，数量按 integer）
+    // 默认宽度必须等于共用推导函数的输出（不是任意合法值）：换列类型/表头即改变默认宽度
+    expect(ORDERS_COLUMNS.map(widthOf)).toEqual(ORDERS_COLUMNS.map(autoColumnWidth))
+    // 标识列宽于数字列（账户按 code，数量按 integer）
     expect(widthOf(ORDERS_COLUMNS[2])).toBeGreaterThan(widthOf(ORDERS_COLUMNS[4]))
   })
 
@@ -393,6 +390,31 @@ describe('交易数据页消费方（#793：与数据查询页共用同一份实
     })
     const refreshed = setup(ORDERS_PAGE, storage)
     expect(refreshed.widthOf(dayColumn)).toBe(startWidth + 40)
+  })
+
+  it('多实例同时挂载时先后拖拽不同 tab：两份覆盖都保留（旧快照不得覆盖另一页）', () => {
+    // 交易数据页用 v-show 保留四个列表 tab 的面板，四个实例在拖拽前都已载入过同一份覆盖快照；
+    // 若落盘时把内存快照整份写回，后拖拽的实例会覆盖先拖拽实例刚写的列宽（刷新后只剩一条）。
+    const storage = new MemoryStorage()
+    const orders = setup(ORDERS_PAGE, storage)
+    const trades = setup('trading-data:trades', storage)
+    const ordersColumn = tradingColumn('date', '日期', 'date')
+    const tradesColumn = tradingColumn('time', '时间', 'time')
+    const ordersStart = orders.widthOf(ordersColumn)
+    const tradesStart = trades.widthOf(tradesColumn)
+
+    orders.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), ordersColumn)
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 140 }))
+    window.dispatchEvent(new MouseEvent('mouseup'))
+
+    trades.startResize(new MouseEvent('mousedown', { clientX: 100, button: 0 }), tradesColumn)
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 130 }))
+    window.dispatchEvent(new MouseEvent('mouseup'))
+
+    expect(JSON.parse(storage.raw(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      [ORDERS_PAGE]: { date: ordersStart + 40 },
+      'trading-data:trades': { time: tradesStart + 30 },
+    })
   })
 
   it('同一页面标识下的不同 tab（委托 / 成交 / 持仓 / 资金）互不串台', () => {

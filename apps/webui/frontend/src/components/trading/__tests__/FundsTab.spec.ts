@@ -412,6 +412,10 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     const csv = await readCsvBlob(download.blobs[0]!)
     // 表头 = 页面中文列标签（#793：「数据日期」改名「日期」并前移到首列）；两行数据；金额含逗号 → RFC 4180 引号包裹
     expect(csv).toContain('日期,账户,权益,可用,冻结,保证金,手续费,可取,出入金')
+    // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+    const domLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
+      .map(cell => cell.text())
+    expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
     expect(csv.split('\r\n').filter(Boolean)).toHaveLength(3)
     expect(csv).toContain('乙账户')
     expect(csv).toContain('"1,234,567.89"')

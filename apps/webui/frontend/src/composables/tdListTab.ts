@@ -7,6 +7,9 @@
  *
  * 本模块只依赖 store 的**公开面**（不 import 具体 store），因此两份配置共用它时不会互相耦合。
  */
+import { computed } from 'vue'
+import type { CSSProperties } from 'vue'
+import { useTableColumnWidths } from './dataBrowserColumnWidths'
 import type { TdListStoreView } from './tdListStore'
 import type { ColumnWidthKind, TableColumnWidthSpec } from './dataBrowserColumnWidths'
 
@@ -193,4 +196,67 @@ export interface TdListColumn {
  */
 export function tdListColumnWidthSpec(column: TdListColumn): TableColumnWidthSpec {
   return { id: column.key, label: column.label, kind: column.kind }
+}
+
+/**
+ * 交易数据页列表 tab 的列宽入口（#793）：把「页面标识 + 列数组」绑成一组模板直接可用的窄接口。
+ *
+ * 四个列表 tab 的列宽接线**逐字相同**（页面标识 + 列数组 → 共用实现；表头/数据行消费同一份
+ * 宽度；数据行按列 key 取 style），差异只有页面标识与列数组本身——因此接线只保留这一份，
+ * tab 里不再各写一遍（与 `handleListUpdate` / `useRowSelection` 同一条理由）。
+ *
+ * 返回值语义：
+ * - `columnStyleOf` / `columnWidthOf`：表头单元格的列宽 style 与当前 px 数（`aria-valuenow`）；
+ * - `cellStyle`：数据行单元格按列 key 取**同一份**列宽 style（表头与行同源）；
+ * - `startColumnResize` / `nudgeColumnWidth` / `isColumnResizing` / `disposeColumnWidths`：
+ *   拖拽与键盘微调的三个入口 + 卸载清理。
+ */
+export function useTdListColumnWidths(pageId: string, columns: readonly TdListColumn[]) {
+  const {
+    widthOf,
+    columnWidthStyle,
+    isResizing,
+    startResize,
+    nudgeWidth,
+    dispose,
+  } = useTableColumnWidths({ pageId: computed(() => pageId) })
+
+  /** 列 key → 列描述（数据行在模板里按 key 取列宽） */
+  const columnByKey = new Map(columns.map(column => [column.key, column]))
+
+  function columnWidthOf(column: TdListColumn): number {
+    return widthOf(tdListColumnWidthSpec(column))
+  }
+
+  function columnStyleOf(column: TdListColumn): CSSProperties {
+    return columnWidthStyle(tdListColumnWidthSpec(column))
+  }
+
+  /**
+   * 数据行单元格的列宽 style。列 key 来自与列数组同一份字面量，查不到是编程错误
+   * （不是运行期数据问题），当场抛错而不是渲染一列无宽度的单元格。
+   */
+  function cellStyle(key: string): CSSProperties {
+    const column = columnByKey.get(key)
+    if (column === undefined) throw new Error(`unknown column: ${key}`)
+    return columnStyleOf(column)
+  }
+
+  function startColumnResize(event: MouseEvent, column: TdListColumn): void {
+    startResize(event, tdListColumnWidthSpec(column))
+  }
+
+  function nudgeColumnWidth(event: KeyboardEvent, column: TdListColumn): boolean {
+    return nudgeWidth(event, tdListColumnWidthSpec(column))
+  }
+
+  return {
+    isColumnResizing: isResizing,
+    columnWidthOf,
+    columnStyleOf,
+    cellStyle,
+    startColumnResize,
+    nudgeColumnWidth,
+    disposeColumnWidths: dispose,
+  }
 }

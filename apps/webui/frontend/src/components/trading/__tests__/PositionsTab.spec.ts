@@ -348,6 +348,10 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
       expect(csv).toContain('日期,账户,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
+      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+      const domLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
+        .map(cell => cell.text())
+      expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功

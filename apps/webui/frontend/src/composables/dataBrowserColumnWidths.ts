@@ -31,7 +31,13 @@
 import type { CSSProperties, Ref } from 'vue'
 import { computed, ref } from 'vue'
 
-/** localStorage 键（带版本号：列宽口径变更时升版本，旧键自然失效，不做迁移） */
+/**
+ * localStorage 键（带版本号：列宽口径变更时升版本，旧键自然失效，不做迁移）。
+ *
+ * 字面量里的 `data-browser` 是 #734 的历史命名：本模块从数据查询页抽成两页共用后**保留原键名**，
+ * 因为改键会静默丢弃用户已经拖好的列宽、零行为收益；语义上它现在是「表格列宽」而不是
+ * 「数据浏览器列宽」（结构仍是「页面标识 + 列名」两层，见 {@link ColumnWidthOverrides}）。
+ */
 export const COLUMN_WIDTHS_STORAGE_KEY = 'dztrader:data-browser:column-widths:v1'
 
 /** 列宽下限：再窄连「主键」徽标和 4 个汉字都放不下 */
@@ -235,7 +241,21 @@ export function useTableColumnWidths(options: TableColumnWidthsOptions) {
     return Object.keys(overrides.value[page] ?? {}).length > 0
   })
 
+  /**
+   * 落盘：**写前重读 storage，只替换当前页面标识的条目**。
+   *
+   * 同一页面标识下可能有多个实例同时存在（交易数据页 `TradingDataView` 用 `v-show` 保留四个
+   * 列表 tab 的面板，四个实例都在挂载期各自载入过一份 overrides 快照）：如果直接把内存快照
+   * 整份写回，后拖拽的实例会用它载入时的旧快照覆盖另一个 tab 刚写的列宽——表现为「拖了两个
+   * tab 的列宽，刷新后只剩最后一个」。因此这里以 storage 的最新内容为基底做单页合并。
+   */
   function persist(): void {
+    const page = options.pageId.value
+    const stored = loadColumnWidthOverrides(storage)
+    const current = overrides.value[page]
+    if (current === undefined || Object.keys(current).length === 0) delete stored[page]
+    else stored[page] = current
+    overrides.value = stored
     saveColumnWidthOverrides(overrides.value, storage)
   }
 

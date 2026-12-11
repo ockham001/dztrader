@@ -19,7 +19,6 @@
  * 行 key：成交业务键 `account|date|exchange|trade_id`（`trade_id` 仅交易所内唯一，不能用它单键）。
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import type { CSSProperties } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
@@ -54,16 +53,12 @@ import {
   jumpListToTop,
   refreshTdList,
   tdListAccountOptions,
-  tdListColumnWidthSpec,
   tdListFilterLabel,
   toggleTdListAccount,
+  useTdListColumnWidths,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
-  useTableColumnWidths,
-} from '@/composables/dataBrowserColumnWidths'
+import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import { formatTdDate } from '@/composables/tdPositionView'
 import type { TdTradeRow } from '@/types/api'
 
@@ -150,7 +145,7 @@ function selectAll(): void {
 }
 
 /**
- * 方向单元格的类名（列宽类必须一并给上，否则该列不参与 flex 定宽、后面所有列都会错位）。
+ * 方向单元格的类名（语义样式类：列宽由 useTdListColumnWidths 的行内 width 给出，与其它列同源）。
  * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
  */
 function directionClass(direction: TdTradeRow['direction']): string {
@@ -198,7 +193,7 @@ const COLUMNS: TdListColumn[] = [
   { key: 'effect', label: '开平', className: 'td-trade__col td-trade__col--effect', kind: 'integer' },
   { key: 'price', label: '价格', className: 'td-trade__col td-trade__col--price', kind: 'real' },
   { key: 'volume', label: '数量', className: 'td-trade__col td-trade__col--volume', kind: 'integer' },
-  { key: 'tradeId', label: '成交编号', className: 'td-trade__col td-trade__col--trade-id', kind: 'integer' },
+  { key: 'tradeId', label: '成交编号', className: 'td-trade__col td-trade__col--trade-id', kind: 'text' },
   { key: 'orderId', label: '委托号', className: 'td-trade__col td-trade__col--order-id', kind: 'integer' },
   { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
 ]
@@ -208,27 +203,11 @@ const COLUMNS: TdListColumn[] = [
 /** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
 const COLUMN_WIDTH_PAGE_ID = 'trading-data:trades'
 
+// 列宽接线与其余三个列表 tab 逐字相同（#793）：页面标识 + 列数组 → 共用实现，只这一份接线。
 const {
-  widthOf: columnWidth,
-  columnWidthStyle,
-  isResizing: isColumnResizing,
-  startResize: startColumnResize,
-  nudgeWidth: nudgeColumnWidth,
-  dispose: disposeColumnWidths,
-} = useTableColumnWidths({ pageId: computed(() => COLUMN_WIDTH_PAGE_ID) })
-
-/** 列 key → 列描述（数据行在模板里逐列硬编码，按 key 取同一份列宽） */
-const COLUMN_BY_KEY = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
-
-/**
- * 数据行单元格的列宽 style：与表头**同源**（同一份 `widthOf`），拖拽改宽时两处一起变。
- * 列 key 来自与 COLUMNS 同一份字面量，查不到是编程错误（不是运行期数据问题）。
- */
-function cellStyle(key: string): CSSProperties {
-  const column = COLUMN_BY_KEY.get(key)
-  if (column === undefined) throw new Error(`unknown column: ${key}`)
-  return columnWidthStyle(tdListColumnWidthSpec(column))
-}
+  isColumnResizing, columnWidthOf, columnStyleOf, cellStyle,
+  startColumnResize, nudgeColumnWidth, disposeColumnWidths,
+} = useTdListColumnWidths(COLUMN_WIDTH_PAGE_ID, COLUMNS)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -449,7 +428,7 @@ watch(filterAccountOptions, options => {
               :key="column.key"
               class="td-trade__col td-trade__col--head"
               :class="column.className"
-              :style="columnWidthStyle(tdListColumnWidthSpec(column))"
+              :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
                 class="td-trade__resizer"
@@ -457,15 +436,15 @@ watch(filterAccountOptions, options => {
                 aria-orientation="vertical"
                 tabindex="0"
                 :aria-label="`调整 ${column.label} 列宽`"
-                :aria-valuenow="columnWidth(tdListColumnWidthSpec(column))"
+                :aria-valuenow="columnWidthOf(column)"
                 :aria-valuemin="COLUMN_MIN_WIDTH"
                 :aria-valuemax="COLUMN_MAX_WIDTH"
                 :data-test="`td-trades-resize-${column.key}`"
-                @mousedown.prevent.stop="startColumnResize($event, tdListColumnWidthSpec(column))"
+                @mousedown.prevent.stop="startColumnResize($event, column)"
                 @click.stop
                 @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
-                @keydown.right.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+                @keydown.left.prevent="nudgeColumnWidth($event, column)"
+                @keydown.right.prevent="nudgeColumnWidth($event, column)"
               ></span></span>
           </div>
 
