@@ -816,6 +816,7 @@ void TdApi::disconnect_account_by_id(const std::string& account_id) {
     // 先推终态再清缓存: 清掉重推键与三态缓存, 避免同 account_id 重连时被当成「未变化」而漏推。
     account_last_published_.erase(account_id);
     account_last_state_.erase(account_id);
+    login_last_observed_state_.erase(account_id);  // #791 锁号扫描的观察历史随会话销毁
     sessions_.erase(account_id);
     SPDLOG_INFO("td account disconnected | account={}", account_id);
 }
@@ -1194,8 +1195,9 @@ void TdApi::broadcast_health(const std::string& account_id, TdHealth now) {
 }
 
 void TdApi::publish_changed_states() {
-    // #791: 先扫锁号标记 —— 它要读「上一次发布键里的状态」当迁移前的状态, 而下面的
-    // update_status 会用本轮状态覆盖发布键, 放在后面就只看到同一个状态、永远判不出迁移。
+    // #791: 先扫锁号标记（失败的置位 / 登录成功的清除都在这里收敛）。排程评估前
+    // on_sched_timer 也会主动刷新一次 —— 主循环顺序是「事件 → tick → sweep」，同一迭代
+    // 内先到的失败事件在 tick 时还没被本轮 sweep 扫到。
     update_login_lockout_marker();
     std::vector<TdSessionStatusSnapshot> snapshots;
     snapshots.reserve(sessions_.size());
@@ -1232,8 +1234,9 @@ void TdApi::update_login_lockout_marker() {
     // 自动重试继续打柜台）。
     //
     // 检测点选在主循环 sweep 而不给 AccountSession 再加一路回调/构造参数：auth/login 失败
-    // 已经把 CTP ErrorID 落在 last_error.error_id 上（契约 td-status §2.5），sweep 紧跟事件
-    // 批处理、早于下一分钟的排程评估，因此命中的那次失败不会漏出一次自动重试。
+    // 已经把 CTP ErrorID 落在 last_error.error_id 上（契约 td-status §2.5）。注意主循环顺序是
+    // 「事件批处理 → 定时器 tick（排程评估）→ 本 sweep」：同一迭代里先到的失败事件在 tick
+    // 时还没被扫到，所以 on_sched_timer 在评估前也会主动调一次本函数（否则会漏出一次重试）。
     for (const auto& [account_id, session] : sessions_) {
         const TdStatus& status = session->state_machine().status();
         const int error_id = status.last_error ? status.last_error->error_id : 0;
@@ -1250,14 +1253,17 @@ void TdApi::update_login_lockout_marker() {
                 /*popup=*/false, account_id);
         }
         // 登录成功（未建立 → 已建立）清除标记：柜台侧失败计数随登录成功复位。
-        // 「上一次状态」取上次发布键里的 state（本函数在 update_status 之前调用，见
-        // publish_changed_states）；无历史记录时传当前状态 = 不构成迁移。
-        const auto published = account_last_published_.find(account_id);
+        // 「上一次状态」用本扫描自己记的观察历史，**不用** `account_last_published_`——
+        // 后者会被 report_state / 快照 / 连接等非 sweep 路径的 update_status 提前改写成
+        // 当前状态，吞掉「LoggingIn → LoggedIn」这一次迁移，标记就永远清不掉。
+        // 无历史记录时传当前状态 = 不构成迁移（进程刚起时无需清除任何标记）。
+        const auto observed = login_last_observed_state_.find(account_id);
         const TdState previous =
-            published != account_last_published_.end() ? published->second.state : status.state;
+            observed != login_last_observed_state_.end() ? observed->second : status.state;
         if (login_lockout_.observe_login_established(previous, status.state)) {
             SPDLOG_INFO("td login lockout cleared | account={}", account_id);
         }
+        login_last_observed_state_[account_id] = status.state;
     }
 }
 

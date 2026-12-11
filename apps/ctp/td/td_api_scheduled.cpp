@@ -75,6 +75,12 @@ void TdApi::on_sched_timer() {
     // 读 system_clock 获取当前本地时间 (用户需确保 OS 时区与交易所时区一致)
     // 评估动作 (每次唤醒全量重评估, 不依赖上次状态), 重排定时器
     try {
+        // 锁号扫描必须在评估动作之前再跑一次 (#791): 主循环顺序是「事件批处理 → 定时器
+        // tick（本函数）→ publish_changed_states」。同一迭代里先到的失败事件还没有被
+        // sweep 扫到；这里不刷新的话，登录分钟的评估会按「未命中锁号」走一次恢复 ——
+        // 正是柜台明令禁止的那一次重试。
+        update_login_lockout_marker();
+
         auto now = DateTime::local_now();
         auto hh_mm = now.to_string("%H:%M");
         int weekday = static_cast<int>(now.weekday());  // ISO 8601: 1=周一...7=周日

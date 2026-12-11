@@ -308,6 +308,11 @@ private:
     /// 进程级柜台锁号标记 (#791): 命中锁号三码后停止自动登录与自动恢复, 跨会话保持,
     /// 登录成功后清除。判据与状态机见 td_api_pure.h 的 TdLoginLockout。
     TdLoginLockout login_lockout_;
+    /// 锁号扫描自己记的「上一次观察到的会话状态」(account_id -> state; #791)。
+    /// 不用 `account_last_published_` 当迁移前状态: 那个键会被 report_state / 快照 / 连接
+    /// 等非 sweep 路径的 update_status 提前改写成当前状态，会吞掉「LoggingIn → LoggedIn」
+    /// 这一次迁移，使锁号标记永远清不掉。
+    std::unordered_map<std::string, TdState> login_last_observed_state_;
     /// 账户上次推送的三态 + 交易日 (去重缓存; 键=account_id)。
     /// 同态 READY 但交易日变化 (日切) 需重推, 故缓存含 date (契约 account-status 场景 3)。
     std::unordered_map<std::string, AccountStatusCache> account_last_state_;
