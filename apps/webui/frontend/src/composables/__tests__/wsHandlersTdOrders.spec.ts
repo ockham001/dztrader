@@ -179,13 +179,14 @@ describe('wsHandlers · 交易数据（#246 契约 webui-ws §2.5/§5）', () =>
     await store.init()
     expect(store.rows[0].strategy_id).toBe('/external')
 
-    // WS 回报对外部单不回填该保留值（空串），且 seq 更大 → 会触发覆盖
+    // 合并层的「非空 strategy_id」守卫仍在（#789 才删除）：即使 WS 帧带空串也不会洗掉基线的
+    // /external；seq 更大 → 其余字段照常覆盖
     dispatch('td_order_report', row({
       order_id: 9, strategy_id: '', seq: 6, sort_key: 'k-000009', status: 'PartTraded',
     }))
     await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
 
-    // 归属仍在：策略列不会变成空白（撤单入口判据与展示都依赖它）
+    // 归属仍在：策略列不会变成空白（展示仍依赖它；#788 起撤单入口不再以 strategy_id 为判据）
     expect(store.rows[0].strategy_id).toBe('/external')
     // 其余字段照常更新（不是整行拒收）
     expect(store.rows[0].seq).toBe(6)

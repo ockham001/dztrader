@@ -77,11 +77,24 @@ describe('改价入口判定（票面 AC：已撤 / 全部成交 / 废单 / 未�
     },
   )
 
-  it('外部单不提供改价（撤单定位上下文不存在，撤单必然静默失败）', () => {
-    const availability = orderRepriceAvailability(makeTdOrderRow({ strategy_id: '/external' }))
+  it.each(['/external', '', '/manual', 'stg_demo'])(
+    '来源不是判据（#788）：strategy_id=%j 的挂单同样可改价',
+    (strategy_id) => {
+      const availability = orderRepriceAvailability(
+        makeTdOrderRow({ status: 'PartTraded', strategy_id, volume: 3, volume_traded: 1 }),
+      )
+      expect(availability).toEqual({ repriceable: true, remaining_volume: 2 })
+    },
+  )
+
+  it('外部单终态仍按状态原因拒绝（来源不再覆盖状态事实）', () => {
+    const availability = orderRepriceAvailability(
+      makeTdOrderRow({ status: 'AllTraded', strategy_id: '/external' }),
+    )
     expect(availability.repriceable).toBe(false)
     if (availability.repriceable) throw new Error('unreachable')
-    expect(availability.reason).toContain('外部委托')
+    expect(availability.reason).toContain('已全部成交')
+    expect(availability.reason).not.toContain('外部委托')
   })
 
   it('余量为 0 的部分成交行不提供改价（成交与撤单的竞态结果，无可重报数量）', () => {
@@ -114,6 +127,29 @@ describe('新单请求体（票面：其余字段沿用原委托，只有价格�
       volume: 4,
       strategy_id: 'stg_demo',
     })
+  })
+
+  it.each(['/external', '/manual', 'stg_demo', ''] as const)(
+    '归属原样透传（#788 AC）：strategy_id=%j 不被归一化',
+    (strategy_id) => {
+      const body = toRepriceOrderBody(makeTdOrderRow({ strategy_id }), 3600.5)
+      expect(body.strategy_id).toBe(strategy_id)
+    },
+  )
+
+  it('外部单改价的新单仍是 /external，本地单仍是 /manual（归属不因改价而变）', () => {
+    const external = toRepriceOrderBody(
+      makeTdOrderRow({ strategy_id: '/external', volume: 5, volume_traded: 2 }),
+      3600.5,
+    )
+    expect(external.strategy_id).toBe('/external')
+    expect(external.volume).toBe(3)
+
+    const manual = toRepriceOrderBody(
+      makeTdOrderRow({ strategy_id: '/manual', volume: 5, volume_traded: 2 }),
+      3600.5,
+    )
+    expect(manual.strategy_id).toBe('/manual')
   })
 
   it('余量为 0 时抛错而不是报一笔 0 手单（0 手没有任何合法语义）', () => {

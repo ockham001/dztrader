@@ -750,8 +750,33 @@ TEST_F(TdDayLoadTest, DayLoadEmptyAccountHasEmptyAvgTracker) {
 // 本组用真交易库 schema + 带 ext 的当日委托行, 断言重建出的:
 // - order_ref / OrderSysID -> order_id 映射 (CTP 重放旧委托时复用原 order_id, 不 generate 新号);
 // - CancelContext: 方式 A 定位字段 (OrderSysID + ExchangeID) + 公共必填 InstrumentID;
-// - 外部单 (/external) 不参与重建: 本系统不替外部单撤单, 且塞进映射会让重放误判成本地单.
+// - 重建判据 = 有没有定位字段 (`has_cancel_location`, #788), **与来源无关**: 外部单 (/external)
+//   只要带定位信息同样重建 (因此同样可撤); 没有定位字段的行不建映射也不建上下文.
 // ============================================================================
+
+TEST(TdDayLoadCancelLocationTest, CapabilityIsDecidedByLocationFieldsOnly) {
+    // #788: 能力判据 = 有没有定位字段，与来源（is_external）无关。
+    OrderRecord order{};
+    EXPECT_FALSE(has_cancel_location(order)) << "a row without any locator has no capability";
+
+    std::strcpy(order.order_ref, "000000000001");
+    EXPECT_TRUE(has_cancel_location(order)) << "the parent's OrderRef is a locator";
+
+    order = OrderRecord{};
+    std::strcpy(order.external_order_id, "    900001");
+    EXPECT_TRUE(has_cancel_location(order)) << "the parent's OrderSysID is a locator";
+
+    order = OrderRecord{};
+    order.legs.push_back(OrderLegRecord{});
+    EXPECT_FALSE(has_cancel_location(order)) << "a leg without a locator adds no capability";
+    std::strcpy(order.legs.front().order_ref, "000000000002");
+    EXPECT_TRUE(has_cancel_location(order)) << "any leg's OrderRef is a locator";
+
+    order = OrderRecord{};
+    order.legs.push_back(OrderLegRecord{});
+    std::strcpy(order.legs.front().external_order_id, "    900002");
+    EXPECT_TRUE(has_cancel_location(order)) << "any leg's OrderSysID is a locator";
+}
 
 TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     {
@@ -812,9 +837,45 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     ASSERT_NE(strategy, nullptr);
     EXPECT_EQ(*strategy, "demo_strategy");
 
-    // 外部单不参与重建 (否则重放回报会被误判成本地单, is_external 翻转)
-    EXPECT_EQ(map.find_by_order_ref("000000000013"), nullptr);
-    EXPECT_EQ(map.find_cancel_contexts(13), nullptr);
+    // 外部单同样参与重建（#788）：能力判定只看定位字段，与来源无关。策略列 `/external`
+    // 也从库里还原（重放回报的归属回填依赖它）。
+    const DzOrderId* ext_by_ref = map.find_by_order_ref("000000000013");
+    ASSERT_NE(ext_by_ref, nullptr);
+    EXPECT_EQ(*ext_by_ref, 13);
+    const std::vector<CancelContext>* ext_contexts = map.find_cancel_contexts(13);
+    ASSERT_NE(ext_contexts, nullptr) << "an external row with a locator must be rebuilt";
+    ASSERT_EQ(ext_contexts->size(), 1u);
+    EXPECT_EQ(ext_contexts->front().order_ref, "000000000013");
+    const std::string* ext_strategy = map.find_strategy(13);
+    ASSERT_NE(ext_strategy, nullptr);
+    EXPECT_EQ(*ext_strategy, DZ_STRATEGY_ID_EXTERNAL)
+        << "the DB attribution must survive the rebuild (replay reports keep it)";
+}
+
+TEST_F(TdDayLoadTest, RebuildSkipsRowsWithoutLocationFields) {
+    // #788: 能力判定只看定位字段。父单两个单值键都空、又没有 leg 数组的行无法重建定位
+    // 上下文（建一条空上下文只会让批量撤单把「撤不了」误分类），因此不参与重建 ——
+    // 与来源（是不是 `/external`）无关。
+    {
+        auto db = open_rw();
+        insert_order(db, "acc1", "20260901", 14, /*order_ref=*/"", 10, DZ_ORDER_NOT_TRADED, 0, 0, 0,
+                     DZ_DIRECTION_LONG);
+        SQLite::Statement s(
+            db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=14");
+        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.exec();
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    EXPECT_EQ(map.size(), 0u) << "a row without any locator must not enter the ref map";
+    EXPECT_EQ(map.find_cancel_contexts(14), nullptr)
+        << "an empty locator context would be uncancellable but look 'known'";
+    EXPECT_EQ(map.find_strategy(14), nullptr) << "nothing to rebuild for an unlocatable row";
 }
 
 // ============================================================================
@@ -879,6 +940,80 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
         ASSERT_NE(by_sys, nullptr) << sys_ids[i];
         EXPECT_EQ(*by_sys, 101);
     }
+}
+
+TEST_F(TdDayLoadTest, RebuildRestoresExternalMultiLegCancelLocators) {
+    // #788: 外部单的多 leg 父单走**同一条**重建路径 —— 每个 leg 各一条映射与一条上下文，
+    // 重启后可按方式 A 逐 leg 撤（来源不参与能力判定，只保留归属 `/external`）。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900701";
+        ext[kOrderExtLegs] = nlohmann::json::array(
+            {make_leg_ext("000000000701", "    900701", DZ_POSITION_EFFECT_OPEN,
+                          DZ_ORDER_NOT_TRADED, 1, 0),
+             make_leg_ext("000000000702", "    900702", DZ_POSITION_EFFECT_OPEN,
+                          DZ_ORDER_NOT_TRADED, 1, 0)});
+        insert_order(db, "acc1", "20260901", 701, "000000000701", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, ext);
+        SQLite::Statement s(
+            db, "UPDATE orders SET strategy_id = ? WHERE account_id='acc1' AND order_id=701");
+        s.bind(1, DZ_STRATEGY_ID_EXTERNAL);
+        s.exec();
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+    ASSERT_EQ(day.orders[0].legs.size(), 2u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(701);
+    ASSERT_NE(contexts, nullptr) << "an external multi-leg parent must be rebuilt too";
+    ASSERT_EQ(contexts->size(), 2u) << "one cancel context per leg";
+    EXPECT_EQ((*contexts)[0].order_ref, "000000000701");
+    EXPECT_EQ((*contexts)[0].order_sys_id, "    900701");
+    EXPECT_EQ((*contexts)[1].order_ref, "000000000702");
+    EXPECT_EQ((*contexts)[1].order_sys_id, "    900702");
+    for (const char* ref : {"000000000701", "000000000702"}) {
+        const DzOrderId* by_ref = map.find_by_order_ref(ref);
+        ASSERT_NE(by_ref, nullptr) << ref;
+        EXPECT_EQ(*by_ref, 701);
+    }
+    const std::string* strategy = map.find_strategy(701);
+    ASSERT_NE(strategy, nullptr);
+    EXPECT_EQ(*strategy, DZ_STRATEGY_ID_EXTERNAL);
+}
+
+TEST_F(TdDayLoadTest, RebuildSkipsLegWithoutLocatorContext) {
+    // #788: 行级判据（任一 leg 有定位字段即重建）通过后，逐 leg 仍要守「两个定位键都空
+    // 就不建空上下文」——空上下文撤不掉，却会让批量撤单把「上下文存在」误读成「可撤」。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900801";
+        ext[kOrderExtLegs] = nlohmann::json::array(
+            {make_leg_ext("000000000801", "    900801", DZ_POSITION_EFFECT_OPEN,
+                          DZ_ORDER_NOT_TRADED, 1, 0),
+             // 第二条 leg 没有任何柜台坐标（写端损坏 / 混版残留的形态）。
+             make_leg_ext("", "", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
+        insert_order(db, "acc1", "20260901", 801, "000000000801", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, ext);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+    ASSERT_EQ(day.orders[0].legs.size(), 2u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(801);
+    ASSERT_NE(contexts, nullptr);
+    ASSERT_EQ(contexts->size(), 1u) << "the locator-less leg must not register an empty context";
+    EXPECT_EQ((*contexts)[0].order_ref, "000000000801");
+    EXPECT_EQ((*contexts)[0].order_sys_id, "    900801");
 }
 
 TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {

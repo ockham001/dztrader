@@ -789,18 +789,97 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('不可撤的单双击也打开对话框并说明原因（不是点了没反应）', async () => {
+  it.each(['AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled'] as const)(
+    '%s（终态）不给撤单入口：无按钮 / 无 tabindex / 无 title / 双击与 Enter 都不打开对话框（#788）',
+    async (status) => {
+      vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+        order({ order_id: 42, status, volume_traded: 10 }),
+      ]))
+      const w = await mountDashboard()
+
+      const rowEl = w.get('.dashboard-panel--orders tbody tr')
+      expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(false)
+      expect(rowEl.attributes('tabindex')).toBeUndefined()
+      expect(rowEl.attributes('title')).toBeUndefined()
+
+      await rowEl.trigger('dblclick')
+      await flushPromises()
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+
+      await rowEl.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      w.unmount()
+    },
+  )
+
+  it('Unknown 仍给入口并打开对话框：展示不可撤原因、不给撤单按钮（#788）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
-      order({ order_id: 42, status: 'AllTraded', volume_traded: 10 }),
+      order({ order_id: 42, status: 'Unknown' }),
     ]))
     const w = await mountDashboard()
 
-    await w.get('.dashboard-panel--orders tbody tr').trigger('dblclick')
+    const rowEl = w.get('.dashboard-panel--orders tbody tr')
+    // Unknown = 「读不懂状态」而非「已结束」：入口与键盘路径都要在
+    expect(w.find('[data-test="dashboard-order-cancel-entry"]').exists()).toBe(true)
+    expect(rowEl.attributes('tabindex')).toBe('0')
+    expect(rowEl.attributes('title')).toContain('撤单')
+
+    await rowEl.trigger('dblclick')
     await flushPromises()
 
     expect(w.find('[role="dialog"]').exists()).toBe(true)
+    // 不可撤：没有提交按钮，但必须有 blocked 原因（不是灰按钮/空窗口）
     expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(false)
-    expect(w.find('[data-test="cancel-order-blocked"]').text()).toContain('已全部成交')
+    const blocked = w.find('[data-test="cancel-order-blocked"]')
+    expect(blocked.exists()).toBe(true)
+    expect(blocked.text()).toContain('状态未知')
+    expect(blocked.text()).toContain('不可撤单')
+    w.unmount()
+  })
+
+  it('外部单与本地单一视同仁（#788）：/external 挂单有撤单入口且可打开', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 42, status: 'NotTraded', strategy_id: '/external' }),
+    ]))
+    const w = await mountDashboard()
+
+    const entry = w.find('[data-test="dashboard-order-cancel-entry"]')
+    expect(entry.exists()).toBe(true)
+    await entry.trigger('click')
+    await flushPromises()
+
+    expect(w.find('[role="dialog"]').exists()).toBe(true)
+    expect(w.find('[data-test="cancel-order-submit"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('混合表逐行判定：终态行无入口，非终态（含 Unknown）行有入口', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 1, instrument_id: 'rb2601', status: 'AllTraded', volume_traded: 10, sort_key: '005' }),
+      order({ order_id: 2, instrument_id: 'ag2602', status: 'Unknown', sort_key: '004' }),
+      order({ order_id: 3, instrument_id: 'cu2603', status: 'PartTraded', volume_traded: 1, sort_key: '003' }),
+      order({ order_id: 4, instrument_id: 'au2604', status: 'Cancelled', sort_key: '002' }),
+      order({ order_id: 5, instrument_id: 'zn2605', status: 'NotTraded', sort_key: '001' }),
+    ]))
+    const w = await mountDashboard()
+
+    const rows = w.findAll('[data-test="dashboard-order-row"]')
+    expect(rows).toHaveLength(5)
+    // sort_key 降序 → 1(AllTraded), 2(Unknown), 3(PartTraded), 4(Cancelled), 5(NotTraded)
+    expect(rows.map(row => row.findAll('[data-test="dashboard-order-cancel-entry"]').length))
+      .toEqual([0, 1, 1, 0, 1])
+    expect(rows.map(row => row.attributes('tabindex')))
+      .toEqual([undefined, '0', '0', undefined, '0'])
+
+    // 双击终态行不打开；双击可打开行才打开
+    await rows[0].trigger('dblclick')
+    await flushPromises()
+    expect(w.find('[role="dialog"]').exists()).toBe(false)
+
+    await rows[1].trigger('dblclick')
+    await flushPromises()
+    expect(w.find('[role="dialog"]').exists()).toBe(true)
     w.unmount()
   })
 

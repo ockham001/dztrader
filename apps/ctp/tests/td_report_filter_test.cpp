@@ -587,8 +587,9 @@ TEST(ReportFilterBatchScope, IncludesTerminalParentsSoTheyCanBeCountedAsSkipped)
 }
 
 TEST(ReportFilterBatchScope, IncludesParentsRegardlessOfLegState) {
-    // 范围过滤只有三条（交易日 / 合约 / 非外部单），**不含终态**：终态父单要留给调用方
-    // 归类成 `skipped`（见上一个用例）。因此这里钉的是「leg 状态完全不参与筛选」——
+    // 范围过滤只有两条（交易日 / 合约），**不含终态、也不按来源**：终态父单要留给调用方
+    // 归类成 `skipped`（见上一个用例）；外部单要不要撤由它的定位上下文决定（#788），本层
+    // 不做能力判定。因此这里钉的是「leg 状态与来源完全不参与筛选」——
     // 一个纯终态父单与一个活跃父单同时出现。
     //
     // 「PartTraded 的 leg 可撤」这条 AC 不在本层：它由 `active_leg_refs` 的终态判据 +
@@ -649,10 +650,10 @@ TEST(ReportFilterBatchScope, ExcludesOtherTradingDays) {
         << "yesterday's rows must not be swept by today's batch cancel";
 }
 
-TEST(ReportFilterBatchScope, ExcludesExternalOrders) {
-    // 外部单（`/external`，其他交易终端下的单）不在批量撤单范围里（契约 td-order「批量撤单」
-    // 约束 + ADR 0066）：td 不为它们登记撤单定位上下文，收进范围会让它落进 `skipped`，
-    // 用户看到「已跳过」却以为「已结束」，而真实原因是「不是本平台下的单」。
+TEST(ReportFilterBatchScope, IncludesExternalOrders) {
+    // #788: 范围**不按来源过滤**。撤单能力只看有没有撤单定位信息，而那是会话层
+    // （`OrderRefMap`）的事实、不是本层的判定；外部单同样要进范围，由调用方按定位
+    // 上下文分类（有定位 → accepted / failed，没有 → failed，绝不静默跳过）。
     auto f = ReportFilter::load({}, {});
     OrderRecord parent = make_parent(41, /*volume=*/2);
     parent.is_external = 1;
@@ -661,8 +662,10 @@ TEST(ReportFilterBatchScope, ExcludesExternalOrders) {
         41, ReportFilter::PlannedLeg{
                 .order_ref = "41", .position_effect = DZ_POSITION_EFFECT_OPEN, .volume = 2});
 
-    EXPECT_TRUE(f.parents_in_batch_cancel_scope(20260901, "").empty())
-        << "external orders are out of scope: td cannot cancel them";
+    const auto ids = f.parents_in_batch_cancel_scope(20260901, "");
+    ASSERT_EQ(ids.size(), 1u)
+        << "an external parent must stay in scope so its capability can be classified";
+    EXPECT_EQ(ids[0], 41);
 }
 
 TEST(ReportFilterBatchScope, IsSortedForStableLogs) {

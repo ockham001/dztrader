@@ -74,7 +74,18 @@ DayLoadData load_trading_day(SQLite::Database& db,
                              const std::string& account_id,
                              const std::string& day);
 
-/// 登录日装载: 从当日委托行重建 order_ref 映射与撤单定位上下文 (#553 / #583).
+/// 该委托行是否带**撤单定位信息**（#788 的能力判据）：任一成立即 true。
+/// - 父单单值键 `order_ref` 非空；
+/// - 父单单值键 `external_order_id`（柜台 OrderSysID）非空；
+/// - 任一 leg 的 `order_ref` 或 `external_order_id` 非空。
+///
+/// 为什么不看 `is_external`：它只是「首条回报时映射未命中」的瞬时标签，**不描述能力**。
+/// 可撤 / 可重放识别取决于柜台给没给定位坐标（OrderRef / OrderSysID）—— 外部单带坐标
+/// 同样可撤，本地单缺坐标同样撤不了。`is_external` 不参与本判据，将在 #789 删除。
+/// @param order 当日委托行（`load_trading_day` 的订单装载结果）
+[[nodiscard]] bool has_cancel_location(const OrderRecord& order);
+
+/// 登录日装载: 从当日委托行重建 order_ref 映射与撤单定位上下文 (#553 / #583 / #788).
 ///
 /// 为什么必须重建: `OrderRefMap` 是进程内内存映射, td 进程重启后为空。只重建重放过滤器
 /// (去重基准) 而不重建本映射, 会有两个后果:
@@ -82,8 +93,10 @@ DayLoadData load_trading_day(SQLite::Database& db,
 ///    有两行, 策略按原 order_id 查不到最终状态;
 /// 2. 重启前的挂单没有撤单定位上下文, 撤不掉 (cancel_order 只记一条 WARN)。
 ///
-/// 只重建本地单 (`is_external == 0`): 外部单不是本系统发出的委托, 本系统不替它撤单;
-/// 且把外部单塞进 `OrderRef -> order_id` 映射会让重放回报走本地单分支 (is_external 翻转)。
+/// 重建判据 = **有没有撤单定位字段** ({@link has_cancel_location}, #788), **与来源无关**:
+/// 外部单 (其他交易终端下的单) 只要带定位信息同样重建 —— 它们同样要能被本系统撤单,
+/// 且重放回报要复用原 `order_id`; 反过来, 没有定位字段的行 (无论来源) 不参与重建
+/// (建一条空上下文会让批量撤单把「撤不了」误分类)。`is_external` 不参与判据 (#789 删除该字段)。
 ///
 /// 每行重建: order_ref / OrderSysID -> order_id, 策略标识 (重放回报回填用), 以及
 /// CancelContext。
@@ -96,7 +109,7 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// (契约 td-order「撤单定位语义」)。
 ///
 /// 归属说明: 本函数放在登录日装载模块而不是 `OrderRefMap` 的成员——它编码的是**装载策略**
-/// (只装本地单、跳过未回报/终态无关字段、把库列翻译成 RunTime 状态), 而 `OrderRefMap` 只应
+/// (按定位字段筛选、跳过未回报/终态无关字段、把库列翻译成 RunTime 状态), 而 `OrderRefMap` 只应
 /// 负责内存映射的机械行为; 放进 pure 头也会把它拖成「必须认识持久化记录」的模块。
 /// @param map 目标映射表 (登录日装载须在首条重放回报之前调用, 避免重放先于重建误判)
 /// @param orders 当日委托行 (load_trading_day 的结果)

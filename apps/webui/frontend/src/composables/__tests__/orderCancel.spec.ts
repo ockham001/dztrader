@@ -2,7 +2,8 @@ import { describe, it, expect } from 'vitest'
 import {
   CANCELLABLE_ORDER_STATUSES,
   ORDER_CANCEL_REPORT_TIMEOUT_TEXT,
-  isExternalOrderRow,
+  TERMINAL_ORDER_STATUSES,
+  isCancelDialogOpenable,
   orderCancelAvailability,
   orderCancelErrorText,
   orderCancelFilledText,
@@ -113,31 +114,50 @@ describe('可撤状态判定（契约 webui-ws §5 第 18 条 / 契约 rest §2.
   })
 })
 
-describe('外部单不可撤（契约 webui-ws §5 第 18 条 / 契约 td-order）', () => {
-  it('isExternalOrderRow 认 /external 与空串两种形态', () => {
-    expect(isExternalOrderRow(row({ strategy_id: '/external' }))).toBe(true)
-    expect(isExternalOrderRow(row({ strategy_id: '' }))).toBe(true)
-    expect(isExternalOrderRow(row({ strategy_id: '/manual' }))).toBe(false)
-    expect(isExternalOrderRow(row({ strategy_id: 'stg_demo' }))).toBe(false)
+describe('终态不给入口 / Unknown 仍打开窗口（#788 / 契约 rest §2.9.3）', () => {
+  it('终态只有四个：AllTraded / Cancelled / Rejected / PartTradedCancelled', () => {
+    expect([...TERMINAL_ORDER_STATUSES])
+      .toEqual(['AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled'])
   })
 
-  it('外部单即使是挂单状态也不可撤（td 侧无撤单定位上下文，撤了只会静默）', () => {
-    const availability = orderCancelAvailability(row({
-      status: 'NotTraded',
-      strategy_id: '/external',
-    }))
-    expect(availability.cancellable).toBe(false)
-    expect(blockedReason(availability)).toContain('外部委托')
-    expect(blockedReason(availability)).toContain('不可撤单')
-  })
+  it.each(['AllTraded', 'Cancelled', 'Rejected', 'PartTradedCancelled'] as const)(
+    '%s 是终态：不打开撤单窗口（连入口都不给）',
+    (status) => {
+      expect(isCancelDialogOpenable(row({ status }))).toBe(false)
+    },
+  )
 
-  it('空串 strategy_id（外部单回报字段缺失）同样不可撤', () => {
-    const availability = orderCancelAvailability(row({ status: 'PartTraded', strategy_id: '' }))
-    expect(availability.cancellable).toBe(false)
-    expect(blockedReason(availability)).toContain('外部委托')
-  })
+  it.each(['Submitting', 'NotTraded', 'PartTraded', 'Unknown'] as const)(
+    '%s 不是终态：仍打开撤单窗口（Unknown 要展示不可撤原因）',
+    (status) => {
+      expect(isCancelDialogOpenable(row({ status }))).toBe(true)
+    },
+  )
 
-  it('状态本身已终结时给出状态原因（更精确），外部单判定不覆盖它', () => {
+  it('八个状态全部有明确判定：四个终态不打开，其余四个打开', () => {
+    const statuses: TdOrderRow['status'][] = [
+      'Submitting', 'NotTraded', 'PartTraded', 'AllTraded', 'Cancelled', 'Rejected',
+      'PartTradedCancelled', 'Unknown',
+    ]
+    expect(statuses.filter(status => isCancelDialogOpenable(row({ status }))))
+      .toEqual(['Submitting', 'NotTraded', 'PartTraded', 'Unknown'])
+  })
+})
+
+describe('来源不是撤单判据（#788：外部单与本地单一视同仁）', () => {
+  it.each(['/external', '', '/manual', 'stg_demo'])(
+    '可撤状态 + strategy_id=%j 同样可撤',
+    (strategy_id) => {
+      for (const status of ['Submitting', 'NotTraded', 'PartTraded'] as const) {
+        const availability = orderCancelAvailability(row({ status, strategy_id }))
+        expect(availability.cancellable).toBe(true)
+        // 可撤分支没有 reason 字段（联合类型保证）：不再有「外部委托不可撤」这类来源文案
+        expect('reason' in availability).toBe(false)
+      }
+    },
+  )
+
+  it('外部单在终态时给出状态原因，不再出现「外部委托」', () => {
     const availability = orderCancelAvailability(row({
       status: 'AllTraded',
       strategy_id: '/external',
@@ -145,6 +165,15 @@ describe('外部单不可撤（契约 webui-ws §5 第 18 条 / 契约 td-order�
     }))
     expect(availability.cancellable).toBe(false)
     expect(blockedReason(availability)).toBe('该委托已全部成交，无可撤数量')
+  })
+
+  it('Unknown 的外部单原因是「状态未知」而不是「外部委托」，且窗口照开', () => {
+    const unknownExternal = row({ status: 'Unknown', strategy_id: '/external' })
+    const availability = orderCancelAvailability(unknownExternal)
+    expect(availability.cancellable).toBe(false)
+    expect(blockedReason(availability)).toContain('未知')
+    expect(blockedReason(availability)).not.toContain('外部委托')
+    expect(isCancelDialogOpenable(unknownExternal)).toBe(true)
   })
 })
 

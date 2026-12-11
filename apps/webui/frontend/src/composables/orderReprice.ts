@@ -42,7 +42,6 @@
  * 出去——那是凭空多出一份方向性敞口。计算见 {@link orderRepriceRemainingVolume}。
  */
 import type { TdOrderRow, TdPlaceOrderBody } from '@/types/api'
-import { isExternalOrderRow } from './orderCancel'
 import { parseTicketPrice } from './orderTicket'
 
 /**
@@ -69,15 +68,15 @@ export type OrderRepriceAvailability =
 /**
  * 一笔委托能否改价 + 不能改的原因（票面 AC：已撤 / 全部成交 / 废单 / 未知不提供改价入口）。
  *
- * 判定顺序即**根因顺序**，与 `orderCancelAvailability` 一致：状态是比「谁的单一」更根本的事实；
- * 状态过关后才轮到外部单边界与余量。
+ * **来源（`strategy_id`）不参与判定**（#788）：外部委托与平台本地委托一视同仁，能不能改价只由
+ * 状态与未成交余量决定；原委托的归属按 {@link toRepriceOrderBody} 原样透传给新单。
  *
  * `Submitting` 比 `NotTraded` 少一档的理由：票面把改价限定在「未成交或部分成交」——
  * 提交中的单还没有任何回报状态可依赖，操作者看到的价格/成交量都可能是错的，此时按它算出的
  * 余量重报等于拿一个未确认的数字下真单。它仍可撤单（撤单不需要算余量）。
  */
 export function orderRepriceAvailability(
-  row: Pick<TdOrderRow, 'status' | 'strategy_id' | 'volume' | 'volume_traded'>,
+  row: Pick<TdOrderRow, 'status' | 'volume' | 'volume_traded'>,
 ): OrderRepriceAvailability {
   switch (row.status) {
     case 'NotTraded':
@@ -102,12 +101,6 @@ export function orderRepriceAvailability(
       }
     default:
       return { repriceable: false, reason: '委托状态无法识别，不可改价' }
-  }
-  if (isExternalOrderRow(row)) {
-    return {
-      repriceable: false,
-      reason: '外部委托（其他交易终端下的单）不可改价：平台没有这笔委托的撤单定位信息',
-    }
   }
   const remaining = orderRepriceRemainingVolume(row)
   if (remaining <= 0) {
@@ -169,8 +162,9 @@ export function toRepriceOrderBody(order: TdOrderRow, price: number): TdPlaceOrd
     position_effect: order.position_effect as TdPlaceOrderBody['position_effect'],
     price,
     volume,
-    // 策略标识沿用它（票面：归属不变）。空串交给服务端回落 `/manual`——与下单板同一口径，
-    // 前端不替它编一个归属。
+    // 策略标识**原样透传**（票面：#788 AC「外部单改价归属不变」）。`/external` 保持
+    // `/external`、`/manual` 保持 `/manual`、空串保持空串——前端不做任何归一化或回落，
+    // 归属由服务端按自己的口径处理（空串交给服务端回落 `/manual`，与下单板同一口径）。
     strategy_id: order.strategy_id,
   }
 }

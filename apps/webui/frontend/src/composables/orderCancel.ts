@@ -1,9 +1,23 @@
 /**
  * 撤单的**纯函数层**（#556；契约 rest §2.9.13、契约 webui-ws §5 第 18 条、契约 td-order）。
  *
- * 全部是无状态纯函数：可撤判定（含外部单边界）、成交量显示、撤单失败文案。组件只负责渲染与
- * 发请求，所有判定都在这里——这样「八个状态里哪三个可撤」「外部单为什么不可撤」这类只在特定
- * 数据下复现的分支都能在 jsdom 里逐条断言。
+ * 全部是无状态纯函数：可撤判定、撤单窗口可否打开、成交量显示、撤单失败文案。组件只负责渲染与
+ * 发请求，所有判定都在这里——这样「八个状态里哪三个可撤」「哪些状态连入口都不该有」这类只在
+ * 特定数据下复现的分支都能在 jsdom 里逐条断言。
+ *
+ * ## 来源（`strategy_id`）不是撤单能力的判据（#788）
+ *
+ * 外部委托（`/external`）与平台本地委托在撤单/改价上**一视同仁**：能不能撤只由委托状态与 td
+ * 侧的撤单定位上下文决定（契约 td-order「撤单定位语义」，ADR 0066），前端不再按 `strategy_id`
+ * 拦截。定位信息未登记时 td 侧只记日志（静默、不进 UI），柜台拒绝才进消息中心——UI 不重复猜
+ * 一份，两套判据迟早分叉，而分叉的后果是「界面不给入口、服务端其实能撤」或反过来。
+ *
+ * ## 终态不给入口，`Unknown` 打开窗口说明原因（#788）
+ *
+ * 四个终态 `AllTraded` / `Cancelled` / `Rejected` / `PartTradedCancelled` 已无任何可执行动作，
+ * 连撤单入口都不给（双击 / Enter / 行内按钮全部不出现）——打开一个必然无事可做的窗口只是噪声。
+ * `Unknown` 不同：它表示「读不懂柜台返回的状态码」而不是「已结束」（契约 rest §2.9.3），
+ * 因此**仍打开**窗口并说明不可撤原因。这条分界就是 {@link isCancelDialogOpenable}。
  *
  * ## 为什么不可撤必须给原因而不是灰按钮
  *
@@ -15,14 +29,7 @@
  *
  * `Unknown` 表示 td 侧读不懂柜台给的码。对一个读不懂状态的委托发撤单请求，等于在不知道它是否
  * 还在挂着的情况下让柜台去撤——可能撤掉一笔已经成交的单（柜台会拒，但依赖柜台兜底不是设计），
- * 也可能撤掉一笔本不该动的单。这里的拒绝是**刻意的保守**，不是遗漏。
- *
- * ## 外部单为什么不可撤
- *
- * 撤单定位上下文只在**本平台下单时**登记，并由登录日装载从当日委托行重建（重建时跳过
- * `is_external=1` 的行）。因此别的终端下的单在 td 侧没有定位信息，撤单请求只会被本地失败
- * （只记日志、不发柜台、不回报、不进消息中心）——**用户会看到「点了没反应」**。这是产品边界
- * （ADR 0066），前端据此**不给入口**，而不是发一个注定静默的请求（契约 td-order「撤单定位语义」）。
+ * 也可能撤掉一笔本不该动的单。这里的拒绝是**刻意的保守**，不是遗漏：窗口照开、请求不发。
  */
 import { ApiTimeoutError } from '@/api/client'
 import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
@@ -40,8 +47,34 @@ export const CANCELLABLE_ORDER_STATUSES: readonly TdOrderRow['status'][] = [
   'PartTraded',
 ]
 
-/** 外部单的策略标识保留值（契约 td-order「来源标识」；`DZ_STRATEGY_ID_EXTERNAL` 的前端对照） */
-export const EXTERNAL_STRATEGY_ID = '/external'
+/**
+ * 终态（契约 rest §2.9.3）：`AllTraded` / `Cancelled` / `Rejected` /
+ * `PartTradedCancelled`。这四个状态**没有任何可执行动作**，因此连撤单入口都不给（#788）。
+ *
+ * **`Unknown` 不在终态里**：它表示「网关读不懂柜台返回的状态码」，不是「这笔单已经结束」——
+ * 它可能还挂在柜台上。把它并入终态会让用户失去「在窗口里看到原因」的唯一途径。
+ */
+export const TERMINAL_ORDER_STATUSES: readonly TdOrderRow['status'][] = [
+  'AllTraded',
+  'Cancelled',
+  'Rejected',
+  'PartTradedCancelled',
+]
+
+/**
+ * 撤单窗口是否**应当打开**（#788）：终态不打开，其余状态都打开。
+ *
+ * 与「能否撤单」（{@link orderCancelAvailability}）是**两个问题**：
+ * - 这里问的是「给不给入口 / 开不开窗口」——终态连入口都没有，因为窗口里没有任何可做的动作；
+ * - 能不能撤是窗口内要展示的事实——`Unknown` / `Submitting` 等照样开窗，由对话框说明原因
+ *   （票面：不给灰按钮让人猜）。
+ *
+ * 仪表盘委托面板的入口判据从 `isCancelDialogOpenable` 取，不在模板里另写一份状态比较
+ * （交易数据页委托 tab 自 #737 / ADR 0079 决策 4 起是只读历史视图，本来就没有撤单入口）。
+ */
+export function isCancelDialogOpenable(row: Pick<TdOrderRow, 'status'>): boolean {
+  return !TERMINAL_ORDER_STATUSES.includes(row.status)
+}
 
 /**
  * 等待「状态转已撤」的兜底超时（契约 webui-ws §5 第 1 条建议值 5s）。
@@ -54,17 +87,6 @@ export const ORDER_CANCEL_REPORT_TIMEOUT_MS = 5_000
 
 /** 撤单未确认的提示（走瞬态 toast，与下单板的回报超时文案同型但语义不同：这里只提示未确认） */
 export const ORDER_CANCEL_REPORT_TIMEOUT_TEXT = '撤单未确认，稍后在委托列表确认'
-
-/**
- * 行是否来自**其他交易终端**（外部单）：`strategy_id` 为保留值 `/external`，或空串。
- *
- * 空串也是外部单：平台本地单至少有 `/manual`、`/sync` 或策略名（td 侧下单即写入归属），
- * 只有外部单回报的字段缺失才会是空串。契约 webui-ws §5 第 18 条明确把空串并入此判定。
- */
-export function isExternalOrderRow(row: Pick<TdOrderRow, 'strategy_id'>): boolean {
-  const strategy = row.strategy_id.trim()
-  return strategy === '' || strategy === EXTERNAL_STRATEGY_ID
-}
 
 /**
  * 可撤判定结果。
@@ -82,18 +104,17 @@ export type OrderCancelAvailability =
 /**
  * 一笔委托能否撤单 + 不能撤的原因（契约 webui-ws §5 第 18 条）。
  *
- * 判定顺序即**根因顺序**：状态是不可撤的第一原因（已成交/已撤/废单/未知这些事实比「谁的
- * 单」更根本——一笔已全部成交的外部单，说「外部委托不可撤」会误导用户去别的终端重试），
- * 状态之外才轮到外部单边界。
+ * **来源（`strategy_id`）不参与判定**（#788）：外部委托与平台本地委托一视同仁，能不能撤只由
+ * 状态决定，撤单定位上下文是否具备由 td 侧在请求时判定。
  */
 export function orderCancelAvailability(
-  row: Pick<TdOrderRow, 'status' | 'strategy_id'>,
+  row: Pick<TdOrderRow, 'status'>,
 ): OrderCancelAvailability {
   switch (row.status) {
     case 'Submitting':
     case 'NotTraded':
     case 'PartTraded':
-      break
+      return { cancellable: true }
     case 'AllTraded':
       return { cancellable: false, reason: '该委托已全部成交，无可撤数量' }
     case 'Cancelled':
@@ -112,13 +133,6 @@ export function orderCancelAvailability(
     default:
       return { cancellable: false, reason: '委托状态无法识别，不可撤单' }
   }
-  if (isExternalOrderRow(row)) {
-    return {
-      cancellable: false,
-      reason: '外部委托（其他交易终端下的单）不可撤单：平台没有这笔委托的撤单定位信息',
-    }
-  }
-  return { cancellable: true }
 }
 
 /** 「已成交/总量」显示：`已成交 / 总量`（票面要求对话框显示这两个数） */

@@ -323,10 +323,26 @@ DayLoadData load_trading_day(SQLite::Database& db,
 // #553: 登录日装载重建撤单定位信息 (进程重启后, 重启前的挂单仍可撤)
 // ============================================================================
 
+bool has_cancel_location(const OrderRecord& order) {
+    // 父单单值键：主 leg 的柜台坐标（老写端 / 单 leg 父单只有这两列）。
+    if (order.order_ref[0] != '\0' || order.external_order_id[0] != '\0') {
+        return true;
+    }
+    // 多 leg 父单：任一 leg 有坐标即具备定位能力（#583 的数组路径）。
+    for (const OrderLegRecord& leg : order.legs) {
+        if (leg.order_ref[0] != '\0' || leg.external_order_id[0] != '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
 void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& orders) {
     for (const auto& order : orders) {
-        // 外部单不属于本系统发出的委托: 不建映射 (见头文件注释).
-        if (order.is_external != 0) {
+        // #788: 能力判据只看「有没有撤单定位字段」，**与来源无关** —— 外部单带坐标
+        // 同样重建（从而同样可撤 / 重放识别）；没有坐标的行（无论来源）不建映射与上下文，
+        // 否则空上下文会让批量撤单把「撤不了」误分类成「已结束」。见 has_cancel_location 注释。
+        if (!has_cancel_location(order)) {
             continue;
         }
         const std::string order_ref(order.order_ref);
@@ -351,6 +367,12 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
 
         // 方式 A 的共同必填字段（ExchangeID / InstrumentID）取父单行。
         const auto insert_leg_context = [&](const std::string& ref, const std::string& sys_id) {
+            // #788: 两个定位键都空 = 这条 leg 没有可用的撤单坐标。不建空上下文：
+            // 空上下文撤不掉，却会让「上下文存在」被误读成「可撤」（批量撤单会把它
+            // 归进 skipped 而不是 failed）。至少有一个非空才登记。
+            if (ref.empty() && sys_id.empty()) {
+                return;
+            }
             CancelContext ctx{};
             ctx.order_ref = ref;
             ctx.order_sys_id = sys_id;
