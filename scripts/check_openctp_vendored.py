@@ -17,8 +17,8 @@
 
 ## 规则
 
-R1–R3 与 `VENDORED.md`「校验规则（R1–R3）」一一对应；R4 是本检查器新增的机械守卫，
-依据是 `VENDORED.md` 的「编码事实（#766 收口）」与「已知偏离 1」（该文件的规则清单本票未改）。
+R1–R4 与 `VENDORED.md`「校验规则（R1–R4）」一一对应；R4 的机械守卫依据是
+`VENDORED.md` 的「编码事实（#766 收口）」与「已知偏离 1」。
 
   - **R1 集合一致**：目录下全部文件（递归，排除 `VENDORED.md` 本身）= 清单条目 = 固定 11 个文件。
     多一个少一个都红；出现行情库时消息追加 `(market-data library must not be vendored)`。
@@ -213,7 +213,7 @@ def parse_manifest(doc: str) -> tuple[dict[str, str], list[str]]:
     return entries, errors
 
 
-# ---- 校验（R1–R4；R1–R3 说明见 VENDORED.md「校验规则」，R4 见模块 docstring） ----------
+# ---- 校验（R1–R4；规则说明见 VENDORED.md「校验规则（R1–R4）」与模块 docstring） ----------
 
 
 def check(root: Path) -> list[Violation]:
