@@ -239,6 +239,28 @@ bool TdCtrl::write_channel_ready() const {
     return shm_writer_ != nullptr && shm_writer_->is_ready();
 }
 
+std::vector<std::string> TdCtrl::dashboard_account_scope() const {
+    // #792 / ADR 0079 Amend：持仓/资金的实时账户范围 = 交易账户页的账户范围
+    // （账户注册表 ∪ 各网关配置镜像，再与已注册的交易网关进程求交）。不看启用状态、不看
+    // 会话状态、不看进程是否运行——已登出 / 网关进程未运行的账户照样在范围内。
+    //
+    // 求交**不在请求路径上重做**：`main` 在 `RTN_PROCESS_CONFIG` 全量帧到达时已把注册表
+    // 投影 `prune_gateways_not_in(dztd_*)`（契约 td-config §5），端点读到的投影就是求交后的
+    // 结果。两处各判一次「网关是否已注册」= 同一事实两份定义（AGENTS §三.4），且两份的来源
+    // （进程配置全量 map vs 进程镜像条目）在启动窗口里会给出不同答案。
+    if (registry_ == nullptr || !registry_->available()) {
+        // 降级窗口：注册表不可信时空投影不能宣告「没有账户」（与交易账户页降级口径一致），
+        // 回退在线（Ready）集合。信封 online_accounts 与委托/成交/统计仍走在线口径。
+        return domain_->online_accounts();
+    }
+    // entries() 按 account_id 升序（契约 rest §2.9.9）→ 结果有序、无重复。
+    // 已知限制：启动窗口里注册表可能先从 platform.db 恢复出「已移除网关」的条目，首个
+    // `RTN_PROCESS_CONFIG` 全量帧 prune 并广播 `data_changed{td}` 后收敛（ADR 0079 Amend）；
+    // 该窗口内交易账户页仍在等进程配置快照（展示加载态），因此不出现「一页有账户、一页没有」
+    // 的稳态分歧。
+    return registry_->account_ids();
+}
+
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,
                                                                     std::string_view action,
                                                                     const std::string& account_id) {
@@ -325,7 +347,8 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
                            std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与 get_orders 同构（参数解析/游标作用域/降级语义的唯一真相源是契约 §2.9），
-    // 差异只在查询对象：账户范围同为在线（Ready）账户（ADR 0079 决策 2），持仓的锚点日
+    // 差异只在查询对象与账户范围：持仓/资金的实时范围 = 仪表盘账户范围（#792：与交易
+    // 账户页同源，见 dashboard_account_scope；委托/成交/统计仍为在线口径），持仓的锚点日
     // 由 TdPositionsQuery 自己从库里取（ADR 0046）。
     if (!positions_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
@@ -340,10 +363,10 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    // 账户范围只来自在线集合（契约 rest §2.9.1 / ADR 0079 决策 2）；离线账户不出现在
-    // 实时列表，历史数据由交易数据页按交易日直查。
-    auto body =
-        positions_->execute(*parsed, domain_->online_accounts(), domain_->current_trading_day());
+    // 账户范围 = 仪表盘账户范围（#792：与交易账户页同源，含已登出 / 网关进程未运行的
+    // 账户）；信封 online_accounts 仍由查询对象填 Ready 集合（契约 §2.9.2 字段语义不变）。
+    auto body = positions_->execute(*parsed, dashboard_account_scope(), domain_->online_accounts(),
+                                    domain_->current_trading_day());
     if (!body.has_value()) {
         // 游标非法 / 作用域不符（契约 rest §2.9.2）：必须从首页重拉，属请求错误不是降级。
         callback(error_response(drogon::k400BadRequest, "bad request"));
@@ -357,6 +380,7 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与持仓端点同型（唯一真相源是契约 §2.9），差异只在查询对象：资金**不分页**，
     // `limit`/`cursor` 被忽略（契约 §2.9.2），只有非法 `date` 是请求错误（400）。
+    // 账户范围与持仓同源 = 仪表盘账户范围（#792）。
     if (!trading_accounts_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
         // （契约 rest §2.9.8：读端点不上 5xx）。
@@ -371,9 +395,10 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    callback(json_response(drogon::k200OK,
-                           trading_accounts_->execute(*params, domain_->online_accounts(),
-                                                      domain_->current_trading_day())));
+    callback(json_response(
+        drogon::k200OK,
+        trading_accounts_->execute(*params, dashboard_account_scope(), domain_->online_accounts(),
+                                   domain_->current_trading_day())));
 }
 
 void TdCtrl::get_stats(const drogon::HttpRequestPtr& req,

@@ -7,6 +7,7 @@ import {
   canLogoutTd,
   isTdFailureState,
   tdAccountStatusView,
+  isTdAccountReady,
 } from '../tdAccountSession'
 import { sessionPendingClear } from '../sessionProgress'
 
@@ -169,6 +170,27 @@ describe('isTdFailureState / tdAccountStatusView（#509 状态列）', () => {
       progress: { min: 0, max: 10, current: 0, desc: '未启动' },
       state: 'Idle',
     })).failed).toBe(false)
+  })
+})
+
+describe('isTdAccountReady（#792 / ADR 0079 Amend：仪表盘在线判据）', () => {
+  it('状态镜像存在且非 Ready → false（登出/断线经状态帧立即反映，不看信封）', () => {
+    expect(isTdAccountReady('acc_a', { acc_a: { state: 'Disconnected' } }, ['acc_a'])).toBe(false)
+    expect(isTdAccountReady('acc_a', { acc_a: { state: 'Idle' } }, ['acc_a'])).toBe(false)
+    expect(isTdAccountReady('acc_a', { acc_a: { state: 'LoginFailed' } }, ['acc_a'])).toBe(false)
+  })
+
+  it('状态 Ready → true（即使信封已过期、不含该账户）', () => {
+    expect(isTdAccountReady('acc_a', { acc_a: { state: 'Ready' } }, [])).toBe(true)
+    expect(isTdAccountReady('acc_a', { acc_a: { state: 'Ready' } }, ['acc_b'])).toBe(true)
+  })
+
+  it('无状态镜像（首屏 / WS 快照未到）→ 回落信封 online_accounts', () => {
+    expect(isTdAccountReady('acc_a', {}, ['acc_a'])).toBe(true)
+    expect(isTdAccountReady('acc_a', {}, [])).toBe(false)
+    // 空串状态（非法/未到达）同样视为无状态事实，回落信封
+    expect(isTdAccountReady('acc_a', { acc_a: { state: '' } }, ['acc_a'])).toBe(true)
+    expect(isTdAccountReady('acc_a', { acc_a: undefined }, [])).toBe(false)
   })
 })
 

@@ -48,6 +48,7 @@ import {
   formatTdAvgPrice,
   formatTdPrice,
   formatTdTime,
+  tdDirectionColorClass,
   tdDirectionText,
   tdOrderStatusText,
   tdPositionEffectText,
@@ -176,13 +177,12 @@ function statusTagClass(status: TdOrderRow['status']): string {
 
 /**
  * 方向单元格的类名（列宽类必须一并给上，否则该列不参与 flex 定宽、后面所有列都会错位）。
- * 买=成功色、卖=错误色、净/未知用中性色。
+ * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
  */
 function directionClass(direction: TdOrderRow['direction']): string {
   const base = 'td-order__col td-order__col--direction td-order__direction'
-  if (direction === 'Long') return `${base} td-order__direction--long`
-  if (direction === 'Short') return `${base} td-order__direction--short`
-  return base
+  const tone = tdDirectionColorClass(direction)
+  return tone ? `${base} ${tone}` : base
 }
 
 /**
@@ -708,9 +708,6 @@ watch(filterAccountOptions, options => {
 .td-order__col--status { flex: 0 0 96px; }
 .td-order__col--order-id { flex: 0 0 88px; color: var(--text-secondary); }
 .td-order__col--strategy { flex: 1 1 120px; color: var(--text-secondary); min-width: 80px; }
-
-.td-order__direction--long { color: var(--status-success-default); }
-.td-order__direction--short { color: var(--status-error-default); }
 
 .td-orders__empty {
   display: flex;

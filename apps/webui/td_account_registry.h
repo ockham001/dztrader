@@ -20,8 +20,10 @@
  *   reconcile 出真实值。
  * - **网关被移除时清掉该网关条目**（内存 + platform.db，§5）。
  * - **注册表是投影不是真相源**：真相源是各 td 网关配置文件（td-config §6）。注册表丢失只
- *   影响账户配置页的全集展示（读端点降级 `available:false`）；实时交易列表的账户范围来自
- *   在线集合，不依赖注册表（rest §2.9.1 / ADR 0079 决策 2）。
+ *   影响账户配置页的全集展示（读端点降级 `available:false`）。#792 / ADR 0079 Amend 起它
+ *   同时是**仪表盘持仓 / 资金实时列表的账户范围来源**（读它的投影；网关移除时 `main`
+ *   prune 到 `RTN_PROCESS_CONFIG` 的 `dztd_*`，见契约 rest §2.9.1）——委托 / 成交 / 统计仍
+ *   只覆盖在线（Ready）账户，不依赖注册表。
  * - **跨网关重复 = CRITICAL + NOTIFY_UI 弹窗，不阻断**（ADR 0056、契约 td-config §5）：
  *   同一 `account_id` 出现在两个网关的配置帧里时以帧为权威改判归属，同时告警；只可能由手改
  *   配置文件造成，平台的责任是检测并告警，不自动登出、不阻断网关启动。
@@ -149,8 +151,9 @@ public:
     /// 全部账户（按 account_id 升序，契约 rest §2.9.9）。
     [[nodiscard]] std::vector<TdAccountRegistryEntry> entries() const;
 
-    /// 全部账户 ID（按 account_id 升序）——配置域服务用它检测账户集合增减；
-    /// **不再是实时列表的账户来源**（ADR 0079 决策 2）。
+    /// 全部账户 ID（按 account_id 升序）——配置域服务用它检测账户集合增减；#792 /
+    /// ADR 0079 Amend 起也是仪表盘持仓 / 资金实时列表的账户范围（`TdCtrl` 读它，见契约
+    /// rest §2.9.1）。委托 / 成交 / 统计仍为在线口径。
     [[nodiscard]] std::vector<std::string> account_ids() const;
 
     [[nodiscard]] size_t size() const noexcept { return entries_.size(); }

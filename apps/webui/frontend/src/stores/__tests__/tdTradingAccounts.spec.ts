@@ -16,8 +16,9 @@ vi.mock('@/api/td', () => ({
  *
  * 与委托/成交/持仓的关键差异在此被逐条固定：
  * - **不分页**：单请求拿全量账户（`next_cursor` 恒 null，非 null 也不跟随）；
- * - 一笔 = 一个在线账户（含 `has_data:false` 的无记录账户；#736 / ADR 0079 决策 2 后端点
- *   只返回在线账户），整体替换而不是有界窗口合并；
+ * - 一笔 = 一个仪表盘账户范围内的账户（#792 / ADR 0079 Amend：含未登录 / 网关进程未运行的
+ *   账户的最后快照或 `has_data:false` 占位行；信封 `online_accounts` 仍是 Ready 集合），
+ *   整体替换而不是有界窗口合并；
  * - 业务键 = account_id，`has_data:false` 行是有效数据（不能被「资金字段全 null」筛掉）；
  * - 同账户 seq **严格回退** = 数据重置 → 清空重拉基线；相等 = 重复消息忽略。
  */
@@ -95,8 +96,8 @@ describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2
     expect(store.onlineAccounts).toEqual(['acc_a', 'acc_b'])
     expect(store.available).toBe(true)
     expect(store.isEmpty).toBe(false)
-    // 聚合数：在线账户 / 资金行数（在线口径下两者一致；无记录账户也占一行）
-    expect(store.onlineCount).toBe(2)
+    // 资金行数 = 仪表盘账户范围账户数（无记录账户也占一行；#792 起「在线数」由视图按
+    // 状态镜像从行派生，store 只给分母）
     expect(store.totalAccounts).toBe(2)
   })
 
@@ -119,8 +120,6 @@ describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2
     expect(noData.date).toBeNull()
     expect(noData.seq).toBeNull()
     expect(noData.balance).toBeNull()
-    // 无记录行的 date 为 null，不进数据日期集合（null 不是数据日期）
-    expect(store.dataDates).toEqual(['20260808'])
   })
 
   it('端点不分页：即使返回非 null 的 next_cursor 也只请求一次（不无限翻页）', async () => {
@@ -132,19 +131,6 @@ describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2
 
     expect(tdApi.getTradingAccounts).toHaveBeenCalledTimes(1)
     expect(store.rows).toHaveLength(1)
-  })
-
-  it('多账户锚点日不同：dataDates 去重升序（面板不得只标一个日期）', async () => {
-    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([
-      account({ account_id: 'acc_a', date: '20260808' }),
-      account({ account_id: 'acc_b', date: '20260807' }),
-      account({ account_id: 'acc_c', date: '20260807' }),
-    ]))
-    const store = useTdTradingAccountsStore()
-
-    await store.init()
-
-    expect(store.dataDates).toEqual(['20260807', '20260808'])
   })
 
   it('成功读到空基线：isEmpty=true（与降级/请求失败区分）', async () => {

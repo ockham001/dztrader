@@ -42,6 +42,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -67,8 +68,9 @@ protected:
     std::shared_ptr<TdTradesQuery> trades_query_;
     std::shared_ptr<TdPositionsQuery> positions_query_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_query_;
-    /// 账户注册表（历史 accounts 端点的 `deleted` / `account_name` 来源；默认 nullptr =
-    /// 未装配 → 该端点降级 no_gateway_snapshot）。
+    /// 账户注册表（历史 accounts 端点的 `deleted` / `account_name` 来源；#792 起同时是
+    /// 持仓/资金实时列表的账户范围来源。默认 nullptr = 未装配 → 历史端点降级
+    /// no_gateway_snapshot、持仓/资金范围回退在线集合）。
     std::shared_ptr<TdAccountRegistry> registry_;
     /// 细状态领域服务 + 镜像（合规统计端点 §2.9.14 的数据源）。
     MirrorStore mirror_;
@@ -229,13 +231,20 @@ protected:
         db.exec(std::format("PRAGMA user_version = {}", version));
     }
 
-    /// 装配账户注册表（历史 accounts 端点用例）：重建 ctrl 注入 registry。
-    /// @param accounts 注册表条目（gateway 统一 `dztd_ctp`）
+    /// 装配账户注册表（历史 accounts 端点用例 + #792 持仓/资金范围用例），并重建 ctrl。
+    ///
+    /// @param accounts 注册表条目：按条目自带的 `gateway` 分组后**整组** reconcile
+    ///        （注册表是「按网关整组覆盖」的配置投影，不能逐账户拼）。#792 起持仓/资金读
+    ///        它的（已被 `main` 按已注册网关 prune 的）投影作为实时范围。
     void wire_registry(std::vector<TdAccountRegistryEntry> accounts) {
         registry_ = std::make_shared<TdAccountRegistry>();
         registry_->note_config_frame_received();
-        if (!accounts.empty()) {
-            ASSERT_TRUE(registry_->reconcile_gateway("dztd_ctp", accounts));
+        std::map<std::string, std::vector<TdAccountRegistryEntry>> by_gateway;
+        for (TdAccountRegistryEntry& account : accounts) {
+            by_gateway[account.gateway].push_back(std::move(account));
+        }
+        for (auto& [gateway, rows] : by_gateway) {
+            ASSERT_TRUE(registry_->reconcile_gateway(gateway, rows)) << gateway;
         }
         ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
                                          trading_accounts_query_, registry_);
@@ -775,21 +784,70 @@ TEST_F(TdDataControllerTest, OrdersAndTradesEndpointsAreIndependent) {
 
 // ===== GET /api/td/positions（契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.8）=====
 
-TEST_F(TdDataControllerTest, PositionsExcludeOfflineAccounts) {
+TEST_F(TdDataControllerTest, PositionsIncludeDashboardScopeAccountsEvenWhenOffline) {
     create_db();
-    // ACC2 从不 Ready（离线 / 已登出 / 已删除），库里有持仓行但实时列表不返回它
-    // （ADR 0079 决策 2 / 契约 §2.9.1）。
+    // ACC2 从不 Ready（已登出 / 网关进程未运行），但仍在账户注册表里 → 仪表盘账户范围包含
+    // 它，持仓行必须返回（#792 / ADR 0079 Amend：与交易账户页同源；登出不再清行）。
     insert_position("ACC1", "rb2601", 2, 1);
     insert_position("ACC2", "rb2610", 3, 2);
     ready("ACC1", day_epoch(2026, 10, 9));
+    // 注册表可用 + 进程镜像未装配 → 范围 = 注册表全部账户（不做进程求交）。
+    wire_registry(
+        {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "", .enabled = true},
+         {.account_id = "ACC2", .gateway = "dztd_ctp", .account_name = "", .enabled = true}});
 
     const auto resp = invoke_positions();
     ASSERT_NE(resp, nullptr);
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto body = body_of(resp);
     EXPECT_TRUE(body["available"].get<bool>());
-    ASSERT_EQ(body["items"].size(), 1U);
+    ASSERT_EQ(body["items"].size(), 2U) << "dashboard scope accounts keep their rows";
+    std::set<std::string> accounts;
+    for (const auto& item : body["items"]) {
+        accounts.insert(item["account_id"].get<std::string>());
+    }
+    EXPECT_EQ(accounts, (std::set<std::string>{"ACC1", "ACC2"}));
+    // 信封 online_accounts 仍是 Ready 集合（契约 §2.9.2 字段语义不变）。
+    EXPECT_EQ(body["online_accounts"], nlohmann::json::array({"ACC1"}));
+}
+
+TEST_F(TdDataControllerTest, PositionsScopeUsesPrunedRegistryProjection) {
+    create_db();
+    // #792 的范围 = 账户注册表投影（∪ 配置镜像），「与已注册交易网关进程求交」由 `main` 在
+    // RTN_PROCESS_CONFIG 全量帧到达时 prune 注册表完成（契约 td-config §5）——端点只读投影，
+    // 不在请求路径上重做求交。这里直接模拟 main 的 prune：dztd_tts 被移除后其账户消失。
+    insert_position("ACC1", "rb2601", 2, 1);
+    insert_position("ACC2", "rb2610", 3, 2);
+    // 故意不让任何账户 Ready：证明范围不是在线集合（在线集合为空 → 若用旧口径 items 为空）。
+    wire_registry(
+        {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "", .enabled = true},
+         {.account_id = "ACC2", .gateway = "dztd_tts", .account_name = "", .enabled = true}});
+    // 移除 dztd_tts：`main` 的 prune 只保留仍在 RTN_PROCESS_CONFIG 里的 dztd_* 网关。
+    registry_->prune_gateways_not_in({"dztd_ctp"});
+
+    const auto body = body_of(invoke_positions());
+    EXPECT_TRUE(body["available"].get<bool>());
+    ASSERT_EQ(body["items"].size(), 1U) << "pruned gateway accounts leave the realtime scope";
     EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_TRUE(body["online_accounts"].empty());
+}
+
+TEST_F(TdDataControllerTest, PositionsFallBackToOnlineAccountsWhenRegistryUnavailable) {
+    create_db();
+    // 注册表已装配但不可信（未收到配置帧、启动也没有恢复条目 → available()==false）：
+    // 空投影不得宣告「没有账户」，范围回退在线（Ready）集合。
+    insert_position("ACC1", "rb2601", 2, 1);
+    insert_position("ACC2", "rb2610", 3, 2);
+    ready("ACC1", day_epoch(2026, 10, 9));
+    registry_ = std::make_shared<TdAccountRegistry>();  // available() == false
+    ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
+                                     trading_accounts_query_, registry_);
+
+    const auto body = body_of(invoke_positions());
+    EXPECT_TRUE(body["available"].get<bool>());
+    ASSERT_EQ(body["items"].size(), 1U) << "the untrusted registry must not empty the list";
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_EQ(body["online_accounts"], nlohmann::json::array({"ACC1"}));
 }
 
 TEST_F(TdDataControllerTest, PositionsRowHasNoSortKeyAndCarriesAnchorDate) {
@@ -870,13 +928,17 @@ TEST_F(TdDataControllerTest, PositionsCursorIsRejectedByOrdersEndpoint) {
 
 // ===== GET /api/td/trading_accounts（契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.8）=====
 
-TEST_F(TdDataControllerTest, TradingAccountsReturnsOnlyOnlineAccountsWithHasDataFlag) {
+TEST_F(TdDataControllerTest, TradingAccountsCoversDashboardScopeWithHasDataFlag) {
     create_db();
     insert_trading_account({.account_id = "ACC1", .date = "20261009", .seq = 5});
     insert_trading_account({.account_id = "ACC2", .date = "20261008", .seq = 3});
-    // ACC3 在线但还没有任何行 → 仍要有一行 has_data:false 占位（契约 §2.9.4）。
+    // ACC3 在范围内但还没有任何行 → 仍要有一行 has_data:false 占位（契约 §2.9.4）。
     ready("ACC1", day_epoch(2026, 10, 9));
-    ready("ACC3", day_epoch(2026, 10, 9));
+    // #792：范围 = 仪表盘账户范围（注册表账户都在，ACC2 / ACC3 未登录也算）。
+    wire_registry(
+        {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "", .enabled = true},
+         {.account_id = "ACC2", .gateway = "dztd_ctp", .account_name = "", .enabled = true},
+         {.account_id = "ACC3", .gateway = "dztd_ctp", .account_name = "", .enabled = true}});
 
     const auto resp = invoke_trading_accounts();
     ASSERT_NE(resp, nullptr);
@@ -885,12 +947,19 @@ TEST_F(TdDataControllerTest, TradingAccountsReturnsOnlyOnlineAccountsWithHasData
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
     EXPECT_TRUE(body["next_cursor"].is_null()) << "fund endpoint never paginates";
-    // 只有在线账户（ACC1 / ACC3）各一行；离线 ACC2 的历史资金行不出现（ADR 0079 决策 2）。
-    ASSERT_EQ(body["items"].size(), 2U);
+    // 范围内三个账户各一行（行序 = account_id 升序）；离线 ACC2 的真实资金行照常返回。
+    ASSERT_EQ(body["items"].size(), 3U);
     EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
-    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "ACC3");
+    EXPECT_EQ(body["items"][1]["account_id"].get<std::string>(), "ACC2");
+    EXPECT_EQ(body["items"][2]["account_id"].get<std::string>(), "ACC3");
+    // 信封 online_accounts 仍是 Ready 集合。
+    EXPECT_EQ(body["online_accounts"], nlohmann::json::array({"ACC1"}));
 
-    const auto& no_data = body["items"][1];
+    const auto& offline = body["items"][1];
+    EXPECT_TRUE(offline["has_data"].get<bool>()) << "offline account rows stay visible";
+    EXPECT_EQ(offline["date"].get<std::string>(), "20261008");
+
+    const auto& no_data = body["items"][2];
     EXPECT_FALSE(no_data["has_data"].get<bool>());
     EXPECT_TRUE(no_data["date"].is_null());
     EXPECT_TRUE(no_data["balance"].is_null());

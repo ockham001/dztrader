@@ -490,7 +490,9 @@ int main(int argc, char* argv[]) {
         SPDLOG_ERROR("order id counter open failed, manual orders disabled | error=\"{}\"",
                      e.what());
     }
-    // 账户注册表供写端点解析网关/账户与账户在线守卫（不再是读端点的账户范围来源）
+    // 账户注册表供写端点解析网关/账户与账户在线守卫，并且是仪表盘持仓/资金账户范围的
+    // 投影来源（#792 / ADR 0079 Amend：注册表 ∪ 配置镜像 ∩ 已注册交易网关进程，main 在
+    // RTN_PROCESS_CONFIG 时 prune 到已注册网关；委托/成交/统计仍用在线集合）
     drogon::app().registerController(std::make_shared<dztrader::webui::TdCtrl>(
         repo, td_domain, td_query, td_trades_query, td_positions_query, td_trading_accounts_query,
         td_account_registry, process_mirror, shm_writer, order_id_meta,

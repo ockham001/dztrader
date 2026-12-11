@@ -541,6 +541,10 @@ public:
     /// 由 `TdApi` 在会话建立时下发（`find_account_in(config_, account_id)->sync_instruments`）。
     /// **不影响合约加载链的其余部分**：无论开不开，`is_last` 都照常收口、照常进登录收尾。
     ///
+    /// **同时门控合约查询收口通知**（#792 / ADR 0080 决策 6 + Amend (#792)）：`true` 才推送「账户 X
+    /// 查询到 N 个合约」；默认 `false` 的账户不落库、这条通知也没有信息量，因此不推送。文案本身
+    /// 不承诺「已写入」（ADR 0071 决策 5），门控只决定推不推。
+    ///
     /// @param sync true = 落库；false = 只填内存
     void set_sync_instruments(bool sync) noexcept { sync_instruments_ = sync; }
 

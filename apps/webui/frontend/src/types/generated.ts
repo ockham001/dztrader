@@ -674,7 +674,7 @@ export interface TdPositionRow {
     seq: number
 }
 
-// GET /api/td/positions 可用响应信封（契约 rest §2.9.2，与委托/成交同形；items 只覆盖在线（Ready）账户——离线账户不返回，ADR 0079 决策 2 / #736）
+// GET /api/td/positions 可用响应信封（契约 rest §2.9.2，与委托/成交同形；items 覆盖**仪表盘账户范围**——账户注册表 ∪ 各网关配置镜像 ∩ 已注册交易网关进程，含未登录 / 网关进程未运行的账户；#792 / ADR 0079 Amend。委托/成交仍只覆盖在线（Ready）账户）
 export interface TdPositionListResponse {
     /** true = 交易库可读 */
     available: boolean
@@ -682,7 +682,7 @@ export interface TdPositionListResponse {
     market_reason?: TdMarketReason
     /** 当前交易日 YYYYMMDD；无在线账户时 null（持仓行自身的 date 是各账户锚点日，两者不同） */
     trading_day: string | null
-    /** 在线（Ready）账户集合；顺序不承诺（不是持仓的账户全集，见契约 webui-ws §5 第 11 条） */
+    /** 在线（Ready）账户集合；顺序不承诺（#792 起 items 的账户范围是仪表盘账户范围，不是该集合，见契约 rest §2.9.1 / webui-ws §5 第 11 条） */
     online_accounts: string[]
     /** 持仓行（volume=0 的行不返回，契约 rest §2.9.1 空语义）；空数组 = 无数据（不是错误） */
     items: TdPositionRow[]
@@ -725,15 +725,15 @@ export interface TdTradingAccountRow {
     seq: number | null
 }
 
-// GET /api/td/trading_accounts 可用响应信封（契约 rest §2.9.2，与持仓同形；**不分页**——next_cursor 恒 null、limit/cursor 被忽略）
+// GET /api/td/trading_accounts 可用响应信封（契约 rest §2.9.2，与持仓同形；**不分页**——next_cursor 恒 null、limit/cursor 被忽略；items 覆盖**仪表盘账户范围**，含未登录 / 网关进程未运行的账户，无记录账户返回 has_data:false 占位行；#792 / ADR 0079 Amend）
 export interface TdTradingAccountListResponse {
     /** true = 交易库可读 */
     available: boolean
     /** 当前交易日 YYYYMMDD；无在线账户时 null（资金行自身的 date 是各账户锚点日，两者不同） */
     trading_day: string | null
-    /** 在线（Ready）账户集合；顺序不承诺。资金行集合与它同源（每个在线账户一行，契约 webui-ws §5 第 11 条） */
+    /** 在线（Ready）账户集合；顺序不承诺。#792 起资金行集合是仪表盘账户范围（不是该集合；在线/离线的展示判据走状态镜像，见契约 rest §2.9.1 / webui-ws §5 第 11 条） */
     online_accounts: string[]
-    /** 资金行：每个在线（Ready）账户一行（含无资金记录的账户），按 account_id 升序；离线账户不返回；空数组 = 无在线账户（不是错误）。ADR 0079 决策 2 / #736 */
+    /** 资金行：仪表盘账户范围每个账户一行（含未登录 / 网关进程未运行的账户与无资金记录账户），按 account_id 升序；空数组 = 范围内无账户（不是错误）。#792 / ADR 0079 Amend */
     items: TdTradingAccountRow[]
     /** 不分页，恒为 null（契约 rest §2.9.2） */
     next_cursor: string | null

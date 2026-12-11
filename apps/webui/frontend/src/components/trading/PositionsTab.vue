@@ -118,7 +118,7 @@ import {
   useTableExport,
 } from '@/composables/tableExport'
 import type { ExportColumn, ExportRunContext } from '@/composables/tableExport'
-import { formatTdPrice } from '@/composables/tdOrderView'
+import { formatTdPrice, tdDirectionColorClass } from '@/composables/tdOrderView'
 import {
   formatTdDate,
   mergePositionRows,
@@ -335,12 +335,14 @@ const marketHintText = computed<string>(() => tdMarketHintFor(available.value, m
 const isEmpty = computed<boolean>(
   () => available.value && error.value === null && rows.value.length === 0)
 
-/** 方向单元格类名（多=成功色、空=错误色、净/未知中性） */
+/**
+ * 方向单元格类名（列宽类必须一并给上，否则该列不参与 flex 定宽）。
+ * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
+ */
 function directionClass(direction: TdPositionRow['direction']): string {
   const base = 'td-position__col td-position__col--direction td-position__direction'
-  if (direction === 'Long') return `${base} td-position__direction--long`
-  if (direction === 'Short') return `${base} td-position__direction--short`
-  return base
+  const tone = tdDirectionColorClass(direction)
+  return tone ? `${base} ${tone}` : base
 }
 
 /** 虚拟滚动行 key：持仓业务键 `account|instrument|direction`（契约 rest §2.9.6） */
@@ -836,9 +838,6 @@ watch(filterAccountOptions, options => {
 .td-position__col--direction { flex: 0 0 48px; }
 .td-position__col--volume { flex: 0 0 72px; text-align: right; }
 .td-position__col--price { flex: 0 0 96px; text-align: right; }
-
-.td-position__direction--long { color: var(--status-success-default); }
-.td-position__direction--short { color: var(--status-error-default); }
 
 .td-positions__empty {
   display: flex;

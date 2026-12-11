@@ -42,6 +42,7 @@ import { tdApi } from '@/api/td'
 import {
   formatTdPrice,
   formatTdTime,
+  tdDirectionColorClass,
   tdDirectionText,
   tdPositionEffectText,
 } from '@/composables/tdOrderView'
@@ -143,13 +144,12 @@ function selectAll(): void {
 
 /**
  * 方向单元格的类名（列宽类必须一并给上，否则该列不参与 flex 定宽、后面所有列都会错位）。
- * 买=成功色、卖=错误色，净/未知用中性色。
+ * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
  */
 function directionClass(direction: TdTradeRow['direction']): string {
   const base = 'td-trade__col td-trade__col--direction td-trade__direction'
-  if (direction === 'Long') return `${base} td-trade__direction--long`
-  if (direction === 'Short') return `${base} td-trade__direction--short`
-  return base
+  const tone = tdDirectionColorClass(direction)
+  return tone ? `${base} ${tone}` : base
 }
 
 function handleUpdate(
@@ -660,9 +660,6 @@ watch(filterAccountOptions, options => {
 .td-trade__col--volume { flex: 0 0 64px; text-align: right; }
 .td-trade__col--order-id { flex: 0 0 88px; color: var(--text-secondary); }
 .td-trade__col--strategy { flex: 1 1 120px; color: var(--text-secondary); min-width: 80px; }
-
-.td-trade__direction--long { color: var(--status-success-default); }
-.td-trade__direction--short { color: var(--status-error-default); }
 
 .td-trades__empty {
   display: flex;

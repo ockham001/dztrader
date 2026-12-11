@@ -99,8 +99,9 @@ export type TdRiskStatsResponse =
  * available 与 reason。
  *
  * 持仓与委托/成交的差异**不在信封**，在 items 的内容与时间锚：items 是绝对态持仓行
- * （无 sort_key），只覆盖在线（Ready）账户（ADR 0079 决策 2 / #736），行 `date` 是各账户
- * 锚点日而非 trading_day（契约 rest §2.9.1/§2.9.4）。
+ * （无 sort_key），覆盖**仪表盘账户范围**（账户注册表 ∪ 各网关配置镜像 ∩ 已注册交易网关
+ * 进程，含未登录 / 网关进程未运行的账户；#792 / ADR 0079 Amend），行 `date` 是各账户
+ * 锚点日而非 trading_day（契约 rest §2.9.1/§2.9.4）。委托/成交仍只覆盖在线（Ready）账户。
  */
 export type TdPositionsResponse =
   | (TdPositionListResponse & { available: true })
@@ -111,9 +112,10 @@ export type TdPositionsResponse =
  * §2.9.2/§2.9.8）——可用信封与降级信封共用 `available` 判别位，降级时响应只有 available 与 reason。
  *
  * 资金与委托/成交/持仓的差异不在信封：端点**不分页**（`next_cursor` 恒 null、`limit`/`cursor`
- * 被忽略，契约 rest §2.9.2），items 每个在线（Ready）账户一行（含无资金记录账户，离线账户
- * 不返回，ADR 0079 决策 2 / #736；行内 `date` 是各账户锚点日、`has_data:false` 时资金字段
- * 全 null，契约 rest §2.9.4）。
+ * 被忽略，契约 rest §2.9.2），items 覆盖**仪表盘账户范围**（账户注册表 ∪ 各网关配置镜像 ∩
+ * 已注册交易网关进程，含未登录 / 网关进程未运行的账户，每个账户一行；无资金记录账户
+ * `has_data:false`；#792 / ADR 0079 Amend）。行内 `date` 是各账户锚点日、
+ * `has_data:false` 时资金字段全 null（契约 rest §2.9.4）。
  */
 export type TdTradingAccountsResponse =
   | (TdTradingAccountListResponse & { available: true })

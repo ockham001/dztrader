@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "controller_base.h"
 #include "repository.h"
@@ -30,13 +31,17 @@ namespace dztrader::webui {
 /// `GET /api/td/trading_accounts` + 统计 `GET /api/td/stats` + 合规统计
 /// `GET /api/td/risk/stats`。
 ///
-/// 委托/成交/持仓/资金四个**实时列表**口径统一：只覆盖在线（Ready）账户
-/// （ADR 0079 决策 2、契约 rest §2.9.1）——委托/成交 = 在线 + 当前交易日（由
-/// `TdDomainService` 解析），持仓/资金 = 在线 + 各账户锚点日（锚点日由查询对象自己从
-/// 库里取，ADR 0046）。**离线账户不返回**：仪表盘是实时视图，离线（已登出 / 已删除）
-/// 账户的历史数据由交易数据页按交易日直查（ADR 0079 决策 1/3）。记录一律只读直查交易库
-/// （ADR 0043），不读镜像、不走帧。降级（§2.9.8）由查询对象返回 200 + `available:false`，
-/// controller 不加自己的错误码。
+/// 委托/成交/持仓/资金四个**实时列表**（ADR 0079 决策 2、契约 rest §2.9.1）：
+/// - 委托/成交 = 在线（Ready）账户 + 当前交易日（由 `TdDomainService` 解析）；
+/// - 持仓/资金 = **仪表盘账户范围** + 各账户锚点日（锚点日由查询对象自己从库里取，
+///   ADR 0046）。#792 / ADR 0079 Amend：账户范围与交易账户页完全同源——账户注册表 ∪ 各网关
+///   配置镜像，再与已注册的交易网关进程求交，**不看启用状态、不看会话状态、不看进程是否
+///   运行**（已登出 / 网关进程未运行的账户照样返回）。范围由
+///   {@link dashboard_account_scope} 单点决定；信封 `online_accounts` 仍是 Ready 集合
+///   （契约 §2.9.2：字段语义不变）。登出不再清行、删除账户才移除（#792）。
+/// - 历史数据一律由交易数据页按交易日直查（ADR 0079 决策 1/3）。记录一律只读直查交易库
+///   （ADR 0043），不读镜像、不走帧。降级（§2.9.8）由查询对象返回 200 + `available:false`，
+///   controller 不加自己的错误码。
 ///
 /// 统计（§2.9.5）：读 dzweb 内存计数器（`TdDomainService::stats_body()`），不直查库、
 /// 不接受 `accounts` 过滤；未装配 / 未就绪 → 200 `{"available":false,"reason":"not_ready"}`。
@@ -75,10 +80,13 @@ public:
     /// @param trades 成交列表只读查询
     /// @param positions 持仓列表只读查询
     /// @param trading_accounts 资金列表只读查询（不分页，契约 rest §2.9.2）
-    /// @param registry 账户注册表（写端点的网关/账户解析与账户在线守卫；**不是**读端点的
-    ///        账户范围来源——实时列表只用在线集合（ADR 0079 决策 2）。nullptr = 未装配，
-    ///        仅影响依赖它的写端点预检）
-    /// @param process_mirror 进程镜像（刷新端点预检：网关是否已注册且 Running）
+    /// @param registry 账户注册表（写端点的网关/账户解析与账户在线守卫；**同时是持仓/资金
+    ///        实时列表的账户范围来源**——#792 起读它的（已被 `main` 按已注册网关 prune 的）
+    ///        投影，与交易账户页同源）。nullptr = 未装配 → 该范围回退到在线（Ready）集合
+    ///        （与注册表不可用时同一降级口径）
+    /// @param process_mirror 进程镜像（写端点预检：网关是否已注册且 Running；**不参与**
+    ///        持仓/资金的范围判定——网关移除时由 `main` prune 注册表投影，见
+    ///        {@link dashboard_account_scope}）。nullptr = 未装配 → 写端点预检降级
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
@@ -143,7 +151,8 @@ public:
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// GET `/api/td/positions`：参数与 `get_orders` 同构（`limit`/`cursor`/`accounts`）、
-    /// 账户范围同为**在线（Ready）账户**（ADR 0079 决策 2），但游标坐标是
+    /// 缺省 `date` 时账户范围 = **仪表盘账户范围**（#792：与交易账户页同源，见
+    /// {@link dashboard_account_scope}；委托/成交/统计仍为在线口径），游标坐标是
     /// `(account_id, instrument_id, direction)` 升序（契约 §2.9.1/§2.9.2）。
     /// 参数非法 / 游标非法或作用域不符 → 400；列表可用/降级 → 200（契约 §2.9.8）。
     void get_positions(const drogon::HttpRequestPtr& req,
@@ -151,9 +160,10 @@ public:
 
     /// GET `/api/td/trading_accounts`：**只接受 `accounts` 与可选 `date`**（`limit`/`cursor`
     /// 被忽略，契约 §2.9.2：资金不分页、`next_cursor` 恒 null）；缺省 `date` 时账户范围 =
-    /// 在线（Ready）账户（ADR 0079 决策 2），按各账户锚点日取行，无记录账户返回
-    /// `has_data:false` 占位行（契约 §2.9.4）；指定 `date` 时按该交易日直查、不与在线集合
-    /// 求交、只返回该日有行的账户。参数非法（含 `date`）→ 400；可用/降级 → 200（§2.9.8）。
+    /// **仪表盘账户范围**（同 {@link dashboard_account_scope}，含未登录 / 网关未运行账户），
+    /// 按各账户锚点日取行，无记录账户返回 `has_data:false` 占位行（契约 §2.9.4）；指定
+    /// `date` 时按该交易日直查、不与任何集合求交、只返回该日有行的账户。参数非法（含
+    /// `date`）→ 400；可用/降级 → 200（§2.9.8）。
     void get_trading_accounts(const drogon::HttpRequestPtr& req,
                               std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
@@ -274,6 +284,22 @@ public:
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
 private:
+    /// **持仓/资金实时列表账户范围的唯一决定点**（#792 / ADR 0079 Amend：与交易账户页
+    /// 完全同源）。
+    ///
+    /// 口径 = 账户注册表 ∪ 各网关配置镜像，再与**已注册的交易网关进程**求交——三者由注册表
+    /// 投影一次给出：`TdConfigDomainService` 按 `RTN_TD_CONFIG` 整网关 reconcile，
+    /// `main` 在 `RTN_PROCESS_CONFIG` 到达时 `prune_gateways_not_in(dztd_*)`（存在即可，
+    /// **不看 state 是否 Running**）。端点只读该投影，**不在请求路径上重做求交**（同一事实
+    /// 两份定义；两份来源在启动窗口里会给出不同答案）。不看启用状态、不看会话状态、不看进程
+    /// 是否运行——已登出 / 网关进程未运行的账户照样在范围内。
+    ///
+    /// 注册表不可用（未装配 / 未收到配置帧且启动恢复为空）→ 回退在线（Ready）集合：不拿
+    /// 不可信的空投影宣告「没有账户」，与交易账户页的降级口径一致。
+    ///
+    /// @return account_id 升序（`entries()` 本身有序 → 结果有序、无重复）
+    [[nodiscard]] std::vector<std::string> dashboard_account_scope() const;
+
     /// 写通道是否可用：`ShmWriter` 已装配**且**底层 writer 已打开（`is_ready()`）。
     ///
     /// **单源条件**：§2.9.11 单账户入口（作为账户在线守卫的 `writer_ready` 入参，经
@@ -303,7 +329,9 @@ private:
     std::shared_ptr<TdTradesQuery> trades_;
     std::shared_ptr<TdPositionsQuery> positions_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_;
+    /// 账户注册表：写端点预检 + **持仓/资金实时范围来源**（{@link dashboard_account_scope}）。
     std::shared_ptr<TdAccountRegistry> registry_;
+    /// 进程镜像：写端点 Running 预检（不参与持仓/资金范围判定）。
     std::shared_ptr<ProcessMirror> process_mirror_;
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<shm::OrderIdMeta> order_id_meta_;

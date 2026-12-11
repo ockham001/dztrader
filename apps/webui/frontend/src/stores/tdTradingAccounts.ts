@@ -12,27 +12,31 @@ import type { TdDegradedReason, TdRecentPayload, TdTradingAccountRow } from '@/t
  * - 列表工厂按 `sort_key` 字符串降序插入、跟随 `cursor` 分页；资金行**没有 `sort_key`**
  *   （契约 rest §2.9.4 字段表），端点**不分页**（`next_cursor` 恒 null、`limit`/`cursor` 被
  *   忽略，契约 rest §2.9.2）。
- * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；资金是**绝对态**——一行 = 一个在线
- *   （Ready）账户，丢一行就是向用户宣告一个并不存在的账户（契约 webui-ws §5 第 13 条：
- *   不用假数据冒充）。
- * - 资金行集合本身就是**在线账户集合**（含 `has_data:false` 的无资金记录账户，契约 rest
- *   §2.9.4；#736 / ADR 0079 决策 2 起端点只返回在线账户），不存在列表工厂那种
- *   「在线集合 vs 已返回账户全集」的筛选推导。
+ * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；资金是**绝对态**——一行 = 一个**仪表盘
+ *   账户范围**的账户（#792 / ADR 0079 Amend：含未登录 / 网关进程未运行的账户；有最后快照
+ *   或 `has_data:false` 占位行），丢一行就是向用户宣告一个并不存在的账户（契约 webui-ws
+ *   §5 第 13 条：不用假数据冒充）。
+ * - 资金行集合已经就是仪表盘账户范围的账户集合，信封 `online_accounts` 是独立的 Ready
+ *   集合（仅用于离线判据兜底 / 刷新可点性），不存在列表工厂那种「在线集合 vs 已返回账户
+ *   全集」的筛选推导。
  *
  * 因此本文件是资金**更小的一份** store：REST 基线（单请求）+ WS 单行绝对态覆盖（同键
  * `seq` 大者胜）+ 降级退避 + `data_changed` 重置。展示/格式化纯函数在
- * `composables/tdFundView`，本文件不重复实现。
+ * `composables/tdFundView`，离线判据在 `composables/tdAccountSession`，本文件不重复实现。
  *
  * 与持仓的两处关键差异，均在契约里有依据：
  * - **业务键 = account_id**（契约 rest §2.9.6），一个账户只有一行资金卡；
  * - **`has_data:false` 的行也是有效数据**（无资金记录的账户仍返回，契约 rest §2.9.4），
  *   因此绝不能按「资金字段全 null」筛掉它——那会让「无记录」从面板上消失。
+ *
+ * #792 / ADR 0079 Amend：**登出 / 断线不清行**——账户转为离线行只是样式弱化，行仍保留；
+ * 只有删除账户（或账户从配置消失）才移除。`clearAccount` 只在删除账户时调用。
  */
 export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => {
   // === 数据 ===
-  /** 资金行（每账户一行；按服务端 `account_id` 升序） */
+  /** 资金行（仪表盘账户范围每账户一行；按服务端 `account_id` 升序） */
   const rows = ref<TdTradingAccountRow[]>([])
-  /** 在线（Ready）账户集合（信封 online_accounts；用于状态列的 在线/离线 判定） */
+  /** 在线（Ready）账户集合（信封 online_accounts；离线判据兜底与刷新可点性，#792） */
   const onlineAccounts = ref<string[]>([])
   /** 当前交易日（信封 trading_day；资金行 date 是各账户锚点日，两者不同） */
   const tradingDay = ref<string | null>(null)
@@ -73,25 +77,7 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
   /** 降级提示文案（可用时为空串；与委托/成交/持仓共用 `tdDegradedText`，同一故障同一句话） */
   const degradedText = computed<string>(() => (available.value ? '' : tdDegradedText(degradedReason.value)))
 
-  /**
-   * 行内数据日期的去重集合（升序）；多个 = 各账户锚点日不同，面板不得只标一个日期。
-   * `has_data:false` 行的 date 是 null，不参与（它不是数据日期）。
-   */
-  const dataDates = computed<string[]>(() => {
-    const dates = new Set<string>()
-    for (const row of rows.value) {
-      if (row.date !== null) dates.add(row.date)
-    }
-    return [...dates].sort()
-  })
-
-  /**
-   * 在线账户数（= 信封 online_accounts 的长度，契约 rest §2.9.2；面板聚合数「在线/总」的分子）。
-   * 「总」= 资金行数（端点只返回在线账户，每账户一行，契约 rest §2.9.4 / #736）。
-   */
-  const onlineCount = computed<number>(() => onlineAccounts.value.length)
-
-  /** 资金行数 = 响应内的在线账户数（含 has_data:false 的无记录账户） */
+  /** 资金行数 = 仪表盘账户范围账户数（每账户一行，含 `has_data:false` 的占位行；#792） */
   const totalAccounts = computed<number>(() => rows.value.length)
 
   /** 服务端顺序（契约 rest §2.9.2）：items 按 `account_id` 升序；字符串按原值比较（账户 ID 为 ASCII） */
@@ -204,8 +190,12 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
    * rest §2.9.2）。实现上刻意不读 `next_cursor`——即使服务端异常返回非 null，也不得跟随，
    * 否则一次刷新可能被拖成无限翻页。
    *
+   * #792 / ADR 0079 Amend：服务端实时返回的是**仪表盘账户范围**的账户行——含未登录 /
+   * 网关进程未运行的账户（有最后资金快照，或 `has_data:false` 占位行）；信封
+   * `online_accounts` 仍是 Ready 集合，只用于离线判据兜底。
+   *
    * 响应判别：
-   * - `available:true` → 整体替换行集合（账户集合与各账户锚点日的权威快照）；
+   * - `available:true` → 整体替换行集合（账户范围与各账户锚点日的权威快照）；
    * - `available:false` → 进降级态并退避重试，**保留已有行**（旧快照比假空态安全，但绝不显示 0）；
    * - HTTP 失败 → 记录 error，保留已有行（不把面板清成「没有账户」）。
    */
@@ -230,9 +220,9 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
       clearRetry()
       tradingDay.value = response.trading_day
       onlineAccounts.value = [...response.online_accounts]
-      // 基线 = 权威快照（账户集合 + 各账户锚点日）：**整体替换**而不是合并——REST 没返回的
-      // 账户 = 已不在在线账户集合里（契约 rest §2.9.1/§2.9.4，ADR 0079 决策 2 后端点只返回
-      // 在线账户），保留旧行会留下幽灵资金卡。
+      // 基线 = 权威快照（仪表盘账户范围 + 各账户锚点日）：**整体替换**而不是合并——REST 没
+      // 返回的账户 = 已不在仪表盘账户范围内（契约 rest §2.9.1/§2.9.4；#792 / ADR 0079 Amend
+      // 起范围含未登录 / 网关未运行账户），保留旧行会留下幽灵资金卡。
       rows.value = [...response.items].sort(compareTradingAccountRows)
       rebuildMaxSeq()
     } catch (e) {
@@ -353,11 +343,12 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
   }
 
   /**
-   * 按账户立即清除该账户的资金行（#736 / ADR 0079 决策 2）。
+   * 按账户立即清除该账户的资金行——**只在删除账户时调用**（#792 / ADR 0079 Amend）。
    *
-   * 仪表盘是**实时视图**、只展示在线账户；账户登出 / 删除 / 会话失效后，其资金行必须
-   * 立即消失，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。清理由交易账户
-   * store（`stores/tdAccounts`）在对应事件受理后调用，本函数不发起任何请求。
+   * #792 起仪表盘资金行展示的是仪表盘账户范围（含未登录 / 网关进程未运行的账户的最后
+   * 快照或 `has_data:false` 占位行），**登出 / 断线不再清行**：账户转为离线行只是样式
+   * 弱化，行仍保留。只有删除账户（或账户从配置消失）才移除。清理由交易账户 store
+   * （`stores/tdAccounts`）在删除受理后调用，本函数不发起任何请求。
    *
    * 同步维护的不变量：
    * - 从 `rows` 删除该账户行并**重建 `maxSeq` 水位**（水位随行消失，避免重新登录后首帧
@@ -397,9 +388,7 @@ export const useTdTradingAccountsStore = defineStore('tdTradingAccounts', () => 
     degradedReason,
     degradedText,
     isEmpty,
-    dataDates,
     refreshPending,
-    onlineCount,
     totalAccounts,
     init,
     loadBaseline,

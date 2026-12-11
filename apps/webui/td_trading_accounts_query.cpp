@@ -64,13 +64,15 @@ std::optional<TdTradingAccountsQuery::Params> TdTradingAccountsQuery::parse(
 
 nlohmann::json TdTradingAccountsQuery::execute(
     const Params& params,
+    const std::vector<std::string>& scope_accounts,
     const std::vector<std::string>& online_accounts,
     const std::optional<std::string>& trading_day) const {
     // 历史模式（请求带 `date`，契约 rest §2.9.1/§2.9.2）：按请求日直查交易库，
-    // **不套用锚点日、不与在线集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
+    // **不套用锚点日、不与任何账户集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
     const bool history = params.date.has_value();
 
     // 信封：与持仓列表同形（契约 rest §2.9.2）。历史模式 trading_day = 请求的 date；
+    // `online_accounts` 恒为实时在线集合（字段语义不变——#792 起实时范围可以比它宽）。
     // `next_cursor` 恒 null——资金端点不分页（契约 §2.9.2），构造后不再改写。
     nlohmann::json body = td_list_envelope(history ? params.date : trading_day, online_accounts);
 
@@ -120,15 +122,15 @@ nlohmann::json TdTradingAccountsQuery::execute(
         return body;
     }
 
-    // 账户范围 = 请求过滤 ∩ 在线集合（缺省 = 全部在线；未知 / 离线账户忽略）——与持仓/
-    // 委托/成交共用 `td_scope_accounts`；资金端点不再覆盖离线账户（ADR 0079 决策 2：
-    // 仪表盘是实时视图，离线账户的历史资金由交易数据页按交易日直查）。
-    const std::vector<std::string> scope_accounts =
-        td_scope_accounts(params.accounts, online_accounts);
+    // 账户范围 = 请求过滤 ∩ 仪表盘账户范围（#792：注册表 ∪ 配置镜像 ∩ 存活网关进程，
+    // 含未登录 / 网关未运行的账户；范围外账户忽略）——与持仓/委托/成交共用
+    // `td_scope_accounts`。
+    const std::vector<std::string> effective_accounts =
+        td_scope_accounts(params.accounts, scope_accounts);
 
-    // 无在线账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
+    // 无范围内账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
     // 「没有数据」是不同事实（契约 rest §2.9.8）。
-    if (scope_accounts.empty()) {
+    if (effective_accounts.empty()) {
         return td_list_with_availability(std::move(body), trade_db_path_(), busy_timeout_ms_);
     }
 
@@ -141,7 +143,7 @@ nlohmann::json TdTradingAccountsQuery::execute(
     // 锚点日（ADR 0046：positions / trading_accounts 两张快照表 MAX(date)）。
     bool anchors_ok = true;
     const std::map<std::string, std::string> anchors =
-        td_account_anchor_days(db, scope_accounts, &anchors_ok);
+        td_account_anchor_days(db, effective_accounts, &anchors_ok);
     if (!anchors_ok) {
         return td_degraded_body(kTdReasonQueryFailed);
     }
@@ -150,7 +152,7 @@ nlohmann::json TdTradingAccountsQuery::execute(
     // 持仓端点共用同一份）——主键 (account_id, date) 保证每账户至多一行，无需过滤/去重。
     // 无锚点日的账户不可能有锚点日行（不必进 SQL）。
     std::map<std::string, TdTradingAccountRecord> found;
-    const TdAnchorPairs anchor_pairs = td_anchor_pairs(scope_accounts, anchors);
+    const TdAnchorPairs anchor_pairs = td_anchor_pairs(effective_accounts, anchors);
     if (!anchor_pairs.empty()) {
         std::string sql =
             std::format("SELECT {} FROM trading_accounts WHERE ", kTradingAccountColumns);
@@ -177,10 +179,10 @@ nlohmann::json TdTradingAccountsQuery::execute(
         }
     }
 
-    // 每个在线账户一行（契约 rest §2.9.4：无记录账户仍返回，has_data:false），
-    // 行序 = account_id 升序（§2.9.2 资金端点顺序；`scope_accounts` 本身已升序）。
+    // 范围内每个账户一行（契约 rest §2.9.4：无记录账户仍返回，has_data:false），
+    // 行序 = account_id 升序（§2.9.2 资金端点顺序；`effective_accounts` 本身已升序）。
     nlohmann::json items = nlohmann::json::array();
-    for (const auto& account : scope_accounts) {
+    for (const auto& account : effective_accounts) {
         const auto it = found.find(account);
         if (it != found.end()) {
             items.push_back(td_trading_account_row_json(it->second));

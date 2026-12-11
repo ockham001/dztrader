@@ -262,7 +262,9 @@
      （theme.css 不动）。实测对比度（页面底 / 卡片底）：浅色 rise 4.09 / 3.75、
      fall 3.46 / 3.17；深色 rise 4.39 / 3.99、fall 5.19 / 4.71 —— 作为正文数字未达
      4.5:1，已在 tokenContrast 登记为已知项（达标需重设色相，属全站色彩专项）。
-     消费方：dashboard.css 的 .diff-pos/.diff-neg/.trade-buy/.trade-sell、
+     消费方：dashboard.css 的 .diff-pos/.diff-neg/.trade-buy/.trade-sell（`.trade-buy` /
+     `.trade-sell` 是仪表盘与交易数据页委托/成交/持仓共用的方向色类，映射单源为
+     `composables/tdOrderView.tdDirectionColorClass`，#792）、
      OrderTicketPanel.vue（提交按钮 20px/600 白字 = WCAG 大字号，按 3:1 达标；买卖单选是
      15px 彩色文字，按文字档仍需 4.5:1，属与 .diff-pos 同源的已知项）。 */
   --color-rise: #D4543E;

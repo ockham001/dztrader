@@ -154,6 +154,45 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     expect(text).toContain('3512.5')
     expect(text).toContain('3512.300')
     expect(text).toContain('部分成交')
+    // #792：方向色语义与仪表盘一致——Long（买）= trade-buy（涨色红），不染卖色
+    const directionCells = wrapper.findAll('.stub-row .td-order__col--direction')
+    expect(directionCells).toHaveLength(2)
+    for (const cell of directionCells) {
+      expect(cell.classes()).toContain('trade-buy')
+      expect(cell.classes()).not.toContain('trade-sell')
+    }
+    wrapper.unmount()
+  })
+
+  it('方向色语义与仪表盘一致（#792）：买 = trade-buy、卖 = trade-sell、净/未知不染色', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 1, direction: 'Long' }),
+      row({ order_id: 2, direction: 'Short' }),
+      row({ order_id: 3, direction: 'Net' }),
+      row({ order_id: 4, direction: 'Unknown' }),
+    ]))
+    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    /** 按方向文案取方向单元格（行序由 sort_key 决定，不依赖渲染顺序） */
+    const cell = (text: string) =>
+      wrapper.findAll('.stub-row .td-order__col--direction').find(node => node.text() === text)!
+
+    const buy = cell('买')
+    expect(buy.classes()).toContain('trade-buy')
+    expect(buy.classes()).not.toContain('trade-sell')
+    // 列宽类仍在（否则该列不参与 flex 定宽，后面所有列错位）
+    expect(buy.classes()).toContain('td-order__col--direction')
+
+    const sell = cell('卖')
+    expect(sell.classes()).toContain('trade-sell')
+    expect(sell.classes()).not.toContain('trade-buy')
+
+    for (const text of ['净', '未知']) {
+      const neutral = cell(text)
+      expect(neutral.classes()).not.toContain('trade-buy')
+      expect(neutral.classes()).not.toContain('trade-sell')
+    }
     wrapper.unmount()
   })
 

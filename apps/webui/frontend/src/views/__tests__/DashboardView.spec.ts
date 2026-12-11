@@ -15,7 +15,7 @@ import { tdOrderStatusText } from '@/composables/tdOrderView'
 import { useOrderTicket, resetOrderTicketForTest } from '@/composables/useOrderTicket'
 import { resetFloatingWindowForTest } from '@/composables/useFloatingWindow'
 import DashboardView from '../DashboardView.vue'
-import type { TdPositionRow, TdTradingAccountRow, TdTradingAccountsResponse } from '@/types/api'
+import type { TdPositionRow, TdState, TdTradingAccountRow, TdTradingAccountsResponse } from '@/types/api'
 import type { TdOrderRow } from '@/types/generated'
 
 // Dashboard 引用真实 StatusIndicator 与真实持仓/资金 store；断言页面展示的内容，
@@ -218,6 +218,26 @@ function seedTdAccountStatus(
     progress_max: progress.max,
     progress_current: progress.current,
     settlement_unconfirmed: options.settlementUnconfirmed ?? false,
+    last_error: null,
+    ext: {},
+  })
+}
+
+/**
+ * 直接写一条状态镜像（不 mock 注册表；#792 离线行用例需要多账户各自的状态）。
+ * 状态帧是「账户当前是否 Ready」的实时判据（信封只作降级回落）。
+ */
+function applyTdAccountState(accountId: string, state: TdState): void {
+  useTdAccountsStore().applyTdStatus(accountId, {
+    account_id: accountId,
+    state,
+    date: '',
+    login_time: '',
+    progress_desc: '',
+    progress_min: 0,
+    progress_max: 0,
+    progress_current: 0,
+    settlement_unconfirmed: false,
     last_error: null,
     ext: {},
   })
@@ -450,14 +470,31 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('行内显示数据日期（锚点日），面板级标签同步展示', async () => {
+  it('不再渲染「数据日期」列与标题旁日期文案（#792）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
       position({ instrument_id: 'rb2601', date: '20260807' }),
     ]))
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+      account({ account_id: 'acc_a', date: '20260807' }),
+    ]))
     const w = await mountDashboard()
 
-    expect(w.get('[data-test="position-row-date"]').text()).toBe('2026-08-07')
-    expect(w.get('[data-test="position-date-label"]').text()).toBe('数据日期 2026-08-07')
+    // 行内日期单元格与面板级日期标签都已删除（数据日期不再是仪表盘展示项）
+    expect(w.find('[data-test="position-row-date"]').exists()).toBe(false)
+    expect(w.find('[data-test="position-date-label"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-row-date"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-date-label"]').exists()).toBe(false)
+    expect(w.get('.dashboard-panel--position').text()).not.toContain('数据日期')
+    expect(w.get('.dashboard-panel--fund').text()).not.toContain('数据日期')
+    w.unmount()
+  })
+
+  it('空态单元格 colspan 与去日期后的列数一致（资金 10 / 持仓 = 固定 5 + 操作 1 + 策略 5）', async () => {
+    const w = await mountDashboard()
+
+    expect(w.get('[data-test="fund-empty"]').attributes('colspan')).toBe('10')
+    // 持仓固定列 5（合约/差值/净仓/策略净仓/账户）+ 操作列 1（admin）+ 策略列 5 = 11
+    expect(w.get('[data-test="position-empty"]').attributes('colspan')).toBe('11')
     w.unmount()
   })
 
@@ -624,7 +661,8 @@ describe('DashboardView', () => {
     // sort_key 降序 → 002 在前
     const first = rows[0].text()
     expect(first).toContain('rb2601')
-    expect(first).toContain('买入')
+    // 方向文案取自单源 tdDirectionText（#792：Long → 「买」，与交易数据页同字）
+    expect(rows[0].findAll('td')[3].text()).toBe('买')
     expect(first).toContain('10/10')
     expect(first).toContain('3500.0')      // price.toFixed(price_decimals=1)
     expect(first).toContain('3501.5')      // avg_price.toFixed(avg_price_decimals=1)
@@ -633,7 +671,7 @@ describe('DashboardView', () => {
 
     const second = rows[1].text()
     expect(second).toContain('ag2602')
-    expect(second).toContain('卖出')
+    expect(rows[1].findAll('td')[3].text()).toBe('卖')
     expect(second).toContain('0/5')
     expect(second).toContain('7850.5')
     expect(second).toContain('—')          // avg_price null → 占位，不显示 0
@@ -689,6 +727,37 @@ describe('DashboardView', () => {
     expect(rows[4].find('.order-status-icon--pending').exists()).toBe(false)
     expect(rows[5].text()).toContain('已拒绝')
     expect(rows[5].classes()).toContain('order-row--rejected')
+    w.unmount()
+  })
+
+  // ---- #792：委托方向文案 / 语义色与交易数据页共用同一份映射 ----
+
+  it('委托方向：Long 红买 / Short 绿卖 / Net 显示「净」/ Unknown 显示「未知」', async () => {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([
+      order({ order_id: 1, direction: 'Long', sort_key: '004' }),
+      order({ order_id: 2, direction: 'Short', sort_key: '003' }),
+      order({ order_id: 3, direction: 'Net', sort_key: '002' }),
+      order({ order_id: 4, direction: 'Unknown', sort_key: '001' }),
+    ]))
+    const w = await mountDashboard()
+
+    const rows = w.findAll('[data-test="dashboard-order-row"]')
+    expect(rows).toHaveLength(4)
+    // sort_key 降序 → Long, Short, Net, Unknown；方向列 = 第 4 列（索引 3）
+    const directionCell = (index: number) => rows[index].findAll('td')[3]
+    expect(directionCell(0).text()).toBe('买')
+    expect(directionCell(0).classes()).toContain('trade-buy')
+    expect(directionCell(1).text()).toBe('卖')
+    expect(directionCell(1).classes()).toContain('trade-sell')
+    // Net / Unknown 不再显示占位「—」：有自己的一等文案（契约 rest §2.9.3 枚举）
+    expect(directionCell(2).text()).toBe('净')
+    expect(directionCell(2).classes()).toContain('cell-muted')
+    expect(directionCell(2).classes()).not.toContain('trade-buy')
+    expect(directionCell(2).classes()).not.toContain('trade-sell')
+    expect(directionCell(3).text()).toBe('未知')
+    expect(directionCell(3).classes()).toContain('cell-muted')
+    expect(directionCell(3).classes()).not.toContain('trade-buy')
+    expect(directionCell(3).classes()).not.toContain('trade-sell')
     w.unmount()
   })
 
@@ -962,13 +1031,13 @@ describe('DashboardView', () => {
     seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 10 })
     const w = await mountDashboard()
 
-    for (const header of ['账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金', '数据日期']) {
+    for (const header of ['账户', '状态', '权益', '可用', '冻结', '保证金', '手续费', '可取', '出入金']) {
       expect(w.text()).toContain(header)
     }
 
     const row = fundRow(w, 'acc_a')
     const cells = row.findAll('td').map(td => td.text())
-    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 数据日期 | 操作
+    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 操作（#792 删数据日期）
     // 状态列 = StatusIndicator（#509）：徽章文案取自 `.ds-status__text`（单元格 text 会把
     // 隐藏的进度文案也算进来，不能直接断言整格 text）
     const status = row.findAll('td')[1].find('[data-test="fund-status"]')
@@ -982,14 +1051,13 @@ describe('DashboardView', () => {
       '12.50',
       '800,000.00',
       '入 +50,000.00 / 出 -1,234.50',
-      '2026-08-08',
       '',  // 操作列：刷新按钮无文本
     ])
 
     w.unmount()
   })
 
-  it('状态列 = 登录态（已登录/未启动），界面不再出现「在线/离线」；多账户锚点日不同时全部列出', async () => {
+  it('状态列 = 登录态（已登录/未启动），界面不再出现「在线/离线」；日期标签已删除（#792）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
       [
         account({ account_id: 'acc_a', date: '20260808' }),
@@ -1009,10 +1077,9 @@ describe('DashboardView', () => {
     // 「在线/离线」这层词不再出现在界面上（它与登录态是同一件事的两种说法，#509）
     expect(w.text()).not.toContain('在线')
     expect(w.text()).not.toContain('离线')
-    expect(w.get('[data-test="fund-date-label"]').text())
-      .toBe('数据日期 2026-08-07 / 2026-08-08')
-    // 行内数据日期是该账户锚点日，不是信封 trading_day
-    expect(fundRow(w, 'acc_offline').find('[data-test="fund-row-date"]').text()).toBe('2026-08-07')
+    // #792：面板级日期标签与行内日期列已删除
+    expect(w.find('[data-test="fund-date-label"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-row-date"]').exists()).toBe(false)
 
     w.unmount()
   })
@@ -1085,7 +1152,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('has_data:false 的账户整行金额/日期显示占位「—」，不用 0 冒充', async () => {
+  it('has_data:false 的账户整行金额显示占位「—」，不用 0 冒充', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
       [emptyAccount({ account_id: 'acc_offline' })],
       { online_accounts: [] }))
@@ -1096,9 +1163,9 @@ describe('DashboardView', () => {
     // 状态列无行镜像 → 「未启动」（不是「离线」：那是刷新按钮的数据新鲜度语义）
     const status = row.findAll('td')[1].find('[data-test="fund-status"]')
     expect(status.find('.ds-status__text').text()).toBe('未启动')
-    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 数据日期 | 操作
+    // 列序：账户 | 状态 | 权益 | 可用 | 冻结 | 保证金 | 手续费 | 可取 | 出入金 | 操作（#792 删数据日期）
     expect(cells.slice(2)).toEqual([
-      '—', '—', '—', '—', '—', '—', '入 — / 出 —', '—', '',
+      '—', '—', '—', '—', '—', '—', '入 — / 出 —', '',
     ])
     // title 说明「该账户无资金记录」
     expect(row.attributes('title')).toBe('该账户无资金记录')
@@ -1106,7 +1173,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('资金聚合数为 在线账户/资金行数（在线口径下两者一致，无记录账户也占一行）', async () => {
+  it('资金聚合数为 在线账户/全部账户（状态镜像缺失时回落信封；无记录账户也占一行）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
       [
         account({ account_id: 'acc_a' }),
@@ -1116,7 +1183,9 @@ describe('DashboardView', () => {
       { online_accounts: ['acc_a', 'acc_b', 'acc_c'] }))
     const w = await mountDashboard()
 
-    expect(w.get('[data-test="fund-aggregate"]').text()).toBe('3/3')
+    const aggregate = w.get('[data-test="fund-aggregate"]')
+    expect(aggregate.text()).toBe('3/3')
+    expect(aggregate.attributes('title')).toBe('在线账户/全部账户')
     w.unmount()
   })
 
@@ -1227,10 +1296,11 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  // ---- #736 / ADR 0079 决策 1/2：仪表盘=实时视图，只展示在线（Ready）账户 ----
-  // 「有已登记账户但都不在线」是确定事实，必须与「账户未知」「暂无数据」区分开。
+  // ---- #736 / #792 / ADR 0079 决策 1/2 + Amend：仪表盘账户口径 ----
+  // 委托维持在线口径（未登录即清空 → 「无在线账户」是确定事实，必须与「账户未知」区分开）；
+  // 持仓 / 资金展示仪表盘账户范围（含离线账户），该范围已知时无行 = 正常「暂无」。
 
-  it('全部交易账户离线（注册表非空、online_accounts 为空）→ 三面板「无在线账户」，不出现「暂无」', async () => {
+  it('全部交易账户离线（注册表非空、online_accounts 为空）→ 只有委托面板「无在线账户」，资金/持仓显示「暂无」（#792）', async () => {
     // 注册表有账户（不是「未配置」），但当前无在线账户（不是「空仓」）
     vi.mocked(tdApi.listAccounts).mockResolvedValue({
       available: true,
@@ -1241,27 +1311,25 @@ describe('DashboardView', () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([], { online_accounts: [] }))
     const w = await mountDashboard()
 
-    // 空态槽位文案：三个面板都说「无在线账户」
-    expect(w.get('[data-test="position-empty"]').text()).toBe('无在线账户')
-    expect(w.get('[data-test="fund-empty"]').text()).toBe('无在线账户')
+    // 委托维持在线口径（未登录即清空）：仍是「无在线账户」+ 面板级提示条
     expect(w.get('[data-test="orders-empty"]').text()).toBe('无在线账户')
+    const orderBanner = w.get('[data-test="orders-no-online-banner"]')
+    expect(orderBanner.text()).toContain('全部交易账户均未在线')
+    expect(orderBanner.text()).toContain('实时委托')
 
-    // 面板级提示条（与未知条同位置/同中性色），按面板种类说明实时对象
-    const positionBanner = w.get('[data-test="position-no-online-banner"]')
-    expect(positionBanner.text()).toContain('全部交易账户均未在线')
-    expect(positionBanner.text()).toContain('实时持仓')
-    expect(positionBanner.text()).toContain('历史数据仍保留在交易库中')
-    expect(w.get('[data-test="fund-no-online-banner"]').text()).toContain('实时资金')
-    expect(w.get('[data-test="orders-no-online-banner"]').text()).toContain('实时委托')
+    // #792：资金/持仓展示仪表盘账户范围（含离线账户）的快照；该范围已知但无行 = 正常「暂无」，
+    // 不再产生「无在线账户」态与提示条（有离线快照时也应显示行）
+    expect(w.get('[data-test="position-empty"]').text()).toBe('暂无持仓')
+    expect(w.get('[data-test="fund-empty"]').text()).toBe('暂无资金数据')
+    expect(w.find('[data-test="position-no-online-banner"]').exists()).toBe(false)
+    expect(w.find('[data-test="fund-no-online-banner"]').exists()).toBe(false)
 
-    // 不是「账户未知」（注册表已知）、也不是「暂无」（实时视图没有可展示的账户 ≠ 空仓）
+    // 不是「账户未知」（注册表已知）
     expect(w.find('[data-test="position-unknown-banner"]').exists()).toBe(false)
     expect(w.find('[data-test="fund-unknown-banner"]').exists()).toBe(false)
     expect(w.find('[data-test="orders-unknown-banner"]').exists()).toBe(false)
-    const text = w.text()
-    expect(text).not.toContain('暂无持仓')
-    expect(text).not.toContain('暂无资金数据')
-    expect(text).not.toContain('暂无委托')
+    // 委托是「无在线账户」而不是「暂无委托」
+    expect(w.text()).not.toContain('暂无委托')
 
     w.unmount()
   })
@@ -1282,6 +1350,72 @@ describe('DashboardView', () => {
     expect(w.find('[data-test="position-no-online-banner"]').exists()).toBe(false)
     expect(w.find('[data-test="fund-no-online-banner"]').exists()).toBe(false)
     expect(w.find('[data-test="orders-no-online-banner"]').exists()).toBe(false)
+
+    w.unmount()
+  })
+
+  it('资金/持仓面板展示离线账户行：离线行弱化、在线行不弱化，且不新增状态标记文案（#792）', async () => {
+    // 仪表盘账户范围 = 注册表里的 acc_a（在线）+ acc_b（已断开，仍有最后快照）
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [
+        { account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true },
+        { account_id: 'acc_b', account_name: '', gateway: 'dztd_ctp', enabled: true },
+      ],
+    })
+    // 信封 online_accounts 只含 acc_a（Ready 集合）；acc_b 有快照行但离线
+    vi.mocked(tdApi.getPositions).mockResolvedValue(positionListResponse([
+      position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
+      position({ account_id: 'acc_b', instrument_id: 'ag2602' }),
+    ], { online_accounts: ['acc_a'] }))
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse([
+      account({ account_id: 'acc_a' }),
+      account({ account_id: 'acc_b', seq: 11 }),
+    ], { online_accounts: ['acc_a'] }))
+    // 状态镜像：acc_a Ready、acc_b 已断开（状态帧是实时判据，信封只在缺失时兜底）
+    applyTdAccountState('acc_a', 'Ready')
+    applyTdAccountState('acc_b', 'Disconnected')
+
+    const w = await mountDashboard()
+
+    // 持仓：离线账户的行仍在（不清行），只加弱化类
+    const positionRowA = w.get('.dashboard-panel--position tr[data-account-id="acc_a"]')
+    const positionRowB = w.get('.dashboard-panel--position tr[data-account-id="acc_b"]')
+    expect(positionRowB.classes()).toContain('dashboard-row--offline')
+    expect(positionRowA.classes()).not.toContain('dashboard-row--offline')
+
+    // 资金：同上
+    expect(fundRow(w, 'acc_b').classes()).toContain('dashboard-row--offline')
+    expect(fundRow(w, 'acc_a').classes()).not.toContain('dashboard-row--offline')
+
+    // AC：不新增任何状态文案/徽章——行文本不出现「离线」这类新标记
+    expect(w.text()).not.toContain('离线')
+    expect(fundRow(w, 'acc_b').text()).not.toContain('未在线')
+
+    // 聚合数 = 在线（Ready）行数 / 全部行数
+    expect(w.get('[data-test="fund-aggregate"]').text()).toBe('1/2')
+    // 离线行不可发起资金刷新，在线行可（契约 webui-ws §5 第 15 条）
+    expect(fundRow(w, 'acc_b').find('[data-test="fund-refresh"]').attributes('disabled')).toBeDefined()
+    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').attributes('disabled')).toBeUndefined()
+
+    w.unmount()
+  })
+
+  it('在线判据状态优先：信封仍含账户但状态帧已离开 Ready → 行弱化且刷新禁用（#792）', async () => {
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [{ account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true }],
+    })
+    // REST 基线（信封）尚未刷新：仍含 acc_a；但状态帧已断开 —— 判据必须听状态帧
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+      [account({ account_id: 'acc_a' })], { online_accounts: ['acc_a'] }))
+    applyTdAccountState('acc_a', 'Disconnected')
+
+    const w = await mountDashboard()
+
+    expect(fundRow(w, 'acc_a').classes()).toContain('dashboard-row--offline')
+    expect(fundRow(w, 'acc_a').find('[data-test="fund-refresh"]').attributes('disabled')).toBeDefined()
+    expect(w.get('[data-test="fund-aggregate"]').text()).toBe('0/1')
 
     w.unmount()
   })

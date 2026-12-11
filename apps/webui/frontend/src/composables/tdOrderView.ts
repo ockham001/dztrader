@@ -69,6 +69,23 @@ export function tdDirectionText(direction: TdOrderRow['direction']): string {
   }
 }
 
+/**
+ * 方向的**语义色类**（#792 统一口径）：`Long` = 买 / 多 → `trade-buy`（涨色，红）；
+ * `Short` = 卖 / 空 → `trade-sell`（跌色，绿）；`Net` / `Unknown` 不染方向色（中性）。
+ *
+ * 颜色条款不在契约里（展示层口径），但**仪表盘委托面板与交易数据页的委托 / 成交 / 持仓
+ * tab 必须共用这一份映射**：同一方向值在两页显示相反颜色（一页涨跌色、一页状态色）会让
+ * 操作员记两套规则（#792）。色值只在 `assets/css/dashboard.css` 的 `.trade-buy` /
+ * `.trade-sell` 定义一次，消费方只给类名。
+ *
+ * 返回空串 = 中性（调用方按自身语境决定 muted 类；本函数不猜）。
+ */
+export function tdDirectionColorClass(direction: TdOrderRow['direction']): string {
+  if (direction === 'Long') return 'trade-buy'
+  if (direction === 'Short') return 'trade-sell'
+  return ''
+}
+
 /** 开平仓文案（契约 rest §2.9.3） */
 export function tdPositionEffectText(effect: TdOrderRow['position_effect']): string {
   switch (effect) {

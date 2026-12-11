@@ -1102,10 +1102,15 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         cancel_instruments_load_timer();
         SPDLOG_INFO("td instruments loaded, start login finalize | account={} count={}",
                     account_id_, instrument_exchange_map_.size());
-        // ADR 0080 决策 6: 合约查询收口进消息中心（INFO / popup=false —— 业务事件, 不打扰）。
+        // ADR 0080 决策 6 + Amend (#792): 合约查询收口进消息中心（INFO / popup=false ——
+        // 业务事件, 不打扰）；推送门控见下方 `sync_instruments_` 条件。
         // **不承诺「已写入」**: `sync_instruments` 默认 false 时只查不落库（ADR 0071 决策 5）,
         // 文案只报查询条数。裸 notify_ 站点（与本文件其它直接推送处同形）自带异常兜底。
-        if (notify_) {
+        // #792: 只在「写入合约字典」开启（`sync_instruments_ == true`）时推送 —— 默认关闭的
+        // 账户既不落库、这条「查询到 N 个合约」也没有信息量，不产生这条通知（网关日志里的
+        // `td instruments loaded` 仍是完整事件记录）。文案与门控互不耦合：文案本身不带
+        // 「已写入」承诺，门控只决定推不推。
+        if (notify_ && sync_instruments_) {
             try {
                 notify_(
                     DZ_NOTIFY_INFO,
