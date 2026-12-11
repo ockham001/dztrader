@@ -12,6 +12,17 @@ import type { TdTradeRow } from '@/types/api'
 export const TD_TRADES_WINDOW_CAPACITY = TD_LIST_WINDOW_CAPACITY
 
 /**
+ * 成交编号的**展示文本**（#793）：交易所的 `trade_id` 是定长字段，实测某交易所返回的值带
+ * 6 个前导空格；定长字段两侧都可能填充，因此展示层统一 `trim()`。
+ *
+ * **只用于展示（含导出）**：落库值与业务键 {@link tdTradeBusinessKey} 必须继续用原始
+ * `trade_id`——去空格会改变业务键，破坏已落库行的匹配（#248 的合并口径）。
+ */
+export function tdTradeIdText(tradeId: string): string {
+  return tradeId.trim()
+}
+
+/**
  * 成交业务键（契约 rest §2.9.6）：`account_id|date|exchange_id|trade_id`。
  *
  * `trade_id` 只在交易所内唯一，因此必须与 account / date / exchange 组合才能全局唯一

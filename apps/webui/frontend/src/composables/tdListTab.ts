@@ -8,6 +8,7 @@
  * 本模块只依赖 store 的**公开面**（不 import 具体 store），因此两份配置共用它时不会互相耦合。
  */
 import type { TdListStoreView } from './tdListStore'
+import type { ColumnWidthKind, TableColumnWidthSpec } from './dataBrowserColumnWidths'
 
 /**
  * tab 渲染所需的 store 公开面：直接由工厂的公开 API 派生（Pinia setup store 会把 ref 解包
@@ -169,9 +170,27 @@ export function refreshTdList(store: TdListTabStore): void {
   void store.resetAndReload()
 }
 
-/** 表格列描述（表头与行共用同一组类；列宽类必须一并给上，否则该列不参与 flex 定宽） */
+/**
+ * 表格列描述（表头与行共用同一组类）。
+ *
+ * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不再承载列宽**：列宽自
+ * #793 起由共用实现 `composables/dataBrowserColumnWidths` 的行内 `columnWidthStyle()` 给出，
+ * 表头与数据行同源（`widthOf` + `columnWidthStyle`），拖拽改宽时两处一起变。
+ *
+ * `kind` 是列宽推导的**类型基线**（见 {@link tdListColumnWidthSpec}），与行内容无关。
+ */
 export interface TdListColumn {
   key: string
   label: string
   className: string
+  kind: ColumnWidthKind
+}
+
+/**
+ * 列描述 → 列宽推导入参（共用实现的唯一差异面）：交易数据页用**列 key** 作持久化身份、
+ * 中文 `label` 作表头文本参与默认宽度计算。数据查询页有同名适配（`DataView.vue`
+ * 的 `columnWidthSpec`），两处都是纯映射、不含第二份宽度算法。
+ */
+export function tdListColumnWidthSpec(column: TdListColumn): TableColumnWidthSpec {
+  return { id: column.key, label: column.label, kind: column.kind }
 }

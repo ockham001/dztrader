@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import PositionsTab from '../PositionsTab.vue'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
@@ -125,8 +130,11 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       accounts: undefined,
     })
     expect(wrapper.findAll('.stub-row')).toHaveLength(2)
-    const text = wrapper.text()
-    expect(text).toContain('交易日 2026-10-09')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已删除，日期改为表格首列
+    expect(wrapper.find('.td-positions__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-09')
+    // 首行日期列：行内 date（YYYYMMDD）展示为 YYYY-MM-DD
+    expect(wrapper.find('.stub-row .td-position__col--date').text()).toBe('2026-10-09')
 
     // 一行一条 (account, instrument, direction)：不按合约分组/轧差
     const directions = wrapper.findAll('.stub-row .td-position__col--direction').map(cell => cell.text())
@@ -243,7 +251,9 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       date: '20261008',
       accounts: undefined,
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-08')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已删除，日期改为表格首列
+    expect(wrapper.find('.td-positions__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-08')
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
     expect(wrapper.find('.stub-row .td-position__col--account').text()).toBe('乙账户')
     wrapper.unmount()
@@ -337,7 +347,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(download.filename()).toMatch(/^持仓-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('账户,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
+      expect(csv).toContain('日期,账户,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
@@ -456,7 +466,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('账户\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t均价')
+      expect(text.split('\r\n')[0]).toBe('日期\t账户\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t均价')
       // 列表按服务端 (account, instrument, direction) 升序：首行是 ag2601（勾选的就是它）
       expect(text.split('\r\n')[1]).toContain('ag2601')
       expect(text.split('\r\n')).toHaveLength(2)
@@ -484,5 +494,115 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(wrapper.get('[data-test="td-copy-selected"]').attributes('disabled')).toBeDefined()
       wrapper.unmount()
     })
+  })
+})
+
+// ===== #793 列宽与横向滚动（结构：scroll 容器 → grid(max-content) → header + body）=====
+
+/** PositionsTab.vue 源码：scoped style 在 jsdom 里不注入，样式只做规则文本断言（同 DataView.spec） */
+const positionsSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'PositionsTab.vue'),
+  'utf8',
+)
+
+/** 取 PositionsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
+function styleRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = positionsSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
+  expect(match, `PositionsTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
+  return match![1]
+}
+
+describe('PositionsTab 列宽与横向滚动（#793）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('表头与数据行在同一个横向滚动容器内，x 轴由容器承担', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 表头与首行同属 [data-test="td-positions-grid-scroll"]：横滚时两处一起移动（列始终对齐）
+    const scroll = wrapper.find('[data-test="td-positions-grid-scroll"]')
+    expect(scroll.exists()).toBe(true)
+    expect(scroll.find('.td-positions__header').exists()).toBe(true)
+    expect(scroll.find('.td-positions__body .stub-row').exists()).toBe(true)
+
+    // x 轴滚动归容器、y 轴仍归内部虚拟滚动（jsdom 无布局，只断言规则文本）
+    const rule = styleRuleBody('.td-positions__scroll')
+    expect(rule).toContain('overflow-x: auto')
+    expect(rule).toContain('overflow-y: hidden')
+    // 内容宽度由 max-content 决定：列宽显式 px 撑出横滚
+    expect(styleRuleBody('.td-positions__grid')).toContain('width: max-content')
+    wrapper.unmount()
+  })
+
+  it('每列有显式 px 宽度：表头与首行数据行逐列同宽', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const headerWidths = wrapper.findAll('.td-positions__header .td-position__col--head')
+      .map(cell => (cell.element as HTMLElement).style.width)
+    // 10 列（日期为首列）：宽度是显式 px，不是 flex 分配 / auto 布局
+    expect(headerWidths).toHaveLength(10)
+    for (const width of headerWidths) expect(width).toMatch(/^\d+px$/)
+
+    // 首行数据行逐列同宽（选择列只有 flex 固定宽、没有行内 width，按空 width 过滤）
+    const rowWidths = wrapper.find('.stub-row .td-position').findAll('.td-position__col')
+      .filter(cell => (cell.element as HTMLElement).style.width !== '')
+      .map(cell => (cell.element as HTMLElement).style.width)
+    expect(rowWidths).toEqual(headerWidths)
+    wrapper.unmount()
+  })
+
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const headerCell = () => wrapper.find('.td-positions__header .td-position__col--head')
+    const headerWidth = () => Number.parseFloat((headerCell().element as HTMLElement).style.width)
+    const storedWidths = () => JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')
+
+    const startWidth = headerWidth()
+    expect(Number.isFinite(startWidth)).toBe(true)
+
+    // 按下首列（日期列）右边界手柄，拖动 60px
+    const resizer = wrapper.find('[data-test="td-positions-resize-date"]')
+    expect(resizer.exists()).toBe(true)
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    // 拖动中实时生效；松手才落盘
+    expect(headerWidth()).toBe(startWidth + 60)
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(headerWidth()).toBe(startWidth + 60)
+    // 页面标识 = trading-data:positions，列 key = date
+    expect(storedWidths()).toEqual({ 'trading-data:positions': { date: startWidth + 60 } })
+
+    // 卸载解除 window 拖拽监听；重挂载（页面刷新等价）后宽度仍取自 localStorage
+    wrapper.unmount()
+    const refreshed = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+    const refreshedHeader = () => refreshed.find('.td-positions__header .td-position__col--head')
+    const refreshedWidth = () => Number.parseFloat(
+      (refreshedHeader().element as HTMLElement).style.width,
+    )
+    expect(refreshedWidth()).toBe(startWidth + 60)
+
+    // 键盘 ArrowRight 微调 +16 并持久化（拖拽的无障碍等价入口）
+    await refreshed.find('[data-test="td-positions-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(refreshedWidth()).toBe(startWidth + 76)
+    expect(storedWidths()).toEqual({ 'trading-data:positions': { date: startWidth + 76 } })
+    refreshed.unmount()
   })
 })

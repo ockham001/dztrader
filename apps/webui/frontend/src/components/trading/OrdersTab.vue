@@ -23,12 +23,12 @@
  * 入口——历史只读。能力不丢失：行级撤单在仪表盘（实时 store + WS），按账户（可选合约）
  * 批量撤单在风控页（RiskBatchCancelPanel），两端都未改。
  */
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import type { CSSProperties } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
-import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
@@ -60,10 +60,17 @@ import {
   jumpListToTop,
   refreshTdList,
   tdListAccountOptions,
+  tdListColumnWidthSpec,
   tdListFilterLabel,
   toggleTdListAccount,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
+import {
+  COLUMN_MAX_WIDTH,
+  COLUMN_MIN_WIDTH,
+  useTableColumnWidths,
+} from '@/composables/dataBrowserColumnWidths'
+import { formatTdDate } from '@/composables/tdPositionView'
 import type { TdOrderRow } from '@/types/api'
 
 /**
@@ -209,21 +216,53 @@ function refresh(): void {
   refreshTdList(store)
 }
 
-/** 表格列宽：委托号/策略固定，其余按内容分配（表头与行共用同一组类） */
+/**
+ * 表格列（#793）：**日期首列**（Excel 可直接做按日透视）+ 交易所列；列宽不再写死在 CSS，
+ * 由共用列宽实现的 `kind` 类型基线 + 表头长度推导（`composables/dataBrowserColumnWidths`）。
+ */
 const COLUMNS: TdListColumn[] = [
-  { key: 'time', label: '时间', className: 'td-order__col td-order__col--time' },
-  { key: 'account', label: '账户', className: 'td-order__col td-order__col--account' },
-  { key: 'instrument', label: '合约', className: 'td-order__col td-order__col--instrument' },
-  { key: 'direction', label: '方向', className: 'td-order__col td-order__col--direction' },
-  { key: 'effect', label: '开平', className: 'td-order__col td-order__col--effect' },
-  { key: 'price', label: '价格', className: 'td-order__col td-order__col--price' },
-  { key: 'volume', label: '数量', className: 'td-order__col td-order__col--volume' },
-  { key: 'traded', label: '已成交', className: 'td-order__col td-order__col--volume' },
-  { key: 'avg', label: '成交均价', className: 'td-order__col td-order__col--price' },
-  { key: 'status', label: '状态', className: 'td-order__col td-order__col--status' },
-  { key: 'orderId', label: '委托号', className: 'td-order__col td-order__col--order-id' },
-  { key: 'strategy', label: '策略', className: 'td-order__col td-order__col--strategy' },
+  { key: 'date', label: '日期', className: 'td-order__col td-order__col--date', kind: 'date' },
+  { key: 'time', label: '时间', className: 'td-order__col td-order__col--time', kind: 'time' },
+  { key: 'account', label: '账户', className: 'td-order__col td-order__col--account', kind: 'code' },
+  { key: 'instrument', label: '合约', className: 'td-order__col td-order__col--instrument', kind: 'code' },
+  { key: 'exchange', label: '交易所', className: 'td-order__col td-order__col--exchange', kind: 'code' },
+  { key: 'direction', label: '方向', className: 'td-order__col td-order__col--direction', kind: 'integer' },
+  { key: 'effect', label: '开平', className: 'td-order__col td-order__col--effect', kind: 'integer' },
+  { key: 'price', label: '价格', className: 'td-order__col td-order__col--price', kind: 'real' },
+  { key: 'volume', label: '数量', className: 'td-order__col td-order__col--volume', kind: 'integer' },
+  { key: 'traded', label: '已成交', className: 'td-order__col td-order__col--volume', kind: 'integer' },
+  { key: 'avg', label: '成交均价', className: 'td-order__col td-order__col--price', kind: 'real' },
+  { key: 'status', label: '状态', className: 'td-order__col td-order__col--status', kind: 'integer' },
+  { key: 'orderId', label: '委托号', className: 'td-order__col td-order__col--order-id', kind: 'integer' },
+  { key: 'strategy', label: '策略', className: 'td-order__col td-order__col--strategy', kind: 'code' },
 ]
+
+// ===== 列宽（#793：与数据查询页共用 composables/dataBrowserColumnWidths，不另写一份）=====
+
+/** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
+const COLUMN_WIDTH_PAGE_ID = 'trading-data:orders'
+
+const {
+  widthOf: columnWidth,
+  columnWidthStyle,
+  isResizing: isColumnResizing,
+  startResize: startColumnResize,
+  nudgeWidth: nudgeColumnWidth,
+  dispose: disposeColumnWidths,
+} = useTableColumnWidths({ pageId: computed(() => COLUMN_WIDTH_PAGE_ID) })
+
+/** 列 key → 列描述（数据行在模板里逐列硬编码，按 key 取同一份列宽） */
+const COLUMN_BY_KEY = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
+
+/**
+ * 数据行单元格的列宽 style：与表头**同源**（同一份 `widthOf`），拖拽改宽时两处一起变。
+ * 列 key 来自与 COLUMNS 同一份字面量，查不到是编程错误（不是运行期数据问题）。
+ */
+function cellStyle(key: string): CSSProperties {
+  const column = COLUMN_BY_KEY.get(key)
+  if (column === undefined) throw new Error(`unknown column: ${key}`)
+  return columnWidthStyle(tdListColumnWidthSpec(column))
+}
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -239,9 +278,11 @@ const {
  * 小数位；账户名走 `tdAccounts.displayName`，改名即时生效）。
  */
 const EXPORT_CELLS: Record<string, (row: TdOrderRow) => string> = {
+  date: row => formatTdDate(row.date),
   time: row => formatTdTime(row.time),
   account: row => tdAccounts.displayName(row.account_id),
   instrument: row => row.instrument_id,
+  exchange: row => row.exchange_id,
   direction: row => tdDirectionText(row.direction),
   effect: row => tdPositionEffectText(row.position_effect),
   price: row => formatTdPrice(row.price, row.price_decimals),
@@ -291,6 +332,11 @@ onMounted(() => {
   void store.init()
 })
 
+onBeforeUnmount(() => {
+  // 拉宽到一半离开页面：解除 window 监听（与 DataView 同一处理）
+  disposeColumnWidths()
+})
+
 onUnmounted(() => {
   // 离开页面即停定时器：批量刷新与降级重试都不应在无视图时空转
   store.dispose()
@@ -315,14 +361,10 @@ watch(filterAccountOptions, options => {
 </script>
 
 <template>
-  <div class="td-orders">
+  <div class="td-orders" :class="{ 'td-orders--resizing': isColumnResizing }">
     <div class="td-orders__toolbar">
+      <!-- #793：交易日 / 行数文字行已移除（交易日由页面顶部选择器兼作显示） -->
       <div class="td-orders__toolbar-left">
-        <span class="td-orders__meta">
-          <template v-if="date">交易日 {{ formatTradingDay(date) }}</template>
-          <template v-else>未选择交易日</template>
-          <template v-if="store.rows.length > 0"> · 显示 {{ store.rows.length }} 条</template>
-        </span>
         <span v-if="store.loading" class="td-orders__loading">加载中...</span>
       </div>
       <div class="td-orders__toolbar-right">
@@ -417,80 +459,112 @@ watch(filterAccountOptions, options => {
 
     <div v-if="store.error" class="td-orders__error" role="alert">{{ store.error }}</div>
 
+    <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
+         列宽由共用实现 useTableColumnWidths 给出，表头 / 数据行同源，拖拽改宽两处一起变 -->
     <div class="td-orders__table">
-      <div class="td-orders__header">
-        <span class="td-order__col td-order__col--select">
-          <input
-            type="checkbox"
-            :checked="allSelected"
-            :indeterminate.prop="someSelected"
-            :disabled="store.rows.length === 0"
-            aria-label="全选已加载的委托行"
-            data-test="td-orders-select-all"
-            @change="toggleSelectAll"
-          >
-        </span>
-        <span
-          v-for="column in COLUMNS"
-          :key="column.key"
-          :class="column.className"
-        >{{ column.label }}</span>
+      <div
+        class="td-orders__scroll"
+        data-test="td-orders-grid-scroll"
+        :class="{ 'td-orders__scroll--compact': (store.loading && store.rows.length === 0) || store.isEmpty }"
+      >
+        <div class="td-orders__grid">
+          <div class="td-orders__header">
+            <span class="td-order__col td-order__col--select">
+              <input
+                type="checkbox"
+                :checked="allSelected"
+                :indeterminate.prop="someSelected"
+                :disabled="store.rows.length === 0"
+                aria-label="全选已加载的委托行"
+                data-test="td-orders-select-all"
+                @change="toggleSelectAll"
+              >
+            </span>
+            <!-- 表头单元格：文案与列宽手柄是同级（拖拽手柄绝对定位在右边界） -->
+            <span
+              v-for="column in COLUMNS"
+              :key="column.key"
+              class="td-order__col td-order__col--head"
+              :class="column.className"
+              :style="columnWidthStyle(tdListColumnWidthSpec(column))"
+            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
+              <span
+                class="td-order__resizer"
+                role="separator"
+                aria-orientation="vertical"
+                tabindex="0"
+                :aria-label="`调整 ${column.label} 列宽`"
+                :aria-valuenow="columnWidth(tdListColumnWidthSpec(column))"
+                :aria-valuemin="COLUMN_MIN_WIDTH"
+                :aria-valuemax="COLUMN_MAX_WIDTH"
+                :data-test="`td-orders-resize-${column.key}`"
+                @mousedown.prevent.stop="startColumnResize($event, tdListColumnWidthSpec(column))"
+                @click.stop
+                @keydown.stop
+                @keydown.left.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+                @keydown.right.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+              ></span></span>
+          </div>
+
+          <div v-if="store.rows.length > 0" class="td-orders__body">
+            <RecycleScroller
+              ref="scroller"
+              class="td-orders__scroller"
+              :items="store.rows"
+              :item-size="ROW_HEIGHT"
+              key-field="order_id"
+              emit-update
+              @update="handleUpdate"
+            >
+              <template #default="{ item }">
+                <!-- 历史视图行是**只读**的：本页不接 WS（ADR 0079 决策 4），撤单入口在仪表盘/风控页 -->
+                <div class="td-order" :data-order-id="item.order_id">
+                  <span class="td-order__col td-order__col--select">
+                    <input
+                      type="checkbox"
+                      :checked="selectedKeys.has(String(item.order_id))"
+                      :aria-label="`选择委托 ${item.order_id}`"
+                      data-test="td-order-select"
+                      @change="toggleRowSelection(item)"
+                    >
+                  </span>
+                  <span class="td-order__col td-order__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
+                  <span class="td-order__col td-order__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
+                  <span class="td-order__col td-order__col--account" :style="cellStyle('account')" :title="item.account_id">{{ tdAccounts.displayName(item.account_id) }}</span>
+                  <span class="td-order__col td-order__col--instrument" :style="cellStyle('instrument')" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
+                  <span class="td-order__col td-order__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
+                  <span :class="directionClass(item.direction)" :style="cellStyle('direction')">{{ tdDirectionText(item.direction) }}</span>
+                  <span class="td-order__col td-order__col--effect" :style="cellStyle('effect')">{{ tdPositionEffectText(item.position_effect) }}</span>
+                  <span class="td-order__col td-order__col--price" :style="cellStyle('price')">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--volume" :style="cellStyle('volume')">{{ item.volume }}</span>
+                  <span class="td-order__col td-order__col--volume" :style="cellStyle('traded')">{{ item.volume_traded }}</span>
+                  <span class="td-order__col td-order__col--price" :style="cellStyle('avg')">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
+                  <span class="td-order__col td-order__col--status" :style="cellStyle('status')">
+                    <span :class="statusTagClass(item.status)">{{ tdOrderStatusText(item.status) }}</span>
+                  </span>
+                  <span class="td-order__col td-order__col--order-id" :style="cellStyle('orderId')">{{ item.order_id }}</span>
+                  <span class="td-order__col td-order__col--strategy" :style="cellStyle('strategy')" :title="item.strategy_id">{{ item.strategy_id }}</span>
+                </div>
+              </template>
+            </RecycleScroller>
+          </div>
+        </div>
       </div>
 
-      <div class="td-orders__body">
-        <div v-if="store.loading && store.rows.length === 0" class="td-orders__empty">
-          <p class="ds-empty__desc">加载中...</p>
-        </div>
-        <div v-else-if="store.isEmpty" class="td-orders__empty" data-test="td-orders-empty">
-          <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
-          <p class="ds-empty__title">
-            {{ store.accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无委托' }}
-          </p>
-          <p class="ds-empty__desc">
-            {{ store.accountOptions.length === 0
-              ? '交易库中没有该交易日的账户记录'
-              : '该交易日还没有委托记录' }}
-          </p>
-        </div>
-        <RecycleScroller
-          v-else-if="store.rows.length > 0"
-          ref="scroller"
-          class="td-orders__scroller"
-          :items="store.rows"
-          :item-size="ROW_HEIGHT"
-          key-field="order_id"
-          emit-update
-          @update="handleUpdate"
-        >
-          <template #default="{ item }">
-            <!-- 历史视图行是**只读**的：本页不接 WS（ADR 0079 决策 4），撤单入口在仪表盘/风控页 -->
-            <div class="td-order" :data-order-id="item.order_id">
-              <span class="td-order__col td-order__col--select">
-                <input
-                  type="checkbox"
-                  :checked="selectedKeys.has(String(item.order_id))"
-                  :aria-label="`选择委托 ${item.order_id}`"
-                  data-test="td-order-select"
-                  @change="toggleRowSelection(item)"
-                >
-              </span>
-              <span class="td-order__col td-order__col--time">{{ formatTdTime(item.time) }}</span>
-              <span class="td-order__col td-order__col--account" :title="item.account_id">{{ tdAccounts.displayName(item.account_id) }}</span>
-              <span class="td-order__col td-order__col--instrument" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
-              <span :class="directionClass(item.direction)">{{ tdDirectionText(item.direction) }}</span>
-              <span class="td-order__col td-order__col--effect">{{ tdPositionEffectText(item.position_effect) }}</span>
-              <span class="td-order__col td-order__col--price">{{ formatTdPrice(item.price, item.price_decimals) }}</span>
-              <span class="td-order__col td-order__col--volume">{{ item.volume }}</span>
-              <span class="td-order__col td-order__col--volume">{{ item.volume_traded }}</span>
-              <span class="td-order__col td-order__col--price">{{ formatTdAvgPrice(item.avg_price, item.avg_price_decimals) }}</span>
-              <span class="td-order__col td-order__col--status">
-                <span :class="statusTagClass(item.status)">{{ tdOrderStatusText(item.status) }}</span>
-              </span>
-              <span class="td-order__col td-order__col--order-id">{{ item.order_id }}</span>
-              <span class="td-order__col td-order__col--strategy" :title="item.strategy_id">{{ item.strategy_id }}</span>
-            </div>
-          </template>
-        </RecycleScroller>
+      <!-- 空态 / 加载态在横滚容器之外：文案按视口居中，不被超宽列带出视野（同 DataView） -->
+      <div v-if="store.loading && store.rows.length === 0" class="td-orders__empty">
+        <p class="ds-empty__desc">加载中...</p>
+      </div>
+      <div v-else-if="store.isEmpty" class="td-orders__empty" data-test="td-orders-empty">
+        <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
+        <p class="ds-empty__title">
+          {{ store.accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无委托' }}
+        </p>
+        <p class="ds-empty__desc">
+          {{ store.accountOptions.length === 0
+            ? '交易库中没有该交易日的账户记录'
+            : '该交易日还没有委托记录' }}
+        </p>
       </div>
     </div>
 
@@ -528,12 +602,6 @@ watch(filterAccountOptions, options => {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
-}
-
-.td-orders__meta {
-  font-size: var(--body-sm-font-size);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
 }
 
 .td-orders__loading {
@@ -650,6 +718,35 @@ watch(filterAccountOptions, options => {
   overflow: hidden;
 }
 
+/* #793 横向滚动容器：x 轴滚动归本容器，y 轴仍归内部 RecycleScroller（不再出现第二条滚动条）。
+   内容宽度由 .td-orders__grid 的 max-content 决定（列宽是显式 px）；窄内容用 min-width: 100%
+   撑满容器，不出现无意义的横滚条。 */
+.td-orders__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* 空态 / 加载态时只占表头高度，状态文案在容器外按视口居中 */
+.td-orders__scroll--compact {
+  flex: 0 0 auto;
+}
+
+.td-orders__grid {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+  height: 100%;
+}
+
+/* 拖拽进行中：禁掉文本选择（手柄可能被甩出表头），光标保持 col-resize */
+.td-orders--resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
 .td-orders__header,
 .td-order {
   display: flex;
@@ -690,7 +787,10 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
+/* 单元格：宽度由共用列宽实现的行内 width 给出（表头 / 数据行同源），不参与 flex 分配 */
 .td-order__col {
+  flex: 0 0 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -698,23 +798,43 @@ watch(filterAccountOptions, options => {
 /* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
 .td-order__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
-.td-order__col--time { flex: 0 0 72px; color: var(--text-secondary); }
-.td-order__col--account { flex: 0 0 110px; }
-.td-order__col--instrument { flex: 0 0 100px; }
-.td-order__col--direction { flex: 0 0 48px; }
-.td-order__col--effect { flex: 0 0 56px; }
-.td-order__col--price { flex: 0 0 96px; text-align: right; }
-.td-order__col--volume { flex: 0 0 64px; text-align: right; }
-.td-order__col--status { flex: 0 0 96px; }
-.td-order__col--order-id { flex: 0 0 88px; color: var(--text-secondary); }
-.td-order__col--strategy { flex: 1 1 120px; color: var(--text-secondary); min-width: 80px; }
+/* 表头单元格：列宽拖拽手柄的定位锚点 */
+.td-order__col--head {
+  position: relative;
+  padding-right: var(--spacer-6);
+}
+
+/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线
+   （宽度用 px 是布局尺寸，不属 token 红线覆盖的间距 / 圆角属性） */
+.td-order__resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  border-right: 1px solid transparent;
+}
+
+.td-order__resizer:hover,
+.td-order__resizer:focus-visible {
+  border-right-color: var(--border-neutral-l3);
+  background: var(--bg-overlay-l1);
+}
+
+.td-order__col--time { color: var(--text-secondary); }
+.td-order__col--price { text-align: right; }
+.td-order__col--volume { text-align: right; }
+.td-order__col--order-id { color: var(--text-secondary); }
+.td-order__col--strategy { color: var(--text-secondary); }
 
 .td-orders__empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   gap: var(--spacer-4);
   text-align: center;
   color: var(--text-tertiary);

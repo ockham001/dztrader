@@ -22,9 +22,9 @@
  * 由用户自行等待数秒后手动点「刷新」。按钮**仅当选中日 = 今天**时可用：看历史日期时展示的
  * 是已入库快照，刷新它没有意义（会把今天的数据写进今天，历史行不会变）。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { CSSProperties } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
-import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { createTdHistoryListFilter } from './PositionsTab.vue'
 import { tdApi } from '@/api/td'
@@ -49,10 +49,16 @@ import {
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
+  tdListColumnWidthSpec,
   tdListFilterLabel,
   toggleTdListAccount,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
+import {
+  COLUMN_MAX_WIDTH,
+  COLUMN_MIN_WIDTH,
+  useTableColumnWidths,
+} from '@/composables/dataBrowserColumnWidths'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交 tab 同形，#737；#738 追加「今天」） */
@@ -282,18 +288,49 @@ function fundDate(row: TdTradingAccountRow): string {
   return row.has_data && row.date !== null ? formatTdDate(row.date) : TD_UNAVAILABLE_TEXT
 }
 
-/** 表格列（表头与行共用同一组类；列宽类必须一并给上，否则该列不参与 flex 定宽） */
+/**
+ * 表格列（#793）：「数据日期」**改名「日期」并前移到第一列**（不是加列，key 仍是 `date`），
+ * 与其余三个列表 tab 对齐——Excel 里按日透视要的就是首列日期。列宽由共用列宽实现的 `kind`
+ * 类型基线 + 表头长度推导，不写死在 CSS。
+ */
 const COLUMNS: TdListColumn[] = [
-  { key: 'account', label: '账户', className: 'td-fund__col td-fund__col--account' },
-  { key: 'balance', label: '权益', className: 'td-fund__col td-fund__col--money' },
-  { key: 'available', label: '可用', className: 'td-fund__col td-fund__col--money' },
-  { key: 'frozen', label: '冻结', className: 'td-fund__col td-fund__col--money' },
-  { key: 'margin', label: '保证金', className: 'td-fund__col td-fund__col--money' },
-  { key: 'commission', label: '手续费', className: 'td-fund__col td-fund__col--money' },
-  { key: 'withdraw', label: '可取', className: 'td-fund__col td-fund__col--money' },
-  { key: 'flow', label: '出入金', className: 'td-fund__col td-fund__col--flow' },
-  { key: 'date', label: '数据日期', className: 'td-fund__col td-fund__col--date' },
+  { key: 'date', label: '日期', className: 'td-fund__col td-fund__col--date', kind: 'date' },
+  { key: 'account', label: '账户', className: 'td-fund__col td-fund__col--account', kind: 'code' },
+  { key: 'balance', label: '权益', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'available', label: '可用', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'frozen', label: '冻结', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'margin', label: '保证金', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'commission', label: '手续费', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'withdraw', label: '可取', className: 'td-fund__col td-fund__col--money', kind: 'real' },
+  { key: 'flow', label: '出入金', className: 'td-fund__col td-fund__col--flow', kind: 'text' },
 ]
+
+// ===== 列宽（#793：与数据查询页共用 composables/dataBrowserColumnWidths，不另写一份）=====
+
+/** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
+const COLUMN_WIDTH_PAGE_ID = 'trading-data:funds'
+
+const {
+  widthOf: columnWidth,
+  columnWidthStyle,
+  isResizing: isColumnResizing,
+  startResize: startColumnResize,
+  nudgeWidth: nudgeColumnWidth,
+  dispose: disposeColumnWidths,
+} = useTableColumnWidths({ pageId: computed(() => COLUMN_WIDTH_PAGE_ID) })
+
+/** 列 key → 列描述（数据行在模板里逐列硬编码，按 key 取同一份列宽） */
+const COLUMN_BY_KEY = new Map<string, TdListColumn>(COLUMNS.map(column => [column.key, column]))
+
+/**
+ * 数据行单元格的列宽 style：与表头**同源**（同一份 `widthOf`），拖拽改宽时两处一起变。
+ * 列 key 来自与 COLUMNS 同一份字面量，查不到是编程错误（不是运行期数据问题）。
+ */
+function cellStyle(key: string): CSSProperties {
+  const column = COLUMN_BY_KEY.get(key)
+  if (column === undefined) throw new Error(`unknown column: ${key}`)
+  return columnWidthStyle(tdListColumnWidthSpec(column))
+}
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -309,6 +346,7 @@ const {
  * 不在导出路径另写一套格式化）。
  */
 const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
+  date: row => fundDate(row),
   account: row => accountLabel(row.account_id),
   balance: row => fundMoney(row, row.balance),
   available: row => fundMoney(row, row.available),
@@ -317,7 +355,6 @@ const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
   commission: row => fundMoney(row, row.commission),
   withdraw: row => fundMoney(row, row.withdraw_quota),
   flow: row => fundFlow(row),
-  date: row => fundDate(row),
 }
 
 /** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
@@ -360,6 +397,11 @@ onMounted(() => {
   void loadRows(true)
 })
 
+onBeforeUnmount(() => {
+  // 拉宽到一半离开页面：解除 window 监听（与 DataView 同一处理）
+  disposeColumnWidths()
+})
+
 onUnmounted(() => {
   disposed = true
   retryTimer.dispose()
@@ -385,14 +427,10 @@ watch(filterAccountOptions, options => {
 </script>
 
 <template>
-  <div class="td-funds">
+  <div class="td-funds" :class="{ 'td-funds--resizing': isColumnResizing }">
     <div class="td-funds__toolbar">
+      <!-- #793：交易日 / 行数文字行已移除（交易日由页面顶部选择器兼作显示） -->
       <div class="td-funds__toolbar-left">
-        <span class="td-funds__meta">
-          <template v-if="date">交易日 {{ formatTradingDay(date) }}</template>
-          <template v-else>未选择交易日</template>
-          <template v-if="rows.length > 0"> · 显示 {{ rows.length }} 条</template>
-        </span>
         <span v-if="loading" class="td-funds__loading">加载中...</span>
       </div>
       <div class="td-funds__toolbar-right">
@@ -499,69 +537,100 @@ watch(filterAccountOptions, options => {
       data-test="td-refresh-error"
     >{{ refreshError }}</div>
 
+    <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
+         列宽由共用实现 useTableColumnWidths 给出，表头 / 数据行同源，拖拽改宽两处一起变 -->
     <div class="td-funds__table">
-      <div class="td-funds__header">
-        <span class="td-fund__col td-fund__col--select">
-          <input
-            type="checkbox"
-            :checked="allSelected"
-            :indeterminate.prop="someSelected"
-            :disabled="rows.length === 0"
-            aria-label="全选已加载的资金行"
-            data-test="td-funds-select-all"
-            @change="toggleSelectAll"
-          >
-        </span>
-        <span
-          v-for="column in COLUMNS"
-          :key="column.key"
-          :class="column.className"
-        >{{ column.label }}</span>
-      </div>
-
-      <div class="td-funds__body">
-        <div v-if="loading && rows.length === 0" class="td-funds__empty">
-          <p class="ds-empty__desc">加载中...</p>
-        </div>
-        <div v-else-if="isEmpty" class="td-funds__empty" data-test="td-funds-empty">
-          <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
-          <p class="ds-empty__title">
-            {{ accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无资金数据' }}
-          </p>
-          <p class="ds-empty__desc">
-            {{ accountOptions.length === 0
-              ? '交易库中没有该交易日的账户记录'
-              : '该交易日还没有资金快照' }}
-          </p>
-        </div>
-        <div v-else-if="rows.length > 0" class="td-funds__list">
-          <div
-            v-for="row in rows"
-            :key="row.account_id"
-            class="td-fund"
-            :data-account-id="row.account_id"
-            :title="row.has_data ? undefined : '该账户无资金记录'"
-          >
+      <div
+        class="td-funds__scroll"
+        data-test="td-funds-grid-scroll"
+        :class="{ 'td-funds__scroll--compact': (loading && rows.length === 0) || isEmpty }"
+      >
+        <div class="td-funds__grid">
+          <div class="td-funds__header">
             <span class="td-fund__col td-fund__col--select">
               <input
                 type="checkbox"
-                :checked="selectedKeys.has(row.account_id)"
-                :aria-label="`选择资金行 ${accountLabel(row.account_id)}`"
-                data-test="td-fund-select"
-                @change="toggleRowSelection(row)"
+                :checked="allSelected"
+                :indeterminate.prop="someSelected"
+                :disabled="rows.length === 0"
+                aria-label="全选已加载的资金行"
+                data-test="td-funds-select-all"
+                @change="toggleSelectAll"
               >
             </span>
-            <span class="td-fund__col td-fund__col--account" :title="row.account_id">{{ accountLabel(row.account_id) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.balance) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.available) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.frozen) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.margin) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.commission) }}</span>
-            <span class="td-fund__col td-fund__col--money">{{ fundMoney(row, row.withdraw_quota) }}</span>
-            <span class="td-fund__col td-fund__col--flow">{{ fundFlow(row) }}</span>
-            <span class="td-fund__col td-fund__col--date">{{ fundDate(row) }}</span>
+            <!-- 表头单元格：文案与列宽手柄是同级（拖拽手柄绝对定位在右边界） -->
+            <span
+              v-for="column in COLUMNS"
+              :key="column.key"
+              class="td-fund__col td-fund__col--head"
+              :class="column.className"
+              :style="columnWidthStyle(tdListColumnWidthSpec(column))"
+            >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
+              <span
+                class="td-fund__resizer"
+                role="separator"
+                aria-orientation="vertical"
+                tabindex="0"
+                :aria-label="`调整 ${column.label} 列宽`"
+                :aria-valuenow="columnWidth(tdListColumnWidthSpec(column))"
+                :aria-valuemin="COLUMN_MIN_WIDTH"
+                :aria-valuemax="COLUMN_MAX_WIDTH"
+                :data-test="`td-funds-resize-${column.key}`"
+                @mousedown.prevent.stop="startColumnResize($event, tdListColumnWidthSpec(column))"
+                @click.stop
+                @keydown.stop
+                @keydown.left.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+                @keydown.right.prevent="nudgeColumnWidth($event, tdListColumnWidthSpec(column))"
+              ></span></span>
+          </div>
+
+          <div v-if="rows.length > 0" class="td-funds__body">
+            <div class="td-funds__list">
+              <div
+                v-for="row in rows"
+                :key="row.account_id"
+                class="td-fund"
+                :data-account-id="row.account_id"
+                :title="row.has_data ? undefined : '该账户无资金记录'"
+              >
+                <span class="td-fund__col td-fund__col--select">
+                  <input
+                    type="checkbox"
+                    :checked="selectedKeys.has(row.account_id)"
+                    :aria-label="`选择资金行 ${accountLabel(row.account_id)}`"
+                    data-test="td-fund-select"
+                    @change="toggleRowSelection(row)"
+                  >
+                </span>
+                <span class="td-fund__col td-fund__col--date" :style="cellStyle('date')">{{ fundDate(row) }}</span>
+                <span class="td-fund__col td-fund__col--account" :style="cellStyle('account')" :title="row.account_id">{{ accountLabel(row.account_id) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('balance')">{{ fundMoney(row, row.balance) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('available')">{{ fundMoney(row, row.available) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('frozen')">{{ fundMoney(row, row.frozen) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('margin')">{{ fundMoney(row, row.margin) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('commission')">{{ fundMoney(row, row.commission) }}</span>
+                <span class="td-fund__col td-fund__col--money" :style="cellStyle('withdraw')">{{ fundMoney(row, row.withdraw_quota) }}</span>
+                <span class="td-fund__col td-fund__col--flow" :style="cellStyle('flow')">{{ fundFlow(row) }}</span>
+              </div>
+            </div>
           </div>
         </div>
+      </div>
+
+      <!-- 空态 / 加载态在横滚容器之外：文案按视口居中，不被超宽列带出视野（同 DataView） -->
+      <div v-if="loading && rows.length === 0" class="td-funds__empty">
+        <p class="ds-empty__desc">加载中...</p>
+      </div>
+      <div v-else-if="isEmpty" class="td-funds__empty" data-test="td-funds-empty">
+        <div class="ds-empty__icon"><Icon name="Bar-list" :size="20" /></div>
+        <p class="ds-empty__title">
+          {{ accountOptions.length === 0 ? '暂无历史账户' : '该交易日暂无资金数据' }}
+        </p>
+        <p class="ds-empty__desc">
+          {{ accountOptions.length === 0
+            ? '交易库中没有该交易日的账户记录'
+            : '该交易日还没有资金快照' }}
+        </p>
       </div>
     </div>
   </div>
@@ -590,12 +659,6 @@ watch(filterAccountOptions, options => {
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
-}
-
-.td-funds__meta {
-  font-size: var(--body-sm-font-size);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
 }
 
 .td-funds__loading {
@@ -708,6 +771,35 @@ watch(filterAccountOptions, options => {
   overflow: hidden;
 }
 
+/* #793 横向滚动容器：x 轴滚动归本容器，y 轴归 .td-funds__body（列表不用虚拟滚动）。
+   内容宽度由 .td-funds__grid 的 max-content 决定（列宽是显式 px）；窄内容用 min-width: 100%
+   撑满容器，不出现无意义的横滚条。 */
+.td-funds__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* 空态 / 加载态时只占表头高度，状态文案在容器外按视口居中 */
+.td-funds__scroll--compact {
+  flex: 0 0 auto;
+}
+
+.td-funds__grid {
+  display: flex;
+  flex-direction: column;
+  width: max-content;
+  min-width: 100%;
+  height: 100%;
+}
+
+/* 拖拽进行中：禁掉文本选择（手柄可能被甩出表头），光标保持 col-resize */
+.td-funds--resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
 .td-funds__header,
 .td-fund {
   display: flex;
@@ -731,6 +823,7 @@ watch(filterAccountOptions, options => {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .td-fund {
@@ -744,7 +837,10 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
+/* 单元格：宽度由共用列宽实现的行内 width 给出（表头 / 数据行同源），不参与 flex 分配 */
 .td-fund__col {
+  flex: 0 0 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -752,17 +848,41 @@ watch(filterAccountOptions, options => {
 /* 行选择列（#740）：只放一个复选框，固定窄宽（与表头同一类，保证列对齐） */
 .td-fund__col--select { flex: 0 0 24px; display: flex; align-items: center; }
 
-.td-fund__col--account { flex: 0 0 120px; }
-.td-fund__col--money { flex: 0 0 110px; text-align: right; }
-.td-fund__col--flow { flex: 0 0 140px; text-align: right; }
-.td-fund__col--date { flex: 0 0 96px; color: var(--text-secondary); }
+/* 表头单元格：列宽拖拽手柄的定位锚点 */
+.td-fund__col--head {
+  position: relative;
+  padding-right: var(--spacer-6);
+}
+
+/* 列宽拖拽手柄：贴表头右边界的一条窄热点，hover / 键盘聚焦时显现一条竖线
+   （宽度用 px 是布局尺寸，不属 token 红线覆盖的间距 / 圆角属性） */
+.td-fund__resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  border-right: 1px solid transparent;
+}
+
+.td-fund__resizer:hover,
+.td-fund__resizer:focus-visible {
+  border-right-color: var(--border-neutral-l3);
+  background: var(--bg-overlay-l1);
+}
+
+.td-fund__col--money { text-align: right; }
+.td-fund__col--flow { text-align: right; }
+.td-fund__col--date { color: var(--text-secondary); }
 
 .td-funds__empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   gap: var(--spacer-4);
   text-align: center;
   color: var(--text-tertiary);

@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import OrdersTab from '../OrdersTab.vue'
@@ -14,6 +17,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdOrderRow } from '@/types/api'
@@ -58,6 +62,20 @@ vi.mock('vue-virtual-scroller', () => ({
       </div>`,
   },
 }))
+
+/** OrdersTab.vue 源码：scoped style 在 jsdom 里不注入，横向滚动 / grid 宽度只能做规则文本断言（同 DataView.spec.ts） */
+const ordersTabSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'OrdersTab.vue'),
+  'utf8',
+)
+
+/** 取 OrdersTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
+function styleRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = ordersTabSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
+  expect(match, `OrdersTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
+  return match![1]
+}
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'
@@ -145,7 +163,12 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     })
     expect(wrapper.findAll('.stub-row')).toHaveLength(2)
     const text = wrapper.text()
-    expect(text).toContain('交易日 2026-10-09')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已移除（交易日由页面壳的日期选择器承担）
+    expect(wrapper.find('.td-orders__meta').exists()).toBe(false)
+    expect(text).not.toContain('交易日 2026-10-09')
+    // #793 新列：日期（YYYYMMDD → YYYY-MM-DD）与交易所
+    expect(wrapper.find('.stub-row .td-order__col--date').text()).toBe('2026-10-09')
+    expect(wrapper.find('.stub-row .td-order__col--exchange').text()).toBe('SHFE')
     expect(text).toContain('09:00:00')
     expect(text).toContain('acc_a')
     expect(text).toContain('rb2601')
@@ -497,7 +520,10 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       date: '20261008',
       accounts: undefined,
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-08')
+    // #793：交易日文字行已移除，新作用域的日期改由首列（日期列）呈现
+    expect(wrapper.find('.td-orders__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-08')
+    expect(wrapper.find('.stub-row .td-order__col--date').text()).toBe('2026-10-08')
     wrapper.unmount()
   })
 
@@ -613,8 +639,8 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.blobs).toHaveLength(1)
       expect(download.filename()).toMatch(/^委托-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
-      // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('时间,账户,合约,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略')
+      // 列 = 页面可见列（#793：日期 / 交易所首列在前），表头 = 页面中文标签；3 行数据（跨两页）
+      expect(csv).toContain('日期,时间,账户,合约,交易所,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略')
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
@@ -729,7 +755,7 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('时间\t账户\t合约\t方向\t开平\t价格\t数量\t已成交\t成交均价\t状态\t委托号\t策略')
+      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户\t合约\t交易所\t方向\t开平\t价格\t数量\t已成交\t成交均价\t状态\t委托号\t策略')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
       expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -754,5 +780,119 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(checkedCount()).toBe(0)
       expect(wrapper.get('[data-test="td-copy-selected"]').attributes('disabled')).toBeDefined()
     })
+  })
+})
+
+// ===== #793：表格可横滚 + 每列显式 px 宽度 + 拖拽 / 键盘改宽持久化 =====
+describe('OrdersTab（#793 列宽与横向滚动）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    localStorage.clear()
+  })
+
+  /** 挂载并等首屏两行数据就绪 */
+  async function mountLoaded() {
+    vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
+      row({ order_id: 1 }),
+      row({ order_id: 2 }),
+    ]))
+    const wrapper = mount(OrdersTab, { props: LIST_PROPS })
+    await flushPromises()
+    return wrapper
+  }
+
+  /** 日期列表头当前宽度（px）：拖拽 / 键盘改宽的唯一观测量 */
+  function dateHeaderWidth(root: Element): number {
+    const cell = root.querySelector('.td-orders__header .td-order__col--date') as HTMLElement | null
+    expect(cell, '缺少日期列表头').not.toBeNull()
+    return Number.parseFloat(cell!.style.width)
+  }
+
+  it('表头与数据行在同一个横向滚动容器内，x 轴由容器承担', async () => {
+    const wrapper = await mountLoaded()
+
+    const scroll = wrapper.find('[data-test="td-orders-grid-scroll"]')
+    expect(scroll.exists()).toBe(true)
+    const header = wrapper.find('.td-orders__header')
+    const firstRow = wrapper.find('.stub-row')
+    expect(header.exists()).toBe(true)
+    expect(firstRow.exists()).toBe(true)
+    // 表头与数据行同属一个滚动上下文（不是两个各自横滚的兄弟区）
+    expect(scroll.element.contains(header.element)).toBe(true)
+    expect(scroll.element.contains(firstRow.element)).toBe(true)
+    expect(wrapper.findAll('[data-test="td-orders-grid-scroll"]')).toHaveLength(1)
+
+    // jsdom 不注入 scoped 样式：横滚容器与内容宽度只做规则文本断言（同 DataView.spec.ts）
+    const scrollRule = styleRuleBody('.td-orders__scroll')
+    expect(scrollRule).toContain('overflow-x: auto')
+    expect(scrollRule).toContain('overflow-y: hidden')
+    const gridRule = styleRuleBody('.td-orders__grid')
+    expect(gridRule).toContain('width: max-content')
+    expect(gridRule).toContain('min-width: 100%')
+    wrapper.unmount()
+  })
+
+  it('每列有显式 px 宽度（表头与数据行逐列同宽）', async () => {
+    const wrapper = await mountLoaded()
+
+    const headers = wrapper.findAll('.td-orders__header .td-order__col--head')
+    const rowCells = wrapper
+      .find('.stub-row')
+      .findAll('.td-order__col')
+      .filter(cell => !cell.classes().includes('td-order__col--select'))
+    // COLUMNS 全量 14 列（行选择列没有列宽，不计入）
+    expect(headers).toHaveLength(14)
+    expect(rowCells).toHaveLength(14)
+
+    const widths = (cells: { element: Element }[]): string[] =>
+      cells.map(cell => (cell.element as HTMLElement).style.width)
+    for (const width of [...widths(headers), ...widths(rowCells)]) {
+      expect(width).toMatch(/^\d+px$/)
+    }
+    // 表头与数据行共用同一份 widthOf：逐列宽度必须相等，否则列错位
+    expect(widths(rowCells)).toEqual(widths(headers))
+    wrapper.unmount()
+  })
+
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+    const wrapper = await mountLoaded()
+    const startWidth = dateHeaderWidth(wrapper.element)
+    const resizer = wrapper.find('[data-test="td-orders-resize-date"]')
+    expect(resizer.exists()).toBe(true)
+
+    // 按下手柄（真实 MouseEvent：handler 读 clientX / button）
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    expect(dateHeaderWidth(wrapper.element)).toBe(startWidth + 60)
+    // 拖动中不写存储（mouseup 才落盘）
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      'trading-data:orders': { date: startWidth + 60 },
+    })
+    wrapper.unmount()
+
+    // 重挂载（= 刷新页面）：列宽来自持久化覆盖
+    const refreshed = await mountLoaded()
+    expect(dateHeaderWidth(refreshed.element)).toBe(startWidth + 60)
+
+    // 键盘 ArrowRight 微调 +16px 并立即持久化（拖拽的无障碍等价入口）
+    await refreshed.find('[data-test="td-orders-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(dateHeaderWidth(refreshed.element)).toBe(startWidth + 76)
+    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      'trading-data:orders': { date: startWidth + 76 },
+    })
+    refreshed.unmount()
   })
 })

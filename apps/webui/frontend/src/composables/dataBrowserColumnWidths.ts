@@ -1,27 +1,35 @@
-// 数据浏览器列宽（#734）：自适应默认宽度 / 用户拖拽覆盖 / 「表名 + 列名」localStorage 持久化。
+// 表格列宽公共实现（#734 数据查询页 → #793 交易数据页四个列表 tab）：
+// 自适应默认宽度 / 用户拖拽覆盖 / 「页面 + 列名」localStorage 持久化 / 重置。
 //
-// 为什么列宽必须是**显式共享值**而不是 CSS 自动布局：表头 / 过滤行 / 数据行是三个独立节点
-// （数据行由 RecycleScroller 虚拟渲染），三者要逐列对齐就必须共用同一份宽度。CSS 的
-// `table-layout: auto` 只在同一个 <table> 内生效，跨这三个节点无效；本票明确不引入表格库
-// （#734 AC8），因此列宽由本模块统一给出、三处模板消费同一个 `columnWidthStyle()`。
+// ## 为什么列宽必须是**显式共享值**而不是 CSS 自动布局
+// 表头与数据行是不同节点（数据行由 RecycleScroller 虚拟渲染），跨节点要对齐就必须共用同一份
+// 宽度。CSS 的 `table-layout: auto` 只在同一个 <table> 内生效，跨节点无效；本仓明确不引入
+// 表格库，因此列宽由本模块统一给出、模板各处消费同一个 `columnWidthStyle()`。
 //
-// 三条口径：
-// 1. **默认宽度自适应**：按列声明类型（`text` / `integer` / `real`）给基线宽度，再按表头
-//    文本（列名长度）与主键徽标放大，clamp 到 [MIN, MAX]。**不按行内容测量**：虚拟滚动翻页
-//    时可见行内容不断变化，按内容伸缩会让列宽在滚动中反复跳动（比省略号截断更难读）；
-//    默认值只保证「表头完整 + 常见值可读」，个别长值靠拖拽加宽（单元格已有 title 兜底）。
-// 2. **用户覆盖按「表名 + 列名」持久化**到 localStorage 的单个 JSON 键（`localStorage` 在
-//    刷新后仍在），因此换表/刷新页面各自的列宽互不串台（#734 AC5）。
-// 3. **重置列宽**只清当前表的覆盖、回到默认自适应（#734 AC6）；全局无覆盖时顺带删除
-//    存储键，避免 localStorage 里留一个空对象。
+// ## 两个消费方（同一份实现，不各写一套）
+// - 数据查询页（`views/DataView.vue`，#734）：页面标识 = 当前表名，列元数据 = DB 列名 / 列类型
+//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；
+// - 交易数据页四个列表 tab（`components/trading/*Tab.vue`，#793）：页面标识 = `trading-data:<tab>`，
+//   列元数据 = 列 key（持久化身份）/ 中文表头 / 列类型。
+// 两页的差异**只在列元数据形状**（`TableColumnWidthSpec`），拖拽 / 键盘 / 持久化 / 重置行为
+// 逐字相同；页面标识由调用方传入，两类页面互不串台。
 //
-// 容器无关：本模块不读 DOM、不依赖 store，输入是当前表名 ref，列元数据由调用点在
+// ## 三条口径
+// 1. **默认宽度自适应**：按列类型（`text` / `code` / `integer` / `real` / `date` / `time`）给
+//    基线宽度，再按表头文本宽度与主键徽标放大，clamp 到 [MIN, MAX]。**不按行内容测量**：虚拟滚动
+//    翻页时可见行内容不断变化，按内容伸缩会让列宽在滚动中反复跳动（比省略号截断更难读）；
+//    默认值只保证「表头完整 + 常见值可读」，个别长值靠拖拽加宽（调用方可给 title 兜底）。
+// 2. **用户覆盖按「页面 + 列名」持久化**到 localStorage 的单个 JSON 键，因此换表 / 换 tab / 刷新
+//    页面各自的列宽互不串台（#734 AC5、#793 AC）。
+// 3. **重置列宽**只清当前页面的覆盖、回到默认自适应；全局无覆盖时顺带删除存储键，
+//    避免 localStorage 里留一个空对象。
+//
+// 容器无关：本模块不读 DOM、不依赖 store，输入是当前页面标识 ref，列元数据由调用点在
 // `widthOf(column)` / `columnWidthStyle(column)` 里逐列传入；事件处理只改内存状态；
 // localStorage 通过参数注入，单元测试无需挂载组件。
 
 import type { CSSProperties, Ref } from 'vue'
 import { computed, ref } from 'vue'
-import type { DataBrowserColumn } from '@/types/dataBrowser'
 
 /** localStorage 键（带版本号：列宽口径变更时升版本，旧键自然失效，不做迁移） */
 export const COLUMN_WIDTHS_STORAGE_KEY = 'dztrader:data-browser:column-widths:v1'
@@ -33,20 +41,58 @@ export const COLUMN_MAX_WIDTH = 420
 /** 键盘微调步长（ArrowLeft / ArrowRight），无障碍等价入口 */
 export const COLUMN_WIDTH_STEP = 16
 
-/** 文本列基线宽度（合约代码 / 交易所 / 日期等常见值不截断） */
-const TEXT_BASE_WIDTH = 150
-/** 整数列基线宽度（数量、序号） */
-const INTEGER_BASE_WIDTH = 96
-/** 浮点列基线宽度（价格、步长、合约乘数） */
-const REAL_BASE_WIDTH = 112
+/**
+ * 列类型：决定默认基线宽度（**只影响默认值**，被拖拽覆盖后不再参与）。
+ *
+ * - `text`：自由文本（账户名 / 策略 ID 等可长可短的值）；
+ * - `code`：标识类短文本（合约代码、交易所、账户 ID）；
+ * - `integer`：整数（数量、编号）；
+ * - `real`：价格 / 金额（按后端精度格式化后的定长文本）；
+ * - `date`：`YYYY-MM-DD`（10 个 ASCII 字符）；
+ * - `time`：`HH:MM:SS`（8 个 ASCII 字符）。
+ *
+ * 后三种是**展示语义**类型（SQL 列类型里没有），由交易数据页的列定义声明；数据查询页只会
+ * 用到前三种（DB 列类型 `text` / `integer` / `real`）。
+ */
+export type ColumnWidthKind = 'text' | 'code' | 'integer' | 'real' | 'date' | 'time'
+
+/** 各列类型的基线宽度（短表头时的默认宽度） */
+const COLUMN_BASE_WIDTHS: Record<ColumnWidthKind, number> = {
+  text: 150,
+  code: 110,
+  real: 112,
+  integer: 96,
+  date: 104,
+  time: 88,
+}
+
 /** 表头字号（body-xs ≈ 12px）下 ASCII 字符宽度估算 */
 const HEADER_CHAR_WIDTH = 8
-/** 单元格左右留白（与 `.data-view__cell` 的布局一致：行内 spacing 由列宽承担） */
+/** 表头字号下全角字符（汉字 / 全角标点）宽度估算：12px 字面 + 1px 字距 */
+const HEADER_WIDE_CHAR_WIDTH = 13
+/** 单元格左右留白（由列宽承担） */
 const CELL_HORIZONTAL_PADDING = 24
 /** 主键徽标「主键」的额外宽度 */
 const PK_BADGE_WIDTH = 28
 
-/** 「表名 → 列名 → 宽度」的本地覆盖（只在用户拖拽/键盘微调后出现） */
+/**
+ * 列宽推导的输入：**与具体页面无关**的列元数据。
+ *
+ * `id` 是持久化身份（数据查询页 = DB 列名；交易数据页 = 列 key），`label` 是表头文本
+ * （参与默认宽度计算，保证长表头默认不截断）。
+ */
+export interface TableColumnWidthSpec {
+  /** 列身份 = 持久化的列名（页面内唯一） */
+  id: string
+  /** 表头文本（中文标签 / DB 列名） */
+  label: string
+  /** 列类型（决定基线宽度） */
+  kind: ColumnWidthKind
+  /** 主键徽标（只有数据查询页有；缺省 false） */
+  primaryKey?: boolean
+}
+
+/** 「页面 → 列名 → 宽度」的本地覆盖（只在用户拖拽/键盘微调后出现） */
 export type ColumnWidthOverrides = Record<string, Record<string, number>>
 
 /** localStorage 的最小读写接口（测试注入桩；默认用 window.localStorage） */
@@ -58,18 +104,25 @@ export function clampColumnWidth(value: number): number {
   return Math.round(Math.min(COLUMN_MAX_WIDTH, Math.max(COLUMN_MIN_WIDTH, value)))
 }
 
+/** 表头文本宽度估算：ASCII 按 8px、全角字符按 13px 累加（不测量 DOM） */
+function headerTextWidth(label: string): number {
+  let width = 0
+  for (const char of label) {
+    width += (char.codePointAt(0) ?? 0) > 0x7f ? HEADER_WIDE_CHAR_WIDTH : HEADER_CHAR_WIDTH
+  }
+  return width
+}
+
 /**
  * 默认（自适应）列宽：类型基线宽度与「表头文本 + 主键徽标」取大，再 clamp。
  *
- * 列类型来自列元数据（契约 rest §2.11.2 的 `type`），不按列名猜类型；列名长度参与计算
- * 保证长表头（如 `last_trade_date`）默认不截断。
+ * 列类型来自列元数据（不按列名猜类型）；表头长度参与计算保证长表头（如 `last_trade_date`）
+ * 默认不截断。全角字按两倍 ASCII 宽估算——中文表头（交易数据页）否则会被系统性低估。
  */
-export function autoColumnWidth(column: DataBrowserColumn): number {
-  const base = column.type === 'text'
-    ? TEXT_BASE_WIDTH
-    : column.type === 'integer' ? INTEGER_BASE_WIDTH : REAL_BASE_WIDTH
-  const headerWidth = column.name.length * HEADER_CHAR_WIDTH + CELL_HORIZONTAL_PADDING
-    + (column.primary_key ? PK_BADGE_WIDTH : 0)
+export function autoColumnWidth(column: TableColumnWidthSpec): number {
+  const base = COLUMN_BASE_WIDTHS[column.kind]
+  const headerWidth = headerTextWidth(column.label) + CELL_HORIZONTAL_PADDING
+    + (column.primaryKey ? PK_BADGE_WIDTH : 0)
   return clampColumnWidth(Math.max(base, headerWidth))
 }
 
@@ -105,14 +158,14 @@ export function loadColumnWidthOverrides(
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
   const overrides: ColumnWidthOverrides = {}
-  for (const [table, widths] of Object.entries(parsed as Record<string, unknown>)) {
+  for (const [page, widths] of Object.entries(parsed as Record<string, unknown>)) {
     if (typeof widths !== 'object' || widths === null || Array.isArray(widths)) continue
     const entry: Record<string, number> = {}
     for (const [column, width] of Object.entries(widths as Record<string, unknown>)) {
       if (typeof width !== 'number' || !Number.isFinite(width)) continue
       entry[column] = clampColumnWidth(width)
     }
-    if (Object.keys(entry).length > 0) overrides[table] = entry
+    if (Object.keys(entry).length > 0) overrides[page] = entry
   }
   return overrides
 }
@@ -134,16 +187,17 @@ export function saveColumnWidthOverrides(
   }
 }
 
-/** 组合式函数的输入：当前表名（来自 store）+ 可选的 localStorage 注入 */
-export interface DataBrowserColumnWidthsOptions {
-  tableName: Ref<string>
+/** 组合式函数的输入：当前页面标识（数据查询页 = 表名；交易数据页 = `trading-data:<tab>`） */
+export interface TableColumnWidthsOptions {
+  /** 页面标识：持久化的第一级键（页面之间互不串台） */
+  pageId: Ref<string>
   /** 可选注入（单测用）；缺省 = window.localStorage */
   storage?: ColumnWidthStorage | null
 }
 
 /** 拖拽会话：起点 X 与起点宽度（mousemove 只做差值，不累乘） */
 interface ResizeSession {
-  table: string
+  page: string
   column: string
   startX: number
   startWidth: number
@@ -156,7 +210,7 @@ interface ResizeSession {
  * 拖拽监听挂在 window 上（鼠标移出表头后仍跟手），鼠标抬起即解除；`dispose()` 由视图在
  * 组件卸载前调用，避免拉宽到一半离开页面留下全局监听。
  */
-export function useDataBrowserColumnWidths(options: DataBrowserColumnWidthsOptions) {
+export function useTableColumnWidths(options: TableColumnWidthsOptions) {
   const storage = options.storage === undefined ? defaultStorage() : options.storage
   const overrides = ref<ColumnWidthOverrides>(loadColumnWidthOverrides(storage))
   /** 是否正在拖拽（视图据此切换光标、禁掉文本选择） */
@@ -165,20 +219,20 @@ export function useDataBrowserColumnWidths(options: DataBrowserColumnWidthsOptio
   let session: ResizeSession | null = null
 
   /** 某列当前宽度：本地覆盖优先，否则默认自适应 */
-  function widthOf(column: DataBrowserColumn): number {
-    const saved = overrides.value[options.tableName.value]?.[column.name]
+  function widthOf(column: TableColumnWidthSpec): number {
+    const saved = overrides.value[options.pageId.value]?.[column.id]
     return saved === undefined ? autoColumnWidth(column) : clampColumnWidth(saved)
   }
 
-  /** 列宽 style：模板三处（表头 / 过滤行 / 数据行）共用，避免各拼一次 `...px` */
-  function columnWidthStyle(column: DataBrowserColumn): CSSProperties {
+  /** 列宽 style：模板各处（表头 / 数据行）共用，避免各拼一次 `...px` */
+  function columnWidthStyle(column: TableColumnWidthSpec): CSSProperties {
     return { width: `${widthOf(column)}px` }
   }
 
-  /** 当前表是否有本地覆盖（「重置列宽」按钮的禁用依据） */
+  /** 当前页面是否有本地覆盖（「重置列宽」按钮的禁用依据） */
   const hasOverrides = computed<boolean>(() => {
-    const table = options.tableName.value
-    return Object.keys(overrides.value[table] ?? {}).length > 0
+    const page = options.pageId.value
+    return Object.keys(overrides.value[page] ?? {}).length > 0
   })
 
   function persist(): void {
@@ -186,27 +240,27 @@ export function useDataBrowserColumnWidths(options: DataBrowserColumnWidthsOptio
   }
 
   /** 写一列的覆盖（只在内存里；持久化由 persist 在事件结束时做） */
-  function applyWidth(table: string, column: string, width: number): void {
+  function applyWidth(page: string, column: string, width: number): void {
     overrides.value = {
       ...overrides.value,
-      [table]: { ...(overrides.value[table] ?? {}), [column]: clampColumnWidth(width) },
+      [page]: { ...(overrides.value[page] ?? {}), [column]: clampColumnWidth(width) },
     }
   }
 
   function handleMouseMove(event: MouseEvent): void {
     if (session === null) return
     event.preventDefault()
-    applyWidth(session.table, session.column, session.startWidth + (event.clientX - session.startX))
+    applyWidth(session.page, session.column, session.startWidth + (event.clientX - session.startX))
   }
 
   function handleMouseUp(): void {
     if (session === null) return
-    const { table, column } = session
+    const { page, column } = session
     session = null
     isResizing.value = false
     removeWindowListeners()
     // 纯点击（没有移动）且该列原本无覆盖时不落存储：避免留下一条等于默认值的记录
-    if (overrides.value[table]?.[column] !== undefined) persist()
+    if (overrides.value[page]?.[column] !== undefined) persist()
   }
 
   function addWindowListeners(): void {
@@ -220,13 +274,13 @@ export function useDataBrowserColumnWidths(options: DataBrowserColumnWidthsOptio
   }
 
   /** 表头列边界按下：开始拖拽（`preventDefault` 防止拖选文本，`stopPropagation` 防止触发表头排序） */
-  function startResize(event: MouseEvent, column: DataBrowserColumn): void {
+  function startResize(event: MouseEvent, column: TableColumnWidthSpec): void {
     if (event.button !== 0) return
     event.preventDefault()
     event.stopPropagation()
     session = {
-      table: options.tableName.value,
-      column: column.name,
+      page: options.pageId.value,
+      column: column.id,
       startX: event.clientX,
       startWidth: widthOf(column),
     }
@@ -238,23 +292,23 @@ export function useDataBrowserColumnWidths(options: DataBrowserColumnWidthsOptio
    * 键盘微调：ArrowLeft 收窄 / ArrowRight 加宽（拖拽的无障碍等价入口）。
    * 只处理这两个键，其余键返回 false 表示未消费（由调用点决定是否继续处理）。
    */
-  function nudgeWidth(event: KeyboardEvent, column: DataBrowserColumn): boolean {
+  function nudgeWidth(event: KeyboardEvent, column: TableColumnWidthSpec): boolean {
     const delta = event.key === 'ArrowLeft'
       ? -COLUMN_WIDTH_STEP
       : event.key === 'ArrowRight' ? COLUMN_WIDTH_STEP : 0
     if (delta === 0) return false
     event.preventDefault()
-    applyWidth(options.tableName.value, column.name, widthOf(column) + delta)
+    applyWidth(options.pageId.value, column.id, widthOf(column) + delta)
     persist()
     return true
   }
 
-  /** 重置当前表的列宽覆盖：回到默认自适应并立即持久化（#734 AC6） */
+  /** 重置当前页面的列宽覆盖：回到默认自适应并立即持久化（#734 AC6） */
   function resetColumnWidths(): void {
-    const table = options.tableName.value
-    if (overrides.value[table] === undefined) return
+    const page = options.pageId.value
+    if (overrides.value[page] === undefined) return
     const next = { ...overrides.value }
-    delete next[table]
+    delete next[page]
     overrides.value = next
     persist()
   }
