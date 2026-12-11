@@ -60,3 +60,7 @@ Accepted（2026-12-09，设计会话；用户逐条拍板）
 - [ADR 0060](0060-ui-notification-delivery-and-dedup.md)：UI 通知的产生、分级与去重
 - [ADR 0061](0061-notify-dedup-cooldown-default.md) / [ADR 0064](0064-notify-dedup-single-time-threshold.md)：折叠冷却
 - [ADR 0063](0063-toast-persistent-quota.md)：toast 常驻配额
+
+## Amend (#792)
+
+**决策 6 的「合约查询收口发一条」收窄为「只在账户勾选『写入合约字典』（`sync_instruments == true`）时发」**（#786 根因三 / #792）：默认关闭该开关的账户既不落库，这条「账户 X 查询到 N 个合约」也没有信息量——#786 正文记录实测该通知累计 17468 条。门控只决定**推不推**，文案本身不变（仍只报查询条数、不承诺「已写入」，ADR 0071 决策 5）；网关日志里的 `td instruments loaded` 仍是完整事件记录（不受该门控影响）。决策 6 的其余内容（业务事件可进消息中心、INFO + `popup=false`、默认不打扰）不变。

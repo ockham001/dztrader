@@ -72,9 +72,6 @@ protected:
     /// 持仓/资金实时列表的账户范围来源。默认 nullptr = 未装配 → 历史端点降级
     /// no_gateway_snapshot、持仓/资金范围回退在线集合）。
     std::shared_ptr<TdAccountRegistry> registry_;
-    /// 进程镜像（#792：仪表盘账户范围与「已注册交易网关进程」求交用；nullptr = 未装配 →
-    /// 范围只取注册表条目）。
-    std::shared_ptr<ProcessMirror> process_mirror_;
     /// 细状态领域服务 + 镜像（合规统计端点 §2.9.14 的数据源）。
     MirrorStore mirror_;
     std::shared_ptr<TdStatusDomainService> status_domain_;
@@ -104,7 +101,6 @@ protected:
 
     void TearDown() override {
         ctrl_.reset();
-        process_mirror_.reset();
         registry_.reset();
         status_domain_.reset();
         trading_accounts_query_.reset();
@@ -238,10 +234,9 @@ protected:
     /// 装配账户注册表（历史 accounts 端点用例 + #792 持仓/资金范围用例），并重建 ctrl。
     ///
     /// @param accounts 注册表条目：按条目自带的 `gateway` 分组后**整组** reconcile
-    ///        （注册表是「按网关整组覆盖」的配置投影，不能逐账户拼）
-    /// @param process_mirror 进程镜像（nullptr = 未装配 → 仪表盘范围不做网关进程求交）
-    void wire_registry(std::vector<TdAccountRegistryEntry> accounts,
-                       std::shared_ptr<ProcessMirror> process_mirror = nullptr) {
+    ///        （注册表是「按网关整组覆盖」的配置投影，不能逐账户拼）。#792 起持仓/资金读
+    ///        它的（已被 `main` 按已注册网关 prune 的）投影作为实时范围。
+    void wire_registry(std::vector<TdAccountRegistryEntry> accounts) {
         registry_ = std::make_shared<TdAccountRegistry>();
         registry_->note_config_frame_received();
         std::map<std::string, std::vector<TdAccountRegistryEntry>> by_gateway;
@@ -251,22 +246,8 @@ protected:
         for (auto& [gateway, rows] : by_gateway) {
             ASSERT_TRUE(registry_->reconcile_gateway(gateway, rows)) << gateway;
         }
-        process_mirror_ = std::move(process_mirror);
         ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
-                                         trading_accounts_query_, registry_, process_mirror_);
-    }
-
-    /// 构造进程镜像，`registered_gateways` 出现在 `RTN_PROCESS_CONFIG` 全量镜像里 →
-    /// 视为**已注册**交易网关进程（#792 求交只看注册，不看 state 是否 Running）。
-    std::shared_ptr<ProcessMirror> make_process_mirror(
-        const std::vector<std::string>& registered_gateways) {
-        auto mirror = std::make_shared<ProcessMirror>(mirror_);
-        nlohmann::json configs = nlohmann::json::object();
-        for (const std::string& gateway : registered_gateways) {
-            configs[gateway] = nlohmann::json::object();
-        }
-        mirror->update_process_configs(configs);
-        return mirror;
+                                         trading_accounts_query_, registry_);
     }
 
     /// `GET /api/td/history/days`（真 handler 直调）。
@@ -830,21 +811,23 @@ TEST_F(TdDataControllerTest, PositionsIncludeDashboardScopeAccountsEvenWhenOffli
     EXPECT_EQ(body["online_accounts"], nlohmann::json::array({"ACC1"}));
 }
 
-TEST_F(TdDataControllerTest, PositionsScopeIntersectsRegisteredGatewayProcesses) {
+TEST_F(TdDataControllerTest, PositionsScopeUsesPrunedRegistryProjection) {
     create_db();
-    // 两个账户都在注册表里，但只有 dztd_ctp 进程已注册 → dztd_tts 的账户被求交剔除
-    // （#792：范围 = 注册表 ∪ 配置镜像 ∩ 已注册交易网关进程，不看是否 Running）。
+    // #792 的范围 = 账户注册表投影（∪ 配置镜像），「与已注册交易网关进程求交」由 `main` 在
+    // RTN_PROCESS_CONFIG 全量帧到达时 prune 注册表完成（契约 td-config §5）——端点只读投影，
+    // 不在请求路径上重做求交。这里直接模拟 main 的 prune：dztd_tts 被移除后其账户消失。
     insert_position("ACC1", "rb2601", 2, 1);
     insert_position("ACC2", "rb2610", 3, 2);
     // 故意不让任何账户 Ready：证明范围不是在线集合（在线集合为空 → 若用旧口径 items 为空）。
     wire_registry(
         {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "", .enabled = true},
-         {.account_id = "ACC2", .gateway = "dztd_tts", .account_name = "", .enabled = true}},
-        make_process_mirror({"dztd_ctp"}));
+         {.account_id = "ACC2", .gateway = "dztd_tts", .account_name = "", .enabled = true}});
+    // 移除 dztd_tts：`main` 的 prune 只保留仍在 RTN_PROCESS_CONFIG 里的 dztd_* 网关。
+    registry_->prune_gateways_not_in({"dztd_ctp"});
 
     const auto body = body_of(invoke_positions());
     EXPECT_TRUE(body["available"].get<bool>());
-    ASSERT_EQ(body["items"].size(), 1U) << "only accounts of registered gateways are in scope";
+    ASSERT_EQ(body["items"].size(), 1U) << "pruned gateway accounts leave the realtime scope";
     EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC1");
     EXPECT_TRUE(body["online_accounts"].empty());
 }
@@ -857,9 +840,8 @@ TEST_F(TdDataControllerTest, PositionsFallBackToOnlineAccountsWhenRegistryUnavai
     insert_position("ACC2", "rb2610", 3, 2);
     ready("ACC1", day_epoch(2026, 10, 9));
     registry_ = std::make_shared<TdAccountRegistry>();  // available() == false
-    process_mirror_ = make_process_mirror({"dztd_ctp"});
     ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
-                                     trading_accounts_query_, registry_, process_mirror_);
+                                     trading_accounts_query_, registry_);
 
     const auto body = body_of(invoke_positions());
     EXPECT_TRUE(body["available"].get<bool>());

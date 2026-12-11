@@ -243,25 +243,22 @@ std::vector<std::string> TdCtrl::dashboard_account_scope() const {
     // #792 / ADR 0079 Amend：持仓/资金的实时账户范围 = 交易账户页的账户范围
     // （账户注册表 ∪ 各网关配置镜像，再与已注册的交易网关进程求交）。不看启用状态、不看
     // 会话状态、不看进程是否运行——已登出 / 网关进程未运行的账户照样在范围内。
+    //
+    // 求交**不在请求路径上重做**：`main` 在 `RTN_PROCESS_CONFIG` 全量帧到达时已把注册表
+    // 投影 `prune_gateways_not_in(dztd_*)`（契约 td-config §5），端点读到的投影就是求交后的
+    // 结果。两处各判一次「网关是否已注册」= 同一事实两份定义（AGENTS §三.4），且两份的来源
+    // （进程配置全量 map vs 进程镜像条目）在启动窗口里会给出不同答案。
     if (registry_ == nullptr || !registry_->available()) {
         // 降级窗口：注册表不可信时空投影不能宣告「没有账户」（与交易账户页降级口径一致），
         // 回退在线（Ready）集合。信封 online_accounts 与委托/成交/统计仍走在线口径。
         return domain_->online_accounts();
     }
-    // 注册表条目按 account_id 升序（`entries()` 保证），求交后顺序保持、无重复。
-    const std::vector<TdAccountRegistryEntry> entries = registry_->entries();
-    std::vector<std::string> scope;
-    scope.reserve(entries.size());
-    for (const TdAccountRegistryEntry& entry : entries) {
-        // 进程镜像未装配时不做求交；已装配时「网关已注册」= 有 config 或 status 记录，
-        // **不看 state 是否 Running**（进程刚起/刚停的窗口里账户仍属于仪表盘范围）。
-        if (process_mirror_ == nullptr ||
-            process_mirror_->get_process_config(entry.gateway).has_value() ||
-            process_mirror_->get_status(entry.gateway).has_value()) {
-            scope.push_back(entry.account_id);
-        }
-    }
-    return scope;
+    // entries() 按 account_id 升序（契约 rest §2.9.9）→ 结果有序、无重复。
+    // 已知限制：启动窗口里注册表可能先从 platform.db 恢复出「已移除网关」的条目，首个
+    // `RTN_PROCESS_CONFIG` 全量帧 prune 并广播 `data_changed{td}` 后收敛（ADR 0079 Amend）；
+    // 该窗口内交易账户页仍在等进程配置快照（展示加载态），因此不出现「一页有账户、一页没有」
+    // 的稳态分歧。
+    return registry_->account_ids();
 }
 
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,

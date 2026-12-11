@@ -81,12 +81,12 @@ public:
     /// @param positions 持仓列表只读查询
     /// @param trading_accounts 资金列表只读查询（不分页，契约 rest §2.9.2）
     /// @param registry 账户注册表（写端点的网关/账户解析与账户在线守卫；**同时是持仓/资金
-    ///        实时列表的账户范围来源之一**——#792 起与进程镜像求交得到仪表盘账户范围，
-    ///        与交易账户页同源）。nullptr = 未装配 → 该范围回退到在线（Ready）集合（与
-    ///        注册表不可用时同一降级口径）
-    /// @param process_mirror 进程镜像（写端点预检：网关是否已注册且 Running；持仓/资金
-    ///        范围求交：网关是否已注册——**不看 state 是否 Running**，#792）。nullptr =
-    ///        未装配 → 范围只取注册表条目，不做进程求交
+    ///        实时列表的账户范围来源**——#792 起读它的（已被 `main` 按已注册网关 prune 的）
+    ///        投影，与交易账户页同源）。nullptr = 未装配 → 该范围回退到在线（Ready）集合
+    ///        （与注册表不可用时同一降级口径）
+    /// @param process_mirror 进程镜像（写端点预检：网关是否已注册且 Running；**不参与**
+    ///        持仓/资金的范围判定——网关移除时由 `main` prune 注册表投影，见
+    ///        {@link dashboard_account_scope}）。nullptr = 未装配 → 写端点预检降级
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
@@ -287,16 +287,15 @@ private:
     /// **持仓/资金实时列表账户范围的唯一决定点**（#792 / ADR 0079 Amend：与交易账户页
     /// 完全同源）。
     ///
-    /// 口径 = 账户注册表 ∪ 各网关配置镜像（`TdAccountRegistry::entries()`——由
-    /// `TdConfigDomainService` 按 `RTN_TD_CONFIG` 整网关 reconcile，`main` 在
-    /// `RTN_PROCESS_CONFIG` 到达时 `prune_gateways_not_in(dztd_*)`），再与**已注册的交易
-    /// 网关进程**求交（`ProcessMirror` 里存在 config 或 status 即算已注册；**不看 state
-    /// 是否 Running**）。不看启用状态、不看会话状态、不看进程是否运行——已登出 / 网关进程
-    /// 未运行的账户照样在范围内。
+    /// 口径 = 账户注册表 ∪ 各网关配置镜像，再与**已注册的交易网关进程**求交——三者由注册表
+    /// 投影一次给出：`TdConfigDomainService` 按 `RTN_TD_CONFIG` 整网关 reconcile，
+    /// `main` 在 `RTN_PROCESS_CONFIG` 到达时 `prune_gateways_not_in(dztd_*)`（存在即可，
+    /// **不看 state 是否 Running**）。端点只读该投影，**不在请求路径上重做求交**（同一事实
+    /// 两份定义；两份来源在启动窗口里会给出不同答案）。不看启用状态、不看会话状态、不看进程
+    /// 是否运行——已登出 / 网关进程未运行的账户照样在范围内。
     ///
     /// 注册表不可用（未装配 / 未收到配置帧且启动恢复为空）→ 回退在线（Ready）集合：不拿
-    /// 不可信的空投影宣告「没有账户」，与交易账户页的降级口径一致。进程镜像未装配时不做
-    /// 求交（只取注册表条目）；两者都未装配时等同回退在线集合。
+    /// 不可信的空投影宣告「没有账户」，与交易账户页的降级口径一致。
     ///
     /// @return account_id 升序（`entries()` 本身有序 → 结果有序、无重复）
     [[nodiscard]] std::vector<std::string> dashboard_account_scope() const;
@@ -330,9 +329,9 @@ private:
     std::shared_ptr<TdTradesQuery> trades_;
     std::shared_ptr<TdPositionsQuery> positions_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_;
-    /// 账户注册表：写端点预检 + **持仓/资金实时范围来源之一**（{@link dashboard_account_scope}）。
+    /// 账户注册表：写端点预检 + **持仓/资金实时范围来源**（{@link dashboard_account_scope}）。
     std::shared_ptr<TdAccountRegistry> registry_;
-    /// 进程镜像：写端点 Running 预检 + 持仓/资金范围求交（只看网关是否已注册，不看 state）。
+    /// 进程镜像：写端点 Running 预检（不参与持仓/资金范围判定）。
     std::shared_ptr<ProcessMirror> process_mirror_;
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<shm::OrderIdMeta> order_id_meta_;
