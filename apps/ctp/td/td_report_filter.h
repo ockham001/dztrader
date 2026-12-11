@@ -178,8 +178,8 @@ public:
     ///
     /// **不按来源（`is_external`）过滤**（#788）：撤单能力只看有没有撤单定位信息，而那是
     /// 会话层（`OrderRefMap` / `CancelContext`）的事实、不是本层的判定；外部单同样进范围，
-    /// 由调用方按定位上下文分类（有定位 → accepted / failed；没有定位 → failed，绝不像
-    /// 「已结束」那样静默跳过）。
+    /// 由调用方按定位上下文分类（有定位 → accepted / failed；没有定位且无法证明已全部终态
+    /// → failed，绝不像「已结束」那样静默跳过；已确认终态的仍归 `skipped`）。
     ///
     /// @param trading_day 交易日（`DzDate` 距纪元天数）
     /// @param instrument_id 合约过滤；空串 = 不过滤（该账户全部合约）

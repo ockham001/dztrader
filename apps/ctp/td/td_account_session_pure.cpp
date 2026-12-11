@@ -159,7 +159,7 @@ void OrderRefMap::insert_cancel_context(DzOrderId order_id, const CancelContext&
 void OrderRefMap::update_cancel_context(DzOrderId order_id, const CancelContext& from_report) {
     auto it = id_to_ctx_.find(order_id);
     if (it == id_to_ctx_.end()) {
-        return;  // 未找到, 忽略 (外部订单无 ctx)
+        return;  // 未找到, 忽略 (该 leg 未登记；外部单首条回报由 insert_cancel_context 登记)
     }
     // 按回报的 OrderRef 定位 leg：多 leg 父单下，别的 leg 的上下文不得被这条回报改写。
     const std::string key = normalize_order_ref(from_report.order_ref);

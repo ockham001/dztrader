@@ -606,8 +606,9 @@ std::vector<int64_t> ReportFilter::parents_in_batch_cancel_scope(
         }
         // **不按来源筛**（#788）：撤单能力只看有没有撤单定位信息，而那是会话层（`OrderRefMap`）
         // 的事实、不是本层的判定。外部单同样进范围，由调用方按定位上下文分类：有定位 →
-        // accepted / failed；没有定位 → failed（而不是静默跳过——「不是本平台下的单」不等于
-        // 「已结束，无需撤」）。见 `td_account_session.cpp` 的 `cancel_orders_batch`。
+        // accepted / failed；没有定位且无法证明已全部终态 → failed（而不是静默跳过——「不是本
+        // 平台下的单」不等于「已结束，无需撤」）；已确认终态的仍归 skipped。
+        // 见 `td_account_session.cpp` 的 `cancel_orders_batch`。
         // **不在这里按终态筛**（#586 审查收敛）：终态父单留在范围里，由调用方分类成
         // `skipped`——否则「已跳过 m 笔」永远是 0，而留证物要求的正是这对数字。
         // 空 legs 的父单（本地拒单 / 报单未发出就失败）也一并收：调用方按 candidates==0

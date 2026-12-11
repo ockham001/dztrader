@@ -18,6 +18,7 @@
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/instruments.h>
+#include <dztrader/order_status.h>
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/risk_reject.h>
 #include <dztrader/platform/td_account_ops.h>
@@ -1945,6 +1946,20 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
     // C4: 反向查找该父单**全部 leg** 的撤单定位上下文 (下单 / 柜台回报 / 登录日装载三个来源).
     const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
     if (contexts == nullptr) {
+        // #788: 没有定位上下文**不等于**失败 —— 先看重放过滤器里的父单聚合状态：已终态的
+        // 父单确实没有可撤的东西（典型：本地拒单从未发出，重启后无定位字段可重建），按
+        // 「全部 leg 已终态」归 `skipped`；只有无法证明已结束（无终态行 / 仍有未终态 leg）
+        // 才归 `context_missing` → 批量 `failed`（一条都没尝试，不能报「已结束，无需撤」）。
+        if (report_filter_ != nullptr) {
+            if (const OrderRecord* parent = report_filter_->find_order(order_id);
+                parent != nullptr && is_terminal_order_status(parent->base.status)) {
+                SPDLOG_INFO(
+                    "td cancel_order has no locator but parent terminal | account={} order_id={} "
+                    "status={}",
+                    account_id_, order_id, static_cast<int>(parent->base.status));
+                return result;  // candidates == 0 → 调用方归 skipped
+            }
+        }
         SPDLOG_WARN("td cancel_order rejected: order_id not found | account={} order_id={}",
                     account_id_, order_id);
         result.context_missing = true;
@@ -1953,9 +1968,9 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
     // 候选 leg = 该父单**未终态** leg（#583 / ADR 0067 决策 5）：撤单 = 逐 leg 各发一次请求。
     // 已终态 leg 跳过是正常路径（用户点撤单时该 leg 已成交/已撤），不占柜台撤单流控。
     //
-    // 终态事实在重放过滤器里（leg 槽的状态唯一真相源）；过滤器没有该父单时（外部单 / 基准
-    // 尚未建立）拿不到终态，退化为对已登记上下文全集保守尝试 —— 宁可让柜台回一次「已结束」
-    // 也不要因为缺状态信息直接拒绝撤单。
+    // 终态事实在重放过滤器里（leg 槽的状态唯一真相源）；过滤器没有该父单时（本日基准尚未
+    // 建立 / 父单不在基准里）拿不到终态，退化为对已登记上下文全集保守尝试 —— 宁可让柜台回
+    // 一次「已结束」也不要因为缺状态信息直接拒绝撤单。
     std::vector<std::string> leg_refs;
     bool status_known = false;
     if (report_filter_) {

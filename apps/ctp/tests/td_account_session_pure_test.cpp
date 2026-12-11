@@ -342,7 +342,7 @@ TEST(OrderRefMapTest, UpdateCancelContextEmptyFieldsIgnored) {
 }
 
 TEST(OrderRefMapTest, UpdateCancelContextMissingLegIgnored) {
-    // 未 insert 的 leg（外部单 / 数据面不一致）: update 应 no-op 且不凭空造出条目
+    // 未 insert 的 leg（数据面不一致 / 该 leg 尚未登记）: update 应 no-op 且不凭空造出条目
     OrderRefMap m;
     m.insert_cancel_context(100, CancelContext{.order_ref = "000000000001"});
     m.update_cancel_context(100,
@@ -354,7 +354,7 @@ TEST(OrderRefMapTest, UpdateCancelContextMissingLegIgnored) {
 
 TEST(OrderRefMapTest, UpdateCancelContextNotFoundIgnored) {
     OrderRefMap m;
-    // 未 insert 的 order_id (外部单), update 应 no-op 且不凭空造出条目
+    // 未 insert 的 order_id（回报先于首条委托、或该父单未登记）, update 应 no-op 且不凭空造出条目
     CancelContext from_report{
         .order_ref = "000000000001", .order_sys_id = "123456", .front_id = 5, .session_id = 1234};
     m.update_cancel_context(999, from_report);

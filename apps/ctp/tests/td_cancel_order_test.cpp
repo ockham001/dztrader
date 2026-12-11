@@ -952,6 +952,27 @@ TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) 
     EXPECT_TRUE(sent_.empty()) << "no half-filled cancel request may be sent";
 }
 
+TEST_F(TdCancelOrderTest, BatchCancelSkipsTerminalParentWithoutLocator) {
+    // #788 回归：没有定位上下文**不等于**失败。本地拒单行（从未发出、无 order_ref /
+    // OrderSysID）在重启后不可重建定位，但重放过滤器里有它的终态聚合行——批量撤单必须归
+    // `skipped`（「确实没有可撤的东西」），而不是 `failed`（会让用户去排查一件不存在的事，
+    // 也违反契约 td-order「批量撤单」的 `skipped` 判据「本地拒单从未发出」）。
+    insert_day_order(/*order_id=*/403, /*order_ref=*/"", /*order_sys_id=*/"",
+                     nlohmann::json::object(), /*status=*/DZ_ORDER_REJECTED, /*volume=*/1);
+    load_day_for_restart();
+    sent_.clear();
+
+    const auto counts = session_->cancel_orders_batch("");
+
+    EXPECT_TRUE(counts.executed);
+    EXPECT_EQ(counts.matched, 1) << "the terminal parent is still a batch-scope candidate";
+    EXPECT_EQ(counts.accepted, 0);
+    EXPECT_EQ(counts.skipped, 1) << "terminal without locator is 'nothing to cancel'";
+    EXPECT_EQ(counts.failed, 0);
+    EXPECT_EQ(counts.leg_failed, 0);
+    EXPECT_TRUE(sent_.empty());
+}
+
 TEST_F(TdCancelOrderTest, BatchCancelWhenNotReadyReportsNotExecuted) {
     // **「没执行」与「匹配到 0 笔」必须是两件事**（契约 td-order「批量撤单」校验表）：
     // 未就绪时一条都没尝试，`executed == false` 让调用方回 `error_id != 0`，而不是报
@@ -1027,7 +1048,8 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     // #788: 重启后登录日装载把**带定位字段的外部单**也重建进映射（本票唯一的行为变化）。
     // 因此它的重放回报走「本地单」分支、瞬态 `is_external` 翻 0 —— 可观察结果必须不变：
     // 重放被去重基准吞掉（不推帧 / 不落库 / 不分配 seq），库内归属仍是 `/external`。
-    // 这是决策 6 接受的形态：`is_external` 不参与任何能力判定（#789 删除该字段）。
+    // 这是本票故意接受的形态（#786 Implementation Decisions 第一层：`is_external` 不参与
+    // 任何能力判据，`is_external` 字段本身由 #789 删除）。
     insert_day_order(/*order_id=*/501, "000000000501", "    900501",
                      /*extra_ext=*/{{kOrderExtUpdateTime, kReportEpoch}},
                      /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,

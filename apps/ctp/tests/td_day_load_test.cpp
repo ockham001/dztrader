@@ -986,6 +986,36 @@ TEST_F(TdDayLoadTest, RebuildRestoresExternalMultiLegCancelLocators) {
     EXPECT_EQ(*strategy, DZ_STRATEGY_ID_EXTERNAL);
 }
 
+TEST_F(TdDayLoadTest, RebuildSkipsLegWithoutLocatorContext) {
+    // #788: 行级判据（任一 leg 有定位字段即重建）通过后，逐 leg 仍要守「两个定位键都空
+    // 就不建空上下文」——空上下文撤不掉，却会让批量撤单把「上下文存在」误读成「可撤」。
+    {
+        auto db = open_rw();
+        nlohmann::json ext = nlohmann::json::object();
+        ext[kOrderExtOrderSysId] = "    900801";
+        ext[kOrderExtLegs] = nlohmann::json::array(
+            {make_leg_ext("000000000801", "    900801", DZ_POSITION_EFFECT_OPEN,
+                          DZ_ORDER_NOT_TRADED, 1, 0),
+             // 第二条 leg 没有任何柜台坐标（写端损坏 / 混版残留的形态）。
+             make_leg_ext("", "", DZ_POSITION_EFFECT_OPEN, DZ_ORDER_NOT_TRADED, 1, 0)});
+        insert_order(db, "acc1", "20260901", 801, "000000000801", 10, DZ_ORDER_NOT_TRADED, 0, 0,
+                     1720000100, DZ_DIRECTION_LONG, ext);
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 1u);
+    ASSERT_EQ(day.orders[0].legs.size(), 2u);
+
+    OrderRefMap map;
+    rebuild_order_mappings(map, day.orders);
+
+    const std::vector<CancelContext>* contexts = map.find_cancel_contexts(801);
+    ASSERT_NE(contexts, nullptr);
+    ASSERT_EQ(contexts->size(), 1u) << "the locator-less leg must not register an empty context";
+    EXPECT_EQ((*contexts)[0].order_ref, "000000000801");
+    EXPECT_EQ((*contexts)[0].order_sys_id, "    900801");
+}
+
 TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {
     // 数组缺主 leg（写端损坏 / 混版残留）：单值键仍必须建出映射与撤单上下文 —— 否则主 leg
     // 撤不掉，且 CTP 重放它会因映射缺失被当成外部单。
