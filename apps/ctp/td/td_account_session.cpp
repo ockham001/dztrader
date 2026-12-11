@@ -1268,6 +1268,11 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             rpt.base.order_id = order_id_meta_.generate();
             rpt.is_external = 1;
             order_ref_map_.insert_by_order_ref(f.order.OrderRef, rpt.base.order_id);
+            // 外部单判定只在**首条**回报（映射未命中）成立：本单后续回报会命中上面分支、
+            // is_external 变成 0（映射只登记索引，不登记策略归属）。这不影响可观察结果——
+            // 推帧/落库的是父单聚合行，其归属在首条回报经 `accept_leg_report` 播种时已归一为
+            // `/external`。成交侧的判定口径不同（映射里有没有策略名，见 `on_rtn_trade`）：
+            // 成交的 OrderRef 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
         }
         // OrderSysID 非空时建立反向映射 (供外部订单识别)
         if (f.order.OrderSysID[0] != '\0') {
@@ -1330,6 +1335,17 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         // 落库的, 不构成「私有流非投资者级」的证据.
         if (rpt.is_external) {
             check_replay_external_order(rpt);
+        }
+
+        // 归属归一（#787）：外部单的 `strategy_id` 在**帧构造时**就写成保留值 `/external`，
+        // 使推帧与落库第一次取同一个值。此前只有落库路径（bind_order）归一：WS 增量是空串、
+        // REST 基线（读库）有值，来源列要刷新页面才正确。落库侧调用同一函数，因此是幂等的；
+        // 本地单（策略 / 手工 / 同步）回填到的归属值逐字不变（只对「外部单 + 空归属」生效）。
+        // 位置在重放过滤器之后：本归一不参与去重判据，也不改外部单识别（is_external）。
+        {
+            const std::string normalized_strategy =
+                normalize_external_strategy_id(rpt.base.strategy_id, rpt.is_external != 0);
+            copy_string(rpt.base.strategy_id, normalized_strategy.c_str(), true);
         }
 
         // ③ 转发: 分配 seq -> 更新基准（含父单聚合）-> 排队推帧 -> 落库。
@@ -1430,12 +1446,26 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
 
         // 通过 OrderRef 反查 DzOrderId, 填到 base.order_id
         const DzOrderId* local = order_ref_map_.find_by_order_ref(f.trade.OrderRef);
+        const std::string* strategy = nullptr;
         if (local != nullptr) {
             rpt.base.order_id = *local;
             // 本地单: 回填 strategy_id (策略 SDK 按 strategy_id 定向过滤回报)
-            if (const std::string* sid = order_ref_map_.find_strategy(*local)) {
-                copy_string(rpt.base.strategy_id, sid->c_str(), true);
-            }
+            strategy = order_ref_map_.find_strategy(*local);
+        }
+        if (strategy != nullptr) {
+            copy_string(rpt.base.strategy_id, strategy->c_str(), true);
+        }
+
+        // 归属归一（#787）：与委托同一函数、同一时机——帧与落库第一次取同一个值。
+        // 外部单判据 = 映射里查不到策略名：本地单在 place_order / 登录日装载**必登记**策略名，
+        // 而外部单的 `order_ref` 在首条委托回报后也进映射（所以不能只看映射未命中断定外部）。
+        // 成交落库路径此前从未归一——外部单成交在库里永久空串、刷新也救不回来；bind_trade
+        // 调用同一函数，因此落库侧是幂等的。本地单回填到的归属值逐字不变。
+        rpt.is_external = (strategy == nullptr) ? 1 : 0;
+        {
+            const std::string normalized_strategy =
+                normalize_external_strategy_id(rpt.base.strategy_id, rpt.is_external != 0);
+            copy_string(rpt.base.strategy_id, normalized_strategy.c_str(), true);
         }
 
         // 重放过滤器: 成交键 (trading_day, trade_id) 存在性去重 (spec §4.1).

@@ -134,6 +134,10 @@ protected:
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
     std::unique_ptr<AccountSession> session_;
+    /// 登录日装载（生产 `load_trading_day_baseline`）用的只读库连接，生命周期覆盖整个用例。
+    /// 装载后 `report_filter_` 才就位——外部单回报的帧归一必须走生产转发路径，不能只测
+    /// 「没有过滤器」的兜底分支。
+    std::unique_ptr<SQLite::Database> read_db_;
 
     /// notify_ui 收到的通知（校验 level 与 popup）。
     struct Notification {
@@ -201,6 +205,7 @@ protected:
 
     void TearDown() override {
         reader_.reset();
+        read_db_.reset();
         session_.reset();
         writers_.stop();
         queue_.reset();
@@ -240,6 +245,16 @@ protected:
     void flush_persist() {
         const uint64_t token = writers_.trade().enqueue_flush_signal();
         ASSERT_TRUE(writers_.trade().wait_flush(token, std::chrono::seconds(5)));
+    }
+
+    /// 驱动生产登录日装载：建立 `report_filter_` 基准（本夹具的空库 = 空基准）。
+    /// 外部单帧归一用例必须走生产转发路径（`accept_leg_report` / `accept_trade`），
+    /// 只测「没有过滤器」的兜底分支证明不了推帧与落库取同一个值。
+    void load_day_baseline() {
+        read_db_ = std::make_unique<SQLite::Database>(db_path_, SQLite::OPEN_READONLY);
+        read_db_->exec("PRAGMA busy_timeout=5000");
+        session_->set_read_db_provider([this]() -> SQLite::Database* { return read_db_.get(); });
+        ASSERT_TRUE(session_->load_trading_day_baseline_for_test());
     }
 
     /// 读出自 reader_ 创建以来的全部帧（Reader 只前进不回头；共享实现见 shm_frame_reader.h）。
@@ -341,6 +356,46 @@ protected:
         f.order.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
         std::strcpy(f.order.InsertTime, "09:30:45");
         std::strcpy(f.order.UpdateTime, "09:30:45");
+        f.account_id = "acc1";
+        return f;
+    }
+
+    /// 一条**不属于本会话任何已发单**的委托回报（`OrderRef` 不在映射表）= 外部单。
+    /// 字段齐全且交易日等于会话交易日——#423 会整条丢弃跨日回报，漏填会让断言退化成恒真。
+    static OnRtnOrderField external_order_report(const char* order_ref) {
+        OnRtnOrderField f{};
+        std::strcpy(f.order.BrokerID, "9999");
+        std::strcpy(f.order.InvestorID, "acc1");
+        std::strcpy(f.order.InstrumentID, "IF2506");
+        std::strcpy(f.order.ExchangeID, "CFFEX");
+        std::strcpy(f.order.OrderRef, order_ref);
+        std::strcpy(f.order.OrderSysID, "    900787");
+        std::strcpy(f.order.TradingDay, kTradingDayText);
+        f.order.Direction = THOST_FTDC_D_Buy;
+        f.order.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+        f.order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+        f.order.LimitPrice = 3900.0;
+        f.order.VolumeTotalOriginal = 1;
+        f.order.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
+        std::strcpy(f.order.InsertTime, "09:30:45");
+        std::strcpy(f.order.UpdateTime, "09:30:45");
+        f.account_id = "acc1";
+        return f;
+    }
+
+    /// 一条成交回报（`trade_id` 全局唯一；开仓买）。
+    static OnRtnTradeField trade_report(const char* order_ref, const char* trade_id) {
+        OnRtnTradeField f{};
+        std::strcpy(f.trade.InstrumentID, "IF2506");
+        std::strcpy(f.trade.ExchangeID, "CFFEX");
+        std::strcpy(f.trade.TradeID, trade_id);
+        std::strcpy(f.trade.OrderRef, order_ref);
+        std::strcpy(f.trade.TradingDay, kTradingDayText);
+        std::strcpy(f.trade.TradeTime, "10:00:00");
+        f.trade.Direction = THOST_FTDC_D_Buy;
+        f.trade.OffsetFlag = THOST_FTDC_OF_Open;
+        f.trade.Volume = 1;
+        f.trade.Price = 3900.0;
         f.account_id = "acc1";
         return f;
     }
@@ -728,6 +783,76 @@ TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMappi
         << "the report must be attributed to the local order_id (order_ref -> order_id mapping)";
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), "strat1")
         << "strategy_id must be back-filled from the mapping, not the external placeholder";
+
+    // 本地单（策略单）的**帧侧**归属回填行为逐字不变（#787 AC4）：增量帧同样是回填后的
+    // 策略名，归一只对没有归属的外部单生效。
+    int order_frames = 0;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+            continue;
+        }
+        ++order_frames;
+        EXPECT_STREQ(view.payload<DzOrderReport>().strategy_id, "strat1")
+            << "a local order's frame attribution must stay the back-filled strategy name";
+    }
+    EXPECT_GT(order_frames, 0) << "the local order report must have been pushed";
+}
+
+// ============================================================================
+// #787: 外部单归属在帧构造时归一
+//
+// 缺陷形态：归一此前只在落库路径（`bind_order`）做，WS 增量帧的 `strategy_id` 是空串、REST
+// 基线（读库）有 `/external` —— 来源列先显示占位、只有刷新才正确。成交侧更彻底：落库路径
+// 从未归一，外部单成交在库里永久是空串。本组用例钉两件事：① 增量帧**首次推送**就带保留值
+// （不依赖基线已存在）；② 推帧与落库取同一个值。
+// ============================================================================
+
+TEST_F(TdPlaceOrderValidationTest, ExternalOrderReportNormalizesStrategyIdAtFrameConstruction) {
+    load_day_baseline();  // 建立生产转发路径所需的 `report_filter_`（空基准：本会话没发过单）
+    session_->on_rtn_order(external_order_report("000009999999"));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // ① 增量帧（首次加载的 WS 推送）的 strategy_id 即为保留值。
+    std::vector<DzOrderReport> frames;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() == DZ_FRAME_ORDER_REPORT) {
+            frames.push_back(view.payload<DzOrderReport>());
+        }
+    }
+    ASSERT_EQ(frames.size(), 1u) << "one external order report must push exactly one frame";
+    EXPECT_STREQ(frames.front().strategy_id, DZ_STRATEGY_ID_EXTERNAL)
+        << "the incremental frame must already carry the reserved attribution (no refresh needed)";
+
+    // ② 落库取同一个值（此前只有这一侧归一，现在两侧同源、落库归一退化为幂等）。
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), DZ_STRATEGY_ID_EXTERNAL);
+}
+
+TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFrameConstruction) {
+    load_day_baseline();
+    // 外部单先到委托回报（登记 order_ref -> order_id），成交再到：此时 order_ref 已能反查到
+    // order_id，但映射里没有策略归属（本地单必有）——这是外部单成交的更隐蔽形态。
+    session_->on_rtn_order(external_order_report("000009999999"));
+    session_->flush_pending_order_reports_for_test();
+    session_->on_rtn_trade(trade_report("000009999999", "T900787"));
+    flush_persist();
+
+    int trade_frames = 0;
+    for (const auto& frame : read_frames()) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_TRADE_REPORT) {
+            continue;
+        }
+        ++trade_frames;
+        EXPECT_STREQ(view.payload<DzTradeReport>().strategy_id, DZ_STRATEGY_ID_EXTERNAL)
+            << "an external trade frame must carry the reserved attribution on first push";
+    }
+    EXPECT_EQ(trade_frames, 1);
+    // 成交落库此前**从未**归一（外部单成交在库里永久空串，刷新也救不回来）——本票补上同一归一。
+    // 历史空串行不迁移、不追改（只影响本票之后新写入的行）。
+    EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), DZ_STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {

@@ -34,13 +34,14 @@ const strKey = (r: Row): string => r.tag
 
 describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws §5 第 18 条）', () => {
   /**
-   * 这一条守的是**外部单边界**：外部单的 `strategy_id` 在 REST 行里归一为 `/external`，
-   * 但 WS `td_order_report` 对外部单**不回填该保留值**（空串）。若按第 8 条「同键 seq 大者胜」
-   * 机械覆盖，一条空串的增量就会把基线里的 `/external` 洗成空串——而撤单入口正是按
-   * 「`/external` 或空串」判外部单的，表面上仍不可撤（判据含空串），但**策略列的展示**已经
-   * 变成空白，操作者再也看不出来这笔单是别的终端下的。
+   * 这一条守的是**外部单边界**。历史背景（#787 之前）：外部单的 `strategy_id` 在 REST 行里
+   * 归一为 `/external`，但 WS `td_order_report` 对外部单**不回填该保留值**（空串）。若按第 8 条
+   * 「同键 seq 大者胜」机械覆盖，一条空串的增量就会把基线里的 `/external` 洗成空串——策略列
+   * 的展示随之变成空白，操作者再也看不出来这笔单是别的终端下的。
    *
-   * 处理：保留旧的非空 `strategy_id`，其余字段仍按 seq 大者胜。
+   * #787 把归属归一前移到了**帧构造**（推帧与落库第一次取同一个值），因此本守卫
+   * **退化为冗余防御**：正常帧不会再是空串，它的行为不再影响任何可见结果。删除决定权留给
+   * 后续票；在此之前用例继续钉住它，确保任何一侧回退都不会把基线值洗成空串。
    */
   interface StrategyRow extends Row {
     strategy_id: string
@@ -59,6 +60,15 @@ describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws
     expect(merged[0].strategy_id).toBe('/external')
     // 其余字段仍按 seq 大者胜（不因为保 strategy_id 就把整行丢掉）
     expect(merged[0].seq).toBe(20)
+  })
+
+  it('增量帧自身已带保留值：不依赖基线已存在（#787 后守卫只是冗余防御）', () => {
+    // 帧构造归一后，首次增量推送的 `strategy_id` 就是 `/external`——合并时既没有基线可保护、
+    // 也不需要保护，可见结果与「基线已存在」时一致（这正是「不用刷新页面」的用户可见判据）。
+    const merged = mergeTdRows<StrategyRow>([], [srow(7, '/external', { seq: 20 })], 100, numKey)
+
+    expect(merged).toHaveLength(1)
+    expect(merged[0].strategy_id).toBe('/external')
   })
 
   it('新行 strategy_id 非空时正常覆盖（策略名改写要能生效）', () => {
