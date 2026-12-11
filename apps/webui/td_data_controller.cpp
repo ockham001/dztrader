@@ -239,6 +239,31 @@ bool TdCtrl::write_channel_ready() const {
     return shm_writer_ != nullptr && shm_writer_->is_ready();
 }
 
+std::vector<std::string> TdCtrl::dashboard_account_scope() const {
+    // #792 / ADR 0079 Amend：持仓/资金的实时账户范围 = 交易账户页的账户范围
+    // （账户注册表 ∪ 各网关配置镜像，再与已注册的交易网关进程求交）。不看启用状态、不看
+    // 会话状态、不看进程是否运行——已登出 / 网关进程未运行的账户照样在范围内。
+    if (registry_ == nullptr || !registry_->available()) {
+        // 降级窗口：注册表不可信时空投影不能宣告「没有账户」（与交易账户页降级口径一致），
+        // 回退在线（Ready）集合。信封 online_accounts 与委托/成交/统计仍走在线口径。
+        return domain_->online_accounts();
+    }
+    // 注册表条目按 account_id 升序（`entries()` 保证），求交后顺序保持、无重复。
+    const std::vector<TdAccountRegistryEntry> entries = registry_->entries();
+    std::vector<std::string> scope;
+    scope.reserve(entries.size());
+    for (const TdAccountRegistryEntry& entry : entries) {
+        // 进程镜像未装配时不做求交；已装配时「网关已注册」= 有 config 或 status 记录，
+        // **不看 state 是否 Running**（进程刚起/刚停的窗口里账户仍属于仪表盘范围）。
+        if (process_mirror_ == nullptr ||
+            process_mirror_->get_process_config(entry.gateway).has_value() ||
+            process_mirror_->get_status(entry.gateway).has_value()) {
+            scope.push_back(entry.account_id);
+        }
+    }
+    return scope;
+}
+
 drogon::HttpResponsePtr TdCtrl::account_online_guard_error_response(TdAccountOnlineGuard guard,
                                                                     std::string_view action,
                                                                     const std::string& account_id) {
@@ -325,7 +350,8 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
                            std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与 get_orders 同构（参数解析/游标作用域/降级语义的唯一真相源是契约 §2.9），
-    // 差异只在查询对象：账户范围同为在线（Ready）账户（ADR 0079 决策 2），持仓的锚点日
+    // 差异只在查询对象与账户范围：持仓/资金的实时范围 = 仪表盘账户范围（#792：与交易
+    // 账户页同源，见 dashboard_account_scope；委托/成交/统计仍为在线口径），持仓的锚点日
     // 由 TdPositionsQuery 自己从库里取（ADR 0046）。
     if (!positions_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
@@ -340,10 +366,10 @@ void TdCtrl::get_positions(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    // 账户范围只来自在线集合（契约 rest §2.9.1 / ADR 0079 决策 2）；离线账户不出现在
-    // 实时列表，历史数据由交易数据页按交易日直查。
-    auto body =
-        positions_->execute(*parsed, domain_->online_accounts(), domain_->current_trading_day());
+    // 账户范围 = 仪表盘账户范围（#792：与交易账户页同源，含已登出 / 网关进程未运行的
+    // 账户）；信封 online_accounts 仍由查询对象填 Ready 集合（契约 §2.9.2 字段语义不变）。
+    auto body = positions_->execute(*parsed, dashboard_account_scope(), domain_->online_accounts(),
+                                    domain_->current_trading_day());
     if (!body.has_value()) {
         // 游标非法 / 作用域不符（契约 rest §2.9.2）：必须从首页重拉，属请求错误不是降级。
         callback(error_response(drogon::k400BadRequest, "bad request"));
@@ -357,6 +383,7 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
     // 认证由 JWT advice 处理；读端点全部已认证用户可读全部账户（契约 rest §2.9.1）。
     // 与持仓端点同型（唯一真相源是契约 §2.9），差异只在查询对象：资金**不分页**，
     // `limit`/`cursor` 被忽略（契约 §2.9.2），只有非法 `date` 是请求错误（400）。
+    // 账户范围与持仓同源 = 仪表盘账户范围（#792）。
     if (!trading_accounts_ || !domain_) {
         // 装配缺失（测试/异常装配）：按降级而非 5xx，避免把配置问题当服务器故障
         // （契约 rest §2.9.8：读端点不上 5xx）。
@@ -371,9 +398,10 @@ void TdCtrl::get_trading_accounts(const drogon::HttpRequestPtr& req,
         callback(error_response(drogon::k400BadRequest, "bad request"));
         return;
     }
-    callback(json_response(drogon::k200OK,
-                           trading_accounts_->execute(*params, domain_->online_accounts(),
-                                                      domain_->current_trading_day())));
+    callback(json_response(
+        drogon::k200OK,
+        trading_accounts_->execute(*params, dashboard_account_scope(), domain_->online_accounts(),
+                                   domain_->current_trading_day())));
 }
 
 void TdCtrl::get_stats(const drogon::HttpRequestPtr& req,

@@ -286,7 +286,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 
 ## 8. 镜像与前端义务
 
-- dzweb：按 `instance_id`（= 网关进程名）更新镜像 domain `td_config` 并 WS 推送 `td_rtn_config`（映射见契约 webui-ws §2.2）；收到回报后按 §5 整组 reconcile 账户注册表。账户注册表的用途是账户配置页的唯一账户列表来源与唯一性预检（§5；契约 rest §2.9.9 与契约 rest §2.9.7）；它**不是**实时交易列表的账户范围来源——持仓/资金与委托/成交一样只覆盖在线（Ready）账户（契约 rest §2.9.1，ADR 0079 决策 2）。
+- dzweb：按 `instance_id`（= 网关进程名）更新镜像 domain `td_config` 并 WS 推送 `td_rtn_config`（映射见契约 webui-ws §2.2）；收到回报后按 §5 整组 reconcile 账户注册表。账户注册表的用途是账户配置页的唯一账户列表来源与唯一性预检（§5；契约 rest §2.9.9 与契约 rest §2.9.7），同时是**仪表盘账户范围**（持仓 / 资金实时列表）的投影来源——网关移除时 prune 到 `RTN_PROCESS_CONFIG` 里的 `dztd_*` 已注册进程（#792 / ADR 0079 Amend，契约 rest §2.9.1）；委托 / 成交 / 统计仍只覆盖在线（Ready）账户。
 - 前端：配置页按 `interface_type`（从 `instance_id` 派生）选择账户表单字段；保存后以 `RTN_TD_CONFIG` 清除 pending 并整体覆盖本地镜像；不得展示明文密码；未知字段忽略（总则 §8）。
 - 账户配置页的账户列表以注册表（经 REST 读端点返回的账户全集）为视角，而不是单网关的配置镜像——同一页面要同时展示多个交易网关的账户（契约 td-config §5 的跨网关唯一性）。
 - 前端展示 `account_name`（留空回落 `account_id`），解析层在契约 rest §2.9.9 / webui-ws §5 定义；`account_name` 只在展示与表单出现，不用于任何路由或过滤。

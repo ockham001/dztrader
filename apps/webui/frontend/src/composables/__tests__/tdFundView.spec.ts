@@ -1,9 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import {
   formatDepositWithdraw,
-  formatFundDateLabel,
   formatTdMoney,
-  isTdAccountOnline,
 } from '../tdFundView'
 
 /**
@@ -11,8 +9,8 @@ import {
  *
  * 这里固定的是「无数据不是 0」的展示口径：
  * - 金额固定 2 位小数 + 千分位；null / 非有限值显示占位 `—`；
- * - 出入金两侧分别格式化，0 是真实值（显示 0）而不是占位；
- * - 数据日期标签去重升序后全部列出（多账户锚点日可能不同）。
+ * - 出入金两侧分别格式化，0 是真实值（显示 0）而不是占位。
+ * 离线行判据收在 `tdAccountSession.spec.ts`（isTdAccountReady，#792），数据日期列已移除。
  */
 describe('formatTdMoney（金额：2 位小数 + 千分位，null 用占位）', () => {
   it('千分位与固定 2 位小数', () => {
@@ -56,31 +54,5 @@ describe('formatDepositWithdraw（出入金：入 +X / 出 -Y）', () => {
     expect(formatDepositWithdraw(null, 1234.5)).toBe('入 — / 出 -1,234.50')
     expect(formatDepositWithdraw(1000, null)).toBe('入 +1,000.00 / 出 —')
     expect(formatDepositWithdraw(null, null)).toBe('入 — / 出 —')
-  })
-})
-
-describe('formatFundDateLabel（面板级数据日期标签）', () => {
-  it('去重升序后全部列出（多账户锚点日不同不得只标一个）', () => {
-    expect(formatFundDateLabel(['20260808', '20260807', '20260808']))
-      .toBe('数据日期 2026-08-07 / 2026-08-08')
-  })
-
-  it('单日期', () => {
-    expect(formatFundDateLabel(['20260808'])).toBe('数据日期 2026-08-08')
-  })
-
-  it('空集合返回空串（调用方据此不渲染标签）', () => {
-    expect(formatFundDateLabel([])).toBe('')
-  })
-})
-
-describe('isTdAccountOnline（在线谓词：只服务刷新按钮可点性，#509 后不再派生界面文案）', () => {
-  it('在 online_accounts 中 = 在线，否则 = 离线', () => {
-    expect(isTdAccountOnline('acc_a', ['acc_a', 'acc_b'])).toBe(true)
-    expect(isTdAccountOnline('acc_c', ['acc_a', 'acc_b'])).toBe(false)
-  })
-
-  it('无在线账户时全部离线', () => {
-    expect(isTdAccountOnline('acc_a', [])).toBe(false)
   })
 })

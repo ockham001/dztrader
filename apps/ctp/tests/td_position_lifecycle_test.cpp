@@ -1194,6 +1194,9 @@ TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
     // 用整链驱动出真实在途号, 不写死夹具的请求号起点。
     QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
     session_->set_query_clock([&fake_now]() { return fake_now; });
+    // #792：合约收口 INFO 只在「写入合约字典」开启时推送；本用例把它当作「尚无失败通知」
+    // 的基线，因此显式开启（默认关闭的账户没有这条通知）。
+    session_->set_sync_instruments(true);
     int instrument_request_id = -1;
     session_->set_instrument_send_hook(
         [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
@@ -3016,11 +3019,15 @@ TEST_F(TdPositionLifecycleTest, LastErrorSurvivesDisconnectForReview) {
 // - 文案用展示名（account_name trim 后优先，空回落 account_id）；
 // - 「查询到 N 个合约」的 N 取自内存合约表；文案不承诺「已写入」（sync_instruments
 //   默认 false 时只查不落库）。
+// - #792：合约查询收口通知只在「写入合约字典」（`sync_instruments`）开启时推送 ——
+//   下面第一条用例显式开启；默认关闭账户不产生该通知由紧随其后的反向用例钉住。
 // ============================================================================
 
 TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) {
     QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
     session_->set_query_clock([&fake_now]() { return fake_now; });
+    // #792：合约查询收口通知只在「写入合约字典」开启时推送，本用例要验证它 → 显式开启。
+    session_->set_sync_instruments(true);
 
     // 展示名带首尾空白：正文必须用 trim 后的名字（ADR 0056 决策 3/4）。
     session_->set_account_display_name("  主力账户\t");
@@ -3166,6 +3173,77 @@ TEST_F(TdPositionLifecycleTest, LoginSuccessAndInstrumentQueryNotifyOnceAsInfo) 
     EXPECT_EQ(ext_json.at("fragments").get<int>(), 2);
 }
 
+TEST_F(TdPositionLifecycleTest, InstrumentQueryNotificationRequiresSyncInstruments) {
+    // #792：「查询到 N 个合约」只在「写入合约字典」（`sync_instruments`）开启时推送。反向
+    // 用例走同一条真登录链（登录成功 → 结算确认 → 合约 is_last 收口），断言通知数仍是 1
+    // （只有登录成功），且没有任何「查询到」文案。默认 false 是生产默认值。
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    session_->set_query_clock([&fake_now]() { return fake_now; });
+    ASSERT_FALSE(session_->sync_instruments()) << "premise: default must be false";
+
+    // 登录日装载要读交易库（ADR 0045 决策 5）：不注入会在登录成功前判 day_load_failed。
+    SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+    db.exec("PRAGMA busy_timeout=5000");
+    session_->set_read_db_provider([&db]() -> SQLite::Database* { return &db; });
+
+    int settlement_request_id = -1;
+    session_->set_settlement_send_hook(
+        [&settlement_request_id](CThostFtdcSettlementInfoConfirmField&, int request_id) {
+            settlement_request_id = request_id;
+            return 0;
+        });
+    int instrument_request_id = -1;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
+    // is_last 收口后会发起持仓查询（这里不是本用例的断言面）：注入钩子避免无柜台崩溃。
+    session_->set_position_query_send_hook(
+        [](CThostFtdcQryInvestorPositionField&, int) { return 0; });
+
+    session_->set_login_send_hook([](CThostFtdcReqUserLoginField&, int) { return 0; });
+    session_->advance_login_chain_for_test(TdState::Authenticated);
+    session_->request_login_for_test();
+    ASSERT_EQ(session_->state(), TdState::LoggingIn);
+
+    OnRspTdUserLoginField login{};
+    CThostFtdcRspUserLoginField login_ok{};
+    std::strcpy(login_ok.TradingDay, kTradingDayText);
+    std::strcpy(login_ok.LoginTime, "09:00:00");
+    login.rsp_user_login = login_ok;
+    CThostFtdcRspInfoField ok_info{};
+    login.rsp_info = ok_info;
+    login.days_since_epoch = kDay;
+    session_->on_rsp_user_login(login);
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_EQ(notifications_.size(), 1u) << "premise: only the login success INFO";
+    ASSERT_GT(settlement_request_id, 0) << "premise: the settlement confirm must be sent";
+
+    OnRspSettlementInfoConfirmField settlement{};
+    settlement.rsp_info = ok_info;
+    settlement.request_id = settlement_request_id;
+    session_->on_rsp_settlement_confirm(settlement);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+    ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must be sent";
+
+    // 越过查询闸门最小间隔，让 is_last 收口后发起的持仓查询立即发出（不排定时器）。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInstrumentField instrument_last =
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id);
+    instrument_last.is_last = true;
+    instrument_last.rsp_info = ok_info;
+    session_->on_rsp_qry_instrument(instrument_last);
+
+    // 门控生效：通知数仍 = 1（登录成功），没有任何「查询到」文案。
+    ASSERT_EQ(notifications_.size(), 1u)
+        << "a non-syncing account must not emit the instruments-queried notification";
+    for (const auto& note : notifications_) {
+        EXPECT_EQ(note.message.find("查询到"), std::string::npos) << note.message;
+        EXPECT_FALSE(note.popup);
+    }
+}
+
 // ============================================================================
 // #739：结算单查询失败**不影响登录** —— 只 WARN + popup=false 一条通知，照常到 Ready
 // （契约 td-status §2.2：该段没有失败态；issue #739 AC 明写「登录照常推进到就绪」）
@@ -3186,10 +3264,10 @@ TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWit
         << "the settlement query is not a login-chain failure stage: nothing may be written there";
     EXPECT_TRUE(timer_queue_.empty()) << "the failed send must not leave a watchdog armed";
 
-    // 通知 = 合约查询收口 INFO（登录链既有）+ 本次结算单 WARN（popup=false：归档是
-    // 附加功能，不打扰盯盘）；除此之外不得有任何 ERROR。
-    ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    // 通知 = 本次结算单 WARN（popup=false：归档是附加功能，不打扰盯盘）。#792 起合约查询
+    // 收口 INFO 只在 `sync_instruments` 开启时推送，本链未开（默认 false）→ 只有这一条；
+    // 除此之外不得有任何 ERROR。
+    ASSERT_EQ(notifications_.size(), 1u);
     const auto& note = notifications_.back();
     EXPECT_EQ(note.level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(note.popup);
@@ -3236,8 +3314,8 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
 
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
-    ASSERT_EQ(notifications_.size(), 2u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+    // #792：合约收口 INFO 需要 `sync_instruments=true`，本链未开 → 只有结算单 WARN。
+    ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_.back().popup);
     EXPECT_EQ(notifications_.back().message, "结算单查询失败，不影响登录");

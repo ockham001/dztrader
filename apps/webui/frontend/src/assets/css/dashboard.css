@@ -282,7 +282,12 @@
    （`.dashboard-panel .ds-table td` (0,2,1)、单元格修饰类 (0,3,1)），且本段在其后加载。 */
 .dashboard-panel .ds-table td.diff-pos { color: var(--color-rise); }
 .dashboard-panel .ds-table td.diff-neg { color: var(--color-fall); }
+
+/* 方向语义色（红买绿卖）：仪表盘表格单元格与交易数据页委托/成交/持仓行共用同一对类（#792）。
+   面板内单元格有更高特异性的基础色规则，故同一取值需要两档选择器；色值只此一处。 */
+.trade-buy,
 .dashboard-panel .ds-table td.trade-buy { color: color-mix(in srgb, var(--color-rise) 70%, var(--text-default)); }
+.trade-sell,
 .dashboard-panel .ds-table td.trade-sell { color: color-mix(in srgb, var(--color-fall) 70%, var(--text-default)); }
 
 /* ===== 委托状态图标（纯色，无背景圆圈） ===== */
@@ -313,6 +318,15 @@
   text-decoration: line-through;
 }
 .dashboard-panel .order-row--cancelled td {
+  color: var(--text-tertiary);
+}
+
+/* ===== 离线账户行弱化（#792 / ADR 0079 Amend）=====
+   仪表盘资金/持仓面板展示的是**仪表盘账户范围**（含未登录 / 网关进程未运行的账户的最后
+   快照），离线行只弱化字体与颜色，**不新增任何状态标记**（标题旁日期与状态徽章都不加）。
+   特异性 (0,3,3) 高于面板内 `.dashboard-panel .ds-table td`（0,2,1）与单元格修饰类
+   （0,3,1），因此能覆盖同一行内的方向/涨跌色——离线行整行不应再有强调色。 */
+.dashboard-panel .ds-table tbody tr.dashboard-row--offline td {
   color: var(--text-tertiary);
 }
 
@@ -570,15 +584,6 @@
   font-size: var(--body-sm-font-size);
   font-weight: var(--font-weight-strong);
   color: var(--text-default);
-}
-
-/* 面板级数据日期（原内联 fontSize:10px + 单行省略） */
-.dashboard-panel__meta {
-  font-size: var(--font-size-10);
-  color: var(--text-tertiary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* 面板头右侧控制区（原内联 display:flex / align-items:center / gap:spacer-12 / fontSize:body-xs） */

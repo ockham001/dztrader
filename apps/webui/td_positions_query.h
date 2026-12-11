@@ -7,8 +7,10 @@
  *        （契约 rest §2.9.1/§2.9.2/§2.9.4/§2.9.6/§2.9.8）。
  *
  * 与 `TdOrdersQuery` / `TdTradesQuery` 的差异面有三条，其余全部复用既有唯一实现：
- * - **账户范围同样是「在线集合求交」**（ADR 0079 决策 2：持仓/资金与委托/成交/统计口径
- *   一致），差异在**时间锚**：持仓按各在线账户的**锚点日**取最新行，而不是当前交易日
+ * - **账户范围由调用方传入**（#792 / ADR 0079 Amend：持仓/资金的**实时**范围 = 仪表盘账户
+ *   范围，与交易账户页同源——账户注册表 ∪ 各网关配置镜像，再与存活的交易网关进程求交，
+ *   不看启用状态 / 会话状态 / 进程是否运行；委托/成交/统计仍是「在线（Ready）」口径），
+ *   差异在**时间锚**：持仓按各范围内账户的**锚点日**取最新行，而不是当前交易日
  *   （`td_account_scope.h`，ADR 0046）。
  * - **没有时间序与 sort_key**：`positions` 表无 `time` 列，契约 rest §2.9.2 规定游标坐标 =
  *   `(account_id, instrument_id, direction)` **升序**元组，`direction` 的全序是**存储文本序**
@@ -54,13 +56,19 @@ public:
 
     /// 执行查询并返回响应体（信封与委托/成交同形，契约 rest §2.9.2）。
     ///
-    /// @param online_accounts 在线（Ready）账户集合——**账户范围的唯一来源**，与
-    ///        `accounts` 过滤求交（缺省 = 全部在线；未知/离线账户忽略），与委托/成交/统计
-    ///        同一口径（ADR 0079 决策 2、契约 §2.9.1）
+    /// @param scope_accounts **实时（缺省 `date`）路径的账户范围来源**（#792：仪表盘账户
+    ///        范围——账户注册表 ∪ 各网关配置镜像 ∩ 存活的交易网关进程，含未登录 / 网关
+    ///        未运行的账户），与 `accounts` 过滤求交（缺省 = 全部范围内账户；范围外账户
+    ///        忽略）。历史路径（`params.date` 有值）**不使用**它：范围 = `params.accounts`
+    ///        本身，不与任何集合求交。
+    /// @param online_accounts 信封 `online_accounts` 字段值（契约 §2.9.2：在线（Ready）
+    ///        账户集合，字段语义不变）。#792 起它可以比 `scope_accounts` 窄，因此两个集合
+    ///        必须分开传入，不能拿范围冒充信封事实。
     /// @param trading_day 当前交易日（持仓端点不用它过滤，仅用于**保持信封形状一致**；
     ///        持仓行的 `date` 是各账户锚点日，不是列表作用域的当前交易日）
     /// @return 正常/降级响应体；`nullopt` = 游标非法或作用域不符（应回 400）
     std::optional<nlohmann::json> execute(const Params& params,
+                                          const std::vector<std::string>& scope_accounts,
                                           const std::vector<std::string>& online_accounts,
                                           const std::optional<std::string>& trading_day) const;
 

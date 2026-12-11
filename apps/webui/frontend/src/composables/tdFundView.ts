@@ -1,13 +1,16 @@
 /**
  * 资金的展示纯函数（契约 rest §2.9.4，契约 webui-ws §5 第 12/13 条）。
  *
- * 为什么单独成模块：金额格式化、出入金文案、锚点日标签与在线状态都是**纯函数**，store 与
- * 视图共用同一实现，视图里不得再写一份（同一单元格两种格式 = 同一事实两种说法）。
+ * 为什么单独成模块：金额格式化与出入金文案都是**纯函数**，store 与视图共用同一实现，
+ * 视图里不得再写一份（同一单元格两种格式 = 同一事实两种说法）。
  *
  * 与持仓展示的差异：资金行是**每账户一行**（业务键 account_id），金额字段全为 `number|null`
  * ——`null` 表示「无记录/不可用」，必须显示占位而不是 0（契约 webui-ws §5 第 13 条）。
+ *
+ * #792 起「离线行」判据（`isTdAccountReady`）收在 `composables/tdAccountSession`，与状态列
+ * 推导同源；数据日期列已从仪表盘移除（服务端按仪表盘账户范围返回行，行内 `date` 仍是各
+ * 账户锚点日，但不再作为界面列展示）。
  */
-import { formatTdDate } from './tdPositionView'
 import { TD_UNAVAILABLE_TEXT } from './tdOrderView'
 
 /**
@@ -44,28 +47,4 @@ function fundFlowText(sign: '+' | '-', value: number | null): string {
  */
 export function formatDepositWithdraw(deposit: number | null, withdraw: number | null): string {
   return `入 ${fundFlowText('+', deposit)} / 出 ${fundFlowText('-', withdraw)}`
-}
-
-/**
- * 面板级数据日期标签：`数据日期 YYYY-MM-DD / YYYY-MM-DD`。
- *
- * 资金行的 `date` 是**各账户锚点日**（契约 rest §2.9.1），多账户时可能不同：去重升序后
- * 全部列出，不得只标一个日期（那会把「旧快照」说成「当天数据」）。空集合返回空串
- * （调用方据此不渲染标签，而不是渲染一个空的「数据日期」）。
- */
-export function formatFundDateLabel(dates: readonly string[]): string {
-  const unique = [...new Set(dates)].sort()
-  if (unique.length === 0) return ''
-  return `数据日期 ${unique.map(formatTdDate).join(' / ')}`
-}
-
-/**
- * 账户是否在线（信封 `online_accounts` 判定，契约 rest §2.9.2）。
- *
- * 唯一谓词：资金面板行内**刷新按钮的可点性**由它推导（契约 webui-ws §5 第 15 条：离线行
- * 不得发起）。登录态的**展示**不走它——状态列读 `tdAccounts` 行镜像 + `StatusIndicator`
- * （#509），界面上不再出现「在线/离线」这层词（它与登录态是同一件事的两种说法）。
- */
-export function isTdAccountOnline(accountId: string, onlineAccounts: readonly string[]): boolean {
-  return onlineAccounts.includes(accountId)
 }

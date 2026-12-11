@@ -1054,30 +1054,41 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     return { ok: true }
   }
 
-  // === 实时视图即时清除（#736 / ADR 0079 决策 2） ===
+  // === 实时行即时清除（#736 / #792 / ADR 0079 决策 2 + Amend） ===
 
   /**
-   * 账户离开在线集合后，立即清除它在仪表盘（实时视图）的残留行。
+   * 账户离开在线集合后，立即清除**在线口径**的实时行：委托 / 成交（#749 / #792）。
    *
-   * 四个 store 都清：持仓 / 资金（#736）与委托 / 成交（#749，ADR 0079 决策 2 补全面）。
-   * 委托 / 成交两个列表 store 的清行实现只有一份（`composables/tdListStore` 工厂的
-   * `clearAccount`），两个 store 只是经 `...store` 透出。
+   * **持仓 / 资金行不清**（#792 / ADR 0079 Amend）：它们展示仪表盘账户范围（含未登录 /
+   * 网关进程未运行账户的最后快照），登出 / 断线只是让行转为离线样式（视图按
+   * `isTdAccountReady` 弱化），行必须保留；只有删除账户才移除，见 {@link clearAccountRows}。
    *
-   * 三个触发点（都在本 store 内，单向依赖四个数据 store，无循环）：
+   * 两个触发点（都在本 store 内，单向依赖四个数据 store，无循环）：
    * - `logout` 成功受理：账户即将离开在线集合；
-   * - `removeAccount` 成功受理：账户已从注册表消失；
    * - `applyTdStatus` 观察到 `Ready → 非 Ready`：覆盖登录失败、断线、Offline、LoggingIn
    *   等所有离开在线的路径（状态帧是唯一权威信号）。不断言「非 Ready → 非 Ready」，
    *   那只会把已经清除过的账户重复清一遍（幂等但无意义，且会掩盖状态机 bug）。
    *
    * 为什么不能只靠下一次 REST 重拉：WS 旧行会一直挂在列表里，而重拉只在 `data_changed` /
-   * 页面挂载等时机发生（ADR 0079 决策 2）。没有在线账户时仪表盘应落到
-   * `no-online-accounts`（`composables/tdPanelState`），而不是残留旧行。
+   * 页面挂载等时机发生（ADR 0079 决策 2）。委托面板因此能落到 `no-online-accounts`
+   * （`composables/tdPanelState`，该态 #792 起只服务委托面板），而不是残留旧行。
    *
    * 委托 / 成交仍需保留 `data_changed{scope:"td"}` → reset + 重拉作为兜底（本入口不替换它，
-   * 只是让即时清行覆盖到四个 store，取消对它的**隐式依赖**）。
+   * 只是让即时清行覆盖到这两个 store，取消对它的**隐式依赖**）。
    */
-  function clearRealtimeAccountRows(accountId: string): void {
+  function clearOnlineOnlyAccountRows(accountId: string): void {
+    useTdOrdersStore().clearAccount(accountId)
+    useTdTradesStore().clearAccount(accountId)
+  }
+
+  /**
+   * 删除账户后，立即清除它在四个仪表盘 store 的残留行（持仓 / 资金 / 委托 / 成交）。
+   *
+   * 删除是唯一「账户从仪表盘账户范围消失」的动作（#792 / ADR 0079 Amend）：持仓 / 资金
+   * 不再有该账户的快照可展示，委托 / 成交同属该账户的实时历史。两个列表 store 的清行实现
+   * 只有一份（`composables/tdListStore` 工厂的 `clearAccount`），它们只是经 `...store` 透出。
+   */
+  function clearAccountRows(accountId: string): void {
     useTdPositionsStore().clearAccount(accountId)
     useTdTradingAccountsStore().clearAccount(accountId)
     useTdOrdersStore().clearAccount(accountId)
@@ -1126,8 +1137,9 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 删除账户（`DELETE /api/td/accounts/{account_id}`，契约 rest §2.9.7）。
    * 不删交易数据（ADR 0045）；pending 由该网关的 `td_rtn_config` 到达清除（不是「账户消失」判定）。
    *
-   * 成功受理后立即清除该账户在实时视图（仪表盘持仓/资金）的残留行（#736 / ADR 0079
-   * 决策 2）：删除账户与登出的交易数据语义一致，区别只在「是否出现在实时视图」。
+   * 成功受理后立即清除该账户在四个仪表盘 store 的残留行（#792 / ADR 0079 Amend）：删除是
+   * 唯一「账户从仪表盘账户范围消失」的动作——与登出不同，登出只让委托/成交离开在线口径，
+   * 持仓/资金行保留为离线行。
    */
   async function removeAccount(accountId: string): Promise<TdAccountSubmitResult> {
     const gateway = gatewayOf(accountId)
@@ -1138,7 +1150,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     }
     const result = await submit(opKey(gateway, accountId, 'remove'), OP_LABELS.remove, () =>
       tdApi.removeAccount(accountId))
-    if (result.ok) clearRealtimeAccountRows(accountId)
+    if (result.ok) clearAccountRows(accountId)
     return result
   }
 
@@ -1236,9 +1248,10 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 登出交易账户（`POST /api/td/accounts/{id}/logout`）：任意非未登录状态可发（= 强制中断）。
    * pending 以 `progress` 到 `min` 或 10s 超时清除（登出不看 `current` 回退）。
    *
-   * 成功受理后立即清除该账户在实时视图的残留行（#736 / ADR 0079 决策 2）：登出即离开在线
-   * 集合，持仓/资金不得等下一次 REST 重拉才消失。**不在 progress watcher 里重复接**：
-   * 状态帧（Ready → 非 Ready）会到，`applyTdStatus` 是唯一权威清理点。
+   * 成功受理后立即清除该账户的**在线口径**行（委托 / 成交，#792 / ADR 0079 Amend）：登出即
+   * 离开在线集合，委托/成交不得等下一次 REST 重拉才消失；**持仓 / 资金行保留**（登出只是
+   * 让行转为离线样式）。**不在 progress watcher 里重复接**：状态帧（Ready → 非 Ready）会到，
+   * `applyTdStatus` 是唯一权威清理点。
    */
   async function logout(accountId: string): Promise<TdAccountSubmitResult> {
     const gateway = gatewayOf(accountId)
@@ -1249,7 +1262,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     }
     const result = await submit(opKey(gateway, accountId, 'logout'), OP_LABELS.logout, () =>
       tdApi.logoutAccount(accountId), TD_SESSION_LOGOUT_TIMEOUT_MS)
-    if (result.ok) clearRealtimeAccountRows(accountId)
+    if (result.ok) clearOnlineOnlyAccountRows(accountId)
     return result
   }
 
@@ -1347,10 +1360,11 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
    * 缺 instance_id、payload 自校验不一致或字段非法的帧忽略；**不做字段清空推断**
    *（契约 td-status §2.4/§3：清空时机由发送方决定，前端以字段值变化为准）。
    *
-   * #736 / ADR 0079 决策 2：观察到 `Ready → 非 Ready`（登出、断线、Offline、登录失败、
-   * LoggingIn 等一切离开在线的路径）时，立即清除该账户在实时视图的残留行。旧状态必须
-   * **在写入新状态前**读取——写后旧值已被覆盖。非 Ready → 非 Ready 不清（已清过，
-   * 重复清只会掩盖状态机问题）。
+   * #736 / #792 / ADR 0079 决策 2 + Amend：观察到 `Ready → 非 Ready`（登出、断线、Offline、
+   * 登录失败、LoggingIn 等一切离开在线的路径）时，立即清除该账户的**在线口径**行
+   * （委托 / 成交）；持仓 / 资金行保留（转为离线行，视图按 `isTdAccountReady` 弱化）。
+   * 旧状态必须**在写入新状态前**读取——写后旧值已被覆盖。非 Ready → 非 Ready 不清
+   * （已清过，重复清只会掩盖状态机问题）。
    */
   function applyTdStatus(instanceId: string | undefined, payload: TdStatusPayload | undefined): void {
     if (!instanceId) return
@@ -1365,7 +1379,7 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
     if (typeof rawState !== 'string' || rawState === '') return
     const previousState = statuses.value[instanceId]?.state
     statuses.value[instanceId] = payload
-    if (previousState === 'Ready' && rawState !== 'Ready') clearRealtimeAccountRows(instanceId)
+    if (previousState === 'Ready' && rawState !== 'Ready') clearOnlineOnlyAccountRows(instanceId)
   }
 
   // === 注册表加载 ===

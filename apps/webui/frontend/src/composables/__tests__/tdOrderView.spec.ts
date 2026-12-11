@@ -4,6 +4,7 @@ import {
   formatTdPrice,
   formatTdAvgPrice,
   formatTdTime,
+  tdDirectionColorClass,
   tdDirectionText,
   tdPositionEffectText,
   tdOrderStatusText,
@@ -145,6 +146,18 @@ describe('tdOrderView · 枚举中文文案（契约 rest §2.9.3 枚举取值�
     // 契约内的 `Unknown` 走文案映射（显示「未知」），不再原样回显成英文——
     // issue #367 把它变成一等取值后，旧的「原样回显」断言固化的是新行为之前的语义。
     expect(tdOrderStatusText('Unknown' as never)).toBe('未知')
+  })
+})
+
+describe('tdOrderView · 方向语义色类（#792：仪表盘与交易数据页共用同一份映射）', () => {
+  it('Long = 买/多 → trade-buy（涨色，红）；Short = 卖/空 → trade-sell（跌色，绿）', () => {
+    expect(tdDirectionColorClass('Long')).toBe('trade-buy')
+    expect(tdDirectionColorClass('Short')).toBe('trade-sell')
+  })
+
+  it('Net / Unknown 不染方向色（返回空串，中性样式由调用方按语境决定）', () => {
+    expect(tdDirectionColorClass('Net')).toBe('')
+    expect(tdDirectionColorClass('Unknown')).toBe('')
   })
 })
 

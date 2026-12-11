@@ -39,6 +39,30 @@ export function tdSessionState(row: {
   )
 }
 
+/**
+ * 账户当前是否在线（Ready）——仪表盘离线行弱化与资金刷新可点性的唯一判据（#792 /
+ * ADR 0079 Amend）。
+ *
+ * **状态镜像优先，信封只作降级回落**：登出 / 断线 / 登录失败经 WS `td_rtn_status` 状态帧
+ * 立即反映（契约 td-status §3），而 REST 信封 `online_accounts` 只在重拉基线时更新——
+ * 只看信封会让「刚登出」的账户在下一帧基线到达前仍被当成在线（刷新按钮可点、行不弱化）。
+ * 状态镜像尚未到达（首屏 / 重连快照未到）时回落信封，避免把真在线账户误判成离线。
+ *
+ * 与 `tdAccounts` 行的 `isFailed` / 进度**不是同一件事**：那两者描述会话建立到哪一步，
+ * 本判据只回答「现在能不能把这个账户当作在线（实时）”。
+ */
+export function isTdAccountReady(
+  accountId: string,
+  statuses: Readonly<Record<string, { state?: TdState | string } | undefined>>,
+  envelopeOnlineAccounts: readonly string[],
+): boolean {
+  const state = statuses[accountId]?.state
+  // 状态镜像存在且非空 = 有细状态事实，以它为准（不拿信封覆盖更新的状态帧）
+  if (state !== null && state !== undefined && state !== '') return state === 'Ready'
+  // 状态缺失 = 首屏 / WS 快照未到的降级路径：回落信封的 Ready 集合
+  return envelopeOnlineAccounts.includes(accountId)
+}
+
 /** 交易登录链的五个失败态（ADR 0059 决策 1：失败停在失败阶段，不回退到上一格） */
 const TD_FAILED_STATES: readonly string[] = [
   'AuthFailed',

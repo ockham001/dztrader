@@ -135,15 +135,28 @@ protected:
         };
     }
 
-    /// 以默认在线集合（ACC1）与当前交易日执行查询；非法游标/参数时返回 nullopt。
+    /// 以默认**仪表盘账户范围**（ACC1）与当前交易日执行查询；非法游标/参数时返回 nullopt。
+    ///
+    /// #792：实时路径的「账户范围」（scope）与信封 `online_accounts` 是两个独立集合，
+    /// 缺省把两者设为同一集合（范围 = 在线）只覆盖「范围 ⊆ 在线」的子集；范围更宽或含离线
+    /// 账户的用例用 {@link run_with_online} 显式区分两个集合。
     std::optional<nlohmann::json> run(const std::map<std::string, std::string>& raw,
-                                      std::vector<std::string> online = {"ACC1"},
+                                      std::vector<std::string> scope = {"ACC1"},
                                       std::optional<std::string> day = std::string("20261009")) {
+        return run_with_online(raw, scope, /*online=*/scope, day);
+    }
+
+    /// 同时指定账户范围与信封在线集合（二者不同：#792 起范围可以比在线集合宽）。
+    std::optional<nlohmann::json> run_with_online(
+        const std::map<std::string, std::string>& raw,
+        std::vector<std::string> scope,
+        std::vector<std::string> online,
+        std::optional<std::string> day = std::string("20261009")) {
         const auto parsed = TdPositionsQuery::parse(params(raw));
         if (!parsed.has_value()) {
             return std::nullopt;
         }
-        return query().execute(*parsed, online, day);
+        return query().execute(*parsed, scope, online, day);
     }
 
     /// 行里的 instrument 集合（顺序无关断言用）。
@@ -157,55 +170,93 @@ protected:
 };
 
 // ============================================================================
-// 账户范围（ADR 0079 决策 2 / 契约 rest §2.9.1：只覆盖在线（Ready）账户）
+// 账户范围（#792 / ADR 0079 Amend：实时 = 仪表盘账户范围——注册表 ∪ 配置镜像 ∩ 存活网关
+// 进程，含未登录 / 网关未运行的账户；委托/成交/统计仍为在线（Ready）口径）
 // ============================================================================
 
-TEST_F(TdPositionsQueryTest, OfflineAccountRowsAreNotReturned) {
+TEST_F(TdPositionsQueryTest, DashboardScopeRowsAreReturnedEvenWhenAccountIsNotOnline) {
     create_db();
-    // ACC2 不在在线集合里（离线 / 已登出 / 已删除）：库里的历史持仓行一行不动，
-    // 但实时列表不返回它（历史由交易数据页按交易日直查）。
+    // ACC2 不在线（已登出 / 网关进程未运行），但仍在仪表盘账户范围里：库里的持仓行必须
+    // 返回（#792——登出不再清行，只有删除账户才移除）。
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
-    insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC2", .instrument_id = "rb2610", .seq = 2});
 
-    const auto body = run({}, /*online=*/{"ACC1"});
+    // 信封 online_accounts 仍只含真实在线账户：范围更宽不改变信封事实。
+    const auto body = run_with_online({}, /*scope=*/{"ACC1", "ACC2"}, /*online=*/{"ACC1"});
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE(body->at("available").get<bool>());
     std::set<std::string> accounts;
     for (const auto& item : body->at("items")) {
         accounts.insert(item.at("account_id").get<std::string>());
     }
-    EXPECT_EQ(accounts, (std::set<std::string>{"ACC1"}));
+    EXPECT_EQ(accounts, (std::set<std::string>{"ACC1", "ACC2"}))
+        << "a dashboard-scope account keeps its rows even when not logged in";
+    ASSERT_EQ(body->at("online_accounts").size(), 1U);
+    EXPECT_EQ(body->at("online_accounts")[0].get<std::string>(), "ACC1")
+        << "online_accounts must stay the Ready set, not the query scope";
 }
 
-TEST_F(TdPositionsQueryTest, OfflineAccountRowsAreNotListedEvenWhenNoOnlineAccounts) {
+TEST_F(TdPositionsQueryTest, DashboardScopeRowsAreListedEvenWhenNoOnlineAccounts) {
     create_db();
-    // 库里只有离线账户的快照行；在线集合为空 → items 必须为空（账户范围不能从库里反推）。
+    // 库里只有离线账户（会话已登出）的快照行；范围由调用方给出（注册表 / 配置镜像）→
+    // 行必须返回，而信封 online_accounts 为空：范围不冒充在线事实，也不从库里反推。
     insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
     insert_account({.account_id = "ACC2", .date = "20261009", .seq = 2});
 
-    const auto body = run({}, /*online=*/{});
+    const auto body = run_with_online({}, /*scope=*/{"ACC2"}, /*online=*/{});
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE(body->at("available").get<bool>());
-    EXPECT_TRUE(body->at("items").empty());
+    ASSERT_EQ(body->at("items").size(), 1U);
+    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "ACC2");
+    EXPECT_TRUE(body->at("online_accounts").empty());
 }
 
 TEST_F(TdPositionsQueryTest, OnlineAccountWithoutRowsStaysInEnvelopeButNotInItems) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     // ACC9 刚登录、库里还没有任何行：仍在信封 online_accounts 里，但不产生持仓行。
-    const auto body = run({}, /*online=*/{"ACC1", "ACC9"});
+    const auto body = run({}, /*scope=*/{"ACC1", "ACC9"});
     ASSERT_TRUE(body.has_value());
     EXPECT_EQ(body->at("online_accounts").size(), 2U);
     EXPECT_EQ(instruments(*body), std::vector<std::string>{"rb2601"});
 }
 
-TEST_F(TdPositionsQueryTest, AccountsFilterCannotSelectOfflineAccount) {
+TEST_F(TdPositionsQueryTest, AccountsFilterIntersectsDashboardScope) {
     create_db();
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     insert_position({.account_id = "ACC2", .instrument_id = "rb2610", .seq = 2});
 
-    // accounts 过滤与在线集合求交（契约 rest §2.9.2）：离线账户即使库里有行也选不出来。
-    const auto body = run({{"accounts", "ACC2"}}, /*online=*/{"ACC1"});
+    // accounts 过滤与**范围**求交（契约 rest §2.9.2）：ACC2 在范围内（哪怕不在线）→ 选得
+    // 出来；这正是 #792 与旧口径的分歧点（旧口径与在线集合求交 → 空列表）。
+    const auto body = run({{"accounts", "ACC2"}}, /*scope=*/{"ACC1", "ACC2"});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_TRUE(body->at("available").get<bool>());
+    ASSERT_EQ(body->at("items").size(), 1U);
+    EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "ACC2");
+}
+
+TEST_F(TdPositionsQueryTest, EnvelopeOnlineAccountsStaysReadyOnlyWhenScopeIsWider) {
+    create_db();
+    insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC2", .instrument_id = "rb2610", .seq = 2});
+
+    // #792 契约 §2.9.2：信封 online_accounts = 实时在线（Ready）集合，字段语义不变；
+    // 范围（scope）可以更宽（ACC2 未登录）。两个集合必须分开生效。
+    const auto body = run_with_online({}, /*scope=*/{"ACC1", "ACC2"}, /*online=*/{"ACC1"});
+    ASSERT_TRUE(body.has_value());
+    EXPECT_EQ(body->at("items").size(), 2U) << "both accounts are inside the dashboard scope";
+    EXPECT_EQ(body->at("online_accounts"), nlohmann::json::array({"ACC1"}))
+        << "the envelope keeps reporting Ready accounts only";
+}
+
+TEST_F(TdPositionsQueryTest, AccountsFilterCannotSelectAccountOutsideScope) {
+    create_db();
+    insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
+    insert_position({.account_id = "ACC2", .instrument_id = "rb2610", .seq = 2});
+
+    // accounts 过滤与范围求交：**范围外**账户即使库里有行也选不出来（#792 后范围不再
+    // 等于在线集合，但「过滤不能越出范围」这一条不变）。
+    const auto body = run({{"accounts", "ACC2"}}, /*scope=*/{"ACC1"});
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE(body->at("available").get<bool>());
     EXPECT_TRUE(body->at("items").empty());
@@ -213,7 +264,7 @@ TEST_F(TdPositionsQueryTest, AccountsFilterCannotSelectOfflineAccount) {
 
 TEST_F(TdPositionsQueryTest, NoAccountsAtAllIsEmptyListNotDegraded) {
     create_db();
-    const auto body = run({}, /*online=*/{});
+    const auto body = run({}, /*scope=*/{});
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE(body->at("available").get<bool>());
     EXPECT_TRUE(body->at("items").empty());
@@ -224,13 +275,13 @@ TEST_F(TdPositionsQueryTest, EmptyOnlineSetWithMalformedCursorIsRejected) {
     create_db();
     // 无在线账户 ≠ 跳过参数校验：非法 / 作用域不符的游标仍必须 400（契约 rest §2.9.2），
     // 不得静默返回空页。
-    EXPECT_FALSE(run({{"cursor", "not-a-valid-cursor"}}, /*online=*/{}).has_value());
+    EXPECT_FALSE(run({{"cursor", "not-a-valid-cursor"}}, /*scope=*/{}).has_value());
 }
 
 TEST_F(TdPositionsQueryTest, EmptyOnlineSetStillDegradesWhenDatabaseMissing) {
     // 不建库，且无在线账户：仍要探测交易库可用性——「库不可读」不能冒充「没有数据」
     // （契约 rest §2.9.8）。
-    const auto body = run({}, /*online=*/{});
+    const auto body = run({}, /*scope=*/{});
     ASSERT_TRUE(body.has_value());
     EXPECT_FALSE(body->at("available").get<bool>());
     EXPECT_EQ(body->at("reason").get<std::string>(), "not_found");
@@ -241,7 +292,7 @@ TEST_F(TdPositionsQueryTest, AccountsFilterNarrowsOnlineSet) {
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     insert_position({.account_id = "ACC2", .instrument_id = "rb2601"});
 
-    const auto body = run({{"accounts", "ACC2"}}, /*online=*/{"ACC1", "ACC2"});
+    const auto body = run({{"accounts", "ACC2"}}, /*scope=*/{"ACC1", "ACC2"});
     ASSERT_TRUE(body.has_value());
     ASSERT_EQ(body->at("items").size(), 1U);
     EXPECT_EQ(body->at("items")[0].at("account_id").get<std::string>(), "ACC2");
@@ -252,7 +303,7 @@ TEST_F(TdPositionsQueryTest, UnknownAccountInFilterIsIgnored) {
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
 
     // 未知账户忽略、不报错（契约 rest §2.9.2）。
-    const auto body = run({{"accounts", "ACC1,NOPE"}}, /*online=*/{"ACC1"});
+    const auto body = run({{"accounts", "ACC1,NOPE"}}, /*scope=*/{"ACC1"});
     ASSERT_TRUE(body.has_value());
     ASSERT_EQ(body->at("items").size(), 1U);
 }
@@ -306,7 +357,7 @@ TEST_F(TdPositionsQueryTest, AccountWithNoSnapshotRowsIsOmitted) {
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601"});
     insert_raw_order("ACC2", "20261009");  // 只有委托，无任何快照行
 
-    const auto body = run({}, /*online=*/{"ACC1", "ACC2"});
+    const auto body = run({}, /*scope=*/{"ACC1", "ACC2"});
     ASSERT_TRUE(body.has_value());
     // ACC2 无锚点日 → 不产生行（也不会因为「无行」被误算成空仓行）。
     ASSERT_EQ(body->at("items").size(), 1U);
@@ -420,8 +471,8 @@ TEST_F(TdPositionsQueryTest, OrderIsAccountThenInstrumentThenDirectionAscending)
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601", .direction = 1, .seq = 3});
     insert_position({.account_id = "ACC1", .instrument_id = "rb2601", .direction = -1, .seq = 4});
 
-    // 两个账户都在线：行序是跨账户的 (account_id, instrument_id, direction) 升序。
-    const auto body = run({}, /*online=*/{"ACC1", "ACC2"});
+    // 两个账户都在仪表盘范围内：行序是跨账户的 (account_id, instrument_id, direction) 升序。
+    const auto body = run({}, /*scope=*/{"ACC1", "ACC2"});
     ASSERT_TRUE(body.has_value());
     ASSERT_EQ(body->at("items").size(), 4U);
     // (ACC1, rb2601, -1) < (ACC1, rb2601, 1) < (ACC1, rb2610, 1) < (ACC2, rb2601, 1)
@@ -647,7 +698,7 @@ TEST_F(TdPositionsQueryTest, HistoricalDateIncludesOfflineAccountEvenWithoutOnli
                      .volume = 4,
                      .seq = 1});
 
-    const auto body = run({{"date", "20261008"}}, /*online=*/{}, /*day=*/std::nullopt);
+    const auto body = run({{"date", "20261008"}}, /*scope=*/{}, /*day=*/std::nullopt);
     ASSERT_TRUE(body.has_value());
     EXPECT_TRUE((*body)["available"].get<bool>());
     ASSERT_EQ((*body)["items"].size(), 1U);
@@ -659,13 +710,12 @@ TEST_F(TdPositionsQueryTest, HistoricalDateAccountsFilterDoesNotIntersectOnlineS
     insert_position({.account_id = "ACC_GONE", .date = "20261008", .instrument_id = "rb2601"});
     insert_position({.account_id = "ACC1", .date = "20261008", .instrument_id = "cu2601"});
 
-    const auto selected =
-        run({{"date", "20261008"}, {"accounts", "ACC_GONE"}}, /*online=*/{"ACC1"});
+    const auto selected = run({{"date", "20261008"}, {"accounts", "ACC_GONE"}}, /*scope=*/{"ACC1"});
     ASSERT_TRUE(selected.has_value());
     ASSERT_EQ((*selected)["items"].size(), 1U);
     EXPECT_EQ((*selected)["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
 
-    const auto other = run({{"date", "20261008"}, {"accounts", "ACC1"}}, /*online=*/{"ACC1"});
+    const auto other = run({{"date", "20261008"}, {"accounts", "ACC1"}}, /*scope=*/{"ACC1"});
     ASSERT_TRUE(other.has_value());
     ASSERT_EQ((*other)["items"].size(), 1U);
     EXPECT_EQ((*other)["items"][0]["account_id"].get<std::string>(), "ACC1");

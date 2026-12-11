@@ -466,6 +466,9 @@ private:
 /// **不承诺「已写入」**：`sync_instruments` 默认 false 时只查不落库（ADR 0071 决策 5），
 /// 说「已写入」是假话；文案只报查询到的条数。
 ///
+/// **推送门控**（#792）：仅在该账户勾选「写入合约字典」（`sync_instruments == true`）时才会
+/// 被推送——默认关闭的账户不产生这条无信息量通知；文案本身不因门控变化。
+///
 /// @param display_name 展示名（`account_display_name` 的返回值）
 /// @param count 本轮装载到的合约条数（`instrument_exchange_map_.size()`；0 也照报）
 /// @return 固定文案「账户 {展示名} 查询到 {N} 个合约」

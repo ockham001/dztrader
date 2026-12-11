@@ -20,7 +20,8 @@ vi.mock('@/api/td', () => ({
  * 与委托/成交 store 的关键差异在此被逐条固定：
  * - 绝对态：REST 基线**替换**（消失的业务键必须丢），不是有界窗口追加；
  * - 无 sort_key：顺序 = 服务端 `(account_id, instrument_id, direction)` 升序；
- * - 账户全集 = 在线集合 ∪ 行内 account_id（服务端只返回在线账户，行内并集是对信封缺口的防御）；
+ * - 账户全集 = 在线集合 ∪ 行内 account_id（#792 起服务端按仪表盘账户范围返回行，行可属于离线
+ *   账户；信封 `online_accounts` 仍是 Ready 集合，行内并集同时覆盖信封缺口）；
  * - `volume=0` 零帧 = 删行，不是插入 0 行。
  */
 function position(overrides: Partial<TdPositionRow> = {}): TdPositionRow {
@@ -274,7 +275,8 @@ describe('useTdPositionsStore · 分组与展示面（用户确认口径：一�
   })
 
   it('账户全集按数据推导：在线集合 ∪ 行内 account_id（不是只看 online_accounts）', async () => {
-    // 服务端只返回在线账户；行内并集覆盖「基线翻页中 / 信封缺口」的中间窗口
+    // #792：服务端按仪表盘账户范围返回行（含离线账户的最后快照）；acc_b 不在 Ready 集合但
+    // 有快照行，仍是合法筛选项——行内并集同时覆盖「基线翻页中 / 信封缺口」的中间窗口
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse(
       [
         position({ account_id: 'acc_a', instrument_id: 'rb2601' }),
@@ -286,17 +288,6 @@ describe('useTdPositionsStore · 分组与展示面（用户确认口径：一�
 
     expect(store.onlineAccounts).toEqual(['acc_a'])
     expect(store.accounts).toEqual(['acc_a', 'acc_b'])
-  })
-
-  it('anchorDates 去重升序：多账户锚点日不同时面板不得只标一个日期', async () => {
-    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
-      position({ account_id: 'acc_a', date: '20260808' }),
-      position({ account_id: 'acc_b', date: '20260807' }),
-    ]))
-    const store = useTdPositionsStore()
-    await store.init()
-
-    expect(store.anchorDates).toEqual(['20260807', '20260808'])
   })
 })
 

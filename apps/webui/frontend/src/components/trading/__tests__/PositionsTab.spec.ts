@@ -131,6 +131,12 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     // 一行一条 (account, instrument, direction)：不按合约分组/轧差
     const directions = wrapper.findAll('.stub-row .td-position__col--direction').map(cell => cell.text())
     expect(directions).toEqual(['多', '空'])
+    // #792：方向色语义与仪表盘一致——多（Long）= trade-buy（涨色红）、空（Short）= trade-sell（跌色绿）
+    const directionCells = wrapper.findAll('.stub-row .td-position__col--direction')
+    expect(directionCells[0]!.classes()).toContain('trade-buy')
+    expect(directionCells[0]!.classes()).not.toContain('trade-sell')
+    expect(directionCells[1]!.classes()).toContain('trade-sell')
+    expect(directionCells[1]!.classes()).not.toContain('trade-buy')
     // 展示名来自 accountMeta（account_name 空则回落 account_id）
     const accounts = wrapper.findAll('.stub-row .td-position__col--account').map(cell => cell.text())
     expect(accounts).toEqual(['acc_a', '乙账户'])
@@ -143,6 +149,26 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     ))
     expect(volumes[0]).toEqual(['5', '2', '3', '1'])
     expect(volumes[1]).toEqual(['1', '1', '0', '0'])
+    wrapper.unmount()
+  })
+
+  it('方向色语义与仪表盘一致（#792）：净 / 未知不染买卖色（中性）', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([
+      position({ direction: 'Net', instrument_id: 'cu2601', seq: 9 }),
+      position({ direction: 'Unknown', instrument_id: 'al2601', seq: 10 }),
+    ]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    /** 按方向文案取方向单元格（行序由服务端 (account, instrument, direction) 升序决定） */
+    const cell = (text: string) =>
+      wrapper.findAll('.stub-row .td-position__col--direction').find(node => node.text() === text)!
+
+    for (const text of ['净', '未知']) {
+      const neutral = cell(text)
+      expect(neutral.classes()).not.toContain('trade-buy')
+      expect(neutral.classes()).not.toContain('trade-sell')
+    }
     wrapper.unmount()
   })
 

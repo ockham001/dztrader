@@ -112,23 +112,26 @@ std::optional<TdPositionsQuery::Params> TdPositionsQuery::parse(
 
 std::optional<nlohmann::json> TdPositionsQuery::execute(
     const Params& params,
+    const std::vector<std::string>& scope_accounts,
     const std::vector<std::string>& online_accounts,
     const std::optional<std::string>& trading_day) const {
     // 历史模式（请求带 `date`，契约 rest §2.9.1/§2.9.2）：按**请求日**直查交易库，
-    // **不套用锚点日、不与在线集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
+    // **不套用锚点日、不与任何账户集合求交**（可查离线 / 已删除账户）；缺省路径保持原行为。
     const bool history = params.date.has_value();
 
-    // 信封：历史模式 `trading_day` = 请求的 date；`online_accounts` 仍是实时在线集合。
+    // 信封：历史模式 `trading_day` = 请求的 date；`online_accounts` 恒为实时在线集合
+    // （契约 §2.9.2 字段语义不变——#792 起实时范围可以比它宽，信封事实不跟着变宽）。
     // 持仓行自己的 date 在历史模式 = 请求日（§2.9.4），不是锚点日。
     nlohmann::json body = td_list_envelope(history ? params.date : trading_day, online_accounts);
 
-    // 账户范围：实时 = 请求过滤 ∩ 在线集合（ADR 0079 决策 2）；历史 = 请求过滤本身
-    // （空 = 该日全部账户，含已删除；非空 = 只按这些账户过滤）。
-    std::vector<std::string> scope_accounts;
+    // 账户范围：实时 = 请求过滤 ∩ 仪表盘账户范围（#792：注册表 ∪ 配置镜像 ∩ 存活网关进程，
+    // 含未登录 / 网关未运行账户）；历史 = 请求过滤本身（空 = 该日全部账户，含已删除；
+    // 非空 = 只按这些账户过滤）。
+    std::vector<std::string> effective_accounts;
     if (history) {
-        scope_accounts = params.accounts;
+        effective_accounts = params.accounts;
     } else {
-        scope_accounts = td_scope_accounts(params.accounts, online_accounts);
+        effective_accounts = td_scope_accounts(params.accounts, scope_accounts);
     }
 
     // 锚点日（ADR 0046）只服务实时路径；历史模式不取锚点日（否则查旧日会被「最近一次
@@ -140,14 +143,14 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         if (!conn->connected()) {
             return td_degraded_body(conn->reason());
         }
-    } else if (!scope_accounts.empty()) {
+    } else if (!effective_accounts.empty()) {
         // 只读连接 + schema 版本校验（契约 rest §2.9.8）：抽取在 td_read_db，与统计重算共用。
         conn.emplace(TdReadConnection::open(db_paths_.trade(), busy_timeout_ms_));
         if (!conn->connected()) {
             return td_degraded_body(conn->reason());
         }
         bool anchors_ok = true;
-        anchors = td_account_anchor_days(conn->handle(), scope_accounts, &anchors_ok);
+        anchors = td_account_anchor_days(conn->handle(), effective_accounts, &anchors_ok);
         if (!anchors_ok) {
             return td_degraded_body(kTdReasonQueryFailed);
         }
@@ -157,7 +160,7 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     // 历史 = 端点 + accounts + `td_history_scope_token(date)`。校验在「空列表」早退之前，
     // 且空 / 非空两条路径共用同一份实现——作用域不符/非法游标一律 400，不静默返回空页。
     const std::string scope_token = history ? td_history_scope_token(*params.date)
-                                            : anchor_scope_token(anchors, scope_accounts);
+                                            : anchor_scope_token(anchors, effective_accounts);
     const uint64_t scope = td_cursor_scope(kPositionsEndpoint, params.accounts, scope_token);
     std::optional<PositionsCursor> cursor;
     if (!params.cursor.empty()) {
@@ -171,9 +174,9 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         }
     }
 
-    // 无在线账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
+    // 无范围内账户：空列表语义（不是错误），但仍探测交易库可用性——「库不可读」与
     // 「没有数据」是不同事实（契约 rest §2.9.8）。仅实时路径有该早退。
-    if (!history && scope_accounts.empty()) {
+    if (!history && effective_accounts.empty()) {
         return td_list_with_availability(std::move(body), db_paths_.trade(), busy_timeout_ms_);
     }
 
@@ -188,7 +191,7 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     // 锚点对条件（实时路径；历史模式用请求日直接过滤 `date`）。
     TdAnchorPairs anchor_pairs;
     if (!history) {
-        anchor_pairs = td_anchor_pairs(scope_accounts, anchors, "p.");
+        anchor_pairs = td_anchor_pairs(effective_accounts, anchors, "p.");
         if (anchor_pairs.empty()) {
             body["items"] = nlohmann::json::array();
             return body;
@@ -206,16 +209,16 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
         " WHERE p.volume > 0";
     if (history) {
         sql += " AND p.date = ?";
-        if (!scope_accounts.empty()) {
+        if (!effective_accounts.empty()) {
             sql += " AND p.account_id IN (";
-            for (size_t i = 0; i < scope_accounts.size(); ++i) {
+            for (size_t i = 0; i < effective_accounts.size(); ++i) {
                 sql += i == 0 ? "?" : ",?";
             }
             sql += ")";
         }
     } else {
         sql += " AND p.account_id IN (";
-        for (size_t i = 0; i < scope_accounts.size(); ++i) {
+        for (size_t i = 0; i < effective_accounts.size(); ++i) {
             sql += i == 0 ? "?" : ",?";
         }
         sql += ") AND (";
@@ -245,7 +248,7 @@ std::optional<nlohmann::json> TdPositionsQuery::execute(
     if (history) {
         sqlite3_bind_text(stmt, bind_index++, params.date->c_str(), -1, SQLITE_TRANSIENT);
     }
-    for (const auto& account : scope_accounts) {
+    for (const auto& account : effective_accounts) {
         sqlite3_bind_text(stmt, bind_index++, account.c_str(), -1, SQLITE_TRANSIENT);
     }
     if (!history) {

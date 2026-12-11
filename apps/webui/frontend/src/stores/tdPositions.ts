@@ -20,8 +20,9 @@ import type { TdDegradedReason, TdMarketReason, TdPositionRow, TdRecentPayload }
  * - 列表工厂是有界窗口（超过 capacity 丢最旧行）；持仓是**绝对态**，丢一行就是向用户宣告
  *   一份并不存在的空仓（契约 webui-ws §5 第 13 条：不用假数据/假空态冒充）。
  * - 列表工厂的账户筛选选项来自信封 `online_accounts`；持仓的账户全集由**在线集合 ∪ 行内
- *   account_id** 推导（服务端只返回在线账户，行内并集是对信封缺口的防御；见
- *   {@link useTdPositionsStore} 的 `accounts`）。
+ *   account_id** 推导（#792 / ADR 0079 Amend：服务端按**仪表盘账户范围**返回行——含未登录 /
+ *   网关进程未运行账户的最后快照，信封 `online_accounts` 仍是 Ready 集合；行内并集是对
+ *   信封缺口的防御；见 {@link useTdPositionsStore} 的 `accounts`）。
  *
  * 因此本文件是持仓**更小的一份** store：REST 基线 + 全量分页、WS 单行绝对态覆盖（同键
  * `seq` 大者胜，`volume=0` 删行）、降级退避、`data_changed` 重置。合并/分组纯函数在
@@ -52,12 +53,12 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 持仓行（绝对态；按服务端 `(account_id, instrument_id, direction)` 升序） */
   const rows = ref<TdPositionRow[]>([])
   /**
-   * 账户全集：在线集合 ∪ 已返回行的 account_id（服务端只返回在线账户；并集是对信封缺口的
-   * 防御，见 `ingestAccountUniverse`）。信封没有独立的账户全集字段，因此由数据推导；
-   * 筛选生效期间只增不减。
+   * 账户全集：在线集合 ∪ 已返回行的 account_id（#792 / ADR 0079 Amend：服务端按仪表盘账户
+   * 范围返回行，行可属于未登录 / 网关未运行但仍有最后快照的账户；`onlineAccounts` 仍是
+   * Ready 集合。并集同时覆盖信封缺口，见 `ingestAccountUniverse`）；筛选生效期间只增不减。
    */
   const accounts = ref<string[]>([])
-  /** 在线（Ready）账户集合（信封 online_accounts；仅用于展示与推导全集，不是筛选上限） */
+  /** 在线（Ready）账户集合（信封 online_accounts；仅用于离线判据兜底与推导全集，不是筛选上限） */
   const onlineAccounts = ref<string[]>([])
   /** 用户选中的账户（默认全选；空 Set 且未改过筛选 = 全部在线账户） */
   const accountFilter = ref<Set<string>>(new Set())
@@ -120,14 +121,7 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   /** 行情库不可用的轻提示文案（列表可用时才有内容；交易库降级时不叠加） */
   const marketHintText = computed<string>(() => tdMarketHintFor(available.value, marketReason.value))
 
-  /** 行内数据日期的去重集合（升序）；多个 = 各账户锚点日不同，面板不得只标一个日期 */
-  const anchorDates = computed<string[]>(() => {
-    const dates = new Set<string>()
-    for (const row of rows.value) dates.add(row.date)
-    return [...dates].sort()
-  })
-
-  /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部在线账户） */
+  /** 请求用的 accounts 参数：全选时 undefined（契约 rest §2.9.2 缺省 = 全部范围内账户） */
   function accountsParam(): string[] | undefined {
     if (allAccountsSelected.value) return undefined
     return effectiveAccounts.value
@@ -171,7 +165,8 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   }
 
   /**
-   * 账户全集推导（服务端只返回在线账户；信封没有独立的账户全集字段，因此由数据推导）。
+   * 账户全集推导（#792 / ADR 0079 Amend：服务端按仪表盘账户范围返回行，行可属于离线账户；
+   * 信封 `online_accounts` 仍是 Ready 集合。信封没有独立的账户全集字段，因此由数据推导）。
    *
    * - **未筛选**时响应即全集：在线集合 ∪ 本页行出现的账户（权威，可增可减）；
    * - **筛选生效**时响应只含被选中账户，用它重建全集会把其他账户从筛选项里抹掉：
@@ -195,6 +190,10 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
    *
    * 持仓是绝对态，面板需要完整集合才能正确聚合（缺一页会让净仓数字偏小，属「用假数据冒充」）。
    * 因此这里主动翻完全部分页，而不是等用户滚动——与列表工厂的按需预取刻意不同。
+   *
+   * #792 / ADR 0079 Amend：服务端实时返回的是**仪表盘账户范围**（账户注册表 ∪ 配置镜像 ∩
+   * 已注册交易网关进程）内有快照的账户行——含未登录 / 网关进程未运行的账户的最后快照；
+   * 信封 `online_accounts` 仍是 Ready 集合，只用于在线判据兜底。
    */
   async function loadBaseline(): Promise<void> {
     if (disposed) return
@@ -404,11 +403,12 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
   }
 
   /**
-   * 按账户立即清除该账户的实时行（#736 / ADR 0079 决策 2）。
+   * 按账户立即清除该账户的持仓行——**只在删除账户时调用**（#792 / ADR 0079 Amend）。
    *
-   * 仪表盘是**实时视图**、只展示在线账户；账户登出 / 删除 / 会话失效后，其持仓行必须
-   * 立即消失，不能只靠下一次 REST 重拉（WS 旧行会一直挂在列表里）。清理由交易账户
-   * store（`stores/tdAccounts`）在对应事件受理后调用，本函数不发起任何请求。
+   * #792 起仪表盘持仓行展示的是仪表盘账户范围（含未登录 / 网关进程未运行的账户的最后
+   * 快照），**登出 / 断线不再清行**：账户只是离线，行应保留并弱化显示。只有删除账户
+   * （从注册表消失）才移除行。清理由交易账户 store（`stores/tdAccounts`）在对应事件
+   * 受理后调用，本函数不发起任何请求。
    *
    * 同步维护的不变量：
    * - 行删除后**重建 `maxSeq` 水位**：该账户的水位随行一起消失，避免重新登录后首帧
@@ -416,8 +416,8 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
    * - 从 `accounts` / `onlineAccounts` 移除；若 `accountFilter` 选中了它则移除该项
    *   （「空 Set + 未改过 = 全选」的筛选状态机不变，未改过筛选时 `accountFilter` 仍与
    *   `accounts` 保持一致）；
-   * - `initialized` / `tradingDay` / 错误态**保持不变**：清行是实时视图的账户集合变化，
-   *   不是基线重置，不得借此宣告「无数据」（空态由 `composables/tdPanelState` 判定）。
+   * - `initialized` / `tradingDay` / 错误态**保持不变**：清行是账户集合变化，不是基线
+   *   重置，不得借此宣告「无数据」（空态由 `composables/tdPanelState` 判定）。
    *
    * 刻意**不** gate 在 `initialized` 上：未初始化时 store 里也可能已有 WS 增量行（单例
    * store 在页面卸载期间仍收帧），清理路径必须总是安全且幂等。
@@ -465,7 +465,6 @@ export const useTdPositionsStore = defineStore('tdPositions', () => {
     isEmpty,
     effectiveAccounts,
     allAccountsSelected,
-    anchorDates,
     init,
     refresh,
     resetAndReload,

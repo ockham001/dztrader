@@ -1985,9 +1985,13 @@ describe('useTdAccountsStore · 自动登录排程 pending 兜底（#530 M6）',
 })
 
 // ============================================================================
-// #736 / #749 / ADR 0079 决策 2：账户登出 / 删除 / 会话失效后，实时视图（持仓 + 资金 +
-// 委托 + 成交）必须**立即**清除该账户的残留行，不能只靠下一次 REST 重拉（WS 旧行会一直
-// 挂在列表里）。#736 覆盖持仓 / 资金，#749 把同一入口扩到委托 / 成交。
+// #736 / #749 / #792 / ADR 0079 决策 2 + Amend：账户离开在线集合 / 被删除后的行清除语义。
+//
+// - **登出 / 会话失效（Ready → 非 Ready）**：只清**在线口径**的委托 / 成交行（未登录即清空）；
+//   持仓 / 资金行**保留**——#792 起它们展示仪表盘账户范围（含离线账户的最后快照），登出只让
+//   行转为离线样式（视图按 `isTdAccountReady` 弱化），不能删数据行；
+// - **删除账户**：四个 store 全清（账户已从仪表盘账户范围消失）。
+//
 // 造数直接喂 WS 事件（四个数据 store 的公开入口），不 mock 它们的 REST——清理路径本来
 // 就不该发请求，若实现偷偷重拉基线会直接炸在未 mock 的 API 上。
 // ============================================================================
@@ -1995,7 +1999,7 @@ describe('useTdAccountsStore · 自动登录排程 pending 兜底（#530 M6）',
 /** 委托/成交工厂的批量合并回调（约 10Hz）：本套用可注入调度器同步驱散，不依赖真实定时器 */
 let pendingBatchCallbacks: Array<() => void> = []
 
-describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行（#736 / #749 / ADR 0079 决策 2）', () => {
+describe('useTdAccountsStore · 账户离开在线集合 / 删除后的行清除语义（#736 / #749 / #792 / ADR 0079 决策 2 + Amend）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
@@ -2076,7 +2080,7 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
   // ---- (a) 会话失效：状态帧离开 Ready ----
 
-  it('applyTdStatus Ready→Disconnected（断线）：目标账户的持仓+资金+委托+成交行立即消失，其它账户不受影响', async () => {
+  it('applyTdStatus Ready→Disconnected（断线）：委托+成交行立即消失，持仓+资金行保留为离线行（#792）', async () => {
     const store = await storeWithTwoAccounts()
     seedRealtimeRows('account_001', 'account_002')
     store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
@@ -2084,17 +2088,15 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     store.applyTdStatus('account_001', statusPayload({ state: 'Disconnected' }))
 
-    expect(positionAccounts()).toEqual(['account_002'])
-    expect(fundAccounts()).toEqual(['account_002'])
-    // #749：委托 / 成交与持仓 / 资金同一入口（不新增第三份「谁该清」判定）
+    // 委托 / 成交 = 在线口径（未登录即清空，其它账户不受影响）
     expect(orderAccounts()).toEqual(['account_002'])
     expect(tradeAccounts()).toEqual(['account_002'])
-    // 资金 store 的在线集合同步收窄：仪表盘据此判定「无在线账户」而不是「账户无数据」
-    expect(useTdTradingAccountsStore().onlineAccounts).not.toContain('account_001')
-    expect(useTdTradingAccountsStore().onlineAccounts).toContain('account_002')
+    // 持仓 / 资金 = 仪表盘账户范围口径：行保留，视图据状态镜像派生离线样式（#792）
+    expect(positionAccounts()).toEqual(['account_001', 'account_002'])
+    expect(fundAccounts()).toEqual(['account_001', 'account_002'])
   })
 
-  it('applyTdStatus Ready→LoginFailed（登录链失败）：同样立即清除', async () => {
+  it('applyTdStatus Ready→LoginFailed（登录链失败）：委托/成交清除，持仓/资金保留（#792）', async () => {
     const store = await storeWithTwoAccounts()
     seedRealtimeRows('account_001')
     store.applyTdStatus('account_001', statusPayload({ state: 'Ready' }))
@@ -2104,10 +2106,10 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
       last_error: { code: 'login_rejected', message: '', error_id: 3, timestamp: 1_700_000_000 },
     }))
 
-    expect(positionAccounts()).toEqual([])
-    expect(fundAccounts()).toEqual([])
     expect(orderAccounts()).toEqual([])
     expect(tradeAccounts()).toEqual([])
+    expect(positionAccounts()).toEqual(['account_001'])
+    expect(fundAccounts()).toEqual(['account_001'])
   })
 
   it('非 Ready→非 Ready 不误清（登录失败→断线不是一次「离开在线」迁移）', async () => {
@@ -2138,7 +2140,7 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
   // ---- (b) 登出：HTTP 200 = 已受理 ----
 
-  it('logout 成功受理后立即清除该账户实时行（不等下一次 REST 重拉）', async () => {
+  it('logout 成功受理后立即清除委托/成交行，持仓/资金行保留为离线行（#792，不等下一次 REST 重拉）', async () => {
     const store = await storeWithTwoAccounts()
     seedRealtimeRows('account_001', 'account_002')
     vi.mocked(tdApi.logoutAccount).mockResolvedValue({ ok: true })
@@ -2147,10 +2149,11 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
     expect(result.ok).toBe(true)
     expect(tdApi.logoutAccount).toHaveBeenCalledWith('account_001')
-    expect(positionAccounts()).toEqual(['account_002'])
-    expect(fundAccounts()).toEqual(['account_002'])
     expect(orderAccounts()).toEqual(['account_002'])
     expect(tradeAccounts()).toEqual(['account_002'])
+    // 登出只让行转为离线样式，不删持仓/资金数据行（ADR 0079 Amend）
+    expect(positionAccounts()).toEqual(['account_001', 'account_002'])
+    expect(fundAccounts()).toEqual(['account_001', 'account_002'])
   })
 
   it('logout 未受理（HTTP 失败）不清除实时行（避免把「没登出」显示成「已离线」）', async () => {
@@ -2170,7 +2173,7 @@ describe('useTdAccountsStore · 账户离开在线集合后即时清除实时行
 
   // ---- (c) 删除账户：HTTP 200 = 已受理 ----
 
-  it('removeAccount 成功受理后立即清除该账户实时行，其它账户不受影响', async () => {
+  it('removeAccount 成功受理后四个 store 的行都清除（删除账户才移除，其它账户不受影响）', async () => {
     const store = await storeWithTwoAccounts()
     seedRealtimeRows('account_001', 'account_002')
     vi.mocked(tdApi.removeAccount).mockResolvedValue({ ok: true })
