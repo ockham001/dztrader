@@ -1269,10 +1269,10 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         } else {
             rpt.base.order_id = order_id_meta_.generate();
             // 外部单（映射未命中 = 不是本平台发出的单）：映射里没有策略归属，归属字段写
-            // 保留值 `/external`（ADR 0041 决策 3）。这是帧构造处唯一写该值的地方——落库
-            // 原样保存同一个值，所以 WS 增量与 REST 基线看到的一致（#787）；后续回报命中
-            // 上面的分支（映射只登记 order_ref -> order_id、不登记策略归属），父单聚合行
-            // 沿用首条回报写下的归属。
+            // 保留值 `/external`（ADR 0041 决策 3）。委托与成交两条帧构造各写一次（成交侧见
+            // `on_rtn_trade`，判据是映射里没有策略名）；落库原样保存同一个值，所以 WS 增量
+            // 与 REST 基线看到的一致（#787）；后续回报命中上面的分支（映射只登记
+            // order_ref -> order_id、不登记策略归属），父单聚合行沿用首条回报写下的归属。
             if (rpt.base.strategy_id[0] == '\0') {
                 copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
             }

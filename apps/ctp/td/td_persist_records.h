@@ -124,7 +124,7 @@ struct OrderRecord {
     /// 只认平仓开平（`PositionHolding::apply_order` 对 AUTO 直接 return）。只恢复父单 AUTO
     /// 会让在飞平仓腿的冻结凭空消失 → 可用量虚高 → 超平。
     int8_t leg_position_effect;  ///< 见上；AUTO（= 0）= 与父单相同（不重复存）
-    char reserved[7];            ///< 对齐 int32_t volume_canceled 到 8 字节边界
+    char reserved[7];            ///< 保持既有字段偏移（补回被删来源布尔占用的 1 字节）
     int32_t volume_canceled;     ///< 已撤数量
     int64_t insert_time;         ///< epoch seconds (会话交易日 + CTP InsertTime, 不采信 InsertDate)
     int64_t update_time;         ///< epoch seconds (会话交易日 + CTP UpdateTime)
