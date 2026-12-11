@@ -1268,6 +1268,11 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             rpt.base.order_id = order_id_meta_.generate();
             rpt.is_external = 1;
             order_ref_map_.insert_by_order_ref(f.order.OrderRef, rpt.base.order_id);
+            // 外部单判定只在**首条**回报（映射未命中）成立：本单后续回报会命中上面分支、
+            // is_external 变成 0（映射只登记索引，不登记策略归属）。这不影响可观察结果——
+            // 推帧/落库的是父单聚合行，其归属在首条回报经 `accept_leg_report` 播种时已归一为
+            // `/external`。成交侧的判定口径不同（映射里有没有策略名，见 `on_rtn_trade`）：
+            // 成交的 OrderRef 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
         }
         // OrderSysID 非空时建立反向映射 (供外部订单识别)
         if (f.order.OrderSysID[0] != '\0') {
