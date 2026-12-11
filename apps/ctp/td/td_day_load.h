@@ -79,9 +79,8 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// - 父单单值键 `external_order_id`（柜台 OrderSysID）非空；
 /// - 任一 leg 的 `order_ref` 或 `external_order_id` 非空。
 ///
-/// 为什么不看 `is_external`：它只是「首条回报时映射未命中」的瞬时标签，**不描述能力**。
 /// 可撤 / 可重放识别取决于柜台给没给定位坐标（OrderRef / OrderSysID）—— 外部单带坐标
-/// 同样可撤，本地单缺坐标同样撤不了。`is_external` 不参与本判据，将在 #789 删除。
+/// 同样可撤，本地单缺坐标同样撤不了。
 /// @param order 当日委托行（`load_trading_day` 的订单装载结果）
 [[nodiscard]] bool has_cancel_location(const OrderRecord& order);
 
@@ -96,13 +95,12 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// 重建判据 = **有没有撤单定位字段** ({@link has_cancel_location}, #788), **与来源无关**:
 /// 外部单 (其他交易终端下的单) 只要带定位信息同样重建 —— 它们同样要能被本系统撤单,
 /// 且重放回报要复用原 `order_id`; 反过来, 没有定位字段的行 (无论来源) 不参与重建
-/// (建一条空上下文会让批量撤单把「撤不了」误分类)。`is_external` 不参与判据 (#789 删除该字段)。
+/// (建一条空上下文会让批量撤单把「撤不了」误分类)。
 ///
-/// 每行重建: order_ref / OrderSysID -> order_id, 策略标识 (重放回报回填用), 以及
-/// CancelContext。
+/// 每行重建: order_ref -> order_id、策略标识 (重放回报回填用), 以及 CancelContext。
 ///
 /// **leg 粒度（#583 / ADR 0067 决策 4）**：多 leg 父单的行带 `ext.legs` 数组 ——
-/// 每个 leg 各重建一条 `OrderRef` / OrderSysID 映射与一条 `CancelContext`（撤单要能对
+/// 每个 leg 各重建一条 `OrderRef` 映射与一条 `CancelContext`（撤单要能对
 /// N 个 leg 各发一次请求）；没有数组的老行（单 leg 父单 / 老版本写端）回落到单值键，
 /// 行为与 #553 一致。front_id / session_id 一律留 0 —— 会话级字段不持久化, 旧会话值对
 /// 当前会话无意义; 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据

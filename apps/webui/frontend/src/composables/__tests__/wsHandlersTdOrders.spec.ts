@@ -171,7 +171,7 @@ describe('wsHandlers · 交易数据（#246 契约 webui-ws §2.5/§5）', () =>
     expect(tdApi.getOrders).toHaveBeenCalledTimes(1)
   })
 
-  it('外部单的 td_order_report（strategy_id 空串）不洗掉基线的 /external（§5 第 18 条）', async () => {
+  it('外部单的 td_order_report 自带 /external：合并后来源列仍为 /external（#787 / #789）', async () => {
     vi.mocked(tdApi.getOrders).mockResolvedValue(listResponse([
       row({ order_id: 9, strategy_id: '/external', seq: 5, sort_key: 'k-000009' }),
     ]))
@@ -179,10 +179,10 @@ describe('wsHandlers · 交易数据（#246 契约 webui-ws §2.5/§5）', () =>
     await store.init()
     expect(store.rows[0].strategy_id).toBe('/external')
 
-    // 合并层的「非空 strategy_id」守卫仍在（#789 才删除）：即使 WS 帧带空串也不会洗掉基线的
-    // /external；seq 更大 → 其余字段照常覆盖
+    // 外部单的 WS 帧在 td 侧帧构造时就写作 /external，与 REST 基线同值；合并层没有也不需要有
+    // 任何「非空 strategy_id」守卫（#789 已删除），seq 更大 → 全部字段照常覆盖
     dispatch('td_order_report', row({
-      order_id: 9, strategy_id: '', seq: 6, sort_key: 'k-000009', status: 'PartTraded',
+      order_id: 9, strategy_id: '/external', seq: 6, sort_key: 'k-000009', status: 'PartTraded',
     }))
     await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
 

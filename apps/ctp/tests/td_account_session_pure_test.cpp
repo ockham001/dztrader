@@ -19,7 +19,6 @@ using namespace dztrader::ctp;
 TEST(OrderRefMapTest, EmptyReturnsNullptr) {
     OrderRefMap m;
     EXPECT_EQ(m.find_by_order_ref("1"), nullptr);
-    EXPECT_EQ(m.find_by_sys_id("12345"), nullptr);
     EXPECT_EQ(m.size(), 0u);
 }
 
@@ -32,28 +31,12 @@ TEST(OrderRefMapTest, InsertAndFindByOrderRef) {
     EXPECT_EQ(*p, 100);
 }
 
-TEST(OrderRefMapTest, InsertAndFindBySysId) {
-    OrderRefMap m;
-    m.insert_by_sys_id("12345", 200);
-    const DzOrderId* p = m.find_by_sys_id("12345");
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(*p, 200);
-}
-
 TEST(OrderRefMapTest, MultipleEntries) {
     OrderRefMap m;
     m.insert_by_order_ref("1", 100);
     m.insert_by_order_ref("2", 200);
     m.insert_by_order_ref("3", 300);
     EXPECT_EQ(m.size(), 3u);
-}
-
-TEST(OrderRefMapTest, RefAndSysIdIndependent) {
-    OrderRefMap m;
-    m.insert_by_order_ref("1", 100);
-    m.insert_by_sys_id("12345", 100);
-    EXPECT_EQ(*m.find_by_order_ref("1"), 100);
-    EXPECT_EQ(*m.find_by_sys_id("12345"), 100);
 }
 
 TEST(OrderRefMapTest, EraseByOrderRef) {
@@ -154,11 +137,9 @@ TEST(OrderRefMapTest, OrderRefBeyondStollRangePassedThrough) {
 TEST(OrderRefMapTest, Clear) {
     OrderRefMap m;
     m.insert_by_order_ref("1", 100);
-    m.insert_by_sys_id("12345", 100);
     m.clear();
     EXPECT_EQ(m.size(), 0u);
     EXPECT_EQ(m.find_by_order_ref("1"), nullptr);
-    EXPECT_EQ(m.find_by_sys_id("12345"), nullptr);
     EXPECT_EQ(m.find_strategy(100), nullptr);
 }
 

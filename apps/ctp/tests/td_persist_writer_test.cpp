@@ -419,7 +419,6 @@ TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
     std::strcpy(record.trading_day, "20260901");
     std::strcpy(record.order_ref, "000123");
     std::strcpy(record.external_order_id, "SYS-42");
-    record.is_external = 0;
     std::strcpy(record.base.strategy_id, "stg7");
     std::strcpy(record.base.instrument_id, "IF2509");
     std::strcpy(record.base.exchange_id, "CFFEX");
@@ -475,15 +474,17 @@ TEST_F(TdPersistWriterTest, OrderPersistedColumnsExact) {
     EXPECT_EQ(ext.at(kOrderExtErrorMessage).get<std::string>(), "ctp error");
 }
 
-// 外部单/手工单/同步单以保留策略标识表达 (ADR 0041 §1: 无 is_external 列).
-TEST_F(TdPersistWriterTest, ExternalOrderUsesReservedStrategyId) {
+// 归属由帧构造归一（#789 起落库侧不再做任何归属改写）：绑定原样写 `strategy_id` 列，因此
+// 外部单的保留值 `/external` 在库里与帧里逐字相同。帧侧归一与「帧 + 库同值」的双断言在
+// session 级用例（`ExternalOrderReportNormalizesStrategyIdAtFrameConstruction`）里；本用例
+// 只钉「落库层不做二次改写」这一结构约束。
+TEST_F(TdPersistWriterTest, OrderStrategyIdPersistedVerbatim) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
     OrderRecord record = make_order(8001, 1);
-    record.is_external = 1;
-    record.base.strategy_id[0] = '\0';
+    std::strcpy(record.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = record});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();
@@ -492,17 +493,13 @@ TEST_F(TdPersistWriterTest, ExternalOrderUsesReservedStrategyId) {
               DZ_STRATEGY_ID_EXTERNAL);
 }
 
-// 成交落库补同一归一（#787）：帧构造先写保留值、落库再调用同一函数，因此落库侧是幂等的
-// （本用例覆盖「输入仍是空串」这一幂等边界；帧侧归一的用例在 session 级测试里）。
-// 历史已落库的空串行不迁移、不追改。
-TEST_F(TdPersistWriterTest, ExternalTradeUsesReservedStrategyId) {
+TEST_F(TdPersistWriterTest, TradeStrategyIdPersistedVerbatim) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
     writer.start_writer();
 
     TradeRecord record = make_trade("T901", 44);
-    record.is_external = 1;
-    record.base.strategy_id[0] = '\0';
+    std::strcpy(record.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
     writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
     ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
     writer.stop();

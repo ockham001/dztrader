@@ -82,10 +82,8 @@ void bind_order(SQLite::Statement& stmt, const OrderRecord& r, std::string_view 
     stmt.bind(":account_id", std::string(r.base.account_id));
     stmt.bind(":date", std::string(r.trading_day));
     stmt.bind(":order_id", static_cast<int64_t>(r.base.order_id));
-    // 归属归一与帧构造共用唯一实现（#787）：外部单的空归属落 `/external` 而不是空串；
-    // 帧侧已先写对值，这里再调用一次因此是幂等的（最终写入结果不变）。
-    stmt.bind(":strategy_id",
-              normalize_external_strategy_id(r.base.strategy_id, r.is_external != 0));
+    // 归属列原样落库：外部单的 `/external` 已由帧构造写好（#789 起落库侧不再做归一）。
+    stmt.bind(":strategy_id", std::string(r.base.strategy_id));
     stmt.bind(":instrument_id", std::string(r.base.instrument_id));
     stmt.bind(":exchange_id", std::string(r.base.exchange_id));
     stmt.bind(":direction", static_cast<int64_t>(r.base.direction));
@@ -108,10 +106,8 @@ void bind_trade(SQLite::Statement& stmt, const TradeRecord& r, std::string_view 
     stmt.bind(":date", std::string(r.trading_day));
     stmt.bind(":trade_id", std::string(r.base.trade_id));
     stmt.bind(":order_id", static_cast<int64_t>(r.base.order_id));
-    // 成交落库补同一归一（#787，此前**从未**做过：外部单成交在库里永久空串，刷新也救不回来）。
-    // 与 bind_order / 帧构造共用唯一实现，因此仍是幂等的。
-    stmt.bind(":strategy_id",
-              normalize_external_strategy_id(r.base.strategy_id, r.is_external != 0));
+    // 同 bind_order：成交行的归属也原样落库，外部单的保留值由帧构造保证。
+    stmt.bind(":strategy_id", std::string(r.base.strategy_id));
     stmt.bind(":instrument_id", std::string(r.base.instrument_id));
     stmt.bind(":exchange_id", std::string(r.base.exchange_id));
     stmt.bind(":direction", static_cast<int64_t>(r.base.direction));

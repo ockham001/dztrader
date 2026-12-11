@@ -1241,7 +1241,7 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         OrderRecord rpt = to_order_record(f.order, account_id_, trading_day_, &unknown);
         report_unknown_enums(unknown);
 
-        // ① 现有 order_ref_map_ 识别: 本地单/外部单, order_id 赋值, is_external 判定 (设计 §9.3).
+        // ① 现有 order_ref_map_ 识别: 本地单/外部单, order_id 赋值 (设计 §9.3).
         //    必须先于过滤器 check (过滤器按 order_id 定位基准). 重启后本地单能命中本映射, 靠的是
         //    登录日装载从当日委托行重建 (rebuild_order_mappings, #553); 命中后过滤器同样按
         //    order_id 找到基准行 → kSkip 吞掉重复重放.
@@ -1259,7 +1259,6 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         from_report.session_id = f.order.SessionID;
         if (local != nullptr) {
             rpt.base.order_id = *local;
-            rpt.is_external = 0;
             // 本地单: 回填 strategy_id (策略 SDK 按 strategy_id 定向过滤回报)
             if (const std::string* sid = order_ref_map_.find_strategy(*local)) {
                 copy_string(rpt.base.strategy_id, sid->c_str(), true);
@@ -1269,26 +1268,25 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             order_ref_map_.update_cancel_context(*local, from_report);
         } else {
             rpt.base.order_id = order_id_meta_.generate();
-            rpt.is_external = 1;
+            // 外部单（映射未命中 = 不是本平台发出的单）：映射里没有策略归属，归属字段写
+            // 保留值 `/external`（ADR 0041 决策 3）。委托与成交两条帧构造各写一次（成交侧见
+            // `on_rtn_trade`，判据是映射里没有策略名）；落库原样保存同一个值，所以 WS 增量
+            // 与 REST 基线看到的一致（#787）；后续回报命中上面的分支（映射只登记
+            // order_ref -> order_id、不登记策略归属），父单聚合行沿用首条回报写下的归属。
+            if (rpt.base.strategy_id[0] == '\0') {
+                copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
+            }
             order_ref_map_.insert_by_order_ref(f.order.OrderRef, rpt.base.order_id);
-            // #788: 外部单的首条回报与本地单走**同一条**登记路径 —— 把回报里的定位字段写成
-            // 该父单 leg 的 CancelContext（OrderRef 为空时没有 leg 身份，不登记）。此后它可撤
+            // #788: 外部单的首条回报与本地单走**同一条**定位登记路径 —— 把回报里的定位字段
+            // 写成该父单 leg 的 CancelContext（OrderRef 为空时没有 leg 身份，不登记）。此后它可撤
             // （单笔 / 批量），能力只看定位信息、不看来源。后续回报会命中上面分支，经
             // update_cancel_context 刷新定位。
             //
-            // 外部单判定只在**首条**回报（映射未命中）成立：本单后续回报会命中上面分支、
-            // is_external 变成 0（映射只登记索引，不登记策略归属）。这是**有意的瞬态**，
-            // #788 起不参与任何能力判定：归属在首条回报的帧构造时就已归一为 `/external`，
-            // 落库/重放归一同源且幂等，因此可观察结果不变（`is_external` 将在 #789 删除）。
-            // 成交侧的判定口径不同（映射里有没有策略名，见 `on_rtn_trade`）：
-            // 成交的 OrderRef 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
+            // 成交侧的判据不同（映射里查不到策略名，见 `on_rtn_trade`）：成交的 OrderRef
+            // 通常已由首条委托回报登记进映射，不能用「映射未命中」判外部。
             if (f.order.OrderRef[0] != '\0') {
                 order_ref_map_.insert_cancel_context(rpt.base.order_id, from_report);
             }
-        }
-        // OrderSysID 非空时建立反向映射 (供外部订单识别)
-        if (f.order.OrderSysID[0] != '\0') {
-            order_ref_map_.insert_by_sys_id(f.order.OrderSysID, rpt.base.order_id);
         }
         // 父单开平语义（#580 / ADR 0069 Consequences）：CTP 回报只带**这个 leg** 的真实开平
         // （`CombOffsetFlag`），而策略侧看到的是一条父单。父单必须保留用户当初传入的 `AUTO`，
@@ -1317,15 +1315,6 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         if (report_filter_ &&
             report_filter_->check_order(rpt, &outdated) == ReportFilter::Verdict::kSkip) {
             report_filter_->replay_hit_order(rpt);
-            // 防御分支 (正常路径到不了): 重启后本地单的 order_ref->order_id 映射已由登录日装载
-            // 重建 (#553), 不会走进「生成新 id 后又被基准命中」这条组合. 保留它是为了覆盖
-            // 「order_ref 映射缺失而 order_id 恰好撞上基准行」的防御场景: 用基准行信息补齐映射.
-            if (rpt.is_external && rpt.order_ref[0] != '\0') {
-                order_ref_map_.insert_by_order_ref(rpt.order_ref, rpt.base.order_id);
-                if (rpt.base.strategy_id[0] != '\0') {
-                    order_ref_map_.insert_strategy(rpt.base.order_id, rpt.base.strategy_id);
-                }
-            }
             return;  // spec: 吞同不推不落不分配 seq
         }
         if (outdated) {
@@ -1345,19 +1334,8 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         }
         // 外部单「只在登录重放出现」告警: 放在过滤器之后 —— 已命中基准的记录是此前见过并
         // 落库的, 不构成「私有流非投资者级」的证据.
-        if (rpt.is_external) {
+        if (local == nullptr) {
             check_replay_external_order(rpt);
-        }
-
-        // 归属归一（#787）：外部单的 `strategy_id` 在**帧构造时**就写成保留值 `/external`，
-        // 使推帧与落库第一次取同一个值。此前只有落库路径（bind_order）归一：WS 增量是空串、
-        // REST 基线（读库）有值，来源列要刷新页面才正确。落库侧调用同一函数，因此是幂等的；
-        // 本地单（策略 / 手工 / 同步）回填到的归属值逐字不变（只对「外部单 + 空归属」生效）。
-        // 位置在重放过滤器之后：本归一不参与去重判据，也不改外部单识别（is_external）。
-        {
-            const std::string normalized_strategy =
-                normalize_external_strategy_id(rpt.base.strategy_id, rpt.is_external != 0);
-            copy_string(rpt.base.strategy_id, normalized_strategy.c_str(), true);
         }
 
         // ③ 转发: 分配 seq -> 更新基准（含父单聚合）-> 排队推帧 -> 落库。
@@ -1468,16 +1446,12 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
             copy_string(rpt.base.strategy_id, strategy->c_str(), true);
         }
 
-        // 归属归一（#787）：与委托同一函数、同一时机——帧与落库第一次取同一个值。
-        // 外部单判据 = 映射里查不到策略名：本地单在 place_order / 登录日装载**必登记**策略名，
-        // 而外部单的 `order_ref` 在首条委托回报后也进映射（所以不能只看映射未命中断定外部）。
-        // 成交落库路径此前从未归一——外部单成交在库里永久空串、刷新也救不回来；bind_trade
-        // 调用同一函数，因此落库侧是幂等的。本地单回填到的归属值逐字不变。
-        rpt.is_external = (strategy == nullptr) ? 1 : 0;
-        {
-            const std::string normalized_strategy =
-                normalize_external_strategy_id(rpt.base.strategy_id, rpt.is_external != 0);
-            copy_string(rpt.base.strategy_id, normalized_strategy.c_str(), true);
+        // 归属（#787 / #789）：外部单判据 = 映射里查不到**策略名**（本地单在下单路径必登记
+        // 策略名；外部单只登记 order_ref -> order_id、没有策略条目。成交的 OrderRef 通常已由
+        // 首条委托回报登记进映射，所以不能用「映射未命中」判外部）。外部单且归属为空 → 写
+        // 保留值 `/external`（ADR 0041 决策 3）；落库原样保存该值，帧与库第一次就取同一个值。
+        if (strategy == nullptr && rpt.base.strategy_id[0] == '\0') {
+            copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
         }
 
         // 重放过滤器: 成交键 (trading_day, trade_id) 存在性去重 (spec §4.1).
@@ -1714,7 +1688,6 @@ void AccountSession::place_order(const DzOrderReq& req) {
         parent_seed.base.status = DZ_ORDER_SUBMITTING;
         parent_seed.base.date = trading_day_;
         parent_seed.base.time = 0;
-        parent_seed.is_external = 0;
         if (trading_day_ > 0) {
             dztrader::Date d{trading_day_};
             auto* end =
@@ -3223,7 +3196,6 @@ void AccountSession::reject_order(const DzOrderReq& req, const std::string& reas
         // 持久化 OrderRecord (含 CTP 扩展字段, 留 0/空)
         OrderRecord rec{};
         rec.base = rpt;
-        rec.is_external = 0;
         rec.volume_canceled = req.volume;
         rec.error_id = -1;  // 本地拒绝, 用 -1 区分 CTP 错误码
         copy_string(rec.error_msg, reason.c_str(), true);
@@ -3876,7 +3848,6 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
         copy_string(rec.base.remark, error_msg.c_str(), true);
 
         copy_string(rec.order_ref, f.input_order->OrderRef, true);
-        rec.is_external = 0;
         rec.volume_canceled = f.input_order->VolumeTotalOriginal;
         rec.insert_time = 0;
         rec.update_time = 0;
@@ -4017,7 +3988,6 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
         copy_string(rec.base.remark, error_msg.c_str(), true);
 
         copy_string(rec.order_ref, f.input_order->OrderRef, true);
-        rec.is_external = 0;
         rec.volume_canceled = f.input_order->VolumeTotalOriginal;
         rec.insert_time = 0;
         rec.update_time = 0;

@@ -398,7 +398,6 @@ TEST_F(TdDayLoadTest, LoadRestoresOrderExt) {
     EXPECT_EQ(r.volume_canceled, 2);
     EXPECT_EQ(r.error_id, 31);
     EXPECT_STREQ(r.error_msg, "ctp rejects");
-    EXPECT_FALSE(r.is_external);
 }
 
 // direction 列读端必须按整数读 (写端 static_cast<int>).
@@ -748,14 +747,14 @@ TEST_F(TdDayLoadTest, DayLoadEmptyAccountHasEmptyAvgTracker) {
 // 缺陷之所以存在: CancelContext 原先只在 place_order() 里登记, 进程重启后内存映射为空,
 // 而登录日装载只重建了重放过滤器 (去重基准) —— 重启前的挂单撤不掉, 只有一条 WARN.
 // 本组用真交易库 schema + 带 ext 的当日委托行, 断言重建出的:
-// - order_ref / OrderSysID -> order_id 映射 (CTP 重放旧委托时复用原 order_id, 不 generate 新号);
+// - order_ref -> order_id 映射 (CTP 重放旧委托时复用原 order_id, 不 generate 新号);
 // - CancelContext: 方式 A 定位字段 (OrderSysID + ExchangeID) + 公共必填 InstrumentID;
 // - 重建判据 = 有没有定位字段 (`has_cancel_location`, #788), **与来源无关**: 外部单 (/external)
 //   只要带定位信息同样重建 (因此同样可撤); 没有定位字段的行不建映射也不建上下文.
 // ============================================================================
 
 TEST(TdDayLoadCancelLocationTest, CapabilityIsDecidedByLocationFieldsOnly) {
-    // #788: 能力判据 = 有没有定位字段，与来源（is_external）无关。
+    // #788: 能力判据 = 有没有定位字段，与来源无关。
     OrderRecord order{};
     EXPECT_FALSE(has_cancel_location(order)) << "a row without any locator has no capability";
 
@@ -825,13 +824,10 @@ TEST_F(TdDayLoadTest, DayLoadSeedRebuildsCancelLocatorFromExt) {
     EXPECT_EQ(pending->order_ref, "000000000012");
     EXPECT_TRUE(pending->order_sys_id.empty());
 
-    // order_ref / OrderSysID -> order_id: CTP 重放旧委托时复用原 order_id
+    // order_ref -> order_id: CTP 重放旧委托时复用原 order_id
     const DzOrderId* by_ref = map.find_by_order_ref("000000000011");
     ASSERT_NE(by_ref, nullptr);
     EXPECT_EQ(*by_ref, 11);
-    const DzOrderId* by_sys = map.find_by_sys_id("    900011");
-    ASSERT_NE(by_sys, nullptr);
-    EXPECT_EQ(*by_sys, 11);
     // 策略标识随映射重建: 重启后重放回报仍能按策略归因 (不落成空串)
     const std::string* strategy = map.find_strategy(11);
     ASSERT_NE(strategy, nullptr);
@@ -930,15 +926,12 @@ TEST_F(TdDayLoadTest, RebuildRestoresAllLegCancelLocatorsFromLegArray) {
         EXPECT_EQ((*contexts)[i].front_id, 0) << "session-scoped fields are not persisted";
         EXPECT_EQ((*contexts)[i].session_id, 0);
     }
-    // 逐 leg 的 order_ref / OrderSysID -> order_id 映射同样恢复：CTP 重放这 3 条 leg 时
+    // 逐 leg 的 order_ref -> order_id 映射同样恢复：CTP 重放这 3 条 leg 时
     // 全部命中本地父单，不会被当成外部单。
     for (int i = 0; i < 3; ++i) {
         const DzOrderId* by_ref = map.find_by_order_ref(refs[i]);
         ASSERT_NE(by_ref, nullptr) << refs[i];
         EXPECT_EQ(*by_ref, 101);
-        const DzOrderId* by_sys = map.find_by_sys_id(sys_ids[i]);
-        ASSERT_NE(by_sys, nullptr) << sys_ids[i];
-        EXPECT_EQ(*by_sys, 101);
     }
 }
 
@@ -1041,7 +1034,6 @@ TEST_F(TdDayLoadTest, RebuildPatchesPrimaryLegWhenLegArrayOmitsIt) {
     ASSERT_NE(primary, nullptr);
     EXPECT_EQ(primary->order_sys_id, "    900105");
     EXPECT_NE(map.find_by_order_ref("000000000106"), nullptr);
-    EXPECT_NE(map.find_by_sys_id("    900106"), nullptr);
 }
 
 TEST_F(TdDayLoadTest, LegArrayCoexistsWithLegacyKeysAndToleratesUnknownShapes) {
@@ -1122,7 +1114,6 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
     std::strcpy(multi.trading_day, "20260901");
     std::strcpy(multi.order_ref, "000000000301");
     std::strcpy(multi.external_order_id, "    900301");
-    multi.is_external = 0;
     multi.legs.push_back(OrderLegRecord{.order_ref = "000000000301",
                                         .external_order_id = "    900301",
                                         .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,

@@ -869,7 +869,7 @@ TEST_F(TdPlaceOrderValidationTest, ExternalOrderReportNormalizesStrategyIdAtFram
     EXPECT_STREQ(frames.front().strategy_id, DZ_STRATEGY_ID_EXTERNAL)
         << "the incremental frame must already carry the reserved attribution (no refresh needed)";
 
-    // ② 落库取同一个值（此前只有这一侧归一，现在两侧同源、落库归一退化为幂等）。
+    // ② 落库取同一个值：落库绑定原样保存帧构造写好的归属（两侧同源，落库侧不做二次改写）。
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), DZ_STRATEGY_ID_EXTERNAL);
 }
 
@@ -893,8 +893,8 @@ TEST_F(TdPlaceOrderValidationTest, ExternalTradeReportNormalizesStrategyIdAtFram
             << "an external trade frame must carry the reserved attribution on first push";
     }
     EXPECT_EQ(trade_frames, 1);
-    // 成交落库此前**从未**归一（外部单成交在库里永久空串，刷新也救不回来）——本票补上同一归一。
-    // 历史空串行不迁移、不追改（只影响本票之后新写入的行）。
+    // 外部单成交的归属同样在帧构造处写成保留值——帧与库同值，落库绑定原样保存。
+    // 历史空串行不迁移、不追改（只影响新写入的行）。
     EXPECT_EQ(scalar_text("SELECT strategy_id FROM trades"), DZ_STRATEGY_ID_EXTERNAL);
 }
 

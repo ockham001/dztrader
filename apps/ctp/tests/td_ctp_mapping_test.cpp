@@ -509,7 +509,6 @@ TEST(ToOrderRecordTest, BasicFields) {
     // 扩展字段
     EXPECT_STREQ(r.order_ref, "123");
     EXPECT_STREQ(r.external_order_id, "EXT001");
-    EXPECT_EQ(r.is_external, 0);      // 留 0, AccountSession 后填
     EXPECT_EQ(r.volume_canceled, 0);  // 留 0, AccountSession 后推导
     EXPECT_EQ(r.error_id, 0);
 

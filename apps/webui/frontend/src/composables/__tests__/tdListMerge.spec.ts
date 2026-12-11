@@ -32,17 +32,12 @@ const numKey = (r: Row): number => r.id
 /** 成交口径：字符串业务键 */
 const strKey = (r: Row): string => r.tag
 
-describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws §5 第 18 条）', () => {
-  /**
-   * 这一条守的是**外部单边界**。历史背景（#787 之前）：外部单的 `strategy_id` 在 REST 行里
-   * 归一为 `/external`，但 WS `td_order_report` 对外部单**不回填该保留值**（空串）。若按第 8 条
-   * 「同键 seq 大者胜」机械覆盖，一条空串的增量就会把基线里的 `/external` 洗成空串——策略列
-   * 的展示随之变成空白，操作者再也看不出来这笔单是别的终端下的。
-   *
-   * #787 把归属归一前移到了**帧构造**（推帧与落库第一次取同一个值），因此本守卫
-   * **退化为冗余防御**：正常帧不会再是空串，它的行为不再影响任何可见结果。删除决定权留给
-   * 后续票；在此之前用例继续钉住它，确保任何一侧回退都不会把基线值洗成空串。
-   */
+/**
+ * 归属字段（`strategy_id`）是**普通行字段**：合并只按「同键 seq 大者胜」，不存在针对外部单或
+ * 空串的合并特判（#789 删除了原先的「空串不覆盖基线」守卫——外部单的归属在 td 侧帧构造时就
+ * 写作保留值 `/external`，WS 增量与 REST 基线第一次就同值，守卫已失去存在理由）。
+ */
+describe('mergeTdRows · 归属字段（strategy_id）按 seq 大者胜参与合并', () => {
   interface StrategyRow extends Row {
     strategy_id: string
   }
@@ -51,18 +46,7 @@ describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws
     return { ...row(id), strategy_id: strategyId, ...overrides }
   }
 
-  it('新行 strategy_id 为空串时，保留基线已有的非空值', () => {
-    const base = srow(1, '/external', { seq: 10 })
-    const incoming = srow(1, '', { seq: 20 })
-    const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
-
-    expect(merged).toHaveLength(1)
-    expect(merged[0].strategy_id).toBe('/external')
-    // 其余字段仍按 seq 大者胜（不因为保 strategy_id 就把整行丢掉）
-    expect(merged[0].seq).toBe(20)
-  })
-
-  it('增量帧自身已带保留值：不依赖基线已存在（#787 后守卫只是冗余防御）', () => {
+  it('增量帧自身已带保留值：不依赖基线已存在', () => {
     // 帧构造归一后，首次增量推送的 `strategy_id` 就是 `/external`——合并时既没有基线可保护、
     // 也不需要保护，可见结果与「基线已存在」时一致（这正是「不用刷新页面」的用户可见判据）。
     const merged = mergeTdRows<StrategyRow>([], [srow(7, '/external', { seq: 20 })], 100, numKey)
@@ -79,7 +63,7 @@ describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws
     expect(merged[0].strategy_id).toBe('stg_demo')
   })
 
-  it('基线本身是空串时，新行的非空值照常写入（不能把空串当成"要保留"）', () => {
+  it('基线本身是空串时，新行的非空值照常写入', () => {
     const base = srow(1, '', { seq: 10 })
     const incoming = srow(1, '/manual', { seq: 20 })
     const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
@@ -87,7 +71,18 @@ describe('mergeTdRows · 空串 strategy_id 不得覆盖非空（契约 webui-ws
     expect(merged[0].strategy_id).toBe('/manual')
   })
 
-  it('行上没有 strategy_id 字段时原样走 seq 大者胜（守卫不引入跨域假设）', () => {
+  it('空串新行照常按 seq 大者胜覆盖（合并层不再有任何归属特判）', () => {
+    // 反向钉住守卫已删除：合并只比较 seq，不解读 `strategy_id` 的取值——「外部单空串」不再是
+    // 前端概念，帧侧保证不会再出现该形态（后端用例 `*NormalizesStrategyIdAtFrameConstruction`）。
+    const base = srow(1, '/external', { seq: 10 })
+    const incoming = srow(1, '', { seq: 20 })
+    const merged = mergeTdRows<StrategyRow>([base], [incoming], 100, numKey)
+
+    expect(merged[0].strategy_id).toBe('')
+    expect(merged[0].seq).toBe(20)
+  })
+
+  it('行上没有 strategy_id 字段时原样走 seq 大者胜（合并算法不假设行类型）', () => {
     const merged = mergeTdRows([row(1, { seq: 10 })], [row(1, { seq: 20, tag: 'new' })], 100, numKey)
     expect(merged[0].tag).toBe('new')
   })

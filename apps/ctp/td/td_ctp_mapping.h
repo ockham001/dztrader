@@ -171,7 +171,6 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
 /// CTP OrderField -> OrderRecord (含 DzOrderReport base + CTP 扩展字段).
 /// trading_day 为 DzDate (距纪元天数), 由 AccountSession 传入.
 /// order_id 留 0, 由 AccountSession 查 OrderRefMap 后填到 base.order_id.
-/// is_external 留 0, 由 AccountSession 根据 OrderRefMap 命中情况覆写.
 /// volume_canceled 留 0 (CThostFtdcOrderField 无此字段), AccountSession 在
 /// on_rtn_order 中根据 OrderStatus 推导: CANCELLED 状态时 = volume - volume_traded.
 /// 未知的方向/开平/价格类型/状态一律落成对应的 UNKNOWN 枚举, 原始字符登记到 `unknown`.
@@ -182,7 +181,6 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
 
 /// CTP TradeField -> TradeRecord (含 DzTradeReport base + 扩展字段).
 /// commission 留 0（平台不查询费率，ADR 0013）.
-/// is_external 留 0, 由 AccountSession 按「OrderRefMap 里有没有策略归属」覆写（#787 归一输入）.
 /// 未知的开平标志落成 DZ_POSITION_EFFECT_UNKNOWN, 原始字符登记到 `unknown`.
 TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             const std::string& account_id,
