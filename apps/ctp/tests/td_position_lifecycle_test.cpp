@@ -1857,9 +1857,10 @@ TEST_F(TdPositionLifecycleTest, LateSettlementConfirmSuccessAfterResendIsAccepte
         << "the accepted response must continue into instruments loading";
 }
 
-TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseOnOtherTradingDayIsIgnored) {
-    // 跨日残留的旧响应 (ConfirmDate != 会话交易日) 必须丢弃: 它确认的是另一天的结算单,
-    // 接受会误导本会话的确认状态。判据只比较双方都非空的交易日。
+TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseOnOtherTradingDayIsAcceptedWithWarning) {
+    // #790: 交易日不符（ConfirmDate != 会话交易日）目前只记 WARN 并**照常接受** ——
+    // CTP 该字段语义未经实机确认 (AC14 ⏳)，夜盘会话交易日与自然日可能不同，严格丢弃会把
+    // 正常夜盘登录误判成「结算单未确认」。真正拒收的是「会话代际不符 / 已不在等待」两种。
     session_->set_settlement_send_hook(
         [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
     int instrument_request_id = 0;
@@ -1875,20 +1876,22 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseOnOtherTradingDayIsIgno
     session_->on_rsp_settlement_confirm(
         settlement_confirm_response(987654, /*error_id=*/0, "20261210"));
 
-    EXPECT_EQ(session_->state(), TdState::Confirming)
-        << "another trading day's confirmation must be dropped";
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "a ConfirmDate mismatch must not drop an otherwise acceptable response";
+    EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_TRUE(notifications_.empty());
-    EXPECT_EQ(instrument_request_id, 0) << "a dropped response must not start the instrument query";
-    // 被丢弃的响应绝不能顺手撤掉本链看门狗 (否则会话留在 Confirming 却再无回调)。
-    ASSERT_FALSE(timer_queue_.empty()) << "a dropped response must leave the watchdog armed";
-    EXPECT_LE(timer_queue_.next_timeout(), kSettlementConfirmTimeout);
+    EXPECT_GT(instrument_request_id, 0) << "the accepted response must continue the login chain";
+    // 接受即收口: 结算确认看门狗被取消。队列此刻非空是**合约加载看门狗**（继续登录时新武装），
+    // 不是结算确认那条 —— 若结算看门狗没取消，它会在 60s 后对已推进的链条再触发一次超时。
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
 }
 
 TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseFromStaleGenerationIsIgnored) {
-    // 会话代际是接受判据的另一半: 断线重连后新链又进入 Confirming 时, 旧会话的迟到响应
-    // 会以「状态正确 + 交易日正确」蒙混过关 (request_id 已不是判据, 挡不住它)。
-    // 这里让 generation 前进 (断连) 后把状态机重新摆到 Confirming, 唯一能挡住旧响应的
-    // 就是代际快照。
+    // 会话代际是接受判据「同一会话」的纵深防御: 本用例用 advance_login_chain_for_test 摆出
+    // 「generation 前进后又回到 Confirming」这一**生产上不可达**的组合（生产进入 Confirming
+    // 必经 req_settlement_confirm，它会刷新代际快照），只为把该不变量钉成可判别的断言 ——
+    // 将来若有人把快照刷新点挪走/删掉守卫，本用例会红。
     std::vector<int> sent_ids;
     session_->set_settlement_send_hook(
         [&sent_ids](CThostFtdcSettlementInfoConfirmField&, int request_id) {
@@ -2067,6 +2070,48 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
     EXPECT_EQ(notifications_.front().message,
               settlement_confirm_failed_message("柜台返回错误，错误码 7：CTP:未到结算确认时间"));
     // 定时器已取消: 不会再补一条看门狗「超时」误报。
+    EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseAfterReconnectKeepsErrorCode) {
+    // #790 审查补洞: 断线自动重连后 generation_ 已自增, 而 query_gen_ 仍是上一代查询快照 ——
+    // on_rsp_error 的「旧代际错误一律丢弃」守卫会把新链这条结算确认错误整条吞掉 (错误码
+    // 丢失, 只剩看门狗两次超时后的降级标记)。发送结算确认时同步 query_gen_, 让守卫对本次
+    // 尝试生效, 错误码在重连链上同样保留。
+    int request_id = 0;
+    session_->set_settlement_send_hook(
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
+    // 断线让 generation_ 自增 (query_gen_ 保持旧值), 再重放到 LoggedIn 重新发确认。
+    session_->advance_login_chain_for_test(TdState::Connected);
+    ASSERT_EQ(session_->state(), TdState::Connected) << "premise: not Idle, so disconnect is real";
+    session_->on_front_disconnected(0);
+    ASSERT_EQ(session_->state(), TdState::Disconnected);
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_GT(request_id, 0) << "premise: the hook must observe the in-flight id";
+
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 7;
+    std::strcpy(info.ErrorMsg, "CTP:未到结算确认时间");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = request_id;
+    session_->on_rsp_error(rsp_error);
+
+    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
+        << "a counter rejection on a reconnected chain must not be swallowed by the old-"
+           "generation guard";
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->code, "settlement_rejected");
+    EXPECT_EQ(last_error->error_id, 7) << "the counter error id must survive the reconnect";
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
+        << notifications_.front().message;
     EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
 }
 

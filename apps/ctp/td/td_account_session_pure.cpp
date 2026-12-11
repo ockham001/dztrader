@@ -424,8 +424,8 @@ std::string settlement_confirm_failed_message(const std::string& reason) {
     // 失败阶段, 所以不再需要解释「看起来像正常」(那是 #488 回滚到 LoggedIn 时的说法);
     // 保留的后果是**本进程不会自动重试**, 下一步 = 先登出再登录 (ADR 0051 决策 4)。
     // #790: 超时路径已不再进本失败态 (见 td-status §2.2), 只剩柜台拒绝/发送被拒,
-    // 因此不再需要「超时前缀」的第二套措辞。
-    return failure_message(false, "结算单确认失败", "结算单确认超时", reason);
+    // 因此不再需要「超时前缀」的第二套措辞 (传空串 = 无超时分支可走)。
+    return failure_message(false, "结算单确认失败", "", reason);
 }
 
 std::string instruments_load_failed_message(TdFailureCode code, const std::string& reason) {

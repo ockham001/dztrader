@@ -927,7 +927,16 @@ void AccountSession::on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmF
     const SettlementConfirmResponseVerdict verdict = judge_settlement_confirm_response(
         settlement_confirm_generation_ == generation_, state_machine_.state(), response_trading_day,
         state_machine_.status().date);
-    if (verdict != SettlementConfirmResponseVerdict::Accept) {
+    if (verdict == SettlementConfirmResponseVerdict::OtherTradingDay) {
+        // #790: CTP 该字段 (ConfirmDate) 的语义未经实机确认 (本票 AC14 ⏳) —— 夜盘会话的
+        // 会话交易日与自然日可能不同, 严格丢弃会把正常夜盘登录误判成「未确认」。因此交易日
+        // 不符只留 WARN 并**照常接受**: 宁可接受一条迟到的同会话成功响应, 也不让账户每晚降级。
+        // 待实机样本确认语义后按契约 td-status §2.2 收紧。
+        SPDLOG_WARN(
+            "td settlement confirm response other trading day, accepting | account={} "
+            "response_day=\"{}\" session_day=\"{}\" request_id={}",
+            account_id_, response_trading_day, state_machine_.status().date, f.request_id);
+    } else if (verdict != SettlementConfirmResponseVerdict::Accept) {
         SPDLOG_WARN(
             "td settlement confirm response ignored | account={} state={} request_id={} reason={}",
             account_id_, magic_enum::enum_name(state_machine_.state()), f.request_id,
@@ -1235,6 +1244,8 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
     // LoadingInstruments 期间缓冲, Ready 后重放 (设计 §5.3).
     // Task 6: 缓冲重放阶段 (replaying_) 状态仍是 LoadingInstruments, 须放行,
     // 否则重放回报会被重新入缓冲 (无限循环).
+    // 失败态 (InstrumentsLoadFailed / PositionQueryFailed) **刻意不缓冲**: 登录链已终止,
+    // 缓冲永远不会被重放, 入缓冲等于丢回报; 直通处理让已发生的委托/成交照常落库与推送.
     if (state_machine_.state() == TdState::LoadingInstruments && !replaying_) {
         buffer_order_rpt(f);
         return;
@@ -1429,6 +1440,7 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
     }
 
     // Task 6: 重放阶段放行 (同 on_rtn_order, 防止重放回报被重新入缓冲).
+    // 失败态不缓冲的理由同 on_rtn_order (登录链已终止, 缓冲永不重放 -> 会丢回报).
     if (state_machine_.state() == TdState::LoadingInstruments && !replaying_) {
         buffer_trade_rpt(f);
         return;
@@ -2447,6 +2459,12 @@ void AccountSession::send_settlement_confirm_request() {
             if (gen != generation_) return;  // 断线重连后旧代际的回调作废
             on_settlement_confirm_timeout();
         });
+    // #790: 结算确认不属于查询链, 但它的在途号是 OnRspError 路由的一项。断线自动重连后
+    // `generation_` 已自增而 `query_gen_` 仍是上一代的查询快照 —— `on_rsp_error` 的
+    // 「旧代际错误一律丢弃」守卫会把新链这条结算确认错误整条吞掉 (错误码丢失, 只剩看门狗
+    // 两次超时后的降级标记)。发送时同步查询代际, 让该守卫对本次尝试生效 (本函数与各查询
+    // 发送点同口径: `query_gen_` = 发起时的 generation_)。
+    query_gen_ = generation_;
     CThostFtdcSettlementInfoConfirmField f{};
     copy_string(f.BrokerID, broker_id_.c_str(), true);
     fill_account_id(f.InvestorID, sizeof(f.InvestorID), account_id_);

@@ -681,7 +681,6 @@ TEST(SettlementConfirmTimeoutTest, RetriesOnceBeforeContinuing) {
     // #790: 2026-12-11 现场实测柜台成功响应可晚于 60 秒看门狗 (75–199 秒),
     // 因此单次看门狗后必须再重发一次, 两次都无响应才继续登录 (置「结算单未确认」标记)。
     EXPECT_EQ(kSettlementConfirmMaxAttempts, 2) << "first send + exactly one resend";
-    EXPECT_GE(kSettlementConfirmMaxAttempts, 2);
 }
 
 // ============================================================================
@@ -721,8 +720,9 @@ TEST(JudgeSettlementConfirmResponseTest, RejectsWhenNoLongerWaiting) {
               SettlementConfirmResponseVerdict::NotWaiting);
 }
 
-TEST(JudgeSettlementConfirmResponseTest, RejectsOtherTradingDay) {
-    // 跨日残留的旧响应 (ConfirmDate 与会话交易日不同) 一律丢弃。
+TEST(JudgeSettlementConfirmResponseTest, ReportsOtherTradingDay) {
+    // 判定层回答「交易日不符」; 会话层目前按 WARN + 接受处理 (CTP ConfirmDate 语义未经
+    // 实机确认, 夜盘会话交易日与自然日可能不同 —— 严格丢弃会把正常夜盘登录误判成未确认)。
     EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Confirming, "20261210", "20261211"),
               SettlementConfirmResponseVerdict::OtherTradingDay);
 }

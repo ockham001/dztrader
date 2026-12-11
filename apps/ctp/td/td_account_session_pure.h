@@ -169,7 +169,10 @@ enum class SettlementConfirmResponseVerdict : uint8_t {
     Accept = 0,       ///< 接受: 按响应内容收口 (成功推进登录链 / 柜台拒绝停在失败态)
     StaleGeneration,  ///< 会话代际不符: 断线重连后旧会话的迟到响应, 丢弃
     NotWaiting,       ///< 已不在确认段: 已收口 / 已转失败态 / 已带标记继续登录, 丢弃
-    OtherTradingDay,  ///< 响应自带交易日 ≠ 会话交易日 (跨日残留的旧响应), 丢弃
+    OtherTradingDay,  ///< 响应自带交易日 ≠ 会话交易日 (可能是跨日残留的旧响应)。调用方
+                      ///< **当前按 WARN + 接受处理**: CTP `ConfirmDate` 语义未经实机确认
+                      ///< (夜盘会话交易日与自然日可能不同), 严格丢弃会把正常夜盘登录误判成
+                      ///< 「未确认」; 判据保留以便实机留证后收紧 (#790 AC14 ⏳)
 };
 
 /// 判定结算确认响应是否接受 (纯函数, 便于逐条断言)。
@@ -177,6 +180,8 @@ enum class SettlementConfirmResponseVerdict : uint8_t {
 /// 判定顺序: 会话代际 → 是否仍在等待 → 会话交易日。交易日只在**双方都非空**时比较:
 /// 柜台拒绝响应可能不带 `settlement_info_confirm` (无交易日可读), 此时不能因此把唯一一条
 /// 拒绝响应丢掉 —— 那会把「柜台明确拒绝」误报成超时, 正是本票要消灭的形态。
+/// 会话交易日不符返回 `OtherTradingDay`; 调用方目前只记 WARN 并接受 (字段语义待实机确认,
+/// 见该枚举值注释), 因此真正拒收的只有前两种判定。
 /// @param same_generation 响应到达时的 `generation_` 是否等于发送时快照
 /// @param state 当前状态机状态 (只有 `Confirming` 才在等待结算确认响应)
 /// @param response_trading_day 响应自带的确认日期 (`CThostFtdcSettlementInfoConfirmField::
@@ -361,10 +366,10 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 
 /// 基准持仓查询重试耗尽的通知正文 (纯构造便于断言).
 ///
-/// 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」, **不承诺** UI 上不存在的
-/// 操作 (WebUI 无 td 连接/断开入口, 见 #409)。#790 起该失败不再是「停在加载合约那一格」的
-/// 静默降级 —— 状态机停在 `PositionQueryFailed` 并写 `last_error`, 卡片由后者显示原因,
-/// 本通知只负责第一时间弹出。
+/// 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」; 恢复路径 = 先登出再登录
+/// (#409 落地后 WebUI 已有该入口, 文案可直接告诉用户怎么做)。#790 起该失败不再是
+/// 「停在加载合约那一格」的静默降级 —— 状态机停在 `PositionQueryFailed` 并写 `last_error`,
+/// 卡片由后者显示原因, 本通知只负责第一时间弹出。
 /// @param code 失败原因码 (决定前缀措辞: PositionTimeout → 「持仓查询超时」, 否则
 ///   「持仓查询失败」)
 /// @param reason 失败场景的中文说明 (柜台原文 / 超时时长 / 「柜台未返回错误信息」等;
@@ -520,9 +525,9 @@ const char* report_trading_day_reason(ReportTradingDayVerdict verdict) noexcept;
 
 /// 跨交易日主动登出的 UI 通知正文 (纯构造便于断言, #423).
 ///
-/// 口径同 login_failed_message / position_query_failed_message: 只陈述事实 + 后续行为,
-/// **不承诺** UI 上不存在的操作 (WebUI 无 td 连接/断开入口, 见 #409) —— 登出后由自动调度
-/// 在下一个 `login_time` 重新登录 (契约 td-data-sync §7 的代价口径).
+/// 口径同 login_failed_message / position_query_failed_message: 只陈述事实 + 后续行为;
+/// 登出是 WebUI 已有入口 (#409), 登出后由自动调度在下一个 `login_time` 重新登录
+/// (契约 td-data-sync §7 的代价口径).
 /// @param verdict judge_report_trading_day 的判定值 (只接受非 Match)
 /// @param session_day 会话交易日 (DzDate 距纪元天数; <=0 时文案不引用具体日期)
 /// @param report_day 回报自带原始 TradingDay (可空)

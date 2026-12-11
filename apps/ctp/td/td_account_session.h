@@ -1423,8 +1423,11 @@ private:
     int settlement_confirm_request_id_ = 0;
     /// 本次登录已发出的结算确认尝试次数 (#790; 0 = 尚未发送; 上限 kSettlementConfirmMaxAttempts)。
     int settlement_confirm_attempts_ = 0;
-    /// 结算确认发送时的会话代际快照 (#790): 响应接受判据的一半 = 同一代际, 挡住断线重连后
-    /// 旧会话的迟到响应 (那时状态可能又回到 Confirming, 只判状态会蒙混过关)。
+    /// 结算确认发送时的会话代际快照 (#790): 响应接受判据「同一会话」的一半 (纵深防御)。
+    ///
+    /// 生产上进入 `Confirming` 必经 `req_settlement_confirm()`, 它每次都刷新本快照 —— 因此在
+    /// 等待窗口内本判据恒成立; 真正挡住旧响应的是「状态仍是 Confirming」+ 交易日 + 在途号。
+    /// 保留本字段让「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
     uint64_t settlement_confirm_generation_ = 0;
 
     // === 登录收尾：结算单查询 (#739) ===

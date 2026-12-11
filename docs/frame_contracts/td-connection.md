@@ -43,7 +43,7 @@
 - 登录失败（柜台拒绝 / 交易日无效 / 基准装载失败 / 登录超时）：状态**停在失败阶段** `LoginFailed`（5/10「登录失败」，不回退到 `Authenticated` / `Connected`；ADR 0059 决策 1），本进程**不自动重试**（#406）；失败原因进 `RTN_TD_STATUS.last_error`（契约 td-status §2.5，五种场景分别是 `login_rejected` / `login_parse_error` / `day_load_failed` / `login_timeout` / `login_send_failed`），并经 `NOTIFY_UI` 错误级弹窗上浮（#407 / #408）。恢复路径 = 先登出、再登录（ADR 0051）。
 - **前置连接超时例外**（ADR 0059 决策 7）：30 秒内未连上前置时账户回 `Idle`（`current == min`、Offline 三态，**不是**失败态），因此三态判据这里读作「未登录」而不是「建立中」；失败原因同样进 `last_error`（`code` = `connect_timeout`），通知照推。**网关随即销毁该账户的会话**，使下一次 `TD_CONNECT` 正常重建（契约 td-status §2.2 例外段「会话拆除」）——这样用户可直接重新发起登录，不必先登出；若会话不拆，`TD_CONNECT` 会被幂等守卫静默跳过而账户卡死。
 - 登录链后段失败（结算确认被拒 / 合约查询被拒或超时 / 合约加载失败 / 持仓基准查询失败）：同样**停在失败阶段**——结算确认失败停 `SettlementConfirmFailed`（7/10「结算单确认失败」）、合约加载失败停 `InstrumentsLoadFailed`（8/10「合约加载失败」）、持仓基准查询失败停 `PositionQueryFailed`（8/10「持仓查询失败」），**不回退**到 `LoggedIn`（6）（ADR 0059 决策 1，#496 / #790）；失败原因进 `last_error`（`settlement_rejected` / `instruments_rejected` / `instruments_timeout` / `position_rejected` / `position_timeout`，契约 td-status §2.5）并经 `NOTIFY_UI` 错误级弹窗上浮（#488 / #790）。本进程不自动重试，恢复路径 = 先登出、再登录。就绪判据只有一个：`RTN_PROGRESS.current == progress.max`。
-- **结算确认超时不再进失败态**（#790）：60 秒看门狗到期后重发一次（共 2 次尝试，契约 td-status §2.2）；两次均无响应时**继续登录**并在状态帧上置 `settlement_unconfirmed = true`（字段与清空时机见契约 td-status §2.4），不得停在本段等用户处理。迟到成功响应按「会话代际 + 同一会话交易日」接受。
+- **结算确认超时不再进失败态**（#790）：60 秒看门狗到期后重发一次（共 2 次尝试，契约 td-status §2.2）；两次均无响应时**继续登录**并在状态帧上置 `settlement_unconfirmed = true`（字段与清空时机见契约 td-status §2.4），不得停在本段等用户处理。迟到成功响应按「会话代际 + 同一会话交易日」接受（交易日不符只记 WARN 并接受：`ConfirmDate` 语义未经实机确认，见契约 td-status §2.2）。
 - 登录成功判据：该账户 `RTN_PROGRESS.current == progress.max`（契约 progress「网关会话进度骨架」）。
 
 **约束**：

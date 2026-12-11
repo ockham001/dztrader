@@ -124,7 +124,7 @@ JSON 示例：
 
 **链内失败一律不回退**：上表五段覆盖登录链的五个失败阶段（连接之后的认证 / 登录 / 结算确认 / 合约加载 / 持仓基准查询），五条路径都停在各自的失败态，没有一条仍回退到上一段。`progress_current` 回退只剩两类含义（ADR 0059 决策 3）：**主动中止**（登出 → 0、前置断线 → 1）与**前置连接超时**（→ 0，见下方例外）——两者都表示「这次会话尝试打出链外就结束了」，不是链内失败。
 
-**结算单确认超时不是失败态**（#790）：柜台可能晚于 60 秒看门狗才给出成功响应（2026-12-11 现场实测迟到 75–199 秒）。因此看门狗超时**不转 `SettlementConfirmFailed`**，而是保持 `Confirming` 重发一次；两次尝试均无响应时**继续登录**（`Confirming` → `LoadingInstruments`），同时置 `settlement_unconfirmed = true`（见 2.4）。响应接受判据是**会话代际 + 同一会话交易日**（不再用请求号）：柜台返回的 `CThostFtdcSettlementInfoConfirmField` 没有 `TradingDay` 字段，用其 `ConfirmDate`（确认日期）与会话交易日比对，任一方为空时按可接受处理（避免把唯一一条拒绝响应丢掉）。只有柜台**明确拒绝**（`OnRspSettlementInfoConfirm` 的 `ErrorID != 0` / 经 `OnRspError` 拒绝 / 发送被拒）才停在 `SettlementConfirmFailed`。
+**结算单确认超时不是失败态**（#790）：柜台可能晚于 60 秒看门狗才给出成功响应（2026-12-11 现场实测迟到 75–199 秒）。因此看门狗超时**不转 `SettlementConfirmFailed`**，而是保持 `Confirming` 重发一次；两次尝试均无响应时**继续登录**（`Confirming` → `LoadingInstruments`），同时置 `settlement_unconfirmed = true`（见 2.4）。响应接受判据是**会话代际 + 同一会话交易日**（不再用请求号）：柜台返回的 `CThostFtdcSettlementInfoConfirmField` 没有 `TradingDay` 字段，用其 `ConfirmDate`（确认日期）与会话交易日比对，任一方为空时按可接受处理（避免把唯一一条拒绝响应丢掉）。**交易日不符时目前只记 WARN 并照常接受**——`ConfirmDate` 的语义未经实机确认（夜盘会话交易日与自然日可能不同，严格丢弃会把正常夜盘登录误判成「未确认」）；待实机样本（本票 ⏳ 项）后收紧。真正拒收的只有「会话代际不符」与「已离开等待窗口」两种。只有柜台**明确拒绝**（`OnRspSettlementInfoConfirm` 的 `ErrorID != 0` / 经 `OnRspError` 拒绝 / 发送被拒）才停在 `SettlementConfirmFailed`。
 
 **持仓基准查询失败是失败态**（#790）：合约加载成功之后的登录收尾查询（`ReqQryInvestorPosition`，契约 td-connection「登录链」的「初始查询」段）按 ADR 0049 决策 3 有限重试（3 次、间隔 3 秒）；预算用尽后停在 `PositionQueryFailed`（8/10「持仓查询失败」）、写 `last_error`（码见 2.5）、推 `NOTIFY_UI` 错误通知，不转 `Ready`。失败判据（#790 收紧）：请求发送被拒 / 单次尝试 5 分钟超时 / `OnRspError` 错误响应 / `is_last` 带错误 / **响应缺少错误信息（无 `rsp_info`）** / 未知持仓方向（整轮快照不可信）。**零行不是失败**：`is_last` 无错且带干净 `rsp_info` 时零行 = 成功（空账户合法）；错误落在**非末片**上时置粘滞标记，后续干净分片不得覆盖。
 
@@ -194,7 +194,7 @@ JSON 示例：
 - **登录失败/登录响应解析失败**：`login_time` 清空并推送（防止前端误显示过期登录信息）。
 - **断线（`Disconnected`，接口库自动重连中）期间**：上述字段**不清空**——`date` 的语义是当前会话交易日（由登录响应确定，是本交易日全部业务数据的时间锚），断线不改变交易日；`sys_version`/`login_time` 同样保留，重连成功后由新登录响应覆盖。
 - **日切**：会话交易日变化（含日切后重新登录）时以新 `date` 全量推送；前端以字段值变化为准，不自行推断清空时机。
-- **`settlement_unconfirmed`（#790）**：结算确认两次尝试均无响应后置 `true` 并继续登录；清空时机 = **下一次登录尝试被受理**（`on_connect`）、**结算确认成功**（含迟到响应被接受）、**进入 `Idle`**（会话结束）。它与 `last_error` 独立：转 `Ready` 清 `last_error` 时**不清空**本标记（「上次失败」是历史回看，「本会话降级运行」是当前状态）。
+- **`settlement_unconfirmed`（#790）**：结算确认两次尝试均无响应后置 `true` 并继续登录；清空时机 = **下一次登录尝试被受理**（`on_connect`）、**结算确认成功**（只能是重发窗口内被接受的迟到成功响应——标记置位后链条已离开 `Confirming`，同链更晚的响应按「已离开等待窗口」丢弃，不会再清标记）、**进入 `Idle`**（会话结束）。它与 `last_error` 独立：转 `Ready` 清 `last_error` 时**不清空**本标记（「上次失败」是历史回看，「本会话降级运行」是当前状态）。
 
 **`settlement_unconfirmed` 前端义务**：值为 `true` 时账户卡片与资金行状态列均须显示固定文案「结算单未确认」（与「上次失败」行是两个独立呈现，不得混用同一元素或互相覆盖）；账户仍可能可交易，但下单可能被柜台拒绝。
 
