@@ -221,7 +221,7 @@ API 许可文本，只有采集库合规文档。
 - 8 个头文件（两平台副本逐字节相同）只做编码与行尾归一：`GB18030 → UTF-8`（无 BOM）、
   `CRLF → LF`（#766 拍板，修 MSVC `/utf-8 /W4 /WX` 的 C4828；可逆复核命令见 `VENDORED.md`
   「已知偏离 1」）；
-- 机械步骤、校验规则（R1–R3）与升级纪律见上述 `VENDORED.md`（由
+- 机械步骤、校验规则（R1–R4）与升级纪律见上述 `VENDORED.md`（由
   `scripts/check_openctp_vendored.py --check` 校验）。
 
 ### 再分发条件（本项目口径）
