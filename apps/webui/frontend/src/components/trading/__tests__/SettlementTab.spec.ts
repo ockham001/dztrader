@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import SettlementTab from '../SettlementTab.vue'
@@ -360,5 +363,25 @@ describe('SettlementTab 导出 CSV（#740：该交易日全部账户的结算单
     // 成功不弹 toast（ADR 0080 决策 4：纯操作回执）；失败才可见
     expect(useToastStore().items).toHaveLength(0)
     wrapper.unmount()
+  })
+})
+
+// ===== #793 「账户」标签不换行（叠字根因）=====
+
+/** SettlementTab.vue 源码：scoped style 在 jsdom 里不注入，样式只做规则文本断言（同 DataView.spec） */
+const settlementSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'SettlementTab.vue'),
+  'utf8',
+)
+
+describe('SettlementTab 「账户」标签不换行（#793 叠字根因）', () => {
+  it('「账户」标签拒绝换行与收缩（#793 叠字根因）', () => {
+    // 取 .td-settlement__account-label 规则体：flex-shrink: 0 拒绝被压窄、
+    // white-space: nowrap 拒绝换行——两者叠加才是「账」「户」不上下叠字的机械证据
+    const match = settlementSource.match(/(?:^|\n)\.td-settlement__account-label\s*\{([^}]*)\}/)
+    expect(match, 'SettlementTab.vue 缺少 .td-settlement__account-label 样式规则').not.toBeNull()
+    const rule = match![1]
+    expect(rule).toContain('flex-shrink: 0')
+    expect(rule).toContain('white-space: nowrap')
   })
 })

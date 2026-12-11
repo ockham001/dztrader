@@ -427,7 +427,11 @@ watch(
   gap: var(--spacer-8);
 }
 
+/* 「账户」标签：横向弹性容器里唯一的纯文本元素——必须自己拒绝换行与收缩，
+   否则空间不足时会被压到单字宽、「账」「户」上下叠字（#793 根因修复）。 */
 .td-settlement__account-label {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--body-sm-font-size);
   color: var(--text-secondary);
 }

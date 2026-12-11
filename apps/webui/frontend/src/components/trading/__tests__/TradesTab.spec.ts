@@ -1,5 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TradesTab from '../TradesTab.vue'
@@ -13,6 +16,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdTradeRow } from '@/types/api'
@@ -56,6 +60,20 @@ vi.mock('vue-virtual-scroller', () => ({
       </div>`,
   },
 }))
+
+/** TradesTab.vue 源码：scoped style 在 jsdom 里不注入，横向滚动 / grid 宽度只能做规则文本断言（同 DataView.spec.ts） */
+const tradesTabSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'TradesTab.vue'),
+  'utf8',
+)
+
+/** 取 TradesTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
+function styleRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = tradesTabSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
+  expect(match, `TradesTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
+  return match![1]
+}
 
 const SELECTED_DAY = '20261009'
 
@@ -137,12 +155,19 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
 
     const header = wrapper.find('[data-test="td-trades-header"]').text()
-    for (const label of ['时间', '账户', '合约', '方向', '开平', '成交价', '成交量', '委托号', '策略']) {
+    // #793：新增日期 / 交易所 / 成交编号列，「成交价 / 成交量」改名「价格 / 数量」
+    for (const label of ['日期', '时间', '账户', '合约', '交易所', '方向', '开平', '价格', '数量', '成交编号', '委托号', '策略']) {
       expect(header).toContain(label)
     }
 
     const text = wrapper.text()
-    expect(text).toContain('交易日 2026-10-09')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已移除（交易日由页面壳的日期选择器承担）
+    expect(wrapper.find('.td-trades__meta').exists()).toBe(false)
+    expect(text).not.toContain('交易日 2026-10-09')
+    // #793 新列：日期（YYYYMMDD → YYYY-MM-DD）/ 交易所 / 成交编号
+    expect(wrapper.find('.stub-row .td-trade__col--date').text()).toBe('2026-10-09')
+    expect(wrapper.find('.stub-row .td-trade__col--exchange').text()).toBe('SHFE')
+    expect(wrapper.find('.stub-row .td-trade__col--trade-id').text()).toBe('t1')
     expect(text).toContain('09:00:05')  // 32405s
     expect(text).toContain('acc_a')
     expect(text).toContain('rb2601')
@@ -175,7 +200,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     const buy = cell('买')
     expect(buy.classes()).toContain('trade-buy')
     expect(buy.classes()).not.toContain('trade-sell')
-    // 列宽类仍在（否则该列不参与 flex 定宽，后面所有列错位）
+    // 方向语义类仍在（列宽自 #793 起由行内 width 给出，不再由 CSS flex 类承担）
     expect(buy.classes()).toContain('td-trade__col--direction')
 
     const sell = cell('卖')
@@ -439,7 +464,10 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       date: '20261008',
       accounts: undefined,
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-08')
+    // #793：交易日文字行已移除，新作用域的日期改由首列（日期列）呈现
+    expect(wrapper.find('.td-trades__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-08')
+    expect(wrapper.find('.stub-row .td-trade__col--date').text()).toBe('2026-10-08')
     wrapper.unmount()
   })
 
@@ -551,8 +579,12 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.blobs).toHaveLength(1)
       expect(download.filename()).toMatch(/^成交-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
-      // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('时间,账户,合约,方向,开平,成交价,成交量,委托号,策略')
+      // 列 = 页面可见列（#793：日期 / 交易所 / 成交编号 + 价格 / 数量改名），表头 = 页面中文标签；3 行数据（跨两页）
+      expect(csv).toContain('日期,时间,账户,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
+      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+      const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
+        .map(cell => cell.text())
+      expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
@@ -671,7 +703,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('时间\t账户\t合约\t方向\t开平\t成交价\t成交量\t委托号\t策略')
+      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户\t合约\t交易所\t方向\t开平\t价格\t数量\t成交编号\t委托号\t策略')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
       expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -698,5 +730,141 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(wrapper.get('[data-test="td-copy-selected"]').attributes('disabled')).toBeDefined()
       wrapper.unmount()
     })
+
+    it('成交编号去定长空格只影响展示：单元格 / CSV 显示 trim 值，data-trade-id 仍是原始值', async () => {
+      // 某交易所的 trade_id 是定长字段（实测 6 个前导空格）：展示层去掉，业务键 / 行属性保留原值
+      vi.useRealTimers()
+      const download = stubDownload()
+      const padded = trade({ trade_id: '      12345' })
+      vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([padded]))
+      const wrapper = mount(TradesTab, { props: LIST_PROPS })
+      await flushPromises()
+
+      expect(wrapper.find('.stub-row .td-trade__col--trade-id').text()).toBe('12345')
+      // 证明只改展示：行属性仍是未 trim 的原始值（业务键用它）
+      expect(wrapper.find('.stub-row').attributes('data-trade-id')).toBe('      12345')
+
+      await wrapper.find('[data-test="td-export-start"]').trigger('click')
+      await flushPromises()
+      expect(download.blobs).toHaveLength(1)
+      const csv = await readCsvBlob(download.blobs[0]!)
+      expect(csv).toContain('12345')
+      expect(csv).not.toContain('      12345')
+      wrapper.unmount()
+    })
+  })
+})
+
+// ===== #793：表格可横滚 + 每列显式 px 宽度 + 拖拽 / 键盘改宽持久化 =====
+describe('TradesTab（#793 列宽与横向滚动）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    localStorage.clear()
+  })
+
+  /** 挂载并等首屏两行数据就绪 */
+  async function mountLoaded() {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+      trade({ trade_id: 't1' }),
+      trade({ trade_id: 't2' }),
+    ]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+    return wrapper
+  }
+
+  /** 日期列表头当前宽度（px）：拖拽 / 键盘改宽的唯一观测量 */
+  function dateHeaderWidth(root: Element): number {
+    const cell = root.querySelector('.td-trades__header .td-trade__col--date') as HTMLElement | null
+    expect(cell, '缺少日期列表头').not.toBeNull()
+    return Number.parseFloat(cell!.style.width)
+  }
+
+  it('表头与数据行在同一个横向滚动容器内，x 轴由容器承担', async () => {
+    const wrapper = await mountLoaded()
+
+    const scroll = wrapper.find('[data-test="td-trades-grid-scroll"]')
+    expect(scroll.exists()).toBe(true)
+    const header = wrapper.find('.td-trades__header')
+    const firstRow = wrapper.find('.stub-row')
+    expect(header.exists()).toBe(true)
+    expect(firstRow.exists()).toBe(true)
+    // 表头与数据行同属一个滚动上下文（不是两个各自横滚的兄弟区）
+    expect(scroll.element.contains(header.element)).toBe(true)
+    expect(scroll.element.contains(firstRow.element)).toBe(true)
+    expect(wrapper.findAll('[data-test="td-trades-grid-scroll"]')).toHaveLength(1)
+
+    // jsdom 不注入 scoped 样式：横滚容器与内容宽度只做规则文本断言（同 DataView.spec.ts）
+    const scrollRule = styleRuleBody('.td-trades__scroll')
+    expect(scrollRule).toContain('overflow-x: auto')
+    expect(scrollRule).toContain('overflow-y: hidden')
+    const gridRule = styleRuleBody('.td-trades__grid')
+    expect(gridRule).toContain('width: max-content')
+    expect(gridRule).toContain('min-width: 100%')
+    wrapper.unmount()
+  })
+
+  it('每列有显式 px 宽度（表头与数据行逐列同宽）', async () => {
+    const wrapper = await mountLoaded()
+
+    const headers = wrapper.findAll('.td-trades__header .td-trade__col--head')
+    const rowCells = wrapper
+      .find('.stub-row')
+      .findAll('.td-trade__col')
+      .filter(cell => !cell.classes().includes('td-trade__col--select'))
+    // COLUMNS 全量 12 列（行选择列没有列宽，不计入）
+    expect(headers).toHaveLength(12)
+    expect(rowCells).toHaveLength(12)
+
+    const widths = (cells: { element: Element }[]): string[] =>
+      cells.map(cell => (cell.element as HTMLElement).style.width)
+    for (const width of [...widths(headers), ...widths(rowCells)]) {
+      expect(width).toMatch(/^\d+px$/)
+    }
+    // 表头与数据行共用同一份 widthOf：逐列宽度必须相等，否则列错位
+    expect(widths(rowCells)).toEqual(widths(headers))
+    wrapper.unmount()
+  })
+
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+    const wrapper = await mountLoaded()
+    const startWidth = dateHeaderWidth(wrapper.element)
+    const resizer = wrapper.find('[data-test="td-trades-resize-date"]')
+    expect(resizer.exists()).toBe(true)
+
+    // 按下手柄（真实 MouseEvent：handler 读 clientX / button）
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    expect(dateHeaderWidth(wrapper.element)).toBe(startWidth + 60)
+    // 拖动中不写存储（mouseup 才落盘）
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      'trading-data:trades': { date: startWidth + 60 },
+    })
+    wrapper.unmount()
+
+    // 重挂载（= 刷新页面）：列宽来自持久化覆盖
+    const refreshed = await mountLoaded()
+    expect(dateHeaderWidth(refreshed.element)).toBe(startWidth + 60)
+
+    // 键盘 ArrowRight 微调 +16px 并立即持久化（拖拽的无障碍等价入口）
+    await refreshed.find('[data-test="td-trades-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    expect(dateHeaderWidth(refreshed.element)).toBe(startWidth + 76)
+    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
+      'trading-data:trades': { date: startWidth + 76 },
+    })
+    refreshed.unmount()
   })
 })

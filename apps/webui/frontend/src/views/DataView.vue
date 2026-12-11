@@ -67,8 +67,9 @@ import Modal from '@/components/shared/Modal.vue'
 import {
   COLUMN_MAX_WIDTH,
   COLUMN_MIN_WIDTH,
-  useDataBrowserColumnWidths,
+  useTableColumnWidths,
 } from '@/composables/dataBrowserColumnWidths'
+import type { TableColumnWidthSpec } from '@/composables/dataBrowserColumnWidths'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
 import type {
@@ -145,8 +146,9 @@ const store = useDataBrowserStore()
 const auth = useAuthStore()
 
 /**
- * 列宽（#734）：默认自适应 + 拖拽覆盖 + 「表名 + 列名」localStorage 持久化。
- * 表名 / 列清单都来自 store（注册表驱动），换表后宽度自动按新表的列元数据重算。
+ * 列宽（#734 / #793 共用实现）：默认自适应 + 拖拽覆盖 + 「页面 + 列名」localStorage 持久化。
+ * 页面标识 = 当前表名（表名 / 列清单都来自 store，换表后宽度自动按新表的列元数据重算）；
+ * 交易数据页四个列表 tab 消费同一个 composable，各传自己的页面标识（见其头注释）。
  */
 const {
   widthOf: columnWidth,
@@ -157,7 +159,20 @@ const {
   nudgeWidth: nudgeColumnWidth,
   resetColumnWidths,
   dispose: disposeColumnWidths,
-} = useDataBrowserColumnWidths({ tableName: computed(() => store.selectedTableName) })
+} = useTableColumnWidths({ pageId: computed(() => store.selectedTableName) })
+
+/**
+ * 列元数据 → 列宽推导入参（两个消费方的唯一差异面）：DB 列名即表头文本，
+ * 主键徽标参与默认宽度（`autoColumnWidth`）。
+ */
+function columnWidthSpec(column: DataBrowserColumn): TableColumnWidthSpec {
+  return {
+    id: column.name,
+    label: column.name,
+    kind: column.type,
+    primaryKey: column.primary_key,
+  }
+}
 
 /**
  * 横向滚动容器引用：换表时把 scrollLeft 与 `--data-view-scroll-x` 一起清零——
@@ -733,7 +748,7 @@ onBeforeUnmount(() => {
       >{{ store.rowsError }}</div>
 
       <!-- #734：表头 / 过滤行 / 数据行装进**同一个横向滚动容器**（此前是三个兄弟节点，
-           横向滚动时表头不跟滚）。列宽由 columnWidthStyle(column) 显式给出，三行逐列对齐；
+           横向滚动时表头不跟滚）。列宽由 columnWidthStyle(columnWidthSpec(column)) 显式给出，三行逐列对齐；
            首列（选择列）sticky left:0，横向滚动时冻结。 -->
       <div
         ref="gridScrollRef"
@@ -754,7 +769,7 @@ onBeforeUnmount(() => {
               :key="column.name"
               class="data-view__cell data-view__cell--head"
               :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-              :style="columnWidthStyle(column)"
+              :style="columnWidthStyle(columnWidthSpec(column))"
             >
               <span
                 class="data-view__head-button"
@@ -786,15 +801,15 @@ onBeforeUnmount(() => {
                 aria-orientation="vertical"
                 tabindex="0"
                 :aria-label="`调整 ${column.name} 列宽`"
-                :aria-valuenow="columnWidth(column)"
+                :aria-valuenow="columnWidth(columnWidthSpec(column))"
                 :aria-valuemin="COLUMN_MIN_WIDTH"
                 :aria-valuemax="COLUMN_MAX_WIDTH"
                 :data-test="`data-column-resize-${column.name}`"
-                @mousedown.prevent.stop="startColumnResize($event, column)"
+                @mousedown.prevent.stop="startColumnResize($event, columnWidthSpec(column))"
                 @click.stop
                 @keydown.stop
-                @keydown.left.prevent="nudgeColumnWidth($event, column)"
-                @keydown.right.prevent="nudgeColumnWidth($event, column)"
+                @keydown.left.prevent="nudgeColumnWidth($event, columnWidthSpec(column))"
+                @keydown.right.prevent="nudgeColumnWidth($event, columnWidthSpec(column))"
               ></span></span>
           </div>
 
@@ -807,7 +822,7 @@ onBeforeUnmount(() => {
               :key="column.name"
               class="data-view__cell data-view__cell--filter"
               :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-              :style="columnWidthStyle(column)"
+              :style="columnWidthStyle(columnWidthSpec(column))"
             >
               <select
                 class="data-view__filter-select"
@@ -893,7 +908,7 @@ onBeforeUnmount(() => {
                     :key="column.name"
                     class="data-view__cell"
                     :class="{ 'data-view__cell--num': isNumericColumn(column) }"
-                    :style="columnWidthStyle(column)"
+                    :style="columnWidthStyle(columnWidthSpec(column))"
                     :title="item.row !== null ? formatCell(item.row[column.name]) : undefined"
                   >
                     <template v-if="item.row !== null">{{ formatCell(item.row[column.name]) }}</template>
@@ -1369,7 +1384,7 @@ onBeforeUnmount(() => {
   background: var(--bg-overlay-l1);
 }
 
-/* 列宽由 columnWidthStyle(column) 的行内 width 统一给出（表头/过滤行/数据行同源）：
+/* 列宽由 columnWidthStyle(columnWidthSpec(column)) 的行内 width 统一给出（表头/过滤行/数据行同源）：
    不再参与 flex 分配——`flex: 1 1 120px` 会把 15 列压扁成每列 94px（#734 AC1 的根因）。 */
 .data-view__cell {
   flex: 0 0 auto;

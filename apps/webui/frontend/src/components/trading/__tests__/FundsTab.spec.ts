@@ -1,9 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import FundsTab from '../FundsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
+import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
@@ -139,7 +144,9 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     })
     const rows = wrapper.findAll('.td-fund')
     expect(rows).toHaveLength(2)
-    expect(wrapper.text()).toContain('交易日 2026-10-09')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已删除；「数据日期」改名「日期」并前移到首列
+    expect(wrapper.find('.td-funds__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-09')
 
     // 金额口径：2 位小数 + 千分位（纯函数在 tdFundView，组件不另写格式化）
     expect(rows[0].findAll('.td-fund__col--money').map(cell => cell.text())).toEqual([
@@ -327,7 +334,9 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
       date: '20261008',
       accounts: undefined,
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-08')
+    // #793：顶部「交易日 xxx · 显示 N 条」文字行已删除；「数据日期」改名「日期」并前移到首列
+    expect(wrapper.find('.td-funds__meta').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-08')
     expect(wrapper.find('[data-test="td-refresh-all"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
@@ -401,8 +410,12 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(download.filename()).toMatch(/^资金-20261009-\d{8}-\d{6}\.csv$/)
 
     const csv = await readCsvBlob(download.blobs[0]!)
-    // 表头 = 页面中文列标签；两行数据；金额含逗号 → RFC 4180 引号包裹
-    expect(csv).toContain('账户,权益,可用,冻结,保证金,手续费,可取,出入金,数据日期')
+    // 表头 = 页面中文列标签（#793：「数据日期」改名「日期」并前移到首列）；两行数据；金额含逗号 → RFC 4180 引号包裹
+    expect(csv).toContain('日期,账户,权益,可用,冻结,保证金,手续费,可取,出入金')
+    // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+    const domLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
+      .map(cell => cell.text())
+    expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
     expect(csv.split('\r\n').filter(Boolean)).toHaveLength(3)
     expect(csv).toContain('乙账户')
     expect(csv).toContain('"1,234,567.89"')
@@ -491,10 +504,120 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
 
     expect(writeText).toHaveBeenCalledTimes(1)
     const text = writeText.mock.calls[0]![0] as string
-    expect(text.split('\r\n')[0]).toBe('账户\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金\t数据日期')
+    expect(text.split('\r\n')[0]).toBe('日期\t账户\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金')
     expect(text.split('\r\n')).toHaveLength(2)
     expect(text).toContain('1,234,567.89')
     expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
     wrapper.unmount()
+  })
+})
+
+// ===== #793 列宽与横向滚动（结构：scroll 容器 → grid(max-content) → header + body）=====
+
+/** FundsTab.vue 源码：scoped style 在 jsdom 里不注入，样式只做规则文本断言（同 DataView.spec） */
+const fundsSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'FundsTab.vue'),
+  'utf8',
+)
+
+/** 取 FundsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
+function styleRuleBody(selector: string): string {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = fundsSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
+  expect(match, `FundsTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
+  return match![1]
+}
+
+describe('FundsTab 列宽与横向滚动（#793）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    localStorage.clear()
+  })
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('表头与数据行在同一个横向滚动容器内，x 轴由容器承担', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    // 表头与首行同属 [data-test="td-funds-grid-scroll"]：横滚时两处一起移动（列始终对齐）
+    const scroll = wrapper.find('[data-test="td-funds-grid-scroll"]')
+    expect(scroll.exists()).toBe(true)
+    expect(scroll.find('.td-funds__header').exists()).toBe(true)
+    expect(scroll.find('.td-funds__body .td-fund').exists()).toBe(true)
+
+    // x 轴滚动归容器、y 轴归 .td-funds__body（jsdom 无布局，只断言规则文本）
+    const rule = styleRuleBody('.td-funds__scroll')
+    expect(rule).toContain('overflow-x: auto')
+    expect(rule).toContain('overflow-y: hidden')
+    // 内容宽度由 max-content 决定：列宽显式 px 撑出横滚
+    expect(styleRuleBody('.td-funds__grid')).toContain('width: max-content')
+    wrapper.unmount()
+  })
+
+  it('每列有显式 px 宽度：表头与首行数据行逐列同宽', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const headerWidths = wrapper.findAll('.td-funds__header .td-fund__col--head')
+      .map(cell => (cell.element as HTMLElement).style.width)
+    // 9 列（日期为首列，「数据日期」改名前移，不是加列）：宽度是显式 px
+    expect(headerWidths).toHaveLength(9)
+    for (const width of headerWidths) expect(width).toMatch(/^\d+px$/)
+
+    // 首行数据行逐列同宽（选择列只有 flex 固定宽、没有行内 width，按空 width 过滤）
+    const rowWidths = wrapper.find('.td-fund').findAll('.td-fund__col')
+      .filter(cell => (cell.element as HTMLElement).style.width !== '')
+      .map(cell => (cell.element as HTMLElement).style.width)
+    expect(rowWidths).toEqual(headerWidths)
+    wrapper.unmount()
+  })
+
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const headerCell = () => wrapper.find('.td-funds__header .td-fund__col--head')
+    const headerWidth = () => Number.parseFloat((headerCell().element as HTMLElement).style.width)
+    const storedWidths = () => JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')
+
+    const startWidth = headerWidth()
+    expect(Number.isFinite(startWidth)).toBe(true)
+
+    // 按下首列（日期列）右边界手柄，拖动 60px
+    const resizer = wrapper.find('[data-test="td-funds-resize-date"]')
+    expect(resizer.exists()).toBe(true)
+    resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
+    await nextTick()
+    // 拖动中实时生效；松手才落盘
+    expect(headerWidth()).toBe(startWidth + 60)
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+
+    window.dispatchEvent(new MouseEvent('mouseup'))
+    expect(headerWidth()).toBe(startWidth + 60)
+    // 页面标识 = trading-data:funds，列 key = date
+    expect(storedWidths()).toEqual({ 'trading-data:funds': { date: startWidth + 60 } })
+
+    // 卸载解除 window 拖拽监听；重挂载（页面刷新等价）后宽度仍取自 localStorage
+    wrapper.unmount()
+    const refreshed = mount(FundsTab, { props: props() })
+    await flushPromises()
+    const refreshedHeader = () => refreshed.find('.td-funds__header .td-fund__col--head')
+    const refreshedWidth = () => Number.parseFloat(
+      (refreshedHeader().element as HTMLElement).style.width,
+    )
+    expect(refreshedWidth()).toBe(startWidth + 60)
+
+    // 键盘 ArrowRight 微调 +16 并持久化（拖拽的无障碍等价入口）
+    await refreshed.find('[data-test="td-funds-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(refreshedWidth()).toBe(startWidth + 76)
+    expect(storedWidths()).toEqual({ 'trading-data:funds': { date: startWidth + 76 } })
+    refreshed.unmount()
   })
 })

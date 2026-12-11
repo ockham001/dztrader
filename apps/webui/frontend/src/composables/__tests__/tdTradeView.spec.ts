@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { mergeTradeRows, tdTradeBusinessKey } from '../tdTradeView'
+import { mergeTradeRows, tdTradeBusinessKey, tdTradeIdText } from '../tdTradeView'
 import type { TdTradeRow } from '@/types/api'
 
 /** 构造成交行（只覆盖断言关心的字段，其余给稳定默认值） */
@@ -24,6 +24,28 @@ function trade(overrides: Partial<TdTradeRow> = {}): TdTradeRow {
     ...overrides,
   }
 }
+
+describe('tdTradeView · 成交编号展示（#793：展示层去空格，落库值与业务键不动）', () => {
+  it('去掉定长字段的前导空格（实测某交易所带 6 个前导空格）', () => {
+    expect(tdTradeIdText('      12345')).toBe('12345')
+  })
+
+  it('去掉尾随空格（定长字段两侧都可能填充）', () => {
+    expect(tdTradeIdText('12345   ')).toBe('12345')
+    expect(tdTradeIdText('  12345  ')).toBe('12345')
+  })
+
+  it('无空格的值原样返回；空串仍是空串（不伪造编号）', () => {
+    expect(tdTradeIdText('12345')).toBe('12345')
+    expect(tdTradeIdText('')).toBe('')
+  })
+
+  it('只影响展示：业务键仍用未去空格的原始 trade_id', () => {
+    const padded = trade({ trade_id: '      9' })
+    expect(tdTradeBusinessKey(padded)).toBe('account_001|20260808|SHFE|      9')
+    expect(tdTradeIdText(padded.trade_id)).toBe('9')
+  })
+})
 
 describe('tdTradeView · 业务键（契约 rest §2.9.6：account_id/date/exchange_id/trade_id）', () => {
   it('业务键由四个字段以 "|" 拼接（与委托的 order_id 同口径）', () => {
