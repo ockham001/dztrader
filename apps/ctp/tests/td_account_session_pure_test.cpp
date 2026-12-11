@@ -618,27 +618,21 @@ TEST(SettlementConfirmFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
     // #496 起状态机停在 SettlementConfirmFailed (7/10「结算单确认失败」) —— 界面本身已显示
     // 失败阶段, 因此正文不再需要解释「看起来像正常」(那是 #488 回滚到 LoggedIn 时的说法);
     // 但它仍必须交代「会怎样 + 下一步」: 本进程不自动重试登录链 (#406)。
-    const std::string msg = settlement_confirm_failed_message(TdFailureCode::SettlementRejected,
-                                                              "60 秒内未收到柜台的结算单确认响应");
+    // #790 起超时不再进本失败态 (见 JudgeSettlementConfirmResponseTest / 会话级用例),
+    // 本条文案只剩柜台拒绝/发送被拒一条路径。
+    const std::string msg =
+        settlement_confirm_failed_message("柜台拒绝，错误码 3：CTP:结算单确认失败");
     EXPECT_EQ(msg,
-              "结算单确认失败（60 秒内未收到柜台的结算单确认响应），"
+              "结算单确认失败（柜台拒绝，错误码 3：CTP:结算单确认失败），"
               "本进程不会自动重试该账户；请先登出再重新登录");
     // 恢复路径必须可执行 (#409 落地后 WebUI 有登出/登录入口).
     EXPECT_NE(msg.find("请先登出再重新登录"), std::string::npos);
 }
 
-TEST(SettlementConfirmFailedMessageTest, TimeoutUsesTimeoutPrefix) {
-    // 超时与柜台拒绝同等对待 (ADR 0059 决策 5), 只有前缀措辞区分「谁没响应」。
-    EXPECT_EQ(settlement_confirm_failed_message(TdFailureCode::SettlementTimeout, "60 秒"),
-              "结算单确认超时（60 秒），本进程不会自动重试该账户；请先登出再重新登录");
-}
-
 TEST(SettlementConfirmFailedMessageTest, EmptyReasonOmitsParentheses) {
     // 空原因不得产出「（）」这种残缺文案; 逐字锁定, 防止改成 ASCII () 后静默通过.
-    EXPECT_EQ(settlement_confirm_failed_message(TdFailureCode::SettlementRejected, ""),
+    EXPECT_EQ(settlement_confirm_failed_message(""),
               "结算单确认失败，本进程不会自动重试该账户；请先登出再重新登录");
-    EXPECT_EQ(settlement_confirm_failed_message(TdFailureCode::SettlementTimeout, ""),
-              "结算单确认超时，本进程不会自动重试该账户；请先登出再重新登录");
 }
 
 TEST(InstrumentsLoadFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
@@ -665,8 +659,7 @@ TEST(InstrumentsLoadFailedMessageTest, EmptyReasonOmitsParentheses) {
 TEST(LoginChainFailureMessageTest, SettlementAndInstrumentsMessagesAreDistinct) {
     // 两个阶段的两条文案不得串味: 用户看到的必须能区分「卡在结算确认」还是「卡在合约加载」
     // ——两者恢复动作相同但根因不同, 混成一句等于丢失定位信息.
-    const std::string settlement =
-        settlement_confirm_failed_message(TdFailureCode::SettlementRejected, "x");
+    const std::string settlement = settlement_confirm_failed_message("x");
     const std::string instruments =
         instruments_load_failed_message(TdFailureCode::InstrumentsRejected, "x");
     EXPECT_NE(settlement, instruments);
@@ -682,6 +675,69 @@ TEST(SettlementConfirmTimeoutTest, WatchdogIsLongerThanObservedLatency) {
     EXPECT_EQ(kSettlementConfirmTimeout, std::chrono::seconds(60));
     EXPECT_GT(kSettlementConfirmTimeout, std::chrono::seconds(15))
         << "watchdog must clear the 13.5s worst observed latency with margin";
+}
+
+TEST(SettlementConfirmTimeoutTest, RetriesOnceBeforeContinuing) {
+    // #790: 2026-12-11 现场实测柜台成功响应可晚于 60 秒看门狗 (75–199 秒),
+    // 因此单次看门狗后必须再重发一次, 两次都无响应才继续登录 (置「结算单未确认」标记)。
+    EXPECT_EQ(kSettlementConfirmMaxAttempts, 2) << "first send + exactly one resend";
+}
+
+// ============================================================================
+// judge_settlement_confirm_response (#790)
+// 响应接受判据 = 会话代际 + 同一会话交易日 + 仍在等待 (不再用 request_id)
+// ============================================================================
+
+TEST(JudgeSettlementConfirmResponseTest, AcceptsSameGenerationAndTradingDay) {
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Confirming, "20261211", "20261211"),
+              SettlementConfirmResponseVerdict::Accept);
+}
+
+TEST(JudgeSettlementConfirmResponseTest, AcceptsWhenTradingDayUnprovable) {
+    // 柜台拒绝响应可能没有 settlement_info_confirm (ConfirmDate 为空): 不能因此把唯一一条
+    // 拒绝响应丢掉 —— 那会把「柜台明确拒绝」误报成超时 (AC6)。
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Confirming, "", "20261211"),
+              SettlementConfirmResponseVerdict::Accept);
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Confirming, "20261211", ""),
+              SettlementConfirmResponseVerdict::Accept);
+}
+
+TEST(JudgeSettlementConfirmResponseTest, RejectsStaleGeneration) {
+    // 断线重连后旧会话的迟到响应: 即使状态又回到 Confirming 也必须丢弃。
+    EXPECT_EQ(judge_settlement_confirm_response(false, TdState::Confirming, "20261211", "20261211"),
+              SettlementConfirmResponseVerdict::StaleGeneration);
+}
+
+TEST(JudgeSettlementConfirmResponseTest, RejectsWhenNoLongerWaiting) {
+    // 已收口 / 已停在失败态 / 已带标记继续登录: 都不再接受响应。
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::SettlementConfirmFailed, "20261211",
+                                                "20261211"),
+              SettlementConfirmResponseVerdict::NotWaiting);
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::LoadingInstruments, "20261211",
+                                                "20261211"),
+              SettlementConfirmResponseVerdict::NotWaiting);
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Idle, "20261211", "20261211"),
+              SettlementConfirmResponseVerdict::NotWaiting);
+}
+
+TEST(JudgeSettlementConfirmResponseTest, ReportsOtherTradingDay) {
+    // 判定层回答「交易日不符」; 会话层目前按 WARN + 接受处理 (CTP ConfirmDate 语义未经
+    // 实机确认, 夜盘会话交易日与自然日可能不同 —— 严格丢弃会把正常夜盘登录误判成未确认)。
+    EXPECT_EQ(judge_settlement_confirm_response(true, TdState::Confirming, "20261210", "20261211"),
+              SettlementConfirmResponseVerdict::OtherTradingDay);
+}
+
+TEST(JudgeSettlementConfirmResponseTest, ReasonStringsAreStable) {
+    EXPECT_STREQ(settlement_confirm_response_reason(SettlementConfirmResponseVerdict::Accept),
+                 "accept");
+    EXPECT_STREQ(
+        settlement_confirm_response_reason(SettlementConfirmResponseVerdict::StaleGeneration),
+        "stale_generation");
+    EXPECT_STREQ(settlement_confirm_response_reason(SettlementConfirmResponseVerdict::NotWaiting),
+                 "not_waiting");
+    EXPECT_STREQ(
+        settlement_confirm_response_reason(SettlementConfirmResponseVerdict::OtherTradingDay),
+        "other_trading_day");
 }
 
 // ============================================================================
@@ -711,21 +767,35 @@ TEST(PositionQueryRetryTest, IntervalIsThreeSeconds) {
     EXPECT_EQ(kPositionQueryRetryInterval, std::chrono::seconds(3));
 }
 
-TEST(PositionQueryFailedMessageTest, StatesFactWithRetryCount) {
-    // 文案只陈述事实: 查询失败 + 账户未就绪 + 已重试几次. 逐字锁定.
-    const std::string msg = position_query_failed_message();
-    EXPECT_EQ(msg, "持仓查询失败，账户未就绪（已重试 3 次）");
-    EXPECT_NE(msg.find(std::to_string(kPositionQueryMaxRetries)), std::string::npos)
-        << "retry count must follow the policy constant, not be hard-coded twice";
+TEST(PositionQueryFailedMessageTest, StatesReasonAndConsequence) {
+    // #790: 停在 PositionQueryFailed 后, 卡片由 last_error 展示原因; 本通知正文汇报
+    // 「发生了什么 + 会怎样 + 下一步」, 与其余失败出口同一形状 (唯一实现 failure_message)。
+    const std::string msg = position_query_failed_message(TdFailureCode::PositionRejected,
+                                                          "柜台返回错误，错误码 3：CTP:查询失败");
+    EXPECT_EQ(msg,
+              "持仓查询失败（柜台返回错误，错误码 3：CTP:查询失败），本进程不会自动重试该账户；"
+              "请先登出再重新登录");
 }
 
-TEST(PositionQueryFailedMessageTest, DoesNotPromiseOperationsTheUiLacks) {
-    // 不承诺「请登出后重新登录」: WebUI 没有 td 连接/断开入口 (#409)
-    // —— 与 login_failed_message 同一口径, 不把用户指向界面上不存在的操作.
-    for (const char* forbidden : {"请登出", "重新登录", "断开"}) {
-        EXPECT_EQ(position_query_failed_message().find(forbidden), std::string::npos)
-            << "must not tell the user to do something the UI cannot do (#409): " << forbidden;
-    }
+TEST(PositionQueryFailedMessageTest, TimeoutUsesTimeoutPrefix) {
+    // 超时与柜台拒绝同等对待 (ADR 0059 决策 5): 只改前缀措辞, 处置完全一致。
+    const std::string msg = position_query_failed_message(TdFailureCode::PositionTimeout,
+                                                          "300 秒内未收到柜台的持仓查询响应");
+    EXPECT_EQ(msg.find("持仓查询超时（"), 0u) << msg;
+    EXPECT_EQ(msg.find("持仓查询失败"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("本进程不会自动重试该账户"), std::string::npos) << msg;
+}
+
+TEST(PositionQueryFailedMessageTest, EmptyReasonOmitsParentheses) {
+    const std::string msg = position_query_failed_message(TdFailureCode::PositionRejected, "");
+    EXPECT_EQ(msg.find("（）"), std::string::npos)
+        << "an empty reason must not leave empty brackets";
+    EXPECT_EQ(msg.find("持仓查询失败，本进程不会自动重试该账户"), 0u) << msg;
+}
+
+TEST(PositionQueryTimeoutTest, WatchdogIsFiveMinutes) {
+    // 登录阶段单次尝试的兜底 (与资金查询看门狗同量级); 超时计入重试预算。
+    EXPECT_EQ(kPositionQueryTimeout, std::chrono::minutes(5));
 }
 
 // ============================================================================
@@ -875,6 +945,15 @@ TEST(RouteQueryErrorTest, RoutesSettlementQueryRequestId) {
     // 否则「查询未就绪」类通用错误会被当成无关请求只记日志、结算单查询只能等超时。
     EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 15), QueryErrorTarget::Settlement);
     EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 0), QueryErrorTarget::None);
+}
+
+TEST(RouteQueryErrorTest, RoutesSettlementConfirmRequestId) {
+    // #790: 结算确认的请求号也必须归位 —— 柜台经 OnRspError 拒绝它时, 不归位就会整条丢弃,
+    // 只能等 60 秒看门狗误报「超时」, 柜台给的真实错误码与原因全部丢失 (AC6)。
+    EXPECT_EQ(route_query_error(16, 11, 12, 13, 0, 15, 16), QueryErrorTarget::SettlementConfirm);
+    EXPECT_EQ(route_query_error(16, 11, 12, 13, 0, 15, 0), QueryErrorTarget::None);
+    // 与结算单查询 id 互不串位: 两个 id 同时在场时各归各的。
+    EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 15, 16), QueryErrorTarget::Settlement);
 }
 
 // ============================================================================

@@ -32,12 +32,12 @@ struct UnknownEnumCounts {
     }
 };
 
-/// CTP 交易网关状态机状态 (16 状态: 连接/登录链 12 段 + 四个失败态)。
+/// CTP 交易网关状态机状态 (17 状态: 连接/登录链 12 段 + 五个失败态)。
 /// 参考 mdctp MdState, 扩展以覆盖认证/结算确认/合约加载/结算单查询。
 ///
 /// 失败态 (ADR 0059 / 契约 td-status §2.2): 登录链上任一段失败后**停在它自己那一段**,
 /// `progress.current` 取该段数值、不回退到上一段 —— 失败只回答「在哪一段」, 段内原因由
-/// `last_error` 承载。四条可失败段各有一个失败态, 常量为 12 + 4 = 16; 链上再没有
+/// `last_error` 承载。五个可失败段各有一个失败态, 常量为 12 + 5 = 17; 链上再没有
 /// 「失败就退回上一段」的路径 (连接超时是唯一例外, 它回 `Idle` 且无失败态)。
 ///
 /// 「结算单查询」段 (#739) 刻意**没有失败态**: 它失败只影响归档这一个附加功能, 不影响
@@ -53,10 +53,11 @@ enum class TdState {
     LoggingIn,       ///< ReqUserLogin 已发, 等待 OnRspUserLogin
     LoginFailed,     ///< 登录失败, 停在 5/10 (不再回退 Authenticated/Connected); 原因见 last_error
     LoggedIn,        ///< 登录成功, 准备确认结算单
-    Confirming,      ///< ReqSettlementInfoConfirm 已发, 等待响应
+    Confirming,      ///< ReqSettlementInfoConfirm 已发, 等待响应 (超时后重发一次, #790)
     SettlementConfirmFailed,  ///< 结算单确认失败, 停在 7/10 (不再回退 LoggedIn); 原因见 last_error
     LoadingInstruments,       ///< ReqQryInstrument 进行中 (流控重试)
     InstrumentsLoadFailed,    ///< 合约加载失败, 停在 8/10 (不再回退 LoggedIn); 原因见 last_error
+    PositionQueryFailed,      ///< 持仓基准查询失败, 停在 8/10 (登录收尾查询段无独立进度格, #790)
     QueryingSettlement,       ///< ReqQrySettlementInfo 进行中 (登录收尾, 9/10); **无失败态** (#739)
     Ready,                    ///< 登录收尾完成, 可下单
     Disconnected              ///< 网络断开, CTP 自动重连中
@@ -67,7 +68,10 @@ DZ_JSON_ENUM(TdState)
 
 /// 登录链失败原因码 (契约 td-status §2.5 `last_error.code`)。
 /// 一个码 = 同一失败阶段里的一种原因; 超时与柜台拒绝同等对待, 靠本枚举区分 (ADR 0059 决策 5)。
-/// 12 个码全部可达: 连接超时例外 1 + 认证段 2 + 登录段 5 + 结算确认段 2 + 合约加载段 2。
+/// 13 个码全部可达: 连接超时例外 1 + 认证段 2 + 登录段 5 + 结算确认段 1 + 合约加载段 2
+/// + 持仓基准查询段 2 (#790)。
+/// **`settlement_timeout` 已随 #790 删除**: 结算确认超时不再进失败态 (超时重发一次, 两次皆无
+/// 则继续登录并置 `settlement_unconfirmed` 标记), 该码永不产生, 按「码表全部可达」口径删除。
 enum class TdFailureCode {
     ConnectTimeout,       ///< connect_timeout: 30 秒内未收到 OnFrontConnected (回 Idle, 不进失败态)
     AuthRejected,         ///< auth_rejected: OnRspAuthenticate 的 ErrorID != 0 (柜台拒绝认证)
@@ -78,9 +82,11 @@ enum class TdFailureCode {
     DayLoadFailed,        ///< day_load_failed: 当日订单/成交基准装载失败
     LoginSendFailed,      ///< login_send_failed: ReqUserLogin 返回非 0 (发送被拒, 非柜台裁决)
     SettlementRejected,   ///< settlement_rejected: 结算确认被柜台拒绝 / 发送被拒
-    SettlementTimeout,    ///< settlement_timeout: 60 秒看门狗未收到结算确认响应
     InstrumentsRejected,  ///< instruments_rejected: 合约查询发送被拒 / OnRspError / is_last 带错误
     InstrumentsTimeout,   ///< instruments_timeout: 合约加载 5 分钟超时
+    PositionRejected,  ///< position_rejected: 持仓基准查询被拒 / 响应不可用 (错误响应 / 缺 rsp_info
+                       ///< / 未知持仓方向 / 发送被拒), error_id 无柜台码时为 -1 或 0 (#790)
+    PositionTimeout,   ///< position_timeout: 持仓基准查询 5 分钟看门狗超时 (#790)
 };
 
 /// 失败原因码的线上字符串 (契约 td-status §2.5 码表)。
@@ -139,6 +145,15 @@ struct TdStatus {
     /// —— 保留最近一次失败供用户回看 (ADR 0059 决策 6)。
     std::optional<TdLastError> last_error;
 
+    /// 本会话「结算单未确认」标记 (#790, 契约 td-status §2.1/§2.4)。
+    ///
+    /// 结算确认两次尝试均无响应时置 true 并继续登录: 账户可以走到就绪, 但柜台是否确认过
+    /// 当日结算单未知, 下单可能被拒 —— 必须让运维看见「本次会话降级运行」。
+    /// 与 `last_error` **分开**: 后者是「上次失败」语义且在转 Ready 时清空, 复用会让本标记
+    /// 被 Ready 清掉, 前端登录 pending 的清除判据也会被污染 (契约 td-status §2.5 前端义务 1)。
+    /// 清空时机见契约 §2.4（下一次登录尝试被受理 / 结算确认成功 / 进入 Idle）。
+    bool settlement_unconfirmed = false;
+
     CtpStatusExt ext;  ///< 柜台特有字段 (interface_type = ctp)
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(TdStatus,
@@ -151,6 +166,7 @@ struct TdStatus {
                                                 progress_max,
                                                 progress_current,
                                                 last_error,
+                                                settlement_unconfirmed,
                                                 ext)
 };
 
@@ -285,17 +301,27 @@ public:
     /// 结算单确认成功时调用。
     std::optional<TdNotification> on_settlement_confirmed();
 
-    /// 结算单确认失败时调用 (柜台拒绝 ErrorID != 0 / 发送被拒 / 60 秒看门狗超时)。
+    /// 结算单确认失败时调用 (柜台明确拒绝 ErrorID != 0 / 发送被拒)。
     /// 停在 `SettlementConfirmFailed` (7/10「结算单确认失败」), **不再回退到 `LoggedIn`(6)**
     /// (ADR 0059 决策 1)。回退后的 `LoggedIn` 是正常中间态, 界面看不出异常 —— 这正是本票
     /// 要消灭的「已登录却下不了单」形态。
+    /// **超时不走本出口 (#790)**: 看门狗超时先重发一次, 两次皆无响应才由
+    /// {@link on_settlement_unconfirmed} 继续登录并置标记 —— 不再误报为失败。
     /// 段内原因写入 `last_error` (契约 td-status §2.5):
-    /// @param code 失败原因码 (settlement_rejected / settlement_timeout)
+    /// @param code 失败原因码 (settlement_rejected)
     /// @param message 用户可读原因 (中文; CTP ErrorMsg 原文或空串 = 无详情)
-    /// @param error_id CTP ErrorID (仅 settlement_rejected 有意义, 超时 / 发送被拒传 0)
+    /// @param error_id CTP ErrorID (柜台拒绝响应有意义; 发送被拒传 0)
     std::optional<TdNotification> on_settlement_confirm_failed(TdFailureCode code,
                                                                const std::string& message,
                                                                int error_id = 0);
+
+    /// 结算单确认两次尝试均无响应时调用 (#790)。Confirming -> LoadingInstruments,
+    /// 并置 `settlement_unconfirmed = true` 后继续登录链 (契约 td-status §2.2/§2.4)。
+    ///
+    /// **不是失败态**: 账户照常走到就绪, 只是「本次会话结算单未确认」——所以不写
+    /// `last_error` (那是「上次失败」语义, 混淆会让前端登录 pending 判据出错)、也不弹窗;
+    /// 可见性由状态帧的显式标记承担。
+    std::optional<TdNotification> on_settlement_unconfirmed();
 
     /// ReqQrySettlementInfo 发送时调用 (#739)。LoadingInstruments -> QueryingSettlement。
     /// 进度 9/10「查询结算单...」; **没有失败态** —— 查询失败/超时由调用方 WARN +
@@ -315,6 +341,17 @@ public:
     std::optional<TdNotification> on_instruments_load_failed(TdFailureCode code,
                                                              const std::string& message,
                                                              int error_id = 0);
+
+    /// 持仓基准查询失败 (重试预算用尽) 时调用 (#790)。
+    /// 停在 `PositionQueryFailed` (8/10「持仓查询失败」——该段在登录收尾链里没有独立进度格),
+    /// 不转 Ready、不自动恢复 (ADR 0049 决策 3)。段内原因写入 `last_error`
+    /// (契约 td-status §2.5):
+    /// @param code 失败原因码 (position_rejected / position_timeout)
+    /// @param message 用户可读原因 (中文; 空串 = 无详情)
+    /// @param error_id CTP ErrorID (仅柜台错误响应有意义; 缺 rsp_info 为 -1, 其余传 0)
+    std::optional<TdNotification> on_position_query_failed(TdFailureCode code,
+                                                           const std::string& message,
+                                                           int error_id = 0);
 
 private:
     void set_state(TdState new_state);

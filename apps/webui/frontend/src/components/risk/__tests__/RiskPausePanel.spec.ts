@@ -61,6 +61,8 @@ function seedAccount(options: { paused?: boolean; state?: TdState } = {}): void 
       progress_max: 10,
       progress_current: 10,
       last_error: null,
+      // #790：settlement_unconfirmed 是 required 字段（契约 td-status §2.1），测试恒为正常
+      settlement_unconfirmed: false,
       ext: {},
     },
   }

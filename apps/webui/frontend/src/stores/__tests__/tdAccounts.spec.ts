@@ -114,6 +114,8 @@ function statusPayload(overrides: Partial<TdStatusPayload> = {}): TdStatusPayloa
     // 显式收口：`Partial<TdStatusPayload>` 的 last_error 是可选，展开后会带 undefined，
     // 而线上契约恒为 `TdLastError | null`（契约 td-status §2.5：缺键与 null 同义）。
     last_error: overrides.last_error ?? null,
+    // #790：settlement_unconfirmed 是 required 字段（契约 td-status §2.1），默认正常
+    settlement_unconfirmed: overrides.settlement_unconfirmed ?? false,
   }
 }
 
@@ -232,12 +234,12 @@ describe('tdInterfaceType（契约 td-config §1 接口类型派生）', () => {
   })
 })
 
-describe('tdStateText（契约 td-status §2.2 十六态）', () => {
-  it('16 个状态值都有中文文案，且互不相同（不漏映射、不撞文案）', () => {
+describe('tdStateText（契约 td-status §2.2 十七态）', () => {
+  it('17 个状态值都有中文文案，且互不相同（不漏映射、不撞文案）', () => {
     const states = ['Idle', 'Connecting', 'Connected', 'Authenticating', 'AuthFailed',
       'Authenticated', 'LoggingIn', 'LoginFailed', 'LoggedIn', 'Confirming',
       'SettlementConfirmFailed', 'LoadingInstruments', 'InstrumentsLoadFailed',
-      'QueryingSettlement', 'Ready', 'Disconnected'] as const
+      'PositionQueryFailed', 'QueryingSettlement', 'Ready', 'Disconnected'] as const
     const texts = states.map(state => tdStateText(state))
     for (const text of texts) {
       expect(text).not.toBe('')
@@ -278,6 +280,15 @@ describe('tdStateText（契约 td-status §2.2 十六态）', () => {
     expect(tdStateText('InstrumentsLoadFailed')).not.toBe(tdStateText('LoggedIn'))
     // 两个失败态互不相同: 用户要能看出卡在哪一段 (两段恢复动作相同, 根因不同)
     expect(tdStateText('SettlementConfirmFailed')).not.toBe(tdStateText('InstrumentsLoadFailed'))
+  })
+
+  it('PositionQueryFailed 有独立文案（#790：停在 8/10，与合约加载失败区分）', () => {
+    // 持仓基准查询失败是登录收尾查询段的失败态，进度与合约加载失败同为 8/10：
+    // 只有 state 与文案能告诉用户卡在哪一段。
+    expect(tdStateText('PositionQueryFailed')).toBe('持仓查询失败')
+    expect(tdStateText('PositionQueryFailed')).not.toBe(tdStateText('LoadingInstruments'))
+    expect(tdStateText('PositionQueryFailed')).not.toBe(tdStateText('InstrumentsLoadFailed'))
+    expect(tdStateText('PositionQueryFailed')).not.toBe(tdStateText('Ready'))
   })
 })
 
@@ -331,12 +342,12 @@ describe('parseTdLastError / tdLastErrorText（契约 td-status §2.5）', () =>
       .toBe('登录请求发送失败')
   })
 
-  it('结算确认 / 合约加载段四码各有中文兜底（契约 td-status §2.5 码表）', () => {
+  it('结算确认 / 合约加载段三码各有中文兜底（契约 td-status §2.5 码表）', () => {
     // #496: 后两段的码补进前端兜底映射 —— 后端 message 为空时用户仍能看到是哪一步出错。
+    // #790: settlement_timeout 已不再产生（超时改为重发一次 + 置未确认标记，不进失败态），
+    // 映射表随之删除；柜台明确拒绝仍走 settlement_rejected。
     expect(tdLastErrorText({ code: 'settlement_rejected', message: '', errorId: 3, timestamp: 1 }))
       .toBe('结算单确认被拒')
-    expect(tdLastErrorText({ code: 'settlement_timeout', message: '', errorId: 0, timestamp: 1 }))
-      .toBe('结算单确认超时（60 秒内未收到响应）')
     expect(tdLastErrorText({ code: 'instruments_rejected', message: '', errorId: 7, timestamp: 1 }))
       .toBe('合约加载被拒')
     expect(tdLastErrorText({ code: 'instruments_timeout', message: '', errorId: 0, timestamp: 1 }))
@@ -349,6 +360,13 @@ describe('parseTdLastError / tdLastErrorText（契约 td-status §2.5）', () =>
     const text = tdLastErrorText({ code: 'connect_timeout', message: '', errorId: 0, timestamp: 1 })
     expect(text).toBe('连接超时（30 秒内未连接上前置）')
     expect(text).not.toContain('登录失败')
+  })
+
+  it('持仓查询段两码各有中文兜底（#790，契约 td-status §2.5 码表）', () => {
+    expect(tdLastErrorText({ code: 'position_rejected', message: '', errorId: 7, timestamp: 1 }))
+      .toBe('持仓查询失败')
+    expect(tdLastErrorText({ code: 'position_timeout', message: '', errorId: 0, timestamp: 1 }))
+      .toBe('持仓查询超时')
   })
 })
 
@@ -389,6 +407,45 @@ describe('useTdAccountsStore · 账户行的 lastError（契约 td-status §2.5�
     expect(store.rows[0].lastError).toEqual({
       code: 'auth_timeout', message: '', errorId: 0, timestamp: 1_700_000_000,
     })
+  })
+})
+
+describe('useTdAccountsStore · 账户行的 settlementUnconfirmed（#790 / 契约 td-status §2.1/§2.4）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAccountsPending.__resetForTests()
+    registerGateway('dztd_ctp')
+  })
+
+  afterEach(() => {
+    useTdAccountsStore().dispose()
+  })
+
+  it('status.settlement_unconfirmed 派生进 row.settlementUnconfirmed（true/false 两向）', async () => {
+    const store = useTdAccountsStore()
+    vi.mocked(tdApi.listAccounts).mockResolvedValue({
+      available: true,
+      accounts: [{ account_id: 'account_001', account_name: '', gateway: 'dztd_ctp', enabled: true }],
+    })
+    await store.init()
+
+    // 镜像未到达：false（不猜、不伪造降级）
+    expect(store.rows[0].settlementUnconfirmed).toBe(false)
+
+    // 标记是**会话状态**：确认无响应后置 true，但会话继续（state/progress 可同时正常向前）
+    store.applyTdStatus('account_001', statusPayload({
+      state: 'LoadingInstruments', progress_current: 8, settlement_unconfirmed: true,
+    }))
+    await nextTick()
+    expect(store.rows[0].settlementUnconfirmed).toBe(true)
+
+    // 下一次全量帧撤下标记（迟到成功响应 / 新会话）→ 不残留
+    store.applyTdStatus('account_001', statusPayload({
+      state: 'Ready', settlement_unconfirmed: false,
+    }))
+    await nextTick()
+    expect(store.rows[0].settlementUnconfirmed).toBe(false)
   })
 })
 

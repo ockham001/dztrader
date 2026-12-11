@@ -991,8 +991,8 @@
     },
     "TdState": {
       "type": "string",
-      "enum": ["Idle", "Connecting", "Connected", "Authenticating", "AuthFailed", "Authenticated", "LoggingIn", "LoginFailed", "LoggedIn", "Confirming", "SettlementConfirmFailed", "LoadingInstruments", "InstrumentsLoadFailed", "QueryingSettlement", "Ready", "Disconnected"],
-      "description": "交易网关账户级细状态（契约 td-status §2.2，16 态；值 = 发送方状态机的枚举名）"
+      "enum": ["Idle", "Connecting", "Connected", "Authenticating", "AuthFailed", "Authenticated", "LoggingIn", "LoginFailed", "LoggedIn", "Confirming", "SettlementConfirmFailed", "LoadingInstruments", "InstrumentsLoadFailed", "PositionQueryFailed", "QueryingSettlement", "Ready", "Disconnected"],
+      "description": "交易网关账户级细状态（契约 td-status §2.2，17 态；值 = 发送方状态机的枚举名）"
     },
     "TdLastError": {
       "type": "object",
@@ -1031,7 +1031,7 @@
     },
     "TdStatusPayload": {
       "type": "object",
-      "required": ["account_id", "state", "date", "login_time", "progress_desc", "progress_min", "progress_max", "progress_current", "last_error", "ext"],
+      "required": ["account_id", "state", "date", "login_time", "progress_desc", "progress_min", "progress_max", "progress_current", "last_error", "settlement_unconfirmed", "ext"],
       "description": "交易网关账户级细状态全量结构（契约 td-status §2.1；WS td_rtn_status 的 data，始终全量、后到覆盖先到）",
       "properties": {
         "account_id": { "type": "string", "description": "账户 ID（柜台真实投资者代码，与帧头 instance_id 同值；payload 冗余携带供消费方定位与自校验，契约 td-status §3）" },
@@ -1043,6 +1043,7 @@
         "progress_max": { "type": "integer", "description": "进度最大值（交易网关为 10）" },
         "progress_current": { "type": "integer", "description": "当前进度值" },
         "last_error": { "anyOf": [{ "$ref": "#/$defs/TdLastError" }, { "type": "null" }], "description": "最近一次登录链失败；null = 无未清空的失败（契约 td-status §2.5）" },
+        "settlement_unconfirmed": { "type": "boolean", "description": "本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）：true = 两次结算单确认尝试均无响应、继续登录链降级运行，下单可能被柜台拒绝；false = 正常。新登录尝试被受理/结算确认成功/进入 Idle 时清空，不跨会话保留" },
         "ext": { "$ref": "#/$defs/TdCtpStatusExt", "description": "柜台特有字段" }
       }
     },

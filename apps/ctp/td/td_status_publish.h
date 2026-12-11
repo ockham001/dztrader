@@ -28,6 +28,10 @@ struct TdStatusPublishKey {
     /// 只靠其余字段判定会让新原因永远到不了前端。
     /// 取值见 td_last_error_identity（code + timestamp，避秒级精度漏判）。
     std::string last_error_identity;
+    /// 本会话「结算单未确认」标记（#790，契约 td-status §2.1/§2.4）。
+    /// 必须进键：它可以在 state / 进度 / last_error **全都不变**的情况下被置位或清空
+    /// （两次尝试皆无响应后继续登录、或迟到成功响应把它撤下），不进键就永远到不了前端。
+    bool settlement_unconfirmed = false;
     /// 合规计数器（#585）：变化即重推状态帧（ext.compliance）。
     ComplianceCounters compliance;
 
@@ -59,6 +63,7 @@ inline TdStatusPublishKey td_status_publish_key(const TdStatus& status,
             .date = status.date,
             .login_time = status.login_time,
             .last_error_identity = td_last_error_identity(status),
+            .settlement_unconfirmed = status.settlement_unconfirmed,
             .compliance = compliance};
 }
 

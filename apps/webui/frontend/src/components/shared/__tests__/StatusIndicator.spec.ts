@@ -88,7 +88,7 @@ describe('StatusIndicator', () => {
 })
 
 // 失败态（#509）：语义由调用方给——组件自己不能从 current/max 推失败
-// （md 没有失败态；td 的失败态停在 3/5/7/8，数值映射只会说「进行中」）
+// （md 没有失败态；td 的失败态停在 3/5/7/8/8，数值映射只会说「进行中」）
 describe('failed 失败态', () => {
   it('failed 压过 loading：数值停在中间也渲染 ds-status--failed 徽章', () => {
     const wrapper = mount(StatusIndicator, {

@@ -162,6 +162,18 @@ TEST(TdStatusPublishKeyTest, SettlementAndInstrumentsFailuresAreDistinctFromThei
     EXPECT_FALSE(loading == instruments_failed) << "the state alone must republish";
 }
 
+TEST(TdStatusPublishKeyTest, PositionQueryFailureIsDistinctFromLoadingStage) {
+    // #790: PositionQueryFailed 与 LoadingInstruments 同格 (8/10, 登录收尾查询段没有独立
+    // 进度格)。若重推键只看进度, 这次翻转推不出去, 界面会一直停在「加载合约...」而看不到
+    // 「持仓查询失败」—— state 进键是这条的保证。
+    const auto loading = td_status_publish_key(make_status(TdState::LoadingInstruments, 8, "", ""));
+    const auto position_failed =
+        td_status_publish_key(make_status(TdState::PositionQueryFailed, 8, "", "", "持仓查询失败"));
+    EXPECT_EQ(loading.progress_current, position_failed.progress_current)
+        << "premise: the two states share the same progress cell";
+    EXPECT_FALSE(loading == position_failed) << "the state alone must republish";
+}
+
 TEST(TdStatusPublishKeyTest, ConnectTimeoutPublishesThroughLastErrorAlone) {
     // #495 / ADR 0059 决策 7: 连接超时回 Idle —— state/progress/date/login_time 与
     // 「从未发起过登录」完全相同, 只有 last_error 能表达「刚刚失败过」。若 last_error
@@ -183,6 +195,38 @@ TEST(TdStatusPublishKeyTest, SameLastErrorDoesNotChangeKey) {
     failed.last_error = TdLastError{"auth_rejected", "CTP:用户认证失败", 3, 1'700'000'000};
     auto same = failed;
     EXPECT_TRUE(td_status_publish_key(failed) == td_status_publish_key(same));
+}
+
+// ============================================================================
+// settlement_unconfirmed 进键（#790 / 契约 td-status §2.1/§2.4）
+// ============================================================================
+
+TEST(TdStatusPublishKeyTest, SettlementUnconfirmedAloneChangesKey) {
+    // 标记可以在 state / 进度 / last_error **全都不变**时被置位: 两次确认尝试皆无响应后
+    // 继续登录, 账户照常走到 LoadingInstruments。不进键 = 前端永远看不到「本次会话降级」。
+    auto confirmed = make_status(TdState::LoadingInstruments, 8, "20261122", "2026-11-22 08:45:32");
+    auto unconfirmed = confirmed;
+    unconfirmed.settlement_unconfirmed = true;
+
+    const auto before = td_status_publish_key(confirmed);
+    const auto after = td_status_publish_key(unconfirmed);
+    // 前提: 除标记外所有字段相同 —— 否则状态/进度变化本身就能让断言通过, 证明不了进键。
+    EXPECT_EQ(before.state, after.state) << "premise";
+    EXPECT_EQ(before.progress_current, after.progress_current) << "premise";
+    EXPECT_EQ(before.date, after.date) << "premise";
+    EXPECT_EQ(before.login_time, after.login_time) << "premise";
+    EXPECT_EQ(before.last_error_identity, after.last_error_identity) << "premise";
+    EXPECT_FALSE(before == after) << "the marker alone must republish";
+    // 这不是「只有合规计数变化」: 标记是状态字段, 进度帧必须一并重推。
+    EXPECT_FALSE(td_status_only_compliance_changed(before, after));
+}
+
+TEST(TdStatusPublishKeyTest, SameSettlementUnconfirmedDoesNotChangeKey) {
+    // 标记未变时不得每轮 sweep 都重推（否则主循环变成定时灌帧）。
+    auto unconfirmed = make_status(TdState::LoadingInstruments, 8, "20261122", "2026-11-22");
+    unconfirmed.settlement_unconfirmed = true;
+    auto same = unconfirmed;
+    EXPECT_TRUE(td_status_publish_key(unconfirmed) == td_status_publish_key(same));
 }
 
 // ============================================================================
@@ -228,6 +272,24 @@ TEST(PublishChangedAccountsTest, LogoutRollbackChangesArePublished) {
     };
     EXPECT_EQ(publish_changed_accounts(sessions, published),
               std::vector<std::string>{"account_001"});
+}
+
+TEST(PublishChangedAccountsTest, SettlementUnconfirmedChangeIsPublished) {
+    // #790: 走真实 sweep 入口 —— 只有 settlement_unconfirmed 翻转时, 该账户必须进待重推
+    // 名单。这个标记能在所有其它状态字段不变时出现, 是它进键的唯一目的。
+    auto confirmed = make_status(TdState::LoadingInstruments, 8, "20261122", "2026-11-22 08:45:32");
+    auto unconfirmed = confirmed;
+    unconfirmed.settlement_unconfirmed = true;
+
+    const std::vector<TdSessionStatusSnapshot> sessions{
+        {"account_001", td_status_publish_key(unconfirmed)},
+    };
+    const std::unordered_map<std::string, TdStatusPublishKey> published{
+        {"account_001", td_status_publish_key(confirmed)},
+    };
+    EXPECT_EQ(publish_changed_accounts(sessions, published),
+              std::vector<std::string>{"account_001"})
+        << "the marker can flip without any other state field changing";
 }
 
 // ============================================================================

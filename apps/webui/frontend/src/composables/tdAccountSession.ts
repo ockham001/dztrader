@@ -39,16 +39,17 @@ export function tdSessionState(row: {
   )
 }
 
-/** 交易登录链的四个失败态（ADR 0059 决策 1：失败停在失败阶段，不回退到上一格） */
+/** 交易登录链的五个失败态（ADR 0059 决策 1：失败停在失败阶段，不回退到上一格） */
 const TD_FAILED_STATES: readonly string[] = [
   'AuthFailed',
   'LoginFailed',
   'SettlementConfirmFailed',
   'InstrumentsLoadFailed',
+  'PositionQueryFailed',
 ]
 
 /**
- * 细状态是否属于四个登录链失败态（ADR 0059 决策 1；`null`/未到达/未知值都返回 false）。
+ * 细状态是否属于五个登录链失败态（ADR 0059 决策 1；`null`/未到达/未知值都返回 false）。
  *
  * 失败结论**只**从这里来，不看 `last_error`：`connect_timeout` 也写 `last_error`，但它没有
  * 失败态、账户回 `Idle`（ADR 0059 决策 7 / 契约 td-status §2.2「可观察后果」：前端看到的是

@@ -965,8 +965,8 @@ export interface TdAccountsDegradedResponse {
     reason: TdAccountsDegradedReason
 }
 
-// 交易网关账户级细状态（契约 td-status §2.2，16 态；值 = 发送方状态机的枚举名）
-export type TdState = 'Idle' | 'Connecting' | 'Connected' | 'Authenticating' | 'AuthFailed' | 'Authenticated' | 'LoggingIn' | 'LoginFailed' | 'LoggedIn' | 'Confirming' | 'SettlementConfirmFailed' | 'LoadingInstruments' | 'InstrumentsLoadFailed' | 'QueryingSettlement' | 'Ready' | 'Disconnected'
+// 交易网关账户级细状态（契约 td-status §2.2，17 态；值 = 发送方状态机的枚举名）
+export type TdState = 'Idle' | 'Connecting' | 'Connected' | 'Authenticating' | 'AuthFailed' | 'Authenticated' | 'LoggingIn' | 'LoginFailed' | 'LoggedIn' | 'Confirming' | 'SettlementConfirmFailed' | 'LoadingInstruments' | 'InstrumentsLoadFailed' | 'PositionQueryFailed' | 'QueryingSettlement' | 'Ready' | 'Disconnected'
 
 // 最近一次登录链失败（契约 td-status §2.5）
 export interface TdLastError {
@@ -1031,6 +1031,8 @@ export interface TdStatusPayload {
     progress_current: number
     /** 最近一次登录链失败；null = 无未清空的失败（契约 td-status §2.5） */
     last_error: TdLastError | null
+    /** 本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）：true = 两次结算单确认尝试均无响应、继续登录链降级运行，下单可能被柜台拒绝；false = 正常。新登录尝试被受理/结算确认成功/进入 Idle 时清空，不跨会话保留 */
+    settlement_unconfirmed: boolean
     /** 柜台特有字段 */
     ext: TdCtpStatusExt
 }

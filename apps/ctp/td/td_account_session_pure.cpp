@@ -15,20 +15,20 @@ namespace dztrader::ctp {
 
 namespace {
 
-/// 登录链失败之后的「会怎样 + 下一步」(认证 / 登录 / 结算确认 / 合约加载共用).
+/// 登录链失败之后的「会怎样 + 下一步」(认证 / 登录 / 结算确认 / 合约加载 / 持仓查询共用).
 ///
-/// #496 起四个可失败段都停在各自失败态 (ADR 0059 决策 1), 界面本身已显示异常, 所以
-/// 四条文案不再需要交代「停在哪个正常中间态」——(#488 时结算/合约会回滚到 `LoggedIn`
-/// 这个正常中间态, 必须额外解释「看起来像正常」, 现在不成立了)。剩下的「本进程不会自动
-/// 重试该账户 + 恢复方式」四段完全一致, 单源化避免改一处漏一处。
+/// #496 起四个可失败段都停在各自失败态 (ADR 0059 决策 1; #790 加第五个「持仓基准查询」),
+/// 界面本身已显示异常, 所以这些文案不再需要交代「停在哪个正常中间态」——(#488 时结算/合约会回滚到
+/// `LoggedIn` 这个正常中间态, 必须额外解释「看起来像正常」, 现在不成立了)。剩下的「本进程不会自动
+/// 重试该账户 + 恢复方式」各段完全一致, 单源化避免改一处漏一处。
 constexpr std::string_view kAccountNotRetriedConsequence =
     "本进程不会自动重试该账户；请先登出再重新登录";
 
-/// 登录链失败通知正文的统一拼装 (四条文案的唯一形状).
+/// 登录链失败通知正文的统一拼装 (五条文案的唯一形状).
 ///
-/// 四个失败出口的正文只有「前缀」不同, 其余完全一致 —— 各自写一遍
+/// 五个失败出口的正文只有「前缀」不同, 其余完全一致 —— 各自写一遍
 /// `if (reason.empty()) ... else ...` 会让「空原因不产出残缺括号」这条规则
-/// 有四个可能漏改的副本。抽在这里之后, 下面四个函数只剩各自的前缀取值。
+/// 有多个可能漏改的副本。抽在这里之后, 下面各函数只剩各自的前缀取值。
 /// @param is_timeout true = 用超时前缀 (ADR 0059 决策 5: 超时与柜台拒绝同等对待,
 ///   只有「谁没响应」不同, 处置完全一致, 因此不分裂成两套文案模板)
 std::string failure_message(bool is_timeout,
@@ -222,7 +222,8 @@ QueryErrorTarget route_query_error(int request_id,
                                    int position_request_id,
                                    int account_request_id,
                                    int runtime_account_request_id,
-                                   int settlement_request_id) noexcept {
+                                   int settlement_request_id,
+                                   int settlement_confirm_request_id) noexcept {
     if (request_id <= 0) {
         return QueryErrorTarget::None;
     }
@@ -238,7 +239,45 @@ QueryErrorTarget route_query_error(int request_id,
     if (request_id == settlement_request_id) {
         return QueryErrorTarget::Settlement;
     }
+    // #790: 结算确认不是查询, 但柜台可能经 OnRspError 拒绝它 —— 不归位会被误报成超时。
+    if (request_id == settlement_confirm_request_id) {
+        return QueryErrorTarget::SettlementConfirm;
+    }
     return QueryErrorTarget::None;
+}
+
+SettlementConfirmResponseVerdict judge_settlement_confirm_response(
+    bool same_generation,
+    TdState state,
+    std::string_view response_trading_day,
+    std::string_view session_trading_day) noexcept {
+    if (!same_generation) {
+        return SettlementConfirmResponseVerdict::StaleGeneration;
+    }
+    if (state != TdState::Confirming) {
+        return SettlementConfirmResponseVerdict::NotWaiting;
+    }
+    // 交易日只在双方都非空时比较: 柜台拒绝响应可能没有 settlement_info_confirm
+    // (无交易日可读), 不能因此丢掉唯一一条拒绝响应。
+    if (!response_trading_day.empty() && !session_trading_day.empty() &&
+        response_trading_day != session_trading_day) {
+        return SettlementConfirmResponseVerdict::OtherTradingDay;
+    }
+    return SettlementConfirmResponseVerdict::Accept;
+}
+
+const char* settlement_confirm_response_reason(SettlementConfirmResponseVerdict verdict) noexcept {
+    switch (verdict) {
+        case SettlementConfirmResponseVerdict::Accept:
+            return "accept";
+        case SettlementConfirmResponseVerdict::StaleGeneration:
+            return "stale_generation";
+        case SettlementConfirmResponseVerdict::NotWaiting:
+            return "not_waiting";
+        case SettlementConfirmResponseVerdict::OtherTradingDay:
+            return "other_trading_day";
+    }
+    return "unknown";
 }
 
 int64_t sync_order_ref(int64_t current_ref, int64_t ctp_max) noexcept {
@@ -379,15 +418,14 @@ std::string login_failed_message(TdFailureCode code, const std::string& reason) 
                            reason);
 }
 
-std::string settlement_confirm_failed_message(TdFailureCode code, const std::string& reason) {
+std::string settlement_confirm_failed_message(const std::string& reason) {
     // 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」.
     // #496 起状态机停在 SettlementConfirmFailed (7/10「结算单确认失败」), 界面本身已显示
     // 失败阶段, 所以不再需要解释「看起来像正常」(那是 #488 回滚到 LoggedIn 时的说法);
     // 保留的后果是**本进程不会自动重试**, 下一步 = 先登出再登录 (ADR 0051 决策 4)。
-    // 超时与柜台拒绝同等对待 (ADR 0059 决策 5): 只有「谁没响应」不同, 处置完全一致,
-    // 因此不分裂成两条文案模板。
-    return failure_message(code == TdFailureCode::SettlementTimeout, "结算单确认失败",
-                           "结算单确认超时", reason);
+    // #790: 超时路径已不再进本失败态 (见 td-status §2.2), 只剩柜台拒绝/发送被拒,
+    // 因此不再需要「超时前缀」的第二套措辞 (传空串 = 无超时分支可走)。
+    return failure_message(false, "结算单确认失败", "", reason);
 }
 
 std::string instruments_load_failed_message(TdFailureCode code, const std::string& reason) {
@@ -400,9 +438,13 @@ bool position_query_retry_allowed(int retries_done) noexcept {
     return retries_done >= 0 && retries_done < kPositionQueryMaxRetries;
 }
 
-std::string position_query_failed_message() {
-    // 与 login_failed_message 同一口径: 只陈述事实, 不承诺 UI 上不存在的操作 (#409).
-    return std::format("持仓查询失败，账户未就绪（已重试 {} 次）", kPositionQueryMaxRetries);
+std::string position_query_failed_message(TdFailureCode code, const std::string& reason) {
+    // 与 login_failed_message 同一口径: 只陈述事实 + 后果 + 下一步, 不承诺 UI 上不存在的
+    // 操作 (#409)。#790 起停在 PositionQueryFailed (8/10「持仓查询失败」), 卡片另有
+    // last_error 持久展示, 本通知只负责第一时间弹出。
+    // 超时与前缀区分 (ADR 0059 决策 5): 只改前缀措辞, 处置完全一致。
+    return failure_message(code == TdFailureCode::PositionTimeout, "持仓查询失败", "持仓查询超时",
+                           reason);
 }
 
 std::string concat_settlement_fragments(const std::vector<std::string>& fragments) {

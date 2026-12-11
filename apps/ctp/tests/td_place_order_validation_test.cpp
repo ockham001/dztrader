@@ -464,6 +464,12 @@ protected:
         p.PosiDirection = posi_direction;
         f.investor_position = p;
         f.is_last = is_last;
+        // #790: 缺 `rsp_info` 现在按查询失败处置（与登录/认证段同口径，契约 td-status §2.5）。
+        // 真实 CTP 响应总带 `rsp_info`（无错时 ErrorID=0），本夹具必须同形，否则成功用例
+        // 会被误判为「柜台什么也没说」。
+        CThostFtdcRspInfoField rsp{};
+        rsp.ErrorID = 0;
+        f.rsp_info = rsp;
         // 未登录时会话的 position_query_request_id_ 为 0；不设 0 的响应会被整条丢弃，
         // 断言就退化成恒真。
         f.request_id = 0;

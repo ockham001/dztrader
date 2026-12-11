@@ -912,26 +912,41 @@ void AccountSession::on_rsp_user_login(const OnRspTdUserLoginField& f) {
 }
 
 void AccountSession::on_rsp_settlement_confirm(const OnRspSettlementInfoConfirmField& f) {
-    // #488 迟到响应窗口: 看门狗超时已把状态转到 SettlementConfirmFailed (并通知了用户),
-    // 此后真响应才到 —— 不能再驱动后续链条, 否则会发起一次没有收尾归属的合约查询, 把账户
-    // 拖成一个既非「已通知失败」也非「正常初始化」的中间态。
-    // 判据 = 状态 + request_id 双校验 (同 on_rsp_qry_instrument 的 query_gen_/request_id):
-    // 只判状态不够 —— 断线重连后新链进入 Confirming 时, 旧链的迟到响应会以「状态正确」
-    // 蒙混过关。
-    //
+    // #790 响应接受判据: **会话代际 + 同一会话交易日** (不再用 request_id 精确匹配)。
+    // 请求号在失败出口已被清零、超时重发又会换号, 继续用它会让迟到成功响应必然不匹配
+    // —— 2026-12-11 现场实测有 75–199 秒的迟到成功响应就是这样被永久丢弃, 账户停在失败态。
+    // 结算确认是「每交易日一次」的幂等操作, 会话代际才是正确的正确性判据。
     // 取消看门狗必须排在守卫**之后**: 排在前面会让一条被丢弃的外来响应把本链的定时器
     // 撤掉, 会话留在 Confirming 却再无回调 —— 正是本票要消灭的静默卡死形态。
-    // 合法响应在这里之后才收口, 那时 cancel 才有意义 (cancel 对已失效 id 是 no-op)。
-    if (state_machine_.state() != TdState::Confirming ||
-        f.request_id != settlement_confirm_request_id_) {
+    // CTP 的 OnRspSettlementInfoConfirm **没有 TradingDay 字段**(6.7.13 头文件:
+    // 仅 ConfirmDate/ConfirmTime/SettlementID/AccountID/CurrencyID), 能自证「同一会话交易日」
+    // 的只有 ConfirmDate(确认日期, "YYYYMMDD") —— 同会话内的确认一定发生在会话交易日当天。
+    const std::string response_trading_day =
+        f.settlement_info_confirm ? std::string(f.settlement_info_confirm->ConfirmDate)
+                                  : std::string();
+    const SettlementConfirmResponseVerdict verdict = judge_settlement_confirm_response(
+        settlement_confirm_generation_ == generation_, state_machine_.state(), response_trading_day,
+        state_machine_.status().date);
+    if (verdict == SettlementConfirmResponseVerdict::OtherTradingDay) {
+        // #790: CTP 该字段 (ConfirmDate) 的语义未经实机确认 (本票 AC14 ⏳) —— 夜盘会话的
+        // 会话交易日与自然日可能不同, 严格丢弃会把正常夜盘登录误判成「未确认」。因此交易日
+        // 不符只留 WARN 并**照常接受**: 宁可接受一条迟到的同会话成功响应, 也不让账户每晚降级。
+        // 待实机样本确认语义后按契约 td-status §2.2 收紧。
         SPDLOG_WARN(
-            "td stale settlement confirm response ignored | account={} state={} request_id={}",
-            account_id_, magic_enum::enum_name(state_machine_.state()), f.request_id);
+            "td settlement confirm response other trading day, accepting | account={} "
+            "response_day=\"{}\" session_day=\"{}\" request_id={}",
+            account_id_, response_trading_day, state_machine_.status().date, f.request_id);
+    } else if (verdict != SettlementConfirmResponseVerdict::Accept) {
+        SPDLOG_WARN(
+            "td settlement confirm response ignored | account={} state={} request_id={} reason={}",
+            account_id_, magic_enum::enum_name(state_machine_.state()), f.request_id,
+            settlement_confirm_response_reason(verdict));
         return;
     }
     cancel_settlement_confirm_timer();
-    // 本链收口: 在途 request id 作废 (成功与失败两条分支都走这里)。
+    // 本链收口: 在途 request id 与重试预算作废 (成功与失败两条分支都走这里)。
     settlement_confirm_request_id_ = 0;
+    settlement_confirm_attempts_ = 0;
     // I8: 统一 rsp_info 处理: 缺失视为失败 (与 on_rsp_authenticate / on_rsp_user_login 一致)
     if (!f.rsp_info || f.rsp_info->ErrorID != 0) {
         std::string err =
@@ -1229,6 +1244,8 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
     // LoadingInstruments 期间缓冲, Ready 后重放 (设计 §5.3).
     // Task 6: 缓冲重放阶段 (replaying_) 状态仍是 LoadingInstruments, 须放行,
     // 否则重放回报会被重新入缓冲 (无限循环).
+    // 失败态 (InstrumentsLoadFailed / PositionQueryFailed) **刻意不缓冲**: 登录链已终止,
+    // 缓冲永远不会被重放, 入缓冲等于丢回报; 直通处理让已发生的委托/成交照常落库与推送.
     if (state_machine_.state() == TdState::LoadingInstruments && !replaying_) {
         buffer_order_rpt(f);
         return;
@@ -1423,6 +1440,7 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
     }
 
     // Task 6: 重放阶段放行 (同 on_rtn_order, 防止重放回报被重新入缓冲).
+    // 失败态不缓冲的理由同 on_rtn_order (登录链已终止, 缓冲永不重放 -> 会丢回报).
     if (state_machine_.state() == TdState::LoadingInstruments && !replaying_) {
         buffer_trade_rpt(f);
         return;
@@ -2338,9 +2356,11 @@ void AccountSession::notify_settlement_confirm_failed(TdFailureCode code,
     // 看门狗收口在失败出口统一取消: 每个调用点各写一遍只会漏一处 (此前 5 个调用点
     // 全部丢弃状态机返回值, 失败无痕)。
     cancel_settlement_confirm_timer();
-    settlement_confirm_request_id_ = 0;  // 出链即作废, 迟到响应的 request_id 校验依赖它
+    // 出链即作废 (#790 起响应接受不再依赖 request_id; 保留清零用于在途判定与错误响应归位)。
+    settlement_confirm_request_id_ = 0;
+    settlement_confirm_attempts_ = 0;
     const auto notif = state_machine_.on_settlement_confirm_failed(code, reason, error_id);
-    push_notification(notif, settlement_confirm_failed_message(code, reason),
+    push_notification(notif, settlement_confirm_failed_message(reason),
                       "td settlement confirm failed notify failed");
 }
 
@@ -2406,9 +2426,6 @@ void AccountSession::on_login_timeout() {
 }
 
 void AccountSession::req_settlement_confirm() {
-    CThostFtdcSettlementInfoConfirmField f{};
-    copy_string(f.BrokerID, broker_id_.c_str(), true);
-    fill_account_id(f.InvestorID, sizeof(f.InvestorID), account_id_);
     // #488: 先转状态再发送 —— 发送被拒与响应失败/超时从同一状态 (Confirming) 出链,
     // 失败出口因此唯一 (notify_settlement_confirm_failed)。此前 ret != 0 只记日志:
     // 状态停在 LoggedIn、回调永不到来, 账户静默停在 6/10。
@@ -2420,11 +2437,19 @@ void AccountSession::req_settlement_confirm() {
                     magic_enum::enum_name(state_machine_.state()));
         return;
     }
-    // #488 看门狗: 柜台不回 OnRspSettlementInfoConfirm 时状态机会永久停在 Confirming (7/10),
-    // 而本进程不自动重试登录链 —— 没有看门狗就是静默卡死。时长依据见
-    // kSettlementConfirmTimeout (实测该响应 13.5s / 4.3s, 留 4.4 倍余量)。
+    // #790: 进入确认段的一次性收口 —— 重试预算与「会话代际」快照只在首次发送前重置;
+    // 超时重发复用同一预算与同一代际 (重发不是新会话, 迟到成功响应仍要接受)。
+    settlement_confirm_attempts_ = 0;
+    settlement_confirm_generation_ = generation_;
+    send_settlement_confirm_request();
+}
+
+void AccountSession::send_settlement_confirm_request() {
+    // #488 看门狗: 柜台不回 OnRspSettlementInfoConfirm 时状态机会停在 Confirming (7/10)。
+    // 时长依据见 kSettlementConfirmTimeout (实测该响应 13.5s / 4.3s, 留 4.4 倍余量)。
     // **排在发送之前**: 发送本身也可能抛 (注入钩子 / SDK), 那一刻状态已是 Confirming,
     // 若不先武装看门狗就会留下「无定时器、无回调」的永久 Confirming —— 正是本票要消灭的形态。
+    // #790: 每次尝试各武装一条; 调用方保证先取消上一条已消费的定时器。
     uint64_t gen = generation_;
     std::weak_ptr<void> weak = alive_token_;
     settlement_confirm_timer_id_ =
@@ -2434,6 +2459,16 @@ void AccountSession::req_settlement_confirm() {
             if (gen != generation_) return;  // 断线重连后旧代际的回调作废
             on_settlement_confirm_timeout();
         });
+    // #790: 结算确认不属于查询链, 但它的在途号是 OnRspError 路由的一项。断线自动重连后
+    // `generation_` 已自增而 `query_gen_` 仍是上一代的查询快照 —— `on_rsp_error` 的
+    // 「旧代际错误一律丢弃」守卫会把新链这条结算确认错误整条吞掉 (错误码丢失, 只剩看门狗
+    // 两次超时后的降级标记)。发送时同步查询代际, 让该守卫对本次尝试生效 (本函数与各查询
+    // 发送点同口径: `query_gen_` = 发起时的 generation_)。
+    query_gen_ = generation_;
+    CThostFtdcSettlementInfoConfirmField f{};
+    copy_string(f.BrokerID, broker_id_.c_str(), true);
+    fill_account_id(f.InvestorID, sizeof(f.InvestorID), account_id_);
+    ++settlement_confirm_attempts_;
     // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_query_send_hook 同形态 ——
     // 没有它, 本函数的看门狗排定与 ret != 0 失败出口只能靠读代码确认 (失效测试形态)。
     settlement_confirm_request_id_ = ++request_id_;
@@ -2441,7 +2476,8 @@ void AccountSession::req_settlement_confirm() {
                   ? settlement_send_hook_(f, settlement_confirm_request_id_)
                   : api_->ReqSettlementInfoConfirm(&f, settlement_confirm_request_id_);
     if (ret != 0) {
-        SPDLOG_ERROR("td req settlement confirm failed | account={} ret={}", account_id_, ret);
+        SPDLOG_ERROR("td req settlement confirm failed | account={} attempt={} ret={}", account_id_,
+                     settlement_confirm_attempts_, ret);
         // ret 是 CTP API 返回码 (-1 网络 / -2 未登录 / -3 流控), 不是柜台裁决 —— 文案不写成
         // 「柜台拒绝」。码仍归 settlement_rejected: 契约 td-status §2.5 把「发送被拒」与
         // 「柜台拒绝」并列为同一码 (用户看到的是同一件事: 这次确认被拒了)。
@@ -2450,6 +2486,11 @@ void AccountSession::req_settlement_confirm() {
                                          std::format("发送结算单确认请求失败（ret={}）", ret));
         return;
     }
+    // #790 AC: 发送成功必须有日志 —— 出问题时据此区分「没发出」与「柜台没回」。
+    // 此前成功分支一行日志都没有, 实测现场只能靠「超时了」反推。
+    SPDLOG_INFO("td settlement confirm sent | account={} request_id={} attempt={} timeout_s={}",
+                account_id_, settlement_confirm_request_id_, settlement_confirm_attempts_,
+                settlement_confirm_timeout_.count());
 }
 
 void AccountSession::on_settlement_confirm_timeout() {
@@ -2457,15 +2498,26 @@ void AccountSession::on_settlement_confirm_timeout() {
     // expire_settlement_confirm_timeout_for_test 直接注入同一收口, 或用 0 延迟时长 +
     // TimerQueue::tick() 走真回调 (都不 sleep)。
     // 迟到超时 (响应已到 / 已断线 / 已登出) 一律忽略: 状态已离开 Confirming,
-    // 此时转失败态与弹窗都会对不上界面状态。
+    // 此时重发/继续登录都会与界面状态对不上。
     if (state_machine_.state() != TdState::Confirming) return;
-    SPDLOG_ERROR("td settlement confirm timeout | account={} timeout_s={}", account_id_,
-                 settlement_confirm_timeout_.count());
-    // 超时与柜台拒绝同等对待 (ADR 0059 决策 5): 同一失败态、同一 last_error 写入, 只靠
-    // code 区分。
-    notify_settlement_confirm_failed(
-        TdFailureCode::SettlementTimeout,
-        std::format("{} 秒内未收到柜台的结算单确认响应", settlement_confirm_timeout_.count()));
+    // 本回调已消费; 先清 id, 重发路径会重新武装 (不先清会让 id 卡在非零状态)。
+    cancel_settlement_confirm_timer();
+    // #790: 第一次超时不判失败 —— 实测柜台成功响应可能晚于 60 秒看门狗 (75–199 秒),
+    // 直接转失败态会让「柜台其实确认成功」永久停在失败。重发一次, 且重发期间仍接受
+    // 同一会话代际 + 同一会话交易日的成功响应。
+    if (settlement_confirm_attempts_ < kSettlementConfirmMaxAttempts) {
+        SPDLOG_WARN("td settlement confirm timeout, resending | account={} attempt={} timeout_s={}",
+                    account_id_, settlement_confirm_attempts_, settlement_confirm_timeout_.count());
+        send_settlement_confirm_request();
+        return;
+    }
+    // #790: 两次皆无响应 —— 继续登录, 但**不伪装成正常就绪**: 置状态帧的显式标记
+    // (settlement_unconfirmed), 不写 last_error (那是「上次失败」语义)。
+    SPDLOG_WARN("td settlement confirm unconfirmed, continuing login | account={} attempts={}",
+                account_id_, settlement_confirm_attempts_);
+    settlement_confirm_request_id_ = 0;
+    (void)state_machine_.on_settlement_unconfirmed();
+    req_qry_instrument();
 }
 
 void AccountSession::req_qry_instrument() {
@@ -2705,11 +2757,16 @@ void AccountSession::req_qry_investor_position_once() {
     position_query_group_.clear();
     position_rebuild_consumed_ = false;
     position_query_unknown_direction_ = false;
+    // #790: 粘滞错误按「本轮尝试」清零 —— 上一轮失败的残影不得让这一轮凭干净响应通过。
+    position_query_error_sticky_ = false;
+    position_query_error_id_ = 0;
+    position_query_error_message_.clear();
     position_query_in_flight_ = true;
     // 测试钩子优先（空 = 走 `api_`）：与其余发送钩子同形态。判据是「api_ 缺失且无钩子」
     // 才算环境异常——只有钩子时这条链在无柜台环境可完整驱动（#582 的重连用例需要它）。
     if (api_ == nullptr && !position_query_send_hook_) {
-        on_position_query_attempt_failed("trader api is null");
+        on_position_query_attempt_failed(TdFailureCode::PositionRejected, "交易接口未就绪",
+                                         "trader api is null");
         return;
     }
     CThostFtdcQryInvestorPositionField qry{};
@@ -2719,17 +2776,20 @@ void AccountSession::req_qry_investor_position_once() {
                   : api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
-        on_position_query_attempt_failed(std::format("ReqQryInvestorPosition ret={}", ret));
+        on_position_query_attempt_failed(TdFailureCode::PositionRejected,
+                                         std::format("发送持仓查询请求失败（ret={}）", ret),
+                                         std::format("ReqQryInvestorPosition ret={}", ret));
         return;
     }
     note_query_sent();
-    // 超时兜底: 登录阶段 5 分钟 (查询只在登录收尾链发起, 不存在 Ready 阶段的查询).
+    // 超时兜底: 登录阶段 5 分钟 (kPositionQueryTimeout; 查询只在登录收尾链发起,
+    // 不存在 Ready 阶段的查询).
     cancel_position_query_timeout_timer();
     uint64_t gen = generation_;
     uint64_t token = position_query_token_;
     std::weak_ptr<void> weak = alive_token_;
     position_query_timeout_timer_id_ =
-        timer_queue_.schedule_after(std::chrono::minutes(5), [this, weak, gen, token]() {
+        timer_queue_.schedule_after(kPositionQueryTimeout, [this, weak, gen, token]() {
             if (weak.expired()) return;
             if (gen != generation_) return;
             position_query_timeout_timer_id_ = 0;
@@ -2739,12 +2799,22 @@ void AccountSession::req_qry_investor_position_once() {
                 finalizer_.phase() != Phase::kQueryPosition) {
                 return;
             }
-            SPDLOG_ERROR("td qry position timeout | account={}", account_id_);
-            on_position_query_attempt_failed("query timeout 5min");
+            SPDLOG_ERROR(
+                "td qry position timeout | account={} timeout_s={}", account_id_,
+                std::chrono::duration_cast<std::chrono::seconds>(kPositionQueryTimeout).count());
+            on_position_query_attempt_failed(
+                TdFailureCode::PositionTimeout,
+                std::format("{} 秒内未收到柜台的持仓查询响应",
+                            std::chrono::duration_cast<std::chrono::seconds>(kPositionQueryTimeout)
+                                .count()),
+                "query timeout");
         });
 }
 
-void AccountSession::on_position_query_attempt_failed(std::string_view reason) {
+void AccountSession::on_position_query_attempt_failed(TdFailureCode code,
+                                                      std::string message,
+                                                      std::string_view reason,
+                                                      int error_id) {
     if (finalizer_.position_failed()) {
         // 本次登录已判失败: 重复/迟到失败不再计数或重复弹窗 (幂等防御).
         return;
@@ -2757,8 +2827,9 @@ void AccountSession::on_position_query_attempt_failed(std::string_view reason) {
         ++position_query_retries_;
         SPDLOG_WARN(
             "td position baseline query failed, retry scheduled | account={} retry={}"
-            " max_retries={} reason=\"{}\"",
-            account_id_, position_query_retries_, kPositionQueryMaxRetries, reason);
+            " max_retries={} code={} error_id={} reason=\"{}\"",
+            account_id_, position_query_retries_, kPositionQueryMaxRetries,
+            td_failure_code_str(code), error_id, reason);
         cancel_position_query_retry_timer();
         uint64_t gen = generation_;
         std::weak_ptr<void> weak = alive_token_;
@@ -2776,30 +2847,26 @@ void AccountSession::on_position_query_attempt_failed(std::string_view reason) {
             });
         return;
     }
-    // 重试预算用尽 → 本次登录失败: 停在当前进度 (LoadingInstruments)、不转 Ready、
-    // 推 ERROR 通知, 且不再排任何定时器 —— 不自动恢复, 等用户处理 (ADR 0049 决策 3).
+    // 重试预算用尽 → 本次登录失败 (#790): 停在 PositionQueryFailed (8/10「持仓查询失败」)、
+    // 写 last_error、推 ERROR 通知, 且不再排任何定时器 —— 不自动恢复, 等用户处理
+    // (ADR 0049 决策 3)。
     cancel_position_query_retry_timer();
     finalizer_.on_position_failed();
     SPDLOG_ERROR(
         "td position baseline query failed, account not ready | account={} retries={}"
-        " reason=\"{}\"",
-        account_id_, position_query_retries_, reason);
-    notify_position_query_failed();
+        " code={} error_id={} reason=\"{}\"",
+        account_id_, position_query_retries_, td_failure_code_str(code), error_id, reason);
+    notify_position_query_failed(code, std::move(message), error_id);
 }
 
-void AccountSession::notify_position_query_failed() {
-    if (!notify_) {
-        return;  // 未注入 (测试/无 UI): 仅日志, 上文已记 ERROR
-    }
-    try {
-        notify_(DZ_NOTIFY_ERROR, position_query_failed_message(), /*popup=*/true);
-    } catch (const std::exception& e) {
-        SPDLOG_ERROR("td position query failed notify failed | account={} error=\"{}\"",
-                     account_id_, e.what());
-    } catch (...) {
-        SPDLOG_ERROR("td position query failed notify failed | account={} error=unknown_exception",
-                     account_id_);
-    }
+void AccountSession::notify_position_query_failed(TdFailureCode code,
+                                                  const std::string& reason,
+                                                  int error_id) {
+    // #790: 与其余失败出口同形态 —— 状态机转失败态 (写 last_error) 返回通知, 再上浮 UI。
+    // 卡片由 last_error 持久展示原因, 本通知只负责第一时间弹出。
+    const auto notif = state_machine_.on_position_query_failed(code, reason, error_id);
+    push_notification(notif, position_query_failed_message(code, reason),
+                      "td position query failed notify failed");
 }
 
 void AccountSession::cancel_position_query_retry_timer() {
@@ -3743,25 +3810,47 @@ void AccountSession::on_rsp_qry_investor_position(const OnRspQryInvestorPosition
                     }
                 }
             }
-        } else if (f.rsp_info && f.rsp_info->ErrorID != 0) {
-            SPDLOG_ERROR("td qry position error | account={} error_id={} error=\"{}\"", account_id_,
-                         f.rsp_info->ErrorID, dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg));
+        }
+        // #790 判据一: 响应**缺少错误信息**按失败处置 (与登录/认证段同口径, 契约 td-status §2.5)。
+        // 此前「柜台什么也没说」被当成「柜台说没有持仓」—— 两者不可区分, 会把一次失败的查询
+        // 当成空仓写进基准 (ADR 0045 决策 3 判定的最危险形态)。
+        // #790 判据二: 错误落在**非末片**响应上时置粘滞标记, 后续干净分片不得覆盖;
+        // is_last 一律凭粘滞标记判失败。
+        const bool error_chunk = !f.rsp_info || f.rsp_info->ErrorID != 0;
+        if (error_chunk) {
+            const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
+            const std::string error_msg =
+                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : "rsp_info is null";
+            if (!position_query_error_sticky_) {
+                position_query_error_sticky_ = true;
+                position_query_error_id_ = error_id;
+                position_query_error_message_ =
+                    f.rsp_info ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
+                               : std::string("柜台未返回错误信息");
+            }
+            SPDLOG_ERROR(
+                "td qry position error chunk | account={} error_id={} is_last={} error=\"{}\"",
+                account_id_, error_id, f.is_last, error_msg);
         }
         if (f.is_last) {
             position_query_in_flight_ = false;
             cancel_position_query_timeout_timer();
             note_query_done();
-            // 本分支负责的失败判据: is_last 带 ErrorID, 或本轮出现读不懂的方向
-            // (整轮快照不可信 → 等价「查询结果不可用」). 其余判据 (请求返回非 0 /
-            // 超时) 在发起侧处理, 完整清单见 on_position_query_attempt_failed 注释.
-            // **零行不是失败**: is_last 无错即成功, 空账户合法, 由 apply_position_query
-            // 整组替换为当日空集. 注意这里不把「查不到」和「查失败」混为一谈.
-            if ((f.rsp_info && f.rsp_info->ErrorID != 0) || position_query_unknown_direction_) {
-                const std::string reason =
-                    position_query_unknown_direction_
-                        ? std::string("unknown position direction")
-                        : std::format("is_last ErrorID={}", f.rsp_info ? f.rsp_info->ErrorID : -1);
-                on_position_query_attempt_failed(reason);
+            // 本分支负责的失败判据: 任一分片带错误 / 缺 rsp_info (粘滞), 或本轮出现读不懂的
+            // 方向 (整轮快照不可信 → 等价「查询结果不可用」)。其余判据 (请求返回非 0 / 超时)
+            // 在发起侧处理, 完整清单见 on_position_query_attempt_failed 注释。
+            // **零行不是失败**: is_last 无错且带 rsp_info 即成功, 空账户合法, 由
+            // apply_position_query 整组替换为当日空集 —— 「查不到」与「查失败」严格分开。
+            if (position_query_error_sticky_) {
+                on_position_query_attempt_failed(
+                    TdFailureCode::PositionRejected, position_query_error_message_,
+                    "position query returned error", position_query_error_id_);
+                return;
+            }
+            if (position_query_unknown_direction_) {
+                on_position_query_attempt_failed(TdFailureCode::PositionRejected,
+                                                 "柜台返回无法识别的持仓方向，整轮快照不可信",
+                                                 "unknown position direction");
                 return;
             }
             position_query_ok_ = true;
@@ -4175,7 +4264,8 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
                                              : std::string("rsp_info is null");
     switch (route_query_error(f.request_id, instrument_query_request_id_,
                               position_query_request_id_, account_query_request_id_,
-                              runtime_account_request_id_, settlement_query_request_id_)) {
+                              runtime_account_request_id_, settlement_query_request_id_,
+                              settlement_confirm_request_id_)) {
         case QueryErrorTarget::Instrument:
             if (state_machine_.state() != TdState::LoadingInstruments ||
                 instrument_query_request_id_ == 0) {
@@ -4203,7 +4293,11 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
             }
             SPDLOG_ERROR("td qry position error response | account={} error_id={} error=\"{}\"",
                          account_id_, error_id, error_msg);
-            on_position_query_attempt_failed(std::format("OnRspError error_id={}", error_id));
+            on_position_query_attempt_failed(
+                TdFailureCode::PositionRejected,
+                error_id >= 0 ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
+                              : std::string("柜台未返回错误信息"),
+                std::format("OnRspError error_id={}", error_id), error_id);
             return;
         case QueryErrorTarget::TradingAccount:
             if (runtime_account_request_id_ != 0 && f.request_id == runtime_account_request_id_) {
@@ -4242,6 +4336,25 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
                 "td qry settlement info error response | account={} error_id={} error=\"{}\"",
                 account_id_, error_id, error_msg);
             on_settlement_query_failed("counter_error_response");
+            return;
+        case QueryErrorTarget::SettlementConfirm:
+            // #790: 柜台经错误响应拒绝结算确认（如「未到结算确认时间」「流控」）。
+            // 此前本请求号不在路由表里 → 错误被整条丢弃, 只能等 60 秒看门狗报「超时」,
+            // 柜台给的真实错误码与原因全部丢失。现在按在途号归位, 走结算失败出口并保留错误码。
+            if (settlement_confirm_request_id_ == 0 ||
+                state_machine_.state() != TdState::Confirming) {
+                SPDLOG_WARN(
+                    "td stale settlement confirm error ignored | account={} request_id={} "
+                    "state={}",
+                    account_id_, f.request_id, magic_enum::enum_name(state_machine_.state()));
+                return;
+            }
+            SPDLOG_ERROR(
+                "td settlement confirm error response | account={} error_id={} error=\"{}\"",
+                account_id_, error_id, error_msg);
+            notify_settlement_confirm_failed(
+                TdFailureCode::SettlementRejected,
+                std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
             return;
         case QueryErrorTarget::None:
             // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。

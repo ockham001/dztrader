@@ -12,7 +12,8 @@ const props = withDefaults(defineProps<{
   failedText?: string
   /**
    * 失败态由调用方判定（#509）：md 没有失败态（登录失败停在中间值，ADR 0059 决策 1）；
-   * td 的四个失败态停在 3/5/7/8，判定在各自 composable 里。共享组件不懂业务词，
+   * td 的五个失败态停在 3/5/7/8/8（#790 起含持仓基准查询失败，与合约加载失败同格），
+   * 判定在各自 composable 里。共享组件不懂业务词，
    * 只接收结论——`true` 时压过其余状态，徽章显示 failedText（默认「失败」）。
    */
   failed?: boolean

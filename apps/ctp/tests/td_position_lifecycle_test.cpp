@@ -18,15 +18,18 @@
  * `CThostFtdcTraderApi`（需连柜台）。因此这里的会话处于**未登录**状态，只驱动持仓查询
  * 响应分支——那正是本票所有持仓写入决策所在。登录链的 flush/Ready 语义由
  * `td_login_finalize_test`（纯逻辑）与 `td_data_sync_integration_test`（Writer 时序）覆盖。
- * 基准查询的**有限重试预算/停住/ERROR 通知**是本文件覆盖的例外：重试定时器只排定不触发
- * （无柜台的测试不能真发请求），但预算判定、定时器清理、通知与「失败链不碰表」都走真实代码。
+ * 基准查询的**有限重试预算/失败态/ERROR 通知**是本文件覆盖的例外：重试定时器只排定不触发
+ * （无柜台的测试不能真发请求），但预算判定、`PositionQueryFailed` 失败态、定时器清理、
+ * 通知与「失败链不碰表」都走真实代码（#790）。
  *
- * **#488 登录链后段失败**：结算确认与合约查询的发送都经注入钩子
+ * **#488 / #790 登录链后段失败**：结算确认与合约查询的发送都经注入钩子
  * （`set_settlement_send_hook` / `set_instrument_send_hook`，空 = 走 `api_`）绕开柜台，
- * 因此本目标覆盖两个失败出口的**全部调用点**：结算确认响应被拒 / 发送被拒 / 看门狗超时 /
- * 迟到响应丢弃，以及合约查询发送被拒 / 流控不误报 / `on_rsp_error` 错误响应 / 加载 is_last
- * 失败。状态摆位用 `advance_login_chain_for_test`（重放生产迁移，失败当场抛），超时收口
- * 两路都验：`expire_settlement_confirm_timeout_for_test`（注入收口）与缩时后真
+ * 因此本目标覆盖两个失败出口的**全部调用点**：结算确认响应被拒（含经 `OnRspError`
+ * 拒绝）/ 发送被拒 / 看门狗超时（#790 起超时重发一次、两次才继续登录并置
+ * `settlement_unconfirmed`）/ 迟到响应的接受与陈旧响应丢弃（判据 = 会话代际 + 会话交易日，
+ * 不再用 request_id），以及合约查询发送被拒 / 流控不误报 / `on_rsp_error` 错误响应 /
+ * 加载 is_last 失败。状态摆位用 `advance_login_chain_for_test`（重放生产迁移，失败当场抛），
+ * 超时收口两路都验：`expire_settlement_confirm_timeout_for_test`（注入收口）与缩时后真
  * `TimerQueue::tick()`（执行排定的回调本身）。不 sleep。
  *
  * **#458 运行期资金刷新**：生产上由登录收尾链进入 Ready，本目标用
@@ -409,6 +412,27 @@ protected:
         // 响应会被整条丢弃，断言就退化成恒真**（本文件第一版踩过）。
         f.request_id = 0;
         f.account_id = "acc1";
+        // #790: CTP 真实响应**总是**带 rsp_info；会话新判据把「缺 rsp_info」当失败，
+        // 成功用例必须显式给干净 ErrorID=0（否则整条成功链退化成失败）。缺 rsp_info
+        // 的形态由 position_row_without_rsp_info 显式构造，不靠这里漏填。
+        CThostFtdcRspInfoField ok{};
+        ok.ErrorID = 0;
+        f.rsp_info = ok;
+        return f;
+    }
+
+    /// 一条**缺少 rsp_info** 的持仓查询响应行 (#790): CTP 真实响应总带 rsp_info，
+    /// 缺失 = 柜台/链接异常，会话按失败处置（整轮结果不可信）。仅用于覆盖该判据。
+    static OnRspQryInvestorPositionField position_row_without_rsp_info(
+        const std::string& instrument,
+        int32_t volume,
+        int32_t yd,
+        double cost,
+        bool is_last,
+        char posi_direction = THOST_FTDC_PD_Long,
+        const char* exchange_id = "CFFEX") {
+        auto f = position_row(instrument, volume, yd, cost, is_last, posi_direction, exchange_id);
+        f.rsp_info.reset();
         return f;
     }
 
@@ -453,6 +477,30 @@ protected:
             session_->on_rsp_qry_investor_position(position_row("", 0, 0, 0.0, /*is_last=*/true));
         }
         flush_persist();
+    }
+
+    /// 一条结算单确认响应 (#790)。`confirm_date` = 柜台确认日期（"YYYYMMDD"；nullptr =
+    /// 响应不带实体、无交易日可读）；`error_id` != 0 = 柜台拒绝。
+    /// 响应接受判据 = 会话代际 + 同一会话交易日（`ConfirmDate` 与会话交易日比对），
+    /// 所以要构造「被接受」的成功响应必须带对 `confirm_date`。
+    static OnRspSettlementInfoConfirmField settlement_confirm_response(int request_id,
+                                                                       int error_id,
+                                                                       const char* confirm_date,
+                                                                       const char* error_msg = "") {
+        OnRspSettlementInfoConfirmField f{};
+        if (confirm_date != nullptr) {
+            CThostFtdcSettlementInfoConfirmField info{};
+            std::strcpy(info.ConfirmDate, confirm_date);
+            std::strcpy(info.AccountID, "acc1");
+            f.settlement_info_confirm = info;
+        }
+        CThostFtdcRspInfoField rsp{};
+        rsp.ErrorID = error_id;
+        std::strcpy(rsp.ErrorMsg, error_msg);
+        f.rsp_info = rsp;
+        f.request_id = request_id;
+        f.account_id = "acc1";
+        return f;
     }
 
     /// 一条合约查询响应行（`product_class` 决定套利/组合判定；缺省 = 普通期货）。
@@ -963,6 +1011,11 @@ TEST_F(TdPositionLifecycleTest, BaselineQueryFailureRetriesThenStopsWithErrorNot
         " frozen_volume, today_volume, yd_volume, price, seq, gateway)"
         " VALUES ('acc1','20261008','IF2506','CFFEX',1,5,0,5,0,3900.0,10,'dztd_test')");
 
+    // #790: 失败终态是 PositionQueryFailed (8/10), 状态机只在 LoadingInstruments 里接受
+    // 该转移 —— 不摆位就只会写 finalizer 标记, 失败态与通知都不产生 (断言会静默退化)。
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+
     // 生产上每次重试由 3s 定时器发起; 本夹具不连柜台(api_ 为空), 无法真发请求,
     // 故直接按「尝试序列」喂 is_last 失败响应 —— 会话侧的重试预算判定/定时器排定/
     // 耗尽后的停住与通知仍走真实代码路径 (定时器只排定不触发, 预算按响应推进).
@@ -982,17 +1035,25 @@ TEST_F(TdPositionLifecycleTest, BaselineQueryFailureRetriesThenStopsWithErrorNot
     }
     flush_persist();
 
-    // 耗尽后: 一次 ERROR + popup 通知, 文案只陈述事实 (不承诺 UI 不存在的操作, #409).
-    // 文案的逐字锁定在 td_account_session_pure_test（唯一真相源 = position_query_failed_message）,
-    // 这里只钉「会话确实把该文案推给了 UI」.
+    // 耗尽后: 一次 ERROR + popup 通知, 正文 = position_query_failed_message(code, reason)
+    // (#790; 文案的逐字锁定在 td_account_session_pure_test, 这里只钉会话把该文案推给了 UI)。
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_EQ(notifications_.front().message, position_query_failed_message());
+    EXPECT_EQ(notifications_.front().message,
+              position_query_failed_message(TdFailureCode::PositionRejected,
+                                            "柜台返回错误，错误码 31：query failed"));
+    // #790: 停在**真正的失败态** (8/10「持仓查询失败」), 不再冒充「加载合约…」的正常中间态。
+    EXPECT_EQ(session_->state(), TdState::PositionQueryFailed);
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "持仓查询失败");
+    // 段内原因写进 last_error (契约 td-status §2.5): position_rejected + 柜台 error_id。
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value()) << "the failure reason must be readable afterwards";
+    EXPECT_EQ(last_error->code, "position_rejected");
+    EXPECT_EQ(last_error->error_id, 31);
     // 不再排任何定时器: 不自动恢复, 等用户处理 (ADR 0049 决策 3).
     EXPECT_TRUE(timer_queue_.empty()) << "no timer may remain after the retry budget is exhausted";
-    // 没有转 Ready (夹具未登录, 这里钉「未就绪」而不是具体状态; LoadingInstruments 的停驻
-    // 由 LoginFinalizer 纯逻辑用例钉住).
     EXPECT_FALSE(session_->is_ready());
     EXPECT_FALSE(session_->position_query_ok());
     // 失败链不碰表: 当日无行, 上一交易日快照原样.
@@ -1012,6 +1073,10 @@ TEST_F(TdPositionLifecycleTest, BaselineQueryFailureRetriesThenStopsWithErrorNot
     EXPECT_FALSE(session_->is_ready());
     EXPECT_FALSE(session_->position_query_ok())
         << "a late success must not revive the failed login";
+    EXPECT_EQ(session_->state(), TdState::PositionQueryFailed)
+        << "a late success must not move the failed state either";
+    ASSERT_TRUE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(session_->state_machine().status().last_error->code, "position_rejected");
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0)
         << "a late response after the login is failed must not write the snapshot";
 }
@@ -1034,6 +1099,143 @@ TEST_F(TdPositionLifecycleTest, ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNo
     EXPECT_TRUE(notifications_.empty()) << "success must not raise any notification";
     // 成功查询整组替换为当日空集 (当日旧行被删, 历史不受影响).
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0);
+}
+
+TEST_F(TdPositionLifecycleTest, PositionQueryMissingRspInfoOnFinalChunkIsFailure) {
+    // #790 判据一: CTP 真实响应总带 rsp_info; 缺失 = 柜台/链接异常, 按**失败**处置。
+    // 此前「柜台什么也没说」被当成「柜台说没有持仓」—— 两者不可区分, 会把一次失败的
+    // 查询当成空仓写进基准 (ADR 0045 决策 3 最危险形态)。末片 investor_position 为空
+    // 且无 rsp_info: 失败并计入重试预算, 耗尽后进 PositionQueryFailed。
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+
+    const int kTotalAttempts = 1 + kPositionQueryMaxRetries;  // 首次 + 3 次重试
+    for (int attempt = 1; attempt <= kTotalAttempts; ++attempt) {
+        // 末片 investor_position 留空 + rsp_info 缺: 唯一能说明结果的字段全无 → 判失败。
+        OnRspQryInvestorPositionField last =
+            position_row_without_rsp_info("", 0, 0, 0.0, /*is_last=*/true);
+        last.investor_position.reset();
+        session_->on_rsp_qry_investor_position(last);
+        EXPECT_EQ(notifications_.size(), attempt < kTotalAttempts ? 0u : 1u)
+            << "notification must be raised exactly once, after the retry budget is exhausted";
+    }
+    flush_persist();
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_TRUE(notifications_.front().popup);
+    EXPECT_EQ(notifications_.front().message,
+              position_query_failed_message(TdFailureCode::PositionRejected, "柜台未返回错误信息"));
+    EXPECT_EQ(session_->state(), TdState::PositionQueryFailed);
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->code, "position_rejected");
+    EXPECT_EQ(last_error->error_id, -1) << "no rsp_info means no counter error id";
+    EXPECT_NE(last_error->message.find("未返回错误信息"), std::string::npos) << last_error->message;
+    EXPECT_TRUE(timer_queue_.empty()) << "no timer may outlive the exhausted retry budget";
+    EXPECT_FALSE(session_->position_query_ok());
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0)
+        << "an unreadable final chunk must not be applied as an empty snapshot";
+}
+
+TEST_F(TdPositionLifecycleTest, PositionQueryEmptyPointerFinalChunkWithoutErrorIsSuccess) {
+    // #790 AC 的反面: 末片 investor_position 为空 + 干净 rsp_info(ErrorID=0) + is_last = **成功**。
+    // 「空指针」不等于失败 —— 判据是错误信息, 不是有没有数据行; 零行空账户合法
+    // (ADR 0049 决策 3)。收尾链会附带一笔结算单查询, 用成功钩子收口保持「无通知」强断言
+    // (与 ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNoRetry 同一手法)。
+    install_settlement_query_success_hook();
+    OnRspQryInvestorPositionField last{};
+    last.rsp_info = CThostFtdcRspInfoField{};
+    last.is_last = true;
+    last.request_id = 0;
+    last.account_id = "acc1";
+    session_->on_rsp_qry_investor_position(last);
+    complete_settlement_query();
+    flush_persist();
+
+    EXPECT_TRUE(session_->position_query_ok())
+        << "a clean is_last with no position row is a successful empty query";
+    EXPECT_TRUE(timer_queue_.empty()) << "a successful query must not schedule retries";
+    EXPECT_TRUE(notifications_.empty()) << "success must not raise any notification";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0)
+        << "an empty snapshot replaces the day group with the empty set";
+}
+
+TEST_F(TdPositionLifecycleTest, PositionQueryNonFinalErrorIsSticky) {
+    // #790 判据二: 错误落在**非末片**上时置粘滞标记 —— 后续干净分片不得覆盖, 末片一律
+    // 凭标记判失败。否则「先报错、再给两片干净响应」会被当成空仓写进基准。
+    OnRspQryInvestorPositionField error_chunk =
+        position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/false);
+    CThostFtdcRspInfoField counter_error{};
+    counter_error.ErrorID = 5;
+    std::strcpy(counter_error.ErrorMsg, "CTP:查询流控");
+    error_chunk.rsp_info = counter_error;
+    session_->on_rsp_qry_investor_position(error_chunk);
+
+    // 两片干净分片 (含末片) 不得把粘滞错误洗掉。
+    session_->on_rsp_qry_investor_position(
+        position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/false));
+    session_->on_rsp_qry_investor_position(position_row(
+        "rb2510", 1, 0, 1.0 * 10.0 * 3500.0, /*is_last=*/true, THOST_FTDC_PD_Long, "SHFE"));
+    flush_persist();
+
+    EXPECT_FALSE(session_->position_query_ok());
+    EXPECT_FALSE(timer_queue_.empty()) << "a sticky error must schedule the retry";
+    EXPECT_LE(timer_queue_.next_timeout(), kPositionQueryRetryInterval);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions"), 0)
+        << "an untrustworthy round must not write the snapshot";
+    EXPECT_TRUE(notifications_.empty()) << "the retry budget is not exhausted yet";
+}
+
+TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
+    // #790 / 契约 td-status §2.5: 柜台经 OnRspError 拒绝持仓查询也归 position_rejected
+    // (与发送被拒 / is_last 带错误 / 缺 rsp_info 同一码)。路由按在途 request id ——
+    // 用整链驱动出真实在途号, 不写死夹具的请求号起点。
+    QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
+    session_->set_query_clock([&fake_now]() { return fake_now; });
+    int instrument_request_id = -1;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
+    int position_request_id = -1;
+    session_->set_position_query_send_hook(
+        [&position_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
+            position_request_id = request_id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    session_->request_instrument_query_for_test();
+    ASSERT_GT(instrument_request_id, 0) << "premise: the instrument query must be sent";
+
+    // 越过 pacer 最小发送间隔，让 is_last 收口后发起的持仓查询立即发出（不排定时器）。
+    fake_now += std::chrono::milliseconds(1100);
+    OnRspQryInstrumentField instrument_last =
+        instrument_row("IF2506", "CFFEX", THOST_FTDC_PC_Futures, instrument_request_id);
+    instrument_last.is_last = true;
+    instrument_last.rsp_info = CThostFtdcRspInfoField{};
+    session_->on_rsp_qry_instrument(instrument_last);
+    ASSERT_GT(position_request_id, 0) << "premise: the position query must be in flight";
+    ASSERT_EQ(notifications_.size(), 1u) << "premise: only the instruments-loaded INFO";
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_INFO);
+
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 31;
+    std::strcpy(info.ErrorMsg, "CTP:查询失败");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = position_request_id;
+    session_->on_rsp_error(rsp_error);
+
+    // 第一次尝试失败: 留在 LoadingInstruments 并按预算排 3s 重试 (不立即弹失败)。
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "the first failed attempt must retry, not enter the failed stage";
+    EXPECT_FALSE(session_->position_query_ok());
+    EXPECT_EQ(notifications_.size(), 1u) << "no failure notification while the budget remains";
+    EXPECT_LE(timer_queue_.next_timeout(), kPositionQueryRetryInterval)
+        << "the retry timer must replace the 5min attempt watchdog";
 }
 
 // ============================================================================
@@ -1537,82 +1739,209 @@ TEST_F(TdPositionLifecycleTest, RuntimeFundRefreshResetsOnDisconnect) {
 // 以及 0 延迟定时器 + timer_queue_.tick()。不用 sleep。
 // ============================================================================
 
-TEST_F(TdPositionLifecycleTest, SettlementConfirmTimeoutStopsAtFailedStageAndNotifies) {
-    // 会话进 Confirming 并发出一笔结算确认（发送经注入钩子，不连柜台）。
+TEST_F(TdPositionLifecycleTest, SettlementConfirmFirstTimeoutResendsAndKeepsConfirming) {
+    // #790: 首次看门狗超时**不判失败** —— 现场实测柜台成功响应可能晚于 60 秒看门狗
+    // (75–199 秒), 直接转失败态会让「柜台其实确认成功」永久停在失败。超时后保持
+    // Confirming 并重发一次 (发送钩子再被调一次), 看门狗随之重新武装。
+    std::vector<int> sent_ids;
+    session_->set_settlement_send_hook(
+        [&sent_ids](CThostFtdcSettlementInfoConfirmField&, int request_id) {
+            sent_ids.push_back(request_id);
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(sent_ids.size(), 1u) << "the first attempt must really be sent";
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_FALSE(timer_queue_.empty()) << "the first watchdog must be armed right after sending";
+
+    // 柜台不回响应 → 首次看门狗收口 (生产由 TimerQueue 回调; 这里注入同一收口逻辑, 不 sleep)。
+    session_->expire_settlement_confirm_timeout_for_test();
+
+    // 重发一次且状态仍停在 Confirming: 迟到成功响应仍可能在这次尝试窗口里到达。
+    EXPECT_EQ(sent_ids.size(), 2u) << "the first timeout must resend exactly once";
+    EXPECT_NE(sent_ids[1], sent_ids[0]) << "a resend must use a new request id";
+    EXPECT_EQ(session_->state(), TdState::Confirming) << "a single timeout must not fail the stage";
+    EXPECT_EQ(session_->state_machine().status().progress_current, 7);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "结算单确认...");
+    // #790: 标记只在两次尝试都耗尽后才置位。
+    EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
+    // 看门狗重新武装: 没有它, 重发后的尝试就再无收口回调 (静默卡死)。
+    ASSERT_FALSE(timer_queue_.empty()) << "the resend must re-arm the watchdog";
+    EXPECT_LE(timer_queue_.next_timeout(), kSettlementConfirmTimeout);
+    EXPECT_TRUE(notifications_.empty()) << "a retried timeout must not notify the user";
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
+        << "a retried timeout is not a failure: nothing may be written to last_error";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmSecondTimeoutContinuesLoginWithUnconfirmedMarker) {
+    // #790: 两次尝试均无响应 → **不伪装成正常就绪**, 也不进失败态: 置
+    // settlement_unconfirmed 标记后继续登录链 (Confirming → LoadingInstruments, 8/10)
+    // 并自动发起合约查询。无 api_ 时 req_qry_instrument 只认发送钩子 —— 不装钩子会
+    // 空指针崩, 这里用钩子捕获真实在途 id。
     int send_calls = 0;
-    session_->set_settlement_send_hook([&](CThostFtdcSettlementInfoConfirmField&, int) {
+    session_->set_settlement_send_hook([&send_calls](CThostFtdcSettlementInfoConfirmField&, int) {
         ++send_calls;
         return 0;
     });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
     session_->advance_login_chain_for_test(TdState::LoggedIn);
-    ASSERT_EQ(session_->state(), TdState::LoggedIn);
     session_->request_settlement_confirm_for_test();
-    ASSERT_EQ(send_calls, 1) << "the request must really be sent";
+    ASSERT_EQ(send_calls, 1) << "premise: the first attempt must be sent";
     ASSERT_EQ(session_->state(), TdState::Confirming);
-    // 看门狗必须已排定, 且是 60s 那一档 (排错定时器/根本没排都会在这里露出来).
-    ASSERT_FALSE(timer_queue_.empty()) << "a watchdog must be scheduled right after sending";
-    EXPECT_LE(timer_queue_.next_timeout(), kSettlementConfirmTimeout);
 
-    // 柜台不回响应 → 看门狗收口 (生产由 TimerQueue 回调; 这里注入同一收口逻辑, 不 sleep).
+    session_->expire_settlement_confirm_timeout_for_test();
+    ASSERT_EQ(send_calls, 2) << "premise: the first timeout had resent once";
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+
+    // 第二次超时: 尝试次数已到上限 → 继续登录 (而不是继续重发或停在失败态)。
     session_->expire_settlement_confirm_timeout_for_test();
 
-    // #496: 停在失败阶段 (7/10「结算单确认失败」), 不再回退 LoggedIn (6) 那个正常中间态。
-    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed);
-    EXPECT_EQ(session_->state_machine().status().progress_current, 7);
-    EXPECT_EQ(session_->state_machine().status().progress_desc, "结算单确认失败");
-    // 段内原因码 = settlement_timeout (#488 的 60s 看门狗), error_id 为 0 (超时无柜台码)。
-    const auto& last_error = session_->state_machine().status().last_error;
-    ASSERT_TRUE(last_error.has_value()) << "the failure reason must be readable afterwards";
-    EXPECT_EQ(last_error->code, "settlement_timeout");
-    EXPECT_EQ(last_error->error_id, 0) << "a timeout has no CTP error id";
-    ASSERT_EQ(notifications_.size(), 1u)
-        << "a settlement confirm timeout must reach the user (the whole point of the watchdog)";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
-    EXPECT_TRUE(notifications_.front().popup) << "a stuck login chain must pop up";
-    // 文案逐字锁定在 td_account_session_pure_test (唯一真相源); 这里钉会话确实推了这一条.
-    EXPECT_EQ(notifications_.front().message,
-              settlement_confirm_failed_message(TdFailureCode::SettlementTimeout,
-                                                std::format("{} 秒内未收到柜台的结算单确认响应",
-                                                            kSettlementConfirmTimeout.count())));
-    // 收口后不留残留定时器: 不自动重试 (#406).
-    EXPECT_TRUE(timer_queue_.empty()) << "no timer may outlive the watchdog";
+    EXPECT_EQ(send_calls, 2) << "exactly two attempts; the second timeout must not resend";
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "both attempts exhausted: the login chain must continue instead of failing";
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "加载合约...");
+    EXPECT_TRUE(session_->state_machine().status().settlement_unconfirmed)
+        << "the degraded session must be visible on the status frame";
+    // 不写 last_error、不推失败通知: 「未确认」是本次会话的降级标记, 不是失败态。
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_TRUE(notifications_.empty())
+        << "continuing the login chain is not a failure notification";
+    // 自动进入下一段: 合约查询已发出 (钩子捕获到真实在途 id)。
+    EXPECT_GT(instrument_request_id, 0) << "the chain must continue into instruments loading";
+    EXPECT_FALSE(timer_queue_.empty()) << "the instruments load watchdog must be armed";
 }
 
-TEST_F(TdPositionLifecycleTest, LateSettlementConfirmResponseAfterTimeoutIsIgnored) {
-    // 看门狗超时转失败态并通知后, 真响应可能才到 (实测该响应有 4–14s 延迟, 60s 看门狗只在
-    // 极端丢包时触发)。迟到的成功不能被当成本次登录继续推进 —— 否则会发起一次没有收尾
-    // 归属的合约查询, 账户停在一个既非「已通知失败」也非「正常初始化」的中间态。
+TEST_F(TdPositionLifecycleTest, LateSettlementConfirmSuccessAfterResendIsAccepted) {
+    // #790 判据翻转: 首次超时重发后, **迟到成功响应必须被接受** —— 接受判据是会话代际 +
+    // 同一会话交易日, 不是 request_id (重发换了号, 迟到响应必然对不上旧号; 现场实测
+    // 75–199 秒迟到成功, 旧判据把它永久丢掉)。
+    std::vector<int> sent_ids;
     session_->set_settlement_send_hook(
-        [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+        [&sent_ids](CThostFtdcSettlementInfoConfirmField&, int request_id) {
+            sent_ids.push_back(request_id);
+            return 0;
+        });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
     session_->advance_login_chain_for_test(TdState::LoggedIn);
     session_->request_settlement_confirm_for_test();
     session_->expire_settlement_confirm_timeout_for_test();
-    ASSERT_EQ(notifications_.size(), 1u);
+    ASSERT_EQ(sent_ids.size(), 2u) << "premise: the first timeout had resent once";
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_TRUE(notifications_.empty());
+
+    // 陌生 request_id: 不是任何一次尝试的在途号 (证明请求号不再是判据)。
+    constexpr int kForeignRequestId = 987654;
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(kForeignRequestId, /*error_id=*/0, kTradingDayText));
+
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "a late success within the same session must still be accepted";
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+    EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed)
+        << "an accepted late success must not leave the degraded marker set";
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_TRUE(notifications_.empty()) << "success must not raise a failure notification";
+    EXPECT_GT(instrument_request_id, 0)
+        << "the accepted response must continue into instruments loading";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseOnOtherTradingDayIsAcceptedWithWarning) {
+    // #790: 交易日不符（ConfirmDate != 会话交易日）目前只记 WARN 并**照常接受** ——
+    // CTP 该字段语义未经实机确认 (AC14 ⏳)，夜盘会话交易日与自然日可能不同，严格丢弃会把
+    // 正常夜盘登录误判成「结算单未确认」。真正拒收的是「会话代际不符 / 已不在等待」两种。
+    session_->set_settlement_send_hook(
+        [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(987654, /*error_id=*/0, "20261210"));
+
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "a ConfirmDate mismatch must not drop an otherwise acceptable response";
+    EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_TRUE(notifications_.empty());
+    EXPECT_GT(instrument_request_id, 0) << "the accepted response must continue the login chain";
+    // 接受即收口: 结算确认看门狗被取消。队列此刻非空是**合约加载看门狗**（继续登录时新武装），
+    // 不是结算确认那条 —— 若结算看门狗没取消，它会在 60s 后对已推进的链条再触发一次超时。
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseFromStaleGenerationIsIgnored) {
+    // 会话代际是接受判据「同一会话」的纵深防御: 本用例用 advance_login_chain_for_test 摆出
+    // 「generation 前进后又回到 Confirming」这一**生产上不可达**的组合（生产进入 Confirming
+    // 必经 req_settlement_confirm，它会刷新代际快照），只为把该不变量钉成可判别的断言 ——
+    // 将来若有人把快照刷新点挪走/删掉守卫，本用例会红。
+    std::vector<int> sent_ids;
+    session_->set_settlement_send_hook(
+        [&sent_ids](CThostFtdcSettlementInfoConfirmField&, int request_id) {
+            sent_ids.push_back(request_id);
+            return 0;
+        });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(sent_ids.size(), 1u);
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+
+    // 断线: generation_ 前进 (看门狗取消), 状态离开 Confirming。
+    session_->on_front_disconnected(0);
+    ASSERT_EQ(session_->state(), TdState::Disconnected);
+
+    // 新链重放到 Confirming (不重新发请求: 代际快照仍是旧链的) —— 旧链迟到响应的着陆窗口。
+    session_->advance_login_chain_for_test(TdState::Confirming);
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(sent_ids.front(), /*error_id=*/0, kTradingDayText));
+
+    EXPECT_EQ(session_->state(), TdState::Confirming)
+        << "a response from the previous generation must be dropped even while Confirming";
+    EXPECT_TRUE(notifications_.empty());
+    EXPECT_EQ(instrument_request_id, 0) << "the stale response must not start the instrument query";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmResponseAfterFailureIsIgnored) {
+    // 已停在失败态 (状态非 Confirming) 的迟到响应必须丢弃: 接受会让一次已通知失败的登录
+    // 在半路复活, 并发起一条没有收尾归属的合约查询 (即 #488 修掉的形态)。
+    session_->set_settlement_send_hook(
+        [](CThostFtdcSettlementInfoConfirmField&, int) { return -1; });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
     ASSERT_EQ(session_->state(), TdState::SettlementConfirmFailed);
+    ASSERT_EQ(notifications_.size(), 1u);
 
-    // 迟到响应: 用**错误 request_id** 也一并钉住 (只判状态会被旧链接的迟到响应蒙混过关)。
-    OnRspSettlementInfoConfirmField late_wrong_id{};
-    CThostFtdcRspInfoField ok2{};
-    ok2.ErrorID = 0;
-    late_wrong_id.rsp_info = ok2;
-    late_wrong_id.request_id = 999;
-    session_->on_rsp_settlement_confirm(late_wrong_id);
-    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
-        << "a foreign request id must be dropped too";
-    EXPECT_EQ(notifications_.size(), 1u);
-
-    // 迟到的成功响应。
-    OnRspSettlementInfoConfirmField late{};
-    CThostFtdcRspInfoField ok{};
-    ok.ErrorID = 0;
-    late.rsp_info = ok;
-    late.request_id = 1;
-    session_->on_rsp_settlement_confirm(late);
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(987654, /*error_id=*/0, kTradingDayText));
 
     EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
         << "a late success must not push the chain into instruments loading";
     EXPECT_EQ(notifications_.size(), 1u) << "a late response must not raise another notification";
-    // 没有进入合约查询 (LoadingInstruments) -> 也没有 5 分钟加载定时器.
     EXPECT_TRUE(timer_queue_.empty()) << "a late response must not schedule the instrument query";
 }
 
@@ -1641,23 +1970,27 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmSendRejectionStopsAtFailedStage
 
 TEST_F(TdPositionLifecycleTest, SettlementConfirmFailureResponseStopsAtFailedStageAndNotifies) {
     // 柜台明确拒绝 (ErrorID != 0): 停在失败态 (7/10) + 写 last_error + 通知
-    // (此前返回值被丢弃, 失败无痕)。
+    // (此前返回值被丢弃, 失败无痕)。#790 起这是**唯一**进本失败态的响应路径
+    // (超时不再进失败态, 走「重发/继续登录」)。
+    int request_id = 0;
     session_->set_settlement_send_hook(
-        [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
     session_->advance_login_chain_for_test(TdState::LoggedIn);
     session_->request_settlement_confirm_for_test();
     ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_GT(request_id, 0) << "premise: the hook must observe the in-flight id";
 
-    OnRspSettlementInfoConfirmField failed{};
-    CThostFtdcRspInfoField info{};
-    info.ErrorID = 3;
-    std::strcpy(info.ErrorMsg, "CTP:结算单确认失败");
-    failed.rsp_info = info;
-    failed.request_id = 1;
-    session_->on_rsp_settlement_confirm(failed);
+    // 无 settlement_info_confirm (ConfirmDate 为空): 拒绝响应若无交易日可读,
+    // 仍必须被接受并按失败处置 (不能把唯一一条拒绝响应误报成「超时」)。
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(request_id, /*error_id=*/3, nullptr, "CTP:结算单确认失败"));
 
     EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed);
     EXPECT_EQ(session_->state_machine().status().progress_current, 7);
+    EXPECT_EQ(session_->state_machine().status().progress_desc, "结算单确认失败");
     // 柜台拒绝带 CTP error_id (契约 td-status §2.5: 仅 *_rejected 有意义)。
     const auto& last_error = session_->state_machine().status().last_error;
     ASSERT_TRUE(last_error.has_value());
@@ -1666,10 +1999,126 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmFailureResponseStopsAtFailedSta
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_NE(notifications_.front().message.find("结算单确认失败（柜台拒绝，错误码 3："),
-              std::string::npos)
+    // 只比平台无关前缀，理由同 SettlementConfirmErrorResponseKeepsErrorCode（Windows 的
+    // GBK→UTF-8 转换会把测试里的 UTF-8 中文字节变成 mojibake；Linux 不会）。
+    EXPECT_EQ(notifications_.front().message.find("结算单确认失败（柜台拒绝，错误码 3："), 0u)
         << notifications_.front().message;
     EXPECT_TRUE(timer_queue_.empty()) << "the response must cancel the watchdog";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmRejectionWithCleanConfirmDateStillFails) {
+    // 响应自带**正确的** ConfirmDate 也不改变「柜台拒绝」的裁决: 交易日只用于判定
+    // 「这条响应属于本会话」, 不用于判定成功与否 (成功与否只看 rsp_info.ErrorID)。
+    int request_id = 0;
+    session_->set_settlement_send_hook(
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+
+    session_->on_rsp_settlement_confirm(settlement_confirm_response(
+        request_id, /*error_id=*/7, kTradingDayText, "CTP:未到结算确认时间"));
+
+    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
+        << "a matching trading day must not turn a counter rejection into success";
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->code, "settlement_rejected");
+    EXPECT_EQ(last_error->error_id, 7);
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
+        << notifications_.front().message;
+    EXPECT_TRUE(timer_queue_.empty()) << "the response must cancel the watchdog";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
+    // #790 AC: 柜台经 OnRspError 拒绝结算确认 —— 此前该请求号不在路由表里, 错误被整条丢弃,
+    // 只能等看门狗报「超时」, 柜台真实错误码与原因全丢。现在按在途号归位: 停失败态、
+    // 码 settlement_rejected、保留 error_id, 且不再补一条「超时」误报。
+    int request_id = 0;
+    session_->set_settlement_send_hook(
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_GT(request_id, 0) << "premise: the hook must observe the in-flight id";
+
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 7;
+    std::strcpy(info.ErrorMsg, "CTP:未到结算确认时间");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = request_id;
+    session_->on_rsp_error(rsp_error);
+
+    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed);
+    EXPECT_EQ(session_->state_machine().status().progress_current, 7);
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->code, "settlement_rejected")
+        << "a counter rejection is not a timeout: the code must say rejected";
+    EXPECT_EQ(last_error->error_id, 7) << "the counter error id must be preserved";
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
+    EXPECT_TRUE(notifications_.front().popup);
+    EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
+        << notifications_.front().message;
+    // 只断言平台无关的**前缀**，不逐字比较柜台 ErrorMsg 尾巴：Windows 侧 `to_utf8_from_gbk`
+    // 会把测试里写的 UTF-8 中文字节按 GBK 解码（Linux 侧是恒等转换），逐字断言会在 Windows
+    // 因 mojibake 误红 —— 与既有 instruments 失败用例同一口径（同样只比前缀）。
+    EXPECT_EQ(notifications_.front().message.find("结算单确认失败（柜台返回错误，错误码 7："), 0u)
+        << notifications_.front().message;
+    EXPECT_NE(notifications_.front().message.find("本进程不会自动重试该账户"), std::string::npos);
+    // 定时器已取消: 不会再补一条看门狗「超时」误报。
+    EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseAfterReconnectKeepsErrorCode) {
+    // #790 审查补洞: 断线自动重连后 generation_ 已自增, 而 query_gen_ 仍是上一代查询快照 ——
+    // on_rsp_error 的「旧代际错误一律丢弃」守卫会把新链这条结算确认错误整条吞掉 (错误码
+    // 丢失, 只剩看门狗两次超时后的降级标记)。发送结算确认时同步 query_gen_, 让守卫对本次
+    // 尝试生效, 错误码在重连链上同样保留。
+    int request_id = 0;
+    session_->set_settlement_send_hook(
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
+    // 断线让 generation_ 自增 (query_gen_ 保持旧值), 再重放到 LoggedIn 重新发确认。
+    session_->advance_login_chain_for_test(TdState::Connected);
+    ASSERT_EQ(session_->state(), TdState::Connected) << "premise: not Idle, so disconnect is real";
+    session_->on_front_disconnected(0);
+    ASSERT_EQ(session_->state(), TdState::Disconnected);
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_GT(request_id, 0) << "premise: the hook must observe the in-flight id";
+
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 7;
+    std::strcpy(info.ErrorMsg, "CTP:未到结算确认时间");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = request_id;
+    session_->on_rsp_error(rsp_error);
+
+    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
+        << "a counter rejection on a reconnected chain must not be swallowed by the old-"
+           "generation guard";
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->code, "settlement_rejected");
+    EXPECT_EQ(last_error->error_id, 7) << "the counter error id must survive the reconnect";
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_NE(notifications_.front().message.find("错误码 7"), std::string::npos)
+        << notifications_.front().message;
+    EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
 }
 
 TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureStopsAtFailedStageAndNotifies) {
@@ -1730,36 +2179,57 @@ TEST_F(TdPositionLifecycleTest, LoginChainFailureWithoutNotifyCallbackDoesNotCra
     bare_session->set_trading_day(kDay);
     bare_session->set_settlement_send_hook(
         [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+    // #790: 两次超时后继续登录会发合约查询 —— 无 api_ 且无钩子会空指针崩, 必须先装钩子。
+    bare_session->set_instrument_send_hook([](CThostFtdcQryInstrumentField&, int) { return 0; });
     bare_session->advance_login_chain_for_test(TdState::LoggedIn);
     bare_session->request_settlement_confirm_for_test();
     ASSERT_EQ(bare_session->state(), TdState::Confirming);
 
+    // 首次超时只是重发, 第二次才继续登录链 —— 两段都不允许因 notify_ 为空而出事。
     EXPECT_NO_THROW(bare_session->expire_settlement_confirm_timeout_for_test());
-    EXPECT_EQ(bare_session->state(), TdState::SettlementConfirmFailed)
-        << "state must still move to the failed stage";
+    EXPECT_EQ(bare_session->state(), TdState::Confirming);
+    EXPECT_NO_THROW(bare_session->expire_settlement_confirm_timeout_for_test());
+    EXPECT_EQ(bare_session->state(), TdState::LoadingInstruments)
+        << "state must still continue the login chain";
+    EXPECT_TRUE(bare_session->state_machine().status().settlement_unconfirmed);
     EXPECT_TRUE(notifications_.empty()) << "no callback means no notification, not a crash";
 }
 
-TEST_F(TdPositionLifecycleTest, WatchdogFiresThroughTimerQueueOnRealDeadline) {
-    // 上一条用例走 expire_*_for_test (注入收口)。这一条钉**真回调**：把看门狗时长缩到 0,
-    // 让 TimerQueue::tick() 真正执行 req_settlement_confirm 排进去的那个 lambda。
-    // 为什么必须有: 若把排定的 lambda 换成空壳 `[]{}`, 只验「定时器排上了」的用例照样绿
-    // —— 断言必须能失败 (docs/unit-test-standard.md §1.1)。
-    session_->set_settlement_send_hook(
-        [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+TEST_F(TdPositionLifecycleTest, WatchdogFiresTwiceThroughRealTimerQueue) {
+    // 前几条用例走 expire_*_for_test (注入收口)。这一条钉**真回调**：把看门狗时长缩到 0,
+    // 让 TimerQueue::tick() 真正执行排定的 lambda。两次 tick = 两次超时: 第一次重发并
+    // 重新武装, 第二次才继续登录链 —— 若把排定的 lambda 换成空壳, 第一次 tick 就露馅
+    // (断言必须能失败, docs/unit-test-standard.md §1.1)。
+    int send_calls = 0;
+    session_->set_settlement_send_hook([&send_calls](CThostFtdcSettlementInfoConfirmField&, int) {
+        ++send_calls;
+        return 0;
+    });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
     session_->set_settlement_confirm_timeout_for_test(std::chrono::seconds(0));
     session_->advance_login_chain_for_test(TdState::LoggedIn);
     session_->request_settlement_confirm_for_test();
     ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_EQ(send_calls, 1) << "premise: the first attempt must be sent";
 
-    timer_queue_.tick();  // 到点: 排定的回调此刻执行
+    timer_queue_.tick();  // 第一次到点: 排定的回调重发 + 重新武装 0 秒看门狗
+    EXPECT_EQ(send_calls, 2) << "the queued callback itself must resend";
+    EXPECT_EQ(session_->state(), TdState::Confirming)
+        << "one timeout must not leave the confirming stage";
+    EXPECT_TRUE(notifications_.empty()) << "the queued callback itself must not notify";
 
-    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed)
-        << "the queued callback itself must move to the failed stage";
-    ASSERT_EQ(notifications_.size(), 1u) << "the queued callback itself must notify";
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
-    EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_TRUE(timer_queue_.empty());
+    timer_queue_.tick();  // 第二次到点: 排定的回调继续登录链
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "the second queued timeout must move to the next stage";
+    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
+    EXPECT_TRUE(session_->state_machine().status().settlement_unconfirmed);
+    EXPECT_GT(instrument_request_id, 0) << "the chain must continue into instruments loading";
+    EXPECT_TRUE(notifications_.empty()) << "an unconfirmed session must not notify as failure";
 }
 
 TEST_F(TdPositionLifecycleTest, WatchdogNotFiredEarlyAndCancelledByDisconnect) {
@@ -1928,51 +2398,56 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadTimeoutFiresThroughTimerQueueAndN
     EXPECT_TRUE(timer_queue_.empty());
 }
 
-TEST_F(TdPositionLifecycleTest, WrongRequestIdResponseWhileConfirmingIsDropped) {
-    // #488: 迟到响应的判据是「状态 + request_id」双校验。只判状态的实现在这里会绿——
-    // 本条用例在**仍处于 Confirming** 时喂一个陌生 request_id, 必须被丢弃:
-    // 状态不动、不弹窗、看门狗仍武装 (后续真响应才收口)。
+TEST_F(TdPositionLifecycleTest, SettlementConfirmForeignRequestIdIsAccepted) {
+    // #790 判据翻转: 响应接受**不再看 request_id** —— 超时重发会换号、失败出口会清零,
+    // 继续用请求号匹配会让迟到成功响应必然被丢 (66 小时现场故障形态)。判据是
+    // 会话代际 + 同一会话交易日。本条在**仍处于 Confirming** 时喂一个陌生 request_id:
+    // 旧实现 (状态 + request_id 双校验) 会丢弃, 新实现必须接受并推进登录链。
     session_->set_settlement_send_hook(
         [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+    int instrument_request_id = 0;
+    session_->set_instrument_send_hook(
+        [&instrument_request_id](CThostFtdcQryInstrumentField&, int request_id) {
+            instrument_request_id = request_id;
+            return 0;
+        });
     session_->advance_login_chain_for_test(TdState::LoggedIn);
     session_->request_settlement_confirm_for_test();
     ASSERT_EQ(session_->state(), TdState::Confirming);
 
-    OnRspSettlementInfoConfirmField foreign{};
-    CThostFtdcRspInfoField ok{};
-    ok.ErrorID = 0;
-    foreign.rsp_info = ok;
-    foreign.request_id = 999;  // 不是本链的在途 id
-    session_->on_rsp_settlement_confirm(foreign);
+    // 999 不是本链的在途 id; 交易日与会话交易日一致 → 必须被接受。
+    session_->on_rsp_settlement_confirm(
+        settlement_confirm_response(999, /*error_id=*/0, kTradingDayText));
 
-    EXPECT_EQ(session_->state(), TdState::Confirming)
-        << "a foreign request id must not advance the chain";
-    EXPECT_TRUE(notifications_.empty()) << "a foreign request id must not notify";
-    // 关键的一条: 被丢弃的响应绝不能顺手把本链的看门狗撤掉 —— 否则会话留在 Confirming
-    // 却再无任何回调, 正是本票要消灭的静默卡死形态 (cancel 若排在守卫之前就会发生)。
-    EXPECT_FALSE(timer_queue_.empty())
-        << "a dropped response must leave the watchdog armed for the real one";
-    EXPECT_LE(timer_queue_.next_timeout(), kSettlementConfirmTimeout);
+    EXPECT_EQ(session_->state(), TdState::LoadingInstruments)
+        << "a foreign request id with matching generation/trading day must be accepted";
+    EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_TRUE(notifications_.empty()) << "success must not notify";
+    EXPECT_GT(instrument_request_id, 0)
+        << "the accepted response must continue into instruments loading";
 }
 
 TEST_F(TdPositionLifecycleTest, NotifyThrowIsCaughtAndStateStillTransfers) {
     // AC7 后半: notify_ 抛异常必须被 catch (不逃逸到 TdApi 主循环), 且状态照常转移.
     // 用独立的会抛 notify 的会话 —— 本 fixture 的 notifications_ 不可抛.
+    // #790: 超时路径不再通知 (两次超时 = 继续登录), 因此用**发送被拒**出口触发通知,
+    // 该出口仍经 notify_settlement_confirm_failed → 弹窗 → notify_ 抛异常。
     auto throwing = std::make_unique<AccountSession>(
         "acc_throw", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
         /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
         [](DzNotifyLevel, const std::string&, bool) { throw std::runtime_error("notify boom"); });
     throwing->set_trading_day(kDay);
     throwing->set_settlement_send_hook(
-        [](CThostFtdcSettlementInfoConfirmField&, int) { return 0; });
+        [](CThostFtdcSettlementInfoConfirmField&, int) { return -1; });
     throwing->advance_login_chain_for_test(TdState::LoggedIn);
-    throwing->request_settlement_confirm_for_test();
-    ASSERT_EQ(throwing->state(), TdState::Confirming);
 
-    EXPECT_NO_THROW(throwing->expire_settlement_confirm_timeout_for_test())
+    EXPECT_NO_THROW(throwing->request_settlement_confirm_for_test())
         << "a throwing notify callback must not escape into the main loop";
     EXPECT_EQ(throwing->state(), TdState::SettlementConfirmFailed)
         << "the state must still transfer even when the notification path throws";
+    EXPECT_FALSE(throwing->state_machine().status().settlement_unconfirmed)
+        << "a rejected send is a failure, not the unconfirmed degradation";
 }
 
 // ============================================================================
@@ -2063,7 +2538,7 @@ TEST_F(TdPositionLifecycleTest, AuthTimeoutStopsAtAuthFailedAndNotifies) {
 TEST_F(TdPositionLifecycleTest, AuthTimeoutThroughRealTimerQueueFiresTheQueuedCallback) {
     // 上一条走 expire_*_for_test (注入收口)。这一条钉**真回调**: 排进 TimerQueue 的
     // lambda 本身是否是空壳, 只有真 tick 才验证得了 (docs/unit-test-standard.md §1.1)。
-    // 做法与 WatchdogFiresThroughTimerQueueOnRealDeadline 一致: 把超时缩到 0 再 tick。
+    // 做法与 WatchdogFiresTwiceThroughRealTimerQueue 一致: 把超时缩到 0 再 tick。
     session_->set_auth_send_hook([](CThostFtdcReqAuthenticateField&, int) { return 0; });
     session_->set_auth_timeout_for_test(std::chrono::seconds(0));
     session_->advance_login_chain_for_test(TdState::Connected);

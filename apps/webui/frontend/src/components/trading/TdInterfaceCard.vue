@@ -628,6 +628,15 @@ function loginTimeText(row: TdAccountRow): string {
                   :title="lastErrorTitle(row.lastError)"
                   :data-test="`td-last-error-${row.account_id}`"
                 >{{ lastErrorText(row.lastError) }}</div>
+                <!-- #790：本会话「结算单未确认」降级标记（契约 td-status §2.1/§2.4）——两次
+                     结算确认尝试均无响应后继续登录链。与「上次失败」独立成行：前者是当前会话
+                     的降级（会话仍在运行、下单可能被拒），后者是历史失败原因，两者可同时存在。 -->
+                <div
+                  v-if="row.settlementUnconfirmed"
+                  class="td-card__account-meta td-card__account-meta--warn"
+                  title="本次登录未收到柜台结算单确认响应，下单可能被拒；下一次登录会重新确认"
+                  :data-test="`td-settlement-unconfirmed-${row.account_id}`"
+                >结算单未确认</div>
               </td>
               <td class="td-card__mono td-card__num td-card__col-day">{{ tradingDayText(row) }}</td>
               <td class="td-card__mono td-card__num td-card__col-time">{{ loginTimeText(row) }}</td>

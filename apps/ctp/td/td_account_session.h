@@ -683,11 +683,19 @@ private:
     void req_login();
     void req_settlement_confirm();
 
+    /// 发出一次结算单确认请求 (首次 / 超时后重发, #790)。
+    ///
+    /// 与 `req_settlement_confirm()` 分开: 后者负责「进入 Confirming」的一次性收口,
+    /// 本函数只负责「第 N 次尝试」——超时重发要复用同一条发送 + 看门狗武装路径,
+    /// 否则重发路径会缺看门狗 (账户永久停在 Confirming) 或缺请求号 (响应无法归位)。
+    /// 失败出口仍唯一: 发送被拒与响应失败/超时都经 `notify_settlement_confirm_failed`。
+    void send_settlement_confirm_request();
+
     /// 推送一条状态机通知 (td 登录链失败出口的**唯一**推送实现, #493).
     ///
-    /// 三条登录链失败助手 (#407 登录 / #488 结算确认 / #488 合约加载) 原本各自逐字重复
-    /// 「取状态机转移返回值 → 判空 → 判 notify_ → 拼消息 → 调 notify_ → 两层 catch」;
-    /// 每加一条失败路径就要再拷一份。收敛到这里后, 各出口只剩「转状态 (含收定时器)
+    /// 五条登录链失败助手 (#407 登录 / #488 结算确认 / #488 合约加载 / #790 持仓查询等)
+    /// 原本各自逐字重复 「取状态机转移返回值 → 判空 → 判 notify_ → 拼消息 → 调 notify_ → 两层
+    /// catch」; 每加一条失败路径就要再拷一份。收敛到这里后, 各出口只剩「转状态 (含收定时器)
     /// + 拼消息 + 调本函数」。
     ///
     /// 两个早退对应原本各写一遍的两处判断:
@@ -794,11 +802,11 @@ private:
     /// 本进程不自动重试登录链 (#406), 不上浮就是静默停下。调用方不再各自处置状态机返回值
     /// (此前 5 个调用点全部丢弃了通知, 失败无痕)。
     ///
-    /// @param code 段内原因码 (settlement_rejected / settlement_timeout)。它与 reason 一起
-    ///   写进 last_error, 并决定通知前缀措辞。
+    /// @param code 段内原因码 (**只有** settlement_rejected; 超时不再进本出口, 见
+    ///   `on_settlement_confirm_timeout`)。它与 reason 一起写进 last_error。
     /// @param reason 失败场景 (中文, 供 last_error.message 与通知正文; 如「柜台拒绝，错误码
-    ///   3：...」/「60 秒内未收到柜台的结算单确认响应」)。柜台拒绝以外的发送被拒也归
-    ///   `settlement_rejected` (契约 td-status §2.5: 发送被拒不是柜台裁决, 但同属「被拒」)。
+    ///   3：...」)。柜台拒绝以外的发送被拒也归 `settlement_rejected`
+    ///   (契约 td-status §2.5: 发送被拒不是柜台裁决, 但同属「被拒」)。
     /// @param error_id CTP ErrorID (仅柜台拒绝响应有意义, 其余传 0)
     /// 时序: 必须先 on_settlement_confirm_failed() 转状态再通知 (与 md 一致)。异常不逃逸。
     /// 状态机拒绝转移 (此刻不在 Confirming: 已断线 / 已登出 / 看门狗已收口后又来了迟到失败)
@@ -838,8 +846,12 @@ private:
     /// 已离开 Connecting (前置已连上 / 已登出) 时忽略迟到超时。
     void on_connect_timeout();
 
-    /// 结算单确认看门狗超时收口 (#488): 生产由 TimerQueue 回调, 测试经
+    /// 结算单确认看门狗超时收口 (#488; #790 起重发一次): 生产由 TimerQueue 回调, 测试经
     /// `expire_settlement_confirm_timeout_for_test` 注入同一条路径 (不 sleep)。
+    ///
+    /// 预算内 (kSettlementConfirmMaxAttempts) → 保持 `Confirming` 并重发一次 (迟到成功响应
+    /// 仍会被接受, 不再误判成失败); 预算用尽 → `on_settlement_unconfirmed()` 置「结算单
+    /// 未确认」标记并继续登录链 (Confirming -> LoadingInstruments)。
     /// 已离开 Confirming (响应已到 / 已断线 / 已登出) 时忽略迟到超时。
     void on_settlement_confirm_timeout();
 
@@ -1054,19 +1066,29 @@ private:
     /// 发起一次基准持仓查询尝试 (首次或重试; 由 req_qry_investor_position 与重试定时器调用).
     void req_qry_investor_position_once();
     /// 一次基准持仓查询尝试失败: 预算内退避重试 (kPositionQueryMaxRetries /
-    /// kPositionQueryRetryInterval), 预算用尽则判本次登录失败 —— 停在当前进度
-    /// (LoadingInstruments)、不转 Ready、推 ERROR 通知, 且不排任何定时器 (ADR 0049 决策 3).
+    /// kPositionQueryRetryInterval), 预算用尽则判本次登录失败 —— 停在
+    /// `PositionQueryFailed` (8/10「持仓查询失败」)、写 last_error、推 ERROR 通知,
+    /// 且不排任何定时器 (ADR 0049 决策 3; 失败态见 #790).
     ///
     /// 失败判据 (ADR 0049 决策 3; 判定分散在执行侧, 本函数只统一做计数/重试/停住):
     /// - `ReqQryInvestorPosition` 返回非 0 (含 -3 流控, 同样计入预算);
-    /// - `is_last` 带 ErrorID;
-    /// - 单次尝试超时 (5 分钟);
+    /// - `is_last` 带 ErrorID 或缺少 `rsp_info`;
+    /// - 任一分片带错误 (粘滞标记, 不被后续干净分片覆盖);
+    /// - 单次尝试超时 (kPositionQueryTimeout);
     /// - 未知方向使整轮快照不可信 (等价「查询结果不可用」).
     /// 「查不到」不是失败: `is_last` 无错且零行 = 成功, 不经过本函数.
-    /// @param reason 失败原因 (仅日志用, 不是判据)
-    void on_position_query_attempt_failed(std::string_view reason);
+    /// @param code 失败原因码 (position_rejected / position_timeout)
+    /// @param message 用户可读原因 (中文; 进 last_error.message 与失败通知)
+    /// @param log_reason 英文简短原因 (仅日志; 不是判据)
+    /// @param error_id CTP ErrorID (缺 rsp_info 为 -1; 超时 / 发送被拒 / 未知方向传 0)
+    void on_position_query_attempt_failed(TdFailureCode code,
+                                          std::string message,
+                                          std::string_view log_reason,
+                                          int error_id = 0);
     /// 重试预算用尽的通知 (ERROR + popup=true; 文案见 position_query_failed_message).
-    void notify_position_query_failed();
+    void notify_position_query_failed(TdFailureCode code,
+                                      const std::string& reason,
+                                      int error_id = 0);
     /// 发起资金查询 (登录收尾阶段二; 只在持仓查询成功后发起).
     void req_qry_trading_account();
     /// 持仓查询成功 + 资金查询完结后的统一收尾:
@@ -1280,6 +1302,13 @@ private:
     /// 本轮持仓查询出现过读不懂的方向: 整轮快照不可信, is_last 时按查询失败处置
     /// (不改表、保留上次已知快照).
     bool position_query_unknown_direction_ = false;
+    /// 本轮持仓查询收到过柜台错误或缺少 `rsp_info` 的分片 (#790): 任一分片命中即置,
+    /// 后续干净分片**不得覆盖** —— 错误已经发生, 整轮结果的可用性已不可信。
+    bool position_query_error_sticky_ = false;
+    /// 粘滞错误的 CTP ErrorID (-1 = 缺 `rsp_info`, 0 = 非柜台错误响应的其它来源)。
+    int position_query_error_id_ = 0;
+    /// 粘滞错误的中文原因 (进 last_error.message 与失败通知; 英文日志原因另传)。
+    std::string position_query_error_message_;
     /// 登录收尾状态机 (spec §4.2): 持仓查询成功 + 资金查询完结才可收尾;
     /// 持仓查询重试耗尽 → 失败终态, 不转 Ready (ADR 0049 决策 3).
     LoginFinalizer finalizer_;
@@ -1386,8 +1415,20 @@ private:
     std::chrono::seconds instruments_load_timeout_ = std::chrono::minutes(5);
     /// 资金查询看门狗时长（生产 = 5 分钟；测试可缩短）。
     std::chrono::seconds trading_account_query_timeout_ = std::chrono::minutes(5);
-    /// 结算单确认在途 request id（0 = 未在途）。响应侧校验它, 丢弃旧链接的迟到响应。
+    /// 结算单确认在途 request id（0 = 未在途）。用途: OnRspError 归位 (#790) 与在途判定。
+    ///
+    /// **不再**用作响应接受判据 (#790): 超时重发会换号、失败出口会清零, 迟到成功响应
+    /// 必然对不上 —— 接受判据改为「会话代际 + 同一会话交易日」, 见
+    /// `judge_settlement_confirm_response`。
     int settlement_confirm_request_id_ = 0;
+    /// 本次登录已发出的结算确认尝试次数 (#790; 0 = 尚未发送; 上限 kSettlementConfirmMaxAttempts)。
+    int settlement_confirm_attempts_ = 0;
+    /// 结算确认发送时的会话代际快照 (#790): 响应接受判据「同一会话」的一半 (纵深防御)。
+    ///
+    /// 生产上进入 `Confirming` 必经 `req_settlement_confirm()`, 它每次都刷新本快照 —— 因此在
+    /// 等待窗口内本判据恒成立; 真正挡住旧响应的是「状态仍是 Confirming」+ 交易日 + 在途号。
+    /// 保留本字段让「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
+    uint64_t settlement_confirm_generation_ = 0;
 
     // === 登录收尾：结算单查询 (#739) ===
     /// 结算单查询看门狗时长（生产 = kSettlementQueryTimeout；测试可缩短）。

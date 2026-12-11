@@ -199,12 +199,28 @@ function fundRow(wrapper: Awaited<ReturnType<typeof mountDashboard>>, accountId:
 function seedTdAccountStatus(
   accountId: string,
   progress: { min: number; max: number; current: number; desc?: string },
+  options: { settlementUnconfirmed?: boolean } = {},
 ): void {
   vi.mocked(tdApi.listAccounts).mockResolvedValue({
     available: true,
     accounts: [{ account_id: accountId, account_name: '', gateway: 'dztd_ctp', enabled: true }],
   })
   useProgressStore().applyProgress(accountId, progress)
+  // #790：状态帧是「结算单未确认」标记的唯一来源（契约 td-status §2.1/§2.4）——先写状态镜像，
+  // 行派生 settlementUnconfirmed 后资金行状态列才拿得到它。
+  useTdAccountsStore().applyTdStatus(accountId, {
+    account_id: accountId,
+    state: 'Ready',
+    date: '',
+    login_time: '',
+    progress_desc: '',
+    progress_min: progress.min,
+    progress_max: progress.max,
+    progress_current: progress.current,
+    settlement_unconfirmed: options.settlementUnconfirmed ?? false,
+    last_error: null,
+    ext: {},
+  })
 }
 
 describe('DashboardView', () => {
@@ -1001,7 +1017,7 @@ describe('DashboardView', () => {
     w.unmount()
   })
 
-  it('资金行失败态（四个登录链失败态）显示 ds-status--failed，不把失败说成「未登录」', async () => {
+  it('资金行失败态（五个登录链失败态）显示 ds-status--failed，不把失败说成「未登录」', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
       [account({ account_id: 'acc_a' })],
       { online_accounts: [] }))
@@ -1009,7 +1025,7 @@ describe('DashboardView', () => {
       available: true,
       accounts: [{ account_id: 'acc_a', account_name: '', gateway: 'dztd_ctp', enabled: true }],
     })
-    // 失败态停在中间值（ADR 0059）：进度数值只会说「进行中」，失败结论来自细状态（四个失败态）
+    // 失败态停在中间值（ADR 0059）：进度数值只会说「进行中」，失败结论来自细状态（五个失败态）
     useTdAccountsStore().applyTdStatus('acc_a', {
       account_id: 'acc_a',
       state: 'LoginFailed',
@@ -1020,6 +1036,7 @@ describe('DashboardView', () => {
       progress_max: 10,
       progress_current: 5,
       last_error: { code: 'login_rejected', message: '', error_id: 3, timestamp: 1_700_000_000 },
+      settlement_unconfirmed: false,
       ext: {},
     })
     useProgressStore().applyProgress('acc_a', { min: 0, max: 10, current: 5, desc: '登录失败' })
@@ -1029,6 +1046,41 @@ describe('DashboardView', () => {
     const status = fundRow(w, 'acc_a').find('[data-test="fund-status"]')
     expect(status.classes()).toContain('ds-status--failed')
     expect(status.find('.ds-status__text').text()).toBe('失败')
+
+    w.unmount()
+  })
+
+  it('资金行状态列显示「结算单未确认」降级标记（#790）', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+      [account({ account_id: 'acc_a' })],
+      { online_accounts: ['acc_a'] }))
+    seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 10 }, { settlementUnconfirmed: true })
+
+    const w = await mountDashboard()
+
+    const cell = fundRow(w, 'acc_a').findAll('td')[1]
+    const marker = cell.find('[data-test="fund-settlement-unconfirmed"]')
+    expect(marker.exists()).toBe(true)
+    expect(marker.text()).toBe('结算单未确认')
+    // 降级标记与登录态独立：会话仍是「已登录」，只是下单可能被柜台拒绝
+    const status = cell.find('[data-test="fund-status"]')
+    expect(status.classes()).toContain('ds-status--done')
+    expect(status.find('.ds-status__text').text()).toBe('已登录')
+
+    w.unmount()
+  })
+
+  it('结算单未确认标记为 false 时资金行不显示（不伪造降级）', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(fundListResponse(
+      [account({ account_id: 'acc_a' })],
+      { online_accounts: ['acc_a'] }))
+    seedTdAccountStatus('acc_a', { min: 0, max: 10, current: 10 }, { settlementUnconfirmed: false })
+
+    const w = await mountDashboard()
+
+    const row = fundRow(w, 'acc_a')
+    expect(row.find('[data-test="fund-settlement-unconfirmed"]').exists()).toBe(false)
+    expect(row.text()).not.toContain('结算单未确认')
 
     w.unmount()
   })
