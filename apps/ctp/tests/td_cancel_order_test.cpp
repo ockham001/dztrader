@@ -177,7 +177,8 @@ protected:
                           const nlohmann::json& extra_ext = nlohmann::json::object(),
                           int8_t status = DZ_ORDER_NOT_TRADED,
                           int32_t volume = 1,
-                          const char* strategy_id = "strat1") {
+                          const char* strategy_id = "strat1",
+                          int32_t volume_traded = 0) {
         SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
         db.exec("PRAGMA busy_timeout=5000");
         nlohmann::json ext = extra_ext;
@@ -199,8 +200,8 @@ protected:
         s.bind(7, static_cast<int>(DZ_DIRECTION_LONG));
         s.bind(8, static_cast<int>(status));
         s.bind(9, volume);
-        s.bind(10, 0);         // volume_traded
-        s.bind(11, order_id);  // seq
+        s.bind(10, volume_traded);  // #810: 重放去重比 volume_traded, 建模已部分成交的行要用
+        s.bind(11, order_id);       // seq
         s.bind(12, "dztd_test");
         s.bind(13, ext.dump());
         s.exec();
@@ -315,6 +316,28 @@ protected:
         std::strcpy(f.order.InsertTime, "09:30:45");
         std::strcpy(f.order.UpdateTime, "09:30:45");
         f.account_id = "acc1";
+        return f;
+    }
+
+    /// 带**成交进度 / 柜台状态 / 限价**的委托回报变体（#810 用例专用；其余字段同上）。
+    ///
+    /// 为什么必须在测试类内加它：`make_rtn_order` 固定 `VolumeTraded=0` +
+    /// `NoTradeQueueing`，两会话的落库基准因此**完全相等**；而重放去重的判据是
+    /// `same_order_fields` = `{update_time, volume_traded, volume_canceled, status}` ——
+    /// 基准相等时「跨会话认错 order_id」在去重面看不出来（错配到另一条同值基准上仍然
+    /// kSkip）。让两条基准在这组字段上不等，错配才会表现为「字段不等 → kForward」，
+    /// 用例才具备证伪能力。
+    static OnRtnOrderField make_rtn_order_with_progress(const char* order_ref,
+                                                        const char* order_sys_id,
+                                                        int32_t front_id,
+                                                        int32_t session_id,
+                                                        double limit_price,
+                                                        int32_t volume_traded,
+                                                        char ctp_order_status) {
+        OnRtnOrderField f = make_rtn_order(order_ref, order_sys_id, front_id, session_id);
+        f.order.LimitPrice = limit_price;
+        f.order.VolumeTraded = volume_traded;
+        f.order.OrderStatus = ctp_order_status;
         return f;
     }
 };
@@ -1075,6 +1098,130 @@ TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttr
     ASSERT_TRUE(q.executeStep());
     EXPECT_EQ(q.getColumn(0).getString(), DZ_STRATEGY_ID_EXTERNAL)
         << "attribution must not be rewritten by a replayed report";
+}
+
+TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
+    // **#810 的头号用例**：重启后 CTP 把**两个会话**的委托一起重放，两笔同号但不同委托。
+    //
+    // 真实数据（#803 item26，openctp TTS 两套隔离栈、同一账户 21825）：
+    // - 栈 B 在会话 (front=1, session=1234) 下了 order_ref 3/4/5，柜台 OrderSysID
+    //   4114/4115/4116，本地 order_id 1/2/3；
+    // - 栈 B 重连进入新会话 (front=1, session=5678)，号段复用又下了 order_ref 3/4，
+    //   柜台 OrderSysID 4121/4124，本地 order_id 4/5；
+    // - 重启后登录日装载把 9 条委托全读回来，CTP 随后重放全部回报。
+    //
+    // **单键映射下的后果**（本用例的证伪目标）：`order_ref=000000000003` 只留得下最后写入
+    // 的那个 order_id，于是两会话里必有一条被认成**别人的** order_id ——
+    //   ① 若认成的那条基准字段恰好相等 → 过滤器判 kSkip，真实回报被**吞掉**
+    //      （实测「replay buffered orders=9」只落 3 行）；
+    //   ② 若不等 → kForward，不推新行而是把**已有行的 order_sys_id 改错**
+    //      （撤单会撤到另一笔委托上）。
+    // 本用例把两条基准在去重对比集上做成**不相等**（不同价 / 不同成交进度 / 不同柜台状态），
+    // 因此错配一定走 ②，表现为「本会话的 OLD order_sys_id 被改成对方的」—— 断言直接读库。
+    constexpr int64_t kOrderIdA = 1;          // 会话 {1,1234} 的委托（旧会话）
+    constexpr int64_t kOrderIdB = 4;          // 会话 {1,5678} 的委托（重连后）
+    const char* const kRef = "000000000003";  // 两会话复用的同一个 OrderRef
+    const char* const kSysIdA = "    004114";
+    const char* const kSysIdB = "    004121";
+
+    // 落库形状：同一 order_ref、不同会话坐标、不同 order_id / OrderSysID / 价格 / 成交进度。
+    // 会话坐标写在 `orders.ext`（单 leg 父单不写 legs 数组，会话维度只能靠这一对恢复）。
+    insert_day_order(kOrderIdA, kRef, kSysIdA,
+                     /*extra_ext=*/
+                     {{kOrderExtUpdateTime, kReportEpoch},
+                      {kOrderLegExtFrontId, 1},
+                      {kOrderLegExtSessionId, 1234}},
+                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1, /*strategy_id=*/"strat1",
+                     /*volume_traded=*/0);
+    insert_day_order(kOrderIdB, kRef, kSysIdB,
+                     /*extra_ext=*/
+                     {{kOrderExtUpdateTime, kReportEpoch},
+                      {kOrderLegExtFrontId, 1},
+                      {kOrderLegExtSessionId, 5678}},
+                     /*status=*/DZ_ORDER_PART_TRADED, /*volume=*/1, /*strategy_id=*/"strat1",
+                     /*volume_traded=*/1);
+
+    load_day_for_restart();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2);
+
+    // Reader 从创建时刻起读：必须建在喂重放回报之前（否则「0 帧」的断言是空转）。
+    reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "cross_session_reader"));
+
+    // ① 重放**第二会话**的委托：字段与它自己的落库基准逐项相等 → 必须 kSkip。
+    //    单键映射下 ref 3 指向 order_id …，若指向 A 则这里匹配 A 的基准（状态 / 成交进度
+    //    不同）→ kForward → 下面「不推帧 / 行数不变 / 不改 order_sys_id」三条断言全红。
+    session_->on_rtn_order(make_rtn_order_with_progress(kRef, kSysIdB, 1, 5678, 3900.0, 1,
+                                                        THOST_FTDC_OST_PartTradedQueueing));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // ② 重放**第一会话**的委托：同样必须命中它自己的 order_id 并 kSkip。
+    //    这条是 #810 的关键补充 —— 光有「新单认得对」不够，旧单也必须认得对，否则
+    //    「同号只留一条」的单键实现只要碰巧把新单赢下来就能骗过前一步。
+    session_->on_rtn_order(make_rtn_order_with_progress(kRef, kSysIdA, 1, 1234, 3900.0, 0,
+                                                        THOST_FTDC_OST_NoTradeQueueing));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    // (a) 两条都在库里、没有一条被认成外部单（外部单会 generate 新 order_id 写第三行）。
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 2)
+        << "both replayed orders already exist, neither may be duplicated";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '/external'"), 0)
+        << "a replayed known order must never be re-attributed as external";
+
+    // (b) 两条叠加应为零帧：字段与各自基准相等 → 过滤器的 kSkip 分支（吞同不推不落不分配
+    //     seq）。若有一帧跑出来，说明某条回报被判成 kForward —— 要么没认对 order_id，
+    //     要么它的对比集与基准不等（错配的直接证据）。
+    int order_frames = 0;
+    for (const auto& frame : dztrader::test::read_frames(*reader_)) {
+        if (shm::FrameView{frame.get()}.type() == DZ_FRAME_ORDER_REPORT) {
+            ++order_frames;
+        }
+    }
+    EXPECT_EQ(order_frames, 0)
+        << "both replays equal their own persisted baseline: neither may be re-forwarded";
+
+    // (c) **错配的直接观测面**：每条委托的 OrderSysID 必须还是它自己的那个。
+    //     单键映射下有一笔会被写成对方的 OrderSysID（撤单按 OrderSysID 定位，错配 = 撤错单），
+    //     这一条与帧数无关，是「基准恰好相等、被 kSkip 掩盖」时唯一还看得见的证据。
+    {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        // 三个判据都在 `orders.ext`（柜台差异不进列，ADR 0041 §1）：OrderSysID 走既有单值键
+        // `order_sys_id`，#810 新增的会话坐标走 `front_id` / `session_id`。
+        SQLite::Statement q(
+            db,
+            "SELECT json_extract(ext, '$.order_sys_id'), json_extract(ext, '$.front_id'),"
+            " json_extract(ext, '$.session_id') FROM orders WHERE order_id = ?");
+        struct Expect {
+            int64_t order_id;
+            const char* sys_id;
+            int64_t front_id;
+            int64_t session_id;
+        };
+        for (const Expect& e :
+             {Expect{kOrderIdA, kSysIdA, 1, 1234}, Expect{kOrderIdB, kSysIdB, 1, 5678}}) {
+            SCOPED_TRACE(std::format("order_id={}", e.order_id));
+            q.bind(1, e.order_id);
+            ASSERT_TRUE(q.executeStep());
+            EXPECT_EQ(q.getColumn(0).getString(), std::string(e.sys_id))
+                << "a cross-session match that picks the wrong order_id rewrites this key";
+            EXPECT_EQ(q.getColumn(1).getInt64(), e.front_id)
+                << "the persisted session coordinate must not be overwritten by a peer session";
+            EXPECT_EQ(q.getColumn(2).getInt64(), e.session_id);
+            q.reset();
+            q.clearBindings();
+        }
+    }
+
+    // (d) 映射仍完好：两笔各按方式 A 发一次撤单，且撤的是各自的 OrderSysID。
+    sent_.clear();
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(kOrderIdA));
+    ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(kOrderIdB));
+    ASSERT_EQ(sent_.size(), 2u) << "one leg per parent, both dispatched";
+    EXPECT_STREQ(sent_[0].field.OrderSysID, kSysIdA);
+    EXPECT_STREQ(sent_[1].field.OrderSysID, kSysIdB)
+        << "each order must be cancelled through its own counter id, not its peer's";
 }
 
 }  // namespace

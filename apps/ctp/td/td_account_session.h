@@ -1206,6 +1206,13 @@ private:
     /// 柜台回报未到」的委托; 已回报的委托优先走方式 A（OrderSysID + ExchangeID）.
     int32_t session_front_id_ = 0;
     int32_t session_session_id_ = 0;
+    /// 本会话坐标（#810）：`OrderRefMap` 的键必须带会话维度，否则跨会话同 `OrderRef`
+    /// 互相覆盖。登录响应到达前两维为 0（= 会话未知档），登记与旧行为等价。
+    /// 派生一次而不是每处各拼一遍，避免「发单登记用一套、回报查询用另一套」的漂移。
+    [[nodiscard]] OrderRefMap::SessionKey session_key() const noexcept {
+        return OrderRefMap::SessionKey{.front_id = session_front_id_,
+                                       .session_id = session_session_id_};
+    }
     /// 撤单请求的报单操作引用 (`OrderActionRef`): 会话内递增, 与 order_ref_ / request_id_ 同形态.
     /// CTP 必填且要求递增; 它标识「这一次撤单操作」, 与要撤的那笔委托的 OrderRef 无关.
     int32_t order_action_ref_ = 0;

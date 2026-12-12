@@ -144,6 +144,142 @@ TEST(OrderRefMapTest, Clear) {
 }
 
 // ============================================================================
+// 会话键 (#810): CTP 的 OrderRef 唯一性作用域是 **(FrontID, SessionID)**
+//
+// 同一个 OrderRef 在两个会话里是**两笔不同委托**：`MaxOrderRef` 是按会话给的（openctp
+// TTS 实测返回 "1"），同账户重登 / 两套栈并存都会复用号段，因此这不是理论风险。
+// 只按 OrderRef 建键时 `unordered_map` 后写赢，两个会话被压成一条 —— 重放时新单被认成
+// 旧 order_id 后被过滤器当重复重放 `kSkip` **吞掉**（#803 item26 实测 orders=9 只落 3 行），
+// 或旧单被认成新 order_id 致 order_sys_id 错配（撤单会撤错单）。
+// 本组用例的共同性质：**删掉会话维度后每一条断言都会变红**，不是「换个写法也过」。
+// ============================================================================
+
+TEST(OrderRefMapTest, SameOrderRefDifferentSessionsDoNotOverwrite) {
+    // 核心 AC：两会话的同号登记必须各占一条，后写不得覆盖先写。
+    OrderRefMap m;
+    const OrderRefMap::SessionKey session_a{.front_id = 1, .session_id = 1234};
+    const OrderRefMap::SessionKey session_b{.front_id = 1, .session_id = 5678};
+    m.insert_by_order_ref(session_a, "1", 100);
+    m.insert_by_order_ref(session_b, "1", 200);
+
+    const DzOrderId* from_a = m.find_by_order_ref(session_a, "1");
+    ASSERT_NE(from_a, nullptr) << "session A's entry must survive session B's insert";
+    EXPECT_EQ(*from_a, 100);
+    const DzOrderId* from_b = m.find_by_order_ref(session_b, "1");
+    ASSERT_NE(from_b, nullptr) << "session B's entry must be reachable on its own";
+    EXPECT_EQ(*from_b, 200)
+        << "a single-key map returns 100 here: the second insert overwrote the first";
+    // 按 (会话, OrderRef) 计：退化成单键时这里是 1，且上面两条断言必有一条红。
+    EXPECT_EQ(m.size(), 2u);
+}
+
+TEST(OrderRefMapTest, ExactSessionBeatsSessionUnknownFallback) {
+    // 解析顺序的唯一实现是 `resolve_by_order_ref`：**精确档先，会话未知档后**。
+    // 会话未知档只为「登录日装载从历史行重建的旧单」存在（历史行没有会话坐标，#553）——
+    // 顺序反过来，新会话的同号委托就会被装载出来的旧单抢走，正是 #810 要消的错。
+    OrderRefMap m;
+    const OrderRefMap::SessionKey exact{.front_id = 1, .session_id = 1234};
+    m.insert_by_order_ref(exact, "2", 100);
+    m.insert_by_order_ref("2", 999);  // 单参重载 = 两维皆 0 的会话未知档
+
+    const DzOrderId* hit = m.find_by_order_ref(exact, "2");
+    ASSERT_NE(hit, nullptr);
+    EXPECT_EQ(*hit, 100) << "the exact session entry must win over the unknown-session one";
+
+    // 别的会话没有自己的条目 → 回落到未知档。这就是重启后 CTP 重放旧委托仍能命中原
+    // order_id 的路径（#553 能力不得退化）。
+    const DzOrderId* fallback =
+        m.find_by_order_ref(OrderRefMap::SessionKey{.front_id = 9, .session_id = 9999}, "2");
+    ASSERT_NE(fallback, nullptr) << "an unrelated session must still reach the wildcard entry";
+    EXPECT_EQ(*fallback, 999);
+
+    // 无会话重载**只**查未知档（历史路径）：它看不到精确档的条目，否则「有没有会话坐标」
+    // 这条区分就白设了。
+    const DzOrderId* by_ref_only = m.find_by_order_ref("2");
+    ASSERT_NE(by_ref_only, nullptr);
+    EXPECT_EQ(*by_ref_only, 999) << "the session-less overload must not see exact-session entries";
+    // 精确档与未知档是两个键，互不覆盖 —— 单键实现下 size() 恒为 1。
+    EXPECT_EQ(m.size(), 2u);
+}
+
+TEST(OrderRefMapTest, CrossSessionReplayHitsItsOwnOrderId) {
+    // #803 item26 的真实数据形状（openctp TTS，账户 21825，两套隔离栈）：
+    // - 会话 {1,1234}：order_ref 3/4/5 → order_id 1/2/3（柜台 OrderSysID 4114/4115/4116）；
+    // - 重连后新会话 {1,5678}：号段复用 order_ref 3/4 → order_id 4/5（OrderSysID 4121/4124）。
+    // 单值键下 ref 3 只留得下最后写入的 order_id 4，两会话的回放共用同一条映射：新单被认成
+    // 旧 order_id 后被过滤器当重复 kSkip 吞掉 —— 实测「replay buffered orders=9」只落 3 行。
+    OrderRefMap m;
+    const OrderRefMap::SessionKey session_a{.front_id = 1, .session_id = 1234};
+    const OrderRefMap::SessionKey session_b{.front_id = 1, .session_id = 5678};
+    m.insert_by_order_ref(session_a, "3", 1);
+    m.insert_by_order_ref(session_a, "4", 2);
+    m.insert_by_order_ref(session_a, "5", 3);
+    m.insert_by_order_ref(session_b, "3", 4);
+    m.insert_by_order_ref(session_b, "4", 5);
+
+    // 每个会话按**自己的**坐标查回自己的 order_id：这是回报识别的判据，错一条就是错配单。
+    struct Case {
+        OrderRefMap::SessionKey session;
+        const char* ref;
+        DzOrderId want;
+    };
+    const Case cases[] = {
+        {session_a, "000000000003", 1}, {session_a, "000000000004", 2},
+        {session_a, "000000000005", 3}, {session_b, "000000000003", 4},
+        {session_b, "000000000004", 5},
+    };
+    for (const Case& c : cases) {
+        SCOPED_TRACE(
+            std::format("session={}/{} ref={}", c.session.front_id, c.session.session_id, c.ref));
+        const DzOrderId* got = m.find_by_order_ref(c.session, c.ref);
+        ASSERT_NE(got, nullptr) << "every session keeps its own ref " << c.ref;
+        EXPECT_EQ(*got, c.want);
+    }
+
+    // 旧的全局键必须不复存在：无会话重载只查「会话未知」档，本用例一条也没往那一档写，
+    // 因此同一个 ref 必须查不到 —— 「旧单被同号新单冒名」的通道已被关掉。
+    EXPECT_EQ(m.find_by_order_ref("000000000003"), nullptr)
+        << "the pre-#810 global (session-less) key must no longer resolve";
+    EXPECT_EQ(m.find_by_order_ref("3"), nullptr)
+        << "normalization must not reopen that path (short form = same key)";
+    // 5 条 (会话, OrderRef) 对；单键实现下只剩 3 条。
+    EXPECT_EQ(m.size(), 5u);
+
+    // 歧义不猜：ref 3 在两个会话各有一个不同 order_id → 唯一性判据返回 nullptr。
+    // 消费方（无会话字段的成交回报）据此回落 OrderSysID 索引，而不是随便挑一个。
+    EXPECT_EQ(m.find_by_order_ref_unique("000000000003"), nullptr)
+        << "two distinct order_ids for one ref is ambiguous, never pick one";
+    // ref 5 只在会话 A 出现 → 唯一候选可以命中。
+    const DzOrderId* unique = m.find_by_order_ref_unique("000000000005");
+    ASSERT_NE(unique, nullptr);
+    EXPECT_EQ(*unique, 3);
+}
+
+TEST(OrderRefMapTest, EraseByOrderRefRemovesAllSessions) {
+    // 发单失败回滚语义：此刻只知道 OrderRef，**不知道柜台最终把它归到哪个会话**（登录响应
+    // 之前登记时两维还是 0）。只删某一个会话会留下另一条，让这笔实际上没发出去的单被后续
+    // 重放认成真实委托。
+    OrderRefMap m;
+    const OrderRefMap::SessionKey session_a{.front_id = 1, .session_id = 1234};
+    const OrderRefMap::SessionKey session_b{.front_id = 1, .session_id = 5678};
+    m.insert_by_order_ref(session_a, "7", 100);
+    m.insert_by_order_ref(session_b, "7", 200);
+    m.insert_by_order_ref(session_a, "8", 300);  // 相邻 ref，不得被连带删除
+    ASSERT_EQ(m.size(), 3u);
+
+    m.erase_by_order_ref("7");  // 单参重载 = 全部会话
+
+    EXPECT_EQ(m.size(), 1u) << "both sessions' entries for ref 7 must be gone";
+    EXPECT_EQ(m.find_by_order_ref(session_a, "7"), nullptr);
+    EXPECT_EQ(m.find_by_order_ref(session_b, "7"), nullptr);
+    EXPECT_EQ(m.find_by_order_ref("7"), nullptr);
+    // 判据是「归一化后 order_ref 相等」而不是前缀匹配：ref 8 必须原样留着。
+    const DzOrderId* other = m.find_by_order_ref(session_a, "8");
+    ASSERT_NE(other, nullptr) << "erasing ref 7 must not touch ref 8";
+    EXPECT_EQ(*other, 300);
+}
+
+// ============================================================================
 // strategy_id 映射 (DzOrderId -> 裸策略名, 回报回填用)
 // ============================================================================
 

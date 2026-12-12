@@ -1268,8 +1268,24 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         //    必须先于过滤器 check (过滤器按 order_id 定位基准). 重启后本地单能命中本映射, 靠的是
         //    登录日装载从当日委托行重建 (rebuild_order_mappings, #553); 命中后过滤器同样按
         //    order_id 找到基准行 → kSkip 吞掉重复重放.
-        // OrderRef 在映射表中 = 本地发出, 否则外部订单
-        const DzOrderId* local = order_ref_map_.find_by_order_ref(f.order.OrderRef);
+        //
+        //  **键必须带会话维度（#810）**：CTP 的 `OrderRef` 唯一性作用域是 (FrontID, SessionID)。
+        //  回报自带这两个字段，用它们构成精确键查表 —— 同账户两套栈各自从 order_ref=2 起号时，
+        //  同一个 `OrderRef` 在两会话是两笔委托；只按 OrderRef 查会让后写覆盖先写，新单被认成
+        //  旧 order_id 后被过滤器当重复重放 `kSkip` **吞掉**（#803 item26 实测 orders=9 只落 3
+        //  行）， 或旧单被认成新 order_id 致 `order_sys_id` 错配（撤单撤错单）。 查表顺序：精确会话
+        //  → 会话未知通配（重启后由装载重建的旧单正是通配档）。
+        //  **回报没带会话坐标时按本会话处理**：`OnRtnOrder` 的 `FrontID`/`SessionID` 正常
+        //  有值，但柜台早期回报可能留 0（撤单定位处同样有这条防御）。此刻无法用回报字段
+        //  区分会话，而「刚发出去、回报正回来」的委托必然属于**本会话** —— 用本会话键去查，
+        //  否则它会被判成外部单、白拿一个新 `order_id`。旧会话的重放不受影响：那些回报自带
+        //  旧会话坐标（非 0），走的是下面的精确档。
+        const OrderRefMap::SessionKey report_session =
+            (f.order.FrontID == 0 && f.order.SessionID == 0)
+                ? session_key()
+                : OrderRefMap::SessionKey{.front_id = f.order.FrontID,
+                                          .session_id = f.order.SessionID};
+        const DzOrderId* local = order_ref_map_.find_by_order_ref(report_session, f.order.OrderRef);
         // C4: 撤单定位字段按回报原样（OrderSysID 只有回报才有；front_id/session_id 也以回报
         // 为准——方式 B 兜底用，回报未到时 place_order 登记的是登录响应的会话值）。
         // #788: 本地单与外部单**共用这一份**回报字段：能力只看有没有定位信息，不看来源。
@@ -1289,6 +1305,9 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             // C4: 收到 CTP 回报后按回报原样覆盖撤单定位字段 —— 拿到 OrderSysID 后撤单即可走
             // 方式 A (与会话无关); 早期回报缺字段时 update 只覆盖非空值, 不擦掉已登记的有效值.
             order_ref_map_.update_cancel_context(*local, from_report);
+            // #810: 建立 OrderSysID -> order_id 索引。成交回报没有会话字段（见 on_rtn_trade），
+            // 靠它才能跨会话认回同一笔委托；遗漏会让旧会话在飞委托的成交被当成外部单。
+            order_ref_map_.insert_order_sys_id(f.order.OrderSysID, *local);
         } else {
             rpt.base.order_id = order_id_meta_.generate();
             // 外部单（映射未命中 = 不是本平台发出的单）：映射里没有策略归属，归属字段写
@@ -1299,7 +1318,10 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             if (rpt.base.strategy_id[0] == '\0') {
                 copy_string(rpt.base.strategy_id, DZ_STRATEGY_ID_EXTERNAL, true);
             }
-            order_ref_map_.insert_by_order_ref(f.order.OrderRef, rpt.base.order_id);
+            // #810: 按**回报自带的会话坐标**登记 —— 外部单同样可能跨会话复用同一 OrderRef
+            // （#803 item26 的两套栈都是「外部单」视角看到的旧单），会话维度这里同样必须带上，
+            // 否则新会话的同号外部单会覆盖旧会话的条目，反过来把重放吞掉。
+            order_ref_map_.insert_by_order_ref(report_session, f.order.OrderRef, rpt.base.order_id);
             // #788: 外部单的首条回报与本地单走**同一条**定位登记路径 —— 把回报里的定位字段
             // 写成该父单 leg 的 CancelContext（OrderRef 为空时没有 leg 身份，不登记）。此后它可撤
             // （单笔 / 批量），能力只看定位信息、不看来源。后续回报会命中上面分支，经
@@ -1310,6 +1332,8 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
             if (f.order.OrderRef[0] != '\0') {
                 order_ref_map_.insert_cancel_context(rpt.base.order_id, from_report);
             }
+            // #810: 外部单同样建 OrderSysID 索引 —— 它的成交回报也没有会话字段。
+            order_ref_map_.insert_order_sys_id(f.order.OrderSysID, rpt.base.order_id);
         }
         // 父单开平语义（#580 / ADR 0069 Consequences）：CTP 回报只带**这个 leg** 的真实开平
         // （`CombOffsetFlag`），而策略侧看到的是一条父单。父单必须保留用户当初传入的 `AUTO`，
@@ -1459,7 +1483,18 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
         report_unknown_enums(unknown);
 
         // 通过 OrderRef 反查 DzOrderId, 填到 base.order_id
-        const DzOrderId* local = order_ref_map_.find_by_order_ref(f.trade.OrderRef);
+        //
+        // #810: `CThostFtdcTradeField` **没有** FrontID / SessionID，无法用会话键定位。
+        // 改按会话建键后不能只靠 OrderRef —— 盘内重连前发出、仍在飞的委托，其成交回报
+        // 用的是旧会话的 OrderRef 号段，会话键查不到就会被判成外部单（挂新 order_id、
+        // 归属写 `/external`）。因此这里先用**跨会话唯一的 `OrderSysID`** 定位，回落
+        // OrderRef（外部单 / 柜台尚未给 OrderSysID 的早期成交走它）。
+        const DzOrderId* local = order_ref_map_.find_by_order_sys_id(f.trade.OrderSysID);
+        if (local == nullptr) {
+            // 无 OrderSysID（柜台还没给编号）或外部单：按 OrderRef 跨会话唯一性反查。
+            // 两会话各有一个不同 order_id 时返回 nullptr（有歧义不猜），落外部单路径。
+            local = order_ref_map_.find_by_order_ref_unique(f.trade.OrderRef);
+        }
         const std::string* strategy = nullptr;
         if (local != nullptr) {
             rpt.base.order_id = *local;
@@ -1788,8 +1823,13 @@ void AccountSession::place_order(const DzOrderReq& req) {
 
         // 映射表登记: order_ref -> DzOrderId (发单前登记, 防止 OnRtnOrder 先到)
         // C1: OrderRefMap 内部归一化为 12 位补零格式, 与 CTP 回传格式一致
+        //
+        // #810: 带上**本会话**的会话坐标。CTP 的 `OrderRef` 唯一性作用域是
+        // (FrontID, SessionID)，本进程内盘内重连会换一套会话号且号段可能复用（`MaxOrderRef`
+        // 按会话给），不带会话维度就会与上一会话的同号委托互相覆盖。
+        // 登录响应尚未到达时 `session_*_` 仍为 0 → 落「会话未知」档，与旧行为等价。
         std::string order_ref_str = std::to_string(order_ref_);
-        order_ref_map_.insert_by_order_ref(order_ref_str, req.order_id);
+        order_ref_map_.insert_by_order_ref(session_key(), order_ref_str, req.order_id);
         // 回报回填: DzOrderId -> strategy_id (on_rtn_order/on_rtn_trade 回填用)
         order_ref_map_.insert_strategy(req.order_id, req.strategy_id);
         // 父单开平语义（#580 / ADR 0069 Consequences）：回报里 leg 的真实开平是 td 内部事实，
@@ -1906,8 +1946,8 @@ void AccountSession::place_order(const DzOrderReq& req) {
                                  .order_sys_id = {},
                                  .exchange_id = it->second.exchange_id,
                                  .instrument_id = req.instrument_id,
-                                 .front_id = session_front_id_,
-                                 .session_id = session_session_id_};
+                                 .front_id = session_key().front_id,
+                                 .session_id = session_key().session_id};
         order_ref_map_.insert_cancel_context(req.order_id, cancel_ctx);
 
         SPDLOG_INFO(
@@ -3914,8 +3954,12 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
             return;
         }
 
-        // 查 OrderRefMap 找 order_id
-        const DzOrderId* local = order_ref_map_.find_by_order_ref(f.input_order->OrderRef);
+        // 查 OrderRefMap 找 order_id。
+        // #810: `CThostFtdcInputOrderField` 没有 FrontID / SessionID，回报侧用不了会话键 ——
+        // 被拒的必然是**本会话刚发出**的单，因此按本会话坐标查（发单时登记的正是这一档）；
+        // 查不到再回落会话未知档（发单登记发生在登录响应之前 / 历史路径）。
+        const DzOrderId* local =
+            order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
         if (local == nullptr) {
             SPDLOG_WARN(
                 "td rsp order insert error, order_ref not found | account={} order_ref={} "
@@ -4055,7 +4099,9 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
             return;
         }
 
-        const DzOrderId* local = order_ref_map_.find_by_order_ref(f.input_order->OrderRef);
+        // #810: 同上（`CThostFtdcInputOrderField` 无会话字段，按本会话坐标查）。
+        const DzOrderId* local =
+            order_ref_map_.find_by_order_ref(session_key(), f.input_order->OrderRef);
         if (local == nullptr) {
             SPDLOG_WARN(
                 "td err rtn order insert, order_ref not found | account={} order_ref={} "

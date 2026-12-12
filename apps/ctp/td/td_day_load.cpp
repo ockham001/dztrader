@@ -95,6 +95,15 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
             it != ext.end() && it->is_number_integer()) {
             record.leg_position_effect = static_cast<int8_t>(it->get<int>());
         }
+        // #810: 主 leg 的柜台会话坐标（写端 0 不写键 → 缺失即「会话未知」，取零初始化值）。
+        if (const auto it = ext.find(kOrderLegExtFrontId);
+            it != ext.end() && it->is_number_integer()) {
+            record.front_id = it->get<int32_t>();
+        }
+        if (const auto it = ext.find(kOrderLegExtSessionId);
+            it != ext.end() && it->is_number_integer()) {
+            record.session_id = it->get<int32_t>();
+        }
         // #583: 多 leg 明细数组（写端只在多 leg 父单上写）。老版本写端的行没有本键 ——
         // 空数组 = 回落到单值键，正是向后兼容路径；逐元素逐键做类型检查，坏元素按零值跳过
         // （未知键 / 类型不符不崩，ADR 0041 §1）。
@@ -131,6 +140,13 @@ void fill_order_ext(OrderRecord& record, const std::string& ext_text) {
                 leg_int(item, kOrderLegExtTime, &leg.time);
                 leg_int(item, kOrderLegExtInsertTime, &leg.insert_time);
                 leg_int(item, kOrderLegExtUpdateTime, &leg.update_time);
+                // #810: 该 leg 自己的会话坐标（缺失 = 0 = 会话未知）。
+                int64_t front_id = leg.front_id;
+                int64_t session_id = leg.session_id;
+                leg_int(item, kOrderLegExtFrontId, &front_id);
+                leg_int(item, kOrderLegExtSessionId, &session_id);
+                leg.front_id = static_cast<int32_t>(front_id);
+                leg.session_id = static_cast<int32_t>(session_id);
                 leg.position_effect = static_cast<int8_t>(effect);
                 leg.status = static_cast<int8_t>(status);
                 leg.volume = clamp_leg_count(volume);
@@ -348,9 +364,20 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
         const std::string order_sys_id(order.external_order_id);
 
         // CTP 重放旧委托时按 OrderRef 查回原 order_id (不 generate 新号)。
+        //
+        // #810: 键带**持久化的会话坐标**（`orders.ext` 的 front_id / session_id）。CTP 的
+        // OrderRef 唯一性作用域是 (FrontID, SessionID)，不带会话维度时重启后重建出来的映射
+        // 会把两会话的同号单压成一条：重放时新单被过滤器当重复 `kSkip` 吞掉，或旧单被认成
+        // 新 order_id 致 order_sys_id 错配。历史行没有这两个键 → 两维为 0（会话未知档），
+        // 而「会话未知档」在查询里是精确档之后的回退，因此老数据的 #553 能力不变。
         if (!order_ref.empty()) {
-            map.insert_by_order_ref(order_ref, order.base.order_id);
+            map.insert_by_order_ref(
+                OrderRefMap::SessionKey{.front_id = order.front_id, .session_id = order.session_id},
+                order_ref, order.base.order_id);
         }
+        // 主 leg 的 OrderSysID 索引（成交回报没有会话字段，靠它跨会话定位，见 #810）。
+        // 空串由 `insert_order_sys_id` 内部忽略（柜台还没给编号时「空」不是身份）。
+        map.insert_order_sys_id(order_sys_id, order.base.order_id);
         if (order.base.strategy_id[0] != '\0') {
             // 重放回报的 strategy_id 回填依赖它; 不重建会让重启后的回报丢掉策略归因.
             map.insert_strategy(order.base.order_id, order.base.strategy_id);
@@ -382,8 +409,13 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
                 const std::string leg_ref(leg.order_ref);
                 const std::string leg_sys_id(leg.external_order_id);
                 if (!leg_ref.empty()) {
-                    map.insert_by_order_ref(leg_ref, order.base.order_id);
+                    // #810: 每条 leg 用**自己的**会话坐标（多 leg 父单的 leg 同会话，但恢复
+                    // 口径必须与写入口径一致 —— 写端按 leg 记，读端就按 leg 读）。
+                    map.insert_by_order_ref(OrderRefMap::SessionKey{.front_id = leg.front_id,
+                                                                    .session_id = leg.session_id},
+                                            leg_ref, order.base.order_id);
                 }
+                map.insert_order_sys_id(leg_sys_id, order.base.order_id);
                 insert_leg_context(leg_ref, leg_sys_id);
             }
             // 防御：主 leg 的单值键若没进数组（写端损坏 / 老版本残留），补一条上下文，
@@ -395,8 +427,9 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
             }
         } else {
             // 单值键路径（老版本写端的行 / 单 leg 父单）：方式 A 需要的 OrderSysID 从
-            // 当日委托行恢复; front_id / session_id 留 0（会话级字段不持久化,
-            // 撤单优先走方式 A）。
+            // 当日委托行恢复。`CancelContext` 的 front_id / session_id 留 0 —— 那是撤单
+            // 方式 B 的三元组（旧会话值对新会话无意义），与上面 `OrderRef` 映射键里的
+            // 会话维度是两件事（#810）；撤单优先走方式 A。
             insert_leg_context(order_ref, order_sys_id);
         }
     }

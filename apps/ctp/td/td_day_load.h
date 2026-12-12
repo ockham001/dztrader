@@ -102,9 +102,16 @@ DayLoadData load_trading_day(SQLite::Database& db,
 /// **leg 粒度（#583 / ADR 0067 决策 4）**：多 leg 父单的行带 `ext.legs` 数组 ——
 /// 每个 leg 各重建一条 `OrderRef` 映射与一条 `CancelContext`（撤单要能对
 /// N 个 leg 各发一次请求）；没有数组的老行（单 leg 父单 / 老版本写端）回落到单值键，
-/// 行为与 #553 一致。front_id / session_id 一律留 0 —— 会话级字段不持久化, 旧会话值对
-/// 当前会话无意义; 撤单优先走方式 A (OrderSysID + ExchangeID), 这正是重启后仍可撤的依据
-/// (契约 td-order「撤单定位语义」)。
+/// 行为与 #553 一致。
+///
+/// **会话维度两套用途要分开（#810）**：
+/// - `OrderRef` 映射的键**带**会话坐标（取该行的 `ext.front_id` / `ext.session_id`）——
+///   CTP 的 `OrderRef` 唯一性作用域就是这两个字段，不带它就分辨不出「同 OrderRef、
+///   不同会话」的两笔委托（重放时会互相覆盖 / 吞单）。历史行没有这两个键 → 0（会话未知档），
+///   而查询顺序是「精确会话 → 会话未知」，所以老数据的重放仍命中旧 `order_id`。
+/// - `CancelContext.front_id` / `session_id` **仍留 0** —— 撤单的会话三元组是另一种语义
+///   （方式 B 定位），旧会话值对新会话无意义；撤单优先走方式 A（OrderSysID + ExchangeID），
+///   这正是重启后仍可撤的依据（契约 td-order「撤单定位语义」）。
 ///
 /// 归属说明: 本函数放在登录日装载模块而不是 `OrderRefMap` 的成员——它编码的是**装载策略**
 /// (按定位字段筛选、跳过未回报/终态无关字段、把库列翻译成 RunTime 状态), 而 `OrderRefMap` 只应

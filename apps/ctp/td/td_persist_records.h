@@ -64,6 +64,23 @@ inline constexpr char kOrderLegExtInsertTime[] = "insert_time";
 /// volume_canceled, status}`（ADR 0067 决策 9）——缺它，每条重放回报都会被判成
 /// 「新数据」再推一帧、再落一次库（重复推帧）。
 inline constexpr char kOrderLegExtUpdateTime[] = "update_time";
+/// leg 数组元素键：该 leg 所属**柜台会话**的 `FrontID`（#810；INT，0 = 未记录）。
+///
+/// 为什么必须持久化：CTP 的 `OrderRef` 唯一性作用域是 **(FrontID, SessionID)** —— 同一
+/// `OrderRef` 在两会话是**两笔不同委托**。映射表 `OrderRefMap` 的键必须与之对齐，否则
+/// 「同账户两套栈各自从 `order_ref=2` 起号」时后写覆盖前写：重放时新单被 `ReportFilter`
+/// 当重复重放 `kSkip` **吞掉**，或旧单被认成新 `order_id` 致 `order_sys_id` **错配**
+/// （撤单撤错单）。进程重启后这个会话键只能从库里恢复 —— 不存 = 重建出来的映射没有会话
+/// 维度，跨会话同号立刻退回互相覆盖（#810 实测 #803 item26）。
+///
+/// **空值口径与其它 ext 键一致**：`0` = 未记录（历史行 / 柜台早期回报未填）→ 不写键，
+/// 读端缺键取 0，`OrderRefMap` 把 0 当作「该维度未知」（见 `OrderRefMap::SessionKey`）。
+inline constexpr char kOrderLegExtFrontId[] = "front_id";
+/// leg 数组元素键：该 leg 所属柜台会话的 `SessionID`（#810；INT，0 = 未记录）。
+///
+/// 与 `kOrderLegExtFrontId` 成对：两者共同构成 CTP `OrderRef` 的唯一性作用域，缺任一
+/// 就只有半条会话键。理由与空值口径同 `kOrderLegExtFrontId`。
+inline constexpr char kOrderLegExtSessionId[] = "session_id";
 /// 父单拆单后该 leg 的**真实开平**（#580）。`orders.position_effect` 列存的是**父单语义**
 /// （AUTO 委托写 AUTO，策略/前端看到的就是它）；而这个 leg 实际发的开平只落在这里，供内部
 /// 冻结推导与重启重建使用。
@@ -113,6 +130,16 @@ struct OrderLegRecord {
     int64_t time = 0;                                  ///< 柜台报单时间（当日秒数 0..86399）
     int64_t insert_time = 0;                           ///< 建单时刻（epoch seconds）
     int64_t update_time = 0;                           ///< 最后状态变化时刻（epoch seconds）
+    /// @name 柜台会话坐标（#810；ext 键名见 `kOrderLegExtFrontId` / `kOrderLegExtSessionId`）
+    ///
+    /// CTP `OrderRef` 的唯一性作用域是 (FrontID, SessionID)，`OrderRefMap` 的键必须带上
+    /// 这两个维度才能让「同 `OrderRef`、不同会话」的两笔委托互不覆盖。重启后映射只能从
+    /// 这里恢复会话维度。`0` = 未记录（历史行 / 柜台早期回报未填），映射把它当「未知」
+    /// 维度处理，不与任何真实会话相等。
+    /// @{
+    int32_t front_id = 0;    ///< 该 leg 所属柜台会话的 FrontID
+    int32_t session_id = 0;  ///< 该 leg 所属柜台会话的 SessionID
+    /// @}
 };
 
 // ============================================================================
@@ -151,6 +178,19 @@ struct OrderRecord {
     int64_t update_time;         ///< epoch seconds (会话交易日 + CTP UpdateTime)
     int32_t error_id;            ///< CTP ErrorID
     char error_msg[128];         ///< CTP ErrorMsg (GBK->UTF8)
+
+    /// 父单**主 leg** 的柜台会话坐标（#810；ext 键名见 `kOrderLegExtFrontId` /
+    /// `kOrderLegExtSessionId`，与 leg 数组共用同一对键名）。
+    ///
+    /// 与 `order_ref` / `external_order_id` 同层：单值键表达主 leg，因此主 leg 的会话坐标
+    /// 也放在父单行上 —— 单 leg 父单不写 `ext.legs` 数组，会话维度只能靠这一对恢复。
+    /// 多 leg 父单的**全部** leg 坐标在 `legs[]` 里，本对只表达主 leg（与单值 `order_ref`
+    /// 的口径完全一致）。
+    /// `0` = 未记录（历史行 / 柜台早期回报未填）；`OrderRefMap` 把它当「未知」维度。
+    /// @{
+    int32_t front_id = 0;    ///< 主 leg 所属柜台会话的 FrontID
+    int32_t session_id = 0;  ///< 主 leg 所属柜台会话的 SessionID
+    /// @}
 
     /// 父单拆单后的**全部 leg 明细**（#583 / ADR 0067 决策 4），由聚合行派生。
     ///
