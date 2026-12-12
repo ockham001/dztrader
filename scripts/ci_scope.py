@@ -96,7 +96,8 @@ DENY_SCRIPT_EXACT = frozenset({
 # `third_party/`（#780）：非 C/C++ 变更（厂商二进制 / VENDORED.md 等）没有构建验证面，判 fast；
 # 安全性由分类顺序保证——`classify()` 先跑 deny_rule，`third_party/**/*.h/.c/.cpp`、
 # `third_party/**/CMakeLists.txt`、`conanfile.*` 仍 full。#782 起 preflight 会跑
-# `scripts/vendor_ctp.py --check`，故 `third_party/ctp/**` 的文件变更也有校验面。
+# `scripts/vendor_ctp.py --check`，故 `third_party/ctp/**` 的文件变更也有校验面；#814 起
+# `scripts/vendor_gm.py --check` 对 `third_party/gm/**` 同理。
 FAST_PATH_PREFIXES = ("docs/", "scripts/", ".githooks/", "third_party/")
 FAST_MARKDOWN_SUFFIX = ".md"
 
