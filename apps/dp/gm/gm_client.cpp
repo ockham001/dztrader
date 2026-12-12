@@ -1,6 +1,9 @@
 /**
  * @file gm_client.cpp
  * @brief 掘金 C++ SDK 薄封装实现（#819）：两趟取数 + 错误分流 / 重试
+ *
+ * 提供商错误文本可能回显凭据（例如 token 被拒绝时的报文）：本文件在写 stderr /
+ * `failure_json` 之前一律先过 {@link redact_token}，不把访问令牌漏进日志与批次头。
  */
 #include "gm_client.h"
 
@@ -36,9 +39,28 @@ CallResult from_status(int status, const char* message) {
     return result;
 }
 
+/// 自由文本脱敏：把访问令牌替换为 `<TOKEN>`。
+///
+/// 上游错误文案可能回显凭据；进 stderr / `failure_json` 前必须先过这里（调用方
+/// `fail_batch` 还会再兜一道，但日志站点不能依赖那道兜底）。
+std::string redact_token(std::string_view text, std::string_view token) {
+    if (token.empty()) {
+        return std::string(text);
+    }
+    std::string redacted(text);
+    constexpr std::string_view kPlaceholder = "<TOKEN>";
+    std::size_t pos = 0;
+    while ((pos = redacted.find(token, pos)) != std::string::npos) {
+        redacted.replace(pos, token.size(), kPlaceholder);
+        pos += kPlaceholder.size();
+    }
+    return redacted;
+}
+
 /// 重试包装：只对偶发 / 流控类状态退避重试；其它状态立即归入失败分类。
 [[nodiscard]] bool run_with_retry(const char* operation,
                                   const std::function<CallResult()>& call,
+                                  std::string_view token,
                                   ProviderFailure& failure) {
     for (int attempt = 0; attempt < kProviderMaxAttempts; ++attempt) {
         if (attempt > 0) {
@@ -51,12 +73,12 @@ CallResult from_status(int status, const char* message) {
         }
         const bool retryable = provider_status_is_retryable(result.status);
         if (!retryable || attempt + 1 >= kProviderMaxAttempts) {
-            failure = classify_provider_status(result.status, result.message);
+            failure = classify_provider_status(result.status, redact_token(result.message, token));
             std::fprintf(stderr,
                          "error: provider call failed | operation=\"%s\" status=%d attempt=%d "
                          "retryable=%d detail=\"%s\"\n",
                          operation, result.status, attempt + 1, retryable ? 1 : 0,
-                         result.message.c_str());
+                         failure.message.c_str());
             return false;
         }
         std::fprintf(stderr,
@@ -137,7 +159,7 @@ bool GmClient::fetch_static(std::int64_t sec_type1,
         infos->release();
         return result;
     };
-    return run_with_retry("static", call, failure);
+    return run_with_retry("static", call, token_, failure);
 }
 
 bool GmClient::fetch_daily(std::int64_t sec_type1,
@@ -151,9 +173,10 @@ bool GmClient::fetch_daily(std::int64_t sec_type1,
     const char* trade_date =
         scope.kind == FetchScopeKind::TradingDay ? scope.trading_day.c_str() : nullptr;
     const std::function<CallResult()> call = [&]() -> CallResult {
-        DataArray<SymbolContent>* contents = get_symbols_by_date(
-            sec_type1, 0, exchanges_csv.c_str(), nullptr, /*skip_suspended=*/false,
-            /*skip_st=*/false, trade_date);
+        DataArray<SymbolContent>* contents =
+            get_symbols_by_date(sec_type1, 0, exchanges_csv.c_str(), nullptr,
+                                /*skip_suspended=*/false,
+                                /*skip_st=*/false, trade_date);
         if (contents == nullptr) {
             return CallResult{-1, "provider returned null daily result"};
         }
@@ -170,7 +193,7 @@ bool GmClient::fetch_daily(std::int64_t sec_type1,
     };
     return run_with_retry(
         scope.kind == FetchScopeKind::TradingDay ? "daily_trading_day" : "daily_latest", call,
-        failure);
+        token_, failure);
 }
 
 }  // namespace dztrader::dp::gm

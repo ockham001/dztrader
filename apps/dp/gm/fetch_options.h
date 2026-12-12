@@ -18,7 +18,6 @@
 #ifndef DZTRADER_DP_GM_FETCH_OPTIONS_H_
 #define DZTRADER_DP_GM_FETCH_OPTIONS_H_
 
-#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -78,10 +77,12 @@ struct FetchOptions {
     static constexpr std::string_view kDefaultProvider = "gm";
 };
 
-/// 可选的交易所（国内六所；`libs/core` 的交易所注册表是唯一真相源，这里只做 CLI 取值域
-/// 白名单，顺序 = 批次 request JSON 回显顺序）
-inline constexpr std::array<std::string_view, 6> kSupportedExchanges = {"SHFE",  "DCE", "CZCE",
-                                                                        "CFFEX", "INE", "GFEX"};
+/// 缺省交易所清单（`--exchange` 未给时）：国内期货所，**从 `libs/core` 的交易所注册表
+/// 派生**（`exchange_registry()` + `is_cn_futures`，顺序 = 注册表声明序）。
+///
+/// 这里刻意不写第二份交易所 id 列表：`libs/core/include/dztrader/core/exchange.h` 是
+/// 「交易所列表 / 是否国内期货所」的单一真相源，新增交易所只改那一处。
+[[nodiscard]] std::vector<std::string> default_fetch_exchanges();
 
 /// 品类 → 批次 request JSON / 日志 token
 [[nodiscard]] std::string_view fetch_product_class_token(FetchProductClass product_class) noexcept;
@@ -89,7 +90,7 @@ inline constexpr std::array<std::string_view, 6> kSupportedExchanges = {"SHFE", 
 /// 品类 → 提供商分类码（`sec_type1`：期货 1040、期权 1050）
 [[nodiscard]] std::int64_t fetch_product_class_sec_type1(FetchProductClass product_class) noexcept;
 
-/// 交易所是否在 CLI 取值域内
+/// 交易所是否在 CLI 取值域内（国内期货所；走 `libs/core` 注册表判定，未登记 fail-closed）
 [[nodiscard]] bool is_supported_exchange(std::string_view exchange_id) noexcept;
 
 /// 范围 token（`latest` / `trading_day`）

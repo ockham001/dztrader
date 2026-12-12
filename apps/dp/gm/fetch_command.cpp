@@ -256,6 +256,15 @@ int resolve_batch(StagingStore& store, const FetchOptions& options, std::int64_t
             static_cast<long long>(batch->batch_id), batch->mode.c_str(), mode_token.c_str());
         return kExitUsage;
     }
+    // 状态取值域校验（词表唯一真相源 import_batch_state.h）：库里出现词表外的状态 =
+    // 契约与实现的漂移，明确失败而不是按「不可重试」含糊处理。
+    if (!marketstore::is_import_batch_status(batch->status)) {
+        std::fprintf(stderr,
+                     "error: unknown batch status | batch_id=%lld status=\"%s\" advice=\"the "
+                     "row was written by a different schema or is corrupt; do not retry\"\n",
+                     static_cast<long long>(batch->batch_id), batch->status.c_str());
+        return kExitStaging;
+    }
     // 崩溃重试：fetching（取数中崩溃）与 failed（已记录分类、修配置后可重试）允许续跑；
     // ready 及之后的状态不再重取（提交 / 取消归 #820）。
     if (batch->status != marketstore::kImportBatchStatusFetching &&
@@ -305,7 +314,7 @@ int run_fetch(const std::vector<std::string_view>& args) {
 
     // ---- 提供商配置（独立配置文件；缺失时自动生成默认值，见 AGENTS §一.6 / 契约 rest §2.12.1）
     const std::filesystem::path config_path =
-        dztrader::paths::configs() / std::string(dztrader::platform::kDataProviderConfigFileName);
+        dztrader::platform::data_provider_config_path(dztrader::paths::configs());
     dztrader::platform::DataProviderConfig config;
     try {
         config = dztrader::platform::load_or_create_data_provider_config(config_path);

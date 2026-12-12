@@ -7,7 +7,8 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
-#include <sstream>
+
+#include <dztrader/core/exchange.h>
 
 #include "provider_mapping.h"
 
@@ -131,13 +132,18 @@ std::int64_t fetch_product_class_sec_type1(FetchProductClass product_class) noex
     return 1040;
 }
 
-bool is_supported_exchange(std::string_view exchange_id) noexcept {
-    for (const std::string_view supported : kSupportedExchanges) {
-        if (supported == exchange_id) {
-            return true;
+std::vector<std::string> default_fetch_exchanges() {
+    std::vector<std::string> exchanges;
+    for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
+        if (info.is_cn_futures) {
+            exchanges.emplace_back(info.id);
         }
     }
-    return false;
+    return exchanges;
+}
+
+bool is_supported_exchange(std::string_view exchange_id) noexcept {
+    return dztrader::is_cn_futures(exchange_id);
 }
 
 std::string_view fetch_scope_token(const FetchScope& scope) noexcept {
@@ -311,11 +317,9 @@ FetchOptionsParseResult parse_fetch_options(const std::vector<std::string_view>&
         }
     }
 
-    // ---- 交易所：缺省国内六所 ----
+    // ---- 交易所：缺省 = 注册表里的国内期货所 ----
     if (exchange_texts.empty()) {
-        for (const std::string_view exchange : kSupportedExchanges) {
-            options.exchanges.emplace_back(exchange);
-        }
+        options.exchanges = default_fetch_exchanges();
     } else {
         for (const std::string_view text : exchange_texts) {
             if (!is_supported_exchange(text)) {
@@ -388,9 +392,11 @@ std::string fetch_usage() {
     return "usage: dzdp_gm fetch [options]\n"
            "\n"
            "  --product-class <futures|option>   required; repeatable or comma separated\n"
-           "  --exchange <EX>                    default: all six domestic futures exchanges\n"
-           "                                     (SHFE DCE CZCE CFFEX INE GFEX); repeatable or "
-           "comma separated\n"
+           "  --exchange <EX>                    default: every domestic futures exchange in "
+           "the\n"
+           "                                     platform registry (SHFE INE CFFEX DCE CZCE "
+           "GFEX);\n"
+           "                                     repeatable or comma separated\n"
            "  --scope <latest|trading_day>       required; no default\n"
            "                                       latest      = latest snapshot: all history, "
            "delisted included\n"

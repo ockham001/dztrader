@@ -349,7 +349,8 @@ C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linu
 | 链接形态 | `libgm3-c.so` 有 SONAME，`DT_NEEDED` 记裸文件名；`scripts/check_elf_dynamic.py` 的目标清单含 `dzdp_gm` |
 | CI 分片 | 测试目标 `dzdp_gm_*_test`；`cmake/DzShards.cmake` 把 `apps/dp` 并入 `ctp-master` 片（不新增 CI job） |
 
-单测面 = 纯函数（参数解析 / 字段映射 / 错误分流）+ 暂存库（真实临时 SQLite）；GM SDK 连接层
+单测面 = 纯函数（参数解析 / 字段映射 / 错误分流与退出码表）+ 暂存库（真实临时 SQLite）；
+GM SDK 连接层
 **不设**自动化接缝（#812 Testing Decisions：给闭源 SDK 造假实现成本高、收益低），由 §9 的真机
 取数验证取代。
 
@@ -366,7 +367,8 @@ dzdp_gm -h | --help
   stderr；`-h` / `--help` 退出 0。
 - `--scope` 与 `--mode` **无默认值**，必须显式给；`--trade-date` 与 `trading_day` 双向绑定
   （`latest` 带 `--trade-date` = 用法错误）——防「漏传日期静默变成全历史」。
-- `--exchange` 缺省 = 国内六所（`SHFE DCE CZCE CFFEX INE GFEX`）；`--product-class` 必填
+- `--exchange` 缺省 = 平台注册表里的全部国内期货所（`libs/core` 的 `exchange_registry()`
+  派生，顺序 = 注册表声明序 `SHFE INE CFFEX DCE CZCE GFEX`）；`--product-class` 必填
   （v1 只开 `futures` / `option`）。
 - `--batch-id N`：续跑既有批次（崩溃重试 / dzweb 创建后触发取数）。只接受 `fetching` /
   `failed` 状态；`provider` 与 `mode` 必须与批次头一致；`ready` 及之后的状态归 #820。
@@ -404,13 +406,15 @@ dzdp_gm -h | --help
     `exercise_price`；静态趟有、日频趟无的合约照常暂存（`contract_size` 留空，由应用层拒行）。
   - `trading_day`：日频趟 = 该日存活集合（基准），静态趟只用来补静态字段；不在该日集合的
     静态行不暂存。
-- **停牌 / ST**：两趟都显式传 `skip_suspended=false, skip_st=false`（默认 true 会静默漏掉
-  当日停牌合约）。
+- **停牌 / ST**：日频趟（`get_symbols_by_date`，SDK 默认 `true/true`）显式传
+  `skip_suspended=false, skip_st=false`——默认 true 会静默漏掉当日停牌合约；静态趟
+  `get_symbol_infos` 没有这两个参数。
 - **分类码**：期货 `sec_type1=1040`、期权 `1050`（§3.1；**不是** Python 枚举 4/5，传 4 会静默
   0 行）。`--exchange` 以逗号分隔串下推给提供商 `exchanges` 参数（C++ 实测有效）。
-- **行数口径**（期货 / 六所 / `latest`，2026-12-13 真机实测）：静态 11,321（含 659 虚拟）→
-  剔除虚拟后 **10,662** 暂存；日频趟 10,031 行。指定交易日 2026-12-11：日频 1,511
-  （含虚拟）/ 1,476 真实；2005-01-04：79。详见 §9。
+- **行数口径**（期货 / 六所，2026-12-13 真机实测）：`latest` 静态趟 11,321 行（含 659 虚拟）
+  → 剔除虚拟后 **10,662** 暂存；日频趟 10,690 行（10,031 真实 + 659 虚拟）。
+  `trading_day 2026-12-11`：日频趟 1,511 行（631 虚拟）→ 暂存 **880**；`2000-01-04`：日频
+  0 行（数据覆盖边界外，不重试）。详见 §9。
 
 ### 8.5 暂存写入与批次状态
 
@@ -431,9 +435,9 @@ dzdp_gm -h | --help
 - 成功输出（stdout 单行 JSON，供 #821 spawn 解析）：
 
 ```json
-{"batch_id":1,"elapsed_ms":8123,"exchanges":["SHFE","DCE","CZCE","CFFEX","INE","GFEX"],
+{"batch_id":1,"elapsed_ms":1602,"exchanges":["SHFE","INE","CFFEX","DCE","CZCE","GFEX"],
  "mode":"fill_gaps","product_classes":["futures"],"provider":"gm",
- "provider_rows":{"daily":10031,"merged":11321,"static":11321},
+ "provider_rows":{"daily":10690,"merged":11321,"static":11321},
  "scope":{"kind":"latest"},"sdk_version":"3.9.10","skipped":{"virtual_contract":659},
  "staged_rows":10662,"status":"ready"}
 ```
@@ -495,15 +499,16 @@ dzdp_gm -h | --help
 
 ## 9. 真机取数验证记录（#819，2026-12-13）
 
-环境：Linux x86_64 / GCC 13 / Release；终端 `192.168.0.20:7001`（版本 3.23.0.9，基础版账号，
-7001 与 7050 直连可达）；隔离 home `.cache/home_819`（项目内绝对路径，**未写**用户开发库）。
+环境：Linux x86_64 / GCC 13 / Release（冻结 HEAD `aa436148` 构建，`dzdp_gm` sha256
+`938b4b28…`）；终端 `192.168.0.20:7001`（版本 3.23.0.9，基础版账号，7001 与 7050 直连可达）；
+隔离 home `.cache/home_819`（项目内绝对路径，**未写**用户开发库）。
 原始日志与复现脚本在 `.cache/819/`（不入库）。**任何行数断言都要现取**，下列数字是本次实测。
 
 | 场景 | 退出码 | 墙钟 | 批次状态 | 暂存行数 | 备注 |
 |---|---|---|---|---|---|
-| 期货 / 六所 / `latest`（全部历史含退市） | 0 | 1.9 s | `ready` | **10,662** | 静态 11,321 − 659 虚拟；日频 10,690（10,031 真实 + 659 虚拟） |
-| 期货 / 六所 / `trading_day 2026-12-11` | 0 | 1.1 s | `ready` | **880** | 日频 1,511（631 虚拟）；880 与 §3.4 的同日 get_history_instruments 口径一致 |
-| 期货 / 六所 / `trading_day 2000-01-04` | 0 | 0.9 s | `ready` | 0 | 数据覆盖边界外 = 0 行，**不重试**（§3.3） |
+| 期货 / 六所 / `latest`（全部历史含退市） | 0 | 2.2 s | `ready` | **10,662** | 静态 11,321 − 659 虚拟；日频 10,690（10,031 真实 + 659 虚拟） |
+| 期货 / 六所 / `trading_day 2026-12-11` | 0 | 1.5 s | `ready` | **880** | 日频 1,511（631 虚拟）；880 与 §3.4 的同日 get_history_instruments 口径一致 |
+| 期货 / 六所 / `trading_day 2000-01-04` | 0 | 1.0 s | `ready` | 0 | 数据覆盖边界外 = 0 行，**不重试**（§3.3） |
 | `option` / `latest` | 0 | 0.7 s | `ready` | 0 | 本账号 `sec_type1=1050` 恒 0 行 → 期权路径真机不可验证（⏳，见 §7） |
 
 - 批次直查（另开 sqlite 连接）：`data_import_batches` 均为 `status=ready`、`summary_json`/

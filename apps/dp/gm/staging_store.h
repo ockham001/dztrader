@@ -58,7 +58,10 @@ struct ImportBatchRow {
     std::string committed_at;  ///< 空 = NULL
 };
 
-/// UTC ISO8601 秒级时间戳（`YYYY-MM-DDTHH:MM:SSZ`；批次头时间列的唯一格式）
+/// UTC ISO8601 秒级时间戳（`YYYY-MM-DDTHH:MM:SSZ`；批次头时间列的唯一格式）。
+///
+/// 格式化委托 `marketstore::instrument_format_utc_iso8601()`：合约 `updated_at` 与批次头
+/// 时间列必须同一格式，格式串只有那一份实现。
 [[nodiscard]] std::string utc_now_iso8601();
 
 /// `platform.db` 暂存库连接（RAII；不可拷贝）。

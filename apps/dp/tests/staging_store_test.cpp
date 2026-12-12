@@ -99,7 +99,9 @@ TEST(StagingStoreTest, CreateBatchPersistsFetchingStatusAndRequest) {
     EXPECT_TRUE(batch->committed_at.empty());
     EXPECT_EQ(batch->created_at.size(), 20U);  // YYYY-MM-DDTHH:MM:SSZ
     EXPECT_EQ(batch->created_at.back(), 'Z');
-    EXPECT_EQ(batch->created_at, batch->updated_at);
+    // 同一秒内两值相等、跨秒时 updated_at 更大：只断言形态与单调方向（不依赖时钟）
+    EXPECT_EQ(batch->updated_at.size(), 20U);
+    EXPECT_LE(batch->created_at, batch->updated_at);
 
     // 第二个批次自增
     const std::int64_t second = store.create_batch("gm", "overwrite", request);
@@ -203,7 +205,9 @@ TEST(StagingStoreTest, MarkReadyClearsFailureAndKeepsRows) {
     EXPECT_EQ(batch->status, dztrader::marketstore::kImportBatchStatusReady);
     EXPECT_TRUE(batch->failure_json.empty());
     EXPECT_EQ(store.count_staging_rows(batch_id), 1);
-    EXPECT_EQ(batch->created_at, batch->updated_at);
+    // 同一秒内两值相等、跨秒时 updated_at 更大：只断言形态与单调方向（不依赖时钟）
+    EXPECT_EQ(batch->updated_at.size(), 20U);
+    EXPECT_LE(batch->created_at, batch->updated_at);
 }
 
 TEST(StagingStoreTest, MarkFailedRecordsFailureClassification) {

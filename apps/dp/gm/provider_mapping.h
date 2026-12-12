@@ -71,11 +71,13 @@ struct MappedRecordResult {
 };
 
 /// 解析 `YYYY-MM-DD` 前缀（`2026-12-11` / `2026-12-11 00:00:00+08:00` 都接受）为
-/// `DzDate` 天数；格式非法或日期非法返回 `nullopt`。
+/// `DzDate` 天数；格式非法或日期非法返回 `nullopt`。实现委托 marketstore 的
+/// `instrument_parse_date_text()`（与合约表写端共用同一份日期解析）。
 [[nodiscard]] std::optional<std::int32_t> parse_iso_date_prefix(std::string_view text);
 
 /// 提供商日期文本 → `DzDate` 天数；`0` = NA（空串 / 非法 / 无限制哨兵
-/// `1900-01-01`、`2038-01-01`、`9999-12-31`——契约 §4.2 规定这些一律视为空）。
+/// `1900-01-01`、`2038-01-01`、`9999-12-31`——契约 §4.2 规定这些一律视为空；
+/// 哨兵判定走 marketstore 的 `instrument_date_is_na()`，不在此另立一份）。
 [[nodiscard]] std::int32_t provider_date_to_days(std::string_view text);
 
 /// 拆提供商 `symbol`（`SHFE.rb2701`）为交易所 + 原生代码；形态不符返回 false。
@@ -88,7 +90,12 @@ struct MappedRecordResult {
                                           std::string& exchange,
                                           std::string& native_id);
 
-/// 是否真实可交易合约：原生代码含 ASCII 数字（虚拟/连续合约无月份数字）。
+/// 原生代码是否真实可交易合约：含 ASCII 数字（虚拟/连续合约无月份数字）。
+///
+/// 取数与测试共用这一份判定：`provider_row_is_real_contract()` 只负责先从行里取原生代码。
+[[nodiscard]] bool provider_native_id_is_real_contract(std::string_view native_id) noexcept;
+
+/// 该行是否真实可交易合约（{@link provider_native_id_is_real_contract} 的行级入口）。
 [[nodiscard]] bool provider_row_is_real_contract(const ProviderRow& row);
 
 /// 期权看涨/看跌标记 → `DZ_OPTION_CALL` / `DZ_OPTION_PUT`；无法判定返回 `0`（不猜）。

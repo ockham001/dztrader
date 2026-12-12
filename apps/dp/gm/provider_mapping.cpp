@@ -6,48 +6,14 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <string>
 
 #include <dztrader/core/exchange.h>
 #include <dztrader/data_type.h>
-#include <dztrader/date_time/date.h>
+#include <dztrader/marketstore/instruments.h>
 
 namespace dztrader::dp::gm {
 namespace {
-
-/// 取前 10 字符（`YYYY-MM-DD`）做日期判定；更短的文本整份返回
-std::string_view date_head(std::string_view text) {
-    return text.substr(0, std::min<std::size_t>(text.size(), 10));
-}
-
-bool all_digits(std::string_view text) {
-    if (text.empty()) {
-        return false;
-    }
-    return std::all_of(text.begin(), text.end(),
-                       [](char ch) { return std::isdigit(static_cast<unsigned char>(ch)) != 0; });
-}
-
-bool parse_unsigned(std::string_view digits, int& out) {
-    if (!all_digits(digits)) {
-        return false;
-    }
-    int value = 0;
-    for (const char ch : digits) {
-        value = value * 10 + (ch - '0');
-        if (value > 9999) {
-            return false;
-        }
-    }
-    out = value;
-    return true;
-}
-
-/// 无限制 / 错列哨兵（契约 instrument §4.2 规定 2038-01-01 也按空处理）
-bool is_na_date_sentinel(std::string_view head) {
-    return head == "1900-01-01" || head == "2038-01-01" || head == "9999-12-31";
-}
 
 /// 小写 + 去空白（只处理 ASCII；看涨/看跌的中文词按原字节比较）
 std::string normalize_token(std::string_view text) {
@@ -82,31 +48,17 @@ std::optional<std::int32_t> parse_iso_date_prefix(std::string_view text) {
     if (text.size() < 10) {
         return std::nullopt;
     }
-    const std::string_view head = date_head(text);
-    if (head[4] != '-' || head[7] != '-') {
-        return std::nullopt;
-    }
-    int year = 0;
-    int month = 0;
-    int day = 0;
-    if (!parse_unsigned(head.substr(0, 4), year) || !parse_unsigned(head.substr(5, 2), month) ||
-        !parse_unsigned(head.substr(8, 2), day)) {
-        return std::nullopt;
-    }
-    const std::chrono::year_month_day ymd{std::chrono::year{year},
-                                          std::chrono::month{static_cast<unsigned>(month)},
-                                          std::chrono::day{static_cast<unsigned>(day)}};
-    if (!ymd.ok()) {
-        return std::nullopt;
-    }
-    return dztrader::Date(ymd).days_since_epoch();
+    // 提供商日期带时区尾巴（`2026-12-11 00:00:00+08:00` / C++ 侧裸 `2026-12-11`），
+    // 取前 10 字符交给 marketstore 的写端同款解析（日期编码只有那一份实现）。
+    return marketstore::instrument_parse_date_text(text.substr(0, 10));
 }
 
 std::int32_t provider_date_to_days(std::string_view text) {
-    if (text.size() < 10 || is_na_date_sentinel(date_head(text))) {
+    const std::optional<std::int32_t> days = parse_iso_date_prefix(text);
+    if (!days.has_value() || marketstore::instrument_date_is_na(*days)) {
         return 0;
     }
-    return parse_iso_date_prefix(text).value_or(0);
+    return *days;
 }
 
 bool split_provider_symbol(std::string_view symbol, std::string& exchange, std::string& native_id) {
@@ -142,13 +94,17 @@ bool provider_row_native_id(const ProviderRow& row, std::string& exchange, std::
     return true;
 }
 
+bool provider_native_id_is_real_contract(std::string_view native_id) noexcept {
+    return has_ascii_digit(native_id);
+}
+
 bool provider_row_is_real_contract(const ProviderRow& row) {
     std::string exchange;
     std::string native_id;
     if (!provider_row_native_id(row, exchange, native_id)) {
         return false;
     }
-    return has_ascii_digit(native_id);
+    return provider_native_id_is_real_contract(native_id);
 }
 
 std::int32_t map_provider_option_type(std::string_view option_type, std::string_view call_or_put) {
@@ -199,7 +155,7 @@ MappedRecordResult map_provider_row(const ProviderRow& row, FetchProductClass pr
     // 虚拟 / 连续合约：`sec_id` 无月份数字（主力 `IC`、连一 `IF00` …），不是可交易合约，
     // 且不同变体共用同一 `sec_id`（写入会撞暂存表主键）。先于交易所校验判定，
     // 让跳过统计只反映「提供商数据里的非合约行」。
-    if (!has_ascii_digit(native_id)) {
+    if (!provider_native_id_is_real_contract(native_id)) {
         return {std::nullopt, "virtual_contract"};
     }
     if (!is_supported_exchange(exchange) || dztrader::find_exchange(exchange) == nullptr) {

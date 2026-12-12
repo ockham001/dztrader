@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <span>
 #include <string_view>
 
 namespace dztrader {
@@ -102,6 +103,15 @@ inline const ExchangeInfo* find_exchange(std::string_view exchange_id) noexcept 
 inline bool is_cn_futures(std::string_view exchange_id) noexcept {
     const ExchangeInfo* info = find_exchange(exchange_id);
     return info != nullptr && info->is_cn_futures;
+}
+
+/// 全仓唯一的交易所注册表（只读视图，声明序）。
+///
+/// 调用方需要「按注册表遍历」（例如派生某类数据提供商可导入的国内期货所清单）时用它；
+/// 任何情况下都**不得**在别处再写一份交易所 id 列表（本文件头三条硬约束）。顺序 = 注册表
+/// 声明序，调用方若需要特定展示顺序，应在自己的展示层排序，而不是复制列表。
+inline std::span<const ExchangeInfo> exchange_registry() noexcept {
+    return exchange_internal::kExchangeRegistry;
 }
 
 }  // namespace dztrader

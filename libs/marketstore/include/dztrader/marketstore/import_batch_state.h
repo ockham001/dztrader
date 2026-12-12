@@ -40,9 +40,6 @@ inline constexpr std::string_view kImportBatchStatusAbandoned = "abandoned";
 /// 批次状态：失败（终态；`failure_json` 给出分类）
 inline constexpr std::string_view kImportBatchStatusFailed = "failed";
 
-/// `instruments` 表的第三方写入来源标识（`gateway` 列取值 = `dzdp_<provider>`）
-inline constexpr std::string_view kImportGatewayPrefix = "dzdp_";
-
 /// 一次导入失败的分类（契约 rest §2.12.3 / §2.12.4 的 `batch.failure.code`）
 enum class ImportBatchFailure : std::uint8_t {
     InvalidCredentials,   ///< `invalid_credentials`：令牌无效 / 未配置（fetch）

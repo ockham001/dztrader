@@ -5,15 +5,9 @@
 #include "staging_store.h"
 
 #include <chrono>
-#include <cstdio>
-#include <ctime>
 #include <format>
-#include <iomanip>
-#include <sstream>
-#include <utility>
 
 #include <dztrader/dbschema/table_schema.h>
-#include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/import_batch_state.h>
 
 namespace dztrader::dp::gm {
@@ -116,9 +110,7 @@ public:
             }
             return;
         }
-        const dztrader::Date date(days);
-        const std::string text =
-            std::format("{:04d}-{:02d}-{:02d}", date.year(), date.month(), date.day());
+        const std::string text = marketstore::instrument_format_date_text(days);
         const int rc = sqlite3_bind_text(stmt_, index, text.c_str(), static_cast<int>(text.size()),
                                          SQLITE_TRANSIENT);
         if (rc != SQLITE_OK) {
@@ -227,17 +219,10 @@ void bind_staging_row(Statement& statement,
 }  // namespace
 
 std::string utc_now_iso8601() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &seconds);
-#else
-    gmtime_r(&seconds, &tm);
-#endif
-    std::ostringstream stream;
-    stream << std::put_time(&tm, "%Y-%m-%dT%H:%M:%SZ");
-    return stream.str();
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    return marketstore::instrument_format_utc_iso8601(static_cast<std::int64_t>(now_ms));
 }
 
 StagingStore::~StagingStore() {
