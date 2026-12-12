@@ -953,7 +953,7 @@ void DataImportService::create_batch(std::string request_body,
     try {
         config = dztrader::platform::load_or_create_data_provider_config(
             dztrader::platform::data_provider_config_path(options_.configs_dir));
-    } catch (const std::exception& error) {
+    } catch (const std::exception&) {
         SPDLOG_WARN(
             "data import provider config unreadable | user={} provider={} "
             "code=provider_not_configured",
@@ -1230,7 +1230,7 @@ void DataImportService::commit(std::string batch_id,
     // 失败审计日志的唯一出口：finish_* 只负责结论映射，这里统一记一条（含批次号 / 提供商 /
     // 模式 / 操作人 / 机器码）。成功分支在 finish_* 内各自记一条带计数的 INFO。
     auto done_holder = std::make_shared<Done>(std::move(done));
-    const auto respond = [this, batch_id_value = *id, provider = batch.provider, mode = batch.mode,
+    const auto respond = [batch_id_value = *id, provider = batch.provider, mode = batch.mode,
                           operator_name, done_holder](ImportEndpointResult result) {
         if (result.status != ImportEndpointStatus::Ok) {
             log_write_failure("commit", result, batch_id_value, provider, mode, operator_name);

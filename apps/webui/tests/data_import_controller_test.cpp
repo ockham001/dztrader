@@ -11,7 +11,7 @@
  * 本文件只钉**契约**（期望值来自 §2.12 各节与 issue #821 的 AC），不按实现写期望：
  * - §2.12.2：创建 202 / 400 两档（无 code 与 `invalid_import_request`）/ 403 / 409 / 502 / 503，
  *   以及「批次头先落库、子进程启动失败时批次行可追溯」；
- * - §2.12.3：列表六字段倒序、详情 `batch` 形状、`ready` 才有 `preview`、`mv1-<16 hex>` 令牌、
+ * - §2.12.3：列表六字段倒序、详情 `batch` 形状、`ready` 才有 `preview`、不透明库版本令牌、
  *   计数守恒、降级不得用空预览冒充；
  * - §2.12.4：状态机先于版本比对、committed 幂等、`preview_stale`、退出码映射与
  *   「确定失败 / 结果未确认 / 正在处理中」三条语义（`commit_unconfirmed` 不得说成成功）；
@@ -109,7 +109,8 @@ struct FakeCommandRunner {
     return false;
 }
 
-/// 契约 §2.12.3 的库版本令牌形状：`mv1-<16 位小写十六进制>`。
+/// `market_version_token()` 的令牌形状（`mv1-` 是算法版本前缀；契约 §2.12.3 只把令牌定义为
+/// **不透明字符串**，具体形状由 `libs/marketstore/.../market_version.h` 定义）。
 [[nodiscard]] bool is_market_version_token(const std::string& token) {
     if (token.size() != 20 || token.compare(0, 4, "mv1-") != 0) {
         return false;
