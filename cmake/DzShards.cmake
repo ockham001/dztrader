@@ -64,7 +64,8 @@ set(DZ_CI_SHARDS
     # exe + dz_smoke_test），见 .github/workflows/ci.yml。
     # 这里仍保留 apps/master 目录（其余 master 测试正常分片）；dz_smoke_test 通过
     # DZ_SHARD_EXCLUDE_TEST_TARGETS 排除。
-    "ctp-master|apps/ctp+apps/master"
+    # #819：apps/dp（数据提供商工具 dzdp_gm）并入本片，避免为一个新目录新增第 5 个 CI job。
+    "ctp-master|apps/ctp+apps/master+apps/dp"
     # 注意：**不要**把 `libs/trading` 列进来 —— 它没有任何测试目标。ctest 对
     # 「目录存在但没有测试」返回 exit 8（`No tests were found!!!`），而 test.ps1
     # 逐目录跑、任一红即整片红 → libs-rest 会永久红（#597 审查 N4 实测）。

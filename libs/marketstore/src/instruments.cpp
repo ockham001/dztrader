@@ -10,6 +10,7 @@
  */
 #include <dztrader/marketstore/instruments.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +155,15 @@ std::optional<std::int32_t> parse_date_days(std::string_view text) noexcept {
     if (month < 1 || month > 12 || day < 1 || day > 31) {
         return std::nullopt;
     }
-    return dztrader::Date{year, month, day}.days_since_epoch();
+    // 月内日历校验：`2026-02-30` 这类越界日期按非法处理（否则会被 chrono 归一成 3 月 2 日，
+    // 写端/取数侧拿到一个「合法但错日」的天数）。
+    const std::chrono::year_month_day ymd{std::chrono::year{year},
+                                          std::chrono::month{static_cast<unsigned>(month)},
+                                          std::chrono::day{static_cast<unsigned>(day)}};
+    if (!ymd.ok()) {
+        return std::nullopt;
+    }
+    return dztrader::Date{ymd}.days_since_epoch();
 }
 
 std::optional<std::int64_t> parse_utc_iso8601_epoch_ms(std::string_view text) noexcept {
@@ -215,6 +224,26 @@ std::string_view option_type_text(std::int32_t option_type) noexcept {
 }  // namespace instruments_internal
 
 const dbschema::TableSchema& instruments_schema() { return kInstruments; }
+
+std::string_view instrument_option_type_token(std::int32_t option_type) noexcept {
+    return instruments_internal::option_type_text(option_type);
+}
+
+std::optional<std::int32_t> instrument_parse_date_text(std::string_view text) noexcept {
+    return instruments_internal::parse_date_days(text);
+}
+
+std::string instrument_format_date_text(std::int32_t days) {
+    return instruments_internal::format_date_dash(days);
+}
+
+bool instrument_date_is_na(std::int32_t days) noexcept {
+    return instruments_internal::is_empty_date_days(days);
+}
+
+std::string instrument_format_utc_iso8601(std::int64_t epoch_ms) {
+    return instruments_internal::format_utc_iso8601(epoch_ms);
+}
 
 const char* instrument_rejection_reason(const InstrumentRecord& r,
                                         std::string_view gateway) noexcept {

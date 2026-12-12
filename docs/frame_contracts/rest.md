@@ -1143,8 +1143,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 `market.db` 的写库动作全部由数据提供商工具在子进程中完成（ADR 0082 决策 1/3）；dzweb 只做「**写 `platform.db` 的批次头与批次状态**、读暂存与合约表、spawn 子进程、转发结果」，对 `market.db` 仍然**只读**（ADR 0078 决策 1 的边界不变）。本组端点**不新增任何帧**、不占帧号；dzweb 与子进程之间不引入帧协议（ADR 0078 已否决该形态）。
 
-<!-- pending-symbol: dzdp_gm (#819) -->
-
 **权限**：批次与预览读端点 = 所有已认证用户；写端点（创建 / 提交 / 取消 / 提供商配置）**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。**提供商配置读端点同样仅 admin**——它返回凭据的脱敏投影，凭据仅 admin 可见（#812 用户故事「仅 admin 才能看到和修改提供商凭据」）；#812「读 = 已认证」只覆盖批次与预览，配置读取不适用。
 
 **批次状态机**：fetching（取数中）→ ready（就绪）→ committing（提交中）→ committed（已提交）；另有终态 discarded（已放弃，用户取消）、abandoned（已淘汰，gc 回收）、failed（失败）。非法状态迁移必须回明确错误（见各端点错误表）。批次头与暂存行住在 dzweb 的 `platform.db`（ADR 0082 决策 2）；暂存表的列定义从 `instruments` 表 schema 声明机械派生，并在启动时断言两张表列集合一致（实现票 #818）。

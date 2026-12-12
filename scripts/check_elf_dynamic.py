@@ -75,6 +75,9 @@ TARGETS: tuple[tuple[str, str], ...] = (
     ("dz_live_cli", "dz_live_cli"),
     # #766：openctp TTS 兼容柜台网关，产物住子目录（ADR 0081 决策 5）。
     ("dztd_ctp_tts", "dztd_ctp_tts/dztd_ctp_tts"),
+    # #819：掘金数据提供商工具，产物住子目录（GM SDK 伴生库与 CTP 同名不同源）；
+    # `$ORIGIN` RPATH 用来命中随包分发的 libgm3-c.so。
+    ("dzdp_gm", "dzdp_gm/dzdp_gm"),
 )
 
 # ---- ELF64 常量（只列解析需要的；数值取自 Elf64 规范） ----------------------

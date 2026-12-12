@@ -26,8 +26,6 @@
 
 - **前端入口**：本契约的合约数据只有 DB 查询通路，无帧、无读 REST/WS 入口。唯一相关的前端入口是「数据管理」页的第三方导入端点组（管理面写路径，仅 admin，见契约 rest §2.12）；它不涉及帧、不改变本契约的查询语义。
 
-<!-- pending-symbol: dzdp_gm (#819) -->
-
 ### 2.1 写入者与覆盖关系
 
 行情库 `market.db` 有**四个写入者**（ADR 0073 / 0078 / [ADR 0082](../adr/0082-third-party-instrument-import-writer.md)）；其中写 `instruments` 表的是三个（master 只建库、播种交易小节，不写本表）：

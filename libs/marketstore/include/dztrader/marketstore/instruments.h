@@ -22,6 +22,7 @@
 #define DZTRADER_MARKETSTORE_INSTRUMENTS_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -103,6 +104,32 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 /// 重建失败」更根本，且不依赖其它字段（合并可能补齐 A 类字段，身份不在其列）。
 [[nodiscard]] const char* instrument_namespace_mismatch_reason(
     const InstrumentRecord& record) noexcept;
+
+/// `YYYY-MM-DD` 文本 → `DzDate` 天数；形状或日期非法返回 `std::nullopt`。
+///
+/// 与写端（`bind_instrument`）共用同一份解析：数据提供商工具把提供商日期文本截成
+/// `YYYY-MM-DD` 后走这里，不另写一套日期解析。
+[[nodiscard]] std::optional<std::int32_t> instrument_parse_date_text(
+    std::string_view text) noexcept;
+
+/// `DzDate` 天数 → `YYYY-MM-DD` 文本（不处理哨兵；`days <= 0` 时由调用方决定落哪个哨兵）。
+[[nodiscard]] std::string instrument_format_date_text(std::int32_t days);
+
+/// 日期列「空」判定（契约 instrument §4.2「哨兵视为空」）：`days <= 0` 或
+/// `1900-01-01` / `9999-12-31` / 提供商侧 `2038-01-01`——按空处理才可被补缺模式填充。
+[[nodiscard]] bool instrument_date_is_na(std::int32_t days) noexcept;
+
+/// epoch ms → UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`）：合约 `updated_at` 与导入批次头
+/// `created_at` / `updated_at` 共用的时间戳格式，只有这一份实现。
+[[nodiscard]] std::string instrument_format_utc_iso8601(std::int64_t epoch_ms);
+
+/// `option_type` 列的文本编码（契约 instrument §4：`call` / `put`；非期权 = NULL）。
+///
+/// 写端与读端共用这一份编码：合约表写端（`bind_instrument`）与数据提供商工具写暂存行
+/// （暂存表列与合约表同形）各自手写 `"call"` / `"put"` 字面量，会在编码口径变化时静默漂移。
+///
+/// @return `DZ_OPTION_CALL` → `"call"`；`DZ_OPTION_PUT` → `"put"`；其余 → 空串（写端落 NULL）
+[[nodiscard]] std::string_view instrument_option_type_token(std::int32_t option_type) noexcept;
 
 /// InstrumentRecord -> `instruments` upsert 命名参数（schema v2 / ADR 0071；15 列，零 ext）。
 ///
