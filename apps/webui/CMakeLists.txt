@@ -62,6 +62,9 @@ add_library(dzweb_obj OBJECT
     data_browser_query.cpp
     data_browser_delete.cpp
     data_browser_controller.cpp
+    data_import_store.cpp
+    data_import_service.cpp
+    data_import_controller.cpp
 )
 target_link_libraries(dzweb_obj PUBLIC
     Drogon::Drogon
@@ -146,7 +149,7 @@ foreach(testfile ${WEBUI_TESTS})
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
-    if(testname MATCHES "^(td_|data_browser)")
+    if(testname MATCHES "^(td_|data_browser|data_import)")
         # 契约 rest §2.9 / §2.11 的读路径测试必须用**真 schema** 建库（tdstore / marketstore
         # 单源声明）：手抄 DDL 会让 schema 漂移在测试里静默通过。data_browser_* 用例只用
         # marketstore 建行情库（不建 trade.db），与 td_* 共用同一条件，保持「读路径测试 =

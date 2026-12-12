@@ -391,7 +391,7 @@ dzdp_gm -h | --help
   重试、警告一律 stderr，失败行首为 `error: <prose> | k=v`（token 永不出现——配置模块负责
   脱敏，见 §8.7）。
 
-### 8.3 退出码（唯一真相源：`apps/dp/gm/provider_error.h`）
+### 8.3 退出码（唯一真相源：`libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`）
 
 | 码 | 含义 |
 |---|---|
@@ -416,9 +416,12 @@ dzdp_gm -h | --help
 | 18 | 提交结果未确认（`commit_unconfirmed`：apply 已提交但收尾失败，批次留 `committing`，由 gc 收敛） |
 | 19 | 取消结果未确认（`discard_failed`：暂存是否清干净未知，**不得声称已删除**） |
 
-`provider_error.h` 是退出码的**唯一真相源**：12–19 是 #820 按《帧契约：rest》§2.12.4 与
-《帧契约：rest》§2.12.5 的错误分类拆出的码，0–11 的既有含义与取值不变；#821 的 REST 端点
-直接按退出码映射 HTTP 状态（§8.8 的映射表），不解析 stderr 文本。
+退出码**取值**的唯一真相源是 `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`
+（#821 引入）：这是 dzweb REST 端点与 `dzdp_*` 子进程之间的**进程间契约**，两侧各写一份字面量
+必然在改一处时静默错位（把未确认说成成功正是这个特性最危险的错误）。`apps/dp/gm/provider_error.h`
+的 `kExit*` 只是它的别名，CLI 调用点与 usage 文本一字不变。12–19 是 #820 按《帧契约：rest》
+§2.12.4 与《帧契约：rest》§2.12.5 的错误分类拆出的码，0–11 的既有含义与取值不变；#821 的 REST 端点直接按
+退出码映射 HTTP 状态（§8.8 的映射表），不解析 stderr 文本。
 
 `--timeout-seconds`（默认 300，0 关闭）是本地看门狗：GM SDK 在 7001/7050 不可达时于 C 层
 **无限等待**（§2.1），到点直接 `_Exit(10)`；**批次停在 fetching、不写库**——这正是异常安全
@@ -561,7 +564,7 @@ CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
 | exit | 语义 | REST 映射 |
 |---|---|---|
 | 0 | 成功 / 幂等回放 | 200 |
-| 2 | 用法错误 | 400 bad request |
+| 1 / 2 / 其它未列码 | 未分类 / 用法错误（正常 argv 不会出现；提交已发起时是否生效不可判） | 归「结果未确认」：commit 504 / 500（500 用于子进程无退出码），discard 500（《帧契约：rest》§2.12.4「退出码不可判」） |
 | 11 | 暂存不可用 / 本地错误 | 503（code 字段 staging_unavailable） |
 | 12 | 批次不存在 | 404 `batch_not_found` |
 | 13 | 批次状态非法 | 400 `invalid_batch_state` |
@@ -574,8 +577,17 @@ CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
 | 1 | 未分类 | 500 |
 
 **`committing` 收敛归 gc**：子进程超时 / 异常退出 / 结果不可判时批次停在 `committing`，由
-`dzdp_gm gc` 重算 plan 后收敛（§8.11）；dzweb 读批次详情时也可自行核对，按《帧契约：rest》
-§2.12.4 的「能确定已提交 / 能确定未提交 / 仍无法判定」三分处理。
+`dzdp_gm gc` 重算 plan 后收敛（§8.11）。#821 的读详情路径**不复制**这套三分判定：对
+`committing` + `failure.code=commit_unconfirmed` 的批次，dzweb 下一次读详情时 spawn
+`dzdp_gm gc --batch-id N --committing-stale-seconds 0` 让 gc 收敛，再回读批次返回——收敛规则
+只有 `gc_command.cpp` 一份实现。
+
+**运行期细节（#821 实测）**：dzweb 用 #816 的 `ProcessRunner` 跑子进程，**取数 runner 超时
+10 分钟**（大于 CLI 自己的 300 s 本地看门狗，超时先由 CLI 归类并写批次 `failed`）；控制类命令
+（commit / discard / gc 核对）runner 超时 2 分钟。`dzdp_gm` 可执行文件在 dzweb 同级的
+`dzdp_gm/` 子目录（GM SDK 伴生库必须一进程一目录）；创建批次前做一次存在性预检，失败回 502
+`provider_spawn_failed` 且批次行已置 `failed` 供追溯。提交成功经既有 `notify_ui` 通道推一条
+汇总通知（各计数 + 拒绝原因分类，不新增帧 / 不建表）。
 
 **已知缺口**：gc 对「已应用但未收尾」的批次收敛为 `committed` 时，`summary` 由重算 plan
 **重建**（`insert=0` / `fill=0` / `unchanged=N`），不是原始 apply 的计数；#821 展示 summary 时
