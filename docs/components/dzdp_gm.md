@@ -1,14 +1,14 @@
 # dzdp_gm —— 掘金量化数据提供商
 
 dzdp_gm 是从**掘金量化（myquant）**第三方终端拉取合约元数据、补写本系统合约表的数据提供商
-（设计与边界见 #812，接线实现见 #819 起）。
+（设计与边界见 #812 与 [ADR 0082](../adr/0082-third-party-instrument-import-writer.md)，接线实现见 #819 起）。
 
 本文档当前承载 **#817 真机探针的四项「调用形态」结论**（2026-12-12 实测），是 #819 起实现票的
 直接依据；后续票在此扩写进程架构、配置、错误分流与测试接缝。文中每个结论都附实测命令口径、
 **原始错误码与返回条数**；原始日志在 `.cache/817/`（不入库，可按 §6 复现）。
 
-结论一句话：**四项里三项与设计假设一致，一项不一致**——历史截面的回溯边界**不会**报
-「超出业务授权范围」（见 §3.3）。
+结论一句话：**四项里三项与设计假设一致；一项（§3.3）与 AC 预期不符**——历史截面的回溯边界
+**不会**报「超出业务授权范围」；§3.1 的「若报令牌错误则退回旧调用」是条件句，实测条件不成立。
 
 ---
 
@@ -17,13 +17,13 @@ dzdp_gm 是从**掘金量化（myquant）**第三方终端拉取合约元数据�
 | 项 | 实测值 | 说明 |
 |---|---|---|
 | 探针日期 | 2026-12-12（周六，**非交易日**） | 截面类调用的「今天」语义与交易日不同，见 §3.2 |
-| 终端地址 | `192.168.0.20:7001`（Windows 主机 ocm_think_p15） | 从 Linux 开发机经 SSH 隧道接入，见 §2 |
+| 终端地址 | `192.168.0.20:7001`（Windows 终端主机，主机名已脱敏） | 从 Linux 开发机经 SSH 隧道接入，见 §2 |
 | 终端版本 | 3.23.0.9 | 掘金终端「关于」页 |
-| 账号 | 18521002812，终端界面显示「基础版」 | **免费/基础版**；SDK 无权益查询接口，只能看界面 |
+| 账号 | 基础版账号（手机号已脱敏），终端界面显示「基础版」 | **免费/基础版**；SDK 无权益查询接口，只能看界面 |
 | Python SDK | `gm` **3.0.193**（包版本），C SDK **3.9.10** | 两个版本号不同，不要混用（见 §3 各表） |
 | Python 环境 | `.cache/tq/venv`，Python 3.14.4 | 仅作对照验证，**不是产品依赖**；调用需 `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` |
 | C++ SDK | `third_party/gm/linux`（3.9.10，含头文件与 `libgm3-c.so`） | #814 已入库；`get_version()` 返回 `3.9.10` |
-| 连接方式 | `set_serv_addr("127.0.0.1:7001")` + `set_token(<token>)` 后**直接调用数据函数** | 无需 `Strategy::run()` / `gmi_init()`，C++ 侧实测（§4） |
+| 连接方式 | `set_serv_addr("127.0.0.1:7001")` + `set_token(<token>)` 后**直接调用数据函数** | 无需 `Strategy::run()`（gmi_init 是 Python 封装内部初始化，vendored C++ 头文件无此符号）；C++ 侧实测（§4） |
 
 本票四项结论都来自「同一份 `libgm3-c.so`」：Python 包内的动态库与 C++ SDK 入库的二进制哈希一致
 （#812 已查实），因此 **Python 侧验证过的调用形态对 C++ 成立**；本文档另用一条独立 C++ 探针
@@ -47,15 +47,15 @@ Windows 终端机器上实际监听两组端口：
 
 - 直连 `192.168.0.20:7001` 时，`ss` 观测到 SDK 向 `192.168.0.20:7050` 持续 `SYN-SENT`；
   `get_instruments(...)` 300 s 不返回、不抛错；
-- 同时转发 7050 后，同一调用 **0.56 s** 返回（§3.1）。
+- 同时转发 7050 后，同一调用 **0.56 s** 返回（本票 Python/C++ 探针实测）。
 
 ### 2.2 可行接入形态（本票采用）
 
-SDK 由 `set_serv_addr(…)` 传入地址 的 **host** 推导数据服务端口（7001→7050）。因此：
+SDK 由 `set_serv_addr(…)` 传入地址的 **host** 推导数据服务端口（7001→7050）。因此：
 
 ```bash
 # 本机同时转发两个端口，serv_addr 指向本机
-ssh -F /dev/null -N -L 7001:127.0.0.1:7001 -L 7050:127.0.0.1:7050 ockham@192.168.0.20
+ssh -F /dev/null -N -L 7001:127.0.0.1:7001 -L 7050:127.0.0.1:7050 <user>@<terminal-host>
 # Python/C++ 侧
 api.set_serv_addr("127.0.0.1:7001")   # C++: set_serv_addr("127.0.0.1:7001")
 api.set_token(os.environ["GM_TOK"])    # C++: set_token(getenv("GM_TOK"))
@@ -80,15 +80,15 @@ api.set_token(os.environ["GM_TOK"])    # C++: set_token(getenv("GM_TOK"))
 ### 3.1 项1：分类参数**不触发**令牌类错误；正确分类码是 1040 而不是常量 4
 
 **结论**：主调用所需的分类参数（`sec_type1=…`/`sec_type2=…`）**不会**触发令牌类错误，
-**不需要**退回旧调用。正确取值不是 SDK 里的 `SEC_TYPE_FUTURE=4`，而是**复合分类码**：
+**不需要**退回旧调用。正确取值不是 Python 包里 `gm.enum.SEC_TYPE_FUTURE=4`（Python 侧枚举，非 C++ 头文件宏），而是**复合分类码**：
 
 | sec_type1 | 含义 | 实测条数 |
 |---|---|---|
-| **1040** | 期货（含 659 个虚拟合约） | 11,321（静态）/ 10,690（全历史截面） |
+| **1040** | 期货（含 659 个虚拟合约） | 11,321（静态）/ 10,690（最新截面） |
 | 0 | 不过滤（全部大类） | 22,799（静态） |
 | 104001 / 104003 / 104006 | sec_type2：股指 / 商品 / 国债期货 | 614 / 10,527 / 180 |
 
-传 `sec_type1=4`（或任意其它非法值）**不报错**：`status=0` + **0 行**，静默空结果。
+传 `sec_type1=4`（以及本次复测的 11 个其它非法值 1,2,3,5,6,7,8,10,20,100,4001）**不报错**：`status=0` + **0 行**，静默空结果。
 
 **实测证据**：
 
@@ -103,27 +103,29 @@ api.set_token(os.environ["GM_TOK"])    # C++: set_token(getenv("GM_TOK"))
 
 - 历史上（12-07 会话）该错误确实在**新数据函数 `get_symbol_infos(…)` 路径**上出现过
   （`sec_type1=2/1010/1001` 三次均 1026），但当时**从未传过正确值 1040**；
-- 本次用同样「错值」复测：`status=0` + 0 行，**没有 1026**；用正确值 1040 正常返回 11,321 行；
+- 本次复核旧会话的三个值：**1010 是新接口的有效码**（今天返回 5,684 行、无 1026，旧会话的 1026 更可能是
+  偶发令牌刷新而非取值错误），`2` 复测为 0 行、无 1026，`1001` 未单独复测；另测 11 个非法值均
+  `status=0` + 0 行、无 1026；用正确值 1040 正常返回 11,321 行；
 - 本次上百次调用中 1026 仍出现 **2 次**，但都发生在**与分类参数无关**的调用上
   （`get_instruments()` 全量一次；`get_history_instruments(…)` 宽日期区间一次，10.05 s 后抛出），
   且**重试均成功**（同进程连打 6 次全量 `get_instruments(…)` 全部 OK，2.0–2.2 s/次）。
 
-**与设计假设的差异**：设计假设是「主调用分类参数报令牌错误 → 退回旧调用」；实测**不需要退回**。
-1026 是**偶发、可重试**错误，不应按「鉴权失败/无权限」降级处理。
+**与设计假设的差异**：设计假设是条件句「**若**主调用分类参数报令牌错误，**则**退回旧调用」；实测条件
+**不成立**（不报错），因此**不需要退回**。另：1026 是**偶发、可重试**错误，不应按「鉴权失败/无权限」降级。
 
 **对实现的影响**：直接用 `sec_type1=1040`；把 1026 归入「可重试（退避 1–2 次）」，
-不要当永久失败、不要因此切旧接口。旧调用兜底路径仍成立（§3.2：`get_instruments()` 无参 20,895 行、
-36 列、数值为 `double`），但**不是必需**。
+不要当永久失败、不要因此切旧接口。旧调用兜底路径仍成立（§3.2：`get_instruments()` 无参 20,895 行；Python 侧返回 36 列、数值为
+`double`；C++ 老接口 `DataSet` 只有 17 列，见 §4），但**不是必需**。
 
 ### 3.2 项2：不给过滤条件的查询**包含已退市合约**，静态字段一趟拿全
 
-**结论**：成立。省略时间/过滤的查询返回**全历史截面（含已退市）**，不是「今天」：
+**结论**：成立。省略时间/过滤的查询返回**最新截面（含已退市，每个标的的最后一条日频快照）**，不是「今天」：
 
 | 调用 | 返回条数 | 说明 |
 |---|---|---|
 | `get_symbol_infos(sec_type1=0)`（静态） | **22,799**，1.5 s | 全部标的、全部历史；每条都带 `listed_date` 与 `delisted_date` |
 | `get_symbols(sec_type1=0, trade_date 省略)`（全历史日频截面） | **21,822**，3.27 s | 每个标的最后一条日频快照 |
-| `get_symbols(sec_type1=1040, trade_date 省略)` | **10,690** | 期货类全历史截面（10,031 期货 + 659 虚拟合约） |
+| `get_symbols(sec_type1=1040, trade_date 省略)` | **10,690** | 期货类最新截面（10,031 期货 + 659 虚拟合约） |
 | `get_instruments()`（老接口，无参） | **20,895**，2.1–2.7 s | 含已退市；比静态表少 1,904 个「从未产生日频快照」的标的 |
 
 已退市证据（静态表）：
@@ -135,7 +137,7 @@ api.set_token(os.environ["GM_TOK"])    # C++: set_token(getenv("GM_TOK"))
 **注意「不给过滤」的具体形态**：新接口 `get_symbol_infos(…)` / `get_symbols(…)` 的 `sec_type1=…` 是
 **必填无默认**，所以「不过滤」要显式传 `sec_type1=0`；真正零参的是老接口 `get_instruments()`。
 
-**与设计假设的差异**：无——与交接文档 §四「`trade_date` 省略 = 全历史截面含已退市」一致，
+**与设计假设的差异**：无——与 #812 已查实事实「`trade_date` 省略 = 最新截面含已退市」一致，
 本次把该断言升级为真机实测。
 
 **对实现的影响**：静态字段**一趟拿全**（22,799 行，一次调用）；日频字段
@@ -145,7 +147,7 @@ api.set_token(os.environ["GM_TOK"])    # C++: set_token(getenv("GM_TOK"))
 **字段差异陷阱**：`SymbolInfo`（静态）**有** `price_tick`/`listed_date`/`delisted_date`、**没有**
 `multiplier`/`SymbolContent.margin_ratio`；`SymbolContent`（日频）**有** 合约乘数 / 保证金率 `SymbolContent.margin_ratio` 等
 （`third_party/gm/linux/include/gmdef.h` 的 `SymbolInfo` / `SymbolContent` 结构）。C++ 老接口 `get_history_instruments(…)` 的
-`DataSet` 只有 17 列动态字段，**不含** `price_tick`/`listed_date`/`delisted_date`/`SymbolInfo.sec_name` 等静态列
+`DataSet` 只有 17 列动态字段，**不含** `price_tick`/`listed_date`/`delisted_date`/`SymbolInfo.sec_name`
 等静态列——静态字段必须走 `get_symbol_infos(…)` 或 `get_instrumentinfos(…)`（§4）。
 
 ### 3.3 项3：历史截面回溯到 **2005 年**（数据覆盖边界），**不报**「超出业务授权范围」
@@ -197,8 +199,8 @@ message=超出业务授权范围; [ERR_NO_DATA_PERMISSION] rpc error: code = Per
 - 不能靠 2002 判断历史截面越界；应把每合约的 `start_date` 取 `listed_date`（或统一 2005-01-01）、
   `end_date` 取 `delisted_date`，**以「0 行」判定无数据**并计入跳过统计，**不要重试**；
 - 全量导入的「最早可导年份」实测是 **2005**（最早有日频截面的样本是 2005-01-04 的 `SHFE.fu0506`）；
-  1999 年合约（`CZCE.WT901`）返回 0 行，2000–2004 区间在日频合并宇宙中没有样本合约。
-  静态字段不受此限（静态表覆盖到 1995 年挂牌合约）。
+  1999 年合约（`CZCE.WT901`）返回 0 行；历史交易日截面只抽测了 2000-01-04（0 行）与 2005-01-04（79 行），
+  2001–2004 未直接抽测。静态字段不受此限（静态表覆盖到 1995 年挂牌合约）。
 
 ### 3.4 项4：「全部历史合约」单次调用**未见条数/请求体上限**，元数据取数不需要分批
 
@@ -208,7 +210,7 @@ message=超出业务授权范围; [ERR_NO_DATA_PERMISSION] rpc error: code = Per
 |---|---|---|---|
 | `get_symbol_infos(sec_type1=0)` 静态全量 | **22,799** 行 | 1.5 s | 9 个交易所分别调用求和 = 22,799（相等，未截断） |
 | `get_instruments()` 日频合并全量 | **20,895** 行 | 2.1–2.7 s | 9 个交易所分别调用求和 = 20,895（相等） |
-| `get_symbols(sec_type1=0, trade_date 省略)` 全历史截面 | **21,822** 行 | 3.27 s | — |
+| `get_symbols(sec_type1=0, trade_date 省略)` 最新截面 | **21,822** 行 | 3.27 s | — |
 | 请求体：一次传 **20,895 个 symbols** 给 `get_instruments(symbols=…)` | 20,895 行 | 2.39 s | 未见请求体上限 |
 
 **逐日历史截面的批量行为**（`get_history_instruments(symbols=…)`，全生命周期 1990→2026）：
@@ -229,8 +231,9 @@ message=超出业务授权范围; [ERR_NO_DATA_PERMISSION] rpc error: code = Per
 > 两套口径都可用，但取「最新合约清单」用前者、取「该日全量合约集合」用后者，不要混算。
 
 > 官方文档写「`get_history_instruments(…)` 单次最多返回 33,000 条」，实测到 **592,423 条**仍正常返回，
-> 说明该数字不是硬上限（或已过时）。但**不要用它做单次全量**：约 100 行/合约，全部 10,031 个
-> 期货合约的全生命周期约 100 万行——实测「10,031 标的 × 全历史（1990→2026）」单次调用
+> 说明该数字不是硬上限（或已过时）。但**不要用它做单次全量**：实测 3,000 标的 = 592,423 行
+> （≈197.5 行/合约），全部 10,031 个期货合约的全生命周期约 **200 万行**——实测「10,031 标的 ×
+> 全历史（1990→2026）」单次调用
 > **700 s 内未返回**（超时中止，无错误码）。实现若需要逐日全历史，按「每合约一次」或按行数
 > 预算分批；3,000 标的 / 592,423 行 / 80.6 s 可作可用性参考。
 
@@ -251,7 +254,7 @@ C++ 侧函数与结构体在 `third_party/gm/linux/include/gmapi.h` / `gmdef.h`�
 |---|---|---|---|
 | 连接 | `set_serv_addr(addr)` / `set_token(tok)` / `get_version()` | 同名 C 函数 | C++ `get_version()` = `3.9.10`（C SDK 版本）；Python `gm.__version__` = `3.0.193` |
 | 静态基本信息（全历史） | `get_symbol_infos(sec_type1, sec_type2=0, exchanges=None, symbols=None)` | `DataArray<SymbolInfo>* get_symbol_infos(long long sec_type1, long long sec_type2=0, const char* exchanges=NULL, const char* symbols=NULL)` | `SymbolInfo`（`gmdef.h`）：`symbol, sec_type1, sec_type2, board, exchange, sec_id, sec_name, sec_abbr, price_tick, trade_n, listed_date, delisted_date, underlying_symbol, option_type, option_margin_ratio1/2, call_or_put, conversion_start_date, update_time, sec_type, delisting_begin_date` |
-| 指定交易日截面（含日频动态） | `get_symbols(sec_type1, sec_type2=0, exchanges=None, symbols=None, skip_suspended=True, skip_st=True, trade_date="")` | `DataArray<SymbolContent>* get_symbols_by_date(long long sec_type1, long long sec_type2=0, const char* exchanges=NULL, const char* symbols=NULL, bool skip_suspended=true, bool skip_st=true, const char* trade_date=NULL)` | `SymbolContent`（`gmdef.h`）：`trade_date, is_adjusted, is_suspended, position, settle_price, pre_settle, pre_close, upper_limit, lower_limit, turn_rate, adj_factor, margin_ratio, conversion_price, exercise_price, multiplier` + 内嵌 `info`（`SymbolInfo`） |
+| 指定交易日截面（含日频动态） | `get_symbols(sec_type1, sec_type2=0, exchanges=None, symbols=None, skip_suspended=True, skip_st=True, trade_date="")` | `DataArray<SymbolContent>* get_symbols_by_date(long long sec_type1, long long sec_type2=0, const char* exchanges=NULL, const char* symbols=NULL, bool skip_suspended=true, bool skip_st=true, const char* trade_date=NULL)` | `SymbolContent`（`gmdef.h`）：`trade_date, is_adjusted, is_suspended, position, settle_price, pre_settle, pre_close, upper_limit, lower_limit, turn_rate, adj_factor, margin_ratio, conversion_price, exercise_price, multiplier, is_st` + 内嵌 `info`（`SymbolInfo`） |
 | 单标的全生命周期日频 | `get_history_symbol(symbol, start_date="", end_date="")` | `DataArray<SymbolContent>* get_history_symbol(const char* symbol, const char* start_date=NULL, const char* end_date=NULL)` | 同 `SymbolContent`（实测 `SHFE.rb1501` 243 行，与老接口一致） |
 | 老接口：最新/全历史合并截面 | `get_instruments(symbols=None, exchanges=None, sec_types=None, …)` | `DataSet* get_instruments(const char* exchanges=NULL, const char* sec_types=NULL, const char* fields=NULL)` | **C++ 老接口没有 `symbols` 参数**；`DataSet` 游标式：`status()/is_end()/next()/get_real()/get_long_integer()/get_string()`。17 列：`adj_factor, conversion_price, conversion_start_date, created_at, is_suspended, lower_limit, margin_ratio, multiplier, position, pre_close, pre_settle, sec_level, settle_price, strike_price, symbol, underlying_symbol, upper_limit` |
 | 老接口：静态信息 | `get_instrumentinfos(…)` | `DataSet* get_instrumentinfos(const char* symbols=NULL, exchanges=NULL, sec_types=NULL, names=NULL, fields=NULL)` | 11 列：`conversion_price, conversion_start_date, delisted_date, exchange, listed_date, price_tick, sec_id, sec_name, sec_type, symbol, underlying_symbol` |
@@ -279,7 +282,7 @@ C++ 侧函数与结构体在 `third_party/gm/linux/include/gmapi.h` / `gmdef.h`�
 |---|---|
 | 账号版本 | 终端界面「基础版」（免费）；SDK **无**权益查询接口（`get_version()` 只返回版本号） |
 | SDK 版本 | Python 包 `3.0.193`；C SDK / C++ SDK `3.9.10`（`get_version()`） |
-| 全市场期货合约量级 | 静态表 **11,321** 条（期货 1040；含 659 虚拟合约）；其中有日频快照的 **10,031** 条（已退市 9,130 / 在市 901）；全历史截面 10,690；单交易日截面（2026-12-11）按 `get_symbols(…)` 为 1,511 / 按 `get_history_instruments(…)` 为 880（口径见 §3.4） |
+| 全市场期货合约量级 | 静态表 **11,321** 条（期货 1040；含 659 虚拟合约）；其中有日频快照的 **10,031** 条（已退市 9,130 / 在市 901）；最新截面 10,690；单交易日截面（2026-12-11）按 `get_symbols(…)` 为 1,511 / 按 `get_history_instruments(…)` 为 880（口径见 §3.4） |
 | 分类码 | `sec_type1=1040`（期货）、`0`（不过滤）；`sec_type2=…` 104003 商品 / 104001 股指 / 104006 国债 |
 | 限流配额（官方文档） | 通用数据接口 5 分钟 1,000 次 / 24 h 5 万次 / 日 60 万次 |
 | 停牌/ST 过滤 | `skip_suspended=false`/`skip_st=false` 默认 `true`，要全量必须显式传 `false`（本次所有全量调用均传 false） |
@@ -309,6 +312,11 @@ print('merged rows', len(r2))
 
 C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linux/include … -lgm3-c`）。
 
+> **复现口径**：上述脚本与 `.cache/tq/venv` 均**不入库**（本机证据目录，可能被清理），复现需自建
+> Python 环境（`gm==3.0.193` + `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`）并自备 token。
+> 文中次生统计（9,616/1,705、614/10,527/180、9,130/901、1,904 等）由探针落盘的
+> `symbol_infos_all.json` / `instruments_all.json` 复算，一手脚本与输出在 `.cache/817/`。
+
 ---
 
 ## 7. 未验证 / 遗留
@@ -317,7 +325,7 @@ C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linu
 - **逐日历史截面的超大批量**：1,000 标的 143,194 行（21.0 s）、3,000 标的 592,423 行（80.6 s）
   均正常返回；「全部 10,031 标的 × 全历史」单次调用 **700 s 未返回**（超时中止，未取得错误码，
   不排除更长等待会返回）。实现若需要逐日全历史，按「每合约一次」或按行数预算分批。
-- **期权/股票/基金/债券类别**：本期不导入（#812 Out of Scope），未做全量验证；分类码
-  `sec_type1=1010/1020/1030/1050/1060/1070` 的有效性只验证了「返回条数」层面的一部分。
+- **期权/股票/基金/债券类别**：本期不导入（#812 Out of Scope），未做全量验证；分类码只实测了
+  1010（静态 5,684 行 / 指定交易日截面 5,302 行）与 1040（期货），1020/1030/1050/1060/1070 未验证。
 - **账号升级后的行为**：基础版结论；付费版授权窗口更大，但上述调用形态不变。
 - **C++ 侧仅用独立探针验证**（非 dzdp_gm 进程内）；#819 接线后需在真实进程里跑一次冒烟。
