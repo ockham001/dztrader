@@ -874,8 +874,8 @@ void AccountSession::on_rsp_user_login(const OnRspTdUserLoginField& f) {
     // 日切感知 (status 帧 date 变化) 随之失真; 跨日会话本身已由回报 TradingDay 校验判死
     // (#423), 但那次判死同样依赖正确的会话交易日. 宁可这次登录失败,
     // 也不带着错误的会话交易日进入 Ready.
-    // 注意: 失败后本进程不会自动重发登录 (状态停在 LoginFailed 直到人工登出重来或前置
-    // 断线), 该缺口见 #406.
+    // 注意: 失败后本进程不在同一登录链内重发登录 (状态停在 LoginFailed; 下一个登录时刻
+    // 由排程自动「先登出、再登录」, #791); 该缺口见 #406.
     // 发现 3 (评审 Important): 走 set_trading_day 而非直接赋值 — 日切/重连后新交易日的
     // 持仓为绝对态, 旧镜像 (key 不含日期) 会拦截新日首报, 必须在登录时清空 (spec §4.1 跨日清空).
     if (!trading_day_usable(f.days_since_epoch)) {
@@ -2373,8 +2373,11 @@ void AccountSession::notify_settlement_confirm_failed(TdFailureCode code,
     settlement_confirm_request_id_ = 0;
     settlement_confirm_attempts_ = 0;
     const auto notif = state_machine_.on_settlement_confirm_failed(code, reason, error_id);
-    push_notification(notif, settlement_confirm_failed_message(reason),
-                      "td settlement confirm failed notify failed");
+    // #808: 后段失败本不该带锁号, 但进程级标记按五个失败态的 last_error.error_id 观察 (#791),
+    // 文案与标记必须同源 —— 命中锁号三码时改说「已停止自动重试」。
+    push_notification(
+        notif, settlement_confirm_failed_message(reason, td_is_login_lockout_error(error_id)),
+        "td settlement confirm failed notify failed");
 }
 
 void AccountSession::notify_instruments_load_failed(TdFailureCode code,
@@ -2391,8 +2394,9 @@ void AccountSession::notify_instruments_load_failed(TdFailureCode code,
     // 与状态转移无顺序耦合：flush 只碰持久化队列，不改状态机。
     flush_instrument_persist_buffer();
     const auto notif = state_machine_.on_instruments_load_failed(code, reason, error_id);
-    push_notification(notif, instruments_load_failed_message(code, reason),
-                      "td instruments load failed notify failed");
+    push_notification(
+        notif, instruments_load_failed_message(code, reason, td_is_login_lockout_error(error_id)),
+        "td instruments load failed notify failed");
 }
 
 void AccountSession::req_login() {
@@ -2878,8 +2882,10 @@ void AccountSession::notify_position_query_failed(TdFailureCode code,
     // #790: 与其余失败出口同形态 —— 状态机转失败态 (写 last_error) 返回通知, 再上浮 UI。
     // 卡片由 last_error 持久展示原因, 本通知只负责第一时间弹出。
     const auto notif = state_machine_.on_position_query_failed(code, reason, error_id);
-    push_notification(notif, position_query_failed_message(code, reason),
-                      "td position query failed notify failed");
+    // #808: lockout 判定同 settlement / instruments 出口 (进程级标记按五个失败态观察, #791)。
+    push_notification(
+        notif, position_query_failed_message(code, reason, td_is_login_lockout_error(error_id)),
+        "td position query failed notify failed");
 }
 
 void AccountSession::cancel_position_query_retry_timer() {

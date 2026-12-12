@@ -305,7 +305,8 @@ std::optional<TdNotification> TdStateMachine::on_instruments_load_failed(TdFailu
         return std::nullopt;
     }
     // ADR 0059 决策 1: 停在失败阶段 (InstrumentsLoadFailed, 8/10「合约加载失败」),
-    // 不回退到 LoggedIn (6)。不进入 Ready、不接受下单, 同样不自动重试 (#406)。
+    // 不回退到 LoggedIn (6)。不进入 Ready、不接受下单, 同样不在同一登录链内自动重试
+    // (#406; 下一个登录时刻由排程自动恢复, #791)。
     // 段内原因写 last_error (契约 td-status §2.5)。
     set_last_error(code, message, error_id);
     set_state(TdState::InstrumentsLoadFailed);

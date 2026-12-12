@@ -323,17 +323,24 @@ inline constexpr int kSettlementConfirmMaxAttempts = 2;
 /// 标记), 因此不再有 `settlement_timeout` 文案分支。
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:结算单确认失败」/
 ///   「发送结算单确认请求失败（ret=-1）」)
+/// @param lockout true = `last_error.error_id` 命中柜台锁号三码 (#808)。后段失败本不该带锁号,
+///   但进程级标记按**五个失败态**的 `last_error.error_id` 观察 (#791 `TdLoginLockout`),
+///   所以三个后段出口也收该参数: 两处判据同源, 才不会出现「标记已停自动恢复、文案却承诺
+///   下一个登录时刻自动恢复」的不一致
 /// @return 形如「结算单确认失败（<原因>），本次登录不再重试，下一个登录时刻将自动登出重登」;
-///   reason 为空时不产出残缺括号
-std::string settlement_confirm_failed_message(const std::string& reason);
+///   锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」; reason 为空时不产出残缺括号
+std::string settlement_confirm_failed_message(const std::string& reason, bool lockout);
 
 /// 合约加载失败的通知正文 (纯构造便于断言, #488 / #496).
 /// @param code 段内原因码 (instruments_rejected / instruments_timeout; 决定前缀措辞)
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:未到合约加载时段」/
 ///   「查询 300 秒未收到最后一批响应」)
+/// @param lockout 语义同 settlement_confirm_failed_message (#808)
 /// @return 形如「合约加载失败（<原因>），本次登录不再重试，下一个登录时刻将自动登出重登」;
-///   reason 为空时不产出残缺括号
-std::string instruments_load_failed_message(TdFailureCode code, const std::string& reason);
+///   锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」; reason 为空时不产出残缺括号
+std::string instruments_load_failed_message(TdFailureCode code,
+                                            const std::string& reason,
+                                            bool lockout);
 
 // ============================================================================
 // 基准持仓查询的有限重试策略 (ADR 0049 决策 3)
@@ -384,9 +391,12 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 ///   「持仓查询失败」)
 /// @param reason 失败场景的中文说明 (柜台原文 / 超时时长 / 「柜台未返回错误信息」等;
 ///   为空时不产出残缺括号)
+/// @param lockout 语义同 settlement_confirm_failed_message (#808)
 /// @return 形如「持仓查询失败（柜台返回错误，错误码 3：…），本次登录不再重试，
-///   下一个登录时刻将自动登出重登」
-std::string position_query_failed_message(TdFailureCode code, const std::string& reason);
+///   下一个登录时刻将自动登出重登」; 锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」
+std::string position_query_failed_message(TdFailureCode code,
+                                          const std::string& reason,
+                                          bool lockout);
 
 // ============================================================================
 // 结算单原文拼接 (#739, 契约 td-data-sync §4 / td-status §2.2)

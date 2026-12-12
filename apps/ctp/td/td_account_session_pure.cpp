@@ -436,36 +436,41 @@ std::string login_failed_message(TdFailureCode code, const std::string& reason, 
                            reason, lockout);
 }
 
-std::string settlement_confirm_failed_message(const std::string& reason) {
+std::string settlement_confirm_failed_message(const std::string& reason, bool lockout) {
     // 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」.
     // #496 起状态机停在 SettlementConfirmFailed (7/10「结算单确认失败」), 界面本身已显示
     // 失败阶段, 所以不再需要解释「看起来像正常」(那是 #488 回滚到 LoggedIn 时的说法);
     // 后果是本次登录不再重试, 下一个登录时刻由排程自动「先登出、再登录」(#791 / #808)。
-    // 本段失败不可能是柜台锁号 (锁号只出现在认证/登录响应), 因此恒传 lockout=false。
+    // 后段失败本不该带柜台锁号, 但进程级标记按五个失败态的 last_error.error_id 观察 (#791),
+    // 所以这里同样接受 lockout: 标记停了自动恢复, 文案就必须说「已停止自动重试」(#808)。
     // #790: 超时路径已不再进本失败态 (见 td-status §2.2), 只剩柜台拒绝/发送被拒,
     // 因此不再需要「超时前缀」的第二套措辞 (传空串 = 无超时分支可走)。
-    return failure_message(false, "结算单确认失败", "", reason, /*lockout=*/false);
+    return failure_message(false, "结算单确认失败", "", reason, lockout);
 }
 
-std::string instruments_load_failed_message(TdFailureCode code, const std::string& reason) {
+std::string instruments_load_failed_message(TdFailureCode code,
+                                            const std::string& reason,
+                                            bool lockout) {
     // 同上 (#496): 停在 InstrumentsLoadFailed (8/10「合约加载失败」), 界面已显示失败阶段。
-    // 本段失败不可能是柜台锁号, 恒传 lockout=false (理由同 settlement_confirm_failed_message)。
+    // lockout 语义同 settlement_confirm_failed_message (#808)。
     return failure_message(code == TdFailureCode::InstrumentsTimeout, "合约加载失败",
-                           "合约加载超时", reason, /*lockout=*/false);
+                           "合约加载超时", reason, lockout);
 }
 
 bool position_query_retry_allowed(int retries_done) noexcept {
     return retries_done >= 0 && retries_done < kPositionQueryMaxRetries;
 }
 
-std::string position_query_failed_message(TdFailureCode code, const std::string& reason) {
+std::string position_query_failed_message(TdFailureCode code,
+                                          const std::string& reason,
+                                          bool lockout) {
     // 与 login_failed_message 同一口径: 只陈述事实 + 后果 + 下一步, 不承诺 UI 上不存在的
     // 操作 (#409)。#790 起停在 PositionQueryFailed (8/10「持仓查询失败」), 卡片另有
     // last_error 持久展示, 本通知只负责第一时间弹出。
-    // 本段失败不可能是柜台锁号, 恒传 lockout=false (理由同 settlement_confirm_failed_message)。
+    // lockout 语义同 settlement_confirm_failed_message (#808)。
     // 超时与前缀区分 (ADR 0059 决策 5): 只改前缀措辞, 处置完全一致。
     return failure_message(code == TdFailureCode::PositionTimeout, "持仓查询失败", "持仓查询超时",
-                           reason, /*lockout=*/false);
+                           reason, lockout);
 }
 
 std::string concat_settlement_fragments(const std::vector<std::string>& fragments) {
