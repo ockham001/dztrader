@@ -18,7 +18,6 @@
 #include "staging_store.h"
 
 namespace dztrader::dp::gm {
-namespace {}  // namespace
 
 CommandResult run_discard(const DiscardRequest& request) {
     std::optional<StagingStore> store;

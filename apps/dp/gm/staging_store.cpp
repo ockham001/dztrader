@@ -355,18 +355,7 @@ std::optional<ImportBatchRow> StagingStore::load_batch(std::int64_t batch_id) co
     if (!statement.execute_row()) {
         return std::nullopt;
     }
-    ImportBatchRow row;
-    row.batch_id = statement.column_int64(0);
-    row.provider = statement.column_text(1);
-    row.status = statement.column_text(2);
-    row.mode = statement.column_text(3);
-    row.request_json = statement.column_text(4);
-    row.summary_json = statement.column_text(5);
-    row.failure_json = statement.column_text(6);
-    row.created_at = statement.column_text(7);
-    row.updated_at = statement.column_text(8);
-    row.committed_at = statement.column_text(9);
-    return row;
+    return read_batch_row(statement);
 }
 
 void StagingStore::replace_staging_rows(std::int64_t batch_id,
