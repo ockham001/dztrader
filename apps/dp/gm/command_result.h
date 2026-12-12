@@ -3,7 +3,8 @@
  * @brief `commit / discard / gc` 的统一结果形状与输出（#820）
  *
  * 命令层（{@link run_commit()} 等，可单测）返回 {@link CommandResult}：成功 / 失败分类
- * 走退出码（`provider_error.h` 唯一真相源），成功输出是**单行 JSON**（stdout），诊断一律
+ * 走退出码（取值源 `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`，
+ * `provider_error.h` 的 `kExit*` 是别名），成功输出是**单行 JSON**（stdout），诊断一律
  * stderr——与 `fetch` 的输出纪律一致（#819 交接：`#821` 解析 stdout）。
  */
 #ifndef DZTRADER_DP_GM_COMMAND_RESULT_H_

@@ -10,7 +10,9 @@
  */
 #include <dztrader/marketstore/import_staging_schema.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +21,7 @@
 #include <vector>
 
 #include <dztrader/marketstore/instrument_schema.h>
+#include <dztrader/marketstore/instruments.h>
 
 namespace dztrader::marketstore {
 
@@ -272,6 +275,13 @@ std::string find_import_staging_schema_mismatch(sqlite3* platform_db) {
         }
     }
     return {};
+}
+
+std::string import_utc_now_iso8601() {
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    return instrument_format_utc_iso8601(static_cast<std::int64_t>(now_ms));
 }
 
 void assert_import_staging_schema(sqlite3* platform_db) {

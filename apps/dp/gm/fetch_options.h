@@ -26,6 +26,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <dztrader/marketstore/import_batch_state.h>
 #include <dztrader/marketstore/instrument_import.h>
 
 #include "provider_identity.h"
@@ -66,13 +67,16 @@ struct FetchOptions {
     std::optional<std::int64_t> batch_id;               ///< 续跑既有批次（dzweb 创建 / 崩溃重试）
     int timeout_seconds = kDefaultFetchTimeoutSeconds;  ///< 本地看门狗；0 = 关闭
 
-    /// 品类取值域（CLI token 与批次 request JSON 的 `product_classes` 元素）
-    static constexpr std::string_view kProductClassFutures = "futures";
-    static constexpr std::string_view kProductClassOption = "option";
+    /// 品类取值域（CLI token 与批次 request JSON 的 `product_classes` 元素）；取值定义在
+    /// 存储层（`marketstore::kImportProductClass*`，dzweb 的 REST 校验共用同一份）。
+    static constexpr std::string_view kProductClassFutures =
+        marketstore::kImportProductClassFutures;
+    static constexpr std::string_view kProductClassOption = marketstore::kImportProductClassOption;
 
-    /// 范围 token（契约 rest §2.12.2：`latest` / `trading_day`）
-    static constexpr std::string_view kScopeLatest = "latest";
-    static constexpr std::string_view kScopeTradingDay = "trading_day";
+    /// 范围 token（契约 rest §2.12.2：`latest` / `trading_day`）；取值定义在存储层
+    /// （`marketstore::kImportScope*`，dzweb 的 REST 校验共用同一份）。
+    static constexpr std::string_view kScopeLatest = marketstore::kImportScopeLatest;
+    static constexpr std::string_view kScopeTradingDay = marketstore::kImportScopeTradingDay;
 
     /// 默认提供商（与 `libs/platform` 配置模块的 `kDataProviderIdGm` 同值；此处不引用它，
     /// 保持 core 不依赖 platform）

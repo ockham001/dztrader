@@ -5,7 +5,6 @@
  */
 #include "staging_store.h"
 
-#include <chrono>
 #include <format>
 
 #include <dztrader/dbschema/table_schema.h>
@@ -263,12 +262,7 @@ ImportBatchRow read_batch_row(Statement& statement) {
 
 }  // namespace
 
-std::string utc_now_iso8601() {
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-    return marketstore::instrument_format_utc_iso8601(static_cast<std::int64_t>(now_ms));
-}
+std::string utc_now_iso8601() { return marketstore::import_utc_now_iso8601(); }
 
 StagingStore::~StagingStore() {
     if (db_ != nullptr) {

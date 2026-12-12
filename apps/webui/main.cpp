@@ -61,12 +61,30 @@
 #include "data_browser_controller.h"
 #include "data_browser_delete.h"
 #include "data_browser_query.h"
+#include "data_import_controller.h"
+#include "data_import_service.h"
 
 #include <dztrader/sysmonstore/records.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+
+namespace {
+
+/// `dzdp_gm` 可执行文件位置：安装 / 构建树里它在 **dzweb 同级的 `dzdp_gm/` 子目录**
+/// （GM SDK 的伴生库必须一进程一目录，见 `apps/dp/gm/CMakeLists.txt` 的文件头）。
+/// 用自身 exe 名推导 `.exe` 后缀，不猜平台、不依赖 PATH。
+std::filesystem::path data_provider_executable_path() {
+    const std::string& name = dztrader::this_process::exe_name();
+    std::string executable = "dzdp_gm";
+    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0) {
+        executable += ".exe";
+    }
+    return dztrader::this_process::exe_dir() / "dzdp_gm" / executable;
+}
+
+}  // namespace
 
 int main(int argc, char* argv[]) {
     // spdlog 初始化（配置加载之前）
@@ -539,6 +557,59 @@ int main(int argc, char* argv[]) {
                 drogon::app().getLoop()->queueInLoop(std::move(task));
             }
         });
+    // 第三方导入（契约 rest §2.12；#821）：dzweb 写 platform.db 的批次头 / 状态，取数 / 提交 /
+    // 取消由 `dzdp_gm` 子进程执行（ADR 0082 决策 3），预览与库版本令牌在进程内用
+    // libs/marketstore 的同一份 plan / token 实现（不解析 CLI 输出，两侧不会漂移）。
+    // - 命令走 #816 的 ProcessRunner：专用线程跑子进程、结果投递回 IO 线程；
+    // - 取数 runner 超时 10 分钟 > CLI 自己的 300 s 本地看门狗（先由 CLI 给出批次失败分类）；
+    // - 服务对象的生命周期比 process_runner 长（main 在 run() 返回后先 stop runner），
+    //   完成回调里捕获的 `this` 因此安全（见 data_import_service.h 文件头）。
+    dztrader::webui::DataImportServiceOptions data_import_options;
+    data_import_options.platform_db_path = []() { return dztrader::paths::platform_db().string(); };
+    data_import_options.market_db_path = market_db_path_cb;
+    data_import_options.configs_dir = dztrader::paths::configs();
+    data_import_options.provider_executable = data_provider_executable_path();
+    // 提交成功的汇总通知走**既有** notify_ui 通道（NotifyDomainService：环形缓存 + WS 广播），
+    // 不新增帧、不建新表（契约 rest §2.12.4）。
+    data_import_options.notifier = [notify_domain](const nlohmann::json& payload) {
+        notify_domain->on_notify_ui(payload);
+    };
+    auto data_import_service = std::make_shared<dztrader::webui::DataImportService>(
+        std::move(data_import_options),
+        [runner = process_runner.get()](dztrader::webui::ImportCommandSpec spec,
+                                        dztrader::webui::ImportCommandCompletion completion) {
+            dztrader::webui::ProcessRunner::Request request;
+            request.argv = std::move(spec.argv);
+            request.timeout = spec.timeout;
+            return runner->submit(
+                std::move(request), [completion = std::move(completion)](
+                                        dztrader::webui::ProcessRunner::Result result) mutable {
+                    dztrader::webui::ImportCommandOutcome outcome;
+                    switch (result.status) {
+                        case dztrader::webui::ProcessRunner::Result::Status::Completed:
+                            outcome.kind = dztrader::webui::ImportCommandOutcome::Kind::Completed;
+                            outcome.exit_code = result.exit_code;
+                            break;
+                        case dztrader::webui::ProcessRunner::Result::Status::TimedOut:
+                            outcome.kind = dztrader::webui::ImportCommandOutcome::Kind::TimedOut;
+                            break;
+                        case dztrader::webui::ProcessRunner::Result::Status::Canceled:
+                            outcome.kind = dztrader::webui::ImportCommandOutcome::Kind::Canceled;
+                            break;
+                        case dztrader::webui::ProcessRunner::Result::Status::StartFailed:
+                        case dztrader::webui::ProcessRunner::Result::Status::WaitFailed:
+                            outcome.kind = dztrader::webui::ImportCommandOutcome::Kind::StartFailed;
+                            break;
+                    }
+                    outcome.stdout_data = std::move(result.stdout_data);
+                    outcome.stderr_data = std::move(result.stderr_data);
+                    outcome.stdout_truncated = result.stdout_truncated;
+                    completion(std::move(outcome));
+                });
+        });
+    drogon::app().registerController(
+        std::make_shared<dztrader::webui::DataImportCtrl>(repo, data_import_service));
+
     router.register_json<nlohmann::json>(
         DZ_FRAME_RTN_LOG_CONFIG, true, [log_domain](const std::string& s, const nlohmann::json& p) {
             log_domain->on_rtn_log_config(s, p);

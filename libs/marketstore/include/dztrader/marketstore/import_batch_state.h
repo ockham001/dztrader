@@ -84,6 +84,17 @@ inline constexpr std::array<std::string_view, 7> kImportBatchStatuses = {
     kImportBatchStatusCommitted, kImportBatchStatusDiscarded, kImportBatchStatusAbandoned,
     kImportBatchStatusFailed};
 
+/// 创建批次请求的 `scope.kind` 词表（契约 rest §2.12.2：必须显式二选一，不得共有默认参数）。
+///
+/// CLI 的 `fetch --scope` 解析 / 批次 `request_json` 与 dzweb 的 REST 校验共用这一份；
+/// 两侧各写字符串字面量会在改名时静默分裂（#821 收敛）。
+inline constexpr std::string_view kImportScopeLatest = "latest";
+inline constexpr std::string_view kImportScopeTradingDay = "trading_day";
+
+/// 创建批次请求的 `product_classes` 元素词表（契约 rest §2.12.2；v1 只开期货 / 期权）。
+inline constexpr std::string_view kImportProductClassFutures = "futures";
+inline constexpr std::string_view kImportProductClassOption = "option";
+
 /// 是否合法批次状态 token
 [[nodiscard]] inline bool is_import_batch_status(std::string_view status) noexcept {
     for (const std::string_view known : kImportBatchStatuses) {

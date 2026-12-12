@@ -12,7 +12,9 @@
  * 每个子命令启动时先做一次 best-effort gc（契约 rest §2.12.4「长期停在 committing 的批次
  * 由 gc 先核对再收敛」）：失败只在 stderr 警告、不影响子命令结论；`-h/--help` 不触发。
  *
- * 退出码表见 `provider_error.h`（唯一真相源）与各子命令 usage 文本。
+ * 退出码**取值**的唯一真相源是
+ * `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h` （`provider_error.h` 的
+ * `kExit*` 是别名）；usage 文本与组件文档同步引用。
  */
 #include <cstdio>
 #include <cstring>

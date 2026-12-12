@@ -3,8 +3,9 @@
  * @brief 提供商错误码分流 / 重试策略 / 退出码表（#819 AC：错误码分流——「超出授权范围」可
  *        重试收窄、「无数据包权限」不重试并降级标记）
  *
- * 纯函数用例，期望值来自契约 rest §2.12.3 的固定失败词表与 `provider_error.h` 的退出码表
- * （本文件不复制实现逻辑）。
+ * 纯函数用例，期望值来自契约 rest §2.12.3 的固定失败词表与存储层的退出码取值源
+ * （`libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`；
+ * `provider_error.h` 的 `kExit*` 是别名。本文件不复制实现逻辑）。
  */
 #include "provider_error.h"
 

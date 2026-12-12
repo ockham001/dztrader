@@ -13,7 +13,9 @@
  * 重试**：`docs/components/dzdp_gm.md` §3.1 实测上百次调用里 1026 出现 2 次、重试均成功，
  * 不能当鉴权失败降级。
  *
- * ## 退出码表（CLI 的唯一真相源；usage 文本与组件文档同步引用）
+ * ## 退出码表（**取值**的唯一真相源是
+ * `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`； 本文件的 `kExit*`
+ * 是别名。usage 文本与组件文档同步引用）
  *
  * | 码 | 含义 |
  * |----|------|
@@ -54,31 +56,36 @@
 #include <nlohmann/json.hpp>
 
 #include <dztrader/marketstore/import_batch_state.h>
+#include <dztrader/marketstore/import_cli_exit_codes.h>
 
 namespace dztrader::dp::gm {
 
-// ---- CLI 退出码（本文件是唯一真相源） ----
-inline constexpr int kExitOk = 0;
-inline constexpr int kExitInternal = 1;
-inline constexpr int kExitUsage = 2;
-inline constexpr int kExitHome = 3;
-inline constexpr int kExitConfig = 4;
-inline constexpr int kExitInvalidCredentials = 5;
-inline constexpr int kExitNoDataPermission = 6;
-inline constexpr int kExitScopeExceeded = 7;
-inline constexpr int kExitProviderTransient = 8;
-inline constexpr int kExitProviderError = 9;
-inline constexpr int kExitTimeout = 10;
-inline constexpr int kExitStaging = 11;
-// #820 commit / discard / gc（契约 rest §2.12.4 / §2.12.5 的错误分类；#821 据此映射 HTTP 状态）
-inline constexpr int kExitBatchNotFound = 12;
-inline constexpr int kExitInvalidBatchState = 13;
-inline constexpr int kExitBatchBusy = 14;
-inline constexpr int kExitPreviewStale = 15;
-inline constexpr int kExitStoreUnavailable = 16;
-inline constexpr int kExitCommitRolledBack = 17;
-inline constexpr int kExitCommitUnconfirmed = 18;
-inline constexpr int kExitDiscardUnconfirmed = 19;
+// ---- CLI 退出码：**取值**的唯一真相源是 `libs/marketstore/import_cli_exit_codes.h` ----
+//
+// #821 的 REST 端点与 dzdp_* 子进程共享同一张码表（dzweb 据此把退出码映射成 HTTP 状态码 /
+// 机器码），两侧各写一份字面量必然在改一处时静默错位。这里只保留 CLI 侧既有 `kExit*` 名称
+// 作为别名，调用点与 usage 文本一字不变；新增 / 改值只改 libs 那份。
+inline constexpr int kExitOk = marketstore::kImportExitOk;
+inline constexpr int kExitInternal = marketstore::kImportExitInternal;
+inline constexpr int kExitUsage = marketstore::kImportExitUsage;
+inline constexpr int kExitHome = marketstore::kImportExitHome;
+inline constexpr int kExitConfig = marketstore::kImportExitConfig;
+inline constexpr int kExitInvalidCredentials = marketstore::kImportExitInvalidCredentials;
+inline constexpr int kExitNoDataPermission = marketstore::kImportExitNoDataPermission;
+inline constexpr int kExitScopeExceeded = marketstore::kImportExitScopeExceeded;
+inline constexpr int kExitProviderTransient = marketstore::kImportExitProviderTransient;
+inline constexpr int kExitProviderError = marketstore::kImportExitProviderError;
+inline constexpr int kExitTimeout = marketstore::kImportExitTimeout;
+inline constexpr int kExitStaging = marketstore::kImportExitStaging;
+// #820 commit / discard / gc（契约 rest §2.12.4 / §2.12.5 的错误分类）
+inline constexpr int kExitBatchNotFound = marketstore::kImportExitBatchNotFound;
+inline constexpr int kExitInvalidBatchState = marketstore::kImportExitInvalidBatchState;
+inline constexpr int kExitBatchBusy = marketstore::kImportExitBatchBusy;
+inline constexpr int kExitPreviewStale = marketstore::kImportExitPreviewStale;
+inline constexpr int kExitStoreUnavailable = marketstore::kImportExitStoreUnavailable;
+inline constexpr int kExitCommitRolledBack = marketstore::kImportExitCommitRolledBack;
+inline constexpr int kExitCommitUnconfirmed = marketstore::kImportExitCommitUnconfirmed;
+inline constexpr int kExitDiscardUnconfirmed = marketstore::kImportExitDiscardUnconfirmed;
 
 /// 一次提供商失败。
 struct ProviderFailure {

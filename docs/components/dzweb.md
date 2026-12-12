@@ -81,15 +81,17 @@ dzweb 与四个本地 SQLite 库打交道，各有明确职责与故障域（[AD
 
 | 库 | 文件 | dzweb 的角色 | 建库方 |
 |---|---|---|---|
-| 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像） | dzweb（`db_init.cpp` 的 `run_schema`） |
+| 平台库 | `db/platform.db` | 读写（用户/安全/行情源配置/账户注册表镜像/第三方导入批次头与暂存行） | dzweb（`db_init.cpp` 的 `run_schema`） |
 | 交易库 | `db/trade.db` | **只读**直查（委托/成交/持仓/资金/结算单五表） | master 启动期 |
-| 行情库 | `db/market.db` | **只读 + 可删行**（取 `price_tick`；数据浏览器整表浏览 #698、admin 按主键删行 #700，ADR 0078） | master 启动期 |
+| 行情库 | `db/market.db` | **只读 + 可删行**（取 `price_tick`；数据浏览器整表浏览 #698、admin 按主键删行 #700，ADR 0078）；第三方导入的批量写由 `dzdp_*` 子进程执行（#819–#821，ADR 0082），dzweb 不直写 | master 启动期 |
 | 历史库 | `db/sysmon.db` | **只读**（系统监控历史曲线） | dzsysmon |
 
 ### 平台库（platform.db）建库
 
 dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platform.db`，承载 `users` / `login_history` /
-`security_config` / `ip_blacklist` / `ip_whitelist` / `market_sources` / `td_account_registry`。
+`security_config` / `ip_blacklist` / `ip_whitelist` / `market_sources` / `td_account_registry`，以及第三方导入的
+`data_import_batches` / `data_import_staging` 两表（#818；表声明与暂存行列派生在
+`libs/marketstore/include/dztrader/marketstore/import_staging_schema.h`，建表 DDL 从声明机械生成，启动时断言物理表形态与声明一致）。
 
 > **交易小节/集合竞价三表已不在这里**（ADR 0073 决策 4）：它们连同 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所
 > 默认种子一起搬到**行情库** `market.db`，改由 master 启动期的 `marketstore::ensure_market_db()` 建库并写入。
@@ -103,8 +105,10 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 （ADR 0073 决策 4）。dzweb 只探测、按各自降级语义处理，**不得自行改名重建**——它是多读者之一，改名会让其他进程
 持有旧 inode（裂脑）。
 
-**对行情库的唯一写能力是数据浏览器的删行（#700，ADR 0078）**：dzweb 由此成为 `market.db` 的第 3 个写入者
-（master 建库播种、td 写合约、dzweb 删行）。写能力严格限定为「按表声明业务键 DELETE 既存行」——**不** INSERT /
+**dzweb 对行情库的直接写能力只有数据浏览器的删行（#700，ADR 0078）**：dzweb 由此成为 `market.db` 的第 3 个写者
+（master 建库播种、td 写合约、dzweb 删行）。第三方导入（#821）的批量写**不**走 dzweb 的写逻辑——它由 dzweb
+spawn 的独立 `dzdp_*` 子进程执行（ADR 0082 决策 1/3），dzweb 只写 `platform.db` 的批次头与状态，第 4 个写入者是
+独立进程。写能力严格限定为「按表声明业务键 DELETE 既存行」——**不** INSERT /
 UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_timeout`（ADR 0073 决策 2 的写者档，只读路径
 的 200 ms 档不动），单事务、单请求行数上限 1000；库不存在 / 版本不符时删除回真错误 503，**不建库、不改名重建**
 （边界与只读路径同一条）。删除不广播 `data_changed`（契约 rest §2.11 的已知例外，其他客户端不会自动刷新）。
@@ -151,6 +155,52 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   三张小节表是持久的（#697 播种门禁：四表齐全时 master 启动零写入，被删行不复活）；这两条是契约
   §2.11.5 的事实，但**自 #734 起不再有 UI 载体**——删除确认框只展示中性通用提示（不声称「不可撤销」，
   对 `instruments` 不成立），前端也不按表名硬编码逐表文案。
+
+## 第三方导入（#821，契约 rest §2.12）
+
+`/data` 页的「第三方导入」把数据提供商（v1 掘金量化 `gm`）的合约元数据拉进暂存、预览、再提交或取消。
+它是**应急 / 补历史 / 修库**手段，不是采集通道（主力合约来源仍是 CTP 登录同步，ADR 0082 决策 5）。本切片是
+**REST-only**：用 curl 就能走完整个流程；提供商配置端点属 #822、前端向导属 #823。
+
+- **端点组**（`apps/webui/data_import_controller.h` / `apps/webui/data_import_controller.cpp`，契约 rest §2.12.2–§2.12.5）：
+  `POST /api/data-import/batches`（创建并触发取数，202）、`GET /api/data-import/batches`（最近批次，倒序）、
+  `GET /api/data-import/batches/{id}`（批次详情；`ready` 时附带按当前库重算的预览）、
+  `POST …/{id}/commit`、`POST …/{id}/cancel`。写端点仅 admin（`403 admin_required`），读端点已认证即可——沿用
+  「JWT advice 全局鉴权 + handler 内判 admin」的既有模式，不另起鉴权。
+- **写入边界**（ADR 0082 决策 3）：dzweb 只写 `platform.db` 的批次头 / 状态（`data_import_store.h`）；
+  `market.db` 的写库全在 `dzdp_gm` 子进程里（fetch 写暂存、commit 应用、discard 清暂存、gc 回收）。dzweb 用
+  **`platform.db` 里的批次行**做状态机（`fetching → ready → committing → committed`，终态 `discarded` /
+  `abandoned` / `failed`），非法迁移回 400 `invalid_batch_state`，进行中回 409 `batch_busy`（带 `status` +
+  `poll_after_ms`）。
+- **预览在进程内算**（不 spawn、不解析 CLI 输出）：直接调 `libs/marketstore` 的
+  `plan_instrument_import()` 与 `market_version_token()`（#818/#820 的唯一实现），因此 REST 预览与 CLI
+  `commit --preview` 的计数 / 令牌不可能漂移。预览不落库，每次读详情重算（3 万行量级百毫秒级），
+  `market_version` 令牌提交时原样带回；dzweb 提交前重算并与请求令牌比对，不符回 409 `preview_stale`
+  （确定失败、未写库），恢复路径就是重新 GET 详情拿新令牌。
+- **命令编排**走 #816 的 `ProcessRunner`（专用线程跑子进程、结果投递回 IO 线程，不阻塞单 IO 线程）；取数 runner
+  超时 10 分钟（**大于** CLI 自己的 300 s 本地看门狗——CLI 到点直接退出、不写库，批次停在 `fetching`；dzweb
+  在完成回调里按退出码 10 归类为 `provider_unreachable` 并置 `failed`，供追溯与重试）；commit / discard 的 runner
+  超时 2 分钟，读详情时的 gc 核对 1 分钟。子进程可执行文件是 dzweb 同级 `dzdp_gm/` 子目录里的 `dzdp_gm`
+  （GM SDK 伴生库必须一进程一目录）。创建批次时**先落批次头、再做可执行文件存在性预检**：预检失败回 502
+  `provider_spawn_failed`，且批次行置 `failed` 供追溯（契约 §2.12.2 的确定失败语义）。
+- **三种失败语义**（契约 §2.12.4，`data_import_service.cpp` 是唯一判定处）：「确定失败」（400 / 404 /
+  409 `preview_stale` / 500 `commit_rolled_back` / 503 不可用）、「结果未确认」（504 / 500
+  `commit_unconfirmed`——**不得说成功、不得自动重试**）、「正在处理中」（409 `batch_busy`）。子进程退出码到
+  HTTP 的映射只引用 `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`（唯一码表，CLI 侧 `provider_error.h` 别名引用）。
+- **未确认批次的收敛**：子进程超时 / 被杀 / 退出码不可判时，dzweb 先给仍处 `committing` 的批次补记
+  `failure.code=commit_unconfirmed`（CLI 在这些路径上来不及写分类；契约 §2.12.3「结果未确认时也会有值」）；
+  `committing` + 该码的批次在下一次读详情时由 dzweb spawn
+  `dzdp_gm gc --batch-id N --committing-stale-seconds 0` 核对结果（复用 #820 的唯一收敛实现，不在 dzweb 里复制
+  「重算 plan → 判定已提交/未提交」规则），回读后返回；核对失败仍是未确认。
+- **降级不冒充成功**：暂存不可用回 503 `staging_unavailable`、行情库不可用回 503 `store_unavailable`（都带
+  `reason`），批次不存在回 404 `batch_not_found`；**不**返回 0 行 / 空预览冒充空结果。
+- **审计**：创建 / 提交 / 取消都记日志——成功记 INFO（批次号、提供商、模式、操作人、各计数），失败记
+  WARN / ERROR（同一组字段 + 机器码 / 原因码；400 无 code 的请求体错误在日志侧记 `bad_request` 归类词）；
+  成功不广播 `data_changed`（同数据浏览器删行的已知例外，契约 §2.11）。
+- **共享定义只有一份**：批次头行结构 / 时间格式助手 / 暂存库 503 reason 词表 / `provider → dzdp_<provider>`
+  推导都在 `libs/marketstore`（`import_staging_schema.h`、`import_batch_state.h`），CLI 侧
+  （`apps/dp/gm/staging_store.h`、`provider_identity.h`、`fetch_options.h`）以别名的形式引用——两侧各写一份
+  会在改列 / 改码时静默分裂。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 
