@@ -8,17 +8,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <span>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
 #include <dztrader/dbschema/table_schema.h>
-#include <dztrader/marketstore/market_db.h>
+#include <dztrader/marketstore/market_write_connection.h>
 
 namespace dztrader::webui {
 
@@ -28,73 +26,29 @@ using dbschema::ColumnSchema;
 using dbschema::ColumnType;
 using dbschema::TableSchema;
 
-/// 行情库写连接 RAII（析构 `sqlite3_close`）。
+/// 打开失败状态 → 契约 rest §2.11.4 的 503 `reason` 码（收敛前后逐条一致）：
+/// - `NotFound` / `SchemaMismatch` 直接对应原因码；
+/// - `OpenFailed` / `ProbeFailed` 走行情库错误码分类（`td_market_db_reason`，读 / 写路径
+///   共用的唯一映射），无法归类时兜底 `open_failed`——行情库没有 `query_failed`。
 ///
-/// 打开语义与只读连接一致（存在性检查 → `sqlite3_open_v2` → busy 档 → user_version 校验），
-/// 差别只有访问模式：`SQLITE_OPEN_READWRITE`、**严禁** `SQLITE_OPEN_CREATE`——dzweb 永不
-/// 创建或重建行情库（契约 rest §2.11.5；ADR 0073 决策 4 的边界不变）。
-/// 错误分类与 schema 探测复用 `td_read_db` 的读/写共用实现
-/// （`td_market_db_reason` / `td_probe_schema_version`），本文件不持第二份映射。
-class MarketWriteConnection {
-public:
-    /// 打开写连接并校验 schema 版本。
-    ///
-    /// 打开失败 / 库不存在 / schema 版本不符 → `connected()==false` 且 `reason()` 有效
-    /// （`kTdMarketReason*` 一套）。
-    static MarketWriteConnection open(const std::string& db_path, int busy_timeout_ms) {
-        std::error_code ec;
-        if (db_path.empty() || !std::filesystem::exists(db_path, ec) || ec) {
-            return MarketWriteConnection(nullptr, kTdMarketReasonNotFound);
+/// 打开语义的唯一实现在 marketstore（#818）：本文件只做状态 → 原因码映射，不再持写连接
+/// 类与 `PRAGMA user_version` 探测的第二份实现。
+const char* store_unavailable_reason(const marketstore::MarketWriteConnection& conn) {
+    switch (conn.status()) {
+        case marketstore::MarketWriteConnection::Status::NotFound:
+            return kTdMarketReasonNotFound;
+        case marketstore::MarketWriteConnection::Status::SchemaMismatch:
+            return kTdMarketReasonSchemaMismatch;
+        case marketstore::MarketWriteConnection::Status::OpenFailed:
+        case marketstore::MarketWriteConnection::Status::ProbeFailed: {
+            const char* reason = td_market_db_reason(conn.sqlite_code());
+            return reason != nullptr ? reason : kTdMarketReasonOpenFailed;
         }
-        sqlite3* db = nullptr;
-        if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-            const int code = db != nullptr ? sqlite3_extended_errcode(db) : SQLITE_CANTOPEN;
-            if (db != nullptr) {
-                sqlite3_close(db);
-            }
-            const char* reason = td_market_db_reason(code);
-            return MarketWriteConnection(nullptr,
-                                         reason != nullptr ? reason : kTdMarketReasonOpenFailed);
-        }
-        sqlite3_busy_timeout(db, busy_timeout_ms);
-        int probe_code = 0;
-        switch (td_probe_schema_version(db, marketstore::kMarketSchemaVersion, &probe_code)) {
-            case TdSchemaProbeOutcome::Match:
-                return MarketWriteConnection(db, nullptr);
-            case TdSchemaProbeOutcome::Mismatch:
-                sqlite3_close(db);
-                return MarketWriteConnection(nullptr, kTdMarketReasonSchemaMismatch);
-            case TdSchemaProbeOutcome::Failed:
-                break;
-        }
-        sqlite3_close(db);
-        const char* reason = td_market_db_reason(probe_code);
-        return MarketWriteConnection(nullptr,
-                                     reason != nullptr ? reason : kTdMarketReasonOpenFailed);
+        case marketstore::MarketWriteConnection::Status::Connected:
+            break;  // `!connected()` 分支不可达；兜底 open_failed
     }
-
-    ~MarketWriteConnection() {
-        if (db_ != nullptr) {
-            sqlite3_close(db_);
-        }
-    }
-
-    // 独占句柄：禁拷贝（返回值构造由 C++17 保证的拷贝消除承担）。
-    MarketWriteConnection(const MarketWriteConnection&) = delete;
-    MarketWriteConnection& operator=(const MarketWriteConnection&) = delete;
-
-    [[nodiscard]] bool connected() const noexcept { return db_ != nullptr; }
-    [[nodiscard]] const char* reason() const noexcept { return reason_; }
-    [[nodiscard]] sqlite3* handle() const noexcept { return db_; }
-
-private:
-    MarketWriteConnection(sqlite3* db, const char* reason) noexcept
-        : db_(db),
-          reason_(reason) {}
-
-    sqlite3* db_ = nullptr;
-    const char* reason_ = nullptr;  ///< nullptr = 连接可用
-};
+    return kTdMarketReasonOpenFailed;
+}
 
 /// 删除状态 → 契约 rest §2.11.4 的机器可读 code（审计日志用；响应体的 code 在
 /// `error_body` / `store_unavailable_body` 定义，两处同值）。
@@ -318,10 +272,12 @@ DataBrowserDeleteResult DataBrowserDelete::execute(const std::string& table,
     SPDLOG_WARN("data browser delete requested | table={} requested={} user={}", registered->name,
                 requested, operator_name);
 
-    // 5) 写连接（15 s 写者档 + user_version 校验；不建库、不降级）。
-    MarketWriteConnection conn = MarketWriteConnection::open(market_db_path_(), busy_timeout_ms_);
+    // 5) 写连接（15 s 写者档 + user_version 校验；不建库、不降级）。打开语义的唯一实现
+    //    收敛在 marketstore（#818）：本文件只把失败状态映射成契约 §2.11.4 的 503 reason。
+    marketstore::MarketWriteConnection conn =
+        marketstore::MarketWriteConnection::open_existing(market_db_path_(), busy_timeout_ms_);
     if (!conn.connected()) {
-        const char* reason = conn.reason();
+        const char* reason = store_unavailable_reason(conn);
         log_failure(table, requested, operator_name, DataBrowserDeleteStatus::StoreUnavailable);
         return {DataBrowserDeleteStatus::StoreUnavailable, store_unavailable_body(reason)};
     }

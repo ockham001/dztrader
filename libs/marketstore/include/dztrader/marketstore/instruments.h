@@ -94,6 +94,16 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 [[nodiscard]] const char* instrument_rejection_reason(const InstrumentRecord& record,
                                                       std::string_view gateway) noexcept;
 
+/// 身份守卫单跑（ADR 0071 决策 2）：命名空间判定与 ID 构造必须同源——国内期货所不加后缀、
+/// 其余交易所加 `.交易所id`。不一致时返回对应写端短码
+/// （`namespace_mismatch_cn_futures_has_suffix` / `namespace_mismatch_non_cn_futures_no_suffix`），
+/// 一致返回 `nullptr`。`instrument_rejection_reason()` 内部复用本函数（判定只有一份）。
+///
+/// 第三方导入在**两模式合并之前**用它做一次身份级判定：ID 命名空间错误比「`product_id`
+/// 重建失败」更根本，且不依赖其它字段（合并可能补齐 A 类字段，身份不在其列）。
+[[nodiscard]] const char* instrument_namespace_mismatch_reason(
+    const InstrumentRecord& record) noexcept;
+
 /// InstrumentRecord -> `instruments` upsert 命名参数（schema v2 / ADR 0071；15 列，零 ext）。
 ///
 /// 先走 `instrument_rejection_reason()`：拒绝时记一条 ERROR 并返回 `false`，调用方必须跳过
