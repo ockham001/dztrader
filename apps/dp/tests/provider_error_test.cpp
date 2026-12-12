@@ -89,10 +89,11 @@ TEST(ProviderErrorTest, FailureJsonCarriesContractCode) {
     EXPECT_EQ(json["message"], "denied");
 }
 
-TEST(ProviderErrorTest, InternalErrorMapsToStagingExitCode) {
+TEST(ProviderErrorTest, FailureClassesMapToDocumentedExitCodes) {
     EXPECT_EQ(provider_failure_exit_code(ImportBatchFailure::InternalError), 11);
-    EXPECT_EQ(provider_failure_exit_code(ImportBatchFailure::CommitRolledBack), 11);
-    EXPECT_EQ(provider_failure_exit_code(ImportBatchFailure::CommitUnconfirmed), 11);
+    // commit 侧的两种语义必须分开（契约 rest §2.12.4：「结果未确认」不得说成成功）
+    EXPECT_EQ(provider_failure_exit_code(ImportBatchFailure::CommitRolledBack), 17);
+    EXPECT_EQ(provider_failure_exit_code(ImportBatchFailure::CommitUnconfirmed), 18);
 }
 
 }  // namespace

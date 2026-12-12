@@ -66,6 +66,14 @@ enum class InstrumentImportMode : std::uint8_t {
 /// 契约 rest §2.12.2 的模式机器码（`fill_gaps` / `overwrite`）。
 [[nodiscard]] const char* instrument_import_mode_token(InstrumentImportMode mode) noexcept;
 
+/// 契约 rest §2.12.2 的模式机器码 → 枚举；未知 token 返回 `std::nullopt`。
+///
+/// 提交侧（#820 `dzdp_gm commit`）从批次头读回 `mode` 文本后走这里转枚举，不另写一份
+/// token 映射：模式词表的唯一真相源仍是 `instrument_import_mode_token()`（本函数是它的
+/// 反函数）。未知值由调用方判非法（契约 rest §2.12.2 的 mode 是固定枚举，不得猜测）。
+[[nodiscard]] std::optional<InstrumentImportMode> instrument_import_mode_from_token(
+    std::string_view token) noexcept;
+
 /// 导入拒绝原因分类（契约 rest §2.12.3 的**固定词表**；不得自行扩码）
 enum class InstrumentImportRejectCode : std::uint8_t {
     FieldInvalid,          ///< `field_invalid`：字段非法 / A 类字段缺失

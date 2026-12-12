@@ -784,6 +784,19 @@ const char* instrument_import_mode_token(InstrumentImportMode mode) noexcept {
     return "fill_gaps";
 }
 
+std::optional<InstrumentImportMode> instrument_import_mode_from_token(
+    std::string_view token) noexcept {
+    // 反函数只复用正向词表（各 token 字面量只在这里出现一次）：新增模式时两处一起改，
+    // 漏一处编译器/用例会立刻发现计数不一致。
+    if (token == instrument_import_mode_token(InstrumentImportMode::FillGaps)) {
+        return InstrumentImportMode::FillGaps;
+    }
+    if (token == instrument_import_mode_token(InstrumentImportMode::Overwrite)) {
+        return InstrumentImportMode::Overwrite;
+    }
+    return std::nullopt;
+}
+
 const char* instrument_import_reject_code_token(InstrumentImportRejectCode code) noexcept {
     switch (code) {
         case InstrumentImportRejectCode::FieldInvalid:

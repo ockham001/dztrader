@@ -83,9 +83,12 @@ int provider_failure_exit_code(marketstore::ImportBatchFailure failure_class) no
         case ImportBatchFailure::RateLimited:
             return kExitProviderTransient;
         case ImportBatchFailure::InternalError:
-        case ImportBatchFailure::CommitRolledBack:
-        case ImportBatchFailure::CommitUnconfirmed:
             return kExitStaging;
+        // commit 侧的两种语义必须分开（契约 rest §2.12.4：「结果未确认」不得说成成功）
+        case ImportBatchFailure::CommitRolledBack:
+            return kExitCommitRolledBack;
+        case ImportBatchFailure::CommitUnconfirmed:
+            return kExitCommitUnconfirmed;
     }
     return kExitInternal;
 }

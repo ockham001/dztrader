@@ -40,6 +40,9 @@ target_link_libraries(dzmarketstore
     PUBLIC SQLite::SQLite3
     # SQLiteCpp：`bind_instrument` 的公开签名收 `SQLite::Statement&`，消费方需要完整类型。
     PUBLIC SQLiteCpp
+    # nlohmann_json：`import_summary_json.h` 的公开签名返回 `nlohmann::json`，消费方需要
+    # 完整类型与 include 面（数据提供商工具、dzweb REST 层都直接读这份形状）。
+    PUBLIC nlohmann_json::nlohmann_json
     # spdlog：仅在实现里记拒行 ERROR，不进公开头。
     PRIVATE spdlog::spdlog
 )

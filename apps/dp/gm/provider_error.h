@@ -29,6 +29,19 @@
  * | 9  | 其它提供商错误（`provider_unreachable` / `provider_error`） |
  * | 10 | 本地看门狗超时（批次停在 fetching，可重试或丢弃） |
  * | 11 | 本地暂存 / 数据库错误（`internal_error`） |
+ * | 12 | 批次不存在（`batch_not_found`，#820） |
+ * | 13 | 批次状态非法（`invalid_batch_state`，#820） |
+ * | 14 | 批次正在处理中（`batch_busy`：fetching / committing，#820） |
+ * | 15 | 预览过期（`preview_stale`：库版本与预览令牌不符，需重新预览，#820） |
+ * | 16 | 行情库不可用（`store_unavailable`：not_found / schema_mismatch / open_failed / busy，
+ *      含提交写锁等锁超时，#820） |
+ * | 17 | 提交事务明确回滚（`commit_rolled_back`：合约表一行未改、暂存保留，#820） |
+ * | 18 | 提交结果未确认（`commit_unconfirmed`：批次留在 committing，由 gc 收敛，#820） |
+ * | 19 | 取消结果未确认（`discard_failed`：暂存是否清干净未知，#820） |
+ *
+ * 12–19 是 #820 补 commit / discard / gc 时按契约 rest §2.12.4 / §2.12.5 的错误分类拆出的
+ * 码：#821 的 REST 端点据此把子进程退出码映射回 400 / 404 / 409 / 500 / 503 / 504，
+ * 不需要再解析 stderr 文本。0–11 的原有含义与取值不变。
  */
 #ifndef DZTRADER_DP_GM_PROVIDER_ERROR_H_
 #define DZTRADER_DP_GM_PROVIDER_ERROR_H_
@@ -57,6 +70,15 @@ inline constexpr int kExitProviderTransient = 8;
 inline constexpr int kExitProviderError = 9;
 inline constexpr int kExitTimeout = 10;
 inline constexpr int kExitStaging = 11;
+// #820 commit / discard / gc（契约 rest §2.12.4 / §2.12.5 的错误分类；#821 据此映射 HTTP 状态）
+inline constexpr int kExitBatchNotFound = 12;
+inline constexpr int kExitInvalidBatchState = 13;
+inline constexpr int kExitBatchBusy = 14;
+inline constexpr int kExitPreviewStale = 15;
+inline constexpr int kExitStoreUnavailable = 16;
+inline constexpr int kExitCommitRolledBack = 17;
+inline constexpr int kExitCommitUnconfirmed = 18;
+inline constexpr int kExitDiscardUnconfirmed = 19;
 
 /// 一次提供商失败。
 struct ProviderFailure {
