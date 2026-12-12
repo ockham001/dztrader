@@ -483,3 +483,33 @@ TEST(GcCommandTest, BatchIdFilterOnlyTouchesOne) {
     EXPECT_EQ(platform_status(dbs.platform_db, second_id), ms::kImportBatchStatusReady);
     EXPECT_EQ(staging_count(dbs.platform_db, second_id), 2);
 }
+
+// ============================================================================
+// 9. committing 批次头 mode 损坏：无法核对 ⇒ 保持 committing + commit_unconfirmed，不删暂存
+// ============================================================================
+
+TEST(GcCommandTest, StaleCommittingWithInvalidModeStaysCommitting) {
+    const TestDbs dbs = make_test_dbs("dz_dp_gm_gc_bad_mode");
+    gm::StagingStore store = gm::StagingStore::open(dbs.platform_db);
+    const std::vector<ms::InstrumentRecord> rows{make_record("rb2701", "SHFE", "futures")};
+    const std::int64_t batch_id = create_ready_batch(store, rows);
+    ASSERT_TRUE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                        ms::kImportBatchStatusCommitting));
+    exec_sql(dbs.platform_db,
+             "UPDATE data_import_batches SET mode='bogus_mode', updated_at='2000-01-01T00:00:00Z'"
+             " WHERE batch_id=" +
+                 std::to_string(batch_id));
+
+    gm::GcRequest request = make_request(dbs);
+    request.committing_stale_seconds = 60;
+    const gm::CommandResult result = gm::run_gc(request);
+    ASSERT_EQ(result.exit_code, gm::kExitOk) << result.error;
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusCommitting);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 1);
+    const std::string failure_json =
+        query_text(dbs.platform_db, "SELECT failure_json FROM data_import_batches WHERE batch_id=" +
+                                        std::to_string(batch_id));
+    ASSERT_FALSE(failure_json.empty());
+    EXPECT_EQ(nlohmann::json::parse(failure_json).at("code").get<std::string>(),
+              "commit_unconfirmed");
+}

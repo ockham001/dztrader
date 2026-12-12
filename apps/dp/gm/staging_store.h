@@ -186,12 +186,20 @@ public:
     /// @throws std::runtime_error 批次不存在 / 状态不允许取消（**已回滚**）
     [[nodiscard]] std::int64_t discard_batch(std::int64_t batch_id);
 
-    /// gc 回收单事务：DELETE 暂存行 + 置 `abandoned` + 推进 `updated_at`。
+    /// gc 回收单事务：**条件**更新为 `abandoned`（`batch_id` + 期望状态 + `updated_at < cutoff`）
+    /// 命中后才 DELETE 暂存行，二者同一事务原子生效。
     ///
+    /// 条件写是契约 rest §2.12.4「不得静默删暂存」的落实：候选查询与回收之间批次可能被
+    /// 并发推进（如 `ready` → `committing`），此时命中 0 行 → 回滚抛错，由 gc 记入 `errors`
+    /// 而不是删掉一个正在提交的批次的暂存行。
+    ///
+    /// @param expected_status 候选查询时的状态（只接受 `fetching` / `ready`）
+    /// @param cutoff_utc 与候选查询相同的 `updated_at` 截止时间（UTC ISO8601 文本）
     /// @return 删除的暂存行数
-    /// @throws std::runtime_error 批次不存在或已是终态 `committed` / `discarded` /
-    ///         `abandoned`（**已回滚**）
-    [[nodiscard]] std::int64_t abandon_batch(std::int64_t batch_id);
+    /// @throws std::runtime_error 批次不存在 / 状态已变 / 批量不属于可回收状态（**已回滚**）
+    [[nodiscard]] std::int64_t abandon_batch(std::int64_t batch_id,
+                                             std::string_view expected_status,
+                                             std::string_view cutoff_utc);
 
     /// 按状态 + `updated_at` 早于 cutoff（UTC ISO8601 文本，字典序即时间序）列批次，
     /// 按 `batch_id` 升序。gc 的过期候选枚举。

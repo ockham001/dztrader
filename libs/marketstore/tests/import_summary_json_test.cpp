@@ -124,7 +124,7 @@ TEST(ImportSummaryJsonTest, RejectReasonsUseTokenVocabularyAndKeepOrder) {
     EXPECT_EQ(reasons.at(1).at("rows").get<std::int64_t>(), 1);
 }
 
-TEST(ImportSummaryJsonTest, RejectsOmitEmptyFieldAndKeepOrder) {
+TEST(ImportSummaryJsonTest, RejectsUseContractReasonTextAndKeepOrder) {
     const InstrumentImportSummary summary = make_full_summary();
     const nlohmann::json json = instrument_import_summary_json(summary);
 
@@ -132,18 +132,14 @@ TEST(ImportSummaryJsonTest, RejectsOmitEmptyFieldAndKeepOrder) {
     ASSERT_TRUE(rejects.is_array());
     ASSERT_EQ(rejects.size(), 2U);
 
+    // 契约 rest §2.12.3 示例：{"instrument_id":"MA601","reason":"invalid field: price_tick"}
+    // —— 明细只给可读 reason，机器码在聚合的 reject_reasons 里。
     EXPECT_EQ(rejects.at(0).at("instrument_id").get<std::string>(), "MA601");
-    EXPECT_EQ(rejects.at(0).at("code").get<std::string>(),
-              instrument_import_reject_code_token(InstrumentImportRejectCode::DateUnresolvable));
-    EXPECT_EQ(rejects.at(0).at("code").get<std::string>(), "date_unresolvable");
-    EXPECT_EQ(rejects.at(0).at("field").get<std::string>(), "list_date");
-    EXPECT_EQ(rejects.at(0).size(), 3U);
+    EXPECT_EQ(rejects.at(0).at("reason").get<std::string>(), "date unresolvable: list_date");
+    EXPECT_EQ(rejects.at(0).size(), 2U);
 
     EXPECT_EQ(rejects.at(1).at("instrument_id").get<std::string>(), "rb2701");
-    EXPECT_EQ(rejects.at(1).at("code").get<std::string>(),
-              instrument_import_reject_code_token(InstrumentImportRejectCode::FieldTooLong));
-    EXPECT_EQ(rejects.at(1).at("code").get<std::string>(), "field_too_long");
-    EXPECT_FALSE(rejects.at(1).contains("field"));
+    EXPECT_EQ(rejects.at(1).at("reason").get<std::string>(), "field too long");
     EXPECT_EQ(rejects.at(1).size(), 2U);
 }
 

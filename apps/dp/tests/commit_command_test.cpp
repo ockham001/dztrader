@@ -15,6 +15,7 @@
  * 《帧契约：合约信息》§5（郑商所三位月份规范化 / `product_id` 重建）。
  */
 #include "commit_command.h"
+#include "gc_command.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -150,6 +151,12 @@ std::string platform_status(const std::filesystem::path& platform_db, std::int64
 std::int64_t staging_count(const std::filesystem::path& platform_db, std::int64_t batch_id) {
     return query_int(platform_db, "SELECT COUNT(*) FROM data_import_staging WHERE batch_id=" +
                                       std::to_string(batch_id));
+}
+
+/// 写入 / DDL（触发器注入用；只用于测试注入，不用于写业务数据）。
+void exec_sql(const std::filesystem::path& db_path, const std::string& sql) {
+    SQLite::Database db(db_path.string(), SQLITE_OPEN_READWRITE);
+    db.exec(sql);
 }
 
 /// 行情库内容令牌（与实现同函数；只用于构造「正确令牌」）。
@@ -355,7 +362,7 @@ TEST(CommitCommandTest, RepeatCommitIsIdempotentWithoutToken) {
 }
 
 // ============================================================================
-// 6. 行情库写锁被占用：等锁超时 → 明确回滚（exit 17），批次回 ready 可重试
+// 6. 行情库写锁被占用：等锁超时 → store_unavailable（exit 16），批次回 ready 可重试
 // ============================================================================
 
 TEST(CommitCommandTest, BusyWriteLockRollsBackToReady) {
@@ -380,19 +387,19 @@ TEST(CommitCommandTest, BusyWriteLockRollsBackToReady) {
     request.busy_timeout_ms = 100;  // 等锁档位压到 100 ms，用例不拖墙钟
     const gm::CommandResult result = gm::run_commit(request);
 
-    EXPECT_EQ(result.exit_code, gm::kExitCommitRolledBack) << result.error;
+    // 契约 rest §2.12.4：写库等锁超时归 503 store_unavailable（reason=busy），不是
+    // commit_rolled_back；批次回 ready、不记 commit 侧失败分类。
+    EXPECT_EQ(result.exit_code, gm::kExitStoreUnavailable) << result.error;
 
-    // 明确回滚：行情库无本批写入、批次回 ready 且 failure_json 记 commit_rolled_back、
-    // 暂存行完整保留（可以重新预览 / 提交）。
+    // 确定失败：行情库无本批写入、批次回 ready、暂存行完整保留（可以重新预览 / 提交）。
     EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 0);
     EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusReady);
     EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 1);
-    const std::string failure_json =
-        query_text(dbs.platform_db, "SELECT failure_json FROM data_import_batches WHERE batch_id=" +
-                                        std::to_string(batch_id));
-    ASSERT_FALSE(failure_json.empty());
-    EXPECT_EQ(nlohmann::json::parse(failure_json).at("code").get<std::string>(),
-              "commit_rolled_back");
+    EXPECT_EQ(
+        query_text(dbs.platform_db,
+                   "SELECT COALESCE(failure_json, '') FROM data_import_batches WHERE batch_id=" +
+                       std::to_string(batch_id)),
+        "");
 
     // 解锁后用当前库版本令牌重试：应成功。
     ASSERT_EQ(sqlite3_exec(lock_connection, "ROLLBACK", nullptr, nullptr, nullptr), SQLITE_OK);
@@ -405,6 +412,92 @@ TEST(CommitCommandTest, BusyWriteLockRollsBackToReady) {
     EXPECT_EQ(retried.output.at("status").get<std::string>(), ms::kImportBatchStatusCommitted);
     EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 1);
     EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusCommitted);
+}
+
+// ============================================================================
+// 6b. 失败边界确定性用例（注入）：apply 抛错 → 回滚；finalize 失败 → 未确认 → gc 收敛
+// ============================================================================
+
+TEST(CommitCommandTest, ApplyFailureRollsBackMarketAndKeepsStaging) {
+    const TestDbs dbs = make_test_dbs("dz_dp_gm_commit_apply_fail");
+    gm::StagingStore store = gm::StagingStore::open(dbs.platform_db);
+    const std::vector<ms::InstrumentRecord> rows{make_record("rb2701", "SHFE", "futures")};
+    const std::int64_t batch_id = create_ready_batch(store, rows);
+
+    // 注入：写 instruments 直接 ABORT ⇒ apply 的写语句抛异常（非等锁），单事务回滚。
+    exec_sql(dbs.market_db,
+             "CREATE TRIGGER dz_test_fail_apply BEFORE INSERT ON instruments "
+             "BEGIN SELECT RAISE(ABORT, 'injected apply failure'); END;");
+    gm::CommitRequest request = make_request(dbs, batch_id);
+    request.market_version = market_version_of(dbs.market_db);
+    const gm::CommandResult result = gm::run_commit(request);
+    EXPECT_EQ(result.exit_code, gm::kExitCommitRolledBack) << result.error;
+
+    // 明确回滚：合约表一行未改、批次回 ready（failure=commit_rolled_back）、暂存保留。
+    EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 0);
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusReady);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 1);
+    const std::string failure_json =
+        query_text(dbs.platform_db, "SELECT failure_json FROM data_import_batches WHERE batch_id=" +
+                                        std::to_string(batch_id));
+    ASSERT_FALSE(failure_json.empty());
+    EXPECT_EQ(nlohmann::json::parse(failure_json).at("code").get<std::string>(),
+              "commit_rolled_back");
+
+    // 去掉注入后重试成功（暂存可重试、不丢数据）。
+    exec_sql(dbs.market_db, "DROP TRIGGER dz_test_fail_apply;");
+    gm::CommitRequest retry = make_request(dbs, batch_id);
+    retry.market_version = market_version_of(dbs.market_db);
+    const gm::CommandResult retried = gm::run_commit(retry);
+    ASSERT_EQ(retried.exit_code, gm::kExitOk) << retried.error;
+    EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 1);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 0);
+}
+
+TEST(CommitCommandTest, FinalizeFailureIsUnconfirmedThenGcConverges) {
+    const TestDbs dbs = make_test_dbs("dz_dp_gm_commit_finalize_fail");
+    gm::StagingStore store = gm::StagingStore::open(dbs.platform_db);
+    const std::vector<ms::InstrumentRecord> rows{make_record("rb2701", "SHFE", "futures")};
+    const std::int64_t batch_id = create_ready_batch(store, rows);
+
+    // 注入：平台库 finalize 的 committed 更新 ABORT ⇒ apply 已提交但收尾失败（结果未确认）。
+    exec_sql(dbs.platform_db,
+             "CREATE TRIGGER dz_test_fail_finalize BEFORE UPDATE ON data_import_batches "
+             "WHEN NEW.status = 'committed' "
+             "BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;");
+    gm::CommitRequest request = make_request(dbs, batch_id);
+    request.market_version = market_version_of(dbs.market_db);
+    const gm::CommandResult result = gm::run_commit(request);
+    EXPECT_EQ(result.exit_code, gm::kExitCommitUnconfirmed) << result.error;
+
+    // apply 已生效（合约表有行）；批次留 committing、暂存残留、failure=commit_unconfirmed。
+    EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 1);
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusCommitting);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 1);
+    const std::string failure_json =
+        query_text(dbs.platform_db, "SELECT failure_json FROM data_import_batches WHERE batch_id=" +
+                                        std::to_string(batch_id));
+    ASSERT_FALSE(failure_json.empty());
+    EXPECT_EQ(nlohmann::json::parse(failure_json).at("code").get<std::string>(),
+              "commit_unconfirmed");
+
+    // 去掉注入后 gc 重算 plan：无 insert/fill ⇒ 判已提交，补 summary + 清暂存。
+    exec_sql(dbs.platform_db, "DROP TRIGGER dz_test_fail_finalize;");
+    gm::GcRequest gc_request;
+    gc_request.platform_db_path = dbs.platform_db;
+    gc_request.market_db_path = dbs.market_db;
+    gc_request.committing_stale_seconds = 0;
+    gc_request.import_date_days = kImportDateDays;
+    const gm::CommandResult gc_result = gm::run_gc(gc_request);
+    ASSERT_EQ(gc_result.exit_code, gm::kExitOk) << gc_result.error;
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusCommitted);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 0);
+    EXPECT_EQ(query_int(dbs.market_db, "SELECT COUNT(*) FROM instruments"), 1);
+    EXPECT_FALSE(
+        query_text(dbs.platform_db,
+                   "SELECT COALESCE(summary_json, '') FROM data_import_batches WHERE batch_id=" +
+                       std::to_string(batch_id))
+            .empty());
 }
 
 // ============================================================================

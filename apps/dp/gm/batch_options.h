@@ -83,7 +83,7 @@ using GcOptionsParseResult = BatchOptionsParseResult<GcOptions>;
 ///   `--preview` 输出。**应用必须带令牌**（`run_commit()` 在 `ready` 批次上校验）；
 ///   两者都不给时命令仍可解析——`committed` 批次的幂等回放不要求令牌（契约 rest §2.12.4），
 ///   是否缺令牌由 `run_commit()` 按批次状态判定；
-/// - `--busy-timeout-ms <n>` 可选（默认 15000，>0）。
+/// - `--busy-timeout-ms <n>` 可选（默认 15000；`0` = 不等待，上限 600000）。
 [[nodiscard]] CommitOptionsParseResult parse_commit_options(
     const std::vector<std::string_view>& args);
 

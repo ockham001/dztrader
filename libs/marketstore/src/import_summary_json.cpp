@@ -15,7 +15,7 @@ namespace dztrader::marketstore {
 
 namespace {
 
-/// 拒绝分类 / 拒绝明细共用的 `code`（+ 可选 `field`）填充：`field` 非空才写键。
+/// 聚合拒绝分类的 `code`（+ 可选 `field`）填充：`field` 非空才写键。
 void fill_reject_code_fields(nlohmann::json& target,
                              InstrumentImportRejectCode code,
                              const std::string& field) {
@@ -23,6 +23,37 @@ void fill_reject_code_fields(nlohmann::json& target,
     if (!field.empty()) {
         target["field"] = field;
     }
+}
+
+/// 拒绝明细的可读文本（契约 rest §2.12.3 `rejects[].reason` 的示例：「invalid field:
+/// price_tick」）。
+[[nodiscard]] std::string reject_reason_text(InstrumentImportRejectCode code,
+                                             const std::string& field) {
+    std::string prose;
+    switch (code) {
+        case InstrumentImportRejectCode::FieldInvalid:
+            prose = "invalid field";
+            break;
+        case InstrumentImportRejectCode::FieldTooLong:
+            prose = "field too long";
+            break;
+        case InstrumentImportRejectCode::NamespaceMismatch:
+            prose = "namespace mismatch";
+            break;
+        case InstrumentImportRejectCode::ProductIdUnresolved:
+            prose = "product id unresolved";
+            break;
+        case InstrumentImportRejectCode::UnderlyingUnresolved:
+            prose = "underlying unresolved";
+            break;
+        case InstrumentImportRejectCode::DateUnresolvable:
+            prose = "date unresolvable";
+            break;
+    }
+    if (!field.empty()) {
+        prose.append(": ").append(field);
+    }
+    return prose;
 }
 
 }  // namespace
@@ -57,7 +88,7 @@ nlohmann::json instrument_import_summary_json(const InstrumentImportSummary& sum
     for (const InstrumentImportReject& reject : summary.rejects) {
         nlohmann::json item = nlohmann::json::object();
         item["instrument_id"] = reject.instrument_id;
-        fill_reject_code_fields(item, reject.code, reject.field);
+        item["reason"] = reject_reason_text(reject.code, reject.field);
         rejects.push_back(std::move(item));
     }
     out["rejects"] = std::move(rejects);

@@ -231,6 +231,24 @@ void bind_staging_row(Statement& statement,
     return statement.column_text(0);
 }
 
+/// 批次头一行：SELECT 列序固定（batch_id, provider, status, mode, request_json, summary_json,
+/// failure_json, created_at, updated_at, committed_at），单条读与列表查询共用本映射
+/// （列名/列序只在 SELECT 语句里写一次，映射只有这一份）。
+ImportBatchRow read_batch_row(Statement& statement) {
+    ImportBatchRow row;
+    row.batch_id = statement.column_int64(0);
+    row.provider = statement.column_text(1);
+    row.status = statement.column_text(2);
+    row.mode = statement.column_text(3);
+    row.request_json = statement.column_text(4);
+    row.summary_json = statement.column_text(5);
+    row.failure_json = statement.column_text(6);
+    row.created_at = statement.column_text(7);
+    row.updated_at = statement.column_text(8);
+    row.committed_at = statement.column_text(9);
+    return row;
+}
+
 /// 删除该批全部暂存行并返回删除行数（#820 收尾三函数共用；调用方持有事务边界）
 [[nodiscard]] std::int64_t delete_staging_rows_for_batch(sqlite3* db, std::int64_t batch_id) {
     const std::string sql =
@@ -627,32 +645,39 @@ std::int64_t StagingStore::discard_batch(std::int64_t batch_id) {
     }
 }
 
-std::int64_t StagingStore::abandon_batch(std::int64_t batch_id) {
+std::int64_t StagingStore::abandon_batch(std::int64_t batch_id,
+                                         std::string_view expected_status,
+                                         std::string_view cutoff_utc) {
     exec_sql(db_, "BEGIN IMMEDIATE");
     try {
-        const std::optional<std::string> status = read_batch_status(db_, batch_id);
-        if (!status.has_value()) {
-            throw std::runtime_error(
-                std::format("staging batch not found | batch_id={}", batch_id));
-        }
-        const bool terminal = *status == marketstore::kImportBatchStatusCommitted ||
-                              *status == marketstore::kImportBatchStatusDiscarded ||
-                              *status == marketstore::kImportBatchStatusAbandoned;
-        if (terminal) {
-            throw std::runtime_error(std::format(
-                "staging batch already terminal | batch_id={} status=\"{}\"", batch_id, *status));
-        }
-        const std::int64_t deleted_rows = delete_staging_rows_for_batch(db_, batch_id);
-        const std::string update_sql =
-            std::format("UPDATE {} SET status = ?, updated_at = ? WHERE {} = ?", kImportBatchTable,
-                        kImportBatchIdColumn);
+        // 守卫与写入是**同一条 UPDATE**：候选查询（list_batches_updated_before）与回收之间
+        // 批次可能被并发推进（ready→committing 等），命中 0 行即回滚——契约 rest §2.12.4
+        // 「不得静默删暂存」。状态白名单同时保证终态永远不会被 gc 改写。
+        const std::string update_sql = std::format(
+            "UPDATE {} SET status = ?, updated_at = ? WHERE {} = ? AND status = ?"
+            " AND status IN (?, ?) AND updated_at < ?",
+            kImportBatchTable, kImportBatchIdColumn);
         Statement statement(db_, update_sql);
         statement.bind_text_or_null(1, marketstore::kImportBatchStatusAbandoned);
         statement.bind_text_or_null(2, utc_now_iso8601());
         if (sqlite3_bind_int64(statement.handle(), 3, batch_id) != SQLITE_OK) {
             throw std::runtime_error("staging bind failed | column=\"batch_id\"");
         }
+        statement.bind_text_or_null(4, expected_status);
+        statement.bind_text_or_null(5, marketstore::kImportBatchStatusFetching);
+        statement.bind_text_or_null(6, marketstore::kImportBatchStatusReady);
+        statement.bind_text_or_null(7, cutoff_utc);
         statement.execute_done();
+        if (sqlite3_changes(db_) == 0) {
+            const std::optional<std::string> status = read_batch_status(db_, batch_id);
+            const std::string current_status =
+                status.has_value() ? *status : std::string("missing");
+            throw std::runtime_error(
+                std::format("staging batch state changed before abandon | batch_id={} "
+                            "expected=\"{}\" current=\"{}\"",
+                            batch_id, expected_status, current_status));
+        }
+        const std::int64_t deleted_rows = delete_staging_rows_for_batch(db_, batch_id);
         exec_sql(db_, "COMMIT");
         return deleted_rows;
     } catch (...) {
@@ -674,18 +699,7 @@ std::vector<ImportBatchRow> StagingStore::list_batches_updated_before(
     statement.bind_text_or_null(2, cutoff_utc);
     std::vector<ImportBatchRow> batches;
     while (statement.execute_row()) {
-        ImportBatchRow row;
-        row.batch_id = statement.column_int64(0);
-        row.provider = statement.column_text(1);
-        row.status = statement.column_text(2);
-        row.mode = statement.column_text(3);
-        row.request_json = statement.column_text(4);
-        row.summary_json = statement.column_text(5);
-        row.failure_json = statement.column_text(6);
-        row.created_at = statement.column_text(7);
-        row.updated_at = statement.column_text(8);
-        row.committed_at = statement.column_text(9);
-        batches.push_back(std::move(row));
+        batches.push_back(read_batch_row(statement));
     }
     return batches;
 }

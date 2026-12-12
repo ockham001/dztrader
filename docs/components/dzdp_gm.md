@@ -411,7 +411,7 @@ dzdp_gm -h | --help
 | 13 | 批次状态非法（`invalid_batch_state`：终态上提交 / `committed` 上取消 / 批次头 provider 或 mode 非法） |
 | 14 | 批次正在处理中（`batch_busy`：`fetching` / `committing`） |
 | 15 | 预览过期（`preview_stale`：库版本令牌与当前库不符，需重新 `--preview`，**未写库**） |
-| 16 | 行情库不可用（`store_unavailable`：not_found / schema_mismatch / open_failed / busy；含打开 / 探测阶段的写锁等锁超时） |
+| 16 | 行情库不可用（`store_unavailable`：not_found / schema_mismatch / open_failed / busy；含打开 / 探测阶段与提交事务内 `BEGIN IMMEDIATE` 的写锁等锁超时，见 §8.9） |
 | 17 | 提交事务明确回滚（`commit_rolled_back`：合约表一行未改、暂存保留、批次回 `ready`） |
 | 18 | 提交结果未确认（`commit_unconfirmed`：apply 已提交但收尾失败，批次留 `committing`，由 gc 收敛） |
 | 19 | 取消结果未确认（`discard_failed`：暂存是否清干净未知，**不得声称已删除**） |
@@ -641,11 +641,11 @@ stdout：
    `committed_at`、清 `failure_json` → stdout → 0。
 
 **写锁档**：`market.db` 写连接 `busy_timeout` = `--busy-timeout-ms`（默认 15000 ms，与既有写
-路径同档；`0` = 立即失败，供测试验「拿不到写锁」）。打开 / 探测阶段的等锁超时归 exit 16
-（reason=busy）；`BEGIN IMMEDIATE` 在应用事务内部的等锁超时表现为异常 → 按明确回滚归 exit 17
-（事务未生效、合约表一行未改）。**契约接缝**：《帧契约：rest》§2.12.4 把写锁等锁超时整体归
-503 的 `store_unavailable`，实现只在打开阶段与之一一对应，事务内等锁按「确定失败」的 17 上报
-——#821 按退出码映射（16 → 503、17 → 500）即可。
+路径同档；`0` = 立即失败，供测试验「拿不到写锁」）。**所有**等锁超时都归 exit 16
+（reason=busy，确定失败、未写任何行）：打开 / 探测阶段直接映射；`BEGIN IMMEDIATE` 在应用事务
+内部等锁超时抛 `SQLITE_BUSY` / `SQLITE_LOCKED`，调用方同样按「行情库不可用」收敛——批次回
+`ready`、暂存保留，不记 `commit_rolled_back`。这与《帧契约：rest》§2.12.4「等锁超时归 503
+ `store_unavailable`（reason=busy）」一一对应，#821 按退出码映射（16 → 503）即可。
 
 **三个中途失败边界**（`apply` 与 `finalize` 是两个库上的两个事务，边界就在它们之间）：
 
@@ -673,8 +673,10 @@ stdout：
 ```
 
 `summary` 形状与 REST 预览一致（`instrument_import_summary_json()`，《帧契约：rest》§2.12.3）：
-计数 `insert` / `fill` / `unchanged` / `reject` + `fill_fields` / `reject_reasons` / `rejects`
-（`field` 为空时省略该键）。失败一律 stderr `error: <prose> | k=v`，stdout 无输出。
+计数 `insert` / `fill` / `unchanged` / `reject` + `fill_fields` / `reject_reasons` / `rejects`。
+`reject_reasons[]` 给机器码 `code`（+ 可选 `field`，空时省略键）；`rejects[]` 按《帧契约：rest》§2.12.3 的
+示例给可读文本：`{"instrument_id":"MA601","reason":"invalid field: price_tick"}`。失败一律
+stderr `error: <prose> | k=v`，stdout 无输出。
 
 ### 8.10 `discard`：只删暂存，合约表一行不动
 
@@ -688,7 +690,8 @@ stdout：
   - `fetching` / `committing` → 14（在途取数不提供中止；批次会自然进入 `ready` / `failed`，
     长期停留的由 gc 回收为 `abandoned`）。
 - **合约表一行不动**：只碰 `platform.db` 的暂存行与批次状态，不打开 `market.db`。
-- 单事务异常 → exit 19 `discard_failed`（暂存是否清干净未知，**不得声称已删除**，先查批次详情）。
+- 单事务异常 → 先回读批次状态：若已被并发推进（如别人刚好 commit 成功）按新状态归 13 / 14；
+  否则 exit 19 `discard_failed`（暂存是否清干净未知，**不得声称已删除**，先查批次详情）。
 - stdout（成功，单行 JSON）：
 
 ```json
@@ -709,7 +712,7 @@ stderr `error: <prose> | k=v`、无 stdout。
 
 | 状态 | 默认阈值 | 动作 |
 |---|---|---|
-| `fetching` | 3600 s（1 h） | abandon：单事务删暂存 + 置 `abandoned` |
+| `fetching` | 3600 s（1 h） | abandon：条件写命中后单事务删暂存 + 置 `abandoned` |
 | `ready` | 604800 s（7 天） | abandon（就绪批次在等用户决定，回收太早会丢预览） |
 | `committing` | 3600 s（1 h） | **先核对再收敛**，不得静默删暂存（见下） |
 
@@ -717,6 +720,10 @@ stderr `error: <prose> | k=v`、无 stdout。
 （仍受对应阈值约束）——手工收敛崩溃残留用
 `dzdp_gm gc --batch-id N --committing-stale-seconds 0`，不必扫全量。`--dry-run` 只列候选
 （每条带 `action`），不写任何库。
+
+**abandon 是条件写**（《帧契约：rest》§2.12.4「不得静默删暂存」）：回收语句同时匹配「候选
+查询时的状态」与「同一个 `updated_at` 截止时间」，命中 0 行（候选查询之后批次被并发推进，
+如 `ready` → `committing`）即回滚、不删任何暂存行，并记入 `errors` 供下次重跑。
 
 **`committing` 先核对再收敛**（《帧契约：rest》§2.12.4「长期停在 committing 的批次由 gc 先核对
 再收敛」）：只有存在过期 `committing` 批次时才打开 `market.db`，重算 `plan_instrument_import()`：

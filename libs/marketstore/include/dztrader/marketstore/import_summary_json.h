@@ -17,14 +17,16 @@
  * {"insert","fill","unchanged","reject",
  *  "fill_fields":[{"column","rows"}...],
  *  "reject_reasons":[{"code","field"?,"rows"}...],
- *  "rejects":[{"instrument_id","code","field"?}...]}
+ *  "rejects":[{"instrument_id","reason"}...]}
  * ```
  *
  * - `fill_fields` / `reject_reasons` / `rejects` **保持 summary 里的顺序**（预览原序，调用方
  *   不做二次排序）；
- * - `code` 用 `instrument_import_reject_code_token()`（契约固定词表），字段名与契约一致；
- * - `field` 为空串时**省略该键**（不是 `""`、不是 `null`）：契约 rest §2.12.3 把 `field` 定
- *   义为「可选，指明字段」，空字段组 / 拒行不指明字段；
+ * - `reject_reasons` 的 `code` 用 `instrument_import_reject_code_token()`（契约固定词表），
+ *   `field` 为空串时**省略该键**（不是 `""`、不是 `null`）：契约 rest §2.12.3 把 `field` 定
+ *   义为「可选，指明字段」，空字段组不指明字段；
+ * - `rejects[]` 按契约 §2.12.3 的示例给 `{"instrument_id","reason"}`（`reason` 是可读文本，
+ *   如 `invalid field: price_tick`）——契约只把机器码放在聚合的 `reject_reasons`，明细不给码；
  * - 四个计数用 `std::int64_t` 直接赋 `nlohmann::json`，不经 `int` 中转（30 万行级库的计数
  *   不能被 32 位截断）。
  *
@@ -46,10 +48,11 @@ namespace dztrader::marketstore {
 /// 形状（键集合）：`{"insert","fill","unchanged","reject",`
 /// `"fill_fields":[{"column","rows"}...],`
 /// `"reject_reasons":[{"code","field"?,"rows"}...],`
-/// `"rejects":[{"instrument_id","code","field"?}...]}`
+/// `"rejects":[{"instrument_id","reason"}...]}`
 ///
-/// `code` 用 `instrument_import_reject_code_token()`；`field` 为空时省略该键；三个数组保持
-/// `summary` 里的顺序；计数以 `std::int64_t` 直接赋值（不截断）。
+/// `reject_reasons.code` 用 `instrument_import_reject_code_token()`、`field` 为空时省略该键；
+/// `rejects[].reason` 是可读文本（`<分类短语>: <field>`，契约 §2.12.3 的示例形状）；三个数组
+/// 保持 `summary` 里的顺序；计数以 `std::int64_t` 直接赋值（不截断）。
 ///
 /// @param summary 判定 / 提交汇总（纯数据；本函数不读库）
 /// @return 契约形状的 JSON 对象（调用方负责 `dump()` / 落库）

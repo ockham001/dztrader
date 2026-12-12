@@ -10,13 +10,18 @@
 #define DZTRADER_DP_GM_COMMAND_RESULT_H_
 
 #include <cstdio>
+#include <format>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <SQLiteCpp/Exception.h>
 #include <nlohmann/json.hpp>
 
+#include <dztrader/marketstore/import_batch_state.h>
 #include <dztrader/marketstore/market_write_connection.h>
+
+#include "provider_error.h"
 
 namespace dztrader::dp::gm {
 
@@ -73,6 +78,41 @@ struct CommandResult {
             return "busy";
     }
     return "open_failed";
+}
+
+/// commit 侧失败分类 → `failure_json`（契约 rest §2.12.3 固定词表；commit / gc 共用）。
+[[nodiscard]] inline nlohmann::json commit_failure_json(marketstore::ImportBatchFailure failure,
+                                                        std::string_view message) {
+    nlohmann::json json = nlohmann::json::object();
+    json["code"] = marketstore::import_batch_failure_token(failure);
+    json["message"] = std::string(message);
+    return json;
+}
+
+/// 非 `ready` / 非 `committed` 批次的错误归类（commit / discard 共用；契约 rest §2.12.4）：
+/// `fetching` / `committing` = 正在处理中（409 batch_busy），其余 = 非法状态（400）。
+[[nodiscard]] inline CommandResult batch_state_error(std::string_view status) {
+    if (status == marketstore::kImportBatchStatusFetching ||
+        status == marketstore::kImportBatchStatusCommitting) {
+        return error_result(kExitBatchBusy,
+                            std::format("batch is being processed | status=\"{}\"", status));
+    }
+    return error_result(kExitInvalidBatchState,
+                        std::format("invalid batch state | status=\"{}\"", status));
+}
+
+/// SQLite 等锁 / 锁冲突异常判据（`SQLITE_BUSY` / `SQLITE_LOCKED`）。
+///
+/// 契约 rest §2.12.4 把「写库等锁超时」整体归 503 `store_unavailable`（reason=busy，
+/// 确定失败：未写任何行）——所以 `apply_instrument_import()` 内部 `BEGIN IMMEDIATE` 的
+/// 等锁超时也必须映射到 exit 16，而不是 commit_rolled_back。
+[[nodiscard]] inline bool is_busy_lock_error(const std::exception& error) noexcept {
+    const auto* sqlite_error = dynamic_cast<const SQLite::Exception*>(&error);
+    if (sqlite_error == nullptr) {
+        return false;
+    }
+    const int code = sqlite_error->getErrorCode() & 0xFF;
+    return code == SQLITE_BUSY || code == SQLITE_LOCKED;
 }
 
 }  // namespace dztrader::dp::gm

@@ -68,6 +68,10 @@ InstrumentRecord make_record(std::string instrument_id,
     return record;
 }
 
+/// gc 回收的条件写测试用截止时间：未来 = 一定命中、过去 = 一定不命中。
+const std::string kAbandonCutoffFuture = "9999-12-31T23:59:59Z";
+const std::string kAbandonCutoffPast = "2000-01-01T00:00:00Z";
+
 TEST(StagingStoreTest, OpenCreatesBothTables) {
     const std::filesystem::path path = temp_platform_db();
     ASSERT_FALSE(std::filesystem::exists(path));
@@ -497,7 +501,8 @@ TEST(StagingStoreTest, DiscardBatchAllowsFailedAndAbandoned) {
 
     // abandoned 是终态：重复取消只清残留（可能 0 行），状态保持 abandoned
     const std::int64_t abandoned_id = create_ready_batch(store, 2);
-    EXPECT_EQ(store.abandon_batch(abandoned_id), 2);
+    EXPECT_EQ(store.abandon_batch(abandoned_id, ms::kImportBatchStatusReady, kAbandonCutoffFuture),
+              2);
     EXPECT_EQ(store.discard_batch(abandoned_id), 0);
     const std::optional<ImportBatchRow> abandoned_batch = store.load_batch(abandoned_id);
     ASSERT_TRUE(abandoned_batch.has_value());
@@ -525,7 +530,8 @@ TEST(StagingStoreTest, AbandonBatchDeletesStagingAndMarksAbandoned) {
     StagingStore store = StagingStore::open(path);
     const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
     put_staging_rows(store, batch_id, 3);
-    EXPECT_EQ(store.abandon_batch(batch_id), 3);
+    EXPECT_EQ(store.abandon_batch(batch_id, ms::kImportBatchStatusFetching, kAbandonCutoffFuture),
+              3);
     std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
     ASSERT_TRUE(batch.has_value());
     EXPECT_EQ(batch->status, ms::kImportBatchStatusAbandoned);
@@ -533,12 +539,49 @@ TEST(StagingStoreTest, AbandonBatchDeletesStagingAndMarksAbandoned) {
         scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + batch_where(batch_id)), 0);
 
     // 终态拒绝（已回滚）：再次 abandon 抛，状态仍是 abandoned
-    EXPECT_THROW((void)store.abandon_batch(batch_id), std::runtime_error);
+    EXPECT_THROW(
+        (void)store.abandon_batch(batch_id, ms::kImportBatchStatusFetching, kAbandonCutoffFuture),
+        std::runtime_error);
     batch = store.load_batch(batch_id);
     ASSERT_TRUE(batch.has_value());
     EXPECT_EQ(batch->status, ms::kImportBatchStatusAbandoned);
     // 不存在也抛
-    EXPECT_THROW((void)store.abandon_batch(batch_id + 1000), std::runtime_error);
+    EXPECT_THROW((void)store.abandon_batch(batch_id + 1000, ms::kImportBatchStatusFetching,
+                                           kAbandonCutoffFuture),
+                 std::runtime_error);
+}
+
+TEST(StagingStoreTest, AbandonBatchGuardKeepsStagingWhenStateOrCutoffChanged) {
+    // 契约 rest §2.12.4「不得静默删暂存」：候选查询与回收之间状态/时间变了 → 0 行命中即回滚，
+    // 暂存行必须原样保留（由 gc 记 errors，下次再试）。
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+
+    // 状态与候选不符（gc 看到 fetching，实际已推进到 ready）
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    put_staging_rows(store, batch_id, 3);
+    store.mark_ready(batch_id);
+    EXPECT_THROW(
+        (void)store.abandon_batch(batch_id, ms::kImportBatchStatusFetching, kAbandonCutoffFuture),
+        std::runtime_error);
+    EXPECT_EQ(
+        scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + batch_where(batch_id)), 3);
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+
+    // 时间与候选不符（已不是"过期"批次）
+    EXPECT_THROW(
+        (void)store.abandon_batch(batch_id, ms::kImportBatchStatusReady, kAbandonCutoffPast),
+        std::runtime_error);
+    EXPECT_EQ(
+        scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + batch_where(batch_id)), 3);
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+
+    // 正确的"期望状态 + 截止时间"才允许回收
+    EXPECT_EQ(store.abandon_batch(batch_id, ms::kImportBatchStatusReady, kAbandonCutoffFuture), 3);
 }
 
 TEST(StagingStoreTest, ListBatchesUpdatedBeforeFilters) {

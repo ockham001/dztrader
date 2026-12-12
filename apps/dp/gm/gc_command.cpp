@@ -41,13 +41,6 @@ std::string iso8601_seconds_before_now(std::int64_t seconds) {
     return marketstore::instrument_format_utc_iso8601(cutoff_ms);
 }
 
-nlohmann::json commit_failure_json(ImportBatchFailure failure, std::string_view message) {
-    nlohmann::json json = nlohmann::json::object();
-    json["code"] = marketstore::import_batch_failure_token(failure);
-    json["message"] = std::string(message);
-    return json;
-}
-
 nlohmann::json entry(std::int64_t batch_id,
                      std::string_view previous_status,
                      std::string_view new_status) {
@@ -163,11 +156,13 @@ struct CommittingReconciler {
 /// 过期 `fetching` / `ready`：标 abandoned + 删暂存（单事务）。
 void abandon_expired(StagingStore& store,
                      const std::vector<ImportBatchRow>& batches,
+                     std::string_view cutoff_utc,
                      nlohmann::json& recycled,
                      nlohmann::json& errors) {
     for (const ImportBatchRow& batch : batches) {
         try {
-            const std::int64_t released_rows = store.abandon_batch(batch.batch_id);
+            const std::int64_t released_rows =
+                store.abandon_batch(batch.batch_id, batch.status, cutoff_utc);
             nlohmann::json item =
                 entry(batch.batch_id, batch.status, marketstore::kImportBatchStatusAbandoned);
             item["released_rows"] = released_rows;
@@ -203,16 +198,17 @@ CommandResult run_gc(const GcRequest& request) {
     std::vector<ImportBatchRow> expired_fetching;
     std::vector<ImportBatchRow> expired_ready;
     std::vector<ImportBatchRow> expired_committing;
+    const std::string fetching_cutoff = iso8601_seconds_before_now(request.fetching_stale_seconds);
+    const std::string ready_cutoff = iso8601_seconds_before_now(request.ready_stale_seconds);
+    const std::string committing_cutoff =
+        iso8601_seconds_before_now(request.committing_stale_seconds);
     try {
         expired_fetching = store->list_batches_updated_before(
-            marketstore::kImportBatchStatusFetching,
-            iso8601_seconds_before_now(request.fetching_stale_seconds));
-        expired_ready = store->list_batches_updated_before(
-            marketstore::kImportBatchStatusReady,
-            iso8601_seconds_before_now(request.ready_stale_seconds));
+            marketstore::kImportBatchStatusFetching, fetching_cutoff);
+        expired_ready =
+            store->list_batches_updated_before(marketstore::kImportBatchStatusReady, ready_cutoff);
         expired_committing = store->list_batches_updated_before(
-            marketstore::kImportBatchStatusCommitting,
-            iso8601_seconds_before_now(request.committing_stale_seconds));
+            marketstore::kImportBatchStatusCommitting, committing_cutoff);
     } catch (const std::exception& e) {
         return error_result(kExitStaging, std::format("staging error | error=\"{}\"", e.what()));
     }
@@ -252,8 +248,8 @@ CommandResult run_gc(const GcRequest& request) {
             reconciled.push_back(std::move(item));
         }
     } else {
-        abandon_expired(*store, expired_fetching, recycled, errors);
-        abandon_expired(*store, expired_ready, recycled, errors);
+        abandon_expired(*store, expired_fetching, fetching_cutoff, recycled, errors);
+        abandon_expired(*store, expired_ready, ready_cutoff, recycled, errors);
         if (!expired_committing.empty()) {
             CommittingReconciler reconciler{request, *store, reconciled, errors};
             for (const ImportBatchRow& batch : expired_committing) {

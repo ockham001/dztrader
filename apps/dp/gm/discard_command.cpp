@@ -18,19 +18,7 @@
 #include "staging_store.h"
 
 namespace dztrader::dp::gm {
-namespace {
-
-CommandResult state_error(std::string_view status) {
-    if (status == marketstore::kImportBatchStatusFetching ||
-        status == marketstore::kImportBatchStatusCommitting) {
-        return error_result(kExitBatchBusy,
-                            std::format("batch is being processed | status=\"{}\"", status));
-    }
-    return error_result(kExitInvalidBatchState,
-                        std::format("invalid batch state | status=\"{}\"", status));
-}
-
-}  // namespace
+namespace {}  // namespace
 
 CommandResult run_discard(const DiscardRequest& request) {
     std::optional<StagingStore> store;
@@ -67,7 +55,7 @@ CommandResult run_discard(const DiscardRequest& request) {
         initial_status != marketstore::kImportBatchStatusFailed &&
         initial_status != marketstore::kImportBatchStatusDiscarded &&
         initial_status != marketstore::kImportBatchStatusAbandoned) {
-        return state_error(initial_status);
+        return batch_state_error(initial_status);
     }
     const bool idempotent = initial_status == marketstore::kImportBatchStatusDiscarded ||
                             initial_status == marketstore::kImportBatchStatusAbandoned;
@@ -76,6 +64,16 @@ CommandResult run_discard(const DiscardRequest& request) {
     try {
         discarded_rows = store->discard_batch(request.batch_id);
     } catch (const std::exception& e) {
+        // 先区分「并发把状态推进了」与真正的未确认：前者是确定失败（状态错误），后者才是
+        // discard_failed。单事务已回滚，暂存状态以库为准。
+        try {
+            const std::optional<ImportBatchRow> current = store->load_batch(request.batch_id);
+            if (current.has_value() && current->status != initial_status) {
+                return batch_state_error(current->status);
+            }
+        } catch (const std::exception&) {
+            // 读不回状态时只能按未确认处理
+        }
         // 单事务已回滚：暂存是否清干净未知（契约 rest §2.12.5 的 discard_failed 语义）
         return error_result(kExitDiscardUnconfirmed,
                             std::format("discard result unconfirmed | batch_id={} error=\"{}\"",

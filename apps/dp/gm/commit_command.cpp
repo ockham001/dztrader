@@ -29,14 +29,6 @@ using marketstore::InstrumentImportMode;
 using marketstore::InstrumentImportSummary;
 using marketstore::MarketWriteConnection;
 
-/// 提交事务明确回滚时写进 `failure_json` 的分类（契约 rest §2.12.3 固定词表）
-nlohmann::json commit_failure_json(ImportBatchFailure failure, std::string_view message) {
-    nlohmann::json json = nlohmann::json::object();
-    json["code"] = marketstore::import_batch_failure_token(failure);
-    json["message"] = std::string(message);
-    return json;
-}
-
 /// `committed` 批次的幂等回放：不二次改动、不要求版本令牌（契约 rest §2.12.4）。
 CommandResult committed_replay(const ImportBatchRow& batch) {
     nlohmann::json output = nlohmann::json::object();
@@ -57,17 +49,6 @@ CommandResult committed_replay(const ImportBatchRow& batch) {
     return ok_result(std::move(output));
 }
 
-/// 非 `ready` / 非 `committed` 的状态归类（契约 rest §2.12.4 错误表）。
-CommandResult state_error(std::string_view status) {
-    if (status == marketstore::kImportBatchStatusFetching ||
-        status == marketstore::kImportBatchStatusCommitting) {
-        return error_result(kExitBatchBusy,
-                            std::format("batch is being processed | status=\"{}\"", status));
-    }
-    return error_result(kExitInvalidBatchState,
-                        std::format("invalid batch state | status=\"{}\"", status));
-}
-
 /// 竞态下重新读批次状态：状态仍是可提交 / 已提交 / 忙 / 非法时给出对应结果。
 CommandResult resolve_after_lost_race(StagingStore& store, std::int64_t batch_id) {
     std::optional<ImportBatchRow> current;
@@ -83,7 +64,7 @@ CommandResult resolve_after_lost_race(StagingStore& store, std::int64_t batch_id
     if (current->status == marketstore::kImportBatchStatusCommitted) {
         return committed_replay(*current);
     }
-    return state_error(current->status);
+    return batch_state_error(current->status);
 }
 
 }  // namespace
@@ -134,7 +115,7 @@ CommandResult run_commit(const CommitRequest& request) {
         return committed_replay(*batch);
     }
     if (batch->status != marketstore::kImportBatchStatusReady) {
-        return state_error(batch->status);
+        return batch_state_error(batch->status);
     }
     // 应用必须带预览令牌（`--preview` 只预览）；`committed` 的幂等回放已在上面提前返回，
     // 因此这里缺令牌 = 用法错误（契约 rest §2.12.4：不允许无令牌盲改库）。
@@ -225,6 +206,23 @@ CommandResult run_commit(const CommitRequest& request) {
         summary = marketstore::apply_instrument_import(connection.database(), rows, *mode, gateway,
                                                        import_date_days);
     } catch (const std::exception& e) {
+        // 写锁等锁超时 = 确定失败、未写任何行；契约 rest §2.12.4 归 503 store_unavailable
+        // （reason=busy），批次回 ready、不记 commit 侧失败分类。
+        if (is_busy_lock_error(e)) {
+            bool restored = false;
+            try {
+                restored = store->mark_ready_clearing_failure(request.batch_id);
+            } catch (const std::exception&) {
+                restored = false;
+            }
+            std::string message =
+                std::format("market db unavailable | reason=busy batch_id={} error=\"{}\"",
+                            request.batch_id, e.what());
+            if (!restored) {
+                message += " state_restore=\"failed, batch may stay committing until gc\"";
+            }
+            return error_result(kExitStoreUnavailable, std::move(message));
+        }
         const nlohmann::json failure =
             commit_failure_json(ImportBatchFailure::CommitRolledBack, e.what());
         bool restored = false;

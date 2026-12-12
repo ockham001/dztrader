@@ -313,3 +313,33 @@ TEST(DiscardCommandTest, DiscardMissingPlatformDb) {
     EXPECT_TRUE(result.output.is_null());
     EXPECT_FALSE(std::filesystem::exists(dbs.platform_db)) << dbs.platform_db;
 }
+
+// ============================================================================
+// 8. 注入收尾失败：结果未确认（exit 19），单事务回滚、暂存/状态原样保留
+// ============================================================================
+
+TEST(DiscardCommandTest, DiscardFailureIsUnconfirmedAndKeepsStaging) {
+    const TestDbs dbs = make_test_dbs("dz_dp_gm_discard_fail");
+    gm::StagingStore store = gm::StagingStore::open(dbs.platform_db);
+    const std::vector<ms::InstrumentRecord> rows{make_record("rb2701", "SHFE", "futures"),
+                                                 make_record("rb2702", "SHFE", "futures")};
+    const std::int64_t batch_id = create_ready_batch(store, rows);
+
+    // 注入：置 discarded 的更新 ABORT ⇒ discard_batch 单事务回滚（暂存不删、状态不变）。
+    exec_sql(dbs.platform_db,
+             "CREATE TRIGGER dz_test_fail_discard BEFORE UPDATE ON data_import_batches "
+             "WHEN NEW.status = 'discarded' "
+             "BEGIN SELECT RAISE(ABORT, 'injected discard failure'); END;");
+    const gm::CommandResult result = gm::run_discard(make_request(dbs, batch_id));
+    EXPECT_EQ(result.exit_code, gm::kExitDiscardUnconfirmed) << result.error;
+    EXPECT_TRUE(result.output.is_null());
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusReady);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 2);
+
+    // 去掉注入后同一批次可正常取消（不丢数据）。
+    exec_sql(dbs.platform_db, "DROP TRIGGER dz_test_fail_discard;");
+    const gm::CommandResult retried = gm::run_discard(make_request(dbs, batch_id));
+    ASSERT_EQ(retried.exit_code, gm::kExitOk) << retried.error;
+    EXPECT_EQ(platform_status(dbs.platform_db, batch_id), ms::kImportBatchStatusDiscarded);
+    EXPECT_EQ(staging_count(dbs.platform_db, batch_id), 0);
+}
