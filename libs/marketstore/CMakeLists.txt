@@ -64,3 +64,10 @@ foreach(testfile ${MARKETSTORE_TESTS})
     target_link_libraries(dzmarketstore_${testname} PRIVATE
         dzmarketstore dztest_support GTest::gtest)
 endforeach()
+
+# `product_id` 的全量 oracle 回归（#815）从源目录读入库 fixture：CI 与构建树都没有开发库
+# `.dztrader_dev/db/market.db`，oracle 由 `scripts/export_product_id_oracle.py` 机械导出成
+# `tests/data/instruments_product_id_oracle.csv` 后随仓库入库。只给该测试 target 注入路径，
+# 其它 marketstore 用例不依赖外部数据文件。
+target_compile_definitions(dzmarketstore_product_id_test PRIVATE
+    DZ_MARKETSTORE_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
