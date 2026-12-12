@@ -1,6 +1,6 @@
 # 每票收尾（Ticket Close-out）
 
-> 用途：`/implement #N` 实现完成后的**唯一收尾流程**。人工 prompt 只说 `/implement #N` + "收尾见 docs/agents/ticket-closeout.md"，不再粘贴 6 步模板。**收尾动作的唯一入口是 `./scripts/closeout.sh <issue>`（#617）**——本文说明它的前置、失败处置与关票细节；不要手工串 push → PR → merge。
+> 用途：`/implement #N` 实现完成后的**唯一收尾流程**。人工 prompt 只说 `/implement #N` + "收尾见 docs/agents/ticket-closeout.md"，不再粘贴 6 步模板。**PR 类票收尾动作的唯一入口是 `./scripts/closeout.sh <issue>`（#617）**——本文说明它的前置、失败处置与关票细节；不要手工串 push → PR → merge。spec 母票不以 PR 落地，按 §6「spec 母票收口」手工收口，不走本入口。
 > 配套：[development-checklist.md](../development-checklist.md) C 段（门禁权威来源）、[review-checklist.md](review-checklist.md)（审查清单：AC 逐条 + 高频 finding）、[issue-tracker.md](issue-tracker.md)（issue 操作）、`code-review` / `pr` 技能。
 
 ---
@@ -267,7 +267,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 3. **关闭母票**：**两步走**——先 `gh issue comment <spec> --body-file <收口评论文件>`，再 `gh issue close <spec>`（与 §6 同一理由：`gh issue close --comment` 在 issue 已被 auto-close 时静默丢评论）。母票不作为长期真相源留在 backlog——真相源是契约 / ADR / 文档；遗留的 `ready-for-agent` 等标签会让后续 agent 把已完成的 spec 当成待实现任务。
 4. **先有票再关**：仍想做的事必须先有票（或明确的 out-of-scope 记录），否则不允许关闭母票。
 
-**执行形态：母票不走 `closeout.sh`**（#806）。`closeout.sh` 服务的是「分支 → push → PR → auto-merge」的 PR 类票；`[spec]` 母票不以 PR 落地，它的第 3 步分支名守卫、第 4 步验证标记、第 2 步合并授权都不适用。母票收口的动作是手工的：
+**执行形态：母票不走 `closeout.sh`**（#806）。`closeout.sh` 服务的是「分支 → push → PR → auto-merge」的 PR 类票；spec 母票（标题 `[spec]` 或 `spec:`）不以 PR 落地，它的第 3 步分支名守卫、第 4 步验证标记、第 2 步合并授权都不适用。母票收口的动作是手工的：
 
 - **勾 AC**：按 §6「关闭前勾选验收标准」直接改 issue 正文（`gh issue edit <spec> --body-file <已勾副本>` 或网页），只勾有证据的、真机项保留 `- [ ] ⏳`——R6 会回溯最近 7 天关闭的票（母票同样在内），别留无证据的未勾项。
 - **验证标记不适用**：`.cache/review/<spec>-*.done` 是 PR 收尾物证，母票没有 PR，不写、也不在报告里声称有。

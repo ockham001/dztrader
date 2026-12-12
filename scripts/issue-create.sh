@@ -200,6 +200,23 @@ FAKE_GH
         echo "selftest ok [无 --parent 不打印提醒]"
     fi
 
+    # 提醒只在建票成功时打印：gh 返回非 0 且带 --parent 时必须静默（#806 standards 审查 finding）。
+    rm -f "$tmp/gh-args"
+    (
+        export PATH="$tmp/bin:$PATH"
+        export FAKE_GH_ARGS="$tmp/gh-args"
+        export GH="$tmp/bin/gh"
+        export FAKE_GH_RC=1
+        "$SCRIPT" --title "chore: selftest child" --body-file "$tmp/good-body.md" --parent 491
+    ) >/dev/null 2>"$tmp/err"
+    rc=$?
+    if [ "$rc" -eq 1 ] && ! grep -q "design-close" "$tmp/err"; then
+        echo "selftest ok [gh 建票失败时不打印 design-close 提醒]"
+    else
+        echo "selftest FAIL [gh 建票失败(rc=$rc)时不得打印 design-close 提醒]" >&2
+        fails=$((fails + 1))
+    fi
+
     # --no-guard：非实现类 issue（wayfinder 地图 / 票）显式跳过正文守卫并打印提醒。
     _case "--no-guard → 跳过正文守卫仍建 issue" 0 1 \
         --title "wayfinder: selftest map" --body-file "$tmp/no-ledger-body.md" --no-guard

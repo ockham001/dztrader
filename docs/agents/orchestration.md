@@ -8,7 +8,7 @@
 
 | 角色 | 谁 | 写工作区 | 只做这些 | 调用预算 |
 |---|---|---|---|---|
-| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写** | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 非等待 ≤7 次/票、等待 ≤3 次/票 |
+| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写受版本控制的文件**（`.cache/` 除外，见 §1） | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 非等待 ≤7 次/票、等待 ≤3 次/票 |
 | **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者** | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告 ≤300 字 |
 | **二级 reviewer/verifier**（L2） | L1 派的 `subagent`，名 = `ticket-<n>/<role>` | 只读（默认） | 双轴审查 / 只读验证，照 [verifier-prompt.md](verifier-prompt.md) 模板 | 步骤序写死，不设上限 |
 
@@ -61,6 +61,8 @@
 1. **改**：最小正确落点优先于清单字面；不要为了守清单把修复塞进错误的位置，也不要停下等 Lead 往返（串行波里 Lead 可能不在线）。
 2. **登记**：在 issue 里留一条评论写清「预判落点 → 实际落点 + 依据（grep / codegraph / 审查 finding）」；最终报告「风险与现场」段逐条列偏差。
 3. **不扩到两跳以外**：例外的边界是本票交付 + 它的直接后果文档/测试；相邻功能、无关注释、他人并行线文件仍然不碰。`apps/ctp/md/` 仍需用户确认（AGENTS §一 硬门禁 1），没有例外。
+
+**第二个例外：flake 登记行**。撞到 flake 时 `docs/agents/flaky-tests.md` 的登记行是 **flaky-tests 规则 2 的强制义务**，与本票改动是否相关无关、不受本写作用域清单限制（见该文件「登记载体」段）；不要因为「不在清单里」而跳过登记。
 
 ## 硬性流程（仓库文档是唯一真相源，必须自己读）
 1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/review-checklist.md`；**两份长文档按节取、不要整份 read**——先用 `python3 scripts/contract_slice.py <stem> --outline` 看节号，再按本票需要取：`python3 scripts/contract_slice.py docs/agents/ticket-closeout.md §2`（门禁）/ 同命令 `§8`（沙箱与等待）/ `§1`（冻结与审查）、`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§4`（实现类）/ `§5`（盘点类）。**整读的代价（口径：本票开工时的 base commit `0af8ada8`，复现方式：整读用 `git show 0af8ada8:<path> | wc -c`；按节用 `python3 scripts/contract_slice.py <stem> §N | wc -c`，但该工具**只收仓内相对路径**（绝对路径直接报 `target must be a repo-relative path`），要量历史版本就先落一份仓内副本：`git show 0af8ada8:<path> > .cache/x-base.md && python3 scripts/contract_slice.py .cache/x-base.md §N | wc -c`（用完删）**；**本段的数字是全仓唯一维护处**，vp §5 与 §5 反模式表只留指针）**：`ticket-closeout.md` 整读 **68,242B**、`verifier-prompt.md` 整读 **23,328B**；按节是 **1–14KB**（tc §0 1,049B / §1 12,122B / §2 10,100B / §8 14,028B；vp §1 5,284B / §2 2,761B / §3 4,637B / §4 4,803B）——retro #731 实测 `ticket-closeout.md` 整份 read **11 次 = 215KB**、`verifier-prompt.md` 整读 **6 次 = 86KB**，而两份**都有编号节、都能切**。（retro §2 P1-4 引的「整读 31KB + 9KB」是 12-09 版本文档的旧值，别再用；retro 取证界 `f771c288` 上 tc 是 67,222B，之后 #753 又加了 ~1KB——**引字节数前先重量，别引二手值**。）量级关系（按节是整读的 1/2–1/6）比具体字节数稳定。读契约用同一工具（`python3 scripts/contract_slice.py <stem> §N`，**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
