@@ -258,13 +258,13 @@ API 许可文本，只有采集库合规文档。
 | 上游 | 官网 https://www.myquant.cn/ ；C++ SDK 下载根 `https://gm3-sdk.oss-cn-shenzhen.aliyuncs.com/sdk/cpp/`（linux：`linux/64/`；windows：`windows/32&64/`） |
 | 版本 | 见 [third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)「上游与版本」（不在此重复，避免升级时漂移） |
 | 许可 | **厂商未提供许可条款文本**：两个 C++ SDK 发布包内零许可 / 使用协议文件；厂商 Python 包元数据自称宽松许可（见「相反证据」），该声明只描述 Python 包、**不等于对 C++ SDK 二进制的再分发授权**，且包内同样无许可文件；**未取得可引用的再分发授权** |
-| 在本项目中的角色 | **运行时依赖**（非参考实现）：`dzdp_gm`（#819 接线）以 IMPORTED 目标链接，二进制随 `install/` 部署物安装；**本票只入库，未接构建** |
-| 本项目的分发方式 | **原样随附**：随本项目部署物一起分发，详见「再分发条件」 |
+| 在本项目中的角色 | **运行时依赖**（非参考实现）：`dzdp_gm`（#819 接线）以 IMPORTED 目标链接，**接线后**二进制随 `install/` 部署物安装；**本票只入库，未接构建** |
+| 本项目的分发方式 | **原样随附**：#819 接线后随本项目部署物一起分发，详见「再分发条件」 |
 
 ### 结论
 
 **沿用官方 CTP / openctp TTS 的既有先例，采用「原样随附分发」口径，不登记为「不可分发项」**，
-现有部署流程（随 `install/` 分发）不变；同时**如实登记「未提供许可文本」，不美化为「已获授权」**。
+现有部署流程不变（#819 接线后随 `install/` 分发）；同时**如实登记「未提供许可文本」，不美化为「已获授权」**。
 
 口径依据与理由：
 
@@ -320,7 +320,8 @@ API 许可文本，只有采集库合规文档。
    `vnpy_tts` 7,873,842 B、`vnpy_rohon` 7,048,391 B、`vnpy_sopt` 6,391,281 B、
    `vnpy_hft` 3,896,663 B、`vnpy_mini` 3,316,082 B、`vnpy_sec` 2,845,175 B、
    `vnpy_ost` 2,298,825 B、`vnpy_ksgold` 2,063,891 B、`vnpy_femas` 1,626,508 B、
-   `vnpy_emt` 687,209 B、`vnpy_esunny` 665,320 B，均含厂商二进制）；
+   `vnpy_emt` 687,209 B、`vnpy_esunny` 665,320 B；纯 Python 适配层对照 `vnpy_ib` 14,606 B /
+   `vnpy_taos` 7,565 B，抽样解包 `vnpy_ctp` / `vnpy_esunny` / `vnpy_emt` 均含厂商 DLL/SO）；
    **唯独 `vnpy_gm` 的 sdist 只有 5,829 B**——纯 Python 适配层、不含任何二进制，并以
    `Requires-Dist: gm>=3.0.177` 声明依赖用户**自行安装**掘金官方包。若掘金 SDK 的再分发条件
    与 CTP 同级，社区没有理由单独对它例外——因此这条证据**指向「再分发条件不明」而非「允许再分发」**。
@@ -345,10 +346,10 @@ API 许可文本，只有采集库合规文档。
 
 | 日期 | 内容 |
 |---|---|
-| 2026-12-12 | 两个发布包下载并核对 SHA-256（与 `VENDORED.md` 记录一致）：linux `9,509,937` B / `459900bb6b8b1b78ada330eb0747d2398997c4e4190731967db5a26b68b1cd96`；windows `10,429,976` B / `953a98e334799b79690d49c9a39ec9d2fa206c1c352e5f7481e30255319adb2d` |
+| 2026-12-12 | 两个发布包下载并核对字节数与 SHA-256（与 [third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)「上游与版本」一致：linux `9,509,937` B、windows `10,429,976` B；哈希值不在本文件重复维护） |
 | 2026-12-12 | 两包解包共 85 个文件（linux 8 + windows 77），按 `*licen*` / `*copying*` / `*eula*` / `*agreement*` / `*notice*` / `协议` / `授权` 扫描：**零命中**；头文件与样例源码无版权声明行 |
 | 2026-12-12 | PyPI `gm` 3.0.193：`license` 字段 `Apache 2.0`、无 `License-Expression` / OSI classifier；wheel `gm-3.0.193-cp310-cp310-win32.whl`（5,744,029 B、109 个条目）解包后无任何许可文件 |
-| 2026-12-12 | vnpy 同类项目 PyPI sdist 实测：13 家厂商包 0.66–20.5 MB（含二进制），`vnpy_gm` 5,829 B（无二进制；`Requires-Dist: gm>=3.0.177`），仅在 `gm_datafeed.py` 里 `import gm` |
+| 2026-12-12 | vnpy 同类项目 PyPI sdist 实测：13 家厂商包 0.66–20.5 MB（抽样解包含厂商二进制），`vnpy_gm` 5,829 B（无二进制；`Requires-Dist: gm>=3.0.177`），仅在 `gm_datafeed.py` 里 `from gm.api import …` / `from gm.enum import …` |
 | 2026-12-12 | 入库 17 文件完成：#814 引入 `scripts/vendor_gm.py`（`--sync` / `--check` / `--selftest`）+ `third_party/gm/VENDORED.md`（R1–R4）；preflight 接入 `--check` |
 
 ## 范围说明

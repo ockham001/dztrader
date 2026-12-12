@@ -618,13 +618,21 @@ def selftest() -> int:
         windows_header = (gm / "windows/gmsdk/include/gmapi.h").read_bytes()
         if linux_header != windows_header:
             failures.append("normalized headers differ between platforms (expected byte-identical)")
+        # 规范化后的确切字节：GBK + CRLF → UTF-8 + LF；BOM 必须剥掉；二进制必须逐字节复制。
+        # 只断言「两平台互等」或「manifest 行数」的话，转码半坏也会绿（先例 vendor_ctp.py 同口径）。
+        if linux_header != _TEXT_GBK.encode("utf-8"):
+            failures.append("gbk header was not normalized to utf-8 + lf")
+        if (gm / "linux/include/error.h").read_bytes() != _TEXT_BOM.encode("utf-8"):
+            failures.append("utf-8 + bom header was not normalized (bom/crlf left behind)")
+        if (gm / "linux/lib/libgm3-c.so").read_bytes() != b"linux-main-so\x00\x01":
+            failures.append("binary was not copied byte-identically")
         doc = (gm / "VENDORED.md").read_text(encoding="utf-8")
         if "**9.9.9**" not in doc:
             failures.append("sync did not rewrite the version row")
         if len(parse_manifest(doc)) != len(EXPECTED_FILES):
             failures.append("sync did not rewrite the manifest rows")
 
-        # 二次 sync 幂等（字节快照；越界的 bin/ 目录也会被如实重写）
+        # 二次 sync 幂等（对整棵树做字节快照，含回写的 VENDORED.md）
         before = _snapshot(sync_root)
         with contextlib.redirect_stdout(io.StringIO()):
             sync(packages, sync_root)

@@ -1,7 +1,8 @@
 # 掘金量化 C++ SDK vendored 记录
 
-`third_party/gm/` 是**随部署物分发**的厂商二进制与头文件；许可与再分发条件见根
-[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) 的「掘金量化（GoldMiner / myquant）C++ SDK」一节。
+`third_party/gm/` 是**计划随部署物分发**的厂商二进制与头文件（#819 接线后随 `install/` 安装）；
+许可与再分发条件见根
+[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) 的「掘金量化（myquant）C++ SDK（厂商二进制，未附许可文本）」一节。
 
 本文件是 vendored **机械事实的唯一记录**（上游版本、两个发布包哈希、逐文件 SHA-256），由
 `scripts/vendor_gm.py` 生成 / 校验；**版本与清单字段不允许手工维护**（防止记录与实际文件漂移），
@@ -63,8 +64,8 @@
    `add_compile_options(/W4 /permissive- /utf-8)`（MSVC）。若未来移除 `/utf-8`，中文 Windows 上
    MSVC 会按系统代码页解释这些头文件（中文注释乱码 / C4828 告警，openctp #766 同形态）。
    **不要移除该选项，也不要给 vendored 头文件加 BOM。**
-4. **文件权限位**：发布包未存 Unix 权限位，入库后按 umask 落成 0644；`libgm3-c.so` 没有可执行位
-   （它由进程 `dlopen`，不需要 exec 位）。
+4. **文件权限位**：发布包未存 Unix 权限位；git 索引把全部 17 个文件记录为 `100644`（无 exec 位，
+   工作区权限位由 umask 决定，不影响入库内容）。`libgm3-c.so` 不需要 exec 位（由进程 `dlopen`）。
 
 ## 文件清单（17）
 
@@ -107,13 +108,15 @@
 
 - `linux/lib/libgm3-c.so` 的 `NEEDED` 只有系统库（`libstdc++` / `libm` / `libgcc_s` / `libc` /
   `libpthread` / `libdl` / `ld-linux`）——boost / protobuf / grpc / openssl / sqlite / nats 全部静态链入；
-- **伴生库由主库运行时按裸文件名 `dlopen`**：`libnats.so`、`libthostmd_wrap.so`、
-  `libthostmduserapi_se.so`；`libthostmd_wrap.so` 自身以裸文件名 `NEEDED`
-  `libthostmduserapi_se.so`，靠自身 RPATH 的 `.` 解析。**所以 4 个 `.so` 必须同目录**——这就是保留 `lib/` 相对位置的原因；
+- **伴生库以裸文件名加载**：`libgm3-c.so` 运行时 `dlopen` 裸名 `libnats.so` 与 `libthostmd_wrap.so`
+  （其 `NEEDED` 不含这两个库）；`libthostmd_wrap.so` 自身以裸名 `NEEDED` `libthostmduserapi_se.so`，
+  并带 `RPATH` `.`。所以 4 个 `.so` 必须落在运行时可被裸名解析的**同一目录**——厂商包把它们放在
+  同一个 `lib/` 下，我们保留该相对位置；#819 接线时由 dzdp_gm 自己的 `$ORIGIN` / `LD_LIBRARY_PATH`
+  指向该目录；
 - `libgm3-c.so` 的 `RPATH` 含厂商开发机绝对路径（`/home/wjz/...`，所指目录不存在、无害）；
   **本票只登记不处理**——我们自己的二进制要用 `$ORIGIN` 相对路径才能找到它（#819）；
 - windows `gmsdk/lib/win64/gmsdk.dll` 不 import 任何 VC++ 运行时（CRT / STL 静态链入），
-  伴生 DLL 由 `LoadLibrary` 加载，同样要求同目录；
+  伴生 DLL 由 `LoadLibrary` 加载，同样要求运行时能按裸名解析（接线时把 `win64/` 加进 DLL 搜索路径）；
 - 两平台二进制均为 x86_64；Linux 侧最高要求的符号版本是 `GLIBC_2.17` / `GLIBCXX_3.4.19`。
 
 ## 升级纪律
