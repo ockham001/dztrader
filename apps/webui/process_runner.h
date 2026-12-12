@@ -22,10 +22,10 @@
  * （ProcessEntry / 重启策略 / 日志转发），本类做的是「一次性命令的请求 / 响应」。
  * 不复用后者：它的输入类型与状态机绑死了常驻进程语义。
  *
- * @note 本类不做 PATH 查找：argv[0] 必须是可执行文件路径（绝对路径，或相对于
- *       working_dir / 本进程当前目录的路径），与 master 拉起子进程的口径一致。
- *       命令参数原样交给操作系统（argv 数组直传，**不经 shell 拼接**），因此不存在
- *       引号 / 注入解析。
+ * @note argv 原样交给操作系统（argv 数组直传，**不经 shell 拼接**），因此不存在引号 /
+ *       注入解析。argv[0] 含目录分隔符时按路径处理（相对路径相对 working_dir / 本进程
+ *       当前目录）；裸命令名走 dzcore `env::find_executable` 的 PATH / PATHEXT 解析
+ *       （与 master 用同一个查找实现，不另写第二套）。
  */
 
 #include <chrono>
@@ -49,6 +49,7 @@ public:
         /// 子进程工作目录；空 = 继承 dzweb 当前工作目录。
         std::filesystem::path working_dir;
         /// 超时；到期后强制终止并回 `Status::TimedOut`。<= 0 表示不设超时。
+        /// @note 默认 30s 适合短命令；分钟级命令（如 #821 的提供商取数）必须显式调大。
         std::chrono::milliseconds timeout{30'000};
         /// stdout / stderr 各自保留的字节上限；超出部分丢弃（读取继续，避免子进程
         /// 写满管道阻塞）并置对应的 `*_truncated`。0 表示不保留任何输出。
@@ -78,7 +79,8 @@ public:
         int exit_code = -1;
         /// 仅 `Status::StartFailed` 时有意义。
         StartError start_error = StartError::None;
-        /// 平台错误文本（StartFailed / WaitFailed）；正常路径为空。英文、小写开头。
+        /// 平台错误原文（StartFailed / WaitFailed；来自 OS，可能首字母大写、带句号）；
+        /// 正常路径为空。
         std::string error_message;
         /// 有界输出（各自 <= Request::max_output_bytes）。
         std::string stdout_data;
@@ -89,17 +91,20 @@ public:
         std::uint64_t pid = 0;
     };
 
-    /// 完成回调（每个 submit 恰好调用一次）。
+    /// 完成回调。正常路径经 IoPoster 投递到 IO 线程执行；stop() 收尾路径同步执行。
+    /// @note 每个 submit **至多**调用一次：submit 返回 0（已停止）不调用；stop() 之前
+    ///       已正常完成、已投递但 IO 循环随即停止的回调也不会再执行（见 stop()）。
     using Completion = std::function<void(Result)>;
 
-    /// 投递到 IO 线程的执行器。生产 = `drogon::app().getIOLoop(0)->queueInLoop`；
-    /// 测试 = `trantor::EventLoop::queueInLoop`（同一实现类）。必须线程安全。
+    /// 投递到 IO 线程的执行器。生产 = `drogon::app().getIOLoop(0)->queueInLoop`（与
+    /// FrameRouter / EventPreloader 同款）；测试用同语义的单线程任务队列。必须线程安全。
     using IoPoster = std::function<void(std::function<void()>)>;
 
     /// @param poster 投递到 IO 线程的执行器（非空；为空抛 std::invalid_argument）
     explicit ProcessRunner(IoPoster poster);
 
     /// 等价于 stop()（保证工作线程已 join）。
+    /// @note 不得在完成回调里销毁本对象（关停回调跑在专用线程上，无法 join 自身）。
     ~ProcessRunner();
 
     ProcessRunner(const ProcessRunner&) = delete;

@@ -1,13 +1,14 @@
 /**
  * @file process_runner_test.cpp
- * @brief ProcessRunner 集成测试（#816）：真子进程 + 真事件循环。
+ * @brief ProcessRunner 集成测试（#816）：真实外部进程 + 结果投递回 IO 线程。
  *
  * 测试策略：
  * - 子进程一律用**测试辅助可执行文件** `dzweb_process_runner_test_child`（与测试二进制
  *   同目录），不用系统命令——sleep / echo / cat 在 Linux 与 Windows 上的名字、输出、
  *   退出码都不同，helper 才能让同一组断言在两平台成立；
- * - 「结果投递回 IO 线程」用真 `trantor::EventLoop` 验证：生产侧 `drogon::app().getIOLoop(0)`
- *   返回的就是这个类型，所以回调线程断言不是自造替身；
+ * - 「结果投递回 IO 线程」用与生产同语义的固定 IO 线程 + 任务队列验证（生产 poster 是
+ *   `drogon::app().getIOLoop(0)->queueInLoop`；不用真 `trantor::EventLoop` 的原因见
+ *   TestIoLoop 注释）；
  * - 超时 / 取消 / 关停的「进程真的被终止」用 helper 的 end-marker 作可观察副作用：
  *   被杀的进程不会写 marker，若只是「回调报告超时但进程还在跑」，marker 会在随后出现。
  */
@@ -183,6 +184,20 @@ std::string strip_line_end(std::string text) {
     return text;
 }
 
+/// 把 CRLF 归一成 LF：helper 是普通控制台程序，MSVC 下 std::cout 文本模式会把 '\n'
+/// 写成 "\r\n"，逐字断言 stdout 前必须归一，否则同一断言在 Windows CI 必红。
+std::string normalize_newlines(std::string text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') {
+            continue;
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
 class ProcessRunnerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -261,7 +276,7 @@ TEST_F(ProcessRunnerTest, ArgvPassedVerbatimWithoutShell) {
         "arg=plain\narg=with space\narg=quote\"inside\narg=dollar$HOME\n"
         "arg=" +
         injection + "\n";
-    EXPECT_EQ(result.stdout_data, expected);
+    EXPECT_EQ(normalize_newlines(result.stdout_data), expected);
     EXPECT_FALSE(std::filesystem::exists(marker))
         << "argv must be handed to the os directly, never interpreted by a shell";
 }
@@ -356,7 +371,7 @@ TEST_F(ProcessRunnerTest, OutputIsBoundedAndDrained) {
     CompletionLog log;
     ProcessRunner runner(loop.poster());
 
-    auto request = make_request({"--flood-bytes", "100000"});
+    auto request = make_request({"--flood-bytes", "100000", "--flood-stderr-bytes", "100000"});
     request.max_output_bytes = 1024;
     ASSERT_GT(submit(runner, loop, log, std::move(request)), 0u);
     ASSERT_TRUE(log.wait_for_size(1, std::chrono::seconds(10)));
@@ -365,8 +380,10 @@ TEST_F(ProcessRunnerTest, OutputIsBoundedAndDrained) {
     EXPECT_EQ(result.status, ProcessRunner::Result::Status::Completed);
     EXPECT_EQ(result.stdout_data.size(), 1024u);
     EXPECT_TRUE(result.stdout_truncated);
-    EXPECT_EQ(result.stderr_data.size(), 0u);
-    EXPECT_FALSE(result.stderr_truncated);
+    // 两个流各自有界：stderr 与 stdout 走同一条有界保留路径，断言必须对称，否则
+    // 「只保留 stdout、stderr 无界」这类回归能存活。
+    EXPECT_EQ(result.stderr_data.size(), 1024u);
+    EXPECT_TRUE(result.stderr_truncated);
 }
 
 // ------------------------------------------------------------

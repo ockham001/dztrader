@@ -18,6 +18,7 @@
  *   --stdout TEXT         把 TEXT 原样写到 stdout
  *   --stderr TEXT         把 TEXT 原样写到 stderr
  *   --flood-bytes N       向 stdout 写 N 个 'x'（有界输出用例）
+ *   --flood-stderr-bytes N 向 stderr 写 N 个 'x'（stderr 有界同源用例）
  *   --end-marker PATH     收尾前写 marker（被终止时不会出现，用于证明「真的杀掉了」）
  *   --exit-code N         以 N 退出，默认 0
  *
@@ -69,6 +70,7 @@ int main(int argc, char* argv[]) {
     long long wait_timeout_ms = 10000;
     long long sleep_ms = 0;
     long long flood_bytes = 0;
+    long long flood_stderr_bytes = 0;
     long long exit_code = 0;
     bool print_cwd = false;
 
@@ -129,6 +131,11 @@ int main(int argc, char* argv[]) {
                 std::cerr << "missing value for --flood-bytes\n";
                 return 2;
             }
+        } else if (flag == "--flood-stderr-bytes") {
+            if (!take_number(flood_stderr_bytes)) {
+                std::cerr << "missing value for --flood-stderr-bytes\n";
+                return 2;
+            }
         } else if (flag == "--exit-code") {
             if (!take_number(exit_code)) {
                 std::cerr << "missing value for --exit-code\n";
@@ -172,6 +179,15 @@ int main(int argc, char* argv[]) {
         while (remaining > 0) {
             const auto take = static_cast<std::size_t>(remaining < 4096 ? remaining : 4096);
             std::cout.write(chunk.data(), static_cast<std::streamsize>(take));
+            remaining -= static_cast<long long>(take);
+        }
+    }
+    if (flood_stderr_bytes > 0) {
+        std::string chunk(4096, 'x');
+        long long remaining = flood_stderr_bytes;
+        while (remaining > 0) {
+            const auto take = static_cast<std::size_t>(remaining < 4096 ? remaining : 4096);
+            std::cerr.write(chunk.data(), static_cast<std::streamsize>(take));
             remaining -= static_cast<long long>(take);
         }
     }

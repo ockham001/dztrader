@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -130,10 +131,10 @@ struct ProcessRunner::Impl {
             return;
         }
         if (std::this_thread::get_id() == worker_.get_id()) {
-            // 只可能出现在「内部回调里销毁 runner」这种误用上：无法 join 自身。
-            SPDLOG_WARN("process runner destroyed on its own worker thread | action=detach");
-            worker_.detach();
-            return;
+            // 只可能出现在「完成回调里销毁 runner」这种误用上：无法 join 自身，detach 后
+            // 继续析构会让工作线程持有悬空 this（UB）。显式终止进程比静默 UB 可诊断。
+            SPDLOG_CRITICAL("process runner destroyed on its own worker thread | action=terminate");
+            std::terminate();
         }
         stop();
     }
