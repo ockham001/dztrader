@@ -24,6 +24,7 @@
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/struct.h>
 
+#include "td/td_api_pure.h"  // td_is_login_lockout_error (#808: 锁号三码命中时改「已停止自动重试」)
 #include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
 #include "td/td_position.h"
@@ -2341,8 +2342,11 @@ void AccountSession::notify_auth_failed(TdFailureCode code,
     // 账户静默停在 2/10「已连接」。现在统一走本出口: 转状态 (停在 AuthFailed 3/10) +
     // 写 last_error + 弹窗, 与 #407 / #488 同类缺陷的处置一致。
     // 先转状态再通知 (与 md 一致): last_error 与状态在同一次转移写出 (ADR 0059 决策 2)。
+    // #808: 锁号三码 (75 / 143 / 4060) 命中时改用「已停止自动重试, 需人工检查配置」——
+    // 进程级锁号标记会拦下后续自动登录/恢复 (#791), 说成「下一个登录时刻自动恢复」是错的。
     const auto notif = state_machine_.on_authenticate_failed(code, reason, error_id);
-    push_notification(notif, auth_failed_message(code, reason), "td auth failed notify failed");
+    push_notification(notif, auth_failed_message(code, reason, td_is_login_lockout_error(error_id)),
+                      "td auth failed notify failed");
 }
 
 void AccountSession::notify_login_failed(TdFailureCode code,
@@ -2350,8 +2354,12 @@ void AccountSession::notify_login_failed(TdFailureCode code,
                                          int error_id) {
     // 先转状态 (停在 LoginFailed 5/10) + 写 last_error, 再通知 —— 与 md 的
     // 「先 set_last_error + set_state, 再返回通知」时序一致.
+    // #808: 锁号三码判定同 notify_auth_failed (登录失败侧是 75「连续登录失败次数超限」/
+    // 143「IP 被禁止登入」); 其余失败走通用「下一个登录时刻自动恢复」口径。
     const auto notif = state_machine_.on_login_failed(code, reason, error_id);
-    push_notification(notif, login_failed_message(code, reason), "td login failed notify failed");
+    push_notification(notif,
+                      login_failed_message(code, reason, td_is_login_lockout_error(error_id)),
+                      "td login failed notify failed");
 }
 
 void AccountSession::notify_settlement_confirm_failed(TdFailureCode code,
@@ -2853,8 +2861,8 @@ void AccountSession::on_position_query_attempt_failed(TdFailureCode code,
         return;
     }
     // 重试预算用尽 → 本次登录失败 (#790): 停在 PositionQueryFailed (8/10「持仓查询失败」)、
-    // 写 last_error、推 ERROR 通知, 且不再排任何定时器 —— 不自动恢复, 等用户处理
-    // (ADR 0049 决策 3)。
+    // 写 last_error、推 ERROR 通知, 且不再排任何定时器 —— 本次登录不再重试, 下一个登录时刻
+    // 由排程自动「先登出、再登录」(#791 / #808; ADR 0049 决策 3)。
     cancel_position_query_retry_timer();
     finalizer_.on_position_failed();
     SPDLOG_ERROR(

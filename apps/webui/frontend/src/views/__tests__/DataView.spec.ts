@@ -14,6 +14,8 @@ import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
+// 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
+import { createStyleRuleBody } from '../../components/trading/__tests__/styleRuleBody'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
 //
@@ -88,16 +90,12 @@ const dataViewSource = readFileSync(
 /**
  * 取 DataView.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配）。
  *
- * jsdom 不注入 scoped 样式、也没有布局引擎，无法断言「滚动后列是否真的对齐」；
- * 因此横向滚动容器 / 冻结列的 CSS 只做**规则文本**断言（本仓既有做法，见
- * MonitorViewTrend.spec.ts 的 ruleBody）；真实渲染与滚动联动由实机 viewport 验收覆盖。
+ * 实现与交易数据四 tab 共用一份（`components/trading/__tests__/styleRuleBody.ts`：#801 收敛
+ * 四 tab，#808 把本页也纳入）：jsdom 不注入 scoped 样式、也没有布局引擎，无法断言「滚动后
+ * 列是否真的对齐」，因此横向滚动容器 / 冻结列的 CSS 只做**规则文本**断言（真实渲染与滚动
+ * 联动由实机 viewport 验收覆盖）。
  */
-function styleRuleBody(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = dataViewSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
-  expect(match, `DataView.vue 缺少样式规则 ${selector}`).not.toBeNull()
-  return match![1]
-}
+const styleRuleBody = createStyleRuleBody(dataViewSource, 'DataView.vue')
 
 // ===== #734 宽表 fixture：instruments 真实 15 列（列序 / 类型与 marketstore 声明一致）=====
 const INSTRUMENT_COLUMNS: DataBrowserColumn[] = [

@@ -513,16 +513,37 @@ TEST(TradingDayUsableTest, RejectsEpochDayCollidingWithNa) {
 // ============================================================================
 
 TEST(LoginFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
-    // 登录失败停在 5/10「登录失败」(ADR 0059 决策 1), 界面已显示异常; 但本进程不自动重发
-    // 登录 (#406), 正文仍须给出「发生了什么」「会怎样」与下一步——#409 落地后 WebUI 有
-    // 「先登出、再登录」入口 (ADR 0051 决策 4).
-    const std::string msg =
-        login_failed_message(TdFailureCode::LoginParseError, "交易日无效（原始值 \"00000000\"）");
+    // 登录失败停在 5/10「登录失败」(ADR 0059 决策 1), 界面已显示异常; 正文仍须给出
+    // 「发生了什么」「会怎样」与下一步。#791 起恢复是默认路径: 排程在下一个登录时刻自动
+    // 「先登出、再登录」, 不再要求用户手动登出重登 (#808)。
+    //
+    // 本文件是**纯函数**用例: 原因串由测试字面量直接传入, 不经过 CTP 文本编码转换链
+    // (`to_utf8_from_gbk`), 所以整串 EXPECT_EQ 跨平台成立 (docs/unit-test-standard.md §3.8
+    // 的整串禁则针对经过转换链的会话级消息; 会话级见 td_position_lifecycle_test 的
+    // 平台无关前缀断言)。
+    const std::string msg = login_failed_message(TdFailureCode::LoginParseError,
+                                                 "交易日无效（原始值 \"00000000\"）", false);
     EXPECT_EQ(msg,
-              "交易登录失败（交易日无效（原始值 \"00000000\"）），本进程不会自动重试该账户；"
-              "请先登出再重新登录");
-    EXPECT_NE(msg.find("请先登出再重新登录"), std::string::npos)
-        << "recovery path must be actionable since #409 landed";
+              "交易登录失败（交易日无效（原始值 \"00000000\"）），本次登录不再重试，"
+              "下一个登录时刻将自动登出重登");
+    EXPECT_NE(msg.find("下一个登录时刻将自动登出重登"), std::string::npos)
+        << "#791: the next login time recovers automatically; the copy must promise that";
+    EXPECT_EQ(msg.find("本进程不会自动重试"), std::string::npos)
+        << "#808: the old claim contradicts #791's automatic recovery";
+}
+
+TEST(LoginFailedMessageTest, LockoutSaysAutoRetryStopped) {
+    // #791 / #808: 锁号三码 (75 / 143 / 4060) 命中时进程级标记会拦下后续自动登录与自动恢复,
+    // 通用失败态的「下一个登录时刻自动恢复」在这一种情形下是假的 —— 只有它改说
+    // 「已停止自动重试，需人工检查配置」。两个会怎样必须是两条互斥文案。
+    const std::string generic = login_failed_message(TdFailureCode::LoginRejected, "x", false);
+    const std::string lockout = login_failed_message(TdFailureCode::LoginRejected, "x", true);
+    EXPECT_NE(generic, lockout);
+    EXPECT_NE(generic.find("下一个登录时刻将自动登出重登"), std::string::npos) << generic;
+    EXPECT_EQ(generic.find("已停止自动重试"), std::string::npos) << generic;
+    EXPECT_NE(lockout.find("已停止自动重试，需人工检查配置"), std::string::npos) << lockout;
+    EXPECT_EQ(lockout.find("下一个登录时刻"), std::string::npos) << lockout;
+    EXPECT_EQ(lockout.rfind("交易登录失败（x），", 0), 0u) << lockout;
 }
 
 TEST(LoginFailedMessageTest, PropagatesScenarioVerbatim) {
@@ -541,7 +562,7 @@ TEST(LoginFailedMessageTest, PropagatesScenarioVerbatim) {
         {TdFailureCode::LoginTimeout, "10 秒内未收到柜台的登录响应", "交易登录超时"},
     };
     for (const auto& c : cases) {
-        const std::string msg = login_failed_message(c.code, c.reason);
+        const std::string msg = login_failed_message(c.code, c.reason, false);
         EXPECT_NE(msg.find(c.reason), std::string::npos) << c.reason;
         EXPECT_EQ(msg.rfind(c.prefix, 0), 0u) << "wrong prefix: " << msg;
     }
@@ -550,17 +571,18 @@ TEST(LoginFailedMessageTest, PropagatesScenarioVerbatim) {
 TEST(LoginFailedMessageTest, TimeoutUsesTimeoutPrefix) {
     // 超时与柜台拒绝同等对待 (ADR 0059 决策 5), 只有前缀措辞区分「谁没响应」。
     // 与 auth_failed_message 同构: 同一失败态、同一处置, 不分裂成两条文案模板。
-    EXPECT_EQ(login_failed_message(TdFailureCode::LoginTimeout, "10 秒内未收到柜台的登录响应"),
-              "交易登录超时（10 秒内未收到柜台的登录响应），本进程不会自动重试该账户；"
-              "请先登出再重新登录");
+    EXPECT_EQ(
+        login_failed_message(TdFailureCode::LoginTimeout, "10 秒内未收到柜台的登录响应", false),
+        "交易登录超时（10 秒内未收到柜台的登录响应），本次登录不再重试，"
+        "下一个登录时刻将自动登出重登");
 }
 
 TEST(LoginFailedMessageTest, EmptyReasonOmitsParentheses) {
     // 空原因不得产出「（）」这种残缺文案; 逐字锁定, 防止改成 ASCII () 后静默通过.
-    EXPECT_EQ(login_failed_message(TdFailureCode::LoginRejected, ""),
-              "交易登录失败，本进程不会自动重试该账户；请先登出再重新登录");
-    EXPECT_EQ(login_failed_message(TdFailureCode::LoginTimeout, ""),
-              "交易登录超时，本进程不会自动重试该账户；请先登出再重新登录");
+    EXPECT_EQ(login_failed_message(TdFailureCode::LoginRejected, "", false),
+              "交易登录失败，本次登录不再重试，下一个登录时刻将自动登出重登");
+    EXPECT_EQ(login_failed_message(TdFailureCode::LoginTimeout, "", false),
+              "交易登录超时，本次登录不再重试，下一个登录时刻将自动登出重登");
 }
 
 // ============================================================================
@@ -569,11 +591,12 @@ TEST(LoginFailedMessageTest, EmptyReasonOmitsParentheses) {
 
 TEST(ConnectTimeoutMessageTest, SaysStayOfflineAndRetryDirectly) {
     // 连接超时是唯一不进失败态的失败: 账户回到未登录, 用户可以直接再发起登录。
-    // 套用链内失败的「请先登出再重新登录」会指错下一步 —— 用户在未登录状态登不了出。
+    // 套用链内失败的「本次登录不再重试 + 下一个登录时刻自动恢复」会指错下一步 ——
+    // 用户此刻在未登录状态, 可以直接重发, 不必等排程。
     const std::string msg = connect_timeout_message("30 秒内未连接上前置");
     EXPECT_EQ(msg, "交易连接超时（30 秒内未连接上前置），账户保持在未登录，可直接重新登录");
-    EXPECT_EQ(msg.find("请先登出"), std::string::npos)
-        << "connect timeout is not a login-chain failure: no logout step";
+    EXPECT_EQ(msg.find("本次登录不再重试"), std::string::npos)
+        << "connect timeout is not a login-chain failure: no auto-recovery consequence";
 }
 
 TEST(ConnectTimeoutMessageTest, EmptyReasonOmitsParentheses) {
@@ -586,27 +609,38 @@ TEST(ConnectTimeoutMessageTest, EmptyReasonOmitsParentheses) {
 
 TEST(AuthFailedMessageTest, RejectedIncludesReasonConsequenceAndRecovery) {
     // 认证失败停在 3/10「认证失败」(ADR 0059 决策 1) —— 界面本身已显示失败态,
-    // 正文只需说清「柜台给了什么 + 下一步」; 后果不再是「看起来像正常」而是「不会自动重试」。
+    // 正文只需说清「柜台给了什么 + 下一步」; 后果不再是「看起来像正常」而是
+    // 「本次登录不再重试, 下一个登录时刻自动登出重登」(#791 / #808)。
     // reason = CTP ErrorMsg 原文 (与 md 的 LoginRejected 同口径); 错误码走 last_error.error_id.
-    const std::string msg = auth_failed_message(TdFailureCode::AuthRejected, "CTP:用户认证失败");
-    EXPECT_EQ(msg, "认证失败（CTP:用户认证失败），本进程不会自动重试该账户；请先登出再重新登录");
-    EXPECT_NE(msg.find("请先登出再重新登录"), std::string::npos)
-        << "recovery path must be actionable since #409 landed";
+    const std::string msg =
+        auth_failed_message(TdFailureCode::AuthRejected, "CTP:用户认证失败", false);
+    EXPECT_EQ(msg, "认证失败（CTP:用户认证失败），本次登录不再重试，下一个登录时刻将自动登出重登");
+    EXPECT_NE(msg.find("下一个登录时刻将自动登出重登"), std::string::npos)
+        << "#791: the next login time recovers automatically; the copy must promise that";
+}
+
+TEST(AuthFailedMessageTest, LockoutSaysAutoRetryStopped) {
+    // #808: 认证失败侧同样可能命中锁号三码 (4060 认证失败次数过多 IP 进禁止列表);
+    // 命中时进程级标记拦下自动恢复, 文案必须改说「已停止自动重试, 需人工检查配置」。
+    const std::string msg =
+        auth_failed_message(TdFailureCode::AuthRejected, "CTP:认证失败次数过多", true);
+    EXPECT_NE(msg.find("已停止自动重试，需人工检查配置"), std::string::npos) << msg;
+    EXPECT_EQ(msg.find("下一个登录时刻"), std::string::npos) << msg;
 }
 
 TEST(AuthFailedMessageTest, TimeoutUsesTimeoutPrefix) {
     // 超时与柜台拒绝同等对待 (ADR 0059 决策 5), 只有前缀措辞区分「谁没响应」。
-    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthTimeout, "10 秒内未收到柜台的认证响应"),
-              "认证超时（10 秒内未收到柜台的认证响应），本进程不会自动重试该账户；"
-              "请先登出再重新登录");
+    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthTimeout, "10 秒内未收到柜台的认证响应", false),
+              "认证超时（10 秒内未收到柜台的认证响应），本次登录不再重试，"
+              "下一个登录时刻将自动登出重登");
 }
 
 TEST(AuthFailedMessageTest, EmptyReasonOmitsParentheses) {
     // 空原因不得产出「（）」这种残缺文案; 逐字锁定, 防止改成 ASCII () 后静默通过.
-    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthRejected, ""),
-              "认证失败，本进程不会自动重试该账户；请先登出再重新登录");
-    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthTimeout, ""),
-              "认证超时，本进程不会自动重试该账户；请先登出再重新登录");
+    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthRejected, "", false),
+              "认证失败，本次登录不再重试，下一个登录时刻将自动登出重登");
+    EXPECT_EQ(auth_failed_message(TdFailureCode::AuthTimeout, "", false),
+              "认证超时，本次登录不再重试，下一个登录时刻将自动登出重登");
 }
 
 // ============================================================================
@@ -617,22 +651,23 @@ TEST(AuthFailedMessageTest, EmptyReasonOmitsParentheses) {
 TEST(SettlementConfirmFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
     // #496 起状态机停在 SettlementConfirmFailed (7/10「结算单确认失败」) —— 界面本身已显示
     // 失败阶段, 因此正文不再需要解释「看起来像正常」(那是 #488 回滚到 LoggedIn 时的说法);
-    // 但它仍必须交代「会怎样 + 下一步」: 本进程不自动重试登录链 (#406)。
+    // 但它仍必须交代「会怎样 + 下一步」: 本次登录不再重试, 下一个登录时刻由排程自动恢复
+    // (#791 / #808)。
     // #790 起超时不再进本失败态 (见 JudgeSettlementConfirmResponseTest / 会话级用例),
     // 本条文案只剩柜台拒绝/发送被拒一条路径。
     const std::string msg =
         settlement_confirm_failed_message("柜台拒绝，错误码 3：CTP:结算单确认失败");
     EXPECT_EQ(msg,
               "结算单确认失败（柜台拒绝，错误码 3：CTP:结算单确认失败），"
-              "本进程不会自动重试该账户；请先登出再重新登录");
-    // 恢复路径必须可执行 (#409 落地后 WebUI 有登出/登录入口).
-    EXPECT_NE(msg.find("请先登出再重新登录"), std::string::npos);
+              "本次登录不再重试，下一个登录时刻将自动登出重登");
+    // 通用失败态不得声称「已停止自动重试」——那是只有锁号三码才有的后果 (#808).
+    EXPECT_EQ(msg.find("已停止自动重试"), std::string::npos) << msg;
 }
 
 TEST(SettlementConfirmFailedMessageTest, EmptyReasonOmitsParentheses) {
     // 空原因不得产出「（）」这种残缺文案; 逐字锁定, 防止改成 ASCII () 后静默通过.
     EXPECT_EQ(settlement_confirm_failed_message(""),
-              "结算单确认失败，本进程不会自动重试该账户；请先登出再重新登录");
+              "结算单确认失败，本次登录不再重试，下一个登录时刻将自动登出重登");
 }
 
 TEST(InstrumentsLoadFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
@@ -640,20 +675,20 @@ TEST(InstrumentsLoadFailedMessageTest, IncludesReasonConsequenceAndRecovery) {
                                                             "查询 300 秒未收到最后一批响应");
     EXPECT_EQ(msg,
               "合约加载失败（查询 300 秒未收到最后一批响应），"
-              "本进程不会自动重试该账户；请先登出再重新登录");
-    EXPECT_NE(msg.find("请先登出再重新登录"), std::string::npos);
+              "本次登录不再重试，下一个登录时刻将自动登出重登");
+    EXPECT_NE(msg.find("下一个登录时刻将自动登出重登"), std::string::npos);
 }
 
 TEST(InstrumentsLoadFailedMessageTest, TimeoutUsesTimeoutPrefix) {
     EXPECT_EQ(instruments_load_failed_message(TdFailureCode::InstrumentsTimeout, "300 秒"),
-              "合约加载超时（300 秒），本进程不会自动重试该账户；请先登出再重新登录");
+              "合约加载超时（300 秒），本次登录不再重试，下一个登录时刻将自动登出重登");
 }
 
 TEST(InstrumentsLoadFailedMessageTest, EmptyReasonOmitsParentheses) {
     EXPECT_EQ(instruments_load_failed_message(TdFailureCode::InstrumentsRejected, ""),
-              "合约加载失败，本进程不会自动重试该账户；请先登出再重新登录");
+              "合约加载失败，本次登录不再重试，下一个登录时刻将自动登出重登");
     EXPECT_EQ(instruments_load_failed_message(TdFailureCode::InstrumentsTimeout, ""),
-              "合约加载超时，本进程不会自动重试该账户；请先登出再重新登录");
+              "合约加载超时，本次登录不再重试，下一个登录时刻将自动登出重登");
 }
 
 TEST(LoginChainFailureMessageTest, SettlementAndInstrumentsMessagesAreDistinct) {
@@ -671,7 +706,7 @@ TEST(LoginChainFailureMessageTest, SettlementAndInstrumentsMessagesAreDistinct) 
 
 TEST(SettlementConfirmTimeoutTest, WatchdogIsLongerThanObservedLatency) {
     // 2026-11-26 诊断实测: 同一丢包前置上该响应耗时 13.5 s / 4.3 s。看门狗必须留足余量
-    // —— 误判代价用户被迫重登, 而本进程不自动重试 (#406), 所以只允许偏长不许偏短.
+    // —— 误判代价用户被迫重登 (本进程不在同一登录链内重试, #406), 所以只允许偏长不许偏短.
     EXPECT_EQ(kSettlementConfirmTimeout, std::chrono::seconds(60));
     EXPECT_GT(kSettlementConfirmTimeout, std::chrono::seconds(15))
         << "watchdog must clear the 13.5s worst observed latency with margin";
@@ -770,11 +805,12 @@ TEST(PositionQueryRetryTest, IntervalIsThreeSeconds) {
 TEST(PositionQueryFailedMessageTest, StatesReasonAndConsequence) {
     // #790: 停在 PositionQueryFailed 后, 卡片由 last_error 展示原因; 本通知正文汇报
     // 「发生了什么 + 会怎样 + 下一步」, 与其余失败出口同一形状 (唯一实现 failure_message)。
+    // #808: 会怎样 = 本次登录不再重试, 下一个登录时刻排程自动登出重登 (#791)。
     const std::string msg = position_query_failed_message(TdFailureCode::PositionRejected,
                                                           "柜台返回错误，错误码 3：CTP:查询失败");
     EXPECT_EQ(msg,
-              "持仓查询失败（柜台返回错误，错误码 3：CTP:查询失败），本进程不会自动重试该账户；"
-              "请先登出再重新登录");
+              "持仓查询失败（柜台返回错误，错误码 3：CTP:查询失败），本次登录不再重试，"
+              "下一个登录时刻将自动登出重登");
 }
 
 TEST(PositionQueryFailedMessageTest, TimeoutUsesTimeoutPrefix) {
@@ -783,14 +819,14 @@ TEST(PositionQueryFailedMessageTest, TimeoutUsesTimeoutPrefix) {
                                                           "300 秒内未收到柜台的持仓查询响应");
     EXPECT_EQ(msg.find("持仓查询超时（"), 0u) << msg;
     EXPECT_EQ(msg.find("持仓查询失败"), std::string::npos) << msg;
-    EXPECT_NE(msg.find("本进程不会自动重试该账户"), std::string::npos) << msg;
+    EXPECT_NE(msg.find("下一个登录时刻将自动登出重登"), std::string::npos) << msg;
 }
 
 TEST(PositionQueryFailedMessageTest, EmptyReasonOmitsParentheses) {
     const std::string msg = position_query_failed_message(TdFailureCode::PositionRejected, "");
     EXPECT_EQ(msg.find("（）"), std::string::npos)
         << "an empty reason must not leave empty brackets";
-    EXPECT_EQ(msg.find("持仓查询失败，本进程不会自动重试该账户"), 0u) << msg;
+    EXPECT_EQ(msg.find("持仓查询失败，本次登录不再重试"), 0u) << msg;
 }
 
 TEST(PositionQueryTimeoutTest, WatchdogIsFiveMinutes) {
