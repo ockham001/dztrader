@@ -247,7 +247,7 @@ public:
 
     /// POST `/api/td/orders`（契约 rest §2.9.12）：手工下单（**仅 admin**），只发限价单。
     /// body `{account_id, instrument_id, direction, position_effect, price, volume,
-    /// strategy_id?}`；`strategy_id` 缺省/空串 = `/manual`。
+    /// strategy_id?}`；`strategy_id` 缺省 = `/manual`、显式空串 = `/external`（#801）。
     /// 预检：admin(403 `admin_required`) → body/字段(400) → 账户在线守卫（404/409/503，与
     /// 刷新端点同一实现）→ 写帧(503)。成功 200 `{"ok":true,"order_id":…}` 只表示已写入
     /// 事件通道，柜台接受/拒绝经 WS `td_order_report` 异步到达。

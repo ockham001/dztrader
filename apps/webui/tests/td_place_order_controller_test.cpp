@@ -221,9 +221,11 @@ TEST_F(TdPlaceOrderControllerTest, ExplicitStrategyIdIsWrittenVerbatim) {
     EXPECT_STREQ(frame.payload.strategy_id, "stg_demo");
 }
 
-TEST_F(TdPlaceOrderControllerTest, EmptyStrategyIdFallsBackToManual) {
+TEST_F(TdPlaceOrderControllerTest, EmptyStrategyIdNormalizesToExternalForHistoricalRow) {
     prime_ready_account();
     auto body = valid_body();
+    // #801/#786：显式空串 = #787 之前落库、无归属字段的历史行（改价重报原样透传原归属）。
+    // 服务端不得把它回落成手工单 `/manual`，按「空串只可能来自外部单」归一为 `/external`。
     body["strategy_id"] = "";
 
     auto resp = invoke(req_with_body("admin", body));
@@ -232,7 +234,7 @@ TEST_F(TdPlaceOrderControllerTest, EmptyStrategyIdFallsBackToManual) {
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto frame = capture_order_frame();
     ASSERT_TRUE(frame.found);
-    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_MANUAL);
+    EXPECT_STREQ(frame.payload.strategy_id, DZ_STRATEGY_ID_EXTERNAL);
 }
 
 TEST_F(TdPlaceOrderControllerTest, ShortAndCloseVariantsMapToFrameEnums) {

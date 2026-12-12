@@ -17,6 +17,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { createStyleRuleBody } from './styleRuleBody'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
@@ -70,12 +71,7 @@ const ordersTabSource = readFileSync(
 )
 
 /** 取 OrdersTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
-function styleRuleBody(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = ordersTabSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
-  expect(match, `OrdersTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
-  return match![1]
-}
+const styleRuleBody = createStyleRuleBody(ordersTabSource, 'OrdersTab.vue')
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'

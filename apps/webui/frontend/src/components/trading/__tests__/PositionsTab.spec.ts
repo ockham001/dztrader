@@ -11,6 +11,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
+import { createStyleRuleBody } from './styleRuleBody'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdPositionRow } from '@/types/api'
@@ -510,12 +511,7 @@ const positionsSource = readFileSync(
 )
 
 /** 取 PositionsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
-function styleRuleBody(selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = positionsSource.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))
-  expect(match, `PositionsTab.vue 缺少样式规则 ${selector}`).not.toBeNull()
-  return match![1]
-}
+const styleRuleBody = createStyleRuleBody(positionsSource, 'PositionsTab.vue')
 
 describe('PositionsTab 列宽与横向滚动（#793）', () => {
   beforeEach(() => {

@@ -4,8 +4,9 @@ import { useTdTradingAccountsStore } from '../tdTradingAccounts'
 // 退避口径的唯一来源是共享定时器（委托/成交/持仓/资金同一份），测试从那里取常量。
 import { TD_RETRY_BASE_DELAY_MS } from '@/composables/tdListStore'
 import { tdApi } from '@/api/td'
+import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useToastStore } from '@/stores/toast'
-import type { TdTradingAccountRow } from '@/types/api'
+import type { TdState, TdStatusPayload, TdTradingAccountRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
   tdApi: { getTradingAccounts: vi.fn(), refreshTradingAccount: vi.fn() },
@@ -68,6 +69,14 @@ function listResponse(items: TdTradingAccountRow[], overrides: Record<string, un
     next_cursor: null,
     ...overrides,
   }
+}
+
+/**
+ * 最小状态帧（状态镜像注入用）：离线判据 `isTdAccountReady` 只读 `state`，其余字段是
+ * `td_status` 帧的完整结构（契约 td-status §2.1），测试用断言补齐、不造整帧。
+ */
+function tdStatus(state: TdState): TdStatusPayload {
+  return { state } as TdStatusPayload
 }
 
 describe('useTdTradingAccountsStore · REST 基线（契约 rest §2.9.1/§2.9.2/§2.9.4）', () => {
@@ -464,15 +473,45 @@ describe('useTdTradingAccountsStore · 手动刷新（契约 rest §2.9.11 / web
     vi.useRealTimers()
   })
 
-  it('不在在线集合的账户不发起刷新（REST 会 409；信封与行集短暂不一致时的防御）', async () => {
+  it('状态镜像缺失时回落信封：不在在线集合的账户不发起刷新（REST 会 409；首屏防御路径）', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(
       listResponse([account(), account({ account_id: 'acc_b' })],
         { online_accounts: ['acc_a'] }))
     const store = useTdTradingAccountsStore()
     await store.init()
+    // 状态镜像未到达（首屏 / 重连快照未到）= 判据回落信封 Ready 集合（#792/#801）
+    expect(useTdAccountsStore().statuses).toEqual({})
     expect(await store.refreshAccount('acc_b')).toBe(false)
     expect(tdApi.refreshTradingAccount).not.toHaveBeenCalled()
     expect(store.refreshPending.acc_b).toBeFalsy()
+  })
+
+  it('状态镜像 Ready 优先于信封：信封未刷新也发起刷新（与视图 canRefreshFunds 同源，#792/#801）', async () => {
+    vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+    // 信封是状态帧之前投递的基线：Ready 集合尚未刷新、不含 acc_a
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(
+      listResponse([account()], { online_accounts: [] }))
+    const store = useTdTradingAccountsStore()
+    await store.init()
+    // 状态帧已到达（契约 td-status §3）：acc_a = Ready → 状态镜像为准，不信过期信封
+    useTdAccountsStore().statuses = { acc_a: tdStatus('Ready') }
+
+    expect(await store.refreshAccount('acc_a')).toBe(true)
+    expect(tdApi.refreshTradingAccount).toHaveBeenCalledWith('acc_a')
+  })
+
+  it('状态镜像非 Ready 优先于信封：过期信封含该账户也不发起刷新（状态帧优先）', async () => {
+    vi.mocked(tdApi.refreshTradingAccount).mockResolvedValue({ ok: true })
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(
+      listResponse([account()], { online_accounts: ['acc_a'] }))
+    const store = useTdTradingAccountsStore()
+    await store.init()
+    // 刚登出（状态帧已 Idle）但信封尚未重拉：信封不得盖过更新的状态帧（#792/#801）
+    useTdAccountsStore().statuses = { acc_a: tdStatus('Idle') }
+
+    expect(await store.refreshAccount('acc_a')).toBe(false)
+    expect(tdApi.refreshTradingAccount).not.toHaveBeenCalled()
+    expect(store.refreshPending.acc_a).toBeFalsy()
   })
 
   it('成功请求保持 pending，同账户新 seq 到达后清除', async () => {

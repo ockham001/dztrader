@@ -163,8 +163,8 @@ export function toRepriceOrderBody(order: TdOrderRow, price: number): TdPlaceOrd
     price,
     volume,
     // 策略标识**原样透传**（票面：#788 AC「外部单改价归属不变」）。`/external` 保持
-    // `/external`、`/manual` 保持 `/manual`、空串保持空串——前端不做任何归一化或回落，
-    // 归属由服务端按自己的口径处理（空串交给服务端回落 `/manual`，与下单板同一口径）。
+    // `/external`、`/manual` 保持 `/manual`、空串保持空串——前端不做任何归一化或回落；
+    // 服务端把显式空串归一为 `/external`（历史空归属行改价重报，#801/#786），不回落成手工单。
     strategy_id: order.strategy_id,
   }
 }

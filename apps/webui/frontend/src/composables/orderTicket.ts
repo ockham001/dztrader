@@ -43,7 +43,8 @@ import { tdAccountErrorCodeOf, tdAccountErrorStatusOf } from './tdAccountErrors'
 
 /**
  * 手工单默认策略标识（契约 td-order「来源标识」；`DZ_STRATEGY_ID_MANUAL` 的前端对照）。
- * 服务端对「缺失 / 空串」回落同一保留值，前端显式填它只是为了让用户在提交前看得见归属。
+ * 服务端只对「缺省」（请求体不含该键）回落同一保留值；显式空串按历史空归属行归一为
+ * `/external`（#801/#786）。前端显式填它只是为了让用户在提交前看得见归属。
  */
 export const MANUAL_STRATEGY_ID = '/manual'
 
