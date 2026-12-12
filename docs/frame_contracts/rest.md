@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_failed / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -1141,7 +1141,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 「数据管理」页（路由 `/data`）的**第三方导入**：admin 手动从数据提供商（v1 只有掘金量化）拉取合约元数据，暂存后预览、再提交或取消。它**不是采集通道**——主力合约来源仍是 CTP 登录同步，导入是应急 / 补历史 / 修库手段（ADR 0082 决策 5）。
 
-写库动作全部由数据提供商工具在子进程中完成（ADR 0082 决策 1/3），dzweb 只做「读写暂存 + 读合约表 + spawn 子进程 + 转发结果」，**不写 `market.db`**（ADR 0078 决策 1 的边界不变）。本组端点**不新增任何帧**、不占帧号；dzweb 与子进程之间不引入帧协议（ADR 0078 已否决该形态）。
+`market.db` 的写库动作全部由数据提供商工具在子进程中完成（ADR 0082 决策 1/3）；dzweb 只做「**写 `platform.db` 的批次头与批次状态**、读暂存与合约表、spawn 子进程、转发结果」，对 `market.db` 仍然**只读**（ADR 0078 决策 1 的边界不变）。本组端点**不新增任何帧**、不占帧号；dzweb 与子进程之间不引入帧协议（ADR 0078 已否决该形态）。
 
 <!-- pending-symbol: dzdp_gm (#819) -->
 
@@ -1209,7 +1209,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 ```
 
 - `token` **缺失 / 空串 / `"****"` 均表示保留旧值**（与契约 td-config 的密码占位符同口径；用户真实 token 恰为 `"****"` 时无法经本端点设置）。
-- 响应 200：`{"ok":true}`，并回读脱敏后的配置（形状同 providers[].config）。配置在**下一次取数**时生效（取数子进程启动时读取），不需要重启 dzweb。
+- 响应 200：`{"ok":true,"config":{…}}`（config 为回读的脱敏配置，形状同 providers[].config）。配置在**下一次取数**时生效（取数子进程启动时读取），不需要重启 dzweb。
 - 配置内容非法（JSON 解析失败 / 校验失败）时，读取端点回 500 并说明原因，**不得静默回落默认值**——凭据是运维资产，静默清空比明确报错更危险（与契约 td-config §6 的「非法即致命」同口径，只是这里降级为「拒绝使用该配置」）。
 
 **错误**：
@@ -1249,6 +1249,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - `{"kind":"trading_day","date":"YYYY-MM-DD"}`：**指定交易日存活的合约集合**；date 格式非法或形状不符 → 400 invalid_import_request。
 
 日期越出账号授权范围属**参数问题**（可重试：收窄范围），由取数子进程识别并把批次置 failed，错误分类随批次详情返回；不得把它误报成权限故障。
+
+**品类与级联**：只选期权品类时，若某期权行的标的既不在本批暂存、也不在目标库，该行会被**整行拒绝**（原因 underlying_unresolved，见 §2.12.3）；补历史期权链时须同时选期货品类或先导入标的。
 
 **响应**：202
 
@@ -1310,17 +1312,19 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|
 | batch.status | 状态机当前值 |
 | batch.request | 创建时的请求参数原样回显 |
-| batch.summary | 已提交 / 已放弃 / 失败批次的最终计数（形状同 preview 的四个计数）；fetching / ready 时为 null |
-| batch.failure | 失败批次的错误分类（见下）；非 failed 状态为 null |
+| batch.summary | 只对 committed 给出四个终态计数（形状同 preview）；其余状态为 null |
+| batch.failure | 最近一次失败的分类（fetch 侧或 commit 侧，见下）；无失败为 null；结果未确认时也会有值 |
 | preview | 只在 ready 时出现；无该 key = 该状态没有预览 |
-| preview.insert / fill / unchanged / reject | 将新增 / 可补（有无值可填的行）/ 无变化 / 拒绝的行数 |
-| preview.fill_fields | 补缺模式可填的列及行数（按列聚合）；覆盖模式为将在**已存在行**上被替换的列 |
-| preview.reject_reasons | 拒绝原因分类计数：字段非法 / 超长 / 命名空间不一致 / product_id 无法重建 等（code + 可选 field + 行数） |
+| preview.insert / fill / unchanged / reject | 将新增 / 可补 / 无变化 / 拒绝的行数。补缺模式下 fill = 有字段可填的已存在行数；覆盖模式下 fill = **值将发生替换**的已存在行数 |
+| preview.fill_fields | 按列聚合的行数：补缺模式 = 可填的列；覆盖模式 = 在已存在行上将被替换的列及行数 |
+| preview.reject_reasons | 拒绝原因分类计数，code 取值固定为：field_invalid（字段非法 / A 类缺失）、field_too_long（超长）、namespace_mismatch（命名空间不一致）、product_id_unresolved（无法重建）、underlying_unresolved（期权标的不可判定）、date_unresolvable（到期年推不出）；可选 field 指明字段，rows 为行数 |
 | preview.rejects | 拒绝明细（前 100 条；超出按分类计数看，不回传全量以控制响应大小） |
 | preview.market_version | **库版本令牌**（不透明字符串）：提交时必须原样带回；任何影响预览内容的合约表写入都应使它变化 |
-| preview.computed_at | 预览计算时刻（UTC ISO8601） |
+| preview.computed_at | 预览计算时刻（UTC ISO8601；每次读取详情时重算并更新） |
 
-**失败批次的错误分类**（batch.failure.code，供前端给出**可操作**提示；不并入 §2.11 的降级码族）：invalid_credentials（令牌无效 / 未配置，去配置页修正）、provider_unreachable（终端地址连不通）、no_data_permission（账号无此数据包权限，**不重试**、直接降级）、scope_exceeded（日期超出账号授权范围，**可重试：收窄范围**）、rate_limited（提供商流控，重试需退避）、provider_error（其余提供商侧失败）、internal_error（本地异常）。**参数问题（scope_exceeded）与能力缺失（no_data_permission）必须分开报**——混为一谈会把可修的参数问题误报成权限故障，或让人对无权限的请求反复重试。
+**失败批次的错误分类**（batch.failure.code，供前端给出**可操作**提示；不并入 §2.11 的降级码族）：invalid_credentials（令牌无效 / 未配置，去配置页修正）、provider_unreachable（终端地址连不通）、no_data_permission（账号无此数据包权限，**不重试**、直接降级）、scope_exceeded（日期超出账号授权范围，**可重试：收窄范围**）、rate_limited（提供商流控，重试需退避）、provider_error（其余提供商侧失败）、internal_error（本地异常）；commit 侧：commit_rolled_back（提交事务明确回滚）、commit_unconfirmed（提交结果未确认，见 §2.12.4）。**参数问题（scope_exceeded）与能力缺失（no_data_permission）必须分开报**——混为一谈会把可修的参数问题误报成权限故障，或让人对无权限的请求反复重试。
+
+`ready` 批次的预览**不落库、不缓存**：每次读取详情时按当前合约表与暂存行重算（3 万行量级为百毫秒级），market_version 与 computed_at 随之更新。因此 **409 preview_stale 的恢复路径就是重新 GET 详情**（拿到新令牌）→ 用户确认 → 再提交；不存在「固化预览永远过期」的死循环。
 
 **降级不冒充成功**：暂存不可用 → 503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（同 §2.12.2）；预览需要读合约表，行情库不可用 → 503 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}`（reason 取值同 §2.11.4：not_found / schema_mismatch / open_failed / busy）。**不得返回 0 行或空预览冒充结果**。批次不存在 → 404 `{"error":"batch not found","code":"batch_not_found"}`。
 
@@ -1337,6 +1341,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - market_version **必填**，取自已看过的预览。dzweb 提交前重算库版本并与它比对：不一致 → 409（预览过期，**确定失败、未写库**），前端必须重新拉预览，**不得直接重试提交**——这是「不基于过期预览盲改库」的唯一防线。
 - 状态迁移：只允许 ready → committing → committed。**状态判定先于版本校验**：对 committed 批次重复提交是**幂等**的（200 + 既有 summary，不产生二次改动，不再要求 market_version 与当前库一致）；discarded / abandoned / failed → 400（确定失败）；fetching / committing → 409（正在处理中，见下表）。
 - 写库用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；等锁超时归 `store_unavailable`（reason=busy，**确定失败**：未写任何行）。
+- **失败后的批次收敛**（不写清则「可重试」不可执行）：
+  - **确定失败**（commit_rolled_back / preview_stale / invalid_batch_state / 404 / 503）：批次回到 `ready`，暂存保留；再提交前必须重新取预览（market_version 已变）。
+  - **结果未确认**（commit_unconfirmed）：批次留在 `committing`。dzweb 在**下一次读取批次详情或执行 gc 时**核对结果：能确定已提交 → 置 `committed` 并补 summary；能确定未提交 → 置 `ready`（暂存保留）；仍无法判定 → 保持 `committing` 并在 batch.failure 标 commit_unconfirmed，由运维人工核对 `market.db` 后决定重试（重试前重新预览）。长期停在 `committing` 的批次由 gc 先核对再收敛，**不得静默删暂存**。
 
 **响应**：200
 
@@ -1354,7 +1361,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | **确定失败** | 400 | `{"error":"bad request"}` | 请求体非法 / 缺 market_version（无 `code`） | 按通用失败处理 |
 | **确定失败** | 404 | `{"error":"batch not found","code":"batch_not_found"}` | 批次不存在 | 展示不存在 |
 | **确定失败** | 409 | `{"error":"preview is stale, re-preview required","code":"preview_stale"}` | 库版本与预览不符 | 重新拉预览后再提交，**不得自动重试提交** |
-| **确定失败** | 500 | `{"error":"commit failed","code":"commit_failed"}` | 工具**明确报告**事务未生效（已回滚）；不能确定是否生效时一律归 commit_unconfirmed，不得报 commit_failed | 展示失败；暂存仍在，重预览后可重试 |
+| **确定失败** | 500 | `{"error":"commit rolled back","code":"commit_rolled_back"}` | 工具**明确报告**事务未生效（已回滚）；不能确定是否生效时一律归 commit_unconfirmed，不得报 commit_rolled_back | 展示失败；批次回到 ready，重预览后可重试 |
 | **确定失败** | 503 | `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}` 或 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}` | 暂存或行情库不可用 | 展示原因，按退避重试 |
 | **结果未确认** | 504 | `{"error":"commit result unconfirmed","code":"commit_unconfirmed"}` | 提交已发起但没拿到确定结论（子进程超时 / 异常退出 / 退出码不可判） | **不得声称成功、不得自动重试**；文案只说「结果未确认」，先 GET 批次详情核对状态 |
 | **结果未确认** | 500 | `{"error":"commit result unconfirmed","code":"commit_unconfirmed"}` | 同上（非超时的不可判形态，如子进程无退出码） | 同上 |
@@ -1419,6 +1426,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类（股票 / 基金 / 债券）展示原因并禁用，不得发出对应请求。
   - 创建批次后按 poll_after_ms 轮询批次详情；**202 只表示取数在跑，不等于导入完成**。预览必须展示四个计数（新增 / 可补 / 无变化 / 拒绝）与拒绝原因分类，不得只展示总数或把 0 行当成功。
   - 提交只在预览之后开放；提交成功才展示最终计数。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
-  - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交。
+  - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交；确定失败（commit_rolled_back 等）后批次回到 ready，可重新拉预览再提交。
   - 提交 / 取消成功后前端自行刷新数据浏览器当前查询；本组端点不广播 `data_changed`（同 §2.11 删除例外）。
 - 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。
