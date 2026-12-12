@@ -27,6 +27,7 @@
 #include "market_source_controller.h"
 #include "process_controller.h"
 #include "process_mirror.h"
+#include "process_runner.h"
 #include "settings_controller.h"
 #include "mirror_store.h"
 #include "log_controller.h"
@@ -525,6 +526,19 @@ int main(int argc, char* argv[]) {
     // 监听线程在 drogon run 返回后经 event_monitor->stop() join，无线程在 router 析构后访问
     auto event_monitor =
         std::make_unique<dztrader::webui::EventMonitor>(shm_dir, router, event_writer);
+    // 外部命令执行器（#816）：专用线程跑子进程、绝不在 IO 线程阻塞；结果经 poster 投递回
+    // IO 循环 getIOLoop(0)。当前没有业务端点提交命令（导入端点由 #821 接入），这里先建立
+    // 生命周期：run() 返回后 stop() 终止在跑命令并 join 专用线程（不留给进程退出）。
+    // 启动窗口 getIOLoop(0) 为 nullptr 的兜底与 FrameRouter/EventPreloader 同款。
+    auto process_runner =
+        std::make_unique<dztrader::webui::ProcessRunner>([](std::function<void()> task) {
+            auto* io_loop = drogon::app().getIOLoop(0);
+            if (io_loop != nullptr) {
+                io_loop->queueInLoop(std::move(task));
+            } else {
+                drogon::app().getLoop()->queueInLoop(std::move(task));
+            }
+        });
     router.register_json<nlohmann::json>(
         DZ_FRAME_RTN_LOG_CONFIG, true, [log_domain](const std::string& s, const nlohmann::json& p) {
             log_domain->on_rtn_log_config(s, p);
@@ -717,5 +731,8 @@ int main(int argc, char* argv[]) {
     // drogon 退出后停止事件通道监听线程
     // dzweb 停止时不调用 unregister（master 的 on_child_exit 负责订阅者列表维护）
     event_monitor->stop();
+    // 关闭时终止仍在跑的外部命令并 join 专用线程（#816 AC：在跑命令干净收尾）。
+    // 收尾路径的完成回调在 stop() 返回前同步交付，不依赖已停止的 IO 循环。
+    process_runner->stop();
     return 0;
 }

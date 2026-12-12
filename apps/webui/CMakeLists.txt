@@ -22,6 +22,7 @@ add_library(dzweb_obj OBJECT
     session_guard.cpp
     event_monitor.cpp
     event_preloader.cpp
+    process_runner.cpp
     auth_controller.cpp
     ws_controller.cpp
     ws_log_tail.cpp
@@ -109,12 +110,26 @@ set(WEBUI_SHARED_CHANNEL_TESTS
     frame_router_test
     ws_log_report_test
 )
+# ============================================================
+# process_runner_test_child: process_runner_test 的测试辅助进程（#816）
+# 与测试二进制同目录（DZ_TESTS_DIR），测试用 this_process::exe_dir() 定位（与
+# apps/master 的 test_worker 同款）。文件名不以 `_test.cpp` 结尾，因此不会被下面的
+# tests/*_test.cpp glob 当成测试目标。
+# ============================================================
+add_executable(dzweb_process_runner_test_child tests/process_runner_test_child.cpp)
+set_target_properties(dzweb_process_runner_test_child PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${DZ_TESTS_DIR}
+)
 file(GLOB WEBUI_TESTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cpp")
 foreach(testfile ${WEBUI_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
     if(testname IN_LIST WEBUI_SHARED_CHANNEL_TESTS)
         # 见上方 WEBUI_SHARED_CHANNEL_TESTS 注释：共享 dzevent 通道且断言自己刚写的帧
         set(test_properties RUN_SERIAL TRUE TIMEOUT 60)
+    elseif(testname STREQUAL "process_runner_test")
+        # 真子进程用例（#816）：所有等待都用条件变量 / 条件轮询且用例本身秒级完成；
+        # TIMEOUT 只给「实现回归导致挂死」兜底，避免门禁无限等待。
+        set(test_properties TIMEOUT 60)
     else()
         set(test_properties "")
     endif()
@@ -141,6 +156,12 @@ foreach(testfile ${WEBUI_TESTS})
     # MSVC C4702（gtest + nlohmann::json）豁免已收敛到 cmake/DzTest.cmake 的
     # dz_add_test（所有测试目标的唯一构造入口，不会漏）。
 endforeach()
+
+# process_runner_test 的 helper 不是 ctest 用例：显式依赖，保证「定向构建测试 target」
+# 与 CI 分片（按测试 target 列表构建）时 helper 一定被构建出来。
+if(TARGET dzweb_process_runner_test AND TARGET dzweb_process_runner_test_child)
+    add_dependencies(dzweb_process_runner_test dzweb_process_runner_test_child)
+endif()
 
 # ============================================================
 # bench_td_read_path: 交易库读路径 report-only 基准（#253 AC4）
