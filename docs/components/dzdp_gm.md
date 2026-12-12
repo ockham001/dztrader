@@ -3,9 +3,10 @@
 dzdp_gm 是从**掘金量化（myquant）**第三方终端拉取合约元数据、补写本系统合约表的数据提供商
 （设计与边界见 #812 与 [ADR 0082](../adr/0082-third-party-instrument-import-writer.md)，接线实现见 #819 起）。
 
-本文档当前承载 **#817 真机探针的四项「调用形态」结论**（2026-12-12 实测），是 #819 起实现票的
-直接依据；后续票在此扩写进程架构、配置、错误分流与测试接缝。文中每个结论都附实测命令口径、
-**原始错误码与返回条数**；原始日志在 `.cache/817/`（不入库，可按 §6 复现）。
+本文档承载两部分：**#817 真机探针的四项「调用形态」结论**（2026-12-12 实测，§1–§7，是
+实现票的直接依据）与 **#819 的 `dzdp_gm fetch` 实现契约**（§8–§9：CLI / 退出码 / 批次状态 /
+配置 / 下游接缝 / 真机验证记录）。文中每个探针结论都附实测命令口径、**原始错误码与返回条数**；
+原始日志在 `.cache/817/`、`.cache/819/`（不入库，可按 §6 复现）。
 
 结论一句话：**四项里三项与设计假设一致；一项（§3.3）与 AC 预期不符**——历史截面的回溯边界
 **不会**报「超出业务授权范围」；§3.1 的「若报令牌错误则退回旧调用」是条件句，实测条件不成立。
@@ -328,4 +329,192 @@ C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linu
 - **期权/股票/基金/债券类别**：本期不导入（#812 Out of Scope），未做全量验证；分类码只实测了
   1010（静态 5,684 行 / 指定交易日截面 5,302 行）与 1040（期货），1020/1030/1050/1060/1070 未验证。
 - **账号升级后的行为**：基础版结论；付费版授权窗口更大，但上述调用形态不变。
-- **C++ 侧仅用独立探针验证**（非 dzdp_gm 进程内）；#819 接线后需在真实进程里跑一次冒烟。
+- **C++ 侧独立探针**只验证了调用形态；#819 已接线进 `dzdp_gm` 进程并在真实终端上跑过取数（见 §9）。
+
+---
+
+## 8. `dzdp_gm` 实现契约（#819）
+
+> 头文件与代码是实现细节的真相源；本节只写**代码里读不出来的约定**（CLI、退出码、状态迁移、
+> 配置、下游接缝、部署形态）。变更这些约定等于改产品行为，必须同步本节与 issue。
+
+### 8.1 可执行目标与部署形态
+
+| 项 | 形态 |
+|---|---|
+| 目标 | `dzdp_gm`（`apps/dp/gm/`；`dzdp_gm_core` 纯逻辑 / `dzdp_gm_provider` SDK 层 / exe 三层） |
+| 产物 | `build/<plat>/<arch>/<cfg>/dzdp_gm/` 与 `install/<plat>/<arch>/<cfg>/dzdp_gm/`；**随部署物分发**（#821 的导入端点 spawn 它），与刻意不 install 的 `dz_live_cli` 不同 |
+| GM 运行库 | exe 同目录自带 4 个（linux：`libgm3-c.so` + `libnats.so` + `libthostmd_wrap.so` + `libthostmduserapi_se.so`；windows：同名 DLL，`gmsdk.lib` 仅链接期用）；linux `$ORIGIN` RPATH（`DT_RPATH` 而非 `DT_RUNPATH`），**不修改厂商二进制** |
+| 目录隔离 | 与根目录 CTP 库**同名不同源**（`thostmduserapi_se.*` 两边 SHA-256 不同）→ 独立子目录（照 `dztd_ctp_tts` 先例），否则构建树与 install 树互相覆盖 |
+| 链接形态 | `libgm3-c.so` 有 SONAME，`DT_NEEDED` 记裸文件名；`scripts/check_elf_dynamic.py` 的目标清单含 `dzdp_gm` |
+| CI 分片 | 测试目标 `dzdp_gm_*_test`；`cmake/DzShards.cmake` 把 `apps/dp` 并入 `ctp-master` 片（不新增 CI job） |
+
+单测面 = 纯函数（参数解析 / 字段映射 / 错误分流）+ 暂存库（真实临时 SQLite）；GM SDK 连接层
+**不设**自动化接缝（#812 Testing Decisions：给闭源 SDK 造假实现成本高、收益低），由 §9 的真机
+取数验证取代。
+
+### 8.2 子命令与 CLI 契约
+
+```
+dzdp_gm fetch --product-class <futures|option>[,...] [--exchange <EX>[,...]] \
+              --scope <latest|trading_day> [--trade-date YYYY-MM-DD] \
+              --mode <fill_gaps|overwrite> [--batch-id N] [--timeout-seconds N] [--provider gm]
+dzdp_gm -h | --help
+```
+
+- `argv[1]` 子命令（本票只有 `fetch`；`commit` / `discard` / `gc` 属 #820）；`usage()` 一律打
+  stderr；`-h` / `--help` 退出 0。
+- `--scope` 与 `--mode` **无默认值**，必须显式给；`--trade-date` 与 `trading_day` 双向绑定
+  （`latest` 带 `--trade-date` = 用法错误）——防「漏传日期静默变成全历史」。
+- `--exchange` 缺省 = 国内六所（`SHFE DCE CZCE CFFEX INE GFEX`）；`--product-class` 必填
+  （v1 只开 `futures` / `option`）。
+- `--batch-id N`：续跑既有批次（崩溃重试 / dzweb 创建后触发取数）。只接受 `fetching` /
+  `failed` 状态；`provider` 与 `mode` 必须与批次头一致；`ready` 及之后的状态归 #820。
+- 成功时 **stdout 单行 JSON**（见 §8.5）；诊断、重试、警告一律 stderr（`prose | k=v`，
+  token 永不出现——配置模块负责脱敏，见 §8.7）。
+
+### 8.3 退出码（唯一真相源：`apps/dp/gm/provider_error.h`）
+
+| 码 | 含义 |
+|---|---|
+| 0 | 成功（批次 `ready`；0 行也是合法的「该范围无数据」） |
+| 1 | 未分类内部错误 |
+| 2 | 用法错误（参数非法 / 与批次头不一致） |
+| 3 | `DZTRADER_HOME` 未设置 / 不是绝对路径 / 不是已存在目录 |
+| 4 | 提供商配置缺失或不可用（token 空 / endpoint 非法 / 禁用 / 文件损坏） |
+| 5 | 鉴权失败（`invalid_credentials`，GM 1000） |
+| 6 | 账号无此数据包权限（`no_data_permission`，GM 2001）——**不重试** |
+| 7 | 查询范围超出账号授权（`scope_exceeded`，GM 2002）——收窄范围后可重试 |
+| 8 | 提供商暂时性失败重试耗尽（`rate_limited`：GM 1023 / 1026 / 3001） |
+| 9 | 其它提供商错误（`provider_unreachable` / `provider_error`） |
+| 10 | 本地看门狗超时（批次停在 `fetching`，可重试或丢弃） |
+| 11 | 本地暂存 / 数据库错误（`internal_error`） |
+
+`--timeout-seconds`（默认 300，0 关闭）是本地看门狗：GM SDK 在 7001/7050 不可达时于 C 层
+**无限等待**（§2.1），到点直接 `_Exit(10)`；**批次停在 fetching、不写库**——这正是异常安全
+要求的状态（崩溃重试或丢弃由 #820 处理），看门狗线程不碰数据库连接。
+
+### 8.4 两个范围的显式建模与两趟取数
+
+- **范围**：`latest` = 省略 `trade_date`（最新截面，含已退市）；`trading_day` = 传
+  `--trade-date`（该日存活合约集合）。两者是不同枚举值，不存在「空串 = 最新」的隐式默认。
+- **两趟**：
+  - `latest`：静态趟（`get_symbol_infos`）为基准（「全部历史合约」的超集），日频趟
+    （`get_symbols_by_date(…, trade_date=NULL)`）按 `symbol` 补 `multiplier` / `margin_ratio` /
+    `exercise_price`；静态趟有、日频趟无的合约照常暂存（`contract_size` 留空，由应用层拒行）。
+  - `trading_day`：日频趟 = 该日存活集合（基准），静态趟只用来补静态字段；不在该日集合的
+    静态行不暂存。
+- **停牌 / ST**：两趟都显式传 `skip_suspended=false, skip_st=false`（默认 true 会静默漏掉
+  当日停牌合约）。
+- **分类码**：期货 `sec_type1=1040`、期权 `1050`（§3.1；**不是** Python 枚举 4/5，传 4 会静默
+  0 行）。`--exchange` 以逗号分隔串下推给提供商 `exchanges` 参数（C++ 实测有效）。
+- **行数口径**（期货 / 六所 / `latest`，2026-12-13 真机实测）：静态 11,321（含 659 虚拟）→
+  剔除虚拟后 **10,662** 暂存；日频趟 10,031 行。指定交易日 2026-12-11：日频 1,511
+  （含虚拟）/ 1,476 真实；2005-01-04：79。详见 §9。
+
+### 8.5 暂存写入与批次状态
+
+- 表 `data_import_batches`（10 列）/ `data_import_staging`（16 列）与 `libs/marketstore` 的
+  声明共用（`import_staging_schema.h`）；DDL 由 `dbschema::build_schema_ddl` 生成；打开后跑
+  `assert_import_staging_schema()`。`platform.db` 不存在时创建文件 + `CREATE TABLE IF NOT EXISTS`
+  （#812 用户故事 33「CLI 单独可跑」与 #820「纯命令行闭环」依赖它；**不碰** `market.db`、
+  不切 journal_mode、不管其它表）；写者档 `busy_timeout=15000`。
+- 批次头：无 `--batch-id` 时 `fetch` 自己 INSERT（`status=fetching`，`request_json` = 契约
+  rest §2.12.2 的请求形状），成功后 UPDATE `status=ready`；dzweb 创建批次时传 `--batch-id`。
+- **写序（异常安全）**：先把暂存行单事务写入（先删本批旧行、再批量 upsert）→ 再单独把批次
+  置 `ready`。两步之间崩溃 = 暂存行已落盘、批次停在 `fetching`：重跑同一 `--batch-id` 会先清
+  旧行再重写（可重试），或由 #820 `discard` / `gc` 丢弃。
+- 失败：批次置 `failed` 并写
+  `failure_json = {"code": <契约词表>, "message": ..., "retryable": bool, "provider_status": int}`；
+  词表见 `libs/marketstore/include/dztrader/marketstore/import_batch_state.h`（写端 #819/#820
+  与读端 #821 共用一份）。
+- 成功输出（stdout 单行 JSON，供 #821 spawn 解析）：
+
+```json
+{"batch_id":1,"elapsed_ms":8123,"exchanges":["SHFE","DCE","CZCE","CFFEX","INE","GFEX"],
+ "mode":"fill_gaps","product_classes":["futures"],"provider":"gm",
+ "provider_rows":{"daily":10031,"merged":11321,"static":11321},
+ "scope":{"kind":"latest"},"sdk_version":"3.9.10","skipped":{"virtual_contract":659},
+ "staged_rows":10662,"status":"ready"}
+```
+
+`skipped` 是映射期跳过的行（`virtual_contract` / `missing_instrument_id` /
+`unsupported_exchange` / `option_type_unresolved`）；`provider_rows.merged` 是两趟合并后的行数。
+
+### 8.6 记录映射（提供商字段 → 暂存行）
+
+| `instruments` 列 | 来源 | 说明 |
+|---|---|---|
+| `instrument_id` | `sec_id`（缺失时从 `symbol` 拆） | 国内期货所不加后缀；**不做**郑商所规范化（应用层 #818 单一实现，含期权级联） |
+| `exchange_id` | `exchange` | 六家注册表值；未登记 fail-closed |
+| `instrument_name` | `sec_name` | UTF-8 直通 |
+| `product_class` | 取数品类 | `futures` / `option` |
+| `product_id` | —（NULL） | 应用层按契约 instrument §5.2 重建 |
+| `contract_size` | `SymbolContent.multiplier` | 日频趟；缺失 NULL（应用层拒行，不填占位值） |
+| `step_size` | —（NULL） | 平台常量，应用层给新增行填 1.0 |
+| `price_tick` | `SymbolInfo.price_tick` | 静态趟 |
+| `list_date` | `listed_date` 前 10 字符 | `1900-01-01` 等哨兵 → NULL |
+| `last_trade_date` | `delisted_date` 前 10 字符 | `2038-01-01` / `9999-12-31` → NULL（契约 §4.2） |
+| `option_type` | `call_or_put` → `option_type` | `C`/`call`/`看涨` 与 `P`/`put`/`看跌`；判定不出 → **跳过该行**（不写 0 冒充非期权） |
+| `option_strike` | `SymbolContent.exercise_price` | 期权行权价 |
+| `underlying_id` | `underlying_symbol` 按契约 §5 命名空间规则 | 仅期权；期货的品种级 `SHFE.RB` 忽略 |
+| `updated_at` / `gateway` | —（NULL） | 应用层写入 |
+
+- **虚拟合约剔除**：`sec_id` 无 ASCII 数字 = 主力 / 连一…虚拟合约（#817 实测 659/659），不是
+  可交易合约，且不同变体共用同一 `sec_id`（写入会撞暂存表主键）→ 取数期跳过并计数。
+- **同一 `instrument_id` 出现两次**：整批失败（`provider_error`）——静默 upsert 会丢掉不同
+  到期年的合约，比明确失败危险。
+- 期权映射（`sec_type1=1050`）在当前**基础版账号无数据**（2026-12-13 C++ / Python 双侧 0 行），
+  实现已就位但真机不可验证（标 ⏳）。
+
+### 8.7 配置（#822 复用同一份实现）
+
+- 文件：`$DZTRADER_HOME/configs/dzdp_gm.json`，字段 `provider` / `enabled` / `endpoint` /
+  `token`（明文存储：系统要拿它连提供商，不存在可逆加密的干净解法；仅 admin 可读写）。
+- 读写 / 校验 / 脱敏只有一份实现：`libs/platform/include/dztrader/platform/data_provider_config.h`（#822 直接复用）。
+  `data_provider_config_safe_json()` 的 token 恒为 `"****"`；
+  `redact_data_provider_token()` 兜调用方自己拼的错误消息。
+- 缺失 → 自动生成默认值（空 token / endpoint）；存在但非法 → **明确失败**（不静默回落默认
+  值，否则真正原因被「未配置」掩盖）。取数前校验 `provider_unknown` / `provider_disabled` /
+  `token_empty` / `endpoint_invalid`，错误信息给出去「数据管理页或改文件」的指引（exit 4）。
+
+### 8.8 下游接缝（#820 / #821）
+
+- **#820 commit / discard / gc**：批次头/状态读 `import_staging_schema.h` 表名 +
+  `import_batch_state.h` 词表；读暂存行用 `marketstore::load_import_staging_rows()`（唯一
+  列→记录映射）；应用逻辑用 `plan_instrument_import()` / `apply_instrument_import()`（#818）；
+  打开 / 建表断言 / 批次 CRUD 直接复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
+- **#821 REST + spawn**：dzweb 创建批次头（`status=fetching`）→ spawn
+  `dzdp_gm fetch --batch-id N <同一组选择参数>` → 解析 stdout 单行 JSON 得 `staged_rows` /
+  `skipped`；进程退出码判「确定失败」（§8.3），`failure_json` 随批次详情回传。exit 10（本地
+  超时）与异常退出都表现为「批次停在 fetching」，由 gc 收敛（契约 rest §2.12.4）。
+- **#822**：配置模块同上；`data_provider_config_problem()` 的严格口径（`enabled=false` 也算
+  不可用）由 #822 决定是否沿用（建议沿用，避免「能用但被禁用」的模糊态）。
+
+---
+
+## 9. 真机取数验证记录（#819，2026-12-13）
+
+环境：Linux x86_64 / GCC 13 / Release；终端 `192.168.0.20:7001`（版本 3.23.0.9，基础版账号，
+7001 与 7050 直连可达）；隔离 home `.cache/home_819`（项目内绝对路径，**未写**用户开发库）。
+原始日志与复现脚本在 `.cache/819/`（不入库）。**任何行数断言都要现取**，下列数字是本次实测。
+
+| 场景 | 退出码 | 墙钟 | 批次状态 | 暂存行数 | 备注 |
+|---|---|---|---|---|---|
+| 期货 / 六所 / `latest`（全部历史含退市） | 0 | 1.9 s | `ready` | **10,662** | 静态 11,321 − 659 虚拟；日频 10,690（10,031 真实 + 659 虚拟） |
+| 期货 / 六所 / `trading_day 2026-12-11` | 0 | 1.1 s | `ready` | **880** | 日频 1,511（631 虚拟）；880 与 §3.4 的同日 get_history_instruments 口径一致 |
+| 期货 / 六所 / `trading_day 2000-01-04` | 0 | 0.9 s | `ready` | 0 | 数据覆盖边界外 = 0 行，**不重试**（§3.3） |
+| `option` / `latest` | 0 | 0.7 s | `ready` | 0 | 本账号 `sec_type1=1050` 恒 0 行 → 期权路径真机不可验证（⏳，见 §7） |
+
+- 批次直查（另开 sqlite 连接）：`data_import_batches` 均为 `status=ready`、`summary_json`/
+  `failure_json` 为 NULL；`data_import_staging` 按批次计数 = 10,662 / 880 / 0 / 0。
+- 字段抽查：`list_date`/`last_trade_date` 真实日期（无哨兵）；`price_tick` 无 NULL；631 行
+  `contract_size` 为 NULL（静态表有、日频快照无 → 照契约留空，由 #820 预览按 A 类缺失拒行）；
+  `product_id`/`step_size`/`updated_at`/`gateway` 全 NULL；期货行期权列全 NULL；中文名正常。
+- 日频字段证据：stderr 计数行显示 `multiplier_rows=10,690`、`margin_ratio_rows=10,690`
+  （合约乘数与保证金率**都能拿到**；`instruments` 无保证金率列，仅作取数证据）。
+- 错误路径（详见 `.cache/819/evidence-summary.md`）：`DZTRADER_HOME` 未设 → 3；配置缺失 →
+  4（自动生成默认文件并给可操作指引）；参数非法 → 2；真实遇到一次 1026（令牌刷新）连续
+  3 次 → 批次 `failed` + `code=rate_limited`、退出 8，**同批重试后 ready**；终端不可达 +
+  `--timeout-seconds 3` → 3.3 s 后退出 10、批次停在 `fetching`、暂存 0 行，改回可达地址后
+  `--batch-id` 续跑成功（异常安全：可重试）。

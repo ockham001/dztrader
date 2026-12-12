@@ -216,6 +216,10 @@ std::string_view option_type_text(std::int32_t option_type) noexcept {
 
 const dbschema::TableSchema& instruments_schema() { return kInstruments; }
 
+std::string_view instrument_option_type_token(std::int32_t option_type) noexcept {
+    return instruments_internal::option_type_text(option_type);
+}
+
 const char* instrument_rejection_reason(const InstrumentRecord& r,
                                         std::string_view gateway) noexcept {
     if (r.instrument_id.empty()) {

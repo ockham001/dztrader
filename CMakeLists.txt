@@ -299,6 +299,7 @@ add_subdirectory(apps/master)
 add_subdirectory(apps/ctp)
 add_subdirectory(apps/webui)
 add_subdirectory(apps/sysmon)
+add_subdirectory(apps/dp)
 add_subdirectory(strategies/demo)
 
 # ============================================================

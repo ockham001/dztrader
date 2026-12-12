@@ -104,6 +104,14 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 [[nodiscard]] const char* instrument_namespace_mismatch_reason(
     const InstrumentRecord& record) noexcept;
 
+/// `option_type` 列的文本编码（契约 instrument §4：`call` / `put`；非期权 = NULL）。
+///
+/// 写端与读端共用这一份编码：合约表写端（`bind_instrument`）与数据提供商工具写暂存行
+/// （暂存表列与合约表同形）各自手写 `"call"` / `"put"` 字面量，会在编码口径变化时静默漂移。
+///
+/// @return `DZ_OPTION_CALL` → `"call"`；`DZ_OPTION_PUT` → `"put"`；其余 → 空串（写端落 NULL）
+[[nodiscard]] std::string_view instrument_option_type_token(std::int32_t option_type) noexcept;
+
 /// InstrumentRecord -> `instruments` upsert 命名参数（schema v2 / ADR 0071；15 列，零 ext）。
 ///
 /// 先走 `instrument_rejection_reason()`：拒绝时记一条 ERROR 并返回 `false`，调用方必须跳过

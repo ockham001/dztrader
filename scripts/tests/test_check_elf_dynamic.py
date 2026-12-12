@@ -46,6 +46,8 @@ TARGETS = (
     ("dztd_ctp", "dztd_ctp"),
     ("dz_live_cli", "dz_live_cli"),
     ("dztd_ctp_tts", "dztd_ctp_tts/dztd_ctp_tts"),
+    # #819：数据提供商工具（dzdp_<provider> 前缀），产物住子目录。
+    ("dzdp_gm", "dzdp_gm/dzdp_gm"),
 )
 TARGET_NAMES = tuple(name for name, _relative in TARGETS)
 # `--root` 是 repo 根（不是 build 根）；产物根 = <root>/build/linux/x86_64/Release。
