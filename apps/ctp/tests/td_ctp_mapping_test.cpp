@@ -706,6 +706,36 @@ TEST(ToTradeRecordTest, BasicFields) {
     EXPECT_STREQ(r.trading_day, "20260727");
 }
 
+// #802: 成交结算三字段 —— 柜台侧定位一笔成交需要「与交易所组合」，TradeID 单独不够，
+// 因此把 CThostFtdcTradeField 的 SettlementID / BrokerOrderSeq / SequenceNo 原值带进
+// TradeRecord（落库侧写 trades.ext）。字段名出处 = third_party/ctp 的
+// ThostFtdcUserApiStruct.h `struct CThostFtdcTradeField`（linux / windows 两份一致）。
+TEST(ToTradeRecordTest, SettlementFieldsMappedFromTradeField) {
+    auto tf = make_trade_field();
+    tf.SettlementID = 9021;  // 结算编号
+    tf.BrokerOrderSeq = 77;  // 经纪公司报单编号
+    tf.SequenceNo = 123456;  // 序号
+
+    auto r = to_trade_record(tf, "acc1", kTradingDay);
+    EXPECT_EQ(r.settlement_id, 9021);
+    EXPECT_EQ(r.broker_order_seq, 77);
+    EXPECT_EQ(r.sequence_no, 123456);
+}
+
+TEST(ToTradeRecordTest, SettlementFieldsAreZeroWhenCounterOmitsThem) {
+    // CTP 三字段都是 int，「柜台未给」= 0；映射不做任何猜测/兜底（0 原样保留，
+    // 落库侧据此决定不写 ext 键）。
+    auto tf = make_trade_field();
+    tf.SettlementID = 0;
+    tf.BrokerOrderSeq = 0;
+    tf.SequenceNo = 0;
+
+    auto r = to_trade_record(tf, "acc1", kTradingDay);
+    EXPECT_EQ(r.settlement_id, 0);
+    EXPECT_EQ(r.broker_order_seq, 0);
+    EXPECT_EQ(r.sequence_no, 0);
+}
+
 TEST(ToTradeRecordTest, SellCloseYesterdayMapping) {
     auto tf = make_trade_field();
     tf.Direction = THOST_FTDC_D_Sell;

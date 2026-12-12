@@ -547,11 +547,59 @@ TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
     EXPECT_EQ(scalar_int("SELECT time FROM trades"), 7200);
     EXPECT_EQ(scalar_int("SELECT seq FROM trades"), 43);
     EXPECT_EQ(scalar_text("SELECT gateway FROM trades"), "gateway_b");
-    // ext: CTP 无逐笔扩展, 写 "{}" (契约默认值, 不是 NULL).
+    // ext: 三结算字段都为 0（柜台未给）→ 空对象（契约默认值, 不是 NULL）.
     nlohmann::json ext;
     ASSERT_NO_THROW(ext = nlohmann::json::parse(scalar_text("SELECT ext FROM trades")));
     EXPECT_TRUE(ext.is_object());
     EXPECT_TRUE(ext.empty());
+}
+
+// #802: 成交结算三字段走 trades.ext（不新增列、不升 schema 版本）。键名 = 读端常量，
+// 由 td_persist_records.h 单一来源定义；CTP 字段名与类型见 third_party/ctp 的
+// ThostFtdcUserApiStruct.h `CThostFtdcTradeField`。
+TEST_F(TdPersistWriterTest, TradeSettlementFieldsPersistedToExt) {
+    PersistWriter writer(db_path_, "gateway_settle_trade", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    TradeRecord record = make_trade("T902", 45);
+    record.settlement_id = 9021;   // CTP SettlementID（结算编号）
+    record.broker_order_seq = 77;  // CTP BrokerOrderSeq（经纪公司报单编号）
+    record.sequence_no = 123456;   // CTP SequenceNo（序号）
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    nlohmann::json ext;
+    ASSERT_NO_THROW(
+        ext = nlohmann::json::parse(scalar_text("SELECT ext FROM trades WHERE trade_id='T902'")));
+    ASSERT_TRUE(ext.is_object());
+    EXPECT_EQ(ext.at(kTradeExtSettlementId).get<int>(), 9021);
+    EXPECT_EQ(ext.at(kTradeExtBrokerOrderSeq).get<int>(), 77);
+    EXPECT_EQ(ext.at(kTradeExtSequenceNo).get<int>(), 123456);
+}
+
+TEST_F(TdPersistWriterTest, TradeExtOmitsZeroSettlementFields) {
+    // 空值口径：CTP 三个结算字段都是 int，0 = 柜台未给 → **不写键**（与 orders.ext
+    // 「缺省值不写键」同一惯例；读端缺键按 0 处理）。只有非 0 的字段出现在 ext 里。
+    PersistWriter writer(db_path_, "gateway_settle_partial", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    TradeRecord record = make_trade("T903", 46);
+    record.settlement_id = 9021;  // 只有结算编号有值
+    writer.enqueue(PersistTask{.kind = PersistTask::Kind::Trade, .data = record});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    nlohmann::json ext;
+    ASSERT_NO_THROW(
+        ext = nlohmann::json::parse(scalar_text("SELECT ext FROM trades WHERE trade_id='T903'")));
+    ASSERT_TRUE(ext.is_object());
+    ASSERT_EQ(ext.size(), 1u);
+    EXPECT_EQ(ext.at(kTradeExtSettlementId).get<int>(), 9021);
+    EXPECT_FALSE(ext.contains(kTradeExtBrokerOrderSeq));
+    EXPECT_FALSE(ext.contains(kTradeExtSequenceNo));
 }
 
 TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
