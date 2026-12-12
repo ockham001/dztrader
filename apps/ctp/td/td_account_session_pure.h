@@ -37,7 +37,10 @@ namespace dztrader::ctp {
 /// 3. 登录日装载从当日委托行的 `orders.ext.legs` 数组重建 (进程重启后): 每个 leg 一条
 ///    ——已回报过的 leg 恢复方式 A 需要的 order_sys_id / exchange_id / instrument_id;
 ///    回报未到的 leg 只有 order_ref 或为空 (由 cancel_order 对单条 leg 本地失败并记录).
-///    front/session 一律留 0 —— 会话级字段不持久化, 旧会话值不能用于当前会话。
+///    `CancelContext` 自己的 front/session 留 0 —— 那是**撤单方式 B 的三元组**语义（旧会话
+///    值不能用于当前会话）；注意它与 `OrderRefMap` 映射键里的会话维度是两件不同的事
+///    （#810）：后者的会话坐标**已随委托行持久化**（`orders.ext` 的 front_id / session_id），
+///    重建时用来恢复映射键的会话维度。
 struct CancelContext {
     std::string order_ref;      ///< CTP OrderRef (按回报原样; 未回报时是下单的 12 位补零值)
     std::string order_sys_id;   ///< CTP OrderSysID (方式 A 定位; 回报到达前为空)
@@ -82,16 +85,19 @@ public:
     struct SessionKey {
         int32_t front_id = 0;
         int32_t session_id = 0;
-
-        friend bool operator==(const SessionKey& a, const SessionKey& b) noexcept {
-            return a.front_id == b.front_id && a.session_id == b.session_id;
-        }
     };
+
+    /// 「会话未知」档的键值（两维皆 0）。登录日装载从历史行重建、以及没有会话坐标的历史
+    /// 登记路径用它；查询时它排在精确档**之后**。命名出来是为了不把 `{0, 0}` 字面量散在
+    /// 各处 —— 这个值有语义（未知），不是随手填的默认值。
+    /// （用 `inline` 自由常量而非类内 `static constexpr`：`SessionKey` 带 NSDMI，作为类内
+    /// `constexpr` 成员的初值在 GCC 上要求初始化器在类结束前完整可用，会直接编译失败。）
+    [[nodiscard]] static SessionKey unknown_session() noexcept { return SessionKey{}; }
 
     /// 按 `order_ref` 查 DzOrderId, 未找到返回 nullptr（只查**会话未知**档）。
     ///
-    /// 没有会话坐标可用时的唯一语义：历史路径与以「这条 ref 在本进程登记过没有」为意图的
-    /// 判断走它。回报侧的识别**必须**用带 `SessionKey` 的重载 —— 否则跨会话同号分辨不出来。
+    /// 只查**会话未知**档。生产识别路径一律用带 `SessionKey` 的重载（回报自带会话字段，
+    /// 不带就分辨不出跨会话同号）；本重载服务于测试与 `seed_order_ref_for_test` 注入。
     const DzOrderId* find_by_order_ref(const std::string& order_ref) const;
 
     /// 按 `(会话, order_ref)` 查 DzOrderId；**先精确、后会话未知**。
@@ -99,7 +105,7 @@ public:
     /// 供回报侧使用：回报自带 `FrontID`/`SessionID`，用它们构成精确键才有跨会话分辨力。
     /// 顺序是固定的：精确档永远压过未知档，因此新会话的同号委托不会被重启装载出来的旧条目
     /// 抢走（#810 要消的正是它）；而**旧会话的回放**（盘内重连后 CTP 重放上一会话的委托）在
-    /// 该会话条目已被本次装载覆盖成未知档时，仍然命中同一个 `order_id`（#553 能力不退化）。
+    /// 历史行（无会话坐标）落未知档时，仍然命中同一个 `order_id`（#553 能力不退化）。
     const DzOrderId* find_by_order_ref(const SessionKey& session,
                                        const std::string& order_ref) const;
 
@@ -111,17 +117,18 @@ public:
                              const std::string& order_ref,
                              DzOrderId order_id);
 
-    /// 按 `order_ref` 登记进**会话未知**档（旧签名；历史路径与测试用）。
+    /// 按 `order_ref` 登记进**会话未知**档（等价于传 `kUnknownSession`）。
+    ///
+    /// 唯一的非测试调用方是 `seed_order_ref_for_test`（测试注入口）；生产登记一律带会话。
     void insert_by_order_ref(const std::string& order_ref, DzOrderId order_id);
 
     /// 按 `(会话, order_ref)` 精确删除；`session` 为两维皆 0 时只删会话未知档。
-    void erase_by_order_ref(const SessionKey& session, const std::string& order_ref);
-
-    /// 按 `order_ref` 删除**全部会话**下的同名条目。
     ///
-    /// 发单失败回滚用它：此刻只知道 `OrderRef`、不知道柜台最终把它归到哪个会话，留着任何
-    /// 一条都会让这笔**没发出去**的单被后续回报认成真实委托。
-    void erase_by_order_ref(const std::string& order_ref);
+    /// 发单失败回滚用它：登记与回滚都发生在同一个 leg 的同一段代码里，会话坐标是已知的。
+    /// **不要**退化成「清全部会话」——那会连带删掉对端会话里合法的同名条目（新会话的
+    /// `order_ref_` 从 0 起号、`MaxOrderRef` 按会话给，新旧会话撞号是常态），旧委托随后
+    /// 在重放时双双 miss 就被判成外部单，正是 #810 要消的错误。
+    void erase_by_order_ref(const SessionKey& session, const std::string& order_ref);
 
     /// 登记 `OrderSysID -> DzOrderId`（柜台分配的委托编号，**跨会话唯一**）。
     ///
@@ -142,6 +149,13 @@ public:
     /// `OrderSysID` 索引也还没建起来），那笔成交会被当成外部单挂到新 `order_id` 上。
     /// 这里退一步用「唯一性」代替会话维度：只有唯一候选时无歧义，**两个会话各有一个不同
     /// `order_id` 时返回 nullptr**（有歧义就不猜，交给 `OrderSysID` 索引与外部单路径）。
+    ///
+    /// **性能定位（收敛方向已登记，#810）**：本函数是全表扫描（最坏 O(n)，n = 当日委托 ×
+    /// 会话数），只出现在两条 miss 路径上——成交回报的 `OrderSysID` 未命中、以及与回报
+    /// 会话坐标缺失时的第三级回退。命中路径（`OrderSysID` 索引 / 精确会话键）不进这里，
+    /// 因此不在 30μs 核心路径的常驻面（AGENTS §二.7）。若后续实测发现它在高频成交下可观测：
+    /// 收敛方向是把「唯一性」做成 O(1) 维护的结构（`ref -> 首个 order_id` + `ref -> 冲突标记`，
+    /// 在 `insert_by_order_ref` 时增量维护），而不是继续扫表。
     const DzOrderId* find_by_order_ref_unique(const std::string& order_ref) const;
 
     /// 按 DzOrderId 查该父单**全部 leg** 的撤单上下文 (登记顺序 = 发单顺序); 未登记返回
@@ -215,6 +229,9 @@ private:
                    a.order_ref == b.order_ref;
         }
     };
+    /// boost `hash_combine` 的黄金分割常数（分散低位用的标准值）。
+    static constexpr uint64_t kHashCombineMagic = 0x9e3779b97f4a7c15ULL;
+
     struct RefKeyHash {
         size_t operator()(const RefKey& k) const noexcept {
             // 会话两维先打包成一个 64 位数再取哈希：`std::hash<int32_t>` 在多数实现上是
@@ -225,7 +242,7 @@ private:
                 static_cast<uint32_t>(k.session_id);
             const size_t h = std::hash<uint64_t>{}(session_bits);
             const size_t r = std::hash<std::string>{}(k.order_ref);
-            return h ^ (r + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U));
+            return h ^ (r + kHashCombineMagic + (h << 6U) + (h >> 2U));
         }
     };
 
@@ -235,6 +252,9 @@ private:
     std::unordered_map<RefKey, DzOrderId, RefKeyHash> ref_to_id_;
 
     /// `OrderSysID` -> DzOrderId，供没有会话字段的成交回报定位（见 `insert_order_sys_id`）。
+    ///
+    /// 生命周期与 `ref_to_id_` 一致：进程内累积、只在 `clear()` 时清空。发单失败回滚**不碰**
+    /// 它——回滚的 leg 从未被柜台受理，也就没有 `OrderSysID` 可登。
     std::unordered_map<std::string, DzOrderId> sys_id_to_id_;
 
     /// 解析顺序的唯一实现：精确 → 会话未知 → 未命中。

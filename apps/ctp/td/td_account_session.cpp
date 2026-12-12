@@ -1269,23 +1269,31 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         //    登录日装载从当日委托行重建 (rebuild_order_mappings, #553); 命中后过滤器同样按
         //    order_id 找到基准行 → kSkip 吞掉重复重放.
         //
-        //  **键必须带会话维度（#810）**：CTP 的 `OrderRef` 唯一性作用域是 (FrontID, SessionID)。
+        // **键必须带会话维度（#810）**：CTP 的 `OrderRef` 唯一性作用域是 (FrontID, SessionID)。
         //  回报自带这两个字段，用它们构成精确键查表 —— 同账户两套栈各自从 order_ref=2 起号时，
         //  同一个 `OrderRef` 在两会话是两笔委托；只按 OrderRef 查会让后写覆盖先写，新单被认成
         //  旧 order_id 后被过滤器当重复重放 `kSkip` **吞掉**（#803 item26 实测 orders=9 只落 3
-        //  行）， 或旧单被认成新 order_id 致 `order_sys_id` 错配（撤单撤错单）。 查表顺序：精确会话
-        //  → 会话未知通配（重启后由装载重建的旧单正是通配档）。
+        //  行）， 或旧单被认成新 order_id 致 `order_sys_id` 错配（撤单撤错单）。查表顺序：精确会话
+        //  → 会话未知档（重启后由装载重建的旧单正是这一档）。
         //  **回报没带会话坐标时按本会话处理**：`OnRtnOrder` 的 `FrontID`/`SessionID` 正常
         //  有值，但柜台早期回报可能留 0（撤单定位处同样有这条防御）。此刻无法用回报字段
         //  区分会话，而「刚发出去、回报正回来」的委托必然属于**本会话** —— 用本会话键去查，
         //  否则它会被判成外部单、白拿一个新 `order_id`。旧会话的重放不受影响：那些回报自带
         //  旧会话坐标（非 0），走的是下面的精确档。
+        const bool report_has_session = f.order.FrontID != 0 || f.order.SessionID != 0;
         const OrderRefMap::SessionKey report_session =
-            (f.order.FrontID == 0 && f.order.SessionID == 0)
-                ? session_key()
-                : OrderRefMap::SessionKey{.front_id = f.order.FrontID,
-                                          .session_id = f.order.SessionID};
+            report_has_session ? OrderRefMap::SessionKey{.front_id = f.order.FrontID,
+                                                         .session_id = f.order.SessionID}
+                               : session_key();
         const DzOrderId* local = order_ref_map_.find_by_order_ref(report_session, f.order.OrderRef);
+        if (local == nullptr && !report_has_session) {
+            // 第三级回退（#810）：回报**和**本会话都查不到。上面用本会话坐标是主要猜测，但它
+            // 救不了「上一会话落库、回报却把会话坐标写成 0」这一档 —— 该行有真实坐标进不了
+            // 会话未知档，本会话也查不到 → 会被判成外部单、白拿新 `order_id`（pre-#810 的单键
+            // 映射反而命中）。这里退到「该 ref 跨会话唯一」的唯一性反查：唯一即无歧义，
+            // 两会话各有一笔时返回 nullptr（有歧义不猜），那时才落外部单路径。
+            local = order_ref_map_.find_by_order_ref_unique(f.order.OrderRef);
+        }
         // C4: 撤单定位字段按回报原样（OrderSysID 只有回报才有；front_id/session_id 也以回报
         // 为准——方式 B 兜底用，回报未到时 place_order 登记的是登录响应的会话值）。
         // #788: 本地单与外部单**共用这一份**回报字段：能力只看有没有定位信息，不看来源。
@@ -1867,7 +1875,15 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // `strategy_id` 与父单开平是**父单级**登记，不能在这里撤掉：多 leg 时前序 leg 已经
             // 真实发出，它们的回报还要靠这两项回填策略归因与父单 AUTO 语义。撤掉会让「部分
             // leg 已发出」的父单在回报里丢掉 strategy_id、并把 leg 的真实开平当成父单语义。
-            order_ref_map_.erase_by_order_ref(order_ref_str);
+            // #810: 按**本会话**精确回滚 —— 不要用「清全部会话」的重载。会话坐标在
+            // `ReqOrderInsert` 前 40 行的登记处（`insert_by_order_ref(session_key(), …)`）
+            // 已经知道，这里没有任何理由去猜。清全部会话会连带删掉**对端会话**里合法的同名
+            // 条目：进程重启后登录日装载按 `ext` 的会话坐标把上一会话的行重建进精确档，而新
+            // 会话的 `order_ref_` 从 0 起号、`MaxOrderRef` 又按会话给 —— 新会话第一笔 leg 拿到
+            // 与旧会话相同的 ref 是常态（正是本票的复现形态）。那一笔发失败时若把旧会话条目
+            // 一起删掉，CTP 重放旧委托就会双双 miss → 判成外部单挂新 `order_id`，本票要消的
+            // 错误从回滚路径重新长回来。
+            order_ref_map_.erase_by_order_ref(session_key(), order_ref_str);
             // 本地预冻结的回滚（#582）：这条 leg 从未真正发出，它的冻结必须立即释放。
             // 只撤这一条 —— 多 leg 拆单里前序 leg 已真实发出，它们的冻结必须留着。
             release_pre_freeze(freeze_holding, order_ref_str);

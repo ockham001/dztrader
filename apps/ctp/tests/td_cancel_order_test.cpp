@@ -40,6 +40,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <set>
@@ -1187,7 +1188,7 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     {
         SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
         db.exec("PRAGMA busy_timeout=5000");
-        // 三个判据都在 `orders.ext`（柜台差异不进列，ADR 0041 §1）：OrderSysID 走既有单值键
+        // 三个判据都在 `orders.ext`（柜台差异不进列，ADR 0041 决策 3）：OrderSysID 走既有单值键
         // `order_sys_id`，#810 新增的会话坐标走 `front_id` / `session_id`。
         SQLite::Statement q(
             db,
@@ -1206,8 +1207,11 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
             ASSERT_TRUE(q.executeStep());
             EXPECT_EQ(q.getColumn(0).getString(), std::string(e.sys_id))
                 << "a cross-session match that picks the wrong order_id rewrites this key";
-            EXPECT_EQ(q.getColumn(1).getInt64(), e.front_id)
-                << "the persisted session coordinate must not be overwritten by a peer session";
+            // 会话坐标：种子与回报同值，因此这两条是**一致性**检查（不区分「正确保留」与
+            // 「根本没重写这一行」）。真正对错配敏感的是上面的 `order_sys_id`（column 0）——
+            // 它两行不同，被对端改写立刻可见。会话坐标的**写入**敏感性由
+            // `LiveReportPersistsItsSessionCoordinates` 单独钉住。
+            EXPECT_EQ(q.getColumn(1).getInt64(), e.front_id);
             EXPECT_EQ(q.getColumn(2).getInt64(), e.session_id);
             q.reset();
             q.clearBindings();
@@ -1222,6 +1226,75 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     EXPECT_STREQ(sent_[0].field.OrderSysID, kSysIdA);
     EXPECT_STREQ(sent_[1].field.OrderSysID, kSysIdB)
         << "each order must be cancelled through its own counter id, not its peer's";
+
+    // (e) **正向对照**：上面 (b) 的「零帧」把三种情况混成一个可观测值 —— 字段相等的 kSkip
+    //     （正确去重）、`outdated` 分支的静默 return（正是本票要消灭的那种「吞」）、以及
+    //     reader 根本没读到帧（通道配错 / 时序不对）。补一条**必转发**的重放：字段与基准
+    //     不等 → 必须恰好推 1 帧，且帧里的 order_id 就是它自己的父单。这一条同时证明 reader
+    //     通道活着（(b) 的 0 不是空转）、过滤器对真实变化确实转发、帧计数与 (b) 同源。
+    session_->on_rtn_order(make_rtn_order_with_progress(kRef, kSysIdA, 1, 1234, 3900.0, 1,
+                                                        THOST_FTDC_OST_PartTradedQueueing));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+    int forwarded = 0;
+    for (const auto& frame : dztrader::test::read_frames(*reader_)) {
+        const shm::FrameView view(frame.get());
+        if (view.type() != DZ_FRAME_ORDER_REPORT) {
+            continue;
+        }
+        ++forwarded;
+        EXPECT_EQ(view.payload<DzOrderReport>().order_id, static_cast<DzOrderId>(kOrderIdA))
+            << "a genuinely-changed replay must be forwarded under its OWN order_id";
+    }
+    EXPECT_EQ(forwarded, 1)
+        << "a real state change is forwarded exactly once - proves the zero-frame count above "
+           "is not a dead channel";
+}
+
+TEST_F(TdCancelOrderTest, LiveReportPersistsItsSessionCoordinates) {
+    // #810 写端敏感性：回调里一条**实时**委托回报的 (FrontID, SessionID) 必须落到
+    // `orders.ext`。没有这条，上面 `CrossSessionSameOrderRefReplayKeepsBothOrders` 的会话
+    // 坐标断言只能说「库里还是我种的值」，区分不出「回报回填了坐标」与「这一行根本没被写」
+    // —— 而这条链路断掉的后果正是本票的原始缺陷：重启后 `OrderRefMap` 从库里重建时没有会话
+    // 维度，跨会话同号立刻退回互相覆盖（`to_order_record` 曾漏拷这两行，review 期间补上）。
+    session_->enter_ready_for_test();
+    session_->on_rtn_order(make_rtn_order("000000000009", "    004199", 3, 4242));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+    db.exec("PRAGMA busy_timeout=5000");
+    SQLite::Statement q(
+        db, "SELECT json_extract(ext,'$.front_id'), json_extract(ext,'$.session_id') FROM orders");
+    ASSERT_TRUE(q.executeStep()) << "the report must persist an order row";
+    EXPECT_EQ(q.getColumn(0).getInt64(), 3) << "the report's FrontID must reach orders.ext";
+    EXPECT_EQ(q.getColumn(1).getInt64(), 4242) << "the report's SessionID must reach orders.ext";
+}
+
+TEST_F(TdCancelOrderTest, ZeroSessionReportFallsBackInsteadOfInventingAnExternalOrder) {
+    // #810 第三级回退：回报把 (FrontID, SessionID) 写成 0（柜台早期回报的实际形态）。
+    // 本会话查不到（该行属于**别的**会话），会话未知档也查不到（该行有真实坐标，进不了那一档）
+    // —— 若不补唯一性反查，这笔会被判成外部单、白拿一个新 `order_id`（pre-#810 的单键映射
+    // 反而能命中，即这是改按会话建键引入的新暴露面）。
+    // 落库形状取「上一会话的真实坐标」，回报取 0/0：唯一性反查命中它，不应新增行。
+    insert_day_order(/*order_id=*/701, "000000000701", "    004701",
+                     /*extra_ext=*/
+                     {{kOrderExtUpdateTime, kReportEpoch},
+                      {kOrderLegExtFrontId, 1},
+                      {kOrderLegExtSessionId, 1234}},
+                     /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1);
+    load_day_for_restart();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
+
+    session_->on_rtn_order(make_rtn_order("000000000701", "    004701", /*front_id=*/0,
+                                          /*session_id=*/0));
+    session_->flush_pending_order_reports_for_test();
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1)
+        << "a 0/0 report must resolve through the uniqueness fallback, not mint a new order_id";
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '/external'"), 0)
+        << "the order was already known under a real session: it is not external";
 }
 
 }  // namespace

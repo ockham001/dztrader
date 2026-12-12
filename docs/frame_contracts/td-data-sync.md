@@ -45,7 +45,7 @@
 
 **基准 = 登录日装载 + 内存轻量镜像**（ADR 0045）：每次登录成功（含盘中重连、删户重加、盘中换柜台）后、处理首条重放回报前，从交易库装载**当前交易日**：
 
-- 订单最新态（重放匹配基准：`ext` 中的 `order_ref` → 既有 `order_id`，**匹配键带柜台会话维度 `(FrontID, SessionID)`**——CTP 的 `OrderRef` 唯一性作用域就是这两个字段，同一 `OrderRef` 在两个会话里是两笔不同委托；会话坐标随委托行持久化在 `ext` 的 `front_id` / `session_id`（缺失 = 会话未知档，历史行按回退路径处理，见 §3「委托」条）；`OrderSysID` 在重放匹配里只作撤单定位字段，另作**成交回报**的跨会话反查键（成交回报没有会话字段）；均价的每单成交累计由当日成交重建）；
+- 订单最新态（重放匹配基准：`ext` 中的 `order_ref` → 既有 `order_id`，**匹配键带柜台会话维度 `(FrontID, SessionID)`**——CTP 的 `OrderRef` 唯一性作用域就是这两个字段，同一 `OrderRef` 在两个会话里是两笔不同委托；会话坐标随委托行持久化在 `ext` 的 `front_id` / `session_id`（缺失 = 会话未知档，历史行按回退路径处理，见 §3「委托」条）；`OrderSysID` 在重放匹配里只作撤单定位字段，另作**成交回报**的跨会话反查键（成交回报没有会话字段；`OrderSysID` 未到时退到「该 `OrderRef` 跨会话只对应唯一 `order_id`」的唯一性反查，两会话各有一笔时**不猜**）；均价的每单成交累计由当日成交重建）；
 - 成交去重键集合 `(exchange_id, trade_id)`；
 - **不做增量水位装载**；**删除全史预扫**（历史委托/成交不装载）。
 
@@ -95,7 +95,7 @@
 | `remark` / `error_id` / `error_msg` | 父单级事实，取各 leg 的拒单原因 / 备注；`error_id` 只落 `orders.ext`，不在帧里（契约 rest §2.9.12） |
 | `date` / `time` | 父单交易日；`time` 取**最早一条已回报 leg** 的报单时间（父单诞生于第一条 leg；尚未回报的 leg 没有柜台时间），参与排序坐标（契约 rest §2.9.6） |
 
-`orders` 表仍**每父单一行**；`orders.ext.order_ref` / `order_sys_id` 单值键表示**主 leg**（向后兼容，老版本读端行为不变），多 leg 父单另写 `orders.ext.legs` 数组持有全部 leg 的 `{order_ref, order_sys_id, effect, status, volume, volume_traded, volume_canceled, time, insert_time, update_time, front_id, session_id}`（ADR 0067 决策 4——重启后的撤单定位、冻结重建、逐 leg 重放去重都靠它）。单 leg 父单不写数组。`ext.front_id` / `ext.session_id`（以及 leg 数组元素里的同名两键，#810）是该 leg 的**柜台会话坐标**，重启后 `OrderRef` 映射键的会话维度只能靠它恢复；`0` / 缺键 = 会话未知，读端不崩（ADR 0041 §1 的 ext 加键纪律，不升 schema 版本）。
+`orders` 表仍**每父单一行**；`orders.ext.order_ref` / `order_sys_id` 单值键表示**主 leg**（向后兼容，老版本读端行为不变），多 leg 父单另写 `orders.ext.legs` 数组持有全部 leg 的 `{order_ref, order_sys_id, effect, status, volume, volume_traded, volume_canceled, time, insert_time, update_time, front_id, session_id}`（ADR 0067 决策 4——重启后的撤单定位、冻结重建、逐 leg 重放去重都靠它）。单 leg 父单不写数组。`ext.front_id` / `ext.session_id`（以及 leg 数组元素里的同名两键，#810）是该 leg 的**柜台会话坐标**，重启后 `OrderRef` 映射键的会话维度只能靠它恢复；`0` / 缺键 = 会话未知，读端不崩（ADR 0041 决策 3（表列 = 帧字段 + `seq` + `gateway` + `ext`）把 CTP 的 `front_id` / `session_id` 明确归入 `ext`，决策 6（`order_id` 是唯一身份）允许这些外部标识作「登录重放匹配」的引用——本票正是该授权下的用法；不升 schema 版本）。
 
 **聚合状态是转移函数，不是纯状态集合映射**（ADR 0067 决策 6）：输入 = 父单当前状态 + 全部 leg 的状态 / 委托量 / 成交量。**终态吸收**：父单一旦进入终态，后续迟到 leg 回报不得把它拉回非终态（登录重放、撤单后的补偿回报都会迟到）。规则如下：
 

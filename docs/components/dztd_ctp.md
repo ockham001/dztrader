@@ -69,7 +69,7 @@
 
 登录成功（含盘中重连、删户重加、盘中换柜台）后、处理首条重放回报之前，从交易库装载**当前交易日**作为重放基准（`apps/ctp/td/td_day_load.{h,cpp}`；ADR 0045 决策 5；《帧契约：TD 数据同步》§3）：
 
-- **只装当日**：订单最新态（`order_ref` → 既有 `order_id` 的匹配基准；`OrderSysID` 只作撤单定位字段，CTP 扩展字段从 `ext` JSON 恢复）与当日成交（去重键基准）。**不装历史**——历史委托 / 成交只在交易库，内存里不留（全史预扫已在 #246 删除）。多 leg 父单的 `ext.legs` 数组在这里逐 leg 恢复（见「OrderRef / 撤单定位重建」）。
+- **只装当日**：订单最新态（`order_ref` → 既有 `order_id` 的匹配基准，键带柜台会话维度；`OrderSysID` 作撤单定位字段，并作成交回报的跨会话反查键，CTP 扩展字段从 `ext` JSON 恢复）与当日成交（去重键基准）。**不装历史**——历史委托 / 成交只在交易库，内存里不留（全史预扫已在 #246 删除）。多 leg 父单的 `ext.legs` 数组在这里逐 leg 恢复（见「OrderRef / 撤单定位重建」）。
 - **seq 播种**：`seq_counter_ = max(当日四表 MAX(seq), 无会话取号器已分配值)`。四表共享取号、跨日累积，`MAX(seq)` 不带日过滤。无会话取号器（`AccountSeqAllocator`）每次取号都吸收库内进展，避免同账户先有会话推进 seq 后旧种子撞号。
 - **失败即登录失败**：装载失败（只读连接不可用 / 查询异常）按登录失败路径处理（`on_login_failed`，状态机停在 `LoginFailed` 5/10「登录失败」，原因码 `day_load_failed`），不带着空基准进入重放——空基准会把整段重放当成新数据，重复落库与重复推帧。
 - **交易日解析失败即登录失败**：登录响应里的 `TradingDay` 解析不出有效交易日（哨兵 `INT32_MIN` / `DZ_DATE_NA` / 非正数）时同样走 `on_login_failed`，不进入 `LoggedIn`，对齐 md 的 `LoginParseError` 口径。会话交易日是本会话全部业务数据的时间锚（订单 / 成交 / 持仓 / 资金的 `date`、`ACCOUNT_STATUS` 帧的 `date`、回报交易日校验全取它）；容忍它缺失会导致数据盖上无效日期、而状态帧 `date` 回落 0，日切感知（`ACCOUNT_STATUS` 的 `date` 变化）随之失真。判定在 `trading_day_usable()`（`td_account_session_pure`，纯函数可单测）。

@@ -1123,7 +1123,12 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 34245,
                                         .insert_time = 1720000000,
-                                        .update_time = 1720000100});
+                                        .update_time = 1720000100,
+                                        // #810: 各 leg 各带自己的会话坐标。**必须是不同的值**——
+                                        // 全设 0 时写端不写键、读端缺键取 0，用例在「leg 会话键
+                                        // 完全失效」时依然全绿（新字段被空跑覆盖）。
+                                        .front_id = 1,
+                                        .session_id = 1234});
     multi.legs.push_back(OrderLegRecord{.order_ref = "000000000302",
                                         .external_order_id = "    900302",
                                         .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
@@ -1133,7 +1138,9 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 34246,
                                         .insert_time = 1720000001,
-                                        .update_time = 1720000101});
+                                        .update_time = 1720000101,
+                                        .front_id = 1,
+                                        .session_id = 5678});  // 换了会话（重连）
     multi.legs.push_back(OrderLegRecord{.order_ref = "000000000303",
                                         .external_order_id = "",
                                         .position_effect = DZ_POSITION_EFFECT_OPEN,
@@ -1143,7 +1150,11 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 0,
                                         .insert_time = 0,
-                                        .update_time = 0});
+                                        .update_time = 0,
+                                        // 未回报的 leg：柜台还没分配会话坐标 → 0（不写键）。
+                                        // 与「回报到达后回填」的真值形态一致。
+                                        .front_id = 0,
+                                        .session_id = 0});
     // 单 leg 父单：写端不落数组（单值键已完整表达），读端回落到单值键。
     OrderRecord single{};
     single.base = multi.base;
@@ -1181,6 +1192,15 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
         EXPECT_EQ(restored.legs[2].order_ref, std::string("000000000303"));
         EXPECT_EQ(static_cast<int>(restored.legs[2].status), static_cast<int>(DZ_ORDER_SUBMITTING))
             << "a planned leg must survive the round trip (restart replay identification)";
+        // #810: leg 各自的会话坐标必须往返一致。多 leg 父单重启后是按 leg 建映射键的
+        // （`rebuild_order_mappings` 取 leg 自己的坐标），这两条钉住写读两端口径一致 ——
+        // 只测父单主 leg 的坐标会漏掉「数组元素里的会话键写 A 读 B」。
+        EXPECT_EQ(restored.legs[0].front_id, 1);
+        EXPECT_EQ(restored.legs[0].session_id, 1234);
+        EXPECT_EQ(restored.legs[1].session_id, 5678)
+            << "a leg from the reconnected session keeps its own session id";
+        EXPECT_EQ(restored.legs[2].session_id, 0)
+            << "an unreported leg has no counter session coordinate (writes no key)";
         EXPECT_EQ(day.orders[1].legs.size(), 0u)
             << "single-leg parents rely on the single-value keys (no redundant array)";
     }

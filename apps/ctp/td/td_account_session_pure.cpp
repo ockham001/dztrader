@@ -140,7 +140,7 @@ const DzOrderId* OrderRefMap::find_by_order_ref(const SessionKey& session,
 
 const DzOrderId* OrderRefMap::find_by_order_ref(const std::string& order_ref) const {
     // 没有会话坐标的调用方（历史路径 / 测试）：只能查会话未知档，精确档无从谈起。
-    return resolve_by_order_ref(SessionKey{}, order_ref);
+    return resolve_by_order_ref(unknown_session(), order_ref);
 }
 
 void OrderRefMap::insert_by_order_ref(const SessionKey& session,
@@ -152,18 +152,11 @@ void OrderRefMap::insert_by_order_ref(const SessionKey& session,
 
 void OrderRefMap::insert_by_order_ref(const std::string& order_ref, DzOrderId order_id) {
     // 会话未知档：登录日装载从库里重建、以及没有会话坐标的历史登记路径。
-    insert_by_order_ref(SessionKey{}, order_ref, order_id);
+    insert_by_order_ref(unknown_session(), order_ref, order_id);
 }
 
 void OrderRefMap::erase_by_order_ref(const SessionKey& session, const std::string& order_ref) {
     ref_to_id_.erase(RefKey{session.front_id, session.session_id, normalize_order_ref(order_ref)});
-}
-
-void OrderRefMap::erase_by_order_ref(const std::string& order_ref) {
-    // 发单失败回滚：此刻柜台是否已给它分配会话坐标未知，所以**所有会话**下的同名条目一起清。
-    // 只清某一个会话会留下别的会话里的同号条目，让这笔**没发出去**的单被后续重放认成真实委托。
-    const std::string key_ref = normalize_order_ref(order_ref);
-    std::erase_if(ref_to_id_, [&key_ref](const auto& kv) { return kv.first.order_ref == key_ref; });
 }
 
 void OrderRefMap::insert_order_sys_id(const std::string& order_sys_id, DzOrderId order_id) {
