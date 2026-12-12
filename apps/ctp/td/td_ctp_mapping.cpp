@@ -396,6 +396,11 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     // ---- CTP 扩展字段 ----
     copy_to_dz(r.order_ref, o.OrderRef);
     copy_to_dz(r.external_order_id, o.OrderSysID);
+    // #810: 柜台会话坐标随委托行落库（`orders.ext` 的 front_id / session_id）。映射键的
+    // 会话维度只能从库里恢复 —— 不落这两个字段，重启后重建出来的映射就没有会话维度，
+    // 跨会话同号立刻退回互相覆盖。0 = 柜台未填（早期回报），按「会话未知」落库（不写键）。
+    r.front_id = o.FrontID;
+    r.session_id = o.SessionID;
     r.volume_canceled = 0;  // 留 0, AccountSession 在 on_rtn_order 中推导
     r.error_id = 0;         // OnRtnOrder 不带 ErrorID, 留 0; 拒单场景由 OnErrRtnOrderInsert 填
 

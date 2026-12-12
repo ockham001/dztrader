@@ -1123,7 +1123,12 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 34245,
                                         .insert_time = 1720000000,
-                                        .update_time = 1720000100});
+                                        .update_time = 1720000100,
+                                        // #810: 各 leg 各带自己的会话坐标。**必须是不同的值**——
+                                        // 全设 0 时写端不写键、读端缺键取 0，用例在「leg 会话键
+                                        // 完全失效」时依然全绿（新字段被空跑覆盖）。
+                                        .front_id = 1,
+                                        .session_id = 1234});
     multi.legs.push_back(OrderLegRecord{.order_ref = "000000000302",
                                         .external_order_id = "    900302",
                                         .position_effect = DZ_POSITION_EFFECT_CLOSE_TODAY,
@@ -1133,7 +1138,9 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 34246,
                                         .insert_time = 1720000001,
-                                        .update_time = 1720000101});
+                                        .update_time = 1720000101,
+                                        .front_id = 1,
+                                        .session_id = 5678});  // 换了会话（重连）
     multi.legs.push_back(OrderLegRecord{.order_ref = "000000000303",
                                         .external_order_id = "",
                                         .position_effect = DZ_POSITION_EFFECT_OPEN,
@@ -1143,7 +1150,11 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
                                         .volume_canceled = 0,
                                         .time = 0,
                                         .insert_time = 0,
-                                        .update_time = 0});
+                                        .update_time = 0,
+                                        // 未回报的 leg：柜台还没分配会话坐标 → 0（不写键）。
+                                        // 与「回报到达后回填」的真值形态一致。
+                                        .front_id = 0,
+                                        .session_id = 0});
     // 单 leg 父单：写端不落数组（单值键已完整表达），读端回落到单值键。
     OrderRecord single{};
     single.base = multi.base;
@@ -1181,6 +1192,19 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
         EXPECT_EQ(restored.legs[2].order_ref, std::string("000000000303"));
         EXPECT_EQ(static_cast<int>(restored.legs[2].status), static_cast<int>(DZ_ORDER_SUBMITTING))
             << "a planned leg must survive the round trip (restart replay identification)";
+        // #810: leg 各自的会话坐标必须往返一致。多 leg 父单重启后是按 leg 建映射键的
+        // （`rebuild_order_mappings` 取 leg 自己的坐标），这两条钉住写读两端口径一致 ——
+        // 只测父单主 leg 的坐标会漏掉「数组元素里的会话键写 A 读 B」。
+        EXPECT_EQ(restored.legs[0].front_id, 1);
+        EXPECT_EQ(restored.legs[0].session_id, 1234);
+        EXPECT_EQ(restored.legs[1].front_id, 1);
+        EXPECT_EQ(restored.legs[1].session_id, 5678)
+            << "a leg from the reconnected session keeps its own session id";
+        // 未回报的 leg 两者皆 0：写端对 0 不写键，读端缺键取 0，无法区分「写了 0」与「没写」
+        // —— 这条钉的是「不得把别的 leg 的坐标串过来」，不是「0 被写对了」。
+        EXPECT_EQ(restored.legs[2].front_id, 0);
+        EXPECT_EQ(restored.legs[2].session_id, 0)
+            << "an unreported leg has no counter session coordinate (writes no key)";
         EXPECT_EQ(day.orders[1].legs.size(), 0u)
             << "single-leg parents rely on the single-value keys (no redundant array)";
     }
@@ -1196,6 +1220,166 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
         ASSERT_TRUE(stmt2.executeStep());
         EXPECT_TRUE(stmt2.getColumn(0).isNull());
     }
+}
+
+// ============================================================================
+// #810: 柜台会话坐标 (FrontID, SessionID) 的持久化与重建
+//
+// CTP 的 `OrderRef` 唯一性作用域是 **(FrontID, SessionID)** —— 同一个 `OrderRef` 在两会话
+// 是两笔不同委托（`MaxOrderRef` 按会话给，同账户重登 / 两套栈并存都会复用号段）。
+// `OrderRefMap` 的键改带会话维度后，**进程重启时这一维只能从库里恢复**：不存 / 不读，
+// 重建出来的映射就退回单键，跨会话同号立刻互相覆盖 —— 重放时新单被当重复 `kSkip` 吞掉
+// （#803 item26 实测 orders=9 只落 3 行），或旧单被认成新 order_id 致 order_sys_id 错配。
+// 本组三段各钉一端：写读闭环（ext 键）、重建（键真的带会话）、以及历史行的向后兼容。
+// ============================================================================
+
+TEST_F(TdDayLoadTest, OrderExtRoundTripsSessionCoordinates) {
+    // 第一段：`orders.ext` 的 front_id / session_id 写读闭环。
+    // 观察面是**生产的两端**（`PersistWriter` 落库 + `load_day_orders` 装载），不是手写 JSON
+    // —— 只断言 ext 字符串形状会漏掉「写端写 A、读端读 B」的静默漂移（同 #583 数组的做法）。
+    OrderRecord with_session{};
+    std::strcpy(with_session.base.account_id, "acc1");
+    std::strcpy(with_session.base.strategy_id, "strat1");
+    std::strcpy(with_session.base.instrument_id, "IF2506");
+    std::strcpy(with_session.base.exchange_id, "CFFEX");
+    with_session.base.order_id = 401;
+    with_session.base.direction = DZ_DIRECTION_LONG;
+    with_session.base.status = DZ_ORDER_NOT_TRADED;
+    with_session.base.volume = 1;
+    with_session.base.date = 20260901;
+    with_session.base.seq = 10;
+    std::strcpy(with_session.trading_day, "20260901");
+    std::strcpy(with_session.order_ref, "000000000401");
+    std::strcpy(with_session.external_order_id, "    900401");
+    with_session.front_id = 1;  // 会话 B（重连后）
+    with_session.session_id = 5678;
+    // 历史行：两个键都不写（老版本写端 / 柜台早期回报未填），读端必须得到 0/0。
+    OrderRecord legacy{};
+    legacy.base = with_session.base;
+    legacy.base.order_id = 402;
+    legacy.base.seq = 11;
+    std::strcpy(legacy.trading_day, "20260901");
+    std::strcpy(legacy.order_ref, "000000000402");
+    std::strcpy(legacy.external_order_id, "    900402");
+    {
+        PersistWriter w(db_path_, "dztd_test", PersistRole::Trade);
+        w.open();
+        w.start_writer();
+        w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = with_session});
+        w.enqueue(PersistTask{.kind = PersistTask::Kind::Order, .data = legacy});
+        auto token = w.enqueue_flush_signal();
+        ASSERT_TRUE(w.wait_flush(token, std::chrono::seconds(5)));
+        w.stop();
+    }
+    auto ro = open_ro();
+    auto day = load_trading_day(ro, "acc1", "20260901");
+    ASSERT_EQ(day.orders.size(), 2u);
+    const auto& restored = day.orders[0];
+    EXPECT_EQ(restored.base.order_id, 401);
+    EXPECT_EQ(restored.front_id, 1) << "the session dimension must survive the round trip";
+    EXPECT_EQ(restored.session_id, 5678)
+        << "without it the rebuilt map keys by OrderRef alone (#810 regression)";
+    // 向后兼容：缺键 = 会话未知，不崩、不猜（历史行的 #553 能力靠「会话未知档」保住）。
+    EXPECT_EQ(day.orders[1].front_id, 0) << "missing ext keys must load as the unknown session";
+    EXPECT_EQ(day.orders[1].session_id, 0);
+    // 写端对 0 不写键（与其余 ext 键同口径），因此这一行根本没有这两个键。
+    SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+    db.exec("PRAGMA busy_timeout=5000");
+    SQLite::Statement stmt(
+        db,
+        "SELECT json_type(ext, '$.front_id'), json_type(ext, '$.session_id') FROM orders"
+        " WHERE order_id = 402");
+    ASSERT_TRUE(stmt.executeStep());
+    EXPECT_TRUE(stmt.getColumn(0).isNull()) << "a zero session coordinate writes no key";
+    EXPECT_TRUE(stmt.getColumn(1).isNull());
+}
+
+TEST_F(TdDayLoadTest, RebuildRestoresSessionDimensionForKeyedByBothSessions) {
+    // 第二段：重建后的映射**真的带会话维度**。
+    // 两会话的委托行同 order_ref、不同 (front_id, session_id)、不同 order_id —— 正是
+    // #803 item26 的落库形状（会话 {1,1234} 与重连后的 {1,5678} 各自复用 order_ref 3）。
+    // 单键实现下第二次 insert 覆盖第一次：`size()` 变 1，且会话 A 只能查到会话 B 的 order_id。
+    OrderRecord session_a{};
+    std::strcpy(session_a.base.account_id, "acc1");
+    std::strcpy(session_a.base.strategy_id, "strat1");
+    std::strcpy(session_a.base.instrument_id, "IF2506");
+    std::strcpy(session_a.base.exchange_id, "CFFEX");
+    session_a.base.order_id = 1;
+    session_a.base.direction = DZ_DIRECTION_LONG;
+    session_a.base.status = DZ_ORDER_NOT_TRADED;
+    session_a.base.volume = 1;
+    session_a.base.date = 20260901;
+    session_a.base.seq = 10;
+    std::strcpy(session_a.trading_day, "20260901");
+    std::strcpy(session_a.order_ref, "000000000003");
+    std::strcpy(session_a.external_order_id, "    004114");
+    session_a.front_id = 1;
+    session_a.session_id = 1234;
+
+    OrderRecord session_b = session_a;
+    session_b.base.order_id = 4;
+    session_b.base.seq = 11;
+    std::strcpy(session_b.external_order_id, "    004121");
+    session_b.front_id = 1;
+    session_b.session_id = 5678;  // 同一 FrontID、新 SessionID：重连的典型形状
+
+    std::vector<OrderRecord> rows{session_a, session_b};
+    OrderRefMap map;
+    rebuild_order_mappings(map, rows);
+
+    const DzOrderId* from_a = map.find_by_order_ref(
+        OrderRefMap::SessionKey{.front_id = 1, .session_id = 1234}, "000000000003");
+    ASSERT_NE(from_a, nullptr) << "session A's row must be rebuilt under its own session key";
+    EXPECT_EQ(*from_a, 1) << "a single-key map returns 4 here (last write wins)";
+    const DzOrderId* from_b = map.find_by_order_ref(
+        OrderRefMap::SessionKey{.front_id = 1, .session_id = 5678}, "000000000003");
+    ASSERT_NE(from_b, nullptr) << "session B's row must be reachable on its own";
+    EXPECT_EQ(*from_b, 4);
+    EXPECT_EQ(map.size(), 2u) << "two (session, OrderRef) pairs collapse into 1 without the key";
+
+    // 会话两维都报 0 的早期回报（柜台未填）：精确档未命中 → 回落到会话未知档。
+    // 上面两行都带了会话坐标，因此这里必须查不到 —— 判据是「这条 ref 在未知档登记过没有」，
+    // 不是「这条 ref 认不认识」（旧的单键实现下这里会命中，等于会话维度没起作用）。
+    EXPECT_EQ(map.find_by_order_ref("000000000003"), nullptr)
+        << "rows with a real session must not leak into the session-unknown bucket";
+}
+
+TEST_F(TdDayLoadTest, LegacyRowsRebuildIntoUnknownSessionAndStayReachableByFallback) {
+    // 第三段：#553 非回归。历史行没有 front_id / session_id → 两维为 0 = 会话未知档，
+    // 而「会话未知档」在查询里是**精确档之后的回退**，所以带真实会话坐标的回报仍能命中它。
+    // 这条能力是 #810 必须在收口后保住的：集群重启后 CTP 重放的是上一会话的委托，回放的
+    // `FrontID`/`SessionID` 未必等于装载出来的行（装载行本就无会话坐标可用）。
+    OrderRecord legacy{};
+    std::strcpy(legacy.base.account_id, "acc1");
+    std::strcpy(legacy.base.strategy_id, "strat1");
+    std::strcpy(legacy.base.instrument_id, "IF2506");
+    std::strcpy(legacy.base.exchange_id, "CFFEX");
+    legacy.base.order_id = 601;
+    legacy.base.direction = DZ_DIRECTION_LONG;
+    legacy.base.status = DZ_ORDER_NOT_TRADED;
+    legacy.base.volume = 1;
+    legacy.base.date = 20260901;
+    legacy.base.seq = 10;
+    std::strcpy(legacy.trading_day, "20260901");
+    std::strcpy(legacy.order_ref, "000000000601");
+    std::strcpy(legacy.external_order_id, "    900601");
+    // front_id / session_id 保持零初始化（= 历史行的落库形状）。
+
+    std::vector<OrderRecord> rows{legacy};
+    OrderRefMap map;
+    rebuild_order_mappings(map, rows);
+
+    const DzOrderId* unknown = map.find_by_order_ref("000000000601");
+    ASSERT_NE(unknown, nullptr) << "a legacy row still enters the session-unknown bucket";
+    EXPECT_EQ(*unknown, 601);
+    // 带**真实会话坐标**的回报（7/42 与历史行毫无关系）经回退仍命中 —— 单键实现也命中，
+    // 因此这条断言的作用是「改带会话维度后没有把 #553 的兜底断掉」，是回归保护不是新能力。
+    const DzOrderId* by_fallback = map.find_by_order_ref(
+        OrderRefMap::SessionKey{.front_id = 7, .session_id = 42}, "000000000601");
+    ASSERT_NE(by_fallback, nullptr)
+        << "the unknown-session bucket must remain a fallback for real-session reports (#553)";
+    EXPECT_EQ(*by_fallback, 601);
+    EXPECT_EQ(map.size(), 1u) << "one legacy row = one entry in the unknown-session bucket";
 }
 
 // ============================================================================

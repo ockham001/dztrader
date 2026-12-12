@@ -120,6 +120,10 @@ JSON ext 帧（字段定义见 `libs/platform/include/dztrader/platform/td_batch
   前端撤单 / 改价入口不得按来源设限（契约 rest §2.9.13 / webui-ws §5）。
 - **实现注记**：定位信息怎么登记、重连后为什么仍有效、td 进程重启后从哪里重建，都属进程内
   实现，见 `docs/components/dztd_ctp.md`「交易委托与回报」与「登录日装载（重放基准）」。
+  其中 `OrderRef` → `order_id` 的映射键带柜台会话维度 `(FrontID, SessionID)`（#810）：这是
+  CTP 对 `OrderRef` 的唯一性作用域，也是「同账户重登 / 两套栈并存时同号委托不互相覆盖」的
+  前提；它与上面「方式 B 的会话三元组」是两件事——三元组用于**撤单定位**，会话维度用于**委托
+  身份区分**。
 - **撤单结果**不产生独立确认帧：由既有 `ORDER_REPORT` 体现——正常是状态转 `CANCELLED`；若撤单在途时该单被成交吃掉则落成 `ALL_TRADED`；也可能转成终态 `PartTradedCancelled`（部分成交后撤销）。这些都表示已无未成交余量（状态取值见契约 rest §2.9.3；前端收口判据见契约 webui-ws §5 第 18 条），见下一节。
 
 ## 批量撤单（`DZ_FRAME_TD_BATCH_CANCEL_REQ` / `_RSP`）

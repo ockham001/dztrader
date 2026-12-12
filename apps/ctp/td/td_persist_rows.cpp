@@ -35,6 +35,15 @@ std::string build_order_ext(const OrderRecord& r) {
     if (r.error_msg[0] != '\0') {
         ext[kOrderExtErrorMessage] = std::string(r.error_msg);
     }
+    // #810: 主 leg 的柜台会话坐标。CTP 的 OrderRef 唯一性作用域是 (FrontID, SessionID)，
+    // 映射键必须带这两维才能让「同 OrderRef、不同会话」两笔委托互不覆盖；重启后映射只能
+    // 从这里恢复会话维度。0 = 未记录（历史行 / 柜台未填）→ 不写键，读端取 0 即「会话未知」。
+    if (r.front_id != 0) {
+        ext[kOrderLegExtFrontId] = r.front_id;
+    }
+    if (r.session_id != 0) {
+        ext[kOrderLegExtSessionId] = r.session_id;
+    }
     // #580: 父单语义与 leg 真实开平不同时（仅 AUTO 父单）才写这条。显式标志两者相同，
     // 多写一个键是纯冗余——未写（= 0 = AUTO 哨兵）时读端回落到 base.position_effect。
     if (r.leg_position_effect != DZ_POSITION_EFFECT_AUTO) {
@@ -68,6 +77,13 @@ std::string build_order_ext(const OrderRecord& r) {
             }
             if (leg.update_time != 0) {
                 item[kOrderLegExtUpdateTime] = leg.update_time;
+            }
+            // #810: 该 leg 自己的会话坐标（0 = 未记录，不写键）。
+            if (leg.front_id != 0) {
+                item[kOrderLegExtFrontId] = leg.front_id;
+            }
+            if (leg.session_id != 0) {
+                item[kOrderLegExtSessionId] = leg.session_id;
             }
             legs.push_back(std::move(item));
         }

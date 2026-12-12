@@ -546,6 +546,27 @@ TEST(ToOrderRecordTest, EmptyTimesFallBackToZero) {
     EXPECT_EQ(r.update_time, 0);
 }
 
+TEST(ToOrderRecordTest, SessionCoordinatesCopiedForPersistence) {
+    // #810: 柜台会话坐标必须随委托行落库，否则重启后 `OrderRefMap` 的会话维度无处恢复 ——
+    // 重建出来的映射退回单键，跨会话同号立刻互相覆盖（重放时吞单 / order_sys_id 错配）。
+    // 这条钉的是**源头**：`to_order_record` 不拷 `FrontID`/`SessionID` 就等于会话维度根本没进
+    // 持久化链路，而且下游（`build_order_ext` / `fill_order_ext`）再正确也无从补救 ——
+    // 它们各自的用例都只喂手写字段，抓不到这一处漏拷。
+    auto of = make_order_field();
+    of.FrontID = 1;
+    of.SessionID = 5678;
+
+    auto r = to_order_record(of, "acc1", kTradingDay);
+    EXPECT_EQ(r.front_id, 1) << "a report's FrontID must reach the persisted record";
+    EXPECT_EQ(r.session_id, 5678) << "a report's SessionID must reach the persisted record";
+
+    // 柜台早期回报可能两维皆 0（未填）：原样落 0 = 「会话未知」档，不得被编造成某个会话。
+    auto of_zero = make_order_field();
+    auto r_zero = to_order_record(of_zero, "acc1", kTradingDay);
+    EXPECT_EQ(r_zero.front_id, 0);
+    EXPECT_EQ(r_zero.session_id, 0);
+}
+
 TEST(ToOrderRecordTest, SellCloseTodayMapping) {
     auto of = make_order_field();
     of.Direction = THOST_FTDC_D_Sell;

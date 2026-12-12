@@ -114,17 +114,81 @@ std::string normalize_order_ref(const std::string& order_ref) {
     }
 }
 
+const DzOrderId* OrderRefMap::resolve_by_order_ref(const SessionKey& session,
+                                                   const std::string& order_ref) const {
+    const std::string key_ref = normalize_order_ref(order_ref);
+    // ① 精确会话键优先。跨会话复用同一 OrderRef 时，本会话的条目必须压过任何别的会话 ——
+    //    这是 #810 的核心：后写不再覆盖先写，两个会话各查各的。
+    auto it = ref_to_id_.find(RefKey{session.front_id, session.session_id, key_ref});
+    if (it != ref_to_id_.end()) {
+        return &it->second;
+    }
+    // ② 回退到「会话未知」档：登录日装载从库里重建的旧单没有会话坐标（历史行 / 单值键路径），
+    //    重启后 CTP 重放这些委托只能靠它命中旧 order_id（#553 能力，不得退化）。
+    //    **顺序不能反过来**——未知档先命中会让新会话的同号委托被旧单抢走，正是本票要消的错。
+    it = ref_to_id_.find(RefKey{0, 0, key_ref});
+    if (it != ref_to_id_.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+const DzOrderId* OrderRefMap::find_by_order_ref(const SessionKey& session,
+                                                const std::string& order_ref) const {
+    return resolve_by_order_ref(session, order_ref);
+}
+
 const DzOrderId* OrderRefMap::find_by_order_ref(const std::string& order_ref) const {
-    auto it = ref_to_id_.find(normalize_order_ref(order_ref));
-    return (it != ref_to_id_.end()) ? &it->second : nullptr;
+    // 没有会话坐标的调用方（历史路径 / 测试）：只能查会话未知档，精确档无从谈起。
+    return resolve_by_order_ref(unknown_session(), order_ref);
+}
+
+void OrderRefMap::insert_by_order_ref(const SessionKey& session,
+                                      const std::string& order_ref,
+                                      DzOrderId order_id) {
+    ref_to_id_[RefKey{session.front_id, session.session_id, normalize_order_ref(order_ref)}] =
+        order_id;
 }
 
 void OrderRefMap::insert_by_order_ref(const std::string& order_ref, DzOrderId order_id) {
-    ref_to_id_[normalize_order_ref(order_ref)] = order_id;
+    // 会话未知档：登录日装载从库里重建、以及没有会话坐标的历史登记路径。
+    insert_by_order_ref(unknown_session(), order_ref, order_id);
 }
 
-void OrderRefMap::erase_by_order_ref(const std::string& order_ref) {
-    ref_to_id_.erase(normalize_order_ref(order_ref));
+void OrderRefMap::erase_by_order_ref(const SessionKey& session, const std::string& order_ref) {
+    ref_to_id_.erase(RefKey{session.front_id, session.session_id, normalize_order_ref(order_ref)});
+}
+
+void OrderRefMap::insert_order_sys_id(const std::string& order_sys_id, DzOrderId order_id) {
+    // 空串不登记：柜台还没给编号时「空」不是身份，登记进去会让所有未回报的 leg 抢同一个键。
+    if (order_sys_id.empty()) {
+        return;
+    }
+    sys_id_to_id_[order_sys_id] = order_id;
+}
+
+const DzOrderId* OrderRefMap::find_by_order_sys_id(const std::string& order_sys_id) const {
+    if (order_sys_id.empty()) {
+        return nullptr;
+    }
+    const auto it = sys_id_to_id_.find(order_sys_id);
+    return (it != sys_id_to_id_.end()) ? &it->second : nullptr;
+}
+
+const DzOrderId* OrderRefMap::find_by_order_ref_unique(const std::string& order_ref) const {
+    const std::string key_ref = normalize_order_ref(order_ref);
+    const DzOrderId* found = nullptr;
+    for (const auto& [key, id] : ref_to_id_) {
+        if (key.order_ref != key_ref) {
+            continue;
+        }
+        if (found != nullptr && *found != id) {
+            // 两会话各有一个不同的 order_id：没有会话维度就分不开，**不猜**。
+            return nullptr;
+        }
+        found = &id;
+    }
+    return found;
 }
 
 const std::vector<CancelContext>* OrderRefMap::find_cancel_contexts(DzOrderId order_id) const {
@@ -227,6 +291,7 @@ void OrderRefMap::erase_parent_effect(DzOrderId order_id) { id_to_parent_effect_
 
 void OrderRefMap::clear() noexcept {
     ref_to_id_.clear();
+    sys_id_to_id_.clear();
     id_to_ctx_.clear();
     id_to_strategy_.clear();
     id_to_parent_effect_.clear();

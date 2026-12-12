@@ -350,10 +350,18 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
     // 坐标同时写进下面的 `parent.row.legs` 数组（#583），单值键只表达主 leg。
     parent.row.order_ref[0] = '\0';
     parent.row.external_order_id[0] = '\0';
+    // #810: 主 leg 的会话坐标同层落盘 —— 单 leg 父单不写 `ext.legs` 数组，会话维度只能靠
+    // 这一对恢复；重启后 `OrderRefMap` 的键要有它才能分辨「同 OrderRef、不同会话」。
+    parent.row.front_id = 0;
+    parent.row.session_id = 0;
     for (const LegSlot& slot : parent.legs) {
         if (slot.has_report) {
             copy_into(parent.row.order_ref, std::string(slot.report.order_ref));
             copy_into(parent.row.external_order_id, std::string(slot.report.external_order_id));
+            // 回报自带 (FrontID, SessionID)；柜台早期回报可能为 0（= 会话未知），
+            // 此时保持 0，读端按「会话未知档」处理。
+            parent.row.front_id = slot.report.front_id;
+            parent.row.session_id = slot.report.session_id;
             break;
         }
     }
@@ -424,6 +432,9 @@ void ReportFilter::refresh_parent_aggregate(ParentEntry& parent) {
             leg.time = slot.report.base.time;
             leg.insert_time = slot.report.insert_time;
             leg.update_time = slot.report.update_time;
+            // #810: 该 leg 的柜台会话坐标（重启后映射键的会话维度来源）。
+            leg.front_id = slot.report.front_id;
+            leg.session_id = slot.report.session_id;
         } else {
             // 计划中但尚未回报：落 `SUBMITTING` + 计划量 —— 重启后它同样要占冻结、可撤
             // （方式 B 需要会话三元组；重启后三元组失效，但 CTP 重放很快会补上回报）。
