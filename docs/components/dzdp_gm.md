@@ -557,9 +557,10 @@ CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
 | `POST …/batches/{id}/commit` | `dzdp_gm commit --batch-id N --market-version <preview.market_version>` | `summary` / `committed_at` / `idempotent` |
 | `POST …/batches/{id}/cancel` | `dzdp_gm discard --batch-id N` | `status` / `discarded_rows` / `idempotent` |
 | 后台 / 启动期回收 | `dzdp_gm gc [--dry-run] [--batch-id N]` | `scanned` / `recycled` / `reconciled` |
-| `GET …/batches/{id}`（预览 / 重算） | **不 spawn**：dzweb 用 `plan_instrument_import()` + `market_version_token()` 自己算（《帧契约：rest》§2.12.3 的「每次读取重算」） | — |
+| `GET …/batches/{id}`（预览 / 重算） | **预览不 spawn**：dzweb 用 `plan_instrument_import()` + `market_version_token()` 自己算（《帧契约：rest》§2.12.3 的「每次读取重算」）；仅「结果未确认」批次核对时 spawn `gc`（见下） | — |
 
-退出码 → REST 状态（#821 的唯一映射依据；不解析 stderr 文本）：
+退出码 → REST 状态（#821 的唯一映射依据；**机器判别的码表**在
+`libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`，本表是人读映射）。实现不解析 stdout 的结论文本；唯一读 stderr 的地方是从 `reason=` 提取 503 原因码（exit 11 / 16 把多种库不可用原因合并成一个码）：
 
 | exit | 语义 | REST 映射 |
 |---|---|---|
@@ -574,7 +575,6 @@ CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
 | 17 | 提交明确回滚 | 500 `commit_rolled_back` |
 | 18 | 提交结果未确认 | 504 `commit_unconfirmed`（非超时的不可判形态按《帧契约：rest》§2.12.4 也可回 500） |
 | 19 | 取消结果未确认 | 500 `discard_failed` |
-| 1 | 未分类 | 500 |
 
 **`committing` 收敛归 gc**：子进程超时 / 异常退出 / 结果不可判时批次停在 `committing`，由
 `dzdp_gm gc` 重算 plan 后收敛（§8.11）。#821 的读详情路径**不复制**这套三分判定：对
@@ -583,11 +583,12 @@ CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
 只有 `gc_command.cpp` 一份实现。
 
 **运行期细节（#821 实测）**：dzweb 用 #816 的 `ProcessRunner` 跑子进程，**取数 runner 超时
-10 分钟**（大于 CLI 自己的 300 s 本地看门狗，超时先由 CLI 归类并写批次 `failed`）；控制类命令
-（commit / discard / gc 核对）runner 超时 2 分钟。`dzdp_gm` 可执行文件在 dzweb 同级的
-`dzdp_gm/` 子目录（GM SDK 伴生库必须一进程一目录）；创建批次前做一次存在性预检，失败回 502
-`provider_spawn_failed` 且批次行已置 `failed` 供追溯。提交成功经既有 `notify_ui` 通道推一条
-汇总通知（各计数 + 拒绝原因分类，不新增帧 / 不建表）。
+10 分钟**（大于 CLI 自己的 300 s 本地看门狗——CLI 看门狗到点直接 `_Exit(10)`、**不写库**，批次停在
+`fetching`；dzweb 在完成回调里按退出码 10 归类为 `provider_unreachable` 并置 `failed`）；commit /
+discard 的 runner 超时 2 分钟，读详情时的 gc 核对 1 分钟。`dzdp_gm` 可执行文件在 dzweb 同级的
+`dzdp_gm/` 子目录（GM SDK 伴生库必须一进程一目录）；**先落批次头、再做可执行文件存在性预检**，
+预检失败回 502 `provider_spawn_failed` 且批次行置 `failed` 供追溯。提交成功经既有 `notify_ui`
+通道推一条汇总通知（各计数 + 拒绝原因分类，不新增帧 / 不建表）。
 
 **已知缺口**：gc 对「已应用但未收尾」的批次收敛为 `committed` 时，`summary` 由重算 plan
 **重建**（`insert=0` / `fill=0` / `unchanged=N`），不是原始 apply 的计数；#821 展示 summary 时

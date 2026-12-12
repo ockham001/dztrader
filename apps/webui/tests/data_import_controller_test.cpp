@@ -20,7 +20,6 @@
 
 #include "data_import_controller.h"
 #include "data_import_service.h"
-#include "data_import_store.h"
 #include "db_init.h"
 #include "repository.h"
 #include "td_market_db_fixture.h"
@@ -197,7 +196,8 @@ protected:
 
     /// 按当前 fixture 路径重建服务与控制器（改 `provider_executable_` 等装配参数后调用）。
     /// 路径提供者是读取 fixture 成员的 lambda，因此改库路径不必重建。
-    void rebuild_service() {
+    /// 服务装配参数（「runner 已停止」等用例要用不同提交器重建服务，参数只在这里一份）。
+    DataImportServiceOptions service_options() {
         DataImportServiceOptions options;
         options.platform_db_path = [this]() { return platform_db_path_; };
         options.market_db_path = [this]() { return market_db_path_; };
@@ -206,7 +206,11 @@ protected:
         options.notifier = [this](const nlohmann::json& payload) {
             notifications_.push_back(payload);
         };
-        service_ = std::make_shared<DataImportService>(std::move(options), runner_.submitter());
+        return options;
+    }
+
+    void rebuild_service() {
+        service_ = std::make_shared<DataImportService>(service_options(), runner_.submitter());
         ctrl_ = std::make_shared<DataImportCtrl>(repo_, service_);
     }
 
@@ -741,6 +745,10 @@ TEST_F(DataImportCtrlTest, CreateBatchRejectsInvalidValues) {
     nlohmann::json unknown_provider = base_create_body();
     unknown_provider["provider"] = "unknown";
     requests.push_back(unknown_provider);
+    // 空串 provider 也是「不在允许集」，与 kind / mode 的空串口径一致（§2.12.2 第二行 400）。
+    nlohmann::json empty_provider = base_create_body();
+    empty_provider["provider"] = "";
+    requests.push_back(empty_provider);
     nlohmann::json unknown_class = base_create_body();
     unknown_class["product_classes"] = nlohmann::json::array({"bonds"});
     requests.push_back(unknown_class);
@@ -1457,18 +1465,19 @@ TEST_F(DataImportCtrlTest, CancelIsIdempotentForDiscardedAndAbandoned) {
         const std::int64_t batch_id = insert_batch(status);
         ASSERT_GT(batch_id, 0);
         runner_.invocations.clear();
-        runner_.handler = [batch_id](const ImportCommandSpec&) {
+        // CLI 对终态批次幂等清理后透传**原状态**（discarded 仍 discarded、abandoned 仍
+        // abandoned）；响应体不得被硬编码成 discarded。
+        runner_.handler = [batch_id, status](const ImportCommandSpec&) {
             return FakeCommandRunner::completed(
                 marketstore::kImportExitOk,
-                nlohmann::json{
-                    {"batch_id", batch_id}, {"status", "discarded"}, {"discarded_rows", 0}}
+                nlohmann::json{{"batch_id", batch_id}, {"status", status}, {"discarded_rows", 0}}
                     .dump());
         };
         const drogon::HttpResponsePtr response = post_cancel(std::to_string(batch_id));
         ASSERT_NE(response, nullptr);
         EXPECT_EQ(response->getStatusCode(), drogon::k200OK);
         const nlohmann::json body = body_of(response);
-        EXPECT_EQ(body.value("status", ""), "discarded");
+        EXPECT_EQ(body.value("status", ""), status);
         EXPECT_EQ(body.value("discarded_rows", -1), 0);
         EXPECT_EQ(runner_.invocations.size(), 1U);
     }
@@ -1551,6 +1560,148 @@ TEST_F(DataImportCtrlTest, CancelMapsCliFailureOutcomes) {
 // ======================================================================
 // 装配缺失（服务未注入）
 // ======================================================================
+
+TEST_F(DataImportCtrlTest, UnconfirmedCommitIsRecordedAndNextDetailReconciles) {
+    // 契约 §2.12.3：「结果未确认时 batch.failure 也会有值」；§2.12.4：dzweb 在下一次读取
+    // 批次详情时核对结果。子进程超时（CLI 没来得及写失败分类）时 dzweb 必须补记
+    // `commit_unconfirmed`，否则读详情不会触发 gc 核对、批次卡在 committing 且无恢复路径。
+    const ReadyBatch batch = prepare_ready_batch();
+    ASSERT_GT(batch.batch_id, 0);
+    const std::int64_t batch_id = batch.batch_id;
+    runner_.handler = [this, batch_id](const ImportCommandSpec& spec) {
+        if (spec.argv.size() > 1 && spec.argv[1] == "commit") {
+            // 模拟 CLI 已把批次推进到 committing 后在 apply 期间被杀（来不及写 failure）。
+            EXPECT_TRUE(set_batch_status(batch_id, "committing"));
+            return FakeCommandRunner::timed_out();
+        }
+        if (spec.argv.size() > 1 && spec.argv[1] == "gc") {
+            EXPECT_TRUE(mark_batch_committed(batch_id, summary_counts(3, 0, 0, 0)));
+            return FakeCommandRunner::completed(marketstore::kImportExitOk, "");
+        }
+        return FakeCommandRunner::completed(marketstore::kImportExitOk, "");
+    };
+
+    const drogon::HttpResponsePtr response = commit_batch(batch);
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->getStatusCode(), drogon::k504GatewayTimeout);
+    EXPECT_EQ(body_of(response).value("code", ""), "commit_unconfirmed");
+
+    // 下一次读详情：dzweb 应看到补记的 failure 并用 gc 核对 → 收敛为 committed。
+    runner_.invocations.clear();
+    const drogon::HttpResponsePtr detail = get_detail(std::to_string(batch_id));
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->getStatusCode(), drogon::k200OK);
+    ASSERT_EQ(runner_.invocations.size(), 1U);
+    ASSERT_GE(runner_.invocations[0].spec.argv.size(), 2U);
+    EXPECT_EQ(runner_.invocations[0].spec.argv[1], "gc");
+    EXPECT_TRUE(
+        has_argv_option(runner_.invocations[0].spec.argv, "--committing-stale-seconds", "0"));
+    EXPECT_EQ(body_of(detail)["batch"].value("status", ""), "committed");
+}
+
+TEST_F(DataImportCtrlTest, FetchFailureExitCodesAreClassifiedOnBatch) {
+    // 契约 §2.12.3 的 fetch 侧失败分类：子进程退出码 → batch.failure.code（取数失败路径
+    // 由 dzweb 在 completion 里补记；成功路径由 CLI 自己写 ready）。
+    struct FailureCase {
+        int exit_code;
+        const char* code;
+        bool retryable;
+    };
+    const FailureCase cases[] = {
+        {marketstore::kImportExitInvalidCredentials, "invalid_credentials", false},
+        {marketstore::kImportExitNoDataPermission, "no_data_permission", false},
+        {marketstore::kImportExitScopeExceeded, "scope_exceeded", false},
+        {marketstore::kImportExitProviderTransient, "rate_limited", true},
+        {marketstore::kImportExitProviderError, "provider_error", false},
+        {marketstore::kImportExitTimeout, "provider_unreachable", false},
+        {marketstore::kImportExitInternal, "internal_error", false},
+    };
+    for (const FailureCase& expected : cases) {
+        SCOPED_TRACE(expected.code);
+        runner_.handler = [expected](const ImportCommandSpec&) {
+            return FakeCommandRunner::completed(expected.exit_code);
+        };
+        const drogon::HttpResponsePtr created = post_create(base_create_body().dump());
+        ASSERT_NE(created, nullptr);
+        ASSERT_EQ(created->getStatusCode(), drogon::k202Accepted);
+        const std::int64_t batch_id = body_of(created).value("batch_id", -1);
+        ASSERT_GT(batch_id, 0);
+        const drogon::HttpResponsePtr detail = get_detail(std::to_string(batch_id));
+        ASSERT_NE(detail, nullptr);
+        ASSERT_EQ(detail->getStatusCode(), drogon::k200OK);
+        const nlohmann::json body = body_of(detail);
+        EXPECT_EQ(body["batch"].value("status", ""), "failed");
+        ASSERT_TRUE(body["batch"]["failure"].is_object()) << body.dump();
+        EXPECT_EQ(body["batch"]["failure"].value("code", ""), expected.code);
+        EXPECT_EQ(body["batch"]["failure"].value("retryable", !expected.retryable),
+                  expected.retryable);
+    }
+    // 运行器超时（子进程被终止、没有退出码）同样要留下可追溯分类。
+    runner_.handler = [](const ImportCommandSpec&) { return FakeCommandRunner::timed_out(); };
+    const drogon::HttpResponsePtr created = post_create(base_create_body().dump());
+    ASSERT_NE(created, nullptr);
+    ASSERT_EQ(created->getStatusCode(), drogon::k202Accepted);
+    const std::int64_t batch_id = body_of(created).value("batch_id", -1);
+    const drogon::HttpResponsePtr detail = get_detail(std::to_string(batch_id));
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(body_of(detail)["batch"].value("status", ""), "failed");
+    EXPECT_EQ(body_of(detail)["batch"]["failure"].value("code", ""), "internal_error");
+}
+
+TEST_F(DataImportCtrlTest, RunnerStoppedFailsDeterministically) {
+    // ProcessRunner 已停止（关停窗口）：命令不会被提交，必须按「未发生 / 未确认」的确定形态
+    // 回落，不得静默成功（create → 502 且批次行置 failed；commit → 500 unconfirmed；
+    // cancel → 500 discard_failed）。
+    auto stopped_service = std::make_shared<DataImportService>(
+        service_options(),
+        [](ImportCommandSpec, ImportCommandCompletion) { return std::uint64_t{0}; });
+    DataImportCtrl stopped_ctrl(repo_, stopped_service);
+
+    auto invoke_create = [this, &stopped_ctrl](const std::string& body) {
+        drogon::HttpResponsePtr captured;
+        stopped_ctrl.post_create_batch(
+            make_request(drogon::Post, "/api/data-import/batches", body, std::string("admin")),
+            [&captured](const drogon::HttpResponsePtr& response) { captured = response; });
+        return captured;
+    };
+    const drogon::HttpResponsePtr created = invoke_create(base_create_body().dump());
+    ASSERT_NE(created, nullptr);
+    EXPECT_EQ(created->getStatusCode(), drogon::k502BadGateway);
+    EXPECT_EQ(body_of(created).value("code", ""), "provider_spawn_failed");
+    // 批次行已落库并置 failed（可追溯，不依赖响应体里的 batch_id）。
+    const drogon::HttpResponsePtr list = get_list();
+    ASSERT_NE(list, nullptr);
+    ASSERT_EQ(list->getStatusCode(), drogon::k200OK);
+    ASSERT_GE(body_of(list)["batches"].size(), 1U);
+    EXPECT_EQ(body_of(list)["batches"][0].value("status", ""), "failed");
+
+    // commit：runner 停 → 无退出码的不可判形态 → 500 commit_unconfirmed（没说成功）。
+    const ReadyBatch batch = prepare_ready_batch();
+    drogon::HttpResponsePtr commit_captured;
+    stopped_ctrl.post_commit(
+        make_request(
+            drogon::Post, "/api/data-import/batches/" + std::to_string(batch.batch_id) + "/commit",
+            nlohmann::json{{"market_version", batch.market_version}}.dump(), std::string("admin")),
+        [&commit_captured](const drogon::HttpResponsePtr& response) { commit_captured = response; },
+        std::to_string(batch.batch_id));
+    ASSERT_NE(commit_captured, nullptr);
+    EXPECT_EQ(commit_captured->getStatusCode(), drogon::k500InternalServerError);
+    EXPECT_EQ(body_of(commit_captured).value("code", ""), "commit_unconfirmed");
+
+    // cancel：runner 停 → 暂存是否清干净未知 → 500 discard_failed。
+    const ReadyBatch cancel_batch = prepare_ready_batch("MA602");
+    drogon::HttpResponsePtr cancel_captured;
+    stopped_ctrl.post_cancel(
+        make_request(
+            drogon::Post,
+            "/api/data-import/batches/" + std::to_string(cancel_batch.batch_id) + "/cancel", {},
+            std::string("admin")),
+        [&cancel_captured](const drogon::HttpResponsePtr& response) { cancel_captured = response; },
+        std::to_string(cancel_batch.batch_id));
+    ASSERT_NE(cancel_captured, nullptr);
+    EXPECT_EQ(cancel_captured->getStatusCode(), drogon::k500InternalServerError);
+    EXPECT_EQ(body_of(cancel_captured).value("code", ""), "discard_failed");
+}
 
 TEST_F(DataImportCtrlTest, EndpointsReturn500WhenServiceNotWired) {
     // 契约未覆盖的装配错误：服务未注入是服务端错误（500），不得降级成成功。

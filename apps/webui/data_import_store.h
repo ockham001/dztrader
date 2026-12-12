@@ -12,7 +12,7 @@
  * 必须是 dzweb 的动作——它要先落批次头（`status=fetching`）再 spawn 取数子进程，且
  * 子进程启动失败时批次行必须已经存在可供追溯（契约 §2.12.2 的 `provider_spawn_failed`）。
  * CLI 侧另有一份 `StagingStore`（`apps/dp/gm/`）：那是「纯命令行闭环」需要的能力
- * （#820 的 fetch / commit / discard / gc 不经过 Web 也能跑）。两侧共享的是**表声明**
+ * （#819 的 fetch、#820 的 commit / discard / gc 不经过 Web 也能跑）。两侧共享的是**表声明**
  * （`libs/marketstore/import_staging_schema.h`）与**状态/失败词表**
  * （`libs/marketstore/import_batch_state.h`），本类只做 REST 层需要的子集：
  * 建批次 / 读批次（单个与列表）/ 标记失败 / 读暂存行。
@@ -40,28 +40,19 @@
 
 #include <nlohmann/json.hpp>
 
+#include <dztrader/marketstore/import_staging_schema.h>
 #include <dztrader/marketstore/instrument_import.h>
 
 namespace dztrader::webui {
 
-/// dzweb 写 `platform.db` 的等锁档（与 `dztrader::dp::gm` 的 CLI 写档同值；ADR 0073 决策 2）。
+/// dzweb 写 `platform.db` 的等锁档（15 s 写者档；ADR 0073 决策 2）。repo 内另有
+/// `apps/dp/gm/batch_options.h` / `apps/webui/data_browser_delete.h` 的同值常量（各自写者档），
+/// 本票不把它们跨端收敛（语义分属不同写者，收敛收益低）。
 inline constexpr int kImportStoreBusyTimeoutMs = 15000;
 
-/// 导入批次头一行（`platform.db` 的 `data_import_batches`；契约 §2.12.3 的 `batch` 子集）。
-///
-/// 时间与 JSON 列保持库里的原始文本：格式化 / 解析归端点层（本类只做存取，不解释内容）。
-struct ImportBatchRow {
-    std::int64_t batch_id = 0;
-    std::string provider;
-    std::string status;
-    std::string mode;
-    std::string request_json;  ///< 创建时的请求参数（契约 §2.12.2 形状）
-    std::string summary_json;  ///< 空 = NULL（只有 committed 有值）
-    std::string failure_json;  ///< 空 = NULL（失败分类，见契约 §2.12.3）
-    std::string created_at;
-    std::string updated_at;
-    std::string committed_at;  ///< 空 = NULL
-};
+/// 导入批次头行：语义定义在存储层（`marketstore::ImportBatchRow`，与表声明同源，#821 收敛），
+/// 本层只保留既有类型名。
+using ImportBatchRow = marketstore::ImportBatchRow;
 
 /// `platform.db` 不可用分类 → 契约 §2.12.2 / §2.12.3 的 503 `reason` 词表。
 enum class ImportStoreStatus : std::uint8_t {
@@ -141,6 +132,18 @@ public:
     /// @param failure 契约 §2.12.3 的 `batch.failure` 形状（JSON 落 `failure_json` 列）
     [[nodiscard]] ImportMarkFailedOutcome mark_failed(std::int64_t batch_id,
                                                       const nlohmann::json& failure) const;
+
+    /// 提交**结果未确认**：条件更新 `WHERE status = committing`，只写 `failure_json` +
+    /// `updated_at`（状态不变，仍是 `committing`）。
+    ///
+    /// dzweb 在子进程超时 / 无退出码 / 退出码不可判（CLI 没来得及写失败分类）时用它补记
+    /// `failure.code=commit_unconfirmed`：契约 §2.12.4 要求这种情况下「下一次读取批次详情或
+    /// 执行 gc 时核对结果」，而 dzweb 的读详情核对只在能看到该失败码时触发（§2.12.3
+    /// `batch.failure`「结果未确认时也会有值」）。
+    ///
+    /// @return `changed == false` = 状态已不是 `committing`（CLI 已自行收敛），不是异常
+    [[nodiscard]] ImportMarkFailedOutcome mark_unconfirmed(std::int64_t batch_id,
+                                                           const nlohmann::json& failure) const;
 
     /// 读一个批次的全部暂存行（列映射由 `marketstore::load_import_staging_rows()` 单源提供）。
     [[nodiscard]] ImportStagingRowsOutcome load_staging_rows(std::int64_t batch_id) const;

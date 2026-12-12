@@ -46,10 +46,13 @@
 
 #include <nlohmann/json.hpp>
 
+namespace dztrader::marketstore {
+struct ImportBatchRow;
+}  // namespace dztrader::marketstore
+
 namespace dztrader::webui {
 
 class DataImportStore;
-struct ImportBatchRow;
 
 /// 导入批次一组数量上限（契约 §2.12.3：`limit` 默认 20、上限 100，本服务夹取）。
 inline constexpr int kImportBatchListDefaultLimit = 20;
@@ -204,19 +207,23 @@ private:
     void respond_batch_detail(std::int64_t batch_id, Done done, bool allow_reconcile);
 
     /// 由已读到的批次行装配 200 详情（源码：状态机 → 预览）。
-    void respond_detail_row(const ImportBatchRow& batch, Done done);
+    void respond_detail_row(const marketstore::ImportBatchRow& batch, Done done);
 
     /// 取数子进程结束后的收敛（失败分类落库；成功由 CLI 自己写 ready）。
     void on_fetch_finished(std::int64_t batch_id, const ImportCommandOutcome& outcome);
 
     /// 提交子进程结束后的响应映射（三种失败语义的唯一判定处）。
     void finish_commit(std::int64_t batch_id,
+                       std::string provider,
+                       std::string mode,
                        const std::string& operator_name,
                        const ImportCommandOutcome& outcome,
                        Done done);
 
     /// 取消失败 / 成功后的响应映射。
     void finish_cancel(std::int64_t batch_id,
+                       std::string provider,
+                       std::string mode,
                        const std::string& operator_name,
                        const ImportCommandOutcome& outcome,
                        Done done);

@@ -61,24 +61,12 @@
 
 namespace dztrader::dp::gm {
 
-/// 批次头一行（契约 rest §2.12.3 的 `batch` 子集；时间与 JSON 列为原始文本）
-struct ImportBatchRow {
-    std::int64_t batch_id = 0;
-    std::string provider;
-    std::string status;
-    std::string mode;
-    std::string request_json;
-    std::string summary_json;  ///< 空 = NULL
-    std::string failure_json;  ///< 空 = NULL
-    std::string created_at;
-    std::string updated_at;
-    std::string committed_at;  ///< 空 = NULL
-};
+/// 批次头一行：语义定义在存储层（`marketstore::ImportBatchRow`，#821 收敛），CLI 侧只保留
+/// 既有类型名，调用点不变。
+using ImportBatchRow = marketstore::ImportBatchRow;
 
-/// UTC ISO8601 秒级时间戳（`YYYY-MM-DDTHH:MM:SSZ`；批次头时间列的唯一格式）。
-///
-/// 格式化委托 `marketstore::instrument_format_utc_iso8601()`：合约 `updated_at` 与批次头
-/// 时间列必须同一格式，格式串只有那一份实现。
+/// UTC ISO8601 秒级时间戳（委托 `marketstore::import_utc_now_iso8601()`：取时刻 + 格式
+/// 的唯一实现；CLI 侧保留既有名称，调用点不变）。
 [[nodiscard]] std::string utc_now_iso8601();
 
 /// `platform.db` 暂存库连接（RAII；不可拷贝）。

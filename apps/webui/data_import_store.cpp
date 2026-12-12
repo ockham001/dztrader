@@ -6,7 +6,6 @@
 
 #include <sqlite3.h>
 
-#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -15,22 +14,10 @@
 
 #include <dztrader/marketstore/import_batch_state.h>
 #include <dztrader/marketstore/import_staging_schema.h>
-#include <dztrader/marketstore/instruments.h>
 
 namespace dztrader::webui {
 
 namespace {
-
-/// UTC ISO8601 秒级时间戳（批次头时间列的唯一格式）。
-///
-/// 格式化本身复用 `marketstore::instrument_format_utc_iso8601()`（与 CLI 的
-/// `utc_now_iso8601()` 同一个底层实现），本函数只补「取当前时刻」这一步。
-[[nodiscard]] std::string utc_now_iso8601() {
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-    return marketstore::instrument_format_utc_iso8601(static_cast<std::int64_t>(now_ms));
-}
 
 /// SQLite 错误码 → `platform.db` 不可用分类（等锁 → busy，其余 → open_failed）。
 ///
@@ -83,7 +70,7 @@ struct Connection {
     Connection connection;
     if (path.empty() || !std::filesystem::exists(std::filesystem::path(path))) {
         connection.status = ImportStoreStatus::NotFound;
-        connection.error = "platform db not found | path=\"" + path + "\"";
+        connection.error = "platform db not found: " + path;
         return connection;
     }
     sqlite3* db = nullptr;
@@ -100,7 +87,9 @@ struct Connection {
     const std::string mismatch = marketstore::find_import_staging_schema_mismatch(db);
     if (!mismatch.empty()) {
         connection.status = ImportStoreStatus::SchemaMismatch;
-        connection.error = mismatch;
+        // 诊断详情（列名 / 期望值）只留在存储层函数里，日志站点只记 reason 短码——把带
+        // `| k=v` 的详情塞进 `error="..."` 会形成嵌套 k=v（review-checklist §2.6）。
+        connection.error = "import staging schema mismatch";
         sqlite3_close(db);
         return connection;
     }
@@ -134,6 +123,22 @@ struct Connection {
     return row;
 }
 
+/// 批次头的列清单（读取顺序与 {@link marketstore::ImportBatchRow} 成员一一对应；两个
+/// SELECT（单个 / 列表）共用这一份，避免两处列清单漂移）。
+constexpr char kBatchSelectColumns[] =
+    "batch_id, provider, status, mode, request_json, summary_json, failure_json, "
+    "created_at, updated_at, committed_at";
+
+/// 读批次头的 SELECT 语句（`tail` 为 `FROM ...` 之后的部分：单条 `WHERE` 或全表 + `LIMIT`）。
+[[nodiscard]] std::string batch_select_sql(std::string_view tail) {
+    std::string sql = "SELECT ";
+    sql.append(kBatchSelectColumns);
+    sql.push_back(' ');
+    sql.append(tail);
+    sql.push_back(';');
+    return sql;
+}
+
 /// 失败的 staging/写结果统一填充分类与诊断文本。
 template <typename Outcome>
 Outcome failure_outcome(ImportStoreStatus status, const std::string& error) {
@@ -150,15 +155,15 @@ const char* import_store_reason(ImportStoreStatus status) noexcept {
         case ImportStoreStatus::Ok:
             return nullptr;
         case ImportStoreStatus::NotFound:
-            return "not_found";
+            return marketstore::kImportStoreReasonNotFound;
         case ImportStoreStatus::SchemaMismatch:
-            return "schema_mismatch";
+            return marketstore::kImportStoreReasonSchemaMismatch;
         case ImportStoreStatus::OpenFailed:
-            return "open_failed";
+            return marketstore::kImportStoreReasonOpenFailed;
         case ImportStoreStatus::Busy:
-            return "busy";
+            return marketstore::kImportStoreReasonBusy;
     }
-    return "open_failed";
+    return marketstore::kImportStoreReasonOpenFailed;
 }
 
 DataImportStore::DataImportStore(std::function<std::string()> platform_db_path, int busy_timeout_ms)
@@ -187,7 +192,7 @@ ImportCreateBatchOutcome DataImportStore::create_batch(std::string_view provider
     const std::string status_token(marketstore::kImportBatchStatusFetching);
     const std::string mode(mode_token);
     const std::string request_text = request.dump();
-    const std::string now = utc_now_iso8601();
+    const std::string now = marketstore::import_utc_now_iso8601();
     sqlite3_bind_text(stmt, 1, provider.data(), static_cast<int>(provider.size()),
                       SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, status_token.c_str(), -1, SQLITE_TRANSIENT);
@@ -217,11 +222,9 @@ ImportLoadBatchOutcome DataImportStore::load_batch(std::int64_t batch_id) const 
     if (connection.status != ImportStoreStatus::Ok) {
         return failure_outcome<ImportLoadBatchOutcome>(connection.status, connection.error);
     }
-    static constexpr const char* kSelectSql =
-        "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at FROM data_import_batches WHERE batch_id = ?;";
+    const std::string select_sql = batch_select_sql("FROM data_import_batches WHERE batch_id = ?");
     sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(connection.db, kSelectSql, -1, &stmt, nullptr);
+    int rc = sqlite3_prepare_v2(connection.db, select_sql.c_str(), -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
         return failure_outcome<ImportLoadBatchOutcome>(
             classify_sqlite_failure(rc, sqlite3_errmsg(connection.db)),
@@ -249,12 +252,10 @@ ImportListBatchesOutcome DataImportStore::list_batches(int limit) const {
     if (connection.status != ImportStoreStatus::Ok) {
         return failure_outcome<ImportListBatchesOutcome>(connection.status, connection.error);
     }
-    static constexpr const char* kSelectSql =
-        "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at FROM data_import_batches "
-        "ORDER BY batch_id DESC LIMIT ?;";
+    const std::string select_sql =
+        batch_select_sql("FROM data_import_batches ORDER BY batch_id DESC LIMIT ?");
     sqlite3_stmt* stmt = nullptr;
-    int rc = sqlite3_prepare_v2(connection.db, kSelectSql, -1, &stmt, nullptr);
+    int rc = sqlite3_prepare_v2(connection.db, select_sql.c_str(), -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
         return failure_outcome<ImportListBatchesOutcome>(
             classify_sqlite_failure(rc, sqlite3_errmsg(connection.db)),
@@ -294,12 +295,52 @@ ImportMarkFailedOutcome DataImportStore::mark_failed(std::int64_t batch_id,
     const std::string failed_token(marketstore::kImportBatchStatusFailed);
     const std::string fetching_token(marketstore::kImportBatchStatusFetching);
     const std::string failure_text = failure.dump();
-    const std::string now = utc_now_iso8601();
+    const std::string now = marketstore::import_utc_now_iso8601();
     sqlite3_bind_text(stmt, 1, failed_token.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 2, failure_text.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 3, now.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, batch_id);
     sqlite3_bind_text(stmt, 5, fetching_token.c_str(), -1, SQLITE_TRANSIENT);
+    rc = sqlite3_step(stmt);
+    const int step_rc = rc;
+    const int changed = sqlite3_changes(connection.db);
+    const std::string step_error =
+        step_rc == SQLITE_DONE ? std::string() : sqlite3_errmsg(connection.db);
+    sqlite3_finalize(stmt);
+    if (step_rc != SQLITE_DONE) {
+        return failure_outcome<ImportMarkFailedOutcome>(
+            classify_sqlite_failure(step_rc, step_error), step_error);
+    }
+    ImportMarkFailedOutcome outcome;
+    outcome.status = ImportStoreStatus::Ok;
+    outcome.changed = changed > 0;
+    return outcome;
+}
+
+ImportMarkFailedOutcome DataImportStore::mark_unconfirmed(std::int64_t batch_id,
+                                                          const nlohmann::json& failure) const {
+    const std::string path = platform_db_path_ ? platform_db_path_() : std::string();
+    Connection connection = connect_platform(path, busy_timeout_ms_);
+    if (connection.status != ImportStoreStatus::Ok) {
+        return failure_outcome<ImportMarkFailedOutcome>(connection.status, connection.error);
+    }
+    static constexpr const char* kUpdateSql =
+        "UPDATE data_import_batches SET failure_json = ?, updated_at = ? "
+        "WHERE batch_id = ? AND status = ?;";
+    sqlite3_stmt* stmt = nullptr;
+    int rc = sqlite3_prepare_v2(connection.db, kUpdateSql, -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        return failure_outcome<ImportMarkFailedOutcome>(
+            classify_sqlite_failure(rc, sqlite3_errmsg(connection.db)),
+            sqlite3_errmsg(connection.db));
+    }
+    const std::string committing_token(marketstore::kImportBatchStatusCommitting);
+    const std::string failure_text = failure.dump();
+    const std::string now = marketstore::import_utc_now_iso8601();
+    sqlite3_bind_text(stmt, 1, failure_text.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, now.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 3, batch_id);
+    sqlite3_bind_text(stmt, 4, committing_token.c_str(), -1, SQLITE_TRANSIENT);
     rc = sqlite3_step(stmt);
     const int step_rc = rc;
     const int changed = sqlite3_changes(connection.db);

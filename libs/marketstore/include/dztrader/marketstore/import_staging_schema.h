@@ -33,6 +33,7 @@
 
 #include <sqlite3.h>
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -48,6 +49,51 @@ inline constexpr std::string_view kImportStagingTable = "data_import_staging";
 
 /// 暂存行表的批次键列名（两表共用的 `batch_id`；主键 = `(batch_id, instrument_id)`）
 inline constexpr std::string_view kImportBatchIdColumn = "batch_id";
+
+/// 导入批次头一行（`platform.db` 的 `data_import_batches`；契约 rest §2.12.3 的 `batch` 子集）。
+///
+/// 语义定义与表声明同层（#821）：dzweb 的 REST 层与 `dzdp_*` 工具都按同一份 10 列读批次头，
+/// 各写一份行结构会在加列 / 改列名时静默错位。时间与 JSON 列保持库里的原始文本——格式化 /
+/// 解析归调用方（本层只做存取，不解释内容）。
+struct ImportBatchRow {
+    std::int64_t batch_id = 0;
+    std::string provider;
+    std::string status;
+    std::string mode;
+    std::string request_json;  ///< 创建时的请求参数（契约 §2.12.2 形状）
+    std::string summary_json;  ///< 空 = NULL（只有 committed 有值）
+    std::string failure_json;  ///< 空 = NULL（失败分类，见契约 §2.12.3）
+    std::string created_at;
+    std::string updated_at;
+    std::string committed_at;  ///< 空 = NULL
+};
+
+/// 导入批次头 / 暂存行时间列的**唯一格式**：UTC ISO8601 秒级（`YYYY-MM-DDTHH:MM:SSZ`）。
+///
+/// 实现委托 `instrument_format_utc_iso8601()`（合约 `updated_at` 与批次头时间列同一格式）；
+/// 本函数只补「取当前时刻」这一步。CLI 的 `utc_now_iso8601()` 与 dzweb 的批次头 / 预览
+/// `computed_at` 都调它——三处各写一份取时刻逻辑会在秒级格式上静默漂移（#821 收敛）。
+[[nodiscard]] std::string import_utc_now_iso8601();
+
+/// `platform.db` 不可用分类 → 契约 rest §2.12 的 503 `reason` 词表（`staging_unavailable` /
+/// `store_unavailable` 共用同一组词）。取值只在此处定义一次：CLI 的 stderr 诊断、dzweb 的
+/// REST 503 响应体都引用它，不在各端再写一份字面量。
+inline constexpr const char* kImportStoreReasonNotFound = "not_found";
+inline constexpr const char* kImportStoreReasonSchemaMismatch = "schema_mismatch";
+inline constexpr const char* kImportStoreReasonOpenFailed = "open_failed";
+inline constexpr const char* kImportStoreReasonBusy = "busy";
+
+/// 批次头 `provider` 列 → 合约表 `gateway` 列取值（`dzdp_<provider>`；契约 instrument §4.1/§4.2）。
+///
+/// 这是一个推导而不是常量表：CLI 的 `commit` 用本进程提供商、`gc` 按批次头 provider 推导，
+/// dzweb 的预览按批次头 provider 推导。取值只在此处定义一次（CLI 的
+/// `provider_gateway_for()` 与 dzweb 的预览共用），各写一份 `"dzdp_" + provider` 会在
+/// 前缀调整时静默分裂。
+[[nodiscard]] inline std::string import_provider_gateway(std::string_view provider_id) {
+    std::string gateway("dzdp_");
+    gateway.append(provider_id);
+    return gateway;
+}
 
 /// 批次头表声明：`batch_id` 自增主键 + 提供商 + 状态 + 模式 + 请求参数 + 汇总 / 失败 +
 /// 三个时间戳。状态与模式的取值域由契约 rest §2.12 固定，本层不做 DB `CHECK`（写端校验）。

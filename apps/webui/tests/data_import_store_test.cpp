@@ -582,5 +582,66 @@ TEST_F(DataImportStoreTest, ReasonVocabularyMatchesContract) {
     EXPECT_STREQ(import_store_reason(ImportStoreStatus::Busy), "busy");
 }
 
+// ===== 13. 提交结果未确认的补记：mark_unconfirmed（#821） =====
+
+TEST_F(DataImportStoreTest, MarkUnconfirmedWritesFailureOnlyWhileCommitting) {
+    // 契约 §2.12.3「结果未确认时 batch.failure 也会有值」：子进程超时 / 被杀时 CLI 来不及写
+    // 分类，dzweb 必须给 `committing` 批次补记 commit_unconfirmed（状态不变），下一次读详情
+    // 才会触发 gc 核对（§2.12.4）。非 committing 状态不得被这条写入影响。
+    const ImportCreateBatchOutcome created = create_batch_ok();
+    ASSERT_GT(created.batch_id, 0);
+    const std::int64_t batch_id = created.batch_id;
+    RawPlatformDb oracle(db_path_);
+    ASSERT_TRUE(oracle.ok());
+    const std::string id_text = std::to_string(batch_id);
+    const nlohmann::json failure = {
+        {"code", "commit_unconfirmed"},
+        {"message", "commit command timed out in the runner"},
+        {"retryable", false},
+    };
+
+    // fetching：不是 committing → changed=false 且不写分类。
+    const ImportMarkFailedOutcome not_committing = make_store().mark_unconfirmed(batch_id, failure);
+    EXPECT_EQ(not_committing.status, ImportStoreStatus::Ok) << not_committing.error;
+    EXPECT_FALSE(not_committing.changed);
+    EXPECT_EQ(oracle.text("SELECT COALESCE(failure_json, '<null>') FROM data_import_batches "
+                          "WHERE batch_id = " +
+                          id_text),
+              "<null>");
+
+    // committing：changed=true、状态保持 committing、failure_json 落库、updated_at 前进。
+    ASSERT_TRUE(oracle
+                    .exec("UPDATE data_import_batches SET status = 'committing', "
+                          "updated_at = '2026-12-12T00:00:00Z' WHERE batch_id = " +
+                          id_text)
+                    .empty());
+    const ImportMarkFailedOutcome marked = make_store().mark_unconfirmed(batch_id, failure);
+    EXPECT_EQ(marked.status, ImportStoreStatus::Ok) << marked.error;
+    EXPECT_TRUE(marked.changed);
+    EXPECT_EQ(oracle.text("SELECT status FROM data_import_batches WHERE batch_id = " + id_text),
+              marketstore::kImportBatchStatusCommitting);
+    EXPECT_EQ(nlohmann::json::parse(oracle.text(
+                  "SELECT failure_json FROM data_import_batches WHERE batch_id = " + id_text)),
+              failure);
+    EXPECT_GT(oracle.text("SELECT updated_at FROM data_import_batches WHERE batch_id = " + id_text),
+              std::string("2026-12-12T00:00:00Z"));
+
+    // committed 之后：条件不再命中（不覆盖终态批次的分类）。
+    ASSERT_TRUE(oracle
+                    .exec("UPDATE data_import_batches SET status = 'committed' "
+                          "WHERE batch_id = " +
+                          id_text)
+                    .empty());
+    const ImportMarkFailedOutcome after_commit =
+        make_store().mark_unconfirmed(batch_id, nlohmann::json{{"code", "commit_unconfirmed"}});
+    EXPECT_EQ(after_commit.status, ImportStoreStatus::Ok) << after_commit.error;
+    EXPECT_FALSE(after_commit.changed);
+
+    // 不存在 id：Ok + changed=false（不是异常）。
+    const ImportMarkFailedOutcome missing = make_store().mark_unconfirmed(987654321, failure);
+    EXPECT_EQ(missing.status, ImportStoreStatus::Ok) << missing.error;
+    EXPECT_FALSE(missing.changed);
+}
+
 }  // namespace
 }  // namespace dztrader::webui

@@ -11,8 +11,6 @@
 
 #include <SQLiteCpp/Database.h>
 #include <SQLiteCpp/Exception.h>
-#include <SQLiteCpp/Statement.h>
-#include <sqlite3.h>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -35,7 +33,6 @@
 #include <dztrader/marketstore/import_cli_exit_codes.h>
 #include <dztrader/marketstore/import_summary_json.h>
 #include <dztrader/marketstore/instrument_import.h>
-#include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
 #include <dztrader/marketstore/market_version.h>
 #include <dztrader/platform/data_provider_config.h>
@@ -51,24 +48,17 @@ using marketstore::InstrumentImportMode;
 // 契约 §2.12.2 的取值 token（提供商目录与请求校验共用这一份）
 // ------------------------------------------------------------------
 
-/// 范围种类（契约 §2.12.2：必须显式二选一，不得共用一个默认参数）。
-constexpr std::string_view kScopeLatest = "latest";
-constexpr std::string_view kScopeTradingDay = "trading_day";
-/// v1 唯一提供商（与 `libs/platform` 的 `kDataProviderIdGm` / CLI 的 `kProviderIdGm` 同值；
-/// 提供商目录是 REST 投影，拒绝在 webui 侧再链 CLI 头文件）。
-constexpr std::string_view kProviderGm = "gm";
+/// 范围种类（契约 §2.12.2：必须显式二选一，不得共用一个默认参数）。取值定义在存储层
+/// （`marketstore::kImportScope*`，CLI 的 `--scope` 解析与批次 request JSON 共用同一份）。
+constexpr std::string_view kScopeLatest = marketstore::kImportScopeLatest;
+constexpr std::string_view kScopeTradingDay = marketstore::kImportScopeTradingDay;
+/// v1 唯一提供商：取 `libs/platform` 配置模块的常量（CLI 侧 `kProviderIdGm` 同值；dzweb
+/// 不链 `apps/dp/gm` 的私有头，但同一事实仍只有一个取值源）。
+constexpr std::string_view kProviderGm = dztrader::platform::kDataProviderIdGm;
 
 // ------------------------------------------------------------------
 // 小工具：时间 / CSV / JSON / 日期 / 整数
 // ------------------------------------------------------------------
-
-/// UTC ISO8601 秒级（`preview.computed_at` 的形状；格式化复用 `marketstore` 的唯一实现）。
-[[nodiscard]] std::string utc_now_iso8601() {
-    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::system_clock::now().time_since_epoch())
-                            .count();
-    return marketstore::instrument_format_utc_iso8601(static_cast<std::int64_t>(now_ms));
-}
 
 [[nodiscard]] std::string join_csv(const std::vector<std::string>& values) {
     std::string result;
@@ -209,9 +199,9 @@ constexpr std::string_view kProviderGm = "gm";
 /// 只在 CLI 已经做完分类、但退出码把若干原因合并成一个码时使用（exit 11 / 16）；原因码
 /// 词表本身仍是 `td_read_db.h` 的 `kTdMarketReason*`（拒绝在两侧各写一份）。
 [[nodiscard]] const char* reason_from_stderr(std::string_view stderr_data, const char* fallback) {
-    static constexpr const char* kReasons[] = {kTdMarketReasonNotFound,
-                                               kTdMarketReasonSchemaMismatch,
-                                               kTdMarketReasonOpenFailed, kTdMarketReasonBusy};
+    static constexpr const char* kReasons[] = {
+        marketstore::kImportStoreReasonNotFound, marketstore::kImportStoreReasonSchemaMismatch,
+        marketstore::kImportStoreReasonOpenFailed, marketstore::kImportStoreReasonBusy};
     const std::size_t position = stderr_data.find("reason=");
     if (position == std::string_view::npos) {
         return fallback;
@@ -443,7 +433,7 @@ struct BatchRequestParse {
         return result;
     }
     ImportBatchRequest request;
-    if (!json_string(parsed, "provider", request.provider) || request.provider.empty() ||
+    if (!json_string(parsed, "provider", request.provider) ||
         !json_string_array(parsed, "product_classes", request.product_classes) ||
         !json_string_array(parsed, "exchanges", request.exchanges) ||
         !json_string(parsed, "mode", request.mode_token)) {
@@ -456,7 +446,8 @@ struct BatchRequestParse {
         result.status = ImportEndpointStatus::BadRequest;
         return result;
     }
-    // ---- 取值域（不在允许集 → invalid_import_request）----
+    // ---- 取值域（不在允许集 → invalid_import_request；空串 provider 也落这里，
+    //      与 kind / mode 的空串口径一致）----
     const ImportProvider* provider = find_import_provider(request.provider);
     if (provider == nullptr) {
         result.status = ImportEndpointStatus::InvalidImportRequest;
@@ -498,6 +489,9 @@ struct BatchRequestParse {
         return result;
     }
     scope_json["kind"] = request.scope_kind;
+    // 纯命令行模式下同一形状由 `apps/dp/gm/fetch_options.cpp` 的 `fetch_request_json()` 构造
+    // （两侧写同一个 `batch.request` 回显列；`dzdp_gm fetch --batch-id` 只比对不强制，
+    // 形状以《帧契约：rest》§2.12.2 为准，此处不另立第三份「形状定义」）。
     request.request_json = nlohmann::json{
         {"product_classes", request.product_classes},
         {"exchanges", request.exchanges},
@@ -546,6 +540,13 @@ struct MarketDbHandle {
 }
 
 /// 只读打开行情库并校验 schema 版本（预览与提交前的版本比对共用；不建库、不切 journal）。
+///
+/// 为什么没有直接复用 `TdReadConnection::open_market()`：预览判定 / 库版本令牌的存储层 API
+/// （`plan_instrument_import()` / `market_version_token()`）收 `SQLite::Database&`，而该连接
+/// 类只暴露 `sqlite3*`；把 API 改成裸句柄会波及 #818 / #820 的整串调用点。因此这里只保留
+/// 「用 SQLiteCpp 打开」这一小步，**打开 / 版本探测 / 错误分类仍复用只读路径的唯一实现**：
+/// `td_probe_schema_version()` + `td_market_db_reason()`（`apps/webui/td_read_db.{h,cpp}`），
+/// 等锁档取只读路径的 200 ms（ADR 0073 决策 2）而不是 SQLite 默认的 0。
 [[nodiscard]] MarketDbHandle open_market_db(const std::string& path) {
     MarketDbHandle handle;
     std::error_code error_code;
@@ -555,18 +556,22 @@ struct MarketDbHandle {
         return handle;
     }
     try {
-        handle.db = std::make_unique<SQLite::Database>(path, SQLite::OPEN_READONLY);
-        SQLite::Statement version_query(*handle.db, "PRAGMA user_version;");
-        if (!version_query.executeStep()) {
-            handle.db.reset();
-            handle.reason = kTdMarketReasonOpenFailed;
-            handle.error = "market schema version probe returned no row";
-            return handle;
-        }
-        if (version_query.getColumn(0).getInt() != marketstore::kMarketSchemaVersion) {
+        handle.db =
+            std::make_unique<SQLite::Database>(path, SQLite::OPEN_READONLY, kTdReadBusyTimeoutMs);
+        int probe_error_code = 0;
+        const TdSchemaProbeOutcome probe = td_probe_schema_version(
+            handle.db->getHandle(), marketstore::kMarketSchemaVersion, &probe_error_code);
+        if (probe == TdSchemaProbeOutcome::Mismatch) {
             handle.db.reset();
             handle.reason = kTdMarketReasonSchemaMismatch;
             handle.error = "market schema version mismatch";
+            return handle;
+        }
+        if (probe == TdSchemaProbeOutcome::Failed) {
+            const char* reason = td_market_db_reason(probe_error_code);
+            handle.db.reset();
+            handle.reason = reason != nullptr ? reason : kTdMarketReasonOpenFailed;
+            handle.error = "market schema version probe failed";
             return handle;
         }
     } catch (const std::exception& error) {
@@ -603,7 +608,7 @@ struct PreviewBuild {
         marketstore::instrument_import_mode_from_token(batch.mode);
     if (!mode.has_value()) {
         result.status = ImportEndpointStatus::InternalError;
-        result.error = "batch mode token unknown | mode=" + batch.mode;
+        result.error = "batch mode token unknown";
         return result;
     }
     MarketDbHandle market = open_market_db(market_db_path);
@@ -614,12 +619,13 @@ struct PreviewBuild {
         return result;
     }
     try {
-        const std::string gateway = "dzdp_" + batch.provider;
+        // gateway 推导的唯一实现在存储层（CLI 的 provider_gateway_for() 是同一份的别名）。
+        const std::string gateway = marketstore::import_provider_gateway(batch.provider);
         const marketstore::InstrumentImportSummary summary = marketstore::plan_instrument_import(
             *market.db, staged.rows, *mode, gateway, marketstore::instrument_import_today_days());
         result.preview = marketstore::instrument_import_summary_json(summary);
         result.preview["market_version"] = marketstore::market_version_token(*market.db);
-        result.preview["computed_at"] = utc_now_iso8601();
+        result.preview["computed_at"] = marketstore::import_utc_now_iso8601();
         result.status = ImportEndpointStatus::Ok;
     } catch (const std::exception& error) {
         result.status = ImportEndpointStatus::StoreUnavailable;
@@ -683,12 +689,15 @@ struct MarketVersionBuild {
     }
 }
 
-/// 合成批次 `failure_json`（与 CLI 的 `provider_failure_json()` 同形状；#820 交接 §三）。
+/// 合成批次 `failure_json`（CLI 的 `provider_failure_json()` 形状的子集：code / message /
+/// retryable；没有 `provider_status`，因为这里的分支都是**本地**不可判/异常结论，不走上游码）。
+///
+/// `retryable` 与 CLI 的 `classify_provider_status()` 口径一致：只有 `rate_limited` 是
+/// 「同一请求稍后可重试」；`provider_unreachable` 在 CLI 侧也是 false（要让运维先修连通性，
+/// 不是自动重试的语义）。
 [[nodiscard]] nlohmann::json fetch_failure_json(ImportBatchFailure failure,
                                                 std::string_view message) {
-    const bool retryable = failure == ImportBatchFailure::RateLimited ||
-                           failure == ImportBatchFailure::ProviderUnreachable ||
-                           failure == ImportBatchFailure::ScopeExceeded;
+    const bool retryable = failure == ImportBatchFailure::RateLimited;
     return nlohmann::json{{"code", marketstore::import_batch_failure_token(failure)},
                           {"message", std::string(message)},
                           {"retryable", retryable}};
@@ -821,6 +830,78 @@ struct MarketVersionBuild {
     return argv;
 }
 
+/// 端点结论是否属于「请求被拒 / 确定失败」的客户端侧 4xx 类（审计日志级别用）。
+[[nodiscard]] bool is_client_side_failure(ImportEndpointStatus status) noexcept {
+    switch (status) {
+        case ImportEndpointStatus::BadRequest:
+        case ImportEndpointStatus::InvalidImportRequest:
+        case ImportEndpointStatus::InvalidBatchState:
+        case ImportEndpointStatus::NotFound:
+        case ImportEndpointStatus::ProviderNotConfigured:
+        case ImportEndpointStatus::BatchBusy:
+        case ImportEndpointStatus::PreviewStale:
+        case ImportEndpointStatus::ProviderSpawnFailed:
+            return true;
+        case ImportEndpointStatus::Ok:
+        case ImportEndpointStatus::Accepted:
+        case ImportEndpointStatus::StagingUnavailable:
+        case ImportEndpointStatus::StoreUnavailable:
+        case ImportEndpointStatus::CommitRolledBack:
+        case ImportEndpointStatus::CommitUnconfirmed:
+        case ImportEndpointStatus::CommitUnconfirmedNoExit:
+        case ImportEndpointStatus::DiscardFailed:
+        case ImportEndpointStatus::InternalError:
+            return false;
+    }
+    return false;
+}
+
+/// 写端点（创建 / 提交 / 取消）的失败审计日志（契约 §2.12.5 末段：批次号、提供商、模式、
+/// 操作人、机器码）。
+///
+/// 成功分支各自记一条 INFO（带计数）；失败统一在这里记一条：4xx 类记 WARN、其余记 ERROR。
+/// 400「请求体非法」没有契约机器码，日志侧用 `bad_request` 归类词（**不是**契约 code）。
+/// 这里只记结论码 / 原因码，不把上游诊断文本塞进引号值——避免 `error="… | k=v"` 的嵌套
+/// 形态（review-checklist §2.6）。
+void log_write_failure(std::string_view operation,
+                       const ImportEndpointResult& result,
+                       std::int64_t batch_id,
+                       std::string_view provider,
+                       std::string_view mode,
+                       std::string_view user) {
+    const std::string code = result.body.is_object()
+                                 ? result.body.value("code", std::string("bad_request"))
+                                 : std::string("bad_request");
+    const std::string reason =
+        result.body.is_object() ? result.body.value("reason", std::string()) : std::string();
+    const bool rejected = is_client_side_failure(result.status);
+    if (reason.empty()) {
+        if (rejected) {
+            SPDLOG_WARN(
+                "data import {} rejected | batch_id={} provider={} mode={} user={} "
+                "code={}",
+                operation, batch_id, provider, mode, user, code);
+        } else {
+            SPDLOG_ERROR(
+                "data import {} failed | batch_id={} provider={} mode={} user={} "
+                "code={}",
+                operation, batch_id, provider, mode, user, code);
+        }
+        return;
+    }
+    if (rejected) {
+        SPDLOG_WARN(
+            "data import {} rejected | batch_id={} provider={} mode={} user={} code={} "
+            "reason={}",
+            operation, batch_id, provider, mode, user, code, reason);
+    } else {
+        SPDLOG_ERROR(
+            "data import {} failed | batch_id={} provider={} mode={} user={} code={} "
+            "reason={}",
+            operation, batch_id, provider, mode, user, code, reason);
+    }
+}
+
 }  // namespace
 
 const std::vector<ImportProvider>& import_provider_catalog() {
@@ -828,7 +909,8 @@ const std::vector<ImportProvider>& import_provider_catalog() {
         ImportProvider gm;
         gm.id = std::string(kProviderGm);
         gm.name = "掘金量化";
-        gm.product_classes = {"futures", "option"};
+        gm.product_classes = {std::string(marketstore::kImportProductClassFutures),
+                              std::string(marketstore::kImportProductClassOption)};
         gm.exchanges = domestic_futures_exchanges();
         gm.scopes = {std::string(kScopeLatest), std::string(kScopeTradingDay)};
         gm.modes = {marketstore::instrument_import_mode_token(InstrumentImportMode::FillGaps),
@@ -874,8 +956,8 @@ void DataImportService::create_batch(std::string request_body,
     } catch (const std::exception& error) {
         SPDLOG_WARN(
             "data import provider config unreadable | user={} provider={} "
-            "code=provider_not_configured error=\"{}\"",
-            operator_name, request.provider, error.what());
+            "code=provider_not_configured",
+            operator_name, request.provider);
         done(provider_not_configured_result());
         return;
     }
@@ -892,21 +974,26 @@ void DataImportService::create_batch(std::string request_body,
         store_->create_batch(request.provider, request.mode_token, request.request_json);
     if (created.status != ImportStoreStatus::Ok) {
         SPDLOG_WARN(
-            "data import create failed | user={} provider={} mode={} "
-            "code=staging_unavailable reason={} error=\"{}\"",
+            "data import create rejected | user={} provider={} mode={} "
+            "code=staging_unavailable reason={}",
             operator_name, request.provider, request.mode_token,
-            import_store_reason(created.status), created.error);
+            import_store_reason(created.status));
         done(staging_unavailable_result(created.status));
         return;
     }
     if (!executable_ready(options_.provider_executable)) {
-        (void)store_->mark_failed(created.batch_id,
-                                  fetch_failure_json(ImportBatchFailure::InternalError,
-                                                     "provider process failed to start"));
+        const ImportMarkFailedOutcome marked = store_->mark_failed(
+            created.batch_id, fetch_failure_json(ImportBatchFailure::InternalError,
+                                                 "provider process failed to start"));
+        if (marked.status != ImportStoreStatus::Ok) {
+            SPDLOG_ERROR("data import fetch failure record failed | batch_id={} reason={}",
+                         created.batch_id, import_store_reason(marked.status));
+        }
         SPDLOG_ERROR(
-            "data import provider spawn failed | batch_id={} user={} "
+            "data import provider spawn failed | batch_id={} provider={} mode={} user={} "
             "code=provider_spawn_failed executable=\"{}\"",
-            created.batch_id, operator_name, options_.provider_executable.string());
+            created.batch_id, request.provider, request.mode_token, operator_name,
+            options_.provider_executable.string());
         done(provider_spawn_failed_result());
         return;
     }
@@ -918,13 +1005,17 @@ void DataImportService::create_batch(std::string request_body,
             on_fetch_finished(batch_id, outcome);
         });
     if (job == 0) {
-        (void)store_->mark_failed(
+        const ImportMarkFailedOutcome marked = store_->mark_failed(
             created.batch_id,
             fetch_failure_json(ImportBatchFailure::InternalError, "command runner is stopped"));
+        if (marked.status != ImportStoreStatus::Ok) {
+            SPDLOG_ERROR("data import fetch failure record failed | batch_id={} reason={}",
+                         created.batch_id, import_store_reason(marked.status));
+        }
         SPDLOG_ERROR(
-            "data import provider spawn failed | batch_id={} user={} "
+            "data import provider spawn failed | batch_id={} provider={} mode={} user={} "
             "code=provider_spawn_failed reason=runner_stopped",
-            created.batch_id, operator_name);
+            created.batch_id, request.provider, request.mode_token, operator_name);
         done(provider_spawn_failed_result());
         return;
     }
@@ -954,8 +1045,8 @@ void DataImportService::list_batches(std::string limit, Done done) {
     }
     const ImportListBatchesOutcome listed = store_->list_batches(parsed_limit);
     if (listed.status != ImportStoreStatus::Ok) {
-        SPDLOG_WARN("data import list failed | code=staging_unavailable reason={} error=\"{}\"",
-                    import_store_reason(listed.status), listed.error);
+        SPDLOG_WARN("data import list failed | code=staging_unavailable reason={}",
+                    import_store_reason(listed.status));
         done(staging_unavailable_result(listed.status));
         return;
     }
@@ -1059,8 +1150,8 @@ void DataImportService::respond_detail_row(const ImportBatchRow& batch, Done don
             return;
         }
         if (preview.status != ImportEndpointStatus::Ok) {
-            SPDLOG_ERROR("data import preview failed | batch_id={} error=\"{}\"", batch.batch_id,
-                         preview.error);
+            SPDLOG_ERROR("data import preview failed | batch_id={} mode={}", batch.batch_id,
+                         batch.mode);
             done(internal_error_result());
             return;
         }
@@ -1095,10 +1186,8 @@ void DataImportService::on_fetch_finished(std::int64_t batch_id,
     const ImportMarkFailedOutcome marked =
         store_->mark_failed(batch_id, fetch_failure_json(failure_class, detail));
     if (marked.status != ImportStoreStatus::Ok) {
-        SPDLOG_ERROR(
-            "data import fetch failure record failed | batch_id={} reason={} "
-            "error=\"{}\"",
-            batch_id, import_store_reason(marked.status), marked.error);
+        SPDLOG_ERROR("data import fetch failure record failed | batch_id={} reason={}", batch_id,
+                     import_store_reason(marked.status));
         return;
     }
     SPDLOG_WARN("data import fetch failed | batch_id={} code={} changed={}", batch_id,
@@ -1111,6 +1200,7 @@ void DataImportService::commit(std::string batch_id,
                                Done done) {
     const std::optional<std::int64_t> id = parse_batch_id(batch_id);
     if (!id.has_value()) {
+        SPDLOG_WARN("data import commit rejected | user={} code=batch_not_found", operator_name);
         done(batch_not_found_result());
         return;
     }
@@ -1123,54 +1213,57 @@ void DataImportService::commit(std::string batch_id,
     }
     const ImportLoadBatchOutcome loaded = store_->load_batch(*id);
     if (loaded.status != ImportStoreStatus::Ok) {
+        SPDLOG_WARN(
+            "data import commit rejected | batch_id={} user={} code=staging_unavailable "
+            "reason={}",
+            *id, operator_name, import_store_reason(loaded.status));
         done(staging_unavailable_result(loaded.status));
         return;
     }
     if (!loaded.batch.has_value()) {
+        SPDLOG_WARN("data import commit rejected | batch_id={} user={} code=batch_not_found", *id,
+                    operator_name);
         done(batch_not_found_result());
         return;
     }
     const ImportBatchRow batch = *loaded.batch;
+    // 失败审计日志的唯一出口：finish_* 只负责结论映射，这里统一记一条（含批次号 / 提供商 /
+    // 模式 / 操作人 / 机器码）。成功分支在 finish_* 内各自记一条带计数的 INFO。
+    auto done_holder = std::make_shared<Done>(std::move(done));
+    const auto respond = [this, batch_id_value = *id, provider = batch.provider, mode = batch.mode,
+                          operator_name, done_holder](ImportEndpointResult result) {
+        if (result.status != ImportEndpointStatus::Ok) {
+            log_write_failure("commit", result, batch_id_value, provider, mode, operator_name);
+        }
+        (*done_holder)(std::move(result));
+    };
     // ---- 状态判定先于版本校验（契约 §2.12.4：committed 幂等、不要求令牌）----
     if (batch.status == marketstore::kImportBatchStatusCommitted) {
-        SPDLOG_INFO("data import commit replay | batch_id={} user={}", *id, operator_name);
-        done(committed_result(batch));
+        SPDLOG_INFO("data import commit replay | batch_id={} provider={} mode={} user={}", *id,
+                    batch.provider, batch.mode, operator_name);
+        respond(committed_result(batch));
         return;
     }
     if (batch.status == marketstore::kImportBatchStatusFetching ||
         batch.status == marketstore::kImportBatchStatusCommitting) {
-        SPDLOG_WARN("data import commit busy | batch_id={} user={} status={} code=batch_busy", *id,
-                    operator_name, batch.status);
-        done(batch_busy_result(batch.status));
+        respond(batch_busy_result(batch.status));
         return;
     }
     if (batch.status != marketstore::kImportBatchStatusReady) {
-        SPDLOG_WARN(
-            "data import commit invalid state | batch_id={} user={} status={} "
-            "code=invalid_batch_state",
-            *id, operator_name, batch.status);
-        done(invalid_batch_state_result());
+        respond(invalid_batch_state_result());
         return;
     }
     // ---- 版本重算：与预览令牌比对（过期 → 确定失败、未写库）----
     const MarketVersionBuild version =
         current_market_version(options_.market_db_path ? options_.market_db_path() : std::string());
     if (version.status != ImportEndpointStatus::Ok) {
-        SPDLOG_WARN(
-            "data import commit store unavailable | batch_id={} user={} reason={} "
-            "error=\"{}\"",
-            *id, operator_name,
-            version.reason == nullptr ? kTdMarketReasonOpenFailed : version.reason, version.error);
-        done(store_unavailable_result(version.reason));
+        respond(store_unavailable_result(version.reason));
         return;
     }
     if (version.version != *market_version) {
-        SPDLOG_WARN("data import commit stale preview | batch_id={} user={} code=preview_stale",
-                    *id, operator_name);
-        done(preview_stale_result());
+        respond(preview_stale_result());
         return;
     }
-    auto done_holder = std::make_shared<Done>(std::move(done));
     ImportCommandSpec spec;
     spec.argv = {options_.provider_executable.string(),
                  "commit",
@@ -1179,28 +1272,29 @@ void DataImportService::commit(std::string batch_id,
                  "--market-version",
                  *market_version};
     spec.timeout = kImportControlRunnerTimeout;
-    const std::uint64_t job = submitter_(
-        std::move(spec),
-        [this, id = *id, operator_name, done_holder](ImportCommandOutcome outcome) {
-            finish_commit(id, operator_name, outcome, [done_holder](ImportEndpointResult result) {
-                (*done_holder)(std::move(result));
-            });
+    const std::uint64_t job =
+        submitter_(std::move(spec), [this, id = *id, provider = batch.provider, mode = batch.mode,
+                                     operator_name, respond](ImportCommandOutcome outcome) {
+            finish_commit(id, provider, mode, operator_name, outcome, respond);
         });
     if (job == 0) {
+        // runner 已停止（关停窗口）：子进程没跑起来 = 没有退出码的不可判形态（契约 §2.12.4
+        // 的 500 行），保守按「结果未确认」回。
         ImportCommandOutcome stopped;
         stopped.kind = ImportCommandOutcome::Kind::StartFailed;
-        finish_commit(*id, operator_name, stopped, [done_holder](ImportEndpointResult result) {
-            (*done_holder)(std::move(result));
-        });
+        finish_commit(*id, batch.provider, batch.mode, operator_name, stopped, respond);
     }
 }
 
 void DataImportService::finish_commit(std::int64_t batch_id,
+                                      std::string provider,
+                                      std::string mode,
                                       const std::string& operator_name,
                                       const ImportCommandOutcome& outcome,
                                       Done done) {
     if (outcome.kind == ImportCommandOutcome::Kind::Canceled) {
-        SPDLOG_WARN("data import commit canceled | batch_id={} user={}", batch_id, operator_name);
+        SPDLOG_WARN("data import commit canceled | batch_id={} provider={} mode={} user={}",
+                    batch_id, provider, mode, operator_name);
         return;
     }
     // 退出码不可判时先回读：若批次已经 committed（子进程写完但输出丢失），按成功回放。
@@ -1212,20 +1306,30 @@ void DataImportService::finish_commit(std::int64_t batch_id,
         }
         return std::nullopt;
     };
+    // 「结果未确认」必须留下可核对痕迹（契约 §2.12.3：结果未确认时 batch.failure 也有值；
+    // §2.12.4：下一次读详情或 gc 时核对）——CLI 在超时 / 被杀路径上来不及写分类，dzweb 补记
+    // `failure.code=commit_unconfirmed`，才会触发读详情的 gc 核对。
+    const auto record_unconfirmed = [this, batch_id](std::string_view detail) {
+        const ImportMarkFailedOutcome marked = store_->mark_unconfirmed(
+            batch_id, fetch_failure_json(ImportBatchFailure::CommitUnconfirmed, detail));
+        if (marked.status != ImportStoreStatus::Ok) {
+            SPDLOG_ERROR("data import commit unconfirmed record failed | batch_id={} reason={}",
+                         batch_id, import_store_reason(marked.status));
+        } else if (!marked.changed) {
+            SPDLOG_WARN(
+                "data import commit unconfirmed record skipped | batch_id={} "
+                "state=\"not_committing\"",
+                batch_id);
+        }
+    };
     if (outcome.kind == ImportCommandOutcome::Kind::TimedOut) {
         // 超时 = 提交已发起但没拿到结论：不得说成功、不得自动重试（契约 §2.12.4）。
-        SPDLOG_ERROR(
-            "data import commit unconfirmed | batch_id={} user={} reason=timeout "
-            "code=commit_unconfirmed",
-            batch_id, operator_name);
+        record_unconfirmed("commit command timed out in the runner");
         done(commit_unconfirmed_result(false));
         return;
     }
     if (outcome.kind == ImportCommandOutcome::Kind::StartFailed) {
-        SPDLOG_ERROR(
-            "data import commit unconfirmed | batch_id={} user={} reason=no_exit_code "
-            "code=commit_unconfirmed",
-            batch_id, operator_name);
+        record_unconfirmed("commit command failed to start");
         done(commit_unconfirmed_result(true));
         return;
     }
@@ -1235,9 +1339,9 @@ void DataImportService::finish_commit(std::int64_t batch_id,
             (*output)["status"] == "committed") {
             const nlohmann::json& summary = (*output)["summary"];
             SPDLOG_INFO(
-                "data import commit ok | batch_id={} user={} insert={} fill={} "
-                "unchanged={} reject={}",
-                batch_id, operator_name, summary_count(summary, "insert"),
+                "data import commit ok | batch_id={} provider={} mode={} user={} "
+                "insert={} fill={} unchanged={} reject={}",
+                batch_id, provider, mode, operator_name, summary_count(summary, "insert"),
                 summary_count(summary, "fill"), summary_count(summary, "unchanged"),
                 summary_count(summary, "reject"));
             if (options_.notifier) {
@@ -1262,13 +1366,14 @@ void DataImportService::finish_commit(std::int64_t batch_id,
         // 退出码 0 但输出不可解析：回读批次定结论（committed → 成功；否则未确认）。
         if (std::optional<ImportEndpointResult> replayed = replay_if_committed();
             replayed.has_value()) {
+            SPDLOG_INFO(
+                "data import commit ok | batch_id={} provider={} mode={} user={} "
+                "recovered=committed",
+                batch_id, provider, mode, operator_name);
             done(*replayed);
             return;
         }
-        SPDLOG_ERROR(
-            "data import commit unconfirmed | batch_id={} user={} "
-            "reason=unparsable_output code=commit_unconfirmed",
-            batch_id, operator_name);
+        record_unconfirmed("commit output unparsable and batch not committed");
         done(commit_unconfirmed_result(false));
         return;
     }
@@ -1293,17 +1398,10 @@ void DataImportService::finish_commit(std::int64_t batch_id,
                 reason_from_stderr(outcome.stderr_data, kTdMarketReasonOpenFailed)));
             return;
         case marketstore::kImportExitCommitRolledBack:
-            SPDLOG_WARN(
-                "data import commit rolled back | batch_id={} user={} "
-                "code=commit_rolled_back",
-                batch_id, operator_name);
             done(commit_rolled_back_result());
             return;
         case marketstore::kImportExitCommitUnconfirmed:
-            SPDLOG_ERROR(
-                "data import commit unconfirmed | batch_id={} user={} "
-                "code=commit_unconfirmed",
-                batch_id, operator_name);
+            // CLI 自己已写 failure.code=commit_unconfirmed（无需补记）。
             done(commit_unconfirmed_result(false));
             return;
         case marketstore::kImportExitStaging:
@@ -1316,76 +1414,84 @@ void DataImportService::finish_commit(std::int64_t batch_id,
     // 其余退出码（未分类内部错误 / 用法 / 配置类）：提交是否生效不可判 → 结果未确认。
     if (std::optional<ImportEndpointResult> replayed = replay_if_committed();
         replayed.has_value()) {
+        SPDLOG_INFO(
+            "data import commit ok | batch_id={} provider={} mode={} user={} "
+            "recovered=committed",
+            batch_id, provider, mode, operator_name);
         done(*replayed);
         return;
     }
-    SPDLOG_ERROR(
-        "data import commit unconfirmed | batch_id={} user={} exit_code={} "
-        "code=commit_unconfirmed",
-        batch_id, operator_name, outcome.exit_code);
+    record_unconfirmed("commit exited with undecidable code " + std::to_string(outcome.exit_code));
     done(commit_unconfirmed_result(false));
 }
 
 void DataImportService::cancel(std::string batch_id, std::string operator_name, Done done) {
     const std::optional<std::int64_t> id = parse_batch_id(batch_id);
     if (!id.has_value()) {
+        SPDLOG_WARN("data import cancel rejected | user={} code=batch_not_found", operator_name);
         done(batch_not_found_result());
         return;
     }
     const ImportLoadBatchOutcome loaded = store_->load_batch(*id);
     if (loaded.status != ImportStoreStatus::Ok) {
+        SPDLOG_WARN(
+            "data import cancel rejected | batch_id={} user={} code=staging_unavailable "
+            "reason={}",
+            *id, operator_name, import_store_reason(loaded.status));
         done(staging_unavailable_result(loaded.status));
         return;
     }
     if (!loaded.batch.has_value()) {
+        SPDLOG_WARN("data import cancel rejected | batch_id={} user={} code=batch_not_found", *id,
+                    operator_name);
         done(batch_not_found_result());
         return;
     }
     const ImportBatchRow batch = *loaded.batch;
+    auto done_holder = std::make_shared<Done>(std::move(done));
+    const auto respond = [this, batch_id_value = *id, provider = batch.provider, mode = batch.mode,
+                          operator_name, done_holder](ImportEndpointResult result) {
+        if (result.status != ImportEndpointStatus::Ok) {
+            log_write_failure("cancel", result, batch_id_value, provider, mode, operator_name);
+        }
+        (*done_holder)(std::move(result));
+    };
     if (batch.status == marketstore::kImportBatchStatusCommitted) {
-        SPDLOG_WARN(
-            "data import cancel invalid state | batch_id={} user={} status={} "
-            "code=invalid_batch_state",
-            *id, operator_name, batch.status);
-        done(invalid_batch_state_result());
+        respond(invalid_batch_state_result());
         return;
     }
     if (batch.status == marketstore::kImportBatchStatusFetching ||
         batch.status == marketstore::kImportBatchStatusCommitting) {
-        SPDLOG_WARN("data import cancel busy | batch_id={} user={} status={} code=batch_busy", *id,
-                    operator_name, batch.status);
-        done(batch_busy_result(batch.status));
+        respond(batch_busy_result(batch.status));
         return;
     }
     // ready / failed / discarded / abandoned：交给 CLI 统一清理（discarded / abandoned 幂等，
     // 仍会清掉可能残留的暂存行；契约 §2.12.5）。
-    auto done_holder = std::make_shared<Done>(std::move(done));
     ImportCommandSpec spec;
     spec.argv = {options_.provider_executable.string(), "discard", "--batch-id",
                  std::to_string(*id)};
     spec.timeout = kImportControlRunnerTimeout;
-    const std::uint64_t job = submitter_(
-        std::move(spec),
-        [this, id = *id, operator_name, done_holder](ImportCommandOutcome outcome) {
-            finish_cancel(id, operator_name, outcome, [done_holder](ImportEndpointResult result) {
-                (*done_holder)(std::move(result));
-            });
+    const std::uint64_t job =
+        submitter_(std::move(spec), [this, id = *id, provider = batch.provider, mode = batch.mode,
+                                     operator_name, respond](ImportCommandOutcome outcome) {
+            finish_cancel(id, provider, mode, operator_name, outcome, respond);
         });
     if (job == 0) {
         ImportCommandOutcome stopped;
         stopped.kind = ImportCommandOutcome::Kind::StartFailed;
-        finish_cancel(*id, operator_name, stopped, [done_holder](ImportEndpointResult result) {
-            (*done_holder)(std::move(result));
-        });
+        finish_cancel(*id, batch.provider, batch.mode, operator_name, stopped, respond);
     }
 }
 
 void DataImportService::finish_cancel(std::int64_t batch_id,
+                                      std::string provider,
+                                      std::string mode,
                                       const std::string& operator_name,
                                       const ImportCommandOutcome& outcome,
                                       Done done) {
     if (outcome.kind == ImportCommandOutcome::Kind::Canceled) {
-        SPDLOG_WARN("data import cancel canceled | batch_id={} user={}", batch_id, operator_name);
+        SPDLOG_WARN("data import cancel canceled | batch_id={} provider={} mode={} user={}",
+                    batch_id, provider, mode, operator_name);
         return;
     }
     const auto replay_if_discarded = [this, batch_id]() -> std::optional<ImportEndpointResult> {
@@ -1403,8 +1509,6 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
     };
     if (outcome.kind != ImportCommandOutcome::Kind::Completed) {
         // 子进程超时 / 无退出码：暂存是否清干净未知 → 结果未确认（契约 §2.12.5）。
-        SPDLOG_ERROR("data import discard unconfirmed | batch_id={} user={} code=discard_failed",
-                     batch_id, operator_name);
         done(discard_failed_result());
         return;
     }
@@ -1415,8 +1519,10 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
                 (*output)["discarded_rows"].is_number_integer()
                     ? (*output)["discarded_rows"].get<std::int64_t>()
                     : 0;
-            SPDLOG_INFO("data import cancel ok | batch_id={} user={} discarded_rows={}", batch_id,
-                        operator_name, discarded_rows);
+            SPDLOG_INFO(
+                "data import cancel ok | batch_id={} provider={} mode={} user={} "
+                "discarded_rows={}",
+                batch_id, provider, mode, operator_name, discarded_rows);
             nlohmann::json body = nlohmann::json::object();
             body["batch_id"] = batch_id;
             body["status"] =
@@ -1429,13 +1535,13 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
         }
         if (std::optional<ImportEndpointResult> replayed = replay_if_discarded();
             replayed.has_value()) {
+            SPDLOG_INFO(
+                "data import cancel ok | batch_id={} provider={} mode={} user={} "
+                "recovered=discarded",
+                batch_id, provider, mode, operator_name);
             done(*replayed);
             return;
         }
-        SPDLOG_ERROR(
-            "data import discard unconfirmed | batch_id={} user={} "
-            "reason=unparsable_output code=discard_failed",
-            batch_id, operator_name);
         done(discard_failed_result());
         return;
     }
@@ -1447,6 +1553,11 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
             done(invalid_batch_state_result());
             return;
         case marketstore::kImportExitBatchBusy: {
+            if (std::optional<ImportEndpointResult> replayed = replay_if_discarded();
+                replayed.has_value()) {
+                done(*replayed);
+                return;
+            }
             const std::string status = current_status_or(
                 *store_, batch_id, std::string(marketstore::kImportBatchStatusCommitting));
             done(batch_busy_result(status));
@@ -1461,19 +1572,11 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
                 reason_from_stderr(outcome.stderr_data, kTdMarketReasonOpenFailed)));
             return;
         case marketstore::kImportExitDiscardUnconfirmed:
-            SPDLOG_ERROR(
-                "data import discard unconfirmed | batch_id={} user={} "
-                "code=discard_failed",
-                batch_id, operator_name);
             done(discard_failed_result());
             return;
         default:
             break;
     }
-    SPDLOG_ERROR(
-        "data import discard unconfirmed | batch_id={} user={} exit_code={} "
-        "code=discard_failed",
-        batch_id, operator_name, outcome.exit_code);
     done(discard_failed_result());
 }
 

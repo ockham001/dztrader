@@ -170,7 +170,7 @@ TEST(BatchOptionsTest, GcParseRejectsInvalidValues) {
 }
 
 // ----------------------------------------------------------------------------
-// usage 文本：必须覆盖子进程调用方依赖的选项与退出码（与 provider_error.h 同源）
+// usage 文本：必须覆盖子进程调用方依赖的选项与退出码（取值源 import_cli_exit_codes.h）
 // ----------------------------------------------------------------------------
 
 TEST(BatchOptionsTest, UsageTextsCoverDocumentedOptionsAndExitCodes) {

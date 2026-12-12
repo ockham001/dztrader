@@ -178,20 +178,29 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   `market_version` 令牌提交时原样带回；dzweb 提交前重算并与请求令牌比对，不符回 409 `preview_stale`
   （确定失败、未写库），恢复路径就是重新 GET 详情拿新令牌。
 - **命令编排**走 #816 的 `ProcessRunner`（专用线程跑子进程、结果投递回 IO 线程，不阻塞单 IO 线程）；取数 runner
-  超时 10 分钟，**大于** CLI 自己的 300 s 本地看门狗（超时先由 CLI 归类并把批次置 failed）。子进程可执行文件是
-  dzweb 同级 `dzdp_gm/` 子目录里的 `dzdp_gm`（GM SDK 伴生库必须一进程一目录），创建批次前做一次存在性预检：
-  预检失败回 502 `provider_spawn_failed`，且批次行已置 `failed` 供追溯（契约 §2.12.2 的确定失败语义）。
+  超时 10 分钟（**大于** CLI 自己的 300 s 本地看门狗——CLI 到点直接退出、不写库，批次停在 `fetching`；dzweb
+  在完成回调里按退出码 10 归类为 `provider_unreachable` 并置 `failed`，供追溯与重试）；commit / discard 的 runner
+  超时 2 分钟，读详情时的 gc 核对 1 分钟。子进程可执行文件是 dzweb 同级 `dzdp_gm/` 子目录里的 `dzdp_gm`
+  （GM SDK 伴生库必须一进程一目录）。创建批次时**先落批次头、再做可执行文件存在性预检**：预检失败回 502
+  `provider_spawn_failed`，且批次行置 `failed` 供追溯（契约 §2.12.2 的确定失败语义）。
 - **三种失败语义**（契约 §2.12.4，`data_import_service.cpp` 是唯一判定处）：「确定失败」（400 / 404 /
   409 `preview_stale` / 500 `commit_rolled_back` / 503 不可用）、「结果未确认」（504 / 500
   `commit_unconfirmed`——**不得说成功、不得自动重试**）、「正在处理中」（409 `batch_busy`）。子进程退出码到
   HTTP 的映射只引用 `libs/marketstore/include/dztrader/marketstore/import_cli_exit_codes.h`（唯一码表，CLI 侧 `provider_error.h` 别名引用）。
-- **未确认批次的收敛**：`committing` + `failure.code=commit_unconfirmed` 的批次在下一次读详情时由 dzweb spawn
+- **未确认批次的收敛**：子进程超时 / 被杀 / 退出码不可判时，dzweb 先给仍处 `committing` 的批次补记
+  `failure.code=commit_unconfirmed`（CLI 在这些路径上来不及写分类；契约 §2.12.3「结果未确认时也会有值」）；
+  `committing` + 该码的批次在下一次读详情时由 dzweb spawn
   `dzdp_gm gc --batch-id N --committing-stale-seconds 0` 核对结果（复用 #820 的唯一收敛实现，不在 dzweb 里复制
   「重算 plan → 判定已提交/未提交」规则），回读后返回；核对失败仍是未确认。
 - **降级不冒充成功**：暂存不可用回 503 `staging_unavailable`、行情库不可用回 503 `store_unavailable`（都带
   `reason`），批次不存在回 404 `batch_not_found`；**不**返回 0 行 / 空预览冒充空结果。
-- **审计**：创建 / 提交 / 取消都记日志（批次号、提供商、模式、操作人、各计数；失败带机器码），成功不广播
-  `data_changed`（同数据浏览器删行的已知例外，契约 §2.11）。
+- **审计**：创建 / 提交 / 取消都记日志——成功记 INFO（批次号、提供商、模式、操作人、各计数），失败记
+  WARN / ERROR（同一组字段 + 机器码 / 原因码；400 无 code 的请求体错误在日志侧记 `bad_request` 归类词）；
+  成功不广播 `data_changed`（同数据浏览器删行的已知例外，契约 §2.11）。
+- **共享定义只有一份**：批次头行结构 / 时间格式助手 / 暂存库 503 reason 词表 / `provider → dzdp_<provider>`
+  推导都在 `libs/marketstore`（`import_staging_schema.h`、`import_batch_state.h`），CLI 侧
+  （`apps/dp/gm/staging_store.h`、`provider_identity.h`、`fetch_options.h`）以别名的形式引用——两侧各写一份
+  会在改列 / 改码时静默分裂。
 
 ## 交易数据读路径（#246/#247/#248/#249/#250，ADR 0043）
 
