@@ -378,9 +378,10 @@ TEST_F(DataProviderConfigTest, SafeJsonMasksTokenAndProjectsContractFields) {
 TEST_F(DataProviderConfigTest, RedactReplacesEveryOccurrence) {
     DataProviderConfig config;
     config.token = "s3cr3t";
-    const std::string text = "connect failed token=s3cr3t endpoint=10.0.0.5:7001 retry s3cr3t";
+    // 末尾带后缀：覆盖「最后一个命中在串尾」之外的收尾 append 路径（否则删掉它仍绿）
+    const std::string text = "connect failed token=s3cr3t endpoint=10.0.0.5:7001 retry s3cr3t.";
     EXPECT_EQ(redact_data_provider_token(text, config),
-              "connect failed token=<TOKEN> endpoint=10.0.0.5:7001 retry <TOKEN>");
+              "connect failed token=<TOKEN> endpoint=10.0.0.5:7001 retry <TOKEN>.");
 }
 
 TEST_F(DataProviderConfigTest, RedactKeepsTextWhenTokenEmpty) {

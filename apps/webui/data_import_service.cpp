@@ -1702,6 +1702,9 @@ void DataImportService::list_providers(Done done) {
         done(provider_config_failed_result());
         return;
     }
+    // 读端点只拒绝 schema 级非法（load_or_create 已把解析 / 类型错误转成异常 → 500）：值级
+    // 非法（如 endpoint 形态不对）原样投影，由 PUT 的保存校验拦截——若这里也 500，页面就没有
+    // 表单可用于修正手改坏的配置，反而把一次可自愈的错误变成死路。
     nlohmann::json providers = nlohmann::json::array();
     for (const ImportProvider& provider : import_provider_catalog()) {
         providers.push_back(provider_view_json(provider, config));

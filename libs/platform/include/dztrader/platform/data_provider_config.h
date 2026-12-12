@@ -124,8 +124,9 @@ const char* data_provider_config_problem(const DataProviderConfig& config) noexc
 /// 保存校验（写端点用）：提供商标识 / 令牌 / 终端地址的基本校验，**不判 enabled**。
 ///
 /// 停用是合法配置（`enabled=false` 由取数端拒绝，不是「写不进去的脏数据」），因此保存
-/// 校验与 {@link data_provider_config_problem} 的「取数可用性」口径必须分开；两者共用
-/// 同一份字段校验实现（本函数是那份实现的唯一出口，取数校验在它之后追加 enabled 判定）。
+/// 校验与 {@link data_provider_config_problem} 的「取数可用性」口径必须分开：两者共用
+/// 同一份字段校验实现，取数校验在共用实现之前先判 provider（顺序同下）与 `enabled`，
+/// 保存校验只走共用实现。
 ///
 /// @return `nullptr` = 字段合法；否则为静态短码，按下面顺序**短路**判定：
 ///   - `"provider_unknown"`：provider 不是 {@link kDataProviderIdGm}

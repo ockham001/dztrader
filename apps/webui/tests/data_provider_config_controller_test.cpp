@@ -285,10 +285,13 @@ TEST_F(DataProviderConfigCtrlTest, GetProvidersUnconfiguredHasNullConfig) {
 
 TEST_F(DataProviderConfigCtrlTest, GetProvidersFailsOnMalformedConfig) {
     std::filesystem::create_directories(configs_dir_);
-    // 损坏的 token 行：响应与异常都不得把明文片段带出去
+    // 损坏的 token 行：响应与日志都不得把明文片段带出去
     write_file_text(config_path(), R"({"provider":"gm","token":"leaky-token-822")");
-    expect_error(get_providers(), drogon::k500InternalServerError, "provider_config_failed",
+    const drogon::HttpResponsePtr response = get_providers();
+    expect_error(response, drogon::k500InternalServerError, "provider_config_failed",
                  "provider config failed");
+    // 判别力断言：错误体内不得出现损坏文件里的明文片段（实现若把 parse 错误原文带出即红）
+    EXPECT_EQ(response->getBody().find("leaky-token-822"), std::string::npos);
 }
 
 TEST_F(DataProviderConfigCtrlTest, GetProvidersConfiguredIgnoresEnabledFlag) {

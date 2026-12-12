@@ -182,7 +182,10 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
     endpoint `host:port` 形态）**不做连通性探测**（要真连终端且消耗配额；连通性错误在取数时暴露）；
     非法 provider → 400 `invalid_provider`，类型 / 长度 / 值非法 → 400 无 code `bad request`，读写失败 →
     500 `provider_config_failed`（确定失败，原子写保证旧配置不变）。配置在下一次取数子进程启动时生效，
-    无需重启 dzweb。
+    无需重启 dzweb。`enabled` 只存在于配置文件（取数端据此拒绝），**不在** REST 投影内、本页不可停用
+    ——契约 §2.12.1 的 `config` 只有 `token` / `endpoint` 两键（要经 UI 启停须先改契约）。
+  - GET 的「非法」只到 schema 级：无法解析 / 字段类型非法的文件 → 500；**值级**非法（如 endpoint 形态
+    不对但仍是字符串）原样投影、由 PUT 校验拦截——否则页面会陷入「读失败 → 没有表单可修正」的死路。
 - **写入边界**（ADR 0082 决策 3）：dzweb 只写 `platform.db` 的批次头 / 状态（`data_import_store.h`）；
   `market.db` 的写库全在 `dzdp_gm` 子进程里（fetch 写暂存、commit 应用、discard 清暂存、gc 回收）。dzweb 用
   **`platform.db` 里的批次行**做状态机（`fetching → ready → committing → committed`，终态 `discarded` /

@@ -1419,6 +1419,8 @@ describe('DataView（#822 数据提供商凭据配置）', () => {
     const card = wrapper.find('[data-test="provider-config-card"]').element
     const header = wrapper.find('.page-header').element
     expect(header.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const table = wrapper.find('.data-view__table').element
+    expect(card.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     wrapper.unmount()
   })
 

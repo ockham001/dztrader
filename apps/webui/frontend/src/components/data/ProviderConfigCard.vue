@@ -28,8 +28,6 @@ import type { ProviderView } from '@/types/dataProvider'
 
 /** v1 唯一提供商：掘金量化（契约 rest §2.12.1「编译期声明序，v1 只有 gm」）。本票只做这一条 */
 const PROVIDER_ID = 'gm'
-/** 服务端只回读的脱敏占位符（契约 rest §2.12.1）：提交它 = 保留旧令牌 */
-const MASKED_TOKEN = '****'
 
 /** label↔input 配对走 `useFieldId`（#233）：同页多实例 / 未来多提供商卡片不会撞 id */
 const fieldId = useFieldId()
@@ -48,6 +46,13 @@ const configured = ref(false)
 /** 表单草稿：初值 = 服务端回读值；token 保持脱敏占位符 = 保留旧值 */
 const endpointInput = ref('')
 const tokenInput = ref('')
+/**
+ * 服务端回读的脱敏占位符（契约 rest §2.12.1）：编辑前的基准值。
+ *
+ * 不在前端另写 `"****"` 字面量——占位符的真相源是服务端投影（`kDataProviderTokenMask`），
+ * 前端若硬编码一份，占位符变更时会把它当新令牌提交、覆盖真实凭据。未配置时为空串。
+ */
+const maskedToken = ref('')
 
 /** 提交态：saving 期间按钮禁用防重复提交；成功 / 失败都走行内文案（不弹 toast） */
 const saving = ref(false)
@@ -101,6 +106,7 @@ async function load(): Promise<void> {
     endpointInput.value = found.config?.endpoint ?? ''
     // token 只展示服务端回读的脱敏值；config 为 null（未配置）时令牌框为空
     tokenInput.value = found.config?.token ?? ''
+    maskedToken.value = tokenInput.value
   } catch (error: unknown) {
     provider.value = null
     loadError.value = providerLoadErrorText(error)
@@ -120,21 +126,23 @@ async function save(): Promise<void> {
   saving.value = true
   saveError.value = ''
   saveOk.value = ''
-  const submittedToken = tokenInput.value === MASKED_TOKEN ? MASKED_TOKEN : tokenInput.value
-  // 是否本次真正输入了新令牌（空串 / 占位符都表示「保留旧值」，不构成新配置）
-  const enteredNewToken = tokenInput.value !== MASKED_TOKEN && tokenInput.value.trim() !== ''
+  // 未被改动（等于 GET 回读的占位符）= 原样回传占位符 → 服务端保留旧值；输入新值才发送新值。
+  const submittedToken =
+    tokenInput.value === maskedToken.value ? maskedToken.value : tokenInput.value
   try {
     const result = await dataProvidersApi.updateProvider(PROVIDER_ID, {
       token: submittedToken,
       endpoint: endpointInput.value.trim(),
     })
-    // 用响应回填：endpoint 以服务端为准；token 统一显示占位符（响应不含明文，空串除外）
+    // 用响应回填：endpoint / 脱敏 token 都以服务端回读为准（响应不含明文）
     endpointInput.value = result.config.endpoint
-    tokenInput.value = result.config.token === '' ? '' : MASKED_TOKEN
+    tokenInput.value = result.config.token
+    maskedToken.value = result.config.token
     // PUT 响应没有 configured：按 GET 的同一口径自行推导（token 与 endpoint 均非空才
-    // 「配置完整可用」）——endpoint 被清空即回到未配置；未配置则要求本次输入了新令牌。
-    // 令牌无法经本表单删除（空串 / 占位符都表示保留旧值），因此旧配置不会因这里而丢失。
-    configured.value = result.config.endpoint.trim() !== '' && (configured.value || enteredNewToken)
+    // 「配置完整可用」）——保存成功即证明服务端已有非空 token（校验拦住了 token_empty），
+    // 因此这里直接用回读值复算，不引入「本次是否输入新令牌」这类与 GET 不同的第二套判据。
+    configured.value =
+      result.config.token !== '' && result.config.endpoint.trim() !== ''
     saveOk.value = '已保存'
   } catch (error: unknown) {
     saveError.value = providerSaveErrorText(error)

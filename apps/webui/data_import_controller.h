@@ -109,7 +109,7 @@ public:
                      const std::string& batch_id);
 
 private:
-    /// 写端点 / 配置读端点的统一前置：admin 判定 + 操作人提取（返回空串 = 拒绝，已回调 403）。
+    /// 写端点 / 配置读端点的统一前置：admin 判定 + 操作人提取（`nullopt` = 拒绝，已回调 403）。
     ///
     /// 这是本控制器内 admin 判定的**唯一调用点**：七个 handler 里五个需要 admin（三个批次
     /// 写端点 + 两个提供商配置端点，配置读也仅 admin），避免五份「取 user_id + 调 is_admin
