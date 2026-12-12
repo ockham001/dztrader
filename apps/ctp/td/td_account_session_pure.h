@@ -90,14 +90,14 @@ public:
     /// 「会话未知」档的键值（两维皆 0）。登录日装载从历史行重建、以及没有会话坐标的历史
     /// 登记路径用它；查询时它排在精确档**之后**。命名出来是为了不把 `{0, 0}` 字面量散在
     /// 各处 —— 这个值有语义（未知），不是随手填的默认值。
-    /// （用 `inline` 自由常量而非类内 `static constexpr`：`SessionKey` 带 NSDMI，作为类内
-    /// `constexpr` 成员的初值在 GCC 上要求初始化器在类结束前完整可用，会直接编译失败。）
+    /// （用静态成员**函数**而非类内 `static constexpr` 常量：`SessionKey` 带 NSDMI，把它作为
+    /// 类内 `constexpr` 成员的初值，GCC 要求该初始化器在类结束前完整可用，会直接编译失败。）
     [[nodiscard]] static SessionKey unknown_session() noexcept { return SessionKey{}; }
 
-    /// 按 `order_ref` 查 DzOrderId, 未找到返回 nullptr（只查**会话未知**档）。
+    /// 按 `order_ref` 查 DzOrderId, 未找到返回 nullptr（**只查**会话未知档）。
     ///
-    /// 只查**会话未知**档。生产识别路径一律用带 `SessionKey` 的重载（回报自带会话字段，
-    /// 不带就分辨不出跨会话同号）；本重载服务于测试与 `seed_order_ref_for_test` 注入。
+    /// 生产识别路径一律用带 `SessionKey` 的重载（回报自带会话字段，不带就分辨不出跨会话
+    /// 同号）；本重载服务于测试与 `seed_order_ref_for_test` 注入。
     const DzOrderId* find_by_order_ref(const std::string& order_ref) const;
 
     /// 按 `(会话, order_ref)` 查 DzOrderId；**先精确、后会话未知**。
@@ -117,7 +117,7 @@ public:
                              const std::string& order_ref,
                              DzOrderId order_id);
 
-    /// 按 `order_ref` 登记进**会话未知**档（等价于传 `kUnknownSession`）。
+    /// 按 `order_ref` 登记进**会话未知**档（等价于传 `unknown_session()`）。
     ///
     /// 唯一的非测试调用方是 `seed_order_ref_for_test`（测试注入口）；生产登记一律带会话。
     void insert_by_order_ref(const std::string& order_ref, DzOrderId order_id);

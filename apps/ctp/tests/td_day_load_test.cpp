@@ -1197,8 +1197,12 @@ TEST_F(TdDayLoadTest, OrderExtLegsRoundTripThroughPersistWriter) {
         // 只测父单主 leg 的坐标会漏掉「数组元素里的会话键写 A 读 B」。
         EXPECT_EQ(restored.legs[0].front_id, 1);
         EXPECT_EQ(restored.legs[0].session_id, 1234);
+        EXPECT_EQ(restored.legs[1].front_id, 1);
         EXPECT_EQ(restored.legs[1].session_id, 5678)
             << "a leg from the reconnected session keeps its own session id";
+        // 未回报的 leg 两者皆 0：写端对 0 不写键，读端缺键取 0，无法区分「写了 0」与「没写」
+        // —— 这条钉的是「不得把别的 leg 的坐标串过来」，不是「0 被写对了」。
+        EXPECT_EQ(restored.legs[2].front_id, 0);
         EXPECT_EQ(restored.legs[2].session_id, 0)
             << "an unreported leg has no counter session coordinate (writes no key)";
         EXPECT_EQ(day.orders[1].legs.size(), 0u)
