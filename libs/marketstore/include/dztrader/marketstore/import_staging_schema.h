@@ -4,7 +4,7 @@
  *
  * 归属：第三方合约导入的**暂存数据模型**。语义源是《帧契约：rest》§2.12（导入端点组、
  * 批次状态机、预览形状）、《帧契约：合约信息》§4（`instruments` 15 列）与
- * [ADR 0082](../../../../docs/adr/0082-third-party-instrument-import-writer.md)
+ * [ADR 0082](../../../../../docs/adr/0082-third-party-instrument-import-writer.md)
  * 决策 2（暂存落 `platform.db`，绝不碰 `market.db` 的 schema）与决策 3
  * （`dzweb` 写批次头与状态；暂存行由数据提供商工具子进程写）。
  *

@@ -61,8 +61,21 @@ using instruments_internal::parse_utc_iso8601_epoch_ms;
 /// 导入不做替换、新增行取平台默认值）。
 constexpr double kImportStepSize = 1.0;
 
-/// `instruments` 表尾的平台内部列（`gateway`）在声明里的下标（构建 SQL 时按声明序，不手写）。
-constexpr std::size_t kGatewayColumnIndex = 14;
+/// `instruments` 表尾的平台内部列（`gateway`）在声明里的下标：**按列名从声明现取**，
+/// 不手写数字——写死下标会在将来追加 / 移动列时静默错位，而列序的唯一真相源是
+/// `instruments_schema()`（`dbschema` 的声明纪律）。
+std::size_t gateway_column_index() {
+    static const std::size_t index = [] {
+        const auto& columns = instruments_schema().columns;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            if (columns[i].name == "gateway") {
+                return i;
+            }
+        }
+        throw std::logic_error("instruments schema has no gateway column");
+    }();
+    return index;
+}
 
 std::string quote_identifier(std::string_view identifier) {
     std::string quoted = "\"";
@@ -130,7 +143,12 @@ struct RawCell {
 }
 
 /// 一列 -> `InstrumentRecord` 字段（写端表示层的反向；B 类文本日期解析回 `DzDate`、
-/// C 类 NULL -> 空串 / 0）。`gateway`（下标 14）不在这里处理——它不属于合约属性。
+/// C 类 NULL -> 空串 / 0）。
+///
+/// 下标 = `instruments_schema()` 的**声明序**（列序的唯一真相源；建表 DDL / upsert SQL /
+/// 策略投影 / 本映射全部由它排序）。本函数就是「列 → 记录字段」的映射实现，新增列时唯一
+/// 需要同步的地方是这里与 `InstrumentRecord`；`default` 分支刻意静默忽略（`gateway` 是平台
+/// 内部列、不属于合约属性，由调用方按 `gateway_column_index()` 单独取）。
 void decode_instrument_cell(InstrumentRecord& record,
                             std::size_t index,
                             ColumnType type,
@@ -232,7 +250,7 @@ public:
         row.present = true;
         for (std::size_t i = 0; i < schema.columns.size(); ++i) {
             const RawCell cell = read_cell(stmt_, static_cast<int>(i), schema.columns[i].type);
-            if (i == kGatewayColumnIndex && schema.columns[i].name == "gateway") {
+            if (i == gateway_column_index()) {
                 row.gateway = cell.is_null ? std::string{} : cell.text;
                 continue;
             }
@@ -289,6 +307,20 @@ bool existing_number_empty(double value) { return !(value > 0) || !std::isfinite
 bool existing_date_empty(std::int32_t days) { return is_empty_date_days(days); }
 
 bool existing_option_type_empty(std::int32_t option_type) { return option_type == 0; }
+
+/// 写库前把 B 类日期列归一到写端哨兵编码（契约 instrument §4.2「哨兵视为空…写回时按 §4.1
+/// B 类规则落库」）：任何「空」日期（0 / 三个哨兵，含提供商给的 `2038-01-01`）一律归 0，
+/// 由 `bind_instrument()` 落该列的 NA 哨兵（`list_date` → `1900-01-01`、
+/// `last_trade_date` → `9999-12-31`）。只作用于**实际写入**的行（新增 / 值有变化的更新）；
+/// 无变化行不写库，保持库里原值。
+void canonicalize_write_dates(InstrumentRecord& record) {
+    if (is_empty_date_days(record.list_date)) {
+        record.list_date = 0;
+    }
+    if (is_empty_date_days(record.last_trade_date)) {
+        record.last_trade_date = 0;
+    }
+}
 
 /// 报价数值的规范化比较键：NULL 与 0 等值（写端把 0 视为「不适用」/ NULL）
 double canonical_number(double value) { return std::isfinite(value) && value > 0 ? value : 0.0; }
@@ -584,6 +616,7 @@ RowEvaluation evaluate_row(const InstrumentRecord& staged,
         // 4a) 新增行：两模式都记提供商标识；`step_size` 取平台常量。
         InstrumentRecord record = provider;
         record.step_size = kImportStepSize;
+        canonicalize_write_dates(record);
         if (const char* reason = instrument_rejection_reason(record, provider_gateway);
             reason != nullptr) {
             evaluation.reject = reject_from_write_reason(record.instrument_id, reason);
@@ -609,6 +642,7 @@ RowEvaluation evaluate_row(const InstrumentRecord& staged,
         evaluation.action = RowEvaluation::Action::Unchanged;
         return evaluation;
     }
+    canonicalize_write_dates(candidate);
     if (const char* reason = instrument_rejection_reason(candidate, gateway); reason != nullptr) {
         evaluation.reject = reject_from_write_reason(candidate.instrument_id, reason);
         return evaluation;

@@ -35,6 +35,15 @@ namespace {
 
 /// `PRAGMA user_version` 探测（与读路径 `td_probe_schema_version` 的失败分类逐条一致）。
 ///
+/// **为什么本文件仍持一份探测**：本仓另有两处同形读取，职责不同、不能直接合并——
+/// `market_db.cpp` 的 `probe_existing()` 是**建库/自愈探针**（同一次只读连接里还要探四张门禁
+/// 表、并对 SQLITE_CORRUPT / NOTADB 做改名重建分类、其余抛可重试异常），`apps/webui/td_read_db.cpp`
+/// 的 `td_probe_schema_version()` 是**只读降级分类**（要求 `SQLITE_BUSY` 等归 busy 原因码，属
+/// webui 的 HTTP 语义）。本函数只服务「打开既有库的写连接」这一条消费方路径：失败只回扩展错误码
+/// 与 `Status`，由调用方映射原因码。三处的**判定口径**（`PRAGMA user_version` + 扩展错误码读取
+/// 时机）保持一致；把三者合成一份需要把 webui 的降级分类与建库的损坏/重建决策搬进存储层——
+/// 那超出了「收敛写连接打开逻辑」的范围（#818 边界）。
+///
 /// 成败判定相对期望版本在调用方做（本函数只回答「探测到的版本」与「探测本身失败」）：
 /// - prepare 失败 / step 未返回行 → 探测失败，`error_code` 为扩展错误码；
 /// - 成功 → 返回 true 并写入 `version`。

@@ -201,15 +201,40 @@ TEST_F(ImportStagingSchemaTest, ExtraColumnFailsStartupAssertion) {
 }
 
 TEST_F(ImportStagingSchemaTest, WrongColumnTypeFailsStartupAssertion) {
-    // 用「同名但类型/约束不同」的手写表模拟演进过程中的半迁移形态
-    exec_on_platform_db(path_,
-                        "CREATE TABLE data_import_staging ("
-                        "batch_id INTEGER NOT NULL, instrument_id TEXT NOT NULL, "
-                        "exchange_id INTEGER)");
+    // 列名 / 列数 / 列序都与派生声明一致，只有 `contract_size` 的声明类型被改坏：
+    // 断言必须命中「类型不符」这一支（而不是笼统的列数不符），否则类型漂移会被静默放过。
+    const dbschema::TableSchema& declared = instrument_import_staging_schema();
+    std::string ddl = "CREATE TABLE data_import_staging (";
+    for (std::size_t i = 0; i < declared.columns.size(); ++i) {
+        if (i > 0) {
+            ddl += ", ";
+        }
+        const dbschema::ColumnSchema& column = declared.columns[i];
+        const char* type = "TEXT";
+        if (column.type == dbschema::ColumnType::Real) {
+            type = "REAL";
+        } else if (column.type == dbschema::ColumnType::Integer) {
+            type = "INTEGER";
+        }
+        if (column.name == "contract_size") {
+            type = "TEXT";  // 注入类型漂移
+        }
+        ddl += std::string(column.name) + " " + type;
+        if (column.not_null) {
+            ddl += " NOT NULL";
+        }
+    }
+    // 复合主键只能表级声明（与生产 DDL 同形）
+    ddl += ", PRIMARY KEY (batch_id, instrument_id))";
+    exec_on_platform_db(path_, ddl);
+
     dztrader::marketstore::test::SqliteDb db(path_);
     ASSERT_TRUE(db.ok());
     const std::string mismatch = find_import_staging_schema_mismatch(db.get());
-    EXPECT_FALSE(mismatch.empty());
+    EXPECT_NE(mismatch.find("column=\"contract_size\""), std::string::npos) << mismatch;
+    EXPECT_NE(mismatch.find("type expected=\"REAL\" actual=\"TEXT\""), std::string::npos)
+        << mismatch;
+    EXPECT_THROW(assert_import_staging_schema(db.get()), std::runtime_error);
 }
 
 TEST_F(ImportStagingSchemaTest, RebuiltTableWithoutConstraintsFailsStartupAssertion) {

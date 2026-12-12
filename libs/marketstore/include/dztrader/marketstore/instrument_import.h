@@ -9,7 +9,7 @@
  * ## 两模式的精确语义（契约 instrument §4.2）
  *
  * | 模式 | 已存在的行 | 不存在的行 | `gateway` |
- * |---|---|---|---|
+ * | --- | --- | --- | --- |
  * | **补缺** `FillGaps` | 仅当字段为 NULL / 空串 / 哨兵值时用提供商值补，其余保持原值 | 新增 |
  * 保持原值 | | **覆盖** `Overwrite` | 提供商能提供的列全部替换，其余保持原值 | 新增 |
  * 替换成提供商标识 |
@@ -32,8 +32,11 @@
  * - 郑商所三位月份规范化：复用 `normalize_czce_instrument_id()`（`czce_instrument_id.h`）。
  *
  * @note `plan_instrument_import()` 与 `apply_instrument_import()` 走**同一个**逐行判定实现，
- *       预览与提交不会出现「预览说可补、提交结果不同」的语义分叉（契约 rest §2.12.3 的预览
- *       就是提交前按当前库重算）。
+ *       但数据库状态语义不同：预览每行都按**当前库**判定（不落库、不缓存，契约 rest §2.12.3），
+ *       提交按暂存行顺序逐行应用（后者能看见前者刚写入的行，符合「字段空值判定按执行时的数据库
+ *       当前状态逐行做」）。因此仅当**同一批内两行规范化后落到同一个 `instrument_id`**（例：
+ *       一条三位 `MA601` 与一条已是四位的 `MA1601`）时，提交的第二行会命中第一行的写入、计数
+ *       按真实库效果给出——这种「批内自碰撞」不是预览要模拟的语义。
  */
 #ifndef DZTRADER_MARKETSTORE_INSTRUMENT_IMPORT_H_
 #define DZTRADER_MARKETSTORE_INSTRUMENT_IMPORT_H_

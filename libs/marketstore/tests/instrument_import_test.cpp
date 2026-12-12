@@ -930,5 +930,38 @@ TEST_F(InstrumentImportTest, SuffixedFuturesIdIsRejectedAsNamespaceMismatch) {
               1);
 }
 
+/// 契约 instrument §4.2：哨兵视为空，「写回时按 §4.1 B 类规则落库」。新增行收到的提供商
+/// 哨兵（`last_trade_date=2038-01-01` 未退市哨兵、`list_date=9999-12-31` 错列哨兵）必须在
+/// 写库前归一到该列的 NA 哨兵，不得原样落库（否则库里出现「2038 到期」这种非法日期语义）。
+TEST_F(InstrumentImportTest, InsertNormalizesProviderDateSentinelsToColumnNa) {
+    InstrumentRecord provider = make_provider_record("rb2701");
+    provider.list_date = dztrader::Date{9999, 12, 31}.days_since_epoch();
+    provider.last_trade_date = dztrader::Date{2038, 1, 1}.days_since_epoch();
+    const InstrumentRecord rows[] = {provider};
+
+    const InstrumentImportSummary summary = apply_rows(rows, InstrumentImportMode::FillGaps);
+    ASSERT_EQ(summary.counts.insert, 1);
+    EXPECT_EQ(text_of("rb2701", "last_trade_date"), "9999-12-31");
+    EXPECT_EQ(text_of("rb2701", "list_date"), "1900-01-01");
+}
+
+/// 覆盖模式对**不存在的行**同样是「新增」（两模式的新增语义一致：记提供商标识、
+/// `step_size` 取平台常量、`product_id` 用重建值）。
+TEST_F(InstrumentImportTest, OverwriteModeInsertsMissingRowWithProviderGateway) {
+    InstrumentRecord provider = make_provider_record("cu2701");
+    provider.exchange_id = "SHFE";
+    provider.instrument_name = "copper";
+    provider.product_class = "futures";
+    provider.product_id.clear();  // 提供商不给 product_id：走重建
+    const InstrumentRecord rows[] = {provider};
+
+    const InstrumentImportSummary summary = apply_rows(rows, InstrumentImportMode::Overwrite);
+    ASSERT_EQ(summary.counts.insert, 1);
+    EXPECT_EQ(summary.counts.fill, 0);
+    EXPECT_EQ(text_of("cu2701", "gateway"), kProviderGateway);
+    EXPECT_EQ(text_of("cu2701", "product_id"), "cu");
+    EXPECT_DOUBLE_EQ(double_of("cu2701", "step_size"), 1.0);
+}
+
 }  // namespace
 }  // namespace dztrader::marketstore

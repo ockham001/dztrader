@@ -82,7 +82,7 @@ inline constexpr const char* kTdMarketReasonField = "market_reason";
 /// `nullptr`——不属于「库不可用」分类，由调用方决定兜底（行情库类路径按 open_failed）。
 ///
 /// 只读连接（`TdReadConnection::open_market` 内部）与删除行的写连接
-/// （`data_browser_delete.cpp` 的 `MarketWriteConnection`）共用；禁止第二份映射。
+/// （`data_browser_delete.cpp` 打开的 `marketstore::MarketWriteConnection`）共用；禁止第二份映射。
 const char* td_market_db_reason(int sqlite_error_code);
 
 /// 是否等锁类 SQLite 错误（BUSY / LOCKED；**读 / 写路径共用**）。

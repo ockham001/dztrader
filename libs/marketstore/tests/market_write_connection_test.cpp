@@ -214,6 +214,20 @@ TEST_F(MarketWriteConnectionTest, ExistingDatabaseIsConnectedWithUsableHandles) 
 }
 
 // ============================================================
+// 打开失败：OpenFailed + 底层错误码
+// ============================================================
+
+TEST_F(MarketWriteConnectionTest, DirectoryPathIsOpenFailedWithCantOpen) {
+    // 路径存在但不是可用的 SQLite 库（目录）：存在性检查通过，`sqlite3_open_v2` 失败 →
+    // OpenFailed + SQLITE_CANTOPEN（打开失败分类与收敛前的裸 C API 实现同一口径）。
+    ASSERT_TRUE(std::filesystem::create_directories(path_));
+    const MarketWriteConnection conn = MarketWriteConnection::open_existing(path_, 50);
+    EXPECT_EQ(conn.status(), MarketWriteConnection::Status::OpenFailed);
+    EXPECT_FALSE(conn.connected());
+    EXPECT_EQ(conn.sqlite_code() & 0xFF, SQLITE_CANTOPEN);
+}
+
+// ============================================================
 // 等锁：ProbeFailed + 主码 busy
 // ============================================================
 
