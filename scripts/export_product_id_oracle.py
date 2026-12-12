@@ -16,9 +16,18 @@ CI 没有开发库（`.dztrader_dev/` 被 gitignore），oracle 必须机械导�
 审计时用同一份库 + 同一 `--date` 即可复现逐字节相同的文件。库行数 / 品类分布写进
 元数据，库变化时 fixture 的 diff 会直接显示出来。
 
+## 为什么需要 --check
+
+fixture 是回归的 oracle，所以必须能机械回答一个问题：**入库的这份 fixture 是否仍是
+当前开发库的忠实快照？** 只靠「导出器自身可复现」不够——库变了而 fixture 没重导出时，
+回归测试会拿过期的 oracle 判绿。`--check` 就是这条复核命令：重新查询 `--db`、重新渲染
+表头 + 数据行，与 `--out`（默认即入库 fixture）逐行比对，**不写任何文件**。将来交易所
+改编码格式 / 产品代码规则时，一条命令即可判断当前 fixture 是否仍与原生数据一致。
+
 ## 用法
 
     python3 scripts/export_product_id_oracle.py                  # 默认库 → 默认 fixture
+    python3 scripts/export_product_id_oracle.py --check          # 只比对，不写文件（0=一致）
     python3 scripts/export_product_id_oracle.py --db <db> --date 2026-01-02 --out <csv>
     python3 scripts/export_product_id_oracle.py --help
 
@@ -37,15 +46,28 @@ source_rows / class_counts / excluded_product_classes / columns），第 9 行�
 `excluded_product_classes=spread,unknown` 记录的是**回归测试**不参与比较的两类
 （契约 §5.2：提供商不提供套利 / 组合）；fixture 本身仍导出全部行，不丢数据。
 
+## `--check` 模式（比较口径）
+
+- 用 `--db`（默认同现状）重新查询并渲染，与 `--out` 指向的**现有 fixture** 比较
+  「表头 + 数据行」；
+- 文件开头连续的 `# ` 行整体忽略（banner / exported_at / source_db / 行数统计都会随导出
+  时刻变化，不属于 oracle 内容）；
+- 从第一条非注释行（表头）起逐行比较：行序、字段值、行数都参与；fixture 不是合法 UTF-8
+  或数据行不是 5 列时同样判不一致；
+- 不一致时打印前 10 条差异（`fixture-only` / `db-only` / 字段差异 / 行序），退出码 1；
+- `--check` 只读：绝不写 fixture，也不创建目录（fixture 或库不存在 = 退出码 2）。
+
 ## 只读保证
 
 始终用 `file:<abs>?mode=ro` URI 打开（WAL 库 busy 时短暂重试），脚本绝不写库。
 
 ## 退出码
 
-- 0：导出成功（stdout 打印行数、class_counts、db / out 路径）
-- 1：库里的字段含 CSV 非法字符（逗号 / 换行），拒绝产出坏 CSV
-- 2：环境或输入错误（库不存在、表 / 列缺失、查询失败、写文件失败）
+- 0：导出成功（stdout 打印行数、class_counts、db / out 路径）；或 `--check` 比对一致
+- 1：库字段含 CSV 非法字符（逗号 / 换行）拒绝产出坏 CSV；或 `--check` 发现不一致
+  （含 fixture 不是本脚本产出的格式）
+- 2：环境或输入错误（库不存在、表 / 列缺失、查询失败、写文件失败；`--check` 时
+  fixture 不存在 / 不可读）
 """
 
 from __future__ import annotations
@@ -56,6 +78,8 @@ import sqlite3
 import sys
 import tempfile
 import time
+from collections import Counter
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 
@@ -78,6 +102,7 @@ SELECT_SQL = (
 CONNECT_TIMEOUT_SECONDS = 5.0
 BUSY_RETRIES = 5
 BUSY_RETRY_DELAY_SECONDS = 0.2
+CHECK_DIFF_LIMIT = 10
 
 
 class OracleExportError(Exception):
@@ -166,6 +191,147 @@ def render_fixture(
     return "\n".join(lines) + "\n", class_counts
 
 
+# ---------------------------------------------------------------------------
+# --check：复核入库 fixture 是否仍是当前库的忠实快照
+# ---------------------------------------------------------------------------
+
+
+def split_fixture_section(text: str) -> tuple[list[str], list[str]]:
+    """把 fixture 拆成 (开头连续 `# ` 元数据行, 表头+数据行)；元数据不参与 --check。"""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    index = 0
+    while index < len(lines) and lines[index].startswith("# "):
+        index += 1
+    return lines[:index], lines[index:]
+
+
+def _parse_fixture_data(
+    lines: list[str], label: str, note: Callable[[str], None]
+) -> list[list[str]]:
+    """按无引号 CSV 解析 fixture 数据行；列数不对只记差异、不中断后续定位。"""
+    rows: list[list[str]] = []
+    expected = len(COLUMNS)
+    for position, line in enumerate(lines, start=1):
+        fields = line.split(",")
+        if len(fields) != expected:
+            note(f"{label} data line {position} has {len(fields)} field(s), expected {expected}")
+            continue
+        rows.append(fields)
+    return rows
+
+
+def diff_fixture(
+    existing_text: str, fresh_text: str, *, limit: int = CHECK_DIFF_LIMIT
+) -> tuple[int, list[str]]:
+    """比较「表头 + 数据行」，返回 (差异总数, 前 limit 条描述)；0 条 = 一致。
+
+    口径：开头连续的 `# ` 行整体忽略；从第一条非注释行起逐行比较，行序、字段值、行数
+    都参与；fixture 结构不合法（非 UTF-8 由调用方判、列数不对、id 重复）也算差异。
+    """
+    _, existing_lines = split_fixture_section(existing_text)
+    _, fresh_lines = split_fixture_section(fresh_text)
+    if existing_lines == fresh_lines:
+        return 0, []
+
+    total = 0
+    shown: list[str] = []
+
+    def note(message: str) -> None:
+        nonlocal total
+        total += 1
+        if len(shown) < limit:
+            shown.append(message)
+
+    if not existing_lines:
+        note("fixture has no header/data section (empty or metadata-only file)")
+        return total, shown
+
+    if existing_lines[0] != fresh_lines[0]:
+        note(f"header differs: fixture={existing_lines[0]!r} expected={fresh_lines[0]!r}")
+
+    fixture_rows = _parse_fixture_data(existing_lines[1:], "fixture", note)
+    db_rows = _parse_fixture_data(fresh_lines[1:], "db", note)
+
+    fixture_ids = [row[0] for row in fixture_rows]
+    db_ids = [row[0] for row in db_rows]
+    for label, ids in (("fixture", fixture_ids), ("db", db_ids)):
+        duplicates = [iid for iid, count in Counter(ids).items() if count > 1]
+        if duplicates:
+            note(f"{label} has duplicate instrument_id: {', '.join(duplicates[:5])}")
+
+    fixture_by_id = {row[0]: row for row in fixture_rows}
+    db_by_id = {row[0]: row for row in db_rows}
+    for row in fixture_rows:
+        other = db_by_id.get(row[0])
+        if other is None:
+            note(f"fixture-only instrument_id {row[0]!r}")
+        elif row != other:
+            note(f"instrument_id {row[0]!r} differs: fixture={row} db={other}")
+    for row in db_rows:
+        if row[0] not in fixture_by_id:
+            note(f"db-only instrument_id {row[0]!r}")
+
+    if fixture_ids != db_ids:
+        # 行集合与字段都一致、只有顺序不同时也必须算差异（逐行比较的口径）。
+        for position, (fixture_id, db_id) in enumerate(zip(fixture_ids, db_ids), start=1):
+            if fixture_id != db_id:
+                note(
+                    f"row order differs at position {position}: "
+                    f"fixture={fixture_id!r} db={db_id!r}"
+                )
+                break
+        else:
+            note(f"row count differs: fixture={len(fixture_ids)} db={len(db_ids)}")
+
+    return total, shown
+
+
+def check_fixture(
+    rows: list[sqlite3.Row], *, out_path: Path, exported_at: str, source_db: str
+) -> int:
+    """--check 主流程：重新渲染并与现有 fixture 比对表头 + 数据行；只读，不写文件。"""
+    if not out_path.is_file():
+        print(f"product-id oracle: error: fixture not found | out={out_path}", file=sys.stderr)
+        return 2
+    try:
+        existing_bytes = out_path.read_bytes()
+    except OSError as exc:
+        print(
+            f'product-id oracle: error: fixture unreadable | out={out_path} error="{exc}"',
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        fresh_text, _ = render_fixture(rows, exported_at=exported_at, source_db=source_db)
+    except OracleExportError as exc:
+        print(f"product-id oracle: check failed | db value is not csv-representable: {exc}")
+        return 1
+    try:
+        existing_text = existing_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        print(
+            f'product-id oracle: check failed | fixture is not utf-8 | out={out_path} error="{exc}"'
+        )
+        return 1
+
+    total, differences = diff_fixture(existing_text, fresh_text)
+    if total == 0:
+        print(f"product-id oracle: check ok | fixture={out_path.resolve()} rows={len(rows)}")
+        return 0
+    print(
+        f"product-id oracle: check failed | fixture={out_path.resolve()} "
+        f"db={source_db} differences={total}"
+    )
+    for difference in differences:
+        print(f"  - {difference}")
+    if total > len(differences):
+        print(f"  ... {total - len(differences)} more difference(s) not shown")
+    print("product-id oracle: hint: re-export the fixture if the db is authoritative")
+    return 1
+
+
 def write_atomically(out_path: Path, text: str) -> None:
     """先写同目录临时文件再 os.replace；失败清理临时文件，绝不留下半截 fixture。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,6 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="YYYY-MM-DD",
         help="export date recorded in metadata only (default: today; use a fixed date to reproduce)",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "compare the existing --out fixture's header+data rows against a fresh render of --db "
+            "instead of writing anything (0=match, 1=mismatch, 2=input error)"
+        ),
+    )
     return parser
 
 
@@ -249,6 +423,8 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    if args.check:
+        return check_fixture(rows, out_path=out_path, exported_at=args.date, source_db=source_db)
     try:
         text, class_counts = render_fixture(rows, exported_at=args.date, source_db=source_db)
     except OracleExportError as exc:

@@ -61,6 +61,12 @@ bool all_letters(std::string_view text) noexcept {
     return true;
 }
 
+/// 月份段：3 位（郑商所原生 `YMM` 编码）或 4 位（其余交易所 `YYMM`，以及 §5.1 规范化后的
+/// 郑商所标识）。位数也校验，未知位宽不猜。
+bool is_month_digits(std::string_view text) noexcept {
+    return (text.size() == 3 || text.size() == 4) && all_digits(text);
+}
+
 /// 行权价数字段：整数 + 可选小数部分（`123` / `123.5`）。实测数据全为整数，小数容错避免把
 /// 交易所的合法格式变更误判成「形态不认识」。
 bool is_price_number(std::string_view text) noexcept {
@@ -111,7 +117,7 @@ bool parse_dashed_option_marker(std::string_view tail, char& marker) noexcept {
                                              ? prefix.substr(segment_begin)
                                              : prefix.substr(segment_begin, dash - segment_begin);
         if (!month_seen) {
-            if (!all_digits(segment)) {
+            if (!is_month_digits(segment)) {
                 return false;
             }
             month_seen = true;
@@ -156,7 +162,7 @@ bool parse_compact_option_marker(std::string_view tail, char& marker) noexcept {
     while (month_end < head.size() && is_digit(head[month_end])) {
         ++month_end;
     }
-    if (month_end == 0) {
+    if (!is_month_digits(head.substr(0, month_end))) {
         return false;
     }
     for (std::size_t i = month_end; i < head.size(); ++i) {
@@ -185,12 +191,16 @@ ProductIdDerivation derived(std::string product_id) noexcept {
     return ProductIdDerivation{.product_id = std::move(product_id), .reason = nullptr};
 }
 
-/// `futures`：月份数字段 → 品种字母；DCE 实测的 `F` 后缀 → `<product>_f`。
-ProductIdDerivation derive_futures(std::string_view tail, std::string_view product_letters) {
-    if (all_digits(tail)) {
+/// `futures`：月份数字段 → 品种字母；DCE 实测的 `F` 后缀 → `<product>_f`。`F` 后缀只在 DCE
+/// 有数据实证，其它交易所出现 `F` 视为未知形态（fail-closed，不猜）。
+ProductIdDerivation derive_futures(std::string_view tail,
+                                   std::string_view product_letters,
+                                   Exchange exchange) {
+    if (is_month_digits(tail)) {
         return derived(std::string(product_letters));
     }
-    if (tail.size() > 1 && tail.back() == 'F' && all_digits(tail.substr(0, tail.size() - 1))) {
+    if (exchange == Exchange::DCE && tail.size() > 1 && tail.back() == 'F' &&
+        is_month_digits(tail.substr(0, tail.size() - 1))) {
         std::string product_id(product_letters);
         product_id += "_f";
         return derived(std::move(product_id));
@@ -198,11 +208,15 @@ ProductIdDerivation derive_futures(std::string_view tail, std::string_view produ
     return failed("unrecognized_instrument_id");
 }
 
-/// `tas`：月份数字段 + `TAS` 后缀 → `<product>_tas`（实测 INE `sc2701TAS`）。
-ProductIdDerivation derive_tas(std::string_view tail, std::string_view product_letters) {
+/// `tas`：月份数字段 + `TAS` 后缀 → `<product>_tas`（实测 INE `sc2701TAS`）。`TAS` 后缀只在
+/// INE 有数据实证，其它交易所出现视为未知形态（fail-closed，不猜）。
+ProductIdDerivation derive_tas(std::string_view tail,
+                               std::string_view product_letters,
+                               Exchange exchange) {
     constexpr std::string_view kTasSuffix = "TAS";
-    if (tail.size() > kTasSuffix.size() && tail.ends_with(kTasSuffix) &&
-        all_digits(tail.substr(0, tail.size() - kTasSuffix.size()))) {
+    if (exchange == Exchange::INE && tail.size() > kTasSuffix.size() &&
+        tail.ends_with(kTasSuffix) &&
+        is_month_digits(tail.substr(0, tail.size() - kTasSuffix.size()))) {
         std::string product_id(product_letters);
         product_id += "_tas";
         return derived(std::move(product_id));
@@ -269,10 +283,10 @@ ProductIdDerivation derive_product_id(std::string_view instrument_id,
     }
     const std::string_view tail = instrument_id.substr(product_letters.size());
     if (product_class == "futures") {
-        return derive_futures(tail, product_letters);
+        return derive_futures(tail, product_letters, exchange->exchange);
     }
     if (product_class == "tas") {
-        return derive_tas(tail, product_letters);
+        return derive_tas(tail, product_letters, exchange->exchange);
     }
     return derive_option(tail, product_letters, exchange->exchange);
 }

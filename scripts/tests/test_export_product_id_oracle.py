@@ -3,13 +3,15 @@
 
 守什么：fixture 是 `instruments.product_id` 原生值的**机械导出**，CI 没有开发库，只能靠
 它当回归 oracle（契约：重建值必须与库内原生值零不匹配，见
-docs/frame_contracts/instrument.md §5.2）。所以导出环节必须自证三件事：
+docs/frame_contracts/instrument.md §5.2）。所以导出环节必须自证四件事：
 
 1. **不丢行**：`source_rows` 与数据行数一致，行按 `instrument_id` 升序、无重复；
 2. **不错列**：8 行元数据键齐全、列头固定、`class_counts` 与实际数据一致，
    `option_type` NULL→空串、`call` / `put` 原样，值不做任何改写；
 3. **可复现**：同一命令跑两次输出字节相同（同库 + 同 `--date`）；库不存在 / 表不存在 /
-   字段含 CSV 分隔符时非零退出，且不留下半截文件。
+   字段含 CSV 分隔符时非零退出，且不留下半截文件；
+4. **可复核**：`--check` 能机械回答「入库 fixture 是否仍是当前库的忠实快照」——一致退 0，
+   库改行 / 删行 / 加行退 1 并打印差异定位，fixture 或库缺失退 2，且 `--check` 不写文件。
 
 用例全部在 `tempfile.TemporaryDirectory()` 的小 sqlite 库里构造，经真实 subprocess 跑
 `scripts/export_product_id_oracle.py`——不依赖开发库、不依赖 cwd、不写死 `/tmp`，
@@ -86,10 +88,18 @@ def create_source_db(path: Path, rows=SOURCE_ROWS) -> None:
 
 
 def run_export(
-    db: Path, out: Path, *, date: str = EXPORT_DATE, cwd: Path | None = None
+    db: Path,
+    out: Path,
+    *,
+    date: str = EXPORT_DATE,
+    cwd: Path | None = None,
+    check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(SCRIPT), "--db", str(db), "--out", str(out), "--date", date]
+    if check:
+        command.append("--check")
     return subprocess.run(
-        [sys.executable, str(SCRIPT), "--db", str(db), "--out", str(out), "--date", date],
+        command,
         capture_output=True,
         text=True,
         cwd=str(cwd) if cwd is not None else None,
@@ -139,9 +149,29 @@ class ExportProductIdOracleTest(unittest.TestCase):
         date: str = EXPORT_DATE,
     ) -> subprocess.CompletedProcess[str]:
         # cwd 依赖是 #815 明确排除的回归面：一律在临时目录里跑（脚本自己按 __file__ 找仓库）。
-        return run_export(db if db is not None else self.db,
-                          out if out is not None else self.out,
+        return run_export(self.db if db is None else db,
+                          self.out if out is None else out,
                           date=date, cwd=self.tmp)
+
+    def check(
+        self,
+        *,
+        db: Path | None = None,
+        out: Path | None = None,
+        date: str = EXPORT_DATE,
+    ) -> subprocess.CompletedProcess[str]:
+        """--check 只比对不写文件；与 export 用同一组临时路径。"""
+        return run_export(self.db if db is None else db,
+                          self.out if out is None else out,
+                          date=date, cwd=self.tmp, check=True)
+
+    def mutate_db(self, statement: str, parameters: tuple[object, ...] = ()) -> None:
+        connection = sqlite3.connect(str(self.db))
+        try:
+            connection.execute(statement, parameters)
+            connection.commit()
+        finally:
+            connection.close()
 
     def assert_no_partial_output(self) -> None:
         self.assertFalse(self.out.exists(), "fixture must not be written on failure")
@@ -251,6 +281,64 @@ class ExportProductIdOracleTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("comma or newline", result.stderr)
                 self.assertFalse(out.exists(), "must not write a malformed fixture")
+
+    def test_check_accepts_consistent_fixture(self) -> None:
+        exported = self.export()
+        self.assertEqual(exported.returncode, 0, exported.stderr)
+        fixture_bytes = self.out.read_bytes()
+
+        # 元数据里的 exported_at 不参与比较：换个 --date 复核仍应一致。
+        result = self.check(date="2026-12-12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("check ok", result.stdout)
+        self.assertEqual(self.out.read_bytes(), fixture_bytes, "--check must not rewrite the fixture")
+
+    def test_check_detects_db_row_changes(self) -> None:
+        self.assertEqual(self.export().returncode, 0)
+        fixture_bytes = self.out.read_bytes()
+
+        # 改一行 product_id：按 instrument_id 定位字段差异。
+        self.mutate_db("UPDATE instruments SET product_id = 'v_x' WHERE instrument_id = 'v2702F'")
+        changed = self.check()
+        self.assertEqual(changed.returncode, 1, changed.stdout)
+        self.assertIn("v2702F", changed.stdout)
+        self.assertIn("differs", changed.stdout)
+
+        # 删一行：fixture 有、库没有。
+        self.mutate_db("DELETE FROM instruments WHERE instrument_id = 'AP612'")
+        deleted = self.check()
+        self.assertEqual(deleted.returncode, 1, deleted.stdout)
+        self.assertIn("AP612", deleted.stdout)
+        self.assertIn("fixture-only", deleted.stdout)
+
+        # 加一行：库有、fixture 没有。
+        self.mutate_db(
+            "INSERT INTO instruments "
+            "(instrument_id, exchange_id, product_class, product_id, option_type) "
+            "VALUES ('zz2701', 'DCE', 'futures', 'zz', NULL)"
+        )
+        added = self.check()
+        self.assertEqual(added.returncode, 1, added.stdout)
+        self.assertIn("zz2701", added.stdout)
+        self.assertIn("db-only", added.stdout)
+        self.assertEqual(self.out.read_bytes(), fixture_bytes, "--check must never write the fixture")
+
+    def test_check_missing_fixture_or_database_exits_2_without_writing(self) -> None:
+        # fixture 不存在：退 2，且不创建目录 / 文件。
+        missing_fixture = self.tmp / "absent" / "oracle.csv"
+        result = self.check(out=missing_fixture)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("fixture not found", result.stderr)
+        self.assertFalse(missing_fixture.exists())
+        self.assertFalse(missing_fixture.parent.exists(), "--check must not create directories")
+
+        # 库不存在：退 2，现有 fixture 保持原样。
+        self.assertEqual(self.export().returncode, 0)
+        fixture_bytes = self.out.read_bytes()
+        result = self.check(db=self.tmp / "missing.db")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("database not found", result.stderr)
+        self.assertEqual(self.out.read_bytes(), fixture_bytes)
 
 
 if __name__ == "__main__":

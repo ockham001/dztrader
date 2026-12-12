@@ -333,6 +333,9 @@ TEST_F(ProductIdOracleTest, CzceOptionSuffixMatchesOptionTypeColumn) {
             continue;
         }
         ASSERT_FALSE(result.product_id.empty());
+        // 先钉住 oracle 列本身的取值域，否则「非 call 一律当 put」会让空串/未知值静默通过。
+        ASSERT_TRUE(row.option_type == "call" || row.option_type == "put")
+            << row.instrument_id << " option_type=" << row.option_type;
         const char suffix = result.product_id.back();
         const char expected = row.option_type == "call" ? 'C' : 'P';
         if (suffix != expected) {
@@ -434,6 +437,22 @@ TEST(ProductIdDerivationTest, UnresolvableInputsReportReasonInsteadOfSilentEmpty
     expect_reason("rb2701.SHFE", "SHFE", "futures", "unrecognized_instrument_id");
     expect_reason("2701", "SHFE", "futures", "unrecognized_instrument_id");
     expect_reason("rb", "SHFE", "futures", "unrecognized_instrument_id");
+    // `F` / `TAS` 后缀只在实测交易所生效：其它交易所的同类形态不得被猜成 `_f` / `_tas`。
+    expect_reason("v2701F", "SHFE", "futures", "unrecognized_instrument_id");
+    expect_reason("rb2702TAS", "SHFE", "tas", "unrecognized_instrument_id");
+    expect_reason("sc2701TAS", "DCE", "tas", "unrecognized_instrument_id");
+    // 月份位宽只接受 3/4 位（郑商所三位与规范化后四位；3 位形态按通用规则也接受，不按交易所收紧）；
+    // 其余位宽不猜。
+    expect_reason("rb7", "SHFE", "futures", "unrecognized_instrument_id");
+    expect_reason("rb27010", "SHFE", "futures", "unrecognized_instrument_id");
+    expect_reason("cu27025C86000", "SHFE", "option", "unrecognized_instrument_id");
+}
+
+TEST(ProductIdDerivationTest, DecimalStrikeToleranceIsExplicit) {
+    // 实测行权价全为整数；保留小数容错（交易所格式变更时不至于整族解析失败），并有用例钉住。
+    expect_derived("cu2702C86000.5", "SHFE", "option", "cu_o");
+    expect_derived("c2703-C-1234.5", "DCE", "option", "c_o");
+    expect_reason("cu2702C.5", "SHFE", "option", "unrecognized_instrument_id");
 }
 
 }  // namespace dztrader::marketstore
