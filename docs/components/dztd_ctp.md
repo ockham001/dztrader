@@ -245,6 +245,12 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
   行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；
   `date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
 
+### trades.ext（成交结算三字段，#802）
+
+- **键集**：`settlement_id` / `broker_order_seq` / `sequence_no`（常量单一来源 `td_persist_records.h` 的 `kTradeExtSettlementId` / `kTradeExtBrokerOrderSeq` / `kTradeExtSequenceNo`，写端 `build_trade_ext` 在 `td_persist_rows.cpp`）。值 = CTP `CThostFtdcTradeField` 的 `SettlementID`（结算编号）/ `BrokerOrderSeq`（经纪公司报单编号）/ `SequenceNo`（序号）原值，三者均为 `int`（来源 `third_party/ctp/.../ThostFtdcUserApiStruct.h`，linux / windows 两份一致）。
+- **用途**：`TradeID` 单独不足以定位一笔成交——柜台侧结算要与交易所组合（#786 Out of Scope 明示的后续票）。本票**只做持久化**，成交明细查询与读端另票。
+- **空值口径**：`0` = 柜台未给 → **不写键**（与 `orders.ext` 的缺省值不写键同惯例；读端缺键取 0）。不新增列、**不升 schema 版本**（交易库 v4 不变）。
+
 ### 提交、积压与重试
 
 - **单事务批提交**：每个 Writer 线程把队列排空为一批，按任务原始序在单事务内执行；**提交成功才出队**并放行批内 flush 哨兵。失败则整批回滚、批保留在 Writer 线程，按退避序列主动重试**同一批**：1s → 2s → 5s → 10s → 30s（末值封顶），不依赖下一次业务事件触发（ADR 0042 决策 2）。

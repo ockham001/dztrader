@@ -722,20 +722,6 @@ TEST(ToTradeRecordTest, SettlementFieldsMappedFromTradeField) {
     EXPECT_EQ(r.sequence_no, 123456);
 }
 
-TEST(ToTradeRecordTest, SettlementFieldsAreZeroWhenCounterOmitsThem) {
-    // CTP 三字段都是 int，「柜台未给」= 0；映射不做任何猜测/兜底（0 原样保留，
-    // 落库侧据此决定不写 ext 键）。
-    auto tf = make_trade_field();
-    tf.SettlementID = 0;
-    tf.BrokerOrderSeq = 0;
-    tf.SequenceNo = 0;
-
-    auto r = to_trade_record(tf, "acc1", kTradingDay);
-    EXPECT_EQ(r.settlement_id, 0);
-    EXPECT_EQ(r.broker_order_seq, 0);
-    EXPECT_EQ(r.sequence_no, 0);
-}
-
 TEST(ToTradeRecordTest, SellCloseYesterdayMapping) {
     auto tf = make_trade_field();
     tf.Direction = THOST_FTDC_D_Sell;

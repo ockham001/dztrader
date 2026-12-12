@@ -77,8 +77,9 @@ inline constexpr char kOrderExtLegPositionEffect[] = "leg_position_effect";
 // (将来) 读端共用同一组常量, 禁止各处各写一份字面量
 //
 // CTP 的 `TradeID` 单独不足以定位一笔成交——柜台侧结算需要「与交易所组合」。本组三个
-// 字段就是柜台/交易所给出的结算定位键，按原值写进**既有的** ext JSON 列（ADR 0041 §1：
-// 柜台差异不进列；**不升 schema 版本、不动业务键 / 唯一键**）。
+// 字段就是柜台/交易所给出的结算定位键，按原值写进**既有的** ext JSON 列（ADR 0041 决策 3：
+// 表列 = 帧业务字段 + seq + gateway + ext，柜台差异不进列；**不升 schema 版本、不动业务键 /
+// 唯一键**）。
 //
 // **字段名出处**：`third_party/ctp/{linux,windows}/ThostFtdcUserApiStruct.h` 的
 // `struct CThostFtdcTradeField`（两份一致）；类型均为 `int`

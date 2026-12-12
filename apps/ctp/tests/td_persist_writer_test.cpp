@@ -554,9 +554,9 @@ TEST_F(TdPersistWriterTest, TradePersistedColumnsExact) {
     EXPECT_TRUE(ext.empty());
 }
 
-// #802: 成交结算三字段走 trades.ext（不新增列、不升 schema 版本）。键名 = 读端常量，
-// 由 td_persist_records.h 单一来源定义；CTP 字段名与类型见 third_party/ctp 的
-// ThostFtdcUserApiStruct.h `CThostFtdcTradeField`。
+// #802: 成交结算三字段走 trades.ext（不新增列、不升 schema 版本）。JSON 键名在用例里
+// **按字面量断言**（不拿生产常量当 oracle：常量写错时共享常量的断言会一起变绿）；CTP
+// 字段名与类型见 third_party/ctp 的 ThostFtdcUserApiStruct.h `CThostFtdcTradeField`。
 TEST_F(TdPersistWriterTest, TradeSettlementFieldsPersistedToExt) {
     PersistWriter writer(db_path_, "gateway_settle_trade", PersistRole::Trade);
     writer.open();
@@ -574,9 +574,9 @@ TEST_F(TdPersistWriterTest, TradeSettlementFieldsPersistedToExt) {
     ASSERT_NO_THROW(
         ext = nlohmann::json::parse(scalar_text("SELECT ext FROM trades WHERE trade_id='T902'")));
     ASSERT_TRUE(ext.is_object());
-    EXPECT_EQ(ext.at(kTradeExtSettlementId).get<int>(), 9021);
-    EXPECT_EQ(ext.at(kTradeExtBrokerOrderSeq).get<int>(), 77);
-    EXPECT_EQ(ext.at(kTradeExtSequenceNo).get<int>(), 123456);
+    EXPECT_EQ(ext.at("settlement_id").get<int>(), 9021);
+    EXPECT_EQ(ext.at("broker_order_seq").get<int>(), 77);
+    EXPECT_EQ(ext.at("sequence_no").get<int>(), 123456);
 }
 
 TEST_F(TdPersistWriterTest, TradeExtOmitsZeroSettlementFields) {
@@ -597,9 +597,9 @@ TEST_F(TdPersistWriterTest, TradeExtOmitsZeroSettlementFields) {
         ext = nlohmann::json::parse(scalar_text("SELECT ext FROM trades WHERE trade_id='T903'")));
     ASSERT_TRUE(ext.is_object());
     ASSERT_EQ(ext.size(), 1u);
-    EXPECT_EQ(ext.at(kTradeExtSettlementId).get<int>(), 9021);
-    EXPECT_FALSE(ext.contains(kTradeExtBrokerOrderSeq));
-    EXPECT_FALSE(ext.contains(kTradeExtSequenceNo));
+    EXPECT_EQ(ext.at("settlement_id").get<int>(), 9021);
+    EXPECT_FALSE(ext.contains("broker_order_seq"));
+    EXPECT_FALSE(ext.contains("sequence_no"));
 }
 
 TEST_F(TdPersistWriterTest, PositionPersistedColumnsExact) {
