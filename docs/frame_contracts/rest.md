@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_failed / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -970,20 +970,20 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **权限**：两个 GET 端点对**所有已认证用户**可读（已认证由 §1 的全局规则保证，handler 不重复判权限，与 §2.9 读端点同型）；删除端点**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。
 
-**只读 + 删行**：本页对数据的写能力**只有删除**；不提供新增、修改与单元格编辑——编辑一律用外部工具（如 DB Browser for SQLite）。删除**不广播** `data_changed`，是 §1「数据变更联动」的**已知例外**（其他客户端不会自动刷新；前端删除成功后自行刷新当前查询）。
+**只读 + 删行**：**数据浏览器**对数据的写能力**只有删除**；不提供逐行新增、修改与单元格编辑——编辑一律用外部工具（如 DB Browser for SQLite）。（同页的第三方导入是 §2.12 的**批量补数通道**，不提供逐行编辑能力，也不改变本节浏览 / 删行语义。）删除**不广播** `data_changed`，是 §1「数据变更联动」的**已知例外**（其他客户端不会自动刷新；前端删除成功后自行刷新当前查询）。
 
-**降级与真错误的分界**：读端点读行情库失败走 200 `{"available":false,"reason":<code>}`（与 §2.9.8 同形；本页只有行情库一个故障域，故字段名是 `reason`，取值就是行情库那套 not_found / schema_mismatch / open_failed / busy，**不含 query_failed**）。**删除失败必须是真错误**（4xx/5xx + `code`，见 §2.11.4），不得返回 `{available:false}` 降级体——「删了」与「以为删了」后果不同，降级语义会让用户误判。
+**降级与真错误的分界**：读端点读行情库失败走 200 `{"available":false,"reason":<code>}`（与 §2.9.8 同形；**本节三个端点**只有行情库一个故障域，故字段名是 `reason`，取值就是行情库那套 not_found / schema_mismatch / open_failed / busy，**不含 query_failed**）。**删除失败必须是真错误**（4xx/5xx + `code`，见 §2.11.4），不得返回 `{available:false}` 降级体——「删了」与「以为删了」后果不同，降级语义会让用户误判。
 
 #### 2.11.1 OFFSET 深翻页例外与边界
 
 **例外**：本页行查询是**按结果集行号随机定位**——无过滤无排序时行号即表行序（默认按业务键升序），有过滤 / 排序时是结果集内的行序。前端滚动条映射 `total` 行号，拖到 60% 直接查第 60% 行起的一段。因此本节端点**允许 OFFSET 深翻页**（`LIMIT/OFFSET`），作用域**仅限本节**：
 
 - 只允许 `market.db` 的上述四张表；
-- 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行），其余三张是编译期种子（93 / 343 / 153 行）；3 万行档实测（WAL、2 MB cache、每请求新连接）`LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
+- 只允许当前量级：最大的是 `instruments`（生产实测 29,816 行；第三方导入补历史合约后会继续增长，见 §2.12），其余三张是编译期种子（93 / 343 / 153 行）；3 万行档实测（WAL、2 MB cache、每请求新连接）`LIMIT 200 OFFSET 29000` = 1.11 ms、`COUNT(*)` = 0.01 ms，不需要锚点索引或游标。
 
 **边界**：§1「交易数据端点通用规则」与 §2.9.2 的「禁止 OFFSET 深翻页」**原文不变、继续有效**，仍只约束 §2.9 交易数据列表。那条禁令的事实前提是「百万行 + dzweb 单 IO 线程 + 游标顺序分页」；本页前提不同（小表、行号定位是产品要求），故在本节说明例外，不改通则。**例外不是先例**：将来把 `trade.db`（百万行级）或任何超过 10 万行的表接进注册表，必须另立 ADR 并改用锚点 / 游标方案，不得直接复用本节的 OFFSET。
 
-**深翻页护栏**：行查询在 `total` 超过 100,000 **且** `offset` 达到 100,000 **且** `offset < total` 时拒绝，回 **400** `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}`，提示先加过滤缩小结果集；`offset >= total` 的请求直接返回空 items，不触发护栏。今天永不触发（最大表 29,816 行），是为将来接入大表留的护栏；`limit` 不参与该判据。
+**深翻页护栏**：行查询在 `total` 超过 100,000 **且** `offset` 达到 100,000 **且** `offset < total` 时拒绝，回 **400** `{"error":"deep offset rejected, add filters first","code":"deep_offset_forbidden"}`，提示先加过滤缩小结果集；`offset >= total` 的请求直接返回空 items，不触发护栏。当前不触发（最大表 29,816 行），是为将来接入大表留的护栏；`limit` 不参与该判据。第三方导入会补入十年退市合约、使 `instruments` 显著增大——**一旦接近 100,000 行，须重新评估本节的 OFFSET 例外**（按 ADR 0078 决策 5「例外不是先例」，提前改用锚点 / 游标而不是抬高阈值）。
 
 #### 2.11.2 表清单
 
@@ -1016,7 +1016,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | tables[].name | string | 真实表名（与 DB Browser 对照用） |
 | tables[].label | string | 中文标签：合约信息 / 交易小节 / 小节时段 / 集合竞价 |
 | tables[].deletable | bool | 该表是否允许删除行（删除端点的权威判据；四张表当前均为 true，字段为将来只读表预留） |
-| tables[].empty_hint | string | 可选；表为空时展示给用户的说明（仅合约字典需要——空表是「sync_instruments 未开启」而非页面故障）；缺省时前端显示通用空态 |
+| tables[].empty_hint | string | 可选；表为空时展示给用户的说明（仅合约字典需要——空表可能是柜台未同步、也可能是尚未导入，但都不是页面故障）；缺省时前端显示通用空态 |
 | tables[].columns | array\<object\> | 列元数据，顺序 = `TableSchema` 声明序；含平台内部列（与 DB Browser 可见列一致），前端不得过滤或重排 |
 | tables[].columns[].name | string | 列名 |
 | tables[].columns[].type | string | `text` / `integer` / `real`（列声明类型） |
@@ -1123,18 +1123,254 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.11.5 写入路径与数据一致性
 
-- **dzweb 直写 `market.db`**：这是 dzweb 对该库的首次写入，`market.db` 的写入者从 2 个（master 建库 / 播种、td 写合约）变为 3 个（ADR 0078）。删除连接使用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；**只读路径的 200 ms 档不变**。
+- **dzweb 直写 `market.db`**：这是 dzweb 对该库的首次写入，`market.db` 的写入者从 2 个（master 建库 / 播种、td 写合约）变为 3 个（ADR 0078），再由第三方导入增加第 4 个写入者——数据提供商工具在子进程里写 `instruments`（ADR 0082，端点见 §2.12；dzweb 自身**仍不写合约表**）。删除连接使用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；**只读路径的 200 ms 档不变**。
 - **dzweb 仍不得建库或改名重建**（ADR 0073 决策 4 的边界不变）：行查询遇库不存在 / 版本不符只降级，删除只回 503；创建、播种与「改名保留 + 新建」仍只有 master 能在启动期执行。
 - **删除语义不对称（必须写清）**：
-  - `instruments` 的删除是**尽力而为**：td 下次全量同步会把它 upsert 回来（`build_upsert_sql` 语义写死）；契约与 UI 都不得说成「永久删除」。
+  - `instruments` 的删除效果**按行的来源分档**：td 写入的行是**尽力而为**——td 下次全量同步会把它 upsert 回来（`build_upsert_sql` 语义写死）；导入补进来的**退市合约行** td 不会写回（td 只返回在市合约），删除接近持久，但**再次导入同一批历史会重新插入**。契约与 UI 都不得说成「永久删除」。
   - 三张小节表的删除是**持久的**：播种门禁按表判定、四张表齐全时 master 启动对 `market.db` 零写入；只有整张表缺失才重建并重新播种，**已删的行不会下次启动被种子复活**。
-  - **两条语义是契约事实，但不再有 UI 载体**：前端不展示逐表删除语义提示（表对象的承载字段已删除，#734），删除确认框只展示**中性通用提示**——不得声称「删除后不可撤销」（该说法对 `instruments` 不成立：td 下次全量同步会写回），也不得按表名硬编码逐表文案。
+  - **以上语义是契约事实，但不再有 UI 载体**：前端不展示逐表删除语义提示（表对象的承载字段已删除，#734），删除确认框只展示**中性通用提示**——不得声称「删除后不可撤销」（该说法对 `instruments` 两种来源都不严格成立：td 行会被下次同步写回、导入的退市行要重新导入才恢复），也不得按表名硬编码逐表文案。
+- **第三方导入写同一张表（先后覆盖关系）**：数据提供商工具按 ADR 0082 写 `instruments`，与 td 写入、本页删行共享同一张表；先后次序是**最后写入者胜**（同键整行 upsert）。td 下次全量同步会把在市合约行覆盖回柜台值（含 `gateway`），因此导入对在市合约的改写只维持到该次同步；退市合约行不会被 td 触碰（契约 instrument §2.1）。导入的成功/回滚语义在 §2.12，且与本节删除一样**不广播 `data_changed`**。
 - 本页不提供新增 / 修改 / 单元格编辑。「删掉整张表 → 重启 master」是重新生成小节数据的唯一可靠入口（用外部工具删表，不经本页）。
-- 删除是**低频 admin 操作**；写入者 3 个时 15 s 写档足以容纳锁竞争（ADR 0073 实施依据：20 写者才在 15 s 档下开始失败）。
+- 删除是**低频 admin 操作**；写入者 4 个时 15 s 写档仍足以容纳锁竞争（ADR 0073 实施依据：20 写者才在 15 s 档下开始失败；删除与导入都是低频 admin 操作，ADR 0082 决策 4）。
 
 **不新增任何帧**：本节端点都是 REST + SQLite 直连，不涉及跨进程协议、不需要 WS 广播（删除不推 `data_changed`）。
 
 前端义务见 §4。
+
+### 2.12 导入（第三方数据提供商）
+
+「数据管理」页（路由 `/data`）的**第三方导入**：admin 手动从数据提供商（v1 只有掘金量化）拉取合约元数据，暂存后预览、再提交或取消。它**不是采集通道**——主力合约来源仍是 CTP 登录同步，导入是应急 / 补历史 / 修库手段（ADR 0082 决策 5）。
+
+写库动作全部由数据提供商工具在子进程中完成（ADR 0082 决策 1/3），dzweb 只做「读写暂存 + 读合约表 + spawn 子进程 + 转发结果」，**不写 `market.db`**（ADR 0078 决策 1 的边界不变）。本组端点**不新增任何帧**、不占帧号；dzweb 与子进程之间不引入帧协议（ADR 0078 已否决该形态）。
+
+<!-- pending-symbol: dzdp_gm (#819) -->
+
+**权限**：批次与预览读端点 = 所有已认证用户；写端点（创建 / 提交 / 取消 / 提供商配置）**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。**提供商配置读端点同样仅 admin**——它返回凭据的脱敏投影，凭据仅 admin 可见（#812 用户故事「仅 admin 才能看到和修改提供商凭据」）；#812「读 = 已认证」只覆盖批次与预览，配置读取不适用。
+
+**批次状态机**：fetching（取数中）→ ready（就绪）→ committing（提交中）→ committed（已提交）；另有终态 discarded（已放弃，用户取消）、abandoned（已淘汰，gc 回收）、failed（失败）。非法状态迁移必须回明确错误（见各端点错误表）。批次头与暂存行住在 dzweb 的 `platform.db`（ADR 0082 决策 2）；暂存表的列定义从 `instruments` 表 schema 声明机械派生，并在启动时断言两张表列集合一致（实现票 #818）。
+
+**端点一览**：
+
+| 方法 / 路径 | 语义 | 权限 |
+|---|---|---|
+| GET `/api/data-import/providers` | 提供商目录 + 当前配置（凭据脱敏） | admin |
+| PUT `/api/data-import/providers/{provider}` | 写提供商配置（字段级 merge） | admin |
+| POST `/api/data-import/batches` | 创建批次并触发取数（异步） | admin |
+| GET `/api/data-import/batches` | 最近批次列表（刷新后恢复在途批次用） | 已认证 |
+| GET `/api/data-import/batches/{batch_id}` | 批次详情 + 预览 | 已认证 |
+| POST `/api/data-import/batches/{batch_id}/commit` | 提交（暂存应用到合约表） | admin |
+| POST `/api/data-import/batches/{batch_id}/cancel` | 取消（只删暂存，合约表不动） | admin |
+
+#### 2.12.1 提供商与配置
+
+`GET /api/data-import/providers`（**仅 admin**）返回提供商目录与当前配置。`token` **始终脱敏为 `"****"`**，任何响应都不返回明文。
+
+```json
+{
+  "providers": [
+    {
+      "id": "gm",
+      "name": "掘金量化",
+      "configured": true,
+      "config": { "token": "****", "endpoint": "192.168.0.20:7001" },
+      "sdk_version": "3.9.10",
+      "product_classes": ["futures", "option"],
+      "disabled_product_classes": [
+        { "id": "equity", "reason": "no contract semantics fields" }
+      ],
+      "exchanges": ["SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX"],
+      "scopes": ["latest", "trading_day"],
+      "modes": ["fill_gaps", "overwrite"]
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| providers | array\<object\> | 编译期提供商注册表声明序；v1 只有 gm |
+| providers[].id | string | 提供商标识，也是配置键与 `gateway` 后缀（`dzdp_<id>`，v1 即掘金量化的 dzdp_gm） |
+| providers[].name | string | 展示名 |
+| providers[].configured | bool | 配置是否完整可用（token 与 endpoint 均非空） |
+| providers[].config | object / null | 凭据配置的脱敏投影；未配置 = null，token 恒为 `"****"` |
+| providers[].sdk_version | string / null | 实际加载的提供商 SDK 版本（供排查时对齐版本）；SDK 缺失 = null |
+| providers[].product_classes | array\<string\> | v1 开出的品类：futures / option（合约语义字段完整） |
+| providers[].disabled_product_classes | array\<object\> | 禁用品类及原因：股票 / 基金 / 债券在合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验 |
+| providers[].exchanges | array\<string\> | 可导入的交易所（国内六所） |
+| providers[].scopes | array\<string\> | 支持的范围种类（见 §2.12.2） |
+| providers[].modes | array\<string\> | 支持的模式：补缺 / 覆盖（字段语义见契约 instrument §4.2） |
+
+**配置真相源**：独立配置文件（与交易接口配置同构：**明文存储、上报 / 序列化路径脱敏、仅 admin 可读写**；文件缺失时由进程自动生成默认值，仓库不保留模板文件）。REST 读取是投影。
+
+`PUT /api/data-import/providers/{provider}`（**仅 admin**）写配置，请求体字段级 merge、缺失字段保留旧值：
+
+```json
+{ "token": "…", "endpoint": "192.168.0.20:7001" }
+```
+
+- `token` **缺失 / 空串 / `"****"` 均表示保留旧值**（与契约 td-config 的密码占位符同口径；用户真实 token 恰为 `"****"` 时无法经本端点设置）。
+- 响应 200：`{"ok":true}`，并回读脱敏后的配置（形状同 providers[].config）。配置在**下一次取数**时生效（取数子进程启动时读取），不需要重启 dzweb。
+- 配置内容非法（JSON 解析失败 / 校验失败）时，读取端点回 500 并说明原因，**不得静默回落默认值**——凭据是运维资产，静默清空比明确报错更危险（与契约 td-config §6 的「非法即致命」同口径，只是这里降级为「拒绝使用该配置」）。
+
+**错误**：
+
+| 状态 | 响应 | 触发 |
+|---|---|---|
+| 403 | `{"error":"admin required","code":"admin_required"}` | 非 admin |
+| 400 | `{"error":"invalid provider","code":"invalid_provider"}` | PUT 的 provider 不在提供商目录 |
+| 400 | `{"error":"bad request"}` | token / endpoint 类型或长度非法（无 `code`） |
+| 500 | `{"error":"provider config failed","code":"provider_config_failed"}` | 配置文件读 / 写失败（**确定失败**：写失败时旧配置保持不变） |
+
+#### 2.12.2 创建批次
+
+`POST /api/data-import/batches`（**仅 admin**）创建批次并触发取数。取数在数据提供商工具的子进程中执行（分钟级），端点**不等待取数完成**。
+
+```json
+{
+  "provider": "gm",
+  "product_classes": ["futures", "option"],
+  "exchanges": ["CZCE", "SHFE"],
+  "scope": { "kind": "latest" },
+  "mode": "fill_gaps"
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| provider | string | 必填，提供商 id |
+| product_classes | array\<string\> | 必填且非空；元素必须属于 providers[].product_classes |
+| exchanges | array\<string\> | 必填且非空；元素必须属于 providers[].exchanges |
+| scope | object | 必填；见下 |
+| mode | string | 必填：fill_gaps（补缺）/ overwrite（覆盖）（契约 instrument §4.2） |
+
+**scope 必须显式二选一**（两个语义**不得共用一个默认参数**）：
+
+- `{"kind":"latest"}`：**最新截面**——返回提供商全部历史合约（**含已退市**）。
+- `{"kind":"trading_day","date":"YYYY-MM-DD"}`：**指定交易日存活的合约集合**；date 格式非法或形状不符 → 400 invalid_import_request。
+
+日期越出账号授权范围属**参数问题**（可重试：收窄范围），由取数子进程识别并把批次置 failed，错误分类随批次详情返回；不得把它误报成权限故障。
+
+**响应**：202
+
+```json
+{ "batch_id": 7, "status": "fetching", "created_at": "2026-12-12T08:00:00Z", "poll_after_ms": 1000 }
+```
+
+- 202 只表示**批次已创建、取数在跑**，不是导入完成；前端按 poll_after_ms 轮询 `GET …/batches/{batch_id}`——这就是「正在处理中」语义的可轮询标识。
+- 并发：允许多个批次同时存在（可并行补不同品类 / 交易所），同一提供商的多个批次互不干扰。
+
+**错误**（全部为**确定失败**：不产生任何合约表写入）：
+
+| 状态 | 响应 | 触发 |
+|---|---|---|
+| 403 | `{"error":"admin required","code":"admin_required"}` | 非 admin |
+| 400 | `{"error":"bad request"}` | 请求体缺失 / 非法 JSON / 字段类型错 / 数组为空（无 `code`） |
+| 400 | `{"error":"invalid import request","code":"invalid_import_request"}` | provider / 品类 / 交易所 / mode / scope 不在允许集或形状非法 |
+| 409 | `{"error":"provider not configured","code":"provider_not_configured"}` | 提供商配置缺失或不可用 |
+| 503 | `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}` | `platform.db` 暂存不可用（not_found / schema_mismatch / open_failed / busy）；批次未创建 |
+| 502 | `{"error":"provider process failed to start","code":"provider_spawn_failed"}` | 取数子进程启动失败；批次行已置 failed 供追溯，合约表未动 |
+
+#### 2.12.3 批次列表、详情与预览
+
+`GET /api/data-import/batches`（已认证）返回最近批次，按 batch_id 倒序；`limit` 默认 20、上限 100：
+
+```json
+{ "batches": [ { "batch_id": 7, "provider": "gm", "status": "ready", "mode": "fill_gaps", "created_at": "…", "updated_at": "…" } ] }
+```
+
+`GET /api/data-import/batches/{batch_id}`（已认证）返回批次详情；`ready` 批次附带**预览**：
+
+```json
+{
+  "batch": {
+    "batch_id": 7,
+    "provider": "gm",
+    "status": "ready",
+    "mode": "fill_gaps",
+    "request": { "product_classes": ["futures", "option"], "exchanges": ["CZCE"], "scope": { "kind": "latest" } },
+    "created_at": "…", "updated_at": "…",
+    "summary": null,
+    "failure": null
+  },
+  "preview": {
+    "insert": 120,
+    "fill": 340,
+    "unchanged": 29000,
+    "reject": 5,
+    "fill_fields": [ { "column": "instrument_name", "rows": 320 } ],
+    "reject_reasons": [ { "code": "invalid_field", "field": "price_tick", "rows": 3 } ],
+    "rejects": [ { "instrument_id": "MA601", "reason": "invalid field: price_tick" } ],
+    "market_version": "…",
+    "computed_at": "…"
+  }
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| batch.status | 状态机当前值 |
+| batch.request | 创建时的请求参数原样回显 |
+| batch.summary | 已提交 / 已放弃 / 失败批次的最终计数（形状同 preview 的四个计数）；fetching / ready 时为 null |
+| batch.failure | 失败批次的错误分类（见下）；非 failed 状态为 null |
+| preview | 只在 ready 时出现；无该 key = 该状态没有预览 |
+| preview.insert / fill / unchanged / reject | 将新增 / 可补（有无值可填的行）/ 无变化 / 拒绝的行数 |
+| preview.fill_fields | 补缺模式可填的列及行数（按列聚合）；覆盖模式为将在**已存在行**上被替换的列 |
+| preview.reject_reasons | 拒绝原因分类计数：字段非法 / 超长 / 命名空间不一致 / product_id 无法重建 等（code + 可选 field + 行数） |
+| preview.rejects | 拒绝明细（前 100 条；超出按分类计数看，不回传全量以控制响应大小） |
+| preview.market_version | **库版本令牌**（不透明字符串）：提交时必须原样带回；任何影响预览内容的合约表写入都应使它变化 |
+| preview.computed_at | 预览计算时刻（UTC ISO8601） |
+
+**失败批次的错误分类**（batch.failure.code，供前端给出**可操作**提示；不并入 §2.11 的降级码族）：invalid_credentials（令牌无效 / 未配置，去配置页修正）、provider_unreachable（终端地址连不通）、no_data_permission（账号无此数据包权限，**不重试**、直接降级）、scope_exceeded（日期超出账号授权范围，**可重试：收窄范围**）、rate_limited（提供商流控，重试需退避）、provider_error（其余提供商侧失败）、internal_error（本地异常）。**参数问题（scope_exceeded）与能力缺失（no_data_permission）必须分开报**——混为一谈会把可修的参数问题误报成权限故障，或让人对无权限的请求反复重试。
+
+**降级不冒充成功**：暂存不可用 → 503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（同 §2.12.2）；预览需要读合约表，行情库不可用 → 503 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}`（reason 取值同 §2.11.4：not_found / schema_mismatch / open_failed / busy）。**不得返回 0 行或空预览冒充结果**。批次不存在 → 404 `{"error":"batch not found","code":"batch_not_found"}`。
+
+#### 2.12.4 提交
+
+`POST /api/data-import/batches/{batch_id}/commit`（**仅 admin**）把暂存应用到合约表。提交由数据提供商工具在子进程中执行，**单事务**：失败则合约表一行不改、暂存仍在可重试（ADR 0082 决策 5）。
+
+请求体：
+
+```json
+{ "market_version": "…" }
+```
+
+- market_version **必填**，取自已看过的预览。dzweb 提交前重算库版本并与它比对：不一致 → 409（预览过期，**确定失败、未写库**），前端必须重新拉预览，**不得直接重试提交**——这是「不基于过期预览盲改库」的唯一防线。
+- 状态迁移：只允许 ready → committing → committed。**状态判定先于版本校验**：对 committed 批次重复提交是**幂等**的（200 + 既有 summary，不产生二次改动，不再要求 market_version 与当前库一致）；discarded / abandoned / failed → 400（确定失败）；fetching / committing → 409（正在处理中，见下表）。
+- 写库用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；等锁超时归 `store_unavailable`（reason=busy，**确定失败**：未写任何行）。
+
+**响应**：200
+
+```json
+{ "batch_id": 7, "status": "committed", "summary": { "insert": 120, "fill": 340, "unchanged": 29000, "reject": 5 }, "committed_at": "…" }
+```
+
+提交成功后经**既有通知通道**推一条汇总通知（各计数 + 拒绝原因分类；不新增帧、不建新表）；**不广播 `data_changed`**（与 §2.11 数据浏览器删除同一已知例外——前端收到成功响应后自行刷新数据浏览器查询）。
+
+**错误与三种失败语义**——必须区分，**不得把「结果未确认」说成成功**：
+
+| 语义 | 状态 | 响应 | 触发 | 前端义务 |
+|---|---|---|---|---|
+| **确定失败** | 400 | `{"error":"invalid batch state","code":"invalid_batch_state"}` | 批次处于 discarded / abandoned / failed | 展示原因；只能重建批次 |
+| **确定失败** | 400 | `{"error":"bad request"}` | 请求体非法 / 缺 market_version（无 `code`） | 按通用失败处理 |
+| **确定失败** | 404 | `{"error":"batch not found","code":"batch_not_found"}` | 批次不存在 | 展示不存在 |
+| **确定失败** | 409 | `{"error":"preview is stale, re-preview required","code":"preview_stale"}` | 库版本与预览不符 | 重新拉预览后再提交，**不得自动重试提交** |
+| **确定失败** | 500 | `{"error":"commit failed","code":"commit_failed"}` | 工具**明确报告**事务未生效（已回滚）；不能确定是否生效时一律归 commit_unconfirmed，不得报 commit_failed | 展示失败；暂存仍在，重预览后可重试 |
+| **确定失败** | 503 | `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}` 或 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}` | 暂存或行情库不可用 | 展示原因，按退避重试 |
+| **结果未确认** | 504 | `{"error":"commit result unconfirmed","code":"commit_unconfirmed"}` | 提交已发起但没拿到确定结论（子进程超时 / 异常退出 / 退出码不可判） | **不得声称成功、不得自动重试**；文案只说「结果未确认」，先 GET 批次详情核对状态 |
+| **结果未确认** | 500 | `{"error":"commit result unconfirmed","code":"commit_unconfirmed"}` | 同上（非超时的不可判形态，如子进程无退出码） | 同上 |
+| **正在处理中** | 409 | `{"error":"batch is being processed","code":"batch_busy","status":"fetching\|committing","poll_after_ms":1000}` | 批次正在取数或提交 | 按 poll_after_ms 轮询详情，**不得连续重发写请求** |
+
+#### 2.12.5 取消
+
+`POST /api/data-import/batches/{batch_id}/cancel`（**仅 admin**）。取消**只删该批次的暂存行，合约表一行不动**。
+
+- 允许状态：ready / failed → 清理暂存、状态置 discarded；discarded / abandoned 重复取消**幂等**（200，实际清理行数可能为 0）。
+- committed → 400 `{"error":"invalid batch state","code":"invalid_batch_state"}`（已写入的数据不能靠取消回滚）；fetching / committing → 409 `{"error":"batch is being processed","code":"batch_busy"}`（正在处理中）。在途取数**不提供中止**：批次会自然进入 ready / failed，长期停在 fetching 的由 gc 回收为 abandoned。
+- 响应 200：`{"batch_id": 7, "status": "discarded", "discarded_rows": 360}`（discarded_rows = 实际清理的暂存行数）。
+- 错误：403 `{"error":"admin required","code":"admin_required"}`；404 `{"error":"batch not found","code":"batch_not_found"}`；503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（**确定失败**）；500 `{"error":"discard result unconfirmed","code":"discard_failed"}`（**结果未确认**：暂存是否清干净未知，不得声称已删除，先查批次详情）。
+- 取消成功后**不广播 `data_changed`**（同 §2.11 例外）。
+
+**审计日志**：创建 / 提交 / 取消必须记日志，含批次号、提供商、模式、操作人、各计数；请求记 INFO，失败记 WARN / ERROR 并带 code。格式遵循仓日志规范（小写英文开头、无句号、`prose | k=v`，`scripts/check_log_format.py` 机械校验）。
 
 ---
 
@@ -1147,6 +1383,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **交易数据**：交易库 `trade.db` 是**账户交易数据**的唯一真相源（委托 / 成交 / 持仓 / 资金四表），dzweb 只读直查（ADR 0043）；**行情元数据**（合约字典 `instruments`）的唯一真相源是行情库 `market.db`（ADR 0073），列表的 `price_decimals` 由它派生（§2.9.6）。WS 交易事件是帧转发（不落记录镜像），不构成记录快照；§2.9 的 REST 读端点是记录基线的唯一查询通路。
 - **交易接口进程**：master 进程配置（`$DZTRADER_HOME/configs/dztraderd.json`，契约 process）为存在性唯一真相源；dzweb 的进程配置镜像与 §2.10 列表是投影。
 - **交易账户配置**：目标 td 网关的配置文件为真相源（契约 td-config §6）；dzweb 的配置镜像与账户注册表是投影（契约 td-config §5）。
+- **第三方导入批次与暂存**：dzweb 的 `platform.db` 为真相源——批次头 + 暂存行（表定义归实现票 #818，库与表选择的理由见 ADR 0082 决策 2）；`market.db` 的 `instruments` 仍是合约数据的**唯一**真相源，导入只是它的第 4 个写入者（§2.12、契约 instrument §2.1）。
+- **数据提供商配置**：独立配置文件为真相源（与交易接口配置同构：明文存储、上报脱敏、仅 admin 可读写；§2.12.1）；REST 读取是投影。
 
 ---
 
@@ -1174,6 +1412,13 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **手工撤单**（§2.9.13）：仅 admin 可见入口；撤单入口只对**非终态**开放（四个终态不提供入口；`Unknown` 可打开窗口但只展示原因、不给提交按钮；撤单动作只对可撤集合 `Submitting` / `NotTraded` / `PartTraded`）；来源不参与判定——外部单同等可撤（契约 webui-ws §5 第 18 条）；200 只表示已写入事件通道，pending 由原 `order_id` 的 `td_order_report` **离开可撤集合**（正常是 `Cancelled`；在途成交则 `AllTraded`；也可能转终态 `PartTradedCancelled`）或等待超时清除；**不得**把「200 + 无回报」当作撤单成功——未知委托编号与没有任何撤单定位上下文的委托不会产生任何回报（§2.9.13「不可撤 / 未知委托编号」、契约 webui-ws §5 第 18 条）。撤单被柜台拒绝只进消息中心、委托状态不变。
   - **改价**（§2.9.13 → §2.9.12 串行编排）：柜台不支持改价，改价 = 先撤、等原单确认撤销、再按**未成交余量**报新单，两步都是本节已有的写端点，**没有新端点、不新增帧**。可观察顺序与失败分类（超时绝不自动重报、只有 `Cancelled` 能继续、两种失败的对账后果必须分开说）见契约 webui-ws §5 第 19 条。
   - **批量撤单**（§2.9.15）：仅 admin 可见入口；成功响应直接携带 `{matched, accepted, skipped, failed, leg_failed}`，**必须展示「已受理 n 笔 / 已跳过 m 笔」**（合规留证物要求），并把 `skipped` 标注为「已结束，无需撤」而不是失败。`accepted` 只表示请求已发出——被受理的那 n 行要等 `td_order_report` 到达才离开可撤集合，**不得**据响应立即把行标成已撤。504 超时的文案是「结果未确认，请查看委托列表」，**不得**自动重试。
-- **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除确认框只展示中性通用提示（**不得**声称「删除后不可撤销」——对 `instruments` 不成立），不得按表名硬编码逐表语义文案。
+- **数据浏览器页**（§2.11）：表清单与列元数据一律来自 `GET /api/data-browser/tables`（前端零硬编码表名与列清单）；行查询 `available:false` 时展示降级提示、**不得**显示 0 行冒充数据，`available:true` 且 `total=0` 时展示空态——两者必须可区分，empty_hint 优先于通用空态文案；删除确认框只展示中性通用提示（**不得**声称「删除后不可撤销」——对 `instruments` 两种来源都不严格成立：td 行会被写回、导入的退市行要重新导入才恢复），不得按表名硬编码逐表语义文案。
 - 删除入口仅 admin 可用；删除失败必须按 `code` 展示真错误（尤其 500 delete_failed 的「结果未确认」，不得说成已删除），**不得**当作降级静默吞掉、不得自动重试；删除成功后前端自行刷新当前查询（本页删除不广播 `data_changed`）。
+- **数据管理页·第三方导入**（§2.12）：
+  - 提供商配置区与导入入口**仅 admin 可见**（服务端仍兜底 403）；token 只展示脱敏值 `"****"`，提交时未修改则回传占位符——不得把占位符当真实值写出，也不得在日志 / 页面展示明文。
+  - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类（股票 / 基金 / 债券）展示原因并禁用，不得发出对应请求。
+  - 创建批次后按 poll_after_ms 轮询批次详情；**202 只表示取数在跑，不等于导入完成**。预览必须展示四个计数（新增 / 可补 / 无变化 / 拒绝）与拒绝原因分类，不得只展示总数或把 0 行当成功。
+  - 提交只在预览之后开放；提交成功才展示最终计数。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
+  - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交。
+  - 提交 / 取消成功后前端自行刷新数据浏览器当前查询；本组端点不广播 `data_changed`（同 §2.11 删除例外）。
 - 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。

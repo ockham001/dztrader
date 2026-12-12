@@ -19,11 +19,27 @@
 
 ```
 登录（含重连重登）:  td 全量查合约 ─→ marketstore 落库行情库 market.db 的 instruments 表   （不再广播合约帧）
+第三方导入（手动）:  数据提供商工具 ─→ 暂存（platform.db）──预览/确认──→ marketstore 同一套写端规则写同一张表
 读数据:              策略 dz_db_query_instruments(db, instrument_id, fields)
                       └─ SDK 内部 DB 层 → marketstore 投影查询 → DzResultSet
 ```
 
-- **前端入口**：无（无帧通路，无 REST/WS 入口）。
+- **前端入口**：本契约的合约数据只有 DB 查询通路，无帧、无读 REST/WS 入口。唯一相关的前端入口是「数据管理」页的第三方导入端点组（管理面写路径，仅 admin，见契约 rest §2.12）；它不涉及帧、不改变本契约的查询语义。
+
+<!-- pending-symbol: dzdp_gm (#819) -->
+
+### 2.1 写入者与覆盖关系
+
+行情库 `market.db` 有**四个写入者**（ADR 0073 / 0078 / [ADR 0082](../adr/0082-third-party-instrument-import-writer.md)）；其中写 `instruments` 表的是三个（master 只建库、播种交易小节，不写本表）：
+
+| 写入者 | 写什么 | 对同键行的覆盖语义 |
+|---|---|---|
+| td 行情写入者（`dztd_*`） | 登录/重连后全量 upsert **在市**合约 | 整行 upsert（同键覆盖），`gateway` = td 实例名 |
+| dzweb | 数据浏览器的 admin 删行（ADR 0078） | 只删不改 |
+| 数据提供商工具（`dzdp_*`，v1 `dzdp_gm`） | 手动导入批次提交（ADR 0082） | 整行 upsert，字段与 `gateway` 按 §4.2 两模式决定 |
+
+- **先后次序是「最后写入者胜」**（同键整行 upsert，无字段级时间戳）。td 全量同步只返回当前在市合约，因此：退市合约行不会被 td 触碰（导入补进来的历史行可长期保留）；**在市合约被导入改写后，下次 td 全量同步会把它覆盖回柜台值（含 `gateway`）**——导入对在市字段的效果只维持到该次同步。这是「自有数据为主、第三方只做修补」的物理体现，不是缺陷。
+- 四个写入者之间**没有跨进程锁协议**：写锁由 SQLite 库级串行 + 各写者 15 s 写档（ADR 0073 决策 2）；导入是低频 admin 操作、单事务提交、持锁有界（ADR 0082 决策 4）。
 
 ## 3. Payload
 
@@ -43,7 +59,7 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 | `exchange_id` | TEXT | NOT NULL | 柜台 `ExchangeID`（平台注册表值，逐字节相同；下单依赖） |
 | `instrument_name` | TEXT | NULL | 柜台 `InstrumentName`（落库前 GBK→UTF-8）；无值 = NULL（禁止空串） |
 | `product_class` | TEXT | NOT NULL | 17 值小写蛇形（§6）；写端校验取值域 |
-| `product_id` | TEXT | NULL | 柜台原生 `ProductID` 原样存（不归一化；套利是复合串）；无值 = NULL |
+| `product_id` | TEXT | NULL | 柜台原生 `ProductID` 原样存（不归一化；套利是复合串）；第三方导入允许按 §5.2 规则重建；无值 = NULL |
 | `contract_size` | REAL | NOT NULL | 柜台 `VolumeMultiple`（合约乘数，>0；写端拒绝非法行） |
 | `step_size` | REAL | NOT NULL | 1 平台单位对应的原生数量（CTP 恒 1.0；>0） |
 | `price_tick` | REAL | NOT NULL | 柜台 `PriceTick`（>0；写端拒绝非法行） |
@@ -53,7 +69,7 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 | `option_strike` | REAL | NULL | 仅期权：行权价；非期权/无值 = NULL |
 | `underlying_id` | TEXT | NULL | 仅期权：标的 `instrument_id`（§5）；非期权 = NULL |
 | `updated_at` | TEXT | NOT NULL、DEFAULT `strftime('%Y-%m-%dT%H:%M:%SZ','now')` | UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`）；每次 upsert 推进 |
-| `gateway` | TEXT | NOT NULL、platform_internal | 写入来源的 td 实例名（与 `ACCOUNT_STATUS.gateway_name` 同义，仅审计） |
+| `gateway` | TEXT | NOT NULL、platform_internal | 写入来源标识：CTP 写入取 td 实例名（`dztd_*`，与 `ACCOUNT_STATUS.gateway_name` 同义）；第三方导入取数据提供商工具名（`dzdp_<provider>`，v1 为 `dzdp_gm`）。仅审计，见 §2.1 |
 
 列序 = 声明序 = `dz_db_query_instruments` 空 `fields` 的返回列序（末列 `gateway` 平台内部、不返回，§7）。
 
@@ -76,6 +92,22 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 `updated_at` 为 UTC ISO8601 文本（秒级），**非严格单调**：同一秒或系统时钟回拨时可能相等/回退；仅供观测
 （观测点，§10），**不作排序依据**（行序以 `instrument_id` 为准，§7）。
 
+### 4.2 第三方导入的写入语义
+
+第三方导入（ADR 0082）把一批已暂存的提供商行按两种模式应用到本表；`instrument_id` 是匹配键，**两种模式都不删除任何行**：
+
+| 模式 | 已存在的行 | 不存在的行 | `gateway` |
+|---|---|---|---|
+| **补缺** | 仅当字段为 NULL 或空串哨兵（§4.1）时用提供商值补，其余字段保持原值 | 新增 | 保持原值；新增行 = 提供商标识 |
+| **覆盖** | 提供商能提供的列全部替换 | 新增 | 替换成提供商标识 |
+
+- 两模式的差别只有两点：空字段补不补（补缺只补空、覆盖全换）与 `gateway` 改不改。**新增行在两模式都记提供商标识**（`dzdp_<provider>`，v1 `dzdp_gm`）；只有实际写入的行推进 `updated_at`，无变化行不写库。
+- **`step_size` 在两模式都不参与替换**：它是平台常量（CTP 恒 1.0，§6），任何一方都不该覆盖它。
+- **哨兵视为空**：`list_date` 的 `1900-01-01`、`last_trade_date` 的 `9999-12-31`、提供商给出的 `2038-01-01` 一律按「空」处理、可被补缺模式填充；写回时按 §4.1 B 类规则落库。
+- **字段空值判定按导入执行时的数据库当前状态逐行做**，不按预览时刻的快照假设：预览携带库版本，提交前比对，版本不符则拒绝提交并要求重新预览（契约 rest §2.12）。
+- **拒绝行整行跳过**并计入拒绝计数（附拒绝原因分类），不参与任何字段写入、不污染同批其它行；A 类字段拿不到合法值即拒行（§9），不填占位值。
+- `product_id` 与郑商所三位编码规范化只在**导入写入路径**上执行（§5.1 / §5.2）：`product_id` 用重建值（新增行直接写；补缺模式对已有行的 NULL 值填；覆盖模式整列替换）；`instrument_id` / `underlying_id` 按 §5.1 规范化。td 写入路径不重建、不改写任何 ID。
+
 ## 5. 身份规则
 
 `instrument_id` 是平台全局唯一键，订单/持仓/行情/合约等所有数据以它引用。**命名空间规则**：
@@ -84,10 +116,10 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 
 | 字段 | 语义 | 规则 |
 |------|------|------|
-| `instrument_id` | 平台唯一键 | 国内期货所 = 柜台原生代码（`rb2601`/`MA601`）；其余 = `<原生代码>.<exchange_id>`。唯一性由 PK 保证（同键重复回报按覆盖语义 upsert）。 |
+| `instrument_id` | 平台唯一键 | 国内期货所 = 柜台原生代码（`rb2601`/`MA601`；**郑商所已到期合约在导入时按 §5.1 规范化，不再等于柜台原生码**）；其余 = `<原生代码>.<exchange_id>`。唯一性由 PK 保证（同键重复回报按覆盖语义 upsert）。 |
 | `exchange_id` | 交易场所代码 | 平台注册表值（`libs/core/include/dztrader/core/exchange.h` 是「交易所列表 / 是否国内期货所」的**单一真相源**），逐字节与柜台一致（CTP 用 `InstrumentID + ExchangeID` 组合下单）；未登记 fail-closed（不归一化、不猜）。 |
-| `product_id` | 品种代码 | 柜台原生 `ProductID` 原样存，**不归一化**（套利是 `SP rb&rb` 这类复合串）；无值 = NULL。 |
-| `instrument_name` | 合约名 | 柜台给的合约名（GBK→UTF-8）；无值 = NULL。覆盖率按交易所极不均衡（实盘 CFFEX/DCE/GFEX 100%、CZCE 0%、SHFE 7%、INE 6%，期权 0%），**前端不得假设总能拿到**。 |
+| `product_id` | 品种代码 | 柜台原生 `ProductID` 原样存（套利是 `SPD rb&rb` 这类复合串）；第三方导入允许按 §5.2 规则重建，重建值必须与同合约的 CTP 原生值逐字节相同；无值 = NULL。 |
+| `instrument_name` | 合约名 | 柜台给的合约名（GBK→UTF-8）；无值 = NULL。覆盖率因柜台与交易所而异，**前端不得假设总能拿到**。 |
 
 - **命名空间用「交易所」而非「柜台」**：同一合约走不同柜台是同一个合约（`contract_size`/`price_tick` 是交易所事实）。
 - **写端双向守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」必须一致，否则 ERROR + 拒该行
@@ -99,6 +131,40 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   - **商品期权**：值为标的**期货合约**的 `instrument_id`（表内存在、可 JOIN）。
   - **CFFEX 股指期权**：值为**指数代码**（`MO2612`/`IO2612`/`HO2612`），该代码不对应可交易合约、表内**不存在**，
     **禁止 JOIN 假设**（实盘 764 行全如此）。
+
+### 5.1 郑商所三位月份编码的规范化
+
+郑商所（`CZCE`）期货与期权合约标识用**三位月份编码**（`YMM`：1 位年份 + 2 位月份，如 `MA601` = 某个十年的 1 月），年份每十年回绕一次；`instruments` 主键是裸 `instrument_id`，导入十年前的退市合约会与在位三位编码撞主键。规则：把符合条件的三位编码补成四位（`YMM` → `YYMM`）。**三条不变式必须同时成立**：
+
+1. **只改已到期、且不在平台运行期字典窗口内的合约。** 改写条件（全部满足才改写）：
+
+   - `exchange_id` = `CZCE`；
+   - 标识是「品种字母 + 三位数字」形态（期货）；期权按其标的判定（见第 3 条）；
+   - `last_trade_date` **严格早于导入执行日**（已到期）；
+   - `last_trade_date` 的年份 **≤ 2025**。
+
+   末一条是当前部署窗口的冻结边界：CTP 字典里的在市合约（2026/2027 到期）全部是三位**原生**编码，2026 年及以后到期的合约可能已以三位 ID 存在于表内，改写它们会让同一合约出现两行。**在市合约的 `instrument_id` 逐字节直通下单与撤单报文**（网关没有剥后缀动作），任何改写都会让单子打到不存在的合约——这条不是风格要求，是防止实盘下错合约。
+
+2. **年份取 `last_trade_date`（到期年），不取 `list_date`。** 三位编码缺少世纪/十年位，必须由真实到期年还原：`YY` = `last_trade_date` 的年份后两位，月份取编码里的两位月份（`01`–`12`）。跨年挂牌的合约（如 12 月挂牌、次年到期）按挂牌年会差一年。例：`MA601`（`last_trade_date` = 2016-01-14）→ `MA1601`；`MA512`（2015-12）→ `MA1512`。`list_date` **不参与**年份推导。
+
+3. **期权级联同步。** 期权行（`option_type` 非 NULL）的 `underlying_id` 与 `instrument_id` 内嵌的标的月份段，必须与其标的合约的规范化结果**同源同值**：
+
+   - 标的被改写 → 两处一起改为标的的规范化 ID：`SR707C6100` → `SR1707C6100`，`underlying_id` `SR707` → `SR1707`；
+   - 标的未改写 → 两处都不改（`underlying_id` 与期权 ID 内嵌段保持三位原生形态）；
+   - 期权的年份**不按期权自身 `last_trade_date` 推导**——期权可能比标的早到期、跨年，月份段标识的是标的合约。改写后期权 ID 与 `underlying_id` 必须互相一致、且都能 JOIN 到同一标的行。
+
+- 规范化**只作用于第三方导入写入路径**：td 写入路径不改写任何 ID（td 只写在市合约，本就不满足条件）；两条路径共用 `marketstore` 的同一份规则实现（ADR 0082 决策 1）。
+- **已知边界**：年份窗口（到期年 ≤ 2025）是当前部署窗口的冻结边界。平台连续运行跨越一个十年回绕点（例如 2036 年前后出现新的三位编码窗口）之前必须重新评估此窗口，否则旧三位 ID 会与新合约再次撞主键。
+
+### 5.2 `product_id` 的重建（第三方导入）
+
+`product_id` 的契约语义是「柜台原生值，**或**按规则重建值」：
+
+- **CTP 写入路径**：原样存柜台 `ProductID`（不归一化；套利为 `SPD <品种>&<品种>` 这类复合串）。
+- **第三方导入路径**：提供商不提供与 CTP 同形状的 `ProductID`，写入者从 `(instrument_id, exchange_id, product_class)` **重建**。重建值必须与**同合约的 CTP 原生值逐字节相同**——它是同一事实的可替换表示，不是「另一种合法写法」；否则同一品种会因来源不同分裂成两个品种代码，按 `product_id` 的筛选与期权链 JOIN 随之失真。
+- **判定依据（正确性只有这一条判据）**：以现网 CTP 原生数据为 oracle 做参数化回归——重建值必须与库内原生值**零不匹配**。规则调整以该回归为准，不以样例归纳为准（口头归纳的规则在近 3 万行真实数据上出现过数百行无法解析，属已实测风险）。
+- **不参与重建的两类**：`spread` 与 `unknown`（提供商不支持套利/组合，EFP 等也不提供）。这两类不出现在导入范围里，规则不覆盖它们属正常，不算缺口。
+- 规则实现归属 `marketstore`（与写端校验同层）：`product_id` 是编码规则、不是某个提供商的私有逻辑，将来第二家提供商复用同一份规则。**重建失败 = 该行拒绝**（计入拒绝计数并附原因），不写 NULL 占位。
 
 ## 6. 数量语义与字典
 
@@ -166,7 +232,7 @@ SDK 侧只做投影（ADR 0044 决策 2/4）。
 - 列类型映射：TEXT→`DZ_COL_TYPE_STRING`、INTEGER→`DZ_COL_TYPE_INT64`、REAL→`DZ_COL_TYPE_FLOAT64`。
   `option_type` 因此是 `DZ_COL_TYPE_STRING`（`"call"`/`"put"`），**不是** INT64。
 - **NULL 列用 `dz_resultset_is_null()` 判定**（§4.1 C 类）：非期权行的 `option_type`/`option_strike`/`underlying_id`、
-  柜台未给值的 `instrument_name`/`product_id` 都是 SQL NULL，**不是空串**；读端不得把两者混淆。
+  上游未给值的 `instrument_name`/`product_id` 都是 SQL NULL，**不是空串**；读端不得把两者混淆。
 - 结果集由策略负责 `dz_resultset_close` 释放；遍历/取值 API 见 `api.h`。
 - 仅投影 `instruments` 表承诺列（14 个）；`gateway` 是平台内部列，请求它 → `DZ_EC_INVALID_PARAM`。
 
@@ -217,7 +283,7 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 
 ## 9. 校验（仅写与总则不同的规则）
 
-- **写端（td）义务**：
+- **写端义务（td 与第三方导入共用；差异见末两条）**：
   - **A 类拒绝**：§4.1 A 类任一字段拿不到合法值 → ERROR + **拒该行**（不入库），不填占位值。
   - **身份守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」不一致 → ERROR + 拒该行；
     `instrument_id` 超过 87 字节 → 拒该行（不截断）。
@@ -226,17 +292,20 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   - **期权语义**：非期权行的 `option_type` / `option_strike` / `underlying_id` 一律 NULL（柜台给值也丢弃）。
   - **哨兵**：`DzDate` 的 `DZ_DATE_NA` 落到 §4.1 B 类哨兵（**绝不落 `1970-01-01`**）；C 类空串 → NULL。
   - **文本**：`instrument_name` 落库前 GBK→UTF-8；`updated_at` 写 UTC ISO8601；每次 upsert 推进 `updated_at`。
+  - **拒绝粒度差异**：td 拒行 = 该行不入库并记 ERROR；第三方导入拒行 = 整行跳过 + 计入拒绝计数并附原因，不中断整批、不污染同批其它行（§4.2）。
+  - **导入专用规则**：`instrument_id` / `underlying_id` 先按 §5.1 规范化；`product_id` 按 §5.2 重建；`gateway` 按 §4.2 两模式取 td 实例名或提供商标识。
 - **读端（策略）义务**：合约数据一律经 `dz_db_query_instruments`（不解析任何合约结构体）；NULL 与空串用
   `dz_resultset_is_null()` 区分；不得假设 `underlying_id` 一定能在表内 JOIN 到行（§5）。
 
 ## 10. 时序与触发
 
-- **更新节奏**：合约数据只在**账户登录/重连**时全量查询并 upsert（见下条）；数据一律经
+- **更新节奏**：合约数据在**账户登录/重连**时全量查询并 upsert（见下条），另有一条**手动触发**的第三方导入路径（见末条）；数据一律经
   `dz_db_query_instruments` 读取，完成观测点 = 目标行 `updated_at` 推进（重新查询可见）。
 - **登录链路全量落库**：账户登录（含重连重登）在结算确认后全量 `ReqQryInstrument`，回报经 marketstore upsert
   行情库（同键覆盖、`updated_at` 每次推进）；`is_last` 时整批入队（#624 / ADR 0071 决策 5）。合约批次由 td 的
   **行情写入者**独立落库（独立队列/线程/连接，#643 / ADR 0073 决策 6），与五张交易表的写入者分开（#739 起含结算单归档表）。查询完成或失败
   驱动账户状态机（契约 account-status）。
+- **第三方导入（手动触发）**：admin 在「数据管理」页发起导入，批次提交时由数据提供商工具**单事务**写入本表（两模式语义见 §4.2、写入者次序见 §2.1）。它不参与登录链路、不进入 td 的写入队列、不响应重连；批次状态机、端点与失败语义见契约 rest §2.12，完成后经既有通知通道推一条汇总通知。
 - **不响应** `QUERY_FULL_SNAPSHOT`（合约信息无快照协议；数据在库中随时可查）。
 
 ## 11. 已知边界与核对项
@@ -269,12 +338,13 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
 
 - **进程运行中禁止删除/替换/还原覆盖 `db/market.db` 或 `db/trade.db`**（`rm`、`mv` 覆盖、从备份 `cp` 回滚等）：
   写连接持有旧 inode 继续写已被替换的文件，而新读者打开的是新路径文件，两侧看到不同数据（裂脑），无自动收敛机制。
-  清库/还原/备份回滚必须停全部 td 与策略进程后操作。**行情库是多写入者文件**（td 写合约字典、master 建库并播种
-  交易小节、将来的第三方数据提供商也写它），裂脑的代价比交易库更高。
+  清库/还原/备份回滚必须停全部 td、数据提供商工具（导入提交在写库）与策略进程后操作；有在途导入批次时先等它结束或取消。**行情库是多写入者文件**（td 写合约字典、master 建库并播种
+  交易小节、dzweb 删行、数据提供商工具导入写合约——四个写入者，ADR 0073 / 0078 / 0082），裂脑的代价比交易库更高。
 - **两个库都由 master 在启动期创建；改名重建的权限分档**：
-  - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、将来的第三方数据提供商
-    也写），任一写入者各自改名重建会让其他进程仍持旧 inode，即上一条的裂脑。dzweb 与 td 的行情侧**只探测不重建**
-    ——版本不符/文件缺失就按各自降级语义处理、等 master 重建后重连。
+  - **行情库：只有 master 能改名重建。** 它是多写入者文件（td 写合约、master 播种小节、dzweb 删行、数据提供商
+    工具导入写合约），任一写入者各自改名重建会让其他进程仍持旧 inode，即上一条的裂脑。dzweb 与 td 的行情侧**只探测不重建**
+    ——版本不符/文件缺失就按各自降级语义处理、等 master 重建后重连。数据提供商工具**不建库、不改名重建、不改 schema**，
+    遇版本不符/文件缺失只报错退出（ADR 0082 决策 1）。
   - **交易库：建库归 master，td 侧有幂等兜底。** 缺失即补建、版本不符/坏库改名保留后新建（ADR 0041 决策 5 /
     ADR 0042 决策 3）——交易库只有一个写入者（td 交易写入者），没有多写入者裂脑问题。
   - 两者都**不阻塞启动**：master 建库失败只记 ERROR 继续——平台整体起不来的代价远大于行情元数据缺失。
@@ -282,7 +352,7 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   （`instruments` 数据不保留，登录时从柜台重查；旧 dev 库直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。当前版本：
   行情库 `PRAGMA user_version` = 2（三张交易小节表 + `instruments`）、交易库 = 4（只剩五张账户交易表，
   #739 新增 `settlement_statements`）。
-  升级须先停全部 td 与策略进程，再启动新版本（master 先建库/重建，再启动 td 与策略）。
+  升级须先停全部 td、数据提供商工具与策略进程，再启动新版本（master 先建库/重建，再启动 td、数据提供商工具与策略）。
 - **两个库之间不得有跨库事务**：SQLite 的事务是单文件语义，跨文件 `COMMIT` 不原子（断电可能只有一个文件生效，
   且不报错）。行情元数据与账户交易数据的一致性靠**各自库内的领域不变量**保证，不靠跨库原子性——写端本就是
   两个独立的 `PersistWriter`（ADR 0073 决策 6）。
