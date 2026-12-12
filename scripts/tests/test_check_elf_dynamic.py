@@ -78,8 +78,8 @@ PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")  # Elf64_Phdr（56 字节）
 SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")  # Elf64_Shdr（64 字节）
 DYNAMIC_ENTRY = struct.Struct("<qQ")  # Elf64_Dyn（16 字节）
 
-# 期望的 CLI 契约文案（issue #765 正文规定的形态，目标数随 #766 增补到 4）。
-OK_PREFIX = "OK: 4 ELF artifact(s) match"
+# 期望的 CLI 契约文案（issue #765 正文规定的形态；目标数随 #766 增补到 4、#819 增补到 5）。
+OK_PREFIX = "OK: 5 ELF artifact(s) match"
 WARNING_PREFIX = "warning: build artifacts not ready, skipping ELF dynamic checks"
 FAIL_PREFIX = "FAIL:"
 
