@@ -23,7 +23,11 @@
 #      单一实现）：非空 `## 拍板记录` + 至少一条 `- [ ]` AC；`--no-guard` 例外跳过
 #   3) 通过才 `gh issue create --title ... --body-file ... "$@"`（其余参数原样透传：
 #      `--label` / `--parent` / `--blocked-by` / `--assignee` 等）
-#   4) 失败 → exit 1，并打印默认模板（含「## 拍板记录」与「验收标准」两段）
+#   4) 带 `--parent` 建子票成功后在 stderr 打印 design-close handoff 提醒（#806）：
+#      拆票 → 实现是停点边界，`docs/agents/dev-loop.md`「拆票 → 实现交接」要求停之前
+#      先写 `.cache/handoff/$(date +%F)-design-close.md`；提醒出现在建票后的同一轮，
+#      比「会话开头读过的规则」更靠近停点（#786 设计会话读了规则仍在 4.5h 末尾漏写）
+#   5) 失败 → exit 1，并打印默认模板（含「## 拍板记录」与「验收标准」两段）
 #
 # 退出码: 0=issue 已创建; 1=正文守卫失败; 2=参数/环境错误; 其余=gh issue create 的原样退出码
 #
@@ -168,6 +172,51 @@ FAKE_GH
         --title "chore: selftest issue" \
         --body $'## 验收标准\n\n- [ ] 第一条\n\n## 拍板记录\n\n- **合并授权**：auto\n'
 
+    # design-close handoff 提醒（#806）：带 --parent（拆票）建票成功才打印；普通建票不打印。
+    rm -f "$tmp/gh-args"
+    (
+        export PATH="$tmp/bin:$PATH"
+        export FAKE_GH_ARGS="$tmp/gh-args"
+        export GH="$tmp/bin/gh"
+        "$SCRIPT" --title "chore: selftest child" --body-file "$tmp/good-body.md" --parent 491
+    ) >/dev/null 2>"$tmp/err"
+    if grep -q "design-close" "$tmp/err"; then
+        echo "selftest ok [--parent 建子票后打印 design-close 提醒]"
+    else
+        echo "selftest FAIL [--parent 建子票后必须打印 design-close 提醒（#806）]" >&2
+        fails=$((fails + 1))
+    fi
+    rm -f "$tmp/gh-args"
+    (
+        export PATH="$tmp/bin:$PATH"
+        export FAKE_GH_ARGS="$tmp/gh-args"
+        export GH="$tmp/bin/gh"
+        "$SCRIPT" --title "chore: selftest issue" --body-file "$tmp/good-body.md"
+    ) >/dev/null 2>"$tmp/err"
+    if grep -q "design-close" "$tmp/err"; then
+        echo "selftest FAIL [无 --parent 的普通建票不应打印 design-close 提醒]" >&2
+        fails=$((fails + 1))
+    else
+        echo "selftest ok [无 --parent 不打印提醒]"
+    fi
+
+    # 提醒只在建票成功时打印：gh 返回非 0 且带 --parent 时必须静默（#806 standards 审查 finding）。
+    rm -f "$tmp/gh-args"
+    (
+        export PATH="$tmp/bin:$PATH"
+        export FAKE_GH_ARGS="$tmp/gh-args"
+        export GH="$tmp/bin/gh"
+        export FAKE_GH_RC=1
+        "$SCRIPT" --title "chore: selftest child" --body-file "$tmp/good-body.md" --parent 491
+    ) >/dev/null 2>"$tmp/err"
+    rc=$?
+    if [ "$rc" -eq 1 ] && ! grep -q "design-close" "$tmp/err"; then
+        echo "selftest ok [gh 建票失败时不打印 design-close 提醒]"
+    else
+        echo "selftest FAIL [gh 建票失败(rc=$rc)时不得打印 design-close 提醒]" >&2
+        fails=$((fails + 1))
+    fi
+
     # --no-guard：非实现类 issue（wayfinder 地图 / 票）显式跳过正文守卫并打印提醒。
     _case "--no-guard → 跳过正文守卫仍建 issue" 0 1 \
         --title "wayfinder: selftest map" --body-file "$tmp/no-ledger-body.md" --no-guard
@@ -285,4 +334,12 @@ elif ! "$PY" "$LEDGER_CHECK" --validate-body "$BODY_FILE"; then
     exit 1
 fi
 
-exec "$GH_BIN" issue create --title "$TITLE" --body-file "$BODY_FILE" "${PASSTHRU[@]}"
+"$GH_BIN" issue create --title "$TITLE" --body-file "$BODY_FILE" "${PASSTHRU[@]}"
+rc=$?
+# design-close handoff 提醒（#806）：`--parent` 表明这是拆票阶段（建子票），建票之后紧接
+# 停点。提醒放在这里而不是只写在 dev-loop.md 里：规则在会话开头读、停点却在几小时后，
+# #786 设计会话读了 dev-loop（13:54）仍在 18:29 收尾时漏写交接（2026-12-12 retro 证据）。
+if [ "$rc" -eq 0 ] && printf '%s\n' "${PASSTHRU[@]}" | grep -qE -- '^--parent(=|$)'; then
+    echo "reminder: 本批拆票完成后先写设计→实现交接再停——.cache/handoff/\$(date +%F)-design-close.md（三项必备与判据见 docs/agents/dev-loop.md「拆票 → 实现交接」）" >&2
+fi
+exit "$rc"

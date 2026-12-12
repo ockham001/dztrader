@@ -83,7 +83,7 @@ spec 正文里的「决策」清单若复述某份 ADR 的决策，**引用 ADR 
   repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
   gh api graphql -f query="{repository(owner:\"${repo%/*}\",name:\"${repo#*/}\"){issue(number:41){state subIssuesSummary{total completed}}}}"
   ```
-- **波末 / 收口前台账体检**：`python3 scripts/check_ledger.py --strict` —— 只读报告**五类**问题（清单唯一真相源是脚本自身 docstring，此处只列概要）：① open `[spec]` 且原生子票全部关闭（应走 spec 收口）；② 活跃文档里「后续票 / 待实现 / 由 #N 提供 / 待 #N 落地」类承诺指向已关闭 issue（悬空承诺；脚本 `--selftest` 有正则自测）；③ `needs-triage` 创建超过 3 天未处置（warning）；④ open 且带 `ready-for-agent` 的票正文缺非空 `## 拍板记录` 段（warning；`--strict` 升 error，`gate.sh ledger` 默认 strict）；⑤ 最近关闭的票仍残留未勾选 AC（warning，`--ac-window-days` 控制回溯窗口，带 `⏳` 的项跳过）——前四类口径见 [triage-labels.md](triage-labels.md)「拍板闭环」，第五类见 [ticket-closeout.md](ticket-closeout.md) §6「关闭前勾选验收标准」。输出可直接贴进 retro / 收口报告。
+- **波末 / 收口前台账体检**：`python3 scripts/check_ledger.py --strict` —— 只读报告**五类**问题（清单唯一真相源是脚本自身 docstring，此处只列概要）：① open spec 母票（标题 `[spec]` 或 `spec:`，两种都认）且原生子票全部关闭（应走 spec 收口）；② 活跃文档里「后续票 / 待实现 / 由 #N 提供 / 待 #N 落地」类承诺指向已关闭 issue（悬空承诺；脚本 `--selftest` 有正则自测）；③ `needs-triage` 创建超过 3 天未处置（warning）；④ open 且带 `ready-for-agent` 的票正文缺非空 `## 拍板记录` 段（warning；`--strict` 升 error，`gate.sh ledger` 默认 strict）；⑤ 最近关闭的票仍残留未勾选 AC（warning，`--ac-window-days` 控制回溯窗口，带 `⏳` 的项跳过）——前四类口径见 [triage-labels.md](triage-labels.md)「拍板闭环」，第五类见 [ticket-closeout.md](ticket-closeout.md) §6「关闭前勾选验收标准」。输出可直接贴进 retro / 收口报告。
 - **两个已知盲区（判绿不等于没债）**：R1 只认原生 sub-issue（用 `Part of #N` 的票它看不见，典型：#446 的 spec 至今 `subIssuesSummary.total=0`）；R6 对带 `⏳` 的未勾 AC **一律跳过**，所以「实机验证没做」在台账里永远是绿的——这类债要人工过一遍已关闭票的 `⏳` 项。
 - **读长 spec body**：`gh issue view <n> --json body --jq .body | sed -n '1,160p'`，再按关键词 `grep -n`；不要整段灌进上下文。
 

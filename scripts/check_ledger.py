@@ -3,8 +3,11 @@
 
 检查五类问题，供波末 retro / spec 收口前使用：
 
-1. **spec 母票可收口**：open 且标题以 `[spec]` 开头、原生子票全部 completed
-   （子票全关后母票必须单独收口，见 docs/agents/ticket-closeout.md §6「spec 母票收口」）。
+1. **spec 母票可收口**：open 且标题以 `[spec]` 开头**或** `spec:` / `spec：` 前缀、
+   原生子票全部 completed（子票全关后母票必须单独收口，见
+   docs/agents/ticket-closeout.md §6「spec 母票收口」）。两种标题形态都要认：`[spec]`
+   是历史主力，但 #731 / #763 / #786 用的是 `spec: ...`——只认前者会让最近三波的母票
+   静默漏点名（#786 就是 #793 收尾交接人工发现的，2026-12-12 retro 取证）。
 2. **悬空承诺**：活跃文档里出现「后续票 / 待实现 / 由 #N 提供 …」类承诺，但该 issue 已关闭
    ——文档仍在承诺一件已关票的事。
 3. **needs-triage 超期**：open 且带 `needs-triage`、创建超过 `--days` 天（默认 3，warning 级）。
@@ -92,6 +95,22 @@ SELFTEST_NO_MATCH = [
     "由 #123 落地（已完成）",
     "#103 关闭为 not planned",
     "历史实现 #103 已完成",
+]
+
+# spec 母票标题判据（2026-12-12 retro #786）：`[spec]` 是历史主力，`spec:` / `spec：`
+# 是最近的写法（#731 / #763 / #786）。只认 `[spec]` 时这三张母票的可收口条件从不被
+# 台账点名。#492–#497 的 `[spec-0N]` 是子票标题，不能当母票；它们本身没有子票
+# （subIssuesSummary.total == 0），即使漏进候选也由 main 的 total>0 条件挡掉，但判据
+# 本身仍要排除，避免将来给它们挂子票时误报。
+SELFTEST_SPEC_TITLES = [
+    ("[spec] td/md 登录链失败态与 last_error", True),
+    ("[spec-06] md 对齐：登录失败停在 3/4", False),
+    ("spec: 外部单同等对待 + 登录失败可见可恢复", True),
+    ("spec：全角冒号也认", True),
+    ("Spec: 大小写不敏感", True),
+    ("specs: 不是 spec 前缀", False),
+    ("feat: 普通实现票", False),
+    ("[SPEC] 大写方括号也认", True),
 ]
 
 # R4：ready-for-agent 票的正文必须带非空的「## 拍板记录」段（#309 AC1）。
@@ -227,6 +246,21 @@ def repo_owner_name() -> tuple[str, str]:
         fail(f"cannot resolve repository via gh repo view: {result.stderr.strip()}")
     owner, name = result.stdout.strip().split("/", 1)
     return owner, name
+
+
+# spec 母票标题前缀：`[spec]` 或 `spec:` / `spec：`（全角冒号）；`[spec-0N]` 子票不算。
+SPEC_MOTHER_PREFIX_RE = re.compile(r"^(?:\[spec\]|spec\s*[:：])", re.IGNORECASE)
+
+
+def is_spec_mother_title(title: str) -> bool:
+    """标题是否标注为 spec 母票（`[spec] ...` / `spec: ...` / `spec：...`）。
+
+    纯函数：`--selftest` 与 `scripts/tests/test_check_ledger.py` 都锁定它。
+    判据来自本仓实际标题形态：`[spec]` 是历史主力（#41 起），但 #731 / #763 / #786
+    三张连续 spec 写成了 `spec: ...`——只认 `[spec]` 时台账恒报「0 张可收口」，
+    母票收口条件从不被机器点名（#786 靠 #793 收尾交接人工发现，见 2026-12-12 retro）。
+    """
+    return SPEC_MOTHER_PREFIX_RE.match(title.strip()) is not None
 
 
 def fetch_open_issues(owner: str, name: str) -> list[dict]:
@@ -537,7 +571,14 @@ def selftest() -> None:
         if not any(fragment in problem for problem in problems):
             raise SystemExit(
                 f"selftest failed: expected a '{fragment}' problem for {body!r}, got {problems}")
+    for title, expected in SELFTEST_SPEC_TITLES:
+        actual = is_spec_mother_title(title)
+        if actual != expected:
+            raise SystemExit(
+                f"selftest failed: expected spec-mother={expected} for {title!r}, got {actual}")
     print(f"selftest OK: {len(SELFTEST_MATCH)} match / {len(SELFTEST_NO_MATCH)} non-match cases")
+    print(f"selftest OK: spec 母票标题 {len(SELFTEST_SPEC_TITLES)} 用例"
+          f"（`[spec]` / `spec:` / `spec：` / 排除 `[spec-NN]`）")
     print(f"selftest OK: R4 {len(SELFTEST_LEDGER_HAS)} has-section / "
           f"{len(SELFTEST_LEDGER_MISSING)} missing / {len(SELFTEST_LEDGER_EMPTY)} empty-section cases")
     print(f"selftest OK: R4 恢复路径提示含 {' / '.join(R4_RECOVERY_KEYWORDS)}")
@@ -662,7 +703,7 @@ def main() -> int:
     closable = [
         (it["number"], it["title"], it["subIssuesSummary"]["total"])
         for it in issues
-        if it["title"].startswith("[spec]")
+        if is_spec_mother_title(it["title"])
         and it["subIssuesSummary"]["total"] > 0
         and it["subIssuesSummary"]["completed"] == it["subIssuesSummary"]["total"]
     ]

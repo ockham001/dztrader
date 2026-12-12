@@ -12,6 +12,12 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
    `wait-ci.sh --rerun-failed` 成功时会打印指向本文件的提示。两次 attempt 的 run 链接与
    job databaseId 用 `./scripts/wait-ci.sh --evidence <run|pr> --attempt <n>`（#710）取证
    （job 链接按 `<run-url>/job/<databaseId>` 自拼）。
+   - **登记载体：撞到它的那张票就是载体，登记行随该票的 PR 一起提交。** 即使 flake 与本票
+     改动无关，这一行也**不算 scope creep、不占本票写作用域**——它是本文件的强制义务，不是
+     可选项。`--rerun-failed` 的提示出现时就写，不要等「有合适的票」。
+   - **本票已经收尾（PR 已合并）才发现**：由波末收口票或下一张动 `docs/` 的票补登记，
+     在 issue/PR 里写明「补登记 #N 的 flake」即可；**不得以「无票据载体」跳过**。
+   - 证据（#790/#801，2026-12-12 retro）：#790 的 CI attempt 1 撞 `ClockE2ETest.StartupProbeFillsClockDomainAndPushesSnapshot`、rerun 绿=确认，但 L1 判定「本票收尾后无票据载体」未登记，直到下一波 #801 才补一行——多一张票 + 一个 PR 周期，只为一行登记。
 3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
    `GTEST_SKIP()` 并写明票号。这是 [unit-test-standard](../unit-test-standard.md) §1.6「SKIP 只用于环境不满足」的**显式例外**：quarantine 必须带票号并登记在本表，不得用它掩盖未实现功能——**不要**静默删断言、也不要只把固定 `sleep` 放大。
 4. **修复形态**：优先「poll 到判据成立即早退」的等待（参照

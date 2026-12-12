@@ -272,8 +272,10 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   账户注册表解析网关 → 目标网关 Running → 写通道可用），写 `TD_CONNECT`/`TD_DISCONNECT`
   （`ShmWriter::write_td_connect/write_td_disconnect`；`instance_id` = 网关名、payload
   `{"account_id": …}`）。无 RTN：结果经 `progress`（契约 progress 网关会话进度骨架）与
-  `td_rtn_status` 体现，ack / HTTP 200 只表示已写入事件通道。登录失败不自动重试（#406），
-  前端恢复路径 = 先登出、再登录；失败原因持久化（`td-status.last_error`）见 #427。
+  `td_rtn_status` 体现，ack / HTTP 200 只表示已写入事件通道。登录失败不在同一次登录链内
+  自动重试（#406）；#791 起自动登录排程在下一个登录时刻对失败态自动执行「先登出再登录」，
+  柜台锁号三码（75 / 143 / 4060）命中则停止自动恢复、需人工处理（契约 td-connection）；
+  前端恢复路径 = 先登出、再登录。失败原因持久化（`td-status.last_error`）见 #427。
 
 ## 交易接口进程生命周期（#438/#440，ADR 0053 / 契约 rest §2.10）
 

@@ -2,6 +2,8 @@
 
 `retro` 要读**主会话的原始日志**，而不是凭记忆或摘要。本文记录本仓库在 DSH 下的日志位置、格式与提取方法，省掉每次重新发现。
 
+> **不要用 session_search 取会话历史**：本仓库会话库大到该工具在本机稳定 30 s 超时——2026-12-12 #786 波 retro 实测 3/3 次均 30 s 超时、零结果。直接按 §1 的磁盘路径 `zstd -dc` + `jq` / [retro_extract.py](../../scripts/retro_extract.py) 取证。
+
 > 前提：会话日志在 workspace 的 `~/.dsh/sessions/` 下，**即使 UI 里删除了会话，文件通常仍在磁盘上**（UI 删除只是从列表隐藏）。
 
 > **取证前先记录 `git rev-parse HEAD` + `git status`**：日志里的「当前态」结论（工作区干净、槽位绿、树一致）只在那个 sha 上成立。
