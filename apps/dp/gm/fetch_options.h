@@ -28,6 +28,8 @@
 
 #include <dztrader/marketstore/instrument_import.h>
 
+#include "provider_identity.h"
+
 namespace dztrader::dp::gm {
 
 /// 取数范围种类（契约 rest §2.12.2 的 `scope.kind`；**不得共用一个默认参数**）
@@ -74,7 +76,7 @@ struct FetchOptions {
 
     /// 默认提供商（与 `libs/platform` 配置模块的 `kDataProviderIdGm` 同值；此处不引用它，
     /// 保持 core 不依赖 platform）
-    static constexpr std::string_view kDefaultProvider = "gm";
+    static constexpr std::string_view kDefaultProvider = kProviderIdGm;
 };
 
 /// 缺省交易所清单（`--exchange` 未给时）：国内期货所，**从 `libs/core` 的交易所注册表

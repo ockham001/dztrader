@@ -29,6 +29,8 @@ using dztrader::dp::gm::StagingStore;
 using dztrader::marketstore::ImportBatchFailure;
 using dztrader::marketstore::InstrumentRecord;
 
+namespace ms = dztrader::marketstore;
+
 std::filesystem::path temp_platform_db() {
     const std::filesystem::path dir =
         dztrader::test::unique_temp_dir_tracked("dz_dp_gm_staging_store");
@@ -281,6 +283,330 @@ TEST(StagingStoreTest, UtcNowIso8601Shape) {
     EXPECT_EQ(text[7], '-');
     EXPECT_EQ(text[10], 'T');
     EXPECT_EQ(text[19], 'Z');
+}
+
+// ============================================================================
+// #820：commit / discard / gc 复用的读写边界
+// ============================================================================
+
+/// 直接改库制造外部状态（正式路径由本类自己的方法产生；只有「终态 / 旧时间戳」这类
+/// 测试前置条件才走这里）
+void exec_sql_on(sqlite3* db, const std::string& sql) {
+    char* error = nullptr;
+    const int rc = sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &error);
+    if (rc != SQLITE_OK) {
+        ADD_FAILURE() << "oracle sql failed: " << (error != nullptr ? error : sqlite3_errmsg(db));
+    }
+    sqlite3_free(error);
+}
+
+/// 另开只读连接读文本列（独立 oracle）
+std::string scalar_text(const std::filesystem::path& path, const std::string& sql) {
+    sqlite3* db = nullptr;
+    EXPECT_EQ(sqlite3_open_v2(path.string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr),
+              SQLITE_OK);
+    sqlite3_stmt* stmt = nullptr;
+    EXPECT_EQ(sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr), SQLITE_OK);
+    EXPECT_EQ(sqlite3_step(stmt), SQLITE_ROW);
+    const unsigned char* text = sqlite3_column_text(stmt, 0);
+    const std::string value =
+        text != nullptr ? std::string(reinterpret_cast<const char*>(text)) : std::string();
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    return value;
+}
+
+/// 给批次预置 `row_count` 行暂存（行 id 由 index 生成，保证同批主键唯一）
+void put_staging_rows(StagingStore& store, std::int64_t batch_id, std::int64_t row_count) {
+    std::vector<InstrumentRecord> rows;
+    for (std::int64_t index = 0; index < row_count; ++index) {
+        rows.push_back(make_record("rb270" + std::to_string(index + 1), "SHFE", "futures"));
+    }
+    store.replace_staging_rows(batch_id, rows);
+}
+
+/// 建 ready 批次并预置 `row_count` 行暂存（commit / discard 的前置状态）
+std::int64_t create_ready_batch(StagingStore& store, std::int64_t row_count) {
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    put_staging_rows(store, batch_id, row_count);
+    store.mark_ready(batch_id);
+    return batch_id;
+}
+
+std::string batch_where(std::int64_t batch_id) {
+    return " WHERE batch_id=" + std::to_string(batch_id);
+}
+
+TEST(StagingStoreTest, OpenExistingMissingReturnsNulloptAndDoesNotCreate) {
+    const std::filesystem::path path = temp_platform_db();
+    ASSERT_FALSE(std::filesystem::exists(path));
+    const std::optional<StagingStore> store = StagingStore::open_existing(path);
+    EXPECT_FALSE(store.has_value());
+    // 绝不创建：commit / discard / gc 不能替用户凭空建一个空库
+    EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST(StagingStoreTest, OpenExistingOnCreatedStoreWorks) {
+    const std::filesystem::path path = temp_platform_db();
+    std::int64_t batch_id = 0;
+    {
+        StagingStore created = StagingStore::open(path);
+        batch_id = created.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    }
+    std::optional<StagingStore> existing = StagingStore::open_existing(path);
+    ASSERT_TRUE(existing.has_value());
+    EXPECT_NE(existing->handle(), nullptr);
+    const std::optional<ImportBatchRow> batch = existing->load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusFetching);
+}
+
+TEST(StagingStoreTest, OpenExistingWithoutImportTablesThrows) {
+    const std::filesystem::path path = temp_platform_db();
+    // 空 SQLite 库：既没有 data_import_batches 也没有 data_import_staging
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(path.string().c_str(), &db,
+                              SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr),
+              SQLITE_OK);
+    sqlite3_close(db);
+    // MSVC C4834：EXPECT_THROW 里的 [[nodiscard]] 返回值必须显式丢弃
+    EXPECT_THROW((void)StagingStore::open_existing(path), std::runtime_error);
+}
+
+TEST(StagingStoreTest, TransitionStatusGuarded) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = create_ready_batch(store, 0);
+    const std::optional<ImportBatchRow> ready_batch = store.load_batch(batch_id);
+    ASSERT_TRUE(ready_batch.has_value());
+    const std::string updated_before = ready_batch->updated_at;
+
+    EXPECT_TRUE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                        ms::kImportBatchStatusCommitting));
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusCommitting);
+    EXPECT_GE(batch->updated_at, updated_before);
+
+    // 并发下已输：状态已是 committing，再按 ready 期望迁移必须 0 行
+    EXPECT_FALSE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                         ms::kImportBatchStatusCommitting));
+    // expected 不符（当前 committing）→ 0 行
+    EXPECT_FALSE(store.transition_status(batch_id, ms::kImportBatchStatusFetching,
+                                         ms::kImportBatchStatusReady));
+    // 不存在的批次 → false（不是异常）
+    EXPECT_FALSE(store.transition_status(batch_id + 1000, ms::kImportBatchStatusReady,
+                                         ms::kImportBatchStatusCommitting));
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusCommitting);
+}
+
+TEST(StagingStoreTest, MarkReadyWithFailureSetsFailureAndStatus) {
+    StagingStore store = StagingStore::open(temp_platform_db());
+    const std::int64_t batch_id = create_ready_batch(store, 1);
+    ASSERT_TRUE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                        ms::kImportBatchStatusCommitting));
+    const nlohmann::json failure = {
+        {"code", ms::import_batch_failure_token(ImportBatchFailure::CommitRolledBack)},
+        {"message", "apply failed"},
+        {"retryable", true}};
+    EXPECT_TRUE(store.mark_ready_with_failure(batch_id, failure));
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+    EXPECT_EQ(nlohmann::json::parse(batch->failure_json), failure);
+
+    // 已是 ready（非 committing）：条件不命中，不抛、状态与 failure 不变
+    EXPECT_FALSE(store.mark_ready_with_failure(batch_id, failure));
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+    EXPECT_EQ(nlohmann::json::parse(batch->failure_json), failure);
+}
+
+TEST(StagingStoreTest, FinalizeCommitCleansStagingAndMarksCommitted) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = create_ready_batch(store, 3);
+    ASSERT_TRUE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                        ms::kImportBatchStatusCommitting));
+    const nlohmann::json summary = {{"insert", 3}, {"fill", 0}, {"unchanged", 0}, {"reject", 0}};
+    EXPECT_EQ(store.finalize_commit(batch_id, summary), 3);
+
+    // 另开只读连接（独立 oracle）：暂存清零、状态 / summary / committed_at / failure 落库
+    const std::string where = batch_where(batch_id);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + where), 0);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_batches" + where +
+                                     " AND status='committed'"),
+              1);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_batches" + where +
+                                     " AND committed_at IS NOT NULL"),
+              1);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_batches" + where +
+                                     " AND failure_json IS NULL"),
+              1);
+    EXPECT_EQ(nlohmann::json::parse(
+                  scalar_text(path, "SELECT summary_json FROM data_import_batches" + where)),
+              summary);
+}
+
+TEST(StagingStoreTest, FinalizeCommitRejectsWrongState) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = create_ready_batch(store, 3);
+    const nlohmann::json summary = {{"insert", 3}};
+    // ready 状态直接 finalize：必须抛（消息含 batch_id 与当前状态）
+    EXPECT_THROW((void)store.finalize_commit(batch_id, summary), std::runtime_error);
+    // 回滚证据：暂存行未被删、状态未变
+    const std::string where = batch_where(batch_id);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + where), 3);
+    EXPECT_EQ(scalar_count(
+                  path, "SELECT COUNT(*) FROM data_import_batches" + where + " AND status='ready'"),
+              1);
+}
+
+TEST(StagingStoreTest, DiscardBatchDeletesStagingOnly) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = create_ready_batch(store, 3);
+    EXPECT_EQ(store.discard_batch(batch_id), 3);
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusDiscarded);
+    EXPECT_EQ(
+        scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + batch_where(batch_id)), 0);
+
+    // 重复取消幂等：0 行、状态仍 discarded、不抛
+    EXPECT_EQ(store.discard_batch(batch_id), 0);
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusDiscarded);
+}
+
+TEST(StagingStoreTest, DiscardBatchAllowsFailedAndAbandoned) {
+    StagingStore store = StagingStore::open(temp_platform_db());
+
+    const std::int64_t failed_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    put_staging_rows(store, failed_id, 2);
+    store.mark_failed(failed_id, {{"code", "provider_error"}});
+    EXPECT_EQ(store.discard_batch(failed_id), 2);
+    std::optional<ImportBatchRow> failed_batch = store.load_batch(failed_id);
+    ASSERT_TRUE(failed_batch.has_value());
+    EXPECT_EQ(failed_batch->status, ms::kImportBatchStatusDiscarded);
+
+    // abandoned 是终态：重复取消只清残留（可能 0 行），状态保持 abandoned
+    const std::int64_t abandoned_id = create_ready_batch(store, 2);
+    EXPECT_EQ(store.abandon_batch(abandoned_id), 2);
+    EXPECT_EQ(store.discard_batch(abandoned_id), 0);
+    const std::optional<ImportBatchRow> abandoned_batch = store.load_batch(abandoned_id);
+    ASSERT_TRUE(abandoned_batch.has_value());
+    EXPECT_EQ(abandoned_batch->status, ms::kImportBatchStatusAbandoned);
+}
+
+TEST(StagingStoreTest, DiscardBatchRejectsCommitted) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = create_ready_batch(store, 3);
+    // 直接置 committed 并保留暂存行：验证 reject 时暂存行确实未被删（不是先删后判）
+    exec_sql_on(store.handle(),
+                "UPDATE data_import_batches SET status='committed' WHERE batch_id=" +
+                    std::to_string(batch_id));
+    EXPECT_THROW((void)store.discard_batch(batch_id), std::runtime_error);
+    const std::string where = batch_where(batch_id);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_batches" + where +
+                                     " AND status='committed'"),
+              1);
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + where), 3);
+}
+
+TEST(StagingStoreTest, AbandonBatchDeletesStagingAndMarksAbandoned) {
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    put_staging_rows(store, batch_id, 3);
+    EXPECT_EQ(store.abandon_batch(batch_id), 3);
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusAbandoned);
+    EXPECT_EQ(
+        scalar_count(path, "SELECT COUNT(*) FROM data_import_staging" + batch_where(batch_id)), 0);
+
+    // 终态拒绝（已回滚）：再次 abandon 抛，状态仍是 abandoned
+    EXPECT_THROW((void)store.abandon_batch(batch_id), std::runtime_error);
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusAbandoned);
+    // 不存在也抛
+    EXPECT_THROW((void)store.abandon_batch(batch_id + 1000), std::runtime_error);
+}
+
+TEST(StagingStoreTest, ListBatchesUpdatedBeforeFilters) {
+    StagingStore store = StagingStore::open(temp_platform_db());
+    const std::int64_t old_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    const std::int64_t fresh_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    // 一条手工改成 2000 年（gc 判据：updated_at 字典序早于 cutoff），另一条保持当前时间
+    exec_sql_on(store.handle(),
+                "UPDATE data_import_batches SET status='ready', "
+                "updated_at='2000-01-01T00:00:00Z' WHERE batch_id=" +
+                    std::to_string(old_id));
+    exec_sql_on(store.handle(), "UPDATE data_import_batches SET status='ready' WHERE batch_id=" +
+                                    std::to_string(fresh_id));
+    const std::optional<ImportBatchRow> fresh = store.load_batch(fresh_id);
+    ASSERT_TRUE(fresh.has_value());
+
+    // 2030 cutoff：两条都命中（2000 与当前都早于 2030），按 batch_id 升序
+    const std::vector<ImportBatchRow> hit =
+        store.list_batches_updated_before(ms::kImportBatchStatusReady, "2030-01-01T00:00:00Z");
+    ASSERT_EQ(hit.size(), 2U);
+    EXPECT_EQ(hit[0].batch_id, old_id);
+    EXPECT_EQ(hit[1].batch_id, fresh_id);
+
+    // 1990 cutoff：都不命中（不是返回全表）
+    EXPECT_TRUE(
+        store.list_batches_updated_before(ms::kImportBatchStatusReady, "1990-01-01T00:00:00Z")
+            .empty());
+
+    // 状态过滤：fetching 没有匹配批次
+    EXPECT_TRUE(
+        store.list_batches_updated_before(ms::kImportBatchStatusFetching, "2030-01-01T00:00:00Z")
+            .empty());
+
+    // 严格早于：cutoff 恰为 fresh 的 updated_at 时 fresh 不命中、old 命中
+    const std::vector<ImportBatchRow> strict =
+        store.list_batches_updated_before(ms::kImportBatchStatusReady, fresh->updated_at);
+    ASSERT_EQ(strict.size(), 1U);
+    EXPECT_EQ(strict[0].batch_id, old_id);
+}
+
+TEST(StagingStoreTest, MarkReadyClearingFailureConvergesCommittingBatch) {
+    StagingStore store = StagingStore::open(temp_platform_db());
+    const std::int64_t batch_id = create_ready_batch(store, 1);
+    ASSERT_TRUE(store.transition_status(batch_id, ms::kImportBatchStatusReady,
+                                        ms::kImportBatchStatusCommitting));
+    const nlohmann::json failure = {
+        {"code", ms::import_batch_failure_token(ImportBatchFailure::CommitUnconfirmed)}};
+    store.write_failure(batch_id, failure);
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusCommitting);
+    EXPECT_EQ(nlohmann::json::parse(batch->failure_json), failure);
+
+    EXPECT_TRUE(store.mark_ready_clearing_failure(batch_id));
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+    EXPECT_TRUE(batch->failure_json.empty());  // failure_json 被清成 NULL
+
+    // 非 committing（已是 ready）→ 0 行、不抛、状态不变
+    EXPECT_FALSE(store.mark_ready_clearing_failure(batch_id));
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, ms::kImportBatchStatusReady);
+    // 不存在的批次 → false（不抛）
+    EXPECT_FALSE(store.mark_ready_clearing_failure(batch_id + 1000));
+    // write_failure 对不存在的批次抛
+    EXPECT_THROW(store.write_failure(batch_id + 1000, failure), std::runtime_error);
 }
 
 }  // namespace

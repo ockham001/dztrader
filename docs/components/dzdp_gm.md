@@ -4,9 +4,10 @@ dzdp_gm 是从**掘金量化（myquant）**第三方终端拉取合约元数据�
 （设计与边界见 #812 与 [ADR 0082](../adr/0082-third-party-instrument-import-writer.md)，接线实现见 #819 起）。
 
 本文档承载两部分：**#817 真机探针的四项「调用形态」结论**（2026-12-12 实测，§1–§7，是
-实现票的直接依据）与 **#819 的 `dzdp_gm fetch` 实现契约**（§8–§9：CLI / 退出码 / 批次状态 /
-配置 / 下游接缝 / 真机验证记录）。文中每个探针结论都附实测命令口径、**原始错误码与返回条数**；
-原始日志在 `.cache/817/`、`.cache/819/`（不入库，可按 §6 复现）。
+实现票的直接依据）与 **#819 / #820 的 `dzdp_gm` 实现契约**（§8–§9：CLI / 退出码 / 批次状态 /
+提交闭环（`commit` / `discard` / `gc`）/ 配置 / 下游接缝 / 真机验证记录）。文中每个探针结论
+都附实测命令口径、**原始错误码与返回条数**；原始日志在 `.cache/817/`、`.cache/819/`（不入库，
+可按 §6 复现）。
 
 结论一句话：**四项里三项与设计假设一致；一项（§3.3）与 AC 预期不符**——历史截面的回溯边界
 **不会**报「超出业务授权范围」；§3.1 的「若报令牌错误则退回旧调用」是条件句，实测条件不成立。
@@ -333,7 +334,7 @@ C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linu
 
 ---
 
-## 8. `dzdp_gm` 实现契约（#819）
+## 8. `dzdp_gm` 实现契约（#819 取数 / #820 提交闭环）
 
 > 头文件与代码是实现细节的真相源；本节只写**代码里读不出来的约定**（CLI、退出码、状态迁移、
 > 配置、下游接缝、部署形态）。变更这些约定等于改产品行为，必须同步本节与 issue。
@@ -349,10 +350,10 @@ C++ 复核：`.cache/817/cpp/probe.cpp`（`g++ -std=c++17 -I third_party/gm/linu
 | 链接形态 | `libgm3-c.so` 有 SONAME，`DT_NEEDED` 记裸文件名；`scripts/check_elf_dynamic.py` 的目标清单含 `dzdp_gm` |
 | CI 分片 | 测试目标 `dzdp_gm_*_test`；`cmake/DzShards.cmake` 把 `apps/dp` 并入 `ctp-master` 片（不新增 CI job） |
 
-单测面 = 纯函数（参数解析 / 字段映射 / 错误分流与退出码表）+ 暂存库（真实临时 SQLite）；
-GM SDK 连接层
-**不设**自动化接缝（#812 Testing Decisions：给闭源 SDK 造假实现成本高、收益低），由 §9 的真机
-取数验证取代。
+单测面 = 纯函数（参数解析 / 字段映射 / 错误分流与退出码表）+ 暂存库（真实临时 SQLite）+
+`commit` / `discard` / `gc` 的命令编排（`run_commit()` 等返回 `CommandResult`，可断言退出码与
+stdout JSON 形状）；GM SDK 连接层 **不设**自动化接缝（#812 Testing Decisions：给闭源 SDK 造假
+实现成本高、收益低），由 §9 的真机取数验证取代。
 
 ### 8.2 子命令与 CLI 契约
 
@@ -360,28 +361,43 @@ GM SDK 连接层
 dzdp_gm fetch --product-class <futures|option>[,...] [--exchange <EX>[,...]] \
               --scope <latest|trading_day> [--trade-date YYYY-MM-DD] \
               --mode <fill_gaps|overwrite> [--batch-id N] [--timeout-seconds N] [--provider gm]
+dzdp_gm commit --batch-id N (--preview | --market-version <token>) [--busy-timeout-ms N]
+dzdp_gm discard --batch-id N
+dzdp_gm gc [--dry-run] [--batch-id N] [--fetching-stale-seconds N] \
+           [--ready-stale-seconds N] [--committing-stale-seconds N]
 dzdp_gm -h | --help
 ```
 
-- `argv[1]` 子命令（本票只有 `fetch`；`commit` / `discard` / `gc` 属 #820）；`usage()` 一律打
-  stderr；`-h` / `--help` 退出 0。
+- `argv[1]` 子命令共四个（`fetch` / `commit` / `discard` / `gc`）；`usage()` 一律打 stderr；
+  `-h` / `--help` 退出 0（出现在任意位置都只打印用法、不碰数据库，也不触发启动期 gc；顶层
+  `dzdp_gm -h` 不需要 `DZTRADER_HOME`，子命令级 `-h` 仍先过 home 守卫）。
 - `--scope` 与 `--mode` **无默认值**，必须显式给；`--trade-date` 与 `trading_day` 双向绑定
   （`latest` 带 `--trade-date` = 用法错误）——防「漏传日期静默变成全历史」。
 - `--exchange` 缺省 = 平台注册表里的全部国内期货所（`libs/core` 的 `exchange_registry()`
   派生，顺序 = 注册表声明序 `SHFE INE CFFEX DCE CZCE GFEX`）；`--product-class` 必填
   （v1 只开 `futures` / `option`）。
-- `--batch-id N`：续跑既有批次（崩溃重试 / dzweb 创建后触发取数）。只接受 `fetching` /
-  `failed` 状态；`provider` 与 `mode` 必须与批次头一致；`ready` 及之后的状态归 #820。
-- 成功时 **stdout 单行 JSON**（见 §8.5）；诊断、重试、警告一律 stderr（`prose | k=v`，
-  token 永不出现——配置模块负责脱敏，见 §8.7）。
+- fetch 的 `--batch-id N`：续跑既有批次（崩溃重试 / dzweb 创建后触发取数）。只接受
+  `fetching` / `failed` 状态；`provider` 与 `mode` 必须与批次头一致；`ready` 及之后的状态归
+  `commit` / `discard` / `gc`（§8.9–§8.11）。
+- `commit`：`--batch-id` 必填；`--preview` 与 `--market-version` **互斥**（两个同给 = exit 2）
+  且 `ready` 批次必须二选一（usage 文本同口径；`committed` 批次的幂等回放允许都不带——状态
+  判定先于这项检查）。`--market-version` 的唯一合法取值是同一批次最近一次 `--preview` 输出里
+  的 `preview.market_version`；`--busy-timeout-ms` 默认 15000（`0` = 不等待、上限 600000）。
+- `discard`：只接受 `--batch-id`（必填）；语义见 §8.10。
+- `gc`：`--dry-run` 只列候选不写库；`--batch-id N` 定向单批次（仍受阈值约束）；三个阈值单位
+  是秒（默认 3600 / 604800 / 3600，见 §8.11）。**每个子命令启动时都先做一次 best-effort
+  gc**（默认阈值；失败只在 stderr 警告，不影响子命令退出码）。
+- 成功时 **stdout 单行 JSON**（fetch 见 §8.5，commit / discard / gc 见 §8.9–§8.11）；诊断、
+  重试、警告一律 stderr，失败行首为 `error: <prose> | k=v`（token 永不出现——配置模块负责
+  脱敏，见 §8.7）。
 
 ### 8.3 退出码（唯一真相源：`apps/dp/gm/provider_error.h`）
 
 | 码 | 含义 |
 |---|---|
-| 0 | 成功（批次 `ready`；0 行也是合法的「该范围无数据」） |
+| 0 | 成功（fetch 置 `ready`；commit 应用成功置 `committed`；`committed` 重复提交 / 重复取消 / gc 幂等；0 行也是合法的「该范围无数据」） |
 | 1 | 未分类内部错误 |
-| 2 | 用法错误（参数非法 / 与批次头不一致） |
+| 2 | 用法错误（参数非法 / 与批次头不一致 / `ready` 批次 commit 缺 `--preview` 与 `--market-version`） |
 | 3 | `DZTRADER_HOME` 未设置 / 不是绝对路径 / 不是已存在目录 |
 | 4 | 提供商配置缺失或不可用（token 空 / endpoint 非法 / 禁用 / 文件损坏） |
 | 5 | 鉴权失败（`invalid_credentials`，GM 1000） |
@@ -390,11 +406,24 @@ dzdp_gm -h | --help
 | 8 | 提供商暂时性失败重试耗尽（`rate_limited`：GM 1023 / 1026 / 3001） |
 | 9 | 其它提供商错误（`provider_unreachable` / `provider_error`） |
 | 10 | 本地看门狗超时（批次停在 `fetching`，可重试或丢弃） |
-| 11 | 本地暂存 / 数据库错误（`internal_error`） |
+| 11 | 本地暂存 / 数据库错误（`internal_error`：`platform.db` 不存在或读写失败等） |
+| 12 | 批次不存在（`batch_not_found`） |
+| 13 | 批次状态非法（`invalid_batch_state`：终态上提交 / `committed` 上取消 / 批次头 provider 或 mode 非法） |
+| 14 | 批次正在处理中（`batch_busy`：`fetching` / `committing`） |
+| 15 | 预览过期（`preview_stale`：库版本令牌与当前库不符，需重新 `--preview`，**未写库**） |
+| 16 | 行情库不可用（`store_unavailable`：not_found / schema_mismatch / open_failed / busy；含打开 / 探测阶段的写锁等锁超时） |
+| 17 | 提交事务明确回滚（`commit_rolled_back`：合约表一行未改、暂存保留、批次回 `ready`） |
+| 18 | 提交结果未确认（`commit_unconfirmed`：apply 已提交但收尾失败，批次留 `committing`，由 gc 收敛） |
+| 19 | 取消结果未确认（`discard_failed`：暂存是否清干净未知，**不得声称已删除**） |
+
+`provider_error.h` 是退出码的**唯一真相源**：12–19 是 #820 按《帧契约：rest》§2.12.4 与
+《帧契约：rest》§2.12.5 的错误分类拆出的码，0–11 的既有含义与取值不变；#821 的 REST 端点
+直接按退出码映射 HTTP 状态（§8.8 的映射表），不解析 stderr 文本。
 
 `--timeout-seconds`（默认 300，0 关闭）是本地看门狗：GM SDK 在 7001/7050 不可达时于 C 层
 **无限等待**（§2.1），到点直接 `_Exit(10)`；**批次停在 fetching、不写库**——这正是异常安全
-要求的状态（崩溃重试或丢弃由 #820 处理），看门狗线程不碰数据库连接。
+要求的状态（`fetch --batch-id` 可续跑，放弃则等 gc 过期回收为 `abandoned`），看门狗线程不碰
+数据库连接。
 
 ### 8.4 两个范围的显式建模与两趟取数
 
@@ -423,11 +452,12 @@ dzdp_gm -h | --help
   `assert_import_staging_schema()`。`platform.db` 不存在时创建文件 + `CREATE TABLE IF NOT EXISTS`
   （#812 用户故事 33「CLI 单独可跑」与 #820「纯命令行闭环」依赖它；**不碰** `market.db`、
   不切 journal_mode、不管其它表）；写者档 `busy_timeout=15000`。
-- 批次头：无 `--batch-id` 时 `fetch` 自己 INSERT（`status=fetching`，`request_json` = 契约
-  rest §2.12.2 的请求形状），成功后 UPDATE `status=ready`；dzweb 创建批次时传 `--batch-id`。
+- 批次头：无 `--batch-id` 时 `fetch` 自己 INSERT（`status=fetching`，`request_json` =
+  《帧契约：rest》§2.12.2 的请求形状），成功后 UPDATE `status=ready`；dzweb 创建批次时传
+  `--batch-id`。
 - **写序（异常安全）**：先把暂存行单事务写入（先删本批旧行、再批量 upsert）→ 再单独把批次
   置 `ready`。两步之间崩溃 = 暂存行已落盘、批次停在 `fetching`：重跑同一 `--batch-id` 会先清
-  旧行再重写（可重试），或由 #820 `discard` / `gc` 丢弃。
+  旧行再重写（可重试），或由 `discard` / `gc` 丢弃（§8.10 / §8.11）。
 - 失败：批次置 `failed` 并写
   `failure_json = {"code": <契约词表>, "message": ..., "retryable": bool, "provider_status": int}`；
   词表见 `libs/marketstore/include/dztrader/marketstore/import_batch_state.h`（写端 #819/#820
@@ -445,6 +475,25 @@ dzdp_gm -h | --help
 `skipped` 是映射期跳过的行（`virtual_contract` / `missing_instrument_id` /
 `unsupported_exchange` / `option_type_unresolved`）；`provider_rows.merged` 是两趟合并后的行数。
 
+**纯命令行闭环（#820）**：不进 Web 也能走完「取数 → 预览 → 提交 → 清理」，最小序列（占位符
+只是示例，**文档不记录真实令牌**）：
+
+```
+export DZTRADER_HOME=<项目内绝对路径>          # 未设 / 相对路径 / 不存在 → exit 3
+dzdp_gm gc --dry-run                          # 可选：先看有哪些过期批次会被回收
+dzdp_gm fetch --product-class futures --scope latest --mode fill_gaps
+                                              # stdout JSON 里拿 batch_id
+dzdp_gm commit --batch-id <N> --preview       # → preview.market_version
+dzdp_gm commit --batch-id <N> --market-version <mv1-…>
+                                              # → status=committed；重复执行幂等
+dzdp_gm discard --batch-id <N>                # 可选（未提交时）：只删暂存，合约表不动
+dzdp_gm gc                                    # 回收过期批次 / 收敛崩溃的 committing
+```
+
+- 令牌只能来自同一批次**最近一次** `--preview`；库被别人改过就重新 preview（否则 exit 15）。
+- 每步 stdout 都是单行 JSON（形状见 §8.9–§8.11），失败看退出码（§8.3）；`discard` 只用于
+  `ready` / `failed` / 已取消的批次——`committed` 批次取消是 exit 13（已写库不能靠取消回滚）。
+
 ### 8.6 记录映射（提供商字段 → 暂存行）
 
 | `instruments` 列 | 来源 | 说明 |
@@ -453,16 +502,16 @@ dzdp_gm -h | --help
 | `exchange_id` | `exchange` | 六家注册表值；未登记 fail-closed |
 | `instrument_name` | `sec_name` | UTF-8 直通 |
 | `product_class` | 取数品类 | `futures` / `option` |
-| `product_id` | —（NULL） | 应用层按契约 instrument §5.2 重建 |
+| `product_id` | —（NULL） | 应用层按《帧契约：instrument》§5.2 重建 |
 | `contract_size` | `SymbolContent.multiplier` | 日频趟；缺失 NULL（应用层拒行，不填占位值） |
 | `step_size` | —（NULL） | 平台常量，应用层给新增行填 1.0 |
 | `price_tick` | `SymbolInfo.price_tick` | 静态趟 |
 | `list_date` | `listed_date` 前 10 字符 | `1900-01-01` 等哨兵 → NULL |
-| `last_trade_date` | `delisted_date` 前 10 字符 | `2038-01-01` / `9999-12-31` → NULL（契约 §4.2） |
+| `last_trade_date` | `delisted_date` 前 10 字符 | `2038-01-01` / `9999-12-31` → NULL（《帧契约：instrument》§4.2） |
 | `option_type` | `call_or_put` → `option_type` | `C`/`call`/`看涨` 与 `P`/`put`/`看跌`；判定不出 → **跳过该行**（不写 0 冒充非期权） |
 | `option_strike` | `SymbolContent.exercise_price` | 期权行权价 |
-| `underlying_id` | `underlying_symbol` 按契约 §5 命名空间规则 | 仅期权；期货的品种级 `SHFE.RB` 忽略 |
-| `updated_at` / `gateway` | —（NULL） | 应用层写入 |
+| `underlying_id` | `underlying_symbol` 按《帧契约：instrument》§5 命名空间规则 | 仅期权；期货的品种级 `SHFE.RB` 忽略 |
+| `updated_at` / `gateway` | —（NULL） | 应用层写入；`gateway` = `provider_gateway_for`（`apps/dp/gm/provider_identity.h` 的唯一推导实现，取值 `dzdp_<provider>`，v1 = `dzdp_gm`） |
 
 - **虚拟合约剔除**：`sec_id` 无 ASCII 数字 = 主力 / 连一…虚拟合约（#817 实测 659/659），不是
   可交易合约，且不同变体共用同一 `sec_id`（写入会撞暂存表主键）→ 取数期跳过并计数。
@@ -482,18 +531,224 @@ dzdp_gm -h | --help
   值，否则真正原因被「未配置」掩盖）。取数前校验 `provider_unknown` / `provider_disabled` /
   `token_empty` / `endpoint_invalid`，错误信息给出去「数据管理页或改文件」的指引（exit 4）。
 
-### 8.8 下游接缝（#820 / #821）
+### 8.8 下游接缝（#820 已交付 / #821）
 
-- **#820 commit / discard / gc**：批次头/状态读 `import_staging_schema.h` 表名 +
-  `import_batch_state.h` 词表；读暂存行用 `marketstore::load_import_staging_rows()`（唯一
-  列→记录映射）；应用逻辑用 `plan_instrument_import()` / `apply_instrument_import()`（#818）；
-  打开 / 建表断言 / 批次 CRUD 直接复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
-- **#821 REST + spawn**：dzweb 创建批次头（`status=fetching`）→ spawn
-  `dzdp_gm fetch --batch-id N <同一组选择参数>` → 解析 stdout 单行 JSON 得 `staged_rows` /
-  `skipped`；进程退出码判「确定失败」（§8.3），`failure_json` 随批次详情回传。exit 10（本地
-  超时）与异常退出都表现为「批次停在 fetching」，由 gc 收敛（契约 rest §2.12.4）。
-- **#822**：配置模块同上；`data_provider_config_problem()` 的严格口径（`enabled=false` 也算
-  不可用）由 #822 决定是否沿用（建议沿用，避免「能用但被禁用」的模糊态）。
+**#820 已交付**：`commit`（预览 / 应用）、`discard`、`gc` 三个子命令与退出码 12–19 落在
+`apps/dp/gm/commit_command.cpp` / `apps/dp/gm/discard_command.cpp` / `apps/dp/gm/gc_command.cpp`；
+参数解析与 usage 在 `apps/dp/gm/batch_options.cpp`，结果形状在 `apps/dp/gm/command_result.h`；
+库版本令牌在 `libs/marketstore/include/dztrader/marketstore/market_version.h`，预览 / 提交汇总
+序列化在 `libs/marketstore/include/dztrader/marketstore/import_summary_json.h`（#821 复用同一份，
+不另写一套）。提供商标识与合约表 `gateway` 的推导在 `apps/dp/gm/provider_identity.h`：
+`provider_gateway_for` 是 `dzdp_<provider>` 的唯一实现（commit 用本进程提供商 id，gc 按批次头
+`provider` 推导，别处不写死 `dzdp_gm` 常量）。读暂存行用
+`marketstore::load_import_staging_rows()`（唯一列→记录映射）；应用逻辑用
+`plan_instrument_import()` / `apply_instrument_import()`（#818）；打开 / 建表断言 / 批次
+CRUD 复用 `apps/dp/gm/staging_store.h` 的 `StagingStore`。
+
+**#821 REST + spawn**：dzweb 侧**除预览外一律 spawn 子进程**（子进程是这些库的唯一写者），
+预览不 spawn。命令表：
+
+| REST 动作 | 子进程命令 | stdout 关键字段 |
+|---|---|---|
+| `POST /api/data-import/batches`（异步取数） | `dzdp_gm fetch --batch-id N <同一组选择参数>` | `staged_rows` / `skipped` / `provider_rows` |
+| `POST …/batches/{id}/commit` | `dzdp_gm commit --batch-id N --market-version <preview.market_version>` | `summary` / `committed_at` / `idempotent` |
+| `POST …/batches/{id}/cancel` | `dzdp_gm discard --batch-id N` | `status` / `discarded_rows` / `idempotent` |
+| 后台 / 启动期回收 | `dzdp_gm gc [--dry-run] [--batch-id N]` | `scanned` / `recycled` / `reconciled` |
+| `GET …/batches/{id}`（预览 / 重算） | **不 spawn**：dzweb 用 `plan_instrument_import()` + `market_version_token()` 自己算（《帧契约：rest》§2.12.3 的「每次读取重算」） | — |
+
+退出码 → REST 状态（#821 的唯一映射依据；不解析 stderr 文本）：
+
+| exit | 语义 | REST 映射 |
+|---|---|---|
+| 0 | 成功 / 幂等回放 | 200 |
+| 2 | 用法错误 | 400 bad request |
+| 11 | 暂存不可用 / 本地错误 | 503（code 字段 staging_unavailable） |
+| 12 | 批次不存在 | 404 `batch_not_found` |
+| 13 | 批次状态非法 | 400 `invalid_batch_state` |
+| 14 | 正在处理中 | 409 `batch_busy` |
+| 15 | 预览过期 | 409 `preview_stale` |
+| 16 | 行情库不可用 | 503 `store_unavailable` |
+| 17 | 提交明确回滚 | 500 `commit_rolled_back` |
+| 18 | 提交结果未确认 | 504 `commit_unconfirmed`（非超时的不可判形态按《帧契约：rest》§2.12.4 也可回 500） |
+| 19 | 取消结果未确认 | 500 `discard_failed` |
+| 1 | 未分类 | 500 |
+
+**`committing` 收敛归 gc**：子进程超时 / 异常退出 / 结果不可判时批次停在 `committing`，由
+`dzdp_gm gc` 重算 plan 后收敛（§8.11）；dzweb 读批次详情时也可自行核对，按《帧契约：rest》
+§2.12.4 的「能确定已提交 / 能确定未提交 / 仍无法判定」三分处理。
+
+**已知缺口**：gc 对「已应用但未收尾」的批次收敛为 `committed` 时，`summary` 由重算 plan
+**重建**（`insert=0` / `fill=0` / `unchanged=N`），不是原始 apply 的计数；#821 展示 summary 时
+须知这一点（不影响「数据已写入」的判定）。
+
+**#822**：配置模块同上；`data_provider_config_problem()` 的严格口径（`enabled=false` 也算
+不可用）由 #822 决定是否沿用（建议沿用，避免「能用但被禁用」的模糊态）。
+
+### 8.9 `commit`：预览与应用（状态机 / 版本令牌 / 失败边界）
+
+**入口与状态判定**：`StagingStore::open_existing()` 只打开既有 `platform.db`（**绝不建库**；
+缺失 → exit 11 `staging unavailable | reason=not_found`）；读批次头（不存在 → 12）。批次头
+`provider` 不是 `gm` 或 `mode` 不是 `fill_gaps` / `overwrite` → 13（不猜测、不静默降级）。
+
+状态判定**先于**参数检查与版本校验（《帧契约：rest》§2.12.4）：
+
+```
+committed                     → 幂等回放：不读暂存、不改库、不要求 market_version → 0
+discarded / abandoned / failed → invalid_batch_state → 13
+fetching / committing         → batch_busy → 14（committing 收敛归 gc，CLI 不盲重试）
+ready                         → 必须 --preview 或 --market-version 之一 → 继续
+```
+
+`ready` 批次两个参数都缺 → exit 2（提示先 `--preview`）——「不允许无令牌盲改库」是唯一防线；
+`committed` 批次允许都不带，是因为幂等回放不改任何东西（usage 文本同口径）。
+
+**`--preview` 只读**：打开 `market.db` 写连接（只打开既有库；不存在 / schema 不符 / 探测失败
+→ 16，reason 取 `not_found` / `schema_mismatch` / `open_failed` / `busy`）→
+`load_import_staging_rows()` 读暂存 → `plan_instrument_import()` 算统计 →
+`market_version_token()` 算令牌。**不写任何库、批次保持 `ready`**（连 `updated_at` 都不推进）。
+每次调用都按当前库重算——预览不落库、不缓存。
+
+stdout：
+
+```json
+{"batch_id":1,"status":"ready","preview":{"insert":0,"fill":0,"unchanged":10662,"reject":0,
+ "fill_fields":[],"reject_reasons":[],"rejects":[],
+ "market_version":"mv1-0123456789abcdef","computed_at":"2026-12-13T03:00:00Z","staged_rows":10662}}
+```
+
+**market_version 令牌语义**（`marketstore::market_version_token()`，唯一实现，`#821` 复用）：
+
+- 形状 `mv1-<16 位小写十六进制>`（FNV-1a 64）；`mv1-` 是**算法版本**——将来换算法必须换前缀，
+  让旧令牌明确失效而不是静默误判成「同一个库」；
+- 是 `instruments` 表**内容**的确定性摘要：列清单从 `instruments_schema()` 机械生成（禁止手写
+  15 列）、行按主键 `instrument_id` 排序、NULL 与空串区分，因此跨进程 / 重启 / 换连接对同一份
+  内容必得同一令牌；任何 INSERT / UPDATE / DELETE 都改变令牌，空表也有稳定令牌；
+- **只读**（不开事务，只读连接上可调用）；**不是安全哈希**——只用于「预览是否过期」这种
+  自愈式判定，不用于鉴权 / 审计 / 签名；
+- 令牌**不透明**：调用方只许原样回传 / 比较，不得解析或拼造。算法只有这一份实现，`#821` 的
+  REST 预览必须调它——两侧算法漂移会让提交永久报 `preview_stale`。
+
+**应用流程**（`--market-version`）：
+
+1. 版本比对：与当前库重算的令牌不符 → exit 15（**未写任何库、批次仍 `ready`**）；恢复路径 =
+   重新 `--preview` 拿新令牌（《帧契约：rest》§2.12.3：`preview_stale` 的唯一恢复就是重拉预览）。
+2. `transition_status(ready → committing)`：单条条件 UPDATE，并发下唯一赢家；输了重新读批次
+   （`committed` → 幂等 0，其余按状态归类 13 / 14）。
+3. `apply_instrument_import()`：**单事务** `BEGIN IMMEDIATE` … `COMMIT`，按批次 `mode` 应用
+   （《帧契约：instrument》§4.2），`gateway` = `provider_gateway_for(kProviderIdGm)`；抛异常 =
+   事务已回滚 → 批次回 `ready` + `failure_json` 写 `commit_rolled_back`、暂存保留 → exit 17。
+4. `finalize_commit()`：平台库**单事务**删本批暂存行 + 置 `committed` + 写 `summary_json` /
+   `committed_at`、清 `failure_json` → stdout → 0。
+
+**写锁档**：`market.db` 写连接 `busy_timeout` = `--busy-timeout-ms`（默认 15000 ms，与既有写
+路径同档；`0` = 立即失败，供测试验「拿不到写锁」）。打开 / 探测阶段的等锁超时归 exit 16
+（reason=busy）；`BEGIN IMMEDIATE` 在应用事务内部的等锁超时表现为异常 → 按明确回滚归 exit 17
+（事务未生效、合约表一行未改）。**契约接缝**：《帧契约：rest》§2.12.4 把写锁等锁超时整体归
+503 的 `store_unavailable`，实现只在打开阶段与之一一对应，事务内等锁按「确定失败」的 17 上报
+——#821 按退出码映射（16 → 503、17 → 500）即可。
+
+**三个中途失败边界**（`apply` 与 `finalize` 是两个库上的两个事务，边界就在它们之间）：
+
+| 边界 | 现象 | 收敛 |
+|---|---|---|
+| ① 提交事务前崩溃 / 回滚（`BEGIN IMMEDIATE` 后、`COMMIT` 前进程退出） | `apply` 的单事务由 SQLite 回滚 ⇒ **合约表一行未改**；批次停在 `committing`、暂存完整 | 此时再 commit 只回 14；先等 gc 收敛回 `ready`（或用 `gc --batch-id N --committing-stale-seconds 0` 立即收敛）再重新 `--preview` 提交。gc 重算 plan 仍有 insert/fill ⇒ 判未提交 → 回 `ready`、暂存保留；plan 本就无 insert/fill ⇒ 按已提交收敛（该批 apply 无副作用） |
+| ② `apply` 成功但收尾（`finalize_commit`）失败 | 合约表已改、批次留 `committing`、暂存残留；exit 18 `commit_unconfirmed`、`failure_json` 标 `commit_unconfirmed` | gc 重算 plan：无 insert/fill ⇒ `committed` + 补 `summary` + 清暂存；否则回 `ready`；行情库不可用 ⇒ 保持 `committing` 等重试 |
+| ③ 预览后库被改（他人写入 `instruments`） | 版本令牌不符 → exit 15，**未写库**、批次仍 `ready` | 重新 `--preview` 拿新令牌后再提交 |
+
+**stdout（成功）**：单行 JSON。应用成功：
+
+```json
+{"batch_id":1,"status":"committed","summary":{"insert":0,"fill":0,"unchanged":10662,"reject":0,
+ "fill_fields":[],"reject_reasons":[],"rejects":[]},
+ "committed_at":"2026-12-13T03:00:05Z","staged_rows":10662,"released_rows":10662,
+ "elapsed_ms":4210}
+```
+
+`committed` 批次重复提交（幂等回放）额外带 `"idempotent":true`，且**不含** `staged_rows` /
+`released_rows` / `elapsed_ms`（没重新读暂存、没重新计时）；`summary` / `committed_at` 直接回读
+批次头，文本损坏时如实回 `null`，不伪造计数：
+
+```json
+{"batch_id":1,"status":"committed","summary":{…},"committed_at":"2026-12-13T03:00:05Z","idempotent":true}
+```
+
+`summary` 形状与 REST 预览一致（`instrument_import_summary_json()`，《帧契约：rest》§2.12.3）：
+计数 `insert` / `fill` / `unchanged` / `reject` + `fill_fields` / `reject_reasons` / `rejects`
+（`field` 为空时省略该键）。失败一律 stderr `error: <prose> | k=v`，stdout 无输出。
+
+### 8.10 `discard`：只删暂存，合约表一行不动
+
+- 唯一参数 `--batch-id`（必填）；`StagingStore::open_existing()` 缺失 → exit 11（**不建库**）；
+  批次不存在 → 12；批次头 `provider` 不是 `gm` → 13。
+- 状态矩阵（《帧契约：rest》§2.12.5）：
+  - `ready` / `failed` → 单事务删本批暂存行 + 置 `discarded` → 0；
+  - `discarded` / `abandoned` → **幂等**：清理残留暂存（可能 0 行）、状态保持 → 0
+    （stdout `"idempotent":true`）；
+  - `committed` → 13（已写进合约表的数据不能靠取消回滚）；
+  - `fetching` / `committing` → 14（在途取数不提供中止；批次会自然进入 `ready` / `failed`，
+    长期停留的由 gc 回收为 `abandoned`）。
+- **合约表一行不动**：只碰 `platform.db` 的暂存行与批次状态，不打开 `market.db`。
+- 单事务异常 → exit 19 `discard_failed`（暂存是否清干净未知，**不得声称已删除**，先查批次详情）。
+- stdout（成功，单行 JSON）：
+
+```json
+{"batch_id":7,"status":"discarded","discarded_rows":360,"idempotent":false}
+```
+
+`discarded_rows` = 实际清理的暂存行数（0 也合法）；`status` 是清理后回读的批次状态；失败时
+stderr `error: <prose> | k=v`、无 stdout。
+
+### 8.11 `gc`：过期批次回收与 `committing` 核对
+
+**触发面**：手动 `dzdp_gm gc`，以及**每个子命令启动时**的一次 best-effort gc（`-h` / `--help`
+不触发）。启动期 gc 用默认阈值，失败只在 stderr 打 `warning: startup gc incomplete | code=N`
+（或 `warning: startup gc failed | ...`），**不影响子命令自身的退出码**。
+
+**阈值**（实现定义，契约只写「长时间停留」）：判据是 `updated_at`（UTC ISO8601 文本、字典序
+即时间序）早于 `now - 阈值`：
+
+| 状态 | 默认阈值 | 动作 |
+|---|---|---|
+| `fetching` | 3600 s（1 h） | abandon：单事务删暂存 + 置 `abandoned` |
+| `ready` | 604800 s（7 天） | abandon（就绪批次在等用户决定，回收太早会丢预览） |
+| `committing` | 3600 s（1 h） | **先核对再收敛**，不得静默删暂存（见下） |
+
+阈值单位秒、`0` 合法（立即收敛）、上限 366 天（防把毫秒误当秒）。`--batch-id N` 只处理该批次
+（仍受对应阈值约束）——手工收敛崩溃残留用
+`dzdp_gm gc --batch-id N --committing-stale-seconds 0`，不必扫全量。`--dry-run` 只列候选
+（每条带 `action`），不写任何库。
+
+**`committing` 先核对再收敛**（《帧契约：rest》§2.12.4「长期停在 committing 的批次由 gc 先核对
+再收敛」）：只有存在过期 `committing` 批次时才打开 `market.db`，重算 `plan_instrument_import()`：
+`gateway` = `provider_gateway_for(batch.provider)`（按批次头 provider 推导，批次可能由别的
+`dzdp_*` 工具创建——别写死 `dzdp_gm`）：
+
+- `insert == 0 && fill == 0` ⇒ 上次 `apply` 已生效 → `finalize_commit()`（补 `summary` + 删残留
+  暂存）→ `committed`；
+- 否则 ⇒ 未提交 → `mark_ready_clearing_failure()`（`committing` → `ready`、清 `failure_json`，
+  **暂存保留**）；
+- `market.db` 不可用 / 重算失败 / 状态竞态 ⇒ **保持 `committing`** + `write_failure()` 写
+  `commit_unconfirmed`，记入 `reconciled`（带 `reason`），等行情库恢复后重跑。
+
+> 已知缺口：按「无 insert/fill」判已提交是**重放判据**，收敛为 `committed` 时的 `summary` 由
+> plan 重建（`insert=0` / `fill=0` / `unchanged=N`），不是原始 apply 计数；对「本来就无行可写」
+> 的批次，apply 也确实不产生任何写入，判已提交不丢数据。
+
+**stdout（单行 JSON）**：
+
+```json
+{"scanned":2,"dry_run":false,
+ "recycled":[{"batch_id":3,"previous_status":"ready","new_status":"abandoned","released_rows":880}],
+ "reconciled":[{"batch_id":5,"previous_status":"committing","new_status":"committed","released_rows":10662}],
+ "errors":[{"batch_id":7,"action":"abandon","error":"abandon failed: …"}]}
+```
+
+- `scanned` = 命中阈值的候选总数；`recycled` = abandon 条目（dry-run 时带 `action`、无
+  `released_rows`）；`reconciled` = `committing` 核对条目（未确认时 `new_status` 仍是
+  `committing` 并带 `reason`）；`errors` 只在有条目时出现。
+- `platform.db` 不存在 = 没有可回收批次：
+  `{"scanned":0,"dry_run":false,"recycled":[],"reconciled":[]}` → exit 0（**不是错误**）。
+- 部分条目失败仍返回已处理结果并给 exit 11（可重跑 gc）；`1` = 未分类内部错误。
 
 ---
 
@@ -514,7 +769,7 @@ dzdp_gm -h | --help
 - 批次直查（另开 sqlite 连接）：`data_import_batches` 均为 `status=ready`、`summary_json`/
   `failure_json` 为 NULL；`data_import_staging` 按批次计数 = 10,662 / 880 / 0 / 0。
 - 字段抽查：`list_date`/`last_trade_date` 真实日期（无哨兵）；`price_tick` 无 NULL；631 行
-  `contract_size` 为 NULL（静态表有、日频快照无 → 照契约留空，由 #820 预览按 A 类缺失拒行）；
+  `contract_size` 为 NULL（静态表有、日频快照无 → 照契约留空，由 `commit --preview` 按 A 类缺失拒行）；
   `product_id`/`step_size`/`updated_at`/`gateway` 全 NULL；期货行期权列全 NULL；中文名正常。
 - 日频字段证据：stderr 计数行显示 `multiplier_rows=10,690`、`margin_ratio_rows=10,690`
   （合约乘数与保证金率**都能拿到**；`instruments` 无保证金率列，仅作取数证据）。

@@ -64,12 +64,20 @@ endif()
 #   provider_mapping 提供商字段 -> 暂存记录（虚拟合约识别、期权字段、日期）
 #   staging_store   platform.db 批次头 / 暂存行的唯一读写实现
 #   provider_error  GM 错误码 -> 契约批次失败分类 + 重试策略 + 退出码
+#   batch_options   commit / discard / gc 的参数解析与 usage（#820）
+#   commit_command  提交 / 预览编排：状态机 + 版本比对 + 单事务应用 + 收尾（#820）
+#   discard_command 取消：只删暂存，合约表不动（#820）
+#   gc_command      过期批次回收与 committing 核对（#820）
 # ------------------------------------------------------------
 add_library(dzdp_gm_core STATIC
     fetch_options.cpp
     provider_mapping.cpp
     staging_store.cpp
-    provider_error.cpp)
+    provider_error.cpp
+    batch_options.cpp
+    commit_command.cpp
+    discard_command.cpp
+    gc_command.cpp)
 target_include_directories(dzdp_gm_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dzdp_gm_core PUBLIC
     dzmarketstore
