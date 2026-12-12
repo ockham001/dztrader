@@ -24,10 +24,15 @@
  * `kTdOrdersReadSchemaVersion`（唯一声明在 `td_orders_query.h`），行情库直接引用
  * `marketstore::kMarketSchemaVersion`（建库单源；dzweb 不再声明本地版本常量，#709）。
  *
- * 本文件另外导出**读 / 写路径共用**的两件基础设施：行情库 SQLite 错误码 → 原因码分类
- * （`td_market_db_reason` / `td_is_busy_error`）与 `PRAGMA user_version` 探测
- * （`td_probe_schema_version`）。数据浏览器删除行的写连接（`data_browser_delete.cpp`）
- * 与只读连接共用同一实现，禁止第二份映射 / 探测（review-checklist §2.4）。
+ * 本文件另外导出**读 / 写路径共用**的行情库 SQLite 错误码 → 原因码分类
+ * （`td_market_db_reason` / `td_is_busy_error`）：数据浏览器删除行的写连接
+ * （`data_browser_delete.cpp`）与只读连接共用同一实现，禁止第二份映射
+ * （review-checklist §2.4）。
+ *
+ * `PRAGMA user_version` 探测（`td_probe_schema_version`）只服务**只读路径**：写路径的
+ * 版本探测已收敛到 marketstore 的共享实现（`MarketWriteConnection`，
+ * `libs/marketstore/include/dztrader/marketstore/market_write_connection.h`），本文件不再
+ * 提供写路径探测（#818）。
  */
 
 #include <nlohmann/json.hpp>
@@ -86,14 +91,16 @@ const char* td_market_db_reason(int sqlite_error_code);
 /// 分类相同。
 bool td_is_busy_error(int sqlite_error_code);
 
-/// `PRAGMA user_version` 探测结局（**读 / 写连接共用**）。
+/// `PRAGMA user_version` 探测结局（只读路径用；写路径探测在 marketstore 的
+/// `MarketWriteConnection`）。
 enum class TdSchemaProbeOutcome : std::uint8_t {
     Match,     ///< 版本与期望一致
     Mismatch,  ///< 版本不符（schema_mismatch）
     Failed,    ///< 探测本身失败（`*error_code` 有效）
 };
 
-/// `PRAGMA user_version` 探测（**读 / 写路径共用的唯一实现**）。
+/// `PRAGMA user_version` 探测（**只读路径的唯一实现**；写路径探测在 marketstore 的
+/// `MarketWriteConnection`）。
 ///
 /// @param db 已打开（只读或可写）的连接
 /// @param expected_version 期望版本（交易库 `kTdOrdersReadSchemaVersion` / 行情库建库版本常量

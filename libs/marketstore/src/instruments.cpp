@@ -28,6 +28,8 @@
 #include <dztrader/date_time/date.h>                 // Date（DzDate -> YYYY-MM-DD）
 #include <dztrader/marketstore/instrument_schema.h>  // instruments_schema() 声明
 
+#include "instruments_internal.h"  // 日期哨兵/编码的唯一实现（与导入应用逻辑共用）
+
 namespace dztrader::marketstore {
 
 namespace {
@@ -94,24 +96,27 @@ constexpr TableSchema kInstruments = {
 /// （截断会改掉订单归属的合约，ADR 0071 Consequences）。
 constexpr std::size_t kMaxInstrumentIdBytes = 87;
 
-/// B 类哨兵（契约 instrument §4.1）：`DzDate` 的 NA（<=0）绝不落 1970-01-01。
-constexpr std::string_view kListDateNa = "1900-01-01";
-constexpr std::string_view kLastTradeDateNa = "9999-12-31";
+}  // namespace
 
-std::string format_date_dash(int32_t days) {
+// ============================================================================
+// 表示层编码 / 解析（`instruments_internal.h`）：写端绑定与导入应用逻辑共用同一份实现
+// ============================================================================
+
+namespace instruments_internal {
+
+std::string format_date_dash(std::int32_t days) {
     dztrader::Date d{days};
     return std::format("{:04d}-{:02d}-{:02d}", d.year(), d.month(), d.day());
 }
 
-std::string date_text_or_sentinel(int32_t days, std::string_view sentinel) {
+std::string date_text_or_sentinel(std::int32_t days, std::string_view sentinel) {
     if (days <= 0) {
         return std::string(sentinel);
     }
     return format_date_dash(days);
 }
 
-/// epoch ms -> UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`；契约 §4 的 `updated_at` 表示）。
-std::string format_utc_iso8601(int64_t epoch_ms) {
+std::string format_utc_iso8601(std::int64_t epoch_ms) {
     const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
     std::tm tm{};
 #ifdef _WIN32
@@ -123,7 +128,91 @@ std::string format_utc_iso8601(int64_t epoch_ms) {
                        tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
-}  // namespace
+std::optional<std::int32_t> parse_date_days(std::string_view text) noexcept {
+    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
+        return std::nullopt;
+    }
+    const auto digits = [](std::string_view value) {
+        std::int32_t out = 0;
+        for (const char ch : value) {
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+            out = out * 10 + (ch - '0');
+        }
+        return true;
+    };
+    std::int32_t year = 0;
+    std::int32_t month = 0;
+    std::int32_t day = 0;
+    if (!digits(text.substr(0, 4)) || !digits(text.substr(5, 2)) || !digits(text.substr(8, 2))) {
+        return std::nullopt;
+    }
+    year = (text[0] - '0') * 1000 + (text[1] - '0') * 100 + (text[2] - '0') * 10 + (text[3] - '0');
+    month = (text[5] - '0') * 10 + (text[6] - '0');
+    day = (text[8] - '0') * 10 + (text[9] - '0');
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return std::nullopt;
+    }
+    return dztrader::Date{year, month, day}.days_since_epoch();
+}
+
+std::optional<std::int64_t> parse_utc_iso8601_epoch_ms(std::string_view text) noexcept {
+    // 契约 §4 的定长形态：YYYY-MM-DDTHH:MM:SSZ（20 字节）
+    if (text.size() != 20 || text[10] != 'T' || text[19] != 'Z') {
+        return std::nullopt;
+    }
+    const std::optional<std::int32_t> days = parse_date_days(text.substr(0, 10));
+    if (!days.has_value()) {
+        return std::nullopt;
+    }
+    const auto two_digits = [](std::string_view value) -> std::optional<std::int32_t> {
+        if (value.size() != 2 || value[0] < '0' || value[0] > '9' || value[1] < '0' ||
+            value[1] > '9') {
+            return std::nullopt;
+        }
+        return (value[0] - '0') * 10 + (value[1] - '0');
+    };
+    if (text[13] != ':' || text[16] != ':') {
+        return std::nullopt;
+    }
+    const std::optional<std::int32_t> hour = two_digits(text.substr(11, 2));
+    const std::optional<std::int32_t> minute = two_digits(text.substr(14, 2));
+    const std::optional<std::int32_t> second = two_digits(text.substr(17, 2));
+    if (!hour.has_value() || !minute.has_value() || !second.has_value()) {
+        return std::nullopt;
+    }
+    const std::int64_t seconds =
+        static_cast<std::int64_t>(*days) * 86400 + *hour * 3600 + *minute * 60 + *second;
+    return seconds * 1000;
+}
+
+bool is_empty_date_days(std::int32_t days) noexcept {
+    return days <= 0 || days == kListDateNaDays || days == kLastTradeDateNaDays ||
+           days == kNotDelistedNaDays;
+}
+
+std::int32_t option_type_from_text(std::string_view text) noexcept {
+    if (text == "call") {
+        return DZ_OPTION_CALL;
+    }
+    if (text == "put") {
+        return DZ_OPTION_PUT;
+    }
+    return 0;
+}
+
+std::string_view option_type_text(std::int32_t option_type) noexcept {
+    if (option_type == DZ_OPTION_CALL) {
+        return "call";
+    }
+    if (option_type == DZ_OPTION_PUT) {
+        return "put";
+    }
+    return {};
+}
+
+}  // namespace instruments_internal
 
 const dbschema::TableSchema& instruments_schema() { return kInstruments; }
 
@@ -163,6 +252,10 @@ const char* instrument_rejection_reason(const InstrumentRecord& r,
         return "empty_gateway";
     }
     // 身份守卫（ADR 0071 决策 2）：命名空间判定与 ID 构造必须同源，不一致 = 撞车风险。
+    return instrument_namespace_mismatch_reason(r);
+}
+
+const char* instrument_namespace_mismatch_reason(const InstrumentRecord& r) noexcept {
     const bool has_suffix = r.instrument_id.find('.') != std::string::npos;
     const bool cn_futures = dztrader::is_cn_futures(r.exchange_id);
     if (cn_futures && has_suffix) {
@@ -200,15 +293,19 @@ bool bind_instrument(SQLite::Statement& stmt, const InstrumentRecord& r, std::st
     stmt.bind(":contract_size", r.contract_size);
     stmt.bind(":step_size", r.step_size);
     stmt.bind(":price_tick", r.price_tick);
-    stmt.bind(":list_date", date_text_or_sentinel(r.list_date, kListDateNa));
-    stmt.bind(":last_trade_date", date_text_or_sentinel(r.last_trade_date, kLastTradeDateNa));
+    stmt.bind(":list_date", instruments_internal::date_text_or_sentinel(
+                                r.list_date, instruments_internal::kListDateNaText));
+    stmt.bind(":last_trade_date",
+              instruments_internal::date_text_or_sentinel(
+                  r.last_trade_date, instruments_internal::kLastTradeDateNaText));
     if (!is_option) {
         // 非期权行的三个期权列恒 NULL（柜台给值也丢弃，契约 §4.1/§9）。
         stmt.bind(":option_type");
         stmt.bind(":option_strike");
         stmt.bind(":underlying_id");
     } else {
-        stmt.bind(":option_type", std::string(r.option_type == DZ_OPTION_CALL ? "call" : "put"));
+        stmt.bind(":option_type",
+                  std::string(instruments_internal::option_type_text(r.option_type)));
         if (r.option_strike > 0) {
             stmt.bind(":option_strike", r.option_strike);
         } else {
@@ -220,7 +317,7 @@ bool bind_instrument(SQLite::Statement& stmt, const InstrumentRecord& r, std::st
             stmt.bind(":underlying_id", r.underlying_id);
         }
     }
-    stmt.bind(":updated_at", format_utc_iso8601(r.updated_at));
+    stmt.bind(":updated_at", instruments_internal::format_utc_iso8601(r.updated_at));
     stmt.bind(":gateway", std::string(gateway));
     return true;
 }

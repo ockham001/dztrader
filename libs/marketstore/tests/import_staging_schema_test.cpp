@@ -1,0 +1,228 @@
+/**
+ * @file import_staging_schema_test.cpp
+ * @brief `platform.db` 导入批次头 / 暂存行两表声明与启动断言（#818）
+ *
+ * 断言分三层（都只看外部可观察量）：
+ * - **派生规则**：暂存表列 = 批次键 + `instruments_schema()` 逐列派生（名称/类型/列序一致，
+ *   非主键列放宽 NOT NULL、不派生 DEFAULT）；
+ * - **声明的真实库形态**：`dbschema::build_table_ddl()` 建出的物理表必须与声明一致
+ *   （`find_import_staging_schema_mismatch` 返回空）；
+ * - **漂移明确失败**：物理表缺列 / 多列 / 类型不符 / NOT NULL 不符时断言返回差异描述且
+ *   `assert_import_staging_schema` 抛异常（契约 rest §2.12 / ADR 0082 决策 2 的唯一漂移防线）。
+ */
+#include <gtest/gtest.h>
+
+#include <sqlite3.h>
+
+#include <cstddef>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/import_staging_schema.h>
+#include <dztrader/marketstore/instrument_schema.h>
+
+#include "sqlite_probe.h"
+#include "test_temp_dir.h"
+
+namespace dztrader::marketstore {
+namespace {
+
+/// 把声明建到临时 `platform.db` 上（生产建表路径：`build_table_ddl` 从声明生成）
+class ImportStagingSchemaTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        dir_ = dztrader::test::unique_temp_dir("dz_import_staging_schema_test");
+        std::filesystem::remove_all(dir_);
+        std::filesystem::create_directories(dir_);
+        path_ = dir_ / "platform.db";
+    }
+    void TearDown() override {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+
+    /// 用生产 DDL 生成函数建两张表；返回是否成功
+    bool create_import_tables() {
+        dztrader::marketstore::test::SqliteDb db(path_);
+        if (!db.ok()) {
+            return false;
+        }
+        const dbschema::TableSchema tables[] = {instrument_import_batch_schema(),
+                                                instrument_import_staging_schema()};
+        const std::string ddl = dbschema::build_schema_ddl(tables);
+        return dztrader::marketstore::test::exec_sql(db.get(), ddl) == SQLITE_OK;
+    }
+
+    [[nodiscard]] std::vector<std::string> staging_columns() const {
+        dztrader::marketstore::test::SqliteDb db(path_, SQLITE_OPEN_READONLY);
+        std::vector<std::string> columns;
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db.get(), "PRAGMA table_info(data_import_staging)", -1, &stmt,
+                               nullptr) != SQLITE_OK) {
+            return columns;
+        }
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            columns.emplace_back(name != nullptr ? name : "");
+        }
+        sqlite3_finalize(stmt);
+        return columns;
+    }
+
+    std::filesystem::path dir_;
+    std::filesystem::path path_;
+};
+
+// ============================================================================
+// 声明 -> 派生规则
+// ============================================================================
+
+TEST_F(ImportStagingSchemaTest, BatchHeaderDeclarationHasContractShape) {
+    const dbschema::TableSchema& batch = instrument_import_batch_schema();
+    EXPECT_EQ(std::string(batch.name), "data_import_batches");
+    // 契约 rest §2.12.3 的批次形状：批次标识 / 提供商 / 状态 / 模式 / 请求参数 / 汇总 /
+    // 失败 / 创建与更新时间 / 提交时间。
+    const std::vector<std::string> expected = {
+        "batch_id",     "provider",     "status",     "mode",       "request_json",
+        "summary_json", "failure_json", "created_at", "updated_at", "committed_at"};
+    std::vector<std::string> actual;
+    for (const dbschema::ColumnSchema& column : batch.columns) {
+        actual.emplace_back(column.name);
+    }
+    EXPECT_EQ(actual, expected);
+    const std::span<const std::string_view> key = dbschema::business_key_columns(batch);
+    ASSERT_EQ(key.size(), 1u);
+    EXPECT_EQ(key[0], "batch_id");
+}
+
+TEST_F(ImportStagingSchemaTest, StagingColumnsAreMechanicallyDerivedFromInstruments) {
+    const dbschema::TableSchema& instruments = instruments_schema();
+    const dbschema::TableSchema& staging = instrument_import_staging_schema();
+    EXPECT_EQ(std::string(staging.name), "data_import_staging");
+    ASSERT_EQ(staging.columns.size(), instruments.columns.size() + 1);
+    // 第一列是批次键，其余逐列 = 合约表声明（名称 / 类型 / 列序 / 主键标记）
+    EXPECT_EQ(staging.columns[0].name, "batch_id");
+    EXPECT_TRUE(staging.columns[0].primary_key);
+    for (std::size_t i = 0; i < instruments.columns.size(); ++i) {
+        const dbschema::ColumnSchema& source = instruments.columns[i];
+        const dbschema::ColumnSchema& derived = staging.columns[i + 1];
+        EXPECT_EQ(derived.name, source.name) << "column index " << i;
+        EXPECT_EQ(derived.type, source.type) << "column index " << i;
+        EXPECT_EQ(derived.primary_key, source.primary_key) << "column index " << i;
+        // 只有主键列保持 NOT NULL：提供商可以缺任意非键字段（缺失表达为 NULL）
+        EXPECT_EQ(derived.not_null, source.primary_key) << "column index " << i;
+        // DEFAULT 不派生（updated_at 的 DEFAULT 只属于合约表）
+        EXPECT_TRUE(derived.default_sql.empty()) << "column index " << i;
+    }
+    // 复合主键 =（batch_id, instrument_id）
+    const std::span<const std::string_view> key = dbschema::business_key_columns(staging);
+    ASSERT_EQ(key.size(), 2u);
+    EXPECT_EQ(key[0], "batch_id");
+    EXPECT_EQ(key[1], "instrument_id");
+    EXPECT_TRUE(find_import_staging_derivation_mismatch().empty());
+}
+
+// ============================================================================
+// 声明的真实库形态
+// ============================================================================
+
+TEST_F(ImportStagingSchemaTest, DeclaredSchemaCreatesAndMatchesPhysicalTable) {
+    ASSERT_TRUE(create_import_tables());
+    // 物理列序 = 声明序（含派生列）
+    std::vector<std::string> expected = {"batch_id"};
+    for (const dbschema::ColumnSchema& column : instruments_schema().columns) {
+        expected.emplace_back(column.name);
+    }
+    EXPECT_EQ(staging_columns(), expected);
+
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    EXPECT_EQ(find_import_staging_schema_mismatch(db.get()), "");
+    EXPECT_NO_THROW(assert_import_staging_schema(db.get()));
+}
+
+TEST_F(ImportStagingSchemaTest, StagingPrimaryKeyIsCompositeBatchAndInstrument) {
+    ASSERT_TRUE(create_import_tables());
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    // 物理库主键序 = 声明序：(batch_id, instrument_id)
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(db.get(), "PRAGMA table_info(data_import_staging)", -1, &stmt, nullptr),
+        SQLITE_OK);
+    std::vector<std::string> primary_keys;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (sqlite3_column_int(stmt, 5) > 0) {
+            const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+            primary_keys.emplace_back(name != nullptr ? name : "");
+        }
+    }
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(primary_keys.size(), 2u);
+    EXPECT_EQ(primary_keys[0], "batch_id");
+    EXPECT_EQ(primary_keys[1], "instrument_id");
+}
+
+// ============================================================================
+// 漂移明确失败（启动断言）
+// ============================================================================
+
+/// 建一张「漂移」的暂存表：statement 定义与声明的差异由具体用例给
+void exec_on_platform_db(const std::filesystem::path& path, const std::string& sql) {
+    dztrader::marketstore::test::SqliteDb db(path);
+    ASSERT_TRUE(db.ok());
+    ASSERT_EQ(dztrader::marketstore::test::exec_sql(db.get(), sql), SQLITE_OK);
+}
+
+TEST_F(ImportStagingSchemaTest, MissingColumnFailsStartupAssertion) {
+    // 旧版暂存表缺合约表列（模拟合约表将来加列后已部署库的漂移）
+    exec_on_platform_db(path_,
+                        "CREATE TABLE data_import_staging ("
+                        "batch_id INTEGER NOT NULL, instrument_id TEXT NOT NULL)");
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    const std::string mismatch = find_import_staging_schema_mismatch(db.get());
+    EXPECT_FALSE(mismatch.empty());
+    EXPECT_NE(mismatch.find("expected_columns=16"), std::string::npos) << mismatch;
+    EXPECT_THROW(assert_import_staging_schema(db.get()), std::runtime_error);
+}
+
+TEST_F(ImportStagingSchemaTest, ExtraColumnFailsStartupAssertion) {
+    ASSERT_TRUE(create_import_tables());
+    exec_on_platform_db(path_, "ALTER TABLE data_import_staging ADD COLUMN legacy TEXT");
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    EXPECT_FALSE(find_import_staging_schema_mismatch(db.get()).empty());
+    EXPECT_THROW(assert_import_staging_schema(db.get()), std::runtime_error);
+}
+
+TEST_F(ImportStagingSchemaTest, WrongColumnTypeFailsStartupAssertion) {
+    // 用「同名但类型/约束不同」的手写表模拟演进过程中的半迁移形态
+    exec_on_platform_db(path_,
+                        "CREATE TABLE data_import_staging ("
+                        "batch_id INTEGER NOT NULL, instrument_id TEXT NOT NULL, "
+                        "exchange_id INTEGER)");
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    const std::string mismatch = find_import_staging_schema_mismatch(db.get());
+    EXPECT_FALSE(mismatch.empty());
+}
+
+TEST_F(ImportStagingSchemaTest, RebuiltTableWithoutConstraintsFailsStartupAssertion) {
+    ASSERT_TRUE(create_import_tables());
+    // 模拟「半迁移」形态：表被重建过，约束（主键 / NOT NULL）全丢——列名还在，但物理约束
+    // 与声明不同。启动断言必须抓到并失败，不能因为「列名看起来对」而静默继续。
+    exec_on_platform_db(path_, "ALTER TABLE data_import_staging RENAME TO staging_old");
+    exec_on_platform_db(path_, "CREATE TABLE data_import_staging AS SELECT * FROM staging_old");
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    EXPECT_FALSE(find_import_staging_schema_mismatch(db.get()).empty());
+    EXPECT_THROW(assert_import_staging_schema(db.get()), std::runtime_error);
+}
+
+}  // namespace
+}  // namespace dztrader::marketstore

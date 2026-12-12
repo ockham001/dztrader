@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 
 #include "db_init.h"
@@ -125,6 +126,47 @@ TEST_F(TradingSessionsInitTest, RepositoryConstructorNoLongerCreatesSessionTable
     EXPECT_EQ(probe.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                           "name='users'"),
               1);
+}
+
+/// 启动期建出第三方导入的暂存两表（#818；契约 rest §2.12 / ADR 0082 决策 2）：
+/// 批次头 + 暂存行，且暂存行 = 批次键 + 合约表 15 列（列定义从合约表声明派生，不手写）。
+TEST_F(TradingSessionsInitTest, StartupCreatesInstrumentImportTables) {
+    startup_init_database();
+    SqliteProbe probe(db_path_);
+    ASSERT_TRUE(probe.ok());
+    for (const char* table : {"data_import_batches", "data_import_staging"}) {
+        EXPECT_EQ(probe.count(std::string("SELECT COUNT(*) FROM sqlite_master WHERE "
+                                          "type='table' AND name='") +
+                              table + "'"),
+                  1)
+            << "platform.db must contain " << table;
+    }
+    // 列数来自契约而非实现（不手抄第二份列清单）：批次头 10 列（batch 形状，契约 rest
+    // §2.12.3）；暂存行 = 批次键 1 列 + 合约表 15 列（契约 instrument §4）。逐列比对由
+    // 生产启动断言 `assert_import_staging_schema` 与 marketstore 的 schema 用例覆盖。
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_batches')"), 10);
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_staging')"), 16);
+}
+
+/// 启动断言：已部署的暂存表列集合与派生声明不一致时**明确失败**，不静默继续
+/// （#818 AC；ADR 0082 决策 2 的唯一可靠漂移防线）。
+TEST_F(TradingSessionsInitTest, DriftedStagingSchemaFailsStartupLoudly) {
+    {
+        // 手工造一个「旧版暂存表」：缺合约表列（模拟合约表将来加列后已部署库的漂移）
+        sqlite3* db = nullptr;
+        ASSERT_EQ(sqlite3_open(db_path_.string().c_str(), &db), SQLITE_OK);
+        ASSERT_EQ(sqlite3_exec(db,
+                               "CREATE TABLE data_import_staging ("
+                               "batch_id INTEGER NOT NULL, instrument_id TEXT NOT NULL)",
+                               nullptr, nullptr, nullptr),
+                  SQLITE_OK);
+        sqlite3_close(db);
+    }
+    sqlite3* db = nullptr;
+    EXPECT_THROW(dztrader::webui::init_database(db_path_, db), std::runtime_error);
+    if (db != nullptr) {
+        sqlite3_close(db);
+    }
 }
 
 /// 幂等：多次启动既不建表也不抛错

@@ -5,6 +5,9 @@
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
+#include <dztrader/dbschema/table_schema.h>
+#include <dztrader/marketstore/import_staging_schema.h>
+
 namespace dztrader::webui {
 
 namespace {
@@ -101,6 +104,26 @@ void run_schema(sqlite3* db) {
         const std::string err = err_msg ? err_msg : "unknown";
         sqlite3_free(err_msg);
         throw std::runtime_error("failed to seed config: " + err);
+    }
+
+    // 第三方合约导入的暂存两表（契约 rest §2.12；ADR 0082 决策 2）：批次头 + 暂存行。
+    // DDL 从**存储层声明**机械生成，尤其暂存行的列由合约表声明派生——本文件不写第二份
+    // 列清单（防「将来合约表加列而暂存表漂移」）。建完立刻跑启动断言：物理库列集合与
+    // 派生声明不一致时明确失败，不静默继续（`assert_import_staging_schema` 抛
+    // runtime_error，启动失败而不是让导入写到缺列的暂存表上）。
+    {
+        const dztrader::dbschema::TableSchema import_tables[] = {
+            marketstore::instrument_import_batch_schema(),
+            marketstore::instrument_import_staging_schema(),
+        };
+        const std::string import_ddl = dztrader::dbschema::build_schema_ddl(import_tables);
+        rc = sqlite3_exec(db, import_ddl.c_str(), nullptr, nullptr, &err_msg);
+        if (rc != SQLITE_OK) {
+            const std::string err = err_msg ? err_msg : "unknown";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("failed to create instrument import tables: " + err);
+        }
+        marketstore::assert_import_staging_schema(db);
     }
 
     // Migration: add user_agent and reason columns to login_history for existing databases
