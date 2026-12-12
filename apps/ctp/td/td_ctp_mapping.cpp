@@ -483,6 +483,13 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     r.base.time = parse_ctp_time(t.TradeTime);
 
     // ---- CTP 扩展字段 ----
+    // 成交结算三字段（#802）：TradeID 单独不足以定位一笔成交（柜台侧结算需与交易所组合）。
+    // 字段名/类型取自 CThostFtdcTradeField 的 SettlementID / BrokerOrderSeq / SequenceNo，
+    // 原值透传——0 表示柜台未给，落库侧按「缺省不写键」处理。
+    r.settlement_id = t.SettlementID;
+    r.broker_order_seq = t.BrokerOrderSeq;
+    r.sequence_no = t.SequenceNo;
+
     // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
     {
         dztrader::Date d{trading_day};

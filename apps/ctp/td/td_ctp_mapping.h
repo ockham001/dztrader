@@ -181,6 +181,8 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
 
 /// CTP TradeField -> TradeRecord (含 DzTradeReport base + 扩展字段).
 /// commission 留 0（平台不查询费率，ADR 0013）.
+/// 成交结算三字段（`SettlementID` / `BrokerOrderSeq` / `SequenceNo`，#802）原值透传，
+/// `0` = 柜台未给；落库侧写 `trades.ext`（键名见 td_persist_records.h 的 `kTradeExt*`）.
 /// 未知的开平标志落成 DZ_POSITION_EFFECT_UNKNOWN, 原始字符登记到 `unknown`.
 TradeRecord to_trade_record(const CThostFtdcTradeField& t,
                             const std::string& account_id,

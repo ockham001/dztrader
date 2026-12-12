@@ -76,6 +76,29 @@ std::string build_order_ext(const OrderRecord& r) {
     return ext.dump();
 }
 
+/// 成交的柜台扩展 JSON（#802）：CTP 成交结算三字段。
+///
+/// 为什么只写这三个：`TradeID` 单独不足以定位一笔成交——柜台侧结算要与交易所组合，这
+/// 三个字段才是结算定位键（#786 Out of Scope 明示的后续票）。加在**既有的** ext 列，
+/// 不新增列、不升 schema 版本（ADR 0041 决策 3：柜台差异进 ext，不为单个柜台加列）。
+///
+/// 空值口径：三字段都是 CTP `int`，`0` = 柜台未给（回调未填时结构体保持零初始化）→
+/// **不写键**，与 `orders.ext` 的「缺省值不写键」同一惯例；读端缺键取 0，因此「未给」与
+/// 「0」等价。三个键彼此独立判断（柜台可能只给其中一部分）。
+std::string build_trade_ext(const TradeRecord& r) {
+    nlohmann::json ext = nlohmann::json::object();
+    if (r.settlement_id != 0) {
+        ext[kTradeExtSettlementId] = r.settlement_id;
+    }
+    if (r.broker_order_seq != 0) {
+        ext[kTradeExtBrokerOrderSeq] = r.broker_order_seq;
+    }
+    if (r.sequence_no != 0) {
+        ext[kTradeExtSequenceNo] = r.sequence_no;
+    }
+    return ext.dump();
+}
+
 }  // namespace
 
 void bind_order(SQLite::Statement& stmt, const OrderRecord& r, std::string_view gateway) {
@@ -117,7 +140,7 @@ void bind_trade(SQLite::Statement& stmt, const TradeRecord& r, std::string_view 
     stmt.bind(":time", static_cast<int64_t>(r.base.time));
     stmt.bind(":seq", static_cast<int64_t>(r.base.seq));
     stmt.bind(":gateway", std::string(gateway));
-    stmt.bind(":ext", std::string("{}"));  // ext: CTP 无逐笔扩展
+    stmt.bind(":ext", build_trade_ext(r));  // #802: 成交结算三字段（空值不写键）
 }
 
 void bind_position(SQLite::Statement& stmt,

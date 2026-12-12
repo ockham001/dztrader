@@ -73,6 +73,27 @@ inline constexpr char kOrderLegExtUpdateTime[] = "update_time";
 inline constexpr char kOrderExtLegPositionEffect[] = "leg_position_effect";
 
 // ============================================================================
+// trades.ext JSON 键（#802 成交结算三字段）: 写端 td_persist_rows.cpp 与
+// (将来) 读端共用同一组常量, 禁止各处各写一份字面量
+//
+// CTP 的 `TradeID` 单独不足以定位一笔成交——柜台侧结算需要「与交易所组合」。本组三个
+// 字段就是柜台/交易所给出的结算定位键，按原值写进**既有的** ext JSON 列（ADR 0041 决策 3：
+// 表列 = 帧业务字段 + seq + gateway + ext，柜台差异不进列；**不升 schema 版本、不动业务键 /
+// 唯一键**）。
+//
+// **字段名出处**：`third_party/ctp/{linux,windows}/ThostFtdcUserApiStruct.h` 的
+// `struct CThostFtdcTradeField`（两份一致）；类型均为 `int`
+// （`TThostFtdcSettlementIDType` / `TThostFtdcSequenceNoType`），不是字符串。
+//
+// **空值口径**：`0` = 柜台未给（CTP 回调未填时结构体保持零初始化）→ **不写键**，与
+// `orders.ext` 的「缺省值不写键」同一惯例；读端缺键取 0。三个键彼此独立判断。
+// ============================================================================
+inline constexpr char kTradeExtSettlementId[] = "settlement_id";  ///< CTP SettlementID（结算编号）
+inline constexpr char kTradeExtBrokerOrderSeq[] =
+    "broker_order_seq";  ///< CTP BrokerOrderSeq（经纪公司报单编号）
+inline constexpr char kTradeExtSequenceNo[] = "sequence_no";  ///< CTP SequenceNo（序号）
+
+// ============================================================================
 // 父单拆单后一条 leg 的持久化明细（#583 / ADR 0067 决策 4）。
 //
 // 只存两件事：① 柜台身份（重启后撤单与重放识别靠它）；② 参与父单聚合/冻结重建的
@@ -155,6 +176,15 @@ struct OrderRecord {
 struct TradeRecord {
     DzTradeReport base;   ///< SHM 帧字段
     char trading_day[9];  ///< "YYYYMMDD" 文本 (交易库 date 列)
+
+    /// @name 成交结算三字段（#802；ext 键名见上方 `kTradeExt*` 常量）
+    /// CTP `CThostFtdcTradeField` 的三个结算定位字段原值（均为 `int`；`0` = 柜台未给）。
+    /// 落库侧进 `trades.ext`（不新增列）；读端暂无——本票只做持久化，成交明细查询另票。
+    /// @{
+    int32_t settlement_id = 0;     ///< CTP SettlementID（结算编号）
+    int32_t broker_order_seq = 0;  ///< CTP BrokerOrderSeq（经纪公司报单编号）
+    int32_t sequence_no = 0;       ///< CTP SequenceNo（序号）
+    /// @}
 };
 
 // ============================================================================
