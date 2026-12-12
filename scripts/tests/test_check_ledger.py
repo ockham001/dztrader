@@ -109,6 +109,50 @@ class MergeAuthorizationTest(unittest.TestCase):
         self.assertEqual(check_ledger.authorization_state(body), "unrecognized")
 
 
+class SpecMotherTitleTest(unittest.TestCase):
+    """#806：spec 母票可收口判据必须认 `spec:` 标题（#731/#763/#786 的实际写法）。
+
+    只认 `[spec]` 时，最近三波 spec 母票的可收口条件从不被台账点名（#786 由 #793
+    收尾交接人工发现）——纯函数锁住形态，AST 锁住 main() 真的用它而不是退回 startswith。
+    """
+
+    def test_bracket_and_colon_prefixes(self) -> None:
+        for title in (
+            "[spec] td/md 登录链失败态",
+            "spec: 外部单同等对待",
+            "spec：全角冒号",
+            "Spec: 大小写不敏感",
+        ):
+            self.assertTrue(check_ledger.is_spec_mother_title(title), title)
+
+    def test_non_spec_titles(self) -> None:
+        for title in (
+            "[spec-06] md 对齐子票",
+            "specs: 不是 spec 前缀",
+            "feat: 普通实现票",
+            "chore: 复盘环境硬化",
+            "",
+        ):
+            self.assertFalse(check_ledger.is_spec_mother_title(title), title)
+
+    def test_main_uses_pure_function(self) -> None:
+        # 只测纯函数会让 main() 的筛选退回 startswith("[spec]") 仍全绿；用 AST 钉住调用点。
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        main_fn = next(
+            (node for node in ast.walk(tree)
+             if isinstance(node, ast.FunctionDef) and node.name == "main"),
+            None,
+        )
+        self.assertIsNotNone(main_fn, "check_ledger.py 缺少 main()")
+        calls = [
+            node for node in ast.walk(main_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "is_spec_mother_title"
+        ]
+        self.assertTrue(calls, "main() 的 spec 母票筛选没有调用 is_spec_mother_title()")
+
+
 class ValidateIssueBodyTest(unittest.TestCase):
     """#617：issue-create.sh 的正文守卫与 R4 同口径（非空拍板记录 + 至少一条 AC）。"""
 
