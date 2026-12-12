@@ -11,9 +11,11 @@ import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
+import { dataProvidersApi } from '@/api/dataProviders'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
+import type { ProviderView } from '@/types/dataProvider'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
 import { createStyleRuleBody } from '../../components/trading/__tests__/styleRuleBody'
 
@@ -66,6 +68,16 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   return {
     ...actual,
     dataBrowserApi: { tables: vi.fn(), rows: vi.fn(), rowsDelete: vi.fn() },
+  }
+})
+
+// #822：数据提供商凭据配置区块（仅 admin 挂载）也走 REST：mock 掉端点模块，避免真实 fetch，
+// 并让「admin 渲染区块 / 非 admin 不渲染」用例可断言请求次数。
+vi.mock('@/api/dataProviders', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/dataProviders')>()
+  return {
+    ...actual,
+    dataProvidersApi: { getProviders: vi.fn(), updateProvider: vi.fn() },
   }
 })
 
@@ -148,6 +160,20 @@ const SESSIONS: DataBrowserTable = {
 }
 
 const TABLES = [INSTRUMENTS, SESSIONS]
+
+/** 提供商目录 fixture（#822 / 契约 rest §2.12.1 示例响应的最小可用形状） */
+const GM_PROVIDER: ProviderView = {
+  id: 'gm',
+  name: '掘金量化',
+  configured: true,
+  config: { token: '****', endpoint: '192.168.0.20:7001' },
+  sdk_version: null,
+  product_classes: ['futures', 'option'],
+  disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
+  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
+  scopes: ['latest', 'trading_day'],
+  modes: ['fill_gaps', 'overwrite'],
+}
 
 /** 契约默认页大小（与 api/dataBrowser 的 DATA_BROWSER_PAGE_SIZE 一致） */
 const PAGE_SIZE = 200
@@ -252,6 +278,8 @@ describe('DataView（#698 数据管理页）', () => {
     vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
     vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
     stubRowsByTable()
+    // #822：admin 用例会挂载提供商配置卡（挂载即 GET 目录），给默认成功响应
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
   })
 
   afterEach(() => {
@@ -1358,6 +1386,48 @@ describe('DataView（#734 列宽与横向滚动）', () => {
 
     expect(element.scrollLeft).toBe(0)
     expect(element.style.getPropertyValue('--data-view-scroll-x')).toBe('0px')
+    wrapper.unmount()
+  })
+})
+
+// ===== #822：数据提供商凭据配置区块（仅 admin 可见；契约 rest §2.12.1 + §4）=====
+// 区块内容（三态 / 占位符回传 / 错误映射）由 components/data/__tests__/ProviderConfigCard.spec.ts
+// 覆盖；本页只负责可见性门控与插入位置。
+describe('DataView（#822 数据提供商凭据配置）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [INSTRUMENTS] })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubRowsByTable()
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('admin：渲染提供商配置区块并拉取提供商目录', async () => {
+    loginAs('admin')
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="provider-config-card"]').text()).toContain('掘金量化')
+    expect(vi.mocked(dataProvidersApi.getProviders)).toHaveBeenCalledTimes(1)
+    // 区块在页头之后、表格区之前（契约 rest §4：配置区仅 admin 可见）
+    const card = wrapper.find('[data-test="provider-config-card"]').element
+    const header = wrapper.find('.page-header').element
+    expect(header.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('非 admin：不渲染提供商配置区块，也不发配置请求（服务端 403 仍兜底）', async () => {
+    loginAs('user')
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(false)
+    expect(vi.mocked(dataProvidersApi.getProviders)).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

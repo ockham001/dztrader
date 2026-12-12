@@ -28,6 +28,7 @@ drogon::HttpStatusCode http_status_of(ImportEndpointStatus status) {
         case ImportEndpointStatus::BadRequest:
         case ImportEndpointStatus::InvalidImportRequest:
         case ImportEndpointStatus::InvalidBatchState:
+        case ImportEndpointStatus::InvalidProvider:
             return drogon::k400BadRequest;
         case ImportEndpointStatus::NotFound:
             return drogon::k404NotFound;
@@ -44,6 +45,7 @@ drogon::HttpStatusCode http_status_of(ImportEndpointStatus status) {
         case ImportEndpointStatus::DiscardFailed:
         case ImportEndpointStatus::InternalError:
         case ImportEndpointStatus::CommitUnconfirmedNoExit:
+        case ImportEndpointStatus::ProviderConfigFailed:
             return drogon::k500InternalServerError;
         case ImportEndpointStatus::CommitUnconfirmed:
             return drogon::k504GatewayTimeout;
@@ -72,6 +74,45 @@ std::optional<std::string> DataImportCtrl::require_admin(
         return std::nullopt;
     }
     return user;
+}
+
+void DataImportCtrl::get_providers(const drogon::HttpRequestPtr& req,
+                                   std::function<void(const drogon::HttpResponsePtr&)>&& callback) {
+    if (service_ == nullptr) {
+        SPDLOG_ERROR("data import service not wired | endpoint=providers");
+        callback(json_response(drogon::k500InternalServerError,
+                               nlohmann::json{{"error", "provider config failed"},
+                                              {"code", "provider_config_failed"}}));
+        return;
+    }
+    // 配置读也仅 admin（契约 §2.12：返回凭据的脱敏投影，凭据仅 admin 可见）
+    if (const std::optional<std::string> user = require_admin(req, callback); !user.has_value()) {
+        return;
+    }
+    service_->list_providers([callback = std::move(callback)](ImportEndpointResult result) mutable {
+        callback(json_response(http_status_of(result.status), result.body));
+    });
+}
+
+void DataImportCtrl::put_provider(const drogon::HttpRequestPtr& req,
+                                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                  const std::string& provider) {
+    if (service_ == nullptr) {
+        SPDLOG_ERROR("data import service not wired | endpoint=provider_config");
+        callback(json_response(drogon::k500InternalServerError,
+                               nlohmann::json{{"error", "provider config failed"},
+                                              {"code", "provider_config_failed"}}));
+        return;
+    }
+    const std::optional<std::string> user = require_admin(req, callback);
+    if (!user.has_value()) {
+        return;
+    }
+    service_->update_provider(
+        provider, std::string(req->body()), *user,
+        [callback = std::move(callback)](ImportEndpointResult result) mutable {
+            callback(json_response(http_status_of(result.status), result.body));
+        });
 }
 
 void DataImportCtrl::post_create_batch(

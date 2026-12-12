@@ -23,10 +23,12 @@ namespace {
 using dztrader::platform::data_provider_config_path;
 using dztrader::platform::data_provider_config_problem;
 using dztrader::platform::data_provider_config_safe_json;
+using dztrader::platform::data_provider_config_save_problem;
 using dztrader::platform::DataProviderConfig;
 using dztrader::platform::default_data_provider_config;
 using dztrader::platform::kDataProviderConfigFileName;
 using dztrader::platform::kDataProviderIdGm;
+using dztrader::platform::kDataProviderTokenMask;
 using dztrader::platform::load_or_create_data_provider_config;
 using dztrader::platform::redact_data_provider_token;
 using dztrader::platform::save_data_provider_config;
@@ -286,6 +288,37 @@ TEST_F(DataProviderConfigTest, ProblemCodePriorityOrder) {
     EXPECT_EQ(data_provider_config_problem(config), nullptr);
 }
 
+// ===== 保存校验（写端点口径：不判 enabled） =====
+
+TEST_F(DataProviderConfigTest, SaveProblemAllowsDisabledProvider) {
+    // 停用是合法配置：保存校验不得因 enabled=false 拒绝（取数端才拒绝）
+    DataProviderConfig config = default_data_provider_config();
+    config.enabled = false;
+    config.endpoint = "192.168.0.20:7001";
+    config.token = "token-value";
+    EXPECT_EQ(data_provider_config_save_problem(config), nullptr);
+}
+
+TEST_F(DataProviderConfigTest, SaveProblemFieldCodes) {
+    DataProviderConfig config = default_data_provider_config();
+    config.enabled = false;  // 不参与判定
+    config.provider = "ctp";
+    config.token = "token-value";
+    config.endpoint = "192.168.0.20:7001";
+    EXPECT_STREQ(data_provider_config_save_problem(config), "provider_unknown");
+
+    config.provider = std::string(kDataProviderIdGm);
+    config.token.clear();
+    EXPECT_STREQ(data_provider_config_save_problem(config), "token_empty");
+
+    config.token = "token-value";
+    config.endpoint = "192.168.0.20";  // 无端口
+    EXPECT_STREQ(data_provider_config_save_problem(config), "endpoint_invalid");
+
+    config.endpoint = "localhost:8080";
+    EXPECT_EQ(data_provider_config_save_problem(config), nullptr);
+}
+
 TEST_F(DataProviderConfigTest, EndpointRuleTable) {
     DataProviderConfig config = default_data_provider_config();
     config.token = "token-value";
@@ -323,19 +356,21 @@ TEST_F(DataProviderConfigTest, EndpointRuleTable) {
 
 // ===== 脱敏投影 / 文本脱敏 =====
 
-TEST_F(DataProviderConfigTest, SafeJsonMasksToken) {
+TEST_F(DataProviderConfigTest, SafeJsonMasksTokenAndProjectsContractFields) {
     DataProviderConfig config;
     config.provider = std::string(kDataProviderIdGm);
     config.enabled = false;
     config.endpoint = "192.168.0.20:7001";
     config.token = "secret-token-value";
 
+    // 契约 rest §2.12.1：config 投影只有 token + endpoint（provider 是外层键、
+    // enabled 不在 REST 投影内）
     const nlohmann::json safe = data_provider_config_safe_json(config);
-    ASSERT_EQ(safe.size(), 4u);
-    EXPECT_EQ(safe.at("token").get<std::string>(), "****");
-    EXPECT_EQ(safe.at("provider").get<std::string>(), std::string(kDataProviderIdGm));
-    EXPECT_FALSE(safe.at("enabled").get<bool>());
+    ASSERT_EQ(safe.size(), 2u);
+    EXPECT_EQ(safe.at("token").get<std::string>(), std::string(kDataProviderTokenMask));
     EXPECT_EQ(safe.at("endpoint").get<std::string>(), "192.168.0.20:7001");
+    EXPECT_FALSE(safe.contains("provider"));
+    EXPECT_FALSE(safe.contains("enabled"));
     // 整个投影（含嵌套 / 转义形态）不得出现明文 token
     EXPECT_EQ(safe.dump().find(config.token), std::string::npos);
 }

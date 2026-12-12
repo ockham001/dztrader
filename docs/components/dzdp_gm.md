@@ -523,16 +523,22 @@ dzdp_gm gc                                    # 回收过期批次 / 收敛崩�
 - 期权映射（`sec_type1=1050`）在当前**基础版账号无数据**（2026-12-13 C++ / Python 双侧 0 行），
   实现已就位但真机不可验证（标 ⏳）。
 
-### 8.7 配置（#822 复用同一份实现）
+### 8.7 配置（#819 取数端 / #822 WebUI 共用同一份实现）
 
 - 文件：`$DZTRADER_HOME/configs/dzdp_gm.json`，字段 `provider` / `enabled` / `endpoint` /
   `token`（明文存储：系统要拿它连提供商，不存在可逆加密的干净解法；仅 admin 可读写）。
 - 读写 / 校验 / 脱敏只有一份实现：`libs/platform/include/dztrader/platform/data_provider_config.h`（#822 直接复用）。
-  `data_provider_config_safe_json()` 的 token 恒为 `"****"`；
+  `data_provider_config_safe_json()` 是契约 rest §2.12.1 的 `config` 投影（只有
+  `token` + `endpoint`，token 恒为 `kDataProviderTokenMask` = `"****"`）；
   `redact_data_provider_token()` 兜调用方自己拼的错误消息。
+- 两套校验口径共用同一份字段实现：取数前的 `data_provider_config_problem()`（含
+  `provider_disabled`）与写端点的 `data_provider_config_save_problem()`（不判 enabled）。
 - 缺失 → 自动生成默认值（空 token / endpoint）；存在但非法 → **明确失败**（不静默回落默认
   值，否则真正原因被「未配置」掩盖）。取数前校验 `provider_unknown` / `provider_disabled` /
   `token_empty` / `endpoint_invalid`，错误信息给出去「数据管理页或改文件」的指引（exit 4）。
+- 写端点语义（#822）：字段级 merge；`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口
+  密码占位符同口径）；保存时只做基本校验（不探测连通性——那要真连终端且消耗配额，连通性
+  错误在取数时暴露）。配置在下一次取数子进程启动时生效，无需重启 dzweb。
 
 ### 8.8 下游接缝（#820 已交付 / #821）
 
@@ -595,7 +601,9 @@ discard 的 runner 超时 2 分钟，读详情时的 gc 核对 1 分钟。`dzdp_
 须知这一点（不影响「数据已写入」的判定）。
 
 **#822**：配置模块同上；`data_provider_config_problem()` 的严格口径（`enabled=false` 也算
-不可用）由 #822 决定是否沿用（建议沿用，避免「能用但被禁用」的模糊态）。
+不可用）**已沿用**——取数端拒绝「能用但被禁用」的模糊态。写端点用另一份只判字段的口径
+`data_provider_config_save_problem()`（停用是合法配置，不因 `enabled=false` 拒绝保存）。
+WebUI 的 GET/PUT 投影、字段级 merge 与脱敏落点见 `docs/components/dzweb.md`「第三方导入」。
 
 ### 8.9 `commit`：预览与应用（状态机 / 版本令牌 / 失败边界）
 
