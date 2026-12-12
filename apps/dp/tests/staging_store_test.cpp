@@ -268,8 +268,10 @@ TEST(StagingStoreTest, OpenOnNonDatabasePathThrows) {
     const std::filesystem::path dir =
         dztrader::test::unique_temp_dir_tracked("dz_dp_gm_platform_dir");
     std::filesystem::create_directories(dir);
-    // 目录本身不是 SQLite 数据库文件：打开失败必须抛异常（不得静默返回空库）
-    EXPECT_THROW(StagingStore::open(dir), std::runtime_error);
+    // 目录本身不是 SQLite 数据库文件：打开失败必须抛异常（不得静默返回空库）。
+    // 显式 `(void)` 丢弃 [[nodiscard]] 返回值：MSVC C4834 在 /WX 下会把丢弃 nodiscard
+    // 当错误（gtest 的 EXPECT_THROW 形参求值在 MSVC 上仍会触发）。
+    EXPECT_THROW((void)StagingStore::open(dir), std::runtime_error);
 }
 
 TEST(StagingStoreTest, UtcNowIso8601Shape) {
