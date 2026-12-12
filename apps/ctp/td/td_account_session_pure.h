@@ -242,29 +242,33 @@ bool replay_external_only_alarm(bool in_replay,
 ///   与全部负数同样判不可用, 因此实现是 `> 0` 而非仅比哨兵。
 bool trading_day_usable(int32_t days_since_epoch) noexcept;
 
-/// 登录失败通知正文 (纯构造便于断言, #407 / #495).
+/// 登录失败通知正文 (纯构造便于断言, #407 / #495 / #808).
 ///
 /// 为什么需要场景说明而不是直接转发状态机的通用文案: 登录失败停在 `LoginFailed`
 /// (5/10「登录失败」, ADR 0059 决策 1) —— 界面本身已显示异常, 但只说「交易登录失败」
-/// 等于让用户拿不到任何可用信息; 本进程也不会自动重发登录 (#406)。所以通知必须自己
+/// 等于让用户拿不到任何可用信息; 本进程不在同一登录链内重发登录 (#406)。所以通知必须自己
 /// 说清「发生了什么」。
 ///
-/// 正文给出「发生了什么 + 会怎样 + 下一步」: 恢复路径 = 先登出、再登录 (ADR 0051 决策 4;
-/// #409 落地后 WebUI 已有该入口), 因此文案可以直接告诉用户怎么做。
+/// 正文给出「发生了什么 + 会怎样 + 下一步」(#808): 通用失败态的会怎样 = 「本次登录不再重试,
+/// 下一个登录时刻将自动登出重登」——#791 起恢复由自动登录排程在下一个登录时刻执行, 不再要求
+/// 用户手动登出重登; 只有柜台锁号三码命中时排程被进程级标记拦下, 改说「已停止自动重试,
+/// 需人工检查配置」(lockout=true)。
 /// @param code 段内原因码 (决定前缀措辞: LoginTimeout → 「交易登录超时」, 其余
 ///   「交易登录失败」)。措辞与 auth_failed_message 同构: 同一失败态, 只区分「谁没响应」。
 /// @param reason 失败场景的中文说明 (如「交易日无效（原始值 "00000000"）」)。
 ///   柜台拒绝时传 CTP `ErrorMsg` 原文, 错误码走 `last_error.error_id`.
-/// @return 形如「交易登录失败（交易日无效（原始值
-/// "00000000"）），本进程不会自动重试该账户；请先登出再重新登录」
-std::string login_failed_message(TdFailureCode code, const std::string& reason);
+/// @param lockout true = 本次失败命中柜台锁号三码 (调用方用 `td_is_login_lockout_error(error_id)`
+///   判定); false = 通用失败态。它只切换「会怎样」的措辞, 不改变前缀与原因。
+/// @return 形如「交易登录失败（交易日无效（原始值 "00000000"）），本次登录不再重试，
+///   下一个登录时刻将自动登出重登」; 锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」
+std::string login_failed_message(TdFailureCode code, const std::string& reason, bool lockout);
 
 /// 连接超时通知正文 (纯构造便于断言, #495).
 ///
 /// 连接超时是唯一**不进失败态**的失败 (ADR 0059 决策 7): 账户回到未登录 (`Idle`),
 /// 因此「会怎样 + 下一步」与链内失败不同 —— 它没有停在失败阶段, 用户可以直接再发起登录,
-/// 不必先登出。正文不得套用 kAccountNotRetriedConsequence 的「请先登出再重新登录」,
-/// 那是链内失败的恢复路径。
+/// 不必等下一个登录时刻的自动恢复。正文不得套用链内失败的「本次登录不再重试,
+/// 下一个登录时刻将自动登出重登」, 那是失败态的后果。
 /// @param reason 失败场景的中文说明 (当前固定为「30 秒内未连接上前置」)
 /// @return 形如「交易连接超时（30 秒内未连接上前置），账户保持在未登录，可直接重新登录」;
 ///   reason 为空时不产出残缺括号
@@ -275,13 +279,17 @@ std::string connect_timeout_message(const std::string& reason);
 /// 与 login_failed_message 同一口径「发生了什么 + 会怎样 + 下一步」, 但**后果不同**:
 /// 认证失败停在 3/10「认证失败」(ADR 0059 决策 1), 那是失败态而非正常中间态 —— 界面本身
 /// 已经显示异常, 所以正文只需说清「柜台给了什么 + 恢复方式」, 不必再解释「看起来像正常」。
+/// 恢复方式与登录失败同口径 (#808): 通用失败态在下一个登录时刻自动登出重登; 锁号三码命中
+/// 则已停止自动重试。
 ///
 /// @param code 段内原因码 (决定前缀措辞: AuthTimeout → 「认证超时」, 否则「认证失败」)
 /// @param reason 失败场景的中文说明 (柜台拒绝时是 CTP `ErrorMsg` 原文, 如「CTP:用户认证失败」;
 ///   超时是「10 秒内未收到柜台的认证响应」)
-/// @return 形如「认证失败（CTP:用户认证失败），本进程不会自动重试该账户；请先登出再重新登录」;
+/// @param lockout true = 命中柜台锁号三码 (认证失败侧是 4060「认证失败次数过多 IP 进禁止列表」);
+///   语义与 login_failed_message 的同名参数一致
+/// @return 形如「认证失败（CTP:用户认证失败），本次登录不再重试，下一个登录时刻将自动登出重登」;
 ///   reason 为空时不产出残缺括号
-std::string auth_failed_message(TdFailureCode code, const std::string& reason);
+std::string auth_failed_message(TdFailureCode code, const std::string& reason, bool lockout);
 
 // ============================================================================
 // 登录链后段失败的通知正文 (结算确认 / 合约加载, #488)
@@ -292,7 +300,8 @@ std::string auth_failed_message(TdFailureCode code, const std::string& reason);
 //   8/10「合约加载失败」, ADR 0059 决策 1), 不再回退到 `LoggedIn` 这个正常中间态。
 //
 // 因此正文不再需要解释「界面看起来像正常」(界面上现在显示的就是失败态), 只需
-// 「发生了什么 + 会怎样 + 下一步」; 恢复路径同链内失败 = 先登出再登录 (本进程不自动重试, #406)。
+// 「发生了什么 + 会怎样 + 下一步」; 后果同链内失败 = 本次登录不再重试, 下一个登录时刻由
+// 排程自动「先登出、再登录」(#791 / #808)。
 
 /// 结算单确认的响应看门狗时长 (#488; #790 起为**单次尝试**的看门狗).
 ///
@@ -314,23 +323,31 @@ inline constexpr int kSettlementConfirmMaxAttempts = 2;
 /// 标记), 因此不再有 `settlement_timeout` 文案分支。
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:结算单确认失败」/
 ///   「发送结算单确认请求失败（ret=-1）」)
-/// @return 形如「结算单确认失败（<原因>），本进程不会自动重试该账户；请先登出再重新登录」;
-///   reason 为空时不产出残缺括号
-std::string settlement_confirm_failed_message(const std::string& reason);
+/// @param lockout true = `last_error.error_id` 命中柜台锁号三码 (#808)。后段失败本不该带锁号,
+///   但进程级标记按**五个失败态**的 `last_error.error_id` 观察 (#791 `TdLoginLockout`),
+///   所以三个后段出口也收该参数: 两处判据同源, 才不会出现「标记已停自动恢复、文案却承诺
+///   下一个登录时刻自动恢复」的不一致
+/// @return 形如「结算单确认失败（<原因>），本次登录不再重试，下一个登录时刻将自动登出重登」;
+///   锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」; reason 为空时不产出残缺括号
+std::string settlement_confirm_failed_message(const std::string& reason, bool lockout);
 
 /// 合约加载失败的通知正文 (纯构造便于断言, #488 / #496).
 /// @param code 段内原因码 (instruments_rejected / instruments_timeout; 决定前缀措辞)
 /// @param reason 失败场景的中文说明 (如「柜台拒绝，错误码 3：CTP:未到合约加载时段」/
 ///   「查询 300 秒未收到最后一批响应」)
-/// @return 形如「合约加载失败（<原因>），本进程不会自动重试该账户；请先登出再重新登录」;
-///   reason 为空时不产出残缺括号
-std::string instruments_load_failed_message(TdFailureCode code, const std::string& reason);
+/// @param lockout 语义同 settlement_confirm_failed_message (#808)
+/// @return 形如「合约加载失败（<原因>），本次登录不再重试，下一个登录时刻将自动登出重登」;
+///   锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」; reason 为空时不产出残缺括号
+std::string instruments_load_failed_message(TdFailureCode code,
+                                            const std::string& reason,
+                                            bool lockout);
 
 // ============================================================================
 // 基准持仓查询的有限重试策略 (ADR 0049 决策 3)
 // ============================================================================
 // 持仓基准是登录成功的前置 (没有基准就没有账): 单次查询失败先按本策略重试,
-// 预算用尽即判本次登录失败 —— 停在当前进度、不转 Ready, 由用户处理.
+// 预算用尽即判本次登录失败 —— 停在当前进度、不转 Ready; 本次登录不再重试, 下一个登录时刻
+// 由排程自动「先登出、再登录」(#791)。
 // 只在登录 / 重连链上生效, 与已删除的周期查询/补查链无关.
 
 /// 基准持仓查询最多重试次数 (首次尝试之外; 总尝试次数 = 1 + 本值).
@@ -366,17 +383,20 @@ bool position_query_retry_allowed(int retries_done) noexcept;
 
 /// 基准持仓查询重试耗尽的通知正文 (纯构造便于断言).
 ///
-/// 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」; 恢复路径 = 先登出再登录
-/// (#409 落地后 WebUI 已有该入口, 文案可直接告诉用户怎么做)。#790 起该失败不再是
-/// 「停在加载合约那一格」的静默降级 —— 状态机停在 `PositionQueryFailed` 并写 `last_error`,
-/// 卡片由后者显示原因, 本通知只负责第一时间弹出。
+/// 口径同 login_failed_message: 「发生了什么 + 会怎样 + 下一步」; 后果 = 本次登录不再重试,
+/// 下一个登录时刻由排程自动「先登出、再登录」(#791 / #808), 不再要求用户手动处理。
+/// #790 起该失败不再是「停在加载合约那一格」的静默降级 —— 状态机停在 `PositionQueryFailed`
+/// 并写 `last_error`, 卡片由后者显示原因, 本通知只负责第一时间弹出。
 /// @param code 失败原因码 (决定前缀措辞: PositionTimeout → 「持仓查询超时」, 否则
 ///   「持仓查询失败」)
 /// @param reason 失败场景的中文说明 (柜台原文 / 超时时长 / 「柜台未返回错误信息」等;
 ///   为空时不产出残缺括号)
-/// @return 形如「持仓查询失败（柜台返回错误，错误码 3：…），本进程不会自动重试该账户；
-///   请先登出再重新登录」
-std::string position_query_failed_message(TdFailureCode code, const std::string& reason);
+/// @param lockout 语义同 settlement_confirm_failed_message (#808)
+/// @return 形如「持仓查询失败（柜台返回错误，错误码 3：…），本次登录不再重试，
+///   下一个登录时刻将自动登出重登」; 锁号命中时「会怎样」换成「已停止自动重试，需人工检查配置」
+std::string position_query_failed_message(TdFailureCode code,
+                                          const std::string& reason,
+                                          bool lockout);
 
 // ============================================================================
 // 结算单原文拼接 (#739, 契约 td-data-sync §4 / td-status §2.2)

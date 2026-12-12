@@ -1035,14 +1035,14 @@ TEST_F(TdPositionLifecycleTest, BaselineQueryFailureRetriesThenStopsWithErrorNot
     }
     flush_persist();
 
-    // 耗尽后: 一次 ERROR + popup 通知, 正文 = position_query_failed_message(code, reason)
+    // 耗尽后: 一次 ERROR + popup 通知, 正文 = position_query_failed_message(code, reason, lockout)
     // (#790; 文案的逐字锁定在 td_account_session_pure_test, 这里只钉会话把该文案推给了 UI)。
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_EQ(notifications_.front().message,
               position_query_failed_message(TdFailureCode::PositionRejected,
-                                            "柜台返回错误，错误码 31：query failed"));
+                                            "柜台返回错误，错误码 31：query failed", false));
     // #790: 停在**真正的失败态** (8/10「持仓查询失败」), 不再冒充「加载合约…」的正常中间态。
     EXPECT_EQ(session_->state(), TdState::PositionQueryFailed);
     EXPECT_EQ(session_->state_machine().status().progress_current, 8);
@@ -1125,7 +1125,8 @@ TEST_F(TdPositionLifecycleTest, PositionQueryMissingRspInfoOnFinalChunkIsFailure
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_EQ(notifications_.front().message,
-              position_query_failed_message(TdFailureCode::PositionRejected, "柜台未返回错误信息"));
+              position_query_failed_message(TdFailureCode::PositionRejected, "柜台未返回错误信息",
+                                            false));
     EXPECT_EQ(session_->state(), TdState::PositionQueryFailed);
     EXPECT_EQ(session_->state_machine().status().progress_current, 8);
     const auto& last_error = session_->state_machine().status().last_error;
@@ -1137,6 +1138,35 @@ TEST_F(TdPositionLifecycleTest, PositionQueryMissingRspInfoOnFinalChunkIsFailure
     EXPECT_FALSE(session_->position_query_ok());
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0)
         << "an unreadable final chunk must not be applied as an empty snapshot";
+}
+
+TEST_F(TdPositionLifecycleTest, PositionQueryLockoutRejectionSaysAutoRetryStopped) {
+    // #808 / #791: 锁号三码只该出现在认证/登录响应, 但进程级标记按五个失败态的
+    // last_error.error_id 观察。若后段持仓查询带锁号码, 标记已停自动恢复 —— 文案必须说
+    // 「已停止自动重试」, 不能承诺「下一个登录时刻自动登出重登」(两处判据同源)。
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+
+    OnRspQryInvestorPositionField failed{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 75;
+    std::strcpy(info.ErrorMsg, "query failed");
+    failed.rsp_info = info;
+    failed.is_last = true;
+    failed.request_id = 0;  // 同 failed_position_query: 不匹配就被丢弃
+    failed.account_id = "acc1";
+    for (int attempt = 1; attempt <= 1 + kPositionQueryMaxRetries; ++attempt) {
+        session_->on_rsp_qry_investor_position(failed);
+    }
+
+    ASSERT_EQ(notifications_.size(), 1u);
+    // 会怎样那段是本仓字面量（不经过 CTP 编码转换链），断言平台无关子串（§3.8）。
+    EXPECT_NE(notifications_.front().message.find("已停止自动重试，需人工检查配置"),
+              std::string::npos)
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("本次登录不再重试"), std::string::npos)
+        << "a lockout must not promise the scheduled auto-recovery: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPositionLifecycleTest, PositionQueryEmptyPointerFinalChunkWithoutErrorIsSuccess) {
@@ -2077,9 +2107,42 @@ TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseKeepsErrorCode) {
     // 因 mojibake 误红 —— 与既有 instruments 失败用例同一口径（同样只比前缀）。
     EXPECT_EQ(notifications_.front().message.find("结算单确认失败（柜台返回错误，错误码 7："), 0u)
         << notifications_.front().message;
-    EXPECT_NE(notifications_.front().message.find("本进程不会自动重试该账户"), std::string::npos);
+    // 会怎样那段由本仓字面量拼装、不经过转换链, 所以可以断言子串 (#808)。
+    EXPECT_NE(notifications_.front().message.find("本次登录不再重试"), std::string::npos);
     // 定时器已取消: 不会再补一条看门狗「超时」误报。
     EXPECT_TRUE(timer_queue_.empty()) << "the error response must cancel the watchdog";
+}
+
+TEST_F(TdPositionLifecycleTest, SettlementLockoutRejectionSaysAutoRetryStopped) {
+    // #808 / #791: 锁号码落在结算确认失败态时, 进程级标记已停自动恢复 —— 文案必须说
+    // 「已停止自动重试」, 不能承诺「下一个登录时刻自动登出重登」(标记按五个失败态观察)。
+    int request_id = 0;
+    session_->set_settlement_send_hook(
+        [&request_id](CThostFtdcSettlementInfoConfirmField&, int id) {
+            request_id = id;
+            return 0;
+        });
+    session_->advance_login_chain_for_test(TdState::LoggedIn);
+    session_->request_settlement_confirm_for_test();
+    ASSERT_EQ(session_->state(), TdState::Confirming);
+    ASSERT_GT(request_id, 0);
+
+    OnRspErrorTdField rsp_error{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 75;
+    std::strcpy(info.ErrorMsg, "CTP:login forbidden");
+    rsp_error.rsp_info = info;
+    rsp_error.request_id = request_id;
+    session_->on_rsp_error(rsp_error);
+
+    EXPECT_EQ(session_->state(), TdState::SettlementConfirmFailed);
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_NE(notifications_.front().message.find("已停止自动重试，需人工检查配置"),
+              std::string::npos)
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("本次登录不再重试"), std::string::npos)
+        << "a lockout must not promise the scheduled auto-recovery: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseAfterReconnectKeepsErrorCode) {
@@ -2153,7 +2216,33 @@ TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureStopsAtFailedStageAndNotif
     EXPECT_NE(notifications_.front().message.find("合约加载失败（柜台拒绝，错误码 7："),
               std::string::npos)
         << notifications_.front().message;
-    EXPECT_NE(notifications_.front().message.find("请先登出再重新登录"), std::string::npos);
+    // 会怎样那段是本仓字面量（不经过 CTP 编码转换链），断言平台无关子串 (#808)。
+    EXPECT_NE(notifications_.front().message.find("本次登录不再重试"), std::string::npos);
+}
+
+TEST_F(TdPositionLifecycleTest, InstrumentsLockoutRejectionSaysAutoRetryStopped) {
+    // #808 / #791: 锁号码落在合约加载失败态时, 进程级标记已停自动恢复 —— 文案必须说
+    // 「已停止自动重试」(标记按五个失败态观察, 见 TdLoginLockout)。
+    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
+    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
+
+    OnRspQryInstrumentField failed{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 75;
+    std::strcpy(info.ErrorMsg, "CTP:login forbidden");
+    failed.rsp_info = info;
+    failed.is_last = true;
+    failed.request_id = 0;
+    session_->on_rsp_qry_instrument(failed);
+
+    EXPECT_EQ(session_->state(), TdState::InstrumentsLoadFailed);
+    ASSERT_EQ(notifications_.size(), 1u);
+    EXPECT_NE(notifications_.front().message.find("已停止自动重试，需人工检查配置"),
+              std::string::npos)
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("本次登录不再重试"), std::string::npos)
+        << "a lockout must not promise the scheduled auto-recovery: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPositionLifecycleTest, InstrumentsLoadFailureOutsideLoadingInstrumentsIsSilent) {
@@ -2512,6 +2601,37 @@ TEST_F(TdPositionLifecycleTest, AuthRejectedStopsAtAuthFailedAndNotifies) {
     EXPECT_TRUE(timer_queue_.empty()) << "the response must cancel the auth timeout timer";
 }
 
+TEST_F(TdPositionLifecycleTest, AuthLockoutRejectionSaysAutoRetryStopped) {
+    // #808 / #791: 锁号三码之一的 4060（认证失败次数过多，IP 进入认证禁止列表）命中时,
+    // 进程级标记会拦下后续自动登录与自动恢复 —— 通知正文必须改说「已停止自动重试,
+    // 需人工检查配置」, 不能承诺「下一个登录时刻自动登出重登」。
+    session_->set_auth_send_hook([](CThostFtdcReqAuthenticateField&, int) { return 0; });
+    session_->advance_login_chain_for_test(TdState::Connected);
+    session_->request_authenticate_for_test();
+    ASSERT_EQ(session_->state(), TdState::Authenticating);
+
+    OnRspAuthenticateField failed{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 4060;
+    std::strcpy(info.ErrorMsg, "CTP:auth ip forbidden");
+    failed.rsp_info = info;
+    session_->on_rsp_authenticate(failed);
+
+    EXPECT_EQ(session_->state(), TdState::AuthFailed);
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->error_id, 4060) << "the lockout code must reach last_error";
+    ASSERT_EQ(notifications_.size(), 1u) << "a lockout rejection must reach the user";
+    // 会怎样那段是本仓字面量（不经过 CTP 编码转换链），断言平台无关子串（docs/unit-test-standard
+    // §3.8）。
+    EXPECT_NE(notifications_.front().message.find("已停止自动重试，需人工检查配置"),
+              std::string::npos)
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("下一个登录时刻"), std::string::npos)
+        << "a lockout must not promise the scheduled auto-recovery: "
+        << notifications_.front().message;
+}
+
 TEST_F(TdPositionLifecycleTest, AuthTimeoutStopsAtAuthFailedAndNotifies) {
     // 10 s 内没收到认证响应: 与柜台拒绝同等对待 (ADR 0059 决策 5) —— 同一失败态、
     // 同一 last_error 写入、同一条通知出口, 只靠 code 区分。
@@ -2704,8 +2824,40 @@ TEST_F(TdPositionLifecycleTest, LoginRejectedStopsAtLoginFailedAndNotifies) {
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("（CTP:wrong password）"), std::string::npos)
         << notifications_.front().message;
+    // 非锁号失败走通用口径: 本次登录不再重试, 下一个登录时刻排程自动恢复 (#791 / #808)。
+    EXPECT_NE(notifications_.front().message.find("本次登录不再重试，下一个登录时刻将自动登出重登"),
+              std::string::npos)
+        << notifications_.front().message;
     // 响应到达必须取消 10s 定时器, 不留残留
     EXPECT_TRUE(timer_queue_.empty()) << "the response must cancel the login timeout timer";
+}
+
+TEST_F(TdPositionLifecycleTest, LoginLockoutRejectionSaysAutoRetryStopped) {
+    // #808 / #791: 75（连续登录失败次数超限，登录被禁止）/ 143（IP 被禁止登入）命中时,
+    // 自动登录与自动恢复都被进程级标记拦下 —— 文案必须与通用失败态区分。
+    session_->set_login_send_hook([](CThostFtdcReqUserLoginField&, int) { return 0; });
+    session_->advance_login_chain_for_test(TdState::Authenticated);
+    session_->request_login_for_test();
+    ASSERT_EQ(session_->state(), TdState::LoggingIn);
+
+    OnRspTdUserLoginField failed{};
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 75;
+    std::strcpy(info.ErrorMsg, "CTP:login forbidden");
+    failed.rsp_info = info;
+    session_->on_rsp_user_login(failed);
+
+    EXPECT_EQ(session_->state(), TdState::LoginFailed);
+    const auto& last_error = session_->state_machine().status().last_error;
+    ASSERT_TRUE(last_error.has_value());
+    EXPECT_EQ(last_error->error_id, 75) << "the lockout code must reach last_error";
+    ASSERT_EQ(notifications_.size(), 1u) << "a lockout rejection must reach the user";
+    EXPECT_NE(notifications_.front().message.find("已停止自动重试，需人工检查配置"),
+              std::string::npos)
+        << notifications_.front().message;
+    EXPECT_EQ(notifications_.front().message.find("本次登录不再重试"), std::string::npos)
+        << "a lockout must not promise the scheduled auto-recovery: "
+        << notifications_.front().message;
 }
 
 TEST_F(TdPositionLifecycleTest, LoginRejectionWithoutRspInfoRecordsErrorIdMinusOne) {
@@ -2969,15 +3121,16 @@ TEST_F(TdPositionLifecycleTest, ConnectTimeoutStaysIdleAndWritesConnectTimeoutCo
     EXPECT_EQ(last_error->code, "connect_timeout");
     EXPECT_EQ(last_error->error_id, 0);
     EXPECT_EQ(last_error->message, "30 秒内未连接上前置");
-    // 通知照推, 且正文说「可直接重新登录」而不是链内失败那句「请先登出再重新登录」
+    // 通知照推, 且正文说「可直接重新登录」而不是链内失败那句「本次登录不再重试,
+    // 下一个登录时刻自动恢复」—— 连接超时回未登录, 用户可以直接重发, 不必等排程。
     ASSERT_EQ(notifications_.size(), 1u) << "a connect timeout must reach the user";
     EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
     EXPECT_TRUE(notifications_.front().popup);
     EXPECT_NE(notifications_.front().message.find("交易连接超时（30 秒内未连接上前置）"),
               std::string::npos)
         << notifications_.front().message;
-    EXPECT_EQ(notifications_.front().message.find("请先登出"), std::string::npos)
-        << "the account is back at the offline endpoint: re-login directly, no logout step";
+    EXPECT_EQ(notifications_.front().message.find("本次登录不再重试"), std::string::npos)
+        << "the account is back at the offline endpoint: re-login directly, no schedule wait";
 }
 
 TEST_F(TdPositionLifecycleTest, ConnectTimeoutIgnoredOutsideConnecting) {
