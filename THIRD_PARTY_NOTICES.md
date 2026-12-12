@@ -249,6 +249,109 @@ API 许可文本，只有采集库合规文档。
 | 2026-12-11 | GitHub 仓库 https://github.com/openctp/openctp ：`LICENSE` 为 BSD-3-Clause（Copyright (c) 2022, krenx），只覆盖其自有代码；`TTS-CTPAPI/` 目录仅 `readme.md`，无许可文件 |
 | 2026-12-11 | 复核发布包 `tts.zip` 的 SHA-256 与 `VENDORED.md`「上游与版本」记录一致（哈希值不在本文件重复维护）；解包复核 23 个条目（18 个文件 + 5 个目录）、无 LICENSE / EULA / NOTICE；11 个入库文件逐文件 SHA-256 见 `VENDORED.md`，`check_openctp_vendored.py --check` 绿 |
 
+## 掘金量化（myquant）C++ SDK（厂商二进制，未附许可文本）
+
+| 项 | 内容 |
+|---|---|
+| 项目 | 掘金量化 C++ SDK（厂商工程名 `gmsdk`；Linux 主库 `libgm3-c.so`，Windows 主库 `gmsdk.dll`） |
+| 厂商 | 掘金量化（myquant）——官网 https://www.myquant.cn/ ，支持邮箱 support@myquant.cn（取自厂商 Python 包元数据） |
+| 上游 | 官网 https://www.myquant.cn/ ；C++ SDK 下载根 `https://gm3-sdk.oss-cn-shenzhen.aliyuncs.com/sdk/cpp/`（linux：`linux/64/`；windows：`windows/32&64/`） |
+| 版本 | 见 [third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)「上游与版本」（不在此重复，避免升级时漂移） |
+| 许可 | **厂商未提供许可条款文本**：两个 C++ SDK 发布包内零许可 / 使用协议文件；厂商 Python 包元数据自称宽松许可（见「相反证据」），该声明只描述 Python 包、**不等于对 C++ SDK 二进制的再分发授权**，且包内同样无许可文件；**未取得可引用的再分发授权** |
+| 在本项目中的角色 | **运行时依赖**（非参考实现）：`dzdp_gm`（#819 接线）以 IMPORTED 目标链接，**接线后**二进制随 `install/` 部署物安装；**本票只入库，未接构建** |
+| 本项目的分发方式 | **原样随附**：#819 接线后随本项目部署物一起分发，详见「再分发条件」 |
+
+### 结论
+
+**沿用官方 CTP / openctp TTS 的既有先例，采用「原样随附分发」口径，不登记为「不可分发项」**，
+现有部署流程不变（#819 接线后随 `install/` 分发）；同时**如实登记「未提供许可文本」，不美化为「已获授权」**。
+
+口径依据与理由：
+
+1. **既有先例**：2026-10-27 的 CTP 决策（见本节上方「上期技术 CTP 行情 / 交易 API」的「结论」）
+   与 openctp TTS 的沿用——在无明示许可文本时按社区实践处置，不采用「无法确认 → 不可分发」的兜底；
+2. 该 SDK 的既定用途就是被集成进交易终端 / 数据工具：厂商通过官网与公开对象存储（阿里云 OSS）
+   向开发者直接发放，不需要登录或签署协议；
+3. 发布包内不含禁止再分发条款，也未附需签署的许可文本；
+4. 本项目不单独售卖、不修改厂商二进制（`scripts/install-artifacts.sh` 分离调试符号时按
+   `third_party/` 下文件的 SHA-256 集合识别并原样跳过厂商二进制，分离前后对账，#771 机械守卫），
+   入库时只做头文件编码 / 行尾归一（见「来源可复核」）。
+
+「对外正式分发前建议取得厂商书面确认」只是合规建议，**不改变**上述分发口径，也不需要构建 /
+启动侧的任何限制。
+
+### 入库文件
+
+`third_party/gm/` 共 17 个受版本控制的文件（外加 `VENDORED.md` 记录，不属厂商文件）：
+
+- linux 包 8 个：动态库 `libgm3-c.so`（主库）、`libnats.so`、`libthostmduserapi_se.so`、
+  `libthostmd_wrap.so`，头文件 `error.h` / `gmapi.h` / `gmdef.h` / `strategy.h`；
+- windows 包 9 个：`gmsdk/lib/win64/` 下 `gmsdk.{dll,lib}`、`nats.dll`、`thostmduserapi_se.dll`、
+  `thostmd_wrap.dll`，`gmsdk/include/` 下同样 4 个头文件（仅编译期使用，不入部署物）；
+- **不取**（入库取舍，见 [third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)「入库取舍」）：
+  windows 包内 `gmsdk/lib/win32/`（本仓只支持 64 位，32 位二进制无使用面）、`example/`（12 个
+  VS2013 样例工程）；两平台重复的头文件各留一份。
+
+### 来源可复核
+
+全部文件来自厂商发布包（发布包文件 / SHA-256 与逐文件 SHA-256 见
+[third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)；发布包不随仓库入库）：
+
+- 9 个二进制与发布包**逐字节相同**（linux 取包根 `lib/`，windows 取 `gmsdk/lib/win64/`）；
+- 8 个头文件（两平台副本逐字节相同）只做编码、行尾与 BOM 归一：厂商包内 `error.h` 是
+  UTF-8 + BOM、其余三个是 GBK + CRLF，入库后统一为 UTF-8（无 BOM）+ LF（复核命令见
+  `VENDORED.md`「已知偏离 1」）；
+- 机械步骤、逐文件 SHA-256、校验规则（R1–R4）与升级纪律见上述 `VENDORED.md`（由
+  `scripts/vendor_gm.py` 生成 / 校验，`--check` 即「仓库文件 = 记录」）。
+
+### 相反证据（如实登记，不构成授权）
+
+1. **厂商自称宽松许可，但只存在于 Python 包元数据**。PyPI `gm` 3.0.193 的 `license` 字段为
+   `Apache 2.0`（METADATA `License: Apache 2.0`），但没有 `License-Expression`、没有 OSI
+   classifier、也没有许可文件；该元数据描述的是 Python 包，**不对 C++ SDK 二进制的再分发
+   条件作任何声明**。
+2. **所有发布包内零许可文本**（两个 C++ SDK zip 与 Python wheel 均已解包核实）。这既是
+   「没有书面禁止」的有利事实，也是**「没有书面允许」的不利事实**——不能据此认定已获授权。
+   补充：C++ 头文件无任何版权声明行；厂商二进制里可见的 `Copyright` 串只有静态链入的第三方
+   组件署名（zlib `Copyright 1995-2013 Mark Adler`、Dinkumware STL、OpenSSL 1.0.2u 版本串），
+   那是**第三方组件的署名，不是厂商的许可授予**。
+3. **最有力的实践信号：vnpy 唯独对掘金采用「用户自行安装」**。vnpy 对约十家厂商的 API 都
+   随包分发二进制（PyPI sdist 实测：`vnpy_uft` 20,513,375 B、`vnpy_ctp` 12,580,717 B、
+   `vnpy_tts` 7,873,842 B、`vnpy_rohon` 7,048,391 B、`vnpy_sopt` 6,391,281 B、
+   `vnpy_hft` 3,896,663 B、`vnpy_mini` 3,316,082 B、`vnpy_sec` 2,845,175 B、
+   `vnpy_ost` 2,298,825 B、`vnpy_ksgold` 2,063,891 B、`vnpy_femas` 1,626,508 B、
+   `vnpy_emt` 687,209 B、`vnpy_esunny` 665,320 B；纯 Python 适配层对照 `vnpy_ib` 14,606 B /
+   `vnpy_taos` 7,565 B，抽样解包 `vnpy_ctp` / `vnpy_esunny` / `vnpy_emt` 均含厂商 DLL/SO）；
+   **唯独 `vnpy_gm` 的 sdist 只有 5,829 B**——纯 Python 适配层、不含任何二进制，并以
+   `Requires-Dist: gm>=3.0.177` 声明依赖用户**自行安装**掘金官方包。若掘金 SDK 的再分发条件
+   与 CTP 同级，社区没有理由单独对它例外——因此这条证据**指向「再分发条件不明」而非「允许再分发」**。
+4. 结论：以上证据**不能**证明厂商允许再分发，只说明「无明示授权时业界如何处置」。本节的
+   「原样随附」口径沿用既有先例与项目所有者决策，是**工程判断**，不是法律意见、也不是授权。
+
+### 再分发条件（本项目口径）
+
+1. 只能随本项目部署物分发：厂商二进制不修改、不改名、不逆向，不单独出售或单独提供该 SDK。
+2. 保留厂商版权信息：头文件与厂商二进制保持原样（头文件仅做编码 / 行尾 / BOM 归一，仅编译期
+   使用、不入部署物）；二进制不重命名以掩盖来源。
+3. 不得以掘金量化名义推广本项目，或暗示隶属、合作、背书关系（同 psutil / CTP 节的「不得背书」
+   要求）。
+4. 分发对象自行遵守与掘金量化的约定（账号注册、终端使用、数据权限等）。
+5. 若厂商书面要求停止分发：改为「用户自备掘金 C++ SDK」——从 `third_party/gm/` 移除厂商二进制，
+   改为运行时按用户指定路径加载（应急预案，本票登记）。
+
+**残余风险**：以上是**工程判断与社区实践**，**不是厂商书面授权**；本项目不就该 SDK 二进制的
+合法性与可用性作任何保证。跨组织、商业化等正式对外分发前建议取得厂商书面确认。
+
+### 核实记录
+
+| 日期 | 内容 |
+|---|---|
+| 2026-12-12 | 两个发布包下载并核对字节数与 SHA-256（与 [third_party/gm/VENDORED.md](third_party/gm/VENDORED.md)「上游与版本」一致：linux `9,509,937` B、windows `10,429,976` B；哈希值不在本文件重复维护） |
+| 2026-12-12 | 两包解包共 85 个文件（linux 8 + windows 77），按 `*licen*` / `*copying*` / `*eula*` / `*agreement*` / `*notice*` / `协议` / `授权` 扫描：**零命中**；头文件与样例源码无版权声明行 |
+| 2026-12-12 | PyPI `gm` 3.0.193：`license` 字段 `Apache 2.0`、无 `License-Expression` / OSI classifier；wheel `gm-3.0.193-cp310-cp310-win32.whl`（5,744,029 B、109 个条目）解包后无任何许可文件 |
+| 2026-12-12 | vnpy 同类项目 PyPI sdist 实测：13 家厂商包 0.66–20.5 MB（抽样解包含厂商二进制），`vnpy_gm` 5,829 B（无二进制；`Requires-Dist: gm>=3.0.177`），仅在 `gm_datafeed.py` 里 `from gm.api import …` / `from gm.enum import …` |
+| 2026-12-12 | 入库 17 文件完成：#814 引入 `scripts/vendor_gm.py`（`--sync` / `--check` / `--selftest`）+ `third_party/gm/VENDORED.md`（R1–R4）；preflight 接入 `--check` |
+
 ## 范围说明
 
 - 本文件记录第三方内容与参考实现的归属与许可，覆盖三类：
@@ -256,7 +359,9 @@ API 许可文本，只有采集库合规文档。
   - **随部署物分发**：上期技术 CTP API——`third_party/ctp/` 的厂商二进制（见「上期技术 CTP
     行情 / 交易 API」一节；头文件仅编译期使用，不入部署物）；openctp TTS CTPAPI 兼容接口——
     `third_party/openctp/tts/` 的厂商二进制（见「openctp TTS CTPAPI 兼容接口（厂商二进制，未附
-    许可文本）」一节；头文件仅编译期使用，不入部署物）；
+    许可文本）」一节；头文件仅编译期使用，不入部署物）；掘金量化 C++ SDK——`third_party/gm/`
+    的厂商二进制（见「掘金量化（myquant）C++ SDK」一节；头文件仅编译期使用，不入部署物；
+    #819 接线后才真正进入 `install/`，本票只入库）；
   - **随源码入库**：nlohmann/json 官方单头（`libs/strategy_api/include/dztrader/third_party/nlohmann/json.hpp`，
     MIT）：其 SPDX 许可头随文件本身入库，版本 / SHA-256 / 升级纪律见同目录 `VENDORED.md`；
     **随 SDK 分发包**的许可声明与打包归 issue #7
