@@ -1,9 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useLogsStore } from '@/stores/logs'
 import { useSystemStore } from '@/stores/system'
 import LogsView from '../LogsView.vue'
+// @media 整段规则文本断言与 DataSubNav / 交易数据四 tab 共用一份实现（#846 的 createMediaBlock）
+import { createMediaBlock } from '../../components/trading/__tests__/styleRuleBody'
+
+const logsViewSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'LogsView.vue'),
+  'utf8',
+)
 
 // mock wsClient（LogsView 引用 useWebSocket，其内部触碰真实 WebSocket，须隔离）
 vi.mock('@/composables/wsClient', () => ({
@@ -206,5 +216,57 @@ describe('LogsView 日志文件列表键盘可达（#206）', () => {
     await w.findAll('.log-browser__file-item')[1].trigger('click')
     await flushPromises()
     expect(store.selectFile).toHaveBeenCalledWith('/logs/b.log', 'dzmd_ctp')
+  })
+})
+
+// #853：窄屏把侧栏的 logger / 日期筛选收进查看器的「筛选」按钮，文件列表为空时
+// 必须能区分「筛选过窄」与「本来就没有日志文件」。
+describe('LogsView 窄屏筛选归属与文件列表空态（#853）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.spyOn(useLogsStore(), 'loadFiles').mockResolvedValue()
+    vi.spyOn(useLogsStore(), 'refreshFiles').mockResolvedValue()
+    vi.spyOn(useSystemStore(), 'init').mockResolvedValue()
+  })
+
+  it('手机（<768）侧栏的 logger / 日期筛选让位给查看器的「筛选」按钮', () => {
+    const mediaBlock = createMediaBlock(logsViewSource, 'LogsView.vue')
+    const mobile = mediaBlock('(max-width: 767.98px)')
+    // 布局重排走 CSS 媒体查询（与 useBreakpoint 的 md=768 行为分支同一宽度）
+    expect(mobile).toContain('.log-browser__filter')
+    expect(mobile).toContain('.log-browser__date-filter')
+    expect(mobile).toContain('display: none')
+  })
+
+  it('文件列表为空且文件筛选生效时说明是筛得太窄，并给出一键清除', async () => {
+    const store = useLogsStore()
+    store.fileLoggerFilter = 'dzweb'
+    const clearSpy = vi.spyOn(store, 'clearFileFilters').mockResolvedValue()
+
+    const w = mount(LogsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+
+    const empty = w.find('[data-test="log-files-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志文件')
+    const clearBtn = empty.findAll('button').find(b => b.text().trim() === '清除筛选')
+    expect(clearBtn).toBeTruthy()
+    await clearBtn!.trigger('click')
+    await flushPromises()
+    expect(clearSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有文件筛选时展示「暂无日志文件」，不把空列表说成筛选所致', async () => {
+    const store = useLogsStore()
+    store.fileLoggerFilter = ''
+    store.fileDateFilter = ''
+
+    const w = mount(LogsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+
+    const empty = w.find('[data-test="log-files-empty"]')
+    expect(empty.text()).toContain('暂无日志文件')
+    expect(empty.text()).not.toContain('筛选')
+    expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选')).toBeUndefined()
   })
 })

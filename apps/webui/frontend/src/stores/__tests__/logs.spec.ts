@@ -462,4 +462,72 @@ describe('useLogsStore', () => {
       expect(store.timeline).toEqual(timelineView)
     })
   })
+
+  // #853：窄屏把四个筛选条件收进「筛选」按钮，口径必须只有一份——这里钉住
+  // 「已生效条件」派生与文件筛选动作（侧栏与窄屏弹层共用同一实现）。
+  describe('筛选条件派生与文件筛选动作（#853）', () => {
+    it('activeFilters 按 logger / 日期 / 级别 / 关键字派生（默认级别 info 即一条）', () => {
+      const store = useLogsStore()
+      expect(store.activeFilters.map(f => f.key)).toEqual(['level'])
+      expect(store.activeFilters[0]!.label).toBe('级别 ≥ info')
+      expect(store.hasFileFilters).toBe(false)
+
+      store.fileLoggerFilter = 'dzweb'
+      store.fileDateFilter = '2026-12-13'
+      store.keyword = 'timeout'
+      expect(store.activeFilters.map(f => f.key)).toEqual(['logger', 'date', 'level', 'keyword'])
+      expect(store.activeFilters.map(f => f.label)).toEqual([
+        'Logger：dzweb', '日期：2026-12-13', '级别 ≥ info', '关键字：timeout',
+      ])
+      expect(store.hasFileFilters).toBe(true)
+
+      store.levelFilter = ''
+      expect(store.activeFilters.map(f => f.key)).toEqual(['logger', 'date', 'keyword'])
+    })
+
+    it('loggerFilterItems 只有一份「全部 Logger + 选项」（侧栏与窄屏弹层共用）', () => {
+      const store = useLogsStore()
+      store.files = [mkFile(1), { ...mkFile(2), logger: 'dzmd_ctp' }]
+      expect(store.loggerFilterItems).toEqual([
+        { value: '', label: '全部 Logger' },
+        { value: 'dztraderd', label: 'dztraderd' },
+        { value: 'dzmd_ctp', label: 'dzmd_ctp' },
+      ])
+    })
+
+    it('applyFileLoggerFilter 写入筛选值并从首页重拉', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      await store.applyFileLoggerFilter('dzweb')
+      expect(store.fileLoggerFilter).toBe('dzweb')
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: 'dzweb', date: undefined, limit: 30, offset: 0,
+      })
+    })
+
+    it('applyFileDateFilter 写入筛选值并从首页重拉', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      store.fileLoggerFilter = 'dzweb'
+      await store.applyFileDateFilter('2026-12-13')
+      expect(store.fileDateFilter).toBe('2026-12-13')
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: 'dzweb', date: '2026-12-13', limit: 30, offset: 0,
+      })
+    })
+
+    it('clearFileFilters 同时清空两个文件筛选且只重拉一次', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      store.fileLoggerFilter = 'dzweb'
+      store.fileDateFilter = '2026-12-13'
+      await store.clearFileFilters()
+      expect(store.fileLoggerFilter).toBe('')
+      expect(store.fileDateFilter).toBe('')
+      expect(logsApi.logsApi.files).toHaveBeenCalledTimes(1)
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: undefined, date: undefined, limit: 30, offset: 0,
+      })
+    })
+  })
 })
