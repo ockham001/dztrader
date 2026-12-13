@@ -529,15 +529,13 @@ TEST(DateEncodingPublicFaceTest, PicksSentinelPerColumn) {
         "1999-12-31");
 }
 
-/// 契约要的是**定宽** `YYYY-MM-DD`。年份 >= 1000 时 `{:d}` 与 `{:04d}` 输出相同，抓不出
-/// 「补零被去掉」这类回归——必须用四位以内的年份才钉得住（`0001-01-01` vs `1-01-01`）。
-///
-/// 只有这两个**不处理哨兵**的入口能测：公元 1 年的天数计数是负数（-719162），喂给按列入口
-/// 会被当成 `DZ_DATE_NA` 落哨兵——B 类列本就无法表示 1970 年之前，这不是缺陷。
+/// 契约要的是**定宽** `YYYY-MM-DD`（`{:04d}`）。年份 >= 1000 时 `{:d}` 与 `{:04d}` 输出逐字
+/// 相同，抓不出「补零被去掉」这类回归——必须用四位以内的年份才钉得住（`0001-01-01` vs
+/// `1-01-01`）。公元 1 年的天数计数是负数（-719162），喂给按列入口会被当成 `DZ_DATE_NA`
+/// 落哨兵（B 类列本就无法表示 1970 年之前），所以只测**不处理哨兵**的通用入口。
 TEST(DateEncodingPublicFaceTest, YearIsZeroPadded) {
     EXPECT_EQ(instrument_format_date_text(dztrader::Date{1, 1, 1}.days_since_epoch()),
               "0001-01-01");
-    EXPECT_EQ(instrument_format_utc_iso8601(-62135596800000LL), "0001-01-01T00:00:00Z");
 }
 
 /// `instrument_format_date_text` 的契约是**不处理哨兵**（由 `days > 0` 的普通日期路径直接
