@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { useSettingsStore } from '@/stores/settings'
+import { useAuthStore } from '@/stores/auth'
 import SettingsView from '../SettingsView.vue'
 
 // stub 子组件：避免 Modal/TimePicker/Icon 渲染细节
@@ -9,22 +10,53 @@ const sharedStubs = {
   Icon: { template: '<span class="icon" />' },
   Modal: { props: ['open', 'title'], emits: ['close'], template: '<div class="modal-stub"><slot /></div><div class="modal-footer-stub"><slot name="footer" /></div>' },
   TimePicker: { props: ['modelValue'], emits: ['update:modelValue'], template: '<input class="timepicker-stub" />' },
+  LogLevelControlTab: { template: '<div class="log-level-panel-stub">日志级别面板</div>' },
 }
 
 describe('SettingsView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    // 默认按管理员视角（三个既有配置页签 + 日志）；非管理员用例自行降级角色
+    useAuthStore().user = { id: 1, username: 'admin', role: 'admin' } as never
     // 预置事件通道配置镜像，避免 loadMaster/loadWebui 真实请求
     const store = useSettingsStore()
     vi.spyOn(store, 'loadMaster').mockResolvedValue()
     vi.spyOn(store, 'loadWebui').mockResolvedValue()
   })
 
-  it('渲染三个页签', () => {
+  it('渲染四个页签（事件通道 / WebUI / 主进程 / 日志）', () => {
     const w = mount(SettingsView, { global: { stubs: sharedStubs } })
     expect(w.text()).toContain('事件通道')
     expect(w.text()).toContain('WebUI')
     expect(w.text()).toContain('主进程')
+    expect(w.text()).toContain('日志')
+  })
+
+  // #847：日志级别控制从日志页移入系统设置，成为「日志」页签
+  it('「日志」页签挂载日志级别控制面板', async () => {
+    const w = mount(SettingsView, { global: { stubs: sharedStubs } })
+    // 默认页签是事件通道，日志面板不预先渲染
+    expect(w.find('.log-level-panel-stub').exists()).toBe(false)
+
+    const logTab = w.findAll('button').find(b => b.text().trim() === '日志')
+    expect(logTab).toBeTruthy()
+    await logTab!.trigger('click')
+
+    expect(w.find('.log-level-panel-stub').exists()).toBe(true)
+    expect(w.text()).toContain('日志级别控制')
+  })
+
+  // #847 AC5：非管理员不是被路由守卫重定向，而是看到只读的「日志」页签并说明原因
+  it('非管理员只看到「日志」页签，直接渲染（只读）日志面板', async () => {
+    useAuthStore().user = { id: 2, username: 'viewer', role: 'viewer' } as never
+    const w = mount(SettingsView, { global: { stubs: sharedStubs } })
+
+    expect(w.findAll('.ds-tab').map(b => b.text().trim())).toEqual(['日志'])
+    // 直接落在日志页签，不需要再点；管理员配置面不渲染
+    expect(w.find('.log-level-panel-stub').exists()).toBe(true)
+    expect(w.text()).not.toContain('事件通道')
+    expect(w.text()).not.toContain('WebUI')
+    expect(w.text()).not.toContain('主进程')
   })
 
   it('主进程配置的元数据文件大小走共享格式化模块（IEC 单位档）', async () => {

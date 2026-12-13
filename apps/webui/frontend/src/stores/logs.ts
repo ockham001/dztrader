@@ -10,12 +10,12 @@ import type {
 } from '@/types/api'
 
 // 进程控制 pending 迁移 usePending（设计 §5.3，契约 webui-ws §5）：
-// - key: logs:{name}:set_level（按进程名，行级按钮独立 spin）
+// - key: logs:{name}:set_level（按进程名，行内控件禁用 + 独立「设置中…」等待态）
 // - minPendingMs: 300 防闪烁
 // - set_level: RTN 驱动 --SET 后 pending，以对应实例的 log_config 推送
 //   （applyLogConfig resolve）清除；HTTP ok=false 无 RTN 会来，立即 fail
-// - flush: FLUSH 无反馈，前端不设 pending——flushProcess/batchFlush 直接调用返回
-//   { ok, fail }，不经 usePending，无 flush pending 键（行级 flush 按钮不 spin，属预期）
+// - flush: FLUSH 无反馈，前端不设 pending——flushProcess 直接调用返回布尔
+//   （HTTP 异常按失败），不经 usePending，无 flush pending 键（行级 flush 按钮不 spin，属预期）
 // - timeout: 10_000 兜底（超时清 + toast）
 const MIN_PENDING_MS = 300
 const CONTROL_TIMEOUT_MS = 10_000
@@ -70,8 +70,6 @@ export const useLogsStore = defineStore('logs', () => {
 
   // === Process control ===
   const processes = ref<LogProcess[]>([])
-  const selectedProcesses = ref<Set<string>>(new Set())
-  const batchLevel = ref<string>('info')
 
   const { pending, run, resolve, fail } = logPending
 
@@ -304,71 +302,6 @@ export const useLogsStore = defineStore('logs', () => {
     }
   }
 
-  async function batchSetLevel(): Promise<{ ok: number; fail: number }> {
-    const targets = Array.from(selectedProcesses.value)
-    if (targets.length === 0) return { ok: 0, fail: 0 }
-    // 每个 target 一个 pending key（行级按钮独立 spin，对照现有 processPending Set 语义）；
-    // 共享一次 HTTP 请求（fn 防重入：shared promise 首次构造后复用）；
-    // pending 由各 target 的 applyLogConfig（log_config 推送）清除
-    let shared: ReturnType<typeof logsApi.setLevel> | undefined
-    const results = await Promise.all(targets.map(t =>
-      run(
-        `logs:${t}:set_level`,
-        async () => {
-          shared ??= logsApi.setLevel(targets, batchLevel.value)
-          return shared
-        },
-        { minPendingMs: MIN_PENDING_MS, timeout: CONTROL_TIMEOUT_MS, opLabel: `${t} 日志级别设置` },
-      ),
-    ))
-    const resp = results[0]
-    if (!resp) return { ok: 0, fail: targets.length }
-    let okCount = 0
-    let failCount = 0
-    for (const result of resp.results) {
-      if (result.ok) {
-        okCount++  // 已下发; 级别与 pending 由各 target 的 applyLogConfig 驱动
-      } else {
-        failCount++
-        fail(`logs:${result.name}:set_level`)
-      }
-    }
-    return { ok: okCount, fail: failCount }
-  }
-
-  async function batchFlush(): Promise<{ ok: number; fail: number }> {
-    const targets = Array.from(selectedProcesses.value)
-    if (targets.length === 0) return { ok: 0, fail: 0 }
-    try {
-      const resp = await logsApi.flush(targets)
-      let okCount = 0
-      let failCount = 0
-      for (const result of resp.results) {
-        if (result.ok) okCount++
-        else failCount++
-      }
-      return { ok: okCount, fail: failCount }
-    } catch {
-      return { ok: 0, fail: targets.length }
-    }
-  }
-
-  function toggleProcessSelection(name: string): void {
-    if (selectedProcesses.value.has(name)) {
-      selectedProcesses.value.delete(name)
-    } else {
-      selectedProcesses.value.add(name)
-    }
-  }
-
-  function selectAllProcesses(): void {
-    selectedProcesses.value = new Set(processes.value.map(p => p.name))
-  }
-
-  function clearProcessSelection(): void {
-    selectedProcesses.value.clear()
-  }
-
   function togglePatternExpanded(pattern: string): void {
     if (expandedPatterns.value.has(pattern)) {
       expandedPatterns.value.delete(pattern)
@@ -382,7 +315,7 @@ export const useLogsStore = defineStore('logs', () => {
   }
 
   function isProcessPending(name: string): boolean {
-    // flush 不设 pending（契约 log）；仅 set_level 挂起时视为 pending（行级按钮 spin/禁用）
+    // flush 不设 pending（契约 log）；仅 set_level 挂起时视为 pending（行内控件禁用 + 等待态）
     return !!pending[`logs:${name}:set_level`]
   }
 
@@ -393,14 +326,13 @@ export const useLogsStore = defineStore('logs', () => {
     filesHasMore, lines, totalLines, contentLoading, levelFilter,
     keyword, tailEnabled, stats, statsLoading, aggregate, aggregateLoading,
     expandedPatterns, timeline, timelineLoading, timelineBucket,
-    processes, selectedProcesses, batchLevel,
+    processes,
     // Computed
     loggerOptions,
     // Actions
     loadFiles, refreshFiles, selectFile, loadContent, loadStats, loadAggregate,
     loadTimeline, loadAnalysisData, applySnapshot, applyLogConfig, appendLogLine,
-    setProcessLevel, flushProcess, batchSetLevel, batchFlush,
-    toggleProcessSelection, selectAllProcesses, clearProcessSelection,
+    setProcessLevel, flushProcess,
     togglePatternExpanded, setTailEnabled, isProcessPending,
   }
 })

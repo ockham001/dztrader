@@ -64,7 +64,9 @@ export const appRoutes: RouteRecordRaw[] = [
   // 风控（#574/#587）：合规留证页——报撤单统计 / 重复报单 / 阈值设置与预警 / 暂停交易 / 批量撤单，已交付 → 不带 wip
   { path: '/risk', name: 'risk', component: () => import('@/views/RiskView.vue'), meta: { title: '风控', icon: 'context' } },
   { path: '/user-management', name: 'user-management', component: () => import('@/views/UserManagementView.vue'), meta: { title: '访问控制', icon: 'shield', requiresAdmin: true } },
-  { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '系统设置', icon: 'settings', requiresAdmin: true } },
+  // 系统设置（#847）：对已登录用户开放——非管理员要能看到只读的「日志」页签；
+  // 事件通道 / WebUI / 主进程是管理员配置面，由 SettingsView 按 isAdmin 隐藏（写端点服务端 403 兜底）
+  { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '系统设置', icon: 'settings' } },
   { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { public: true } },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]

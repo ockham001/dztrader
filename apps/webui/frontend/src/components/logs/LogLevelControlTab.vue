@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { ref } from 'vue'
 import { useLogsStore, LOG_LEVELS } from '@/stores/logs'
 import { LEVEL_COLORS } from '@/composables/useLogLevelColors'
 import { useToastStore } from '@/stores/toast'
@@ -14,15 +13,6 @@ const toast = useToastStore()
 const auth = useAuthStore()
 
 const isAdmin = () => auth.isAdmin
-
-/**
- * 批量操作的结果区（ADR 0080 决策 4）。
- *
- * 计数是用户要**留存/核对**的信息（「已下发 N 个进程级别为 X」），不是「请求已发出」的
- * 回执——瞬态 toast 会自己消失，用户看不清也没法截图。因此改常驻行内文本：下一次批量操作
- * 开始时清空，失败分支的文案仍走 toast.error / toast.warning（失败反馈一律保留）。
- */
-const batchResultText = ref<string>('')
 
 const levelItems: DropdownItem[] = LOG_LEVELS.map(lvl => ({
   value: lvl,
@@ -52,118 +42,32 @@ async function handleFlush(proc: LogProcess): Promise<void> {
     toast.error(`${proc.name} 日志刷新失败`)
   }
 }
-
-// === Batch set level ===
-async function handleBatchSetLevel(): Promise<void> {
-  if (store.selectedProcesses.size === 0) {
-    toast.warning('请先选择进程')
-    return
-  }
-  batchResultText.value = ''
-  const result = await store.batchSetLevel()
-  if (result.fail === 0) {
-    batchResultText.value = `已下发 ${result.ok} 个进程级别为 ${store.batchLevel}`
-  } else if (result.ok > 0) {
-    // 部分失败：计数进结果区留档，同时保留 warning（失败反馈不因有结果区而消失）
-    batchResultText.value = `已下发 ${result.ok} 个，${result.fail} 个失败`
-    toast.warning(`${result.ok} 已下发, ${result.fail} 失败`)
-  } else {
-    toast.error('批量设置级别失败')
-  }
-}
-
-// === Batch flush ===
-async function handleBatchFlush(): Promise<void> {
-  if (store.selectedProcesses.size === 0) {
-    toast.warning('请先选择进程')
-    return
-  }
-  batchResultText.value = ''
-  const result = await store.batchFlush()
-  if (result.fail === 0) {
-    batchResultText.value = `已刷新 ${result.ok} 个进程日志`
-  } else if (result.ok > 0) {
-    batchResultText.value = `已刷新 ${result.ok} 个，${result.fail} 个失败`
-    toast.warning(`${result.ok} 成功, ${result.fail} 失败`)
-  } else {
-    toast.error('批量刷新失败')
-  }
-}
-
-// === Select all ===
-function handleSelectAll(event: Event): void {
-  if ((event.target as HTMLInputElement).checked) {
-    store.selectAllProcesses()
-  } else {
-    store.clearProcessSelection()
-  }
-}
 </script>
 
 <template>
   <div class="log-control">
-    <!-- Admin check: non-admin sees read-only -->
+    <!-- 页面说明（#847）：级别是进程级全局设置；移除批量后只剩逐进程操作 -->
+    <ul class="log-control__note">
+      <li>日志级别是进程级全局设置：生效范围是进程（instance_id），不是模块 / logger。</li>
+      <li>运行时修改级别影响不到进程内某些转发用的日志通道；策略进程的日志由策略自行管理。</li>
+      <li>设置按进程下发，以服务端回报的 log_config 为准（不是本地立刻改）；修改级别与 Flush 都是写操作，仅管理员可用。</li>
+    </ul>
+
+    <!-- Admin check: non-admin sees read-only state with the reason -->
     <div v-if="!isAdmin()" class="log-control__admin-warning ds-card">
       <Icon name="Tips" :size="16" />
-      <span>仅管理员可修改日志级别和刷新日志</span>
+      <span>只读：修改日志级别与 Flush 是写操作，仅管理员可用</span>
     </div>
 
-    <!-- Toolbar -->
     <div class="log-control__toolbar">
-      <div class="log-control__batch">
-        <button
-          class="ds-btn ds-btn--secondary ds-btn--sm"
-          type="button"
-          :disabled="!isAdmin()"
-          @click="handleBatchFlush"
-        >
-          <Icon name="Refresh" :size="14" />
-          批量刷新
-        </button>
-        <span class="log-control__batch-label">已选 {{ store.selectedProcesses.size }} 个</span>
-        <Dropdown
-          :items="levelItems"
-          v-model="store.batchLevel"
-          :disabled="!isAdmin()"
-          placeholder="级别"
-        />
-        <button
-          class="ds-btn ds-btn--primary ds-btn--sm"
-          type="button"
-          :disabled="!isAdmin() || store.selectedProcesses.size === 0"
-          @click="handleBatchSetLevel"
-        >批量设置级别</button>
-      </div>
-      <span class="log-control__batch-label">进程列表由 WebSocket 实时同步</span>
+      <span class="log-control__hint">进程列表由 WebSocket 实时同步</span>
     </div>
-
-    <!-- 批量操作结果区（ADR 0080 决策 4）：计数要能留存/截图，不用瞬态 toast 承载。
-         role=status（非 alert）：这是成功计数，不是失败告警。 -->
-    <div
-      v-if="batchResultText"
-      class="log-control__batch-result"
-      role="status"
-      data-test="log-batch-result"
-    >{{ batchResultText }}</div>
 
     <!-- Process Table -->
     <div class="log-control__table-wrap">
       <table class="ds-table">
         <thead>
           <tr>
-            <th class="log-control__col-check">
-              <label class="ds-check ds-check--all">
-                <input
-                  type="checkbox"
-                  aria-label="全选进程"
-                  :checked="store.selectedProcesses.size === store.processes.length && store.processes.length > 0"
-                  :indeterminate.prop="store.selectedProcesses.size > 0 && store.selectedProcesses.size < store.processes.length"
-                  :disabled="!isAdmin()"
-                  @change="handleSelectAll"
-                >
-                <span class="ds-check__box"></span>
-              </label>
-            </th>
             <th>进程名</th>
             <th class="log-control__col-type">类型</th>
             <th class="log-control__col-level">当前级别</th>
@@ -172,23 +76,11 @@ function handleSelectAll(event: Event): void {
         </thead>
         <tbody>
           <tr v-if="store.processes.length === 0">
-            <td colspan="5" class="log-control__empty">
+            <td colspan="4" class="log-control__empty">
               暂无进程数据（等待 WebSocket 推送进程级别信息）
             </td>
           </tr>
           <tr v-for="proc in store.processes" :key="proc.name">
-            <td>
-              <label v-if="!isStrategy(proc)" class="ds-check log-control__check">
-                <input
-                  type="checkbox"
-                  :aria-label="`选择进程 ${proc.name}`"
-                  :checked="store.selectedProcesses.has(proc.name)"
-                  :disabled="!isAdmin()"
-                  @change="store.toggleProcessSelection(proc.name)"
-                >
-                <span class="ds-check__box"></span>
-              </label>
-            </td>
             <td>{{ proc.name }}</td>
             <td>
               <span class="ds-tag">{{ proc.type }}</span>
@@ -219,12 +111,14 @@ function handleSelectAll(event: Event): void {
                     :disabled="!isAdmin() || store.isProcessPending(proc.name)"
                     @click="handleFlush(proc)"
                   >
-                    <span v-if="store.isProcessPending(proc.name)" class="icon log-level__icon-spin">
-                      <Icon name="Refresh" :size="12" />
-                    </span>
-                    <Icon v-else name="Refresh" :size="12" />
+                    <Icon name="Refresh" :size="12" />
                     Flush
                   </button>
+                  <!-- 改级别走请求下发 + 服务端回报：pending 清除前给出等待态 -->
+                  <span v-if="store.isProcessPending(proc.name)" class="log-control__pending" role="status">
+                    <span class="icon log-control__icon-spin"><Icon name="Refresh" :size="12" /></span>
+                    设置中...
+                  </span>
                 </template>
               </div>
             </td>
@@ -248,6 +142,16 @@ function handleSelectAll(event: Event): void {
   gap: var(--spacer-16);
 }
 
+.log-control__note {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-4);
+  margin: 0;
+  padding-left: var(--spacer-20);
+  font-size: var(--body-sm-font-size);
+  color: var(--text-secondary);
+}
+
 .log-control__admin-warning {
   display: flex;
   align-items: center;
@@ -260,32 +164,13 @@ function handleSelectAll(event: Event): void {
 .log-control__toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--spacer-12);
   flex-wrap: wrap;
 }
 
-.log-control__batch {
-  display: flex;
-  align-items: center;
-  gap: var(--spacer-8);
-  flex-wrap: wrap;
-}
-
-.log-control__batch-label {
+.log-control__hint {
   font-size: var(--body-sm-font-size);
   color: var(--text-tertiary);
-}
-
-.log-control__batch-result {
-  font-size: var(--body-sm-font-size);
-  color: var(--status-success-default);
-}
-
-.log-control__batch .ds-dropdown {
-  width: auto;
-  flex-shrink: 0;
-  max-width: 160px;
 }
 
 .log-control__table-wrap {
@@ -294,11 +179,7 @@ function handleSelectAll(event: Event): void {
   border-radius: var(--radius-12);
 }
 
-/* #346：原模板静态 style 属性的列宽/空态/勾选行高归位。 */
-.log-control__col-check {
-  width: 40px;
-}
-
+/* #346：原模板静态 style 属性的列宽/空态归位。 */
 .log-control__col-type {
   width: 100px;
 }
@@ -315,10 +196,6 @@ function handleSelectAll(event: Event): void {
   text-align: center;
   color: var(--text-tertiary);
   padding: var(--spacer-24);
-}
-
-.log-control__check {
-  min-height: auto;
 }
 
 .log-control__actions {
@@ -339,11 +216,17 @@ function handleSelectAll(event: Event): void {
   font-style: italic;
 }
 
+.log-control__pending {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacer-4);
+  font-size: var(--body-sm-font-size);
+  color: var(--text-tertiary);
+}
+
 /* #346：原模板内联的 width/height/display 归位（12px 压住 .icon 的 --icon-size-16 基线）。
-   该 span 在 .ds-btn 按钮内，同时命中 assets/css 的 `.ds-btn .icon`（0,2,0：inline-block +
-   16px）—— 只写单类会被打平，胜负取决于 CSS 加载顺序；原先内联样式必胜，这里用
-   .log-control__actions 后代限定提高到 (0,3,0) 保持确定性。 */
-.log-control__actions .log-level__icon-spin {
+   该 span 与 .icon 基线同时命中时靠两段选择器保证确定性（0,2,0），不只依赖样式表顺序。 */
+.log-control__actions .log-control__icon-spin {
   animation: log-control-spin 0.6s linear infinite;
   display: inline-flex;
   align-items: center;
@@ -352,11 +235,4 @@ function handleSelectAll(event: Event): void {
   height: var(--icon-size-12);
 }
 
-/* Responsive */
-@media (max-width: 767.98px) {
-  .log-control__toolbar {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
 </style>
