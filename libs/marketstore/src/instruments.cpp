@@ -237,6 +237,15 @@ std::string instrument_format_date_text(std::int32_t days) {
     return instruments_internal::format_date_dash(days);
 }
 
+std::string instrument_format_list_date_text(std::int32_t days) {
+    return instruments_internal::date_text_or_sentinel(days, instruments_internal::kListDateNaText);
+}
+
+std::string instrument_format_last_trade_date_text(std::int32_t days) {
+    return instruments_internal::date_text_or_sentinel(days,
+                                                       instruments_internal::kLastTradeDateNaText);
+}
+
 bool instrument_date_is_na(std::int32_t days) noexcept {
     return instruments_internal::is_empty_date_days(days);
 }

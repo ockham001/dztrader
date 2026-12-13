@@ -12,7 +12,11 @@
  * 编码的表示层约定与行情存储层的写端 `bind_instrument` 同口径（帧契约 instrument §4.1）：
  * A 类缺失值由调用方保证合法、B 类 NA 落文本哨兵、C 类空串/`<=0` 落 NULL、
  * `option_type` 由 `DzOptionType` 编码为 `call`/`put`、`updated_at` 编码为 UTC ISO8601。
- * 两条编码路径的共享化（写路径共享化）是 ADR 0071 的独立待办，本文件不新增第三份列清单。
+ * **日期与哨兵编码一律调 marketstore 公开面**（`instrument_format_list_date_text` /
+ * `instrument_format_last_trade_date_text` / `instrument_format_utc_iso8601`）：本文件不持有
+ * 哨兵字面量、不另写日期格式化（#837 收口，ADR 0071 的「写路径共享化」待办已了结）。
+ * 期权三列仍在本文件处理，因为 `db::Row` 要的是「非期权 -> NULL」而写端的
+ * `instrument_option_type_token()` 给的是空串，两者语义不同（NULL 与空串在列约束上不可互换）。
  */
 #ifndef DZTRADER_STRATEGY_API_TD_INSTRUMENT_QUERY_H_
 #define DZTRADER_STRATEGY_API_TD_INSTRUMENT_QUERY_H_

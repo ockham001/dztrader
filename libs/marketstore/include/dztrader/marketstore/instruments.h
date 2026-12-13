@@ -10,9 +10,9 @@
  * 2. **行绑定**（`bind_instrument`）：校验通过后按表示层约定写命名参数，同时负责 A/B/C
  *    三类字段的编码（`DzDate` 哨兵、枚举文本、空串 -> NULL、epoch ms -> UTC ISO8601）。
  *
- * 表示层约定的语义单源是《帧契约：合约信息》§4.1 / §9；本文件是它的写路径实现。策略 SDK
- * 另有读/写投影路径（`libs/strategy_api/src/td_instrument_query.cpp`），两条编码路径的
- * 共享化是 ADR 0071 的独立待办，本层不新增第三份列清单。
+ * 表示层约定的语义单源是《帧契约：合约信息》§4.1 / §9；本文件是它的**唯一**实现。策略 SDK
+ * 的 `db::Row` 投影路径（`libs/strategy_api/src/td_instrument_query.cpp`）不自行编码日期与
+ * 哨兵，一律调用本文件的 `instrument_format_*`（#837 收口）。
  *
  * 为什么校验与绑定都在存储层、而不是各 app 各一份：将来会有多个数据提供商写同一份字典
  * （TqSdk / 掘金 / openctp，ADR 0073 决策 1），拒绝原因与编码规则必须只有一份，否则两个
@@ -114,6 +114,18 @@ inline constexpr std::string_view kInstrumentProductClasses[] = {
 
 /// `DzDate` 天数 → `YYYY-MM-DD` 文本（不处理哨兵；`days <= 0` 时由调用方决定落哪个哨兵）。
 [[nodiscard]] std::string instrument_format_date_text(std::int32_t days);
+
+/// B 类日期列的**完整**编码（契约 instrument §4.1）：`days <= 0`（`DZ_DATE_NA`）落该列的
+/// 「无限制」哨兵文本，否则落 `YYYY-MM-DD`——即 `instrument_format_date_text(days)`。
+///
+/// 两列哨兵不同、且**绝不可互换**（无限制上市日 ≠ 无限制最后交易日），所以按列各给一个具名
+/// 函数，而不是让调用方传哨兵字符串：传错字面量不会有任何编译期或运行期提示。哨兵值本身也
+/// 因此只存在于 `instruments_internal.h` 一处，写端（`bind_instrument`）与 SDK 投影路径
+/// （`make_instrument_row`）共用同一条编号规则。
+[[nodiscard]] std::string instrument_format_list_date_text(std::int32_t days);
+
+/// 见上：`last_trade_date` 列的无限制哨兵是 `9999-12-31`（与 `list_date` 的不同，勿混用）。
+[[nodiscard]] std::string instrument_format_last_trade_date_text(std::int32_t days);
 
 /// 日期列「空」判定（契约 instrument §4.2「哨兵视为空」）：`days <= 0` 或
 /// `1900-01-01` / `9999-12-31` / 提供商侧 `2038-01-01`——按空处理才可被补缺模式填充。

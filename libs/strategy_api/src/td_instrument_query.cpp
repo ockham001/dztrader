@@ -1,16 +1,13 @@
 #include "td_instrument_query.h"
 
 #include <algorithm>
-#include <ctime>
-#include <format>
 #include <optional>
 #include <string_view>
 #include <variant>
 #include <vector>
 
 #include <dztrader/core/exception.h>
-#include <dztrader/data_type.h>       // DZ_OPTION_*
-#include <dztrader/date_time/date.h>  // Date (DzDate -> YYYY-MM-DD)
+#include <dztrader/data_type.h>  // DZ_OPTION_*
 #include <dztrader/error.h>
 #include <dztrader/marketstore/instruments.h>
 
@@ -19,37 +16,6 @@
 namespace dztrader::strategy_api_internal {
 
 namespace {
-
-/// B 类哨兵（契约 instrument §4.1）：`DzDate` 的 NA（0）绝不落 1970-01-01。
-constexpr std::string_view kListDateNa = "1900-01-01";
-constexpr std::string_view kLastTradeDateNa = "9999-12-31";
-
-/// DzDate（距纪元天数）-> "YYYY-MM-DD" 文本。
-std::string format_date_text(int32_t days) {
-    dztrader::Date d{days};
-    return std::format("{:04d}-{:02d}-{:02d}", d.year(), d.month(), d.day());
-}
-
-/// B 类：`DzDate` NA（<=0）落哨兵，其余格式化。
-std::string date_text_or_sentinel(int32_t days, std::string_view sentinel) {
-    if (days <= 0) {
-        return std::string(sentinel);
-    }
-    return format_date_text(days);
-}
-
-/// epoch ms -> UTC ISO8601（`YYYY-MM-DDTHH:MM:SSZ`；契约 §4 的 `updated_at` 表示）。
-std::string format_utc_iso8601(int64_t epoch_ms) {
-    const std::time_t seconds = static_cast<std::time_t>(epoch_ms / 1000);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &seconds);
-#else
-    gmtime_r(&seconds, &tm);
-#endif
-    return std::format("{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z", tm.tm_year + 1900,
-                       tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
-}
 
 /// C 类：`DzOptionType`（1 / -1）-> `call` / `put`；非期权 -> NULL。
 dztrader::db::Value option_type_value(int32_t option_type) {
@@ -112,12 +78,12 @@ db::Row make_instrument_row(const marketstore::InstrumentRecord& r, std::string_
         to_value(r.contract_size),
         to_value(r.step_size),
         to_value(r.price_tick),
-        to_value(date_text_or_sentinel(r.list_date, kListDateNa)),
-        to_value(date_text_or_sentinel(r.last_trade_date, kLastTradeDateNa)),
+        to_value(marketstore::instrument_format_list_date_text(r.list_date)),
+        to_value(marketstore::instrument_format_last_trade_date_text(r.last_trade_date)),
         option_type_value(r.option_type),
         option_real_value(r.option_type, r.option_strike),
         option_text_value(r.option_type, r.underlying_id),
-        to_value(format_utc_iso8601(r.updated_at)),
+        to_value(marketstore::instrument_format_utc_iso8601(r.updated_at)),
         to_value(gateway),
     }};
 }
