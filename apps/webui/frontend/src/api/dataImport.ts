@@ -1,0 +1,53 @@
+import { api } from './client'
+import type {
+  CancelImportBatchResponse,
+  CommitImportBatchRequest,
+  CommitImportBatchResponse,
+  CreateImportBatchRequest,
+  CreateImportBatchResponse,
+  ImportBatchDetailResponse,
+  ImportBatchListResponse,
+} from '@/types/dataImport'
+
+/**
+ * 第三方数据导入端点（契约 rest §2.12.2–§2.12.5）。
+ *
+ * 认证 / 401 处理 / 超时走 `api/client.ts` 的统一封装（与其它 `api/*.ts` 同型）。
+ * 权限分层由服务端兜底：创建 / 提交 / 取消**仅 admin**（403 `admin_required`），
+ * 批次列表与详情已认证即可读——本页仍按 admin 门控的同一口径只对 admin 渲染。
+ *
+ * **失败语义比状态码重要**（契约 §2.12.4）：调用点必须按错误体 `code` 区分
+ * 「确定失败 / 结果未确认 / 正在处理中」，不得把未确认当成功、不得自动重试写请求。
+ * 本模块只负责发请求与解包，文案与重试策略留在向导组件（`composables/importWizard.ts`）。
+ */
+export const dataImportApi = {
+  /** 创建批次并触发取数（202：只表示批次已创建、取数在跑，不是导入完成） */
+  createBatch: (body: CreateImportBatchRequest) =>
+    api.post<CreateImportBatchResponse>('/api/data-import/batches', body),
+
+  /**
+   * 最近批次列表（按 batch_id 倒序；`limit` 默认 20、上限 100）。
+   *
+   * 用途是**刷新后恢复在途批次**（契约 §2.12.3）：页面重新打开时据此判断是否已有
+   * fetching / ready / committing 的批次，而不是让用户重开一个。
+   */
+  listBatches: (limit = 20) =>
+    api.get<ImportBatchListResponse>(`/api/data-import/batches?limit=${limit}`),
+
+  /** 批次详情 + 预览（`ready` 才带 `preview`；每次读取都会重算预览与 market_version） */
+  getBatch: (batchId: number) =>
+    api.get<ImportBatchDetailResponse>(`/api/data-import/batches/${batchId}`),
+
+  /**
+   * 提交（仅 admin）：`market_version` 必须取自已看过的预览。
+   *
+   * `409 preview_stale` 的恢复路径是**重新拉详情**（拿到新令牌）→ 用户确认 → 再提交；
+   * 不得自动重试提交（契约 §2.12.4）。
+   */
+  commitBatch: (batchId: number, body: CommitImportBatchRequest) =>
+    api.post<CommitImportBatchResponse>(`/api/data-import/batches/${batchId}/commit`, body),
+
+  /** 取消（仅 admin）：只删该批次的暂存行，**合约表一行不动**（契约 §2.12.5） */
+  cancelBatch: (batchId: number) =>
+    api.post<CancelImportBatchResponse>(`/api/data-import/batches/${batchId}/cancel`),
+}
