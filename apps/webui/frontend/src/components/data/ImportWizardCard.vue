@@ -109,7 +109,9 @@ const selectedProviderId = ref('')
 const selectedProvider = computed<ProviderView | null>(
   () => providers.value.find(item => item.id === selectedProviderId.value) ?? null,
 )
-const providerConfigured = computed<boolean>(() => selectedProvider.value?.configured === true)
+// #851：状态改为服务端事实 `status`（configured / unconfigured / corrupt）；此处只做
+// 「已配置才可继续」的最小适配，三档在向导里的完整呈现属 #852。
+const providerConfigured = computed<boolean>(() => selectedProvider.value?.status === 'configured')
 const providerProductClasses = computed<string[]>(
   () => selectedProvider.value?.product_classes ?? [],
 )
@@ -1009,13 +1011,13 @@ onBeforeUnmount(() => {
                       <span class="ds-tag">{{ item.id }}</span>
                       <span
                         class="ds-tag"
-                        :class="item.configured ? 'ds-tag--success' : 'ds-tag--warning'"
+                        :class="item.status === 'configured' ? 'ds-tag--success' : 'ds-tag--warning'"
                         :data-test="`import-provider-state-${item.id}`"
-                      >{{ item.configured ? '已配置' : '未配置' }}</span>
+                      >{{ item.status === 'configured' ? '已配置' : '未配置' }}</span>
                       <span v-if="item.sdk_version" class="ds-tag">SDK {{ item.sdk_version }}</span>
                     </span>
                     <span class="import-wizard__option-desc">
-                      {{ item.configured
+                      {{ item.status === 'configured'
                         ? '凭据已就绪，可以继续选择品类。'
                         : '凭据未配置：需要先填终端地址与访问令牌。' }}
                     </span>

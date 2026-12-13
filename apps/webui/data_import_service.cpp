@@ -334,17 +334,58 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
     return merged;
 }
 
-/// 目录项 + 当前配置 → 契约 §2.12.1 的 `providers[]` 投影。
-[[nodiscard]] nlohmann::json provider_view_json(
+/// 配置状态 → 契约 §2.12.1 的 `status` 字符串（**唯一映射处**：GET 逐条目投影与 PUT
+/// 回读共用这一份，controller / 前端不另写字面量）。
+[[nodiscard]] const char* provider_status_text(ImportProviderStatus status) noexcept {
+    switch (status) {
+        case ImportProviderStatus::Configured:
+            return "configured";
+        case ImportProviderStatus::Unconfigured:
+            return "unconfigured";
+        case ImportProviderStatus::Corrupt:
+            return "corrupt";
+    }
+    // 不可达（-Wswitch + -Werror 会让新增枚举值在编译期暴露）：兜底按「无可用配置」降级，
+    // 绝不把未知状态升级成 configured。
+    return "unconfigured";
+}
+
+/// 该目录项的配置状态（契约 §2.12.1）。
+///
+/// **按提供商隔离**：`config.provider` 与目录 id 不同 = 这份配置不属于该提供商（返回
+/// `Unconfigured`，配置不投影——一家提供商的配置不得显示到另一家的行上）。provider 匹配
+/// 时再按契约判完整性：token 与 endpoint 均非空才是 `Configured`。
+[[nodiscard]] ImportProviderStatus provider_status_of(
     const ImportProvider& provider, const dztrader::platform::DataProviderConfig& config) {
-    // configured 的定义来自契约：token 与 endpoint 均非空；未配置时 config = null
-    const bool configured = !config.token.empty() && !config.endpoint.empty();
+    if (config.provider != provider.id) {
+        return ImportProviderStatus::Unconfigured;
+    }
+    return !config.token.empty() && !config.endpoint.empty() ? ImportProviderStatus::Configured
+                                                             : ImportProviderStatus::Unconfigured;
+}
+
+/// 目录项 + 该条目的状态 → 契约 §2.12.1 的 `providers[]` 投影。
+///
+/// `status` 是服务端事实（隔离与完整性判定已在 {@link provider_status_of} 完成）：`config`
+/// 只在 configured 时投影、`config_error` 只在 corrupt 时投影，其余档恒为 null。
+///
+/// @param config       仅 `status == Configured` 时使用（该条目自己的配置；否则 nullptr）
+/// @param config_error 仅 `status == Corrupt` 时使用（配置模块异常消息：路径 + 解析 / 字段
+///                     类型错误说明，不含 token 明文）
+[[nodiscard]] nlohmann::json provider_view_json(
+    const ImportProvider& provider,
+    ImportProviderStatus status,
+    const dztrader::platform::DataProviderConfig* config,
+    const std::string& config_error) {
     nlohmann::json view{
         {"id", provider.id},
         {"name", provider.name},
-        {"configured", configured},
-        {"config", configured ? dztrader::platform::data_provider_config_safe_json(config)
-                              : nlohmann::json(nullptr)},
+        {"status", provider_status_text(status)},
+        {"config", status == ImportProviderStatus::Configured && config != nullptr
+                       ? dztrader::platform::data_provider_config_safe_json(*config)
+                       : nlohmann::json(nullptr)},
+        {"config_error", status == ImportProviderStatus::Corrupt ? nlohmann::json(config_error)
+                                                                 : nlohmann::json(nullptr)},
         // dzweb 不链接提供商 SDK（SDK 随 dzdp_<id> 子进程分发），拿不到运行期版本；契约
         // 允许 null（「SDK 缺失」），排查时以子进程 stdout 单行 JSON 的 sdk_version 为准。
         {"sdk_version", nullptr},
@@ -1690,24 +1731,35 @@ std::filesystem::path DataImportService::provider_config_path() const {
 }
 
 void DataImportService::list_providers(Done done) {
-    dztrader::platform::DataProviderConfig config;
+    // 缺失自愈：文件不存在时模块先生成默认值再返回（AGENTS §一.6）；#819 的 dzdp_gm
+    // fetch 走同一入口，两边对默认值的口径因此不可能漂移。
+    std::optional<dztrader::platform::DataProviderConfig> config;
+    std::optional<std::string> read_error;
     try {
-        // 缺失自愈：文件不存在时模块先生成默认值再返回（AGENTS §一.6）；#819 的 dzdp_gm
-        // fetch 走同一入口，两边对默认值的口径因此不可能漂移。
         config = dztrader::platform::load_or_create_data_provider_config(provider_config_path());
-    } catch (const std::exception& read_error) {
+    } catch (const std::exception& error) {
         // 非法即失败（不静默回落默认值）：凭据是运维资产，静默清空比明确报错更危险。
-        // 模块保证异常消息只含路径与稳定原因码、不含 token。
-        SPDLOG_ERROR("data provider config unreadable | detail=\"{}\"", read_error.what());
-        done(provider_config_failed_result());
-        return;
+        // 但端点本身不失败——损坏只体现在每个条目的 status/config_error 上（契约
+        // §2.12.1：「配置损坏」与「未配置」是两个状态，前者不回落默认值），整页仍可用
+        // 于查看其它提供商与定位原因。模块保证异常消息只含路径与稳定原因码、不含 token。
+        SPDLOG_ERROR("data provider config unreadable | detail=\"{}\"", error.what());
+        read_error = error.what();
     }
-    // 读端点只拒绝 schema 级非法（load_or_create 已把解析 / 类型错误转成异常 → 500）：值级
-    // 非法（如 endpoint 形态不对）原样投影，由 PUT 的保存校验拦截——若这里也 500，页面就没有
-    // 表单可用于修正手改坏的配置，反而把一次可自愈的错误变成死路。
+    // 每个目录项按自己的提供商投影：config 只投影给 config.provider == id 的那一行（契约
+    // §2.12.1「按提供商隔离」）。值级非法（如 endpoint 形态不对）原样投影，由 PUT 的保存
+    // 校验拦截——若这里也判失败，页面就没有表单可用于修正手改坏的配置。
+    // 空目录（未来）自然投影成 {"providers":[]}，不是错误。
     nlohmann::json providers = nlohmann::json::array();
     for (const ImportProvider& provider : import_provider_catalog()) {
-        providers.push_back(provider_view_json(provider, config));
+        if (read_error.has_value()) {
+            providers.push_back(
+                provider_view_json(provider, ImportProviderStatus::Corrupt, nullptr, *read_error));
+            continue;
+        }
+        const ImportProviderStatus status = provider_status_of(provider, *config);
+        providers.push_back(provider_view_json(
+            provider, status, status == ImportProviderStatus::Configured ? &*config : nullptr,
+            std::string{}));
     }
     done(
         make_result(ImportEndpointStatus::Ok, nlohmann::json{{"providers", std::move(providers)}}));
@@ -1772,10 +1824,13 @@ void DataImportService::update_provider(std::string provider_id,
     // 审计日志只记提供商标识与操作人：token 与 endpoint 都不进日志（endpoint 不是凭据，
     // 但也没有排查价值，保持最小面）
     SPDLOG_INFO("data provider config updated | user={} provider={}", operator_name, provider_id);
+    // 保存校验保证 token 非空、endpoint 合法，故成功保存后状态恒为 configured（契约
+    // §2.12.1；服务端回读事实，前端不自行推导）。
     done(make_result(
         ImportEndpointStatus::Ok,
         nlohmann::json{{"ok", true},
-                       {"config", dztrader::platform::data_provider_config_safe_json(*merged)}}));
+                       {"config", dztrader::platform::data_provider_config_safe_json(*merged)},
+                       {"status", provider_status_text(ImportProviderStatus::Configured)}}));
 }
 
 }  // namespace dztrader::webui

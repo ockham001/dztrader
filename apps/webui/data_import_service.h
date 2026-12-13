@@ -97,6 +97,20 @@ struct ImportProvider {
 /// 按 id 查提供商（`nullptr` = 不在目录）。
 [[nodiscard]] const ImportProvider* find_import_provider(std::string_view id);
 
+/// 提供商配置状态（契约 rest §2.12.1 的三档，**服务端下发的事实**，前端不自行推导）：
+/// - `Configured`：配置完整可用（token 与 endpoint 均非空，且配置属于该提供商）；
+/// - `Unconfigured`：文件缺失 / 字段为空 / 配置不属于该条目（config 不投影）；
+/// - `Corrupt`：配置文件读取（含缺失时的自愈落盘）或解析失败（**不**回落默认值，原因经
+///   `config_error` 保留：配置文件路径 + 解析 / 字段类型错误说明，不含 token 明文）。
+///
+/// 字符串映射只在 `data_import_service.cpp` 的匿名命名空间实现一份（GET 投影与 PUT
+/// 回读共用），头文件不暴露字面量。
+enum class ImportProviderStatus : std::uint8_t {
+    Configured,    ///< 配置完整可用
+    Unconfigured,  ///< 尚无可用配置
+    Corrupt,       ///< 配置损坏（读取 / 解析失败）
+};
+
 /// 端点业务结论 → HTTP 状态码映射的**唯一输入**（controller 负责映射，正文已按契约预构造）。
 enum class ImportEndpointStatus : std::uint8_t {
     Ok,                       ///< 200
@@ -213,15 +227,20 @@ public:
     /// `POST /api/data-import/batches/{batch_id}/cancel`：spawn 取消（只删暂存）。
     void cancel(std::string batch_id, std::string operator_name, Done done);
 
-    /// `GET /api/data-import/providers`：提供商目录 + 当前配置的脱敏投影（契约 §2.12.1；
-    /// 仅 admin，权限由 controller 判）。配置文件缺失时由配置模块自愈生成默认值（AGENTS
-    /// §一.6）；文件非法 → 500 `provider_config_failed`，**不**静默回落默认值。
+    /// `GET /api/data-import/providers`：提供商目录 + 逐条目的配置状态与脱敏投影（契约
+    /// §2.12.1；仅 admin，权限由 controller 判）。配置文件缺失时由配置模块自愈生成默认值
+    /// （AGENTS §一.6）。文件读 / 解析失败**不**回落默认值、也**不**让端点失败：每个条目
+    /// `status=corrupt` + `config_error` 保留原因（配置模块保证消息只含路径 + 稳定原因码，
+    /// 不含 token），整页仍可用于定位。`config` 只投影给 `config.provider` 与条目 `id`
+    /// 相同的提供商（按提供商隔离）。
     void list_providers(Done done);
 
     /// `PUT /api/data-import/providers/{provider}`：body 字段级 merge + 基本校验 + 原子
     /// 落盘（契约 §2.12.1）。`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口密码
     /// 占位符同口径）；`endpoint` 缺失 = 保留旧值。不做连通性探测——那要真连终端且消耗
     /// 配额，连通性错误在取数时暴露。配置在下一次取数（子进程启动）时生效，无需重启。
+    /// 成功响应 `{"ok":true,"config":{…},"status":"configured"}`：保存校验保证 token 非空、
+    /// endpoint 合法，`status` 是服务端回读事实（前端不得自行推导）。
     ///
     /// @param provider_id 路径里的提供商标识（不在目录 → 400 `invalid_provider`）
     /// @param request_body 原始 JSON body

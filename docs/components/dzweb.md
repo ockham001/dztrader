@@ -176,9 +176,15 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **提供商配置**（#822，契约 §2.12.1）：存储是独立配置文件 `configs/dzdp_gm.json`（明文 token、缺失时
   自愈生成默认值、仓库无模板），读写 / 校验 / 脱敏的唯一实现在
   `libs/platform/include/dztrader/platform/data_provider_config.h`（既 #819 `dzdp_gm` 读端复用，dzweb 不另写解析）。
-  - GET 响应 `providers[]` = 目录七字段 + `configured` + 脱敏 `config`（`{"token":"****","endpoint":"…"}`
-    或 null）+ `sdk_version`（dzweb 不链接提供商 SDK，恒 null；排查时看子进程 stdout）；token 明文绝不出现在
-    任何响应里。配置文件存在但非法 → 500 `provider_config_failed`（**不**静默回落默认值）。
+  - GET 响应 `providers[]` = 目录字段 + 三档 `status`（`configured` / `unconfigured` / `corrupt`）+ 脱敏
+    `config`（`{"token":"****","endpoint":"…"}` 或 null）+ `config_error` + `sdk_version`（dzweb 不链接
+    提供商 SDK，恒 null；排查时看子进程 stdout）；token 明文绝不出现在任何响应里。**「配置损坏」与
+    「未配置」是两个状态**：配置文件存在但读失败 / 解析失败 → 该条目 `status:"corrupt"` 且
+    `config_error` 保留原因（配置文件路径 + 解析 / 字段类型错误说明，不含 token），**不**静默回落默认值；读端点
+    不再因此整条 500——整页仍可用于查看目录与定位原因，只有服务端装配错误等端点级失败才走 500。
+  - 凭据子页（#851）按服务端目录**逐行**渲染（行 = 名称 + 状态 + 展开箭头）：展开后编辑该提供商的终端
+    地址与令牌，令牌默认显示服务端下发的脱敏占位符（前端不硬编码，占位符真相源在服务端）；保存结果
+    以行内常驻文案呈现、不弹 toast；目录为空与目录读取失败分别渲染空态 / 错误态（空目录不是错误）。
   - PUT 字段级 merge、缺失字段保留旧值；`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口密码占位符同
     口径，`kDataProviderTokenMask` 单源在配置模块）。保存只做基本校验（provider 在目录、token 非空、
     endpoint `host:port` 形态）**不做连通性探测**（要真连终端且消耗配额；连通性错误在取数时暴露）；
@@ -186,8 +192,10 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
     500 `provider_config_failed`（确定失败，原子写保证旧配置不变）。配置在下一次取数子进程启动时生效，
     无需重启 dzweb。`enabled` 只存在于配置文件（取数端据此拒绝），**不在** REST 投影内、本页不可停用
     ——契约 §2.12.1 的 `config` 只有 `token` / `endpoint` 两键（要经 UI 启停须先改契约）。
-  - GET 的「非法」只到 schema 级：无法解析 / 字段类型非法的文件 → 500；**值级**非法（如 endpoint 形态
-    不对但仍是字符串）原样投影、由 PUT 校验拦截——否则页面会陷入「读失败 → 没有表单可修正」的死路。
+  - GET 的「非法」只到 schema 级：无法解析 / 字段类型非法的文件 → `status:"corrupt"`；**值级**非法
+    （如 endpoint 形态不对但仍是字符串）原样投影、由 PUT 校验拦截——否则页面会陷入「读失败 → 没有
+    表单可修正」的死路。PUT 遇到既有配置文件不可读 / 非法时仍回 500（确定失败：旧文件保持原样，
+    不用默认值覆盖运维资产）。
 - **写入边界**（ADR 0082 决策 3）：dzweb 只写 `platform.db` 的批次头 / 状态（`data_import_store.h`）；
   `market.db` 的写库全在 `dzdp_gm` 子进程里（fetch 写暂存、commit 应用、discard 清暂存、gc 回收）。dzweb 用
   **`platform.db` 里的批次行**做状态机（`fetching → ready → committing → committed`，终态 `discarded` /

@@ -11,7 +11,7 @@ import type { Component } from 'vue'
 import { mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { useAuthStore } from '@/stores/auth'
-import type { ProviderView } from '@/types/dataProvider'
+import type { ProviderView, ProvidersResponse } from '@/types/dataProvider'
 
 /** 二级导航的 `<RouterLink>` 替身：保留 href 便于断言入口，不依赖 router 注入 */
 export const RouterLinkStub = {
@@ -23,8 +23,9 @@ export const RouterLinkStub = {
 export const GM_PROVIDER: ProviderView = {
   id: 'gm',
   name: '掘金量化',
-  configured: true,
+  status: 'configured',
   config: { token: '****', endpoint: '192.168.0.20:7001' },
+  config_error: null,
   sdk_version: null,
   product_classes: ['futures', 'option'],
   disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
@@ -32,6 +33,9 @@ export const GM_PROVIDER: ProviderView = {
   scopes: ['latest', 'trading_day'],
   modes: ['fill_gaps', 'overwrite'],
 }
+
+/** 空目录 fixture（#851）：服务端未注册任何提供商是一档明确事实，不是错误 */
+export const EMPTY_PROVIDER_DIR: ProvidersResponse = { providers: [] }
 
 /**
  * 等待「多级 await 的 store / 组件动作 + Vue 渲染」走完。

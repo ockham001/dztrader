@@ -43,8 +43,9 @@ vi.mock('@/api/dataImport', async (importOriginal) => {
 const PROVIDER: ProviderView = {
   id: 'gm',
   name: '掘金量化',
-  configured: true,
+  status: 'configured',
   config: { token: '****', endpoint: '192.168.0.20:7001' },
+  config_error: null,
   sdk_version: null,
   product_classes: ['futures', 'option'],
   disabled_product_classes: [
@@ -193,7 +194,7 @@ describe('ImportWizardCard（#823 导入向导）', () => {
 
   it('凭据未配置：给可操作的引导（指向凭据区块）而不是让用户直接失败', async () => {
     vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({
-      providers: [{ ...PROVIDER, configured: false, config: null }],
+      providers: [{ ...PROVIDER, status: 'unconfigured', config: null }],
     })
     const wrapper = await mountWizard()
 

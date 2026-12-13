@@ -24,8 +24,9 @@ describe('dataProvidersApi 数据提供商端点（契约 rest §2.12.1）', () 
   const gmProvider = {
     id: 'gm',
     name: '掘金量化',
-    configured: true,
+    status: 'configured',
     config: { token: '****', endpoint: '192.168.0.20:7001' },
+    config_error: null,
     sdk_version: null,
     product_classes: ['futures', 'option'],
     disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
@@ -34,27 +35,43 @@ describe('dataProvidersApi 数据提供商端点（契约 rest §2.12.1）', () 
     modes: ['fill_gaps', 'overwrite'],
   }
 
+  /** 配置损坏的目录项：status / config_error 都是服务端事实，端点层只透传 */
+  const corruptProvider = {
+    ...gmProvider,
+    id: 'broken',
+    name: '损坏的提供商',
+    status: 'corrupt',
+    config: null,
+    config_error: 'config file /etc/dztrader/providers/broken.json parse failed: invalid json',
+  }
+
   it('getProviders 打 GET /api/data-import/providers（无请求参数）', async () => {
-    const fetchMock = stubFetch({ providers: [gmProvider] })
+    const fetchMock = stubFetch({ providers: [gmProvider, corruptProvider] })
 
     const result = await dataProvidersApi.getProviders()
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/data-import/providers')
     expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBeUndefined()  // GET 不显式写 method
-    // 响应原样解析：目录字段一个不少，token 是服务端脱敏投影（"****"），前端不做任何解密
-    expect(result.providers).toHaveLength(1)
+    // 响应原样解析：目录字段一个不少，token 是服务端脱敏投影，前端不做任何解密
+    expect(result.providers).toHaveLength(2)
     expect(result.providers[0].name).toBe('掘金量化')
-    expect(result.providers[0].configured).toBe(true)
+    // status 是服务端事实，端点层不推导（三档原样透传）
+    expect(result.providers[0].status).toBe('configured')
+    expect(result.providers[0].config_error).toBeNull()
     expect(result.providers[0].config?.token).toBe('****')
     expect(result.providers[0].config?.endpoint).toBe('192.168.0.20:7001')
     expect(result.providers[0].exchanges).toEqual(['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'])
+    expect(result.providers[1].status).toBe('corrupt')
+    expect(result.providers[1].config).toBeNull()
+    expect(result.providers[1].config_error).toBe(corruptProvider.config_error)
   })
 
   it('updateProvider 打 PUT /api/data-import/providers/{provider}，body 原样 JSON 序列化', async () => {
     const fetchMock = stubFetch({
       ok: true,
       config: { token: '****', endpoint: '192.168.0.20:7001' },
+      status: 'configured',
     })
 
     const result = await dataProvidersApi.updateProvider('gm', {
@@ -67,13 +84,15 @@ describe('dataProvidersApi 数据提供商端点（契约 rest §2.12.1）', () 
     const init = fetchMock.mock.calls[0][1] as RequestInit
     expect(init.method).toBe('PUT')
     expect(init.body).toBe(JSON.stringify({ token: '****', endpoint: '192.168.0.20:7001' }))
-    // 成功响应里的 config 仍是脱敏投影（token 恒为 "****"）
+    // 成功响应里的 config 仍是脱敏投影（token 恒为服务端占位符）
     expect(result.ok).toBe(true)
     expect(result.config.token).toBe('****')
+    // 保存后的状态也用服务端回读值
+    expect(result.status).toBe('configured')
   })
 
   it('provider 进路径且被编码（前端不拼裸路径）', async () => {
-    const fetchMock = stubFetch({ ok: true, config: { token: '****', endpoint: '' } })
+    const fetchMock = stubFetch({ ok: true, config: { token: '****', endpoint: '' }, status: 'configured' })
 
     await dataProvidersApi.updateProvider('a/b', { token: 'x' })
 
