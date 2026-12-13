@@ -370,8 +370,8 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
 /// 只在 configured 时投影、`config_error` 只在 corrupt 时投影，其余档恒为 null。
 ///
 /// @param config       仅 `status == Configured` 时使用（该条目自己的配置；否则 nullptr）
-/// @param config_error 仅 `status == Corrupt` 时使用（配置模块异常消息：路径 + 稳定原因码，
-///                     不含 token 明文）
+/// @param config_error 仅 `status == Corrupt` 时使用（配置模块异常消息：路径 + 解析 / 字段
+///                     类型错误说明，不含 token 明文）
 [[nodiscard]] nlohmann::json provider_view_json(
     const ImportProvider& provider,
     ImportProviderStatus status,

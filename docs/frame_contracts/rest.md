@@ -1192,7 +1192,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | providers[].name | string | 展示名 |
 | providers[].status | string | 三档状态，**服务端下发的事实**（前端不自行推导）：`configured` = 配置完整可用（token 与 endpoint 均非空）；`unconfigured` = 文件缺失 / 字段为空，尚无可用配置；`corrupt` = 配置文件读取（含缺失时的自愈落盘）或解析失败 |
 | providers[].config | object / null | 凭据配置的脱敏投影；`unconfigured` / `corrupt` = null，token 恒为 `"****"` |
-| providers[].config_error | string / null | 仅 `status=corrupt` 非 null：保留的损坏原因（配置文件路径 + 稳定原因码，**不含 token 明文**），供运维定位 |
+| providers[].config_error | string / null | 仅 `status=corrupt` 非 null：保留的损坏原因（配置文件路径 + 解析 / 字段类型错误说明，**不含 token 明文**），供运维定位 |
 | providers[].sdk_version | string / null | 实际加载的提供商 SDK 版本（供排查时对齐版本）；SDK 缺失 = null |
 | providers[].product_classes | array\<string\> | v1 开出的品类：futures / option（合约语义字段完整） |
 | providers[].disabled_product_classes | array\<object\> | 禁用品类及原因：股票 / 基金 / 债券在合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验 |

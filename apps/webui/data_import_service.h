@@ -101,7 +101,7 @@ struct ImportProvider {
 /// - `Configured`：配置完整可用（token 与 endpoint 均非空，且配置属于该提供商）；
 /// - `Unconfigured`：文件缺失 / 字段为空 / 配置不属于该条目（config 不投影）；
 /// - `Corrupt`：配置文件读取（含缺失时的自愈落盘）或解析失败（**不**回落默认值，原因经
-///   `config_error` 保留：配置文件路径 + 稳定原因码，不含 token 明文）。
+///   `config_error` 保留：配置文件路径 + 解析 / 字段类型错误说明，不含 token 明文）。
 ///
 /// 字符串映射只在 `data_import_service.cpp` 的匿名命名空间实现一份（GET 投影与 PUT
 /// 回读共用），头文件不暴露字面量。

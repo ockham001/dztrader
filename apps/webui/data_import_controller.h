@@ -62,8 +62,8 @@ public:
     /// `{"providers":[{id,name,status,config,config_error,sdk_version,product_classes,
     /// disabled_product_classes,exchanges,scopes,modes}]}`；`status` 是三档服务端事实
     /// `configured` / `unconfigured` / `corrupt`（前端不推导）；`config` 为 null 或
-    /// `{token:"****",endpoint}`；`config_error` 仅 `corrupt` 非 null（路径 + 稳定原因码，
-    /// 不含 token）。配置损坏**不**让端点失败（只体现在条目上）；500
+    /// `{token:"****",endpoint}`；`config_error` 仅 `corrupt` 非 null（路径 + 解析 / 字段
+    /// 类型错误说明，不含 token）。配置损坏**不**让端点失败（只体现在条目上）；500
     /// `provider_config_failed` 仅服务端装配错误。
     void get_providers(const drogon::HttpRequestPtr& req,
                        std::function<void(const drogon::HttpResponsePtr&)>&& callback);

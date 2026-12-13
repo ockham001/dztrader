@@ -321,7 +321,7 @@ TEST_F(DataProviderConfigCtrlTest, GetProvidersReportsCorruptConfig) {
     EXPECT_EQ(provider.value("id", std::string{}), "gm");
     EXPECT_EQ(provider.value("status", std::string{}), "corrupt");
     EXPECT_TRUE(provider.at("config").is_null());
-    // config_error 保留可定位信息：配置文件路径 + 稳定原因码，且不含 token 明文
+    // config_error 保留可定位信息：配置文件路径 + 解析原因，且不含 token 明文
     const std::string config_error = provider.value("config_error", std::string{});
     EXPECT_NE(config_error.find("json_parse_failed"), std::string::npos);
     EXPECT_NE(config_error.find("dzdp_gm.json"), std::string::npos);
@@ -344,6 +344,28 @@ TEST_F(DataProviderConfigCtrlTest, GetProvidersReportsCorruptRootNotObject) {
     const std::string config_error = provider.value("config_error", std::string{});
     EXPECT_NE(config_error.find("root_not_object"), std::string::npos);
     EXPECT_EQ(response->getBody().find("leaky-token-822"), std::string::npos);
+}
+
+TEST_F(DataProviderConfigCtrlTest, GetProvidersReportsCorruptFieldType) {
+    std::filesystem::create_directories(configs_dir_);
+    // 合法 JSON、字段类型非法（token 写成数字）：同属「损坏」而非「未配置」——读取端不得
+    // 回落默认值，config_error 保留可定位原因（配置模块的类型错误说明，不含字段值）
+    write_file_text(config_path(), R"({"provider":"gm","token":123})");
+    const std::string corrupt_bytes = read_file_text(config_path());
+
+    const drogon::HttpResponsePtr response = get_providers();
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->getStatusCode(), drogon::k200OK);
+    const nlohmann::json provider = body_of(response).at("providers").at(0);
+    EXPECT_EQ(provider.value("status", std::string{}), "corrupt");
+    EXPECT_TRUE(provider.at("config").is_null());
+    const std::string config_error = provider.value("config_error", std::string{});
+    EXPECT_NE(config_error.find("dzdp_gm.json"), std::string::npos);
+    EXPECT_NE(config_error.find("type_error"), std::string::npos);
+    EXPECT_EQ(config_error.find("leaky-token-822"), std::string::npos);
+
+    // 损坏文件字节保持不变：不得被默认值覆盖
+    EXPECT_EQ(read_file_text(config_path()), corrupt_bytes);
 }
 
 TEST_F(DataProviderConfigCtrlTest, GetProvidersProjectsConfigOnlyToItsOwnProvider) {

@@ -10,7 +10,7 @@
  * - 区块**仅 admin 可见**（父组件用 `v-if` 门控；服务端仍兜底 403 `admin_required`）；
  * - `status` 是**服务端事实**（configured / unconfigured / corrupt），前端不按 config
  *   字段自行推导；保存后的状态也以 PUT 响应回读的 `status` 为准；
- * - `corrupt` 行原样展示 `config_error` 保留的原因（配置文件路径 + 稳定原因码）；
+ * - `corrupt` 行原样展示 `config_error` 保留的原因（配置文件路径 + 解析 / 类型错误说明）；
  * - `token` 只展示服务端下发的脱敏占位符，**任何响应不含明文**；令牌框未被改动时
  *   **原样回传该占位符**（契约 §2.12.1「缺失 / 空串 / 占位符 = 保留旧值」）——比较基准
  *   必须是服务端下发的值，前端不硬编码脱敏占位符字面量（服务端换占位符时前端若写死，
@@ -108,7 +108,9 @@ function providerLoadErrorText(error: unknown): string {
   if (error instanceof ApiTimeoutError) return '请求失败，请重试'
   if (error instanceof ApiError) {
     if (error.status === 403) return '仅管理员可查看提供商配置'
-    if (error.status === 500) return '提供商配置读取失败，请检查服务器配置文件'
+    // 配置损坏已改为 200 + 条目 status=corrupt（契约 §2.12.1），GET 的 500 只剩服务端装配 /
+    // 未预期错误——文案不再指向「服务器配置文件」，改为指向服务端日志
+    if (error.status === 500) return '提供商配置读取失败，请查看服务端日志'
   }
   return '请求失败，请重试'
 }
@@ -252,7 +254,7 @@ onMounted(() => { void load() })
           type="button"
           class="provider-config__row-head"
           :aria-expanded="row.expanded"
-          :aria-controls="panelId(row)"
+          :aria-controls="row.expanded ? panelId(row) : undefined"
           data-test="provider-config-row-head"
           @click="toggle(row)"
         >

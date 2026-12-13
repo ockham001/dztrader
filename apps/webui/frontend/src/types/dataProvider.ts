@@ -51,7 +51,7 @@ export interface ProviderView {
   status: DataProviderStatus
   /** 凭据配置的脱敏投影；`unconfigured` / `corrupt` = null */
   config: ProviderConfigView | null
-  /** 仅 `status === 'corrupt'` 非 null：保留的损坏原因（配置文件路径 + 稳定原因码，不含明文） */
+  /** 仅 `status === 'corrupt'` 非 null：保留的损坏原因（配置文件路径 + 解析 / 类型错误说明，不含明文） */
   config_error: string | null
   /** 实际加载的提供商 SDK 版本（SDK 缺失 = null；供排查时对齐版本） */
   sdk_version: string | null

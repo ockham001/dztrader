@@ -93,9 +93,17 @@ const LOAD_ERROR_CASES = [
       error: 'provider config failed',
       code: 'provider_config_failed',
     }),
-    expected: '提供商配置读取失败，请检查服务器配置文件',
+    // 配置损坏已改走 200 + status=corrupt（契约 §2.12.1）；GET 的 500 只剩服务端装配 /
+    // 未预期错误，文案因此指向服务端日志而不是配置文件
+    expected: '提供商配置读取失败，请查看服务端日志',
   },
   { label: '超时', makeError: () => new ApiTimeoutError(10_000), expected: '请求失败，请重试' },
+  {
+    // 非 ApiError（fetch 网络层抛 TypeError）：走兜底文案分支（#822 既有覆盖，重写时保留）
+    label: '网络错误',
+    makeError: () => new TypeError('fetch failed'),
+    expected: '请求失败，请重试',
+  },
 ]
 
 /** PUT 失败文案（契约 rest §2.12.1 错误表） */
@@ -119,6 +127,12 @@ const SAVE_ERROR_CASES = [
     expected: '提供商配置读写失败，请检查服务器配置文件',
   },
   { label: '超时', makeError: () => new ApiTimeoutError(10_000), expected: '请求失败，请重试' },
+  {
+    // 非 ApiError（fetch 网络层抛 TypeError）：走兜底文案分支（#822 既有覆盖，重写时保留）
+    label: '网络错误',
+    makeError: () => new TypeError('fetch failed'),
+    expected: '请求失败，请重试',
+  },
 ]
 
 function stubLoad(providers: ProviderView[] = [CONFIGURED_PROVIDER]): void {
@@ -274,6 +288,11 @@ describe('ProviderConfigCard（#851 按服务端目录逐行渲染凭据配置�
     const wrapper = await mountLoadedCard()
     await expandRow(wrapper, 0)
 
+    // 令牌框显示值直接来自服务端下发值（换占位符后随之变化），前端不硬编码字面量
+    expect(tokenInput(wrapper, 0).value).toBe('##MASK##')
+    // 页面文案也不得写死 `****`（提示语里出现同样算硬编码）
+    expect(wrapper.text()).not.toContain('****')
+
     await row(wrapper, 0).get('[data-test="provider-save"]').trigger('click')
     await flushPromises()
 
@@ -281,17 +300,17 @@ describe('ProviderConfigCard（#851 按服务端目录逐行渲染凭据配置�
       token: '##MASK##',
       endpoint: '192.168.0.20:7001',
     })
-    // 前端不得硬编码脱敏字面量：服务端换成别的占位符时页面里不出现 `****`
-    expect(wrapper.text()).not.toContain('****')
     wrapper.unmount()
   })
 
-  it('令牌语义：输入新值 → 发送新值（覆盖旧令牌）', async () => {
+  it('令牌语义：输入新值 → 发送新值（覆盖旧令牌）；endpoint 提交前 trim', async () => {
     stubLoad([{ ...CONFIGURED_PROVIDER, config: { token: '##MASK##', endpoint: '192.168.0.20:7001' } }])
     const wrapper = await mountLoadedCard()
     await expandRow(wrapper, 0)
 
     await row(wrapper, 0).get('[data-test="provider-token-input"]').setValue('fresh-token')
+    // 前后空格的地址必须 trim 后再提交（#822 既有覆盖，重写时保留）
+    await row(wrapper, 0).get('[data-test="provider-endpoint-input"]').setValue(' 192.168.0.20:7001 ')
     await row(wrapper, 0).get('[data-test="provider-save"]').trigger('click')
     await flushPromises()
 

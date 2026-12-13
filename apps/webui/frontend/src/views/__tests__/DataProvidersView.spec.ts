@@ -79,7 +79,7 @@ describe('DataProvidersView（#846 数据提供商凭据独立整页 / #851 列�
     const wrapper = await mountDataPage(DataProvidersView)
 
     expect(wrapper.find('[data-test="provider-config-load-error"]').text())
-      .toContain('提供商配置读取失败，请检查服务器配置文件')
+      .toContain('提供商配置读取失败，请查看服务端日志')
     expect(wrapper.find('[data-test="provider-config-retry"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="provider-config-empty"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-test="provider-config-row"]')).toHaveLength(0)
