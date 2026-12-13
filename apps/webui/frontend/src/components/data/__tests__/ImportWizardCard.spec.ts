@@ -1,11 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 import ImportWizardCard from '../ImportWizardCard.vue'
 import { dataImportApi } from '@/api/dataImport'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { ApiError, ApiTimeoutError } from '@/api/client'
+import { useDataImportStore } from '@/stores/dataImport'
+import { useToastStore } from '@/stores/toast'
 import type { ProviderView } from '@/types/dataProvider'
 import type {
   CommitImportBatchResponse,
@@ -13,11 +19,21 @@ import type {
   ImportBatchHeader,
   ImportPreview,
 } from '@/types/dataImport'
+// 样式规则文本断言（jsdom 无布局引擎、scoped style 不注入）：与 DataSubNav / 交易数据四 tab
+// 共用同一份实现；响应式形态只能对 SFC 规则文本做断言（#852 整页形态，本仓既有范式）。
+import { createMediaBlock, createStyleRuleBody } from '../../trading/__tests__/styleRuleBody'
 
 // 导入向导（#823 / 契约 rest §2.12.2–§2.12.5）：分步、禁用品类可见说明、预览四计数、
 // 取数轮询不假报成功、取消不改库、三种提交失败语义、刷新恢复在途批次。
 //
-// 端点模块整体 mock（组件自包含、不碰 Pinia）：用例只断言「发了什么请求」与渲染结果。
+// 端点模块整体 mock（#852 起组件只消费跨路由结果 store `stores/dataImport`，不再是「不碰 Pinia」）：
+// 用例只断言「发了什么请求」与渲染结果。
+// #852 起提交成功会 `router.push('/data')`（结果经 stores/dataImport 跨路由承载），
+// 因此 vue-router 只保留 useRouter（本组件不渲染 RouterLink）；pushMock 走 vi.hoisted：
+// vi.mock 的工厂在静态 import 求值时就被调用，普通顶层 const 会撞 TDZ。
+const pushMock = vi.hoisted(() => vi.fn())
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: pushMock }) }))
+
 vi.mock('@/api/dataProviders', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/dataProviders')>()
   return {
@@ -57,6 +73,14 @@ const PROVIDER: ProviderView = {
   scopes: ['latest', 'trading_day'],
   modes: ['fill_gaps', 'overwrite'],
 }
+
+/** 向导 SFC 源码：整页形态的响应式断言用（jsdom 无布局引擎，只能读规则文本） */
+const wizardSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), '..', 'ImportWizardCard.vue'),
+  'utf8',
+)
+const styleRuleBody = createStyleRuleBody(wizardSource, 'ImportWizardCard.vue')
+const mediaBlock = createMediaBlock(wizardSource, 'ImportWizardCard.vue')
 
 const PREVIEW: ImportPreview = {
   insert: 11,
@@ -124,6 +148,19 @@ async function mountWizard(): Promise<VueWrapper> {
   return wrapper
 }
 
+/** 等提交终态落地（轮询是异步的）：跨路由结果快照出现即视为成功 */
+async function waitForCommit(
+  importStore: ReturnType<typeof useDataImportStore>,
+  attempts = 20,
+): Promise<boolean> {
+  for (let i = 0; i < attempts; i += 1) {
+    if (importStore.lastCommitted !== null) return true
+    await tick(5)
+    await settle()
+  }
+  return importStore.lastCommitted !== null
+}
+
 /** 走完 1–5 步（默认：期货 + 全部交易所 + 全历史 + 补缺） */
 async function completeForm(wrapper: VueWrapper): Promise<void> {
   await wrapper.get('[data-test="import-next"]').trigger('click') // 1 → 2
@@ -150,7 +187,9 @@ async function reachPreview(wrapper: VueWrapper): Promise<void> {
 
 describe('ImportWizardCard（#823 导入向导）', () => {
   beforeEach(() => {
+    setActivePinia(createPinia())
     vi.clearAllMocks()
+    pushMock.mockResolvedValue(undefined)
     vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [PROVIDER] })
     vi.mocked(dataImportApi.listBatches).mockResolvedValue({ batches: [] })
     vi.mocked(dataImportApi.createBatch).mockResolvedValue({
@@ -177,6 +216,67 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     vi.useRealTimers()
   })
 
+  // ---- #852 整页形态：根容器 / 左侧竖向步骤条 / 页脚导航 / 响应式三档 ----
+
+  it('整页形态：根节点不再是卡片、左侧竖向步骤条有可访问名、页脚保留上一步/下一步', async () => {
+    const wrapper = await mountWizard()
+
+    const root = wrapper.get('[data-test="import-wizard"]')
+    expect(root.element.tagName).toBe('SECTION')
+    expect(root.classes()).toContain('import-wizard')
+    // 整页已有唯一的 h1（页面层），向导不再自带卡片标题
+    expect(root.classes()).not.toContain('ds-card')
+    expect(wrapper.find('h2').exists()).toBe(false)
+
+    // 桌面/平板：左侧竖向步骤条（nav 是地标，ol 是六个步骤）
+    const rail = wrapper.get('nav[aria-label="导入向导步骤"]')
+    expect(rail.findAll('li')).toHaveLength(6)
+    expect(rail.get('[aria-current="step"]').text()).toContain('提供商')
+
+    // 手机顶部进度已渲染（默认由 CSS 隐藏）：文案随步骤推进更新
+    expect(wrapper.get('[data-test="import-mobile-progress"]').text()).toContain('第 1 / 6 步')
+
+    // 页脚：第 1 步没有「上一步」，有「下一步」
+    expect(wrapper.find('footer.import-wizard__footer').exists()).toBe(true)
+    expect(wrapper.find('[data-test="import-next"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="import-back"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="import-next"]').trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-test="import-mobile-progress"]').text()).toContain('第 2 / 6 步')
+    expect(wrapper.get('nav[aria-label="导入向导步骤"] [aria-current="step"]').text())
+      .toContain('品类')
+    expect(wrapper.find('[data-test="import-back"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('响应式形态（规则文本断言）：桌面两栏步骤条、平板收窄、手机顶部进度 + 固定底栏', () => {
+    // 桌面/平板默认：两栏（左侧步骤条固定宽 + 右侧正文可收缩）
+    const layout = styleRuleBody('.import-wizard__layout')
+    expect(layout).toContain('grid-template-columns')
+    expect(layout).toContain('200px minmax(0, 1fr)')
+    // 桌面/平板不渲染手机顶部进度（默认 display: none）
+    expect(styleRuleBody('.import-wizard__mobile-head')).toContain('display: none')
+
+    // 平板（768–1023.98）：只收窄步骤条与 gap，不隐藏步骤条
+    const tablet = mediaBlock('(min-width: 768px) and (max-width: 1023.98px)')
+    expect(tablet).toContain('160px minmax(0, 1fr)')
+    expect(tablet).not.toContain('.import-wizard__rail')
+
+    // 手机（错误断点写法会让这条整体失配，因此断点本身也被钉住）
+    const mobile = mediaBlock('(max-width: 767.98px)')
+    // 顶部进度显示、左侧步骤条隐藏（手机上不做横向步骤条）
+    expect(mobile).toMatch(/\.import-wizard__mobile-head\s*\{[^}]*display:\s*block;/)
+    expect(mobile).toMatch(/\.import-wizard__rail\s*\{\s*display:\s*none;/)
+    // 页脚变固定底栏，且底栏不再重复「第 N / 6 步」
+    expect(mobile).toMatch(/\.import-wizard__footer\s*\{[^}]*position:\s*fixed;/)
+    expect(mobile).toMatch(/\.import-wizard__nav-progress\s*\{\s*display:\s*none;/)
+    // 主按钮占满底栏剩余宽度（拇指可达）
+    expect(mobile).toMatch(/\.import-wizard__nav-actions > \.ds-btn--primary\s*\{[^}]*flex:\s*1;/)
+    // 固定底栏会盖住页面末尾内容：根容器留出底部内边距
+    expect(mobile).toMatch(/\.import-wizard\s*\{[^}]*padding-bottom:/)
+  })
+
   // ---- 第 1 / 2 / 4 步的产品边界与控件形态 ----
 
   it('挂载即读提供商目录并自动选中唯一提供商；已配置时「下一步」可用', async () => {
@@ -187,12 +287,16 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect((wrapper.get('[data-test="import-provider-gm"]').element as HTMLInputElement).checked)
       .toBe(true)
     expect(wrapper.find('[data-test="import-provider-unconfigured"]').exists()).toBe(false)
+    // 三档映射的第一档：成功色徽标「已配置」
+    expect(wrapper.get('[data-test="import-provider-state-gm"]').text()).toBe('已配置')
+    expect(wrapper.get('[data-test="import-provider-state-gm"]').classes())
+      .toContain('ds-tag--success')
     expect((wrapper.get('[data-test="import-next"]').element as HTMLButtonElement).disabled)
       .toBe(false)
     wrapper.unmount()
   })
 
-  it('凭据未配置：给可操作的引导（指向凭据区块）而不是让用户直接失败', async () => {
+  it('凭据未配置：给可操作的引导（指向「数据提供商凭据」页）而不是让用户直接失败', async () => {
     vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({
       providers: [{ ...PROVIDER, status: 'unconfigured', config: null }],
     })
@@ -202,7 +306,50 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(guidance.text()).toContain('数据提供商凭据')
     expect(guidance.text()).toContain('终端地址')
     expect(guidance.text()).toContain('provider_not_configured')
+    // 三档映射的中间档：徽标「未配置」+ 警告色（不是二态的「非成功即失败」）
+    expect(wrapper.get('[data-test="import-provider-state-gm"]').text()).toBe('未配置')
+    expect(wrapper.get('[data-test="import-provider-state-gm"]').classes())
+      .toContain('ds-tag--warning')
     // 不能继续：下一步禁用（服务端也会 409 兜底）
+    expect((wrapper.get('[data-test="import-next"]').element as HTMLButtonElement).disabled)
+      .toBe(true)
+    wrapper.unmount()
+  })
+
+  it('提供商配置损坏（corrupt）：危险色徽标 + 展示服务端 config_error 原文 + 不能继续', async () => {
+    const configError = '读取失败: configs/data_provider_gm.json: 第 3 行缺少 token 字段'
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({
+      providers: [{
+        ...PROVIDER,
+        status: 'corrupt',
+        config: null,
+        config_error: configError,
+      }],
+    })
+    const wrapper = await mountWizard()
+
+    // 徽标走三档共享映射：文案「配置损坏」+ 危险色（旧二态会把它误显成「未配置」）
+    const badge = wrapper.get('[data-test="import-provider-state-gm"]')
+    expect(badge.text()).toBe('配置损坏')
+    expect(badge.classes()).toContain('ds-tag--danger')
+    // 选项描述走 corrupt 专属分支（「配置文件无法解析」而非「凭据未配置」），
+    // 与徽标断言分开钉住：徽标能过、描述分支写错时这里会红。
+    const optionDesc = wrapper.get(
+      '[data-test="import-panel-provider"] .import-wizard__option-desc',
+    ).text()
+    expect(optionDesc).toContain('配置文件无法解析')
+    expect(optionDesc).not.toContain('凭据未配置')
+
+    // 选中项告警：展示服务端保留的原因原文（不是前端猜的文案）
+    const alert = wrapper.get('[data-test="import-provider-corrupt"]')
+    expect(alert.classes()).toContain('ds-alert--danger')
+    expect(alert.text()).toContain('提供商配置损坏')
+    // 指向凭据页（页面名「数据提供商凭据」，与页头 / 路由标题一致）
+    expect(alert.text()).toContain('数据提供商凭据')
+    expect(alert.text()).toContain('provider_not_configured')
+    expect(wrapper.get('[data-test="import-provider-corrupt-reason"]').text()).toBe(configError)
+
+    // 未修复时不可继续（服务端 409 兜底）
     expect((wrapper.get('[data-test="import-next"]').element as HTMLButtonElement).disabled)
       .toBe(true)
     wrapper.unmount()
@@ -302,9 +449,10 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     wrapper.unmount()
   })
 
-  it('提交带预览的 market_version；成功后显示汇总并要求去消息中心回看（不弹 toast 语义）', async () => {
+  it('提交带预览的 market_version；成功后记录跨路由结果并回数据浏览页（不弹 toast、不留成功面板）', async () => {
     const wrapper = await mountWizard()
     await reachPreview(wrapper)
+    const importStore = useDataImportStore()
 
     await wrapper.get('[data-test="import-submit"]').trigger('click')
     await settle()
@@ -312,17 +460,44 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(vi.mocked(dataImportApi.commitBatch)).toHaveBeenCalledWith(7, {
       market_version: 'mv-1',
     })
-    const committed = wrapper.get('[data-test="import-committed"]')
-    expect(committed.text()).toContain('已提交')
-    expect(committed.text()).toContain('消息中心')
-    expect(wrapper.get('[data-test="import-result-insert"]').text()).toContain('11')
-    expect(wrapper.get('[data-test="import-result-reject"]').text()).toContain('2')
-
-    // 「再导入一次」回到第 1 步（保留提供商选择、清空品类/交易所等本次选择）
-    await wrapper.get('[data-test="import-restart"]').trigger('click')
-    await settle()
-    expect(wrapper.find('[data-test="import-panel-provider"]').exists()).toBe(true)
+    // 结果快照是数据浏览页常驻结果行的唯一数据源：批次 / 提供商 / 四计数全在
+    expect(importStore.lastCommitted).toEqual({
+      batchId: 7,
+      providerName: '掘金量化',
+      summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
+    })
+    expect(importStore.resultText).toBe(
+      '导入已完成（批次 #7，提供商 掘金量化）：新增 11 行 / 可补 12 行 / 无变化 13 行 / 拒绝 2 行。明细见消息中心通知。',
+    )
+    // 完成后回数据浏览页；写操作成功不弹 toast（ADR 0080 决策 4）
+    expect(pushMock).toHaveBeenCalledWith('/data')
+    expect(useToastStore().items).toHaveLength(0)
+    // 成功面板已删除：向导不再自己展示汇总（明细在消息中心通知里）
     expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-result-insert"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('提交成功但响应不带 summary：不编造零计数，仍回数据浏览页', async () => {
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+    const importStore = useDataImportStore()
+    vi.mocked(dataImportApi.commitBatch).mockResolvedValue({
+      batch_id: 7,
+      status: 'committed',
+      summary: null,
+      committed_at: null,
+    })
+
+    await wrapper.get('[data-test="import-submit"]').trigger('click')
+    await settle()
+
+    // 服务端没回读计数时，结果行宁可不出现也不能伪造「新增 0 行」
+    expect(importStore.lastCommitted).toBeNull()
+    expect(importStore.resultText).toBe('')
+    // 但「已提交」这个事实仍要把用户送回数据浏览页（明细在消息中心通知里）
+    expect(pushMock).toHaveBeenCalledWith('/data')
+    expect(useToastStore().items).toHaveLength(0)
     wrapper.unmount()
   })
 
@@ -380,9 +555,10 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     wrapper.unmount()
   })
 
-  it('504 commit_unconfirmed：显示「结果未确认」而不是成功；核对为已提交后才显示成功', async () => {
+  it('504 commit_unconfirmed：显示「结果未确认」而不是成功；核对为已提交后才记录结果', async () => {
     const wrapper = await mountWizard()
     await reachPreview(wrapper)
+    const importStore = useDataImportStore()
     vi.mocked(dataImportApi.commitBatch).mockRejectedValue(new ApiError(504, {
       error: 'commit result unconfirmed',
       code: 'commit_unconfirmed',
@@ -405,9 +581,16 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(unconfirmed.text()).toContain('不会自动重试')
     expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(false)
 
-    // 核对读取到 committed 后才显示成功（之前任何一步都没假报）
-    expect(await waitFor(wrapper, '[data-test="import-committed"]')).toBe(true)
-    expect(wrapper.get('[data-test="import-committed"]').text()).toContain('已提交')
+    // 核对读取到 committed 后才记录结果并回数据浏览页（之前任何一步都没假报）
+    expect(await waitForCommit(importStore)).toBe(true)
+    expect(importStore.lastCommitted).toEqual({
+      batchId: 7,
+      providerName: '掘金量化',
+      summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
+    })
+    expect(pushMock).toHaveBeenCalledWith('/data')
+    expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(false)
+    // 核对结论仍以常驻行内文本留档（导航失败 / 组件未卸载时可见）
     expect(wrapper.text()).toContain('核对为成功')
     wrapper.unmount()
   })
@@ -478,6 +661,46 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     wrapper.unmount()
   })
 
+  it('AC6：在途批次离开页面（卸载）不取消，重新进入可继续操作同一批次', async () => {
+    // 第一次进入：创建批次后轮询挂住，停在「取数中」
+    vi.mocked(dataImportApi.getBatch).mockImplementation(
+      () => new Promise(() => {}),
+    )
+    const first = await mountWizard()
+    await completeForm(first)
+    await first.get('[data-test="import-fetch"]').trigger('click')
+    await settle()
+    expect(first.find('[data-test="import-in-progress"]').exists()).toBe(true)
+
+    // 离开路由（组件卸载）：不发取消请求，在途批次留在服务端继续跑
+    first.unmount()
+    expect(vi.mocked(dataImportApi.cancelBatch)).not.toHaveBeenCalled()
+
+    // 重新进入：列表里还有该在途批次 → 提示已恢复，轮询到 ready 后可继续预览 / 提交
+    vi.mocked(dataImportApi.listBatches).mockResolvedValue({
+      batches: [{
+        batch_id: 12,
+        provider: 'gm',
+        status: 'fetching',
+        mode: 'fill_gaps',
+        created_at: '',
+        updated_at: '',
+      }],
+    })
+    vi.mocked(dataImportApi.getBatch).mockResolvedValue(readyDetail(12))
+    const reopened = await mountWizard()
+
+    expect(await waitFor(reopened, '[data-test="import-preview"]')).toBe(true)
+    expect(reopened.get('[data-test="import-notice"]').text()).toContain('已恢复批次 #12')
+    // 可继续操作同一批次：提交带的还是它自己的 market_version
+    await reopened.get('[data-test="import-submit"]').trigger('click')
+    await settle()
+    expect(vi.mocked(dataImportApi.commitBatch)).toHaveBeenCalledWith(12, {
+      market_version: 'mv-1',
+    })
+    reopened.unmount()
+  })
+
   it('终态批次不自动恢复（避免每次进页都看到旧结果）', async () => {
     vi.mocked(dataImportApi.listBatches).mockResolvedValue({
       batches: [{
@@ -519,6 +742,7 @@ describe('ImportWizardCard（#823 导入向导）', () => {
   it('提交请求在途显示「提交中」：不会因提交前的 ready 旧状态误显「取数中」', async () => {
     const wrapper = await mountWizard()
     await reachPreview(wrapper)
+    const importStore = useDataImportStore()
     let resolveCommit: (value: CommitImportBatchResponse) => void = () => {}
     vi.mocked(dataImportApi.commitBatch).mockImplementation(
       () => new Promise(resolve => { resolveCommit = resolve }),
@@ -540,13 +764,22 @@ describe('ImportWizardCard（#823 导入向导）', () => {
       committed_at: null,
     })
     await settle()
-    expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(true)
+    // 拿到确定结果后才记录跨路由结果并回数据浏览页（不再显示成功面板）
+    expect(importStore.lastCommitted?.batchId).toBe(7)
+    expect(importStore.lastCommitted?.summary).toEqual({
+      insert: 11,
+      fill: 12,
+      unchanged: 13,
+      reject: 2,
+    })
+    expect(pushMock).toHaveBeenCalledWith('/data')
     wrapper.unmount()
   })
 
   it('409 batch_busy：消费错误体里的真实状态与轮询间隔，按服务端节奏拿到终态', async () => {
     const wrapper = await mountWizard()
     await reachPreview(wrapper)
+    const importStore = useDataImportStore()
     vi.mocked(dataImportApi.commitBatch).mockRejectedValue(new ApiError(409, {
       error: 'batch is being processed',
       code: 'batch_busy',
@@ -570,7 +803,7 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(wrapper.text()).toContain('正在按服务端给出的间隔轮询')
 
     // 让 poll_after_ms 触发轮询（拿到待 resolve 的句柄），再放行到 committed：
-    // 只有拿到终态后才显示成功
+    // 只有拿到终态后才记录结果并离开
     await tick(10)
     await settle()
     resolveDetail({
@@ -579,13 +812,15 @@ describe('ImportWizardCard（#823 导入向导）', () => {
         summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
       }),
     })
-    expect(await waitFor(wrapper, '[data-test="import-committed"]')).toBe(true)
+    expect(await waitForCommit(importStore)).toBe(true)
+    expect(importStore.lastCommitted?.batchId).toBe(7)
+    expect(pushMock).toHaveBeenCalledWith('/data')
     wrapper.unmount()
   })
 
   // ---- 失败面板：分类建议 + 可重试性 + 凭据指引 ----
 
-  it('批次失败：分类建议可见；凭据类失败指引凭据区块并可调整选择后重试', async () => {
+  it('批次失败：分类建议可见；凭据类失败指引凭据页并可调整选择后重试', async () => {
     vi.mocked(dataImportApi.getBatch).mockResolvedValue({
       batch: batchHeader({ status: 'failed', failure: { code: 'invalid_credentials' } }),
     })

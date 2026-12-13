@@ -109,7 +109,7 @@ describe('importWizard 范围与日期', () => {
 })
 
 describe('importWizard 失败分类 → 可操作建议（契约 rest §2.12.3）', () => {
-  it('凭据 / 连通性问题可重新取数，并指引到凭据区块', () => {
+  it('凭据 / 连通性问题可重新取数，并指引到凭据页', () => {
     const credentials = importFailureAdvice('invalid_credentials')
     expect(credentials.reconfigurable).toBe(true)
     expect(credentials.retryable).toBe(true)

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 数据管理子页「第三方导入合约」（`/data/import`）的向导（#823 / 契约 rest §2.12.2–§2.12.5；
- * #846 从 `/data` 移出成独立整页）。
+ * #846 从 `/data` 移出成独立整页；#852 整页化：桌面左侧竖向步骤条 + 底部上一步/下一步，
+ * 手机顶部「第 N / 6 步」+ 固定主按钮底栏）。
  *
  * 分步流程：提供商 → 品类 → 交易所 → 范围 → 模式 → 预览 → 提交 / 取消。核心承诺是
  * **预览确认后才写库**：提交前数据库一行不动，取消只清理该批次的暂存行。
@@ -16,12 +17,18 @@
  * - **三种失败语义不得混**（§2.12.4/§2.12.5）：确定失败 / 结果未确认 / 正在处理中。
  *   「结果未确认」不得展示为成功、不得自动重试；客户端超时同样归入未确认。
  *
- * 组件自包含（不碰 Pinia store）：挂载即读提供商目录并**尝试恢复在途批次**（刷新页面不会
- * 丢掉正在取数 / 待确认的批次，这是 `GET /batches` 的用途，§2.12.3）。成功不弹 toast
- * （ADR 0080 决策 4），改走常驻行内文本；提交成功的汇总通知由后端经既有通知通道推送，
- * 本组件只在成功面板提示去消息中心回看（不重复造通知）。
+ * 组件挂载即读提供商目录并**尝试恢复在途批次**（刷新页面 / 离开路由再回来不会丢掉正在
+ * 取数 / 待确认的批次，这是 `GET /batches` 的用途，§2.12.3；离开路由**不取消**在途批次）。
+ * 提交成功不再留在成功面板（#852）：记录一次跨路由结果快照（`stores/dataImport`）后
+ * `router.push('/data')`，由数据浏览页以常驻行内文本呈现——写操作成功不弹 toast
+ * （ADR 0080 决策 4），汇总通知仍由后端经既有通知通道推送，本组件不重复造通知。
+ * 取消 / 失败的原因留在本页面板上可回看（#852 AC）。
+ *
+ * 唯一使用的 Pinia store 是跨路由结果快照（`stores/dataImport`）：向导与数据页是两个
+ * 路由、各自卸载 / 挂载，结果不能只活在组件里。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
@@ -50,6 +57,7 @@ import {
   scopeDescription,
   scopeKindLabel,
 } from '@/composables/importWizard'
+import { useDataImportStore } from '@/stores/dataImport'
 import type {
   CreateImportBatchRequest,
   ImportBatchDetailResponse,
@@ -58,6 +66,7 @@ import type {
   ImportPreview,
   ImportSummaryCounts,
 } from '@/types/dataImport'
+import { DATA_PROVIDER_STATUS_META } from '@/types/dataProvider'
 import type { ProviderView } from '@/types/dataProvider'
 
 /** 步骤定义：与 issue #823 的分步一一对应（预览是第 6 步，提交/取消在第 6 步决定） */
@@ -83,7 +92,9 @@ const POLL_MAX_CONSECUTIVE_FAILURES = 5
  * 向导阶段（单一状态机，渲染分支据此切换）：
  * - `form` 步骤表单；`creating` 创建请求在途；`polling` 取数中（轮询）；
  * - `preview` 预览已就绪（第 6 步）；`submitting` 提交请求 / 批次 committing；
- * - `committed` / `cancelled` / `failed` 终态面板；`unconfirmed` 提交结果未确认（核对中）。
+ * - `cancelled` / `failed` 终态面板；`unconfirmed` 提交结果未确认（核对中）。
+ *
+ * 提交成功没有终态（#852）：记录跨路由结果后直接回数据浏览页，成功面板已删除。
  */
 type Phase =
   | 'form'
@@ -91,13 +102,16 @@ type Phase =
   | 'polling'
   | 'preview'
   | 'submitting'
-  | 'committed'
   | 'cancelled'
   | 'failed'
   | 'unconfirmed'
 
 /** label↔input 配对走 `useFieldId`（#233）：同页多实例 / 未来多提供商不会撞 id */
 const fieldId = useFieldId()
+
+/** 提交成功后回数据浏览页（#852）：结果经 store 跨路由承载，不在本页留成功面板 */
+const router = useRouter()
+const importStore = useDataImportStore()
 
 // ---- 提供商目录 ----
 const providersLoading = ref(true)
@@ -109,8 +123,8 @@ const selectedProviderId = ref('')
 const selectedProvider = computed<ProviderView | null>(
   () => providers.value.find(item => item.id === selectedProviderId.value) ?? null,
 )
-// #851：状态改为服务端事实 `status`（configured / unconfigured / corrupt）；此处只做
-// 「已配置才可继续」的最小适配，三档在向导里的完整呈现属 #852。
+// #851：状态是服务端事实（configured / unconfigured / corrupt）；#852 三档在向导内完整呈现，
+// 但「下一步」仍只认 configured——corrupt 与 unconfigured 都不可继续（服务端 409 兜底）。
 const providerConfigured = computed<boolean>(() => selectedProvider.value?.status === 'configured')
 const providerProductClasses = computed<string[]>(
   () => selectedProvider.value?.product_classes ?? [],
@@ -147,8 +161,6 @@ const pollError = ref('')
 const reconcilingCommit = ref(false)
 /** 提交「结果未确认」时的说明（面板文案） */
 const unconfirmedText = ref('')
-/** 最近一次提交成功响应里的 summary（面板展示用；batch.summary 可能尚未回读） */
-const lastCommitSummary = ref<ImportSummaryCounts | null>(null)
 
 const requestError = ref<{ text: string; hint: string } | null>(null)
 /** 创建批次「结果未知」（超时 / 网络中断）：批次可能已创建，给「检查在途批次」入口 */
@@ -228,11 +240,6 @@ const failureAdvice = computed(() => {
   return failure === null || failure === undefined ? null : importFailureAdvice(failure.code)
 })
 
-/** 已提交面板展示的四个计数：优先响应 summary，其次回读的批次 summary */
-const committedSummary = computed<ImportSummaryCounts | null>(
-  () => lastCommitSummary.value ?? batch.value?.summary ?? null,
-)
-
 /** 批次仍在途时禁止「重新开始」（否则会把在途批次留在后台没人管） */
 const canRestart = computed<boolean>(() => !isInFlightStatus(displayStatus.value))
 
@@ -295,6 +302,41 @@ async function loadProviders(): Promise<void> {
 
 // ---- 批次状态应用 / 轮询 ----
 
+/**
+ * 提交成功后离开向导（#852）：成功面板已删除，改为记录跨路由结果并回数据浏览页。
+ *
+ * `disposed` 为真（组件已卸载）时不导航；`router.push` 的导航失败由 Vue Router 以
+ * navigation failure 返回而不 reject，`void` 调用不会产生未处理的 rejection。
+ */
+async function navigateAfterCommit(): Promise<void> {
+  if (disposed) return
+  await router.push('/data')
+}
+
+/** 提供商 id → 目录里的展示名（目录没给就留空，不编造名字） */
+function providerDisplayName(providerId: string): string {
+  return providers.value.find(item => item.id === providerId)?.name ?? ''
+}
+
+/**
+ * 把服务端已提交批次的汇总写进跨路由结果；summary 缺失时只导航，不编造零计数。
+ *
+ * 提供商名按**批次自己的 provider** 从目录解析——恢复的批次与当前选中项可能不是同一个，
+ * 多提供商接入后不能拿选中项冒充；目录里找不到名字时留空，结果行会省掉「提供商」段。
+ */
+function recordCommitted(
+  batchId: number,
+  providerId: string,
+  summary: ImportSummaryCounts | null,
+): void {
+  if (summary === null) return
+  importStore.recordCommitted({
+    batchId,
+    providerName: providerDisplayName(providerId),
+    summary,
+  })
+}
+
 /** 把详情响应应用到向导状态：终态面板，其余按状态继续轮询（唯一的状态收敛点） */
 function applyBatchDetail(detail: ImportBatchDetailResponse): void {
   clearPollTimer()
@@ -321,7 +363,10 @@ function applyBatchDetail(detail: ImportBatchDetailResponse): void {
       unconfirmedText.value = ''
       notice.value = '核对结果：批次已提交（提交请求当时未确认，现已核对为成功）。'
     }
-    phase.value = 'committed'
+    // #852：成功不再是本页终态——记录结果后回数据浏览页（常驻行内文本呈现，不弹 toast）。
+    // applyBatchDetail 是同步函数（被 pollBatch 调用），导航用 void 调用避免未处理 rejection。
+    recordCommitted(detail.batch.batch_id, detail.batch.provider, detail.batch.summary)
+    void navigateAfterCommit()
     return
   }
   if (status === 'discarded' || status === 'abandoned') {
@@ -533,12 +578,10 @@ async function submit(): Promise<void> {
     const result = await dataImportApi.commitBatch(id, {
       market_version: current.market_version,
     })
-    lastCommitSummary.value = result.summary
-    if (batch.value !== null) {
-      batch.value = { ...batch.value, status: 'committed', summary: result.summary }
-    }
+    // #852：提交成功不展示成功面板——结果写进跨路由 store，紧接着回数据浏览页由结果行呈现。
+    // summary 为 null 是服务端未回读计数的罕见形态：不编造零计数，只导航（明细看消息中心）。
+    recordCommitted(id, selectedProvider.value?.id ?? '', result.summary)
     preview.value = null
-    phase.value = 'committed'
   } catch (error: unknown) {
     const info = commitErrorInfo(error)
     if (info.kind === 'busy') {
@@ -565,7 +608,10 @@ async function submit(): Promise<void> {
     }
     phase.value = 'preview'
     requestError.value = { text: info.text, hint: info.hint }
+    // 失败分支停在本页（可改参数重试 / 取消）；只有成功路径才导航离开
+    return
   }
+  await navigateAfterCommit()
 }
 
 function openCancelDialog(): void {
@@ -622,7 +668,6 @@ function backToForm(keepSelections: boolean): void {
   resumeNotice.value = ''
   unconfirmedText.value = ''
   reconcilingCommit.value = false
-  lastCommitSummary.value = null
   discardedRows.value = null
   phase.value = 'form'
   step.value = 1
@@ -649,9 +694,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="ds-card import-wizard" data-test="import-wizard">
-    <h2 class="ds-card__title">从第三方导入合约</h2>
-    <p class="ds-card__desc">
+  <!-- 整页内容容器（#852）：向导已是一整页，组件不再自带卡片外壳与标题（页头有唯一 h1） -->
+  <section class="import-wizard" data-test="import-wizard">
+    <p class="import-wizard__lead">
       从数据提供商拉取合约元数据，<strong>先预览、确认后才写库</strong>。
       这是应急 / 补历史 / 修库手段，不是采集通道——主力合约来源仍是 CTP。
       <strong>取消只清理暂存数据，不会改动数据库。</strong>
@@ -822,7 +867,7 @@ onBeforeUnmount(() => {
               v-if="failureAdvice?.reconfigurable"
               class="ds-alert__desc"
               data-test="import-failed-reconfigure"
-            >先修正上方「数据提供商凭据」区块的配置，再回到这里重新取数。</div>
+            >先修正「数据提供商凭据」页的配置，再回到这里重新取数。</div>
           </div>
         </div>
         <dl class="import-wizard__facts">
@@ -861,54 +906,6 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ---------- 终态：已提交 ---------- -->
-      <div
-        v-else-if="phase === 'committed'"
-        class="import-wizard__panel"
-        data-test="import-committed"
-      >
-        <div class="ds-alert ds-alert--success" role="status">
-          <span class="ds-alert__icon"><Icon name="check" :size="16" /></span>
-          <div>
-            <div class="ds-alert__title">已提交：暂存已应用到合约表</div>
-            <div class="ds-alert__desc">
-              汇总通知已经推送到<strong>消息中心</strong>（右侧顶栏铃铛），其中包含各计数与拒绝原因分类，
-              可事后回看这次导入做了什么。
-            </div>
-          </div>
-        </div>
-        <ul v-if="committedSummary" class="import-wizard__result" aria-label="本次导入结果">
-          <li class="import-wizard__result-item" data-test="import-result-insert">
-            <span class="import-wizard__result-label">新增</span>
-            <span class="import-wizard__result-value">{{ committedSummary.insert }}</span>
-            <span class="import-wizard__result-unit">行</span>
-          </li>
-          <li class="import-wizard__result-item" data-test="import-result-fill">
-            <span class="import-wizard__result-label">可补</span>
-            <span class="import-wizard__result-value">{{ committedSummary.fill }}</span>
-            <span class="import-wizard__result-unit">行</span>
-          </li>
-          <li class="import-wizard__result-item" data-test="import-result-unchanged">
-            <span class="import-wizard__result-label">无变化</span>
-            <span class="import-wizard__result-value">{{ committedSummary.unchanged }}</span>
-            <span class="import-wizard__result-unit">行</span>
-          </li>
-          <li class="import-wizard__result-item" data-test="import-result-reject">
-            <span class="import-wizard__result-label">拒绝</span>
-            <span class="import-wizard__result-value">{{ committedSummary.reject }}</span>
-            <span class="import-wizard__result-unit">行</span>
-          </li>
-        </ul>
-        <div class="import-wizard__panel-actions">
-          <button
-            class="ds-btn ds-btn--primary ds-btn--sm"
-            type="button"
-            data-test="import-restart"
-            @click="backToForm(true)"
-          >再导入一次</button>
-        </div>
-      </div>
-
       <!-- ---------- 终态：已取消（数据库保持原样） ---------- -->
       <div
         v-else-if="phase === 'cancelled'"
@@ -935,36 +932,43 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- ---------- 表单 / 预览：步骤条 + 步骤体 + 导航 ---------- -->
+      <!-- ---------- 表单 / 预览：步骤条 + 步骤体 + 导航（#852 整页形态） ---------- -->
       <template v-else>
-        <ol v-if="stepsVisible" class="import-wizard__steps" aria-label="导入向导步骤">
-          <li
-            v-for="item in WIZARD_STEPS"
-            :key="item.index"
-            class="import-wizard__step"
-            :class="{
-              'import-wizard__step--active': step === item.index,
-              'import-wizard__step--done': step > item.index,
-            }"
-            :aria-current="step === item.index ? 'step' : undefined"
-          >
-            <button
-              class="import-wizard__step-btn"
-              type="button"
-              :disabled="phase !== 'form' || item.index >= step"
-              :data-test="`import-step-${item.index}`"
-              @click="goToStep(item.index)"
-            >
-              <span class="import-wizard__step-index" aria-hidden="true">
-                <Icon v-if="step > item.index" name="check" :size="12" />
-                <template v-else>{{ item.index }}</template>
-              </span>
-              <span class="import-wizard__step-title">{{ item.title }}</span>
-            </button>
-          </li>
-        </ol>
+        <!-- 手机（<768）：顶部「第 N / 6 步」；桌面/平板由左侧竖向步骤条承载进度 -->
+        <header class="import-wizard__mobile-head" data-test="import-mobile-progress">
+          第 {{ step }} / {{ TOTAL_STEPS }} 步
+        </header>
+        <div v-if="stepsVisible" class="import-wizard__layout">
+          <nav class="import-wizard__rail" aria-label="导入向导步骤">
+            <ol class="import-wizard__steps">
+              <li
+                v-for="item in WIZARD_STEPS"
+                :key="item.index"
+                class="import-wizard__step"
+                :class="{
+                  'import-wizard__step--active': step === item.index,
+                  'import-wizard__step--done': step > item.index,
+                }"
+                :aria-current="step === item.index ? 'step' : undefined"
+              >
+                <button
+                  class="import-wizard__step-btn"
+                  type="button"
+                  :disabled="phase !== 'form' || item.index >= step"
+                  :data-test="`import-step-${item.index}`"
+                  @click="goToStep(item.index)"
+                >
+                  <span class="import-wizard__step-index" aria-hidden="true">
+                    <Icon v-if="step > item.index" name="check" :size="12" />
+                    <template v-else>{{ item.index }}</template>
+                  </span>
+                  <span class="import-wizard__step-title">{{ item.title }}</span>
+                </button>
+              </li>
+            </ol>
+          </nav>
 
-        <div class="import-wizard__body">
+          <div class="import-wizard__main">
           <p
             v-if="requestError"
             class="ds-alert ds-alert--danger import-wizard__error"
@@ -989,7 +993,7 @@ onBeforeUnmount(() => {
           <!-- 第 1 步：提供商 -->
           <section v-if="step === 1" class="import-wizard__section" data-test="import-panel-provider">
             <p class="import-wizard__section-lead">
-              选择数据提供商。凭据由上方「数据提供商凭据」区块维护；未配置时导入会被服务端拒绝。
+              选择数据提供商。凭据由「数据提供商凭据」页维护；未配置时导入会被服务端拒绝。
             </p>
             <ul class="import-wizard__options" role="radiogroup" aria-label="数据提供商">
               <li v-for="item in providers" :key="item.id" class="import-wizard__option-item">
@@ -1011,22 +1015,45 @@ onBeforeUnmount(() => {
                       <span class="ds-tag">{{ item.id }}</span>
                       <span
                         class="ds-tag"
-                        :class="item.status === 'configured' ? 'ds-tag--success' : 'ds-tag--warning'"
+                        :class="`ds-tag--${DATA_PROVIDER_STATUS_META[item.status].tone}`"
                         :data-test="`import-provider-state-${item.id}`"
-                      >{{ item.status === 'configured' ? '已配置' : '未配置' }}</span>
+                      >{{ DATA_PROVIDER_STATUS_META[item.status].text }}</span>
                       <span v-if="item.sdk_version" class="ds-tag">SDK {{ item.sdk_version }}</span>
                     </span>
                     <span class="import-wizard__option-desc">
                       {{ item.status === 'configured'
                         ? '凭据已就绪，可以继续选择品类。'
-                        : '凭据未配置：需要先填终端地址与访问令牌。' }}
+                        : item.status === 'corrupt'
+                          ? '配置损坏：配置文件无法解析，需先到「数据提供商凭据」页修复（原因见那里）。'
+                          : '凭据未配置：需要先填终端地址与访问令牌。' }}
                     </span>
                   </span>
                 </label>
               </li>
             </ul>
+            <!-- 配置损坏：展示服务端保留的 config_error 原文（#851 已把它投影到目录里），
+                 并明确「未修复时服务端必拒」这一确定失败语义，避免用户反复点取数 -->
             <div
-              v-if="selectedProvider && !providerConfigured"
+              v-if="selectedProvider && selectedProvider.status === 'corrupt'"
+              class="ds-alert ds-alert--danger import-wizard__inline-alert"
+              data-test="import-provider-corrupt"
+            >
+              <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
+              <div>
+                <div class="ds-alert__title">提供商配置损坏</div>
+                <div class="ds-alert__desc">
+                  配置文件无法解析：<code
+                    class="import-wizard__code"
+                    data-test="import-provider-corrupt-reason"
+                  >{{ selectedProvider.config_error }}</code>
+                  去「数据提供商凭据」页展开该行查看原因并修复，然后回到这里刷新。
+                  未修复时发起取数会被服务端拒绝（<code class="import-wizard__code">provider_not_configured</code>），
+                  不会产生任何数据改动。
+                </div>
+              </div>
+            </div>
+            <div
+              v-else-if="selectedProvider && !providerConfigured"
               class="ds-alert ds-alert--warning import-wizard__inline-alert"
               data-test="import-provider-unconfigured"
             >
@@ -1034,7 +1061,7 @@ onBeforeUnmount(() => {
               <div>
                 <div class="ds-alert__title">先配置提供商凭据</div>
                 <div class="ds-alert__desc">
-                  在上方「数据提供商凭据」区块填写终端地址与访问令牌并保存，然后回到这里继续。
+                  在「数据提供商凭据」页填写终端地址与访问令牌并保存，然后回到这里继续。
                   未配置时发起取数会被服务端拒绝（<code class="import-wizard__code">provider_not_configured</code>），
                   不会产生任何数据改动。
                 </div>
@@ -1254,9 +1281,10 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </section>
+          </div>
         </div>
 
-        <div class="import-wizard__nav">
+        <footer class="import-wizard__footer">
           <span class="import-wizard__nav-progress">第 {{ step }} / {{ TOTAL_STEPS }} 步</span>
           <div class="import-wizard__nav-actions">
             <button
@@ -1298,7 +1326,7 @@ onBeforeUnmount(() => {
               >提交导入（写入合约表）</button>
             </template>
           </div>
-        </div>
+        </footer>
       </template>
     </template>
 
@@ -1341,7 +1369,21 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 卡片内部布局：所有颜色 / 间距 / 圆角走 design tokens（stylelint dz/token-literal） */
+/* 整页内容容器（#852）：向导不再自带卡片外壳与标题，页头 / 二级导航由 DataImportView 提供。
+   所有颜色 / 间距 / 圆角走 design tokens（stylelint dz/token-literal）。 */
+.import-wizard {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.import-wizard__lead {
+  margin: 0 0 var(--spacer-16);
+  color: var(--text-secondary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
 .import-wizard__status {
   padding: var(--spacer-16) 0;
   color: var(--text-tertiary);
@@ -1372,19 +1414,31 @@ onBeforeUnmount(() => {
   align-self: flex-start;
 }
 
-/* ---------- 步骤条 ---------- */
+/* ---------- 整页两栏（#852）：左侧竖向步骤条 + 右侧步骤体 ---------- */
+
+/* 手机顶部的「第 N / 6 步」只在手机档显示（桌面/平板由左侧步骤条承载进度） */
+.import-wizard__mobile-head {
+  display: none;
+}
+
+.import-wizard__layout {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  align-items: start;
+  gap: var(--spacer-24);
+}
+
 .import-wizard__steps {
   display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacer-4);
-  margin: var(--spacer-20) 0 0;
+  flex-direction: column;
+  gap: var(--spacer-2);
+  margin: 0;
   padding: 0;
   list-style: none;
 }
 
 .import-wizard__step {
-  flex: 1 1 0;
-  min-width: 120px;
+  min-width: 0;
 }
 
 .import-wizard__step-btn {
@@ -1395,7 +1449,8 @@ onBeforeUnmount(() => {
   padding: var(--spacer-8) var(--spacer-12);
   background: transparent;
   border: 0;
-  border-bottom: 2px solid var(--border-neutral-l1);
+  /* 竖向步骤条用左侧描边表达进度（active = 品牌色，done = 成功色 + check 图标） */
+  border-left: 2px solid var(--border-neutral-l1);
   color: var(--text-tertiary);
   font: inherit;
   font-size: var(--body-sm-font-size);
@@ -1424,7 +1479,7 @@ onBeforeUnmount(() => {
 }
 
 .import-wizard__step--active .import-wizard__step-btn {
-  border-bottom-color: var(--border-brand);
+  border-left-color: var(--border-brand);
   color: var(--text-default);
   font-weight: var(--font-weight-medium);
 }
@@ -1435,7 +1490,7 @@ onBeforeUnmount(() => {
 }
 
 .import-wizard__step--done .import-wizard__step-btn {
-  border-bottom-color: var(--status-success-default);
+  border-left-color: var(--status-success-default);
   color: var(--text-secondary);
 }
 
@@ -1445,8 +1500,8 @@ onBeforeUnmount(() => {
 }
 
 /* ---------- 步骤体 ---------- */
-.import-wizard__body {
-  margin-top: var(--spacer-16);
+.import-wizard__main {
+  min-width: 0;
 }
 
 .import-wizard__section-lead {
@@ -1617,8 +1672,8 @@ onBeforeUnmount(() => {
   font-family: var(--code-terminal-font-family);
 }
 
-/* ---------- 导航 ---------- */
-.import-wizard__nav {
+/* ---------- 导航（桌面/平板：正文下方的页脚；手机：固定底栏，见文末 @media） ---------- */
+.import-wizard__footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1706,46 +1761,6 @@ onBeforeUnmount(() => {
   gap: var(--spacer-8);
 }
 
-/* ---------- 提交结果计数 ---------- */
-.import-wizard__result {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--spacer-16);
-  margin: 0;
-  padding: var(--spacer-12) var(--spacer-16);
-  background: var(--bg-base-secondary);
-  border: 1px solid var(--border-neutral-l1);
-  border-radius: var(--radius-8);
-  list-style: none;
-}
-
-.import-wizard__result-item {
-  display: flex;
-  align-items: baseline;
-  gap: var(--spacer-4);
-}
-
-.import-wizard__result-label {
-  color: var(--text-tertiary);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-}
-
-.import-wizard__result-value {
-  color: var(--text-default);
-  font-family: var(--font-family-metric);
-  font-size: var(--heading-lg-font-size);
-  line-height: var(--heading-lg-line-height);
-  font-weight: var(--heading-lg-font-weight);
-  font-variant-numeric: tabular-nums;
-}
-
-.import-wizard__result-unit {
-  color: var(--text-tertiary);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-}
-
 .import-wizard__dialog-text {
   margin: 0 0 var(--spacer-8);
   color: var(--text-default);
@@ -1753,20 +1768,69 @@ onBeforeUnmount(() => {
   line-height: var(--body-md-line-height);
 }
 
-@media (max-width: 768px) {
+/* 平板（md–lg）：同一套竖向步骤条，只把步骤条收窄、正文 gap 收窄——不隐藏步骤条 */
+@media (min-width: 768px) and (max-width: 1023.98px) {
+  .import-wizard__layout {
+    grid-template-columns: 160px minmax(0, 1fr);
+    gap: var(--spacer-16);
+  }
+}
+
+/* 手机（<md）：顶部「第 N / 6 步」+ 底部固定主按钮；左侧步骤条整体隐藏（不做横向步骤条） */
+@media (max-width: 767.98px) {
+  .import-wizard__mobile-head {
+    display: block;
+    margin-bottom: var(--spacer-8);
+    color: var(--text-tertiary);
+    font-size: var(--body-sm-font-size);
+    line-height: var(--body-sm-line-height);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .import-wizard__rail {
+    display: none;
+  }
+
+  .import-wizard__layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--spacer-12);
+  }
+
   .import-wizard__options {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  /* 窄屏收起步骤标题的**视觉**占位，但保留可访问名：序号 span 是 aria-hidden，
-     display:none 会让步骤按钮没有任何可访问名称（键盘 / 读屏用户只听到「按钮」）。 */
-  .import-wizard__step-title {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
+  /* 固定底栏会盖住页面末尾内容：给根容器留出「底栏高度 + 安全区」的底部内边距 */
+  .import-wizard {
+    padding-bottom: calc(var(--spacer-64) + var(--spacer-40) + env(safe-area-inset-bottom, 0px));
+  }
+
+  .import-wizard__footer {
+    position: fixed;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 20;
+    margin-top: 0;
+    padding: var(--spacer-12) var(--spacer-16);
+    padding-bottom: calc(var(--spacer-12) + env(safe-area-inset-bottom, 0px));
+    background: var(--bg-base-default);
+    border-top: 1px solid var(--border-neutral-l1);
+  }
+
+  /* 顶部已有「第 N / 6 步」，底栏不再重复进度文案 */
+  .import-wizard__nav-progress {
+    display: none;
+  }
+
+  .import-wizard__nav-actions {
+    flex: 1;
+    flex-wrap: wrap;
+  }
+
+  /* 主按钮占满剩余宽度（拇指可达），「上一步 / 取消导入」保持自然宽度 */
+  .import-wizard__nav-actions > .ds-btn--primary {
+    flex: 1;
   }
 }
 </style>
