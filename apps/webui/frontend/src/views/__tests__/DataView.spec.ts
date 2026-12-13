@@ -153,7 +153,6 @@ const TABLES = [INSTRUMENTS, SESSIONS]
 /** 契约默认页大小（与 api/dataBrowser 的 DATA_BROWSER_PAGE_SIZE 一致） */
 const PAGE_SIZE = 200
 
-
 /** 安装默认 mock：instruments 有 1000 行、trading_sessions 有 10 行 */
 function stubRowsByTable(): void {
   vi.mocked(dataBrowserApi.rows).mockImplementation(async ({ table, offset = 0, limit = PAGE_SIZE }) => {
