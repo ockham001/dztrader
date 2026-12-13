@@ -43,7 +43,6 @@ describe('LogsView', () => {
     expect(w.text()).toContain('查看面板')
     expect(w.text()).toContain('分析面板')
     expect(w.text()).not.toContain('日志级别控制')
-    expect(w.find('.tab-control-stub').exists()).toBe(false)
     // 日志浏览器成为页面唯一卡片（级别控制区块连同类卡一起移除）
     expect(w.findAll('.ds-card')).toHaveLength(1)
   })

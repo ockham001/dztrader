@@ -8,17 +8,32 @@ import { formatBytes } from '@/composables/format'
 import { useFieldId } from '@/composables/useFieldId'
 import { useSettingsStore } from '@/stores/settings'
 import { useToastStore } from '@/stores/toast'
+import { useAuthStore } from '@/stores/auth'
 import LogLevelControlTab from '@/components/logs/LogLevelControlTab.vue'
 
 const store = useSettingsStore()
 const toast = useToastStore()
+const auth = useAuthStore()
 
 // label↔控件配对（#233）：id 按组件实例前缀生成，避免同页多实例撞 id
 const fieldId = useFieldId()
 
-const tab = ref<'event' | 'webui' | 'master' | 'log'>('event')
+type SettingsTab = 'event' | 'webui' | 'master' | 'log'
+
+/**
+ * #847：系统设置对已登录用户开放（非管理员需要看到只读的「日志」页签，而不是被路由守卫
+ * 静默重定向）。事件通道 / WebUI / 主进程是管理员配置面，非管理员不渲染；角色在会话中
+ * 变化（admin → 普通用户）时回落到「日志」，避免继续停在无权访问的页签上。
+ */
+const tab = ref<SettingsTab>(auth.isAdmin ? 'event' : 'log')
+
+watch(() => auth.isAdmin, (isAdmin) => {
+  if (!isAdmin && tab.value !== 'log') tab.value = 'log'
+})
 
 onMounted(() => {
+  // 两个 GET 端点服务端仅 admin（settings_controller.cpp），非管理员不发必然 403 的请求
+  if (!auth.isAdmin) return
   store.loadMaster()
   store.loadWebui()
 })
@@ -149,9 +164,9 @@ async function saveWebui(): Promise<void> {
     </div>
 
     <div class="ds-tabs settings-view__tabs">
-      <button class="ds-tab" :class="{ 'is-active': tab === 'event' }" type="button" @click="tab = 'event'">事件通道</button>
-      <button class="ds-tab" :class="{ 'is-active': tab === 'webui' }" type="button" @click="tab = 'webui'">WebUI</button>
-      <button class="ds-tab" :class="{ 'is-active': tab === 'master' }" type="button" @click="tab = 'master'">主进程</button>
+      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'event' }" type="button" @click="tab = 'event'">事件通道</button>
+      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'webui' }" type="button" @click="tab = 'webui'">WebUI</button>
+      <button v-if="auth.isAdmin" class="ds-tab" :class="{ 'is-active': tab === 'master' }" type="button" @click="tab = 'master'">主进程</button>
       <button class="ds-tab" :class="{ 'is-active': tab === 'log' }" type="button" @click="tab = 'log'">日志</button>
     </div>
 

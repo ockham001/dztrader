@@ -179,7 +179,7 @@ async function handleFlush(proc: LogProcess): Promise<void> {
   border-radius: var(--radius-12);
 }
 
-/* #346：原模板静态 style 属性的列宽/空态/勾选行高归位。 */
+/* #346：原模板静态 style 属性的列宽/空态归位。 */
 .log-control__col-type {
   width: 100px;
 }
@@ -235,11 +235,4 @@ async function handleFlush(proc: LogProcess): Promise<void> {
   height: var(--icon-size-12);
 }
 
-/* Responsive */
-@media (max-width: 767.98px) {
-  .log-control__toolbar {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-}
 </style>

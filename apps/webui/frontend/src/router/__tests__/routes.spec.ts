@@ -81,6 +81,18 @@ describe('路由 navItems 的 wip 标记（#207 C4）', () => {
     // 侧栏不再有「结算」导航项（路由派生，删除路由即消失）
     expect(navItems.some(n => n.label === '结算')).toBe(false)
   })
+
+  // #847 AC5：非管理员要能看到只读的「日志」页签——/settings 不能继续是 admin-only 路由，
+  // 否则该页签与只读提示在生产里永远不可达（事件通道 / WebUI / 主进程由页面内按角色隐藏）。
+  it('/settings 对已登录用户开放，且导航项不对非管理员隐藏（#847）', () => {
+    const route = appRoutes.find(r => r.path === '/settings')
+    expect(route).toBeTruthy()
+    expect(route!.meta?.requiresAdmin).toBeUndefined()
+
+    const nav = navItems.find(n => n.route === '/settings')
+    expect(nav, 'navItems 缺少 /settings').toBeTruthy()
+    expect(nav!.adminOnly).toBeUndefined()
+  })
 })
 
 // ===== #846：数据管理拆成三块整页，子页不进一级导航（ADR 0083）=====

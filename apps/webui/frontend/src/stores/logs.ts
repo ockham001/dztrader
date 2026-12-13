@@ -10,7 +10,7 @@ import type {
 } from '@/types/api'
 
 // 进程控制 pending 迁移 usePending（设计 §5.3，契约 webui-ws §5）：
-// - key: logs:{name}:set_level（按进程名，行级按钮独立 spin）
+// - key: logs:{name}:set_level（按进程名，行内控件禁用 + 独立「设置中…」等待态）
 // - minPendingMs: 300 防闪烁
 // - set_level: RTN 驱动 --SET 后 pending，以对应实例的 log_config 推送
 //   （applyLogConfig resolve）清除；HTTP ok=false 无 RTN 会来，立即 fail
@@ -315,7 +315,7 @@ export const useLogsStore = defineStore('logs', () => {
   }
 
   function isProcessPending(name: string): boolean {
-    // flush 不设 pending（契约 log）；仅 set_level 挂起时视为 pending（行级按钮 spin/禁用）
+    // flush 不设 pending（契约 log）；仅 set_level 挂起时视为 pending（行内控件禁用 + 等待态）
     return !!pending[`logs:${name}:set_level`]
   }
 
