@@ -372,6 +372,8 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
     const w = mount(LogViewerTab, { global: { stubs } })
 
     expect(w.find('[data-test="log-filter-toggle"]').exists()).toBe(false)
+    // chips 只在窄屏出现：桌面渲染出 chips 说明两处断点判断漂移了
+    expect(w.find('[data-test="log-filter-chips"]').exists()).toBe(false)
     expect(w.findAll('.stub-dropdown')).toHaveLength(1)
     expect(w.find('input[placeholder="关键字搜索..."]').exists()).toBe(true)
 
@@ -389,6 +391,8 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
 
     expect(toggle.exists()).toBe(true)
     expect(toggle.attributes('aria-expanded')).toBe('false')
+    // 收起态面板不在 DOM 里，aria-controls 不得悬空指向不存在的 id
+    expect(toggle.attributes('aria-controls')).toBeUndefined()
     // 默认级别 info 也是生效条件：logger + 级别 + 关键字 = 3
     expect(w.find('[data-test="log-filter-count"]').text()).toBe('3')
     // 收起态不渲染展开的控件（不占可视区）
@@ -442,6 +446,7 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
     const w = mount(LogViewerTab, { global: { stubs: filterStubs } })
     await w.find('[data-test="log-filter-toggle"]').trigger('click')
     expect(w.find('[data-test="log-filter-toggle"]').attributes('aria-expanded')).toBe('true')
+    expect(w.find('[data-test="log-filter-toggle"]').attributes('aria-controls')).toBe('log-filter-panel')
 
     const panel = w.find('[data-test="log-filter-panel"]')
     expect(panel.exists()).toBe(true)
@@ -494,24 +499,26 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
     store.selectedFile = '/logs/a.log'
     const loadSpy = vi.spyOn(store, 'loadContent').mockResolvedValue()
 
-    // 1. 文件有 42 行、默认级别筛选下 0 行 → 是筛选过窄
+    // 1. 文件有 42 行、默认级别筛选下 0 行 → 是筛选过窄（并给出该文件总行数）
     store.stats = { by_level: {}, total: 42, timespan: '' }
+    store.statsFile = '/logs/a.log'
     let w = mount(LogViewerTab, { global: { stubs } })
     let empty = w.find('[data-test="log-viewer-empty"]')
     expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
     expect(empty.text()).toContain('该文件共 42 行')
     w.unmount()
 
-    // 2. 文件本身为空（未筛选总行数 0）→ 不把空态归咎于筛选
+    // 2. 文件本身为空（未筛选统计 0）→ 不把空态归咎于筛选，也不给「清除筛选」入口
     store.stats = { by_level: {}, total: 0, timespan: '' }
     w = mount(LogViewerTab, { global: { stubs } })
     empty = w.find('[data-test="log-viewer-empty"]')
     expect(empty.text()).toContain('该文件暂无日志内容')
-    expect(empty.text()).not.toContain('筛选过窄')
+    expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选条件')).toBeUndefined()
     w.unmount()
 
     // 3. 统计未加载且筛选生效 → 仍给筛选口径 + 一键清除
     store.stats = null
+    store.statsFile = ''
     w = mount(LogViewerTab, { global: { stubs } })
     empty = w.find('[data-test="log-viewer-empty"]')
     expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
@@ -531,10 +538,41 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
     w.unmount()
   })
 
+  it('文件有字节但统计为 0（纯未解析格式日志）时仍归因于筛选', () => {
+    // stats 只数可解析行；未解析格式（策略日志）在级别筛选下被丢弃，文件并非空
+    const store = useLogsStore()
+    store.selectedFile = '/logs/strategy.log'
+    store.files = [
+      { name: 'strategy.log', logger: 'stg_ma', size: 2048, mtime: '', path: '/logs/strategy.log' },
+    ]
+    store.stats = { by_level: {}, total: 0, timespan: '' }
+    store.statsFile = '/logs/strategy.log'
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选条件')).toBeTruthy()
+    w.unmount()
+  })
+
+  it('统计属于别的文件时不拿它下结论（切文件竞态）', () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/b.log'
+    store.stats = { by_level: {}, total: 99, timespan: '' }
+    store.statsFile = '/logs/a.log'
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    expect(empty.text()).not.toContain('该文件共 99 行')
+    w.unmount()
+  })
+
   it('复制当前筛选结果为制表符分隔文本（复用 tsvText + clipboard）', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     installClipboardStub({ writeText })
     const store = useLogsStore()
+    const toast = useToastStore()
     store.selectedFile = '/logs/a.log'
     store.lines = [
       mkLine({ n: 1, level: 'error', logger: 'dzweb', msg: 'boom\ttab' }),
@@ -551,6 +589,8 @@ describe('窄屏筛选收起与复制结果（#853）', () => {
       + '1\t2026-12-13T10:00:00.000000000+08:00\terror\tdzweb\tboom tab\r\n'
       + '2\t\t\t\tgarbage line',
     )
+    // 成功不弹 toast（契约 rest §4 / ADR 0080 决策 4：纯操作回执）
+    expect(toast.items).toHaveLength(0)
 
     w.unmount()
   })

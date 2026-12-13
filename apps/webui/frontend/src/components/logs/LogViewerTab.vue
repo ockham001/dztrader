@@ -25,8 +25,9 @@ const toast = useToastStore()
 const scroller = ref<RecycleScrollerExposed | null>(null)
 
 // #853：窄屏（<768）把四个筛选条件收进一个「筛选」按钮。
-// 行为分支（按钮 vs 展开的筛选控件）读 useBreakpoint 的 md 档；布局重排（侧栏筛选隐藏、
-// chips 一行）走 CSS @media 767.98px——两者对同一宽度给同一判断，不新增断点。
+// 行为分支（按钮 vs 展开的筛选控件）读 useBreakpoint 的 md 档；布局重排（侧栏的
+// logger / 日期控件隐藏）走 `views/LogsView.vue` 的 CSS @media 767.98px——两者对同一宽度
+// 给同一判断，不新增断点。chips 一行与触摸目标由本组件样式 / 全局触摸规则承担。
 const { isMobile } = useBreakpoint()
 
 /** 实时开关被禁用的原因（#207 C2）：只在「选中文件是 WebUI 自身日志」时成立。
@@ -213,7 +214,7 @@ async function handleLevelChange(value: string | number): Promise<void> {
   await applyLevelFilter(String(value))
 }
 
-// 过滤输入回车或防抖 300ms 后才发请求（契约 rest §4：保护 dzweb 单线程 IO）
+// 过滤输入按契约 rest §4 防抖 300ms 后才发请求（保护 dzweb 单线程 IO）
 let keywordTimer: ReturnType<typeof setTimeout> | null = null
 function handleKeywordInput(event: Event): void {
   const value = (event.target as HTMLInputElement).value
@@ -224,14 +225,31 @@ function handleKeywordInput(event: Event): void {
   }, 300)
 }
 
+/** 选中文件在文件列表里的字节数（不在列表里 = null）：文件空态的**主判据**。
+ *  `stats` 只数可解析行，纯未解析格式（策略日志）会得到 0，不能据它断言文件为空。 */
+const selectedFileSize = computed<number | null>(() => {
+  const file = store.files.find(item => item.path === store.selectedFile)
+  return file ? file.size : null
+})
+
+/** 只信任**属于当前文件**的统计（切文件到新统计到达之间是上一文件的，不能拿来下结论） */
+const statsForSelectedFile = computed(() =>
+  store.stats && store.statsFile === store.selectedFile ? store.stats : null,
+)
+
+/** 该文件确实没有任何内容：大小为 0，或（不在文件列表时）未筛选统计为 0 */
+const selectedFileEmpty = computed<boolean>(() => {
+  if (selectedFileSize.value !== null) return selectedFileSize.value === 0
+  return statsForSelectedFile.value?.total === 0
+})
+
 /** 内容为空时是「筛选过窄」还是「文件本身没内容」（#853）。
- *  `stats` 是同一文件的**未筛选**总行数，由分析页签随选中文件加载（两个页签同页常驻）；
- *  它明确为 0 时说明文件本身为空，不能把空列表归咎于筛选。统计未就绪时按筛选口径提示，
- *  并给出「清除筛选条件」——宁可多说一句，也不让用户以为文件坏了。 */
+ *  有内容筛选且文件非空 → 归因于筛选并给「清除筛选条件」；两者都未知时按筛选口径提示，
+ *  宁可多说一句，也不让用户以为文件坏了。 */
 const filteredEmpty = computed<boolean>(() => {
   if (!store.selectedFile || store.lines.length > 0) return false
-  if (!store.levelFilter && !store.keyword) return false
-  return !(store.stats && store.stats.total === 0)
+  if (!store.hasContentFilters) return false
+  return !selectedFileEmpty.value
 })
 
 async function clearContentFilters(): Promise<void> {
@@ -323,7 +341,7 @@ function formatTs(ts: string): string {
             class="ds-btn ds-btn--secondary ds-btn--sm log-filter__toggle"
             type="button"
             data-test="log-filter-toggle"
-            aria-controls="log-filter-panel"
+            :aria-controls="filterPanelOpen ? 'log-filter-panel' : undefined"
             :aria-expanded="filterPanelOpen"
             @click="toggleFilterPanel"
           >
@@ -476,7 +494,7 @@ function formatTs(ts: string): string {
         <template v-if="!store.selectedFile">请选择左侧日志文件</template>
         <template v-else-if="filteredEmpty">
           <div>没有匹配当前筛选条件的日志行</div>
-          <div v-if="store.stats" class="log-viewer__empty-hint">该文件共 {{ store.stats.total }} 行</div>
+          <div v-if="statsForSelectedFile" class="log-viewer__empty-hint">该文件共 {{ statsForSelectedFile.total }} 行</div>
           <button
             class="ds-btn ds-btn--secondary ds-btn--sm log-viewer__empty-action"
             type="button"

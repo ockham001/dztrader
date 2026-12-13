@@ -405,6 +405,8 @@ describe('useLogsStore', () => {
       expect(store.stats).toEqual(statsView)
       expect(store.aggregate).toEqual(aggregateView)
       expect(store.timeline).toEqual(timelineView)
+      // stats 记录所属文件（#853：空态归因只在同一文件时采信统计）
+      expect(store.statsFile).toBe('a.log')
       expect(store.statsLoading).toBe(false)
       expect(store.aggregateLoading).toBe(false)
       expect(store.timelineLoading).toBe(false)
@@ -426,6 +428,7 @@ describe('useLogsStore', () => {
       await store.loadAggregate()
       await store.loadTimeline()
       expect(store.stats).toBeNull()
+      expect(store.statsFile).toBe('')
       expect(store.aggregate).toEqual([])
       expect(store.timeline).toEqual([])
       expect(store.statsLoading).toBe(false)
@@ -528,6 +531,32 @@ describe('useLogsStore', () => {
       expect(logsApi.logsApi.files).toHaveBeenCalledWith({
         logger: undefined, date: undefined, limit: 30, offset: 0,
       })
+    })
+
+    it('hasContentFilters 与 activeFilters 同一组判据（级别 / 关键字）', () => {
+      const store = useLogsStore()
+      // 默认级别 info 就在筛内容
+      expect(store.hasContentFilters).toBe(true)
+      store.levelFilter = ''
+      expect(store.hasContentFilters).toBe(false)
+      store.keyword = 'timeout'
+      expect(store.hasContentFilters).toBe(true)
+    })
+
+    it('stats 记录所属文件：请求在途时切文件，旧结果不冒充当前文件', async () => {
+      let resolveStats!: (v: LogStats) => void
+      vi.mocked(logsApi.logsApi.stats).mockImplementation(
+        () => new Promise<LogStats>(res => { resolveStats = res }))
+      const store = useLogsStore()
+      store.selectedFile = 'a.log'
+      const pending = store.loadStats()
+      await Promise.resolve()
+      store.selectedFile = 'b.log'
+      resolveStats({ by_level: {}, total: 7, timespan: '' })
+      await pending
+      // 结果属于 a.log：调用方据此判断「这份统计不能用于当前文件」
+      expect(store.statsFile).toBe('a.log')
+      expect(store.stats?.total).toBe(7)
     })
   })
 })

@@ -229,13 +229,20 @@ describe('LogsView 窄屏筛选归属与文件列表空态（#853）', () => {
     vi.spyOn(useSystemStore(), 'init').mockResolvedValue()
   })
 
-  it('手机（<768）侧栏的 logger / 日期筛选让位给查看器的「筛选」按钮', () => {
+  it('手机（<768）侧栏的 logger / 日期筛选让位给查看器的「筛选」按钮', async () => {
     const mediaBlock = createMediaBlock(logsViewSource, 'LogsView.vue')
     const mobile = mediaBlock('(max-width: 767.98px)')
     // 布局重排走 CSS 媒体查询（与 useBreakpoint 的 md=768 行为分支同一宽度）
     expect(mobile).toContain('.log-browser__filter')
     expect(mobile).toContain('.log-browser__date-filter')
     expect(mobile).toContain('display: none')
+
+    // 模板真的用这两个类名承载控件：类名改名会让上面的媒体查询静默失效（文本断言仍绿）
+    const w = mount(LogsView, { global: { stubs: sharedStubs } })
+    await flushPromises()
+    expect(w.find('.log-browser__filter').exists()).toBe(true)
+    expect(w.find('.log-browser__date-filter').exists()).toBe(true)
+    w.unmount()
   })
 
   it('文件列表为空且文件筛选生效时说明是筛得太窄，并给出一键清除', async () => {

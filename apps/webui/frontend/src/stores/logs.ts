@@ -66,6 +66,8 @@ export const useLogsStore = defineStore('logs', () => {
 
   // === Stats ===
   const stats = ref<LogStats | null>(null)
+  /** `stats` 属于哪个文件——空态归因拿它比对，避免切文件瞬间用上一文件的行数下结论 */
+  const statsFile = ref<string>('')
   const statsLoading = ref(false)
 
   // === Aggregate ===
@@ -111,6 +113,12 @@ export const useLogsStore = defineStore('logs', () => {
   /// 文件列表是否被筛选（logger / 日期）：文件列表空态据此区分「筛得太窄」与「本来就没有文件」
   const hasFileFilters = computed(
     () => fileLoggerFilter.value !== '' || fileDateFilter.value !== '',
+  )
+
+  /// 内容筛选（级别 / 关键字）是否生效：日志行空态据此区分「筛选过窄」与「文件没内容」。
+  /// 与 `activeFilters` 同一组判据，不另写一份（再加条件时只改这里）。
+  const hasContentFilters = computed(
+    () => levelFilter.value !== '' || keyword.value !== '',
   )
 
   // === Actions ===
@@ -217,12 +225,15 @@ export const useLogsStore = defineStore('logs', () => {
   }
 
   async function loadStats(): Promise<void> {
-    if (!selectedFile.value) return
+    const file = selectedFile.value
+    if (!file) return
     statsLoading.value = true
     try {
-      stats.value = await logsApi.stats({ file: selectedFile.value })
+      stats.value = await logsApi.stats({ file })
+      statsFile.value = file
     } catch {
       stats.value = null
+      statsFile.value = ''
     } finally {
       statsLoading.value = false
     }
@@ -377,11 +388,11 @@ export const useLogsStore = defineStore('logs', () => {
     browserTab, files, filesLoading, selectedFile, selectedLogger, fileLoggerFilter,
     fileDateFilter,
     filesHasMore, lines, totalLines, contentLoading, levelFilter,
-    keyword, tailEnabled, stats, statsLoading, aggregate, aggregateLoading,
+    keyword, tailEnabled, stats, statsFile, statsLoading, aggregate, aggregateLoading,
     expandedPatterns, timeline, timelineLoading, timelineBucket,
     processes,
     // Computed
-    loggerOptions, loggerFilterItems, activeFilters, hasFileFilters,
+    loggerOptions, loggerFilterItems, activeFilters, hasFileFilters, hasContentFilters,
     // Actions
     loadFiles, applyFileLoggerFilter, applyFileDateFilter, clearFileFilters,
     refreshFiles, selectFile, loadContent, loadStats, loadAggregate,
