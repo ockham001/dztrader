@@ -22,7 +22,7 @@
 | A7 | 处理 WS 广播消息 | 类型经 `src/types/generated.ts`（schema 单源）+ 判别联合 `WsDataByType` 类型化；handler 勿用宽松 cast |
 | A8 | 加测试 | 现有 spec 目录补充；改动后 `npm test` 全绿 |
 | A9 | 新增可点击/可操作元素、对话框 | 无障碍规则门禁（`eslint-plugin-vuejs-accessibility` recommended，见 `eslint.config.js`）：`div` + `@click` 必须补键盘等效路径与 `role`/`tabindex`（键盘可达）、对话框必须有 `role="dialog"` + `aria-modal` + `aria-labelledby` 并走 `useFocusTrap`（焦点移入/框内循环/关闭还原，见 `src/composables/useFocusTrap.ts`）、需要锁背景滚动的走 `useScrollLock`（引用计数，见 `src/composables/useScrollLock.ts`）、图标按钮必须有 `aria-label`。**静态装饰性元素**（拖拽分隔条、点击遮罩）用 `role="presentation"` 或行内 `eslint-disable-next-line` 并写明理由。表单控件必须有**程序化关联的 label**：`<label for>` + 控件 `id`（多实例/弹窗/列表等会重复出现的字段用 `useFieldId()` 生成稳定 id，见 `src/composables/useFieldId.ts`；`v-for` 字段的 slug 必须拼循环键，不得用 index；单页面单实例可直接写静态 id），或控件嵌套在 label 内且 label 有可读文字；纯图形控件（`SyncSwitch`、无文字复选框）用 `aria-label`；仅 placeholder 的搜索框用 `aria-label`。`label-has-for` / `form-control-has-label` 自 #233 起为 `error`（`label-has-for` 口径 `some:['nesting','id']`） |
-| A10 | 改布局 / 响应式 / 面板密度 | `npm test` 里的静态断言看不到**真实渲染**：改完用 `cd apps/webui/frontend && node scripts/viewport-smoke.mjs`（五档视口 × 浅深两主题 × 全部路由，零依赖 CDP）本地跑一次，确认无横向溢出、无「文字色 == 有效底色」。**不进 CI**（需浏览器 + 起栈），属本地验收脚本；`--help` 列全部选项。前置：已起 dev 栈、账户已改过密。 |
+| A10 | 改布局 / 响应式 / 面板密度 | `npm test` 里的静态断言看不到**真实渲染**：改完跑 `./scripts/gate.sh smoke-ui`（五档视口 × 浅深两主题 × 全部路由，零依赖 CDP），确认无横向溢出、无「文字色 == 有效底色」。前置不满足时 gate 打 `SKIPPED` 并**逐项列出缺什么**（Chromium / 栈不可达 / 凭据），结论可审计；`DZ_SMOKE_UI_STRICT=1` 把缺前置变成失败。**不进 CI**（需浏览器 + 起栈），属本地验收脚本。前置：已起 dev 栈、账户已改过密（`--help` 列全部选项与退出码）。 |
 
 ## B. 后台（`apps/webui` C++ / 契约）
 

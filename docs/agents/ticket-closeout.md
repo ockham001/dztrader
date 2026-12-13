@@ -370,6 +370,9 @@ AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，�
   永远证明不了「柜台接受这个请求」；凡是改报单/撤单字段组合的票，收尾都该跑一次。
   它需要 `DZ_SMOKE_ACCOUNT` / `DZ_SMOKE_INSTRUMENT` / `DZ_SMOKE_PRICE`，且**必须与
   栈在同一 shell / IPC 命名空间**（脚本自带该前置检查）。
+- **布局 / 响应式的本地验收走 gate 壳**（#864）：`./scripts/gate.sh smoke-ui` —— 前置缺项
+  （Chromium / 栈 / 凭据）时打 `gate: SKIPPED` + 退出码 0 并列出缺哪项，`DZ_SMOKE_UI_STRICT=1`
+  改为失败；不进 CI / preflight / 放行矩阵。规则本体见 [development-checklist](../development-checklist.md) 的 A10。
 - **改前先 `read`（纪律，不是机制）**：本宿主没有写守卫，不读直接改会静默成功——机制现状与代价只在 [AGENTS.md](../../AGENTS.md) 开头那一段维护，**本文不抄第二份**（将来守卫开关状态变化时只改那一处）。这里只留收尾侧的两条动作：**批量重写（python/sed）之后必须重读再改**；失配时**重新读取再改**，不要反复重试同一改动。
 - **全量 ctest rc=8 的两种形态要分开看（#516）**：`Subprocess aborted` 既可能是**真失败**（断言失败），也可能是**退出期 abort**——用例 gtest 输出已是 `[ OK ]` / `[ PASSED ]`，进程却在退出阶段 `terminate called after throwing ... std::bad_alloc` 之类崩掉。二者同为 rc=8，处置完全不同：前者要修代码，后者是退出期 UB（曾经的一次实例是 `test_temp_dir.h` 的 `atexit` 回调跑在静态 vector 析构之后）。判据命令（看用例是否已 PASSED 再看退出期输出）：
   ```bash
