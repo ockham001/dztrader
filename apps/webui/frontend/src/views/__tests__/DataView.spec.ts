@@ -8,17 +8,15 @@ import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
-import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
-import { dataImportApi } from '@/api/dataImport'
-import { dataProvidersApi } from '@/api/dataProviders'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
-import type { ProviderView } from '@/types/dataProvider'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
 import { createStyleRuleBody } from '../../components/trading/__tests__/styleRuleBody'
+// 页面级夹具（RouterLink 替身 / flush / 登录）与两个子页 spec 共用一份（#846）。
+import { RouterLinkStub, flushAsync, loginAs } from './dataPageTestHelpers'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
 //
@@ -69,32 +67,6 @@ vi.mock('@/api/dataBrowser', async (importOriginal) => {
   return {
     ...actual,
     dataBrowserApi: { tables: vi.fn(), rows: vi.fn(), rowsDelete: vi.fn() },
-  }
-})
-
-// #822：数据提供商凭据配置区块（仅 admin 挂载）也走 REST：mock 掉端点模块，避免真实 fetch，
-// 并让「admin 渲染区块 / 非 admin 不渲染」用例可断言请求次数。
-vi.mock('@/api/dataProviders', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/dataProviders')>()
-  return {
-    ...actual,
-    dataProvidersApi: { getProviders: vi.fn(), updateProvider: vi.fn() },
-  }
-})
-
-// #823：导入向导（仅 admin 挂载）挂载即读批次列表（恢复在途批次）：mock 掉端点模块，
-// 避免真实 fetch，并让「admin 渲染向导 / 非 admin 不渲染」用例可断言请求次数。
-vi.mock('@/api/dataImport', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/dataImport')>()
-  return {
-    ...actual,
-    dataImportApi: {
-      createBatch: vi.fn(),
-      listBatches: vi.fn(async () => ({ batches: [] })),
-      getBatch: vi.fn(),
-      commitBatch: vi.fn(),
-      cancelBatch: vi.fn(),
-    },
   }
 })
 
@@ -178,31 +150,8 @@ const SESSIONS: DataBrowserTable = {
 
 const TABLES = [INSTRUMENTS, SESSIONS]
 
-/** 提供商目录 fixture（#822 / 契约 rest §2.12.1 示例响应的最小可用形状） */
-const GM_PROVIDER: ProviderView = {
-  id: 'gm',
-  name: '掘金量化',
-  configured: true,
-  config: { token: '****', endpoint: '192.168.0.20:7001' },
-  sdk_version: null,
-  product_classes: ['futures', 'option'],
-  disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
-  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
-  scopes: ['latest', 'trading_day'],
-  modes: ['fill_gaps', 'overwrite'],
-}
-
 /** 契约默认页大小（与 api/dataBrowser 的 DATA_BROWSER_PAGE_SIZE 一致） */
 const PAGE_SIZE = 200
-
-/**
- * 等待「多级 await 的 store 动作 + Vue 渲染」走完。
- * 不用 flushPromises：滚动防抖用例会安装 fake timers，而 flushPromises 依赖 setTimeout/setImmediate。
- */
-async function flushAsync(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Promise.resolve()
-  await nextTick()
-}
 
 /** 安装默认 mock：instruments 有 1000 行、trading_sessions 有 10 行 */
 function stubRowsByTable(): void {
@@ -230,25 +179,12 @@ function stubRowsByTable(): void {
 
 /** 挂载页面并等首屏（表清单 + 第一页行）落地 */
 async function mountLoadedView(): Promise<VueWrapper> {
-  const wrapper = mount(DataView)
+  const wrapper = mount(DataView, { global: { stubs: { RouterLink: RouterLinkStub } } })
   await flushAsync()
   return wrapper
 }
 
 // ===== #700 删除行用例的辅助函数 =====
-
-/** 登录为指定角色（DataView 的删除入口只读 auth.isAdmin） */
-function loginAs(role: 'admin' | 'user'): void {
-  useAuthStore().user = {
-    id: 1,
-    username: role,
-    display_name: role,
-    email: `${role}@example.com`,
-    role,
-    status: 'online',
-    created_at: '2026-01-01',
-  }
-}
 
 /**
  * 小结果集行查询 mock：选择/对话框用例只需少量行。
@@ -295,8 +231,6 @@ describe('DataView（#698 数据管理页）', () => {
     vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: TABLES })
     vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
     stubRowsByTable()
-    // #822：admin 用例会挂载提供商配置卡（挂载即 GET 目录），给默认成功响应
-    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
   })
 
   afterEach(() => {
@@ -1407,10 +1341,11 @@ describe('DataView（#734 列宽与横向滚动）', () => {
   })
 })
 
-// ===== #822：数据提供商凭据配置区块（仅 admin 可见；契约 rest §2.12.1 + §4）=====
-// 区块内容（三态 / 占位符回传 / 错误映射）由 components/data/__tests__/ProviderConfigCard.spec.ts
-// 覆盖；本页只负责可见性门控与插入位置。
-describe('DataView（#822 数据提供商凭据配置）', () => {
+// ===== #846：拆路由 + 页面级滚动 + 二级导航 =====
+// 「数据提供商凭据」/「第三方导入合约」两块已移出本页：各自的页面级断言随块搬到
+// DataProvidersView.spec.ts / DataImportView.spec.ts（不删断言）；本页只留数据浏览器
+// 与三块页共享的二级导航。
+describe('DataView（#846 数据浏览页骨架）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
@@ -1418,81 +1353,29 @@ describe('DataView（#822 数据提供商凭据配置）', () => {
     vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [INSTRUMENTS] })
     vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
     stubRowsByTable()
-    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
   })
 
-  afterEach(() => {
-    localStorage.clear()
-  })
-
-  it('admin：渲染提供商配置区块并拉取提供商目录', async () => {
+  it('只含数据浏览器：凭据与导入两块不再内联（admin 也看不到）', async () => {
     loginAs('admin')
     const wrapper = await mountLoadedView()
 
-    expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="provider-config-card"]').text()).toContain('掘金量化')
-    // #822 配置卡与 #823 导入向导各自自包含地读一次目录（两个独立区块，不共享 store）
-    expect(vi.mocked(dataProvidersApi.getProviders)).toHaveBeenCalledTimes(2)
-    // 区块在页头之后、表格区之前（契约 rest §4：配置区仅 admin 可见）
-    const card = wrapper.find('[data-test="provider-config-card"]').element
-    const header = wrapper.find('.page-header').element
-    expect(header.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const table = wrapper.find('.data-view__table').element
-    expect(card.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    wrapper.unmount()
-  })
-
-  it('非 admin：不渲染提供商配置区块，也不发配置请求（服务端 403 仍兜底）', async () => {
-    loginAs('user')
-    const wrapper = await mountLoadedView()
-
+    expect(wrapper.find('.data-view__table').exists()).toBe(true)
     expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(false)
-    expect(vi.mocked(dataProvidersApi.getProviders)).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-})
-
-// #823：第三方导入向导（契约 rest §2.12.2–§2.12.5）。向导自身行为由
-// components/data/__tests__/ImportWizardCard.spec.ts 覆盖；本页只负责**可见性门控与插入位置**。
-describe('DataView（#823 第三方导入向导）', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia())
-    vi.clearAllMocks()
-    localStorage.clear()
-    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [INSTRUMENTS] })
-    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
-    stubRowsByTable()
-    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
-    vi.mocked(dataImportApi.listBatches).mockResolvedValue({ batches: [] })
-  })
-
-  afterEach(() => {
-    localStorage.clear()
-  })
-
-  it('admin：渲染导入向导并读取批次列表（恢复在途批次）', async () => {
-    loginAs('admin')
-    const wrapper = await mountLoadedView()
-
-    expect(wrapper.find('[data-test="import-wizard"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="import-wizard"]').text()).toContain('从第三方导入合约')
-    expect(vi.mocked(dataImportApi.listBatches)).toHaveBeenCalledTimes(1)
-    // 向导在凭据配置区块之后、表格区之前（先配凭据、再导入的阅读顺序）
-    const wizard = wrapper.find('[data-test="import-wizard"]').element
-    const config = wrapper.find('[data-test="provider-config-card"]').element
-    expect(config.compareDocumentPosition(wizard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    const table = wrapper.find('.data-view__table').element
-    expect(wizard.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    wrapper.unmount()
-  })
-
-  it('非 admin：看不到导入向导，也不发任何导入请求（服务端写端点 403 仍兜底）', async () => {
-    loginAs('user')
-    const wrapper = await mountLoadedView()
-
     expect(wrapper.find('[data-test="import-wizard"]').exists()).toBe(false)
-    expect(vi.mocked(dataImportApi.listBatches)).not.toHaveBeenCalled()
-    expect(vi.mocked(dataImportApi.createBatch)).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('页面内二级导航三块入口齐全且顺序固定（数据浏览 / 提供商凭据 / 导入合约）', async () => {
+    const wrapper = await mountLoadedView()
+    const links = wrapper.findAll('[data-test="data-subnav-item"]')
+
+    expect(links.map(link => link.text())).toEqual(['数据管理', '提供商凭据', '导入合约'])
+    expect(links.map(link => link.attributes('href'))).toEqual(['/data', '/data/providers', '/data/import'])
+    wrapper.unmount()
+  })
+
+  it('根节点自行声明纵向滚动，表格区保留可用最小高度（内容不再被裁掉）', () => {
+    expect(styleRuleBody('.data-view')).toContain('overflow-y: auto')
+    expect(styleRuleBody('.data-view__table')).toContain('min-height: 280px')
   })
 })

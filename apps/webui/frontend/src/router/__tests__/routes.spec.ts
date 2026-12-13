@@ -82,3 +82,70 @@ describe('路由 navItems 的 wip 标记（#207 C4）', () => {
     expect(navItems.some(n => n.label === '结算')).toBe(false)
   })
 })
+
+// ===== #846：数据管理拆成三块整页，子页不进一级导航（ADR 0083）=====
+// 一级导航由路由表派生：任何「非 public + 带 title」的路由都会自动变成侧边栏条目。
+// 凭据页 / 导入页是 `/data` 的子内容，靠 meta.hideInNav 从派生里剔除。
+//
+// 断言强度说明（审查 #846）：`navItems` 的定义就是「非 public + title + !hideInNav」，
+// 所以「拿 navItems 反查漏标」是恒真写法（永远不会红）。这里改为拿**固定的
+// PRIMARY_NAV_PATHS 清单**当基准——新增带标题路由时，它要么被显式加进这份一级导航清单
+// （并同步改侧边栏），要么必须标 hideInNav；漏标会让下面的断言真的变红。
+const DATA_SUB_ROUTES = ['/data/providers', '/data/import'] as const
+
+/** 一级导航（侧边栏）的完整条目与顺序：本票不得改变它，新增一级页必须显式改这份清单 */
+const PRIMARY_NAV_PATHS = [
+  '/',
+  '/market-sources',
+  '/trading',
+  '/trading-data',
+  '/strategy',
+  '/logs',
+  '/data',
+  '/monitor',
+  '/risk',
+  '/user-management',
+  '/settings',
+]
+
+describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
+  it('凭据页与导入页是可路由的独立整页，且标了「不参与导航派生」', () => {
+    for (const path of DATA_SUB_ROUTES) {
+      const route = appRoutes.find(r => r.path === path)
+      expect(route, `缺少路由 ${path}`).toBeTruthy()
+      expect(route!.meta?.title, `${path} 缺少 meta.title（浏览器标题要能显示）`).toBeTruthy()
+      expect(route!.meta?.hideInNav, `${path} 缺少 meta.hideInNav`).toBe(true)
+      expect(typeof route!.component).toBe('function')
+    }
+    expect(String(appRoutes.find(r => r.path === '/data/providers')!.component)).toContain('DataProvidersView')
+    expect(String(appRoutes.find(r => r.path === '/data/import')!.component)).toContain('DataImportView')
+  })
+
+  it('两个子路由不出现在侧边栏；「数据管理」仍指向数据浏览页', () => {
+    for (const path of DATA_SUB_ROUTES) {
+      expect(navItems.some(n => n.route === path), `${path} 不该进 navItems`).toBe(false)
+    }
+    const dataNav = navItems.find(n => n.route === '/data')
+    expect(dataNav, 'navItems 缺少 /data').toBeTruthy()
+    expect(dataNav!.label).toBe('数据管理')
+    expect(String(appRoutes.find(r => r.path === '/data')!.component)).toContain('DataView')
+  })
+
+  it('一级导航现有条目与顺序不变（本票不调整侧边栏）', () => {
+    expect(navItems.map(item => item.route)).toEqual(PRIMARY_NAV_PATHS)
+  })
+
+  it('一级导航清单之外的路由（子页）必须标 hideInNav（防止将来漏标）', () => {
+    // 基准是**固定的** PRIMARY_NAV_PATHS 而不是派生的 navItems：新增带标题的子路由若忘标
+    // hideInNav，它会自动混进侧边栏，而下面的断言（以及上一条全序断言）都会真的变红。
+    const unregisteredSubRoutes = appRoutes
+      .filter(r => !r.meta?.public && !!r.meta?.title)
+      .filter(r => !PRIMARY_NAV_PATHS.includes(r.path))
+      .filter(r => r.meta?.hideInNav !== true)
+      .map(r => r.path)
+    expect(
+      unregisteredSubRoutes,
+      `这些路由不在一级导航清单里却没标 hideInNav（会被自动塞进侧边栏）：${unregisteredSubRoutes.join(', ')}`,
+    ).toEqual([])
+  })
+})

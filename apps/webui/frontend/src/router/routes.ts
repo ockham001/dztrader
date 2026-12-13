@@ -1,7 +1,8 @@
 // 单一路由数据源（设计 §5.4：Sidebar NAV_ITEMS 与 router 路由表双份维护治理）
 // appRoutes → router 路由表；navItems → Sidebar 导航项（由 appRoutes 派生，顺序一致）
-// 约定：非 public 且带 meta.title 的路由自动进入 Sidebar；requiresAdmin 同步到 adminOnly；
-// `meta.wip` 同步到 NavItem.wip（Sidebar 据此渲染「开发中」标签，#207 C4）
+// 约定：非 public、带 meta.title **且未标 meta.hideInNav** 的路由自动进入 Sidebar；
+// requiresAdmin 同步到 adminOnly；`meta.wip` 同步到 NavItem.wip（Sidebar 据此渲染「开发中」
+// 标签，#207 C4）
 import type { RouteRecordRaw } from 'vue-router'
 
 export interface AppRouteMeta {
@@ -14,6 +15,16 @@ export interface AppRouteMeta {
    * PlaceholderView 自身也会显示「功能开发中」——本标记让用户**点进去之前**就能看出。
    */
   wip?: boolean
+  /**
+   * 不参与一级导航派生（Sidebar 的 navItems 跳过它）。
+   *
+   * 用于「独立整页、但属于某个一级条目的子内容」的路由：数据管理拆成三块整页后，
+   * 凭据页 / 导入页是 `/data` 的子页，不应各占一个侧边栏条目（ADR 0083）。
+   * **标记加在路由元数据上，而不是在 Sidebar 维护第二份排除清单**——排除清单会与
+   * 路由表漂移，而标记随路由定义走。`routes.spec.ts` 有断言钉住「带标题的路由要么
+   * 进 navItems、要么带本标记」。
+   */
+  hideInNav?: boolean
 }
 
 export interface NavItem {
@@ -45,6 +56,10 @@ export const appRoutes: RouteRecordRaw[] = [
   { path: '/logs', name: 'logs', component: () => import('@/views/LogsView.vue'), meta: { title: '日志', icon: 'figma' } },
   // 数据管理（#698）：schema 驱动的只读数据浏览器（Dropdown 选表 + 行号映射虚拟滚动），已交付 → 不带 wip
   { path: '/data', name: 'data', component: () => import('@/views/DataView.vue'), meta: { title: '数据管理', icon: 'storage' } },
+  // 数据管理拆成「一页一件事」（#846 / ADR 0083）：凭据页与导入页是独立整页子路由，
+  // 但**不进入侧边栏**（meta.hideInNav）——一级导航仍只有「数据管理」一条。
+  { path: '/data/providers', name: 'data-providers', component: () => import('@/views/DataProvidersView.vue'), meta: { title: '数据提供商凭据', hideInNav: true } },
+  { path: '/data/import', name: 'data-import', component: () => import('@/views/DataImportView.vue'), meta: { title: '第三方导入合约', hideInNav: true } },
   { path: '/monitor', name: 'monitor', component: () => import('@/views/MonitorView.vue'), meta: { title: '资源监控', icon: 'monitor-filled' } },
   // 风控（#574/#587）：合规留证页——报撤单统计 / 重复报单 / 阈值设置与预警 / 暂停交易 / 批量撤单，已交付 → 不带 wip
   { path: '/risk', name: 'risk', component: () => import('@/views/RiskView.vue'), meta: { title: '风控', icon: 'context' } },
@@ -55,7 +70,8 @@ export const appRoutes: RouteRecordRaw[] = [
 ]
 
 export const navItems: NavItem[] = appRoutes
-  .filter((r): r is typeof r & { meta: AppRouteMeta & { title: string } } => !r.meta?.public && !!r.meta?.title)
+  .filter((r): r is typeof r & { meta: AppRouteMeta & { title: string } } =>
+    !r.meta?.public && !!r.meta?.title && !r.meta?.hideInNav)
   .map(r => ({
     label: r.meta.title,
     icon: r.meta.icon ?? '',
