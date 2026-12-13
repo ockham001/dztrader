@@ -12,7 +12,6 @@ import {
   formatTimestamp,
   importFailureAdvice,
   isInFlightStatus,
-  isTerminalStatus,
   isValidTradingDay,
   modeDescription,
   modeLabel,
@@ -70,9 +69,6 @@ describe('importWizard 展示标签', () => {
     expect(isInFlightStatus('fetching')).toBe(true)
     expect(isInFlightStatus('committing')).toBe(true)
     expect(isInFlightStatus('ready')).toBe(false)
-    expect(isTerminalStatus('committed')).toBe(true)
-    expect(isTerminalStatus('discarded')).toBe(true)
-    expect(isTerminalStatus('ready')).toBe(false)
   })
 })
 
@@ -103,12 +99,12 @@ describe('importWizard 范围与日期', () => {
     expect(isValidTradingDay('2026/12/11')).toBe(false)
   })
 
-  it('formatTimestamp 解析 UTC ISO8601；无法解析时原样返回', () => {
+  it('formatTimestamp 解析 UTC ISO8601 为本地 24 小时制；无法解析时原样返回', () => {
     expect(formatTimestamp('')).toBe('')
     expect(formatTimestamp('not-a-date')).toBe('not-a-date')
-    const formatted = formatTimestamp('2026-12-13T08:00:00Z')
-    expect(formatted).not.toBe('')
-    expect(formatted).not.toBe('2026-12-13T08:00:00Z')
+    // 24 小时制判据必须用格式正则而不是「非空 / 不等于原串」：后者在 12 小时制下同样成立
+    // （hour12:true 会输出「下午4:00:00」）。正则不依赖机器时区。
+    expect(formatTimestamp('2026-12-13T08:00:00Z')).toMatch(/^\d{4}\/\d{1,2}\/\d{1,2} \d{1,2}:\d{2}:\d{2}$/)
   })
 })
 
@@ -141,6 +137,28 @@ describe('importWizard 失败分类 → 可操作建议（契约 rest §2.12.3�
     expect(importFailureAdvice('commit_unconfirmed').hint).toContain('不得视为成功')
   })
 
+  it('建议表逐项锁定：每个失败分类的可重试性与凭据指引都是显式设计', () => {
+    const expected: Record<string, { retryable: boolean; reconfigurable: boolean }> = {
+      invalid_credentials: { retryable: true, reconfigurable: true },
+      provider_unreachable: { retryable: true, reconfigurable: true },
+      no_data_permission: { retryable: false, reconfigurable: false },
+      scope_exceeded: { retryable: true, reconfigurable: false },
+      rate_limited: { retryable: true, reconfigurable: false },
+      provider_error: { retryable: true, reconfigurable: false },
+      internal_error: { retryable: true, reconfigurable: false },
+      commit_rolled_back: { retryable: true, reconfigurable: false },
+      commit_unconfirmed: { retryable: false, reconfigurable: false },
+    }
+    for (const [code, flags] of Object.entries(expected)) {
+      const advice = importFailureAdvice(code)
+      expect({ retryable: advice.retryable, reconfigurable: advice.reconfigurable }, code)
+        .toEqual(flags)
+    }
+    // 未登记 code 的兜底：可重试但不需要改凭据
+    expect(importFailureAdvice('mystery').retryable).toBe(true)
+    expect(importFailureAdvice('mystery').reconfigurable).toBe(false)
+  })
+
   it('未登记 code 给保守文案（不假装知道原因）', () => {
     const advice = importFailureAdvice('mystery')
     expect(advice.title).toContain('mystery')
@@ -157,6 +175,46 @@ describe('importWizard 创建批次失败语义（契约 rest §2.12.2）', () =
 
     const network = createBatchErrorInfo(new TypeError('failed to fetch'))
     expect(network.unknownOutcome).toBe(true)
+  })
+
+  it('创建失败分支的 flag 组合（组件据此决定「检查在途批次」入口与凭据引导）', () => {
+    const cases: Array<[string, unknown, boolean, boolean]> = [
+      ['timeout', new ApiTimeoutError(10_000), true, false],
+      ['network', new TypeError('failed to fetch'), true, false],
+      ['403', new ApiError(403, { error: 'admin', code: 'admin_required' }), false, false],
+      ['not_configured', new ApiError(409, { error: 'x', code: 'provider_not_configured' }), false, true],
+      ['invalid_request', new ApiError(400, { error: 'x', code: 'invalid_import_request' }), false, false],
+      ['spawn_failed', new ApiError(502, { error: 'x', code: 'provider_spawn_failed' }), false, false],
+      ['staging', new ApiError(503, { error: 'x', code: 'staging_unavailable' }), false, false],
+      ['generic', new ApiError(500, { error: 'boom' }), false, false],
+    ]
+    for (const [name, error, unknownOutcome, providerNotConfigured] of cases) {
+      const info = createBatchErrorInfo(error)
+      expect(
+        { unknownOutcome: info.unknownOutcome, providerNotConfigured: info.providerNotConfigured },
+        name,
+      ).toEqual({ unknownOutcome, providerNotConfigured })
+    }
+  })
+
+  it('确定失败不会误标「结果未知」/「凭据未配置」（组件按这两个 flag 分支）', () => {
+    const admin = createBatchErrorInfo(new ApiError(403, { error: 'admin required', code: 'admin_required' }))
+    expect(admin.unknownOutcome).toBe(false)
+    expect(admin.providerNotConfigured).toBe(false)
+
+    const invalid = createBatchErrorInfo(new ApiError(400, {
+      error: 'invalid import request',
+      code: 'invalid_import_request',
+    }))
+    expect(invalid.unknownOutcome).toBe(false)
+    expect(invalid.providerNotConfigured).toBe(false)
+
+    const notConfigured = createBatchErrorInfo(new ApiError(409, {
+      error: 'provider not configured',
+      code: 'provider_not_configured',
+    }))
+    expect(notConfigured.unknownOutcome).toBe(false)
+    expect(notConfigured.providerNotConfigured).toBe(true)
   })
 
   it('403 / 凭据未配置 / 参数非法 / 子进程启动失败 / 暂存不可用分别有可操作文案', () => {
@@ -231,10 +289,45 @@ describe('importWizard 提交失败三种语义（契约 rest §2.12.4）', () =
     const timeout = commitErrorInfo(new ApiTimeoutError(10_000))
     expect(timeout.kind).toBe('unconfirmed')
     expect(timeout.text).toBe('提交结果未确认')
+    expect(timeout.rePreview).toBe(false)
 
-    // 没有 code 的 5xx 也按未确认处理（保守方向：宁可不声称成功）
+    // 没有 code 的 5xx 也按未确认处理（保守方向：宁可不声称成功），且文案说明是未知形态
     const unknown500 = commitErrorInfo(new ApiError(500, { error: 'boom' }))
     expect(unknown500.kind).toBe('unconfirmed')
+    expect(unknown500.hint).toContain('服务端返回未知失败')
+    expect(unknown500.rePreview).toBe(false)
+
+    // 非 ApiError / 非超时的兜底：同样保守归入未确认，且不触发自动重拉预览
+    const generic = commitErrorInfo('not-an-error')
+    expect(generic.kind).toBe('unconfirmed')
+    expect(generic.rePreview).toBe(false)
+  })
+
+  it('400 无 code（bad request）是确定失败：不得按「结果未确认」诱导核对', () => {
+    const badRequest = commitErrorInfo(new ApiError(400, { error: 'bad request' }))
+    expect(badRequest.kind).toBe('failed')
+    expect(badRequest.rePreview).toBe(false)
+
+    // 未登记 code 的 4xx 同样按确定失败处理（保守方向只对 5xx 用「未确认」）
+    const unknown4xx = commitErrorInfo(new ApiError(422, { error: 'weird', code: 'unknown_code' }))
+    expect(unknown4xx.kind).toBe('failed')
+  })
+
+  it('rePreview 只对「重新拉预览即可恢复」的语义为 true（组件据此决定是否自动刷新预览）', () => {
+    const cases: Array<[ApiError, boolean]> = [
+      [new ApiError(409, { error: 'stale', code: 'preview_stale' }), true],
+      [new ApiError(500, { error: 'rolled back', code: 'commit_rolled_back' }), true],
+      [new ApiError(409, { error: 'busy', code: 'batch_busy' }), false],
+      [new ApiError(400, { error: 'bad state', code: 'invalid_batch_state' }), false],
+      [new ApiError(404, { error: 'missing', code: 'batch_not_found' }), false],
+      [new ApiError(503, { error: 'staging', code: 'staging_unavailable' }), false],
+      [new ApiError(403, { error: 'admin', code: 'admin_required' }), false],
+      [new ApiError(504, { error: 'unconfirmed', code: 'commit_unconfirmed' }), false],
+    ]
+    for (const [error, expected] of cases) {
+      expect(commitErrorInfo(error).rePreview, `${error.status} ${String(error.body?.code)}`)
+        .toBe(expected)
+    }
   })
 
   it('确定失败：回滚 / 状态非法 / 不存在 / 存储不可用 的可操作文案', () => {
@@ -264,6 +357,13 @@ describe('importWizard 提交失败三种语义（契约 rest §2.12.4）', () =
     }))
     expect(busyStore.kind).toBe('unavailable')
     expect(busyStore.hint).toContain('未写库')
+    // 两种不可用（暂存 / 行情库）文案要能区分，不能都落成同一句
+    const marketDown = commitErrorInfo(new ApiError(503, {
+      error: 'market db unavailable',
+      code: 'store_unavailable',
+    }))
+    expect(marketDown.text).toBe('行情库不可用')
+    expect(busyStore.text).toBe('暂存库不可用')
 
     const admin = commitErrorInfo(new ApiError(403, { error: 'admin required', code: 'admin_required' }))
     expect(admin.kind).toBe('admin')

@@ -53,6 +53,7 @@ import type {
   CreateImportBatchRequest,
   ImportBatchDetailResponse,
   ImportBatchHeader,
+  ImportBatchStatus,
   ImportPreview,
   ImportSummaryCounts,
 } from '@/types/dataImport'
@@ -161,6 +162,8 @@ const cancelError = ref<{ text: string; hint: string } | null>(null)
 const discardedRows = ref<number | null>(null)
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+/** 组件已卸载：在途 await 返回后不得再山排轮询 / 改状态（否则卸载后还会持续请求） */
+let disposed = false
 
 function clearPollTimer(): void {
   if (pollTimer !== null) {
@@ -174,11 +177,18 @@ const stepsVisible = computed<boolean>(
   () => phase.value === 'form' || phase.value === 'preview',
 )
 
-/** 当前状态文案：批次头缺失时用本地推断（请求在途 / 取数中） */
+/**
+ * 当前状态文案。
+ *
+ * `submitting` 阶段 batch.value 可能仍是提交前的 `ready`（提交请求在途 / busy 轮询刚开始），
+ * 直接读它会短暂显示成「取数中」——这个阶段一律呈现「提交中」。
+ */
 const displayStatus = computed<string>(() => {
+  if (phase.value === 'submitting') {
+    return batch.value?.status === 'fetching' ? 'fetching' : 'committing'
+  }
   if (batch.value !== null) return batch.value.status
   if (phase.value === 'polling') return 'fetching'
-  if (phase.value === 'submitting') return 'committing'
   return ''
 })
 
@@ -195,6 +205,19 @@ const activeScope = computed(() => {
 
 /** 顶部常驻提示（恢复批次优先） */
 const noticeText = computed<string>(() => resumeNotice.value || notice.value)
+
+/** 连续轮询失败已达上限、自动刷新已停止（面板文案要与实现一致） */
+const pollStopped = computed<boolean>(
+  () => pollError.value !== '' && pollFailures.value >= POLL_MAX_CONSECUTIVE_FAILURES,
+)
+
+/** 「结果未确认」面板的核对说明：自动核对还在跑 / 已停，两种事实分开说 */
+const reconcileHint = computed<string>(() => (pollStopped.value
+  ? '自动核对已暂停（连续查询批次失败），请点「刷新批次状态」手动核对。'
+  : '正在核对批次状态：确认已提交会显示「已提交」，确认未提交会回到预览可重新提交。'))
+
+/** 失败批次是否还值得「调整选择后重试」（无数据权限 / 未确认这类重试无意义） */
+const failureRetryable = computed<boolean>(() => failureAdvice.value?.retryable !== false)
 
 /** 失败批次的可操作建议（`batch.failure` 为空时不给假原因） */
 const failureAdvice = computed(() => {
@@ -319,6 +342,7 @@ function applyBatchDetail(detail: ImportBatchDetailResponse): void {
 }
 
 function schedulePoll(delay: number = pollAfterMs.value): void {
+  if (disposed) return
   clearPollTimer()
   pollTimer = setTimeout(() => {
     pollTimer = null
@@ -329,13 +353,15 @@ function schedulePoll(delay: number = pollAfterMs.value): void {
 /** 轮询详情（读端点；每次读取服务端都会重算预览与 market_version） */
 async function pollBatch(): Promise<void> {
   const id = activeBatchId.value
-  if (id === null) return
+  if (disposed || id === null) return
   try {
     const detail = await dataImportApi.getBatch(id)
+    if (disposed) return
     pollFailures.value = 0
     pollError.value = ''
     applyBatchDetail(detail)
   } catch (error: unknown) {
+    if (disposed) return
     pollFailures.value += 1
     pollError.value = pollErrorText(error)
     if (pollFailures.value >= POLL_MAX_CONSECUTIVE_FAILURES) {
@@ -344,6 +370,23 @@ async function pollBatch(): Promise<void> {
     }
     schedulePoll()
   }
+}
+
+/**
+ * 消费 `409 batch_busy` 错误体里的**真实批次状态与轮询间隔**（契约 §2.12.4）。
+ *
+ * 不读它会用提交前的旧本地状态判断面板文案、并按固定间隔轮询——契约明确要求按服务端
+ * 返回的 `poll_after_ms` 轮询。
+ */
+function applyBusyHint(error: unknown): void {
+  if (!(error instanceof ApiError)) return
+  const body = error.body
+  const status = body?.status
+  if (typeof status === 'string' && isInFlightStatus(status) && batch.value !== null) {
+    batch.value = { ...batch.value, status: status as ImportBatchStatus }
+  }
+  const poll = body?.poll_after_ms
+  if (typeof poll === 'number' && poll > 0) pollAfterMs.value = poll
 }
 
 /** 立即拉一次批次状态（用户点「刷新状态」；不影响轮询语义） */
@@ -496,10 +539,11 @@ async function submit(): Promise<void> {
   } catch (error: unknown) {
     const info = commitErrorInfo(error)
     if (info.kind === 'busy') {
-      // 正在处理中：按服务端间隔轮询，不得连续重发写请求（契约 §2.12.4）
+      // 正在处理中：按服务端给的间隔轮询，不得连续重发写请求（契约 §2.12.4）
+      applyBusyHint(error)
       phase.value = 'submitting'
       notice.value = info.hint
-      schedulePoll(POLL_DEFAULT_MS)
+      schedulePoll()
       return
     }
     if (info.kind === 'unconfirmed') {
@@ -543,9 +587,10 @@ async function confirmCancel(): Promise<void> {
     if (info.kind === 'busy') {
       // 在途不提供中止（契约 §2.12.5）：关掉对话框转入轮询，稍后再取消
       cancelDialogOpen.value = false
+      applyBusyHint(error)
       notice.value = info.hint
-      phase.value = displayStatus.value === 'fetching' ? 'polling' : 'submitting'
-      schedulePoll(POLL_DEFAULT_MS)
+      phase.value = batch.value?.status === 'fetching' ? 'polling' : 'submitting'
+      schedulePoll()
       return
     }
     cancelError.value = { text: info.text, hint: info.hint }
@@ -595,6 +640,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   clearPollTimer()
 })
 </script>
@@ -695,7 +741,10 @@ onBeforeUnmount(() => {
         </dl>
         <div v-if="pollError" class="ds-alert ds-alert--warning" role="status">
           <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
-          <span>{{ pollError }}（已停止自动刷新，可手动刷新状态）</span>
+          <span>
+            {{ pollError }}<template v-if="pollStopped">（已停止自动刷新，可手动刷新状态）</template>
+            <template v-else>（正在自动重试…）</template>
+          </span>
         </div>
         <div class="import-wizard__panel-actions">
           <button
@@ -719,7 +768,7 @@ onBeforeUnmount(() => {
             <div class="ds-alert__title">{{ unconfirmedText || '提交结果未确认' }}</div>
             <div class="ds-alert__desc">
               没有拿到确定结论，<strong>不能视为已提交</strong>，也不会自动重试。
-              正在核对批次状态：确认已提交会显示「已提交」，确认未提交会回到预览可重新提交。
+              {{ reconcileHint }}
               <template v-if="batch">当前状态：{{ batchStatusLabel(batch.status) }}。</template>
             </div>
           </div>
@@ -766,6 +815,11 @@ onBeforeUnmount(() => {
             <div class="ds-alert__desc" data-test="import-failed-hint">
               {{ failureAdvice?.hint ?? '查看 dzweb 日志排查。' }}
             </div>
+            <div
+              v-if="failureAdvice?.reconfigurable"
+              class="ds-alert__desc"
+              data-test="import-failed-reconfigure"
+            >先修正上方「数据提供商凭据」区块的配置，再回到这里重新取数。</div>
           </div>
         </div>
         <dl class="import-wizard__facts">
@@ -784,11 +838,17 @@ onBeforeUnmount(() => {
         </dl>
         <div class="import-wizard__panel-actions">
           <button
+            v-if="failureRetryable"
             class="ds-btn ds-btn--secondary ds-btn--sm"
             type="button"
             data-test="import-adjust"
             @click="backToForm(true)"
           >调整选择后重试</button>
+          <span
+            v-else
+            class="import-wizard__hint"
+            data-test="import-failed-no-retry"
+          >这个错误重试没有意义——先按上面的建议处理（修正凭据 / 开通数据权限 / 收窄范围）。</span>
           <button
             class="ds-btn ds-btn--tertiary ds-btn--sm"
             type="button"
@@ -1695,8 +1755,15 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* 窄屏收起步骤标题的**视觉**占位，但保留可访问名：序号 span 是 aria-hidden，
+     display:none 会让步骤按钮没有任何可访问名称（键盘 / 读屏用户只听到「按钮」）。 */
   .import-wizard__step-title {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }
 </style>

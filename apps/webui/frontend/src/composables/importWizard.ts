@@ -45,9 +45,6 @@ export function productClassLabel(id: string): string {
 const PRODUCT_CLASS_DESCRIPTIONS: Readonly<Record<string, string>> = {
   futures: '导入期货合约；补历史或修库时选它。',
   option: '导入期权合约；补期权链时建议同时选期货，否则标的未入库的行会被整行拒绝。',
-  equity: '股票在合约字典里没有合约语义字段（合约乘数、最小变动价位）。',
-  fund: '基金在合约字典里没有合约语义字段（合约乘数、最小变动价位）。',
-  bond: '债券在合约字典里没有合约语义字段（合约乘数、最小变动价位）。',
 }
 
 /** 品类说明：未登记 token 返回空串（组件只渲染非空说明） */
@@ -159,12 +156,6 @@ export function batchStatusLabel(status: string): string {
 /** 批次是否处于「正在处理中」：这类状态下前端只能轮询、不得重发写请求（契约 §2.12.4） */
 export function isInFlightStatus(status: string): boolean {
   return status === 'fetching' || status === 'committing'
-}
-
-/** 批次是否已到终态（committed / discarded / abandoned / failed） */
-export function isTerminalStatus(status: string): boolean {
-  return status === 'committed' || status === 'discarded' || status === 'abandoned' ||
-    status === 'failed'
 }
 
 /** 日期字符串是否形如 `YYYY-MM-DD` 且是真实日历日（范围选择的前端兜底校验） */
@@ -468,6 +459,16 @@ export function commitErrorInfo(error: unknown): CommitErrorInfo {
         kind: 'unavailable',
         text: code === 'staging_unavailable' ? '暂存库不可用' : '行情库不可用',
         hint: '确定失败、未写库；稍后重试（按退避），持续失败看 dzweb 日志。',
+        rePreview: false,
+      }
+    }
+    // 其余 4xx：契约 §2.12.4 表里 400 `bad request`（无 code）等是**确定失败**（未写库），
+    // 不得按「结果未确认」处理——那会诱导用户去核对一个根本不存在的提交。
+    if (error.status >= 400 && error.status < 500) {
+      return {
+        kind: 'failed',
+        text: '提交被拒绝（确定失败，未写库）',
+        hint: '请刷新预览后重试；持续失败时查看 dzweb 日志里提交请求的错误码。',
         rePreview: false,
       }
     }

@@ -8,6 +8,7 @@ import { dataProvidersApi } from '@/api/dataProviders'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import type { ProviderView } from '@/types/dataProvider'
 import type {
+  CommitImportBatchResponse,
   ImportBatchDetailResponse,
   ImportBatchHeader,
   ImportPreview,
@@ -315,6 +316,12 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(committed.text()).toContain('消息中心')
     expect(wrapper.get('[data-test="import-result-insert"]').text()).toContain('11')
     expect(wrapper.get('[data-test="import-result-reject"]').text()).toContain('2')
+
+    // 「再导入一次」回到第 1 步（保留提供商选择、清空品类/交易所等本次选择）
+    await wrapper.get('[data-test="import-restart"]').trigger('click')
+    await settle()
+    expect(wrapper.find('[data-test="import-panel-provider"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -503,6 +510,171 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     await wrapper.get('[data-test="import-wizard-retry"]').trigger('click')
     await settle()
     expect(wrapper.find('[data-test="import-panel-provider"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  // ---- 提交在途 / batch_busy 的状态呈现（契约 §2.12.4：不假报成功、按服务端间隔轮询） ----
+
+  it('提交请求在途显示「提交中」：不会因提交前的 ready 旧状态误显「取数中」', async () => {
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+    let resolveCommit: (value: CommitImportBatchResponse) => void = () => {}
+    vi.mocked(dataImportApi.commitBatch).mockImplementation(
+      () => new Promise(resolve => { resolveCommit = resolve }),
+    )
+
+    await wrapper.get('[data-test="import-submit"]').trigger('click')
+    await settle()
+
+    const panel = wrapper.get('[data-test="import-in-progress"]')
+    expect(panel.text()).toContain('正在提交')
+    expect(panel.text()).not.toContain('正在取数')
+    // 未拿到确定结果前不得显示成功
+    expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(false)
+
+    resolveCommit({
+      batch_id: 7,
+      status: 'committed',
+      summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
+      committed_at: null,
+    })
+    await settle()
+    expect(wrapper.find('[data-test="import-committed"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('409 batch_busy：消费错误体里的真实状态与轮询间隔，按服务端节奏拿到终态', async () => {
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+    vi.mocked(dataImportApi.commitBatch).mockRejectedValue(new ApiError(409, {
+      error: 'batch is being processed',
+      code: 'batch_busy',
+      status: 'committing',
+      poll_after_ms: 1,
+    }))
+    // 轮询先挂住：等面板断言完再放行，避免「轮询已拿到终态」把进行中面板冲掉
+    let resolveDetail: (detail: ImportBatchDetailResponse) => void = () => {}
+    vi.mocked(dataImportApi.getBatch).mockImplementation(
+      () => new Promise(resolve => { resolveDetail = resolve }),
+    )
+
+    await wrapper.get('[data-test="import-submit"]').trigger('click')
+    await settle()
+
+    // 用错误体里的 committing 而不是提交前的 ready 判断面板（否则会显示「取数中」）
+    const panel = wrapper.get('[data-test="import-in-progress"]')
+    expect(panel.text()).toContain('正在提交')
+    expect(panel.text()).not.toContain('正在取数')
+    // busy 的说明走常驻 notice：按服务端间隔轮询，不连续重发写请求
+    expect(wrapper.text()).toContain('正在按服务端给出的间隔轮询')
+
+    // 让 poll_after_ms 触发轮询（拿到待 resolve 的句柄），再放行到 committed：
+    // 只有拿到终态后才显示成功
+    await tick(10)
+    await settle()
+    resolveDetail({
+      batch: batchHeader({
+        status: 'committed',
+        summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
+      }),
+    })
+    expect(await waitFor(wrapper, '[data-test="import-committed"]')).toBe(true)
+    wrapper.unmount()
+  })
+
+  // ---- 失败面板：分类建议 + 可重试性 + 凭据指引 ----
+
+  it('批次失败：分类建议可见；凭据类失败指引凭据区块并可调整选择后重试', async () => {
+    vi.mocked(dataImportApi.getBatch).mockResolvedValue({
+      batch: batchHeader({ status: 'failed', failure: { code: 'invalid_credentials' } }),
+    })
+    const wrapper = await mountWizard()
+    await completeForm(wrapper)
+
+    await wrapper.get('[data-test="import-fetch"]').trigger('click')
+    expect(await waitFor(wrapper, '[data-test="import-failed"]')).toBe(true)
+
+    expect(wrapper.get('[data-test="import-failed-title"]').text()).toContain('凭据无效')
+    expect(wrapper.get('[data-test="import-failed-code"]').text()).toBe('invalid_credentials')
+    expect(wrapper.get('[data-test="import-failed-reconfigure"]').text())
+      .toContain('数据提供商凭据')
+    expect(wrapper.find('[data-test="import-adjust"]').exists()).toBe(true)
+
+    await wrapper.get('[data-test="import-adjust"]').trigger('click')
+    await settle()
+    expect(wrapper.find('[data-test="import-panel-provider"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('无数据权限这类失败不提供重试入口（重试没有意义，只给原因与重新开始）', async () => {
+    vi.mocked(dataImportApi.getBatch).mockResolvedValue({
+      batch: batchHeader({ status: 'failed', failure: { code: 'no_data_permission' } }),
+    })
+    const wrapper = await mountWizard()
+    await completeForm(wrapper)
+
+    await wrapper.get('[data-test="import-fetch"]').trigger('click')
+    expect(await waitFor(wrapper, '[data-test="import-failed"]')).toBe(true)
+
+    expect(wrapper.get('[data-test="import-failed-title"]').text()).toContain('权限')
+    expect(wrapper.find('[data-test="import-failed-no-retry"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="import-adjust"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-failed-reconfigure"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-restart"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  // ---- 轮询失败与手动刷新 ----
+
+  it('轮询失败给行内错误；手动刷新可恢复（不会卡死也不会假成功）', async () => {
+    let attempts = 0
+    let release = false
+    vi.mocked(dataImportApi.getBatch).mockImplementation(() => {
+      attempts += 1
+      if (attempts === 1) {
+        return Promise.reject(new ApiError(503, {
+          error: 'staging unavailable',
+          code: 'staging_unavailable',
+        }))
+      }
+      if (release) return Promise.resolve(readyDetail())
+      return new Promise(() => {}) // 第 2 次轮询挂住：留给手动刷新来推进
+    })
+    const wrapper = await mountWizard()
+    await completeForm(wrapper)
+
+    await wrapper.get('[data-test="import-fetch"]').trigger('click')
+    await tick(10)
+    await settle()
+    const panel = wrapper.get('[data-test="import-in-progress"]')
+    expect(panel.text()).toContain('查询批次状态失败')
+    expect(panel.text()).toContain('自动重试')
+
+    release = true
+    await wrapper.get('[data-test="import-poll-now"]').trigger('click')
+    expect(await waitFor(wrapper, '[data-test="import-preview"]')).toBe(true)
+    wrapper.unmount()
+  })
+
+  // ---- 取消失败：对话框内给出原因，不误报「已取消」 ----
+
+  it('取消失败（批次已提交）在对话框内显示原因，不进入已取消面板', async () => {
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+    vi.mocked(dataImportApi.cancelBatch).mockRejectedValue(new ApiError(400, {
+      error: 'invalid batch state',
+      code: 'invalid_batch_state',
+    }))
+
+    await wrapper.get('[data-test="import-cancel-open"]').trigger('click')
+    await settle()
+    await wrapper.get('[data-test="import-cancel-confirm"]').trigger('click')
+    await settle()
+
+    expect(vi.mocked(dataImportApi.cancelBatch)).toHaveBeenCalledTimes(1)
+    const dialog = wrapper.get('[data-test="import-cancel-dialog"]')
+    expect(dialog.text()).toContain('不能取消')
+    expect(wrapper.find('[data-test="import-cancelled"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

@@ -106,7 +106,11 @@ export interface ImportBatchFailure {
   code: string
   /** 服务端附加的诊断文本（英文；仅作后备展示，不参与分支） */
   message?: string
-  /** 服务端建议是否可重试（只有 `rate_limited` 为 true） */
+  /**
+   * 取数子进程给出的「同一请求稍后可重试」诊断标记（后端按上游错误分类填，例如
+   * `rate_limited`、部分 `provider_error`）。**前端不拿它做分支判据**——可操作建议由
+   * `composables/importWizard.ts` 按 `code` 单点映射，避免同一事实两处定义。
+   */
   retryable?: boolean
 }
 
