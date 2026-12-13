@@ -67,6 +67,15 @@ CHROME_CANDIDATES=(
     /snap/bin/chromium
 )
 
+# viewport-smoke.mjs 的选项表（#864）。本脚本只**校验参数名**，取值一律原样透传。
+#
+# **为什么非校验不可**：未知选项若直接放过去，前置不满足时用户看到的是一条 SKIP
+# （「什么都没验」），而不是 `2 = 用法错误`——正是 issue 说的 fail-safe 反面（写错参数
+# 不能变成一次体面的「没验」）。表必须与 mjs 的 `parseArgs()` 同步，`--selftest` 里有
+# 漂移守卫做机械比对：mjs 加/删选项而这里没跟上会当场变红，不会静默走偏。
+ALLOWED_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --settle --min-ratio --max-findings --json --keep-open --verbose -h --help "
+VALUE_ARGS=" --base --chrome --cdp --token --user --pass --viewport --routes --themes --settle --min-ratio --max-findings "
+
 # ---------------------------------------------------------------------------
 # 自测：假 PATH + 假 base URL，不碰真实浏览器 / 真实登录 / 真实栈
 # ---------------------------------------------------------------------------
@@ -167,6 +176,44 @@ SEL_FAKE_NODE
     sel_assert "dangling --base -> usage error" "$rc" "$EXIT_ENV" "$out" \
         'needs a value' 'SKIP:'
 
+    # 8) 未知选项必须当场判用法错误，**不能**因为「前置本来就不满足」而变成 SKIP
+    #    （#864 审查 NB-3：放过去的结果是 `gate smoke-ui --bogus` 打 SKIPPED，与
+    #    「写错参数不算 SKIP」相反）。mjs 自己也会拒，但那时已经先 SKIP 了。
+    out="$(PATH="$sel_tmp/bin:$PATH" "${BASH:-bash}" "$SELF" --bogus 2>&1)"
+    rc=$?
+    sel_assert "unknown option -> usage error" "$rc" "$EXIT_ENV" "$out" \
+        'unknown argument: --bogus' 'SKIP:'
+
+    # 9) 空凭据 -> SKIP 且清单里点名 credentials（#864 审查 NB-1：凭据分支此前没有
+    #    判别力，把它改成恒 ok 用例仍全绿）。用 `env -u` 清掉可能从父环境继承的凭据。
+    out="$(PATH="$sel_tmp/bin:$PATH" env -u DZ_SMOKE_TOKEN -u DZ_SMOKE_PASS \
+        "${BASH:-bash}" "$SELF" --chrome "$sel_tmp/fake-chrome" 2>&1)"
+    rc=$?
+    sel_assert "missing credentials -> SKIP" "$rc" "$EXIT_SKIP" "$out" \
+        'precondition credentials: MISSING' 'precondition credentials: ok'
+
+    # 10) 以 `-` 开头的**取值**是合法的（`--settle -1`）：不能把取值当未知选项拒掉。
+    out="$(PATH="$sel_tmp/bin:$PATH" FAKE_NODE_RUN_RC=0 env -u DZ_SMOKE_TOKEN -u DZ_SMOKE_PASS \
+        "${BASH:-bash}" "$SELF" --chrome "$sel_tmp/fake-chrome" --token t --settle -1 2>&1)"
+    rc=$?
+    sel_assert "negative option value is not an unknown option" "$rc" 0 "$out" \
+        'running viewport-smoke' 'unknown argument'
+
+    # 11) 漂移守卫（#864 审查 NB-3）：本脚本的选项白名单必须与 viewport-smoke.mjs 的
+    #     `parseArgs()` 是同一集合。两个方向都会出事——mjs 加了选项而这里没跟上，合法运行
+    #     会被判成用法错误；这里多了而 mjs 没有，未知参数会被放过变成 SKIP。所以两个方向
+    #     都比，且抽不到选项时直接判失败（别让守卫自己静默失效）。
+    mjs_opts="$(grep -oE "case '(-[[:alpha:]]|--[[:alpha:]-]+)':" "$UI_SCRIPT" 2>/dev/null |
+        sed -E "s/^case '(.*)':$/\1/" | sort -u | tr '\n' ' ')"
+    leaf_opts="$(printf '%s\n' $ALLOWED_ARGS | sort -u | tr '\n' ' ')"
+    if [ -z "$mjs_opts" ] || [ "$mjs_opts" != "$leaf_opts" ]; then
+        printf 'selftest FAIL option-table drift:\n  mjs  = %s\n  leaf = %s\n' \
+            "${mjs_opts:-<empty>}" "${leaf_opts:-<empty>}" >&2
+        sel_fails=$((sel_fails + 1))
+    else
+        printf 'selftest ok option table matches viewport-smoke.mjs (%s)\n' "$(printf '%s' "$leaf_opts" | wc -w)"
+    fi
+
     if [ "$sel_fails" -ne 0 ]; then
         printf 'selftest FAILED: %s case(s)\n' "$sel_fails" >&2
         exit "$EXIT_FAIL"
@@ -183,8 +230,27 @@ token="${DZ_SMOKE_TOKEN:-}"
 smoke_user="${DZ_SMOKE_USER:-admin}"
 smoke_pass="${DZ_SMOKE_PASS:-}"
 forward=()
+skip_value=0
 while [ $# -gt 0 ]; do
     forward+=("$1")
+    if [ "$skip_value" -eq 1 ]; then
+        # 上一条是「要值」的选项，这一条是它的取值：**不校验**（`--settle -1` 这类以 `-`
+        # 开头的取值 mjs 是接受的），直接透传。
+        skip_value=0
+        shift
+        continue
+    fi
+    # 选项名不在 mjs 的选项表里 -> 用法错误（rc=2，gate 层映射成 FAILED，**不是** SKIP）。
+    # 非选项参数（各选项的取值）不在此列：它们走下面的 case 默认分支被原样透传。
+    case "$1" in
+        -*) case "$ALLOWED_ARGS" in
+            *" $1 "*) ;;
+            *)
+                printf 'smoke-ui: error: unknown argument: %s (usage error, not a SKIP; see --help)\n' "$1" >&2
+                exit "$EXIT_ENV"
+                ;;
+        esac ;;
+    esac
     case "$1" in
         -h | --help)
             sed -n '2,/^$/p' "$SELF"
@@ -196,13 +262,15 @@ while [ $# -gt 0 ]; do
             fi
             exit 0
             ;;
-        # 这几个选项都要带值：悬空（最后一个参数）是**用法错误**，不是 SKIP——否则
+        # 需要值的选项：悬空（最后一个参数）是**用法错误**，不是 SKIP——否则
         # `--base` 少写一个值会静默退回默认 base，然后 SKIP 文案指向一个用户没指定的地址。
-        --base | --chrome | --cdp | --token | --user | --pass)
+        --base | --chrome | --cdp | --token | --user | --pass | \
+            --viewport | --routes | --themes | --settle | --min-ratio | --max-findings)
             if [ $# -lt 2 ]; then
                 printf 'smoke-ui: error: %s needs a value (usage error, not a SKIP)\n' "$1" >&2
                 exit "$EXIT_ENV"
             fi
+            skip_value=1
             case "$1" in
                 --base) base="$2" ;;
                 --chrome) chrome="$2" ;;
