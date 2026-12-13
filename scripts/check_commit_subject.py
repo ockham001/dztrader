@@ -23,6 +23,8 @@ closed_by.commit_id = dbf1ef3）、#260、#243 三票同形态；#260 的补充�
   R2 subject-length  subject 长度不超过 72 字符（GitHub/Git 日志可读性；与 R1/R3/R4 同级，违规即 exit 1）
   R3 closing-keyword subject 含 auto-close 形态（见下）→ 违规
   R4 pr-body-closing PR 正文含 auto-close 形态（#316 AC4）→ 违规
+  R5 double-prefix   subject 的描述部分又以类型前缀开头（`chore(#N): feat(#M): ...` /
+                     `chore(#N): feat: ...`）→ 违规（#863）
 
 R3 的正则刻意写得比 GitHub 实际解析**更严**（不区分大小写、容忍 `fixes #1, #2` 这类
 列表），因为本检查的目标是让作者改标题，不是复刻 GitHub 的解析器；宁可多报一条让人
@@ -33,6 +35,14 @@ R4 的由来（#316 AC4）：#301–#303 波的 5 个 PR 里 3 个正文写了 `
 GitHub 自动关闭吞掉、事后补发。教训写在 #301 的评论里，却没有变成检查——R3 只管**提交
 标题**，PR 正文是另一个面（`ci.yml` 里此前 `grep -c 'pull_request.body'` = 0）。
 R4 与 R3 共用同一个 `CLOSING_KEYWORD_RE`（单一真相源），逐行报行号。
+
+R5 的由来（#863）：`closeout.sh` 的 PR 标题派生只认 `<type>: <subject>` 字面前缀，而本仓
+子票标题的实际形态是 `<type>(#<母票>): <主题>`，于是派生落到 `*)` 兜底、产出
+`chore(#846): refactor(#842): 数据管理页骨架`——40 个字符里两个类型前缀，读者无法判断
+哪个类型是真的（#860 / #861 实际合并成了这样）。R1/R3 都放行这个形态（scope 允许 `#`），
+所以守卫必须在「描述部分是否又以类型前缀开头」这个面上补一条。R5 刻意极窄：只拒
+`<type>(#N): <type>(#M): …` 与 `<type>(#N): <type>: …`，描述里只是**出现**类型词
+（如「把标题改成 feat(#N) 形态」）不命中，零误伤。
 
 用法:
   python3 scripts/check_commit_subject.py --range origin/main..HEAD   # CI 用：逐 commit 校验
@@ -64,10 +74,19 @@ TYPES = (
     "ci",
 )
 
+TYPES_ALT = "|".join(TYPES)
+
 # `<type>` / `<type>(<scope>)` / `<type>!` / `<type>(<scope>)!` + `: ` + 非空描述。
 # scope 允许含 `#`，因为本仓把票号写进作用域（fix(#246): ...）。
 PREFIX_RE = re.compile(
-    r"^(?P<type>" + "|".join(TYPES) + r")(?:\((?P<scope>[^()\s]+)\))?!?: \S"
+    r"^(?P<type>" + TYPES_ALT + r")(?:\((?P<scope>[^()\s]+)\))?!?: \S"
+)
+
+# R5（#863）：描述部分又以类型前缀开头。只认两种叠加形态（第二个前缀带 `#N` 作用域，或
+# 裸 `<type>:`），且必须紧跟 `: `——比 R1 更窄，避免把「描述里提到某个类型」误判成违规。
+DOUBLE_PREFIX_RE = re.compile(
+    r"^(?:" + TYPES_ALT + r")(?:\([^()\s]+\))!?: "
+    r"(?:" + TYPES_ALT + r")(?:\(#[0-9]+\))?: "
 )
 
 # auto-close 形态：closing keyword 后（可隔着标点/空白/逗号列表）跟 `#N`。
@@ -96,6 +115,16 @@ def check_subject(subject: str) -> list[tuple[str, str]]:
             "subject must match '<type>[(<scope>)]!: <description>' with type in "
             + "/".join(TYPES)
             + f"; got {subject!r}",
+        ))
+
+    double = DOUBLE_PREFIX_RE.match(subject)
+    if double is not None:
+        violations.append((
+            "double-prefix",
+            f"subject stacks two type prefixes ({double.group(0).strip()!r}); the outer prefix "
+            "is the real type and the rest of the subject is a raw issue title, so readers "
+            "cannot tell which type is genuine. Derive the PR title from the issue title "
+            "(<type>(#<n>): <subject>) or pass --title explicitly (#863)",
         ))
 
     # R3 与 R1 独立：即使前缀不合法也要报 auto-close 形态（两者修复动作不同）。
@@ -227,6 +256,14 @@ SELFTEST_CASES: list[tuple[str, set[str]]] = [
     ("Merge pull request #263 from ockham001/feat/issue-246", set()),
     ("Revert \"feat(#246): 委托垂直切片\"", set()),
     ("fixup! fix(#246): x", set()),
+    # 双前缀（#863）：PR 标题兜底把 issue 标题原样拼在 `chore(#N): ` 后面，两个类型前缀
+    # 叠加。只拒「描述部分又以类型前缀开头」的两种形态，两种都该报。
+    ("chore(#846): refactor(#842): 数据管理页骨架", {"double-prefix"}),
+    ("chore(#851): feat(#842): 数据提供商凭据页列表化", {"double-prefix"}),
+    ("chore(#999): feat: 数据提供商凭据页列表化", {"double-prefix"}),
+    # 类型词出现在描述里但不是「描述以类型前缀开头」→ 零误伤，保持合法。
+    ("fix(#863): closeout.sh 的 PR 标题派生把 squash 标题降级成 chore", set()),
+    ("docs(#863): 说明 chore(#846): 这类双前缀为什么违规", set()),
     # 超长
     ("feat(#265): " + "x" * 70, {"subject-length"}),
 ]
