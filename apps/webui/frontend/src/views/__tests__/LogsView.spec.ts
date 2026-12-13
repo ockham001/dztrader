@@ -26,7 +26,6 @@ const sharedStubs = {
   DatePicker: { props: ['modelValue'], template: '<input class="datepicker-stub" />' },
   LogViewerTab: { template: '<div class="tab-viewer-stub">查看面板</div>' },
   LogAnalysisTab: { template: '<div class="tab-analysis-stub">分析面板</div>' },
-  LogLevelControlTab: { template: '<div class="tab-control-stub">级别面板</div>' },
 }
 
 describe('LogsView', () => {
@@ -37,12 +36,16 @@ describe('LogsView', () => {
     vi.spyOn(useSystemStore(), 'init').mockResolvedValue()
   })
 
-  it('渲染日志页的查看/分析/级别面板', async () => {
+  // #847：级别控制整体移入系统设置；日志页只剩浏览，移除区块后日志浏览器不再被推低
+  it('只渲染查看/分析面板，不再有级别控制区块', async () => {
     const w = mount(LogsView, { global: { stubs: sharedStubs } })
     await flushPromises()
     expect(w.text()).toContain('查看面板')
     expect(w.text()).toContain('分析面板')
-    expect(w.text()).toContain('级别面板')
+    expect(w.text()).not.toContain('日志级别控制')
+    expect(w.find('.tab-control-stub').exists()).toBe(false)
+    // 日志浏览器成为页面唯一卡片（级别控制区块连同类卡一起移除）
+    expect(w.findAll('.ds-card')).toHaveLength(1)
   })
 
   it('日志文件大小走共享格式化模块（IEC 单位档，不再用 KB/MB）', async () => {

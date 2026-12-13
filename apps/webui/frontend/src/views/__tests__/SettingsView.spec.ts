@@ -9,6 +9,7 @@ const sharedStubs = {
   Icon: { template: '<span class="icon" />' },
   Modal: { props: ['open', 'title'], emits: ['close'], template: '<div class="modal-stub"><slot /></div><div class="modal-footer-stub"><slot name="footer" /></div>' },
   TimePicker: { props: ['modelValue'], emits: ['update:modelValue'], template: '<input class="timepicker-stub" />' },
+  LogLevelControlTab: { template: '<div class="log-level-panel-stub">日志级别面板</div>' },
 }
 
 describe('SettingsView', () => {
@@ -20,11 +21,26 @@ describe('SettingsView', () => {
     vi.spyOn(store, 'loadWebui').mockResolvedValue()
   })
 
-  it('渲染三个页签', () => {
+  it('渲染四个页签（事件通道 / WebUI / 主进程 / 日志）', () => {
     const w = mount(SettingsView, { global: { stubs: sharedStubs } })
     expect(w.text()).toContain('事件通道')
     expect(w.text()).toContain('WebUI')
     expect(w.text()).toContain('主进程')
+    expect(w.text()).toContain('日志')
+  })
+
+  // #847：日志级别控制从日志页移入系统设置，成为「日志」页签
+  it('「日志」页签挂载日志级别控制面板', async () => {
+    const w = mount(SettingsView, { global: { stubs: sharedStubs } })
+    // 默认页签是事件通道，日志面板不预先渲染
+    expect(w.find('.log-level-panel-stub').exists()).toBe(false)
+
+    const logTab = w.findAll('button').find(b => b.text().trim() === '日志')
+    expect(logTab).toBeTruthy()
+    await logTab!.trigger('click')
+
+    expect(w.find('.log-level-panel-stub').exists()).toBe(true)
+    expect(w.text()).toContain('日志级别控制')
   })
 
   it('主进程配置的元数据文件大小走共享格式化模块（IEC 单位档）', async () => {

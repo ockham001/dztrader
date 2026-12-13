@@ -8,6 +8,7 @@ import { formatBytes } from '@/composables/format'
 import { useFieldId } from '@/composables/useFieldId'
 import { useSettingsStore } from '@/stores/settings'
 import { useToastStore } from '@/stores/toast'
+import LogLevelControlTab from '@/components/logs/LogLevelControlTab.vue'
 
 const store = useSettingsStore()
 const toast = useToastStore()
@@ -15,7 +16,7 @@ const toast = useToastStore()
 // label↔控件配对（#233）：id 按组件实例前缀生成，避免同页多实例撞 id
 const fieldId = useFieldId()
 
-const tab = ref<'event' | 'webui' | 'master'>('event')
+const tab = ref<'event' | 'webui' | 'master' | 'log'>('event')
 
 onMounted(() => {
   store.loadMaster()
@@ -151,6 +152,7 @@ async function saveWebui(): Promise<void> {
       <button class="ds-tab" :class="{ 'is-active': tab === 'event' }" type="button" @click="tab = 'event'">事件通道</button>
       <button class="ds-tab" :class="{ 'is-active': tab === 'webui' }" type="button" @click="tab = 'webui'">WebUI</button>
       <button class="ds-tab" :class="{ 'is-active': tab === 'master' }" type="button" @click="tab = 'master'">主进程</button>
+      <button class="ds-tab" :class="{ 'is-active': tab === 'log' }" type="button" @click="tab = 'log'">日志</button>
     </div>
 
     <!-- 事件通道 (契约 shm: page_size_mb 不可变; check_* 与 preload_points 可编辑, preload 内 null=删除) -->
@@ -275,6 +277,12 @@ async function saveWebui(): Promise<void> {
       <div v-else class="settings-view__hint">加载中...</div>
     </div>
 
+    <!-- 日志（#847：级别控制从日志页移入；逐进程改级别 + 逐行 Flush，无批量） -->
+    <div v-if="tab === 'log'" class="ds-card settings-view__card settings-view__card--log">
+      <div class="ds-card__title">日志级别控制</div>
+      <LogLevelControlTab />
+    </div>
+
     <!-- ===== Add Preload Point Modal ===== -->
     <Modal :open="preloadModalOpen" title="添加预加载点" @close="preloadModalOpen = false">
       <div class="dialog-form">
@@ -378,6 +386,10 @@ async function saveWebui(): Promise<void> {
 .settings-view__card {
   padding: var(--spacer-16);
   max-width: 640px;
+}
+/* 日志页签是进程表格（四列），阅读宽度放宽以免横向滚动 */
+.settings-view__card--log {
+  max-width: 960px;
 }
 /* 配置项竖排容器（原内联 display:flex;flex-direction:column;gap:var(--spacer-12)） */
 .settings-view__stack {

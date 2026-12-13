@@ -9,7 +9,6 @@ import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import DatePicker from '@/components/shared/DatePicker.vue'
 import LogViewerTab from '@/components/logs/LogViewerTab.vue'
 import LogAnalysisTab from '@/components/logs/LogAnalysisTab.vue'
-import LogLevelControlTab from '@/components/logs/LogLevelControlTab.vue'
 
 const store = useLogsStore()
 const system = useSystemStore()
@@ -161,13 +160,7 @@ onUnmounted(() => {
       <h1 class="page-title">日志</h1>
     </div>
 
-    <div class="section-gap">
-      <div class="ds-card">
-        <div class="ds-card__title">日志级别控制</div>
-        <LogLevelControlTab />
-      </div>
-    </div>
-
+    <!-- #847：级别控制已移入系统设置「日志」页签；本页只负责看日志 -->
     <div class="section-gap">
       <div class="ds-card">
         <div class="log-browser__header">

@@ -180,54 +180,16 @@ describe('useLogsStore', () => {
     expect(pending['logs:dztraderd:flush']).toBeUndefined()  // 不设 pending
   })
 
-  it('batchSetLevel marks every target pending and clears after success', async () => {
-    vi.mocked(logsApi.logsApi.setLevel).mockResolvedValue({
-      results: [
-        { name: 'dztraderd', ok: true, old: 'info', new: 'warning' },
-        { name: 'dzmd_ctp', ok: true, old: 'debug', new: 'warning' },
-      ],
-    })
+  // #847：批量选择能力已删除（散落在卡片里的勾选列 / 批量下拉 / 批量按钮 / 已选计数），
+  // 逐进程 set_level / flush 链路不受影响。这里守住「不残留批量 API」这一条。
+  it('不暴露批量选择状态与批量动作（#847）', () => {
     const store = useLogsStore()
-    store.processes = [
-      { name: 'dztraderd', type: '主进程', level: 'info' },
-      { name: 'dzmd_ctp', type: '行情源', level: 'info' },
-    ]
-    store.selectedProcesses = new Set(['dztraderd', 'dzmd_ctp'])
-    store.batchLevel = 'warning'
-    const { pending } = logPending
-    const p = store.batchSetLevel()
-    expect(pending['logs:dztraderd:set_level']).toBe(true)
-    expect(pending['logs:dzmd_ctp:set_level']).toBe(true)
-    const res = await p
-    expect(res).toEqual({ ok: 2, fail: 0 })
-    // 一次 HTTP 承载全部选中目标与批量级别（契约 rest）
-    expect(logsApi.logsApi.setLevel).toHaveBeenCalledWith(['dztraderd', 'dzmd_ctp'], 'warning')
-    // 不乐观更新: 级别由 log_config 推送更新
-    expect(store.processes.every(proc => proc.level === 'info')).toBe(true)
-    // pending 保持, 由各 target 的 applyLogConfig 清除
-    expect(pending['logs:dztraderd:set_level']).toBe(true)
-    store.applyLogConfig('dztraderd', { level: 'warning' })
-    store.applyLogConfig('dzmd_ctp', { level: 'warning' })
-    await vi.advanceTimersByTimeAsync(300)
-    expect(pending['logs:dztraderd:set_level']).toBe(false)
-    expect(pending['logs:dzmd_ctp:set_level']).toBe(false)
-  })
-
-  it('batchFlush 返回计数，不设 pending（契约 log：FLUSH 无反馈）', async () => {
-    vi.mocked(logsApi.logsApi.flush).mockResolvedValue({
-      results: [
-        { name: 'dztraderd', ok: true },
-        { name: 'dzmd_ctp', ok: false },
-      ],
-    })
-    const store = useLogsStore()
-    const { pending } = logPending
-    store.selectedProcesses = new Set(['dztraderd', 'dzmd_ctp'])
-    const res = await store.batchFlush()
-    expect(res).toEqual({ ok: 1, fail: 1 })
-    expect(logsApi.logsApi.flush).toHaveBeenCalledWith(['dztraderd', 'dzmd_ctp'])
-    expect(pending['logs:dztraderd:flush']).toBeUndefined()
-    expect(pending['logs:dzmd_ctp:flush']).toBeUndefined()
+    for (const key of [
+      'selectedProcesses', 'batchLevel', 'batchSetLevel', 'batchFlush',
+      'toggleProcessSelection', 'selectAllProcesses', 'clearProcessSelection',
+    ]) {
+      expect(key in store).toBe(false)
+    }
   })
 
   it('applySnapshot builds process list from WS mirror', () => {
@@ -325,14 +287,6 @@ describe('useLogsStore', () => {
       store.applyLogConfig('dzweb', { level: 'debug' })
       expect(store.processes[0]).toEqual({ name: 'dzweb', type: 'WebUI', level: 'debug' })
     })
-  })
-
-  it('toggleProcessSelection adds and removes', () => {
-    const store = useLogsStore()
-    store.toggleProcessSelection('dztraderd')
-    expect(store.selectedProcesses.has('dztraderd')).toBe(true)
-    store.toggleProcessSelection('dztraderd')
-    expect(store.selectedProcesses.has('dztraderd')).toBe(false)
   })
 
   it('selectFile stores path and logger', async () => {
