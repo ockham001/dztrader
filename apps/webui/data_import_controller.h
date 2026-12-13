@@ -59,16 +59,20 @@ public:
     METHOD_LIST_END
 
     /// GET `/api/data-import/providers`（**仅 admin**，契约 §2.12.1）：200
-    /// `{"providers":[{id,name,configured,config,sdk_version,product_classes,
-    /// disabled_product_classes,exchanges,scopes,modes}]}`；`config` 为 null 或
-    /// `{token:"****",endpoint}`；500 `provider_config_failed`（配置文件非法 / 不可读）。
+    /// `{"providers":[{id,name,status,config,config_error,sdk_version,product_classes,
+    /// disabled_product_classes,exchanges,scopes,modes}]}`；`status` 是三档服务端事实
+    /// `configured` / `unconfigured` / `corrupt`（前端不推导）；`config` 为 null 或
+    /// `{token:"****",endpoint}`；`config_error` 仅 `corrupt` 非 null（路径 + 稳定原因码，
+    /// 不含 token）。配置损坏**不**让端点失败（只体现在条目上）；500
+    /// `provider_config_failed` 仅服务端装配错误。
     void get_providers(const drogon::HttpRequestPtr& req,
                        std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// PUT `/api/data-import/providers/{provider}`（**仅 admin**，契约 §2.12.1）：
     /// body `{"token":"…","endpoint":"host:port"}`，字段级 merge、`token` 缺失 / 空串 /
-    /// `"****"` = 保留旧值。200 `{"ok":true,"config":{…}}`；400 `invalid_provider` /
-    /// 无 code 的 `bad request`；500 `provider_config_failed`（读写失败，旧配置不变）。
+    /// `"****"` = 保留旧值。200 `{"ok":true,"config":{…},"status":"configured"}`（保存
+    /// 校验保证成功保存后恒 configured）；400 `invalid_provider` / 无 code 的
+    /// `bad request`；500 `provider_config_failed`（读写失败，旧配置不变）。
     void put_provider(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                       const std::string& provider);

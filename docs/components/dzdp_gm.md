@@ -592,7 +592,9 @@ dzdp_gm gc                                    # 回收过期批次 / 收敛崩�
 - 两套校验口径共用同一份字段实现：取数前的 `data_provider_config_problem()`（含
   `provider_disabled`）与写端点的 `data_provider_config_save_problem()`（不判 enabled）。
 - 缺失 → 自动生成默认值（空 token / endpoint）；存在但非法 → **明确失败**（不静默回落默认
-  值，否则真正原因被「未配置」掩盖）。取数前校验 `provider_unknown` / `provider_disabled` /
+  值，否则真正原因被「未配置」掩盖）。WebUI 的目录投影把这条失败表达为
+  `status:"corrupt"` + `config_error`（契约 rest §2.12.1，见 [dzweb](dzweb.md)），CLI 仍直接
+  exit 4。取数前校验 `provider_unknown` / `provider_disabled` /
   `token_empty` / `endpoint_invalid`，错误信息给出去「数据管理页或改文件」的指引（exit 4；CLI 文案里的 data management page 指「数据管理」条目，提供商凭据在其子页 `/data/providers`，#846 拆页）。
 - 写端点语义（#822）：字段级 merge；`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口
   密码占位符同口径）；保存时只做基本校验（不探测连通性——那要真连终端且消耗配额，连通性

@@ -1,64 +1,104 @@
 <script setup lang="ts">
 /**
- * 数据提供商凭据配置卡（#822 / 契约 rest §2.12.1 + §4）。
+ * 数据提供商凭据配置卡（#851 / 契约 rest §2.12.1 + §4）。
  *
- * 数据管理子页「数据提供商凭据」（`/data/providers`）的配置区块（#846 从 `/data` 移出）：
- * 只维护掘金量化（`gm`）的访问凭据；
- * 导入流程本身在 `ImportWizardCard`（#823），本卡不发起任何导入请求。
+ * 数据管理子页「数据提供商凭据」（`/data/providers`）的配置区块：按**服务端目录**逐行渲染
+ * 提供商，每行可展开编辑该提供商的访问凭据；本卡不发起任何导入请求（导入流程在
+ * `ImportWizardCard`，wizard 的完整重做属 #852）。
  *
  * 契约与安全义务（契约 rest §2.12.1 / §4）：
  * - 区块**仅 admin 可见**（父组件用 `v-if` 门控；服务端仍兜底 403 `admin_required`）；
- * - `token` 只展示服务端回读的脱敏值 `"****"`，**任何响应不含明文**；令牌框未被改动时
- *   **原样回传占位符**（契约 §2.12.1「缺失 / 空串 / `"****"` = 保留旧值」）——不得把
- *   占位符当真实值写出，也不得在页面 / 日志展示明文；输入新值则发送新值（覆盖旧令牌）；
- * - 写端点失败是**真错误**，按状态 / `code` 映射中文文案（见 {@link providerSaveErrorText}），
+ * - `status` 是**服务端事实**（configured / unconfigured / corrupt），前端不按 config
+ *   字段自行推导；保存后的状态也以 PUT 响应回读的 `status` 为准；
+ * - `corrupt` 行原样展示 `config_error` 保留的原因（配置文件路径 + 稳定原因码）；
+ * - `token` 只展示服务端下发的脱敏占位符，**任何响应不含明文**；令牌框未被改动时
+ *   **原样回传该占位符**（契约 §2.12.1「缺失 / 空串 / 占位符 = 保留旧值」）——比较基准
+ *   必须是服务端下发的值，前端不硬编码脱敏占位符字面量（服务端换占位符时前端若写死，
+ *   就会把它当新令牌提交、覆盖真实凭据）；输入新值则发送新值（覆盖旧令牌）；
+ * - 写端点失败是**真错误**，按状态映射中文行内文案（见 {@link providerSaveErrorText}），
  *   不静默吞掉、不自动重试；配置在**下一次取数**时生效，无需重启 dzweb。
  *
  * 组件自包含（不碰 Pinia store）：挂载即 GET 提供商目录、保存即 PUT。成功用响应 `config`
- * 回填本地状态（token 统一显示 `"****"`），走常驻行内「已保存」而非 toast
+ * 回填该行输入框、用响应 `status` 更新徽标，走常驻行内「已保存」而非 toast
  * （ADR 0080 决策 4：写操作成功不弹 toast）；失败行内展示错误、保留用户输入。
  *
- * 读失败可重试：展示行内错误 + 「重试」按钮（GET 是幂等读，重试成功后渲染表单）。
+ * 每行独立状态（展开态 / 输入草稿 / 占位符基准 / saving / 保存结果都在行对象上）：
+ * 展开、编辑、保存某一行不影响其它行。
+ *
+ * 读失败可重试：展示行内错误 + 「重试」按钮（GET 是幂等读，重试成功后渲染目录）。
  */
 import { onMounted, ref } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { useFieldId } from '@/composables/useFieldId'
-import type { ProviderView } from '@/types/dataProvider'
+import type { DataProviderStatus, ProviderView } from '@/types/dataProvider'
 
-/** v1 唯一提供商：掘金量化（契约 rest §2.12.1「编译期声明序，v1 只有 gm」）。本票只做这一条 */
-const PROVIDER_ID = 'gm'
+/**
+ * 每一行提供商在组件内的编辑态（#851）：展开 / 草稿 / 占位符基准 / 保存结果全部挂在
+ * 行对象上，因而各行天然隔离（展开或保存一家不会重置另一家的输入）。
+ */
+interface ProviderRow {
+  provider: ProviderView
+  expanded: boolean
+  /** 终端地址草稿：初值 = 服务端回读值（config 为 null 时为空串） */
+  endpointInput: string
+  /** 访问令牌草稿：初值 = 服务端下发的脱敏占位符（config 为 null 时为空串） */
+  tokenInput: string
+  /** 服务端下发的脱敏占位符：提交时「未改动」的比较基准（不硬编码字面量） */
+  maskedToken: string
+  saving: boolean
+  saveError: string
+  saveOk: string
+}
 
-/** label↔input 配对走 `useFieldId`（#233）：同页多实例 / 未来多提供商卡片不会撞 id */
+/** 三档状态的服务端文案与色调（文案可读，不只靠颜色传达） */
+const STATUS_META: Record<DataProviderStatus, {
+  text: string
+  tone: 'success' | 'warning' | 'danger'
+}> = {
+  configured: { text: '已配置', tone: 'success' },
+  unconfigured: { text: '未配置', tone: 'warning' },
+  corrupt: { text: '配置损坏', tone: 'danger' },
+}
+
+/** label↔input 配对走 `useFieldId`（#233）：行内字段按 provider.id 区分，同页多实例不撞 id */
 const fieldId = useFieldId()
 
-/** 读端点三态：loading / loadError（含重试）/ 有 provider */
+/** 读端点三态：loading / loadError（含重试）/ 有目录（含空目录空态） */
 const loading = ref(true)
 const loadError = ref('')
-const provider = ref<ProviderView | null>(null)
+const rows = ref<ProviderRow[]>([])
 
-/**
- * 是否已配置：初值来自 GET 的 `configured`；保存成功后按「原状态 || 本次输入的新令牌 +
- * endpoint 非空」推导（PUT 响应只有 `config`，没有 `configured`，见 save）。
- */
-const configured = ref(false)
+function statusMeta(status: DataProviderStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
+  return STATUS_META[status]
+}
 
-/** 表单草稿：初值 = 服务端回读值；token 保持脱敏占位符 = 保留旧值 */
-const endpointInput = ref('')
-const tokenInput = ref('')
-/**
- * 服务端回读的脱敏占位符（契约 rest §2.12.1）：编辑前的基准值。
- *
- * 不在前端另写 `"****"` 字面量——占位符的真相源是服务端投影（`kDataProviderTokenMask`），
- * 前端若硬编码一份，占位符变更时会把它当新令牌提交、覆盖真实凭据。未配置时为空串。
- */
-const maskedToken = ref('')
+/** 徽标 class：复用全局 `ds-tag--*` 色调 + 本组件 `provider-config__badge--*` 描边 */
+function badgeClass(status: DataProviderStatus): string[] {
+  const { tone } = STATUS_META[status]
+  return [`ds-tag--${tone}`, `provider-config__badge--${tone}`]
+}
 
-/** 提交态：saving 期间按钮禁用防重复提交；成功 / 失败都走行内文案（不弹 toast） */
-const saving = ref(false)
-const saveError = ref('')
-const saveOk = ref('')
+/** 行内面板的稳定 id（供行头 `aria-controls` 关联） */
+function panelId(row: ProviderRow): string {
+  return fieldId(`panel-${row.provider.id}`)
+}
+
+/** 目录项 → 行编辑态：草稿与占位符基准都取自服务端投影，前端不推导 */
+function createRow(provider: ProviderView): ProviderRow {
+  const config = provider.config
+  return {
+    provider,
+    expanded: false,
+    endpointInput: config?.endpoint ?? '',
+    tokenInput: config?.token ?? '',
+    maskedToken: config?.token ?? '',
+    saving: false,
+    saveError: '',
+    saveOk: '',
+  }
+}
 
 /**
  * 读端点失败文案（契约 rest §2.12.1 错误表）：只按状态分支，不回显服务端英文原文。
@@ -87,80 +127,72 @@ function providerSaveErrorText(error: unknown): string {
   return '请求失败，请重试'
 }
 
-/** 拉取提供商目录并回填表单（挂载与「重试」共用；GET 幂等，可反复调用） */
+/** 拉取提供商目录并重建行状态（挂载与「重试」共用；GET 幂等，可反复调用） */
 async function load(): Promise<void> {
   loading.value = true
   loadError.value = ''
-  saveError.value = ''
-  saveOk.value = ''
   try {
     const { providers } = await dataProvidersApi.getProviders()
-    const found = providers.find(item => item.id === PROVIDER_ID) ?? null
-    if (found === null) {
-      // 目录里没有 gm：契约声明 v1 必然存在，缺失说明服务端注册表异常——不静默渲染空表单
-      provider.value = null
-      loadError.value = `未找到提供商 ${PROVIDER_ID} 的配置`
-      return
-    }
-    provider.value = found
-    configured.value = found.configured
-    endpointInput.value = found.config?.endpoint ?? ''
-    // token 只展示服务端回读的脱敏值；config 为 null（未配置）时令牌框为空
-    tokenInput.value = found.config?.token ?? ''
-    maskedToken.value = tokenInput.value
+    rows.value = providers.map(createRow)
   } catch (error: unknown) {
-    provider.value = null
+    rows.value = []
     loadError.value = providerLoadErrorText(error)
   } finally {
     loading.value = false
   }
 }
 
+/** 展开 / 收起某一行（默认收起；各行的展开态互不影响） */
+function toggle(row: ProviderRow): void {
+  row.expanded = !row.expanded
+}
+
 /**
- * 保存配置：PUT 字段级 merge，成功用响应 `config` 回填。
+ * 保存某一行的配置：PUT 字段级 merge，成功用响应 `config` / `status` 回填该行。
  *
- * token 语义（契约 rest §2.12.1）：输入框内容**未被改动**时原样回传占位符 `"****"`，
- * 服务端据此保留旧值；用户输入新值才发送新值。空串同样是「保留旧值」形态。
+ * token 语义（契约 rest §2.12.1）：输入框内容**未被改动**（等于服务端下发的占位符）时
+ * 原样回传该占位符，服务端据此保留旧值；用户输入新值才发送新值。空串同样是「保留旧值」形态。
  */
-async function save(): Promise<void> {
-  if (saving.value || provider.value === null) return
-  saving.value = true
-  saveError.value = ''
-  saveOk.value = ''
-  // 未被改动（等于 GET 回读的占位符）= 原样回传占位符 → 服务端保留旧值；输入新值才发送新值。
-  const submittedToken =
-    tokenInput.value === maskedToken.value ? maskedToken.value : tokenInput.value
+async function save(row: ProviderRow): Promise<void> {
+  if (row.saving) return
+  row.saving = true
+  row.saveError = ''
+  row.saveOk = ''
+  // 比较基准是 GET 拿到的服务端占位符；输入新值才发送新值（清空则发送空串，服务端保留旧值）
+  const submittedToken = row.tokenInput === row.maskedToken ? row.maskedToken : row.tokenInput
   try {
-    const result = await dataProvidersApi.updateProvider(PROVIDER_ID, {
+    const result = await dataProvidersApi.updateProvider(row.provider.id, {
       token: submittedToken,
-      endpoint: endpointInput.value.trim(),
+      endpoint: row.endpointInput.trim(),
     })
-    // 用响应回填：endpoint / 脱敏 token 都以服务端回读为准（响应不含明文）
-    endpointInput.value = result.config.endpoint
-    tokenInput.value = result.config.token
-    maskedToken.value = result.config.token
-    // PUT 响应没有 configured：按 GET 的同一口径自行推导（token 与 endpoint 均非空才
-    // 「配置完整可用」）——保存成功即证明服务端已有非空 token（校验拦住了 token_empty），
-    // 因此这里直接用回读值复算，不引入「本次是否输入新令牌」这类与 GET 不同的第二套判据。
-    configured.value =
-      result.config.token !== '' && result.config.endpoint.trim() !== ''
-    saveOk.value = '已保存'
+    // 用响应回填该行：endpoint / 脱敏 token 都以服务端回读为准（响应不含明文）
+    row.endpointInput = result.config.endpoint
+    row.tokenInput = result.config.token
+    row.maskedToken = result.config.token
+    // 保存后的状态也用服务端回读值（前端不按输入推导）；非 corrupt 时清掉旧原因
+    row.provider = {
+      ...row.provider,
+      config: result.config,
+      status: result.status,
+      config_error: result.status === 'corrupt' ? row.provider.config_error : null,
+    }
+    row.saveOk = '已保存'
   } catch (error: unknown) {
-    saveError.value = providerSaveErrorText(error)
+    row.saveError = providerSaveErrorText(error)
   } finally {
-    saving.value = false
+    row.saving = false
   }
 }
 
-/** 用户开始改表单即清掉上一次保存的结果提示，避免「已保存」与正在编辑的新值并存造成误读 */
-function clearSaveFeedback(): void {
-  saveError.value = ''
-  saveOk.value = ''
+/** 用户开始改该行表单即清掉上一次保存的结果提示，避免「已保存」与正在编辑的新值并存造成误读 */
+function clearSaveFeedback(row: ProviderRow): void {
+  row.saveError = ''
+  row.saveOk = ''
 }
 
 /**
  * 令牌框获得焦点时全选内容：框里只有脱敏占位符，全选后输入新令牌即整体替换，
- * 避免新值被追加在 `****` 之后（否则会把「保留旧值」变成写出一串脏令牌）。
+ * 避免新值被追加在占位符之后（否则会把「保留旧值」变成写出一串脏令牌）。
  */
 function selectTokenText(event: FocusEvent): void {
   const input = event.target as HTMLInputElement | null
@@ -174,7 +206,7 @@ onMounted(() => { void load() })
   <section class="ds-card provider-config" data-test="provider-config-card">
     <h2 class="ds-card__title">数据提供商凭据</h2>
     <p class="ds-card__desc">
-      配置数据提供商（掘金量化）的访问凭据。凭据仅管理员可见，服务端只回读脱敏值；
+      配置数据提供商的访问凭据。凭据仅管理员可见，服务端只回读脱敏值；
       保存后在下一次取数时生效，无需重启服务。
     </p>
 
@@ -200,92 +232,142 @@ onMounted(() => { void load() })
       >重试</button>
     </div>
 
-    <template v-else-if="provider">
-      <div class="provider-config__head" data-test="provider-config-head">
-        <span class="provider-config__name">{{ provider.name }}</span>
-        <span class="provider-config__id" data-test="provider-config-id">{{ provider.id }}</span>
-        <span
-          class="provider-config__badge"
-          :class="configured ? 'provider-config__badge--configured' : 'provider-config__badge--unconfigured'"
-          data-test="provider-config-state"
-        >{{ configured ? '已配置' : '未配置' }}</span>
-      </div>
+    <!-- 空目录是明确事实（服务端未注册任何提供商），不得渲染成「加载中」或错误 -->
+    <div
+      v-else-if="rows.length === 0"
+      class="provider-config__empty"
+      data-test="provider-config-empty"
+    >服务端未注册任何数据提供商</div>
 
-      <div class="provider-config__form">
-        <div class="provider-config__field">
-          <label class="provider-config__label" :for="fieldId('endpoint')">终端地址</label>
-          <div class="ds-input">
-            <input
-              :id="fieldId('endpoint')"
-              v-model="endpointInput"
-              type="text"
-              placeholder="host:port，例如 192.168.0.20:7001"
-              autocomplete="off"
-              data-test="provider-endpoint-input"
-              @input="clearSaveFeedback"
-            >
-          </div>
-          <span class="provider-config__hint">形如 host:port，例如 192.168.0.20:7001</span>
-        </div>
-
-        <div class="provider-config__field">
-          <label class="provider-config__label" :for="fieldId('token')">访问令牌</label>
-          <div class="ds-input">
-            <input
-              :id="fieldId('token')"
-              v-model="tokenInput"
-              type="password"
-              placeholder="尚未配置访问令牌"
-              autocomplete="off"
-              data-test="provider-token-input"
-              @focus="selectTokenText"
-              @input="clearSaveFeedback"
-            >
-          </div>
-          <span class="provider-config__hint">
-            <template v-if="configured">
-              服务端只回读脱敏值 ****；保持 **** 不变提交表示保留现有令牌，输入新值将覆盖现有令牌
-            </template>
-            <template v-else>
-              尚未配置访问令牌；保存后不再回显明文，页面只展示脱敏值 ****
-            </template>
-          </span>
-        </div>
-      </div>
-
-      <div class="provider-config__actions">
-        <button
-          class="ds-btn ds-btn--primary"
-          type="button"
-          :disabled="saving"
-          data-test="provider-save"
-          @click="save"
-        >
-          <span v-if="saving" class="ds-btn__spinner"></span>
-          {{ saving ? '保存中…' : '保存配置' }}
-        </button>
-        <!-- 成功提示走常驻行内文本（ADR 0080 决策 4：写操作成功不弹 toast） -->
-        <span
-          v-if="saveOk"
-          class="provider-config__saved"
-          role="status"
-          aria-live="polite"
-          data-test="provider-save-status"
-        >{{ saveOk }}</span>
-      </div>
-
-      <!-- 失败提示：按状态 / code 映射的中文文案；保留用户输入供修正后重试。
-           role="alert"（既有同类做法：错误即时播报；成功 / 加载态才用 polite） -->
-      <div
-        v-if="saveError"
-        class="ds-alert ds-alert--danger provider-config__alert"
-        role="alert"
-        data-test="provider-save-error"
+    <ul v-else class="provider-config__list">
+      <li
+        v-for="row in rows"
+        :key="row.provider.id"
+        class="provider-config__row"
+        data-test="provider-config-row"
       >
-        <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
-        <span>{{ saveError }}</span>
-      </div>
-    </template>
+        <!-- 行头用原生 <button>：Tab 可达 + Enter/Space 由浏览器原生派发 click；
+             aria-expanded 随展开态变化，aria-controls 指向该行面板 -->
+        <button
+          type="button"
+          class="provider-config__row-head"
+          :aria-expanded="row.expanded"
+          :aria-controls="panelId(row)"
+          data-test="provider-config-row-head"
+          @click="toggle(row)"
+        >
+          <span class="provider-config__name">{{ row.provider.name }}</span>
+          <!-- 提供商标识：等宽便于与配置文件 / 日志里的 `dzdp_<id>` 对照 -->
+          <span class="provider-config__id" data-test="provider-config-id">{{ row.provider.id }}</span>
+          <!-- 状态徽标：文案来自服务端 `status` 三档（不只靠颜色传达） -->
+          <span
+            class="ds-tag"
+            :class="badgeClass(row.provider.status)"
+            data-test="provider-config-state"
+          >{{ statusMeta(row.provider.status).text }}</span>
+          <span
+            class="provider-config__chevron"
+            :class="{ 'is-expanded': row.expanded }"
+            aria-hidden="true"
+          >
+            <Icon name="chevron_down_large" :size="16" />
+          </span>
+        </button>
+
+        <div
+          v-if="row.expanded"
+          :id="panelId(row)"
+          class="provider-config__panel"
+          data-test="provider-config-panel"
+        >
+          <!-- 配置损坏：原样展示服务端保留的原因（配置文件路径 + 稳定原因码，不含明文） -->
+          <p
+            v-if="row.provider.status === 'corrupt'"
+            class="provider-config__corrupt"
+            data-test="provider-corrupt-reason"
+          >配置损坏：{{ row.provider.config_error }}</p>
+
+          <div class="provider-config__form">
+            <div class="provider-config__field">
+              <label class="provider-config__label" :for="fieldId(`endpoint-${row.provider.id}`)">终端地址</label>
+              <div class="ds-input">
+                <input
+                  :id="fieldId(`endpoint-${row.provider.id}`)"
+                  v-model="row.endpointInput"
+                  type="text"
+                  placeholder="host:port，例如 192.168.0.20:7001"
+                  autocomplete="off"
+                  data-test="provider-endpoint-input"
+                  @input="clearSaveFeedback(row)"
+                >
+              </div>
+              <span class="provider-config__hint">形如 host:port，例如 192.168.0.20:7001</span>
+            </div>
+
+            <div class="provider-config__field">
+              <label class="provider-config__label" :for="fieldId(`token-${row.provider.id}`)">访问令牌</label>
+              <div class="ds-input">
+                <input
+                  :id="fieldId(`token-${row.provider.id}`)"
+                  v-model="row.tokenInput"
+                  type="password"
+                  placeholder="尚未配置访问令牌"
+                  autocomplete="off"
+                  data-test="provider-token-input"
+                  @focus="selectTokenText"
+                  @input="clearSaveFeedback(row)"
+                >
+              </div>
+              <span class="provider-config__hint">
+                <template v-if="row.provider.status === 'configured'">
+                  服务端只回读脱敏值；保持脱敏值不变提交表示保留现有令牌，输入新值将覆盖现有令牌
+                </template>
+                <!-- 损坏态没有可回读的旧值：如实说明，不把它说成「尚未配置」 -->
+                <template v-else-if="row.provider.status === 'corrupt'">
+                  配置损坏时无法回读已存令牌；修复配置文件后刷新页面
+                </template>
+                <template v-else>
+                  尚未配置访问令牌；保存后不再回显明文，页面只展示服务端下发的脱敏值
+                </template>
+              </span>
+            </div>
+          </div>
+
+          <div class="provider-config__actions">
+            <button
+              class="ds-btn ds-btn--primary"
+              type="button"
+              :disabled="row.saving"
+              data-test="provider-save"
+              @click="save(row)"
+            >
+              <span v-if="row.saving" class="ds-btn__spinner"></span>
+              {{ row.saving ? '保存中…' : '保存配置' }}
+            </button>
+            <!-- 成功提示走常驻行内文本（ADR 0080 决策 4：写操作成功不弹 toast） -->
+            <span
+              v-if="row.saveOk"
+              class="provider-config__saved"
+              role="status"
+              aria-live="polite"
+              data-test="provider-save-status"
+            >{{ row.saveOk }}</span>
+          </div>
+
+          <!-- 失败提示：按状态映射的中文文案；保留用户输入供修正后重试。
+               role="alert"（既有同类做法：错误即时播报；成功 / 加载态才用 polite） -->
+          <div
+            v-if="row.saveError"
+            class="ds-alert ds-alert--danger provider-config__alert"
+            role="alert"
+            data-test="provider-save-error"
+          >
+            <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
+            <span>{{ row.saveError }}</span>
+          </div>
+        </div>
+      </li>
+    </ul>
   </section>
 </template>
 
@@ -310,12 +392,43 @@ onMounted(() => { void load() })
   align-self: flex-start;
 }
 
-.provider-config__head {
+.provider-config__empty {
+  padding: var(--spacer-24) 0;
+  color: var(--text-tertiary);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+}
+
+/* 目录列表：逐提供商一行，行间用分隔线而不是各自成卡（低频配置，避免视觉碎片） */
+.provider-config__list {
+  margin: var(--spacer-16) 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border-neutral-l1);
+}
+
+.provider-config__row {
+  border-bottom: 1px solid var(--border-neutral-l1);
+}
+
+/* 行头是原生 button：重置按钮外观但保留键盘焦点环（全站 :focus-visible 规则负责画环） */
+.provider-config__row-head {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--spacer-8);
-  margin-top: var(--spacer-16);
+  width: 100%;
+  padding: var(--spacer-12) 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.provider-config__row-head:hover {
+  background: var(--bg-overlay-l1);
 }
 
 .provider-config__name {
@@ -333,23 +446,43 @@ onMounted(() => { void load() })
   line-height: var(--body-xs-line-height);
 }
 
-/* 配置状态徽标：文案来自 `configured`（配置是否完整可用），不只靠颜色传达 */
-.provider-config__badge {
-  padding: 0 var(--spacer-8);
-  border: 1px solid var(--border-neutral-l1);
-  border-radius: var(--radius-4);
-  font-size: var(--body-xs-font-size);
-  line-height: var(--body-xs-line-height);
-}
-
-.provider-config__badge--configured {
+/* 状态徽标：文案三档（已配置 / 未配置 / 配置损坏），色调复用全局 ds-tag 变体 */
+.provider-config__badge--success {
   border-color: var(--status-success-default);
-  color: var(--status-success-default);
 }
 
-.provider-config__badge--unconfigured {
+.provider-config__badge--warning {
   border-color: var(--status-warning-default);
-  color: var(--status-warning-default);
+}
+
+.provider-config__badge--danger {
+  border-color: var(--status-error-default);
+}
+
+/* 展开箭头：收起指向下，展开旋转 180° 指向上（与 SyncSelect 同一范式） */
+.provider-config__chevron {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  color: var(--icon-tertiary);
+  transition: transform 120ms ease;
+}
+
+.provider-config__chevron.is-expanded {
+  transform: rotate(180deg);
+}
+
+.provider-config__panel {
+  padding-bottom: var(--spacer-16);
+}
+
+/* 损坏原因：与服务端事实同样重要，用 danger 语义色而不是灰字 */
+.provider-config__corrupt {
+  margin: 0 0 var(--spacer-12);
+  color: var(--status-error-default);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  overflow-wrap: anywhere;
 }
 
 /* 表单列宽收窄：凭据字段是「短值」，不需要占满整张卡片 1600px 的宽度 */
@@ -358,7 +491,6 @@ onMounted(() => { void load() })
   flex-direction: column;
   gap: var(--spacer-12);
   max-width: 480px;
-  margin-top: var(--spacer-16);
 }
 
 .provider-config__field {

@@ -1169,8 +1169,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
     {
       "id": "gm",
       "name": "掘金量化",
-      "configured": true,
+      "status": "configured",
       "config": { "token": "****", "endpoint": "192.168.0.20:7001" },
+      "config_error": null,
       "sdk_version": "3.9.10",
       "product_classes": ["futures", "option"],
       "disabled_product_classes": [
@@ -1189,8 +1190,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | providers | array\<object\> | 编译期提供商注册表声明序；v1 只有 gm |
 | providers[].id | string | 提供商标识，也是配置键与 `gateway` 后缀（`dzdp_<id>`，v1 即掘金量化的 dzdp_gm） |
 | providers[].name | string | 展示名 |
-| providers[].configured | bool | 配置是否完整可用（token 与 endpoint 均非空） |
-| providers[].config | object / null | 凭据配置的脱敏投影；未配置 = null，token 恒为 `"****"` |
+| providers[].status | string | 三档状态，**服务端下发的事实**（前端不自行推导）：`configured` = 配置完整可用（token 与 endpoint 均非空）；`unconfigured` = 文件缺失 / 字段为空，尚无可用配置；`corrupt` = 配置文件读取（含缺失时的自愈落盘）或解析失败 |
+| providers[].config | object / null | 凭据配置的脱敏投影；`unconfigured` / `corrupt` = null，token 恒为 `"****"` |
+| providers[].config_error | string / null | 仅 `status=corrupt` 非 null：保留的损坏原因（配置文件路径 + 稳定原因码，**不含 token 明文**），供运维定位 |
 | providers[].sdk_version | string / null | 实际加载的提供商 SDK 版本（供排查时对齐版本）；SDK 缺失 = null |
 | providers[].product_classes | array\<string\> | v1 开出的品类：futures / option（合约语义字段完整） |
 | providers[].disabled_product_classes | array\<object\> | 禁用品类及原因：股票 / 基金 / 债券在合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验 |
@@ -1198,7 +1200,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | providers[].scopes | array\<string\> | 支持的范围种类（见 §2.12.2） |
 | providers[].modes | array\<string\> | 支持的模式：补缺 / 覆盖（字段语义见契约 instrument §4.2） |
 
-**配置真相源**：独立配置文件（与交易接口配置同构：**明文存储、上报 / 序列化路径脱敏、仅 admin 可读写**；文件缺失时由进程自动生成默认值，仓库不保留模板文件）。REST 读取是投影。
+**「配置损坏」与「未配置」是两个不同状态，不得合并**：前者表示配置文件存在但读失败 / 解析失败（此时**禁止**回落默认值，原因经 `config_error` 保留），后者表示确实没有可用配置。状态是逐条目的服务端事实：每个 `providers[]` 条目按自己的提供商投影，`config` 只投影给 `config.provider` 与条目 `id` 相同的提供商（不匹配 = `unconfigured`，一家提供商的配置不会显示到另一家的行上）。
+
+**配置真相源**：独立配置文件（与交易接口配置同构：**明文存储、上报 / 序列化路径脱敏、仅 admin 可读写**；文件缺失时由进程自动生成默认值，仓库不保留模板文件）。REST 读取是投影。读端点**不因配置损坏而失败**（整页仍可用于查看其它提供商与定位原因），损坏只体现在该条目的 `status` / `config_error` 上。
 
 `PUT /api/data-import/providers/{provider}`（**仅 admin**）写配置，请求体字段级 merge、缺失字段保留旧值：
 
@@ -1207,8 +1211,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 ```
 
 - `token` **缺失 / 空串 / `"****"` 均表示保留旧值**（与契约 td-config 的密码占位符同口径；用户真实 token 恰为 `"****"` 时无法经本端点设置）。
-- 响应 200：`{"ok":true,"config":{…}}`（config 为回读的脱敏配置，形状同 providers[].config）。配置在**下一次取数**时生效（取数子进程启动时读取），不需要重启 dzweb。
-- 配置内容非法（JSON 解析失败 / 校验失败）时，读取端点回 500 并说明原因，**不得静默回落默认值**——凭据是运维资产，静默清空比明确报错更危险（与契约 td-config §6 的「非法即致命」同口径，只是这里降级为「拒绝使用该配置」）。
+- 响应 200：`{"ok":true,"config":{…},"status":"configured"}`（config 为回读的脱敏配置，形状同 providers[].config；`status` 同为服务端回读事实——保存校验要求 token 非空、endpoint 合法，故成功保存后恒为 `configured`，前端不得自行推导）。配置在**下一次取数**时生效（取数子进程启动时读取），不需要重启 dzweb。
+- 写端点遇到既有配置文件不可读 / 非法时回 500，**不静默回落默认值**——凭据是运维资产，静默清空 / 覆盖比明确报错更危险（与契约 td-config §6 的「非法即致命」同口径）；此时旧文件保持原样。读端点的损坏态处理见上（三档 `status`）。
 
 **错误**：
 
@@ -1217,7 +1221,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 403 | `{"error":"admin required","code":"admin_required"}` | 非 admin |
 | 400 | `{"error":"invalid provider","code":"invalid_provider"}` | PUT 的 provider 不在提供商目录 |
 | 400 | `{"error":"bad request"}` | token / endpoint 类型或长度非法（无 `code`） |
-| 500 | `{"error":"provider config failed","code":"provider_config_failed"}` | 配置文件读 / 写失败（**确定失败**：写失败时旧配置保持不变） |
+| 500 | `{"error":"provider config failed","code":"provider_config_failed"}` | PUT 的配置文件读 / 写失败（**确定失败**：旧配置保持不变）；GET 仅服务端装配错误走这一行——配置损坏不在此列，见 `providers[].status` |
 
 #### 2.12.2 创建批次
 
