@@ -121,10 +121,8 @@ def check_subject(subject: str) -> list[tuple[str, str]]:
     if double is not None:
         violations.append((
             "double-prefix",
-            f"subject stacks two type prefixes ({double.group(0).strip()!r}); the outer prefix "
-            "is the real type and the rest of the subject is a raw issue title, so readers "
-            "cannot tell which type is genuine. Derive the PR title from the issue title "
-            "(<type>(#<n>): <subject>) or pass --title explicitly (#863)",
+            f"subject stacks two type prefixes ({double.group(0).strip()!r}); keep exactly one "
+            "'<type>(#<n>): <subject>' prefix and move the rest into the description (#863)",
         ))
 
     # R3 与 R1 独立：即使前缀不合法也要报 auto-close 形态（两者修复动作不同）。

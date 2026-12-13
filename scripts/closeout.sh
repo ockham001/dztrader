@@ -412,6 +412,17 @@ FAKE_GIT
         echo "selftest FAIL [无法派生时必须打印候选标题与 --title 提示]" >&2
         fails=$((fails + 1))
     fi
+    # 候选的第二个分支：标题有类型段但形态不合规（作用域不是票号）→ 候选按第一段类型重组，
+    # 锁住 `_candidate_pr_title` 的分组下标（BASH_REMATCH[4]）。
+    _se_write_markers
+    SE_ISSUE_TITLE="feat(ui): 任意主题"
+    _se_case "作用域形态不合规 → 拒绝且候选按第一段重组" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q -- "候选：feat(#999): 任意主题" "$tmp/err"; then
+        echo "selftest ok [无法派生时的候选按第一段类型重组]"
+    else
+        echo "selftest FAIL [候选未按第一段类型重组，期望 feat(#999): 任意主题]" >&2
+        fails=$((fails + 1))
+    fi
     # 显式 --title 仍然优先、不依赖派生结果（不回归）。
     _se_write_markers
     _se_case "显式 --title 优先于派生" 0 1 1 1 \
@@ -726,7 +737,8 @@ else
                 "issue #$ISSUE 的标题无法派生 PR 标题：$ISSUE_TITLE" \
                 "期望形态 '<type>(#<n>): <subject>' 或 '<type>: <subject>'（类型取标题第一段，作用域用本票号）。" \
                 "候选：$CANDIDATE_PR_TITLE" \
-                "显式指定：--title \"$CANDIDATE_PR_TITLE\"（或把 issue 标题改成上述形态之一）"
+                "显式指定：--title \"$CANDIDATE_PR_TITLE\"（或把 issue 标题改成上述形态之一）" \
+                "nothing was pushed, no PR was created"
         }
         PR_TITLE="$DERIVED_PR_TITLE"
     fi
