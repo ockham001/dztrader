@@ -21,7 +21,8 @@
 #   ./scripts/gate.sh ledger [check_ledger.py 参数...]  # 台账体检（只读；spec 母票/悬空承诺/triage/拍板记录）
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
 #   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
-#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定自测（不碰工作区）
+#   ./scripts/gate.sh smoke-ui                       # 布局/响应式冒烟（需 Chromium+栈+凭据；前置不满足 SKIP）
+#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定 + smoke verdict 自测（不碰工作区）
 #
 # 行为:
 #   - 输出落 `.cache/gate/<cmd>-<时间戳>.log`（gitignored）；真实命名见下方 LOG= 行：
@@ -48,7 +49,9 @@
 #   - `./scripts/gate.sh --selftest`：分槽写入 + 票型放行判定的自测（临时 git 仓库，
 #     不碰工作区；判定逻辑实现在 scripts/gate_status.py，pre-push 共用同一份）。覆盖
 #     部分运行不落槽（preflight --only / --help、build --target、test --test-name）
-#     与整轮落槽（preflight / build / test）两侧。#633 C7 / #712。
+#     与整轮落槽（preflight / build / test）两侧。#633 C7 / #712。另含 smoke 命令的
+#     rc=3 -> `gate: SKIPPED` 映射（#864，假叶子脚本）与 `scripts/smoke-ui.sh --selftest`
+#     （它覆盖 SKIP/STRICT/rc 透传契约，随本步进入 CI）。
 #   - preflight 不取构建锁（只读检查 + 前端 lint），其前端阶段与构建里的 npm 安装
 #     可能重叠 —— 由 preflight.sh 自身的 npm 门控脚本处理。
 #   - **preflight 的部分运行不写放行槽位（#633 C7）**：`gate.sh preflight --only <step>` /
@@ -116,7 +119,17 @@ if [ "$CMD" = "--selftest" ]; then
     cp "$ROOT/scripts/gate.sh" "$sel_tmp/scripts/gate.sh"
     cp "$ROOT/scripts/ccache-env.sh" "$sel_tmp/scripts/ccache-env.sh"
     chmod +x "$sel_tmp/scripts/gate.sh"
-    printf '#!/usr/bin/env bash\nexit 0\n' >"$sel_tmp/scripts/check_ledger.py"
+    # 假 check_ledger.py：默认 rc=0；FAKE_LEDGER_SKIP3=1 时返回 rc=3 且日志带 `ledger: SKIP`
+    # ——用来钉住 skip_rc3 的**命令白名单**这一条（ledger 不是 smoke 命令，rc=3 也不能算 SKIP）。
+    cat >"$sel_tmp/scripts/check_ledger.py" <<'SEL_FAKE_LEDGER'
+#!/usr/bin/env bash
+echo "fake ledger: args=$*"
+if [ "${FAKE_LEDGER_SKIP3:-0}" = "1" ]; then
+    echo "ledger: SKIP: fake skip marker"
+    exit 3
+fi
+exit 0
+SEL_FAKE_LEDGER
     chmod +x "$sel_tmp/scripts/check_ledger.py"
     # 假 preflight.sh（#633 C7）：只为断言「部分运行不落槽 / 整轮落槽」。
     # 真脚本跑一轮 30 步要 4–5 min，且需要 clang-format / node_modules——端到端断言要的
@@ -394,12 +407,114 @@ SEL_FAKE_TEST
         fi
         sel_case_idx=$((sel_case_idx + 1))
     done
+
+    # c) smoke 命令的 rc -> verdict 映射（#864）：`run_and_report` 原先把 SKIP 特判写死成
+    #    `[ "$cmd" = "smoke-live" ] && grep 'smoke-live: SKIP'`，照抄一份给 smoke-ui 就会打出
+    #    `gate: FAILED rc=3`。现在判据只有 skip_rc3()（命令白名单 + rc=3 + 日志 SKIP 标记），
+    #    用假叶子脚本把四条钉住：rc=3 且带 SKIP 标记 -> `gate: SKIPPED` + gate 退出 0；
+    #    rc=1/2（有 finding / 参数写错）-> `gate: FAILED` 且退出码原样（fail-safe，用法错误
+    #    不许变成 SKIP）；rc=3 但**没有** SKIP 标记 -> 仍 FAILED（只信退出码会把崩溃读成 SKIP）。
+    #    真叶子脚本的 SKIP/STRICT 契约由它自己的 `--selftest` 覆盖（见本块末尾的 d）。
+    cat >"$sel_tmp/scripts/smoke-ui.sh" <<'SEL_FAKE_SMOKE_UI'
+#!/usr/bin/env bash
+# 假 smoke-ui：只为钉住 gate.sh 的 rc -> verdict 映射，不碰浏览器 / 栈 / 凭据。
+case "${FAKE_SMOKE_UI_MODE:-skip}" in
+    skip)
+        echo "smoke-ui: SKIP: preconditions unmet: chromium"
+        echo "smoke-ui: SKIP: nothing was verified (viewport-smoke did not run)"
+        exit 3
+        ;;
+    help) echo "fake smoke-ui help output" ;;
+    no-mark) exit 3 ;;
+    findings)
+        echo "smoke-ui: 视口冒烟结果：3 失败"
+        exit 1
+        ;;
+    usage)
+        echo "smoke-ui: error: unknown argument: --bogus" >&2
+        exit 2
+        ;;
+esac
+SEL_FAKE_SMOKE_UI
+    chmod +x "$sel_tmp/scripts/smoke-ui.sh"
+    sel_smoke_expect() {
+        # $1=假叶子模式 $2=叶子 rc（只为把标签写清楚）$3=期望的 **gate** 退出码
+        # $4=必须出现的 verdict $5=必须不出现的 verdict
+        local mode="$1" leaf_rc="$2" want_rc="$3" want_re="$4" forbid_re="$5" out rc
+        out="$(FAKE_SMOKE_UI_MODE="$mode" "$sel_tmp/scripts/gate.sh" smoke-ui 2>&1)"
+        rc=$?
+        if [ "$rc" -ne "$want_rc" ]; then
+            echo "selftest FAIL smoke-ui rc mapping ($mode): gate rc=$rc want=$want_rc" >&2
+            printf '%s\n' "$out" >&2
+            sel_fails=$((sel_fails + 1))
+            return
+        fi
+        if ! printf '%s\n' "$out" | grep -q "$want_re"; then
+            echo "selftest FAIL smoke-ui rc mapping ($mode): output lacks '$want_re'" >&2
+            printf '%s\n' "$out" >&2
+            sel_fails=$((sel_fails + 1))
+            return
+        fi
+        if printf '%s\n' "$out" | grep -q "$forbid_re"; then
+            echo "selftest FAIL smoke-ui rc mapping ($mode): output must not contain '$forbid_re'" >&2
+            printf '%s\n' "$out" >&2
+            sel_fails=$((sel_fails + 1))
+            return
+        fi
+        echo "selftest ok smoke-ui (leaf rc=$leaf_rc -> gate rc=$want_rc -> $want_re; $mode)"
+    }
+    sel_smoke_expect skip 3 0 'gate: SKIPPED smoke-ui' 'gate: FAILED'
+    sel_smoke_expect findings 1 1 'gate: FAILED smoke-ui' 'gate: SKIPPED'
+    sel_smoke_expect usage 2 2 'gate: FAILED smoke-ui' 'gate: SKIPPED'
+    sel_smoke_expect no-mark 3 3 'gate: FAILED smoke-ui' 'gate: SKIPPED'
+
+    # c2) 白名单这一条要有判别力（#864 审查 NB-2）：把 skip_rc3 的白名单校验删掉后上面四条
+    #     仍全绿，所以必须有一例**非 smoke 命令**带 rc=3 + `SKIP` 标记，仍判 FAILED。
+    sel_ledger_skip3_out="$(FAKE_LEDGER_SKIP3=1 "$sel_tmp/scripts/gate.sh" ledger 2>&1)"
+    sel_ledger_skip3_rc=$?
+    if [ "$sel_ledger_skip3_rc" -ne 3 ] ||
+        ! printf '%s\n' "$sel_ledger_skip3_out" | grep -q 'gate: FAILED ledger' ||
+        printf '%s\n' "$sel_ledger_skip3_out" | grep -q 'gate: SKIPPED'; then
+        echo "selftest FAIL skip whitelist: ledger rc=3 + 'ledger: SKIP' must stay FAILED (rc=$sel_ledger_skip3_rc)" >&2
+        printf '%s\n' "$sel_ledger_skip3_out" >&2
+        sel_fails=$((sel_fails + 1))
+    else
+        echo "selftest ok skip whitelist ignores non-smoke commands (ledger rc=3 -> gate: FAILED)"
+    fi
+
+    # c3) `--help` 直接透传、不落槽（#864 审查 NB-5 / F3）：走 run_and_report 会被收进日志、
+    #     成功时只回显末尾 8 行，帮助文本等于看不见，而且会打一个「什么都没验」的 `gate: OK`。
+    rm -f "$sel_tmp/.cache/gate/last-status-smoke-ui" "$sel_tmp/.cache/gate/last-status"
+    sel_help_out="$(FAKE_SMOKE_UI_MODE=help "$sel_tmp/scripts/gate.sh" smoke-ui --help 2>&1)"
+    sel_help_rc=$?
+    if [ "$sel_help_rc" -ne 0 ] ||
+        ! printf '%s\n' "$sel_help_out" | grep -q 'fake smoke-ui help output' ||
+        printf '%s\n' "$sel_help_out" | grep -q 'gate: OK' ||
+        [ -f "$sel_tmp/.cache/gate/last-status-smoke-ui" ]; then
+        echo "selftest FAIL smoke-ui --help must pass through unchanged and write no gate slot (rc=$sel_help_rc)" >&2
+        printf '%s\n' "$sel_help_out" >&2
+        sel_fails=$((sel_fails + 1))
+    else
+        echo "selftest ok smoke-ui --help passes through and records no slot"
+    fi
+
+    # d) 叶子脚本自己的自测（#864）：前置缺项 -> SKIP、STRICT=1 -> 非 0、rc 透传，
+    #    用假 PATH（假 node）+ 假 base URL，**不依赖真实浏览器 / 真实登录 / 真实栈**。
+    #    挂在这里而不是新增 preflight 步骤：`check_gate_status` 已经跑 `gate.sh --selftest`，
+    #    于是 CI 的 `preflight --c-only` 自动覆盖到，preflight 的步骤清单不必动。
+    if [ -x "$ROOT/scripts/smoke-ui.sh" ]; then
+        "$ROOT/scripts/smoke-ui.sh" --selftest || sel_fails=$((sel_fails + 1))
+    else
+        echo "selftest FAIL smoke-ui.sh not found or not executable: $ROOT/scripts/smoke-ui.sh" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
     rm -rf "$sel_tmp"
     if [ "$sel_fails" -ne 0 ]; then
         echo "selftest FAILED: $sel_fails case(s)" >&2
         exit 1
     fi
-    echo "selftest: gate status slots + push admission behave as expected"
+    echo "selftest: gate status slots + push admission + smoke verdicts behave as expected"
     exit 0
 fi
 
@@ -555,8 +670,9 @@ detect_local_run_params() {
 # 前端子命令的报告（**不写分命令槽**，理由见 dispatch 处）。
 #
 # 与 run_and_report 的**已知差异**（有意，不是遗漏）：本函数不做 #516 的
-# `Subprocess aborted` 特判，也不做 smoke-live 的 SKIP 特判——前者的判据是 ctest 的
-# 退出期 abort（前端测试不经过 ctest），后者只属于 smoke-live。摘录口径相同
+# `Subprocess aborted` 特判，也不做 smoke 命令（smoke-live / smoke-ui）的 SKIP 特判
+# ——前者的判据是 ctest 的退出期 abort（前端测试不经过 ctest），后者只属于那两个
+# smoke 叶子脚本。摘录口径相同
 # （同样打 FAILED 两次、同样给错误行与末尾 30 行），免得两套日志形态。
 run_and_report_frontend() {
     "$ROOT/scripts/frontend-check.sh" >"$LOG" 2>&1
@@ -580,6 +696,25 @@ run_and_report_frontend() {
         echo "gate: FAILED frontend rc=$rc (log: .cache/gate/$(basename "$LOG"))" >&2
     fi
     return "$rc"
+}
+
+# 用退出码 3 表示 SKIP 的 smoke 命令（#864）。
+#
+# **为什么是列表而不是再写一处 `[ "$cmd" = "smoke-xxx" ]`**：原先这里写死 `smoke-live`，
+# 照抄一份给 smoke-ui 就会打出 `gate: FAILED rc=3`——把「什么都没验」标成失败还算轻的，
+# 真正的坑在反过来：新命令若被误判成 0，`gate: OK` 会把「没验」读成绿（本仓最忌讳的
+# 失败形态）。所以判据只留这一处：rc=3 + 日志里有该命令自己的 `SKIP` 标记。
+# 两个条件都必须要：只信 rc，某个脚本崩溃/被信号打断返回 3 时就会被误读成「前置不满足」。
+SKIP_RC3_CMDS=" smoke-live smoke-ui "
+skip_rc3() {
+    # $1=命令名 $2=退出码 $3=日志路径；命中返回 0
+    local cmd="$1" rc="$2" log="$3"
+    [ "$rc" -eq 3 ] || return 1
+    case "$SKIP_RC3_CMDS" in
+        *" $cmd "*) ;;
+        *) return 1 ;;
+    esac
+    grep -q "^$cmd: SKIP" "$log"
 }
 
 run_and_report() {
@@ -606,9 +741,10 @@ run_and_report() {
     if [ "$fail_tail" -lt 30 ]; then
         fail_tail=30
     fi
-    if [ "$rc" -eq 3 ] && [ "$cmd" = "smoke-live" ] && grep -q 'smoke-live: SKIP' "$LOG"; then
-        # smoke-live 用退出码 3 表示 SKIP；但 gate.sh 的 run_and_report 只有 0/非 0 两态，
-        # 这里特判：SKIP 既不是通过也不是失败，单独给一个不会被误读成绿的 verdict。
+    if skip_rc3 "$cmd" "$rc" "$LOG"; then
+        # smoke-live / smoke-ui 用退出码 3 表示 SKIP（判据集中在 skip_rc3，见其定义处）；
+        # 但 gate.sh 的 run_and_report 只有 0/非 0 两态，这里特判：SKIP 既不是通过也不是
+        # 失败，单独给一个不会被误读成绿的 verdict。
         tail -n "$ok_tail" "$LOG"
         echo "gate: SKIPPED $cmd — nothing was verified (preconditions unmet)"
         return 0
@@ -652,6 +788,25 @@ case "$CMD" in
         # 不进分命令槽（gate_status）：它永不是推送放行条件。
         dz_export_ccache_env "$ROOT"
         run_and_report smoke-live "$ROOT/scripts/smoke-live.sh" "${ARGS[@]}"
+        ;;
+    smoke-ui)
+        # 布局 / 响应式冒烟（#864）：`docs/development-checklist.md` 的 A10 要求的本地验收
+        # 脚本（五档视口 × 浅深两主题，零依赖 CDP）。它**不进 CI / preflight**——需要真实
+        # 浏览器 + 起栈，而本机常态是「没有 Chromium」。因此与 smoke-live 同构：
+        # 叶子脚本前置不满足 -> 退出码 3 -> 这里打 `gate: SKIPPED`（gate 退出 0），
+        # DZ_SMOKE_UI_STRICT=1 时叶子脚本自己改成非 0（语义在叶子，gate.sh 只做 rc 映射）。
+        # rc=2（参数写错）照旧是 FAILED：用法错误不能变成一次「什么都没验」的体面结论。
+        # 它同样不进 gate_status 的放行矩阵；落槽沿用现状（写了但永不被读取）。
+        #
+        # **`--help` 直接透传**（#864 审查 F3/NB-5）：走 run_and_report 会把输出收进日志、
+        # 成功时只回显末尾 8 行——帮助文本等于看不见；而且 rc=0 会打一个「什么都没验」的
+        # `gate: OK smoke-ui`。帮助不是一次门禁运行，所以不落槽、不产生 verdict 行。
+        for arg in ${ARGS[@]+"${ARGS[@]}"}; do
+            case "$arg" in
+                -h | --help) exec "$ROOT/scripts/smoke-ui.sh" "${ARGS[@]}" ;;
+            esac
+        done
+        run_and_report smoke-ui "$ROOT/scripts/smoke-ui.sh" "${ARGS[@]}"
         ;;
     ledger)
         # 台账体检：只读、不碰构建树，但同样落日志 + 返回真实退出码。
@@ -759,7 +914,7 @@ case "$CMD" in
         exit "$pf_rc"
         ;;
     *)
-        echo "error: unknown gate command: $CMD (build|test|preflight|frontend|ledger|wait-ci|smoke-live)" >&2
+        echo "error: unknown gate command: $CMD (build|test|preflight|frontend|ledger|wait-ci|smoke-live|smoke-ui)" >&2
         exit 2
         ;;
 esac
