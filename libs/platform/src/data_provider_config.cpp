@@ -35,11 +35,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 namespace {
 
-/// 脱敏占位符：与契约 rest §2.12.1 的 token 投影一致（提交该占位符表示保留旧值）
+/// 脱敏占位符：用于自由文本里出现的明文 token 子串（错误消息兜底）
 constexpr std::string_view kRedactedTokenPlaceholder = "<TOKEN>";
-
-/// token 投影占位符（REST 读取用；与契约 rest §2.12.1 一致）
-constexpr std::string_view kMaskedToken = "****";
 
 /// endpoint 形态：恰好一个 ':'、host 段非空且不含空白、port 段为 1–65535 的十进制数。
 ///
@@ -82,6 +79,25 @@ constexpr std::string_view kMaskedToken = "****";
 /// 构造 / 比较临时 std::string。
 [[nodiscard]] bool is_known_provider(std::string_view provider) noexcept {
     return provider == kDataProviderIdGm;
+}
+
+/// 配置文件字段校验（`data_provider_config_save_problem` 与
+/// `data_provider_config_problem` 共用的唯一实现）。
+///
+/// 只判「字段本身是否合法」，**不判** enabled——停用是合法配置；取数可用性（含 enabled）
+/// 由 `data_provider_config_problem` 在本函数之后追加。顺序即契约：先能力（提供商标识），
+/// 再凭据完整性（令牌 → 终端地址）。
+[[nodiscard]] const char* configuration_field_problem(const DataProviderConfig& config) noexcept {
+    if (!is_known_provider(config.provider)) {
+        return "provider_unknown";
+    }
+    if (config.token.empty()) {
+        return "token_empty";
+    }
+    if (!is_endpoint_valid(config.endpoint)) {
+        return "endpoint_invalid";
+    }
+    return nullptr;
 }
 
 /// 读文件 → 解析 → 校验根是 object。
@@ -171,26 +187,27 @@ void save_data_provider_config(const std::filesystem::path& path,
 }
 
 const char* data_provider_config_problem(const DataProviderConfig& config) noexcept {
-    // 顺序即契约（见头文件）：先能力问题（提供商标识 / 启用），再凭据完整性
+    // 顺序即契约（见头文件）：先能力问题（提供商标识 / 启用），再凭据完整性。
+    // provider / 启用的判定在这里，字段校验复用 configuration_field_problem（单一实现）。
     if (!is_known_provider(config.provider)) {
         return "provider_unknown";
     }
     if (!config.enabled) {
         return "provider_disabled";
     }
-    if (config.token.empty()) {
-        return "token_empty";
-    }
-    if (!is_endpoint_valid(config.endpoint)) {
-        return "endpoint_invalid";
-    }
-    return nullptr;
+    return configuration_field_problem(config);
+}
+
+const char* data_provider_config_save_problem(const DataProviderConfig& config) noexcept {
+    // 保存校验不判 enabled：停用是合法配置（取数端拒绝即可，不是写不进的脏数据）
+    return configuration_field_problem(config);
 }
 
 nlohmann::json data_provider_config_safe_json(const DataProviderConfig& config) {
-    nlohmann::json safe = config;
-    safe["token"] = std::string(kMaskedToken);
-    return safe;
+    // 契约 rest §2.12.1：config 投影只有 token + endpoint 两个键（provider 是外层数组
+    // 元素的键、enabled 不在 REST 投影内）。token 恒为脱敏占位符，明文不得离开本模块。
+    return nlohmann::json{{"token", std::string(kDataProviderTokenMask)},
+                          {"endpoint", config.endpoint}};
 }
 
 std::string redact_data_provider_token(std::string_view text, const DataProviderConfig& config) {

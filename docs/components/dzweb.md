@@ -156,17 +156,36 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   §2.11.5 的事实，但**自 #734 起不再有 UI 载体**——删除确认框只展示中性通用提示（不声称「不可撤销」，
   对 `instruments` 不成立），前端也不按表名硬编码逐表文案。
 
-## 第三方导入（#821，契约 rest §2.12）
+## 第三方导入（#821 / #822，契约 rest §2.12）
 
 `/data` 页的「第三方导入」把数据提供商（v1 掘金量化 `gm`）的合约元数据拉进暂存、预览、再提交或取消。
-它是**应急 / 补历史 / 修库**手段，不是采集通道（主力合约来源仍是 CTP 登录同步，ADR 0082 决策 5）。本切片是
-**REST-only**：用 curl 就能走完整个流程；提供商配置端点属 #822、前端向导属 #823。
+它是**应急 / 补历史 / 修库**手段，不是采集通道（主力合约来源仍是 CTP 登录同步，ADR 0082 决策 5）。
+`#821` 交付批次 REST 切片（**REST-only**：用 curl 就能走完整个流程）与前端向导属 #823；`#822` 交付
+提供商配置的读写端点与页面配置区块。
 
-- **端点组**（`apps/webui/data_import_controller.h` / `apps/webui/data_import_controller.cpp`，契约 rest §2.12.2–§2.12.5）：
+- **端点组**（`apps/webui/data_import_controller.h` / `apps/webui/data_import_controller.cpp`，契约 rest §2.12）：
+  `GET /api/data-import/providers`（提供商目录 + 当前配置，**仅 admin**）、
+  `PUT /api/data-import/providers/{provider}`（写配置，**仅 admin**）、
   `POST /api/data-import/batches`（创建并触发取数，202）、`GET /api/data-import/batches`（最近批次，倒序）、
   `GET /api/data-import/batches/{id}`（批次详情；`ready` 时附带按当前库重算的预览）、
-  `POST …/{id}/commit`、`POST …/{id}/cancel`。写端点仅 admin（`403 admin_required`），读端点已认证即可——沿用
-  「JWT advice 全局鉴权 + handler 内判 admin」的既有模式，不另起鉴权。
+  `POST …/{id}/commit`、`POST …/{id}/cancel`。批次写端点仅 admin（`403 admin_required`）、批次读端点
+  已认证即可；**配置读端点也仅 admin**（返回凭据的脱敏投影）。沿用「JWT advice 全局鉴权 + handler 内判
+  admin」的既有模式，不另起鉴权。
+- **提供商配置**（#822，契约 §2.12.1）：存储是独立配置文件 `configs/dzdp_gm.json`（明文 token、缺失时
+  自愈生成默认值、仓库无模板），读写 / 校验 / 脱敏的唯一实现在
+  `libs/platform/include/dztrader/platform/data_provider_config.h`（既 #819 `dzdp_gm` 读端复用，dzweb 不另写解析）。
+  - GET 响应 `providers[]` = 目录七字段 + `configured` + 脱敏 `config`（`{"token":"****","endpoint":"…"}`
+    或 null）+ `sdk_version`（dzweb 不链接提供商 SDK，恒 null；排查时看子进程 stdout）；token 明文绝不出现在
+    任何响应里。配置文件存在但非法 → 500 `provider_config_failed`（**不**静默回落默认值）。
+  - PUT 字段级 merge、缺失字段保留旧值；`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口密码占位符同
+    口径，`kDataProviderTokenMask` 单源在配置模块）。保存只做基本校验（provider 在目录、token 非空、
+    endpoint `host:port` 形态）**不做连通性探测**（要真连终端且消耗配额；连通性错误在取数时暴露）；
+    非法 provider → 400 `invalid_provider`，类型 / 长度 / 值非法 → 400 无 code `bad request`，读写失败 →
+    500 `provider_config_failed`（确定失败，原子写保证旧配置不变）。配置在下一次取数子进程启动时生效，
+    无需重启 dzweb。`enabled` 只存在于配置文件（取数端据此拒绝），**不在** REST 投影内、本页不可停用
+    ——契约 §2.12.1 的 `config` 只有 `token` / `endpoint` 两键（要经 UI 启停须先改契约）。
+  - GET 的「非法」只到 schema 级：无法解析 / 字段类型非法的文件 → 500；**值级**非法（如 endpoint 形态
+    不对但仍是字符串）原样投影、由 PUT 校验拦截——否则页面会陷入「读失败 → 没有表单可修正」的死路。
 - **写入边界**（ADR 0082 决策 3）：dzweb 只写 `platform.db` 的批次头 / 状态（`data_import_store.h`）；
   `market.db` 的写库全在 `dzdp_gm` 子进程里（fetch 写暂存、commit 应用、discard 清暂存、gc 回收）。dzweb 用
   **`platform.db` 里的批次行**做状态机（`fetching → ready → committing → committed`，终态 `discarded` /

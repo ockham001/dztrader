@@ -71,15 +71,24 @@ inline constexpr std::chrono::milliseconds kImportControlRunnerTimeout{120'000};
 /// 的超时；核对比提交轻，1 分钟足够。
 inline constexpr std::chrono::milliseconds kImportReconcileRunnerTimeout{60'000};
 
+/// 禁用品类及原因（契约 rest §2.12.1 的 `disabled_product_classes`）：股票 / 基金 / 债券在
+/// 合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验（#812 拍板）。
+struct DisabledProductClass {
+    std::string id;      ///< 品类标识（`equity` / `fund` / `bond`）
+    std::string reason;  ///< 展示原因（前端原样展示）
+};
+
 /// 数据提供商目录项（契约 §2.12.1 的 REST 投影；本服务只用其中的取值域做请求校验，
 /// #822 的提供商配置端点复用同一份目录）。
 struct ImportProvider {
     std::string id;                            ///< 提供商标识（`gm`；也是 `dzdp_<id>` 后缀）
     std::string name;                          ///< 展示名
     std::vector<std::string> product_classes;  ///< 可导入品类（`futures` / `option`）
-    std::vector<std::string> exchanges;        ///< 可导入交易所（国内期货所，注册表派生）
-    std::vector<std::string> scopes;           ///< `latest` / `trading_day`
-    std::vector<std::string> modes;            ///< `fill_gaps` / `overwrite`
+    /// 禁用品类及原因（契约 §2.12.1；v1 = 股票 / 基金 / 债券）
+    std::vector<DisabledProductClass> disabled_product_classes;
+    std::vector<std::string> exchanges;  ///< 可导入交易所（国内期货所，注册表派生）
+    std::vector<std::string> scopes;     ///< `latest` / `trading_day`
+    std::vector<std::string> modes;      ///< `fill_gaps` / `overwrite`
 };
 
 /// 编译期提供商目录（v1 只有掘金量化；契约 §2.12.1「v1 只有 gm」）。
@@ -93,6 +102,8 @@ enum class ImportEndpointStatus : std::uint8_t {
     Ok,                       ///< 200
     Accepted,                 ///< 202
     BadRequest,               ///< 400 `{"error":"bad request"}`（无 code）
+    InvalidProvider,          ///< 400 `invalid_provider`（PUT 的 provider 不在目录）
+    ProviderConfigFailed,     ///< 500 `provider_config_failed`（配置文件读 / 写失败）
     InvalidImportRequest,     ///< 400 `invalid_import_request`
     InvalidBatchState,        ///< 400 `invalid_batch_state`
     NotFound,                 ///< 404 `batch_not_found`
@@ -202,7 +213,27 @@ public:
     /// `POST /api/data-import/batches/{batch_id}/cancel`：spawn 取消（只删暂存）。
     void cancel(std::string batch_id, std::string operator_name, Done done);
 
+    /// `GET /api/data-import/providers`：提供商目录 + 当前配置的脱敏投影（契约 §2.12.1；
+    /// 仅 admin，权限由 controller 判）。配置文件缺失时由配置模块自愈生成默认值（AGENTS
+    /// §一.6）；文件非法 → 500 `provider_config_failed`，**不**静默回落默认值。
+    void list_providers(Done done);
+
+    /// `PUT /api/data-import/providers/{provider}`：body 字段级 merge + 基本校验 + 原子
+    /// 落盘（契约 §2.12.1）。`token` 缺失 / 空串 / `"****"` = 保留旧值（与交易接口密码
+    /// 占位符同口径）；`endpoint` 缺失 = 保留旧值。不做连通性探测——那要真连终端且消耗
+    /// 配额，连通性错误在取数时暴露。配置在下一次取数（子进程启动）时生效，无需重启。
+    ///
+    /// @param provider_id 路径里的提供商标识（不在目录 → 400 `invalid_provider`）
+    /// @param request_body 原始 JSON body
+    /// @param operator_name 操作人（审计日志用）
+    void update_provider(std::string provider_id,
+                         std::string request_body,
+                         std::string operator_name,
+                         Done done);
+
 private:
+    /// 提供商配置文件完整路径（`<configs_dir>/dzdp_gm.json`；路径规则由配置模块唯一给出）。
+    [[nodiscard]] std::filesystem::path provider_config_path() const;
     /// 详情装配（状态机 + 预览 + 结果未确认核对）；`done` 至多一次。
     void respond_batch_detail(std::int64_t batch_id, Done done, bool allow_reconcile);
 

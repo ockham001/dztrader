@@ -271,6 +271,97 @@ constexpr std::string_view kProviderGm = dztrader::platform::kDataProviderIdGm;
         nlohmann::json{{"error", "provider not configured"}, {"code", "provider_not_configured"}});
 }
 
+[[nodiscard]] ImportEndpointResult invalid_provider_result() {
+    return make_result(ImportEndpointStatus::InvalidProvider,
+                       nlohmann::json{{"error", "invalid provider"}, {"code", "invalid_provider"}});
+}
+
+[[nodiscard]] ImportEndpointResult provider_config_failed_result() {
+    // 契约 §2.12.1：配置读 / 写失败是**确定失败**（写失败时旧配置保持不变）。响应形状
+    // 与契约错误表一致，原因只进服务端日志（不得夹带 token；配置模块的异常消息只含
+    // 路径与稳定原因码）。
+    return make_result(
+        ImportEndpointStatus::ProviderConfigFailed,
+        nlohmann::json{{"error", "provider config failed"}, {"code", "provider_config_failed"}});
+}
+
+// ------------------------------------------------------------------
+// 提供商配置（契约 §2.12.1；GET/PUT /api/data-import/providers）
+// ------------------------------------------------------------------
+
+/// PUT body 的字段长度上限（契约 §2.12.1「类型或长度非法」→ 400 bad request 的兜底）：
+/// token 取 4096（真实 GM token 是 40 位 hex），endpoint 取 512（host:port 的宽松上界）。
+constexpr std::size_t kProviderTokenMaxLength = 4096;
+constexpr std::size_t kProviderEndpointMaxLength = 512;
+
+/// PUT body → 合并后的配置。契约：字段级 merge、缺失字段保留旧值；`token` 缺失 / 空串 /
+/// `"****"` = 保留旧值（与交易接口密码占位符同口径）；`endpoint` 缺失 = 保留旧值。
+///
+/// @return `nullopt` = body 不是 JSON object / 字段类型非法 / 超长（→ 400 bad request，
+///         无 code）；值本身的合法性（endpoint 形态 / token 非空）由配置模块的
+///         `data_provider_config_save_problem` 判定。
+[[nodiscard]] std::optional<dztrader::platform::DataProviderConfig> merge_provider_config_patch(
+    const dztrader::platform::DataProviderConfig& current, std::string_view request_body) {
+    const nlohmann::json document = nlohmann::json::parse(request_body, nullptr, false);
+    if (document.is_discarded() || !document.is_object()) {
+        return std::nullopt;
+    }
+    dztrader::platform::DataProviderConfig merged = current;
+    if (const auto it = document.find("token"); it != document.end()) {
+        if (!it->is_string()) {
+            return std::nullopt;
+        }
+        const std::string token = it->get<std::string>();
+        if (token.size() > kProviderTokenMaxLength) {
+            return std::nullopt;
+        }
+        // 空串 / 脱敏占位符 = 保留旧值（用户真实 token 恰为占位符时无法经本端点设置，
+        // 契约明文接受这一取舍）
+        if (!token.empty() && token != dztrader::platform::kDataProviderTokenMask) {
+            merged.token = token;
+        }
+    }
+    if (const auto it = document.find("endpoint"); it != document.end()) {
+        if (!it->is_string()) {
+            return std::nullopt;
+        }
+        const std::string endpoint = it->get<std::string>();
+        if (endpoint.size() > kProviderEndpointMaxLength) {
+            return std::nullopt;
+        }
+        merged.endpoint = endpoint;
+    }
+    return merged;
+}
+
+/// 目录项 + 当前配置 → 契约 §2.12.1 的 `providers[]` 投影。
+[[nodiscard]] nlohmann::json provider_view_json(
+    const ImportProvider& provider, const dztrader::platform::DataProviderConfig& config) {
+    // configured 的定义来自契约：token 与 endpoint 均非空；未配置时 config = null
+    const bool configured = !config.token.empty() && !config.endpoint.empty();
+    nlohmann::json view{
+        {"id", provider.id},
+        {"name", provider.name},
+        {"configured", configured},
+        {"config", configured ? dztrader::platform::data_provider_config_safe_json(config)
+                              : nlohmann::json(nullptr)},
+        // dzweb 不链接提供商 SDK（SDK 随 dzdp_<id> 子进程分发），拿不到运行期版本；契约
+        // 允许 null（「SDK 缺失」），排查时以子进程 stdout 单行 JSON 的 sdk_version 为准。
+        {"sdk_version", nullptr},
+        {"product_classes", provider.product_classes},
+        {"exchanges", provider.exchanges},
+        {"scopes", provider.scopes},
+        {"modes", provider.modes},
+    };
+    nlohmann::json disabled_product_classes = nlohmann::json::array();
+    for (const DisabledProductClass& disabled : provider.disabled_product_classes) {
+        disabled_product_classes.push_back(
+            nlohmann::json{{"id", disabled.id}, {"reason", disabled.reason}});
+    }
+    view["disabled_product_classes"] = std::move(disabled_product_classes);
+    return view;
+}
+
 [[nodiscard]] ImportEndpointResult provider_spawn_failed_result() {
     return make_result(ImportEndpointStatus::ProviderSpawnFailed,
                        nlohmann::json{{"error", "provider process failed to start"},
@@ -836,6 +927,7 @@ struct MarketVersionBuild {
         case ImportEndpointStatus::BadRequest:
         case ImportEndpointStatus::InvalidImportRequest:
         case ImportEndpointStatus::InvalidBatchState:
+        case ImportEndpointStatus::InvalidProvider:
         case ImportEndpointStatus::NotFound:
         case ImportEndpointStatus::ProviderNotConfigured:
         case ImportEndpointStatus::BatchBusy:
@@ -850,6 +942,7 @@ struct MarketVersionBuild {
         case ImportEndpointStatus::CommitUnconfirmed:
         case ImportEndpointStatus::CommitUnconfirmedNoExit:
         case ImportEndpointStatus::DiscardFailed:
+        case ImportEndpointStatus::ProviderConfigFailed:
         case ImportEndpointStatus::InternalError:
             return false;
     }
@@ -911,6 +1004,13 @@ const std::vector<ImportProvider>& import_provider_catalog() {
         gm.name = "掘金量化";
         gm.product_classes = {std::string(marketstore::kImportProductClassFutures),
                               std::string(marketstore::kImportProductClassOption)};
+        // 契约 rest §2.12.1：股票 / 基金 / 债券在合约字典里没有合约语义字段，v1 禁用并
+        // 说明原因（#812 拍板「品类范围」）。原因沿用契约示例的英文短句。
+        gm.disabled_product_classes = {
+            DisabledProductClass{"equity", "no contract semantics fields"},
+            DisabledProductClass{"fund", "no contract semantics fields"},
+            DisabledProductClass{"bond", "no contract semantics fields"},
+        };
         gm.exchanges = domestic_futures_exchanges();
         gm.scopes = {std::string(kScopeLatest), std::string(kScopeTradingDay)};
         gm.modes = {marketstore::instrument_import_mode_token(InstrumentImportMode::FillGaps),
@@ -1578,6 +1678,104 @@ void DataImportService::finish_cancel(std::int64_t batch_id,
             break;
     }
     done(discard_failed_result());
+}
+
+// ------------------------------------------------------------------
+// 提供商配置（契约 §2.12.1）：读投影 / 写 merge + 校验 + 原子落盘
+// ------------------------------------------------------------------
+
+std::filesystem::path DataImportService::provider_config_path() const {
+    // 路径规则（文件名）只在配置模块定义，本服务不另拼
+    return dztrader::platform::data_provider_config_path(options_.configs_dir);
+}
+
+void DataImportService::list_providers(Done done) {
+    dztrader::platform::DataProviderConfig config;
+    try {
+        // 缺失自愈：文件不存在时模块先生成默认值再返回（AGENTS §一.6）；#819 的 dzdp_gm
+        // fetch 走同一入口，两边对默认值的口径因此不可能漂移。
+        config = dztrader::platform::load_or_create_data_provider_config(provider_config_path());
+    } catch (const std::exception& read_error) {
+        // 非法即失败（不静默回落默认值）：凭据是运维资产，静默清空比明确报错更危险。
+        // 模块保证异常消息只含路径与稳定原因码、不含 token。
+        SPDLOG_ERROR("data provider config unreadable | detail=\"{}\"", read_error.what());
+        done(provider_config_failed_result());
+        return;
+    }
+    // 读端点只拒绝 schema 级非法（load_or_create 已把解析 / 类型错误转成异常 → 500）：值级
+    // 非法（如 endpoint 形态不对）原样投影，由 PUT 的保存校验拦截——若这里也 500，页面就没有
+    // 表单可用于修正手改坏的配置，反而把一次可自愈的错误变成死路。
+    nlohmann::json providers = nlohmann::json::array();
+    for (const ImportProvider& provider : import_provider_catalog()) {
+        providers.push_back(provider_view_json(provider, config));
+    }
+    done(
+        make_result(ImportEndpointStatus::Ok, nlohmann::json{{"providers", std::move(providers)}}));
+}
+
+void DataImportService::update_provider(std::string provider_id,
+                                        std::string request_body,
+                                        std::string operator_name,
+                                        Done done) {
+    const ImportProvider* provider = find_import_provider(provider_id);
+    if (provider == nullptr) {
+        SPDLOG_WARN("data provider config rejected | user={} provider={} code=invalid_provider",
+                    operator_name, provider_id);
+        done(invalid_provider_result());
+        return;
+    }
+    dztrader::platform::DataProviderConfig current;
+    try {
+        if (std::filesystem::exists(provider_config_path())) {
+            current =
+                dztrader::platform::load_or_create_data_provider_config(provider_config_path());
+        } else {
+            // 文件缺失时用内存默认值做 merge 基准，**不**在这里落盘：被拒绝的 PUT
+            // （400 / 403）不应把运维资产从「无文件」变成「默认文件」。文件由成功的
+            // 保存或 GET（缺失自愈）创建。
+            current = dztrader::platform::default_data_provider_config();
+        }
+    } catch (const std::exception& read_error) {
+        SPDLOG_ERROR("data provider config unreadable | provider={} detail=\"{}\"", provider_id,
+                     read_error.what());
+        done(provider_config_failed_result());
+        return;
+    }
+    std::optional<dztrader::platform::DataProviderConfig> merged =
+        merge_provider_config_patch(current, request_body);
+    if (!merged.has_value()) {
+        SPDLOG_WARN("data provider config rejected | user={} provider={} reason=bad_request",
+                    operator_name, provider_id);
+        done(bad_request_result());
+        return;
+    }
+    // provider 由路径决定（配置文件里该字段必须与文件名对应）：PUT 顺带把旧文件里写错的
+    // provider 归一到目录 id，不因一个冗余字段拒绝一次合法保存。
+    merged->provider = provider->id;
+    if (const char* problem = dztrader::platform::data_provider_config_save_problem(*merged);
+        problem != nullptr) {
+        SPDLOG_WARN(
+            "data provider config rejected | user={} provider={} reason={} code=bad_request",
+            operator_name, provider_id, problem);
+        done(bad_request_result());
+        return;
+    }
+    try {
+        dztrader::platform::save_data_provider_config(provider_config_path(), *merged);
+    } catch (const std::exception& save_error) {
+        // 原子写：失败时旧配置保持不变（契约 §2.12.1「确定失败」）
+        SPDLOG_ERROR("data provider config save failed | provider={} detail=\"{}\"", provider_id,
+                     save_error.what());
+        done(provider_config_failed_result());
+        return;
+    }
+    // 审计日志只记提供商标识与操作人：token 与 endpoint 都不进日志（endpoint 不是凭据，
+    // 但也没有排查价值，保持最小面）
+    SPDLOG_INFO("data provider config updated | user={} provider={}", operator_name, provider_id);
+    done(make_result(
+        ImportEndpointStatus::Ok,
+        nlohmann::json{{"ok", true},
+                       {"config", dztrader::platform::data_provider_config_safe_json(*merged)}}));
 }
 
 }  // namespace dztrader::webui

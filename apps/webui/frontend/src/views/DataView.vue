@@ -56,10 +56,17 @@
  * 为什么用 `scroll` + 150ms 防抖，而不用 RecycleScroller 的 `scroll-start`/`scroll-end`：
  * vue-virtual-scroller 3.x 的这两个事件在「可见区到达列表首/尾」时触发（不是指针松手时），
  * 用它发请求会在「拖到中间松手」时一次都不触发，无法满足本票 AC。
+ *
+ * #822 增补（数据提供商凭据配置；契约 rest §2.12.1 + §4）：
+ * - 页头之后、状态链之前插入 `ProviderConfigCard`：区块**仅 admin 可见**（服务端仍兜底
+ *   403）；区块自身负责 GET 目录 / PUT 配置与 loading / error / 正常三态，本页只做可见性
+ *   门控与布局；
+ * - token 只展示服务端回读的脱敏值 `"****"`，未修改时回传占位符；本票不做导入向导（#823）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
+import ProviderConfigCard from '@/components/data/ProviderConfigCard.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import Icon from '@/components/shared/Icon.vue'
@@ -645,6 +652,14 @@ onBeforeUnmount(() => {
       />
     </div>
 
+    <!-- 数据提供商凭据配置（#822 / 契约 rest §2.12.1 + §4）：**仅 admin 可见**（服务端仍兜底
+         403）；区块自包含 GET/PUT 与三态，本页只做门控与间距。放在状态链之前，与浏览表格的
+         降级 / 空态互相独立。 -->
+    <ProviderConfigCard
+      v-if="auth.isAdmin"
+      class="data-view__provider"
+    />
+
     <!-- 删除失败的真错误（#700 / 契约 rest §4）：放在表格分支之外，删除后表变空也仍可见。
          500 delete_failed / 超时 / 网络 = 「结果未确认」，不得说成已删除 -->
     <div
@@ -1020,6 +1035,13 @@ onBeforeUnmount(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--spacer-8);
+}
+
+/* 数据提供商凭据配置区块（#822）：高度随内容、不参与表格区的剩余空间分配（表格仍 flex: 1），
+   避免高体量凭据卡把可滚动表格压扁后又被自身内容撑破。 */
+.data-view__provider {
+  flex-shrink: 0;
+  margin-bottom: var(--spacer-16);
 }
 
 .data-view__title {

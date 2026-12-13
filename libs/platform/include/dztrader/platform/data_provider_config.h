@@ -52,6 +52,13 @@ inline constexpr std::string_view kDataProviderConfigFileName = "dzdp_gm.json";
 /// 唯一支持的提供商标识（v1 只有掘金量化；与 `dzdp_<id>` 可执行目标后缀同源）
 inline constexpr std::string_view kDataProviderIdGm = "gm";
 
+/// REST 的令牌脱敏占位符（契约 rest §2.12.1）：`GET /api/data-import/providers` 的
+/// `config.token` 恒为它；`PUT` 收到它（或空串 / 缺失）表示「保留旧值」——与契约
+/// td-config 的密码占位符同口径。
+///
+/// 本常量是**唯一真相源**：WebUI 的读写端点不得另写 `"****"` 字面量。
+inline constexpr std::string_view kDataProviderTokenMask = "****";
+
 /// 数据提供商凭据配置，与配置文件字段一一对应（字段固定，未知字段忽略）。
 ///
 /// 注意：本结构体**没有**公开的 JSON 序列化——模块外只能通过
@@ -114,8 +121,25 @@ void save_data_provider_config(const std::filesystem::path& path, const DataProv
 /// 不做连通性探测——那需要真连终端且消耗提供商配额，连通性错误在真正取数时暴露。
 const char* data_provider_config_problem(const DataProviderConfig& config) noexcept;
 
-/// 脱敏投影（#822 REST `providers[].config` 与保存回读用）：token 恒为 `"****"`，
-/// 其余字段原样。字段集合 = 配置文件的固定字段集合。
+/// 保存校验（写端点用）：提供商标识 / 令牌 / 终端地址的基本校验，**不判 enabled**。
+///
+/// 停用是合法配置（`enabled=false` 由取数端拒绝，不是「写不进去的脏数据」），因此保存
+/// 校验与 {@link data_provider_config_problem} 的「取数可用性」口径必须分开：两者共用
+/// 同一份字段校验实现，取数校验在共用实现之前先判 provider（顺序同下）与 `enabled`，
+/// 保存校验只走共用实现。
+///
+/// @return `nullptr` = 字段合法；否则为静态短码，按下面顺序**短路**判定：
+///   - `"provider_unknown"`：provider 不是 {@link kDataProviderIdGm}
+///   - `"token_empty"`：token 为空
+///   - `"endpoint_invalid"`：endpoint 形态非法（规则同 {@link data_provider_config_problem}）
+const char* data_provider_config_save_problem(const DataProviderConfig& config) noexcept;
+
+/// REST 脱敏投影（契约 rest §2.12.1 的 `providers[].config` / PUT 回读）：
+/// `{"token":"****","endpoint":"…"}`。
+///
+/// 只投影契约列出的两个字段：`provider` 是响应外层数组元素的键、`enabled` 不在 REST
+/// 投影内（它只存在于配置文件，取数端据此拒绝）。token 恒为
+/// {@link kDataProviderTokenMask}，任何响应路径都不得出现明文。
 nlohmann::json data_provider_config_safe_json(const DataProviderConfig& config);
 
 /// 把 `text` 中出现的明文 token 子串全部替换为 `"<TOKEN>"`。
