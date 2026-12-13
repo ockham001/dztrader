@@ -29,7 +29,8 @@
 #   ./scripts/closeout.sh --selftest                                      # 临时仓库 + 假 gh/git
 #
 # 可选参数:
-#   --title <text>              PR 标题（默认由 issue 标题生成 `<type>(#<n>): <subject>`）
+#   --title <text>              PR 标题（默认由 issue 标题派生 `<type>(#<n>): <subject>`；
+#                               无法派生时拒绝并打印候选，要求显式传 --title）
 #   --pr-body-file <path>       PR 正文（建新 PR 时必填；已有 PR 可省略）
 #   --close-comment-file <path> 关闭评论草稿（只在输出里给出路径，不读内容）
 #   --base <ref>                PR base（默认 main）
@@ -96,6 +97,38 @@ resolve_python() {
     fi
     [ -n "$py" ] || die "no python interpreter found (python3/python)"
     printf '%s\n' "$py"
+}
+
+# PR 标题派生（#863）：issue 标题 → PR 标题。两种形态，作用域一律换成本票号：
+#   真实形态 `<type>(#<母票>): <主题>` → `<type>(#<本票>): <主题>`（本仓子票的实际形态）
+#   旧形态   `<type>: <主题>`          → `<type>(#<本票>): <主题>`（与 #863 之前逐字节一致）
+# 类型只取标题里已有的第一段，**不按分支名猜**（`--title` 场景下分支名可能与票类型不同）；
+# 类型是否在白名单里由 check_commit_subject.py 判（单一真相源，这里不复制一份白名单）。
+# 两形态都不匹配时返回 1，由调用方打印候选并拒绝——**不再兜底拼 `chore(#N): <原标题>`**
+# （那会产出 `chore(#N): feat(#M): ...` 双前缀，读者无法判断哪个类型是真的）。
+_derive_pr_title() {
+    local issue="$1" title="$2"
+    if [[ "$title" =~ ^([a-z][a-z0-9_-]*)\(#[0-9]+\):\ (.+)$ ]]; then
+        printf '%s(#%s): %s\n' "${BASH_REMATCH[1]}" "$issue" "${BASH_REMATCH[2]}"
+        return 0
+    fi
+    if [[ "$title" =~ ^([a-z][a-z0-9_-]*):\ (.+)$ ]]; then
+        printf '%s(#%s): %s\n' "${BASH_REMATCH[1]}" "$issue" "${BASH_REMATCH[2]}"
+        return 0
+    fi
+    return 1
+}
+
+# 派生失败时的候选（供 `--title` 直接复制）：宽松取「第一段类型 + 冒号后的主题」，取不到
+# 就退回 `chore(#N): <标题>`——正是 #863 之前静默兜底的那个值，现在只作为**显式候选**打印，
+# 不再被自动采用。
+_candidate_pr_title() {
+    local issue="$1" title="$2"
+    if [[ "$title" =~ ^([a-z][a-z0-9_-]*)(\([^()]*\))?!?(:|：)[[:space:]]*(.+)$ ]]; then
+        printf '%s(#%s): %s\n' "${BASH_REMATCH[1]}" "$issue" "${BASH_REMATCH[4]}"
+    else
+        printf 'chore(#%s): %s\n' "$issue" "$title"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -229,6 +262,23 @@ FAKE_GIT
     _se_calls() {
         [ -f "$fake/gh-calls" ] && cat "$fake/gh-calls"
     }
+    # 假 gh 记录里 `pr create` 的 `--title` 值（用例开头 _se_clear 清日志，每个用例最多建
+    # 一个 PR）。#863：旧 selftest 只数 create/merge 是否发生，从不校验标题**内容**，这正是
+    # 标题派生缺陷能活到 main 上的直接原因。
+    _se_created_title() {
+        [ -f "$fake/gh-calls" ] || return 0
+        awk 'prev == "--title" { print; exit } { prev = $0 }' "$fake/gh-calls"
+    }
+    _se_assert_title() { # <用例标签> <期望标题>
+        local got
+        got="$(_se_created_title)"
+        if [ "$got" = "$2" ]; then
+            echo "selftest ok [$1]"
+        else
+            echo "selftest FAIL [$1]: --title=$got (want $2)" >&2
+            fails=$((fails + 1))
+        fi
+    }
 
     # 全局夹具开关（每个用例前重设）
     SE_ISSUE_JSON="issue-auto.json"
@@ -236,6 +286,7 @@ FAKE_GIT
     SE_PR_ARMED="false"
     SE_ALLOW_AUTO_MERGE="true"
     SE_FAKE_GH_MERGE_RC=""
+    SE_ISSUE_TITLE="" # 空 = 默认 `chore: selftest issue`（旧形态，唯一一直能被正确派生的形态）
 
     _se_run() {
         _se_clear
@@ -246,7 +297,7 @@ FAKE_GIT
             export FAKE_GH_CALLS="$fake/gh-calls"
             export GH="$bin/gh"
             export FAKE_GH_ISSUE_JSON="$tmp/$SE_ISSUE_JSON"
-            export FAKE_GH_ISSUE_TITLE="chore: selftest issue"
+            export FAKE_GH_ISSUE_TITLE="${SE_ISSUE_TITLE:-chore: selftest issue}"
             unset FAKE_GH_PR_NUMBER FAKE_GH_PR_ARMED FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC
             [ -n "$SE_PR_NUMBER" ] && export FAKE_GH_PR_NUMBER="$SE_PR_NUMBER"
             [ -n "$SE_PR_ARMED" ] && export FAKE_GH_PR_ARMED="$SE_PR_ARMED"
@@ -317,6 +368,9 @@ FAKE_GIT
         echo "selftest FAIL [push argv 未原样透传]" >&2
         fails=$((fails + 1))
     fi
+    # #863：断言 `pr create` 的 `--title` **值**（默认 issue 标题是旧形态 → 派生值固定）。
+    _se_assert_title "pr create --title 值 = chore(#999): selftest issue" \
+        "chore(#999): selftest issue"
     if [ -n "$create_line" ] && [ -n "$merge_line" ] && [ "$create_line" -lt "$merge_line" ] &&
         _se_calls | grep -qx -- "--auto" && _se_calls | grep -qx -- "--squash"; then
         echo "selftest ok [create 先于 merge --auto --squash]"
@@ -332,6 +386,49 @@ FAKE_GIT
         echo "selftest FAIL [next 文案必须说明 wait-ci 默认等到合并]" >&2
         fails=$((fails + 1))
     fi
+
+    # ---- #863：PR 标题派生的三种形态（真实 / 旧 / 无法解析）-------------------
+    SE_ISSUE_JSON="issue-auto.json"
+    _se_write_markers
+    # 真实形态。标题类型 refactor 与分支类型 chore 不同 → 类型取自标题，不按分支名猜。
+    SE_ISSUE_TITLE="refactor(#842): 数据管理页骨架"
+    _se_case "真实形态 issue 标题 → 派生 PR 标题" 0 1 1 1 "${PR_ARGS[@]}"
+    _se_assert_title "真实形态派生 = refactor(#999): 数据管理页骨架" \
+        "refactor(#999): 数据管理页骨架"
+
+    _se_write_markers
+    SE_ISSUE_TITLE="refactor: 纯旧形态"
+    _se_case "旧形态 issue 标题 → 派生 PR 标题" 0 1 1 1 "${PR_ARGS[@]}"
+    _se_assert_title "旧形态派生 = refactor(#999): 纯旧形态" "refactor(#999): 纯旧形态"
+
+    # 无法解析：不再静默兜底成 `chore(#N): <原标题>`，而是打印候选后拒绝（exit 1）、不 push。
+    _se_write_markers
+    SE_ISSUE_TITLE="自由文本标题（无类型前缀）"
+    _se_case "无法解析的 issue 标题 → 拒绝且不 push 不建 PR" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q -- "--title" "$tmp/err" &&
+        grep -q -- "chore(#999): 自由文本标题" "$tmp/err"; then
+        echo "selftest ok [无法派生时打印候选标题并提示 --title]"
+    else
+        echo "selftest FAIL [无法派生时必须打印候选标题与 --title 提示]" >&2
+        fails=$((fails + 1))
+    fi
+    # 候选的第二个分支：标题有类型段但形态不合规（作用域不是票号）→ 候选按第一段类型重组，
+    # 锁住 `_candidate_pr_title` 的分组下标（BASH_REMATCH[4]）。
+    _se_write_markers
+    SE_ISSUE_TITLE="feat(ui): 任意主题"
+    _se_case "作用域形态不合规 → 拒绝且候选按第一段重组" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q -- "候选：feat(#999): 任意主题" "$tmp/err"; then
+        echo "selftest ok [无法派生时的候选按第一段类型重组]"
+    else
+        echo "selftest FAIL [候选未按第一段类型重组，期望 feat(#999): 任意主题]" >&2
+        fails=$((fails + 1))
+    fi
+    # 显式 --title 仍然优先、不依赖派生结果（不回归）。
+    _se_write_markers
+    _se_case "显式 --title 优先于派生" 0 1 1 1 \
+        --title "fix(#999): explicit title" "${PR_ARGS[@]}"
+    _se_assert_title "显式 --title 原样透传" "fix(#999): explicit title"
+    SE_ISSUE_TITLE=""
 
     # ---- --no-merge / manual 授权：只建 PR 不 arm（AC）------------------------
     SE_ISSUE_JSON="issue-auto.json"
@@ -634,19 +731,16 @@ else
     if [ -z "$PR_TITLE" ]; then
         ISSUE_TITLE="$("$GH_BIN" issue view "$ISSUE" --json title --jq .title 2>/dev/null || true)"
         [ -n "$ISSUE_TITLE" ] || die "cannot read issue #$ISSUE title; pass --title"
-        case "$ISSUE_TITLE" in
-            feat:*) PR_TITLE="feat(#$ISSUE): ${ISSUE_TITLE#feat: }" ;;
-            fix:*) PR_TITLE="fix(#$ISSUE): ${ISSUE_TITLE#fix: }" ;;
-            refactor:*) PR_TITLE="refactor(#$ISSUE): ${ISSUE_TITLE#refactor: }" ;;
-            docs:*) PR_TITLE="docs(#$ISSUE): ${ISSUE_TITLE#docs: }" ;;
-            test:*) PR_TITLE="test(#$ISSUE): ${ISSUE_TITLE#test: }" ;;
-            chore:*) PR_TITLE="chore(#$ISSUE): ${ISSUE_TITLE#chore: }" ;;
-            ci:*) PR_TITLE="ci(#$ISSUE): ${ISSUE_TITLE#ci: }" ;;
-            perf:*) PR_TITLE="perf(#$ISSUE): ${ISSUE_TITLE#perf: }" ;;
-            style:*) PR_TITLE="style(#$ISSUE): ${ISSUE_TITLE#style: }" ;;
-            build:*) PR_TITLE="build(#$ISSUE): ${ISSUE_TITLE#build: }" ;;
-            *) PR_TITLE="chore(#$ISSUE): $ISSUE_TITLE" ;;
-        esac
+        DERIVED_PR_TITLE="$(_derive_pr_title "$ISSUE" "$ISSUE_TITLE")" || {
+            CANDIDATE_PR_TITLE="$(_candidate_pr_title "$ISSUE" "$ISSUE_TITLE")"
+            refuse "step 3/6 (PR title derivation)" \
+                "issue #$ISSUE 的标题无法派生 PR 标题：$ISSUE_TITLE" \
+                "期望形态 '<type>(#<n>): <subject>' 或 '<type>: <subject>'（类型取标题第一段，作用域用本票号）。" \
+                "候选：$CANDIDATE_PR_TITLE" \
+                "显式指定：--title \"$CANDIDATE_PR_TITLE\"（或把 issue 标题改成上述形态之一）" \
+                "nothing was pushed, no PR was created"
+        }
+        PR_TITLE="$DERIVED_PR_TITLE"
     fi
     # PR 守卫前移：标题 / 正文不合规时**不 push**（避免推了一半再失败，也避免 CI 白跑）。
     "$PY" "$SUBJECT_CHECK" --subject "$PR_TITLE" ||
