@@ -502,5 +502,57 @@ TEST_F(BindInstrumentTest, UnregisteredExchangeNamespacedRowPasses) {
     EXPECT_EQ(query_text("SELECT instrument_id FROM instruments"), "xx2701.NEWEX");
 }
 
+// ============================================================================
+// 表示层编码公开面（#837：SDK 投影路径与写端共用同一份实现）
+// ============================================================================
+
+// 这两条只调纯函数、不碰库，用 `TEST` 而非 `TEST_F(BindInstrumentTest)`——后者每次用例都要
+// 建一个真库（`ensure_market_db`）再删掉，白白付一次建库。
+
+/// 契约 instrument §4.1 B 类：两列哨兵**不同且不可互换**，公开面必须按列各给一个入口。
+///
+/// 锁定的是「哪列落哪个哨兵」这一决策本身——若有人把两个函数合并成一个「落给定哨兵」的
+/// 通用入口，或把两列的哨兵写反，本用例立刻报警（写端 `DateSentinelsNeverEpochDay` 锁的是
+/// 库里的值，锁不住这里的按列选择）。
+TEST(DateEncodingPublicFaceTest, PicksSentinelPerColumn) {
+    // days <= 0（DZ_DATE_NA）：各列落自己的哨兵，绝不落 1970-01-01。
+    EXPECT_EQ(instrument_format_list_date_text(0), "1900-01-01");
+    EXPECT_EQ(instrument_format_last_trade_date_text(0), "9999-12-31");
+    EXPECT_EQ(instrument_format_list_date_text(-1), "1900-01-01");
+    EXPECT_EQ(instrument_format_last_trade_date_text(-1), "9999-12-31");
+
+    // days > 0：两列各自编成 `YYYY-MM-DD`（硬编码期望值，不用被测实现互算）。
+    EXPECT_EQ(instrument_format_list_date_text(dztrader::Date{2026, 1, 19}.days_since_epoch()),
+              "2026-01-19");
+    EXPECT_EQ(
+        instrument_format_last_trade_date_text(dztrader::Date{1999, 12, 31}.days_since_epoch()),
+        "1999-12-31");
+}
+
+/// 契约要的是**定宽** `YYYY-MM-DD`。年份 >= 1000 时 `{:d}` 与 `{:04d}` 输出相同，抓不出
+/// 「补零被去掉」这类回归——必须用四位以内的年份才钉得住（`0001-01-01` vs `1-01-01`）。
+///
+/// 只有这两个**不处理哨兵**的入口能测：公元 1 年的天数计数是负数（-719162），喂给按列入口
+/// 会被当成 `DZ_DATE_NA` 落哨兵——B 类列本就无法表示 1970 年之前，这不是缺陷。
+TEST(DateEncodingPublicFaceTest, YearIsZeroPadded) {
+    EXPECT_EQ(instrument_format_date_text(dztrader::Date{1, 1, 1}.days_since_epoch()),
+              "0001-01-01");
+    EXPECT_EQ(instrument_format_utc_iso8601(-62135596800000LL), "0001-01-01T00:00:00Z");
+}
+
+/// `instrument_format_date_text` 的契约是**不处理哨兵**（由 `days > 0` 的普通日期路径直接
+/// 外推），调用方不得指望它替 B 类列挑哨兵。这条钉住该否定语义：有人给它加上
+/// `days <= 0 -> 哨兵` 的分支、想用它顶替按列入口时，会立刻变红。
+TEST(DateEncodingPublicFaceTest, GeneralDateTextDoesNotHandleSentinel) {
+    EXPECT_EQ(instrument_format_date_text(0), "1970-01-01");
+    EXPECT_EQ(instrument_format_date_text(-1), "1969-12-31");
+}
+
+/// 契约 §4 的 `updated_at` 表示：epoch ms -> UTC ISO8601（秒级截断、无小数、`Z` 后缀）。
+TEST(DateEncodingPublicFaceTest, UtcIso8601) {
+    EXPECT_EQ(instrument_format_utc_iso8601(1700000000123), "2023-11-14T22:13:20Z");
+    EXPECT_EQ(instrument_format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+}
+
 }  // namespace
 }  // namespace dztrader::marketstore

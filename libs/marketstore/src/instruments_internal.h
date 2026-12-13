@@ -36,7 +36,8 @@ inline constexpr std::int32_t kLastTradeDateNaDays =
     dztrader::Date{9999, 12, 31}.days_since_epoch();
 inline constexpr std::int32_t kNotDelistedNaDays = dztrader::Date{2038, 1, 1}.days_since_epoch();
 
-/// `DzDate` 天数 -> `YYYY-MM-DD` 文本（不处理哨兵；`days <= 0` 由调用方决定落哪个哨兵）
+/// `DzDate` 天数 -> `YYYY-MM-DD` 文本，**不处理哨兵**：`days <= 0` 只按普通日期外推。
+/// 需要哨兵的调用方走下面 `date_text_or_sentinel`，外部调用方走公开面的按列具名入口。
 [[nodiscard]] std::string format_date_dash(std::int32_t days);
 
 /// B 类日期列编码：`days <= 0` 落给定哨兵文本，否则落 `YYYY-MM-DD`
