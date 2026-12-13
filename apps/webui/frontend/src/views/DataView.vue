@@ -65,6 +65,10 @@
  * - 根节点**自己声明纵向滚动**（`overflow-y: auto`）——外壳只负责裁剪，不兜底页面滚动。
  *   表格区保留最小高度：视口过矮时页面出滚动条，而不是把内容压成 0 后裁掉。表格的横向
  *   滚动与虚拟滚动层级不变（仍是 `.data-view__scroll` + RecycleScroller）。
+ *
+ * #852 增补（导入向导整页化）：向导完成后回本页，本次批次结果以**常驻行内文本**呈现
+ * （`stores/dataImport` 跨路由承载，文案唯一真相源是 store 的 `resultText`；不弹 toast，
+ * ADR 0080 决策 4——结果已在消息中心通知里留档）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
@@ -82,6 +86,7 @@ import {
 import type { TableColumnWidthSpec } from '@/composables/dataBrowserColumnWidths'
 import { useAuthStore } from '@/stores/auth'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
+import { useDataImportStore } from '@/stores/dataImport'
 import type {
   DataBrowserBetweenValue,
   DataBrowserColumn,
@@ -154,6 +159,11 @@ interface ScrollableScroller {
 
 const store = useDataBrowserStore()
 const auth = useAuthStore()
+/**
+ * 导入向导的跨路由结果（#852）：向导成功后回本页，本次批次的四类计数以常驻行内文本呈现
+ * （写操作成功不弹 toast，ADR 0080 决策 4；文案的唯一真相源在 store 的 `resultText`）。
+ */
+const importStore = useDataImportStore()
 
 /**
  * 列宽（#734 / #793 共用实现）：默认自适应 + 拖拽覆盖 + 「页面 + 列名」localStorage 持久化。
@@ -658,6 +668,15 @@ onBeforeUnmount(() => {
     <!-- 数据浏览区域：与三块页共用的二级导航同属一个布局（#846）——桌面左侧竖向导航，
          手机退化为页面上方的入口列表。页面级纵向滚动由根节点声明，表格区自己保留最小高度。 -->
     <DataSubNav>
+      <!-- 导入向导完成后的本次批次结果（#852）：常驻行内文本，不弹 toast、不自动消失；
+           同一路由离开再回来仍在（内存态，刷新丢失可接受——明细在消息中心通知里）。 -->
+      <div
+        v-if="importStore.resultText"
+        class="data-view__status"
+        role="status"
+        data-test="data-import-result"
+      >{{ importStore.resultText }}</div>
+
       <!-- 删除失败的真错误（#700 / 契约 rest §4）：放在表格分支之外，删除后表变空也仍可见。
            500 delete_failed / 超时 / 网络 = 「结果未确认」，不得说成已删除 -->
       <div

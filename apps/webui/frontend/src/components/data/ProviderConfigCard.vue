@@ -4,7 +4,7 @@
  *
  * 数据管理子页「数据提供商凭据」（`/data/providers`）的配置区块：按**服务端目录**逐行渲染
  * 提供商，每行可展开编辑该提供商的访问凭据；本卡不发起任何导入请求（导入流程在
- * `ImportWizardCard`，wizard 的完整重做属 #852）。
+ * `ImportWizardCard`，#852 起为独立整页）。
  *
  * 契约与安全义务（契约 rest §2.12.1 / §4）：
  * - 区块**仅 admin 可见**（父组件用 `v-if` 门控；服务端仍兜底 403 `admin_required`）；
@@ -32,6 +32,7 @@ import Icon from '@/components/shared/Icon.vue'
 import { ApiError, ApiTimeoutError } from '@/api/client'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { useFieldId } from '@/composables/useFieldId'
+import { DATA_PROVIDER_STATUS_META } from '@/types/dataProvider'
 import type { DataProviderStatus, ProviderView } from '@/types/dataProvider'
 
 /**
@@ -52,16 +53,6 @@ interface ProviderRow {
   saveOk: string
 }
 
-/** 三档状态的服务端文案与色调（文案可读，不只靠颜色传达） */
-const STATUS_META: Record<DataProviderStatus, {
-  text: string
-  tone: 'success' | 'warning' | 'danger'
-}> = {
-  configured: { text: '已配置', tone: 'success' },
-  unconfigured: { text: '未配置', tone: 'warning' },
-  corrupt: { text: '配置损坏', tone: 'danger' },
-}
-
 /** label↔input 配对走 `useFieldId`（#233）：行内字段按 provider.id 区分，同页多实例不撞 id */
 const fieldId = useFieldId()
 
@@ -71,12 +62,15 @@ const loadError = ref('')
 const rows = ref<ProviderRow[]>([])
 
 function statusMeta(status: DataProviderStatus): { text: string; tone: 'success' | 'warning' | 'danger' } {
-  return STATUS_META[status]
+  return DATA_PROVIDER_STATUS_META[status]
 }
 
-/** 徽标 class：复用全局 `ds-tag--*` 色调 + 本组件 `provider-config__badge--*` 描边 */
+/**
+ * 徽标 class：复用全局 `ds-tag--*` 色调 + 本组件 `provider-config__badge--*` 描边。
+ * 三档文案/色调本身在 `types/dataProvider.ts`（#852 与导入向导共用一份，本卡不重复定义）。
+ */
 function badgeClass(status: DataProviderStatus): string[] {
-  const { tone } = STATUS_META[status]
+  const { tone } = DATA_PROVIDER_STATUS_META[status]
   return [`ds-tag--${tone}`, `provider-config__badge--${tone}`]
 }
 

@@ -163,7 +163,13 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 `#821` 交付批次 REST 切片（**REST-only**：用 curl 就能走完整个流程）；`#822` 交付提供商配置的读写端点与
 提供商凭据子页（#846 起独立整页 `/data/providers`）；`#823` 交付分步导入向导（#846 起独立整页
 `/data/import`；提供商 / 品类 / 交易所 / 范围 / 模式 / 预览 → 提交或
-取消，含刷新后恢复在途批次；前端 `ImportWizardCard.vue`，后端接缝复用前两票，不改 REST 语义）。
+取消，含刷新 / 离开路由后恢复在途批次；前端 `ImportWizardCard.vue`，后端接缝复用前两票，不改 REST 语义）；
+`#852` 把向导做成**整页形态**：桌面 / 平板左侧竖向步骤条 + 正文 + 底部「上一步 / 下一步」，手机（<768）
+顶部「第 N / 6 步」+ 正文 + 底部**固定**主按钮（窄屏不做横向步骤条）。提交成功后前端回 `/data`，本次批次
+四计数以**常驻行内文本**展示（不弹 toast，ADR 0080 决策 4；跨路由结果由 `stores/dataImport` 承载，内存态
+不持久化——明细在消息中心通知里），取消 / 失败原因留在向导页面板可回看。向导第 1 步的提供商状态与凭据页
+共用 `DATA_PROVIDER_STATUS_META` 三档文案（`configured` / `unconfigured` / `corrupt`），配置损坏时展示
+服务端 `config_error` 原文并禁用「下一步」。
 
 - **端点组**（`apps/webui/data_import_controller.h` / `apps/webui/data_import_controller.cpp`，契约 rest §2.12）：
   `GET /api/data-import/providers`（提供商目录 + 当前配置，**仅 admin**）、

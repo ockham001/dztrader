@@ -203,20 +203,20 @@ export interface ImportFailureAdvice {
   hint: string
   /** 用户改完前提后可重新取数（其余失败重试无意义） */
   retryable: boolean
-  /** 需要先修提供商凭据（向导据此指引到配置区块） */
+  /** 需要先修提供商凭据（向导据此指引到「数据提供商凭据」页） */
   reconfigurable: boolean
 }
 
 const FAILURE_ADVICE: Readonly<Record<string, ImportFailureAdvice>> = {
   invalid_credentials: {
     title: '提供商凭据无效',
-    hint: '到上方「数据提供商凭据」区块修正终端地址 / 访问令牌后重新取数。',
+    hint: '到「数据提供商凭据」页修正终端地址 / 访问令牌后重新取数。',
     retryable: true,
     reconfigurable: true,
   },
   provider_unreachable: {
     title: '提供商终端连不上',
-    hint: '确认终端地址与网络连通性（上方凭据区块的终端地址）后重新取数。',
+    hint: '确认终端地址与网络连通性（「数据提供商凭据」页的终端地址）后重新取数。',
     retryable: true,
     reconfigurable: true,
   },
@@ -322,7 +322,7 @@ export function createBatchErrorInfo(error: unknown): CreateBatchErrorInfo {
     if (code === 'provider_not_configured') {
       return {
         text: '数据提供商凭据未配置或不可用',
-        hint: '到上方「数据提供商凭据」区块填写终端地址与访问令牌，保存后重新取数。',
+        hint: '到「数据提供商凭据」页填写终端地址与访问令牌，保存后重新取数。',
         unknownOutcome: false,
         providerNotConfigured: true,
       }

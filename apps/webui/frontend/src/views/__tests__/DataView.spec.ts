@@ -8,6 +8,7 @@ import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
+import { useDataImportStore } from '@/stores/dataImport'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
@@ -1377,5 +1378,63 @@ describe('DataView（#846 数据浏览页骨架）', () => {
   it('根节点自行声明纵向滚动，表格区保留可用最小高度（内容不再被裁掉）', () => {
     expect(styleRuleBody('.data-view')).toContain('overflow-y: auto')
     expect(styleRuleBody('.data-view__table')).toContain('min-height: 280px')
+  })
+})
+
+// ===== #852：导入向导完成后的常驻结果行 =====
+// 向导成功后会 router.push('/data')，本次批次结果经 stores/dataImport 跨路由带到本页，
+// 以常驻行内文本呈现（写操作成功不弹 toast，ADR 0080 决策 4）。
+describe('DataView（#852 导入结果常驻行）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [INSTRUMENTS] })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubRowsByTable()
+  })
+
+  it('记录过导入结果：常驻行内文本展示 store 的 resultText，且不弹 toast', async () => {
+    useDataImportStore().recordCommitted({
+      batchId: 7,
+      providerName: '掘金量化',
+      summary: { insert: 11, fill: 12, unchanged: 13, reject: 2 },
+    })
+    const wrapper = await mountLoadedView()
+
+    const result = wrapper.get('[data-test="data-import-result"]')
+    expect(result.text()).toBe(useDataImportStore().resultText)
+    expect(result.text()).toBe(
+      '导入已完成（批次 #7，提供商 掘金量化）：新增 11 行 / 可补 12 行 / 无变化 13 行 / 拒绝 2 行。明细见消息中心通知。',
+    )
+    // 常驻行内文本 = role=status；写操作成功不弹 toast（ADR 0080 决策 4）
+    expect(result.attributes('role')).toBe('status')
+    expect(useToastStore().items).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('没有导入结果时不渲染结果行（不占位、不影响数据浏览器）', async () => {
+    const wrapper = await mountLoadedView()
+
+    expect(useDataImportStore().resultText).toBe('')
+    expect(wrapper.find('[data-test="data-import-result"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('提供商名为空时结果行省掉「提供商」段，不出现空占位', async () => {
+    // 目录里拿不到展示名时（空串）不编造名字，也不留「提供商 」空缺
+    useDataImportStore().recordCommitted({
+      batchId: 9,
+      providerName: '',
+      summary: { insert: 0, fill: 0, unchanged: 0, reject: 0 },
+    })
+    const wrapper = await mountLoadedView()
+
+    const text = wrapper.get('[data-test="data-import-result"]').text()
+    expect(text).toBe(
+      '导入已完成（批次 #9）：新增 0 行 / 可补 0 行 / 无变化 0 行 / 拒绝 0 行。明细见消息中心通知。',
+    )
+    expect(text).not.toContain('提供商')
+    wrapper.unmount()
   })
 })

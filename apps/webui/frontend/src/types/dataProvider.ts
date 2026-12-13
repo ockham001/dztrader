@@ -11,6 +11,9 @@
 //
 // 本票（#851）消费配置区块需要的字段；目录里的品类 / 交易所 / 范围 / 模式元数据是为
 // 导入向导准备的，类型仍按契约完整声明，避免向导票再改一次 wire 类型。
+//
+// 唯一的非 wire 导出是 {@link DATA_PROVIDER_STATUS_META}（#852）：三档状态的展示文案 /
+// 色调映射被凭据页与导入向导两处共用，放组件里就会各写一份并漂移（见其注释）。
 
 /**
  * 提供商配置状态（契约 rest §2.12.1）：**服务端下发的事实**，前端不自行推导。
@@ -20,6 +23,22 @@
  * - `corrupt`：配置文件读取（含缺失时的自愈落盘）或解析失败，原因见 `config_error`。
  */
 export type DataProviderStatus = 'configured' | 'unconfigured' | 'corrupt'
+
+/**
+ * 三档状态的服务端文案与色调（#851 在凭据卡内私有定义；#852 收敛到这里共用）。
+ *
+ * 文案可读，不只靠颜色传达；`tone` 映射到全局 `ds-tag--success / --warning / --danger`。
+ * 凭据页与导入向导第 1 步必须**同一份**映射：两处各写一份时新增档位必漏改一处
+ * （`corrupt` 就是 #851 扩档时漏掉的那一档），于是向导把「配置损坏」显示成「未配置」。
+ */
+export const DATA_PROVIDER_STATUS_META: Record<
+  DataProviderStatus,
+  { text: string; tone: 'success' | 'warning' | 'danger' }
+> = {
+  configured: { text: '已配置', tone: 'success' },
+  unconfigured: { text: '未配置', tone: 'warning' },
+  corrupt: { text: '配置损坏', tone: 'danger' },
+}
 
 /**
  * 提供商凭据配置的脱敏投影（契约 rest §2.12.1）。
