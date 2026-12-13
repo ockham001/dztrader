@@ -1248,7 +1248,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 日期越出账号授权范围属**参数问题**（可重试：收窄范围），由取数子进程识别并把批次置 failed，错误分类随批次详情返回；不得把它误报成权限故障。
 
-**品类与级联**：只选期权品类时，若某期权行的标的既不在本批暂存、也不在目标库，该行会被**整行拒绝**（原因 underlying_unresolved，见 §2.12.3）；补历史期权链时须同时选期货品类或先导入标的。
+**品类与级联**：只选期权品类时，若某期权行的标的既不在本批暂存、也不在目标库，该行会被**整行拒绝**（原因 underlying_unresolved，见 §2.12.3）；补历史期权链时须同时选期货品类或先导入标的。**例外**：会被《帧契约：合约信息》§5.1 第 1 条改写的退市郑商所标的不能「先导入」——它先入库后 `instrument_id` 已是四位规范化值，后续批次按三位裸 ID 命中不了该标的行，故其期权链须与标的**同批**导入（跨批次约束见《帧契约：合约信息》§5.1）。
 
 **响应**：202
 
@@ -1298,7 +1298,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
     "unchanged": 29000,
     "reject": 5,
     "fill_fields": [ { "column": "instrument_name", "rows": 320 } ],
-    "reject_reasons": [ { "code": "invalid_field", "field": "price_tick", "rows": 3 } ],
+    "reject_reasons": [ { "code": "field_invalid", "field": "price_tick", "rows": 3 } ],
     "rejects": [ { "instrument_id": "MA601", "reason": "invalid field: price_tick" } ],
     "market_version": "…",
     "computed_at": "…"
