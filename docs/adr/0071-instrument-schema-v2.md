@@ -134,3 +134,16 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 - **新增 / 变更内置种子 key 必须随 `kMarketSchemaVersion` 一起发布**（旧库按既有改名重建策略全量播种），同版本既有库不会自动补齐。
 
 依据：测试 `CompleteDbRepeatStartIsZeroWrite`、`MissingSingleSessionTableIsRebuiltAndSeededAlone`、`MissingInstrumentsTableInCurrentVersionDbIsSelfHealed`、`ExistingDbKeepsUserEditsAndDoesNotResurrectDeletedRows`（`libs/marketstore/tests/market_db_test.cpp`）。
+
+## Amend (#837)：`instruments` 写路径共享化已了结
+
+> 原文保留不改（AGENTS §三 ADR 纪律）。本段记录「待办」清单里 `instruments` 写路径共享化一项的落地结果；其余待办（`trading_rules` 加 `min_order_volume`、SDK 加 `product_id` 过滤、WebUI 数据管理、`instruments` 人工覆盖层）继续有效。
+
+决策 3 把表示层编码放在写端时，策略 SDK 的 `db::Row` 投影路径（`libs/strategy_api/src/td_instrument_query.cpp`）另留了一份同形的哨兵/日期编码——待办里的「共享化」指的就是这一处收敛。
+
+- **已收敛**：`make_instrument_row` 不再自持哨兵字面量与日期格式化，一律调 `marketstore` 公开面（`instrument_format_list_date_text` / `instrument_format_last_trade_date_text` / `instrument_format_utc_iso8601`），与写端 `bind_instrument` 同源。哨兵值本身仍只存在于 `libs/marketstore/src/instruments_internal.h` 一处。
+- **公开面按列具名、不暴露哨兵字符串**：B 类两列的「无限制」哨兵不同且不可互换（`list_date` = `1900-01-01`、`last_trade_date` = `9999-12-31`），若只公开 `days <= 0` 落「给定哨兵」的通用函数，调用方仍要各自持有字面量，等于把同形实现从一份变成 N 份。因此新增的是两个按列具名的编码函数，哨兵选择留在本库内。
+- **行为无变化**：`td_instrument_query_test.cpp` 的两条用例（`MakeInstrumentRowMatchesSchemaOrder`、`MakeInstrumentRowOptionAndDateSentinels`，期望值取自契约而非实现）零改动通过——收敛前后编出的 15 列值逐字节相同。
+- **范围只含日期/哨兵**：期权三列（`option_type` / `option_strike` / `underlying_id`）仍在投影路径自行处理，**没有**并入写端。原因不是遗漏：`db::Row` 需要「非期权 -> NULL」，而写端的 `instrument_option_type_token()` 对非期权返回空串——NULL 与空串在列约束上不可互换，合并会改变行为。本 ADR 决策 4 要求 `option_type` 存 `call`/`put` 文本这一层是一致的，两者只是「缺失值怎么表达」不同（写端有 NOT NULL 约束兜底，投影路径要还原成 SQL NULL）。
+
+依据：[#837](https://github.com/ockham001/dztrader/issues/837)；全量实现点枚举与该票的人工范围标注见该 issue 的评论（范围内仅 `td_instrument_query.cpp` 一处）。
