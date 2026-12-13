@@ -8,7 +8,6 @@ import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import DataView from '../DataView.vue'
 import { useDataBrowserStore } from '@/stores/dataBrowser'
-import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
@@ -16,6 +15,8 @@ import { ApiError } from '@/api/client'
 import type { DataBrowserColumn, DataBrowserTable } from '@/types/dataBrowser'
 // 样式规则文本断言与交易数据四 tab 共用一份实现（#801 收敛四 tab，#808 纳入本页）。
 import { createStyleRuleBody } from '../../components/trading/__tests__/styleRuleBody'
+// 页面级夹具（RouterLink 替身 / flush / 登录）与两个子页 spec 共用一份（#846）。
+import { RouterLinkStub, flushAsync, loginAs } from './dataPageTestHelpers'
 
 // 数据管理页（#698 / 契约 rest §2.11 + §4）：表清单/列元数据来自 REST，滚动条映射数据库行号。
 //
@@ -152,14 +153,6 @@ const TABLES = [INSTRUMENTS, SESSIONS]
 /** 契约默认页大小（与 api/dataBrowser 的 DATA_BROWSER_PAGE_SIZE 一致） */
 const PAGE_SIZE = 200
 
-/**
- * 等待「多级 await 的 store 动作 + Vue 渲染」走完。
- * 不用 flushPromises：滚动防抖用例会安装 fake timers，而 flushPromises 依赖 setTimeout/setImmediate。
- */
-async function flushAsync(): Promise<void> {
-  for (let i = 0; i < 20; i++) await Promise.resolve()
-  await nextTick()
-}
 
 /** 安装默认 mock：instruments 有 1000 行、trading_sessions 有 10 行 */
 function stubRowsByTable(): void {
@@ -185,16 +178,6 @@ function stubRowsByTable(): void {
   })
 }
 
-/**
- * RouterLink stub：本页的二级导航（#846）用 `<RouterLink>` 渲染入口。真实 RouterLink 需要
- * router 注入，而本 spec 只验页面骨架、不验跳转（导航自身的行为在
- * `components/data/__tests__/DataSubNav.spec.ts`）——换成带 href 的 `<a>` 即可断言入口。
- */
-const RouterLinkStub = {
-  props: { to: { type: String, required: true } },
-  template: '<a :href="to"><slot /></a>',
-}
-
 /** 挂载页面并等首屏（表清单 + 第一页行）落地 */
 async function mountLoadedView(): Promise<VueWrapper> {
   const wrapper = mount(DataView, { global: { stubs: { RouterLink: RouterLinkStub } } })
@@ -203,19 +186,6 @@ async function mountLoadedView(): Promise<VueWrapper> {
 }
 
 // ===== #700 删除行用例的辅助函数 =====
-
-/** 登录为指定角色（DataView 的删除入口只读 auth.isAdmin） */
-function loginAs(role: 'admin' | 'user'): void {
-  useAuthStore().user = {
-    id: 1,
-    username: role,
-    display_name: role,
-    email: `${role}@example.com`,
-    role,
-    status: 'online',
-    created_at: '2026-01-01',
-  }
-}
 
 /**
  * 小结果集行查询 mock：选择/对话框用例只需少量行。
@@ -1400,7 +1370,7 @@ describe('DataView（#846 数据浏览页骨架）', () => {
     const wrapper = await mountLoadedView()
     const links = wrapper.findAll('[data-test="data-subnav-item"]')
 
-    expect(links.map(link => link.text())).toEqual(['数据浏览', '提供商凭据', '导入合约'])
+    expect(links.map(link => link.text())).toEqual(['数据管理', '提供商凭据', '导入合约'])
     expect(links.map(link => link.attributes('href'))).toEqual(['/data', '/data/providers', '/data/import'])
     wrapper.unmount()
   })

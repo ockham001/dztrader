@@ -24,9 +24,15 @@ interface SubNavItem {
   label: string
 }
 
-/** 一级条目「数据管理」下的三块内容；顺序即展示顺序 */
+/**
+ * 一级条目「数据管理」下的三块内容；顺序即展示顺序。
+ *
+ * 首个入口的文案与该条目 / 页面标题 / 侧边栏条目同为「数据管理」——同一页面只有一个
+ * UI 名字（「数据浏览」只是这个页面的职责描述，见 `DataView.vue` 头注释，不作导航文案；
+ * review-checklist §2.5 术语口径：同一概念不出现两个名字）。
+ */
 const items: SubNavItem[] = [
-  { to: '/data', label: '数据浏览' },
+  { to: '/data', label: '数据管理' },
   { to: '/data/providers', label: '提供商凭据' },
   { to: '/data/import', label: '导入合约' },
 ]

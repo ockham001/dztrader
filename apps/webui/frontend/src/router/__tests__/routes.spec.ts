@@ -85,9 +85,28 @@ describe('路由 navItems 的 wip 标记（#207 C4）', () => {
 
 // ===== #846：数据管理拆成三块整页，子页不进一级导航（ADR 0083）=====
 // 一级导航由路由表派生：任何「非 public + 带 title」的路由都会自动变成侧边栏条目。
-// 凭据页 / 导入页是 `/data` 的子内容，必须靠 meta.hideInNav 从派生里剔除——本组断言
-// 同时钉住「两个子路由标了标记」「标记真的生效」「将来新增子路由漏标会被抓到」。
+// 凭据页 / 导入页是 `/data` 的子内容，靠 meta.hideInNav 从派生里剔除。
+//
+// 断言强度说明（审查 #846）：`navItems` 的定义就是「非 public + title + !hideInNav」，
+// 所以「拿 navItems 反查漏标」是恒真写法（永远不会红）。这里改为拿**固定的
+// PRIMARY_NAV_PATHS 清单**当基准——新增带标题路由时，它要么被显式加进这份一级导航清单
+// （并同步改侧边栏），要么必须标 hideInNav；漏标会让下面的断言真的变红。
 const DATA_SUB_ROUTES = ['/data/providers', '/data/import'] as const
+
+/** 一级导航（侧边栏）的完整条目与顺序：本票不得改变它，新增一级页必须显式改这份清单 */
+const PRIMARY_NAV_PATHS = [
+  '/',
+  '/market-sources',
+  '/trading',
+  '/trading-data',
+  '/strategy',
+  '/logs',
+  '/data',
+  '/monitor',
+  '/risk',
+  '/user-management',
+  '/settings',
+]
 
 describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
   it('凭据页与导入页是可路由的独立整页，且标了「不参与导航派生」', () => {
@@ -113,36 +132,20 @@ describe('路由表与一级导航分离（#846 / ADR 0083）', () => {
   })
 
   it('一级导航现有条目与顺序不变（本票不调整侧边栏）', () => {
-    expect(navItems.map(item => item.route)).toEqual([
-      '/',
-      '/market-sources',
-      '/trading',
-      '/trading-data',
-      '/strategy',
-      '/logs',
-      '/data',
-      '/monitor',
-      '/risk',
-      '/user-management',
-      '/settings',
-    ])
+    expect(navItems.map(item => item.route)).toEqual(PRIMARY_NAV_PATHS)
   })
 
-  it('带标题的路由要么进 navItems、要么标 hideInNav（防止将来漏标）', () => {
-    const titled = appRoutes.filter(r => !r.meta?.public && !!r.meta?.title)
-
-    // 漏标：带标题却既不在 navItems 里、又没标「不参与导航派生」
-    const missingMarker = titled
-      .filter(r => !r.meta?.hideInNav)
+  it('一级导航清单之外的路由（子页）必须标 hideInNav（防止将来漏标）', () => {
+    // 基准是**固定的** PRIMARY_NAV_PATHS 而不是派生的 navItems：新增带标题的子路由若忘标
+    // hideInNav，它会自动混进侧边栏，而下面的断言（以及上一条全序断言）都会真的变红。
+    const unregisteredSubRoutes = appRoutes
+      .filter(r => !r.meta?.public && !!r.meta?.title)
+      .filter(r => !PRIMARY_NAV_PATHS.includes(r.path))
+      .filter(r => r.meta?.hideInNav !== true)
       .map(r => r.path)
-      .filter(path => !navItems.some(item => item.route === path))
-    expect(missingMarker, `这些路由没进导航也没标 hideInNav：${missingMarker.join(', ')}`).toEqual([])
-
-    // 反向：标了 hideInNav 的不得漏进 navItems（标记与派生逻辑不会各说各话）
-    const leaked = titled
-      .filter(r => r.meta?.hideInNav)
-      .map(r => r.path)
-      .filter(path => navItems.some(item => item.route === path))
-    expect(leaked, `这些路由标了 hideInNav 却仍进导航：${leaked.join(', ')}`).toEqual([])
+    expect(
+      unregisteredSubRoutes,
+      `这些路由不在一级导航清单里却没标 hideInNav（会被自动塞进侧边栏）：${unregisteredSubRoutes.join(', ')}`,
+    ).toEqual([])
   })
 })

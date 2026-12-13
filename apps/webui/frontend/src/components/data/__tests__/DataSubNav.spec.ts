@@ -7,7 +7,7 @@ import { mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DataSubNav from '../DataSubNav.vue'
 // 样式规则文本断言与交易数据四 tab / DataView 共用一份实现（#801/#808 收敛）。
-import { createStyleRuleBody } from '../../trading/__tests__/styleRuleBody'
+import { createMediaBlock, createStyleRuleBody } from '../../trading/__tests__/styleRuleBody'
 
 // 三块页共享的页面内二级导航（#846 / ADR 0083）。
 // jsdom 无布局引擎、scoped style 也不注入，因此「桌面竖向导航 / 平板收窄 / 手机入口列表」
@@ -38,28 +38,15 @@ async function mountAt(path: string) {
   return mount(DataSubNav, { global: { plugins: [router] } })
 }
 
-/** 从 SFC 源码里取出某条 @media 的整段规则体（花括号配对，容忍嵌套规则） */
-function mediaBlock(query: string): string {
-  const start = dataSubNavSource.indexOf(`@media ${query}`)
-  expect(start, `缺少 @media ${query}`).toBeGreaterThanOrEqual(0)
-  const open = dataSubNavSource.indexOf('{', start)
-  let depth = 0
-  for (let i = open; i < dataSubNavSource.length; i++) {
-    if (dataSubNavSource[i] === '{') depth += 1
-    else if (dataSubNavSource[i] === '}') {
-      depth -= 1
-      if (depth === 0) return dataSubNavSource.slice(open + 1, i)
-    }
-  }
-  throw new Error(`@media ${query} 花括号不配对`)
-}
+/** 取某条 @media 的整段规则体（实现与样式规则 helper 共用一份，见 styleRuleBody.ts） */
+const mediaBlock = createMediaBlock(dataSubNavSource, 'DataSubNav.vue')
 
 describe('DataSubNav（#846 页面内二级导航）', () => {
   it('三块入口齐全且顺序固定：数据浏览 / 提供商凭据 / 导入合约', async () => {
     const wrapper = await mountAt('/data')
     const links = wrapper.findAll('[data-test="data-subnav-item"]')
 
-    expect(links.map(link => link.text())).toEqual(['数据浏览', '提供商凭据', '导入合约'])
+    expect(links.map(link => link.text())).toEqual(['数据管理', '提供商凭据', '导入合约'])
     expect(links.map(link => link.attributes('href')))
       .toEqual(['/data', '/data/providers', '/data/import'])
     expect(wrapper.find('nav').attributes('aria-label')).toBe('数据管理页面导航')
