@@ -11,6 +11,7 @@ import { useDataBrowserStore } from '@/stores/dataBrowser'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
 import { dataBrowserApi } from '@/api/dataBrowser'
+import { dataImportApi } from '@/api/dataImport'
 import { dataProvidersApi } from '@/api/dataProviders'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { ApiError } from '@/api/client'
@@ -78,6 +79,22 @@ vi.mock('@/api/dataProviders', async (importOriginal) => {
   return {
     ...actual,
     dataProvidersApi: { getProviders: vi.fn(), updateProvider: vi.fn() },
+  }
+})
+
+// #823：导入向导（仅 admin 挂载）挂载即读批次列表（恢复在途批次）：mock 掉端点模块，
+// 避免真实 fetch，并让「admin 渲染向导 / 非 admin 不渲染」用例可断言请求次数。
+vi.mock('@/api/dataImport', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/dataImport')>()
+  return {
+    ...actual,
+    dataImportApi: {
+      createBatch: vi.fn(),
+      listBatches: vi.fn(async () => ({ batches: [] })),
+      getBatch: vi.fn(),
+      commitBatch: vi.fn(),
+      cancelBatch: vi.fn(),
+    },
   }
 })
 
@@ -1414,7 +1431,8 @@ describe('DataView（#822 数据提供商凭据配置）', () => {
 
     expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="provider-config-card"]').text()).toContain('掘金量化')
-    expect(vi.mocked(dataProvidersApi.getProviders)).toHaveBeenCalledTimes(1)
+    // #822 配置卡与 #823 导入向导各自自包含地读一次目录（两个独立区块，不共享 store）
+    expect(vi.mocked(dataProvidersApi.getProviders)).toHaveBeenCalledTimes(2)
     // 区块在页头之后、表格区之前（契约 rest §4：配置区仅 admin 可见）
     const card = wrapper.find('[data-test="provider-config-card"]').element
     const header = wrapper.find('.page-header').element
@@ -1430,6 +1448,51 @@ describe('DataView（#822 数据提供商凭据配置）', () => {
 
     expect(wrapper.find('[data-test="provider-config-card"]').exists()).toBe(false)
     expect(vi.mocked(dataProvidersApi.getProviders)).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+// #823：第三方导入向导（契约 rest §2.12.2–§2.12.5）。向导自身行为由
+// components/data/__tests__/ImportWizardCard.spec.ts 覆盖；本页只负责**可见性门控与插入位置**。
+describe('DataView（#823 第三方导入向导）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    vi.mocked(dataBrowserApi.tables).mockResolvedValue({ tables: [INSTRUMENTS] })
+    vi.mocked(dataBrowserApi.rowsDelete).mockResolvedValue({ deleted: 1 })
+    stubRowsByTable()
+    vi.mocked(dataProvidersApi.getProviders).mockResolvedValue({ providers: [GM_PROVIDER] })
+    vi.mocked(dataImportApi.listBatches).mockResolvedValue({ batches: [] })
+  })
+
+  afterEach(() => {
+    localStorage.clear()
+  })
+
+  it('admin：渲染导入向导并读取批次列表（恢复在途批次）', async () => {
+    loginAs('admin')
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="import-wizard"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="import-wizard"]').text()).toContain('从第三方导入合约')
+    expect(vi.mocked(dataImportApi.listBatches)).toHaveBeenCalledTimes(1)
+    // 向导在凭据配置区块之后、表格区之前（先配凭据、再导入的阅读顺序）
+    const wizard = wrapper.find('[data-test="import-wizard"]').element
+    const config = wrapper.find('[data-test="provider-config-card"]').element
+    expect(config.compareDocumentPosition(wizard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const table = wrapper.find('.data-view__table').element
+    expect(wizard.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    wrapper.unmount()
+  })
+
+  it('非 admin：看不到导入向导，也不发任何导入请求（服务端写端点 403 仍兜底）', async () => {
+    loginAs('user')
+    const wrapper = await mountLoadedView()
+
+    expect(wrapper.find('[data-test="import-wizard"]').exists()).toBe(false)
+    expect(vi.mocked(dataImportApi.listBatches)).not.toHaveBeenCalled()
+    expect(vi.mocked(dataImportApi.createBatch)).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

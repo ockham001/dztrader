@@ -61,11 +61,17 @@
  * - 页头之后、状态链之前插入 `ProviderConfigCard`：区块**仅 admin 可见**（服务端仍兜底
  *   403）；区块自身负责 GET 目录 / PUT 配置与 loading / error / 正常三态，本页只做可见性
  *   门控与布局；
- * - token 只展示服务端回读的脱敏值 `"****"`，未修改时回传占位符；本票不做导入向导（#823）。
+ * - token 只展示服务端回读的脱敏值 `"****"`，未修改时回传占位符；#822 本票不含导入向导。
+ *
+ * #823 增补（第三方导入向导；契约 rest §2.12.2–§2.12.5）：
+ * - 配置区块之后插入 `ImportWizardCard`：向导**同样仅 admin 可见**（服务端写端点 403 兜底）；
+ * - 向导自包含提供商目录、批次生命周期（创建 / 轮询 / 预览 / 提交 / 取消）与在途批次恢复，
+ *   本页只做可见性门控与布局——数据浏览器 / 降级 / 空态与导入互不依赖。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RecycleScroller } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
+import ImportWizardCard from '@/components/data/ImportWizardCard.vue'
 import ProviderConfigCard from '@/components/data/ProviderConfigCard.vue'
 import Dropdown from '@/components/shared/Dropdown.vue'
 import type { DropdownItem } from '@/components/shared/Dropdown.vue'
@@ -656,6 +662,13 @@ onBeforeUnmount(() => {
          403）；区块自包含 GET/PUT 与三态，本页只做门控与间距。放在状态链之前，与浏览表格的
          降级 / 空态互相独立。 -->
     <ProviderConfigCard
+      v-if="auth.isAdmin"
+      class="data-view__provider"
+    />
+
+    <!-- 第三方导入向导（#823 / 契约 rest §2.12.2–§2.12.5）：**同样仅 admin 可见**（服务端写
+         端点 403 兜底）；向导自包含提供商目录 / 批次生命周期 / 轮询，本页只做门控与间距。 -->
+    <ImportWizardCard
       v-if="auth.isAdmin"
       class="data-view__provider"
     />
