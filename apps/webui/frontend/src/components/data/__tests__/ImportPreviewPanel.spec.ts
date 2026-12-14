@@ -124,9 +124,10 @@ describe('ImportPreviewPanel（#823 预览：四类计数 + 拒绝原因分类�
     expect(wrapper.get('[data-test="import-preview-skip-unmapped"]').text())
       .toContain('unmapped')
 
-    // 跳过不挤进四类计数卡（不合并成同一个数字）
+    // 跳过不挤进四类计数卡（不合并成同一个数字）：计数卡里没有「跳过」字样
     expect(wrapper.get('[data-test="import-preview-reject"]').text()).toContain('2')
-    expect(wrapper.find('[data-test="import-preview-skip"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="import-preview-reject"]').text()).not.toContain('跳过')
+    expect(wrapper.get('[data-test="import-preview-insert"]').text()).not.toContain('跳过')
     // 有跳过但预览仍有行：0 行说明不出现
     expect(wrapper.find('[data-test="import-preview-zero-reason"]').exists()).toBe(false)
     wrapper.unmount()

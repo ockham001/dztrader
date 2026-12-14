@@ -152,6 +152,24 @@ TEST_F(ImportStagingSchemaTest, MigrationAddsSkippedColumnToLegacyBatchTable) {
               "<null>");
 }
 
+TEST_F(ImportStagingSchemaTest, MigrationFailsLoudlyOnUnreadableTableOrMissingRequiredColumn) {
+    // 空连接 / 读不到表：迁移不得静默 no-op（否则后续批次读写落到 no such column）。
+    EXPECT_FALSE(migrate_import_batch_schema(nullptr).empty());
+
+    // 缺**不可空**列（provider）无法用 ALTER TABLE 安全补齐（需要 DEFAULT）：返回差异描述，
+    // 由调用方明确失败，而不是继续跑在一个形态不符的库上。
+    exec_on_platform_db(path_,
+                        "CREATE TABLE data_import_batches ("
+                        "batch_id INTEGER PRIMARY KEY AUTOINCREMENT, status TEXT NOT NULL, "
+                        "mode TEXT NOT NULL, request_json TEXT NOT NULL, created_at TEXT NOT NULL, "
+                        "updated_at TEXT NOT NULL)");
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    const std::string mismatch = migrate_import_batch_schema(db.get());
+    EXPECT_FALSE(mismatch.empty());
+    EXPECT_NE(mismatch.find("column=\"provider\""), std::string::npos) << mismatch;
+}
+
 TEST_F(ImportStagingSchemaTest, StagingColumnsAreMechanicallyDerivedFromInstruments) {
     const dbschema::TableSchema& instruments = instruments_schema();
     const dbschema::TableSchema& staging = instrument_import_staging_schema();

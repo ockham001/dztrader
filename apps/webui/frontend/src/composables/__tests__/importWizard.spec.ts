@@ -82,6 +82,11 @@ describe('importWizard 展示标签', () => {
     expect(entries.map(entry => entry.code))
       .toEqual(['virtual_contract', 'missing_instrument_id', 'unmapped'])
     expect(entries[0]).toEqual({ code: 'virtual_contract', label: '虚拟 / 连续合约', rows: 659 })
+    // 边界：1 行跳过也必须可见（0 行才是「没有跳过」）
+    const single = skipReasonEntries({ virtual_contract: 1 })
+    expect(single).toHaveLength(1)
+    expect(single[0].rows).toBe(1)
+    expect(skipRowTotal({ virtual_contract: 1 })).toBe(1)
     // 总计只算真正发生的行数
     expect(skipRowTotal({ virtual_contract: 659, missing_instrument_id: 2 })).toBe(661)
     expect(skipRowTotal(null)).toBe(0)

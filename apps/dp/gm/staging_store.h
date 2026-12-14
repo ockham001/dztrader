@@ -39,8 +39,8 @@
  * - {@link list_batches_updated_before}：gc 的过期候选枚举。
  *
  * **批次头列**（11 列；`apps/webui/tests/trading_sessions_init_test.cpp` 钉总数）：summary /
- * failure / committed_at / skipped_json 全部落在既有列上；`skipped_json` 是 #857 追加的
- * 映射期跳过统计承载列（可空，无跳过 = NULL），旧库由 `migrate_import_batch_schema()` 补列。
+ * failure / committed_at 落在既有列上；`skipped_json` 是 #857 追加的映射期跳过统计承载列
+ * （可空，无跳过 = NULL），旧库由 `migrate_import_batch_schema()` 补列。
  */
 #ifndef DZTRADER_DP_GM_STAGING_STORE_H_
 #define DZTRADER_DP_GM_STAGING_STORE_H_

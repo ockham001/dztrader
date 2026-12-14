@@ -113,8 +113,9 @@ inline constexpr const char* kImportStoreReasonBusy = "busy";
 /// 都在建表后调本函数，否则旧库上的批次读写会静默落到「no such column」。迁移规则由声明
 /// 机械派生，不在这里写第二份列清单；声明新增可空列时自动跟上。
 ///
-/// `data_import_batches` 不存在时是空操作（调用方先跑建表 DDL）。缺不可空列无法用
-/// `ALTER TABLE` 安全补齐（需要 DEFAULT），返回差异描述由调用方明确失败。
+/// 调用方先跑建表 DDL；表不存在或读不到时返回差异描述（明确失败，不静默 no-op——否则
+/// 后续批次读写会落到「no such column」）。缺不可空列无法用 `ALTER TABLE` 安全补齐（需要
+/// DEFAULT），同样返回差异描述。
 ///
 /// @param platform_db 已打开的 `platform.db` 连接
 /// @return 空串 = 成功 / 无需迁移；否则为可直接放进异常消息的差异描述

@@ -204,10 +204,14 @@ std::string migrate_import_batch_schema(sqlite3* platform_db) {
     const std::optional<std::vector<ActualColumn>> actual =
         read_actual_columns(platform_db, kImportBatchTable);
     if (!actual.has_value()) {
-        // 表不存在：建表由调用方的 `CREATE TABLE IF NOT EXISTS` 负责，迁移是空操作。
-        return {};
+        // 三个生产调用点都在建表 DDL 之后调本函数；这里读不到表 = 建表失败 / 连接不可用。
+        // 静默 no-op 会让后续批次读写落到「no such column」，因此明确失败。
+        return std::format(
+            "import batch migration failed | table={} detail=\"table missing or unreadable\"",
+            kImportBatchTable);
     }
-    // 实际列名集合（迁移只按缺列判定，不比对类型 / 列序——那是启动断言的事）。
+    // 迁移只按缺列判定，不比对类型 / 列序：批次头没有启动期形态断言（暂存表才有
+    // `find_import_staging_schema_mismatch`），类型漂移不在这里兜底。
     for (const ColumnSchema& column : instrument_import_batch_schema().columns) {
         bool present = false;
         for (const ActualColumn& existing : *actual) {

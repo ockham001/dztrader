@@ -16,6 +16,7 @@
 
 #include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/import_batch_state.h>
+#include <dztrader/marketstore/import_summary_json.h>
 #include <dztrader/marketstore/instrument_import.h>
 
 #include "test_temp_dir.h"
@@ -214,6 +215,32 @@ TEST(StagingStoreTest, MarkReadyClearsFailureAndKeepsRows) {
     // 同一秒内两值相等、跨秒时 updated_at 更大：只断言形态与单调方向（不依赖时钟）
     EXPECT_EQ(batch->updated_at.size(), 20U);
     EXPECT_LE(batch->created_at, batch->updated_at);
+}
+
+TEST(StagingStoreTest, MarkReadyPersistsSkippedStatsAndClearsThemWhenAbsent) {
+    // #857：跳过统计与 status=ready 同一条 UPDATE 落库；重跑同一批次（无跳过）覆盖写 NULL，
+    // 不残留上一次的统计。
+    StagingStore store = StagingStore::open(temp_platform_db());
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    const dztrader::marketstore::ImportSkipCounts skipped = {
+        {"virtual_contract", 659},
+        {"unsupported_exchange", 3},
+    };
+    const std::string text = dztrader::marketstore::instrument_import_skipped_text(skipped);
+    ASSERT_FALSE(text.empty());
+    store.mark_ready(batch_id, text);
+
+    std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->status, dztrader::marketstore::kImportBatchStatusReady);
+    EXPECT_EQ(dztrader::marketstore::instrument_import_skipped_from_text(batch->skipped_json),
+              skipped);
+
+    // 重跑：无跳过 → 列写 NULL（REST 据此省略 batch.skipped 键）。
+    store.mark_ready(batch_id);
+    batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_TRUE(batch->skipped_json.empty());
 }
 
 TEST(StagingStoreTest, MarkFailedRecordsFailureClassification) {
