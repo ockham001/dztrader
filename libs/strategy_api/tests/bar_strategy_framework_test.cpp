@@ -3561,8 +3561,9 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksContinueFormingTailWithoutDuplicat
  * **启动期被 drain 的 tick：意图只做虚拟成交、不发单**（#879 的时序缺口判据）
  *
  * `drain_buffered_ticks()` 在 `enter_live()` **之前**派发启动期已到达的 tick（组件文档 §5.3
- * 的启动第 6/7 步），此时执行门禁关闭，策略意图只改逻辑台账——回放/启动期建仓绝不能在
- * live 打开前送单。所以「策略一笔委托都没送出」在这段窗口里是**正确语义**，不是框架缺陷。
+ * 的启动衔接：回放完成后排空缓冲 tick，全部品种处理完才上报并进入 live），此时执行门禁关闭，
+ * 策略意图只改逻辑台账——回放/启动期建仓绝不能在 live 打开前送单。所以「策略一笔委托都没送出」
+ * 在这段窗口里是**正确语义**，不是框架缺陷。
  *
  * 缺口在**测试侧**：用例若在 `on_start()` 走完之前写回调期 tick，这些 tick 会被 pre-live
  * 派发，随后断言订单帧就拿到 0 笔——#879 在 Windows 高负载下的 flake 形态（同族登记行
@@ -3604,12 +3605,16 @@ TEST_F(BarStrategyFrameworkTest, TicksDrainedBeforeLiveSendNoOrders) {
     ASSERT_EQ(exit_code_, 0);
     collect_order_and_report_frames();
 
-    // 33 笔 tick 全部经 drain_buffered_ticks 派发（在 enter_live 之前）
-    EXPECT_NE(stderr_text.find("warmup continuation | drained=33 retained=33 dropped=0"),
-              std::string::npos)
-        << stderr_text;
+    // 静默填窗 kTestMaxLookback 根 + 首根回调期 1 笔，全部经 drain_buffered_ticks 派发
+    const std::string drained_line =
+        std::format("warmup continuation | drained={} retained={} dropped=0", kTestMaxLookback + 1,
+                    kTestMaxLookback + 1);
+    EXPECT_NE(stderr_text.find(drained_line), std::string::npos) << stderr_text;
     const auto events = callback_stage_events(kInstrumentA);
-    ASSERT_EQ(events.size(), 3U) << "close/open/update of the first callback bar";
+    // 首根回调 bar 固定是 close(上一根) → open → update 三连，不是从 fixture 常量派生的计数
+    constexpr std::size_t kFirstCallbackBarEvents = 3U;
+    ASSERT_EQ(events.size(), kFirstCallbackBarEvents)
+        << "close/open/update of the first callback bar";
     EXPECT_EQ(events[0].kind, EventKind::BarClose);
     EXPECT_EQ(events[0].bar_index, fill_bar);
     EXPECT_EQ(events[1].kind, EventKind::BarOpen);
