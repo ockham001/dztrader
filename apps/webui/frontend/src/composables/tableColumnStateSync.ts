@@ -21,6 +21,7 @@ import { useAuthStore } from '@/stores/auth'
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
   createTableColumnStateAdapter,
+  defaultTableColumnStateStorage,
 } from './useTableColumnState'
 import type {
   TableColumnState,
@@ -36,6 +37,11 @@ function isRecognizedUserId(userId: number | string | null | undefined): userId 
   return userId !== null && userId !== undefined && userId !== ''
 }
 
+/** 对任意 localStorage 键追加用户后缀（本地适配器只用一个键，映射保持通用） */
+function namespacedStorageKey(key: string, userId: number | string | null | undefined): string {
+  return isRecognizedUserId(userId) ? `${key}:${userId}` : key
+}
+
 /**
  * 列状态 localStorage 键：已识别用户 → `dztrader:table-column-state:v1:<user_id>`；
  * 未识别用户 → 无后缀旧键。
@@ -43,23 +49,7 @@ function isRecognizedUserId(userId: number | string | null | undefined): userId 
  * 同一浏览器换用户登录时，上一个用户的顺序 / 显隐 / 列宽都不会被读到。
  */
 export function tableColumnStateStorageKey(userId?: number | string | null): string {
-  return isRecognizedUserId(userId)
-    ? `${TABLE_COLUMN_STATE_STORAGE_KEY}:${userId}`
-    : TABLE_COLUMN_STATE_STORAGE_KEY
-}
-
-/** 对任意 localStorage 键追加用户后缀（本地适配器只用一个键，映射保持通用） */
-function namespacedStorageKey(key: string, userId: number | string | null | undefined): string {
-  return isRecognizedUserId(userId) ? `${key}:${userId}` : key
-}
-
-/** 默认 storage：与 `createTableColumnStateAdapter` 同口径（SSR / 隐私模式不可用时 null） */
-function defaultStorage(): TableColumnStateStorage | null {
-  try {
-    return typeof localStorage === 'undefined' ? null : localStorage
-  } catch {
-    return null
-  }
+  return namespacedStorageKey(TABLE_COLUMN_STATE_STORAGE_KEY, userId)
 }
 
 /** 同步适配器的可选依赖（全部可注入，便于单测；生产只用默认值） */
@@ -112,7 +102,9 @@ function sameColumns(raw: unknown, state: TableColumnState): boolean {
 export function createSyncedTableColumnStateAdapter(
   options: SyncedTableColumnStateAdapterOptions = {},
 ): TableColumnStateAdapter {
-  const storage = options.storage === undefined ? defaultStorage() : options.storage
+  const storage = options.storage === undefined
+    ? defaultTableColumnStateStorage()
+    : options.storage
   const getUserId = options.getUserId ?? (() => useAuthStore().user?.id ?? null)
   const preferencesApi = options.api ?? userPreferencesApi
   const log = options.log ?? ((message: string, error: unknown): void => {
@@ -136,15 +128,15 @@ export function createSyncedTableColumnStateAdapter(
   const local = createTableColumnStateAdapter({ storage: scopedStorage })
 
   /**
-   * 正在注入的远端顺序 / 显隐（只在 `watch` 回调的**同步窗口**内非 null）。
+   * 是否正处在 `watch` 回调的**同步窗口**内（远端状态注入）。
    *
-   * `hydrate` 会经 `commit` → `write` 立刻写回本地；那一笔与远端完全相同，属于**回声**，
-   * 不能又上行一次（否则每次打开页面都写一遍服务端）。窗口收窄到同步回调、而不是持久
-   * 记住「最近一次远端」：控制器可能因用户刚改过顺序 / 显隐而**忽略**这次远端
-   * （契约 rest §4），此时若保留旧远端值，用户之后把顺序改回该值会被误判成回声、
-   * 漏掉一次真实上行。
+   * `hydrate` 会经 `commit` → `write` 立刻写回本地；那一笔是**回声**，不能又上行一次
+   * （否则每次打开页面都写一遍服务端）。这里按「同步窗口」而不是按「值是否等于远端」
+   * 判断：远端结构版本与本地不符时 `normalize` 会回落默认，值本来就不等于远端——
+   * 按值比较会把这次默认值当成用户修改上行，等于客户端做了隐式迁移（契约 §4 明确
+   * 「不猜测迁移」）。窗口随回调结束清空，不影响用户后续的真实修改上行。
    */
-  let echoingRemoteColumns: { pageId: string; order: unknown; visible: unknown } | null = null
+  let applyingRemote = false
 
   return {
     read(pageId) {
@@ -159,12 +151,9 @@ export function createSyncedTableColumnStateAdapter(
       if (!isRecognizedUserId(getUserId())) return
       // 顺序 / 显隐没变（例如只拖动列宽）→ 没有跨设备信息可送
       if (sameColumns(previous, state)) return
-      const echo = echoingRemoteColumns
-      if (echo !== null && echo.pageId === pageId
-        && sameStringList(echo.order, state.order)
-        && sameStringList(echo.visible, state.visible)) {
-        return
-      }
+      // 远端注入触发的本地写回是回声（含「远端结构版本不符 → 回落默认」那一笔）：
+      // 只写本地，不上行（不把旧结构隐式迁移成当前版本）。
+      if (applyingRemote) return
       // 只上行 order / visible；失败只 log——不回滚本地、不弹提示（最后写入者赢）
       void preferencesApi.put(TABLE_COLUMN_STATE_PREFERENCE_KEY, {
         [pageId]: { order: state.order, visible: state.visible },
@@ -185,7 +174,7 @@ export function createSyncedTableColumnStateAdapter(
         if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return
         const remote = entry as Record<string, unknown>
         // 远端只提供顺序 / 显隐；列宽必须保留本地（列宽是像素物理量，不跨设备）
-        echoingRemoteColumns = { pageId, order: remote.order, visible: remote.visible }
+        applyingRemote = true
         try {
           onRemote({
             version: view.version,
@@ -194,7 +183,7 @@ export function createSyncedTableColumnStateAdapter(
             widths: widthsOf(local.read(pageId)),
           })
         } finally {
-          echoingRemoteColumns = null
+          applyingRemote = false
         }
       }).catch(error => {
         log('table column state load failed', error)

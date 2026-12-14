@@ -459,6 +459,19 @@ bool Repository::update_user(int64_t id,
 
 bool Repository::delete_user(int64_t id) {
     std::scoped_lock lk(mutex_);
+    // 按用户偏好以 **JWT 主体（用户名）** 为键（契约 rest §2.13），不是 users.id：删用户
+    // 前先按 id 定位用户名清掉他的偏好行。否则同名重建的账户会继承被删用户的列配置，
+    // 且表里留下无主行。子查询与删除同一条语句，避免两次 prepare。
+    {
+        sqlite3_stmt* prefs = nullptr;
+        dz_prepare_v2(db_,
+                      "DELETE FROM user_preferences WHERE user_id = "
+                      "(SELECT username FROM users WHERE id = ?)",
+                      -1, &prefs, nullptr);
+        sqlite3_bind_int64(prefs, 1, id);
+        sqlite3_step(prefs);
+        sqlite3_finalize(prefs);
+    }
     sqlite3_stmt* stmt = nullptr;
     dz_prepare_v2(db_, "DELETE FROM users WHERE id = ?", -1, &stmt, nullptr);
     sqlite3_bind_int64(stmt, 1, id);

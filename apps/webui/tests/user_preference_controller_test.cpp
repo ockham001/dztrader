@@ -195,6 +195,21 @@ protected:
         ASSERT_EQ(rc, SQLITE_OK) << err;
     }
 
+    /// 直接查库取单值（断言孤儿行等落库事实，不经被测 service）
+    std::int64_t scalar_count(const std::string& sql) {
+        sqlite3* db = nullptr;
+        EXPECT_EQ(sqlite3_open(db_path_.string().c_str(), &db), SQLITE_OK);
+        sqlite3_stmt* stmt = nullptr;
+        EXPECT_EQ(sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr), SQLITE_OK);
+        std::int64_t value = -1;
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            value = sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+        sqlite3_close(db);
+        return value;
+    }
+
     /// 128 字符且互不重复的列 key（压 64 KiB 上限用；单条 JSON 本身仍 < 64 KiB）
     static std::string unique_column_key(int index) {
         std::string key(125, 'c');
@@ -502,6 +517,43 @@ TEST_F(UserPreferenceControllerTest, StoreFailureReturns500) {
     exec_sql("DROP TABLE user_preferences");
     expect_store_failed(put_preference(kKey, R"({"trading-data:orders":{"order":["price"]}})"));
     expect_store_failed(get_preference(kKey));
+}
+
+/// 删除用户时一并删除其偏好行（契约 §2.13 的键是 JWT 主体 = 用户名，不是 users.id）：
+/// 否则同名重建的账户会继承被删用户的列配置，且留下无主行。
+TEST_F(UserPreferenceControllerTest,
+       DeletingUserRemovesPreferencesSoRecreatedUserStartsWithNothing) {
+    const int64_t alice_id = repo_->create_user("alice", "Alice", "", "pass", "user");
+    ASSERT_GT(alice_id, 0);
+    ASSERT_EQ(
+        put_preference(kKey, R"({"trading-data:orders":{"order":["price"]}})")->getStatusCode(),
+        drogon::k200OK);
+
+    ASSERT_TRUE(repo_->delete_user(alice_id));
+    // 无主行一并清掉（键是用户名，与 users.id 不同键）
+    EXPECT_EQ(scalar_count("SELECT COUNT(*) FROM user_preferences WHERE user_id = 'alice'"), 0);
+
+    // 同名重建：账户 id 不同、用户名相同——偏好不得被继承
+    const int64_t recreated_id = repo_->create_user("alice", "Alice", "", "pass", "user");
+    ASSERT_GT(recreated_id, 0);
+    const drogon::HttpResponsePtr response = get_preference(kKey);
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->getStatusCode(), drogon::k200OK);
+    EXPECT_TRUE(body_of(response).at("value").is_null());
+}
+
+/// 服务未装配 repository（nullptr）时明确失败、不抛：GET / PUT 都回 500
+/// `preference_store_failed`（契约 §2.13 错误表；不静默回落成 200 空配置）。
+TEST_F(UserPreferenceControllerTest, ServiceWithoutRepositoryFailsExplicitly) {
+    UserPreferenceService unwired(nullptr);
+    const PreferenceResult get_result = unwired.get("alice", kKey);
+    EXPECT_EQ(get_result.status, PreferenceStatus::StoreFailed);
+    EXPECT_EQ(get_result.body.value("code", std::string{}), "preference_store_failed");
+
+    const PreferenceResult put_result =
+        unwired.put("alice", kKey, R"({"trading-data:orders":{"order":["price"]}})");
+    EXPECT_EQ(put_result.status, PreferenceStatus::StoreFailed);
+    EXPECT_EQ(put_result.body.value("code", std::string{}), "preference_store_failed");
 }
 
 }  // namespace

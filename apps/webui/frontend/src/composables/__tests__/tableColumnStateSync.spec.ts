@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import {
   TABLE_COLUMN_STATE_PREFERENCE_KEY,
@@ -344,5 +344,57 @@ describe('createSyncedTableColumnStateAdapter 回声抑制', () => {
     // 用户随后把顺序改回与远端相同的值：这是真实写入（不是 hydrate 回声），必须上行
     adapter.write(PAGE, state({ order: REMOTE_ORDER, visible: REMOTE_VISIBLE }))
     expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  it('远端结构版本不符 → 回落默认的同步写回也不上行（不做隐式迁移）', async () => {
+    // 服务端存的是旧结构（version 0）：消费方会 normalize 回落默认，值不等于远端。
+    // 这一笔仍属「远端注入」，不能当成用户修改上行——否则等于客户端把旧结构隐式迁移成当前版本。
+    const api = fakeApi(preferenceView({
+      [PAGE]: { order: REMOTE_ORDER, visible: REMOTE_VISIBLE },
+    }, 0))
+    const { adapter } = setup({ api })
+
+    adapter.watch?.(PAGE, () => {
+      adapter.write(PAGE, state())  // normalize 回落默认后的写回（同步发生）
+    })
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+})
+
+describe('createSyncedTableColumnStateAdapter 默认 storage', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('localStorage 不可用（SSR / 隐私模式）时读 null、写不抛，远端仍可上行', () => {
+    vi.stubGlobal('localStorage', undefined)
+    const api = fakeApi()
+    const adapter = createSyncedTableColumnStateAdapter({
+      getUserId: () => 7,
+      api,
+      log: () => {},
+    })
+
+    expect(adapter.read(PAGE)).toBeNull()
+    expect(() => adapter.write(PAGE, state())).not.toThrow()
+    // 本地不可用不影响跨设备同步（远端是权威，本地只是首帧兜底）
+    expect(api.put).toHaveBeenCalledTimes(1)
+  })
+
+  it('localStorage 可用时默认使用按用户命名空间的键', () => {
+    localStorage.clear()
+    const api = fakeApi()
+    const adapter = createSyncedTableColumnStateAdapter({
+      getUserId: () => 42,
+      api,
+      log: () => {},
+    })
+
+    adapter.write(PAGE, state())
+    const saved = JSON.parse(
+      localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:42`) ?? '{}',
+    ) as Record<string, unknown>
+    expect(saved[PAGE]).toMatchObject({ order: ORDER })
   })
 })

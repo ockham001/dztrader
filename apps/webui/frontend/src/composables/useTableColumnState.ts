@@ -117,8 +117,12 @@ export interface TableColumnStateAdapterOptions {
   storage?: TableColumnStateStorage | null
 }
 
-/** 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null */
-function defaultStorage(): TableColumnStateStorage | null {
+/**
+ * 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null。
+ *
+ * 导出供 `tableColumnStateSync` 的同步适配器复用（#859）：默认 storage 的探测只有这一份。
+ */
+export function defaultTableColumnStateStorage(): TableColumnStateStorage | null {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage
   } catch {
@@ -155,7 +159,7 @@ function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown>
 export function createTableColumnStateAdapter(
   options: TableColumnStateAdapterOptions = {},
 ): TableColumnStateAdapter {
-  const storage = options.storage === undefined ? defaultStorage() : options.storage
+  const storage = options.storage === undefined ? defaultTableColumnStateStorage() : options.storage
 
   return {
     read(pageId) {

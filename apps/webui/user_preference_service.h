@@ -44,7 +44,8 @@ struct PreferenceResult {
 /// 按用户的通用键值偏好存储（契约 rest §2.13）。
 class UserPreferenceService {
 public:
-    /// @param repo platform.db 仓储（nullptr 会在调用时抛，不属于正常装配）
+    /// @param repo platform.db 仓储（nullptr = 未装配：每次调用回 500 `store_failed`，不抛；
+    ///             正常装配由 `main.cpp` 保证）
     explicit UserPreferenceService(std::shared_ptr<Repository> repo);
 
     UserPreferenceService(const UserPreferenceService&) = delete;
