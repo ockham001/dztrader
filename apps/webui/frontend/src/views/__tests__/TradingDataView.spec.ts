@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import TradingDataView from '../TradingDataView.vue'
 import { __resetTdStatsSchedulerForTests } from '@/stores/tdStats'
 import { __resetTdBatchSchedulerForTests } from '@/stores/tdTrades'
+import { installViewport } from '@/test-utils/viewportStub'
 import { tdApi } from '@/api/td'
 
 // #737：交易数据页首先是**历史查询入口**——先拉「有数据的交易日」与「交易库中出现过的账户」，
@@ -101,6 +102,9 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     vi.useFakeTimers()
     vi.resetAllMocks()
     mockHistoryReady()
+    // #858：真实 tab 在 setup 期经 useBreakpoint 读 matchMedia（jsdom 没有该 API）——
+    // 「挂真实成交列表组件」那条用例不 stub TradesTab，必须装视口桩。
+    installViewport(1024)
     vi.mocked(tdApi.getStats).mockResolvedValue({
       available: true as const,
       trading_day: '20261009',
@@ -120,6 +124,7 @@ describe('TradingDataView（#246/#247/#248/#737 交易数据页壳 + 历史直�
     vi.useRealTimers()
     __resetTdStatsSchedulerForTests()
     __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
   })
 
   it('挂载时并行拉历史交易日、历史账户与账户注册表（ADR 0056 决策 9）', async () => {

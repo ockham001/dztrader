@@ -7,7 +7,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useLogsStore } from '@/stores/logs'
 import { useSystemStore } from '@/stores/system'
 import LogsView from '../LogsView.vue'
-// @media 整段规则文本断言与 DataSubNav / 交易数据四 tab 共用一份实现（#846 的 createMediaBlock）
+// @media 整段规则文本断言与 DataSubNav / ImportWizardCard 共用一份实现（#846 的 createMediaBlock；
+// 交易数据四 tab 自 #858 起窄屏改走 useBreakpoint 行为分支，不再做 @media 规则文本断言）
 import { createMediaBlock } from '../../components/trading/__tests__/styleRuleBody'
 
 const logsViewSource = readFileSync(

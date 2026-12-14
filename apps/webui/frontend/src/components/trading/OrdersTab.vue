@@ -32,7 +32,6 @@ import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
-import { useToastStore } from '@/stores/toast'
 import { createTdListStore } from '@/composables/tdListStore'
 import type { TdListQuery, TdListResponse, TdListScope } from '@/composables/tdListStore'
 import {
@@ -63,17 +62,11 @@ import {
   tdListAccountOptions,
   tdListFilterLabel,
   toggleTdListAccount,
+  useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
-import {
-  COLUMN_MAX_WIDTH,
-  COLUMN_MIN_WIDTH,
-  loadColumnWidthOverrides,
-} from '@/composables/dataBrowserColumnWidths'
-import {
-  createTableColumnStateAdapter,
-  useTableColumnState,
-} from '@/composables/useTableColumnState'
+import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import { useTableColumnState } from '@/composables/useTableColumnState'
 import { formatTdDate } from '@/composables/tdPositionView'
 import type { TdOrderRow } from '@/types/api'
 
@@ -251,8 +244,7 @@ const COLUMNS: TdListColumn[] = [
 
 /**
  * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。
- * 旧列宽键（#793）里同一标识下的宽度由 `readLegacyWidths` 一次性并入新状态（用户拖好的
- * 宽度不因升级丢失；#848 特意保留列 key `account` 也是同一理由）。
+ * #858 起四张表都走 `useTableColumnState`，旧列宽实现与它的迁移代码已退役（AGENTS §三.1）。
  */
 const COLUMN_STATE_PAGE_ID = 'trading-data:orders'
 
@@ -261,45 +253,18 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:orders'
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
  */
-const columnState = useTableColumnState({
-  pageId: COLUMN_STATE_PAGE_ID,
-  columns: COLUMNS,
-  adapter: createTableColumnStateAdapter({
-    readLegacyWidths: pageId => loadColumnWidthOverrides()[pageId] ?? null,
-  }),
-})
+const columnState = useTableColumnState({ pageId: COLUMN_STATE_PAGE_ID, columns: COLUMNS })
 
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
   columnWidthOf, columnStyleOf, cellStyle,
   isColumnResizing, hasWidthOverrides,
   startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
-  moveColumnUp, moveColumnDown, toggleColumnVisible, restoreDefaults, applyState,
+  moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
-/** 列设置对话框开合（默认收起：面板常驻会挤压表格宽度） */
-const columnSettingsOpen = ref(false)
-
-/** 全局 toast（「恢复默认」的撤销回执） */
-const toast = useToastStore()
-
-/**
- * 撤销回执的常驻时长：比 info 默认 4s 长一倍——撤销是唯一入口，用户要先看见「恢复默认已发生」
- * 再决定是否回退，4s 内来不及判断；8s 仍不常驻，避免遮挡表格右下角。
- */
-const COLUMN_RESTORE_UNDO_MS = 8000
-
-/**
- * 恢复默认列设置：直接执行、**不弹二次确认**（可逆、不破坏数据；父规范 #842 拍板），
- * 执行后以既有 toast 提供撤销入口——撤销 = 把恢复前的状态原样写回。
- */
-function restoreColumnDefaults(): void {
-  const previous = restoreDefaults()
-  toast.show('已恢复默认列设置', 'info', COLUMN_RESTORE_UNDO_MS, {
-    label: '撤销',
-    run: () => applyState(previous),
-  })
-}
+// 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
+const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 

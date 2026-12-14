@@ -8,12 +8,13 @@
 //
 // ## 消费方（宽度算法只有一份，不各写一套）
 // - 数据查询页（`views/DataView.vue`，#734）：页面标识 = 当前表名，列元数据 = DB 列名 / 列类型
-//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；
-// - 交易数据页列表 tab（`components/trading/*Tab.vue`，#793）：页面标识 = `trading-data:<tab>`，
-//   列元数据 = 列 key（持久化身份）/ 中文表头 / 列类型。**#854 起委托表改走
-//   `useTableColumnState` 的统一列状态对象**（顺序 / 显隐 / 宽度同一份持久化），仍复用本模块的
-//   `autoColumnWidth` / `clampColumnWidth` 纯函数；成交 / 持仓 / 资金三表在 #858 接入前继续使用
-//   本模块的 `useTableColumnWidths` 持久化，之后该入口退役——不要给两张表各留一套列宽状态。
+//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；**本模块的 `useTableColumnWidths` 持久化入口
+//   只剩这一个消费方**；
+// - 交易数据页列表 tab（`components/trading/*Tab.vue`）：四张表自 #858 起全部走
+//   `useTableColumnState` 的统一列状态对象（顺序 / 显隐 / 宽度同一份持久化），**不再使用
+//   `useTableColumnWidths` 持久化**（旧列宽入口 `useTdListColumnWidths` 与交易数据页的键读取已
+//   随 #858 退役）；它们经 `useTableColumnState` 间接消费本模块的 `autoColumnWidth` /
+//   `clampColumnWidth`，自身只 import `COLUMN_MIN_WIDTH` / `COLUMN_MAX_WIDTH` 两个常量。
 // 差异**只在列元数据形状**（`TableColumnWidthSpec`）与持久化归属；拖拽 / 键盘行为逐字相同。
 //
 // ## 三条口径
@@ -246,10 +247,11 @@ export function useTableColumnWidths(options: TableColumnWidthsOptions) {
   /**
    * 落盘：**写前重读 storage，只替换当前页面标识的条目**。
    *
-   * 同一页面标识下可能有多个实例同时存在（交易数据页 `TradingDataView` 用 `v-show` 保留四个
-   * 列表 tab 的面板，四个实例都在挂载期各自载入过一份 overrides 快照）：如果直接把内存快照
-   * 整份写回，后拖拽的实例会用它载入时的旧快照覆盖另一个 tab 刚写的列宽——表现为「拖了两个
-   * tab 的列宽，刷新后只剩最后一个」。因此这里以 storage 的最新内容为基底做单页合并。
+   * 同一个键下按页面标识分条，单个实例也可能为多个页面写（`DataView` 切换表名时 `pageId`
+   * 是个 ref，前后是不同的页面标识）：如果直接把内存快照整份写回，后一次写入会用它载入时的
+   * 旧快照覆盖别的页面刚写的列宽——表现为「拖了两个表的列宽，刷新后只剩最后一个」。因此这里以
+   * storage 的最新内容为基底做单页合并。（#793 时同型问题的消费方是交易数据页四个 tab 同时
+   * 挂载；那些消费方自 #858 起改走 `useTableColumnState`，机制本身仍是必需的。）
    */
   function persist(): void {
     const page = options.pageId.value

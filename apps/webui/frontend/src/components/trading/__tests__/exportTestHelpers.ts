@@ -37,7 +37,11 @@ export function installDownloadStub(): DownloadStub {
     filename: () => downloadedName,
     restore: () => {
       URL.createObjectURL = originalCreate
-      URL.revokeObjectURL = originalRevoke
+      // `csvExport` 用 `setTimeout(() => URL.revokeObjectURL(url), 0)` 延迟释放：还原若发生在
+      // 该定时器触发之前，而 jsdom 本来就没有 `revokeObjectURL`，定时器回调会抛
+      // `TypeError: URL.revokeObjectURL is not a function`（#858 同时挂载四张表后实测踩到）。
+      // jsdom 缺该方法时留一个 no-op 才是它的等价实现——不是在还原里删掉方法。
+      URL.revokeObjectURL = originalRevoke ?? (() => {})
       clickSpy.mockRestore()
     },
   }

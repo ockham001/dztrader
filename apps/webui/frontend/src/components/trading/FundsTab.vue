@@ -24,6 +24,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
+import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { createTdHistoryListFilter } from './PositionsTab.vue'
 import { tdApi } from '@/api/td'
@@ -44,17 +45,16 @@ import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { formatDepositWithdraw, formatTdMoney } from '@/composables/tdFundView'
 import { formatTdDate } from '@/composables/tdPositionView'
 import {
-  TD_LIST_NARROW_HIDDEN_CLASS,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
   tdListFilterLabel,
-  tdListNarrowHiddenClass,
   toggleTdListAccount,
-  useTdListColumnWidths,
+  useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
+import { useTableColumnState } from '@/composables/useTableColumnState'
 import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
@@ -306,16 +306,27 @@ const COLUMNS: TdListColumn[] = [
   { key: 'flow', label: '出入金', className: 'td-fund__col td-fund__col--flow', kind: 'text' },
 ]
 
-// ===== 列宽（#793：与数据查询页共用 composables/dataBrowserColumnWidths，不另写一份）=====
+// ===== 列状态（#858：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
-/** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
-const COLUMN_WIDTH_PAGE_ID = 'trading-data:funds'
+/** 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台 */
+const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
 
-// 列宽接线与其余三个列表 tab 逐字相同（#793）：页面标识 + 列数组 → 共用实现，只这一份接线。
+/**
+ * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
+ * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
+ * `@media` 规则——隐藏只影响渲染，导出恒为全列。
+ */
+const columnState = useTableColumnState({ pageId: COLUMN_STATE_PAGE_ID, columns: COLUMNS })
 const {
-  isColumnResizing, columnWidthOf, columnStyleOf, cellStyle,
-  startColumnResize, nudgeColumnWidth, disposeColumnWidths,
-} = useTdListColumnWidths(COLUMN_WIDTH_PAGE_ID, COLUMNS)
+  orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
+  columnWidthOf, columnStyleOf, cellStyle,
+  isColumnResizing, hasWidthOverrides,
+  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
+  moveColumnUp, moveColumnDown, toggleColumnVisible,
+} = columnState
+
+// 对话框开合与「恢复默认」的 toast 撤销入口：四张表共用的同一份胶水（#858），tab 里不另写。
+const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -343,9 +354,18 @@ const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
   flow: row => fundFlow(row),
 }
 
-/** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
-const EXPORT_COLUMNS: readonly ExportColumn<TdTradingAccountRow>[] =
-  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
+/**
+ * CSV 列 = **当前生效顺序的全部列**（含被隐藏的列；标签直接取列数组，不写第二份中文表头）。
+ *
+ * 导出**恒为全列**：显隐只影响渲染（否则同一份数据在不同设置/设备上导出的列不同，比看不到
+ * 更糟）；顺序跟随用户在列设置里调出来的生效顺序（契约 rest §2.9「列定制」）。
+ */
+const EXPORT_COLUMNS = computed<readonly ExportColumn<TdTradingAccountRow>[]>(() => (
+  exportColumnsFromTable(orderedColumns.value, EXPORT_CELLS)
+))
+
+// 挂载期硬校验：列数组里只要有一列忘了写取值函数就当场抛错（computed 惰性，这里显式求值）
+void EXPORT_COLUMNS.value
 
 /**
  * 导出数据源：当前筛选条件（交易日 + 账户筛选）下的**全部资金行**。
@@ -373,7 +393,7 @@ const {
 } = useTableExport<TdTradingAccountRow>({
   tabLabel: '资金',
   tradingDay: () => props.date,
-  columns: () => EXPORT_COLUMNS,
+  columns: () => EXPORT_COLUMNS.value,
   collect: collectFundsForExport,
 })
 
@@ -427,9 +447,11 @@ watch(filterAccountOptions, options => {
           :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
+          :show-column-settings="true"
           @export="startExport"
           @cancel="cancelExport"
           @copy-selected="copyRows(selectedRows)"
+          @open-column-settings="columnSettingsOpen = true"
         />
         <div class="td-funds__filter">
           <button
@@ -524,7 +546,7 @@ watch(filterAccountOptions, options => {
     >{{ refreshError }}</div>
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
-         列宽由共用实现 useTableColumnWidths 给出，表头 / 数据行同源，拖拽改宽两处一起变 -->
+         #858 起列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，表头与数据行同源 -->
     <div class="td-funds__table">
       <div
         class="td-funds__scroll"
@@ -544,12 +566,13 @@ watch(filterAccountOptions, options => {
                 @change="toggleSelectAll"
               >
             </span>
-            <!-- 表头单元格：文案与列宽手柄是同级（拖拽手柄绝对定位在右边界） -->
+            <!-- 表头只渲染**当前生效可见**的列（#858：显隐由列状态对象裁决，不再用 @media
+                 类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生 -->
             <span
-              v-for="column in COLUMNS"
+              v-for="column in visibleColumns"
               :key="column.key"
               class="td-fund__col td-fund__col--head"
-              :class="[column.className, tdListNarrowHiddenClass(column)]"
+              :class="column.className"
               :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
@@ -590,7 +613,7 @@ watch(filterAccountOptions, options => {
                 </span>
                 <span class="td-fund__col td-fund__col--date" :style="cellStyle('date')">{{ fundDate(row) }}</span>
                 <span class="td-fund__col td-fund__col--account" :style="cellStyle('account')">{{ accountLabel(row.account_id) }}</span>
-                <span class="td-fund__col td-fund__col--account-id" :class="TD_LIST_NARROW_HIDDEN_CLASS" :style="cellStyle('accountId')">{{ row.account_id }}</span>
+                <span class="td-fund__col td-fund__col--account-id" :style="cellStyle('accountId')">{{ row.account_id }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('balance')">{{ fundMoney(row, row.balance) }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('available')">{{ fundMoney(row, row.available) }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('frozen')">{{ fundMoney(row, row.frozen) }}</span>
@@ -620,6 +643,22 @@ watch(filterAccountOptions, options => {
         </p>
       </div>
     </div>
+
+    <!-- 列设置（#858）：面板行 = 复选框 + 列名 + 上移/下移；状态全部在 columnState，
+         本组件只转发事件（与委托表共用同一个面板组件，零复制） -->
+    <TdColumnSettingsDialog
+      :open="columnSettingsOpen"
+      :columns="orderedColumns"
+      :visible-keys="visibleKeys"
+      :narrow-hidden-keys="narrowHiddenKeys"
+      :has-width-overrides="hasWidthOverrides"
+      @close="columnSettingsOpen = false"
+      @toggle-visible="toggleColumnVisible"
+      @move-up="moveColumnUp"
+      @move-down="moveColumnDown"
+      @reset-widths="resetColumnWidths"
+      @restore-defaults="restoreColumnDefaults"
+    />
   </div>
 </template>
 
@@ -862,15 +901,6 @@ watch(filterAccountOptions, options => {
 .td-fund__col--money { text-align: right; }
 .td-fund__col--flow { text-align: right; }
 .td-fund__col--date { color: var(--text-secondary); }
-
-/* #848 窄屏（<768）：账户 ID 列只保留在导出里（CSV / TSV 恒为全列），表格内不渲染。
-   类名由 tdListTab 的 COLUMNS.hiddenBelow 标记给出（表头 / 数据行同源）；隐藏只影响渲染，
-   数据与导出列都不受影响。#854 把显隐收敛进列状态对象时替换本规则。 */
-@media (max-width: 767.98px) {
-  .td-list__col--narrow-hidden {
-    display: none;
-  }
-}
 
 .td-funds__empty {
   display: flex;
