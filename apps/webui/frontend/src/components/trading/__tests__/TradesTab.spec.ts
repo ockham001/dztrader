@@ -16,8 +16,13 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
-import { createMediaBlock, createStyleRuleBody } from './styleRuleBody'
+import { createStyleRuleBody } from './styleRuleBody'
+import { installViewport } from '@/test-utils/viewportStub'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
+import {
+  TABLE_COLUMN_STATE_STORAGE_KEY,
+  TABLE_COLUMN_STATE_VERSION,
+} from '@/composables/useTableColumnState'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdTradeRow } from '@/types/api'
@@ -71,9 +76,6 @@ const tradesTabSource = readFileSync(
 /** 取 TradesTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
 const styleRuleBody = createStyleRuleBody(tradesTabSource, 'TradesTab.vue')
 
-/** 取 TradesTab.vue scoped style 里某条 `@media` 的整段规则体（响应式形态只能做规则文本断言） */
-const mediaBlock = createMediaBlock(tradesTabSource, 'TradesTab.vue')
-
 const SELECTED_DAY = '20261009'
 
 function meta(overrides: Partial<TdHistoryAccountEntry> = {}): TdHistoryAccountEntry {
@@ -125,6 +127,29 @@ function listResponse(items: TdTradeRow[], overrides: Record<string, unknown> = 
 
 const LIST_PROPS = props()
 
+/** 表头当前的生效顺序（用列宽手柄的 data-test 读出列 key，与面板行顺序可比） */
+function headerColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll('.td-trades__header [data-test^="td-trades-resize-"]')
+    .map(handle => (handle.attributes('data-test') ?? '').replace('td-trades-resize-', ''))
+}
+
+/** 面板行当前的顺序（含隐藏列） */
+function dialogColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll('[data-test^="td-column-row-"]')
+    .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
+}
+
+/** 挂载并等首屏两行数据就绪（列宽 / 列定制两个 describe 共用） */
+async function mountLoaded(): Promise<ReturnType<typeof mount>> {
+  vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
+    trade({ trade_id: 't1' }),
+    trade({ trade_id: 't2' }),
+  ]))
+  const wrapper = mount(TradesTab, { props: LIST_PROPS })
+  await flushPromises()
+  return wrapper
+}
+
 describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -132,10 +157,14 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     vi.useFakeTimers()
     vi.resetAllMocks()
     scrollToItem.mockClear()
+    localStorage.clear()
+    installViewport(1024)
   })
   afterEach(() => {
     vi.useRealTimers()
     __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
+    localStorage.clear()
   })
 
   it('挂载时按历史作用域（date + 历史账户集）拉成交基线并渲染列', async () => {
@@ -233,11 +262,10 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
     const nameCell = wrapper.find('.stub-row .td-trade__col--account')
     expect(nameCell.text()).toBe('主账户')
-    // #848：账户 ID 从悬停 title 提升为独立列（可复制、窄屏收起）
+    // #848：账户 ID 从悬停 title 提升为独立列（可复制；窄屏收起改由列状态对象按 md 档裁决，
+    // 不再有静态类名可断言——真实渲染断言见下方窄屏用例，比原来的类名断言更强）
     const idCell = wrapper.find('.stub-row .td-trade__col--account-id')
     expect(idCell.text()).toBe('acc_a')
-    expect(idCell.classes()).toContain('td-list__col--narrow-hidden')
-    expect(nameCell.classes()).not.toContain('td-list__col--narrow-hidden')
 
     await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
     const labels = wrapper.findAll('.td-trades__filter-label').map(node => node.text())
@@ -547,6 +575,11 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
     let download: DownloadStub | null = null
 
+    beforeEach(() => {
+      // 列状态对象在 setup 期经 useBreakpoint 读 matchMedia（jsdom 没有该 API）
+      installViewport(1024)
+    })
+
     /** 安装下载桩（五个 tab 的导出用例共用同一实现，见 exportTestHelpers） */
     function stubDownload(): DownloadStub {
       download = installDownloadStub()
@@ -558,6 +591,8 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       download = null
       restoreClipboard()
       vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+      localStorage.clear()
     })
 
     it('导出 CSV：按游标拉全量（limit=1000，不是只导已加载页），文件名/中文表头/全部行齐备', async () => {
@@ -595,16 +630,22 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.blobs).toHaveLength(1)
       expect(download.filename()).toMatch(/^成交-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
-      // 列 = 页面可见列（#793：日期 / 交易所 / 成交编号 + 价格 / 数量改名），表头 = 页面中文标签；3 行数据（跨两页）
+      // 导出映射：列 = 当前生效顺序的全列（默认态 = 声明顺序），标签直接取列数组；3 行数据（跨两页）。
+      // 这条字面量断言同时钉住「导出映射逐列都有取值函数」——任一列漏写会在 setup 期抛错（见
+      // 组件内 `void EXPORT_COLUMNS.value` 的挂载期校验），本行再钉住中文标签与顺序。
       expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
       // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
       expect(csv).toContain('主账户,acc_a')
-      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+      // #858 加强（原来只看「CSV 里含中文标签串」）：CSV 首行标签数组必须**逐字等于 DOM 表头
+      // 当前生效顺序的标签数组**，并保留 13 列长度——模板行（visibleColumns）/ 导出映射
+      // （orderedColumns）/ 本断言三处任一漂移都会红，默认态下模板与导出同源因此两边相等。
       const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
         .map(cell => cell.text())
-      expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
+      const csvLabels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
+      expect(csvLabels).toEqual(domLabels)
+      expect(csvLabels).toHaveLength(13)
       expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
       expect(csv).toContain('rb2601')
       // 完成后回到 idle：进度提示消失、提示成功
@@ -775,6 +816,188 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
   })
 })
 
+// ===== #858：成交表接入列状态机制（同一入口 + 同一面板，与委托表零复制）=====
+describe('TradesTab（#858 列状态：同一入口 + 同一面板）', () => {
+  /** 声明顺序（= 默认生效顺序） */
+  const DEFAULT_KEYS = [
+    'date', 'time', 'account', 'accountId', 'instrument', 'exchange', 'direction',
+    'effect', 'price', 'volume', 'tradeId', 'orderId', 'strategy',
+  ]
+
+  /** 价格上移一位后的生效顺序 */
+  const PRICE_UP_KEYS = [
+    'date', 'time', 'account', 'accountId', 'instrument', 'exchange', 'direction',
+    'price', 'effect', 'volume', 'tradeId', 'orderId', 'strategy',
+  ]
+
+  let download: DownloadStub | null = null
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    download?.restore()
+    download = null
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  async function openColumnSettings(wrapper: ReturnType<typeof mount>): Promise<void> {
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+  }
+
+  /** 数据行单元格的 flex order（数据行逐列硬编码：第 i 个单元格对应 DEFAULT_KEYS[i]） */
+  function rowCellOrders(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.find('.stub-row')
+      .findAll('.td-trade__col')
+      .filter(cell => !cell.classes().includes('td-trade__col--select'))
+      .map(cell => (cell.element as HTMLElement).style.order)
+  }
+
+  function headerOrders(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.td-trades__header .td-trade__col--head')
+      .map(cell => (cell.element as HTMLElement).style.order)
+  }
+
+  function storedTradesState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:trades']
+  }
+
+  it('工具条「列」按钮打开对话框：面板行 = 生效顺序的全部列（含隐藏列）', async () => {
+    const wrapper = await mountLoaded()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    await openColumnSettings(wrapper)
+    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    // 面板共 13 行，行顺序 = 生效顺序（= 表头顺序）
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(13)
+    expect(dialogColumnKeys(wrapper)).toEqual(headerColumnKeys(wrapper))
+
+    await wrapper.get('[data-test="td-column-settings-close"]').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('取消勾选一列 → 表头与数据行立即不渲染；面板仍列出该列（否则勾不回来）', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('.td-trades__header .td-trade__col--time').exists()).toBe(false)
+    const timeCell = wrapper.find('.stub-row .td-trade__col--time').element as HTMLElement
+    expect(timeCell.style.display).toBe('none')
+    // 面板行仍在（含隐藏列），否则用户没有任何入口把它勾回来
+    expect(wrapper.find('[data-test="td-column-row-time"]').exists()).toBe(true)
+    // 一次读写：顺序（含隐藏列）与显隐在同一个状态对象里
+    expect(storedTradesState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_KEYS,
+    })
+    expect((storedTradesState().visible as string[])).not.toContain('time')
+
+    // 勾回：表头与数据行立即恢复
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('.td-trades__header .td-trade__col--time').exists()).toBe(true)
+    expect((wrapper.find('.stub-row .td-trade__col--time').element as HTMLElement).style.display)
+      .not.toBe('none')
+    wrapper.unmount()
+  })
+
+  it('上移 / 下移：表头、数据行 flex order、面板行顺序三处同步（隐藏列也参与排序）', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+
+    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(PRICE_UP_KEYS)
+    expect(headerColumnKeys(wrapper)).toEqual(PRICE_UP_KEYS)
+    // 数据行 DOM 不重排（逐列硬编码），视觉顺序靠 flex order：第 i 个硬编码单元格的 order
+    // 必须等于它在生效顺序里的位置（+1 给行选择列让位）
+    expect(rowCellOrders(wrapper)).toEqual(
+      DEFAULT_KEYS.map(key => String(PRICE_UP_KEYS.indexOf(key) + 1)),
+    )
+    expect(headerOrders(wrapper)).toEqual(
+      Array.from({ length: 13 }, (_, index) => String(index + 1)),
+    )
+
+    // 下移回原位：三处一起回到默认顺序
+    await wrapper.get('[data-test="td-column-down-price"]').trigger('click')
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(headerColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    wrapper.unmount()
+  })
+
+  it('导出列顺序跟随生效顺序，且隐藏列仍在导出里（恒为全列）', async () => {
+    vi.useRealTimers()
+    download = installDownloadStub()
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade({ trade_id: 't1' })]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    await openColumnSettings(wrapper)
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await nextTick()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+    expect(download.blobs).toHaveLength(1)
+    const csv = await readCsvBlob(download.blobs[0]!)
+    const labels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
+    // 顺序 = 生效顺序（价格已上移到方向之后）；恒 13 列（被隐藏的「时间」仍在导出里）
+    expect(labels).toEqual([
+      '日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向',
+      '价格', '开平', '数量', '成交编号', '委托号', '策略',
+    ])
+    expect(labels).toHaveLength(13)
+    wrapper.unmount()
+  })
+
+  it('恢复默认：直接执行（无二次确认）+ toast 撤销入口可回到恢复前状态', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await nextTick()
+    const previousKeys = dialogColumnKeys(wrapper)
+    expect(wrapper.find('.td-trades__header .td-trade__col--time').exists()).toBe(false)
+
+    await wrapper.get('[data-test="td-column-restore-defaults"]').trigger('click')
+    await nextTick()
+    // 直接执行：面板仍只有这一层对话框（没有确认弹窗），状态已回默认
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(wrapper.find('.td-trades__header .td-trade__col--time').exists()).toBe(true)
+    expect(storedTradesState()).toMatchObject({ order: DEFAULT_KEYS, visible: DEFAULT_KEYS })
+
+    // 以既有 toast 提供撤销入口：回执 + 动作按钮「撤销」
+    const toast = useToastStore()
+    expect(toast.items).toHaveLength(1)
+    const item = toast.items[0]!
+    expect(item.message).toBe('已恢复默认列设置')
+    expect(item.action?.label).toBe('撤销')
+
+    // 撤销 = 恢复前状态原样写回（顺序 / 显隐 / 宽度都在同一份快照里）
+    toast.runAction(item.id)
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(previousKeys)
+    expect(wrapper.find('.td-trades__header .td-trade__col--time').exists()).toBe(false)
+    expect(toast.items).toHaveLength(0)
+    wrapper.unmount()
+  })
+})
+
 // ===== #793：表格可横滚 + 每列显式 px 宽度 + 拖拽 / 键盘改宽持久化 =====
 describe('TradesTab（#793 列宽与横向滚动）', () => {
   beforeEach(() => {
@@ -783,23 +1006,14 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     vi.useFakeTimers()
     vi.resetAllMocks()
     localStorage.clear()
+    installViewport(1024)
   })
   afterEach(() => {
     vi.useRealTimers()
     __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
     localStorage.clear()
   })
-
-  /** 挂载并等首屏两行数据就绪 */
-  async function mountLoaded() {
-    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([
-      trade({ trade_id: 't1' }),
-      trade({ trade_id: 't2' }),
-    ]))
-    const wrapper = mount(TradesTab, { props: LIST_PROPS })
-    await flushPromises()
-    return wrapper
-  }
 
   /** 日期列表头当前宽度（px）：拖拽 / 键盘改宽的唯一观测量 */
   function dateHeaderWidth(root: Element): number {
@@ -854,33 +1068,39 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只加渲染类，导出列不受影响', async () => {
-    const wrapper = await mountLoaded()
+  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，导出恒全列（见导出用例）', async () => {
+    // 宽屏：hiddenBelow 列正常渲染
+    const wide = await mountLoaded()
+    expect(wide.find('.td-trades__header .td-trade__col--account-id').exists()).toBe(true)
+    const wideCell = wide.find('.stub-row .td-trade__col--account-id').element as HTMLElement
+    expect(wideCell.style.display).not.toBe('none')
+    expect(headerColumnKeys(wide)).toHaveLength(13)
+    wide.unmount()
 
-    const headerName = wrapper.find('.td-trades__header .td-trade__col--account')
-    const headerId = wrapper.find('.td-trades__header .td-trade__col--account-id')
-    const rowName = wrapper.find('.stub-row .td-trade__col--account')
-    const rowId = wrapper.find('.stub-row .td-trade__col--account-id')
-    expect(headerName.classes()).not.toContain('td-list__col--narrow-hidden')
-    expect(rowName.classes()).not.toContain('td-list__col--narrow-hidden')
-    expect(headerId.classes()).toContain('td-list__col--narrow-hidden')
-    expect(rowId.classes()).toContain('td-list__col--narrow-hidden')
+    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#854 取代了 @media 类），
+    // 表头不渲染该列、数据行单元格 display:none；保留账户名称列。
+    // 比原来强在哪：原来只断言静态类名 + @media 规则文本（CSS 是否真生效无法验证），
+    // 现在直接在窄屏视口下重新挂载，断言表头「不渲染」与数据行单元格「不显示但值不删」。
+    installViewport(500)
+    const narrow = await mountLoaded()
+    expect(narrow.find('.td-trades__header .td-trade__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-trades__header .td-trade__col--account').exists()).toBe(true)
+    const hiddenCell = narrow.find('.stub-row .td-trade__col--account-id').element as HTMLElement
+    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据
+    expect(hiddenCell.textContent).toBe('acc_a')
+    expect(hiddenCell.style.display).toBe('none')
+    const nameCell = narrow.find('.stub-row .td-trade__col--account').element as HTMLElement
+    expect(nameCell.style.display).not.toBe('none')
 
-    // 断点数值与 useBreakpoint 的 md=768 同源（<768 只隐藏 ID 列）；jsdom 不做布局，只断言规则文本
-    const block = mediaBlock('(max-width: 767.98px)')
-    expect(block).toContain('.td-list__col--narrow-hidden')
-    expect(block).toContain('display: none')
-
-    // 隐藏只影响渲染：ID 列仍在 COLUMNS / DOM 里（只是被 CSS 收起），导出按同一份列数组派生，
-    // 因此 CSV / TSV 恒含账户名称 + 账户 ID 两列（导出列等值见上方导出用例）
-    const allHeaderLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
-      .map(cell => cell.text())
-    expect(allHeaderLabels).toContain('账户名称')
-    expect(allHeaderLabels).toContain('账户 ID')
-    wrapper.unmount()
+    // 隐藏只影响渲染：表头少一列（12），数据行单元格仍在；导出按同一份列数组派生 → CSV
+    // 恒含 13 列（「账户名称」「账户 ID」都在，见导出用例的等值断言）
+    expect(headerColumnKeys(narrow)).toHaveLength(12)
+    expect(headerColumnKeys(narrow)).toContain('account')
+    expect(headerColumnKeys(narrow)).not.toContain('accountId')
+    narrow.unmount()
   })
 
-  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入列状态对象，重挂载后保持', async () => {
     const wrapper = await mountLoaded()
     const startWidth = dateHeaderWidth(wrapper.element)
     const resizer = wrapper.find('[data-test="td-trades-resize-date"]')
@@ -893,11 +1113,21 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     expect(dateHeaderWidth(wrapper.element)).toBe(startWidth + 60)
     // 拖动中不写存储（mouseup 才落盘）
     expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
 
     window.dispatchEvent(new MouseEvent('mouseup'))
-    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
-      'trading-data:trades': { date: startWidth + 60 },
+    // #854：列宽并入列状态对象（与顺序 / 显隐同一份、同一版本号），不再写旧列宽键。
+    // 比原来强在哪：原来只断言旧键内容 = `{页面: {列: 宽}}`；现在断言新键的**完整结构**
+    // （version + widths），并额外钉住「同一对象里 order / visible 仍是 13 列全量」（拖宽不得
+    // 动顺序与显隐）与「旧键仍为 null」（两套持久化不并存）。
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+    const saved = JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')
+    expect(saved['trading-data:trades']).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      widths: { date: startWidth + 60 },
     })
+    expect(saved['trading-data:trades'].order).toHaveLength(13)
+    expect(saved['trading-data:trades'].visible).toHaveLength(13)
     wrapper.unmount()
 
     // 重挂载（= 刷新页面）：列宽来自持久化覆盖
@@ -908,8 +1138,8 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     await refreshed.find('[data-test="td-trades-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
     await nextTick()
     expect(dateHeaderWidth(refreshed.element)).toBe(startWidth + 76)
-    expect(JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')).toEqual({
-      'trading-data:trades': { date: startWidth + 76 },
+    expect(JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')).toMatchObject({
+      'trading-data:trades': { widths: { date: startWidth + 76 } },
     })
     refreshed.unmount()
   })

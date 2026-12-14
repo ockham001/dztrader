@@ -8,12 +8,12 @@
 //
 // ## 消费方（宽度算法只有一份，不各写一套）
 // - 数据查询页（`views/DataView.vue`，#734）：页面标识 = 当前表名，列元数据 = DB 列名 / 列类型
-//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；
-// - 交易数据页列表 tab（`components/trading/*Tab.vue`，#793）：页面标识 = `trading-data:<tab>`，
-//   列元数据 = 列 key（持久化身份）/ 中文表头 / 列类型。**#854 起委托表改走
-//   `useTableColumnState` 的统一列状态对象**（顺序 / 显隐 / 宽度同一份持久化），仍复用本模块的
-//   `autoColumnWidth` / `clampColumnWidth` 纯函数；成交 / 持仓 / 资金三表在 #858 接入前继续使用
-//   本模块的 `useTableColumnWidths` 持久化，之后该入口退役——不要给两张表各留一套列宽状态。
+//   （契约 rest §2.11.2 的 `type`）/ 主键徽标；**本模块的 `useTableColumnWidths` 持久化入口
+//   只剩这一个消费方**；
+// - 交易数据页列表 tab（`components/trading/*Tab.vue`）：四张表自 #858 起全部走
+//   `useTableColumnState` 的统一列状态对象（顺序 / 显隐 / 宽度同一份持久化），只复用本模块的
+//   `autoColumnWidth` / `clampColumnWidth` 纯函数，不再使用 `useTableColumnWidths`
+//   （旧列宽入口 `useTdListColumnWidths` 与交易数据页的键读取已随 #858 退役）。
 // 差异**只在列元数据形状**（`TableColumnWidthSpec`）与持久化归属；拖拽 / 键盘行为逐字相同。
 //
 // ## 三条口径

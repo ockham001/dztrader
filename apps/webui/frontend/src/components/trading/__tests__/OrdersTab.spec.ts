@@ -18,6 +18,7 @@ import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
 import { createStyleRuleBody } from './styleRuleBody'
+import { installViewport } from '@/test-utils/viewportStub'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
@@ -76,27 +77,6 @@ const ordersTabSource = readFileSync(
 
 /** 取 OrdersTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
 const styleRuleBody = createStyleRuleBody(ordersTabSource, 'OrdersTab.vue')
-
-// #854：窄屏默认隐藏（hiddenBelow）由列状态对象按 useBreakpoint（md=768）计算，不再有
-// `@media` 静态类；jsdom 无 matchMedia，用可编程 stub 应答 min-width 查询，测试真能切到窄屏。
-let viewportWidth = 1024
-
-function installViewport(width: number): void {
-  viewportWidth = width
-  vi.stubGlobal('matchMedia', (query: string) => {
-    const minWidth = /min-width:\s*(\d+)px/.exec(query)
-    return {
-      matches: minWidth ? viewportWidth >= Number(minWidth[1]) : false,
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    }
-  })
-}
 
 /** 选中交易日（历史直查作用域） */
 const SELECTED_DAY = '20261009'
@@ -1007,21 +987,19 @@ describe('OrdersTab（#793 列宽与横向滚动）', () => {
     refreshed.unmount()
   })
 
-  it('升级不丢已拖好的列宽：旧列宽键的覆盖在首次读取时并入新状态对象', async () => {
-    // 旧键（#793）里用户已把日期列拖到 240px
+  it('旧列宽键不再参与列状态（#858 收口：迁移代码随旧实现退役，只剩一套持久化）', async () => {
+    // 旧键（#793）里残留的条目不得改变新表的任何行为：宽度 / 顺序 / 显隐全部来自新状态对象
     localStorage.setItem(COLUMN_WIDTHS_STORAGE_KEY, JSON.stringify({
       'trading-data:orders': { date: 240 },
       instruments: { id: 150 },
     }))
     const wrapper = await mountLoaded()
-    expect(dateHeaderWidth(wrapper.element)).toBe(240)
-
-    // 任何一次提交后宽度进新键（旧键不再写，也不再被读）
-    await wrapper.find('[data-test="td-orders-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
-    await nextTick()
-    expect(JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')).toMatchObject({
-      'trading-data:orders': { widths: { date: 256 } },
-    })
+    // 比原来的迁移用例更强：不只是「没读」，而是「读都没读」——旧键条目的宽度不生效
+    expect(dateHeaderWidth(wrapper.element)).not.toBe(240)
+    expect(dateHeaderWidth(wrapper.element)).toBeGreaterThan(0)
+    // 新键此刻没有任何该页面的状态（否则说明另有写入路径）
+    expect(JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}'))
+      .not.toHaveProperty('trading-data:orders')
     wrapper.unmount()
   })
 })

@@ -9,10 +9,15 @@ import FundsTab from '../FundsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
+import {
+  TABLE_COLUMN_STATE_STORAGE_KEY,
+  TABLE_COLUMN_STATE_VERSION,
+} from '@/composables/useTableColumnState'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
-import { createMediaBlock, createStyleRuleBody } from './styleRuleBody'
+import { createStyleRuleBody } from './styleRuleBody'
+import { installViewport } from '@/test-utils/viewportStub'
 import { useToastStore } from '@/stores/toast'
 import type { TdTradingAccountRow } from '@/types/api'
 
@@ -113,9 +118,13 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     setActivePinia(createPinia())
     vi.useFakeTimers()
     vi.resetAllMocks()
+    // #858：窄屏显隐由列状态对象按 useBreakpoint（md=768）计算；jsdom 无 matchMedia，
+    // 不装桩 setup 期就抛错。宽屏基线 1024。
+    installViewport(1024)
   })
   afterEach(() => {
     vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
   it('历史口径每账户一行：金额走 formatTdMoney / formatDepositWithdraw（0 是真实值，不是占位）', async () => {
@@ -375,6 +384,7 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     vi.resetAllMocks()
     // FileReader 在假定时器下不可靠：导出用例一律用真实定时器
     vi.useRealTimers()
+    installViewport(1024)
   })
 
   afterEach(() => {
@@ -382,6 +392,7 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     download = null
     restoreClipboard()
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   it('导出 CSV：按当前筛选调资金端点（date + accounts，一页即全量），文件名/中文表头/数据行齐备', async () => {
@@ -420,9 +431,12 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
     expect(csv).toContain('日期,账户名称,账户 ID,权益,可用,冻结,保证金,手续费,可取,出入金')
     // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
     expect(csv).toContain('账户名称,账户 ID')
-    // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
+    // #793 / #858：导出列由生效顺序的列状态派生——CSV 首行必须逐列等于页面表头标签
+    // （缺键在 setup 期抛错）。比原来强在哪：在既有的逐列逐字相等之外，再钉住 10 列长度
+    // （少一列 / 多一列 / 顺序漂移都会当场红，不再只依赖子串匹配的两条 contain）。
     const domLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
       .map(cell => cell.text())
+    expect(domLabels).toHaveLength(10)
     expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
     expect(csv.split('\r\n').filter(Boolean)).toHaveLength(3)
     // #848：名称为空回落 id（acc_a）；有名字取 accountMeta.account_name——ID 列始终是行内原值
@@ -533,17 +547,16 @@ const fundsSource = readFileSync(
 /** 取 FundsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
 const styleRuleBody = createStyleRuleBody(fundsSource, 'FundsTab.vue')
 
-/** 取 FundsTab.vue scoped style 里某条 `@media` 的整段规则体（响应式形态只能做规则文本断言） */
-const mediaBlock = createMediaBlock(fundsSource, 'FundsTab.vue')
-
 describe('FundsTab 列宽与横向滚动（#793）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.resetAllMocks()
     localStorage.clear()
+    installViewport(1024)
   })
   afterEach(() => {
     localStorage.clear()
+    vi.unstubAllGlobals()
   })
 
   it('表头与数据行在同一个横向滚动容器内，x 轴由容器承担', async () => {
@@ -585,42 +598,49 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
     wrapper.unmount()
   })
 
-  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只加渲染类，导出列不受影响', async () => {
+  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只影响渲染，数据仍在 DOM 里', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
-    const wrapper = mount(FundsTab, { props: props() })
+
+    // 宽屏（1024）：hiddenBelow 列正常渲染
+    const wide = mount(FundsTab, { props: props() })
     await flushPromises()
+    expect(wide.find('.td-funds__header .td-fund__col--account-id').exists()).toBe(true)
+    const wideCell = wide.find('.td-fund .td-fund__col--account-id').element as HTMLElement
+    expect(wideCell.style.display).not.toBe('none')
+    expect(wide.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(10)
+    wide.unmount()
 
-    const headerName = wrapper.find('.td-funds__header .td-fund__col--account')
-    const headerId = wrapper.find('.td-funds__header .td-fund__col--account-id')
-    const rowName = wrapper.find('.td-fund .td-fund__col--account')
-    const rowId = wrapper.find('.td-fund .td-fund__col--account-id')
-    expect(headerName.classes()).not.toContain('td-list__col--narrow-hidden')
-    expect(rowName.classes()).not.toContain('td-list__col--narrow-hidden')
-    expect(headerId.classes()).toContain('td-list__col--narrow-hidden')
-    expect(rowId.classes()).toContain('td-list__col--narrow-hidden')
-
-    // 断点数值与 useBreakpoint 的 md=768 同源（<768 只隐藏 ID 列）；jsdom 不做布局，只断言规则文本
-    const block = mediaBlock('(max-width: 767.98px)')
-    expect(block).toContain('.td-list__col--narrow-hidden')
-    expect(block).toContain('display: none')
-
-    // 隐藏只影响渲染：ID 列仍在 COLUMNS / DOM 里（只是被 CSS 收起），导出按同一份列数组派生，
-    // 因此 CSV / TSV 恒含账户名称 + 账户 ID 两列（导出列等值见上方导出用例）
-    const allHeaderLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
-      .map(cell => cell.text())
-    expect(allHeaderLabels).toContain('账户名称')
-    expect(allHeaderLabels).toContain('账户 ID')
-    wrapper.unmount()
+    // 窄屏（500）：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#858 取代了
+    // @media + 类名那一代），表头不渲染该列、数据行单元格 display:none；保留账户名称列。
+    // 比原来强在哪：旧用例断言的是渲染类名 + `@media` 规则文本（间接证明 CSS 会生效），
+    // 现在直接断言宽 / 窄两种视口下真实的表头与数据行渲染结果（表头少一列、数据行单元格
+    // display:none 且值仍在 DOM），不再依赖样式文本。
+    installViewport(500)
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const narrow = mount(FundsTab, { props: props() })
+    await flushPromises()
+    expect(narrow.find('.td-funds__header .td-fund__col--account-id').exists()).toBe(false)
+    expect(narrow.find('.td-funds__header .td-fund__col--account').exists()).toBe(true)
+    const hiddenCell = narrow.find('.td-fund .td-fund__col--account-id').element as HTMLElement
+    // 值仍在 DOM 里（只是不渲染）——隐藏不删数据；导出恒为全列（见上方导出用例）
+    expect(hiddenCell.textContent).toBe('acc_a')
+    expect(hiddenCell.style.display).toBe('none')
+    const nameCell = narrow.find('.td-fund .td-fund__col--account').element as HTMLElement
+    expect(nameCell.style.display).not.toBe('none')
+    // 表头 9 列：账户名称仍在，账户 ID 不在
+    expect(narrow.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(9)
+    narrow.unmount()
   })
 
-  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入 localStorage，重挂载后保持', async () => {
+  it('拖拽表头右边界改宽：松手后按「页面标识 + 列 key」写入列状态对象，重挂载后保持', async () => {
     vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
     const wrapper = mount(FundsTab, { props: props() })
     await flushPromises()
 
     const headerCell = () => wrapper.find('.td-funds__header .td-fund__col--head')
     const headerWidth = () => Number.parseFloat((headerCell().element as HTMLElement).style.width)
-    const storedWidths = () => JSON.parse(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}')
+    const storedState = (): Record<string, unknown> =>
+      JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:funds']
 
     const startWidth = headerWidth()
     expect(Number.isFinite(startWidth)).toBe(true)
@@ -631,14 +651,23 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
     resizer.element.dispatchEvent(new MouseEvent('mousedown', { clientX: 100, button: 0, bubbles: true }))
     window.dispatchEvent(new MouseEvent('mousemove', { clientX: 160 }))
     await nextTick()
-    // 拖动中实时生效；松手才落盘
+    // 拖动中实时生效；松手才落盘（新旧两个存储键都还没写）
     expect(headerWidth()).toBe(startWidth + 60)
     expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
 
     window.dispatchEvent(new MouseEvent('mouseup'))
     expect(headerWidth()).toBe(startWidth + 60)
-    // 页面标识 = trading-data:funds，列 key = date
-    expect(storedWidths()).toEqual({ 'trading-data:funds': { date: startWidth + 60 } })
+    // #858：列宽并入列状态对象（与顺序 / 显隐同一份、同一版本号），不再写旧列宽键。
+    // 比原来强在哪：旧断言只看旧列宽键里的一条 widths 映射；现在同时钉住新键的版本号、
+    // widths 覆盖，以及同一对象里 order / visible 的长度（顺序与显隐确实同键同版本）。
+    expect(localStorage.getItem(COLUMN_WIDTHS_STORAGE_KEY)).toBeNull()
+    expect(storedState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      widths: { date: startWidth + 60 },
+    })
+    expect(storedState().order).toHaveLength(10)
+    expect(storedState().visible).toHaveLength(10)
 
     // 卸载解除 window 拖拽监听；重挂载（页面刷新等价）后宽度仍取自 localStorage
     wrapper.unmount()
@@ -653,7 +682,219 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
     // 键盘 ArrowRight 微调 +16 并持久化（拖拽的无障碍等价入口）
     await refreshed.find('[data-test="td-funds-resize-date"]').trigger('keydown', { key: 'ArrowRight' })
     expect(refreshedWidth()).toBe(startWidth + 76)
-    expect(storedWidths()).toEqual({ 'trading-data:funds': { date: startWidth + 76 } })
+    expect(storedState()).toMatchObject({ widths: { date: startWidth + 76 } })
     refreshed.unmount()
+  })
+})
+
+// ===== #858：资金表接入同一入口 + 同一面板（顺序 / 显隐 / 宽度 / 恢复默认端到端）=====
+describe('FundsTab（#858 列状态：同一入口 + 同一面板）', () => {
+  /** 声明顺序（= 默认生效顺序） */
+  const DEFAULT_KEYS = [
+    'date', 'account', 'accountId', 'balance', 'available',
+    'frozen', 'margin', 'commission', 'withdraw', 'flow',
+  ]
+
+  /** 「可取」上移一位后的生效顺序（与「手续费」交换位置） */
+  const WITHDRAW_UP_KEYS = [
+    'date', 'account', 'accountId', 'balance', 'available',
+    'frozen', 'margin', 'withdraw', 'commission', 'flow',
+  ]
+
+  /** 列 key → 数据行里第几个非选择列单元格（数据行按声明顺序逐列硬编码） */
+  const KEY_INDEX = new Map(DEFAULT_KEYS.map((key, index) => [key, index]))
+
+  let download: DownloadStub | null = null
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    // 导出用例要走真 FileReader，统一真实定时器（与上方导出 describe 同口径）
+    vi.useRealTimers()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    download?.restore()
+    download = null
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  /** 挂载并等首屏一行资金数据就绪 */
+  async function mountLoaded(): Promise<ReturnType<typeof mount>> {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+    return wrapper
+  }
+
+  async function openColumnSettings(wrapper: ReturnType<typeof mount>): Promise<void> {
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+  }
+
+  /** 表头当前的生效顺序（用列宽手柄的 data-test 读出列 key，与面板行顺序可比） */
+  function headerColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.td-funds__header [data-test^="td-funds-resize-"]')
+      .map(handle => (handle.attributes('data-test') ?? '').replace('td-funds-resize-', ''))
+  }
+
+  /** 面板行当前的顺序（含隐藏列） */
+  function dialogColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('[data-test^="td-column-row-"]')
+      .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
+  }
+
+  /** 数据行某一列的单元格（数据行逐列硬编码，按声明顺序取第 N 个非选择列） */
+  function rowCell(wrapper: ReturnType<typeof mount>, key: string) {
+    const cells = wrapper.find('.td-fund').findAll('.td-fund__col')
+      .filter(cell => !cell.classes().includes('td-fund__col--select'))
+    return cells[KEY_INDEX.get(key)!]!
+  }
+
+  /** 数据行每个单元格的 flex order（按声明顺序） */
+  function rowCellOrders(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.find('.td-fund').findAll('.td-fund__col')
+      .filter(cell => !cell.classes().includes('td-fund__col--select'))
+      .map(cell => (cell.element as HTMLElement).style.order)
+  }
+
+  function headerOrders(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('.td-funds__header .td-fund__col--head')
+      .map(cell => (cell.element as HTMLElement).style.order)
+  }
+
+  function storedFundsState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:funds']
+  }
+
+  it('工具条「列」按钮打开对话框：面板行 = 生效顺序的全部列（含隐藏列）', async () => {
+    const wrapper = await mountLoaded()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    await openColumnSettings(wrapper)
+    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    // 面板共 10 行，行顺序 = 生效顺序（= 表头顺序）
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(10)
+    expect(dialogColumnKeys(wrapper)).toEqual(headerColumnKeys(wrapper))
+
+    await wrapper.get('[data-test="td-column-settings-close"]').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('取消勾选「手续费」→ 表头不渲染 + 数据行 display:none；面板行仍在，勾回恢复', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+
+    await wrapper.get('[data-test="td-column-visible-commission"]').trigger('change')
+    await nextTick()
+    // 表头：该列不再渲染（金额列共用同一个 --money 类名，用列宽手柄的 data-test 识别）
+    expect(wrapper.find('[data-test="td-funds-resize-commission"]').exists()).toBe(false)
+    // 数据行：单元格仍在 DOM 里，只是 display:none（隐藏不删数据）
+    expect((rowCell(wrapper, 'commission').element as HTMLElement).style.display).toBe('none')
+    // 面板行仍在（含隐藏列），否则用户没有任何入口把它勾回来
+    expect(wrapper.find('[data-test="td-column-row-commission"]').exists()).toBe(true)
+    // 一次读写：顺序（含隐藏列）与显隐在同一个状态对象里
+    expect(storedFundsState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_KEYS,
+    })
+    expect(storedFundsState().visible as string[]).not.toContain('commission')
+
+    // 勾回：表头与数据行立即恢复
+    await wrapper.get('[data-test="td-column-visible-commission"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('[data-test="td-funds-resize-commission"]').exists()).toBe(true)
+    expect((rowCell(wrapper, 'commission').element as HTMLElement).style.display).not.toBe('none')
+    wrapper.unmount()
+  })
+
+  it('上移「可取」→ 面板 / 表头 / 数据行 flex order 三处同步（隐藏列也参与排序）', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+
+    await wrapper.get('[data-test="td-column-up-withdraw"]').trigger('click')
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(WITHDRAW_UP_KEYS)
+    expect(headerColumnKeys(wrapper)).toEqual(WITHDRAW_UP_KEYS)
+    // 数据行 DOM 不重排（逐列硬编码），视觉顺序靠 flex order：第 i 个硬编码单元格的 order
+    // 必须等于它在生效顺序里的位置（+1 给行选择列让位）
+    expect(rowCellOrders(wrapper)).toEqual(
+      DEFAULT_KEYS.map(key => String(WITHDRAW_UP_KEYS.indexOf(key) + 1)),
+    )
+    expect(headerOrders(wrapper)).toEqual(
+      Array.from({ length: 10 }, (_, index) => String(index + 1)),
+    )
+    // 持久化的是同一份状态（顺序 / 显隐 / 宽度同键同版本）
+    expect(storedFundsState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: WITHDRAW_UP_KEYS,
+    })
+
+    // 下移回原位：三处一起回到默认顺序
+    await wrapper.get('[data-test="td-column-down-withdraw"]').trigger('click')
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(headerColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    wrapper.unmount()
+  })
+
+  it('导出列顺序跟随生效顺序，且隐藏列仍在导出里（恒为全列）', async () => {
+    download = installDownloadStub()
+    const wrapper = await mountLoaded()
+
+    await openColumnSettings(wrapper)
+    await wrapper.get('[data-test="td-column-visible-commission"]').trigger('change')
+    await wrapper.get('[data-test="td-column-up-withdraw"]').trigger('click')
+    await nextTick()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+    expect(download.blobs).toHaveLength(1)
+    const csv = await readCsvBlob(download.blobs[0]!)
+    const labels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
+    // 顺序 = 生效顺序（「可取」已上移到「手续费」之前）；恒 10 列（被隐藏的「手续费」仍在导出里）
+    expect(labels).toEqual([
+      '日期', '账户名称', '账户 ID', '权益', '可用', '冻结', '保证金', '可取', '手续费', '出入金',
+    ])
+    expect(labels).toHaveLength(10)
+    wrapper.unmount()
+  })
+
+  it('恢复默认：直接执行（无二次确认）+ toast 撤销入口可回到恢复前状态', async () => {
+    const wrapper = await mountLoaded()
+    await openColumnSettings(wrapper)
+    await wrapper.get('[data-test="td-column-visible-commission"]').trigger('change')
+    await wrapper.get('[data-test="td-column-up-withdraw"]').trigger('click')
+    await nextTick()
+    // 面板行 = 生效顺序的全部列（「手续费」被勾掉但仍在面板里，「可取」已上移）
+    const previousKeys = dialogColumnKeys(wrapper)
+    expect(previousKeys).toEqual(WITHDRAW_UP_KEYS)
+    expect(wrapper.find('[data-test="td-funds-resize-commission"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="td-column-restore-defaults"]').trigger('click')
+    await nextTick()
+    // 直接执行：面板仍只有这一层对话框（没有确认弹窗），状态已回默认
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(wrapper.find('[data-test="td-funds-resize-commission"]').exists()).toBe(true)
+    expect(storedFundsState()).toMatchObject({ order: DEFAULT_KEYS, visible: DEFAULT_KEYS })
+
+    // 以既有 toast 提供撤销入口：回执 + 动作按钮「撤销」
+    const toast = useToastStore()
+    expect(toast.items).toHaveLength(1)
+    const item = toast.items[0]!
+    expect(item.message).toBe('已恢复默认列设置')
+    expect(item.action?.label).toBe('撤销')
+
+    // 撤销 = 恢复前状态原样写回（顺序 / 显隐 / 宽度都在同一份快照里）
+    toast.runAction(item.id)
+    await nextTick()
+    expect(dialogColumnKeys(wrapper)).toEqual(previousKeys)
+    expect(wrapper.find('[data-test="td-funds-resize-commission"]').exists()).toBe(false)
+    expect(toast.items).toHaveLength(0)
+    wrapper.unmount()
   })
 })

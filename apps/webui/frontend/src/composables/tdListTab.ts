@@ -7,12 +7,12 @@
  *
  * 本模块只依赖 store 的**公开面**（不 import 具体 store），因此两份配置共用它时不会互相耦合。
  */
-import { computed } from 'vue'
-import type { CSSProperties } from 'vue'
-import { useTableColumnWidths } from './dataBrowserColumnWidths'
-import { tableColumnWidthSpec } from './useTableColumnState'
+import { ref } from 'vue'
+import type { Ref } from 'vue'
+import { useToastStore } from '@/stores/toast'
 import type { TdListStoreView } from './tdListStore'
-import type { ColumnWidthKind, TableColumnWidthSpec } from './dataBrowserColumnWidths'
+import type { ColumnWidthKind } from './dataBrowserColumnWidths'
+import type { TableColumnStateController } from './useTableColumnState'
 
 /**
  * tab 渲染所需的 store 公开面：直接由工厂的公开 API 派生（Pinia setup store 会把 ref 解包
@@ -177,11 +177,12 @@ export function refreshTdList(store: TdListTabStore): void {
 /**
  * 表格列描述（表头与行共用同一组类）。
  *
- * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不再承载列宽**：列宽自
- * #793 起由共用实现 `composables/dataBrowserColumnWidths` 的行内 `columnWidthStyle()` 给出，
- * 表头与数据行同源（`widthOf` + `columnWidthStyle`），拖拽改宽时两处一起变。
+ * `className` 只承载**语义样式**（右对齐 / 次要色 / 方向色等），**不承载列宽**：列宽自 #793
+ * 起由 `composables/dataBrowserColumnWidths` 的 `autoColumnWidth()` 给出默认值、由列状态对象
+ * `composables/useTableColumnState` 叠加用户拖拽覆盖；表头与数据行同源（同一个 `cellStyle()`
+ * 同时给宽度与 flex order），拖拽改宽时两处一起变。
  *
- * `kind` 是列宽推导的**类型基线**（见 {@link tdListColumnWidthSpec}），与行内容无关。
+ * `kind` 是列宽推导的**类型基线**（见 `tableColumnWidthSpec`），与行内容无关。
  */
 export interface TdListColumn {
   key: string
@@ -195,104 +196,50 @@ export interface TdListColumn {
    * `visible` 里：#854）：窄屏隐藏**只影响渲染**——导出层（`exportColumnsFromTable`）
    * 不读本标记，CSV / TSV 始终含全部列（否则同一份数据在不同设备导出不同列，比看不到更糟）。
    *
-   * 渲染有两代实现：#854 起委托表由 `useTableColumnState` 按 `useBreakpoint` 的 md 档计算
-   * 显隐（不再用 CSS 类）；其余三张表在 #858 接入前仍走 {@link TD_LIST_NARROW_HIDDEN_CLASS}
-   * + 各 tab 的 `@media (max-width: 767.98px)`。两代都从本标记取唯一真相。
+   * 渲染只有一代实现：`useTableColumnState` 按 `useBreakpoint` 的 md 档计算显隐（#854 委托表、
+   * #858 成交 / 持仓 / 资金三表），不再有 `@media` + 类名那一代。
    */
   hiddenBelow?: 'md'
 }
 
 /**
- * 窄屏隐藏列在表格里的类名（表头由 {@link tdListNarrowHiddenClass} 按列标记给出，数据行按列
- * key 静态绑定同一常量）。各 tab 的 `@media (max-width: 767.98px)` 只写一条
- * `display: none`，断点数值与本仓 `useBreakpoint` 的 md=768 同源。
+ * 「恢复默认」撤销回执的常驻时长：比 info 默认 4s 长一倍——撤销是唯一入口，用户要先看见
+ * 「恢复默认已发生」再决定是否回退，4s 内来不及判断；8s 仍不常驻，避免遮挡表格右下角。
  */
-export const TD_LIST_NARROW_HIDDEN_CLASS = 'td-list__col--narrow-hidden'
+export const COLUMN_RESTORE_UNDO_MS = 8000
 
 /**
- * 列描述 → 窄屏隐藏类名（空串 = 该列在所有宽度都渲染）。
+ * 列表 tab 的**列设置胶水**（#858）：对话框开合 +「恢复默认」的 toast 撤销入口。
  *
- * 判定唯一来源是 `COLUMNS` 里的 `hiddenBelow` 标记；数据行的单元格是逐列硬编码的，因此按
- * {@link TD_LIST_NARROW_HIDDEN_CLASS} 常量静态绑定同一类名（两处不会各自漂移）。新增第二个
- * 窄屏隐藏列时**必须同时给该行单元格绑定同一常量**——表头会自动跟随 `hiddenBelow`，数据行不会；
- * 当前由四个 tab spec 的窄屏用例同时钉住表头与数据行。
+ * 四张表格的这段逻辑逐字相同（状态裁决在 `TableColumnStateController`、呈现与事件在
+ * `TdColumnSettingsDialog`），复制四份就会出现「某张表的撤销时长 / 文案漂移」这类静默分裂，
+ * 因此只保留这一份。tab 里只需：
+ *
+ * ```ts
+ * const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
+ * ```
+ *
+ * 「恢复默认」直接执行、**不弹二次确认**（可逆、不破坏数据；父规范 #842 拍板），执行后以既有
+ * toast 提供撤销入口——撤销 = 把恢复前的完整状态原样写回（顺序 / 显隐 / 宽度同一份快照）。
  */
-export function tdListNarrowHiddenClass(column: TdListColumn): string {
-  return column.hiddenBelow === 'md' ? TD_LIST_NARROW_HIDDEN_CLASS : ''
-}
+export function useTdColumnSettings(
+  controller: Pick<TableColumnStateController<TdListColumn>, 'restoreDefaults' | 'applyState'>,
+): {
+  /** 列设置对话框是否打开（默认收起：面板常驻会挤压表格宽度） */
+  columnSettingsOpen: Ref<boolean>
+  /** 恢复默认列设置，并以 toast 提供撤销入口 */
+  restoreColumnDefaults: () => void
+} {
+  const columnSettingsOpen = ref(false)
+  const toast = useToastStore()
 
-/**
- * 列描述 → 列宽推导入参（共用实现的唯一差异面）：交易数据页用**列 key** 作持久化身份、
- * 中文 `label` 作表头文本参与默认宽度计算。数据查询页有同名适配（`DataView.vue`
- * 的 `columnWidthSpec`），两处都是纯映射、不含第二份宽度算法。
- */
-export function tdListColumnWidthSpec(column: TdListColumn): TableColumnWidthSpec {
-  return tableColumnWidthSpec(column)
-}
-
-/**
- * 交易数据页列表 tab 的列宽入口（#793）：把「页面标识 + 列数组」绑成一组模板直接可用的窄接口。
- *
- * 四个列表 tab 的列宽接线**逐字相同**（页面标识 + 列数组 → 共用实现；表头/数据行消费同一份
- * 宽度；数据行按列 key 取 style），差异只有页面标识与列数组本身——因此接线只保留这一份，
- * tab 里不再各写一遍（与 `handleListUpdate` / `useRowSelection` 同一条理由）。
- *
- * **#854 起委托表改用 {@link useTableColumnState}**（顺序 / 显隐 / 宽度收敛成一个状态对象，
- * 一次读写、一处版本号）；本入口仍被成交 / 持仓 / 资金三个 tab 使用，**#858 把三表接入同一
- * 状态对象后退役**——不要在新代码里接它，也不要给两张表各留一套列状态。
- *
- * 返回值语义：
- * - `columnStyleOf` / `columnWidthOf`：表头单元格的列宽 style 与当前 px 数（`aria-valuenow`）；
- * - `cellStyle`：数据行单元格按列 key 取**同一份**列宽 style（表头与行同源）；
- * - `startColumnResize` / `nudgeColumnWidth` / `isColumnResizing` / `disposeColumnWidths`：
- *   拖拽与键盘微调的三个入口 + 卸载清理。
- */
-export function useTdListColumnWidths(pageId: string, columns: readonly TdListColumn[]) {
-  const {
-    widthOf,
-    columnWidthStyle,
-    isResizing,
-    startResize,
-    nudgeWidth,
-    dispose,
-  } = useTableColumnWidths({ pageId: computed(() => pageId) })
-
-  /** 列 key → 列描述（数据行在模板里按 key 取列宽） */
-  const columnByKey = new Map(columns.map(column => [column.key, column]))
-
-  function columnWidthOf(column: TdListColumn): number {
-    return widthOf(tdListColumnWidthSpec(column))
+  function restoreColumnDefaults(): void {
+    const previous = controller.restoreDefaults()
+    toast.show('已恢复默认列设置', 'info', COLUMN_RESTORE_UNDO_MS, {
+      label: '撤销',
+      run: () => controller.applyState(previous),
+    })
   }
 
-  function columnStyleOf(column: TdListColumn): CSSProperties {
-    return columnWidthStyle(tdListColumnWidthSpec(column))
-  }
-
-  /**
-   * 数据行单元格的列宽 style。列 key 来自与列数组同一份字面量，查不到是编程错误
-   * （不是运行期数据问题），当场抛错而不是渲染一列无宽度的单元格。
-   */
-  function cellStyle(key: string): CSSProperties {
-    const column = columnByKey.get(key)
-    if (column === undefined) throw new Error(`unknown column: ${key}`)
-    return columnStyleOf(column)
-  }
-
-  function startColumnResize(event: MouseEvent, column: TdListColumn): void {
-    startResize(event, tdListColumnWidthSpec(column))
-  }
-
-  function nudgeColumnWidth(event: KeyboardEvent, column: TdListColumn): boolean {
-    return nudgeWidth(event, tdListColumnWidthSpec(column))
-  }
-
-  return {
-    isColumnResizing: isResizing,
-    columnWidthOf,
-    columnStyleOf,
-    cellStyle,
-    startColumnResize,
-    nudgeColumnWidth,
-    disposeColumnWidths: dispose,
-  }
+  return { columnSettingsOpen, restoreColumnDefaults }
 }

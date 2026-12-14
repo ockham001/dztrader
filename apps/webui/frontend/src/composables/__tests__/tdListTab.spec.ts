@@ -1,6 +1,7 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 import {
-  TD_LIST_NARROW_HIDDEN_CLASS,
+  COLUMN_RESTORE_UNDO_MS,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -10,10 +11,13 @@ import {
   tdListAllAccountsSelected,
   tdListEffectiveAccounts,
   tdListFilterLabel,
-  tdListNarrowHiddenClass,
   toggleTdListAccount,
+  useTdColumnSettings,
 } from '../tdListTab'
 import type { TdListColumn, TdListTabStore } from '../tdListTab'
+import { defaultTableColumnState } from '../useTableColumnState'
+import type { TableColumnState } from '../useTableColumnState'
+import { useToastStore } from '@/stores/toast'
 
 /**
  * 构造 tab store 的最小替身：只实现 `TdListTabStore` 的公开面（委托与成交共用同一套交互
@@ -305,24 +309,79 @@ describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 共用实�
   })
 })
 
-describe('tdListNarrowHiddenClass（#848 窄屏隐藏列标记）', () => {
-  function column(hiddenBelow?: 'md'): TdListColumn {
+describe('useTdColumnSettings（#858 四张表共用的列设置胶水）', () => {
+  const COLUMNS: TdListColumn[] = [
+    { key: 'date', label: '日期', className: 'td-x__col', kind: 'date' },
+    { key: 'time', label: '时间', className: 'td-x__col', kind: 'time' },
+  ]
+  const DEFAULTS = defaultTableColumnState(COLUMNS)
+
+  /**
+   * 列状态控制器的**最小替身**：只实现胶水实际消费的两个方法（`restoreDefaults` /
+   * `applyState`）。这样本用例钉住的是胶水自己的行为，不是 useTableColumnState 的实现。
+   */
+  function controller(restored: TableColumnState = DEFAULTS) {
+    const applied: TableColumnState[] = []
     return {
-      key: 'accountId',
-      label: '账户 ID',
-      className: 'td-order__col td-order__col--account-id',
-      kind: 'code',
-      ...(hiddenBelow === undefined ? {} : { hiddenBelow }),
+      applied,
+      restoreDefaults: vi.fn(() => restored),
+      applyState: vi.fn((next: TableColumnState) => { applied.push(next) }),
     }
   }
 
-  it('hiddenBelow: md → 共享类名（表头挂类，各 tab 的 @media 规则据此收起）', () => {
-    expect(tdListNarrowHiddenClass(column('md'))).toBe(TD_LIST_NARROW_HIDDEN_CLASS)
-    // 类名是与四个 tab 的 scoped 规则、数据行静态绑定共用的字面契约
-    expect(TD_LIST_NARROW_HIDDEN_CLASS).toBe('td-list__col--narrow-hidden')
+  // toast 回执带 8s 自动消失定时器：用假定时器避免留下悬挂 handle
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
   })
 
-  it('未声明 hiddenBelow → 空串（所有宽度都渲染，不挂隐藏类）', () => {
-    expect(tdListNarrowHiddenClass(column())).toBe('')
+  it('对话框默认收起，可打开 / 关闭（四张表共用同一个开合状态，不由面板自己持有）', () => {
+    setActivePinia(createPinia())
+    const { columnSettingsOpen } = useTdColumnSettings(controller())
+    expect(columnSettingsOpen.value).toBe(false)
+    columnSettingsOpen.value = true
+    expect(columnSettingsOpen.value).toBe(true)
+    columnSettingsOpen.value = false
+    expect(columnSettingsOpen.value).toBe(false)
+  })
+
+  it('恢复默认：直接执行一次 + toast 回执带「撤销」，时长比 info 默认更长', () => {
+    setActivePinia(createPinia())
+    const c = controller()
+    const { restoreColumnDefaults } = useTdColumnSettings(c)
+    const toast = useToastStore()
+
+    restoreColumnDefaults()
+
+    expect(c.restoreDefaults).toHaveBeenCalledTimes(1)
+    expect(toast.items).toHaveLength(1)
+    const item = toast.items[0]!
+    expect(item.message).toBe('已恢复默认列设置')
+    expect(item.action?.label).toBe('撤销')
+    // 撤销是唯一回退入口：回执必须比 info 默认 4s 更容易被看见（8s），但不常驻
+    expect(COLUMN_RESTORE_UNDO_MS).toBe(8000)
+    expect(item.duration).toBe(COLUMN_RESTORE_UNDO_MS)
+  })
+
+  it('撤销 = 把恢复前的完整状态原样写回（顺序 / 显隐 / 宽度同一份快照）', () => {
+    setActivePinia(createPinia())
+    const previous: TableColumnState = {
+      ...DEFAULTS,
+      order: ['time', 'date'],
+      visible: ['time'],
+      widths: { time: 200 },
+    }
+    const c = controller(previous)
+    const { restoreColumnDefaults } = useTdColumnSettings(c)
+    const toast = useToastStore()
+
+    restoreColumnDefaults()
+    toast.runAction(toast.items[0]!.id)
+
+    expect(c.applied).toEqual([previous])
+    // 动作执行后回执出队（与委托表用例同一口径）
+    expect(toast.items).toHaveLength(0)
   })
 })

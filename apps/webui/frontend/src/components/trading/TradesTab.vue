@@ -23,6 +23,7 @@ import { RecycleScroller } from 'vue-virtual-scroller'
 import type { RecycleScrollerExposed } from 'vue-virtual-scroller'
 import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
+import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { TD_TRADES_WINDOW_CAPACITY } from '@/stores/tdTrades'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
@@ -47,7 +48,6 @@ import {
 } from '@/composables/tdOrderView'
 import { tdTradeBusinessKey, tdTradeIdText } from '@/composables/tdTradeView'
 import {
-  TD_LIST_NARROW_HIDDEN_CLASS,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -55,12 +55,12 @@ import {
   refreshTdList,
   tdListAccountOptions,
   tdListFilterLabel,
-  tdListNarrowHiddenClass,
   toggleTdListAccount,
-  useTdListColumnWidths,
+  useTdColumnSettings,
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
 import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
+import { useTableColumnState } from '@/composables/useTableColumnState'
 import { formatTdDate } from '@/composables/tdPositionView'
 import type { TdTradeRow } from '@/types/api'
 
@@ -147,7 +147,7 @@ function selectAll(): void {
 }
 
 /**
- * 方向单元格的类名（语义样式类：列宽由 useTdListColumnWidths 的行内 width 给出，与其它列同源）。
+ * 方向单元格的类名（语义样式类：列宽由 useTableColumnState 的行内 width 给出，与其它列同源）。
  * 多/买 = 涨色（红）、空/卖 = 跌色（绿），与仪表盘共用 tdDirectionColorClass（#792）。
  */
 function directionClass(direction: TdTradeRow['direction']): string {
@@ -204,16 +204,30 @@ const COLUMNS: TdListColumn[] = [
   { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
 ]
 
-// ===== 列宽（#793：与数据查询页共用 composables/dataBrowserColumnWidths，不另写一份）=====
+// ===== 列状态（#854：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
-/** 列宽页面标识（页面 + tab）：持久化键的第一级，数据查询页与四个 tab 互不串台 */
-const COLUMN_WIDTH_PAGE_ID = 'trading-data:trades'
+/**
+ * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。
+ */
+const COLUMN_STATE_PAGE_ID = 'trading-data:trades'
 
-// 列宽接线与其余三个列表 tab 逐字相同（#793）：页面标识 + 列数组 → 共用实现，只这一份接线。
+/**
+ * 列状态对象：面板的勾选 / 上移下移 / 恢复默认 / 重置列宽全部走它（本 tab 不存第二份列状态）。
+ * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
+ * `@media` 规则——隐藏只影响渲染，导出恒为全列。
+ */
+const columnState = useTableColumnState({ pageId: COLUMN_STATE_PAGE_ID, columns: COLUMNS })
+
 const {
-  isColumnResizing, columnWidthOf, columnStyleOf, cellStyle,
-  startColumnResize, nudgeColumnWidth, disposeColumnWidths,
-} = useTdListColumnWidths(COLUMN_WIDTH_PAGE_ID, COLUMNS)
+  orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
+  columnWidthOf, columnStyleOf, cellStyle,
+  isColumnResizing, hasWidthOverrides,
+  startColumnResize, nudgeColumnWidth, resetColumnWidths, disposeColumnWidths,
+  moveColumnUp, moveColumnDown, toggleColumnVisible,
+} = columnState
+
+// 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
+const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -244,9 +258,19 @@ const EXPORT_CELLS: Record<string, (row: TdTradeRow) => string> = {
   strategy: row => row.strategy_id,
 }
 
-/** CSV 列 = 表格可见列（标签直接取 COLUMNS，不写第二份中文表头） */
-const EXPORT_COLUMNS: readonly ExportColumn<TdTradeRow>[] =
-  exportColumnsFromTable(COLUMNS, EXPORT_CELLS)
+/**
+ * CSV 列 = **当前生效顺序的全部列**（含被隐藏的列；标签直接取列数组，不写第二份中文表头）。
+ *
+ * 导出**恒为全列**：显隐只影响渲染（否则同一份数据在不同设置/设备上导出的列不同，比看不到
+ * 更糟）；顺序跟随用户在列设置里调出来的生效顺序。
+ */
+const EXPORT_COLUMNS = computed<readonly ExportColumn<TdTradeRow>[]>(() => (
+  exportColumnsFromTable(orderedColumns.value, EXPORT_CELLS)
+))
+
+// 挂载期硬校验（#740 守卫不变）：列数组里只要有一列忘了决定怎么导出，挂载即抛错让测试红，
+// 而不是等到用户点「导出 CSV」才失败。computed 是惰性的，因此这里显式求值一次。
+void EXPORT_COLUMNS.value
 
 /**
  * 导出数据源：**当前筛选条件（交易日 + 账户筛选）下的全部行**——按游标翻完全部分页
@@ -273,7 +297,7 @@ const {
 } = useTableExport<TdTradeRow>({
   tabLabel: '成交',
   tradingDay: () => props.date,
-  columns: () => EXPORT_COLUMNS,
+  columns: () => EXPORT_COLUMNS.value,
   collect: collectTradesForExport,
 })
 
@@ -325,9 +349,11 @@ watch(filterAccountOptions, options => {
           :result-text="resultText"
           :selected-count="selectedRows.length"
           :export-disabled="!canExport"
+          :show-column-settings="true"
           @export="startExport"
           @cancel="cancelExport"
           @copy-selected="copyRows(selectedRows)"
+          @open-column-settings="columnSettingsOpen = true"
         />
         <div class="td-trades__filter">
           <button
@@ -409,7 +435,7 @@ watch(filterAccountOptions, options => {
     <div v-if="store.error" class="td-trades__error" role="alert">{{ store.error }}</div>
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
-         列宽由共用实现 useTableColumnWidths 给出，表头 / 数据行同源，拖拽改宽两处一起变 -->
+         #854 起列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，表头与数据行同源 -->
     <div class="td-trades__table">
       <div
         class="td-trades__scroll"
@@ -429,12 +455,13 @@ watch(filterAccountOptions, options => {
                 @change="toggleSelectAll"
               >
             </span>
-            <!-- 表头单元格：文案与列宽手柄是同级（拖拽手柄绝对定位在右边界） -->
+            <!-- 表头只渲染**当前生效可见**的列（#854：显隐由列状态对象裁决，不再用 @media
+                 类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生 -->
             <span
-              v-for="column in COLUMNS"
+              v-for="column in visibleColumns"
               :key="column.key"
               class="td-trade__col td-trade__col--head"
-              :class="[column.className, tdListNarrowHiddenClass(column)]"
+              :class="column.className"
               :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
@@ -479,7 +506,7 @@ watch(filterAccountOptions, options => {
                   <span class="td-trade__col td-trade__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
                   <span class="td-trade__col td-trade__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
                   <span class="td-trade__col td-trade__col--account" :style="cellStyle('account')">{{ tdAccounts.displayName(item.account_id) }}</span>
-                  <span class="td-trade__col td-trade__col--account-id" :class="TD_LIST_NARROW_HIDDEN_CLASS" :style="cellStyle('accountId')">{{ item.account_id }}</span>
+                  <span class="td-trade__col td-trade__col--account-id" :style="cellStyle('accountId')">{{ item.account_id }}</span>
                   <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
                   <span class="td-trade__col td-trade__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
                   <span :class="directionClass(item.direction)" :style="cellStyle('direction')">{{ tdDirectionText(item.direction) }}</span>
@@ -521,6 +548,22 @@ watch(filterAccountOptions, options => {
       data-test="td-new-rows-bubble"
       @click="jumpToTop"
     >{{ store.newCount }} 条新数据</button>
+
+    <!-- 列设置（#854）：面板行 = 复选框 + 列名 + 上移/下移；状态全部在 columnState，
+         本组件只转发事件（呈现与状态分离，其余三张表 #858 复用同一个面板组件） -->
+    <TdColumnSettingsDialog
+      :open="columnSettingsOpen"
+      :columns="orderedColumns"
+      :visible-keys="visibleKeys"
+      :narrow-hidden-keys="narrowHiddenKeys"
+      :has-width-overrides="hasWidthOverrides"
+      @close="columnSettingsOpen = false"
+      @toggle-visible="toggleColumnVisible"
+      @move-up="moveColumnUp"
+      @move-down="moveColumnDown"
+      @reset-widths="resetColumnWidths"
+      @restore-defaults="restoreColumnDefaults"
+    />
   </div>
 </template>
 
@@ -731,7 +774,7 @@ watch(filterAccountOptions, options => {
   background: var(--bg-overlay-l1);
 }
 
-/* 单元格：宽度由共用列宽实现的行内 width 给出（表头 / 数据行同源），不参与 flex 分配 */
+/* 单元格：宽度与 flex order 由列状态对象的行内 style 给出（表头 / 数据行同源），不参与 flex 分配 */
 .td-trade__col {
   flex: 0 0 auto;
   min-width: 0;
@@ -772,15 +815,6 @@ watch(filterAccountOptions, options => {
 .td-trade__col--order-id { color: var(--text-secondary); }
 .td-trade__col--trade-id { color: var(--text-secondary); }
 .td-trade__col--strategy { color: var(--text-secondary); }
-
-/* #848 窄屏（<768）：账户 ID 列只保留在导出里（CSV / TSV 恒为全列），表格内不渲染。
-   类名由 tdListTab 的 COLUMNS.hiddenBelow 标记给出（表头 / 数据行同源）；隐藏只影响渲染，
-   数据与导出列都不受影响。#854 把显隐收敛进列状态对象时替换本规则。 */
-@media (max-width: 767.98px) {
-  .td-list__col--narrow-hidden {
-    display: none;
-  }
-}
 
 .td-trades__empty {
   display: flex;

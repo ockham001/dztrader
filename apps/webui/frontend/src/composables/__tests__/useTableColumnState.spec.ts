@@ -98,13 +98,9 @@ function setup(options: {
   columns?: readonly TestColumn[]
   pageId?: string
   isNarrow?: () => boolean
-  readLegacyWidths?: (pageId: string) => Record<string, number> | null
 } = {}) {
   const storage = options.storage ?? new MemoryStorage()
-  const adapter = createTableColumnStateAdapter({
-    storage,
-    readLegacyWidths: options.readLegacyWidths,
-  })
+  const adapter = createTableColumnStateAdapter({ storage })
   const narrow = ref(false)
   const controller = useTableColumnState({
     pageId: options.pageId ?? PAGE,
@@ -495,37 +491,14 @@ describe('createTableColumnStateAdapter localStorage 适配器', () => {
     }
   })
 
-  it('旧列宽键一次性迁移：新键缺失时用旧键的页面宽度播种（丢失旧的 = 用户已拖好的宽度被静默丢弃）', () => {
+  it('只认新键：旧列宽键（#793 / 已退役）里同 pageId 的条目不再被读入（#858 收口）', () => {
     const storage = new MemoryStorage()
-    storage.seed(COLUMN_WIDTHS_STORAGE_KEY, JSON.stringify({
-      [PAGE]: { date: 200 },
-      'instruments': { id: 150 },
-    }))
-    const adapter = createTableColumnStateAdapter({
-      storage,
-      readLegacyWidths: pageId => {
-        const parsed = JSON.parse(storage.raw(COLUMN_WIDTHS_STORAGE_KEY) ?? '{}') as Record<string, Record<string, number>>
-        return parsed[pageId] ?? null
-      },
-    })
-
-    const raw = adapter.read(PAGE) as TableColumnState
-    expect(raw.widths).toEqual({ date: 200 })
-    expect(raw.version).toBe(TABLE_COLUMN_STATE_VERSION)
-    // 迁移结果经规范化后即完整的默认状态 + 旧宽度（未知列仍会被忽略）
-    expect(normalizeTableColumnState(raw, COLUMNS)).toEqual(storedState({ widths: { date: 200 } }))
-  })
-
-  it('新键已有状态时不再读取旧键（迁移只做一次）', () => {
-    const storage = new MemoryStorage()
+    // 旧键里存在该页面已拖好的宽度 —— 旧实现退役后不得有任何一条读取路径把它带进新状态
     storage.seed(COLUMN_WIDTHS_STORAGE_KEY, JSON.stringify({ [PAGE]: { date: 200 } }))
     const adapter = createTableColumnStateAdapter({ storage })
-    adapter.write(PAGE, storedState({ widths: { date: 260 } }))
-
-    const legacyReader = vi.fn(() => ({ date: 200 }))
-    const migrating = createTableColumnStateAdapter({ storage, readLegacyWidths: legacyReader })
-    expect(migrating.read(PAGE)).toEqual(storedState({ widths: { date: 260 } }))
-    expect(legacyReader).not.toHaveBeenCalled()
+    // 比原迁移用例更强：断言「读出来就是 null（= 交给默认状态）」，而不是「旧宽度被并入」
+    expect(adapter.read(PAGE)).toBeNull()
+    expect(normalizeTableColumnState(adapter.read(PAGE), COLUMNS)).toEqual(storedState())
   })
 })
 

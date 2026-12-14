@@ -107,12 +107,6 @@ export interface TableColumnStateAdapter {
 export interface TableColumnStateAdapterOptions {
   /** 缺省 = window.localStorage；null = 不持久化（读恒 null、写 no-op） */
   storage?: TableColumnStateStorage | null
-  /**
-   * 旧列宽键（#793 的 `dztrader:data-browser:column-widths:v1`）里该页面的覆盖：
-   * 仅当新键**没有**该页面的状态时读一次，把用户已拖好的宽度并进同一对象。
-   * 不做迁移会让升级静默丢掉已有列宽（#848 特意保留列 key 就是为了不丢）。
-   */
-  readLegacyWidths?: (pageId: string) => Record<string, number> | null
 }
 
 /** 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null */
@@ -146,7 +140,7 @@ function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown>
 /**
  * 生产适配器：单个 localStorage 键下按页面标识分条，**写前重读、只替换当前页面**。
  *
- * 写前重读是必须的：交易数据页用 `v-show` 同时挂载四个 tab（未来三个 tab 各有自己的列状态），
+ * 写前重读是必须的：交易数据页用 `v-show` 同时挂载四个 tab（四张表各有自己的列状态），
  * 每个实例都持有载入时的快照；若直接把内存快照整份写回，后保存的实例会覆盖另一个 tab 刚
  * 写入的列状态——表现为「改了委托表的顺序，持仓表的状态被清空」（列宽模块 #793 踩过同型）。
  */
@@ -159,16 +153,7 @@ export function createTableColumnStateAdapter(
     read(pageId) {
       if (storage === null) return null
       const map = loadStateMap(storage)
-      if (Object.prototype.hasOwnProperty.call(map, pageId)) return map[pageId]
-      const legacy = options.readLegacyWidths?.(pageId)
-      if (legacy === undefined || legacy === null || Object.keys(legacy).length === 0) return null
-      // 旧列宽并进同一状态对象：顺序 / 显隐用默认，宽度由规范化 clamp + 过滤未知列
-      return {
-        version: TABLE_COLUMN_STATE_VERSION,
-        order: [],
-        visible: [],
-        widths: legacy,
-      }
+      return Object.prototype.hasOwnProperty.call(map, pageId) ? map[pageId] : null
     },
     write(pageId, state) {
       if (storage === null) return
