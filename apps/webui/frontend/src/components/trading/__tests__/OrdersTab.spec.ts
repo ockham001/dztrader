@@ -709,13 +709,15 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.blobs).toHaveLength(1)
       expect(download.filename()).toMatch(/^委托-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
-      // 列 = 页面可见列（#793：日期 / 交易所首列在前），表头 = 页面中文标签；3 行数据（跨两页）
+      // 列 = 当前生效顺序的全部列（#793 日期 / 交易所列在前；#854 起隐藏列也在导出里），
+      // 表头 = 页面中文标签；3 行数据（跨两页）
       expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,已成交,成交均价,状态,委托号,策略')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
       // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
       expect(csv).toContain('主账户,acc_a')
-      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签。列数组里任一列缺
+      // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（默认态无隐藏列，
+      // 两边相等；隐藏 + 重排后的全列顺序由 #854 的用例单独钉住）。列数组里任一列缺
       // export 取值函数会在 setup 期抛错（挂载即失败），这条断言再钉住「列数组 = 导出列」同一性。
       const domLabels = wrapper.findAll('.td-orders__header .td-order__col--head')
         .map(cell => cell.text())

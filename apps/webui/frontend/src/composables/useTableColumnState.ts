@@ -224,8 +224,11 @@ export function defaultTableColumnState(columns: readonly TableColumnLike[]): Ta
  * - 版本号不符 / 非对象 / 缺版本 → 默认状态（不做猜测式迁移：结构没有迁移器时，
  *   猜错会把某列的宽度/显隐套到别的列上，比回到出厂更糟）
  * - 未知列：order / visible / widths 三处都丢弃
- * - 新增列：追加到 order 末尾；不在旧 order / visible 里出现过 → 视为默认可见
+ * - 新增列：**追加到 order 末尾**（不是按声明位置插入——声明位置只用于「整份默认状态」；
+ *   追加能保住用户已经排好的既有顺序），不在旧 order / visible 里出现过 → 视为默认可见
  * - 表示层收敛：visible 恒为 order 的子序列，`widths` 只保留当前列的 key
+ * - `visible` 字段缺失 / 非数组（旧版本或手改坏）→ 显隐不可信，回落「默认全部可见」：
+ *   把坏字段解读成「用户隐藏了全部列」会让表格一列都不渲染，比回到出厂更糟
  */
 export function normalizeTableColumnState(
   raw: unknown,
@@ -244,16 +247,20 @@ export function normalizeTableColumnState(
     if (!order.includes(key)) order.push(key)
   }
 
-  const storedVisible = stringList(record.visible)
-  // 「旧状态里出现过」= 用户对它做过选择（含显式隐藏）；没出现过 = 新增列 → 默认可见
-  const knownToUser = new Set([...storedOrder, ...(storedVisible ?? [])])
-  const visibleSet = new Set(storedVisible ?? [])
-  const visible = order.filter(key => (knownToUser.has(key) ? visibleSet.has(key) : true))
-
   const widths: Record<string, number> = {}
   for (const [key, width] of Object.entries(widthRecord(record.widths))) {
     if (knownKeys.has(key)) widths[key] = width
   }
+
+  const storedVisible = stringList(record.visible)
+  // 显隐字段缺失/损坏 → 回落默认全部可见；空数组是**合法**状态（用户主动隐藏了全部列）
+  if (storedVisible === null) {
+    return { version: TABLE_COLUMN_STATE_VERSION, order, visible: order, widths }
+  }
+  // 「旧状态里出现过」= 用户对它做过选择（含显式隐藏）；没出现过 = 新增列 → 默认可见
+  const knownToUser = new Set([...storedOrder, ...storedVisible])
+  const visibleSet = new Set(storedVisible)
+  const visible = order.filter(key => (knownToUser.has(key) ? visibleSet.has(key) : true))
 
   return { version: TABLE_COLUMN_STATE_VERSION, order, visible, widths }
 }

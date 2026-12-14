@@ -145,9 +145,12 @@ const ICON_MAP: Record<string, string> = {
   background: var(--bg-overlay-l2);
 }
 
-.ds-toast__action:focus-visible {
-  outline: 2px solid var(--border-focus);
-  outline-offset: 1px;
+/* 触摸设备（pointer: coarse）≥44px：与 `.ds-btn` 的全局触摸规则同口径（父规范 #842 的
+   全局触控规则；动作按钮不是 .ds-btn，需要单独补） */
+@media (pointer: coarse) {
+  .ds-toast__action {
+    min-height: 44px;
+  }
 }
 
 .ds-toast__close {

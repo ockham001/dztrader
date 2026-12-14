@@ -229,6 +229,34 @@ describe('normalizeTableColumnState 规范化（表驱动）', () => {
     expect(state.visible).toEqual(['date', 'time', 'price'])
   })
 
+  it('visible 字段缺失 / 非数组（旧版本或损坏）→ 回落默认全部可见，不得把列全判成隐藏', () => {
+    const missing = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: ['price', 'date', 'time', 'account', 'accountId'],
+      widths: { date: 200 },
+    }, COLUMNS)
+    expect(missing.visible).toEqual(missing.order)
+    expect(missing.widths).toEqual({ date: 200 })
+
+    const broken = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: COLUMNS.map(column => column.key),
+      visible: 'garbage',
+      widths: {},
+    }, COLUMNS)
+    expect(broken.visible).toEqual(broken.order)
+  })
+
+  it('显式空 visible（用户隐藏了全部列）是合法状态，不被当成字段损坏', () => {
+    const state = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: COLUMNS.map(column => column.key),
+      visible: [],
+      widths: {},
+    }, COLUMNS)
+    expect(state.visible).toEqual([])
+  })
+
   it('重复的列 key 去重，visible 收敛为 order 顺序', () => {
     const state = normalizeTableColumnState({
       version: TABLE_COLUMN_STATE_VERSION,
@@ -384,17 +412,6 @@ describe('列宽变换与默认宽度', () => {
     expect(cleared.visible).toEqual(['date'])
   })
 
-  it('restoreDefaultTableColumnState = 默认顺序 + 全可见 + 无覆盖（新对象，不改入参）', () => {
-    const state: TableColumnState = {
-      version: TABLE_COLUMN_STATE_VERSION,
-      order: ['price', 'date', 'time', 'account', 'accountId'],
-      visible: ['price'],
-      widths: { price: 200 },
-    }
-    const restored = defaultTableColumnState(COLUMNS)
-    expect(restored).toEqual(defaultTableColumnState(COLUMNS))
-    expect(state.order[0]).toBe('price')
-  })
 })
 
 // ===== 持久化适配器：一次读写、多页面合并、坏数据容错、旧键迁移 =====
@@ -532,8 +549,7 @@ describe('useTableColumnState 组合式函数', () => {
         widths: { price: 300 },
       }),
     }))
-    const { controller, storage: store } = setup({ storage })
-    void store
+    const { controller } = setup({ storage })
 
     expect(controller.cellStyle('price')).toEqual({ width: '300px', order: 1 })
     expect(controller.cellStyle('date')).toMatchObject({ order: 2 })
@@ -620,7 +636,6 @@ describe('useTableColumnState 组合式函数', () => {
     controller.resetColumnWidths()
     expect(controller.hasWidthOverrides.value).toBe(false)
     expect(controller.columnWidthOf(dateColumn)).toBe(startWidth)
-    expect(controller.resetColumnWidths).toBeDefined()
   })
 
   it('disposeColumnWidths 结束半途拖拽并解除 window 监听', () => {
