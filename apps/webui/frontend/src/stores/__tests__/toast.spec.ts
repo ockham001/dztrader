@@ -228,4 +228,44 @@ describe('useToastStore', () => {
       expect(item.timer).toBeNull()
     })
   })
+
+  // === 撤销动作（#854「恢复默认」的 toast 撤销入口）===
+  describe('toast 动作（撤销）', () => {
+    it('show 可带动作；runAction 先执行动作再关闭该条', () => {
+      const store = useToastStore()
+      const run = vi.fn()
+      const id = store.show('已恢复默认列设置', 'info', 8000, { label: '撤销', run })
+      expect(store.items).toHaveLength(1)
+      expect(store.items[0]!.action).toEqual({ label: '撤销', run })
+
+      store.runAction(id)
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(store.items).toHaveLength(0)
+    })
+
+    it('没有动作的条目 runAction 是 no-op（不得误关普通提示）', () => {
+      const store = useToastStore()
+      const id = store.success('普通成功提示')
+      store.runAction(id)
+      expect(store.items).toHaveLength(1)
+      expect(store.items[0]!.action).toBeNull()
+    })
+
+    it('动作抛错也必须关闭该条（回执不能停在屏幕上）', () => {
+      const store = useToastStore()
+      const id = store.show('已恢复', 'info', 8000, {
+        label: '撤销',
+        run: () => { throw new Error('undo failed') },
+      })
+      expect(() => { store.runAction(id) }).toThrow('undo failed')
+      expect(store.items).toHaveLength(0)
+    })
+
+    it('普通 show/info/error 条目的 action 为 null（既有调用点不变）', () => {
+      const store = useToastStore()
+      store.info('info')
+      store.error('error')
+      for (const item of store.items) expect(item.action).toBeNull()
+    })
+  })
 })

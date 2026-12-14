@@ -3,6 +3,21 @@ import { ref } from 'vue'
 
 export type ToastLevel = 'success' | 'info' | 'warning' | 'error'
 
+/**
+ * toast 上的**动作按钮**（#854「恢复默认列设置」的撤销入口，ADR 0080 的既有回执形态扩展）。
+ *
+ * 为什么挂在 toast 上而不是自造一个撤销条：恢复默认是**可逆、不破坏数据**的操作（父规范
+ * #842 拍板「不弹二次确认」），回执与撤销入口同处一个瞬态浮层最省——用户改乱了能一键回去，
+ * 不需要先在对话框里确认。`run` 抛错时条目仍会关闭（回执不得停在屏幕上），错误由动作自己
+ * 负责可见性。
+ */
+export interface ToastAction {
+  /** 按钮文案（如「撤销」） */
+  label: string
+  /** 点击后执行的动作 */
+  run: () => void
+}
+
 export interface ToastItem {
   id: number
   level: ToastLevel
@@ -16,6 +31,8 @@ export interface ToastItem {
   startedAt: number
   /** 是否正被 hover（暂停倒计时） */
   paused: boolean
+  /** 动作按钮（null = 纯提示，不渲染按钮） */
+  action: ToastAction | null
 }
 
 /** 同时可见的**瞬态**条数上限（ADR 0060 决策 6：超出排队，不丢弃） */
@@ -87,7 +104,12 @@ export const useToastStore = defineStore('toast', () => {
     }
   }
 
-  function show(message: string, level: ToastLevel = 'success', duration?: number): number {
+  function show(
+    message: string,
+    level: ToastLevel = 'success',
+    duration?: number,
+    action: ToastAction | null = null,
+  ): number {
     const id = nextId++
     const effectiveDuration = duration ?? TOAST_DURATION[level]
     const item: ToastItem = {
@@ -99,6 +121,7 @@ export const useToastStore = defineStore('toast', () => {
       remaining: effectiveDuration,
       startedAt: 0,
       paused: false,
+      action,
     }
     // 常驻条目（duration=0）永不自动消失，因此**不占**瞬态的「同时最多 3 条」配额——
     // 否则 3 条常驻就能把后续所有瞬态提示永久堵在队列里（审查实测）。
@@ -170,11 +193,31 @@ export const useToastStore = defineStore('toast', () => {
     if (qIdx !== -1) queue.value.splice(qIdx, 1)
   }
 
+  /**
+   * 执行并消费某条 toast 的动作按钮：先执行动作，再关闭该条。
+   *
+   * `finally` 保证动作抛错时条目仍被关闭——否则用户会看到一条「已恢复，可撤销」的回执，
+   * 点下去却永远停在屏幕上（回执与事实不符）。没有动作的条目是 no-op（不误关普通提示）。
+   */
+  function runAction(id: number): void {
+    const item = items.value.find(t => t.id === id)
+    if (!item || item.action === null) return
+    const action = item.action
+    try {
+      action.run()
+    } finally {
+      dismiss(id)
+    }
+  }
+
   function clear(): void {
     items.value.forEach(t => { if (t.timer) clearTimeout(t.timer) })
     items.value = []
     queue.value = []
   }
 
-  return { items, queue, show, success, info, warning, error, persistent, pause, resume, dismiss, clear }
+  return {
+    items, queue, show, success, info, warning, error, persistent,
+    pause, resume, dismiss, runAction, clear,
+  }
 })

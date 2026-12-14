@@ -110,7 +110,12 @@ export async function collectPagedRows<Row>(
   throw new Error('导出页数超过上限')
 }
 
-/** 表格列的最小面（与 tab 的 `TdListColumn` 结构兼容；本模块不反向依赖具体 tab） */
+/**
+ * 表格列的最小面（与 tab 的 `TdListColumn` 结构兼容；本模块不反向依赖具体 tab）。
+ *
+ * 传入数组的**顺序即导出列顺序**（#854：顺序由列状态对象给出）；数组须含**全部列**
+ * （含被用户隐藏 / 窄屏隐藏的列）——导出恒全列，显隐只影响渲染。
+ */
 export interface ExportTableColumn {
   key: string
   label: string
@@ -297,7 +302,7 @@ export interface TableExportOptions<Row> {
   tabLabel: string
   /** 当前交易日 `YYYYMMDD`（文件名用）；null / 空串 = 没有可导出的作用域（按钮禁用） */
   tradingDay: () => string | null
-  /** 导出列 = 当前 tab 的可见列（label 用页面表头中文） */
+  /** 导出列 = 当前 tab 的**全部列**，顺序 = 列状态对象的生效顺序（label 用页面表头中文） */
   columns: () => readonly ExportColumn<Row>[]
   /** 收集当前筛选条件下的**全部行**（列表端点直接用 {@link collectPagedRows} 翻页） */
   collect: (ctx: ExportRunContext) => Promise<readonly Row[]>

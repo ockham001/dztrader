@@ -10,6 +10,7 @@
 import { computed } from 'vue'
 import type { CSSProperties } from 'vue'
 import { useTableColumnWidths } from './dataBrowserColumnWidths'
+import { tableColumnWidthSpec } from './useTableColumnState'
 import type { TdListStoreView } from './tdListStore'
 import type { ColumnWidthKind, TableColumnWidthSpec } from './dataBrowserColumnWidths'
 
@@ -188,14 +189,15 @@ export interface TdListColumn {
   className: string
   kind: ColumnWidthKind
   /**
-   * 该列在窄屏（<768，即 md 档以下）**只在导出里保留**、不在表格中渲染（#848）。
+   * 该列在窄屏（<768，即 md 档以下）**默认不渲染**、只在导出里保留（#848）。
    *
-   * 只声明「从哪一档往下隐藏」，不引入第二套列状态或第二套持久化：渲染实现 = 表头/数据行
-   * 共用 {@link TD_LIST_NARROW_HIDDEN_CLASS} 这个类 + 各 tab 的
-   * `@media (max-width: 767.98px)` 一条 `display: none`；显隐**只影响渲染**——导出层
-   * （`exportColumnsFromTable`）不读本标记，CSV / TSV 始终含全部列（否则同一份数据在不同
-   * 设备导出不同列，比看不到更糟）。#854 把顺序 / 显隐 / 宽度收敛成一个列状态对象时，本标记
-   * 即该列在窄屏档的默认可见性。
+   * 语义是「窄屏档的默认可见性」，与用户的显隐偏好是两层（显隐偏好存在列状态对象的
+   * `visible` 里：#854）：窄屏隐藏**只影响渲染**——导出层（`exportColumnsFromTable`）
+   * 不读本标记，CSV / TSV 始终含全部列（否则同一份数据在不同设备导出不同列，比看不到更糟）。
+   *
+   * 渲染有两代实现：#854 起委托表由 `useTableColumnState` 按 `useBreakpoint` 的 md 档计算
+   * 显隐（不再用 CSS 类）；其余三张表在 #858 接入前仍走 {@link TD_LIST_NARROW_HIDDEN_CLASS}
+   * + 各 tab 的 `@media (max-width: 767.98px)`。两代都从本标记取唯一真相。
    */
   hiddenBelow?: 'md'
 }
@@ -225,7 +227,7 @@ export function tdListNarrowHiddenClass(column: TdListColumn): string {
  * 的 `columnWidthSpec`），两处都是纯映射、不含第二份宽度算法。
  */
 export function tdListColumnWidthSpec(column: TdListColumn): TableColumnWidthSpec {
-  return { id: column.key, label: column.label, kind: column.kind }
+  return tableColumnWidthSpec(column)
 }
 
 /**
@@ -234,6 +236,10 @@ export function tdListColumnWidthSpec(column: TdListColumn): TableColumnWidthSpe
  * 四个列表 tab 的列宽接线**逐字相同**（页面标识 + 列数组 → 共用实现；表头/数据行消费同一份
  * 宽度；数据行按列 key 取 style），差异只有页面标识与列数组本身——因此接线只保留这一份，
  * tab 里不再各写一遍（与 `handleListUpdate` / `useRowSelection` 同一条理由）。
+ *
+ * **#854 起委托表改用 {@link useTableColumnState}**（顺序 / 显隐 / 宽度收敛成一个状态对象，
+ * 一次读写、一处版本号）；本入口仍被成交 / 持仓 / 资金三个 tab 使用，**#858 把三表接入同一
+ * 状态对象后退役**——不要在新代码里接它，也不要给两张表各留一套列状态。
  *
  * 返回值语义：
  * - `columnStyleOf` / `columnWidthOf`：表头单元格的列宽 style 与当前 px 数（`aria-valuenow`）；

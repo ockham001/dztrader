@@ -92,7 +92,7 @@ describe('escapeCsvField / csvText（#740：RFC 4180 + CRLF + Excel BOM）', () 
   })
 })
 
-describe('exportColumnsFromTable（#740：CSV 列 = 当前 tab 的可见列）', () => {
+describe('exportColumnsFromTable（#740 / #854：CSV 列 = 列状态对象的生效顺序，恒为全列）', () => {
   const tableColumns = [
     { key: 'id', label: '编号' },
     { key: 'name', label: '名称' },
@@ -107,7 +107,23 @@ describe('exportColumnsFromTable（#740：CSV 列 = 当前 tab 的可见列）',
     expect(columns.map(column => column.value(ROWS[0]!))).toEqual(['1', 'rb2601'])
   })
 
-  it('可见列缺取值函数 = 编程错误，当场抛错（不静默导出一列空字段）', () => {
+  it('列顺序 = 传入列数组的顺序（生效顺序由列状态对象给出，本函数不自行排序）', () => {
+    const reordered = [
+      { key: 'name', label: '名称' },
+      { key: 'id', label: '编号' },
+    ]
+    const columns = exportColumnsFromTable(reordered, {
+      id: (row: Row) => String(row.id),
+      name: (row: Row) => row.name,
+    })
+    expect(columns.map(column => column.label)).toEqual(['名称', '编号'])
+    // CSV / TSV 表头跟随同一份顺序；隐藏列由调用方照常传入（导出恒全列，不读显隐）
+    const csvHeader = csvText(columns, [ROWS[0]!]).replace(/^\uFEFF/, '').split('\r\n')[0]
+    expect(csvHeader).toBe('名称,编号')
+    expect(tsvText(columns, [ROWS[0]!]).split('\r\n')[0]).toBe('名称\t编号')
+  })
+
+  it('列缺取值函数 = 编程错误，当场抛错（不静默导出一列空字段）', () => {
     expect(() => exportColumnsFromTable(tableColumns, {
       id: (row: Row) => String(row.id),
     })).toThrow('missing export cell for column: name')
