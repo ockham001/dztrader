@@ -568,7 +568,7 @@ dzdp_gm gc                                    # 回收过期批次 / 收敛崩�
 | `exchange_id` | `exchange`（提供商侧名称） | 经**显式双向映射**换成平台注册表值（v1 掘金 `SHSE ↔ SSE`，其余同名）；未登记 / 未映射 fail-closed（跳过 `unsupported_exchange`） |
 | `instrument_name` | `sec_name` | UTF-8 直通 |
 | `product_class` | **行级证券类型码**（`sec_type1` 大类 + `sec_type2` / `sec_type` 细分） | 按行判定（不再取「本次请求的品类」）；映射表见本节下方；判不出的细分跳过 `unsupported_product_class`，不写 `unknown` |
-| `product_id` | —（NULL） | 应用层按《帧契约：instrument》§5.2 重建；`equity` / `etf` / `fund` / `bond` / `cb` / `repo` 六类走正常排除（不重建、写 NULL、不拒行，归 #856） |
+| `product_id` | —（NULL） | 应用层按《帧契约：instrument》§5.2 重建；`equity` / `etf` / `fund` / `bond` / `cb` / `repo` 六类走正常排除（不重建、写 NULL、不拒行；#856 已落地） |
 | `contract_size` | `SymbolContent.multiplier` | 日频趟；缺失 NULL（应用层拒行，不填占位值） |
 | `step_size` | —（NULL） | 平台常量，应用层给新增行填 1.0 |
 | `price_tick` | `SymbolInfo.price_tick` | 静态趟 |
@@ -945,7 +945,7 @@ error: fetch failed | batch_id=199 code="rate_limited" provider_status=1026 deta
 > §8.6（#855 落地）。原始输出不入库（本机 `.cache/` 证据，不进版本控制）；下表是探针转记，
 > 行数是**当日快照**、会随提供商数据变化，不是恒定值——新用例引用本表时必须注明出自本节
 > （#844 / #855）。**#855 已实现**：交易所双向映射、按行品类判定与 `repo` 字典值已落地；
-> `product_id` 正常排除归 #856、跳过统计落库归 #857。
+> `product_id` 正常排除已落地（#856）、跳过统计落库归 #857。
 
 | 事实 | 实测值 |
 |---|---|
@@ -997,8 +997,8 @@ error: fetch failed | batch_id=199 code="rate_limited" provider_status=1026 deta
 **结论（#844 契约据此定稿）**：
 
 - 「证券品类没有合约语义字段（乘数、最小变动价位）」**不成立**——`price_tick` / `multiplier` 对
-  证券行全部有值。真正挡住数据的是三处人为边界：请求品类白名单、交易所白名单、`product_id` 的
-  CTP oracle 要求。
+  证券行全部有值。当时真正挡住数据的是三处人为边界：请求品类白名单、交易所白名单、`product_id`
+  的 CTP oracle 要求（前两者由 #855 解除，第三者由 #856 解除）。
 - 国债逆回购有独立语义，不得按常识把 `sec_type=7` 映射成 `bond`；平台品类字典为此新增 `repo`
   （《帧契约：合约信息》§6）。
 - 判定必须同时用**大类与细分**：同一大类下存在语义不同的细分（股票大类含 B 股、基金大类含

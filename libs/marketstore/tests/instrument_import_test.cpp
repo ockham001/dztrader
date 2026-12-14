@@ -82,6 +82,20 @@ InstrumentRecord make_provider_record(std::string instrument_id) {
     return record;
 }
 
+/// 一条合法的证券提供商行：命名空间后缀与证券场所对应，A 类字段齐全（静态-Only、缺乘数的
+/// 证券行不属 #856 范围，由落库期 A 类校验拒行）。`product_id` 故意给提供商值——证券品类
+/// 不重建，该列必须落 NULL 而不是透传。
+InstrumentRecord make_security_provider_record(std::string instrument_id,
+                                               std::string exchange_id,
+                                               std::string product_class) {
+    InstrumentRecord record = make_provider_record(std::move(instrument_id));
+    record.exchange_id = std::move(exchange_id);
+    record.product_class = std::move(product_class);
+    record.product_id = "PROVIDER_SUPPLIED";
+    record.instrument_name.clear();
+    return record;
+}
+
 /// 契约 instrument §4：`updated_at` 落库形状 `YYYY-MM-DDTHH:MM:SSZ`
 bool looks_like_utc_iso8601(std::string_view text) {
     if (text.size() != 20) {
@@ -961,6 +975,63 @@ TEST_F(InstrumentImportTest, OverwriteModeInsertsMissingRowWithProviderGateway) 
     EXPECT_EQ(text_of("cu2701", "gateway"), kProviderGateway);
     EXPECT_EQ(text_of("cu2701", "product_id"), "cu");
     EXPECT_DOUBLE_EQ(double_of("cu2701", "step_size"), 1.0);
+}
+
+/// 契约 instrument §5.2：证券六类没有 CTP 原生值，走正常排除——不重建、`product_id` 写
+/// NULL、不拒行。落库后按 `instrument_id` 做只读查询能查到这些行（公开读端见
+/// `db_instruments_test.cpp` 的 `QueryInstrumentsFindsImportedSecurityRowWithNullProductId`）。
+TEST_F(InstrumentImportTest, SecurityRowsAreInsertedWithNullProductId) {
+    const std::vector<InstrumentRecord> batch{
+        make_security_provider_record("600000.SSE", "SSE", "equity"),
+        make_security_provider_record("159915.SZSE", "SZSE", "etf"),
+        make_security_provider_record("204001.SSE", "SSE", "repo"),
+    };
+
+    const InstrumentImportSummary summary = apply_rows(batch, InstrumentImportMode::FillGaps);
+
+    ASSERT_EQ(summary.counts.insert, 3);
+    EXPECT_EQ(summary.counts.reject, 0);
+    EXPECT_TRUE(summary.rejects.empty());
+    EXPECT_TRUE(summary.reject_reasons.empty());
+    EXPECT_EQ(count_instruments(), 3);
+
+    // 落库成功且 product_id 为 NULL（不是提供商值，也不是占位串）。
+    for (const InstrumentRecord& row : batch) {
+        EXPECT_TRUE(row_exists(row.instrument_id)) << row.instrument_id;
+        EXPECT_TRUE(column_is_null(row.instrument_id, "product_id")) << row.instrument_id;
+        EXPECT_EQ(text_of(row.instrument_id, "product_class"), row.product_class);
+        EXPECT_EQ(text_of(row.instrument_id, "exchange_id"), row.exchange_id);
+    }
+}
+
+/// 契约 instrument §5.2：正常排除不属于重建失败，不进入拒绝统计；同一批里的重建失败仍按
+/// `product_id_unresolved` 计数——两者在汇总里必须可区分。
+TEST_F(InstrumentImportTest, NormalExclusionIsNotCountedAsRebuildFailure) {
+    InstrumentRecord security = make_security_provider_record("600000.SSE", "SSE", "equity");
+    InstrumentRecord unresolvable = make_provider_record("ZZ!!");  // 期货品类 + 无品种字母
+
+    const std::vector<InstrumentRecord> batch{security, unresolvable};
+    const InstrumentImportSummary summary = apply_rows(batch, InstrumentImportMode::FillGaps);
+
+    ASSERT_EQ(summary.counts.insert, 1);
+    ASSERT_EQ(summary.counts.reject, 1);
+    EXPECT_TRUE(row_exists("600000.SSE"));
+    EXPECT_TRUE(column_is_null("600000.SSE", "product_id"));
+    EXPECT_FALSE(row_exists("ZZ!!"));
+
+    // 唯一的拒绝明细是重建失败那行；正常排除的证券行不出现在拒绝统计里。
+    ASSERT_EQ(summary.rejects.size(), 1u);
+    EXPECT_EQ(summary.rejects[0].instrument_id, "ZZ!!");
+    EXPECT_EQ(summary.rejects[0].code, InstrumentImportRejectCode::ProductIdUnresolved);
+    EXPECT_EQ(find_reject(summary, "600000.SSE"), nullptr);
+    ASSERT_EQ(summary.reject_reasons.size(), 1u);
+    EXPECT_EQ(summary.reject_reasons[0].code, InstrumentImportRejectCode::ProductIdUnresolved);
+    EXPECT_EQ(summary.reject_reasons[0].rows, 1);
+    EXPECT_EQ(reject_rows(summary, InstrumentImportRejectCode::ProductIdUnresolved, "product_id"),
+              1);
+    EXPECT_EQ(summary.counts.insert + summary.counts.fill + summary.counts.unchanged +
+                  summary.counts.reject,
+              static_cast<std::int64_t>(batch.size()));
 }
 
 }  // namespace

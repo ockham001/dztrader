@@ -33,10 +33,12 @@
  *   - DCE / GFEX：`L + "_o"`（含 DCE 组合段 `c2703-MS-C-2080 → c_o`）；
  *   - SHFE / INE：`L + "_o"`（`cu2702C86000 → cu_o`）。
  *
- * `spread` / `unknown` 按契约**显式排除**（提供商不支持套利/组合与 EFP 场外登记，这两类不出现在
- * 第三方导入范围里），返回 `excluded_product_class` 而**不是**失败：它们与「写错规则导致解析
- * 不出」必须可区分。看涨/看跌标记对 CZCE 从标识自身解析（`option_type` 列不参与本函数——契约
- * §5.2 约定的输入只有三元组）；回归里用库内 `option_type` 列做独立交叉核对。
+ * 不参与重建的品类按契约**显式排除**，返回 `excluded_product_class` 而**不是**失败：它们与
+ * 「写错规则导致解析不出」必须可区分。共两类：`spread` / `unknown`（提供商不支持套利/组合与
+ * EFP 场外登记，不出现在第三方导入范围里）与证券六类 `equity` / `etf` / `fund` / `bond` /
+ * `cb` / `repo`（没有 CTP 原生值，「与同合约 CTP 原生值逐字节相同」的正确性判据无从成立，
+ * 正常排除、写 NULL、不拒行）。看涨/看跌标记对 CZCE 从标识自身解析（`option_type` 列不参与
+ * 本函数——契约 §5.2 约定的输入只有三元组）；回归里用库内 `option_type` 列做独立交叉核对。
  */
 #ifndef DZTRADER_MARKETSTORE_PRODUCT_ID_H_
 #define DZTRADER_MARKETSTORE_PRODUCT_ID_H_
@@ -58,11 +60,13 @@ struct ProductIdDerivation {
 /// 失败原因短码（`ProductIdDerivation::reason` 的取值，判定优先级即下列顺序）：
 ///
 /// - `empty_instrument_id`：`instrument_id` 为空；
+/// - `excluded_product_class`：品类按契约不参与重建（`spread` / `unknown` 与证券六类
+///   `equity` / `etf` / `fund` / `bond` / `cb` / `repo`，**正常排除**）；先于交易所判定，
+///   因为「该品类是否存在 CTP 原生值」与交易所无关；
 /// - `unsupported_exchange`：`exchange_id` 未登记或不是国内期货交易所（规则只有国内期货所的
 ///   实测依据；未登记 fail-closed，不猜）；
-/// - `excluded_product_class`：品类按契约不参与重建（`spread` / `unknown`，**正常排除**）；
-/// - `unsupported_product_class`：字典内其它品类（`equity` / `index` 等）——国内期货所上不应
-///   出现，属调用方给错输入；
+/// - `unsupported_product_class`：字典内其它品类（`index` / `forex` / `spot` 等）——国内期货
+///   所上不应出现，属调用方给错输入；
 /// - `unrecognized_instrument_id`：标识形态不在已知编码族内（含未知后缀、缺看涨/看跌标记、
 ///   缺行权价、带命名空间后缀等）。**新编码形态必须显式落在这里**，不得被宽松规则猜成某个
 ///   值——回归失败 + 本短码是补规则的唯一入口。

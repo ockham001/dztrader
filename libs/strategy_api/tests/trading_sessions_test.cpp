@@ -17,12 +17,19 @@
  */
 #include <gtest/gtest.h>
 
+#include <SQLiteCpp/Database.h>
+#include <SQLiteCpp/Statement.h>
+
 #include <dztrader/api.h>
 #include <dztrader/bar/types.h>
 #include <dztrader/bar_strategy/dependencies.h>
 #include <dztrader/core/env.h>
 #include <dztrader/core/path.h>
+#include <dztrader/date_time/date.h>
+#include <dztrader/dbschema/table_schema.h>
 #include <dztrader/error.h>
+#include <dztrader/marketstore/instrument_schema.h>
+#include <dztrader/marketstore/instruments.h>
 #include <dztrader/marketstore/market_db.h>
 
 #include <sqlite3.h>
@@ -86,6 +93,14 @@ protected:
         const int rc = sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr);
         sqlite3_close(raw);
         ASSERT_EQ(rc, SQLITE_OK) << "sql: " << sql;
+    }
+
+    /// 用既有写端表示层写入一条合约行（与生产 `bind_instrument` 同一份校验 / 编码）。
+    void seed_instrument(const ms::InstrumentRecord& record) {
+        SQLite::Database db(market_path_, SQLite::OPEN_READWRITE);
+        SQLite::Statement stmt(db, dztrader::dbschema::build_upsert_sql(ms::instruments_schema()));
+        ASSERT_TRUE(ms::bind_instrument(stmt, record, "dzdp_test")) << record.instrument_id;
+        stmt.exec();
     }
 
     /// C API 查询（句柄固定为本用例的 db_）
@@ -201,6 +216,45 @@ TEST_F(TradingSessionsApiTest, ExchangeOnlyLookupFallsBackToExchangeDefault) {
     DzTradingSessionTable table{};
     ASSERT_EQ(query(nullptr, "SSE", &table), DZ_TRADING_SESSION_LOADED) << dz_errmsg();
     EXPECT_EQ(table.session_count, 2);
+}
+
+/// AC（#856）：证券行（`product_id` 为 NULL）经策略侧「合约元数据 → 交易小节」链路命中
+/// **交易所级默认时段**——不需要为证券品种单独配小节，SSE / SZSE / BSE 的默认种子已内置。
+TEST_F(TradingSessionsApiTest, SecurityRowWithoutProductIdFallsBackToExchangeDefault) {
+    create_market_db();
+    ms::InstrumentRecord record{};
+    record.instrument_id = "600000.SSE";
+    record.exchange_id = "SSE";
+    record.instrument_name = "pudong development bank";
+    record.product_class = "equity";
+    // 证券品类没有 CTP 原生值：导入层正常排除 -> 落库 NULL（不是空串、也不是占位串）。
+    record.product_id.clear();
+    record.contract_size = 1;
+    record.step_size = 1;
+    record.price_tick = 0.01;
+    record.list_date = dztrader::Date{1999, 11, 10}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
+    record.updated_at = 1757923200123;
+    seed_instrument(record);
+
+    // 策略侧第一步：从合约元数据取交易小节查找键（NULL product_id -> 空串 = 跳过品种级）。
+    const deps::MetadataResult metadata = deps::load_archive_metadata(db_, "600000.SSE");
+    ASSERT_EQ(deps::MetadataStatus::Loaded, metadata.status) << metadata.message;
+    EXPECT_TRUE(metadata.spec.product_id.empty());
+    EXPECT_EQ(metadata.spec.exchange_id, "SSE");
+
+    // 第二步：品种级未命中 -> 回退交易所级默认（契约 instrument §5.2 的读端口径）。
+    const deps::SessionTableResult sessions =
+        deps::load_trading_session_table(db_, metadata.spec.product_id, metadata.spec.exchange_id);
+    ASSERT_EQ(deps::SessionTableStatus::Loaded, sessions.status) << sessions.message;
+    ASSERT_EQ(sessions.table.session_count, 2);
+    EXPECT_EQ(sessions.table.sessions[0].begin_sec, 55800);  // 09:30
+    EXPECT_EQ(sessions.table.sessions[0].end_sec, 63000);    // 11:30
+    EXPECT_EQ(sessions.table.sessions[1].begin_sec, 68400);  // 13:00
+    EXPECT_EQ(sessions.table.sessions[1].end_sec, 75600);    // 15:00
+    ASSERT_EQ(sessions.table.auction_count, 1);
+    EXPECT_EQ(sessions.table.auctions[0].begin_sec, 54900);  // 09:15
+    EXPECT_EQ(sessions.table.auctions[0].end_sec, 55500);    // 09:25
 }
 
 // ============================================================

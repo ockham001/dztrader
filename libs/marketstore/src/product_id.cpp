@@ -191,6 +191,16 @@ ProductIdDerivation derived(std::string product_id) noexcept {
     return ProductIdDerivation{.product_id = std::move(product_id), .reason = nullptr};
 }
 
+/// 契约 §5.2：不参与重建的品类，全部属**正常排除**而不是重建失败。
+/// - `spread` / `unknown`：提供商不提供套利/组合与 EFP 场外登记；
+/// - `equity` / `etf` / `fund` / `bond` / `cb` / `repo`：证券品类没有 CTP 原生值（柜台不
+///   提供这类合约），「与同合约 CTP 原生值逐字节相同」的正确性判据无从成立。
+constexpr bool is_excluded_product_class(std::string_view product_class) noexcept {
+    return product_class == "spread" || product_class == "unknown" || product_class == "equity" ||
+           product_class == "etf" || product_class == "fund" || product_class == "bond" ||
+           product_class == "cb" || product_class == "repo";
+}
+
 /// `futures`：月份数字段 → 品种字母；DCE 实测的 `F` 后缀 → `<product>_f`。`F` 后缀只在 DCE
 /// 有数据实证，其它交易所出现 `F` 视为未知形态（fail-closed，不猜）。
 ProductIdDerivation derive_futures(std::string_view tail,
@@ -265,14 +275,16 @@ ProductIdDerivation derive_product_id(std::string_view instrument_id,
     if (instrument_id.empty()) {
         return failed("empty_instrument_id");
     }
+    // 契约 §5.2：不参与重建的品类先于交易所判定——「该品类是否存在 CTP 原生值」与交易所
+    // 无关。证券行来自证券交易所，若先按交易所 fail-closed，会把正常的证券行误落成
+    // 「重建失败」而整批拒掉。
+    if (is_excluded_product_class(product_class)) {
+        return failed("excluded_product_class");
+    }
     const ExchangeInfo* exchange = find_exchange(exchange_id);
     if (exchange == nullptr || !exchange->is_cn_futures) {
         // 规则只有国内期货交易所的实测依据；未登记交易所 fail-closed，不猜。
         return failed("unsupported_exchange");
-    }
-    // 契约 §5.2：spread / unknown 显式排除（正常未解析，不是缺陷）。
-    if (product_class == "spread" || product_class == "unknown") {
-        return failed("excluded_product_class");
     }
     if (product_class != "futures" && product_class != "option" && product_class != "tas") {
         return failed("unsupported_product_class");

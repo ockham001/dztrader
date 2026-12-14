@@ -26,7 +26,8 @@
  * - 写端契约校验 / A-B-C 类编码：复用 `instrument_rejection_reason()` / `bind_instrument()`
  *   （`instruments.h`），本层不另写一套；
  * - `product_id`：复用 `derive_product_id()`（`product_id.h`），失败即拒行
- *   （`product_id_unresolved`）；`spread` / `unknown` 属正常排除，不写 `product_id`、不拒行；
+ *   （`product_id_unresolved`）；不参与重建的品类（`spread` / `unknown` 与证券六类
+ *   `equity` / `etf` / `fund` / `bond` / `cb` / `repo`）属正常排除，不写 `product_id`、不拒行；
  * - 郑商所三位月份规范化：复用 `normalize_czce_instrument_id()`（`czce_instrument_id.h`）。
  *
  * @note `plan_instrument_import()` 与 `apply_instrument_import()` 走**同一个**逐行判定实现，

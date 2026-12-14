@@ -282,6 +282,42 @@ class ExportProductIdOracleTest(unittest.TestCase):
                 self.assertIn("comma or newline", result.stderr)
                 self.assertFalse(out.exists(), "must not write a malformed fixture")
 
+    def test_security_rows_without_ctp_native_values_are_not_exported(self) -> None:
+        # 契约 §5.2：证券六类没有 CTP 原生值（正常排除、不重建）。开发库经第三方导入写入
+        # 证券行后重新导出时若把它们带进 fixture，零不匹配回归会把「没有 oracle 的行」误判
+        # 成重建失败——导出侧必须过滤，且 `--check` 与导出口径一致。
+        securities = [
+            ("600000.SSE", "SSE", "equity", None, None),
+            ("204001.SSE", "SSE", "repo", None, None),
+        ]
+        with_securities = self.tmp / "with_securities.db"
+        create_source_db(with_securities, [*SOURCE_ROWS, *securities])
+
+        result = self.export(db=with_securities)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, _, metadata, _, rows = parse_fixture(self.out)
+        exported_ids = [row[0] for row in rows]
+        self.assertNotIn("600000.SSE", exported_ids)
+        self.assertNotIn("204001.SSE", exported_ids)
+        self.assertEqual(len(rows), len(SOURCE_ROWS))
+        self.assertEqual(metadata["source_rows"], str(len(SOURCE_ROWS)))
+        self.assertNotIn("equity", metadata["class_counts"])
+        self.assertNotIn("repo", metadata["class_counts"])
+        # 过滤是导出与复核的同一口径：同一库上 `--check` 仍判一致。
+        self.assertEqual(self.check(db=with_securities).returncode, 0)
+
+        # 库里只剩证券行时导出空数据表也不是错误（source_rows=0）。
+        only_securities = self.tmp / "only_securities.db"
+        create_source_db(only_securities, securities)
+        only_securities_out = self.tmp / "only_securities.csv"
+        result = self.export(db=only_securities, out=only_securities_out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, _, empty_metadata, header, empty_rows = parse_fixture(only_securities_out)
+        self.assertEqual(header, HEADER)
+        self.assertEqual(empty_rows, [])
+        self.assertEqual(empty_metadata["source_rows"], "0")
+        self.assertEqual(empty_metadata["class_counts"], "")
+
     def test_check_accepts_consistent_fixture(self) -> None:
         exported = self.export()
         self.assertEqual(exported.returncode, 0, exported.stderr)

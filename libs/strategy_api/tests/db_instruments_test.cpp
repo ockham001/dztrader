@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <SQLiteCpp/Database.h>
+
 #include <dztrader/api.h>
 #include <dztrader/db/database.h>
 #include <dztrader/date_time/date.h>
 #include <dztrader/error.h>
+#include <dztrader/marketstore/instrument_import.h>
 #include <dztrader/marketstore/instruments.h>
 #include "td_instrument_query.h"
 #include "td_schema.h"
@@ -363,6 +366,45 @@ TEST_F(DbInstrumentsTest, QueryInstrumentsNullHandleIsInvalidParam) {
     DzResultSet* rs = dz_db_query_instruments(nullptr, "rb2601", nullptr);
     EXPECT_EQ(nullptr, rs);
     EXPECT_EQ(DZ_EC_INVALID_PARAM, dz_errcode());
+}
+
+/// AC（#856）：证券行经第三方导入路径落库（`product_id` 正常排除为 NULL）后，读端仍能按
+/// `instrument_id` 查到该行——契约 instrument §5.2 允许证券行的 `product_id` 为空。
+TEST_F(DbInstrumentsTest, QueryInstrumentsFindsImportedSecurityRowWithNullProductId) {
+    dztrader::marketstore::InstrumentRecord record{};
+    record.instrument_id = "600000.SSE";
+    record.exchange_id = "SSE";
+    record.instrument_name = "pudong development bank";
+    record.product_class = "equity";
+    record.product_id.clear();  // 证券品类正常排除：导入层必须写 NULL
+    record.contract_size = 1;
+    record.step_size = 1;
+    record.price_tick = 0.01;
+    record.list_date = dztrader::Date{1999, 11, 10}.days_since_epoch();
+    record.last_trade_date = dztrader::Date{2026, 12, 31}.days_since_epoch();
+    record.updated_at = 1757923200123;
+    const std::vector<dztrader::marketstore::InstrumentRecord> batch{record};
+
+    {
+        SQLite::Database market(market_db_path_, SQLite::OPEN_READWRITE);
+        const dztrader::marketstore::InstrumentImportSummary summary =
+            dztrader::marketstore::apply_instrument_import(
+                market, batch, dztrader::marketstore::InstrumentImportMode::FillGaps, "dzdp_gm",
+                dztrader::marketstore::instrument_import_today_days());
+        ASSERT_EQ(summary.counts.insert, 1);
+        ASSERT_EQ(summary.counts.reject, 0);
+    }
+
+    DzResultSet* rs = dz_db_query_instruments(db_, "600000.SSE",
+                                              "instrument_id,exchange_id,product_class,product_id");
+    ASSERT_NE(nullptr, rs) << dz_errmsg();
+    ASSERT_TRUE(dz_resultset_next(rs));
+    EXPECT_STREQ("600000.SSE", dz_resultset_get_string(rs, 0));
+    EXPECT_STREQ("SSE", dz_resultset_get_string(rs, 1));
+    EXPECT_STREQ("equity", dz_resultset_get_string(rs, 2));
+    EXPECT_TRUE(dz_resultset_is_null(rs, 3));
+    EXPECT_FALSE(dz_resultset_next(rs));
+    dz_resultset_close(rs);
 }
 
 }  // namespace

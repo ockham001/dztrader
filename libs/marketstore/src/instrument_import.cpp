@@ -594,8 +594,8 @@ RowEvaluation evaluate_row(const InstrumentRecord& staged,
         return evaluation;
     }
 
-    // 3) `product_id` 重建（契约 §5.2）：失败即拒行；`spread` / `unknown` 属正常排除
-    //    （提供商不支持这两类，不写 `product_id`、不拒行）。
+    // 3) `product_id` 重建（契约 §5.2）：失败即拒行；不参与重建的品类属正常排除
+    //    （`spread` / `unknown` 与证券六类，不写 `product_id`、不拒行）。
     const ProductIdDerivation derivation =
         derive_product_id(provider.instrument_id, provider.exchange_id, provider.product_class);
     if (derivation.reason != nullptr) {
