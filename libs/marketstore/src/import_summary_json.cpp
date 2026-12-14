@@ -8,12 +8,21 @@
  */
 #include <dztrader/marketstore/import_summary_json.h>
 
+#include <array>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace dztrader::marketstore {
 
 namespace {
+
+/// `batch.skipped` 的闭合词表（契约 rest §2.12.3）。顺序 = 界面展开顺序；与拒绝词表
+/// （`InstrumentImportRejectCode`）**不共用**——两件事、两套码。
+constexpr std::array<std::string_view, 5> kImportSkipReasonTokens = {
+    "unsupported_exchange",  "virtual_contract",       "unsupported_product_class",
+    "missing_instrument_id", "option_type_unresolved",
+};
 
 /// 聚合拒绝分类的 `code`（+ 可选 `field`）填充：`field` 非空才写键。
 void fill_reject_code_fields(nlohmann::json& target,
@@ -93,6 +102,77 @@ nlohmann::json instrument_import_summary_json(const InstrumentImportSummary& sum
     }
     out["rejects"] = std::move(rejects);
     return out;
+}
+
+// ----------------------------------------------------------------------------
+// 映射期跳过统计（`batch.skipped`；#857）
+// ----------------------------------------------------------------------------
+
+std::span<const std::string_view> import_skip_reason_tokens() {
+    return std::span<const std::string_view>(kImportSkipReasonTokens);
+}
+
+bool is_import_skip_reason_token(std::string_view token) {
+    for (const std::string_view known : kImportSkipReasonTokens) {
+        if (token == known) {
+            return true;
+        }
+    }
+    return false;
+}
+
+nlohmann::json instrument_import_skipped_json(const ImportSkipCounts& counts) {
+    nlohmann::json out = nlohmann::json::object();
+    // 按词表顺序写：JSON 对象语义无序，但字段集合 / 过滤规则必须唯一。
+    for (const std::string_view token : kImportSkipReasonTokens) {
+        const auto found = counts.find(std::string(token));
+        if (found == counts.end() || found->second < 1) {
+            continue;
+        }
+        out[std::string(token)] = found->second;
+    }
+    return out;
+}
+
+ImportSkipCounts parse_instrument_import_skipped(const nlohmann::json& json) {
+    ImportSkipCounts counts;
+    if (!json.is_object()) {
+        return counts;
+    }
+    for (const auto& [token, rows] : json.items()) {
+        if (!is_import_skip_reason_token(token) || !rows.is_number()) {
+            continue;
+        }
+        // 只收整数：浮点计数（哪怕 3.0）不是本契约的形状，丢弃而不是四舍五入。
+        if (!rows.is_number_integer() && !rows.is_number_unsigned()) {
+            continue;
+        }
+        const std::int64_t value = rows.get<std::int64_t>();
+        if (value < 1) {
+            continue;
+        }
+        counts.emplace(token, value);
+    }
+    return counts;
+}
+
+ImportSkipCounts instrument_import_skipped_from_text(std::string_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    nlohmann::json parsed = nlohmann::json::parse(text.begin(), text.end(), nullptr, false);
+    if (parsed.is_discarded()) {
+        return {};
+    }
+    return parse_instrument_import_skipped(parsed);
+}
+
+std::string instrument_import_skipped_text(const ImportSkipCounts& counts) {
+    const nlohmann::json json = instrument_import_skipped_json(counts);
+    if (json.empty()) {
+        return {};
+    }
+    return json.dump();
 }
 
 }  // namespace dztrader::marketstore

@@ -8,15 +8,18 @@
  */
 #include "provider_mapping.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include <dztrader/core/exchange.h>
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/marketstore/import_summary_json.h>
 
 namespace {
 
@@ -378,6 +381,21 @@ TEST(ProviderMappingTest, SkipReasonTokensAreTheClosedContractVocabulary) {
     EXPECT_STREQ(
         dztrader::dp::gm::provider_skip_reason_token(ProviderSkipReason::OptionTypeUnresolved),
         "option_type_unresolved");
+
+    // 词表两处定义（提供商枚举 / 契约序列化）必须一致：枚举新增值而序列化侧漏登记时，
+    // REST 投影与落库会静默过滤该原因（#857）。
+    const std::span<const std::string_view> declared =
+        dztrader::marketstore::import_skip_reason_tokens();
+    const std::vector<ProviderSkipReason> reasons = {
+        ProviderSkipReason::UnsupportedExchange,     ProviderSkipReason::VirtualContract,
+        ProviderSkipReason::UnsupportedProductClass, ProviderSkipReason::MissingInstrumentId,
+        ProviderSkipReason::OptionTypeUnresolved,
+    };
+    for (const ProviderSkipReason reason : reasons) {
+        const std::string_view token = dztrader::dp::gm::provider_skip_reason_token(reason);
+        EXPECT_NE(std::find(declared.begin(), declared.end(), token), declared.end())
+            << "skip reason token missing from contract vocabulary: " << token;
+    }
 }
 
 TEST(ProviderMappingTest, MapsOptionFieldsIncludingCzceCascadeInputs) {

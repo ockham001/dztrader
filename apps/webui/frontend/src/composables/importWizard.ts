@@ -10,7 +10,7 @@
  *    提供中文展示名与说明；未登记 token 原样回显（不猜、不隐藏）。
  */
 import { ApiError, ApiTimeoutError } from '@/api/client'
-import type { ImportBatchStatus, ImportScope } from '@/types/dataImport'
+import type { ImportBatchStatus, ImportScope, ImportSkipCounts } from '@/types/dataImport'
 
 /** 交易所 id → 中文名（id 真相源：`libs/core/include/dztrader/core/exchange.h` 注册表） */
 const EXCHANGE_LABELS: Readonly<Record<string, string>> = {
@@ -141,6 +141,67 @@ const REJECT_REASON_LABELS: Readonly<Record<string, string>> = {
 /** 拒绝原因展示名：未登记 code 原样返回 */
 export function rejectReasonLabel(code: string): string {
   return REJECT_REASON_LABELS[code] ?? code
+}
+
+/**
+ * 映射期跳过原因 → 中文名（契约 rest §2.12.3 的五码**独立固定词表**；#857）。
+ *
+ * 与 `REJECT_REASON_LABELS` **不共用**：跳过 = 映射期未进暂存，拒绝 = 进了暂存但落库被拒，
+ * 两个事实、两个数字、两套词表（契约明确禁止合并呈现）。
+ */
+const SKIP_REASON_LABELS: Readonly<Record<string, string>> = {
+  unsupported_exchange: '交易所未映射',
+  virtual_contract: '虚拟 / 连续合约',
+  unsupported_product_class: '品类无对应字典值',
+  missing_instrument_id: '缺少原生代码',
+  option_type_unresolved: '期权类型判定不出',
+}
+
+/** 跳过原因展示名：未登记 code 原样返回（服务端词表扩展时不会把原因吞成空白） */
+export function skipReasonLabel(code: string): string {
+  return SKIP_REASON_LABELS[code] ?? code
+}
+
+/** 跳过原因的固定展开顺序 = 契约词表顺序（未登记 code 追加在末尾，不丢） */
+const SKIP_REASON_ORDER: readonly string[] = [
+  'unsupported_exchange',
+  'virtual_contract',
+  'unsupported_product_class',
+  'missing_instrument_id',
+  'option_type_unresolved',
+]
+
+/** 一条跳过原因（界面展开的一行） */
+export interface SkipReasonEntry {
+  code: string
+  label: string
+  rows: number
+}
+
+/**
+ * 跳过统计 → 按固定词表顺序展开的 `{code,label,rows}` 列表（只收行数 ≥ 1 的项）。
+ *
+ * 顺序不依赖服务端 JSON 的键序（JSON 对象语义无序）；未登记 code 追加在末尾而不是被过滤，
+ * 避免「服务端新增原因、界面看起来什么都没有」。
+ */
+export function skipReasonEntries(counts: ImportSkipCounts | null | undefined): SkipReasonEntry[] {
+  if (counts === null || counts === undefined) return []
+  const entries: SkipReasonEntry[] = []
+  const append = (code: string): void => {
+    const rows = counts[code]
+    if (typeof rows !== 'number' || !Number.isInteger(rows) || rows < 1) return
+    entries.push({ code, label: skipReasonLabel(code), rows })
+  }
+  for (const code of SKIP_REASON_ORDER) append(code)
+  for (const code of Object.keys(counts)) {
+    if (!SKIP_REASON_ORDER.includes(code)) append(code)
+  }
+  return entries
+}
+
+/** 跳过总行数（0 = 没有跳过；与 `batch.skipped` 省略键同义） */
+export function skipRowTotal(counts: ImportSkipCounts | null | undefined): number {
+  return skipReasonEntries(counts).reduce((total, entry) => total + entry.rows, 0)
 }
 
 /** 批次状态 → 中文名（状态机见契约 §2.12.3） */

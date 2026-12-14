@@ -231,7 +231,7 @@ void bind_staging_row(Statement& statement,
 }
 
 /// 批次头一行：SELECT 列序固定（batch_id, provider, status, mode, request_json, summary_json,
-/// failure_json, created_at, updated_at, committed_at），单条读与列表查询共用本映射
+/// failure_json, created_at, updated_at, committed_at, skipped_json），单条读与列表查询共用本映射
 /// （列名/列序只在 SELECT 语句里写一次，映射只有这一份）。
 ImportBatchRow read_batch_row(Statement& statement) {
     ImportBatchRow row;
@@ -245,6 +245,7 @@ ImportBatchRow read_batch_row(Statement& statement) {
     row.created_at = statement.column_text(7);
     row.updated_at = statement.column_text(8);
     row.committed_at = statement.column_text(9);
+    row.skipped_json = statement.column_text(10);
     return row;
 }
 
@@ -313,6 +314,12 @@ StagingStore StagingStore::open(const std::filesystem::path& platform_db_path) {
         marketstore::instrument_import_batch_schema(),
         marketstore::instrument_import_staging_schema()};
     exec_sql(store.db_, dztrader::dbschema::build_schema_ddl(tables));
+    // `CREATE TABLE IF NOT EXISTS` 不会给已存在的旧库加列：批次头的新列（#857 的
+    // skipped_json）按声明机械迁移（规则只有一份，在存储层）。
+    const std::string migration = marketstore::migrate_import_batch_schema(store.db_);
+    if (!migration.empty()) {
+        throw std::runtime_error(migration);
+    }
     marketstore::assert_import_staging_schema(store.db_);
     return store;
 }
@@ -340,7 +347,7 @@ std::int64_t StagingStore::create_batch(std::string_view provider,
 std::optional<ImportBatchRow> StagingStore::load_batch(std::int64_t batch_id) const {
     const std::string sql = std::format(
         "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at FROM {} WHERE {} = ?",
+        "created_at, updated_at, committed_at, skipped_json FROM {} WHERE {} = ?",
         kImportBatchTable, kImportBatchIdColumn);
     Statement statement(db_, sql);
     if (sqlite3_bind_int64(statement.handle(), 1, batch_id) != SQLITE_OK) {
@@ -385,15 +392,18 @@ void StagingStore::replace_staging_rows(std::int64_t batch_id,
     }
 }
 
-void StagingStore::mark_ready(std::int64_t batch_id) {
+void StagingStore::mark_ready(std::int64_t batch_id, std::string_view skipped_json) {
     const std::string timestamp = utc_now_iso8601();
-    const std::string sql =
-        std::format("UPDATE {} SET status = ?, failure_json = NULL, updated_at = ? WHERE {} = ?",
-                    kImportBatchTable, kImportBatchIdColumn);
+    const std::string sql = std::format(
+        "UPDATE {} SET status = ?, failure_json = NULL, skipped_json = ?, updated_at = ? "
+        "WHERE {} = ?",
+        kImportBatchTable, kImportBatchIdColumn);
     Statement statement(db_, sql);
     statement.bind_text_or_null(1, marketstore::kImportBatchStatusReady);
-    statement.bind_text_or_null(2, timestamp);
-    if (sqlite3_bind_int64(statement.handle(), 3, batch_id) != SQLITE_OK) {
+    // 空串 → NULL：无跳过不是 `{}`（契约 rest §2.12.3 要求省略该键）。
+    statement.bind_text_or_null(2, skipped_json);
+    statement.bind_text_or_null(3, timestamp);
+    if (sqlite3_bind_int64(statement.handle(), 4, batch_id) != SQLITE_OK) {
         throw std::runtime_error("staging bind failed | column=\"batch_id\"");
     }
     statement.execute_done();
@@ -479,6 +489,12 @@ std::optional<StagingStore> StagingStore::open_existing(
                 std::format("staging platform db table missing | path=\"{}\" table=\"{}\"",
                             platform_db_path.string(), table));
         }
+    }
+    // 旧库缺批次头新列（#857 skipped_json）时按声明机械迁移：否则 commit / gc 的批次读取
+    // 会落到「no such column」。
+    const std::string migration = marketstore::migrate_import_batch_schema(store.db_);
+    if (!migration.empty()) {
+        throw std::runtime_error(migration);
     }
     marketstore::assert_import_staging_schema(store.db_);
     return store;
@@ -674,7 +690,8 @@ std::vector<ImportBatchRow> StagingStore::list_batches_updated_before(
     // 时间列是 UTC ISO8601 文本（定长）⇒ updated_at < cutoff 的字典序即时间序
     const std::string sql = std::format(
         "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at FROM {} WHERE status = ? AND updated_at < ? "
+        "created_at, updated_at, committed_at, skipped_json FROM {} WHERE status = ? AND "
+        "updated_at < ? "
         "ORDER BY {} ASC",
         kImportBatchTable, kImportBatchIdColumn);
     Statement statement(db_, sql);

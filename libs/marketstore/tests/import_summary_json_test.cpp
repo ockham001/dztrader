@@ -195,5 +195,94 @@ TEST(ImportSummaryJsonTest, ModeTokenRoundTripsWithForwardToken) {
     }
 }
 
+// ============================================================================
+// 4. 跳过统计（`batch.skipped`；#857）：字段集合 / 省略规则 / 原因码词表
+//
+// 口径来自契约 rest §2.12.3：`batch.skipped` 是 `{原因码: 行数}`，只列实际发生的原因
+// （行数 ≥ 1）；**无跳过 = 省略该键**（不写 `{}` / `null`）；原因码是独立固定词表（与拒绝
+// 词表不共用），词表闭合、不得写入兜底 token。本组用例只测纯序列化 / 解析，不碰数据库。
+// ============================================================================
+
+TEST(ImportSummaryJsonTest, SkipVocabularyHasExactlyTheFiveContractCodes) {
+    // 词表就是契约原文的五个原因码（顺序 = 界面展开的固定顺序，便于稳定呈现）。
+    const std::span<const std::string_view> tokens = import_skip_reason_tokens();
+    ASSERT_EQ(tokens.size(), 5U);
+    EXPECT_EQ(tokens[0], "unsupported_exchange");
+    EXPECT_EQ(tokens[1], "virtual_contract");
+    EXPECT_EQ(tokens[2], "unsupported_product_class");
+    EXPECT_EQ(tokens[3], "missing_instrument_id");
+    EXPECT_EQ(tokens[4], "option_type_unresolved");
+    // 每个词表项都能被判定为合法原因码；词表外 token（含旧实现的 `unmapped` 兜底）一律不合法。
+    for (const std::string_view token : tokens) {
+        EXPECT_TRUE(is_import_skip_reason_token(token)) << "token=" << token;
+    }
+    EXPECT_FALSE(is_import_skip_reason_token("unmapped"));
+    EXPECT_FALSE(is_import_skip_reason_token(""));
+}
+
+TEST(ImportSummaryJsonTest, SkippedStatsSerializeOnlyKnownReasonsWithPositiveRows) {
+    // 输入是 CLI `FetchCounts::skipped` 的同型映射（reason token → 行数）。序列化只保留
+    // 词表内、行数 ≥ 1 的项：0 行 / 负行数 / 词表外 token 都不得出现在 `batch.skipped` 里。
+    const ImportSkipCounts counts = {
+        {"virtual_contract", 659},
+        {"unsupported_exchange", 3},
+        {"unsupported_product_class", 0},
+        {"missing_instrument_id", -2},
+        {"unmapped", 17},
+    };
+    const nlohmann::json json = instrument_import_skipped_json(counts);
+    ASSERT_TRUE(json.is_object());
+    ASSERT_EQ(json.size(), 2U);
+    EXPECT_EQ(json.at("virtual_contract").get<std::int64_t>(), 659);
+    EXPECT_EQ(json.at("unsupported_exchange").get<std::int64_t>(), 3);
+    EXPECT_FALSE(json.contains("unsupported_product_class"));
+    EXPECT_FALSE(json.contains("missing_instrument_id"));
+    EXPECT_FALSE(json.contains("unmapped"));
+}
+
+TEST(ImportSummaryJsonTest, EmptySkippedStatsSerializeEmptyObjectForKeyOmission) {
+    // 「无跳过时省略该键」的唯一判据：空对象。调用方（REST 投影 / CLI stdout）据此决定
+    // 不写 `skipped` 键——不得输出 `{}` 或 `null` 冒充「有跳过统计」。
+    EXPECT_TRUE(instrument_import_skipped_json({}).is_object());
+    EXPECT_TRUE(instrument_import_skipped_json({}).empty());
+
+    // 全是无效项（0 行 / 词表外）同样 = 无跳过，不得产出非空对象。
+    const ImportSkipCounts invalid = {{"virtual_contract", 0}, {"unmapped", 5}};
+    EXPECT_TRUE(instrument_import_skipped_json(invalid).empty());
+}
+
+TEST(ImportSummaryJsonTest, ParseSkippedStatsKeepsClosedVocabularyAndDropsInvalidRows) {
+    // 解析入口同时服务 CLI stdout 与库列文本：词表外键 / 非整数 / 非正行数一律丢弃，
+    // 不猜测、不映射成兜底码（契约：词表闭合）。
+    const nlohmann::json input = {
+        {"virtual_contract", 659}, {"unsupported_exchange", "3"},  {"unsupported_product_class", 0},
+        {"unmapped", 4},           {"missing_instrument_id", 2.5}, {"option_type_unresolved", 7},
+    };
+    const ImportSkipCounts parsed = parse_instrument_import_skipped(input);
+    EXPECT_EQ(parsed.size(), 2U);
+    EXPECT_EQ(parsed.at("virtual_contract"), 659);
+    EXPECT_EQ(parsed.at("option_type_unresolved"), 7);
+    EXPECT_EQ(parsed.count("unmapped"), 0U);
+
+    // 非对象输入（数组 / 标量 / null）不是跳过统计，按无跳过处理。
+    EXPECT_TRUE(parse_instrument_import_skipped(nlohmann::json::array()).empty());
+    EXPECT_TRUE(parse_instrument_import_skipped(nlohmann::json(nullptr)).empty());
+}
+
+TEST(ImportSummaryJsonTest, SkippedStatsTextRoundTripsAndEmptyTextMeansNoSkips) {
+    // 落库列（`skipped_json`）的文本形态：无跳过 = 空串（列写 NULL），有跳过 = JSON 对象文本。
+    const ImportSkipCounts counts = {{"virtual_contract", 659}, {"unsupported_exchange", 3}};
+    const std::string text = instrument_import_skipped_text(counts);
+    ASSERT_FALSE(text.empty());
+    const ImportSkipCounts parsed = instrument_import_skipped_from_text(text);
+    EXPECT_EQ(parsed, counts);
+
+    EXPECT_EQ(instrument_import_skipped_text({}), "");
+    EXPECT_TRUE(instrument_import_skipped_from_text("").empty());
+    // 库里只有脏文本（损坏 / 非对象 / 词表外）时按无跳过处理，不把垃圾投影进 REST。
+    EXPECT_TRUE(instrument_import_skipped_from_text("not json").empty());
+    EXPECT_TRUE(instrument_import_skipped_from_text(R"({"unmapped": 3})").empty());
+}
+
 }  // namespace
 }  // namespace dztrader::marketstore

@@ -19,6 +19,7 @@
 
 #include <dztrader/core/path.h>
 #include <dztrader/marketstore/import_batch_state.h>
+#include <dztrader/marketstore/import_summary_json.h>
 #include <dztrader/platform/data_provider_config.h>
 
 #include "fetch_options.h"
@@ -199,14 +200,6 @@ private:
         array.push_back(std::string(fetch_product_class_token(product_class)));
     }
     return array;
-}
-
-[[nodiscard]] nlohmann::json skipped_json(const FetchCounts& counts) {
-    nlohmann::json skipped = nlohmann::json::object();
-    for (const auto& [reason, rows] : counts.skipped) {
-        skipped[reason] = rows;
-    }
-    return skipped;
 }
 
 /// 失败分类写进批次头（`failure_json`；契约 rest §2.12.3 的 shape），并打 stderr 诊断。
@@ -453,7 +446,8 @@ int run_fetch(const std::vector<std::string_view>& args) {
         }
         counts.staged_rows = static_cast<std::int64_t>(records.size());
         store->replace_staging_rows(batch_id, records);
-        store->mark_ready(batch_id);
+        // 跳过统计与 status=ready 同一条 UPDATE 落库（#857）：批次一可读，统计就在行上。
+        store->mark_ready(batch_id, marketstore::instrument_import_skipped_text(counts.skipped));
         const std::int64_t staged = store->count_staging_rows(batch_id);
         if (staged != counts.staged_rows) {
             throw std::runtime_error(
@@ -484,7 +478,13 @@ int run_fetch(const std::vector<std::string_view>& args) {
         output["provider_rows"] = nlohmann::json{{"static", counts.static_rows},
                                                  {"daily", counts.daily_rows},
                                                  {"merged", counts.merged_rows}};
-        output["skipped"] = skipped_json(counts);
+        // 无跳过时**省略该键**（不写 `{}`）：与契约 rest §2.12.3 的 `batch.skipped` 省略规则
+        // 同源，消费方（dzweb 成功路径）据此把「没有跳过」与「跳过统计为空对象」区分开。
+        const nlohmann::json skipped_json =
+            marketstore::instrument_import_skipped_json(counts.skipped);
+        if (!skipped_json.empty()) {
+            output["skipped"] = skipped_json;
+        }
         output["elapsed_ms"] = elapsed_ms;
         std::printf("%s\n", output.dump().c_str());
         std::fflush(stdout);

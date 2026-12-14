@@ -92,6 +92,7 @@ describe('dataImportApi 导入批次端点（契约 rest §2.12.2–§2.12.5）'
         updated_at: '',
         summary: null,
         failure: null,
+        skipped: { virtual_contract: 659 },
       },
       preview: {
         insert: 1,
@@ -111,6 +112,8 @@ describe('dataImportApi 导入批次端点（契约 rest §2.12.2–§2.12.5）'
     expect(fetchMock.mock.calls[0][0]).toBe('/api/data-import/batches/7')
     expect(result.preview?.market_version).toBe('mv-1')
     expect(result.preview?.reject_reasons[0].code).toBe('field_invalid')
+    // 映射期跳过统计是 batch 级字段（契约 §2.12.3），按原样透传给界面
+    expect(result.batch.skipped).toEqual({ virtual_contract: 659 })
   })
 
   it('commitBatch 打 POST …/commit，body 必带 market_version（契约 §2.12.4）', async () => {

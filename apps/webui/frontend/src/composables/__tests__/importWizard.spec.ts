@@ -21,6 +21,9 @@ import {
   rejectReasonLabel,
   scopeDescription,
   scopeKindLabel,
+  skipReasonEntries,
+  skipReasonLabel,
+  skipRowTotal,
 } from '../importWizard'
 
 // 导入向导的纯逻辑（#823 / 契约 rest §2.12）：标签映射、范围/日期校验、失败语义分类。
@@ -53,6 +56,42 @@ describe('importWizard 展示标签', () => {
     expect(rejectReasonLabel('field_invalid')).toBe('字段非法或缺失')
     expect(rejectReasonLabel('underlying_unresolved')).toBe('期权标的无法判定')
     expect(rejectReasonLabel('new_code')).toBe('new_code')
+  })
+
+  it('跳过原因有独立词表（与拒绝原因不共用），未登记 code 原样返回', () => {
+    // 契约 rest §2.12.3：跳过五码独立固定词表，不得与 reject_reasons 混用。
+    expect(skipReasonLabel('unsupported_exchange')).toBe('交易所未映射')
+    expect(skipReasonLabel('virtual_contract')).toBe('虚拟 / 连续合约')
+    expect(skipReasonLabel('unsupported_product_class')).toBe('品类无对应字典值')
+    expect(skipReasonLabel('missing_instrument_id')).toBe('缺少原生代码')
+    expect(skipReasonLabel('option_type_unresolved')).toBe('期权类型判定不出')
+    // 未登记 code 原样返回（服务端扩展词表时不把原因吞成空白）
+    expect(skipReasonLabel('new_skip_code')).toBe('new_skip_code')
+    // 拒绝词表的码不会被跳过词表误译（两套码不共用）
+    expect(skipReasonLabel('field_invalid')).toBe('field_invalid')
+  })
+
+  it('跳过统计按固定词表顺序展开，0 / 非法行数不展示、未登记码追加在末尾', () => {
+    const entries = skipReasonEntries({
+      missing_instrument_id: 2,
+      virtual_contract: 659,
+      unsupported_exchange: 0,
+      unmapped: 5,
+    })
+    // 顺序 = 契约词表顺序（不是 JSON 键序）；0 行项不展示；未登记码追加在末尾
+    expect(entries.map(entry => entry.code))
+      .toEqual(['virtual_contract', 'missing_instrument_id', 'unmapped'])
+    expect(entries[0]).toEqual({ code: 'virtual_contract', label: '虚拟 / 连续合约', rows: 659 })
+    // 边界：1 行跳过也必须可见（0 行才是「没有跳过」）
+    const single = skipReasonEntries({ virtual_contract: 1 })
+    expect(single).toHaveLength(1)
+    expect(single[0].rows).toBe(1)
+    expect(skipRowTotal({ virtual_contract: 1 })).toBe(1)
+    // 总计只算真正发生的行数
+    expect(skipRowTotal({ virtual_contract: 659, missing_instrument_id: 2 })).toBe(661)
+    expect(skipRowTotal(null)).toBe(0)
+    expect(skipRowTotal(undefined)).toBe(0)
+    expect(skipReasonEntries(null)).toEqual([])
   })
 
   it('禁用品类的文本就是服务端原因（前端不硬编码会变假的说明）', () => {

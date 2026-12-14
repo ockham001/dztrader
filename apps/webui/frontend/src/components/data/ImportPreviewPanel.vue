@@ -13,14 +13,26 @@
  * - `rejects` 只有前 100 条，超出看分类计数（不得把它当全量明细）。
  */
 import { computed } from 'vue'
-import { formatTimestamp, rejectReasonLabel } from '@/composables/importWizard'
-import type { ImportPreview } from '@/types/dataImport'
+import {
+  formatTimestamp,
+  rejectReasonLabel,
+  skipReasonEntries,
+  skipRowTotal,
+} from '@/composables/importWizard'
+import type { ImportPreview, ImportSkipCounts } from '@/types/dataImport'
 
 const props = defineProps<{
   /** 服务端重算的预览（每次读取详情都会更新） */
   preview: ImportPreview
   /** 导入模式 token：决定 `fill` 的口径文案（`fill_gaps` / `overwrite`） */
   mode: string
+  /**
+   * 映射期跳过统计（批次头的 `batch.skipped`；缺省 = 没有跳过）。
+   *
+   * 它是**与四类计数并列的另一件事**：跳过 = 映射期未进暂存，不占 preview 的 insert / fill /
+   * unchanged / reject；两者不得合并成一个数字（契约 rest §2.12.3）。
+   */
+  skipped?: ImportSkipCounts | null
 }>()
 
 /** 四类计数：顺序与契约 §2.12.3 的叙述顺序一致（新增 / 可补 / 无变化 / 拒绝） */
@@ -55,6 +67,24 @@ const counts = computed(() => [
 
 /** 拒绝行数 > 0 时用警示色，0 时保持中性（0 不是问题，不该用红色制造错觉） */
 const hasRejects = computed(() => props.preview.reject > 0)
+
+/** 跳过原因（按契约词表顺序展开；无跳过 = 空数组） */
+const skipEntries = computed(() => skipReasonEntries(props.skipped))
+const skippedTotal = computed(() => skipRowTotal(props.skipped))
+
+/**
+ * 本次预览涉及的暂存行数（四类计数之和）。0 = 暂存为空——本票核心验收点：必须说清是
+ * **跳过导致**还是**提供商没有数据**，不得两种都写成「无数据」（契约 §2.12.3）。
+ */
+const previewedRows = computed(
+  () => props.preview.insert + props.preview.fill + props.preview.unchanged + props.preview.reject,
+)
+const zeroRowsNote = computed(() => {
+  if (previewedRows.value !== 0) return ''
+  return skippedTotal.value > 0
+    ? `本次预览 0 行：有 ${skippedTotal.value} 行在映射期被跳过（见下方「跳过原因」）——跳过导致，不是提供商没有数据。`
+    : '本次预览 0 行：提供商在该请求范围内确实没有返回数据（没有发生跳过）。'
+})
 </script>
 
 <template>
@@ -77,6 +107,13 @@ const hasRejects = computed(() => props.preview.reject > 0)
       </li>
     </ul>
 
+    <p
+      v-if="zeroRowsNote"
+      class="import-preview__zero"
+      role="note"
+      data-test="import-preview-zero-reason"
+    >{{ zeroRowsNote }}</p>
+
     <div class="import-preview__breakdown">
       <section class="import-preview__block" data-test="import-preview-fill-fields">
         <h3 class="import-preview__block-title">可补字段</h3>
@@ -94,6 +131,30 @@ const hasRejects = computed(() => props.preview.reject > 0)
             <span class="import-preview__rows-count">{{ field.rows }} 行</span>
           </li>
         </ul>
+      </section>
+
+      <section class="import-preview__block" data-test="import-preview-skipped">
+        <h3 class="import-preview__block-title" data-test="import-preview-skipped-title">
+          跳过 {{ skippedTotal }} 行（映射期未进暂存）
+        </h3>
+        <p v-if="skipEntries.length === 0" class="import-preview__empty">
+          没有跳过行（提供商这批数据没有在映射期被剔除的行）。
+        </p>
+        <ul v-else class="import-preview__rows">
+          <li
+            v-for="entry in skipEntries"
+            :key="entry.code"
+            class="import-preview__row"
+            :data-test="`import-preview-skip-${entry.code}`"
+          >
+            <span class="import-preview__reason-label">{{ entry.label }}</span>
+            <code class="import-preview__field">{{ entry.code }}</code>
+            <span class="import-preview__rows-count">{{ entry.rows }} 行</span>
+          </li>
+        </ul>
+        <p class="import-preview__hint">
+          跳过与拒绝是两件事：跳过的行没有进入暂存，不占上面的四类计数；拒绝的行进了暂存但落库被拒。
+        </p>
       </section>
 
       <section class="import-preview__block" data-test="import-preview-reject-reasons">
@@ -221,10 +282,11 @@ const hasRejects = computed(() => props.preview.reject > 0)
   line-height: var(--body-xs-line-height);
 }
 
-/* 明细区：两列并排（可补字段 / 拒绝原因），窄屏由媒体查询折成一列 */
+/* 明细区：宽屏三列并排（可补字段 / 跳过原因 / 拒绝原因），中等宽度自动折行，
+   窄屏由媒体查询压成一列 */
 .import-preview__breakdown {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
   gap: var(--spacer-16);
   margin-top: var(--spacer-16);
 }
@@ -319,6 +381,18 @@ const hasRejects = computed(() => props.preview.reject > 0)
   color: var(--text-secondary);
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
+}
+
+/* 0 行批次的成因说明：跳过导致 vs 提供商无数据，必须显眼但不用告警色（0 行不是失败） */
+.import-preview__zero {
+  margin: var(--spacer-12) 0 0;
+  padding: var(--spacer-12) var(--spacer-16);
+  background: var(--bg-base-secondary);
+  border: 1px solid var(--border-neutral-l1);
+  border-radius: var(--radius-8);
+  color: var(--text-default);
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
 }
 
 .import-preview__hint,

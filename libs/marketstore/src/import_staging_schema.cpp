@@ -2,11 +2,12 @@
  * @file import_staging_schema.cpp
  * @brief `platform.db` 导入批次头 / 暂存行两表声明与启动断言的实现（#818）
  *
- * 语义源与纪律见 `import_staging_schema.h`。本文件只做三件事：
+ * 语义源与纪律见 `import_staging_schema.h`。本文件只做四件事：
  * 1. 批次头表的纯数据声明（契约 rest §2.12.3 的 batch 形状）；
- * 2. 暂存行表声明——`instrument_import_staging_schema()` 从 `instruments_schema()` **逐列机械
+ * 2. 旧库的批次头列迁移（`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列；#857）；
+ * 3. 暂存行表声明——`instrument_import_staging_schema()` 从 `instruments_schema()` **逐列机械
  *    派生**（列名/类型/列序完全一致，仅放宽非主键列的 NOT NULL 与 DEFAULT）；
- * 3. 启动断言：派生一致性 + 物理库逐列比对，不一致时明确失败。
+ * 4. 启动断言：派生一致性 + 物理库逐列比对，不一致时明确失败。
  */
 #include <dztrader/marketstore/import_staging_schema.h>
 
@@ -49,6 +50,9 @@ constexpr ColumnSchema kImportBatchColumns[] = {
     {"created_at", ColumnType::Text, true, false, ""},
     {"updated_at", ColumnType::Text, true, false, ""},
     {"committed_at", ColumnType::Text, false, false, ""},
+    // #857：映射期跳过统计（契约 rest §2.12.3 的 `batch.skipped`）。追加在末尾，使
+    // 「旧库 ALTER TABLE 加列」与「新库按声明建表」的物理列序一致（迁移无重排）。
+    {"skipped_json", ColumnType::Text, false, false, ""},
 };
 
 constexpr TableSchema kImportBatch = {
@@ -191,6 +195,54 @@ std::string column_mismatch(std::string_view table,
 }  // namespace
 
 const dbschema::TableSchema& instrument_import_batch_schema() { return kImportBatch; }
+
+std::string migrate_import_batch_schema(sqlite3* platform_db) {
+    if (platform_db == nullptr) {
+        return std::format("import batch migration failed | table={} detail=\"null connection\"",
+                           kImportBatchTable);
+    }
+    const std::optional<std::vector<ActualColumn>> actual =
+        read_actual_columns(platform_db, kImportBatchTable);
+    if (!actual.has_value()) {
+        // 三个生产调用点都在建表 DDL 之后调本函数；这里读不到表 = 建表失败 / 连接不可用。
+        // 静默 no-op 会让后续批次读写落到「no such column」，因此明确失败。
+        return std::format(
+            "import batch migration failed | table={} detail=\"table missing or unreadable\"",
+            kImportBatchTable);
+    }
+    // 迁移只按缺列判定，不比对类型 / 列序：批次头没有启动期形态断言（暂存表才有
+    // `find_import_staging_schema_mismatch`），类型漂移不在这里兜底。
+    for (const ColumnSchema& column : instrument_import_batch_schema().columns) {
+        bool present = false;
+        for (const ActualColumn& existing : *actual) {
+            if (existing.name == column.name) {
+                present = true;
+                break;
+            }
+        }
+        if (present) {
+            continue;
+        }
+        if (column.not_null) {
+            return std::format(
+                "import batch migration failed | table={} column=\"{}\" "
+                "detail=\"missing required column cannot be added by alter table\"",
+                kImportBatchTable, column.name);
+        }
+        const std::string sql = std::format("ALTER TABLE {} ADD COLUMN {} {};", kImportBatchTable,
+                                            column.name, column_type_text(column.type));
+        char* error = nullptr;
+        const int rc = sqlite3_exec(platform_db, sql.c_str(), nullptr, nullptr, &error);
+        if (rc != SQLITE_OK) {
+            const std::string detail = error != nullptr ? error : sqlite3_errmsg(platform_db);
+            sqlite3_free(error);
+            return std::format(
+                "import batch migration failed | table={} column=\"{}\" detail=\"{}\"",
+                kImportBatchTable, column.name, detail);
+        }
+    }
+    return {};
+}
 
 const dbschema::TableSchema& instrument_import_staging_schema() { return staging_storage().table; }
 

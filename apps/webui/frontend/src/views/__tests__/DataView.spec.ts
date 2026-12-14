@@ -1431,10 +1431,30 @@ describe('DataView（#852 导入结果常驻行）', () => {
     const wrapper = await mountLoadedView()
 
     const text = wrapper.get('[data-test="data-import-result"]').text()
+    // 0 行批次必须说明原因（#857 / 契约 §2.12.3）：没有跳过 = 提供商没有返回数据。
     expect(text).toBe(
-      '导入已完成（批次 #9）：新增 0 行 / 可补 0 行 / 无变化 0 行 / 拒绝 0 行。明细见消息中心通知。',
+      '导入已完成（批次 #9）：新增 0 行 / 可补 0 行 / 无变化 0 行 / 拒绝 0 行。'
+        + '本次请求范围内 0 行可导入：提供商没有返回数据（没有发生跳过）。'
+        + '明细见消息中心通知。',
     )
-    expect(text).not.toContain('提供商')
+    expect(text).not.toContain('提供商 掘金')
+    wrapper.unmount()
+  })
+
+  it('批次 0 行且发生跳过：结果行说「跳过导致」并列出原因，不是提供商没有数据', async () => {
+    // #857 核心验收点：0 行批次不能只说「没有数据」——跳过 N 行与拒绝 M 行分开呈现。
+    useDataImportStore().recordCommitted({
+      batchId: 11,
+      providerName: '掘金量化',
+      summary: { insert: 0, fill: 0, unchanged: 0, reject: 0 },
+      skipped: { virtual_contract: 659, unsupported_exchange: 3 },
+    })
+    const wrapper = await mountLoadedView()
+
+    const text = wrapper.get('[data-test="data-import-result"]').text()
+    expect(text).toContain('拒绝 0 行')
+    expect(text).toContain('跳过 662 行（交易所未映射 3 行 / 虚拟 / 连续合约 659 行）')
+    expect(text).toContain('跳过导致，不是提供商没有数据')
     wrapper.unmount()
   })
 })

@@ -479,6 +479,54 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     wrapper.unmount()
   })
 
+  it('批次带跳过统计：预览 0 行时说明跳过导致，结果快照带跳过数量与原因', async () => {
+    // #857：跳过与拒绝分开；0 行批次必须能看出是跳过导致而不是提供商没有数据。
+    const zeroPreview: ImportPreview = {
+      insert: 0,
+      fill: 0,
+      unchanged: 0,
+      reject: 0,
+      fill_fields: [],
+      reject_reasons: [],
+      rejects: [],
+      market_version: 'mv-1',
+      computed_at: '2026-12-13T08:00:00Z',
+    }
+    vi.mocked(dataImportApi.getBatch).mockResolvedValue({
+      batch: batchHeader({ skipped: { virtual_contract: 659 } }),
+      preview: zeroPreview,
+    })
+    vi.mocked(dataImportApi.commitBatch).mockResolvedValue({
+      batch_id: 7,
+      status: 'committed',
+      summary: { insert: 0, fill: 0, unchanged: 0, reject: 0 },
+      committed_at: '2026-12-13T08:02:00Z',
+    })
+    const wrapper = await mountWizard()
+    await reachPreview(wrapper)
+
+    // 预览面板：跳过原因独立成块，0 行原因说「跳过导致」
+    expect(wrapper.get('[data-test="import-preview-skipped"]').text())
+      .toContain('虚拟 / 连续合约')
+    expect(wrapper.get('[data-test="import-preview-zero-reason"]').text())
+      .toContain('跳过导致')
+
+    await wrapper.get('[data-test="import-submit"]').trigger('click')
+    await settle()
+
+    // 结果快照把批次头的 skipped 带到 /data 结果行（提交响应本身没有该字段）
+    const importStore = useDataImportStore()
+    expect(importStore.lastCommitted).toEqual({
+      batchId: 7,
+      providerName: '掘金量化',
+      summary: { insert: 0, fill: 0, unchanged: 0, reject: 0 },
+      skipped: { virtual_contract: 659 },
+    })
+    expect(importStore.resultText).toContain('跳过 659 行（虚拟 / 连续合约 659 行）')
+    expect(importStore.resultText).toContain('跳过导致，不是提供商没有数据')
+    wrapper.unmount()
+  })
+
   it('提交成功但响应不带 summary：不编造零计数，仍回数据浏览页', async () => {
     const wrapper = await mountWizard()
     await reachPreview(wrapper)
