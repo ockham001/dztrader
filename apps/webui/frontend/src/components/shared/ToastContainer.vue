@@ -53,6 +53,13 @@ const ICON_MAP: Record<string, string> = {
         </span>
         <span class="ds-toast__msg">{{ item.message }}</span>
         <button
+          v-if="item.action"
+          class="ds-toast__action"
+          type="button"
+          data-test="toast-action"
+          @click="toast.runAction(item.id)"
+        >{{ item.action.label }}</button>
+        <button
           class="ds-toast__close"
           type="button"
           aria-label="关闭"
@@ -117,6 +124,33 @@ const ICON_MAP: Record<string, string> = {
   flex: 1;
   min-width: 0;
   word-break: break-word;
+}
+
+/* 动作按钮（#854 撤销入口）：文字按钮、与正文同高，不抢关闭按钮的视觉层级 */
+.ds-toast__action {
+  flex-shrink: 0;
+  padding: 0 var(--spacer-4);
+  border: none;
+  border-radius: var(--radius-4);
+  background: transparent;
+  color: var(--text-brand);
+  font-size: var(--body-sm-font-size);
+  font-family: inherit;
+  line-height: var(--body-sm-line-height);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.ds-toast__action:hover {
+  background: var(--bg-overlay-l2);
+}
+
+/* 触摸设备（pointer: coarse）≥44px：与 `.ds-btn` 的全局触摸规则同口径（父规范 #842 的
+   全局触控规则；动作按钮不是 .ds-btn，需要单独补） */
+@media (pointer: coarse) {
+  .ds-toast__action {
+    min-height: var(--spacer-40);
+  }
 }
 
 .ds-toast__close {

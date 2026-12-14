@@ -16,7 +16,8 @@
  * - CSV 走既有先例的全部细节：RFC 4180 转义（含逗号 / 双引号 / 换行时双引号包裹、内部双引号
  *   翻倍）、**CRLF 行尾**、**Excel BOM**（`\uFEFF` 前缀，Excel 打开中文不乱码）；
  * - 空值（`null` / `undefined`）导出为**空字段**，不写 0——与全仓「不可用 ≠ 0」口径一致；
- * - 列 = 当前 tab 的可见列，表头用页面上的中文标签（tab 的 `COLUMNS` 是唯一来源）；
+ * - 列 = 当前 tab 的**全部列**（顺序 = 列状态对象的生效顺序）：被隐藏的列也在导出里，
+ *   表头用页面上的中文标签（tab 的 `COLUMNS` 是唯一来源）；
  * - 数值一律由 tab 用既有展示格式化纯函数转成文本（价格/金额按后端精度字段，**不自行四舍五入**）；
  * - TSV 供「复制选中行」直接粘进 Excel：单元格内的制表/换行会破坏表格结构，替换为空格；
  * - **不引入** xlsx / exceljs / file-saver 等依赖：Blob + 临时 `<a download>` 就够。
@@ -110,7 +111,12 @@ export async function collectPagedRows<Row>(
   throw new Error('导出页数超过上限')
 }
 
-/** 表格列的最小面（与 tab 的 `TdListColumn` 结构兼容；本模块不反向依赖具体 tab） */
+/**
+ * 表格列的最小面（与 tab 的 `TdListColumn` 结构兼容；本模块不反向依赖具体 tab）。
+ *
+ * 传入数组的**顺序即导出列顺序**（#854：顺序由列状态对象给出）；数组须含**全部列**
+ * （含被用户隐藏 / 窄屏隐藏的列）——导出恒全列，显隐只影响渲染。
+ */
 export interface ExportTableColumn {
   key: string
   label: string
@@ -120,7 +126,7 @@ export interface ExportTableColumn {
  * 从 tab 的**表格列定义**派生导出列：`label` 直接取页面表头（不写第二份中文标签），
  * 单元格取值按列 key 绑定（与行模板同一组展示格式化纯函数）。
  *
- * 某个可见列没有绑定取值函数属于**编程错误**（新增了一列却忘了决定它怎么导出）：
+ * 某个列没有绑定取值函数属于**编程错误**（新增了一列却忘了决定它怎么导出）：
  * 当场抛错让测试红，而不是静默导出一列空字段——空 CSV 字段看起来像「数据为空」，
  * 会把「忘了接线」伪装成业务事实。
  */
@@ -297,7 +303,7 @@ export interface TableExportOptions<Row> {
   tabLabel: string
   /** 当前交易日 `YYYYMMDD`（文件名用）；null / 空串 = 没有可导出的作用域（按钮禁用） */
   tradingDay: () => string | null
-  /** 导出列 = 当前 tab 的可见列（label 用页面表头中文） */
+  /** 导出列 = 当前 tab 的**全部列**，顺序 = 列状态对象的生效顺序（label 用页面表头中文） */
   columns: () => readonly ExportColumn<Row>[]
   /** 收集当前筛选条件下的**全部行**（列表端点直接用 {@link collectPagedRows} 翻页） */
   collect: (ctx: ExportRunContext) => Promise<readonly Row[]>

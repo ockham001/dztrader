@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 交易数据 tab 的共用导出/复制操作条（#740）。
+ * 交易数据 tab 的共用操作条（#740 导出/复制；#854 起承载「列」入口）。
  *
  * 五个 tab（委托 / 成交 / 持仓 / 资金 / 结算单）共用同一份按钮与进度结构：
  * - idle：`导出 CSV` + （可选）`复制选中行`（无选中时禁用）；
@@ -11,6 +11,11 @@
  *
  * 本组件只负责呈现与 emit，状态机在 `composables/tableExport.ts` 的 `useTableExport`
  * （唯一实现，五个 tab 共用）。
+ *
+ * 「列」按钮（#854）是**可选**入口：只有接入列定制的表才传 `show-column-settings`
+ * （当前委托表；#858 扩到成交 / 持仓 / 资金），结算单保持不传——它的列是原文渲染，
+ * 不能定制，多一个按了没用的按钮比没有更糟。按钮只发 `open-column-settings`，
+ * 对话框与状态由 tab 持有。
  */
 withDefaults(defineProps<{
   /** 导出进行中 */
@@ -27,9 +32,12 @@ withDefaults(defineProps<{
   exportDisabled?: boolean
   /** 是否显示「复制选中行」（结算单 tab 只复制原文，不参与行复制） */
   showCopySelected?: boolean
+  /** 是否显示「列」按钮（只有接入列定制的表才显示，见组件注释） */
+  showColumnSettings?: boolean
 }>(), {
   exportDisabled: false,
   showCopySelected: true,
+  showColumnSettings: false,
   resultText: '',
 })
 
@@ -37,6 +45,8 @@ defineEmits<{
   export: []
   cancel: []
   'copy-selected': []
+  /** 点击「列」按钮：由 tab 打开列设置对话框 */
+  'open-column-settings': []
 }>()
 </script>
 
@@ -81,6 +91,14 @@ defineEmits<{
         :disabled="selectedCount === 0"
         @click="$emit('copy-selected')"
       >复制选中行<template v-if="selectedCount > 0">（{{ selectedCount }}）</template></button>
+      <button
+        v-if="showColumnSettings"
+        class="ds-btn ds-btn--secondary ds-btn--sm"
+        type="button"
+        aria-label="列设置：显示与顺序"
+        data-test="td-open-column-settings"
+        @click="$emit('open-column-settings')"
+      >列</button>
     </template>
   </div>
 </template>

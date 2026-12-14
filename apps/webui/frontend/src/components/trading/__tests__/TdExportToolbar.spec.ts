@@ -82,6 +82,26 @@ describe('TdExportToolbar（#740）', () => {
     expect(wrapper.find('[data-test="td-export-start"]').exists()).toBe(true)
   })
 
+  it('「列」入口默认不出现（结算单等不可定制列的表不受影响）', () => {
+    const wrapper = mountToolbar()
+    expect(wrapper.find('[data-test="td-open-column-settings"]').exists()).toBe(false)
+  })
+
+  it('可定制列的表打开入口：显示「列」按钮、有可访问名、点击 emit 打开事件', async () => {
+    const wrapper = mountToolbar({ showColumnSettings: true })
+    const button = wrapper.get('[data-test="td-open-column-settings"]')
+    expect(button.text()).toBe('列')
+    // WCAG 2.5.3 Label in Name：可访问名必须包含可见文案
+    expect(button.attributes('aria-label')).toContain('列')
+    await button.trigger('click')
+    expect(wrapper.emitted('open-column-settings')).toHaveLength(1)
+  })
+
+  it('导出中「列」入口让位（与导出/复制一致，不提供中途改列的入口）', () => {
+    const wrapper = mountToolbar({ showColumnSettings: true, exporting: true })
+    expect(wrapper.find('[data-test="td-open-column-settings"]').exists()).toBe(false)
+  })
+
   it('点击导出/复制选中行分别 emit 对应事件', async () => {
     const wrapper = mountToolbar({ selectedCount: 2 })
     await wrapper.get('[data-test="td-export-start"]').trigger('click')
