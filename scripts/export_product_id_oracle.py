@@ -6,8 +6,9 @@
 issue #815 要求以真实开发库 `.dztrader_dev/db/market.db` 里 CTP 柜台原生的
 `instruments.product_id` 为 oracle，对第三方导入路径的 `product_id` 重建规则做参数化
 回归（判据：重建值必须与库内原生值**零不匹配**，见 docs/frame_contracts/instrument.md
-§5.2）。本脚本是**该 oracle 的唯一导出入口**：只读打开库、按 `instrument_id` 全量导出
-五列，并附上导出日期 / 行数 / 品类分布元数据。fixture 入库后不要手写或局部修补。
+§5.2）。本脚本是**该 oracle 的唯一导出入口**：只读打开库、按 `instrument_id` 导出五列
+（排除无 CTP 原生值的证券六类），并附上导出日期 / 行数 / 品类分布元数据。fixture 入库后
+不要手写或局部修补。
 
 ## 为什么入库
 
@@ -44,7 +45,10 @@ source_rows / class_counts / excluded_product_classes / columns），第 9 行�
 空串。行按 `instrument_id` 升序；字段里一旦出现逗号或换行就拒绝写文件（退出码 1）。
 
 `excluded_product_classes=spread,unknown` 记录的是**回归测试**不参与比较的两类
-（契约 §5.2：提供商不提供套利 / 组合）；fixture 本身仍导出全部行，不丢数据。
+（契约 §5.2：提供商不提供套利 / 组合）；fixture 本身仍导出它们，不丢数据。
+证券六类（`equity` / `etf` / `fund` / `bond` / `cb` / `repo`）**不进 fixture**：它们没有
+CTP 原生值、走正常排除（契约 §5.2），导出时过滤掉——否则开发库经第三方导入写入证券行后
+重新导出，零不匹配回归会把「没有 oracle 的行」误判成重建失败。
 
 ## `--check` 模式（比较口径）
 
@@ -92,6 +96,10 @@ DEFAULT_OUT = (
 FIXTURE_BANNER = "# instruments product_id oracle fixture (#815 / #812)"
 EXPORT_COMMAND = "python3 scripts/export_product_id_oracle.py"
 EXCLUDED_PRODUCT_CLASSES = ("spread", "unknown")
+# 无 CTP 原生值的证券品类（契约 instrument §5.2）：不参与重建、没有可比的柜台值，因此不进
+# oracle fixture。这条过滤必须与 `derive_product_id` 的正常排除分支保持一致——开发库经第三
+# 方导入（#856）写入证券行后重新导出时，别把「无 oracle 的行」带进零不匹配回归。
+NO_CTP_NATIVE_PRODUCT_CLASSES = ("equity", "etf", "fund", "bond", "cb", "repo")
 COLUMNS = ("instrument_id", "exchange_id", "product_class", "product_id", "option_type")
 NULLABLE_AS_EMPTY = ("product_id", "option_type")
 SELECT_SQL = (
@@ -123,14 +131,17 @@ def _is_busy_error(exc: sqlite3.Error) -> bool:
 
 
 def fetch_rows(db_path: Path) -> list[sqlite3.Row]:
-    """只读抓取 oracle 行；WAL 库 busy / locked 时短暂重试，其它 sqlite 错误直接上抛。"""
+    """只读抓取 oracle 行（过滤无 CTP 原生值的证券六类）；busy / locked 时短暂重试。"""
     uri = _readonly_uri(db_path)
     connection: sqlite3.Connection | None = None
     for attempt in range(1, BUSY_RETRIES + 1):
         try:
             connection = sqlite3.connect(uri, uri=True, timeout=CONNECT_TIMEOUT_SECONDS)
             connection.row_factory = sqlite3.Row
-            return connection.execute(SELECT_SQL).fetchall()
+            rows = connection.execute(SELECT_SQL).fetchall()
+            return [
+                row for row in rows if row["product_class"] not in NO_CTP_NATIVE_PRODUCT_CLASSES
+            ]
         except sqlite3.Error as exc:
             if connection is not None:
                 connection.close()

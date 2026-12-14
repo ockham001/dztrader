@@ -8,11 +8,11 @@
  *    `tests/data/instruments_product_id_oracle.csv` 由 `scripts/export_product_id_oracle.py`
  *    从开发库 `instruments` 全表机械导出（提取时 29,444 行 / 2026-12-12），逐行以柜台原生
  *    `product_id` 为期望值断言零不匹配。oracle 是独立数据源（柜台给的列），不是本实现的
- *    派生值，因此回归对规则错误有判别力。不参与重建的品类按《帧契约：合约信息》§5.2
- *    显式排除：`spread` / `unknown`（提供商不提供）与证券六类 `equity` / `etf` / `fund` /
- *    `bond` / `cb` / `repo`（没有 CTP 原生值，逐字节判据无从成立）。断言返回
+ *    派生值，因此回归对规则错误有判别力。fixture 里不参与重建的品类只有 `spread` /
+ *    `unknown`（提供商不提供，按《帧契约：合约信息》§5.2 显式排除）：断言返回
  *    `excluded_product_class`（正常排除，不算失败），避免把「不该重建」与「规则解析不出」
- *    混为一谈。
+ *    混为一谈。证券六类同样不参与重建（没有 CTP 原生值，不在 oracle 里），由下面的编码族 /
+ *    失败路径单测覆盖。
  * 2. **编码族与失败路径单测**：期货带 `F` 后缀、TAS、期权带组合段、郑商所期权按看涨/看跌
  *    分别编码、CFFEX 无后缀，以及非国内期货所 / 排除品类 / 无法解析形态的显式原因短码。
  *
@@ -417,6 +417,9 @@ TEST(ProductIdDerivationTest, SpreadAndEfpClassesAreExplicitlyExcluded) {
     expect_reason("SP sc2703&sc2705", "INE", "spread", "excluded_product_class");
     expect_reason("adefp", "SHFE", "unknown", "excluded_product_class");
     expect_reason("bcefp", "INE", "unknown", "excluded_product_class");
+    // 品类排除先于交易所判定（契约 §5.2）：「该品类是否参与重建」与交易所无关，排除类在
+    // 非期货所上同样是正常排除——不能落成「交易所不支持」的重建失败。
+    expect_reason("SP rb2702&rb2703", "SSE", "spread", "excluded_product_class");
 }
 
 TEST(ProductIdDerivationTest, SecurityClassesAreExcludedWithoutCtpNativeValue) {
