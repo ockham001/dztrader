@@ -564,6 +564,12 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       // FileReader 在假定时器下不可靠：本用例用真实定时器
       vi.useRealTimers()
       const download = stubDownload()
+      // 账户起名后，导出里「账户名称」= 展示名、「账户 ID」= 行内 id（两列不是同一个值）
+      useTdAccountsStore().applyTdConfig('dztd_ctp', {
+        qry_min_interval_ms: 1100,
+        accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
+        ext: {},
+      })
       vi.mocked(tdApi.getTrades).mockImplementation(async (query = {}) => {
         if (query.limit !== 1000) return listResponse([trade({ trade_id: 't1' })])
         if (query.cursor === undefined) {
@@ -593,6 +599,8 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
+      // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
+      expect(csv).toContain('主账户,acc_a')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
       const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
         .map(cell => cell.text())

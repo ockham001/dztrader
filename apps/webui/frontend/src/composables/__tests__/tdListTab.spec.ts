@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import {
+  TD_LIST_NARROW_HIDDEN_CLASS,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -9,9 +10,10 @@ import {
   tdListAllAccountsSelected,
   tdListEffectiveAccounts,
   tdListFilterLabel,
+  tdListNarrowHiddenClass,
   toggleTdListAccount,
 } from '../tdListTab'
-import type { TdListTabStore } from '../tdListTab'
+import type { TdListColumn, TdListTabStore } from '../tdListTab'
 
 /**
  * 构造 tab store 的最小替身：只实现 `TdListTabStore` 的公开面（委托与成交共用同一套交互
@@ -300,5 +302,27 @@ describe('tdListEffectiveAccounts / tdListAllAccountsSelected（#750 共用实�
     const second = tdListEffectiveAccounts(['acc_b', 'acc_a'], new Set(['acc_a']), true)
     expect(first).toEqual(second)
     expect(first).not.toBe(second)
+  })
+})
+
+describe('tdListNarrowHiddenClass（#848 窄屏隐藏列标记）', () => {
+  function column(hiddenBelow?: 'md'): TdListColumn {
+    return {
+      key: 'accountId',
+      label: '账户 ID',
+      className: 'td-order__col td-order__col--account-id',
+      kind: 'code',
+      ...(hiddenBelow === undefined ? {} : { hiddenBelow }),
+    }
+  }
+
+  it('hiddenBelow: md → 共享类名（表头挂类，各 tab 的 @media 规则据此收起）', () => {
+    expect(tdListNarrowHiddenClass(column('md'))).toBe(TD_LIST_NARROW_HIDDEN_CLASS)
+    // 类名是与四个 tab 的 scoped 规则、数据行静态绑定共用的字面契约
+    expect(TD_LIST_NARROW_HIDDEN_CLASS).toBe('td-list__col--narrow-hidden')
+  })
+
+  it('未声明 hiddenBelow → 空串（所有宽度都渲染，不挂隐藏类）', () => {
+    expect(tdListNarrowHiddenClass(column())).toBe('')
   })
 })

@@ -211,7 +211,9 @@ export const TD_LIST_NARROW_HIDDEN_CLASS = 'td-list__col--narrow-hidden'
  * 列描述 → 窄屏隐藏类名（空串 = 该列在所有宽度都渲染）。
  *
  * 判定唯一来源是 `COLUMNS` 里的 `hiddenBelow` 标记；数据行的单元格是逐列硬编码的，因此按
- * {@link TD_LIST_NARROW_HIDDEN_CLASS} 常量静态绑定同一类名（两处不会各自漂移）。
+ * {@link TD_LIST_NARROW_HIDDEN_CLASS} 常量静态绑定同一类名（两处不会各自漂移）。新增第二个
+ * 窄屏隐藏列时**必须同时给该行单元格绑定同一常量**——表头会自动跟随 `hiddenBelow`，数据行不会；
+ * 当前由四个 tab spec 的窄屏用例同时钉住表头与数据行。
  */
 export function tdListNarrowHiddenClass(column: TdListColumn): string {
   return column.hiddenBelow === 'md' ? TD_LIST_NARROW_HIDDEN_CLASS : ''

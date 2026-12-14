@@ -3,8 +3,8 @@
  * 历史直查列表 tab 的**共用账户筛选状态**（#738；PositionsTab 与 FundsTab 共用）。
  *
  * 为什么放在这里而不是 `composables/`：本票写作用域只含两个新建 tab 组件（不新增 composable
- * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay`（#793 起只剩结算单 tab 的
- * 「交易日」行与选择器消费）；后续若要收敛到 `composables/`，新建文件即可、调用点不变。
+ * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay`（#848 起只剩该选择器自身消费，
+ * 各 tab 区块内的交易日行均已移除）；后续若要收敛到 `composables/`，新建文件即可、调用点不变。
  *
  * 职责边界（不要理解成「筛选判定全部复用」）：
  * - 「按钮文案 / 选项排序 / 勾选切换 / 不允许取消最后一个账户」→ 复用

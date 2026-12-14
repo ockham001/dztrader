@@ -334,7 +334,8 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
             { next_cursor: 'c1' },
           )
         }
-        return listResponse([position({ instrument_id: 'rb2610', seq: 9 })])
+        // 跨页：第二页换一个账户，钉住导出里「账户名称」「账户 ID」两列各自取到对应的值
+        return listResponse([position({ account_id: 'acc_b', instrument_id: 'rb2610', seq: 9 })])
       })
       const wrapper = mount(PositionsTab, { props: LIST_PROPS })
       await flushPromises()
@@ -355,6 +356,9 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(csv).toContain('日期,账户名称,账户 ID,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
       // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
       expect(csv).toContain('账户名称,账户 ID')
+      // #848：名称为空回落 id（acc_a），有名字则取 accountMeta.account_name（乙账户）——ID 列是行内原值
+      expect(csv).toContain('acc_a,acc_a')
+      expect(csv).toContain('乙账户,acc_b')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
       const domLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
         .map(cell => cell.text())

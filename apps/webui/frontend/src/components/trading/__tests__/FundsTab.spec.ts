@@ -425,7 +425,9 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
       .map(cell => cell.text())
     expect(csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')).toEqual(domLabels)
     expect(csv.split('\r\n').filter(Boolean)).toHaveLength(3)
-    expect(csv).toContain('乙账户')
+    // #848：名称为空回落 id（acc_a）；有名字取 accountMeta.account_name——ID 列始终是行内原值
+    expect(csv).toContain('acc_a,acc_a')
+    expect(csv).toContain('乙账户,acc_b')
     expect(csv).toContain('"1,234,567.89"')
     expect(csv).toContain('入 +10,000.00 / 出 -0')
     // 完成后回到 idle：进度提示消失、提示成功
