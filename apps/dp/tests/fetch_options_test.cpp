@@ -316,8 +316,11 @@ TEST(FetchOptionsTest, CsvBuilders) {
     EXPECT_EQ(dztrader::dp::gm::fetch_product_classes_csv(
                   {FetchProductClass::Equity, FetchProductClass::Fund, FetchProductClass::Bond}),
               "equity,fund,bond");
-    // 未映射的平台交易所 fail-closed：不把平台 id 原样发给提供商（会静默 0 行）
-    EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+    // 未映射的平台交易所 fail-closed：不把平台 id 原样发给提供商（会静默 0 行）。
+    // `[[nodiscard]]` 的返回值在 EXPECT_THROW 里会被宏丢弃，显式 `static_cast<void>` 消掉
+    // MSVC /W4 /WX 的 C4834（Linux GCC 不报、只有 Windows CI 会红——#855 CI 实测）。
+    EXPECT_THROW(static_cast<void>(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"})),
+                 std::invalid_argument);
 }
 
 }  // namespace
