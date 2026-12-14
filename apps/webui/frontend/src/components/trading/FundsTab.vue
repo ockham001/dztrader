@@ -44,11 +44,13 @@ import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { formatDepositWithdraw, formatTdMoney } from '@/composables/tdFundView'
 import { formatTdDate } from '@/composables/tdPositionView'
 import {
+  TD_LIST_NARROW_HIDDEN_CLASS,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
   tdListFilterLabel,
+  tdListNarrowHiddenClass,
   toggleTdListAccount,
   useTdListColumnWidths,
 } from '@/composables/tdListTab'
@@ -287,10 +289,14 @@ function fundDate(row: TdTradingAccountRow): string {
  * 表格列（#793）：「数据日期」**改名「日期」并前移到第一列**（不是加列，key 仍是 `date`），
  * 与其余三个列表 tab 对齐——Excel 里按日透视要的就是首列日期。列宽由共用列宽实现的 `kind`
  * 类型基线 + 表头长度推导，不写死在 CSS。
+ *
+ * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
+ * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）只在导出里保留。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-fund__col td-fund__col--date', kind: 'date' },
-  { key: 'account', label: '账户', className: 'td-fund__col td-fund__col--account', kind: 'code' },
+  { key: 'account', label: '账户名称', className: 'td-fund__col td-fund__col--account', kind: 'code' },
+  { key: 'accountId', label: '账户 ID', className: 'td-fund__col td-fund__col--account-id', kind: 'code', hiddenBelow: 'md' },
   { key: 'balance', label: '权益', className: 'td-fund__col td-fund__col--money', kind: 'real' },
   { key: 'available', label: '可用', className: 'td-fund__col td-fund__col--money', kind: 'real' },
   { key: 'frozen', label: '冻结', className: 'td-fund__col td-fund__col--money', kind: 'real' },
@@ -322,11 +328,12 @@ const {
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（`has_data:false` 整行占位、无记录行日期占位；
- * 不在导出路径另写一套格式化）。
+ * 不在导出路径另写一套格式化；账户 ID 列取行内原值供复制）。
  */
 const EXPORT_CELLS: Record<string, (row: TdTradingAccountRow) => string> = {
   date: row => fundDate(row),
   account: row => accountLabel(row.account_id),
+  accountId: row => row.account_id,
   balance: row => fundMoney(row, row.balance),
   available: row => fundMoney(row, row.available),
   frozen: row => fundMoney(row, row.frozen),
@@ -542,7 +549,7 @@ watch(filterAccountOptions, options => {
               v-for="column in COLUMNS"
               :key="column.key"
               class="td-fund__col td-fund__col--head"
-              :class="column.className"
+              :class="[column.className, tdListNarrowHiddenClass(column)]"
               :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
@@ -582,7 +589,8 @@ watch(filterAccountOptions, options => {
                   >
                 </span>
                 <span class="td-fund__col td-fund__col--date" :style="cellStyle('date')">{{ fundDate(row) }}</span>
-                <span class="td-fund__col td-fund__col--account" :style="cellStyle('account')" :title="row.account_id">{{ accountLabel(row.account_id) }}</span>
+                <span class="td-fund__col td-fund__col--account" :style="cellStyle('account')">{{ accountLabel(row.account_id) }}</span>
+                <span class="td-fund__col td-fund__col--account-id" :class="TD_LIST_NARROW_HIDDEN_CLASS" :style="cellStyle('accountId')">{{ row.account_id }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('balance')">{{ fundMoney(row, row.balance) }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('available')">{{ fundMoney(row, row.available) }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('frozen')">{{ fundMoney(row, row.frozen) }}</span>
@@ -854,6 +862,15 @@ watch(filterAccountOptions, options => {
 .td-fund__col--money { text-align: right; }
 .td-fund__col--flow { text-align: right; }
 .td-fund__col--date { color: var(--text-secondary); }
+
+/* #848 窄屏（<768）：账户 ID 列只保留在导出里（CSV / TSV 恒为全列），表格内不渲染。
+   类名由 tdListTab 的 COLUMNS.hiddenBelow 标记给出（表头 / 数据行同源）；隐藏只影响渲染，
+   数据与导出列都不受影响。#854 把显隐收敛进列状态对象时替换本规则。 */
+@media (max-width: 767.98px) {
+  .td-list__col--narrow-hidden {
+    display: none;
+  }
+}
 
 .td-funds__empty {
   display: flex;

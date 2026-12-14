@@ -47,6 +47,7 @@ import {
 } from '@/composables/tdOrderView'
 import { tdTradeBusinessKey, tdTradeIdText } from '@/composables/tdTradeView'
 import {
+  TD_LIST_NARROW_HIDDEN_CLASS,
   handleListUpdate,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
@@ -54,6 +55,7 @@ import {
   refreshTdList,
   tdListAccountOptions,
   tdListFilterLabel,
+  tdListNarrowHiddenClass,
   toggleTdListAccount,
   useTdListColumnWidths,
 } from '@/composables/tdListTab'
@@ -182,11 +184,15 @@ function tradeKey(row: TdTradeRow): string {
  * 表格列（#793）：**日期首列**（Excel 可直接做按日透视）+ 交易所列 + 成交编号列（展示层去
  * 定长字段空格，业务键仍用原值）；「成交价 / 成交量」改名「价格 / 数量」与委托表同词。
  * 列宽由共用列宽实现的 `kind` 类型基线 + 表头长度推导，不写死在 CSS。
+ *
+ * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
+ * 不丢）与既有口径（注册表展示名，未起名回落 id），ID 列是新列、窄屏（<768）只在导出里保留。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-trade__col td-trade__col--date', kind: 'date' },
   { key: 'time', label: '时间', className: 'td-trade__col td-trade__col--time', kind: 'time' },
-  { key: 'account', label: '账户', className: 'td-trade__col td-trade__col--account', kind: 'code' },
+  { key: 'account', label: '账户名称', className: 'td-trade__col td-trade__col--account', kind: 'code' },
+  { key: 'accountId', label: '账户 ID', className: 'td-trade__col td-trade__col--account-id', kind: 'code', hiddenBelow: 'md' },
   { key: 'instrument', label: '合约', className: 'td-trade__col td-trade__col--instrument', kind: 'code' },
   { key: 'exchange', label: '交易所', className: 'td-trade__col td-trade__col--exchange', kind: 'code' },
   { key: 'direction', label: '方向', className: 'td-trade__col td-trade__col--direction', kind: 'integer' },
@@ -220,12 +226,13 @@ const {
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
- * 小数位；账户名走 `tdAccounts.displayName`，改名即时生效）。
+ * 小数位；账户名走 `tdAccounts.displayName`，改名即时生效；账户 ID 列取行内原值供复制）。
  */
 const EXPORT_CELLS: Record<string, (row: TdTradeRow) => string> = {
   date: row => formatTdDate(row.date),
   time: row => formatTdTime(row.time),
   account: row => tdAccounts.displayName(row.account_id),
+  accountId: row => row.account_id,
   instrument: row => row.instrument_id,
   exchange: row => row.exchange_id,
   direction: row => tdDirectionText(row.direction),
@@ -427,7 +434,7 @@ watch(filterAccountOptions, options => {
               v-for="column in COLUMNS"
               :key="column.key"
               class="td-trade__col td-trade__col--head"
-              :class="column.className"
+              :class="[column.className, tdListNarrowHiddenClass(column)]"
               :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
@@ -471,7 +478,8 @@ watch(filterAccountOptions, options => {
                   </span>
                   <span class="td-trade__col td-trade__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
                   <span class="td-trade__col td-trade__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
-                  <span class="td-trade__col td-trade__col--account" :style="cellStyle('account')" :title="item.account_id">{{ tdAccounts.displayName(item.account_id) }}</span>
+                  <span class="td-trade__col td-trade__col--account" :style="cellStyle('account')">{{ tdAccounts.displayName(item.account_id) }}</span>
+                  <span class="td-trade__col td-trade__col--account-id" :class="TD_LIST_NARROW_HIDDEN_CLASS" :style="cellStyle('accountId')">{{ item.account_id }}</span>
                   <span class="td-trade__col td-trade__col--instrument" :style="cellStyle('instrument')" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
                   <span class="td-trade__col td-trade__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
                   <span :class="directionClass(item.direction)" :style="cellStyle('direction')">{{ tdDirectionText(item.direction) }}</span>
@@ -764,6 +772,15 @@ watch(filterAccountOptions, options => {
 .td-trade__col--order-id { color: var(--text-secondary); }
 .td-trade__col--trade-id { color: var(--text-secondary); }
 .td-trade__col--strategy { color: var(--text-secondary); }
+
+/* #848 窄屏（<768）：账户 ID 列只保留在导出里（CSV / TSV 恒为全列），表格内不渲染。
+   类名由 tdListTab 的 COLUMNS.hiddenBelow 标记给出（表头 / 数据行同源）；隐藏只影响渲染，
+   数据与导出列都不受影响。#854 把显隐收敛进列状态对象时替换本规则。 */
+@media (max-width: 767.98px) {
+  .td-list__col--narrow-hidden {
+    display: none;
+  }
+}
 
 .td-trades__empty {
   display: flex;

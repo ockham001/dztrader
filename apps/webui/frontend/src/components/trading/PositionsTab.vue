@@ -3,8 +3,8 @@
  * 历史直查列表 tab 的**共用账户筛选状态**（#738；PositionsTab 与 FundsTab 共用）。
  *
  * 为什么放在这里而不是 `composables/`：本票写作用域只含两个新建 tab 组件（不新增 composable
- * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay`（#793 起只剩结算单 tab 的
- * 「交易日」行与选择器消费）；后续若要收敛到 `composables/`，新建文件即可、调用点不变。
+ * 文件）。先例：`TradingDaySelect.vue` 导出 `formatTradingDay`（#848 起只剩该选择器自身消费，
+ * 各 tab 区块内的交易日行均已移除）；后续若要收敛到 `composables/`，新建文件即可、调用点不变。
  *
  * 职责边界（不要理解成「筛选判定全部复用」）：
  * - 「按钮文案 / 选项排序 / 勾选切换 / 不允许取消最后一个账户」→ 复用
@@ -125,11 +125,13 @@ import {
   tdPositionDirectionText,
 } from '@/composables/tdPositionView'
 import {
+  TD_LIST_NARROW_HIDDEN_CLASS,
   isTdListAccountSelected,
   isTdListLastSelectedAccount,
   refreshTdList,
   tdListAccountOptions,
   tdListFilterLabel,
+  tdListNarrowHiddenClass,
   toggleTdListAccount,
   useTdListColumnWidths,
 } from '@/composables/tdListTab'
@@ -354,10 +356,14 @@ function positionKey(row: TdPositionRow): string {
 /**
  * 表格列（#793）：**新增日期首列**（Excel 可直接做按日透视；此前日期只在账户列 title 里）。
  * 列宽由共用列宽实现的 `kind` 类型基线 + 表头长度推导，不写死在 CSS。
+ *
+ * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
+ * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）只在导出里保留。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-position__col td-position__col--date', kind: 'date' },
-  { key: 'account', label: '账户', className: 'td-position__col td-position__col--account', kind: 'code' },
+  { key: 'account', label: '账户名称', className: 'td-position__col td-position__col--account', kind: 'code' },
+  { key: 'accountId', label: '账户 ID', className: 'td-position__col td-position__col--account-id', kind: 'code', hiddenBelow: 'md' },
   { key: 'instrument', label: '合约', className: 'td-position__col td-position__col--instrument', kind: 'code' },
   { key: 'exchange', label: '交易所', className: 'td-position__col td-position__col--exchange', kind: 'code' },
   { key: 'direction', label: '方向', className: 'td-position__col td-position__col--direction', kind: 'integer' },
@@ -390,11 +396,12 @@ const {
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
- * 小数位；账户名走历史口径 `accountLabel`，含已删除账户回落）。
+ * 小数位；账户名走历史口径 `accountLabel`，含已删除账户回落；账户 ID 列取行内原值供复制）。
  */
 const EXPORT_CELLS: Record<string, (row: TdPositionRow) => string> = {
   date: row => formatTdDate(row.date),
   account: row => accountLabel(row.account_id),
+  accountId: row => row.account_id,
   instrument: row => row.instrument_id,
   exchange: row => row.exchange_id,
   direction: row => tdPositionDirectionText(row.direction),
@@ -606,7 +613,7 @@ watch(filterAccountOptions, options => {
               v-for="column in COLUMNS"
               :key="column.key"
               class="td-position__col td-position__col--head"
-              :class="column.className"
+              :class="[column.className, tdListNarrowHiddenClass(column)]"
               :style="columnStyleOf(column)"
             >{{ column.label }}<!-- eslint-disable-next-line vuejs-accessibility/no-static-element-interactions -- 分隔条无原生元素承载：role="separator" 是 WAI-ARIA 对可调列宽的语义，键盘入口是 ArrowLeft / ArrowRight -->
               <span
@@ -650,8 +657,12 @@ watch(filterAccountOptions, options => {
                   <span
                     class="td-position__col td-position__col--account"
                     :style="cellStyle('account')"
-                    :title="item.account_id"
                   >{{ accountLabel(item.account_id) }}</span>
+                  <span
+                    class="td-position__col td-position__col--account-id"
+                    :class="TD_LIST_NARROW_HIDDEN_CLASS"
+                    :style="cellStyle('accountId')"
+                  >{{ item.account_id }}</span>
                   <span
                     class="td-position__col td-position__col--instrument"
                     :style="cellStyle('instrument')"
@@ -936,6 +947,15 @@ watch(filterAccountOptions, options => {
 .td-position__col--exchange { color: var(--text-secondary); }
 .td-position__col--volume { text-align: right; }
 .td-position__col--price { text-align: right; }
+
+/* #848 窄屏（<768）：账户 ID 列只保留在导出里（CSV / TSV 恒为全列），表格内不渲染。
+   类名由 tdListTab 的 COLUMNS.hiddenBelow 标记给出（表头 / 数据行同源）；隐藏只影响渲染，
+   数据与导出列都不受影响。#854 把显隐收敛进列状态对象时替换本规则。 */
+@media (max-width: 767.98px) {
+  .td-list__col--narrow-hidden {
+    display: none;
+  }
+}
 
 .td-positions__empty {
   display: flex;

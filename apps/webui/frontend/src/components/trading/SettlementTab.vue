@@ -20,7 +20,6 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
-import { formatTradingDay } from '@/components/trading/TradingDaySelect.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
@@ -283,10 +282,8 @@ watch(
   <div class="td-settlement">
     <div class="td-settlement__toolbar">
       <div class="td-settlement__toolbar-left">
-        <span class="td-settlement__meta">
-          <template v-if="date">交易日 {{ formatTradingDay(date) }}</template>
-          <template v-else>未选择交易日</template>
-        </span>
+        <!-- #848：区块内不再重复显示「交易日 YYYY-MM-DD」——交易日由页面顶部选择器兼作显示
+             （与委托 / 成交 / 持仓 / 资金四个 tab 同一惯例） -->
         <div v-if="hasAccounts" class="td-settlement__account">
           <label class="td-settlement__account-label" for="td-settlement-account">账户</label>
           <select
@@ -413,12 +410,6 @@ watch(
   display: flex;
   align-items: center;
   gap: var(--spacer-8);
-}
-
-.td-settlement__meta {
-  font-size: var(--body-sm-font-size);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
 }
 
 .td-settlement__account {

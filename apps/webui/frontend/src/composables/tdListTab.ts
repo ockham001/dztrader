@@ -187,6 +187,36 @@ export interface TdListColumn {
   label: string
   className: string
   kind: ColumnWidthKind
+  /**
+   * 该列在窄屏（<768，即 md 档以下）**只在导出里保留**、不在表格中渲染（#848）。
+   *
+   * 只声明「从哪一档往下隐藏」，不引入第二套列状态或第二套持久化：渲染实现 = 表头/数据行
+   * 共用 {@link TD_LIST_NARROW_HIDDEN_CLASS} 这个类 + 各 tab 的
+   * `@media (max-width: 767.98px)` 一条 `display: none`；显隐**只影响渲染**——导出层
+   * （`exportColumnsFromTable`）不读本标记，CSV / TSV 始终含全部列（否则同一份数据在不同
+   * 设备导出不同列，比看不到更糟）。#854 把顺序 / 显隐 / 宽度收敛成一个列状态对象时，本标记
+   * 即该列在窄屏档的默认可见性。
+   */
+  hiddenBelow?: 'md'
+}
+
+/**
+ * 窄屏隐藏列在表格里的类名（表头由 {@link tdListNarrowHiddenClass} 按列标记给出，数据行按列
+ * key 静态绑定同一常量）。各 tab 的 `@media (max-width: 767.98px)` 只写一条
+ * `display: none`，断点数值与本仓 `useBreakpoint` 的 md=768 同源。
+ */
+export const TD_LIST_NARROW_HIDDEN_CLASS = 'td-list__col--narrow-hidden'
+
+/**
+ * 列描述 → 窄屏隐藏类名（空串 = 该列在所有宽度都渲染）。
+ *
+ * 判定唯一来源是 `COLUMNS` 里的 `hiddenBelow` 标记；数据行的单元格是逐列硬编码的，因此按
+ * {@link TD_LIST_NARROW_HIDDEN_CLASS} 常量静态绑定同一类名（两处不会各自漂移）。新增第二个
+ * 窄屏隐藏列时**必须同时给该行单元格绑定同一常量**——表头会自动跟随 `hiddenBelow`，数据行不会；
+ * 当前由四个 tab spec 的窄屏用例同时钉住表头与数据行。
+ */
+export function tdListNarrowHiddenClass(column: TdListColumn): string {
+  return column.hiddenBelow === 'md' ? TD_LIST_NARROW_HIDDEN_CLASS : ''
 }
 
 /**

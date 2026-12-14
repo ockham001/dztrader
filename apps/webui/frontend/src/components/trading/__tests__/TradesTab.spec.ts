@@ -16,7 +16,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
-import { createStyleRuleBody } from './styleRuleBody'
+import { createMediaBlock, createStyleRuleBody } from './styleRuleBody'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
@@ -70,6 +70,9 @@ const tradesTabSource = readFileSync(
 
 /** 取 TradesTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配，同 DataView.spec.ts） */
 const styleRuleBody = createStyleRuleBody(tradesTabSource, 'TradesTab.vue')
+
+/** 取 TradesTab.vue scoped style 里某条 `@media` 的整段规则体（响应式形态只能做规则文本断言） */
+const mediaBlock = createMediaBlock(tradesTabSource, 'TradesTab.vue')
 
 const SELECTED_DAY = '20261009'
 
@@ -152,9 +155,14 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
     const header = wrapper.find('[data-test="td-trades-header"]').text()
     // #793：新增日期 / 交易所 / 成交编号列，「成交价 / 成交量」改名「价格 / 数量」
-    for (const label of ['日期', '时间', '账户', '合约', '交易所', '方向', '开平', '价格', '数量', '成交编号', '委托号', '策略']) {
+    // #848：账户拆成「账户名称」+「账户 ID」（不再是单个「账户」标签）
+    const headerLabels = ['日期', '时间', '账户名称', '账户 ID', '合约', '交易所', '方向', '开平', '价格', '数量', '成交编号', '委托号', '策略']
+    for (const label of headerLabels) {
       expect(header).toContain(label)
     }
+    // 表头逐字 + 列数：每列一个表头单元格，标签集合与顺序 = headerLabels
+    expect(wrapper.findAll('[data-test="td-trades-header"] .td-trade__col--head')
+      .map(cell => cell.text())).toEqual(headerLabels)
 
     const text = wrapper.text()
     // #793：顶部「交易日 xxx · 显示 N 条」文字行已移除（交易日由页面壳的日期选择器承担）
@@ -165,7 +173,9 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     expect(wrapper.find('.stub-row .td-trade__col--exchange').text()).toBe('SHFE')
     expect(wrapper.find('.stub-row .td-trade__col--trade-id').text()).toBe('t1')
     expect(text).toContain('09:00:05')  // 32405s
-    expect(text).toContain('acc_a')
+    // #848：账户名称列（本用例未配置展示名 → 回落 account_id）+ 账户 ID 列
+    expect(wrapper.find('.stub-row .td-trade__col--account').text()).toBe('acc_a')
+    expect(wrapper.find('.stub-row .td-trade__col--account-id').text()).toBe('acc_a')
     expect(text).toContain('rb2601')
     expect(text).toContain('买')
     expect(text).toContain('开仓')
@@ -211,7 +221,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     wrapper.unmount()
   })
 
-  it('账户列与筛选面板显示 account_name，id 保留在 title；过滤参数仍是 id（ADR 0056/#470 AC3）', async () => {
+  it('账户名称列显示 account_name、账户 ID 列显示 id 文本；过滤参数仍是 id（ADR 0056/#470 AC3）', async () => {
     useTdAccountsStore().applyTdConfig('dztd_ctp', {
       qry_min_interval_ms: 1100,
       accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
@@ -221,9 +231,13 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     const wrapper = mount(TradesTab, { props: LIST_PROPS })
     await flushPromises()
 
-    const accountCell = wrapper.find('.stub-row .td-trade__col--account')
-    expect(accountCell.text()).toBe('主账户')
-    expect(accountCell.attributes('title')).toBe('acc_a')
+    const nameCell = wrapper.find('.stub-row .td-trade__col--account')
+    expect(nameCell.text()).toBe('主账户')
+    // #848：账户 ID 从悬停 title 提升为独立列（可复制、窄屏收起）
+    const idCell = wrapper.find('.stub-row .td-trade__col--account-id')
+    expect(idCell.text()).toBe('acc_a')
+    expect(idCell.classes()).toContain('td-list__col--narrow-hidden')
+    expect(nameCell.classes()).not.toContain('td-list__col--narrow-hidden')
 
     await wrapper.find('[aria-controls="td-trade-account-filter"]').trigger('click')
     const labels = wrapper.findAll('.td-trades__filter-label').map(node => node.text())
@@ -550,6 +564,12 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       // FileReader 在假定时器下不可靠：本用例用真实定时器
       vi.useRealTimers()
       const download = stubDownload()
+      // 账户起名后，导出里「账户名称」= 展示名、「账户 ID」= 行内 id（两列不是同一个值）
+      useTdAccountsStore().applyTdConfig('dztd_ctp', {
+        qry_min_interval_ms: 1100,
+        accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
+        ext: {},
+      })
       vi.mocked(tdApi.getTrades).mockImplementation(async (query = {}) => {
         if (query.limit !== 1000) return listResponse([trade({ trade_id: 't1' })])
         if (query.cursor === undefined) {
@@ -576,7 +596,11 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(download.filename()).toMatch(/^成交-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列（#793：日期 / 交易所 / 成交编号 + 价格 / 数量改名），表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('日期,时间,账户,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
+      expect(csv).toContain('日期,时间,账户名称,账户 ID,合约,交易所,方向,开平,价格,数量,成交编号,委托号,策略')
+      // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
+      expect(csv).toContain('账户名称,账户 ID')
+      // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
+      expect(csv).toContain('主账户,acc_a')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
       const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
         .map(cell => cell.text())
@@ -699,7 +723,7 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户\t合约\t交易所\t方向\t开平\t价格\t数量\t成交编号\t委托号\t策略')
+      expect(text.split('\r\n')[0]).toBe('日期\t时间\t账户名称\t账户 ID\t合约\t交易所\t方向\t开平\t价格\t数量\t成交编号\t委托号\t策略')
       expect(text.split('\r\n')[1]).toContain('rb2601')
       expect(text.split('\r\n')).toHaveLength(2)
       expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -816,9 +840,9 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
       .find('.stub-row')
       .findAll('.td-trade__col')
       .filter(cell => !cell.classes().includes('td-trade__col--select'))
-    // COLUMNS 全量 12 列（行选择列没有列宽，不计入）
-    expect(headers).toHaveLength(12)
-    expect(rowCells).toHaveLength(12)
+    // COLUMNS 全量 13 列（#848 账户拆两列；行选择列没有列宽，不计入）
+    expect(headers).toHaveLength(13)
+    expect(rowCells).toHaveLength(13)
 
     const widths = (cells: { element: Element }[]): string[] =>
       cells.map(cell => (cell.element as HTMLElement).style.width)
@@ -827,6 +851,32 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     }
     // 表头与数据行共用同一份 widthOf：逐列宽度必须相等，否则列错位
     expect(widths(rowCells)).toEqual(widths(headers))
+    wrapper.unmount()
+  })
+
+  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只加渲染类，导出列不受影响', async () => {
+    const wrapper = await mountLoaded()
+
+    const headerName = wrapper.find('.td-trades__header .td-trade__col--account')
+    const headerId = wrapper.find('.td-trades__header .td-trade__col--account-id')
+    const rowName = wrapper.find('.stub-row .td-trade__col--account')
+    const rowId = wrapper.find('.stub-row .td-trade__col--account-id')
+    expect(headerName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(rowName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(headerId.classes()).toContain('td-list__col--narrow-hidden')
+    expect(rowId.classes()).toContain('td-list__col--narrow-hidden')
+
+    // 断点数值与 useBreakpoint 的 md=768 同源（<768 只隐藏 ID 列）；jsdom 不做布局，只断言规则文本
+    const block = mediaBlock('(max-width: 767.98px)')
+    expect(block).toContain('.td-list__col--narrow-hidden')
+    expect(block).toContain('display: none')
+
+    // 隐藏只影响渲染：ID 列仍在 COLUMNS / DOM 里（只是被 CSS 收起），导出按同一份列数组派生，
+    // 因此 CSV / TSV 恒含账户名称 + 账户 ID 两列（导出列等值见上方导出用例）
+    const allHeaderLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
+      .map(cell => cell.text())
+    expect(allHeaderLabels).toContain('账户名称')
+    expect(allHeaderLabels).toContain('账户 ID')
     wrapper.unmount()
   })
 

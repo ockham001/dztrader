@@ -11,7 +11,7 @@ import { useToastStore } from '@/stores/toast'
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
-import { createStyleRuleBody } from './styleRuleBody'
+import { createMediaBlock, createStyleRuleBody } from './styleRuleBody'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdPositionRow } from '@/types/api'
@@ -149,6 +149,9 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     // 展示名来自 accountMeta（account_name 空则回落 account_id）
     const accounts = wrapper.findAll('.stub-row .td-position__col--account').map(cell => cell.text())
     expect(accounts).toEqual(['acc_a', '乙账户'])
+    // #848：账户拆两列——名称列（上）之外，ID 列展示行内 account_id 原值（可复制）
+    const accountIds = wrapper.findAll('.stub-row .td-position__col--account-id').map(cell => cell.text())
+    expect(accountIds).toEqual(['acc_a', 'acc_b'])
     // 价格按行内 price_decimals（契约 webui-ws §5 第 12 条，禁止自行推断小数位）
     const prices = wrapper.findAll('.stub-row .td-position__col--price').map(cell => cell.text())
     expect(prices).toEqual(['3512.5', '3500.00'])
@@ -257,6 +260,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     expect(wrapper.text()).not.toContain('交易日 2026-10-08')
     expect(wrapper.findAll('.stub-row')).toHaveLength(1)
     expect(wrapper.find('.stub-row .td-position__col--account').text()).toBe('乙账户')
+    expect(wrapper.find('.stub-row .td-position__col--account-id').text()).toBe('acc_b')
     wrapper.unmount()
   })
 
@@ -330,7 +334,8 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
             { next_cursor: 'c1' },
           )
         }
-        return listResponse([position({ instrument_id: 'rb2610', seq: 9 })])
+        // 跨页：第二页换一个账户，钉住导出里「账户名称」「账户 ID」两列各自取到对应的值
+        return listResponse([position({ account_id: 'acc_b', instrument_id: 'rb2610', seq: 9 })])
       })
       const wrapper = mount(PositionsTab, { props: LIST_PROPS })
       await flushPromises()
@@ -348,7 +353,12 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(download.filename()).toMatch(/^持仓-20261009-\d{8}-\d{6}\.csv$/)
       const csv = await readCsvBlob(download.blobs[0]!)
       // 列 = 页面可见列，表头 = 页面中文标签；3 行数据（跨两页）
-      expect(csv).toContain('日期,账户,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
+      expect(csv).toContain('日期,账户名称,账户 ID,合约,交易所,方向,总持仓,今仓,昨仓,冻结,均价')
+      // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
+      expect(csv).toContain('账户名称,账户 ID')
+      // #848：名称为空回落 id（acc_a），有名字则取 accountMeta.account_name（乙账户）——ID 列是行内原值
+      expect(csv).toContain('acc_a,acc_a')
+      expect(csv).toContain('乙账户,acc_b')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
       const domLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
         .map(cell => cell.text())
@@ -471,7 +481,7 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
 
       expect(writeText).toHaveBeenCalledTimes(1)
       const text = writeText.mock.calls[0]![0] as string
-      expect(text.split('\r\n')[0]).toBe('日期\t账户\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t均价')
+      expect(text.split('\r\n')[0]).toBe('日期\t账户名称\t账户 ID\t合约\t交易所\t方向\t总持仓\t今仓\t昨仓\t冻结\t均价')
       // 列表按服务端 (account, instrument, direction) 升序：首行是 ag2601（勾选的就是它）
       expect(text.split('\r\n')[1]).toContain('ag2601')
       expect(text.split('\r\n')).toHaveLength(2)
@@ -513,6 +523,9 @@ const positionsSource = readFileSync(
 /** 取 PositionsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
 const styleRuleBody = createStyleRuleBody(positionsSource, 'PositionsTab.vue')
 
+/** 取 PositionsTab.vue scoped style 里某条 `@media` 的整段规则体（响应式形态只能做规则文本断言） */
+const mediaBlock = createMediaBlock(positionsSource, 'PositionsTab.vue')
+
 describe('PositionsTab 列宽与横向滚动（#793）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
@@ -550,8 +563,8 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
 
     const headerWidths = wrapper.findAll('.td-positions__header .td-position__col--head')
       .map(cell => (cell.element as HTMLElement).style.width)
-    // 10 列（日期为首列）：宽度是显式 px，不是 flex 分配 / auto 布局
-    expect(headerWidths).toHaveLength(10)
+    // 11 列（#848 账户拆两列；日期为首列）：宽度是显式 px，不是 flex 分配 / auto 布局
+    expect(headerWidths).toHaveLength(11)
     for (const width of headerWidths) expect(width).toMatch(/^\d+px$/)
 
     // 首行数据行逐列同宽（选择列只有 flex 固定宽、没有行内 width，按空 width 过滤）
@@ -559,6 +572,34 @@ describe('PositionsTab 列宽与横向滚动（#793）', () => {
       .filter(cell => (cell.element as HTMLElement).style.width !== '')
       .map(cell => (cell.element as HTMLElement).style.width)
     expect(rowWidths).toEqual(headerWidths)
+    wrapper.unmount()
+  })
+
+  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只加渲染类，导出列不受影响', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const headerName = wrapper.find('.td-positions__header .td-position__col--account')
+    const headerId = wrapper.find('.td-positions__header .td-position__col--account-id')
+    const rowName = wrapper.find('.stub-row .td-position__col--account')
+    const rowId = wrapper.find('.stub-row .td-position__col--account-id')
+    expect(headerName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(rowName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(headerId.classes()).toContain('td-list__col--narrow-hidden')
+    expect(rowId.classes()).toContain('td-list__col--narrow-hidden')
+
+    // 断点数值与 useBreakpoint 的 md=768 同源（<768 只隐藏 ID 列）；jsdom 不做布局，只断言规则文本
+    const block = mediaBlock('(max-width: 767.98px)')
+    expect(block).toContain('.td-list__col--narrow-hidden')
+    expect(block).toContain('display: none')
+
+    // 隐藏只影响渲染：ID 列仍在 COLUMNS / DOM 里（只是被 CSS 收起），导出按同一份列数组派生，
+    // 因此 CSV / TSV 恒含账户名称 + 账户 ID 两列（导出列等值见上方导出用例）
+    const allHeaderLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
+      .map(cell => cell.text())
+    expect(allHeaderLabels).toContain('账户名称')
+    expect(allHeaderLabels).toContain('账户 ID')
     wrapper.unmount()
   })
 

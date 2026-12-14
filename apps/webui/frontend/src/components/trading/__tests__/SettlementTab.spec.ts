@@ -62,7 +62,10 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
       accountId: 'acc_a',
       date: DATE,
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-09')
+    // #848：区块内不再重复显示「交易日 YYYY-MM-DD」——交易日由页面顶部选择器兼作显示
+    // （与委托 / 成交 / 持仓 / 资金四个 tab 同一惯例）；断言改为文本不存在。
+    expect(wrapper.text()).not.toContain('交易日 2026-10-09')
+    expect(wrapper.find('.td-settlement__meta').exists()).toBe(false)
 
     const content = wrapper.find('[data-test="td-settlement-content"]')
     expect(content.exists()).toBe(true)
@@ -240,7 +243,9 @@ describe('SettlementTab 结算单直查与复制（#739，契约 rest §2.9.17�
       accountId: 'acc_a',
       date: '20261008',
     })
-    expect(wrapper.text()).toContain('交易日 2026-10-08')
+    // #848：日期切换不再由区块内的「交易日」行呈现（页面顶部选择器是唯一显示位）
+    expect(wrapper.text()).not.toContain('交易日 2026-10-08')
+    expect(wrapper.find('.td-settlement__meta').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-settlement-content"]').element.textContent).toBe('新交易日结算单')
     wrapper.unmount()
   })
