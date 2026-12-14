@@ -141,11 +141,11 @@ TEST_F(TradingSessionsInitTest, StartupCreatesInstrumentImportTables) {
                   1)
             << "platform.db must contain " << table;
     }
-    // 列数来自契约而非实现（不手抄第二份列清单）：批次头 11 列（batch 形状 + 映射期跳过
-    // 统计承载列，契约 rest §2.12.3）；暂存行 = 批次键 1 列 + 合约表 15 列（契约 instrument
-    // §4）。逐列比对由生产启动断言 `assert_import_staging_schema` 与 marketstore 的 schema
-    // 用例覆盖。
-    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_batches')"), 11);
+    // 列数来自契约而非实现（不手抄第二份列清单）：批次头 12 列（batch 形状 + 映射期跳过
+    // 统计承载列 + 批次属主列 #838，契约 rest §2.12.3）；暂存行 = 批次键 1 列 + 合约表 15
+    // 列（契约 instrument §4）。逐列比对由生产启动断言 `assert_import_staging_schema` 与
+    // marketstore 的 schema 用例覆盖。
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_batches')"), 12);
     EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_staging')"), 16);
 }
 

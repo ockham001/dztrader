@@ -1144,7 +1144,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 `market.db` 的写库动作全部由数据提供商工具在子进程中完成（ADR 0082 决策 1/3）；dzweb 只做「**写 `platform.db` 的批次头与批次状态**、读暂存与合约表、spawn 子进程、转发结果」，对 `market.db` 仍然**只读**（ADR 0078 决策 1 的边界不变）。本组端点**不新增任何帧**、不占帧号；dzweb 与子进程之间不引入帧协议（ADR 0078 已否决该形态）。
 
-**权限**：批次与预览读端点 = 所有已认证用户；写端点（创建 / 提交 / 取消 / 提供商配置）**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`）。**提供商配置读端点同样仅 admin**——它返回凭据的脱敏投影，凭据仅 admin 可见（#812 用户故事「仅 admin 才能看到和修改提供商凭据」）；#812「读 = 已认证」只覆盖批次与预览，配置读取不适用。
+**权限**：批次与预览读端点 = 所有已认证用户**且仅限本人创建的批次**（属主语义见下）；写端点（创建 / 提交 / 取消 / 提供商配置）**仅 admin**（403 `{"error":"admin required","code":"admin_required"}`），其中提交 / 取消**还要求是批次属主**。**提供商配置读端点同样仅 admin**——它返回凭据的脱敏投影，凭据仅 admin 可见（#812 用户故事「仅 admin 才能看到和修改提供商凭据」）；#812「读 = 已认证」只覆盖批次与预览，配置读取不适用。
 
 **批次状态机**：fetching（取数中）→ ready（就绪）→ committing（提交中）→ committed（已提交）；另有终态 discarded（已放弃，用户取消）、abandoned（已淘汰，gc 回收）、failed（失败）。非法状态迁移必须回明确错误（见各端点错误表）。批次头与暂存行住在 dzweb 的 `platform.db`（ADR 0082 决策 2）；暂存表的列定义从 `instruments` 表 schema 声明机械派生，并在启动时断言两张表列集合一致（实现票 #818）。
 
@@ -1155,10 +1155,21 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET `/api/data-import/providers` | 提供商目录 + 当前配置（凭据脱敏） | admin |
 | PUT `/api/data-import/providers/{provider}` | 写提供商配置（字段级 merge） | admin |
 | POST `/api/data-import/batches` | 创建批次并触发取数（异步） | admin |
-| GET `/api/data-import/batches` | 最近批次列表（刷新后恢复在途批次用） | 已认证 |
-| GET `/api/data-import/batches/{batch_id}` | 批次详情 + 预览 | 已认证 |
-| POST `/api/data-import/batches/{batch_id}/commit` | 提交（暂存应用到合约表） | admin |
-| POST `/api/data-import/batches/{batch_id}/cancel` | 取消（只删暂存，合约表不动） | admin |
+| GET `/api/data-import/batches` | 最近批次列表（刷新后恢复在途批次用） | 已认证，仅本人批次 |
+| GET `/api/data-import/batches/{batch_id}` | 批次详情 + 预览 | 已认证，仅属主 |
+| POST `/api/data-import/batches/{batch_id}/commit` | 提交（暂存应用到合约表） | admin + 属主 |
+| POST `/api/data-import/batches/{batch_id}/cancel` | 取消（只删暂存，合约表不动） | admin + 属主 |
+
+**批次属主与可见性（#838）**：批次头带创建者标识 `created_by`（`platform.db` 的 `data_import_batches` 可空列，值 = 创建时 JWT 主体 `user_id` 原样落库）。属主是**端点级硬边界**，不是展示提示：
+
+- **可见性**：`GET /batches` 只返回**当前用户创建的**批次（`limit` 在属主过滤之后生效），不泄露他人批次的存在与 ID；`GET /batches/{batch_id}` 只允许属主。
+- **可操作性**：提交 / 取消要求 admin **且**属主。
+- **非属主**：详情 / 提交 / 取消一律 403 `{"error":"batch not owned","code":"batch_not_owned"}`。判定**先于**状态机、版本比对、预览重算与「结果未确认」核对——非属主拿不到批次状态 / 预览 / 失败分类，也永远不会触发子进程。
+- **无接管**：v1 **不提供**显式接管，也不做隐式接管（不因超时、不因同为 admin、不因批次在途过久而转移属主）。要接手另一个 admin 的在途批次，只能等属主取消 / 提交，或由运维用命令行工具处理（命令行不受本属主语义约束，见下条）。
+- **系统 / CLI 批次**：`dzdp_*` 命令行直接创建（不带 `--batch-id`）的批次没有登录用户，`created_by` 为 **NULL**。这类批次对**所有** REST 用户都**不可见、不可操作**（与「属主是别人」同一 403 响应）——**NULL 不等于「所有人可用」**。CLI 的 `fetch` / `commit` / `discard` / `gc` 按批次号工作，**不做属主过滤**：命令行是受信运维路径，不是 REST 用户会话。
+- **遗留行**：`created_by` 是 #838 新增的可空列，既有部署里的旧批次迁移后同为空 → 按上一条处理（批次是短生命周期数据：暂存由 gc 回收、批次头行保留；合约表不受影响）。这类行对 REST 永久失效，不会在后续迁移中自动认领。
+- 属主比较是**字节相等**（JWT 主体原样落库、原样比较，不做大小写折叠或别名归一）。
+- `created_by` 是**服务端内部字段，不出现在 REST 响应投影**（v1）：列表已按属主过滤、详情只可能是自己的批次，该字段对客户端没有信息量；新增接管能力时必须先改本节契约。
 
 #### 2.12.1 提供商与配置
 
@@ -1267,6 +1278,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 202 只表示**批次已创建、取数在跑**，不是导入完成；前端按 poll_after_ms 轮询 `GET …/batches/{batch_id}`——这就是「正在处理中」语义的可轮询标识。
 - 并发：允许多个批次同时存在（可并行补不同品类 / 交易所），同一提供商的多个批次互不干扰。
 
+**创建者 = 属主**：批次头写入 `created_by`（本次请求的 JWT 主体，见 §2.12 属主段）。该值不接受请求体传入、也不响应回传；它决定本批次之后的可见性与可操作性。202 响应形状不变。
+
 **错误**（全部为**确定失败**：不产生任何合约表写入）：
 
 | 状态 | 响应 | 触发 |
@@ -1280,13 +1293,13 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.12.3 批次列表、详情与预览
 
-`GET /api/data-import/batches`（已认证）返回最近批次，按 batch_id 倒序；`limit` 默认 20、上限 100：
+`GET /api/data-import/batches`（已认证）返回**当前用户创建的**最近批次，按 batch_id 倒序；`limit` 默认 20、上限 100（在属主过滤之后生效）：
 
 ```json
 { "batches": [ { "batch_id": 7, "provider": "gm", "status": "ready", "mode": "fill_gaps", "created_at": "…", "updated_at": "…" } ] }
 ```
 
-`GET /api/data-import/batches/{batch_id}`（已认证）返回批次详情；`ready` 批次附带**预览**：
+`GET /api/data-import/batches/{batch_id}`（已认证）返回批次详情；**仅属主可读**（非属主 403 `batch_not_owned`，判定先于状态机、预览重算与「结果未确认」核对）；`ready` 批次附带**预览**：
 
 ```json
 {
@@ -1338,11 +1351,11 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 `ready` 批次的预览**不落库、不缓存**：每次读取详情时按当前合约表与暂存行重算（3 万行量级为百毫秒级），market_version 与 computed_at 随之更新。因此 **409 preview_stale 的恢复路径就是重新 GET 详情**（拿到新令牌）→ 用户确认 → 再提交；不存在「固化预览永远过期」的死循环。
 
-**降级不冒充成功**：暂存不可用 → 503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（同 §2.12.2）；预览需要读合约表，行情库不可用 → 503 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}`（reason 取值同 §2.11.4：not_found / schema_mismatch / open_failed / busy）。**不得返回 0 行或空预览冒充结果**。批次不存在 → 404 `{"error":"batch not found","code":"batch_not_found"}`。
+**降级不冒充成功**：暂存不可用 → 503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（同 §2.12.2）；预览需要读合约表，行情库不可用 → 503 `{"error":"market db unavailable","code":"store_unavailable","reason":<code>}`（reason 取值同 §2.11.4：not_found / schema_mismatch / open_failed / busy）。**不得返回 0 行或空预览冒充结果**。批次不存在 → 404 `{"error":"batch not found","code":"batch_not_found"}`；批次存在但属主不是当前用户（含 CLI / 遗留无属主批次）→ 403 `{"error":"batch not owned","code":"batch_not_owned"}`。列表与详情都**不得**把无属主批次当作公共批次返回。
 
 #### 2.12.4 提交
 
-`POST /api/data-import/batches/{batch_id}/commit`（**仅 admin**）把暂存应用到合约表。提交由数据提供商工具在子进程中执行，**单事务**：失败则合约表一行不改、暂存仍在可重试（ADR 0082 决策 5）。
+`POST /api/data-import/batches/{batch_id}/commit`（**仅 admin 且仅属主**）把暂存应用到合约表。提交由数据提供商工具在子进程中执行，**单事务**：失败则合约表一行不改、暂存仍在可重试（ADR 0082 决策 5）。
 
 请求体：
 
@@ -1351,7 +1364,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 ```
 
 - market_version **必填**，取自已看过的预览。dzweb 提交前重算库版本并与它比对：不一致 → 409（预览过期，**确定失败、未写库**），前端必须重新拉预览，**不得直接重试提交**——这是「不基于过期预览盲改库」的唯一防线。
-- 状态迁移：只允许 ready → committing → committed。**状态判定先于版本校验**：对 committed 批次重复提交是**幂等**的（200 + 既有 summary，不产生二次改动，不再要求 market_version 与当前库一致）；discarded / abandoned / failed → 400（确定失败）；fetching / committing → 409（正在处理中，见下表）。
+- 状态迁移：只允许 ready → committing → committed。**属主判定先于状态判定，状态判定先于版本校验**：非属主一律 403（不进入状态机，也不触发子进程）；对 committed 批次重复提交是**幂等**的（200 + 既有 summary，不产生二次改动，不再要求 market_version 与当前库一致）；discarded / abandoned / failed → 400（确定失败）；fetching / committing → 409（正在处理中，见下表）。
 - 写库用 **15 s 写档** `sqlite3_busy_timeout`（ADR 0073 决策 2 的写者档）；等锁超时归 `store_unavailable`（reason=busy，**确定失败**：未写任何行）。
 - **失败后的批次收敛**（不写清则「可重试」不可执行）：
   - **确定失败**（commit_rolled_back / preview_stale / invalid_batch_state / 404 / 503）：批次回到 `ready`，暂存保留；再提交前必须重新取预览（market_version 已变）。
@@ -1371,6 +1384,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 |---|---|---|---|---|
 | **确定失败** | 400 | `{"error":"invalid batch state","code":"invalid_batch_state"}` | 批次处于 discarded / abandoned / failed | 展示原因；只能重建批次 |
 | **确定失败** | 400 | `{"error":"bad request"}` | 请求体非法 / 缺 market_version（无 `code`） | 按通用失败处理 |
+| **确定失败** | 403 | `{"error":"batch not owned","code":"batch_not_owned"}` | 批次存在但属主不是当前用户（含 CLI / 遗留无属主批次）；**判定先于状态机与版本校验** | 展示不属主；不得重试 |
 | **确定失败** | 404 | `{"error":"batch not found","code":"batch_not_found"}` | 批次不存在 | 展示不存在 |
 | **确定失败** | 409 | `{"error":"preview is stale, re-preview required","code":"preview_stale"}` | 库版本与预览不符 | 重新拉预览后再提交，**不得自动重试提交** |
 | **确定失败** | 500 | `{"error":"commit rolled back","code":"commit_rolled_back"}` | 工具**明确报告**事务未生效（已回滚）；不能确定是否生效时一律归 commit_unconfirmed，不得报 commit_rolled_back | 展示失败；批次回到 ready，重预览后可重试 |
@@ -1381,12 +1395,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 #### 2.12.5 取消
 
-`POST /api/data-import/batches/{batch_id}/cancel`（**仅 admin**）。取消**只删该批次的暂存行，合约表一行不动**。
+`POST /api/data-import/batches/{batch_id}/cancel`（**仅 admin 且仅属主**）。取消**只删该批次的暂存行，合约表一行不动**。属主判定先于状态判定：非属主一律 403 `batch_not_owned`，不进入状态机、不删任何行。
 
 - 允许状态：ready / failed → 清理暂存、状态置 discarded；discarded / abandoned 重复取消**幂等**（200，实际清理行数可能为 0）。
 - committed → 400 `{"error":"invalid batch state","code":"invalid_batch_state"}`（已写入的数据不能靠取消回滚）；fetching / committing → 409 `{"error":"batch is being processed","code":"batch_busy"}`（正在处理中）。在途取数**不提供中止**：批次会自然进入 ready / failed，长期停在 fetching 的由 gc 回收为 abandoned。
 - 响应 200：`{"batch_id": 7, "status": "discarded", "discarded_rows": 360}`（discarded_rows = 实际清理的暂存行数）。
-- 错误：403 `{"error":"admin required","code":"admin_required"}`；404 `{"error":"batch not found","code":"batch_not_found"}`；503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（**确定失败**）；500 `{"error":"discard result unconfirmed","code":"discard_failed"}`（**结果未确认**：暂存是否清干净未知，不得声称已删除，先查批次详情）。
+- 错误：403 `{"error":"admin required","code":"admin_required"}`；403 `{"error":"batch not owned","code":"batch_not_owned"}`（批次存在但属主不是当前用户，含 CLI / 遗留无属主批次）；404 `{"error":"batch not found","code":"batch_not_found"}`；503 `{"error":"staging unavailable","code":"staging_unavailable","reason":<code>}`（**确定失败**）；500 `{"error":"discard result unconfirmed","code":"discard_failed"}`（**结果未确认**：暂存是否清干净未知，不得声称已删除，先查批次详情）。
 - 取消成功后**不广播 `data_changed`**（同 §2.11 例外）。
 
 **审计日志**：创建 / 提交 / 取消必须记日志，含批次号、提供商、模式、操作人、各计数；请求记 INFO，失败记 WARN / ERROR 并带 code。格式遵循仓日志规范（小写英文开头、无句号、`prose | k=v`，`scripts/check_log_format.py` 机械校验）。

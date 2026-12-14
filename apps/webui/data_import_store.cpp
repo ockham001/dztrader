@@ -121,6 +121,7 @@ struct Connection {
     row.updated_at = column_text(stmt, 8);
     row.committed_at = column_text(stmt, 9);
     row.skipped_json = column_text(stmt, 10);
+    row.created_by = column_text(stmt, 11);
     return row;
 }
 
@@ -128,7 +129,7 @@ struct Connection {
 /// SELECT（单个 / 列表）共用这一份，避免两处列清单漂移）。
 constexpr char kBatchSelectColumns[] =
     "batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-    "created_at, updated_at, committed_at, skipped_json";
+    "created_at, updated_at, committed_at, skipped_json, created_by";
 
 /// 读批次头的 SELECT 语句（`tail` 为 `FROM ...` 之后的部分：单条 `WHERE` 或全表 + `LIMIT`）。
 [[nodiscard]] std::string batch_select_sql(std::string_view tail) {
@@ -173,7 +174,8 @@ DataImportStore::DataImportStore(std::function<std::string()> platform_db_path, 
 
 ImportCreateBatchOutcome DataImportStore::create_batch(std::string_view provider,
                                                        std::string_view mode_token,
-                                                       const nlohmann::json& request) const {
+                                                       const nlohmann::json& request,
+                                                       std::string_view created_by) const {
     const std::string path = platform_db_path_ ? platform_db_path_() : std::string();
     Connection connection = connect_platform(path, busy_timeout_ms_);
     if (connection.status != ImportStoreStatus::Ok) {
@@ -181,8 +183,8 @@ ImportCreateBatchOutcome DataImportStore::create_batch(std::string_view provider
     }
     static constexpr const char* kInsertSql =
         "INSERT INTO data_import_batches "
-        "(provider, status, mode, request_json, created_at, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?);";
+        "(provider, status, mode, request_json, created_at, updated_at, created_by) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?);";
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(connection.db, kInsertSql, -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
@@ -201,6 +203,13 @@ ImportCreateBatchOutcome DataImportStore::create_batch(std::string_view provider
     sqlite3_bind_text(stmt, 4, request_text.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 5, now.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(stmt, 6, now.c_str(), -1, SQLITE_TRANSIENT);
+    // 空属主 → NULL（契约：NULL = CLI / 遗留批次，不等于「所有人可用」）。
+    if (created_by.empty()) {
+        sqlite3_bind_null(stmt, 7);
+    } else {
+        sqlite3_bind_text(stmt, 7, created_by.data(), static_cast<int>(created_by.size()),
+                          SQLITE_TRANSIENT);
+    }
     rc = sqlite3_step(stmt);
     const int step_rc = rc;
     const std::string step_error =
@@ -247,14 +256,21 @@ ImportLoadBatchOutcome DataImportStore::load_batch(std::int64_t batch_id) const 
     return outcome;
 }
 
-ImportListBatchesOutcome DataImportStore::list_batches(int limit) const {
+ImportListBatchesOutcome DataImportStore::list_batches(int limit, std::string_view owner) const {
     const std::string path = platform_db_path_ ? platform_db_path_() : std::string();
     Connection connection = connect_platform(path, busy_timeout_ms_);
     if (connection.status != ImportStoreStatus::Ok) {
         return failure_outcome<ImportListBatchesOutcome>(connection.status, connection.error);
     }
-    const std::string select_sql =
-        batch_select_sql("FROM data_import_batches ORDER BY batch_id DESC LIMIT ?");
+    // 没有属主上下文 = 没有可返回的批次：`WHERE created_by = ''` 虽也不会匹配 NULL，但显式
+    // 早返回更能表达契约语义（NULL 不等于公共批次，空 owner 不得退化成「匹配 NULL」）。
+    if (owner.empty()) {
+        ImportListBatchesOutcome outcome;
+        outcome.status = ImportStoreStatus::Ok;
+        return outcome;
+    }
+    const std::string select_sql = batch_select_sql(
+        "FROM data_import_batches WHERE created_by = ? ORDER BY batch_id DESC LIMIT ?");
     sqlite3_stmt* stmt = nullptr;
     int rc = sqlite3_prepare_v2(connection.db, select_sql.c_str(), -1, &stmt, nullptr);
     if (rc != SQLITE_OK) {
@@ -262,7 +278,8 @@ ImportListBatchesOutcome DataImportStore::list_batches(int limit) const {
             classify_sqlite_failure(rc, sqlite3_errmsg(connection.db)),
             sqlite3_errmsg(connection.db));
     }
-    sqlite3_bind_int(stmt, 1, limit);
+    sqlite3_bind_text(stmt, 1, owner.data(), static_cast<int>(owner.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 2, limit);
     ImportListBatchesOutcome outcome;
     outcome.status = ImportStoreStatus::Ok;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {

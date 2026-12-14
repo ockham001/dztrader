@@ -183,6 +183,8 @@ protected:
         // 真 platform.db 做 admin 判定（ControllerBase → Repository）。
         repo_ = std::make_shared<Repository>(dir_ / "platform.db");
         repo_->create_user("admin", "Administrator", "admin@test.com", "pass", "admin");
+        // #838：第二个 admin —— 「同为 admin 也拿不到别人批次」的属主边界用例需要两个 admin。
+        repo_->create_user("admin2", "Administrator Two", "admin2@test.com", "pass", "admin");
         repo_->create_user("regular", "Regular User", "reg@test.com", "pass", "user");
 
         rebuild_service();
@@ -350,16 +352,20 @@ protected:
     }
 
     /// 原生插入一条批次头（预置状态机各状态用；`status` 由用例指定，其余列取最小合法值）。
+    ///
+    /// @param created_by 批次属主（`#838`）；空串 = 列写 NULL（CLI / 遗留批次），
+    ///                   这类批次对任何 REST 用户都不可见、不可操作（契约 §2.12）。
     std::int64_t insert_batch(const std::string& status,
                               const std::string& mode = "fill_gaps",
                               const nlohmann::json& summary = nlohmann::json(),
                               const nlohmann::json& failure = nlohmann::json(),
-                              const std::string& committed_at = {}) {
+                              const std::string& committed_at = {},
+                              const std::string& created_by = std::string("admin")) {
         static constexpr const char* kInsertSql =
             "INSERT INTO data_import_batches "
             "(provider, status, mode, request_json, summary_json, failure_json, created_at, "
-            "updated_at, committed_at) "
-            "VALUES ('gm', ?, ?, ?, ?, ?, '2026-12-12T00:00:00Z', '2026-12-12T00:00:05Z', ?);";
+            "updated_at, committed_at, created_by) "
+            "VALUES ('gm', ?, ?, ?, ?, ?, '2026-12-12T00:00:00Z', '2026-12-12T00:00:05Z', ?, ?);";
         const nlohmann::json request = nlohmann::json{
             {"product_classes", nlohmann::json::array({"futures"})},
             {"exchanges", nlohmann::json::array({"CZCE"})},
@@ -384,6 +390,7 @@ protected:
         bind_text_or_null(stmt, 4, summary.is_null() ? std::string() : summary.dump());
         bind_text_or_null(stmt, 5, failure.is_null() ? std::string() : failure.dump());
         bind_text_or_null(stmt, 6, committed_at);
+        bind_text_or_null(stmt, 7, created_by);
         std::int64_t batch_id = -1;
         if (sqlite3_step(stmt) == SQLITE_DONE) {
             batch_id = sqlite3_last_insert_rowid(db);
@@ -536,6 +543,12 @@ protected:
             "SELECT request_json FROM data_import_batches WHERE batch_id = ?;", batch_id);
     }
 
+    /// 批次属主列（NULL = 空串；「无属主」用独立的 `<null>` 查询断言，见用例）。
+    std::string batch_created_by(std::int64_t batch_id) {
+        return query_platform_scalar(
+            "SELECT created_by FROM data_import_batches WHERE batch_id = ?;", batch_id);
+    }
+
     /// 行情库 `instruments` 的真实行数（取消用例的「合约表一行不动」独立证据）。
     std::int64_t count_market_instruments() {
         sqlite3* db = nullptr;
@@ -647,6 +660,9 @@ TEST_F(DataImportCtrlTest, CreateBatchReturns202AndSpawnsFetch) {
     EXPECT_FALSE(body.value("created_at", "").empty());
     EXPECT_EQ(body.value("poll_after_ms", 0), 1000);
     EXPECT_EQ(batch_status(batch_id), "fetching");
+    // #838：属主 = 请求的 JWT 主体（admin），且不进入响应投影（契约 §2.12 属主段）。
+    EXPECT_EQ(batch_created_by(batch_id), "admin");
+    EXPECT_FALSE(body.contains("created_by")) << body.dump();
 
     // 取数子进程恰好一次：`dzdp_gm fetch --product-class … --exchange … --scope latest
     // --mode fill_gaps --batch-id N --provider gm`。
@@ -902,12 +918,18 @@ TEST_F(DataImportCtrlTest, ListBatchesRejectsInvalidLimit) {
 }
 
 TEST_F(DataImportCtrlTest, ListBatchesReadableByRegularUser) {
+    // 读端点已认证即可（handler 内不判 admin；契约 §2.12.3），但只返回**本人创建的**批次：
+    // admin 的批次对 regular 用户不可见（#838 属主过滤）。
     ASSERT_GT(insert_batch("failed"), 0);
-    // 读端点已认证即可（handler 内不判 admin；契约 §2.12.3）。
+    const std::int64_t own = insert_batch("failed", "fill_gaps", nlohmann::json(), nlohmann::json(),
+                                          std::string(), "regular");
+    ASSERT_GT(own, 0);
     const drogon::HttpResponsePtr response = get_list({}, std::string("regular"));
     ASSERT_NE(response, nullptr);
     EXPECT_EQ(response->getStatusCode(), drogon::k200OK);
-    EXPECT_EQ(body_of(response)["batches"].size(), 1U);
+    const nlohmann::json body = body_of(response);
+    ASSERT_EQ(body["batches"].size(), 1U) << body.dump();
+    EXPECT_EQ(body["batches"][0]["batch_id"].get<std::int64_t>(), own);
 }
 
 // ======================================================================
@@ -1076,10 +1098,11 @@ TEST_F(DataImportCtrlTest, GetBatchDoesNotReconcileInFlightCommit) {
 }
 
 TEST_F(DataImportCtrlTest, GetBatchReadableByRegularUser) {
-    const std::int64_t batch_id = insert_batch("ready");
+    // 读端点不判 admin（认证由 advice 层保证；契约 §2.12.3），但**仅属主可读**（#838）。
+    const std::int64_t batch_id = insert_batch("ready", "fill_gaps", nlohmann::json(),
+                                               nlohmann::json(), std::string(), "regular");
     ASSERT_GT(batch_id, 0);
     ASSERT_TRUE(insert_staging_row(batch_id, "MA601"));
-    // 读端点不判 admin（认证由 advice 层保证；契约 §2.12.3）。
     const drogon::HttpResponsePtr response =
         get_detail(std::to_string(batch_id), std::string("regular"));
     ASSERT_NE(response, nullptr);
@@ -1837,6 +1860,169 @@ TEST_F(DataImportCtrlTest, EndpointsReturn500WhenServiceNotWired) {
             [&captured](const drogon::HttpResponsePtr& response) { captured = response; }, "1");
         expect_import_failed(captured);
     }
+}
+
+// ======================================================================
+// 批次属主与可见性（契约 §2.12「批次属主与可见性（#838）」）
+// ======================================================================
+
+TEST_F(DataImportCtrlTest, ListOnlyReturnsOwnBatchesAndFiltersBeforeLimit) {
+    // A(admin) 两个批次、B(admin2) 一个批次；列表按当前用户过滤，`limit` 在过滤之后生效
+    // （契约 §2.12.3：不泄露他人批次的存在与 ID）。
+    const std::int64_t a_older = insert_batch("failed");
+    const std::int64_t a_newer = insert_batch("ready");
+    const std::int64_t b_own = insert_batch("failed", "fill_gaps", nlohmann::json(),
+                                            nlohmann::json(), std::string(), "admin2");
+    ASSERT_GT(a_older, 0);
+    ASSERT_GT(a_newer, a_older);
+    ASSERT_GT(b_own, a_newer);
+
+    const nlohmann::json a_all = body_of(get_list({}, std::string("admin")));
+    ASSERT_EQ(a_all["batches"].size(), 2U) << a_all.dump();
+    EXPECT_EQ(a_all["batches"][0]["batch_id"].get<std::int64_t>(), a_newer);
+    EXPECT_EQ(a_all["batches"][1]["batch_id"].get<std::int64_t>(), a_older);
+
+    // limit=1：先按属主过滤出 A 的两个，再取最新一个（B 的批次不得占掉名额）。
+    const nlohmann::json a_limited = body_of(get_list("1", std::string("admin")));
+    ASSERT_EQ(a_limited["batches"].size(), 1U) << a_limited.dump();
+    EXPECT_EQ(a_limited["batches"][0]["batch_id"].get<std::int64_t>(), a_newer);
+
+    const nlohmann::json b_all = body_of(get_list({}, std::string("admin2")));
+    ASSERT_EQ(b_all["batches"].size(), 1U) << b_all.dump();
+    EXPECT_EQ(b_all["batches"][0]["batch_id"].get<std::int64_t>(), b_own);
+}
+
+TEST_F(DataImportCtrlTest, NonOwnerDetailIsForbiddenBeforePreviewAndReconcile) {
+    // ready 批次：B 拿不到详情 / 预览（判定先于预览重算，不 spawn 任何子进程）。
+    const std::int64_t ready_id = insert_batch("ready");
+    ASSERT_GT(ready_id, 0);
+    ASSERT_TRUE(insert_staging_row(ready_id, "MA601"));
+    runner_.invocations.clear();
+    const drogon::HttpResponsePtr forbidden =
+        get_detail(std::to_string(ready_id), std::string("admin2"));
+    expect_error(forbidden, drogon::k403Forbidden, "batch_not_owned", "batch not owned");
+    EXPECT_FALSE(body_of(forbidden).contains("preview")) << body_of(forbidden).dump();
+    EXPECT_TRUE(runner_.invocations.empty());
+
+    // 「结果未确认」批次：B 的详情同样 403，且判定先于核对 —— gc 不得被 spawn。
+    const std::int64_t unconfirmed =
+        insert_batch("committing", "fill_gaps", nlohmann::json(),
+                     nlohmann::json{{"code", "commit_unconfirmed"}, {"message", "timeout"}});
+    ASSERT_GT(unconfirmed, 0);
+    expect_error(get_detail(std::to_string(unconfirmed), std::string("admin2")),
+                 drogon::k403Forbidden, "batch_not_owned", "batch not owned");
+    EXPECT_TRUE(runner_.invocations.empty()) << "非属主详情不得触发结果核对子进程";
+
+    // A（属主）仍可读，ready 批次照常带 preview。
+    const drogon::HttpResponsePtr own_detail = get_detail(std::to_string(ready_id));
+    ASSERT_NE(own_detail, nullptr);
+    EXPECT_EQ(own_detail->getStatusCode(), drogon::k200OK);
+    const nlohmann::json own_body = body_of(own_detail);
+    EXPECT_TRUE(own_body.contains("preview"));
+    // created_by 是服务端内部字段，不出现在任何 REST 响应投影里（契约 §2.12 属主段）。
+    EXPECT_FALSE(own_body["batch"].contains("created_by")) << own_body.dump();
+}
+
+TEST_F(DataImportCtrlTest, NonOwnerCommitAndCancelAreForbiddenWithoutSpawning) {
+    const ReadyBatch batch = prepare_ready_batch();
+    ASSERT_GT(batch.batch_id, 0);
+    ASSERT_FALSE(batch.market_version.empty());
+    const std::string id_text = std::to_string(batch.batch_id);
+    runner_.invocations.clear();
+
+    // B 提交：403 batch_not_owned，且不 spawn、状态不变（契约 §2.12.4 判序）。
+    expect_error(
+        post_commit(id_text, nlohmann::json{{"market_version", batch.market_version}}.dump(),
+                    std::string("admin2")),
+        drogon::k403Forbidden, "batch_not_owned", "batch not owned");
+    // B 取消：同样 403，不 spawn、不删暂存（契约 §2.12.5 判序）。
+    expect_error(post_cancel(id_text, std::string("admin2")), drogon::k403Forbidden,
+                 "batch_not_owned", "batch not owned");
+    EXPECT_TRUE(runner_.invocations.empty()) << "非属主的提交 / 取消不得触发子进程";
+    EXPECT_EQ(batch_status(batch.batch_id), "ready") << "非属主操作不得推进状态机";
+
+    // A（属主）仍可提交：证明 403 来自属主边界而不是端点坏了。
+    runner_.handler = [batch_id = batch.batch_id](const ImportCommandSpec&) {
+        return FakeCommandRunner::completed(marketstore::kImportExitOk,
+                                            nlohmann::json{{"batch_id", batch_id},
+                                                           {"status", "committed"},
+                                                           {"summary", summary_counts(1, 0, 0, 0)},
+                                                           {"committed_at", "2026-12-13T00:00:00Z"}}
+                                                .dump());
+    };
+    const drogon::HttpResponsePtr committed = commit_batch(batch);
+    ASSERT_NE(committed, nullptr);
+    EXPECT_EQ(committed->getStatusCode(), drogon::k200OK);
+    ASSERT_EQ(runner_.invocations.size(), 1U);
+    ASSERT_GE(runner_.invocations[0].spec.argv.size(), 2U);
+    EXPECT_EQ(runner_.invocations[0].spec.argv[1], "commit");
+}
+
+TEST_F(DataImportCtrlTest, OwnershipCheckPrecedesStateMachine) {
+    // 契约 §2.12.4 / §2.12.5：属主判定**先于**状态判定 —— B 对 A 的 discarded 批次提交 / 取消
+    // 必须仍是 403 batch_not_owned，而不是 400 invalid_batch_state（不泄露批次状态）。
+    const std::int64_t discarded = insert_batch("discarded");
+    ASSERT_GT(discarded, 0);
+    const std::string id_text = std::to_string(discarded);
+    runner_.invocations.clear();
+    expect_error(
+        post_commit(id_text, nlohmann::json{{"market_version", "mv1-00000000000000aa"}}.dump(),
+                    std::string("admin2")),
+        drogon::k403Forbidden, "batch_not_owned", "batch not owned");
+    expect_error(post_cancel(id_text, std::string("admin2")), drogon::k403Forbidden,
+                 "batch_not_owned", "batch not owned");
+    EXPECT_TRUE(runner_.invocations.empty());
+}
+
+TEST_F(DataImportCtrlTest, LegacyBatchWithoutOwnerIsInvisibleAndForbidden) {
+    // CLI 直接创建 / #838 之前的遗留批次：created_by 列为 NULL。契约 §2.12：NULL 不等于
+    // 「所有人可用」——对所有 REST 用户不可见、不可操作（与「属主是别人」同一个 403）。
+    const std::int64_t legacy = insert_batch("ready", "fill_gaps", nlohmann::json(),
+                                             nlohmann::json(), std::string(), std::string());
+    ASSERT_GT(legacy, 0);
+    ASSERT_TRUE(insert_staging_row(legacy, "MA601"));
+    // oracle：列确实是 NULL（不是空串）。
+    EXPECT_EQ(
+        query_platform_scalar("SELECT COALESCE(created_by, '<null>') FROM data_import_batches "
+                              "WHERE batch_id = ?;",
+                              legacy),
+        "<null>");
+
+    const std::string id_text = std::to_string(legacy);
+    for (const char* user : {"admin", "admin2", "regular"}) {
+        SCOPED_TRACE(user);
+        const drogon::HttpResponsePtr list = get_list({}, std::string(user));
+        ASSERT_NE(list, nullptr);
+        EXPECT_EQ(list->getStatusCode(), drogon::k200OK);
+        EXPECT_TRUE(body_of(list)["batches"].empty()) << "无属主批次不得出现在任何用户列表";
+        expect_error(get_detail(id_text, std::string(user)), drogon::k403Forbidden,
+                     "batch_not_owned", "batch not owned");
+    }
+    runner_.invocations.clear();
+    expect_error(
+        post_commit(id_text, nlohmann::json{{"market_version", "mv1-00000000000000aa"}}.dump(),
+                    std::string("admin")),
+        drogon::k403Forbidden, "batch_not_owned", "batch not owned");
+    expect_error(post_cancel(id_text, std::string("admin")), drogon::k403Forbidden,
+                 "batch_not_owned", "batch not owned");
+    EXPECT_TRUE(runner_.invocations.empty());
+
+    // 对照：A 自己的批次仍在自己的列表里（过滤不是「全空」）。
+    ASSERT_GT(insert_batch("failed"), 0);
+    EXPECT_EQ(body_of(get_list({}, std::string("admin")))["batches"].size(), 1U);
+}
+
+TEST_F(DataImportCtrlTest, OwnerComparisonIsByteExact) {
+    // 契约 §2.12：属主比较是字节相等（不做大小写折叠 / 别名归一）。
+    const std::int64_t batch_id = insert_batch("failed", "fill_gaps", nlohmann::json(),
+                                               nlohmann::json(), std::string(), "Admin");
+    ASSERT_GT(batch_id, 0);
+    const std::string id_text = std::to_string(batch_id);
+    expect_error(get_detail(id_text, std::string("admin")), drogon::k403Forbidden,
+                 "batch_not_owned", "batch not owned");
+    const drogon::HttpResponsePtr own_detail = get_detail(id_text, std::string("Admin"));
+    ASSERT_NE(own_detail, nullptr);
+    EXPECT_EQ(own_detail->getStatusCode(), drogon::k200OK);
 }
 
 }  // namespace

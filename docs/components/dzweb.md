@@ -95,8 +95,9 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 另有按用户偏好表 `user_preferences`（#859，契约 rest §2.13 / ADR 0084；`user_id` / `pref_key` / `value_json` /
 `version` / `updated_at`，主键 `(user_id, pref_key)`；表声明在 `apps/webui/user_preference_schema.h`，DDL 由
 `dbschema::build_schema_ddl` 机械生成）——`user_id` 的语义是 **JWT 主体**（当前实现 = 用户名），不是 `users.id`。
-批次头 11 列含映射期跳过统计承载列 `skipped_json`（#857，可空）；`CREATE TABLE IF NOT EXISTS` 不会给
-已存在的旧库加列，`run_schema` 在建表后调 `marketstore::migrate_import_batch_schema()` 按声明补列。
+批次头 12 列含映射期跳过统计承载列 `skipped_json`（#857，可空）与批次属主列 `created_by`（#838，
+可空）；`CREATE TABLE IF NOT EXISTS` 不会给已存在的旧库加列，`run_schema` 在建表后调
+`marketstore::migrate_import_batch_schema()` 按声明补列。
 
 > **交易小节/集合竞价三表已不在这里**（ADR 0073 决策 4）：它们连同 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所
 > 默认种子一起搬到**行情库** `market.db`，改由 master 启动期的 `marketstore::ensure_market_db()` 建库并写入。
@@ -182,8 +183,17 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   `POST /api/data-import/batches`（创建并触发取数，202）、`GET /api/data-import/batches`（最近批次，倒序）、
   `GET /api/data-import/batches/{id}`（批次详情；`ready` 时附带按当前库重算的预览）、
   `POST …/{id}/commit`、`POST …/{id}/cancel`。批次写端点仅 admin（`403 admin_required`）、批次读端点
-  已认证即可；**配置读端点也仅 admin**（返回凭据的脱敏投影）。沿用「JWT advice 全局鉴权 + handler 内判
-  admin」的既有模式，不另起鉴权。
+  已认证即可**但只覆盖本人创建的批次**；**配置读端点也仅 admin**（返回凭据的脱敏投影）。沿用「JWT
+  advice 全局鉴权 + handler 内判 admin」的既有模式，不另起鉴权。
+- **批次属主与可见性**（#838，契约 §2.12「批次属主与可见性」）：批次头 `data_import_batches.created_by`
+  （可空 TEXT，旧库由 `migrate_import_batch_schema()` 自动补列）记创建时的 JWT 主体。`GET /batches`
+  只返回**本人**批次（limit 在属主过滤之后生效，不泄露他人批次 ID）；详情 / 提交 / 取消对非属主一律
+  403 `batch_not_owned`，且**判定先于状态机、版本比对、预览重算与未确认核对**（非属主拿不到状态 /
+  预览，也不会触发子进程）。**v1 无接管**（不因超时 / 同为 admin / 批次在途过久而转移属主）。CLI 直接
+  创建的批次 `created_by=NULL`，对 REST 不可见、不可操作（CLI 自身不判属主）；旧库既有批次迁移后
+  同样为空——暂存由 gc 回收、批次头行保留，对 REST 永久失效（不影响合约表）。前端向导恢复在途批次直接用
+  `GET /batches` 的返回值，服务端过滤后不再做本地过滤（`ImportWizardCard.vue` 的
+  `resumeInFlightBatch` 只看列表首条在途批次）。
 - **提供商配置**（#822，契约 §2.12.1）：存储是独立配置文件 `configs/dzdp_gm.json`（明文 token、缺失时
   自愈生成默认值、仓库无模板），读写 / 校验 / 脱敏的唯一实现在
   `libs/platform/include/dztrader/platform/data_provider_config.h`（既 #819 `dzdp_gm` 读端复用，dzweb 不另写解析）。

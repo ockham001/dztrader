@@ -88,17 +88,23 @@ TEST_F(ImportStagingSchemaTest, BatchHeaderDeclarationHasContractShape) {
     const dbschema::TableSchema& batch = instrument_import_batch_schema();
     EXPECT_EQ(std::string(batch.name), "data_import_batches");
     // 契约 rest §2.12.3 的批次形状：批次标识 / 提供商 / 状态 / 模式 / 请求参数 / 汇总 /
-    // 失败 / 创建与更新时间 / 提交时间 + 映射期跳过统计（#857，追加在末尾）。
+    // 失败 / 创建与更新时间 / 提交时间 + 映射期跳过统计（#857）+ 批次属主（#838），后两列
+    // 追加在末尾（旧库 ALTER 与新建表的物理列序一致）。
     const std::vector<std::string> expected = {
         "batch_id",     "provider",   "status",     "mode",         "request_json", "summary_json",
-        "failure_json", "created_at", "updated_at", "committed_at", "skipped_json"};
+        "failure_json", "created_at", "updated_at", "committed_at", "skipped_json", "created_by"};
     std::vector<std::string> actual;
     for (const dbschema::ColumnSchema& column : batch.columns) {
         actual.emplace_back(column.name);
     }
     EXPECT_EQ(actual, expected);
-    // 跳过统计列必须可空：无跳过 = NULL（REST 投影省略键），不能写 `{}` / 空串占位。
+    ASSERT_EQ(actual.size(), 12U);
+    // 追加的两列都必须可空：无跳过 = NULL（REST 投影省略键，不能写 `{}` / 空串占位）；
+    // 无属主（CLI 直接创建 / 遗留批次）= NULL，且 NULL 不等于「所有 REST 用户可用」。
+    EXPECT_FALSE(batch.columns[10].not_null);
     EXPECT_FALSE(batch.columns.back().not_null);
+    EXPECT_EQ(batch.columns.back().name, "created_by");
+    EXPECT_EQ(batch.columns.back().type, dbschema::ColumnType::Text);
     const std::span<const std::string_view> key = dbschema::business_key_columns(batch);
     ASSERT_EQ(key.size(), 1u);
     EXPECT_EQ(key[0], "batch_id");
@@ -125,13 +131,15 @@ TEST_F(ImportStagingSchemaTest, MigrationAddsSkippedColumnToLegacyBatchTable) {
     // 迁移幂等：第二次调用不改任何东西、也不报错。
     EXPECT_EQ(migrate_import_batch_schema(db.get()), "");
 
-    // 物理表 11 列，最后一列是可空的 skipped_json；旧行仍在、新列为 NULL。
+    // 物理表 12 列，末尾两列是可空的 skipped_json（#857）与 created_by（#838）；旧行仍在、
+    // 两列均为 NULL。
     sqlite3_stmt* stmt = nullptr;
     ASSERT_EQ(
         sqlite3_prepare_v2(db.get(), "PRAGMA table_info(data_import_batches)", -1, &stmt, nullptr),
         SQLITE_OK);
     std::vector<std::string> columns;
     bool skipped_nullable = false;
+    bool owner_nullable = false;
     while (sqlite3_step(stmt) == SQLITE_ROW) {
         const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
         const std::string column_name = name != nullptr ? name : "";
@@ -139,15 +147,80 @@ TEST_F(ImportStagingSchemaTest, MigrationAddsSkippedColumnToLegacyBatchTable) {
         if (column_name == "skipped_json") {
             skipped_nullable = sqlite3_column_int(stmt, 3) == 0;
         }
+        if (column_name == "created_by") {
+            owner_nullable = sqlite3_column_int(stmt, 3) == 0;
+        }
     }
     sqlite3_finalize(stmt);
-    ASSERT_EQ(columns.size(), 11U);
-    EXPECT_EQ(columns.back(), "skipped_json");
+    ASSERT_EQ(columns.size(), 12U);
+    EXPECT_EQ(columns[columns.size() - 2], "skipped_json");
+    EXPECT_EQ(columns.back(), "created_by");
     EXPECT_TRUE(skipped_nullable);
+    EXPECT_TRUE(owner_nullable);
     EXPECT_EQ(marketstore::test::query_count(db.get(), "SELECT COUNT(*) FROM data_import_batches"),
               1);
     EXPECT_EQ(marketstore::test::query_scalar(
                   db.get(), "SELECT COALESCE(skipped_json, '<null>') FROM data_import_batches")
+                  .text,
+              "<null>");
+    EXPECT_EQ(marketstore::test::query_scalar(
+                  db.get(), "SELECT COALESCE(created_by, '<null>') FROM data_import_batches")
+                  .text,
+              "<null>");
+}
+
+TEST_F(ImportStagingSchemaTest, MigrationAddsCreatedByColumnToLegacyElevenColumnTable) {
+    // 模拟 #838 之前的 11 列旧库（#857 的 skipped_json 已有、created_by 还没有）：
+    // 迁移必须补上可空的 created_by，且既有列与旧行值原样保留（只加列，不改写）。
+    exec_on_platform_db(path_,
+                        "CREATE TABLE data_import_batches ("
+                        "batch_id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, "
+                        "status TEXT NOT NULL, mode TEXT NOT NULL, request_json TEXT NOT NULL, "
+                        "summary_json TEXT, failure_json TEXT, created_at TEXT NOT NULL, "
+                        "updated_at TEXT NOT NULL, committed_at TEXT, skipped_json TEXT)");
+    exec_on_platform_db(path_,
+                        "INSERT INTO data_import_batches "
+                        "(provider, status, mode, request_json, created_at, updated_at, "
+                        "skipped_json) "
+                        "VALUES ('gm', 'ready', 'fill_gaps', '{}', '2026-12-12T00:00:00Z', "
+                        "'2026-12-12T00:00:05Z', '{\"virtual_contract\":659}')");
+
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    EXPECT_EQ(migrate_import_batch_schema(db.get()), "");
+    // 迁移幂等：第二次调用不再 ALTER、也不报错。
+    EXPECT_EQ(migrate_import_batch_schema(db.get()), "");
+
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(db.get(), "PRAGMA table_info(data_import_batches)", -1, &stmt, nullptr),
+        SQLITE_OK);
+    std::vector<std::string> columns;
+    bool owner_nullable = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const std::string column_name = name != nullptr ? name : "";
+        columns.push_back(column_name);
+        if (column_name == "created_by") {
+            owner_nullable = sqlite3_column_int(stmt, 3) == 0;
+        }
+    }
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(columns.size(), 12U);
+    EXPECT_EQ(columns[10], "skipped_json");  // 新列只追加在末尾，不重排既有列
+    EXPECT_EQ(columns.back(), "created_by");
+    EXPECT_TRUE(owner_nullable);
+    // 旧行未被清空 / 改写：行数、既有列值（含 #857 的跳过统计）都保持原样。
+    EXPECT_EQ(marketstore::test::query_count(db.get(), "SELECT COUNT(*) FROM data_import_batches"),
+              1);
+    EXPECT_EQ(
+        marketstore::test::query_scalar(db.get(),
+                                        "SELECT provider || '/' || status || '/' || skipped_json "
+                                        "FROM data_import_batches")
+            .text,
+        "gm/ready/{\"virtual_contract\":659}");
+    EXPECT_EQ(marketstore::test::query_scalar(
+                  db.get(), "SELECT COALESCE(created_by, '<null>') FROM data_import_batches")
                   .text,
               "<null>");
 }

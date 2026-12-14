@@ -32,6 +32,9 @@ drogon::HttpStatusCode http_status_of(ImportEndpointStatus status) {
             return drogon::k400BadRequest;
         case ImportEndpointStatus::NotFound:
             return drogon::k404NotFound;
+        case ImportEndpointStatus::NotOwned:
+            // 契约 §2.12「批次属主与可见性」：非属主（含 CLI / 遗留无属主批次）一律 403。
+            return drogon::k403Forbidden;
         case ImportEndpointStatus::ProviderNotConfigured:
         case ImportEndpointStatus::BatchBusy:
         case ImportEndpointStatus::PreviewStale:
@@ -142,7 +145,8 @@ void DataImportCtrl::get_batches(const drogon::HttpRequestPtr& req,
                                nlohmann::json{{"error", "import failed"}}));
         return;
     }
-    service_->list_batches(req->getParameter("limit"),
+    // 列表只返回当前用户创建的批次（服务端 SQL 过滤；契约 §2.12.3，#838）。
+    service_->list_batches(req->getParameter("limit"), authenticated_user(req),
                            [callback = std::move(callback)](ImportEndpointResult result) mutable {
                                callback(json_response(http_status_of(result.status), result.body));
                            });
@@ -151,14 +155,14 @@ void DataImportCtrl::get_batches(const drogon::HttpRequestPtr& req,
 void DataImportCtrl::get_batch(const drogon::HttpRequestPtr& req,
                                std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                                const std::string& batch_id) {
-    (void)req;  // 读端点只做已认证校验（JWT advice 层），handler 内不判权限。
     if (service_ == nullptr) {
         SPDLOG_ERROR("data import service not wired | endpoint=get_batch");
         callback(json_response(drogon::k500InternalServerError,
                                nlohmann::json{{"error", "import failed"}}));
         return;
     }
-    service_->get_batch(batch_id,
+    // 读端点不判 admin（JWT advice 层保证已认证），属主过滤在服务内（契约 §2.12.3，#838）。
+    service_->get_batch(batch_id, authenticated_user(req),
                         [callback = std::move(callback)](ImportEndpointResult result) mutable {
                             callback(json_response(http_status_of(result.status), result.body));
                         });

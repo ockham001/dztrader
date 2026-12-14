@@ -52,7 +52,7 @@ inline constexpr std::string_view kImportBatchIdColumn = "batch_id";
 
 /// 导入批次头一行（`platform.db` 的 `data_import_batches`；契约 rest §2.12.3 的 `batch` 子集）。
 ///
-/// 语义定义与表声明同层（#821）：dzweb 的 REST 层与 `dzdp_*` 工具都按同一份 11 列读批次头，
+/// 语义定义与表声明同层（#821）：dzweb 的 REST 层与 `dzdp_*` 工具都按同一份 12 列读批次头，
 /// 各写一份行结构会在加列 / 改列名时静默错位。时间与 JSON 列保持库里的原始文本——格式化 /
 /// 解析归调用方（本层只做存取，不解释内容）。
 struct ImportBatchRow {
@@ -71,6 +71,10 @@ struct ImportBatchRow {
     /// JSON 的字段集合 / 词表校验归 `import_summary_json.h`，本层只存原始文本——REST 投影
     /// 与 CLI 读取都经那一份序列化实现。
     std::string skipped_json;
+    /// 批次属主（创建时的 JWT 主体；#838）。空 = 库列 NULL = CLI 直接创建 / #838 之前的
+    /// 遗留批次——这类批次对 REST 不可见、不可操作（契约 rest §2.12「批次属主与可见性」）。
+    /// CLI 不判属主（受信运维路径），只有 dzweb 的批次端点做属主过滤。
+    std::string created_by;
 };
 
 /// 导入批次头 / 暂存行时间列的**唯一格式**：UTC ISO8601 秒级（`YYYY-MM-DDTHH:MM:SSZ`）。
@@ -101,17 +105,17 @@ inline constexpr const char* kImportStoreReasonBusy = "busy";
 }
 
 /// 批次头表声明：`batch_id` 自增主键 + 提供商 + 状态 + 模式 + 请求参数 + 汇总 / 失败 +
-/// 三个时间戳 + 映射期跳过统计（#857）。状态与模式的取值域由契约 rest §2.12 固定，本层不做
-/// DB `CHECK`（写端校验）。
+/// 三个时间戳 + 映射期跳过统计（#857）+ 批次属主（#838）。状态与模式的取值域由契约 rest
+/// §2.12 固定，本层不做 DB `CHECK`（写端校验）。
 [[nodiscard]] const dbschema::TableSchema& instrument_import_batch_schema();
 
 /// 旧库迁移：按 {@link instrument_import_batch_schema} 给物理 `data_import_batches` 补齐缺失的
 /// **可空**列（`ALTER TABLE ... ADD COLUMN`；只加不删，不改既有列）。
 ///
 /// 为什么要这一层：`CREATE TABLE IF NOT EXISTS` 不会给已存在的旧表加列，而 `skipped_json`
-/// （#857）是后加的——dzweb（`db_init.cpp`）与 CLI（`StagingStore::open` / `open_existing`）
-/// 都在建表后调本函数，否则旧库上的批次读写会静默落到「no such column」。迁移规则由声明
-/// 机械派生，不在这里写第二份列清单；声明新增可空列时自动跟上。
+/// （#857）/ `created_by`（#838）是后加的——dzweb（`db_init.cpp`）与 CLI（`StagingStore::open`
+/// / `open_existing`）都在建表后调本函数，否则旧库上的批次读写会静默落到「no such column」。
+/// 迁移规则由声明机械派生，不在这里写第二份列清单；声明新增可空列时自动跟上。
 ///
 /// 调用方先跑建表 DDL；表不存在或读不到时返回差异描述（明确失败，不静默 no-op——否则
 /// 后续批次读写会落到「no such column」）。缺不可空列无法用 `ALTER TABLE` 安全补齐（需要

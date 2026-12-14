@@ -123,15 +123,22 @@ public:
     /// @param provider 提供商 id（`gm`）
     /// @param mode_token 导入模式机器码（`fill_gaps` / `overwrite`）
     /// @param request 创建请求的回显形状（契约 §2.12.2：`{product_classes,exchanges,scope}`）
+    /// @param created_by 批次属主（创建时的 JWT 主体原样落库；#838）。空串 = 库列写 NULL，
+    ///                  这类批次对 REST 不可见、不可操作（契约 §2.12「批次属主与可见性」）
     [[nodiscard]] ImportCreateBatchOutcome create_batch(std::string_view provider,
                                                         std::string_view mode_token,
-                                                        const nlohmann::json& request) const;
+                                                        const nlohmann::json& request,
+                                                        std::string_view created_by) const;
 
     /// 读一个批次头；不存在 = `Ok` + `nullopt`。
     [[nodiscard]] ImportLoadBatchOutcome load_batch(std::int64_t batch_id) const;
 
     /// 最近批次（`batch_id` 倒序；`limit` 已由调用方夹到 1..100）。
-    [[nodiscard]] ImportListBatchesOutcome list_batches(int limit) const;
+    ///
+    /// 只返回 `created_by == owner` 的批次（契约 §2.12.3：不泄露他人批次的存在与 ID）。
+    /// @param owner 当前用户（空串 = 没有属主上下文 → 空结果；**不**匹配 SQL NULL，
+    ///              NULL 是 CLI / 遗留批次，对任何 REST 用户都不可见）
+    [[nodiscard]] ImportListBatchesOutcome list_batches(int limit, std::string_view owner) const;
 
     /// 把批次置 `failed` 并写失败分类；**条件**更新（只命中 `status = fetching`，
     /// 避免覆盖子进程已经写好的终态 / 分类）。
