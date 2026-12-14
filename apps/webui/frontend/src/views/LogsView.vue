@@ -5,7 +5,6 @@ import { useSystemStore } from '@/stores/system'
 import { formatBytes } from '@/composables/format'
 import { useWebSocket } from '@/composables/wsClient'
 import Dropdown from '@/components/shared/Dropdown.vue'
-import type { DropdownItem } from '@/components/shared/Dropdown.vue'
 import DatePicker from '@/components/shared/DatePicker.vue'
 import LogViewerTab from '@/components/logs/LogViewerTab.vue'
 import LogAnalysisTab from '@/components/logs/LogAnalysisTab.vue'
@@ -18,11 +17,6 @@ const logBrowserEl = ref<HTMLElement | null>(null)
 const sidebarFlex = ref(240)
 interface DragInfo { startPos: number; startWidth: number }
 const dragInfo = ref<DragInfo | null>(null)
-
-const loggerFilterItems = computed<DropdownItem[]>(() => [
-  { value: '', label: '全部 Logger' },
-  ...store.loggerOptions.map(log => ({ value: log, label: log })),
-])
 
 async function handleSelectFile(path: string, logger: string): Promise<void> {
   if (store.tailEnabled) {
@@ -83,13 +77,15 @@ async function onFileListKeydown(e: KeyboardEvent): Promise<void> {
 }
 
 async function handleLoggerFilterChange(value: string | number): Promise<void> {
-  store.fileLoggerFilter = String(value)
-  await store.loadFiles(true)
+  await store.applyFileLoggerFilter(String(value))
 }
 
 async function handleDateFilterChange(value: string): Promise<void> {
-  store.fileDateFilter = value
-  await store.loadFiles(true)
+  await store.applyFileDateFilter(value)
+}
+
+async function handleClearFileFilters(): Promise<void> {
+  await store.clearFileFilters()
 }
 
 async function handleRefreshFiles(): Promise<void> {
@@ -186,7 +182,7 @@ onUnmounted(() => {
             </div>
             <div class="log-browser__filter">
               <Dropdown
-                :items="loggerFilterItems"
+                :items="store.loggerFilterItems"
                 :model-value="store.fileLoggerFilter"
                 placeholder="全部 Logger"
                 @update:model-value="handleLoggerFilterChange"
@@ -231,7 +227,22 @@ onUnmounted(() => {
                 </div>
               </div>
               <div v-if="store.filesLoading" class="log-browser__file-empty">加载中...</div>
-              <div v-if="!store.filesLoading && store.files.length === 0" class="log-browser__file-empty">暂无日志文件</div>
+              <!-- #853：空列表要能区分「筛得太窄」与「本来就没有文件」 -->
+              <div
+                v-if="!store.filesLoading && store.files.length === 0"
+                class="log-browser__file-empty"
+                data-test="log-files-empty"
+              >
+                <template v-if="store.hasFileFilters">
+                  <div>没有匹配当前筛选条件的日志文件</div>
+                  <button
+                    class="ds-btn ds-btn--secondary ds-btn--sm log-browser__file-empty-action"
+                    type="button"
+                    @click="handleClearFileFilters"
+                  >清除筛选</button>
+                </template>
+                <template v-else>暂无日志文件</template>
+              </div>
             </div>
             <button
               v-if="store.filesHasMore && !store.filesLoading"
@@ -466,6 +477,10 @@ onUnmounted(() => {
   font-size: var(--body-sm-font-size);
 }
 
+.log-browser__file-empty-action {
+  margin-top: var(--spacer-8);
+}
+
 .log-browser__load-more {
   margin: var(--spacer-8);
   justify-content: center;
@@ -509,6 +524,16 @@ onUnmounted(() => {
     border-radius: var(--radius-12);
     background: var(--bg-base-secondary);
     overflow: hidden;
+  }
+}
+
+/* ===== #853：手机（<768）侧栏的 logger / 日期筛选让位给查看器的「筛选」按钮 =====
+   收起的**行为分支**（按钮 vs 展开的面板）走 useBreakpoint 的 md=768，本段只负责
+   把桌面形态的这两个控件从布局里移走——两处对同一宽度（767.98 / 768）给出同一判断。 */
+@media (max-width: 767.98px) {
+  .log-browser__filter,
+  .log-browser__date-filter {
+    display: none;
   }
 }
 </style>

@@ -23,6 +23,16 @@ const CONTROL_TIMEOUT_MS = 10_000
 export const LOG_LEVELS: LogLevel[] = ['trace', 'debug', 'info', 'warning', 'error', 'critical', 'off']
 const FILE_PAGE_SIZE = 30
 
+/** 日志页四个筛选条件的键（#853：窄屏收进「筛选」按钮后，徽标与 chips 都按它派生） */
+export type LogFilterKey = 'logger' | 'date' | 'level' | 'keyword'
+
+/** 一条已生效的筛选条件（chips 展示 + 单条移除用） */
+export interface ActiveLogFilter {
+  key: LogFilterKey
+  /** 可读文案（含当前取值）；同时用作移除按钮的 aria-label 片段 */
+  label: string
+}
+
 // 日志领域独立 pending 实例（P3：本领域无跨 store 交互，独立空间）。
 // 模块级单例导出供 store 与 spec 共享同一实例（可重置/可断言）。
 export const logPending = usePending()
@@ -56,6 +66,8 @@ export const useLogsStore = defineStore('logs', () => {
 
   // === Stats ===
   const stats = ref<LogStats | null>(null)
+  /** `stats` 属于哪个文件——空态归因拿它比对，避免切文件瞬间用上一文件的行数下结论 */
+  const statsFile = ref<string>('')
   const statsLoading = ref(false)
 
   // === Aggregate ===
@@ -78,6 +90,36 @@ export const useLogsStore = defineStore('logs', () => {
     const set = new Set(files.value.map(f => f.logger))
     return Array.from(set)
   })
+
+  /// 「全部 Logger」+ 选项的唯一一份：桌面侧栏与窄屏筛选弹层共用（#853），
+  /// 不各写一套占位项（同一事实两处定义会在改文案时漂移）。
+  const loggerFilterItems = computed<{ value: string; label: string }[]>(() => [
+    { value: '', label: '全部 Logger' },
+    ...loggerOptions.value.map(log => ({ value: log, label: log })),
+  ])
+
+  /// 已生效的筛选条件（#853）：顺序固定为「文件条件在前、内容条件在后」，
+  /// 与窄屏按钮徽标计数、chips 行、空态判定共用同一份口径。
+  /// 级别默认 info 也是生效条件——它是真的在筛，界面不该假装没筛。
+  const activeFilters = computed<ActiveLogFilter[]>(() => {
+    const out: ActiveLogFilter[] = []
+    if (fileLoggerFilter.value) out.push({ key: 'logger', label: `Logger：${fileLoggerFilter.value}` })
+    if (fileDateFilter.value) out.push({ key: 'date', label: `日期：${fileDateFilter.value}` })
+    if (levelFilter.value) out.push({ key: 'level', label: `级别 ≥ ${levelFilter.value}` })
+    if (keyword.value) out.push({ key: 'keyword', label: `关键字：${keyword.value}` })
+    return out
+  })
+
+  /// 文件列表是否被筛选（logger / 日期）：文件列表空态据此区分「筛得太窄」与「本来就没有文件」
+  const hasFileFilters = computed(
+    () => fileLoggerFilter.value !== '' || fileDateFilter.value !== '',
+  )
+
+  /// 内容筛选（级别 / 关键字）是否生效：日志行空态据此区分「筛选过窄」与「文件没内容」。
+  /// 与 `activeFilters` 同一组判据，不另写一份（再加条件时只改这里）。
+  const hasContentFilters = computed(
+    () => levelFilter.value !== '' || keyword.value !== '',
+  )
 
   // === Actions ===
   async function loadFiles(reset = false): Promise<void> {
@@ -106,6 +148,25 @@ export const useLogsStore = defineStore('logs', () => {
     } finally {
       filesLoading.value = false
     }
+  }
+
+  /// 文件筛选（logger / 日期）的**唯一实现**：桌面侧栏与窄屏弹层都调它（#853）。
+  /// 筛选变化从首页重拉（loadFiles(true)），与侧栏既有行为一致。
+  async function applyFileLoggerFilter(value: string): Promise<void> {
+    fileLoggerFilter.value = value
+    await loadFiles(true)
+  }
+
+  async function applyFileDateFilter(value: string): Promise<void> {
+    fileDateFilter.value = value
+    await loadFiles(true)
+  }
+
+  /// 两个文件筛选一起清空（列表空态「清除筛选」用）：只发一次列表请求
+  async function clearFileFilters(): Promise<void> {
+    fileLoggerFilter.value = ''
+    fileDateFilter.value = ''
+    await loadFiles(true)
   }
 
   /// 刷新文件列表，保持当前已加载数量和选中状态
@@ -164,12 +225,15 @@ export const useLogsStore = defineStore('logs', () => {
   }
 
   async function loadStats(): Promise<void> {
-    if (!selectedFile.value) return
+    const file = selectedFile.value
+    if (!file) return
     statsLoading.value = true
     try {
-      stats.value = await logsApi.stats({ file: selectedFile.value })
+      stats.value = await logsApi.stats({ file })
+      statsFile.value = file
     } catch {
       stats.value = null
+      statsFile.value = ''
     } finally {
       statsLoading.value = false
     }
@@ -324,13 +388,14 @@ export const useLogsStore = defineStore('logs', () => {
     browserTab, files, filesLoading, selectedFile, selectedLogger, fileLoggerFilter,
     fileDateFilter,
     filesHasMore, lines, totalLines, contentLoading, levelFilter,
-    keyword, tailEnabled, stats, statsLoading, aggregate, aggregateLoading,
+    keyword, tailEnabled, stats, statsFile, statsLoading, aggregate, aggregateLoading,
     expandedPatterns, timeline, timelineLoading, timelineBucket,
     processes,
     // Computed
-    loggerOptions,
+    loggerOptions, loggerFilterItems, activeFilters, hasFileFilters, hasContentFilters,
     // Actions
-    loadFiles, refreshFiles, selectFile, loadContent, loadStats, loadAggregate,
+    loadFiles, applyFileLoggerFilter, applyFileDateFilter, clearFileFilters,
+    refreshFiles, selectFile, loadContent, loadStats, loadAggregate,
     loadTimeline, loadAnalysisData, applySnapshot, applyLogConfig, appendLogLine,
     setProcessLevel, flushProcess,
     togglePatternExpanded, setTailEnabled, isProcessPending,

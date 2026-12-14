@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { nextTick } from 'vue'
 import type { Ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
@@ -7,6 +10,11 @@ import LogViewerTab from '../LogViewerTab.vue'
 import { useLogsStore } from '@/stores/logs'
 import { SELF_LOG_TAIL_DISABLED_TEXT } from '@/composables/logTailNotice'
 import type { WsConnectionState } from '@/composables/wsClient'
+import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { useToastStore } from '@/stores/toast'
+import type { LogLine } from '@/types/api'
+// 样式规则文本断言与 DataSubNav / 交易数据四 tab 共用一份实现（#801/#846）
+import { createStyleRuleBody } from '@/components/trading/__tests__/styleRuleBody'
 
 // --- Mocks ---
 
@@ -44,7 +52,9 @@ vi.mock('vue-virtual-scroller', () => ({
   RecycleScroller: {
     name: 'RecycleScroller',
     props: ['items'],
-    template: '<div><slot /></div>',
+    // 逐项渲染并透传 slot props（复用真实组件 `<RecycleScroller v-slot="{ item }">` 的契约），
+    // 否则行模板拿到 undefined——行渲染相关断言（如复制 #853）无法进行。
+    template: '<div><div v-for="item in items" :key="item.n"><slot :item="item" /></div></div>',
   },
 }))
 
@@ -65,6 +75,38 @@ async function reconnect(): Promise<void> {
   wsMocks.state.ref!.value = 'connected'
   await nextTick()
   await flushPromises()
+}
+
+// ── #853：useBreakpoint 的 md(768) 行为分支 ──────────────────────────────────
+// jsdom 无 matchMedia；用可编程 stub 按当前 mock 宽度应答 min-width 查询，
+// 并收集 change 监听器供用例手动派发（模拟跨断点）。文件级 hook 覆盖下方全部 describe。
+let mockViewportWidth = 1200
+const breakpointListeners = new Set<() => void>()
+
+beforeEach(() => {
+  mockViewportWidth = 1200
+  breakpointListeners.clear()
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    media: query,
+    get matches(): boolean {
+      const m = query.match(/\(min-width:\s*([\d.]+)px\)/)
+      return m ? mockViewportWidth >= Number.parseFloat(m[1]!) : false
+    },
+    addEventListener: (_type: string, cb: () => void) => breakpointListeners.add(cb),
+    removeEventListener: (_type: string, cb: () => void) => breakpointListeners.delete(cb),
+  }))
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  restoreClipboard()
+})
+
+/** 把视口切到 <768（行为分支 = 窄屏筛选面板）并等 Vue 重算 */
+async function setNarrowViewport(): Promise<void> {
+  mockViewportWidth = 390
+  for (const cb of breakpointListeners) cb()
+  await nextTick()
 }
 
 describe('LogViewerTab WS 重连恢复与防抖清理', () => {
@@ -273,6 +315,300 @@ describe('实时开关禁用态解释（#207 C2）', () => {
     expect((w.find('[data-test="log-tail-switch"]').element as HTMLInputElement).disabled).toBe(true)
     expect(w.find('[data-test="log-tail-hint"]').exists()).toBe(false)
 
+    w.unmount()
+  })
+})
+
+// #853：窄屏把四个筛选条件（logger / 日期 / 级别 / 关键字）收进一个带计数的
+// 「筛选」按钮，收起后以 chips 展示；补「复制当前结果」为制表符分隔文本。
+describe('窄屏筛选收起与复制结果（#853）', () => {
+  const logViewerSource = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'LogViewerTab.vue'),
+    'utf8',
+  )
+
+  // 弹层内两个下拉 + 日期：模拟「选中第一个可选项 / 一个日期」（组件自身行为另有独立 spec）
+  const filterStubs = {
+    Dropdown: {
+      props: ['modelValue', 'items', 'id', 'placeholder'],
+      emits: ['update:modelValue'],
+      template: '<button type="button" class="stub-dropdown" @click="$emit(\'update:modelValue\', items[1].value)" />',
+    },
+    DatePicker: {
+      props: ['modelValue'],
+      emits: ['update:modelValue'],
+      template: '<button type="button" class="stub-datepicker" @click="$emit(\'update:modelValue\', \'2026-12-01\')" />',
+    },
+  }
+
+  const mkLine = (over: Partial<LogLine> = {}): LogLine => ({
+    n: 1,
+    ts: '2026-12-13T10:00:00.000000000+08:00',
+    level: 'error',
+    logger: 'dzweb',
+    func: 'f',
+    file: 'a.cpp',
+    line: 10,
+    pid: '1',
+    tid: '2',
+    msg: 'boom',
+    raw: 'raw',
+    parsed: true,
+    ...over,
+  })
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    wsMocks.state.ref!.value = 'connected'
+    wsMocks.subscribeLog.mockClear()
+    wsMocks.unsubscribeLog.mockClear()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('桌面（≥768）形态不变：级别下拉与关键字输入直接展示，无「筛选」按钮', () => {
+    const w = mount(LogViewerTab, { global: { stubs } })
+
+    expect(w.find('[data-test="log-filter-toggle"]').exists()).toBe(false)
+    // chips 只在窄屏出现：桌面渲染出 chips 说明两处断点判断漂移了
+    expect(w.find('[data-test="log-filter-chips"]').exists()).toBe(false)
+    expect(w.findAll('.stub-dropdown')).toHaveLength(1)
+    expect(w.find('input[placeholder="关键字搜索..."]').exists()).toBe(true)
+
+    w.unmount()
+  })
+
+  it('窄屏（<768）四个条件收成一个带计数的「筛选」按钮', async () => {
+    const store = useLogsStore()
+    store.fileLoggerFilter = 'dzweb'
+    store.keyword = 'timeout'
+    await setNarrowViewport()
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const toggle = w.find('[data-test="log-filter-toggle"]')
+
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    // 收起态面板不在 DOM 里，aria-controls 不得悬空指向不存在的 id
+    expect(toggle.attributes('aria-controls')).toBeUndefined()
+    // 默认级别 info 也是生效条件：logger + 级别 + 关键字 = 3
+    expect(w.find('[data-test="log-filter-count"]').text()).toBe('3')
+    // 收起态不渲染展开的控件（不占可视区）
+    expect(w.find('input[placeholder="关键字搜索..."]').exists()).toBe(false)
+    expect(w.findAll('.stub-dropdown')).toHaveLength(0)
+
+    w.unmount()
+  })
+
+  it('收起后 chips 一行展示生效条件，每个 chip 可单独移除', async () => {
+    const store = useLogsStore()
+    store.fileLoggerFilter = 'dzweb'
+    store.fileDateFilter = '2026-12-13'
+    store.keyword = 'timeout'
+    const applyFiles = vi.spyOn(store, 'applyFileLoggerFilter').mockResolvedValue()
+    const applyDate = vi.spyOn(store, 'applyFileDateFilter').mockResolvedValue()
+    const loadSpy = vi.spyOn(store, 'loadContent').mockResolvedValue()
+    await setNarrowViewport()
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const chips = w.findAll('[data-test="log-filter-chip"]')
+    expect(chips.map(c => c.attributes('data-filter'))).toEqual(['logger', 'date', 'level', 'keyword'])
+    expect(chips[0]!.text()).toContain('Logger：dzweb')
+    // 「一行」是布局事实：不换行 + 横向滚动（jsdom 无布局，取 SFC 规则体断言）
+    const chipsRule = createStyleRuleBody(logViewerSource, 'LogViewerTab.vue')('.log-filter__chips')
+    expect(chipsRule).toContain('flex-wrap: nowrap')
+    expect(chipsRule).toContain('overflow-x: auto')
+
+    for (const key of ['logger', 'date', 'level', 'keyword']) {
+      await w.find(`[data-filter="${key}"]`).find('[data-test="log-filter-chip-remove"]').trigger('click')
+      await flushPromises()
+    }
+
+    expect(applyFiles).toHaveBeenCalledWith('')
+    expect(applyDate).toHaveBeenCalledWith('')
+    expect(store.levelFilter).toBe('')
+    expect(store.keyword).toBe('')
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    w.unmount()
+  })
+
+  it('点开弹层可修改全部四个筛选条件', async () => {
+    const store = useLogsStore()
+    store.files = [{ name: 'a.log', logger: 'dzweb', size: 1, mtime: '', path: '/logs/a.log' }]
+    const applyFiles = vi.spyOn(store, 'applyFileLoggerFilter').mockResolvedValue()
+    const applyDate = vi.spyOn(store, 'applyFileDateFilter').mockResolvedValue()
+    const loadSpy = vi.spyOn(store, 'loadContent').mockResolvedValue()
+    await setNarrowViewport()
+
+    const w = mount(LogViewerTab, { global: { stubs: filterStubs } })
+    await w.find('[data-test="log-filter-toggle"]').trigger('click')
+    expect(w.find('[data-test="log-filter-toggle"]').attributes('aria-expanded')).toBe('true')
+    expect(w.find('[data-test="log-filter-toggle"]').attributes('aria-controls')).toBe('log-filter-panel')
+
+    const panel = w.find('[data-test="log-filter-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.findAll('.stub-dropdown')).toHaveLength(2)
+    expect(panel.find('.stub-datepicker').exists()).toBe(true)
+    expect(panel.find('input[id="log-filter-keyword"]').exists()).toBe(true)
+
+    await panel.findAll('.stub-dropdown')[0]!.trigger('click')
+    expect(applyFiles).toHaveBeenCalledWith('dzweb')
+
+    await panel.find('.stub-datepicker').trigger('click')
+    expect(applyDate).toHaveBeenCalledWith('2026-12-01')
+
+    await panel.findAll('.stub-dropdown')[1]!.trigger('click')
+    expect(store.levelFilter).toBe('trace')
+    expect(loadSpy).toHaveBeenCalledTimes(1)
+
+    vi.useFakeTimers()
+    await panel.find('input[id="log-filter-keyword"]').setValue('biz')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(store.keyword).toBe('biz')
+    expect(loadSpy).toHaveBeenCalledTimes(2)
+
+    w.unmount()
+  })
+
+  it('弹层可再次点按钮或按 Esc 收起', async () => {
+    await setNarrowViewport()
+    const w = mount(LogViewerTab, { global: { stubs: filterStubs } })
+    const toggle = (): ReturnType<typeof w.find> => w.find('[data-test="log-filter-toggle"]')
+
+    await toggle().trigger('click')
+    expect(w.find('[data-test="log-filter-panel"]').exists()).toBe(true)
+    await toggle().trigger('click')
+    expect(w.find('[data-test="log-filter-panel"]').exists()).toBe(false)
+
+    await toggle().trigger('click')
+    // 面板打开时 Esc 收起（实现挂 document 监听：非模态 disclosure 不劫持焦点，
+    // 焦点可能停在面板内的下拉 / 输入框里；VTU 默认不挂载到 document，故直接派发到 document）
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(w.find('[data-test="log-filter-panel"]').exists()).toBe(false)
+    expect(toggle().attributes('aria-expanded')).toBe('false')
+
+    w.unmount()
+  })
+
+  it('内容为空时区分「筛选过窄」与「该文件无内容」，并可一键清除筛选', async () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/a.log'
+    const loadSpy = vi.spyOn(store, 'loadContent').mockResolvedValue()
+
+    // 1. 文件有 42 行、默认级别筛选下 0 行 → 是筛选过窄（并给出该文件总行数）
+    store.stats = { by_level: {}, total: 42, timespan: '' }
+    store.statsFile = '/logs/a.log'
+    let w = mount(LogViewerTab, { global: { stubs } })
+    let empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    expect(empty.text()).toContain('该文件共 42 行')
+    w.unmount()
+
+    // 2. 文件本身为空（未筛选统计 0）→ 不把空态归咎于筛选，也不给「清除筛选」入口
+    store.stats = { by_level: {}, total: 0, timespan: '' }
+    w = mount(LogViewerTab, { global: { stubs } })
+    empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('该文件暂无日志内容')
+    expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选条件')).toBeUndefined()
+    w.unmount()
+
+    // 3. 统计未加载且筛选生效 → 仍给筛选口径 + 一键清除
+    store.stats = null
+    store.statsFile = ''
+    w = mount(LogViewerTab, { global: { stubs } })
+    empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    const clearBtn = empty.findAll('button').find(b => b.text().trim() === '清除筛选条件')
+    expect(clearBtn).toBeTruthy()
+    await clearBtn!.trigger('click')
+    await flushPromises()
+    expect(store.levelFilter).toBe('')
+    expect(store.keyword).toBe('')
+    expect(loadSpy).toHaveBeenCalled()
+    w.unmount()
+
+    // 4. 没有内容筛选 → 就是文件没内容
+    store.stats = null
+    w = mount(LogViewerTab, { global: { stubs } })
+    expect(w.find('[data-test="log-viewer-empty"]').text()).toContain('该文件暂无日志内容')
+    w.unmount()
+  })
+
+  it('文件有字节但统计为 0（纯未解析格式日志）时仍归因于筛选', () => {
+    // stats 只数可解析行；未解析格式（策略日志）在级别筛选下被丢弃，文件并非空
+    const store = useLogsStore()
+    store.selectedFile = '/logs/strategy.log'
+    store.files = [
+      { name: 'strategy.log', logger: 'stg_ma', size: 2048, mtime: '', path: '/logs/strategy.log' },
+    ]
+    store.stats = { by_level: {}, total: 0, timespan: '' }
+    store.statsFile = '/logs/strategy.log'
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    expect(empty.findAll('button').find(b => b.text().trim() === '清除筛选条件')).toBeTruthy()
+    w.unmount()
+  })
+
+  it('统计属于别的文件时不拿它下结论（切文件竞态）', () => {
+    const store = useLogsStore()
+    store.selectedFile = '/logs/b.log'
+    store.stats = { by_level: {}, total: 99, timespan: '' }
+    store.statsFile = '/logs/a.log'
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    const empty = w.find('[data-test="log-viewer-empty"]')
+    expect(empty.text()).toContain('没有匹配当前筛选条件的日志行')
+    expect(empty.text()).not.toContain('该文件共 99 行')
+    w.unmount()
+  })
+
+  it('复制当前筛选结果为制表符分隔文本（复用 tsvText + clipboard）', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    installClipboardStub({ writeText })
+    const store = useLogsStore()
+    const toast = useToastStore()
+    store.selectedFile = '/logs/a.log'
+    store.lines = [
+      mkLine({ n: 1, level: 'error', logger: 'dzweb', msg: 'boom\ttab' }),
+      mkLine({ n: 2, ts: '', level: '', logger: '', msg: '', raw: 'garbage line', parsed: false }),
+    ]
+
+    const w = mount(LogViewerTab, { global: { stubs } })
+    await w.find('[data-test="log-copy-result"]').trigger('click')
+    await flushPromises()
+
+    // 表头 + CRLF 行尾 + 单元格内的制表符清洗为空格（tsvText 既有口径）
+    expect(writeText).toHaveBeenCalledWith(
+      '序号\t时间\t级别\tLogger\t消息\r\n'
+      + '1\t2026-12-13T10:00:00.000000000+08:00\terror\tdzweb\tboom tab\r\n'
+      + '2\t\t\t\tgarbage line',
+    )
+    // 成功不弹 toast（契约 rest §4 / ADR 0080 决策 4：纯操作回执）
+    expect(toast.items).toHaveLength(0)
+
+    w.unmount()
+  })
+
+  it('无日志行时复制按钮禁用；剪贴板不可用时失败必须可见（toast）', async () => {
+    const store = useLogsStore()
+    let w = mount(LogViewerTab, { global: { stubs } })
+    expect(w.find('[data-test="log-copy-result"]').attributes('disabled')).toBeDefined()
+    w.unmount()
+
+    installClipboardStub(undefined)
+    const toast = useToastStore()
+    const errSpy = vi.spyOn(toast, 'error')
+    store.lines = [mkLine()]
+    w = mount(LogViewerTab, { global: { stubs } })
+    await w.find('[data-test="log-copy-result"]').trigger('click')
+    await flushPromises()
+    expect(errSpy).toHaveBeenCalledWith('复制失败：浏览器不允许访问剪贴板')
     w.unmount()
   })
 })

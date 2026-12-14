@@ -405,6 +405,8 @@ describe('useLogsStore', () => {
       expect(store.stats).toEqual(statsView)
       expect(store.aggregate).toEqual(aggregateView)
       expect(store.timeline).toEqual(timelineView)
+      // stats 记录所属文件（#853：空态归因只在同一文件时采信统计）
+      expect(store.statsFile).toBe('a.log')
       expect(store.statsLoading).toBe(false)
       expect(store.aggregateLoading).toBe(false)
       expect(store.timelineLoading).toBe(false)
@@ -426,6 +428,7 @@ describe('useLogsStore', () => {
       await store.loadAggregate()
       await store.loadTimeline()
       expect(store.stats).toBeNull()
+      expect(store.statsFile).toBe('')
       expect(store.aggregate).toEqual([])
       expect(store.timeline).toEqual([])
       expect(store.statsLoading).toBe(false)
@@ -460,6 +463,100 @@ describe('useLogsStore', () => {
       expect(store.stats).toEqual(statsView)
       expect(store.aggregate).toEqual(aggregateView)
       expect(store.timeline).toEqual(timelineView)
+    })
+  })
+
+  // #853：窄屏把四个筛选条件收进「筛选」按钮，口径必须只有一份——这里钉住
+  // 「已生效条件」派生与文件筛选动作（侧栏与窄屏弹层共用同一实现）。
+  describe('筛选条件派生与文件筛选动作（#853）', () => {
+    it('activeFilters 按 logger / 日期 / 级别 / 关键字派生（默认级别 info 即一条）', () => {
+      const store = useLogsStore()
+      expect(store.activeFilters.map(f => f.key)).toEqual(['level'])
+      expect(store.activeFilters[0]!.label).toBe('级别 ≥ info')
+      expect(store.hasFileFilters).toBe(false)
+
+      store.fileLoggerFilter = 'dzweb'
+      store.fileDateFilter = '2026-12-13'
+      store.keyword = 'timeout'
+      expect(store.activeFilters.map(f => f.key)).toEqual(['logger', 'date', 'level', 'keyword'])
+      expect(store.activeFilters.map(f => f.label)).toEqual([
+        'Logger：dzweb', '日期：2026-12-13', '级别 ≥ info', '关键字：timeout',
+      ])
+      expect(store.hasFileFilters).toBe(true)
+
+      store.levelFilter = ''
+      expect(store.activeFilters.map(f => f.key)).toEqual(['logger', 'date', 'keyword'])
+    })
+
+    it('loggerFilterItems 只有一份「全部 Logger + 选项」（侧栏与窄屏弹层共用）', () => {
+      const store = useLogsStore()
+      store.files = [mkFile(1), { ...mkFile(2), logger: 'dzmd_ctp' }]
+      expect(store.loggerFilterItems).toEqual([
+        { value: '', label: '全部 Logger' },
+        { value: 'dztraderd', label: 'dztraderd' },
+        { value: 'dzmd_ctp', label: 'dzmd_ctp' },
+      ])
+    })
+
+    it('applyFileLoggerFilter 写入筛选值并从首页重拉', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      await store.applyFileLoggerFilter('dzweb')
+      expect(store.fileLoggerFilter).toBe('dzweb')
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: 'dzweb', date: undefined, limit: 30, offset: 0,
+      })
+    })
+
+    it('applyFileDateFilter 写入筛选值并从首页重拉', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      store.fileLoggerFilter = 'dzweb'
+      await store.applyFileDateFilter('2026-12-13')
+      expect(store.fileDateFilter).toBe('2026-12-13')
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: 'dzweb', date: '2026-12-13', limit: 30, offset: 0,
+      })
+    })
+
+    it('clearFileFilters 同时清空两个文件筛选且只重拉一次', async () => {
+      vi.mocked(logsApi.logsApi.files).mockResolvedValue([])
+      const store = useLogsStore()
+      store.fileLoggerFilter = 'dzweb'
+      store.fileDateFilter = '2026-12-13'
+      await store.clearFileFilters()
+      expect(store.fileLoggerFilter).toBe('')
+      expect(store.fileDateFilter).toBe('')
+      expect(logsApi.logsApi.files).toHaveBeenCalledTimes(1)
+      expect(logsApi.logsApi.files).toHaveBeenCalledWith({
+        logger: undefined, date: undefined, limit: 30, offset: 0,
+      })
+    })
+
+    it('hasContentFilters 与 activeFilters 同一组判据（级别 / 关键字）', () => {
+      const store = useLogsStore()
+      // 默认级别 info 就在筛内容
+      expect(store.hasContentFilters).toBe(true)
+      store.levelFilter = ''
+      expect(store.hasContentFilters).toBe(false)
+      store.keyword = 'timeout'
+      expect(store.hasContentFilters).toBe(true)
+    })
+
+    it('stats 记录所属文件：请求在途时切文件，旧结果不冒充当前文件', async () => {
+      let resolveStats!: (v: LogStats) => void
+      vi.mocked(logsApi.logsApi.stats).mockImplementation(
+        () => new Promise<LogStats>(res => { resolveStats = res }))
+      const store = useLogsStore()
+      store.selectedFile = 'a.log'
+      const pending = store.loadStats()
+      await Promise.resolve()
+      store.selectedFile = 'b.log'
+      resolveStats({ by_level: {}, total: 7, timespan: '' })
+      await pending
+      // 结果属于 a.log：调用方据此判断「这份统计不能用于当前文件」
+      expect(store.statsFile).toBe('a.log')
+      expect(store.stats?.total).toBe(7)
     })
   })
 })
