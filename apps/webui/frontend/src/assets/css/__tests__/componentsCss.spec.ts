@@ -452,10 +452,20 @@ describe('#850 开关：sm 变体与触摸目标', () => {
     expect(decl(hit!, 'content')).toBe("''")
     expect(decl(hit!, 'width')).toBe('44px')
     expect(decl(hit!, 'height')).toBe('44px')
+    // 光有 44×44 的声明不够：伪元素必须是绝对定位并居中覆盖在胶囊上，否则它退回行内盒、
+    // 实际命中区塌陷（宽度 44 也撑不出可点区域），而 44px 断言仍绿。
+    expect(decl(hit!, 'position')).toBe('absolute')
+    expect(decl(hit!, 'top')).toBe('50%')
+    expect(decl(hit!, 'left')).toBe('50%')
+    expect(decl(hit!, 'transform')).toBe('translate(-50%, -50%)')
 
-    // 命中区靠透明伪元素扩张；若直接给 .ds-switch 加 min-height/width，胶囊会被拉成竖椭圆
+    // 命中区靠透明伪元素扩张；若直接给 .ds-switch（含 --sm 变体）加宽/高/min-*，
+    // 胶囊会被拉成竖椭圆（.ds-switch::after 自身除外——它就是命中区）。
     const distorted = coarseRules.filter((rule) =>
-      (rule.selectors ?? []).some((s) => s.trim() === '.ds-switch')
+      (rule.selectors ?? []).some((s) => {
+        const sel = s.trim()
+        return sel.startsWith('.ds-switch') && !sel.includes('::after')
+      })
       && ['width', 'height', 'min-width', 'min-height'].some((prop) => decl(rule, prop) !== undefined))
     expect(distorted, 'coarse 下直接改 .ds-switch 宽高会把胶囊拉变形，应扩伪元素命中区').toEqual([])
   })

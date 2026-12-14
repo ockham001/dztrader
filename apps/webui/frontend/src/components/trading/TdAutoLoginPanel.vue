@@ -302,13 +302,16 @@ async function toggleEnabled(next: boolean): Promise<void> {
   gap: var(--spacer-4);
 }
 
-/* #850：固定行高 + 悬停底色，对齐行情侧 ScheduleManager 的同型区块——
-   鼠标停在哪一行、删除键对应哪一行一目了然。 */
+/* #850：统一最小行高 + 悬停底色，对齐行情侧 ScheduleManager 的同型区块——
+   鼠标停在哪一行、删除键对应哪一行一目了然。
+   用 min-height 而不是 height：`pointer: coarse` 下删除按钮（.ds-btn--sm）会被抬到
+   44px，固定 height 会让按钮上下溢出、相邻两行的命中区重叠（易误删邻行）；min-height
+   在细指针下仍是 30px 的固定行高，触摸设备下行随按钮长高。 */
 .td-auto-login__item {
   display: flex;
   align-items: center;
   gap: var(--spacer-6);
-  height: 30px;
+  min-height: 30px;
   padding: 0 var(--spacer-4);
   border-radius: var(--radius-6);
   font-size: var(--body-sm-font-size);

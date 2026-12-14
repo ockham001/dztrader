@@ -252,6 +252,55 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
     expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(false)
   })
 
+  // 提示由「提交成功」返值守卫：失败时 30s 后 RTN / 用户重试都会让提示文案撒谎，必须不显示
+  it('删空提交失败：不显示「已恢复默认排程」（提示只在提交被受理后出现）', async () => {
+    seedAutoLogin({ schedules: [{ login_time: '08:45', logout_time: '15:45' }] })
+    vi.mocked(tdGatewaysApi.setAutoLogin).mockRejectedValue(new Error('boom'))
+    const w = mountPanel()
+    await w.get('.td-auto-login__remove').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(false)
+    // 失败不留常驻假事实：镜像未变，时段行仍在
+    expect(w.findAll('.td-auto-login__item')).toHaveLength(1)
+  })
+
+  it('出现「已恢复默认排程」后再成功添加时段，提示被清掉（不残留过期事实）', async () => {
+    seedAutoLogin({ schedules: [{ login_time: '08:45', logout_time: '15:45' }] })
+    vi.mocked(tdGatewaysApi.setAutoLogin).mockResolvedValue({ ok: true })
+    const w = mountPanel()
+    await w.get('.td-auto-login__remove').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(true)
+
+    // 非乐观：RTN 到达（镜像变空）后才允许下一次写操作
+    useTdAccountsStore().applyAutoLogin(GATEWAY, { enabled: true, schedules: [] })
+    await flushPromises()
+
+    // 添加一条新时段（成功）→ 旧提示不再成立
+    await w.get('[data-test="td-auto-login-add"]').trigger('click')
+    await w.get('[data-test="td-auto-login-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(false)
+  })
+
+  // 清除同样由 `if (ok)` 守卫：添加失败时不能把提示清掉——失败意味着默认排程仍是当前事实
+  it('恢复提示后添加失败：提示保留（失败不清除）', async () => {
+    seedAutoLogin({ schedules: [{ login_time: '08:45', logout_time: '15:45' }] })
+    vi.mocked(tdGatewaysApi.setAutoLogin).mockResolvedValueOnce({ ok: true }) // 删除成功 → 出提示
+    const w = mountPanel()
+    await w.get('.td-auto-login__remove').trigger('click')
+    await flushPromises()
+    useTdAccountsStore().applyAutoLogin(GATEWAY, { enabled: true, schedules: [] })
+    await flushPromises()
+    expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(true)
+
+    vi.mocked(tdGatewaysApi.setAutoLogin).mockRejectedValueOnce(new Error('boom')) // 添加失败
+    await w.get('[data-test="td-auto-login-add"]').trigger('click')
+    await w.get('[data-test="td-auto-login-submit"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="td-auto-login-restore-notice"]').exists()).toBe(true)
+  })
+
   it('mirror 为空表时文案说明「使用内置默认排程」，不写「不会自动登录」', () => {
     seedAutoLogin({ schedules: [] })
     const w = mountPanel()
@@ -315,10 +364,13 @@ describe('TdAutoLoginPanel 交易接口排程', () => {
     for (const item of items) expect(item.find('.td-auto-login__remove').exists()).toBe(true)
   })
 
-  it('时段行固定行高 + 悬停底色（对齐行情侧同型区块）', () => {
+  it('时段行统一最小行高 + 悬停底色（对齐行情侧同型区块）', () => {
     const item = styleRuleBody('.td-auto-login__item')
     expect(item).toContain('display: flex')
-    expect(item).toContain('height: 30px')
+    // 固定 30px 在 touch 下会与 44px 的删除按钮互相溢出（相邻行命中区重叠），
+    // 所以用 min-height：细指针下仍是 30px，触摸设备下行可随按钮长高
+    expect(item).toContain('min-height: 30px')
+    expect(item).not.toMatch(/(?<!min-)height: 30px/)
     expect(item).toContain('border-radius: var(--radius-6)')
     // hover 底色包在 @media (hover: hover) 里（触摸设备防粘滞 hover，P5-T3 规范）
     const hoverBlock = mediaBlock('(hover: hover)')
