@@ -8,9 +8,11 @@
  *    `tests/data/instruments_product_id_oracle.csv` 由 `scripts/export_product_id_oracle.py`
  *    从开发库 `instruments` 全表机械导出（提取时 29,444 行 / 2026-12-12），逐行以柜台原生
  *    `product_id` 为期望值断言零不匹配。oracle 是独立数据源（柜台给的列），不是本实现的
- *    派生值，因此回归对规则错误有判别力。`spread` / `unknown` 按《帧契约：合约信息》§5.2
- *    显式排除：断言返回 `excluded_product_class`（正常排除，不算失败），避免把「不该重建」
- *    与「规则解析不出」混为一谈。
+ *    派生值，因此回归对规则错误有判别力。不参与重建的品类按《帧契约：合约信息》§5.2
+ *    显式排除：`spread` / `unknown`（提供商不提供）与证券六类 `equity` / `etf` / `fund` /
+ *    `bond` / `cb` / `repo`（没有 CTP 原生值，逐字节判据无从成立）。断言返回
+ *    `excluded_product_class`（正常排除，不算失败），避免把「不该重建」与「规则解析不出」
+ *    混为一谈。
  * 2. **编码族与失败路径单测**：期货带 `F` 后缀、TAS、期权带组合段、郑商所期权按看涨/看跌
  *    分别编码、CFFEX 无后缀，以及非国内期货所 / 排除品类 / 无法解析形态的显式原因短码。
  *
@@ -417,16 +419,32 @@ TEST(ProductIdDerivationTest, SpreadAndEfpClassesAreExplicitlyExcluded) {
     expect_reason("bcefp", "INE", "unknown", "excluded_product_class");
 }
 
+TEST(ProductIdDerivationTest, SecurityClassesAreExcludedWithoutCtpNativeValue) {
+    // 契约 §5.2：证券六类没有 CTP 原生值（柜台不提供这类合约），「与同合约 CTP 原生值逐字节
+    // 相同」的正确性判据无从成立 -> 正常排除（写 NULL、不拒行），不是重建失败。
+    // 场所覆盖提供商实际给出的三家证券交易所（SSE / SZSE / BSE）。
+    expect_reason("600000.SSE", "SSE", "equity", "excluded_product_class");
+    expect_reason("510300.SSE", "SSE", "etf", "excluded_product_class");
+    expect_reason("161725.SZSE", "SZSE", "fund", "excluded_product_class");
+    expect_reason("019547.SSE", "SSE", "bond", "excluded_product_class");
+    expect_reason("113050.SSE", "SSE", "cb", "excluded_product_class");
+    expect_reason("204001.SSE", "SSE", "repo", "excluded_product_class");
+    expect_reason("430047.BSE", "BSE", "equity", "excluded_product_class");
+    // 排除依据是「该品类没有柜台原生值」，与交易所无关：同一品类落在期货所同样不重建，
+    // 否则一条错配交易所的证券行会被误判成「重建失败」。
+    expect_reason("rb2701", "SHFE", "equity", "excluded_product_class");
+}
+
 TEST(ProductIdDerivationTest, UnresolvableInputsReportReasonInsteadOfSilentEmpty) {
-    // 优先级：空标识 > 交易所 > 品类 > 形态。
+    // 优先级：空标识 > 不参与重建的品类 > 交易所 > 其余品类 > 形态。
     expect_reason("", "SHFE", "futures", "empty_instrument_id");
     expect_reason("", "SHFE", "", "empty_instrument_id");
-    expect_reason("rb2701", "SSE", "equity", "unsupported_exchange");
-    expect_reason("600547.SSE", "SSE", "equity", "unsupported_exchange");
+    expect_reason("rb2701", "SSE", "equity", "excluded_product_class");
+    expect_reason("600547.SSE", "SSE", "equity", "excluded_product_class");
     expect_reason("rb2701", "shfe", "futures", "unsupported_exchange");  // 逐字节匹配，不归一化
     expect_reason("rb2701", "XYZ", "futures", "unsupported_exchange");
     expect_reason("rb2701", "", "futures", "unsupported_exchange");
-    expect_reason("rb2701", "SHFE", "equity", "unsupported_product_class");
+    expect_reason("rb2701", "SHFE", "index", "unsupported_product_class");
     expect_reason("rb2701", "SHFE", "futuresx", "unsupported_product_class");
     // 形态不可识别：未知后缀 / 缺标记 / 缺行权价 / 带命名空间后缀 / 缺品种字母。
     expect_reason("rb2701X", "SHFE", "futures", "unrecognized_instrument_id");
