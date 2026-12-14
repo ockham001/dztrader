@@ -206,15 +206,16 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   sec_type2 / sec_type 细分两级），到本字典的映射属于 `dztrader::dp::<provider>`（v1 掘金为
   `apps/dp/gm/provider_mapping`）：映射依据是提供商事实，第二家提供商换一份，取值域不变。判定**按行、
   同时用大类与细分**（同一大类下语义不同：股票大类含 B 股，基金大类含 ETF / LOF / REITs，债券大类含
-  可转债与国债逆回购）；**判定不出的细分拒行**（不写 `unknown`，`unknown` 只留给真正无法归类的行）。
+  可转债与国债逆回购）；**判定不出的细分跳过**（映射期不进暂存，原因码 `unsupported_product_class`，
+  不进拒绝计数；不写 `unknown`，`unknown` 只留给真正无法归类的行）。
   具体类型码与实测依据见 `docs/components/dzdp_gm.md`。
 - **不加数据库 `CHECK` 约束**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：schema 无迁移链，加 `CHECK`
   会让「新增一个取值」变成重建整个库；校验放写端。
 - C++ 侧 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`）保持不变，是
-  CTP 网关「分类枚举 → 文本」映射的来源；CTP 不产生证券品类，因此 `repo` 等证券取值不出现在该枚举里。
-  **写端取值域以本字典清单为准**（`marketstore` 的 `kInstrumentProductClasses`），不是该枚举——新增字典值
-  只改清单，无需重建库。`swap` 目前无网关产生，是给外盘/掉期预留的字典值；`repo` 同样无柜台产生，是第三方
-  导入的证券取值。
+  CTP 网关「分类枚举 → 文本」映射的来源；它共 **16 个取值**（0–15，已含 `equity` / `etf` / `fund` / `bond` /
+  `cb` / `index` 等证券类），比本字典少 `swap` 与 `repo`——**写端取值域以本字典清单为准**
+  （`marketstore` 的 `kInstrumentProductClasses`），不是该枚举：新增字典值只改清单，无需重建库，也不要求
+  扩公开 C API 枚举。`swap` 目前无网关产生，是给外盘/掉期预留的字典值；`repo` 是第三方导入的证券取值。
 - CTP 映射（`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`futures`、`Options`/`SpotOption`→`option`、
   `Combination`→`spread`、`Spot`→`spot`、`TAS`→`tas`、其余（EFP/MI 等）→`unknown`。
 

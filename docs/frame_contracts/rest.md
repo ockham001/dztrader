@@ -1196,7 +1196,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | providers[].config_error | string / null | 仅 `status=corrupt` 非 null：保留的损坏原因（配置文件路径 + 解析 / 字段类型错误说明，**不含 token 明文**），供运维定位 |
 | providers[].sdk_version | string / null | 实际加载的提供商 SDK 版本（供排查时对齐版本）；SDK 缺失 = null |
 | providers[].product_classes | array\<string\> | 可导入的**请求品类**（平台品类字典值；v1 掘金 = futures / option / equity / fund / bond）。它是请求侧的可选集，**不等于**行级 `product_class`：提供商按行类型码判定的证券细分（`etf` / `cb` / `repo` 等）出现在导入行上、但不作为请求 token（契约 instrument §6） |
-| providers[].disabled_product_classes | array\<object\> | **不可导入**的品类及原因 `{id, reason}`，**服务端下发的事实**：`id` 一般是品类字典值（如 `index`），字典无对应值的提供商侧品类用其短名（如概念板块 `concept`）；`reason` 是英文短句，只陈述**真实**原因（本期不覆盖 / 无对应字典值），不得再出现「没有合约语义字段」这类已被实测推翻的断言。前端按目录禁用并展示服务端原因，不硬编码品类与文案 |
+| providers[].disabled_product_classes | array\<object\> | **不可导入**的品类及原因 `{id, reason}`，**服务端下发的事实**：`id` 一般是品类字典值（如 `index`），字典无对应值的提供商侧品类用其短名（如概念板块 `concept`）；`reason` 是英文短句，只陈述**真实**原因（本期不覆盖 / 无对应字典值），不得再出现「没有合约语义字段」这类已被实测推翻的断言。前端按目录禁用；原因由服务端下发，前端不得硬编码品类清单或与事实不符的说明，如需本地化只能是等价翻译、不得新增断言 |
 | providers[].exchanges | array\<string\> | 可导入的交易所（**平台注册表值**；v1 = 国内六所 + `SSE` / `SZSE` / `BSE`）。取数时由提供商映射层转成提供商侧名称（`SHSE → SSE`，其余同名；契约 instrument §5），不是把平台 id 直接传给提供商 |
 | providers[].scopes | array\<string\> | 支持的范围种类（见 §2.12.2） |
 | providers[].modes | array\<string\> | 支持的模式：补缺 / 覆盖（字段语义见契约 instrument §4.2） |
@@ -1320,7 +1320,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | batch.request | 创建时的请求参数原样回显 |
 | batch.summary | 只对 committed 给出四个终态计数（形状同 preview）；其余状态为 null |
 | batch.failure | 最近一次失败的分类（fetch 侧或 commit 侧，见下）；无失败为 null；结果未确认时也会有值 |
-| batch.skipped | 映射期的**跳过统计**（object / 省略）：`{原因码: 行数}`，只列实际发生的原因（行数 ≥ 1）；无跳过 = **省略该键**（不写 `{}`、不写 `null`），`fetching` 阶段也可不出现。原因码是**独立固定词表**（与拒绝词表不共用）：`unsupported_exchange`（提供商交易所名未映射 / 未登记）、`virtual_contract`（虚拟 / 连续合约）、`unsupported_product_class`（该行类型码无对应品类字典值，或该细分本期不覆盖）、`missing_instrument_id`（行内取不到原生代码）、`option_type_unresolved`（期权看涨 / 看跌判定不出）。**跳过 = 映射期未进暂存**，与「拒绝」（进了暂存但落库被拒）是两个事实、两个数字。跳过统计**随批次落库**、刷新后仍可回看——不得只存在于取数子进程的 stdout |
+| batch.skipped | 映射期的**跳过统计**（object / 省略）：`{原因码: 行数}`，只列实际发生的原因（行数 ≥ 1）；无跳过 = **省略该键**（不写 `{}`、不写 `null`），`fetching` 阶段也可不出现。原因码是**独立固定词表**（与拒绝词表不共用）：`unsupported_exchange`（提供商交易所名未映射 / 未登记）、`virtual_contract`（虚拟 / 连续合约）、`unsupported_product_class`（该行类型码无对应品类字典值，或该细分本期不覆盖）、`missing_instrument_id`（行内取不到原生代码）、`option_type_unresolved`（期权看涨 / 看跌判定不出）。**词表闭合**：`batch.skipped` 的键只能是这五码之一，实现不得写入兜底 token 冒充原因（无法归类的行也必须归到具体码）。**跳过 = 映射期未进暂存**，与「拒绝」（进了暂存但落库被拒）是两个事实、两个数字。跳过统计**随批次落库**、刷新后仍可回看——不得只存在于取数子进程的 stdout |
 | preview | 只在 ready 时出现；无该 key = 该状态没有预览 |
 | preview.insert / fill / unchanged / reject | 将新增 / 可补 / 无变化 / 拒绝的行数。补缺模式下 fill = 有字段可填的已存在行数；覆盖模式下 fill = **值将发生替换**的已存在行数 |
 | preview.fill_fields | 按列聚合的行数：补缺模式 = 可填的列；覆盖模式 = 在已存在行上将被替换的列及行数 |
@@ -1437,7 +1437,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **数据管理子页·第三方导入**（路由 `/data/import`，§2.12）：
   - 提供商凭据页（`/data/providers`）与导入页（`/data/import`）**仅 admin 可见**（服务端仍兜底 403）；token 只展示脱敏值 `"****"`，提交时未修改则回传占位符——不得把占位符当真实值写出，也不得在日志 / 页面展示明文。
   - 向导是**独立整页**（#852）：桌面 / 平板为左侧竖向步骤条 + 正文 + 底部「上一步 / 下一步」；手机（<768）为顶部「第 N / 6 步」+ 正文 + 底部**固定**主按钮（窄屏不做横向步骤条）。六步顺序（提供商 → 品类 → 交易所 → 范围 → 模式 → 预览）不变；离开路由**不取消**在途批次，重新进入按 `GET /api/data-import/batches` 恢复同一批次。
-  - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类按 `disabled_product_classes` 展示服务端下发的原因并禁用，不得发出对应请求（品类与原因随目录变化，前端不硬编码）。第 1 步的提供商状态按目录的 `status` 三档呈现「已配置 / 未配置 / 配置损坏」（与凭据页同一套文案映射）；`corrupt` 展示 `config_error` 原文并禁用「下一步」。
+  - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类按 `disabled_product_classes` 展示服务端下发的原因并禁用，不得发出对应请求（品类清单与原因随目录变化，前端不得硬编码会变假的品类说明）。第 1 步的提供商状态按目录的 `status` 三档呈现「已配置 / 未配置 / 配置损坏」（与凭据页同一套文案映射）；`corrupt` 展示 `config_error` 原文并禁用「下一步」。
   - 创建批次后按 poll_after_ms 轮询批次详情；**202 只表示取数在跑，不等于导入完成**。预览必须展示四个计数（新增 / 可补 / 无变化 / 拒绝）与拒绝原因分类，不得只展示总数或把 0 行当成功；**批次级跳过统计 `batch.skipped` 必须与拒绝分类分开呈现**（「跳过 N 行」与「拒绝 M 行」各自按原因展开），暂存 0 行时明确说明是跳过导致还是提供商无数据（§2.12.3）。
   - 提交只在预览之后开放；提交成功后前端回到数据浏览页 `/data`，本次批次的最终四计数（连同批次级跳过统计）以**常驻行内文本**展示（不弹 toast，ADR 0080 决策 4；明细见消息中心通知）。取消 / 失败的原因留在向导页面上可回看。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
   - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交；确定失败（commit_rolled_back 等）后批次回到 ready，可重新拉预览再提交。
