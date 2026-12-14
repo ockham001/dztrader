@@ -96,6 +96,13 @@ struct ImportMarkFailedOutcome {
     std::string error;
 };
 
+/// 写映射期跳过统计的结果：`changed == false` = 批次行不存在（不是异常，读详情回 404）。
+struct ImportRecordSkippedOutcome {
+    ImportStoreStatus status = ImportStoreStatus::OpenFailed;
+    bool changed = false;
+    std::string error;
+};
+
 /// 读暂存行的结果（`Ok` + 空 `rows` 是合法结果：「该范围无数据」）。
 struct ImportStagingRowsOutcome {
     ImportStoreStatus status = ImportStoreStatus::OpenFailed;
@@ -132,6 +139,16 @@ public:
     /// @param failure 契约 §2.12.3 的 `batch.failure` 形状（JSON 落 `failure_json` 列）
     [[nodiscard]] ImportMarkFailedOutcome mark_failed(std::int64_t batch_id,
                                                       const nlohmann::json& failure) const;
+
+    /// 记录映射期跳过统计（#857）：取数成功路径解析子进程 stdout 后写入批次头。
+    ///
+    /// CLI 已在 `mark_ready` 时写过同一份事实；dzweb 再覆盖写一次，使「服务端解析导入工具
+    /// 输出 → 落库」这条链路独立成立（CLI 版本较老、批次由手工命令行创建时也收敛到同一列）。
+    ///
+    /// @param skipped_json 跳过统计的库列文本（`instrument_import_skipped_text()` 形状）；
+    ///                     空串 = 无跳过 → 列写 NULL（REST 投影据此省略 `batch.skipped`）
+    [[nodiscard]] ImportRecordSkippedOutcome record_skipped(std::int64_t batch_id,
+                                                            std::string_view skipped_json) const;
 
     /// 提交**结果未确认**：条件更新 `WHERE status = committing`，只写 `failure_json` +
     /// `updated_at`（状态不变，仍是 `committing`）。

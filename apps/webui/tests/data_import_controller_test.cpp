@@ -28,6 +28,7 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <dztrader/marketstore/import_cli_exit_codes.h>
+#include <dztrader/marketstore/import_summary_json.h>
 #include <dztrader/platform/data_provider_config.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -1616,6 +1617,73 @@ TEST_F(DataImportCtrlTest, UnconfirmedCommitIsRecordedAndNextDetailReconciles) {
     EXPECT_TRUE(
         has_argv_option(runner_.invocations[0].spec.argv, "--committing-stale-seconds", "0"));
     EXPECT_EQ(body_of(detail)["batch"].value("status", ""), "committed");
+}
+
+TEST_F(DataImportCtrlTest, FetchSuccessParsesSkippedStatsIntoBatch) {
+    // #857 AC：**取数成功路径**由 dzweb 解析导入工具 stdout 的 `skipped` 并写进批次
+    // （CLI 自己也会写同一列；这里证明服务端这条链路独立成立）。契约 §2.12.3 的
+    // `batch.skipped` 形状 = {原因码: 行数}。
+    runner_.handler = [](const ImportCommandSpec&) {
+        return FakeCommandRunner::completed(
+            marketstore::kImportExitOk,
+            R"({"batch_id":1,"status":"ready","staged_rows":0,)"
+            R"("skipped":{"virtual_contract":659,"unsupported_exchange":3}})");
+    };
+    const drogon::HttpResponsePtr created = post_create(base_create_body().dump());
+    ASSERT_NE(created, nullptr);
+    ASSERT_EQ(created->getStatusCode(), drogon::k202Accepted);
+    const std::int64_t batch_id = body_of(created).value("batch_id", -1);
+    ASSERT_GT(batch_id, 0);
+
+    // 落库（oracle：独立读平台库列，不是读接口自报）。
+    const std::string stored = query_platform_scalar(
+        "SELECT skipped_json FROM data_import_batches WHERE batch_id = ?;", batch_id);
+    const marketstore::ImportSkipCounts expected = {
+        {"virtual_contract", 659},
+        {"unsupported_exchange", 3},
+    };
+    EXPECT_EQ(marketstore::instrument_import_skipped_from_text(stored), expected);
+
+    // 真实子进程会自己把批次置 ready；假 runner 不写库，这里补推状态后读详情。
+    ASSERT_TRUE(set_batch_status(batch_id, "ready"));
+    const drogon::HttpResponsePtr detail = get_detail(std::to_string(batch_id));
+    ASSERT_NE(detail, nullptr);
+    ASSERT_EQ(detail->getStatusCode(), drogon::k200OK);
+    const nlohmann::json body = body_of(detail);
+    ASSERT_TRUE(body["batch"].contains("skipped")) << body.dump();
+    EXPECT_EQ(body["batch"]["skipped"], marketstore::instrument_import_skipped_json(expected));
+    // 0 行批次（暂存空）：preview 四个计数全 0，同时 batch.skipped 非空——界面据此说明
+    // 「跳过导致」而不是「提供商没有数据」（契约 §2.12.3）。
+    ASSERT_TRUE(body.contains("preview")) << body.dump();
+    EXPECT_EQ(body["preview"].value<std::int64_t>("insert", -1), 0);
+    EXPECT_EQ(body["preview"].value<std::int64_t>("reject", -1), 0);
+}
+
+TEST_F(DataImportCtrlTest, FetchSuccessWithoutSkippedOmitsBatchSkippedKey) {
+    // 契约 §2.12.3：无跳过 = **省略** `batch.skipped`（不写 `{}` / `null`）。stdout 里的
+    // 词表外 token / 0 行项也不是跳过（词表闭合，不得落入兜底码）——整批都无效时列写 NULL。
+    runner_.handler = [](const ImportCommandSpec&) {
+        return FakeCommandRunner::completed(
+            marketstore::kImportExitOk,
+            R"({"batch_id":1,"status":"ready","skipped":{"unmapped":7,"virtual_contract":0}})");
+    };
+    const drogon::HttpResponsePtr created = post_create(base_create_body().dump());
+    ASSERT_NE(created, nullptr);
+    ASSERT_EQ(created->getStatusCode(), drogon::k202Accepted);
+    const std::int64_t batch_id = body_of(created).value("batch_id", -1);
+    ASSERT_GT(batch_id, 0);
+
+    EXPECT_EQ(
+        query_platform_scalar("SELECT COALESCE(skipped_json, '<null>') FROM data_import_batches "
+                              "WHERE batch_id = ?;",
+                              batch_id),
+        "<null>");
+    ASSERT_TRUE(set_batch_status(batch_id, "ready"));
+    const drogon::HttpResponsePtr detail = get_detail(std::to_string(batch_id));
+    ASSERT_NE(detail, nullptr);
+    ASSERT_EQ(detail->getStatusCode(), drogon::k200OK);
+    const nlohmann::json batch = body_of(detail)["batch"];
+    EXPECT_FALSE(batch.contains("skipped")) << "无跳过时必须省略键（不是 {} / null）";
 }
 
 TEST_F(DataImportCtrlTest, FetchFailureExitCodesAreClassifiedOnBatch) {

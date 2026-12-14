@@ -64,6 +64,7 @@ import type {
   ImportBatchHeader,
   ImportBatchStatus,
   ImportPreview,
+  ImportSkipCounts,
   ImportSummaryCounts,
 } from '@/types/dataImport'
 import { DATA_PROVIDER_STATUS_META } from '@/types/dataProvider'
@@ -328,12 +329,16 @@ function recordCommitted(
   batchId: number,
   providerId: string,
   summary: ImportSummaryCounts | null,
+  skipped?: ImportSkipCounts,
 ): void {
   if (summary === null) return
   importStore.recordCommitted({
     batchId,
     providerName: providerDisplayName(providerId),
     summary,
+    // 跳过统计是批次头的事实（无跳过 = 缺省）：结果行据此区分「跳过导致 0 行」与
+    // 「提供商没有数据」（#857 / 契约 §2.12.3）。
+    skipped,
   })
 }
 
@@ -365,7 +370,12 @@ function applyBatchDetail(detail: ImportBatchDetailResponse): void {
     }
     // #852：成功不再是本页终态——记录结果后回数据浏览页（常驻行内文本呈现，不弹 toast）。
     // applyBatchDetail 是同步函数（被 pollBatch 调用），导航用 void 调用避免未处理 rejection。
-    recordCommitted(detail.batch.batch_id, detail.batch.provider, detail.batch.summary)
+    recordCommitted(
+      detail.batch.batch_id,
+      detail.batch.provider,
+      detail.batch.summary,
+      detail.batch.skipped,
+    )
     void navigateAfterCommit()
     return
   }
@@ -580,7 +590,13 @@ async function submit(): Promise<void> {
     })
     // #852：提交成功不展示成功面板——结果写进跨路由 store，紧接着回数据浏览页由结果行呈现。
     // summary 为 null 是服务端未回读计数的罕见形态：不编造零计数，只导航（明细看消息中心）。
-    recordCommitted(id, selectedProvider.value?.id ?? '', result.summary)
+    // 提交响应只有 summary（契约 §2.12.4）；跳过统计取自已加载的批次详情。
+    recordCommitted(
+      id,
+      selectedProvider.value?.id ?? '',
+      result.summary,
+      batch.value?.skipped,
+    )
     preview.value = null
   } catch (error: unknown) {
     const info = commitErrorInfo(error)
@@ -1268,6 +1284,7 @@ onBeforeUnmount(() => {
               v-if="preview"
               :preview="preview"
               :mode="activeMode"
+              :skipped="batch?.skipped ?? null"
             />
             <div v-else class="import-wizard__status" role="status">
               预览加载中...若长时间没有出现，请点「重新计算预览」。

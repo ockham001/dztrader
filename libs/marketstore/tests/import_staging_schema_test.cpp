@@ -81,22 +81,75 @@ protected:
 // 声明 -> 派生规则
 // ============================================================================
 
+/// 在 `platform.db` 上执行一条 SQL（定义见「漂移明确失败」段；迁移用例先于定义处使用）
+void exec_on_platform_db(const std::filesystem::path& path, const std::string& sql);
+
 TEST_F(ImportStagingSchemaTest, BatchHeaderDeclarationHasContractShape) {
     const dbschema::TableSchema& batch = instrument_import_batch_schema();
     EXPECT_EQ(std::string(batch.name), "data_import_batches");
     // 契约 rest §2.12.3 的批次形状：批次标识 / 提供商 / 状态 / 模式 / 请求参数 / 汇总 /
-    // 失败 / 创建与更新时间 / 提交时间。
+    // 失败 / 创建与更新时间 / 提交时间 + 映射期跳过统计（#857，追加在末尾）。
     const std::vector<std::string> expected = {
-        "batch_id",     "provider",     "status",     "mode",       "request_json",
-        "summary_json", "failure_json", "created_at", "updated_at", "committed_at"};
+        "batch_id",     "provider",   "status",     "mode",         "request_json", "summary_json",
+        "failure_json", "created_at", "updated_at", "committed_at", "skipped_json"};
     std::vector<std::string> actual;
     for (const dbschema::ColumnSchema& column : batch.columns) {
         actual.emplace_back(column.name);
     }
     EXPECT_EQ(actual, expected);
+    // 跳过统计列必须可空：无跳过 = NULL（REST 投影省略键），不能写 `{}` / 空串占位。
+    EXPECT_FALSE(batch.columns.back().not_null);
     const std::span<const std::string_view> key = dbschema::business_key_columns(batch);
     ASSERT_EQ(key.size(), 1u);
     EXPECT_EQ(key[0], "batch_id");
+}
+
+TEST_F(ImportStagingSchemaTest, MigrationAddsSkippedColumnToLegacyBatchTable) {
+    // 模拟 #857 之前的 10 列旧库：`CREATE TABLE IF NOT EXISTS` 不会加列，迁移必须补上
+    // 可空的 skipped_json，且既有行不被清空 / 改写。
+    exec_on_platform_db(path_,
+                        "CREATE TABLE data_import_batches ("
+                        "batch_id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, "
+                        "status TEXT NOT NULL, mode TEXT NOT NULL, request_json TEXT NOT NULL, "
+                        "summary_json TEXT, failure_json TEXT, created_at TEXT NOT NULL, "
+                        "updated_at TEXT NOT NULL, committed_at TEXT)");
+    exec_on_platform_db(path_,
+                        "INSERT INTO data_import_batches "
+                        "(provider, status, mode, request_json, created_at, updated_at) "
+                        "VALUES ('gm', 'ready', 'fill_gaps', '{}', '2026-12-12T00:00:00Z', "
+                        "'2026-12-12T00:00:05Z')");
+
+    dztrader::marketstore::test::SqliteDb db(path_);
+    ASSERT_TRUE(db.ok());
+    EXPECT_EQ(migrate_import_batch_schema(db.get()), "");
+    // 迁移幂等：第二次调用不改任何东西、也不报错。
+    EXPECT_EQ(migrate_import_batch_schema(db.get()), "");
+
+    // 物理表 11 列，最后一列是可空的 skipped_json；旧行仍在、新列为 NULL。
+    sqlite3_stmt* stmt = nullptr;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(db.get(), "PRAGMA table_info(data_import_batches)", -1, &stmt, nullptr),
+        SQLITE_OK);
+    std::vector<std::string> columns;
+    bool skipped_nullable = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const auto* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+        const std::string column_name = name != nullptr ? name : "";
+        columns.push_back(column_name);
+        if (column_name == "skipped_json") {
+            skipped_nullable = sqlite3_column_int(stmt, 3) == 0;
+        }
+    }
+    sqlite3_finalize(stmt);
+    ASSERT_EQ(columns.size(), 11U);
+    EXPECT_EQ(columns.back(), "skipped_json");
+    EXPECT_TRUE(skipped_nullable);
+    EXPECT_EQ(marketstore::test::query_count(db.get(), "SELECT COUNT(*) FROM data_import_batches"),
+              1);
+    EXPECT_EQ(marketstore::test::query_scalar(
+                  db.get(), "SELECT COALESCE(skipped_json, '<null>') FROM data_import_batches")
+                  .text,
+              "<null>");
 }
 
 TEST_F(ImportStagingSchemaTest, StagingColumnsAreMechanicallyDerivedFromInstruments) {

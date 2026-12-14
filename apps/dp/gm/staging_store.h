@@ -38,8 +38,9 @@
  *   删暂存行 + 置状态在**同一事务**里完成，崩溃不会留下「行删了、状态没改」的中间态；
  * - {@link list_batches_updated_before}：gc 的过期候选枚举。
  *
- * **不新增任何列**（批次表 10 列由 `apps/webui/tests/trading_sessions_init_test.cpp` 钉死）：
- * summary / failure / committed_at 全部落在既有列上。
+ * **批次头列**（11 列；`apps/webui/tests/trading_sessions_init_test.cpp` 钉总数）：summary /
+ * failure / committed_at / skipped_json 全部落在既有列上；`skipped_json` 是 #857 追加的
+ * 映射期跳过统计承载列（可空，无跳过 = NULL），旧库由 `migrate_import_batch_schema()` 补列。
  */
 #ifndef DZTRADER_DP_GM_STAGING_STORE_H_
 #define DZTRADER_DP_GM_STAGING_STORE_H_
@@ -106,8 +107,12 @@ public:
     void replace_staging_rows(std::int64_t batch_id,
                               std::span<const marketstore::InstrumentRecord> rows);
 
-    /// 批次置 `ready`（清空 `failure_json`，推进 `updated_at`）
-    void mark_ready(std::int64_t batch_id);
+    /// 批次置 `ready`（清空 `failure_json`，推进 `updated_at`），并写入映射期跳过统计。
+    ///
+    /// @param skipped_json 跳过统计的库列文本（`instrument_import_skipped_text()` 的形状；
+    ///                     空串 = 无跳过，列写 NULL）。与 `status=ready` 同一条 UPDATE：
+    ///                     批次一旦可读，跳过统计就已经在行上，刷新后仍可回看（#857）。
+    void mark_ready(std::int64_t batch_id, std::string_view skipped_json = {});
 
     /// 批次置 `failed` 并写入失败分类（`failure` 为 `provider_failure_json()` 形状）
     void mark_failed(std::int64_t batch_id, const nlohmann::json& failure);

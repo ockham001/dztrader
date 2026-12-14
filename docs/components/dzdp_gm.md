@@ -513,7 +513,7 @@ dzdp_gm -h | --help
 
 ### 8.5 暂存写入与批次状态
 
-- 表 `data_import_batches`（10 列）/ `data_import_staging`（16 列）与 `libs/marketstore` 的
+- 表 `data_import_batches`（11 列，`skipped_json` 承载映射期跳过统计，#857）/ `data_import_staging`（16 列）与 `libs/marketstore` 的
   声明共用（`import_staging_schema.h`）；DDL 由 `dbschema::build_schema_ddl` 生成；打开后跑
   `assert_import_staging_schema()`。`platform.db` 不存在时创建文件 + `CREATE TABLE IF NOT EXISTS`
   （#812 用户故事 33「CLI 单独可跑」与 #820「纯命令行闭环」依赖它；**不碰** `market.db`、
@@ -538,8 +538,13 @@ dzdp_gm -h | --help
  "staged_rows":10662,"status":"ready"}
 ```
 
-`skipped` 是映射期跳过的行（`virtual_contract` / `missing_instrument_id` /
-`unsupported_exchange` / `option_type_unresolved`）；`provider_rows.merged` 是两趟合并后的行数。
+`skipped` 是映射期跳过的行，键为契约 rest §2.12.3 的**五码闭合词表**（`unsupported_exchange` /
+`virtual_contract` / `unsupported_product_class` / `missing_instrument_id` /
+`option_type_unresolved`），值为行数；**无跳过时省略该键**（不写 `"skipped": {}`，与 REST
+`batch.skipped` 的省略规则同源，消费方据此区分「跳过导致 0 行」与「提供商没有数据」）。
+跳过统计同时随批次落库（`data_import_batches.skipped_json`，与 `status=ready` 同一条 UPDATE；
+旧库由 `migrate_import_batch_schema()` 补列），刷新后可回看——不得只存在于 stdout。
+`provider_rows.merged` 是两趟合并后的行数。
 
 **纯命令行闭环（#820）**：不进 Web 也能走完「取数 → 预览 → 提交 → 清理」，最小序列（占位符
 只是示例，**文档不记录真实令牌**）：

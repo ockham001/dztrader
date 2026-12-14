@@ -28,6 +28,7 @@
 
 #include <dztrader/marketstore/import_batch_state.h>
 #include <dztrader/marketstore/import_staging_schema.h>
+#include <dztrader/marketstore/import_summary_json.h>
 
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -426,6 +427,60 @@ TEST_F(DataImportStoreTest, MarkFailedIsConditionalAndPersistsFailure) {
 
     // 不存在的 id：条件更新命中 0 行，仍是 Ok（不是异常 / 不是失败）。
     const ImportMarkFailedOutcome missing = make_store().mark_failed(987654321, failure);
+    EXPECT_EQ(missing.status, ImportStoreStatus::Ok) << missing.error;
+    EXPECT_FALSE(missing.changed);
+}
+
+// ===== 6b. 映射期跳过统计：落库 / 读回 / 无跳过 = NULL（#857）=====
+
+TEST_F(DataImportStoreTest, RecordSkippedPersistsContractShapeAndLoadsBack) {
+    const ImportCreateBatchOutcome created = create_batch_ok();
+    // 写入形态由存储层唯一序列化函数生成（dzweb 成功路径解析 stdout 后调同一函数）。
+    const marketstore::ImportSkipCounts skipped = {
+        {"virtual_contract", 659},
+        {"unsupported_exchange", 3},
+    };
+    const std::string text = marketstore::instrument_import_skipped_text(skipped);
+    ASSERT_FALSE(text.empty());
+
+    const ImportRecordSkippedOutcome recorded = make_store().record_skipped(created.batch_id, text);
+    ASSERT_EQ(recorded.status, ImportStoreStatus::Ok) << recorded.error;
+    EXPECT_TRUE(recorded.changed) << "批次行存在时必须命中";
+
+    // 读回：契约 §2.12.3 的 `{原因码: 行数}` 对象，逐码等值（不是整串文本比对）。
+    const ImportLoadBatchOutcome loaded = make_store().load_batch(created.batch_id);
+    ASSERT_EQ(loaded.status, ImportStoreStatus::Ok) << loaded.error;
+    ASSERT_TRUE(loaded.batch.has_value());
+    const marketstore::ImportSkipCounts parsed =
+        marketstore::instrument_import_skipped_from_text(loaded.batch->skipped_json);
+    EXPECT_EQ(parsed, skipped);
+
+    // oracle：统计真的落库了（独立连接，不经过读路径）。
+    RawPlatformDb oracle(db_path_);
+    ASSERT_TRUE(oracle.ok());
+    const std::string id_text = std::to_string(created.batch_id);
+    EXPECT_EQ(
+        oracle.text("SELECT skipped_json FROM data_import_batches WHERE batch_id = " + id_text),
+        text);
+    EXPECT_EQ(nlohmann::json::parse(oracle.text(
+                  "SELECT skipped_json FROM data_import_batches WHERE batch_id = " + id_text)),
+              marketstore::instrument_import_skipped_json(skipped));
+
+    // 无跳过 = 空串 → 列写 NULL（契约要求 REST 侧省略键，不得用 `{}` / 空串占位）。
+    const ImportRecordSkippedOutcome cleared = make_store().record_skipped(created.batch_id, "");
+    ASSERT_EQ(cleared.status, ImportStoreStatus::Ok) << cleared.error;
+    EXPECT_TRUE(cleared.changed);
+    EXPECT_EQ(oracle.text("SELECT COALESCE(skipped_json, '<null>') FROM data_import_batches "
+                          "WHERE batch_id = " +
+                          id_text),
+              "<null>");
+    const ImportLoadBatchOutcome reloaded = make_store().load_batch(created.batch_id);
+    ASSERT_EQ(reloaded.status, ImportStoreStatus::Ok) << reloaded.error;
+    ASSERT_TRUE(reloaded.batch.has_value());
+    EXPECT_TRUE(reloaded.batch->skipped_json.empty());
+
+    // 不存在的批次：命中 0 行，仍是 Ok（由读详情回 404，不是异常）。
+    const ImportRecordSkippedOutcome missing = make_store().record_skipped(987654321, text);
     EXPECT_EQ(missing.status, ImportStoreStatus::Ok) << missing.error;
     EXPECT_FALSE(missing.changed);
 }

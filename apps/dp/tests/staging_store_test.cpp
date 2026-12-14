@@ -81,7 +81,7 @@ TEST(StagingStoreTest, OpenCreatesBothTables) {
     }
     ASSERT_TRUE(std::filesystem::exists(path));
     EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM pragma_table_info('data_import_batches')"),
-              10);
+              11);
     EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM pragma_table_info('data_import_staging')"),
               16);
 }

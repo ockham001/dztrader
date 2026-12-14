@@ -120,6 +120,7 @@ struct Connection {
     row.created_at = column_text(stmt, 7);
     row.updated_at = column_text(stmt, 8);
     row.committed_at = column_text(stmt, 9);
+    row.skipped_json = column_text(stmt, 10);
     return row;
 }
 
@@ -127,7 +128,7 @@ struct Connection {
 /// SELECT（单个 / 列表）共用这一份，避免两处列清单漂移）。
 constexpr char kBatchSelectColumns[] =
     "batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-    "created_at, updated_at, committed_at";
+    "created_at, updated_at, committed_at, skipped_json";
 
 /// 读批次头的 SELECT 语句（`tail` 为 `FROM ...` 之后的部分：单条 `WHERE` 或全表 + `LIMIT`）。
 [[nodiscard]] std::string batch_select_sql(std::string_view tail) {
@@ -352,6 +353,53 @@ ImportMarkFailedOutcome DataImportStore::mark_unconfirmed(std::int64_t batch_id,
             classify_sqlite_failure(step_rc, step_error), step_error);
     }
     ImportMarkFailedOutcome outcome;
+    outcome.status = ImportStoreStatus::Ok;
+    outcome.changed = changed > 0;
+    return outcome;
+}
+
+ImportRecordSkippedOutcome DataImportStore::record_skipped(std::int64_t batch_id,
+                                                           std::string_view skipped_json) const {
+    const std::string path = platform_db_path_ ? platform_db_path_() : std::string();
+    Connection connection = connect_platform(path, busy_timeout_ms_);
+    if (connection.status != ImportStoreStatus::Ok) {
+        return failure_outcome<ImportRecordSkippedOutcome>(connection.status, connection.error);
+    }
+    // 覆盖写、不推进 updated_at：跳过统计是取数成功那一刻的事实，批次状态与时间戳由 CLI
+    // 的 mark_ready 推进；这里只补承载列（重复调用幂等）。
+    static constexpr const char* kUpdateSql =
+        "UPDATE data_import_batches SET skipped_json = ? WHERE batch_id = ?;";
+    sqlite3_stmt* stmt = nullptr;
+    int rc = sqlite3_prepare_v2(connection.db, kUpdateSql, -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+        return failure_outcome<ImportRecordSkippedOutcome>(
+            classify_sqlite_failure(rc, sqlite3_errmsg(connection.db)),
+            sqlite3_errmsg(connection.db));
+    }
+    // 空串 → NULL：无跳过不是 `{}`（契约 §2.12.3 要求省略 batch.skipped）。
+    if (skipped_json.empty()) {
+        rc = sqlite3_bind_null(stmt, 1);
+    } else {
+        rc = sqlite3_bind_text(stmt, 1, skipped_json.data(), static_cast<int>(skipped_json.size()),
+                               SQLITE_TRANSIENT);
+    }
+    if (rc != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return failure_outcome<ImportRecordSkippedOutcome>(ImportStoreStatus::OpenFailed,
+                                                           sqlite3_errmsg(connection.db));
+    }
+    sqlite3_bind_int64(stmt, 2, batch_id);
+    rc = sqlite3_step(stmt);
+    const int step_rc = rc;
+    const int changed = sqlite3_changes(connection.db);
+    const std::string step_error =
+        step_rc == SQLITE_DONE ? std::string() : sqlite3_errmsg(connection.db);
+    sqlite3_finalize(stmt);
+    if (step_rc != SQLITE_DONE) {
+        return failure_outcome<ImportRecordSkippedOutcome>(
+            classify_sqlite_failure(step_rc, step_error), step_error);
+    }
+    ImportRecordSkippedOutcome outcome;
     outcome.status = ImportStoreStatus::Ok;
     outcome.changed = changed > 0;
     return outcome;

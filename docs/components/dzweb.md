@@ -92,6 +92,8 @@ dzweb 启动时由 `db_init.cpp` 的 `run_schema` 建 `$DZTRADER_HOME/db/platfor
 `security_config` / `ip_blacklist` / `ip_whitelist` / `market_sources` / `td_account_registry`，以及第三方导入的
 `data_import_batches` / `data_import_staging` 两表（#818；表声明与暂存行列派生在
 `libs/marketstore/include/dztrader/marketstore/import_staging_schema.h`，建表 DDL 从声明机械生成，启动时断言物理表形态与声明一致）。
+批次头 11 列含映射期跳过统计承载列 `skipped_json`（#857，可空）；`CREATE TABLE IF NOT EXISTS` 不会给
+已存在的旧库加列，`run_schema` 在建表后调 `marketstore::migrate_import_batch_schema()` 按声明补列。
 
 > **交易小节/集合竞价三表已不在这里**（ADR 0073 决策 4）：它们连同 90 个期货品种 + `SSE`/`SZSE`/`BSE` 三个交易所
 > 默认种子一起搬到**行情库** `market.db`，改由 master 启动期的 `marketstore::ensure_market_db()` 建库并写入。
@@ -207,6 +209,11 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
   **`platform.db` 里的批次行**做状态机（`fetching → ready → committing → committed`，终态 `discarded` /
   `abandoned` / `failed`），非法迁移回 400 `invalid_batch_state`，进行中回 409 `batch_busy`（带 `status` +
   `poll_after_ms`）。
+- **跳过统计随批次落库并进详情投影**（#857，契约 §2.12.3）：取数成功回调里解析 `dzdp_gm fetch` stdout 的
+  `skipped`（五码闭合词表，与拒绝词表不共用），经 `marketstore::parse_instrument_import_skipped()` 校验后写
+  `data_import_batches.skipped_json`（CLI 也写同一列，服务端再覆盖写一次使这条链路独立成立）；详情
+  `batch.skipped` 由 `instrument_import_skipped_from_text()` 投影，**无跳过时省略该键**（不写 `{}` / `null`）。
+  这是「暂存 0 行」时分清「跳过导致」与「提供商没有数据」的唯一依据，界面不得把两种都说成无数据。
 - **预览在进程内算**（不 spawn、不解析 CLI 输出）：直接调 `libs/marketstore` 的
   `plan_instrument_import()` 与 `market_version_token()`（#818/#820 的唯一实现），因此 REST 预览与 CLI
   `commit --preview` 的计数 / 令牌不可能漂移。预览不落库，每次读详情重算（3 万行量级百毫秒级），

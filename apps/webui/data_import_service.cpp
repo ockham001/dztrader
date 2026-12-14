@@ -484,12 +484,16 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
 }
 
 /// 契约 §2.12.3 的 `batch` 对象（`summary` / `failure` 在无值时为 null）。
+///
+/// `skipped` 是**映射期**跳过统计（#857），与 preview/summary 的拒绝计数分开：无跳过时
+/// **省略该键**（不写 `{}`、不写 `null`），这是契约对「0 行批次」的区分依据——键出现 =
+/// 跳过导致，键不出现 = 提供商在该请求范围内确实没有数据。
 [[nodiscard]] nlohmann::json batch_body_json(const ImportBatchRow& batch) {
     nlohmann::json request = parse_json_or_null(batch.request_json);
     if (!request.is_object()) {
         request = nlohmann::json::object();
     }
-    return nlohmann::json{
+    nlohmann::json body = nlohmann::json{
         {"batch_id", batch.batch_id},
         {"provider", batch.provider},
         {"status", batch.status},
@@ -500,6 +504,12 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
         {"summary", parse_json_or_null(batch.summary_json)},
         {"failure", parse_json_or_null(batch.failure_json)},
     };
+    const marketstore::ImportSkipCounts skipped =
+        marketstore::instrument_import_skipped_from_text(batch.skipped_json);
+    if (!skipped.empty()) {
+        body["skipped"] = marketstore::instrument_import_skipped_json(skipped);
+    }
+    return body;
 }
 
 /// 契约 §2.12.3 的列表项（只含列表需要的六字段，不带 request / preview）。
@@ -1314,8 +1324,31 @@ void DataImportService::on_fetch_finished(std::int64_t batch_id,
     }
     if (outcome.kind == ImportCommandOutcome::Kind::Completed &&
         outcome.exit_code == marketstore::kImportExitOk) {
-        // 成功路径由子进程自己写 ready（#819），这里只留审计线索。
-        SPDLOG_INFO("data import fetch finished | batch_id={} status=ready", batch_id);
+        // 成功路径由子进程自己写 ready（#819）；dzweb 在这里补做契约要求的一件事：
+        // **解析导入工具 stdout 的跳过统计并落库**（#857）。解析失败不让批次变失败——
+        // 取数本身已成功，只丢这次的回看统计并留审计线索。
+        const std::optional<nlohmann::json> output = parse_command_output(outcome);
+        if (!output.has_value()) {
+            SPDLOG_WARN(
+                "data import fetch output unparsable | batch_id={} "
+                "detail=\"skipped stats not recorded\"",
+                batch_id);
+            return;
+        }
+        const nlohmann::json skipped_node =
+            output->contains("skipped") ? output->at("skipped") : nlohmann::json::object();
+        const marketstore::ImportSkipCounts skipped =
+            marketstore::parse_instrument_import_skipped(skipped_node);
+        const ImportRecordSkippedOutcome recorded =
+            store_->record_skipped(batch_id, marketstore::instrument_import_skipped_text(skipped));
+        if (recorded.status != ImportStoreStatus::Ok) {
+            SPDLOG_WARN("data import skipped stats record failed | batch_id={} reason={}", batch_id,
+                        import_store_reason(recorded.status));
+        } else if (!recorded.changed) {
+            SPDLOG_WARN("data import skipped stats batch missing | batch_id={}", batch_id);
+        }
+        SPDLOG_INFO("data import fetch finished | batch_id={} status=ready skip_reasons={}",
+                    batch_id, skipped.size());
         return;
     }
     ImportBatchFailure failure_class = ImportBatchFailure::InternalError;

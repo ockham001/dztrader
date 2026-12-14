@@ -114,6 +114,16 @@ export interface ImportBatchFailure {
   retryable?: boolean
 }
 
+/**
+ * 映射期跳过统计（契约 rest §2.12.3 `batch.skipped`；#857）。
+ *
+ * 键是**独立固定词表**（`unsupported_exchange` / `virtual_contract` /
+ * `unsupported_product_class` / `missing_instrument_id` / `option_type_unresolved`），值与
+ * `preview.reject` 不共用词表、不合并成一个数字。**键缺省 = 无跳过**（REST 省略该键，
+ * 不写 `{}` / `null`）——本类型用可选字段表达同一口径。
+ */
+export type ImportSkipCounts = Record<string, number>
+
 /** 批次头（契约 rest §2.12.3 `batch` 对象；`summary` / `failure` 无值为 null） */
 export interface ImportBatchHeader {
   batch_id: number
@@ -131,6 +141,8 @@ export interface ImportBatchHeader {
   /** 只对 committed 给出四个终态计数 */
   summary: ImportSummaryCounts | null
   failure: ImportBatchFailure | null
+  /** 映射期跳过统计；**缺少该键 = 没有跳过**（契约 §2.12.3 的省略规则） */
+  skipped?: ImportSkipCounts
 }
 
 /** `GET /api/data-import/batches/{id}` 响应（已认证；`preview` 只在 ready 出现） */
