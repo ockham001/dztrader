@@ -154,5 +154,5 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 
 - **新增 `repo`（国债逆回购）**：第三方导入放开证券品类后，国债逆回购（`GC001` / `R001` 等）有明确语义但原字典无取值；#844 起字典为 **18 值**，写端清单 `kInstrumentProductClasses`（`libs/marketstore/include/dztrader/marketstore/instruments.h`）由 #855 同步增加一项（本票为契约先行，代码清单此刻仍是 17 项）。逆回购不得写 `bond`、判定不出的细分不得写 `unknown`（契约 instrument §6）。
 - **决策 4 的其余结论不变**：`product_class` 仍是 TEXT、**不加**数据库 `CHECK` 约束（增一个取值不触发重建），校验仍在写端；`option_type` 的 `call` / `put` 文本表示不变。
-- **C++ 枚举不扩**：`DzProductClass` 是 CTP 网关分类的来源，CTP 不产生证券品类，因此 `repo` 不出现在该枚举里；写端取值域以字典清单为准，不是该枚举（契约 instrument §6）。
+- **C++ 枚举不扩**：`DzProductClass` 保持 16 值（0–15，已含 `equity` / `etf` / `fund` / `bond` / `cb` / `index` 等证券类，缺 `swap` 与 `repo`）；`repo` 属第三方导入取值，不要求扩公开 C API 枚举。写端取值域以字典清单为准，不是该枚举（契约 instrument §6）。
 - **依据**：本次契约与 ADR 变更由 [#844](https://github.com/ockham001/dztrader/issues/844) 落地，证券品类放开的整体理由与三处人为边界见 [ADR 0082](0082-third-party-instrument-import-writer.md) 的 `## Amend (#844)`。
