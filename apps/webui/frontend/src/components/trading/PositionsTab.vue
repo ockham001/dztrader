@@ -374,7 +374,7 @@ const COLUMNS: TdListColumn[] = [
   { key: 'price', label: '均价', className: 'td-position__col td-position__col--price', kind: 'real' },
 ]
 
-// ===== 列状态（#854：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
+// ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
  * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。

@@ -364,7 +364,7 @@ const EXPORT_COLUMNS = computed<readonly ExportColumn<TdTradingAccountRow>[]>(()
   exportColumnsFromTable(orderedColumns.value, EXPORT_CELLS)
 ))
 
-// 挂载期硬校验：可见列只要有一列忘了写取值函数就当场抛错（computed 惰性，这里显式求值）
+// 挂载期硬校验：列数组里只要有一列忘了写取值函数就当场抛错（computed 惰性，这里显式求值）
 void EXPORT_COLUMNS.value
 
 /**

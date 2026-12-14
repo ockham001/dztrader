@@ -204,7 +204,7 @@ const COLUMNS: TdListColumn[] = [
   { key: 'strategy', label: '策略', className: 'td-trade__col td-trade__col--strategy', kind: 'code' },
 ]
 
-// ===== 列状态（#854：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
+// ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
  * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。
@@ -435,7 +435,8 @@ watch(filterAccountOptions, options => {
     <div v-if="store.error" class="td-trades__error" role="alert">{{ store.error }}</div>
 
     <!-- #793 横向滚动：表头与数据行同属一个滚动上下文（列宽显式 px，总宽超出视口即可横滚）；
-         #854 起列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，表头与数据行同源 -->
+         机制 #854、本表 #858 接入后，列宽与列顺序都来自 columnState 的 cellStyle / columnStyleOf，
+         表头与数据行同源 -->
     <div class="td-trades__table">
       <div
         class="td-trades__scroll"
@@ -455,7 +456,7 @@ watch(filterAccountOptions, options => {
                 @change="toggleSelectAll"
               >
             </span>
-            <!-- 表头只渲染**当前生效可见**的列（#854：显隐由列状态对象裁决，不再用 @media
+            <!-- 表头只渲染**当前生效可见**的列（机制 #854 / 本表 #858 接入：显隐由列状态对象裁决，不再用 @media
                  类）；列顺序来自 state.order，行内 flex order 与数据行同一份 cellStyle 派生 -->
             <span
               v-for="column in visibleColumns"
@@ -549,7 +550,7 @@ watch(filterAccountOptions, options => {
       @click="jumpToTop"
     >{{ store.newCount }} 条新数据</button>
 
-    <!-- 列设置（#854）：面板行 = 复选框 + 列名 + 上移/下移；状态全部在 columnState，
+    <!-- 列设置（机制 #854、本表 #858 接入）：面板行 = 复选框 + 列名 + 上移/下移；状态全部在 columnState，
          本组件只转发事件（呈现与状态分离，其余三张表 #858 复用同一个面板组件） -->
     <TdColumnSettingsDialog
       :open="columnSettingsOpen"

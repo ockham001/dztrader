@@ -7,6 +7,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import PositionsTab from '../PositionsTab.vue'
 import OrdersTab from '../OrdersTab.vue'
+import TradesTab from '../TradesTab.vue'
+import FundsTab from '../FundsTab.vue'
 import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths'
 import {
   TABLE_COLUMN_STATE_STORAGE_KEY,
@@ -23,7 +25,13 @@ import type { TdHistoryAccountEntry } from '@/api/td'
 import type { TdOrderRow, TdPositionRow } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
-  tdApi: { getPositions: vi.fn(), getOrders: vi.fn() },
+  tdApi: {
+    getPositions: vi.fn(),
+    getOrders: vi.fn(),
+    // 跨表隔离用例要同时挂载成交 / 资金两张表（四表互不干扰是 #858 的 AC）
+    getTrades: vi.fn(),
+    getTradingAccounts: vi.fn(),
+  },
 }))
 
 // 虚拟滚动容器：真实 RecycleScroller 依赖 DOM 尺寸/虚拟化计算，测试以「全量渲染」的 stub
@@ -449,8 +457,9 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
       expect(csv).toContain('acc_a,acc_a')
       expect(csv).toContain('乙账户,acc_b')
       // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
-      // 比原来强在哪：原来只 toContain 一段前缀文本，多一列 / 少一列 / 顺序错位都不会红；
-      // 现在首行标签数组与 DOM 表头**逐字 toEqual**，并钉死 11 列（导出恒为全列）。
+      // 比原来强在哪：#848 起已有「CSV 首行 = DOM 表头逐字」的 toEqual（模板行与导出映射漂移
+      // 能红），但列数没被钉住；现在再加 toHaveLength(11) 与全列断言——列被漏进 / 漏出导出、
+      // 或某列只在导出里出现一次，都会红（导出恒为全列，契约 rest §4）。
       const domLabels = wrapper.findAll('.td-positions__header .td-position__col--head')
         .map(cell => cell.text())
       const csvLabels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
@@ -914,11 +923,24 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     wrapper.unmount()
   })
 
-  it('跨表隔离：委托表的顺序 / 显隐不污染持仓表（写前重读只替换本页面）', async () => {
+  it('跨表隔离：改委托表不影响其它三张表（四表各写各的 pageId 条，写前重读只替换本页面）', async () => {
     vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
     vi.mocked(tdApi.getOrders).mockResolvedValue(orderListResponse([orderRow()]))
+    // 成交 / 资金只需要「能挂载出表头」：空列表即可（表头与数据行是分开渲染的）。
+    // 不复用 `listResponse([])`：它的 items 类型是 `TdPositionRow[]`，与另两张表的行类型不兼容。
+    const emptyResponse = {
+      available: true as const,
+      trading_day: SELECTED_DAY,
+      online_accounts: ['acc_a'],
+      items: [],
+      next_cursor: null,
+    }
+    vi.mocked(tdApi.getTrades).mockResolvedValue(emptyResponse)
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(emptyResponse)
     const positions = mount(PositionsTab, { props: LIST_PROPS })
     const orders = mount(OrdersTab, { props: LIST_PROPS })
+    const trades = mount(TradesTab, { props: LIST_PROPS })
+    const funds = mount(FundsTab, { props: { ...LIST_PROPS, today: SELECTED_DAY } })
     await flushPromises()
 
     /** 列状态存储的整份映射（两个 tab 共用同一个 localStorage 键） */
@@ -945,6 +967,11 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect(positionsHeaderKeys(positions)).toEqual(DEFAULT_KEYS)
     expect(positionsHeaderKeys(positions)).toHaveLength(11)
     expect(stateMap()).not.toHaveProperty('trading-data:positions')
+    // 另两张表同理：列数 / 顺序都是各自 COLUMNS 的默认值，且一条状态都没写
+    expect(trades.findAll('.td-trades__header .td-trade__col--head')).toHaveLength(13)
+    expect(funds.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(10)
+    expect(stateMap()).not.toHaveProperty('trading-data:trades')
+    expect(stateMap()).not.toHaveProperty('trading-data:funds')
 
     // 反向：在**持仓表**隐藏「今仓」→ 写前重读只替换本页面，委托表的 order / visible 原样保留
     await positions.get('[data-test="td-open-column-settings"]').trigger('click')
@@ -963,6 +990,15 @@ describe('PositionsTab（#858 列状态：同一入口 + 同一面板）', () =>
     expect(ordersHeaderKeys()).toHaveLength(14)
     expect(ordersHeaderKeys()).toContain('price')
     expect(ordersHeaderKeys()).not.toContain('time')
+    // 四表互不干扰的收口断言：整份键里只有这两张表各有自己的一条，另两张表始终没被写过
+    expect(Object.keys(stateMap()).sort()).toEqual([
+      'trading-data:orders',
+      'trading-data:positions',
+    ])
+    expect(trades.findAll('.td-trades__header .td-trade__col--head')).toHaveLength(13)
+    expect(funds.findAll('.td-funds__header .td-fund__col--head')).toHaveLength(10)
+    trades.unmount()
+    funds.unmount()
     positions.unmount()
     orders.unmount()
   })

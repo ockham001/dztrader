@@ -5,7 +5,10 @@
  * 底部预取、气泡回顶这些行为在委托与成交之间**逐字相同**，差别只有「哪一份 store」。复制
  * 两份实现会让一侧的修复悄悄漏掉另一侧。
  *
- * 本模块只依赖 store 的**公开面**（不 import 具体 store），因此两份配置共用它时不会互相耦合。
+ * 各 tab 交互函数只依赖 store 的**公开面**（不 import 具体 store），因此两份配置共用它时不会
+ * 互相耦合。唯一的例外是列设置胶水 {@link useTdColumnSettings}（#858）：它需要一个全局 toast
+ * 回执来承载「恢复默认」的撤销入口，因此 import 了全局 toast store——那是 UI 呈现面，不与任何
+ * 列表 store 的配置语义耦合。
  */
 import { ref } from 'vue'
 import type { Ref } from 'vue'

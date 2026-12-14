@@ -638,9 +638,9 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
       expect(csv).toContain('账户名称,账户 ID')
       // #848：两列的**单元格值**分别取展示名与行内 account_id（ID 列不得是名称/空字段）
       expect(csv).toContain('主账户,acc_a')
-      // #858 加强（原来只看「CSV 里含中文标签串」）：CSV 首行标签数组必须**逐字等于 DOM 表头
-      // 当前生效顺序的标签数组**，并保留 13 列长度——模板行（visibleColumns）/ 导出映射
-      // （orderedColumns）/ 本断言三处任一漂移都会红，默认态下模板与导出同源因此两边相等。
+      // #858 加强：#848 起已有「CSV 首行 = DOM 表头逐字」的 toEqual（模板行与导出映射漂移能红），
+      // 但列数没被钉住；现在再加 toHaveLength(13)，列被漏进 / 漏出导出时也会红——模板行
+      // （visibleColumns）/ 导出映射（orderedColumns）/ 本断言三处任一漂移都会被抓住。
       const domLabels = wrapper.findAll('.td-trades__header .td-trade__col--head')
         .map(cell => cell.text())
       const csvLabels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
@@ -1077,7 +1077,8 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     expect(headerColumnKeys(wide)).toHaveLength(13)
     wide.unmount()
 
-    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（#854 取代了 @media 类），
+    // 窄屏：窄屏默认隐藏由列状态对象按 useBreakpoint 的 md 档计算（机制 #854、本表 #858 接入，
+    // 取代了 @media 类），
     // 表头不渲染该列、数据行单元格 display:none；保留账户名称列。
     // 比原来强在哪：原来只断言静态类名 + @media 规则文本（CSS 是否真生效无法验证），
     // 现在直接在窄屏视口下重新挂载，断言表头「不渲染」与数据行单元格「不显示但值不删」。
@@ -1116,7 +1117,7 @@ describe('TradesTab（#793 列宽与横向滚动）', () => {
     expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
 
     window.dispatchEvent(new MouseEvent('mouseup'))
-    // #854：列宽并入列状态对象（与顺序 / 显隐同一份、同一版本号），不再写旧列宽键。
+    // 机制 #854、本表 #858 接入：列宽并入列状态对象（与顺序 / 显隐同一份、同一版本号），不再写旧列宽键。
     // 比原来强在哪：原来只断言旧键内容 = `{页面: {列: 宽}}`；现在断言新键的**完整结构**
     // （version + widths），并额外钉住「同一对象里 order / visible 仍是 13 列全量」（拖宽不得
     // 动顺序与显隐）与「旧键仍为 null」（两套持久化不并存）。
