@@ -84,9 +84,10 @@ enum class TdFailureCode {
     SettlementRejected,   ///< settlement_rejected: 结算确认被柜台拒绝 / 发送被拒
     InstrumentsRejected,  ///< instruments_rejected: 合约查询发送被拒 / OnRspError / is_last 带错误
     InstrumentsTimeout,   ///< instruments_timeout: 合约加载 5 分钟超时
-    PositionRejected,  ///< position_rejected: 持仓基准查询被拒 / 响应不可用 (错误响应 / 缺 rsp_info
-                       ///< / 未知持仓方向 / 发送被拒), error_id 无柜台码时为 -1 或 0 (#790)
-    PositionTimeout,   ///< position_timeout: 持仓基准查询 5 分钟看门狗超时 (#790)
+    PositionRejected,     ///< position_rejected: 持仓基准查询被拒 / 响应不可用 (带错误 rsp_info /
+                          ///< OnRspError / 未知持仓方向 / 发送被拒), error_id 无柜台码时为 -1 或 0
+                          ///< (#790 / #885)
+    PositionTimeout,      ///< position_timeout: 持仓基准查询 5 分钟看门狗超时 (#790)
 };
 
 /// 失败原因码的线上字符串 (契约 td-status §2.5 码表)。
@@ -348,7 +349,7 @@ public:
     /// (契约 td-status §2.5):
     /// @param code 失败原因码 (position_rejected / position_timeout)
     /// @param message 用户可读原因 (中文; 空串 = 无详情)
-    /// @param error_id CTP ErrorID (仅柜台错误响应有意义; 缺 rsp_info 为 -1, 其余传 0)
+    /// @param error_id CTP ErrorID (仅柜台错误响应有意义; OnRspError 无 rsp_info 时为 -1, 其余传 0)
     std::optional<TdNotification> on_position_query_failed(TdFailureCode code,
                                                            const std::string& message,
                                                            int error_id = 0);

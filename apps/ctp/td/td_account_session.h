@@ -1078,7 +1078,7 @@ private:
     ///
     /// 失败判据 (ADR 0049 决策 3; 判定分散在执行侧, 本函数只统一做计数/重试/停住):
     /// - `ReqQryInvestorPosition` 返回非 0 (含 -3 流控, 同样计入预算);
-    /// - `is_last` 带 ErrorID 或缺少 `rsp_info`;
+    /// - `is_last` 带错误 (`rsp_info` 存在且 `ErrorID != 0`; 缺少 `rsp_info` 不是错误, #885);
     /// - 任一分片带错误 (粘滞标记, 不被后续干净分片覆盖);
     /// - 单次尝试超时 (kPositionQueryTimeout);
     /// - 未知方向使整轮快照不可信 (等价「查询结果不可用」).
@@ -1086,7 +1086,7 @@ private:
     /// @param code 失败原因码 (position_rejected / position_timeout)
     /// @param message 用户可读原因 (中文; 进 last_error.message 与失败通知)
     /// @param log_reason 英文简短原因 (仅日志; 不是判据)
-    /// @param error_id CTP ErrorID (缺 rsp_info 为 -1; 超时 / 发送被拒 / 未知方向传 0)
+    /// @param error_id CTP ErrorID (OnRspError 无 rsp_info 时为 -1; 超时 / 发送被拒 / 未知方向传 0)
     void on_position_query_attempt_failed(TdFailureCode code,
                                           std::string message,
                                           std::string_view log_reason,
@@ -1315,10 +1315,12 @@ private:
     /// 本轮持仓查询出现过读不懂的方向: 整轮快照不可信, is_last 时按查询失败处置
     /// (不改表、保留上次已知快照).
     bool position_query_unknown_direction_ = false;
-    /// 本轮持仓查询收到过柜台错误或缺少 `rsp_info` 的分片 (#790): 任一分片命中即置,
-    /// 后续干净分片**不得覆盖** —— 错误已经发生, 整轮结果的可用性已不可信。
+    /// 本轮持仓查询收到过带 `rsp_info` 且 `ErrorID != 0` 的任意分片 (#790 / #885): 任一分片
+    /// 命中即置, 后续干净分片**不得覆盖** —— 错误已经发生, 整轮结果的可用性已不可信。
+    /// 空 `rsp_info` 不是错误信息, 不置本标记。
     bool position_query_error_sticky_ = false;
-    /// 粘滞错误的 CTP ErrorID (-1 = 缺 `rsp_info`, 0 = 非柜台错误响应的其它来源)。
+    /// 粘滞错误的 CTP ErrorID (仅来自带 `rsp_info` 且 `ErrorID != 0` 的分片;
+    /// 默认 0 不会被该路径置位).
     int position_query_error_id_ = 0;
     /// 粘滞错误的中文原因 (进 last_error.message 与失败通知; 英文日志原因另传)。
     std::string position_query_error_message_;

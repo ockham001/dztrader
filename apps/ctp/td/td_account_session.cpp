@@ -3886,22 +3886,20 @@ void AccountSession::on_rsp_qry_investor_position(const OnRspQryInvestorPosition
                 }
             }
         }
-        // #790 判据一: 响应**缺少错误信息**按失败处置 (与登录/认证段同口径, 契约 td-status §2.5)。
-        // 此前「柜台什么也没说」被当成「柜台说没有持仓」—— 两者不可区分, 会把一次失败的查询
-        // 当成空仓写进基准 (ADR 0045 决策 3 判定的最危险形态)。
+        // #885: CTP 实盘持仓查询成功分片（含末片）pRspInfo 为 nullptr（2026-12-14 现场样本）。
+        // 空指针表示「无错误信息」，不是错误信号；只有携带 rsp_info 且 ErrorID != 0 才是错误分片
+        // (与其余 OnRspQry* 回调的 `f.rsp_info && f.rsp_info->ErrorID != 0` 口径一致)。
         // #790 判据二: 错误落在**非末片**响应上时置粘滞标记, 后续干净分片不得覆盖;
         // is_last 一律凭粘滞标记判失败。
-        const bool error_chunk = !f.rsp_info || f.rsp_info->ErrorID != 0;
+        const bool error_chunk = f.rsp_info && f.rsp_info->ErrorID != 0;
         if (error_chunk) {
-            const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
-            const std::string error_msg =
-                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : "rsp_info is null";
+            const int error_id = f.rsp_info->ErrorID;
+            const std::string error_msg = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
             if (!position_query_error_sticky_) {
                 position_query_error_sticky_ = true;
                 position_query_error_id_ = error_id;
                 position_query_error_message_ =
-                    f.rsp_info ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
-                               : std::string("柜台未返回错误信息");
+                    std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg);
             }
             SPDLOG_ERROR(
                 "td qry position error chunk | account={} error_id={} is_last={} error=\"{}\"",
@@ -3911,11 +3909,11 @@ void AccountSession::on_rsp_qry_investor_position(const OnRspQryInvestorPosition
             position_query_in_flight_ = false;
             cancel_position_query_timeout_timer();
             note_query_done();
-            // 本分支负责的失败判据: 任一分片带错误 / 缺 rsp_info (粘滞), 或本轮出现读不懂的
-            // 方向 (整轮快照不可信 → 等价「查询结果不可用」)。其余判据 (请求返回非 0 / 超时)
+            // 本分支负责的失败判据: 任一分片带错误 (粘滞), 或本轮出现读不懂的方向
+            // (整轮快照不可信 → 等价「查询结果不可用」)。其余判据 (请求返回非 0 / 超时)
             // 在发起侧处理, 完整清单见 on_position_query_attempt_failed 注释。
-            // **零行不是失败**: is_last 无错且带 rsp_info 即成功, 空账户合法, 由
-            // apply_position_query 整组替换为当日空集 —— 「查不到」与「查失败」严格分开。
+            // **零行不是失败**: is_last 无错（rsp_info 缺失或 ErrorID == 0）即成功, 空账户合法,
+            // 由 apply_position_query 整组替换为当日空集 —— 「查不到」与「查失败」严格分开。
             if (position_query_error_sticky_) {
                 on_position_query_attempt_failed(
                     TdFailureCode::PositionRejected, position_query_error_message_,
