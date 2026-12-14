@@ -768,9 +768,35 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
     expect(wrapper.find('[data-test="td-account-row-account_001"]').classes())
       .not.toContain('td-card__row--flash')
     // 高亮由组件内 1.6s 定时器清除：卸载会走 onBeforeUnmount 清掉它。
-    // 不卸载的话，定时器会在**后续用例**里触发这次挂载的重渲染，把同文件后段的
-    // 会话控制用例搅成偶发红（实测 3/5、变长定时器后 0/4）。
+    // 不卸载时，定时器会在**后续用例**里触发这次挂载的重渲染，使同文件后段的
+    // 「会话控制双按钮」变成偶发红（`npx vitest run src/components/trading` 13 文件并行可复现）。
     wrapper.unmount()
+  })
+
+  it('跳转高亮在 1.6s 后自动清除（视觉提示不长期滞留）', async () => {
+    const store = await prepare({ accounts: ['account_001'] })
+    // 只在这一段接管定时器：跳转高亮用的就是 setTimeout，推进即可断言清除时机
+    vi.useFakeTimers()
+    try {
+      const { wrapper } = mountCard(store)
+      Object.defineProperty(Element.prototype, 'scrollIntoView', {
+        value: vi.fn(), configurable: true, writable: true,
+      })
+
+      await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
+      await wrapper.find('[data-test="td-remove-blocked-goto-account_001"]').trigger('click')
+      // 定时器起在 jumpToAccount 的 nextTick 回调里，再等一拍让它落定
+      await wrapper.vm.$nextTick()
+      const row = () => wrapper.find('[data-test="td-account-row-account_001"]')
+      expect(row().classes()).toContain('td-card__row--flash')
+
+      vi.advanceTimersByTime(1600)
+      await wrapper.vm.$nextTick()
+      expect(row().classes()).not.toContain('td-card__row--flash')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('零账户：二次确认写明停止进程 + 从启动配置移除 + 不可撤销；取消不删', async () => {

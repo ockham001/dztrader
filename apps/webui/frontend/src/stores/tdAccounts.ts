@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { ApiTimeoutError } from '@/api/client'
 import { tdApi } from '@/api/td'
 import {
+  TD_GATEWAY_ERROR_TEXT,
   TD_GATEWAY_NETWORK_ERROR_TEXT,
   tdGatewayErrorText,
   tdGatewaysApi,
@@ -11,6 +12,7 @@ import {
   type TdAutoLoginSchedule,
   type TdAutoLoginView,
   type TdGatewayAvailable,
+  type TdGatewayErrorCode,
 } from '@/api/tdGateways'
 import { usePending, PENDING_TIMEOUT } from '@/composables/usePending'
 import { sessionPendingClear, sessionStateOfProgress } from '@/composables/sessionProgress'
@@ -414,7 +416,11 @@ export const tdAutoLoginPending = usePending()
 /** 接口生命周期写操作结果（语义对齐 TdAccountSubmitResult，只少 conflict 态） */
 export type TdGatewaySubmitResult =
   | { ok: true }
-  | { ok: false; kind: 'failed'; message: string }
+  /**
+   * `code` 保留服务端的机器码（契约 rest §2.10 预检码表内的码；表外/无 code 时为 undefined）：
+   * 调用方据此分流呈现（如 `gateway_has_accounts` → 先删账户的说明弹窗），**不比对展示文案**。
+   */
+  | { ok: false; kind: 'failed'; message: string; code?: TdGatewayErrorCode }
   | { ok: false; kind: 'busy' }
   | { ok: false; kind: 'timeout' }
 
@@ -855,6 +861,18 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
   }
 
   /**
+   * 失败机器码：只返回**本域预检码表内**的码（契约 rest §2.10），表外的码当无码处理
+   * （文案走兜底）。控制流按机器码分派，展示文案只做展示——两者不互相耦合。
+   */
+  function gatewayFailureCode(failure: unknown): TdGatewayErrorCode | undefined {
+    const code = tdAccountErrorCodeOf(failure)
+    if (code === undefined || !Object.prototype.hasOwnProperty.call(TD_GATEWAY_ERROR_TEXT, code)) {
+      return undefined
+    }
+    return code as TdGatewayErrorCode
+  }
+
+  /**
    * 拉可用交易接口列表（页面下拉打开时刷新）。
    * 失败写 `error`（页面统一 toast + 清空），不清空已有列表（旧列表比假空态安全）。
    */
@@ -910,7 +928,14 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
       distinguishTimeout: true,
     })
     if (result === PENDING_TIMEOUT) return { ok: false, kind: 'timeout' }
-    if (failed) return { ok: false, kind: 'failed', message: gatewayFailureMessage(failure) }
+    if (failed) {
+      return {
+        ok: false,
+        kind: 'failed',
+        message: gatewayFailureMessage(failure),
+        code: gatewayFailureCode(failure),
+      }
+    }
     return { ok: true }
   }
 
@@ -933,8 +958,9 @@ export const useTdAccountsStore = defineStore('tdAccounts', () => {
   }
 
   /**
-   * 移除交易接口（停止进程 + 删除进程配置条目）。前端只在卡片无账户时提供入口，
-   * 权威 guard 在服务端 409 `gateway_has_accounts`（契约 rest §2.10 预检 5）。
+   * 移除交易接口（停止进程 + 删除进程配置条目）。卡片在接口下仍有账户时**不禁用入口**，
+   * 而是开说明弹窗（先删哪些账户 + 解决路径）；权威 guard 在服务端 409
+   * `gateway_has_accounts`（契约 rest §2.10 预检 5 / §4 前端义务），那条路径复用同一弹窗。
    */
   async function removeGateway(name: string): Promise<TdGatewaySubmitResult> {
     return submitGateway(name, 'remove', () => tdGatewaysApi.remove(name))

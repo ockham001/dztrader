@@ -46,7 +46,6 @@ import {
 import { formatTdDate } from '@/composables/tdPositionView'
 import { TD_UNAVAILABLE_TEXT } from '@/composables/tdOrderView'
 import { processStateColor, processStateText } from '@/composables/useProcessState'
-import { TD_GATEWAY_ERROR_TEXT } from '@/api/tdGateways'
 import type { TdUpdateAccountBody } from '@/types/api'
 
 const props = defineProps<{
@@ -347,9 +346,6 @@ const removeInterfaceBlockedText = computed<string>(() => {
   return count > 0 ? `该交易接口下还有 ${count} 个账户，需先删除这些账户才能移除接口` : ''
 })
 
-/** 服务端「接口下仍有账户」的失败文案：比对 API 层同一份常量，不复制第二份文案 */
-const GATEWAY_HAS_ACCOUNTS_MESSAGE = TD_GATEWAY_ERROR_TEXT.gateway_has_accounts
-
 /** 说明弹窗标题：给 N（镜像里的账户数）；镜像过期（409）时只知道「还有账户」 */
 const removeBlockedTitle = computed(() => {
   const count = props.tdInterface.accountCount
@@ -436,7 +432,8 @@ async function confirmRemoveInterface(): Promise<void> {
       return
     }
     if (result.kind === 'failed') {
-      if (result.message === GATEWAY_HAS_ACCOUNTS_MESSAGE) {
+      // 按服务端机器码分流（store 透出 `code`），不比对展示文案（契约 rest §2.10 预检 5）
+      if (result.code === 'gateway_has_accounts') {
         // 竞态：镜像里没有账户、服务端判定仍有账户——弃用确认框，改走同一个说明弹窗
         removeInterfaceOpen.value = false
         removeBlockedOpen.value = true
