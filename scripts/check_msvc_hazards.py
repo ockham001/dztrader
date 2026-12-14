@@ -2,8 +2,8 @@
 """Check Windows/MSVC-only build hazards that Linux GCC/clang CI cannot catch.
 
 Why: this repo's Linux gate (-Wall -Wextra -Wpedantic -Wconversion, Release) cannot
-reproduce MSVC-only failures. Three classes have actually reddened the Windows CI
-(#77 x2, #78 x1) and each is statically detectable from source:
+reproduce MSVC-only failures. Several classes have actually reddened the Windows CI
+and each is statically detectable from source:
 
 R1 IP Helper include order / direct netioapi.h
     A TU that includes <iphlpapi.h> must first include <ws2tcpip.h> (which pulls
@@ -58,10 +58,12 @@ R8 [[nodiscard]] return value discarded by a throw-expectation macro
     The callee is resolved by qualified name against the [[nodiscard]] declarations in
     the scanned sources, so same-name functions do not cross-match
     (DataBrowserQuery::parse is nodiscard while DateTimeParser::parse is not;
-    ScopedHome::home is nodiscard while paths::home is not). Two deliberate blind spots
-    keep the rule false-positive-free: member-access calls (`obj.method()` /
-    `ptr->method()`) are skipped because the object's static type is not derivable from
-    source text, and unqualified calls match non-member declarations by simple name.
+    ScopedHome::home is nodiscard while paths::home is not). Known approximations --
+    zero false positives on the current tree, but this is not a type-aware parser:
+    member-access calls (`obj.method()` / `ptr->method()`) are skipped because the
+    object's static type is not derivable from source text, while qualified suffixes and
+    unqualified calls match by name, so two same-named functions in different namespaces
+    could theoretically be confused.
 
 Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
    --selftest  run the in-memory R8 fixtures (no workspace writes, no git needed)
@@ -838,6 +840,23 @@ void class_qualified_static_method() {
         class_qualified,
         [line_of(class_qualified, "DataBrowserQuery::parse")],
         expect_in_message=("DataBrowserQuery::parse",))
+
+    short_qualified = """\
+#include "fixture.h"
+
+namespace dztrader::dp::gm {
+void short_and_unqualified_calls() {
+    EXPECT_THROW(gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+    ASSERT_THROW(fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+}
+}  // namespace dztrader::dp::gm
+"""
+    run_case(
+        "short_qualified_and_unqualified",
+        short_qualified,
+        [line_of(short_qualified, "gm::fetch_exchanges_csv"),
+         line_of(short_qualified, "ASSERT_THROW(fetch_exchanges_csv")],
+        expect_in_message=("fetch_exchanges_csv",))
 
     comments_neg = """\
 #include "fixture.h"
