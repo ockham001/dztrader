@@ -23,6 +23,20 @@
 - **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **等，不轮询**：L1 完成会自动通知；串行波 `wait_agent` 的 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒，完成 / 消息会**立即唤醒**，长超时不多等），**不要用 300s 步长轮询**——波 763 实测 root 88 次 wait / 77 次超时，根因是把 `job_output` 的 120–180s 分段口径外推到了 `wait_agent`（两工具语义的详述处是 [ticket-closeout.md](ticket-closeout.md) §8）；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
 
+- **合并后 main 要有人看（#894）**：`wait-ci.sh --pr` 在 PR MERGED 后只多打回执行
+  （`main run <id> <status>/<conclusion> <url>`；仍在跑时再跟一行「不等待」提示——**只回执、不等待**）
+  ——这行是合并后唯一的信号，只看 `CI green` 等于没看 main。**每完成 1–2 票或每次换票前**跑一次单次快照
+  （0 等待；退出码 0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑）：
+
+  ```bash
+  ./scripts/wait-ci.sh --status --branch main
+  ```
+
+  红 → `./scripts/wait-ci.sh --rerun-failed --run <id>`（flake 取证；绿了按
+  [flaky-tests](flaky-tests.md) 规则 1/2 登记，别停在「重跑绿」）或按红修复，**不叠加下一票**——
+  AGENTS §五.3「CI 红先修红、不叠加新改动」在合并后才真正缺少落点，这条补的就是它。
+  波末逐条过本文件 §6 checklist。
+
 ## 2. 派发前 checklist（任一条未定就不派）
 
 1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
@@ -116,3 +130,39 @@
 | 整份 `read` 长文档 | tc 整读 **68,242B** / vp 整读 **23,328B**（base `0af8ada8` 实量），本波分别整读 11 次 = 215KB / 6 次 = 86KB；按节 1–14KB | `contract_slice.py <stem> §N` 按节取（数字口径与逐节明细见 §3 开工前置第 1 条，**只在那里维护**） |
 | Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
 | L1 每轮跑整轮门禁 | 审查修复提交让整轮作废（本波 1,208s 算力白花） | 整轮只在最终 HEAD 跑一次（[ticket-closeout.md](ticket-closeout.md) §2） |
+
+## 6. 波末 checklist（Lead）
+
+收波、写 retro 之前逐条过一遍，**每条都要有可复制的命令或明确的「无」结论**——不写进波末报告等于没做。
+这两条补的是 2026-12-15 波末 retro 实测的两个盲区：合并后 main 上的红没人看（#886 的 required check
+红了约 4 小时 15 分钟：15:26 → 19:41 UTC，直到 #894 的 rerun）、flake 登记在 auto-merge 竞速下丢掉载体
+（#889 → #892 补登记票）。第 1 条与
+[flaky-tests](flaky-tests.md) 规则 2 的第三分支配套，第 2 条与 §1「合并后 main 要有人看」配套。
+
+1. **本波 `attempt 1 红 + attempt 2 绿` 的 run 都有登记行或补登记票**：每一次 `--rerun-failed` 都要落到
+   [flaky-tests](flaky-tests.md) 的登记表，或有一张「波末补登记」票（规则 2 第三分支——auto-merge 会先
+   合并，别为一行登记重跑一轮 CI）。
+
+   ```bash
+   # 红过的 run 逐个取证（0 = 快照已输出，不代表结论），再确认登记行/票存在
+   ./scripts/wait-ci.sh --evidence --run <run-id> --attempt 1
+   ./scripts/wait-ci.sh --evidence --run <run-id> --attempt 2
+   git grep -n "<测试名>" docs/agents/flaky-tests.md || gh issue list --search "<测试名>"
+   ```
+
+   本波没有 `attempt 1 红` 的 run → 在报告里写「无」，不要跳过这条。
+
+2. **`main` 上本波产生的 run 全绿，或红有票**：逐张票取 squash 提交 → 该 commit 在 `main` 上的
+   `ci.yml` run 单次快照（0 绿 / 1 红 / 2 无 run / 3 仍在跑）。**按 commit 而不是 `--branch main`**：
+   后者只取最新一个 run，下一次合并就把它挤掉。
+
+   ```bash
+   for n in <本波票号…>; do          # 换成本波已合并的票号
+       sha="$(git log --first-parent --format=%H --grep="(#$n):" -n 1 main)"
+       ./scripts/wait-ci.sh --status --sha "$sha" || printf '  ^ #%s run not green (exit %s)\n' "$n" "$?"
+   done
+   ```
+
+   红不是收口的终点，三选一并在报告里逐条写「票号 + run id + 结论」：`--rerun-failed --run <id>`
+   （flake，绿了按规则 1/2 登记）/ 按红修复 / 开 `bug` 票。commit-subject 类红（#874 → #881）无法
+   改写 main 历史，只能在新提交上修——**给票，不阻塞本波合并**。
