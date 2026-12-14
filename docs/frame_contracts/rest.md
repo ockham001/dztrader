@@ -1173,11 +1173,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
       "config": { "token": "****", "endpoint": "192.168.0.20:7001" },
       "config_error": null,
       "sdk_version": "3.9.10",
-      "product_classes": ["futures", "option"],
+      "product_classes": ["futures", "option", "equity", "fund", "bond"],
       "disabled_product_classes": [
-        { "id": "equity", "reason": "no contract semantics fields" }
+        { "id": "index", "reason": "not imported in this release" },
+        { "id": "concept", "reason": "no matching product class value" }
       ],
-      "exchanges": ["SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX"],
+      "exchanges": ["SHFE", "DCE", "CZCE", "CFFEX", "INE", "GFEX", "SSE", "SZSE", "BSE"],
       "scopes": ["latest", "trading_day"],
       "modes": ["fill_gaps", "overwrite"]
     }
@@ -1194,11 +1195,13 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | providers[].config | object / null | 凭据配置的脱敏投影；`unconfigured` / `corrupt` = null，token 恒为 `"****"` |
 | providers[].config_error | string / null | 仅 `status=corrupt` 非 null：保留的损坏原因（配置文件路径 + 解析 / 字段类型错误说明，**不含 token 明文**），供运维定位 |
 | providers[].sdk_version | string / null | 实际加载的提供商 SDK 版本（供排查时对齐版本）；SDK 缺失 = null |
-| providers[].product_classes | array\<string\> | v1 开出的品类：futures / option（合约语义字段完整） |
-| providers[].disabled_product_classes | array\<object\> | 禁用品类及原因：股票 / 基金 / 债券在合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验 |
-| providers[].exchanges | array\<string\> | 可导入的交易所（国内六所） |
+| providers[].product_classes | array\<string\> | 可导入的**请求品类**（平台品类字典值；v1 掘金 = futures / option / equity / fund / bond）。它是请求侧的可选集，**不等于**行级 `product_class`：提供商按行类型码判定的证券细分（`etf` / `cb` / `repo` 等）出现在导入行上、但不作为请求 token（契约 instrument §6） |
+| providers[].disabled_product_classes | array\<object\> | **不可导入**的品类及原因 `{id, reason}`，**服务端下发的事实**：`id` 一般是品类字典值（如 `index`），字典无对应值的提供商侧品类用其短名（如概念板块 `concept`）；`reason` 是英文短句，只陈述**真实**原因（本期不覆盖 / 无对应字典值），不得再出现「没有合约语义字段」这类已被实测推翻的断言。前端按目录禁用并展示服务端原因，不硬编码品类与文案 |
+| providers[].exchanges | array\<string\> | 可导入的交易所（**平台注册表值**；v1 = 国内六所 + `SSE` / `SZSE` / `BSE`）。取数时由提供商映射层转成提供商侧名称（`SHSE → SSE`，其余同名；契约 instrument §5），不是把平台 id 直接传给提供商 |
 | providers[].scopes | array\<string\> | 支持的范围种类（见 §2.12.2） |
 | providers[].modes | array\<string\> | 支持的模式：补缺 / 覆盖（字段语义见契约 instrument §4.2） |
+
+**目录三数组是服务端事实，前端不硬编码**：`product_classes` / `disabled_product_classes` / `exchanges` 的内容由提供商注册表决定，前端只按目录渲染与禁用，不按品类 / 交易所名写死分支；新增或移除品类、交易所不改 REST 形状。禁用品类的 `reason` 必须与事实相符——旧文案「没有合约语义字段」已被真机探针推翻（证券行同时有 `price_tick` 与 `multiplier`，#843），不得复活。
 
 **「配置损坏」与「未配置」是两个不同状态，不得合并**：前者表示配置文件存在但读失败 / 解析失败（此时**禁止**回落默认值，原因经 `config_error` 保留），后者表示确实没有可用配置。状态是逐条目的服务端事实：每个 `providers[]` 条目按自己的提供商投影，`config` 只投影给 `config.provider` 与条目 `id` 相同的提供商（不匹配 = `unconfigured`，一家提供商的配置不会显示到另一家的行上）。
 
@@ -1294,7 +1297,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
     "request": { "product_classes": ["futures", "option"], "exchanges": ["CZCE"], "scope": { "kind": "latest" } },
     "created_at": "…", "updated_at": "…",
     "summary": null,
-    "failure": null
+    "failure": null,
+    "skipped": { "virtual_contract": 659 }
   },
   "preview": {
     "insert": 120,
@@ -1316,6 +1320,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | batch.request | 创建时的请求参数原样回显 |
 | batch.summary | 只对 committed 给出四个终态计数（形状同 preview）；其余状态为 null |
 | batch.failure | 最近一次失败的分类（fetch 侧或 commit 侧，见下）；无失败为 null；结果未确认时也会有值 |
+| batch.skipped | 映射期的**跳过统计**（object / 省略）：`{原因码: 行数}`，只列实际发生的原因（行数 ≥ 1）；无跳过 = **省略该键**（不写 `{}`、不写 `null`），`fetching` 阶段也可不出现。原因码是**独立固定词表**（与拒绝词表不共用）：`unsupported_exchange`（提供商交易所名未映射 / 未登记）、`virtual_contract`（虚拟 / 连续合约）、`unsupported_product_class`（该行类型码无对应品类字典值，或该细分本期不覆盖）、`missing_instrument_id`（行内取不到原生代码）、`option_type_unresolved`（期权看涨 / 看跌判定不出）。**跳过 = 映射期未进暂存**，与「拒绝」（进了暂存但落库被拒）是两个事实、两个数字。跳过统计**随批次落库**、刷新后仍可回看——不得只存在于取数子进程的 stdout |
 | preview | 只在 ready 时出现；无该 key = 该状态没有预览 |
 | preview.insert / fill / unchanged / reject | 将新增 / 可补 / 无变化 / 拒绝的行数。补缺模式下 fill = 有字段可填的已存在行数；覆盖模式下 fill = **值将发生替换**的已存在行数 |
 | preview.fill_fields | 按列聚合的行数：补缺模式 = 可填的列；覆盖模式 = 在已存在行上将被替换的列及行数 |
@@ -1323,6 +1328,10 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | preview.rejects | 拒绝明细（前 100 条；超出按分类计数看，不回传全量以控制响应大小） |
 | preview.market_version | **库版本令牌**（不透明字符串）：提交时必须原样带回；任何影响预览内容的合约表写入都应使它变化 |
 | preview.computed_at | 预览计算时刻（UTC ISO8601；每次读取详情时重算并更新） |
+
+**跳过与拒绝分开呈现（不得合并）**：`batch.skipped` 与 `preview.reject` / `batch.summary.reject` 描述不同事实——前者是映射期未进暂存，后者是进了暂存但整行落库被拒。**映射期能判定的失败一律进 `batch.skipped`，不占用拒绝词表**；拒绝词表只描述落库期失败（`preview.reject_reasons` 的固定取值不因品类 / 交易所扩容而增加，A 类字段缺失仍由 `field_invalid` + `field` 表达，例如静态快照有、日频快照无的证券行缺 `contract_size` → `field_invalid` + `field=contract_size`，它属**拒绝**不属跳过）。
+
+**暂存 0 行时必须可区分**：`batch.skipped` 出现 = 跳过导致；`batch.skipped` 不出现 = 提供商在该请求范围内确实没有数据。界面不得把两种情况都说成「无数据」。
 
 **失败批次的错误分类**（batch.failure.code，供前端给出**可操作**提示；不并入 §2.11 的降级码族）：invalid_credentials（令牌无效 / 未配置，去配置页修正）、provider_unreachable（终端地址连不通）、no_data_permission（账号无此数据包权限，**不重试**、直接降级）、scope_exceeded（日期超出账号授权范围，**可重试：收窄范围**）、rate_limited（提供商流控，重试需退避）、provider_error（其余提供商侧失败）、internal_error（本地异常）；commit 侧：commit_rolled_back（提交事务明确回滚）、commit_unconfirmed（提交结果未确认，见 §2.12.4）。**参数问题（scope_exceeded）与能力缺失（no_data_permission）必须分开报**——混为一谈会把可修的参数问题误报成权限故障，或让人对无权限的请求反复重试。
 
@@ -1428,9 +1437,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **数据管理子页·第三方导入**（路由 `/data/import`，§2.12）：
   - 提供商凭据页（`/data/providers`）与导入页（`/data/import`）**仅 admin 可见**（服务端仍兜底 403）；token 只展示脱敏值 `"****"`，提交时未修改则回传占位符——不得把占位符当真实值写出，也不得在日志 / 页面展示明文。
   - 向导是**独立整页**（#852）：桌面 / 平板为左侧竖向步骤条 + 正文 + 底部「上一步 / 下一步」；手机（<768）为顶部「第 N / 6 步」+ 正文 + 底部**固定**主按钮（窄屏不做横向步骤条）。六步顺序（提供商 → 品类 → 交易所 → 范围 → 模式 → 预览）不变；离开路由**不取消**在途批次，重新进入按 `GET /api/data-import/batches` 恢复同一批次。
-  - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类（股票 / 基金 / 债券）展示原因并禁用，不得发出对应请求。第 1 步的提供商状态按目录的 `status` 三档呈现「已配置 / 未配置 / 配置损坏」（与凭据页同一套文案映射）；`corrupt` 展示 `config_error` 原文并禁用「下一步」。
-  - 创建批次后按 poll_after_ms 轮询批次详情；**202 只表示取数在跑，不等于导入完成**。预览必须展示四个计数（新增 / 可补 / 无变化 / 拒绝）与拒绝原因分类，不得只展示总数或把 0 行当成功。
-  - 提交只在预览之后开放；提交成功后前端回到数据浏览页 `/data`，本次批次的最终四计数以**常驻行内文本**展示（不弹 toast，ADR 0080 决策 4；明细见消息中心通知）。取消 / 失败的原因留在向导页面上可回看。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
+  - 向导按 providers 目录渲染品类 / 交易所 / 范围 / 模式；禁用品类按 `disabled_product_classes` 展示服务端下发的原因并禁用，不得发出对应请求（品类与原因随目录变化，前端不硬编码）。第 1 步的提供商状态按目录的 `status` 三档呈现「已配置 / 未配置 / 配置损坏」（与凭据页同一套文案映射）；`corrupt` 展示 `config_error` 原文并禁用「下一步」。
+  - 创建批次后按 poll_after_ms 轮询批次详情；**202 只表示取数在跑，不等于导入完成**。预览必须展示四个计数（新增 / 可补 / 无变化 / 拒绝）与拒绝原因分类，不得只展示总数或把 0 行当成功；**批次级跳过统计 `batch.skipped` 必须与拒绝分类分开呈现**（「跳过 N 行」与「拒绝 M 行」各自按原因展开），暂存 0 行时明确说明是跳过导致还是提供商无数据（§2.12.3）。
+  - 提交只在预览之后开放；提交成功后前端回到数据浏览页 `/data`，本次批次的最终四计数（连同批次级跳过统计）以**常驻行内文本**展示（不弹 toast，ADR 0080 决策 4；明细见消息中心通知）。取消 / 失败的原因留在向导页面上可回看。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
   - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交；确定失败（commit_rolled_back 等）后批次回到 ready，可重新拉预览再提交。
   - 提交 / 取消成功后前端自行刷新数据浏览器当前查询；本组端点不广播 `data_changed`（同 §2.11 删除例外）。
 - **日志页与系统设置「日志」页签**（§2.5）：日志页只负责浏览（文件列表 + 查看 / 分析）；日志级别控制与逐进程 Flush 在系统设置页的「日志」页签（#847）。级别是**进程级全局设置**（`targets` 为进程名），不是模块 / logger 级——界面须如实写明生效范围是进程，且运行时改级别影响不到进程内某些转发用的日志通道；写操作（改级别 / Flush）仅管理员可用，非管理员须看到只读态并说明原因（不得隐藏该页签）；不提供批量选择 / 批量下发。
