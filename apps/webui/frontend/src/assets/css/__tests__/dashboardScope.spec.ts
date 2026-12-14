@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import postcss, { type Root } from 'postcss'
+import { createStyleRuleBody } from '../../../components/trading/__tests__/styleRuleBody'
 
 // dashboard.css 作用域护栏（#347）：
 // 本文件经 main.ts **全局**导入，且加载顺序在 components.css 之后（同特异性后者胜）。
@@ -94,6 +95,22 @@ describe('#347 dashboard.css 作用域护栏', () => {
       if (/\.dashboard-[a-z0-9-]+ .*\.ds-table/.test(rule.selector)) tableRules.push(rule.selector.trim())
     })
     expect(tableRules.length).toBeGreaterThan(0)
+  })
+})
+
+// #845：消息面板元信息行「相对时间 · 账户 · 来源」必须**单行不换行 + 行末省略号**
+// （父 spec #842「通知的账户身份」：纯 CSS 行级截断，先牺牲来源名、再账户名、最后时间）。
+// jsdom 没有布局引擎，换行 / 截断只能对规则体做文本断言；断言声明（不是像素值）。
+// 取规则体复用 `styleRuleBody.ts`（父 spec Testing Decisions 点名；该 helper 的模块注释即
+// 「同一断言实现只留一份」）。选择器缺失时 helper 自己报错，故无需额外的「规则存在」用例。
+const styleRuleBody = createStyleRuleBody(SOURCE, 'dashboard.css')
+
+describe('#845 消息面板元信息行（单行不换行 + 行末省略号）', () => {
+  it('不换行 + 行末省略号（截断点固定在末尾）', () => {
+    const rule = styleRuleBody('.dashboard-panel__msg-meta')
+    expect(rule).toContain('white-space: nowrap')
+    expect(rule).toContain('overflow: hidden')
+    expect(rule).toContain('text-overflow: ellipsis')
   })
 })
 

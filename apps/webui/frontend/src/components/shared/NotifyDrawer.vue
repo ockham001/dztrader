@@ -8,12 +8,15 @@
  */
 import { computed, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
-import { useNotifyStore, type NotifyLevel } from '@/stores/notify'
+import { useNotifyStore, type NotifyItem, type NotifyLevel } from '@/stores/notify'
+import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { notifyMetaText } from '@/composables/notifyMeta'
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
 const store = useNotifyStore()
+const tdAccounts = useTdAccountsStore()
 
 type Filter = 'all' | NotifyLevel
 const filter = ref<Filter>('all')
@@ -48,6 +51,22 @@ function formatTime(ts: number): string {
   const d = new Date(ts)
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+/**
+ * 元信息行：「绝对时间 · 账户 · 来源」（#845，父 spec #842「通知的账户身份」）。
+ *
+ * 元信息段的取值与顺序只有 `notifyMetaText` 一份实现，与仪表盘消息面板共用——两处只有时间
+ * 口径不同（抽屉空间充足用绝对时间，面板用相对时间）。账户展示名按 `account_id` 现查
+ * （`displayName` 是账户展示名的唯一入口）；镜像未加载时它回落 ID，这是可接受的降级。
+ */
+function notifyMeta(item: NotifyItem): string {
+  return notifyMetaText({
+    time: formatTime(item.timestamp),
+    accountId: item.account_id,
+    accountName: item.account_id ? tdAccounts.displayName(item.account_id) : undefined,
+    source: item.source,
+  })
 }
 
 // 打开即标为已读：用户已经看到全部内容，保留未读徽标反而误导。
@@ -90,9 +109,7 @@ watch(() => props.open, (open) => {
               {{ item.message }}
               <span v-if="item.count > 1" class="notify-drawer__count">×{{ item.count }}</span>
             </div>
-            <div class="notify-drawer__meta">
-              {{ formatTime(item.timestamp) }}<template v-if="item.source"> · {{ item.source }}</template>
-            </div>
+            <div class="notify-drawer__meta">{{ notifyMeta(item) }}</div>
           </div>
         </div>
         <div v-if="rows.length === 0" class="notify-drawer__empty" data-test="notify-drawer-empty">

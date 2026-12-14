@@ -6,6 +6,7 @@ import { useProgressStore } from '@/stores/progress'
 import { useTdPositionsStore } from '@/stores/tdPositions'
 import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useNotifyStore } from '@/stores/notify'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useProcessStore } from '@/stores/process'
 import { useAuthStore } from '@/stores/auth'
@@ -1619,6 +1620,47 @@ describe('DashboardView', () => {
       await entry.trigger('click')
       expect(useOrderTicket().isOpen.value).toBe(true)
       expect(useOrderTicket().prefill.value).toEqual(prefillOf('rb2601', 'Short', 'Close', '5'))
+      w.unmount()
+    })
+  })
+
+  // ---- #845：消息面板元信息行补账户身份（父 spec #842「通知的账户身份」）----
+  // 面板口径的相对时间文案依赖 `Date.now()`（如「3 分钟前」），断言只钉段落顺序与账户段取舍。
+  describe('#845 消息面板元信息行', () => {
+    it('按「相对时间 · 账户 · 来源」渲染，账户用展示名', async () => {
+      vi.mocked(tdApi.listAccounts).mockResolvedValue({
+        available: true,
+        accounts: [
+          { account_id: '00001', account_name: '我的主账户', gateway: 'dztd_ctp', enabled: true },
+        ],
+      })
+      useNotifyStore().push(
+        '账户 我的主账户 查询到 29121 个合约', 'dztd_ctp', 'error', false, 1000, 1, '00001',
+      )
+      const w = await mountDashboard()
+      const meta = w.get('.dashboard-panel__msg-meta')
+      // 三段固定顺序：相对时间在首、账户居中、来源在末（父 spec「通知的账户身份」第一条）
+      expect(meta.text()).toMatch(/^\d+ (秒|分钟|小时|天)前 · 我的主账户 · dztd_ctp$/)
+      // 有展示名时不再重复渲染账户 ID
+      expect(meta.text()).not.toContain('00001')
+      // 行被行末省略号截断时，完整内容靠悬停可读（父 spec 用户故事 4）
+      expect(meta.attributes('title')).toBe(meta.text())
+      w.unmount()
+    })
+
+    it('账户标识缺失（进程级通知）→ 账户段整段不渲染，也不回落成来源名', async () => {
+      useNotifyStore().push('行情网关重连失败', 'dzmd_ctp', 'warning')
+      const w = await mountDashboard()
+      const text = w.get('.dashboard-panel__msg-meta').text()
+      // 只剩两段：回落成来源名会渲染出 `dzmd_ctp · dzmd_ctp`
+      expect(text).toMatch(/^\d+ (秒|分钟|小时|天)前 · dzmd_ctp$/)
+      w.unmount()
+    })
+
+    it('注册表镜像未加载 → 账户段回落显示账户 ID', async () => {
+      useNotifyStore().push('账户 00009 已登出', 'dztd_ctp', 'error', false, 1000, 1, '00009')
+      const w = await mountDashboard()
+      expect(w.get('.dashboard-panel__msg-meta').text()).toContain('· 00009 · dztd_ctp')
       w.unmount()
     })
   })
