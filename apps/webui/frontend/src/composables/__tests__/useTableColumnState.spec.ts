@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { nextTick, ref } from 'vue'
+import { effectScope, nextTick, ref } from 'vue'
 import {
   COLUMN_MAX_WIDTH,
   COLUMN_MIN_WIDTH,
@@ -20,6 +20,7 @@ import {
   useTableColumnState,
 } from '../useTableColumnState'
 import type {
+  TableColumnStateAdapter,
   TableColumnState,
   TableColumnStateStorage,
 } from '../useTableColumnState'
@@ -684,5 +685,176 @@ describe('useTableColumnState 组合式函数', () => {
     expect(controller.state.value).toEqual(defaultTableColumnState(COLUMNS))
     controller.moveColumnDown('date')
     expect(controller.state.value.order[0]).toBe('time')
+  })
+})
+
+// ===== 远端注入（#859）：服务端状态异步到达，独占 hydrate 出口 =====
+
+describe('useTableColumnState 远端注入（#859）', () => {
+  /** 远端注入回调签名（与 TableColumnStateAdapter.watch 的 onRemote 同型） */
+  type RemoteInject = (raw: unknown) => void
+
+  /** 带 watch 的假适配器：记录订阅、暴露 emit 与 cancel spy */
+  function syncedAdapter(read: () => unknown = () => null): {
+    adapter: TableColumnStateAdapter
+    emit: (raw: unknown) => void
+    cancel: ReturnType<typeof vi.fn>
+  } {
+    let callbacks: RemoteInject[] = []
+    const cancel = vi.fn(() => { callbacks = [] })
+    const adapter: TableColumnStateAdapter = {
+      read: vi.fn(read),
+      write: vi.fn(),
+      watch: vi.fn((_pageId: string, callback: RemoteInject) => {
+        callbacks.push(callback)
+        return cancel
+      }),
+    }
+    return {
+      adapter,
+      emit: raw => { for (const callback of [...callbacks]) callback(raw) },
+      cancel,
+    }
+  }
+
+  /** 服务端回读组合出的原始值（order / visible 远端，widths 本地） */
+  const REMOTE_RAW = {
+    version: TABLE_COLUMN_STATE_VERSION,
+    order: ['price', 'date', 'time', 'account', 'accountId'],
+    visible: ['price', 'date'],
+    widths: { price: 300 },
+  }
+
+  const DEFAULT_ORDER = ['date', 'time', 'account', 'accountId', 'price']
+
+  it('用户未操作时远端到达即 hydrate（服务端优先，仍过同一套规范化）', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+    expect(controller.state.value.order).toEqual(DEFAULT_ORDER)
+
+    emit(REMOTE_RAW)
+
+    expect(controller.state.value.order).toEqual(REMOTE_RAW.order)
+    expect(controller.visibleKeys.value).toEqual(['price', 'date'])
+    expect(controller.state.value.widths).toEqual({ price: 300 })
+  })
+
+  it('远端到达前用户改过顺序：远端回调不覆盖用户刚做的操作', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    controller.moveColumnUp('price')
+    const userOrder = [...controller.state.value.order]
+
+    emit(REMOTE_RAW)
+
+    expect(controller.state.value.order).toEqual(userOrder)
+  })
+
+  it('远端到达前用户改过显隐：远端回调同样不覆盖', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    controller.setColumnVisible('time', false)
+    const userVisible = [...controller.visibleKeys.value]
+
+    emit(REMOTE_RAW)
+
+    expect(controller.visibleKeys.value).toEqual(userVisible)
+  })
+
+  it('仅改列宽不算「改过顺序 / 显隐」：远端仍注入顺序与显隐', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    controller.nudgeColumnWidth(
+      { key: 'ArrowRight', preventDefault: vi.fn() } as unknown as KeyboardEvent,
+      COLUMNS[0]!,
+    )
+
+    emit(REMOTE_RAW)
+
+    expect(controller.state.value.order).toEqual(REMOTE_RAW.order)
+    expect(controller.visibleKeys.value).toEqual(['price', 'date'])
+  })
+
+  it('hydrate 触发的 commit 不被标记成「用户已改」：第二次远端仍可注入', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    emit(REMOTE_RAW)
+    emit({
+      ...REMOTE_RAW,
+      order: ['accountId', 'account', 'time', 'date', 'price'],
+    })
+
+    expect(controller.state.value.order)
+      .toEqual(['accountId', 'account', 'time', 'date', 'price'])
+  })
+
+  it('远端结构版本不符 → 按「无状态」回落默认（不猜测迁移）', () => {
+    const { adapter, emit } = syncedAdapter()
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    emit({
+      version: TABLE_COLUMN_STATE_VERSION + 1,
+      order: ['price', 'date'],
+      visible: ['price'],
+      widths: { price: 300 },
+    })
+
+    expect(controller.state.value).toEqual(defaultTableColumnState(COLUMNS))
+  })
+
+  it('作用域销毁时取消订阅；无 scope 时调用不告警', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      // 非组件作用域（没有 effect scope）调用：不注册清理，也不触发 Vue 的告警
+      const outsideScope = syncedAdapter()
+      useTableColumnState({
+        pageId: PAGE, columns: COLUMNS, adapter: outsideScope.adapter, isNarrow: () => false,
+      })
+      expect(warn).not.toHaveBeenCalled()
+
+      const { adapter, emit, cancel } = syncedAdapter()
+      const scope = effectScope()
+      const controller = scope.run(() => useTableColumnState({
+        pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+      }))!
+      expect(warn).not.toHaveBeenCalled()
+
+      scope.stop()
+      expect(cancel).toHaveBeenCalledTimes(1)
+      emit(REMOTE_RAW)
+      expect(controller.state.value.order).toEqual(DEFAULT_ORDER)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('无 watch 的适配器：不订阅、写入路径与 #858 完全一致', () => {
+    const storage = new MemoryStorage()
+    const adapter = createTableColumnStateAdapter({ storage })
+    const writeSpy = vi.spyOn(adapter, 'write')
+    const controller = useTableColumnState({
+      pageId: PAGE, columns: COLUMNS, adapter, isNarrow: () => false,
+    })
+
+    expect('watch' in adapter).toBe(false)
+    controller.moveColumnUp('account')
+    expect(writeSpy).toHaveBeenCalledTimes(1)
+    expect(controller.state.value.order[1]).toBe('account')
   })
 })

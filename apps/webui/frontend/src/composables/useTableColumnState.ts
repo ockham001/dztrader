@@ -38,7 +38,7 @@
  * - #859：注入自定义 `TableColumnStateAdapter`（`read` / `write` 都是同步接口，保证首帧
  *   有本地兜底、不闪烁）；服务端状态到达后调 `hydrate(raw)` 套同一套规范化。
  */
-import { computed, ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
 import type { CSSProperties, ComputedRef, Ref } from 'vue'
 import {
   COLUMN_WIDTH_STEP,
@@ -101,6 +101,14 @@ export interface TableColumnStateStorage {
 export interface TableColumnStateAdapter {
   read(pageId: string): unknown
   write(pageId: string, state: TableColumnState | null): void
+  /**
+   * 订阅一次远端状态（可选；#859 的本地 + 服务端适配器提供）。
+   *
+   * 回调参数是**原始持久化值**（与服务端回读组合后的形状），由本模块经 `hydrate`
+   * 走同一套规范化；适配器自己不得直接改状态。返回取消函数：取消后不得再回调。
+   * 不提供该方法时行为与 #858 完全一致（纯本地）。
+   */
+  watch?(pageId: string, onRemote: (raw: unknown) => void): () => void
 }
 
 /** localStorage 适配器的可选依赖 */
@@ -109,8 +117,12 @@ export interface TableColumnStateAdapterOptions {
   storage?: TableColumnStateStorage | null
 }
 
-/** 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null */
-function defaultStorage(): TableColumnStateStorage | null {
+/**
+ * 默认 storage：浏览器/jsdom 里是 localStorage，不可用（SSR / 隐私模式抛错）时返回 null。
+ *
+ * 导出供 `tableColumnStateSync` 的同步适配器复用（#859）：默认 storage 的探测只有这一份。
+ */
+export function defaultTableColumnStateStorage(): TableColumnStateStorage | null {
   try {
     return typeof localStorage === 'undefined' ? null : localStorage
   } catch {
@@ -147,7 +159,7 @@ function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown>
 export function createTableColumnStateAdapter(
   options: TableColumnStateAdapterOptions = {},
 ): TableColumnStateAdapter {
-  const storage = options.storage === undefined ? defaultStorage() : options.storage
+  const storage = options.storage === undefined ? defaultTableColumnStateStorage() : options.storage
 
   return {
     read(pageId) {
@@ -398,10 +410,23 @@ export function useTableColumnState<T extends TableColumnLike>(
   const isColumnResizing = ref(false)
 
   let session: ResizeSession | null = null
+  /**
+   * #859：用户是否已在本机改过顺序 / 显隐。
+   *
+   * 远端状态是异步到达的：到达前用户可能已经从面板里改了顺序。契约 rest §4 要求这种
+   * 「用户刚做的操作」不被远端覆盖（否则点一下上移，几百毫秒后被刷新回旧顺序，像是没生效）。
+   * 只改列宽不算——列宽不参与同步，远端注入时保留本地 widths。
+   */
+  let userChangedColumns = false
+  /** `hydrate` 正在提交：远端注入触发的 commit 不得把状态标成「用户已改」 */
+  let applyingRemote = false
 
   /** 提交一份新状态：内存生效 + **一次**持久化（无变化时纯函数返回同一对象，不落盘） */
   function commit(next: TableColumnState): void {
     if (next === state.value) return
+    if (!applyingRemote && (next.order !== state.value.order || next.visible !== state.value.visible)) {
+      userChangedColumns = true
+    }
     state.value = next
     adapter.write(options.pageId, next)
   }
@@ -553,7 +578,27 @@ export function useTableColumnState<T extends TableColumnLike>(
   }
 
   function hydrate(raw: unknown): void {
-    commit(normalizeTableColumnState(raw, columns))
+    applyingRemote = true
+    try {
+      commit(normalizeTableColumnState(raw, columns))
+    } finally {
+      applyingRemote = false
+    }
+  }
+
+  // #859：订阅远端状态（适配器不提供 watch 时完全无行为，与 #858 一致）。
+  // 用户已改过顺序 / 显隐时忽略远端；hydrate 是唯一注入出口。
+  if (adapter.watch !== undefined) {
+    const cancel = adapter.watch(options.pageId, raw => {
+      if (userChangedColumns) return
+      hydrate(raw)
+    })
+    // 无激活 effect scope（非组件调用）时不注册清理，也不触发 Vue 的 onScopeDispose 告警
+    if (getCurrentScope() !== undefined) {
+      onScopeDispose(() => {
+        cancel()
+      })
+    }
   }
 
   return {

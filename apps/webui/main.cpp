@@ -63,6 +63,8 @@
 #include "data_browser_query.h"
 #include "data_import_controller.h"
 #include "data_import_service.h"
+#include "user_preference_controller.h"
+#include "user_preference_service.h"
 
 #include <dztrader/sysmonstore/records.h>
 
@@ -313,6 +315,12 @@ int main(int argc, char* argv[]) {
         std::make_shared<dztrader::webui::UserCtrl>(repo, cfg, *ws_ctrl));
     drogon::app().registerController(
         std::make_shared<dztrader::webui::SecurityCtrl>(repo, *ws_ctrl));
+    // 按用户偏好（契约 rest §2.13；ADR 0084）：列顺序 / 显隐跨设备同步的服务端存储。
+    // 用户键 = JWT 主体（当前实现 = 用户名），路径里没有用户标识；service 同步读写
+    // platform.db 的 user_preferences，dzweb 单 IO 线程按到达顺序串行落库。
+    auto user_preference_service = std::make_shared<dztrader::webui::UserPreferenceService>(repo);
+    drogon::app().registerController(
+        std::make_shared<dztrader::webui::UserPreferenceCtrl>(repo, user_preference_service));
     drogon::app().registerController(std::make_shared<dztrader::webui::MarketSourceCtrl>(
         repo, shm_writer, process_mirror, *ws_ctrl));
     drogon::app().registerController(

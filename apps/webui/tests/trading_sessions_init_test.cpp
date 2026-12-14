@@ -149,6 +149,27 @@ TEST_F(TradingSessionsInitTest, StartupCreatesInstrumentImportTables) {
     EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('data_import_staging')"), 16);
 }
 
+/// 启动期建出按用户偏好表（#859；契约 rest §2.13「存储」/ ADR 0084）：
+/// `user_preferences` 五列（user_id / pref_key / value_json / version / updated_at），
+/// 主键 (user_id, pref_key)。DDL 从 `user_preference_schema` 的声明机械生成，列清单一处。
+TEST_F(TradingSessionsInitTest, StartupCreatesUserPreferencesTable) {
+    startup_init_database();
+    SqliteProbe probe(db_path_);
+    ASSERT_TRUE(probe.ok());
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
+                          "name='user_preferences'"),
+              1)
+        << "platform.db must contain user_preferences";
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('user_preferences')"), 5);
+    // 契约 §2.13「存储」的表形状：复合主键 (user_id, pref_key)、version 默认 1
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('user_preferences') "
+                          "WHERE pk > 0"),
+              2);
+    EXPECT_EQ(probe.count("SELECT COUNT(*) FROM pragma_table_info('user_preferences') "
+                          "WHERE name = 'version' AND dflt_value = '1'"),
+              1);
+}
+
 /// 启动断言：已部署的暂存表列集合与派生声明不一致时**明确失败**，不静默继续
 /// （#818 AC；ADR 0082 决策 2 的唯一可靠漂移防线）。
 TEST_F(TradingSessionsInitTest, DriftedStagingSchemaFailsStartupLoudly) {

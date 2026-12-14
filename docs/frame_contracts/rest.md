@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -60,6 +60,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | GET/POST `/api/security/whitelist`，DELETE `/api/security/whitelist/{id}` | 白名单 |
 | GET `/api/security/login-history` | 登录历史 |
 | POST `/api/security/ack-default-password` | 确认已知晓默认密码 |
+| GET/PUT `/api/user/preferences/{key}` | 当前登录用户自己的偏好键（任意已认证用户；路径里没有用户标识，服务端取 JWT 主体。不存在的键回 200 `value=null`，写入是字段级合并、`ok` + 回读投影；形状 / 版本 / 错误见 §2.13） |
 
 ### 2.3 行情源
 
@@ -1390,6 +1391,53 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **审计日志**：创建 / 提交 / 取消必须记日志，含批次号、提供商、模式、操作人、各计数；请求记 INFO，失败记 WARN / ERROR 并带 code。格式遵循仓日志规范（小写英文开头、无句号、`prose | k=v`，`scripts/check_log_format.py` 机械校验）。
 
+### 2.13 用户偏好（按用户存储）
+
+按用户保存的小型结构化偏好。与 §2.7 系统设置的区别：系统设置是**进程级 / 管理员级**配置（改一次影响所有用户），本节是**每个用户各一份**、只影响本人界面的偏好。首个消费者是交易数据页的列状态（§4「列定制」），存储形状刻意做成通用键值，后续同类偏好复用同一张表与同一个端点。
+
+**权限**：任意**已认证**用户可读写**自己**的偏好。路径里没有用户标识，服务端一律以 JWT 主体（当前实现 = 用户名）为键，因此不存在「读别人偏好」的路径；未认证由全局 JWT advice 拦成 401（§1）。
+
+| 方法/路径 | 语义 |
+|---|---|
+| GET `/api/user/preferences/{key}` | 读取当前用户某个已登记偏好键；不存在也是 200（`value=null`） |
+| PUT `/api/user/preferences/{key}` | 以合并补丁写入当前用户某个已登记偏好键；200 回读投影 |
+
+**存储**：`platform.db` 的 `user_preferences`（`user_id` / `pref_key` / `value_json` / `version` / `updated_at`，主键 `(user_id, pref_key)`）。DB 为真相源（§3）。`version` 是该偏好的**结构版本号**，由服务端按已登记键维护（当前只有 `table-column-state` = 1）；`updated_at` 为最后成功写入的 UTC ISO 8601 时间。
+
+**GET 响应**（200）：
+
+```json
+{ "ok": true, "key": "table-column-state", "value": {}, "version": 1, "updated_at": "2026-12-14T12:34:56Z" }
+```
+
+- 无该行时 `value=null`、`updated_at=null`，`version` 仍为**当前结构版本**——客户端据此区分「空配置」与「旧版本结构」。
+- 行版本落后于当前结构版本时，原样返回存储值与**存储的版本号**（不代客户端迁移）。
+
+**PUT**：body 必须是 JSON 对象，作为该偏好值的**合并补丁**，语义同 RFC 7386：对象递归合并、数组与标量整体替换、`null` 删除该字段；未提供字段保留旧值。首次写入从空对象开始。**存储行版本落后于当前结构版本时不得把新结构合并进旧结构**：从空对象重新开始合并并写入当前版本（旧结构按不可解释丢弃，不做猜测式迁移）。
+
+成功 200，**回读投影**（形状同 GET，`value` 为合并后的完整值）；`version` 由服务端决定，请求不得指定。
+
+**已登记键 `table-column-state`**（列定制的跨设备部分，§4）：值为「页面标识 → 该页面的同步字段」：
+
+```json
+{ "trading-data:orders": { "order": ["price", "qty"], "visible": ["price"] } }
+```
+
+- `pageId`：`trading-data:orders` / `trading-data:trades` / `trading-data:positions` / `trading-data:funds`（清单的唯一真相源是各 tab 组件；服务端只校验形状，不硬编码四个页面）。
+- `order` / `visible`：列 `key` 的字符串数组，元素不得重复、不得为空串；两者都是可选字段（合并补丁可只带一个）。数组顺序即用户顺序；`visible` 是 `order` 的子序列由客户端保证，服务端不强制。
+- **`widths` 不参与同步**：任何页面对象里出现 `widths`（或其它未登记字段）→ 400。列宽只存浏览器本地（§4）。
+- 上限（防滥用）：整个值序列化后 ≤ 64 KiB；页面数 ≤ 64；每个数组 ≤ 256 项；`pageId` / 列 `key` ≤ 128 字节（ASCII 标识符下与字符等价；按字节计更严格）。
+
+**错误表**：
+
+| 语义 | 状态 | 响应 | 触发 |
+|---|---|---|---|
+| 确定失败 | 400 | `{"error":"invalid preference key","code":"invalid_preference_key"}` | `{key}` 不是已登记偏好键（GET / PUT 同） |
+| 确定失败 | 400 | `{"error":"bad request"}` | body 非法 JSON / 非对象 / 超过上限 / 合并后值不符合该键形状（含 `widths`）；**无 `code`**（与 §2.12.1 字段校验同口径） |
+| 确定失败 | 500 | `{"error":"preference store failed","code":"preference_store_failed"}` | platform.db 读 / 写失败，或已存 `value_json` 损坏无法解释——**明确报错，不静默回落成空配置** |
+
+**冲突与同步语义**：无版本前置条件（无 If-Match），**最后写入者赢**；同一 `(user_id, key)` 的写入按到达顺序串行落库（dzweb 单 IO 线程），不做冲突提示、不广播 `data_changed`、不新增帧。跨设备语义是「另一台设备改的，下次加载生效」，不承诺实时。成功响应是合并后的服务端值；客户端不据此做冲突裁决（最后写入赢，响应仅供核对 / 调试）。
+
 ---
 
 ## 3. 真相源声明
@@ -1403,6 +1451,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **交易账户配置**：目标 td 网关的配置文件为真相源（契约 td-config §6）；dzweb 的配置镜像与账户注册表是投影（契约 td-config §5）。
 - **第三方导入批次与暂存**：dzweb 的 `platform.db` 为真相源——批次头 + 暂存行（表定义归实现票 #818，库与表选择的理由见 ADR 0082 决策 2）；`market.db` 的 `instruments` 仍是合约数据的**唯一**真相源，导入只是它的第 4 个写入者（§2.12、契约 instrument §2.1）。
 - **数据提供商配置**：独立配置文件为真相源（与交易接口配置同构：明文存储、上报脱敏、仅 admin 可读写；§2.12.1）；REST 读取是投影。
+- **用户偏好**：`platform.db` 的 `user_preferences` 为真相源（按用户隔离，§2.13）；浏览器 `localStorage` 里的同一份列状态是**首帧兜底缓存**，不构成真相源——列宽只存在于浏览器本地。跨设备最终一致（最后写入赢），不承诺实时。
 
 ---
 
@@ -1418,7 +1467,13 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 账户筛选变化必须丢弃 cursor 从首页重拉；`available:false` 时展示统一降级提示（不得显示 0 冒充数据），按退避重试。
 - **精度降级不是功能降级**（§2.9.8）：可用响应带 `market_reason` 时列表照常渲染，只展示一条轻提示说明价格小数位走兜底；不得把它当成降级/错误态、不得清空列表、不得退避重试（契约 webui-ws §5 第 13 条）。
 - **交易数据页列与导出**（#848 / #854）：委托 / 成交 / 持仓 / 资金四表的账户列 = 「账户名称」+「账户 ID」两列——名称列沿用既有口径（在线账户取账户注册表展示名，历史账户取历史端点 `account_name`；未起名时回落 `account_id`，不得出现空单元格），ID 列展示行内 `account_id`（可复制）；`<768` 默认隐藏账户 ID 列、保留名称列，**隐藏只影响渲染**。CSV 与制表符导出**始终按全部列**（含被隐藏 / 窄屏隐藏的列），列顺序跟随当前生效列顺序。交易日只在页面顶部选择器显示，各 tab 区块内不重复显示「交易日 YYYY-MM-DD」。
-- **列定制**（#854 / #858：委托 / 成交 / 持仓 / 资金**四表同一实现**；跨设备同步由 #859 接入）：前端维护一个**可序列化的列状态对象**（`order` / `visible` / `widths` / `version`），**一次读写、一处版本号**；列的稳定身份是列 `key`（不是序号、不是显示名）。四张表各自以页面标识（`trading-data:<tab>`）分条持久化，**状态互不干扰**；每张表的差异只允许是页面标识、列数组与导出取值函数——**同一能力不允许两份实现**（旧列宽实现及其持久化键 / 迁移代码已随 #858 退役，交易数据页不再有第二套列持久化）。持久化里出现**未知列 → 忽略**；**新增列 → 回落默认顺序与默认可见性**——两条都必须显式实现，否则升级后会把状态套到错误的列上（表现为「某列莫名其妙消失」或「宽度跑到别的列」）。列宽（用户拖拽覆盖）并入同一对象，并提供「重置列宽」出口。入口是表格工具条上的「列」按钮 → 对话框面板（复用 `Modal` 的焦点陷阱 / 滚动锁 / `Esc` 只关最上层 / body 滚动锁），四张表复用**同一个**面板组件；面板每行 = 显隐复选框 + 列名 + 「上移 / 下移」按钮——**上移 / 下移是强制项**（WCAG 2.2 SC 2.5.7 要求拖动类操作有单指针的非拖动替代，「只给键盘等效」不算通过），表头拖动不在本机制内。「恢复默认」直接执行、不弹二次确认（可逆、不破坏数据），执行后以 toast 提供撤销入口。不新增第三方拖拽库。
+- **列定制**（#854 / #858：委托 / 成交 / 持仓 / 资金**四表同一实现**；#859：顺序与显隐跨设备同步）：前端维护一个**可序列化的列状态对象**（`version` / `order` / `visible` / `widths`），**一次读写、一处版本号**；列的稳定身份是列 `key`（不是序号、不是显示名）。四张表各自以页面标识（`trading-data:<tab>`）分条，**状态互不干扰**；每张表的差异只允许是页面标识、列数组与导出取值函数——**同一能力不允许两份实现**（旧列宽实现及其持久化键 / 迁移代码已随 #858 退役，交易数据页不再有第二套列持久化）。持久化里出现**未知列 → 忽略**；**新增列 → 回落默认顺序与默认可见性**——两条都必须显式实现，否则升级后会把状态套到错误的列上（表现为「某列莫名其妙消失」或「宽度跑到别的列」）。
+  - **本地持久化按用户隔离**：localStorage 键以当前用户为命名空间（`dztrader:table-column-state:v1:<user_id>`，`<user_id>` 取前端 `auth.user.id`；用户身份未知时回退到无后缀键）。同一浏览器换用户登录**不得**读到上一个用户的列配置；列宽只在本用户 + 本设备的命名空间里。
+  - **顺序与显隐跨设备同步**（走 §2.13 的 `table-column-state` 键）：`write` = **本地即时写 + 上行**；本地写保留「写前重读、只替换当前页面」（四个 tab 用 `v-show` 同时挂载，否则后保存的实例会覆盖别人的状态）。上行只含 `order` / `visible`，**不得上行 `widths`**（服务端对 `widths` 回 400）。上行失败不回滚本地、不弹提示——本地是首帧兜底，刷新后重试同步。
+  - **加载顺序**：`read` 同步取本地状态作**首帧**（无闪烁）；服务端 `GET` 到达后经 `hydrate(raw)` 注入（唯一注入出口，仍过 `normalizeTableColumnState`，**不得**直接给状态赋值）。**服务端有该页面条目时以服务端为准**（另一台设备的修改刷新后生效）；服务端无该条目（新用户 / 从未改过）时保留本地。远端到达前用户已改过顺序 / 显隐的，不得用远端覆盖用户刚做的操作。服务端 `version` 与当前结构版本不符 → 按「无状态」回落默认（不猜测迁移）。
+  - **冲突**：最后写入赢，**不做冲突提示**；不承诺实时。跨设备语义是「另一台设备改的，下次加载生效」。
+  - 列宽（用户拖拽覆盖）并入同一对象但**只留本地**，并提供「重置列宽」出口；`hiddenBelow: 'md'` 只影响渲染、不写进持久化（同前）。
+  - 入口是表格工具条上的「列」按钮 → 对话框面板（复用 `Modal` 的焦点陷阱 / 滚动锁 / `Esc` 只关最上层 / body 滚动锁），四张表复用**同一个**面板组件；面板每行 = 显隐复选框 + 列名 + 「上移 / 下移」按钮——**上移 / 下移是强制项**（WCAG 2.2 SC 2.5.7 要求拖动类操作有单指针的非拖动替代，「只给键盘等效」不算通过），表头拖动不在本机制内。「恢复默认」直接执行、不弹二次确认（可逆、不破坏数据），执行后以 toast 提供撤销入口。不新增第三方拖拽库。
 - 统计（§2.9.5）无 WS 推送：前端按需轮询，建议与列表批量刷新同节流（≤1Hz），日切或 `data_changed{scope:"td"}` 后必须重拉。
 - **账户配置页**（§2.9.7/§2.9.9）：
   - 账户列表以 `GET /api/td/accounts` 的注册表为视角（跨网关全集），按网关分发到各交易接口卡片；`available:false` 时展示降级提示，**不得**当作"无账户"。

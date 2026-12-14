@@ -55,6 +55,7 @@ import {
 } from '@/composables/tdListTab'
 import type { TdListColumn } from '@/composables/tdListTab'
 import { useTableColumnState } from '@/composables/useTableColumnState'
+import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import type { TdDegradedReason, TdTradingAccountRow } from '@/types/api'
 
@@ -316,7 +317,12 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
  */
-const columnState = useTableColumnState({ pageId: COLUMN_STATE_PAGE_ID, columns: COLUMNS })
+const columnState = useTableColumnState({
+  pageId: COLUMN_STATE_PAGE_ID,
+  columns: COLUMNS,
+  // #859：本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
+  adapter: createSyncedTableColumnStateAdapter(),
+})
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,
   columnWidthOf, columnStyleOf, cellStyle,

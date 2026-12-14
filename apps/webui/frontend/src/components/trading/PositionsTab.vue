@@ -137,6 +137,7 @@ import {
 import type { TdListColumn } from '@/composables/tdListTab'
 import { COLUMN_MAX_WIDTH, COLUMN_MIN_WIDTH } from '@/composables/dataBrowserColumnWidths'
 import { useTableColumnState } from '@/composables/useTableColumnState'
+import { createSyncedTableColumnStateAdapter } from '@/composables/tableColumnStateSync'
 import type { TdDegradedReason, TdMarketReason, TdPositionRow } from '@/types/api'
 
 /** 页面下发的查询作用域与展示元信息（与委托/成交 tab 同形，#737） */
@@ -387,7 +388,12 @@ const COLUMN_STATE_PAGE_ID = 'trading-data:positions'
  * 窄屏默认隐藏（`hiddenBelow: 'md'`）由状态对象按 `useBreakpoint` 的 md 档计算，不再用
  * `@media` 规则——隐藏只影响渲染，导出恒为全列。
  */
-const columnState = useTableColumnState({ pageId: COLUMN_STATE_PAGE_ID, columns: COLUMNS })
+const columnState = useTableColumnState({
+  pageId: COLUMN_STATE_PAGE_ID,
+  columns: COLUMNS,
+  // #859：本地优先 + 顺序 / 显隐跨设备（列宽只留本设备；无用户时退化为纯本地）
+  adapter: createSyncedTableColumnStateAdapter(),
+})
 
 const {
   orderedColumns, visibleColumns, visibleKeys, narrowHiddenKeys,

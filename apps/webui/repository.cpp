@@ -459,6 +459,19 @@ bool Repository::update_user(int64_t id,
 
 bool Repository::delete_user(int64_t id) {
     std::scoped_lock lk(mutex_);
+    // 按用户偏好以 **JWT 主体（用户名）** 为键（契约 rest §2.13），不是 users.id：删用户
+    // 前先按 id 定位用户名清掉他的偏好行。否则同名重建的账户会继承被删用户的列配置，
+    // 且表里留下无主行。子查询与删除同一条语句，避免两次 prepare。
+    {
+        sqlite3_stmt* prefs = nullptr;
+        dz_prepare_v2(db_,
+                      "DELETE FROM user_preferences WHERE user_id = "
+                      "(SELECT username FROM users WHERE id = ?)",
+                      -1, &prefs, nullptr);
+        sqlite3_bind_int64(prefs, 1, id);
+        sqlite3_step(prefs);
+        sqlite3_finalize(prefs);
+    }
     sqlite3_stmt* stmt = nullptr;
     dz_prepare_v2(db_, "DELETE FROM users WHERE id = ?", -1, &stmt, nullptr);
     sqlite3_bind_int64(stmt, 1, id);
@@ -1160,6 +1173,72 @@ bool Repository::delete_td_account_registry_by_gateway(const std::string& gatewa
     dz_prepare_v2(db_, "DELETE FROM td_account_registry WHERE gateway = ?", -1, &stmt, nullptr);
     sqlite3_bind_text(stmt, 1, gateway.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_step(stmt);
+    const int changes = sqlite3_changes(db_);
+    sqlite3_finalize(stmt);
+    return changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// 用户偏好（契约 rest §2.13；ADR 0084）
+// 持久层只做行读写；value_json 的解释 / RFC 7386 合并 / 形状校验在 UserPreferenceService。
+// `user_id` 是 JWT 主体（当前实现 = 用户名），不是 users.id——列名沿用契约存储形状。
+// ---------------------------------------------------------------------------
+
+std::optional<UserPreferenceRow> Repository::get_user_preference(const std::string& user_id,
+                                                                 const std::string& pref_key) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "SELECT value_json, version, updated_at FROM user_preferences "
+                  "WHERE user_id = ? AND pref_key = ?",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, pref_key.c_str(), -1, SQLITE_TRANSIENT);
+
+    std::optional<UserPreferenceRow> result;
+    const int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        UserPreferenceRow row;
+        row.value_json = col_text(stmt, 0);
+        row.version = sqlite3_column_int64(stmt, 1);
+        row.updated_at = col_text(stmt, 2);
+        result = row;
+    } else if (rc != SQLITE_DONE) {
+        // 读失败不得悄悄当成「没有这一行」：调用方（service）要能区分「空配置」与
+        // 「存储不可用」，并回 500 而不是 200 value=null（契约 §2.13 错误表）。
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("sqlite3_step failed: " + err);
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+bool Repository::put_user_preference(const std::string& user_id,
+                                     const std::string& pref_key,
+                                     const std::string& value_json,
+                                     int64_t version,
+                                     const std::string& updated_at) {
+    std::scoped_lock lk(mutex_);
+    sqlite3_stmt* stmt = nullptr;
+    dz_prepare_v2(db_,
+                  "INSERT INTO user_preferences (user_id, pref_key, value_json, version, "
+                  "updated_at) VALUES (?, ?, ?, ?, ?) "
+                  "ON CONFLICT(user_id, pref_key) DO UPDATE SET "
+                  "value_json = excluded.value_json, version = excluded.version, "
+                  "updated_at = excluded.updated_at",
+                  -1, &stmt, nullptr);
+    sqlite3_bind_text(stmt, 1, user_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, pref_key.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, value_json.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 4, version);
+    sqlite3_bind_text(stmt, 5, updated_at.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_finalize(stmt);
+        throw std::runtime_error("sqlite3_step failed: " + err);
+    }
     const int changes = sqlite3_changes(db_);
     sqlite3_finalize(stmt);
     return changes > 0;
