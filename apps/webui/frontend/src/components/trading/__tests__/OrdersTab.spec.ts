@@ -297,6 +297,40 @@ describe('OrdersTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     wrapper.unmount()
   })
 
+  it('窄屏（<768）账户 ID 列隐藏后，仍可在表格内点账户名称查看该行账户 ID（#889，端到端）', async () => {
+    // 名称与 ID 必须取不同值：证明入口取的是展示名、弹窗 ID 取的是行内 account_id（不是同一个值）
+    useTdAccountsStore().applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
+      ext: {},
+    })
+    installViewport(500)
+    const wrapper = await mountLoaded()
+
+    // 既有决策不变：窄屏不渲染账户 ID 列（表头消失、数据行单元格 display:none）
+    expect(wrapper.find('.td-orders__header .td-order__col--account-id').exists()).toBe(false)
+    const hiddenIdCell = wrapper.find('.stub-row .td-order__col--account-id').element as HTMLElement
+    expect(hiddenIdCell.style.display).toBe('none')
+
+    // 账户名称单元格 = 共享详情入口（原生按钮，读屏名称含「账户 ID」）
+    const nameCell = wrapper.get('.stub-row .td-order__col--account')
+    expect(nameCell.element.tagName).toBe('BUTTON')
+    expect(nameCell.text()).toBe('主账户')
+    expect(nameCell.attributes('aria-label')).toBe('查看账户 主账户 的账户 ID')
+
+    // 点击 → 同一个详情弹窗展示名称 + 行内 account_id；不导出、不离开表格
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await nameCell.trigger('click')
+    expect(wrapper.get('.ds-dialog__title').text()).toBe('账户详情')
+    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('主账户')
+    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+
+    // 关闭后回到表格（弹窗由本 tab 持有，虚拟滚动行内不放模态）
+    await wrapper.get('.ds-dialog__close').trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('已删除账户：标灰 + 「已删除」徽标，且仍可筛选（历史数据必须可回看）', async () => {
     const wrapper = mount(OrdersTab, {
       props: props({

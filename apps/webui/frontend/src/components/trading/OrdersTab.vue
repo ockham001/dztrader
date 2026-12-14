@@ -30,6 +30,8 @@ import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
+import TdAccountCell from '@/components/trading/TdAccountCell.vue'
+import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
 import { TD_ORDERS_WINDOW_CAPACITY } from '@/stores/tdOrders'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { createTdListStore } from '@/composables/tdListStore'
@@ -222,6 +224,8 @@ function refresh(): void {
  * 不丢）与既有口径（注册表展示名，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染，
  * 但仍在导出里保留。#854 起窄屏默认隐藏是列状态对象按 `hiddenBelow` 计算的渲染规则，
  * 显隐本身（用户勾选）与导出列都不受影响。
+ * #889：窄屏隐藏 ID 列后，账户名称单元格是表格内的详情入口（`TdAccountCell` 打开
+ * `TdAccountDetailDialog`）——隐藏不等于丢失，看 ID 不需要导出。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-order__col td-order__col--date', kind: 'date' },
@@ -271,6 +275,10 @@ const {
 
 // 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
+
+// #889：账户名称单元格的「详情」入口目标——窄屏账户 ID 列隐藏后，表格内仍可查看该行账户 ID。
+// 状态按 tab 隔离（页面壳 v-show 同时挂载四表，共享单例会四开），弹窗挂在行外（虚拟滚动行会被回收）。
+const accountDetail = ref<TdAccountDetailTarget | null>(null)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -552,7 +560,13 @@ watch(filterAccountOptions, options => {
                   </span>
                   <span class="td-order__col td-order__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
                   <span class="td-order__col td-order__col--time" :style="cellStyle('time')">{{ formatTdTime(item.time) }}</span>
-                  <span class="td-order__col td-order__col--account" :style="cellStyle('account')">{{ tdAccounts.displayName(item.account_id) }}</span>
+                  <TdAccountCell
+                    class="td-order__col td-order__col--account"
+                    :style="cellStyle('account')"
+                    :name="tdAccounts.displayName(item.account_id)"
+                    :account-id="item.account_id"
+                    @open="accountDetail = $event"
+                  />
                   <span class="td-order__col td-order__col--account-id" :style="cellStyle('accountId')">{{ item.account_id }}</span>
                   <span class="td-order__col td-order__col--instrument" :style="cellStyle('instrument')" :title="`${item.instrument_id} · ${item.exchange_id}`">{{ item.instrument_id }}</span>
                   <span class="td-order__col td-order__col--exchange" :style="cellStyle('exchange')" :title="item.exchange_id">{{ item.exchange_id }}</span>
@@ -615,6 +629,9 @@ watch(filterAccountOptions, options => {
       @reset-widths="resetColumnWidths"
       @restore-defaults="restoreColumnDefaults"
     />
+
+    <!-- 账户详情（#889）：窄屏账户 ID 列隐藏后，账户名称单元格的表格内查看路径 -->
+    <TdAccountDetailDialog :target="accountDetail" @close="accountDetail = null" />
   </div>
 </template>
 

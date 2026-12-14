@@ -100,6 +100,8 @@ import 'vue-virtual-scroller/dist/vue-virtual-scroller.css'
 import Icon from '@/components/shared/Icon.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
+import TdAccountCell from '@/components/trading/TdAccountCell.vue'
+import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
 import { TD_POSITIONS_MAX_PAGES } from '@/stores/tdPositions'
@@ -359,7 +361,8 @@ function positionKey(row: TdPositionRow): string {
  * 列宽由共用列宽实现的 `kind` 类型基线 + 表头长度推导，不写死在 CSS。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
- * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）只在导出里保留。
+ * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
+ * 表格内仍可点账户名称查看该行账户 ID（#889，`TdAccountCell`），看 ID 不需要导出。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-position__col td-position__col--date', kind: 'date' },
@@ -405,6 +408,9 @@ const {
 
 // 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
+
+// #889：账户名称单元格的「详情」入口目标（状态按 tab 隔离，弹窗挂在虚拟滚动行外）
+const accountDetail = ref<TdAccountDetailTarget | null>(null)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -687,10 +693,13 @@ watch(filterAccountOptions, options => {
                     >
                   </span>
                   <span class="td-position__col td-position__col--date" :style="cellStyle('date')">{{ formatTdDate(item.date) }}</span>
-                  <span
+                  <TdAccountCell
                     class="td-position__col td-position__col--account"
                     :style="cellStyle('account')"
-                  >{{ accountLabel(item.account_id) }}</span>
+                    :name="accountLabel(item.account_id)"
+                    :account-id="item.account_id"
+                    @open="accountDetail = $event"
+                  />
                   <span
                     class="td-position__col td-position__col--account-id"
                     :style="cellStyle('accountId')"
@@ -747,6 +756,9 @@ watch(filterAccountOptions, options => {
       @reset-widths="resetColumnWidths"
       @restore-defaults="restoreColumnDefaults"
     />
+
+    <!-- 账户详情（#889）：窄屏账户 ID 列隐藏后，账户名称单元格的表格内查看路径 -->
+    <TdAccountDetailDialog :target="accountDetail" @close="accountDetail = null" />
   </div>
 </template>
 
