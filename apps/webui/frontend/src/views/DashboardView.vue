@@ -595,6 +595,10 @@ function relativeTime(ts: number): string {
  * 段的取值与顺序只有 `notifyMetaText` 一份实现，与消息中心抽屉共用（两处只有时间口径不同）。
  * 账户展示名按 `account_id` 现查——`displayName` 是账户展示名的唯一入口，**不缓存名字副本**；
  * 镜像未加载时它回落 ID，这是可接受的降级（父 spec Further Notes）。
+ *
+ * 每行在渲染期算两次（正文 + `title`）是刻意取舍：`relativeTime` 读 `Date.now()`，**不得**
+ * 把结果缓存进 `notifyRows` 的 computed——那样「N 分钟前」只会随通知列表变化刷新，7×24 面板
+ * 上会停在旧值（其它面板的 WS 帧每秒都在触发重渲染，旧实现靠这一点保新鲜）。
  */
 function notifyMsgMeta(msg: NotifyItem): string {
   return notifyMetaText({
@@ -605,15 +609,7 @@ function notifyMsgMeta(msg: NotifyItem): string {
   })
 }
 
-/**
- * 面板行 = 通知 + 已渲染的元信息行文本。
- *
- * 文本在这里算**一次**、正文与 `title` 共用：两处各自调用会在 `Date.now()` 跨秒时让悬停
- * 内容与被截断的行差一个刻度（`relativeTime` 读当前时间），且每行多算一遍格式化。
- */
-const notifyRows = computed(() =>
-  notifyStore.recent.map(msg => ({ ...msg, meta: notifyMsgMeta(msg) })),
-)
+const notifyRows = computed(() => notifyStore.recent)
 
 // === 面板聚合数：一律由行数据计算（issue #200）===
 // 历史版本硬编码 2/3、7/8、2/12、5/5 与展示行互相矛盾；此处改为派生，
@@ -1357,7 +1353,7 @@ onUnmounted(() => {
                 </div>
                 <!-- 元信息行单行不换行、超宽行末省略号（#845）：完整内容靠 title 悬停可读
                      （父 spec 用户故事 4「账户名很长时能通过悬停看到完整内容」） -->
-                <div class="dashboard-panel__msg-meta" :title="msg.meta">{{ msg.meta }}</div>
+                <div class="dashboard-panel__msg-meta" :title="notifyMsgMeta(msg)">{{ notifyMsgMeta(msg) }}</div>
               </div>
             </div>
             <!-- 空态：无通知时不显示假数据 -->

@@ -1639,9 +1639,8 @@ describe('DashboardView', () => {
       )
       const w = await mountDashboard()
       const meta = w.get('.dashboard-panel__msg-meta')
-      // 三段固定顺序：时间在首、账户居中、来源在末（父 spec「通知的账户身份」第一条）
-      expect(meta.text().endsWith('· 我的主账户 · dztd_ctp')).toBe(true)
-      expect(meta.text().split('·')).toHaveLength(3)
+      // 三段固定顺序：相对时间在首、账户居中、来源在末（父 spec「通知的账户身份」第一条）
+      expect(meta.text()).toMatch(/^\d+ (秒|分钟|小时|天)前 · 我的主账户 · dztd_ctp$/)
       // 有展示名时不再重复渲染账户 ID
       expect(meta.text()).not.toContain('00001')
       // 行被行末省略号截断时，完整内容靠悬停可读（父 spec 用户故事 4）
@@ -1654,8 +1653,7 @@ describe('DashboardView', () => {
       const w = await mountDashboard()
       const text = w.get('.dashboard-panel__msg-meta').text()
       // 只剩两段：回落成来源名会渲染出 `dzmd_ctp · dzmd_ctp`
-      expect(text.endsWith('· dzmd_ctp')).toBe(true)
-      expect(text.split('·')).toHaveLength(2)
+      expect(text).toMatch(/^\d+ (秒|分钟|小时|天)前 · dzmd_ctp$/)
       w.unmount()
     })
 
