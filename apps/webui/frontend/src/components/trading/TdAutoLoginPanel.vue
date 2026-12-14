@@ -18,6 +18,7 @@ import { computed, ref } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import TimePicker from '@/components/shared/TimePicker.vue'
+import SyncSwitch from '@/components/shared/SyncSwitch.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import type { TdAutoLoginSchedule } from '@/api/tdGateways'
@@ -37,6 +38,13 @@ const pending = computed(() => store.autoLoginPending.has(props.gateway))
 const unavailable = computed(() => !view.value || view.value.source === 'unavailable')
 const schedules = computed<TdAutoLoginSchedule[]>(() => view.value?.schedules ?? [])
 const enabled = computed<boolean>(() => view.value?.enabled ?? false)
+
+/**
+ * #850：删空自定义时段后的**常驻行内提示**（对齐行情侧 ScheduleManager 的同型形态）。
+ * 空串 = 不显示；由提交侧返值驱动（仅「本次提交成功且提交后为空」才提示），不做 RTN 侧
+ * 判断——否则网关每次上报都会提示。下一次删除 / 添加成功时清空。
+ */
+const restoreNoticeText = ref('')
 
 /** 跨午夜：login_time > logout_time（契约 auto-login：会话区间跨自然日午夜） */
 function isOvernight(sch: TdAutoLoginSchedule): boolean {
@@ -88,21 +96,26 @@ async function addSchedule(): Promise<void> {
     { login_time: loginTime.value, logout_time: logoutTime.value },
   ]
   modalOpen.value = false
-  await submit(next, enabled.value)
+  const ok = await submit(next, enabled.value)
+  // 新增成功后「已恢复默认排程」的旧提示不再成立，随首次成功提交清掉
+  if (ok) restoreNoticeText.value = ''
 }
 
 async function removeSchedule(sch: TdAutoLoginSchedule): Promise<void> {
+  restoreNoticeText.value = ''
   const next = schedules.value.filter(
     (s) => !(s.login_time === sch.login_time && s.logout_time === sch.logout_time),
   )
-  await submit(next, enabled.value)
+  const ok = await submit(next, enabled.value)
   // 契约 auto-login：`schedules: []` 的语义是**回落到网关内置默认排程**，不是清空。
-  // 删掉最后一条后列表会「自己长回来」——由模板的空态文案（td-auto-login-empty）
-  // 说明「使用网关内置默认排程」（#530 M4），不再用成功 toast 打断（ADR 0080 决策 4）。
+  // 删掉最后一条后列表会「自己长回来」——必须给出**常驻行内提示**说明，否则用户会当成
+  // 删除失败（#850，对齐行情侧 ScheduleManager；不用瞬态 toast，ADR 0080 决策 4）。
+  if (ok && next.length === 0) restoreNoticeText.value = '已恢复网关内置默认排程'
 }
 
-async function toggleEnabled(): Promise<void> {
-  await submit(schedules.value, !enabled.value)
+/** #850：开关取 emitted 的新值（复选框语义），状态仍只由服务端回报后的 v-model 改变。 */
+async function toggleEnabled(next: boolean): Promise<void> {
+  await submit(schedules.value, next)
 }
 </script>
 
@@ -110,17 +123,24 @@ async function toggleEnabled(): Promise<void> {
   <div class="td-auto-login">
     <div class="td-auto-login__hd">
       <span class="td-auto-login__title">自动登录 / 登出</span>
-      <!-- 非 admin 只读：开关禁用并说明原因（与账户写按钮同口径） -->
-      <button
-        type="button"
-        class="ds-btn ds-btn--sm"
-        :class="enabled ? 'ds-btn--primary' : 'ds-btn--tertiary'"
-        :disabled="!canWrite || pending || unavailable"
-        :title="!canWrite ? '仅管理员可修改排程' : unavailable ? '等待网关上报排程' : ''"
-        :aria-pressed="enabled"
-        data-test="td-auto-login-toggle"
-        @click="toggleEnabled"
-      >{{ enabled ? '已启用' : '未启用' }}</button>
+      <!-- 整组开关（组级操作）：与逐行删除分层——本区带分隔线，时段行归下方「自定义时段」分节。
+           非 admin 只读：开关禁用并说明原因（与账户写按钮同口径）；提交期间由 SyncSwitch
+           显示等待态且禁止重复触发（非乐观：只有 RTN 到达后 props 才变、checked 才跟随）。
+           镜像未到（unavailable）时**不渲染开关**：一个未勾选的禁用开关也会被读成「当前关闭」，
+           和下方「当前值未知」自相矛盾——不知道就不摆出状态。 -->
+      <div v-if="!unavailable" class="td-auto-login__control">
+        <span class="td-auto-login__state" data-test="td-auto-login-state">{{ enabled ? '已启用' : '未启用' }}</span>
+        <SyncSwitch
+          size="sm"
+          :model-value="enabled"
+          :pending="pending"
+          :disabled="!canWrite"
+          label="自动登录 / 登出"
+          :title="!canWrite ? '仅管理员可修改排程' : ''"
+          data-test="td-auto-login-toggle"
+          @change="toggleEnabled"
+        />
+      </div>
     </div>
 
     <!-- 网关未运行 / 镜像未到：如实说「不知道」，不假装空排程 -->
@@ -128,50 +148,60 @@ async function toggleEnabled(): Promise<void> {
       网关未运行或尚未上报排程，当前值未知。启动网关后可查看与修改。
     </div>
     <template v-else>
-      <div v-if="schedules.length > 0" class="td-auto-login__list">
-        <div
-          v-for="sch in schedules"
-          :key="`${sch.login_time}-${sch.logout_time}`"
-          class="td-auto-login__item"
-        >
-          <span class="td-auto-login__time">{{ sch.login_time }}</span>
-          <span class="td-auto-login__arrow">→</span>
-          <span class="td-auto-login__time">{{ sch.logout_time }}</span>
-          <span
-            v-if="isOvernight(sch)"
-            class="td-auto-login__overnight"
-            title="跨午夜时段：[登录,24:00) ∪ [00:00,登出)"
-          >跨午夜</span>
-          <button
-            type="button"
-            class="ds-btn ds-btn--tertiary ds-btn--sm ds-btn--icon ds-btn--danger-icon td-auto-login__remove"
-            :disabled="!canWrite || pending"
-            :title="`删除时段 ${sch.login_time}→${sch.logout_time}`"
-            :aria-label="`删除时段 ${sch.login_time}→${sch.logout_time}`"
-            @click="removeSchedule(sch)"
+      <div class="td-auto-login__body">
+        <div class="td-auto-login__section-title">自定义时段</div>
+        <div v-if="schedules.length > 0" class="td-auto-login__list">
+          <div
+            v-for="sch in schedules"
+            :key="`${sch.login_time}-${sch.logout_time}`"
+            class="td-auto-login__item"
           >
-            <Icon name="Delete" :size="14" />
-          </button>
+            <span class="td-auto-login__time">{{ sch.login_time }}</span>
+            <span class="td-auto-login__arrow">→</span>
+            <span class="td-auto-login__time">{{ sch.logout_time }}</span>
+            <span
+              v-if="isOvernight(sch)"
+              class="td-auto-login__overnight"
+              title="跨午夜时段：[登录,24:00) ∪ [00:00,登出)"
+            >跨午夜</span>
+            <button
+              type="button"
+              class="ds-btn ds-btn--tertiary ds-btn--sm ds-btn--icon ds-btn--danger-icon td-auto-login__remove"
+              :disabled="!canWrite || pending"
+              :title="`删除时段 ${sch.login_time}→${sch.logout_time}`"
+              :aria-label="`删除时段 ${sch.login_time}→${sch.logout_time}`"
+              @click="removeSchedule(sch)"
+            >
+              <Icon name="Delete" :size="14" />
+            </button>
+          </div>
         </div>
-      </div>
-      <!-- 契约 auto-login：空数组表示**回落到网关内置默认排程**，不是「没有排程」。
-           空态文案必须与契约同义，不能写成「不会自动登录/登出」（#530 M4）。 -->
-      <div v-else class="td-auto-login__hint" data-test="td-auto-login-empty">
-        无自定义时段（使用网关内置默认排程）
-      </div>
+        <!-- #850：删空自定义时段后的**常驻行内提示**（替换同义的通用空态，避免两行说同一件事）。
+             契约 auto-login：空数组表示**回落到网关内置默认排程**，不是「没有排程」——列表会
+             由网关回报自己长回来，不说清会被当成删除失败（#530 M4 / ADR 0080 决策 4：不用 toast）。 -->
+        <div
+          v-if="restoreNoticeText"
+          class="td-auto-login__notice"
+          role="status"
+          data-test="td-auto-login-restore-notice"
+        >{{ restoreNoticeText }}</div>
+        <div v-else-if="schedules.length === 0" class="td-auto-login__hint" data-test="td-auto-login-empty">
+          无自定义时段（使用网关内置默认排程）
+        </div>
 
-      <button
-        type="button"
-        class="ds-btn ds-btn--tertiary ds-btn--sm td-auto-login__add"
-        :disabled="!canWrite || pending"
-        :title="!canWrite ? '仅管理员可修改排程' : ''"
-        data-test="td-auto-login-add"
-        @click="openModal"
-      >添加时段</button>
+        <button
+          type="button"
+          class="ds-btn ds-btn--tertiary ds-btn--sm td-auto-login__add"
+          :disabled="!canWrite || pending"
+          :title="!canWrite ? '仅管理员可修改排程' : ''"
+          data-test="td-auto-login-add"
+          @click="openModal"
+        >添加时段</button>
 
-      <!-- 交易日窗口说明：排程只在窗口内生效，用户需要知道这条边界 -->
-      <div class="td-auto-login__note">
-        仅交易日窗口内生效（周一 06:00 至周六 06:00）；窗口外不触发任何登录/登出。
+        <!-- 交易日窗口说明：排程只在窗口内生效，用户需要知道这条边界 -->
+        <div class="td-auto-login__note">
+          仅交易日窗口内生效（周一 06:00 至周六 06:00）；窗口外不触发任何登录/登出。
+        </div>
       </div>
     </template>
 
@@ -217,6 +247,22 @@ async function toggleEnabled(): Promise<void> {
   align-items: center;
   justify-content: space-between;
   gap: var(--spacer-8);
+  /* #850：组级控件区与时段行分层——用分隔线交代「开关管整组、删除只管一行」，
+     而不是靠两个各自贴右的控件暗示层级。 */
+  padding-bottom: var(--spacer-6);
+  border-bottom: 1px solid var(--border-neutral-l1);
+}
+
+.td-auto-login__control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacer-6);
+}
+
+.td-auto-login__state {
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  color: var(--text-tertiary);
 }
 
 .td-auto-login__title {
@@ -225,10 +271,29 @@ async function toggleEnabled(): Promise<void> {
   color: var(--text-secondary);
 }
 
+.td-auto-login__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-6);
+}
+
+/* 分节标题：把「整组开关」与「逐行删除」的层级写出来（不是只靠对齐方式） */
+.td-auto-login__section-title {
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  color: var(--text-tertiary);
+}
+
 .td-auto-login__hint {
   font-size: var(--body-xs-font-size);
   line-height: var(--body-xs-line-height);
   color: var(--text-tertiary);
+}
+
+.td-auto-login__notice {
+  font-size: var(--body-xs-font-size);
+  line-height: var(--body-xs-line-height);
+  color: var(--text-secondary);
 }
 
 .td-auto-login__list {
@@ -237,12 +302,28 @@ async function toggleEnabled(): Promise<void> {
   gap: var(--spacer-4);
 }
 
+/* #850：统一最小行高 + 悬停底色，对齐行情侧 ScheduleManager 的同型区块——
+   鼠标停在哪一行、删除键对应哪一行一目了然。
+   用 min-height 而不是 height：`pointer: coarse` 下删除按钮（.ds-btn--sm）会被抬到
+   44px，固定 height 会让按钮上下溢出、相邻两行的命中区重叠（易误删邻行）；min-height
+   在细指针下仍是 30px 的固定行高，触摸设备下行随按钮长高。 */
 .td-auto-login__item {
   display: flex;
   align-items: center;
   gap: var(--spacer-6);
+  min-height: 30px;
+  padding: 0 var(--spacer-4);
+  border-radius: var(--radius-6);
   font-size: var(--body-sm-font-size);
   font-variant-numeric: tabular-nums;
+  transition: background 0.1s ease;
+}
+
+/* P5-T3 hover 规范：新 hover 包在 @media (hover: hover) 内，防触摸设备粘滞 hover */
+@media (hover: hover) {
+  .td-auto-login__item:hover {
+    background: var(--bg-overlay-l1);
+  }
 }
 
 .td-auto-login__time {

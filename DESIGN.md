@@ -410,6 +410,17 @@ The floating window's first content (#554): a form for the rare **operational ma
 - **Focus:** Border thickens to 2px and steps to `--border-neutral-l3`. The ground does not change — the field stays the same color while focused, so typing does not flash.
 - **Error / Disabled:** Error swaps the border to status-error. Disabled drops to paper-secondary ground with ink-disabled text.
 
+### Switches
+
+The binary write control for "this group is on or off" (`SyncSwitch`). It is a checkbox in the accessibility tree, skinned as a track and thumb; `role="switch"` is deliberately **not** added, because it would need a second `aria-checked` source that can drift from `:checked` (#379).
+
+- **Sizes:** 36×20 standard; 28×16 `sm` for card-internal controls (`size="sm"`) — the standard switch is too heavy inside a card header. Never sized by content. The thumb is 16px / 12px and travels to the far end of the track when on.
+- **Semantics — non-optimistic, always:** the caller does not flip the value when the click arrives. The click emits the *requested* value, the thumb stays where it was, and a pending spinner replaces it until the server confirms — only then does the authoritative state arrive through `modelValue`. A failed write leaves the switch in its old position; the rollback is the absence of a change, never a second animation. Never turn this into an optimistic toggle: a switch that moves first and returns later makes the operator believe a write happened.
+- **State colours:** off is `--bg-overlay-l3` ground with a `--border-neutral-l1` border; on sets both to `--status-success-default`; the thumb is `--bg-base-default`, stepping to `--special-white` when on. Pending swaps the filled thumb for a 2px ring (trimmed `--bg-overlay-l3` with a `--icon-secondary` top edge, spinning) and disables pointer events — the ground keeps the last **confirmed** state, so "waiting" never reads as "changed".
+- **Never the only indication:** the switch is a pure graphic, so the surrounding interface owns the words. New call sites must render the state as text beside it (`已启用` / `未启用`) and pass `label` so the `<input>` gets an accessible name; colour alone is not a state report. A couple of older call sites (the monitor view's 显示全部网卡 switch, user management's 登录失败锁定) still lean on the switch alone for state — a known gap to close when those surfaces are next touched, not the pattern to copy.
+- **Disabled:** `cursor: not-allowed` plus 0.5 opacity on the whole label, and the `disabled` attribute on the `<input>` so assistive technology reports it. A read-only (non-admin) switch must carry a visible reason — a disabled switch with no explanation is the same defect as a disabled button with no explanation.
+- **Focus and touch:** the focus ring is drawn on `.ds-switch__track` (the 1×1 clipped input cannot show one) with the global ring tokens and a 2px offset — an *outer* ring, because the on-state green and the ink ring fall below 3:1. Under `pointer: coarse` the control keeps its visual size and gains a transparent 44×44 hit area; stretching the capsule with `min-height` would deform it.
+
 ### Navigation
 
 - **Style:** 32px min-height rows, 8px radius, 16px icon, 15px label, 12px gutter between icon and text. (The gutter is written as `var(--spacer-10)` in source — note that `--spacer-10` resolves to *12px*, not 10px; the token names are pixel values from a design-tool export and only some of them match their suffix.)

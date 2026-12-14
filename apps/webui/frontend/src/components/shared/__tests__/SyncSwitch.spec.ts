@@ -128,3 +128,33 @@ describe('SyncSwitch 可访问契约（#379）', () => {
     expect(wrapper.find('.ds-switch__thumb').exists()).toBe(true)
   })
 })
+
+// #850：卡片内的整组开关比标准尺寸（36×20）偏大，需要 sm 变体（28×16 量级）。
+// 语义与非乐观契约不随尺寸变：仍是一个 checkbox，仍只有 props 更新后才改 checked。
+describe('SyncSwitch sm 尺寸变体（#850）', () => {
+  it('缺省（未传 size）不渲染 sm 修饰类', () => {
+    const wrapper = mount(SyncSwitch, { props: { modelValue: false } })
+    expect(wrapper.find('label').classes()).not.toContain('ds-switch--sm')
+  })
+
+  it('size="sm" 渲染 ds-switch--sm 修饰类', () => {
+    const wrapper = mount(SyncSwitch, { props: { modelValue: true, size: 'sm' } })
+    expect(wrapper.find('label').classes()).toContain('ds-switch--sm')
+  })
+
+  it('sm 变体不改变非乐观语义：点击后 checked 仍跟随 props', async () => {
+    const wrapper = mount(SyncSwitch, { props: { modelValue: false, size: 'sm' } })
+    const input = wrapper.find('input[type="checkbox"]')
+    await input.setValue(true)
+    expect((input.element as HTMLInputElement).checked).toBe(false)
+    expect(wrapper.emitted('change')).toEqual([[true]])
+  })
+
+  it('sm 变体叠加 pending 时同时带两个修饰类，且不可触发', async () => {
+    const wrapper = mount(SyncSwitch, { props: { modelValue: false, size: 'sm', pending: true } })
+    const label = wrapper.find('label')
+    expect(label.classes()).toContain('ds-switch--sm')
+    expect(label.classes()).toContain('ds-switch--pending')
+    expect((wrapper.find('input').element as HTMLInputElement).disabled).toBe(true)
+  })
+})
