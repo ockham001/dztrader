@@ -2,8 +2,8 @@
 """Check Windows/MSVC-only build hazards that Linux GCC/clang CI cannot catch.
 
 Why: this repo's Linux gate (-Wall -Wextra -Wpedantic -Wconversion, Release) cannot
-reproduce MSVC-only failures. Three classes have actually reddened the Windows CI
-(#77 x2, #78 x1) and each is statically detectable from source:
+reproduce MSVC-only failures. Several classes have actually reddened the Windows CI
+and each is statically detectable from source:
 
 R1 IP Helper include order / direct netioapi.h
     A TU that includes <iphlpapi.h> must first include <ws2tcpip.h> (which pulls
@@ -47,12 +47,32 @@ R7 two exe targets with the same OUTPUT_NAME collide on the MSVC import library
     output into the tests dir: R7 requires a target whose OUTPUT_NAME equals another
     target's name to also set ARCHIVE_OUTPUT_DIRECTORY.
 
-Usage: python3 scripts/check_msvc_hazards.py [files...]
+R8 [[nodiscard]] return value discarded by a throw-expectation macro
+    EXPECT_THROW / ASSERT_THROW / EXPECT_NO_THROW / ASSERT_NO_THROW execute their first
+    argument as a statement and throw its value away (gtest expands to
+    `try { statement; } ...`), so calling a [[nodiscard]] function there is exactly the
+    value discard MSVC reports as C4834; Release /WX turns it into C2220. Linux GCC does
+    not diagnose it through the macro expansion, so only Windows CI reddens (#855: run
+    49227765746, `fetch_exchanges_csv` in apps/dp/tests/fetch_options_test.cpp, ~34 min
+    of a red run plus a fix commit). The fix is static_cast<void>(...).
+    The callee is resolved by qualified name against the [[nodiscard]] declarations in
+    the scanned sources, so same-name functions do not cross-match
+    (DataBrowserQuery::parse is nodiscard while DateTimeParser::parse is not;
+    ScopedHome::home is nodiscard while paths::home is not). Known approximations --
+    zero false positives on the current tree, but this is not a type-aware parser:
+    member-access calls (`obj.method()` / `ptr->method()`) are skipped because the
+    object's static type is not derivable from source text, while qualified suffixes and
+    unqualified calls match by name, so two same-named functions in different namespaces
+    could theoretically be confused.
+
+Usage: python3 scripts/check_msvc_hazards.py [--selftest] [files...]
+   --selftest  run the in-memory R8 fixtures (no workspace writes, no git needed)
 Default file set: tracked .h/.cpp under apps/ and libs/ plus cmake/DzTest.cmake
 and every tracked CMakeLists.txt (R7 needs the target graph, not single files).
 Exit 1 on any violation, 0 when clean.
 """
 
+import argparse
 import os
 import re
 import subprocess
@@ -439,7 +459,444 @@ def check_ctp_api_dll_next_to_tests(path, text):
              "with 0xc0000135; copy it via dz_add_test(POST_BUILD_COMMAND ...)" % CTP_CMAKE)]
 
 
-def check_file(path):
+# ---------------------------------------------------------------------------
+# R8: a [[nodiscard]] return value discarded by a throw-expectation macro.
+# ---------------------------------------------------------------------------
+THROW_MACRO_RE = re.compile(
+    r'(?<![\w:])(EXPECT_THROW|ASSERT_THROW|EXPECT_NO_THROW|ASSERT_NO_THROW)\s*\(')
+THROW_MACRO_NAMES = ("EXPECT_THROW", "ASSERT_THROW", "EXPECT_NO_THROW", "ASSERT_NO_THROW")
+# Explicit discard forms used by the repo (#855's fix commit is the static_cast one).
+EXPLICIT_DISCARD_RE = re.compile(r'^(?:\(\s*void\s*\)|static_cast\s*<\s*void\s*>)')
+
+# One pass over a sanitized file: braces drive scope tracking, attributes are the
+# declarations we index. Keeping both in one regex means the file is scanned once.
+SCOPE_OR_NODISCARD_RE = re.compile(r'[{}]|\[\[\s*nodiscard\s*\]\]')
+
+# Comments / string / char literals are blanked (newlines kept) so that balanced-paren
+# argument parsing cannot be confused by a comma or paren inside a literal, while all
+# offsets stay aligned with the original text for line numbers. Raw strings come first:
+# their content may contain both quotes and parens.
+_COMMENT_OR_STRING_RE = re.compile(
+    r'/\*.*?\*/'                                              # block comment
+    r'|//[^\n]*'                                              # line comment
+    r'|R"(?P<delim>[^()\\\s]*)\((?P<body>.*?)\)(?P=delim)"'   # raw string literal
+    r'|"(?:\\.|[^"\\\n])*"'                                   # string literal
+    r"|'(?:\\.|[^'\\\n])'",                                   # char literal / digit separator
+    re.S)
+
+_FUNC_NAME_RE = re.compile(r'([A-Za-z_]\w*)\s*\(')
+_CLASS_HEAD_RE = re.compile(r'\b(?:class|struct)\s+([A-Za-z_]\w*)')
+_NAMESPACE_HEAD_RE = re.compile(
+    r'\bnamespace(?:\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*))?\s*$')
+_DECLARATION_QUALIFIER_RE = re.compile(
+    r'\b(?:static|inline|constexpr|consteval|constinit|virtual|friend|explicit)\b')
+
+# Callees R8 is willing to resolve: a (possibly qualified) identifier with an optional
+# template-argument list. Anything else (declarations such as `Foo<> foo(1)`, function
+# pointers, lambdas, operator calls) is not a call we can attribute deterministically.
+_CALLEE_RE = re.compile(r'^(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s*<[^<>]*>)?$')
+
+
+def _blank_literals(match):
+    """Replace a comment/literal with spaces, keeping newlines (and therefore offsets)."""
+    return re.sub(r'[^\n]', ' ', match.group(0))
+
+
+def _scan_view(text):
+    """Comments and string/char literals blanked out; offsets and newlines preserved."""
+    return _COMMENT_OR_STRING_RE.sub(_blank_literals, text)
+
+
+def iter_nodiscard_declarations(text):
+    """Yield (simple_name, fully_qualified_name, is_member) for [[nodiscard]] decls.
+
+    Scope tracking is deliberately shallow: the sanitized text is scanned once for
+    braces and attributes, and every opening brace is attributed to the nearest
+    namespace/class head in front of it. That resolves a callee by qualified name; it is
+    not a C++ parser (templates, preprocessor branches and expression braces are treated
+    as plain blocks). Operators and [[nodiscard]] void are skipped.
+    """
+    view = _scan_view(text)
+    stack = []  # (kind, name) frames; kind is "namespace" / "class" / "block"
+    boundary = 0
+    for match in SCOPE_OR_NODISCARD_RE.finditer(view):
+        token = match.group(0)
+        if token == '{':
+            head = view[boundary:match.start()]
+            namespace = _NAMESPACE_HEAD_RE.search(head)
+            if namespace:
+                stack.append(("namespace", (namespace.group(1) or "").strip()))
+            else:
+                classes = _CLASS_HEAD_RE.findall(head)
+                # A template head may name its parameters with `class`; the real class
+                # is the last such word (`template <class T> class Foo` -> Foo).
+                stack.append(("class", classes[-1]) if classes else ("block", ""))
+            boundary = match.end()
+            continue
+        if token == '}':
+            if stack:
+                stack.pop()
+            boundary = match.end()
+            continue
+        # A [[nodiscard]] attribute: the declaration name is the first identifier that
+        # a '(' follows, but no statement terminator may sit in between.
+        name_match = _FUNC_NAME_RE.search(view, match.end(), match.end() + 300)
+        if not name_match:
+            continue
+        between = view[match.end():name_match.start()]
+        if any(ch in between for ch in ';{}'):
+            continue
+        if _DECLARATION_QUALIFIER_RE.sub(" ", between).strip() == "void":
+            continue
+        simple = name_match.group(1)
+        scopes = [name for kind, name in stack if kind != "block" and name]
+        yield (simple, "::".join(scopes + [simple]),
+               any(kind == "class" for kind, _ in stack))
+
+
+def _nodiscard_index_from_sources(sources):
+    """Build the R8 lookup: (qualified names, non-member simple names)."""
+    qualified = set()
+    non_member = set()
+    for text in sources:
+        if "nodiscard" not in text:
+            continue
+        for simple, full, is_member in iter_nodiscard_declarations(text):
+            qualified.add(full)
+            if not is_member:
+                non_member.add(simple)
+    return qualified, non_member
+
+
+def build_nodiscard_index(paths):
+    """Index [[nodiscard]] declarations from every scanned file."""
+    sources = []
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                sources.append(fh.read())
+        except OSError:
+            continue  # missing-from-worktree is reported by main()
+    return _nodiscard_index_from_sources(sources)
+
+
+def _first_macro_argument(view, open_paren):
+    """Return (first argument text, offset of its first character) by balanced parens.
+
+    Commas split only at paren/brace depth 1, so `fn({"A", "B"})` and multi-line calls
+    stay one argument; strings were blanked by _scan_view, so their commas are gone.
+    """
+    depth = 1
+    index = open_paren + 1
+    start = index
+    while index < len(view):
+        char = view[index]
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                return _trimmed_argument(view, start, index)
+        elif char == ',' and depth == 1:
+            return _trimmed_argument(view, start, index)
+        index += 1
+    return None, -1
+
+
+def _trimmed_argument(view, start, end):
+    text = view[start:end]
+    lead = len(text) - len(text.lstrip())
+    return text.strip(), start + lead
+
+
+def _pure_call_callee(argument):
+    """Return the callee text if `argument` is exactly one call expression, else None."""
+    text = argument.strip()
+    if not text or text[0] in '{;':
+        return None
+    depth_paren = depth_brace = depth_bracket = 0
+    open_at = -1
+    for index, char in enumerate(text):
+        if char == '=' and open_at < 0:
+            return None  # assignment / initialisation, not a discarded call
+        if char == ';':
+            return None
+        if char == '(':
+            if open_at < 0:
+                open_at = index
+            depth_paren += 1
+        elif char == ')':
+            depth_paren -= 1
+            if depth_paren < 0:
+                return None
+        elif char == '{':
+            depth_brace += 1
+        elif char == '}':
+            depth_brace -= 1
+        elif char == '[':
+            depth_bracket += 1
+        elif char == ']':
+            depth_bracket -= 1
+    if open_at <= 0 or depth_paren or depth_brace or depth_bracket:
+        return None
+    # The call's closing paren must be the last character of the argument; otherwise the
+    # return value is consumed by an enclosing expression (`.get()`, `+ 1`, ...).
+    depth = 0
+    end = -1
+    for index in range(open_at, len(text)):
+        char = text[index]
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                end = index
+                break
+    if end < 0 or text[end + 1:].strip():
+        return None
+    return text[:open_at]
+
+
+def _callee_name(raw_callee):
+    """Normalise a callee for the nodiscard lookup; None when it must not be resolved."""
+    callee = raw_callee.strip()
+    if '->' in callee or '.' in callee:
+        # obj.method() / ptr->method(): the static type is not derivable from text, so
+        # resolving by method name alone could hit an unrelated non-nodiscard function.
+        return None
+    if not _CALLEE_RE.match(callee):
+        return None
+    callee = re.sub(r'\s*<[^<>]*>$', '', callee)  # foo<int>(...) -> foo
+    return callee[2:] if callee.startswith('::') else callee
+
+
+def check_discarded_nodiscard(text, nodiscard_index):
+    """R8: report [[nodiscard]] calls whose value a throw-expectation macro discards."""
+    if not any(macro in text for macro in THROW_MACRO_NAMES):
+        return []
+    view = _scan_view(text)
+    qualified, non_member = nodiscard_index
+    errors = []
+    for match in THROW_MACRO_RE.finditer(view):
+        argument, offset = _first_macro_argument(view, match.end() - 1)
+        if argument is None or EXPLICIT_DISCARD_RE.match(argument):
+            continue
+        raw_callee = _pure_call_callee(argument)
+        if raw_callee is None:
+            continue
+        callee = _callee_name(raw_callee)
+        if callee is None:
+            continue
+        if '::' in callee:
+            hit = any(decl == callee or decl.endswith('::' + callee)
+                      for decl in qualified)
+        else:
+            hit = callee in non_member
+        if not hit:
+            continue
+        line = text.count("\n", 0, offset) + 1
+        errors.append(
+            (line,
+             "R8: [[nodiscard]] return value of '%s' is discarded as the first argument "
+             "of %s -> MSVC C4834 under /W4 /WX (C2220); wrap the call in "
+             "static_cast<void>(...) -- Linux GCC does not report this"
+             % (callee, match.group(1))))
+    return errors
+
+
+_SELFTEST_DECLS = """\
+#pragma once
+#include <optional>
+#include <string>
+
+namespace dztrader::dp::gm {
+[[nodiscard]] std::string fetch_exchanges_csv(const std::set<std::string>& exchanges);
+}  // namespace dztrader::dp::gm
+
+class DataBrowserQuery {
+public:
+    [[nodiscard]] static std::optional<int> parse(const std::string& raw);
+};
+
+class DateTimeParser {
+public:
+    static std::vector<int> parse(const std::string& value, const char* fmt);
+};
+
+class ScopedHome {
+public:
+    [[nodiscard]] const std::string& home() const;
+};
+
+namespace paths {
+const std::string& home();
+}  // namespace paths
+
+class Writer {
+public:
+    [[nodiscard]] bool open();
+};
+"""
+
+
+def run_selftest():
+    """Verify R8 against in-memory fixtures (never touches the worktree, needs no git)."""
+    failures = 0
+    cases = 0
+
+    def run_case(name, body, expected_lines, expect_in_message=()):
+        nonlocal failures, cases
+        cases += 1
+        index = _nodiscard_index_from_sources([_SELFTEST_DECLS, body])
+        errors = check_discarded_nodiscard(body, index)
+        problems = []
+        got_lines = [line for line, _ in errors]
+        if got_lines != expected_lines:
+            problems.append("findings %s != expected %s" % (got_lines, expected_lines))
+        joined = "\n".join(message for _, message in errors)
+        for token in expect_in_message:
+            if token not in joined:
+                problems.append("message lacks %r" % token)
+        for _, message in errors:
+            if not message.startswith("R8:"):
+                problems.append("message is not an R8 finding: %r" % message)
+            if "nodiscard" not in message:
+                problems.append("message does not say nodiscard: %r" % message)
+        if problems:
+            print("selftest FAIL %s: %s" % (name, "; ".join(problems)), file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok %s" % name)
+
+    def line_of(body, needle):
+        return body[:body.index(needle)].count("\n") + 1
+
+    fixed_by_855 = """\
+#include "fixture.h"
+
+void fixed_by_855() {
+    EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+}
+"""
+    run_case(
+        "pre_855_form",
+        fixed_by_855,
+        [line_of(fixed_by_855, "dztrader::dp::gm::fetch_exchanges_csv")],
+        expect_in_message=("R8:", "nodiscard", "fetch_exchanges_csv"))
+
+    static_cast_neg = """\
+#include "fixture.h"
+
+void explicit_static_cast() {
+    EXPECT_THROW(static_cast<void>(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"})),
+                 std::invalid_argument);
+}
+"""
+    run_case("static_cast_void_negative", static_cast_neg, [])
+
+    void_cast_neg = """\
+#include "fixture.h"
+
+void explicit_void_cast() {
+    ASSERT_NO_THROW((void)dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}));
+}
+"""
+    run_case("c_style_void_cast_negative", void_cast_neg, [])
+
+    same_name_neg = """\
+#include "fixture.h"
+
+void same_name_but_not_nodiscard() {
+    EXPECT_THROW(DateTimeParser::parse("2024", "%Y"), std::invalid_argument);
+    ASSERT_THROW(paths::home(), std::exception);
+}
+"""
+    run_case("same_name_non_nodiscard_negative", same_name_neg, [])
+
+    multiline = """\
+#include "fixture.h"
+
+void multiline_and_comma() {
+    EXPECT_THROW(
+        dztrader::dp::gm::fetch_exchanges_csv({"NYSE", "NASDAQ"}),
+        std::invalid_argument);
+}
+"""
+    run_case(
+        "multiline_comma_args",
+        multiline,
+        [line_of(multiline, "dztrader::dp::gm::fetch_exchanges_csv")],
+        expect_in_message=("fetch_exchanges_csv",))
+
+    class_qualified = """\
+#include "fixture.h"
+
+void class_qualified_static_method() {
+    EXPECT_THROW(DataBrowserQuery::parse("raw"), std::invalid_argument);
+}
+"""
+    run_case(
+        "class_qualified_nodiscard",
+        class_qualified,
+        [line_of(class_qualified, "DataBrowserQuery::parse")],
+        expect_in_message=("DataBrowserQuery::parse",))
+
+    short_qualified = """\
+#include "fixture.h"
+
+namespace dztrader::dp::gm {
+void short_and_unqualified_calls() {
+    EXPECT_THROW(gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+    ASSERT_THROW(fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+}
+}  // namespace dztrader::dp::gm
+"""
+    run_case(
+        "short_qualified_and_unqualified",
+        short_qualified,
+        [line_of(short_qualified, "gm::fetch_exchanges_csv"),
+         line_of(short_qualified, "ASSERT_THROW(fetch_exchanges_csv")],
+        expect_in_message=("fetch_exchanges_csv",))
+
+    comments_neg = """\
+#include "fixture.h"
+
+void mentions_do_not_count() {
+    // EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
+    const char* text = "EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({\\"NYSE\\"}), "
+                       "std::invalid_argument)";
+    (void)text;
+}
+"""
+    run_case("comment_and_string_negative", comments_neg, [])
+
+    member_neg = """\
+#include "fixture.h"
+
+void member_access_is_not_resolvable() {
+    Writer writer;
+    EXPECT_NO_THROW(writer.open());
+}
+"""
+    run_case("member_access_negative", member_neg, [])
+
+    used_value_neg = """\
+#include "fixture.h"
+
+void used_value_is_not_discarded() {
+    EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}).at(0), std::out_of_range);
+}
+"""
+    run_case("chained_call_negative", used_value_neg, [])
+
+    if failures:
+        print("selftest FAILED: %d case(s)" % failures, file=sys.stderr)
+        return 1
+    print("selftest: %d cases passed" % cases)
+    return 0
+
+
+def check_file(path, nodiscard_index):
     with open(path, encoding="utf-8", errors="replace") as fh:
         text = fh.read()
     lines = text.split("\n")
@@ -452,11 +909,23 @@ def check_file(path):
     errors += check_c4702_exemption(path, text)
     errors += check_ctp_api_dll_next_to_tests(path, text)
     errors += check_output_name_collision(path, text)
+    errors += check_discarded_nodiscard(text, nodiscard_index)
     return sorted(set(errors))
 
 
 def main(argv):
-    files = argv or tracked_sources()
+    parser = argparse.ArgumentParser(
+        description="check for Windows/MSVC-only build hazards (R1-R8)")
+    parser.add_argument("--selftest", action="store_true",
+                        help="run the in-memory R8 fixtures (worktree untouched)")
+    parser.add_argument("files", nargs="*",
+                        help="files to scan (default: tracked sources)")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return run_selftest()
+
+    files = args.files or tracked_sources()
     # 工作区已删、但还没 `git add` 的 tracked 文件会出现在 `git ls-files` 里却没有实体
     # （#265：`git ls-files` 只反映 index，暂存删除后就不再列出，所以只有「删了没暂存」
     # 这一种状态命中）。此前直接 open() 会抛整段 FileNotFoundError traceback，信息量为零；
@@ -467,9 +936,18 @@ def main(argv):
     if missing:
         print("note: %d tracked file(s) missing from worktree (unstaged deletion?): %s"
               % (len(missing), ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")))
+    # A targeted run still resolves callees against the whole repo: the declaration of a
+    # function used in the passed file may live in a header that was not passed.
+    index_files = scanned
+    if args.files:
+        try:
+            index_files = list(dict.fromkeys(tracked_sources() + scanned))
+        except (OSError, subprocess.CalledProcessError):
+            index_files = scanned
+    nodiscard_index = build_nodiscard_index(index_files)
     violations = 0
     for path in scanned:
-        for line, message in check_file(path):
+        for line, message in check_file(path, nodiscard_index):
             print("%s:%d: %s" % (path, line, message))
             violations += 1
     if violations:
