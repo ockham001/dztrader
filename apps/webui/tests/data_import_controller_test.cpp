@@ -663,6 +663,24 @@ TEST_F(DataImportCtrlTest, CreateBatchReturns202AndSpawnsFetch) {
     EXPECT_TRUE(has_argv_option(argv, "--provider", "gm")) << nlohmann::json(argv).dump();
 }
 
+TEST_F(DataImportCtrlTest, CreateBatchAcceptsSecuritiesRequestTokens) {
+    // 契约 rest §2.12.1 / instrument §6：请求品类扩到 5 个家族 token，交易所扩到 9 家
+    // （SSE / SZSE / BSE 是证券场所）。取值域校验由提供商目录驱动：这里钉「新 token 被
+    // 接受并原样传给取数子进程」，不是按实现写期望。
+    nlohmann::json request = base_create_body();
+    request["product_classes"] = nlohmann::json::array({"equity", "fund", "bond"});
+    request["exchanges"] = nlohmann::json::array({"SSE", "SZSE", "BSE"});
+    const drogon::HttpResponsePtr response = post_create(request.dump());
+    ASSERT_NE(response, nullptr);
+    EXPECT_EQ(response->getStatusCode(), drogon::k202Accepted)
+        << nlohmann::json(body_of(response)).dump();
+    ASSERT_EQ(runner_.invocations.size(), 1U);
+    const std::vector<std::string>& argv = runner_.invocations[0].spec.argv;
+    EXPECT_TRUE(has_argv_option(argv, "--product-class", "equity,fund,bond"))
+        << nlohmann::json(argv).dump();
+    EXPECT_TRUE(has_argv_option(argv, "--exchange", "SSE,SZSE,BSE")) << nlohmann::json(argv).dump();
+}
+
 TEST_F(DataImportCtrlTest, CreateBatchPassesTradingDayScope) {
     nlohmann::json request = base_create_body();
     request["scope"] = nlohmann::json{{"kind", "trading_day"}, {"date", "2026-12-11"}};

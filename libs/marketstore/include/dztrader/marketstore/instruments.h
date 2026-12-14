@@ -50,7 +50,7 @@ struct InstrumentRecord {
     std::string instrument_id;    ///< 平台唯一键 (PK); 命名空间规则见契约 §5
     std::string exchange_id;      ///< 平台注册表值
     std::string instrument_name;  ///< 合约名 UTF-8 (空 = NULL)
-    std::string product_class;    ///< 17 值小写蛇形 (契约 §6)
+    std::string product_class;    ///< 18 值小写蛇形 (契约 §6)
     std::string product_id;       ///< 柜台原生 ProductID (空 = NULL; 不归一化)
     double contract_size = 0;     ///< 合约乘数 (>0; A 类)
     double step_size = 1;         ///< 1 平台单位的原生量 (>0; A 类)
@@ -63,14 +63,15 @@ struct InstrumentRecord {
     int64_t updated_at = 0;       ///< epoch ms (编码为 UTC ISO8601 文本; 每次 upsert 推进)
 };
 
-/// `product_class` 字典（契约 instrument §6：17 值小写蛇形）。
+/// `product_class` 字典（契约 instrument §6：18 值小写蛇形）。
 ///
 /// 这是**写端取值域校验**的唯一清单（ADR 0071 决策 4：不加 DB `CHECK`，校验放写端）。
 /// CTP 映射（`td_ctp_mapping.cpp`）产出的是其 16 个现有枚举值，`swap` 是字典预留值——
-/// 当前无网关产生，接外盘/掉期时使用。新增取值只改本清单即可（无需重建库）。
+/// 当前无网关产生，接外盘/掉期时使用。`repo` 是第三方导入的证券取值（国债逆回购；
+/// #844 契约新增，不是 `bond`）。新增取值只改本清单即可（无需重建库）。
 inline constexpr std::string_view kInstrumentProductClasses[] = {
-    "futures", "option", "equity", "index", "forex",     "spot", "etf",  "bond",   "cb",
-    "warrant", "fund",   "spread", "cfd",   "perpetual", "tas",  "swap", "unknown"};
+    "futures", "option",  "equity", "index",  "forex", "spot",      "etf", "bond", "cb",
+    "repo",    "warrant", "fund",   "spread", "cfd",   "perpetual", "tas", "swap", "unknown"};
 
 /// `product_class` 是否在字典内（写端失败即拒该行，不猜不改写）。
 [[nodiscard]] inline bool is_known_product_class(std::string_view product_class) noexcept {

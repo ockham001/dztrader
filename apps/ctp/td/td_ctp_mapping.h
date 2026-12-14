@@ -192,7 +192,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
 /// CTP InstrumentField -> 行情库规范记录（schema v2 / ADR 0071；`updated_at` 由调用方填）.
 /// - `instrument_id` 与 `underlying_id` 都按平台命名空间构造（契约 instrument §5）：国内期货所
 ///   不加后缀，其余交易所加 `.交易所id`；命名空间判定走 `libs/core` 交易所注册表。
-/// - `product_class` 转 DB 的 17 值小写蛇形文本；`option_type` 保留 `DzOptionType` 数值
+/// - `product_class` 转 DB 的 18 值小写蛇形文本；`option_type` 保留 `DzOptionType` 数值
 ///   （编码为 `call`/`put` 是写端 `bind_instrument` 的职责）。
 /// - CTP 无 ListedDate 字段，用 OpenDate 映射 `list_date`；ExpireDate 映射 `last_trade_date`
 ///   （实盘核对为最后交易日，契约 §11 已结案；非法/空输入经 parse_ctp_date 回退 DZ_DATE_NA）。

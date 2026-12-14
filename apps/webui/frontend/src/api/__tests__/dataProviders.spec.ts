@@ -28,9 +28,12 @@ describe('dataProvidersApi 数据提供商端点（契约 rest §2.12.1）', () 
     config: { token: '****', endpoint: '192.168.0.20:7001' },
     config_error: null,
     sdk_version: null,
-    product_classes: ['futures', 'option'],
-    disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
-    exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
+    product_classes: ['futures', 'option', 'equity', 'fund', 'bond'],
+    disabled_product_classes: [
+      { id: 'index', reason: 'not imported in this release' },
+      { id: 'concept', reason: 'no matching product class value' },
+    ],
+    exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX', 'SSE', 'SZSE', 'BSE'],
     scopes: ['latest', 'trading_day'],
     modes: ['fill_gaps', 'overwrite'],
   }
@@ -61,7 +64,9 @@ describe('dataProvidersApi 数据提供商端点（契约 rest §2.12.1）', () 
     expect(result.providers[0].config_error).toBeNull()
     expect(result.providers[0].config?.token).toBe('****')
     expect(result.providers[0].config?.endpoint).toBe('192.168.0.20:7001')
-    expect(result.providers[0].exchanges).toEqual(['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'])
+    expect(result.providers[0].exchanges).toEqual([
+      'SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX', 'SSE', 'SZSE', 'BSE',
+    ])
     expect(result.providers[1].status).toBe('corrupt')
     expect(result.providers[1].config).toBeNull()
     expect(result.providers[1].config_error).toBe(corruptProvider.config_error)

@@ -524,13 +524,14 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
 // 提供商目录（契约 §2.12.1 的投影；v1 只有 gm）
 // ------------------------------------------------------------------
 
-/// 国内期货所清单：从 `libs/core` 的交易所注册表派生（唯一真相源；本文件不写第二份 id 列表）。
-[[nodiscard]] std::vector<std::string> domestic_futures_exchanges() {
+/// 可导入交易所清单：从 `libs/core` 的交易所注册表派生（唯一真相源；本文件不写第二份
+/// id 列表）。契约 rest §2.12.1：v1 = 平台注册表 9 家（国内六所 + `SSE` / `SZSE` / `BSE`）——
+/// 注册表当前恰好就是这 9 家，因此「全部注册表行」即目录事实；新增交易所时目录自动跟上，
+/// 请求方向到提供商侧名称的转换由 `dzdp_gm` 的提供商映射层负责。
+[[nodiscard]] std::vector<std::string> import_exchanges() {
     std::vector<std::string> exchanges;
     for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
-        if (info.is_cn_futures) {
-            exchanges.emplace_back(info.id);
-        }
+        exchanges.emplace_back(info.id);
     }
     return exchanges;
 }
@@ -1044,15 +1045,19 @@ const std::vector<ImportProvider>& import_provider_catalog() {
         gm.id = std::string(kProviderGm);
         gm.name = "掘金量化";
         gm.product_classes = {std::string(marketstore::kImportProductClassFutures),
-                              std::string(marketstore::kImportProductClassOption)};
-        // 契约 rest §2.12.1：股票 / 基金 / 债券在合约字典里没有合约语义字段，v1 禁用并
-        // 说明原因（#812 拍板「品类范围」）。原因沿用契约示例的英文短句。
+                              std::string(marketstore::kImportProductClassOption),
+                              std::string(marketstore::kImportProductClassEquity),
+                              std::string(marketstore::kImportProductClassFund),
+                              std::string(marketstore::kImportProductClassBond)};
+        // 禁用品类及原因（契约 rest §2.12.1）：`reason` 是英文短句、只陈述真实原因——
+        // 指数本期不纳入导入范围；概念板块在平台品类字典里没有对应值。
+        // 旧文案「没有合约语义字段」已被 #843 真机探针推翻（证券行同时有 price_tick 与
+        // multiplier），不得复活。
         gm.disabled_product_classes = {
-            DisabledProductClass{"equity", "no contract semantics fields"},
-            DisabledProductClass{"fund", "no contract semantics fields"},
-            DisabledProductClass{"bond", "no contract semantics fields"},
+            DisabledProductClass{"index", "not imported in this release"},
+            DisabledProductClass{"concept", "no matching product class value"},
         };
-        gm.exchanges = domestic_futures_exchanges();
+        gm.exchanges = import_exchanges();
         gm.scopes = {std::string(kScopeLatest), std::string(kScopeTradingDay)};
         gm.modes = {marketstore::instrument_import_mode_token(InstrumentImportMode::FillGaps),
                     marketstore::instrument_import_mode_token(InstrumentImportMode::Overwrite)};

@@ -30,6 +30,9 @@ describe('importWizard 展示标签', () => {
     expect(exchangeLabel('SHFE')).toBe('上海期货交易所')
     expect(exchangeLabel('CFFEX')).toBe('中国金融期货交易所')
     expect(exchangeLabel('GFEX')).toBe('广州期货交易所')
+    expect(exchangeLabel('SSE')).toBe('上海证券交易所')
+    expect(exchangeLabel('SZSE')).toBe('深圳证券交易所')
+    expect(exchangeLabel('BSE')).toBe('北京证券交易所')
     expect(exchangeLabel('UNKNOWN')).toBe('UNKNOWN')
   })
 
@@ -52,14 +55,14 @@ describe('importWizard 展示标签', () => {
     expect(rejectReasonLabel('new_code')).toBe('new_code')
   })
 
-  it('禁用品类的说明把代价写出来，并附服务端原因（不是静默隐藏）', () => {
-    const text = disabledProductClassText('no contract semantics fields')
-    expect(text).toContain('合约语义字段')
-    expect(text).toContain('污染字典')
-    expect(text).toContain('no contract semantics fields')
-    // 服务端没给原因时仍要给出完整说明
-    expect(disabledProductClassText('')).toContain('合约语义字段')
-    expect(disabledProductClassText('')).not.toContain('服务端原因')
+  it('禁用品类的文本就是服务端原因（前端不硬编码会变假的说明）', () => {
+    // 契约 rest §2.12.1：原因由服务端下发，前端不得硬编码品类清单或与事实不符的说明；
+    // 旧文案「没有合约语义字段」已被 #843 真机探针推翻，不得复活。
+    expect(disabledProductClassText('not imported in this release'))
+      .toBe('not imported in this release')
+    expect(disabledProductClassText('no matching product class value'))
+      .toBe('no matching product class value')
+    expect(disabledProductClassText('')).toBe('')
   })
 
   it('批次状态中文名与谓词（在途 = fetching / committing）', () => {

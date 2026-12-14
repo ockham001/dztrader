@@ -63,13 +63,12 @@ const PROVIDER: ProviderView = {
   config: { token: '****', endpoint: '192.168.0.20:7001' },
   config_error: null,
   sdk_version: null,
-  product_classes: ['futures', 'option'],
+  product_classes: ['futures', 'option', 'equity', 'fund', 'bond'],
   disabled_product_classes: [
-    { id: 'equity', reason: 'no contract semantics fields' },
-    { id: 'fund', reason: 'no contract semantics fields' },
-    { id: 'bond', reason: 'no contract semantics fields' },
+    { id: 'index', reason: 'not imported in this release' },
+    { id: 'concept', reason: 'no matching product class value' },
   ],
-  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
+  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX', 'SSE', 'SZSE', 'BSE'],
   scopes: ['latest', 'trading_day'],
   modes: ['fill_gaps', 'overwrite'],
 }
@@ -355,19 +354,21 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     wrapper.unmount()
   })
 
-  it('禁用品类：可见地说明原因且不可选（不是静默隐藏）；只选期权时提示标的风险', async () => {
+  it('禁用品类：可见地展示服务端原因且不可选（不是静默隐藏）；只选期权时提示标的风险', async () => {
     const wrapper = await mountWizard()
     await wrapper.get('[data-test="import-next"]').trigger('click')
     await nextTick()
 
-    // 股票 / 基金 / 债券三个禁用品类都渲染出来，原因文本可见
-    expect(wrapper.get('[data-test="import-product-disabled-equity"]').text())
-      .toContain('合约语义字段')
-    expect(wrapper.get('[data-test="import-product-disabled-equity"]').text())
-      .toContain('污染字典')
-    expect(wrapper.findAll('[data-test="import-product-disabled-reason"]')).toHaveLength(3)
-    // 禁用项没有可勾选的 input（不会发出品类请求）
-    expect(wrapper.find('[data-test="import-product-equity"]').exists()).toBe(false)
+    // 服务端目录给出的两个禁用品类都渲染出来，原因**原样**展示（前端不硬编码说明）
+    expect(wrapper.get('[data-test="import-product-disabled-index"]').text())
+      .toContain('not imported in this release')
+    expect(wrapper.get('[data-test="import-product-disabled-concept"]').text())
+      .toContain('no matching product class value')
+    expect(wrapper.findAll('[data-test="import-product-disabled-reason"]')).toHaveLength(2)
+    // 禁用项没有可勾选的 input（不会发出品类请求）；证券品类已开放 → 有 input
+    expect(wrapper.find('[data-test="import-product-index"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-product-concept"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="import-product-equity"]').exists()).toBe(true)
 
     // 只选期权：给出 underlying_unresolved 的级联风险提示
     await wrapper.get('[data-test="import-product-option"]').setValue(true)
@@ -428,7 +429,7 @@ describe('ImportWizardCard（#823 导入向导）', () => {
     expect(vi.mocked(dataImportApi.createBatch)).toHaveBeenCalledWith({
       provider: 'gm',
       product_classes: ['futures'],
-      exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
+      exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX', 'SSE', 'SZSE', 'BSE'],
       scope: { kind: 'latest' },
       mode: 'fill_gaps',
     })

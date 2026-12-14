@@ -532,7 +532,7 @@ int32_t option_type_from_ctp(TThostFtdcOptionsTypeType type) noexcept {
     }
 }
 
-/// `DzProductClass` -> DB `product_class` 文本（契约 instrument §6 的 17 值小写蛇形）。
+/// `DzProductClass` -> DB `product_class` 文本（契约 instrument §6 的 18 值小写蛇形）。
 /// C++ 枚举当前只能产生 16 个值；`swap` 是字典预留值（当前无网关产生），写端取值域校验
 /// 认它，但不从任何枚举映射出来。
 std::string product_class_text(int32_t product_class) {

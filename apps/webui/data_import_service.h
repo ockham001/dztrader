@@ -71,22 +71,24 @@ inline constexpr std::chrono::milliseconds kImportControlRunnerTimeout{120'000};
 /// 的超时；核对比提交轻，1 分钟足够。
 inline constexpr std::chrono::milliseconds kImportReconcileRunnerTimeout{60'000};
 
-/// 禁用品类及原因（契约 rest §2.12.1 的 `disabled_product_classes`）：股票 / 基金 / 债券在
-/// 合约字典里没有合约语义字段，强制导入只会造占位值或放宽写端校验（#812 拍板）。
+/// 禁用品类及原因（契约 rest §2.12.1 的 `disabled_product_classes`）：`reason` 是英文短句、
+/// 只陈述真实原因（本期不纳入 / 字典无对应值），前端原样展示、不自行推导。
 struct DisabledProductClass {
-    std::string id;      ///< 品类标识（`equity` / `fund` / `bond`）
+    std::string id;      ///< 品类标识（`index` = 品类字典值；`concept` = 提供商侧短名）
     std::string reason;  ///< 展示原因（前端原样展示）
 };
 
 /// 数据提供商目录项（契约 §2.12.1 的 REST 投影；本服务只用其中的取值域做请求校验，
 /// #822 的提供商配置端点复用同一份目录）。
 struct ImportProvider {
-    std::string id;                            ///< 提供商标识（`gm`；也是 `dzdp_<id>` 后缀）
-    std::string name;                          ///< 展示名
-    std::vector<std::string> product_classes;  ///< 可导入品类（`futures` / `option`）
-    /// 禁用品类及原因（契约 §2.12.1；v1 = 股票 / 基金 / 债券）
+    std::string id;    ///< 提供商标识（`gm`；也是 `dzdp_<id>` 后缀）
+    std::string name;  ///< 展示名
+    /// 可导入的**请求品类**（`futures` / `option` / `equity` / `fund` / `bond`；不含
+    /// `etf` / `cb` / `repo` 这类行级细分，见契约 instrument §6）
+    std::vector<std::string> product_classes;
+    /// 禁用品类及原因（契约 §2.12.1；v1 = `index` + `concept`）
     std::vector<DisabledProductClass> disabled_product_classes;
-    std::vector<std::string> exchanges;  ///< 可导入交易所（国内期货所，注册表派生）
+    std::vector<std::string> exchanges;  ///< 可导入交易所（平台注册表 9 家，注册表派生）
     std::vector<std::string> scopes;     ///< `latest` / `trading_day`
     std::vector<std::string> modes;      ///< `fill_gaps` / `overwrite`
 };

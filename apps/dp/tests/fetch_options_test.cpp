@@ -8,6 +8,7 @@
  */
 #include "fetch_options.h"
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,26 @@ TEST(FetchOptionsTest, MinimalFuturesLatestParsesWithDefaultExchanges) {
     EXPECT_FALSE(options.batch_id.has_value());
     EXPECT_EQ(options.timeout_seconds, FetchOptions::kDefaultFetchTimeoutSeconds);
     EXPECT_EQ(options.provider, "gm");
+}
+
+TEST(FetchOptionsTest, SecuritiesProductClassesDefaultToSecuritiesVenues) {
+    // 契约 rest §2.12.1：请求品类 = 五个家族 token；交易所 = 平台注册表 9 家。
+    // 缺省交易所按品类家族派生（期货 / 期权 → 国内六所；证券三类 → SSE / SZSE / BSE），
+    // 这样 `--product-class equity` 不带 `--exchange` 也不会把请求发到期货所白跑一趟。
+    const FetchOptionsParseResult equity = parse_ok(
+        args_of({"--product-class", "equity", "--scope", "latest", "--mode", "fill_gaps"}));
+    ASSERT_EQ(equity.options->exchanges.size(), 3U);
+    EXPECT_EQ(equity.options->exchanges[0], "SSE");
+    EXPECT_EQ(equity.options->exchanges[1], "SZSE");
+    EXPECT_EQ(equity.options->exchanges[2], "BSE");
+
+    // 混合品类 = 两组的并集（注册表声明序）
+    const FetchOptionsParseResult mixed = parse_ok(
+        args_of({"--product-class", "futures,bond", "--scope", "latest", "--mode", "fill_gaps"}));
+    ASSERT_EQ(mixed.options->exchanges.size(), 9U);
+    EXPECT_EQ(mixed.options->exchanges[0], "SHFE");
+    EXPECT_EQ(mixed.options->exchanges[5], "GFEX");
+    EXPECT_EQ(mixed.options->exchanges.back(), "BSE");
 }
 
 TEST(FetchOptionsTest, TradingDayRequiresTradeDate) {
@@ -114,6 +135,22 @@ TEST(FetchOptionsTest, ProductClassesAndExchangesAcceptCommaAndRepeat) {
     EXPECT_EQ(options.exchanges[1], "SHFE");
 }
 
+TEST(FetchOptionsTest, ParsesAllFiveRequestProductClasses) {
+    // 契约 rest §2.12.1 / instrument §6：请求品类 = futures / option / equity / fund / bond
+    const FetchOptionsParseResult result =
+        parse_ok(args_of({"--product-class", "futures,option,equity,fund,bond", "--scope", "latest",
+                          "--mode", "fill_gaps"}));
+    ASSERT_EQ(result.options->product_classes.size(), 5U);
+    EXPECT_EQ(result.options->product_classes[0], FetchProductClass::Futures);
+    EXPECT_EQ(result.options->product_classes[1], FetchProductClass::Option);
+    EXPECT_EQ(result.options->product_classes[2], FetchProductClass::Equity);
+    EXPECT_EQ(result.options->product_classes[3], FetchProductClass::Fund);
+    EXPECT_EQ(result.options->product_classes[4], FetchProductClass::Bond);
+    const nlohmann::json request = dztrader::dp::gm::fetch_request_json(*result.options);
+    EXPECT_EQ(request["product_classes"],
+              nlohmann::json::array({"futures", "option", "equity", "fund", "bond"}));
+}
+
 TEST(FetchOptionsTest, RejectsUnknownOptionAndMissingValue) {
     const FetchOptionsParseResult unknown = dztrader::dp::gm::parse_fetch_options(
         args_of({"--product-class", "futures", "--scope", "latest", "--mode", "fill_gaps",
@@ -142,7 +179,11 @@ TEST(FetchOptionsTest, RejectsUnsupportedValues) {
         EXPECT_FALSE(result.options.has_value());
         return result.error;
     };
-    EXPECT_NE(last_error({"--product-class", "equity", "--scope", "latest", "--mode", "fill_gaps"})
+    // 行级细分（`repo` / `cb` / `etf`）不是请求 token：请求品类只有五个家族。
+    EXPECT_NE(last_error({"--product-class", "repo", "--scope", "latest", "--mode", "fill_gaps"})
+                  .find("product class"),
+              std::string::npos);
+    EXPECT_NE(last_error({"--product-class", "cb", "--scope", "latest", "--mode", "fill_gaps"})
                   .find("product class"),
               std::string::npos);
     EXPECT_NE(last_error({"--product-class", "futures", "--exchange", "CME", "--scope", "latest",
@@ -210,9 +251,13 @@ TEST(FetchOptionsTest, HelpRequestIsNotAnError) {
 
 TEST(FetchOptionsTest, SecTypeCodesAreCompoundNotPythonEnum) {
     // #817 探针实测：传 Python 枚举值 4 => status=0 + 0 行（静默空结果）；
-    // 正确分类码是 1040 / 1050（docs/components/dzdp_gm.md §3.1）
+    // 正确分类码是复合码 1040 / 1050；证券三类的非空码 1010 / 1020 / 1030 见
+    // docs/components/dzdp_gm.md §7 的分类码全扫记录（#843）。
     EXPECT_EQ(dztrader::dp::gm::fetch_product_class_sec_type1(FetchProductClass::Futures), 1040);
     EXPECT_EQ(dztrader::dp::gm::fetch_product_class_sec_type1(FetchProductClass::Option), 1050);
+    EXPECT_EQ(dztrader::dp::gm::fetch_product_class_sec_type1(FetchProductClass::Equity), 1010);
+    EXPECT_EQ(dztrader::dp::gm::fetch_product_class_sec_type1(FetchProductClass::Fund), 1020);
+    EXPECT_EQ(dztrader::dp::gm::fetch_product_class_sec_type1(FetchProductClass::Bond), 1030);
 }
 
 TEST(FetchOptionsTest, RequestJsonShapeMatchesRestContract) {
@@ -238,10 +283,17 @@ TEST(FetchOptionsTest, RequestJsonShapeMatchesRestContract) {
 
 TEST(FetchOptionsTest, CsvBuilders) {
     EXPECT_EQ(dztrader::dp::gm::fetch_exchanges_csv({"CZCE", "SHFE"}), "CZCE,SHFE");
+    // 请求方向显式映射：平台 `SSE` → 提供商侧 `SHSE`（契约 instrument §5，其余同名）
+    EXPECT_EQ(dztrader::dp::gm::fetch_exchanges_csv({"SSE", "SZSE", "SHFE"}), "SHSE,SZSE,SHFE");
     EXPECT_EQ(dztrader::dp::gm::fetch_exchanges_csv({}), "");
     EXPECT_EQ(dztrader::dp::gm::fetch_product_classes_csv(
                   {FetchProductClass::Futures, FetchProductClass::Option}),
               "futures,option");
+    EXPECT_EQ(dztrader::dp::gm::fetch_product_classes_csv(
+                  {FetchProductClass::Equity, FetchProductClass::Fund, FetchProductClass::Bond}),
+              "equity,fund,bond");
+    // 未映射的平台交易所 fail-closed：不把平台 id 原样发给提供商（会静默 0 行）
+    EXPECT_THROW(dztrader::dp::gm::fetch_exchanges_csv({"NYSE"}), std::invalid_argument);
 }
 
 }  // namespace

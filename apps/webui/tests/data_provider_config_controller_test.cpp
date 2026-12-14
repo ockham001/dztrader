@@ -259,22 +259,30 @@ TEST_F(DataProviderConfigCtrlTest, GetProvidersReturnsCatalogAndMaskedConfig) {
     EXPECT_FALSE(config.contains("enabled"));
 
     const nlohmann::json& product_classes = provider.at("product_classes");
-    ASSERT_EQ(product_classes.size(), 2u);
-    EXPECT_EQ(product_classes.at(0).get<std::string>(), "futures");
-    EXPECT_EQ(product_classes.at(1).get<std::string>(), "option");
-
-    // 禁用品类：股票 / 基金 / 债券，带原因（契约示例字段）
-    const nlohmann::json& disabled = provider.at("disabled_product_classes");
-    ASSERT_EQ(disabled.size(), 3u);
-    const std::string expected_disabled_ids[] = {"equity", "fund", "bond"};
-    for (std::size_t index = 0; index < 3; ++index) {
-        EXPECT_EQ(disabled.at(index).value("id", std::string{}), expected_disabled_ids[index]);
-        EXPECT_FALSE(disabled.at(index).value("reason", std::string{}).empty());
+    // 契约 rest §2.12.1 / instrument §6：请求品类 = 五个家族 token（不含行级细分）
+    ASSERT_EQ(product_classes.size(), 5u);
+    const std::string expected_product_classes[] = {"futures", "option", "equity", "fund", "bond"};
+    for (std::size_t index = 0; index < 5; ++index) {
+        EXPECT_EQ(product_classes.at(index).get<std::string>(), expected_product_classes[index]);
     }
 
+    // 禁用品类：本期不导入的两个家族，原因只陈述真实原因（旧文案「没有合约语义字段」
+    // 已被 #843 真机探针推翻，不得复活）。
+    const nlohmann::json& disabled = provider.at("disabled_product_classes");
+    ASSERT_EQ(disabled.size(), 2u);
+    EXPECT_EQ(disabled.at(0).value("id", std::string{}), "index");
+    EXPECT_EQ(disabled.at(0).value("reason", std::string{}), "not imported in this release");
+    EXPECT_EQ(disabled.at(1).value("id", std::string{}), "concept");
+    EXPECT_EQ(disabled.at(1).value("reason", std::string{}), "no matching product class value");
+
+    // 交易所：契约 rest §2.12.1 = 平台注册表 9 家（国内六所 + SSE / SZSE / BSE）
     const nlohmann::json& exchanges = provider.at("exchanges");
-    ASSERT_EQ(exchanges.size(), 6u);
-    EXPECT_NE(std::find(exchanges.begin(), exchanges.end(), "SHFE"), exchanges.end());
+    ASSERT_EQ(exchanges.size(), 9u);
+    for (const char* expected :
+         {"SHFE", "INE", "CFFEX", "DCE", "CZCE", "GFEX", "SSE", "SZSE", "BSE"}) {
+        EXPECT_NE(std::find(exchanges.begin(), exchanges.end(), expected), exchanges.end())
+            << expected;
+    }
     const nlohmann::json& scopes = provider.at("scopes");
     ASSERT_EQ(scopes.size(), 2u);
     const nlohmann::json& modes = provider.at("modes");
