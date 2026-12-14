@@ -1,6 +1,6 @@
 # 多子代理编排（Lead 只编排 + 单票负责人 + 二级 reviewer/verifier）
 
-> 用途：一轮多票（同一会话连跑 N 张票）时的分层与派发约定。**Lead 只编排、不写码**；每票一个**单票负责人**（L1，本波唯一写者），L1 再派**二级 reviewer/verifier**（L2，默认只读；重活分工时可派 implementer，两类见 §1）。
+> 用途：一轮多票（同一会话连跑 N 张票）时的分层与派发约定。**Lead 只编排、不写码**；每票一个**单票负责人**（L1，唯一负责 git / 门禁 / 提交的写者），L1 再派**二级 reviewer/verifier**（L2，默认只读；重活分工时可派 implementer，两类见 §1）。
 > 分工：本文只写「谁做什么、怎么派」——七步流程序列在 [dev-loop.md](dev-loop.md)，审查模板/档位/工具路由在 [verifier-prompt.md](verifier-prompt.md)，冻结纪律与收尾动作在 [ticket-closeout.md](ticket-closeout.md)。这三处正文不在这里复制。
 > 实测规模：2026-12-09 一轮串行 6 票（#694、#696–#700）零人工干预——root ≈40 次工具调用（24 bash + 8 `subagent` + 7 待办清单，另有 1 次未归类）、7h07m 里 97.4% 在等子代理，29 个 L2 全部 completed、审查 1–2 轮收敛。取证口径与原始日志见 `.cache/retro/2026-12-09-retro.md`（gitignore 的本机产物，此处只引用结论）。
 
@@ -9,15 +9,15 @@
 | 角色 | 谁 | 写工作区 | 只做这些 | 调用预算 |
 |---|---|---|---|---|
 | **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写受版本控制的文件**（`.cache/` 除外，见 §1） | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 非等待 ≤12 次/票（其中派发前取证 ≤6）、等待 ≤3 次/票 |
-| **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者** | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告四段 ≤1200 字 |
+| **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者**（git / 提交 / 门禁；implementer 只在互斥文件集内写） | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告四段 ≤1200 字 |
 | **二级 reviewer/verifier**（L2，只读，默认） | L1 派的 `subagent`，名 = `ticket-<n>/<role>` | 只读 | 双轴审查 / 只读验证，照 [verifier-prompt.md](verifier-prompt.md) 模板 | 步骤序写死，不设上限 |
 | **implementer**（L2，写，必须唯一写者 + 互斥文件集） | 同上；仅当本票有可拆的独立文件集（后端 / 前端、CLI / webui 等）时派 | 写；文件集写进 prompt，且不与 L1 的写作用域重叠 | 按 L1 划定的文件集实现（代码 / 脚本 / 文档），照 [verifier-prompt.md](verifier-prompt.md) §4 模板 | 步骤序写死，不设上限 |
 
 **L2 类别在派发 prompt 第一段声明**：`reviewer/verifier`（只读，默认）与 `implementer`（写）是两类，不声明 = 按只读派；声明 `implementer` 时同一段必须写**唯一写者 + 互斥文件集**，否则退回只读——2026-12-15 波 4 个实现型 L2（#859 后端/前端、#838 CLI/webui）都带这两条，0 冲突。
 
-**调用预算口径（#895）**：2026-12-15 波 13 票实测 Lead 191 次非等待调用 = **11.7 次/票**（bash 102 次里大量是派发前的写作用域取证与 `git log` 快照），旧值 ≤7 次/票与实测长期不符，改为 ≤12；其中派发前取证 ≤6，其余留给派发、收报告、核 AC 与合并态。
+**调用预算口径（#895）**：2026-12-15 波 13 票实测 Lead 191 次调用中非等待 152 次 = **11.7 次/票**（bash 102 次里大量是派发前的写作用域取证与 `git log` 快照），旧值 ≤7 次/票与实测长期不符，改为 ≤12；其中派发前取证 ≤6，其余留给派发、收报告、核 AC 与合并态。
 
-**串行波只有一个写者**：L1 是这条线上唯一改工作区的人。跨票并行的判据（写作用域是否相交）在 [AGENTS.md](../../AGENTS.md) §五，本模式默认串行——串行时**不建 worktree**，L1 直接 `git switch -c <branch>`。
+**串行波只有一个负责人**：L1 是这条线上唯一负责 git / 提交 / 门禁的人；implementer（§1）只在互斥文件集内写，仍由 L1 收口。跨票并行的判据（写作用域是否相交）在 [AGENTS.md](../../AGENTS.md) §五，本模式默认串行——串行时**不建 worktree**，L1 直接 `git switch -c <branch>`。
 
 ### Lead 的硬约束
 
@@ -45,7 +45,7 @@
 ## 2. 派发前 checklist（任一条未定就不派）
 
 1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
-2. **工作区归属检查**：`git branch --show-current` + `git status --porcelain` + `git worktree list` 三条一次跑完——**分支不是 `main`、或 `status` 有输出、或 `worktree list` 里出现本票以外的 worktree** → 主工作区被另一条线占用，**不要在这里 `git switch -c`**，改走 §3「worktree 变体」（一票一 worktree）。别靠记忆或上一轮的状态：本波 #885 实测 22:11 用这三条一次检出占用、22:13 派 #850、23:37 才回主工作区；被占仍留主工作区就是双写，进 worktree 则要提前把 ≈28 min 冷构建预算告诉 L1（§3）。
+2. **工作区归属检查**：`git branch --show-current` + `git status --porcelain` + `git worktree list` 三条一次跑完——**分支不是 `main`、或 `status` 有输出、或 `worktree list` 里出现本票以外的 worktree** → 主工作区被另一条线占用，**不要在这里 `git switch -c`**，改走 §3「worktree 变体」（一票一 worktree）。别靠记忆或上一轮的状态：本波 #885 实测 22:11 用 **1 次 bash** 检出占用（实际命令还带 `git log` / `gh issue view`），22:13 派 #850、23:37 才回主工作区；`git worktree list` 一并跑，是因为另一条线可能只在 worktree 里、前两条命令看不出来。被占仍留主工作区就是双写，进 worktree 则要提前把 ≈28 min 冷构建预算告诉 L1（§3）。
 3. **AC 现取**：条数用 §1「AC 现取，禁复制」那条命令现取；不凭 issue 标题、不凭上一票的记忆。
 4. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。**先列全本票「直接后果」的 docs / 注释**——改了 X 就要一起改引用 X 的 Y（文档、模板、脚本注释都算）：#739 一票为此 **4 次**请示写作用域（976+778+726+1,007B 的往返），其中 **3 次是同一批文档的机械漂移**，本该在派发时一次列完。判据是「本票改了什么 → `git grep -n '<被改的字面串>'` 的全部命中里，哪些必须同票修」，而不是等 L1 遇到再回来问。
    **清单是预判、不是穷举（#806）**：Lead 在派发时不可能知道最小正确落点。本波 #801 第 5 项预判 `apps/ctp/td/*`、实际落 `apps/webui/td_data_controller.cpp`；#802 需补 `docs/components/dztd_ctp.md` 的 ext 键登记——两票 L1 都自行扩围并登记，结果正确。模板已写「清单外可改 + 登记」的例外（§3），Lead 派发时不要用「其它文件一律不碰」把 L1 逼成「要么违规、要么返问」。
@@ -63,7 +63,7 @@
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
 
-你是一条**串行实现线**上当前唯一的写者：同一时刻没有其他 agent 会写这个仓库；但你只改下面「写作用域」列出的路径，不碰其它票的范围。你下面可以再派二级子智能体（`subagent` 工具）——这是本环境的建议做法，重活派给它们。
+你是一条**串行实现线**上当前唯一的负责人与提交者：同一时刻没有其他票的 agent 会写这个仓库；你派出的 implementer 只在你划定的互斥文件集内写，git / 门禁 / 审查 / 提交仍全部由你负责。你只改下面「写作用域」列出的路径，不碰其它票的范围。你下面可以再派二级子智能体（`subagent` 工具）——这是本环境的建议做法，重活派给它们。
 
 ## 用户授权（重要）
 用户已明确授权：**遇到需要拍板的问题，按最佳实践 / 本仓惯例 / 主流方案自行决定**，记录决策依据，不要停下来等用户。真正的硬阻塞（需用户确认改 `apps/ctp/md/`、凭证/网络不可用）才在最终报告里标 BLOCKED。用户还要求：尽量用二级子智能体、最小化你自己的上下文占用。
@@ -115,7 +115,7 @@
 §2 第 2 条检出「被占」时，本票在 **worktree** 里做：模板正文不变，只把下面这段追加进派发 prompt（并覆盖模板「同步与分支」「收尾工作区」两条的路径口径）。**worktree 不是默认形态**——串行波单写者仍在主工作区直接 `git switch -c`（§1）。
 
 ```text
-## worktree 变体（本票唯一写者仍在 worktree 内）
+## worktree 变体（本票所有写者都在 worktree 内）
 - 建：`git worktree add /data/projects/dztrader/.agents/worktrees/<branch> -b <branch> main`
   → `cd /data/projects/dztrader/.agents/worktrees/<branch> && ./scripts/setup.sh`（conan 缓存跨 worktree 共享）
   → 本票门禁含前端时再 `cd apps/webui/frontend && npm ci`（禁止 `ln -s` 指主仓 `node_modules`，AGENTS §五）。
@@ -123,7 +123,7 @@
   该票 gate 墙钟 46.2 min（同类票在主工作区 11.6 / 13.6 min）。纯文档票不付这笔（`preflight --c-only` 无构建面）。
 - 路径：**所有 `write` / `edit` / `apply_patch` 用 worktree 绝对路径**
   （`/data/projects/dztrader/.agents/worktrees/<branch>/...`）——相对路径按**会话工作区（主仓）**解析，#850 的 L1
-  因此把 `SyncSwitch.vue` 写进主工作区（3 次 bash 还原）。`read` / `grep` 与 bash 的 `workdir` 同样指向 worktree，
+  因此把 `SyncSwitch.vue` 写进主工作区（2 次还原 + 1 次改回绝对路径，共 3 次 bash）。`read` / `grep` 与 bash 的 `workdir` 同样指向 worktree，
   否则读到 / 改到主仓；worktree 内不走 `codegraph_explore`（索引按主工作区建，AGENTS 文件头）。
 - git / 门禁 / closeout 全在 worktree 里跑（bash 的 `workdir` 指 worktree）：`./scripts/gate.sh ...`、`./scripts/closeout.sh ...`。
 - handoff 写**主仓**绝对路径：`/data/projects/dztrader/.cache/handoff/$(date +%F)-<n>-close.md`——worktree 的 `.cache/`
@@ -138,7 +138,7 @@
 
 ### spec 母票收口 prompt 模板（Lead / 一次性收口子智能体）
 
-spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只读审计 + 评论 + 勾选 + 关单」，判据与评论模板在 [ticket-closeout.md](ticket-closeout.md) §6「spec 母票收口」（本节不复制它的判据）。派收口子智能体时复制下面整块；**模板内不出现任何 AC 数字**——条数与清单一律现取（写死条数的反例见 §5 第一行）。
+spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只读审计 + 评论 + 勾选 + 关单」，判据与评论模板以 [ticket-closeout.md](ticket-closeout.md) §6「spec 母票收口」为准，下面只是可复制的派发执行要点（§6 要求的可核动作都在里面）。派收口子智能体时复制下面整块；**模板内不出现任何 AC 数字**——条数与清单一律现取（写死条数的反例见 §5 第一行）。
 
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的 **spec 母票收口负责人**，负责 GitHub issue **#<spec>**：`<spec 标题>`。
