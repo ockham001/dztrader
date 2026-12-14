@@ -493,7 +493,8 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
 /// 批次属主判定（契约 §2.12：**字节相等**，不做大小写折叠或别名归一）。
 ///
 /// 无属主批次（`created_by` 为 NULL / 空，即 CLI 或 #838 之前的遗留行）对**任何**用户都
-/// 不是「自己的批次」——NULL 不等于「所有人可用」。空 `operator_name` 同样判非属主。
+/// 不是「自己的批次」——NULL 不等于「所有人可用」。空 `operator_name` 同样判非属主
+/// （防御性分支：controller 的 `authenticated_user()` 恒回退 `unknown`，正常 REST 路径不可达）。
 [[nodiscard]] bool batch_is_owned_by(const ImportBatchRow& batch, std::string_view operator_name) {
     if (batch.created_by.empty() || operator_name.empty()) {
         return false;

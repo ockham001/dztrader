@@ -125,7 +125,7 @@ void run_schema(sqlite3* db) {
             throw std::runtime_error("failed to create instrument import tables: " + err);
         }
         // `CREATE TABLE IF NOT EXISTS` 不会给已存在的旧库加列：批次头的新列（#857 的
-        // skipped_json）由存储层按声明机械迁移，迁移规则只有一份。
+        // skipped_json / #838 的 created_by）由存储层按声明机械迁移，迁移规则只有一份。
         const std::string migration = marketstore::migrate_import_batch_schema(db);
         if (!migration.empty()) {
             throw std::runtime_error(migration);
