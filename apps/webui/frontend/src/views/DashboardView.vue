@@ -38,8 +38,9 @@ import { useTdTradingAccountsStore } from '@/stores/tdTradingAccounts'
 import { useTdAccountsStore } from '@/stores/tdAccounts'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useAuthStore } from '@/stores/auth'
-import { useNotifyStore } from '@/stores/notify'
+import { useNotifyStore, type NotifyItem } from '@/stores/notify'
 import CancelOrderDialog from '@/components/trading/CancelOrderDialog.vue'
+import { notifyMetaText } from '@/composables/notifyMeta'
 import type { TdOrderRow } from '@/types/generated'
 
 const marketSourcesStore = useMarketSourcesStore()
@@ -578,7 +579,6 @@ const strategyList: StrategyRow[] = [
 // 数据源 = useNotifyStore()：REST 历史基线（App.vue 登录后拉一次）+ WS `notify_ui` 增量。
 // 已是 dzweb 折叠后的结果（ADR 0060 决策 4），`count > 1` 时行尾显示 ×N。
 const notifyStore = useNotifyStore()
-const notifyRows = computed(() => notifyStore.recent)
 
 /**
  * 相对时间（「3 分钟前」）——面板空间有限，绝对时间留给「查看全部」抽屉。
@@ -588,6 +588,32 @@ const notifyRows = computed(() => notifyStore.recent)
 function relativeTime(ts: number): string {
   return formatAgeAgo(Math.max(0, Math.floor((Date.now() - ts) / 1000)))
 }
+
+/**
+ * 元信息行：「相对时间 · 账户 · 来源」（#845，父 spec #842「通知的账户身份」）。
+ *
+ * 段的取值与顺序只有 `notifyMetaText` 一份实现，与消息中心抽屉共用（两处只有时间口径不同）。
+ * 账户展示名按 `account_id` 现查——`displayName` 是账户展示名的唯一入口，**不缓存名字副本**；
+ * 镜像未加载时它回落 ID，这是可接受的降级（父 spec Further Notes）。
+ */
+function notifyMsgMeta(msg: NotifyItem): string {
+  return notifyMetaText({
+    time: relativeTime(msg.timestamp),
+    accountId: msg.account_id,
+    accountName: msg.account_id ? tdAccountsStore.displayName(msg.account_id) : undefined,
+    source: msg.source,
+  })
+}
+
+/**
+ * 面板行 = 通知 + 已渲染的元信息行文本。
+ *
+ * 文本在这里算**一次**、正文与 `title` 共用：两处各自调用会在 `Date.now()` 跨秒时让悬停
+ * 内容与被截断的行差一个刻度（`relativeTime` 读当前时间），且每行多算一遍格式化。
+ */
+const notifyRows = computed(() =>
+  notifyStore.recent.map(msg => ({ ...msg, meta: notifyMsgMeta(msg) })),
+)
 
 // === 面板聚合数：一律由行数据计算（issue #200）===
 // 历史版本硬编码 2/3、7/8、2/12、5/5 与展示行互相矛盾；此处改为派生，
@@ -1329,9 +1355,9 @@ onUnmounted(() => {
                   {{ msg.message }}
                   <span v-if="msg.count > 1" class="dashboard-panel__msg-count">×{{ msg.count }}</span>
                 </div>
-                <div class="dashboard-panel__msg-meta">
-                  {{ relativeTime(msg.timestamp) }}<template v-if="msg.source"> · {{ msg.source }}</template>
-                </div>
+                <!-- 元信息行单行不换行、超宽行末省略号（#845）：完整内容靠 title 悬停可读
+                     （父 spec 用户故事 4「账户名很长时能通过悬停看到完整内容」） -->
+                <div class="dashboard-panel__msg-meta" :title="msg.meta">{{ msg.meta }}</div>
               </div>
             </div>
             <!-- 空态：无通知时不显示假数据 -->

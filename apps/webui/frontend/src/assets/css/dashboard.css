@@ -709,9 +709,16 @@
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
+/* 元信息行「相对时间 · 账户 · 来源」（#845）：单行不换行、超宽在行末省略号。
+   纯 CSS 行级截断（父 spec「通知的账户身份」明确不做逐段裁切）：截断点固定在末尾，因此
+   先牺牲来源名、再账户名，最后才牺牲时间。宽度由父级 `.dashboard-panel__msg-body`
+   （`min-width: 0; flex: 1`）约束，否则 nowrap 会把行撑开、省略号不生效。 */
 .dashboard-panel__msg-meta {
   color: var(--text-tertiary);
   font-size: var(--font-size-10);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 面板底栏（策略面板的「合计」行：原内联 padding + body-xs + 三级文字 + 上分割线） */

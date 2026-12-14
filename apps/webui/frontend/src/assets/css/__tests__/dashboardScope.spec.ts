@@ -97,6 +97,33 @@ describe('#347 dashboard.css 作用域护栏', () => {
   })
 })
 
+// #845：消息面板元信息行「相对时间 · 账户 · 来源」必须**单行不换行 + 行末省略号**
+// （父 spec #842「通知的账户身份」：纯 CSS 行级截断，先牺牲来源名、再账户名、最后时间）。
+// jsdom 没有布局引擎，换行 / 截断只能对规则体做文本断言；断言声明（不是像素值）。
+/** 取 `.dashboard-panel__msg-meta` 规则体的声明表（属性 → 值） */
+function msgMetaDeclarations(root: Root): Map<string, string> {
+  const declarations = new Map<string, string>()
+  root.walkRules((rule) => {
+    if (rule.selector.trim() !== '.dashboard-panel__msg-meta') return
+    rule.walkDecls((decl) => { declarations.set(decl.prop, decl.value) })
+  })
+  return declarations
+}
+
+describe('#845 消息面板元信息行（单行不换行 + 行末省略号）', () => {
+  const declarations = msgMetaDeclarations(postcss.parse(SOURCE, { from: DASHBOARD_CSS }))
+
+  it('规则存在（规则被删时下面的声明断言会红，不会恒绿空转）', () => {
+    expect(declarations.size).toBeGreaterThan(0)
+  })
+
+  it('不换行 + 行末省略号（截断点固定在末尾）', () => {
+    expect(declarations.get('white-space')).toBe('nowrap')
+    expect(declarations.get('overflow')).toBe('hidden')
+    expect(declarations.get('text-overflow')).toBe('ellipsis')
+  })
+})
+
 describe('作用域谓词的反向自证（防止恒绿）', () => {
   it('违规样例被判红', () => {
     const root = postcss.parse(`
