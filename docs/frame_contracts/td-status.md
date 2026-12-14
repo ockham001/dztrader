@@ -126,7 +126,7 @@ JSON 示例：
 
 **结算单确认超时不是失败态**（#790）：柜台可能晚于 60 秒看门狗才给出成功响应（2026-12-11 现场实测迟到 75–199 秒）。因此看门狗超时**不转 `SettlementConfirmFailed`**，而是保持 `Confirming` 重发一次；两次尝试均无响应时**继续登录**（`Confirming` → `LoadingInstruments`），同时置 `settlement_unconfirmed = true`（见 2.4）。响应接受判据是**会话代际 + 同一会话交易日**（不再用请求号）：柜台返回的 `CThostFtdcSettlementInfoConfirmField` 没有 `TradingDay` 字段，用其 `ConfirmDate`（确认日期）与会话交易日比对，任一方为空时按可接受处理（避免把唯一一条拒绝响应丢掉）。**交易日不符时目前只记 WARN 并照常接受**——`ConfirmDate` 的语义未经实机确认（夜盘会话交易日与自然日可能不同，严格丢弃会把正常夜盘登录误判成「未确认」）；待实机样本（本票 ⏳ 项）后收紧。真正拒收的只有「会话代际不符」与「已离开等待窗口」两种。只有柜台**明确拒绝**（`OnRspSettlementInfoConfirm` 的 `ErrorID != 0` / 经 `OnRspError` 拒绝 / 发送被拒）才停在 `SettlementConfirmFailed`。
 
-**持仓基准查询失败是失败态**（#790）：合约加载成功之后的登录收尾查询（`ReqQryInvestorPosition`，契约 td-connection「登录链」的「初始查询」段）按 ADR 0049 决策 3 有限重试（3 次、间隔 3 秒）；预算用尽后停在 `PositionQueryFailed`（8/10「持仓查询失败」）、写 `last_error`（码见 2.5）、推 `NOTIFY_UI` 错误通知，不转 `Ready`。失败判据（#790 收紧）：请求发送被拒 / 单次尝试 5 分钟超时 / `OnRspError` 错误响应 / `is_last` 带错误 / **响应缺少错误信息（无 `rsp_info`）** / 未知持仓方向（整轮快照不可信）。**零行不是失败**：`is_last` 无错且带干净 `rsp_info` 时零行 = 成功（空账户合法）；错误落在**非末片**上时置粘滞标记，后续干净分片不得覆盖。
+**持仓基准查询失败是失败态**（#790）：合约加载成功之后的登录收尾查询（`ReqQryInvestorPosition`，契约 td-connection「登录链」的「初始查询」段）按 ADR 0049 决策 3 有限重试（3 次、间隔 3 秒）；预算用尽后停在 `PositionQueryFailed`（8/10「持仓查询失败」）、写 `last_error`（码见 2.5）、推 `NOTIFY_UI` 错误通知，不转 `Ready`。失败判据（#790 收紧，#885 修正）：请求发送被拒 / 单次尝试 5 分钟超时 / `OnRspError` 错误响应 / `is_last` 带错误 / 未知持仓方向（整轮快照不可信）。**响应缺少 `rsp_info` 不是失败**（#885，2026-12-14 实盘样本）：实盘成功持仓查询分片（含末片）`pRspInfo` 为 `nullptr`，只有携带 `rsp_info` 且 `ErrorID != 0` 才是错误分片。**零行不是失败**：`is_last` 无错（`rsp_info` 缺失或 `ErrorID == 0`）时零行 = 成功（空账户合法）；错误落在**非末片**上时置粘滞标记，后续干净分片不得覆盖。
 
 **`LoginFailed` 的失败位置与「是否经过认证」无关**：链走到 `LoggingIn` 就停在同一格（5/10），无认证路径（`auth_code` 为空，`Connected` 直接进登录）与有认证路径的失败态完全一致——失败只回答「在哪一段」，不回答「从哪来」。
 
@@ -222,7 +222,7 @@ JSON 示例：
 | `day_load_failed` | 当日订单/成交基准装载失败 | `LoginFailed` |
 | `login_send_failed` | `ReqUserLogin` 返回非 0（发送被拒：网络 / 未登录 / 流控），非柜台裁决 | `LoginFailed` |
 | `settlement_rejected` | 柜台拒绝结算确认：`OnRspSettlementInfoConfirm` 的 `ErrorID != 0`（缺 `rsp_info` 时 `error_id` = `-1`）、柜台经 `OnRspError` 拒绝（保留 `ErrorID`）或 `ReqSettlementInfoConfirm` 返回非 0（发送被拒，`error_id` = 0） | `SettlementConfirmFailed` |
-| `position_rejected` | 持仓基准查询失败：`ReqQryInvestorPosition` 返回非 0（发送被拒，`error_id` = 0）/ `OnRspError` 错误响应 / `is_last` 带错误 / **响应缺少错误信息**（无 `rsp_info`，`error_id` = `-1`）/ 未知持仓方向（`error_id` = 0） | `PositionQueryFailed` |
+| `position_rejected` | 持仓基准查询失败：`ReqQryInvestorPosition` 返回非 0（发送被拒，`error_id` = 0）/ `OnRspError` 错误响应 / `is_last` 带错误（`rsp_info` 存在且 `ErrorID != 0`）/ 未知持仓方向（`error_id` = 0）。响应缺少 `rsp_info` 表示无错误信息，不是失败（#885） | `PositionQueryFailed` |
 | `position_timeout` | 持仓基准查询单次尝试 5 分钟超时（计入重试预算，预算用尽才进失败态） | `PositionQueryFailed` |
 | `instruments_rejected` | 合约查询三种拒绝来源：`ReqQryInstrument` 返回非 0（发送被拒，`error_id` = 0）/ `OnRspError` 的错误响应 / `is_last` 带错误或未携带合约数据（后两者 `error_id` 为 CTP `ErrorID`，无 `rsp_info` 时 `-1`） | `InstrumentsLoadFailed` |
 | `instruments_timeout` | 合约加载超时（查询发出后未收到最后一批响应，默认 5 分钟） | `InstrumentsLoadFailed` |

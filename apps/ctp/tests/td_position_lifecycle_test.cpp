@@ -412,26 +412,10 @@ protected:
         // 响应会被整条丢弃，断言就退化成恒真**（本文件第一版踩过）。
         f.request_id = 0;
         f.account_id = "acc1";
-        // #790: CTP 真实响应**总是**带 rsp_info；会话新判据把「缺 rsp_info」当失败，
-        // 成功用例必须显式给干净 ErrorID=0（否则整条成功链退化成失败）。缺 rsp_info
-        // 的形态由 position_row_without_rsp_info 显式构造，不靠这里漏填。
-        CThostFtdcRspInfoField ok{};
-        ok.ErrorID = 0;
-        f.rsp_info = ok;
-        return f;
-    }
-
-    /// 一条**缺少 rsp_info** 的持仓查询响应行 (#790): CTP 真实响应总带 rsp_info，
-    /// 缺失 = 柜台/链接异常，会话按失败处置（整轮结果不可信）。仅用于覆盖该判据。
-    static OnRspQryInvestorPositionField position_row_without_rsp_info(
-        const std::string& instrument,
-        int32_t volume,
-        int32_t yd,
-        double cost,
-        bool is_last,
-        char posi_direction = THOST_FTDC_PD_Long,
-        const char* exchange_id = "CFFEX") {
-        auto f = position_row(instrument, volume, yd, cost, is_last, posi_direction, exchange_id);
+        // #885: 2026-12-14 实盘样本确认成功持仓分片（含末片）pRspInfo 为 nullptr；
+        // 默认夹具按真实形态留空，空 rsp_info 不是错误信号。显式带干净
+        // rsp_info(ErrorID=0) 的成功形态由 PositionQueryEmptyPointerFinalChunkWithoutErrorIsSuccess
+        // 单独覆盖。
         f.rsp_info.reset();
         return f;
     }
@@ -1101,43 +1085,25 @@ TEST_F(TdPositionLifecycleTest, ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNo
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0);
 }
 
-TEST_F(TdPositionLifecycleTest, PositionQueryMissingRspInfoOnFinalChunkIsFailure) {
-    // #790 判据一: CTP 真实响应总带 rsp_info; 缺失 = 柜台/链接异常, 按**失败**处置。
-    // 此前「柜台什么也没说」被当成「柜台说没有持仓」—— 两者不可区分, 会把一次失败的
-    // 查询当成空仓写进基准 (ADR 0045 决策 3 最危险形态)。末片 investor_position 为空
-    // 且无 rsp_info: 失败并计入重试预算, 耗尽后进 PositionQueryFailed。
-    session_->advance_login_chain_for_test(TdState::LoadingInstruments);
-    ASSERT_EQ(session_->state(), TdState::LoadingInstruments);
-
-    const int kTotalAttempts = 1 + kPositionQueryMaxRetries;  // 首次 + 3 次重试
-    for (int attempt = 1; attempt <= kTotalAttempts; ++attempt) {
-        // 末片 investor_position 留空 + rsp_info 缺: 唯一能说明结果的字段全无 → 判失败。
-        OnRspQryInvestorPositionField last =
-            position_row_without_rsp_info("", 0, 0, 0.0, /*is_last=*/true);
-        last.investor_position.reset();
-        session_->on_rsp_qry_investor_position(last);
-        EXPECT_EQ(notifications_.size(), attempt < kTotalAttempts ? 0u : 1u)
-            << "notification must be raised exactly once, after the retry budget is exhausted";
-    }
+TEST_F(TdPositionLifecycleTest, PositionQueryNullRspInfoOnFinalChunkIsSuccess) {
+    // #885: 实盘成功持仓查询分片（含末片）pRspInfo 为 nullptr（2026-12-14 现场样本）。
+    // 旧口径把缺 rsp_info 判为失败，导致实盘每次登录都在持仓段进入 PositionQueryFailed。
+    // 空 rsp_info 表示「无错误信息」，不是错误：零行 + 末片 + 无错误 = 成功（空账户合法）。
+    install_settlement_query_success_hook();
+    OnRspQryInvestorPositionField last = position_row("", 0, 0, 0.0, /*is_last=*/true);
+    last.investor_position.reset();
+    ASSERT_FALSE(last.rsp_info.has_value());
+    session_->on_rsp_qry_investor_position(last);
+    complete_settlement_query();
     flush_persist();
 
-    ASSERT_EQ(notifications_.size(), 1u);
-    EXPECT_EQ(notifications_.front().level, DZ_NOTIFY_ERROR);
-    EXPECT_TRUE(notifications_.front().popup);
-    EXPECT_EQ(notifications_.front().message,
-              position_query_failed_message(TdFailureCode::PositionRejected, "柜台未返回错误信息",
-                                            false));
-    EXPECT_EQ(session_->state(), TdState::PositionQueryFailed);
-    EXPECT_EQ(session_->state_machine().status().progress_current, 8);
-    const auto& last_error = session_->state_machine().status().last_error;
-    ASSERT_TRUE(last_error.has_value());
-    EXPECT_EQ(last_error->code, "position_rejected");
-    EXPECT_EQ(last_error->error_id, -1) << "no rsp_info means no counter error id";
-    EXPECT_NE(last_error->message.find("未返回错误信息"), std::string::npos) << last_error->message;
-    EXPECT_TRUE(timer_queue_.empty()) << "no timer may outlive the exhausted retry budget";
-    EXPECT_FALSE(session_->position_query_ok());
+    EXPECT_TRUE(session_->position_query_ok())
+        << "a null rsp_info on the final chunk is not an error";
+    EXPECT_TRUE(timer_queue_.empty()) << "success must not schedule retries";
+    EXPECT_TRUE(notifications_.empty()) << "success must not raise any notification";
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 0)
-        << "an unreadable final chunk must not be applied as an empty snapshot";
+        << "an empty snapshot replaces the day group with the empty set";
 }
 
 TEST_F(TdPositionLifecycleTest, PositionQueryLockoutRejectionSaysAutoRetryStopped) {
@@ -1170,8 +1136,8 @@ TEST_F(TdPositionLifecycleTest, PositionQueryLockoutRejectionSaysAutoRetryStoppe
 }
 
 TEST_F(TdPositionLifecycleTest, PositionQueryEmptyPointerFinalChunkWithoutErrorIsSuccess) {
-    // #790 AC 的反面: 末片 investor_position 为空 + 干净 rsp_info(ErrorID=0) + is_last = **成功**。
-    // 「空指针」不等于失败 —— 判据是错误信息, 不是有没有数据行; 零行空账户合法
+    // 末片 investor_position 为空 + 显式干净 rsp_info(ErrorID=0) + is_last = **成功**；
+    // 与上一条（实盘空 rsp_info 形态）一起钉住两种成功形态。零行空账户合法
     // (ADR 0049 决策 3)。收尾链会附带一笔结算单查询, 用成功钩子收口保持「无通知」强断言
     // (与 ZeroRowSuccessfulQueryIsNotFailureAndSchedulesNoRetry 同一手法)。
     install_settlement_query_success_hook();
@@ -1220,7 +1186,7 @@ TEST_F(TdPositionLifecycleTest, PositionQueryNonFinalErrorIsSticky) {
 
 TEST_F(TdPositionLifecycleTest, PositionQueryOnRspErrorBecomesFailure) {
     // #790 / 契约 td-status §2.5: 柜台经 OnRspError 拒绝持仓查询也归 position_rejected
-    // (与发送被拒 / is_last 带错误 / 缺 rsp_info 同一码)。路由按在途 request id ——
+    // (与发送被拒 / is_last 带错误同一码)。路由按在途 request id ——
     // 用整链驱动出真实在途号, 不写死夹具的请求号起点。
     QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
     session_->set_query_clock([&fake_now]() { return fake_now; });

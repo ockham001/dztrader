@@ -464,9 +464,9 @@ protected:
         p.PosiDirection = posi_direction;
         f.investor_position = p;
         f.is_last = is_last;
-        // #790: 缺 `rsp_info` 现在按查询失败处置（与登录/认证段同口径，契约 td-status §2.5）。
-        // 真实 CTP 响应总带 `rsp_info`（无错时 ErrorID=0），本夹具必须同形，否则成功用例
-        // 会被误判为「柜台什么也没说」。
+        // #885: 实盘成功持仓查询分片（含末片）的 pRspInfo 可为 nullptr；空 rsp_info 按
+        // 无错误处理。本夹具显式给干净 rsp_info(ErrorID=0)，覆盖「响应带干净 rsp_info」
+        // 这一形态（默认空 rsp_info 形态由 td_position_lifecycle_test 夹具覆盖）。
         CThostFtdcRspInfoField rsp{};
         rsp.ErrorID = 0;
         f.rsp_info = rsp;
