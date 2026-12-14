@@ -12,7 +12,8 @@
 #   [2/6] 合并授权：python3 scripts/check_ledger.py --issue <n> --authorization
 #         → auto / manual。无法识别即拒绝（补救：写 `- **合并授权**：auto|manual`）
 #   [3/6] 前置：当前分支必须匹配 `<type>/issue-<n>-<slug>`；工作区必须干净（--dry-run 只提示）；
-#         PR 标题/正文守卫先跑（失败时不 push）；查已有 PR（可重入）
+#         PR 标题/正文守卫先跑（失败时不 push）；标题按**squash 形态**校验（标题 +
+#         ` (#<PR>)` ≤72，见下）；查已有 PR（可重入，复用路径同样校验标题）
 #   [4/6] 验证标记：`--review-axes a,b` → 在最终 HEAD 写标记（脚本统一写，冻结时机一致）；
 #         不给该参数 → 要求双轴标记已在 HEAD（review_marker.py --strict --expect-axis）
 #   [5/6] push：scripts/push-ticket.sh <n> -u origin <branch>（scope + 双轴标记 + md-lock + push）
@@ -30,7 +31,8 @@
 #
 # 可选参数:
 #   --title <text>              PR 标题（默认由 issue 标题派生 `<type>(#<n>): <subject>`；
-#                               无法派生时拒绝并打印候选，要求显式传 --title）
+#                               无法派生时拒绝并打印候选，要求显式传 --title。有效上限
+#                               = 72 − len(" (#<PR>)")：3 位号 = 65、4 位号 = 64，#881）
 #   --pr-body-file <path>       PR 正文（建新 PR 时必填；已有 PR 可省略）
 #   --close-comment-file <path> 关闭评论草稿（只在输出里给出路径，不读内容）
 #   --base <ref>                PR base（默认 main）
@@ -40,16 +42,21 @@
 #   --dry-run                   打印将执行的动作；只跑只读检查，不写标记、不 push、不建 PR、不 arm
 #
 # 可重入：台账/授权/标记每次重查；分支已推且无新 commit → 跳过 push；已有 PR → 复用编号；
-# auto-merge 已 arm → 跳过。失败步骤单独重跑即可（例如台账补齐后重跑本命令）。
+# 复用前按 gh 上的实际标题重做 squash 校验；auto-merge 已 arm → 跳过。失败步骤单独重跑即可。
 #
 # 环境变量: GH（默认 gh；selftest 用假 gh）、PYTHON、GH_REPO（透传给 gh，一般不设）。
 #
 # 退出码: 0=完成（PR 已建/复用；授权 auto 且未 --no-merge 时已 arm）；
-#         1=台账 / 授权 / 验证标记 / PR 守卫拒绝（未 push 或未建 PR）；
+#         1=台账 / 授权 / 验证标记 / PR 守卫 / squash 标题拒绝（未 push 或未建 PR）；
 #         2=参数或环境错误（缺依赖 / 分支不匹配 / 缺 PR 正文 / 脏工作区 / gh 查询失败）；
 #         3=push 被 push-ticket 拒绝（scope / 标记 / md-lock）或 auto-merge 未启用（PR 未创建）；
-#         4=PR 已创建但 arm auto-merge 失败（PR 有效，按提示手动 arm）；
+#         4=PR 已创建但未 arm（arm 失败 / squash 标题超长，PR 有效；按提示补救后重跑）；
 #         其余=子命令原样退出码
+#
+# #881（squash 标题）：GitHub squash 合并把 PR 标题写成 `<标题> (#<PR 号>)`，后缀 7–8 字符
+# 是追加的。只按标题 ≤72 校验会让 PR 侧全绿、合并后 main 红（#837 / #874 两次实测）。
+# 本脚本在 arm **之前**对 compose 后的 subject 再校验一次；新建 PR 时用「预计 PR 号」
+# （已知最大 PR 号 + 1）预检，pr-create.sh 建完 PR 后再用**实际**编号复核一次。
 
 set -uo pipefail
 
@@ -131,6 +138,24 @@ _candidate_pr_title() {
     fi
 }
 
+# 「PR 标题 + GitHub squash 追加的 " (#<PR>)"」≤72（#881）：GitHub squash 合并把 main 的
+# subject 写成 `<PR 标题> (#<PR 号>)`，后缀 7–8 字符是**追加**的。只按标题 ≤72 校验会出现
+# 「PR 侧全绿 / 合并后 main 红」——#837 的 d0a0dc05 75 字符、#874 的 24c442b4 74 字符两次
+# 红在 main 的 subject-length。所以 PR 标题的**有效**上限 = 72 − len(" (#<PR>)")
+# （3 位号 = 65，4 位号 = 64）。超长返回 1，并把可直接复制的缩短标题放进 SQUASH_SUGGESTION；
+# 实际长度 / 上限由 check_commit_subject.py 打到 stderr（与 main CI 同口径）。
+_check_squash_title() { # <title> <pr-number>
+    local title="$1" pr_number="$2" out
+    out="$(mktemp)"
+    if "$PY" "$SUBJECT_CHECK" --squash-pr "$pr_number" --subject "$title" >"$out"; then
+        rm -f "$out"
+        return 0
+    fi
+    SQUASH_SUGGESTION="$(sed -n 's/^squash-title-suggestion: //p' "$out")"
+    rm -f "$out"
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # --selftest：临时 git 仓库 + 假 gh + 转发式假 git（只截获 push）。
 # 覆盖 #617 AC：R4 缺失 / R6 未勾 → 不 push 不 merge；正常顺序 push → PR → auto-merge；
@@ -150,14 +175,20 @@ case "${1:-}/${2:-}" in
             printf "%s\n" "${FAKE_GH_ISSUE_TITLE:-chore: selftest issue}"
         fi
         ;;
-    pr/list) printf "%s\n" "${FAKE_GH_PR_NUMBER:-}" ;;
+    pr/list)
+        case "$*" in
+            *--head*) printf "%s\n" "${FAKE_GH_PR_NUMBER:-}" ;;
+            *) printf "%s\n" "${FAKE_GH_LATEST_PR:-}" ;;
+        esac
+        ;;
     pr/view)
         case "$*" in
             *autoMergeRequest*) printf "%s\n" "${FAKE_GH_PR_ARMED:-false}" ;;
+            *"json title"*) printf "%s\n" "${FAKE_GH_PR_TITLE:-}" ;;
             *) printf "%s\n" "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
         esac
         ;;
-    pr/create) echo "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
+    pr/create) echo "https://example.invalid/pull/${FAKE_GH_CREATED_PR:-${FAKE_GH_PR_NUMBER:-1}}" ;;
     pr/merge)
         if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
         echo "auto-merge armed"
@@ -284,6 +315,9 @@ FAKE_GIT
     SE_ISSUE_JSON="issue-auto.json"
     SE_PR_NUMBER=""
     SE_PR_ARMED="false"
+    SE_PR_TITLE="chore(#999): selftest issue"
+    SE_LATEST_PR=""
+    SE_CREATED_PR=""
     SE_ALLOW_AUTO_MERGE="true"
     SE_FAKE_GH_MERGE_RC=""
     SE_ISSUE_TITLE="" # 空 = 默认 `chore: selftest issue`（旧形态，唯一一直能被正确派生的形态）
@@ -298,8 +332,12 @@ FAKE_GIT
             export GH="$bin/gh"
             export FAKE_GH_ISSUE_JSON="$tmp/$SE_ISSUE_JSON"
             export FAKE_GH_ISSUE_TITLE="${SE_ISSUE_TITLE:-chore: selftest issue}"
-            unset FAKE_GH_PR_NUMBER FAKE_GH_PR_ARMED FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC
+            unset FAKE_GH_PR_NUMBER FAKE_GH_PR_ARMED FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC \
+                FAKE_GH_PR_TITLE FAKE_GH_LATEST_PR FAKE_GH_CREATED_PR
             [ -n "$SE_PR_NUMBER" ] && export FAKE_GH_PR_NUMBER="$SE_PR_NUMBER"
+            export FAKE_GH_PR_TITLE="$SE_PR_TITLE"
+            [ -n "$SE_LATEST_PR" ] && export FAKE_GH_LATEST_PR="$SE_LATEST_PR"
+            [ -n "$SE_CREATED_PR" ] && export FAKE_GH_CREATED_PR="$SE_CREATED_PR"
             [ -n "$SE_PR_ARMED" ] && export FAKE_GH_PR_ARMED="$SE_PR_ARMED"
             [ -n "$SE_ALLOW_AUTO_MERGE" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$SE_ALLOW_AUTO_MERGE"
             [ -n "$SE_FAKE_GH_MERGE_RC" ] && export FAKE_GH_MERGE_RC="$SE_FAKE_GH_MERGE_RC"
@@ -496,6 +534,94 @@ FAKE_GIT
     SE_ALLOW_AUTO_MERGE="true"
     SE_PR_NUMBER=""
     SE_PR_ARMED="false"
+
+    # ---- #881：squash 标题（PR 标题 + GitHub 追加的 " (#<PR>)" ≤72）-------------
+    # 复用已有 PR 的路径此前**完全不校验标题**——67 字符标题在 PR 侧全绿，squash 追加
+    # " (#877)" 后 main 上 74 字符（#874 的 24c442b4 / run 49247865090 实测形态）。
+    local TITLE_67 TITLE_65 TITLE_64 PAD
+    TITLE_67="fix(#874): MSVC hazard lint 覆盖 C4834（EXPECT_THROW 丢弃 nodiscard 返回值）"
+    PAD="$(printf 'x%.0s' $(seq 1 54))"
+    TITLE_65="fix(#881): $PAD"
+    PAD="$(printf 'x%.0s' $(seq 1 53))"
+    TITLE_64="fix(#881): $PAD"
+
+    SE_ISSUE_JSON="issue-auto.json"
+    SE_PR_NUMBER="877"
+    SE_PR_TITLE="$TITLE_67"
+    SE_PR_ARMED="false"
+    _se_write_markers
+    _se_case "复用 PR #877 + 67 字符标题 → squash 74 → 拒绝（不 push 不 arm）" 1 0 0 0 "${PR_ARGS[@]}"
+    if grep -q "74 chars (limit 72)" "$tmp/err" &&
+        grep -q "gh pr edit 877 --title" "$tmp/err"; then
+        echo "selftest ok [复用路径拒绝文案含实际长度/上限/缩短标题]"
+    else
+        echo "selftest FAIL [复用路径拒绝文案缺长度/上限/缩短标题]: $(tail -5 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    # --dry-run 也必须打印「会拒绝」的结论，且不得再打印 gh pr merge 计划
+    _se_write_markers
+    _se_case "--dry-run + 复用 PR 超长标题 → 拒绝且不打印 arm 计划" 1 0 0 0 --dry-run "${PR_ARGS[@]}"
+    if grep -q "gh pr merge" "$tmp/out"; then
+        echo "selftest FAIL [--dry-run 超长标题不得打印 gh pr merge 计划]" >&2
+        fails=$((fails + 1))
+    else
+        echo "selftest ok [--dry-run 超长标题不打印 arm 计划]"
+    fi
+    # 65 + 7 = 72 恰好通过：有效上限内的标题不得被误杀
+    SE_PR_TITLE="$TITLE_65"
+    _se_write_markers
+    _se_case "复用 PR #877 + 65 字符标题 → squash 72 → 复用并 arm" 0 1 0 1 "${PR_ARGS[@]}"
+    # 新建 PR 路径：--title 显式覆盖时用「预计 PR 号」预检。PR 号建 PR 前未知，预测规则是
+    # 「已知最大 PR 号 + 1」，无任何 PR 时退回「本票号 + 1」（= #1000，4 位号 → 后缀 8）。
+    SE_PR_NUMBER=""
+    SE_PR_TITLE=""
+    SE_LATEST_PR=""
+    _se_write_markers
+    _se_case "新建 PR + --title 67 字符（无已有 PR，预计 #1000）→ 拒绝且不 push" 1 0 0 0 \
+        --title "$TITLE_67" "${PR_ARGS[@]}"
+    if grep -q "#1000" "$tmp/err" && grep -q -- "--title \"" "$tmp/err"; then
+        echo "selftest ok [新建 PR 路径按预计 PR 号打印有效上限与缩短标题]"
+    else
+        echo "selftest FAIL [新建 PR 路径未按预计 PR 号给出上限/缩短标题]: $(tail -5 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    # 有更大的已有 PR 时，预测号跟着往上走（#1002 → 预计 #1003，仍是 4 位）
+    SE_LATEST_PR="1002"
+    _se_write_markers
+    _se_case "新建 PR + --title 64 字符（预计 #1003）→ squash 72 → 通过" 0 1 1 1 \
+        --title "$TITLE_64" "${PR_ARGS[@]}"
+    _se_write_markers
+    _se_case "新建 PR + --title 65 字符（预计 #1003）→ squash 73 → 拒绝且不 push" 1 0 0 0 \
+        --title "$TITLE_65" "${PR_ARGS[@]}"
+    # 非长度违规（前缀 / closing keyword）同样拒绝，但文案不得假设「超长」——没有可复制的
+    # 缩短标题时不能打印占位符（#881 审查 finding：checker 同时承载 prefix 等规则）。
+    SE_LATEST_PR=""
+    _se_write_markers
+    _se_case "新建 PR + --title 前缀不合法 → 拒绝且文案不假设超长" 1 0 0 0 \
+        --title "wip(#999): x" "${PR_ARGS[@]}"
+    if grep -q "commit-subject/prefix" "$tmp/err" &&
+        ! grep -q "缩短后的标题：<" "$tmp/err"; then
+        echo "selftest ok [非长度违规的补救文案不假设超长]"
+    else
+        echo "selftest FAIL [非长度违规仍打印超长占位符]" >&2
+        fails=$((fails + 1))
+    fi
+    # 防御性映射：预计编号位数 < 实际编号位数（预估 #1000、实际 #10000）时 pr-create 会用
+    # 实际编号拒绝，closeout 必须映射成 exit 4 并给「改标题后重跑」的补救（不能静默当成功）。
+    SE_CREATED_PR="10000"
+    _se_write_markers
+    _se_case "预计 #1000 实际 #10000 → pr-create exit 5 → closeout exit 4" 4 1 1 0 \
+        --title "$TITLE_64" "${PR_ARGS[@]}"
+    if grep -q "gh pr edit 10000 --title" "$tmp/err" &&
+        grep -q "复用 PR 路径会重新校验后 arm" "$tmp/err"; then
+        echo "selftest ok [pr-create exit 5 映射为可补救的 exit 4]"
+    else
+        echo "selftest FAIL [pr-create exit 5 的 closeout 映射文案不完整]: $(tail -5 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    SE_CREATED_PR=""
+    SE_LATEST_PR=""
+    SE_PR_TITLE="chore(#999): selftest issue"
 
     # ---- --review-axes：脚本在最终 HEAD 统一写标记（AC）-----------------------
     SE_ISSUE_JSON="issue-auto.json"
@@ -724,6 +850,34 @@ EXISTING_PR="$("$GH_BIN" pr list --head "$BRANCH" --state open --json number --j
 if [ -n "$EXISTING_PR" ]; then
     echo "closeout: reusing existing PR #$EXISTING_PR for $BRANCH (creation skipped)"
     PR_NUMBER="$EXISTING_PR"
+    # #881：复用路径此前**完全不校验标题**。读实际 PR 标题，按「标题 + " (#<n>)"」在 arm 前
+    # 校验——否则 auto-merge 会把超限 subject 送上 main（PR 侧永远看不到这个失败面）。
+    ACTUAL_PR_TITLE="$("$GH_BIN" pr view "$EXISTING_PR" --json title --jq .title 2>/dev/null || true)"
+    [ -n "$ACTUAL_PR_TITLE" ] ||
+        die "cannot read the title of existing PR #$EXISTING_PR via gh (needed for the squash title check)"
+    if ! _check_squash_title "$ACTUAL_PR_TITLE" "$EXISTING_PR"; then
+        # 失败可能是长度，也可能是前缀 / closing keyword（同一个 checker 面）——文案按实际
+        # 违规给：只有长度违规才有可复制的缩短标题。
+        squash_refuse=(
+            "PR #$EXISTING_PR 的标题未通过 squash 形态校验：$ACTUAL_PR_TITLE"
+            "PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。"
+        )
+        if [ -n "$SQUASH_SUGGESTION" ]; then
+            squash_refuse+=(
+                "缩短后的标题：$SQUASH_SUGGESTION"
+                "改标题后重跑：gh pr edit $EXISTING_PR --title \"$SQUASH_SUGGESTION\""
+            )
+        else
+            squash_refuse+=("按上面的 commit-subject/<rule> 修正标题（前缀形态 / 无 closing keyword 等）后重跑。")
+        fi
+        # 此前已 arm 的历史 PR 不会因为这次拒绝就停下：如实报告并给撤回命令。
+        ARMED_NOW="$("$GH_BIN" pr view "$EXISTING_PR" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || true)"
+        case "$ARMED_NOW" in
+            true) squash_refuse+=("该 PR 已被 arm auto-merge：先撤回（gh pr merge $EXISTING_PR --disable-auto），否则仍可能自动合并出超长 subject。") ;;
+            *) squash_refuse+=("本次未 arm auto-merge（复用路径的 arm 在第 6 步）；nothing was pushed, no PR was created") ;;
+        esac
+        refuse "step 3/6 (squash title of existing PR #$EXISTING_PR)" "${squash_refuse[@]}"
+    fi
 else
     [ -n "$PR_BODY_FILE" ] || die "missing --pr-body-file (no open PR exists for $BRANCH yet)"
     [ -f "$PR_BODY_FILE" ] || die "PR body file not found: $PR_BODY_FILE"
@@ -742,12 +896,32 @@ else
         }
         PR_TITLE="$DERIVED_PR_TITLE"
     fi
+    # #881：PR 号在创建前未知，用「当前最大 PR 号 + 1」预测后缀长度做预检（预测量是下限：
+    # 后续真正判定由 pr-create.sh 建完 PR 后用实际编号再做一次）。这样超长标题在建 PR
+    # 与 push **之前**就被拒，而不是等 auto-merge 把红 subject 送进 main 后才发现。
+    PREDICTED_PR="$("$GH_BIN" pr list --state all --limit 1 --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+    case "$PREDICTED_PR" in ''|*[!0-9]*) PREDICTED_PR=0 ;; esac
+    [ "$PREDICTED_PR" -gt "$ISSUE" ] || PREDICTED_PR="$ISSUE"
+    PREDICTED_PR=$((PREDICTED_PR + 1))
     # PR 守卫前移：标题 / 正文不合规时**不 push**（避免推了一半再失败，也避免 CI 白跑）。
-    "$PY" "$SUBJECT_CHECK" --subject "$PR_TITLE" ||
-        refuse "step 3/6 (PR title guard)" \
-            "PR 标题不合规：$PR_TITLE" \
-            "用 --title '<type>(#<n>): <subject>' 指定（≤72 字符、无 closing keyword）。" \
-            "nothing was pushed, no PR was created"
+    # 标题用 squash 形态校验（compose 后的 subject 才是 main 上真实存在的那一条），
+    # 失败文案给出实际长度、上限与可直接复制的缩短标题。
+    if ! _check_squash_title "$PR_TITLE" "$PREDICTED_PR"; then
+        squash_refuse=(
+            "PR 标题未通过 squash 形态校验：$PR_TITLE"
+            "预计 PR 号 #$PREDICTED_PR；PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。"
+        )
+        if [ -n "$SQUASH_SUGGESTION" ]; then
+            squash_refuse+=(
+                "缩短后的标题：$SQUASH_SUGGESTION"
+                "改为：--title \"$SQUASH_SUGGESTION\" 后重跑"
+            )
+        else
+            squash_refuse+=("按上面的 commit-subject/<rule> 修正标题（前缀形态 / 无 closing keyword 等）后重跑。")
+        fi
+        squash_refuse+=("nothing was pushed, no PR was created")
+        refuse "step 3/6 (squash title)" "${squash_refuse[@]}"
+    fi
     "$PY" "$SUBJECT_CHECK" --pr-body-file "$PR_BODY_FILE" ||
         refuse "step 3/6 (PR body guard)" \
             "PR 正文含 GitHub auto-close 形态（Closes #N 等），会被 GitHub 吞掉关闭评论。" \
@@ -851,6 +1025,14 @@ if [ -z "$EXISTING_PR" ]; then
             4)
                 echo "closeout: PR #${PR_NUMBER:-?} 已创建，但 arm auto-merge 失败（PR 本身有效）" >&2
                 echo "closeout:   修完上面的错误后手动 arm：gh pr merge ${PR_NUMBER:-<pr>} --auto --squash" >&2
+                exit 4
+                ;;
+            5)
+                # #881：PR 已创建，但「标题 + ' (#<PR>)'」超过 72 字符，pr-create 刻意不 arm。
+                # 补救是改标题后**重跑本命令**（复用 PR 路径会用实际编号重新校验再 arm）。
+                echo "closeout: PR #${PR_NUMBER:-?} 已创建，但 squash 标题超 72 字符，auto-merge 未 arm" >&2
+                echo "closeout:   按上面打印的缩短标题改 PR 标题（gh pr edit ${PR_NUMBER:-<pr>} --title \"...\"），" >&2
+                echo "closeout:   再重跑 ./scripts/closeout.sh $ISSUE——复用 PR 路径会重新校验后 arm" >&2
                 exit 4
                 ;;
             *)

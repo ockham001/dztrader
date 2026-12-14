@@ -30,11 +30,15 @@
 #   5) 任一守卫失败 → exit 1 且**不调用 gh pr create**（--selftest 覆盖）；auto-merge 未启用
 #      → exit 3（**PR 未创建**；按提示开设置后重跑）；PR 已创建但 arm 失败 → exit 4
 #      （按提示手动 `gh pr merge <pr> --auto --squash`，PR 本身有效）。
+#   6) #881：PR 建完后用**实际 PR 编号**再校验一次 `标题 + " (#<PR>)"` ≤72（GitHub squash
+#      会追加这个后缀，PR 侧只校验标题时会出现「PR 绿 / 合并后 main 红」）。超长 →
+#      **不 arm**、exit 5，并打印实际长度 / 上限 / 可直接复制的缩短标题。
 #
 # 退出码: 0=PR 已创建（需要时已 arm auto-merge）; 1=守卫失败 / 授权无法识别;
 #         2=参数/环境错误（含缺 gh / 缺校验脚本 / --auto-merge 缺 --issue）;
 #         3=auto-merge 未启用（仓库设置 allow_auto_merge=false，PR 未创建）;
 #         4=PR 已创建但 arm auto-merge 失败（PR 有效，按提示手动 arm）;
+#         5=PR 已创建但 squash 后 subject 超 72 字符（不 arm；改标题后 arm，#881）;
 #         其余=gh pr create 的原样退出码
 #
 # 环境变量: GH（默认 gh，与 wait-ci.sh 一致；selftest 用假 gh）。
@@ -92,7 +96,7 @@ case "${1:-}/${2:-}" in
         if [ -n "${FAKE_GH_API_RC:-}" ]; then exit "$FAKE_GH_API_RC"; fi
         printf "%s\n" "${FAKE_GH_ALLOW_AUTO_MERGE:-true}"
         ;;
-    pr/create) echo "https://example.invalid/pull/1" ;;
+    pr/create) echo "https://example.invalid/pull/${FAKE_GH_CREATED_PR:-1}" ;;
     pr/merge)
         if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
         echo "auto-merge armed"
@@ -111,9 +115,11 @@ selftest_run() {
         export PATH="$SELFTEST_TMP/bin:$PATH"
         export GH="$SELFTEST_TMP/bin/gh"
         export FAKE_GH_ARGS="$SELFTEST_TMP/calls"
-        unset FAKE_GH_ISSUE_JSON FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC
+        unset FAKE_GH_ISSUE_JSON FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC FAKE_GH_CREATED_PR
         [ -n "$issue_json" ] && export FAKE_GH_ISSUE_JSON="$SELFTEST_TMP/$issue_json"
         [ -n "$allow" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$allow"
+        [ -n "${SELFTEST_FAKE_GH_CREATED_PR:-}" ] &&
+            export FAKE_GH_CREATED_PR="$SELFTEST_FAKE_GH_CREATED_PR"
         [ -n "${SELFTEST_FAKE_GH_RC:-}" ] && export FAKE_GH_RC="$SELFTEST_FAKE_GH_RC"
         [ -n "${SELFTEST_FAKE_GH_MERGE_RC:-}" ] && export FAKE_GH_MERGE_RC="$SELFTEST_FAKE_GH_MERGE_RC"
         [ -n "${SELFTEST_FAKE_GH_API_RC:-}" ] && export FAKE_GH_API_RC="$SELFTEST_FAKE_GH_API_RC"
@@ -132,7 +138,9 @@ selftest_case() {
     selftest_run "${SELFTEST_ISSUE_JSON:-}" "${SELFTEST_ALLOW_AUTO_MERGE:-}" "$@"
     SELFTEST_LAST_RC=$?
     local called=0
-    if [ -n "$pattern" ] && selftest_calls | grep -q -- "$pattern"; then
+    # 精确整行匹配：`grep -q -- merge` 会被 argv 里的 `--auto-merge` 命中，让
+    # 「建 PR 后是否真的 arm」的断言恒真（#881 审查 finding）。
+    if [ -n "$pattern" ] && selftest_calls | grep -qx -- "$pattern"; then
         called=1
     fi
     if [ "$SELFTEST_LAST_RC" -ne "$want_rc" ] || { [ -n "$pattern" ] && [ "$called" -ne "$want_call" ]; }; then
@@ -272,6 +280,62 @@ run_selftest() {
     SELFTEST_ALLOW_AUTO_MERGE=""
     selftest_case "--auto-merge 缺 --issue → 参数错误" 2 "create" 0 \
         --title "$TITLE_OK" --body-file "$SELFTEST_TMP/good-body.md" --auto-merge
+
+    # ---- #881：squash 标题（标题 + GitHub 追加的 " (#<PR>)" ≤72）----------------
+    # PR 侧只看标题（67 ≤72 全绿），但 GitHub squash 会追加 " (#877)" 7 字符 → main 上
+    # 74 字符，红在 subject-length（#874 的 24c442b4 / run 49247865090 实测形态）。
+    local TITLE_67 TITLE_65 TITLE_64 PAD
+    TITLE_67="fix(#874): MSVC hazard lint 覆盖 C4834（EXPECT_THROW 丢弃 nodiscard 返回值）"
+    PAD="$(printf 'x%.0s' $(seq 1 54))"
+    TITLE_65="fix(#881): $PAD"
+    PAD="$(printf 'x%.0s' $(seq 1 53))"
+    TITLE_64="fix(#881): $PAD"
+
+    SELFTEST_ISSUE_JSON="issue-auto.json"
+    SELFTEST_ALLOW_AUTO_MERGE="true"
+    SELFTEST_FAKE_GH_CREATED_PR="877"
+    selftest_case "67 字符标题 + PR #877 → squash 74 → 拒绝且不 arm" 5 "create" 1 \
+        --title "$TITLE_67" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    if selftest_calls | grep -qx -- "merge"; then
+        echo "selftest FAIL [squash 超长不得 arm]" >&2
+        fails=$((fails + 1))
+    else
+        echo "selftest ok [squash 超长不 arm]"
+    fi
+    # 错误文案必须含实际长度 / 上限 / 可直接复制的缩短标题（AC）
+    if grep -q "74 chars (limit 72)" "$SELFTEST_TMP/err" &&
+        grep -q "keep the PR title within 65 chars" "$SELFTEST_TMP/err" &&
+        grep -q "gh pr edit 877 --title" "$SELFTEST_TMP/err"; then
+        echo "selftest ok [squash 拒绝文案含长度/上限/缩短标题]"
+    else
+        echo "selftest FAIL [squash 拒绝文案缺长度/上限/缩短标题]: $(tail -5 "$SELFTEST_TMP/err")" >&2
+        fails=$((fails + 1))
+    fi
+    # 65 + 7 = 72 恰好通过：不误杀有效上限内的标题
+    selftest_case "65 字符标题 + PR #877 → squash 72 → 通过并 arm" 0 "merge" 1 \
+        --title "$TITLE_65" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    # 4 位 PR 号后缀 8 字符：64 通过、65 拒绝——证明上限是算出来的，不是硬编码 65
+    SELFTEST_FAKE_GH_CREATED_PR="1000"
+    selftest_case "64 字符标题 + PR #1000 → squash 72 → 通过" 0 "merge" 1 \
+        --title "$TITLE_64" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    selftest_case "65 字符标题 + PR #1000 → squash 73 → 拒绝" 5 "create" 1 \
+        --title "$TITLE_65" --body-file "$SELFTEST_TMP/good-body.md" --issue 617 \
+        --auto-merge --base main --head "$HEAD_OK"
+    if selftest_calls | grep -qx -- "merge"; then
+        echo "selftest FAIL [squash 超长（4 位号）不得 arm]" >&2
+        fails=$((fails + 1))
+    else
+        echo "selftest ok [squash 超长（4 位号）不 arm]"
+    fi
+    # 不带 --auto-merge 也同样拒绝：PR 终究会以 squash 落 main，不 arm 不是豁免理由
+    SELFTEST_FAKE_GH_CREATED_PR="877"
+    selftest_case "67 字符标题（未 auto-merge）→ 仍拒绝" 5 "create" 1 \
+        --title "$TITLE_67" --body-file "$SELFTEST_TMP/good-body.md" \
+        --base main --head "$HEAD_OK"
+    SELFTEST_FAKE_GH_CREATED_PR=""
 
     if [ "$fails" -ne 0 ]; then
         echo "selftest FAILED: $fails case(s)" >&2
@@ -421,14 +485,36 @@ if [ "$create_rc" -ne 0 ]; then
 fi
 printf '%s\n' "$create_out"
 
+# #881：PR 编号只有建完才知道，而 GitHub squash 合并会在标题后追加 " (#<n>)"。用**实际编号**
+# 校验 compose 后的 subject（与 R2 同口径 ≤72）：超长就不 arm——否则 auto-merge 会把超限
+# subject 送上 main（#837 的 d0a0dc05 75 字符、#874 的 24c442b4 74 字符两次 main 红，PR 侧全绿）。
+pr_number="$(printf '%s\n' "$create_out" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | tail -n 1)"
+if [ -z "$pr_number" ]; then
+    echo "error: cannot parse the PR number from gh pr create output; cannot verify the squash title" >&2
+    echo "       (the PR itself was created; check it with: gh pr view --json number,title)" >&2
+    exit 2
+fi
+squash_out="$(mktemp)"
+if ! "$PY" "$SUBJECT_CHECK" --squash-pr "$pr_number" --subject "$TITLE" >"$squash_out"; then
+    squash_suggestion="$(sed -n 's/^squash-title-suggestion: //p' "$squash_out")"
+    rm -f "$squash_out"
+    echo "error: PR #$pr_number was created, but squash-merging it would put a >72-char subject" >&2
+    echo "       on main (GitHub appends ' (#$pr_number)' to the PR title; see the lengths above)" >&2
+    if [ -n "$squash_suggestion" ]; then
+        echo "       shortened title: $squash_suggestion" >&2
+        echo "       fix it: gh pr edit $pr_number --title \"$squash_suggestion\"" >&2
+    fi
+    if [ "$AUTO_MERGE" -eq 1 ] && [ "$MERGE_AUTHORIZATION" = "auto" ]; then
+        echo "       auto-merge NOT armed; after fixing the title: gh pr merge $pr_number --auto --squash" >&2
+    else
+        echo "       fix the title before merging this PR" >&2
+    fi
+    exit 5
+fi
+rm -f "$squash_out"
+
 # arm auto-merge（仅 auto 授权；manual 授权在上面已明确跳过）
 if [ "$AUTO_MERGE" -eq 1 ] && [ "$MERGE_AUTHORIZATION" = "auto" ]; then
-    pr_number="$(printf '%s\n' "$create_out" | sed -n 's#.*/pull/\([0-9][0-9]*\).*#\1#p' | tail -n 1)"
-    if [ -z "$pr_number" ]; then
-        echo "error: cannot parse the PR number from gh pr create output; arm manually:" >&2
-        echo "       gh pr merge <pr-number> --auto --squash" >&2
-        exit 1
-    fi
     if ! "$GH_BIN" pr merge "$pr_number" --auto --squash; then
         echo "error: failed to arm auto-merge on PR #$pr_number (the PR itself is created and valid)" >&2
         echo "       fix the error above, then run: gh pr merge $pr_number --auto --squash" >&2
