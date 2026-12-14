@@ -38,9 +38,10 @@
  *   删暂存行 + 置状态在**同一事务**里完成，崩溃不会留下「行删了、状态没改」的中间态；
  * - {@link list_batches_updated_before}：gc 的过期候选枚举。
  *
- * **批次头列**（11 列；`apps/webui/tests/trading_sessions_init_test.cpp` 钉总数）：summary /
+ * **批次头列**（12 列；`apps/webui/tests/trading_sessions_init_test.cpp` 钉总数）：summary /
  * failure / committed_at 落在既有列上；`skipped_json` 是 #857 追加的映射期跳过统计承载列
- * （可空，无跳过 = NULL），旧库由 `migrate_import_batch_schema()` 补列。
+ * （可空，无跳过 = NULL）；`created_by` 是 #838 追加的批次属主列（可空，CLI 直接创建 /
+ * 遗留批次 = NULL）。后两列对旧库都由 `migrate_import_batch_schema()` 机械补列。
  */
 #ifndef DZTRADER_DP_GM_STAGING_STORE_H_
 #define DZTRADER_DP_GM_STAGING_STORE_H_

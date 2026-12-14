@@ -10,15 +10,16 @@
  * - `GET  /api/data-import/providers`（**仅 admin**）：提供商目录 + 当前配置（凭据脱敏）；
  * - `PUT  /api/data-import/providers/{provider}`（**仅 admin**）：写配置（字段级 merge）；
  * - `POST /api/data-import/batches`（**仅 admin**）：创建批次并触发取数 → 202；
- * - `GET  /api/data-import/batches`（已认证）：最近批次列表；
- * - `GET  /api/data-import/batches/{id}`（已认证）：批次详情，`ready` 时附预览；
- * - `POST /api/data-import/batches/{id}/commit`（**仅 admin**）：提交暂存；
- * - `POST /api/data-import/batches/{id}/cancel`（**仅 admin**）：取消（只删暂存）。
+ * - `GET  /api/data-import/batches`（已认证，**仅本人批次**）：最近批次列表；
+ * - `GET  /api/data-import/batches/{id}`（已认证，**仅属主**）：批次详情，`ready` 时附预览；
+ * - `POST /api/data-import/batches/{id}/commit`（**仅 admin + 属主**）：提交暂存；
+ * - `POST /api/data-import/batches/{id}/cancel`（**仅 admin + 属主**）：取消（只删暂存）。
  *
  * 权限：沿用既有「全局统一鉴权（JWT pre-handling advice）+ handler 内判 admin」模式，
- * 不另起一套鉴权。批次读端点不判权限（认证由 advice 层保证）；写端点与**配置读端点**
- * 在 handler 内判 admin（配置读返回凭据的脱敏投影，契约 §2.12 明确仅 admin），
- * 非 admin → 403 `{"error":"admin required","code":"admin_required"}`。
+ * 不另起一套鉴权。批次读端点不判 admin（认证由 advice 层保证），但**属主边界在服务内**
+ * （#838：列表只回本人批次、详情 / 提交 / 取消非属主一律 403 `batch_not_owned`）；写端点
+ * 与**配置读端点**在 handler 内判 admin（配置读返回凭据的脱敏投影，契约 §2.12 明确仅
+ * admin），非 admin → 403 `{"error":"admin required","code":"admin_required"}`。
  *
  * 线程：handler 只做参数转交与响应映射；业务（含子进程与配置文件落盘）在
  * {@link DataImportService} 内编排，spawn 的结果经完成回调回到本线程后再回 HTTP（不在

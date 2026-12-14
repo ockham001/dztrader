@@ -215,8 +215,10 @@ protected:
     [[nodiscard]] ImportCreateBatchOutcome create_batch_ok(
         std::string_view provider = "gm",
         std::string_view mode = "fill_gaps",
-        const nlohmann::json& request = latest_request()) const {
-        ImportCreateBatchOutcome outcome = make_store().create_batch(provider, mode, request);
+        const nlohmann::json& request = latest_request(),
+        std::string_view created_by = "admin") const {
+        ImportCreateBatchOutcome outcome =
+            make_store().create_batch(provider, mode, request, created_by);
         EXPECT_EQ(outcome.status, ImportStoreStatus::Ok) << outcome.error;
         EXPECT_GT(outcome.batch_id, 0);
         return outcome;
@@ -236,7 +238,8 @@ protected:
 
 TEST_F(DataImportStoreTest, CreateThenLoad) {
     const nlohmann::json request = latest_request();
-    const ImportCreateBatchOutcome created = make_store().create_batch("gm", "fill_gaps", request);
+    const ImportCreateBatchOutcome created =
+        make_store().create_batch("gm", "fill_gaps", request, "admin");
     ASSERT_EQ(created.status, ImportStoreStatus::Ok) << created.error;
     ASSERT_GT(created.batch_id, 0);
     ASSERT_TRUE(is_utc_iso8601(created.created_at)) << created.created_at;
@@ -268,6 +271,8 @@ TEST_F(DataImportStoreTest, CreateThenLoad) {
     EXPECT_TRUE(row.summary_json.empty());
     EXPECT_TRUE(row.failure_json.empty());
     EXPECT_TRUE(row.committed_at.empty());
+    // #838：创建者 = 传入的属主（JWT 主体原样落库）。
+    EXPECT_EQ(row.created_by, "admin");
 
     // oracle：库里确实只有这一行、且状态列是契约词表里的 fetching（不是实现自报）。
     RawPlatformDb oracle(db_path_);
@@ -299,7 +304,7 @@ TEST_F(DataImportStoreTest, MissingDatabaseIsNotFoundAndNotCreated) {
     const DataImportStore store([&missing_path]() { return missing_path.string(); },
                                 kImportStoreBusyTimeoutMs);
     const ImportCreateBatchOutcome outcome =
-        store.create_batch("gm", "fill_gaps", latest_request());
+        store.create_batch("gm", "fill_gaps", latest_request(), "admin");
     EXPECT_EQ(outcome.status, ImportStoreStatus::NotFound);
     EXPECT_EQ(std::string(import_store_reason(outcome.status)), "not_found");
     EXPECT_FALSE(outcome.error.empty());
@@ -310,7 +315,7 @@ TEST_F(DataImportStoreTest, MissingDatabaseIsNotFoundAndNotCreated) {
     const DataImportStore empty_path_store([]() { return std::string{}; },
                                            kImportStoreBusyTimeoutMs);
     const ImportCreateBatchOutcome empty_path =
-        empty_path_store.create_batch("gm", "fill_gaps", latest_request());
+        empty_path_store.create_batch("gm", "fill_gaps", latest_request(), "admin");
     EXPECT_EQ(empty_path.status, ImportStoreStatus::NotFound);
     EXPECT_EQ(std::string(import_store_reason(empty_path.status)), "not_found");
 }
@@ -333,7 +338,7 @@ TEST_F(DataImportStoreTest, ListNewestFirstAndLimit) {
         ids.push_back(create_batch_ok().batch_id);
     }
 
-    const ImportListBatchesOutcome listed_two = make_store().list_batches(2);
+    const ImportListBatchesOutcome listed_two = make_store().list_batches(2, "admin");
     ASSERT_EQ(listed_two.status, ImportStoreStatus::Ok) << listed_two.error;
     ASSERT_EQ(listed_two.batches.size(), 2U);
     // 正好是最新两个，且严格降序（契约 §2.12.3：按 batch_id 倒序）。
@@ -341,7 +346,7 @@ TEST_F(DataImportStoreTest, ListNewestFirstAndLimit) {
     EXPECT_EQ(listed_two.batches[1].batch_id, ids[1]);
     EXPECT_GT(listed_two.batches[0].batch_id, listed_two.batches[1].batch_id);
 
-    const ImportListBatchesOutcome listed_all = make_store().list_batches(100);
+    const ImportListBatchesOutcome listed_all = make_store().list_batches(100, "admin");
     ASSERT_EQ(listed_all.status, ImportStoreStatus::Ok) << listed_all.error;
     ASSERT_EQ(listed_all.batches.size(), 3U);
     for (std::size_t i = 0; i + 1 < listed_all.batches.size(); ++i) {
@@ -495,9 +500,9 @@ TEST_F(DataImportStoreTest, StagingTableMismatchIsSchemaMismatch) {
     ASSERT_TRUE(oracle.exec("DROP TABLE data_import_staging").empty());
 
     const std::vector<ImportStoreStatus> statuses = {
-        make_store().create_batch("gm", "fill_gaps", latest_request()).status,
+        make_store().create_batch("gm", "fill_gaps", latest_request(), "admin").status,
         make_store().load_batch(created.batch_id).status,
-        make_store().list_batches(10).status,
+        make_store().list_batches(10, "admin").status,
         make_store().mark_failed(created.batch_id, nlohmann::json::object()).status,
         make_store().load_staging_rows(created.batch_id).status,
     };
@@ -522,12 +527,12 @@ TEST_F(DataImportStoreTest, MissingBatchTableIsSchemaMismatch) {
     EXPECT_FALSE(loaded.batch.has_value());
     EXPECT_FALSE(loaded.error.empty());
 
-    const ImportListBatchesOutcome listed = make_store().list_batches(10);
+    const ImportListBatchesOutcome listed = make_store().list_batches(10, "admin");
     EXPECT_EQ(listed.status, ImportStoreStatus::SchemaMismatch);
     EXPECT_TRUE(listed.batches.empty());
 
     const ImportCreateBatchOutcome created =
-        make_store().create_batch("gm", "fill_gaps", latest_request());
+        make_store().create_batch("gm", "fill_gaps", latest_request(), "admin");
     EXPECT_EQ(created.status, ImportStoreStatus::SchemaMismatch);
     EXPECT_EQ(created.batch_id, 0);
 }
@@ -542,7 +547,8 @@ TEST_F(DataImportStoreTest, BusyWriteLockIsBusyAndRecovers) {
     ASSERT_TRUE(lock_holder.exec("BEGIN IMMEDIATE").empty());
 
     const ImportCreateBatchOutcome busy_outcome =
-        make_store(/*busy_timeout_ms=*/1).create_batch("gm", "fill_gaps", latest_request());
+        make_store(/*busy_timeout_ms=*/1)
+            .create_batch("gm", "fill_gaps", latest_request(), "admin");
     EXPECT_EQ(busy_outcome.status, ImportStoreStatus::Busy);
     EXPECT_EQ(std::string(import_store_reason(busy_outcome.status)), "busy");
     EXPECT_FALSE(busy_outcome.error.empty());
@@ -604,7 +610,7 @@ TEST_F(DataImportStoreTest, ErrorFieldAudit) {
     const ImportLoadBatchOutcome loaded = make_store().load_batch(created.batch_id);
     ASSERT_EQ(loaded.status, ImportStoreStatus::Ok) << loaded.error;
     EXPECT_TRUE(loaded.error.empty());
-    EXPECT_TRUE(make_store().list_batches(5).error.empty());
+    EXPECT_TRUE(make_store().list_batches(5, "admin").error.empty());
     EXPECT_TRUE(make_store().load_staging_rows(created.batch_id).error.empty());
     const ImportMarkFailedOutcome marked =
         make_store().mark_failed(created.batch_id, nlohmann::json{{"code", "internal_error"}});
@@ -621,7 +627,7 @@ TEST_F(DataImportStoreTest, ErrorFieldAudit) {
     RawPlatformDb oracle(db_path_);
     ASSERT_TRUE(oracle.ok());
     ASSERT_TRUE(oracle.exec("DROP TABLE data_import_staging").empty());
-    const ImportListBatchesOutcome mismatch = make_store().list_batches(5);
+    const ImportListBatchesOutcome mismatch = make_store().list_batches(5, "admin");
     ASSERT_EQ(mismatch.status, ImportStoreStatus::SchemaMismatch);
     EXPECT_FALSE(mismatch.error.empty());
 }
@@ -696,6 +702,81 @@ TEST_F(DataImportStoreTest, MarkUnconfirmedWritesFailureOnlyWhileCommitting) {
     const ImportMarkFailedOutcome missing = make_store().mark_unconfirmed(987654321, failure);
     EXPECT_EQ(missing.status, ImportStoreStatus::Ok) << missing.error;
     EXPECT_FALSE(missing.changed);
+}
+
+// ===== 14. 批次属主：create 落库 / load 读回 / list 按属主过滤（#838） =====
+
+TEST_F(DataImportStoreTest, CreatePersistsOwnerAndLoadReadsItBack) {
+    // 契约 §2.12「批次属主与可见性」：创建者 = JWT 主体原样落库（字节相等，不做归一）。
+    const ImportCreateBatchOutcome created =
+        create_batch_ok("gm", "fill_gaps", latest_request(), "user-7f3a");
+    const ImportLoadBatchOutcome loaded = make_store().load_batch(created.batch_id);
+    ASSERT_EQ(loaded.status, ImportStoreStatus::Ok) << loaded.error;
+    ASSERT_TRUE(loaded.batch.has_value());
+    EXPECT_EQ(loaded.batch->created_by, "user-7f3a");
+
+    // oracle：属主真的落库了（独立连接，不经过读路径）。
+    RawPlatformDb oracle(db_path_);
+    ASSERT_TRUE(oracle.ok());
+    EXPECT_EQ(oracle.text("SELECT created_by FROM data_import_batches WHERE batch_id = " +
+                          std::to_string(created.batch_id)),
+              "user-7f3a");
+}
+
+TEST_F(DataImportStoreTest, CreateWithEmptyOwnerStoresNull) {
+    // 空 owner（CLI 语义）= 库列 NULL，不是空串（契约：NULL ≠「所有人可用」）。
+    const ImportCreateBatchOutcome created =
+        create_batch_ok("gm", "fill_gaps", latest_request(), std::string_view());
+    RawPlatformDb oracle(db_path_);
+    ASSERT_TRUE(oracle.ok());
+    EXPECT_EQ(oracle.text("SELECT COALESCE(created_by, '<null>') FROM data_import_batches "
+                          "WHERE batch_id = " +
+                          std::to_string(created.batch_id)),
+              "<null>");
+    const ImportLoadBatchOutcome loaded = make_store().load_batch(created.batch_id);
+    ASSERT_EQ(loaded.status, ImportStoreStatus::Ok) << loaded.error;
+    ASSERT_TRUE(loaded.batch.has_value());
+    EXPECT_TRUE(loaded.batch->created_by.empty()) << "NULL 读回空串（不读成 \"null\" 文本）";
+}
+
+TEST_F(DataImportStoreTest, ListFiltersByOwnerWithLimitAfterFilter) {
+    // A 两个、B 一个、无属主一个；列表只返回当前属主的批次，limit 在过滤之后生效。
+    const ImportCreateBatchOutcome a_older =
+        create_batch_ok("gm", "fill_gaps", latest_request(), "admin");
+    const ImportCreateBatchOutcome a_newer =
+        create_batch_ok("gm", "overwrite", latest_request(), "admin");
+    const ImportCreateBatchOutcome b_only =
+        create_batch_ok("gm", "fill_gaps", latest_request(), "admin2");
+    const ImportCreateBatchOutcome legacy =
+        create_batch_ok("gm", "fill_gaps", latest_request(), std::string_view());
+
+    const ImportListBatchesOutcome a_all = make_store().list_batches(100, "admin");
+    ASSERT_EQ(a_all.status, ImportStoreStatus::Ok) << a_all.error;
+    ASSERT_EQ(a_all.batches.size(), 2U);
+    EXPECT_EQ(a_all.batches[0].batch_id, a_newer.batch_id);
+    EXPECT_EQ(a_all.batches[1].batch_id, a_older.batch_id);
+    // 列表行与单条读取同源：属主列也一起映射回来了。
+    EXPECT_EQ(a_all.batches[0].created_by, "admin");
+
+    // limit=1：先过滤出 A 的两行，再取最新一行（B / 无属主batch 不占名额）。
+    const ImportListBatchesOutcome a_limited = make_store().list_batches(1, "admin");
+    ASSERT_EQ(a_limited.status, ImportStoreStatus::Ok) << a_limited.error;
+    ASSERT_EQ(a_limited.batches.size(), 1U);
+    EXPECT_EQ(a_limited.batches[0].batch_id, a_newer.batch_id);
+
+    const ImportListBatchesOutcome b_all = make_store().list_batches(100, "admin2");
+    ASSERT_EQ(b_all.status, ImportStoreStatus::Ok) << b_all.error;
+    ASSERT_EQ(b_all.batches.size(), 1U);
+    EXPECT_EQ(b_all.batches[0].batch_id, b_only.batch_id);
+
+    // 无属主行对任何人不可见；空 owner 不得退化为「匹配 NULL」（契约：NULL ≠ 公共批次）。
+    ASSERT_GT(legacy.batch_id, 0);
+    for (const char* owner : {"", "ghost"}) {
+        SCOPED_TRACE(owner);
+        const ImportListBatchesOutcome listed = make_store().list_batches(100, owner);
+        ASSERT_EQ(listed.status, ImportStoreStatus::Ok) << listed.error;
+        EXPECT_TRUE(listed.batches.empty());
+    }
 }
 
 }  // namespace

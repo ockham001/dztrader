@@ -53,6 +53,9 @@ constexpr ColumnSchema kImportBatchColumns[] = {
     // #857：映射期跳过统计（契约 rest §2.12.3 的 `batch.skipped`）。追加在末尾，使
     // 「旧库 ALTER TABLE 加列」与「新库按声明建表」的物理列序一致（迁移无重排）。
     {"skipped_json", ColumnType::Text, false, false, ""},
+    // #838：批次属主（创建时的 JWT 主体；NULL = CLI 直接创建 / 遗留批次，REST 不可见）。
+    // 同样追加在末尾，保持旧库 ALTER 与新建表的物理列序一致。
+    {"created_by", ColumnType::Text, false, false, ""},
 };
 
 constexpr TableSchema kImportBatch = {

@@ -82,7 +82,7 @@ TEST(StagingStoreTest, OpenCreatesBothTables) {
     }
     ASSERT_TRUE(std::filesystem::exists(path));
     EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM pragma_table_info('data_import_batches')"),
-              11);
+              12);
     EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM pragma_table_info('data_import_staging')"),
               16);
 }
@@ -677,6 +677,44 @@ TEST(StagingStoreTest, MarkReadyClearingFailureConvergesCommittingBatch) {
     EXPECT_FALSE(store.mark_ready_clearing_failure(batch_id + 1000));
     // write_failure 对不存在的批次抛
     EXPECT_THROW(store.write_failure(batch_id + 1000, failure), std::runtime_error);
+}
+
+// ============================================================================
+// #838：批次属主列（CLI 不做属主过滤；落 NULL，列映射必须透传）
+// ============================================================================
+
+TEST(StagingStoreTest, CreateBatchWritesNullOwnerForCliBatches) {
+    // 命令行没有登录用户：`created_by` 必须落 NULL（契约 rest §2.12「系统 / CLI 批次」），
+    // 这类批次对所有 REST 用户不可见、不可操作。
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    const std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_TRUE(batch->created_by.empty());
+    EXPECT_EQ(scalar_count(path, "SELECT COUNT(*) FROM data_import_batches" +
+                                     batch_where(batch_id) + " AND created_by IS NULL"),
+              1);
+}
+
+TEST(StagingStoreTest, OwnerColumnMapsThroughBatchLoadAndGcList) {
+    // 手工写属主（REST 侧由 dzweb 落库）：单条读与 gc 的候选列表都必须读回同一列，
+    // 证明映射真的透传 index 11，而不是恒空。
+    const std::filesystem::path path = temp_platform_db();
+    StagingStore store = StagingStore::open(path);
+    const std::int64_t batch_id = store.create_batch("gm", "fill_gaps", nlohmann::json::object());
+    exec_sql_on(store.handle(),
+                "UPDATE data_import_batches SET created_by='admin-a'" + batch_where(batch_id));
+
+    const std::optional<ImportBatchRow> batch = store.load_batch(batch_id);
+    ASSERT_TRUE(batch.has_value());
+    EXPECT_EQ(batch->created_by, "admin-a");
+
+    const std::vector<ImportBatchRow> listed =
+        store.list_batches_updated_before(ms::kImportBatchStatusFetching, "9999-12-31T23:59:59Z");
+    ASSERT_EQ(listed.size(), 1U);
+    EXPECT_EQ(listed[0].batch_id, batch_id);
+    EXPECT_EQ(listed[0].created_by, "admin-a");
 }
 
 }  // namespace

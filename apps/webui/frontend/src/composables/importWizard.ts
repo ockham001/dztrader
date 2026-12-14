@@ -441,6 +441,7 @@ export type CommitErrorKind =
   | 'invalid_state'
   | 'unavailable'
   | 'admin'
+  | 'not_owned'
   | 'unconfirmed'
   | 'failed'
 
@@ -465,6 +466,16 @@ export function commitErrorInfo(error: unknown): CommitErrorInfo {
   }
   if (error instanceof ApiError) {
     const code = apiErrorCode(error)
+    // 非属主（契约 §2.12.4 的 403 `batch_not_owned`）：与「不是 admin」是两回事——属主判定
+    // 先于状态机与版本校验，本次提交未执行、未写库；不得重试，也不得说成权限不足。
+    if (code === 'batch_not_owned') {
+      return {
+        kind: 'not_owned',
+        text: '该批次属于其他管理员',
+        hint: '不能提交别人创建的批次（本次提交未执行、未写库）；请让创建者提交，或重新开始一次导入。',
+        rePreview: false,
+      }
+    }
     if (error.status === 403) {
       return {
         kind: 'admin',
@@ -559,7 +570,7 @@ export function commitErrorInfo(error: unknown): CommitErrorInfo {
 
 /** 取消失败信息：`unconfirmed` 表示暂存是否清理干净未知（但合约表在任何情况下都不动） */
 export interface CancelErrorInfo {
-  kind: 'unconfirmed' | 'busy' | 'invalid_state' | 'not_found' | 'admin' | 'failed'
+  kind: 'unconfirmed' | 'busy' | 'invalid_state' | 'not_found' | 'admin' | 'not_owned' | 'failed'
   text: string
   hint: string
 }
@@ -575,6 +586,15 @@ export function cancelErrorInfo(error: unknown): CancelErrorInfo {
   }
   if (error instanceof ApiError) {
     const code = apiErrorCode(error)
+    // 非属主（契约 §2.12.5 的 403 `batch_not_owned`）：属主判定先于状态机，不删任何行、
+    // 不 spawn 子进程；不得重试。
+    if (code === 'batch_not_owned') {
+      return {
+        kind: 'not_owned',
+        text: '该批次属于其他管理员',
+        hint: '不能取消别人创建的批次（本次取消未执行；合约表在任何情况下都未被改动）。',
+      }
+    }
     if (error.status === 403) {
       return { kind: 'admin', text: '仅管理员可取消导入', hint: '当前账号没有取消权限。' }
     }

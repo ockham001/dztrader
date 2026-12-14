@@ -259,6 +259,13 @@ constexpr std::string_view kProviderGm = dztrader::platform::kDataProviderIdGm;
                        nlohmann::json{{"error", "batch not found"}, {"code", "batch_not_found"}});
 }
 
+/// 非属主（契约 §2.12「批次属主与可见性」）：批次存在但 `created_by` 不是当前用户（含
+/// NULL 的 CLI / 遗留批次）。响应体形状由契约固定，前端只认 code。
+[[nodiscard]] ImportEndpointResult batch_not_owned_result() {
+    return make_result(ImportEndpointStatus::NotOwned,
+                       nlohmann::json{{"error", "batch not owned"}, {"code", "batch_not_owned"}});
+}
+
 [[nodiscard]] ImportEndpointResult invalid_batch_state_result() {
     return make_result(
         ImportEndpointStatus::InvalidBatchState,
@@ -481,6 +488,18 @@ constexpr std::size_t kProviderEndpointMaxLength = 512;
         return nullptr;
     }
     return parsed;
+}
+
+/// 批次属主判定（契约 §2.12：**字节相等**，不做大小写折叠或别名归一）。
+///
+/// 无属主批次（`created_by` 为 NULL / 空，即 CLI 或 #838 之前的遗留行）对**任何**用户都
+/// 不是「自己的批次」——NULL 不等于「所有人可用」。空 `operator_name` 同样判非属主
+/// （防御性分支：controller 的 `authenticated_user()` 恒回退 `unknown`，正常 REST 路径不可达）。
+[[nodiscard]] bool batch_is_owned_by(const ImportBatchRow& batch, std::string_view operator_name) {
+    if (batch.created_by.empty() || operator_name.empty()) {
+        return false;
+    }
+    return std::string_view(batch.created_by) == operator_name;
 }
 
 /// 契约 §2.12.3 的 `batch` 对象（`summary` / `failure` 在无值时为 null）。
@@ -981,6 +1000,7 @@ struct MarketVersionBuild {
         case ImportEndpointStatus::InvalidBatchState:
         case ImportEndpointStatus::InvalidProvider:
         case ImportEndpointStatus::NotFound:
+        case ImportEndpointStatus::NotOwned:
         case ImportEndpointStatus::ProviderNotConfigured:
         case ImportEndpointStatus::BatchBusy:
         case ImportEndpointStatus::PreviewStale:
@@ -1126,8 +1146,8 @@ void DataImportService::create_batch(std::string request_body,
         return;
     }
     // ---- 批次头先落库（子进程启动失败时也要有可追溯的批次行；契约 §2.12.2）----
-    const ImportCreateBatchOutcome created =
-        store_->create_batch(request.provider, request.mode_token, request.request_json);
+    const ImportCreateBatchOutcome created = store_->create_batch(
+        request.provider, request.mode_token, request.request_json, operator_name);
     if (created.status != ImportStoreStatus::Ok) {
         SPDLOG_WARN(
             "data import create rejected | user={} provider={} mode={} "
@@ -1188,7 +1208,7 @@ void DataImportService::create_batch(std::string request_body,
     done(make_result(ImportEndpointStatus::Accepted, std::move(body)));
 }
 
-void DataImportService::list_batches(std::string limit, Done done) {
+void DataImportService::list_batches(std::string limit, std::string operator_name, Done done) {
     int parsed_limit = kImportBatchListDefaultLimit;
     if (!limit.empty()) {
         const std::optional<std::int64_t> value = parse_positive_integer(limit);
@@ -1199,7 +1219,8 @@ void DataImportService::list_batches(std::string limit, Done done) {
         parsed_limit =
             *value > kImportBatchListMaxLimit ? kImportBatchListMaxLimit : static_cast<int>(*value);
     }
-    const ImportListBatchesOutcome listed = store_->list_batches(parsed_limit);
+    // 属主过滤在存储层 SQL 内完成，`limit` 因此在过滤之后生效（契约 §2.12.3）。
+    const ImportListBatchesOutcome listed = store_->list_batches(parsed_limit, operator_name);
     if (listed.status != ImportStoreStatus::Ok) {
         SPDLOG_WARN("data import list failed | code=staging_unavailable reason={}",
                     import_store_reason(listed.status));
@@ -1213,16 +1234,17 @@ void DataImportService::list_batches(std::string limit, Done done) {
     done(make_result(ImportEndpointStatus::Ok, nlohmann::json{{"batches", std::move(batches)}}));
 }
 
-void DataImportService::get_batch(std::string batch_id, Done done) {
+void DataImportService::get_batch(std::string batch_id, std::string operator_name, Done done) {
     const std::optional<std::int64_t> id = parse_batch_id(batch_id);
     if (!id.has_value()) {
         done(batch_not_found_result());
         return;
     }
-    respond_batch_detail(*id, std::move(done), true);
+    respond_batch_detail(*id, std::move(operator_name), std::move(done), true);
 }
 
 void DataImportService::respond_batch_detail(std::int64_t batch_id,
+                                             std::string operator_name,
                                              Done done,
                                              bool allow_reconcile) {
     const ImportLoadBatchOutcome loaded = store_->load_batch(batch_id);
@@ -1235,6 +1257,14 @@ void DataImportService::respond_batch_detail(std::int64_t batch_id,
         return;
     }
     const ImportBatchRow batch = *loaded.batch;
+    // 属主判定先于「结果未确认」核对与预览重算（契约 §2.12.3：非属主拿不到批次状态 / 预览，
+    // 也永远不会触发子进程）。
+    if (!batch_is_owned_by(batch, operator_name)) {
+        SPDLOG_WARN("data import detail rejected | batch_id={} user={} code=batch_not_owned",
+                    batch_id, operator_name);
+        done(batch_not_owned_result());
+        return;
+    }
     if (!allow_reconcile || !needs_reconcile(batch)) {
         respond_detail_row(batch, std::move(done));
         return;
@@ -1416,6 +1446,12 @@ void DataImportService::commit(std::string batch_id,
         }
         (*done_holder)(std::move(result));
     };
+    // ---- 属主判定先于状态机与版本校验（契约 §2.12.4：非属主一律 403，不进入状态机、
+    // 不重算库版本、不 spawn 子进程）----
+    if (!batch_is_owned_by(batch, operator_name)) {
+        respond(batch_not_owned_result());
+        return;
+    }
     // ---- 状态判定先于版本校验（契约 §2.12.4：committed 幂等、不要求令牌）----
     if (batch.status == marketstore::kImportBatchStatusCommitted) {
         SPDLOG_INFO("data import commit replay | batch_id={} provider={} mode={} user={}", *id,
@@ -1635,6 +1671,12 @@ void DataImportService::cancel(std::string batch_id, std::string operator_name, 
         }
         (*done_holder)(std::move(result));
     };
+    // ---- 属主判定先于状态机（契约 §2.12.5：非属主一律 403，不进入状态机、不删任何行、
+    // 不 spawn 子进程）----
+    if (!batch_is_owned_by(batch, operator_name)) {
+        respond(batch_not_owned_result());
+        return;
+    }
     if (batch.status == marketstore::kImportBatchStatusCommitted) {
         respond(invalid_batch_state_result());
         return;

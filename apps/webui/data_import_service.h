@@ -18,6 +18,9 @@
  *   因此预览与 CLI `commit --preview` 的计数 / 令牌不可能漂移。
  * - **状态机先于版本比对**（契约 §2.12.4）：提交前先按平台库状态判定（幂等 / 非法状态 /
  *   正在处理中），再重算库版本与请求令牌比对（`preview_stale`），最后才 spawn 应用。
+ * - **属主判定先于状态机**（契约 §2.12「批次属主与可见性」，#838）：详情 / 提交 / 取消在
+ *   读完批次头后立刻判 `created_by`，非属主（含 NULL 的 CLI / 遗留批次）一律 403
+ *   `batch_not_owned`，不进入状态机、不重算预览、不核对「结果未确认」、不 spawn 子进程。
  *
  * ## 三种失败语义（契约 §2.12.4，本服务是唯一判定处）
  *
@@ -115,14 +118,18 @@ enum class ImportProviderStatus : std::uint8_t {
 
 /// 端点业务结论 → HTTP 状态码映射的**唯一输入**（controller 负责映射，正文已按契约预构造）。
 enum class ImportEndpointStatus : std::uint8_t {
-    Ok,                       ///< 200
-    Accepted,                 ///< 202
-    BadRequest,               ///< 400 `{"error":"bad request"}`（无 code）
-    InvalidProvider,          ///< 400 `invalid_provider`（PUT 的 provider 不在目录）
-    ProviderConfigFailed,     ///< 500 `provider_config_failed`（配置文件读 / 写失败）
-    InvalidImportRequest,     ///< 400 `invalid_import_request`
-    InvalidBatchState,        ///< 400 `invalid_batch_state`
-    NotFound,                 ///< 404 `batch_not_found`
+    Ok,                    ///< 200
+    Accepted,              ///< 202
+    BadRequest,            ///< 400 `{"error":"bad request"}`（无 code）
+    InvalidProvider,       ///< 400 `invalid_provider`（PUT 的 provider 不在目录）
+    ProviderConfigFailed,  ///< 500 `provider_config_failed`（配置文件读 / 写失败）
+    InvalidImportRequest,  ///< 400 `invalid_import_request`
+    InvalidBatchState,     ///< 400 `invalid_batch_state`
+    NotFound,              ///< 404 `batch_not_found`
+    /// 403 `batch_not_owned`（契约 §2.12「批次属主与可见性」）：批次存在但属主不是当前用户
+    /// （含 CLI / 遗留无属主批次）。判定先于状态机、版本比对、预览重算与「结果未确认」核对；
+    /// 非属主拿不到批次状态 / 预览 / 失败分类，也不会触发子进程。
+    NotOwned,
     ProviderNotConfigured,    ///< 409 `provider_not_configured`
     BatchBusy,                ///< 409 `batch_busy`（带 status + poll_after_ms）
     PreviewStale,             ///< 409 `preview_stale`
@@ -203,30 +210,36 @@ public:
     /// `POST /api/data-import/batches`：校验 → 写批次头 → spawn 取数（不等待完成）。
     ///
     /// @param request_body 原始 JSON body
-    /// @param operator_name 操作人（JWT advice 的 `user_id`；审计日志用）
+    /// @param operator_name 操作人（JWT advice 的 `user_id`；审计日志用，同时作为批次属主
+    ///                      `created_by` 原样落库，#838）
     void create_batch(std::string request_body, std::string operator_name, Done done);
 
-    /// `GET /api/data-import/batches?limit=N`：最近批次（倒序）。
+    /// `GET /api/data-import/batches?limit=N`：当前用户创建的最近批次（倒序）。
     ///
     /// @param limit 原始 query 值（空 = 默认 20；非数字 / 非正 → 400；>100 夹到 100）
-    void list_batches(std::string limit, Done done);
+    /// @param operator_name 当前用户（JWT 主体；列表只返回该用户创建的批次，#838）
+    void list_batches(std::string limit, std::string operator_name, Done done);
 
     /// `GET /api/data-import/batches/{batch_id}`：批次详情（`ready` 附带重算的预览）。
     ///
     /// 对「结果未确认」的批次（`committing` + `failure.code=commit_unconfirmed`）先 spawn
     /// 一次 `dzdp_gm gc --committing-stale-seconds 0 --batch-id N` 核对结果（契约 §2.12.4：
     /// dzweb 在下一次读取详情时核对），再回读批次；核对失败不影响返回（仍是未确认）。
-    void get_batch(std::string batch_id, Done done);
+    /// @param operator_name 当前用户（非属主 → 403 `batch_not_owned`，判定先于预览 / 核对）
+    void get_batch(std::string batch_id, std::string operator_name, Done done);
 
-    /// `POST /api/data-import/batches/{batch_id}/commit`：版本比对后 spawn 应用。
+    /// `POST /api/data-import/batches/{batch_id}/commit`：属主判定 → 状态机 → 版本比对 → spawn。
     ///
     /// @param request_body 原始 JSON body（`{"market_version":"..."}`）
+    /// @param operator_name 当前用户（非属主 → 403 `batch_not_owned`，判定先于状态机）
     void commit(std::string batch_id,
                 std::string request_body,
                 std::string operator_name,
                 Done done);
 
-    /// `POST /api/data-import/batches/{batch_id}/cancel`：spawn 取消（只删暂存）。
+    /// `POST /api/data-import/batches/{batch_id}/cancel`：属主判定 → 状态机 → spawn 取消。
+    ///
+    /// @param operator_name 当前用户（非属主 → 403 `batch_not_owned`，判定先于状态机）
     void cancel(std::string batch_id, std::string operator_name, Done done);
 
     /// `GET /api/data-import/providers`：提供商目录 + 逐条目的配置状态与脱敏投影（契约
@@ -256,7 +269,11 @@ private:
     /// 提供商配置文件完整路径（`<configs_dir>/dzdp_gm.json`；路径规则由配置模块唯一给出）。
     [[nodiscard]] std::filesystem::path provider_config_path() const;
     /// 详情装配（状态机 + 预览 + 结果未确认核对）；`done` 至多一次。
-    void respond_batch_detail(std::int64_t batch_id, Done done, bool allow_reconcile);
+    /// 属主判定先于核对与预览（非属主 403，不 spawn、不重算预览）。
+    void respond_batch_detail(std::int64_t batch_id,
+                              std::string operator_name,
+                              Done done,
+                              bool allow_reconcile);
 
     /// 由已读到的批次行装配 200 详情（源码：状态机 → 预览）。
     void respond_detail_row(const marketstore::ImportBatchRow& batch, Done done);

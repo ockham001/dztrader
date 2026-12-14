@@ -364,6 +364,7 @@ describe('importWizard 提交失败三种语义（契约 rest §2.12.4）', () =
       [new ApiError(404, { error: 'missing', code: 'batch_not_found' }), false],
       [new ApiError(503, { error: 'staging', code: 'staging_unavailable' }), false],
       [new ApiError(403, { error: 'admin', code: 'admin_required' }), false],
+      [new ApiError(403, { error: 'not owned', code: 'batch_not_owned' }), false],
       [new ApiError(504, { error: 'unconfirmed', code: 'commit_unconfirmed' }), false],
     ]
     for (const [error, expected] of cases) {
@@ -410,6 +411,24 @@ describe('importWizard 提交失败三种语义（契约 rest §2.12.4）', () =
     const admin = commitErrorInfo(new ApiError(403, { error: 'admin required', code: 'admin_required' }))
     expect(admin.kind).toBe('admin')
   })
+
+  it('403 batch_not_owned：非属主与「不是 admin」分开，不重试、不说成功', () => {
+    // 契约 §2.12.4：属主判定先于状态机与版本校验，本次提交未执行、未写库。
+    const notOwned = commitErrorInfo(new ApiError(403, {
+      error: 'batch not owned',
+      code: 'batch_not_owned',
+    }))
+    expect(notOwned.kind).toBe('not_owned')
+    expect(notOwned.text).toBe('该批次属于其他管理员')
+    expect(notOwned.hint).toContain('未写库')
+    expect(notOwned.hint).toContain('重新开始')
+    expect(notOwned.rePreview).toBe(false)
+    // 「不是 admin」仍是独立分支（code 判定不能把 admin_required 误吞）。
+    expect(commitErrorInfo(new ApiError(403, {
+      error: 'admin required',
+      code: 'admin_required',
+    })).kind).toBe('admin')
+  })
 })
 
 describe('importWizard 取消失败语义（契约 rest §2.12.5）', () => {
@@ -438,6 +457,21 @@ describe('importWizard 取消失败语义（契约 rest §2.12.5）', () => {
       error: 'batch not found',
       code: 'batch_not_found',
     })).kind).toBe('not_found')
+  })
+
+  it('403 batch_not_owned：取消别人创建的批次给明确文案，不重试', () => {
+    const notOwned = cancelErrorInfo(new ApiError(403, {
+      error: 'batch not owned',
+      code: 'batch_not_owned',
+    }))
+    expect(notOwned.kind).toBe('not_owned')
+    expect(notOwned.text).toBe('该批次属于其他管理员')
+    expect(notOwned.hint).toContain('未执行')
+    // 「不是 admin」仍是独立分支。
+    expect(cancelErrorInfo(new ApiError(403, {
+      error: 'admin required',
+      code: 'admin_required',
+    })).kind).toBe('admin')
   })
 })
 

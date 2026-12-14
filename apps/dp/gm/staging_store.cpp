@@ -231,8 +231,8 @@ void bind_staging_row(Statement& statement,
 }
 
 /// 批次头一行：SELECT 列序固定（batch_id, provider, status, mode, request_json, summary_json,
-/// failure_json, created_at, updated_at, committed_at, skipped_json），单条读与列表查询共用本映射
-/// （列名/列序只在 SELECT 语句里写一次，映射只有这一份）。
+/// failure_json, created_at, updated_at, committed_at, skipped_json, created_by），单条读与列表
+/// 查询共用本映射（列名/列序只在 SELECT 语句里写一次，映射只有这一份）。
 ImportBatchRow read_batch_row(Statement& statement) {
     ImportBatchRow row;
     row.batch_id = statement.column_int64(0);
@@ -246,6 +246,8 @@ ImportBatchRow read_batch_row(Statement& statement) {
     row.updated_at = statement.column_text(8);
     row.committed_at = statement.column_text(9);
     row.skipped_json = statement.column_text(10);
+    // NULL（CLI 直接创建 / 遗留批次）→ 空串，与 ImportBatchRow 的语义一致（#838）。
+    row.created_by = statement.column_text(11);
     return row;
 }
 
@@ -315,7 +317,7 @@ StagingStore StagingStore::open(const std::filesystem::path& platform_db_path) {
         marketstore::instrument_import_staging_schema()};
     exec_sql(store.db_, dztrader::dbschema::build_schema_ddl(tables));
     // `CREATE TABLE IF NOT EXISTS` 不会给已存在的旧库加列：批次头的新列（#857 的
-    // skipped_json）按声明机械迁移（规则只有一份，在存储层）。
+    // skipped_json / #838 的 created_by）按声明机械迁移（规则只有一份，在存储层）。
     const std::string migration = marketstore::migrate_import_batch_schema(store.db_);
     if (!migration.empty()) {
         throw std::runtime_error(migration);
@@ -347,7 +349,7 @@ std::int64_t StagingStore::create_batch(std::string_view provider,
 std::optional<ImportBatchRow> StagingStore::load_batch(std::int64_t batch_id) const {
     const std::string sql = std::format(
         "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at, skipped_json FROM {} WHERE {} = ?",
+        "created_at, updated_at, committed_at, skipped_json, created_by FROM {} WHERE {} = ?",
         kImportBatchTable, kImportBatchIdColumn);
     Statement statement(db_, sql);
     if (sqlite3_bind_int64(statement.handle(), 1, batch_id) != SQLITE_OK) {
@@ -490,8 +492,8 @@ std::optional<StagingStore> StagingStore::open_existing(
                             platform_db_path.string(), table));
         }
     }
-    // 旧库缺批次头新列（#857 skipped_json）时按声明机械迁移：否则 commit / gc 的批次读取
-    // 会落到「no such column」。
+    // 旧库缺批次头新列（#857 skipped_json / #838 created_by）时按声明机械迁移：否则
+    // commit / gc 的批次读取会落到「no such column」。
     const std::string migration = marketstore::migrate_import_batch_schema(store.db_);
     if (!migration.empty()) {
         throw std::runtime_error(migration);
@@ -690,7 +692,8 @@ std::vector<ImportBatchRow> StagingStore::list_batches_updated_before(
     // 时间列是 UTC ISO8601 文本（定长）⇒ updated_at < cutoff 的字典序即时间序
     const std::string sql = std::format(
         "SELECT batch_id, provider, status, mode, request_json, summary_json, failure_json, "
-        "created_at, updated_at, committed_at, skipped_json FROM {} WHERE status = ? AND "
+        "created_at, updated_at, committed_at, skipped_json, created_by FROM {} WHERE status = ? "
+        "AND "
         "updated_at < ? "
         "ORDER BY {} ASC",
         kImportBatchTable, kImportBatchIdColumn);

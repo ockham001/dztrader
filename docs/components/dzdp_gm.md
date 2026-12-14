@@ -513,14 +513,17 @@ dzdp_gm -h | --help
 
 ### 8.5 暂存写入与批次状态
 
-- 表 `data_import_batches`（11 列，`skipped_json` 承载映射期跳过统计，#857）/ `data_import_staging`（16 列）与 `libs/marketstore` 的
+- 表 `data_import_batches`（12 列：`skipped_json` 承载映射期跳过统计 #857、`created_by` 承载批次
+  REST 属主 #838）/ `data_import_staging`（16 列）与 `libs/marketstore` 的
   声明共用（`import_staging_schema.h`）；DDL 由 `dbschema::build_schema_ddl` 生成；打开后跑
   `assert_import_staging_schema()`。`platform.db` 不存在时创建文件 + `CREATE TABLE IF NOT EXISTS`
   （#812 用户故事 33「CLI 单独可跑」与 #820「纯命令行闭环」依赖它；**不碰** `market.db`、
   不切 journal_mode、不管其它表）；写者档 `busy_timeout=15000`。
 - 批次头：无 `--batch-id` 时 `fetch` 自己 INSERT（`status=fetching`，`request_json` =
   《帧契约：rest》§2.12.2 的请求形状），成功后 UPDATE `status=ready`；dzweb 创建批次时传
-  `--batch-id`。
+  `--batch-id`。**`created_by` 留 NULL**（CLI 没有登录用户）：REST 的批次端点只把有属主的批次还给
+  创建者，所以**CLI 直接创建的批次对 Web 不可见、不可提交 / 取消**（要经 Web 操作须由 Web 创建）；
+  CLI 自己的 `fetch` / `commit` / `discard` / `gc` 按批次号工作、**不做属主过滤**（受信运维路径）。
 - **写序（异常安全）**：先把暂存行单事务写入（先删本批旧行、再批量 upsert）→ 再单独把批次
   置 `ready`。两步之间崩溃 = 暂存行已落盘、批次停在 `fetching`：重跑同一 `--batch-id` 会先清
   旧行再重写（可重试），或由 `discard` / `gc` 丢弃（§8.10 / §8.11）。
