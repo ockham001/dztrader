@@ -188,7 +188,7 @@ case "${1:-}/${2:-}" in
             *) printf "%s\n" "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
         esac
         ;;
-    pr/create) echo "https://example.invalid/pull/${FAKE_GH_PR_NUMBER:-1}" ;;
+    pr/create) echo "https://example.invalid/pull/${FAKE_GH_CREATED_PR:-${FAKE_GH_PR_NUMBER:-1}}" ;;
     pr/merge)
         if [ -n "${FAKE_GH_MERGE_RC:-}" ]; then exit "$FAKE_GH_MERGE_RC"; fi
         echo "auto-merge armed"
@@ -317,6 +317,7 @@ FAKE_GIT
     SE_PR_ARMED="false"
     SE_PR_TITLE="chore(#999): selftest issue"
     SE_LATEST_PR=""
+    SE_CREATED_PR=""
     SE_ALLOW_AUTO_MERGE="true"
     SE_FAKE_GH_MERGE_RC=""
     SE_ISSUE_TITLE="" # 空 = 默认 `chore: selftest issue`（旧形态，唯一一直能被正确派生的形态）
@@ -332,10 +333,11 @@ FAKE_GIT
             export FAKE_GH_ISSUE_JSON="$tmp/$SE_ISSUE_JSON"
             export FAKE_GH_ISSUE_TITLE="${SE_ISSUE_TITLE:-chore: selftest issue}"
             unset FAKE_GH_PR_NUMBER FAKE_GH_PR_ARMED FAKE_GH_ALLOW_AUTO_MERGE FAKE_GH_RC \
-                FAKE_GH_PR_TITLE FAKE_GH_LATEST_PR
+                FAKE_GH_PR_TITLE FAKE_GH_LATEST_PR FAKE_GH_CREATED_PR
             [ -n "$SE_PR_NUMBER" ] && export FAKE_GH_PR_NUMBER="$SE_PR_NUMBER"
             export FAKE_GH_PR_TITLE="$SE_PR_TITLE"
             [ -n "$SE_LATEST_PR" ] && export FAKE_GH_LATEST_PR="$SE_LATEST_PR"
+            [ -n "$SE_CREATED_PR" ] && export FAKE_GH_CREATED_PR="$SE_CREATED_PR"
             [ -n "$SE_PR_ARMED" ] && export FAKE_GH_PR_ARMED="$SE_PR_ARMED"
             [ -n "$SE_ALLOW_AUTO_MERGE" ] && export FAKE_GH_ALLOW_AUTO_MERGE="$SE_ALLOW_AUTO_MERGE"
             [ -n "$SE_FAKE_GH_MERGE_RC" ] && export FAKE_GH_MERGE_RC="$SE_FAKE_GH_MERGE_RC"
@@ -591,6 +593,33 @@ FAKE_GIT
     _se_write_markers
     _se_case "新建 PR + --title 65 字符（预计 #1003）→ squash 73 → 拒绝且不 push" 1 0 0 0 \
         --title "$TITLE_65" "${PR_ARGS[@]}"
+    # 非长度违规（前缀 / closing keyword）同样拒绝，但文案不得假设「超长」——没有可复制的
+    # 缩短标题时不能打印占位符（#881 审查 finding：checker 同时承载 prefix 等规则）。
+    SE_LATEST_PR=""
+    _se_write_markers
+    _se_case "新建 PR + --title 前缀不合法 → 拒绝且文案不假设超长" 1 0 0 0 \
+        --title "wip(#999): x" "${PR_ARGS[@]}"
+    if grep -q "commit-subject/prefix" "$tmp/err" &&
+        ! grep -q "缩短后的标题：<" "$tmp/err"; then
+        echo "selftest ok [非长度违规的补救文案不假设超长]"
+    else
+        echo "selftest FAIL [非长度违规仍打印超长占位符]" >&2
+        fails=$((fails + 1))
+    fi
+    # 防御性映射：预计编号位数 < 实际编号位数（预估 #1000、实际 #10000）时 pr-create 会用
+    # 实际编号拒绝，closeout 必须映射成 exit 4 并给「改标题后重跑」的补救（不能静默当成功）。
+    SE_CREATED_PR="10000"
+    _se_write_markers
+    _se_case "预计 #1000 实际 #10000 → pr-create exit 5 → closeout exit 4" 4 1 1 0 \
+        --title "$TITLE_64" "${PR_ARGS[@]}"
+    if grep -q "gh pr edit 10000 --title" "$tmp/err" &&
+        grep -q "复用 PR 路径会重新校验后 arm" "$tmp/err"; then
+        echo "selftest ok [pr-create exit 5 映射为可补救的 exit 4]"
+    else
+        echo "selftest FAIL [pr-create exit 5 的 closeout 映射文案不完整]: $(tail -5 "$tmp/err")" >&2
+        fails=$((fails + 1))
+    fi
+    SE_CREATED_PR=""
     SE_LATEST_PR=""
     SE_PR_TITLE="chore(#999): selftest issue"
 
@@ -827,12 +856,27 @@ if [ -n "$EXISTING_PR" ]; then
     [ -n "$ACTUAL_PR_TITLE" ] ||
         die "cannot read the title of existing PR #$EXISTING_PR via gh (needed for the squash title check)"
     if ! _check_squash_title "$ACTUAL_PR_TITLE" "$EXISTING_PR"; then
-        refuse "step 3/6 (squash title of existing PR #$EXISTING_PR)" \
-            "PR #$EXISTING_PR 的标题 + GitHub squash 后缀 \" (#$EXISTING_PR)\" 超过 72 字符：$ACTUAL_PR_TITLE" \
-            "PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。" \
-            "缩短后的标题：${SQUASH_SUGGESTION:-<见上面的长度分解>}" \
-            "改标题后重跑：gh pr edit $EXISTING_PR --title \"${SQUASH_SUGGESTION:-<缩短后的标题>}\"" \
-            "auto-merge 未 arm；nothing was pushed, no PR was created"
+        # 失败可能是长度，也可能是前缀 / closing keyword（同一个 checker 面）——文案按实际
+        # 违规给：只有长度违规才有可复制的缩短标题。
+        squash_refuse=(
+            "PR #$EXISTING_PR 的标题未通过 squash 形态校验：$ACTUAL_PR_TITLE"
+            "PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。"
+        )
+        if [ -n "$SQUASH_SUGGESTION" ]; then
+            squash_refuse+=(
+                "缩短后的标题：$SQUASH_SUGGESTION"
+                "改标题后重跑：gh pr edit $EXISTING_PR --title \"$SQUASH_SUGGESTION\""
+            )
+        else
+            squash_refuse+=("按上面的 commit-subject/<rule> 修正标题（前缀形态 / 无 closing keyword 等）后重跑。")
+        fi
+        # 此前已 arm 的历史 PR 不会因为这次拒绝就停下：如实报告并给撤回命令。
+        ARMED_NOW="$("$GH_BIN" pr view "$EXISTING_PR" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || true)"
+        case "$ARMED_NOW" in
+            true) squash_refuse+=("该 PR 已被 arm auto-merge：先撤回（gh pr merge $EXISTING_PR --disable-auto），否则仍可能自动合并出超长 subject。") ;;
+            *) squash_refuse+=("本次未 arm auto-merge（复用路径的 arm 在第 6 步）；nothing was pushed, no PR was created") ;;
+        esac
+        refuse "step 3/6 (squash title of existing PR #$EXISTING_PR)" "${squash_refuse[@]}"
     fi
 else
     [ -n "$PR_BODY_FILE" ] || die "missing --pr-body-file (no open PR exists for $BRANCH yet)"
@@ -863,12 +907,20 @@ else
     # 标题用 squash 形态校验（compose 后的 subject 才是 main 上真实存在的那一条），
     # 失败文案给出实际长度、上限与可直接复制的缩短标题。
     if ! _check_squash_title "$PR_TITLE" "$PREDICTED_PR"; then
-        refuse "step 3/6 (squash title)" \
-            "PR 标题 + GitHub squash 后缀 \" (#<PR>)\" 会超过 72 字符：$PR_TITLE" \
-            "预计 PR 号 #$PREDICTED_PR；PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。" \
-            "缩短后的标题：${SQUASH_SUGGESTION:-<见上面的长度分解>}" \
-            "改为：--title \"${SQUASH_SUGGESTION:-<缩短后的标题>}\" 后重跑" \
-            "nothing was pushed, no PR was created"
+        squash_refuse=(
+            "PR 标题未通过 squash 形态校验：$PR_TITLE"
+            "预计 PR 号 #$PREDICTED_PR；PR 标题有效上限 = 72 − len(\" (#<PR>)\")（3 位号 = 65，4 位号 = 64）。"
+        )
+        if [ -n "$SQUASH_SUGGESTION" ]; then
+            squash_refuse+=(
+                "缩短后的标题：$SQUASH_SUGGESTION"
+                "改为：--title \"$SQUASH_SUGGESTION\" 后重跑"
+            )
+        else
+            squash_refuse+=("按上面的 commit-subject/<rule> 修正标题（前缀形态 / 无 closing keyword 等）后重跑。")
+        fi
+        squash_refuse+=("nothing was pushed, no PR was created")
+        refuse "step 3/6 (squash title)" "${squash_refuse[@]}"
     fi
     "$PY" "$SUBJECT_CHECK" --pr-body-file "$PR_BODY_FILE" ||
         refuse "step 3/6 (PR body guard)" \

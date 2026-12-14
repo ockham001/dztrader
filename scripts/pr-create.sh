@@ -138,7 +138,9 @@ selftest_case() {
     selftest_run "${SELFTEST_ISSUE_JSON:-}" "${SELFTEST_ALLOW_AUTO_MERGE:-}" "$@"
     SELFTEST_LAST_RC=$?
     local called=0
-    if [ -n "$pattern" ] && selftest_calls | grep -q -- "$pattern"; then
+    # 精确整行匹配：`grep -q -- merge` 会被 argv 里的 `--auto-merge` 命中，让
+    # 「建 PR 后是否真的 arm」的断言恒真（#881 审查 finding）。
+    if [ -n "$pattern" ] && selftest_calls | grep -qx -- "$pattern"; then
         called=1
     fi
     if [ "$SELFTEST_LAST_RC" -ne "$want_rc" ] || { [ -n "$pattern" ] && [ "$called" -ne "$want_call" ]; }; then
@@ -496,13 +498,17 @@ squash_out="$(mktemp)"
 if ! "$PY" "$SUBJECT_CHECK" --squash-pr "$pr_number" --subject "$TITLE" >"$squash_out"; then
     squash_suggestion="$(sed -n 's/^squash-title-suggestion: //p' "$squash_out")"
     rm -f "$squash_out"
-    echo "error: PR #$pr_number was created, but it is NOT armed: squash-merging it would put a" >&2
-    echo "       >72-char subject on main (GitHub appends ' (#$pr_number)' to the PR title)" >&2
+    echo "error: PR #$pr_number was created, but squash-merging it would put a >72-char subject" >&2
+    echo "       on main (GitHub appends ' (#$pr_number)' to the PR title; see the lengths above)" >&2
     if [ -n "$squash_suggestion" ]; then
         echo "       shortened title: $squash_suggestion" >&2
-        echo "       fix and arm: gh pr edit $pr_number --title \"$squash_suggestion\"" >&2
+        echo "       fix it: gh pr edit $pr_number --title \"$squash_suggestion\"" >&2
     fi
-    echo "       then: gh pr merge $pr_number --auto --squash" >&2
+    if [ "$AUTO_MERGE" -eq 1 ] && [ "$MERGE_AUTHORIZATION" = "auto" ]; then
+        echo "       auto-merge NOT armed; after fixing the title: gh pr merge $pr_number --auto --squash" >&2
+    else
+        echo "       fix the title before merging this PR" >&2
+    fi
     exit 5
 fi
 rm -f "$squash_out"

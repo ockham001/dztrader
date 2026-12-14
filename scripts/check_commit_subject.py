@@ -197,8 +197,13 @@ def check_squash_subject(title: str, pr_number: int) -> tuple[list[tuple[str, st
     那才是 main CI 实际看见的那一条。其余规则（前缀 / closing keyword / 双前缀）也在
     composed 上复用 `check_subject`（单一实现，不复制一份正则）；长度则换成带分解的
     可操作文案：PR 标题多少字符 + 后缀多少字符 = 超限多少。
+
+    merge / revert / fixup 前缀与 `check_subject` 同样跳过（main CI 的 `--range` 也跳过它们，
+    例如 GitHub 为回滚自动生成的 `Revert "…"` 标题），避免此处比 main CI 更严而产生误拒。
     """
     composed = title + squash_suffix(pr_number)
+    if any(composed.startswith(prefix) for prefix in SKIP_SUBJECT_PREFIXES):
+        return [], composed
     violations = [
         (rule, message)
         for rule, message in check_subject(composed)
@@ -368,6 +373,9 @@ SQUASH_SELFTEST_CASES: list[tuple[str, int, set[str]]] = [
     # 非长度规则在 squash 形态上同样成立：main CI 看到的就是这一条 subject。
     ("自由文本标题", 877, {"prefix"}),
     ("fix: #881 closing", 877, {"closing-keyword"}),
+    # merge / revert / fixup 前缀在 R2 面上被跳过（与 main CI 的 --range 同口径）：
+    # GitHub 回滚 PR 会自动生成 `Revert "…"` 标题，不能在这里比 main CI 更严。
+    ('Revert "feat(#246): ' + "x" * 70 + '"', 877, set()),
 ]
 
 
@@ -398,7 +406,7 @@ def run_selftest() -> int:
                   f"{composed!r} is not title + GitHub suffix", file=sys.stderr)
             failures += 1
     # AC 明确要求本地回归 #874：67 + 7 = 74 必须被拒，且建议标题的长度恰好等于有效上限。
-    title874, pr874 = SQUASH_SELFTEST_CASES[0][0], 877
+    title874, pr874, _ = SQUASH_SELFTEST_CASES[0]
     if len(title874) != 67:
         print(f"selftest FAIL: #874 title fixture is {len(title874)} chars, expected 67",
               file=sys.stderr)
