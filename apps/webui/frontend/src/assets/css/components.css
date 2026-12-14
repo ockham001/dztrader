@@ -313,6 +313,10 @@ pre {
     .ds-btn--danger-subtle { background: var(--status-error-surface-l1); color: var(--status-error-default); border-color: var(--status-error-surface-l2); }
     .ds-btn--danger-subtle:hover { background: var(--status-error-surface-l2); color: var(--status-error-default); }
     .ds-btn--danger-subtle:active { background: var(--status-error-surface-l3); }
+    /* #849：危险次级变体此前**没有**禁用态规则——被 disabled 的按钮仍是 pointer 光标 + error 色系，
+       看起来能点。禁用态一律用中性 token 降级（外观不再像「可执行的危险动作」），悬停也不回弹 error 底。 */
+    .ds-btn--danger-subtle[disabled] { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); cursor: not-allowed; }
+    .ds-btn--danger-subtle[disabled]:hover { background: var(--bg-base-secondary); color: var(--text-disabled); border-color: var(--border-neutral-l1); }
     .ds-btn--warning { background: var(--status-warning-default); color: var(--text-onaccent); border-color: var(--status-warning-default); }
     .ds-btn--warning:hover { background: var(--status-warning-hover); border-color: var(--status-warning-hover); }
     .ds-btn--warning:active { background: var(--status-warning-active); border-color: var(--status-warning-active); }

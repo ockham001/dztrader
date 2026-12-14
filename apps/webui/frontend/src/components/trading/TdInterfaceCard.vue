@@ -9,12 +9,15 @@
  * - 体：账户表（账户名称 / 启用 / 状态 / 交易日 / 登录时间 / 操作；#509 状态列 = 共享
  *   StatusIndicator，会话与配置动作同处「操作」列）+ 卡片内「添加账户」；接口可零账户运行（空态提示）；
  * - 底部：「删除交易接口」整行 danger 按钮，二次确认（停止进程 + 移除启动配置 + 不可撤销）；
- *   卡片内仍有账户时前端禁用（title「先删除账户」），权威 guard 在服务端 409。
+ *   卡片内仍有账户时按钮**仍可点**，点击打开说明弹窗（账户名称 + ID + 解决路径，可跳转到
+ *   卡片内对应账户行）——禁用按钮不解释原因，且进不了 Tab 序、收不到悬停/焦点/点击事件。
+ *   服务端 409 `gateway_has_accounts`（镜像过期）复用同一说明弹窗；权威 guard 仍在服务端。
  *
  * 数据/写入全部经 tdAccounts store（单一写入点）：本组件不直接调 API，也不复制 store 的
  * 账户写/会话/pending 逻辑（那些语义已在 store 中由 #251/#409 固定）。
  */
-import { computed, ref, onMounted } from 'vue'
+import type { ComponentPublicInstance } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
@@ -325,25 +328,96 @@ const removeInterfaceOpen = ref(false)
 const removeInterfaceSubmitting = ref(false)
 const removeInterfaceError = ref('')
 
-/** 删除接口被禁止的原因（空串 = 可删）：有账户 → 先删账户（ADR 0053 决策 3） */
-const removeInterfaceBlockedText = computed<string>(() => (
-  props.tdInterface.accountCount > 0 ? '先删除账户' : ''))
+/**
+ * 说明弹窗（第三种形态，不是确认框）：前端已知有账户、或服务端 409 `gateway_has_accounts`
+ * 时打开——写清「为什么不能删」+「先删除哪些账户」，底部只有关闭动作。
+ * 绝不放「确认删除」类按钮：用户此刻要做的不是确认删除，而是先去删账户。
+ */
+const removeBlockedOpen = ref(false)
+
+/**
+ * 删除接口被账户挡住的说明（空串 = 无阻断）。
+ *
+ * 这里只复述**已加载镜像**里的账户数，不复制后端规则：镜像过期时后端仍以 409
+ * `gateway_has_accounts` 拒绝，两条路径复用同一个说明弹窗，判定以后端为准。
+ */
+const removeInterfaceBlockedText = computed<string>(() => {
+  const count = props.tdInterface.accountCount
+  return count > 0 ? `该交易接口下还有 ${count} 个账户，需先删除这些账户才能移除接口` : ''
+})
+
+/** 说明弹窗标题：给 N（镜像里的账户数）；镜像过期（409）时只知道「还有账户」 */
+const removeBlockedTitle = computed(() => {
+  const count = props.tdInterface.accountCount
+  return count > 0 ? `该交易接口下还有 ${count} 个账户` : '该交易接口下还有账户'
+})
+
+/** 说明弹窗列出的账户（名称 + ID）：名称与账户表同源（store.displayName，空名回落 ID） */
+const removeBlockedAccounts = computed(() => props.tdInterface.accounts.map(row => ({
+  accountId: row.account_id,
+  displayName: store.displayName(row.account_id),
+})))
 
 const removeInterfaceTitle = computed(() => {
-  if (removeInterfaceBlockedText.value !== '') return removeInterfaceBlockedText.value
   if (removePending.value) return '移除请求已下发，等待进程配置回报'
+  // 有账户不是「不可写」：按钮保持可点，title 说明点击会发生什么
+  if (removeInterfaceBlockedText.value !== '') return `${removeInterfaceBlockedText.value}（点击查看）`
   return '停止该交易接口进程并从 master 启动配置中移除（不可撤销）'
 })
 
+// ===== 说明弹窗里的账户跳转 =====
+// 账户就在同一张卡片的表格里（同页）：滚到目标行 + 短暂高亮，不跳到别的页面丢上下文。
+/** 账户行 DOM（key = account_id） */
+const accountRowEls = new Map<string, HTMLElement>()
+/** 正在高亮的账户（FLASH_MS 后清除，纯视觉提示） */
+const flashingAccountId = ref('')
+const FLASH_MS = 1600
+let flashTimer: ReturnType<typeof setTimeout> | null = null
+
+function setAccountRowEl(accountId: string, el: Element | ComponentPublicInstance | null): void {
+  if (el instanceof HTMLElement) accountRowEls.set(accountId, el)
+  else accountRowEls.delete(accountId)
+}
+
+function jumpToAccount(accountId: string): void {
+  // 先关弹窗（Modal 的滚动锁随之释放），下一帧再滚到目标行
+  removeBlockedOpen.value = false
+  void nextTick(() => {
+    const el = accountRowEls.get(accountId)
+    if (el === undefined) return
+    // 无 DOM 实现的环境（jsdom）没有 scrollIntoView：可选调用，缺失时只保留高亮
+    el.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+    flashingAccountId.value = accountId
+    if (flashTimer !== null) clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => {
+      flashingAccountId.value = ''
+      flashTimer = null
+    }, FLASH_MS)
+  })
+}
+
+onBeforeUnmount(() => {
+  if (flashTimer !== null) clearTimeout(flashTimer)
+})
+
 function openRemoveInterface(): void {
-  if (removeInterfaceBlockedText.value !== '' || removePending.value) return
+  if (removePending.value) return
   removeInterfaceError.value = ''
+  // 有账户时不禁用按钮：点击给出说明与解决路径（禁用态不解释原因、不接受焦点）
+  if (removeInterfaceBlockedText.value !== '') {
+    removeBlockedOpen.value = true
+    return
+  }
   removeInterfaceOpen.value = true
 }
 
 function closeRemoveInterface(): void {
   if (removeInterfaceSubmitting.value) return
   removeInterfaceOpen.value = false
+}
+
+function closeRemoveBlocked(): void {
+  removeBlockedOpen.value = false
 }
 
 async function confirmRemoveInterface(): Promise<void> {
@@ -358,7 +432,14 @@ async function confirmRemoveInterface(): Promise<void> {
       return
     }
     if (result.kind === 'failed') {
-      // 服务端 guard（409 gateway_has_accounts）等失败：留在确认框内说明原因
+      // 按服务端机器码分流（store 透出 `code`），不比对展示文案（契约 rest §2.10 预检 5）
+      if (result.code === 'gateway_has_accounts') {
+        // 竞态：镜像里没有账户、服务端判定仍有账户——弃用确认框，改走同一个说明弹窗
+        removeInterfaceOpen.value = false
+        removeBlockedOpen.value = true
+        return
+      }
+      // 其它服务端失败（接口不存在等）：留在确认框内说明原因
       removeInterfaceError.value = result.message
       return
     }
@@ -571,7 +652,11 @@ function loginTimeText(row: TdAccountRow): string {
             <tr
               v-for="row in tdInterface.accounts"
               :key="row.account_id"
-              :class="{ 'td-card__row--disabled': !row.enabled }"
+              :ref="(el) => setAccountRowEl(row.account_id, el)"
+              :class="{
+                'td-card__row--disabled': !row.enabled,
+                'td-card__row--flash': flashingAccountId === row.account_id,
+              }"
               :data-test="`td-account-row-${row.account_id}`"
             >
               <td>
@@ -735,13 +820,14 @@ function loginTimeText(row: TdAccountRow): string {
       </div>
     </div>
 
-    <!-- 底部：删除交易接口（整行 danger；有账户时禁用，权威 guard 在服务端 409） -->
+    <!-- 底部：删除交易接口（整行 danger）。有账户时**不禁用**——按钮保持可点，点击开说明弹窗；
+         非管理员整块不渲染（契约 rest §4 前端义务：删除接口仅 admin），故只剩「提交中」是真禁用。 -->
     <div v-if="canWrite" class="td-card__foot">
       <button
         class="ds-btn ds-btn--danger-subtle td-card__remove-interface"
         type="button"
         data-test="td-interface-remove"
-        :disabled="removeInterfaceBlockedText !== '' || removePending"
+        :disabled="removePending"
         :title="removeInterfaceTitle"
         @click="openRemoveInterface"
       >
@@ -800,7 +886,7 @@ function loginTimeText(row: TdAccountRow): string {
           <li>该交易接口进程会被<strong>停止</strong>。</li>
           <li>该条目会从 master 的<strong>启动配置中移除</strong>，重启后不再拉起。</li>
           <li><strong>不可撤销</strong>；如需恢复只能重新添加交易接口。</li>
-          <li>请确认该接口下已无账户（有账户时删除会被服务端拒绝）。</li>
+          <li>该接口下必须已无账户（仍有账户时删除会被服务端拒绝）。</li>
         </ul>
         <div v-if="removeInterfaceError" class="ds-alert ds-alert--danger" role="alert" data-test="td-interface-remove-error">
           <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
@@ -818,6 +904,60 @@ function loginTimeText(row: TdAccountRow): string {
         >
           <span v-if="removeInterfaceSubmitting" class="ds-btn__spinner"></span>
           {{ removeInterfaceSubmitting ? '删除中…' : '确认删除' }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- 说明弹窗（#849）：接口下仍有账户时写清原因与解决路径——是**说明**不是确认框，
+         底部只有关闭动作，绝不出现「确认删除」这类会误导的按钮。
+         手机（<768）以底部面板呈现：见 scoped style 的 .td-card__blocked-modal 规则。 -->
+    <Modal
+      :open="removeBlockedOpen"
+      class="td-card__blocked-modal"
+      :title="removeBlockedTitle"
+      @close="closeRemoveBlocked"
+    >
+      <div class="td-card__confirm" data-test="td-interface-remove-blocked">
+        <p class="td-card__confirm-line">
+          <template v-if="removeBlockedAccounts.length > 0">
+            交易接口 <strong>{{ tdInterface.displayName }}</strong> 下仍有账户，需先删除这些账户才能移除接口。
+          </template>
+          <template v-else>
+            服务端判定交易接口 <strong>{{ tdInterface.displayName }}</strong> 下仍有账户，需先删除这些账户才能移除接口；
+            当前页面尚未同步到这些账户，请先刷新账户列表（或等待状态推送）后再移除接口。
+          </template>
+        </p>
+        <ul v-if="removeBlockedAccounts.length > 0" class="td-card__blocked-list">
+          <li
+            v-for="account in removeBlockedAccounts"
+            :key="account.accountId"
+            class="td-card__blocked-item"
+          >
+            <span class="td-card__blocked-name">{{ account.displayName }}</span>
+            <span class="td-card__blocked-id">{{ account.accountId }}</span>
+            <button
+              class="ds-btn ds-btn--tertiary ds-btn--sm"
+              type="button"
+              :data-test="`td-remove-blocked-goto-${account.accountId}`"
+              :aria-label="`定位到账户 ${account.displayName}（${account.accountId}）`"
+              @click="jumpToAccount(account.accountId)"
+            >
+              定位
+            </button>
+          </li>
+        </ul>
+        <p class="td-card__confirm-hint">
+          删除账户后回到本卡片底部，再点「删除交易接口」。
+        </p>
+      </div>
+      <template #footer>
+        <button
+          class="ds-btn ds-btn--secondary"
+          type="button"
+          data-test="td-interface-remove-blocked-close"
+          @click="closeRemoveBlocked"
+        >
+          关闭
         </button>
       </template>
     </Modal>
@@ -946,6 +1086,12 @@ function loginTimeText(row: TdAccountRow): string {
   opacity: 0.62;
 }
 
+/* 说明弹窗跳转的目标行：短暂高亮（1.6s 后由脚本清除），让用户在长表里一眼定位 */
+.td-card__row--flash > td {
+  background: var(--status-warning-surface-l1);
+  transition: background 0.2s ease;
+}
+
 .td-card__account-cell {
   display: flex;
   align-items: center;
@@ -1058,6 +1204,49 @@ function loginTimeText(row: TdAccountRow): string {
   color: var(--text-secondary);
 }
 
+/* 说明弹窗里的账户清单：名称 + ID + 每行的「定位」动作（账户就在同页，跳过去不丢上下文） */
+.td-card__blocked-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacer-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.td-card__blocked-item {
+  display: flex;
+  align-items: center;
+  gap: var(--spacer-8);
+  padding: var(--spacer-6) var(--spacer-8);
+  background: var(--bg-base-default);
+  border-radius: var(--radius-8);
+}
+
+.td-card__blocked-name {
+  color: var(--text-default);
+  font-weight: var(--font-weight-medium);
+}
+
+/* ID 可能很长：截断而不换行，完整值仍在「定位」按钮的 aria-label 与账户表里 */
+.td-card__blocked-id {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--body-xs-font-size);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.td-card__confirm-hint {
+  margin: 0;
+  font-size: var(--body-sm-font-size);
+  line-height: var(--body-sm-line-height);
+  color: var(--text-tertiary);
+}
+
 @media (max-width: 767.98px) {
   .td-card__head {
     align-items: flex-start;
@@ -1066,6 +1255,24 @@ function loginTimeText(row: TdAccountRow): string {
 
   .td-card__empty {
     padding: var(--spacer-16) var(--spacer-12);
+  }
+
+  /* #849：说明弹窗在手机上以底部面板呈现（信息不依赖悬停） */
+  .td-card__blocked-modal {
+    align-items: flex-end;
+    padding: 0;
+  }
+
+  .td-card__blocked-modal :deep(.ds-dialog) {
+    max-width: 100%;
+    max-height: 88vh;
+    border-bottom-right-radius: var(--radius-0);
+    border-bottom-left-radius: var(--radius-0);
+  }
+
+  /* 面板贴到屏幕下缘：底部动作条留出 iOS 安全区（与 #852 向导底栏同口径） */
+  .td-card__blocked-modal :deep(.ds-dialog__foot) {
+    padding-bottom: calc(var(--spacer-12) + env(safe-area-inset-bottom, 0px));
   }
 }
 </style>
