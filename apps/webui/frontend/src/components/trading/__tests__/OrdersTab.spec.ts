@@ -25,11 +25,18 @@ import {
   TABLE_COLUMN_STATE_VERSION,
 } from '@/composables/useTableColumnState'
 import { tdApi } from '@/api/td'
+import { userPreferencesApi } from '@/api/preferences'
 import type { TdHistoryAccountEntry } from '@/api/td'
-import type { TdOrderRow } from '@/types/api'
+import type { TdOrderRow, User } from '@/types/api'
 
 vi.mock('@/api/td', () => ({
   tdApi: { getOrders: vi.fn() },
+}))
+
+// #859：列偏好跨设备同步的远端端点。默认无登录用户 → 适配器不订阅、不发请求；
+// 只有下面的「登录用户」用例显式设置 auth.user 并预置远端投影。
+vi.mock('@/api/preferences', () => ({
+  userPreferencesApi: { get: vi.fn(), put: vi.fn() },
 }))
 
 // 虚拟滚动容器：真实 RecycleScroller 依赖 DOM 尺寸/虚拟化计算，测试以「全量渲染 + 暴露
@@ -1229,6 +1236,142 @@ describe('OrdersTab（#854 列状态机制）', () => {
       order: DEFAULT_KEYS,
       visible: DEFAULT_KEYS,
     })
+    wrapper.unmount()
+  })
+})
+
+// ===== #859：列偏好跨设备同步（顺序 / 显隐跟人走；列宽只留本设备）=====
+describe('OrdersTab（#859 列偏好跨设备同步）', () => {
+  /** 远端下发的服务端顺序（价格提前、时间隐藏）——服务端有该页面条目时以它为准 */
+  const VIEW_ORDER = [
+    'price', 'date', 'time', 'account', 'accountId', 'instrument', 'exchange', 'direction',
+    'effect', 'volume', 'traded', 'avg', 'status', 'orderId', 'strategy',
+  ]
+  const VIEW_VISIBLE = VIEW_ORDER.filter(key => key !== 'time')
+
+  /** 当前登录用户（getUserId 的默认来源 = auth store 的 user.id） */
+  function loginAs(id: number): void {
+    useAuthStore().user = {
+      id,
+      username: 'viewer',
+      display_name: 'Viewer',
+      email: '',
+      role: 'user',
+      status: 'online',
+      created_at: '2026-01-01T00:00:00Z',
+    } satisfies User
+  }
+
+  function mockRemote(value: Record<string, unknown> | null): void {
+    vi.mocked(userPreferencesApi.get).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: value === null ? null : '2026-12-14T12:34:56Z',
+    })
+    vi.mocked(userPreferencesApi.put).mockResolvedValue({
+      ok: true,
+      key: 'table-column-state',
+      value: null,
+      version: TABLE_COLUMN_STATE_VERSION,
+      updated_at: null,
+    })
+  }
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    __resetTdBatchSchedulerForTests()
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    __resetTdBatchSchedulerForTests()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('登录用户挂载：远端到达后按服务端顺序 / 显隐生效，hydrate 回声不回写远端', async () => {
+    loginAs(7)
+    mockRemote({ 'trading-data:orders': { order: VIEW_ORDER, visible: VIEW_VISIBLE } })
+    const wrapper = await mountLoaded()
+    await flushPromises()
+
+    // 服务端有该页面条目 → 以服务端为准（经 hydrate → 同一套 normalize）
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    expect(dialogColumnKeys(wrapper)).toEqual(VIEW_ORDER)
+    // 远端显隐生效：时间列不渲染，价格列仍在
+    expect(wrapper.find('.td-orders__header .td-order__col--time').exists()).toBe(false)
+    expect(wrapper.find('.td-orders__header .td-order__col--price').exists()).toBe(true)
+
+    // hydrate 触发的本地写回是回声：服务端值本来就等于它，不得再 PUT
+    expect(userPreferencesApi.put).not.toHaveBeenCalled()
+
+    // 本地状态写进「按用户命名空间」的键；无后缀旧键不被触碰（换用户不串配置）
+    const namespaced = JSON.parse(
+      localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`) ?? '{}',
+    )
+    expect(namespaced['trading-data:orders']).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: VIEW_ORDER,
+      visible: VIEW_VISIBLE,
+    })
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('远端 hydrate 后用户上移一列：上行补丁只含 order / visible，本地写命名空间键', async () => {
+    loginAs(7)
+    mockRemote({ 'trading-data:orders': { order: VIEW_ORDER, visible: VIEW_VISIBLE } })
+    const wrapper = await mountLoaded()
+    await flushPromises()
+
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    await wrapper.get('[data-test="td-column-up-date"]').trigger('click')
+    await flushPromises()
+
+    // 价格 -> 日期互换后的顺序：date 前移到第一位
+    const movedOrder = ['date', 'price', ...VIEW_ORDER.slice(2)]
+    const movedVisible = movedOrder.filter(key => VIEW_VISIBLE.includes(key))
+    expect(userPreferencesApi.put).toHaveBeenCalledTimes(1)
+    const [key, patch] = vi.mocked(userPreferencesApi.put).mock.calls[0] as [
+      string,
+      Record<string, unknown>,
+    ]
+    expect(key).toBe('table-column-state')
+    expect(patch).toEqual({
+      'trading-data:orders': { order: movedOrder, visible: movedVisible },
+    })
+    // 列宽永不进上行请求（服务端对 widths 回 400）
+    expect(JSON.stringify(patch)).not.toContain('widths')
+
+    const namespaced = JSON.parse(
+      localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`) ?? '{}',
+    )
+    expect(namespaced['trading-data:orders']).toMatchObject({
+      order: movedOrder,
+      visible: movedVisible,
+    })
+    wrapper.unmount()
+  })
+
+  it('无登录用户：不发偏好请求，仍写无后缀旧键（#858 本地路径不变）', async () => {
+    const wrapper = await mountLoaded()
+    await flushPromises()
+
+    expect(userPreferencesApi.get).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    // 默认顺序里 date 已是首列（上移按钮禁用），用价格列上移制造一次真实写入
+    await wrapper.get('[data-test="td-column-up-price"]').trigger('click')
+    await flushPromises()
+
+    expect(userPreferencesApi.put).not.toHaveBeenCalled()
+    expect(localStorage.getItem(`${TABLE_COLUMN_STATE_STORAGE_KEY}:7`)).toBeNull()
+    expect(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY)).not.toBeNull()
     wrapper.unmount()
   })
 })

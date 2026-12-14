@@ -65,6 +65,9 @@ add_library(dzweb_obj OBJECT
     data_import_store.cpp
     data_import_service.cpp
     data_import_controller.cpp
+    user_preference_schema.cpp
+    user_preference_service.cpp
+    user_preference_controller.cpp
 )
 target_link_libraries(dzweb_obj PUBLIC
     Drogon::Drogon

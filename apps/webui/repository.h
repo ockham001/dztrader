@@ -89,6 +89,15 @@ struct TdAccountRegistryRow {
     std::string account_name;
 };
 
+/// 按用户偏好持久化行（契约 rest §2.13）：`value_json` 是偏好值的 JSON 原文；`version`
+/// 是该偏好的**结构版本号**（服务端按已登记键维护，写入时落库）；`updated_at` 是最后
+/// 成功写入的 UTC ISO 8601。`user_id` 的语义是 JWT 主体（当前实现 = 用户名）。
+struct UserPreferenceRow {
+    std::string value_json;
+    int64_t version = 0;
+    std::string updated_at;
+};
+
 /// Password hashing (PBKDF2-SHA256, format: pbkdf2_sha256$iterations$salt_hex$hash_hex).
 std::string hash_password(const std::string& password);
 bool verify_password(const std::string& password, const std::string& hash);
@@ -209,6 +218,24 @@ public:
                                                  const std::vector<TdAccountRegistryRow>& rows);
     /// 删除某网关全部持久化条目（网关被移除时调用，契约 td-config §5）。
     bool delete_td_account_registry_by_gateway(const std::string& gateway);
+
+    // 用户偏好（契约 rest §2.13；ADR 0084）：platform.db 的 user_preferences 表。
+    // 持久层只做行读写、不解释 value_json / 不吞错——解析、RFC 7386 合并与形状裁决在
+    // `UserPreferenceService`（表 / 形状错误的唯一裁决处）。
+
+    /// 读一行偏好。
+    /// @param user_id  **JWT 主体**（当前实现 = 用户名），不是 `users.id`
+    /// @param pref_key 已登记偏好键（`table-column-state` 等）
+    std::optional<UserPreferenceRow> get_user_preference(const std::string& user_id,
+                                                         const std::string& pref_key);
+    /// 幂等写入一行偏好（`INSERT ... ON CONFLICT(user_id, pref_key) DO UPDATE`）。
+    /// @return true=已写入；false=SQLite 报告未变更（正常路径恒 true）
+    /// @throws std::runtime_error SQL 准备 / 执行失败（调用方映射成 500 store_failed）
+    bool put_user_preference(const std::string& user_id,
+                             const std::string& pref_key,
+                             const std::string& value_json,
+                             int64_t version,
+                             const std::string& updated_at);
 
 private:
     sqlite3* db_ = nullptr;

@@ -1,5 +1,6 @@
 #include "db_init.h"
 #include "repository.h"  // for hash_password
+#include "user_preference_schema.h"
 
 #include <sqlite3.h>
 #include <spdlog/spdlog.h>
@@ -130,6 +131,22 @@ void run_schema(sqlite3* db) {
             throw std::runtime_error(migration);
         }
         marketstore::assert_import_staging_schema(db);
+    }
+
+    // 按用户偏好表（契约 rest §2.13；ADR 0084）：新表，`CREATE TABLE IF NOT EXISTS` 足够。
+    // DDL 从表声明机械生成（唯一声明处 `user_preference_schema.cpp`），本文件不写第二份
+    // 列清单；建表失败让启动明确失败（偏好写端点不能落到缺表的库上）。
+    {
+        const dztrader::dbschema::TableSchema preference_tables[] = {
+            user_preference_table_schema(),
+        };
+        const std::string preference_ddl = dztrader::dbschema::build_schema_ddl(preference_tables);
+        rc = sqlite3_exec(db, preference_ddl.c_str(), nullptr, nullptr, &err_msg);
+        if (rc != SQLITE_OK) {
+            const std::string err = err_msg ? err_msg : "unknown";
+            sqlite3_free(err_msg);
+            throw std::runtime_error("failed to create user preferences table: " + err);
+        }
     }
 
     // Migration: add user_agent and reason columns to login_history for existing databases
