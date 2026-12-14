@@ -37,9 +37,12 @@ const BASE_PROVIDER: ProviderView = {
   config: { token: '****', endpoint: '192.168.0.20:7001' },
   config_error: null,
   sdk_version: '3.9.10',
-  product_classes: ['futures', 'option'],
-  disabled_product_classes: [{ id: 'equity', reason: 'no contract semantics fields' }],
-  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX'],
+  product_classes: ['futures', 'option', 'equity', 'fund', 'bond'],
+  disabled_product_classes: [
+    { id: 'index', reason: 'not imported in this release' },
+    { id: 'concept', reason: 'no matching product class value' },
+  ],
+  exchanges: ['SHFE', 'DCE', 'CZCE', 'CFFEX', 'INE', 'GFEX', 'SSE', 'SZSE', 'BSE'],
   scopes: ['latest', 'trading_day'],
   modes: ['fill_gaps', 'overwrite'],
 }

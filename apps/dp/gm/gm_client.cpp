@@ -103,6 +103,11 @@ ProviderRow row_from_info(const SymbolInfo& info) {
     row.call_or_put = copy_cstr(info.call_or_put);
     row.underlying_symbol = copy_cstr(info.underlying_symbol);
     row.price_tick = info.price_tick;
+    // 行级证券类型码（#855）：逐行品类判定与虚拟合约过滤的输入，SDK 适配层只透传、不重判定
+    row.sec_type1 = info.sec_type1;
+    row.sec_type2 = info.sec_type2;
+    row.sec_type = info.sec_type;
+    row.board = info.board;
     return row;
 }
 

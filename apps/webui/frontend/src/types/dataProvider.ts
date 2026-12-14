@@ -52,11 +52,11 @@ export interface ProviderConfigView {
   endpoint: string
 }
 
-/** 禁用品类及原因（契约 rest §2.12.1）：股票 / 基金 / 债券在合约字典里没有合约语义字段 */
+/** 禁用品类及原因（契约 rest §2.12.1）：`reason` 是服务端下发的英文事实，前端原样展示 */
 export interface ProviderDisabledProductClass {
-  /** 品类标识（`equity` / `fund` / `bond`） */
+  /** 品类标识（品类字典值如 `index`，或提供商侧短名如 `concept`） */
   id: string
-  /** 禁用原因（服务端给出的英文说明，前端原样展示） */
+  /** 禁用原因（服务端给出的英文说明，前端原样展示，不硬编码） */
   reason: string
 }
 
@@ -74,11 +74,11 @@ export interface ProviderView {
   config_error: string | null
   /** 实际加载的提供商 SDK 版本（SDK 缺失 = null；供排查时对齐版本） */
   sdk_version: string | null
-  /** v1 开出的品类（`futures` / `option`：合约语义字段完整） */
+  /** 请求品类（`futures` / `option` / `equity` / `fund` / `bond`；行级细分由服务端映射） */
   product_classes: string[]
-  /** 禁用品类及原因（导入向导按此禁用，本票不消费） */
+  /** 禁用品类及原因（`index` / `concept`；导入向导按此禁用并原样展示原因） */
   disabled_product_classes: ProviderDisabledProductClass[]
-  /** 可导入的交易所（国内六所） */
+  /** 可导入的交易所（平台注册表 9 家；请求时由服务端映射成提供商侧名称） */
   exchanges: string[]
   /** 支持的范围种类（契约 rest §2.12.2） */
   scopes: string[]

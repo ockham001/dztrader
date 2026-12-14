@@ -39,9 +39,12 @@ struct FetchCounts {
     std::int64_t daily_rows = 0;
     std::int64_t merged_rows = 0;
     std::int64_t staged_rows = 0;
-    std::map<std::string, std::int64_t> skipped;  ///< 跳过原因 → 行数（映射不出的行，不写占位值）
+    /// 跳过原因机器码 → 行数（映射不出的行，不写占位值）。键只能是契约 rest §2.12.3 的
+    /// 五码之一：`skip()` 只接受枚举、经 `provider_skip_reason_token()` 取码，实现里没有
+    /// 兜底 token 可写（旧的 `"unmapped"` 兜底已删除）。
+    std::map<std::string, std::int64_t> skipped;
 
-    void skip(const char* reason) { ++skipped[reason]; }
+    void skip(ProviderSkipReason reason) { ++skipped[provider_skip_reason_token(reason)]; }
 };
 
 /// 本地看门狗：GM SDK 在终端端口不通时于 C 层**无限等待**（dzdp_gm.md §2.1），
@@ -133,7 +136,6 @@ private:
 /// 两趟结果 → 暂存记录（映射 + 跳过统计 + 主键重复守卫）。
 [[nodiscard]] bool build_staged_records(const std::vector<ProviderRow>& merged,
                                         const FetchOptions& options,
-                                        FetchProductClass product_class,
                                         std::unordered_set<std::string>& seen,
                                         std::vector<InstrumentRecord>& records,
                                         FetchCounts& counts,
@@ -143,9 +145,17 @@ private:
         if (options.scope.kind == FetchScopeKind::TradingDay && !row.has_daily) {
             continue;
         }
-        MappedRecordResult mapped = map_provider_row(row, product_class);
+        // 品类按行判定（#855）：不再把「本次请求的品类」当成整批行的品类。
+        MappedRecordResult mapped = map_provider_row(row);
         if (!mapped.record.has_value()) {
-            counts.skip(mapped.skip_reason != nullptr ? mapped.skip_reason : "unmapped");
+            if (!mapped.skip_reason.has_value()) {
+                // 映射层契约：无记录 ⇔ 有原因码。两者都空是实现缺陷，明确失败而不是静默丢行。
+                failure =
+                    ProviderFailure{ImportBatchFailure::InternalError, 0,
+                                    "provider row mapping returned no record and no reason", false};
+                return false;
+            }
+            counts.skip(*mapped.skip_reason);
             continue;
         }
         const std::string& instrument_id = mapped.record->instrument_id;
@@ -355,28 +365,32 @@ int run_fetch(const std::vector<std::string_view>& args) {
 
     FetchWatchdog watchdog(options.timeout_seconds);
     const auto started = std::chrono::steady_clock::now();
-    const std::string exchanges_csv = fetch_exchanges_csv(options.exchanges);
-
-    std::fprintf(stderr,
-                 "info: fetch started | batch_id=%lld provider=\"%s\" scope=\"%s\" "
-                 "product_classes=\"%s\" exchanges=\"%s\" mode=\"%s\" timeout_s=%d\n",
-                 static_cast<long long>(batch_id), options.provider.c_str(),
-                 std::string(fetch_scope_token(options.scope)).c_str(),
-                 fetch_product_classes_csv(options.product_classes).c_str(), exchanges_csv.c_str(),
-                 marketstore::instrument_import_mode_token(options.mode), options.timeout_seconds);
-    if (options.scope.kind == FetchScopeKind::TradingDay) {
-        std::fprintf(stderr, "info: fetch trade date | date=\"%s\"\n",
-                     options.scope.trading_day.c_str());
-    } else {
-        std::fprintf(stderr,
-                     "info: fetch scope latest | note=\"latest snapshot includes delisted "
-                     "contracts; the trade date filter is deliberately omitted\"\n");
-    }
 
     // ---- 两趟取数 + 映射（任何提供商失败 / 本地异常都写批次 failure 后退出）
     FetchCounts counts;
     std::vector<InstrumentRecord> records;
     try {
+        // 请求方向交易所映射（平台 id → 提供商侧名称；契约 instrument §5）在 try 内完成：
+        // 未映射的交易所是编程错误（`parse_fetch_options` 已 fail-closed），要能把批次写成
+        // failed 而不是让异常穿过到进程外。
+        const std::string exchanges_csv = fetch_exchanges_csv(options.exchanges);
+        std::fprintf(stderr,
+                     "info: fetch started | batch_id=%lld provider=\"%s\" scope=\"%s\" "
+                     "product_classes=\"%s\" exchanges=\"%s\" mode=\"%s\" timeout_s=%d\n",
+                     static_cast<long long>(batch_id), options.provider.c_str(),
+                     std::string(fetch_scope_token(options.scope)).c_str(),
+                     fetch_product_classes_csv(options.product_classes).c_str(),
+                     exchanges_csv.c_str(), marketstore::instrument_import_mode_token(options.mode),
+                     options.timeout_seconds);
+        if (options.scope.kind == FetchScopeKind::TradingDay) {
+            std::fprintf(stderr, "info: fetch trade date | date=\"%s\"\n",
+                         options.scope.trading_day.c_str());
+        } else {
+            std::fprintf(stderr,
+                         "info: fetch scope latest | note=\"latest snapshot includes delisted "
+                         "contracts; the trade date filter is deliberately omitted\"\n");
+        }
+
         GmClient client(config.endpoint, config.token);
         const std::string sdk_version = client.sdk_version();
         client.connect();
@@ -433,8 +447,7 @@ int run_fetch(const std::vector<std::string_view>& args) {
                 return fail_batch(*store, batch_id, config, failure);
             }
             counts.merged_rows += static_cast<std::int64_t>(merged.size());
-            if (!build_staged_records(merged, options, product_class, seen, records, counts,
-                                      failure)) {
+            if (!build_staged_records(merged, options, seen, records, counts, failure)) {
                 return fail_batch(*store, batch_id, config, failure);
             }
         }

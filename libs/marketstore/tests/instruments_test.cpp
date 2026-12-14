@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <string>
@@ -255,6 +256,26 @@ TEST_F(InstrumentsTest, BusinessKeyIsInstrumentId) {
 
 TEST_F(InstrumentsTest, RejectionReasonReturnsNullForValidRow) {
     EXPECT_EQ(instrument_rejection_reason(make_record("rb2701"), "dztd_test"), nullptr);
+}
+
+TEST_F(InstrumentsTest, ProductClassDictionaryIncludesRepoForTreasuryRepo) {
+    // 契约 instrument §6：字典 18 值，`repo` 承载国债逆回购（**不是** `bond`）。写端取值域
+    // 以本清单为准；C++ `DzProductClass` 保持 16 值，不要求扩公开 C API 枚举（ADR 0071
+    // 决策 4 的 Amend 已登记 #844 的这次新增）。
+    EXPECT_EQ(std::size(kInstrumentProductClasses), 18U);
+    EXPECT_TRUE(is_known_product_class("repo"));
+    EXPECT_TRUE(is_known_product_class("cb"));
+    EXPECT_TRUE(is_known_product_class("equity"));
+    EXPECT_FALSE(is_known_product_class("lof"));  // LOF 落 `fund`，不是字典值
+
+    // 逆回购行是合法写端取值：同一行除品类（与证券行正常排除的 product_id）外都合法。
+    InstrumentRecord record = make_record("204001.SSE");
+    record.exchange_id = "SSE";
+    record.product_class = "repo";
+    record.product_id.clear();  // 契约 §5.2：证券品类写 NULL（应用层规则，归 #856）
+    record.contract_size = 1;
+    record.price_tick = 0.005;
+    EXPECT_EQ(instrument_rejection_reason(record, "dzdp_gm"), nullptr);
 }
 
 TEST_F(InstrumentsTest, RejectionReasonsMatchContractCodes) {

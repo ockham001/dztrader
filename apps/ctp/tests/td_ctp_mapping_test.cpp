@@ -920,7 +920,7 @@ TEST(ToInstrumentRecordTest, TasMapsToTas) {
     EXPECT_EQ(to_instrument_record(f).product_class, "tas");
 }
 
-/// 漂移守卫：CTP 映射产出的 `product_class` 必须能被写端取值域接受（契约 §6 的 17 值字典）。
+/// 漂移守卫：CTP 映射产出的 `product_class` 必须能被写端取值域接受（契约 §6 的 18 值字典）。
 /// 两份清单（映射枚举 → 文本 / 写端字典）若不一致，合法柜台数据会在写端被整批拒行。
 TEST(ToInstrumentRecordTest, ProductClassTextIsAcceptedByWriteEndDictionary) {
     const TThostFtdcProductClassType kProductClasses[] = {

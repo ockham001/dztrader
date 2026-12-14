@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <stdexcept>
 
 #include <dztrader/core/exchange.h>
 
@@ -70,12 +71,26 @@ bool contains(const std::vector<FetchProductClass>& values, FetchProductClass va
 }
 
 bool parse_product_class(std::string_view text, FetchProductClass& out) {
+    // 请求 token 只有五个家族（契约 rest §2.12.1）；`etf` / `cb` / `repo` 等行级细分不是
+    // 请求 token，传进来按「不支持的品类」拒绝（避免用户以为能按行级品类取数）。
     if (text == FetchOptions::kProductClassFutures) {
         out = FetchProductClass::Futures;
         return true;
     }
     if (text == FetchOptions::kProductClassOption) {
         out = FetchProductClass::Option;
+        return true;
+    }
+    if (text == FetchOptions::kProductClassEquity) {
+        out = FetchProductClass::Equity;
+        return true;
+    }
+    if (text == FetchOptions::kProductClassFund) {
+        out = FetchProductClass::Fund;
+        return true;
+    }
+    if (text == FetchOptions::kProductClassBond) {
+        out = FetchProductClass::Bond;
         return true;
     }
     return false;
@@ -116,26 +131,62 @@ std::string_view fetch_product_class_token(FetchProductClass product_class) noex
             return FetchOptions::kProductClassFutures;
         case FetchProductClass::Option:
             return FetchOptions::kProductClassOption;
+        case FetchProductClass::Equity:
+            return FetchOptions::kProductClassEquity;
+        case FetchProductClass::Fund:
+            return FetchOptions::kProductClassFund;
+        case FetchProductClass::Bond:
+            return FetchOptions::kProductClassBond;
     }
     return FetchOptions::kProductClassFutures;
 }
 
 std::int64_t fetch_product_class_sec_type1(FetchProductClass product_class) noexcept {
-    // 复合分类码（#817 探针实测）：期货 1040、期权 1050。**不是** Python 枚举里的 4/5——
-    // 传 4 会 status=0 + 0 行静默空结果（docs/components/dzdp_gm.md §3.1）。
+    // 复合分类码（#817 / #843 探针实测）：期货 1040、期权 1050、股票 1010、基金 1020、
+    // 债券 1030。**不是** Python 枚举里的 4/5——传 4 会 status=0 + 0 行静默空结果
+    // （docs/components/dzdp_gm.md §3.1；五个品类码的全扫记录见同文件 §7）。
     switch (product_class) {
         case FetchProductClass::Futures:
             return 1040;
         case FetchProductClass::Option:
             return 1050;
+        case FetchProductClass::Equity:
+            return 1010;
+        case FetchProductClass::Fund:
+            return 1020;
+        case FetchProductClass::Bond:
+            return 1030;
     }
     return 1040;
 }
 
-std::vector<std::string> default_fetch_exchanges() {
+std::vector<std::string> default_fetch_exchanges(
+    const std::vector<FetchProductClass>& product_classes) {
+    bool wants_futures_venues = false;
+    bool wants_securities_venues = false;
+    for (const FetchProductClass product_class : product_classes) {
+        switch (product_class) {
+            case FetchProductClass::Futures:
+                wants_futures_venues = true;
+                break;
+            case FetchProductClass::Option:
+                // 期权横跨两族：商品期权在期货所，股票 / 指数期权在证券场所（官方分类码
+                // 105001 / 105002 / 105003；docs/components/dzdp_gm.md §7）。
+                wants_futures_venues = true;
+                wants_securities_venues = true;
+                break;
+            case FetchProductClass::Equity:
+            case FetchProductClass::Fund:
+            case FetchProductClass::Bond:
+                wants_securities_venues = true;
+                break;
+        }
+    }
     std::vector<std::string> exchanges;
     for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
-        if (info.is_cn_futures) {
+        // 注册表的场所种类只有两种（国内期货所 / 证券场所），`is_cn_futures` 是唯一判据。
+        // 新增第三种场所时这条假设失效，`fetch_options_test` 的场所种类守卫会红（强制显式决策）。
+        if (info.is_cn_futures ? wants_futures_venues : wants_securities_venues) {
             exchanges.emplace_back(info.id);
         }
     }
@@ -143,7 +194,9 @@ std::vector<std::string> default_fetch_exchanges() {
 }
 
 bool is_supported_exchange(std::string_view exchange_id) noexcept {
-    return dztrader::is_cn_futures(exchange_id);
+    // 别名表的键 = 导入路径支持的平台交易所集合；未登记（含大小写不符 / 未映射的证券场所
+    // 之外的值）一律 fail-closed。表与 `libs/core` 注册表的一致性由 provider_mapping_test 钉住。
+    return !map_platform_exchange_to_provider(exchange_id).empty();
 }
 
 std::string_view fetch_scope_token(const FetchScope& scope) noexcept {
@@ -179,11 +232,18 @@ nlohmann::json fetch_request_json(const FetchOptions& options) {
 
 std::string fetch_exchanges_csv(const std::vector<std::string>& exchanges) {
     std::string csv;
-    for (const std::string& exchange : exchanges) {
+    for (const std::string& platform_id : exchanges) {
+        // 请求方向：平台 id → 提供商侧名称（`SSE → SHSE`，其余同名；契约 instrument §5）。
+        const std::string_view provider_name = map_platform_exchange_to_provider(platform_id);
+        if (provider_name.empty()) {
+            // 参数解析阶段已 fail-closed；走到这里说明注册表新增了未登记别名的交易所。
+            throw std::invalid_argument(
+                std::format("provider exchange not mapped | exchange=\"{}\"", platform_id));
+        }
         if (!csv.empty()) {
             csv.push_back(',');
         }
-        csv += exchange;
+        csv += provider_name;
     }
     return csv;
 }
@@ -317,9 +377,9 @@ FetchOptionsParseResult parse_fetch_options(const std::vector<std::string_view>&
         }
     }
 
-    // ---- 交易所：缺省 = 注册表里的国内期货所 ----
+    // ---- 交易所：缺省 = 按请求品类家族从注册表派生（见 default_fetch_exchanges）----
     if (exchange_texts.empty()) {
-        options.exchanges = default_fetch_exchanges();
+        options.exchanges = default_fetch_exchanges(options.product_classes);
     } else {
         for (const std::string_view text : exchange_texts) {
             if (!is_supported_exchange(text)) {
@@ -391,11 +451,14 @@ FetchOptionsParseResult parse_fetch_options(const std::vector<std::string_view>&
 std::string fetch_usage() {
     return "usage: dzdp_gm fetch [options]\n"
            "\n"
-           "  --product-class <futures|option>   required; repeatable or comma separated\n"
-           "  --exchange <EX>                    default: every domestic futures exchange in "
-           "the\n"
-           "                                     platform registry (SHFE INE CFFEX DCE CZCE "
-           "GFEX);\n"
+           "  --product-class <futures|option|equity|fund|bond>\n"
+           "                                     required; repeatable or comma separated\n"
+           "  --exchange <EX>                    default: venues matching the requested "
+           "classes\n"
+           "                                     (futures -> domestic futures exchanges; "
+           "option ->\n"
+           "                                     both families; equity/fund/bond -> SSE "
+           "SZSE BSE);\n"
            "                                     repeatable or comma separated\n"
            "  --scope <latest|trading_day>       required; no default\n"
            "                                       latest      = latest snapshot: all history, "

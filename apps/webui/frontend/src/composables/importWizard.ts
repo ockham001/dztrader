@@ -20,6 +20,9 @@ const EXCHANGE_LABELS: Readonly<Record<string, string>> = {
   DCE: '大连商品交易所',
   CZCE: '郑州商品交易所',
   GFEX: '广州期货交易所',
+  SSE: '上海证券交易所',
+  SZSE: '深圳证券交易所',
+  BSE: '北京证券交易所',
 }
 
 /** 交易所展示名：未登记的 id 原样返回（目录新增交易所时不会渲染成空白） */
@@ -27,13 +30,15 @@ export function exchangeLabel(id: string): string {
   return EXCHANGE_LABELS[id] ?? id
 }
 
-/** 品类 id → 中文名（`equity` / `fund` / `bond` 是**禁用品类**，仍要能显示名字） */
+/** 品类 id → 中文名（含禁用品类：`index` / `concept` 仍要能显示名字） */
 const PRODUCT_CLASS_LABELS: Readonly<Record<string, string>> = {
   futures: '期货',
   option: '期权',
   equity: '股票',
   fund: '基金',
   bond: '债券',
+  index: '指数',
+  concept: '概念板块',
 }
 
 /** 品类展示名：未登记 token 原样返回 */
@@ -45,6 +50,9 @@ export function productClassLabel(id: string): string {
 const PRODUCT_CLASS_DESCRIPTIONS: Readonly<Record<string, string>> = {
   futures: '导入期货合约；补历史或修库时选它。',
   option: '导入期权合约；补期权链时建议同时选期货，否则标的未入库的行会被整行拒绝。',
+  equity: '导入沪 / 深 / 京股票（含 B 股）的合约信息。',
+  fund: '导入上市基金（ETF / LOF / REITs）的合约信息。',
+  bond: '导入债券家族的合约信息（可转债 / 国债逆回购按行级类型码落成各自品类）。',
 }
 
 /** 品类说明：未登记 token 返回空串（组件只渲染非空说明） */
@@ -53,16 +61,14 @@ export function productClassDescription(id: string): string {
 }
 
 /**
- * 禁用品类的完整说明（契约 rest §2.12.1 + #812「品类范围」拍板）。
+ * 禁用品类的展示文本（契约 rest §2.12.1）。
  *
- * 服务端只给一句英文原因（`no contract semantics fields`），界面必须**可见地**说明代价：
- * 强行导入只能填占位值污染字典、或被迫放宽写端校验。英文原因作为原始依据附在后面。
+ * **只渲染服务端下发的 `reason`**：前端不得硬编码品类清单或与事实不符的说明，本地化
+ * 也只能是等价翻译、不得新增断言。旧文案「没有合约语义字段」已被 #843 真机探针推翻
+ * （证券行同时有 `price_tick` 与 `multiplier`），不得复活。
  */
 export function disabledProductClassText(reason: string): string {
-  const base =
-    '合约字典没有它的合约语义字段（合约乘数、最小变动价位）；强行导入只能填占位值污染字典，' +
-    '或被迫放宽写端校验，因此本版禁用'
-  return reason === '' ? base : `${base}（服务端原因：${reason}）`
+  return reason
 }
 
 /** 导入模式 id → 中文名 */

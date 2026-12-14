@@ -91,9 +91,15 @@ inline constexpr std::array<std::string_view, 7> kImportBatchStatuses = {
 inline constexpr std::string_view kImportScopeLatest = "latest";
 inline constexpr std::string_view kImportScopeTradingDay = "trading_day";
 
-/// 创建批次请求的 `product_classes` 元素词表（契约 rest §2.12.2；v1 只开期货 / 期权）。
+/// 创建批次请求的 `product_classes` 元素词表（契约 rest §2.12.2 / instrument §6）。
+///
+/// 这是**请求品类**（提供商目录的可选集），不含 `etf` / `cb` / `repo` 这类行级细分：
+/// 行级 `product_class` 由提供商映射层按行判定（#855），两者不是同一个维度。
 inline constexpr std::string_view kImportProductClassFutures = "futures";
 inline constexpr std::string_view kImportProductClassOption = "option";
+inline constexpr std::string_view kImportProductClassEquity = "equity";
+inline constexpr std::string_view kImportProductClassFund = "fund";
+inline constexpr std::string_view kImportProductClassBond = "bond";
 
 /// 是否合法批次状态 token
 [[nodiscard]] inline bool is_import_batch_status(std::string_view status) noexcept {
