@@ -16,6 +16,16 @@
 #                                             # CLOSED 未合并 → exit 2；未 armed → 提示
 #                                             # closeout / 手动 arm（不静默 exit 0 让 agent
 #                                             # 以为已合并）；总时长仍受 WAIT_CI_TIMEOUT 约束
+#                                             # **MERGED 后另打一行 main run 回执**（#894）：
+#                                             # `main run <id> <status>/<conclusion> <url>`
+#                                             # ——用 merge commit 查一次 main 的 ci.yml
+#                                             # run，**只回执、不等待**，查不到降级成
+#                                             # 明确提示，exit 0 语义不变（下面详述）
+#   ./scripts/wait-ci.sh --pr <n> --json      # 合并回执改输出一行 JSON（#894，agent 消费）：
+#                                             # {pr, state, merged_at, merge_commit,
+#                                             #  main_run:{id,status,conclusion,url}|null}
+#                                             # 其余进度行不变。--json 的合法用法只有两条：
+#                                             # 本行与 --evidence（#710）
 #   ./scripts/wait-ci.sh --pr <n> --no-await-merge
 #                                             # 退回旧行为：CI 绿即 exit 0，不查合并态
 #                                             # （等价 WAIT_CI_AWAIT_MERGE=0；只想确认 CI 绿、
@@ -62,6 +72,14 @@
 # （`gh api runs/<id>/jobs`、`gh pr checks` + sleep）是用量的 7 倍于 wait-ci，9 个手写循环
 # 合计 109 分钟；根因是 wait-ci 没有「job 级单次快照」，想看「哪个 job 慢/红、卡在哪个 step」
 # 只能手写 API。**等 CI 只允许本脚本**（AGENTS §五 / ticket-closeout §8）。
+#
+# 为什么需要合并回执（#894，2026-12-15 波末 retro）：`--pr` 在 PR MERGED 后即 exit 0，
+# main 上的 push run 不在任何人的等待面上——本波 13 张票全部 MERGED，其中 #886 的
+# main run 49318317223 的 `Linux (GCC Release)` + required check 红了一小时无人 rerun
+# （同改动的 PR run 是绿的 = flake，本该一次 rerun + 一行登记）。AGENTS §五.3「CI 红先修红、
+# 不叠加新改动」在合并后没有落点。回执是**只读的一次查询**：不等待（main run 要 ~15 分钟，
+# 把它塞进收尾会把等待预算吃在收尾之后）、不改退出码（回执红不等于本次收尾失败，它是下一
+# 个动作的输入）、查不到也只是降级提示。
 #
 # 环境变量:
 #   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
@@ -215,8 +233,20 @@ for a in "$@"; do
     esac
     prev="$a"
 done
+# pr view 的三种取数形态（同一个 repo/view 分支，按 --json 字段集分流）：
+#   merge   = 合并态（state / mergeStateStatus / autoMergeRequest / mergedAt）
+#   commit  = 合并回执的 merge commit（#894）
+#   head    = head sha（--new-run / --rerun-failed 的解析）
+pr_view_kind="head"
 case ",$json_fields," in
-    *",autoMergeRequest,"*|*",mergeStateStatus,"*) pr_view_merge=1 ;;
+    *",autoMergeRequest,"*|*",mergeStateStatus,"*)
+        pr_view_merge=1
+        pr_view_kind="merge"
+        ;;
+    *",mergeCommit,"*)
+        pr_view_merge=0
+        pr_view_kind="commit"
+        ;;
     *) pr_view_merge=0 ;;
 esac
 case "${1:-}/${2:-}" in
@@ -244,13 +274,29 @@ case "${1:-}/${2:-}" in
                     "${FAKE_GH_PR_MERGE_STATUS:-CLEAN}" \
                     "${FAKE_GH_PR_MERGED_AT:--}"
             fi
+        elif [ "$pr_view_kind" = "commit" ]; then
+            # 合并回执的 merge commit（#894）：FAKE_GH_MERGECOMMIT_ERR 模拟取数失败
+            # （gh 报错 + 非 0），验证 merge_commit=unknown 降级；否则给
+            # FAKE_GH_MERGE_COMMIT（默认空 = 读不到，与「字段为空」的真实形态一致）。
+            if [ -n "${FAKE_GH_MERGECOMMIT_ERR:-}" ]; then
+                printf "%s\n" "$FAKE_GH_MERGECOMMIT_ERR" >&2
+                exit 1
+            fi
+            printf "%s\n" "${FAKE_GH_MERGE_COMMIT:-}"
         else
             printf "%s\n" "${FAKE_GH_PR_HEAD:-0123456789abcdef}"
         fi
         ;;
     pr/merge) printf "%s\n" "${FAKE_GH_MERGE_OUT:-auto-merge enabled}"; exit "${FAKE_GH_MERGE_RC:-0}" ;;
     pr/list) seq_get prlist ;;
-    run/list) seq_get runlist ;;
+    run/list)
+        case ",$json_fields," in
+            # main run 回执（#894）：PR MERGED 后按 merge commit 查一次 main 的 ci.yml run。
+            # 字段集带 url 是这条查询的签名（其它 run list 调用只要 databaseId/headSha/status）。
+            *",url,"*) seq_get mainrun ;;
+            *) seq_get runlist ;;
+        esac
+        ;;
     run/view)
         case ",$json_fields," in
             # --evidence（#710）：一次调用同时拿 run 元数据 + 逐 job 明细（含 steps）。
@@ -814,6 +860,138 @@ EOF
     _want_err "timeout after"
     _end
 
+    # ===== #894：合并后 main run 回执（PR MERGED → 查一次、打印一行、不等待）========
+    #
+    # 事实（2026-12-15 波末 retro）：本波 13 张票全部 MERGED，但 main 的 push run 没有
+    # 任何回执——`--pr` 在 MERGED 那一刻 exit 0，main run 不在任何人的等待面上；run
+    # 49318317223 的 required check 因此红了一小时无人 rerun。下面钉四件事：回执形态、
+    # 「查不到 main run」的降级（不报错、exit 0 不变）、--json 字段、以及「没合并就
+    # 完全不查 main」（回执是合并后的动作，不是每次 --pr 都多打两次 API）。
+
+    _begin "main run receipt: merged PR prints its main ci.yml run"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+49318317223	completed	failure	https://github.com/o/r/actions/runs/49318317223
+EOF
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out "PR #886 MERGED"
+    _want_out "main run 49318317223 completed/failure https://github.com/o/r/actions/runs/49318317223"
+    _want_call "pr view 886 --json mergeCommit"
+    _want_call "run list --commit 762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1 --workflow ci.yml --branch main"
+    _want_no_call "pr merge"
+    _end
+
+    # 合并刚发生时常读到 in_progress/queued：回执必须把这个状态说清楚，且**不等待**
+    # （不查 job 明细、不再进等待循环）。
+    _begin "main run receipt: a still-running main run is reported, not awaited"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+49320000099	in_progress	-	https://github.com/o/r/actions/runs/49320000099
+EOF
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out "main run 49320000099 in_progress/- https://github.com/o/r/actions/runs/49320000099"
+    _want_out "is still in_progress"
+    _want_no_call "run view 49320000099"
+    _end
+
+    # Actions 还没把 run 建出来（合并后几秒内很常见）：降级成明确一行 + 自查命令，
+    # 不报错、不改 exit 0——回执是附加信息，读不到不该把「CI 绿 + 已合并」判成失败。
+    _begin "main run receipt: no main run degrades without changing exit 0"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out "PR #886 MERGED"
+    _want_out "no main run found for merge commit 762715dafb0f"
+    _want_out "wait-ci.sh --status --branch main"
+    _end
+
+    _begin "main run receipt: unreadable merge commit degrades to unknown"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGECOMMIT_ERR="could not resolve to a PullRequest"
+    _wrun --pr 886
+    unset FAKE_GH_MERGECOMMIT_ERR
+    _want_rc 0
+    _want_out "merge_commit=unknown"
+    _end
+
+    # --json（#894 AC2）：回执行改成一行 JSON，供 agent 用 jq 消费；人类回执行不再打，
+    # 其余进度行不变。
+    _begin "--json on --pr prints the main run receipt as one JSON object"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+49318317223	completed	failure	https://github.com/o/r/actions/runs/49318317223
+EOF
+    _wrun --pr 886 --json
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out '"merge_commit":"762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"'
+    _want_out '"main_run":{"id":49318317223,"status":"completed","conclusion":"failure","url":"https://github.com/o/r/actions/runs/49318317223"}'
+    _want_no_out "main run 49318317223 completed/failure"
+    _end
+
+    _begin "--json on --pr reports a missing main run as null"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _wrun --pr 886 --json
+    unset FAKE_GH_MERGE_COMMIT
+    _want_rc 0
+    _want_out '"main_run":null'
+    _end
+
+    # 未合并（含「未 armed 不空等」的终态）→ 完全不查 main：合并态是回执的前置。
+    _begin "main run receipt: an open PR never queries main"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+OPEN	no	BLOCKED	-
+EOF
+    _wrun --pr 886
+    _want_rc 0
+    _want_out "the PR is NOT merged"
+    _want_no_call "mergeCommit"
+    _want_no_call "run list --commit"
+    _end
+
     # ===== #710：--evidence / --rerun-job（flake 取证唯一入口）===============
     # 夹具按 #694 的真实形态构造：run 48115473326 的 attempt 1/2/3 全绿（Windows
     # (ctp-master) 的 3 个 job id 见 .cache/handoff/2026-12-09-694-close.md）；
@@ -906,8 +1084,10 @@ EOF
     _want_rc 2
     _end
 
-    _begin "--json without --evidence is a usage error"
-    _wrun --json --pr 5
+    # --json 的第二个合法用途是 --pr 的合并回执（#894）；不产出回执的组合（--status /
+    # --rerun-failed / --rerun-job / --new-run）一律按参数错误拒绝，避免给出空 JSON。
+    _begin "--json without --evidence or --pr is a usage error"
+    _wrun --json --status --pr 5
     _want_rc 2
     _want_err "only valid with --evidence"
     _end
@@ -1151,7 +1331,7 @@ fi
 if [ "$SELFTEST" -eq 1 ]; then
     selftest_wait_ci
     rc=$?
-    [ "$rc" -eq 0 ] && printf 'selftest: wait-ci status --jobs + new-run + evidence/rerun-job ok\n'
+    [ "$rc" -eq 0 ] && printf 'selftest: wait-ci status --jobs + new-run + evidence/rerun-job + main-run receipt ok\n'
     exit "$rc"
 fi
 
@@ -1183,8 +1363,14 @@ if [ -n "$RERUN_JOB" ] && [ "$RERUN_FAILED" -eq 1 ]; then
     exit 2
 fi
 if [ "$EVIDENCE_JSON" -eq 1 ] && [ "$EVIDENCE" -ne 1 ]; then
-    echo "error: --json is only valid with --evidence" >&2
-    exit 2
+    # #894：--json 的第二个合法用途是 --pr 的合并回执（main run 的结构化回执）。不产出
+    # 回执的组合（--status / --rerun-failed / --rerun-job / --new-run）一律按参数错误
+    # 拒绝：静默接受等于给了个空 JSON，调用方会以为拿到了回执。
+    if [ "$MODE" != "pr" ] || [ "$STATUS" -eq 1 ] || [ "$RERUN_FAILED" -eq 1 ] ||
+        [ -n "$RERUN_JOB" ] || [ "$NEW_RUN" -eq 1 ]; then
+        echo "error: --json is only valid with --evidence, or with --pr (main run receipt)" >&2
+        exit 2
+    fi
 fi
 if [ -n "$ATTEMPT" ] && [ "$EVIDENCE" -ne 1 ]; then
     echo "error: --attempt is only valid with --evidence (use --run <id> to pick a run)" >&2
@@ -1478,6 +1664,95 @@ print_pr_merge_state() { # <pr>
     return 0
 }
 
+# ---- 合并后 main run 回执（#894）-----------------------------------------------
+#
+# 事实（2026-12-15 波末 retro）：本波 13 张票全部 MERGED，但 main 上的 push run 没有
+# 任何回执——`--pr` 在 PR MERGED 那一刻就 exit 0，main 的 ci.yml run 不在任何人的等待
+# 面上；run 49318317223（#886 的 squash 762715da）的 `Linux (GCC Release)` 因此红着
+# 一小时没人 rerun。AGENTS §五.3「CI 红先修红」在合并后没有落点。
+#
+# 这里补的是**回执**，不是等待：PR MERGED 的终态里多做两次只读查询
+# （`gh pr view --json mergeCommit` + `gh run list --commit <sha>`），打印一行
+# `main run <id> <status>/<conclusion> <url>`。**不等待、不改变 exit 0**——main run 常要
+# 15 分钟左右才结束，wait-ci 的收尾语义是「CI 绿 + 合并已发生」，把它变成阻塞会把整张
+# 票的等待预算吃在收尾之后（与 #633 C3 把「等合并」从 CI 等待里拆出来同一取舍）。
+# 要不要跟进（--run <id> / --rerun-failed / 按红修复）由读回执的人决定。
+#
+# 取数降级（三种都**不报错、不改退出码**）：
+#   * merge commit 读不到（gh 出错 / 字段为空）→ 打印 merge_commit=unknown
+#   * merge commit 没有 run（Actions 还没建出来，或 ci.yml 没在这条 push 上跑）
+#     → 打印 no main run found + 自查命令
+#   * 这两种都与「回执是红」区分开：红是结论，取不到只是没拿到信息。
+#
+# 为什么按 commit 而不是 `--branch main`：squash 合并后 main 的 head 就是 merge commit；
+# `--branch main` 只能取最新一个 run，下一次合并就把它挤掉——回执必须钉在本次合并上。
+
+# 读一次 PR 的 merge commit（不用 fetch_pr_merge_state：那是合并态，不含 commit）。
+resolve_pr_merge_commit() { # <pr>：输出 merge commit sha，读不到输出空
+    "$GH_BIN" pr view "$1" --json mergeCommit --jq '.mergeCommit.oid // empty' 2>/dev/null || true
+}
+
+# 按 commit 查 main 的 ci.yml run：输出 "databaseId\tstatus\tconclusion\turl"；
+# 没有 run 时 databaseId 为空（gh 的 jq 对空数组取 [0] 得到 null，这里归一成空串），
+# 取数失败原样返回非 0。ci.yml 过滤与 wait_run_for_sha 同一口径（#618：同一 commit 上
+# 还有 docs / pr-body 等 workflow，不过滤会拿到错误的 run）。
+main_run_for_commit() { # <commit-sha>
+    local sha="$1"
+    "$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --branch main --limit 10 \
+        --json databaseId,headSha,status,conclusion,url \
+        --jq "[.[] | select(.headSha == \"$sha\")] | .[0] | [(.databaseId // \"\"), (.status // \"\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
+        2>/dev/null
+}
+
+# PR MERGED 后打印 main run 回执。**恒定返回 0**（回执是附加信息，读不到不改结论）；
+# EVIDENCE_JSON=1（--pr --json）时回执行改成一行 JSON。
+print_main_run_receipt() { # <pr>
+    local pr="$1" sha raw id status conclusion url
+    sha="$(resolve_pr_merge_commit "$pr")"
+    if [ -z "$sha" ]; then
+        if [ "$EVIDENCE_JSON" -eq 1 ]; then
+            printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":null,"main_run":null}\n' \
+                "$pr" "$PR_STATE" "$PR_MERGED_AT"
+        else
+            printf 'wait-ci: PR #%s merge_commit=unknown (cannot read the merge commit); main run receipt skipped\n' "$pr"
+            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+        fi
+        return 0
+    fi
+    if ! raw="$(main_run_for_commit "$sha")"; then
+        if [ "$EVIDENCE_JSON" -eq 1 ]; then
+            printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":null}\n' \
+                "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
+        else
+            printf 'wait-ci: cannot read the main runs for merge commit %s; main run receipt skipped\n' "${sha:0:12}"
+            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+        fi
+        return 0
+    fi
+    IFS=$'\t' read -r id status conclusion url <<<"$raw"
+    if [ -z "$id" ]; then
+        if [ "$EVIDENCE_JSON" -eq 1 ]; then
+            printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":null}\n' \
+                "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
+        else
+            printf 'wait-ci: no main run found for merge commit %s (ci.yml on main; Actions may not have created it yet)\n' "${sha:0:12}"
+            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+        fi
+        return 0
+    fi
+    if [ "$EVIDENCE_JSON" -eq 1 ]; then
+        printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":{"id":%s,"status":"%s","conclusion":"%s","url":"%s"}}\n' \
+            "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha" "$id" "$status" "$conclusion" "$url"
+        return 0
+    fi
+    printf 'main run %s %s/%s %s\n' "$id" "$status" "$conclusion" "$url"
+    if [ "$status" != "completed" ]; then
+        printf 'wait-ci: main run %s is still %s; not waiting (follow it with ./scripts/wait-ci.sh --run %s)\n' \
+            "$id" "$status" "$id"
+    fi
+    return 0
+}
+
 # 重 arm 一次。为什么重 arm 而不是只等：GitHub 的 auto-merge 偶尔不触发（#632 实证），
 # 而重跑一条 `gh pr merge --auto --squash` 是幂等且立即生效的。失败不当作终态——
 # PR 可能恰好已合并（gh 会报 already merged），下一轮复查会拿到 MERGED。
@@ -1536,6 +1811,8 @@ await_pr_merge() { # <pr>（每个终态都用 exit，故无返回值）
             MERGED)
                 echo "CI green: PR #$pr"
                 echo "PR #$pr MERGED (merged_at=$PR_MERGED_AT)"
+                # #894：合并回执——只打印一行 main run，不等待、不改变 exit 0。
+                print_main_run_receipt "$pr"
                 exit 0
                 ;;
             CLOSED)

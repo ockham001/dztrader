@@ -17,6 +17,15 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
      可选项。`--rerun-failed` 的提示出现时就写，不要等「有合适的票」。
    - **本票已经收尾（PR 已合并）才发现**：由波末收口票或下一张动 `docs/` 的票补登记，
      在 issue/PR 里写明「补登记 #N 的 flake」即可；**不得以「无票据载体」跳过**。
+   - **flake 已确认、PR 会先合并（auto-merge 竞速）**：`--rerun-failed` 重跑绿会立刻触发 auto-merge，
+     「登记行随本票 PR 落地」来不及才是常态。**不要为了一行登记再重跑一轮 CI**（~15–20 min），改为：
+     ① 在 `--rerun-failed` 打出登记提示的同一条消息里，把**登记行原文**贴到本票 issue 评论
+     （表格列齐全；两次 attempt 的链接用 `--evidence --run <id> --attempt 1` 取证）；
+     ② 立即开一张「波末补登记」票（`./scripts/issue-create.sh`，正文含 `## 拍板记录` + AC，写清只改本表）；
+     ③ 波末由 [orchestration](orchestration.md) §6 checklist 第 1 条兜底核对。
+     实测 #889 → #892 是 **10–11 min** 闭环（开票 → PR → 合并 → 关单），低于重跑一轮 CI，所以这是
+     **正常路径**而不是「等波末再说」的借口：票必须当场开、评论必须当场贴，否则一行登记会拖成一张跨波
+     空挂的票。
    - 证据（#790/#801，2026-12-12 retro）：#790 的 CI attempt 1 撞 `ClockE2ETest.StartupProbeFillsClockDomainAndPushesSnapshot`、rerun 绿=确认，但 L1 判定「本票收尾后无票据载体」未登记，直到下一波 #801 才补一行——多一张票 + 一个 PR 周期，只为一行登记。
 3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
    `GTEST_SKIP()` 并写明票号。这是 [unit-test-standard](../unit-test-standard.md) §1.6「SKIP 只用于环境不满足」的**显式例外**：quarantine 必须带票号并登记在本表，不得用它掩盖未实现功能——**不要**静默删断言、也不要只把固定 `sleep` 放大。
