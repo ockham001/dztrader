@@ -176,7 +176,7 @@
 ### 日常工作流（单人 + AI 协作）
 
 1. **开工前必读**：本文 → [docs/README.md](docs/README.md)（文档地图与冲突裁决规则）→ 相关帧契约（先读 `general.md`）→ `.cache/handoff/` 里**含本票号的交接**（上一会话的环境事实与验证 recipe；其中的环境断言先复核再信，以 issue 为准）
-2. **每票 1–2 个提交**（实现 + 审查收敛）：冻结审查后只 push 不 amend；提交前门禁绿。提交信息**中文**，前缀 `fix:` / `feat:` / `refactor:` / `docs:` / `test:` / `chore:` / `perf:` / `style:` / `build:` / `ci:`，标题 **≤72 字符**（`scripts/check_commit_subject.py` 强制；#468 实测 91 字符被拒、改写后重提）。**票号必须写进作用域**（`fix(#246): ...`），不要写 `fix: #246 ...`——后者是 GitHub 的 closing keyword 形态，PR 合并即提前关掉 issue，使关闭评论被静默丢弃（同脚本 R3 强制，见 [ticket-closeout](docs/agents/ticket-closeout.md) §6）
+2. **每票 1–2 个提交**（实现 + 审查收敛）：冻结审查后只 push 不 amend；提交前门禁绿。提交信息**中文**，前缀 `fix:` / `feat:` / `refactor:` / `docs:` / `test:` / `chore:` / `perf:` / `style:` / `build:` / `ci:`，标题 **≤72 字符**（`scripts/check_commit_subject.py` 强制；#468 实测 91 字符被拒、改写后重提）。**PR 标题另有一层**：GitHub squash 合并会在标题后追加 ` (#<PR 号>)`，所以 **PR 标题有效上限 = 72 − len(" (#<PR>)")**（当前 3 位号 = 65，4 位号 = 64；#881——PR 侧全绿、合并后 main 才红）。**票号必须写进作用域**（`fix(#246): ...`），不要写 `fix: #246 ...`——后者是 GitHub 的 closing keyword 形态，PR 合并即提前关掉 issue，使关闭评论被静默丢弃（同脚本 R3 强制，见 [ticket-closeout](docs/agents/ticket-closeout.md) §6）
 3. **push 前自检**：见 [docs/development-checklist.md](docs/development-checklist.md) 的 C 段（权威且更全 —— 含 `type-check` / `lint` / `lint:css` / 契约 Freshness 门禁）。同一波内 PR 开完即可继续下一票的只读准备，CI 结果在自然断点或波末统一收；**本票合并前、开新波前 CI 必须绿**；**CI 红先修红，不叠加新改动**
 4. **大改动先写文档**：spec 设计 + plan 实施计划（checkbox 制），我确认后再实现
 5. **收尾**：工作区保持干净（运行产物已 gitignore；临时诊断脚本要么通用化提交、要么删除）。每波改动结束 `git status` 干净 + `git log` 可读 + CI 绿

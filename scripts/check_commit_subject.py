@@ -44,10 +44,17 @@ R5 的由来（#863）：`closeout.sh` 的 PR 标题派生只认 `<type>: <subje
 `<type>(#N): <type>(#M): …` 与 `<type>(#N): <type>: …`，描述里只是**出现**类型词
 （如「把标题改成 feat(#N) 形态」）不命中，零误伤。
 
+`--squash-pr <n>`（#881）：GitHub squash 合并把 main 的提交标题写成 `<PR 标题> (#<PR 号>)`，
+后缀 7–8 字符是**追加**的。只校验 PR 标题本身（≤72）会出现「PR 侧全绿 / 合并后 main 红」
+（#837 的 `d0a0dc05` 75 字符、#874 的 `24c442b4` 74 字符）。该入口对 compose 后的 subject
+跑同一套规则（长度仍 ≤72），供 `pr-create.sh` 建完 PR 后、`closeout.sh` arm 前调用。
+
 用法:
   python3 scripts/check_commit_subject.py --range origin/main..HEAD   # CI 用：逐 commit 校验
   python3 scripts/check_commit_subject.py --message-file .git/COMMIT_EDITMSG  # hook 用
   python3 scripts/check_commit_subject.py --subject "fix(#265): x"    # 单条
+  python3 scripts/check_commit_subject.py --squash-pr 877 --subject "fix(#874): x"
+                                                       # PR 标题 + GitHub squash 后缀 (#881)
   python3 scripts/check_commit_subject.py --pr-body-file body.md      # PR 正文（CI / 本地）
   python3 scripts/check_commit_subject.py --selftest
 
@@ -153,6 +160,73 @@ def render(violations: list[tuple[str, str]], subject: str) -> int:
               file=sys.stderr)
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# squash 形态（#881）：GitHub squash 合并把 PR 标题写成 `<标题> (#<PR 号>)`，那 7–8 个字符
+# 是**追加**的。PR 侧此前只校验标题本身（≤72），于是「PR 绿 / 合并后 main 红」成为结构性
+# 缺口：#837 的 d0a0dc05 75 字符、#874 的 24c442b4 74 字符，两次都红在 main 的
+# `Commit Message Check (prefix)` → subject-length（required `CI gate` 同步红），PR 侧全绿。
+# 真正的约束对象是「标题 + 后缀」，所以 PR 标题的有效上限 = 72 − len(" (#<PR>)")
+# （当前 3 位号 = 65，4 位号 = 64）。调用方（pr-create.sh 建 PR 后、closeout.sh arm 前）
+# 在**实际 PR 号**上跑这一条，就能在建 PR 时而不是合并后发现。
+# ---------------------------------------------------------------------------
+
+SQUASH_SUFFIX_TEMPLATE = " (#{})"
+
+
+def squash_suffix(pr_number: int) -> str:
+    """GitHub squash 合并给 PR 标题追加的后缀（含前导空格）。"""
+    return SQUASH_SUFFIX_TEMPLATE.format(pr_number)
+
+
+def squash_title_budget(pr_number: int) -> int:
+    """PR 标题在给定 PR 号下的有效上限（= MAX_SUBJECT_LEN − 后缀长度）。"""
+    return MAX_SUBJECT_LEN - len(squash_suffix(pr_number))
+
+
+def shorten_squash_title(title: str, pr_number: int) -> str:
+    """把 PR 标题机械截断到有效上限，供调用方打印「可直接复制」的候选。"""
+    return title[: squash_title_budget(pr_number)].rstrip()
+
+
+def check_squash_subject(title: str, pr_number: int) -> tuple[list[tuple[str, str]], str]:
+    """校验 `<title> (#<pr_number>)`，返回 (violations, composed)。
+
+    长度规则与 R2 同口径（≤ MAX_SUBJECT_LEN），但判定对象是 compose 之后的 subject——
+    那才是 main CI 实际看见的那一条。其余规则（前缀 / closing keyword / 双前缀）也在
+    composed 上复用 `check_subject`（单一实现，不复制一份正则）；长度则换成带分解的
+    可操作文案：PR 标题多少字符 + 后缀多少字符 = 超限多少。
+    """
+    composed = title + squash_suffix(pr_number)
+    violations = [
+        (rule, message)
+        for rule, message in check_subject(composed)
+        if rule != "subject-length"
+    ]
+    if len(composed) > MAX_SUBJECT_LEN:
+        suffix = squash_suffix(pr_number)
+        violations.append((
+            "subject-length",
+            f"squash subject is {len(composed)} chars (limit {MAX_SUBJECT_LEN}): PR title "
+            f"{len(title)} chars + GitHub suffix {suffix!r} ({len(suffix)} chars); "
+            f"keep the PR title within {squash_title_budget(pr_number)} chars",
+        ))
+    return violations, composed
+
+
+def render_squash(violations: list[tuple[str, str]], composed: str, title: str,
+                  pr_number: int) -> int:
+    """逐条打印 squash 形态违规；失败时在 stdout 打印可直接复制的缩短标题。"""
+    for rule, message in violations:
+        print(f"commit-subject/{rule}: {message}", file=sys.stderr)
+    if not violations:
+        print(f"OK: squash subject {len(composed)} chars (limit {MAX_SUBJECT_LEN}): {composed}")
+        return 0
+    print(f"FAIL: {len(violations)} squash subject violation(s) in: {composed}", file=sys.stderr)
+    if any(rule == "subject-length" for rule, _ in violations):
+        print(f"squash-title-suggestion: {shorten_squash_title(title, pr_number)}")
+    return 1
 
 
 def check_pr_body(body: str) -> list[tuple[int, str]]:
@@ -281,6 +355,22 @@ PR_BODY_SELFTEST_CASES: list[tuple[str, int]] = [
 ]
 
 
+# squash 形态（#881）：GitHub squash 合并后的 main subject 是 `<PR 标题> (#<PR 号>)`，
+# 后缀是**追加**的——所以「≤72」的真正约束对象是 title + 后缀。列 = (PR 标题, PR 号, 期望规则集合)。
+SQUASH_SELFTEST_CASES: list[tuple[str, int, set[str]]] = [
+    # 真实回归：#874 的 67 字符标题 + " (#877)" = 74，main run 49247865090 红在 subject-length。
+    ("fix(#874): MSVC hazard lint 覆盖 C4834（EXPECT_THROW 丢弃 nodiscard 返回值）", 877, {"subject-length"}),
+    # 65 + 7 = 72 恰好通过——3 位 PR 号时标题的有效上限就是 65。
+    ("fix(#881): " + "x" * 54, 877, set()),
+    # 4 位 PR 号的后缀是 8 字符，有效上限降到 64（不能把 65 硬编码进守卫）。
+    ("fix(#881): " + "x" * 53, 1000, set()),
+    ("fix(#881): " + "x" * 54, 1000, {"subject-length"}),
+    # 非长度规则在 squash 形态上同样成立：main CI 看到的就是这一条 subject。
+    ("自由文本标题", 877, {"prefix"}),
+    ("fix: #881 closing", 877, {"closing-keyword"}),
+]
+
+
 def run_selftest() -> int:
     failures = 0
     for subject, expected in SELFTEST_CASES:
@@ -295,12 +385,41 @@ def run_selftest() -> int:
             print(f"selftest FAIL pr-body {body!r}: expected {expected_hits} hit(s), "
                   f"got {len(hits)}", file=sys.stderr)
             failures += 1
+    for title, pr_number, expected in SQUASH_SELFTEST_CASES:
+        violations, composed = check_squash_subject(title, pr_number)
+        got = {rule for rule, _ in violations}
+        if got != expected:
+            print(f"selftest FAIL squash {title!r}+#{pr_number}: expected "
+                  f"{sorted(expected) or 'none'}, got {sorted(got) or 'none'}",
+                  file=sys.stderr)
+            failures += 1
+        if composed != title + squash_suffix(pr_number):
+            print(f"selftest FAIL squash {title!r}+#{pr_number}: composed subject "
+                  f"{composed!r} is not title + GitHub suffix", file=sys.stderr)
+            failures += 1
+    # AC 明确要求本地回归 #874：67 + 7 = 74 必须被拒，且建议标题的长度恰好等于有效上限。
+    title874, pr874 = SQUASH_SELFTEST_CASES[0][0], 877
+    if len(title874) != 67:
+        print(f"selftest FAIL: #874 title fixture is {len(title874)} chars, expected 67",
+              file=sys.stderr)
+        failures += 1
+    violations, composed = check_squash_subject(title874, pr874)
+    if len(composed) != 74:
+        print(f"selftest FAIL: #874 squash subject is {len(composed)} chars, expected 74",
+              file=sys.stderr)
+        failures += 1
+    suggestion = shorten_squash_title(title874, pr874)
+    if not title874.startswith(suggestion) or len(suggestion) + len(squash_suffix(pr874)) > MAX_SUBJECT_LEN:
+        print(f"selftest FAIL: suggestion {suggestion!r} ({len(suggestion)} chars) does not "
+              f"fit the {MAX_SUBJECT_LEN}-char limit with the squash suffix", file=sys.stderr)
+        failures += 1
     if failures:
         print(f"selftest FAILED: {failures} case(s)", file=sys.stderr)
         return 1
     print(
         f"selftest: {len(SELFTEST_CASES)} commit-subject forms + "
-        f"{len(PR_BODY_SELFTEST_CASES)} PR-body forms behave as expected"
+        f"{len(PR_BODY_SELFTEST_CASES)} PR-body forms + "
+        f"{len(SQUASH_SELFTEST_CASES)} squash forms behave as expected"
     )
     return 0
 
@@ -313,10 +432,28 @@ def main(argv: list[str]) -> int:
     group.add_argument("--subject", help="a single subject line")
     group.add_argument("--pr-body-file", help="PR body markdown file (R4, #316 AC4)")
     group.add_argument("--selftest", action="store_true", help="run rule selftest")
+    parser.add_argument(
+        "--squash-pr",
+        type=int,
+        metavar="N",
+        help="with --subject: validate '<title> (#N)' as GitHub will squash-merge it (#881)",
+    )
     args = parser.parse_args(argv)
 
     if args.selftest:
         return run_selftest()
+
+    if args.squash_pr is not None:
+        # 与 --subject 组合使用；--squash-pr 不在互斥组里（它是形态开关，不是输入源）。
+        if args.subject is None or not args.subject:
+            print("error: --squash-pr needs --subject <PR title>", file=sys.stderr)
+            return 2
+        if args.squash_pr <= 0:
+            print(f"error: --squash-pr must be a positive PR number, got {args.squash_pr}",
+                  file=sys.stderr)
+            return 2
+        violations, composed = check_squash_subject(args.subject, args.squash_pr)
+        return render_squash(violations, composed, args.subject, args.squash_pr)
 
     if args.pr_body_file:
         try:

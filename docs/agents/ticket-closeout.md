@@ -135,7 +135,7 @@
 
 1. **票级台账** `check_ledger.py --issue <n> --strict`（R4 拍板记录三态 / R6 未勾 AC）——失败打印补救文案，**不 push、不建 PR**；
 2. **合并授权** `check_ledger.py --issue <n> --authorization` → `auto` / `manual`（缺或无法识别即拒绝，补救见 §开工前置）；
-3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净、**PR 标题/正文守卫先跑**（前缀 / ≤72 字符 / 无 closing keyword；失败**不 push**）、查已有 PR（可重入）；
+3. **前置**：当前分支必须匹配 `^<type>/issue-<n>-<slug>$`、工作区干净、**PR 标题/正文守卫先跑**（前缀 / 长度按 squash 形态折算后 ≤72、见 §6 / 无 closing keyword；复用已有 PR 时按 gh 上的实际标题同样校验；失败**不 push**）、查已有 PR（可重入）；
 4. **验证标记**：`--review-axes` 在最终 HEAD 写两个轴的 marker；不给该参数则要求双轴标记已在 HEAD（§1 第 15 条）；
 5. **push**：内部调 `push-ticket.sh <n> -u origin <branch>`（`check-push-scope` → 双轴 marker 严格判定 → `md_lock_marker` → `git push`；逃生口 `DZ_ALLOW_UNREVIEWED_PUSH` / `DZ_ALLOW_MD_LOCK` 仅真故障时用）；
 6. **PR + 合并**：已有 PR → 复用编号；否则 `pr-create.sh`（标题/正文守卫）→ 授权 `auto` 且未 `--no-merge` → `gh pr merge <pr> --auto --squash`。
@@ -188,6 +188,15 @@ gh pr view <n> --json state -q '.state'        # 必须输出 MERGED
 gh issue comment <n> --body-file <关闭评论文件>  # 先发评论（幂等）
 gh issue close <n> --reason completed          # 再关单
 ```
+
+**合并后核一次 main 上的 squash subject 长度**（#881）：GitHub squash 合并把 main 的提交标题写成
+`<PR 标题> (#<PR 号>)`，其中 ` (#<PR>)` 7–8 字符是**追加**的。PR 侧只校验标题本身（≤72）时，
+67 字符的标题在 PR 上全绿、合并后 main 变成 74 字符，红在 `Commit Message Check (prefix)` 的
+`subject-length`（#837 的 `d0a0dc05` 75 字符、#874 的 `24c442b4` 74 字符；required check 同步红，
+PR 侧完全看不到）。所以 **PR 标题的有效上限 = 72 − len(" (#<PR>)")**（当前 3 位号 = 65，4 位号 = 64）：
+`closeout.sh` 第 3 步（复用已有 PR 用实际编号、新建 PR 用预计编号）与 `pr-create.sh` 建完 PR 后
+都用 `check_commit_subject.py --squash-pr <n> --subject <标题>` 校验，超长**不 arm**；合并后仍核一次
+`git log -1 --format=%s | python3 -c 'import sys; s=sys.stdin.read().strip(); print(len(s), s)'`。
 
 **必须两步、且顺序是「先评论后关闭」**（#265）：`fix: #246 xxx` 这种提交标题会被 GitHub
 当 closing keyword 解析，PR 一合并 issue 就**已经**关掉了——此时 `gh issue close <n>
