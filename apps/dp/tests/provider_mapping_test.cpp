@@ -28,6 +28,7 @@ using dztrader::dp::gm::map_provider_row;
 using dztrader::dp::gm::map_provider_underlying_id;
 using dztrader::dp::gm::parse_iso_date_prefix;
 using dztrader::dp::gm::provider_date_to_days;
+using dztrader::dp::gm::provider_exchange_aliases;
 using dztrader::dp::gm::provider_row_is_virtual_contract;
 using dztrader::dp::gm::ProviderRow;
 using dztrader::dp::gm::ProviderSkipReason;
@@ -246,8 +247,10 @@ TEST(ProviderMappingTest, MapsProviderExchangeNamesBothWaysWithExplicitTable) {
     EXPECT_EQ(map_platform_exchange_to_provider("SHSE"), "");
     EXPECT_EQ(map_platform_exchange_to_provider("NYSE"), "");
 
-    // 覆盖守卫：别名表的平台侧键集合 = `libs/core` 注册表 9 家（注册表新增交易所而这里
-    // 忘了登记别名时本断言会红——导入路径必须显式承认每一家）。
+    // 覆盖守卫（双向）：别名表的平台侧键集合 == `libs/core` 注册表 9 家。
+    // ① 注册表 ⊆ 表：注册表新增交易所而这里忘了登记别名时红（导入路径必须显式承认每一家）；
+    // ② 表 ⊆ 注册表：多登一行不在注册表的别名会红（`is_supported_exchange` 会静默接受它，
+    //    而 REST 目录按注册表派生，两处取值域漂移）。
     std::size_t registered = 0;
     for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
         ++registered;
@@ -257,6 +260,13 @@ TEST(ProviderMappingTest, MapsProviderExchangeNamesBothWaysWithExplicitTable) {
             << info.id;
     }
     EXPECT_EQ(registered, 9U);
+    EXPECT_EQ(provider_exchange_aliases().size(), registered);
+    for (const auto& alias : provider_exchange_aliases()) {
+        EXPECT_NE(dztrader::find_exchange(alias.platform_id), nullptr)
+            << "alias points at unregistered platform venue: " << alias.platform_id;
+        EXPECT_EQ(map_platform_exchange_to_provider(alias.platform_id), alias.provider_name);
+        EXPECT_EQ(map_provider_exchange_to_platform(alias.provider_name), alias.platform_id);
+    }
 }
 
 TEST(ProviderMappingTest, MapsSecuritiesProductClassFromRowLevelTypeCodes) {

@@ -32,8 +32,11 @@
 #ifndef DZTRADER_DP_GM_PROVIDER_MAPPING_H_
 #define DZTRADER_DP_GM_PROVIDER_MAPPING_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -63,11 +66,13 @@ struct ProviderRow {
     /// 证券品种大类（复合码）：1010 股票 / 1020 基金 / 1030 债券 / 1040 期货 / 1050 期权 /
     /// 1060 指数 / 1070 板块（`docs/components/dzdp_gm.md` §9.1 全量探针）。
     std::int64_t sec_type1 = 0;
-    /// 证券品种细类：101001 A 股 / 101002 B 股 / 102001 ETF / 102002 LOF / 102009 REITs /
-    /// 103001 可转债 / 103008 国债逆回购 / 104001 股指期货 / 104003 商品期货 / 104006 国债期货。
+    /// 证券品种细类：101001 A 股 / 101002 B 股 / 102001 ETF / 102002 LOF /
+    /// 102003 传统封闭式 / 102004 ETF 联接 / 102007 其他场内份额 / 102009 REITs /
+    /// 103001 可转债 / 103008 国债逆回购 / 104001 股指期货 / 104003 商品期货 /
+    /// 104006 国债期货 / 105001 股票期权 / 105002 指数期权 / 105003 商品期权。
     std::int64_t sec_type2 = 0;
     /// 掘金证券类型-兼容（`SecurityType` 枚举）：1 股票 / 2 基金 / 3 指数 / 4 期货 /
-    /// 7 债券兼容码（逆回购落这里）/ 8 可转债 / **10 虚拟（连续）合约**。
+    /// 5 期权 / 7 债券兼容码（逆回购落这里）/ 8 可转债 / **10 虚拟（连续）合约**。
     std::int32_t sec_type = 0;
     /// 板块（细分内的再分类；本层透传、不参与判定——概念板块的 `board` 实测恒 0）。
     std::int64_t board = 0;
@@ -86,6 +91,39 @@ struct ProviderExchangeAlias {
     std::string_view platform_id;    ///< 平台注册表值（`SSE`）
     std::string_view provider_name;  ///< 提供商侧名称（掘金 `SHSE`）
 };
+
+namespace provider_mapping_internal {
+
+/// 交易所别名表（v1 掘金：`SHSE ↔ SSE`，其余同名）。
+///
+/// 表的**键集合**就是导入路径支持的平台交易所集合（9 家）；与 `libs/core` 注册表的一致性
+/// 由 `provider_mapping_test.cpp` **双向**钉住（注册表 ⊆ 表、表 ⊆ 注册表）。重复行会让查表
+/// 静默只命中第一行，故有编译期唯一性守卫。
+inline constexpr ProviderExchangeAlias kProviderExchangeAliases[] = {
+    {"SHFE", "SHFE"}, {"INE", "INE"},  {"CFFEX", "CFFEX"}, {"DCE", "DCE"}, {"CZCE", "CZCE"},
+    {"GFEX", "GFEX"}, {"SSE", "SHSE"}, {"SZSE", "SZSE"},   {"BSE", "BSE"},
+};
+
+constexpr bool alias_rows_are_unique() noexcept {
+    for (std::size_t i = 0; i < std::size(kProviderExchangeAliases); ++i) {
+        for (std::size_t j = i + 1; j < std::size(kProviderExchangeAliases); ++j) {
+            if (kProviderExchangeAliases[i].platform_id ==
+                    kProviderExchangeAliases[j].platform_id ||
+                kProviderExchangeAliases[i].provider_name ==
+                    kProviderExchangeAliases[j].provider_name) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static_assert(alias_rows_are_unique(), "provider exchange alias rows must be unique");
+
+}  // namespace provider_mapping_internal
+
+/// 只读视图：导入路径支持的平台交易所 ↔ 提供商侧名称（契约 §5 的唯一别名表；顺序 = 声明序）。
+[[nodiscard]] std::span<const ProviderExchangeAlias> provider_exchange_aliases() noexcept;
 
 /// 平台交易所 id → 提供商侧名称（请求方向）；未登记返回**空串**（fail-closed，不归一化、不猜）。
 [[nodiscard]] std::string_view map_platform_exchange_to_provider(

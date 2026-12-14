@@ -93,14 +93,16 @@ struct FetchOptions {
 
 /// 缺省交易所清单（`--exchange` 未给时）：**按请求品类家族派生**，从 `libs/core` 的交易所
 /// 注册表取行（顺序 = 注册表声明序）——
-/// - `futures` / `option` → 国内期货所（`is_cn_futures`）；
+/// - `futures` → 国内期货所（`is_cn_futures`）；
+/// - `option` → **两族的并集**（商品期权在期货所，股票 / 指数期权在证券场所）；
 /// - `equity` / `fund` / `bond` → 证券场所（`!is_cn_futures`：`SSE` / `SZSE` / `BSE`）；
 /// - 混合请求 → 两组的并集。
 ///
 /// 为什么按品类派生而不是一律给全 9 家：请求指定一家提供商没有该品类的场所会白跑一趟，
 /// 且批次 request 里记录的交易所集合应当与本次要导的品类相符。这里刻意不写第二份交易所
 /// id 列表：`libs/core/include/dztrader/core/exchange.h` 是「交易所列表 / 是否国内期货所」
-/// 的单一真相源，新增交易所只改那一处。
+/// 的单一真相源，新增交易所只改那一处。派生依赖「注册表只有期货所 / 证券场所两种」这一
+/// v1 事实（`fetch_options_test` 的场所种类守卫钉住；新增第三种场所会被测试拦下）。
 [[nodiscard]] std::vector<std::string> default_fetch_exchanges(
     const std::vector<FetchProductClass>& product_classes);
 
@@ -108,7 +110,7 @@ struct FetchOptions {
 [[nodiscard]] std::string_view fetch_product_class_token(FetchProductClass product_class) noexcept;
 
 /// 品类家族 → 提供商分类码（`sec_type1`：期货 1040 / 期权 1050 / 股票 1010 / 基金 1020 /
-/// 债券 1030；五个非空码见 docs/components/dzdp_gm.md §7 的分类码全扫记录）
+/// 债券 1030；五个品类码见 docs/components/dzdp_gm.md §7 的分类码全扫记录）
 [[nodiscard]] std::int64_t fetch_product_class_sec_type1(FetchProductClass product_class) noexcept;
 
 /// 交易所是否在 CLI 取值域内：平台注册表 9 家（六所 + `SSE` / `SZSE` / `BSE`；与 REST

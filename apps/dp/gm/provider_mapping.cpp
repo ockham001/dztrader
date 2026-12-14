@@ -20,33 +20,6 @@ namespace {
 /// + 20 国债，全部为「主力 / 连一 / 次主」这类不可交易行）。
 constexpr std::int32_t kProviderSecurityTypeVirtualContract = 10;
 
-/// 交易所别名表（契约 instrument §5：v1 掘金 `SHSE` ↔ `SSE`，其余同名）。
-///
-/// 表的**键集合**就是导入路径支持的平台交易所集合（9 家）；响应方向未登记的名称 fail-closed。
-/// 与 `libs/core` 交易所注册表的一致性由 `provider_mapping_test.cpp` 的覆盖守卫钉住——
-/// 注册表新增交易所而这里忘了登记，测试会红（不归一化、不为提供商新增注册表行）。
-constexpr ProviderExchangeAlias kProviderExchangeAliases[] = {
-    {"SHFE", "SHFE"}, {"INE", "INE"},  {"CFFEX", "CFFEX"}, {"DCE", "DCE"}, {"CZCE", "CZCE"},
-    {"GFEX", "GFEX"}, {"SSE", "SHSE"}, {"SZSE", "SZSE"},   {"BSE", "BSE"},
-};
-
-/// 别名表行唯一性（平台 id 与提供商名都必须唯一；重复会让查表静默只命中第一行）。
-constexpr bool alias_rows_are_unique() noexcept {
-    for (std::size_t i = 0; i < std::size(kProviderExchangeAliases); ++i) {
-        for (std::size_t j = i + 1; j < std::size(kProviderExchangeAliases); ++j) {
-            if (kProviderExchangeAliases[i].platform_id ==
-                    kProviderExchangeAliases[j].platform_id ||
-                kProviderExchangeAliases[i].provider_name ==
-                    kProviderExchangeAliases[j].provider_name) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-static_assert(alias_rows_are_unique(), "provider exchange alias rows must be unique");
-
 /// 行级品类规则（契约 instrument §6：两级同时使用；判不出的细分跳过、不写 `unknown`）。
 ///
 /// 每一行的键 = 提供商自己的证券类型码事实（#855 全量探针；出处见
@@ -105,8 +78,12 @@ std::string make_instrument_id(std::string_view exchange, std::string_view nativ
 
 }  // namespace
 
+std::span<const ProviderExchangeAlias> provider_exchange_aliases() noexcept {
+    return provider_mapping_internal::kProviderExchangeAliases;
+}
+
 std::string_view map_platform_exchange_to_provider(std::string_view platform_id) noexcept {
-    for (const ProviderExchangeAlias& alias : kProviderExchangeAliases) {
+    for (const ProviderExchangeAlias& alias : provider_exchange_aliases()) {
         if (alias.platform_id == platform_id) {
             return alias.provider_name;
         }
@@ -115,7 +92,7 @@ std::string_view map_platform_exchange_to_provider(std::string_view platform_id)
 }
 
 std::string_view map_provider_exchange_to_platform(std::string_view provider_name) noexcept {
-    for (const ProviderExchangeAlias& alias : kProviderExchangeAliases) {
+    for (const ProviderExchangeAlias& alias : provider_exchange_aliases()) {
         if (alias.provider_name == provider_name) {
             return alias.platform_id;
         }

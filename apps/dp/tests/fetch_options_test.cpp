@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <dztrader/core/exchange.h>
+
 #include <gtest/gtest.h>
 
 namespace {
@@ -47,6 +49,28 @@ TEST(FetchOptionsTest, MinimalFuturesLatestParsesWithDefaultExchanges) {
     EXPECT_FALSE(options.batch_id.has_value());
     EXPECT_EQ(options.timeout_seconds, FetchOptions::kDefaultFetchTimeoutSeconds);
     EXPECT_EQ(options.provider, "gm");
+}
+
+TEST(FetchOptionsTest, OptionDefaultsToBothVenueFamilies) {
+    // 期权横跨两族（商品期权在期货所、股票 / 指数期权在证券场所）：缺省交易所 = 9 家并集，
+    // 否则 `--product-class option` 会漏掉证券场所的期权。
+    const FetchOptionsParseResult option = parse_ok(
+        args_of({"--product-class", "option", "--scope", "latest", "--mode", "fill_gaps"}));
+    ASSERT_EQ(option.options->exchanges.size(), 9U);
+    EXPECT_EQ(option.options->exchanges.front(), "SHFE");
+    EXPECT_EQ(option.options->exchanges.back(), "BSE");
+}
+
+TEST(FetchOptionsTest, RegistryVenueKindsStayTwoWay) {
+    // 缺省交易所派生依赖「注册表只有国内期货所 / 证券场所两种」这一 v1 事实。新增第三种场所
+    // 时本守卫会红，强制在 default_fetch_exchanges 里显式决定它属于哪一族。
+    for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
+        if (info.is_cn_futures) {
+            continue;
+        }
+        EXPECT_TRUE(info.id == "SSE" || info.id == "SZSE" || info.id == "BSE")
+            << "unexpected non-futures venue: " << info.id;
+    }
 }
 
 TEST(FetchOptionsTest, SecuritiesProductClassesDefaultToSecuritiesVenues) {

@@ -144,7 +144,7 @@ std::string_view fetch_product_class_token(FetchProductClass product_class) noex
 std::int64_t fetch_product_class_sec_type1(FetchProductClass product_class) noexcept {
     // 复合分类码（#817 / #843 探针实测）：期货 1040、期权 1050、股票 1010、基金 1020、
     // 债券 1030。**不是** Python 枚举里的 4/5——传 4 会 status=0 + 0 行静默空结果
-    // （docs/components/dzdp_gm.md §3.1；五个非空码的全扫记录见同文件 §7）。
+    // （docs/components/dzdp_gm.md §3.1；五个品类码的全扫记录见同文件 §7）。
     switch (product_class) {
         case FetchProductClass::Futures:
             return 1040;
@@ -167,8 +167,13 @@ std::vector<std::string> default_fetch_exchanges(
     for (const FetchProductClass product_class : product_classes) {
         switch (product_class) {
             case FetchProductClass::Futures:
-            case FetchProductClass::Option:
                 wants_futures_venues = true;
+                break;
+            case FetchProductClass::Option:
+                // 期权横跨两族：商品期权在期货所，股票 / 指数期权在证券场所（官方分类码
+                // 105001 / 105002 / 105003；docs/components/dzdp_gm.md §7）。
+                wants_futures_venues = true;
+                wants_securities_venues = true;
                 break;
             case FetchProductClass::Equity:
             case FetchProductClass::Fund:
@@ -179,6 +184,8 @@ std::vector<std::string> default_fetch_exchanges(
     }
     std::vector<std::string> exchanges;
     for (const dztrader::ExchangeInfo& info : dztrader::exchange_registry()) {
+        // 注册表的场所种类只有两种（国内期货所 / 证券场所），`is_cn_futures` 是唯一判据。
+        // 新增第三种场所时这条假设失效，`fetch_options_test` 的场所种类守卫会红（强制显式决策）。
         if (info.is_cn_futures ? wants_futures_venues : wants_securities_venues) {
             exchanges.emplace_back(info.id);
         }
@@ -448,11 +455,11 @@ std::string fetch_usage() {
            "                                     required; repeatable or comma separated\n"
            "  --exchange <EX>                    default: venues matching the requested "
            "classes\n"
-           "                                     (futures/option -> domestic futures "
-           "exchanges;\n"
-           "                                     equity/fund/bond -> SSE SZSE BSE); "
-           "repeatable or\n"
-           "                                     comma separated\n"
+           "                                     (futures -> domestic futures exchanges; "
+           "option ->\n"
+           "                                     both families; equity/fund/bond -> SSE "
+           "SZSE BSE);\n"
+           "                                     repeatable or comma separated\n"
            "  --scope <latest|trading_day>       required; no default\n"
            "                                       latest      = latest snapshot: all history, "
            "delisted included\n"
