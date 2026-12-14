@@ -12,7 +12,7 @@ import { COLUMN_WIDTHS_STORAGE_KEY } from '@/composables/dataBrowserColumnWidths
 import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
 import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
 import type { DownloadStub } from './exportTestHelpers'
-import { createStyleRuleBody } from './styleRuleBody'
+import { createMediaBlock, createStyleRuleBody } from './styleRuleBody'
 import { useToastStore } from '@/stores/toast'
 import type { TdTradingAccountRow } from '@/types/api'
 
@@ -162,8 +162,12 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     expect(rows[0].find('.td-fund__col--flow').text()).toBe('入 +10,000.00 / 出 -0')
     expect(rows[0].find('.td-fund__col--date').text()).toBe('2026-10-09')
 
-    // 每账户一行：展示名回落 accountMeta（account_name 空则 account_id）
+    // 每账户一行：展示名回落 accountMeta（account_name 空则 account_id，不留空单元格）
+    expect(rows[0].find('.td-fund__col--account').text()).toBe('acc_a')
+    expect(rows[0].find('.td-fund__col--account-id').text()).toBe('acc_a')
     expect(rows[1].find('.td-fund__col--account').text()).toBe('乙账户')
+    // #848：账户拆两列——名称列（上）之外，ID 列展示行内 account_id 原值（可复制）
+    expect(rows[1].find('.td-fund__col--account-id').text()).toBe('acc_b')
     expect(rows[1].findAll('.td-fund__col--money').map(cell => cell.text()))
       .toEqual(['0.00', '0.00', '0.00', '0.00', '0.00', '0.00'])
     expect(rows[1].find('.td-fund__col--flow').text()).toBe('入 +0 / 出 -500.00')
@@ -184,6 +188,7 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     expect(rows).toHaveLength(2)
     // has_data:false：整行占位（不把 null 当 0），展示名仍回落 accountMeta → id
     expect(rows[1].find('.td-fund__col--account').text()).toBe('乙账户')
+    expect(rows[1].find('.td-fund__col--account-id').text()).toBe('acc_b')
     expect(rows[1].findAll('.td-fund__col--money').map(cell => cell.text()))
       .toEqual(['—', '—', '—', '—', '—', '—'])
     expect(rows[1].find('.td-fund__col--flow').text()).toBe('—')
@@ -412,7 +417,9 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
 
     const csv = await readCsvBlob(download.blobs[0]!)
     // 表头 = 页面中文列标签（#793：「数据日期」改名「日期」并前移到首列）；两行数据；金额含逗号 → RFC 4180 引号包裹
-    expect(csv).toContain('日期,账户,权益,可用,冻结,保证金,手续费,可取,出入金')
+    expect(csv).toContain('日期,账户名称,账户 ID,权益,可用,冻结,保证金,手续费,可取,出入金')
+    // #848：两列相邻且名称在前（导出顺序 = 表格列顺序）
+    expect(csv).toContain('账户名称,账户 ID')
     // #793：导出列由表格列数组派生——CSV 表头必须逐列等于页面表头标签（缺键在 setup 期抛错）。
     const domLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
       .map(cell => cell.text())
@@ -505,7 +512,7 @@ describe('FundsTab 导出与复制（#740：导出全量 CSV + 复制选中行 T
 
     expect(writeText).toHaveBeenCalledTimes(1)
     const text = writeText.mock.calls[0]![0] as string
-    expect(text.split('\r\n')[0]).toBe('日期\t账户\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金')
+    expect(text.split('\r\n')[0]).toBe('日期\t账户名称\t账户 ID\t权益\t可用\t冻结\t保证金\t手续费\t可取\t出入金')
     expect(text.split('\r\n')).toHaveLength(2)
     expect(text).toContain('1,234,567.89')
     expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
@@ -523,6 +530,9 @@ const fundsSource = readFileSync(
 
 /** 取 FundsTab.vue scoped style 里某选择器的规则体（选择器按整行字面量匹配） */
 const styleRuleBody = createStyleRuleBody(fundsSource, 'FundsTab.vue')
+
+/** 取 FundsTab.vue scoped style 里某条 `@media` 的整段规则体（响应式形态只能做规则文本断言） */
+const mediaBlock = createMediaBlock(fundsSource, 'FundsTab.vue')
 
 describe('FundsTab 列宽与横向滚动（#793）', () => {
   beforeEach(() => {
@@ -561,8 +571,8 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
 
     const headerWidths = wrapper.findAll('.td-funds__header .td-fund__col--head')
       .map(cell => (cell.element as HTMLElement).style.width)
-    // 9 列（日期为首列，「数据日期」改名前移，不是加列）：宽度是显式 px
-    expect(headerWidths).toHaveLength(9)
+    // 10 列（#848 账户拆两列；日期为首列，「数据日期」改名前移，不是加列）：宽度是显式 px
+    expect(headerWidths).toHaveLength(10)
     for (const width of headerWidths) expect(width).toMatch(/^\d+px$/)
 
     // 首行数据行逐列同宽（选择列只有 flex 固定宽、没有行内 width，按空 width 过滤）
@@ -570,6 +580,34 @@ describe('FundsTab 列宽与横向滚动（#793）', () => {
       .filter(cell => (cell.element as HTMLElement).style.width !== '')
       .map(cell => (cell.element as HTMLElement).style.width)
     expect(rowWidths).toEqual(headerWidths)
+    wrapper.unmount()
+  })
+
+  it('窄屏（<768）只隐藏账户 ID 列、保留账户名称列；隐藏只加渲染类，导出列不受影响', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const headerName = wrapper.find('.td-funds__header .td-fund__col--account')
+    const headerId = wrapper.find('.td-funds__header .td-fund__col--account-id')
+    const rowName = wrapper.find('.td-fund .td-fund__col--account')
+    const rowId = wrapper.find('.td-fund .td-fund__col--account-id')
+    expect(headerName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(rowName.classes()).not.toContain('td-list__col--narrow-hidden')
+    expect(headerId.classes()).toContain('td-list__col--narrow-hidden')
+    expect(rowId.classes()).toContain('td-list__col--narrow-hidden')
+
+    // 断点数值与 useBreakpoint 的 md=768 同源（<768 只隐藏 ID 列）；jsdom 不做布局，只断言规则文本
+    const block = mediaBlock('(max-width: 767.98px)')
+    expect(block).toContain('.td-list__col--narrow-hidden')
+    expect(block).toContain('display: none')
+
+    // 隐藏只影响渲染：ID 列仍在 COLUMNS / DOM 里（只是被 CSS 收起），导出按同一份列数组派生，
+    // 因此 CSV / TSV 恒含账户名称 + 账户 ID 两列（导出列等值见上方导出用例）
+    const allHeaderLabels = wrapper.findAll('.td-funds__header .td-fund__col--head')
+      .map(cell => cell.text())
+    expect(allHeaderLabels).toContain('账户名称')
+    expect(allHeaderLabels).toContain('账户 ID')
     wrapper.unmount()
   })
 
