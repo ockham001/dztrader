@@ -277,6 +277,20 @@ describe('TradesTab 历史直查渲染与交互（#737，契约 rest §2.9）', 
     wrapper.unmount()
   })
 
+  it('账户名称单元格复用共享详情入口（#889：其余三表与委托表同一实现）', async () => {
+    vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
+    const wrapper = mount(TradesTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const nameCell = wrapper.get('.stub-row .td-trade__col--account')
+    expect(nameCell.element.tagName).toBe('BUTTON')
+    expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
+    await nameCell.trigger('click')
+    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    wrapper.unmount()
+  })
+
   it('已删除账户：标灰 + 「已删除」徽标，且仍可筛选（历史数据必须可回看）', async () => {
     vi.mocked(tdApi.getTrades).mockResolvedValue(listResponse([trade()]))
     const wrapper = mount(TradesTab, {

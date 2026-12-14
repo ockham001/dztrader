@@ -26,6 +26,8 @@ import { computed, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'v
 import Icon from '@/components/shared/Icon.vue'
 import TdColumnSettingsDialog from '@/components/trading/TdColumnSettingsDialog.vue'
 import TdExportToolbar from '@/components/trading/TdExportToolbar.vue'
+import TdAccountCell from '@/components/trading/TdAccountCell.vue'
+import TdAccountDetailDialog, { type TdAccountDetailTarget } from '@/components/trading/TdAccountDetailDialog.vue'
 import { createTdHistoryListFilter } from './PositionsTab.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
@@ -292,7 +294,8 @@ function fundDate(row: TdTradingAccountRow): string {
  * 类型基线 + 表头长度推导，不写死在 CSS。
  *
  * #848：账户拆成「账户名称」+「账户 ID」两列——名称列沿用旧 key `account`（已持久化的列宽
- * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）只在导出里保留。
+ * 不丢）与既有历史口径（`account_name`，未起名回落 id），ID 列是新列、窄屏（<768）默认不渲染；
+ * 表格内仍可点账户名称查看该行账户 ID（#889，`TdAccountCell`），看 ID 不需要导出。
  */
 const COLUMNS: TdListColumn[] = [
   { key: 'date', label: '日期', className: 'td-fund__col td-fund__col--date', kind: 'date' },
@@ -333,6 +336,9 @@ const {
 
 // 对话框开合与「恢复默认」的 toast 撤销入口：四张表共用的同一份胶水（#858），tab 里不另写。
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
+
+// #889：账户名称单元格的「详情」入口目标（状态按 tab 隔离；本表无虚拟滚动，仍与三表同构）
+const accountDetail = ref<TdAccountDetailTarget | null>(null)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
 
@@ -618,7 +624,13 @@ watch(filterAccountOptions, options => {
                   >
                 </span>
                 <span class="td-fund__col td-fund__col--date" :style="cellStyle('date')">{{ fundDate(row) }}</span>
-                <span class="td-fund__col td-fund__col--account" :style="cellStyle('account')">{{ accountLabel(row.account_id) }}</span>
+                <TdAccountCell
+                  class="td-fund__col td-fund__col--account"
+                  :style="cellStyle('account')"
+                  :name="accountLabel(row.account_id)"
+                  :account-id="row.account_id"
+                  @open="accountDetail = $event"
+                />
                 <span class="td-fund__col td-fund__col--account-id" :style="cellStyle('accountId')">{{ row.account_id }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('balance')">{{ fundMoney(row, row.balance) }}</span>
                 <span class="td-fund__col td-fund__col--money" :style="cellStyle('available')">{{ fundMoney(row, row.available) }}</span>
@@ -665,6 +677,9 @@ watch(filterAccountOptions, options => {
       @reset-widths="resetColumnWidths"
       @restore-defaults="restoreColumnDefaults"
     />
+
+    <!-- 账户详情（#889）：窄屏账户 ID 列隐藏后，账户名称单元格的表格内查看路径 -->
+    <TdAccountDetailDialog :target="accountDetail" @close="accountDetail = null" />
   </div>
 </template>
 

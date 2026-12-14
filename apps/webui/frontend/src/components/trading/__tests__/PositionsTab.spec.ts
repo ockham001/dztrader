@@ -361,6 +361,20 @@ describe('PositionsTab 历史直查渲染与交互（#738，契约 rest §2.9）
     wrapper.unmount()
   })
 
+  it('账户名称单元格复用共享详情入口（#889：其余三表与委托表同一实现）', async () => {
+    vi.mocked(tdApi.getPositions).mockResolvedValue(listResponse([position()]))
+    const wrapper = mount(PositionsTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const nameCell = wrapper.get('.stub-row .td-position__col--account')
+    expect(nameCell.element.tagName).toBe('BUTTON')
+    expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
+    await nameCell.trigger('click')
+    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    wrapper.unmount()
+  })
+
   it('跟随 next_cursor 拉完整基线：两页都并入（页拼接不丢行），展示保持服务端升序', async () => {
     // 第 2 页 key 必须**大于**第 1 页最后的 key（契约 rest §2.9.2 游标口径 =
     // (account_id, instrument_id, direction) 升序），否则断言证明的是本地重排而不是页拼接

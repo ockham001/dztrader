@@ -183,6 +183,20 @@ describe('FundsTab 历史直查渲染与「刷新资金」（#738，契约 rest 
     wrapper.unmount()
   })
 
+  it('账户名称单元格复用共享详情入口（#889：其余三表与委托表同一实现）', async () => {
+    vi.mocked(tdApi.getTradingAccounts).mockResolvedValue(listResponse([fund()]))
+    const wrapper = mount(FundsTab, { props: props() })
+    await flushPromises()
+
+    const nameCell = wrapper.get('.td-fund .td-fund__col--account')
+    expect(nameCell.element.tagName).toBe('BUTTON')
+    expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
+    await nameCell.trigger('click')
+    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    wrapper.unmount()
+  })
+
   it('防御性渲染：历史口径契约不返回 has_data:false 占位行（§2.9.4）；若形状异常也不拿 0 冒充', async () => {
     // 历史直查只返回该日**有资金行**的账户，不生成占位行（契约 rest §2.9.1/§2.9.4）；
     // 本用例仅防御服务端形状异常（或未来实时口径复用本组件），**不是**历史语义断言。
