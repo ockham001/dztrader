@@ -54,10 +54,10 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 | 列 | SQLite 类型 | 约束 | 来源与填值 |
 |---|---|---|---|
 | `instrument_id` | TEXT | PK、NOT NULL | 平台唯一键；命名空间规则见 §5 |
-| `exchange_id` | TEXT | NOT NULL | 柜台 `ExchangeID`（平台注册表值，逐字节相同；下单依赖） |
+| `exchange_id` | TEXT | NOT NULL | 平台注册表值。CTP 写入 = 柜台 `ExchangeID` 原样（逐字节相同；下单依赖）；第三方导入 = 提供商交易所名经显式映射得到（§5）。 |
 | `instrument_name` | TEXT | NULL | 柜台 `InstrumentName`（落库前 GBK→UTF-8）；无值 = NULL（禁止空串） |
-| `product_class` | TEXT | NOT NULL | 17 值小写蛇形（§6）；写端校验取值域 |
-| `product_id` | TEXT | NULL | 柜台原生 `ProductID` 原样存（不归一化；套利是复合串）；第三方导入允许按 §5.2 规则重建；无值 = NULL |
+| `product_class` | TEXT | NOT NULL | 18 值小写蛇形（§6）；写端校验取值域 |
+| `product_id` | TEXT | NULL | 柜台原生 `ProductID` 原样存（不归一化；套利是复合串）；第三方导入按 §5.2 重建，**无 CTP 原生值可作 oracle 的品类写 NULL**；无值 = NULL |
 | `contract_size` | REAL | NOT NULL | 柜台 `VolumeMultiple`（合约乘数，>0；写端拒绝非法行） |
 | `step_size` | REAL | NOT NULL | 1 平台单位对应的原生数量（CTP 恒 1.0；>0） |
 | `price_tick` | REAL | NOT NULL | 柜台 `PriceTick`（>0；写端拒绝非法行） |
@@ -104,7 +104,7 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 - **哨兵视为空**：`list_date` 的 `1900-01-01`、`last_trade_date` 的 `9999-12-31`、提供商给出的 `2038-01-01` 一律按「空」处理、可被补缺模式填充；写回时按 §4.1 B 类规则落库。
 - **字段空值判定按导入执行时的数据库当前状态逐行做**，不按预览时刻的快照假设：预览携带库版本，提交前比对，版本不符则拒绝提交并要求重新预览（契约 rest §2.12）。
 - **拒绝行整行跳过**并计入拒绝计数（附拒绝原因分类），不参与任何字段写入、不污染同批其它行；A 类字段拿不到合法值即拒行（§9），不填占位值。
-- `product_id` 与郑商所三位编码规范化只在**导入写入路径**上执行（§5.1 / §5.2）：`product_id` 用重建值（新增行直接写；补缺模式对已有行的 NULL 值填；覆盖模式整列替换）；`instrument_id` / `underlying_id` 按 §5.1 规范化。td 写入路径不重建、不改写任何 ID。
+- `product_id` 与郑商所三位编码规范化只在**导入写入路径**上执行（§5.1 / §5.2）：`product_id` 用重建值（新增行直接写；补缺模式对已有行的 NULL 值填；覆盖模式整列替换）；**无 CTP 原生值可作 oracle 的证券品类不重建、写 NULL（§5.2）**；`instrument_id` / `underlying_id` 按 §5.1 规范化。td 写入路径不重建、不改写任何 ID。
 
 ## 5. 身份规则
 
@@ -112,11 +112,17 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 国内期货交易所（`SHFE`/`DCE`/`CZCE`/`CFFEX`/`INE`/`GFEX`，覆盖其**全部品种**：期货 + 期权 + 套利 +
 月均价期货）**不加后缀**；其余交易所加 `.交易所id` 后缀（`600547.SSE`、`ES.CME`）。
 
+**提供商交易所名 → 平台 id 是导入路径的显式映射**：第三方数据提供商使用自己的交易所命名（掘金 v1：
+`SHSE` 对应平台 `SSE`，其余同名）。这个对应关系由**提供商映射层**维护、**双向**（请求方向：平台 id →
+提供商名；响应方向：提供商名 → 平台 id），**不在交易所注册表里**——注册表仍只做逐字节匹配，未登记 /
+未映射的名称仍 fail-closed：导入路径计入跳过（原因码 `unsupported_exchange`，契约 rest §2.12.3），
+不归一化、不猜、不为提供商新增注册表行。这不改变「台账不归一化」的立场，只是承认提供商有自己的命名事实。
+
 | 字段 | 语义 | 规则 |
 |------|------|------|
 | `instrument_id` | 平台唯一键 | 国内期货所 = 柜台原生代码（`rb2601`/`MA601`；**郑商所已到期合约在导入时按 §5.1 规范化，不再等于柜台原生码**）；其余 = `<原生代码>.<exchange_id>`。唯一性由 PK 保证（同键重复回报按覆盖语义 upsert）。 |
-| `exchange_id` | 交易场所代码 | 平台注册表值（`libs/core/include/dztrader/core/exchange.h` 是「交易所列表 / 是否国内期货所」的**单一真相源**），逐字节与柜台一致（CTP 用 `InstrumentID + ExchangeID` 组合下单）；未登记 fail-closed（不归一化、不猜）。 |
-| `product_id` | 品种代码 | 柜台原生 `ProductID` 原样存（套利是 `SP rb&rb` 这类复合串）；第三方导入允许按 §5.2 规则重建，重建值必须与同合约的 CTP 原生值逐字节相同；无值 = NULL。 |
+| `exchange_id` | 交易场所代码 | 平台注册表值（`libs/core/include/dztrader/core/exchange.h` 是「交易所列表 / 是否国内期货所」的**单一真相源**），逐字节与柜台一致（CTP 用 `InstrumentID + ExchangeID` 组合下单）；第三方导入经提供商交易所名显式映射（见上）得到，值仍必须是注册表值；未登记 / 未映射 fail-closed（不归一化、不猜）。 |
+| `product_id` | 品种代码 | 柜台原生 `ProductID` 原样存（套利是 `SP rb&rb` 这类复合串）；第三方导入按 §5.2 规则重建，重建值必须与同合约的 CTP 原生值逐字节相同；无 CTP 原生值可作 oracle 的品类（证券品类）不重建、写 NULL；无值 = NULL。 |
 | `instrument_name` | 合约名 | 柜台给的合约名（GBK→UTF-8）；无值 = NULL。覆盖率因柜台与交易所而异，**前端不得假设总能拿到**。 |
 
 - **命名空间用「交易所」而非「柜台」**：同一合约走不同柜台是同一个合约（`contract_size`/`price_tick` 是交易所事实）。
@@ -168,7 +174,15 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
 - **第三方导入路径**：提供商不提供与 CTP 同形状的 `ProductID`，写入者从 `(instrument_id, exchange_id, product_class)` **重建**。重建值必须与**同合约的 CTP 原生值逐字节相同**——它是同一事实的可替换表示，不是「另一种合法写法」；否则同一品种会因来源不同分裂成两个品种代码，按 `product_id` 的筛选与期权链 JOIN 随之失真。
 - **判定依据（正确性只有这一条判据）**：以现网 CTP 原生数据为 oracle 做参数化回归——重建值必须与库内原生值**零不匹配**。规则调整以该回归为准，不以样例归纳为准（口头归纳的规则在近 3 万行真实数据上出现过数百行无法解析，属已实测风险）。
 - **不参与重建的两类**：`spread` 与 `unknown`（提供商不支持套利/组合，EFP 等也不提供）。这两类不出现在导入范围里，规则不覆盖它们属正常，不算缺口。
-- 规则实现归属 `marketstore`（与写端校验同层）：`product_id` 是编码规则、不是某个提供商的私有逻辑，将来第二家提供商复用同一份规则。**重建失败 = 该行拒绝**（计入拒绝计数并附原因），不写 NULL 占位。
+- **证券品类不重建、写 NULL（无 oracle）**：`equity` / `etf` / `fund` / `bond` / `cb` / `repo` 不存在
+  CTP 原生值——柜台不提供这类合约，`(instrument_id, exchange_id, product_class)` 没有可比对的柜台事实，
+  正确性判据（与同合约 CTP 原生值逐字节相同）无法成立。因此这六类走**正常排除**路径：不重建、`product_id`
+  写 NULL、**不拒行、不计入重建失败**。性质与上一条 `spread` / `unknown` 相同（规则不覆盖它们属正常，
+  不算缺口），区别只是输出形态：它们是合法证券行、要入库，而 `spread` / `unknown` 不出现在导入范围。
+  **不得**为证券品类另立一套编码规则：没有 oracle 的编码等于把未校验的规则写进库，与「逐字节相同」的
+  判据直接冲突；也**不得**填占位串冒充品种代码。
+- 规则实现归属 `marketstore`（与写端校验同层）：`product_id` 是编码规则、不是某个提供商的私有逻辑，将来第二家提供商复用同一份规则。**重建失败 = 该行拒绝**（计入拒绝计数并附原因），不写 NULL 占位；**正常排除**（上两条）不属于重建失败，不进入拒绝统计。
+  实现上有两处**同名不同通道**的 `unsupported_product_class`：重建函数内部的（表示该品类不参与重建，导入层落成拒绝码 `product_id_unresolved`）与契约 rest §2.12.3 的**跳过**原因码。证券品类必须走「正常排除」分支，不得落成重建失败。
 
 ## 6. 数量语义与字典
 
@@ -181,15 +195,28 @@ ADR 0073 决策 4 / [ADR 0071](../adr/0071-instrument-schema-v2.md)）。
   原生→平台方向**向下取整到 step 网格**（浮点商误差容差 1e-9）。工具实现见 `libs/core/include/dztrader/instrument_util.h`。
 - `contract_size`（合约乘数）**仅用于** PnL/名义价值浮点运算，不参与数量换算。
 
-**`product_class` 字典（DB 存 TEXT，17 值小写蛇形）**：
-`futures`、`option`、`equity`、`index`、`forex`、`spot`、`etf`、`bond`、`cb`、`warrant`、`fund`、
+**`product_class` 字典（DB 存 TEXT，18 值小写蛇形）**：
+`futures`、`option`、`equity`、`index`、`forex`、`spot`、`etf`、`bond`、`cb`、`repo`、`warrant`、`fund`、
 `spread`、`cfd`、`perpetual`、`tas`、`swap`、`unknown`。
 
 - **写端校验取值域**；无法归类时填 `unknown`，**不得**以猜测的品种类型替代。
+- **`repo` 承载国债逆回购**（如 `GC001` / `R001`）：**不是** `bond`——逆回购与债券共享交易所与代码形态，
+  但交易方向、计息与到期规则不同；按品类筛选时不得把逆回购混入债券集合。
+- **提供商类型码 → 字典值的映射归属提供商映射层**（不在本契约的 CTP 映射表里）：本字典是 `product_class`
+  取值域的**唯一真相源**；CTP 侧映射见下。第三方提供商有自己的证券类型码（掘金为 `sec_type1` 大类 +
+  sec_type2 / sec_type 细分两级），到本字典的映射属于 `dztrader::dp::<provider>`（v1 掘金为
+  `apps/dp/gm/provider_mapping`）：映射依据是提供商事实，第二家提供商换一份，取值域不变。判定**按行、
+  同时用大类与细分**（同一大类下语义不同：股票大类含 B 股，基金大类含 ETF / LOF / REITs，债券大类含
+  可转债与国债逆回购）；**判定不出的细分跳过**（映射期不进暂存，原因码 `unsupported_product_class`，
+  不进拒绝计数；不写 `unknown`，`unknown` 只留给真正无法归类的行）。
+  具体类型码与实测依据见 `docs/components/dzdp_gm.md`。
 - **不加数据库 `CHECK` 约束**（[ADR 0071](../adr/0071-instrument-schema-v2.md) 决策 4）：schema 无迁移链，加 `CHECK`
   会让「新增一个取值」变成重建整个库；校验放写端。
-- C++ 侧 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`）保持不变，是写端
-  「分类枚举 → 文本」映射的来源；`swap` 目前无网关产生，是给外盘/掉期预留的字典值。
+- C++ 侧 `DzProductClass`（`DZ_PRODUCT_*` 宏，`libs/strategy_api/include/dztrader/data_type.h`）保持不变，是
+  CTP 网关「分类枚举 → 文本」映射的来源；它共 **16 个取值**（0–15，已含 `equity` / `etf` / `fund` / `bond` /
+  `cb` / `index` 等证券类），比本字典少 `swap` 与 `repo`——**写端取值域以本字典清单为准**
+  （`marketstore` 的 `kInstrumentProductClasses`），不是该枚举：新增字典值只改清单，无需重建库，也不要求
+  扩公开 C API 枚举。`swap` 目前无网关产生，是给外盘/掉期预留的字典值；`repo` 是第三方导入的证券取值。
 - CTP 映射（`apps/ctp/td/td_ctp_mapping.cpp`）：`Futures`→`futures`、`Options`/`SpotOption`→`option`、
   `Combination`→`spread`、`Spot`→`spot`、`TAS`→`tas`、其余（EFP/MI 等）→`unknown`。
 
@@ -291,13 +318,13 @@ DzResultSet* rs = dz_db_query_instruments(db, instrument_id, "instrument_id,cont
   - **A 类拒绝**：§4.1 A 类任一字段拿不到合法值 → ERROR + **拒该行**（不入库），不填占位值。
   - **身份守卫**：`is_cn_futures(exchange_id)` 与「`instrument_id` 是否含 `.`」不一致 → ERROR + 拒该行；
     `instrument_id` 超过 87 字节 → 拒该行（不截断）。
-  - **取值域**：`product_class` 必须是 §6 的 17 值之一（含 `unknown` 兜底，不猜测）；`option_type` 由
+  - **取值域**：`product_class` 必须是 §6 的 18 值之一（含 `unknown` 兜底，不猜测）；`option_type` 由
     `DzOptionType` 映射（`call`/`put`/NULL）。
   - **期权语义**：非期权行的 `option_type` / `option_strike` / `underlying_id` 一律 NULL（柜台给值也丢弃）。
   - **哨兵**：`DzDate` 的 `DZ_DATE_NA` 落到 §4.1 B 类哨兵（**绝不落 `1970-01-01`**）；C 类空串 → NULL。
   - **文本**：`instrument_name` 落库前 GBK→UTF-8；`updated_at` 写 UTC ISO8601；每次 upsert 推进 `updated_at`。
   - **拒绝粒度差异**：td 拒行 = 该行不入库并记 ERROR；第三方导入拒行 = 整行跳过 + 计入拒绝计数并附原因，不中断整批、不污染同批其它行（§4.2）。
-  - **导入专用规则**：`instrument_id` / `underlying_id` 先按 §5.1 规范化；`product_id` 按 §5.2 重建；`gateway` 按 §4.2 两模式取 td 实例名或提供商标识。
+  - **导入专用规则**：`instrument_id` / `underlying_id` 先按 §5.1 规范化；`product_id` 按 §5.2 重建（证券品类写 NULL、不重建）；`gateway` 按 §4.2 两模式取 td 实例名或提供商标识。
 - **读端（策略）义务**：合约数据一律经 `dz_db_query_instruments`（不解析任何合约结构体）；NULL 与空串用
   `dz_resultset_is_null()` 区分；不得假设 `underlying_id` 一定能在表内 JOIN 到行（§5）。
 

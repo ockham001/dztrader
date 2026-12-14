@@ -101,3 +101,34 @@ v1 范围只有合约元数据：bar / tick 导入、股票 / 基金 / 债券品
 - 帧契约：[instrument](../frame_contracts/instrument.md)（§2.1 写入者与覆盖关系、§4.2 导入写入语义、§5.1 郑商所规范化、§5.2 `product_id` 重建；由 #813 写入）、[rest](../frame_contracts/rest.md)（导入端点组；由 #813 写入）
 - 术语：[GLOSSARY](../../GLOSSARY.md)（「数据提供商」「外部补数」「导入批次」由 #813 同步）
 - 实现子票：[#815](https://github.com/ockham001/dztrader/issues/815)（`product_id` 规则回归）、[#818](https://github.com/ockham001/dztrader/issues/818)（导入应用核心）、[#819](https://github.com/ockham001/dztrader/issues/819)（`dzdp_gm fetch`）、[#820](https://github.com/ockham001/dztrader/issues/820)（`commit` / `discard` / `gc`）、[#821](https://github.com/ockham001/dztrader/issues/821)（导入 REST 端点）、[#822](https://github.com/ockham001/dztrader/issues/822)（提供商凭据配置）、[#823](https://github.com/ockham001/dztrader/issues/823)（前端导入向导）
+
+## Amend (#844)：放开证券品类；旧理由被真机探针推翻；无 oracle 品类 `product_id` 写 NULL
+
+> 本段是契约先行票 [#844](https://github.com/ockham001/dztrader/issues/844)（父 spec [#843](https://github.com/ockham001/dztrader/issues/843)）的追加。Context 段「v1 范围只有合约元数据：bar / tick 导入、股票 / 基金 / 债券品类与套利 / 组合合约都不在范围内」以及 Consequences 的「文档面待同步」记录的是本 ADR 定稿时（#812 / #813）的事实，**按 ADR 不可变规则保留原文不改**（[domain.md](../agents/domain.md)「本仓 ADR 规则」）；本段记录改了什么、为什么改。
+
+**改了什么**
+
+1. **证券品类进入范围**：股票（含 B 股）/ 基金（含 ETF、LOF、REITs）/ 债券（含可转债）与国债逆回购可导入；套利 / 组合合约仍不在范围内（`spread` 语义不变）。请求品类与交易所白名单、提供商目录随之扩容（契约 rest §2.12.1–§2.12.2）。
+2. **提供商交易所名显式映射**：掘金 `SHSE` → 平台 `SSE`（其余同名），双向、显式，归**提供商映射层**；交易所注册表仍逐字节、未映射 fail-closed（契约 instrument §5）。
+3. **品类按行判定**：提供商证券类型码（大类 + 细分两级）→ 平台 `product_class`；品类字典新增 `repo` 承载国债逆回购（17 → 18 值），逆回购不映射成 `bond`、判定不出的细分不写 `unknown`（契约 instrument §6）。
+4. **无柜台原生值的品类 `product_id` 写 NULL**：`equity` / `etf` / `fund` / `bond` / `cb` / `repo` 走**正常排除**路径（不重建、写 NULL、不拒行、不计入重建失败）；期货 / 期权 / TAS 的重建规则与全量 oracle 回归一字不改（契约 instrument §5.2）。
+5. **跳过与拒绝分开承载**：映射期未进暂存 = 跳过，新增批次级独立统计（按原因分类、落库、刷新后可回看，独立词表）；进暂存但落库被拒 = 拒绝，沿用既有拒绝词表。两者不合并、不复用词表（契约 rest §2.12.3）。
+6. **`disabled_product_classes` 语义更换**：从「没有合约语义字段」改为「本期不覆盖 / 无对应字典值」，内容改为指数、概念板块；理由文案由服务端下发且必须与事实相符（契约 rest §2.12.1）。**国债逆回购不在此列**——它由新增字典值 `repo` 承载且可导入（本次放开的一部分），父 spec 叙述里的「回购」据此更正。
+
+**旧理由为何不成立**
+
+原决策把「股票 / 基金 / 债券品类不在范围内」归因于这些品类**没有合约语义字段（合约乘数、最小变动价位）**，据此认为导入只能造占位值或放宽写端校验。这个前提**未经实测**，且已被真机探针推翻：掘金的静态 + 日频接口对证券行同时提供 `price_tick` 与 `multiplier`——全量快照 **22,799** 行 `price_tick` **全部**有值，**20,895** 行日频行 `multiplier` **全部**有值（股票 / 基金乘数恒 1；股票 `price_tick` 0.01、B 股 0.001、基金 0.001；探针转记见 [dzdp_gm.md](../components/dzdp_gm.md) §9.1 与 #843 Problem Statement）。
+
+真正挡住数据的是三处**人为边界**，不是数据缺失：
+
+- **请求品类白名单**只有期货 / 期权两个值；
+- **交易所白名单**只收国内期货六所，而提供商返回 `SHSE`、平台注册表是 `SSE`，全仓没有任何别名映射——每行在映射期被 `unsupported_exchange` 丢弃（当时 8,780 行证券数据 100% 静默丢失，且跳过计数只打在子进程 stdout，不入库、不进界面）；
+- 写端要求 `product_id` 可**按规则重建并以 CTP 原生值作 oracle**，证券品类没有这个 oracle。
+
+所以旧理由既不是「数据缺失」也不是「校验必须放宽」：正确的处理是**数据齐全就导入**，判定确定 + 数值合法 + 非虚拟合约才进，其余行**映射期跳过或落库期拒绝**，分别计入可见的跳过 / 拒绝计数、绝不静默丢弃；`product_id` 的 oracle 要求对证券品类**显式豁免**（写 NULL），而不是给它编一套没有 oracle 的编码规则。
+
+**影响与边界（后续票）**
+
+- 实现票：[#855](https://github.com/ockham001/dztrader/issues/855)（交易所映射 + 逐行品类 + `repo`）、[#856](https://github.com/ockham001/dztrader/issues/856)（证券 `product_id` 写 NULL + oracle 回归不变）、[#857](https://github.com/ockham001/dztrader/issues/857)（跳过统计落库 + 进界面）。
+- 代码侧（写端字典清单、CTP 映射注释里的「17 值」等）由 #855 同步；组件文档 `docs/components/dzdp_gm.md` 的 §8.6 取数品类说明同理由 #855 更新——本 Amend 不提前改实现文档（沿用本 ADR Consequences「文档面待同步」的先例）。
+- 本 Amend **不改变**本 ADR 的其余决策（写入者纪律、暂存落 `platform.db`、dzweb 只读 `market.db`、两模式语义、`gateway` 取值）。`product_id` 重建规则对期货 / 期权 / TAS 的判别力不因新例外削弱：全量 oracle 回归必须继续零不匹配。

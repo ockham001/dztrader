@@ -147,3 +147,12 @@ Supersedes（精确到句；未列出的决策与句子全部保留）：
 - **范围只含日期/哨兵**：期权三列（`option_type` / `option_strike` / `underlying_id`）仍在投影路径自行处理，**没有**并入写端。原因不是遗漏：`db::Row` 需要「非期权 -> NULL」，而写端的 `instrument_option_type_token()` 对非期权返回空串——NULL 与空串在列约束上不可互换，合并会改变行为。本 ADR 决策 4 要求 `option_type` 存 `call`/`put` 文本这一层是一致的，两者只是「缺失值怎么表达」不同（写端有 NOT NULL 约束兜底，投影路径要还原成 SQL NULL）。
 
 依据：[#837](https://github.com/ockham001/dztrader/issues/837)；全量实现点枚举与该票的人工范围标注见该 issue 的评论（范围内仅 `td_instrument_query.cpp` 一处）。
+
+## Amend (#844)：`product_class` 字典 17 → 18 值（新增 `repo`）
+
+> 决策 4 的「改小写蛇形 + 补 `swap` 共 17 值」记录的是 schema v2 定稿时的取值域快照，**保留原文不改**（ADR 不可变）。取值域的当前真相源是《帧契约：合约信息》§6；本段只记录本次追加。
+
+- **新增 `repo`（国债逆回购）**：第三方导入放开证券品类后，国债逆回购（`GC001` / `R001` 等）有明确语义但原字典无取值；#844 起字典为 **18 值**，写端清单 `kInstrumentProductClasses`（`libs/marketstore/include/dztrader/marketstore/instruments.h`）由 #855 同步增加一项（本票为契约先行，代码清单此刻仍是 17 项）。逆回购不得写 `bond`、判定不出的细分不得写 `unknown`（契约 instrument §6）。
+- **决策 4 的其余结论不变**：`product_class` 仍是 TEXT、**不加**数据库 `CHECK` 约束（增一个取值不触发重建），校验仍在写端；`option_type` 的 `call` / `put` 文本表示不变。
+- **C++ 枚举不扩**：`DzProductClass` 保持 16 值（0–15，已含 `equity` / `etf` / `fund` / `bond` / `cb` / `index` 等证券类，缺 `swap` 与 `repo`）；`repo` 属第三方导入取值，不要求扩公开 C API 枚举。写端取值域以字典清单为准，不是该枚举（契约 instrument §6）。
+- **依据**：本次契约与 ADR 变更由 [#844](https://github.com/ockham001/dztrader/issues/844) 落地，证券品类放开的整体理由与三处人为边界见 [ADR 0082](0082-third-party-instrument-import-writer.md) 的 `## Amend (#844)`。
