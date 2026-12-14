@@ -29,6 +29,11 @@ const props = defineProps<{
    * 例：`<SyncSwitch label="自动登录" />`
    */
   label?: string
+  /**
+   * 尺寸变体（#850）：缺省为标准 36×20；`sm` 用于卡片内等紧凑位置（28×16）。
+   * 只改视觉尺寸，复选框语义与非乐观契约不变（`size` 不影响 checked/pending/disabled）。
+   */
+  size?: 'sm'
 }>()
 
 const emit = defineEmits<{
@@ -50,6 +55,7 @@ function onToggle(e: Event): void {
   <label
     class="ds-switch"
     :class="{
+      'ds-switch--sm': size === 'sm',
       'ds-switch--pending': pending,
       'ds-switch--disabled': disabled,
     }"

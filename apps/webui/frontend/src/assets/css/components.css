@@ -403,6 +403,19 @@ pre {
   .ds-select { min-height: 44px; height: auto; }
   .ds-check,
   .ds-radio { min-height: 44px; }
+  /* #850：开关（标准 36×20 / sm 28×16）比清单里其它控件窄——直接 min-height: 44px
+     会把胶囊拉成竖长椭圆。这里用透明伪元素把命中区扩到 44×44，视觉尺寸不变
+     （伪元素是 label 的子节点，点击与触摸都走 label 的原生激活，打开/关闭与直接点
+     轨道等价）。 */
+  .ds-switch::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
 }
 
 /* ── Forms ─────────────────────────────────────────────────── */
@@ -624,6 +637,11 @@ pre {
     .ds-switch__thumb { position: absolute; top: 50%; left: 1px; width: 16px; height: 16px; box-sizing: border-box; background: var(--bg-base-default); border-radius: var(--radius-full); transform: translateY(-50%); transition: left .15s, background .15s; }
     .ds-switch:has(input:checked) .ds-switch__thumb { left: 17px; background: var(--special-white); }
     .ds-switch:has(input:checked) { background: var(--status-success-default); border-color: var(--status-success-default); }
+    /* #850：卡片内小尺寸变体（28×16）：只覆盖尺寸与勾选位移，语义色 / 等待态 / 禁用态
+       与标准尺寸共用同一套规则。勾选位移按「内容宽 26 − 滑块 12 − 右侧留白 1」= 13px。 */
+    .ds-switch--sm { width: 28px; height: 16px; }
+    .ds-switch--sm .ds-switch__thumb { width: 12px; height: 12px; }
+    .ds-switch--sm:has(input:checked) .ds-switch__thumb { left: 13px; }
     .ds-switch--pending { pointer-events: none; }
     .ds-switch--pending .ds-switch__thumb { background: transparent; border: 2px solid var(--bg-overlay-l3); border-top-color: var(--icon-secondary); border-radius: 50%; animation: ds-switch-spin .6s linear infinite; }
     @keyframes ds-switch-spin { from { transform: translateY(-50%) rotate(0deg); } to { transform: translateY(-50%) rotate(360deg); } }

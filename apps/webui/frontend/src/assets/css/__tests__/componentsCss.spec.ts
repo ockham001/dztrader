@@ -396,3 +396,67 @@ describe('#849 危险次级按钮（danger-subtle）的禁用态如实反映不�
     for (const rule of rules) expect(decl(rule, 'cursor')).toBeUndefined()
   })
 })
+
+// #850：卡片内整组开关需要 sm 变体（标准 36×20 偏大），并把开关补进既有触摸目标清单
+// （`@media (pointer: coarse)` 里已有 checkbox/radio，唯独缺开关——这是既有缺口）。
+// 断言仍锚定「具体选择器的规则体」：改回无 sm 规则、sm 尺寸不小于标准、或把命中区
+// 缩回 36×20 都会变红。不断言具体像素值，只断言相对关系与清单内的 44×44 事实。
+describe('#850 开关：sm 变体与触摸目标', () => {
+  function baseSwitchRule(): Rule {
+    const base = rulesWithSelector('.ds-switch').filter((rule) => decl(rule, 'display') === 'inline-flex')
+    expect(base, '缺少 .ds-switch 基础规则').toHaveLength(1)
+    return base[0]
+  }
+
+  it('sm 变体规则存在，宽高都小于标准尺寸（尺寸由 sm 规则覆盖，不改基础规则）', () => {
+    const base = baseSwitchRule()
+    const smRules = rulesWithSelector('.ds-switch--sm')
+    expect(smRules.length, '缺少 .ds-switch--sm 规则').toBeGreaterThan(0)
+    const sm = smRules[smRules.length - 1]
+    for (const prop of ['width', 'height'] as const) {
+      const smValue = decl(sm, prop)
+      const baseValue = decl(base, prop)
+      expect(smValue, `.ds-switch--sm 的 ${prop} 缺失`).toBeDefined()
+      expect(baseValue, `.ds-switch 的 ${prop} 缺失`).toBeDefined()
+      expect(parseFloat(smValue!), `.ds-switch--sm 的 ${prop} 必须小于标准尺寸`)
+        .toBeLessThan(parseFloat(baseValue!))
+    }
+  })
+
+  it('sm 变体的滑块与勾选位移同步收窄（否则滑块会溢出 28px 轨道）', () => {
+    const thumbRules = rulesWithSelector('.ds-switch--sm .ds-switch__thumb')
+      .filter((rule) => decl(rule, 'width') !== undefined)
+    expect(thumbRules.length, '缺少 .ds-switch--sm .ds-switch__thumb 尺寸规则').toBeGreaterThan(0)
+    // 标准滑块 16px、勾选位移 17px；sm 必须两个方向都更小，否则勾选态会出界
+    expect(parseFloat(decl(thumbRules[thumbRules.length - 1], 'width')!)).toBeLessThan(16)
+    expect(parseFloat(decl(thumbRules[thumbRules.length - 1], 'height')!)).toBeLessThan(16)
+    const checked = rulesWithSelector('.ds-switch--sm:has(input:checked) .ds-switch__thumb')
+    expect(checked.length, '缺少 sm 勾选态位移规则').toBeGreaterThan(0)
+    expect(parseFloat(decl(checked[checked.length - 1], 'left')!)).toBeLessThan(17)
+  })
+
+  it('触摸目标清单：pointer: coarse 下用 44×44 命中区，且不把胶囊本体拉变形', () => {
+    const coarseRules: Rule[] = []
+    root.walkAtRules('media', (at) => {
+      if (/pointer:\s*coarse/.test(at.params)) {
+        at.walkRules((rule) => {
+          coarseRules.push(rule)
+        })
+      }
+    })
+    expect(coarseRules.length, '@media (pointer: coarse) 块不存在').toBeGreaterThan(0)
+
+    const hit = coarseRules.find((rule) =>
+      (rule.selectors ?? []).some((s) => s.trim() === '.ds-switch::after'))
+    expect(hit, '触摸目标清单缺少 .ds-switch::after 命中区规则（开关只有 36×20）').toBeDefined()
+    expect(decl(hit!, 'content')).toBe("''")
+    expect(decl(hit!, 'width')).toBe('44px')
+    expect(decl(hit!, 'height')).toBe('44px')
+
+    // 命中区靠透明伪元素扩张；若直接给 .ds-switch 加 min-height/width，胶囊会被拉成竖椭圆
+    const distorted = coarseRules.filter((rule) =>
+      (rule.selectors ?? []).some((s) => s.trim() === '.ds-switch')
+      && ['width', 'height', 'min-width', 'min-height'].some((prop) => decl(rule, prop) !== undefined))
+    expect(distorted, 'coarse 下直接改 .ds-switch 宽高会把胶囊拉变形，应扩伪元素命中区').toEqual([])
+  })
+})
