@@ -353,3 +353,46 @@ describe('#379 焦点环的 DOM 前提：视觉块是 input 的紧邻下一兄�
     expect(violations).toEqual([])
   })
 })
+
+// #849：危险次级变体（danger-subtle）此前没有禁用态规则——按钮被 disabled 后仍是 pointer 光标 +
+// error 色底，用户看到「一个看起来能点、点了没反应」的按钮。本票补齐禁用态，并用规则体文本钉住：
+// 断言锚定到具体选择器的声明（不断言像素值），改回「无禁用规则」或把禁用态画成 error 色都会变红。
+describe('#849 危险次级按钮（danger-subtle）的禁用态如实反映不可用', () => {
+  const ENABLED = '.ds-btn--danger-subtle'
+  const DISABLED = '.ds-btn--danger-subtle[disabled]'
+  const DISABLED_HOVER = '.ds-btn--danger-subtle[disabled]:hover'
+
+  it('禁用态规则存在：中性 token 降级 + not-allowed 光标', () => {
+    const rules = rulesWithSelector(DISABLED)
+    // 规则不存在时下面的 decl() 会读 undefined，先钉规则存在，避免断言恒真
+    expect(rules.length, `缺少 ${DISABLED} 规则（禁用态会退回「pointer + error 色」的可点外观）`)
+      .toBeGreaterThan(0)
+    const rule = rules[rules.length - 1]
+    expect(decl(rule, 'cursor')).toBe('not-allowed')
+    expect(decl(rule, 'color')).toBe('var(--text-disabled)')
+    expect(decl(rule, 'background')).toBe('var(--bg-base-secondary)')
+    expect(decl(rule, 'border-color')).toBe('var(--border-neutral-l1)')
+    // 禁用态不得再用 error 色系：那是「可执行的危险动作」的语义
+    expect(decl(rule, 'color')).not.toContain('status-error')
+    expect(decl(rule, 'background')).not.toContain('status-error')
+  })
+
+  it('禁用态的悬停与静止态一致（悬停不冒 error 底色，假装可点）', () => {
+    const hover = rulesWithSelector(DISABLED_HOVER)
+    expect(hover.length, `缺少 ${DISABLED_HOVER} 规则（悬停会回弹 error 底色）`).toBeGreaterThan(0)
+    const rule = hover[hover.length - 1]
+    expect(decl(rule, 'background')).toBe('var(--bg-base-secondary)')
+    expect(decl(rule, 'color')).toBe('var(--text-disabled)')
+  })
+
+  it('可点态不受影响：仍是 error 色系，且未声明禁用光标', () => {
+    const rules = rulesWithSelector(ENABLED)
+    expect(rules.length, `缺少 ${ENABLED} 规则`).toBeGreaterThan(0)
+    // 该选择器在 components.css 里有多条规则（按钮族基础块 + 后续补充块），
+    // 取声明 background 的最后一条，与 CSS 层叠语义一致
+    const declaring = rules.filter((rule) => decl(rule, 'background') !== undefined)
+    expect(declaring.length).toBeGreaterThan(0)
+    expect(decl(declaring[declaring.length - 1], 'background')).toBe('var(--status-error-surface-l1)')
+    for (const rule of rules) expect(decl(rule, 'cursor')).toBeUndefined()
+  })
+})

@@ -54,8 +54,9 @@ vi.mock('@/api/tdGateways', async (importOriginal) => {
  * 固定这些页面级契约事实：
  * - 卡片头 = 显示名 + 进程名 + 进程状态；账户表无「交易网关」列（归属由卡片决定）；
  * - 接口非 Running：显示「启动进程」，账户写按钮禁用并给原因（ADR 0053 不得删除重加）；
- * - 删除接口：有账户时前端禁用 + title「先删除账户」；无账户时二次确认（停止进程 +
- *   移除启动配置 + 不可撤销），确认才发 DELETE；
+ * - 删除接口：有账户时按钮**仍可点**，点击开说明弹窗（账户名称 + ID + 解决路径，可跳转到
+ *   卡片内对应账户行）；无账户时二次确认（停止进程 + 移除启动配置 + 不可撤销），确认才发
+ *   DELETE；服务端 409 `gateway_has_accounts`（镜像过期）复用同一说明弹窗；
  * - 非 admin：接口级按钮不渲染，账户写按钮禁用并给原因；
  * - 账户表单不再选网关（gateway 由卡片传入）。
  */
@@ -219,7 +220,7 @@ describe('TdInterfaceCard · 渲染（ADR 0053 / 契约 rest §4）', () => {
     expect(wrapper.find('[data-test="td-interface-empty"]').text()).toContain('还没有账户')
     expect(wrapper.find('table').exists()).toBe(false)
     expect(wrapper.find('[data-test="td-card-add-account"]').attributes('disabled')).toBeUndefined()
-    // 零账户 → 删除接口可用（无「先删除账户」guard）
+    // 零账户 → 删除接口可用（走二次确认；有账户时才开说明弹窗）
     expect(wrapper.find('[data-test="td-interface-remove"]').attributes('disabled')).toBeUndefined()
   })
 
@@ -704,21 +705,72 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
 
   afterEach(() => {
     useTdAccountsStore().dispose()
+    // 跳转用例往 Element.prototype 挂了 scrollIntoView 桩，用完摘掉，避免污染后续用例
+    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
   })
 
-  it('有账户时删除按钮禁用 + title「先删除账户」，点击不发请求', async () => {
-    const store = await prepare({ accounts: ['account_001'] })
+  it('有账户时按钮仍可点：点击打开说明弹窗（名称 + ID + 解决路径），不发删除请求', async () => {
+    const store = await prepare({
+      accounts: ['account_001', 'account_002'],
+      accountNames: { account_001: '主账户' },
+    })
     const { wrapper } = mountCard(store)
 
     const button = wrapper.find('[data-test="td-interface-remove"]')
-    expect(button.attributes('disabled')).toBeDefined()
-    expect(button.attributes('title')).toBe('先删除账户')
+    // 主流设计系统立场：不因「已知前置条件不满足」禁用按钮——禁用态不解释原因，
+    // 且进不了 Tab 序、收不到悬停/焦点/点击事件（对一部分人完全不可访问）
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(button.attributes('title')).toContain('需先删除')
 
     await button.trigger('click')
     await flushPromises()
 
+    const blocked = wrapper.find('[data-test="td-interface-remove-blocked"]')
+    expect(blocked.exists()).toBe(true)
+    // 账户名称（空名回落 ID，ADR 0056 决策 3）+ 账户 ID 都要列出，并给出解决路径
+    expect(blocked.text()).toContain('主账户')
+    expect(blocked.text()).toContain('account_001')
+    expect(blocked.text()).toContain('account_002')
+    expect(blocked.text()).toContain('先删除')
+    // 说明弹窗不是确认框：不出现「确认删除」，底部只有关闭
+    expect(wrapper.find('[data-test="td-interface-remove-confirm"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-interface-remove-blocked-close"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(false)
     expect(tdGatewaysApi.remove).not.toHaveBeenCalled()
+    // 手机端以底部面板呈现（scoped 媒体查询挂在这个专属 class 上）
+    expect(wrapper.find('.modal-stub').classes()).toContain('td-card__blocked-modal')
+  })
+
+  it('说明弹窗内每条账户可跳转到卡片内对应账户行（滚动到视野 + 短暂高亮）', async () => {
+    const store = await prepare({
+      accounts: ['account_001', 'account_002'],
+      accountNames: { account_002: '二号账户' },
+    })
+    const { wrapper } = mountCard(store)
+    // jsdom 没有 scrollIntoView 实现（直接调用会抛 TypeError）：用可断言桩顶替
+    const scrollIntoView = vi.fn()
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      value: scrollIntoView,
+      configurable: true,
+      writable: true,
+    })
+
+    await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="td-remove-blocked-goto-account_002"]').trigger('click')
+    await flushPromises()
+
+    // 账户就在同页卡片里：关掉弹窗、滚到目标行并高亮，不跳到别的页面丢上下文
+    expect(wrapper.find('[data-test="td-interface-remove-blocked"]').exists()).toBe(false)
+    expect(scrollIntoView).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="td-account-row-account_002"]').classes())
+      .toContain('td-card__row--flash')
+    expect(wrapper.find('[data-test="td-account-row-account_001"]').classes())
+      .not.toContain('td-card__row--flash')
+    // 高亮由组件内 1.6s 定时器清除：卸载会走 onBeforeUnmount 清掉它。
+    // 不卸载的话，定时器会在**后续用例**里触发这次挂载的重渲染，把同文件后段的
+    // 会话控制用例搅成偶发红（实测 3/5、变长定时器后 0/4）。
+    wrapper.unmount()
   })
 
   it('零账户：二次确认写明停止进程 + 从启动配置移除 + 不可撤销；取消不删', async () => {
@@ -751,7 +803,7 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
     expect(wrapper.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(false)
   })
 
-  it('服务端 409 gateway_has_accounts（前端状态过期）→ 确认框内展示中文原因', async () => {
+  it('服务端 409 gateway_has_accounts（前端镜像过期）→ 关闭确认框，复用同一个说明弹窗', async () => {
     const store = await prepare({ accounts: [] })
     vi.mocked(tdGatewaysApi.remove).mockRejectedValue(Object.assign(
       new Error('gateway has accounts'),
@@ -759,16 +811,43 @@ describe('TdInterfaceCard · 删除交易接口（ADR 0053 决策 3 / 契约 res
     ))
     const { wrapper } = mountCard(store)
 
+    // 镜像里没有账户 → 正常进入二次确认
     await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(true)
+
     await wrapper.find('[data-test="td-interface-remove-confirm"]').trigger('click')
     await flushPromises()
 
-    const error = wrapper.find('[data-test="td-interface-remove-error"]')
-    expect(error.exists()).toBe(true)
-    expect(error.text()).toContain('先删除全部账户')
-    expect(error.text()).not.toContain('gateway')
+    // 权威判定以后端为准：确认框关闭，改由同一套说明弹窗呈现（不降级为确认框内的行内错误）
+    expect(wrapper.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-interface-remove-error"]').exists()).toBe(false)
+    const blocked = wrapper.find('[data-test="td-interface-remove-blocked"]')
+    expect(blocked.exists()).toBe(true)
+    expect(blocked.text()).toContain('仍有账户')
+    expect(blocked.text()).not.toContain('gateway')
     // 失败已清 pending（usePending 失败路径），用户可修正后重试
     expect(store.gatewayRemovePending('dztd_ctp')).toBe(false)
+  })
+
+  it('其它失败仍留在确认框内用行内文案（不误开说明弹窗）', async () => {
+    const store = await prepare({ accounts: [] })
+    vi.mocked(tdGatewaysApi.remove).mockRejectedValue(Object.assign(
+      new Error('gateway not found'),
+      { status: 404, body: { error: 'gateway not found', code: 'gateway_not_found' } },
+    ))
+    const { wrapper } = mountCard(store)
+
+    await wrapper.find('[data-test="td-interface-remove"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="td-interface-remove-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="td-interface-remove-blocked"]').exists()).toBe(false)
+    const error = wrapper.find('[data-test="td-interface-remove-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.text()).toContain('交易接口不存在')
+    expect(error.text()).not.toContain('gateway_not_found')
   })
 
   it('移除请求在途：启动/添加/编辑/启停/删除账户全部禁用并提示原因（堵同页竞态）', async () => {

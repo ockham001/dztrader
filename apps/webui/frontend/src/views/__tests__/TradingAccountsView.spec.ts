@@ -341,7 +341,7 @@ describe('TradingAccountsView · 非 Running 与删除 guard（ADR 0053 / 契约
     expect(tdGatewaysApi.start).toHaveBeenCalledWith('dztd_ctp')
   })
 
-  it('有账户时删除接口按钮禁用 + title「先删除账户」；清空后确认删除才发 DELETE', async () => {
+  it('有账户时删除接口按钮可点 → 说明弹窗；清空后确认删除才发 DELETE', async () => {
     registerGateway('dztd_ctp', { displayName: 'CTP 交易接口' })
     mockRegistry([{ account_id: 'account_001', gateway: 'dztd_ctp' }])
     vi.mocked(tdGatewaysApi.remove).mockResolvedValue({ ok: true })
@@ -350,13 +350,18 @@ describe('TradingAccountsView · 非 Running 与删除 guard（ADR 0053 / 契约
     await flushPromises()
 
     const removeButton = w.find('[data-test="td-interface-remove"]')
-    expect(removeButton.attributes('disabled')).toBeDefined()
-    expect(removeButton.attributes('title')).toBe('先删除账户')
+    // 有账户不再禁用：按钮保持可点，点击给出「先删除哪些账户」的说明（#849）
+    expect(removeButton.attributes('disabled')).toBeUndefined()
+    expect(removeButton.attributes('title')).toContain('需先删除')
     await removeButton.trigger('click')
     await flushPromises()
+    expect(w.find('[data-test="td-interface-remove-blocked"]').text()).toContain('account_001')
+    expect(w.find('[data-test="td-interface-remove-confirm-text"]').exists()).toBe(false)
     expect(tdGatewaysApi.remove).not.toHaveBeenCalled()
 
-    // 清空账户（注册表重拉）→ 删除按钮恢复可用
+    // 关掉说明弹窗、清空账户（注册表重拉）→ 删除按钮走二次确认
+    await w.find('[data-test="td-interface-remove-blocked-close"]').trigger('click')
+    await flushPromises()
     mockRegistry([])
     await store.loadRegistry()
     await flushPromises()
