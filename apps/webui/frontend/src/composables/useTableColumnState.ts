@@ -185,13 +185,13 @@ export function createTableColumnStateAdapter(
   }
 }
 
-/** 字符串数组字段的防御式读取：非数组 = null，过滤非字符串并去重 */
+/** 字符串数组字段的防御式读取：非数组 / 混入非字符串 = 整段字段不可信（null），字符串去重 */
 function stringList(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null
   const out: string[] = []
   for (const item of value) {
-    if (typeof item !== 'string' || out.includes(item)) continue
-    out.push(item)
+    if (typeof item !== 'string') return null
+    if (!out.includes(item)) out.push(item)
   }
   return out
 }

@@ -245,6 +245,15 @@ describe('normalizeTableColumnState 规范化（表驱动）', () => {
       widths: {},
     }, COLUMNS)
     expect(broken.visible).toEqual(broken.order)
+
+    // 数组里混入非字符串（手改坏）= 整段字段不可信 → 回落默认可见，不得判成「隐藏全部」
+    const mixed = normalizeTableColumnState({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: COLUMNS.map(column => column.key),
+      visible: [1, 2],
+      widths: {},
+    }, COLUMNS)
+    expect(mixed.visible).toEqual(mixed.order)
   })
 
   it('显式空 visible（用户隐藏了全部列）是合法状态，不被当成字段损坏', () => {

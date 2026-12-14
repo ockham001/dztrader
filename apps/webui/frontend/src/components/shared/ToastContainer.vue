@@ -149,7 +149,7 @@ const ICON_MAP: Record<string, string> = {
    全局触控规则；动作按钮不是 .ds-btn，需要单独补） */
 @media (pointer: coarse) {
   .ds-toast__action {
-    min-height: 44px;
+    min-height: var(--spacer-40);
   }
 }
 
