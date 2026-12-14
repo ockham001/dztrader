@@ -1237,6 +1237,33 @@ protected:
         return wait_until([count] { return recorder().size() >= count; });
     }
 
+    /**
+     * @brief 等框架进入 live（执行门禁打开）——「启动走完了」的可断言判据
+     *
+     * `wait_for_events(1)` 只证明 `on_init` 跑过，启动**还没走完**：`on_start()` 里它之后还有
+     * 元数据/小节表诊断、回卷定时器注册、`warmup_history_replay()` →
+     * `drain_buffered_ticks()` → `enter_live()`。启动期已写入 md 通道的 tick 由
+     * `drain_buffered_ticks()` 在 `enter_live()` **之前**派发，那时执行门禁关闭
+     * （`live_ == false`），策略意图只做虚拟成交、不发单也不上报——用例若在这段窗口里写
+     * 回调期 tick 再断言订单帧，就会拿到 0 笔（#879 的 Windows flake 形态；
+     * `TicksDrainedBeforeLiveSendNoOrders` 用假历史加载器把这段窗口确定性撑开）。
+     *
+     * 判据取自**帧的消费方**而不是时长：UI_INPUT 只能由事件泵处理，而泵在 `run_strategy()`
+     * 里 `on_start()` 返回之后才启动，`on_start()` 的最后一步恰是 `enter_live()`。因此
+     * 「收到命令响应」⇔「live 已打开」；响应自带的 `live=1` 把这条推理变成可断言的证据。
+     *
+     * @return true = 已进 live（`status` 响应含 `live=1`）
+     */
+    bool wait_for_live() {
+        const std::size_t response_index = ui_outputs_.size();
+        if (!run_command("status", response_index)) {
+            return false;
+        }
+        const std::string& response = ui_outputs_[response_index];
+        return response.find("status | ") != std::string::npos &&
+               response.find(" live=1") != std::string::npos;
+    }
+
     /// @brief 写 SHUTDOWN、唤醒、等线程结束（之后记录器里含 on_destroy 事件）
     void stop_strategy() {
         write_shutdown();
@@ -2911,6 +2938,9 @@ TEST_F(BarStrategyFrameworkTest, ConfiguredRoundingAndMinOneReachExecution) {
     testing::internal::CaptureStderr();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开，否则下面的 tick 可能在 live 之前被
+    // drain_buffered_ticks 派发，两笔意图只做虚拟成交、订单帧为 0（#879）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -3193,6 +3223,9 @@ TEST_F(BarStrategyFrameworkTest, OrderPriceIsClampedToLimitAndDiagnosed) {
     testing::internal::CaptureStderr();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开，否则这笔意图可能落在启动期缓冲里、被
+    // drain_buffered_ticks 在 live 之前派发，订单帧为 0（#879）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
 
     // 回调期第一笔 tick 带涨跌停：price 落在涨停价以下的正常价位，涨跌停分别是 110/90
@@ -3522,6 +3555,77 @@ TEST_F(BarStrategyFrameworkTest, BufferedTicksContinueFormingTailWithoutDuplicat
     EXPECT_EQ(anchor_closes, 1U)
         << "a forming bar must be closed exactly once (by the next bucket)";
     EXPECT_DOUBLE_EQ(last_anchor_update_close, anchor.close + 2.0);
+}
+
+/**
+ * **启动期被 drain 的 tick：意图只做虚拟成交、不发单**（#879 的时序缺口判据）
+ *
+ * `drain_buffered_ticks()` 在 `enter_live()` **之前**派发启动期已到达的 tick（组件文档 §5.3
+ * 的启动衔接：回放完成后排空缓冲 tick，全部品种处理完才上报并进入 live），此时执行门禁关闭，
+ * 策略意图只改逻辑台账——回放/启动期建仓绝不能在 live 打开前送单。所以「策略一笔委托都没送出」
+ * 在这段窗口里是**正确语义**，不是框架缺陷。
+ *
+ * 缺口在**测试侧**：用例若在 `on_start()` 走完之前写回调期 tick，这些 tick 会被 pre-live
+ * 派发，随后断言订单帧就拿到 0 笔——#879 在 Windows 高负载下的 flake 形态（同族登记行
+ * `ConfiguredRoundingAndMinOneReachExecution` 同形）。本用例用假历史加载器的同步点把这段
+ * 窗口**确定性**地撑开：断言「意图确实执行了（台账推进、live 入场基线报出 1）」但「订单帧
+ * 为 0」，从而把「fixture 必须先 `wait_for_live()` 再写回调期 tick」钉成可复现证据。
+ */
+TEST_F(BarStrategyFrameworkTest, TicksDrainedBeforeLiveSendNoOrders) {
+    write_config({std::string(kInstrumentA)}, kTestMaxLookback,
+                 /*reserve_bars=*/std::nullopt, /*period_sec=*/60,
+                 /*accounts_json=*/R"([{"account_id": "CTP001", "scale": 1.0}])");
+    const auto fill_bar = static_cast<std::int64_t>(kTestMaxLookback - 1);
+    recorder().add_script(ScriptedIntent{
+        .instrument = std::string(kInstrumentA),
+        .bar_index = fill_bar,
+        .when = EventKind::BarClose,
+        .apply = [](dztrader::InstrumentContext& ctx) { ctx.buy(1, 500.0); },
+    });
+    // 冷启动（无归档尾部可续接）+ 元数据部署级降级：除了下面这个同步点，启动本身不拖延
+    fake_metadata_available_ = false;
+    history_barrier_enabled_ = true;
+
+    open_probe();
+    testing::internal::CaptureStderr();
+    start_strategy_with_injected_dependencies();
+    ASSERT_TRUE(wait_for_events(1)) << "on_init was never reached";
+    ASSERT_TRUE(wait_for_history_loader()) << "the fake history loader was never reached";
+
+    // 启动停在 drain_buffered_ticks 之前：静默填窗 32 根 + 首根回调期 tick 全部落在缓冲里
+    ASSERT_EQ(warm_up(kInstrumentA), 1U);
+    ASSERT_TRUE(
+        write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
+                             warmed_up_volume(0), warmed_up_price(0) * warmed_up_volume(0))));
+    release_history_loader();
+
+    ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 1));
+    stop_strategy();
+    const std::string stderr_text = testing::internal::GetCapturedStderr();
+    ASSERT_EQ(exit_code_, 0);
+    collect_order_and_report_frames();
+
+    // 静默填窗 kTestMaxLookback 根 + 首根回调期 1 笔，全部经 drain_buffered_ticks 派发
+    const std::string drained_line =
+        std::format("warmup continuation | drained={} retained={} dropped=0", kTestMaxLookback + 1,
+                    kTestMaxLookback + 1);
+    EXPECT_NE(stderr_text.find(drained_line), std::string::npos) << stderr_text;
+    const auto events = callback_stage_events(kInstrumentA);
+    // 首根回调 bar 固定是 close(上一根) → open → update 三连，不是从 fixture 常量派生的计数
+    constexpr std::size_t kFirstCallbackBarEvents = 3U;
+    ASSERT_EQ(events.size(), kFirstCallbackBarEvents)
+        << "close/open/update of the first callback bar";
+    EXPECT_EQ(events[0].kind, EventKind::BarClose);
+    EXPECT_EQ(events[0].bar_index, fill_bar);
+    EXPECT_EQ(events[1].kind, EventKind::BarOpen);
+    EXPECT_EQ(events[1].bar_index, fill_bar + 1);
+    EXPECT_EQ(events[2].kind, EventKind::BarUpdate);
+
+    EXPECT_TRUE(orders_.empty()) << "a tick dispatched before live must not reach the accounts";
+    // 意图确实执行了：虚拟成交进了台账，live 入场基线把它报出去（全用例唯一的帧）
+    ASSERT_EQ(reports_.size(), 1U) << "only the live-entry baseline report may appear";
+    EXPECT_EQ(reports_[0].account_id, "CTP001");
+    EXPECT_EQ(reports_[0].net_volume, 1) << "the virtual ledger still advances";
 }
 
 /// 冷启动（归档不可用）：打印降级 WARN、不阻断启动，tick 照常走门禁（静默填窗 → 回调）
