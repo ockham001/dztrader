@@ -75,11 +75,11 @@
 #
 # 为什么需要合并回执（#894，2026-12-15 波末 retro）：`--pr` 在 PR MERGED 后即 exit 0，
 # main 上的 push run 不在任何人的等待面上——本波 13 张票全部 MERGED，其中 #886 的
-# main run 49318317223 的 `Linux (GCC Release)` + required check 红了一小时无人 rerun
-# （同改动的 PR run 是绿的 = flake，本该一次 rerun + 一行登记）。AGENTS §五.3「CI 红先修红、
-# 不叠加新改动」在合并后没有落点。回执是**只读的一次查询**：不等待（main run 要 ~15 分钟，
-# 把它塞进收尾会把等待预算吃在收尾之后）、不改退出码（回执红不等于本次收尾失败，它是下一
-# 个动作的输入）、查不到也只是降级提示。
+# main run 49318317223 的 `Linux (GCC Release)` + required check 红了约 4 小时 15 分钟
+# （15:26 → 19:41 UTC）无人 rerun（同改动的 PR run 是绿的 = flake，本该一次 rerun + 一行
+# 登记）。AGENTS §五.3「CI 红先修红、不叠加新改动」在合并后没有落点。回执是**只读的一次
+# 查询**：不等待（main run 要 ~15 分钟，把它塞进收尾会把等待预算吃在收尾之后）、不改退出码
+# （回执红不等于本次收尾失败，它是下一个动作的输入）、查不到也只是降级提示。
 #
 # 环境变量:
 #   GH                        gh 可执行路径（默认 gh，缺失时回退 ~/.local/bin/gh）
@@ -293,7 +293,15 @@ case "${1:-}/${2:-}" in
         case ",$json_fields," in
             # main run 回执（#894）：PR MERGED 后按 merge commit 查一次 main 的 ci.yml run。
             # 字段集带 url 是这条查询的签名（其它 run list 调用只要 databaseId/headSha/status）。
-            *",url,"*) seq_get mainrun ;;
+            *",url,"*)
+                # FAKE_GH_RUNLIST_ERR 模拟取数失败（gh 报错 + 非 0）：只对回执这条查询生效，
+                # 免得把 --new-run / --rerun-failed 的 runlist 夹具一起打红。
+                if [ -n "${FAKE_GH_RUNLIST_ERR:-}" ]; then
+                    printf "%s\n" "$FAKE_GH_RUNLIST_ERR" >&2
+                    exit 1
+                fi
+                seq_get mainrun
+                ;;
             *) seq_get runlist ;;
         esac
         ;;
@@ -862,11 +870,11 @@ EOF
 
     # ===== #894：合并后 main run 回执（PR MERGED → 查一次、打印一行、不等待）========
     #
-    # 事实（2026-12-15 波末 retro）：本波 13 张票全部 MERGED，但 main 的 push run 没有
-    # 任何回执——`--pr` 在 MERGED 那一刻 exit 0，main run 不在任何人的等待面上；run
-    # 49318317223 的 required check 因此红了一小时无人 rerun。下面钉四件事：回执形态、
-    # 「查不到 main run」的降级（不报错、exit 0 不变）、--json 字段、以及「没合并就
-    # 完全不查 main」（回执是合并后的动作，不是每次 --pr 都多打两次 API）。
+    # 事实（2026-12-15 波末 retro）：本波 13 张票全部 MERGED，但 main 的 push run 没有任何
+    # 回执——`--pr` 在 MERGED 那一刻 exit 0，main run 不在任何人的等待面上；run 49318317223
+    # 的 required check 因此红了 4 小时 15 分钟（15:26 → 19:41 UTC）无人 rerun。下面钉四件
+    # 事：回执形态、「查不到 main run」的降级（不报错、exit 0 不变）、--json 字段，以及
+    # 「没合并就完全不查 main」（回执是合并后的动作，不是每次 --pr 都多打两次 API）。
 
     _begin "main run receipt: merged PR prints its main ci.yml run"
     _resp prchecks 001 <<'EOF'
@@ -912,6 +920,9 @@ EOF
 
     # Actions 还没把 run 建出来（合并后几秒内很常见）：降级成明确一行 + 自查命令，
     # 不报错、不改 exit 0——回执是附加信息，读不到不该把「CI 绿 + 已合并」判成失败。
+    # 夹具必须是 gh `@tsv` 的**真实形态**（四个 "-" 哨兵列）：早先这条用「gh 输出空串」覆盖，
+    # 而真实输出是 `-\t-\t-\t-`，`IFS=$'\t' read` 按 IFS 空白规则吃掉前导制表符后判据失效
+    # （#894 双轴审 BLOCKING：人类回执打成 `main run - -/ `、--json 输出 `"id":-`）。
     _begin "main run receipt: no main run degrades without changing exit 0"
     _resp prchecks 001 <<'EOF'
 CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
@@ -920,12 +931,32 @@ EOF
 MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+-	-	-	-
+EOF
     _wrun --pr 886
     unset FAKE_GH_MERGE_COMMIT
     _want_rc 0
     _want_out "PR #886 MERGED"
     _want_out "no main run found for merge commit 762715dafb0f"
     _want_out "wait-ci.sh --status --branch main"
+    _end
+
+    # 取数失败（gh 非 0）与「查不到 run」是两种降级：前者说明 gh 读不到，后者说明 Actions
+    # 还没建出 run。两者都必须 exit 0，且不能把已绿的合并判红（回执是附加信息）。
+    _begin "main run receipt: unreadable main runs degrade without changing exit 0"
+    _resp prchecks 001 <<'EOF'
+CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
+EOF
+    _resp prview_merge 001 <<'EOF'
+MERGED	yes	CLEAN	2026-12-15T03:26:00Z
+EOF
+    export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    export FAKE_GH_RUNLIST_ERR="HTTP 502: Bad Gateway"
+    _wrun --pr 886
+    unset FAKE_GH_MERGE_COMMIT FAKE_GH_RUNLIST_ERR
+    _want_rc 0
+    _want_out "cannot read the main runs for merge commit 762715dafb0f"
     _end
 
     _begin "main run receipt: unreadable merge commit degrades to unknown"
@@ -971,10 +1002,21 @@ EOF
 MERGED	yes	CLEAN	2026-12-15T03:26:00Z
 EOF
     export FAKE_GH_MERGE_COMMIT="762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _resp mainrun 001 <<'EOF'
+-	-	-	-
+EOF
     _wrun --pr 886 --json
     unset FAKE_GH_MERGE_COMMIT
     _want_rc 0
     _want_out '"main_run":null'
+    _end
+
+    # 不产出回执的组合必须拒绝（否则调用方拿到的是「没有 JSON」而不是错误）。
+    # --no-await-merge 与 WAIT_CI_AWAIT_MERGE=0 都是「不查合并态」，永远走不到 MERGED 分支。
+    _begin "--json with --pr --no-await-merge is a usage error"
+    _wrun --json --pr 5 --no-await-merge
+    _want_rc 2
+    _want_err "only valid with --evidence"
     _end
 
     # 未合并（含「未 armed 不空等」的终态）→ 完全不查 main：合并态是回执的前置。
@@ -1086,7 +1128,7 @@ EOF
 
     # --json 的第二个合法用途是 --pr 的合并回执（#894）；不产出回执的组合（--status /
     # --rerun-failed / --rerun-job / --new-run）一律按参数错误拒绝，避免给出空 JSON。
-    _begin "--json without --evidence or --pr is a usage error"
+    _begin "--json with --status is a usage error"
     _wrun --json --status --pr 5
     _want_rc 2
     _want_err "only valid with --evidence"
@@ -1367,7 +1409,7 @@ if [ "$EVIDENCE_JSON" -eq 1 ] && [ "$EVIDENCE" -ne 1 ]; then
     # 回执的组合（--status / --rerun-failed / --rerun-job / --new-run）一律按参数错误
     # 拒绝：静默接受等于给了个空 JSON，调用方会以为拿到了回执。
     if [ "$MODE" != "pr" ] || [ "$STATUS" -eq 1 ] || [ "$RERUN_FAILED" -eq 1 ] ||
-        [ -n "$RERUN_JOB" ] || [ "$NEW_RUN" -eq 1 ]; then
+        [ -n "$RERUN_JOB" ] || [ "$NEW_RUN" -eq 1 ] || [ "$AWAIT_MERGE" = "0" ]; then
         echo "error: --json is only valid with --evidence, or with --pr (main run receipt)" >&2
         exit 2
     fi
@@ -1669,7 +1711,8 @@ print_pr_merge_state() { # <pr>
 # 事实（2026-12-15 波末 retro）：本波 13 张票全部 MERGED，但 main 上的 push run 没有
 # 任何回执——`--pr` 在 PR MERGED 那一刻就 exit 0，main 的 ci.yml run 不在任何人的等待
 # 面上；run 49318317223（#886 的 squash 762715da）的 `Linux (GCC Release)` 因此红着
-# 一小时没人 rerun。AGENTS §五.3「CI 红先修红」在合并后没有落点。
+# 4 小时 15 分钟没人 rerun（15:26 → 19:41 UTC）。AGENTS §五.3「CI 红先修红」在合并后
+# 没有落点。
 #
 # 这里补的是**回执**，不是等待：PR MERGED 的终态里多做两次只读查询
 # （`gh pr view --json mergeCommit` + `gh run list --commit <sha>`），打印一行
@@ -1692,15 +1735,19 @@ resolve_pr_merge_commit() { # <pr>：输出 merge commit sha，读不到输出�
     "$GH_BIN" pr view "$1" --json mergeCommit --jq '.mergeCommit.oid // empty' 2>/dev/null || true
 }
 
-# 按 commit 查 main 的 ci.yml run：输出 "databaseId\tstatus\tconclusion\turl"；
-# 没有 run 时 databaseId 为空（gh 的 jq 对空数组取 [0] 得到 null，这里归一成空串），
-# 取数失败原样返回非 0。ci.yml 过滤与 wait_run_for_sha 同一口径（#618：同一 commit 上
-# 还有 docs / pr-body 等 workflow，不过滤会拿到错误的 run）。
+# 按 commit 查 main 的 ci.yml run：输出 "databaseId\tstatus\tconclusion\turl"，
+# 没有 run 时四个字段都是 "-"；取数失败原样返回非 0。ci.yml 过滤与 wait_run_for_sha
+# 同一口径（#618：同一 commit 上还有 docs / pr-body 等 workflow，不过滤会拿到错的 run）。
+#
+# **每个字段都必须有 "-" 占位、不允许空字段**（#894 双轴审 BLOCKING）：没有匹配时 gh 的
+# `@tsv` 会输出 `\t\t-\t-`，而 bash 的 `IFS=$'\t' read` 按「IFS 空白」规则吃掉前导制表符，
+# 空首列会被静默并到下一列（实测 `\t\t-\t-` 读成 id="-"、status="-"）——判据 `[ -z "$id" ]`
+# 于是永不命中，人类回执打成 `main run - -/ `、`--json` 还会输出 `"id":-` 这种非法 JSON。
 main_run_for_commit() { # <commit-sha>
     local sha="$1"
     "$GH_BIN" run list --commit "$sha" --workflow "$CI_WORKFLOW" --branch main --limit 10 \
         --json databaseId,headSha,status,conclusion,url \
-        --jq "[.[] | select(.headSha == \"$sha\")] | .[0] | [(.databaseId // \"\"), (.status // \"\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
+        --jq "[.[] | select(.headSha == \"$sha\")] | .[0] | [(.databaseId // \"-\"), (.status // \"-\"), ((.conclusion // \"\") | if . == \"\" then \"-\" else . end), (.url // \"-\")] | @tsv" \
         2>/dev/null
 }
 
@@ -1730,7 +1777,8 @@ print_main_run_receipt() { # <pr>
         return 0
     fi
     IFS=$'\t' read -r id status conclusion url <<<"$raw"
-    if [ -z "$id" ]; then
+    # "-" = 没有 run（jq 的占位哨兵，见 main_run_for_commit 的注释）；空 = gh 什么都没输出。
+    if [ -z "$id" ] || [ "$id" = "-" ]; then
         if [ "$EVIDENCE_JSON" -eq 1 ]; then
             printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":null}\n' \
                 "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
