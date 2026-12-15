@@ -25,7 +25,8 @@
 #       收尾唯一入口（#617，closeout.sh 把台账/授权/验证标记/push/PR/auto-merge 串成一条
 #       默认拒绝的路径）/ 开票守卫（#617，issue-create.sh 在 gh issue create 前校验
 #       「## 拍板记录」+ AC）/ ADR 不可变性（#687，check_adr_immutable.py：已 Accepted 的
-#       ADR 只许追加、不许删改，Status 与 Amend 段豁免）/ 前端五件套。
+#       ADR 只许追加、不许删改，Status 与 Amend 段豁免）/ GLOSSARY 避免词显式词表机械
+#       检查（#915，scripts/check_glossary_avoid_terms.py）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
 #       conanfile.py 与内置 JSON 单头的版本漂移由 scripts/check_json_vendor_version.py 拦住。
@@ -322,6 +323,17 @@ check_docs_links() {
     # 命令的退出码覆盖，门禁变恒真。
     "$PYTHON" scripts/check_docs_links.py --selftest || return $?
     "$PYTHON" scripts/check_docs_links.py
+}
+
+check_glossary_avoid_terms() {
+    # GLOSSARY 避免词机械检查（#915）：#906 首轮 Standards 唯一 BLOCKING 是术语漂移
+    # （17 处把 GLOSSARY.md 定义的「假 CTP 库」写成 `_避免_` 旧称）。检查器只机械
+    # 拦截脚本 ENFORCED 显式词表里的高信号避免词，其余 `_避免_` 词仍靠人工核对；
+    # 扫 tracked 文本文件，豁免 GLOSSARY.md 的 `_避免_` 行本身。
+    # 先跑自测（命中报红 / 豁免 / 不误报 / 0 命中绿 / 排除项），再扫真实仓库。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
+    "$PYTHON" scripts/check_glossary_avoid_terms.py --selftest || return $?
+    "$PYTHON" scripts/check_glossary_avoid_terms.py
 }
 
 check_test_portability() {
@@ -737,6 +749,7 @@ echo "preflight: python=$PYTHON clang-format=$CF ($CF_VERSION)"
 run_step "log format (apps/ libs/ strategies/)" check_log_format
 run_step "clang-format 21.x dry-run (libs apps)" check_clang_format
 run_step "docs links" check_docs_links
+run_step "GLOSSARY avoided terms" check_glossary_avoid_terms
 run_step "test portability + temp-dir isolation" check_test_portability
 run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards

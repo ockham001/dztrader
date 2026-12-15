@@ -13,6 +13,8 @@
 
 输出里出现领域概念时（issue 标题、重构提案、假设、测试名），用 `GLOSSARY.md` 定义的词；不要漂移到它标记为 _避免_ 的同义词。
 
+机械词表内的避免词由 `preflight` 的 `GLOSSARY avoided terms` 步（`scripts/check_glossary_avoid_terms.py`）拦截，其余 _避免_ 词仍人工核对；词表唯一维护处在脚本。
+
 概念不在表里是信号：要么你在发明项目不用的语言（重新考虑），要么确有缺口（留给 `domain-modeling` 补）。
 
 ## 本仓 ADR 规则（覆盖技能默认格式）
