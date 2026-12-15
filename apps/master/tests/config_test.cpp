@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "test_temp_dir.h"
+#include "unreadable_file_guard.h"
 
 #include <dztrader/core/env.h>
 
@@ -18,6 +19,12 @@
 
 namespace dztrader::master {
 namespace {
+
+/// 原样读回文件字节（含损坏 JSON 场景，不做解析）。
+std::string read_file_bytes(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    return std::string{std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
+}
 
 /// 测试内临时覆盖环境变量, 析构时恢复原值 (未设置则 unset)。
 class ScopedEnvOverride {
@@ -1164,6 +1171,72 @@ TEST_F(ConfigTest, DefaultConfigIncludesDzsysmonInternalEntry) {
     EXPECT_TRUE(it->restart.enabled);
     EXPECT_EQ(it->restart.max_attempts, 5);
     EXPECT_EQ(it->restart.backoff_sec, 5);
+}
+
+// #900：目标文件存在但无法打开/读取时拒绝写回，既有其它 section 不被清空/覆盖。
+TEST_F(ConfigTest, SaveJsonSectionUnreadableFileThrowsAndPreservesOtherSections) {
+    write_json(R"({
+        "log": {"level": "debug"},
+        "master": {"single_stop_timeout_sec": 9},
+        "td": {"qry_min_interval_ms": 1100, "accounts": []}
+    })");
+    const std::string before = read_file_bytes(config_path_);
+
+    bool keeps_original = false;
+    bool threw = false;
+    std::string message;
+    {
+        dztrader::test::UnreadableFileGuard guard(config_path_);
+        ASSERT_TRUE(guard.active());
+        keeps_original = guard.keeps_original_file();
+        try {
+            dztrader::core::save_json_section<nlohmann::json>(
+                config_path_, "master", nlohmann::json{{"single_stop_timeout_sec", 42}});
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            message = e.what();
+        }
+        EXPECT_TRUE(threw) << "expected std::runtime_error for unreadable config file";
+        EXPECT_NE(message.find("config read failed"), std::string::npos) << message;
+        EXPECT_NE(message.find(config_path_.string()), std::string::npos) << message;
+        if (!guard.keeps_original_file()) {
+            EXPECT_TRUE(std::filesystem::is_directory(config_path_))
+                << "unreadable file must not be overwritten";
+        }
+    }
+    if (keeps_original) {
+        EXPECT_EQ(read_file_bytes(config_path_), before);
+        const auto data = read_json();
+        EXPECT_EQ(data["log"]["level"], "debug");
+        EXPECT_EQ(data["td"]["qry_min_interval_ms"], 1100);
+        EXPECT_EQ(data["master"]["single_stop_timeout_sec"], 9);
+    }
+}
+
+// #900 回归：JSON 损坏时仍备份原文件并以空 object 起步（不丢备份、不静默清空现场）。
+TEST_F(ConfigTest, SaveJsonSectionCorruptJsonBacksUpAndStartsEmpty) {
+    const std::string corrupt = R"({"log": {"level": "debug"}, )";
+    write_json(corrupt);
+
+    EXPECT_NO_THROW(dztrader::core::save_json_section<nlohmann::json>(
+        config_path_, "master", nlohmann::json{{"single_stop_timeout_sec", 7}}));
+
+    const auto data = read_json();
+    EXPECT_EQ(data["master"]["single_stop_timeout_sec"], 7);
+    EXPECT_FALSE(data.contains("log"));
+
+    std::optional<std::filesystem::path> backup;
+    int backup_count = 0;
+    const std::string prefix = config_path_.filename().string() + ".corrupt.";
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_dir_)) {
+        if (entry.path().filename().string().rfind(prefix, 0) == 0) {
+            ++backup_count;
+            backup = entry.path();
+        }
+    }
+    ASSERT_EQ(backup_count, 1);
+    ASSERT_TRUE(backup.has_value());
+    EXPECT_EQ(read_file_bytes(*backup), corrupt);
 }
 
 }  // namespace

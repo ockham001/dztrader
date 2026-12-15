@@ -1,6 +1,7 @@
 #include "td/td_config.h"
 #include "test_temp_dir.h"
 #include "tests/td_config_fixture.h"
+#include "unreadable_file_guard.h"
 
 #include <gtest/gtest.h>
 #include <filesystem>
@@ -300,6 +301,55 @@ TEST_F(TdConfigTest, LoadInvalidContentDoesNotOverwriteFile) {
         after.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
     }
     EXPECT_EQ(before, after);
+}
+
+/// 契约 td-config §6（#900）：文件存在但无法打开/读取按其「内容非法/不可用」致命抛错，
+/// **不得**走「缺失」自愈路径（不调用 repair_file、不写回），避免把运维配置覆盖成默认值。
+TEST_F(TdConfigTest, LoadUnreadableFileThrowsAndDoesNotOverwriteFile) {
+    path_ = tmp_dir_ / "dztd_ctp.json";
+    {
+        std::ofstream ofs(path_);
+        ofs << R"json({
+            "log": {"level": "info"},
+            "td": {"qry_min_interval_ms": 900, "accounts": []}
+        })json";
+    }
+    std::string before;
+    {
+        std::ifstream ifs(path_);
+        before.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+
+    bool keeps_original = false;
+    bool threw = false;
+    std::string message;
+    {
+        dztrader::test::UnreadableFileGuard guard(path_);
+        ASSERT_TRUE(guard.active());
+        keeps_original = guard.keeps_original_file();
+        try {
+            auto cfg = TdConfig::load(path_, "td");
+            (void)cfg;
+        } catch (const std::runtime_error& e) {
+            threw = true;
+            message = e.what();
+        }
+        EXPECT_TRUE(threw) << "expected std::runtime_error for unreadable config file";
+        EXPECT_NE(message.find("unreadable"), std::string::npos) << message;
+        EXPECT_NE(message.find(path_.string()), std::string::npos) << message;
+        if (!guard.keeps_original_file()) {
+            EXPECT_TRUE(std::filesystem::is_directory(path_))
+                << "unreadable file must not be replaced by repair_file";
+        }
+    }
+    if (keeps_original) {
+        std::string after;
+        {
+            std::ifstream ifs(path_);
+            after.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        EXPECT_EQ(after, before);
+    }
 }
 
 // --- Save + Load 往返 ---

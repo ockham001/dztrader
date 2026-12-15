@@ -65,8 +65,9 @@ nlohmann::json TdConfig::to_safe_json() const {
 TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& section) {
     // 契约 td-config §6 两级语义：
     // - 文件缺失 / section 缺失 -> 用默认值 + 修复文件（自愈，不抛异常）
-    // - 内容非法（JSON 解析失败 / 类型不符）-> 抛异常，由启动方致命退出
-    //   （账户连接参数是运维资产，静默回落默认值会把账户配置清空且无法与"本来就空"区分）
+    // - 内容非法 / 不可用（JSON 解析失败 / 类型不符 / 文件存在但打不开或读取失败）->
+    //   抛异常，由启动方致命退出（账户连接参数是运维资产，静默回落默认值会把账户配置清空
+    //   且无法与"本来就空"区分；读失败也不能当缺失自愈，否则会把原文件覆盖成默认值）
     if (!std::filesystem::exists(path)) {
         SPDLOG_WARN("dztd_ctp config not found, using defaults | path={}", path.string());
         TdConfig defaults;
@@ -74,17 +75,18 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         return defaults;
     }
     nlohmann::json full;
+    std::ifstream ifs(path);
+    if (!ifs) {
+        throw std::runtime_error(std::format(
+            "dztd_ctp config unreadable | path={} error=\"open failed\"", path.string()));
+    }
     try {
-        std::ifstream ifs(path);
-        if (!ifs) {
-            SPDLOG_WARN("dztd_ctp config unreadable, using defaults | path={}", path.string());
-            TdConfig defaults;
-            repair_file(defaults, path, section);
-            return defaults;
-        }
         ifs >> full;
-    } catch (const std::exception& e) {
+    } catch (const nlohmann::json::parse_error& e) {
         throw std::runtime_error(std::format("dztd_ctp config parse failed | path={} error=\"{}\"",
+                                             path.string(), e.what()));
+    } catch (const std::exception& e) {
+        throw std::runtime_error(std::format("dztd_ctp config unreadable | path={} error=\"{}\"",
                                              path.string(), e.what()));
     }
     if (!full.is_object() || !full.contains(section)) {
