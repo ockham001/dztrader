@@ -1,13 +1,16 @@
 /**
  * @file td_fake_ctp_lib_test.cpp
  * @brief 假 CTP 库最小自检（#906 / ADR 0085 决策 1；#907 扩展报单/查询请求；#908 扩展
- * 握手/结算/资金请求）。
+ * 握手/结算/资金请求；#909 扩展默认 happy path / 故障注入 / 显式脚本 / 虚拟时钟到期交付）。
  *
  * 范围：验证链接期假 CTP 库本身的可创建 / 释放、`ReqOrderAction` / `ReqOrderInsert` /
  * `ReqQryInstrument` / `ReqQryInvestorPosition` / `ReqAuthenticate` / `ReqUserLogin` /
  * `ReqSettlementInfoConfirm` / `ReqQrySettlementInfo` / `ReqQryTradingAccount` 的请求记录与
  * 返回码配置（含 `ReqOrderInsert` 的 FIFO 覆盖队列、`ReqQrySettlementInfo` 的异常注入开关）、
- * 以及控制面调用（RegisterSpi / RegisterFront / Init / reset）的记录语义。
+ * 以及控制面调用（RegisterSpi / RegisterFront / Init / reset）的记录语义；#909 起还覆盖
+ * 默认 happy path 应答入队与到期交付、payload 配置覆盖、FakeStep 故障注入（拒绝 /
+ * OnRspError / 超时 / 迟到 / 断线 / 乱序）、flow script 与按种类步骤优先级、各请求返回码
+ * FIFO 队列、显式回调注入与 reset 恢复默认（保留注入时钟）。
  * 撤单与报单校验测试的业务断言分别在 td_cancel_order_test.cpp /
  * td_place_order_validation_test.cpp； 生成 stub 与厂商头的一致性由 `python3
  * scripts/gen_fake_ctp_stubs.py --check` 机械校验——
@@ -33,7 +36,7 @@ using namespace dztrader::ctp::test;
 
 namespace {
 
-constexpr std::int64_t kDefaultReplyDelayMs = 1100;
+constexpr std::int64_t kDefaultReplyDelayMs = FakeCtpBackend::kDefaultReplyDelay.count();
 
 const std::vector<FakeRequestKind>& all_request_kinds() {
     static const std::vector<FakeRequestKind> kinds = {
@@ -1720,7 +1723,7 @@ TEST(FakeCtpLibTest, ResetClearsNewStateRestoresDefaultsAndKeepsClock) {
     EXPECT_FALSE(backend.take_next_callback(now).has_value());
 
     // payload 配置恢复默认。
-    EXPECT_EQ(backend.reply_delay, std::chrono::milliseconds(1100));
+    EXPECT_EQ(backend.reply_delay, FakeCtpBackend::kDefaultReplyDelay);
     EXPECT_EQ(backend.login_trading_day, "20261009");
     EXPECT_EQ(backend.login_time, "09:00:00");
     EXPECT_EQ(backend.login_max_order_ref, "0");

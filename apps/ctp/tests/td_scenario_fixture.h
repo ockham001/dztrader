@@ -218,35 +218,15 @@ protected:
         return 0;
     }
 
-    std::string scalar_market_text(const std::string& sql) {
-        SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
-        db.exec("PRAGMA busy_timeout=5000");
-        SQLite::Statement q(db, sql);
-        if (q.executeStep()) {
-            return q.getColumn(0).getString();
-        }
-        return {};
-    }
-
-    void raw_exec(const std::string& sql) {
-        SQLite::Database db(db_path_, SQLite::OPEN_READWRITE);
-        db.exec("PRAGMA busy_timeout=5000");
-        db.exec(sql);
-    }
-
     /// SHM 帧读取（Reader 只前进不回头，一次性读出并分类）。
     struct FrameInstruments {
         std::vector<std::string> positions;
-        std::vector<std::string> trades;
-        std::vector<std::string> orders;
         std::vector<std::string> funds;
     };
 
     FrameInstruments read_frame_instruments() {
         const auto frames = dztrader::test::read_frames(*reader_);
         return FrameInstruments{dztrader::test::position_frame_instruments(frames),
-                                dztrader::test::trade_frame_instruments(frames),
-                                dztrader::test::order_frame_instruments(frames),
                                 dztrader::test::trading_account_frame_accounts(frames)};
     }
 };

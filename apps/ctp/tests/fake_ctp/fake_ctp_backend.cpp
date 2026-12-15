@@ -477,18 +477,20 @@ void FakeCtpBackend::push_callback(FakeCallback callback, std::int64_t due_ms) {
 }
 
 void FakeCtpBackend::reset_payload_defaults() {
-    reply_delay = std::chrono::milliseconds(1100);
-    login_trading_day = "20261009";
-    login_time = "09:00:00";
-    login_max_order_ref = "0";
-    login_front_id = 1;
-    login_session_id = 1;
-    settlement_confirm_date.clear();
-    settlement_trading_day.clear();
-    instruments = {FakeInstrumentSeed{}};
-    positions = {FakePositionSeed{}};
-    trading_accounts = {FakeTradingAccountSeed{}};
-    settlement_fragments = {FakeSettlementFragmentSeed{}};
+    // 单一默认来源：payload 默认值只在成员默认初始化器维护，reset 从默认对象复制。
+    const FakeCtpBackend defaults;
+    reply_delay = defaults.reply_delay;
+    login_trading_day = defaults.login_trading_day;
+    login_time = defaults.login_time;
+    login_max_order_ref = defaults.login_max_order_ref;
+    login_front_id = defaults.login_front_id;
+    login_session_id = defaults.login_session_id;
+    settlement_confirm_date = defaults.settlement_confirm_date;
+    settlement_trading_day = defaults.settlement_trading_day;
+    instruments = defaults.instruments;
+    positions = defaults.positions;
+    trading_accounts = defaults.trading_accounts;
+    settlement_fragments = defaults.settlement_fragments;
 }
 
 void FakeCtpBackend::reset() {

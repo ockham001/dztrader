@@ -24,7 +24,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -41,6 +40,11 @@
 #include "td/td_query_pacer.h"
 
 namespace dztrader::ctp::test {
+
+// 默认应答延迟与查询通道最小发送间隔必须同源；改其一由编译期失败暴露，
+// 避免默认 happy path 在虚拟时钟推进下被 QueryPacer 延后到真实 TimerQueue 定时器。
+static_assert(FakeCtpBackend::kDefaultReplyDelay.count() == QueryPacer::kDefaultMinGapMs,
+              "fake backend kDefaultReplyDelay must equal QueryPacer::kDefaultMinGapMs");
 
 /// 确定性虚拟时钟（基于 `QueryPacer::TimePoint`；默认 `TimePoint{}`；不读真实时间、不 sleep）。
 class VirtualClock {
@@ -195,6 +199,7 @@ private:
                 field.is_last = callback.is_last;
                 field.days_since_epoch = std::numeric_limits<std::int32_t>::min();
                 // 与 TdSpi::OnRspUserLogin 同一转换口径：成功响应才解析交易日。
+                // （夹具不经 TdSpi 事件队列；#911 的真 TdSpi→事件队列→TdApi 装配用例兜底。）
                 if (field.rsp_info && field.rsp_user_login && field.rsp_info->ErrorID == 0) {
                     const std::int32_t parsed = parse_ctp_date(field.rsp_user_login->TradingDay);
                     if (parsed == DZ_DATE_NA) {
@@ -270,9 +275,11 @@ private:
     }
 
     // 成员声明顺序是析构契约的一部分：`session_` 最后声明 → 最先销毁（`~AccountSession`
-    // 经 `disconnect()` 写 `backend_`）；`backend_` / `clock_` 必须活得比会话久。
-    FakeCtpBackend backend_;
+    // 经 `disconnect()` 写 `backend_`）；`clock_` 声明在 `backend_` 之前，保证 `backend_`
+    // 的时钟 lambda（捕获 `this` 读 `clock_`）在销毁期也落在 `clock_` 之前；
+    // `backend_` / `clock_` 必须活得比会话久。
     VirtualClock clock_;
+    FakeCtpBackend backend_;
     /// 构造工厂创建的假 API（裸指针归会话所有；会话 Release 后悬垂）。
     FakeTraderApi* fake_api_ = nullptr;
     std::unique_ptr<AccountSession> session_;

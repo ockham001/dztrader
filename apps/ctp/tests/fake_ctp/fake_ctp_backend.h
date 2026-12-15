@@ -9,7 +9,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <ThostFtdcTraderApi.h>
@@ -280,12 +279,15 @@ public:
     std::vector<std::string> registered_fronts;     ///< RegisterFront 记录（按调用顺序）
 
     // === 默认 happy path 应答 payload 配置（用例可按需覆盖）===
-    std::chrono::milliseconds reply_delay{1100};  ///< 默认应答延迟（虚拟毫秒）
-    std::string login_trading_day{"20261009"};    ///< 登录响应 TradingDay（"YYYYMMDD"）
-    std::string login_time{"09:00:00"};           ///< 登录响应 LoginTime
-    std::string login_max_order_ref{"0"};         ///< 登录响应 MaxOrderRef
-    int login_front_id = 1;                       ///< 登录响应 FrontID
-    int login_session_id = 1;                     ///< 登录响应 SessionID
+    /// 默认应答延迟（虚拟毫秒）：取 QueryPacer 默认最小发送间隔 1100ms；`td_test_harness.h`
+    /// 以 `static_assert` 钉住两者一致（改其一时编译期暴露）。
+    static constexpr std::chrono::milliseconds kDefaultReplyDelay{1100};
+    std::chrono::milliseconds reply_delay{kDefaultReplyDelay};  ///< 默认应答延迟（虚拟毫秒）
+    std::string login_trading_day{"20261009"};  ///< 登录响应 TradingDay（"YYYYMMDD"）
+    std::string login_time{"09:00:00"};         ///< 登录响应 LoginTime
+    std::string login_max_order_ref{"0"};       ///< 登录响应 MaxOrderRef
+    int login_front_id = 1;                     ///< 登录响应 FrontID
+    int login_session_id = 1;                   ///< 登录响应 SessionID
     /// 结算确认响应 ConfirmDate；空 = 使用 `login_trading_day`。
     std::string settlement_confirm_date;
     /// 结算单响应 TradingDay；空 = 使用 `login_trading_day`。

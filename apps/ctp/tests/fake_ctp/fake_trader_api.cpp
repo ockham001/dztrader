@@ -33,11 +33,15 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-// 15 个手写方法统一口径（ADR 0085 决策 3 / #909）：
+// 7 个登录链/查询 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// QryInvestorPosition / QryTradingAccount / QrySettlementInfo）统一口径（ADR 0085 决策 3 /
+// #909；其余手写方法是控制面 / 报单 / 撤单，见下）：
 // - 同步返回码按 `FakeRequestKind` 的 FIFO 队列优先、标量回落；
 // - 非空指针记录请求字段 / nRequestID / 虚拟时钟；
 // - 发送成功（返回码 0）时由后端消费故障注入/脚本步骤并生成柜台侧待泵回调；
 //   发送失败（非 0）时柜台未收到请求，不消费脚本步骤也不生成回调。
+// 唯一例外：`ReqQrySettlementInfo` 的 `settlement_info_query_throw` 异常注入保留旧的
+// 「记录请求后立即抛」语义——抛出时尚未消费返回码队列，避免异常吞掉下一次尝试的返回码。
 int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthenticateField,
                                    int nRequestID) {
     const int ret = backend_.consume_return_code(FakeRequestKind::kAuthenticate);
@@ -93,7 +97,8 @@ int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField* pQrySe
     if (pQrySettlementInfo != nullptr) {
         backend_.settlement_info_query_requests.push_back(
             FakeSettlementInfoQueryRequest{*pQrySettlementInfo, nRequestID, backend_.now_ms()});
-        // 异常注入保留旧口径：先记录请求再抛；此时未消费返回码队列 / 脚本步骤。
+        // 异常注入保留旧口径：先记录请求再抛；此时未消费返回码队列 / 脚本步骤
+        // （异常路径是上述统一口径的唯一例外）。空指针路径不抛，返回值消费口径与其余方法一致。
         if (backend_.settlement_info_query_throw) {
             throw std::runtime_error("fake settlement query send failed");
         }

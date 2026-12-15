@@ -100,9 +100,7 @@ TEST_F(TdLoginChainTest, HappyPathDrivenByBackendPumpReachesReady) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     // 查询通道最小发送间隔（虚拟时钟）: 相邻查询请求间隔 >= 1100ms。
-    EXPECT_GE(backend().instrument_query_requests[0].clock_ms -
-                  backend().settlement_confirm_requests[0].clock_ms,
-              0);
+    // 结算确认不属于查询通道，不参与 QueryPacer 计数；只断言三笔查询之间的间隔。
     EXPECT_GE(backend().position_query_requests[0].clock_ms -
                   backend().instrument_query_requests[0].clock_ms,
               1100);
