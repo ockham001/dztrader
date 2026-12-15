@@ -1,113 +1,357 @@
 #ifndef DZTRADER_CTP_TESTS_FAKE_CTP_FAKE_CTP_BACKEND_H_
 #define DZTRADER_CTP_TESTS_FAKE_CTP_FAKE_CTP_BACKEND_H_
 
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <ThostFtdcTraderApi.h>
 
 namespace dztrader::ctp::test {
 
+class FakeTraderApi;
+
 /// 一条被假 CTP API 记录的撤单请求（真正构造出的字段 + 传入的 nRequestID）。
 struct FakeCancelRequest {
     CThostFtdcInputOrderActionField field{};
     int request_id = -1;
+    /// 请求时刻的测试虚拟时钟（毫秒；由 `FakeCtpBackend::set_clock` 注入；未注入为 0）。
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的报单录入请求（真正构造出的字段 + 传入的 nRequestID）。
 struct FakeOrderInsertRequest {
     CThostFtdcInputOrderField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的合约查询请求。
 struct FakeInstrumentQueryRequest {
     CThostFtdcQryInstrumentField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的持仓查询请求。
 struct FakePositionQueryRequest {
     CThostFtdcQryInvestorPositionField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的认证请求。
 struct FakeAuthenticateRequest {
     CThostFtdcReqAuthenticateField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的用户登录请求。
 struct FakeUserLoginRequest {
     CThostFtdcReqUserLoginField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的结算单确认请求。
 struct FakeSettlementConfirmRequest {
     CThostFtdcSettlementInfoConfirmField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的结算单查询请求。
 struct FakeSettlementInfoQueryRequest {
     CThostFtdcQrySettlementInfoField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
 };
 
 /// 一条被假 CTP API 记录的资金查询请求。
 struct FakeTradingAccountQueryRequest {
     CThostFtdcQryTradingAccountField field{};
     int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
+/// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道；#909）。
+/// 报单录入 / 撤单不在此列：它们的发送返回码沿用既有 `order_insert_return_codes` /
+/// `cancel_return_code` 配置，回报场景由 #910 补齐。
+enum class FakeRequestKind : std::uint8_t {
+    kAuthenticate,
+    kUserLogin,
+    kSettlementConfirm,
+    kQryInstrument,
+    kQryInvestorPosition,
+    kQryTradingAccount,
+    kQrySettlementInfo,
+};
+
+/// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
+///
+/// 语义：
+/// - `kHappy`：按后端 payload 配置生成默认 happy path 应答（分页/分片一次全部入队）。
+/// - `kReject`：柜台拒绝 —— 对应 `OnRsp*` 携带 `ErrorID = error_id`（认证/登录/结算确认
+///   此类回调即 CTP 的拒绝语义；查询类为带错误码的 `OnRspQry*`）；不产生数据行。
+/// - `kRspError`：通用错误响应 `OnRspError`（按 `nRequestID` 路由）。仅对会话有路由的
+///   请求有意义（查询 / 结算确认）；认证/登录没有 `OnRspError` 路由，拒绝请用 `kReject`。
+/// - `kTimeout`：不应答（由会话超时 / 看门狗收口）。
+/// - `kDisconnect`：不回应答，改为交付 `OnFrontDisconnected(disconnect_reason)`。
+///
+/// `delay` 覆盖默认应答延迟（`FakeCtpBackend::reply_delay`）；未给时回落到该默认值。
+/// `reverse_callbacks` 为真时把本次请求生成的回调序列倒序交付（乱序故障注入）。
+struct FakeStep {
+    enum class Kind : std::uint8_t {
+        kHappy,
+        kReject,
+        kRspError,
+        kTimeout,
+        kDisconnect,
+    };
+
+    Kind kind = Kind::kHappy;
+    int error_id = 0;
+    std::string error_msg;
+    std::optional<std::chrono::milliseconds> delay;
+    bool reverse_callbacks = false;
+    int disconnect_reason = 0;
+
+    [[nodiscard]] static FakeStep happy() { return FakeStep{}; }
+    [[nodiscard]] static FakeStep reject(int error_id, std::string error_msg = {});
+    [[nodiscard]] static FakeStep rsp_error(int error_id, std::string error_msg = {});
+    [[nodiscard]] static FakeStep timeout();
+    [[nodiscard]] static FakeStep disconnect(int reason = 0);
+    /// 覆盖应答/事件延迟（相对请求到达的虚拟毫秒）。
+    [[nodiscard]] FakeStep with_delay(std::chrono::milliseconds by) const;
+    /// 本次请求生成的回调倒序交付（乱序）。
+    [[nodiscard]] FakeStep reversed() const;
+};
+
+/// 整段流程脚本条目：`request` 种类的请求到达时应用 `step`。
+struct FakeFlowStep {
+    FakeRequestKind request = FakeRequestKind::kAuthenticate;
+    FakeStep step;
+};
+
+/// 柜台侧回调种类（默认 happy path 与显式脚本共用的待泵交付单元）。
+enum class FakeCallbackKind : std::uint8_t {
+    kFrontConnected,
+    kFrontDisconnected,
+    kRspAuthenticate,
+    kRspUserLogin,
+    kRspSettlementInfoConfirm,
+    kRspQryInstrument,
+    kRspQryInvestorPosition,
+    kRspQryTradingAccount,
+    kRspQrySettlementInfo,
+    kRspError,
+};
+
+/// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
+///
+/// 假 CTP 库不依赖 `AccountSession`：后端只生成这类回调数据；测试夹具（`TestHarness`）的泵
+/// 在虚拟时钟的到期时刻把它转成 `AccountSession::on_*` 的公开事件入口调用。
+struct FakeCallback {
+    FakeCallbackKind kind = FakeCallbackKind::kFrontConnected;
+    int request_id = -1;
+    bool is_last = true;
+    int disconnect_reason = 0;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::optional<CThostFtdcRspAuthenticateField> rsp_authenticate;
+    std::optional<CThostFtdcRspUserLoginField> rsp_user_login;
+    std::optional<CThostFtdcSettlementInfoConfirmField> settlement_confirm;
+    std::optional<CThostFtdcInstrumentField> instrument;
+    std::optional<CThostFtdcInvestorPositionField> investor_position;
+    std::optional<CThostFtdcTradingAccountField> trading_account;
+    std::optional<CThostFtdcSettlementInfoField> settlement_info;
+};
+
+/// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
+struct FakeInstrumentSeed {
+    std::string instrument_id = "IF2506";
+    std::string exchange_id = "CFFEX";
+    std::string product_id;
+    std::string instrument_name;
+    char product_class = THOST_FTDC_PC_Futures;
+    double price_tick = 0.2;
+    int32_t volume_multiple = 300;
+    int32_t min_limit_order_volume = 1;
+    int32_t max_limit_order_volume = 500;
+    int32_t min_market_order_volume = 1;
+    int32_t max_market_order_volume = 500;
+    int is_trading = 1;
+    char position_date_type = THOST_FTDC_PDT_UseHistory;
+};
+
+/// 默认 happy path 的持仓行种子（一条持仓 = 一次 `OnRspQryInvestorPosition` 回调）。
+struct FakePositionSeed {
+    std::string instrument_id = "IF2506";
+    std::string exchange_id = "CFFEX";
+    std::string investor_id;
+    char posi_direction = THOST_FTDC_PD_Long;
+    int32_t position = 2;
+    int32_t today_position = 1;
+    int32_t yd_position = 1;
+    double position_cost = 2.0 * 300.0 * 3900.0;
+    int32_t long_frozen = 0;
+    int32_t short_frozen = 0;
+};
+
+/// 默认 happy path 的资金行种子（一条资金 = 一次 `OnRspQryTradingAccount` 回调）。
+struct FakeTradingAccountSeed {
+    std::string account_id;
+    double balance = 100000.0;
+    double available = 85000.0;
+    double curr_margin = 15000.0;
+};
+
+/// 默认 happy path 的结算单分片种子（一片 = 一次 `OnRspQrySettlementInfo` 回调）。
+/// 向量顺序即交付顺序（可用来构造乱序分片）；最后一片带 `bIsLast=true`。
+struct FakeSettlementFragmentSeed {
+    int sequence_no = 1;
+    std::string content = "settlement\n";
 };
 
 /// 测试后端：假 CTP 库的柜台侧行为与记录（撤单 / 报单录入 / 合约查询 / 持仓查询 /
 /// 认证 / 登录 / 结算确认 / 结算单查询 / 资金查询请求捕获）。
 ///
-/// 按 ADR 0085 决策 3，后端只负责请求捕获与返回码配置，不自动泵响应：常规用例由测试经
-/// 公开的 `on_*` 注入响应。
+/// 两层能力（#909）：
+/// 1. **默认 happy path 自动应答**：请求发送成功（返回码 0）后，按 payload 配置为登录链与
+///    查询通道生成柜台侧回调，进入待泵队列；每条回调带虚拟时钟到期时刻。
+///    `reply_delay` 默认 1100ms（= QueryPacer 最小发送间隔），因此虚拟时钟随回调到期推进时，
+///    默认链路上的下一笔查询天然满足最小发送间隔（不会被延迟到真实 TimerQueue 定时器）。
+/// 2. **故障注入与显式脚本**：`push_step` 按请求种类排队覆盖（拒绝/OnRspError/超时/迟到/
+///    断线/乱序，可一次或多次）；`set_flow_script` 按请求到达顺序编排整段流程；各请求的
+///    `*_return_codes` FIFO 队列覆盖同步返回码（-1 网络 / -2 未登录 / -3 流控）；
+///    `inject_front_connected` / `inject_front_disconnected` / `inject_callback` 可直接向
+///    泵队列注入任意柜台侧回调。
+///
+/// 响应不会自动送达会话：测试端必须经 `TestHarness` 的泵（`pump_one` / `pump_all` /
+/// `pump_until`）推进，不使用真实线程与 sleep。
 class FakeCtpBackend {
 public:
-    std::vector<FakeCancelRequest> cancel_requests;  ///< ReqOrderAction 记录（按调用顺序）
-    int cancel_return_code = 0;                      ///< ReqOrderAction 返回码配置（默认 0）
-    /// ReqOrderInsert 记录（按调用顺序）
+    // === 请求记录（按调用顺序）===
+    std::vector<FakeCancelRequest> cancel_requests;
     std::vector<FakeOrderInsertRequest> order_insert_requests;
-    int order_insert_return_code = 0;  ///< ReqOrderInsert 默认返回码
+    std::vector<FakeInstrumentQueryRequest> instrument_query_requests;
+    std::vector<FakePositionQueryRequest> position_query_requests;
+    std::vector<FakeAuthenticateRequest> authenticate_requests;
+    std::vector<FakeUserLoginRequest> user_login_requests;
+    std::vector<FakeSettlementConfirmRequest> settlement_confirm_requests;
+    std::vector<FakeSettlementInfoQueryRequest> settlement_info_query_requests;
+    std::vector<FakeTradingAccountQueryRequest> trading_account_query_requests;
+
+    // === 同步返回码配置 ===
+    int cancel_return_code = 0;           ///< ReqOrderAction 返回码配置（默认 0）
+    std::deque<int> cancel_return_codes;  ///< ReqOrderAction FIFO 覆盖队列（空则回落标量）
+    int order_insert_return_code = 0;     ///< ReqOrderInsert 默认返回码
     /// ReqOrderInsert 返回码覆盖队列：按调用顺序逐个弹出；队列空时回落 order_insert_return_code。
     std::deque<int> order_insert_return_codes;
-    /// ReqQryInstrument 记录（按调用顺序）
-    std::vector<FakeInstrumentQueryRequest> instrument_query_requests;
     int instrument_query_return_code = 0;  ///< ReqQryInstrument 返回码配置（默认 0）
-    /// ReqQryInvestorPosition 记录（按调用顺序）
-    std::vector<FakePositionQueryRequest> position_query_requests;
+    std::deque<int> instrument_query_return_codes;
     int position_query_return_code = 0;  ///< ReqQryInvestorPosition 返回码配置（默认 0）
-    /// ReqAuthenticate 记录（按调用顺序）
-    std::vector<FakeAuthenticateRequest> authenticate_requests;
+    std::deque<int> position_query_return_codes;
     int authenticate_return_code = 0;  ///< ReqAuthenticate 返回码配置（默认 0）
-    /// ReqUserLogin 记录（按调用顺序）
-    std::vector<FakeUserLoginRequest> user_login_requests;
+    std::deque<int> authenticate_return_codes;
     int login_return_code = 0;  ///< ReqUserLogin 返回码配置（默认 0）
-    /// ReqSettlementInfoConfirm 记录（按调用顺序）
-    std::vector<FakeSettlementConfirmRequest> settlement_confirm_requests;
+    std::deque<int> login_return_codes;
     int settlement_confirm_return_code = 0;  ///< ReqSettlementInfoConfirm 返回码配置（默认 0）
-    /// ReqQrySettlementInfo 记录（按调用顺序）
-    std::vector<FakeSettlementInfoQueryRequest> settlement_info_query_requests;
+    std::deque<int> settlement_confirm_return_codes;
     int settlement_info_query_return_code = 0;  ///< ReqQrySettlementInfo 返回码配置（默认 0）
+    std::deque<int> settlement_info_query_return_codes;
     /// 单一异常注入开关（仅用于保留 OnRspError 异常边界用例）：为 true 时
     /// ReqQrySettlementInfo 记录请求后抛出 std::runtime_error。
     bool settlement_info_query_throw = false;
-    /// ReqQryTradingAccount 记录（按调用顺序）
-    std::vector<FakeTradingAccountQueryRequest> trading_account_query_requests;
-    int trading_account_query_return_code = 0;      ///< ReqQryTradingAccount 返回码配置（默认 0）
+    int trading_account_query_return_code = 0;  ///< ReqQryTradingAccount 返回码配置（默认 0）
+    std::deque<int> trading_account_query_return_codes;
+
+    // === 控制面记录 ===
     bool init_called = false;                       ///< Init() 是否被调用
     bool released = false;                          ///< Release() 是否被调用
     CThostFtdcTraderSpi* registered_spi = nullptr;  ///< RegisterSpi 记录
     std::vector<std::string> registered_fronts;     ///< RegisterFront 记录（按调用顺序）
 
-    /// 清空全部记录与返码配置，回到默认。
+    // === 默认 happy path 应答 payload 配置（用例可按需覆盖）===
+    std::chrono::milliseconds reply_delay{1100};  ///< 默认应答延迟（虚拟毫秒）
+    std::string login_trading_day{"20261009"};    ///< 登录响应 TradingDay（"YYYYMMDD"）
+    std::string login_time{"09:00:00"};           ///< 登录响应 LoginTime
+    std::string login_max_order_ref{"0"};         ///< 登录响应 MaxOrderRef
+    int login_front_id = 1;                       ///< 登录响应 FrontID
+    int login_session_id = 1;                     ///< 登录响应 SessionID
+    /// 结算确认响应 ConfirmDate；空 = 使用 `login_trading_day`。
+    std::string settlement_confirm_date;
+    /// 结算单响应 TradingDay；空 = 使用 `login_trading_day`。
+    std::string settlement_trading_day;
+    /// 合约查询响应行（默认一条 IF2506 多单；清空 = 末片无合约数据，会话按失败处理）。
+    std::vector<FakeInstrumentSeed> instruments{FakeInstrumentSeed{}};
+    /// 持仓查询响应行（默认一条 IF2506 多仓；清空 = 空快照成功应答）。
+    std::vector<FakePositionSeed> positions{FakePositionSeed{}};
+    /// 资金查询响应行（默认一条余额 100000 的资金行；清空 = 无数据行成功应答）。
+    std::vector<FakeTradingAccountSeed> trading_accounts{FakeTradingAccountSeed{}};
+    /// 结算单响应分片（默认单片 `settlement\n`；清空 = 空正文成功应答）。
+    std::vector<FakeSettlementFragmentSeed> settlement_fragments{FakeSettlementFragmentSeed{}};
+
+    // === 故障注入 / 显式脚本接口 ===
+    /// 为 `kind` 请求排队一步柜台行为（FIFO；队列耗尽后回落整段流程脚本/默认 happy path）。
+    void push_step(FakeRequestKind kind, FakeStep step);
+    /// 设置整段流程脚本：请求到达时若队首 `request` 与本次请求种类相同则消费该步，
+    /// 否则本次请求回落到按种类步骤队列 / 默认 happy path（队首保留等待匹配的请求）。
+    void set_flow_script(std::vector<FakeFlowStep> steps);
+    /// 注入前连接回调（默认 0 延迟，虚拟时钟同刻由泵交付）。
+    void inject_front_connected(std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// 注入前断线回调。
+    void inject_front_disconnected(int reason = 0,
+                                   std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// 显式注入一条任意柜台侧回调（脚本覆盖某条响应的内容/乱序/自定义 request_id 等）。
+    void inject_callback(FakeCallback callback,
+                         std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+
+    // === 虚拟时钟与泵接口（由 TestHarness 驱动）===
+    /// 注入测试虚拟时钟（返回毫秒）；未注入时恒为 0。
+    void set_clock(std::function<std::int64_t()> clock_ms);
+    [[nodiscard]] std::int64_t now_ms() const;
+    /// 最早待交付回调的到期时刻（无待交付回调 → nullopt）。
+    [[nodiscard]] std::optional<std::int64_t> next_callback_due_ms() const;
+    /// 取出最早一条已到期（`due_ms <= now_ms`）的回调；无到期回调 → nullopt。
+    /// 同刻到期按入队顺序交付。
+    [[nodiscard]] std::optional<FakeCallback> take_next_callback(std::int64_t now_ms);
+    [[nodiscard]] std::size_t pending_callback_count() const noexcept;
+
+    /// 清空全部记录、返码配置、payload 配置、脚本与待交付回调，回到默认（保留注入的时钟）。
     void reset();
+
+private:
+    friend class FakeTraderApi;
+
+    [[nodiscard]] int consume_return_code(FakeRequestKind kind);
+    /// FakeTraderApi 在请求发送成功（返回码 0 且指针非空、请求已记录）后调用：
+    /// 消费脚本步骤并把生成的柜台侧回调按虚拟时钟入队。
+    void on_request(FakeRequestKind kind, int request_id);
+    [[nodiscard]] FakeStep take_step(FakeRequestKind kind);
+    void schedule_step(FakeRequestKind kind, int request_id, const FakeStep& step);
+    [[nodiscard]] std::vector<FakeCallback> happy_callbacks(FakeRequestKind kind,
+                                                            int request_id) const;
+    [[nodiscard]] FakeCallback reject_callback(FakeRequestKind kind,
+                                               int request_id,
+                                               const FakeStep& step) const;
+    [[nodiscard]] std::string effective_settlement_confirm_date() const;
+    [[nodiscard]] std::string effective_settlement_trading_day() const;
+    void push_callback(FakeCallback callback, std::int64_t due_ms);
+    void reset_payload_defaults();
+
+    std::function<std::int64_t()> clock_;
+    /// 待召回的柜台侧回调：key = 虚拟到期时刻（毫秒），同 key 按入队顺序稳定交付。
+    std::multimap<std::int64_t, FakeCallback> pending_callbacks_;
+    std::map<FakeRequestKind, std::deque<FakeStep>> per_kind_steps_;
+    std::deque<FakeFlowStep> flow_script_;
 };
 
 }  // namespace dztrader::ctp::test

@@ -474,7 +474,7 @@ add_executable(bad_mid test.cpp)
 target_link_libraries(bad_mid PRIVATE mid_real mid_fake)
 """,
         }, 1),
-        ("three account session test targets on fake", {
+        ("five account session test targets on fake", {
             "CMakeLists.txt": """
 add_library(dztd_ctp_api INTERFACE)
 target_link_libraries(dztd_ctp_api INTERFACE "-l:thosttraderapi_se.so")
@@ -485,6 +485,10 @@ add_executable(dztd_ctp_td_place_order_validation_test test.cpp)
 target_link_libraries(dztd_ctp_td_place_order_validation_test PRIVATE dztd_ctp_fake)
 add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)
 target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_login_chain_test test.cpp)
+target_link_libraries(dztd_ctp_td_login_chain_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_query_channel_test test.cpp)
+target_link_libraries(dztd_ctp_td_query_channel_test PRIVATE dztd_ctp_fake)
 add_executable(dztd_ctp main.cpp)
 target_link_libraries(dztd_ctp PRIVATE dztd_ctp_api)
 """,
