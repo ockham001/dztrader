@@ -454,8 +454,9 @@ foreach(testfile ${TD_CTP_TESTS})
     endif()
     # td_position_lifecycle_test / td_place_order_validation_test 需要**真实的 AccountSession**：
     # 持仓快照生命周期的决策点在 on_rsp_qry_investor_position → apply_position_query 里，
-    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()），只喂查询响应分支；登录链
-    # 本身由 td_login_finalize_test 覆盖（真实 open()/disconnect() 链路由后续装配测试覆盖）。
+    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()）；生命周期目标仍只喂查询
+    # 响应分支，登录链本身由 td_login_finalize_test 覆盖（真实 open()/disconnect() 链路由
+    # 后续装配测试覆盖）。
     # td_cancel_order_test 同理：撤单请求构造与登录日装载重建的判据都在 AccountSession 内
     # （#553）；#906 起该目标经构造工厂注入假 CTP 库并由测试后端记录真正构造出的请求，
     # 常规用例不调 open()，仅工厂缝用例验证 open() 经工厂创建 API（假 API 路径，不连柜台）。
