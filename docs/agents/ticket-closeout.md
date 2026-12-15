@@ -33,10 +33,10 @@
 2. `/code-review since <base>`，即审 `git diff <base>...HEAD`。
 3. **冻结纪律**：从 spawn verifier 到最后一个 verifier 返回，**不改任何文件、不 amend、不 push**。审查期间继续改代码会让 findings 对旧 commit 作废，整轮白跑（本波 #93：HEAD 在审查中前移 4 次，审阅者只能对旧 commit 出结论并重跑；#164 的 Standards verifier 自己声明「working tree moved during review」，findings 只能对旧快照负责）。
 4. **verifier 按宿主派（#424 AC6）**：`code-review` 技能写的是「并行 sub-agent」，两种宿主各有正确形态——**opencode** 用 `spawn_teammate`：那里 `subagent` 的 id **不可寻址**（`send_message` 报 `TEAM_MEMBER_NOT_FOUND`、`wait_agent` 报 `no-active-peer`），跑完报告也容易整份丢失（#165 两个 review 轴的结果全丢，只能重派一轮；本波四张票共 15 次此类失败）；**DSH** 用 `subagent`，`wait_agent` 阻塞或等 `subagent-settled` 通知，#411–#416 六票实测报告正常到达（同一票的两个轴并行派也正常）。两种宿主都是**两条到齐再动代码**。**DSH 上不要用 `subagent_fork` 派 verifier**：fork 会把主会话上下文整份种进子会话，恰好毁掉 verifier 存在的理由（干净上下文、只对 diff 负责）；v1.3.2 起上游 8 个派子代理的技能都写明了「fresh context window, not a fork」。
-5. **verifier prompt 用模板，不要临场写**：**成本封套与 prompt 骨架见 [verifier-prompt.md](verifier-prompt.md)**（Standards / Spec / 只读验证三个可复制块 + 为什么必须写步骤序）。带齐固定点与 `HEAD`、`git diff <base>...HEAD` 命令、上一轮 findings（贴全，避免重复审查与相反结论）、只读约束。**先复制模板再填占位符**——只写「预算 ≤N 分钟」是已知失效形态（#216 首轮两个 verifier 19.4 / 14.4 min 零产出；换步骤序后 4.8 / 0.7 min 交付）。
+5. **verifier prompt 必含硬要素（按模板取骨架，步骤可按票裁剪）**：**成本封套与 prompt 骨架见 [verifier-prompt.md](verifier-prompt.md)**（Standards / Spec / 只读验证三个可复制块 + 为什么必须写步骤序；硬要素清单见 [orchestration.md](orchestration.md) §4）。带齐固定点与 `HEAD`、`git diff <base>...HEAD` 命令、上一轮 findings（贴全，避免重复审查与相反结论）、只读约束、工具路由与 interim 收件人完整名——模板步骤可按票裁剪，但硬要素不能丢；只写「预算 ≤N 分钟」而没有步骤序是已知失效形态（#216 首轮两个 verifier 19.4 / 14.4 min 零产出；换步骤序后 4.8 / 0.7 min 交付）。
 6. **一个会话总共只能派 8 个 teammate**（`spawn_teammate` 第 9 个报 `Team member limit 8 reached`，本宿主硬上限）。**这是会话生命周期内的累计上限，不是并发上限**：成员跑完变成 `inactive` 后**仍占着名额**，`interrupt_agent` 也不释放，且没有工具能把成员移出花名册——#233 派满 8 个后第 9 个被拒；#237 同样（8 个历史成员全 inactive，第 9 个仍被拒）。**所以名额是稀缺资源，派之前先规划**：一次审查只派必要的那几个（Standards + Spec，验证轮能复用上下文就不新开轴）；机械工单（如 #233 的 97 条 lint）别按文件数拆——按文件群拆到 3–5 个就给验证轮留够余量。名额耗尽后只能 Lead 自己代轴（见 §1 第 10 条的 failed 恢复协议第 ③ 步）。
 
-7. **票内多 teammate 并行必须划写作用域**：AGENTS 的「一票一 worktree」只覆盖**跨票**。票内并行时，同仓多成员同时改同一批文件会互相踩——#206/#233 共 7 次 `file changed since it was read`（`Modal.vue` / `useFocusTrap.ts` / `App.vue` 被多个成员碰过）。规则：**一个成员一个文件集，共享文件归 Lead**；用 `team_task_create` 的 `write_scopes` 字段登记该成员要改的路径前缀，派活时写进 prompt。审阅/验证类成员只读，不占作用域。**注意 `write_scopes` 是建议性声明、不是互斥锁**——它不会阻止两个成员写同一文件，纪律靠 prompt 与分工，不靠工具强制。**分工表（成员 / 写作用域 / 依赖 / 验收映射）必须先在 issue 评论落盘再 spawn 成员**——`.cache/handoff/` 可随时删除，不作为唯一载体；本仓以 issue 为唯一记忆。分工表与 `team_task_create` 的 `write_scopes` 登记同步维护，别只留在会话或 handoff 文档里。
+7. **票内多 teammate 并行必须划写作用域**：AGENTS 的「一票一 worktree」只覆盖**跨票**。票内并行时，同仓多成员同时改同一批文件会互相踩——#206/#233 共 7 次 `file changed since it was read`（`Modal.vue` / `useFocusTrap.ts` / `App.vue` 被多个成员碰过）。规则：**一个成员一个文件集，共享文件归 Lead**；用 `team_task_create` 的 `write_scopes` 字段登记该成员要改的路径前缀，派活时写进 prompt。审阅/验证类成员只读，不占作用域。**注意 `write_scopes` 是建议性声明、不是互斥锁**——它不会阻止两个成员写同一文件，纪律靠 prompt 与分工，不靠工具强制。**分工表（成员 / 写作用域 / 依赖 / 验收映射）必须先在 issue 评论落盘再 spawn 成员**——`.cache/handoff/` 可随时删除，不作为唯一载体；本仓以 issue 为唯一记忆。分工表与 `team_task_create` 的 `write_scopes` 登记同步维护，别只留在会话或 handoff 文档里。**team_task 全生命周期（#914）**：并行写者**派发前**先 `team_task_create`（`write_scopes` 填该成员的路径前缀，`subject` / `description` 写明票号与范围），拿到 task id 再 spawn（task id 写进派发 prompt）；成员开工时 `claim` 该 task。**成员结束（完成或失败）就收尾**：成功的由收尾者用 `team_task_update` 标 `completed`（`action: complete`）；失败 / 取消的同样及时取消（`action: delete`，或 `release` 后再删）并在 issue 评论或报告写明原因，不留悬空任务。**收尾前（跑 `closeout.sh` 之前）由收尾者（多子代理波即 L1；单会话直接实现时即当班会话）跑一次 `team_task_list`**，确认本票没有仍为 `pending` / `in_progress` 的任务；板上属于其他票的遗留项不要代删，记进报告（反例：#906 两个并行 implementer 0 次登记；#907 的 `task-1` / `task-2` 在两个 L2 完成、票 CLOSED 后仍留 pending）。
 
 8. 轮次口径：**1 轮 = 1 次修复 + 1 个 verifier**；最多 3 轮修复。第 3 轮仍有 blocking → 修完后必须再跑 **1 轮只读验证**（不算第 4 轮修复），并把结论写进报告。禁止用改写 prompt 重跑 verifier 来"刷新"结论。**只修 NON-BLOCKING 的轮次不重开验证**，见第 13 条。验证轮用**一个** verifier 覆盖两轴 findings、交付时写两个 marker（模板见 [verifier-prompt.md](verifier-prompt.md) §3）——不要按轴派两个：#496 为一个修复 commit 派了 3 个验证成员（其中 2 个 failed），#497 单验证器 1.4min 完成。
 9. **等 verifier 不要 `sleep` 轮询**（AGENTS §五「等 CI 只允许 wait-ci.sh」同一口径：等待用后台作业 / `wait_agent`，不要 sleep 轮询）：`spawn_teammate` 的成员用 `wait_agent` 真正阻塞；派 `subagent` 时结果以 `subagent-settled` 通知到达。等待窗口做**不写文件**的工作（读 diff/契约、拟关闭评论与报告、跑幂等 `preflight --c-only`）。反例：#77/#78/#81 因 sleep 等 verifier 累计 ≈3.9h。**Lead 侧动作点**：verifier **无进展**（长时间既无工具调用、也无进度 interim）时主动 `send_message` 一条进度询问「**先发结论**（哪怕只发已完成部分），现在到哪一步了」，不要让审查无上限拖住关键路径——#253 两轴跑了 38.7min / 45.3min，T+26 / T+44min 一催，**1.5min 内即交付**，说明卡住多半是缺一个交付信号而不是缺时间。**不要以时长或工具调用数为触发条件**（#309 AC2 已删掉时间盒：107 个历史子会话实测首轮 median 0.42×N、超支 9%、nudge 命中率 3%，时间盒既拦不住长尾又让 verifier 提前分心）。
@@ -65,12 +65,12 @@
 
 `gate.sh` 是 agent 侧的统一入口：同一 build tree 用 `flock` 串行（并行子代理不会互相踩 ninja）、自动导出 ccache 环境、输出落 `.cache/gate/`、返回**真实退出码**。人工可直接跑 `build.sh` / `test.sh` / `preflight.sh` 等价命令。**要短输出用 `./scripts/gate.sh build|test|preflight --tail N`**（成功留 N 行、失败留 max(N,30) 行）。给门禁命令接 `| tail` / `| head` 只会丢退出码（#75 的 wait-ci 超时、#81 的 ninja 失败曾因此被记成假绿），但 `gate.sh` 的 verdict 行固定打在输出**末尾**、结果同时原子写入分命令槽 `.cache/gate/last-status-<cmd>`（`build` / `test` / `preflight` / `ledger`，`#316 AC2`；兼容视图 `last-status` = 最近一次任意门禁），所以**结论仍可见**：判绿看 `gate: OK` 行或对应槽位，不要只看 shell 退出码（#249–#251 实测 83 次接管道、0 次假绿）。输出长度来自失败摘录 max(N,30)，与是否接管道无关——**不要**靠调小 `--tail` 默认值解决长度问题。**`wait-ci.sh` 例外**：它本就静默、退出码就是 CI 结论、没有 verdict 行兜底，别接管道。
 
-> **`gh pr checks` 是缓存视图，GitHub API 才是权威口径**：`gh pr checks` / `wait-ci.sh --pr` 是客户端聚合视图，合并前后的短时间内可能显示 `pending` 而实际早已完成，或者刚 push 完还显示**上一个 commit** 的旧 checks。实测两次：**#396 的 `wait-ci.sh` 空等满 3600s 超时**（期间 CI 早已全绿）、**#397 再现同一现象**。**刚 push 完用 `wait-ci.sh --pr <n> --new-run`**（按 PR head commit 取 ci.yml run，绕过 checks 缓存）；**等待超时或显示与预期不符时用 API 核实**：
+> **`gh pr checks` 是缓存视图，GitHub API 才是权威口径**：`gh pr checks` / `wait-ci.sh --pr` 是客户端聚合视图，合并前后的短时间内可能显示 `pending` 而实际早已完成，或者刚 push 完还显示**上一个 commit** 的旧 checks。实测两次：**#396 的 `wait-ci.sh` 空等满 3600s 超时**（期间 CI 早已全绿）、**#397 再现同一现象**。**刚 push 完用 `wait-ci.sh --pr <PR#> --new-run`**（按 PR head commit 取 ci.yml run，绕过 checks 缓存）；**等待超时或显示与预期不符时用 API 核实**：
 > ```bash
 > gh api repos/<owner>/<repo>/commits/<sha>/check-runs \
 >   --jq '.check_runs[] | "\(.name): \(.conclusion)"'
 > ```
-> 判定合并前条件时以它为准（配合 `gh pr view <n> --json mergeable,mergeStateStatus`）——**不要**因为 `gh pr checks` 显示 pending 就重复等或误判 CI 红。
+> 判定合并前条件时以它为准（配合 `gh pr view <PR#> --json mergeable,mergeStateStatus`）——**不要**因为 `gh pr checks` 显示 pending 就重复等或误判 CI 红。
 
 票内并行期间只跑定向作业即可（不必每轮全量，收尾仍须跑上面的全量门禁）：
 
@@ -146,10 +146,10 @@
 - **改 `apps/ctp/md/` 的票先写确认标记**（#480）：AGENTS §一硬门禁 1 的确认必须在动手前完成；用户确认后 `python3 scripts/md_lock_marker.py write <issue>`（`.cache/lock/<issue>-md-lock.done`，gitignore；不判 sha，因为确认通常早于首个 commit）。
 - **认证失败时先换通道，绝不往 URL 里塞凭据**（#265 复盘 #246）：SSH agent 会间歇性失效；正确做法走 HTTPS（`setup.sh` 已装 gh credential helper）：`git push https://github.com/<owner>/<repo>.git HEAD:refs/heads/<branch>`。**禁止** `git push https://user:<token>@...`（`-u` 会把 token 连同 upstream 写进 `.git/config`）；若已误写：`git config branch.<branch>.remote origin` 覆盖，再 `grep -rq "$(gh auth token)" .git` 确认无残留。
 - **push 分级**（[ADR 0036](../adr/0036-push-authorization-tiered-with-guardrails.md)）：feature 分支 push / PR 创建更新免逐次确认，前置是本票门禁绿 + `check-push-scope` 通过 + 一轮修复一次 push；**手工合并 PR 到 main 仍需确认**（closeout 的自动合并属「开票时预授权」形态，不在此列）；删非本票分支、打 tag 逐次确认；**force push 禁止**（`pre-push` 非快进拦截 + `.opencode` deny）。
-- **PR 开完不阻塞等 CI**：转下一票的只读准备（读契约 / 拟关闭评论），CI 结果在自然断点或波末统一用 `./scripts/wait-ci.sh --pr <n>`（后台作业）收。**本票合并前必须 CI 绿**，开新波前必须已完成合并（§5）。
-- **只想确认 CI 绿、合并另行处理时加 `--no-await-merge`**（#670）：`--pr` 默认行为是「CI 绿后继续等到 PR 真合并」，而收尾时你最需要的往往只是前者——合并由 auto-merge 在 required check 全绿后自己完成，占着等待槽守它没有收益。**#640–#651 实测**：12 票 `wait-ci.sh` 合计 **13 245 s = 3.68 h**（占该波墙钟 22%），其中 #647 单票 2 156 s / 占该票 54%，相当部分是 CI 已绿后在等合并。收尾序列建议写成：`wait-ci.sh --pr <n> --no-await-merge`（判绿）→ `wait-ci.sh --status --pr <n>` 看一行 `merge_state=`（确认 MERGED 或仍在等），不要把后一件事塞进前一件事的等待里。
-- **等 CI 只允许 `wait-ci.sh`，CI 排障只允许 `ci-log.sh`（唯一入口，#618）**：`wait-ci.sh` 的退出码就是 CI 结论，它本就静默、别接管道；单次快照用 `--status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑），**job 级明细用 `--status --jobs`**，刚 push 完用 `--new-run` 防「命中上一个 commit 的旧 run」。**禁止手写 `gh api actions/runs` / `gh pr checks` + `sleep` 轮询**（#618 复盘：手写 91 次 / 109 分钟，是 wait-ci 的 7 倍；见 §8 实测代价）。CI 红先用 `./scripts/ci-log.sh <run-id>` 定位（artifact 有证据走快路径、否则自动回退失败 job 日志；**exit 3 = inconclusive 不是绿**，`--json` 供 agent 消费；**不要** `gh run view --log` / `gh api jobs/logs`，Windows 日志可达数十 MB）。**重跑绿 = flaky 确认**：`wait-ci.sh --rerun-failed` 成功后按 [flaky-tests.md](flaky-tests.md) 登记（判定与处置规则只在该文件维护）。
-- **修复性提交立刻推，不要再等旧 run**：PR run 是 cancel-in-progress，新 run 覆盖全量内容；`check-push-scope.sh` 已按 in-progress run 的 `headSha` 判定 supersede。修复请合并成 **1 个 commit 一次推**（每个 commit 都会取消并重起一轮 ≈35–40 分钟 run）。`PUSH_SCOPE_ALLOW_CI_BUSY=1` 仅真故障时用；**push 后立刻收结论用 `wait-ci.sh --pr <n> --new-run`**，避免命中被取消的旧 run。
+- **PR 开完不阻塞等 CI**：转下一票的只读准备（读契约 / 拟关闭评论），CI 结果在自然断点或波末统一用 `./scripts/wait-ci.sh --pr <PR#>`（后台作业）收。**本票合并前必须 CI 绿**，开新波前必须已完成合并（§5）。
+- **只想确认 CI 绿、合并另行处理时加 `--no-await-merge`**（#670）：`--pr` 默认行为是「CI 绿后继续等到 PR 真合并」，而收尾时你最需要的往往只是前者——合并由 auto-merge 在 required check 全绿后自己完成，占着等待槽守它没有收益。**#640–#651 实测**：12 票 `wait-ci.sh` 合计 **13 245 s = 3.68 h**（占该波墙钟 22%），其中 #647 单票 2 156 s / 占该票 54%，相当部分是 CI 已绿后在等合并。收尾序列建议写成：`wait-ci.sh --pr <PR#> --no-await-merge`（判绿）→ `wait-ci.sh --status --pr <PR#>` 看一行 `merge_state=`（确认 MERGED 或仍在等），不要把后一件事塞进前一件事的等待里。
+- **等 CI 只允许 `wait-ci.sh`，CI 排障只允许 `ci-log.sh`（唯一入口，#618）**：`wait-ci.sh` 的退出码就是 CI 结论，它本就静默、别接管道；单次快照用 `--status`（0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑），**job 级明细用 `--status --jobs`**，刚 push 完用 `--new-run` 防「命中上一个 commit 的旧 run」。**禁止手写 `gh api actions/runs` / `gh pr checks` + `sleep` 轮询**（#618 复盘：手写 91 次 / 109 分钟，是 wait-ci 的 7 倍；见 §8 实测代价）。CI 红先用 `./scripts/ci-log.sh <run-id>` 定位（artifact 有证据走快路径、否则自动回退失败 job 日志；**exit 3 = inconclusive 不是绿**，`--json` 供 agent 消费；**不要** `gh run view --log` / `gh api jobs/logs`，Windows 日志可达数十 MB）。**重跑绿 = flaky 确认**：`wait-ci.sh --rerun-failed` 成功后按 [flaky-tests.md](flaky-tests.md) 登记（判定与处置规则只在该文件维护）。
+- **修复性提交立刻推，不要再等旧 run**：PR run 是 cancel-in-progress，新 run 覆盖全量内容；`check-push-scope.sh` 已按 in-progress run 的 `headSha` 判定 supersede。修复请合并成 **1 个 commit 一次推**（每个 commit 都会取消并重起一轮 ≈35–40 分钟 run）。`PUSH_SCOPE_ALLOW_CI_BUSY=1` 仅真故障时用；**push 后立刻收结论用 `wait-ci.sh --pr <PR#> --new-run`**，避免命中被取消的旧 run。
 - **pre-push 拦截「当前 HEAD 上失败的门禁」**（按票型读 `.cache/gate/last-status-<cmd>`）：代码票要 build+test、纯文档/脚本票要 preflight，`ledger` 不参与；槽位缺失/HEAD 不符只警告，被拦先重跑对应 `gate.sh`，应急 `DZ_ALLOW_RED_GATE=1`。
 - 修红单独提交，不叠加新改动；**CI 红过的失败类别，修完必须补一条静态规则**（修完只把当次修绿，下一票会以同样形态再红一次——把该类加进对应 linter 并附上该 run/票号；`check_msvc_hazards.py` 的每一项都对应一次真实的 Windows CI 红，它是**类别登记表**而不是一次性修复）。
 
@@ -158,36 +158,39 @@
 **默认由 closeout 在 PR 创建后 arm auto-merge**（#617）：`合并授权：auto` 的票在 required check `CI gate (required)` 全绿后由 GitHub 自动 squash 合并，人不必守着。`--no-merge` / `合并授权：manual` 的票才走手动合并：
 
 ```bash
-gh pr merge <n> --auto --squash     # 或 --merge；worktree 内会跳过本地分支删除
-gh pr view <n> --json state,mergedAt,mergeCommit -q '.state, .mergedAt, .mergeCommit.oid'   # 必须是 MERGED
+# <PR#> = closeout 输出末尾 PR: 行的 PR 号（不是 issue 号）
+gh pr merge <PR#> --auto --squash     # 或 --merge；worktree 内会跳过本地分支删除
+gh pr view <PR#> --json state,mergedAt,mergeCommit -q '.state, .mergedAt, .mergeCommit.oid'   # 必须是 MERGED
 git switch main && git pull --ff-only
 git merge-base --is-ancestor <merge-commit> main && echo merged
 ```
 
 - **合并授权只有一种来源**：issue `## 拍板记录` 的 `- **合并授权**：auto|manual`（`python3 scripts/check_ledger.py --issue <n> --authorization` 机器解析）。`auto` =「CI 绿 + 双轴审查通过即合并关单」，是**默认形态**；`manual` =「先不合并，PR 留给我审」。授权必须在**建票时**写进正文（`issue-create.sh` 强制该段）；历史票缺段时按 §开工前置 处理——**开工前问一次**或补写，**禁止**在 PR 创建后才问（#617 复盘：夜间四票 ask 合计 45.7 ks = 74% 墙钟）。
-- **main 的 required check 是 `CI gate (required)`（#596，已 apply）**：由 `ci.yml` 的 `ci-gate` job 上报，是唯一 required 上下文；判定规则在 `scripts/ci_gate.py`（矩阵 + `--selftest`，preflight 覆盖），三处定义（脚本矩阵 / `ci-gate.needs` 与 `name` / ruleset 的 required context）由 `scripts/check_ci_gate_wiring.py` 机械校验。**合并被 GitHub 拦住时先看它**（`gh pr view <n> --json statusCheckRollup`）：`FAILURE` 表示某条验证面实际没跑成，**不要用 admin 绕过**，先修红；`PENDING` 表示 `ci-gate` 还没跑完或没触发。
+- **main 的 required check 是 `CI gate (required)`（#596，已 apply）**：由 `ci.yml` 的 `ci-gate` job 上报，是唯一 required 上下文；判定规则在 `scripts/ci_gate.py`（矩阵 + `--selftest`，preflight 覆盖），三处定义（脚本矩阵 / `ci-gate.needs` 与 `name` / ruleset 的 required context）由 `scripts/check_ci_gate_wiring.py` 机械校验。**合并被 GitHub 拦住时先看它**（`gh pr view <PR#> --json statusCheckRollup`）：`FAILURE` 表示某条验证面实际没跑成，**不要用 admin 绕过**，先修红；`PENDING` 表示 `ci-gate` 还没跑完或没触发。
   - **「CI 全绿但 PR 一直 BLOCKED」的处置**（#596 预警，社区有多例）：同一 head sha 上若 `ci-gate` 并存 `cancelled` 与 `success` 两条 check-run，required 判定可能长期不认 success。先取证：
     ```bash
-    sha=$(gh pr view <n> --json headRefOid --jq '.headRefOid')
+    sha=$(gh pr view <PR#> --json headRefOid --jq '.headRefOid')
     gh api "repos/{owner}/{repo}/commits/$sha/check-runs" \
       --jq '.check_runs[] | select(.name=="CI gate (required)") | "\(.conclusion)\t\(.started_at)\t\(.id)"'
     ```
     若确认并存：① 优先新 push 一个空提交（换 sha，required 判定跟着走）；② 或对该 sha 重跑整条 workflow；③ 最后才是临时移除 required check（事后必须加回）。**不要**用 admin 绕过合并。
-- **auto-merge 撤回**：`gh pr merge <n> --disable-auto`。`--auto` 仍需 merge method 与 ruleset 的 `allowed_merge_methods` 相容（当前 merge/squash/rebase 都允许）。
+- **auto-merge 撤回**：`gh pr merge <PR#> --disable-auto`。`--auto` 仍需 merge method 与 ruleset 的 `allowed_merge_methods` 相容（当前 merge/squash/rebase 都允许）。
 - **PR 未 MERGED 前不得关闭 issue**。CI 绿 ≠ 已落地（#91 关单 40 分钟后才合、#92 关单 5 小时后才合，期间 #93 合入造成冲突，收尾多解一次冲突 + 多跑两轮 CI）。
 - `--delete-branch` 在 worktree 里会跳过本地删除（分支被 checkout）：先 `git worktree remove`，再 `git branch -d`（先 `git branch --list` 确认分支还在，见 §7）；远端分支用 `git ls-remote --heads origin <branch>` 确认为空。
 - 合并会触发 main 的 CI（约 15 分钟；Windows job 只在 PR 跑）；共享工作区切回 main 后不要停在旧 feature 分支。
-- **默认不等 main CI**：squash 合并后 main 上的 tree 与 PR head tree 完全相同，main run 重测同一份内容、拿不到新信息。落地确认用秒级命令：`git merge-base --is-ancestor <merge-commit> main`；想验 tree 相同用 `git diff --quiet <pr-head-commit> <merge-commit>`（静默即相同）。实测代价：五票里四票选择等，合计约 113 分钟（#246 4286s / #260 1633s / #248 620s / #258 251s）。
-- 只有本次 PR 的 CI 曾红过、或改动了 `ci.yml` / ruleset / 构建缓存配置时才抽查 main run；真要等就留到波末批量：`./scripts/wait-ci.sh --branch main`。
+- **默认不等 main CI，但合并后必须做一次 main run 单次快照**：squash 合并后 main 上的 tree 与 PR head tree 完全相同，main run 重测同一份内容、拿不到新信息，所以**不等待** main run；但合并后必须按 [orchestration.md](orchestration.md) §1「合并后验收独立核对」对该票 squash 提交跑一次 `./scripts/wait-ci.sh --status --sha <squash-sha>`（**单次快照、0 等待**；0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑），红按 [orchestration.md](orchestration.md) §1「合并后 main 要有人看」/ §6 checklist 第 2 条处置（rerun / 修复 / 开票）。落地确认另用秒级命令：`git merge-base --is-ancestor <merge-commit> main`；想验 tree 相同用 `git diff --quiet <pr-head-commit> <merge-commit>`（静默即相同）。实测代价：五票里四票选择等，合计约 113 分钟（#246 4286s / #260 1633s / #248 620s / #258 251s）。
+- 只有本次 PR 的 CI 曾红过、或改动了 `ci.yml` / ruleset / 构建缓存配置时，才需要进一步等 main run 或排障；波末逐票核对按 [orchestration.md](orchestration.md) §6 checklist **按各票 squash commit** 逐个 `--status --sha`（`--branch main` 只看最新一个 run，不替代逐票快照）。
 
 ## 6. 关闭 issue（PR 已合并后）
 
 ```bash
 gh issue view <n> --json number,state,title    # 先确认状态与标题
-gh pr view <n> --json state -q '.state'        # 必须输出 MERGED
+gh pr view <PR#> --json state -q '.state'      # PR 号取 closeout 输出，不是 issue 号；必须输出 MERGED
 gh issue comment <n> --body-file <关闭评论文件>  # 先发评论（幂等）
 gh issue close <n> --reason completed          # 再关单
 ```
+
+**PR 号不是 issue 号（#914）**：`closeout.sh` 输出末尾的 `PR:` 行（`#<PR号>` 与 PR 链接）才是 `gh pr view` 与 `wait-ci.sh --pr` 的实参；用 issue 号查 PR 会报 GraphQL `Could not resolve to a PullRequest`（#906 的 PR 是 #912、#907 的 PR 是 #913，两次误查均报错）。合并后验收命令块（`gh issue view <n> --json state,body` 数 AC 勾选/未勾 + `gh pr view <PR#>` 核 MERGED + `wait-ci.sh --status --sha <squash-sha>` 核 main run 快照）见 [orchestration.md](orchestration.md) §1「合并后验收独立核对」；本节代码块只列关单动作。
 
 **合并后核一次 main 上的 squash subject 长度**（#881）：GitHub squash 合并把 main 的提交标题写成
 `<PR 标题> (#<PR 号>)`，其中 ` (#<PR>)` 7–8 字符是**追加**的。PR 侧只校验标题本身（≤72）时，
@@ -195,7 +198,7 @@ gh issue close <n> --reason completed          # 再关单
 `subject-length`（#837 的 `d0a0dc05` 75 字符、#874 的 `24c442b4` 74 字符；required check 同步红，
 PR 侧完全看不到）。所以 **PR 标题的有效上限 = 72 − len(" (#<PR>)")**（当前 3 位号 = 65，4 位号 = 64）：
 `closeout.sh` 第 3 步（复用已有 PR 用实际编号、新建 PR 用预计编号）与 `pr-create.sh` 建完 PR 后
-都用 `check_commit_subject.py --squash-pr <n> --subject <标题>` 校验，超长**不 arm**；合并后仍核一次
+都用 `check_commit_subject.py --squash-pr <PR#> --subject <标题>` 校验，超长**不 arm**；合并后仍核一次
 `git log -1 --format=%s | python3 -c 'import sys; s=sys.stdin.read().strip(); print(len(s), s)'`。
 
 **必须两步、且顺序是「先评论后关闭」**（#265）：`fix: #246 xxx` 这种提交标题会被 GitHub
@@ -241,7 +244,7 @@ Refs: <contract/component/docs 路径>
 
 ### 关闭前勾选验收标准（R6）
 
-`gh issue close` **之前**，回正文把已确认达成的 AC 逐条勾成 `- [x]`。**这条现在是机器前置**（#617）：`closeout.sh` 第 1 步跑 `check_ledger.py --issue <n> --strict`，正文仍有未勾 AC 时**直接拒绝（exit 1）、不 push 不建 PR**——所以勾 AC 发生在收尾（push 前），不是关票前才补。
+**收尾（push）前**（也是 `gh issue close` 之前），回正文把已确认达成的 AC 逐条勾成 `- [x]`。**这条现在是机器前置**（#617）：`closeout.sh` 第 1 步跑 `check_ledger.py --issue <n> --strict`，正文仍有未勾 AC 时**直接拒绝（exit 1）、不 push 不建 PR**——所以勾 AC 发生在收尾（push 前），不是关票前才补。若某项 AC 的证据只能合并后取得（CI main run / PR MERGED 状态），收尾时保持 `- [ ] ⏳`，合并后只补勾这类 CI/合并证据项（[orchestration.md](orchestration.md) §3 step 7–8）；其余有证据项在 closeout 前一次性勾完。
 
 关闭评论证明的是「交付 / 验证 / 审查做过」，但**正文的复选框是 spec 收口审计时判断
 「每条验收标准是否确认达成」的唯一机器可读信号**。评论写得再详细，24 条 `- [ ]` 挂在那里，
@@ -249,7 +252,7 @@ Refs: <contract/component/docs 路径>
 未勾选 AC 的（默认回溯 7 天，`--ac-window-days` 可调）。
 
 勾选口径：**只勾有证据的**。证据 = 测试名 / 代码位置 / CI run / preflight 数字。
-需要真机或人工确认、当前环境不可达的项，**保持未勾并在行首标 `⏳`**：
+需要真机或人工确认、当前环境不可达，或证据要等 CI / 合并后才能取得的项，**保持未勾并在行首标 `⏳`**（CI/合并证据项在合并后按需回填 `- [x]`）：
 
 ```
 - [ ] ⏳ **待人工验证**：全新数据目录启动行情网关 → 为行情侧时间
@@ -278,7 +281,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 **执行形态：母票不走 `closeout.sh`**（#806）。`closeout.sh` 服务的是「分支 → push → PR → auto-merge」的 PR 类票；spec 母票（标题 `[spec]` 或 `spec:`）不以 PR 落地，它的第 3 步分支名守卫、第 4 步验证标记、第 2 步合并授权都不适用。母票收口的动作是手工的：
 
-- **勾 AC**：按 §6「关闭前勾选验收标准」直接改 issue 正文（`gh issue edit <spec> --body-file <已勾副本>` 或网页），只勾有证据的、真机项保留 `- [ ] ⏳`——R6 会回溯最近 7 天关闭的票（母票同样在内），别留无证据的未勾项。
+- **勾 AC**：按 §6「关闭前勾选验收标准」直接改 issue 正文（`gh issue edit <spec> --body-file <已勾副本>` 或网页），只勾有证据的、真机或待证项保留 `- [ ] ⏳`——R6 会回溯最近 7 天关闭的票（母票同样在内），别留未勾且未标 `⏳` 的项。
 - **验证标记不适用**：`.cache/review/<spec>-*.done` 是 PR 收尾物证，母票没有 PR，不写、也不在报告里声称有。
 - **合并授权写「不需要」**：母票正文的 `## 拍板记录` 里合并授权一行写 `不需要（母票无 PR，不以合并落地）`，避免 `check_ledger.py --authorization` 的语义被误读成 manual 空等。
 - **评论与关单仍按 §6 两步走**：先 `gh issue comment`，再 `gh issue close <spec>`；不要用 `gh issue close --comment`。
@@ -308,7 +311,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
   ```bash
   # 1. 确认内容已在 main（三者任一即可，不留疑）
-  gh pr view <n> --json state,mergeCommit -q '"\(.state) \(.mergeCommit.oid)"'   # MERGED + merge commit
+  gh pr view <PR#> --json state,mergeCommit -q '"\(.state) \(.mergeCommit.oid)"'   # PR 号取 closeout 输出；MERGED + merge commit
   git log main --oneline --grep='#<issue>'                                        # squash 提交在 main
   git diff --quiet <pr-head> <merge-commit> && echo same-tree                     # tree 相同
 
@@ -340,7 +343,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，避免常驻上下文重复）：
 
-- **等待与门禁**：长命令（门禁 / CI / 子代理）用**后台作业**启动（`run_in_background`），需要结果时 `job_output(wait=true)`；等待期做只读准备，不要 `sleep` 轮询或前台空等（AGENTS §五「等 CI 只允许 wait-ci.sh」）。**CI 只允许用 `./scripts/wait-ci.sh`**（唯一入口，#618）：等待 `--pr <n>`——**CI 绿后默认继续等到 PR 真合并**（#633 C3：已 MERGED → 报 `PR #n MERGED`，并补一行 main run 回执 `main run <id> <status>/<conclusion> <url>`——用 merge commit 查一次 main 的 ci.yml run，**只回执、不等待**（#894，#886 的 required check 在 main 上红了 4h15m 才发现）；仍 OPEN 且 armed/CLEAN → 按 `WAIT_CI_MERGE_INTERVAL`（默认 90s）等一轮，未合并则重 arm 一次（`gh pr merge --auto --squash`）再等，最终报 MERGED 或明确「仍未合并 + merge_status」并给手动合并 hint；CLOSED 未合并 → exit 2。**`CI 绿 ≠ 已合并`**，#632 实测 CI 绿后 4min21s 仍未合并、重 arm 后立即合并 —— 这就是本项存在的原因）；只想确认 CI 绿、合并在之后手工处理时加 `--no-await-merge`（或 `WAIT_CI_AWAIT_MERGE=0`）；单次快照 `--status`（0 绿 / 1 红 / 2 错误 / 3 仍在跑，**`--status --pr` 额外打一行 `merge_state=`：OPEN/MERGED/CLOSED + armed + mergeStatus，取代裸 `gh pr view` 轮询**）；**job 级信息 `--status --jobs`**（逐 job 的 name/status/conclusion/耗时/当前 step/失败 step，失败 job 附 `ci-log.sh` 提示）；刚 push 完用 `--new-run`（按 head commit 取 **ci.yml** run，不命中旧 commit、也不误命中 docs/pr-body workflow）。门禁用 `./scripts/gate.sh build|test|preflight|ledger`（短输出用 `--tail N`；管道规则见 §2）；查槽位直接 `cat .cache/gate/last-status-<cmd>`，**不要 `ls .cache/gate/`**（数千历史日志，输出爆量且无信息量）。
+- **等待与门禁**：长命令（门禁 / CI / 子代理）用**后台作业**启动（`run_in_background`），需要结果时 `job_output(wait=true)`；等待期做只读准备，不要 `sleep` 轮询或前台空等（AGENTS §五「等 CI 只允许 wait-ci.sh」）。**CI 只允许用 `./scripts/wait-ci.sh`**（唯一入口，#618）：等待 `--pr <PR#>`——**CI 绿后默认继续等到 PR 真合并**（#633 C3：已 MERGED → 报 `PR #n MERGED`，并补一行 main run 回执 `main run <id> <status>/<conclusion> <url>`——用 merge commit 查一次 main 的 ci.yml run，**只回执、不等待**（#894，#886 的 required check 在 main 上红了 4h15m 才发现）；仍 OPEN 且 armed/CLEAN → 按 `WAIT_CI_MERGE_INTERVAL`（默认 90s）等一轮，未合并则重 arm 一次（`gh pr merge --auto --squash`）再等，最终报 MERGED 或明确「仍未合并 + merge_status」并给手动合并 hint；CLOSED 未合并 → exit 2。**`CI 绿 ≠ 已合并`**，#632 实测 CI 绿后 4min21s 仍未合并、重 arm 后立即合并 —— 这就是本项存在的原因）；只想确认 CI 绿、合并在之后手工处理时加 `--no-await-merge`（或 `WAIT_CI_AWAIT_MERGE=0`）；单次快照 `--status`（0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑，**`--status --pr` 额外打一行 `merge_state=`：OPEN/MERGED/CLOSED + armed + mergeStatus，取代裸 `gh pr view` 轮询**）；**job 级信息 `--status --jobs`**（逐 job 的 name/status/conclusion/耗时/当前 step/失败 step，失败 job 附 `ci-log.sh` 提示）；刚 push 完用 `--new-run`（按 head commit 取 **ci.yml** run，不命中旧 commit、也不误命中 docs/pr-body workflow）。门禁用 `./scripts/gate.sh build|test|preflight|ledger`（短输出用 `--tail N`；管道规则见 §2）；查槽位直接 `cat .cache/gate/last-status-<cmd>`，**不要 `ls .cache/gate/`**（数千历史日志，输出爆量且无信息量）。
   **实测代价（本段是唯一详述处，#480 / #618）**：不看这条的票在 `sleep` 上花掉 **10%–28% 墙钟**（#162 1760s、#163 1985s），遵守的票只有 3s（#165）。反例还包含 `gh run watch` 全量输出与反复 tail 后台日志；**#618 复盘进一步量化**：CI 专题会话 10 turns / 56.4 ks 里手写轮询 **91 条**（`gh api runs/<id>/jobs`、`gh pr checks` + sleep）vs `wait-ci.sh` 12 次，9 个手写循环合计 **109 分钟**——根因就是 wait-ci 缺 job 级快照；现在用 `--status --jobs` 一次拿到，**不要再手写轮询**。子代理完成会自动通知，不需要轮询。
 - **CI 红排障只允许 `./scripts/ci-log.sh <run-id>`**（#618）：它先扫 `last-test-log` artifact——**artifact 证据覆盖到的失败 job 走秒级快路径，未覆盖的 job 才回退**抓 job 日志（覆盖判定按 artifact 名 ↔ job 名，如 `last-test-log-webui` ↔ `Windows (webui)`；artifact 缺失/过小 <1 KB 疑似被后续上传覆盖/无已知模式命中时全部回退）。回退时先打印失败 step 名（jobs API 秒级），再只打印失败用例段（`The following tests FAILED:`）与错误模式命中行，整份日志落 `.cache/ci/` 不进上下文。退出码：`0` 绿 / `1` 找到失败证据 / `2` 参数或环境错误 / `3` **inconclusive（查不到证据，不是成功）**；`--json` 输出 run/job/失败 step/命中行供 agent 消费。**不要** `gh run view --log` / `gh api jobs/logs`（Windows 日志可达 25 MB，且 exit 0 的「no known error pattern」曾是假成功）。
 - **`job_output` 的 `wait` 参数默认 `false`——不显式给就立即返回 `(no new output) [status: running]`，等于轮询**：拿到 job id 后**第一段就写 `wait: true`**，再按下面口径分段等。#764/波 763 实测 110 次 `job_output` 只带 `timeout_ms`、全部瞬时返回，单票白付 ≈15–20 min 模型时间。

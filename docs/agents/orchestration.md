@@ -8,14 +8,16 @@
 
 | 角色 | 谁 | 写工作区 | 只做这些 | 调用预算 |
 |---|---|---|---|---|
-| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写受版本控制的文件**（`.cache/` 除外，见 §1） | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、核 AC 与合并态、写波末 handoff | 非等待 ≤12 次/票（其中派发前取证 ≤6）、等待 ≤3 次/票 |
+| **Lead** | 会话 root（DSH 树里名字就是 `lead`） | **不写受版本控制的文件**（`.cache/` 除外，见 §1） | 排票序、查台账与合并授权、写派发 prompt、派 L1、收报告、独立核 AC 勾选数与合并态、写波末 handoff | 非等待 ≤12 次/票（其中派发前路径级取证 ≤6；波级冷启动取证单列，见下）、等待：短票 ≤3 次/票，>30min 票按 `ceil(票墙钟/1800s)+1`（见下） |
 | **单票负责人**（L1） | `subagent`，名 = `ticket-<n>` | **唯一写者**（git / 提交 / 门禁；implementer 只在互斥文件集内写） | git / 实现 / 门禁 / 派 L2 / 收审查 / `closeout.sh` / 勾 AC 关票 / 写本票 handoff | 不限，报告四段 ≤1200 字 |
 | **二级 reviewer/verifier**（L2，只读，默认） | L1 派的 `subagent`，名 = `ticket-<n>/<role>` | 只读 | 双轴审查 / 只读验证，照 [verifier-prompt.md](verifier-prompt.md) 模板 | 步骤序写死，不设上限 |
 | **implementer**（L2，写，必须唯一写者 + 互斥文件集） | 同上；仅当本票有可拆的独立文件集（后端 / 前端、CLI / webui 等）时派 | 写；文件集写进 prompt，且不与 L1 的写作用域重叠 | 按 L1 划定的文件集实现（代码 / 脚本 / 文档），照 [verifier-prompt.md](verifier-prompt.md) §4 模板 | 步骤序写死，不设上限 |
 
 **L2 类别在派发 prompt 第一段声明**：`reviewer/verifier`（只读，默认）与 `implementer`（写）是两类，不声明 = 按只读派；声明 `implementer` 时同一段必须写**唯一写者 + 互斥文件集**，否则退回只读——2026-12-15 波 4 个实现型 L2（#859 后端/前端、#838 CLI/webui）都带这两条，0 冲突。
 
-**调用预算口径（#895）**：2026-12-15 波 13 票实测 Lead 191 次调用中非等待 152 次 = **11.7 次/票**（bash 102 次里大量是派发前的写作用域取证与 `git log` 快照），旧值 ≤7 次/票与实测长期不符，改为 ≤12；其中派发前取证 ≤6，其余留给派发、收报告、核 AC 与合并态。
+**调用预算口径（#895）**：2026-12-15 波 13 票实测 Lead 191 次调用中非等待 152 次 = **11.7 次/票**（bash 102 次里大量是派发前的写作用域取证与 `git log` 快照），旧值 ≤7 次/票与实测长期不符，改为 ≤12；其中派发前**路径级**取证 ≤6（波级冷启动一次性取证单列，见下），其余留给派发、收报告、核 AC 与合并态。
+
+**预算口径（#914）**：① **冷启动一次性取证 vs per-ticket**——一波开波时的选票、读 spec / handoff、读设计稿、首次台账与工作区盘点、**路径级**写作用域预判是**波级一次性成本**，单独记在波末报告，不摊入 per-ticket 预算；**§2 每票派发前的复核**（台账/授权 + 工作区归属）仍须做，计入该票派发前的路径级取证（≤6）。per-ticket 非等待仍按 ≤12 次/票（含派发前 ≤6），记派发、收报告、核 AC 与合并态等。本波 Lead 冷启动 20 次调用里约 13 次属一次性（另有 4 次源码/CMake/test 级 recon 属越界，见 ②）。② **Lead 只做路径级预判**——写作用域的预期 `git diff --name-only` 集合、目录前缀、字面串 `git grep -l` 命中路径；**源码级 / CMake 级 / 测试级 recon 一律归 L1**（L1 读实现、查 test target、定最小正确落点；Lead 只验收状态、AC、CI 与子代理证据）。③ **长票 wait 预算**——`wait_agent` 单次 900–1800s，等待次数与票墙钟成正比而不是固定值：票墙钟 ≤30min 按 ≤3 次/票；>30min 用 `ceil(票墙钟/1800s)+1` 作为**预算上限**（2h 级票至少留 5 次；实际调用可更少，不以固定 3 次卡）。#906 实测 4 次 `wait_agent`（3 次 1800s 超时 + 1 次成功）共 7,199s、#907 3 次共 4,826s，均在预算内；超时后先 `list_agents` + 快照再继续只读准备（不是原样重等），等待与 L1 工作并行，不产生额外墙钟。
 
 **串行波只有一个负责人**：L1 是这条线上唯一负责 git / 提交 / 门禁的人；implementer（§1）只在互斥文件集内写，仍由 L1 收口。跨票并行的判据（写作用域是否相交）在 [AGENTS.md](../../AGENTS.md) §五，本模式默认串行——串行时**不建 worktree**，L1 直接 `git switch -c <branch>`。
 
@@ -23,9 +25,9 @@
 
 - **不写受版本控制的工作区**：不用 `write` / `edit` 改受版本控制的文件、不 commit / push、不跑门禁、不改 issue 正文（勾 AC 也由 L1 做）。发现要改的地方 → 退回 L1，或记进波末报告，不自己动手。
   - **例外（#806）**：`.cache/` 是 gitignore 的本机工作区，Lead 可以写——派生票正文、PR 正文、handoff、复盘取证、`.cache/<wave>/env.sh` 都属于编排动作。本波 root `write` 3 次到 `.cache/issue-*.md`（派生票正文）是必要且合规的；旧措辞「不用 write/edit」字面禁止了它，已按此收窄。
-- **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文。
+- **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文；**源码 / CMake / 测试级 recon 归 L1**，Lead 的派发前取证只到路径级（§2 第 4 条、预算口径 ②）。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 与 spec 母票收口 prompt 里都不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对；#842 的收口 prompt 写死条数（数字恰好正确）仍是同一禁止形态，收口模板见 §3。
-- **L2 的 prompt 同样来自模板**：L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
+- **L2 的 prompt 必含硬要素（§4）**：按票裁剪步骤可以，但 L2 类别声明、工具路由、interim 完整收件人、报告格式不能丢——L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **等，不轮询**：L1 完成会自动通知；串行波 `wait_agent` 的 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒，完成 / 消息会**立即唤醒**，长超时不多等），**不要用 300s 步长轮询**——波 763 实测 root 88 次 wait / 77 次超时，根因是把 `job_output` 的 120–180s 分段口径外推到了 `wait_agent`（两工具语义的详述处是 [ticket-closeout.md](ticket-closeout.md) §8）；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
 
 - **合并后 main 要有人看（#894）**：`wait-ci.sh --pr` 在 PR MERGED 后只多打回执行
@@ -37,17 +39,33 @@
   ./scripts/wait-ci.sh --status --branch main
   ```
 
+  这是「最新 main run 的周期冒烟」，**不替代**每票合并后的 `--status --sha <squash-sha>` 快照（见下「合并后验收独立核对」；`--branch main` 只取最新一个 run）。
   红 → `./scripts/wait-ci.sh --rerun-failed --run <id>`（flake 取证；绿了按
   [flaky-tests](flaky-tests.md) 规则 1/2 登记，别停在「重跑绿」）或按红修复，**不叠加下一票**——
   AGENTS §五.3「CI 红先修红、不叠加新改动」在合并后才真正缺少落点，这条补的就是它。
   波末逐条过本文件 §6 checklist。
 
+- **合并后验收独立核对（#914）**：每票合并后不能只读 L1 报告与 handoff——按下面命令块独立核 issue 状态、AC 勾选/未勾计数、PR MERGED 与 main run 快照（`--status` 0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑）。**`gh pr view` 与 `wait-ci.sh --pr` 用 PR 号（取 closeout 输出 / PR 链接），禁止用 issue 号查 PR**（#906/#907 两次 `gh pr view 906/907` 报 GraphQL `Could not resolve to a PullRequest`）。
+
+  ```bash
+  # <n> = issue 号；<PR#> = closeout 输出的 PR 号；<squash-sha> = main 上该票的 squash 提交
+  gh issue view <n> --json state,body -q '"state=" + .state'
+  body="$(gh issue view <n> --json body -q .body)"
+  printf 'AC checked=%s open=%s open_wait=%s\n' \
+    "$(printf '%s\n' "$body" | grep -c '^- \[x\]')" \
+    "$(printf '%s\n' "$body" | grep -c '^- \[ \]')" \
+    "$(printf '%s\n' "$body" | grep -c '^- \[ \] ⏳')"
+  gh pr view <PR#> --json state,mergedAt,mergeCommit -q '.state, .mergedAt, .mergeCommit.oid'   # 必须 MERGED
+  sha="$(git log --first-parent --format=%H --grep="(#<n>):" -n 1 main)"
+  ./scripts/wait-ci.sh --status --sha "$sha"   # 0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑
+  ```
+
 ## 2. 派发前 checklist（任一条未定就不派）
 
-1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`——`## 拍板记录` 里有 `合并授权`、AC 项齐全；缺则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
+1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`（R4/R6：`## 拍板记录` + AC 项）+ `python3 scripts/check_ledger.py --issue <n> --authorization`（输出 `auto` / `manual`）——缺授权或 AC 则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
 2. **工作区归属检查**：`git branch --show-current` + `git status --porcelain` + `git worktree list` 三条一次跑完——**分支不是 `main`、或 `status` 有输出、或 `worktree list` 里出现本票以外的 worktree** → 主工作区被另一条线占用，**不要在这里 `git switch -c`**，改走 §3「worktree 变体」（一票一 worktree）。别靠记忆或上一轮的状态：本波 #885 实测 22:11 用 **1 次 bash** 检出占用（实际命令还带 `git log` / `gh issue view`），22:13 派 #850、23:37 才回主工作区；`git worktree list` 一并跑，是因为另一条线可能只在 worktree 里、前两条命令看不出来。被占仍留主工作区就是双写，进 worktree 则要提前把 ≈28 min 冷构建预算告诉 L1（§3）。
 3. **AC 现取**：条数用 §1「AC 现取，禁复制」那条命令现取；不凭 issue 标题、不凭上一票的记忆。
-4. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。与相邻票相交就串行化。**先列全本票「直接后果」的 docs / 注释**——改了 X 就要一起改引用 X 的 Y（文档、模板、脚本注释都算）：#739 一票为此 **4 次**请示写作用域（976+778+726+1,007B 的往返），其中 **3 次是同一批文档的机械漂移**，本该在派发时一次列完。判据是「本票改了什么 → `git grep -n '<被改的字面串>'` 的全部命中里，哪些必须同票修」，而不是等 L1 遇到再回来问。
+4. **写作用域**：写成 `git diff --name-only` 的预期集合（文件或目录前缀），逐条列进 prompt。**Lead 只做路径级预判**（命中路径 / 目录前缀 / 字面串 grep 结果）；源码级、CMake 级、测试级 recon 归 L1，不占 Lead 派发前预算（§1 预算口径）。与相邻票相交就串行化。**先列全本票「直接后果」的 docs / 注释**——改了 X 就要一起改引用 X 的 Y（文档、模板、脚本注释都算）：#739 一票为此 **4 次**请示写作用域（976+778+726+1,007B 的往返），其中 **3 次是同一批文档的机械漂移**，本该在派发时一次列完。判据是「本票改了什么 → `git grep -n '<被改的字面串>'` 的全部命中里，哪些必须同票修」，而不是等 L1 遇到再回来问。
    **清单是预判、不是穷举（#806）**：Lead 在派发时不可能知道最小正确落点。本波 #801 第 5 项预判 `apps/ctp/td/*`、实际落 `apps/webui/td_data_controller.cpp`；#802 需补 `docs/components/dztd_ctp.md` 的 ext 键登记——两票 L1 都自行扩围并登记，结果正确。模板已写「清单外可改 + 登记」的例外（§3），Lead 派发时不要用「其它文件一律不碰」把 L1 逼成「要么违规、要么返问」。
 5. **分支名**：`<type>/issue-<n>-<slug>`；`<type>` 白名单与判定在 `scripts/check_branch_name.py`（`setup.sh` 开头早检，见 [AGENTS.md](../../AGENTS.md) §五），**不要在本文另抄一份**。
 6. **门禁档**：代码票整轮 `build` + `test` + `preflight`；纯文档/脚本票 `preflight --c-only`（[ticket-closeout.md](ticket-closeout.md) §2）。
@@ -58,7 +76,7 @@
 
 ## 3. 单票负责人 prompt 模板
 
-复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、门禁档（代码票 / 纯文档脚本票二选一）、证据路径**——其余文字整块照发，不需要再改。**handoff 的日期由 L1 执行时 `date +%F` 现取，Lead 不预填**（retro P3-1：9 份 handoff 中 6 份写于 12-11 仍叫 `2026-12-10-*`，根因就是它曾被列成槽位）。命令里的 `<stem>` / `<run-id>` 是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。主工作区被另一条线占用时先读本节末「worktree 变体」；spec 母票收口用本节末的专用模板——两者都是变体，不替换本节正文。
+复制下面整块，机械替换槽位即可派发。`<...>` 槽位只有这些：**票号、票标题、本票性质摘要（由 Lead 起草 3–8 行）、写作用域、分支名（提交 `type` 取它的第一段）、门禁档（代码票 / 纯文档脚本票二选一）、证据路径**——其余文字整块照发，不需要再改。**handoff 的日期由 L1 执行时 `date +%F` 现取，Lead 不预填**（retro P3-1：9 份 handoff 中 6 份写于 12-11 仍叫 `2026-12-10-*`，根因就是它曾被列成槽位）。命令里的 `<stem>` / `<run-id>` / `<PR号>` / `<PR#>`（两者同义，PR 号取 closeout 输出末尾的 `PR:` 行）是**执行期**才填的实参（L1 自己按当场命令补），不需 Lead 预先填。主工作区被另一条线占用时先读本节末「worktree 变体」；spec 母票收口用本节末的专用模板——两者都是变体，不替换本节正文。
 
 ```text
 你是 dztrader 仓库（工作目录 /data/projects/dztrader）的**单票实现负责人**，负责 GitHub issue **#<n>**：`<票标题>`。
@@ -92,8 +110,8 @@
 5. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人，并在 **prompt 第一段声明 L2 类别**（§1：`reviewer/verifier` 默认只读；`implementer` 必须写唯一写者 + 互斥文件集，且不与 L1 的写作用域重叠）。派完后用 **`wait_agent`** 等：串行波 `timeout_ms` 取 900–1800 秒（完成 / 消息会立即唤醒，见 §1「等，不轮询」）；超时先 `list_agents` 再继续只读准备，**不要原样重等**。
    **给 L2 的材料与消息（#806，#790/#792 实测）**：① `send_message` 给 L2 必须用**完整名 `ticket-<n>/<你给它的 name>`**——短名（`impl-frontend-790`）返回 `subagent ... is unavailable`，#790 为此白付 4 次调用；② 交给 L2 审的 diff / 上下文材料落仓内 **`.cache/`**（如 `.cache/r<票>_full.diff`），**不要写 `/tmp`**：每次 bash 调用是独立 namespace，下一调用的 `read` 报 `not found`（#792 实测），AGENTS §五已有同一条通则。
 6. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
-7. **收尾唯一入口**：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。等 CI 用 `./scripts/wait-ci.sh --pr <n>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
-8. **合并后**按 `ticket-closeout.md` §5/§6：确认 PR MERGED → 勾选 issue AC（无证据的不勾）→ 先评论后关单。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
+7. **收尾前先勾 AC（有证据的）**：按 `ticket-closeout.md` §6「关闭前勾选验收标准」回 issue 正文把已有证据的 AC 逐条勾成 `- [x]`；需 CI/合并证据的项保持 `- [ ] ⏳`（R6 跳过带 `⏳` 的未勾项）——**不要留未勾且未标 `⏳` 的 AC**。派过并行写者的票，收尾前先 `team_task_list` 确认本票任务无 `pending` / `in_progress`（`ticket-closeout.md` §1 第 7 条）。然后跑 `python3 scripts/check_ledger.py --issue <n> --strict` 确认票级台账通过（R4/R6；`closeout.sh` 第 1 步跑同一检查，未通过会拒绝 push/PR）。通过后走收尾唯一入口：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。**PR 号取 closeout 输出**（输出末尾的 `PR:` 行，含 `#<PR号>` 与 PR 链接；不是 issue 号）；等 CI 用 `./scripts/wait-ci.sh --pr <PR号>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
+8. **合并后**：确认 PR MERGED（按 §1「合并后验收独立核对」的命令块：`gh issue view <n> --json state,body` + AC 勾选计数 + `gh pr view <PR#>` MERGED + `./scripts/wait-ci.sh --status --sha <squash sha>`）→ **只回正文补勾需要 CI/合并证据的 AC 项**（无证据的不勾；真机/人工项保持 `- [ ] ⏳`）→ 按 `ticket-closeout.md` §6 **先评论后关单**。**PR 号取 closeout 输出，禁止用 issue 号查 PR**。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
 9. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/$(date +%F)-<n>-close.md` 交接（日期执行时现取；给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
 ## 上下文纪律
@@ -173,7 +191,8 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 
 - **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
 - **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
-- **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类分别照抄，**不要临场写**：
+- **L2 prompt 的必含硬要素（#914）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
+- **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类按角色取骨架：
   - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
   - **实现类**（写代码 / 写脚本 / 写文档）→ [verifier-prompt.md](verifier-prompt.md) §4，并且**必须补两样**：`codegraph_explore <符号>`（一次拿源码 + 调用方 + 影响面，别让 L2 靠整读大文件自学接线）与**参考实现路径**（「照 `libs/x/y.cpp:42` 的写法」这种一句定位——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）**10 次 / 202KB**，就是因为 prompt 里只写了「实现这个」）。
   - **盘点类**（recon / 影响面 / 文档漂移）→ [verifier-prompt.md](verifier-prompt.md) §5。
@@ -190,7 +209,8 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | 给 L2 的材料写 `/tmp` | 下一调用的 `read` 报 `not found`（bash 每次调用独立 namespace，文件写与读必须同一调用）；#792 的 `/tmp/r792_full.diff` 被 L2 读不到 | 材料落仓内 `.cache/`（gitignore、跨调用可读） |
 | `job_output` 不写 `wait: true`（L2 侧） | 瞬时返回 = 轮询：本波 3 个 L2 共 11 次（#763 波 110 次） | 显式 `wait: true` + 120–180s 步长（[verifier-prompt.md](verifier-prompt.md) 成本封套） |
 | interim 发给 `lead` | 3/12 条误投 root，root 3 轮 ~15s 纯读，L1 失联 | 发给派发你的 agent |
-| L2 prompt 无工具路由块 | L2 用 `sed -n` 直打契约、整读 >200 行 docs | 照抄模板 |
+| L2 prompt 无工具路由块 | L2 用 `sed -n` 直打契约、整读 >200 行 docs | 按 §4 必含硬要素补路由块（骨架见 verifier-prompt.md §1–§5） |
+| L2 prompt 要求逐字照抄模板，L1 只能整段照发或临场手写 | 裁剪版 10/10 保住硬要素（0 误投、双轴各 1 BLOCKING），照抄要求与实况不符 | 必含硬要素 + 步骤可按票裁剪（§4） |
 | `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
 | `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
 | 整份 `read` 长文档 | tc 整读 **68,242B** / vp 整读 **23,328B**（base `0af8ada8` 实量），本波分别整读 11 次 = 215KB / 6 次 = 86KB；按节 1–14KB | `contract_slice.py <stem> §N` 按节取（数字口径与逐节明细见 §3 开工前置第 1 条，**只在那里维护**） |
@@ -219,7 +239,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    本波没有 `attempt 1 红` 的 run → 在报告里写「无」，不要跳过这条。
 
 2. **`main` 上本波产生的 run 全绿，或红有票**：逐张票取 squash 提交 → 该 commit 在 `main` 上的
-   `ci.yml` run 单次快照（0 绿 / 1 红 / 2 无 run / 3 仍在跑）。**按 commit 而不是 `--branch main`**：
+   `ci.yml` run 单次快照（0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑）。**按 commit 而不是 `--branch main`**：
    后者只取最新一个 run，下一次合并就把它挤掉。
 
    ```bash
