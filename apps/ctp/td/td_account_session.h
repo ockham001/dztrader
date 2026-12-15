@@ -582,10 +582,10 @@ public:
     }
     /// 测试夹具专用：驱动生产 `load_trading_day_baseline()`（会话须先 `set_trading_day`）。
     ///
-    /// 存在的唯一理由（#553）：重启后重建撤单定位信息的逻辑只在登录链里执行，而登录链在
-    /// 无柜台环境走不到 Ready（基准持仓查询解引用 `api_`）。本函数不碰 `api_`，用它才能在
-    /// 真会话上验「进程重启 → 登录日装载重建 → 重启前的挂单仍可撤」。装载失败返回 false
-    /// （生产由 `on_rsp_user_login` 按登录失败处理）。
+    /// 存在的唯一理由（#553）：重启后重建撤单定位信息的逻辑只在登录链里执行；撤单测试
+    /// 只验「进程重启 → 登录日装载重建 → 重启前的挂单仍可撤」，不必驱动完整登录链
+    /// （假 CTP 库 / TestHarness 已可在无柜台环境驱动登录链，见 #906/#908）。本函数直接走
+    /// 装载入口且不碰 `api_`；装载失败返回 false（生产由 `on_rsp_user_login` 按登录失败处理）。
     bool load_trading_day_baseline_for_test() { return load_trading_day_baseline(); }
 
     /// 手动刷新请求（契约 td-refresh）：Ready 时置脏一次并返回 true；

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tests for scripts/check_msvc_hazards.py 的 R8（#874）
+"""tests for scripts/check_msvc_hazards.py 的 R8（#874）与 R6（#908）
 
 这些用例锁定的是**进程级 CLI 契约**，不是内部函数：`--selftest` 的退出码与用例数，
 以及「首个宏实参里丢弃 `[[nodiscard]]` 返回值」在真实文件输入下报 `文件:行号: R8:`、
@@ -29,10 +29,61 @@ SCRIPT = REPO_ROOT / "scripts" / "check_msvc_hazards.py"
 EXPECTED_SELFTEST_CASES = 10
 
 
-def run_checker(*args: str) -> subprocess.CompletedProcess:
+def run_checker(*args: str, cwd: Path = REPO_ROOT) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
-        cwd=REPO_ROOT, capture_output=True, text=True)
+        cwd=cwd, capture_output=True, text=True)
+
+
+class MsvcHazardR6Test(unittest.TestCase):
+    """R6 only requires the CTP DLL copy when a *test* target links `dztd_ctp_api` (#908)."""
+
+    CTP_CMAKE = "apps/ctp/CMakeLists.txt"
+
+    def _run_ctp_cmake(self, content: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="dz_r6_") as tmp:
+            path = Path(tmp) / self.CTP_CMAKE
+            path.parent.mkdir(parents=True)
+            path.write_text(content, encoding="utf-8")
+            return run_checker(self.CTP_CMAKE, cwd=Path(tmp))
+
+    def test_fake_lib_test_targets_do_not_need_dll_copy(self):
+        result = self._run_ctp_cmake(
+            "add_library(dztd_ctp_api INTERFACE)\n"
+            "target_link_libraries(dztd_ctp_api INTERFACE \"-l:thosttraderapi_se.so\")\n"
+            "add_library(dztd_ctp_fake STATIC fake.cpp)\n"
+            "add_executable(dztd_ctp main.cpp)\n"
+            "target_link_libraries(dztd_ctp PRIVATE dztd_ctp_api)\n"
+            "add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)\n"
+            "target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_fake)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OK:", result.stdout)
+
+    def test_real_ctp_test_target_without_copy_is_reported(self):
+        result = self._run_ctp_cmake(
+            "add_library(dztd_ctp_api INTERFACE)\n"
+            "add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)\n"
+            "target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_api)\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("R6:", result.stdout)
+
+    def test_real_ctp_test_target_with_copy_is_clean(self):
+        result = self._run_ctp_cmake(
+            "add_library(dztd_ctp_api INTERFACE)\n"
+            "add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)\n"
+            "target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_api)\n"
+            "dz_add_test(dztd_ctp_td_position_lifecycle_test\n"
+            "    POST_BUILD_COMMAND ${CMAKE_COMMAND} -E copy_if_different "
+            "\"${CTP_TD_DLL}\" \"${DZ_TESTS_DIR}\")\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_commented_out_real_link_does_not_trigger(self):
+        result = self._run_ctp_cmake(
+            "add_library(dztd_ctp_api INTERFACE)\n"
+            "add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)\n"
+            "# target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_api)\n"
+            "target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_fake)\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class MsvcHazardR8Test(unittest.TestCase):

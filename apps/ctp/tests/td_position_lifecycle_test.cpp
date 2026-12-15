@@ -17,7 +17,9 @@
  * 注入假 `CThostFtdcTraderApi`（ADR 0085 / #906），出站请求由假 CTP 库记录在
  * `FakeCtpBackend` 的对应请求 vector 中、返回码按用例配置，常规响应由用例经公开 `on_*`
  * 入口注入。因此登录链的发送点（结算确认 / 合约 / 持仓 / 资金 / 结算单查询 / 认证 / 登录）
- * 与失败出口都能在无柜台环境驱动；登录链的 flush/Ready 纯逻辑语义另由
+ * 与失败出口都能在无柜台环境驱动；本目标也驱动成功登录链走到 Ready 与两写入者 flush
+ * 屏障（见 `LoginSuccessAndInstrumentQueryNotifyOnceAsInfo` /
+ * `ReadyOnlyAfterBothWritersCommitted`），登录链的 flush/Ready 纯逻辑语义另由
  * `td_login_finalize_test`（纯逻辑）与 `td_data_sync_integration_test`（Writer 时序）覆盖。
  * 基准查询的**有限重试预算/失败态/ERROR 通知**：重试定时器只排定不触发，但预算判定、
  * `PositionQueryFailed` 失败态、定时器清理、通知与「失败链不碰表」都走真实代码（#790）。
@@ -127,35 +129,23 @@ protected:
     test::FakeCtpBackend& backend() { return harness_->backend(); }
     const test::FakeCtpBackend& backend() const { return harness_->backend(); }
 
-    /// 旧夹具在资金查询 / 结算单查询没有可发送路径时走降级出口（账户发送被拒降级不算失败、
-    /// 结算查询 WARN 后继续）。迁移到假 CTP 库后用假 CTP 后端默认返回码 -1 复现同一降级出口，
-    /// 逐用例显式改回 0 才真正发出并留下在途查询 / 5 分钟看门狗定时器。
-    static void apply_null_api_degrade_defaults(test::FakeCtpBackend& backend) {
-        backend.trading_account_query_return_code = -1;
-        backend.settlement_info_query_return_code = -1;
-    }
-
     /// 构造会话 (notify 转发到 notifications_; 各用例的重连/新会话也走这里).
     std::unique_ptr<test::TestHarness> make_harness(const std::string& account_id = "acc1") {
-        auto harness = std::make_unique<test::TestHarness>(
+        return std::make_unique<test::TestHarness>(
             account_id, *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             [this](DzAccountState state) { pushed_account_states_.push_back(state); },
             /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
             });
-        apply_null_api_degrade_defaults(harness->backend());
-        return harness;
     }
 
     /// 无 account_state_cb 的独立装配（notify 为空或自定义；各会话独占 backend / 虚拟时钟）。
     std::unique_ptr<test::TestHarness> make_bare_harness(const std::string& account_id,
                                                          AccountNotifyFn notify = nullptr) {
-        auto harness = std::make_unique<test::TestHarness>(
+        return std::make_unique<test::TestHarness>(
             account_id, *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr, std::move(notify));
-        apply_null_api_degrade_defaults(harness->backend());
-        return harness;
     }
 
     /// 销毁当前会话并重建一个（删户重加 / 盘中换柜台 / 日切重连）；调用方随后按需设交易日。
@@ -382,9 +372,9 @@ protected:
     /// 用「成功但空正文」的响应收口 —— 保持「成功路径不产生任何通知」的既有强断言，
     /// 而不是把断言放宽成「没有 ERROR」。
     ///
-    /// 默认后端返回码 -1 让登录资金查询走发送被拒降级（保持旧夹具语义）从而
-    /// 进入结算单查询段；这里把结算单查询改回可发送并记录后端记录基线，供 `complete_...`
-    /// 断言本次确实新增一笔（防取到上一笔残留）。
+    /// 显式让登录资金查询走发送被拒降级（保持旧夹具 api 缺失时的降级出口）从而进入结算单
+    /// 查询段，并把结算单查询设为可发送、记录后端记录基线，供 `complete_...` 断言本次确实
+    /// 新增一笔（防取到上一笔残留）。
     void allow_settlement_query_send() {
         // 持仓成功后的资金查询走发送被拒降级（保持旧夹具语义），从而进入结算单查询段。
         backend().trading_account_query_return_code = -1;
@@ -638,8 +628,8 @@ protected:
     // === 运行期资金刷新夹具（ADR 0055 / #458） ===
 
     /// 预期运行期资金查询真正发出（不改变状态；未 Ready 用例也用它验证「不置脏」）。
-    /// 确定性虚拟时钟由 TestHarness 构造期注入；假 CTP 后端的资金查询默认返回 -1（保持旧夹具
-    /// 的发送被拒降级语义），运行期发送需显式把返回码改回 0。
+    /// 确定性虚拟时钟由 TestHarness 构造期注入；返回码显式置 0（同一 backend 可能已被登录链
+    /// 步骤改成 -1）。
     void enable_runtime_fund_query_send() { backend().trading_account_query_return_code = 0; }
 
     /// 把会话推进到 Ready（生产由登录收尾链进入），并让运行期资金查询可发送。
@@ -2456,6 +2446,9 @@ TEST_F(TdPositionLifecycleTest, TradingAccountQueryFlowControlStillArmsTheQueryW
     // 判据用行为：0 秒看门狗到点后资金查询降级、收尾链走完转 Ready；若看门狗没武装，
     // 1.5s 重试尚未到期、tick 无事可做，会话会停在 LoadingInstruments。
     backend().trading_account_query_return_code = -3;
+    // 资金查询降级后收尾链会发结算单查询；本用例只验资金看门狗，让结算查询发送失败
+    // （非致命：WARN 后照常推进 Ready），与迁移前的降级出口一致。
+    backend().settlement_info_query_return_code = -1;
     session_->set_trading_account_query_timeout_for_test(std::chrono::seconds(0));
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);
     feed_position_snapshot({position_row("IF2506", 2, 1, 2.0 * 300.0 * 3900.0, /*is_last=*/true)});
