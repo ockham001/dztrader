@@ -8,7 +8,7 @@
 // 公开 `on_*` 入口注入，不使用 sleep、不依赖真实时间。
 //
 // **析构顺序**：成员声明顺序保证 `session_` 先于 `backend_` / `clock_` 销毁 ——
-// `~AccountSession` → `disconnect()` → `api_->Release()` 会回写 `backend_`（假库 `Release()`
+// `~AccountSession` → `disconnect()` → `api_->Release()` 会回写 `backend_`（假 CTP 库 `Release()`
 // 内部 `delete this`）。
 
 #include <chrono>
@@ -84,7 +84,6 @@ public:
     /// 构造工厂创建的假 API 指针；仅在会话 `api_` 存活期间有效（`disconnect()` / 会话析构
     /// 调 `Release()` 后悬垂，不得解引用）。
     [[nodiscard]] FakeTraderApi* fake_api() noexcept { return fake_api_; }
-    [[nodiscard]] VirtualClock& clock() noexcept { return clock_; }
 
 private:
     // 成员声明顺序是析构契约的一部分：`session_` 最后声明 → 最先销毁（`~AccountSession`

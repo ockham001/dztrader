@@ -22,7 +22,7 @@
      保持一行一个声明。
 
 厂商头新增纯虚方法时：不重生成的 `FakeTraderApi` 变抽象类，`fake_trader_api.cpp` 的
-`static_assert(!std::is_abstract_v<FakeTraderApi>)` 让假库自身编译失败；`--check` 会更早
+`static_assert(!std::is_abstract_v<FakeTraderApi>)` 让假 CTP 库自身编译失败；`--check` 会更早
 报出生成文件过期。
 
 用法:

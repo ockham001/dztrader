@@ -6,7 +6,7 @@
 ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库」（`dztd_ctp_fake`，
 实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单测试目标改链它、
 不再链真实 `thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。如果某个目标
-同时链了真实库与假库（例如切换目标时忘了删旧链路、或公共 `target_link_libraries`
+同时链了真实 CTP 运行库与假 CTP 库（例如切换目标时忘了删旧链路、或公共 `target_link_libraries`
 分支里两边都留着），链接器会静默选中一方：
 
 - 符号重复时不一定报错（静态库对象按需拉取），测试可能实际跑在真实库路径上或反过来；
@@ -21,10 +21,10 @@ ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库�
 
 - 真实 CTP 交易运行库：目标名 `dztd_ctp_api` / `dztd_ctp_tts_api`，或链接 token 字面含
   `thosttraderapi_se`（如 `-l:thosttraderapi_se.so`、`thosttraderapi_se.lib`、带路径的
-  dll/lib/so）。行情库 `dzmd_ctp_api` / `thostmduserapi_se` 不属于本判定（假库只替身
+  dll/lib/so）。行情库 `dzmd_ctp_api` / `thostmduserapi_se` 不属于本判定（假 CTP 库只替身
   交易 API，md 不在 #906 试点内）。
 - 假 CTP 库：目标名 `dztd_ctp_fake`。
-- 目标名里出现未展开变量（如 `dztd_ctp_${testname}`）且该调用直接链接了真实库或假库
+- 目标名里出现未展开变量（如 `dztd_ctp_${testname}`）且该调用直接链接了真实 CTP 运行库或假 CTP 库
   → 判红（fail-closed）：静态解析无法把它归到具体目标，要求改用字面目标名声明
   （#906 已把 CTP 链接面全部移出 foreach 条件，见 `apps/ctp/CMakeLists.txt`）。
 - 传递闭包按 `target_link_libraries` 边迭代到不动点；不解析 `add_library(... ALIAS)`、
@@ -36,8 +36,8 @@ ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库�
 - 命令名大小写不敏感按正则 `re.IGNORECASE` 处理；注释已剥离；`#[[...]]` 块注释不处理
   （本仓 24 个受管 CMake 文件出现 0 次）。
 - 不解析 `if()` 条件：静态源码里同一目标的多条 `target_link_libraries` 会合并计入闭包，
-  这正是希望拦下的「一边真实库一边假库」来源。`if(WIN32)` 等分支里重复声明同一链路
-  不会误报（它们指向同一侧）；互斥分支分别链真实/假库会合并判红，需拆成不同字面目标
+  这正是希望拦下的「一边真实 CTP 运行库一边假 CTP 库」来源。`if(WIN32)` 等分支里重复声明同一链路
+  不会误报（它们指向同一侧）；互斥分支分别链真实 CTP 库/假 CTP 库会合并判红，需拆成不同字面目标
   （当前仓库唯一这种分支是撤单目标，已按字面目标名拆分）。
 
 ## 用法
@@ -271,7 +271,7 @@ def iter_cmake_files(root: Path) -> list[Path]:
 def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[str]]:
     """解析 paths 并返回 (违例列表, 统计信息)。
 
-    统计信息为可读摘要行（目标数 / 真实库使用者 / 假库使用者），供 --check 输出。
+    统计信息为可读摘要行（目标数 / 真实 CTP 库使用者 / 假 CTP 库使用者），供 --check 输出。
     """
     violations: list[Violation] = []
     # target -> {dependency tokens}
@@ -314,6 +314,30 @@ def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[
                     stack.append(dep)
         return seen
 
+    ctp_tokens = REAL_TARGETS | FAKE_TARGETS
+
+    def first_ctp_call_site(target: str) -> tuple[str, int]:
+        """从 target 出发 BFS 找第一条链向真实/假 CTP 库的直接边所在文件:行号。
+
+        目标可能只经多个中间 INTERFACE 目标间接混链（无直接 CTP 边）；此时报出真正
+        引入 CTP 链接的那条边，而不是退化成没有文件:行号的 `<target>`。
+        """
+        seen = {target}
+        queue = [target]
+        while queue:
+            current = queue.pop(0)
+            for dep in sorted(edges.get(current, ())):
+                is_ctp = dep in ctp_tokens or REAL_RAW_MARKER in dep
+                if is_ctp and (current, dep) in sources:
+                    return sources[(current, dep)]
+                if dep not in seen:
+                    seen.add(dep)
+                    queue.append(dep)
+        lines = ctp_call_lines.get(target)
+        if lines:
+            return lines[0]
+        return f"{target}", 0
+
     targets_with_real: set[str] = set()
     targets_with_fake: set[str] = set()
     for target in sorted(edges):
@@ -332,14 +356,7 @@ def analyze_files(root: Path, paths: list[Path]) -> tuple[list[Violation], list[
             if target not in FAKE_TARGETS:
                 targets_with_fake.add(target)
         if real_hits and fake_hits:
-            where_path, where_line = ctp_call_lines.get(
-                target, [(f"{target}", 0)])[0]
-            # 优先给出同时出现两侧的直接边所在行；没有则用该目标第一条 CTP 链接行。
-            for dep in real_hits + fake_hits:
-                if (target, dep) in sources:
-                    where_path, where_line = sources[(target, dep)]
-                    if dep in REAL_TARGETS or dep in FAKE_TARGETS:
-                        break
+            where_path, where_line = first_ctp_call_site(target)
             violations.append(Violation(
                 where_path, where_line, target,
                 f"target '{target}' links both real CTP runtime {real_hits} and fake CTP "
@@ -443,7 +460,22 @@ target_link_libraries(bad
     dztd_ctp_api)
 """,
         }, 1),
+        ("two intermediates transitive", {
+            "CMakeLists.txt": """
+add_library(dztd_ctp_api INTERFACE)
+add_library(dztd_ctp_fake STATIC fake.cpp)
+add_library(mid_real INTERFACE)
+target_link_libraries(mid_real INTERFACE dztd_ctp_api)
+add_library(mid_fake INTERFACE)
+target_link_libraries(mid_fake INTERFACE dztd_ctp_fake)
+add_executable(bad_mid test.cpp)
+target_link_libraries(bad_mid PRIVATE mid_real mid_fake)
+""",
+        }, 1),
     ]
+    expected_stderr_markers = {
+        "two intermediates transitive": ("CMakeLists.txt:", "bad_mid"),
+    }
 
     failures: list[str] = []
     for name, files, expected in fixtures:
@@ -460,6 +492,10 @@ target_link_libraries(bad
                 failures.append(
                     f"{name}: expected rc={expected}, got rc={proc.returncode}\n"
                     f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            marker = expected_stderr_markers.get(name)
+            if marker is not None and (marker[0] not in proc.stderr or marker[1] not in proc.stderr):
+                failures.append(
+                    f"{name}: diagnostic missing {marker}\nstderr:\n{proc.stderr}")
     if failures:
         print("selftest FAILED:", file=sys.stderr)
         for failure in failures:

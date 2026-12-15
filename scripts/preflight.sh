@@ -398,7 +398,7 @@ check_fake_ctp_library() {
     #    CThostFtdcTraderApi 纯虚方法全集一致（官方头 140 = 15 手写 + 125 生成）；厂商头
     #    升级后忘重生成会在此报红（编译期假类变抽象是第二道防线）。
     # 2) scripts/check_ctp_link_split.py：同一 CMake 目标不得同时链真实 CTP 交易运行库
-    #    （dztd_ctp_api / dztd_ctp_tts_api / 裸 thosttraderapi_se）与假库 dztd_ctp_fake
+    #    （dztd_ctp_api / dztd_ctp_tts_api / 裸 thosttraderapi_se）与假 CTP 库 dztd_ctp_fake
     #    （静态解析 target_link_libraries 闭包）。
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败不能被后一条的 0 覆盖。
     "$PYTHON" "$ROOT/scripts/gen_fake_ctp_stubs.py" --selftest || return $?

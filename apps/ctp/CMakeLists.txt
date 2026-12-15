@@ -78,7 +78,7 @@ endif()
 # 以真实厂商头为编译契约，实现 CThostFtdcTraderApi 全部 140 个纯虚方法与静态
 # CreateFtdcTraderApi / GetApiVersion；只在测试目标里链接以替代真实 thosttraderapi_se。
 # 不 install、不进生产部署包。只链 dztd_ctp_headers（不链真实库）；同一目标混链真实库
-# 与假库由 scripts/check_ctp_link_split.py 在 preflight 机械检查。
+# 与假 CTP 库由 scripts/check_ctp_link_split.py 在 preflight 机械检查。
 # 生成 stub：python3 scripts/gen_fake_ctp_stubs.py（生成结果已入库）。
 # ============================================================
 add_library(dztd_ctp_fake STATIC
@@ -454,11 +454,13 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_day_load.cpp td/td_account_session_pure.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore dztrading)
     endif()
-    # td_position_lifecycle_test 需要**真实的 AccountSession**：持仓快照生命周期的决策点
-    # 在 on_rsp_qry_investor_position → apply_position_query 里，只链 Writer 的目标测不到。
-    # 不连柜台（不调 open()），只喂查询响应分支；登录链本身由 td_login_finalize_test 覆盖。
+    # td_position_lifecycle_test / td_place_order_validation_test 需要**真实的 AccountSession**：
+    # 持仓快照生命周期的决策点在 on_rsp_qry_investor_position → apply_position_query 里，
+    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()），只喂查询响应分支；登录链
+    # 本身由 td_login_finalize_test 覆盖（真实 open()/disconnect() 链路由后续装配测试覆盖）。
     # td_cancel_order_test 同理：撤单请求构造与登录日装载重建的判据都在 AccountSession 内
-    # （#553）；#906 起该目标经构造工厂注入假 CTP 库并由测试后端记录真正构造出的请求。
+    # （#553）；#906 起该目标经构造工厂注入假 CTP 库并由测试后端记录真正构造出的请求，
+    # 常规用例不调 open()，仅工厂缝用例验证 open() 经工厂创建 API（假 API 路径，不连柜台）。
     if(testname STREQUAL "td_position_lifecycle_test" OR
        testname STREQUAL "td_place_order_validation_test" OR
        testname STREQUAL "td_cancel_order_test")
@@ -478,7 +480,7 @@ endforeach()
 # - 撤单测试目标（首个试点）→ 假 CTP 库 dztd_ctp_fake（不链真实库）；
 # - 报单校验 / 生命周期目标在 #907 / #908 迁移前继续链真实库 dztd_ctp_api；
 # - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
-# 同一目标同时链真实 CTP 库与假库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
+# 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
 # ============================================================
 target_link_libraries(dztd_ctp_td_events_test PRIVATE dztd_ctp_headers)
 target_link_libraries(dztd_ctp_td_struct_test PRIVATE dztd_ctp_headers)

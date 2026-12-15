@@ -138,7 +138,7 @@ AccountSession::AccountSession(std::string account_id,
     report_filter_ = std::make_unique<ReportFilter>(account_id_);
     // ADR 0085 决策 2: 工厂缝 —— 非空工厂在构造期即创建 API (测试不调用 open() 也能走
     // 真实出站调用点); 空工厂保持生产现状 (构造期不创建, 由 open() 创建). 工厂返回空指针
-    // 按创建失败抛错, **不回退**真实 CreateFtdcTraderApi (回退会掩盖假库装配错误).
+    // 按创建失败抛错, **不回退**真实 CreateFtdcTraderApi (回退会掩盖假 CTP 库装配错误).
     if (api_factory_) {
         api_ = create_trader_api(/*flow_dir=*/"");
     }

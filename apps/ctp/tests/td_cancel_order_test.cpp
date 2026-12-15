@@ -144,6 +144,8 @@ protected:
             "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             /*notify=*/nullptr);
+        ASSERT_NE(harness_->fake_api(), nullptr)
+            << "TestHarness must hold the fake CTP API created by the constructor factory";
         session_ = &harness_->session();
         session_->set_trading_day(kDay);
     }
@@ -553,7 +555,7 @@ TEST_F(TdCancelOrderTest, ApiMissingReportsPartiallySentNotNothingToCancel) {
     // TdApi 的日志级别会从 WARN 降成 INFO，故障信号丢失（#583 审查收敛）。
     //
     // #906: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
-    // 而不是夹具里经工厂注入了假库的会话。测试目标仍链着假 CTP 库（定义了静态
+    // 而不是夹具里经工厂注入了假 CTP 库的会话。测试目标仍链着假 CTP 库（定义了静态
     // CreateFtdcTraderApi），但空工厂下构造函数不得创建 API，撤单因此走「执行环境缺失」出口。
     AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
                         timer_queue_);
