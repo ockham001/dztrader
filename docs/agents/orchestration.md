@@ -27,7 +27,7 @@
   - **例外（#806）**：`.cache/` 是 gitignore 的本机工作区，Lead 可以写——派生票正文、PR 正文、handoff、复盘取证、`.cache/<wave>/env.sh` 都属于编排动作。本波 root `write` 3 次到 `.cache/issue-*.md`（派生票正文）是必要且合规的；旧措辞「不用 write/edit」字面禁止了它，已按此收窄。
 - **不进实现细节**：派发 prompt 只写「本票性质摘要（≤8 行）+ 指针」，细节一律让 L1 读 issue 正文；**源码 / CMake / 测试级 recon 归 L1**，Lead 的派发前取证只到路径级（§2 第 4 条、预算口径 ②）。
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 与 spec 母票收口 prompt 里都不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对；#842 的收口 prompt 写死条数（数字恰好正确）仍是同一禁止形态，收口模板见 §3。
-- **L2 的 prompt 必含硬要素（§4）**：按票裁剪步骤可以，但 L2 类别声明、工具路由、interim 完整收件人、报告格式不能丢——L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
+- **L2 的 prompt 必含硬要素（§4）**：按票裁剪步骤可以，但 §4 列出的硬要素一个都不能丢（清单只在 §4 维护）——L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **等，不轮询**：L1 完成会自动通知；串行波 `wait_agent` 的 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒，完成 / 消息会**立即唤醒**，长超时不多等），**不要用 300s 步长轮询**——波 763 实测 root 88 次 wait / 77 次超时，根因是把 `job_output` 的 120–180s 分段口径外推到了 `wait_agent`（两工具语义的详述处是 [ticket-closeout.md](ticket-closeout.md) §8）；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
 
 - **合并后 main 要有人看（#894）**：`wait-ci.sh --pr` 在 PR MERGED 后只多打回执行
@@ -187,11 +187,11 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 
 ## 4. 二级 reviewer/verifier 派发（L1 侧）
 
-模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它——但**按节取，不要整份 read**（本文件被本票改过之后 vp 已到 ≈34KB；按节每节 3–8KB）：`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§3`（只读验证）/ `§4`（实现类）/ `§5`（盘点类），再加文件头那段「派发前 checklist」。**具体字节数只在 §3 开工前置第 1 条维护**，此处不再抄第二份。这里只留最容易漏的几条：
+模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它——但**按节取，不要整份 read**：`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§3`（只读验证）/ `§4`（实现类）/ `§5`（盘点类），再加文件头那段「派发前 checklist」。**具体字节数只在 §3 开工前置第 1 条维护**，此处不再抄第二份。这里只留最容易漏的几条：
 
 - **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
 - **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
-- **L2 prompt 的必含硬要素（#914 / #919，唯一维护处）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）；⑥ **team_task 交付动作**（implementer）：派发者给的 task id 写进 prompt，成员结束（完成或失败）**自己** `team_task_update` 收尾名下任务（成功 `complete`、失败 / 取消 `delete`），并在报告写明——**不要**写成「结束告知 Lead / L1 以便收尾」（`team_task_update` 只允许 owner 或 Team Lead，L1 不能代成员改，见 [ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板；硬要素清单只在本条维护，[verifier-prompt.md](verifier-prompt.md) 各节只留指针）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
+- **L2 prompt 的必含硬要素（#914 / #919，唯一维护处）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）；⑥ **team_task 交付动作**（implementer）：派发者给的 task id 写进 prompt，成员结束（完成或失败）**自己** `team_task_update` 收尾名下任务（成功 `complete`、失败 / 取消 `delete`），并在报告写明——**不要**写成「结束告知 Lead / L1 以便收尾」（`team_task_update` 只允许 owner 或 Team Lead，L1 不能代成员改，见 [ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板；硬要素清单只在本条维护，[verifier-prompt.md](verifier-prompt.md) 各节只留指针）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述 ①–⑤ 硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）——该实测早于 ⑥ 引入，⑥ 为 #919 新增、尚无波次实测；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
 - **L1 自身任务在 closeout 前 complete（#919）**：L1 若认领了自己的 team_task（如编排 / 收尾任务），在跑 `closeout.sh` **之前**自行 `team_task_update`（`action: complete`）；`team_task_list` 检查同样在 closeout 之前——发现本票 `pending` / `in_progress` 先催成员补标，不带进 closeout（[ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。
 - **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类按角色取骨架：
   - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
@@ -211,7 +211,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | `job_output` 不写 `wait: true`（L2 侧） | 瞬时返回 = 轮询：本波 3 个 L2 共 11 次（#763 波 110 次） | 显式 `wait: true` + 120–180s 步长（[verifier-prompt.md](verifier-prompt.md) 成本封套） |
 | interim 发给 `lead` | 3/12 条误投 root，root 3 轮 ~15s 纯读，L1 失联 | 发给派发你的 agent |
 | L2 prompt 无工具路由块 | L2 用 `sed -n` 直打契约、整读 >200 行 docs | 按 §4 必含硬要素补路由块（骨架见 verifier-prompt.md §1–§5） |
-| L2 prompt 要求逐字照抄模板，L1 只能整段照发或临场手写 | 裁剪版 10/10 保住硬要素（0 误投、双轴各 1 BLOCKING），照抄要求与实况不符 | 必含硬要素 + 步骤可按票裁剪（§4） |
+| L2 prompt 要求逐字照抄模板，L1 只能整段照发或临场手写 | 裁剪版 10/10 保住 ①–⑤ 硬要素（0 误投、双轴各 1 BLOCKING；⑥ 为 #919 新增尚无实测），照抄要求与实况不符 | 必含硬要素 + 步骤可按票裁剪（§4） |
 | `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
 | `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
 | 整份 `read` 长文档 | tc 整读 **68,242B** / vp 整读 **23,328B**（base `0af8ada8` 实量），本波分别整读 11 次 = 215KB / 6 次 = 86KB；按节 1–14KB | `contract_slice.py <stem> §N` 按节取（数字口径与逐节明细见 §3 开工前置第 1 条，**只在那里维护**） |
