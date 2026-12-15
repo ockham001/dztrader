@@ -592,7 +592,7 @@ TEST(OrderPlanTest, AutoCollapsesAllFourTablesToCloseThenOpenOnNonSplitExchange)
 TEST(OrderPlanTest, AutoMarketOrderSplitsIntoMarketLegs) {
     // 票面 AC「市价单按同一套规则拆单，每笔 leg 都是市价」（ADR 0069 决策 10）。
     // 计划层不携带 price_type（由发单层透传原请求），因此这里断言 leg 的价/量/方向/开平；
-    // 「每笔都是市价」由 `td_place_order_validation_test` 的发送钩子逐 leg 断言
+    // 「每笔都是市价」由 `td_place_order_validation_test` 经假 CTP 库记录的请求逐 leg 断言
     // `OrderPriceType`（那才是报文事实）。
     const PositionHolding h = holding_with(DZ_DIRECTION_LONG, /*today=*/2, /*yd=*/3);
     const OrderPlan plan =

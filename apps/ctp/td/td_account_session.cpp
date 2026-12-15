@@ -468,16 +468,6 @@ void AccountSession::set_trading_account_send_hook(TradingAccountSendFn hook) {
     trading_account_send_hook_ = std::move(hook);
 }
 
-// === 撤单请求发送钩子 (#553) ===
-void AccountSession::set_order_action_send_hook(OrderActionSendFn hook) {
-    order_action_send_hook_ = std::move(hook);
-}
-
-// === 报单录入发送钩子 (#576) ===
-void AccountSession::set_order_insert_send_hook(OrderInsertSendFn hook) {
-    order_insert_send_hook_ = std::move(hook);
-}
-
 // === 持仓查询发送钩子 (#582) ===
 void AccountSession::set_position_query_send_hook(PositionQuerySendFn hook) {
     position_query_send_hook_ = std::move(hook);
@@ -1727,9 +1717,9 @@ void AccountSession::place_order(const DzOrderReq& req) {
         reject_order(req, "下单规划为空");
         return;
     }
-    // 发单点前判空（与 cancel_order 同形态）：api_ 只能由 open() 创建；缺 api_ 且无测试钩子时
+    // 发单点前判空（与 cancel_order 同形态）：api_ 只能由 open() 创建；缺 api_ 时
     // 记 ERROR 并拒单，绝不解引用空指针。生产 Ready 态必有 api_，走到这里是环境异常。
-    if (api_ == nullptr && !order_insert_send_hook_) {
+    if (api_ == nullptr) {
         SPDLOG_ERROR("td place_order failed: api is null | account={} order_id={}", account_id_,
                      req.order_id);
         reject_order(req, "交易接口未初始化");
@@ -1871,9 +1861,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
                 : nullptr;
         pre_freeze_leg(freeze_holding, order_ref_str, leg);
 
-        // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_order_action_send_hook 同形态.
-        int ret = order_insert_send_hook_ ? order_insert_send_hook_(input, build_ctx.request_id)
-                                          : api_->ReqOrderInsert(&input, build_ctx.request_id);
+        int ret = api_->ReqOrderInsert(&input, build_ctx.request_id);
         if (ret != 0) {
             SPDLOG_ERROR("td req order insert failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, req.order_id, order_ref_);
@@ -2069,7 +2057,7 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
     // 执行环境缺失放在「无可撤」之后判断：全 leg 已终态时根本没东西可发，不应因 api_ 缺失
     // 报成「部分发出」。生产 Ready 态必有 api_，走到这里说明环境异常 —— 有可撤 leg 却一条都
     // 发不出去 → 全部计入 failed（调用方据此分级日志，故障信号不丢）。
-    if (api_ == nullptr && !order_action_send_hook_) {
+    if (api_ == nullptr) {
         SPDLOG_ERROR("td cancel_order failed: api is null | account={} order_id={} legs={}",
                      account_id_, order_id, leg_refs.size());
         result.failed = leg_refs.size();
@@ -2116,8 +2104,7 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
 
         // 请求编号传参 = 结构体 RequestID (同一编号; CTP 用结构体字段, nRequestID 供 OnRspError
         // 路由)
-        int ret = order_action_send_hook_ ? order_action_send_hook_(action, build_ctx.request_id)
-                                          : api_->ReqOrderAction(&action, build_ctx.request_id);
+        int ret = api_->ReqOrderAction(&action, build_ctx.request_id);
         if (ret != 0) {
             SPDLOG_ERROR("td req order action failed | account={} ret={} order_id={} order_ref={}",
                          account_id_, ret, order_id, ctx->order_ref);
