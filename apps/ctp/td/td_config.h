@@ -283,12 +283,14 @@ struct TdConfig {
     std::vector<AccountConfig> accounts;
 
     /// 从 JSON 文件的 "td" section 加载 (与 mdctp CtpMdConfig::load 模式一致)。
-    /// 契约 td-config §6 两级语义：文件/section 缺失 -> 默认值 + 自愈写回；内容非法 -> 抛异常。
+    /// 契约 td-config §6 两级语义：文件/section 缺失 -> 默认值 + 自愈写回；内容非法 / 不可用
+    /// （含文件存在但无法打开或读取）-> 抛异常，不得按缺失自愈覆盖原文件。
     /// 已删除的 `ext.user_id`（ADR 0056 硬切）在此按「内容非法」拒绝——未知字段本会按总则
     /// §8 忽略，但静默忽略会让旧账户以自造 id 启动而登录必失败，必须让失败可见。
     /// **旧扁平格式不在此抛**：连接参数在账户对象上、被忽略后 `ext` 为空，由 {@link validate}
     /// 拒绝（调用方对「解码失败」与「校验失败」的处理相同——记 CRITICAL 后致命退出）。
-    /// @throws std::runtime_error JSON 解析失败 / section 类型不符 / 含已删除的 ext.user_id
+    /// @throws std::runtime_error 文件存在但无法打开/读取 / JSON 解析失败 / section 类型不符 /
+    ///         含已删除的 ext.user_id
     static TdConfig load(const std::filesystem::path& path, const std::string& section = "td");
 
     /// 原子写入 JSON 文件的指定 section (load-modify-save, tmp + rename)。

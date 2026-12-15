@@ -65,8 +65,9 @@ nlohmann::json TdConfig::to_safe_json() const {
 TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& section) {
     // 契约 td-config §6 两级语义：
     // - 文件缺失 / section 缺失 -> 用默认值 + 修复文件（自愈，不抛异常）
-    // - 内容非法（JSON 解析失败 / 类型不符）-> 抛异常，由启动方致命退出
-    //   （账户连接参数是运维资产，静默回落默认值会把账户配置清空且无法与"本来就空"区分）
+    // - 内容非法 / 不可用（JSON 解析失败 / 类型不符 / 文件存在但打不开或读取失败）->
+    //   抛异常，由启动方致命退出（账户连接参数是运维资产，静默回落默认值会把账户配置清空
+    //   且无法与"本来就空"区分；读失败也不能当缺失自愈，否则会把原文件覆盖成默认值）
     if (!std::filesystem::exists(path)) {
         SPDLOG_WARN("dztd_ctp config not found, using defaults | path={}", path.string());
         TdConfig defaults;
@@ -74,18 +75,27 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         return defaults;
     }
     nlohmann::json full;
-    try {
+    {
+        // ifs 必须在 repair_file 之前析构：Windows 上 rename 无法替换仍被打开的文件
         std::ifstream ifs(path);
         if (!ifs) {
-            SPDLOG_WARN("dztd_ctp config unreadable, using defaults | path={}", path.string());
-            TdConfig defaults;
-            repair_file(defaults, path, section);
-            return defaults;
+            throw std::runtime_error(std::format(
+                "dztd_ctp config unreadable | path={} error=\"open failed\"", path.string()));
         }
-        ifs >> full;
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::format("dztd_ctp config parse failed | path={} error=\"{}\"",
-                                             path.string(), e.what()));
+        try {
+            ifs >> full;
+        } catch (const nlohmann::json::parse_error& e) {
+            if (ifs.bad()) {
+                // 流读错误可能被解析器包装成 parse_error：按不可用处理，不写回。
+                throw std::runtime_error(std::format(
+                    "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+            }
+            throw std::runtime_error(std::format(
+                "dztd_ctp config parse failed | path={} error=\"{}\"", path.string(), e.what()));
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::format(
+                "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+        }
     }
     if (!full.is_object() || !full.contains(section)) {
         SPDLOG_WARN("dztd_ctp config section missing, using defaults | path={} section={}",
