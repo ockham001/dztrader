@@ -1,5 +1,6 @@
 #include "fake_trader_api.h"
 
+#include <stdexcept>
 #include <type_traits>
 
 namespace dztrader::ctp::test {
@@ -32,12 +33,30 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField*, int) { return 0; }
+int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthenticateField,
+                                   int nRequestID) {
+    if (pReqAuthenticateField != nullptr) {
+        backend_.authenticate_requests.push_back(
+            FakeAuthenticateRequest{*pReqAuthenticateField, nRequestID});
+    }
+    return backend_.authenticate_return_code;
+}
 
-int FakeTraderApi::ReqUserLogin(CThostFtdcReqUserLoginField*, int) { return 0; }
+int FakeTraderApi::ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) {
+    if (pReqUserLoginField != nullptr) {
+        backend_.user_login_requests.push_back(
+            FakeUserLoginRequest{*pReqUserLoginField, nRequestID});
+    }
+    return backend_.login_return_code;
+}
 
-int FakeTraderApi::ReqSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField*, int) {
-    return 0;
+int FakeTraderApi::ReqSettlementInfoConfirm(
+    CThostFtdcSettlementInfoConfirmField* pSettlementInfoConfirm, int nRequestID) {
+    if (pSettlementInfoConfirm != nullptr) {
+        backend_.settlement_confirm_requests.push_back(
+            FakeSettlementConfirmRequest{*pSettlementInfoConfirm, nRequestID});
+    }
+    return backend_.settlement_confirm_return_code;
 }
 
 // 按 ADR 0085 决策 3，后端只做请求捕获与返回码配置，不自动泵响应：常规用例经公开的
@@ -50,9 +69,26 @@ int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField* pQryInstrument
     return backend_.instrument_query_return_code;
 }
 
-int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField*, int) { return 0; }
+int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField* pQrySettlementInfo,
+                                        int nRequestID) {
+    if (pQrySettlementInfo != nullptr) {
+        backend_.settlement_info_query_requests.push_back(
+            FakeSettlementInfoQueryRequest{*pQrySettlementInfo, nRequestID});
+        if (backend_.settlement_info_query_throw) {
+            throw std::runtime_error("fake settlement query send failed");
+        }
+    }
+    return backend_.settlement_info_query_return_code;
+}
 
-int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField*, int) { return 0; }
+int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField* pQryTradingAccount,
+                                        int nRequestID) {
+    if (pQryTradingAccount != nullptr) {
+        backend_.trading_account_query_requests.push_back(
+            FakeTradingAccountQueryRequest{*pQryTradingAccount, nRequestID});
+    }
+    return backend_.trading_account_query_return_code;
+}
 
 int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQryInvestorPosition,
                                           int nRequestID) {

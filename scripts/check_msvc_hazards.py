@@ -442,21 +442,42 @@ def check_ctp_api_dll_next_to_tests(path, text):
     The copy must go through `dz_add_test(POST_BUILD_COMMAND ...)`: a later
     `add_custom_command` on the same target runs *after* gtest discovery, which is too late.
 
-    Scope note: this is a **category** guard, not per-target analysis. It requires that the
-    file which links `dztd_ctp_api` into test targets has arranged a copy to DZ_TESTS_DIR;
-    header-only users of the CTP headers (no import table entry) do not need it, and the
-    check deliberately does not try to tell them apart.
+    Scope note (#908): since the three AccountSession test targets moved to the fake CTP
+    library (ADR 0085), the CTP module's test targets no longer link real `dztd_ctp_api`
+    and no DLL copy is required while that holds. R6 therefore requires the copy only when
+    at least one **test** target (`*_test` or a foreach-expanded `*${testname}*` target)
+    actually links `dztd_ctp_api`; production targets (`dztd_ctp` / `dz_live_cli`) are not
+    run by gtest discovery and do not need the DLL next to test exes. Header-only users of
+    the CTP headers (no import table entry) never trigger it.
     """
     if path.replace("\\", "/") != CTP_CMAKE:
         return []
-    if "dztd_ctp_api" not in text:
+    if not _test_target_links_ctp_api(text):
         return []
     if 'copy_if_different "${CTP_TD_DLL}" "${DZ_TESTS_DIR}"' in text:
         return []
     return [(1,
-             "R6: %s links dztd_ctp_api into test targets but never copies the CTP DLL "
+             "R6: %s links dztd_ctp_api into a test target but never copies the CTP DLL "
              "next to the test exe. Windows loads it at gtest discovery and fails the build "
              "with 0xc0000135; copy it via dz_add_test(POST_BUILD_COMMAND ...)" % CTP_CMAKE)]
+
+
+def _test_target_links_ctp_api(text):
+    """True when a test target `target_link_libraries(...)` call names `dztd_ctp_api`."""
+    clean = _strip_cmake_comments(text)
+    for match in re.finditer(r"target_link_libraries\s*\(", clean, re.IGNORECASE):
+        open_paren = clean.find("(", match.start())
+        end, body = _balanced_span(clean, open_paren)
+        if end < 0:
+            continue
+        tokens = [tok.strip('"') for tok in body.split()]
+        if not tokens:
+            continue
+        target = tokens[0]
+        is_test_target = target.endswith("_test") or "${testname}" in target
+        if is_test_target and "dztd_ctp_api" in tokens[1:]:
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------

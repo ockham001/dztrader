@@ -4,14 +4,15 @@
 ## 为什么需要
 
 ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库」（`dztd_ctp_fake`，
-实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单（#906）与报单校验
-（#907）测试目标改链它、不再链真实 `thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。
+实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单（#906）、报单校验
+（#907）与生命周期（#908）三个 AccountSession 测试目标改链它、不再链真实
+`thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。
 如果某个目标同时链了真实 CTP 运行库与假 CTP 库（例如切换目标时忘了删旧链路、或公共
 `target_link_libraries` 分支里两边都留着），链接器会静默选中一方：
 
 - 符号重复时不一定报错（静态库对象按需拉取），测试可能实际跑在真实库路径上或反过来；
 - Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已随 #906 撤单、#907
-  报单校验迁移移除；生命周期目标待 #908）。
+  报单校验、#908 生命周期三个目标迁移而移除）。
 
 所以「同一目标不得混链」必须是机械检查，不靠人眼读 CMake。本脚本静态解析仓库内
 所有 `CMakeLists.txt` / `*.cmake` 的 `target_link_libraries(...)`，计算每个目标
@@ -473,9 +474,34 @@ add_executable(bad_mid test.cpp)
 target_link_libraries(bad_mid PRIVATE mid_real mid_fake)
 """,
         }, 1),
+        ("three account session test targets on fake", {
+            "CMakeLists.txt": """
+add_library(dztd_ctp_api INTERFACE)
+target_link_libraries(dztd_ctp_api INTERFACE "-l:thosttraderapi_se.so")
+add_library(dztd_ctp_fake STATIC fake.cpp)
+add_executable(dztd_ctp_td_cancel_order_test test.cpp)
+target_link_libraries(dztd_ctp_td_cancel_order_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_place_order_validation_test test.cpp)
+target_link_libraries(dztd_ctp_td_place_order_validation_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)
+target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp main.cpp)
+target_link_libraries(dztd_ctp PRIVATE dztd_ctp_api)
+""",
+        }, 0),
+        ("lifecycle target mixed real and fake", {
+            "CMakeLists.txt": """
+add_library(dztd_ctp_api INTERFACE)
+add_library(dztd_ctp_fake STATIC fake.cpp)
+add_executable(dztd_ctp_td_position_lifecycle_test test.cpp)
+target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE dztd_ctp_fake dztd_ctp_api)
+""",
+        }, 1),
     ]
     expected_stderr_markers = {
         "two intermediates transitive": ("CMakeLists.txt:", "bad_mid"),
+        "lifecycle target mixed real and fake": (
+            "CMakeLists.txt:", "dztd_ctp_td_position_lifecycle_test"),
     }
 
     failures: list[str] = []

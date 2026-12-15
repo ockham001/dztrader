@@ -317,20 +317,10 @@ file(GLOB TD_CTP_TESTS CONFIGURE_DEPENDS
 )
 foreach(testfile ${TD_CTP_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
-    # 直接链接真实 CTP 运行库的测试目标（td_position_lifecycle_test 构造真 AccountSession，
-    # TdSpi 继承 CThostFtdcTraderSpi、account_session 调 CreateFtdcTraderApi）在 Windows 上
-    # 会让 .exe 的导入表引用 thosttraderapi_se.dll。**必须在测试发现之前**把 DLL 放到 exe
-    # 旁边，否则 gtest_discover_tests 执行 exe 时报 STATUS_DLL_NOT_FOUND (0xc0000135)，表现为
-    # 构建阶段就失败（Linux 看不到：.so 走 rpath/按目录查找）。#906 撤单目标与 #907 报单校验
-    # 目标已迁假 CTP 库（ADR 0085），导入表不含真实库，不再需要拷贝 DLL。
-    # 走 dz_add_test 的 POST_BUILD_COMMAND —— 见 cmake/DzTest.cmake 的注释：宏调用之后再写
-    # add_custom_command 会排在 gtest_discover_tests 之后，等于没修。
-    set(_ctp_test_extra_args "")
-    if(testname STREQUAL "td_position_lifecycle_test" AND WIN32)
-        set(_ctp_test_extra_args
-            POST_BUILD_COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CTP_TD_DLL}" "${DZ_TESTS_DIR}"
-            POST_BUILD_COMMENT "Copying CTP TD DLL next to ${testname}.exe")
-    endif()
+    # 三个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
+    # #907 / td_position_lifecycle_test #908）均已改链假 CTP 库（ADR 0085）：导入表不含
+    # thosttraderapi_se.dll，Windows 上不再需要在测试发现之前把真实 CTP DLL 拷到 exe 旁边
+    # （否则 gtest_discover_tests 会报 STATUS_DLL_NOT_FOUND 0xc0000135）。
     dz_add_test(dztd_ctp_${testname}
         SOURCES
             ${testfile}
@@ -342,7 +332,7 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_compliance_stats.cpp
             common/trading_calendar.cpp
         LABELS fast
-        ${_ctp_test_extra_args})
+    )
     target_include_directories(dztd_ctp_${testname} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(dztd_ctp_${testname} PRIVATE
         dzcore dztest_support GTest::gtest
@@ -454,9 +444,8 @@ foreach(testfile ${TD_CTP_TESTS})
     endif()
     # td_position_lifecycle_test / td_place_order_validation_test 需要**真实的 AccountSession**：
     # 持仓快照生命周期的决策点在 on_rsp_qry_investor_position → apply_position_query 里，
-    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()）；生命周期目标仍只喂查询
-    # 响应分支，登录链本身由 td_login_finalize_test 覆盖（真实 open()/disconnect() 链路由
-    # 后续装配测试覆盖）。
+    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()）；生命周期目标（#908）
+    # 经 TestHarness 构造工厂注入假 CTP 库并由测试后端记录构造出的握手/查询请求。
     # td_cancel_order_test 同理：撤单请求构造与登录日装载重建的判据都在 AccountSession 内
     # （#553）；#906 起该目标经构造工厂注入假 CTP 库并由测试后端记录真正构造出的请求，
     # 常规用例不调 open()，仅工厂缝用例验证 open() 经工厂创建 API（假 API 路径，不连柜台）。
@@ -478,8 +467,8 @@ endforeach()
 # ============================================================
 # td 测试目标的 CTP 链接面（按字面目标名显式声明，#906 / ADR 0085）
 # - 只用到厂商头结构体定义的目标 → dztd_ctp_headers（不链任何运行库）；
-# - 撤单测试目标（#906 首个试点）与报单校验目标（#907）→ 假 CTP 库 dztd_ctp_fake（不链真实库）；
-# - 生命周期目标在 #908 迁移前继续链真实库 dztd_ctp_api；
+# - 撤单（#906 首个试点）、报单校验（#907）与生命周期（#908）三个 AccountSession 测试目标
+#   → 假 CTP 库 dztd_ctp_fake（不链真实库）；
 # - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
 # 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
 # ============================================================
@@ -490,7 +479,7 @@ target_link_libraries(dztd_ctp_td_order_plan_test PRIVATE dztd_ctp_headers)
 target_link_libraries(dztd_ctp_td_fake_ctp_lib_test PRIVATE dztd_ctp_fake)
 # dzmarketstore：夹具用 master 的建库门面造 market.db（#643 起会话持两个写入者）
 target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE
-    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_api)
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 target_link_libraries(dztd_ctp_td_place_order_validation_test PRIVATE
     dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 target_link_libraries(dztd_ctp_td_cancel_order_test PRIVATE
