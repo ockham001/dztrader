@@ -216,13 +216,7 @@ void AccountSession::reset_unknown_exchange_stats() noexcept {
 }
 
 // === 运行期资金刷新（ADR 0055 / #458） ===
-void AccountSession::set_query_send_hook(QuerySendFn hook) { query_send_hook_ = std::move(hook); }
-
 void AccountSession::set_query_clock(QueryClockFn clock) { query_clock_ = std::move(clock); }
-
-void AccountSession::set_settlement_send_hook(SettlementSendFn hook) {
-    settlement_send_hook_ = std::move(hook);
-}
 
 void AccountSession::request_settlement_confirm_for_test() { req_settlement_confirm(); }
 
@@ -404,9 +398,7 @@ void AccountSession::send_runtime_trading_account(QueryKind kind, QueryPacer::Ti
     CThostFtdcQryTradingAccountField qry{};
     const int request_id = ++request_id_;
     int ret = 0;
-    if (query_send_hook_) {
-        ret = query_send_hook_(qry, request_id);
-    } else if (api_ != nullptr) {
+    if (api_ != nullptr) {
         ret = api_->ReqQryTradingAccount(&qry, request_id);
     } else {
         ret = -1;
@@ -447,11 +439,6 @@ void AccountSession::set_settlement_confirm_timeout_for_test(std::chrono::second
     settlement_confirm_timeout_ = timeout;
 }
 
-// === 合约查询发送钩子 (#488) ===
-void AccountSession::set_instrument_send_hook(InstrumentSendFn hook) {
-    instrument_send_hook_ = std::move(hook);
-}
-
 void AccountSession::request_instrument_query_for_test() { req_qry_instrument(); }
 
 const InstrumentBrief* AccountSession::instrument_brief_for_test(
@@ -462,15 +449,6 @@ const InstrumentBrief* AccountSession::instrument_brief_for_test(
 
 std::pair<size_t, size_t> AccountSession::instrument_table_bucket_counts_for_test() const noexcept {
     return {instrument_exchange_map_.bucket_count(), holdings_.bucket_count()};
-}
-
-void AccountSession::set_trading_account_send_hook(TradingAccountSendFn hook) {
-    trading_account_send_hook_ = std::move(hook);
-}
-
-// === 持仓查询发送钩子 (#582) ===
-void AccountSession::set_position_query_send_hook(PositionQuerySendFn hook) {
-    position_query_send_hook_ = std::move(hook);
 }
 
 void AccountSession::set_instruments_load_timeout_for_test(std::chrono::seconds timeout) {
@@ -2278,10 +2256,7 @@ void AccountSession::req_authenticate() {
     fill_account_id(f.UserID, sizeof(f.UserID), account_id_);
     copy_string(f.AppID, app_id_.c_str(), true);
     copy_string(f.AuthCode, auth_code_.c_str(), true);
-    // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_settlement_send_hook 同形态 ——
-    // 没有它, 两条认证失败出口只能靠读代码确认 (docs/unit-test-standard.md §1.1).
-    int ret = auth_send_hook_ ? auth_send_hook_(f, ++request_id_)
-                              : api_->ReqAuthenticate(&f, ++request_id_);
+    int ret = api_->ReqAuthenticate(&f, ++request_id_);
     if (ret != 0) {
         SPDLOG_ERROR("td req authenticate failed | account={} ret={}", account_id_, ret);
         return;
@@ -2305,10 +2280,6 @@ void AccountSession::on_auth_timeout() {
     // 同一 last_error 写入、同一条通知出口, 只靠 code 区分。
     notify_auth_failed(TdFailureCode::AuthTimeout, "10 秒内未收到柜台的认证响应");
 }
-
-void AccountSession::set_auth_send_hook(AuthSendFn hook) { auth_send_hook_ = std::move(hook); }
-
-void AccountSession::set_login_send_hook(LoginSendFn hook) { login_send_hook_ = std::move(hook); }
 
 void AccountSession::request_login_for_test() { req_login(); }
 
@@ -2437,10 +2408,7 @@ void AccountSession::req_login() {
     copy_string(f.BrokerID, broker_id_.c_str(), true);
     fill_account_id(f.UserID, sizeof(f.UserID), account_id_);
     copy_string(f.Password, password_.c_str(), true);
-    // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_auth_send_hook 同形态 ——
-    // 没有它, 登录段的五条失败出口只能靠读代码确认 (docs/unit-test-standard.md §1.1).
-    int ret = login_send_hook_ ? login_send_hook_(f, ++request_id_)
-                               : api_->ReqUserLogin(&f, ++request_id_);
+    int ret = api_->ReqUserLogin(&f, ++request_id_);
     if (ret != 0) {
         // #495: 发送被拒也是登录段的一种失败 —— 此前只记日志后 return, 状态停在
         // Authenticated(4)/Connected(2)、定时器未武装, 账户静默卡在链上, 而前端清 pending
@@ -2497,7 +2465,7 @@ void AccountSession::req_settlement_confirm() {
 void AccountSession::send_settlement_confirm_request() {
     // #488 看门狗: 柜台不回 OnRspSettlementInfoConfirm 时状态机会停在 Confirming (7/10)。
     // 时长依据见 kSettlementConfirmTimeout (实测该响应 13.5s / 4.3s, 留 4.4 倍余量)。
-    // **排在发送之前**: 发送本身也可能抛 (注入钩子 / SDK), 那一刻状态已是 Confirming,
+    // **排在发送之前**: 发送本身也可能抛 (SDK), 那一刻状态已是 Confirming,
     // 若不先武装看门狗就会留下「无定时器、无回调」的永久 Confirming —— 正是本票要消灭的形态。
     // #790: 每次尝试各武装一条; 调用方保证先取消上一条已消费的定时器。
     uint64_t gen = generation_;
@@ -2519,12 +2487,8 @@ void AccountSession::send_settlement_confirm_request() {
     copy_string(f.BrokerID, broker_id_.c_str(), true);
     fill_account_id(f.InvestorID, sizeof(f.InvestorID), account_id_);
     ++settlement_confirm_attempts_;
-    // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_query_send_hook 同形态 ——
-    // 没有它, 本函数的看门狗排定与 ret != 0 失败出口只能靠读代码确认 (失效测试形态)。
     settlement_confirm_request_id_ = ++request_id_;
-    int ret = settlement_send_hook_
-                  ? settlement_send_hook_(f, settlement_confirm_request_id_)
-                  : api_->ReqSettlementInfoConfirm(&f, settlement_confirm_request_id_);
+    int ret = api_->ReqSettlementInfoConfirm(&f, settlement_confirm_request_id_);
     if (ret != 0) {
         SPDLOG_ERROR("td req settlement confirm failed | account={} attempt={} ret={}", account_id_,
                      settlement_confirm_attempts_, ret);
@@ -2598,9 +2562,7 @@ void AccountSession::req_qry_instrument() {
     CThostFtdcQryInstrumentField qry{};
     // InstrumentID 留空: 查询所有合约
     instrument_query_request_id_ = ++request_id_;
-    // 测试注入的发送钩子优先 (空 = 真实 api_); 与 set_settlement_send_hook 同形态。
-    int ret = instrument_send_hook_ ? instrument_send_hook_(qry, instrument_query_request_id_)
-                                    : api_->ReqQryInstrument(&qry, instrument_query_request_id_);
+    int ret = api_->ReqQryInstrument(&qry, instrument_query_request_id_);
     if (ret != 0) {
         note_query_done();
         instrument_query_request_id_ = 0;
@@ -2637,10 +2599,6 @@ void AccountSession::req_qry_instrument() {
 }
 
 // === 登录收尾：结算单查询 (#739, 契约 td-status §2.2 / td-data-sync §4) ===
-void AccountSession::set_settlement_info_send_hook(SettlementInfoSendFn hook) {
-    settlement_info_send_hook_ = std::move(hook);
-}
-
 void AccountSession::set_settlement_query_timeout_for_test(std::chrono::seconds timeout) {
     settlement_query_timeout_ = timeout;
 }
@@ -2668,9 +2626,8 @@ void AccountSession::req_qry_settlement_info() {
             "settlement")) {
         return;
     }
-    // 测试注入的发送钩子优先（空 = 走 api_）; 与其它查询同形态 —— 没有它,
-    // 「发送被拒 / OnRspError / 超时」三条失败出口在测试里不可达。
-    if (api_ == nullptr && !settlement_info_send_hook_) {
+    // 交易接口缺失 = 环境异常：按非致命失败收口（结算单查询失败不影响登录）。
+    if (api_ == nullptr) {
         on_settlement_query_failed("api_not_available");
         return;
     }
@@ -2686,9 +2643,7 @@ void AccountSession::req_qry_settlement_info() {
     settlement_id_ = 0;
     settlement_sequence_no_ = 0;
     query_gen_ = generation_;
-    int ret = settlement_info_send_hook_
-                  ? settlement_info_send_hook_(qry, settlement_query_request_id_)
-                  : api_->ReqQrySettlementInfo(&qry, settlement_query_request_id_);
+    int ret = api_->ReqQrySettlementInfo(&qry, settlement_query_request_id_);
     if (ret != 0) {
         settlement_query_request_id_ = 0;
         if (ret == -3 && settlement_query_retries_ < kSettlementQueryMaxFlowControlRetries) {
@@ -2812,18 +2767,15 @@ void AccountSession::req_qry_investor_position_once() {
     position_query_error_id_ = 0;
     position_query_error_message_.clear();
     position_query_in_flight_ = true;
-    // 测试钩子优先（空 = 走 `api_`）：与其余发送钩子同形态。判据是「api_ 缺失且无钩子」
-    // 才算环境异常——只有钩子时这条链在无柜台环境可完整驱动（#582 的重连用例需要它）。
-    if (api_ == nullptr && !position_query_send_hook_) {
+    // 交易接口缺失 = 环境异常（登录链必有 api_）。
+    if (api_ == nullptr) {
         on_position_query_attempt_failed(TdFailureCode::PositionRejected, "交易接口未就绪",
                                          "trader api is null");
         return;
     }
     CThostFtdcQryInvestorPositionField qry{};
     position_query_request_id_ = ++request_id_;
-    int ret = position_query_send_hook_
-                  ? position_query_send_hook_(qry, position_query_request_id_)
-                  : api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
+    int ret = api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
         on_position_query_attempt_failed(TdFailureCode::PositionRejected,
@@ -2937,9 +2889,8 @@ void AccountSession::cancel_position_query_timeout_timer() {
 
 void AccountSession::req_qry_trading_account() {
     // Task 6 (spec §4.2 登录收尾): 持仓完成后发起资金查询 (CTP 流控串行).
-    // 测试钩子优先（空 = 生产路径）：钩子非空时允许在没有真实 CTP API 的夹具里驱动
-    // 「发送成功 / 流控重试」两条路径（否则只有 api_ 非空的真机才能到）。
-    if (api_ == nullptr && !trading_account_send_hook_) {
+    // 交易接口缺失 = 环境异常：按失败降级（资金查询失败不阻塞 Ready）。
+    if (api_ == nullptr) {
         cancel_account_query_watchdog();
         finalizer_.on_account_failed();
         finalize_login();
@@ -2960,9 +2911,7 @@ void AccountSession::req_qry_trading_account() {
     query_gen_ = generation_;
     CThostFtdcQryTradingAccountField qry{};
     account_query_request_id_ = ++request_id_;
-    int ret = trading_account_send_hook_
-                  ? trading_account_send_hook_(qry, account_query_request_id_)
-                  : api_->ReqQryTradingAccount(&qry, account_query_request_id_);
+    int ret = api_->ReqQryTradingAccount(&qry, account_query_request_id_);
     if (ret != 0) {
         note_query_done();
         account_query_request_id_ = 0;

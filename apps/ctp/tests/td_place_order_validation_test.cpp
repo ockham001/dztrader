@@ -714,9 +714,9 @@ TEST_F(TdPlaceOrderValidationTest, UnknownOrderStatusKeepsOrderActiveAndFrozen) 
 // ============================================================================
 // 登录失败通知的边界 (#407): 状态机不在 LoggingIn 时不推送
 //
-// 为什么放在本目标: 这里是全仓唯一「真 AccountSession + 已注入 notify 回调」的夹具;
-// 登录成功路径要连柜台 (api_ 为 null 会崩), 但本用例只走 on_rsp_user_login 的拒登分支
-// —— 它只访问 cancel_login_timer 与状态机, 不碰 api_, 因此不需要任何生产代码改测试接缝.
+// 为什么放在本目标: 本夹具是真 AccountSession + 已注入 notify 回调（会话经 TestHarness
+// 构造工厂注入假 CTP 库）；本用例只走 on_rsp_user_login 的拒登分支 —— 它只访问
+// cancel_login_timer 与状态机, 不碰 api_.
 // ============================================================================
 
 TEST_F(TdPlaceOrderValidationTest, LoginFailureOutsideLoggingInPushesNoNotification) {

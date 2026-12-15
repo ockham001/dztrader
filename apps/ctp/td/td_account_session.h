@@ -330,23 +330,12 @@ public:
     void set_query_min_interval(std::chrono::milliseconds interval);
 
     // === 运行期资金刷新（ADR 0055 / #458） ===
-    /// 运行期资金查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryTradingAccount` 返回码。
-    using QuerySendFn = std::function<int(CThostFtdcQryTradingAccountField&, int)>;
-    void set_query_send_hook(QuerySendFn hook);
     /// 查询时钟（测试注入；空 = `steady_clock`）。确定性用例用它消除 sleep。
     using QueryClockFn = std::function<QueryPacer::TimePoint()>;
     void set_query_clock(QueryClockFn clock);
-    /// 结算单确认发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqSettlementInfoConfirm` 返回码。
-    ///
-    /// 为什么需要（#488）：`req_settlement_confirm()` 直接解引用 `api_`，而 `api_` 只能由
-    /// `open()` 创建真实 `CThostFtdcTraderApi`（需连柜台）。没有这个钩子，看门狗排定与
-    /// `ret != 0` 失败出口两条路径只能靠「读代码」确认，属 `docs/unit-test-standard.md` §1.1
-    /// 判定的失效测试形态。与 `set_query_send_hook` 同一形态。
-    using SettlementSendFn = std::function<int(CThostFtdcSettlementInfoConfirmField&, int)>;
-    void set_settlement_send_hook(SettlementSendFn hook);
     /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（会话须先在 `LoggedIn`）。
-    /// 与 `set_settlement_send_hook` 配套 —— 用它才能在真会话上验「看门狗被排定」与
-    /// 「发送被拒时停在失败态 + 弹窗」。
+    /// 用它才能在真会话上验「看门狗被排定」与「发送被拒时停在失败态 + 弹窗」；
+    /// 发送请求由假 CTP 库记录在 `FakeCtpBackend::settlement_confirm_requests`。
     void request_settlement_confirm_for_test();
     /// 测试夹具专用：从 Idle 重放生产登录链的状态迁移，停在 target（生产由 CTP 回调驱动）。
     /// 覆盖登录链各段（`Connected` / `Authenticating` / `Authenticated` / 认证后各段直到
@@ -369,12 +358,6 @@ public:
     /// `timer_queue_.tick()` 即触发——否则只能验证「定时器排上了」，而排上的回调是空壳
     /// 也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_settlement_confirm_timeout_for_test(std::chrono::seconds timeout);
-    /// 认证发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqAuthenticate` 返回码。
-    /// 与 `set_settlement_send_hook` 同形态：`req_authenticate()` 直接解引用 `api_`，而
-    /// `api_` 只能由 `open()` 创建真实 `CThostFtdcTraderApi`（需连柜台）。没有它，
-    /// 「认证被拒 / 10 s 超时两条失败出口都写 last_error 并推通知」只能靠读代码确认。
-    using AuthSendFn = std::function<int(CThostFtdcReqAuthenticateField&, int)>;
-    void set_auth_send_hook(AuthSendFn hook);
     /// 测试夹具专用：驱动生产 `req_authenticate()`（会话须已在 `Connected`）。
     /// 与 `request_settlement_confirm_for_test` 配套：它才会**武装认证超时定时器**。
     void request_authenticate_for_test();
@@ -386,13 +369,6 @@ public:
     /// 用 `0` 武装后 `timer_queue_.tick()` 即触发，否则只能验证「定时器排上了」，而排上的
     /// lambda 是空壳也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_auth_timeout_for_test(std::chrono::seconds timeout);
-    /// 登录发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqUserLogin` 返回码。
-    /// 与 `set_auth_send_hook` 同形态：`req_login()` 直接解引用 `api_`，而 `api_` 只能由
-    /// `open()` 创建真实 `CThostFtdcTraderApi`（需连柜台）。没有它，登录段的五条失败出口
-    /// （柜台拒绝 / 10 秒超时 / 交易日无效 / 基准装载失败 / 发送被拒）在真会话上无法驱动；
-    /// 发送被拒这条更依赖它 —— 它本身就是「发送返回非 0」。
-    using LoginSendFn = std::function<int(CThostFtdcReqUserLoginField&, int)>;
-    void set_login_send_hook(LoginSendFn hook);
     /// 测试夹具专用：驱动生产 `req_login()`（会话须已在 `Connected` / `Authenticated`）。
     /// 它才会**武装登录超时定时器**。
     void request_login_for_test();
@@ -428,19 +404,9 @@ public:
     /// 事件之后调用）。本夹具不跑 `TdApi::run`，因此「同一父单多 leg 变化只推一帧」必须显式
     /// 走到这个轮末收口点——否则读到的是「一帧都没有」，断言退化成空转。
     void flush_pending_order_reports_for_test() { flush_pending_order_reports(); }
-    /// 合约查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInstrument` 返回码。
-    /// 与 `set_settlement_send_hook` 同形态，让「发送被拒」与 `on_rsp_error` 两条失败出口
-    /// 在真会话上可驱动（否则只有 `api_` 非空的真机路径能到，测试无法证伪）。
-    using InstrumentSendFn = std::function<int(CThostFtdcQryInstrumentField&, int)>;
-    void set_instrument_send_hook(InstrumentSendFn hook);
     /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
     void request_instrument_query_for_test();
 
-    /// 结算单查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQrySettlementInfo` 返回码。
-    /// 与 `set_instrument_send_hook` 同形：没有它，「发送被拒 / OnRspError / 超时」三条失败
-    /// 出口在测试里不可达，只能靠读代码确认（docs/unit-test-standard.md §1.1）。
-    using SettlementInfoSendFn = std::function<int(CThostFtdcQrySettlementInfoField&, int)>;
-    void set_settlement_info_send_hook(SettlementInfoSendFn hook);
     /// 测试夹具专用：驱动生产结算单查询（会话须在 `QueryingSettlement`）。
     void request_settlement_query_for_test();
     /// 测试夹具专用：缩短结算单查询看门狗（生产 = kSettlementQueryTimeout）。
@@ -574,26 +540,9 @@ public:
     /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测，
     /// 而不是只验「定时器排上了」（排上的 lambda 是空壳也会绿）。
     void set_instruments_load_timeout_for_test(std::chrono::seconds timeout);
-    /// 资金查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryTradingAccount` 返回码。
-    ///
-    /// 与 `set_instrument_send_hook` 同形态：资金查询由持仓成功后在链上发起，
-    /// 没有钩子时测试夹具走不到「发送成功 / 流控重试」路径，只能验 `api_ == nullptr`
-    /// 那条失败出口——`-3` 流控重试与看门狗武装因此无法被证伪（#508）。
-    using TradingAccountSendFn = std::function<int(CThostFtdcQryTradingAccountField&, int)>;
-    void set_trading_account_send_hook(TradingAccountSendFn hook);
     /// 测试夹具专用：缩短资金查询看门狗时长（默认 5 分钟）。
     /// 与 `set_instruments_load_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
     void set_trading_account_query_timeout_for_test(std::chrono::seconds timeout);
-    /// 持仓查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInvestorPosition` 返回码。
-    ///
-    /// 为什么需要（#582）：本票的 AC「断线重连后冻结仍在」要求把会话摆到「已发单、未回报 →
-    /// 断线 → 重连 → `apply_position_query`」。`req_qry_investor_position_once()` 直接解引用
-    /// `api_`，而 `api_` 只能由 `open()` 创建（需连柜台）；没有本钩子，那条链路在无柜台环境
-    /// 走不到 `apply_position_query`，`rebuild_active_orders` 的重连面就无法证伪（而在
-    /// `apply_order` 上再跑一遍同会话断言是恒真的——`position_rebuild_consumed_` 门会挡住）。
-    /// 与其余七个发送钩子完全同形态。
-    using PositionQuerySendFn = std::function<int(CThostFtdcQryInvestorPositionField&, int)>;
-    void set_position_query_send_hook(PositionQuerySendFn hook);
     /// 测试夹具专用：把一条 leg 的撤单定位上下文登记进 `order_ref_map_`（可多次调用以模拟
     /// 多 leg 父单 —— 每次登记一条 leg，互不覆盖）。
     ///
@@ -1417,16 +1366,8 @@ private:
     QueryPacer::TimePoint query_lane_timer_deadline_{};
     /// 运行期失败通知上次发出时刻（单调秒；-1 = 尚未发过）。
     int64_t runtime_failure_notify_last_s_ = -1;
-    /// 测试注入（空 = 生产实现）。
-    QuerySendFn query_send_hook_;
+    /// 测试注入的查询时钟（空 = 生产 `steady_clock`）。
     QueryClockFn query_clock_;
-    SettlementSendFn settlement_send_hook_;
-    InstrumentSendFn instrument_send_hook_;
-    TradingAccountSendFn trading_account_send_hook_;
-    AuthSendFn auth_send_hook_;
-    LoginSendFn login_send_hook_;
-    PositionQuerySendFn position_query_send_hook_;
-    SettlementInfoSendFn settlement_info_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。

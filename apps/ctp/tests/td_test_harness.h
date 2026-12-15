@@ -43,6 +43,10 @@ private:
 };
 
 /// 测试夹具：会话 + 假 CTP API / 测试后端 + 虚拟时钟的最小装配。
+///
+/// 多会话隔离：每个 `TestHarness` 实例持有独立的 `FakeCtpBackend` 与 `VirtualClock`
+/// （成员，非静态），实例之间不共享状态；`clock()` 返回构造期已接到 `set_query_clock`
+/// 的同一虚拟时钟。
 class TestHarness {
 public:
     /// 与 `AccountSession` 同参（无工厂）；构造期经工厂注入假 API，会话建立后接上虚拟时钟。
@@ -81,6 +85,10 @@ public:
     [[nodiscard]] AccountSession& session() noexcept { return *session_; }
     [[nodiscard]] FakeCtpBackend& backend() noexcept { return backend_; }
     [[nodiscard]] const FakeCtpBackend& backend() const noexcept { return backend_; }
+    [[nodiscard]] VirtualClock& clock() noexcept { return clock_; }
+    [[nodiscard]] const VirtualClock& clock() const noexcept { return clock_; }
+    /// 便捷推进虚拟时钟（毫秒）。
+    void advance_clock(std::chrono::milliseconds delta) noexcept { clock_.advance(delta); }
     /// 构造工厂创建的假 API 指针；仅在会话 `api_` 存活期间有效（`disconnect()` / 会话析构
     /// 调 `Release()` 后悬垂，不得解引用）。
     [[nodiscard]] FakeTraderApi* fake_api() noexcept { return fake_api_; }
