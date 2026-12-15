@@ -69,7 +69,8 @@ enum class PlanError : std::uint8_t {
     /// 数字会进日志的 `reason=` 与测试断言）。**不要**再拿它表达任何可达情形——
     /// 新增产品类型时在 `check_auto_product_class` 里给它一条自己的原因。
     UnsupportedInstrument = 3,
-    /// 请求本身的枚举不可规划（开平 / 方向不是合法枚举，或手数 <= 0）—— **绝不兜底成任何默认值**。
+    /// 请求本身不可规划（开平 / 方向不是合法枚举，或手数 <= 0）—— 入口统一拒单，显式开平
+    /// 与 AUTO 全部路径都覆盖，且 **绝不兜底成任何默认值**。
     UnsupportedRequest = 4,
     /// 组合/套利合约（`DZ_PRODUCT_SPREAD`）：不参与持仓统计（ADR 0049 决策 6），可用量恒为 0，
     /// AUTO 会得出「全部开仓」的错误结论；且套利指令的开平标志是两位格式，与单腿语义不同。
@@ -206,6 +207,10 @@ struct OrderPlanContext {
 /// @param rules   该合约的下单规则（见 `OrderPlanRules`）。
 /// @param ctx     该合约的静态能力（见 `OrderPlanContext`）。**显式开平标志不读它**——
 ///   显式标志是柜台权威语义，本地不改写（ADR 0069 决策 12）。
+///
+/// 入口先校验方向与手数（`volume <= 0` → `UnsupportedRequest`），覆盖显式开平与 AUTO
+/// 全部路径；两者不合法时 `leg_count == 0`、不写入任何 leg。
+///
 /// @return 失败时 `plan_error != None` 且 `leg_count == 0`；成功时 `plan_error == None` 且
 ///   `leg_count >= 1`（AUTO 最多 3 个）。
 [[nodiscard]] OrderPlan plan_order(const DzOrderReq& req,

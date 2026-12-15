@@ -57,6 +57,7 @@ std::string ReportFilter::leg_key(int64_t order_id, const std::string& order_ref
     const std::string normalized = normalize_order_ref(order_ref);
     if (normalized.empty()) {
         // 空 order_ref：没有 leg 身份，退化为父单粒度（能表达的最细粒度，不凭空造键）。
+        // `accept_leg_report` 建空 ref 槽时登记该键，使空 ref 回报能参与去重。
         return std::string(kParentKeyPrefix) + std::to_string(order_id);
     }
     // **leg 键必须带父单 id**：CTP 只要求 `OrderRef` 在**一个会话内**唯一，而 `order_id` 是
@@ -149,9 +150,10 @@ void ReportFilter::add_leg_slot(ParentEntry& parent,
     LegSlot slot;
     slot.order_ref = normalize_order_ref(order_ref);
     if (slot.order_ref.empty()) {
-        // 无 OrderRef = 没有 leg 身份：建槽只会造出撤不掉、去重命不中的幽灵 leg。
-        // 单值路径旧行为本就不建槽；数组里出现空 ref 属损坏数据，统一跳过比造幽灵槽安全
-        // （三条装载路径因此口径一致）。
+        // 装载路径对空 ref 保持既有口径：不建槽、不登记 `p:<order_id>` 去重键（装载基准里
+        // 空 ref 的重放仍走 kForward）。实时回报路径的空 ref 槽由 `accept_leg_report` 建在
+        // 当前进程内并参与去重；装载不重建该退化槽，避免重启后多出撤不掉（`active_leg_refs`
+        // 跳过空 ref）的幽灵 leg。三条装载路径因此口径一致。
         return;
     }
     slot.position_effect = position_effect;
@@ -201,17 +203,40 @@ const ReportFilter::LegSlot* ReportFilter::find_leg_slot(const ParentEntry& pare
 }
 
 void ReportFilter::seed_parent(const OrderRecord& parent) {
+    const bool is_new_parent = parents_.find(parent.base.order_id) == parents_.end();
     ParentEntry& entry = upsert_parent(parent.base.order_id);
-    // 只覆盖骨架里与聚合无关的字段：status/volume_traded/avg_price/seq/update_time 由本类维护，
-    // 直接整行覆盖会把已经聚合出来的进度清掉（重连重发同一父单时会踩）。
-    const DzOrderStatus kept_status =
-        entry.legs.empty() ? parent.base.status : entry.row.base.status;
-    const DzVolume kept_traded = entry.legs.empty() ? 0 : entry.row.base.volume_traded;
+    if (is_new_parent) {
+        // 新父单：骨架取 seed，聚合列从零开始（后续 `refresh_parent_aggregate` 只从 leg 事实
+        // 重建）；status 取 seed 的初始状态、leg 明细为空。
+        entry.row = parent;
+        entry.row.base.volume_traded = 0;
+        entry.row.base.seq = 0;
+        entry.row.base.avg_price = 0.0;
+        entry.row.update_time = 0;
+        entry.row.insert_time = 0;
+        entry.row.volume_canceled = 0;
+        return;
+    }
+    // 已存在父单重 seed（重连重发同一父单、已回报或本地拒单父单重新登记）：只覆盖骨架，
+    // 保留全部聚合与回报派生事实。整行覆盖会把已经聚合出来的进度、主 leg 定位、错误与
+    // 时间等事实清掉——即使父单还没有 leg 槽（如本地拒单父单）也不能把 status/volume_traded
+    // 冲掉。
+    const DzOrderStatus kept_status = entry.row.base.status;
+    const DzVolume kept_traded = entry.row.base.volume_traded;
     const uint64_t kept_seq = entry.row.base.seq;
     const double kept_avg = entry.row.base.avg_price;
     const int64_t kept_update_time = entry.row.update_time;
     const int64_t kept_insert_time = entry.row.insert_time;
     const std::int32_t kept_canceled = entry.row.volume_canceled;
+    const DzTime kept_time = entry.row.base.time;
+    const std::string kept_order_ref(entry.row.order_ref);
+    const std::string kept_external_order_id(entry.row.external_order_id);
+    const std::int32_t kept_front_id = entry.row.front_id;
+    const std::int32_t kept_session_id = entry.row.session_id;
+    const std::int8_t kept_leg_position_effect = entry.row.leg_position_effect;
+    const std::int32_t kept_error_id = entry.row.error_id;
+    const std::string kept_error_msg(entry.row.error_msg);
+    const std::string kept_remark(entry.row.base.remark);
     std::vector<OrderLegRecord> kept_legs = detach_legs(entry);
 
     entry.row = parent;
@@ -223,6 +248,15 @@ void ReportFilter::seed_parent(const OrderRecord& parent) {
     entry.row.update_time = kept_update_time;
     entry.row.insert_time = kept_insert_time;
     entry.row.volume_canceled = kept_canceled;
+    entry.row.base.time = kept_time;
+    copy_into(entry.row.order_ref, kept_order_ref);
+    copy_into(entry.row.external_order_id, kept_external_order_id);
+    entry.row.front_id = kept_front_id;
+    entry.row.session_id = kept_session_id;
+    entry.row.leg_position_effect = kept_leg_position_effect;
+    entry.row.error_id = kept_error_id;
+    copy_into(entry.row.error_msg, kept_error_msg);
+    copy_into(entry.row.base.remark, kept_remark);
     reattach_legs(entry, std::move(kept_legs));
 }
 
@@ -450,20 +484,22 @@ const OrderRecord& ReportFilter::accept_leg_report(const OrderRecord& rec, uint6
     ParentEntry& parent = upsert_parent(rec.base.order_id);
     const std::string ref = normalize_order_ref(std::string(rec.order_ref));
 
-    LegSlot* slot = ref.empty() ? nullptr : find_leg_slot(parent, ref);
+    LegSlot* slot = find_leg_slot(parent, ref);
     if (slot == nullptr) {
         // 未登记过的 leg：外部单、重启后动态补上的 leg、或没有任何计划集的直接回报。
         // 动态建槽（计划量取回报量），这样它同样参与父单聚合与 active_orders。
+        // 空 order_ref 退化为父单粒度（没有 leg 身份）：仍只建**一个**槽（空串匹配已有空 ref
+        // 槽），否则同一父单的每条空 ref 回报都新建槽——父单聚合重复累计、去重也查不到基准。
         LegSlot created;
         created.order_ref = ref;
         created.position_effect = rec.leg_effect();
         created.planned_volume = rec.base.volume;
         parent.legs.push_back(std::move(created));
         slot = &parent.legs.back();
-        if (!ref.empty()) {
-            leg_to_parent_[leg_key(rec.base.order_id, ref)] = rec.base.order_id;
-        }
     }
+    // 新建与复用都登记 leg->父单键：空 ref 时 `leg_key` 退化为 `p:<order_id>`（与既有语义
+    // 一致），这样 `check_order` 能命中该槽的基准并参与字段比较 / update_time 回退防御。
+    leg_to_parent_[leg_key(rec.base.order_id, ref)] = rec.base.order_id;
     slot->report = rec;
     slot->has_report = true;
     if (slot->planned_volume <= 0) {
