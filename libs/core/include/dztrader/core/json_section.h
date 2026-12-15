@@ -61,28 +61,35 @@ void save_json_section(const std::filesystem::path& path,
                        const std::string& sub_section = "") {
     nlohmann::json full = nlohmann::json::object();
     if (std::filesystem::exists(path)) {
-        std::ifstream ifs(path);
-        if (!ifs) {
-            throw std::runtime_error("config read failed | path=" + path.string() +
-                                     " error=\"open failed\"");
-        }
-        try {
-            ifs >> full;
-        } catch (const nlohmann::json::parse_error& e) {
-            if (ifs.bad()) {
-                // 流读错误可能被解析器包装成 parse_error：按读失败处理，不备份、不写回。
+        bool corrupt = false;
+        {
+            // ifs 必须在备份 rename 与原子写回之前析构：Windows 上无法 rename 仍被打开的文件
+            std::ifstream ifs(path);
+            if (!ifs) {
+                throw std::runtime_error("config read failed | path=" + path.string() +
+                                         " error=\"open failed\"");
+            }
+            try {
+                ifs >> full;
+            } catch (const nlohmann::json::parse_error& e) {
+                if (ifs.bad()) {
+                    // 流读错误可能被解析器包装成 parse_error：按读失败处理，不备份、不写回。
+                    throw std::runtime_error("config read failed | path=" + path.string() +
+                                             " error=\"" + e.what() + "\"");
+                }
+                corrupt = true;
+            } catch (const std::exception& e) {
+                // 读失败不是「损坏」: 拒绝写回, 否则以空 object 起步会冲掉同文件其它 section。
                 throw std::runtime_error("config read failed | path=" + path.string() +
                                          " error=\"" + e.what() + "\"");
             }
+        }
+        if (corrupt) {
             // 旧文件 JSON 损坏: 不能静默清空其他 section, 否则单 section 写入会丢失全部配置。
             // 备份损坏文件后用空 object 起步, 让用户能从备份恢复。
             full = nlohmann::json::object();
             // rename 失败不阻断 save (可能 permission denied), 但至少尝试备份
             (void)dztrader::io::try_backup_corrupt_file(path);
-        } catch (const std::exception& e) {
-            // 读失败不是「损坏」: 拒绝写回, 否则以空 object 起步会冲掉同文件其它 section。
-            throw std::runtime_error("config read failed | path=" + path.string() + " error=\"" +
-                                     e.what() + "\"");
         }
     }
     if (sub_section.empty()) {
