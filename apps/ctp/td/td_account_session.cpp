@@ -182,9 +182,11 @@ bool AccountSession::defer_query_if_pacer_busy(const std::function<void()>& retr
     }
     const uint64_t gen = generation_;
     std::weak_ptr<void> weak = alive_token_;
-    // 带 tag 的可替换定时器：同一查询重复进入发送点时替换而不是叠加（范围 4）。
+    // TimerQueue 进程级共享（一进程多账户）且 tag 唯一：tag 必须包含 account_id_，
+    // 否则双账户同名查询延后时后调度者会替换前调度者的定时器，前者可能永久卡住。
+    // 仍用可替换定时器：同账户同名查询重复进入发送点时重排替换而不是叠加（范围 4）。
     timer_queue_.schedule_after_replace(
-        "td_qry_defer_" + std::string(query_name), delay,
+        "td_qry_defer_" + account_id_ + "_" + std::string(query_name), delay,
         [this, weak, gen, retry, name = std::string(query_name)]() {
             if (weak.expired()) return;
             if (gen != generation_) return;
@@ -563,11 +565,12 @@ bool AccountSession::load_trading_day_baseline() {
         SPDLOG_ERROR("td login day load failed | account={} error=\"{}\"", account_id_, e.what());
         return false;
     }
-    // seq 基准 = max(DB 四表 MAX(seq), 无会话拒单已分配值): 两者都只增不减,
-    // 防新 seq 与 DB 旧行冲突, 也防同账户无会话拒单期间已发出的 seq 复用.
+    // seq 基准 = max(DB 四表 MAX(seq), 无会话拒单已分配值, 当前内存 seq_counter_):
+    // 三者都只增不减 —— 前两者防新 seq 与 DB 旧行 / 无会话拒单期间已发出的 seq 冲突;
+    // 保留当前内存值防盘中重连复用同一会话时, 异步 Writer 尚未落库导致重载把 seq 拉回.
     const uint64_t allocator_seq =
         (seq_allocator_ != nullptr) ? seq_allocator_->current(account_id_) : 0;
-    seq_counter_ = std::max(day.start_seq, allocator_seq);
+    seq_counter_ = std::max({day.start_seq, allocator_seq, seq_counter_});
     // 重放过滤器基准 = 当日订单最新态 + 当日成交去重键 (历史行不装载).
     auto filter = ReportFilter::load(day.orders, day.trades);
     *report_filter_ = std::move(filter);
@@ -590,9 +593,6 @@ void AccountSession::refresh_order_avg(int64_t order_id) {
     // 契约 td-data-sync §3: 每笔成交到达且均价变化时, 刷新该订单记录 (新 seq, 与订单行同
     // seq) 并推 ORDER_REPORT, 不依赖柜台回调顺序. 基准缺失 (外部单/委托回报尚未到达) →
     // 只保留累计, 等委托回报带走均价; 均价未变化 → 不推不落不分配 seq.
-    if (!report_filter_) {
-        return;
-    }
     // #581：均价属**父单**聚合行（Σ价×量 / Σ量，ADR 0067 决策 2）。leg 行没有独立均价语义。
     const OrderRecord* base = report_filter_->find_order(order_id);
     if (base == nullptr) {
@@ -603,23 +603,25 @@ void AccountSession::refresh_order_avg(int64_t order_id) {
     if (!avg.has_value() || avg_price_unchanged(*avg, base->base.avg_price)) {
         return;
     }
-    // 刷新行只覆盖均价派生列（`update_parent_avg` 内部只改 avg_price），对比字段保持
-    // 基准值 → 重放仍 kSkip（去重基准不被均价破坏）。
-    const OrderRecord* refreshed = report_filter_->update_parent_avg(order_id, *avg, /*seq=*/0);
-    if (refreshed == nullptr) {
-        return;
-    }
     // 该父单**本轮还有待推帧**（同批次里刚有 leg 回报）：把均价并进那一行，由 flush 一并写出
     // ——这正是 ADR 0067 决策 8「同一父单在一个处理轮次内只推一帧」要覆盖的情形（成交引起
-    // 的均价刷新与状态变化属同一次变化）。否则立即取号写出。
+    // 的均价刷新与状态变化属同一次变化）。`set_parent_avg` 不改 seq / 最新帧，flush 取号后
+    // 会经 `writeback_parent_seq` 同时回写父单行与最新帧。否则立即取真实 seq 写出。
     if (PendingOrderReport* pending = find_pending_order_report(order_id); pending != nullptr) {
+        report_filter_->set_parent_avg(order_id, *avg);
         pending->record.base.avg_price = *avg;
         SPDLOG_DEBUG("td order avg merged into pending report | account={} order_id={} avg={}",
                      account_id_, order_id, *avg);
         return;
     }
+    // 刷新行只覆盖均价派生列（`update_parent_avg` 内部只改 avg_price），对比字段保持
+    // 基准值 → 重放仍 kSkip（去重基准不被均价破坏）。
+    const uint64_t seq = ++seq_counter_;
+    const OrderRecord* refreshed = report_filter_->update_parent_avg(order_id, *avg, seq);
+    if (refreshed == nullptr) {
+        return;
+    }
     OrderRecord to_write = *refreshed;
-    to_write.base.seq = ++seq_counter_;
     write_order_rpt(to_write.base);
     persist_order(to_write);
     SPDLOG_DEBUG("td order avg refreshed | account={} order_id={} avg_price={} seq={}", account_id_,
@@ -1367,8 +1369,7 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         // ② 重放过滤器: 按 order_id 定位基准, 比对字段集 (spec §4.1).
         //    基准未装载时 (兜底默认构造) 直接放行, 避免误吞.
         bool outdated = false;
-        if (report_filter_ &&
-            report_filter_->check_order(rpt, &outdated) == ReportFilter::Verdict::kSkip) {
+        if (report_filter_->check_order(rpt, &outdated) == ReportFilter::Verdict::kSkip) {
             report_filter_->replay_hit_order(rpt);
             return;  // spec: 吞同不推不落不分配 seq
         }
@@ -1402,32 +1403,25 @@ void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
         //
         // **推送走轮末合并队列**（ADR 0067 决策 8）：同一父单在本处理轮次内的多条 leg 变化
         // 只推一帧。`flush_pending_order_reports()` 由 `TdApi::run` 在每批事件后调用。
-        if (!report_filter_) {
-            // 兜底（正常路径到不了：登录日装载必然建立过滤器）：宁可推 leg 行也不静默丢弃。
-            rpt.base.seq = ++seq_counter_;
-            write_order_rpt(rpt.base);
-            persist_order(rpt);
-        } else {
-            // seq 与落库都留到 flush（同轮合并推帧，见 `queue_order_report` 的注释）。
-            // 这里只把聚合行排进队列；`accept_leg_report` 的 seq 参数传 0 —— 真正取号在 flush。
-            const OrderRecord& parent = report_filter_->accept_leg_report(rpt, /*seq=*/0);
-            OrderRecord aggregate = parent;
-            // 均价不来自柜台 (CTP 无该字段): 有当日成交累计 → 用累计值; 否则保留基准行均价
-            // (跨日 GFD 单不得被清零); 两者都没有 → 0 (无成交语义). 顺序无关: 成交先到时
-            // 累计已建, 委托回报在此带走均价.
-            // 均价是**父单**的派生列（Σ成交加权），故按父单 `order_id` 取累计。
-            if (const auto avg = order_avgs_.avg_price(aggregate.base.order_id); avg.has_value()) {
-                aggregate.base.avg_price = *avg;
-                report_filter_->set_parent_avg(aggregate.base.order_id, *avg);
-            }
-            queue_order_report(aggregate);
-            SPDLOG_DEBUG(
-                "td rtn order leg | account={} order_id={} order_ref={} leg_status={} "
-                "leg_traded={} parent_status={} parent_traded={}",
-                account_id_, aggregate.base.order_id, f.order.OrderRef,
-                magic_enum::enum_name(rpt.base.status), rpt.base.volume_traded,
-                magic_enum::enum_name(aggregate.base.status), aggregate.base.volume_traded);
+        // seq 与落库都留到 flush（同轮合并推帧，见 `queue_order_report` 的注释）。
+        // 这里只把聚合行排进队列；`accept_leg_report` 的 seq 参数传 0 —— 真正取号在 flush。
+        const OrderRecord& parent = report_filter_->accept_leg_report(rpt, /*seq=*/0);
+        OrderRecord aggregate = parent;
+        // 均价不来自柜台 (CTP 无该字段): 有当日成交累计 → 用累计值; 否则保留基准行均价
+        // (跨日 GFD 单不得被清零); 两者都没有 → 0 (无成交语义). 顺序无关: 成交先到时
+        // 累计已建, 委托回报在此带走均价.
+        // 均价是**父单**的派生列（Σ成交加权），故按父单 `order_id` 取累计。
+        if (const auto avg = order_avgs_.avg_price(aggregate.base.order_id); avg.has_value()) {
+            aggregate.base.avg_price = *avg;
+            report_filter_->set_parent_avg(aggregate.base.order_id, *avg);
         }
+        queue_order_report(aggregate);
+        SPDLOG_DEBUG(
+            "td rtn order leg | account={} order_id={} order_ref={} leg_status={} "
+            "leg_traded={} parent_status={} parent_traded={}",
+            account_id_, aggregate.base.order_id, f.order.OrderRef,
+            magic_enum::enum_name(rpt.base.status), rpt.base.volume_traded,
+            magic_enum::enum_name(aggregate.base.status), aggregate.base.volume_traded);
 
         // 活动平仓挂单 → 冻结重算 (kReplay 阶段同样应用; 基准未就绪时跳过)
         if (position_baseline_ready_) {
@@ -1523,7 +1517,7 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
 
         // 重放过滤器: 成交键 (trading_day, trade_id) 存在性去重 (spec §4.1).
         // 命中 = CTP 重放重复, 吞 (不推不落不分配 seq). 基准未装载时直接放行.
-        if (report_filter_ && report_filter_->check_trade(rpt) == ReportFilter::Verdict::kSkip) {
+        if (report_filter_->check_trade(rpt) == ReportFilter::Verdict::kSkip) {
             return;
         }
 
@@ -1739,41 +1733,37 @@ void AccountSession::place_order(const DzOrderReq& req) {
 
     // 这里同时定下父单骨架行：`base.volume` = 原始委托量（ADR 0067 决策 2，leg 量只进聚合），
     // `base.position_effect` = 用户传入的开平（AUTO 保留，ADR 0069 Consequences）。
-    if (report_filter_) {
-        OrderRecord parent_seed{};
-        parent_seed.base.order_id = req.order_id;
-        copy_string(parent_seed.base.strategy_id, req.strategy_id, true);
-        copy_string(parent_seed.base.account_id, req.account_id, true);
-        copy_string(parent_seed.base.instrument_id, req.instrument_id, true);
-        copy_string(parent_seed.base.exchange_id, it->second.exchange_id.c_str(), true);
-        parent_seed.base.direction = req.direction;
-        parent_seed.base.position_effect = req.position_effect;
-        parent_seed.base.price_type = req.price_type;
-        parent_seed.base.price = req.price;
-        parent_seed.base.volume = req.volume;
-        parent_seed.base.volume_traded = 0;
-        parent_seed.base.status = DZ_ORDER_SUBMITTING;
-        parent_seed.base.date = trading_day_;
-        parent_seed.base.time = 0;
-        if (trading_day_ > 0) {
-            dztrader::Date d{trading_day_};
-            auto* end =
-                std::format_to_n(parent_seed.trading_day, sizeof(parent_seed.trading_day) - 1,
-                                 "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
-                    .out;
-            *end = '\0';
-        }
-        report_filter_->seed_parent(parent_seed);
-        for (std::size_t i = 0; i < plan.leg_count; ++i) {
-            // 计划槽的 ref 与下面发送循环实际分配的 `OrderRef` 必须一致（同一 `first_order_ref`
-            // 基数），否则键对不上、每条回报都走「未登记 leg」兜底，计划集失去意义。
-            report_filter_->add_planned_leg(
-                req.order_id,
-                ReportFilter::PlannedLeg{
-                    .order_ref = std::to_string(first_order_ref + static_cast<int64_t>(i)),
-                    .position_effect = plan.legs[i].position_effect,
-                    .volume = plan.legs[i].volume});
-        }
+    OrderRecord parent_seed{};
+    parent_seed.base.order_id = req.order_id;
+    copy_string(parent_seed.base.strategy_id, req.strategy_id, true);
+    copy_string(parent_seed.base.account_id, req.account_id, true);
+    copy_string(parent_seed.base.instrument_id, req.instrument_id, true);
+    copy_string(parent_seed.base.exchange_id, it->second.exchange_id.c_str(), true);
+    parent_seed.base.direction = req.direction;
+    parent_seed.base.position_effect = req.position_effect;
+    parent_seed.base.price_type = req.price_type;
+    parent_seed.base.price = req.price;
+    parent_seed.base.volume = req.volume;
+    parent_seed.base.volume_traded = 0;
+    parent_seed.base.status = DZ_ORDER_SUBMITTING;
+    parent_seed.base.date = trading_day_;
+    parent_seed.base.time = 0;
+    if (trading_day_ > 0) {
+        dztrader::Date d{trading_day_};
+        auto* end = std::format_to_n(parent_seed.trading_day, sizeof(parent_seed.trading_day) - 1,
+                                     "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
+                        .out;
+        *end = '\0';
+    }
+    report_filter_->seed_parent(parent_seed);
+    for (std::size_t i = 0; i < plan.leg_count; ++i) {
+        // 计划槽的 ref 与下面发送循环实际分配的 `OrderRef` 必须一致（同一 `first_order_ref`
+        // 基数），否则键对不上、每条回报都走「未登记 leg」兜底，计划集失去意义。
+        report_filter_->add_planned_leg(
+            req.order_id, ReportFilter::PlannedLeg{.order_ref = std::to_string(
+                                                       first_order_ref + static_cast<int64_t>(i)),
+                                                   .position_effect = plan.legs[i].position_effect,
+                                                   .volume = plan.legs[i].volume});
     }
     for (std::size_t i = 0; i < plan.leg_count; ++i) {
         const PlannedLeg& leg = plan.legs[i];
@@ -1805,14 +1795,11 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 与本 leg 的**发送失败**同一处置（见下方 `ret != 0` 分支的注释）：这条 leg 从未
             // 存在，从计划集移除；若前面已有 leg 发出，绝不整笔拒单（整笔写终态会让后续 leg
             // 的回报被终态吸收，成交静默丢失）。未发出的后续 leg 计划槽同样一并移除。
-            if (report_filter_) {
+            report_filter_->drop_planned_leg(
+                req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(i)));
+            for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
                 report_filter_->drop_planned_leg(
-                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(i)));
-                for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
-                    report_filter_->drop_planned_leg(
-                        req.order_id,
-                        std::to_string(first_order_ref + static_cast<int64_t>(pending)));
-                }
+                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(pending)));
             }
             if (sent_legs == 0) {
                 order_ref_map_.erase_strategy(req.order_id);
@@ -1888,19 +1875,14 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 只撤这一条 —— 多 leg 拆单里前序 leg 已真实发出，它们的冻结必须留着。
             release_pre_freeze(freeze_holding, order_ref_str);
             const bool any_leg_sent = sent_legs > 0;
-            if (report_filter_) {
-                report_filter_->drop_planned_leg(req.order_id, order_ref_str);
-            }
+            report_filter_->drop_planned_leg(req.order_id, order_ref_str);
             // 后续所有 leg 也不再发送：发送被拒（非 0）通常意味着通道/流控层面的问题，
             // 继续逐笔试发只会把同一条错误刷 N 遍，并让「哪些 leg 真的发出去了」更难看懂。
             // 它们的计划槽必须一并移除——否则父单聚合会永远等着一批永不到达的 leg，
             // 停在非终态、冻结永不释放。
             for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
-                if (report_filter_) {
-                    report_filter_->drop_planned_leg(
-                        req.order_id,
-                        std::to_string(first_order_ref + static_cast<int64_t>(pending)));
-                }
+                report_filter_->drop_planned_leg(
+                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(pending)));
             }
             if (!any_leg_sent) {
                 // 一条都没发出去：父单级登记一并回滚，整笔拒单（与 #580 起的行为一致）。
@@ -2003,15 +1985,13 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
         // 父单确实没有可撤的东西（典型：本地拒单从未发出，重启后无定位字段可重建），按
         // 「全部 leg 已终态」归 `skipped`；只有无法证明已结束（无终态行 / 仍有未终态 leg）
         // 才归 `context_missing` → 批量 `failed`（一条都没尝试，不能报「已结束，无需撤」）。
-        if (report_filter_ != nullptr) {
-            if (const OrderRecord* parent = report_filter_->find_order(order_id);
-                parent != nullptr && is_terminal_order_status(parent->base.status)) {
-                SPDLOG_INFO(
-                    "td cancel_order has no locator but parent terminal | account={} order_id={} "
-                    "status={}",
-                    account_id_, order_id, static_cast<int>(parent->base.status));
-                return result;  // candidates == 0 → 调用方归 skipped
-            }
+        if (const OrderRecord* parent = report_filter_->find_order(order_id);
+            parent != nullptr && is_terminal_order_status(parent->base.status)) {
+            SPDLOG_INFO(
+                "td cancel_order has no locator but parent terminal | account={} order_id={} "
+                "status={}",
+                account_id_, order_id, static_cast<int>(parent->base.status));
+            return result;  // candidates == 0 → 调用方归 skipped
         }
         SPDLOG_WARN("td cancel_order rejected: order_id not found | account={} order_id={}",
                     account_id_, order_id);
@@ -2026,13 +2006,10 @@ AccountSession::CancelSendResult AccountSession::cancel_parent_legs(DzOrderId or
     // 一次「已结束」也不要因为缺状态信息直接拒绝撤单。
     std::vector<std::string> leg_refs;
     bool status_known = false;
-    if (report_filter_) {
-        if (std::optional<std::vector<std::string>> refs =
-                report_filter_->active_leg_refs(order_id);
-            refs.has_value()) {
-            status_known = true;
-            leg_refs = std::move(*refs);
-        }
+    if (std::optional<std::vector<std::string>> refs = report_filter_->active_leg_refs(order_id);
+        refs.has_value()) {
+        status_known = true;
+        leg_refs = std::move(*refs);
     }
     if (!status_known) {
         leg_refs.reserve(contexts->size());
@@ -2159,13 +2136,6 @@ AccountSession::BatchCancelCounts AccountSession::cancel_orders_batch(
                     magic_enum::enum_name(state_machine_.state()));
         return counts;
     }
-    if (!report_filter_) {
-        // 过滤器为空 = 基准未建立，没有 leg 终态信息可依。不猜：不枚举、不发送，同样
-        // 保持 `executed == false`（对全部定位上下文盲目发撤单会对已成交的单刷柜台拒绝）。
-        SPDLOG_WARN("td batch cancel with no report filter | account={} instrument={}", account_id_,
-                    instrument_id);
-        return counts;
-    }
     counts.executed = true;
     const std::vector<int64_t> parents =
         report_filter_->parents_in_batch_cancel_scope(trading_day_, instrument_id);
@@ -2240,11 +2210,11 @@ bool AccountSession::request_cross_day_logout(ReportTradingDayVerdict verdict,
         return false;
     }
     cross_day_logout_requested_ = true;
-    if (notify_) {
-        // 主动登出是破坏性事件: ERROR + 弹窗 (登出后由自动调度在下一个 login_time 重登).
-        notify_(DZ_NOTIFY_ERROR, cross_day_logout_message(verdict, trading_day_, report_day),
-                /*popup=*/true);
-    }
+    // 主动登出是破坏性事件: ERROR + 弹窗 (登出后由自动调度在下一个 login_time 重登).
+    // 经安全通知出口推送：notify_ 抛异常只记日志，不穿透回报 handler。
+    const std::string message = cross_day_logout_message(verdict, trading_day_, report_day);
+    push_notification(TdNotification{DZ_NOTIFY_ERROR, /*popup=*/true, message}, message,
+                      "td cross day logout notify failed");
     return true;
 }
 
@@ -3071,6 +3041,9 @@ void AccountSession::drive_finalizer() {
                 return;
             case Phase::kReplay:
                 replay_buffered_reports();
+                // 重放转发的新委托只进了待推队列；在 flush 屏障与 Ready / 重推之前
+                // 完成取号、写帧、落库（契约 td-data-sync §4：persist flush → Ready → 重推）。
+                flush_pending_order_reports();
                 break;
             case Phase::kFlush:
                 // flush 屏障（#643 / ADR 0073 决策 6）：拆库后单个哨兵不再覆盖合约字典，
@@ -3226,6 +3199,7 @@ void AccountSession::flush_pending_order_reports() {
     // 3) 帧 payload 是**合并后**的当前态（ADR 0067 决策 8）：队列里同键已折叠。
     for (PendingOrderReport& pending : pending_order_reports_) {
         pending.record.base.seq = ++seq_counter_;
+        report_filter_->writeback_parent_seq(pending.order_id, pending.record.base.seq);
         write_order_rpt(pending.record.base);
         persist_order(pending.record);
     }
@@ -3357,9 +3331,7 @@ void AccountSession::reject_order(const DzOrderReq& req, const std::string& reas
         // 路径）。走 `accept_local_reject`——它把父单行整行写成这条拒绝记录，不融合 leg。
         const uint64_t seq = ++seq_counter_;
         rec.base.seq = seq;
-        if (report_filter_) {
-            report_filter_->accept_local_reject(rec, seq);
-        }
+        report_filter_->accept_local_reject(rec, seq);
 
         write_order_rpt(rec.base);
         persist_order(rec);
@@ -3568,23 +3540,21 @@ void AccountSession::apply_position_query() {
         }
     }
     // 活动平仓挂单全量种入 (含外部单; rebuild 内部按合约过滤), 先于重灌组构建
-    if (report_filter_) {
-        auto orders = report_filter_->active_orders(trading_day_);
-        std::vector<ActiveOrderUpdate> updates;
-        updates.reserve(orders.size());
-        for (const auto& o : orders) {
-            // #580: 用 **leg 的真实开平** 而不是父单语义重建冻结。落库的
-            // `base.position_effect` 对 AUTO 父单是 AUTO，而 `apply_order` 对 AUTO 直接
-            // return —— 用它重建会让在飞平仓腿的冻结在重启/重连后凭空消失（可用量虚高 → 超平）。
-            updates.push_back(ActiveOrderUpdate{
-                std::string(o.base.instrument_id), std::string(o.order_ref), o.base.direction,
-                o.leg_effect(), o.base.status, o.base.volume, o.base.volume_traded});
-        }
-        for (auto& [inst, h] : holdings_) {
-            auto ch = h.rebuild_active_orders(updates);
-            if (ch.long_changed) push_position(h, DZ_DIRECTION_LONG);
-            if (ch.short_changed) push_position(h, DZ_DIRECTION_SHORT);
-        }
+    auto orders = report_filter_->active_orders(trading_day_);
+    std::vector<ActiveOrderUpdate> updates;
+    updates.reserve(orders.size());
+    for (const auto& o : orders) {
+        // #580: 用 **leg 的真实开平** 而不是父单语义重建冻结。落库的
+        // `base.position_effect` 对 AUTO 父单是 AUTO，而 `apply_order` 对 AUTO 直接
+        // return —— 用它重建会让在飞平仓腿的冻结在重启/重连后凭空消失（可用量虚高 → 超平）。
+        updates.push_back(ActiveOrderUpdate{
+            std::string(o.base.instrument_id), std::string(o.order_ref), o.base.direction,
+            o.leg_effect(), o.base.status, o.base.volume, o.base.volume_traded});
+    }
+    for (auto& [inst, h] : holdings_) {
+        auto ch = h.rebuild_active_orders(updates);
+        if (ch.long_changed) push_position(h, DZ_DIRECTION_LONG);
+        if (ch.short_changed) push_position(h, DZ_DIRECTION_SHORT);
     }
     // 冻结对账: 活动平仓挂单全量种入后再比对 (首个查询/重连时本地冻结尚未种入,
     // 先比会误报); CTP 冻结总量与本地推导不符仅 WARN (不覆盖, CTP 无今昨拆分).
@@ -3722,8 +3692,9 @@ void AccountSession::on_rsp_qry_trading_account(const OnRspQryTradingAccountFiel
     }
     const bool runtime =
         runtime_account_request_id_ != 0 && f.request_id == runtime_account_request_id_;
-    // 登录链：生产 id 非 0；测试/未发起场景 id=0 仍接受（与 #457 前一致）。
-    const bool login = f.request_id == account_query_request_id_;
+    // 登录链：必须由本会话真实发起过（在途 id 非 0）且回显匹配；未发起时 id=0 的响应
+    // 一律丢弃（account_query_request_id_ 初始 / 收口后为 0，不能当成「任意 id=0 都接受」）。
+    const bool login = account_query_request_id_ != 0 && f.request_id == account_query_request_id_;
     if (!runtime && !login) {
         return;  // 迟到 / 重复 / 非本链响应
     }
@@ -4032,15 +4003,9 @@ void AccountSession::on_rsp_order_insert(const OnRspOrderInsertField& f) {
         // 而不是把整笔父单写成 REJECTED。ADR 0067 决策 6 的「REJECTED 只来自本地拒单路径」正是
         // 这一区别：一笔 AUTO 单里 1 leg 被柜台拒、另 1 leg 成交，父单应显示「部分成交后撤销」，
         // 不是「已拒绝」。
-        if (report_filter_) {
-            // seq / 落库留到 flush（同轮合并推帧）。
-            const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
-            queue_order_report(parent);
-        } else {
-            rec.base.seq = ++seq_counter_;
-            write_order_rpt(rec.base);
-            persist_order(rec);
-        }
+        // seq / 落库留到 flush（同轮合并推帧）。
+        const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
+        queue_order_report(parent);
 
         // **释放预冻结**（#582）：柜台拒单的地位等价于「没有真实委托」，这笔 leg 不会再
         // 挂牌、不会成交。拒单不走 `OrderStatus` 状态机（ADR 0067 决策 6：CTP 拒单走
@@ -4170,15 +4135,9 @@ void AccountSession::on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f) 
         }
 
         // 同 on_rsp_order_insert（#581）：交易所拒单是**已发出 leg** 的终态回报，走 leg 聚合路径。
-        if (report_filter_) {
-            // seq / 落库留到 flush（同轮合并推帧）。
-            const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
-            queue_order_report(parent);
-        } else {
-            rec.base.seq = ++seq_counter_;
-            write_order_rpt(rec.base);
-            persist_order(rec);
-        }
+        // seq / 落库留到 flush（同轮合并推帧）。
+        const OrderRecord& parent = report_filter_->accept_leg_report(rec, /*seq=*/0);
+        queue_order_report(parent);
 
         // 同 on_rsp_order_insert（#582）：拒单不进 `OrderStatus` 状态机，必须在这里显式释放
         // 预冻结（同样只查不建，避免为没有持仓的合约造出幽灵持仓）。
@@ -4335,112 +4294,123 @@ void AccountSession::on_rsp_trading_account_password_update(
 // CTP 对查询流控拒绝等场景经 OnRspError 返回（可能没有对应的 OnRspQry* 应答）。
 // 按在途查询的 nRequestID 路由：结束该查询并走既有失败语义，避免悬挂到超时。
 void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
-    if (query_gen_ != generation_) {
-        return;  // 旧会话/旧代际的迟到错误
-    }
-    const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
-    const std::string error_msg = f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg)
-                                             : std::string("rsp_info is null");
-    switch (route_query_error(f.request_id, instrument_query_request_id_,
-                              position_query_request_id_, account_query_request_id_,
-                              runtime_account_request_id_, settlement_query_request_id_,
-                              settlement_confirm_request_id_)) {
-        case QueryErrorTarget::Instrument:
-            if (state_machine_.state() != TdState::LoadingInstruments ||
-                instrument_query_request_id_ == 0) {
-                SPDLOG_WARN(
-                    "td stale instrument query error ignored | account={} request_id={} state={}",
-                    account_id_, f.request_id, static_cast<int>(state_machine_.state()));
-                return;
-            }
-            SPDLOG_ERROR("td qry instrument error response | account={} error_id={} error=\"{}\"",
-                         account_id_, error_id, error_msg);
-            note_query_done();
-            instrument_query_request_id_ = 0;
-            // #488: on_instruments_load_failed 的通知从 notify_instruments_load_failed 统一上浮;
-            // 原因用柜台原文 (中文弹窗)。
-            // #496: instruments_rejected 的第二种来源 = OnRspError 错误响应 (契约 td-status §2.5)。
-            notify_instruments_load_failed(
-                TdFailureCode::InstrumentsRejected,
-                std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
-            return;
-        case QueryErrorTarget::Position:
-            if (!position_query_in_flight_ || finalizer_.phase() != Phase::kQueryPosition) {
-                SPDLOG_WARN("td stale position query error ignored | account={} request_id={}",
-                            account_id_, f.request_id);
-                return;
-            }
-            SPDLOG_ERROR("td qry position error response | account={} error_id={} error=\"{}\"",
-                         account_id_, error_id, error_msg);
-            on_position_query_attempt_failed(
-                TdFailureCode::PositionRejected,
-                error_id >= 0 ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
-                              : std::string("柜台未返回错误信息"),
-                std::format("OnRspError error_id={}", error_id), error_id);
-            return;
-        case QueryErrorTarget::TradingAccount:
-            if (runtime_account_request_id_ != 0 && f.request_id == runtime_account_request_id_) {
-                SPDLOG_WARN(
-                    "td runtime fund query error response | account={} error_id={} error=\"{}\"",
+    try {
+        if (query_gen_ != generation_) {
+            return;  // 旧会话/旧代际的迟到错误
+        }
+        const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
+        const std::string error_msg = f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg)
+                                                 : std::string("rsp_info is null");
+        switch (route_query_error(f.request_id, instrument_query_request_id_,
+                                  position_query_request_id_, account_query_request_id_,
+                                  runtime_account_request_id_, settlement_query_request_id_,
+                                  settlement_confirm_request_id_)) {
+            case QueryErrorTarget::Instrument:
+                if (state_machine_.state() != TdState::LoadingInstruments ||
+                    instrument_query_request_id_ == 0) {
+                    SPDLOG_WARN(
+                        "td stale instrument query error ignored | account={} request_id={} "
+                        "state={}",
+                        account_id_, f.request_id, static_cast<int>(state_machine_.state()));
+                    return;
+                }
+                SPDLOG_ERROR(
+                    "td qry instrument error response | account={} error_id={} error=\"{}\"",
                     account_id_, error_id, error_msg);
-                cancel_runtime_query_timeout();
-                runtime_account_request_id_ = 0;
-                query_lane_.note_failure(query_now(), QueryKind::TradingAccount);
-                handle_runtime_query_failure(QueryKind::TradingAccount);
+                note_query_done();
+                instrument_query_request_id_ = 0;
+                // #488: on_instruments_load_failed 的通知从 notify_instruments_load_failed
+                // 统一上浮; 原因用柜台原文 (中文弹窗)。 #496: instruments_rejected 的第二种来源 =
+                // OnRspError 错误响应 (契约 td-status §2.5)。
+                notify_instruments_load_failed(
+                    TdFailureCode::InstrumentsRejected,
+                    std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
                 return;
-            }
-            if (finalizer_.phase() != Phase::kQueryAccount || account_query_request_id_ == 0) {
-                SPDLOG_WARN("td stale account query error ignored | account={} request_id={}",
-                            account_id_, f.request_id);
+            case QueryErrorTarget::Position:
+                if (!position_query_in_flight_ || finalizer_.phase() != Phase::kQueryPosition) {
+                    SPDLOG_WARN("td stale position query error ignored | account={} request_id={}",
+                                account_id_, f.request_id);
+                    return;
+                }
+                SPDLOG_ERROR("td qry position error response | account={} error_id={} error=\"{}\"",
+                             account_id_, error_id, error_msg);
+                on_position_query_attempt_failed(
+                    TdFailureCode::PositionRejected,
+                    error_id >= 0 ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
+                                  : std::string("柜台未返回错误信息"),
+                    std::format("OnRspError error_id={}", error_id), error_id);
                 return;
-            }
-            SPDLOG_ERROR("td qry account error response | account={} error_id={} error=\"{}\"",
-                         account_id_, error_id, error_msg);
-            note_query_done();
-            cancel_account_query_watchdog();
-            account_query_request_id_ = 0;
-            finalizer_.on_account_failed();
-            finalize_login();
-            return;
-        case QueryErrorTarget::Settlement:
-            // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——
-            // WARN + 通知后照常收尾；迟到错误（已收口 / 已断连）按 request_id + phase 忽略。
-            if (settlement_query_request_id_ == 0 ||
-                finalizer_.phase() != Phase::kQuerySettlement) {
-                SPDLOG_WARN("td stale settlement query error ignored | account={} request_id={}",
-                            account_id_, f.request_id);
+            case QueryErrorTarget::TradingAccount:
+                if (runtime_account_request_id_ != 0 &&
+                    f.request_id == runtime_account_request_id_) {
+                    SPDLOG_WARN(
+                        "td runtime fund query error response | account={} error_id={} "
+                        "error=\"{}\"",
+                        account_id_, error_id, error_msg);
+                    cancel_runtime_query_timeout();
+                    runtime_account_request_id_ = 0;
+                    query_lane_.note_failure(query_now(), QueryKind::TradingAccount);
+                    handle_runtime_query_failure(QueryKind::TradingAccount);
+                    return;
+                }
+                if (finalizer_.phase() != Phase::kQueryAccount || account_query_request_id_ == 0) {
+                    SPDLOG_WARN("td stale account query error ignored | account={} request_id={}",
+                                account_id_, f.request_id);
+                    return;
+                }
+                SPDLOG_ERROR("td qry account error response | account={} error_id={} error=\"{}\"",
+                             account_id_, error_id, error_msg);
+                note_query_done();
+                cancel_account_query_watchdog();
+                account_query_request_id_ = 0;
+                finalizer_.on_account_failed();
+                finalize_login();
                 return;
-            }
-            SPDLOG_WARN(
-                "td qry settlement info error response | account={} error_id={} error=\"{}\"",
-                account_id_, error_id, error_msg);
-            on_settlement_query_failed("counter_error_response");
-            return;
-        case QueryErrorTarget::SettlementConfirm:
-            // #790: 柜台经错误响应拒绝结算确认（如「未到结算确认时间」「流控」）。
-            // 此前本请求号不在路由表里 → 错误被整条丢弃, 只能等 60 秒看门狗报「超时」,
-            // 柜台给的真实错误码与原因全部丢失。现在按在途号归位, 走结算失败出口并保留错误码。
-            if (settlement_confirm_request_id_ == 0 ||
-                state_machine_.state() != TdState::Confirming) {
+            case QueryErrorTarget::Settlement:
+                // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——
+                // WARN + 通知后照常收尾；迟到错误（已收口 / 已断连）按 request_id + phase 忽略。
+                if (settlement_query_request_id_ == 0 ||
+                    finalizer_.phase() != Phase::kQuerySettlement) {
+                    SPDLOG_WARN(
+                        "td stale settlement query error ignored | account={} request_id={}",
+                        account_id_, f.request_id);
+                    return;
+                }
                 SPDLOG_WARN(
-                    "td stale settlement confirm error ignored | account={} request_id={} "
-                    "state={}",
-                    account_id_, f.request_id, magic_enum::enum_name(state_machine_.state()));
+                    "td qry settlement info error response | account={} error_id={} error=\"{}\"",
+                    account_id_, error_id, error_msg);
+                on_settlement_query_failed("counter_error_response");
                 return;
-            }
-            SPDLOG_ERROR(
-                "td settlement confirm error response | account={} error_id={} error=\"{}\"",
-                account_id_, error_id, error_msg);
-            notify_settlement_confirm_failed(
-                TdFailureCode::SettlementRejected,
-                std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
-            return;
-        case QueryErrorTarget::None:
-            // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。
-            SPDLOG_WARN(
-                "td rsp error unmatched | account={} error_id={} request_id={} error=\"{}\"",
-                account_id_, error_id, f.request_id, error_msg);
-            return;
+            case QueryErrorTarget::SettlementConfirm:
+                // #790: 柜台经错误响应拒绝结算确认（如「未到结算确认时间」「流控」）。
+                // 此前本请求号不在路由表里 → 错误被整条丢弃, 只能等 60 秒看门狗报「超时」,
+                // 柜台给的真实错误码与原因全部丢失。现在按在途号归位, 走结算失败出口并保留错误码。
+                if (settlement_confirm_request_id_ == 0 ||
+                    state_machine_.state() != TdState::Confirming) {
+                    SPDLOG_WARN(
+                        "td stale settlement confirm error ignored | account={} request_id={} "
+                        "state={}",
+                        account_id_, f.request_id, magic_enum::enum_name(state_machine_.state()));
+                    return;
+                }
+                SPDLOG_ERROR(
+                    "td settlement confirm error response | account={} error_id={} error=\"{}\"",
+                    account_id_, error_id, error_msg);
+                notify_settlement_confirm_failed(
+                    TdFailureCode::SettlementRejected,
+                    std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
+                return;
+            case QueryErrorTarget::None:
+                // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。
+                SPDLOG_WARN(
+                    "td rsp error unmatched | account={} error_id={} request_id={} error=\"{}\"",
+                    account_id_, error_id, f.request_id, error_msg);
+                return;
+        }
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rsp_error failed | account={} error=\"{}\"", account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("td on_rsp_error failed | account={} error=unknown_exception", account_id_);
     }
 }
 

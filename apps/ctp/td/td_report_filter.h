@@ -135,10 +135,23 @@ public:
     /// 刷新父单聚合行的均价派生列 + 新 `seq`（契约 td-data-sync §3：每笔成交且均价变化时刷新）。
     /// 只改 `avg_price` / `seq`；`status` / `volume_traded` / `update_time` 等聚合事实不动，
     /// 避免「刷新帧破坏重放去重基准」。
+    /// 传真实 seq 时本次刷新可成为 {@link find_latest_order} 的最新帧；若调用方以 `seq=0`
+    /// 占位，则受 {@link note_latest_parent} 的单调规则保护，不会把已有更高 seq 的最新帧
+    /// 拉回 0（真实 seq 须由 {@link writeback_parent_seq} 回写）。
     /// @return 刷新后的父单行；`order_id` 不在基准时返回 nullptr。
     [[nodiscard]] const OrderRecord* update_parent_avg(int64_t order_id,
                                                        double avg_price,
                                                        uint64_t seq);
+
+    /// 回写父单聚合行的真实 seq，并同步「最近一条父单」帧。
+    ///
+    /// 生产路径先以 `seq=0` 占位调用 {@link accept_leg_report}（此时真实帧序号尚未分配；
+    /// `update_parent_avg` 的即时路径直接传真实 seq、无需回写），真实 seq 由
+    /// `AccountSession::flush_pending_order_reports` 取号后通过本方法回写对应父单行并刷新
+    /// 最新帧，保证 `find_order(order_id)->base.seq` 与 `find_latest_order()->seq` 都是真实
+    /// seq（登录末尾重推不拿 seq=0 的无效帧）。
+    /// `order_id` 不在基准时 no-op；更低 seq 受单调规则保护，不会把最新帧拉回。
+    void writeback_parent_seq(int64_t order_id, uint64_t seq);
 
     /// 成交去重: 键 (trading_day, exchange_id, trade_id) 存在性. 命中 → kSkip, 否则 kForward.
     [[nodiscard]] Verdict check_trade(const TradeRecord& rec) const;
@@ -146,8 +159,9 @@ public:
     /// 更新成交基准 (转发路径调用).
     void accept_trade(const TradeRecord& rec);
 
-    /// 最近 accept 的**父单**聚合行（登录完成协议「最后一条重推」用，Task 6）。
-    /// 基准为空返回 nullptr.
+    /// 最近写入且 **seq 最大**的父单聚合帧（同 seq 后写覆盖；登录完成协议「最后一条重推」用，
+    /// Task 6）。更低 seq 的写入不会覆盖它（见 {@link note_latest_parent}）。基准为空返回
+    /// nullptr.
     [[nodiscard]] const DzOrderReport* find_latest_order() const noexcept;
 
     /// 最近 accept 的成交. 基准为空返回 nullptr.
@@ -293,10 +307,10 @@ private:
 
     /// 记录「最近一条父单」供 find_latest_order 返回。
     ///
-    /// 语义 = **seq 最大**的那条（不是柜台时间最新）：消费方是登录完成后的「最后一条重推」，
-    /// 它要在委托帧与成交帧之间挑 seq 较大的一条推出去以对齐消费端的 `last_applied`
-    /// （契约 td-data-sync §2 的 seq 前缀不变量）。均价刷新帧带新 seq 但柜台时间不变，
-    /// 按 update_time 取会漏掉它。
+    /// 语义 = **seq 最大**的那条（不是柜台时间最新；同 seq 后写覆盖）：消费方是登录完成后的
+    /// 「最后一条重推」，它要在委托帧与成交帧之间挑 seq 较大的一条推出去以对齐消费端的
+    /// `last_applied`（契约 td-data-sync §2 的 seq 前缀不变量）。均价刷新帧带新 seq 但柜台
+    /// 时间不变，按 update_time 取会漏掉它。写入 seq 更低的帧会被单调规则忽略。
     void note_latest_parent(const OrderRecord& row);
 
     /// 用计划/回报事实拼出一条 leg 行（未回报的计划 leg 用父单骨架 + `SUBMITTING`）。
@@ -314,7 +328,8 @@ private:
     /// 成交键集: (trading_day, exchange_id, trade_id).
     std::unordered_set<std::tuple<std::string, std::string, std::string>, detail::TradeKeyHash>
         trade_keys_;
-    /// 最近 accept 的父单聚合帧 / 成交帧 (SHM 帧格式, 供 find_latest_* 返回).
+    /// 最近写入的父单聚合帧（**seq 最大**，同 seq 后写覆盖）/ 最后写入的成交帧
+    /// (SHM 帧格式, 供 find_latest_* 返回).
     DzOrderReport latest_order_{};
     DzTradeReport latest_trade_{};
     bool has_order_ = false;
