@@ -150,9 +150,10 @@ void ReportFilter::add_leg_slot(ParentEntry& parent,
     LegSlot slot;
     slot.order_ref = normalize_order_ref(order_ref);
     if (slot.order_ref.empty()) {
-        // 无 OrderRef = 没有 leg 身份：建槽只会造出撤不掉、去重命不中的幽灵 leg。
-        // 单值路径旧行为本就不建槽；数组里出现空 ref 属损坏数据，统一跳过比造幽灵槽安全
-        // （三条装载路径因此口径一致）。
+        // 装载路径对空 ref 保持既有口径：不建槽、不登记 `p:<order_id>` 去重键（装载基准里
+        // 空 ref 的重放仍走 kForward）。实时回报路径的空 ref 槽由 `accept_leg_report` 建在
+        // 当前进程内并参与去重；装载不重建该退化槽，避免重启后多出撤不掉（`active_leg_refs`
+        // 跳过空 ref）的幽灵 leg。三条装载路径因此口径一致。
         return;
     }
     slot.position_effect = position_effect;

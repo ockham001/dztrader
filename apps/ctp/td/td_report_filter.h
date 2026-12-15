@@ -79,6 +79,8 @@ public:
 
     /// 从 DB 全量装载构造基准 (orders/trades 为该账户全部历史行).
     /// 装载即视为已 accept: 重放同一批行全 kSkip.
+    /// 例外：`order_ref` 为空的行不重建 leg 槽（`add_leg_slot` 跳过空 ref），其重放按
+    /// kForward 处理——空 ref 的父单粒度去重键只在进程内由 `accept_leg_report` 登记。
     ///
     /// 装载行是**父单聚合行**（`orders` 表每父单一行）。多 leg 父单的行带 `ext.legs` 数组，
     /// 装载**逐 leg 重建槽**（#583 / ADR 0067 决策 4）：撤单要按 leg 定位、冻结要按 leg 种入，
