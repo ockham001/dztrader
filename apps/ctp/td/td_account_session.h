@@ -209,7 +209,7 @@ public:
 
     // === 业务接口 ===
     /// 下单. 内部: 枚举校验 -> 就绪/合约/指令检查 (`check_order_risk`) -> 拆单规划
-    /// (`plan_order`) -> 逐 leg (order_ref 递增 -> 映射表登记 -> 发送钩子 / `ReqOrderInsert`
+    /// (`plan_order`) -> 逐 leg (order_ref 递增 -> 映射表登记 -> `ReqOrderInsert`
     /// -> 撤单定位登记).
     /// **指令检查的开关与阈值全部来自拍平后的规则快照**（ADR 0068 决策 9）：
     /// `ResolvedRules::risk_enabled` 关闭时一条分支跳过全部拦截规则；未配置阈值时
@@ -412,9 +412,9 @@ public:
     /// 测试夹具专用：把一条 `order_ref → order_id` 登记进 `order_ref_map_`。
     /// 存在的唯一理由：**下单被拒的两路**（`on_rsp_order_insert` /
     /// `on_err_rtn_order_insert`）先按 OrderRef 查本地单，查不到就直接返回、不写回报也不
-    /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入；#576 起
-    /// `place_order()` 可用报单发送钩子在无柜台环境驱动，但只验「柜台拒单回来以后」这段的
-    /// 夹具不必先造一笔已发委托，直接注入同一条映射（生产时序不变：映射先于回报）。
+    /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入；#907 起测试经
+    /// 假 CTP 库在无柜台环境驱动 `place_order()`，但只验「柜台拒单回来以后」这段的夹具不必
+    /// 先造一笔已发委托，直接注入同一条映射（生产时序不变：映射先于回报）。
     /// 没有本注入口，「下单被拒进消息中心」在真会话上无法驱动——正是 #522 AC4「新增单测覆盖」
     /// 落空的原因（#539 B3）。
     ///
@@ -584,25 +584,6 @@ public:
     /// 测试夹具专用：缩短资金查询看门狗时长（默认 5 分钟）。
     /// 与 `set_instruments_load_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
     void set_trading_account_query_timeout_for_test(std::chrono::seconds timeout);
-    /// 撤单请求发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqOrderAction` 返回码。
-    ///
-    /// 为什么需要（#553）：`cancel_order()` 的判据全是**请求字段本身**——两条定位方式各自的
-    /// 必填字段是否齐全、方式 A 下是否混进了会话级旧值、`OrderActionRef` 是否递增。没有这个
-    /// 钩子，`api_` 只能由 `open()` 连柜台创建，这些字段**全仓无法被断言** —— 缺陷正是这样
-    /// 长期存在而门禁全绿（撤单字段缺 `UserID`/`InstrumentID`/`ExchangeID`/`OrderActionRef`，
-    /// 定位用会话三元组）。与其它七个发送钩子同形态。
-    using OrderActionSendFn = std::function<int(CThostFtdcInputOrderActionField&, int)>;
-    void set_order_action_send_hook(OrderActionSendFn hook);
-    /// 报单录入发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqOrderInsert` 返回码。
-    ///
-    /// 为什么需要（#576）：`place_order()` 的判据全在**发单点前后**——规划出的 leg 序列是否
-    /// 按要求发出、每笔 leg 的 `CombOffsetFlag` / `VolumeTotalOriginal` / `OrderRef` 是否独立、
-    /// 发单失败是否回滚、本地预冻结是否建立。而 `api_` 只能由 `open()` 创建（需连柜台），
-    /// 没有钩子时 `place_order` 只能测到「未就绪 / 校验拒单」为止，AUTO 拆单、风控拦截、
-    /// 预冻结三块行为无法证伪（`docs/unit-test-standard.md` §1.1 判定的失效测试形态）。
-    /// 与其余七个发送钩子完全同形态：空 = 生产走 `api_`，注入后走钩子。
-    using OrderInsertSendFn = std::function<int(CThostFtdcInputOrderField&, int)>;
-    void set_order_insert_send_hook(OrderInsertSendFn hook);
     /// 持仓查询发送钩子（测试注入；空 = 走 `api_`）。返回 `ReqQryInvestorPosition` 返回码。
     ///
     /// 为什么需要（#582）：本票的 AC「断线重连后冻结仍在」要求把会话摆到「已发单、未回报 →
@@ -610,7 +591,7 @@ public:
     /// `api_`，而 `api_` 只能由 `open()` 创建（需连柜台）；没有本钩子，那条链路在无柜台环境
     /// 走不到 `apply_position_query`，`rebuild_active_orders` 的重连面就无法证伪（而在
     /// `apply_order` 上再跑一遍同会话断言是恒真的——`position_rebuild_consumed_` 门会挡住）。
-    /// 与其余八个发送钩子完全同形态。
+    /// 与其余七个发送钩子完全同形态。
     using PositionQuerySendFn = std::function<int(CThostFtdcQryInvestorPositionField&, int)>;
     void set_position_query_send_hook(PositionQuerySendFn hook);
     /// 测试夹具专用：把一条 leg 的撤单定位上下文登记进 `order_ref_map_`（可多次调用以模拟
@@ -1444,8 +1425,6 @@ private:
     TradingAccountSendFn trading_account_send_hook_;
     AuthSendFn auth_send_hook_;
     LoginSendFn login_send_hook_;
-    OrderActionSendFn order_action_send_hook_;
-    OrderInsertSendFn order_insert_send_hook_;
     PositionQuerySendFn position_query_send_hook_;
     SettlementInfoSendFn settlement_info_send_hook_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。

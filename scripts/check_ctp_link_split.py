@@ -4,13 +4,14 @@
 ## 为什么需要
 
 ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库」（`dztd_ctp_fake`，
-实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单测试目标改链它、
-不再链真实 `thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。如果某个目标
-同时链了真实 CTP 运行库与假 CTP 库（例如切换目标时忘了删旧链路、或公共 `target_link_libraries`
-分支里两边都留着），链接器会静默选中一方：
+实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单（#906）与报单校验
+（#907）测试目标改链它、不再链真实 `thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。
+如果某个目标同时链了真实 CTP 运行库与假 CTP 库（例如切换目标时忘了删旧链路、或公共
+`target_link_libraries` 分支里两边都留着），链接器会静默选中一方：
 
 - 符号重复时不一定报错（静态库对象按需拉取），测试可能实际跑在真实库路径上或反过来；
-- Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已被 #906 移除）。
+- Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已随 #906 撤单、#907
+  报单校验迁移移除；生命周期目标待 #908）。
 
 所以「同一目标不得混链」必须是机械检查，不靠人眼读 CMake。本脚本静态解析仓库内
 所有 `CMakeLists.txt` / `*.cmake` 的 `target_link_libraries(...)`，计算每个目标
@@ -38,7 +39,7 @@ ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库�
 - 不解析 `if()` 条件：静态源码里同一目标的多条 `target_link_libraries` 会合并计入闭包，
   这正是希望拦下的「一边真实 CTP 运行库一边假 CTP 库」来源。`if(WIN32)` 等分支里重复声明同一链路
   不会误报（它们指向同一侧）；互斥分支分别链真实 CTP 库/假 CTP 库会合并判红，需拆成不同字面目标
-  （当前仓库唯一这种分支是撤单目标，已按字面目标名拆分）。
+  （当前仓库 CTP 链接面已全部按字面目标名显式声明，无这种分支）。
 
 ## 用法
 

@@ -13,10 +13,11 @@
  * 边界（诚实声明）：本目标不覆盖登录链（`open()` 需要连柜台）。
  * - 校验类用例停在 `Idle`：校验必然先于就绪检查命中——这恰好是本文件要钉的顺序（永久缺陷优先于
  *   暂态未就绪），「已知枚举穿过校验」的用例据「是否变成未就绪拒单」间接证明。
- * - 发单点用例（#576 起）用 `set_order_insert_send_hook` 注入发送钩子 +
- * `enter_ready_with_instrument()` 把会话摆到 Ready，从而在无柜台环境驱动 `place_order`
- * 的完整准入链（规划 → 逐 leg 发送）。 这是本文件与 `td_ctp_mapping_test`（纯函数）/
- * `td_cancel_order_test`（撤单字段）的分工边界。
+ * - 发单点用例（#576 起；#907 起迁移到假 CTP 库）经 `TestHarness` 构造工厂在构造期注入假
+ *   `CThostFtdcTraderApi`，再用 `enter_ready_with_instrument()` 把会话摆到 Ready，从而在无
+ *   柜台环境驱动 `place_order` 的完整准入链（规划 → 逐 leg 发送）。发单 / 撤单 / 查询请求
+ *   由测试后端 `FakeCtpBackend` 记录，响应经公开 `on_*` 注入，本目标不调用生产 `open()`。
+ *   这是本文件与 `td_ctp_mapping_test`（纯函数）/ `td_cancel_order_test`（撤单字段）的分工边界。
  * - 合约表用例（#578 起）同样直连真会话：`on_rsp_qry_instrument` 的装载分支把
  *   `InstrumentBrief` 写进表，`place_order` 从同一张表读；纯函数层测不到「值来自装载」。
  *
@@ -51,6 +52,7 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include "common/ctp_events.h"
+#include "fake_ctp/fake_ctp_backend.h"
 #include "instrument_row_fixture.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
@@ -59,6 +61,7 @@
 #include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
 #include "td/td_trading_rules.h"
+#include "td_test_harness.h"
 #include "shm_frame_reader.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -133,7 +136,6 @@ protected:
     dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
-    std::unique_ptr<AccountSession> session_;
     /// 登录日装载（生产 `load_trading_day_baseline`）用的只读库连接，生命周期覆盖整个用例。
     /// 装载后 `report_filter_` 才就位——外部单回报的帧归一必须走生产转发路径，不能只测
     /// 「没有过滤器」的兜底分支。
@@ -147,14 +149,19 @@ protected:
     };
     std::vector<Notification> notifications_;
 
-    /// 报单发送钩子捕获到的请求（**真正构造出的 CTP 报文**）。#576 起 place_order 的发单点
-    /// 不再依赖真柜台：规划结果是否真的发出去、字段是否正确由它断言。
-    struct SentOrder {
-        CThostFtdcInputOrderField field{};
-        int request_id = -1;
-    };
-    std::vector<SentOrder> sent_orders_;
-    int order_insert_ret_ = 0;  ///< 发送钩子返回码（0 = 成功；非 0 构造发单失败路径）
+    /// 会话 + 假 CTP API / 测试后端装配（#906 / ADR 0085）。
+    /// 声明在 notifications_ / read_db_ 之后：成员逆序析构时 harness_（及其会话）先释放，
+    /// notify lambda 捕获的 `this` 指向的 notifications_ 仍存活。
+    std::unique_ptr<test::TestHarness> harness_;
+    AccountSession* session_ = nullptr;  ///< 便捷访问；生命周期由 harness_ 持有
+
+    /// 假 CTP 测试后端：报单 / 撤单 / 合约查询 / 持仓查询的请求记录与返回码配置。
+    test::FakeCtpBackend& backend() { return harness_->backend(); }
+    /// 假 CTP 后端记录到的报单请求（**真正构造出的 CTP 报文**）。#576 起 place_order 的
+    /// 发单点经假 CTP 库执行：规划结果是否真的发出去、字段是否正确由它断言。
+    std::vector<test::FakeOrderInsertRequest>& sent_orders() {
+        return backend().order_insert_requests;
+    }
 
     static constexpr int32_t kDay = 20735;  ///< 20261009
     static constexpr const char* kTradingDayText = "20261009";
@@ -183,30 +190,25 @@ protected:
 
         writers_.start(dir_);
 
-        session_ = std::make_unique<AccountSession>(
+        harness_ = std::make_unique<test::TestHarness>(
             "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             [this](DzNotifyLevel level, const std::string& message, bool popup) {
                 notifications_.push_back(Notification{level, message, popup});
             });
+        ASSERT_NE(harness_->fake_api(), nullptr)
+            << "TestHarness must hold the fake CTP API created by the constructor factory";
+        session_ = &harness_->session();
         session_->set_trading_day(kDay);
-        // 空钩子 = 走生产 api_（本夹具没有 api_，未注入时 place_order 会在发单点前拒单）；
-        // 注入后走钩子（#576）。
-        session_->set_order_insert_send_hook([this](CThostFtdcInputOrderField& f, int req_id) {
-            SentOrder captured{};
-            captured.field = f;
-            captured.request_id = req_id;
-            sent_orders_.push_back(captured);
-            return order_insert_ret_;
-        });
         // Reader 从创建时刻的写位置起读, 必须在第一条帧产生之前建好.
         reader_.emplace(shm::Reader::create(channel_name_, shm_dir_, "val_reader"));
     }
 
     void TearDown() override {
+        session_ = nullptr;
+        harness_.reset();  // 先触发会话析构（disconnect → api_->Release()），再停 writers
         reader_.reset();
         read_db_.reset();
-        session_.reset();
         writers_.stop();
         queue_.reset();
         sem_.reset();
@@ -393,8 +395,8 @@ protected:
             make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, order_id);
         std::strcpy(req.strategy_id, strategy_id);
         session_->place_order(req);
-        ASSERT_EQ(sent_orders_.size(), 1u) << "the order must be sent before its report";
-        session_->on_rtn_order(order_report_for(sent_orders_.front().field));
+        ASSERT_EQ(sent_orders().size(), 1u) << "the order must be sent before its report";
+        session_->on_rtn_order(order_report_for(sent_orders().front().field));
         session_->flush_pending_order_reports_for_test();
         flush_persist();
 
@@ -413,16 +415,11 @@ protected:
         // ② 落库取同一个值（重定价 = 撤单 + REST 重下单，归属不能漂移）。
         EXPECT_EQ(scalar_text("SELECT strategy_id FROM orders"), strategy_id);
 
-        // ③ 回报补齐 OrderSysID → 撤单走方式 A 真的到达发送点（AC3）。
-        std::vector<CThostFtdcInputOrderActionField> cancels;
-        session_->set_order_action_send_hook(
-            [&cancels](CThostFtdcInputOrderActionField& f, int /*request_id*/) {
-                cancels.push_back(f);
-                return 0;
-            });
+        // ③ 回报补齐 OrderSysID → 撤单走方式 A 真的到达发送点（AC3；假 CTP 后端记录请求）。
+        const std::size_t cancels_before = backend().cancel_requests.size();
         EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(order_id));
-        ASSERT_EQ(cancels.size(), 1u);
-        EXPECT_STREQ(cancels.front().OrderSysID, "    900540")
+        ASSERT_EQ(backend().cancel_requests.size(), cancels_before + 1u);
+        EXPECT_STREQ(backend().cancel_requests.back().field.OrderSysID, "    900540")
             << "cancel must use the report-provided locator, not the source label";
     }
 
@@ -744,14 +741,15 @@ TEST_F(TdPlaceOrderValidationTest, LoginFailureOutsideLoggingInPushesNoNotificat
 }
 
 // ============================================================================
-// 发单点端到端 (#576): 规划结果真的经发送钩子发出去了
+// 发单点端到端 (#576; #907 迁移到假 CTP 库): 规划结果真的经假 CTP 后端发出去了
 //
 // 这些用例的存在理由：`place_order → ReqOrderInsert` 此前完全无法在无柜台环境执行（`api_`
-// 只能由 `open()` 创建）。钩子让「规划出几笔、每笔报文对不对」变成可断言事实；纯函数的判据
-// 在 `td_order_plan_test`，这里只钉「规划结果发出去」与「拒单原因面」两条。
+// 只能由 `open()` 创建）。假 CTP 库（经 `TestHarness` 构造工厂注入）让「规划出几笔、每笔
+// 报文对不对」变成可断言事实；纯函数的判据在 `td_order_plan_test`，这里只钉「规划结果发出去」
+// 与「拒单原因面」两条。
 // ============================================================================
 
-TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughHook) {
+TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughFakeApi) {
     enter_ready_with_instrument();
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_TODAY,
@@ -759,15 +757,15 @@ TEST_F(TdPlaceOrderValidationTest, PlaceOrderSendsPlannedLegThroughHook) {
     session_->place_order(req);
     flush_persist();
 
-    // 防静默空转（#576 AC）：钩子必须真的被调用，且次数 == 规划的 leg 数。
-    // 只断言「产生了 REJECTED 回报」是恒真断言——钩子缺失时同样成立。
+    // 防静默空转（#576 AC）：假 CTP 后端必须真的记录到请求，且次数 == 规划的 leg 数。
+    // 只断言「产生了 REJECTED 回报」是恒真断言——请求没发出时同样成立。
     const OrderPlan plan = plan_order(req, /*holding=*/nullptr, OrderPlanRules{});
     ASSERT_EQ(static_cast<int>(plan.plan_error), static_cast<int>(PlanError::None));
-    ASSERT_EQ(sent_orders_.size(), plan.leg_count)
+    ASSERT_EQ(sent_orders().size(), plan.leg_count)
         << "the planned legs must be exactly the legs actually sent";
-    ASSERT_EQ(sent_orders_.size(), 1u) << "an explicit offset must plan exactly one leg";
+    ASSERT_EQ(sent_orders().size(), 1u) << "an explicit offset must plan exactly one leg";
 
-    const SentOrder& sent = sent_orders_.front();
+    const test::FakeOrderInsertRequest& sent = sent_orders().front();
     EXPECT_EQ(sent.field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
     EXPECT_EQ(sent.field.Direction, THOST_FTDC_D_Sell);
     EXPECT_EQ(sent.field.VolumeTotalOriginal, req.volume);
@@ -796,11 +794,11 @@ TEST_F(TdPlaceOrderValidationTest, EachExplicitOffsetIsSentAsItsOwnLeg) {
     }
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), cases.size());
+    ASSERT_EQ(sent_orders().size(), cases.size());
     std::set<std::string> order_refs;
     int last_request_id = 0;
     for (std::size_t i = 0; i < cases.size(); ++i) {
-        const SentOrder& sent = sent_orders_[i];
+        const test::FakeOrderInsertRequest& sent = sent_orders()[i];
         EXPECT_EQ(sent.field.CombOffsetFlag[0], cases[i].second);
         order_refs.insert(sent.field.OrderRef);
         // RequestID 与 OrderRef 都必须逐 leg 递增（ADR 0067 决策 3）。
@@ -820,10 +818,10 @@ TEST_F(TdPlaceOrderValidationTest, SuccessfulSendRegistersReportAttributionMappi
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/540);
     session_->place_order(req);
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
 
     // 柜台回报按发出的 OrderRef 回来：映射登记若缺失/写错，回报会被归成外部单。
-    session_->on_rtn_order(order_report_for(sent_orders_.front().field));
+    session_->on_rtn_order(order_report_for(sent_orders().front().field));
     // #581 起聚合行在轮末 flush 时才取 seq 并落库（同轮合并推帧）。
     session_->flush_pending_order_reports_for_test();
     flush_persist();
@@ -929,13 +927,13 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
     enter_ready_with_instrument();
     // -1 = 网络失败：请求是否已到柜台不确定（不是「确定没发出去」的本地拒绝），所以映射必须
     // 回滚 —— 迟到的柜台回报要按外部单处理，绝不能错认成本地这笔已拒的委托。
-    order_insert_ret_ = -1;
+    backend().order_insert_return_code = -1;
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN, /*order_id=*/520);
     session_->place_order(req);
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the request was attempted; only the send result failed";
+    ASSERT_EQ(sent_orders().size(), 1u) << "the request was attempted; only the send result failed";
     // 模拟柜台仍接受了这笔单并回报（网络失败时可能发生）。
-    session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900520"));
+    session_->on_rtn_order(order_report_for(sent_orders().front().field, "    900520"));
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
@@ -963,17 +961,24 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureRejectsOrderAndRollsBackMapping) {
         << "the only local row for this order_id must be the local reject report";
 }
 
-TEST_F(TdPlaceOrderValidationTest, MissingApiWithoutHookRejectsInsteadOfDereferencingNull) {
-    // 生产 Ready 必带 api_（由 open() 创建）；这里是环境异常：既没有 api_ 也没有测试钩子。
-    // 判据 = 记 ERROR 并拒单，绝不解引用空指针（取消钩子即模拟「钩子缺失」）。
-    enter_ready_with_instrument();
-    session_->set_order_insert_send_hook(nullptr);
+TEST_F(TdPlaceOrderValidationTest, MissingApiRejectsInsteadOfDereferencingNull) {
+    // 生产 Ready 必带 api_（由 open() 创建）；这里是环境异常：会话既没有 api_ 也没有夹具注入的
+    // 假 CTP 库。判据 = 记 ERROR 并拒单，绝不解引用空指针。
+    //
+    // #907: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
+    // 而不是夹具里经工厂注入了假 CTP 库的会话——夹具会话有 api_ 会把这条路径绕过去。
+    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
+                        timer_queue_);
+    bare.set_trading_day(kDay);
+    bare.on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", 0.2));
+    bare.enter_ready_for_test();
     const DzOrderReq req =
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/530);
-    session_->place_order(req);
+    bare.place_order(req);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(harness_->backend().order_insert_requests.empty())
+        << "the fixture session must not send any order insert for the bare-session case";
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders"), 1);
     EXPECT_EQ(scalar_int("SELECT status FROM orders"), DZ_ORDER_REJECTED);
     EXPECT_EQ(scalar_text("SELECT remark FROM orders"), "交易接口未初始化")
@@ -990,9 +995,9 @@ TEST_F(TdPlaceOrderValidationTest, MissingApiWithoutHookRejectsInsteadOfDerefere
 
 TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     // 负向用例（#576 AC）：会话在 Idle 时下单，拒单必须是「交易未就绪」，**不是**任何风控规则。
-    // 这条钉住的混淆：钩子未被调用 ≠ 被风控拦截——place_order 在发单点前有多条早退分支
-    // （AUTO / 枚举校验 / 未就绪 / 未知合约 / 风控 / 规划失败 / 空规划 / 接口缺失），任何一条都满足
-    // 「钩子没被调用」这个弱断言，所以拒单断言必须走原因面。
+    // 这条钉住的混淆：没有请求发到假 CTP 后端 ≠ 被风控拦截——place_order 在发单点前有多条早退
+    // 分支（AUTO / 枚举校验 / 未就绪 / 未知合约 / 风控 / 规划失败 / 空规划 / 接口缺失），任何
+    // 一条都满足「后端没有记录到报单」这个弱断言，所以拒单断言必须走原因面。
     ASSERT_EQ(session_->state(), TdState::Idle);
     // 风控显式打开且阈值必然违规（手数 2 > 上限 1）：未就绪必须**先于**风控拒单。
     // 顺序若反了，remark 会变成「风控拒绝: ...」并写 RISK_REJECT 帧——下面两条断言即红。
@@ -1003,7 +1008,7 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
     session_->place_order(req);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
     bool saw_risk_reject_frame = false;
     const auto frames = read_frames();
     ASSERT_FALSE(frames.empty()) << "rejection must surface as a report frame";
@@ -1033,8 +1038,9 @@ TEST_F(TdPlaceOrderValidationTest, IdleRejectionReasonIsNotReadyNotRiskRule) {
 //   由 `TdApi::make_rules_snapshot` 传入）决定 `ResolvedRules::risk_enabled`，`place_order`
 //   从这里取有效值。测试不碰任何"第二个开关"——旧 `RiskGate::set_enabled` 已随接线删除。
 // - **拒单看原因面 + 确实没发出去**（ADR 0070 决策 5 的双重证据）：`DZ_FRAME_TD_RISK_REJECT`
-//   的 `rule_name`、`ORDER_REPORT.remark` 前缀「风控拒绝: 」、落库行状态、发送钩子零捕获，
-//   四者一起断言。「钩子没被调用」单项是弱断言——未就绪/未知合约/枚举非法/规划失败同样满足它。
+//   的 `rule_name`、`ORDER_REPORT.remark` 前缀「风控拒绝: 」、落库行状态、假 CTP 后端零报单
+//   记录，四者一起断言。「后端没有报单记录」单项是弱断言——未就绪/未知合约/枚举非法/规划失败
+//   同样满足它。
 // ============================================================================
 
 TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
@@ -1049,7 +1055,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskRejectionSurfacesRuleNameAsReasonFace) {
     session_->place_order(req);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty()) << "a risk-rejected order must never reach the counter";
+    EXPECT_TRUE(sent_orders().empty()) << "a risk-rejected order must never reach the counter";
     const auto frames = read_frames();
     // 帧存在性 + 规则名是**独立的**原因面断言：只在「帧存在时」检查 payload 内容，会让
     // `write_risk_reject` 整帧缺失时用例照样绿（remark 与落库由 reject_order 负责，与帧
@@ -1088,11 +1094,11 @@ TEST_F(TdPlaceOrderValidationTest, RiskDisabledSkipsEveryInterceptionRule) {
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u)
+    ASSERT_EQ(sent_orders().size(), 1u)
         << "with the switch off the order must reach the counter unchanged";
     // 报文内容也得是原样：价格没被「纠正」成网格价、量没被削过。
-    EXPECT_EQ(sent_orders_.front().field.LimitPrice, 3900.05);
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 1);
+    EXPECT_EQ(sent_orders().front().field.LimitPrice, 3900.05);
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 1);
     const auto frames = read_frames();
     EXPECT_TRUE(risk_rule_names(frames).empty())
         << "a disabled risk gate must not write a risk-reject frame";
@@ -1114,7 +1120,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksVolumeAboveInstrumentMax) {
     session_->place_order(req);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
     const std::vector<std::string> rules = risk_rule_names(read_frames());
     ASSERT_EQ(rules.size(), 1u) << "over-limit volume must produce exactly one risk reject";
     EXPECT_EQ(rules.front(), "max_order_volume");
@@ -1131,7 +1137,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksConfiguredThresholds) {
     session_->place_order(over_volume);
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
     std::vector<std::string> rules = risk_rule_names(read_frames());
     ASSERT_EQ(rules.size(), 1u);
     EXPECT_EQ(rules.front(), "max_order_volume");
@@ -1145,7 +1151,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskEnabledBlocksConfiguredThresholds) {
     session_->place_order(over_value);
     flush_persist();
 
-    EXPECT_EQ(sent_orders_.size(), 0u)
+    EXPECT_EQ(sent_orders().size(), 0u)
         << "the configured value limit must block an order whose notional exceeds it";
     rules = risk_rule_names(read_frames());
     ASSERT_EQ(rules.size(), 1u);
@@ -1161,8 +1167,8 @@ TEST_F(TdPlaceOrderValidationTest, RiskDoesNotInterceptVolumeBelowMinOrderVolume
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/615));
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the minimum lot size must not be intercepted locally";
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 1);
+    ASSERT_EQ(sent_orders().size(), 1u) << "the minimum lot size must not be intercepted locally";
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 1);
     EXPECT_TRUE(risk_rule_names(read_frames()).empty());
 }
 
@@ -1178,7 +1184,7 @@ TEST_F(TdPlaceOrderValidationTest, UnconfiguredThresholdsProduceNoRejection) {
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u)
+    ASSERT_EQ(sent_orders().size(), 1u)
         << "unconfigured (0) thresholds must not reject anything; mapping defaults to non-zero is "
            "the rollout bug this AC exists to prevent";
     EXPECT_TRUE(risk_rule_names(read_frames()).empty());
@@ -1194,7 +1200,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskSwitchTakesEffectOnNextOrderAfterSnapshot
     first.volume = 3;
     session_->place_order(first);
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 1u) << "switch off: the first order must go out";
+    ASSERT_EQ(sent_orders().size(), 1u) << "switch off: the first order must go out";
     (void)read_frames();  // 丢弃第一笔的帧，下面只看第二笔产生的帧
 
     session_->set_trading_rules(risk_snapshot(/*enabled=*/true, /*max_order_volume=*/2));
@@ -1204,7 +1210,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskSwitchTakesEffectOnNextOrderAfterSnapshot
     session_->place_order(second);
     flush_persist();
 
-    EXPECT_EQ(sent_orders_.size(), 1u) << "switch on: the over-limit order must be blocked";
+    EXPECT_EQ(sent_orders().size(), 1u) << "switch on: the over-limit order must be blocked";
     const std::vector<std::string> rules = risk_rule_names(read_frames());
     ASSERT_EQ(rules.size(), 1u);
     EXPECT_EQ(rules.front(), "max_order_volume")
@@ -1239,7 +1245,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsUnknownInstrumentDefense) {
         }
         EXPECT_TRUE(saw_unknown) << "risk_enabled=" << risk_enabled;
     }
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
 }
 
 TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
@@ -1259,7 +1265,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/620));
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
     const auto frames = read_frames();
     EXPECT_TRUE(risk_rule_names(frames).empty())
         << "an invalid AUTO table must fail closed, not be a risk reject";
@@ -1284,7 +1290,7 @@ TEST_F(TdPlaceOrderValidationTest, RiskOffKeepsInvalidAutoRulesDefense) {
 // 2. 暂停**不拦撤单** —— 这是刻意的行为差异，也是本票唯一会被误读成缺陷的地方。
 //
 // 为什么必须在会话级测：`place_order` 的暂停分支在 `is_ready()` 之后、风控之前，纯函数层
-// 看不到「钩子被调用了几次」——「暂停时一单都没发出去」只有钩子能证明。
+// 看不到「假 CTP 后端记录到几次报单」——「暂停时一单都没发出去」只有测试后端能证明。
 // ============================================================================
 
 TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectsNewOrderLocally) {
@@ -1295,9 +1301,9 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedRejectsNewOrderLocally) {
                                    /*order_id=*/601));
     flush_persist();
 
-    // 双重证据之一：委托确实没发出去（钩子零调用）。只断言有 REJECTED 回报是恒真的
-    // （未注入钩子时也会产生），因此这一条是核心判据。
-    EXPECT_TRUE(sent_orders_.empty())
+    // 双重证据之一：委托确实没发出去（假 CTP 后端零报单记录）。只断言有 REJECTED 回报是
+    // 恒真的（任何本地早退分支都会产生），因此这一条是核心判据。
+    EXPECT_TRUE(sent_orders().empty())
         << "a paused account must not send any order insert to the counter";
 
     // 双重证据之二：拒单回报可见且原因可读（ADR 0070 决策 5「错误提示及下单失败截图」）。
@@ -1326,7 +1332,7 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/602));
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the first order must go out before pausing";
+    ASSERT_EQ(sent_orders().size(), 1u) << "the first order must go out before pausing";
 
     session_->set_trading_paused(true);
     ASSERT_TRUE(session_->trading_paused());
@@ -1335,7 +1341,7 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/603));
     flush_persist();
-    EXPECT_EQ(sent_orders_.size(), 1u) << "the paused order must not be sent";
+    EXPECT_EQ(sent_orders().size(), 1u) << "the paused order must not be sent";
 
     // 撤单：必须发出。`cancel_order` 刻意不看 `trading_paused_`（实现处的注释说明了理由）。
     //
@@ -1345,24 +1351,20 @@ TEST_F(TdPlaceOrderValidationTest, TradingPausedDoesNotBlockCancel) {
     //    且没有柜台回报带来 `order_sys_id` → 方式 A 与方式 B 都不可用，撤单会以
     //    「no_usable_locator」本地失败。用生产同款注入口补一条方式 B 的完整定位
     //    （`td_cancel_order_test` 也是这么造的）。
-    // 2. **撤单发送钩子**：本夹具默认只注入报单钩子，`api_` 为空时撤单会以「执行环境缺失」
-    //    本地失败（`PartiallySent`）。
+    // 2. **假 CTP 后端记录**：夹具经 TestHarness 构造工厂注入假 CTP 库，撤单经生产
+    //    `api_->ReqOrderAction` 到达假后端并被记录（不再是「执行环境缺失」）。
     session_->seed_cancel_context_for_test(
         /*order_id=*/602, CancelContext{.order_ref = "000000000001",
                                         .exchange_id = "CFFEX",
                                         .instrument_id = "IF2506",
                                         .front_id = 11,
                                         .session_id = 22});
-    int cancel_sent = 0;
-    session_->set_order_action_send_hook(
-        [&cancel_sent](CThostFtdcInputOrderActionField&, int /*request_id*/) {
-            ++cancel_sent;
-            return 0;
-        });
+    const std::size_t cancels_before = backend().cancel_requests.size();
     const CancelOutcome outcome = session_->cancel_order(602);
     EXPECT_EQ(outcome, CancelOutcome::AllSent)
         << "cancel must still go out while trading is paused";
-    EXPECT_EQ(cancel_sent, 1) << "the cancel request must actually reach the send point";
+    EXPECT_EQ(backend().cancel_requests.size(), cancels_before + 1u)
+        << "the cancel request must actually reach the send point";
 }
 
 TEST_F(TdPlaceOrderValidationTest, TradingResumeAllowsOrderAgain) {
@@ -1372,13 +1374,13 @@ TEST_F(TdPlaceOrderValidationTest, TradingResumeAllowsOrderAgain) {
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/604));
     flush_persist();
-    EXPECT_TRUE(sent_orders_.empty());
+    EXPECT_TRUE(sent_orders().empty());
 
     session_->set_trading_paused(false);
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/605));
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 1u) << "orders must go out again after resuming";
+    ASSERT_EQ(sent_orders().size(), 1u) << "orders must go out again after resuming";
 }
 
 TEST_F(TdPlaceOrderValidationTest, SessionStartsUnpausedAndOnlyRejectsAfterPausing) {
@@ -1393,14 +1395,14 @@ TEST_F(TdPlaceOrderValidationTest, SessionStartsUnpausedAndOnlyRejectsAfterPausi
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/606));
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 1u) << "an unpaused session must send normally";
+    ASSERT_EQ(sent_orders().size(), 1u) << "an unpaused session must send normally";
 
     // 显式暂停后才拒（与 TradingPausedRejectsNewOrderLocally 同判据，此处只需确认状态切换生效）。
     session_->set_trading_paused(true);
     session_->place_order(make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN,
                                    /*order_id=*/607));
     flush_persist();
-    EXPECT_EQ(sent_orders_.size(), 1u) << "the paused order must not be sent";
+    EXPECT_EQ(sent_orders().size(), 1u) << "the paused order must not be sent";
 }
 
 // ============================================================================
@@ -1432,7 +1434,7 @@ std::shared_ptr<const TradingRulesSnapshot> snapshot_with_auto_sequence(
 
 TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
     // AC1：策略发 AUTO 不再收到「AUTO 开平未实现」。判据不能只看「没有 Rejected 帧」——
-    // 必须同时断言钩子真的被调用（否则「什么也没发生」也会通过）。
+    // 必须同时断言假 CTP 后端真的记录到报单（否则「什么也没发生」也会通过）。
     enter_ready_with_instrument();  // CFFEX + IF2506：非今昨拆分合约
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
@@ -1443,11 +1445,11 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderIsNoLongerRejectedAndSendsOneLeg) {
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u) << "an AUTO order must reach the counter";
+    ASSERT_EQ(sent_orders().size(), 1u) << "an AUTO order must reach the counter";
     // 非今昨拆分合约 + **无持仓** → 塌缩后平仓档没有可平量，量全落到表尾开仓，因此报文开平
     // 唯一确定是 `Open`。断言唯一值而不是 `Open || Close` 析取：后者对「塌缩路径把
     // CloseToday/CloseYesterday 漏了出来」这类回归无判别力（review #580 finding 7）。
-    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
+    EXPECT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
         << "flat position + non-split instrument must resolve to a single Open leg";
     // 不得同时写一条拒单回报。
     for (const auto& frame : read_frames()) {
@@ -1477,10 +1479,10 @@ TEST_F(TdPlaceOrderValidationTest, AutoClosesPositionOnNonSplitInstrumentAsPlain
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u) << "sufficient position on a split-less instrument = 1 leg";
-    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_Close)
+    ASSERT_EQ(sent_orders().size(), 1u) << "sufficient position on a split-less instrument = 1 leg";
+    EXPECT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_Close)
         << "collapsed sequence must emit a plain Close";
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 5);
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 5);
 }
 
 TEST_F(TdPlaceOrderValidationTest, AutoClosesYesterdayFirstOnShfeWithDefaultSequence) {
@@ -1509,10 +1511,10 @@ TEST_F(TdPlaceOrderValidationTest, AutoClosesYesterdayFirstOnShfeWithDefaultSequ
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u);
-    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
+    ASSERT_EQ(sent_orders().size(), 1u);
+    EXPECT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
         << "the factory default sequence must consume yesterday first";
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 3);
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 3);
 }
 
 TEST_F(TdPlaceOrderValidationTest, AutoDefaultsToFactorySequenceWhenNothingConfigured) {
@@ -1546,8 +1548,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoDefaultsToFactorySequenceWhenNothingConfi
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the factory default sequence must make AUTO work";
-    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
+    ASSERT_EQ(sent_orders().size(), 1u) << "the factory default sequence must make AUTO work";
+    EXPECT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday)
         << "the factory default is [CloseYesterday, CloseToday, Open]";
 }
 
@@ -1576,8 +1578,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoOrderReportKeepsParentOrderIdAndAutoEffec
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
     session_->place_order(req);
     // 柜台回报按 leg 的 OrderRef 回来（真实回报链，不是伪造）：状态推到部分成交。
-    ASSERT_EQ(sent_orders_.size(), 1u);
-    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900706");
+    ASSERT_EQ(sent_orders().size(), 1u);
+    OnRtnOrderField rpt = order_report_for(sent_orders().front().field, "    900706");
     rpt.order.OrderStatus = THOST_FTDC_OST_PartTradedQueueing;
     rpt.order.VolumeTraded = 1;
     session_->on_rtn_order(rpt);
@@ -1625,7 +1627,7 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsWhenRulesNeverInjected) {
         make_req(DZ_PRICE_LIMIT, DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_AUTO, /*order_id=*/707));
     flush_persist();
 
-    EXPECT_TRUE(sent_orders_.empty()) << "without flattened rules AUTO must fail closed";
+    EXPECT_TRUE(sent_orders().empty()) << "without flattened rules AUTO must fail closed";
     const auto frames = read_frames();
     ASSERT_FALSE(frames.empty());
     const shm::FrameView view(frames.front().get());
@@ -1638,7 +1640,7 @@ TEST_F(TdPlaceOrderValidationTest, AutoRejectsWhenRulesNeverInjected) {
 TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     // #581（替代 #580 的「多 leg 一律拒单」边界）：需要补开仓的情形必须**整笔发出去**，
     // 且每个 leg 的 `CombOffsetFlag` / 量都按顺序表解析结果逐笔不同。
-    // 判据在报文层（发送钩子捕获的 `CThostFtdcInputOrderField`），不是读规划结果。
+    // 判据在报文层（假 CTP 后端记录的 `CThostFtdcInputOrderField`），不是读规划结果。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     // 会话级 FrontID/SessionID（方式 B 撤单定位）：生产由登录响应写入，本夹具没有柜台。
@@ -1666,41 +1668,37 @@ TEST_F(TdPlaceOrderValidationTest, AutoSendsEveryLegOfAMultiLegPlan) {
     flush_persist();
 
     // ① 两笔真的发到了柜台，且每笔的 order_ref 独立递增（ADR 0067 决策 3：CTP 要求唯一）。
-    ASSERT_EQ(sent_orders_.size(), 2u)
+    ASSERT_EQ(sent_orders().size(), 2u)
         << "a plan with two legs must send both, never only the first";
-    EXPECT_NE(std::string(sent_orders_[0].field.OrderRef),
-              std::string(sent_orders_[1].field.OrderRef))
+    EXPECT_NE(std::string(sent_orders()[0].field.OrderRef),
+              std::string(sent_orders()[1].field.OrderRef))
         << "each leg needs its own OrderRef";
-    EXPECT_NE(sent_orders_[0].request_id, sent_orders_[1].request_id)
+    EXPECT_NE(sent_orders()[0].request_id, sent_orders()[1].request_id)
         << "each leg needs its own RequestID";
 
     // ② 开平与量按顺序表：平昨 2 + 开 3（表尾开仓接住剩余量）。
-    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_[0].field.VolumeTotalOriginal, 2);
-    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
-    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3);
+    EXPECT_EQ(sent_orders()[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders()[0].field.VolumeTotalOriginal, 2);
+    EXPECT_EQ(sent_orders()[1].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
+    EXPECT_EQ(sent_orders()[1].field.VolumeTotalOriginal, 3);
 
     // ②-b **刚提交、回报未到就撤单**（#583）：父单的 2 条 leg 各发一次撤单请求。
     // 这一层钉的是 `place_order()` 真的按 leg 登记了定位上下文 —— 旧单槽实现下第 2 条 leg
     // 会覆盖第 1 条，这里只会发出 1 条请求。（纯层「N 条互不覆盖」见
     // td_account_session_pure_test。）
-    std::vector<std::string> cancel_refs;
-    session_->set_order_action_send_hook(
-        [&cancel_refs](CThostFtdcInputOrderActionField& f, int /*request_id*/) {
-            cancel_refs.emplace_back(f.OrderRef);
-            return 0;
-        });
+    const std::size_t cancels_before = backend().cancel_requests.size();
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(req.order_id));
-    ASSERT_EQ(cancel_refs.size(), 2u)
+    ASSERT_EQ(backend().cancel_requests.size(), cancels_before + 2u)
         << "cancelling the parent must reach every leg registered by place_order";
-    EXPECT_NE(cancel_refs[0], cancel_refs[1])
+    EXPECT_NE(std::string(backend().cancel_requests[cancels_before].field.OrderRef),
+              std::string(backend().cancel_requests[cancels_before + 1].field.OrderRef))
         << "each cancel request locates its own leg (distinct OrderRef, method B)";
 
     // ③ 两条 leg 回报到达后，策略侧仍然只看到**一条**父单行（不是两行）。
     // 「已发出、未回报」的委托**不**入 `orders`：落库由回报驱动（#582 的本地预冻结只写
     // 内存里的活动委托表，不落库），因此这里必须先把两条 leg 的回报喂进来。
-    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
-        session_->on_rtn_order(order_report_for(sent_orders_[i].field));
+    for (std::size_t i = 0; i < sent_orders().size(); ++i) {
+        session_->on_rtn_order(order_report_for(sent_orders()[i].field));
     }
     session_->flush_pending_order_reports_for_test();
     flush_persist();
@@ -1758,16 +1756,16 @@ TEST_F(TdPlaceOrderValidationTest, AggregateRowCarriesMainLegCoordinatesAndOrder
     req.price_type = DZ_PRICE_LIMIT;
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
     session_->place_order(req);
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
 
-    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900714");
+    OnRtnOrderField rpt = order_report_for(sent_orders().front().field, "    900714");
     session_->on_rtn_order(rpt);
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
     // ① 主 leg 的 OrderRef 落到 `orders.ext.order_ref`（重启后重建映射与撤单定位的唯一来源）。
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_ref') FROM orders"),
-              std::string(sent_orders_.front().field.OrderRef));
+              std::string(sent_orders().front().field.OrderRef));
     // ② OrderSysID 同（撤单方式 A 与会话无关，是重启后仍可撤的依据）。
     EXPECT_EQ(scalar_text("SELECT json_extract(ext, '$.order_sys_id') FROM orders"), "    900714");
     // ②-b 单 leg 父单不写 `legs` 数组（#583）：单值键已完整表达该 leg，数组是纯冗余；
@@ -1811,11 +1809,11 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow)
     req.price_type = DZ_PRICE_LIMIT;
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
     session_->place_order(req);
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
 
     // 柜台同步拒单（OnRspOrderInsert 路径）。
     OnRspOrderInsertField f{};
-    f.input_order = sent_orders_.front().field;
+    f.input_order = sent_orders().front().field;
     CThostFtdcRspInfoField info{};
     info.ErrorID = 30;
     std::strcpy(info.ErrorMsg, "close today position insufficient");
@@ -1839,7 +1837,7 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectedLegKeepsErrorIdOnAggregateRow)
 TEST_F(TdPlaceOrderValidationTest, MarketAutoOrderSendsEveryLegAsMarket) {
     // 票面 AC5 的**报文层**判据：市价 AUTO 单拆出的每一笔 leg 都必须真的是市价单。
     // 规划层不携带 `price_type`（由发单层透传原请求），因此「每笔都是市价」只能在
-    // 发送钩子捕获的 `CThostFtdcInputOrderField.OrderPriceType` 上断言——
+    // 假 CTP 后端记录的 `CThostFtdcInputOrderField.OrderPriceType` 上断言——
     // 规划测试自己在注释里也把这条判据指到这里。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
@@ -1864,17 +1862,17 @@ TEST_F(TdPlaceOrderValidationTest, MarketAutoOrderSendsEveryLegAsMarket) {
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 3u) << "a market AUTO order is split by the same rules";
+    ASSERT_EQ(sent_orders().size(), 3u) << "a market AUTO order is split by the same rules";
     // 每一笔都是市价（`AnyPrice` 是 `to_input_order_field` 对 `DZ_PRICE_MARKET` 的映射结果）。
-    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
+    for (std::size_t i = 0; i < sent_orders().size(); ++i) {
         SCOPED_TRACE(i);
-        EXPECT_EQ(sent_orders_[i].field.OrderPriceType, THOST_FTDC_OPT_AnyPrice)
+        EXPECT_EQ(sent_orders()[i].field.OrderPriceType, THOST_FTDC_OPT_AnyPrice)
             << "every leg of a market AUTO order must itself be a market order";
     }
     // 开平仍按顺序表拆（市价不改变拆单规则，ADR 0069 决策 10）：前两笔平、末笔开。
-    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
-    EXPECT_EQ(sent_orders_[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
+    EXPECT_EQ(sent_orders()[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders()[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
+    EXPECT_EQ(sent_orders()[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open)
         << "the trailing leg is the open remainder";
 }
 
@@ -1894,16 +1892,8 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
         position_row("rb2701", 5, 3, 5.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
     flush_persist();
 
-    // 第 1 条成功、第 2 条失败（第 3 条根本不会被尝试）。
-    int call_index = 0;
-    session_->set_order_insert_send_hook(
-        [this, &call_index](CThostFtdcInputOrderField& f, int req_id) {
-            SentOrder captured{};
-            captured.field = f;
-            captured.request_id = req_id;
-            sent_orders_.push_back(captured);
-            return (call_index++ == 0) ? 0 : -1;
-        });
+    // 第 1 条成功、第 2 条失败（第 3 条根本不会被尝试）。假 CTP 后端按 FIFO 取返回码。
+    backend().order_insert_return_codes = {0, -1};
 
     DzOrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
@@ -1919,7 +1909,7 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
-    EXPECT_EQ(sent_orders_.size(), 2u) << "the third leg must not be attempted after a failure";
+    EXPECT_EQ(sent_orders().size(), 2u) << "the third leg must not be attempted after a failure";
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
         if (view.type() != DZ_FRAME_ORDER_REPORT) {
@@ -1930,7 +1920,7 @@ TEST_F(TdPlaceOrderValidationTest, MiddleLegSendFailureDropsEveryUnsentPlannedLe
     }
 
     // 唯一发出去的 leg 全成 → 父单全部成交（Σ leg 委托量只剩它）。
-    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field);
+    OnRtnOrderField rpt = order_report_for(sent_orders().front().field);
     rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
     rpt.order.VolumeTraded = 3;
     session_->on_rtn_order(rpt);
@@ -1971,7 +1961,7 @@ TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
     session_->place_order(req);
     flush_persist();
 
-    ASSERT_EQ(sent_orders_.size(), 3u) << "three legs must all be sent";
+    ASSERT_EQ(sent_orders().size(), 3u) << "three legs must all be sent";
     // 报文层：开平与量按 `[平昨, 平今, 开仓]`，OrderRef 各不相同。
     const std::array<std::pair<char, int>, 3> expected = {{
         {THOST_FTDC_OF_CloseYesterday, 3},
@@ -1981,15 +1971,15 @@ TEST_F(TdPlaceOrderValidationTest, ThreeLegPlanSharesOneParentOrderId) {
     std::set<std::string> refs;
     for (std::size_t i = 0; i < 3; ++i) {
         SCOPED_TRACE(i);
-        EXPECT_EQ(sent_orders_[i].field.CombOffsetFlag[0], expected[i].first);
-        EXPECT_EQ(sent_orders_[i].field.VolumeTotalOriginal, expected[i].second);
-        refs.insert(sent_orders_[i].field.OrderRef);
+        EXPECT_EQ(sent_orders()[i].field.CombOffsetFlag[0], expected[i].first);
+        EXPECT_EQ(sent_orders()[i].field.VolumeTotalOriginal, expected[i].second);
+        refs.insert(sent_orders()[i].field.OrderRef);
     }
     EXPECT_EQ(refs.size(), 3u) << "each leg needs its own OrderRef";
 
     // 策略可见面：三条 leg 的回报全部聚合到**同一个**父单 id。
-    for (std::size_t i = 0; i < sent_orders_.size(); ++i) {
-        OnRtnOrderField rpt = order_report_for(sent_orders_[i].field);
+    for (std::size_t i = 0; i < sent_orders().size(); ++i) {
+        OnRtnOrderField rpt = order_report_for(sent_orders()[i].field);
         rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
         rpt.order.VolumeTraded = expected[i].second;
         session_->on_rtn_order(rpt);
@@ -2030,16 +2020,8 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
         position_row("rb2701", 2, 2, 2.0 * 10.0 * 3500.0, THOST_FTDC_PD_Long, /*is_last=*/true));
     flush_persist();
 
-    // 第 1 条成功、第 2 条失败（钩子按调用次数决定返回码）。
-    int call_index = 0;
-    session_->set_order_insert_send_hook(
-        [this, &call_index](CThostFtdcInputOrderField& f, int req_id) {
-            SentOrder captured{};
-            captured.field = f;
-            captured.request_id = req_id;
-            sent_orders_.push_back(captured);
-            return (call_index++ == 0) ? 0 : -1;
-        });
+    // 第 1 条成功、第 2 条失败（假 CTP 后端按 FIFO 取返回码）。
+    backend().order_insert_return_codes = {0, -1};
 
     DzOrderReq req{};
     std::strcpy(req.strategy_id, "strat1");
@@ -2056,7 +2038,7 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     flush_persist();
 
     // ① 两笔都尝试过（第 2 笔失败是发送结果，不是没试）。
-    ASSERT_EQ(sent_orders_.size(), 2u);
+    ASSERT_EQ(sent_orders().size(), 2u);
     // ② **不得**出现整笔 REJECTED 的回报：委托在柜台上已经部分成立。
     for (const auto& frame : read_frames()) {
         const shm::FrameView view(frame.get());
@@ -2068,7 +2050,7 @@ TEST_F(TdPlaceOrderValidationTest, PartialLegSendFailureDoesNotRejectTheWholePar
     }
     // ③ 第 1 条 leg 的映射仍在（它的回报还要被正确归到本父单）。
     //    `on_rtn_order` 能认出它 → 落库的 strategy_id 是 strat1 而不是 /external。
-    OnRtnOrderField rpt = order_report_for(sent_orders_.front().field, "    900710");
+    OnRtnOrderField rpt = order_report_for(sent_orders().front().field, "    900710");
     rpt.order.OrderStatus = THOST_FTDC_OST_AllTraded;
     rpt.order.VolumeTraded = 2;
     session_->on_rtn_order(rpt);
@@ -2113,9 +2095,9 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
     session_->place_order(req);
     // 柜台回报：已挂单、尚未成交。leg 的真实开平是 CloseYesterday（默认顺序表首元素）。
-    ASSERT_EQ(sent_orders_.size(), 1u);
-    ASSERT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    session_->on_rtn_order(order_report_for(sent_orders_.front().field, "    900709"));
+    ASSERT_EQ(sent_orders().size(), 1u);
+    ASSERT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    session_->on_rtn_order(order_report_for(sent_orders().front().field, "    900709"));
     session_->flush_pending_order_reports_for_test();
     flush_persist();
 
@@ -2140,8 +2122,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
     // 第 2528 行（重建冻结）本身的会话级用例不放在这里：`apply_position_query` 由
     // `on_rsp_qry_investor_position` 的 is_last 分支驱动，而该响应要先过
     // `query_gen_ == generation_ && request_id == position_query_request_id_` 两道门。
-    // 本夹具没有持仓查询发送钩子，摆不出这条链（`enter_ready_for_test` 只改状态机，
-    // 不打开查询链）。强行构造会得到一条恒真断言（响应被丢弃、冻结恰好仍是 3）——
+    // 本用例不在此重走登录链摆出这条链（`enter_ready_for_test` 只改状态机，不打开查询链）。
+    // 强行构造会得到一条恒真断言（响应被丢弃、冻结恰好仍是 3）——
     // 正是 `docs/unit-test-standard.md` §1.1 的失效形态。
     // 该行由 `td_day_load_test.RebuildRestoresLegOffsetForFreezeReconstruction` 从**数据面**
     // 覆盖（重建读的记录里带 leg 真实开平，且该用例在 `leg_effect()` 退化时变红）。
@@ -2205,13 +2187,11 @@ TEST_F(TdPlaceOrderValidationTest, UnrecognizedExchangeCountIsFlushedAtLoadEnd) 
     // ERROR 日志。用「is_last 带错误」收口：走失败出口（不发起持仓查询），但 ERROR 汇总与
     // 清零在状态判断之前执行。
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);
-    int query_request_id = 0;
-    session_->set_instrument_send_hook([&query_request_id](CThostFtdcQryInstrumentField&, int id) {
-        query_request_id = id;
-        return 0;
-    });
     session_->request_instrument_query_for_test();
-    ASSERT_GT(query_request_id, 0) << "the instrument query must actually be sent";
+    ASSERT_EQ(backend().instrument_query_requests.size(), 1u)
+        << "the instrument query must actually be sent";
+    const int query_request_id = backend().instrument_query_requests.back().request_id;
+    ASSERT_GT(query_request_id, 0) << "the instrument query must be recorded with a request id";
 
     auto row = instrument_row("xx2701", "NEWEX", 0.5, "xx");
     row.request_id = query_request_id;  // 不匹配的响应会被整条丢弃（恒真陷阱）
@@ -2244,8 +2224,9 @@ TEST_F(TdPlaceOrderValidationTest, InstrumentAndHoldingMapsArePreReserved) {
     constexpr std::size_t kMeasuredInstruments = 17465;  // .dztrader_dev/db/trade.db 实测
 
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);
-    session_->set_instrument_send_hook([](CThostFtdcQryInstrumentField&, int) { return 0; });
     session_->request_instrument_query_for_test();
+    ASSERT_EQ(backend().instrument_query_requests.size(), 1u)
+        << "the instrument query must actually be sent (otherwise the reservation is vacuous)";
 
     const auto [instrument_buckets, holding_buckets] =
         session_->instrument_table_bucket_counts_for_test();
@@ -2360,12 +2341,6 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
                                         .session_id = 22});
     session_->set_trading_rules(make_snapshot(/*global_max_volume=*/10, "", 0));
 
-    int cancel_sent = 0;
-    session_->set_order_action_send_hook([&cancel_sent](CThostFtdcInputOrderActionField&, int) {
-        ++cancel_sent;
-        return 0;
-    });
-
     // 盘中改配置：整体替换规则快照。
     session_->set_trading_rules(make_snapshot(/*global_max_volume=*/99, "IF", 5));
 
@@ -2377,9 +2352,10 @@ TEST_F(TdPlaceOrderValidationTest, ConfigChangeDoesNotTouchInFlightOrderMappings
     // 品种层 `IF` 覆盖成 5（合约 `IF2506` 没有自己的层）→ 5 是这次替换后该合约的有效值。
     EXPECT_EQ(brief->resolved_rules->max_order_volume, 5);
 
+    const std::size_t cancels_before = backend().cancel_requests.size();
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
         << "replacing the rules snapshot must not drop in-flight order locators";
-    EXPECT_EQ(cancel_sent, 1);
+    EXPECT_EQ(backend().cancel_requests.size(), cancels_before + 1u);
 }
 
 // ============================================================================
@@ -2412,7 +2388,7 @@ TEST_F(TdPlaceOrderValidationTest, CloseOrderFreezesPositionBeforeAnyReportArriv
                                      /*order_id=*/801,
                                      /*volume=*/2));
 
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the leg must have been sent";
+    ASSERT_EQ(sent_orders().size(), 1u) << "the leg must have been sent";
     // **一笔回报都没喂**。若冻结依赖回报，这里读不到任何持仓帧。
     const auto frames = read_frames();
     const auto frozen = dztrader::test::last_position_frame(frames, "rb2701", DZ_DIRECTION_LONG);
@@ -2449,8 +2425,8 @@ TEST_F(TdPlaceOrderValidationTest, SecondCloseOrderSeesTheFirstOrdersFreeze) {
         make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY, /*order_id=*/811,
                    /*volume=*/10);
     session_->place_order(first);
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the first close must be sent";
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 10);
+    ASSERT_EQ(sent_orders().size(), 1u) << "the first close must be sent";
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 10);
 
     // 第二笔：**没有回报进来**，只有第一笔的本地预冻结。
     DzOrderReq second = first;
@@ -2460,13 +2436,13 @@ TEST_F(TdPlaceOrderValidationTest, SecondCloseOrderSeesTheFirstOrdersFreeze) {
     session_->place_order(second);
 
     // 第一笔平昨 10 + 第二笔：可用量只剩 5 → 平昨 5 + 开 5（两 leg）。
-    ASSERT_EQ(sent_orders_.size(), 3u)
+    ASSERT_EQ(sent_orders().size(), 3u)
         << "the second order must be planned against the reduced availability";
-    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 5)
+    EXPECT_EQ(sent_orders()[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders()[1].field.VolumeTotalOriginal, 5)
         << "the second close must only take what the first one left available";
-    EXPECT_EQ(sent_orders_[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
-    EXPECT_EQ(sent_orders_[2].field.VolumeTotalOriginal, 5)
+    EXPECT_EQ(sent_orders()[2].field.CombOffsetFlag[0], THOST_FTDC_OF_Open);
+    EXPECT_EQ(sent_orders()[2].field.VolumeTotalOriginal, 5)
         << "the remainder is caught by the trailing open leg (no 'partial close' rejection)";
 }
 
@@ -2485,13 +2461,13 @@ TEST_F(TdPlaceOrderValidationTest, ReportCorrectsPreFreezeAndReleasesTheRemainde
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      /*order_id=*/821,
                                      /*volume=*/5));
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 5)
         << "precondition: the leg must be pre-frozen at its full volume";
 
     // ① 回报：部分成交 2 手、仍在队列 (非终态) → 冻结应为 5 - 2 = 3。
-    OnRtnOrderField partial = order_report_for(sent_orders_.front().field, "    900821");
+    OnRtnOrderField partial = order_report_for(sent_orders().front().field, "    900821");
     partial.order.OrderStatus = THOST_FTDC_OST_PartTradedQueueing;
     partial.order.VolumeTraded = 2;
     session_->on_rtn_order(partial);
@@ -2505,7 +2481,7 @@ TEST_F(TdPlaceOrderValidationTest, ReportCorrectsPreFreezeAndReleasesTheRemainde
     //    `PART_TRADED`（td_ctp_mapping.cpp 的已知待验证假设，ADR 0069 Consequences），
     //    用它当终态会让本用例的期望依赖一个尚未证实的语义。撤单的终态面用 `'5'` 表达，
     //    与「部分成交后撤单」的柜台真实序列一致（CTP 文档的 FAK 序列终点也是 `'5'`）。
-    OnRtnOrderField cancelled = order_report_for(sent_orders_.front().field, "    900821");
+    OnRtnOrderField cancelled = order_report_for(sent_orders().front().field, "    900821");
     cancelled.order.OrderStatus = THOST_FTDC_OST_Canceled;
     cancelled.order.VolumeTraded = 2;
     session_->on_rtn_order(cancelled);
@@ -2524,11 +2500,11 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
     flush_persist();
     (void)read_frames();
 
-    order_insert_ret_ = -1;  // 网络失败
+    backend().order_insert_return_code = -1;  // 网络失败
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      /*order_id=*/831,
                                      /*volume=*/3));
-    ASSERT_EQ(sent_orders_.size(), 1u) << "the send was attempted (and failed)";
+    ASSERT_EQ(sent_orders().size(), 1u) << "the send was attempted (and failed)";
     flush_persist();
 
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
@@ -2538,18 +2514,18 @@ TEST_F(TdPlaceOrderValidationTest, SendFailureReleasesPreFreezeImmediately) {
     // 显式开平标志直通为单 leg 且量恒等于请求量（ADR 0069 决策 12：规划层不做持仓量校验），
     // 因此拿一笔显式 `CloseYesterday` 5 手去断言 `VolumeTotalOriginal == 5` 是恒真的
     // —— 残余冻结 3 也照样是 5，这个断言区分不了「释放了」与「没释放」。
-    order_insert_ret_ = 0;
-    sent_orders_.clear();
+    backend().order_insert_return_code = 0;
+    sent_orders().clear();
     session_->set_trading_rules(
         snapshot_with_auto_sequence({DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
                                      /*order_id=*/832, /*volume=*/5));
-    ASSERT_EQ(sent_orders_.size(), 1u)
+    ASSERT_EQ(sent_orders().size(), 1u)
         << "with no residue all 5 lots are closable in a single leg (residue 3 would leave 2 "
            "closable and produce a close leg + an open leg)";
-    EXPECT_EQ(sent_orders_.front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_.front().field.VolumeTotalOriginal, 5)
+    EXPECT_EQ(sent_orders().front().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders().front().field.VolumeTotalOriginal, 5)
         << "the released freeze must be fully available to the next order";
 }
 
@@ -2566,13 +2542,13 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectionReleasesPreFreeze) {
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_CLOSE_YESTDAY,
                                      /*order_id=*/841,
                                      /*volume=*/4));
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
     flush_persist();
     ASSERT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 4);
 
     // 柜台同步拒单。
     OnRspOrderInsertField f{};
-    f.input_order = sent_orders_.front().field;
+    f.input_order = sent_orders().front().field;
     CThostFtdcRspInfoField info{};
     info.ErrorID = 30;
     std::strcpy(info.ErrorMsg, "close position insufficient");
@@ -2586,7 +2562,7 @@ TEST_F(TdPlaceOrderValidationTest, CounterRejectionReleasesPreFreeze) {
 
     // 交易所拒单重复到达同一条（双路径）→ 幂等，不重复释放、不报错。
     OnErrRtnOrderInsertField err{};
-    err.input_order = sent_orders_.front().field;
+    err.input_order = sent_orders().front().field;
     err.rsp_info = info;
     err.account_id = "acc1";
     session_->on_err_rtn_order_insert(err);
@@ -2609,7 +2585,7 @@ TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
                                          /*order_id=*/851 + i, /*volume=*/1));
     }
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 3u) << "all three opens must go out concurrently";
+    ASSERT_EQ(sent_orders().size(), 3u) << "all three opens must go out concurrently";
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 0)
         << "open legs freeze nothing — otherwise concurrent opens would block each other";
 
@@ -2621,10 +2597,10 @@ TEST_F(TdPlaceOrderValidationTest, OpenOrdersDoNotFreezeAnyPosition) {
                                      DZ_POSITION_EFFECT_CLOSE_TODAY, DZ_POSITION_EFFECT_OPEN}));
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
                                      /*order_id=*/860, /*volume=*/5));
-    ASSERT_EQ(sent_orders_.size(), 4u)
+    ASSERT_EQ(sent_orders().size(), 4u)
         << "if the three open legs had frozen anything, this close would need two legs";
-    EXPECT_EQ(sent_orders_.back().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_.back().field.VolumeTotalOriginal, 5)
+    EXPECT_EQ(sent_orders().back().field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders().back().field.VolumeTotalOriginal, 5)
         << "opens must leave the whole position available to a later close";
 }
 
@@ -2651,23 +2627,23 @@ TEST_F(TdPlaceOrderValidationTest, CloseTodayAndCloseYesterdayFreezeIndependentB
     today_close.volume = 2;
     session_->place_order(today_close);
     flush_persist();
-    ASSERT_EQ(sent_orders_.size(), 1u);
+    ASSERT_EQ(sent_orders().size(), 1u);
     EXPECT_EQ(scalar_int("SELECT frozen_volume FROM positions WHERE instrument_id='rb2701'"), 2)
         << "the freeze must be visible in total (today + yesterday)";
 
     // 第二笔 AUTO 卖 4：今仓可用 1（3-2）、昨仓可用 3（3-0）。
     // 顺序表 = 平今 → 平昨 → 开仓，所以期望「平今 1 + 平昨 3」两 leg，无开仓 leg。
     // 若平今的冻结侵占昨仓桶，平昨 leg 会变小并多出一条开仓 leg。
-    sent_orders_.clear();
+    sent_orders().clear();
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_AUTO,
                                      /*order_id=*/871, /*volume=*/4));
-    ASSERT_EQ(sent_orders_.size(), 2u)
+    ASSERT_EQ(sent_orders().size(), 2u)
         << "today's freeze must leave yesterday's bucket untouched (two legs, no open leg)";
-    EXPECT_EQ(sent_orders_[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
-    EXPECT_EQ(sent_orders_[0].field.VolumeTotalOriginal, 1)
+    EXPECT_EQ(sent_orders()[0].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseToday);
+    EXPECT_EQ(sent_orders()[0].field.VolumeTotalOriginal, 1)
         << "only the unfrozen part of today's position is available";
-    EXPECT_EQ(sent_orders_[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
-    EXPECT_EQ(sent_orders_[1].field.VolumeTotalOriginal, 3)
+    EXPECT_EQ(sent_orders()[1].field.CombOffsetFlag[0], THOST_FTDC_OF_CloseYesterday);
+    EXPECT_EQ(sent_orders()[1].field.VolumeTotalOriginal, 3)
         << "yesterday's bucket must still be fully available (today's freeze left it untouched)";
 }
 
@@ -2748,8 +2724,8 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     //    （`query_gen_` / `request_id`）真的走通，`apply_position_query` 真的执行了
     //    ——而不是被门挡掉后留下一条恒真断言。
     //
-    // 驱动方式：`set_position_query_send_hook` 让查询在无柜台环境真的发出去（拿到 request_id），
-    // 再用同 id 喂响应；否则响应会被整条丢弃（本文件 1500 行处的注释记的就是这个陷阱）。
+    // 驱动方式：假 CTP 后端记录查询请求（拿到 request_id），再用同 id 喂响应；否则响应会被
+    // 整条丢弃（本文件 1500 行处的注释记的就是这个陷阱）。
     session_->on_rsp_qry_instrument(instrument_row("rb2701", "SHFE", 1.0, /*product_id=*/"rb"));
     session_->enter_ready_for_test();
     session_->on_rsp_qry_investor_position(
@@ -2775,27 +2751,19 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     // 而 `query_gen_` 只在**发起查询时**快照（断线会让 generation_ 前进）。直接喂一条
     // is_last 响应会被整条丢弃，持仓查询永远不会发起 → 下面的断言在「重建没发生」上
     // 退化成恒真（第一版就踩了这个陷阱，`sent_position_query_request_id` 恒为 -1）。
-    int sent_instrument_query_request_id = -1;
-    session_->set_instrument_send_hook(
-        [&sent_instrument_query_request_id](CThostFtdcQryInstrumentField&, int request_id) {
-            sent_instrument_query_request_id = request_id;
-            return 0;
-        });
     // ADR 0055 的查询闸门要求「同一时刻至多 1 笔在途 + 任意两笔间隔 >= 最小间隔」。
     // 合约查询刚发过一笔 → 持仓查询会被 `defer_query_if_pacer_busy` 排到 1100ms 之后；
     // 而那条延迟走的是**真** `TimerQueue`（`Clock::now()`），注入的假时钟推不动它，
     // 无柜台夹具就等不到。所以在喂合约 is_last **之前**把假时钟推过最小间隔 —— 这样
     // 持仓查询的 `can_issue(fake_now)` 直接为真，立即发出，全程不用定时器、不 sleep。
     QueryPacer::TimePoint fake_now = QueryPacer::Clock::now();
-    int sent_position_query_request_id = -1;
     session_->set_query_clock([&fake_now]() { return fake_now; });
-    session_->set_position_query_send_hook(
-        [&sent_position_query_request_id](CThostFtdcQryInvestorPositionField&, int request_id) {
-            sent_position_query_request_id = request_id;
-            return 0;
-        });
     session_->advance_login_chain_for_test(TdState::LoadingInstruments);
     session_->request_instrument_query_for_test();
+    ASSERT_EQ(backend().instrument_query_requests.size(), 1u)
+        << "the instrument query must be sent";
+    const int sent_instrument_query_request_id =
+        backend().instrument_query_requests.back().request_id;
     ASSERT_GT(sent_instrument_query_request_id, 0) << "the instrument query must be sent";
     fake_now += std::chrono::milliseconds(1100);  // 越过最小发送间隔
     OnRspQryInstrumentField instrument_response =
@@ -2803,9 +2771,12 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     instrument_response.is_last = true;
     instrument_response.request_id = sent_instrument_query_request_id;
     session_->on_rsp_qry_instrument(instrument_response);
-    ASSERT_GT(sent_position_query_request_id, 0)
+    ASSERT_EQ(backend().position_query_requests.size(), 1u)
         << "the position query must really be sent, otherwise its response is dropped and the "
            "assertion below is vacuous";
+    const int sent_position_query_request_id = backend().position_query_requests.back().request_id;
+    ASSERT_GT(sent_position_query_request_id, 0)
+        << "the position query must be recorded with a request id";
 
     // 查询响应：柜台持仓 5（未变），带查询发起时分配的 request_id。
     OnRspQryInvestorPositionField row =
@@ -2853,7 +2824,7 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceOrderCountIsPerLegAndRunsWithRiskDi
     req.position_effect = DZ_POSITION_EFFECT_AUTO;
     session_->place_order(req);
 
-    ASSERT_EQ(sent_orders_.size(), 2u) << "premise: the AUTO plan must be two legs";
+    ASSERT_EQ(sent_orders().size(), 2u) << "premise: the AUTO plan must be two legs";
     EXPECT_EQ(session_->compliance_counters().order_count, 2)
         << "one leg = one counter message, regardless of the risk switch";
     EXPECT_EQ(session_->compliance_counters().cancel_count, 0);
@@ -2866,12 +2837,12 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceDoesNotCountLegsThatFailedToSend) {
     // 计数发生在「报文真的发出去之后」：ReqOrderInsert 返回非 0 = 没有报文，不计数。
     // 否则「报单笔数」会把本地失败也算进去，与柜台实际收到的笔数不一致。
     enter_ready_with_instrument();
-    order_insert_ret_ = -3;  // CTP 本地拒绝（流控/通道异常）
+    backend().order_insert_return_code = -3;  // CTP 本地拒绝（流控/通道异常）
     session_->place_order(
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/941, 1));
     EXPECT_EQ(session_->compliance_counters().order_count, 0)
         << "a leg that never reached the counter is not an order message";
-    order_insert_ret_ = 0;
+    backend().order_insert_return_code = 0;
 }
 
 TEST_F(TdPlaceOrderValidationTest, ComplianceDuplicateOrderCountsOnlyWhenRiskEnabled) {
@@ -2919,7 +2890,7 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceThresholdWarnsViaNotifyUiAndDoesNot
 
     session_->place_order(
         make_order("IF2506", DZ_DIRECTION_LONG, DZ_POSITION_EFFECT_OPEN, /*order_id=*/912, 1));
-    ASSERT_EQ(sent_orders_.size(), 2u) << "warning must not reject the crossing order";
+    ASSERT_EQ(sent_orders().size(), 2u) << "warning must not reject the crossing order";
     ASSERT_FALSE(notifications_.empty()) << "crossing the threshold must produce a UI notification";
     const auto& alert = notifications_.back();
     EXPECT_EQ(alert.level, DZ_NOTIFY_WARN);
@@ -2991,8 +2962,6 @@ TEST_F(TdPlaceOrderValidationTest, ComplianceCancelCountIsPerLegAndDuplicateCanc
     session_->place_order(make_order("rb2701", DZ_DIRECTION_SHORT, DZ_POSITION_EFFECT_OPEN,
                                      /*order_id=*/932, /*volume=*/5, /*price=*/3500.0));
 
-    session_->set_order_action_send_hook(
-        [](CThostFtdcInputOrderActionField& /*f*/, int /*request_id*/) { return 0; });
     // 撤第一笔：2 个 leg → 撤单笔数 +2；重复撤单按父单判一次（首次，不重复）。
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(/*order_id=*/931));
     EXPECT_EQ(session_->compliance_counters().cancel_count, 2);

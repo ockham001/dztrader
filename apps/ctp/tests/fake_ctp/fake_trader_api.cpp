@@ -40,15 +40,40 @@ int FakeTraderApi::ReqSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField
     return 0;
 }
 
-int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField*, int) { return 0; }
+// 按 ADR 0085 决策 3，后端只做请求捕获与返回码配置，不自动泵响应：常规用例经公开的
+// `on_*` 注入响应。ReqOrderInsert 的 order_insert_return_codes 按调用顺序 FIFO 弹出返回码。
+int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField* pQryInstrument, int nRequestID) {
+    if (pQryInstrument != nullptr) {
+        backend_.instrument_query_requests.push_back(
+            FakeInstrumentQueryRequest{*pQryInstrument, nRequestID});
+    }
+    return backend_.instrument_query_return_code;
+}
 
 int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField*, int) { return 0; }
 
 int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField*, int) { return 0; }
 
-int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField*, int) { return 0; }
+int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQryInvestorPosition,
+                                          int nRequestID) {
+    if (pQryInvestorPosition != nullptr) {
+        backend_.position_query_requests.push_back(
+            FakePositionQueryRequest{*pQryInvestorPosition, nRequestID});
+    }
+    return backend_.position_query_return_code;
+}
 
-int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField*, int) { return 0; }
+int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nRequestID) {
+    if (pInputOrder != nullptr) {
+        backend_.order_insert_requests.push_back(FakeOrderInsertRequest{*pInputOrder, nRequestID});
+    }
+    if (!backend_.order_insert_return_codes.empty()) {
+        const int ret = backend_.order_insert_return_codes.front();
+        backend_.order_insert_return_codes.pop_front();
+        return ret;
+    }
+    return backend_.order_insert_return_code;
+}
 
 int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAction,
                                   int nRequestID) {
