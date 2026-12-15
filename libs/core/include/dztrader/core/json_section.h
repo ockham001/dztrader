@@ -68,7 +68,12 @@ void save_json_section(const std::filesystem::path& path,
         }
         try {
             ifs >> full;
-        } catch (const nlohmann::json::parse_error&) {
+        } catch (const nlohmann::json::parse_error& e) {
+            if (ifs.bad()) {
+                // 流读错误可能被解析器包装成 parse_error：按读失败处理，不备份、不写回。
+                throw std::runtime_error("config read failed | path=" + path.string() +
+                                         " error=\"" + e.what() + "\"");
+            }
             // 旧文件 JSON 损坏: 不能静默清空其他 section, 否则单 section 写入会丢失全部配置。
             // 备份损坏文件后用空 object 起步, 让用户能从备份恢复。
             full = nlohmann::json::object();

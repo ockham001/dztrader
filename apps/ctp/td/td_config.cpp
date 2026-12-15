@@ -83,6 +83,11 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
     try {
         ifs >> full;
     } catch (const nlohmann::json::parse_error& e) {
+        if (ifs.bad()) {
+            // 流读错误可能被解析器包装成 parse_error：按不可用处理，不写回。
+            throw std::runtime_error(std::format(
+                "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+        }
         throw std::runtime_error(std::format("dztd_ctp config parse failed | path={} error=\"{}\"",
                                              path.string(), e.what()));
     } catch (const std::exception& e) {

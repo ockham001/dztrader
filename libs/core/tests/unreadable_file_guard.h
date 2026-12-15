@@ -16,9 +16,10 @@ namespace dztrader::test {
 /// - POSIX 非 root：保留原文件，记录权限位后改为 `perms::none`；析构恢复原权限。
 /// - Windows 或 POSIX root：删除原文件并在原路径放一个目录占位；析构 `remove_all`。
 ///   Windows 的独占文件锁会让 `std::filesystem::exists` 自身因共享冲突返回 false，
-///   无法构造「exists 为真但打不开」的普通文件；目录占位与
-///   `apps/master/tests/market_db_test.cpp` 的不可用路径先例同型。root 不受 POSIX
-///   权限位约束，chmod 000 仍可读，同样只能用目录占位。
+///   无法构造「exists 为真但打不开」的普通文件；root 不受 POSIX 权限位约束。
+///   目录占位与 `apps/master/tests/market_db_test.cpp` 的不可用路径先例同型：Windows
+///   上 ifstream 打不开目录（open failed），Linux 上打开后读取失败（read failed），
+///   两者都落到被测实现的「不可用」致命路径，不以空对象覆盖原路径。
 ///
 /// 守卫依赖作用域析构恢复现场：调用方必须保证对象离开作用域时被析构。
 class UnreadableFileGuard {
