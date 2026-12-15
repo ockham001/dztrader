@@ -715,9 +715,9 @@ private:
     ///
     /// **范围**: 覆盖「消费状态机转移返回值」的登录链失败出口，以及跨日登出通知
     /// （`request_cross_day_logout` 构造 `TdNotification` 后经本出口推送，正常路径仍为
-    /// ERROR + popup）。本类另有若干直接 `notify_(字面量 level, ...)` 的通知 (运行期资金刷新 /
-    /// 持仓基准查询 / 未知枚举 / 回放外部告警) —— 它们没有状态机通知可消费, 形态不同,
-    /// 不在本 helper 范围。
+    /// ERROR + popup）。本类另有若干直接 `notify_(字面量 level, ...)` 的通知 (合规告警 /
+    /// 运行期资金刷新失败 / 合约加载完成 / 结算单查询失败 / 拒单通知 / 未知枚举 /
+    /// 回放外部告警) —— 它们各自带异常兜底, 形态不同, 不在本 helper 范围。
     ///
     /// @param notif 状态机转移返回的通知 (level / popup 由状态机决定)
     /// @param message 已拼好的中文通知正文 (各出口用对应的 `*_failed_message` 纯函数构造)
@@ -1449,11 +1449,11 @@ private:
     /// 结算确认发送时的会话代际快照 (#790): 响应接受判据「同一会话」的一半 (纵深防御)。
     ///
     /// 生产上进入 `Confirming` 必经 `req_settlement_confirm()`, 它每次都刷新本快照 —— 因此在
-    /// 等待窗口内本判据恒成立; 响应接受判据是「会话代际 + 状态仍是 Confirming + 交易日」，
-    /// **不含 request_id / 在途号**（见 `on_rsp_settlement_confirm` /
-    /// `judge_settlement_confirm_response`）。`settlement_confirm_request_id_` 仅用于
-    /// OnRspError 路由与在途判定。保留本字段让「同一会话代际」这一条件显式可断言, 并防止
-    /// 将来把快照刷新点挪走。
+    /// 等待窗口内本判据恒成立; 响应接受判据是「会话代际 + 状态仍是 Confirming」，**不含
+    /// request_id / 在途号**（`ConfirmDate` 交易日不符只 WARN 并照常接受，#790 临时口径；
+    /// 见 `on_rsp_settlement_confirm` / `judge_settlement_confirm_response`）。
+    /// `settlement_confirm_request_id_` 仅用于 OnRspError 路由与在途判定。保留本字段让
+    /// 「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
     uint64_t settlement_confirm_generation_ = 0;
 
     // === 登录收尾：结算单查询 (#739) ===

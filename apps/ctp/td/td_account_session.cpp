@@ -2127,7 +2127,7 @@ void AccountSession::record_cancel_sent(DzOrderId order_id, const CancelSendResu
 
 AccountSession::BatchCancelCounts AccountSession::cancel_orders_batch(
     const std::string& instrument_id) {
-    BatchCancelCounts counts;  // executed 默认 false：未就绪 / 基准不可用 = 没执行
+    BatchCancelCounts counts;  // executed 默认 false：未就绪 = 没执行
     if (!is_ready()) {
         // 未就绪时一条都撤不了。**不把 0 当结果**：`executed` 留 false，调用方（`TdApi`）
         // 把 RSP 的 `error_id` 置非 0 而不是报「匹配到 0 笔、成功」——后者会让用户以为

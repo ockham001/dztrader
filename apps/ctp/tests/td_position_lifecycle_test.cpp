@@ -4330,10 +4330,15 @@ TEST_F(TdPositionLifecycleTest, DeferredQueryTimersAreIsolatedPerAccount) {
         << "premise: acc2 position query must be deferred by the pacer gap";
     ASSERT_FALSE(timer_queue_.empty()) << "premise: both deferred timers must be scheduled";
 
-    // 真定时器按墙钟到点：睡过 50ms 延迟，再把两会话的假时钟前移越过 pacer 间隔。
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
     fake_now += std::chrono::milliseconds(100);
-    timer_queue_.tick();
+    // TimerQueue 用 steady_clock 真实墙钟：有界轮询 tick() 直到两个延后回调执行
+    // （旧实现只保留 acc2 的定时器，acc1 永不触发，断言在超时后变红）；不以 sleep 同步。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((position_sends1 == 0 || position_sends2 == 0) &&
+           std::chrono::steady_clock::now() < deadline) {
+        timer_queue_.tick();
+        std::this_thread::yield();
+    }
 
     EXPECT_EQ(position_sends1, 1)
         << "the first account's deferred position query must not be replaced by acc2";
