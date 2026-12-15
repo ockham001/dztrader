@@ -75,24 +75,27 @@ TdConfig TdConfig::load(const std::filesystem::path& path, const std::string& se
         return defaults;
     }
     nlohmann::json full;
-    std::ifstream ifs(path);
-    if (!ifs) {
-        throw std::runtime_error(std::format(
-            "dztd_ctp config unreadable | path={} error=\"open failed\"", path.string()));
-    }
-    try {
-        ifs >> full;
-    } catch (const nlohmann::json::parse_error& e) {
-        if (ifs.bad()) {
-            // 流读错误可能被解析器包装成 parse_error：按不可用处理，不写回。
+    {
+        // ifs 必须在 repair_file 之前析构：Windows 上 rename 无法替换仍被打开的文件
+        std::ifstream ifs(path);
+        if (!ifs) {
+            throw std::runtime_error(std::format(
+                "dztd_ctp config unreadable | path={} error=\"open failed\"", path.string()));
+        }
+        try {
+            ifs >> full;
+        } catch (const nlohmann::json::parse_error& e) {
+            if (ifs.bad()) {
+                // 流读错误可能被解析器包装成 parse_error：按不可用处理，不写回。
+                throw std::runtime_error(std::format(
+                    "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
+            }
+            throw std::runtime_error(std::format(
+                "dztd_ctp config parse failed | path={} error=\"{}\"", path.string(), e.what()));
+        } catch (const std::exception& e) {
             throw std::runtime_error(std::format(
                 "dztd_ctp config unreadable | path={} error=\"{}\"", path.string(), e.what()));
         }
-        throw std::runtime_error(std::format("dztd_ctp config parse failed | path={} error=\"{}\"",
-                                             path.string(), e.what()));
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::format("dztd_ctp config unreadable | path={} error=\"{}\"",
-                                             path.string(), e.what()));
     }
     if (!full.is_object() || !full.contains(section)) {
         SPDLOG_WARN("dztd_ctp config section missing, using defaults | path={} section={}",
