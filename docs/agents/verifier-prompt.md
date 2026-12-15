@@ -1,15 +1,15 @@
 # verifier prompt 模板
 
 > 用途：`code-review` 双轴 verifier 的 **prompt 骨架**。[ticket-closeout.md](ticket-closeout.md) §1 第 5 条只留指针，规则正文在这里。
-> 直接复制下面对应的块、替换 `<>` 占位符即可。**不要**写「严格 N 分钟 / 最多 M 次工具调用」这类上限——那是已证伪的失效形态（#309 AC2：107 个历史子会话实测时间盒拦不住长尾，却又逼 verifier 提前分心；见末节「为什么删时间盒」）。
-> **本文件里所有 `<>` 占位与收件人写法都是写给「派发者」的说明，不是发给被派发者照抄的正文**：`<n>` / `<repo>` / `<base sha>` / `<HEAD sha>` / `<N>` 由派发者替换成实参；收件人写法则是把模板里的「**派发你的 agent**」这个相对说法替换成**派发者自己的完整 agent 名**（模板里没有单独的 `<收件人>` 占位符）。**照抄即错**——相对说法原样进 prompt，被派发者会把它当字面量执行。谁填什么由「谁派谁」决定：Lead（root，DSH 树里名字就是 `lead`）派 L1 时填 `lead`；L1 派 L2 时填 **`ticket-<n>`**（L1 自己的完整名，不带 `/` 后缀）。**收件人永远是「派你的那个人」，不是 root**——`lead` 只对 L1 成立，对 L2 是误投（本波 12 条 interim 里 3 条如此）。
+> 按下面模板取骨架、替换 `<>` 占位符；**模板可整块套用，步骤可按本票裁剪，但硬要素不可丢**——硬要素清单只在 [orchestration.md](orchestration.md) §4 维护，本文件只给骨架、不复制第二份。**不要**写「严格 N 分钟 / 最多 M 次工具调用」这类上限——那是已证伪的失效形态（#309 AC2：107 个历史子会话实测时间盒拦不住长尾，却又逼 verifier 提前分心；见末节「为什么删时间盒」）。
+> **本文件里所有 `<>` 占位与收件人写法都是写给「派发者」的说明，不是发给被派发者照抄的正文**：`<n>` / `<repo>` / `<base sha>` / `<HEAD sha>` / `<N>` 由派发者替换成实参；收件人写法则是把模板里的「**派发你的 agent**」这个相对说法替换成**派发者自己的完整 agent 名**（模板里没有单独的 `<收件人>` 占位符）。**占位与收件人相对说法原样照抄即错**——相对说法原样进 prompt，被派发者会把它当字面量执行。谁填什么由「谁派谁」决定：Lead（root，DSH 树里名字就是 `lead`）派 L1 时填 `lead`；L1 派 L2 时填 **`ticket-<n>`**（L1 自己的完整名，不带 `/` 后缀）。**收件人永远是「派你的那个人」，不是 root**——`lead` 只对 L1 成立，对 L2 是误投（本波 12 条 interim 里 3 条如此）。
 
-## 派发前 checklist（先过这四条，再复制模板）
+## 派发前 checklist（先过这四条，再按模板取骨架）
 
 1. **用 fresh `subagent`，不用 `subagent_fork`（DSH）**：fork 会把主会话整份上下文种进 verifier，审查失去独立视角；opencode 侧用 `spawn_teammate`。派完后**到最后一个 verifier 返回前不改文件、不 amend、不 push**（ticket-closeout §1 第 3–4 条）。
 2. **标准源清单五份必带**（缺一份就少一个判据）：清单本身只在下面 §1 的「标准源清单」维护，派发前逐份核——`AGENTS.md` / `CONTRIBUTING.md` / `docs/development-checklist.md` / `docs/unit-test-standard.md` / `docs/agents/review-checklist.md` §2，外加本票触及的契约/ADR 节。
 3. **验证轮用一个 verifier 覆盖两轴**：只修 NON-BLOCKING 的轮次由派发者自查后重写标记、不派新 verifier；最多 3 轮修复，第 3 轮仍有 BLOCKING 时修完再跑**一轮只读验证**（ticket-closeout §1 第 8 条）。
-4. **在模板的 step 0 里填死收件人**：复制下面任一块后，把「派发你的 agent」替换成**你自己的完整 agent 名**（如 `ticket-697`）。DSH 树里 root 的名字就是 `lead`，收件人留白或写 `lead` 会让进度 interim 误投 root；`send_message` 也必须用完整名（短名如 `frontend-impl` 不可解析，需 `ticket-699/frontend-impl`）。
+4. **在模板的 step 0 里填死收件人**：取下面任一块后，把「派发你的 agent」替换成**你自己的完整 agent 名**（如 `ticket-697`）。DSH 树里 root 的名字就是 `lead`，收件人留白或写 `lead` 会让进度 interim 误投 root；`send_message` 也必须用完整名（短名如 `frontend-impl` 不可解析，需 `ticket-699/frontend-impl`）。
 
 ---
 
@@ -82,7 +82,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 步骤如下。
 
-步骤（照做即可，不要扩展）：
+步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪些检查 / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
 1. 跑一次、且只跑一次 `git diff <base>...<HEAD>`
 2. 读上面**标准源清单**（缺的一并读）+ 本票 touched 的契约节；对每条 finding 只做定向查询（**不通读未改动文件**，每条 finding 的验证命令 ≤2 条）
@@ -105,7 +105,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 审查对象：**已冻结的 commit**，固定点 <base>，HEAD = `<HEAD>`。
 
-工具路由（同 §1，全文照抄那份）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
+工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次；>50KB 被宿主截断时按 §1 的处置走，不要对同一 diff 反复切片）。
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
@@ -118,7 +118,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许（仅验证轮交付时）：`python3 scripts/review_marker.py write <issue> <axis>`
 
-步骤（照做即可，不要扩展）：
+步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪些 AC / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
 1. 跑一次 `gh issue view <N> --json title,body` 取 AC 原文
 2. 跑一次 `git diff --stat <base>...<HEAD>` 确认改动范围
@@ -142,7 +142,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **不要提出新 finding**（只验证这 N 条）。**你一个人覆盖两轴的 findings**——不要按轴分派第二个 verifier
 （#496 为 1 个修复 commit 派了 3 个验证成员、其中 2 个 failed；#497 单验证器 1.4min 完成），交付时两个轴的标记都写。
 
-工具路由（同 §1，全文照抄那份）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
+工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；`git diff <fixbase>...<fixhead>` 只跑一次。
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
@@ -155,7 +155,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
   无 `--status` 的等待模式——会改 CI 状态或长时间阻塞）
 - 允许：`python3 scripts/review_marker.py write <issue> <axis>`（交付时写标记）
 
-步骤（照做，不要扩展）：
+步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已确认哪几条 / 正在核什么**（收件人 = **派发你的 agent**，用它派你时给的完整名，如 `ticket-697`；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时请把收件人替换成你自己的完整名，别让「派发你的 agent / 不要发给 root」这种相对说法原样进 L2 prompt——对 L2 来说 root 是 `lead`，它只该认自己的派发者）；否则直接交付，不必发
 1. 跑一次 `git diff <fixbase>...<fixhead>`
 2. 跑一次 `<只读检查命令>`
@@ -204,6 +204,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - **T+15min 先落最小骨架**（哪怕只是空实现 + 测试骨架 + 接线），再继续探索与补细节。
   骨架落盘前不要长时间只读：派发者看不到任何可复用产出，也无法判断进度（#253 反例）。
 - 进度 interim 与最终报告都发给**派发你的 agent**（完整名，如 `ticket-697`）；预计 >8min 才收尾时发一条简短进度，否则直接交付。
+- **team_task 交付动作（#919）**：派发者创建 task 并把 task id 写进本 prompt 时，开工先 `claim`；**结束（完成或失败）时自己用 `team_task_update` 收尾名下任务**——成功 `action: complete`，失败 / 取消 `action: delete`（或 `release` 后再删），并在最终报告写明结果（无 task id 时跳过本条）。**不要等 L1 / Lead 代改**：`team_task_update` 只允许该 task 的 owner 或 Team Lead（root），派发你的 agent（L1）不是 owner，代改会被拒 `task mutation requires its owner or Team Lead`（`ticket-closeout.md` §1 第 7 条）。
 - 禁止事项：不 commit、不 push、不跑 build/test（门禁由派发你的 agent 跑）；不 `sed -i` / heredoc
   重写已有文件；不碰写作用域外的路径；不顺手重构相邻代码。
 - 自测命令（只跑这些；输出与退出码都要留在报告里）：
@@ -248,7 +249,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 结论必须**可复核**：每条都附 `文件:行号` 或「命令 + 真实输出」；查不到就写「查不到 + 查过哪些地方」，不要用「大概」「应该是」凑满清单。
 - 盘不出结论比编一个结论好：清单外的发现单独列一节「附带发现（未验证）」，不要混进主结论。
 
-步骤（照做即可，不要扩展——**这一类最容易变成自由探索**，所以步骤序同样写死）：
+步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢——**这一类最容易变成自由探索**，所以步骤序同样保留）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪几条 / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时把收件人替换成你自己的完整名）；否则直接交付，不必发
 1. 跑**一次**复合只读命令取机械上下文（不要逐文件翻）：`git diff --stat <base>...<HEAD>`（需要时加全量 diff）+ `gh issue view <N> --json title,body`
 2. 按**问题清单的编号顺序**逐条查，一条只用一个主力手段（`git grep -l` 取全集 / `codegraph_explore` 拿影响面 / `contract_slice.py §N` 读文档节）；查完一条再下一条，**不要先把整个仓库读一遍再回头对应问题**

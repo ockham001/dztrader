@@ -110,7 +110,7 @@
 5. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人，并在 **prompt 第一段声明 L2 类别**（§1：`reviewer/verifier` 默认只读；`implementer` 必须写唯一写者 + 互斥文件集，且不与 L1 的写作用域重叠）。派完后用 **`wait_agent`** 等：串行波 `timeout_ms` 取 900–1800 秒（完成 / 消息会立即唤醒，见 §1「等，不轮询」）；超时先 `list_agents` 再继续只读准备，**不要原样重等**。
    **给 L2 的材料与消息（#806，#790/#792 实测）**：① `send_message` 给 L2 必须用**完整名 `ticket-<n>/<你给它的 name>`**——短名（`impl-frontend-790`）返回 `subagent ... is unavailable`，#790 为此白付 4 次调用；② 交给 L2 审的 diff / 上下文材料落仓内 **`.cache/`**（如 `.cache/r<票>_full.diff`），**不要写 `/tmp`**：每次 bash 调用是独立 namespace，下一调用的 `read` 报 `not found`（#792 实测），AGENTS §五已有同一条通则。
 6. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
-7. **收尾前先勾 AC（有证据的）**：按 `ticket-closeout.md` §6「关闭前勾选验收标准」回 issue 正文把已有证据的 AC 逐条勾成 `- [x]`；需 CI/合并证据的项保持 `- [ ] ⏳`（R6 跳过带 `⏳` 的未勾项）——**不要留未勾且未标 `⏳` 的 AC**。派过并行写者的票，收尾前先 `team_task_list` 确认本票任务无 `pending` / `in_progress`（`ticket-closeout.md` §1 第 7 条）。然后跑 `python3 scripts/check_ledger.py --issue <n> --strict` 确认票级台账通过（R4/R6；`closeout.sh` 第 1 步跑同一检查，未通过会拒绝 push/PR）。通过后走收尾唯一入口：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。**PR 号取 closeout 输出**（输出末尾的 `PR:` 行，含 `#<PR号>` 与 PR 链接；不是 issue 号）；等 CI 用 `./scripts/wait-ci.sh --pr <PR号>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
+7. **收尾前先勾 AC（有证据的）**：按 `ticket-closeout.md` §6「关闭前勾选验收标准」回 issue 正文把已有证据的 AC 逐条勾成 `- [x]`；需 CI/合并证据的项保持 `- [ ] ⏳`（R6 跳过带 `⏳` 的未勾项）——**不要留未勾且未标 `⏳` 的 AC**。派过并行写者的票，**closeout 之前**先跑 `team_task_list` 确认本票任务无 `pending` / `in_progress`（L1 自身任务先自行 `complete`；成员任务由成员自己收尾，L1 不能代改——先催齐成员，不带进 closeout；`ticket-closeout.md` §1 第 7 条）。然后跑 `python3 scripts/check_ledger.py --issue <n> --strict` 确认票级台账通过（R4/R6；`closeout.sh` 第 1 步跑同一检查，未通过会拒绝 push/PR）。通过后走收尾唯一入口：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。**PR 号取 closeout 输出**（输出末尾的 `PR:` 行，含 `#<PR号>` 与 PR 链接；不是 issue 号）；等 CI 用 `./scripts/wait-ci.sh --pr <PR号>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
 8. **合并后**：确认 PR MERGED（按 §1「合并后验收独立核对」的命令块：`gh issue view <n> --json state,body` + AC 勾选计数 + `gh pr view <PR#>` MERGED + `./scripts/wait-ci.sh --status --sha <squash sha>`）→ **只回正文补勾需要 CI/合并证据的 AC 项**（无证据的不勾；真机/人工项保持 `- [ ] ⏳`）→ 按 `ticket-closeout.md` §6 **先评论后关单**。**PR 号取 closeout 输出，禁止用 issue 号查 PR**。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
 9. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/$(date +%F)-<n>-close.md` 交接（日期执行时现取；给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
@@ -187,11 +187,12 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 
 ## 4. 二级 reviewer/verifier 派发（L1 侧）
 
-模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它——但**按节取，不要整份 read**（本文件被本票改过之后 vp 已到 ≈34KB；按节每节 3–8KB）：`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§3`（只读验证）/ `§4`（实现类）/ `§5`（盘点类），再加文件头那段「派发前 checklist」。**具体字节数只在 §3 开工前置第 1 条维护**，此处不再抄第二份。这里只留四条最容易漏的：
+模板、档位、工具路由、interim 收件人规则**全部在 [verifier-prompt.md](verifier-prompt.md)**；L1 派 L2 前必须先读它——但**按节取，不要整份 read**（本文件被本票改过之后 vp 已到 ≈34KB；按节每节 3–8KB）：`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§3`（只读验证）/ `§4`（实现类）/ `§5`（盘点类），再加文件头那段「派发前 checklist」。**具体字节数只在 §3 开工前置第 1 条维护**，此处不再抄第二份。这里只留最容易漏的几条：
 
 - **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
 - **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
-- **L2 prompt 的必含硬要素（#914）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
+- **L2 prompt 的必含硬要素（#914 / #919，唯一维护处）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）；⑥ **team_task 交付动作**（implementer）：派发者给的 task id 写进 prompt，成员结束（完成或失败）**自己** `team_task_update` 收尾名下任务（成功 `complete`、失败 / 取消 `delete`），并在报告写明——**不要**写成「结束告知 Lead / L1 以便收尾」（`team_task_update` 只允许 owner 或 Team Lead，L1 不能代成员改，见 [ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板；硬要素清单只在本条维护，[verifier-prompt.md](verifier-prompt.md) 各节只留指针）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
+- **L1 自身任务在 closeout 前 complete（#919）**：L1 若认领了自己的 team_task（如编排 / 收尾任务），在跑 `closeout.sh` **之前**自行 `team_task_update`（`action: complete`）；`team_task_list` 检查同样在 closeout 之前——发现本票 `pending` / `in_progress` 先催成员补标，不带进 closeout（[ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。
 - **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类按角色取骨架：
   - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
   - **实现类**（写代码 / 写脚本 / 写文档）→ [verifier-prompt.md](verifier-prompt.md) §4，并且**必须补两样**：`codegraph_explore <符号>`（一次拿源码 + 调用方 + 影响面，别让 L2 靠整读大文件自学接线）与**参考实现路径**（「照 `libs/x/y.cpp:42` 的写法」这种一句定位——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）**10 次 / 202KB**，就是因为 prompt 里只写了「实现这个」）。
@@ -220,10 +221,11 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 ## 6. 波末 checklist（Lead）
 
 收波、写 retro 之前逐条过一遍，**每条都要有可复制的命令或明确的「无」结论**——不写进波末报告等于没做。
-这两条补的是 2026-12-15 波末 retro 实测的两个盲区：合并后 main 上的红没人看（#886 的 required check
+前两条补的是 2026-12-15 波末 retro 实测的两个盲区：合并后 main 上的红没人看（#886 的 required check
 红了约 4 小时 15 分钟：15:26 → 19:41 UTC，直到 #894 的 rerun）、flake 登记在 auto-merge 竞速下丢掉载体
 （#889 → #892 补登记票）。第 1 条与
 [flaky-tests](flaky-tests.md) 规则 2 的第三分支配套，第 2 条与 §1「合并后 main 要有人看」配套。
+第 3 条（#919）补的是共享板遗留 team_task 无人收口的盲区（L1 不能代成员改，只能由 Lead 用 Team Lead 权限处置）。
 
 1. **本波 `attempt 1 红 + attempt 2 绿` 的 run 都有登记行或补登记票**：每一次 `--rerun-failed` 都要落到
    [flaky-tests](flaky-tests.md) 的登记表，或有一张「波末补登记」票（规则 2 第三分支——auto-merge 会先
@@ -252,3 +254,10 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    红不是收口的终点，三选一并在报告里逐条写「票号 + run id + 结论」：`--rerun-failed --run <id>`
    （flake，绿了按规则 1/2 登记）/ 按红修复 / 开 `bug` 票。commit-subject 类红（#874 → #881）无法
    改写 main 历史，只能在新提交上修——**给票，不阻塞本波合并**。
+
+3. **已关票的遗留 team_task 有处置（清理或保留理由）**（#919）：波末跑一次 `team_task_list` 核对共享板；对**所属票已关闭**仍为 `pending` / `in_progress` 的任务，由 Lead 用 **Team Lead（root）权限**逐条处置，并在波末报告写明「清理 / 保留」结论：
+   - 工作已无需再做（票已关闭、任务过期，如未认领或成员已结束）→ `team_task_update` `action: delete`；
+   - 实际已交付完成 → `action: complete`（附证据）；
+   - 确需保留（如后续票接续）→ 写明保留理由与后续处置时间。
+
+   **不要因为「是其他票的遗留」就跳过**：L1 侧规则是「不代删其他票遗留、记进报告」（[ticket-closeout.md](ticket-closeout.md) §1 第 7 条），清理 / 保留的收口归 Lead——`team_task_update` 只允许 owner 或 Team Lead，L1 对不是自己认领的任务无权改。当前已知实例：#907 的 `task-1` / `task-2` 在 #914 / #915 / #908 三份 handoff 均记为「其他票遗留、不要代删」，`team_task_list` 仍为 `pending`——按本条由 Lead 处置。
