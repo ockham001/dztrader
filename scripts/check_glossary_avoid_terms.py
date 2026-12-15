@@ -8,8 +8,8 @@
 只能在 review 里靠人眼碰见；而 `GLOSSARY.md` 的 `_避免_` 行只是给人看的规范，不是可执行
 检查。
 
-本检查器只做**显式高信号词表**的机械拦截，刻意**不**自动全量启用 `GLOSSARY.md` 里
-122 条 `_避免_` 行：其中大量词是通用技术名词或短语，在正常
+本检查器只做**显式高信号词表**的机械拦截，刻意**不**自动全量启用 `GLOSSARY.md` 的
+`_避免_` 词表：其中大量词是通用技术名词或短语，在正常
 文本里有合法用法，全量启用会制造海量误报与绕过性改写。`ENFORCED` 词表只收语义无歧义、
 出现即应改的高信号避免词；**词表增补是人工决定**，每条都对应 `GLOSSARY.md` 的词条
 （假 CTP 库 / 测试后端），维护时对照词条的 `_避免_` 行取舍，不在这里抄全量词表。
@@ -36,8 +36,8 @@
   文件级豁免标记——确有需要时按 `ENFORCED` 的人工流程调整词表，不留静默绕过口。
 - 只检查当前 tracked 文件；未 `git add` 的新文件与 `.cache/` 等未跟踪文件不扫。
 - 只匹配 `ENFORCED` 显式词表：`GLOSSARY.md` 「假 CTP 库」/「测试后端」词条 `_避免_`
-  行里未进 `ENFORCED` 的词（如 `模拟柜台` / `模拟器` / `mock server`——前两者当前仓内
-  仍有中性/合法用法，`模拟柜台` 有 2 处命中）不拦，仍靠人工核对。
+  行里未进 `ENFORCED` 的词（如 `模拟柜台` / `模拟器` / `mock server`——其中 `模拟柜台`
+  当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法）不拦，仍靠人工核对。
 
 ## 用法
 
@@ -72,7 +72,7 @@ EXCLUDED_PREFIXES = ("third_party/",)
 # 增补是**人工决定**：先对照 GLOSSARY.md 词条（「假 CTP 库」/「测试后端」）的 `_避免_`
 # 行确认语义无歧义，再确认全仓没有中性/合法用法；不要自动展开 `_避免_` 全量清单。
 # 刻意未收录「模拟柜台」「模拟器」「mock server」：#906 试点 seed 只提这 4 个，且
-# 「模拟柜台」当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里有 2 处命中（均非漂移）。
+# 「模拟柜台」当前在 THIRD_PARTY_NOTICES.md 与一个测试注释里仍有非漂移用法。
 # 本文件必然写出这些词的字面量（词表定义 + selftest 夹具），故扫描时自排除；复核全仓
 # 无残留时 `git grep` 也需同样排除本文件（见 CHECKER_REL_PATH）。
 ENFORCED: dict[str, str] = {
@@ -193,7 +193,8 @@ def selftest() -> int:
     覆盖：① 命中报红且输出逐字为 `file:line: term -> suggestion`（含排序）
     ② GLOSSARY.md 的 `_避免_` 行豁免 ③ 非 `_避免_` 行在 GLOSSARY.md 仍报
     ④ 建议词与正常词/未收录同义词不误报 ⑤ 0 命中绿 ⑥ third_party/、二进制、
-    解码失败与检查器自身被排除。失败项逐条打印后 exit 1。
+    解码失败与检查器自身被排除 ⑦ 非 GLOSSARY 文件里以 `_避免_` 开头的行不豁免。
+    失败项逐条打印后 exit 1。
     """
     failures: list[str] = []
     case_count = 0
@@ -306,6 +307,17 @@ def selftest() -> int:
         expected_stdout=["OK: 1 tracked text file(s) scanned, 0 avoided-term hits"],
     )
 
+    # ⑦ 豁免只适用于 GLOSSARY.md：非 GLOSSARY 文件里的 `_避免_` 行照常报（防止把豁免
+    # 放宽成全局或按子串匹配时测试仍全绿）。
+    check(
+        "non-GLOSSARY _避免_ line still reported",
+        {
+            "docs/other.md": "_避免_：假库\n",
+        },
+        expected_rc=1,
+        expected_stdout=["docs/other.md:1: 假库 -> 假 CTP 库"],
+    )
+
     if failures:
         for failure in failures:
             print(f"selftest FAIL: {failure}")
@@ -313,7 +325,8 @@ def selftest() -> int:
     print(
         f"selftest OK: {case_count} cases (hits red / GLOSSARY _避免_ exemption / "
         "non-_避免_ line still reported / suggestions and normal words clean / "
-        "zero-hit green / third_party+binary+self excluded)"
+        "zero-hit green / third_party+binary+self excluded / "
+        "non-GLOSSARY _避免_ line reported)"
     )
     return 0
 
