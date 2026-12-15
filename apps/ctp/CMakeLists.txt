@@ -50,22 +50,43 @@ else()
     set(CTP_TD_SO ${CTP_DIR}/thosttraderapi_se.so)
 endif()
 
+# 厂商头目录目标：只提供官方 CTP 头（SYSTEM，理由见 dzmd_ctp_api 注释），不链接任何运行库。
+# 把「头文件编译契约」与「真实运行库」拆开（#906 / ADR 0085 决策 1）：只用到 CTP 结构体
+# 定义的目标，以及测试用假 CTP 库都只链它；真实运行库目标 dztd_ctp_api 在其上叠加 .so/.lib。
+add_library(dztd_ctp_headers INTERFACE)
+target_include_directories(dztd_ctp_headers SYSTEM INTERFACE ${CTP_DIR})
+
 if(WIN32)
     add_library(dztd_ctp_api SHARED IMPORTED)
     set_target_properties(dztd_ctp_api PROPERTIES
         IMPORTED_LOCATION "${CTP_TD_DLL}"
         IMPORTED_IMPLIB "${CTP_TD_LIB}"
     )
-    target_include_directories(dztd_ctp_api INTERFACE ${CTP_DIR})
+    target_link_libraries(dztd_ctp_api INTERFACE dztd_ctp_headers)
 else()
     # Linux 形态与 dzmd_ctp_api 相同（裸文件名 NEEDED + RPATH），理由见上方注释与 ADR 0081 决策 4。
     add_library(dztd_ctp_api INTERFACE)
-    # 厂商头文件包含未使用参数的内联虚函数，语义同 dzmd_ctp_api：必须按 SYSTEM 包含。
-    target_include_directories(dztd_ctp_api SYSTEM INTERFACE ${CTP_DIR})
+    # 头目录经 dztd_ctp_headers 传播（SYSTEM 语义保持，语义同 dzmd_ctp_api）。
+    target_link_libraries(dztd_ctp_api INTERFACE dztd_ctp_headers)
     target_link_directories(dztd_ctp_api INTERFACE ${CTP_DIR})
     target_link_libraries(dztd_ctp_api INTERFACE "-l:thosttraderapi_se.so")
     target_link_options(dztd_ctp_api INTERFACE "LINKER:--disable-new-dtags")
 endif()
+
+# ============================================================
+# 假 CTP 库（测试专用静态库，ADR 0085 决策 1 / #906）
+# 以真实厂商头为编译契约，实现 CThostFtdcTraderApi 全部 140 个纯虚方法与静态
+# CreateFtdcTraderApi / GetApiVersion；只在测试目标里链接以替代真实 thosttraderapi_se。
+# 不 install、不进生产部署包。只链 dztd_ctp_headers（不链真实库）；同一目标混链真实库
+# 与假 CTP 库由 scripts/check_ctp_link_split.py 在 preflight 机械检查。
+# 生成 stub：python3 scripts/gen_fake_ctp_stubs.py（生成结果已入库）。
+# ============================================================
+add_library(dztd_ctp_fake STATIC
+    tests/fake_ctp/fake_ctp_backend.cpp
+    tests/fake_ctp/fake_trader_api.cpp
+    tests/fake_ctp/fake_trader_api_stubs.cpp
+)
+target_link_libraries(dztd_ctp_fake PUBLIC dztd_ctp_headers)
 
 # ============================================================
 # openctp TTS 柜台（third_party/openctp/tts/<plat>/，版本 6.7.11）
@@ -296,17 +317,18 @@ file(GLOB TD_CTP_TESTS CONFIGURE_DEPENDS
 )
 foreach(testfile ${TD_CTP_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
-    # 直接调用 CTP API 的测试目标（td_position_lifecycle_test 构造真 AccountSession，
-    # TdSpi 继承 CThostFtdcTraderSpi、account_session 调 CreateFtdcTraderApi）在 Windows 上
-    # 会让 .exe 的导入表引用 thosttraderapi_se.dll。**必须在测试发现之前**把 DLL 放到 exe
-    # 旁边，否则 gtest_discover_tests 执行 exe 时报 STATUS_DLL_NOT_FOUND (0xc0000135)，
-    # 表现为构建阶段就失败（Linux 看不到：.so 走 rpath/按目录查找）。
+    # 直接链接真实 CTP 运行库的测试目标（td_position_lifecycle_test /
+    # td_place_order_validation_test 构造真 AccountSession，TdSpi 继承 CThostFtdcTraderSpi、
+    # account_session 调 CreateFtdcTraderApi）在 Windows 上会让 .exe 的导入表引用
+    # thosttraderapi_se.dll。**必须在测试发现之前**把 DLL 放到 exe 旁边，否则
+    # gtest_discover_tests 执行 exe 时报 STATUS_DLL_NOT_FOUND (0xc0000135)，表现为构建阶段
+    # 就失败（Linux 看不到：.so 走 rpath/按目录查找）。#906 起 td_cancel_order_test 改链
+    # 假 CTP 库（ADR 0085），导入表不含真实库，不再需要拷贝 DLL。
     # 走 dz_add_test 的 POST_BUILD_COMMAND —— 见 cmake/DzTest.cmake 的注释：宏调用之后再写
     # add_custom_command 会排在 gtest_discover_tests 之后，等于没修。
     set(_ctp_test_extra_args "")
     if((testname STREQUAL "td_position_lifecycle_test" OR
-        testname STREQUAL "td_place_order_validation_test" OR
-        testname STREQUAL "td_cancel_order_test") AND WIN32)
+        testname STREQUAL "td_place_order_validation_test") AND WIN32)
         set(_ctp_test_extra_args
             POST_BUILD_COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CTP_TD_DLL}" "${DZ_TESTS_DIR}"
             POST_BUILD_COMMENT "Copying CTP TD DLL next to ${testname}.exe")
@@ -330,11 +352,10 @@ foreach(testfile ${TD_CTP_TESTS})
         # td_config.h include <dztrader/platform/ctp_md_config.h> (复用 BrokerEntry 等类型)
         dzplatform_headers
     )
-    # td_events_test / td_struct_test / td_ctp_mapping_test 需要 CTP 头 (ThostFtdcUserApiStruct.h)
-    if(testname STREQUAL "td_events_test" OR testname STREQUAL "td_struct_test" OR
-       testname STREQUAL "td_ctp_mapping_test")
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztd_ctp_api)
-    endif()
+    # CTP 头/库链接统一放在 foreach 之后按**字面目标名**显式声明：#906 起把
+    # 「只用厂商头」（dztd_ctp_headers）、「真实运行库」（dztd_ctp_api）与
+    # 「假 CTP 库」（dztd_ctp_fake）分开，同时让 scripts/check_ctp_link_split.py
+    # 能静态解析每个目标的实际链接面。
     # td_events_test 还需要 dzshm 头 (ctp_events.h include dztrader/shm/named_semaphore.h)
     if(testname STREQUAL "td_events_test")
         target_link_libraries(dztd_ctp_${testname} PRIVATE dzshm)
@@ -384,8 +405,7 @@ foreach(testfile ${TD_CTP_TESTS})
     if(testname STREQUAL "td_order_plan_test")
         target_sources(dztd_ctp_${testname} PRIVATE td/td_order_plan.cpp td/td_ctp_mapping.cpp
             td/td_position.cpp)
-        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore
-            dztd_ctp_api)
+        target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore)
     endif()
     # td_risk_gate_test 需要 td_risk_gate.cpp (纯逻辑, 不依赖 CTP)
     if(testname STREQUAL "td_risk_gate_test")
@@ -434,11 +454,13 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_day_load.cpp td/td_account_session_pure.cpp)
         target_link_libraries(dztd_ctp_${testname} PRIVATE dztdstore dzmarketstore dztrading)
     endif()
-    # td_position_lifecycle_test 需要**真实的 AccountSession**：持仓快照生命周期的决策点
-    # 在 on_rsp_qry_investor_position → apply_position_query 里，只链 Writer 的目标测不到。
-    # 不连柜台（不调 open()），只喂查询响应分支；登录链本身由 td_login_finalize_test 覆盖。
+    # td_position_lifecycle_test / td_place_order_validation_test 需要**真实的 AccountSession**：
+    # 持仓快照生命周期的决策点在 on_rsp_qry_investor_position → apply_position_query 里，
+    # 只链 Writer 的目标测不到。这两个目标不连柜台（不调 open()），只喂查询响应分支；登录链
+    # 本身由 td_login_finalize_test 覆盖（真实 open()/disconnect() 链路由后续装配测试覆盖）。
     # td_cancel_order_test 同理：撤单请求构造与登录日装载重建的判据都在 AccountSession 内
-    # （#553），钩子捕获真正构造出的请求。
+    # （#553）；#906 起该目标经构造工厂注入假 CTP 库并由测试后端记录真正构造出的请求，
+    # 常规用例不调 open()，仅工厂缝用例验证 open() 经工厂创建 API（假 API 路径，不连柜台）。
     if(testname STREQUAL "td_position_lifecycle_test" OR
        testname STREQUAL "td_place_order_validation_test" OR
        testname STREQUAL "td_cancel_order_test")
@@ -449,11 +471,29 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
             td/td_report_filter.cpp td/td_day_load.cpp td/td_login_finalize.cpp
             td/td_query_pacer.cpp td/td_query_lane.cpp)
-        # dzmarketstore：夹具用 master 的建库门面造 market.db（#643 起会话持两个写入者）
-        target_link_libraries(dztd_ctp_${testname} PRIVATE
-            dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_api)
     endif()
 endforeach()
+
+# ============================================================
+# td 测试目标的 CTP 链接面（按字面目标名显式声明，#906 / ADR 0085）
+# - 只用到厂商头结构体定义的目标 → dztd_ctp_headers（不链任何运行库）；
+# - 撤单测试目标（首个试点）→ 假 CTP 库 dztd_ctp_fake（不链真实库）；
+# - 报单校验 / 生命周期目标在 #907 / #908 迁移前继续链真实库 dztd_ctp_api；
+# - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
+# 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
+# ============================================================
+target_link_libraries(dztd_ctp_td_events_test PRIVATE dztd_ctp_headers)
+target_link_libraries(dztd_ctp_td_struct_test PRIVATE dztd_ctp_headers)
+target_link_libraries(dztd_ctp_td_ctp_mapping_test PRIVATE dztd_ctp_headers)
+target_link_libraries(dztd_ctp_td_order_plan_test PRIVATE dztd_ctp_headers)
+target_link_libraries(dztd_ctp_td_fake_ctp_lib_test PRIVATE dztd_ctp_fake)
+# dzmarketstore：夹具用 master 的建库门面造 market.db（#643 起会话持两个写入者）
+target_link_libraries(dztd_ctp_td_position_lifecycle_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_api)
+target_link_libraries(dztd_ctp_td_place_order_validation_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_api)
+target_link_libraries(dztd_ctp_td_cancel_order_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 
 # ============================================================
 # dz_live_cli: 实机验证用的帧注入工具（#561）
