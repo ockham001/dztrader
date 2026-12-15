@@ -118,7 +118,8 @@ AccountSession::AccountSession(std::string account_id,
                                dztrader::core::TimerQueue& timer_queue,
                                std::function<void(DzAccountState)> account_state_cb,
                                AccountSeqAllocator* seq_allocator,
-                               AccountNotifyFn notify)
+                               AccountNotifyFn notify,
+                               TraderApiFactory api_factory)
     : account_id_(std::move(account_id)),
       order_id_meta_(order_id_meta),
       event_writer_(event_writer),
@@ -127,6 +128,7 @@ AccountSession::AccountSession(std::string account_id,
       timer_queue_(timer_queue),
       account_state_cb_(std::move(account_state_cb)),
       notify_(std::move(notify)),
+      api_factory_(std::move(api_factory)),
       seq_allocator_(seq_allocator),
       query_lane_(query_pacer_) {
     if (!event_queue_) {
@@ -134,6 +136,12 @@ AccountSession::AccountSession(std::string account_id,
     }
     // 重放过滤器基准在登录日装载时建立 (ADR 0045 决策 5); 登录前保持空基准.
     report_filter_ = std::make_unique<ReportFilter>(account_id_);
+    // ADR 0085 决策 2: 工厂缝 —— 非空工厂在构造期即创建 API (测试不调用 open() 也能走
+    // 真实出站调用点); 空工厂保持生产现状 (构造期不创建, 由 open() 创建). 工厂返回空指针
+    // 按创建失败抛错, **不回退**真实 CreateFtdcTraderApi (回退会掩盖假库装配错误).
+    if (api_factory_) {
+        api_ = create_trader_api(/*flow_dir=*/"");
+    }
 }
 
 AccountSession::~AccountSession() {
@@ -649,10 +657,7 @@ void AccountSession::open(const std::string& flow_dir,
     front_addrs_ = front_addrs;
     flow_dir_ = flow_dir;
 
-    api_ = CThostFtdcTraderApi::CreateFtdcTraderApi(flow_dir.c_str());
-    if (api_ == nullptr) {
-        throw std::runtime_error("create trader api failed | reason=null");
-    }
+    api_ = create_trader_api(flow_dir);
 
     // 保存 CTP API 版本, 用于 on_rsp_user_login 填充 sys_version (I1: 替代 CZCETime)
     api_version_ = CThostFtdcTraderApi::GetApiVersion();
@@ -684,6 +689,21 @@ void AccountSession::open(const std::string& flow_dir,
     });
 
     api_->Init();
+}
+
+CThostFtdcTraderApi* AccountSession::create_trader_api(const std::string& flow_dir) {
+    if (api_factory_) {
+        CThostFtdcTraderApi* api = api_factory_();
+        if (api == nullptr) {
+            throw std::runtime_error("create trader api failed | reason=factory_returned_null");
+        }
+        return api;
+    }
+    CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi(flow_dir.c_str());
+    if (api == nullptr) {
+        throw std::runtime_error("create trader api failed | reason=null");
+    }
+    return api;
 }
 
 void AccountSession::disconnect(bool notify_user) {

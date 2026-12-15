@@ -6,7 +6,9 @@
 #       临时目录隔离 / 共享测试头登记（#284，§5.4 索引的确定性校验）/ MSVC hazard lint /
 #       内置 nlohmann/json 版本一致性 / third_party/ctp vendored 清单一致性（#782，
 #       scripts/vendor_ctp.py --check）/ third_party/gm vendored 清单一致性（#814，
-#       scripts/vendor_gm.py --check）/ ci-log 错误模式（#200）/ gtest 发现超时纪律
+#       scripts/vendor_gm.py --check）/ 假 CTP 库 stub 新鲜度与「同一目标不得混链真实 CTP
+#       运行库与假 CTP 库」机械检查（#906，scripts/gen_fake_ctp_stubs.py --check /
+#       scripts/check_ctp_link_split.py，ADR 0085）/ ci-log 错误模式（#200）/ gtest 发现超时纪律
 #       （#227）/ commit subject（#265）/ push-scope 自测（#265）/ 门禁脚本参数自测
 #       （#281，build.sh/test.sh 重复 flag 必须累积）/ Windows CI 预算分档（#267）/
 #       CI 排障入口自测（#618：ci-log 证据判定与回退夹具、wait-ci --status --jobs /
@@ -390,6 +392,21 @@ check_vendor_gm() {
     "$PYTHON" "$ROOT/scripts/vendor_gm.py" --check
 }
 
+check_fake_ctp_library() {
+    # 假 CTP 库（#906 / ADR 0085）：两条机械守卫 + 各自自测。
+    # 1) scripts/gen_fake_ctp_stubs.py --check：仓库内生成 stub 必须与真实厂商头的
+    #    CThostFtdcTraderApi 纯虚方法全集一致（官方头 140 = 15 手写 + 125 生成）；厂商头
+    #    升级后忘重生成会在此报红（编译期假类变抽象是第二道防线）。
+    # 2) scripts/check_ctp_link_split.py：同一 CMake 目标不得同时链真实 CTP 交易运行库
+    #    （dztd_ctp_api / dztd_ctp_tts_api / 裸 thosttraderapi_se）与假库 dztd_ctp_fake
+    #    （静态解析 target_link_libraries 闭包）。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败不能被后一条的 0 覆盖。
+    "$PYTHON" "$ROOT/scripts/gen_fake_ctp_stubs.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/gen_fake_ctp_stubs.py" --check || return $?
+    "$PYTHON" "$ROOT/scripts/check_ctp_link_split.py" --selftest || return $?
+    "$PYTHON" "$ROOT/scripts/check_ctp_link_split.py"
+}
+
 check_ci_log_pattern() {
     # ci-log.sh 的 ERROR_PATTERN 是「CI 红类别登记表」：漏掉一类错误会让整条排查链
     # 退化成翻几十 MB 日志（#200 实测多耗约 28 分钟），过宽则被 env dump 噪声占满窗口
@@ -727,6 +744,7 @@ run_step "vendored JSON version consistency" check_json_vendor_version
 run_step "openctp TTS vendored files (#764)" check_openctp_vendored
 run_step "ctp vendored manifest (#782)" check_vendor_ctp
 run_step "gm vendored manifest (#814)" check_vendor_gm
+run_step "fake CTP library + link split (#906)" check_fake_ctp_library
 run_step "ci-log error pattern" check_ci_log_pattern
 run_step "wait-ci job snapshot + evidence/rerun-job (#618/#710)" check_wait_ci_jobs
 run_step "gtest discovery timeout (#227)" check_gtest_discovery_timeout

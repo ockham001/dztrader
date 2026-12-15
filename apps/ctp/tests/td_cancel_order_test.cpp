@@ -10,28 +10,31 @@
  * 重启后从 `orders.ext.legs` 数组恢复全部 leg 的坐标。
  * 把第三个轴塞进已有文件会让「哪个用例钉哪条行为」更难读。
  *
- * 本目标只需要两个观察面：撤单发送钩子捕获到的**真正构造出的请求**、登录日装载重建后的
- * 撤单定位上下文。因此夹具是那两处的子集（真 SQLite + 真 `PersistWriter` + 真
- * `AccountSession`），不读 SHM 帧、不连柜台（重放识别回归用例读帧，用同一通道的 Reader）。
+ * 本目标只需要两个观察面：假 CTP 库测试后端记录到的**真正构造出的撤单请求**
+ * （`FakeCtpBackend::cancel_requests` 的 `.field` / `.request_id`，经生产
+ * `api_->ReqOrderAction` 调用点）、登录日装载重建后的撤单定位上下文。夹具由
+ * `TestHarness`（会话 + 假 CTP API / 测试后端 + 虚拟时钟）加真 SQLite + 真
+ * `PersistWriter` 组成，不读 SHM 帧（重放识别回归用例读帧，用同一通道的 Reader），
+ * 不连柜台。
  *
- * 为什么不把夹具抽成共享头（`docs/unit-test-standard.md` §5.2）：另外两处夹具还带 SHM 帧
- * 读取 / 查询钩子 / 通知记录等本目标不用的成员，抽公共基类要同时改两个 460 / 2525 行目标
- * 的夹具，风险高于收益。**收敛方向**（登记，留给下一次动这两个目标的票）：把公共部分
- * （临时库 + PersistWriter + 会话工厂 + 发送钩子捕获）抽成 `td_account_session_fixture.h`
- * 并登记到共享测试头索引，三处继承。本目标不改两处既有夹具。
+ * 测试端装配（#906 / ADR 0085）：`TestHarness` 经 `AccountSession` 的构造工厂在构造期注入
+ * 假 `CThostFtdcTraderApi`，撤单请求走真实出站调用点；本目标不调用生产 `open()`（仅工厂缝
+ * 用例显式验证 `open()`），常规响应由用例经公开 `on_*` 注入。共享的 `TestHarness` 由本票
+ * 首用，其余两个 AccountSession 目标在 #907/#908 迁移；本文件保留自己的 SQLite / SHM /
+ * 登录日装载辅助，不抽公共基类。
  *
- * 边界（诚实声明）：`open()` 才会创建真实 `CThostFtdcTraderApi`，本目标不调它。因此：
- * - 本目标不注入报单发送钩子（#576 新增的第 8 个钩子），订单不经 `place_order()` 建立；
- *   撤单上下文用 `seed_cancel_context_for_test` 注入，或经登录日装载从委托行重建 ——
- *   与生产 `place_order()` / `rebuild_order_mappings` 写入的是同一结构（该注入口存在的理由
- *   见 td_account_session.h）。**代价**：`place_order()` 那段撤单定位登记在本目标没有会话级
+ * 边界（诚实声明）：常规用例不调 `open()`，因此：
+ * - 本目标不走 `place_order()`，订单不经 `place_order()` 建立；撤单上下文用
+ *   `seed_cancel_context_for_test` 注入，或经登录日装载从委托行重建 —— 与生产
+ *   `place_order()` / `rebuild_order_mappings` 写入的是同一结构（该注入口存在的理由见
+ *   td_account_session.h）。**代价**：`place_order()` 那段撤单定位登记在本目标没有会话级
  *   用例；纯函数层由 `td_ctp_mapping_test` 断言请求字段，`order_ref -> order_id/strategy`
  *   映射链与多 leg 登记形态由 `td_place_order_validation_test` / `td_day_load_test` 覆盖。
- * - `broker_id_` 只在 `open()` 里赋值，因此会话级请求的 `BrokerID` 在本夹具里为空；该字段
+ * - `broker_id_` 只在 `open()` 里赋值，因此常规用例的会话级请求 `BrokerID` 为空；该字段
  *   的填充由纯函数测试
- * `ToInputOrderActionFieldTest.MethodAFillsAllRequiredFieldsAndOmitsSessionTriple`
+ *   `ToInputOrderActionFieldTest.MethodAFillsAllRequiredFieldsAndOmitsSessionTriple`
  *   以配置值断言，本文件只断言其余六个必填字段。
- * - 登录链走不到 Ready（基准持仓查询解引用 `api_`），重启场景用
+ * - 登录链在此不由响应驱动到 Ready，重启/就绪场景用
  *   `load_trading_day_baseline_for_test()` 驱动生产装载函数，再 `enter_ready_for_test()`。
  */
 
@@ -44,6 +47,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -65,11 +69,14 @@
 #include <dztrader/tdstore/trade_db.h>
 
 #include "common/ctp_events.h"
+#include "fake_ctp/fake_ctp_backend.h"
+#include "fake_ctp/fake_trader_api.h"
+#include "persist_writers_fixture.h"
+#include "shm_frame_reader.h"
 #include "td/td_account_session.h"
 #include "td/td_events.h"
-#include "persist_writers_fixture.h"
 #include "td/td_persist_writer.h"
-#include "shm_frame_reader.h"
+#include "td_test_harness.h"
 #include "test_temp_dir.h"
 #include "test_util.h"
 
@@ -90,20 +97,17 @@ protected:
     dztrader::ctp::test::TwoPersistWriters writers_;
     dztrader::core::TimerQueue timer_queue_;
     MpmcQueuePtr queue_;
-    std::unique_ptr<AccountSession> session_;
+    std::unique_ptr<test::TestHarness> harness_;
+    AccountSession* session_ = nullptr;  ///< 便捷访问；生命周期由 harness_ 持有
     /// 重放识别回归用例用：从创建时刻起读帧（在喂重放回报之前创建）。
     std::optional<shm::Reader> reader_;
     /// 模拟「进程重启后的登录日装载」的只读库连接（生命周期要覆盖整个用例）。
     std::unique_ptr<SQLite::Database> read_db_;
 
-    /// 撤单发送钩子捕获到的请求（**真正构造出的字段**）。
-    /// 断言只认这些字段：钩子被调用次数不能证明字段齐全（#553 缺陷正是没有字段断言）。
-    struct SentCancel {
-        CThostFtdcInputOrderActionField field{};
-        int request_id = -1;
-    };
-    std::vector<SentCancel> sent_;
-    int send_ret_ = 0;  ///< 发送钩子返回码（0 = 成功；非 0 构造发送失败路径）
+    /// 假 CTP 测试后端记录到的撤单请求（**真正构造出的字段**）。
+    /// 断言只认这些字段：调用次数不能证明字段齐全（#553 缺陷正是没有字段断言）。
+    std::vector<test::FakeCancelRequest>& sent() { return harness_->backend().cancel_requests; }
+    test::FakeCtpBackend& backend() { return harness_->backend(); }
 
     static constexpr int32_t kDay = 20735;  ///< 20261009
     static constexpr const char* kTradingDayText = "20261009";
@@ -136,23 +140,17 @@ protected:
 
         writers_.start(dir_);
 
-        session_ = std::make_unique<AccountSession>(
+        harness_ = std::make_unique<test::TestHarness>(
             "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
             /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr,
             /*notify=*/nullptr);
+        session_ = &harness_->session();
         session_->set_trading_day(kDay);
-        session_->set_order_action_send_hook(
-            [this](CThostFtdcInputOrderActionField& f, int request_id) {
-                SentCancel captured{};
-                captured.field = f;
-                captured.request_id = request_id;
-                sent_.push_back(captured);
-                return send_ret_;
-            });
     }
 
     void TearDown() override {
-        session_.reset();
+        session_ = nullptr;
+        harness_.reset();  // 先触发会话析构（disconnect → api_->Release()），再停 writers
         read_db_.reset();
         writers_.stop();
         queue_.reset();
@@ -360,20 +358,21 @@ TEST_F(TdCancelOrderTest, CancelUsesOrderSysIdLocatorAndFillsRequiredFields) {
     session_->enter_ready_for_test();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(7));
-    ASSERT_EQ(sent_.size(), 1u) << "a ready cancel with a usable locator must reach ReqOrderAction";
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u)
+        << "a ready cancel with a usable locator must reach ReqOrderAction";
+    const auto& f = sent().front().field;
 
     // 公共必填（CTP 原文）：BrokerID / InvestorID / UserID / InstrumentID / ExchangeID /
     // ActionFlag / OrderActionRef。其中 UserID / InstrumentID / ExchangeID / OrderActionRef
-    // 正是 #553 之前缺失的四个字段。BrokerID 由 open() 从配置填入（本夹具不调 open，故此处
-    // 不断言；该字段的填充由纯函数测试 ToInputOrderActionFieldTest 以配置值断言）。
+    // 正是 #553 之前缺失的四个字段。BrokerID 由 open() 从配置填入（本目标常规用例不调 open()，
+    // 故此处不断言；该字段的填充由纯函数测试 ToInputOrderActionFieldTest 以配置值断言）。
     EXPECT_STREQ(f.InvestorID, "acc1");
     EXPECT_STREQ(f.UserID, "acc1");
     EXPECT_STREQ(f.InstrumentID, "IF2506");
     EXPECT_STREQ(f.ExchangeID, "CFFEX");
     EXPECT_EQ(f.ActionFlag, THOST_FTDC_AF_Delete);
     EXPECT_EQ(f.OrderActionRef, 1);
-    EXPECT_EQ(sent_.front().request_id, f.RequestID)
+    EXPECT_EQ(sent().front().request_id, f.RequestID)
         << "the nRequestID argument and the struct RequestID must be the same request";
 
     // 方式 A 的定位字段按回报原样（含前导空格，CTP 要求不可增减）
@@ -396,8 +395,8 @@ TEST_F(TdCancelOrderTest, CancelFallsBackToOrderRefBeforeReportArrives) {
     session_->enter_ready_for_test();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(8));
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
 
     EXPECT_STREQ(f.InvestorID, "acc1");
     EXPECT_STREQ(f.UserID, "acc1");
@@ -428,8 +427,8 @@ TEST_F(TdCancelOrderTest, ReportFillsOrderSysIdThenCancelUsesMethodA) {
     session_->enter_ready_for_test();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(9));
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     EXPECT_STREQ(f.OrderSysID, "    900009") << "the report's OrderSysID must be adopted verbatim";
     EXPECT_STREQ(f.OrderRef, "") << "method A must win once the report carries an OrderSysID";
     EXPECT_EQ(f.FrontID, 0);
@@ -450,8 +449,8 @@ TEST_F(TdCancelOrderTest, EarlyReportFillsSessionTripleThenCancelUsesMethodB) {
     session_->enter_ready_for_test();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(12));
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     EXPECT_STREQ(f.OrderSysID, "");
     EXPECT_STREQ(f.OrderRef, "000000000001");
     EXPECT_EQ(f.FrontID, 5) << "the session triple learned from the report must be used";
@@ -481,8 +480,8 @@ TEST_F(TdCancelOrderTest, CancelAfterReconnectStillUsesSessionIndependentLocator
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(51))
         << "an order created before the reconnect must stay cancellable";
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     EXPECT_STREQ(f.OrderSysID, "    900051");
     EXPECT_STREQ(f.OrderRef, "") << "the stale session triple must not be sent as method B";
     EXPECT_EQ(f.FrontID, 0);
@@ -492,7 +491,8 @@ TEST_F(TdCancelOrderTest, CancelAfterReconnectStillUsesSessionIndependentLocator
 TEST_F(TdCancelOrderTest, CancelFailsLocallyWhenNoLocatorUsable) {
     // 回报未到（无 OrderSysID）且会话三元组不齐：本地失败，**不发半填请求**。
     // 「不静默」的落点是 cancel_order 的 ERROR 日志（含各定位字段现场）；可观察的失败面 =
-    // 钩子未被调用（半填请求只会被柜台拒绝，还白占流控配额）+ 返回值不是 AllSent。
+    // 假 CTP 测试后端没有记录到撤单请求（半填请求只会被柜台拒绝，还白占流控配额）+ 返回值
+    // 不是 AllSent。
     // 语义：这条 leg 是**未终态、本应可撤**，只是定位字段不可用 → PartiallySent（一条都没发出）。
     session_->seed_cancel_context_for_test(
         /*order_id=*/10, CancelContext{.order_ref = "000000000003",
@@ -504,13 +504,13 @@ TEST_F(TdCancelOrderTest, CancelFailsLocallyWhenNoLocatorUsable) {
     session_->enter_ready_for_test();
 
     EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(10));
-    EXPECT_TRUE(sent_.empty()) << "an incomplete cancel request must never reach the counter";
+    EXPECT_TRUE(sent().empty()) << "an incomplete cancel request must never reach the counter";
 }
 
 TEST_F(TdCancelOrderTest, CancelFailsLocallyAndDoesNotSendWhenOrderUnknown) {
     session_->enter_ready_for_test();
     EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(404));
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_TRUE(sent().empty());
 }
 
 TEST_F(TdCancelOrderTest, CancelRejectedWhenNotReadyDoesNotSend) {
@@ -521,7 +521,7 @@ TEST_F(TdCancelOrderTest, CancelRejectedWhenNotReadyDoesNotSend) {
                                        .exchange_id = "CFFEX",
                                        .instrument_id = "IF2506"});
     EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(11));
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_TRUE(sent().empty());
 }
 
 TEST_F(TdCancelOrderTest, OrderActionRefIncrementsPerSentRequest) {
@@ -540,10 +540,10 @@ TEST_F(TdCancelOrderTest, OrderActionRefIncrementsPerSentRequest) {
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(21));
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(22));
-    ASSERT_EQ(sent_.size(), 2u);
-    EXPECT_EQ(sent_[0].field.OrderActionRef, 1);
-    EXPECT_EQ(sent_[1].field.OrderActionRef, 2);
-    EXPECT_NE(sent_[0].request_id, sent_[1].request_id)
+    ASSERT_EQ(sent().size(), 2u);
+    EXPECT_EQ(sent()[0].field.OrderActionRef, 1);
+    EXPECT_EQ(sent()[1].field.OrderActionRef, 2);
+    EXPECT_NE(sent()[0].request_id, sent()[1].request_id)
         << "each cancel is a separate request (nRequestID must not repeat)";
 }
 
@@ -551,22 +551,28 @@ TEST_F(TdCancelOrderTest, ApiMissingReportsPartiallySentNotNothingToCancel) {
     // 执行环境缺失（生产 Ready 态必有 api_，走到这里说明环境异常）：有可撤 leg 却一条都发不
     // 出去 → PartiallySent。归进 NothingToCancel 会把「该撤没撤成」记成「本来就没得撤」，
     // TdApi 的日志级别会从 WARN 降成 INFO，故障信号丢失（#583 审查收敛）。
-    session_->seed_cancel_context_for_test(
+    //
+    // #906: 本用例构造**不注入假 API** 的裸会话（空工厂、不调 open()，构造后 api_ 为空），
+    // 而不是夹具里经工厂注入了假库的会话。测试目标仍链着假 CTP 库（定义了静态
+    // CreateFtdcTraderApi），但空工厂下构造函数不得创建 API，撤单因此走「执行环境缺失」出口。
+    AccountSession bare("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
+                        timer_queue_);
+    bare.seed_cancel_context_for_test(
         /*order_id=*/32, CancelContext{.order_ref = "000000000032",
                                        .order_sys_id = "    900032",
                                        .exchange_id = "CFFEX",
                                        .instrument_id = "IF2506"});
-    session_->set_order_action_send_hook(nullptr);  // 无钩子且 api_ 为空
-    session_->enter_ready_for_test();
+    bare.enter_ready_for_test();
 
-    EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(32));
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_EQ(CancelOutcome::PartiallySent, bare.cancel_order(32));
+    EXPECT_TRUE(backend().cancel_requests.empty())
+        << "no cancel request may be recorded when the session has no API instance";
 }
 
 TEST_F(TdCancelOrderTest, SendFailureIsReportedToCaller) {
     // 发送返回非 0（-1 网络 / -2 未登录 / -3 流控）：请求已尝试但没发出去。
     // 语义：有可撤 leg 但不是全部发出（这里是零笔发出）→ PartiallySent，调用方可据此告警。
-    send_ret_ = -3;
+    backend().cancel_return_code = -3;
     session_->seed_cancel_context_for_test(
         /*order_id=*/31, CancelContext{.order_ref = "000000000031",
                                        .order_sys_id = "    900031",
@@ -575,7 +581,78 @@ TEST_F(TdCancelOrderTest, SendFailureIsReportedToCaller) {
     session_->enter_ready_for_test();
 
     EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(31));
-    EXPECT_EQ(sent_.size(), 1u) << "the request was attempted; only the send result failed";
+    EXPECT_EQ(sent().size(), 1u) << "the request was attempted; only the send result failed";
+}
+
+// ============================================================================
+// ADR 0085 决策 2: AccountSession 的 TraderApiFactory 装配缝
+// ============================================================================
+
+TEST_F(TdCancelOrderTest, ConstructorFactoryReturningNullThrowsWithoutFallback) {
+    // 非空工厂在构造期返回 nullptr：按创建失败抛 std::runtime_error，**不得回退**到静态
+    // CreateFtdcTraderApi。测试目标链的是假 CTP 库（静态 CreateFtdcTraderApi 会返回非空），
+    // 若实现错误回退，构造不会抛 → 本用例直接红。
+    EXPECT_THROW(AccountSession("acc1", *order_id_meta_, *writer_, writers_.writers(), queue_,
+                                timer_queue_, /*account_state_cb=*/nullptr,
+                                /*seq_allocator=*/nullptr, /*notify=*/nullptr,
+                                []() -> CThostFtdcTraderApi* { return nullptr; }),
+                 std::runtime_error);
+}
+
+TEST_F(TdCancelOrderTest, OpenUsesFactoryAfterReleaseAndThrowsWithoutFallback) {
+    // 第一次工厂调用在构造期创建假 API；disconnect(false) → Release() 删除它并把 api_ 置空；
+    // 随后 open() 必须再次调用工厂（而不是走真实/静态 CreateFtdcTraderApi）。第二次调用返回
+    // nullptr → 抛创建失败，且不得回退静态工厂。
+    test::FakeCtpBackend backend;
+    int factory_calls = 0;
+    AccountSession session(
+        "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr, /*notify=*/nullptr,
+        [&backend, &factory_calls]() -> CThostFtdcTraderApi* {
+            ++factory_calls;
+            if (factory_calls == 1) {
+                return new test::FakeTraderApi(backend);
+            }
+            return nullptr;
+        });
+    EXPECT_EQ(factory_calls, 1) << "constructor must invoke the injected factory once";
+    session.disconnect(/*notify_user=*/false);
+    EXPECT_TRUE(backend.released) << "disconnect must release the constructor-created fake API";
+    EXPECT_FALSE(backend.init_called) << "constructor must not Init the API before open()";
+    EXPECT_EQ(factory_calls, 1);
+
+    EXPECT_THROW(session.open("flow", {"tcp://127.0.0.1:1"}, "9999", "pw"), std::runtime_error);
+    EXPECT_EQ(factory_calls, 2) << "open must invoke the factory again (no static fallback)";
+    EXPECT_FALSE(backend.init_called) << "a nullptr factory result must not fall back to Init";
+    EXPECT_TRUE(backend.registered_fronts.empty());
+
+    // 正向对照：工厂再次返回非空假 API 时，open() 会在新 API 上完成注册与 Init。两个独立
+    // backend 让「构造期创建/释放」与「open 后注册/初始化」的记录互不混淆。
+    test::FakeCtpBackend constructor_backend;
+    test::FakeCtpBackend open_backend;
+    int open_factory_calls = 0;
+    AccountSession reopened(
+        "acc1", *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
+        /*account_state_cb=*/nullptr, /*seq_allocator=*/nullptr, /*notify=*/nullptr,
+        [&constructor_backend, &open_backend, &open_factory_calls]() -> CThostFtdcTraderApi* {
+            ++open_factory_calls;
+            if (open_factory_calls == 1) {
+                return new test::FakeTraderApi(constructor_backend);
+            }
+            return new test::FakeTraderApi(open_backend);
+        });
+    ASSERT_EQ(open_factory_calls, 1);
+    reopened.disconnect(/*notify_user=*/false);
+    ASSERT_TRUE(constructor_backend.released);
+    ASSERT_FALSE(open_backend.released);
+    ASSERT_FALSE(open_backend.init_called);
+
+    ASSERT_NO_THROW(reopened.open("flow", {"tcp://127.0.0.1:1"}, "9999", "pw"));
+    EXPECT_EQ(open_factory_calls, 2);
+    EXPECT_FALSE(open_backend.released);
+    EXPECT_TRUE(open_backend.init_called);
+    EXPECT_FALSE(open_backend.registered_fronts.empty());
+    EXPECT_NE(open_backend.registered_spi, nullptr);
 }
 
 // ============================================================================
@@ -594,8 +671,8 @@ TEST_F(TdCancelOrderTest, RestartDayLoadRebuildsLocatorAndCancelStillWorks) {
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(101))
         << "an order created before td restart must be cancellable";
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     // 方式 A：定位字段来自重启前的委托行，与会话无关（front/session 没有持久化，也未参与）
     EXPECT_STREQ(f.OrderSysID, "    900101");
     EXPECT_STREQ(f.ExchangeID, "CFFEX");
@@ -619,7 +696,7 @@ TEST_F(TdCancelOrderTest, RestartDayLoadKeepsReportOnlyOrdersUncancellableLocall
 
     EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(102))
         << "no OrderSysID and no session triple means the counter cannot locate the order";
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_TRUE(sent().empty());
 }
 
 TEST_F(TdCancelOrderTest, ReconnectDayLoadDoesNotOverwriteRuntimeLocator) {
@@ -643,8 +720,8 @@ TEST_F(TdCancelOrderTest, ReconnectDayLoadDoesNotOverwriteRuntimeLocator) {
     session_->enter_ready_for_test();
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(41));
-    ASSERT_EQ(sent_.size(), 1u);
-    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900041")
+    ASSERT_EQ(sent().size(), 1u);
+    EXPECT_STREQ(sent().front().field.OrderSysID, "    900041")
         << "a stale DB row must not overwrite the locator learned from the live report";
 }
 
@@ -673,8 +750,8 @@ TEST_F(TdCancelOrderTest, ExternalLiveReportRegistersCancelContextThenCancelUses
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(order_id))
         << "an external order with a counter locator must be cancellable";
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     // 方式 A：OrderSysID 按回报原样，会话级字段不得混进请求（旧会话值对新会话无意义）。
     EXPECT_STREQ(f.OrderSysID, "    900901");
     EXPECT_STREQ(f.ExchangeID, "CFFEX");
@@ -694,8 +771,8 @@ TEST_F(TdCancelOrderTest, ExternalRestartDayLoadRebuildsLocatorAndCancelStillWor
 
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(301))
         << "a restarted external order with a persisted locator must be cancellable";
-    ASSERT_EQ(sent_.size(), 1u);
-    const auto& f = sent_.front().field;
+    ASSERT_EQ(sent().size(), 1u);
+    const auto& f = sent().front().field;
     EXPECT_STREQ(f.OrderSysID, "    900301");
     EXPECT_STREQ(f.ExchangeID, "CFFEX");
     EXPECT_STREQ(f.InstrumentID, "IF2506");
@@ -732,20 +809,20 @@ TEST_F(TdCancelOrderTest, CancelSendsOneRequestPerLegInMethodB) {
     session_->enter_ready_for_test();
 
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(60));
-    ASSERT_EQ(sent_.size(), 3u) << "one ReqOrderAction per leg, not only the last registered one";
+    ASSERT_EQ(sent().size(), 3u) << "one ReqOrderAction per leg, not only the last registered one";
     std::set<std::string> refs;
-    for (const SentCancel& sent : sent_) {
+    for (const test::FakeCancelRequest& sent : sent()) {
         EXPECT_STRNE(sent.field.OrderRef, "") << "method B must carry the leg's OrderRef";
         EXPECT_EQ(sent.field.FrontID, 5);
         EXPECT_EQ(sent.field.SessionID, 1234);
         refs.emplace(sent.field.OrderRef);
     }
     EXPECT_EQ(refs.size(), 3u) << "every leg has its own OrderRef";
-    EXPECT_EQ(sent_[0].field.OrderActionRef, 1);
-    EXPECT_EQ(sent_[1].field.OrderActionRef, 2);
-    EXPECT_EQ(sent_[2].field.OrderActionRef, 3);
-    EXPECT_NE(sent_[0].request_id, sent_[1].request_id);
-    EXPECT_NE(sent_[1].request_id, sent_[2].request_id);
+    EXPECT_EQ(sent()[0].field.OrderActionRef, 1);
+    EXPECT_EQ(sent()[1].field.OrderActionRef, 2);
+    EXPECT_EQ(sent()[2].field.OrderActionRef, 3);
+    EXPECT_NE(sent()[0].request_id, sent()[1].request_id);
+    EXPECT_NE(sent()[1].request_id, sent()[2].request_id);
 }
 
 TEST_F(TdCancelOrderTest, RestartCancelSendsOneRequestPerLeg) {
@@ -766,9 +843,9 @@ TEST_F(TdCancelOrderTest, RestartCancelSendsOneRequestPerLeg) {
     EXPECT_EQ(leg_refs, (std::vector<std::string>{"000000000201", "000000000202", "000000000203"}));
 
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(201));
-    ASSERT_EQ(sent_.size(), 3u) << "a parent with 3 live legs must produce 3 cancel requests";
+    ASSERT_EQ(sent().size(), 3u) << "a parent with 3 live legs must produce 3 cancel requests";
     std::set<std::string> sys_ids;
-    for (const SentCancel& sent : sent_) {
+    for (const test::FakeCancelRequest& sent : sent()) {
         EXPECT_STREQ(sent.field.OrderRef, "") << "method A must win (no stale session triple)";
         EXPECT_EQ(sent.field.FrontID, 0);
         EXPECT_EQ(sent.field.SessionID, 0);
@@ -790,8 +867,8 @@ TEST_F(TdCancelOrderTest, RestartCancelSkipsTerminalLegs) {
     load_day_for_restart();
 
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(202));
-    ASSERT_EQ(sent_.size(), 1u) << "terminal legs must be skipped before sending";
-    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900203");
+    ASSERT_EQ(sent().size(), 1u) << "terminal legs must be skipped before sending";
+    EXPECT_STREQ(sent().front().field.OrderSysID, "    900203");
 }
 
 TEST_F(TdCancelOrderTest, RestartCancelReturnsNothingToCancelWhenAllLegsTerminal) {
@@ -804,7 +881,7 @@ TEST_F(TdCancelOrderTest, RestartCancelReturnsNothingToCancelWhenAllLegsTerminal
     load_day_for_restart();
 
     EXPECT_EQ(CancelOutcome::NothingToCancel, session_->cancel_order(203));
-    EXPECT_TRUE(sent_.empty()) << "a fully filled parent has nothing to cancel";
+    EXPECT_TRUE(sent().empty()) << "a fully filled parent has nothing to cancel";
 }
 
 TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
@@ -817,9 +894,9 @@ TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
     load_day_for_restart();
 
     EXPECT_EQ(CancelOutcome::PartiallySent, session_->cancel_order(204));
-    ASSERT_EQ(sent_.size(), 2u) << "the two locatable legs are still cancelled";
-    EXPECT_STREQ(sent_[0].field.OrderSysID, "    900201");
-    EXPECT_STREQ(sent_[1].field.OrderSysID, "    900202");
+    ASSERT_EQ(sent().size(), 2u) << "the two locatable legs are still cancelled";
+    EXPECT_STREQ(sent()[0].field.OrderSysID, "    900201");
+    EXPECT_STREQ(sent()[1].field.OrderSysID, "    900202");
 }
 
 // ============================================================================
@@ -832,7 +909,7 @@ TEST_F(TdCancelOrderTest, RestartCancelPartiallySentWhenOneLegHasNoLocator) {
 //
 // 全部用例经 `load_day_for_restart()` 建立活委托基准：批量撤单的范围来自重放过滤器的 leg
 // 槽状态，而那是「哪些 leg 已终态」的唯一真相源。落库 + 登录日装载是生产上唯一能造出这个
-// 基准的路径（本夹具不注入报单发送钩子，不走 place_order）。
+// 基准的路径（本目标不走 place_order，用登录日装载建立基准）。
 // ============================================================================
 
 TEST_F(TdCancelOrderTest, BatchCancelCoversPartiallyTradedAndSkipsTerminalParents) {
@@ -866,7 +943,7 @@ TEST_F(TdCancelOrderTest, BatchCancelCoversPartiallyTradedAndSkipsTerminalParent
                                                 .volume_traded = 1},
                                     });
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     const auto counts = session_->cancel_orders_batch(/*instrument_id=*/"");
 
@@ -880,8 +957,8 @@ TEST_F(TdCancelOrderTest, BatchCancelCoversPartiallyTradedAndSkipsTerminalParent
         << "the three counts must be self-consistent (contract td-order)";
 
     // 只对**未终态** leg 发请求：已终态 leg 不占柜台撤单流控（这也是「跳过」的实现含义）。
-    ASSERT_EQ(sent_.size(), 1u) << "terminal legs must be skipped before sending";
-    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900601")
+    ASSERT_EQ(sent().size(), 1u) << "terminal legs must be skipped before sending";
+    EXPECT_STREQ(sent().front().field.OrderSysID, "    900601")
         << "the send must target the partially traded leg, not the cancelled one";
 }
 
@@ -893,7 +970,7 @@ TEST_F(TdCancelOrderTest, BatchCancelSendsEveryActiveLegOfMultiLegParent) {
     legs[0].volume_traded = 2;
     insert_multi_leg_day_order(/*order_id=*/203, legs);
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     const auto counts = session_->cancel_orders_batch("");
 
@@ -901,9 +978,9 @@ TEST_F(TdCancelOrderTest, BatchCancelSendsEveryActiveLegOfMultiLegParent) {
     EXPECT_EQ(counts.matched, 1) << "one multi-leg parent";
     EXPECT_EQ(counts.accepted, 1) << "the parent is accepted as a whole (parent-level counting)";
     EXPECT_EQ(counts.skipped, 0);
-    ASSERT_EQ(sent_.size(), 2u) << "every non-terminal leg of the parent must be cancelled";
+    ASSERT_EQ(sent().size(), 2u) << "every non-terminal leg of the parent must be cancelled";
     std::set<std::string> sys_ids;
-    for (const SentCancel& sent : sent_) {
+    for (const test::FakeCancelRequest& sent : sent()) {
         sys_ids.emplace(sent.field.OrderSysID);
     }
     EXPECT_EQ(sys_ids.size(), 2u) << "each leg has its own locator";
@@ -918,20 +995,20 @@ TEST_F(TdCancelOrderTest, BatchCancelFiltersByInstrument) {
                                              .effect = DZ_POSITION_EFFECT_OPEN,
                                              .volume = 1}});
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     // 合约不符 → 空范围，且**不发送任何请求**（不是「发了被拒」）。
     const auto none = session_->cancel_orders_batch("rb2601");
     EXPECT_TRUE(none.executed) << "a filter that matches nothing is still an executed request";
     EXPECT_EQ(none.matched, 0) << "executed + matched 0 means 'really nothing to cancel'";
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_TRUE(sent().empty());
 
     // 合约相符 → 命中并撤掉。
     const auto hit = session_->cancel_orders_batch("IF2506");
     EXPECT_TRUE(hit.executed);
     EXPECT_EQ(hit.matched, 1);
     EXPECT_EQ(hit.accepted, 1);
-    EXPECT_EQ(sent_.size(), 1u);
+    EXPECT_EQ(sent().size(), 1u);
 }
 
 TEST_F(TdCancelOrderTest, BatchCancelCoversExternalOrdersWithLocator) {
@@ -940,7 +1017,7 @@ TEST_F(TdCancelOrderTest, BatchCancelCoversExternalOrdersWithLocator) {
                      /*extra_ext=*/nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED,
                      /*volume=*/1, /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     const auto counts = session_->cancel_orders_batch("");
 
@@ -950,8 +1027,8 @@ TEST_F(TdCancelOrderTest, BatchCancelCoversExternalOrdersWithLocator) {
     EXPECT_EQ(counts.skipped, 0);
     EXPECT_EQ(counts.failed, 0);
     EXPECT_EQ(counts.leg_failed, 0);
-    ASSERT_EQ(sent_.size(), 1u) << "the batch must send one method-A request for that leg";
-    EXPECT_STREQ(sent_.front().field.OrderSysID, "    900401");
+    ASSERT_EQ(sent().size(), 1u) << "the batch must send one method-A request for that leg";
+    EXPECT_STREQ(sent().front().field.OrderSysID, "    900401");
 }
 
 TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) {
@@ -962,7 +1039,7 @@ TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) 
                      nlohmann::json::object(), /*status=*/DZ_ORDER_NOT_TRADED, /*volume=*/1,
                      /*strategy_id=*/DZ_STRATEGY_ID_EXTERNAL);
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     const auto counts = session_->cancel_orders_batch("");
 
@@ -972,7 +1049,7 @@ TEST_F(TdCancelOrderTest, BatchCancelCountsExternalOrderWithoutLocatorAsFailed) 
     EXPECT_EQ(counts.skipped, 0) << "missing locator is a failure, not 'already finished'";
     EXPECT_EQ(counts.failed, 1);
     EXPECT_EQ(counts.leg_failed, 0);
-    EXPECT_TRUE(sent_.empty()) << "no half-filled cancel request may be sent";
+    EXPECT_TRUE(sent().empty()) << "no half-filled cancel request may be sent";
 }
 
 TEST_F(TdCancelOrderTest, BatchCancelSkipsTerminalParentWithoutLocator) {
@@ -983,7 +1060,7 @@ TEST_F(TdCancelOrderTest, BatchCancelSkipsTerminalParentWithoutLocator) {
     insert_day_order(/*order_id=*/403, /*order_ref=*/"", /*order_sys_id=*/"",
                      nlohmann::json::object(), /*status=*/DZ_ORDER_REJECTED, /*volume=*/1);
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
 
     const auto counts = session_->cancel_orders_batch("");
 
@@ -993,7 +1070,7 @@ TEST_F(TdCancelOrderTest, BatchCancelSkipsTerminalParentWithoutLocator) {
     EXPECT_EQ(counts.skipped, 1) << "terminal without locator is 'nothing to cancel'";
     EXPECT_EQ(counts.failed, 0);
     EXPECT_EQ(counts.leg_failed, 0);
-    EXPECT_TRUE(sent_.empty());
+    EXPECT_TRUE(sent().empty());
 }
 
 TEST_F(TdCancelOrderTest, BatchCancelWhenNotReadyReportsNotExecuted) {
@@ -1009,7 +1086,7 @@ TEST_F(TdCancelOrderTest, BatchCancelWhenNotReadyReportsNotExecuted) {
     EXPECT_EQ(counts.accepted, 0);
     EXPECT_EQ(counts.skipped, 0);
     EXPECT_EQ(counts.failed, 0);
-    EXPECT_TRUE(sent_.empty()) << "a non-ready session must not send anything";
+    EXPECT_TRUE(sent().empty()) << "a non-ready session must not send anything";
 }
 
 TEST_F(TdCancelOrderTest, BatchCancelStillWorksWhileTradingPaused) {
@@ -1021,7 +1098,7 @@ TEST_F(TdCancelOrderTest, BatchCancelStillWorksWhileTradingPaused) {
                                              .effect = DZ_POSITION_EFFECT_OPEN,
                                              .volume = 1}});
     load_day_for_restart();
-    sent_.clear();
+    sent().clear();
     session_->set_trading_paused(true);
     ASSERT_TRUE(session_->trading_paused());
 
@@ -1029,7 +1106,7 @@ TEST_F(TdCancelOrderTest, BatchCancelStillWorksWhileTradingPaused) {
 
     EXPECT_TRUE(counts.executed);
     EXPECT_EQ(counts.accepted, 1) << "pause must not block cancellation (including batch)";
-    EXPECT_EQ(sent_.size(), 1u);
+    EXPECT_EQ(sent().size(), 1u);
 }
 
 TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
@@ -1064,7 +1141,7 @@ TEST_F(TdCancelOrderTest, RestartReplayDoesNotAdoptLegsAsExternalOrders) {
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE strategy_id = '/external'"), 0);
     // 映射仍完好：撤单照常对 3 条 leg 各发一次。
     EXPECT_EQ(CancelOutcome::AllSent, session_->cancel_order(205));
-    EXPECT_EQ(sent_.size(), 3u);
+    EXPECT_EQ(sent().size(), 3u);
 }
 
 TEST_F(TdCancelOrderTest, RestartReplayOfKnownExternalOrderIsDedupedAndKeepsAttribution) {
@@ -1219,12 +1296,12 @@ TEST_F(TdCancelOrderTest, CrossSessionSameOrderRefReplayKeepsBothOrders) {
     }
 
     // (d) 映射仍完好：两笔各按方式 A 发一次撤单，且撤的是各自的 OrderSysID。
-    sent_.clear();
+    sent().clear();
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(kOrderIdA));
     ASSERT_EQ(CancelOutcome::AllSent, session_->cancel_order(kOrderIdB));
-    ASSERT_EQ(sent_.size(), 2u) << "one leg per parent, both dispatched";
-    EXPECT_STREQ(sent_[0].field.OrderSysID, kSysIdA);
-    EXPECT_STREQ(sent_[1].field.OrderSysID, kSysIdB)
+    ASSERT_EQ(sent().size(), 2u) << "one leg per parent, both dispatched";
+    EXPECT_STREQ(sent()[0].field.OrderSysID, kSysIdA);
+    EXPECT_STREQ(sent()[1].field.OrderSysID, kSysIdB)
         << "each order must be cancelled through its own counter id, not its peer's";
 
     // (e) **正向对照**：上面 (b) 的「零帧」把三种情况混成一个可观测值 —— 字段相等的 kSkip

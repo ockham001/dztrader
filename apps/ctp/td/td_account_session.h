@@ -100,6 +100,15 @@ public:
     /// (ADR 0042 §5：持久化降级不得阻塞交易)。
     static constexpr std::chrono::milliseconds kLoginFlushTotalTimeout{5000};
 
+    /// CTP API 创建工厂（ADR 0085 决策 2）。
+    ///
+    /// 空 = 生产路径：构造期不创建 `api_`，由 `open()` 调
+    /// `CThostFtdcTraderApi::CreateFtdcTraderApi(flow_dir)` 创建。
+    /// 非空 = 测试装配缝：构造期与 `open()` 创建 API 时都调用本工厂；返回的裸指针归会话
+    /// 所有（`disconnect()` / 析构调 `api_->Release()`）；返回空指针按创建失败抛
+    /// `std::runtime_error`，**不回退**真实库。
+    using TraderApiFactory = std::function<CThostFtdcTraderApi*()>;
+
     /// 构造 (不连接 CTP).
     /// @param account_id 柜台真实投资者代码 (CTP InvestorID 与 UserID 同值, ADR 0056)
     /// @param order_id_meta 跨进程共享的 order_id 计数器 (外部拥有)
@@ -115,6 +124,9 @@ public:
     ///   抬高 seq 计数器（不回退）。
     /// @param notify 可选账户级 UI 通知回调 (登录 flush 屏障超时 / 登录失败原因经它转 UI;
     ///   主循环线程调用)
+    /// @param api_factory 可选 CTP API 工厂 (ADR 0085 决策 2; 空 = 生产路径，构造期不创建
+    ///   API，由 open() 调 CreateFtdcTraderApi；非空 = 构造期即调用它创建 `api_`，open()
+    ///   创建 API 时也走它；返回空指针按创建失败抛 std::runtime_error，不回退真实库)
     AccountSession(std::string account_id,
                    shm::OrderIdMeta& order_id_meta,
                    shm::MultiWriter& event_writer,
@@ -123,7 +135,8 @@ public:
                    dztrader::core::TimerQueue& timer_queue,
                    std::function<void(DzAccountState)> account_state_cb = nullptr,
                    AccountSeqAllocator* seq_allocator = nullptr,
-                   AccountNotifyFn notify = nullptr);
+                   AccountNotifyFn notify = nullptr,
+                   TraderApiFactory api_factory = nullptr);
     ~AccountSession();
 
     AccountSession(const AccountSession&) = delete;
@@ -939,6 +952,11 @@ public:
     void flush_pending_order_reports();
 
 private:
+    /// 按装配缝创建 CTP API（ADR 0085 决策 2）的唯一实现点。
+    /// 非空工厂调用工厂（返回空指针抛创建失败，不回退真实库）；空工厂调
+    /// `CreateFtdcTraderApi(flow_dir)`。构造期（仅非空工厂）与 `open()` 共用。
+    [[nodiscard]] CThostFtdcTraderApi* create_trader_api(const std::string& flow_dir);
+
     /// 待推的父单聚合行（同父单只保留最新一行）。
     struct PendingOrderReport {
         int64_t order_id = 0;
@@ -1192,6 +1210,8 @@ private:
     /// 账户级 UI 通知回调 (可空; 登录失败原因 / 登录 flush 屏障超时 ERROR 经它转 UI,
     /// 空则仅日志)
     AccountNotifyFn notify_;
+    /// CTP API 创建工厂 (ADR 0085 决策 2; 空 = 生产走 CreateFtdcTraderApi, 非空 = 测试注入).
+    TraderApiFactory api_factory_;
 
     CThostFtdcTraderApi* api_ = nullptr;
     std::unique_ptr<TdSpi> spi_;
