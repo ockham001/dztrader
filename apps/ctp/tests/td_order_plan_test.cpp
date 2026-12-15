@@ -165,6 +165,26 @@ TEST(OrderPlanTest, ExplicitPassthroughIgnoresAutoRules) {
     }
 }
 
+TEST(OrderPlanTest, ExplicitOffsetsRejectNonPositiveVolume) {
+    // 手数 <= 0 在入口统一拦截：显式开平同样不得直通成 0/负量 leg（柜台必拒且白占流控），
+    // 四种显式开平 × 0/负量都落 UnsupportedRequest 且不产出 leg。
+    for (const auto& explicit_case : kExplicitCases) {
+        const DzPositionEffect effect = explicit_case.first;
+        for (DzVolume volume : {DzVolume{0}, DzVolume{-3}}) {
+            SCOPED_TRACE(static_cast<int>(effect));
+            SCOPED_TRACE(volume);
+            const DzOrderReq req = make_req(effect, DZ_DIRECTION_SHORT, volume);
+            const OrderPlan plan = plan_order(req, /*holding=*/nullptr, OrderPlanRules{});
+            EXPECT_EQ(error_of(plan), static_cast<int>(PlanError::UnsupportedRequest));
+            EXPECT_EQ(plan.leg_count, 0u) << "a rejected plan must not emit legs";
+            // 被拒计划不写入任何 leg 字段（默认构造保持零值）。
+            EXPECT_EQ(plan.legs[0].direction, DZ_DIRECTION_UNKNOWN);
+            EXPECT_EQ(plan.legs[0].position_effect, DZ_POSITION_EFFECT_UNKNOWN);
+            EXPECT_EQ(plan.legs[0].volume, 0);
+        }
+    }
+}
+
 // ============================================================================
 // AUTO 顺序表：配置期校验（#579 配置 op 复用同一实现）+ 骨架期 fail-closed
 // ============================================================================

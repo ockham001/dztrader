@@ -297,6 +297,45 @@ TEST(ReportFilterAggregate, UntrackedLegReportCreatesSingleLegSlot) {
     EXPECT_EQ(static_cast<int>(parent.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
 }
 
+TEST(ReportFilterAggregate, EmptyOrderRefReportsShareSingleParentSlot) {
+    // 空 order_ref 的回报没有 leg 身份（退化为父单粒度 `p:<order_id>`）：同一父单的多条空 ref
+    // 回报必须复用同一个槽并登记去重键，否则每条都 push 新槽——父单聚合重复累计、去重永远
+    // 查不到基准。
+    ReportFilter f{"acc1"};
+    const OrderRecord first =
+        make_leg(7, /*order_ref=*/"", DZ_ORDER_PART_TRADED, /*vol_traded=*/1, /*vol_canceled=*/0,
+                 /*update_time=*/1000, /*volume=*/5);
+    const OrderRecord second =
+        make_leg(7, /*order_ref=*/"", DZ_ORDER_ALL_TRADED, /*vol_traded=*/5, /*vol_canceled=*/0,
+                 /*update_time=*/1100, /*volume=*/5);
+
+    // 首条之前不在基准 → 转发；接受后命中 `p:<order_id>` 基准 → 吞。
+    EXPECT_EQ(Verdict::kForward, f.check_order(first));
+    const OrderRecord& after_first = f.accept_leg_report(first, /*seq=*/1);
+    EXPECT_EQ(static_cast<int>(after_first.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    EXPECT_EQ(after_first.base.volume_traded, 1);
+    ASSERT_NE(f.find_order(7), nullptr);
+    ASSERT_EQ(f.find_order(7)->legs.size(), 1u) << "one empty-ref slot per parent";
+    EXPECT_EQ(Verdict::kSkip, f.check_order(first));
+
+    // 字段不同的新记录 → 转发；接受后复用同一槽，父单成交量为最新 leg 值（5，不是 1+5）。
+    EXPECT_EQ(Verdict::kForward, f.check_order(second));
+    const OrderRecord& after_second = f.accept_leg_report(second, /*seq=*/2);
+    EXPECT_EQ(static_cast<int>(after_second.base.status), static_cast<int>(DZ_ORDER_ALL_TRADED));
+    EXPECT_EQ(after_second.base.volume_traded, 5);
+    ASSERT_NE(f.find_order(7), nullptr);
+    EXPECT_EQ(f.find_order(7)->legs.size(), 1u) << "a second empty-ref report must reuse the slot";
+    EXPECT_EQ(Verdict::kSkip, f.check_order(second));
+
+    // 同槽的 update_time 回退防御仍生效（字段不等且时间更早 → kSkip + outdated_warn）。
+    const OrderRecord stale =
+        make_leg(7, /*order_ref=*/"", DZ_ORDER_PART_TRADED, /*vol_traded=*/1, /*vol_canceled=*/0,
+                 /*update_time=*/900, /*volume=*/5);
+    bool outdated_warn = false;
+    EXPECT_EQ(Verdict::kSkip, f.check_order(stale, &outdated_warn));
+    EXPECT_TRUE(outdated_warn);
+}
+
 // ============================================================================
 // 活动委托：按 leg 返回（冻结与撤单建在 leg 上）
 // ============================================================================
@@ -643,6 +682,111 @@ TEST(ReportFilterSeedParent, KeepsLegDetailArrayWhenSeededAgain) {
     const auto refs = f.active_leg_refs(7);
     ASSERT_TRUE(refs.has_value());
     EXPECT_EQ(refs->size(), 1u) << "slots survive too (leg1 terminal, leg2 live)";
+}
+
+TEST(ReportFilterSeedParent, ReseedPreservesDerivedFacts) {
+    // 已回报父单重复 seed（重连重发）：骨架按新 seed 更新，但聚合列、主 leg 定位、错误与
+    // 时间/备注等派生事实必须原样保留 —— 整行覆盖会把聚合进度与落库所需的派生字段清掉。
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, /*volume=*/5));
+    f.add_planned_leg(7,
+                      ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                               .position_effect = DZ_POSITION_EFFECT_CLOSE_YESTDAY,
+                                               .volume = 5});
+
+    OrderRecord leg = make_leg(7, "000000000001", DZ_ORDER_PART_TRADED, /*vol_traded=*/2,
+                               /*vol_canceled=*/1, /*update_time=*/1100, /*volume=*/5);
+    leg.insert_time = 900;
+    leg.base.time = 34245;
+    std::strcpy(leg.base.remark, "partial fill");
+    std::strcpy(leg.external_order_id, "    900001");
+    leg.front_id = 3;
+    leg.session_id = 4;
+    leg.leg_position_effect = static_cast<int8_t>(DZ_POSITION_EFFECT_CLOSE_YESTDAY);
+    leg.error_id = 42;
+    std::strcpy(leg.error_msg, "counter reject");
+    f.accept_leg_report(leg, /*seq=*/321);
+    f.set_parent_avg(7, /*avg_price=*/3901.5);
+    f.writeback_parent_seq(7, /*seq=*/456);
+
+    const OrderRecord* before_ptr = f.find_order(7);
+    ASSERT_NE(before_ptr, nullptr);
+    const OrderRecord before = *before_ptr;
+    // 构造自检：派生事实确实由回报/聚合写入了父单行（避免「两边都是零值」的恒真比较）。
+    ASSERT_EQ(static_cast<int>(before.base.status), static_cast<int>(DZ_ORDER_PART_TRADED));
+    ASSERT_EQ(before.base.volume_traded, 2);
+    ASSERT_DOUBLE_EQ(before.base.avg_price, 3901.5);
+    ASSERT_EQ(before.base.seq, 456u);
+    ASSERT_EQ(before.update_time, 1100);
+    ASSERT_EQ(before.insert_time, 900);
+    ASSERT_EQ(before.volume_canceled, 1);
+    ASSERT_STREQ(before.order_ref, "000000000001");
+    ASSERT_STREQ(before.external_order_id, "    900001");
+    ASSERT_EQ(before.front_id, 3);
+    ASSERT_EQ(before.session_id, 4);
+    ASSERT_EQ(static_cast<int>(before.leg_position_effect),
+              static_cast<int>(DZ_POSITION_EFFECT_CLOSE_YESTDAY));
+    ASSERT_EQ(before.error_id, 42);
+    ASSERT_STREQ(before.error_msg, "counter reject");
+    ASSERT_EQ(before.base.time, 34245);
+    ASSERT_STREQ(before.base.remark, "partial fill");
+    ASSERT_EQ(before.legs.size(), 1u);
+
+    // 用新骨架重复 seed：改 price 以证明骨架字段确实被新 seed 更新。
+    OrderRecord reseed = make_parent(7, /*volume=*/5);
+    reseed.base.price = 3600.0;
+    f.seed_parent(reseed);
+
+    const OrderRecord* after = f.find_order(7);
+    ASSERT_NE(after, nullptr);
+    EXPECT_DOUBLE_EQ(after->base.price, 3600.0)
+        << "skeleton fields must still come from the new seed";
+    // 聚合派生列。
+    EXPECT_EQ(static_cast<int>(after->base.status), static_cast<int>(before.base.status));
+    EXPECT_EQ(after->base.volume_traded, before.base.volume_traded);
+    EXPECT_DOUBLE_EQ(after->base.avg_price, before.base.avg_price);
+    EXPECT_EQ(after->base.seq, before.base.seq);
+    EXPECT_EQ(after->update_time, before.update_time);
+    EXPECT_EQ(after->insert_time, before.insert_time);
+    EXPECT_EQ(after->volume_canceled, before.volume_canceled);
+    EXPECT_EQ(after->legs.size(), before.legs.size());
+    // 回报 / 定位 / 错误派生字段。
+    EXPECT_STREQ(after->order_ref, before.order_ref);
+    EXPECT_STREQ(after->external_order_id, before.external_order_id);
+    EXPECT_EQ(after->front_id, before.front_id);
+    EXPECT_EQ(after->session_id, before.session_id);
+    EXPECT_EQ(after->leg_position_effect, before.leg_position_effect);
+    EXPECT_EQ(after->error_id, before.error_id);
+    EXPECT_STREQ(after->error_msg, before.error_msg);
+    EXPECT_EQ(after->base.time, before.base.time);
+    EXPECT_STREQ(after->base.remark, before.base.remark);
+}
+
+TEST(ReportFilterSeedParent, ReseedPreservesLocalRejectWithoutLegSlots) {
+    // 已存在但还没有 leg 槽的父单（本地拒单）：重复 seed 也不得把 status/error/remark 等
+    // 派生事实冲掉（旧实现按 legs.empty() 回落新 seed 的 status）。
+    ReportFilter f{"acc1"};
+    OrderRecord rejected = make_parent(8, /*volume=*/5);
+    rejected.base.status = DZ_ORDER_REJECTED;
+    rejected.volume_canceled = 5;
+    rejected.error_id = 77;
+    std::strcpy(rejected.error_msg, "risk reject");
+    std::strcpy(rejected.base.remark, "风控拒绝");
+    f.accept_local_reject(rejected, /*seq=*/1);
+
+    OrderRecord reseed = make_parent(8, /*volume=*/5);
+    reseed.base.price = 3555.0;
+    f.seed_parent(reseed);
+
+    const OrderRecord* row = f.find_order(8);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(static_cast<int>(row->base.status), static_cast<int>(DZ_ORDER_REJECTED));
+    EXPECT_EQ(row->base.volume_traded, 0);
+    EXPECT_EQ(row->volume_canceled, 5);
+    EXPECT_EQ(row->error_id, 77);
+    EXPECT_STREQ(row->error_msg, "risk reject");
+    EXPECT_STREQ(row->base.remark, "风控拒绝");
+    EXPECT_DOUBLE_EQ(row->base.price, 3555.0);
 }
 
 TEST(ReportFilterLocalReject, KeepsLegDetailArrayForReplayIdentification) {

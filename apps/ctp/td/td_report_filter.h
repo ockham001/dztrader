@@ -93,8 +93,12 @@ public:
     ///
     /// @param parent 父单骨架行：`base.order_id` / `base.volume`（原始委托量）/ 路由与展示字段
     ///   （account/instrument/direction/strategy/price/position_effect…）由发单层填好；本类只维护
-    ///   `status` / `volume_traded` / `avg_price` / `seq` / `update_time` / `volume_canceled`。
-    ///   已存在的父单（例如外部单或重启后回填）不会被清空 leg，只覆盖骨架。
+    ///   `status` / `volume_traded` / `avg_price` / `seq` / `update_time` / `insert_time` /
+    ///   `volume_canceled`。
+    ///   已存在的父单（例如外部单、已回报父单或重启后回填）重复 seed 只更新骨架字段，保留
+    ///   全部聚合与回报派生事实（上述聚合列 + `legs` 明细，以及 `order_ref` /
+    ///   `external_order_id` / `front_id` / `session_id` / `leg_position_effect` /
+    ///   `error_id` / `error_msg` / `base.time` / `base.remark`）。
     void seed_parent(const OrderRecord& parent);
 
     /// 登记一条计划 leg（在为其分配 `order_ref` 之后、发送**之前**调用）。
@@ -118,6 +122,8 @@ public:
 
     /// 接受一条**柜台回报**并重算其父单聚合（转发路径调用）。
     /// 未知 leg（未登记过计划）会被动态建成单 leg 槽——外部单与重启后的 leg 走这条路。
+    /// 空 `order_ref` 的回报退化为父单粒度：同一父单只建一个空 ref 槽并登记 `p:<order_id>`
+    /// 去重键。
     /// @param rec 该 leg 的回报记录；`base.order_id` 是父单 id，`order_ref` 是 leg 身份。
     /// @param seq 调用方分配的帧序号（写进父单聚合行，供推帧与「最后一条重推」使用）。
     /// @return 聚合后的父单行（引用在下次写操作前有效），调用方据此推帧/落库。
@@ -264,7 +270,8 @@ private:
     /// + 新会话」的同号 ref 互相覆盖（外部单尤其容易撞），一次 `kSkip` 就吞掉一条真实回报。
     ///
     /// `order_ref` 为空时退化为父单键（加前缀区分两个键空间，避免 ref 恰好等于某个
-    /// `order_id` 的十进制串时互相污染）。
+    /// `order_id` 的十进制串时互相污染）；`accept_leg_report` 建空 ref 槽时也登记该键，
+    /// 使空 ref 回报能命中同一槽参与去重比较。
     static std::string leg_key(int64_t order_id, const std::string& order_ref);
 
     /// `OrderRef` 归一化为 CTP 的 12 位左补零格式（纯数字时）。

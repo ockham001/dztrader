@@ -216,6 +216,13 @@ OrderPlan plan_order(const DzOrderReq& req,
         return plan;
     }
 
+    // 手数 <= 0 不可规划：显式直通会产出 0/负量报文（柜台必拒 + 白占流控），AUTO 也拆不出
+    // 任何 leg。放在入口统一拦，覆盖显式开平与 AUTO 全部路径。
+    if (req.volume <= 0) {
+        plan.plan_error = PlanError::UnsupportedRequest;
+        return plan;
+    }
+
     switch (req.position_effect) {
         case DZ_POSITION_EFFECT_OPEN:
         case DZ_POSITION_EFFECT_CLOSE:
@@ -223,8 +230,9 @@ OrderPlan plan_order(const DzOrderReq& req,
         case DZ_POSITION_EFFECT_CLOSE_YESTDAY:
             // 显式开平标志直通：恒 1 leg，开平与请求一致（ADR 0069 决策 12）。
             // 注意**不**在这里做持仓量/今昨能力校验——那是柜台权威语义（同上），
-            // 本地拦截只做「不发错方向」这一类底线，不做交易意图改写。`holding` 与 `ctx`
-            // 因此刻意不参与本分支（决策 12：AUTO 规则完全不介入显式标志）。
+            // 本地拦截只做「不发错方向、不发 0/负手数」这一类底线（方向与手数都在入口
+            // 统一校验），不做交易意图改写。`holding` 与 `ctx` 因此刻意不参与本分支
+            // （决策 12：AUTO 规则完全不介入显式标志）。
             plan.legs[0] = PlannedLeg{.direction = req.direction,
                                       .position_effect = req.position_effect,
                                       .volume = req.volume,
@@ -233,11 +241,6 @@ OrderPlan plan_order(const DzOrderReq& req,
             return plan;
 
         case DZ_POSITION_EFFECT_AUTO: {
-            // 手数 <= 0 拆不出任何 leg：放过去会产出 0 量报文（柜台必拒 + 白占流控）。
-            if (req.volume <= 0) {
-                plan.plan_error = PlanError::UnsupportedRequest;
-                return plan;
-            }
             // AUTO 只对期货合约生效（ADR 0069 决策 11 fail-closed 白名单），四类各一条原因。
             if (const PlanError product_error = check_auto_product_class(ctx.product_class);
                 product_error != PlanError::None) {
