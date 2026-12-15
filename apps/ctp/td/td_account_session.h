@@ -111,7 +111,8 @@ public:
     /// @param account_state_cb 可选账户状态通知回调 (会话内直调状态机的路径经它推送,
     ///   当前仅连接超时; 在 TdApi 主循环线程同步调用)
     /// @param seq_allocator 无会话拒单的账户级 seq 分配器 (可空; 空 = 只用 DB 播种)。
-    ///   登录日装载时用 max(day_load.start_seq, 本分配器 current) 抬高 seq 计数器。
+    ///   登录日装载时用 max(day_load.start_seq, 本分配器 current, 当前内存 seq_counter_)
+    ///   抬高 seq 计数器（不回退）。
     /// @param notify 可选账户级 UI 通知回调 (登录 flush 屏障超时 / 登录失败原因经它转 UI;
     ///   主循环线程调用)
     AccountSession(std::string account_id,
@@ -221,7 +222,7 @@ public:
     /// **批量撤单**的父单粒度计数（`cancel_orders_batch` 的返回值；契约 td-order
     /// 「批量撤单」的四个计数）。
     struct BatchCancelCounts {
-        /// **是否真的执行了枚举与发送**。false = 未就绪 / 基准不可用（一条都没尝试），
+        /// **是否真的执行了枚举与发送**。false = 未就绪（一条都没尝试），
         /// 此时四个计数恒 0——调用方必须据本标志报错，**不得**把 0 当成「匹配到 0 笔」。
         /// 这是契约 rest §2.9.8 的「不用 0 冒充数据」在写端点上的同一口径：`matched=0` 与
         /// 「没执行」是两件事，混起来用户会以为「确实没有可撤的单」。
@@ -280,10 +281,10 @@ public:
     /// 看终态，不看成交量（合规文档二明确要求多笔部分成交的报单也能批量撤）。
     ///
     /// @param instrument_id 合约过滤；空串 = 全账户
-    /// @return 父单粒度计数（`matched == accepted + skipped + failed` 恒成立）。未就绪 /
-    ///   活委托基准不可用时**不发送任何请求**，返回 `executed == false` 且计数全 0——
-    ///   调用方据此把 RSP 的 `error_id` 置非 0，而不是报「0 笔成功」（契约 rest §2.9.8
-    ///   的「不用 0 冒充数据」在写端点上的同一口径）。
+    /// @return 父单粒度计数（`matched == accepted + skipped + failed` 恒成立）。未就绪时
+    ///   **不发送任何请求**，返回 `executed == false` 且计数全 0——调用方据此把 RSP 的
+    ///   `error_id` 置非 0，而不是报「0 笔成功」（契约 rest §2.9.8 的「不用 0 冒充数据」
+    ///   在写端点上的同一口径）。
     BatchCancelCounts cancel_orders_batch(const std::string& instrument_id);
 
     // === 状态 ===
@@ -712,9 +713,11 @@ private:
     /// 异常兜底: `notify_` 可能抛 (UI 通道故障), 必须在此吞掉 —— 调用点在 TdApi 主循环与
     /// TimerQueue 回调上, 异常逃逸会中断状态机流程 / 打穿主循环。
     ///
-    /// **范围**: 只覆盖「消费状态机转移返回值」的登录链失败出口。本类另有若干直接
-    /// `notify_(字面量 level, ...)` 的通知 (运行期资金刷新 / 持仓基准查询 / 未知枚举 /
-    /// 跨日登出 / 回放外部告警) —— 它们没有状态机通知可消费, 形态不同, 不在本 helper 范围。
+    /// **范围**: 覆盖「消费状态机转移返回值」的登录链失败出口，以及跨日登出通知
+    /// （`request_cross_day_logout` 构造 `TdNotification` 后经本出口推送，正常路径仍为
+    /// ERROR + popup）。本类另有若干直接 `notify_(字面量 level, ...)` 的通知 (合规告警 /
+    /// 运行期资金刷新失败 / 合约加载完成 / 结算单查询失败 / 拒单通知 / 未知枚举 /
+    /// 回放外部告警) —— 它们各自带异常兜底, 形态不同, 不在本 helper 范围。
     ///
     /// @param notif 状态机转移返回的通知 (level / popup 由状态机决定)
     /// @param message 已拼好的中文通知正文 (各出口用对应的 `*_failed_message` 纯函数构造)
@@ -862,7 +865,8 @@ private:
     void on_settlement_confirm_timeout();
 
     /// 触发合约查询 (设计 §7.2), 进入 LoadingInstruments 状态.
-    /// 失败/超时调 notify_instruments_load_failed 回退到 LoggedIn (设计 §2.4.1).
+    /// 失败/超时调 notify_instruments_load_failed，停在 InstrumentsLoadFailed (8/10
+    /// 「合约加载失败」)，不回退 LoggedIn (#496)。
     void req_qry_instrument();
     void cancel_connect_timer();
     void cancel_login_timer();
@@ -929,6 +933,8 @@ public:
     void queue_order_report(const OrderRecord& record);
 
     /// 推空全部待推的父单聚合行（一轮处理结束）：逐条**分配 seq** → 写 SHM 帧 → 落库。
+    /// 分配 seq 后同步回写 `ReportFilter` 父单行与最新帧（`writeback_parent_seq`），
+    /// 保证 `find_order()` / `find_latest_order()` 拿到真实 seq。
     /// 生产由 `TdApi::run` 在每个事件批次之后调用；顺序 = 入队顺序（同键已折叠）。
     void flush_pending_order_reports();
 
@@ -1054,7 +1060,8 @@ private:
     void push_freeze_change(PositionHolding& h, const SideChange& change);
 
     /// 登录日装载 (契约 td-data-sync §3 / ADR 0045 决策 5): 只装当前交易日的订单/成交,
-    /// 初始化 seq 计数器与重放过滤器基准. 失败按登录失败路径处理 (返回 false).
+    /// 初始化 seq 计数器（取 DB / 分配器 / 当前内存值三者最大，不回退）与重放过滤器基准.
+    /// 失败按登录失败路径处理 (返回 false).
     bool load_trading_day_baseline();
 
     /// 成交后刷新委托记录（契约 §3：每笔成交且均价变化 → 新 seq + 推帧 + 落库，不依赖柜台顺序）。
@@ -1098,7 +1105,8 @@ private:
     /// 发起资金查询 (登录收尾阶段二; 只在持仓查询成功后发起).
     void req_qry_trading_account();
     /// 持仓查询成功 + 资金查询完结后的统一收尾:
-    /// 结算单查询 -> 缓冲重放 -> flush 屏障 -> on_settlement_query_done 转 Ready (#739)。
+    /// 结算单查询 -> 缓冲重放并 flush 待推委托 -> flush 屏障 -> on_settlement_query_done
+    /// 转 Ready (#739)。
     /// 查询阶段未完成时调用 no-op (防御: 持仓查询重试耗尽后不会走到这里).
     void finalize_login();
 
@@ -1230,7 +1238,7 @@ private:
     /// 让「这个用例是否关心暂停」变得不可读）。
     bool trading_paused_ = false;
     /// 合约字典持久化开关（#624 / ADR 0071 决策 5）：true = 本轮装载的合约写进
-    /// `trade.db` 的 `instruments` 表；false = 只填内存合约表（下单要用）。
+    /// `market.db` 的 `instruments` 表（#643 起行情库）；false = 只填内存合约表（下单要用）。
     /// 默认 false —— 与契约 td-config §2.2 的字段默认值一致（多账户时避免同一行被写 N 遍）。
     bool sync_instruments_ = false;
     /// **本轮合约装载的待写缓冲**（#624 / ADR 0071 决策 5）。
@@ -1271,7 +1279,7 @@ private:
     int64_t replay_external_missed_count_ = 0;
     /// 告警通知最小间隔 (5 分钟, 与未知枚举同量级; 假设失效时重放会成批命中, 逐笔通知会刷屏).
     static constexpr int64_t kReplayExternalAlertIntervalS = 300;
-    /// 重放过滤器基准 (登录/重连时 CTP 私有流去重, spec §4.1).
+    /// 重放过滤器基准 (登录/重连时 CTP 私有流去重, spec §4.1). 构造即建立，恒非空.
     std::unique_ptr<ReportFilter> report_filter_;
     /// 每单成交累计 (委托成交均价的唯一累源; 登录日装载时由当日成交重建, 契约 §3).
     OrderTradeAvgTracker order_avgs_;
@@ -1393,7 +1401,7 @@ private:
     /// CTP 查询闸门（ADR 0055 决策 1）：登录链查询与运行期资金刷新共用
     /// 「同一时刻至多 1 笔在途 + 任意两笔发送间隔 >= 最小间隔」。
     QueryPacer query_pacer_;
-    /// 运行期按需查询调度（ADR 0055 决策 2；#458 接入触发源，当前只建类与单测）。
+    /// 运行期按需查询调度（ADR 0055 决策 2；#458 已接入运行期资金刷新触发源）。
     QueryLane query_lane_;
     /// 各查询链在途请求 id（OnRspError 路由 + 响应关联；0 = 未在途）。
     int instrument_query_request_id_ = 0;
@@ -1441,8 +1449,11 @@ private:
     /// 结算确认发送时的会话代际快照 (#790): 响应接受判据「同一会话」的一半 (纵深防御)。
     ///
     /// 生产上进入 `Confirming` 必经 `req_settlement_confirm()`, 它每次都刷新本快照 —— 因此在
-    /// 等待窗口内本判据恒成立; 真正挡住旧响应的是「状态仍是 Confirming」+ 交易日 + 在途号。
-    /// 保留本字段让「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
+    /// 等待窗口内本判据恒成立; 响应接受判据是「会话代际 + 状态仍是 Confirming」，**不含
+    /// request_id / 在途号**（`ConfirmDate` 交易日不符只 WARN 并照常接受，#790 临时口径；
+    /// 见 `on_rsp_settlement_confirm` / `judge_settlement_confirm_response`）。
+    /// `settlement_confirm_request_id_` 仅用于 OnRspError 路由与在途判定。保留本字段让
+    /// 「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
     uint64_t settlement_confirm_generation_ = 0;
 
     // === 登录收尾：结算单查询 (#739) ===

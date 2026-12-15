@@ -543,8 +543,19 @@ const OrderRecord* ReportFilter::update_parent_avg(int64_t order_id,
     row.base.seq = seq;
     // 刷新帧只改派生列：对比集 {update_time, volume_traded, volume_canceled, status} 全部保持
     // 基准值，这样重放同一业务记录仍然 kSkip（去重基准不被均价刷新破坏）。
+    // `seq` 传真实帧序号时本次刷新仍可成为最新帧；传 0 占位时受 `note_latest_parent` 的单调
+    // 规则保护，不会把已有更大 seq 的最新帧拉回 0（真实 seq 由 `writeback_parent_seq` 回写）。
     note_latest_parent(row);
     return &row;
+}
+
+void ReportFilter::writeback_parent_seq(int64_t order_id, uint64_t seq) {
+    auto it = parents_.find(order_id);
+    if (it == parents_.end()) {
+        return;
+    }
+    it->second.row.base.seq = seq;
+    note_latest_parent(it->second.row);
 }
 
 ReportFilter::Verdict ReportFilter::check_trade(const TradeRecord& rec) const {
@@ -561,7 +572,7 @@ void ReportFilter::accept_trade(const TradeRecord& rec) {
 }
 
 void ReportFilter::note_latest_parent(const OrderRecord& row) {
-    // 记「最后一条」= **seq 最大**的那条，不是柜台时间最新的那条。
+    // 只保留 **seq 最大**的一条（不是柜台时间最新），同 seq 后写覆盖。
     //
     // 消费方是登录完成后的「最后一条重推」（`AccountSession::repush_last_records`）：它要在
     // 委托帧与成交帧之间挑 seq 较大的一条推出去，让消费端的 `last_applied` 对齐（契约
@@ -570,8 +581,13 @@ void ReportFilter::note_latest_parent(const OrderRecord& row) {
     // 为什么不是 update_time：均价刷新帧（`update_parent_avg`）带新 seq 但柜台时间不变，
     // 按 update_time 取会把它排除掉；而重推恰恰需要覆盖这类「只换了派生列」的最新行。
     //
-    // seq 在本类内单调（调用方 `++seq_counter_` 后传入；`load` 传入的是当日 seq 升序行），
-    // 因此「后写覆盖」天然等于「取最大」。同 seq 时后写也安全（同一行内容一致）。
+    // 不能只靠「调用方单调整体递增」：生产路径先以 `seq=0` 占位接受/刷新父单，真实 seq 由
+    // `flush_pending_order_reports` 分配后经 `writeback_parent_seq` 回写；占位 0 与回写乱序
+    // 都可能让后写帧的 seq 低于已记录的最新帧。低 seq 后写直接忽略、不覆盖最新帧；同 seq
+    // 视为同一序位，后写覆盖（内容以最后一次写入为准）。
+    if (has_order_ && row.base.seq < latest_order_.seq) {
+        return;
+    }
     latest_order_ = row.base;
     has_order_ = true;
 }

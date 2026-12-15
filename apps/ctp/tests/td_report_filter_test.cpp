@@ -408,6 +408,126 @@ TEST(ReportFilterLatest, LatestOrderKeepsMaxSeqIncludingAvgRefreshFrames) {
     EXPECT_EQ(f.find_latest_order()->seq, 202u);
 }
 
+TEST(ReportFilterLatest, LowerSeqWriteDoesNotReplaceLatestFrame) {
+    // 低 seq 后写不覆盖最新帧：先写入 seq=200，再以更低 seq 做 leg 回报 / 均价刷新，
+    // 最新帧仍保留 seq=200 的内容；父单聚合行本身按对应操作更新。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 200);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 200u);
+    EXPECT_EQ(f.find_latest_order()->volume_traded, 0);
+
+    // 更低 seq 的 leg 回报：父单行更新（leg2 成交 3 手），最新帧不被覆盖。
+    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_ALL_TRADED, 3, 0, 2100, 3), 150);
+    const OrderRecord* parent = f.find_order(7);
+    ASSERT_NE(nullptr, parent);
+    EXPECT_EQ(parent->base.seq, 150u) << "the parent row itself is updated by the write";
+    EXPECT_EQ(parent->base.volume_traded, 3);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 200u)
+        << "a lower-seq leg report must not replace the latest frame";
+    EXPECT_EQ(f.find_latest_order()->volume_traded, 0);
+
+    // 更低 seq 的均价刷新：行内均价/seq 更新，最新帧仍不回退。
+    const OrderRecord* refreshed = f.update_parent_avg(7, 3901.5, 120);
+    ASSERT_NE(nullptr, refreshed);
+    EXPECT_DOUBLE_EQ(refreshed->base.avg_price, 3901.5);
+    EXPECT_EQ(refreshed->base.seq, 120u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 200u)
+        << "a lower-seq avg refresh must not replace the latest frame";
+
+    // 传 0 占位的均价刷新同样受单调规则保护，不会把最新帧拉回 0。
+    const OrderRecord* zero_refreshed = f.update_parent_avg(7, 3902.5, 0);
+    ASSERT_NE(nullptr, zero_refreshed);
+    EXPECT_DOUBLE_EQ(zero_refreshed->base.avg_price, 3902.5);
+    EXPECT_EQ(zero_refreshed->base.seq, 0u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 200u)
+        << "a seq=0 placeholder refresh must not pull the latest frame back to zero";
+}
+
+TEST(ReportFilterLatest, SameSeqLaterWriteOverridesLatestFrame) {
+    // 同 seq 后写覆盖：两条不同父单同 seq 写入时，后写帧（order_id / 内容）覆盖前者；
+    // 同一父单同 seq 的均价刷新同样让后写帧内容覆盖。
+    ReportFilter f{"acc1"};
+    f.seed_parent(make_parent(7, 2));
+    f.add_planned_leg(7, ReportFilter::PlannedLeg{.order_ref = "000000000001",
+                                                  .position_effect = DZ_POSITION_EFFECT_OPEN,
+                                                  .volume = 2});
+    f.seed_parent(make_parent(8, 4));
+    f.add_planned_leg(8, ReportFilter::PlannedLeg{.order_ref = "000000000002",
+                                                  .position_effect = DZ_POSITION_EFFECT_OPEN,
+                                                  .volume = 4});
+
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2), 50);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->order_id, 7);
+    EXPECT_EQ(f.find_latest_order()->seq, 50u);
+
+    f.accept_leg_report(make_leg(8, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 1100, 4), 50);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 50u);
+    EXPECT_EQ(f.find_latest_order()->order_id, 8)
+        << "a later write at the same seq replaces the latest frame";
+
+    const OrderRecord* refreshed = f.update_parent_avg(8, 4123.5, 50);
+    ASSERT_NE(nullptr, refreshed);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 50u);
+    EXPECT_EQ(f.find_latest_order()->order_id, 8);
+    EXPECT_DOUBLE_EQ(f.find_latest_order()->avg_price, 4123.5)
+        << "same-parent same-seq write replaces the frame with the newer content";
+}
+
+TEST(ReportFilterLatest, WritebackParentSeqRestoresRealSeqOnRowAndLatestFrame) {
+    // 生产路径以 seq=0 占位接受父单：flush 分配真实 seq 后回写，父单行与最新帧都拿到真实 seq。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 0);
+    ASSERT_NE(nullptr, f.find_order(7));
+    EXPECT_EQ(f.find_order(7)->base.seq, 0u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 0u);
+
+    f.writeback_parent_seq(7, 321);
+    EXPECT_EQ(f.find_order(7)->base.seq, 321u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 321u);
+    EXPECT_EQ(f.find_latest_order()->order_id, 7);
+}
+
+TEST(ReportFilterLatest, WritebackParentSeqUnknownParentIsNoop) {
+    ReportFilter f{"acc1"};
+    f.writeback_parent_seq(999, 77);
+    EXPECT_EQ(nullptr, f.find_order(999));
+    EXPECT_EQ(nullptr, f.find_latest_order());
+
+    // 已有最新帧时回写不存在的父单也不得改写它。
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 1000, 2), 42);
+    f.writeback_parent_seq(999, 100);
+    EXPECT_EQ(nullptr, f.find_order(999));
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 42u);
+    EXPECT_EQ(f.find_latest_order()->order_id, 7);
+}
+
+TEST(ReportFilterLatest, WritebackParentSeqLowerThanLatestIsMonotonic) {
+    // 回写更低 seq：父单行本身写回该 seq，但最新帧仍受单调规则保护，不被拉回。
+    auto f = make_three_leg_parent();
+    f.accept_leg_report(make_leg(7, "000000000001", DZ_ORDER_NOT_TRADED, 0, 0, 2000, 2), 0);
+    f.accept_leg_report(make_leg(7, "000000000002", DZ_ORDER_NOT_TRADED, 0, 0, 2100, 3), 500);
+    ASSERT_NE(nullptr, f.find_order(7));
+    EXPECT_EQ(f.find_order(7)->base.seq, 500u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 500u);
+
+    f.writeback_parent_seq(7, 120);
+    EXPECT_EQ(f.find_order(7)->base.seq, 120u);
+    ASSERT_NE(nullptr, f.find_latest_order());
+    EXPECT_EQ(f.find_latest_order()->seq, 500u)
+        << "writeback is subject to the same monotonic rule as other writes";
+}
+
 TEST(ReportFilterLatest, LatestTradeReturnsLastAccepted) {
     auto f = ReportFilter::load({}, {});
     f.accept_trade(make_trade("20260901", "T001"));
