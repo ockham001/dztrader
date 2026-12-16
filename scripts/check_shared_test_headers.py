@@ -30,7 +30,7 @@
       自身、或文件里有显式豁免标记时不报。表清单解析失败报 `error: cannot parse ...`，
       不静默跳过。
 
-   R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列序）时，在文件里写一行：
+R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列序）时，在文件里写一行：
 
     // row-writer-exempt: reason=<为什么必须手抄全列>
 
@@ -131,10 +131,11 @@ ROW_WRITER_EXEMPT_RE = re.compile(
     r"^\s*//\s*row-writer-exempt:\s*reason=(?P<reason>.+?)\s*$", re.MULTILINE)
 ROW_WRITER_EXEMPT_PREFIX_RE = re.compile(r"^\s*//\s*row-writer-exempt", re.MULTILINE)
 # R7：FakeTraderApi 在 §5.4 的计数注记必须与真厂商头 / 假头解析结果一致。
-FAKE_TRADER_API_DISPLAY = "apps/ctp/tests/fake_ctp/fake_trader_api.h"
-FAKE_TRADER_API_REL = Path("apps") / "ctp" / "tests" / "fake_ctp" / "fake_trader_api.h"
-VENDOR_TRADER_API_DISPLAY = "third_party/ctp/linux/ThostFtdcTraderApi.h"
-VENDOR_TRADER_API_REL = Path("third_party") / "ctp" / "linux" / "ThostFtdcTraderApi.h"
+VENDOR_TRADER_API_REL = Path(gen_fake_ctp_stubs.DEFAULT_HEADER)
+VENDOR_TRADER_API_DISPLAY = VENDOR_TRADER_API_REL.as_posix()
+FAKE_TRADER_API_REL = (
+    Path(gen_fake_ctp_stubs.DEFAULT_OUT_DIR) / gen_fake_ctp_stubs.HANDWRITTEN_HEADER_NAME)
+FAKE_TRADER_API_DISPLAY = FAKE_TRADER_API_REL.as_posix()
 COUNT_NOTE_FORMAT = "handwritten=<N> pure_virtual=<M> req=<K>"
 COUNT_NOTE_RE = re.compile(
     r"(?<![A-Za-z0-9_])handwritten=(\d+) pure_virtual=(\d+) req=(\d+)(?![A-Za-z0-9_])")
@@ -276,8 +277,14 @@ def include_users(root: Path, headers: list[Path], cpps: list[Path]) -> dict[Pat
     return {header: sorted(user_set) for header, user_set in users.items()}
 
 
-def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]]:
-    """从 §5.4 表格第一列解析已登记头路径集合；解析问题以 (集合, 错误) 返回。"""
+def _parse_section_54_rows(
+    doc_text: str, doc_label: str
+) -> tuple[list[tuple[int, str, set[str]]], list[str]]:
+    """定位 §5.4 表格并解析首列头路径；返回 (行记录, 错误列表)。
+
+    行记录为 (1-based 行号, 原始行, 第一列归一化头路径集合)。这是 ``parse_registered``
+    （登记集合 + 文档错误）与 R7 行定位共用的唯一实现。
+    """
     lines = doc_text.splitlines()
     errors: list[str] = []
 
@@ -286,7 +293,7 @@ def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]
     if section_index is None:
         errors.append(
             f"{doc_label}: no §5.4 row found (expected a markdown row starting with '| 5.4 |')")
-        return set(), errors
+        return [], errors
 
     header_index: int | None = None
     for i in range(section_index + 1, len(lines)):
@@ -299,9 +306,9 @@ def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]
         errors.append(
             f"{doc_label}: §5.4 row found but no shared-test-header table follows it "
             "(expected a header row '| 头 | 提供什么 |')")
-        return set(), errors
+        return [], errors
 
-    registered: set[str] = set()
+    rows: list[tuple[int, str, set[str]]] = []
     for i in range(header_index + 1, len(lines)):
         line = lines[i]
         if not line.startswith("|"):
@@ -317,59 +324,6 @@ def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]
             errors.append(
                 f"{doc_label}:{i + 1}: §5.4 row has no backticked header path: {line.strip()}")
             continue
-        row_dir: str | None = None
-        for raw in tokens:
-            token = raw.strip().replace("\\", "/")
-            if not token:
-                continue
-            if "/" in token:
-                path = os.path.normpath(token).replace(os.sep, "/")
-                row_dir = os.path.dirname(path)
-                registered.add(path)
-            elif row_dir is not None:
-                # 裸文件名按同一行前一个完整路径的目录解析（date_range.h / a.h 形态）。
-                registered.add(os.path.normpath(os.path.join(row_dir, token)).replace(os.sep, "/"))
-            else:
-                errors.append(
-                    f"{doc_label}:{i + 1}: bare filename '{token}' has no preceding full "
-                    f"path on the same row: {line.strip()}")
-
-    if not registered:
-        errors.append(f"{doc_label}: §5.4 table registers no header paths")
-    return registered, errors
-
-
-def parse_registered_rows(doc_text: str) -> list[tuple[int, str, set[str]]]:
-    """§5.4 表格每行的 (1-based 行号, 原始行, 第一列归一化头路径集合)。
-
-    表格定位与第一列路径归一化口径与 ``parse_registered`` 一致；只供 R7 定位
-    FakeTraderApi 行与行号，不重复报文档错误（文档错误由 ``parse_registered`` 管）。
-    """
-    lines = doc_text.splitlines()
-    section_index = next(
-        (i for i, line in enumerate(lines) if SECTION_54_ROW_RE.match(line)), None)
-    if section_index is None:
-        return []
-    header_index: int | None = None
-    for i in range(section_index + 1, len(lines)):
-        if TABLE_HEADER_RE.match(lines[i]):
-            header_index = i
-            break
-        if lines[i].startswith("## "):
-            break
-    if header_index is None:
-        return []
-    rows: list[tuple[int, str, set[str]]] = []
-    for i in range(header_index + 1, len(lines)):
-        line = lines[i]
-        if not line.startswith("|"):
-            break
-        if TABLE_SEPARATOR_RE.match(line):
-            continue
-        cells = line.split("|")
-        if len(cells) < 3:
-            continue
-        tokens = BACKTICK_RE.findall(cells[1])
         paths: set[str] = set()
         row_dir: str | None = None
         for raw in tokens:
@@ -381,8 +335,34 @@ def parse_registered_rows(doc_text: str) -> list[tuple[int, str, set[str]]]:
                 row_dir = os.path.dirname(path)
                 paths.add(path)
             elif row_dir is not None:
+                # 裸文件名按同一行前一个完整路径的目录解析（date_range.h / a.h 形态）。
                 paths.add(os.path.normpath(os.path.join(row_dir, token)).replace(os.sep, "/"))
+            else:
+                errors.append(
+                    f"{doc_label}:{i + 1}: bare filename '{token}' has no preceding full "
+                    f"path on the same row: {line.strip()}")
         rows.append((i + 1, line, paths))
+
+    registered = {path for _, _, paths in rows for path in paths}
+    if not registered:
+        errors.append(f"{doc_label}: §5.4 table registers no header paths")
+    return rows, errors
+
+
+def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]]:
+    """从 §5.4 表格第一列解析已登记头路径集合；解析问题以 (集合, 错误) 返回。"""
+    rows, errors = _parse_section_54_rows(doc_text, doc_label)
+    registered = {path for _, _, paths in rows for path in paths}
+    return registered, errors
+
+
+def parse_registered_rows(doc_text: str) -> list[tuple[int, str, set[str]]]:
+    """§5.4 表格每行的 (1-based 行号, 原始行, 第一列归一化头路径集合)。
+
+    与 ``parse_registered`` 共用 ``_parse_section_54_rows`` 的表格定位与路径归一化；
+    只供 R7 定位 FakeTraderApi 行与行号（文档错误由 ``parse_registered`` 管）。
+    """
+    rows, _ = _parse_section_54_rows(doc_text, "")
     return rows
 
 
@@ -407,18 +387,18 @@ def check_fake_trader_api_counts(
     lineno, line = matching[0]
     prefix = f"{doc_label}:{lineno}: FakeTraderApi count note"
 
+    matches = COUNT_NOTE_RE.findall(line)
+    if len(matches) > 1:
+        return [
+            f"{prefix} appears {len(matches)} times; fix: keep exactly one "
+            f"'{COUNT_NOTE_FORMAT}' on the §5.4 row"
+        ]
     key_counts = Counter(COUNT_KEY_RE.findall(line))
     repeated = sorted(key for key, count in key_counts.items() if count > 1)
     if repeated:
         return [
             f"{prefix} has duplicate key(s): {', '.join(repeated)}; "
             f"fix: keep exactly one '{COUNT_NOTE_FORMAT}' on the §5.4 row"
-        ]
-    matches = COUNT_NOTE_RE.findall(line)
-    if len(matches) > 1:
-        return [
-            f"{prefix} appears {len(matches)} times; fix: keep exactly one "
-            f"'{COUNT_NOTE_FORMAT}' on the §5.4 row"
         ]
     if not matches:
         if key_counts:
@@ -741,8 +721,8 @@ def _insert_cpp(*literals: str, comment: str | None = None) -> str:
 
 # R7 自测夹具：最小厂商头（3 个纯虚方法）与假头（2 个手写 override，其中 1 个 Req*），
 # 保证 scripts/gen_fake_ctp_stubs.py 的 parse_* 能解析：handwritten=2 pure_virtual=3 req=1。
-_R7_VENDOR_HEADER_REL = "third_party/ctp/linux/ThostFtdcTraderApi.h"
-_R7_FAKE_HEADER_REL = "apps/ctp/tests/fake_ctp/fake_trader_api.h"
+_R7_VENDOR_HEADER_REL = VENDOR_TRADER_API_DISPLAY
+_R7_FAKE_HEADER_REL = FAKE_TRADER_API_DISPLAY
 _R7_VENDOR_HEADER = """\
 #ifndef FIXTURE_THOST_FTDCTRADERAPI_H_
 #define FIXTURE_THOST_FTDCTRADERAPI_H_
@@ -1223,6 +1203,31 @@ def run_selftest() -> int:
             expected_count_substrings=["duplicate key", "handwritten"],
         )
 
+        run_case(
+            "r7_counts_multiple_rows_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([r7_row, r7_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=[
+                "registered in multiple §5.4 rows", "lines 13, 14",
+            ],
+        )
+
+        duplicate_note_row = (
+            f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
+            f"`handwritten=2 pure_virtual=3 req=1 handwritten=2 pure_virtual=3 req=1` |")
+        run_case(
+            "r7_counts_duplicate_note_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([duplicate_note_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=["appears 2 times", "keep exactly one"],
+        )
+
         malformed_row = (f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
                          f"`handwritten=2  pure_virtual=3 req=1` |")
         run_case(
@@ -1234,6 +1239,65 @@ def run_selftest() -> int:
             expected_shared=[_R7_FAKE_HEADER_REL],
             expected_count_substrings=["malformed", "handwritten=<N> pure_virtual=<M> req=<K>"],
         )
+
+        # R7 与 parse_registered 共用 §5.4 表格解析：多 token 首列里的裸文件名按同行
+        # 前导路径目录归一化，两者路径集合一致且 R7 仍能命中该行。
+        cases += 1
+        multi_peer = (
+            Path(gen_fake_ctp_stubs.DEFAULT_OUT_DIR) / "fake_ctp_backend.h").as_posix()
+        multi_token_row = (
+            f"| `{multi_peer}` / `{gen_fake_ctp_stubs.HANDWRITTEN_HEADER_NAME}` "
+            f"| FakeTraderApi test double `handwritten=9 pure_virtual=3 req=1` |")
+        multi_doc = _selftest_doc([
+            multi_token_row,
+            "| `libs/core/tests/date_range.h` / `date_exhaustive_cases.h` | 日期数据集 |",
+        ])
+        multi_root, multi_doc_path = _build_case(
+            base / "r7_rows_match_parse_registered",
+            {**r7_headers, multi_peer: _header_body("fake_ctp_backend")},
+            r7_cpps,
+            multi_doc,
+        )
+        report = check(multi_root, multi_doc_path)
+        registered_set, registered_errors = parse_registered(
+            multi_doc, "docs/unit-test-standard.md")
+        row_paths: set[str] = set()
+        row_lines: list[int] = []
+        for lineno, _, paths in parse_registered_rows(multi_doc):
+            row_paths.update(paths)
+            row_lines.append(lineno)
+        expected_multi_paths = {
+            multi_peer,
+            _R7_FAKE_HEADER_REL,
+            "libs/core/tests/date_range.h",
+            "libs/core/tests/date_exhaustive_cases.h",
+        }
+        problems: list[str] = []
+        if registered_errors:
+            problems.append(f"parse_registered errors: {registered_errors}")
+        if registered_set != row_paths or row_paths != expected_multi_paths:
+            problems.append(
+                f"path sets differ: registered={sorted(registered_set)} "
+                f"rows={sorted(row_paths)} expected={sorted(expected_multi_paths)}")
+        if row_lines != [13, 14]:
+            problems.append(f"row lines {row_lines} != [13, 14]")
+        if (report.doc_errors or report.violations or report.literal_errors
+                or report.table_errors):
+            problems.append(
+                f"unexpected doc/header errors: {report.doc_errors} "
+                f"{[v.header for v in report.violations]} {report.literal_errors} "
+                f"{report.table_errors}")
+        if (len(report.count_errors) != 1
+                or "drift" not in report.count_errors[0]
+                or "actual handwritten=2" not in report.count_errors[0]):
+            problems.append(
+                f"R7 did not flag bare-filename row drift: {report.count_errors}")
+        if problems:
+            print("selftest FAIL r7_rows_match_parse_registered: " + "; ".join(problems),
+                  file=sys.stderr)
+            failures += 1
+        else:
+            print("selftest ok r7_rows_match_parse_registered")
 
     if failures:
         print(f"selftest FAILED: {failures} case(s)", file=sys.stderr)
