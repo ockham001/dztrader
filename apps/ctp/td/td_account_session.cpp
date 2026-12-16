@@ -687,7 +687,8 @@ void AccountSession::disconnect(bool notify_user) {
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
     cancel_settlement_query_watchdog();
-    ++generation_;  // 使已挂起定时器回调失效
+    ++generation_;              // 使已挂起定时器回调失效
+    password_pending_.clear();  // #931: 断线/登出后迟到的改密响应不得回写会话或配置
     api_->RegisterSpi(nullptr);
     api_->Release();
     api_ = nullptr;
@@ -759,7 +760,8 @@ void AccountSession::on_front_disconnected(int reason) {
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
     cancel_settlement_query_watchdog();
-    ++generation_;  // 使已挂起定时器回调失效
+    ++generation_;              // 使已挂起定时器回调失效
+    password_pending_.clear();  // #931: 在途改密随断线作废（迟到响应按未命中丢弃）
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
     // phase()==kQueryPosition 门挡住不推进不发资金查询, 5min 兜底同门被挡
@@ -4199,23 +4201,165 @@ void AccountSession::on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f
     }
 }
 
+// === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
+
+std::string AccountSession::request_password_update(const TdPasswordUpdateReq& req) {
+    if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
+        // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
+        SPDLOG_WARN(
+            "td password update rejected | reason=not_ready account={} password_type={} "
+            "request_id={}",
+            account_id_, req.password_type, req.request_id);
+        return "账户未就绪";
+    }
+    const int32_t ctp_request_id = ++request_id_;
+    int ret = 0;
+    if (req.password_type == "U") {
+        // CThostFtdcUserPasswordUpdateField：BrokerID / UserID / OldPassword / NewPassword。
+        CThostFtdcUserPasswordUpdateField f{};
+        copy_string(f.BrokerID, broker_id_.c_str(), true);
+        copy_string(f.UserID, account_id_.c_str(), true);
+        copy_string(f.OldPassword, req.old_password.c_str(), true);
+        copy_string(f.NewPassword, req.new_password.c_str(), true);
+        ret = api_->ReqUserPasswordUpdate(&f, ctp_request_id);
+    } else if (req.password_type == "A") {
+        // CThostFtdcTradingAccountPasswordUpdateField：BrokerID / AccountID / OldPassword /
+        // NewPassword / CurrencyID（资金密码按币种生效，解析层已保证 A 时非空）。
+        CThostFtdcTradingAccountPasswordUpdateField f{};
+        copy_string(f.BrokerID, broker_id_.c_str(), true);
+        copy_string(f.AccountID, account_id_.c_str(), true);
+        copy_string(f.OldPassword, req.old_password.c_str(), true);
+        copy_string(f.NewPassword, req.new_password.c_str(), true);
+        copy_string(f.CurrencyID, req.currency_id.c_str(), true);
+        ret = api_->ReqTradingAccountPasswordUpdate(&f, ctp_request_id);
+    } else {
+        SPDLOG_WARN(
+            "td password update rejected | reason=invalid_password_type account={} "
+            "password_type={} request_id={}",
+            account_id_, req.password_type, req.request_id);
+        return "改密类型无效";
+    }
+    if (ret != 0) {
+        // 同步返回码（-1 网络 / -2 未登录 / -3 流控）不是柜台裁决：不登记在途表。
+        SPDLOG_ERROR(
+            "td password update send failed | account={} password_type={} request_id={} ret={}",
+            account_id_, req.password_type, req.request_id, ret);
+        return std::format("发送改密请求失败（ret={}）", ret);
+    }
+    // 异步响应回来前登记完成（网关主线程同步调用 CTP，回调经 SPI 线程入队后由主循环分发）。
+    password_pending_[ctp_request_id] = PendingPasswordUpdate{
+        .platform_request_id = req.request_id,
+        .password_type = req.password_type,
+        .new_password = req.new_password,
+        .generation = generation_,
+    };
+    SPDLOG_INFO(
+        "td password update sent | account={} password_type={} request_id={} ctp_request_id={}",
+        account_id_, req.password_type, req.request_id, ctp_request_id);
+    return {};
+}
+
+void AccountSession::handle_password_update_result(const PendingPasswordUpdate& pending,
+                                                   int error_id,
+                                                   const std::string& error_msg) {
+    platform::DzPasswordUpdateRsp rec;
+    rec.account_id = account_id_;
+    rec.password_type = pending.password_type;
+    rec.error_id = error_id;
+    rec.error_msg = error_id == 0 ? std::string() : error_msg;
+    rec.time = 0;  // CTP 无时间字段，恒 0（契约 td-account-ops）
+    rec.request_id = pending.platform_request_id;
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rec)) {
+        SPDLOG_ERROR(
+            "td password update rsp write failed | account={} password_type={} request_id={}",
+            account_id_, pending.password_type, pending.platform_request_id);
+    }
+    const bool success = error_id == 0;
+    if (success && pending.password_type == "U") {
+        // U 成功：会话内存密码立即换新（重连/同进程重登的 ReqUserLogin 使用新值），再同步
+        // 进程内配置与磁盘。落盘失败由 sync 回调自行发 ERROR 通知，**不改判失败/不回滚**。
+        password_ = pending.new_password;
+        if (login_password_sync_) {
+            try {
+                login_password_sync_(pending.new_password);
+            } catch (const std::exception& e) {
+                SPDLOG_ERROR("td login password sync failed | account={} error=\"{}\"", account_id_,
+                             e.what());
+            } catch (...) {
+                SPDLOG_ERROR("td login password sync failed | account={} error=unknown_exception",
+                             account_id_);
+            }
+        }
+    }
+    // 每次命中在途表的结果（成功/失败）各发一条 NOTIFY_UI（消息中心，popup=false；
+    // TdApi 注入的 notify lambda 带上 account_id，参与 dzweb 折叠指纹）。
+    if (notify_) {
+        try {
+            if (!success) {
+                const std::string reason = password_update_failure_reason(rec.error_msg, error_id);
+                notify_(
+                    DZ_NOTIFY_ERROR,
+                    password_update_failed_message(display_name(), pending.password_type, reason),
+                    /*popup=*/false);
+            } else if (pending.password_type == "U") {
+                notify_(DZ_NOTIFY_INFO, user_password_update_success_message(display_name()),
+                        /*popup=*/false);
+            } else {
+                notify_(DZ_NOTIFY_INFO, trading_password_update_success_message(display_name()),
+                        /*popup=*/false);
+            }
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("td password update notify failed | account={} error=\"{}\"", account_id_,
+                         e.what());
+        } catch (...) {
+            SPDLOG_ERROR("td password update notify failed | account={} error=unknown_exception",
+                         account_id_);
+        }
+    }
+    SPDLOG_INFO(
+        "td password update rsp written | account={} password_type={} request_id={} error_id={}",
+        account_id_, pending.password_type, pending.platform_request_id, error_id);
+}
+
+void AccountSession::on_password_update_rsp(std::string_view expected_password_type,
+                                            int ctp_request_id,
+                                            const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    const auto it = password_pending_.find(ctp_request_id);
+    if (it == password_pending_.end()) {
+        // 未命中在途表（迟到 / 重复 / 非本会话）：不写 RSP、不通知、不改会话/配置。
+        SPDLOG_WARN(
+            "td password update rsp ignored | reason=unmatched_in_flight account={} "
+            "password_type={} ctp_request_id={}",
+            account_id_, expected_password_type, ctp_request_id);
+        return;
+    }
+    PendingPasswordUpdate pending = std::move(it->second);
+    password_pending_.erase(it);
+    if (pending.password_type != expected_password_type) {
+        SPDLOG_WARN(
+            "td password update rsp ignored | reason=password_type_mismatch account={} "
+            "expected_type={} ctp_request_id={}",
+            account_id_, expected_password_type, ctp_request_id);
+        return;
+    }
+    if (pending.generation != generation_) {
+        SPDLOG_WARN(
+            "td password update rsp ignored | reason=stale_generation account={} "
+            "password_type={} ctp_request_id={}",
+            account_id_, expected_password_type, ctp_request_id);
+        return;
+    }
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 0;
+    const std::string error_msg = (error_id != 0 && rsp_info)
+                                      ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg)
+                                      : std::string();
+    handle_password_update_result(pending, error_id, error_msg);
+}
+
 // === on_rsp_user_password_update: 修改登录密码响应 ===
-// 转 platform::DzPasswordUpdateRsp (password_type="U"), 推 SHM (JSON, 契约 td-account-ops)
 void AccountSession::on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f) {
     try {
-        platform::DzPasswordUpdateRsp rec;
-        rec.account_id = account_id_;
-        rec.password_type = "U";
-        rec.error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 0;
-        if (f.rsp_info) {
-            rec.error_msg = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
-        }
-        rec.time = 0;  // CTP 无时间字段, 留 0
-
-        platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rec);
-
-        SPDLOG_INFO("td rsp user password update | account={} error_id={}", account_id_,
-                    rec.error_id);
+        on_password_update_rsp("U", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_user_password_update failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -4223,23 +4367,10 @@ void AccountSession::on_rsp_user_password_update(const OnRspUserPasswordUpdateFi
 }
 
 // === on_rsp_trading_account_password_update: 修改资金密码响应 ===
-// 转 platform::DzPasswordUpdateRsp (password_type="A"), 推 SHM (JSON, 契约 td-account-ops)
 void AccountSession::on_rsp_trading_account_password_update(
     const OnRspTradingAccountPasswordUpdateField& f) {
     try {
-        platform::DzPasswordUpdateRsp rec;
-        rec.account_id = account_id_;
-        rec.password_type = "A";
-        rec.error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 0;
-        if (f.rsp_info) {
-            rec.error_msg = dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg);
-        }
-        rec.time = 0;  // CTP 无时间字段, 留 0
-
-        platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rec);
-
-        SPDLOG_INFO("td rsp trading account password update | account={} error_id={}", account_id_,
-                    rec.error_id);
+        on_password_update_rsp("A", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_trading_account_password_update failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4251,6 +4382,29 @@ void AccountSession::on_rsp_trading_account_password_update(
 // 按在途查询的 nRequestID 路由：结束该查询并走既有失败语义，避免悬挂到超时。
 void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
     try {
+        // #931: 改密在途错误收口（不受查询代际守卫影响 —— 改密可在无查询在途的 Ready 态发起）。
+        const auto password_it = password_pending_.find(f.request_id);
+        if (password_it != password_pending_.end()) {
+            PendingPasswordUpdate pending = std::move(password_it->second);
+            password_pending_.erase(password_it);
+            if (pending.generation != generation_) {
+                SPDLOG_WARN(
+                    "td password update error ignored | reason=stale_generation account={} "
+                    "password_type={} request_id={} ctp_request_id={}",
+                    account_id_, pending.password_type, pending.platform_request_id, f.request_id);
+                return;
+            }
+            const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
+            const std::string error_msg =
+                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string();
+            SPDLOG_WARN(
+                "td password update error response | account={} password_type={} request_id={} "
+                "ctp_request_id={} error_id={}",
+                account_id_, pending.password_type, pending.platform_request_id, f.request_id,
+                error_id);
+            handle_password_update_result(pending, error_id, error_msg);
+            return;
+        }
         if (query_gen_ != generation_) {
             return;  // 旧会话/旧代际的迟到错误
         }

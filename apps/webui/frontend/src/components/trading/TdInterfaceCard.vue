@@ -20,8 +20,11 @@ import type { ComponentPublicInstance } from 'vue'
 import { computed, ref, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import Icon from '@/components/shared/Icon.vue'
 import Modal from '@/components/shared/Modal.vue'
+import MoreMenu from '@/components/shared/MoreMenu.vue'
+import type { MoreMenuItem } from '@/components/shared/MoreMenu.vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
 import TdAccountFormModal from '@/components/trading/TdAccountFormModal.vue'
+import TdAccountPasswordDialog from '@/components/trading/TdAccountPasswordDialog.vue'
 import TdAutoLoginPanel from '@/components/trading/TdAutoLoginPanel.vue'
 import type { TdAccountFormValue } from '@/components/trading/TdAccountFormModal.vue'
 import {
@@ -36,6 +39,7 @@ import {
   canLoginTd,
   canLogoutTd,
   tdAccountStatusView,
+  tdSessionState,
 } from '@/composables/tdAccountSession'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
@@ -572,6 +576,58 @@ function loginTimeText(row: TdAccountRow): string {
   const text = row.status?.login_time ?? ''
   return text === '' ? TD_UNAVAILABLE_TEXT : text
 }
+
+// ===== 修改密码（#931；契约 rest §2.9.18 / 契约 webui-ws §5 第 21 条）=====
+
+/**
+ * 账户在线（Ready）判定：状态镜像优先（契约 td-status §2.2），状态镜像未到达才回落进度端点。
+ * Ready 才是在线，与仪表盘 `isTdAccountReady` 同口径（#792）；启用/暂停交易不是本判据。
+ */
+function isAccountReady(row: TdAccountRow): boolean {
+  if (row.status !== null) return row.status.state === 'Ready'
+  return tdSessionState(row) === 'ready'
+}
+
+/**
+ * 「修改密码」不可用原因（空串 = 可用）：仅 admin、目标网关 Running、账户 Ready 可用。
+ * 暂停交易（`tradingPaused`）**不阻止**改密——暂停只拦报单，不改变账户在线判定；
+ * 不可用项仍展示，`title` 承载可读原因。
+ */
+function passwordBlockedText(row: TdAccountRow): string {
+  if (!auth.isAdmin) return READ_ONLY_HINT
+  if (removePending.value) return REMOVING_HINT
+  if (!row.gatewayRunning) return GATEWAY_NOT_RUNNING_HINT
+  if (!isAccountReady(row)) return '账户未就绪（未登录或离线），无法修改密码'
+  return ''
+}
+
+/** 行级「更多」菜单项（当前仅有「修改密码」；共享 MoreMenu 为后续出入金等项预留） */
+function rowMenuItems(row: TdAccountRow): MoreMenuItem[] {
+  const blocked = passwordBlockedText(row)
+  return [
+    {
+      key: 'change_password',
+      label: '修改密码',
+      disabled: blocked !== '',
+      title: blocked !== '' ? blocked : '修改该账户的交易登录密码或资金密码',
+    },
+  ]
+}
+
+const passwordRow = ref<TdAccountRow | null>(null)
+const passwordAccountName = computed<string>(() => (
+  passwordRow.value === null ? '' : store.displayName(passwordRow.value.account_id)
+))
+
+function onRowMenuSelect(row: TdAccountRow, key: string): void {
+  if (key !== 'change_password') return
+  if (passwordBlockedText(row) !== '') return
+  passwordRow.value = row
+}
+
+function closePasswordDialog(): void {
+  passwordRow.value = null
+}
 </script>
 
 <template>
@@ -812,6 +868,15 @@ function loginTimeText(row: TdAccountRow): string {
                   >
                     <Icon name="Delete" :size="14" />
                   </button>
+                  <!-- 共享「更多」菜单（#931）：仅 admin + 目标网关 Running + 账户 Ready 可用；
+                       暂停交易不阻止改密。不可用项仍展示并给出原因（title）。 -->
+                  <MoreMenu
+                    :items="rowMenuItems(row)"
+                    :aria-label="`更多操作：${store.displayName(row.account_id)}`"
+                    :menu-aria-label="`账户 ${store.displayName(row.account_id)} 的更多操作`"
+                    :trigger-test-id="`td-more-${row.account_id}`"
+                    @select="(key) => onRowMenuSelect(row, key)"
+                  />
                 </div>
               </td>
             </tr>
@@ -961,6 +1026,14 @@ function loginTimeText(row: TdAccountRow): string {
         </button>
       </template>
     </Modal>
+
+    <!-- 修改交易账户密码弹窗（#931）：入口 = 行操作列「更多」→「修改密码」 -->
+    <TdAccountPasswordDialog
+      :open="passwordRow !== null"
+      :account-id="passwordRow?.account_id ?? ''"
+      :account-name="passwordAccountName"
+      @close="closePasswordDialog"
+    />
   </article>
 </template>
 

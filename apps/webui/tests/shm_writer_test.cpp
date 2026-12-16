@@ -8,6 +8,7 @@
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/platform/process.h>
+#include <dztrader/platform/td_account_ops.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_codec.h>
 #include <dztrader/shm/frame_view.h>
@@ -371,6 +372,57 @@ TEST_F(WebuiShmWriterTest, WriteTdOrderCancelReqNullWriterReturnsFalseAndWritesN
     DzOrderCancelReq req{};
     req.order_id = 1;
     EXPECT_FALSE(writer.write_td_order_cancel_req(req));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqWritesJsonExtFrame) {
+    // 契约 td-account-ops / rest §2.9.18：JSON ext 帧、无 instance_id，payload =
+    // PasswordUpdateReq（含 SHM 内明文传输的旧/新密码与 request_id）。
+    platform::DzPasswordUpdateReq req;
+    req.account_id = "00001";
+    req.password_type = "A";
+    req.old_password = "old-secret-value";
+    req.new_password = "new-secret-value";
+    req.currency_id = "CNY";
+    req.request_id = 42;
+
+    ASSERT_TRUE(shm_writer_->write_td_password_update_req(req));
+
+    auto view = next_frame_view(DZ_FRAME_TD_PASSWORD_UPDATE_REQ);
+    ASSERT_TRUE(view.has_value());
+    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+                                      ((view->ext_payload_size() + 7) & ~7u));
+    const nlohmann::json payload = parse_payload(*view);
+    // SHM 内密码明文是契约允许的；断言帧内容但**不把密码值写进失败消息/日志**——
+    // 用整体 JSON 相等（失败只报 true/false，不展开字段值）与非敏感字段逐项断言。
+    const nlohmann::json expected = {
+        {"account_id", "00001"},
+        {"password_type", "A"},
+        {"old_password", "old-secret-value"},
+        {"new_password", "new-secret-value"},
+        {"currency_id", "CNY"},
+        {"request_id", 42},
+    };
+    EXPECT_TRUE(payload == expected);
+    EXPECT_EQ(payload.value("account_id", ""), "00001");
+    EXPECT_EQ(payload.value("password_type", ""), "A");
+    EXPECT_EQ(payload.value("currency_id", ""), "CNY");
+    EXPECT_EQ(payload.value("request_id", 0), 42);
+    EXPECT_EQ(payload.size(), 6U);
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqNullWriterReturnsFalse) {
+    // 未就绪 writer（底层 MultiWriter 为空）：返回 false，且不写任何帧。
+    ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
+    platform::DzPasswordUpdateReq req;
+    req.account_id = "00001";
+    req.password_type = "U";
+    req.old_password = "old-secret-value";
+    req.new_password = "new-secret-value";
+    req.request_id = 1;
+    EXPECT_FALSE(writer.is_ready());
+    EXPECT_FALSE(writer.write_td_password_update_req(req));
     EXPECT_EQ(reader_->next_frame(), nullptr);
 }
 

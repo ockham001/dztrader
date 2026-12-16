@@ -67,6 +67,9 @@ namespace dztrader::ctp {
 /// 别名到进程内唯一类型 TdNotifyFn (td_notify_types.h); 空 = 仅日志 (不通知 UI).
 using AccountNotifyFn = TdNotifyFn;
 
+/// `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` 解析结果（定义与校验见 `td_api_pure.h` / #931）。
+struct TdPasswordUpdateReq;
+
 /// 撤单处置结果（#583 / ADR 0067 决策 5）。
 ///
 /// 语义是「td 对这笔撤单请求**做了什么**」，**不是**柜台的受理结果：柜台是否接受由随后的
@@ -300,6 +303,18 @@ public:
     ///   在写端点上的同一口径）。
     BatchCancelCounts cancel_orders_batch(const std::string& instrument_id);
 
+    // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
+    /// 发送一次改密请求（登录密码 U / 资金密码 A）。
+    ///
+    /// 仅 `Ready` 会话可发送（未就绪 / 无 API 时**不调用 CTP**）。分配会话内递增的
+    /// `nRequestID`、构造 CTP 字段并调用 `ReqUserPasswordUpdate` /
+    /// `ReqTradingAccountPasswordUpdate`，同步返回 0 时把平台 `request_id`、类型、
+    /// 新密码（仅会话内存用）与当前会话代际登记进在途表，供随后的 `OnRsp*` / `OnRspError`
+    /// 归位与回填。异步响应由对应 `on_rsp_*` 负责写 RSP 与通知。
+    ///
+    /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
+    [[nodiscard]] std::string request_password_update(const TdPasswordUpdateReq& req);
+
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
     bool is_ready() const noexcept { return state() == TdState::Ready; }
@@ -319,6 +334,12 @@ public:
     ///   ——配置层存原值，不做写入时规范化（ADR 0056 决策 3）
     void set_account_display_name(std::string name);
     const TdStateMachine& state_machine() const noexcept { return state_machine_; }
+
+    /// 注入登录密码回写回调（#931）：U 改密成功且会话内存密码已更新为 `new_password` 后
+    /// 同步调用；`TdApi` 用它把新密码同步进进程内配置并原子落盘。空 = 不回调。
+    void set_login_password_sync(std::function<void(const std::string&)> cb) {
+        login_password_sync_ = std::move(cb);
+    }
 
     /// 设置当前交易日 (DzDate, 距纪元天数). 日切/登录时由 TdApi 调用.
     /// 对每个 PositionHolding 执行跨日迁移 (today->yd, 清挂单冻结), 变化侧按
@@ -673,6 +694,30 @@ private:
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);
+
+    /// 改密在途项（#931）：按键 = CTP `nRequestID`。`generation` 用于兜底拒绝跨会话代际的
+    /// 迟到响应（断线/重连时在途表已清空，此字段是纵深防御）。
+    struct PendingPasswordUpdate {
+        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP 原样回填）
+        std::string password_type;        ///< "U" / "A"
+        std::string new_password;         ///< 新密码（仅 U 成功回写会话内存用，不得落日志）
+        uint64_t generation = 0;          ///< 发起时的 `generation_`
+    };
+
+    /// 改密结果统一出口（#931）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` → U 成功回写会话内存
+    /// 密码并同步配置 → 发一条结果 `NOTIFY_UI`（成功 INFO / 失败 ERROR，popup=false）。
+    /// @param pending 已从在途表取出的在途项
+    /// @param error_id 0 = 成功；非 0 = 失败（CTP ErrorID 或本地兜底 1）
+    /// @param error_msg 失败原因（UTF-8，可为空；成功时传空串）
+    void handle_password_update_result(const PendingPasswordUpdate& pending,
+                                       int error_id,
+                                       const std::string& error_msg);
+    /// OnRspUserPasswordUpdate / OnRspTradingAccountPasswordUpdate 共用收口（#931）：
+    /// 按 `nRequestID` 查在途表；未命中（迟到 / 重复 / 非本会话）只记 WARN 并返回（不写
+    /// RSP、不通知、不改会话/配置）。命中则回填平台 `request_id` 与类型、erase 后交统一出口。
+    void on_password_update_rsp(std::string_view expected_password_type,
+                                int ctp_request_id,
+                                const std::optional<CThostFtdcRspInfoField>& rsp_info);
 
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
     ///
@@ -1159,6 +1204,12 @@ private:
     OrderRefMap order_ref_map_;
     int64_t order_ref_ = 0;
     int32_t request_id_ = 0;
+    /// 改密在途表（#931）：key = CTP `nRequestID`。收到对应终态 OnRsp / OnRspError 后 erase；
+    /// `disconnect()` 与 `on_front_disconnected()` 清空（断线后迟到的响应不回写会话/配置）。
+    std::unordered_map<int, PendingPasswordUpdate> password_pending_;
+    /// 登录密码回写回调（#931；空 = 不回调）：
+    /// `TdApi::connect_account_by_id` 注入 `sync_account_password(account_id, new_password)`。
+    std::function<void(const std::string&)> login_password_sync_;
     /// 登录响应给出的本会话 FrontID / SessionID（撤单方式 B 兜底定位用）.
     /// 二者是**会话级**字段（重连 / 进程重启后重新分配）, 因此只用于「本会话刚提交、
     /// 柜台回报未到」的委托; 已回报的委托优先走方式 A（OrderSysID + ExchangeID）.

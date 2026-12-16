@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <format>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -294,6 +295,106 @@ bool parse_td_refresh_req(std::string_view payload, TdRefreshReq* out, std::stri
         }
         out->request_id = rid->get<int64_t>();
     }
+    return true;
+}
+
+namespace {
+
+/// 契约 td-account-ops 的 CTP 定长字段上限（可用字节数，不含 NUL）：
+/// account_id 受 `TThostFtdcInvestorIDType[13]` 约束（InvestorID / UserID 登录身份），
+/// 旧/新密码受 `TThostFtdcPasswordType[41]` 约束，资金密码币种受
+/// `TThostFtdcCurrencyIDType[4]` 约束。超长必须拒绝、不得静默截断。
+constexpr std::size_t kPasswordUpdateAccountIdMaxBytes = 12;
+constexpr std::size_t kPasswordUpdatePasswordMaxBytes = 40;
+constexpr std::size_t kPasswordUpdateCurrencyIdMaxBytes = 3;
+
+/// 读取必填的非空有限长字符串字段；失败不写 `*out`、不把值带进错误原因。
+bool read_bounded_string(const nlohmann::json& j,
+                         const char* key,
+                         std::size_t max_bytes,
+                         std::string* out) {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_string()) {
+        return false;
+    }
+    const std::string value = it->get<std::string>();
+    if (value.empty() || value.size() > max_bytes) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+}  // namespace
+
+bool parse_td_password_update_req(std::string_view payload,
+                                  TdPasswordUpdateReq* out,
+                                  std::string* error) {
+    const auto fail = [error](const char* reason) {
+        if (error != nullptr) *error = reason;
+        return false;
+    };
+    if (out == nullptr) {
+        return fail("null_output");
+    }
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(payload.begin(), payload.end());
+    } catch (const std::exception&) {
+        return fail("invalid_json");
+    }
+    if (!j.is_object()) {
+        return fail("payload_not_object");
+    }
+
+    TdPasswordUpdateReq req;
+    if (!read_bounded_string(j, "account_id", kPasswordUpdateAccountIdMaxBytes, &req.account_id)) {
+        return fail("invalid_account_id");
+    }
+    const auto password_type = j.find("password_type");
+    if (password_type == j.end() || !password_type->is_string()) {
+        return fail("invalid_password_type");
+    }
+    req.password_type = password_type->get<std::string>();
+    if (req.password_type != "U" && req.password_type != "A") {
+        return fail("invalid_password_type");
+    }
+    if (!read_bounded_string(j, "old_password", kPasswordUpdatePasswordMaxBytes,
+                             &req.old_password)) {
+        return fail("invalid_old_password");
+    }
+    if (!read_bounded_string(j, "new_password", kPasswordUpdatePasswordMaxBytes,
+                             &req.new_password)) {
+        return fail("invalid_new_password");
+    }
+    // request_id 必须是 JSON 整数（拒绝 bool / float / string），且 1..INT32_MAX。
+    const auto request_id = j.find("request_id");
+    if (request_id == j.end() || !request_id->is_number_integer()) {
+        return fail("invalid_request_id");
+    }
+    if (request_id->is_number_unsigned()) {
+        const uint64_t value = request_id->get<uint64_t>();
+        if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return fail("invalid_request_id");
+        }
+        req.request_id = static_cast<int32_t>(value);
+    } else {
+        const int64_t value = request_id->get<int64_t>();
+        if (value < 1 || value > std::numeric_limits<int32_t>::max()) {
+            return fail("invalid_request_id");
+        }
+        req.request_id = static_cast<int32_t>(value);
+    }
+    if (req.password_type == "A") {
+        if (!read_bounded_string(j, "currency_id", kPasswordUpdateCurrencyIdMaxBytes,
+                                 &req.currency_id)) {
+            return fail("invalid_currency_id");
+        }
+    } else {
+        // 契约 td-account-ops：currency_id 在 "U" 时忽略（缺省/任何值不影响解析）。
+        req.currency_id.clear();
+    }
+    *out = std::move(req);
     return true;
 }
 

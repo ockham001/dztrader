@@ -631,6 +631,32 @@ private:
 [[nodiscard]] std::string instruments_queried_message(const std::string& display_name,
                                                       std::size_t count);
 
+// ============================================================================
+// 修改密码结果通知（契约 td-account-ops「修改密码」/ #931）
+// ============================================================================
+// 每次改密结果（成功 / 失败）都发一条 `NOTIFY_UI`（消息中心，`popup=false`），正文的
+// 构造放纯函数：会话与 `TdApi` 两条路径（会话内 OnRsp 收口 / 本地无会话或未就绪/发送
+// 失败）必须逐字一致，且「失败原因为空时用错误码兜底」的规则只应有一份实现。
+
+/// 改密失败原因文案：`error_msg` 非空用原文，否则「错误码 {error_id}」。
+[[nodiscard]] std::string password_update_failure_reason(const std::string& error_msg,
+                                                         int error_id);
+
+/// 改密失败通知正文：`交易账户 {展示名} {交易登录密码|资金密码}修改失败：{reason}`。
+/// @param password_type "U"=交易登录密码；"A"=资金密码（其它值按资金密码标签兜底不参与）
+[[nodiscard]] std::string password_update_failed_message(const std::string& display_name,
+                                                         std::string_view password_type,
+                                                         const std::string& reason);
+
+/// 交易登录密码（U）修改成功通知正文。
+[[nodiscard]] std::string user_password_update_success_message(const std::string& display_name);
+
+/// 资金密码（A）修改成功通知正文。
+[[nodiscard]] std::string trading_password_update_success_message(const std::string& display_name);
+
+/// 登录密码（U）已修改但本地配置未保存的 ERROR 通知正文。
+[[nodiscard]] std::string password_config_save_failed_message(const std::string& display_name);
+
 /// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
 ///
 /// 唯一出处：vendored `third_party/ctp/{linux,windows}/error.xml` 的

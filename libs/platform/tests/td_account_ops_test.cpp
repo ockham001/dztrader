@@ -120,15 +120,35 @@ TEST_F(TdAccountOpsTest, PasswordUpdateReqGoldenJson) {
     req.password_type = "U";
     req.old_password = "old_pw";
     req.new_password = "new_pw";
-    req.currency_id = "CNY";
+    req.currency_id = "";
+    req.request_id = 42;
 
     EXPECT_EQ(nlohmann::json(req), nlohmann::json::parse(R"({
         "account_id": "account_001",
         "password_type": "U",
         "old_password": "old_pw",
         "new_password": "new_pw",
-        "currency_id": "CNY"
+        "currency_id": "",
+        "request_id": 42
     })"));
+}
+
+TEST_F(TdAccountOpsTest, PasswordUpdateReqFundTypeCarriesCurrencyAndRequestId) {
+    DzPasswordUpdateReq req;
+    req.account_id = "account_001";
+    req.password_type = "A";
+    req.old_password = "old_pw";
+    req.new_password = "new_pw";
+    req.currency_id = "CNY";
+    req.request_id = 7;
+
+    const auto round_trip = nlohmann::json(req).get<DzPasswordUpdateReq>();
+    EXPECT_EQ(round_trip.account_id, req.account_id);
+    EXPECT_EQ(round_trip.password_type, req.password_type);
+    EXPECT_EQ(round_trip.old_password, req.old_password);
+    EXPECT_EQ(round_trip.new_password, req.new_password);
+    EXPECT_EQ(round_trip.currency_id, req.currency_id);
+    EXPECT_EQ(round_trip.request_id, req.request_id);
 }
 
 TEST_F(TdAccountOpsTest, PasswordUpdateRspGoldenJson) {
@@ -138,14 +158,31 @@ TEST_F(TdAccountOpsTest, PasswordUpdateRspGoldenJson) {
     rsp.error_id = 3;
     rsp.error_msg = "invalid password";
     rsp.time = 0;
+    rsp.request_id = 42;
 
     EXPECT_EQ(nlohmann::json(rsp), nlohmann::json::parse(R"({
         "account_id": "account_001",
         "password_type": "A",
         "error_id": 3,
         "error_msg": "invalid password",
-        "time": 0
+        "time": 0,
+        "request_id": 42
     })"));
+    // 契约安全约束：RSP 不含任何密码键（即使请求携带旧/新密码）。
+    const auto j = nlohmann::json(rsp);
+    EXPECT_FALSE(j.contains("old_password"));
+    EXPECT_FALSE(j.contains("new_password"));
+}
+
+// WITH_DEFAULT 宽松解码：缺失 request_id/currency_id 收敛为默认值，handler 必须显式校验。
+TEST_F(TdAccountOpsTest, PasswordUpdateDecodeMissingFieldsIsLenient) {
+    const auto req = nlohmann::json::parse(R"({"account_id":"a1"})").get<DzPasswordUpdateReq>();
+    EXPECT_EQ(req.account_id, "a1");
+    EXPECT_EQ(req.request_id, 0);
+    EXPECT_EQ(req.currency_id, "");
+    EXPECT_EQ(req.password_type, "");
+    const auto rsp = nlohmann::json::parse(R"({"account_id":"a1"})").get<DzPasswordUpdateRsp>();
+    EXPECT_EQ(rsp.request_id, 0);
 }
 
 // JSON 反序列化 round-trip (未来 dzweb -> td / td -> dzweb 双向使用)

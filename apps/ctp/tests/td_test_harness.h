@@ -329,6 +329,26 @@ private:
                 session_->on_rtn_trade(field);
                 return;
             }
+            case FakeCallbackKind::kRspUserPasswordUpdate: {
+                OnRspUserPasswordUpdateField field{};
+                field.password_update = callback.user_password_update;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_user_password_update(field);
+                return;
+            }
+            case FakeCallbackKind::kRspTradingAccountPasswordUpdate: {
+                OnRspTradingAccountPasswordUpdateField field{};
+                field.password_update = callback.trading_account_password_update;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_trading_account_password_update(field);
+                return;
+            }
         }
     }
 

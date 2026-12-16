@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <format>
+#include <limits>
 #include <utility>
 
 namespace dztrader::webui {
@@ -21,6 +22,7 @@ constexpr const char* kOrderReportEvent = "td_order_report";
 constexpr const char* kTradeReportEvent = "td_trade_report";
 constexpr const char* kPositionInfoEvent = "td_position_info";
 constexpr const char* kTradingAccountEvent = "td_trading_account";
+constexpr const char* kPasswordUpdateRspEvent = "td_password_update_rsp";
 
 /// `DzDate`（距纪元天数）→ "YYYYMMDD"；非法回落空串。
 std::string date_text(int32_t date) {
@@ -153,10 +155,35 @@ void TdDomainService::register_handlers(FrameRouter& router) {
         [this](const std::string&, const dztrader::platform::DzBatchCancelRsp& rsp) {
             on_batch_cancel_rsp(rsp);
         });
+    // 改密 RSP 同样是 JSON ext 帧（无 instance_id）：register_json 在监听线程 decode、
+    // handler 投递到 IO 线程后转发 WS（帧转发而非镜像域，见 on_password_update_rsp）。
+    router.register_json<dztrader::platform::DzPasswordUpdateRsp>(
+        DZ_FRAME_TD_PASSWORD_UPDATE_RSP, /*has_instance_id=*/false,
+        [this](const std::string&, const dztrader::platform::DzPasswordUpdateRsp& rsp) {
+            on_password_update_rsp(rsp);
+        });
 }
 
 void TdDomainService::on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp) {
     batch_cancel_.complete(rsp);
+}
+
+void TdDomainService::on_password_update_rsp(const dztrader::platform::DzPasswordUpdateRsp& rsp) {
+    // 契约 td-account-ops「DZ_FRAME_TD_PASSWORD_UPDATE_RSP」/ rest §2.9.18：形态 4 帧转发，
+    // 不是镜像域——不写 recent_、不进 snapshot、不碰在线集合/统计/镜像、不广播 data_changed；
+    // 不做在线账户过滤（结果属于发起改密的 REST 调用，由前端按 request_id 关联）。
+    // payload = RSP 原对象；PasswordUpdateRsp 本身不含任何密码字段。
+    ws_.broadcast(kPasswordUpdateRspEvent, "", nlohmann::json(rsp));
+}
+
+int32_t TdDomainService::allocate_request_id() {
+    // 1..INT32_MAX 单调递增、回绕到 1：绝不返回 0（契约 td-account-ops 要求正整数；
+    // 0 保留给「未知/迟到响应，不清前端 pending」）。用 int64_t 计数并在上界显式回 1，
+    // 不在 int32_t 上自增以免有符号溢出 UB。
+    constexpr int64_t kMaxRequestId = std::numeric_limits<int32_t>::max();
+    const int32_t request_id = static_cast<int32_t>(next_request_id_);
+    next_request_id_ = next_request_id_ >= kMaxRequestId ? 1 : next_request_id_ + 1;
+    return request_id;
 }
 
 void TdDomainService::post(std::function<void()> task) { router_.poster()(std::move(task)); }

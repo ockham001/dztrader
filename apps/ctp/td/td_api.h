@@ -173,6 +173,11 @@ private:
     /// 账户已配置但无会话 → **回带 `error_id` 的 RSP**（这是本网关对该请求的终态答复，
     /// dzweb 需要它来结束等待）。
     void handle_batch_cancel_req(const shm::FrameView& view);
+    /// 处理 TD_PASSWORD_UPDATE_REQ 帧（契约 td-account-ops「修改密码」: JSON ext 帧、
+    /// 无 instance_id）。按 payload `account_id` 归属：非法请求 / 未配置账户只记日志丢弃
+    /// （不写帧、不通知）；已配置但无会话 / 未就绪 / 发送失败写失败 RSP（error_id=1）并
+    /// 发一条 ERROR `NOTIFY_UI`；成功发送后由会话负责 OnRsp 的 RSP 与通知（#931）。
+    void handle_password_update_req(const shm::FrameView& view);
     /// 在 sessions_ 中查找 account_id 对应的 AccountSession。未找到返回 nullptr。
     /// 与纯函数 find_account_in (查 config_.accounts 配置) 语义不同: 本方法查运行中的会话。
     AccountSession* find_session(const std::string& account_id);
@@ -239,6 +244,12 @@ private:
     /// （`td_config_commit.h`：应用 -> 校验 -> 持久化 -> 内存生效 -> 拍平/拆会话）->
     /// 上报 RTN_TD_CONFIG。失败时配置与行为均保持不变。
     void apply_config_change(const TdConfigOpReq& req);
+    /// 交易登录密码改密成功后同步配置（#931 / 契约 td-account-ops）：以 `config_` 为候选
+    /// 更新该账户 `ext.password` → 集中校验 → `TdConfig::save` 原子落盘 → 替换 `config_`。
+    /// 不调用 `report_config()`（不广播 `RTN_TD_CONFIG`）、不拍平规则、不重推状态。
+    /// 落盘/校验失败：进程内 `config_` 仍保留新密码（本进程重登使用新值），磁盘保持旧值，
+    /// 发一条 ERROR `NOTIFY_UI`（`account_id`、`popup=false`）；改密结果仍为成功。
+    void sync_account_password(const std::string& account_id, const std::string& new_password);
 
     // === 三层交易规则拍平 (实现在 td_api_config.cpp, #579 / ADR 0068) ===
     /// 按当前配置与指定账户的 `risk_control_enabled` 构造一份不可变规则快照。

@@ -280,3 +280,76 @@ describe('tdApi 结算单端点（#739 契约 rest §2.9.17）', () => {
     expect((error as ApiError).status).toBe(500)
   })
 })
+
+// 交易账户改密端点（#931，契约 rest §2.9.18）：POST /api/td/accounts/{account_id}/password。
+// 响应只表示已写入事件通道；密码值只在 POST body，不进 URL/本地存储。
+describe('tdApi 交易账户改密端点（#931 契约 rest §2.9.18）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+    sessionStorage.clear()
+  })
+
+  function stubJson(body: unknown, status = 200): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('changeAccountPassword：POST 路径编码 account_id，密码只在 body，返回 ok+request_id', async () => {
+    const fetchMock = stubJson({ ok: true, request_id: 77 })
+    const body = {
+      password_type: 'U' as const,
+      old_password: 'old-secret',
+      new_password: 'new-secret',
+    }
+
+    const result = await tdApi.changeAccountPassword('acc/001', body)
+
+    expect(result).toEqual({ ok: true, request_id: 77 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = fetchMock.mock.calls[0][0] as string
+    expect(url).toBe('/api/td/accounts/acc%2F001/password')
+    // 密码永不出现在 URL / query string
+    expect(url).not.toContain('secret')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual(body)
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('changeAccountPassword（A 类）：currency_id 随 body 发送；HTTP 失败原样抛 ApiError', async () => {
+    const fetchMock = stubJson({ ok: true, request_id: 78 })
+    await tdApi.changeAccountPassword('account_001', {
+      password_type: 'A',
+      old_password: 'o',
+      new_password: 'n',
+      currency_id: 'USD',
+    })
+    const sent = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)) as Record<string, unknown>
+    expect(sent).toEqual({
+      password_type: 'A',
+      old_password: 'o',
+      new_password: 'n',
+      currency_id: 'USD',
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'account offline', code: 'account_offline' }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    )))
+    const error = await tdApi.changeAccountPassword('account_001', {
+      password_type: 'U',
+      old_password: 'o',
+      new_password: 'n',
+    }).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(409)
+    expect((error as ApiError).body?.code).toBe('account_offline')
+  })
+})

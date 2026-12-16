@@ -7,6 +7,7 @@
 #include <optional>
 #include <dztrader/core/core_struct.h>          // DzOrderReq / DzOrderCancelReq（basic 帧 payload）
 #include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq（JSON ext 帧 payload）
+#include <dztrader/platform/td_account_ops.h>   // DzPasswordUpdateReq（JSON ext 帧 payload）
 #include <dztrader/shm/writer.h>
 #include <dztrader/platform/process.h>
 
@@ -127,6 +128,14 @@ public:
     /// 返回 true = 已写入事件通道（不表示撤单已受理；计数经 `DZ_FRAME_TD_BATCH_CANCEL_RSP`
     /// 异步回来，见 `BatchCancelService`）。
     bool write_td_batch_cancel_req(const platform::DzBatchCancelReq& req);
+
+    /// 写改密请求帧 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops / rest §2.9.18）：
+    /// JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id` 归属过滤）。
+    /// `request_id` 由调用方分配（关联异步 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP`）。
+    /// 敏感字段（旧/新密码）只经本帧在 SHM 内明文传输：本方法及日志**不输出密码值与整
+    /// payload**；失败/异常记 ERROR 返回 false。
+    /// 返回 true = 已写入事件通道（不表示柜台已受理；结果 = 异步 RSP）。
+    bool write_td_password_update_req(const platform::DzPasswordUpdateReq& req);
 
     bool is_ready() const { return event_writer_ != nullptr; }
 

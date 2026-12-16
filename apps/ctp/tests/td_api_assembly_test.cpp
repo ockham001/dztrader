@@ -1,5 +1,5 @@
 // TdApi 真实装配测试（#911；spec #905 用户故事 22–24 / AC「1–2 条经真实 TdSpi → 事件队列 →
-// TdApi 公开边界的装配用例」）。
+// TdApi 公开边界的装配用例」；#931 追加交易账户修改密码场景，见文件后半）。
 //
 // 装配边界（全部走生产公开入口与真实通道帧，不新增任何 `TdApi` 测试方法）：
 // - 事件通道：真实 `shm::ChannelMeta` / `MultiWriter` / `Reader`；入站用真实帧
@@ -20,13 +20,23 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <spdlog/sinks/base_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/core_struct.h>
 #include <dztrader/data_type.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/td_account_ops.h>
 #include <dztrader/struct.h>
 
 #include "td_api_assembly_fixture.h"
@@ -36,7 +46,115 @@ namespace {
 
 using test::TdApiAssemblyFixture;
 
-class TdApiAssemblyTest : public TdApiAssemblyFixture {};
+/// 捕获默认 logger 输出（断言改密日志不含密码值；#931）。
+class MemoryLogSink : public spdlog::sinks::base_sink<std::mutex> {
+public:
+    void sink_it_(const spdlog::details::log_msg& msg) override {
+        spdlog::memory_buf_t formatted;
+        formatter_->format(msg, formatted);
+        text_.append(formatted.data(), formatted.size());
+    }
+    void flush_() override {}
+    [[nodiscard]] std::string text() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return text_;
+    }
+
+private:
+    std::string text_;
+};
+
+class ScopedDefaultLoggerSink {
+public:
+    ScopedDefaultLoggerSink()
+        : sink_(std::make_shared<MemoryLogSink>()) {
+        if (auto logger = spdlog::default_logger()) {
+            logger->sinks().push_back(sink_);
+        }
+    }
+    ~ScopedDefaultLoggerSink() {
+        if (auto logger = spdlog::default_logger()) {
+            auto& sinks = logger->sinks();
+            sinks.erase(std::remove(sinks.begin(), sinks.end(), sink_), sinks.end());
+        }
+    }
+    ScopedDefaultLoggerSink(const ScopedDefaultLoggerSink&) = delete;
+    ScopedDefaultLoggerSink& operator=(const ScopedDefaultLoggerSink&) = delete;
+    [[nodiscard]] std::string text() const { return sink_->text(); }
+
+private:
+    std::shared_ptr<MemoryLogSink> sink_;
+};
+
+class TdApiAssemblyTest : public TdApiAssemblyFixture {
+protected:
+    platform::DzPasswordUpdateReq make_password_req(const std::string& password_type,
+                                                    const std::string& old_password,
+                                                    const std::string& new_password,
+                                                    int32_t request_id,
+                                                    const std::string& currency_id = {}) const {
+        platform::DzPasswordUpdateReq req;
+        req.account_id = kAccountId;
+        req.password_type = password_type;
+        req.old_password = old_password;
+        req.new_password = new_password;
+        req.currency_id = currency_id;
+        req.request_id = request_id;
+        return req;
+    }
+
+    /// 有界泵：交替交付测试后端回调与检查谓词（直到谓词成立或超时）。
+    template <typename Predicate>
+    bool pump_until(Predicate&& predicate,
+                    std::chrono::milliseconds timeout = std::chrono::seconds(20)) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        for (;;) {
+            drain_frames();
+            if (predicate()) {
+                return true;
+            }
+            const std::size_t delivered = deliver_pending_callbacks();
+            drain_frames();
+            if (predicate()) {
+                return true;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            if (delivered == 0) {
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                const auto slice =
+                    static_cast<uint32_t>(remaining < 5 ? (remaining > 0 ? remaining : 1) : 5);
+                observer_sem_->wait_for(slice);
+            }
+        }
+    }
+
+    [[nodiscard]] std::vector<nlohmann::json> notify_ui_with_message(std::string_view substring) {
+        std::vector<nlohmann::json> matched;
+        for (const auto& notify : notify_ui_frames()) {
+            if (notify.value("message", std::string()).find(substring) != std::string::npos) {
+                matched.push_back(notify);
+            }
+        }
+        return matched;
+    }
+
+    /// 模拟前置断线 → 自动重连并走真实 TdSpi 回调把登录链重新推进到 Ready。
+    bool reconnect_after_front_disconnect() {
+        backend().inject_front_disconnected(0);
+        if (deliver_pending_callbacks() != 1) {
+            return false;
+        }
+        if (!wait_until([this] { return latest_td_state() == "Disconnected"; })) {
+            return false;
+        }
+        backend().inject_front_connected();
+        return pump_callbacks_until_ready();
+    }
+};
 
 TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnectThroughTdSpi) {
     // 生产 `open()` 间接覆盖：TD_CONNECT 帧 → TdApi::connect_account_by_id → AccountSession
@@ -244,6 +362,656 @@ TEST_F(TdApiAssemblyTest, OrderFrameAndRealTdSpiReportsThroughTdApiWriteShmAndPe
     EXPECT_DOUBLE_EQ(scalar_double("SELECT avg_price FROM orders WHERE order_id=9001"), 3900.0);
     EXPECT_EQ(latest_td_state(), "Ready") << "order callbacks must not disturb Ready state";
 
+    shutdown_via_frame_and_join();
+}
+
+// ============================================================================
+// #931 交易账户修改密码（契约 td-account-ops）装配用例
+// ============================================================================
+
+TEST_F(TdApiAssemblyTest, UserPasswordUpdateSuccessSyncsSessionAndDiskConfig) {
+    ScopedDefaultLoggerSink log_sink;
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    auto count_offline = [this] {
+        std::size_t offline = 0;
+        for (const auto& status : account_status_frames()) {
+            if (std::string(status.account_id) == kAccountId &&
+                status.state == DZ_ACCOUNT_OFFLINE) {
+                ++offline;
+            }
+        }
+        return offline;
+    };
+    const std::size_t offline_before = count_offline();
+
+    // 写真实 TD_PASSWORD_UPDATE_REQ 帧（U=交易登录密码）。
+    ASSERT_TRUE(write_password_update_req(make_password_req("U", "secret", "NewPassU931", 701)));
+    ASSERT_TRUE(pump_until([this] {
+        const auto rsps = password_update_rsp_frames();
+        if (rsps.size() != 1) {
+            return false;
+        }
+        for (const auto& notify : notify_ui_frames()) {
+            if (notify.value("message", std::string()).find("交易登录密码修改成功") !=
+                std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    })) << "U password update must produce RSP + success NOTIFY_UI";
+
+    // 1) CTP 请求字段（经生产 `ReqUserPasswordUpdate` 调用点，由假 CTP 库记录）。
+    int32_t ctp_request_id = 0;
+    {
+        auto guard = backend().lock();
+        ASSERT_EQ(backend().user_password_update_requests.size(), 1u);
+        const auto& recorded = backend().user_password_update_requests.front();
+        ctp_request_id = recorded.request_id;
+        EXPECT_GT(ctp_request_id, 0);
+        EXPECT_EQ(std::string(recorded.field.BrokerID), kBrokerId);
+        EXPECT_EQ(std::string(recorded.field.UserID), kAccountId);
+        EXPECT_EQ(std::string(recorded.field.OldPassword), "secret");
+        EXPECT_EQ(std::string(recorded.field.NewPassword), "NewPassU931");
+        EXPECT_TRUE(backend().trading_account_password_update_requests.empty());
+    }
+
+    // 2) RSP：request_id 按 CTP nRequestID 回填平台 id、password_type="U"、成功；无密码键。
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[0].value("error_id", -1), 0);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string("non-empty")), "");
+    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 701);
+    EXPECT_FALSE(rsps[0].contains("password"));
+    EXPECT_FALSE(rsps[0].contains("old_password"));
+    EXPECT_FALSE(rsps[0].contains("new_password"));
+    EXPECT_EQ(rsps[0].dump().find("secret"), std::string::npos);
+    EXPECT_EQ(rsps[0].dump().find("NewPassU931"), std::string::npos);
+
+    // 3) NOTIFY_UI：INFO、account_id、popup=false、展示名文案。
+    const auto success_notifies = notify_ui_with_message("交易登录密码修改成功");
+    ASSERT_EQ(success_notifies.size(), 1u);
+    EXPECT_EQ(success_notifies[0].value("level", std::string()), "info");
+    EXPECT_EQ(success_notifies[0].value("popup", true), false);
+    EXPECT_EQ(success_notifies[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(success_notifies[0].value("message", std::string()),
+              "交易账户 acc1 交易登录密码修改成功，当前会话保持在线，下次登录或重连将使用新密码");
+    for (const auto& notify : notify_ui_frames()) {
+        EXPECT_EQ(notify.dump().find("secret"), std::string::npos);
+        EXPECT_EQ(notify.dump().find("NewPassU931"), std::string::npos);
+    }
+
+    // 4) 配置同步：磁盘 ext.password 已更新；不广播 RTN_TD_CONFIG；会话保持 Ready（无 Offline）。
+    EXPECT_EQ(configured_password(), "NewPassU931");
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+    EXPECT_EQ(latest_td_state(), "Ready");
+    EXPECT_EQ(count_offline(), offline_before);
+
+    // 5) 会话内存密码已换新：模拟前置断线自动重连，ReqUserLogin 使用新密码。
+    ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 2u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password), "NewPassU931");
+        EXPECT_EQ(backend().user_password_update_requests.size(), 1u)
+            << "reconnect must not resend the password update request";
+    }
+
+    // 6) 同进程内登出再登录（新会话从进程内配置取密码）同样使用新密码。
+    ASSERT_TRUE(write_disconnect_frame());
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().released && backend().registered_spi == nullptr;
+    }));
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Idle"; }));
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 3u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password), "NewPassU931");
+    }
+
+    // 7) 日志不得出现旧/新密码值（也不含请求 payload 原文）。
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find("NewPassU931"), std::string::npos) << "new password must never be logged";
+    EXPECT_EQ(logs.find("secret"), std::string::npos) << "old password must never be logged";
+
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, UserPasswordUpdateRejectedKeepsSessionAndConfig) {
+    ScopedDefaultLoggerSink log_sink;
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string raw_before = config_file_raw();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
+                        test::FakeStep::reject(24, "bad old password"));
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "RejectedNewU931", 702)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 1 &&
+               !notify_ui_with_message("交易登录密码修改失败").empty();
+    }));
+
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[0].value("error_id", -1), 24);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string()), "bad old password");
+    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 702);
+
+    const auto failures = notify_ui_with_message("交易登录密码修改失败");
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_EQ(failures[0].value("level", std::string()), "error");
+    EXPECT_EQ(failures[0].value("popup", true), false);
+    EXPECT_EQ(failures[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(failures[0].value("message", std::string()),
+              "交易账户 acc1 交易登录密码修改失败：bad old password");
+
+    // 配置不变（文件原样、不广播 RTN_TD_CONFIG）。
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+
+    // 会话内存密码保持旧值：模拟断线重连仍用旧密码。
+    ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 2u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password), "secret");
+    }
+
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find("RejectedNewU931"), std::string::npos);
+    EXPECT_EQ(logs.find("secret"), std::string::npos);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, UserPasswordUpdateSaveFailureKeepsSessionAndNewPassword) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string raw_before = config_file_raw();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+    ASSERT_TRUE(disable_config_write()) << "failed to construct unwritable config path";
+
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "NewPassUnsaved931", 703)));
+    ASSERT_TRUE(pump_until([this] {
+        if (password_update_rsp_frames().size() != 1) {
+            return false;
+        }
+        return !notify_ui_with_message("交易登录密码修改成功").empty() &&
+               !notify_ui_with_message("登录密码已修改但本地配置未保存").empty();
+    })) << "save failure must still emit success RSP + success/save-error notifications";
+
+    // 改密结果仍为成功（error_id=0），落盘失败不改为失败。
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[0].value("error_id", -1), 0);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string("non-empty")), "");
+    EXPECT_EQ(rsps[0].value("request_id", 0), 703);
+
+    const auto save_errors = notify_ui_with_message("登录密码已修改但本地配置未保存");
+    ASSERT_EQ(save_errors.size(), 1u);
+    EXPECT_EQ(save_errors[0].value("level", std::string()), "error");
+    EXPECT_EQ(save_errors[0].value("popup", true), false);
+    EXPECT_EQ(save_errors[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(save_errors[0].value("message", std::string()),
+              "交易账户 acc1 登录密码已修改但本地配置未保存，请手工更新配置再重启");
+    EXPECT_EQ(notify_ui_with_message("交易登录密码修改成功").size(), 1u);
+
+    // 会话内存密码已更新（断线重连用新密码），即使落盘失败。
+    ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 2u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password),
+                  "NewPassUnsaved931");
+    }
+
+    // 恢复配置目录后可读：磁盘配置保持旧值；且没有 RTN_TD_CONFIG 广播。
+    restore_config_write();
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+
+    // 进程内配置保留新密码：同进程登出重登的新会话读进程内配置 → 新密码。
+    ASSERT_TRUE(write_disconnect_frame());
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().released && backend().registered_spi == nullptr;
+    }));
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Idle"; }));
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 3u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password),
+                  "NewPassUnsaved931");
+    }
+
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, TradingPasswordUpdateSucceedsWithoutTouchingConfigOrSession) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string raw_before = config_file_raw();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+
+    ASSERT_TRUE(write_password_update_req(
+        make_password_req("A", "old-trade-931", "new-trade-931", 704, "CNY")));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 1 &&
+               !notify_ui_with_message("资金密码修改成功").empty();
+    }));
+
+    {
+        auto guard = backend().lock();
+        ASSERT_EQ(backend().user_password_update_requests.size(), 0u);
+        ASSERT_EQ(backend().trading_account_password_update_requests.size(), 1u);
+        const auto& recorded = backend().trading_account_password_update_requests.front();
+        EXPECT_GT(recorded.request_id, 0);
+        EXPECT_EQ(std::string(recorded.field.BrokerID), kBrokerId);
+        EXPECT_EQ(std::string(recorded.field.AccountID), kAccountId);
+        EXPECT_EQ(std::string(recorded.field.OldPassword), "old-trade-931");
+        EXPECT_EQ(std::string(recorded.field.NewPassword), "new-trade-931");
+        EXPECT_EQ(std::string(recorded.field.CurrencyID), "CNY");
+    }
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "A");
+    EXPECT_EQ(rsps[0].value("error_id", -1), 0);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string("non-empty")), "");
+    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 704);
+
+    const auto notifies = notify_ui_with_message("资金密码修改成功");
+    ASSERT_EQ(notifies.size(), 1u);
+    EXPECT_EQ(notifies[0].value("level", std::string()), "info");
+    EXPECT_EQ(notifies[0].value("popup", true), false);
+    EXPECT_EQ(notifies[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(notifies[0].value("message", std::string()),
+              "交易账户 acc1 资金密码修改成功，登录会话不受影响");
+
+    // A 改密不改配置、不写文件、不广播 RTN_TD_CONFIG。
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+
+    // 会话登录密码不变：断线重连仍用旧密码。
+    ASSERT_TRUE(reconnect_after_front_disconnect()) << latest_td_state();
+    {
+        auto guard = backend().lock();
+        ASSERT_GE(backend().user_login_requests.size(), 2u);
+        EXPECT_EQ(std::string(backend().user_login_requests.back().field.Password), "secret");
+    }
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, PasswordUpdatesBackfillOwnRequestIdsWhenOverlapping) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+
+    // 重叠在途：U 先发但响应人为延迟到 A 之后，验证 RSP 按 CTP nRequestID 映射而非到达顺序。
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
+                        test::FakeStep::happy().with_delay(std::chrono::milliseconds(2000)));
+    ASSERT_TRUE(write_password_update_req(make_password_req("U", "secret", "NewPassU931b", 710)));
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().user_password_update_requests.size() == 1;
+    }));
+    ASSERT_TRUE(write_password_update_req(make_password_req("A", "a-old", "a-new", 711, "CNY")));
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().trading_account_password_update_requests.size() == 1;
+    })) << "both U and A requests must be sent before any response is delivered";
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() >= 2 &&
+               !notify_ui_with_message("交易登录密码修改成功").empty() &&
+               configured_password() == "NewPassU931b";
+    }));
+
+    auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 2u);
+    // A 先到（U 延迟 2000ms，A 默认 1100ms）。
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "A");
+    EXPECT_EQ(rsps[0].value("request_id", 0), 711);
+    EXPECT_EQ(rsps[0].value("error_id", -1), 0);
+    EXPECT_EQ(rsps[1].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[1].value("request_id", 0), 710);
+    EXPECT_EQ(rsps[1].value("error_id", -1), 0);
+    EXPECT_EQ(configured_password(), "NewPassU931b");
+
+    // 顺序两笔：U(712) 然后 A(713)，各自回填。
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "NewPassU931b", "NewPassU931c", 712)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() >= 3 && configured_password() == "NewPassU931c";
+    }));
+    ASSERT_TRUE(write_password_update_req(make_password_req("A", "a-old", "a-new-2", 713, "USD")));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() >= 4 &&
+               notify_ui_with_message("资金密码修改成功").size() >= 2;
+    }));
+    rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 4u);
+    EXPECT_EQ(rsps[2].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[2].value("request_id", 0), 712);
+    EXPECT_EQ(rsps[2].value("error_id", -1), 0);
+    EXPECT_EQ(rsps[3].value("password_type", std::string()), "A");
+    EXPECT_EQ(rsps[3].value("request_id", 0), 713);
+    EXPECT_EQ(rsps[3].value("error_id", -1), 0);
+    EXPECT_EQ(configured_password(), "NewPassU931c");
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, PasswordUpdateLocalFailuresAndInvalidRequests) {
+    // 未连接（账户已配置但无会话）：失败 RSP error_id=1 + 可读原因 + NOTIFY_UI，CTP 无请求。
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "LocalFailNewU931", 720)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 1 &&
+               notify_ui_with_message("账户未就绪").size() == 1;
+    }));
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("account_id", std::string()), kAccountId);
+        EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+        EXPECT_EQ(rsps[0].value("error_id", -1), 1);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "账户未就绪");
+        EXPECT_EQ(rsps[0].value("time", -1), 0);
+        EXPECT_EQ(rsps[0].value("request_id", 0), 720);
+    }
+    {
+        const auto failures = notify_ui_with_message("账户未就绪");
+        ASSERT_EQ(failures.size(), 1u);
+        EXPECT_EQ(failures[0].value("level", std::string()), "error");
+        EXPECT_EQ(failures[0].value("popup", true), false);
+        EXPECT_EQ(failures[0].value("account_id", std::string()), kAccountId);
+        EXPECT_EQ(failures[0].value("message", std::string()),
+                  "交易账户 acc1 交易登录密码修改失败：账户未就绪");
+    }
+
+    // 未配置账户 + 非法 payload（A 缺 currency_id）：都只记日志丢弃（无帧、无通知、无 CTP 请求）。
+    auto unknown = make_password_req("U", "secret", "UnknownNew", 721);
+    unknown.account_id = "ghost_acc";
+    ASSERT_TRUE(write_password_update_req(unknown));
+    const std::string invalid_payload =
+        R"({"account_id":"acc1","password_type":"A","old_password":"o","new_password":"n","request_id":721})";
+    ASSERT_TRUE(writer_->refresh_subscribers());
+    ASSERT_TRUE(writer_->write_ext_frame(DZ_FRAME_TD_PASSWORD_UPDATE_REQ,
+                                         reinterpret_cast<const std::byte*>(invalid_payload.data()),
+                                         static_cast<uint32_t>(invalid_payload.size())));
+    writer_->notify_subscribers();
+
+    // 哨兵：合法的 A 请求（同样无会话）。看到它的 RSP 说明前面两条帧都已处理完。
+    ASSERT_TRUE(write_password_update_req(make_password_req("A", "old", "new", 722, "CNY")));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 2 &&
+               notify_ui_with_message("账户未就绪").size() == 2;
+    }));
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 2u) << "unknown account / invalid payload must not produce RSP";
+    EXPECT_EQ(rsps[1].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(rsps[1].value("password_type", std::string()), "A");
+    EXPECT_EQ(rsps[1].value("error_id", -1), 1);
+    EXPECT_EQ(rsps[1].value("error_msg", std::string()), "账户未就绪");
+    EXPECT_EQ(rsps[1].value("request_id", 0), 722);
+    EXPECT_EQ(notify_ui_with_message("账户未就绪").size(), 2u);
+    EXPECT_TRUE(notify_ui_with_message("ghost_acc").empty());
+    {
+        auto guard = backend().lock();
+        EXPECT_TRUE(backend().user_password_update_requests.empty());
+        EXPECT_TRUE(backend().trading_account_password_update_requests.empty());
+    }
+
+    // 已配置账户但会话存在且未 Ready：仍不得调用 CTP。
+    ASSERT_TRUE(write_connect_frame());
+    ASSERT_TRUE(pump_until([this] { return spi() != nullptr && latest_td_state() == "Connecting"; },
+                           std::chrono::seconds(10)));
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "NotReadyNewU931", 723)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 3 &&
+               notify_ui_with_message("账户未就绪").size() == 3;
+    }));
+    const auto rsps_after = password_update_rsp_frames();
+    ASSERT_EQ(rsps_after.size(), 3u);
+    EXPECT_EQ(rsps_after[2].value("error_id", -1), 1);
+    EXPECT_EQ(rsps_after[2].value("error_msg", std::string()), "账户未就绪");
+    EXPECT_EQ(rsps_after[2].value("request_id", 0), 723);
+    {
+        auto guard = backend().lock();
+        EXPECT_TRUE(backend().user_password_update_requests.empty());
+        EXPECT_TRUE(backend().trading_account_password_update_requests.empty());
+    }
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, PasswordUpdateSyncSendFailureAndRspErrorPropagateFailure) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string raw_before = config_file_raw();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+
+    // 1) CTP 同步返回 -1：失败 RSP + 通知，不登记在途（迟到 OnRsp 未命中丢弃）。
+    backend().user_password_update_return_codes = {-1};
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "SyncFailNewU931", 730)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 1 &&
+               !notify_ui_with_message("发送改密请求失败（ret=-1）").empty();
+    }));
+    int32_t failed_ctp_request_id = 0;
+    {
+        auto guard = backend().lock();
+        ASSERT_EQ(backend().user_password_update_requests.size(), 1u);
+        failed_ctp_request_id = backend().user_password_update_requests.back().request_id;
+    }
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+        EXPECT_EQ(rsps[0].value("error_id", -1), 1);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送改密请求失败（ret=-1）");
+        EXPECT_EQ(rsps[0].value("request_id", 0), 730);
+        const auto failures = notify_ui_with_message("发送改密请求失败（ret=-1）");
+        ASSERT_EQ(failures.size(), 1u);
+        EXPECT_EQ(failures[0].value("level", std::string()), "error");
+        EXPECT_EQ(failures[0].value("popup", true), false);
+        EXPECT_EQ(failures[0].value("account_id", std::string()), kAccountId);
+    }
+    // 注入该失败请求的迟到成功 OnRsp：未命中在途表，不产生额外 RSP/通知/配置改动。
+    {
+        test::FakeCallback late;
+        late.kind = test::FakeCallbackKind::kRspUserPasswordUpdate;
+        late.request_id = failed_ctp_request_id;
+        late.is_last = true;
+        late.rsp_info = CThostFtdcRspInfoField{};
+        late.user_password_update = CThostFtdcUserPasswordUpdateField{};
+        backend().inject_callback(late);
+    }
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
+                        test::FakeStep::reject(24, "rejected sentinel"));
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "SentinelNewU931", 731)));
+    ASSERT_TRUE(pump_until([this] { return password_update_rsp_frames().size() == 2; }));
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 2u) << "late OnRsp for failed send must be ignored";
+        EXPECT_EQ(rsps[1].value("error_id", -1), 24);
+        EXPECT_EQ(rsps[1].value("error_msg", std::string()), "rejected sentinel");
+        EXPECT_EQ(rsps[1].value("request_id", 0), 731);
+    }
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
+
+    // 2) OnRspError 命中在途改密（A）：失败 RSP（保留柜台错误码/原因）+ 失败通知。
+    backend().push_step(test::FakeRequestKind::kTradingAccountPasswordUpdate,
+                        test::FakeStep::rsp_error(30, "flow control"));
+    ASSERT_TRUE(write_password_update_req(make_password_req("A", "a-old", "a-new", 732, "CNY")));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 3 &&
+               !notify_ui_with_message("资金密码修改失败：flow control").empty();
+    }));
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 3u);
+        EXPECT_EQ(rsps[2].value("password_type", std::string()), "A");
+        EXPECT_EQ(rsps[2].value("error_id", -1), 30);
+        EXPECT_EQ(rsps[2].value("error_msg", std::string()), "flow control");
+        EXPECT_EQ(rsps[2].value("request_id", 0), 732);
+        const auto failures = notify_ui_with_message("资金密码修改失败：flow control");
+        ASSERT_EQ(failures.size(), 1u);
+        EXPECT_EQ(failures[0].value("level", std::string()), "error");
+        EXPECT_EQ(failures[0].value("popup", true), false);
+        EXPECT_EQ(failures[0].value("account_id", std::string()), kAccountId);
+    }
+
+    // 3) OnRspError 无 rsp_info：非 0 兜底 error_id=1，通知含「错误码 1」。
+    backend().push_step(test::FakeRequestKind::kTradingAccountPasswordUpdate,
+                        test::FakeStep::timeout());
+    std::size_t trading_request_count_before = 0;
+    {
+        auto guard = backend().lock();
+        trading_request_count_before = backend().trading_account_password_update_requests.size();
+    }
+    ASSERT_TRUE(write_password_update_req(
+        make_password_req("A", "a-old", "a-new-no-rsp-info", 733, "CNY")));
+    ASSERT_TRUE(wait_until([this, trading_request_count_before] {
+        auto guard = backend().lock();
+        return backend().trading_account_password_update_requests.size() ==
+               trading_request_count_before + 1;
+    }));
+    int32_t third_ctp_id = 0;
+    {
+        auto guard = backend().lock();
+        third_ctp_id = backend().trading_account_password_update_requests.back().request_id;
+    }
+    {
+        test::FakeCallback no_info;
+        no_info.kind = test::FakeCallbackKind::kRspError;
+        no_info.request_id = third_ctp_id;
+        no_info.is_last = true;
+        backend().inject_callback(no_info);
+    }
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 4 &&
+               !notify_ui_with_message("资金密码修改失败：错误码 1").empty();
+    }));
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 4u);
+        EXPECT_EQ(rsps[3].value("password_type", std::string()), "A");
+        EXPECT_EQ(rsps[3].value("error_id", -1), 1);
+        EXPECT_EQ(rsps[3].value("error_msg", std::string()), "");
+        EXPECT_EQ(rsps[3].value("request_id", 0), 733);
+        EXPECT_EQ(notify_ui_with_message("资金密码修改失败：错误码 1").size(), 1u);
+    }
+
+    // 4) 柜台拒绝但 ErrorMsg 为空（正常 OnRsp 通道）：通知含「错误码 45」兜底。
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate, test::FakeStep::timeout());
+    std::size_t user_request_count_before = 0;
+    {
+        auto guard = backend().lock();
+        user_request_count_before = backend().user_password_update_requests.size();
+    }
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "EmptyMsgNewU931", 734)));
+    ASSERT_TRUE(wait_until([this, user_request_count_before] {
+        auto guard = backend().lock();
+        return backend().user_password_update_requests.size() == user_request_count_before + 1;
+    }));
+    int32_t fourth_ctp_id = 0;
+    {
+        auto guard = backend().lock();
+        fourth_ctp_id = backend().user_password_update_requests.back().request_id;
+    }
+    {
+        test::FakeCallback empty_msg;
+        empty_msg.kind = test::FakeCallbackKind::kRspUserPasswordUpdate;
+        empty_msg.request_id = fourth_ctp_id;
+        empty_msg.is_last = true;
+        CThostFtdcRspInfoField info{};
+        info.ErrorID = 45;
+        info.ErrorMsg[0] = '\0';
+        empty_msg.rsp_info = info;
+        empty_msg.user_password_update = CThostFtdcUserPasswordUpdateField{};
+        backend().inject_callback(empty_msg);
+    }
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 5 &&
+               !notify_ui_with_message("交易登录密码修改失败：错误码 45").empty();
+    }));
+    {
+        const auto rsps = password_update_rsp_frames();
+        ASSERT_EQ(rsps.size(), 5u);
+        EXPECT_EQ(rsps[4].value("password_type", std::string()), "U");
+        EXPECT_EQ(rsps[4].value("error_id", -1), 45);
+        EXPECT_EQ(rsps[4].value("error_msg", std::string()), "");
+        EXPECT_EQ(rsps[4].value("request_id", 0), 734);
+        EXPECT_EQ(notify_ui_with_message("交易登录密码修改失败：错误码 45").size(), 1u);
+    }
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, PasswordUpdateUnmatchedResponsesAreIgnored) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string raw_before = config_file_raw();
+    drain_frames();
+    const std::size_t rtn_config_before = count_frames(DZ_FRAME_TD_RTN_CONFIG);
+
+    // 直接注入未知 nRequestID 的 U/A OnRsp：未命中在途表，应只记 WARN。
+    {
+        test::FakeCallback unknown_user;
+        unknown_user.kind = test::FakeCallbackKind::kRspUserPasswordUpdate;
+        unknown_user.request_id = 987654;
+        unknown_user.is_last = true;
+        unknown_user.rsp_info = CThostFtdcRspInfoField{};
+        unknown_user.user_password_update = CThostFtdcUserPasswordUpdateField{};
+        backend().inject_callback(unknown_user);
+
+        test::FakeCallback unknown_trade;
+        unknown_trade.kind = test::FakeCallbackKind::kRspTradingAccountPasswordUpdate;
+        unknown_trade.request_id = 987655;
+        unknown_trade.is_last = true;
+        unknown_trade.rsp_info = CThostFtdcRspInfoField{};
+        unknown_trade.trading_account_password_update =
+            CThostFtdcTradingAccountPasswordUpdateField{};
+        backend().inject_callback(unknown_trade);
+    }
+    // 哨兵：合法 U 请求被拒并产生唯一一条 RSP + 失败通知（保证前面的未知回调已处理）。
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
+                        test::FakeStep::reject(50, "sentinel reject"));
+    ASSERT_TRUE(
+        write_password_update_req(make_password_req("U", "secret", "SentinelRejectNew", 740)));
+    ASSERT_TRUE(pump_until([this] {
+        return password_update_rsp_frames().size() == 1 &&
+               !notify_ui_with_message("sentinel reject").empty();
+    }));
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u) << "unmatched OnRsp must not write RSP";
+    EXPECT_EQ(rsps[0].value("request_id", 0), 740);
+    EXPECT_EQ(rsps[0].value("error_id", -1), 50);
+    const auto failures = notify_ui_with_message("修改失败");
+    ASSERT_EQ(failures.size(), 1u) << "unmatched OnRsp must not emit NOTIFY_UI";
+    EXPECT_EQ(failures[0].value("message", std::string()),
+              "交易账户 acc1 交易登录密码修改失败：sentinel reject");
+    EXPECT_EQ(configured_password(), "secret");
+    EXPECT_EQ(config_file_raw(), raw_before);
+    EXPECT_EQ(count_frames(DZ_FRAME_TD_RTN_CONFIG), rtn_config_before);
     shutdown_via_frame_and_join();
 }
 

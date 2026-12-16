@@ -22,6 +22,7 @@
 #include "td_order_row_writer.h"
 
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/td_account_ops.h>
 #include <dztrader/platform/td_batch_cancel.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/struct.h>
@@ -102,6 +103,22 @@ protected:
         header->frame_type = type;
         std::memcpy(frame + sizeof(DzFrameHeader), &payload, sizeof(Payload));
         router.dispatch(shm::FrameView(frame));
+    }
+
+    /// 构造一帧 JSON ext（无 instance_id）交给 router 分发：与 `platform::write_ext_json`
+    /// 的布局一致（DzFrameHeader + DzExtFrameHeader + JSON payload）。
+    template <typename Payload>
+    static void feed_ext_json_frame(FrameRouter& router, DzFrameType type, const Payload& payload) {
+        const std::string json = nlohmann::json(payload).dump();
+        const std::size_t ext_header_size = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+        std::vector<std::byte> frame(ext_header_size + json.size());
+        auto* header = reinterpret_cast<DzFrameHeader*>(frame.data());
+        header->frame_size = static_cast<uint32_t>(frame.size());
+        header->frame_type = type;
+        auto* ext = reinterpret_cast<DzExtFrameHeader*>(frame.data() + sizeof(DzFrameHeader));
+        ext->data_size = static_cast<uint32_t>(json.size());
+        std::memcpy(frame.data() + ext_header_size, json.data(), json.size());
+        router.dispatch(shm::FrameView(frame.data()));
     }
 
     static int32_t day_epoch(int year, int month, int day) {
@@ -1183,6 +1200,93 @@ TEST_F(TdDomainServiceTest, BatchCancelReqFrameIsIgnoredByDomainService) {
     EXPECT_FALSE(settled) << "the REQ frame must not settle anything";
     EXPECT_EQ(service_->batch_cancel_service().pending_count(), before)
         << "the REQ frame must not touch the pending table";
+}
+
+// ============================================================================
+// 改密 RSP 的帧路由与 WS 转发（#931 / 契约 td-account-ops / rest §2.9.18）
+//
+// 为什么需要这类用例：controller 级用例只经过 REST 写入侧，若 `register_json` 的
+// `has_instance_id` 传错、帧类型没注册或广播了错误的事件名，前端将永远收不到改密结果
+// （10 秒后只显示「结果未确认」）而其余用例照绿。这条用真 JSON ext 帧走一遍
+// 「构造帧 → dispatch → 解码 → 广播」。
+// ============================================================================
+
+TEST_F(TdDomainServiceTest, PasswordUpdateRspFrameIsForwardedAsWsBroadcast) {
+    // 在线集合里只有 ACC2；RSP 的 account_id 是 ACC1（不在线）——改密结果是帧转发而非
+    // 镜像域，**不做在线账户过滤**，离线账户的结果也必须送达发起改密的前端。
+    ready("ACC2", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzPasswordUpdateRsp rsp;
+    rsp.account_id = "ACC1";
+    rsp.password_type = "A";
+    rsp.error_id = 3;
+    rsp.error_msg = "ctp rejected";
+    rsp.time = 0;
+    rsp.request_id = 42;
+
+    feed_ext_json_frame(router_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rsp);
+
+    ASSERT_EQ(ws_.messages.size(), 1U);
+    const auto& msg = ws_.messages[0];
+    EXPECT_EQ(msg.type, "td_password_update_rsp");
+    EXPECT_EQ(msg.instance_id, "");
+    // payload = PasswordUpdateRsp 原对象（六字段，无密码键）。
+    EXPECT_EQ(msg.data, nlohmann::json(rsp));
+    EXPECT_EQ(msg.data.at("account_id"), "ACC1");
+    EXPECT_EQ(msg.data.at("password_type"), "A");
+    EXPECT_EQ(msg.data.at("error_id"), 3);
+    EXPECT_EQ(msg.data.at("error_msg"), "ctp rejected");
+    EXPECT_EQ(msg.data.at("time"), 0);
+    EXPECT_EQ(msg.data.at("request_id"), 42);
+    EXPECT_EQ(msg.data.size(), 6U);
+    EXPECT_FALSE(msg.data.contains("old_password"));
+    EXPECT_FALSE(msg.data.contains("new_password"));
+
+    // 不进 td_recent、不触发 data_changed、不改变在线集合。
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, PasswordUpdateReqFrameIsIgnoredByDomainService) {
+    // REQ 帧是 dzweb **发出**的，域服务只消费 RSP；误注册 REQ 会让自己写的请求触发广播。
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzPasswordUpdateReq req;
+    req.account_id = "ACC1";
+    req.password_type = "U";
+    req.old_password = "old-secret-value";
+    req.new_password = "new-secret-value";
+    req.currency_id = "";
+    req.request_id = 7;
+
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req));
+
+    EXPECT_TRUE(ws_.messages.empty());
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, AllocateRequestIdReturnsPositiveIncreasingValues) {
+    // dzweb 侧唯一分配点：返回 1..INT32_MAX 的正整数，单调递增，绝不返回 0。
+    int32_t previous = 0;
+    for (int i = 0; i < 8; ++i) {
+        const int32_t id = service_->allocate_request_id();
+        EXPECT_GT(id, 0);
+        EXPECT_GT(id, previous);
+        previous = id;
+    }
+    // 与 BatchCancelService 的分配器互不干扰：跨帧类型不共享命名空间（各自从 1 起即可
+    // 与对方重号，因为 RSP 类型不同）。
+    const int64_t batch_id = service_->batch_cancel_service().allocate_request_id();
+    EXPECT_GT(batch_id, 0);
 }
 
 }  // namespace

@@ -82,10 +82,26 @@ struct FakeTradingAccountQueryRequest {
     std::int64_t clock_ms = 0;
 };
 
+/// 一条被假 CTP API 记录的登录密码修改请求（#931）。
+struct FakeUserPasswordUpdateRequest {
+    CThostFtdcUserPasswordUpdateField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
+/// 一条被假 CTP API 记录的资金密码修改请求（#931）。
+struct FakeTradingAccountPasswordUpdateRequest {
+    CThostFtdcTradingAccountPasswordUpdateField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
 /// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道 + 报单录入/撤单；
-/// #909 / #910）。
+/// #909 / #910；#931 追加修改登录/资金密码）。
 /// 每种请求的发送返回码沿用既有配置：登录/查询用各自的 `*_return_code[s]`；报单录入用
-/// `order_insert_return_code[s]`；撤单用 `cancel_return_code[s]`（FIFO 队列优先、标量回落）。
+/// `order_insert_return_code[s]`；撤单用 `cancel_return_code[s]`；改密用
+/// `user_password_update_return_code[s]` / `trading_account_password_update_return_code[s]`
+/// （FIFO 队列优先、标量回落）。
 enum class FakeRequestKind : std::uint8_t {
     kAuthenticate,
     kUserLogin,
@@ -96,6 +112,8 @@ enum class FakeRequestKind : std::uint8_t {
     kQrySettlementInfo,
     kOrderInsert,
     kOrderAction,
+    kUserPasswordUpdate,
+    kTradingAccountPasswordUpdate,
 };
 
 /// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
@@ -174,6 +192,8 @@ enum class FakeCallbackKind : std::uint8_t {
     kErrRtnOrderAction,
     kRtnOrder,
     kRtnTrade,
+    kRspUserPasswordUpdate,
+    kRspTradingAccountPasswordUpdate,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -198,6 +218,9 @@ struct FakeCallback {
     std::optional<CThostFtdcOrderActionField> order_action;
     std::optional<CThostFtdcOrderField> rtn_order;
     std::optional<CThostFtdcTradeField> rtn_trade;
+    /// #931：密码修改响应的回显字段（happy path 回显请求字段；reject 无回显）。
+    std::optional<CThostFtdcUserPasswordUpdateField> user_password_update;
+    std::optional<CThostFtdcTradingAccountPasswordUpdateField> trading_account_password_update;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -278,6 +301,8 @@ public:
     std::vector<FakeSettlementConfirmRequest> settlement_confirm_requests;
     std::vector<FakeSettlementInfoQueryRequest> settlement_info_query_requests;
     std::vector<FakeTradingAccountQueryRequest> trading_account_query_requests;
+    std::vector<FakeUserPasswordUpdateRequest> user_password_update_requests;
+    std::vector<FakeTradingAccountPasswordUpdateRequest> trading_account_password_update_requests;
 
     // === 同步返回码配置 ===
     int cancel_return_code = 0;           ///< ReqOrderAction 返回码配置（默认 0）
@@ -302,6 +327,11 @@ public:
     bool settlement_info_query_throw = false;
     int trading_account_query_return_code = 0;  ///< ReqQryTradingAccount 返回码配置（默认 0）
     std::deque<int> trading_account_query_return_codes;
+    int user_password_update_return_code = 0;  ///< ReqUserPasswordUpdate 返回码配置（默认 0）
+    std::deque<int> user_password_update_return_codes;
+    int trading_account_password_update_return_code =
+        0;  ///< ReqTradingAccountPasswordUpdate 返回码
+    std::deque<int> trading_account_password_update_return_codes;
 
     // === 控制面记录 ===
     bool init_called = false;                       ///< Init() 是否被调用

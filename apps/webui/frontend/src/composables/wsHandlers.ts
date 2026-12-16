@@ -5,6 +5,7 @@ import { registerHandler } from './wsClient'
 import { LOG_TAIL_SEND_FAILURES_TEXT, SELF_LOG_TAIL_DISABLED_TEXT } from './logTailNotice'
 import { clearByPrefix } from './marketSourcePending'
 import { notifyOrderTicketReport } from './useOrderTicket'
+import { notifyTdPasswordUpdate } from './tdPasswordUpdate'
 import { useUserManagementStore } from '@/stores/userManagement'
 import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
@@ -127,6 +128,12 @@ registerHandler('td_rtn_status', (payload, instanceId) => {
   // 细状态是登录态/交易日/登录时间/进度的唯一来源之一（进度以契约 progress 为唯一入口），
   // 不从 td_rtn_config 推导（契约 rest §4 前端义务）。
   useTdAccountsStore().applyTdStatus(instanceId, payload)
+})
+
+registerHandler('td_password_update_rsp', (payload) => {
+  // 契约 webui-ws §2.2 / §5 第 21 条：改密响应单次定音帧（帧转发非镜像域，不写 store 镜像）。
+  // 只有弹窗按 `account_id + request_id` 认领自己的结果；`notify_ui` 永不作 pending 清除信号。
+  notifyTdPasswordUpdate(payload)
 })
 
 registerHandler('log_line', (payload) => {

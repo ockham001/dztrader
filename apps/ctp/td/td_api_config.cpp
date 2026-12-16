@@ -123,6 +123,58 @@ void TdApi::refit_trading_rules() {
     }
 }
 
+void TdApi::sync_account_password(const std::string& account_id, const std::string& new_password) {
+    // #931 / 契约 td-account-ops「修改密码」：U 改密成功后同步进程配置（集中校验 →
+    // 原子落盘 → 替换内存）。这不是配置变更事件：不 report_config / 不广播 RTN_TD_CONFIG、
+    // 不拍平三层规则、不重推账户状态。
+    TdConfig candidate = config_;
+    AccountConfig* target = nullptr;
+    for (auto& account : candidate.accounts) {
+        if (account.account_id == account_id) {
+            target = &account;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        SPDLOG_WARN("td account password sync skipped | reason=account_not_found account={}",
+                    account_id);
+        return;
+    }
+    target->ext.password = new_password;
+
+    bool persisted = false;
+    if (const auto validation_error = validate(candidate); validation_error.has_value()) {
+        SPDLOG_ERROR("td account password config validate failed | account={} error=\"{}\"",
+                     account_id, *validation_error);
+    } else {
+        try {
+            candidate.save(config_path_);
+            config_ = std::move(candidate);
+            persisted = true;
+            SPDLOG_INFO("td account password config synced | account={} path={}", account_id,
+                        config_path_.string());
+        } catch (const std::exception& e) {
+            SPDLOG_ERROR("td account password config save failed | account={} path={} error=\"{}\"",
+                         account_id, config_path_.string(), e.what());
+        }
+    }
+    if (persisted) {
+        return;
+    }
+    // 落盘/校验失败：进程内配置仍保留新密码（本进程登出重登读取新值，避免回到旧密码），
+    // 磁盘保持旧值；改密结果仍为成功（会话已更新），另发一条 ERROR 通知让用户手工同步。
+    for (auto& account : config_.accounts) {
+        if (account.account_id == account_id) {
+            account.ext.password = new_password;
+            break;
+        }
+    }
+    const AccountConfig* refreshed = find_account_in(config_, account_id);
+    const std::string display = account_display_name(
+        account_id, refreshed != nullptr ? refreshed->account_name : std::string());
+    notify_ui_.error(password_config_save_failed_message(display), /*popup=*/false, account_id);
+}
+
 void TdApi::apply_config_change(const TdConfigOpReq& req) {
     SPDLOG_DEBUG("td config change received | op={}", magic_enum::enum_name(req.op));
 

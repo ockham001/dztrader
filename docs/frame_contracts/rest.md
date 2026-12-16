@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；交易账户改密（§2.9.18）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -909,6 +909,47 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 ---
 
+#### 2.9.18 交易账户改密
+
+写端点（**仅 admin**）：请求交易网关修改交易登录密码（`password_type="U"`）或资金密码（`password_type="A"`）→ 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。响应只表示已写入事件通道；柜台结果经 WS `td_password_update_rsp` 异步到达（契约 webui-ws §2.2 / §5 第 21 条），并由 td 另发一条 `NOTIFY_UI` 进消息中心（契约 notify-ui）。
+
+`POST /api/td/accounts/{account_id}/password`
+
+请求体 JSON 对象：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `password_type` | string | 是 | `"U"`=交易登录密码，`"A"`=资金密码；其它值 400 |
+| `old_password` | string | 是 | 旧密码；非空且 ≤ 40 字节（CTP `TThostFtdcPasswordType[41]`）；敏感 |
+| `new_password` | string | 是 | 新密码；非空且 ≤ 40 字节；敏感；**不套用 WebUI 用户口令的 12 位最小长度策略** |
+| `currency_id` | string | 条件 | `password_type="A"` 时必填、非空且 ≤ 3 字节（CTP `TThostFtdcCurrencyIDType[4]`）；`"U"` 时忽略（不校验；帧内 `currency_id` 为空串） |
+
+- 请求体必须为 JSON 对象；非法 JSON / 非对象 / 字段缺失、类型不符、空串、超长、非法 `password_type`、`"A"` 缺 `currency_id` → 400 `{"error":"bad request"}`（**不带 `code`**）；未知字段忽略。密码值不得出现在日志、响应体或错误文案中。
+- `currency_id` 默认值由前端表单预填 `CNY` 并可编辑；服务端与 td 不写账户币种配置、不持有账户币种（ADR 0065）。
+
+**预检顺序**（失败不写帧）：
+
+1. 仅 admin：非 admin → 403 `{"error":"admin required","code":"admin_required"}`。
+2. 请求体校验（上面）：非法 → 400 `{"error":"bad request"}`（不带 `code`）。
+3. 装配：`td domain` 未装配 → 503 `{"error":"td domain unavailable"}`（不带 `code`）。
+4. **账户在线守卫**（与 §2.9.11–§2.9.13 同一实现，契约 `td_session_guard.h`）：注册表降级 → 503 `{"error":"account registry unavailable"}`；账户未登记 → 404 `{"error":"account not found","code":"account_not_found"}`；目标网关非 Running → 409 `{"error":"td gateway not running","code":"gateway_not_running"}`；账户不在线（非 Ready）→ 409 `{"error":"account offline","code":"account_offline"}`；写通道不可用 → 503 `{"error":"shm writer not available"}`。**暂停交易（`trading_paused`）不阻止改密**（暂停只拦报单，不改变在线守卫判定）。
+5. 分配正整数 `request_id`（dzweb 进程内唯一，返回调用方并写入帧）→ 写帧；写帧失败 → 503 `{"error":"shm write failed"}`（不带 `code`）。
+
+**响应**：
+
+- 成功：200 `{"ok":true,"request_id":<正整数>}`——只表示已写入事件通道，不等待柜台结果、不读数据库、不读配置镜像。HTTP 失败响应（400/403/404/409/503）保证未写帧。
+- 结果由 WS `td_password_update_rsp`（payload = `PasswordUpdateRsp`，含同一 `request_id`）表达：`error_id==0` 成功、非 0 失败；`error_msg` 非空时优先展示，缺失时前端用带错误码的中文兜底。10 秒未收到结果只显示「结果未确认」且**不自动重试**；请求超时按「结果不明」处理，不得断言失败或自动重试（§1 客户端超时规则）。
+
+**约束**：
+
+- `password_type="A"` 不改账户配置、不改登录凭据、不影响登录会话；请求必须带 `currency_id` 并传 CTP `CurrencyID`。
+- `password_type="U"` 成功后 td 同步当前会话内存密码与账户配置 `ext.password` 并原子落盘、**当前会话保持在线**、不广播 `RTN_TD_CONFIG`（契约 td-config §2.5）；落盘失败时保留会话与进程内新密码、磁盘保持旧值，另发消息中心错误通知，改密结果本身不改为失败。
+- 每次改密结果（成功/失败，含 td 本地失败）由 td 发一条 `NOTIFY_UI`（带 `account_id`、`popup=false`）进消息中心；不新增 toast 白名单。
+- 密码值只在 SHM 帧内明文传输（契约 td-account-ops 安全约束）；HTTP 响应、日志、WS 消息、通知与本地存储不得出现密码明文；前端密码字段不回显、不保存。
+- 真实柜台改密与断线重连行为属 #930 的 `⏳` 真机验证项，不由单元测试/假 CTP 测试证明。
+
+---
+
 ### 2.10 交易接口进程
 
 交易接口（td 网关，`dztd_*`）是交易账户页的一级对象：进程可**零账户**存在并运行，账户是接口内部配置项（§2.9.7）；接口生命周期由页面显式管理（ADR 0053），与行情源页同构——添加即动态注册 + 启动，不提供持久的「停止但保留」，删除 = 停止 + 移除进程配置条目。接口**未运行时**的「启动进程」入口用于崩溃恢复（与行情源同款）。
@@ -1511,6 +1552,8 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - 提交只在预览之后开放；提交成功后前端回到数据浏览页 `/data`，本次批次的最终四计数（连同批次级跳过统计）以**常驻行内文本**展示（不弹 toast，ADR 0080 决策 4；明细见消息中心通知）。取消 / 失败的原因留在向导页面上可回看。**结果未确认**（504 / 500 commit_unconfirmed、500 discard_failed）时文案只说「结果未确认，请刷新批次状态」，**不得**声称成功、不得自动重试；409 batch_busy 时按 poll_after_ms 继续轮询，**不得**连续重发写请求。
   - 409 preview_stale 必须重新拉预览并经用户确认后再提交，不得静默重试提交；确定失败（commit_rolled_back 等）后批次回到 ready，可重新拉预览再提交。
   - 提交 / 取消成功后前端自行刷新数据浏览器当前查询；本组端点不广播 `data_changed`（同 §2.11 删除例外）。
+- **交易账户页行操作「更多」菜单**（#931；契约 rest §2.9.18）：交易账户行操作列提供共享「更多」触发器（`aria-haspopup="menu"` / `aria-expanded`；菜单 `role=menu`、项 `role=menuitem`；键盘可操作、Esc/点击外部关闭、关闭后焦点归还触发器）。菜单项按权限/在线状态禁用并给可读原因（仅 admin；目标网关 Running、账户 Ready；暂停交易不阻止改密）；既有行操作入口保留。
+- **改密弹窗**（§2.9.18）：从「更多」菜单「修改密码」打开；顶部切换「交易登录密码 / 资金密码」；字段 = 旧密码、新密码、确认新密码（`type=password`、合适 `autocomplete`、label 配对）与资金密码场景的币种（默认 `CNY` 可编辑）；**不套用 WebUI 用户口令的 12 位最小长度策略**，仅基本校验（非空、两次一致等）；提交前二次确认并展示影响提示（交易登录密码成功 → 当前会话保持在线，下次登录/重连使用新密码；资金密码成功 → 不影响登录会话，影响后续出入金验证）；提交中禁用；成功清空敏感字段并展示常驻结果；失败优先展示 `error_msg`，空时用带错误码的中文兜底；10 秒未确认只显示「未确认」、**不自动重试**；按 `request_id` 关联 `td_password_update_rsp`（`request_id=0` 或未匹配到当前请求不修改 pending/终态；重复/迟到幂等）；`notify_ui` 永不作 pending 清除信号；密码字段永不保存、不回显、不进日志/通知/WS/REST/本地存储。
 - **日志页与系统设置「日志」页签**（§2.5）：日志页只负责浏览（文件列表 + 查看 / 分析）；日志级别控制与逐进程 Flush 在系统设置页的「日志」页签（#847）。级别是**进程级全局设置**（`targets` 为进程名），不是模块 / logger 级——界面须如实写明生效范围是进程，且运行时改级别影响不到进程内某些转发用的日志通道；写操作（改级别 / Flush）仅管理员可用，非管理员须看到只读态并说明原因（不得隐藏该页签）；不提供批量选择 / 批量下发。
   - **窄屏筛选形态**（<768，#853）：四个筛选条件（文件 logger / 日期、内容级别 / 关键字）收成一个带「已生效条件数」徽标的「筛选」按钮，点开在面板内修改；收起后以 chips **一行**显示已生效条件，每个 chip 可单独移除；桌面（≥768）形态不变。两处判定必须同宽：布局重排走 CSS `@media`、行为分支走 `useBreakpoint` 的 md=768，不新增断点。
   - **空列表口径**（#853）：列表为空时必须能区分「筛选过窄」与「本来就没有数据」——文件列表空态按 logger / 日期是否生效区分；日志行空态按内容筛选是否生效 + 该文件是否真的为空（文件大小 / 同一文件的未筛选统计）区分。不得把筛空说成无数据，也不得把空文件说成筛选所致。

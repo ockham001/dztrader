@@ -186,6 +186,18 @@
 
 > 上例读法：`IF2606` 的有效规则 = 合约层金额上限 + 品种 `IF` 的顺序表（`IF` 没配的阈值继承全局 `max_order_volume=100`）；`rb2701` = 全局顺序表 + 品种 `rb` 的手数上限 50。
 
+### 2.5 登录密码内部回写（ADR 0086）
+
+交易登录密码改密成功（`DZ_FRAME_TD_PASSWORD_UPDATE_REQ` 且 `password_type="U"`；td 收到 `OnRspUserPasswordUpdate` 且 `ErrorID==0`，契约 td-account-ops）时，td 在本进程内同步登录凭据与配置（**不属于外部配置 op**，不经 `DZ_FRAME_TD_REQ_MODIFY_CONFIG`）：
+
+- **会话内存先更新**：立即把当前会话内存中的登录密码更新为新值；当前会话保持在线、不主动断开、不触发强制登出；该会话后续的断线重连、同进程内登出的再次登录，`ReqUserLogin` 都使用新密码。
+- **内部回写配置**：以候选配置（复制当前 `TdConfig`，仅把目标账户 `ext.password` 置为新密码）→ 集中校验 `validate` → 原子落盘（`TdConfig::save`）→ 内存生效（`config_ = 候选`）的既有配置提交纪律执行；**不经过外部 `UpdateAccount` 的 Idle 状态保护**（账户在线时同样可回写），不受 `requires_idle` 约束，不改其它字段、不触发规则拍平/状态重推。
+- **不广播 `RTN_TD_CONFIG`**：无论内部回写成功或失败，都不调用配置上报、不写 `RTN_TD_CONFIG`（也不在失败时回推旧配置）；密码在回报中恒为 `"****"`，推送无用且会清掉其它配置写操作的 pending。
+- **落盘失败**：保留当前会话内存新密码，并让进程内 `config_` 中该账户的 `ext.password` 保持新值（避免本进程内登出后重登读旧配置）；**磁盘文件保持旧值**；td 发一条 `NOTIFY_UI` 错误通知（带 `account_id`、`popup=false`，只进消息中心）提示「登录密码已修改但本地配置未保存，请手工更新配置再重启」；改密结果本身不因落盘失败改判为失败。外部 `UpdateAccount` 的 Idle 保护与总则 §8 四件套回滚语义不变。
+- **资金密码（`password_type="A"`）**：不触发本回写——不改账户配置、不改登录凭据、不影响登录会话、不写文件。
+- **与配置镜像的关系**：`td_config` 镜像与 `td_rtn_config` 只由配置 op / 全量快照产生，本内部回写不更新镜像、不产生 `td_rtn_config`；镜像中的 `ext.password` 仍为脱敏占位 `"****"`。若之后发生成功的普通配置 op，本次内存中的新密码会随该次全量保存落盘。前端不得把 `td_rtn_config` 当作改密结果信号（改密结果只认 `td_password_update_rsp`）。
+- **已知边界**：改密成功响应尚未到达前柜台断开时，本进程仍使用旧密码重连并可能停在既有登录失败态（ADR 0086 决策 5）；不做猜测性写入，由人工按失败提示处理。
+
 ---
 
 ## 3. DZ_FRAME_TD_REQ_MODIFY_CONFIG
@@ -290,6 +302,7 @@ payload 为 2.4 结构的安全 JSON（每个账户 `ext.password` → `"****"`�
 - 前端：配置页按 `interface_type`（从 `instance_id` 派生）选择账户表单字段；保存后以 `RTN_TD_CONFIG` 清除 pending 并整体覆盖本地镜像；不得展示明文密码；未知字段忽略（总则 §8）。
 - 账户配置页的账户列表以注册表（经 REST 读端点返回的账户全集）为视角，而不是单网关的配置镜像——同一页面要同时展示多个交易网关的账户（契约 td-config §5 的跨网关唯一性）。
 - 前端展示 `account_name`（留空回落 `account_id`），解析层在契约 rest §2.9.9 / webui-ws §5 定义；`account_name` 只在展示与表单出现，不用于任何路由或过滤。
+- **改密内部回写（§2.5）不更新镜像**：`td_rtn_config` 不承载改密结果；前端改密弹窗只按 `td_password_update_rsp`（`request_id` 关联）清 pending/展示结果，不因配置镜像更新改变改密态；密码字段不回显、不保存。
 
 ---
 
