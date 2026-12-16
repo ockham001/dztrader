@@ -58,10 +58,11 @@
 ## 2. 门禁（全绿才算完）
 
 ```bash
-./scripts/gate.sh build --config release
-./scripts/gate.sh test --config release
-./scripts/gate.sh preflight
+./scripts/gate.sh closing  # 代码票整轮收尾（build → test → preflight，首败即停）
+# 纯文档/脚本票仍：./scripts/gate.sh preflight --c-only
 ```
+
+**`closing` 只用于代码票的最终 HEAD**：依次整轮 build → test → preflight，首败即停并原样返回该失败命令的真实退出码；每步各写一份 `<cmd>-<ts8>-<ts6>-<pid>.log` 与分命令槽（verdict 行沿用 `gate: OK/FAILED <cmd>`）。它不接受 `--target` / `--test-name` / `--only` / `--from` / `--config` 等参数（传了 exit 2 并提示用对应分命令），只接受 `--tail N`（透传给三步）；首败后未跑步骤按当前 HEAD/tree 写 `rc=1`，使 `gate_status.py check` 在该 HEAD 拒绝（不是只警告）。内循环仍用分命令的局部参数（`build --target` / `test --test-name` / `preflight --only`）且不落槽。
 
 `gate.sh` 是 agent 侧的统一入口：同一 build tree 用 `flock` 串行（并行子代理不会互相踩 ninja）、自动导出 ccache 环境、输出落 `.cache/gate/`、返回**真实退出码**。人工可直接跑 `build.sh` / `test.sh` / `preflight.sh` 等价命令。**要短输出用 `./scripts/gate.sh build|test|preflight --tail N`**（成功留 N 行、失败留 max(N,30) 行）。给门禁命令接 `| tail` / `| head` 只会丢退出码（#75 的 wait-ci 超时、#81 的 ninja 失败曾因此被记成假绿），但 `gate.sh` 的 verdict 行固定打在输出**末尾**、结果同时原子写入分命令槽 `.cache/gate/last-status-<cmd>`（`build` / `test` / `preflight` / `ledger`，`#316 AC2`；兼容视图 `last-status` = 最近一次任意门禁），所以**结论仍可见**：判绿看 `gate: OK` 行或对应槽位，不要只看 shell 退出码（#249–#251 实测 83 次接管道、0 次假绿）。输出长度来自失败摘录 max(N,30)，与是否接管道无关——**不要**靠调小 `--tail` 默认值解决长度问题。**`wait-ci.sh` 例外**：它本就静默、退出码就是 CI 结论、没有 verdict 行兜底，别接管道。
 
@@ -98,7 +99,7 @@
 
 `./scripts/preflight.sh` 的**检查清单只有一个真相源：脚本自身的 `run_step` 行**（`./scripts/preflight.sh --help` 直接打印全部步骤名与数量；#289 AC7——此前 AGENTS / 本文 / development-checklist 三处手抄，`AGENTS.md` 漏了「gtest 发现超时」让 #284 终轮验证判 FAIL，白跑 229s + 作废 150s 机时）。每项检查的细节（为什么需要 / 规则 / `--selftest`）写在各检查脚本的文件头。任一项红就停，**先修红，不叠加新改动**。CI linux job 复用同一脚本的 C 段（`--c-only`）。
 
-> **整轮门禁只在最终 HEAD 跑一次（#711）。** `gate build` + `gate test` + `gate preflight` 是「一件交付物的最终体检」，**不是每轮内循环的一部分**：审查前的整轮会被审查修复提交取代，那部分算力直接作废。2026-12-09 串行六票复盘实测——整轮门禁链 3,423s 里 **1,208s（≈587s 墙钟）被作废**，3/6 票在审查前跑整轮后被修复提交取代（#698 506.8s、#700 492.2s、#697 208.8s）。**这些数字的取证口径与原始日志见 `.cache/retro/mine-a-economy.md` §9**（`.cache/` 是 gitignore 的本机证据目录，故此处只引用结论；数字本身可用各票的 `.cache/gate/` 日志复算）。正确节奏是：**最后一轮审查收敛、所有修复 commit 都已提交之后**，在最终 HEAD 上跑一次整轮。审查冻结期间（§1 第 3 条）只跑 `preflight --only` 快检：
+> **整轮门禁只在最终 HEAD 跑一次（#711）。** `./scripts/gate.sh closing`（build → test → preflight）是「一件交付物的最终体检」，**不是每轮内循环的一部分**：审查前的整轮会被审查修复提交取代，那部分算力直接作废。2026-12-09 串行六票复盘实测——整轮门禁链 3,423s 里 **1,208s（≈587s 墙钟）被作废**，3/6 票在审查前跑整轮后被修复提交取代（#698 506.8s、#700 492.2s、#697 208.8s）。**这些数字的取证口径与原始日志见 `.cache/retro/mine-a-economy.md` §9**（`.cache/` 是 gitignore 的本机证据目录，故此处只引用结论；数字本身可用各票的 `.cache/gate/` 日志复算）。正确节奏是：**最后一轮审查收敛、所有修复 commit 都已提交之后**，在最终 HEAD 上跑一次整轮。审查冻结期间（§1 第 3 条）只跑 `preflight --only` 快检：
 >
 > ```bash
 > ./scripts/gate.sh preflight --tail 8 \
@@ -345,7 +346,7 @@ R6 跳过带 `⏳` 的未勾项——如实标注优于虚假勾选，规则必�
 
 AGENTS §五「本机沙箱」的细节都放在这里（AGENTS 只留指针，避免常驻上下文重复）：
 
-- **等待与门禁**：长命令（门禁 / CI / 子代理）用**后台作业**启动（`run_in_background`），需要结果时 `job_output(wait=true)`；等待期做只读准备，不要 `sleep` 轮询或前台空等（AGENTS §五「等 CI 只允许 wait-ci.sh」）。**CI 只允许用 `./scripts/wait-ci.sh`**（唯一入口，#618）：等待 `--pr <PR#>`——**CI 绿后默认继续等到 PR 真合并**（#633 C3：已 MERGED → 报 `PR #n MERGED`，并补一行 main run 回执 `main run <id> <status>/<conclusion> <url>`——用 merge commit 查一次 main 的 ci.yml run，**只回执、不等待**（#894，#886 的 required check 在 main 上红了 4h15m 才发现）；仍 OPEN 且 armed/CLEAN → 按 `WAIT_CI_MERGE_INTERVAL`（默认 90s）等一轮，未合并则重 arm 一次（`gh pr merge --auto --squash`）再等，最终报 MERGED 或明确「仍未合并 + merge_status」并给手动合并 hint；CLOSED 未合并 → exit 2。**`CI 绿 ≠ 已合并`**，#632 实测 CI 绿后 4min21s 仍未合并、重 arm 后立即合并 —— 这就是本项存在的原因）；只想确认 CI 绿、合并在之后手工处理时加 `--no-await-merge`（或 `WAIT_CI_AWAIT_MERGE=0`）；单次快照 `--status`（0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑，**`--status --pr` 额外打一行 `merge_state=`：OPEN/MERGED/CLOSED + armed + mergeStatus，取代裸 `gh pr view` 轮询**）；**job 级信息 `--status --jobs`**（逐 job 的 name/status/conclusion/耗时/当前 step/失败 step，失败 job 附 `ci-log.sh` 提示）；刚 push 完用 `--new-run`（按 head commit 取 **ci.yml** run，不命中旧 commit、也不误命中 docs/pr-body workflow）。门禁用 `./scripts/gate.sh build|test|preflight|ledger`（短输出用 `--tail N`；管道规则见 §2）；查槽位直接 `cat .cache/gate/last-status-<cmd>`，**不要 `ls .cache/gate/`**（数千历史日志，输出爆量且无信息量）。
+- **等待与门禁**：长命令（门禁 / CI / 子代理）用**后台作业**启动（`run_in_background`），需要结果时 `job_output(wait=true)`；等待期做只读准备，不要 `sleep` 轮询或前台空等（AGENTS §五「等 CI 只允许 wait-ci.sh」）。**CI 只允许用 `./scripts/wait-ci.sh`**（唯一入口，#618）：等待 `--pr <PR#>`——**CI 绿后默认继续等到 PR 真合并**（#633 C3：已 MERGED → 报 `PR #n MERGED`，并补一行 main run 回执 `main run <id> <status>/<conclusion> <url>`——用 merge commit 查一次 main 的 ci.yml run，**只回执、不等待**（#894，#886 的 required check 在 main 上红了 4h15m 才发现）；仍 OPEN 且 armed/CLEAN → 按 `WAIT_CI_MERGE_INTERVAL`（默认 90s）等一轮，未合并则重 arm 一次（`gh pr merge --auto --squash`）再等，最终报 MERGED 或明确「仍未合并 + merge_status」并给手动合并 hint；CLOSED 未合并 → exit 2。**`CI 绿 ≠ 已合并`**，#632 实测 CI 绿后 4min21s 仍未合并、重 arm 后立即合并 —— 这就是本项存在的原因）；只想确认 CI 绿、合并在之后手工处理时加 `--no-await-merge`（或 `WAIT_CI_AWAIT_MERGE=0`）；单次快照 `--status`（0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑，**`--status --pr` 额外打一行 `merge_state=`：OPEN/MERGED/CLOSED + armed + mergeStatus，取代裸 `gh pr view` 轮询**）；**job 级信息 `--status --jobs`**（逐 job 的 name/status/conclusion/耗时/当前 step/失败 step，失败 job 附 `ci-log.sh` 提示）；刚 push 完用 `--new-run`（按 head commit 取 **ci.yml** run，不命中旧 commit、也不误命中 docs/pr-body workflow）。门禁用 `./scripts/gate.sh build|test|preflight|closing|ledger`（短输出用 `--tail N`；管道规则见 §2）；查槽位直接 `cat .cache/gate/last-status-<cmd>`，**不要 `ls .cache/gate/`**（数千历史日志，输出爆量且无信息量）。
   **实测代价（本段是唯一详述处，#480 / #618）**：不看这条的票在 `sleep` 上花掉 **10%–28% 墙钟**（#162 1760s、#163 1985s），遵守的票只有 3s（#165）。反例还包含 `gh run watch` 全量输出与反复 tail 后台日志；**#618 复盘进一步量化**：CI 专题会话 10 turns / 56.4 ks 里手写轮询 **91 条**（`gh api runs/<id>/jobs`、`gh pr checks` + sleep）vs `wait-ci.sh` 12 次，9 个手写循环合计 **109 分钟**——根因就是 wait-ci 缺 job 级快照；现在用 `--status --jobs` 一次拿到，**不要再手写轮询**。子代理完成会自动通知，不需要轮询。
 - **CI 红排障只允许 `./scripts/ci-log.sh <run-id>`**（#618）：它先扫 `last-test-log` artifact——**artifact 证据覆盖到的失败 job 走秒级快路径，未覆盖的 job 才回退**抓 job 日志（覆盖判定按 artifact 名 ↔ job 名，如 `last-test-log-webui` ↔ `Windows (webui)`；artifact 缺失/过小 <1 KB 疑似被后续上传覆盖/无已知模式命中时全部回退）。回退时先打印失败 step 名（jobs API 秒级），再只打印失败用例段（`The following tests FAILED:`）与错误模式命中行，整份日志落 `.cache/ci/` 不进上下文。退出码：`0` 绿 / `1` 找到失败证据 / `2` 参数或环境错误 / `3` **inconclusive（查不到证据，不是成功）**；`--json` 输出 run/job/失败 step/命中行供 agent 消费。**不要** `gh run view --log` / `gh api jobs/logs`（Windows 日志可达 25 MB，且 exit 0 的「no known error pattern」曾是假成功）。
 - **`job_output` 的 `wait` 参数默认 `false`——不显式给就立即返回 `(no new output) [status: running]`，等于轮询**：拿到 job id 后**第一段就写 `wait: true`**，再按下面口径分段等。#764/波 763 实测 110 次 `job_output` 只带 `timeout_ms`、全部瞬时返回，单票白付 ≈15–20 min 模型时间。

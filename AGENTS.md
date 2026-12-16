@@ -51,7 +51,7 @@
 
 绕开脚本直接 `cmake --build --preset ...` 仍被权限 deny：脚本负责构建锁、ccache 环境与 install，直调会绕过锁（两个 ninja 写同一棵树产出不可信结果）。
 
-**agent 侧构建/测试的唯一入口是 `./scripts/gate.sh build|test`**（日志落盘、退出码正确、分命令槽留证）。人类 4 命令工作流（`setup` / `build` / `run-dev` / `clean`）仍以 [README.md](README.md) 为准，其中 `build`/`test` 由 `gate.sh` 统一驱动。**不要 `./scripts/build.sh 2>&1 | tail -N`**——管道把退出码变成 `tail` 的，构建/测试失败会被记成 exit 0 造成假绿（#465 复盘实测：后台 job 显示 `completed, exit code: 0`，输出里却是 `ninja: build stopped: subcommand failed`）。判绿看 `gate: OK` 行或 `.cache/gate/last-status-<cmd>` 槽。
+**agent 侧构建/测试的唯一入口是 `./scripts/gate.sh build|test`**（日志落盘、退出码正确、分命令槽留证）；代码票收尾在最终 HEAD 用 `./scripts/gate.sh closing`（依次整轮 build→test→preflight，首败即停、返回真实退出码），纯文档/脚本票仍 `preflight --c-only`。人类 4 命令工作流（`setup` / `build` / `run-dev` / `clean`）仍以 [README.md](README.md) 为准，其中 `build`/`test` 由 `gate.sh` 统一驱动。**不要 `./scripts/build.sh 2>&1 | tail -N`**——管道把退出码变成 `tail` 的，构建/测试失败会被记成 exit 0 造成假绿（#465 复盘实测：后台 job 显示 `completed, exit code: 0`，输出里却是 `ninja: build stopped: subcommand failed`）。判绿看 `gate: OK` 行或 `.cache/gate/last-status-<cmd>` 槽。
 
 **内循环按改动面选口子，不要每轮全量**（#557 复盘：一张前端票 5 轮门禁白花 ~23 min；#656–#659 复盘：只 #658 一票的 7 次全量构建就白付 ~46 min）：
 
@@ -60,7 +60,7 @@
 - 只验某个 lib 的用例面：`./scripts/gate.sh test --test-name "<regex>"`（本仓 `gate test` 是全量，用例数以 `./scripts/gate.sh test --list` 现取为准；#640–#651 复盘实测：12 票跑了 38 次全量 `gate test`，其中 #646 只是 schema 声明搬迁、#640 只是单函数改名——两票的真实验证面只是三个 ctest 目录，全量每次白付 ~180 s）。
 - 局部检查：`./scripts/gate.sh preflight --only "<step>"`（部分运行**不写**放行槽位，只供内循环；整轮 `preflight` 只在收尾跑）。
 
-内循环之后**收尾仍必须整轮 `gate build` + `gate test` + `gate preflight`**。
+内循环之后**收尾仍必须整轮 `./scripts/gate.sh closing`**。
 
 三条容易漏的附带事实：
 
@@ -216,7 +216,7 @@
   - **收尾只允许 `./scripts/closeout.sh <issue> [--pr-body-file <path>] [--review-axes standards,spec]`**（PR 类票；`[spec]` / `spec:` 母票不以 PR 落地，按 [ticket-closeout](docs/agents/ticket-closeout.md) §6「spec 母票收口」手工收口）：一条命令串行「票级台账(R4/R6) → 合并授权解析 → 工作区/分支/PR 守卫 → 验证标记 → push → PR → arm auto-merge」，任一步失败立即中止并给补救文案；`--dry-run` 只打印动作、`--no-merge` 只到 PR；可重入（已有 PR 复用编号、已 arm 跳过、分支无新 commit 跳过 push）。它内部复用 `push-ticket.sh`（scope + 双轴标记 + md-lock + push）、`pr-create.sh`（标题/正文守卫）、`check_ledger.py --issue`（R4/R6 与授权）。**不要手工串这三步**——`git push` / `gh pr create` / `gh pr merge` 绕过任一道守卫正是 #297 / #495 / #574–#588 的违规成因；closeout 故障时才单独跑组件脚本，并在报告里写明原因。
   - **开票只允许 `./scripts/issue-create.sh`**：`gh issue create` 前校验正文有**非空 `## 拍板记录` + 至少一条 `- [ ]` AC**（与 R4 同口径），缺则拒绝并打印模板；`--label` / `--parent` / `--blocked-by` 原样透传。非实现类 issue（wayfinder 地图 / 票）用显式 `--no-guard` 跳过守卫（见 [issue-tracker](docs/agents/issue-tracker.md)「wayfinder」）。规则口径见 [triage-labels](docs/agents/triage-labels.md)「拍板闭环」。
   - **合并授权只有一种来源**：issue `## 拍板记录` 的 `- **合并授权**：auto|manual`。`auto`（CI 绿 + 双轴审查通过即合并关单）是**默认形态**，closeout 建完 PR 即 `gh pr merge --auto --squash`，GitHub 在 required check 全绿后自动 squash 合并、人不必守着（撤回 `--disable-auto`）；`manual`（「先不合并，PR 留给我审」）与 `--no-merge` 只建 PR、不 arm。仓库已开 `allow_auto_merge`（#617 实测 true）；未开时 closeout 以 exit 3 给可操作错误，不静默降级为人工等待。授权必须**建票时**写进正文——缺 R4 时**开工前问一次**（用户刚发 `/implement #NNN`，在线概率最高）或补写该段，**禁止拖到 PR 创建后再问**（#617 复盘：夜间四票空等 45.7 ks = 74% 墙钟）；开工检查用 `python3 scripts/check_ledger.py --issue <n>`。
-  - **免逐次确认**：把本票 commit push 到符合命名约定的 feature 分支、`-u` 建上游、创建/更新 PR、重跑 CI。前置：本票门禁绿（代码票 `gate build/test`；纯文档票 docs links / `preflight --c-only`）、`check-push-scope` 通过、一轮 review 的修复合并为一次 push。
+  - **免逐次确认**：把本票 commit push 到符合命名约定的 feature 分支、`-u` 建上游、创建/更新 PR、重跑 CI。前置：本票门禁绿（代码票 `gate.sh closing`；纯文档票 docs links / `preflight --c-only`）、`check-push-scope` 通过、一轮 review 的修复合并为一次 push。
   - **分支清理（#633 C5，改前是错的）**：远端分支由仓库设置 **`delete_branch_on_merge=true` 在合并时自动删除**，所以合并后**没有**「删远端分支」这一步要做、也**不要**执行 `git push origin --delete <branch>`——本波 #624/#626 各 1 次该命令被 DSH 沙箱的 CC Safety Net 按 `git.push-delete` **BLOCKED**，纯白耗调用。正确动作只有一条：合并后 `git ls-remote --heads origin <branch>` **复核输出为空**即完成。本地分支用 `git branch -d`（**`-D` 被 `git.branch-force-delete` 硬拦**，squash 合并下 `-d` 又必然报 `not fully merged`，可行路径见 [ticket-closeout](docs/agents/ticket-closeout.md) §7 的 `update-ref` 备份 + 删 head）。
   - **仍需确认**：手工合并 PR 到 main（closeout auto-merge 是预授权形态、不在此列）、删除非本票分支、打 tag（opencode 会话里 `gh pr merge` / tag 为 ask；DSH 等宿主靠本规则人工确认）。
 
