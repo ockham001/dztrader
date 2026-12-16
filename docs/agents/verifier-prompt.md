@@ -225,6 +225,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 第三类 L2：**只读盘点**，不写文件——「这个能力现在散在哪些文件里」「这两份文档哪里漂移了」「这个改动的影响面有多大」「母票收口时逐条核对子票交付」。它最容易失控：没有产出物、没有判据，L2 会靠自由探索把整个仓库读一遍。
 
 本波实测（retro #731）：15 条 recon prompt 里带「禁 `sed -n`」的 **0/15**、带 `contract_slice` 的 **9/15**——母票收口的 3 个一次性只读审计员全在这一类，它们直接造成 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs。
+本波（#924）实测：20 条 L2 prompt 中 4 条一次性只读 helper（recon/evidence）为临场手写、未套本模板，全部缺工具路由块、3 条缺 interim 完整收件人——**一次性只读 helper（recon/evidence）同样属于这一类**，照本块派发，不得因「简单盘点 / 证据梳理」临场手写短 prompt；硬要素清单与「L2 prompt 禁写 AC 条数」见 [orchestration.md](orchestration.md) §4。
 
 ```text
 只读盘点。工作目录 <repo>。产出优先：步骤序齐全即可，不设时长与调用数上限。
@@ -241,7 +242,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；**搜字面串用一条 `git grep -n '<pattern>'` 扫全仓**（不要 grep -rn 全仓——会扫到 build/ 与 .cache/，#253 实测单次 131.8s）；
 - **符号 / 调用方 / 影响面 → `codegraph_explore <符号>`**：一次返回源码 + 调用方 + 影响面，这是盘点的主力工具；仓库无 `.codegraph/` 索引时跳过，改 `git grep -n '<symbol>'`；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--outline` 先看节号）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效，盘点结论会因为一个过期的行号整条作废；
-- **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读分别是 **68,242B / 23,328B**（口径 = 本票开工时的 base commit `0af8ada8`，用 `git show <base>:<path> | wc -c` 重量），按节只要 **1–14KB**。**数字只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（那里有逐节明细与复现命令），此处不抄第二份；引字节数前当场重量，不要引二手值；
+- **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**字节数、量级与逐节明细只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
 
 硬纪律：
