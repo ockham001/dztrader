@@ -1,7 +1,10 @@
 /**
  * @file td_fake_ctp_lib_test.cpp
  * @brief 假 CTP 库最小自检（#906 / ADR 0085 决策 1；#907 扩展报单/查询请求；#908 扩展
- * 握手/结算/资金请求；#909 扩展默认 happy path / 故障注入 / 显式脚本 / 虚拟时钟到期交付）。
+ * 握手/结算/资金请求；#909 扩展默认 happy path / 故障注入 / 显式脚本 / 虚拟时钟到期交付；
+ * #910 扩展报单/撤单回报：FakeRequestKind 纳入报单/撤单、FakeStep::kErrRtn、
+ * `OnRspOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderInsert` / `OnErrRtnOrderAction` /
+ * `OnRtnOrder` / `OnRtnTrade` 回调、`inject_rtn_order` / `inject_rtn_trade`）。
  *
  * 范围：验证链接期假 CTP 库本身的可创建 / 释放、`ReqOrderAction` / `ReqOrderInsert` /
  * `ReqQryInstrument` / `ReqQryInvestorPosition` / `ReqAuthenticate` / `ReqUserLogin` /
@@ -10,7 +13,11 @@
  * 以及控制面调用（RegisterSpi / RegisterFront / Init / reset）的记录语义；#909 起还覆盖
  * 默认 happy path 应答入队与到期交付、payload 配置覆盖、FakeStep 故障注入（拒绝 /
  * OnRspError / 超时 / 迟到 / 断线 / 乱序）、flow script 与按种类步骤优先级、各请求返回码
- * FIFO 队列、显式回调注入与 reset 恢复默认（保留注入时钟）。
+ * FIFO 队列、显式回调注入与 reset 恢复默认（保留注入时钟）；#910 起还覆盖报单/撤单
+ * happy 记录请求且无即时回调、reject 同步拒绝回显最近请求字段、err_rtn 异步错误回报
+ * （撤单请求转换为 `CThostFtdcOrderActionField`）、报单/撤单纳入 flow script 与统一
+ * 返回码/空指针口径、`inject_rtn_order` / `inject_rtn_trade` 的虚拟时钟延迟与同刻入队
+ * 顺序，以及新回调种类经 `inject_callback` 注入与 `reset()` 清空。
  * 撤单与报单校验测试的业务断言分别在 td_cancel_order_test.cpp /
  * td_place_order_validation_test.cpp； 生成 stub 与厂商头的一致性由 `python3
  * scripts/gen_fake_ctp_stubs.py --check` 机械校验——
@@ -43,9 +50,14 @@ const std::vector<FakeRequestKind>& all_request_kinds() {
         FakeRequestKind::kAuthenticate,        FakeRequestKind::kUserLogin,
         FakeRequestKind::kSettlementConfirm,   FakeRequestKind::kQryInstrument,
         FakeRequestKind::kQryInvestorPosition, FakeRequestKind::kQryTradingAccount,
-        FakeRequestKind::kQrySettlementInfo,
+        FakeRequestKind::kQrySettlementInfo,   FakeRequestKind::kOrderInsert,
+        FakeRequestKind::kOrderAction,
     };
     return kinds;
+}
+
+bool is_order_request(FakeRequestKind kind) {
+    return kind == FakeRequestKind::kOrderInsert || kind == FakeRequestKind::kOrderAction;
 }
 
 struct ReturnCodeBinding {
@@ -72,6 +84,10 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
         case FakeRequestKind::kQrySettlementInfo:
             return {&backend.settlement_info_query_return_code,
                     &backend.settlement_info_query_return_codes};
+        case FakeRequestKind::kOrderInsert:
+            return {&backend.order_insert_return_code, &backend.order_insert_return_codes};
+        case FakeRequestKind::kOrderAction:
+            return {&backend.cancel_return_code, &backend.cancel_return_codes};
     }
     return {};
 }
@@ -92,6 +108,10 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspQryTradingAccount;
         case FakeRequestKind::kQrySettlementInfo:
             return FakeCallbackKind::kRspQrySettlementInfo;
+        case FakeRequestKind::kOrderInsert:
+            return FakeCallbackKind::kRspOrderInsert;
+        case FakeRequestKind::kOrderAction:
+            return FakeCallbackKind::kRspOrderAction;
     }
     return FakeCallbackKind::kRspError;
 }
@@ -149,6 +169,40 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             std::strcpy(field.TradingDay, "20261216");
             return api.ReqQrySettlementInfo(&field, request_id);
         }
+        case FakeRequestKind::kOrderInsert: {
+            CThostFtdcInputOrderField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.InvestorID, "acc1");
+            std::strcpy(field.OrderRef, "000000000007");
+            std::strcpy(field.UserID, "user1");
+            std::strcpy(field.ExchangeID, "CFFEX");
+            std::strcpy(field.InstrumentID, "IF2506");
+            field.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+            field.Direction = THOST_FTDC_D_Buy;
+            field.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+            field.LimitPrice = 3900.5;
+            field.VolumeTotalOriginal = 3;
+            field.RequestID = 777;
+            return api.ReqOrderInsert(&field, request_id);
+        }
+        case FakeRequestKind::kOrderAction: {
+            CThostFtdcInputOrderActionField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.InvestorID, "acc1");
+            std::strcpy(field.OrderRef, "000000000007");
+            std::strcpy(field.ExchangeID, "CFFEX");
+            std::strcpy(field.OrderSysID, "    900001");
+            std::strcpy(field.InstrumentID, "IF2506");
+            std::strcpy(field.UserID, "user1");
+            field.OrderActionRef = 7;
+            field.RequestID = 55;
+            field.FrontID = 11;
+            field.SessionID = 1234;
+            field.ActionFlag = THOST_FTDC_AF_Delete;
+            field.LimitPrice = 3900.0;
+            field.VolumeChange = 2;
+            return api.ReqOrderAction(&field, request_id);
+        }
     }
     return -999;
 }
@@ -169,6 +223,10 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqQryTradingAccount(nullptr, request_id);
         case FakeRequestKind::kQrySettlementInfo:
             return api.ReqQrySettlementInfo(nullptr, request_id);
+        case FakeRequestKind::kOrderInsert:
+            return api.ReqOrderInsert(nullptr, request_id);
+        case FakeRequestKind::kOrderAction:
+            return api.ReqOrderAction(nullptr, request_id);
     }
     return -999;
 }
@@ -189,6 +247,10 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.trading_account_query_requests.size();
         case FakeRequestKind::kQrySettlementInfo:
             return backend.settlement_info_query_requests.size();
+        case FakeRequestKind::kOrderInsert:
+            return backend.order_insert_requests.size();
+        case FakeRequestKind::kOrderAction:
+            return backend.cancel_requests.size();
     }
     return 0u;
 }
@@ -209,6 +271,10 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.trading_account_query_requests.back().clock_ms;
         case FakeRequestKind::kQrySettlementInfo:
             return backend.settlement_info_query_requests.back().clock_ms;
+        case FakeRequestKind::kOrderInsert:
+            return backend.order_insert_requests.back().clock_ms;
+        case FakeRequestKind::kOrderAction:
+            return backend.cancel_requests.back().clock_ms;
     }
     return -1;
 }
@@ -520,7 +586,7 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
     backend.set_clock([&now] { return now; });
 
     const std::vector<FakeRequestKind>& kinds = all_request_kinds();
-    ASSERT_EQ(kinds.size(), 7u);
+    ASSERT_EQ(kinds.size(), 9u);
 
     for (std::size_t i = 0; i < kinds.size(); ++i) {
         const FakeRequestKind kind = kinds[i];
@@ -531,6 +597,15 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
         ASSERT_EQ(send_request(api, kind, request_id), 0);
         EXPECT_EQ(request_count(backend, kind), 1u);
         EXPECT_EQ(last_request_clock_ms(backend, kind), requested_at);
+        if (is_order_request(kind)) {
+            // #910：报单录入 / 撤单受理成功（kHappy）不生成任何即时回调。
+            EXPECT_EQ(backend.pending_callback_count(), 0u);
+            EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+            EXPECT_FALSE(backend.take_next_callback(requested_at).has_value());
+            EXPECT_FALSE(
+                backend.take_next_callback(requested_at + kDefaultReplyDelayMs).has_value());
+            continue;
+        }
         EXPECT_GT(backend.pending_callback_count(), 0u);
         ASSERT_TRUE(backend.next_callback_due_ms().has_value());
         EXPECT_EQ(*backend.next_callback_due_ms(), requested_at + kDefaultReplyDelayMs);
@@ -617,6 +692,10 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
                 EXPECT_STREQ(callback.settlement_info->CurrencyID, "CNY");
                 EXPECT_STREQ(callback.settlement_info->BrokerID, "9999");
                 EXPECT_STREQ(callback.settlement_info->InvestorID, "acc1");
+                break;
+            case FakeRequestKind::kOrderInsert:
+            case FakeRequestKind::kOrderAction:
+                ADD_FAILURE() << "order request happy path must not enqueue callbacks";
                 break;
         }
 
@@ -1036,6 +1115,26 @@ TEST(FakeCtpLibTest, PushStepRejectProducesErrorCallbackWithoutDataRows) {
         EXPECT_FALSE(callback.investor_position.has_value());
         EXPECT_FALSE(callback.trading_account.has_value());
         EXPECT_FALSE(callback.settlement_info.has_value());
+        EXPECT_FALSE(callback.order_action.has_value());
+        EXPECT_FALSE(callback.rtn_order.has_value());
+        EXPECT_FALSE(callback.rtn_trade.has_value());
+        if (kind == FakeRequestKind::kOrderInsert) {
+            ASSERT_TRUE(callback.input_order.has_value());
+            EXPECT_STREQ(callback.input_order->InstrumentID, "IF2506");
+            EXPECT_STREQ(callback.input_order->OrderRef, "000000000007");
+            EXPECT_EQ(callback.input_order->VolumeTotalOriginal, 3);
+        } else {
+            EXPECT_FALSE(callback.input_order.has_value());
+        }
+        if (kind == FakeRequestKind::kOrderAction) {
+            ASSERT_TRUE(callback.input_order_action.has_value());
+            EXPECT_STREQ(callback.input_order_action->OrderRef, "000000000007");
+            EXPECT_STREQ(callback.input_order_action->OrderSysID, "    900001");
+            EXPECT_EQ(callback.input_order_action->FrontID, 11);
+            EXPECT_EQ(callback.input_order_action->SessionID, 1234);
+        } else {
+            EXPECT_FALSE(callback.input_order_action.has_value());
+        }
         EXPECT_EQ(backend.pending_callback_count(), 0u);
     }
 }
@@ -1344,30 +1443,40 @@ TEST(FakeCtpLibTest, ReturnCodeQueuesPopFifoThenFallBackToScalar) {
         *binding.scalar = -2;
         *binding.queue = {0, -3};
         const int id_base = 700 + static_cast<int>(i) * 10u;
+        const bool order_request = is_order_request(kind);
 
         now = 10 * static_cast<std::int64_t>(i + 1);
         ASSERT_EQ(send_request(api, kind, id_base + 1), 0);
         EXPECT_EQ(request_count(backend, kind), 1u);
-        EXPECT_EQ(backend.pending_callback_count(), 1u);
+        // 报单录入 / 撤单 happy 不产生即时回调；其它请求仍入队一条应答。
+        EXPECT_EQ(backend.pending_callback_count(), order_request ? 0u : 1u);
         EXPECT_EQ(binding.queue->size(), 1u);
         EXPECT_EQ(binding.queue->front(), -3);
 
         EXPECT_EQ(send_request(api, kind, id_base + 2), -3);
         EXPECT_EQ(request_count(backend, kind), 2u);
-        EXPECT_EQ(backend.pending_callback_count(), 1u);
+        EXPECT_EQ(backend.pending_callback_count(), order_request ? 0u : 1u);
         EXPECT_TRUE(binding.queue->empty());
 
         EXPECT_EQ(send_request(api, kind, id_base + 3), -2);
         EXPECT_EQ(request_count(backend, kind), 3u);
-        EXPECT_EQ(backend.pending_callback_count(), 1u);
+        EXPECT_EQ(backend.pending_callback_count(), order_request ? 0u : 1u);
         EXPECT_TRUE(binding.queue->empty());
 
-        auto callbacks = deliver_due_callbacks(backend);
-        ASSERT_EQ(callbacks.size(), 1u);
-        EXPECT_EQ(callbacks[0].kind, expected_rsp_kind(kind));
-        EXPECT_EQ(callbacks[0].request_id, id_base + 1);
-        EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+        if (order_request) {
+            EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+        } else {
+            auto callbacks = deliver_due_callbacks(backend);
+            ASSERT_EQ(callbacks.size(), 1u);
+            EXPECT_EQ(callbacks[0].kind, expected_rsp_kind(kind));
+            EXPECT_EQ(callbacks[0].request_id, id_base + 1);
+            EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+        }
     }
+
+    // 上面的 9 类循环已覆盖报单/撤单；下面保留两块独立回归形态（先清掉循环产生的记录，
+    // 使既有断言口径不变）。
+    backend.reset();
 
     // 既有报单录入 FIFO 覆盖队列保持。
     backend.order_insert_return_code = -2;
@@ -1779,4 +1888,767 @@ TEST(FakeCtpLibTest, ResetClearsNewStateRestoresDefaultsAndKeepsClock) {
     EXPECT_STREQ(callbacks[3].rsp_user_login->TradingDay, "20261009");
     ASSERT_EQ(backend.user_login_requests.size(), 1u);
     EXPECT_EQ(backend.user_login_requests[0].clock_ms, 5000);
+}
+
+TEST(FakeCtpLibTest, OrderRequestsHappyRecordFieldsAndEnqueueNoCallbacks) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 250;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcInputOrderField order{};
+    std::strcpy(order.BrokerID, "9999");
+    std::strcpy(order.InvestorID, "acc1");
+    std::strcpy(order.InstrumentID, "IF2506");
+    std::strcpy(order.OrderRef, "000000000007");
+    std::strcpy(order.ExchangeID, "CFFEX");
+    std::strcpy(order.UserID, "user1");
+    order.Direction = THOST_FTDC_D_Buy;
+    order.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    order.LimitPrice = 3900.5;
+    order.VolumeTotalOriginal = 3;
+
+    EXPECT_EQ(api.ReqOrderInsert(&order, 11), 0);
+    ASSERT_EQ(backend.order_insert_requests.size(), 1u);
+    EXPECT_EQ(backend.order_insert_requests[0].request_id, 11);
+    EXPECT_EQ(backend.order_insert_requests[0].clock_ms, 250);
+    EXPECT_STREQ(backend.order_insert_requests[0].field.InstrumentID, "IF2506");
+    EXPECT_STREQ(backend.order_insert_requests[0].field.OrderRef, "000000000007");
+    EXPECT_EQ(backend.order_insert_requests[0].field.VolumeTotalOriginal, 3);
+    EXPECT_DOUBLE_EQ(backend.order_insert_requests[0].field.LimitPrice, 3900.5);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+
+    CThostFtdcInputOrderActionField action{};
+    std::strcpy(action.BrokerID, "9999");
+    std::strcpy(action.InvestorID, "acc1");
+    std::strcpy(action.InstrumentID, "IF2506");
+    std::strcpy(action.OrderRef, "000000000007");
+    std::strcpy(action.OrderSysID, "    900001");
+    std::strcpy(action.ExchangeID, "CFFEX");
+    action.OrderActionRef = 7;
+    action.FrontID = 11;
+    action.SessionID = 1234;
+    action.ActionFlag = THOST_FTDC_AF_Delete;
+    action.LimitPrice = 3900.0;
+    action.VolumeChange = 2;
+
+    now = 260;
+    EXPECT_EQ(api.ReqOrderAction(&action, 12), 0);
+    ASSERT_EQ(backend.cancel_requests.size(), 1u);
+    EXPECT_EQ(backend.cancel_requests[0].request_id, 12);
+    EXPECT_EQ(backend.cancel_requests[0].clock_ms, 260);
+    EXPECT_STREQ(backend.cancel_requests[0].field.OrderRef, "000000000007");
+    EXPECT_STREQ(backend.cancel_requests[0].field.OrderSysID, "    900001");
+    EXPECT_EQ(backend.cancel_requests[0].field.FrontID, 11);
+    EXPECT_EQ(backend.cancel_requests[0].field.SessionID, 1234);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+
+    // 返回码 FIFO 优先、标量回落；空指针仍消费返回码但不记录、不消费步骤。
+    backend.order_insert_return_code = -2;
+    backend.order_insert_return_codes = {0, -4};
+    now = 300;
+    EXPECT_EQ(api.ReqOrderInsert(&order, 13), 0);
+    EXPECT_EQ(api.ReqOrderInsert(nullptr, 14), -4);
+    EXPECT_EQ(api.ReqOrderInsert(&order, 15), -2);
+    EXPECT_EQ(api.ReqOrderInsert(nullptr, 16), -2);
+    ASSERT_EQ(backend.order_insert_requests.size(), 3u);
+    EXPECT_EQ(backend.order_insert_requests[1].request_id, 13);
+    EXPECT_EQ(backend.order_insert_requests[1].clock_ms, 300);
+    EXPECT_EQ(backend.order_insert_requests[2].request_id, 15);
+    EXPECT_TRUE(backend.order_insert_return_codes.empty());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    backend.cancel_return_code = -3;
+    backend.cancel_return_codes = {0, -5};
+    EXPECT_EQ(api.ReqOrderAction(&action, 17), 0);
+    EXPECT_EQ(api.ReqOrderAction(nullptr, 18), -5);
+    EXPECT_EQ(api.ReqOrderAction(&action, 19), -3);
+    EXPECT_EQ(api.ReqOrderAction(nullptr, 20), -3);
+    ASSERT_EQ(backend.cancel_requests.size(), 3u);
+    EXPECT_EQ(backend.cancel_requests[1].request_id, 17);
+    EXPECT_EQ(backend.cancel_requests[2].request_id, 19);
+    EXPECT_TRUE(backend.cancel_return_codes.empty());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+TEST(FakeCtpLibTest, OrderRejectEchoesLatestRequestFields) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 500;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcInputOrderField order{};
+    std::strcpy(order.BrokerID, "9999");
+    std::strcpy(order.InvestorID, "acc1");
+    std::strcpy(order.InstrumentID, "IF2506");
+    std::strcpy(order.OrderRef, "000000000001");
+    std::strcpy(order.ExchangeID, "CFFEX");
+    std::strcpy(order.UserID, "user1");
+    order.Direction = THOST_FTDC_D_Buy;
+    order.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    order.LimitPrice = 3900.5;
+    order.VolumeTotalOriginal = 3;
+    order.RequestID = 777;
+
+    // 首笔 happy 只记录请求；第二笔 reject 回显最近一条报单请求字段。
+    ASSERT_EQ(api.ReqOrderInsert(&order, 20), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    std::strcpy(order.OrderRef, "000000000007");
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(30, "insufficient funds"));
+    ASSERT_EQ(api.ReqOrderInsert(&order, 21), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), now + kDefaultReplyDelayMs);
+    EXPECT_FALSE(backend.take_next_callback(now).has_value());
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    const FakeCallback& insert_reject = callbacks[0];
+    EXPECT_EQ(insert_reject.kind, FakeCallbackKind::kRspOrderInsert);
+    EXPECT_EQ(insert_reject.request_id, 21);
+    EXPECT_TRUE(insert_reject.is_last);
+    ASSERT_TRUE(insert_reject.rsp_info.has_value());
+    EXPECT_EQ(insert_reject.rsp_info->ErrorID, 30);
+    EXPECT_STREQ(insert_reject.rsp_info->ErrorMsg, "insufficient funds");
+    ASSERT_TRUE(insert_reject.input_order.has_value());
+    EXPECT_STREQ(insert_reject.input_order->InstrumentID, "IF2506");
+    EXPECT_STREQ(insert_reject.input_order->OrderRef, "000000000007");
+    EXPECT_STREQ(insert_reject.input_order->ExchangeID, "CFFEX");
+    EXPECT_EQ(insert_reject.input_order->Direction, THOST_FTDC_D_Buy);
+    EXPECT_EQ(insert_reject.input_order->CombOffsetFlag[0], THOST_FTDC_OF_Open);
+    EXPECT_EQ(insert_reject.input_order->OrderPriceType, THOST_FTDC_OPT_LimitPrice);
+    EXPECT_DOUBLE_EQ(insert_reject.input_order->LimitPrice, 3900.5);
+    EXPECT_EQ(insert_reject.input_order->VolumeTotalOriginal, 3);
+    EXPECT_EQ(insert_reject.input_order->RequestID, 777);
+    EXPECT_FALSE(insert_reject.input_order_action.has_value());
+    EXPECT_FALSE(insert_reject.order_action.has_value());
+    EXPECT_FALSE(insert_reject.rtn_order.has_value());
+    EXPECT_FALSE(insert_reject.rtn_trade.has_value());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    CThostFtdcInputOrderActionField action{};
+    std::strcpy(action.BrokerID, "9999");
+    std::strcpy(action.InvestorID, "acc1");
+    std::strcpy(action.InstrumentID, "IF2506");
+    std::strcpy(action.OrderRef, "000000000001");
+    std::strcpy(action.ExchangeID, "CFFEX");
+    std::strcpy(action.UserID, "user1");
+    action.OrderActionRef = 1;
+    action.ActionFlag = THOST_FTDC_AF_Delete;
+
+    // 首笔撤单 happy 只记录请求；第二笔 reject 回显最近一条撤单请求字段。
+    ASSERT_EQ(api.ReqOrderAction(&action, 30), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    std::strcpy(action.OrderRef, "000000000007");
+    std::strcpy(action.OrderSysID, "    900001");
+    action.OrderActionRef = 7;
+    action.FrontID = 11;
+    action.SessionID = 1234;
+    action.LimitPrice = 3900.0;
+    action.VolumeChange = 2;
+    now = 2000;
+    backend.push_step(FakeRequestKind::kOrderAction, FakeStep::reject(25, "cancel rejected"));
+    ASSERT_EQ(api.ReqOrderAction(&action, 31), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), now + kDefaultReplyDelayMs);
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    const FakeCallback& action_reject = callbacks[0];
+    EXPECT_EQ(action_reject.kind, FakeCallbackKind::kRspOrderAction);
+    EXPECT_EQ(action_reject.request_id, 31);
+    EXPECT_TRUE(action_reject.is_last);
+    ASSERT_TRUE(action_reject.rsp_info.has_value());
+    EXPECT_EQ(action_reject.rsp_info->ErrorID, 25);
+    EXPECT_STREQ(action_reject.rsp_info->ErrorMsg, "cancel rejected");
+    ASSERT_TRUE(action_reject.input_order_action.has_value());
+    EXPECT_STREQ(action_reject.input_order_action->OrderRef, "000000000007");
+    EXPECT_STREQ(action_reject.input_order_action->OrderSysID, "    900001");
+    EXPECT_STREQ(action_reject.input_order_action->InstrumentID, "IF2506");
+    EXPECT_STREQ(action_reject.input_order_action->ExchangeID, "CFFEX");
+    EXPECT_EQ(action_reject.input_order_action->OrderActionRef, 7);
+    EXPECT_EQ(action_reject.input_order_action->FrontID, 11);
+    EXPECT_EQ(action_reject.input_order_action->SessionID, 1234);
+    EXPECT_EQ(action_reject.input_order_action->ActionFlag, THOST_FTDC_AF_Delete);
+    EXPECT_DOUBLE_EQ(action_reject.input_order_action->LimitPrice, 3900.0);
+    EXPECT_EQ(action_reject.input_order_action->VolumeChange, 2);
+    EXPECT_FALSE(action_reject.input_order.has_value());
+    EXPECT_FALSE(action_reject.order_action.has_value());
+    EXPECT_FALSE(action_reject.rtn_order.has_value());
+    EXPECT_FALSE(action_reject.rtn_trade.has_value());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+TEST(FakeCtpLibTest, ErrRtnOrderInsertAndActionEchoLatestRequestFields) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 1000;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcInputOrderField order{};
+    std::strcpy(order.BrokerID, "9999");
+    std::strcpy(order.InvestorID, "acc1");
+    std::strcpy(order.InstrumentID, "IF2506");
+    std::strcpy(order.OrderRef, "000000000021");
+    std::strcpy(order.ExchangeID, "CFFEX");
+    order.Direction = THOST_FTDC_D_Buy;
+    order.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    order.LimitPrice = 3900.0;
+    order.VolumeTotalOriginal = 2;
+
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::err_rtn(16, "exchange rejected"));
+    ASSERT_EQ(api.ReqOrderInsert(&order, 41), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), now + kDefaultReplyDelayMs);
+    EXPECT_FALSE(backend.take_next_callback(now).has_value());
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    const FakeCallback& insert_err = callbacks[0];
+    EXPECT_EQ(insert_err.kind, FakeCallbackKind::kErrRtnOrderInsert);
+    ASSERT_TRUE(insert_err.rsp_info.has_value());
+    EXPECT_EQ(insert_err.rsp_info->ErrorID, 16);
+    EXPECT_STREQ(insert_err.rsp_info->ErrorMsg, "exchange rejected");
+    ASSERT_TRUE(insert_err.input_order.has_value());
+    EXPECT_STREQ(insert_err.input_order->InstrumentID, "IF2506");
+    EXPECT_STREQ(insert_err.input_order->OrderRef, "000000000021");
+    EXPECT_STREQ(insert_err.input_order->ExchangeID, "CFFEX");
+    EXPECT_EQ(insert_err.input_order->Direction, THOST_FTDC_D_Buy);
+    EXPECT_FALSE(insert_err.input_order_action.has_value());
+    EXPECT_FALSE(insert_err.order_action.has_value());
+    EXPECT_FALSE(insert_err.rtn_order.has_value());
+    EXPECT_FALSE(insert_err.rtn_trade.has_value());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    // 撤单 err_rtn：最近撤单请求转换为 CThostFtdcOrderActionField 并回显 + with_delay。
+    CThostFtdcInputOrderActionField action{};
+    std::strcpy(action.BrokerID, "9999");
+    std::strcpy(action.InvestorID, "acc1");
+    std::strcpy(action.InstrumentID, "IF2506");
+    std::strcpy(action.OrderRef, "000000000007");
+    std::strcpy(action.OrderSysID, "    900001");
+    std::strcpy(action.ExchangeID, "CFFEX");
+    std::strcpy(action.UserID, "user1");
+    action.OrderActionRef = 7;
+    action.RequestID = 55;
+    action.FrontID = 11;
+    action.SessionID = 1234;
+    action.ActionFlag = THOST_FTDC_AF_Delete;
+    action.LimitPrice = 3900.0;
+    action.VolumeChange = 2;
+
+    now = 3000;
+    backend.push_step(FakeRequestKind::kOrderAction,
+                      FakeStep::err_rtn(26, "cancel rejected by exchange")
+                          .with_delay(std::chrono::milliseconds(200)));
+    ASSERT_EQ(api.ReqOrderAction(&action, 42), 0);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), now + 200);
+    EXPECT_FALSE(backend.take_next_callback(now + 199).has_value());
+    callbacks = take_all_due(backend, now + 200);
+    ASSERT_EQ(callbacks.size(), 1u);
+    const FakeCallback& action_err = callbacks[0];
+    EXPECT_EQ(action_err.kind, FakeCallbackKind::kErrRtnOrderAction);
+    ASSERT_TRUE(action_err.rsp_info.has_value());
+    EXPECT_EQ(action_err.rsp_info->ErrorID, 26);
+    EXPECT_STREQ(action_err.rsp_info->ErrorMsg, "cancel rejected by exchange");
+    ASSERT_TRUE(action_err.order_action.has_value());
+    const CThostFtdcOrderActionField& converted = *action_err.order_action;
+    EXPECT_STREQ(converted.BrokerID, "9999");
+    EXPECT_STREQ(converted.InvestorID, "acc1");
+    EXPECT_EQ(converted.OrderActionRef, 7);
+    EXPECT_STREQ(converted.OrderRef, "000000000007");
+    EXPECT_EQ(converted.RequestID, 55);
+    EXPECT_EQ(converted.FrontID, 11);
+    EXPECT_EQ(converted.SessionID, 1234);
+    EXPECT_STREQ(converted.ExchangeID, "CFFEX");
+    EXPECT_STREQ(converted.OrderSysID, "    900001");
+    EXPECT_EQ(converted.ActionFlag, THOST_FTDC_AF_Delete);
+    EXPECT_DOUBLE_EQ(converted.LimitPrice, 3900.0);
+    EXPECT_EQ(converted.VolumeChange, 2);
+    EXPECT_STREQ(converted.UserID, "user1");
+    EXPECT_STREQ(converted.InstrumentID, "IF2506");
+    EXPECT_STREQ(converted.ActionDate, "");
+    EXPECT_STREQ(converted.ActionTime, "");
+    EXPECT_FALSE(action_err.input_order.has_value());
+    EXPECT_FALSE(action_err.input_order_action.has_value());
+    EXPECT_FALSE(action_err.rtn_order.has_value());
+    EXPECT_FALSE(action_err.rtn_trade.has_value());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+TEST(FakeCtpLibTest, ErrRtnFallsBackToRejectForNonOrderKindsAndOrderKindsHonorCommonSteps) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 100;
+    backend.set_clock([&now] { return now; });
+
+    // 对其它 7 类：kErrRtn 防御性回落为 kReject 路径（kRspQryInstrument + rsp_info）。
+    backend.push_step(FakeRequestKind::kQryInstrument, FakeStep::err_rtn(42, "err_rtn fallback"));
+    ASSERT_EQ(send_request(api, FakeRequestKind::kQryInstrument, 51), 0);
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQryInstrument);
+    EXPECT_EQ(callbacks[0].request_id, 51);
+    EXPECT_TRUE(callbacks[0].is_last);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 42);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "err_rtn fallback");
+    EXPECT_FALSE(callbacks[0].instrument.has_value());
+
+    // kRspError：报单/撤单同样生成 OnRspError。
+    for (const FakeRequestKind kind :
+         {FakeRequestKind::kOrderInsert, FakeRequestKind::kOrderAction}) {
+        now += 100;
+        backend.push_step(kind, FakeStep::rsp_error(9, "bad response"));
+        ASSERT_EQ(send_request(api, kind, 52), 0);
+        callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspError);
+        EXPECT_EQ(callbacks[0].request_id, 52);
+        ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+        EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 9);
+        EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "bad response");
+    }
+
+    // kTimeout：报单/撤单不产生回调。
+    for (const FakeRequestKind kind :
+         {FakeRequestKind::kOrderInsert, FakeRequestKind::kOrderAction}) {
+        now += 100;
+        backend.push_step(kind, FakeStep::timeout());
+        ASSERT_EQ(send_request(api, kind, 53), 0);
+        EXPECT_EQ(backend.pending_callback_count(), 0u);
+        EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+    }
+
+    // kDisconnect：报单/撤单生成 kFrontDisconnected。
+    for (const FakeRequestKind kind :
+         {FakeRequestKind::kOrderInsert, FakeRequestKind::kOrderAction}) {
+        now += 100;
+        backend.push_step(kind, FakeStep::disconnect(7));
+        ASSERT_EQ(send_request(api, kind, 54), 0);
+        callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kFrontDisconnected);
+        EXPECT_EQ(callbacks[0].disconnect_reason, 7);
+    }
+}
+
+TEST(FakeCtpLibTest, FlowScriptOrchestratesOrderRejectAndCancelErrRtn) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 1000;
+    backend.set_clock([&now] { return now; });
+
+    backend.set_flow_script({
+        FakeFlowStep{FakeRequestKind::kOrderInsert, FakeStep::reject(31, "insufficient funds")},
+        FakeFlowStep{FakeRequestKind::kOrderAction,
+                     FakeStep::err_rtn(26, "cancel rejected by exchange")},
+        FakeFlowStep{FakeRequestKind::kOrderInsert, FakeStep::happy()},
+    });
+
+    // 1) 报单 reject：同步拒绝回报。
+    ASSERT_EQ(send_request(api, FakeRequestKind::kOrderInsert, 61), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspOrderInsert);
+    EXPECT_EQ(callbacks[0].request_id, 61);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 31);
+    ASSERT_TRUE(callbacks[0].input_order.has_value());
+    EXPECT_STREQ(callbacks[0].input_order->OrderRef, "000000000007");
+
+    // 2) 撤单 err_rtn：异步错误回报，回显撤单请求转换字段。
+    now = 2000;
+    ASSERT_EQ(send_request(api, FakeRequestKind::kOrderAction, 62), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kErrRtnOrderAction);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 26);
+    ASSERT_TRUE(callbacks[0].order_action.has_value());
+    EXPECT_STREQ(callbacks[0].order_action->OrderRef, "000000000007");
+
+    // 3) 报单 happy：脚本步骤消费但不产生即时回调。
+    now = 3000;
+    ASSERT_EQ(send_request(api, FakeRequestKind::kOrderInsert, 63), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(backend.order_insert_requests.size(), 2u);
+    EXPECT_EQ(backend.cancel_requests.size(), 1u);
+}
+
+TEST(FakeCtpLibTest, InjectRtnOrderAndTradeHonorDelayAndEnqueueOrder) {
+    FakeCtpBackend backend;
+    std::int64_t now = 1000;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcOrderField order{};
+    std::strcpy(order.TradingDay, "20261009");
+    std::strcpy(order.InstrumentID, "IF2506");
+    std::strcpy(order.ExchangeID, "CFFEX");
+    std::strcpy(order.OrderRef, "000000000001");
+    std::strcpy(order.OrderSysID, "    900001");
+    std::strcpy(order.InsertTime, "09:00:00");
+    std::strcpy(order.UpdateTime, "09:00:01");
+    order.FrontID = 1;
+    order.SessionID = 1;
+    order.Direction = THOST_FTDC_D_Buy;
+    order.CombOffsetFlag[0] = THOST_FTDC_OF_Open;
+    order.OrderPriceType = THOST_FTDC_OPT_LimitPrice;
+    order.OrderStatus = THOST_FTDC_OST_NoTradeQueueing;
+    order.LimitPrice = 3900.0;
+    order.VolumeTotalOriginal = 2;
+    order.VolumeTraded = 0;
+
+    CThostFtdcTradeField trade{};
+    std::strcpy(trade.TradingDay, "20261009");
+    std::strcpy(trade.InstrumentID, "IF2506");
+    std::strcpy(trade.ExchangeID, "CFFEX");
+    std::strcpy(trade.TradeID, "T0001");
+    std::strcpy(trade.OrderRef, "000000000001");
+    std::strcpy(trade.OrderSysID, "    900001");
+    std::strcpy(trade.TradeTime, "09:00:02");
+    trade.Direction = THOST_FTDC_D_Buy;
+    trade.OffsetFlag = THOST_FTDC_OF_Open;
+    trade.Price = 3900.0;
+    trade.Volume = 1;
+    trade.SequenceNo = 3;
+
+    // 同刻入队顺序：默认 0 延迟按注入顺序交付。
+    backend.inject_rtn_order(order);
+    backend.inject_rtn_trade(trade);
+    ASSERT_EQ(backend.pending_callback_count(), 2u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), 1000);
+    EXPECT_FALSE(backend.take_next_callback(999).has_value());
+    auto first = backend.take_next_callback(1000);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->kind, FakeCallbackKind::kRtnOrder);
+    EXPECT_EQ(first->request_id, -1);
+    EXPECT_TRUE(first->is_last);
+    ASSERT_TRUE(first->rtn_order.has_value());
+    EXPECT_STREQ(first->rtn_order->TradingDay, "20261009");
+    EXPECT_STREQ(first->rtn_order->InstrumentID, "IF2506");
+    EXPECT_STREQ(first->rtn_order->OrderRef, "000000000001");
+    EXPECT_STREQ(first->rtn_order->OrderSysID, "    900001");
+    EXPECT_EQ(first->rtn_order->FrontID, 1);
+    EXPECT_EQ(first->rtn_order->SessionID, 1);
+    EXPECT_EQ(first->rtn_order->OrderStatus, THOST_FTDC_OST_NoTradeQueueing);
+    EXPECT_DOUBLE_EQ(first->rtn_order->LimitPrice, 3900.0);
+    EXPECT_EQ(first->rtn_order->VolumeTotalOriginal, 2);
+    EXPECT_FALSE(first->rtn_trade.has_value());
+    EXPECT_FALSE(first->rsp_info.has_value());
+
+    auto second = backend.take_next_callback(1000);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->kind, FakeCallbackKind::kRtnTrade);
+    ASSERT_TRUE(second->rtn_trade.has_value());
+    EXPECT_STREQ(second->rtn_trade->TradeID, "T0001");
+    EXPECT_STREQ(second->rtn_trade->OrderSysID, "    900001");
+    EXPECT_STREQ(second->rtn_trade->TradeTime, "09:00:02");
+    EXPECT_EQ(second->rtn_trade->Volume, 1);
+    EXPECT_DOUBLE_EQ(second->rtn_trade->Price, 3900.0);
+    EXPECT_FALSE(second->rtn_order.has_value());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    // 延迟入队：到期 = 当前虚拟时钟 + delay；同刻按入队顺序。
+    now = 2000;
+    backend.inject_rtn_trade(trade, std::chrono::milliseconds(150));
+    backend.inject_rtn_order(order, std::chrono::milliseconds(50));
+    backend.inject_rtn_order(order, std::chrono::milliseconds(50));
+    ASSERT_EQ(backend.pending_callback_count(), 3u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), 2050);
+    EXPECT_FALSE(backend.take_next_callback(2049).has_value());
+    auto delayed_first = backend.take_next_callback(2050);
+    ASSERT_TRUE(delayed_first.has_value());
+    EXPECT_EQ(delayed_first->kind, FakeCallbackKind::kRtnOrder);
+    auto delayed_second = backend.take_next_callback(2050);
+    ASSERT_TRUE(delayed_second.has_value());
+    EXPECT_EQ(delayed_second->kind, FakeCallbackKind::kRtnOrder);
+    EXPECT_FALSE(backend.take_next_callback(2149).has_value());
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), 2150);
+    auto delayed_trade = backend.take_next_callback(2150);
+    ASSERT_TRUE(delayed_trade.has_value());
+    EXPECT_EQ(delayed_trade->kind, FakeCallbackKind::kRtnTrade);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+TEST(FakeCtpLibTest, InjectCallbackCarriesAllNewOrderReportKinds) {
+    FakeCtpBackend backend;
+    std::int64_t now = 400;
+    backend.set_clock([&now] { return now; });
+
+    FakeCallback rsp_insert;
+    rsp_insert.kind = FakeCallbackKind::kRspOrderInsert;
+    rsp_insert.request_id = 71;
+    rsp_insert.is_last = false;
+    CThostFtdcRspInfoField insert_info{};
+    insert_info.ErrorID = 30;
+    std::strcpy(insert_info.ErrorMsg, "insert rejected");
+    rsp_insert.rsp_info = insert_info;
+    CThostFtdcInputOrderField input_order{};
+    std::strcpy(input_order.InstrumentID, "IF2506");
+    std::strcpy(input_order.OrderRef, "000000000011");
+    input_order.VolumeTotalOriginal = 4;
+    rsp_insert.input_order = input_order;
+    backend.inject_callback(rsp_insert, std::chrono::milliseconds(5));
+
+    FakeCallback rsp_action;
+    rsp_action.kind = FakeCallbackKind::kRspOrderAction;
+    rsp_action.request_id = 72;
+    rsp_action.is_last = true;
+    CThostFtdcRspInfoField action_info{};
+    action_info.ErrorID = 25;
+    std::strcpy(action_info.ErrorMsg, "action rejected");
+    rsp_action.rsp_info = action_info;
+    CThostFtdcInputOrderActionField input_action{};
+    std::strcpy(input_action.OrderRef, "000000000012");
+    std::strcpy(input_action.OrderSysID, "    900002");
+    rsp_action.input_order_action = input_action;
+    backend.inject_callback(rsp_action, std::chrono::milliseconds(10));
+
+    FakeCallback err_insert;
+    err_insert.kind = FakeCallbackKind::kErrRtnOrderInsert;
+    CThostFtdcRspInfoField err_insert_info{};
+    err_insert_info.ErrorID = 16;
+    std::strcpy(err_insert_info.ErrorMsg, "exchange insert reject");
+    err_insert.rsp_info = err_insert_info;
+    err_insert.input_order = input_order;
+    backend.inject_callback(err_insert, std::chrono::milliseconds(15));
+
+    FakeCallback err_action;
+    err_action.kind = FakeCallbackKind::kErrRtnOrderAction;
+    CThostFtdcRspInfoField err_action_info{};
+    err_action_info.ErrorID = 26;
+    std::strcpy(err_action_info.ErrorMsg, "exchange action reject");
+    err_action.rsp_info = err_action_info;
+    CThostFtdcOrderActionField order_action{};
+    std::strcpy(order_action.OrderRef, "000000000013");
+    err_action.order_action = order_action;
+    backend.inject_callback(err_action, std::chrono::milliseconds(20));
+
+    FakeCallback rtn_order;
+    rtn_order.kind = FakeCallbackKind::kRtnOrder;
+    CThostFtdcOrderField order{};
+    std::strcpy(order.OrderRef, "000000000014");
+    order.OrderStatus = THOST_FTDC_OST_AllTraded;
+    rtn_order.rtn_order = order;
+    backend.inject_callback(rtn_order, std::chrono::milliseconds(25));
+
+    FakeCallback rtn_trade;
+    rtn_trade.kind = FakeCallbackKind::kRtnTrade;
+    CThostFtdcTradeField trade{};
+    std::strcpy(trade.TradeID, "T0002");
+    trade.Volume = 2;
+    rtn_trade.rtn_trade = trade;
+    backend.inject_callback(rtn_trade, std::chrono::milliseconds(30));
+
+    ASSERT_EQ(backend.pending_callback_count(), 6u);
+    ASSERT_TRUE(backend.next_callback_due_ms().has_value());
+    EXPECT_EQ(*backend.next_callback_due_ms(), 405);
+
+    auto first = backend.take_next_callback(405);
+    ASSERT_TRUE(first.has_value());
+    EXPECT_EQ(first->kind, FakeCallbackKind::kRspOrderInsert);
+    EXPECT_EQ(first->request_id, 71);
+    EXPECT_FALSE(first->is_last);
+    ASSERT_TRUE(first->rsp_info.has_value());
+    EXPECT_EQ(first->rsp_info->ErrorID, 30);
+    ASSERT_TRUE(first->input_order.has_value());
+    EXPECT_STREQ(first->input_order->OrderRef, "000000000011");
+    EXPECT_EQ(first->input_order->VolumeTotalOriginal, 4);
+
+    auto second = backend.take_next_callback(410);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->kind, FakeCallbackKind::kRspOrderAction);
+    EXPECT_EQ(second->request_id, 72);
+    ASSERT_TRUE(second->rsp_info.has_value());
+    EXPECT_EQ(second->rsp_info->ErrorID, 25);
+    ASSERT_TRUE(second->input_order_action.has_value());
+    EXPECT_STREQ(second->input_order_action->OrderSysID, "    900002");
+
+    auto third = backend.take_next_callback(415);
+    ASSERT_TRUE(third.has_value());
+    EXPECT_EQ(third->kind, FakeCallbackKind::kErrRtnOrderInsert);
+    ASSERT_TRUE(third->rsp_info.has_value());
+    EXPECT_EQ(third->rsp_info->ErrorID, 16);
+    ASSERT_TRUE(third->input_order.has_value());
+    EXPECT_STREQ(third->input_order->InstrumentID, "IF2506");
+
+    auto fourth = backend.take_next_callback(420);
+    ASSERT_TRUE(fourth.has_value());
+    EXPECT_EQ(fourth->kind, FakeCallbackKind::kErrRtnOrderAction);
+    ASSERT_TRUE(fourth->rsp_info.has_value());
+    EXPECT_EQ(fourth->rsp_info->ErrorID, 26);
+    ASSERT_TRUE(fourth->order_action.has_value());
+    EXPECT_STREQ(fourth->order_action->OrderRef, "000000000013");
+
+    auto fifth = backend.take_next_callback(425);
+    ASSERT_TRUE(fifth.has_value());
+    EXPECT_EQ(fifth->kind, FakeCallbackKind::kRtnOrder);
+    ASSERT_TRUE(fifth->rtn_order.has_value());
+    EXPECT_STREQ(fifth->rtn_order->OrderRef, "000000000014");
+    EXPECT_EQ(fifth->rtn_order->OrderStatus, THOST_FTDC_OST_AllTraded);
+
+    auto sixth = backend.take_next_callback(430);
+    ASSERT_TRUE(sixth.has_value());
+    EXPECT_EQ(sixth->kind, FakeCallbackKind::kRtnTrade);
+    ASSERT_TRUE(sixth->rtn_trade.has_value());
+    EXPECT_STREQ(sixth->rtn_trade->TradeID, "T0002");
+    EXPECT_EQ(sixth->rtn_trade->Volume, 2);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+TEST(FakeCtpLibTest, ResetClearsOrderReportCallbacksAndScriptsAndKeepsClock) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 777;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcOrderField order{};
+    std::strcpy(order.OrderRef, "000000000001");
+    CThostFtdcTradeField trade{};
+    std::strcpy(trade.TradeID, "T0009");
+    backend.inject_rtn_order(order);
+    backend.inject_rtn_trade(trade, std::chrono::milliseconds(10));
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(31, "dirty"));
+    backend.set_flow_script(
+        {FakeFlowStep{FakeRequestKind::kOrderAction, FakeStep::err_rtn(26, "dirty flow")}});
+    backend.order_insert_return_code = -2;
+    backend.order_insert_return_codes = {0, -3};
+    backend.cancel_return_code = -3;
+    backend.cancel_return_codes = {0, -4};
+    {
+        CThostFtdcInputOrderField request{};
+        std::strcpy(request.InstrumentID, "IF2506");
+        ASSERT_EQ(api.ReqOrderInsert(&request, 1), 0);
+    }
+    EXPECT_GT(backend.pending_callback_count(), 0u);
+    EXPECT_EQ(backend.order_insert_requests.size(), 1u);
+
+    backend.reset();
+
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+    EXPECT_FALSE(backend.take_next_callback(now).has_value());
+    EXPECT_TRUE(backend.order_insert_requests.empty());
+    EXPECT_TRUE(backend.cancel_requests.empty());
+    EXPECT_EQ(backend.order_insert_return_code, 0);
+    EXPECT_TRUE(backend.order_insert_return_codes.empty());
+    EXPECT_EQ(backend.cancel_return_code, 0);
+    EXPECT_TRUE(backend.cancel_return_codes.empty());
+    EXPECT_EQ(backend.now_ms(), 777);
+
+    // 脚本已清空：报单/撤单回落 happy，记录请求但无回调，也不再触发旧 reject/err_rtn。
+    CThostFtdcInputOrderField request{};
+    std::strcpy(request.InstrumentID, "IF2506");
+    CThostFtdcInputOrderActionField cancel{};
+    ASSERT_EQ(api.ReqOrderInsert(&request, 2), 0);
+    ASSERT_EQ(api.ReqOrderAction(&cancel, 3), 0);
+    EXPECT_EQ(backend.order_insert_requests.size(), 1u);
+    EXPECT_EQ(backend.cancel_requests.size(), 1u);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+
+    // 之后新排的步骤仍可用。
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(32, "fresh"));
+    ASSERT_EQ(api.ReqOrderInsert(&request, 4), 0);
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspOrderInsert);
+    EXPECT_EQ(callbacks[0].request_id, 4);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 32);
+}
+
+TEST(FakeCtpLibTest, OrderNullPointerAndNonZeroReturnKeepStepsUnconsumed) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 42;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcInputOrderField order{};
+    std::strcpy(order.InstrumentID, "IF2506");
+    CThostFtdcInputOrderActionField action{};
+    std::strcpy(action.InstrumentID, "IF2506");
+
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(88, "kept for insert"));
+    backend.order_insert_return_code = -2;
+    backend.order_insert_return_codes = {-3, 0};
+
+    // 空指针：消费返回码但不记录、不消费步骤、不入队。
+    EXPECT_EQ(api.ReqOrderInsert(nullptr, 1), -3);
+    EXPECT_TRUE(backend.order_insert_requests.empty());
+    EXPECT_EQ(backend.order_insert_return_codes.size(), 1u);
+    EXPECT_EQ(backend.order_insert_return_codes.front(), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_FALSE(backend.next_callback_due_ms().has_value());
+
+    // 非空 + 返回码 0：记录并消费此前保留的 reject 步骤。
+    EXPECT_EQ(api.ReqOrderInsert(&order, 2), 0);
+    EXPECT_EQ(backend.order_insert_requests.size(), 1u);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+
+    // 非零返回码：记录请求但不消费步骤、不入队。
+    backend.push_step(FakeRequestKind::kOrderInsert, FakeStep::reject(89, "kept for retry"));
+    EXPECT_EQ(api.ReqOrderInsert(&order, 3), -2);
+    EXPECT_EQ(backend.order_insert_requests.size(), 2u);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    {
+        auto callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspOrderInsert);
+        EXPECT_EQ(callbacks[0].request_id, 2);
+        ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+        EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 88);
+    }
+    // 步骤仍在：下一次返回码 0 的请求消费它。
+    backend.order_insert_return_code = 0;
+    EXPECT_EQ(api.ReqOrderInsert(&order, 4), 0);
+    EXPECT_EQ(backend.order_insert_requests.size(), 3u);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    {
+        auto callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspOrderInsert);
+        EXPECT_EQ(callbacks[0].request_id, 4);
+        ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+        EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 89);
+    }
+
+    // 撤单同样口径：空指针消费返回码不记录，非零不消费步骤不入队。
+    backend.push_step(FakeRequestKind::kOrderAction, FakeStep::err_rtn(90, "kept for cancel"));
+    backend.cancel_return_code = -3;
+    backend.cancel_return_codes = {-5, 0};
+    EXPECT_EQ(api.ReqOrderAction(nullptr, 11), -5);
+    EXPECT_TRUE(backend.cancel_requests.empty());
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_EQ(api.ReqOrderAction(&action, 12), 0);
+    EXPECT_EQ(backend.cancel_requests.size(), 1u);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    EXPECT_EQ(api.ReqOrderAction(&action, 13), -3);
+    EXPECT_EQ(backend.cancel_requests.size(), 2u);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    {
+        auto callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kErrRtnOrderAction);
+        ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+        EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 90);
+    }
+    backend.cancel_return_code = 0;
+    EXPECT_EQ(api.ReqOrderAction(&action, 14), 0);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
 }

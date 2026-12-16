@@ -317,9 +317,10 @@ file(GLOB TD_CTP_TESTS CONFIGURE_DEPENDS
 )
 foreach(testfile ${TD_CTP_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
-    # 五个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
+    # 七个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
     # #907 / td_position_lifecycle_test #908 / td_login_chain_test #909 /
-    # td_query_channel_test #909）均已改链假 CTP 库（ADR 0085）：导入表不含
+    # td_query_channel_test #909 / td_order_report_test #910 /
+    # td_session_lifecycle_test #910）均已改链假 CTP 库（ADR 0085）：导入表不含
     # thosttraderapi_se.dll，Windows 上不再需要在测试发现之前把真实 CTP DLL 拷到 exe 旁边
     # （否则 gtest_discover_tests 会报 STATUS_DLL_NOT_FOUND 0xc0000135）。
     dz_add_test(dztd_ctp_${testname}
@@ -454,12 +455,15 @@ foreach(testfile ${TD_CTP_TESTS})
     # TestHarness 记录真正构造出的报单录入 / 查询请求，常规用例不调 open()。
     # td_login_chain_test / td_query_channel_test（#909）是登录链与查询通道的协议场景用例
     # （测试后端默认 happy path / 故障注入 / 显式脚本 + 测试端泵/虚拟时钟驱动），同样需要
-    # 真实 AccountSession 与假 CTP 库。
+    # 真实 AccountSession 与假 CTP 库。td_order_report_test / td_session_lifecycle_test
+    # （#910）是报单回报与会话生命周期的协议场景用例，同一套装配与后端脚本/故障注入。
     if(testname STREQUAL "td_position_lifecycle_test" OR
        testname STREQUAL "td_place_order_validation_test" OR
        testname STREQUAL "td_cancel_order_test" OR
        testname STREQUAL "td_login_chain_test" OR
-       testname STREQUAL "td_query_channel_test")
+       testname STREQUAL "td_query_channel_test" OR
+       testname STREQUAL "td_order_report_test" OR
+       testname STREQUAL "td_session_lifecycle_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
             td/td_ctp_mapping.cpp td/td_order_plan.cpp
@@ -474,7 +478,8 @@ endforeach()
 # td 测试目标的 CTP 链接面（按字面目标名显式声明，#906 / ADR 0085）
 # - 只用到厂商头结构体定义的目标 → dztd_ctp_headers（不链任何运行库）；
 # - 撤单（#906 首个试点）、报单校验（#907）、生命周期（#908）、登录链与查询通道新场景
-#   （#909）这五个 AccountSession 测试目标 → 假 CTP 库 dztd_ctp_fake（不链真实库）；
+#   （#909）、报单回报与会话生命周期新场景（#910）这七个 AccountSession 测试目标 →
+#   假 CTP 库 dztd_ctp_fake（不链真实库）；
 # - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
 # 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
 # ============================================================
@@ -493,6 +498,10 @@ target_link_libraries(dztd_ctp_td_cancel_order_test PRIVATE
 target_link_libraries(dztd_ctp_td_login_chain_test PRIVATE
     dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 target_link_libraries(dztd_ctp_td_query_channel_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
+target_link_libraries(dztd_ctp_td_order_report_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
+target_link_libraries(dztd_ctp_td_session_lifecycle_test PRIVATE
     dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 
 # ============================================================

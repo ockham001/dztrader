@@ -1,18 +1,24 @@
 #ifndef DZTRADER_CTP_TESTS_TD_TEST_HARNESS_H_
 #define DZTRADER_CTP_TESTS_TD_TEST_HARNESS_H_
 
-// AccountSession 测试装配（#906 / ADR 0085 决策 2/3；#909 增加测试端泵）。
+// AccountSession 测试装配（#906 / ADR 0085 决策 2/3；#909 增加测试端泵；#910 增加报单/撤单
+// 回报回调映射）。
 //
 // 持有一份 AccountSession、构造工厂创建的假 CTP API、测试后端（FakeCtpBackend）与虚拟时钟
 // （VirtualClock）。测试不调用生产 `open()`：假 API 在构造期由工厂创建；测试后端的柜台侧
 // 回调（默认 happy path / 故障注入 / 显式脚本）进入待泵队列，由本夹具的泵按虚拟时钟到期
 // 时刻交付到公开的 `AccountSession::on_*` 入口（不 sleep、不依赖真实时间、不启真实线程）。
+// 报单/撤单回报回调（`OnRspOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderInsert` /
+// `OnErrRtnOrderAction` / `OnRtnOrder` / `OnRtnTrade`）同样按此口径映射；`OnRtnOrder` /
+// `OnRtnTrade` 的 `rsp_time` 置默认 `{}`（确定性，不读真实时钟）。
 //
 // 泵接口：
 // - `pump_one()`：把虚拟时钟推进到最早到期回调的时刻并交付一条（保持同刻到期回调的入队顺序）；
 // - `pump_until(pred)`：逐条推进直到谓词成立或队列耗尽（步数上限防脚本自激）；
 // - `pump_all()`：交付全部待交付回调（同样随到期时刻推进虚拟时钟）。
 // 需要精确控制时序时用 `advance_clock` + `pump_one`，或在构造/推进后直接断言。
+// 泵不自动调用 `flush_pending_order_reports_for_test()`：与生产 `TdApi::run` 批量 flush 同形，
+// 需要观察订单帧/落库的用例在泵完后显式调用会话的该测试入口。
 //
 // **析构顺序**：成员声明顺序保证 `session_` 先于 `backend_` / `clock_` 销毁 ——
 // `~AccountSession` → `disconnect()` → `api_->Release()` 会回写 `backend_`（假 CTP 库 `Release()`
@@ -269,6 +275,58 @@ private:
                 field.request_id = callback.request_id;
                 field.account_id = account_id;
                 session_->on_rsp_error(field);
+                return;
+            }
+            case FakeCallbackKind::kRspOrderInsert: {
+                OnRspOrderInsertField field{};
+                field.input_order = callback.input_order;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_order_insert(field);
+                return;
+            }
+            case FakeCallbackKind::kRspOrderAction: {
+                OnRspOrderActionField field{};
+                field.input_order_action = callback.input_order_action;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_order_action(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnOrderInsert: {
+                OnErrRtnOrderInsertField field{};
+                field.input_order = callback.input_order;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_order_insert(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnOrderAction: {
+                OnErrRtnOrderActionField field{};
+                field.order_action = callback.order_action;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_order_action(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnOrder: {
+                OnRtnOrderField field{};
+                field.order = callback.rtn_order.value_or(CThostFtdcOrderField{});
+                field.rsp_time = {};
+                field.account_id = account_id;
+                session_->on_rtn_order(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnTrade: {
+                OnRtnTradeField field{};
+                field.trade = callback.rtn_trade.value_or(CThostFtdcTradeField{});
+                field.rsp_time = {};
+                field.account_id = account_id;
+                session_->on_rtn_trade(field);
                 return;
             }
         }

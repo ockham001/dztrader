@@ -1,14 +1,15 @@
 #ifndef DZTRADER_CTP_TESTS_TD_SCENARIO_FIXTURE_H_
 #define DZTRADER_CTP_TESTS_TD_SCENARIO_FIXTURE_H_
 
-// AccountSession 场景测试（登录链 / 查询通道，#909）的共享夹具。
+// AccountSession 协议场景测试（登录链 / 查询通道 #909、报单回报 / 会话生命周期 #910）的共享夹具。
 //
 // 提供「临时库 + 真 PersistWriter 双写入者 + SHM 通道 + 虚拟时钟 + TestHarness/测试后端/泵」
 // 的最小完整装配，以及 SQLite / SHM / 通知 / flush 的只读断言助手。
 //
-// 为什么单独成头（unit-test-standard §5.2/§5.4）：`td_login_chain_test` 与
-// `td_query_channel_test` 都需要同一份完整会话装配与断言助手；复制两份会在写入者路径 /
-// SHM 通道 / 通知捕获 / flush 屏障等约定变化时各自漂移。既有
+// 为什么单独成头（unit-test-standard §5.2/§5.4）：`td_login_chain_test` /
+// `td_query_channel_test` / `td_order_report_test` / `td_session_lifecycle_test` 都需要同一份
+// 完整会话装配与断言助手；复制多份会在写入者路径 / SHM 通道 / 通知捕获 / flush 屏障等约定
+// 变化时各自漂移。既有
 // `td_position_lifecycle_test` 的内联夹具保持原样（不迁移，避免改动那份 256KB 既有文件）。
 //
 // 边界：只做装配与断言助手，不含具体业务用例；不读 AccountSession 私有成员，全部断言走
@@ -46,7 +47,7 @@
 
 namespace dztrader::ctp::test {
 
-/// 登录链 / 查询通道场景用例的共享夹具。
+/// 登录链 / 查询通道 / 报单回报 / 会话生命周期场景用例的共享夹具。
 class TdScenarioFixture : public ::testing::Test {
 protected:
     /// 会话推给 UI 的通知（notify 回调捕获）。
@@ -85,14 +86,22 @@ protected:
     FakeCtpBackend& backend() { return harness_->backend(); }
     const FakeCtpBackend& backend() const { return harness_->backend(); }
 
-    /// 构造一个会话装配（notify 转发到 notifications_；多会话用例各建独立实例）。
-    std::unique_ptr<TestHarness> make_harness(const std::string& account_id = "acc1") {
+    /// 构造一个会话装配（多会话用例各建独立实例；每实例独立后端与虚拟时钟）。
+    /// 默认 notify / 账户三态捕获写进共享的 notifications_ / pushed_account_states_；
+    /// 多会话隔离用例可传入自有向量，避免两个会话的通知混在同一列表。
+    std::unique_ptr<TestHarness> make_harness(
+        const std::string& account_id = "acc1",
+        std::vector<Notification>* notifications = nullptr,
+        std::vector<DzAccountState>* pushed_account_states = nullptr) {
+        auto* target_notifications = notifications != nullptr ? notifications : &notifications_;
+        auto* target_states =
+            pushed_account_states != nullptr ? pushed_account_states : &pushed_account_states_;
         auto harness = std::make_unique<TestHarness>(
             account_id, *order_id_meta_, *writer_, writers_.writers(), queue_, timer_queue_,
-            [this](DzAccountState state) { pushed_account_states_.push_back(state); },
+            [target_states](DzAccountState state) { target_states->push_back(state); },
             /*seq_allocator=*/nullptr,
-            [this](DzNotifyLevel level, const std::string& message, bool popup) {
-                notifications_.push_back(Notification{level, message, popup});
+            [target_notifications](DzNotifyLevel level, const std::string& message, bool popup) {
+                target_notifications->push_back(Notification{level, message, popup});
             });
         harness->session().set_read_db_provider(
             [this]() -> SQLite::Database* { return read_db_.get(); });
@@ -178,6 +187,26 @@ protected:
         return harness_->pump_until(std::forward<Predicate>(predicate), max_steps);
     }
 
+    /// 从 Connected 走生产 `req_authenticate()`（认证超时定时器随之武装）。
+    void begin_login_from_connected() {
+        session_->advance_login_chain_for_test(TdState::Connected);
+        ASSERT_EQ(session_->state(), TdState::Connected);
+        session_->request_authenticate_for_test();
+        ASSERT_EQ(session_->state(), TdState::Authenticating);
+    }
+
+    /// 泵推进直到会话进入 `target` 状态（断言失败时打印实际状态码）。
+    void pump_until_state(TdState target) {
+        ASSERT_TRUE(pump_until([this, target] { return session_->state() == target; }))
+            << "expected state " << static_cast<int>(target) << " but got "
+            << static_cast<int>(session_->state());
+    }
+
+    /// 泵推进直到会话 Ready（默认 happy path 登录链）。
+    bool pump_to_ready() {
+        return pump_until([this] { return session_->is_ready(); });
+    }
+
     // === 持久化 / 断言 ===
 
     /// 等两个 persist 队列都排空且末批已提交（确定性同步点，不用 sleep）。
@@ -208,6 +237,16 @@ protected:
         return {};
     }
 
+    double scalar_double(const std::string& sql) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getDouble();
+        }
+        return 0.0;
+    }
+
     int64_t scalar_market_int(const std::string& sql) {
         SQLite::Database db(writers_.market_db_path(), SQLite::OPEN_READONLY);
         db.exec("PRAGMA busy_timeout=5000");
@@ -218,15 +257,29 @@ protected:
         return 0;
     }
 
+    /// 驱动生产 `flush_pending_order_reports()`（订单聚合行的推帧/落库收口点，
+    /// 生产由 TdApi 每批事件之后调用；测试端显式调用）再等两写入者 flush 完成。
+    void flush_order_reports(AccountSession& session) {
+        session.flush_pending_order_reports_for_test();
+        flush_persist();
+    }
+
+    /// 驱动主会话的 `flush_pending_order_reports()` 再 flush 持久化。
+    void flush_order_reports() { flush_order_reports(*session_); }
+
     /// SHM 帧读取（Reader 只前进不回头，一次性读出并分类）。
     struct FrameInstruments {
         std::vector<std::string> positions;
+        std::vector<std::string> trades;
+        std::vector<std::string> orders;
         std::vector<std::string> funds;
     };
 
     FrameInstruments read_frame_instruments() {
         const auto frames = dztrader::test::read_frames(*reader_);
         return FrameInstruments{dztrader::test::position_frame_instruments(frames),
+                                dztrader::test::trade_frame_instruments(frames),
+                                dztrader::test::order_frame_instruments(frames),
                                 dztrader::test::trading_account_frame_accounts(frames)};
     }
 };

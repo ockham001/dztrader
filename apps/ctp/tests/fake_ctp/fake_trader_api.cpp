@@ -33,13 +33,15 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-// 7 个登录链/查询 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
-// QryInvestorPosition / QryTradingAccount / QrySettlementInfo）统一口径（ADR 0085 决策 3 /
-// #909；其余手写方法是控制面 / 报单 / 撤单，见下）：
+// 9 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// QryInvestorPosition / QryTradingAccount / QrySettlementInfo / OrderInsert / OrderAction）
+// 统一口径（ADR 0085 决策 3 / #909 / #910；其余手写方法是控制面，见上）：
 // - 同步返回码按 `FakeRequestKind` 的 FIFO 队列优先、标量回落；
 // - 非空指针记录请求字段 / nRequestID / 虚拟时钟；
 // - 发送成功（返回码 0）时由后端消费故障注入/脚本步骤并生成柜台侧待泵回调；
 //   发送失败（非 0）时柜台未收到请求，不消费脚本步骤也不生成回调。
+//   报单录入 / 撤单被纳入统一脚本口径：kHappy 不生成即时回调（受理成功），kReject /
+//   kErrRtn 分别生成同步拒绝 / 异步错误回报（见 fake_ctp_backend.cpp）。
 // 唯一例外：`ReqQrySettlementInfo` 的 `settlement_info_query_throw` 异常注入保留旧的
 // 「记录请求后立即抛」语义——抛出时尚未消费返回码队列，避免异常吞掉下一次尝试的返回码。
 int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthenticateField,
@@ -137,30 +139,28 @@ int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQ
 }
 
 int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kOrderInsert);
     if (pInputOrder != nullptr) {
         backend_.order_insert_requests.push_back(
             FakeOrderInsertRequest{*pInputOrder, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kOrderInsert, nRequestID);
+        }
     }
-    if (!backend_.order_insert_return_codes.empty()) {
-        const int ret = backend_.order_insert_return_codes.front();
-        backend_.order_insert_return_codes.pop_front();
-        return ret;
-    }
-    return backend_.order_insert_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAction,
                                   int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kOrderAction);
     if (pInputOrderAction != nullptr) {
         backend_.cancel_requests.push_back(
             FakeCancelRequest{*pInputOrderAction, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kOrderAction, nRequestID);
+        }
     }
-    if (!backend_.cancel_return_codes.empty()) {
-        const int ret = backend_.cancel_return_codes.front();
-        backend_.cancel_return_codes.pop_front();
-        return ret;
-    }
-    return backend_.cancel_return_code;
+    return ret;
 }
 
 }  // namespace dztrader::ctp::test
