@@ -4203,7 +4203,7 @@ void AccountSession::on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f
 
 // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
 
-std::string AccountSession::request_password_update(const TdPasswordUpdateReq& req) {
+std::string AccountSession::request_password_update(const platform::DzPasswordUpdateReq& req) {
     if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
         // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
         SPDLOG_WARN(
@@ -4250,6 +4250,7 @@ std::string AccountSession::request_password_update(const TdPasswordUpdateReq& r
     password_pending_[ctp_request_id] = PendingPasswordUpdate{
         .platform_request_id = req.request_id,
         .password_type = req.password_type,
+        .old_password = req.old_password,
         .new_password = req.new_password,
         .generation = generation_,
     };
@@ -4262,11 +4263,17 @@ std::string AccountSession::request_password_update(const TdPasswordUpdateReq& r
 void AccountSession::handle_password_update_result(const PendingPasswordUpdate& pending,
                                                    int error_id,
                                                    const std::string& error_msg) {
+    // 柜台 ErrorMsg 可能回显旧/新密码（契约安全约束禁止通知正文/RSP 回显密码）：失败时先对
+    // 本次在途项的两份密码做脱敏，再写入 RSP error_msg 与通知正文（成功路径 error_msg 恒空）。
+    const std::string safe_error_msg =
+        error_id == 0
+            ? std::string()
+            : redact_password_update_secrets(error_msg, pending.old_password, pending.new_password);
     platform::DzPasswordUpdateRsp rec;
     rec.account_id = account_id_;
     rec.password_type = pending.password_type;
     rec.error_id = error_id;
-    rec.error_msg = error_id == 0 ? std::string() : error_msg;
+    rec.error_msg = safe_error_msg;
     rec.time = 0;  // CTP 无时间字段，恒 0（契约 td-account-ops）
     rec.request_id = pending.platform_request_id;
     if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rec)) {

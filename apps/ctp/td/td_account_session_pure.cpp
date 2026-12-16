@@ -634,6 +634,37 @@ std::string password_config_save_failed_message(const std::string& display_name)
                        display_name);
 }
 
+std::string redact_password_update_secrets(std::string_view msg,
+                                           std::string_view old_password,
+                                           std::string_view new_password) {
+    // 单次自左向右扫描原文：匹配到旧/新密码（同位置取较长者）即输出掩码并跳过原文 secret
+    // 长度；掩码不再参与后续匹配，因此 secret 等于/包含 "*" 或 "******" 时也不会死循环。
+    constexpr std::string_view kMask = "******";
+    std::string out;
+    out.reserve(msg.size());
+    std::size_t pos = 0;
+    while (pos < msg.size()) {
+        std::size_t matched_len = 0;
+        for (const std::string_view secret : {old_password, new_password}) {
+            if (secret.empty() || secret.size() <= matched_len ||
+                pos + secret.size() > msg.size()) {
+                continue;
+            }
+            if (msg.compare(pos, secret.size(), secret) == 0) {
+                matched_len = secret.size();
+            }
+        }
+        if (matched_len > 0) {
+            out.append(kMask);
+            pos += matched_len;
+        } else {
+            out.push_back(msg[pos]);
+            ++pos;
+        }
+    }
+    return out;
+}
+
 bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {
     // ADR 0080 决策 3 toast 白名单: CTP 错误码 31 (INSUFFICIENT_MONEY) 或原因文本命中。
     // 交易所拒单可能不复用 CTP 码、只给文本, 因此两条判据是「或」不是「且」。

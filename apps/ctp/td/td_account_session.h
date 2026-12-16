@@ -61,14 +61,15 @@
 #include "td/td_state.h"
 #include "td/td_trading_rules.h"
 
+namespace dztrader::platform {
+struct DzPasswordUpdateReq;
+}  // namespace dztrader::platform
+
 namespace dztrader::ctp {
 
 /// 账户会话 UI 通知回调 (登录 flush 屏障超时等; 在 TdApi 主循环线程同步调用).
 /// 别名到进程内唯一类型 TdNotifyFn (td_notify_types.h); 空 = 仅日志 (不通知 UI).
 using AccountNotifyFn = TdNotifyFn;
-
-/// `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` 解析结果（定义与校验见 `td_api_pure.h` / #931）。
-struct TdPasswordUpdateReq;
 
 /// 撤单处置结果（#583 / ADR 0067 决策 5）。
 ///
@@ -313,7 +314,7 @@ public:
     /// 归位与回填。异步响应由对应 `on_rsp_*` 负责写 RSP 与通知。
     ///
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
-    [[nodiscard]] std::string request_password_update(const TdPasswordUpdateReq& req);
+    [[nodiscard]] std::string request_password_update(const platform::DzPasswordUpdateReq& req);
 
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
@@ -700,8 +701,10 @@ private:
     struct PendingPasswordUpdate {
         int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP 原样回填）
         std::string password_type;        ///< "U" / "A"
-        std::string new_password;         ///< 新密码（仅 U 成功回写会话内存用，不得落日志）
-        uint64_t generation = 0;          ///< 发起时的 `generation_`
+        std::string old_password;         ///< 旧密码（仅失败原因脱敏用，不得落日志）
+        /// 新密码（U 成功回写会话内存 + 失败原因脱敏用，不得落日志/通知/RSP 明文）
+        std::string new_password;
+        uint64_t generation = 0;  ///< 发起时的 `generation_`
     };
 
     /// 改密结果统一出口（#931）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` → U 成功回写会话内存

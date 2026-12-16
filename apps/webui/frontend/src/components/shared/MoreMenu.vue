@@ -183,12 +183,16 @@ function handleGlobalKeydown(e: KeyboardEvent): void {
 }
 
 onMounted(() => {
-  document.addEventListener('click', handleOutsideClick)
+  // 捕获阶段监听：触发器/菜单项上的 @click.stop 会把点击事件挡住、不冒泡到 document；
+  // 冒泡监听收不到「点另一实例触发器」，旧菜单不会关闭（多菜单并存）。捕获阶段先于目标
+  // 处理运行：先关掉除被点实例外的已开菜单，再让被点实例的 @click 打开自己（同一时刻至多
+  // 一个菜单打开）；点本实例内部（触发器/菜单项/菜单容器）时 contains 命中不误关。
+  document.addEventListener('click', handleOutsideClick, true)
   document.addEventListener('keydown', handleGlobalKeydown)
 })
 
 onBeforeUnmount(() => {
-  document.removeEventListener('click', handleOutsideClick)
+  document.removeEventListener('click', handleOutsideClick, true)
   document.removeEventListener('keydown', handleGlobalKeydown)
 })
 </script>

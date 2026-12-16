@@ -38,8 +38,8 @@ import {
 import {
   canLoginTd,
   canLogoutTd,
+  isTdAccountReady,
   tdAccountStatusView,
-  tdSessionState,
 } from '@/composables/tdAccountSession'
 import { useAuthStore } from '@/stores/auth'
 import { useToastStore } from '@/stores/toast'
@@ -580,16 +580,10 @@ function loginTimeText(row: TdAccountRow): string {
 // ===== 修改密码（#931；契约 rest §2.9.18 / 契约 webui-ws §5 第 21 条）=====
 
 /**
- * 账户在线（Ready）判定：状态镜像优先（契约 td-status §2.2），状态镜像未到达才回落进度端点。
- * Ready 才是在线，与仪表盘 `isTdAccountReady` 同口径（#792）；启用/暂停交易不是本判据。
- */
-function isAccountReady(row: TdAccountRow): boolean {
-  if (row.status !== null) return row.status.state === 'Ready'
-  return tdSessionState(row) === 'ready'
-}
-
-/**
  * 「修改密码」不可用原因（空串 = 可用）：仅 admin、目标网关 Running、账户 Ready 可用。
+ * 账户在线判据复用唯一实现 `isTdAccountReady`（#792 / ADR 0079 Amend）：状态镜像优先，
+ * 镜像缺失时回落 REST 信封 `online_accounts`——交易账户页不加载委托/资金 REST 信封，
+ * 无信封可回落（传空集合），状态帧未到达时保守判为未就绪（不用进度端点猜测在线）。
  * 暂停交易（`tradingPaused`）**不阻止**改密——暂停只拦报单，不改变账户在线判定；
  * 不可用项仍展示，`title` 承载可读原因。
  */
@@ -597,7 +591,9 @@ function passwordBlockedText(row: TdAccountRow): string {
   if (!auth.isAdmin) return READ_ONLY_HINT
   if (removePending.value) return REMOVING_HINT
   if (!row.gatewayRunning) return GATEWAY_NOT_RUNNING_HINT
-  if (!isAccountReady(row)) return '账户未就绪（未登录或离线），无法修改密码'
+  if (!isTdAccountReady(row.account_id, store.statuses, [])) {
+    return '账户未就绪（未登录或离线），无法修改密码'
+  }
   return ''
 }
 

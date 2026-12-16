@@ -308,23 +308,6 @@ constexpr std::size_t kPasswordUpdateAccountIdMaxBytes = 12;
 constexpr std::size_t kPasswordUpdatePasswordMaxBytes = 40;
 constexpr std::size_t kPasswordUpdateCurrencyIdMaxBytes = 3;
 
-/// 读取必填的非空有限长字符串字段；失败不写 `*out`、不把值带进错误原因。
-bool read_bounded_string(const nlohmann::json& j,
-                         const char* key,
-                         std::size_t max_bytes,
-                         std::string* out) {
-    const auto it = j.find(key);
-    if (it == j.end() || !it->is_string()) {
-        return false;
-    }
-    const std::string value = it->get<std::string>();
-    if (value.empty() || value.size() > max_bytes) {
-        return false;
-    }
-    *out = value;
-    return true;
-}
-
 }  // namespace
 
 bool parse_td_password_update_req(std::string_view payload,
@@ -347,24 +330,28 @@ bool parse_td_password_update_req(std::string_view payload,
         return fail("payload_not_object");
     }
 
-    TdPasswordUpdateReq req;
-    if (!read_bounded_string(j, "account_id", kPasswordUpdateAccountIdMaxBytes, &req.account_id)) {
+    // 平台 `DzPasswordUpdateReq` 的 from_json 是 WITH_DEFAULT（缺失字段回退默认值）：此处先
+    // 显式检查必填键的存在性与 JSON 类型（不依赖解码错误把缺失字段当默认值通过），成功后再由
+    // 平台类型解码完成字段/键集合的唯一映射，最后在解码结果上做值域校验。
+    const auto find_string = [&j](const char* key) -> const nlohmann::json* {
+        const auto it = j.find(key);
+        return it != j.end() && it->is_string() ? &*it : nullptr;
+    };
+    if (find_string("account_id") == nullptr) {
         return fail("invalid_account_id");
     }
-    const auto password_type = j.find("password_type");
-    if (password_type == j.end() || !password_type->is_string()) {
+    const nlohmann::json* password_type_json = find_string("password_type");
+    if (password_type_json == nullptr) {
         return fail("invalid_password_type");
     }
-    req.password_type = password_type->get<std::string>();
-    if (req.password_type != "U" && req.password_type != "A") {
+    const std::string password_type = password_type_json->get<std::string>();
+    if (password_type != "U" && password_type != "A") {
         return fail("invalid_password_type");
     }
-    if (!read_bounded_string(j, "old_password", kPasswordUpdatePasswordMaxBytes,
-                             &req.old_password)) {
+    if (find_string("old_password") == nullptr) {
         return fail("invalid_old_password");
     }
-    if (!read_bounded_string(j, "new_password", kPasswordUpdatePasswordMaxBytes,
-                             &req.new_password)) {
+    if (find_string("new_password") == nullptr) {
         return fail("invalid_new_password");
     }
     // request_id 必须是 JSON 整数（拒绝 bool / float / string），且 1..INT32_MAX。
@@ -377,21 +364,48 @@ bool parse_td_password_update_req(std::string_view payload,
         if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
             return fail("invalid_request_id");
         }
-        req.request_id = static_cast<int32_t>(value);
     } else {
         const int64_t value = request_id->get<int64_t>();
         if (value < 1 || value > std::numeric_limits<int32_t>::max()) {
             return fail("invalid_request_id");
         }
-        req.request_id = static_cast<int32_t>(value);
+    }
+    if (password_type == "A" && find_string("currency_id") == nullptr) {
+        return fail("invalid_currency_id");
+    }
+    // "U" 忽略 currency_id（缺省/任何值不影响解析）：先擦除避免平台 from_json 对无关字段的
+    // 非法类型报错；"A" 保留原值交由平台类型解码。
+    nlohmann::json decoded = j;
+    if (password_type == "U") {
+        decoded.erase("currency_id");
+    }
+    platform::DzPasswordUpdateReq req;
+    try {
+        req = decoded.get<platform::DzPasswordUpdateReq>();
+    } catch (const std::exception&) {
+        // 必填字段类型已逐一预检；此分支仅作防御，不回显字段值。
+        return fail("invalid_json");
+    }
+    if (req.account_id.empty() || req.account_id.size() > kPasswordUpdateAccountIdMaxBytes) {
+        return fail("invalid_account_id");
+    }
+    if (req.password_type != "U" && req.password_type != "A") {
+        return fail("invalid_password_type");
+    }
+    if (req.old_password.empty() || req.old_password.size() > kPasswordUpdatePasswordMaxBytes) {
+        return fail("invalid_old_password");
+    }
+    if (req.new_password.empty() || req.new_password.size() > kPasswordUpdatePasswordMaxBytes) {
+        return fail("invalid_new_password");
+    }
+    if (req.request_id < 1) {
+        return fail("invalid_request_id");
     }
     if (req.password_type == "A") {
-        if (!read_bounded_string(j, "currency_id", kPasswordUpdateCurrencyIdMaxBytes,
-                                 &req.currency_id)) {
+        if (req.currency_id.empty() || req.currency_id.size() > kPasswordUpdateCurrencyIdMaxBytes) {
             return fail("invalid_currency_id");
         }
     } else {
-        // 契约 td-account-ops：currency_id 在 "U" 时忽略（缺省/任何值不影响解析）。
         req.currency_id.clear();
     }
     *out = std::move(req);

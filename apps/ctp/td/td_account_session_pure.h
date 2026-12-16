@@ -657,6 +657,16 @@ private:
 /// 登录密码（U）已修改但本地配置未保存的 ERROR 通知正文。
 [[nodiscard]] std::string password_config_save_failed_message(const std::string& display_name);
 
+/// 改密失败原因脱敏（契约 td-account-ops 安全约束 / #931）：把 `msg` 中出现的本次请求
+/// `old_password` / `new_password` 原文子串替换为 `"******"`，仅用于改密失败 RSP 的
+/// `error_msg` 与失败通知正文（防止柜台 `ErrorMsg` 回显密码）。
+///
+/// 边界：空 secret 不参与替换；同一位置同时命中两 secret 时优先更长的那个；替换结果不再
+/// 递归扫描（secret 为 `"******"` 或含 `*` 时不会死循环）；无命中原样返回。
+[[nodiscard]] std::string redact_password_update_secrets(std::string_view msg,
+                                                         std::string_view old_password,
+                                                         std::string_view new_password);
+
 /// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
 ///
 /// 唯一出处：vendored `third_party/ctp/{linux,windows}/error.xml` 的

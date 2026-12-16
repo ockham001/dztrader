@@ -6,7 +6,8 @@
 #include <string_view>
 #include <vector>
 
-#include <dztrader/data_type.h>  // DzAccountState
+#include <dztrader/data_type.h>                // DzAccountState
+#include <dztrader/platform/td_account_ops.h>  // DzPasswordUpdateReq（契约唯一类型源）
 
 #include "common/trading_calendar.h"  // AutoLoginSchedView (自动调度决策入参)
 #include "td/td_config.h"
@@ -104,17 +105,11 @@ bool parse_td_refresh_req(std::string_view payload, TdRefreshReq* out, std::stri
 
 /// DZ_FRAME_TD_PASSWORD_UPDATE_REQ payload（契约 td-account-ops「修改密码」/ #931）。
 ///
-/// `password_type`：`"U"`=交易登录密码、`"A"`=资金密码；`currency_id` 仅 `"A"` 必填，
-/// `"U"` 时解析层忽略输入并恒置空。密码字段为敏感值，只供 CTP 请求构造与会话内存回写，
-/// 不得出现在日志 / 通知 / RSP / 错误原因中。
-struct TdPasswordUpdateReq {
-    std::string account_id;     ///< 目标账户（非空，≤12 字节，CTP InvestorID[13]）
-    std::string password_type;  ///< "U" / "A"
-    std::string old_password;   ///< 旧密码（敏感，非空，≤40 字节，CTP Password[41]）
-    std::string new_password;   ///< 新密码（敏感，非空，≤40 字节，CTP Password[41]）
-    std::string currency_id;    ///< "A" 必填非空 ≤3 字节；"U" 忽略（恒为空串）
-    int32_t request_id = 0;     ///< 调用方追踪 ID（JSON 整数，1..INT32_MAX）
-};
+/// 字段与 JSON 键集合的**唯一真相源**是平台头 `platform::DzPasswordUpdateReq`（与批量撤单
+/// 直接复用平台类型的口径一致）；本别名仅保留 td 侧既有符号名，不重复定义字段。
+/// 密码字段为敏感值，只供 CTP 请求构造、会话内存回写与失败原因脱敏，不得出现在日志 /
+/// 通知 / RSP / 错误原因中。解析校验见 `parse_td_password_update_req`。
+using TdPasswordUpdateReq = platform::DzPasswordUpdateReq;
 
 /// 解析并校验 TD_PASSWORD_UPDATE_REQ JSON payload（契约 td-account-ops「校验」）。
 ///

@@ -1623,13 +1623,13 @@ describe('TdInterfaceCard · 行操作「更多」菜单与改密入口（#931�
     wrapper.unmount()
   })
 
-  it('账户 Ready 判定：状态镜像非 Ready（如登录中/失败态）时禁用，即使进度已到端点', async () => {
+  it('账户 Ready 判据（isTdAccountReady）：状态镜像优先——非 Ready 时禁用，即使进度已到端点', async () => {
     const store = await prepare()
     const { wrapper } = mountCard(store)
     useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 10 })
     await flushPromises()
     await wrapper.setProps({ tdInterface: store.interfaces[0] })
-    // 状态镜像到达后优先于进度：LoggedIn 不是 Ready（未完成登录链/未就绪），不能改密
+    // 状态镜像存在且非 Ready（LoggedIn）时以状态镜像为准，即使进度已到端点也不能改密
     await setStatusReady(store, wrapper, {
       state: 'LoggedIn',
       progress_current: 10,
@@ -1641,7 +1641,7 @@ describe('TdInterfaceCard · 行操作「更多」菜单与改密入口（#931�
     wrapper.unmount()
   })
 
-  it('账户 Ready 判定回落：状态镜像尚未到达时，进度到 max 视为就绪可改密', async () => {
+  it('账户 Ready 判据（isTdAccountReady）：状态镜像未到达不回落进度端点；无 REST 信封可回落时保守禁用', async () => {
     const store = await prepare()
     const { wrapper } = mountCard(store)
     useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 10 })
@@ -1649,7 +1649,13 @@ describe('TdInterfaceCard · 行操作「更多」菜单与改密入口（#931�
     await wrapper.setProps({ tdInterface: store.interfaces[0] })
     await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
     const item = wrapper.find('[data-test="more-menu-item-change_password"]')
-    expect(item.attributes('disabled')).toBeUndefined()
+    // 进度到 max 不再是就绪判据（共享判据 isTdAccountReady 只回落 REST 信封 online_accounts；
+    // 交易账户页不加载委托/资金 REST 信封，状态帧未到达时保守禁用，等 td_rtn_status 到达）
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('title')).toContain('未就绪')
+    // 状态帧到达 Ready 后立刻可用（状态镜像为唯一致用依据）
+    await setStatusReady(store, wrapper)
+    expect(wrapper.find('[data-test="more-menu-item-change_password"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 

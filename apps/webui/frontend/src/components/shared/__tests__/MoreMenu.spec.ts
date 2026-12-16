@@ -1,6 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { defineComponent, h, nextTick } from 'vue'
 import MoreMenu, { type MoreMenuItem } from '../MoreMenu.vue'
 
 // 共享「更多」菜单（#931）：无障碍语义沿用侧栏用户菜单（#206）：
@@ -196,6 +196,62 @@ describe('MoreMenu 键盘、Esc、点击外部', () => {
     outside.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await nextTick()
     expect(menu(w).exists()).toBe(false)
+  })
+
+  it('多实例互斥：先开 A 再点 B 触发器 → A 关闭、仅 B 打开；B 菜单项与外部点击行为保持', async () => {
+    const onA = vi.fn()
+    const onB = vi.fn()
+    const Host = defineComponent({
+      setup: () => () => h('div', [
+        h(MoreMenu, {
+          items: ITEMS,
+          triggerTestId: 'more-a',
+          ariaLabel: '更多 A',
+          onSelect: onA,
+        }),
+        h(MoreMenu, {
+          items: ITEMS,
+          triggerTestId: 'more-b',
+          ariaLabel: '更多 B',
+          onSelect: onB,
+        }),
+      ]),
+    })
+    wrapper = mount(Host, { attachTo: document.body })
+    const triggerA = () => wrapper!.find('[data-test="more-a"]')
+    const triggerB = () => wrapper!.find('[data-test="more-b"]')
+
+    // 打开 A：仅 A 的菜单存在
+    await triggerA().trigger('click')
+    expect(triggerA().attributes('aria-expanded')).toBe('true')
+    expect(triggerB().attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('[role="menu"]')).toHaveLength(1)
+    expect(triggerA().element.parentElement!.querySelector('[role="menu"]')).not.toBeNull()
+
+    // 点 B 触发器（@click.stop 阻止冒泡）：旧冒泡监听不会关 A，导致双菜单并存；
+    // 修复后旧菜单先关闭，仅 B 打开
+    await triggerB().trigger('click')
+    expect(triggerA().attributes('aria-expanded')).toBe('false')
+    expect(triggerB().attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll('[role="menu"]')).toHaveLength(1)
+    expect(triggerA().element.parentElement!.querySelector('[role="menu"]')).toBeNull()
+    expect(triggerB().element.parentElement!.querySelector('[role="menu"]')).not.toBeNull()
+
+    // 点击 B 菜单项：只因 B 的选择触发 onB、菜单关闭、焦点回到 B 触发器
+    await wrapper.find('[data-test="more-menu-item-change_password"]').trigger('click')
+    expect(onB).toHaveBeenCalledWith('change_password')
+    expect(onA).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[role="menu"]')).toHaveLength(0)
+    expect(triggerB().attributes('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(triggerB().element)
+
+    // 打开 A 后点击外部：A 仍按「点击外部关闭」收起
+    await triggerA().trigger('click')
+    expect(triggerA().attributes('aria-expanded')).toBe('true')
+    document.body.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await nextTick()
+    expect(triggerA().attributes('aria-expanded')).toBe('false')
+    expect(wrapper.findAll('[role="menu"]')).toHaveLength(0)
   })
 
   it('菜单项上按 Tab 收起菜单（不 preventDefault，让焦点自然移动）', async () => {

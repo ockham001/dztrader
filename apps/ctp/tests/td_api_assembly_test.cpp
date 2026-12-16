@@ -534,6 +534,51 @@ TEST_F(TdApiAssemblyTest, UserPasswordUpdateRejectedKeepsSessionAndConfig) {
     shutdown_via_frame_and_join();
 }
 
+TEST_F(TdApiAssemblyTest, PasswordUpdateRspErrorEchoRedactsSecrets) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    const std::string old_password = "OldEchoPw931";
+    const std::string new_password = "NewEchoPw931";
+    const std::string expected_report = "bad password ****** / ****** / ******";
+
+    backend().push_step(test::FakeRequestKind::kUserPasswordUpdate,
+                        test::FakeStep::reject(24, "bad password " + old_password + " / " +
+                                                       new_password + " / " + new_password));
+    ASSERT_TRUE(write_password_update_req(make_password_req("U", old_password, new_password, 750)));
+    ASSERT_TRUE(pump_until([this, &expected_report] {
+        const auto rsps = password_update_rsp_frames();
+        if (rsps.size() != 1) {
+            return false;
+        }
+        for (const auto& notify : notify_ui_frames()) {
+            if (notify.value("message", std::string()).find(expected_report) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    })) << "expected redacted failure RSP and NOTIFY_UI";
+
+    const auto rsps = password_update_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("password_type", std::string()), "U");
+    EXPECT_EQ(rsps[0].value("error_id", -1), 24);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string()), expected_report);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 750);
+    EXPECT_EQ(rsps[0].dump().find(old_password), std::string::npos);
+    EXPECT_EQ(rsps[0].dump().find(new_password), std::string::npos);
+
+    const auto failures = notify_ui_with_message("交易登录密码修改失败");
+    ASSERT_EQ(failures.size(), 1u);
+    EXPECT_EQ(failures[0].value("message", std::string()),
+              "交易账户 acc1 交易登录密码修改失败：" + expected_report);
+    EXPECT_EQ(failures[0].value("level", std::string()), "error");
+    EXPECT_EQ(failures[0].value("popup", true), false);
+    EXPECT_EQ(failures[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(failures[0].dump().find(old_password), std::string::npos);
+    EXPECT_EQ(failures[0].dump().find(new_password), std::string::npos);
+    EXPECT_EQ(configured_password(), "secret");
+    shutdown_via_frame_and_join();
+}
+
 TEST_F(TdApiAssemblyTest, UserPasswordUpdateSaveFailureKeepsSessionAndNewPassword) {
     ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
     const std::string raw_before = config_file_raw();
