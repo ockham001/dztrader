@@ -113,6 +113,15 @@ public:
                                        int nRequestID,
                                        bool bIsLast) override;
     void OnRtnFromBankToFutureByFuture(CThostFtdcRspTransferField* pRspTransfer) override;
+    void OnRspFromFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                       CThostFtdcRspInfoField* pRspInfo,
+                                       int nRequestID,
+                                       bool bIsLast) override;
+    void OnRtnFromFutureToBankByFuture(CThostFtdcRspTransferField* pRspTransfer) override;
+    void OnErrRtnBankToFutureByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                      CThostFtdcRspInfoField* pRspInfo) override;
+    void OnErrRtnFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                      CThostFtdcRspInfoField* pRspInfo) override;
 
 private:
     std::string account_id_;

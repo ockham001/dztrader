@@ -21,10 +21,14 @@
 namespace dztrader::platform {
 
 /// 出入金请求（dzweb → td）。JSON key 顺序 = 字段声明顺序（GoldenJson 锁定）。
+///
+/// `trade_code` 只允许 `"202001"`（入金，银行→期货）与 `"202002"`（出金，期货→银行）；
+/// 旧 `"204002"`（银行余额查询）已从转账协议删除（ADR 0087 决策 3；独立余额查询帧在
+/// #934 落地）。`request_id` 为 dzweb 分配的正整数（int32），RSP/RTN 原样回填。
 struct DzTransferReq {
     /// 目标交易账户 ID（必填）
     std::string account_id;
-    /// CTP 交易代码（必填）: "202001"=银行→期货, "202002"=期货→银行, "204002"=查询
+    /// CTP 交易代码（必填）: "202001"=银行→期货, "202002"=期货→银行
     std::string trade_code;
     /// 银行代码
     std::string bank_id;
@@ -40,7 +44,7 @@ struct DzTransferReq {
     double trade_amount = 0.0;
     /// 0=个人，1=机构
     int32_t cust_type = 0;
-    /// 请求追踪 ID
+    /// 请求追踪 ID（必填，正整数；RSP/RTN 原样回填）
     int32_t request_id = 0;
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzTransferReq,
@@ -56,19 +60,24 @@ struct DzTransferReq {
                                                 request_id)
 };
 
-/// 出入金响应：DZ_FRAME_TD_TRANSFER_RSP（OnRsp 即时受理）与 DZ_FRAME_TD_TRANSFER_RTN
-/// （OnRtn 银行权威结果）共用本 schema。
+/// 出入金响应：DZ_FRAME_TD_TRANSFER_RSP（即时失败/拒绝通道，OnRsp/OnErrRtn/td 本地拒绝）
+/// 与 DZ_FRAME_TD_TRANSFER_RTN（OnRtn 银行权威最终结果）共用本 schema。
+///
+/// 语义（ADR 0087 决策 1）：RSP 只在 `error_id != 0` 时写（成功不写 RSP）；RTN 是银行最终
+/// 结果，`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，其余 `error_id == 0`
+/// 视为成功。旧 `bank_balance` 字段已删除（ADR 0087 决策 3；银行余额查询另立独立帧）。
+/// `request_id` 回填请求的平台编号；无法唯一关联时为 0（不误清前端 pending）。
 struct DzTransferRsp {
     /// 目标交易账户 ID
     std::string account_id;
+    /// 原样回填请求的平台追踪 ID（正整数；无法关联时为 0）
+    int32_t request_id = 0;
     /// 原样回传请求的交易代码
     std::string trade_code;
-    /// 0=成功；非 0 为 CTP 错误码
+    /// 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）
     int32_t error_id = 0;
     /// 错误描述（UTF-8；成功为空串）
     std::string error_msg;
-    /// CTP 出入金字段无银行余额，恒 0
-    double bank_balance = 0.0;
     /// 金额
     double trade_amount = 0.0;
     /// CTP TransferStatus 原始单字符；空串=CTP 未返回（'\0'）
@@ -78,10 +87,10 @@ struct DzTransferRsp {
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzTransferRsp,
                                                 account_id,
+                                                request_id,
                                                 trade_code,
                                                 error_id,
                                                 error_msg,
-                                                bank_balance,
                                                 trade_amount,
                                                 transfer_status,
                                                 time)

@@ -16,7 +16,7 @@ import type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 } from './generated'
@@ -32,7 +32,7 @@ export type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 }
@@ -251,6 +251,43 @@ export interface TdChangeAccountPasswordBody {
 export interface TdChangeAccountPasswordResponse {
   ok: boolean
   /** dzweb 进程内唯一正整数；前端据此把随后到达的改密结果关联到本次请求 */
+  request_id: number
+}
+
+/** 出入金方向（契约 rest §2.9.19 / 契约 td-account-ops）：in=入金（银行→期货），out=出金（期货→银行） */
+export type TdTransferDirection = 'in' | 'out'
+
+/**
+ * `POST /api/td/accounts/{account_id}/transfer` 请求体（契约 rest §2.9.19 / 契约 td-account-ops
+ * TransferReq）：
+ * - `direction` → 服务端映射 `trade_code`（`in`→`202001`、`out`→`202002`）；
+ * - `amount` 有限 number 且 > 0、最多两位小数；
+ * - 字符串字段按协议字节上限校验（bank_id ≤ 3、bank_account ≤ 40、bank_password/future_password
+ *   ≤ 40、currency_id ≤ 3），服务端不截断；
+ * - 密码字段（`bank_password`/`future_password`）只在 SHM 帧内传输，不得落日志/响应/本地存储。
+ */
+export interface TdTransferBody {
+  direction: TdTransferDirection
+  amount: number
+  bank_id: string
+  bank_account: string
+  bank_password: string
+  future_password: string
+  /** 币种；缺省 CNY；给出时须非空且 ≤ 3 字节 */
+  currency_id?: string
+  /** 0=个人（缺省），1=机构 */
+  cust_type?: 0 | 1
+}
+
+/**
+ * `POST /api/td/accounts/{account_id}/transfer` 成功响应（契约 rest §2.9.19）：
+ * `200 {ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
+ * `td_transfer_rsp` / `td_transfer_rtn`（同 `account_id` + 同 `request_id`，契约 webui-ws §5
+ * 第 22 条）异步到达。
+ */
+export interface TdTransferResponse {
+  ok: true
+  /** dzweb 进程内唯一正整数；前端据此把随后到达的出入金结果关联到本次请求 */
   request_id: number
 }
 

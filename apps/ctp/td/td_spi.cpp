@@ -515,6 +515,77 @@ void TdSpi::OnRtnFromBankToFutureByFuture(CThostFtdcRspTransferField* pRspTransf
     }
 }
 
+void TdSpi::OnRspFromFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                          CThostFtdcRspInfoField* pRspInfo,
+                                          int nRequestID,
+                                          bool bIsLast) {
+    try {
+        if (pRspInfo && pRspInfo->ErrorID != 0) {
+            SPDLOG_ERROR("td transfer rsp error | account={} direction=future_to_bank error_id={}",
+                         account_id_, pRspInfo->ErrorID);
+        }
+        event_queue_->push(
+            EventType::OnRspFromFutureToBankByFuture,
+            new OnRspFromFutureToBankByFutureField{
+                .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .request_id = nRequestID,
+                .is_last = bIsLast,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td transfer rsp push failed | account={} direction=future_to_bank error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnFromFutureToBankByFuture(CThostFtdcRspTransferField* pRspTransfer) {
+    if (pRspTransfer == nullptr) {
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnFromFutureToBankByFuture,
+                           new OnRtnFromFutureToBankByFutureField{.rsp_transfer = *pRspTransfer,
+                                                                  .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn transfer push failed | account={} direction=future_to_bank error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnErrRtnBankToFutureByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                         CThostFtdcRspInfoField* pRspInfo) {
+    try {
+        event_queue_->push(
+            EventType::OnErrRtnBankToFutureByFuture,
+            new OnErrRtnBankToFutureByFutureField{
+                .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td err rtn transfer push failed | account={} direction=bank_to_future error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnErrRtnFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                         CThostFtdcRspInfoField* pRspInfo) {
+    try {
+        event_queue_->push(
+            EventType::OnErrRtnFutureToBankByFuture,
+            new OnErrRtnFutureToBankByFutureField{
+                .req_transfer = pReqTransfer ? std::make_optional(*pReqTransfer) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td err rtn transfer push failed | account={} direction=future_to_bank error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
 // NOLINTEND
 
 }  // namespace dztrader::ctp

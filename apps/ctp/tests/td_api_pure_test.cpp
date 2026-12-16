@@ -1792,3 +1792,232 @@ TEST(EvaluateTdSchedDecisionTest, MatchesEvaluateSchedActionForNormalScheduling)
 }
 
 }  // namespace dztrader::ctp
+
+namespace dztrader::ctp {
+
+// ============================================================================
+// parse_td_transfer_req（契约 td-account-ops「出入金」/ #932）
+// ============================================================================
+
+namespace {
+
+nlohmann::json make_transfer_json() {
+    return nlohmann::json{{"account_id", "acc1"},
+                          {"trade_code", "202001"},
+                          {"bank_id", "1"},
+                          {"bank_account", "6222020200112233"},
+                          {"bank_password", "bank-secret"},
+                          {"future_password", "future-secret"},
+                          {"trade_amount", 10000.0},
+                          {"request_id", 42}};
+}
+
+std::string dump_transfer(const nlohmann::json& j) { return j.dump(); }
+
+}  // namespace
+
+TEST(ParseTdTransferReqTest, ValidDepositAndWithdrawWithDefaults) {
+    TdTransferReq req;
+    std::string error;
+    ASSERT_TRUE(parse_td_transfer_req(dump_transfer(make_transfer_json()), &req, &error)) << error;
+    EXPECT_EQ(req.account_id, "acc1");
+    EXPECT_EQ(req.trade_code, "202001");
+    EXPECT_EQ(req.bank_id, "1");
+    EXPECT_EQ(req.bank_account, "6222020200112233");
+    EXPECT_EQ(req.bank_password, "bank-secret");
+    EXPECT_EQ(req.future_password, "future-secret");
+    EXPECT_EQ(req.trade_amount, 10000.0);
+    EXPECT_EQ(req.request_id, 42);
+    EXPECT_EQ(req.currency_id, "CNY") << "missing currency_id normalizes to CNY";
+    EXPECT_EQ(req.cust_type, 0);
+
+    auto withdraw = make_transfer_json();
+    withdraw["trade_code"] = "202002";
+    withdraw["currency_id"] = "";
+    withdraw["cust_type"] = 1;
+    withdraw["request_id"] = 2147483647;
+    ASSERT_TRUE(parse_td_transfer_req(dump_transfer(withdraw), &req, &error)) << error;
+    EXPECT_EQ(req.trade_code, "202002");
+    EXPECT_EQ(req.currency_id, "CNY") << "empty currency_id normalizes to CNY";
+    EXPECT_EQ(req.cust_type, 1);
+    EXPECT_EQ(req.request_id, 2147483647);
+}
+
+TEST(ParseTdTransferReqTest, RequestIdMustBePositiveJsonInteger) {
+    TdTransferReq req;
+    std::string error;
+    for (const auto& bad : {nlohmann::json(0), nlohmann::json(-1), nlohmann::json(2147483648LL),
+                            nlohmann::json(1.5), nlohmann::json("42"), nlohmann::json(true),
+                            nlohmann::json(false), nlohmann::json(nullptr)}) {
+        auto j = make_transfer_json();
+        j["request_id"] = bad;
+        EXPECT_FALSE(parse_td_transfer_req(dump_transfer(j), &req, &error))
+            << "request_id=" << bad.dump();
+        EXPECT_EQ(error, "invalid_request_id");
+    }
+    auto missing = make_transfer_json();
+    missing.erase("request_id");
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_request_id");
+    // 巨大无符号整数（> INT64_MAX）不得触发 get<int64_t> 异常。
+    const std::string huge =
+        R"({"account_id":"acc1","trade_code":"202001","bank_id":"1","bank_account":"6222020200112233","bank_password":"b","future_password":"f","trade_amount":1,"request_id":18446744073709551615})";
+    EXPECT_FALSE(parse_td_transfer_req(huge, &req, &error));
+    EXPECT_EQ(error, "invalid_request_id");
+}
+
+TEST(ParseTdTransferReqTest, TradeCodeOnlyAcceptsDepositAndWithdraw) {
+    TdTransferReq req;
+    std::string error;
+    for (const auto& bad : {nlohmann::json("204002"), nlohmann::json("202003"), nlohmann::json(""),
+                            nlohmann::json(202001), nlohmann::json(nullptr)}) {
+        auto j = make_transfer_json();
+        j["trade_code"] = bad;
+        EXPECT_FALSE(parse_td_transfer_req(dump_transfer(j), &req, &error))
+            << "trade_code=" << bad.dump();
+        EXPECT_EQ(error, "invalid_trade_code");
+    }
+    auto missing = make_transfer_json();
+    missing.erase("trade_code");
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_trade_code");
+}
+
+TEST(ParseTdTransferReqTest, TradeAmountMustBePositiveFiniteNumber) {
+    TdTransferReq req;
+    std::string error;
+    for (const auto& bad : {nlohmann::json(0), nlohmann::json(0.0), nlohmann::json(-1.0),
+                            nlohmann::json("100"), nlohmann::json(true), nlohmann::json(nullptr)}) {
+        auto j = make_transfer_json();
+        j["trade_amount"] = bad;
+        EXPECT_FALSE(parse_td_transfer_req(dump_transfer(j), &req, &error))
+            << "trade_amount=" << bad.dump();
+        EXPECT_EQ(error, "invalid_trade_amount");
+    }
+    auto missing = make_transfer_json();
+    missing.erase("trade_amount");
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_trade_amount");
+}
+
+TEST(ParseTdTransferReqTest, CustTypeMustBeZeroOrOneInteger) {
+    TdTransferReq req;
+    std::string error;
+    for (const auto& bad : {nlohmann::json(2), nlohmann::json(-1), nlohmann::json(1.5),
+                            nlohmann::json("0"), nlohmann::json(true), nlohmann::json(nullptr)}) {
+        auto j = make_transfer_json();
+        j["cust_type"] = bad;
+        EXPECT_FALSE(parse_td_transfer_req(dump_transfer(j), &req, &error))
+            << "cust_type=" << bad.dump();
+        EXPECT_EQ(error, "invalid_cust_type");
+    }
+    auto ok0 = make_transfer_json();
+    ok0["cust_type"] = 0;
+    ASSERT_TRUE(parse_td_transfer_req(dump_transfer(ok0), &req, &error)) << error;
+    EXPECT_EQ(req.cust_type, 0);
+    auto ok1 = make_transfer_json();
+    ok1["cust_type"] = 1;
+    ASSERT_TRUE(parse_td_transfer_req(dump_transfer(ok1), &req, &error)) << error;
+    EXPECT_EQ(req.cust_type, 1);
+}
+
+TEST(ParseTdTransferReqTest, FieldLengthBoundsAndEmptyStrings) {
+    TdTransferReq req;
+    std::string error;
+    struct Case {
+        const char* key;
+        std::size_t max_len;
+        const char* error_code;
+    };
+    const Case cases[] = {
+        {"account_id", 12, "invalid_account_id"},
+        {"bank_id", 3, "invalid_bank_id"},
+        {"bank_account", 40, "invalid_bank_account"},
+        {"bank_password", 40, "invalid_bank_password"},
+        {"future_password", 40, "invalid_future_password"},
+        {"currency_id", 3, "invalid_currency_id"},
+    };
+    for (const Case& c : cases) {
+        auto ok = make_transfer_json();
+        ok[c.key] = std::string(c.max_len, 'x');
+        ASSERT_TRUE(parse_td_transfer_req(dump_transfer(ok), &req, &error))
+            << c.key << " error=" << error;
+
+        auto too_long = make_transfer_json();
+        too_long[c.key] = std::string(c.max_len + 1, 'y');
+        EXPECT_FALSE(parse_td_transfer_req(dump_transfer(too_long), &req, &error)) << c.key;
+        EXPECT_EQ(error, c.error_code) << c.key;
+        EXPECT_EQ(error.find("yyyy"), std::string::npos) << "error must not echo field value";
+
+        auto empty = make_transfer_json();
+        empty[c.key] = "";
+        if (std::string_view(c.key) == "currency_id") {
+            ASSERT_TRUE(parse_td_transfer_req(dump_transfer(empty), &req, &error)) << error;
+            EXPECT_EQ(req.currency_id, "CNY");
+        } else {
+            EXPECT_FALSE(parse_td_transfer_req(dump_transfer(empty), &req, &error)) << c.key;
+            EXPECT_EQ(error, c.error_code) << c.key;
+        }
+
+        for (const auto& bad_type : {nlohmann::json(123), nlohmann::json(true),
+                                     nlohmann::json(nullptr), nlohmann::json::object()}) {
+            auto wrong_type = make_transfer_json();
+            wrong_type[c.key] = bad_type;
+            if (std::string_view(c.key) == "currency_id") {
+                EXPECT_FALSE(parse_td_transfer_req(dump_transfer(wrong_type), &req, &error))
+                    << c.key;
+                EXPECT_EQ(error, "invalid_currency_id");
+            } else {
+                EXPECT_FALSE(parse_td_transfer_req(dump_transfer(wrong_type), &req, &error))
+                    << c.key;
+                EXPECT_EQ(error, c.error_code) << c.key;
+            }
+        }
+    }
+}
+
+TEST(ParseTdTransferReqTest, PasswordNeverAppearsInError) {
+    TdTransferReq req;
+    std::string error;
+    // 超长密码拒绝：原因码不得回显密码值。
+    auto long_bank = make_transfer_json();
+    long_bank["bank_password"] = std::string(41, 'B');
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(long_bank), &req, &error));
+    EXPECT_EQ(error, "invalid_bank_password");
+    EXPECT_EQ(error.find('B'), std::string::npos);
+    auto long_future = make_transfer_json();
+    long_future["future_password"] = std::string(41, 'F');
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(long_future), &req, &error));
+    EXPECT_EQ(error, "invalid_future_password");
+    EXPECT_EQ(error.find('F'), std::string::npos);
+    // null 密码字段：错误信息也不得回显任何密码值（按字段专属原因码拒绝）。
+    auto null_pass = make_transfer_json();
+    null_pass["bank_password"] = nullptr;
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(null_pass), &req, &error));
+    EXPECT_EQ(error, "invalid_bank_password");
+}
+
+TEST(ParseTdTransferReqTest, UnknownFieldsIgnoredAndInvalidShapesRejected) {
+    TdTransferReq req;
+    std::string error;
+    auto with_extra = make_transfer_json();
+    with_extra["extra"] = nlohmann::json::object({{"nested", true}});
+    with_extra["another"] = "ignored";
+    ASSERT_TRUE(parse_td_transfer_req(dump_transfer(with_extra), &req, &error)) << error;
+
+    EXPECT_FALSE(parse_td_transfer_req("{not-json", &req, &error));
+    EXPECT_EQ(error, "invalid_json");
+    for (const char* payload : {"null", "[]", "\"text\"", "123", "true"}) {
+        EXPECT_FALSE(parse_td_transfer_req(payload, &req, &error)) << payload;
+        EXPECT_EQ(error, "payload_not_object") << payload;
+    }
+    // 任意位置 null 一律拒绝（含未知嵌套字段）。
+    auto nested_null = make_transfer_json();
+    nested_null["extra"] = nlohmann::json{{"a", nlohmann::json::array({1, nullptr})}};
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(nested_null), &req, &error));
+    EXPECT_EQ(error, "invalid_json");
+    EXPECT_FALSE(parse_td_transfer_req(dump_transfer(make_transfer_json()), nullptr, &error));
+    EXPECT_EQ(error, "null_output");
+}
+
+}  // namespace dztrader::ctp

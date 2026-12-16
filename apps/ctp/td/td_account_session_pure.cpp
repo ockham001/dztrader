@@ -596,7 +596,7 @@ std::string instruments_queried_message(const std::string& display_name, std::si
     return std::format("账户 {} 查询到 {} 个合约", display_name, count);
 }
 
-std::string password_update_failure_reason(const std::string& error_msg, int error_id) {
+std::string result_failure_reason(const std::string& error_msg, int error_id) {
     if (!error_msg.empty()) {
         return error_msg;
     }
@@ -634,18 +634,54 @@ std::string password_config_save_failed_message(const std::string& display_name)
                        display_name);
 }
 
-std::string redact_password_update_secrets(std::string_view msg,
-                                           std::string_view old_password,
-                                           std::string_view new_password) {
-    // 单次自左向右扫描原文：匹配到旧/新密码（同位置取较长者）即输出掩码并跳过原文 secret
-    // 长度；掩码不再参与后续匹配，因此 secret 等于/包含 "*" 或 "******" 时也不会死循环。
+const char* transfer_direction_label(std::string_view trade_code) noexcept {
+    if (trade_code == "202001") {
+        return "入金";
+    }
+    if (trade_code == "202002") {
+        return "出金";
+    }
+    return "转账";
+}
+
+std::string transfer_failed_message(const std::string& display_name,
+                                    std::string_view trade_code,
+                                    double amount,
+                                    const std::string& reason) {
+    return std::format("交易账户 {} {} {:.2f} 元失败：{}", display_name,
+                       transfer_direction_label(trade_code), amount, reason);
+}
+
+std::string transfer_success_message(const std::string& display_name,
+                                     std::string_view trade_code,
+                                     double amount) {
+    return std::format("交易账户 {} {} {:.2f} 元成功", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
+std::string transfer_reversed_message(const std::string& display_name,
+                                      std::string_view trade_code,
+                                      double amount) {
+    return std::format("交易账户 {} {} {:.2f} 元已被冲正", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
+namespace {
+
+/// 失败原因脱敏的唯一实现（改密 / 出入金共用）：把 `msg` 中出现的两个 secret 原文子串
+/// 替换为 `******`。单次自左向右扫描：匹配到任一 secret（同位置取较长者）即输出掩码并
+/// 跳过原文 secret 长度；掩码不再参与后续匹配，因此 secret 等于/包含 "*" 或 "******" 时
+/// 也不会死循环。空 secret 不参与替换。
+std::string redact_two_secrets(std::string_view msg,
+                               std::string_view first_secret,
+                               std::string_view second_secret) {
     constexpr std::string_view kMask = "******";
     std::string out;
     out.reserve(msg.size());
     std::size_t pos = 0;
     while (pos < msg.size()) {
         std::size_t matched_len = 0;
-        for (const std::string_view secret : {old_password, new_password}) {
+        for (const std::string_view secret : {first_secret, second_secret}) {
             if (secret.empty() || secret.size() <= matched_len ||
                 pos + secret.size() > msg.size()) {
                 continue;
@@ -663,6 +699,20 @@ std::string redact_password_update_secrets(std::string_view msg,
         }
     }
     return out;
+}
+
+}  // namespace
+
+std::string redact_password_update_secrets(std::string_view msg,
+                                           std::string_view old_password,
+                                           std::string_view new_password) {
+    return redact_two_secrets(msg, old_password, new_password);
+}
+
+std::string redact_transfer_secrets(std::string_view msg,
+                                    std::string_view bank_password,
+                                    std::string_view future_password) {
+    return redact_two_secrets(msg, bank_password, future_password);
 }
 
 bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {

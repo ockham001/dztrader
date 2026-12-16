@@ -228,6 +228,113 @@ std::optional<TdPasswordUpdateInput> parse_password_update_body(const nlohmann::
     return input;
 }
 
+/// 契约 rest §2.9.19 请求体的解析结果：字段校验通过后的转账参数。
+/// 敏感字段（bank_password / future_password）只存在于本结构体与待写帧中，不进日志/响应。
+struct TdTransferInput {
+    std::string account_id;       ///< 路径参数（body 中的同名字段忽略）
+    std::string trade_code;       ///< "202001"=入金，"202002"=出金
+    double amount = 0.0;          ///< 有限、> 0、最多两位小数
+    std::string bank_id;          ///< 非空且 ≤ 3 字节
+    std::string bank_account;     ///< 非空且 ≤ 40 字节
+    std::string bank_password;    ///< 敏感，非空且 ≤ 40 字节
+    std::string future_password;  ///< 敏感，非空且 ≤ 40 字节
+    std::string currency_id;      ///< 缺省 "CNY"，给出时非空且 ≤ 3 字节
+    int32_t cust_type = 0;        ///< 0=个人，1=机构（缺省 0）
+};
+
+/// 契约 rest §2.9.19 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
+/// 容量按 CTP 定长字段：bank_id ≤ 3（`TThostFtdcBankIDType[4]`）、bank_account /
+/// bank_password / future_password ≤ 40、currency_id ≤ 3（`TThostFtdcCurrencyIDType[4]`）；
+/// 超长一律拒绝，不静默截断。`amount` 必须为有限数字、> 0 且最多两位小数（不截断/不舍入）。
+/// `account_id` 以路径参数为准（body 中的同名字段忽略）；未知字段忽略。
+std::optional<TdTransferInput> parse_transfer_body(const nlohmann::json& body,
+                                                   const std::string& account_id) {
+    if (!body.is_object()) {
+        return std::nullopt;
+    }
+    TdTransferInput input;
+    input.account_id = account_id;
+
+    // direction：必填 string，"in"/"out" 映射到 CTP trade_code；其它值 400。
+    const auto direction_it = body.find("direction");
+    if (direction_it == body.end() || !direction_it->is_string()) {
+        return std::nullopt;
+    }
+    const auto direction = direction_it->get<std::string>();
+    if (direction == "in") {
+        input.trade_code = "202001";
+    } else if (direction == "out") {
+        input.trade_code = "202002";
+    } else {
+        return std::nullopt;
+    }
+
+    // amount：必填 number（非 bool/非 string），有限且 > 0，最多两位小数。
+    const auto amount_it = body.find("amount");
+    if (amount_it == body.end() || !amount_it->is_number()) {
+        return std::nullopt;
+    }
+    input.amount = amount_it->get<double>();
+    if (!std::isfinite(input.amount) || input.amount <= 0.0) {
+        return std::nullopt;
+    }
+    const double cents = input.amount * 100.0;
+    if (!std::isfinite(cents) || std::fabs(cents - std::round(cents)) > 1e-9) {
+        return std::nullopt;
+    }
+
+    constexpr size_t kBankIdMaxBytes = 3;
+    constexpr size_t kBankAccountMaxBytes = 40;
+    constexpr size_t kPasswordMaxBytes = 40;
+    constexpr size_t kCurrencyMaxBytes = 3;
+    const auto bank_id = read_bounded_string(body, "bank_id", kBankIdMaxBytes);
+    const auto bank_account = read_bounded_string(body, "bank_account", kBankAccountMaxBytes);
+    const auto bank_password = read_bounded_string(body, "bank_password", kPasswordMaxBytes);
+    const auto future_password = read_bounded_string(body, "future_password", kPasswordMaxBytes);
+    if (!bank_id.has_value() || !bank_account.has_value() || !bank_password.has_value() ||
+        !future_password.has_value()) {
+        return std::nullopt;
+    }
+    input.bank_id = *bank_id;
+    input.bank_account = *bank_account;
+    input.bank_password = *bank_password;
+    input.future_password = *future_password;
+
+    // currency_id：可选，缺省 "CNY"；给出时必须非空 string 且 ≤ 3 字节。
+    const auto currency_it = body.find("currency_id");
+    if (currency_it == body.end()) {
+        input.currency_id = "CNY";
+    } else {
+        const auto currency_id = read_bounded_string(body, "currency_id", kCurrencyMaxBytes);
+        if (!currency_id.has_value()) {
+            return std::nullopt;
+        }
+        input.currency_id = *currency_id;
+    }
+
+    // cust_type：可选 JSON 整数，缺省 0，仅 0（个人）/ 1（机构）。
+    const auto cust_type_it = body.find("cust_type");
+    if (cust_type_it != body.end()) {
+        if (!cust_type_it->is_number_integer()) {
+            return std::nullopt;
+        }
+        if (cust_type_it->is_number_unsigned()) {
+            const auto value = cust_type_it->get<uint64_t>();
+            if (value > 1U) {
+                return std::nullopt;
+            }
+            input.cust_type = static_cast<int32_t>(value);
+        } else {
+            const auto value = cust_type_it->get<int64_t>();
+            if (value != 0 && value != 1) {
+                return std::nullopt;
+            }
+            input.cust_type = static_cast<int32_t>(value);
+        }
+    }
+    return input;
+}
+
 // ===== 结算单归档端点（#739）：只读 `settlement_statements` 的实现 =====
 
 /// `GET /api/td/settlement_statements` 的读库结局（三态互斥）：命中 = `content` 有值；
@@ -1049,6 +1156,72 @@ void TdCtrl::change_password(const drogon::HttpRequestPtr& req,
     // 日志只记 account_id / password_type / request_id（契约安全约束：密码值永不落日志）。
     SPDLOG_INFO("td change password dispatched | account={} password_type={} request_id={}",
                 input->account_id, input->password_type, request_id);
+    callback(
+        json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"request_id", request_id}}));
+}
+
+// 契约 rest §2.9.19：交易账户出入金（写端点，fire-and-forget，仅 admin）。
+void TdCtrl::transfer(const drogon::HttpRequestPtr& req,
+                      std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                      const std::string& account_id) {
+    // 预检 1：admin（契约 rest §2.9.19；仅管理员）。code 用契约登记的 admin_required。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 预检 2：请求体形状与字段校验（契约 rest §2.9.19 字段表）。不合法 → 400 不带 code：
+    // 这是「请求无法解释」，不是业务预检拒绝。错误文案不回显字段值/密码。
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    const auto input = parse_transfer_body(body, account_id);
+    if (!input.has_value()) {
+        SPDLOG_WARN("td transfer rejected: bad request body");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
+        SPDLOG_ERROR("td transfer rejected: td domain not wired | account={}", input->account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 4：账户在线守卫（与其余交易写端点**同一实现** + 同一套错误映射）。
+    // 暂停交易（trading_paused）不阻止转账：守卫只看注册表/网关 Running/账户 Ready/写通道。
+    if (auto err = check_account_online(input->account_id, "td transfer rejected");
+        err != nullptr) {
+        callback(err);
+        return;
+    }
+    // 预检 5：分配正整数 request_id（dzweb 侧唯一分配点）并写帧。request_id 只关联本次
+    // 请求-响应，不做全局持久化；写帧失败时不回收（空洞无害）。
+    const int32_t request_id = domain_->allocate_request_id();
+    platform::DzTransferReq transfer_req;
+    transfer_req.account_id = input->account_id;
+    transfer_req.trade_code = input->trade_code;
+    transfer_req.bank_id = input->bank_id;
+    transfer_req.bank_account = input->bank_account;
+    transfer_req.bank_password = input->bank_password;
+    transfer_req.future_password = input->future_password;
+    transfer_req.currency_id = input->currency_id;
+    transfer_req.trade_amount = input->amount;
+    transfer_req.cust_type = input->cust_type;
+    transfer_req.request_id = request_id;
+    if (!shm_writer_->write_td_transfer_req(transfer_req)) {
+        // 写帧失败 → 503（不带 code）。日志只记非敏感字段，绝不记密码值或整 payload。
+        SPDLOG_ERROR(
+            "td transfer dispatch failed | account={} trade_code={} request_id={} amount={}",
+            input->account_id, input->trade_code, request_id, input->amount);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    // 日志只记 account_id / trade_code / request_id / amount（契约安全约束：密码值永不落日志）。
+    SPDLOG_INFO("td transfer dispatched | account={} trade_code={} request_id={} amount={}",
+                input->account_id, input->trade_code, request_id, input->amount);
     callback(
         json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"request_id", request_id}}));
 }

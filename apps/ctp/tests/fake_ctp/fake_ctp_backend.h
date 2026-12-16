@@ -96,8 +96,15 @@ struct FakeTradingAccountPasswordUpdateRequest {
     std::int64_t clock_ms = 0;
 };
 
+/// 一条被假 CTP API 记录的出入金请求（#932）。
+struct FakeTransferRequest {
+    CThostFtdcReqTransferField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
 /// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道 + 报单录入/撤单；
-/// #909 / #910；#931 追加修改登录/资金密码）。
+/// #909 / #910；#931 追加修改登录/资金密码；#932 追加出入金两方向）。
 /// 每种请求的发送返回码沿用既有配置：登录/查询用各自的 `*_return_code[s]`；报单录入用
 /// `order_insert_return_code[s]`；撤单用 `cancel_return_code[s]`；改密用
 /// `user_password_update_return_code[s]` / `trading_account_password_update_return_code[s]`
@@ -114,6 +121,8 @@ enum class FakeRequestKind : std::uint8_t {
     kOrderAction,
     kUserPasswordUpdate,
     kTradingAccountPasswordUpdate,
+    kFromBankToFuture,
+    kFromFutureToBank,
 };
 
 /// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
@@ -194,6 +203,13 @@ enum class FakeCallbackKind : std::uint8_t {
     kRtnTrade,
     kRspUserPasswordUpdate,
     kRspTradingAccountPasswordUpdate,
+    /// #932 出入金回调
+    kRspFromBankToFuture,
+    kRspFromFutureToBank,
+    kRtnFromBankToFuture,
+    kRtnFromFutureToBank,
+    kErrRtnBankToFuture,
+    kErrRtnFutureToBank,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -221,6 +237,9 @@ struct FakeCallback {
     /// #931：密码修改响应的回显字段（happy path 回显请求字段；reject 无回显）。
     std::optional<CThostFtdcUserPasswordUpdateField> user_password_update;
     std::optional<CThostFtdcTradingAccountPasswordUpdateField> trading_account_password_update;
+    /// #932：出入金回调回显字段（OnRsp / OnErrRtn 回显 ReqTransfer，OnRtn 携带 RspTransfer）。
+    std::optional<CThostFtdcReqTransferField> req_transfer;
+    std::optional<CThostFtdcRspTransferField> rsp_transfer;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -303,6 +322,10 @@ public:
     std::vector<FakeTradingAccountQueryRequest> trading_account_query_requests;
     std::vector<FakeUserPasswordUpdateRequest> user_password_update_requests;
     std::vector<FakeTradingAccountPasswordUpdateRequest> trading_account_password_update_requests;
+    /// #932：入金（202001 / ReqFromBankToFutureByFuture）请求记录。
+    std::vector<FakeTransferRequest> from_bank_to_future_requests;
+    /// #932：出金（202002 / ReqFromFutureToBankByFuture）请求记录。
+    std::vector<FakeTransferRequest> from_future_to_bank_requests;
 
     // === 同步返回码配置 ===
     int cancel_return_code = 0;           ///< ReqOrderAction 返回码配置（默认 0）
@@ -332,6 +355,10 @@ public:
     int trading_account_password_update_return_code =
         0;  ///< ReqTradingAccountPasswordUpdate 返回码
     std::deque<int> trading_account_password_update_return_codes;
+    int from_bank_to_future_return_code = 0;  ///< ReqFromBankToFutureByFuture 返回码
+    std::deque<int> from_bank_to_future_return_codes;
+    int from_future_to_bank_return_code = 0;  ///< ReqFromFutureToBankByFuture 返回码
+    std::deque<int> from_future_to_bank_return_codes;
 
     // === 控制面记录 ===
     bool init_called = false;                       ///< Init() 是否被调用
@@ -382,6 +409,36 @@ public:
     /// 注入一条实时成交回报 `OnRtnTrade`（按虚拟时钟到期交付，同 `inject_callback` 语义）。
     void inject_rtn_trade(CThostFtdcTradeField trade,
                           std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入入金响应 `OnRspFromBankToFutureByFuture`。
+    void inject_rsp_from_bank_to_future(
+        int request_id,
+        CThostFtdcReqTransferField field,
+        std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入出金响应 `OnRspFromFutureToBankByFuture`。
+    void inject_rsp_from_future_to_bank(
+        int request_id,
+        CThostFtdcReqTransferField field,
+        std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入入金实时通知 `OnRtnFromBankToFutureByFuture`。
+    void inject_rtn_from_bank_to_future(
+        CThostFtdcRspTransferField rsp_transfer,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入出金实时通知 `OnRtnFromFutureToBankByFuture`。
+    void inject_rtn_from_future_to_bank(
+        CThostFtdcRspTransferField rsp_transfer,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入入金错误回报 `OnErrRtnBankToFutureByFuture`。
+    void inject_err_rtn_bank_to_future(
+        std::optional<CThostFtdcReqTransferField> req_transfer,
+        std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #932：注入出金错误回报 `OnErrRtnFutureToBankByFuture`。
+    void inject_err_rtn_future_to_bank(
+        std::optional<CThostFtdcReqTransferField> req_transfer,
+        std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
     // === 虚拟时钟与泵接口（由 TestHarness 驱动）===
     /// 注入测试虚拟时钟（返回毫秒）；未注入时恒为 0。

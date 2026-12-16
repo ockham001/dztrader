@@ -35,6 +35,8 @@ import type {
   TdStatsResponse,
   TdTradesResponse,
   TdTradingAccountsResponse,
+  TdTransferBody,
+  TdTransferResponse,
   TdUpdateAccountBody,
   TdWriteOkResponse,
 } from '@/types/api'
@@ -385,6 +387,20 @@ export const tdApi = {
   changeAccountPassword: (accountId: string, body: TdChangeAccountPasswordBody) =>
     api.post<TdChangeAccountPasswordResponse>(
       `/api/td/accounts/${encodeURIComponent(accountId)}/password`, body),
+
+  /**
+   * 交易账户出入金（#932，契约 rest §2.9.19，admin）：写 `DZ_FRAME_TD_TRANSFER_REQ`，
+   * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
+   * `td_transfer_rsp`（即时失败/拒绝，仅 `error_id != 0`）与 `td_transfer_rtn`（银行最终结果）
+   * 按 `account_id + request_id` 异步到达（契约 webui-ws §2.2/§5 第 22 条）。
+   *
+   * 预检失败面（失败保证未写帧）：403 `admin_required`；400（请求体非法，不带 `code`）；
+   * 503（装配/注册表/写通道不可用，不带 `code`）；404 `account_not_found`、409
+   * `gateway_not_running` / `account_offline`（带 `code`）。暂停交易不阻止出入金。
+   */
+  submitTransfer: (accountId: string, body: TdTransferBody) =>
+    api.post<TdTransferResponse>(
+      `/api/td/accounts/${encodeURIComponent(accountId)}/transfer`, body),
 
   // ===== 账户会话控制（契约 rest §2.9.10 / 契约 td-connection）=====
 

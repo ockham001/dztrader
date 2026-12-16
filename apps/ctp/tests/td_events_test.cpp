@@ -81,6 +81,36 @@ TEST(TdEventsTest, EventTypeValues) {
     EXPECT_EQ(static_cast<int>(EventType::OnRtnOrder), 110);
     EXPECT_EQ(static_cast<int>(EventType::OnRtnTrade), 111);
     EXPECT_EQ(static_cast<int>(EventType::OnRspTradingAccountPasswordUpdate), 120);
+    // #932 出入金两方向回调：编号从 123 起追加，不改旧号。
+    EXPECT_EQ(static_cast<int>(EventType::OnRspFromFutureToBankByFuture), 123);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromFutureToBankByFuture), 124);
+    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnBankToFutureByFuture), 125);
+    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnFutureToBankByFuture), 126);
+}
+
+TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
+    using dztrader::ctp::OnErrRtnBankToFutureByFutureField;
+    using dztrader::ctp::OnErrRtnFutureToBankByFutureField;
+    using dztrader::ctp::OnRspFromFutureToBankByFutureField;
+    using dztrader::ctp::OnRtnFromFutureToBankByFutureField;
+    OnRspFromFutureToBankByFutureField rsp{};
+    rsp.account_id = "acc1";
+    rsp.request_id = 77;
+    rsp.is_last = true;
+    EXPECT_FALSE(rsp.req_transfer.has_value());
+    EXPECT_FALSE(rsp.rsp_info.has_value());
+    OnRtnFromFutureToBankByFutureField rtn{};
+    rtn.account_id = "acc1";
+    rtn.rsp_transfer.TradeAmount = 100.0;
+    EXPECT_EQ(rtn.rsp_transfer.TradeAmount, 100.0);
+    OnErrRtnBankToFutureByFutureField err1{};
+    err1.account_id = "acc1";
+    err1.req_transfer = CThostFtdcReqTransferField{};
+    EXPECT_TRUE(err1.req_transfer.has_value());
+    OnErrRtnFutureToBankByFutureField err2{};
+    err2.account_id = "acc1";
+    err2.rsp_info = CThostFtdcRspInfoField{};
+    EXPECT_TRUE(err2.rsp_info.has_value());
 }
 
 // --- Layout 测试: sizeof + offsetof 断言 (Plan 1 审查 Minor 修复) ---
@@ -158,6 +188,14 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
         EventType::OnRspFromBankToFutureByFuture);
     expect_freed_exactly_once<OnRtnFromBankToFutureByFutureField>(
         EventType::OnRtnFromBankToFutureByFuture);
+    expect_freed_exactly_once<OnRspFromFutureToBankByFutureField>(
+        EventType::OnRspFromFutureToBankByFuture);
+    expect_freed_exactly_once<OnRtnFromFutureToBankByFutureField>(
+        EventType::OnRtnFromFutureToBankByFuture);
+    expect_freed_exactly_once<OnErrRtnBankToFutureByFutureField>(
+        EventType::OnErrRtnBankToFutureByFuture);
+    expect_freed_exactly_once<OnErrRtnFutureToBankByFutureField>(
+        EventType::OnErrRtnFutureToBankByFuture);
     expect_freed_exactly_once<OnRspUserPasswordUpdateField>(EventType::OnRspUserPasswordUpdate);
     expect_freed_exactly_once<OnRspTradingAccountPasswordUpdateField>(
         EventType::OnRspTradingAccountPasswordUpdate);

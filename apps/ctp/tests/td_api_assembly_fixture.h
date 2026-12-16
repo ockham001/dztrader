@@ -146,6 +146,8 @@ protected:
     /// 写真实 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` JSON ext 帧（无 instance_id，契约
     /// td-account-ops）。
     bool write_password_update_req(const platform::DzPasswordUpdateReq& req);
+    /// 写真实 `DZ_FRAME_TD_TRANSFER_REQ` JSON ext 帧（无 instance_id，契约 td-account-ops）。
+    bool write_transfer_req(const platform::DzTransferReq& req);
 
     /// 把测试后端当前待交付回调全部按 CTP SPI 虚方法交给真实 `TdSpi`（按虚拟到期顺序）。
     /// 需在 `spi() != nullptr` 后调用；返回交付条数。
@@ -186,6 +188,14 @@ protected:
     /// 全部 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> password_update_rsp_frames() {
         return ext_json_frames(DZ_FRAME_TD_PASSWORD_UPDATE_RSP);
+    }
+    /// 全部 `DZ_FRAME_TD_TRANSFER_RSP` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> transfer_rsp_frames() {
+        return ext_json_frames(DZ_FRAME_TD_TRANSFER_RSP);
+    }
+    /// 全部 `DZ_FRAME_TD_TRANSFER_RTN` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> transfer_rtn_frames() {
+        return ext_json_frames(DZ_FRAME_TD_TRANSFER_RTN);
     }
     /// 全部 `DZ_FRAME_NOTIFY_UI` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> notify_ui_frames() {
@@ -439,6 +449,68 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
             }
             spi.OnRspTradingAccountPasswordUpdate(ptr, rsp_info_ptr, callback.request_id,
                                                   callback.is_last);
+            return;
+        }
+        case FakeCallbackKind::kRspFromBankToFuture: {
+            CThostFtdcReqTransferField field{};
+            CThostFtdcReqTransferField* ptr = nullptr;
+            if (callback.req_transfer.has_value()) {
+                field = *callback.req_transfer;
+                ptr = &field;
+            }
+            spi.OnRspFromBankToFutureByFuture(ptr, rsp_info_ptr, callback.request_id,
+                                              callback.is_last);
+            return;
+        }
+        case FakeCallbackKind::kRspFromFutureToBank: {
+            CThostFtdcReqTransferField field{};
+            CThostFtdcReqTransferField* ptr = nullptr;
+            if (callback.req_transfer.has_value()) {
+                field = *callback.req_transfer;
+                ptr = &field;
+            }
+            spi.OnRspFromFutureToBankByFuture(ptr, rsp_info_ptr, callback.request_id,
+                                              callback.is_last);
+            return;
+        }
+        case FakeCallbackKind::kRtnFromBankToFuture: {
+            CThostFtdcRspTransferField field{};
+            CThostFtdcRspTransferField* ptr = nullptr;
+            if (callback.rsp_transfer.has_value()) {
+                field = *callback.rsp_transfer;
+                ptr = &field;
+            }
+            spi.OnRtnFromBankToFutureByFuture(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnFromFutureToBank: {
+            CThostFtdcRspTransferField field{};
+            CThostFtdcRspTransferField* ptr = nullptr;
+            if (callback.rsp_transfer.has_value()) {
+                field = *callback.rsp_transfer;
+                ptr = &field;
+            }
+            spi.OnRtnFromFutureToBankByFuture(ptr);
+            return;
+        }
+        case FakeCallbackKind::kErrRtnBankToFuture: {
+            CThostFtdcReqTransferField field{};
+            CThostFtdcReqTransferField* ptr = nullptr;
+            if (callback.req_transfer.has_value()) {
+                field = *callback.req_transfer;
+                ptr = &field;
+            }
+            spi.OnErrRtnBankToFutureByFuture(ptr, rsp_info_ptr);
+            return;
+        }
+        case FakeCallbackKind::kErrRtnFutureToBank: {
+            CThostFtdcReqTransferField field{};
+            CThostFtdcReqTransferField* ptr = nullptr;
+            if (callback.req_transfer.has_value()) {
+                field = *callback.req_transfer;
+                ptr = &field;
+            }
+            spi.OnErrRtnFutureToBankByFuture(ptr, rsp_info_ptr);
             return;
         }
     }
@@ -695,6 +767,14 @@ inline bool TdApiAssemblyFixture::write_password_update_req(
     }
     (void)writer_->refresh_subscribers();
     return platform::write_ext_json(*writer_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req);
+}
+
+inline bool TdApiAssemblyFixture::write_transfer_req(const platform::DzTransferReq& req) {
+    if (writer_ == nullptr) {
+        return false;
+    }
+    (void)writer_->refresh_subscribers();
+    return platform::write_ext_json(*writer_, DZ_FRAME_TD_TRANSFER_REQ, req);
 }
 
 inline std::size_t TdApiAssemblyFixture::deliver_pending_callbacks() {

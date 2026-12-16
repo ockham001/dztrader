@@ -1410,3 +1410,46 @@ TEST(PasswordUpdateRedactionTest, PrefersLongerSecretAtSamePosition) {
     EXPECT_EQ(redact_password_update_secrets("abcd", "abc", "abcd"), "******");
     EXPECT_EQ(redact_password_update_secrets("abcd", "abcd", "bc"), "******");
 }
+
+// ============================================================================
+// 出入金结果通知（契约 td-account-ops「出入金」/ #932）
+// ============================================================================
+
+TEST(TransferNotificationTest, FailureReasonFallsBackToErrorCode) {
+    // 改密与出入金共用同一失败原因兜底 helper（#932 R1）。
+    EXPECT_EQ(result_failure_reason("bank rejected", 55), "bank rejected");
+    EXPECT_EQ(result_failure_reason("", 55), "错误码 55");
+    EXPECT_EQ(result_failure_reason("", 1), "错误码 1");
+}
+
+TEST(TransferNotificationTest, RedactTransferSecretsMasksBothPasswords) {
+    EXPECT_EQ(redact_transfer_secrets("bad pw1 and pw2 rejected", "pw1", "pw2"),
+              "bad ****** and ****** rejected");
+    EXPECT_EQ(redact_transfer_secrets("bad bank-secret-pw", "bank-secret-pw", "future-secret-pw"),
+              "bad ******");
+    EXPECT_EQ(redact_transfer_secrets("no secrets here", "pw1", "pw2"), "no secrets here");
+    EXPECT_EQ(redact_transfer_secrets("pw1 pw1", "pw1", ""), "****** ******");
+    EXPECT_EQ(redact_transfer_secrets("", "", ""), "");
+}
+
+TEST(TransferNotificationTest, DirectionLabels) {
+    EXPECT_STREQ(transfer_direction_label("202001"), "入金");
+    EXPECT_STREQ(transfer_direction_label("202002"), "出金");
+    EXPECT_STREQ(transfer_direction_label("202003"), "转账");
+    EXPECT_STREQ(transfer_direction_label(""), "转账");
+}
+
+TEST(TransferNotificationTest, MessagesMatchContractWording) {
+    EXPECT_EQ(transfer_failed_message("acc1", "202001", 10000.0, "bank rejected"),
+              "交易账户 acc1 入金 10000.00 元失败：bank rejected");
+    EXPECT_EQ(transfer_failed_message("主账户", "202002", 1234.5, "错误码 55"),
+              "交易账户 主账户 出金 1234.50 元失败：错误码 55");
+    EXPECT_EQ(transfer_success_message("acc1", "202001", 10000.0),
+              "交易账户 acc1 入金 10000.00 元成功");
+    EXPECT_EQ(transfer_success_message("acc1", "202002", 500.0),
+              "交易账户 acc1 出金 500.00 元成功");
+    EXPECT_EQ(transfer_reversed_message("acc1", "202001", 10000.0),
+              "交易账户 acc1 入金 10000.00 元已被冲正");
+    EXPECT_EQ(transfer_reversed_message("acc1", "202002", 500.0),
+              "交易账户 acc1 出金 500.00 元已被冲正");
+}

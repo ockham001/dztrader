@@ -60,7 +60,8 @@ class TdDomainService {
 public:
     /// @param router 帧路由（ctor 内 register_raw 注册 1002 ORDER_REPORT + 1003 TRADE_REPORT
     ///        + 1004 POSITION_INFO + 1005 TRADING_ACCOUNT + 1012 ACCOUNT_STATUS；
-    ///        register_json 注册 1042 PASSWORD_UPDATE_RSP + 1045 BATCH_CANCEL_RSP）
+    ///        register_json 注册 1039 TRANSFER_RSP + 1040 TRANSFER_RTN + 1042 PASSWORD_UPDATE_RSP
+    ///        + 1045 BATCH_CANCEL_RSP）
     /// @param ws 广播薄接口（WsController 实现）
     /// @param notifier 数据变更通知薄接口（WsController 实现）
     TdDomainService(FrameRouter& router, WsBroadcaster& ws, DataChangeNotifier& notifier);
@@ -127,7 +128,20 @@ public:
     /// 由前端按 `request_id` 关联）。
     void on_password_update_rsp(const dztrader::platform::DzPasswordUpdateRsp& rsp);
 
-    /// 分配改密等 fire-and-forget 写请求的 `request_id`（dzweb 侧唯一分配点）。
+    /// 转账 RSP（`DZ_FRAME_TD_TRANSFER_RSP`，契约 td-account-ops / rest §2.9.19）：
+    /// 原样转发 WS `td_transfer_rsp`（payload = TransferRsp 对象）。
+    /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot、不触发 `data_changed`、不碰在线
+    /// 集合/统计/镜像，也不按在线账户过滤。RSP 仅承载失败（`error_id != 0`；成功不写 RSP）；
+    /// `request_id=0` 原样转发（前端按 0 忽略、不改 pending）。
+    void on_transfer_rsp(const dztrader::platform::DzTransferRsp& rsp);
+
+    /// 转账 RTN（`DZ_FRAME_TD_TRANSFER_RTN`，契约 td-account-ops / rest §2.9.19）：
+    /// 原样转发 WS `td_transfer_rtn`（payload = TransferRsp 对象）。
+    /// 帧转发而非镜像域（同 {@link on_transfer_rsp}）；RTN 是银行权威最终结果，
+    /// `request_id=0` 原样转发（前端按 0 忽略、不改 pending）。
+    void on_transfer_rtn(const dztrader::platform::DzTransferRsp& rsp);
+
+    /// 分配改密/转账等 fire-and-forget 写请求的 `request_id`（dzweb 侧唯一分配点）。
     ///
     /// 返回 1..INT32_MAX 的正整数：单调递增，到上界后回绕到 1（**跳过 0**）；用 `int64_t`
     /// 计数避免有符号溢出 UB，不依赖时间/随机。**仅在 IO 线程调用**（与 REST 回调同线程，
@@ -139,7 +153,7 @@ public:
     int32_t allocate_request_id();
 
 private:
-    /// 注册 1002 / 1003 / 1004 / 1005 / 1012 / 1042 / 1045（ctor 调用）。
+    /// 注册 1002 / 1003 / 1004 / 1005 / 1012 / 1039 / 1040 / 1042 / 1045（ctor 调用）。
     void register_handlers(FrameRouter& router);
 
     /// 该合约的价格小数位（契约 rest §2.9.6）：按 instrument_id 缓存 price_tick 查询结果；

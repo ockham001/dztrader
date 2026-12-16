@@ -426,6 +426,75 @@ TEST_F(WebuiShmWriterTest, WriteTdPasswordUpdateReqNullWriterReturnsFalse) {
     EXPECT_EQ(reader_->next_frame(), nullptr);
 }
 
+TEST_F(WebuiShmWriterTest, WriteTdTransferReqWritesJsonExtFrame) {
+    // 契约 td-account-ops / rest §2.9.19：JSON ext 帧、无 instance_id，payload =
+    // TransferReq（含 SHM 内明文传输的 bank_password / future_password 与 request_id）。
+    platform::DzTransferReq req;
+    req.account_id = "00001";
+    req.trade_code = "202001";
+    req.bank_id = "001";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank-secret-value";
+    req.future_password = "future-secret-value";
+    req.currency_id = "CNY";
+    req.trade_amount = 1000.25;
+    req.cust_type = 1;
+    req.request_id = 42;
+
+    ASSERT_TRUE(shm_writer_->write_td_transfer_req(req));
+
+    auto view = next_frame_view(DZ_FRAME_TD_TRANSFER_REQ);
+    ASSERT_TRUE(view.has_value());
+    // 无 instance_id 帧：8B DzExtFrameHeader（与定向帧的 72B 头区分）。
+    EXPECT_EQ(view->frame_size(), sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader) +
+                                      ((view->ext_payload_size() + 7) & ~7u));
+    const nlohmann::json payload = parse_payload(*view);
+    // SHM 内密码明文是契约允许的；断言帧内容但**不把密码值写进失败消息/日志**——
+    // 用整体 JSON 相等（失败只报 true/false，不展开字段值）与非敏感字段逐项断言。
+    const nlohmann::json expected = {
+        {"account_id", "00001"},
+        {"trade_code", "202001"},
+        {"bank_id", "001"},
+        {"bank_account", "6222020200112233"},
+        {"bank_password", "bank-secret-value"},
+        {"future_password", "future-secret-value"},
+        {"currency_id", "CNY"},
+        {"trade_amount", 1000.25},
+        {"cust_type", 1},
+        {"request_id", 42},
+    };
+    EXPECT_TRUE(payload == expected);
+    EXPECT_EQ(payload.value("account_id", ""), "00001");
+    EXPECT_EQ(payload.value("trade_code", ""), "202001");
+    EXPECT_EQ(payload.value("bank_id", ""), "001");
+    EXPECT_EQ(payload.value("bank_account", ""), "6222020200112233");
+    EXPECT_EQ(payload.value("currency_id", ""), "CNY");
+    EXPECT_DOUBLE_EQ(payload.value("trade_amount", 0.0), 1000.25);
+    EXPECT_EQ(payload.value("cust_type", -1), 1);
+    EXPECT_EQ(payload.value("request_id", 0), 42);
+    EXPECT_EQ(payload.size(), 10U);
+    EXPECT_FALSE(payload.contains("bank_balance"));
+}
+
+TEST_F(WebuiShmWriterTest, WriteTdTransferReqNullWriterReturnsFalse) {
+    // 未就绪 writer（底层 MultiWriter 为空）：返回 false，且不写任何帧。
+    ShmWriter writer{std::shared_ptr<shm::MultiWriter>()};
+    platform::DzTransferReq req;
+    req.account_id = "00001";
+    req.trade_code = "202001";
+    req.bank_id = "001";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank-secret-value";
+    req.future_password = "future-secret-value";
+    req.currency_id = "CNY";
+    req.trade_amount = 1.0;
+    req.cust_type = 0;
+    req.request_id = 1;
+    EXPECT_FALSE(writer.is_ready());
+    EXPECT_FALSE(writer.write_td_transfer_req(req));
+    EXPECT_EQ(reader_->next_frame(), nullptr);
+}
+
 TEST_F(WebuiShmWriterTest, WriteNotifiesRegisteredReaders) {
     // 通用规则 §4.1：写帧后必须唤醒等待进程；无 notify 时 wait_for 会超时
     dztrader::shm::NamedSemaphore sem(reader_name_);

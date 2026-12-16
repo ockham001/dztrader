@@ -137,6 +137,15 @@ public:
     /// 返回 true = 已写入事件通道（不表示柜台已受理；结果 = 异步 RSP）。
     bool write_td_password_update_req(const platform::DzPasswordUpdateReq& req);
 
+    /// 写转账请求帧 `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops / rest §2.9.19）：
+    /// JSON ext 帧、**无 instance_id**（事件通道广播，td 按 payload `account_id` 归属过滤）。
+    /// `request_id` 由调用方分配（关联异步 `DZ_FRAME_TD_TRANSFER_RSP` /
+    /// `DZ_FRAME_TD_TRANSFER_RTN`）。
+    /// 敏感字段（bank_password / future_password）只经本帧在 SHM 内明文传输：本方法及
+    /// 日志**不输出密码值与整 payload**；失败/异常记 ERROR 返回 false。
+    /// 返回 true = 已写入事件通道（不表示银行已受理；结果 = 异步 RSP/RTN）。
+    bool write_td_transfer_req(const platform::DzTransferReq& req);
+
     bool is_ready() const { return event_writer_ != nullptr; }
 
 private:

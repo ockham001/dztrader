@@ -178,6 +178,12 @@ private:
     /// （不写帧、不通知）；已配置但无会话 / 未就绪 / 发送失败写失败 RSP（error_id=1）并
     /// 发一条 ERROR `NOTIFY_UI`；成功发送后由会话负责 OnRsp 的 RSP 与通知（#931）。
     void handle_password_update_req(const shm::FrameView& view);
+    /// 处理 TD_TRANSFER_REQ 帧（契约 td-account-ops「出入金」: JSON ext 帧、无
+    /// instance_id，#932）。按 payload `account_id` 归属：非法请求 / 未配置账户只记日志
+    /// 丢弃（不写帧、不通知）；已配置但无会话 / 未就绪 / 发送失败写失败 RSP（error_id=1）
+    /// 并发一条 ERROR `NOTIFY_UI`；成功发送后由会话负责 OnRsp / OnRtn / OnErrRtn 的帧与
+    /// 通知。
+    void handle_transfer_req(const shm::FrameView& view);
     /// 在 sessions_ 中查找 account_id 对应的 AccountSession。未找到返回 nullptr。
     /// 与纯函数 find_account_in (查 config_.accounts 配置) 语义不同: 本方法查运行中的会话。
     AccountSession* find_session(const std::string& account_id);

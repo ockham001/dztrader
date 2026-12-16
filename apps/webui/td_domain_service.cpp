@@ -22,6 +22,8 @@ constexpr const char* kOrderReportEvent = "td_order_report";
 constexpr const char* kTradeReportEvent = "td_trade_report";
 constexpr const char* kPositionInfoEvent = "td_position_info";
 constexpr const char* kTradingAccountEvent = "td_trading_account";
+constexpr const char* kTransferRspEvent = "td_transfer_rsp";
+constexpr const char* kTransferRtnEvent = "td_transfer_rtn";
 constexpr const char* kPasswordUpdateRspEvent = "td_password_update_rsp";
 
 /// `DzDate`（距纪元天数）→ "YYYYMMDD"；非法回落空串。
@@ -162,6 +164,18 @@ void TdDomainService::register_handlers(FrameRouter& router) {
         [this](const std::string&, const dztrader::platform::DzPasswordUpdateRsp& rsp) {
             on_password_update_rsp(rsp);
         });
+    // 转账 RSP/RTN 同为 JSON ext 帧（无 instance_id）：register_json 在监听线程 decode、
+    // handler 投递到 IO 线程后转发 WS（帧转发而非镜像域，见 on_transfer_rsp / on_transfer_rtn）。
+    router.register_json<dztrader::platform::DzTransferRsp>(
+        DZ_FRAME_TD_TRANSFER_RSP, /*has_instance_id=*/false,
+        [this](const std::string&, const dztrader::platform::DzTransferRsp& rsp) {
+            on_transfer_rsp(rsp);
+        });
+    router.register_json<dztrader::platform::DzTransferRsp>(
+        DZ_FRAME_TD_TRANSFER_RTN, /*has_instance_id=*/false,
+        [this](const std::string&, const dztrader::platform::DzTransferRsp& rsp) {
+            on_transfer_rtn(rsp);
+        });
 }
 
 void TdDomainService::on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp) {
@@ -174,6 +188,21 @@ void TdDomainService::on_password_update_rsp(const dztrader::platform::DzPasswor
     // 不做在线账户过滤（结果属于发起改密的 REST 调用，由前端按 request_id 关联）。
     // payload = RSP 原对象；PasswordUpdateRsp 本身不含任何密码字段。
     ws_.broadcast(kPasswordUpdateRspEvent, "", nlohmann::json(rsp));
+}
+
+void TdDomainService::on_transfer_rsp(const dztrader::platform::DzTransferRsp& rsp) {
+    // 契约 td-account-ops「DZ_FRAME_TD_TRANSFER_RSP」/ rest §2.9.19：形态 4 帧转发，
+    // 不是镜像域——不写 recent_、不进 snapshot、不碰在线集合/统计/镜像、不广播 data_changed；
+    // 不做在线账户过滤（结果按 request_id 归属发起转账的 REST 调用）。
+    // RSP 仅在 error_id != 0 时由 td 写出（成功不写 RSP）；request_id=0 原样转发（前端忽略、
+    // 不改 pending）。payload = RSP 原对象，不含任何密码字段。
+    ws_.broadcast(kTransferRspEvent, "", nlohmann::json(rsp));
+}
+
+void TdDomainService::on_transfer_rtn(const dztrader::platform::DzTransferRsp& rsp) {
+    // 契约 td-account-ops「DZ_FRAME_TD_TRANSFER_RTN」/ rest §2.9.19：帧转发而非镜像域，
+    // 同 on_transfer_rsp。RTN 是银行权威最终结果；request_id=0 原样转发（前端忽略、不改 pending）。
+    ws_.broadcast(kTransferRtnEvent, "", nlohmann::json(rsp));
 }
 
 int32_t TdDomainService::allocate_request_id() {

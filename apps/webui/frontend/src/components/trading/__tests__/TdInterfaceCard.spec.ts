@@ -26,6 +26,7 @@ vi.mock('@/api/td', () => ({
     loginAccount: vi.fn(),
     logoutAccount: vi.fn(),
     changeAccountPassword: vi.fn(),
+    submitTransfer: vi.fn(),
   },
 }))
 
@@ -1684,6 +1685,153 @@ describe('TdInterfaceCard · 行操作「更多」菜单与改密入口（#931�
     expect(item.attributes('title')).toContain('仅管理员')
     await item.trigger('click')
     expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
+describe('TdInterfaceCard · 行操作「更多」菜单出入金入口（#932）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAccountsPending.__resetForTests()
+    tdGatewayPending.__resetForTests()
+    localStorage.clear()
+    loginAsAdmin()
+  })
+
+  afterEach(() => {
+    useTdAccountsStore().dispose()
+  })
+
+  function readyStatus(overrides: Partial<TdStatusPayload> = {}): TdStatusPayload {
+    return {
+      account_id: 'account_001',
+      state: 'Ready',
+      date: '20260808',
+      login_time: '2026-08-08 08:45:32',
+      progress_desc: 'ready',
+      progress_min: 0,
+      progress_max: 10,
+      progress_current: 10,
+      settlement_unconfirmed: false,
+      last_error: null,
+      ext: {},
+      ...overrides,
+    }
+  }
+
+  async function setStatusReady(
+    store: TdAccountsStoreView,
+    wrapper: ReturnType<typeof mountCard>['wrapper'],
+    overrides: Partial<TdStatusPayload> = {},
+  ): Promise<void> {
+    store.applyTdStatus('account_001', readyStatus(overrides))
+    await flushPromises()
+    await wrapper.setProps({ tdInterface: store.interfaces[0] })
+  }
+
+  it('菜单项顺序为「出入金」「修改密码」；admin + 网关 Running + 账户 Ready 时「出入金」可用并打开出入金弹窗', async () => {
+    const store = await prepare({ accountNames: { account_001: '主账户' } })
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const items = wrapper.findAll('[role="menuitem"]')
+    expect(items).toHaveLength(2)
+    expect(items.map(item => item.text())).toEqual(['出入金', '修改密码'])
+    for (const item of items) expect(item.attributes('role')).toBe('menuitem')
+
+    const transfer = wrapper.find('[data-test="more-menu-item-transfer"]')
+    expect(transfer.exists()).toBe(true)
+    expect(transfer.attributes('disabled')).toBeUndefined()
+    expect(transfer.attributes('title')).toContain('入金')
+    expect(transfer.attributes('title')).toContain('出金')
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+
+    await transfer.trigger('click')
+    // 选择后菜单关闭；出入金弹窗打开，不误开改密弹窗
+    expect(wrapper.find('[role="menu"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('.modal-stub').attributes('data-title')).toBe('交易账户出入金')
+    expect(wrapper.find('[data-test="td-transfer-amount"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-transfer-account"]').text()).toContain('主账户')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('修改密码入口仍只打开改密弹窗（既有行为不回归）', async () => {
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    await wrapper.find('[data-test="more-menu-item-change_password"]').trigger('click')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('暂停交易不阻止出入金：trading_paused=true 但账户 Ready 时菜单项仍可用', async () => {
+    const store = await prepare()
+    store.applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{
+        account_id: 'account_001',
+        enabled: true,
+        trading_paused: true,
+        risk_control_enabled: false,
+        ext: { broker_id: '9999', password: '****' },
+      }],
+      ext: {},
+    })
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const transfer = wrapper.find('[data-test="more-menu-item-transfer"]')
+    expect(transfer.attributes('disabled')).toBeUndefined()
+    await transfer.trigger('click')
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('账户未 Ready：出入金菜单项禁用并给出可读原因，点击不打开弹窗', async () => {
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const transfer = wrapper.find('[data-test="more-menu-item-transfer"]')
+    expect(transfer.attributes('disabled')).toBeDefined()
+    expect(transfer.attributes('aria-disabled')).toBe('true')
+    expect(transfer.attributes('title')).toContain('未就绪')
+    await transfer.trigger('click')
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('目标网关未运行：出入金菜单项禁用并提示先启动接口进程', async () => {
+    const store = await prepare({ running: false })
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const transfer = wrapper.find('[data-test="more-menu-item-transfer"]')
+    expect(transfer.attributes('disabled')).toBeDefined()
+    expect(transfer.attributes('title')).toContain('交易接口未运行')
+    await transfer.trigger('click')
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('非 admin：出入金菜单项禁用并说明仅管理员可用；点击不打开弹窗', async () => {
+    loginAsUser()
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const transfer = wrapper.find('[data-test="more-menu-item-transfer"]')
+    expect(transfer.attributes('disabled')).toBeDefined()
+    expect(transfer.attributes('title')).toContain('仅管理员')
+    await transfer.trigger('click')
+    expect(wrapper.find('[data-test="td-transfer-dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

@@ -1056,6 +1056,26 @@ export interface TdPasswordUpdateRsp {
     request_id: number
 }
 
+// 交易账户出入金响应（契约 td-account-ops TransferRsp / 契约 webui-ws §2.2：WS td_transfer_rsp / td_transfer_rtn 的 data；RSP 仅失败通道、仅 error_id != 0 到达，RTN 为银行最终结果；无 bank_balance、不含任何密码字段）
+export interface TdTransferRsp {
+    /** 目标交易账户 ID（柜台真实投资者代码） */
+    account_id: string
+    /** 原样回填请求的平台追踪 ID（正整数）；无法唯一关联时为 0（不误清前端 pending） */
+    request_id: number
+    /** 原样回传请求的交易代码（202001=入金，202002=出金） */
+    trade_code: string
+    /** 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）；失败时优先展示非空 error_msg，空时前端用带错误码的中文兜底 */
+    error_id: number
+    /** 错误描述（UTF-8；成功为空串） */
+    error_msg: string
+    /** 转账金额 */
+    trade_amount: number
+    /** CTP TransferStatus 原始单字符（1=被冲正）；空串=CTP 未返回（'\0'） */
+    transfer_status: string
+    /** 距午夜秒数；RTN 取 CTP TradeTime（-1=缺失/非法，0=午夜）；RSP/本地失败无 CTP 时间字段，恒 -1 */
+    time: number
+}
+
 // GET /api/td/history/days 可用响应（契约 rest §2.9.16；降级形状见 TdHistoryDaysDegraded；不是列表，无 items/next_cursor）
 export interface TdHistoryDaysAvailable {
     /** true = 交易库可读 */

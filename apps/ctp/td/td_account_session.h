@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,6 +40,7 @@
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/marketstore/instruments.h>  // InstrumentRecord（合约持久化缓冲）
+#include <dztrader/platform/td_account_ops.h>  // DzTransferReq (#932)
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
 
@@ -199,10 +201,18 @@ public:
     void on_err_rtn_order_insert(const OnErrRtnOrderInsertField& f);
     /// 报单操作错误回报 (撤单被拒)
     void on_err_rtn_order_action(const OnErrRtnOrderActionField& f);
-    /// 出入金响应
+    /// 出入金响应（银行→期货 / 202001）
     void on_rsp_transfer(const OnRspFromBankToFutureByFutureField& f);
-    /// 出入金实时通知 (银行权威结果)
+    /// 出入金实时通知（银行→期货 / 202001，银行权威结果）
     void on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f);
+    /// 出金响应（期货→银行 / 202002，#932）
+    void on_rsp_future_to_bank(const OnRspFromFutureToBankByFutureField& f);
+    /// 出金实时通知（期货→银行 / 202002，银行权威结果，#932）
+    void on_rtn_future_to_bank(const OnRtnFromFutureToBankByFutureField& f);
+    /// 入金错误回报（#932）
+    void on_err_rtn_bank_to_future(const OnErrRtnBankToFutureByFutureField& f);
+    /// 出金错误回报（#932）
+    void on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutureField& f);
     /// 修改登录密码响应
     void on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f);
     /// 修改资金密码响应
@@ -315,6 +325,18 @@ public:
     ///
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
     [[nodiscard]] std::string request_password_update(const platform::DzPasswordUpdateReq& req);
+
+    // === 出入金（契约 td-account-ops「出入金」/ #932） ===
+    /// 发送一次出入金请求（入金 202001 / 出金 202002）。
+    ///
+    /// 仅 `Ready` 会话可发送（未就绪 / 无 API 时**不调用 CTP**）。分配会话内递增的
+    /// `nRequestID`、构造 `CThostFtdcReqTransferField` 并调用
+    /// `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`，同步返回 0 时把平台
+    /// `request_id`、方向、金额、业务键与当前会话代际登记进在途表，供随后的 `OnRsp*` /
+    /// `OnRtn*` / `OnErrRtn*` / `OnRspError` 关联回填。异步结果由对应回调写帧与通知。
+    ///
+    /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
+    [[nodiscard]] std::string request_transfer(const platform::DzTransferReq& req);
 
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
@@ -721,6 +743,71 @@ private:
     void on_password_update_rsp(std::string_view expected_password_type,
                                 int ctp_request_id,
                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
+
+    /// 出入金在途项（#932）：键 = CTP `nRequestID`。`generation` 用于拒绝跨会话代际的迟到
+    /// 响应（断线/重连时在途表已清空，此字段是纵深防御）。
+    struct PendingTransfer {
+        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP/RTN 原样回填）
+        std::string trade_code;           ///< "202001" 入金 / "202002" 出金
+        double trade_amount = 0.0;        ///< 金额
+        std::string bank_id;              ///< 业务键回退用
+        std::string bank_account;         ///< 业务键回退用
+        std::string currency_id;          ///< 业务键回退用
+        int32_t cust_type = 0;            ///< 业务键回退用（0 个人 / 1 机构）
+        /// 仅用于对柜台 ErrorMsg 做失败原因脱敏（#932 R1）；不得落日志 / 帧。
+        std::string bank_password;
+        std::string future_password;
+        uint64_t generation = 0;  ///< 发起时的 `generation_`
+    };
+
+    /// 出入金业务键（#932）：RTN / ErrRtn 无 `RequestID` 回显时的关联回退维度。
+    struct TransferBusinessKey {
+        std::string trade_code;
+        double trade_amount = 0.0;
+        std::string bank_id;
+        std::string bank_account;
+        std::string currency_id;
+        int32_t cust_type = 0;
+    };
+
+    /// 终态去重（#932）：键已见过返回 true 并丢弃（不写帧/不通知/不改在途）；否则登记并
+    /// 保留最近 64 条已结算键。`dedup_request_id` 传 `resolve_transfer_pending` 解析出的
+    /// `platform_request_id`（唯一命中在途时 = 平台编号；未解析到/歧义时为 0），不得传 CTP
+    /// 原始回显（回显 0 的连续两笔合法请求会被误判重复）。
+    [[nodiscard]] bool transfer_result_is_duplicate(int32_t dedup_request_id,
+                                                    std::string_view trade_code,
+                                                    double trade_amount,
+                                                    int error_id,
+                                                    std::string_view transfer_status,
+                                                    int32_t time);
+
+    /// 出入金在途关联（#932）：回显 `RequestID` 优先（在途表按 platform_request_id 唯一
+    /// 命中 → 回填并返回在途键；无在途项但回显 > 0 → 仍以回显为 request_id，返回 0），
+    /// 否则按业务键唯一匹配回退；歧义/无匹配 → request_id=0 且返回 0（不清理在途）。
+    [[nodiscard]] int resolve_transfer_pending(const TransferBusinessKey& keys,
+                                               int32_t echoed_request_id,
+                                               int32_t* platform_request_id);
+    /// 从在途表删除指定键（幂等）。
+    void erase_transfer_pending(int ctp_request_id);
+
+    /// 出入金统一失败出口（#932）：写 `DZ_FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
+    /// ERROR `NOTIFY_UI`（popup=false）。异常不逃逸。
+    void emit_transfer_failure(int32_t platform_request_id,
+                               std::string_view trade_code,
+                               double trade_amount,
+                               int error_id,
+                               const std::string& error_msg);
+    /// OnRspFromBankToFuture / OnRspFromFutureToBank 共用收口（#932）。
+    void on_transfer_rsp(std::string_view expected_trade_code,
+                         int ctp_request_id,
+                         const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnErrRtnBankToFuture / OnErrRtnFutureToBank 共用收口（#932）。
+    void on_transfer_err_rtn(std::string_view expected_trade_code,
+                             const std::optional<CThostFtdcReqTransferField>& req_transfer,
+                             const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRtnFromBankToFuture / OnRtnFromFutureToBank 共用收口（#932）：
+    /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
+    void on_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
 
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
     ///
@@ -1210,6 +1297,11 @@ private:
     /// 改密在途表（#931）：key = CTP `nRequestID`。收到对应终态 OnRsp / OnRspError 后 erase；
     /// `disconnect()` 与 `on_front_disconnected()` 清空（断线后迟到的响应不回写会话/配置）。
     std::unordered_map<int, PendingPasswordUpdate> password_pending_;
+    /// 出入金在途表（#932）：key = CTP `nRequestID`；断线/重连与改密同在途清理处清空。
+    std::unordered_map<int, PendingTransfer> transfer_pending_;
+    /// 出入金终态去重（#932）：保留最近 64 条已结算键及其 FIFO 顺序。
+    std::deque<std::string> transfer_settled_order_;
+    std::unordered_set<std::string> transfer_settled_keys_;
     /// 登录密码回写回调（#931；空 = 不回调）：
     /// `TdApi::connect_account_by_id` 注入 `sync_account_password(account_id, new_password)`。
     std::function<void(const std::string&)> login_password_sync_;
