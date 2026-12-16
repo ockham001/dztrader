@@ -23,7 +23,7 @@
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
 #   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
 #   ./scripts/gate.sh smoke-ui                       # 布局/响应式冒烟（需 Chromium+栈+凭据；前置不满足 SKIP）
-#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定 + smoke verdict 自测（不碰工作区）
+#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定 + smoke verdict + closing 自测（不碰工作区）
 #
 # 行为:
 #   - 输出落 `.cache/gate/<cmd>-<时间戳>.log`（gitignored）；真实命名见下方 LOG= 行：
@@ -149,6 +149,7 @@ SEL_FAKE_LEDGER
 #!/usr/bin/env bash
 set -u
 echo "fake preflight: args=$*"
+echo "fake preflight: tail-probe"
 for arg in "$@"; do
     if [ "$arg" = "--syntax-error" ]; then
         exit 1
@@ -174,6 +175,7 @@ SEL_FAKE_PREFLIGHT
     cat >"$sel_tmp/scripts/build.sh" <<'SEL_FAKE_BUILD'
 #!/usr/bin/env bash
 echo "fake build: args=$*"
+echo "fake build: tail-probe"
 for arg in "$@"; do
     case "$arg" in --bogus) exit 2 ;; esac
 done
@@ -189,6 +191,7 @@ SEL_FAKE_BUILD
     cat >"$sel_tmp/scripts/test.sh" <<'SEL_FAKE_TEST'
 #!/usr/bin/env bash
 echo "fake test: args=$*"
+echo "fake test: tail-probe"
 for arg in "$@"; do
     case "$arg" in --bogus) exit 2 ;; esac
 done
@@ -720,7 +723,46 @@ SEL_FAKE_SMOKE_UI
         sel_fails=$((sel_fails + 1))
     fi
 
-    # e4) 参数拒绝：--target / --test-name / --only / --config 一律 exit 2、stderr 以
+    # e4) preflight 假红：三步都已执行（无未跑步骤），closing 返回 preflight 真实码 5；
+    #     三槽 build=0/test=0/preflight=5；无 last-status-closing。full 票的
+    #     gate_status.py check 只要求 build+test（放行矩阵未改），因此 check 仍 ok，
+    #     但 closing 自身返回真实失败码——这里把「无后续步骤」分支与矩阵现状一起钉住。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_PREFLIGHT_RC=5 FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_check_out="$(sel_closing_check)"
+    sel_closing_check_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "5" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=5)"
+    for sel_closing_step in build test preflight; do
+        [ -f "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-missing:$sel_closing_step"
+        [ "$(sel_closing_log_count "$sel_closing_step")" = "1" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=1)"
+    done
+    [ ! -e "$sel_tmp/.cache/gate/last-status-closing" ] ||
+        sel_closing_bad="$sel_closing_bad unexpected-slot:last-status-closing"
+    sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot build 0)$(sel_closing_expect_slot test 0)$(sel_closing_expect_slot preflight 5)"
+    [ "$sel_closing_check_rc" = "0" ] ||
+        sel_closing_bad="$sel_closing_bad check-rc=$sel_closing_check_rc(want=0)"
+    for sel_closing_need in "closing stopped at preflight" "no later steps to run"; do
+        case "$sel_closing_out" in
+            *"$sel_closing_need"*) ;;
+            *) sel_closing_bad="$sel_closing_bad output-lacks:$sel_closing_need" ;;
+        esac
+    done
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing stops at preflight (rc=5, all 3 steps ran, preflight slot rc=5, no later steps)"
+    else
+        echo "selftest FAIL closing stops at preflight:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" "$sel_closing_check_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # e5) 参数拒绝：--target / --test-name / --only / --config 一律 exit 2、stderr 以
     #     `error:` 开头并给出对应分命令提示；没有任何 marker、日志或槽位产生（没静默忽略、
     #     也没执行任何一步）。
     sel_closing_reject() {
@@ -769,12 +811,13 @@ SEL_FAKE_SMOKE_UI
     sel_closing_reject "--only docs links" "preflight --only" --only "docs links"
     sel_closing_reject "--config release" "build --config" --config release
 
-    # e5) `--tail N` 是 closing 唯一接受的参数（由 gate.sh 全局解析剥离并透传给三步）：
-    #     整轮照常执行、rc=0、三槽 rc=0，而不是被当成未知参数拒绝。
+    # e6) `--tail N` 是 closing 唯一接受的参数（由 gate.sh 全局解析剥离并透传给三步）：
+    #     用 `--tail 1` 断言逐行裁剪确实生效（假叶子输出两行 args= 与 tail-probe；只有
+    #     透传了 --tail 1 才会只剩最后一行 tail-probe）。整轮 rc=0、三槽 rc=0。
     sel_closing_reset
     sel_closing_out="$(
         cd "$sel_tmp" || exit 1
-        FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing --tail 3 2>&1
+        FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing --tail 1 2>&1
     )"
     sel_closing_rc=$?
     sel_closing_bad=""
@@ -785,9 +828,18 @@ SEL_FAKE_SMOKE_UI
         [ "$(sel_closing_log_count "$sel_closing_step")" = "1" ] ||
             sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=1)"
         sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot "$sel_closing_step" 0)"
+        case "$sel_closing_out" in
+            *"fake $sel_closing_step: tail-probe"*) ;;
+            *) sel_closing_bad="$sel_closing_bad output-lacks:tail-probe-$sel_closing_step" ;;
+        esac
+        case "$sel_closing_out" in
+            *"fake $sel_closing_step: args="*)
+                sel_closing_bad="$sel_closing_bad output-has-untrimmed-args-$sel_closing_step"
+                ;;
+        esac
     done
     if [ -z "$sel_closing_bad" ]; then
-        echo "selftest ok closing accepts --tail N (full round rc=0, --tail passed to each step)"
+        echo "selftest ok closing accepts --tail N (full round rc=0, --tail 1 trimmed each step)"
     else
         echo "selftest FAIL closing --tail N:$sel_closing_bad" >&2
         printf '%s\n' "$sel_closing_out" >&2
