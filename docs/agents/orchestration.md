@@ -73,6 +73,7 @@
    **缺失 fallback（#806）**：该文件不存在 = 设计会话漏写（#783 规则落地当天 #786 就漏了：设计会话 13:54 读过规则，18:29 收尾仍未写）。此时**不要**去考古会话日志，直接从 spec 正文头部取设计侧事实（设计定稿来源 / 术语（GLOSSARY 词条）/ 相关 ADR / 证据基础）——#786 的 spec 头部就带齐了这些，实现波零考古成本；把「design-close handoff 缺失」记进波末报告即可，不影响开工。
 8. **二级子代理建议**：默认「并行派 2 个（standards / spec）+ 收敛后一轮只读验证」；纯 `docs/` 小票至多 2 个（[ticket-closeout.md](ticket-closeout.md) §1 第 13 条）。这条要写进 prompt，L1 不会自己猜。
 9. **报告格式**：四段 ≤1200 字（模板末段），写明「给 Lead」；**必含门禁数字 / PR / AC 计数**——2026-12-15 波 13 份实测 643–1175 字符（中位 844）、四段结构 13/13 保持，旧上限 ≤300 字 0/13 合规，故按实测上界定 ≤1200。
+10. **模板现取（#924）**：本波内若有票改动了本文件 §3/§4（如 #914 / #919 类 docs 票），派下一票前必须重新跑 `python3 scripts/contract_slice.py docs/agents/orchestration.md §3` 取模板，**不复用早先票的 prompt 快照**——#919 合并后 Lead 未重取 §3，#909 / #910 / #911 的 step 7 仍是 #914 版（缺 #919 新增的 team_task 口径，靠 L1 自读文档兜底）。
 
 ## 3. 单票负责人 prompt 模板
 
@@ -107,7 +108,7 @@
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **反向验证（TDD 可核项）**：本票有可测 seam 时，报告里给一条**反向验证（旧红 → 新绿）**——先让旧实现 / 旧规则在测试或探针上复现红，再让本票改动转绿（`python3 scripts/mutation_probe.py` 变异探针、`--selftest` 复现历史红、注入确定性失败都算）。没有可测 seam（纯文档 / 纯配置）就写「**tdd 不适用**」+ 一句理由。**不要求加载 `tdd` 技能**：2026-12-15 波字面加载 1/13，而反向验证证据 6/13（#849 / #857 / #845 / #859 / #874 / #879）——验收看的是这条可核产物，不是技能调用。
-5. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人，并在 **prompt 第一段声明 L2 类别**（§1：`reviewer/verifier` 默认只读；`implementer` 必须写唯一写者 + 互斥文件集，且不与 L1 的写作用域重叠）。派完后用 **`wait_agent`** 等：串行波 `timeout_ms` 取 900–1800 秒（完成 / 消息会立即唤醒，见 §1「等，不轮询」）；超时先 `list_agents` 再继续只读准备，**不要原样重等**。
+5. **审查**：读 `docs/agents/verifier-prompt.md` 后**并行派 2 个二级子智能体**做独立双轴审查（standards / spec），只收结构化报告并修复；冻结纪律与轮次口径按 `ticket-closeout.md` §1；派 L2 时把 **`ticket-<n>`** 这个完整名写进 prompt 作为 interim 收件人，并在 **prompt 第一段声明 L2 类别**（§1：`reviewer/verifier` 默认只读；`implementer` 必须写唯一写者 + 互斥文件集，且不与 L1 的写作用域重叠）。**所有 L2 prompt 都必须按角色套用 `docs/agents/verifier-prompt.md` 的对应骨架**（审查类 §1/§2/§3、实现类 §4、盘点类 §5）——**包括 recon/evidence 等一次性只读 helper，它们同样走 §5 骨架，不得因「简单盘点 / 证据梳理」临场手写短 prompt**；硬要素一个都不能丢（清单只在 §4 维护）。**任何 L2 prompt 同样禁止写死 AC 条数（含「约 N 条」）**，条数由 L2 从 issue 正文现取（反例见 §5）。派完后用 **`wait_agent`** 等：串行波 `timeout_ms` 取 900–1800 秒（完成 / 消息会立即唤醒，见 §1「等，不轮询」）；超时先 `list_agents` 再继续只读准备，**不要原样重等**。
    **给 L2 的材料与消息（#806，#790/#792 实测）**：① `send_message` 给 L2 必须用**完整名 `ticket-<n>/<你给它的 name>`**——短名（`impl-frontend-790`）返回 `subagent ... is unavailable`，#790 为此白付 4 次调用；② 交给 L2 审的 diff / 上下文材料落仓内 **`.cache/`**（如 `.cache/r<票>_full.diff`），**不要写 `/tmp`**：每次 bash 调用是独立 namespace，下一调用的 `read` 报 `not found`（#792 实测），AGENTS §五已有同一条通则。
 6. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh build` + `test` + `preflight`；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
 7. **收尾前先勾 AC（有证据的）**：按 `ticket-closeout.md` §6「关闭前勾选验收标准」回 issue 正文把已有证据的 AC 逐条勾成 `- [x]`；需 CI/合并证据的项保持 `- [ ] ⏳`（R6 跳过带 `⏳` 的未勾项）——**不要留未勾且未标 `⏳` 的 AC**。派过并行写者的票，**closeout 之前**先跑 `team_task_list` 确认本票任务无 `pending` / `in_progress`（L1 自身任务先自行 `complete`；成员任务由成员自己收尾，L1 不能代改——先催齐成员，不带进 closeout；`ticket-closeout.md` §1 第 7 条）。然后跑 `python3 scripts/check_ledger.py --issue <n> --strict` 确认票级台账通过（R4/R6；`closeout.sh` 第 1 步跑同一检查，未通过会拒绝 push/PR）。通过后走收尾唯一入口：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。**PR 号取 closeout 输出**（输出末尾的 `PR:` 行，含 `#<PR号>` 与 PR 链接；不是 issue 号）；等 CI 用 `./scripts/wait-ci.sh --pr <PR号>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
@@ -192,6 +193,8 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 - **fresh `subagent`，不用 `subagent_fork`**：fork 会把 L1 的整份上下文种进 L2，审查失去独立视角。
 - **interim 收件人写死完整名**：模板 step 0 的收件人是「派发你的 agent」——L1 派 L2 时把 **`ticket-<n>`**（L1 自己的完整名）写进 prompt。DSH 树里 root 名就是 `lead`，写 `lead` 会让 interim 误投 root（本轮 12 条里 3 条如此：root 3 轮纯收 interim，L1 反而收不到自己子代理的进度）。
 - **L2 prompt 的必含硬要素（#914 / #919，唯一维护处）**：① 第一段 L2 类别声明（`reviewer/verifier` 只读 / `implementer` 写）；② implementer 的唯一写者 + 互斥文件集；③ 工具路由块；④ interim 收件人 = 派发者的**完整名**（L1 派 L2 时即 L1 自己的完整名 `ticket-<n>`；不是 L2 自己的 `ticket-<n>/<name>`，也不要写 `lead`）；⑤ 报告格式（[verifier-prompt.md](verifier-prompt.md) 各模板末段）；⑥ **team_task 交付动作**（implementer）：派发者给的 task id 写进 prompt，成员结束（完成或失败）**自己** `team_task_update` 收尾名下任务（成功 `complete`、失败 / 取消 `delete`），并在报告写明——**不要**写成「结束告知 Lead / L1 以便收尾」（`team_task_update` 只允许 owner 或 Team Lead，L1 不能代成员改，见 [ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。**模板可整块套用；步骤可按票裁剪**（不再要求逐字照抄模板；硬要素清单只在本条维护，[verifier-prompt.md](verifier-prompt.md) 各节只留指针）——2026-12-15 波 2/2 L1 均按票裁剪（#906 reviewer 2.3–3.3KB、#907 3.1–3.6KB），10/10 L2 prompt 保住上述 ①–⑤ 硬要素（0 误投 `lead`、双轴各抓 1 BLOCKING）——该实测早于 ⑥ 引入，⑥ 为 #919 新增、尚无波次实测；**派 L2 前仍必须先读 [verifier-prompt.md](verifier-prompt.md)（按节取骨架），这是触发型动作。**
+- **一次性只读 helper 也套同一骨架（#924）**：所有 L2 一律按角色套对应骨架（审查类 §1/§2/§3、实现类 §4、盘点类 §5；一次性只读 helper 同样走 §5），并带齐上条 ①–⑥ 中适用的硬要素（只读 L2 至少 ①③④⑤，implementer 另须 ②⑥）——**不得因「简单盘点 / 证据梳理」临场手写短 prompt**。#906–#911 波 20 条 L2 prompt 中 4 条一次性只读 helper（`910/recon-order`、`910/recon-session`、`911/recon`、`919/evidence`）未套 §5 骨架，全部缺 ③、其中 3 条缺 ④，`919/evidence` 因此用 `sed -n` 按行号读 >200 行 docs。
+- **L2 prompt 同样禁写死 AC 条数（#924）**：任何 L2 prompt 都不写「X 条 AC」/「约 N 条」，条数由 L2 从 issue 正文现取——#911 给 `pilot-audit` 的 prompt 写「`#905` 约 17 条、`#911` 6 条」，实际 `#905` 为 16 条（该 L2 报告开头自行纠正）；反例见 §5。
 - **L1 自身任务在 closeout 前 complete（#919）**：L1 若认领了自己的 team_task（如编排 / 收尾任务），在跑 `closeout.sh` **之前**自行 `team_task_update`（`action: complete`）；`team_task_list` 检查同样在 closeout 之前——发现本票 `pending` / `in_progress` 先催成员补标，不带进 closeout（[ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。
 - **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类按角色取骨架：
   - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
@@ -204,6 +207,9 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | 形态 | 后果 | 正确动作 |
 |---|---|---|
 | 派发 / 母票收口 prompt 写「X 条 AC」 | 与 issue 不符，spec 审查者花调用核对（#696 写 14、实为 12；#842 收口写「33 条 AC、57 条 user story」数字恰好正确，仍是禁止形态） | 只写现取命令（模板见 §3） |
+| L2 prompt 写死 AC 条数（含「约 N 条」） | #911 给 `pilot-audit` 写「`#905` 约 17 条、`#911` 6 条」，实际 `#905` 为 16 条（L2 报告开头自行纠正） | 任何 L2 prompt 不写条数，由 L2 从 issue 正文现取（§4） |
+| 一次性只读 L2（recon/evidence）临场手写短 prompt | #906–#911 波 20 条 L2 prompt 中 4 条缺工具路由块、3 条缺 interim 完整收件人；`919/evidence` 用 `sed -n` 按行号读 >200 行 docs | 所有 L2 按角色套 verifier-prompt 对应骨架（一次性只读 helper 走 §5），硬要素不可丢（§4） |
+| Lead 复用上一票的 §3 prompt 快照 | #919 合并后未重取 §3，#909/#910/#911 的 step 7 仍是 #914 版（缺 #919 team_task 口径） | 本波有票改了 §3/§4 后，派下一票前重新 `contract_slice §3`（§2 第 10 条） |
 | worktree 里用相对路径 `write` / `edit` / `apply_patch` | 相对路径按**会话工作区（主仓）**解析，改错树：#850 把 `SyncSwitch.vue` 写进主工作区，3 次 bash 还原 | worktree 绝对路径（§3 worktree 变体） |
 | worktree 收尾不回收 `.cache/review` | 目录删除后两轴标记在主仓与 worktree 都消失（#850），验证物证丢失 | 删除 worktree 前 `cp` 回主仓（§3 worktree 变体） |
 | 短名 `send_message`（任一方向） | 不可解析：L2→L1 1 次（`frontend-impl` 需 `ticket-699/frontend-impl`）；L1→L2 4 次（#790 的 `impl-frontend-790` 需 `ticket-790/impl-frontend-790`） | 完整 agent 名 `<父名>/<子名>` |
@@ -214,7 +220,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | L2 prompt 要求逐字照抄模板，L1 只能整段照发或临场手写 | 裁剪版 10/10 保住 ①–⑤ 硬要素（0 误投、双轴各 1 BLOCKING；⑥ 为 #919 新增尚无实测），照抄要求与实况不符 | 必含硬要素 + 步骤可按票裁剪（§4） |
 | `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
 | `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
-| 整份 `read` 长文档 | tc 整读 **68,242B** / vp 整读 **23,328B**（base `0af8ada8` 实量），本波分别整读 11 次 = 215KB / 6 次 = 86KB；按节 1–14KB | `contract_slice.py <stem> §N` 按节取（数字口径与逐节明细见 §3 开工前置第 1 条，**只在那里维护**） |
+| 整份 `read` 长文档 | 整读代价（次数 / 字节 / 逐节明细）见 §3 开工前置第 1 条 | `contract_slice.py <stem> §N` 按节取（**数字只在 §3 开工前置第 1 条维护**） |
 | Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
 | L1 每轮跑整轮门禁 | 审查修复提交让整轮作废（本波 1,208s 算力白花） | 整轮只在最终 HEAD 跑一次（[ticket-closeout.md](ticket-closeout.md) §2） |
 
