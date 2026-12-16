@@ -66,6 +66,7 @@
 
 #include <dztrader/core/timer_queue.h>
 #include <dztrader/date_time/date.h>
+#include <dztrader/platform/td_account_ops.h>  // DzTransferReq (#932 运行期资金刷新用例)
 #include <dztrader/shm/common.h>
 #include <dztrader/shm/named_semaphore.h>
 #include <dztrader/shm/order_id_meta.h>
@@ -663,21 +664,64 @@ protected:
         session_->on_rtn_trade(trade_row("IF2506", trade_id.c_str()));
     }
 
+    /// 一笔真实发往假 CTP 后端的出金请求（登记在途）：平台 `request_id` 与 CTP `nRequestID`。
+    struct TransferInFlight {
+        int32_t platform_request_id = 0;
+        int ctp_request_id = 0;
+    };
+
+    /// 经生产入口 `AccountSession::request_transfer` 发一笔出金（202002）并登记在途。
+    /// #932 新语义：OnRsp 必须命中在途才写失败 RSP 并置脏资金刷新（旧 helper 直接喂
+    /// 无在途 OnRsp 会被丢弃）。
+    TransferInFlight send_transfer_request(int32_t platform_request_id, double amount) {
+        platform::DzTransferReq req;
+        req.account_id = "acc1";
+        req.trade_code = "202002";
+        req.bank_id = "1";
+        req.bank_account = "6222020200112233";
+        req.bank_password = "bank-secret";
+        req.future_password = "future-secret";
+        req.currency_id = "CNY";
+        req.trade_amount = amount;
+        req.cust_type = 0;
+        req.request_id = platform_request_id;
+        EXPECT_TRUE(session_->request_transfer(req).empty())
+            << "premise: Ready session must accept the transfer request";
+        auto& requests = backend().from_future_to_bank_requests;
+        if (requests.empty()) {
+            return {};
+        }
+        return TransferInFlight{platform_request_id, requests.back().request_id};
+    }
+
+    /// 出金 RSP 失败路径（命中在途 `nRequestID`）：写失败 RSP 并置脏运行期资金刷新。
     void trigger_transfer_rsp() {
-        OnRspFromBankToFutureByFutureField f{};
+        const TransferInFlight in_flight = send_transfer_request(/*platform_request_id=*/1, 1000.0);
+        OnRspFromFutureToBankByFutureField f{};
         f.req_transfer = CThostFtdcReqTransferField{};
         std::strcpy(f.req_transfer->TradeCode, "202002");
         f.req_transfer->TradeAmount = 1000.0;
+        f.rsp_info = CThostFtdcRspInfoField{};
+        f.rsp_info->ErrorID = 1;
+        std::strcpy(f.rsp_info->ErrorMsg, "transfer rejected");
+        f.request_id = in_flight.ctp_request_id;
+        f.is_last = true;
         f.account_id = "acc1";
-        session_->on_rsp_transfer(f);
+        session_->on_rsp_future_to_bank(f);
     }
 
+    /// 出金 RTN 成功路径（带平台 request_id 回显）：写 RTN 并置脏运行期资金刷新。
     void trigger_transfer_rtn() {
-        OnRtnFromBankToFutureByFutureField f{};
+        const TransferInFlight in_flight = send_transfer_request(/*platform_request_id=*/2, 2000.0);
+        OnRtnFromFutureToBankByFutureField f{};
         std::strcpy(f.rsp_transfer.TradeCode, "202002");
         f.rsp_transfer.TradeAmount = 2000.0;
+        f.rsp_transfer.RequestID = in_flight.platform_request_id;
+        f.rsp_transfer.ErrorID = 0;
+        f.rsp_transfer.TransferStatus = THOST_FTDC_TRFS_Normal;
+        std::strcpy(f.rsp_transfer.TradeTime, "10:00:00");
         f.account_id = "acc1";
-        session_->on_rtn_transfer(f);
+        session_->on_rtn_future_to_bank(f);
     }
 
     /// 按运行期在途 request id 收口一笔成功资金响应。
