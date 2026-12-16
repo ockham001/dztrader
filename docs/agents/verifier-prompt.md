@@ -225,7 +225,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 第三类 L2：**只读盘点**，不写文件——「这个能力现在散在哪些文件里」「这两份文档哪里漂移了」「这个改动的影响面有多大」「母票收口时逐条核对子票交付」。它最容易失控：没有产出物、没有判据，L2 会靠自由探索把整个仓库读一遍。
 
 本波实测（retro #731）：15 条 recon prompt 里带「禁 `sed -n`」的 **0/15**、带 `contract_slice` 的 **9/15**——母票收口的 3 个一次性只读审计员全在这一类，它们直接造成 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs。
-本波（#924）实测：20 条 L2 prompt 中 4 条一次性只读 helper（recon/evidence）为临场手写、未套本模板，全部缺工具路由块、3 条缺 interim 完整收件人——**一次性只读 helper（recon/evidence）同样属于这一类**，照本块派发，不得因「简单盘点 / 证据梳理」临场手写短 prompt；硬要素清单与「L2 prompt 禁写 AC 条数」见 [orchestration.md](orchestration.md) §4。
+波末 retro 实测（#906–#911）：20 条 L2 prompt 中 4 条一次性只读 helper（recon/evidence）为临场手写、未套本模板，全部缺工具路由块、3 条缺 interim 完整收件人——**一次性只读 helper（recon/evidence）同样属于这一类**，照本块派发，不得因「简单盘点 / 证据梳理」临场手写短 prompt；硬要素清单与「L2 prompt 禁写 AC 条数」见 [orchestration.md](orchestration.md) §4。
 
 ```text
 只读盘点。工作目录 <repo>。产出优先：步骤序齐全即可，不设时长与调用数上限。
