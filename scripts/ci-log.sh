@@ -13,6 +13,12 @@
 #   ./scripts/ci-log.sh <run-id> --force          # run 未完成时也尝试（默认直接报错退出）
 #   ./scripts/ci-log.sh --selftest                # 夹具自测（不联网、不需要 gh）
 #
+# artifact 扫描降噪（#939，run 49829904236 实测）：扫描前跳过 0 字节文件与 *.stamp（ctest
+# 的 LastTestRun 标记；该 run 的 artifact 有 1,395 / 1,610 个，逐个扫会各打一行 "no known
+# error pattern" 标题，单次输出 3,312 行 / 380 KB），只对日志类文件（LastTest.log / *.log /
+# *.txt）做「无模式命中」尾部输出，其余非日志文件只记计数。LastTest.log 优先扫描，
+# failed-tests 段仍最先输出。
+#
 # 为什么（#618 复盘 / run 47146065653）：该 run 的 Windows `last-test-log-webui` /
 # `last-test-log-ctp-master` artifact 只有 **206 B**（170 B 的空壳 LastTest.log —— 它被
 # 同 job 里跑在测试**之后**的 `Record shard test count` 的 `ctest -N` 覆盖了，见 #633 C1；
@@ -458,6 +464,24 @@ selftest_evidence() {
         fi
         return 0
     }
+    _want_err() {
+        grep -q -- "$1" "$tmp/err" || _fail "stderr missing: $1"
+    }
+    _want_out_before() { # <first> <later>: first 的首个行号必须小于 later 的
+        local a b
+        a="$(grep -n -F -- "$1" "$tmp/out" | head -1 | cut -d: -f1)"
+        b="$(grep -n -F -- "$2" "$tmp/out" | head -1 | cut -d: -f1)"
+        if [ -z "$a" ] || [ -z "$b" ] || [ "$a" -ge "$b" ]; then
+            _fail "expected order: \"$1\" (line ${a:-none}) before \"$2\" (line ${b:-none})"
+        fi
+        return 0
+    }
+    _want_max_lines() { # <max>: stdout 行数上界（防 artifact 刷屏回归，#939）
+        local got
+        got="$(wc -l <"$tmp/out" | tr -d '[:space:]')"
+        [ "$got" -le "$1" ] || _fail "stdout has $got line(s), want <= $1"
+        return 0
+    }
     _ok() {
         printf 'selftest ok [%s]\n' "$_case"
     }
@@ -533,6 +557,40 @@ EOF
     _want_no_call "actions/jobs/144394402508/logs"
     _end
 
+    # ---- 夹具 1b：含大量 0 字节 .stamp 的 artifact（#939，run 49829904236 形态）------
+    # last-test-log-ctp-master 解包 1,400 个文件、其中 1,395 个是 0 字节 .stamp；旧版逐个
+    # scan_log 各打一行 "no known error pattern" 标题（单次输出 3,312 行 / 380 KB）。夹具造
+    # 30 个 .stamp + 一个非日志文件，断言：.stamp / 非日志文件不产生输出、输出有界、
+    # failed-tests 仍被抽出、仍走 artifact 快路径（不拉 job 日志）。
+    _begin "artifact with empty .stamp files skips them and stays bounded (#939)"
+    _f_run_state completed failure
+    _f_job 153538228965 "Windows (ctp-master)" failure "C++ Tests (shard)"
+    _f_artifact last-test-log-ctp-master 629090
+    mkdir -p "$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/LastTestRun"
+    _write_linux_artifact_log "$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/LastTest.log"
+    for _i in $(seq 1 30); do
+        : >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/LastTestRun/$(printf '%032d' "$_i").stamp"
+    done
+    printf 'error C9999: non-log artifact files are counted, not scanned\n' \
+        >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/notes.json"
+    # 排序在 LastTest.log 之前的元数据日志（*.txt）：仍可打印无模式尾部，但必须排在
+    # failed-tests 段之后（LastTest.log 优先扫描）。
+    printf 'cost data line\n' >"$FAKE_GH_ARTIFACTS/last-test-log-ctp-master/CTestCostData.txt"
+    _f_run 47146065653
+    _want_rc 1
+    _want_out "--- failed tests (artifact last-test-log-ctp-master/LastTest.log) ---"
+    _want_out "SubscriberListTest.SyncAfterClearPicksUpNewSubscribers"
+    _want_out_before "--- failed tests (artifact last-test-log-ctp-master/LastTest.log) ---" \
+        "--- artifact last-test-log-ctp-master/CTestCostData.txt: no known error pattern; last 60 lines ---"
+    _want_no_out ".stamp"
+    _want_no_out "notes.json"
+    _want_no_out "error C9999"
+    # 新实现 stdout 约 21 行；旧实现 30 个 .stamp 各 1 行标题即 >50 行，故 ≤30 有判别力。
+    _want_max_lines 30
+    _want_err "scanned 2 log file(s), skipped 31 empty/.stamp/non-log file(s)"
+    _want_no_call "actions/jobs/153538228965/logs"
+    _end
+
     # ---- 夹具 2：被覆盖的小 artifact（206 B）+ 失败 job → 回退日志命中（AC1）---
     _begin "overwritten 206B artifact falls back to job log"
     _f_run_state completed failure
@@ -582,6 +640,8 @@ EOF
     _f_run 47146065653
     _want_rc 3
     _want_out "inconclusive"
+    # 日志类文件（LastTest.log）仍保留「无模式命中」尾部输出（#939 只静音非日志与空文件）。
+    _want_out "artifact last-test-log-webui/LastTest.log: no known error pattern; last 60 lines"
     _end
 
     # ---- 夹具 5：green run → exit 0（回归：旧版无失败 job 时 exit 1）----------
@@ -929,6 +989,16 @@ scan_log() { # <file> <label>
     print_error_matches "$file" "$label"
 }
 
+# artifact 文件是否要按日志扫描（#939）：空文件 / *.stamp（ctest LastTestRun 标记）跳过；
+# 只扫日志类文件（LastTest.log / *.log / *.txt），非日志文件只记计数、不读内容。
+is_artifact_log_file() { # <file>
+    case "${1##*/}" in
+        LastTest.log|*.log|*.txt) ;;
+        *) return 1 ;;
+    esac
+    [ -s "$1" ]
+}
+
 # ---- artifact 快路径 --------------------------------------------------------
 
 # 列出并扫描 artifact。有失败证据返回 0；否则返回 1 并把原因写进 ARTIFACT_REASON。
@@ -936,7 +1006,7 @@ scan_log() { # <file> <label>
 # `linux-smoke-last-test-log` —— 旧的 `^前缀` 匹配只能取到 Windows 分片，这里改成
 # `(^|-)前缀(-|$)`，把两种前缀都收进来（否则又退化成拉 14 MB 日志）。
 analyze_artifacts() {
-    local meta names name bytes dir art_files art_matches art_failed f
+    local meta names name bytes dir art_files art_scanned art_skipped art_matches art_failed f
     meta="$("$GH_BIN" api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/artifacts" \
         --jq '.artifacts[] | select(.expired == false) | "\(.name)\t\(.size_in_bytes)"' 2>/dev/null)" || {
         ARTIFACT_REASON="cannot list artifacts"
@@ -972,17 +1042,34 @@ analyze_artifacts() {
             fi
         fi
         art_files=0
+        art_scanned=0
+        art_skipped=0
         art_matches=0
         art_failed=0
         while IFS= read -r f; do
             art_files=$((art_files + 1))
+            # #939：0 字节文件与 *.stamp 在扫描前跳过（不再各打一行 "no known error pattern"
+            # 标题）；只读日志类文件（LastTest.log / *.log / *.txt），非日志文件只记计数。
+            if ! is_artifact_log_file "$f"; then
+                art_skipped=$((art_skipped + 1))
+                continue
+            fi
+            art_scanned=$((art_scanned + 1))
             scan_log "$f" "artifact $name/$(basename "$f")"
             art_matches=$((art_matches + SCAN_MATCHES))
             art_failed=$((art_failed + SCAN_FAILED))
-        done < <(find "$dir" -type f | sort)
+        done < <(
+            # #939：LastTest.log 优先扫描——failed-tests 段是 agent 第一落点，不能排到
+            # 元数据日志（CTestCostData.txt / shard-count.txt）的无模式尾部之后。
+            find "$dir" -type f -name 'LastTest.log' | sort
+            find "$dir" -type f ! -name 'LastTest.log' | sort
+        )
         ARTIFACT_MATCHES=$((ARTIFACT_MATCHES + art_matches))
         ARTIFACT_FAILED=$((ARTIFACT_FAILED + art_failed))
         printf '%s\t%s\t%s\t%s\n' "$name" "$bytes" "$art_files" "$art_matches" >>"$WORK/artifacts.tsv"
+        if [ "$art_skipped" -gt 0 ]; then
+            note "note: artifact '$name': scanned $art_scanned log file(s), skipped $art_skipped empty/.stamp/non-log file(s)"
+        fi
         # 记录证据 artifact 名：回退判定时用来判断失败 job 是否已被覆盖（见
         # job_covered_by_artifact）。无证据的 artifact（206 B 空壳）不进这份清单。
         if [ $((art_matches + art_failed)) -gt 0 ]; then

@@ -50,8 +50,13 @@
 #                                             # 等非 ci.yml workflow 用 --run 显式指定。
 #
 #   ./scripts/wait-ci.sh --rerun-failed --pr <n>
-#                                             # 等该 PR 的 run 结束后只重跑失败 job，
-#                                             # 然后再等绿色（见下方「为什么需要」）
+#                                             # 解析目标 head 的失败 run（含仍 in_progress
+#                                             # 但已有 failed job 的 run；--pr/--sha/--branch
+#                                             # 都走这条，#939）→ 等 run 结束 → 只重跑失败
+#                                             # job → 再等到结论；重跑绿时打印 flaky 登记
+#                                             # 提示。无法解析（无失败 run / 无 failed job）
+#                                             # 时 exit 2，并给出可执行下一步（--run <id>
+#                                             # / --sha <head>）。--run <id> 直传时跳过解析。
 #   ./scripts/wait-ci.sh --status --pr <n>    # **单次快照**，立即返回：
 #                                             # 0 绿 / 1 红（打印失败 job）/ 2 无 run 或错误 / 3 仍在跑
 #                                             # 附加一行 PR 合并态（state=OPEN|MERGED|CLOSED /
@@ -326,6 +331,12 @@ case "${1:-}/${2:-}" in
                 ;;
             # --rerun-job（#710）：取当前 attempt + job databaseId，以及重跑后的轮询。
             *",attempt,"*) seq_get runattempt ;;
+            # --rerun-failed 解析（#939）：`--json jobs` 探测 run 是否已有 failed job；
+            # 输出是生产 jq 之后的计数行（length），与 wait_run 的
+            # `--json status,conclusion,jobs` 分流；print_failed_jobs 同字段集时复用本序列。
+            ,jobs,)
+                seq_get runfailed
+                ;;
             *)
                 if [ "$is_snapshot" -eq 1 ]; then
                     if [ -n "${FAKE_GH_RUNVIEW_ERR:-}" ]; then
@@ -1300,6 +1311,132 @@ EOF
     _want_out "merge_status=CLEAN"
     _end
 
+    # ---- --rerun-failed 解析（#939）：in_progress + 已有 failed job 的 run 必须可解析 ----
+    # 夹具照着 run 49829904236：PR head 上的 run 仍 in_progress（Windows ctp-master 还在跑），
+    # 但 Windows sysmon-api 已 failed。旧 `_newest_failed_run` 只看 conclusion → 空串 →
+    # exit 2 `cannot resolve a run`；现在应选中 999，先等它结束，再只重跑失败 job。
+    _begin "--rerun-failed resolves an in-progress run with a failed job (#939 AC1)"
+    _resp runlist 001 <<'EOF'
+999	in_progress
+EOF
+    _resp runfailed 001 <<'EOF'
+1
+EOF
+    _resp runview 001 <<'EOF'
+in_progress		Windows (sysmon-api)=failure | Windows (ctp-master)=in_progress
+EOF
+    _resp runview 002 <<'EOF'
+completed	failure	Windows (sysmon-api)=failure | Windows (ctp-master)=success
+EOF
+    _resp runview 003 <<'EOF'
+completed	success	Windows (sysmon-api)=success | Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 0
+    _want_out "waiting for run 999 to finish before rerunning failed jobs..."
+    _want_out "rerun of 999 queued; waiting for the new attempt..."
+    _want_out "CI green: run 999"
+    _want_out "hint: rerun green on the same commit"
+    _want_call "pr view 937 --json headRefOid"
+    _want_call "run view 999 --json jobs"
+    _want_call "run rerun 999 --failed"
+    _want_call_count "run view 999 --json status,conclusion,jobs" 3
+    _want_call_before "run view 999 --json status,conclusion,jobs" "run rerun 999 --failed"
+    _want_no_out "cannot resolve"
+    _end
+
+    # 「不误选已绿 run」：最新 run 全绿 → 不解析（exit 2），错误给 --run <id> / --sha <head>。
+    _begin "--rerun-failed skips green runs and hints --run/--sha (#939 AC2)"
+    _resp runlist 001 <<'EOF'
+888	completed	success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 2
+    _want_err "cannot resolve a run for pr 937"
+    _want_err "--run <id>"
+    _want_err "--sha <head>"
+    _want_no_call "run rerun"
+    _want_no_call "run view"
+    _end
+
+    # 「无失败 job」：in_progress 但还没有 failed job → 不解析（没有可重跑对象），同样给 hints。
+    _begin "--rerun-failed skips an in-progress run with no failed job yet (#939 AC2)"
+    _resp runlist 001 <<'EOF'
+777	in_progress
+EOF
+    _resp runfailed 001 <<'EOF'
+0
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 2
+    _want_err "cannot resolve a run for pr 937"
+    _want_err "--run <id>"
+    _want_err "--sha <head>"
+    _want_call "run view 777 --json jobs"
+    _want_no_call "run rerun"
+    _end
+
+    # 探测 run 失败（gh 返回非数字/空）：跳过该候选继续看下一个（不能误把它当失败 run）。
+    _begin "--rerun-failed skips a candidate when the failed-job probe fails"
+    _resp runlist 001 <<'EOF'
+777	in_progress
+666	completed	failure
+EOF
+    _resp runfailed 001 <<'EOF'
+not-a-number
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (ctp-master)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 0
+    _want_out "waiting for run 666 to finish before rerunning failed jobs..."
+    _want_call "run view 777 --json jobs"
+    _want_call "run rerun 666 --failed"
+    _want_no_call "run rerun 777"
+    _want_no_call "run view 777 --json status,conclusion,jobs"
+    _end
+
+    # 最新 run 已绿、但更早有一个失败 run：仍选失败 run（不误选已绿 run）。
+    _begin "--rerun-failed picks the older failed run over a newer green run"
+    _resp runlist 001 <<'EOF'
+888	completed	success
+777	completed	failure
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (ctp-master)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 0
+    _want_out "waiting for run 777 to finish before rerunning failed jobs..."
+    _want_call "run rerun 777 --failed"
+    _want_no_call "run rerun 888"
+    _want_no_call "run view 888"
+    _end
+
+    # `--run <id>` 直传：不经 run list / pr view 解析，直接等该 run 结束 → 重跑失败 job。
+    _begin "--rerun-failed --run passes the run id straight through"
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (sysmon-api)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (sysmon-api)=success
+EOF
+    _wrun --rerun-failed --run 555
+    _want_rc 0
+    _want_out "waiting for run 555 to finish before rerunning failed jobs..."
+    _want_out "CI green: run 555"
+    _want_call "run rerun 555 --failed"
+    _want_no_call "run list"
+    _want_no_call "pr view"
+    _end
+
     if [ "$fails" -ne 0 ]; then
         printf 'selftest: %d wait-ci case(s) failed\n' "$fails" >&2
         return 1
@@ -2183,17 +2320,24 @@ wait_branch() {
 # ---- --rerun-failed：等 run 结束 → 只重跑失败 job → 继续等（#557 复盘） ----
 
 # 解析 target 对应的 run id（--rerun-failed 只支持 pr/sha/branch；run 直接给 id）。
-# 解析 target 对应的 run id。
 #
-# **必须挑「失败的那个 run」，不是最新的那个**：`--rerun-failed` 的语义是「把刚才红掉的那轮
-# 重跑」，而 `run list` 的 `.[0]` 是**最新** run——它可能已经是被新 push 取代的那轮、也可能
-# 全绿（此时重跑毫无意义，只会报 "nothing to rerun"）。因此按 head sha / branch 取 run 时
-# 一律筛出 `conclusion` 是失败类的那个；没有失败 run 就输出空串，让调用方报错而不是瞎重跑。
+# **必须挑「失败的那个 run」，不是最新那个（#939 补充 in_progress 形态）**：`--rerun-failed`
+# 的语义是「把刚才红掉的那轮重跑」，而 `run list` 的 `.[0]` 是**最新** run——它可能已经是
+# 被新 push 取代的那轮、也可能全绿（此时重跑毫无意义，只会报 "nothing to rerun"）。因此按
+# head sha / branch 取 run 时筛选失败类 run。**run 仍 in_progress 时 conclusion 为空**（典型：
+# PR 已因某个 failed job 报红，但另一个 job 还在跑——run 49829904236 实测），旧实现只看
+# conclusion 会解析为空串、直接 exit 2 `cannot resolve a run`，让 rerun_failed() 的「先等 run
+# 结束」步骤对 --pr/--sha/--branch 不可达。现在按 run list 顺序逐个看：
+#   * conclusion ∈ {failure, cancelled, timed_out} → 直接选（原语义）；
+#   * status != completed 且**已有 failed job** → 选它，交给 rerun_failed() 的等待步骤；
+#   * 已绿 / 尚无 failed job 的 in_progress run → 跳过（不误选已绿 run，也不选没有可重跑
+#     对象的 run）。
+# 没有候选时输出空串，由 rerun_failed() 报错并给可执行下一步（--run <id> / --sha <head>）。
 #
-# 失败类的口径与 `print_failed_jobs` 一致：failure / cancelled / timed_out。
+# 失败类 job 的口径与 `print_failed_jobs` 一致：failure / cancelled / timed_out。
 
 resolve_run_id() {
-    local mode="$1" target="$2" rid="" full_sha
+    local mode="$1" target="$2" full_sha
     case "$mode" in
         run) echo "${target##*/}" ;;
         pr)
@@ -2214,14 +2358,44 @@ resolve_run_id() {
     esac
 }
 
-# 在给定筛选条件下找出**最新的失败 run**；没有则输出空串。
-# 同样只认 ci.yml（#618 审查）：同一 commit 的 Docs run 可能失败/更新，混进来会导致
-# `--rerun-failed` 重跑错 workflow、或等到错 run 上给出错误结论。
+# run 是否已有 failed job（#939：in_progress run 也可作为 --rerun-failed 的候选）。
+# 用 `--json jobs`（与 wait_run 的 `--json status,conclusion,jobs` 区分，selftest 假 gh 按
+# json 字段集分流为 runfailed 序列）；取数失败返回 1，让调用方继续看下一个候选。
+_run_has_failed_job() {
+    local rid="$1" count
+    count="$("$GH_BIN" run view "$rid" --json jobs \
+        --jq '[(.jobs // [])[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out")] | length' \
+        2>/dev/null || true)"
+    case "$count" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$count" -gt 0 ]
+}
+
+# 在给定筛选条件下找出**最新的可重跑 run**（失败类 conclusion，或仍 in_progress 且已有
+# failed job；#939）；没有则输出空串。同样只认 ci.yml（#618 审查）：同一 commit 的 Docs
+# run 可能失败/更新，混进来会导致 `--rerun-failed` 重跑错 workflow、或等到错 run 上给出
+# 错误结论。
 _newest_failed_run() {
-    "$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
+    local listing rid status conclusion
+    listing="$("$GH_BIN" run list "$@" --workflow "$CI_WORKFLOW" --limit 20 \
         --json databaseId,conclusion,status \
-        --jq "[.[] | select((.conclusion // \"\") as \$c | \$c == \"failure\" or \$c == \"cancelled\" or \$c == \"timed_out\")] | .[0].databaseId // empty" \
-        2>/dev/null || true
+        --jq '.[] | [.databaseId, .status, (.conclusion // "")] | @tsv' 2>/dev/null || true)"
+    [ -n "$listing" ] || return 0
+    while IFS=$'\t' read -r rid status conclusion; do
+        [ -n "$rid" ] || continue
+        case "$conclusion" in
+            failure|cancelled|timed_out)
+                printf '%s\n' "$rid"
+                return 0
+                ;;
+        esac
+        if [ "$status" != "completed" ] && _run_has_failed_job "$rid"; then
+            printf '%s\n' "$rid"
+            return 0
+        fi
+    done <<<"$listing"
+    return 0
 }
 
 rerun_failed() {
@@ -2229,6 +2403,8 @@ rerun_failed() {
     rid="$(resolve_run_id "$MODE" "$TARGET" | head -1)"
     if [ -z "$rid" ]; then
         echo "wait-ci: cannot resolve a run for $MODE $TARGET" >&2
+        echo "wait-ci: no failed run (or in-progress run with a failed job) found for $MODE $TARGET" >&2
+        echo "hint: pass --run <id> (inspect candidates with ./scripts/wait-ci.sh --status --jobs --$MODE $TARGET) or --sha <head>" >&2
         return 2
     fi
     # 1) 等到 run 结束。裸 `gh run rerun --failed` 在 run 仍在跑时直接报
@@ -2243,6 +2419,7 @@ rerun_failed() {
     # 2) 只重跑失败 job（成功的 job 不重跑，省一整轮 CI）。
     if ! "$GH_BIN" run rerun "$rid" --failed 2>&1; then
         echo "wait-ci: rerun failed for run $rid (nothing to rerun, or the run is gone)" >&2
+        echo "hint: check ./scripts/wait-ci.sh --status --jobs --run $rid; pick another run with --run <id> or --sha <head>" >&2
         return 2
     fi
     echo "wait-ci: rerun of $rid queued; waiting for the new attempt..."
