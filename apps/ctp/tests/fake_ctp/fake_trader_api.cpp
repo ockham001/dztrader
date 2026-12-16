@@ -33,75 +33,113 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
+// 7 个登录链/查询 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// QryInvestorPosition / QryTradingAccount / QrySettlementInfo）统一口径（ADR 0085 决策 3 /
+// #909；其余手写方法是控制面 / 报单 / 撤单，见下）：
+// - 同步返回码按 `FakeRequestKind` 的 FIFO 队列优先、标量回落；
+// - 非空指针记录请求字段 / nRequestID / 虚拟时钟；
+// - 发送成功（返回码 0）时由后端消费故障注入/脚本步骤并生成柜台侧待泵回调；
+//   发送失败（非 0）时柜台未收到请求，不消费脚本步骤也不生成回调。
+// 唯一例外：`ReqQrySettlementInfo` 的 `settlement_info_query_throw` 异常注入保留旧的
+// 「记录请求后立即抛」语义——抛出时尚未消费返回码队列，避免异常吞掉下一次尝试的返回码。
 int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthenticateField,
                                    int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kAuthenticate);
     if (pReqAuthenticateField != nullptr) {
         backend_.authenticate_requests.push_back(
-            FakeAuthenticateRequest{*pReqAuthenticateField, nRequestID});
+            FakeAuthenticateRequest{*pReqAuthenticateField, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kAuthenticate, nRequestID);
+        }
     }
-    return backend_.authenticate_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kUserLogin);
     if (pReqUserLoginField != nullptr) {
         backend_.user_login_requests.push_back(
-            FakeUserLoginRequest{*pReqUserLoginField, nRequestID});
+            FakeUserLoginRequest{*pReqUserLoginField, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kUserLogin, nRequestID);
+        }
     }
-    return backend_.login_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqSettlementInfoConfirm(
     CThostFtdcSettlementInfoConfirmField* pSettlementInfoConfirm, int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kSettlementConfirm);
     if (pSettlementInfoConfirm != nullptr) {
         backend_.settlement_confirm_requests.push_back(
-            FakeSettlementConfirmRequest{*pSettlementInfoConfirm, nRequestID});
+            FakeSettlementConfirmRequest{*pSettlementInfoConfirm, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kSettlementConfirm, nRequestID);
+        }
     }
-    return backend_.settlement_confirm_return_code;
+    return ret;
 }
 
-// 按 ADR 0085 决策 3，后端只做请求捕获与返回码配置，不自动泵响应：常规用例经公开的
-// `on_*` 注入响应。ReqOrderInsert 的 order_insert_return_codes 按调用顺序 FIFO 弹出返回码。
 int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField* pQryInstrument, int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kQryInstrument);
     if (pQryInstrument != nullptr) {
         backend_.instrument_query_requests.push_back(
-            FakeInstrumentQueryRequest{*pQryInstrument, nRequestID});
+            FakeInstrumentQueryRequest{*pQryInstrument, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kQryInstrument, nRequestID);
+        }
     }
-    return backend_.instrument_query_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField* pQrySettlementInfo,
                                         int nRequestID) {
     if (pQrySettlementInfo != nullptr) {
         backend_.settlement_info_query_requests.push_back(
-            FakeSettlementInfoQueryRequest{*pQrySettlementInfo, nRequestID});
+            FakeSettlementInfoQueryRequest{*pQrySettlementInfo, nRequestID, backend_.now_ms()});
+        // 异常注入保留旧口径：先记录请求再抛；此时未消费返回码队列 / 脚本步骤
+        // （异常路径是上述统一口径的唯一例外）。空指针路径不抛，返回值消费口径与其余方法一致。
         if (backend_.settlement_info_query_throw) {
             throw std::runtime_error("fake settlement query send failed");
         }
     }
-    return backend_.settlement_info_query_return_code;
+    const int ret = backend_.consume_return_code(FakeRequestKind::kQrySettlementInfo);
+    if (pQrySettlementInfo != nullptr && ret == 0) {
+        backend_.on_request(FakeRequestKind::kQrySettlementInfo, nRequestID);
+    }
+    return ret;
 }
 
 int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField* pQryTradingAccount,
                                         int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kQryTradingAccount);
     if (pQryTradingAccount != nullptr) {
         backend_.trading_account_query_requests.push_back(
-            FakeTradingAccountQueryRequest{*pQryTradingAccount, nRequestID});
+            FakeTradingAccountQueryRequest{*pQryTradingAccount, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kQryTradingAccount, nRequestID);
+        }
     }
-    return backend_.trading_account_query_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQryInvestorPosition,
                                           int nRequestID) {
+    const int ret = backend_.consume_return_code(FakeRequestKind::kQryInvestorPosition);
     if (pQryInvestorPosition != nullptr) {
         backend_.position_query_requests.push_back(
-            FakePositionQueryRequest{*pQryInvestorPosition, nRequestID});
+            FakePositionQueryRequest{*pQryInvestorPosition, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kQryInvestorPosition, nRequestID);
+        }
     }
-    return backend_.position_query_return_code;
+    return ret;
 }
 
 int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nRequestID) {
     if (pInputOrder != nullptr) {
-        backend_.order_insert_requests.push_back(FakeOrderInsertRequest{*pInputOrder, nRequestID});
+        backend_.order_insert_requests.push_back(
+            FakeOrderInsertRequest{*pInputOrder, nRequestID, backend_.now_ms()});
     }
     if (!backend_.order_insert_return_codes.empty()) {
         const int ret = backend_.order_insert_return_codes.front();
@@ -114,7 +152,13 @@ int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nR
 int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAction,
                                   int nRequestID) {
     if (pInputOrderAction != nullptr) {
-        backend_.cancel_requests.push_back(FakeCancelRequest{*pInputOrderAction, nRequestID});
+        backend_.cancel_requests.push_back(
+            FakeCancelRequest{*pInputOrderAction, nRequestID, backend_.now_ms()});
+    }
+    if (!backend_.cancel_return_codes.empty()) {
+        const int ret = backend_.cancel_return_codes.front();
+        backend_.cancel_return_codes.pop_front();
+        return ret;
     }
     return backend_.cancel_return_code;
 }

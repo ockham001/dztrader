@@ -1,32 +1,538 @@
 #include "fake_ctp_backend.h"
 
+#include <algorithm>
+#include <cstring>
+#include <utility>
+
 namespace dztrader::ctp::test {
+namespace {
+
+/// 有界拷贝 CTP 固定宽度字符串字段（不依赖 MSVC 的 secure-CRT 弃用告警）。
+template <std::size_t N>
+void copy_text(char (&dst)[N], const std::string& src) noexcept {
+    if constexpr (N > 0) {
+        const std::size_t count = src.size() < (N - 1) ? src.size() : (N - 1);
+        std::memcpy(dst, src.data(), count);
+        dst[count] = '\0';
+    }
+}
+
+template <std::size_t N>
+void copy_text(char (&dst)[N], const char* src) noexcept {
+    if constexpr (N > 0) {
+        if (src == nullptr) {
+            dst[0] = '\0';
+            return;
+        }
+        const std::size_t count = std::strlen(src) < (N - 1) ? std::strlen(src) : (N - 1);
+        std::memcpy(dst, src, count);
+        dst[count] = '\0';
+    }
+}
+
+CThostFtdcRspInfoField ok_info() {
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 0;
+    return info;
+}
+
+CThostFtdcRspInfoField error_info(int error_id, const std::string& message) {
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = error_id;
+    copy_text(info.ErrorMsg, message.empty() ? std::string("counter rejected") : message);
+    return info;
+}
+
+}  // namespace
+
+FakeStep FakeStep::reject(int error_id, std::string error_msg) {
+    FakeStep step;
+    step.kind = Kind::kReject;
+    step.error_id = error_id;
+    step.error_msg = std::move(error_msg);
+    return step;
+}
+
+FakeStep FakeStep::rsp_error(int error_id, std::string error_msg) {
+    FakeStep step;
+    step.kind = Kind::kRspError;
+    step.error_id = error_id;
+    step.error_msg = std::move(error_msg);
+    return step;
+}
+
+FakeStep FakeStep::timeout() {
+    FakeStep step;
+    step.kind = Kind::kTimeout;
+    return step;
+}
+
+FakeStep FakeStep::disconnect(int reason) {
+    FakeStep step;
+    step.kind = Kind::kDisconnect;
+    step.disconnect_reason = reason;
+    return step;
+}
+
+FakeStep FakeStep::with_delay(std::chrono::milliseconds by) const {
+    FakeStep step = *this;
+    step.delay = by;
+    return step;
+}
+
+FakeStep FakeStep::reversed() const {
+    FakeStep step = *this;
+    step.reverse_callbacks = true;
+    return step;
+}
+
+void FakeCtpBackend::push_step(FakeRequestKind kind, FakeStep step) {
+    per_kind_steps_[kind].push_back(std::move(step));
+}
+
+void FakeCtpBackend::set_flow_script(std::vector<FakeFlowStep> steps) {
+    flow_script_.assign(std::make_move_iterator(steps.begin()),
+                        std::make_move_iterator(steps.end()));
+}
+
+void FakeCtpBackend::inject_front_connected(std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kFrontConnected;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_front_disconnected(int reason, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kFrontDisconnected;
+    callback.disconnect_reason = reason;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_callback(FakeCallback callback, std::chrono::milliseconds delay) {
+    push_callback(std::move(callback), now_ms() + delay.count());
+}
+
+void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
+    clock_ = std::move(clock_ms);
+}
+
+std::int64_t FakeCtpBackend::now_ms() const { return clock_ ? clock_() : 0; }
+
+std::optional<std::int64_t> FakeCtpBackend::next_callback_due_ms() const {
+    if (pending_callbacks_.empty()) {
+        return std::nullopt;
+    }
+    return pending_callbacks_.begin()->first;
+}
+
+std::optional<FakeCallback> FakeCtpBackend::take_next_callback(std::int64_t now_ms) {
+    if (pending_callbacks_.empty() || pending_callbacks_.begin()->first > now_ms) {
+        return std::nullopt;
+    }
+    auto it = pending_callbacks_.begin();
+    FakeCallback callback = std::move(it->second);
+    pending_callbacks_.erase(it);
+    return callback;
+}
+
+std::size_t FakeCtpBackend::pending_callback_count() const noexcept {
+    return pending_callbacks_.size();
+}
+
+int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
+    std::deque<int>* queue = nullptr;
+    int* scalar = nullptr;
+    switch (kind) {
+        case FakeRequestKind::kAuthenticate:
+            queue = &authenticate_return_codes;
+            scalar = &authenticate_return_code;
+            break;
+        case FakeRequestKind::kUserLogin:
+            queue = &login_return_codes;
+            scalar = &login_return_code;
+            break;
+        case FakeRequestKind::kSettlementConfirm:
+            queue = &settlement_confirm_return_codes;
+            scalar = &settlement_confirm_return_code;
+            break;
+        case FakeRequestKind::kQryInstrument:
+            queue = &instrument_query_return_codes;
+            scalar = &instrument_query_return_code;
+            break;
+        case FakeRequestKind::kQryInvestorPosition:
+            queue = &position_query_return_codes;
+            scalar = &position_query_return_code;
+            break;
+        case FakeRequestKind::kQryTradingAccount:
+            queue = &trading_account_query_return_codes;
+            scalar = &trading_account_query_return_code;
+            break;
+        case FakeRequestKind::kQrySettlementInfo:
+            queue = &settlement_info_query_return_codes;
+            scalar = &settlement_info_query_return_code;
+            break;
+    }
+    if (queue != nullptr && !queue->empty()) {
+        const int code = queue->front();
+        queue->pop_front();
+        return code;
+    }
+    return scalar != nullptr ? *scalar : 0;
+}
+
+FakeStep FakeCtpBackend::take_step(FakeRequestKind kind) {
+    auto it = per_kind_steps_.find(kind);
+    if (it != per_kind_steps_.end() && !it->second.empty()) {
+        FakeStep step = std::move(it->second.front());
+        it->second.pop_front();
+        return step;
+    }
+    if (!flow_script_.empty() && flow_script_.front().request == kind) {
+        FakeStep step = std::move(flow_script_.front().step);
+        flow_script_.pop_front();
+        return step;
+    }
+    return FakeStep::happy();
+}
+
+void FakeCtpBackend::on_request(FakeRequestKind kind, int request_id) {
+    const FakeStep step = take_step(kind);
+    schedule_step(kind, request_id, step);
+}
+
+void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const FakeStep& step) {
+    const std::int64_t due = now_ms() + step.delay.value_or(reply_delay).count();
+    switch (step.kind) {
+        case FakeStep::Kind::kHappy: {
+            auto callbacks = happy_callbacks(kind, request_id);
+            if (step.reverse_callbacks) {
+                std::reverse(callbacks.begin(), callbacks.end());
+            }
+            for (auto& callback : callbacks) {
+                push_callback(std::move(callback), due);
+            }
+            return;
+        }
+        case FakeStep::Kind::kReject:
+            push_callback(reject_callback(kind, request_id, step), due);
+            return;
+        case FakeStep::Kind::kRspError: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspError;
+            callback.request_id = request_id;
+            callback.rsp_info = error_info(step.error_id, step.error_msg);
+            push_callback(std::move(callback), due);
+            return;
+        }
+        case FakeStep::Kind::kTimeout:
+            return;
+        case FakeStep::Kind::kDisconnect: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kFrontDisconnected;
+            callback.disconnect_reason = step.disconnect_reason;
+            push_callback(std::move(callback), due);
+            return;
+        }
+    }
+}
+
+std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
+                                                          int request_id) const {
+    std::vector<FakeCallback> callbacks;
+    switch (kind) {
+        case FakeRequestKind::kAuthenticate: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspAuthenticate;
+            callback.request_id = request_id;
+            callback.rsp_info = ok_info();
+            callback.rsp_authenticate = CThostFtdcRspAuthenticateField{};
+            if (!authenticate_requests.empty()) {
+                copy_text(callback.rsp_authenticate->BrokerID,
+                          authenticate_requests.back().field.BrokerID);
+                copy_text(callback.rsp_authenticate->UserID,
+                          authenticate_requests.back().field.UserID);
+                copy_text(callback.rsp_authenticate->AppID,
+                          authenticate_requests.back().field.AppID);
+                callback.rsp_authenticate->AppType = 1;
+            }
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
+        case FakeRequestKind::kUserLogin: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspUserLogin;
+            callback.request_id = request_id;
+            callback.rsp_info = ok_info();
+            CThostFtdcRspUserLoginField login{};
+            copy_text(login.TradingDay, login_trading_day);
+            copy_text(login.LoginTime, login_time);
+            copy_text(login.MaxOrderRef, login_max_order_ref);
+            login.FrontID = login_front_id;
+            login.SessionID = login_session_id;
+            if (!user_login_requests.empty()) {
+                copy_text(login.BrokerID, user_login_requests.back().field.BrokerID);
+                copy_text(login.UserID, user_login_requests.back().field.UserID);
+            }
+            callback.rsp_user_login = login;
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
+        case FakeRequestKind::kSettlementConfirm: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspSettlementInfoConfirm;
+            callback.request_id = request_id;
+            callback.rsp_info = ok_info();
+            CThostFtdcSettlementInfoConfirmField confirm{};
+            copy_text(confirm.ConfirmDate, effective_settlement_confirm_date());
+            copy_text(confirm.ConfirmTime, login_time);
+            if (!settlement_confirm_requests.empty()) {
+                copy_text(confirm.BrokerID, settlement_confirm_requests.back().field.BrokerID);
+                copy_text(confirm.InvestorID, settlement_confirm_requests.back().field.InvestorID);
+            }
+            callback.settlement_confirm = confirm;
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
+        case FakeRequestKind::kQryInstrument: {
+            if (instruments.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInstrument;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            for (std::size_t i = 0; i < instruments.size(); ++i) {
+                const FakeInstrumentSeed& seed = instruments[i];
+                CThostFtdcInstrumentField field{};
+                const std::string& product_id =
+                    seed.product_id.empty() ? seed.instrument_id : seed.product_id;
+                const std::string& name =
+                    seed.instrument_name.empty() ? seed.instrument_id : seed.instrument_name;
+                copy_text(field.InstrumentID, seed.instrument_id);
+                copy_text(field.ExchangeID, seed.exchange_id);
+                copy_text(field.ProductID, product_id);
+                copy_text(field.InstrumentName, name);
+                field.ProductClass = seed.product_class;
+                field.PriceTick = seed.price_tick;
+                field.VolumeMultiple = seed.volume_multiple;
+                field.MinLimitOrderVolume = seed.min_limit_order_volume;
+                field.MaxLimitOrderVolume = seed.max_limit_order_volume;
+                field.MinMarketOrderVolume = seed.min_market_order_volume;
+                field.MaxMarketOrderVolume = seed.max_market_order_volume;
+                field.IsTrading = seed.is_trading;
+                field.PositionDateType = seed.position_date_type;
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInstrument;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == instruments.size());
+                callback.rsp_info = ok_info();
+                callback.instrument = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
+        case FakeRequestKind::kQryInvestorPosition: {
+            if (positions.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInvestorPosition;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            for (std::size_t i = 0; i < positions.size(); ++i) {
+                const FakePositionSeed& seed = positions[i];
+                CThostFtdcInvestorPositionField field{};
+                copy_text(field.InstrumentID, seed.instrument_id);
+                copy_text(field.ExchangeID, seed.exchange_id);
+                copy_text(field.InvestorID, seed.investor_id);
+                field.PosiDirection = seed.posi_direction;
+                field.Position = seed.position;
+                field.TodayPosition = seed.today_position;
+                field.YdPosition = seed.yd_position;
+                field.PositionCost = seed.position_cost;
+                field.LongFrozen = seed.long_frozen;
+                field.ShortFrozen = seed.short_frozen;
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryInvestorPosition;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == positions.size());
+                callback.rsp_info = ok_info();
+                callback.investor_position = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
+        case FakeRequestKind::kQryTradingAccount: {
+            if (trading_accounts.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryTradingAccount;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            for (std::size_t i = 0; i < trading_accounts.size(); ++i) {
+                const FakeTradingAccountSeed& seed = trading_accounts[i];
+                CThostFtdcTradingAccountField field{};
+                copy_text(field.AccountID, seed.account_id);
+                field.Balance = seed.balance;
+                field.Available = seed.available;
+                field.CurrMargin = seed.curr_margin;
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryTradingAccount;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == trading_accounts.size());
+                callback.rsp_info = ok_info();
+                callback.trading_account = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
+        case FakeRequestKind::kQrySettlementInfo: {
+            if (settlement_fragments.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQrySettlementInfo;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            const std::string trading_day = effective_settlement_trading_day();
+            for (std::size_t i = 0; i < settlement_fragments.size(); ++i) {
+                const FakeSettlementFragmentSeed& seed = settlement_fragments[i];
+                CThostFtdcSettlementInfoField field{};
+                copy_text(field.TradingDay, trading_day);
+                copy_text(field.Content, seed.content);
+                field.SettlementID = 1;
+                field.SequenceNo = seed.sequence_no;
+                copy_text(field.CurrencyID, std::string("CNY"));
+                if (!settlement_info_query_requests.empty()) {
+                    copy_text(field.BrokerID, settlement_info_query_requests.back().field.BrokerID);
+                    copy_text(field.InvestorID,
+                              settlement_info_query_requests.back().field.InvestorID);
+                }
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQrySettlementInfo;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == settlement_fragments.size());
+                callback.rsp_info = ok_info();
+                callback.settlement_info = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
+    }
+    return callbacks;
+}
+
+FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
+                                             int request_id,
+                                             const FakeStep& step) const {
+    FakeCallback callback;
+    callback.request_id = request_id;
+    callback.is_last = true;
+    callback.rsp_info = error_info(step.error_id, step.error_msg);
+    switch (kind) {
+        case FakeRequestKind::kAuthenticate:
+            callback.kind = FakeCallbackKind::kRspAuthenticate;
+            break;
+        case FakeRequestKind::kUserLogin:
+            callback.kind = FakeCallbackKind::kRspUserLogin;
+            break;
+        case FakeRequestKind::kSettlementConfirm:
+            callback.kind = FakeCallbackKind::kRspSettlementInfoConfirm;
+            break;
+        case FakeRequestKind::kQryInstrument:
+            callback.kind = FakeCallbackKind::kRspQryInstrument;
+            break;
+        case FakeRequestKind::kQryInvestorPosition:
+            callback.kind = FakeCallbackKind::kRspQryInvestorPosition;
+            break;
+        case FakeRequestKind::kQryTradingAccount:
+            callback.kind = FakeCallbackKind::kRspQryTradingAccount;
+            break;
+        case FakeRequestKind::kQrySettlementInfo:
+            callback.kind = FakeCallbackKind::kRspQrySettlementInfo;
+            break;
+    }
+    return callback;
+}
+
+std::string FakeCtpBackend::effective_settlement_confirm_date() const {
+    return settlement_confirm_date.empty() ? login_trading_day : settlement_confirm_date;
+}
+
+std::string FakeCtpBackend::effective_settlement_trading_day() const {
+    return settlement_trading_day.empty() ? login_trading_day : settlement_trading_day;
+}
+
+void FakeCtpBackend::push_callback(FakeCallback callback, std::int64_t due_ms) {
+    pending_callbacks_.emplace(due_ms, std::move(callback));
+}
+
+void FakeCtpBackend::reset_payload_defaults() {
+    // 单一默认来源：payload 默认值只在成员默认初始化器维护，reset 从默认对象复制。
+    const FakeCtpBackend defaults;
+    reply_delay = defaults.reply_delay;
+    login_trading_day = defaults.login_trading_day;
+    login_time = defaults.login_time;
+    login_max_order_ref = defaults.login_max_order_ref;
+    login_front_id = defaults.login_front_id;
+    login_session_id = defaults.login_session_id;
+    settlement_confirm_date = defaults.settlement_confirm_date;
+    settlement_trading_day = defaults.settlement_trading_day;
+    instruments = defaults.instruments;
+    positions = defaults.positions;
+    trading_accounts = defaults.trading_accounts;
+    settlement_fragments = defaults.settlement_fragments;
+}
 
 void FakeCtpBackend::reset() {
     cancel_requests.clear();
-    cancel_return_code = 0;
     order_insert_requests.clear();
+    instrument_query_requests.clear();
+    position_query_requests.clear();
+    authenticate_requests.clear();
+    user_login_requests.clear();
+    settlement_confirm_requests.clear();
+    settlement_info_query_requests.clear();
+    trading_account_query_requests.clear();
+
+    cancel_return_code = 0;
+    cancel_return_codes.clear();
     order_insert_return_code = 0;
     order_insert_return_codes.clear();
-    instrument_query_requests.clear();
     instrument_query_return_code = 0;
-    position_query_requests.clear();
+    instrument_query_return_codes.clear();
     position_query_return_code = 0;
-    authenticate_requests.clear();
+    position_query_return_codes.clear();
     authenticate_return_code = 0;
-    user_login_requests.clear();
+    authenticate_return_codes.clear();
     login_return_code = 0;
-    settlement_confirm_requests.clear();
+    login_return_codes.clear();
     settlement_confirm_return_code = 0;
-    settlement_info_query_requests.clear();
+    settlement_confirm_return_codes.clear();
     settlement_info_query_return_code = 0;
+    settlement_info_query_return_codes.clear();
     settlement_info_query_throw = false;
-    trading_account_query_requests.clear();
     trading_account_query_return_code = 0;
+    trading_account_query_return_codes.clear();
+
     init_called = false;
     released = false;
     registered_spi = nullptr;
     registered_fronts.clear();
+
+    pending_callbacks_.clear();
+    per_kind_steps_.clear();
+    flow_script_.clear();
+    reset_payload_defaults();
 }
 
 }  // namespace dztrader::ctp::test
