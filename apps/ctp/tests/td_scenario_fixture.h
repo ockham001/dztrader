@@ -47,7 +47,7 @@
 
 namespace dztrader::ctp::test {
 
-/// 登录链 / 查询通道场景用例的共享夹具。
+/// 登录链 / 查询通道 / 报单回报 / 会话生命周期场景用例的共享夹具。
 class TdScenarioFixture : public ::testing::Test {
 protected:
     /// 会话推给 UI 的通知（notify 回调捕获）。
@@ -235,6 +235,16 @@ protected:
             return q.getColumn(0).getString();
         }
         return {};
+    }
+
+    double scalar_double(const std::string& sql) {
+        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
+        db.exec("PRAGMA busy_timeout=5000");
+        SQLite::Statement q(db, sql);
+        if (q.executeStep()) {
+            return q.getColumn(0).getDouble();
+        }
+        return 0.0;
     }
 
     int64_t scalar_market_int(const std::string& sql) {

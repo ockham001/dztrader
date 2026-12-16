@@ -33,9 +33,6 @@
 #include <string>
 #include <vector>
 
-#include <SQLiteCpp/Database.h>
-#include <SQLiteCpp/Statement.h>
-
 #include <dztrader/core/core_struct.h>  // DzOrderReq
 #include <dztrader/shm/frame_view.h>    // shm::FrameView
 #include <dztrader/struct.h>            // DzOrderReport / DzTradeReport / DzPositionInfo
@@ -184,16 +181,6 @@ protected:
 
     int64_t current_seq(int64_t order_id) {
         return scalar_int("SELECT seq FROM orders WHERE order_id=" + std::to_string(order_id));
-    }
-
-    double scalar_double(const std::string& sql) {
-        SQLite::Database db(db_path_, SQLite::OPEN_READONLY);
-        db.exec("PRAGMA busy_timeout=5000");
-        SQLite::Statement q(db, sql);
-        if (q.executeStep()) {
-            return q.getColumn(0).getDouble();
-        }
-        return 0.0;
     }
 
     Frames take_frames() { return dztrader::test::read_frames(*reader_); }

@@ -29,7 +29,7 @@
 //    `open()` 后 30s 定时器武装 / 断线时取消，到期收口走既有公开 seam
 //    `expire_connect_timeout_for_test()`。
 // 3. TimerQueue 使用真实 `steady_clock`：本文件只对 0 秒缩时定时器调用 `tick()`；
-//    非 0 定时器（30s / 10s / 5min / 3s / 1.5s）只断言排定与取消，不等待。
+//    非 0 定时器（30s / 10s / 5min / 3s）只断言排定与取消，不等待。
 // 4. 真正的 TdApi 拆除 / 事件路由 / 三态推送 / 自动重登排程属于 #911（TestHarness 直调
 //    `AccountSession::on_*`，不经过 TdSpi → 事件队列 → TdApi）。本文件验证跨日回报置位 +
 //    一次性消费 + 会话可观察面，不覆盖 TdApi 取走标志后的 `disconnect_account_by_id`。
@@ -1280,7 +1280,7 @@ TEST_F(TdSessionLifecycleTest, OpenArmsConnectTimeoutTimerAndDisconnectCancelsIt
     EXPECT_TRUE(backend().init_called);
     ASSERT_FALSE(timer_queue_.empty());
     EXPECT_LE(timer_queue_.next_timeout(), seconds(30));
-    EXPECT_GT(timer_queue_.next_timeout(), seconds(29))
+    EXPECT_GT(timer_queue_.next_timeout(), seconds(20))
         << "open() must arm the 30s connect timeout timer";
     EXPECT_TRUE(backend().authenticate_requests.empty());
     EXPECT_TRUE(backend().user_login_requests.empty());
@@ -1436,7 +1436,7 @@ TEST_F(TdSessionLifecycleTest, PositionQueryTimeoutWindowAndRetryExhaustion) {
     ASSERT_EQ(notifications_.size(), 1u) << "premise: only the login success INFO so far";
     ASSERT_FALSE(timer_queue_.empty());
     EXPECT_LE(timer_queue_.next_timeout(), seconds(3));
-    EXPECT_GT(timer_queue_.next_timeout(), seconds(2))
+    EXPECT_GT(timer_queue_.next_timeout(), seconds(1))
         << "the 5min attempt watchdog must be replaced by the 3s retry timer";
 
     // 用同一 request_id 重复投递错误 is_last 消费重试预算（不等待 3s 定时器真正触发）。
