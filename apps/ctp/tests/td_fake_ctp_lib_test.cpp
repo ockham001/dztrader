@@ -17,7 +17,10 @@
  * happy 记录请求且无即时回调、reject 同步拒绝回显最近请求字段、err_rtn 异步错误回报
  * （撤单请求转换为 `CThostFtdcOrderActionField`）、报单/撤单纳入 flow script 与统一
  * 返回码/空指针口径、`inject_rtn_order` / `inject_rtn_trade` 的虚拟时钟延迟与同刻入队
- * 顺序，以及新回调种类经 `inject_callback` 注入与 `reset()` 清空。
+ * 顺序，以及新回调种类经 `inject_callback` 注入与 `reset()` 清空；#911 起还覆盖静态
+ * 工厂后端可达（`factory_backend()`）与 `GetApiVersion()` 版本串可配置/可恢复
+ * （`set_factory_api_version()` / `reset_factory_api_version()`，供装配/L3 用例验证生产
+ * `open()` 的版本传播）。
  * 撤单与报单校验测试的业务断言分别在 td_cancel_order_test.cpp /
  * td_place_order_validation_test.cpp； 生成 stub 与厂商头的一致性由 `python3
  * scripts/gen_fake_ctp_stubs.py --check` 机械校验——
@@ -314,6 +317,38 @@ TEST(FakeCtpLibTest, StaticFactoryCreatesAndReleasesApi) {
     EXPECT_NE(first, second);
     first->Release();
     second->Release();
+}
+
+TEST(FakeCtpLibTest, StaticFactoryExposesBackendAndConfigurableVersion) {
+    // #911 装配/L3 用例的测试侧入口：经静态工厂创建的假 API 与 `factory_backend()` 共享
+    // 同一后端（请求记录 / `registered_spi` / `GetApiVersion` 版本串）。TearDown 口径由用例
+    // 自己 reset；本自检锁住入口可达与版本可配置/可恢复。
+    reset_factory_api_version();
+    factory_backend().reset();
+    EXPECT_EQ(std::string(CThostFtdcTraderApi::GetApiVersion()), "6.7.13");
+
+    set_factory_api_version("6.7.13-assembly");
+    EXPECT_EQ(std::string(CThostFtdcTraderApi::GetApiVersion()), "6.7.13-assembly");
+
+    CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("");
+    ASSERT_NE(api, nullptr);
+    CThostFtdcReqUserLoginField login{};
+    std::strcpy(login.BrokerID, "9999");
+    std::strcpy(login.UserID, "acc1");
+    EXPECT_EQ(api->ReqUserLogin(&login, 7), 0);
+    ASSERT_EQ(factory_backend().user_login_requests.size(), 1u);
+    EXPECT_EQ(factory_backend().user_login_requests.front().request_id, 7);
+    EXPECT_STREQ(factory_backend().user_login_requests.front().field.BrokerID, "9999");
+    EXPECT_GT(factory_backend().pending_callback_count(), 0u)
+        << "a successful request must enqueue the default happy callback";
+
+    reset_factory_api_version();
+    EXPECT_EQ(std::string(CThostFtdcTraderApi::GetApiVersion()), "6.7.13");
+    api->Release();
+    EXPECT_TRUE(factory_backend().released);
+    factory_backend().reset();
+    EXPECT_FALSE(factory_backend().released);
+    EXPECT_EQ(factory_backend().pending_callback_count(), 0u);
 }
 
 TEST(FakeCtpLibTest, FakeApiIsConcreteAndRecordsOrderAction) {

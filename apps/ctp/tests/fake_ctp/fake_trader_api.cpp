@@ -1,7 +1,9 @@
 #include "fake_trader_api.h"
 
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <utility>
 
 namespace dztrader::ctp::test {
 
@@ -15,19 +17,32 @@ FakeTraderApi::FakeTraderApi(FakeCtpBackend& backend)
     : backend_(backend) {}
 
 void FakeTraderApi::Release() {
-    backend_.released = true;
+    // 注意：`delete this` 之后不能再经 `this` 访问成员；先持后端引用加锁写完标志，出作用域
+    // 解锁后再自我销毁。
+    FakeCtpBackend& backend = backend_;
+    {
+        auto guard = backend.lock();
+        backend.released = true;
+    }
     delete this;
 }
 
-void FakeTraderApi::Init() { backend_.init_called = true; }
+void FakeTraderApi::Init() {
+    auto guard = backend_.lock();
+    backend_.init_called = true;
+}
 
 void FakeTraderApi::SubscribePrivateTopic(THOST_TE_RESUME_TYPE, int) {}
 
 void FakeTraderApi::SubscribePublicTopic(THOST_TE_RESUME_TYPE) {}
 
-void FakeTraderApi::RegisterSpi(CThostFtdcTraderSpi* pSpi) { backend_.registered_spi = pSpi; }
+void FakeTraderApi::RegisterSpi(CThostFtdcTraderSpi* pSpi) {
+    auto guard = backend_.lock();
+    backend_.registered_spi = pSpi;
+}
 
 void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
+    auto guard = backend_.lock();
     if (pszFrontAddress != nullptr) {
         backend_.registered_fronts.emplace_back(pszFrontAddress);
     }
@@ -46,6 +61,7 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
 // 「记录请求后立即抛」语义——抛出时尚未消费返回码队列，避免异常吞掉下一次尝试的返回码。
 int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthenticateField,
                                    int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kAuthenticate);
     if (pReqAuthenticateField != nullptr) {
         backend_.authenticate_requests.push_back(
@@ -58,6 +74,7 @@ int FakeTraderApi::ReqAuthenticate(CThostFtdcReqAuthenticateField* pReqAuthentic
 }
 
 int FakeTraderApi::ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField, int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kUserLogin);
     if (pReqUserLoginField != nullptr) {
         backend_.user_login_requests.push_back(
@@ -71,6 +88,7 @@ int FakeTraderApi::ReqUserLogin(CThostFtdcReqUserLoginField* pReqUserLoginField,
 
 int FakeTraderApi::ReqSettlementInfoConfirm(
     CThostFtdcSettlementInfoConfirmField* pSettlementInfoConfirm, int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kSettlementConfirm);
     if (pSettlementInfoConfirm != nullptr) {
         backend_.settlement_confirm_requests.push_back(
@@ -83,6 +101,7 @@ int FakeTraderApi::ReqSettlementInfoConfirm(
 }
 
 int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField* pQryInstrument, int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kQryInstrument);
     if (pQryInstrument != nullptr) {
         backend_.instrument_query_requests.push_back(
@@ -96,6 +115,7 @@ int FakeTraderApi::ReqQryInstrument(CThostFtdcQryInstrumentField* pQryInstrument
 
 int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField* pQrySettlementInfo,
                                         int nRequestID) {
+    auto guard = backend_.lock();
     if (pQrySettlementInfo != nullptr) {
         backend_.settlement_info_query_requests.push_back(
             FakeSettlementInfoQueryRequest{*pQrySettlementInfo, nRequestID, backend_.now_ms()});
@@ -114,6 +134,7 @@ int FakeTraderApi::ReqQrySettlementInfo(CThostFtdcQrySettlementInfoField* pQrySe
 
 int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField* pQryTradingAccount,
                                         int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kQryTradingAccount);
     if (pQryTradingAccount != nullptr) {
         backend_.trading_account_query_requests.push_back(
@@ -127,6 +148,7 @@ int FakeTraderApi::ReqQryTradingAccount(CThostFtdcQryTradingAccountField* pQryTr
 
 int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQryInvestorPosition,
                                           int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kQryInvestorPosition);
     if (pQryInvestorPosition != nullptr) {
         backend_.position_query_requests.push_back(
@@ -139,6 +161,7 @@ int FakeTraderApi::ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* pQ
 }
 
 int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kOrderInsert);
     if (pInputOrder != nullptr) {
         backend_.order_insert_requests.push_back(
@@ -152,6 +175,7 @@ int FakeTraderApi::ReqOrderInsert(CThostFtdcInputOrderField* pInputOrder, int nR
 
 int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAction,
                                   int nRequestID) {
+    auto guard = backend_.lock();
     const int ret = backend_.consume_return_code(FakeRequestKind::kOrderAction);
     if (pInputOrderAction != nullptr) {
         backend_.cancel_requests.push_back(
@@ -167,16 +191,27 @@ int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAc
 
 namespace {
 
-/// 工厂创建的 API 共用的默认测试后端（函数内静态，避免静态初始化顺序问题）。
-dztrader::ctp::test::FakeCtpBackend& factory_backend() {
-    static dztrader::ctp::test::FakeCtpBackend backend;
-    return backend;
+/// 链接期 `GetApiVersion()` 的版本串存储（函数内静态，避免静态初始化顺序问题）。
+std::string& factory_api_version_storage() {
+    static std::string version = "6.7.13";
+    return version;
 }
 
 }  // namespace
 
-CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
-    return new dztrader::ctp::test::FakeTraderApi(factory_backend());
+dztrader::ctp::test::FakeCtpBackend& dztrader::ctp::test::factory_backend() {
+    static FakeCtpBackend backend;
+    return backend;
 }
 
-const char* CThostFtdcTraderApi::GetApiVersion() { return "6.7.13"; }
+void dztrader::ctp::test::set_factory_api_version(std::string version) {
+    factory_api_version_storage() = std::move(version);
+}
+
+void dztrader::ctp::test::reset_factory_api_version() { factory_api_version_storage() = "6.7.13"; }
+
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+    return new dztrader::ctp::test::FakeTraderApi(dztrader::ctp::test::factory_backend());
+}
+
+const char* CThostFtdcTraderApi::GetApiVersion() { return factory_api_version_storage().c_str(); }

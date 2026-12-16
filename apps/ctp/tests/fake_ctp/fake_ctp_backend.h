@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -262,7 +263,9 @@ struct FakeSettlementFragmentSeed {
 ///    `inject_rtn_order` / `inject_rtn_trade` 可直接向泵队列注入任意柜台侧回调。
 ///
 /// 响应不会自动送达会话：测试端必须经 `TestHarness` 的泵（`pump_one` / `pump_all` /
-/// `pump_until`）推进，不使用真实线程与 sleep。
+/// `pump_until`）推进，不使用真实线程与 sleep。后端本身不启线程；#911 装配/L3 用例里
+/// `TdApi::run()` 工作线程经 `FakeTraderApi` 调 `Req*` 写记录/待泵队列，测试主线程同时读
+/// 记录并取回调——两条线程的访问统一经 `lock()`（可重入）串行化。
 class FakeCtpBackend {
 public:
     // === 请求记录（按调用顺序）===
@@ -359,10 +362,18 @@ public:
     /// 取出最早一条已到期（`due_ms <= now_ms`）的回调；无到期回调 → nullopt。
     /// 同刻到期按入队顺序交付。
     [[nodiscard]] std::optional<FakeCallback> take_next_callback(std::int64_t now_ms);
-    [[nodiscard]] std::size_t pending_callback_count() const noexcept;
+    [[nodiscard]] std::size_t pending_callback_count() const;
 
     /// 清空全部记录、返码配置、payload 配置、脚本与待交付回调，回到默认（保留注入的时钟）。
     void reset();
+
+    /// 后端状态锁（#911）：装配/L3 用例里 `TdApi::run()` 工作线程经 `FakeTraderApi` 写请求
+    /// 记录/控制面字段/待泵队列，测试主线程同时读取记录并取待泵回调；两条真实线程的访问
+    /// 必须串行化（见 `FakeTraderApi` 各方法内的同一把锁）。测试主线程读公共字段或调用
+    /// 多个相关操作时先取本锁；`FakeTraderApi` 内部也用同一把锁（可重入，私有 helper 互调）。
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> lock() const {
+        return std::unique_lock<std::recursive_mutex>(mutex_);
+    }
 
 private:
     friend class FakeTraderApi;
@@ -388,6 +399,7 @@ private:
     std::multimap<std::int64_t, FakeCallback> pending_callbacks_;
     std::map<FakeRequestKind, std::deque<FakeStep>> per_kind_steps_;
     std::deque<FakeFlowStep> flow_script_;
+    mutable std::recursive_mutex mutex_;
 };
 
 }  // namespace dztrader::ctp::test
