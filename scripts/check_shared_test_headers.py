@@ -30,11 +30,24 @@
       自身、或文件里有显式豁免标记时不报。表清单解析失败报 `error: cannot parse ...`，
       不静默跳过。
 
-R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列序）时，在文件里写一行：
+   R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列序）时，在文件里写一行：
 
     // row-writer-exempt: reason=<为什么必须手抄全列>
 
 标记只认行注释的该形态，`reason=` 不得为空（缺理由报错）。
+
+  R7 §5.4 的 FakeTraderApi 行（第一列反引号 token 归一化为
+      `apps/ctp/tests/fake_ctp/fake_trader_api.h` 的行）存在时，行内必须含且仅含一处
+      machine-readable 计数注记，格式严格为 `handwritten=<N> pure_virtual=<M> req=<K>`
+      （三个 key 用单个空格分隔；重复 key、格式不符或多份注记都报错）。解析函数复用
+      `scripts/gen_fake_ctp_stubs.py` 的 `parse_vendor_pure_virtuals` /
+      `parse_handwritten_methods`，对照 `third_party/ctp/linux/ThostFtdcTraderApi.h` 与
+      `apps/ctp/tests/fake_ctp/fake_trader_api.h` 计算真实计数：
+      `pure_virtual` = 厂商纯虚方法数，`handwritten` = 手写 override 数，
+      `req` = 手写 override 中名字以 `Req` 开头的数量。该行存在时，注记缺失 / 不匹配 /
+      truth 解析失败（`StubGenError`、真头文件缺失或不可读）都报 error 并 exit 1；
+      真实计数与注记任一不等时报文件:行号 + doc 值 vs 实际值。§5.4 表没有该行时 R7
+      不报错（登记集合由 R3/R4 管）。
 
 单一用途头豁免：使用者 <2 的头自动忽略。若一个头故意不共享、却被 >=2 个测试 .cpp
 包含，必须在头文件里写一行显式豁免标记并给出理由：
@@ -48,7 +61,7 @@ R6 豁免标记：手抄全列是**有意**的（例如用例要逐列验证列�
   python3 scripts/check_shared_test_headers.py --root <dir> --doc <path>  # 手工红绿验证
   python3 scripts/check_shared_test_headers.py --selftest         # 检查器自测（临时夹具）
 
-退出码: 0=绿, 1=有未登记的头或文档问题, 2=参数或环境错误
+退出码: 0=绿, 1=有未登记的头、文档问题或 FakeTraderApi 计数漂移, 2=参数或环境错误
 """
 
 from __future__ import annotations
@@ -59,8 +72,14 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+import gen_fake_ctp_stubs  # noqa: E402  (同目录复用 FakeTraderApi 真值解析)
 
 SCAN_ROOTS = ("apps", "libs")
 SKIP_DIR_NAMES = {
@@ -111,6 +130,19 @@ INSERT_COLUMN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 ROW_WRITER_EXEMPT_RE = re.compile(
     r"^\s*//\s*row-writer-exempt:\s*reason=(?P<reason>.+?)\s*$", re.MULTILINE)
 ROW_WRITER_EXEMPT_PREFIX_RE = re.compile(r"^\s*//\s*row-writer-exempt", re.MULTILINE)
+# R7：FakeTraderApi 在 §5.4 的计数注记必须与真厂商头 / 假头解析结果一致。
+FAKE_TRADER_API_DISPLAY = "apps/ctp/tests/fake_ctp/fake_trader_api.h"
+FAKE_TRADER_API_REL = Path("apps") / "ctp" / "tests" / "fake_ctp" / "fake_trader_api.h"
+VENDOR_TRADER_API_DISPLAY = "third_party/ctp/linux/ThostFtdcTraderApi.h"
+VENDOR_TRADER_API_REL = Path("third_party") / "ctp" / "linux" / "ThostFtdcTraderApi.h"
+COUNT_NOTE_FORMAT = "handwritten=<N> pure_virtual=<M> req=<K>"
+COUNT_NOTE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])handwritten=(\d+) pure_virtual=(\d+) req=(\d+)(?![A-Za-z0-9_])")
+COUNT_KEY_RE = re.compile(r"(?<![A-Za-z0-9_])(handwritten|pure_virtual|req)\s*=")
+COUNT_FIX_HINT = (
+    "fix: sync the §5.4 note to the actual counts "
+    "(source: header override declarations; verify with "
+    "python3 scripts/gen_fake_ctp_stubs.py --check)")
 
 
 class ScanError(Exception):
@@ -152,6 +184,7 @@ class Report:
     violations: list[Violation] = field(default_factory=list)
     table_errors: list[str] = field(default_factory=list)
     literal_errors: list[str] = field(default_factory=list)
+    count_errors: list[str] = field(default_factory=list)
 
 
 def repo_root() -> Path:
@@ -304,6 +337,128 @@ def parse_registered(doc_text: str, doc_label: str) -> tuple[set[str], list[str]
     if not registered:
         errors.append(f"{doc_label}: §5.4 table registers no header paths")
     return registered, errors
+
+
+def parse_registered_rows(doc_text: str) -> list[tuple[int, str, set[str]]]:
+    """§5.4 表格每行的 (1-based 行号, 原始行, 第一列归一化头路径集合)。
+
+    表格定位与第一列路径归一化口径与 ``parse_registered`` 一致；只供 R7 定位
+    FakeTraderApi 行与行号，不重复报文档错误（文档错误由 ``parse_registered`` 管）。
+    """
+    lines = doc_text.splitlines()
+    section_index = next(
+        (i for i, line in enumerate(lines) if SECTION_54_ROW_RE.match(line)), None)
+    if section_index is None:
+        return []
+    header_index: int | None = None
+    for i in range(section_index + 1, len(lines)):
+        if TABLE_HEADER_RE.match(lines[i]):
+            header_index = i
+            break
+        if lines[i].startswith("## "):
+            break
+    if header_index is None:
+        return []
+    rows: list[tuple[int, str, set[str]]] = []
+    for i in range(header_index + 1, len(lines)):
+        line = lines[i]
+        if not line.startswith("|"):
+            break
+        if TABLE_SEPARATOR_RE.match(line):
+            continue
+        cells = line.split("|")
+        if len(cells) < 3:
+            continue
+        tokens = BACKTICK_RE.findall(cells[1])
+        paths: set[str] = set()
+        row_dir: str | None = None
+        for raw in tokens:
+            token = raw.strip().replace("\\", "/")
+            if not token:
+                continue
+            if "/" in token:
+                path = os.path.normpath(token).replace(os.sep, "/")
+                row_dir = os.path.dirname(path)
+                paths.add(path)
+            elif row_dir is not None:
+                paths.add(os.path.normpath(os.path.join(row_dir, token)).replace(os.sep, "/"))
+        rows.append((i + 1, line, paths))
+    return rows
+
+
+def check_fake_trader_api_counts(
+    root: Path, doc_text: str, doc_label: str
+) -> list[str]:
+    """R7：校验 §5.4 FakeTraderApi 行的计数注记与头文件真实计数一致。"""
+    matching = [
+        (lineno, line)
+        for lineno, line, paths in parse_registered_rows(doc_text)
+        if FAKE_TRADER_API_DISPLAY in paths
+    ]
+    if not matching:
+        return []
+    if len(matching) > 1:
+        line_numbers = ", ".join(str(lineno) for lineno, _ in matching)
+        return [
+            f"{doc_label}:{matching[0][0]}: FakeTraderApi registered in multiple §5.4 "
+            f"rows (lines {line_numbers}); fix: keep one row with note "
+            f"'{COUNT_NOTE_FORMAT}' and run python3 scripts/gen_fake_ctp_stubs.py --check"
+        ]
+    lineno, line = matching[0]
+    prefix = f"{doc_label}:{lineno}: FakeTraderApi count note"
+
+    key_counts = Counter(COUNT_KEY_RE.findall(line))
+    repeated = sorted(key for key, count in key_counts.items() if count > 1)
+    if repeated:
+        return [
+            f"{prefix} has duplicate key(s): {', '.join(repeated)}; "
+            f"fix: keep exactly one '{COUNT_NOTE_FORMAT}' on the §5.4 row"
+        ]
+    matches = COUNT_NOTE_RE.findall(line)
+    if len(matches) > 1:
+        return [
+            f"{prefix} appears {len(matches)} times; fix: keep exactly one "
+            f"'{COUNT_NOTE_FORMAT}' on the §5.4 row"
+        ]
+    if not matches:
+        if key_counts:
+            return [
+                f"{prefix} is malformed (expected '{COUNT_NOTE_FORMAT}' with single "
+                f"spaces between keys); {COUNT_FIX_HINT}"
+            ]
+        return [
+            f"{prefix} is missing (expected '{COUNT_NOTE_FORMAT}'); {COUNT_FIX_HINT}"
+        ]
+    doc_handwritten, doc_pure_virtual, doc_req = (int(value) for value in matches[0])
+
+    vendor_path = root / VENDOR_TRADER_API_REL
+    fake_path = root / FAKE_TRADER_API_REL
+    try:
+        vendor_methods = gen_fake_ctp_stubs.parse_vendor_pure_virtuals(vendor_path)
+        handwritten_methods = gen_fake_ctp_stubs.parse_handwritten_methods(fake_path)
+    except (gen_fake_ctp_stubs.StubGenError, OSError) as exc:
+        return [
+            f"{prefix} truth parse failed: {exc}; fix: ensure "
+            f"{VENDOR_TRADER_API_DISPLAY} and {FAKE_TRADER_API_DISPLAY} are readable and "
+            f"valid CTP headers, then verify with "
+            f"python3 scripts/gen_fake_ctp_stubs.py --check"
+        ]
+    pure_virtual = len(vendor_methods)
+    handwritten = len(handwritten_methods)
+    req = sum(1 for method in handwritten_methods if method.name.startswith("Req"))
+
+    doc_values = (doc_handwritten, doc_pure_virtual, doc_req)
+    actual_values = (handwritten, pure_virtual, req)
+    if doc_values != actual_values:
+        doc_note = (f"handwritten={doc_handwritten} pure_virtual={doc_pure_virtual} "
+                    f"req={doc_req}")
+        actual_note = f"handwritten={handwritten} pure_virtual={pure_virtual} req={req}"
+        return [
+            f"{prefix} drift: doc {doc_note} vs actual {actual_note}; "
+            f"fix: update the §5.4 note to '{actual_note}' and verify with "
+            f"python3 scripts/gen_fake_ctp_stubs.py --check"
+        ]
+    return []
 
 
 def read_text(path: Path, what: str, root: Path) -> str:
@@ -480,8 +635,10 @@ def check(root: Path, doc: Path) -> Report:
 
     violations.sort(key=lambda violation: violation.header)
     literal_errors, table_errors = check_full_column_literals(root, registered)
+    count_errors = check_fake_trader_api_counts(root, doc_text, doc_label)
     return Report(headers=header_rels, shared=shared, violations=violations,
-                  table_errors=table_errors, literal_errors=literal_errors)
+                  table_errors=table_errors, literal_errors=literal_errors,
+                  count_errors=count_errors)
 
 
 # ---- 自测 ----------------------------------------------------------------
@@ -582,6 +739,55 @@ def _insert_cpp(*literals: str, comment: str | None = None) -> str:
     return "\n".join(body) + "\n"
 
 
+# R7 自测夹具：最小厂商头（3 个纯虚方法）与假头（2 个手写 override，其中 1 个 Req*），
+# 保证 scripts/gen_fake_ctp_stubs.py 的 parse_* 能解析：handwritten=2 pure_virtual=3 req=1。
+_R7_VENDOR_HEADER_REL = "third_party/ctp/linux/ThostFtdcTraderApi.h"
+_R7_FAKE_HEADER_REL = "apps/ctp/tests/fake_ctp/fake_trader_api.h"
+_R7_VENDOR_HEADER = """\
+#ifndef FIXTURE_THOST_FTDCTRADERAPI_H_
+#define FIXTURE_THOST_FTDCTRADERAPI_H_
+
+class TRADER_API_EXPORT CThostFtdcTraderApi
+{
+public:
+    static CThostFtdcTraderApi *CreateFtdcTraderApi(const char *pszFlowPath = "", bool bIsProductionMode = true);
+    static const char *GetApiVersion();
+    virtual void Release() = 0;
+    virtual void Init() = 0;
+    virtual int ReqTight(CThostFtdcBetaField* pBeta, int nRequestID) = 0;
+protected:
+    ~CThostFtdcTraderApi(){};
+};
+
+#endif
+"""
+_R7_FAKE_HEADER = """\
+#ifndef FIXTURE_FAKE_TRADER_API_H_
+#define FIXTURE_FAKE_TRADER_API_H_
+
+#include <ThostFtdcTraderApi.h>
+
+namespace dztrader::ctp::test {
+
+class FakeTraderApi final : public CThostFtdcTraderApi {
+public:
+    explicit FakeTraderApi(FakeCtpBackend& backend);
+
+    void Release() override;
+    int ReqTight(CThostFtdcBetaField* pBeta, int nRequestID) override;
+
+#include "fake_trader_api_stubs.inc"
+
+private:
+    FakeCtpBackend& backend_;
+};
+
+}  // namespace dztrader::ctp::test
+
+#endif
+"""
+
+
 def run_selftest() -> int:
     """在临时夹具树上验证检查器判据，确认它不是恒绿/恒红；工作区只读。"""
     failures = 0
@@ -594,6 +800,7 @@ def run_selftest() -> int:
         doc_text: str,
         expected_violations: list[str],
         expected_shared: list[str],
+        expected_count_substrings: list[str] | None = None,
     ) -> None:
         nonlocal failures, cases
         cases += 1
@@ -616,6 +823,18 @@ def run_selftest() -> int:
             problems.append(f"unexpected full-column literal error(s): {report.literal_errors}")
         if report.table_errors:
             problems.append(f"unexpected schema table error(s): {report.table_errors}")
+        if expected_count_substrings is None:
+            if report.count_errors:
+                problems.append(
+                    f"unexpected fake CTP count error(s): {report.count_errors}")
+        elif len(report.count_errors) != 1:
+            problems.append(
+                f"expected exactly 1 fake CTP count error, got {report.count_errors}")
+        else:
+            for needle in expected_count_substrings:
+                if needle not in report.count_errors[0]:
+                    problems.append(
+                        f"fake CTP count error {report.count_errors[0]!r} lacks {needle!r}")
         if problems:
             print(f"selftest FAIL {name}: " + "; ".join(problems), file=sys.stderr)
             failures += 1
@@ -917,6 +1136,105 @@ def run_selftest() -> int:
             expected_table_substring="cannot parse",
         )
 
+        # R7 FakeTraderApi 计数注记：真值来自厂商头 + 假头（经 gen_fake_ctp_stubs 解析）。
+        r7_row = (f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
+                  f"`handwritten=2 pure_virtual=3 req=1` |")
+        r7_headers = {
+            _R7_VENDOR_HEADER_REL: _R7_VENDOR_HEADER,
+            _R7_FAKE_HEADER_REL: _R7_FAKE_HEADER,
+        }
+        r7_cpps = {
+            "apps/ctp/tests/r7_a_test.cpp": _cpp('#include "fake_ctp/fake_trader_api.h"'),
+            "apps/ctp/tests/r7_b_test.cpp": _cpp('#include "fake_ctp/fake_trader_api.h"'),
+        }
+
+        run_case(
+            "r7_counts_green",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([r7_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+        )
+
+        drift_row = (f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
+                     f"`handwritten=9 pure_virtual=3 req=1` |")
+        run_case(
+            "r7_counts_drift_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([drift_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=[
+                "drift", "doc handwritten=9", "actual handwritten=2", "req=1",
+                "gen_fake_ctp_stubs.py --check",
+            ],
+        )
+
+        missing_note_row = f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double |"
+        run_case(
+            "r7_counts_note_missing_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([missing_note_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=[
+                "missing", "handwritten=<N> pure_virtual=<M> req=<K>",
+            ],
+        )
+
+        # 假头缺 stubs include → parse_handwritten_methods 抛 StubGenError，必须报 count_error
+        #（不抛异常、不静默跳过、exit 1 路径）。
+        broken_headers = dict(r7_headers)
+        broken_headers[_R7_FAKE_HEADER_REL] = _R7_FAKE_HEADER.replace(
+            '#include "fake_trader_api_stubs.inc"\n', "")
+        run_case(
+            "r7_counts_truth_parse_failure_red",
+            headers=broken_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([r7_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=["truth parse failed", "fake_trader_api_stubs.inc"],
+        )
+
+        # 真厂商头缺失 → read_text 抛 OSError，同样报 count_error。
+        run_case(
+            "r7_counts_truth_missing_file_red",
+            headers={_R7_FAKE_HEADER_REL: _R7_FAKE_HEADER},
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([r7_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=["truth parse failed", "ThostFtdcTraderApi.h"],
+        )
+
+        duplicate_key_row = (f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
+                             f"`handwritten=2 handwritten=2 pure_virtual=3 req=1` |")
+        run_case(
+            "r7_counts_duplicate_key_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([duplicate_key_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=["duplicate key", "handwritten"],
+        )
+
+        malformed_row = (f"| `{_R7_FAKE_HEADER_REL}` | FakeTraderApi test double "
+                         f"`handwritten=2  pure_virtual=3 req=1` |")
+        run_case(
+            "r7_counts_malformed_note_red",
+            headers=r7_headers,
+            cpps=r7_cpps,
+            doc_text=_selftest_doc([malformed_row]),
+            expected_violations=[],
+            expected_shared=[_R7_FAKE_HEADER_REL],
+            expected_count_substrings=["malformed", "handwritten=<N> pure_virtual=<M> req=<K>"],
+        )
+
     if failures:
         print(f"selftest FAILED: {failures} case(s)", file=sys.stderr)
         return 1
@@ -968,19 +1286,23 @@ def main(argv: list[str]) -> int:
         print(f"\nFAIL: {len(report.table_errors)} schema table parse problem(s)",
               file=sys.stderr)
         return 1
-    if report.violations or report.literal_errors:
+    if report.violations or report.literal_errors or report.count_errors:
         for violation in report.violations:
             for line in violation.render():
                 print(line)
         for message in report.literal_errors:
             print(f"error: {message}")
-        failed = len(report.violations) + len(report.literal_errors)
+        for message in report.count_errors:
+            print(f"error: {message}")
+        failed = (len(report.violations) + len(report.literal_errors)
+                  + len(report.count_errors))
         print(f"\nFAIL: {failed} shared test header issue(s)", file=sys.stderr)
         return 1
 
     print(f"OK: {len(report.headers)} test header(s) checked, {len(report.shared)} shared "
           f"(>= {SHARED_THRESHOLD} users), all registered or exempt; "
-          f"no hand-written full column list under registered row-writer directories",
+          f"no hand-written full column list under registered row-writer directories; "
+          f"fake CTP header counts checked against the §5.4 note",
           file=sys.stderr)
     return 0
 
