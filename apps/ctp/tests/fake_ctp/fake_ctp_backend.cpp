@@ -121,10 +121,12 @@ FakeStep FakeStep::reversed() const {
 }
 
 void FakeCtpBackend::push_step(FakeRequestKind kind, FakeStep step) {
+    auto guard = lock();
     per_kind_steps_[kind].push_back(std::move(step));
 }
 
 void FakeCtpBackend::set_flow_script(std::vector<FakeFlowStep> steps) {
+    auto guard = lock();
     flow_script_.assign(std::make_move_iterator(steps.begin()),
                         std::make_move_iterator(steps.end()));
 }
@@ -143,6 +145,7 @@ void FakeCtpBackend::inject_front_disconnected(int reason, std::chrono::millisec
 }
 
 void FakeCtpBackend::inject_callback(FakeCallback callback, std::chrono::milliseconds delay) {
+    auto guard = lock();
     push_callback(std::move(callback), now_ms() + delay.count());
 }
 
@@ -161,12 +164,17 @@ void FakeCtpBackend::inject_rtn_trade(CThostFtdcTradeField trade, std::chrono::m
 }
 
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
+    auto guard = lock();
     clock_ = std::move(clock_ms);
 }
 
-std::int64_t FakeCtpBackend::now_ms() const { return clock_ ? clock_() : 0; }
+std::int64_t FakeCtpBackend::now_ms() const {
+    auto guard = lock();
+    return clock_ ? clock_() : 0;
+}
 
 std::optional<std::int64_t> FakeCtpBackend::next_callback_due_ms() const {
+    auto guard = lock();
     if (pending_callbacks_.empty()) {
         return std::nullopt;
     }
@@ -174,6 +182,7 @@ std::optional<std::int64_t> FakeCtpBackend::next_callback_due_ms() const {
 }
 
 std::optional<FakeCallback> FakeCtpBackend::take_next_callback(std::int64_t now_ms) {
+    auto guard = lock();
     if (pending_callbacks_.empty() || pending_callbacks_.begin()->first > now_ms) {
         return std::nullopt;
     }
@@ -183,11 +192,13 @@ std::optional<FakeCallback> FakeCtpBackend::take_next_callback(std::int64_t now_
     return callback;
 }
 
-std::size_t FakeCtpBackend::pending_callback_count() const noexcept {
+std::size_t FakeCtpBackend::pending_callback_count() const {
+    auto guard = lock();
     return pending_callbacks_.size();
 }
 
 int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
+    auto guard = lock();
     std::deque<int>* queue = nullptr;
     int* scalar = nullptr;
     switch (kind) {
@@ -237,6 +248,7 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
 }
 
 FakeStep FakeCtpBackend::take_step(FakeRequestKind kind) {
+    auto guard = lock();
     auto it = per_kind_steps_.find(kind);
     if (it != per_kind_steps_.end() && !it->second.empty()) {
         FakeStep step = std::move(it->second.front());
@@ -252,11 +264,13 @@ FakeStep FakeCtpBackend::take_step(FakeRequestKind kind) {
 }
 
 void FakeCtpBackend::on_request(FakeRequestKind kind, int request_id) {
+    auto guard = lock();
     const FakeStep step = take_step(kind);
     schedule_step(kind, request_id, step);
 }
 
 void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const FakeStep& step) {
+    auto guard = lock();
     const std::int64_t due = now_ms() + step.delay.value_or(reply_delay).count();
     switch (step.kind) {
         case FakeStep::Kind::kHappy: {
@@ -326,6 +340,7 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
 
 std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
                                                           int request_id) const {
+    auto guard = lock();
     std::vector<FakeCallback> callbacks;
     switch (kind) {
         case FakeRequestKind::kAuthenticate: {
@@ -527,6 +542,7 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
 FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
                                              int request_id,
                                              const FakeStep& step) const {
+    auto guard = lock();
     FakeCallback callback;
     callback.request_id = request_id;
     callback.is_last = true;
@@ -570,18 +586,22 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
 }
 
 std::string FakeCtpBackend::effective_settlement_confirm_date() const {
+    auto guard = lock();
     return settlement_confirm_date.empty() ? login_trading_day : settlement_confirm_date;
 }
 
 std::string FakeCtpBackend::effective_settlement_trading_day() const {
+    auto guard = lock();
     return settlement_trading_day.empty() ? login_trading_day : settlement_trading_day;
 }
 
 void FakeCtpBackend::push_callback(FakeCallback callback, std::int64_t due_ms) {
+    auto guard = lock();
     pending_callbacks_.emplace(due_ms, std::move(callback));
 }
 
 void FakeCtpBackend::reset_payload_defaults() {
+    auto guard = lock();
     // 单一默认来源：payload 默认值只在成员默认初始化器维护，reset 从默认对象复制。
     const FakeCtpBackend defaults;
     reply_delay = defaults.reply_delay;
@@ -599,6 +619,7 @@ void FakeCtpBackend::reset_payload_defaults() {
 }
 
 void FakeCtpBackend::reset() {
+    auto guard = lock();
     cancel_requests.clear();
     order_insert_requests.clear();
     instrument_query_requests.clear();

@@ -20,7 +20,6 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -47,39 +46,44 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
         << "real TdSpi -> queue -> TdApi login chain must reach Ready (last state="
         << latest_td_state() << ")";
 
-    ASSERT_TRUE(backend().init_called) << "production open() must call Init()";
-    ASSERT_NE(backend().registered_spi, nullptr)
-        << "production open() must register the real TdSpi";
-    ASSERT_EQ(backend().registered_fronts.size(), 1u);
-    EXPECT_EQ(backend().registered_fronts.front(), std::string(kFrontendAddress));
-    EXPECT_FALSE(backend().released);
+    // 请求记录/控制面字段由 TdApi 工作线程经假 CTP 库写入：读取时持后端锁（#911）。
+    {
+        auto guard = backend().lock();
+        ASSERT_TRUE(backend().init_called) << "production open() must call Init()";
+        ASSERT_NE(backend().registered_spi, nullptr)
+            << "production open() must register the real TdSpi";
+        ASSERT_EQ(backend().registered_fronts.size(), 1u);
+        EXPECT_EQ(backend().registered_fronts.front(), std::string(kFrontendAddress));
+        EXPECT_FALSE(backend().released);
 
-    // 登录链的出站请求真的经过生产 `api_->Req*` 调用点（字段与请求号由假 CTP 库记录）。
-    ASSERT_EQ(backend().authenticate_requests.size(), 1u);
-    const auto& auth = backend().authenticate_requests.front();
-    EXPECT_GT(auth.request_id, 0);
-    EXPECT_EQ(std::string(auth.field.BrokerID), kBrokerId);
-    EXPECT_EQ(std::string(auth.field.UserID), kAccountId);
-    EXPECT_EQ(std::string(auth.field.AppID), "appid");
-    EXPECT_EQ(std::string(auth.field.AuthCode), "authcode");
+        // 登录链的出站请求真的经过生产 `api_->Req*` 调用点（字段与请求号由假 CTP 库记录）。
+        ASSERT_EQ(backend().authenticate_requests.size(), 1u);
+        const auto& auth = backend().authenticate_requests.front();
+        EXPECT_GT(auth.request_id, 0);
+        EXPECT_EQ(std::string(auth.field.BrokerID), kBrokerId);
+        EXPECT_EQ(std::string(auth.field.UserID), kAccountId);
+        EXPECT_EQ(std::string(auth.field.AppID), "appid");
+        EXPECT_EQ(std::string(auth.field.AuthCode), "authcode");
 
-    ASSERT_EQ(backend().user_login_requests.size(), 1u);
-    const auto& login = backend().user_login_requests.front();
-    EXPECT_GT(login.request_id, auth.request_id);
-    EXPECT_EQ(std::string(login.field.BrokerID), kBrokerId);
-    EXPECT_EQ(std::string(login.field.UserID), kAccountId);
-    EXPECT_EQ(std::string(login.field.Password), "secret");
+        ASSERT_EQ(backend().user_login_requests.size(), 1u);
+        const auto& login = backend().user_login_requests.front();
+        EXPECT_GT(login.request_id, auth.request_id);
+        EXPECT_EQ(std::string(login.field.BrokerID), kBrokerId);
+        EXPECT_EQ(std::string(login.field.UserID), kAccountId);
+        EXPECT_EQ(std::string(login.field.Password), "secret");
 
-    ASSERT_EQ(backend().settlement_confirm_requests.size(), 1u);
-    EXPECT_EQ(std::string(backend().settlement_confirm_requests.front().field.BrokerID), kBrokerId);
-    EXPECT_EQ(std::string(backend().settlement_confirm_requests.front().field.InvestorID),
-              kAccountId);
-    ASSERT_EQ(backend().instrument_query_requests.size(), 1u);
-    ASSERT_EQ(backend().position_query_requests.size(), 1u);
-    ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
-    ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
-    EXPECT_GT(backend().instrument_query_requests.front().request_id, login.request_id);
-    EXPECT_GT(backend().settlement_info_query_requests.front().request_id, login.request_id);
+        ASSERT_EQ(backend().settlement_confirm_requests.size(), 1u);
+        EXPECT_EQ(std::string(backend().settlement_confirm_requests.front().field.BrokerID),
+                  kBrokerId);
+        EXPECT_EQ(std::string(backend().settlement_confirm_requests.front().field.InvestorID),
+                  kAccountId);
+        ASSERT_EQ(backend().instrument_query_requests.size(), 1u);
+        ASSERT_EQ(backend().position_query_requests.size(), 1u);
+        ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
+        ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
+        EXPECT_GT(backend().instrument_query_requests.front().request_id, login.request_id);
+        EXPECT_GT(backend().settlement_info_query_requests.front().request_id, login.request_id);
+    }
 
     // 状态机/三态/健康度帧走真实 TdApi 写帧路径：Ready + 登录交易日 + GetApiVersion 值
     // （TdSpi::OnRspUserLogin 解析 TradingDay 的路径也由 status.date 间接验证）。
@@ -94,28 +98,38 @@ TEST_F(TdApiAssemblyTest, ConnectLoginDisconnectCoverProductionOpenAndDisconnect
 
     const int32_t expected_day =
         dztrader::Date::from_year_month_day(2026, 10, 9).days_since_epoch();
+    bool saw_logging_in_account_status = false;
     bool saw_ready_account_status = false;
     for (const auto& frame : account_status_frames()) {
         if (std::string(frame.account_id) != kAccountId ||
             std::string(frame.gateway_name) != kGatewayName) {
             continue;
         }
+        if (frame.state == DZ_ACCOUNT_LOGGING_IN) {
+            saw_logging_in_account_status = true;
+        }
         if (frame.state == DZ_ACCOUNT_READY) {
             saw_ready_account_status = true;
             EXPECT_EQ(frame.date, expected_day);
         }
     }
+    EXPECT_TRUE(saw_logging_in_account_status) << "connect must push LoggingIn account status";
     EXPECT_TRUE(saw_ready_account_status);
 
     // 生产 `disconnect()` 间接覆盖：TD_DISCONNECT 帧 → disconnect_account_by_id →
     // AccountSession::disconnect()（RegisterSpi(nullptr) + Release）→ 推 Offline 终态。
     ASSERT_TRUE(write_disconnect_frame());
     ASSERT_TRUE(wait_until([this] {
-        return backend().released && backend().registered_spi == nullptr &&
-               latest_td_state() == "Idle";
-    })) << "disconnect must call RegisterSpi(nullptr) + Release and push Idle/Offline";
-    EXPECT_TRUE(backend().released);
-    EXPECT_EQ(backend().registered_spi, nullptr);
+        auto guard = backend().lock();
+        return backend().released && backend().registered_spi == nullptr;
+    })) << "disconnect must call RegisterSpi(nullptr) + Release";
+    {
+        auto guard = backend().lock();
+        EXPECT_TRUE(backend().released);
+        EXPECT_EQ(backend().registered_spi, nullptr);
+    }
+    ASSERT_TRUE(wait_until([this] { return latest_td_state() == "Idle"; }))
+        << "disconnect must push Idle/Offline status";
 
     bool disconnected_offline = false;
     const auto statuses_after = account_status_frames();
@@ -138,10 +152,18 @@ TEST_F(TdApiAssemblyTest, OrderFrameAndRealTdSpiReportsThroughTdApiWriteShmAndPe
 
     // 真实 TD_ORDER_REQ 事件通道帧 → TdApi::on_order_req → place_order → ReqOrderInsert。
     ASSERT_TRUE(write_order_req(test::make_order_req(9001, 1)));
-    ASSERT_TRUE(wait_until([this] { return backend().order_insert_requests.size() == 1; }))
-        << "TD_ORDER_REQ frame must reach the real ReqOrderInsert call site";
-    const CThostFtdcInputOrderField input = backend().order_insert_requests.front().field;
-    EXPECT_GT(backend().order_insert_requests.front().request_id, 0);
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().order_insert_requests.size() == 1;
+    })) << "TD_ORDER_REQ frame must reach the real ReqOrderInsert call site";
+    CThostFtdcInputOrderField input{};
+    int request_id = 0;
+    {
+        auto guard = backend().lock();
+        input = backend().order_insert_requests.front().field;
+        request_id = backend().order_insert_requests.front().request_id;
+    }
+    EXPECT_GT(request_id, 0);
     EXPECT_EQ(std::string(input.BrokerID), kBrokerId);
     EXPECT_EQ(std::string(input.InvestorID), kAccountId);
     EXPECT_EQ(std::string(input.InstrumentID), "IF2506");

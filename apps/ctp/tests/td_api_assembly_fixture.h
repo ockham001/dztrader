@@ -125,7 +125,11 @@ protected:
     [[nodiscard]] FakeCtpBackend& backend() { return factory_backend(); }
     [[nodiscard]] const FakeCtpBackend& backend() const { return factory_backend(); }
     /// 真实 `TdSpi*`（生产 `open()` 经假 API `RegisterSpi` 登记；断开后为 nullptr）。
-    [[nodiscard]] CThostFtdcTraderSpi* spi() { return backend().registered_spi; }
+    /// 加后端锁读取（#911：`TdApi::run()` 工作线程可能同时写控制面记录）。
+    [[nodiscard]] CThostFtdcTraderSpi* spi() {
+        auto guard = backend().lock();
+        return backend().registered_spi;
+    }
     [[nodiscard]] const std::string& trade_db_path() const noexcept { return trade_db_path_; }
     [[nodiscard]] const std::filesystem::path& home() const { return home_->home(); }
 
@@ -220,7 +224,7 @@ protected:
 // 回调交付 / 字段构造助手（inline，共享头 ODR 安全）
 // ============================================================================
 
-namespace detail {
+namespace td_api_assembly_fixture_internal {
 
 template <std::size_t N>
 inline void copy_fixed_text(char (&dst)[N], const std::string& src) noexcept {
@@ -236,7 +240,7 @@ inline void copy_fixed_text(char (&dst)[N], const char* src) noexcept {
     copy_fixed_text(dst, src != nullptr ? std::string(src) : std::string());
 }
 
-}  // namespace detail
+}  // namespace td_api_assembly_fixture_internal
 
 inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCallback& callback) {
     CThostFtdcRspInfoField rsp_info{};
@@ -368,18 +372,22 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
         }
         case FakeCallbackKind::kRtnOrder: {
             CThostFtdcOrderField field{};
+            CThostFtdcOrderField* ptr = nullptr;
             if (callback.rtn_order.has_value()) {
                 field = *callback.rtn_order;
+                ptr = &field;
             }
-            spi.OnRtnOrder(&field);
+            spi.OnRtnOrder(ptr);
             return;
         }
         case FakeCallbackKind::kRtnTrade: {
             CThostFtdcTradeField field{};
+            CThostFtdcTradeField* ptr = nullptr;
             if (callback.rtn_trade.has_value()) {
                 field = *callback.rtn_trade;
+                ptr = &field;
             }
-            spi.OnRtnTrade(&field);
+            spi.OnRtnTrade(ptr);
             return;
         }
     }
@@ -392,14 +400,15 @@ inline CThostFtdcOrderField make_rtn_order_for_input(const CThostFtdcInputOrderF
                                                      const std::string& trading_day,
                                                      const char* update_time) {
     CThostFtdcOrderField order{};
-    detail::copy_fixed_text(order.BrokerID, input.BrokerID[0] != '\0' ? input.BrokerID : "9999");
-    detail::copy_fixed_text(order.InvestorID,
-                            input.InvestorID[0] != '\0' ? input.InvestorID : "acc1");
-    detail::copy_fixed_text(order.InstrumentID, input.InstrumentID);
-    detail::copy_fixed_text(order.ExchangeID, input.ExchangeID);
-    detail::copy_fixed_text(order.OrderRef, input.OrderRef);
-    detail::copy_fixed_text(order.OrderSysID, order_sys_id);
-    detail::copy_fixed_text(order.TradingDay, trading_day);
+    td_api_assembly_fixture_internal::copy_fixed_text(
+        order.BrokerID, input.BrokerID[0] != '\0' ? input.BrokerID : "9999");
+    td_api_assembly_fixture_internal::copy_fixed_text(
+        order.InvestorID, input.InvestorID[0] != '\0' ? input.InvestorID : "acc1");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.InstrumentID, input.InstrumentID);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.ExchangeID, input.ExchangeID);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.OrderRef, input.OrderRef);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.OrderSysID, order_sys_id);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.TradingDay, trading_day);
     order.FrontID = 1;
     order.SessionID = 1;
     order.Direction = input.Direction;
@@ -409,8 +418,8 @@ inline CThostFtdcOrderField make_rtn_order_for_input(const CThostFtdcInputOrderF
     order.VolumeTotalOriginal = input.VolumeTotalOriginal;
     order.VolumeTraded = volume_traded;
     order.OrderStatus = order_status;
-    detail::copy_fixed_text(order.InsertTime, "09:30:45");
-    detail::copy_fixed_text(order.UpdateTime, update_time);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.InsertTime, "09:30:45");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.UpdateTime, update_time);
     return order;
 }
 
@@ -421,16 +430,17 @@ inline CThostFtdcTradeField make_rtn_trade_for_input(const CThostFtdcInputOrderF
                                                      const std::string& trading_day,
                                                      const char* trade_time) {
     CThostFtdcTradeField trade{};
-    detail::copy_fixed_text(trade.BrokerID, input.BrokerID[0] != '\0' ? input.BrokerID : "9999");
-    detail::copy_fixed_text(trade.InvestorID,
-                            input.InvestorID[0] != '\0' ? input.InvestorID : "acc1");
-    detail::copy_fixed_text(trade.InstrumentID, input.InstrumentID);
-    detail::copy_fixed_text(trade.ExchangeID, input.ExchangeID);
-    detail::copy_fixed_text(trade.OrderRef, input.OrderRef);
-    detail::copy_fixed_text(trade.OrderSysID, "");
-    detail::copy_fixed_text(trade.TradeID, trade_id);
-    detail::copy_fixed_text(trade.TradingDay, trading_day);
-    detail::copy_fixed_text(trade.TradeTime, trade_time);
+    td_api_assembly_fixture_internal::copy_fixed_text(
+        trade.BrokerID, input.BrokerID[0] != '\0' ? input.BrokerID : "9999");
+    td_api_assembly_fixture_internal::copy_fixed_text(
+        trade.InvestorID, input.InvestorID[0] != '\0' ? input.InvestorID : "acc1");
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.InstrumentID, input.InstrumentID);
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.ExchangeID, input.ExchangeID);
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.OrderRef, input.OrderRef);
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.OrderSysID, "");
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.TradeID, trade_id);
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.TradingDay, trading_day);
+    td_api_assembly_fixture_internal::copy_fixed_text(trade.TradeTime, trade_time);
     trade.Direction = input.Direction;
     trade.OffsetFlag = input.CombOffsetFlag[0];
     trade.Volume = volume;
@@ -449,13 +459,13 @@ inline CThostFtdcOrderField make_external_rtn_order(const char* order_ref,
                                                     const std::string& trading_day,
                                                     const char* update_time) {
     CThostFtdcOrderField order{};
-    detail::copy_fixed_text(order.BrokerID, "9999");
-    detail::copy_fixed_text(order.InvestorID, "acc1");
-    detail::copy_fixed_text(order.InstrumentID, "IF2506");
-    detail::copy_fixed_text(order.ExchangeID, "CFFEX");
-    detail::copy_fixed_text(order.OrderRef, order_ref);
-    detail::copy_fixed_text(order.OrderSysID, order_sys_id);
-    detail::copy_fixed_text(order.TradingDay, trading_day);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.BrokerID, "9999");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.InvestorID, "acc1");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.InstrumentID, "IF2506");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.ExchangeID, "CFFEX");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.OrderRef, order_ref);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.OrderSysID, order_sys_id);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.TradingDay, trading_day);
     order.FrontID = 1;
     order.SessionID = 1;
     order.Direction = THOST_FTDC_D_Buy;
@@ -465,17 +475,17 @@ inline CThostFtdcOrderField make_external_rtn_order(const char* order_ref,
     order.VolumeTotalOriginal = volume;
     order.VolumeTraded = volume_traded;
     order.OrderStatus = order_status;
-    detail::copy_fixed_text(order.InsertTime, "09:30:45");
-    detail::copy_fixed_text(order.UpdateTime, update_time);
+    td_api_assembly_fixture_internal::copy_fixed_text(order.InsertTime, "09:30:45");
+    td_api_assembly_fixture_internal::copy_fixed_text(order.UpdateTime, update_time);
     return order;
 }
 
 inline DzOrderReq make_order_req(DzOrderId order_id, int32_t volume) {
     DzOrderReq req{};
     req.order_id = order_id;
-    detail::copy_fixed_text(req.strategy_id, "strat1");
-    detail::copy_fixed_text(req.account_id, "acc1");
-    detail::copy_fixed_text(req.instrument_id, "IF2506");
+    td_api_assembly_fixture_internal::copy_fixed_text(req.strategy_id, "strat1");
+    td_api_assembly_fixture_internal::copy_fixed_text(req.account_id, "acc1");
+    td_api_assembly_fixture_internal::copy_fixed_text(req.instrument_id, "IF2506");
     req.price = 3900.0;
     req.volume = volume;
     req.direction = DZ_DIRECTION_LONG;
@@ -518,7 +528,11 @@ inline void TdApiAssemblyFixture::SetUp() {
     {
         std::ofstream ofs(cfg_path_, std::ios::binary | std::ios::trunc);
         ASSERT_TRUE(ofs.good());
-        ofs << dztrader::test::make_td_config_json(seed).dump(2);
+        nlohmann::json cfg = dztrader::test::make_td_config_json(seed);
+        // 测试不依赖真实墙钟：显式关闭自动登录/登出排程（默认 enabled=true 且带内置排程，
+        // 在真实时间命中 08:45/15:45/20:45/02:33 的 :25 秒会触发 connect/disconnect）。
+        cfg["auto_login"] = {{"enabled", false}, {"schedules", nlohmann::json::array()}};
+        ofs << cfg.dump(2);
     }
     config_ = TdConfig::load(cfg_path_, "td");
     const auto validate_error = validate(config_);
@@ -669,11 +683,8 @@ inline bool TdApiAssemblyFixture::connect_and_login_to_ready(std::chrono::millis
     if (!write_connect_frame()) {
         return false;
     }
-    if (!wait_until(
-            [this] {
-                return backend().registered_spi != nullptr && latest_td_state() == "Connecting";
-            },
-            timeout)) {
+    if (!wait_until([this] { return spi() != nullptr && latest_td_state() == "Connecting"; },
+                    timeout)) {
         return false;
     }
     CThostFtdcTraderSpi* spi_ptr = spi();

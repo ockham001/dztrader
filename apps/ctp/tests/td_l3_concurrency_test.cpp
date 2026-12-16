@@ -12,7 +12,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -150,11 +149,25 @@ TEST_F(TdL3ConcurrencyTest, OutOfOrderAndDelayedCallbacksFromTwoThreadsConverge)
     // 通过真实 TD_ORDER_REQ 帧下两笔本地单（父单登记与 order_ref 映射由生产路径建立，
     // 才能在成交先于委托回报时按唯一 OrderRef 归属本地单）。
     ASSERT_TRUE(write_order_req(test::make_order_req(9011, 2)));
-    ASSERT_TRUE(wait_until([this] { return backend().order_insert_requests.size() == 1; }));
-    const CThostFtdcInputOrderField input1 = backend().order_insert_requests[0].field;
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().order_insert_requests.size() == 1;
+    }));
+    CThostFtdcInputOrderField input1{};
+    {
+        auto guard = backend().lock();
+        input1 = backend().order_insert_requests[0].field;
+    }
     ASSERT_TRUE(write_order_req(test::make_order_req(9012, 1)));
-    ASSERT_TRUE(wait_until([this] { return backend().order_insert_requests.size() == 2; }));
-    const CThostFtdcInputOrderField input2 = backend().order_insert_requests[1].field;
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().order_insert_requests.size() == 2;
+    }));
+    CThostFtdcInputOrderField input2{};
+    {
+        auto guard = backend().lock();
+        input2 = backend().order_insert_requests[1].field;
+    }
 
     CThostFtdcTradeField trade1 = test::make_rtn_trade_for_input(input1, "T9101", 1, 3910.0);
     CThostFtdcOrderField order1_report = test::make_rtn_order_for_input(
