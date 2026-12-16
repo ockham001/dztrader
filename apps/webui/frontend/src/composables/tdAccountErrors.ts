@@ -14,6 +14,7 @@
 //   account_exists        409  account_id 已在注册表（任何网关，含已禁用/离线）
 //   account_name_exists   409  account_name 与既有账户的 id 或 name 冲突（展平判定，ADR 0056）
 //   account_not_found     404  注册表无该 account_id（PUT/DELETE）
+//   account_offline       409  账户不在线（非 Ready；契约 rest §2.9.11–§2.9.13/§2.9.18 复用账户在线守卫）
 //
 // 为什么本模块是 composable 目录下的独立模块：账户配置页与 store 的失败提示必须同源，
 // 与 `loginErrors.ts` / `marketSourceView.ts` 等既有跨 store 文案模块保持同一组织方式。
@@ -27,6 +28,7 @@ export type TdAccountErrorCode =
   | 'account_exists'
   | 'account_name_exists'
   | 'account_not_found'
+  | 'account_offline'
 
 /** 机器码 → 中文文案（契约 rest §2.9.7） */
 export const TD_ACCOUNT_ERROR_TEXT: Record<TdAccountErrorCode, string> = {
@@ -38,6 +40,7 @@ export const TD_ACCOUNT_ERROR_TEXT: Record<TdAccountErrorCode, string> = {
   account_exists: '该账户 ID 已被占用（可能属于其它交易接口），请换一个账户 ID',
   account_name_exists: '该账户名称已被占用（与其它账户的账户 ID 或账户名称冲突），请换一个名称',
   account_not_found: '账户不存在（可能已被删除或未同步），请刷新后重试',
+  account_offline: '交易账户未就绪（未登录或离线）',
 }
 
 /** 通用失败兜底文案（无 code / 未知 code / HTTP 层失败） */

@@ -22,6 +22,8 @@ import type {
   TdBatchCancelBody,
   TdBatchCancelResponse,
   TdCancelOrderBody,
+  TdChangeAccountPasswordBody,
+  TdChangeAccountPasswordResponse,
   TdHistoryAccountsResponse,
   TdHistoryDaysResponse,
   TdOrdersResponse,
@@ -369,6 +371,20 @@ export const tdApi = {
    */
   removeAccount: (accountId: string) =>
     api.del<TdWriteOkResponse>(`/api/td/accounts/${encodeURIComponent(accountId)}`),
+
+  /**
+   * 修改交易账户密码（契约 rest §2.9.18，admin）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`，
+   * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台结果；柜台结果经 WS
+   * `td_password_update_rsp` 按 `account_id + request_id` 异步到达（契约 webui-ws §2.2/§5 第 21 条）。
+   *
+   * 预检失败面（失败不写帧）：403 `admin_required`；400（请求体非法，不带 `code`）；503
+   * （装配/注册表/写通道不可用，不带 `code`）；404 `account_not_found`、409
+   * `gateway_not_running` / `account_offline`（带 `code`）。暂停交易不阻止改密；
+   * `password_type='U'` 请求体不带 `currency_id`，`'A'` 必须带币种。
+   */
+  changeAccountPassword: (accountId: string, body: TdChangeAccountPasswordBody) =>
+    api.post<TdChangeAccountPasswordResponse>(
+      `/api/td/accounts/${encodeURIComponent(accountId)}/password`, body),
 
   // ===== 账户会话控制（契约 rest §2.9.10 / 契约 td-connection）=====
 

@@ -48,9 +48,10 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-// 9 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
-// QryInvestorPosition / QryTradingAccount / QrySettlementInfo / OrderInsert / OrderAction）
-// 统一口径（ADR 0085 决策 3 / #909 / #910；其余手写方法是控制面，见上）：
+// 11 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// QryInvestorPosition / QryTradingAccount / QrySettlementInfo / OrderInsert / OrderAction /
+// UserPasswordUpdate / TradingAccountPasswordUpdate）统一口径（ADR 0085 决策 3 / #909 / #910 /
+// #931；其余手写方法是控制面，见上）：
 // - 同步返回码按 `FakeRequestKind` 的 FIFO 队列优先、标量回落；
 // - 非空指针记录请求字段 / nRequestID / 虚拟时钟；
 // - 发送成功（返回码 0）时由后端消费故障注入/脚本步骤并生成柜台侧待泵回调；
@@ -182,6 +183,35 @@ int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAc
             FakeCancelRequest{*pInputOrderAction, nRequestID, backend_.now_ms()});
         if (ret == 0) {
             backend_.on_request(FakeRequestKind::kOrderAction, nRequestID);
+        }
+    }
+    return ret;
+}
+
+int FakeTraderApi::ReqUserPasswordUpdate(CThostFtdcUserPasswordUpdateField* pUserPasswordUpdate,
+                                         int nRequestID) {
+    auto guard = backend_.lock();
+    const int ret = backend_.consume_return_code(FakeRequestKind::kUserPasswordUpdate);
+    if (pUserPasswordUpdate != nullptr) {
+        backend_.user_password_update_requests.push_back(
+            FakeUserPasswordUpdateRequest{*pUserPasswordUpdate, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kUserPasswordUpdate, nRequestID);
+        }
+    }
+    return ret;
+}
+
+int FakeTraderApi::ReqTradingAccountPasswordUpdate(
+    CThostFtdcTradingAccountPasswordUpdateField* pTradingAccountPasswordUpdate, int nRequestID) {
+    auto guard = backend_.lock();
+    const int ret = backend_.consume_return_code(FakeRequestKind::kTradingAccountPasswordUpdate);
+    if (pTradingAccountPasswordUpdate != nullptr) {
+        backend_.trading_account_password_update_requests.push_back(
+            FakeTradingAccountPasswordUpdateRequest{*pTradingAccountPasswordUpdate, nRequestID,
+                                                    backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kTradingAccountPasswordUpdate, nRequestID);
         }
     }
     return ret;

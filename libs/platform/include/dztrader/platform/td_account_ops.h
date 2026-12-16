@@ -88,6 +88,10 @@ struct DzTransferRsp {
 };
 
 /// 修改密码请求（dzweb → td）
+///
+/// 契约 td-account-ops：`currency_id` 在 `password_type="A"` 时必填非空、在 `"U"` 时忽略
+/// （可缺省或空串）；`request_id` 为调用方追踪 ID（正整数），RSP 按 CTP `nRequestID`
+/// 映射回填同一值。敏感字段（旧/新密码）只经本帧在 SHM 内明文传输，禁止落日志/通知/WS/REST。
 struct DzPasswordUpdateReq {
     /// 目标交易账户 ID（必填）
     std::string account_id;
@@ -97,28 +101,38 @@ struct DzPasswordUpdateReq {
     std::string old_password;
     /// 新密码（敏感，必填）
     std::string new_password;
-    /// 币种，资金密码场景使用
+    /// 币种：`"A"` 时必填非空（CTP 资金密码修改要求）；`"U"` 时忽略/空
     std::string currency_id;
+    /// 调用方追踪 ID（正整数；RSP 原样回填）
+    int32_t request_id = 0;
 
-    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
-        DzPasswordUpdateReq, account_id, password_type, old_password, new_password, currency_id)
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzPasswordUpdateReq,
+                                                account_id,
+                                                password_type,
+                                                old_password,
+                                                new_password,
+                                                currency_id,
+                                                request_id)
 };
 
-/// 修改密码响应（td → dzweb）；无异步 RTN
+/// 修改密码响应（td → dzweb）；无异步 RTN，本 RSP 是改密结果的单次定音
+/// （`error_id==0` 成功、非 0 失败）；任何密码字段都不出现在 RSP 中（契约安全约束）。
 struct DzPasswordUpdateRsp {
     /// 目标交易账户 ID
     std::string account_id;
     /// 原样回传："U"=登录密码，"A"=资金密码
     std::string password_type;
-    /// 0=成功；非 0 为 CTP 错误码
+    /// 0=成功；非 0 为 CTP 错误码（本地失败固定为 1）
     int32_t error_id = 0;
     /// 错误描述（UTF-8；成功为空串）
     std::string error_msg;
     /// CTP 无时间字段，恒 0
     int32_t time = 0;
+    /// 原样回填请求的调用方追踪 ID（正整数；未知/迟到响应为 0，不清前端 pending）
+    int32_t request_id = 0;
 
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
-        DzPasswordUpdateRsp, account_id, password_type, error_id, error_msg, time)
+        DzPasswordUpdateRsp, account_id, password_type, error_id, error_msg, time, request_id)
 };
 
 // from_json 一律 WITH_DEFAULT（缺字段回退默认值、整体 null 解码为全默认结构，不抛错）；

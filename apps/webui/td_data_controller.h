@@ -69,6 +69,9 @@ namespace dztrader::webui {
 /// `order_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_ORDER_REQ`（basic 帧，契约 td-order）；
 /// `POST /api/td/orders/{order_id}/cancel`（§2.9.13，仅 admin）同一套账户在线预检，写
 /// `DZ_FRAME_TD_ORDER_CANCEL_REQ`（basic 帧，复用既有 `order_id`，不分配编号）。
+/// `POST /api/td/accounts/{account_id}/password`（§2.9.18，仅 admin）同一套账户在线预检，
+/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`
+/// （JSON ext 帧，契约 td-account-ops；结果经 WS `td_password_update_rsp` 异步到达）。
 ///
 /// 线程：drogon 固定单 IO 线程且查询为同步只读 + 200ms busy_timeout（§2.9），
 /// 与 SysmonCtrl 的历史查询同型；无共享可变状态。
@@ -88,7 +91,9 @@ public:
     ///        持仓/资金的范围判定——网关移除时由 `main` prune 注册表投影，见
     ///        {@link dashboard_account_scope}）。nullptr = 未装配 → 写端点预检降级
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
-    ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`；nullptr = 未装配 → 503）
+    ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`、批量撤单写
+    ///        `TD_BATCH_CANCEL_REQ`、改密端点写 `TD_PASSWORD_UPDATE_REQ`；nullptr = 未装配
+    ///        → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
     ///        未装配/打开失败 → 下单端点 503 `shm writer not available`，**不降级本地分配**）
     /// @param status_domain 交易网关细状态领域服务（合规统计端点读 `td_status` 镜像里的
@@ -136,6 +141,7 @@ public:
     ADD_METHOD_TO(TdCtrl::place_order, "/api/td/orders", drogon::Post);
     ADD_METHOD_TO(TdCtrl::cancel_order, "/api/td/orders/{1}/cancel", drogon::Post);
     ADD_METHOD_TO(TdCtrl::batch_cancel, "/api/td/orders/batch_cancel", drogon::Post);
+    ADD_METHOD_TO(TdCtrl::change_password, "/api/td/accounts/{1}/password", drogon::Post);
     METHOD_LIST_END
 
     /// GET `/api/td/orders`：参数 `limit`（默认 200，1..1000）、`cursor`、`accounts`（逗号）。
@@ -283,6 +289,26 @@ public:
     void batch_cancel(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
+    /// POST `/api/td/accounts/{account_id}/password`（契约 rest §2.9.18）：交易账户改密
+    /// （**仅 admin**），写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（契约 td-account-ops）。
+    ///
+    /// 请求体 `{password_type, old_password, new_password, currency_id?}`：
+    /// - `password_type` ∈ {`"U"`, `"A"`}；`old_password`/`new_password` 必填、非空且
+    ///   ≤ 40 字节（CTP `TThostFtdcPasswordType[41]`）；**不套用** WebUI 用户口令的 12 位
+    ///   最小长度策略。`"A"` 时 `currency_id` 必填、非空且 ≤ 3 字节
+    ///   （`TThostFtdcCurrencyIDType[4]`）；`"U"` 时忽略（帧内恒为空串）。未知字段忽略；
+    ///   不写账户币种配置。超长一律 400，不静默截断。
+    /// - 密码值不进日志、响应体与错误文案。
+    ///
+    /// 预检（失败不写帧）：admin(403 `admin_required`) → 请求体(400 `bad request` 不带
+    /// code) → 装配(503 `td domain unavailable`) → 账户在线守卫（404/409/503，与其余写端点
+    /// 同一实现；`trading_paused` 不阻止改密）→ 分配正整数 `request_id` → 写帧(503
+    /// `shm write failed`)。成功 200 `{"ok":true,"request_id":N}` 只表示已写入事件通道；
+    /// 柜台结果经 WS `td_password_update_rsp` 异步到达（按 `request_id` 关联）。
+    void change_password(const drogon::HttpRequestPtr& req,
+                         std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                         const std::string& account_id);
+
 private:
     /// **持仓/资金实时列表账户范围的唯一决定点**（#792 / ADR 0079 Amend：与交易账户页
     /// 完全同源）。
@@ -308,7 +334,7 @@ private:
     [[nodiscard]] bool write_channel_ready() const;
 
     /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。
-    /// **唯一实现**：资金刷新（§2.9.11）、手工下单（§2.9.12）与手工撤单（§2.9.13）共用，
+    /// **唯一实现**：各交易写端点（§2.9.11–§2.9.13 / §2.9.15 / §2.9.18）共用，
     /// 各写一份会让日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。
     /// @param action 日志 prose 前缀（如 `td place order rejected`），保持各端点可辨识
     /// @param account_id 日志上下文
@@ -316,9 +342,9 @@ private:
     static drogon::HttpResponsePtr account_online_guard_error_response(
         TdAccountOnlineGuard guard, std::string_view action, const std::string& account_id);
 
-    /// 账户在线守卫的**调用 + 失败回应**（三个写端点共用）：返回 nullptr = 通过。
-    /// 把「查在线集合 → 纯函数判定 → 错误映射」串在这里，避免 refresh / orders / cancel
-    /// 三个 handler 各抄一遍同形块（守卫本身与错误映射的唯一实现在 `td_session_guard.h`）。
+    /// 账户在线守卫的**调用 + 失败回应**（各交易写端点共用）：返回 nullptr = 通过。
+    /// 把「查在线集合 → 纯函数判定 → 错误映射」串在这里，避免各 handler 各抄一遍同形块
+    /// （守卫本身与错误映射的唯一实现在 `td_session_guard.h`）。
     /// 前置：`domain_` 非空（调用方先判装配）。
     /// @param action 日志 prose 前缀（如 `td cancel order rejected`），保持各端点可辨识
     drogon::HttpResponsePtr check_account_online(std::string_view account_id,

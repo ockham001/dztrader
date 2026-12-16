@@ -13,7 +13,7 @@ import { useProgressStore } from '@/stores/progress'
 import { useToastStore } from '@/stores/toast'
 import { tdApi } from '@/api/td'
 import { tdGatewaysApi } from '@/api/tdGateways'
-import type { ProcessState } from '@/types/api'
+import type { ProcessState, TdStatusPayload } from '@/types/api'
 
 type TdAccountsStoreView = ReturnType<typeof useTdAccountsStore>
 
@@ -25,6 +25,7 @@ vi.mock('@/api/td', () => ({
     removeAccount: vi.fn(),
     loginAccount: vi.fn(),
     logoutAccount: vi.fn(),
+    changeAccountPassword: vi.fn(),
   },
 }))
 
@@ -1098,7 +1099,7 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(tdApi.logoutAccount).toHaveBeenCalledWith('account_001')
   })
 
-  it('会话与配置动作同处「操作」列：登录 → 登出 │ 编辑 → 启停 → 暂停交易 → 删除（#509/#586）', async () => {
+  it('会话与配置动作同处「操作」列：登录 → 登出 │ 编辑 → 启停 → 暂停交易 → 删除 → 更多（#509/#586/#931）', async () => {
     const store = await prepare()
     const { wrapper } = mountCard(store)
 
@@ -1115,14 +1116,19 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
       // 放在一起才能让用户/验收方看出它们是两个不同的开关（启停拦连接、暂停拦报单）。
       'td-toggle-paused-account_001',
       'td-remove-account_001',
+      // 共享「更多」菜单触发器（#931）：既有 6 个操作入口保留，追加在行尾
+      'td-more-account_001',
     ])
-    // 会话两键 = 文字按钮（与 md LoginPanel 同变体）；配置图标三键（编辑/启停/删除）
+    // 会话两键 = 文字按钮（与 md LoginPanel 同变体）；配置图标键（编辑/启停/删除）+ 更多触发器
     expect(buttons[0].classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--primary']))
     expect(buttons[1].classes()).toEqual(expect.arrayContaining(['ds-btn--sm', 'ds-btn--danger-subtle']))
-    for (const index of [2, 3, 5]) expect(buttons[index].classes()).toContain('ds-btn--icon')
+    for (const index of [2, 3, 5, 6]) expect(buttons[index].classes()).toContain('ds-btn--icon')
     // 暂停交易是**文字**按钮：应急处置入口，验收方要一眼认出并截图（ADR 0070 决策 1）
     expect(buttons[4].classes()).not.toContain('ds-btn--icon')
     expect(buttons[4].text()).toBe('暂停交易')
+    // 「更多」触发器声明菜单语义
+    expect(buttons[6].attributes('aria-haspopup')).toBe('menu')
+    expect(buttons[6].attributes('aria-expanded')).toBe('false')
     // 两组之间的 1px 分隔存在；状态列只剩 StatusIndicator（不再放会话按钮，避免该列撑成多行）
     expect(cells[5].find('.td-card__actions-divider').exists()).toBe(true)
     expect(cells[2].findAll('button')).toHaveLength(0)
@@ -1501,5 +1507,183 @@ describe('TdInterfaceCard · 账户操作（契约 rest §2.9.7/§2.9.10、ADR 0
     expect(addAccount.attributes('title')).toContain('仅管理员')
     expect(wrapper.find('[data-test="td-edit-account_001"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-test="td-login-account_001"]').attributes('disabled')).toBeDefined()
+  })
+})
+
+describe('TdInterfaceCard · 行操作「更多」菜单与改密入口（#931）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    tdAccountsPending.__resetForTests()
+    tdGatewayPending.__resetForTests()
+    loginAsAdmin()
+  })
+
+  afterEach(() => {
+    useTdAccountsStore().dispose()
+  })
+
+  function readyStatus(overrides: Partial<TdStatusPayload> = {}): TdStatusPayload {
+    return {
+      account_id: 'account_001',
+      state: 'Ready',
+      date: '20260808',
+      login_time: '2026-08-08 08:45:32',
+      progress_desc: 'ready',
+      progress_min: 0,
+      progress_max: 10,
+      progress_current: 10,
+      settlement_unconfirmed: false,
+      last_error: null,
+      ext: {},
+      ...overrides,
+    }
+  }
+
+  async function setStatusReady(
+    store: TdAccountsStoreView,
+    wrapper: ReturnType<typeof mountCard>['wrapper'],
+    overrides: Partial<TdStatusPayload> = {},
+  ): Promise<void> {
+    store.applyTdStatus('account_001', readyStatus(overrides))
+    await flushPromises()
+    await wrapper.setProps({ tdInterface: store.interfaces[0] })
+  }
+
+  it('admin + 网关 Running + 账户 Ready：「更多」→「修改密码」可用并打开改密弹窗', async () => {
+    const store = await prepare({ accountNames: { account_001: '主账户' } })
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+
+    const trigger = wrapper.find('[data-test="td-more-account_001"]')
+    expect(trigger.exists()).toBe(true)
+    expect(trigger.attributes('aria-haspopup')).toBe('menu')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(trigger.attributes('aria-label')).toContain('更多操作')
+    await trigger.trigger('click')
+    expect(wrapper.find('[data-test="td-more-account_001"]').attributes('aria-expanded')).toBe('true')
+    const menu = wrapper.find('[role="menu"]')
+    expect(menu.exists()).toBe(true)
+
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.exists()).toBe(true)
+    expect(item.attributes('role')).toBe('menuitem')
+    expect(item.text()).toBe('修改密码')
+    expect(item.attributes('disabled')).toBeUndefined()
+    expect(item.attributes('title')).toContain('交易登录密码或资金密码')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+
+    await item.trigger('click')
+    // 选择后菜单关闭；改密弹窗打开（TdInterfaceCard.spec 用 Modal stub 渲染 slot）
+    expect(wrapper.find('[role="menu"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('.modal-stub').attributes('data-title')).toBe('修改交易账户密码')
+    expect(wrapper.find('[data-test="td-password-old"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-password-new"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-password-confirm"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="td-password-account"]').text()).toContain('主账户')
+    wrapper.unmount()
+  })
+
+  it('暂停交易不阻止改密：trading_paused=true 但账户 Ready 时菜单项仍可用', async () => {
+    const store = await prepare()
+    store.applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{
+        account_id: 'account_001',
+        enabled: true,
+        trading_paused: true,
+        risk_control_enabled: false,
+        ext: { broker_id: '9999', password: '****' },
+      }],
+      ext: {},
+    })
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+    expect(wrapper.find('[data-test="td-account-paused"]').exists()).toBe(true)
+
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.attributes('disabled')).toBeUndefined()
+    await item.trigger('click')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('账户未 Ready：菜单项禁用并给出可读原因（title），点击不打开弹窗', async () => {
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('aria-disabled')).toBe('true')
+    expect(item.attributes('title')).toContain('未就绪')
+    await item.trigger('click')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('账户 Ready 判据（isTdAccountReady）：状态镜像优先——非 Ready 时禁用，即使进度已到端点', async () => {
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 10 })
+    await flushPromises()
+    await wrapper.setProps({ tdInterface: store.interfaces[0] })
+    // 状态镜像存在且非 Ready（LoggedIn）时以状态镜像为准，即使进度已到端点也不能改密
+    await setStatusReady(store, wrapper, {
+      state: 'LoggedIn',
+      progress_current: 10,
+    })
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('title')).toContain('未就绪')
+    wrapper.unmount()
+  })
+
+  it('账户 Ready 判据（isTdAccountReady）：状态镜像未到达不回落进度端点；无 REST 信封可回落时保守禁用', async () => {
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    useProgressStore().applyProgress('account_001', { min: 0, max: 10, current: 10 })
+    await flushPromises()
+    await wrapper.setProps({ tdInterface: store.interfaces[0] })
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    // 进度到 max 不再是就绪判据（共享判据 isTdAccountReady 只回落 REST 信封 online_accounts；
+    // 交易账户页不加载委托/资金 REST 信封，状态帧未到达时保守禁用，等 td_rtn_status 到达）
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('title')).toContain('未就绪')
+    // 状态帧到达 Ready 后立刻可用（状态镜像为唯一致用依据）
+    await setStatusReady(store, wrapper)
+    expect(wrapper.find('[data-test="more-menu-item-change_password"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('目标网关未运行：菜单项禁用并提示先启动接口进程', async () => {
+    const store = await prepare({ running: false })
+    const { wrapper } = mountCard(store)
+    // 即使残留状态 Ready，网关非 Running 也不可用（进程没跑没有可用会话）
+    await setStatusReady(store, wrapper)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('title')).toContain('交易接口未运行')
+    await item.trigger('click')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('非 admin：菜单项禁用并说明仅管理员可修改；既有只读口径保持', async () => {
+    loginAsUser()
+    const store = await prepare()
+    const { wrapper } = mountCard(store)
+    await setStatusReady(store, wrapper)
+    await wrapper.find('[data-test="td-more-account_001"]').trigger('click')
+    const item = wrapper.find('[data-test="more-menu-item-change_password"]')
+    expect(item.attributes('disabled')).toBeDefined()
+    expect(item.attributes('title')).toContain('仅管理员')
+    await item.trigger('click')
+    expect(wrapper.find('[data-test="td-password-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

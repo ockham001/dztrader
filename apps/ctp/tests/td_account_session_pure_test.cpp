@@ -1362,3 +1362,51 @@ TEST(InsufficientFundsRejectTest, OtherRejectionsAreNotWhitelisted) {
     EXPECT_FALSE(is_insufficient_funds_reject(-1, "rsp_info is null"));
     EXPECT_FALSE(is_insufficient_funds_reject(0, ""));
 }
+
+// ============================================================================
+// 改密失败原因脱敏（契约 td-account-ops 安全约束 / #931）
+// ============================================================================
+
+TEST(PasswordUpdateRedactionTest, ReplacesOldPasswordOccurrences) {
+    EXPECT_EQ(redact_password_update_secrets("bad old password OldPw1", "OldPw1", "NewPw1"),
+              "bad old password ******");
+}
+
+TEST(PasswordUpdateRedactionTest, ReplacesNewPasswordOccurrences) {
+    EXPECT_EQ(redact_password_update_secrets("new echo NewPw1 rejected", "OldPw1", "NewPw1"),
+              "new echo ****** rejected");
+}
+
+TEST(PasswordUpdateRedactionTest, ReplacesBothAndRepeatedOccurrences) {
+    EXPECT_EQ(redact_password_update_secrets("old=OldPw1 new=NewPw1 old=OldPw1 new=NewPw1",
+                                             "OldPw1", "NewPw1"),
+              "old=****** new=****** old=****** new=******");
+}
+
+TEST(PasswordUpdateRedactionTest, EmptySecretsNeverParticipate) {
+    EXPECT_EQ(redact_password_update_secrets("nothing to hide", "", ""), "nothing to hide");
+    EXPECT_EQ(redact_password_update_secrets("old=OldPw1 new=NewPw1", "OldPw1", ""),
+              "old=****** new=NewPw1");
+    EXPECT_EQ(redact_password_update_secrets("old=OldPw1 new=NewPw1", "", "NewPw1"),
+              "old=OldPw1 new=******");
+}
+
+TEST(PasswordUpdateRedactionTest, NoMatchLeavesMessageUnchanged) {
+    EXPECT_EQ(redact_password_update_secrets("CTP:资金不足，无法开仓", "OldPw1", "NewPw1"),
+              "CTP:资金不足，无法开仓");
+    EXPECT_EQ(redact_password_update_secrets("", "OldPw1", "NewPw1"), "");
+}
+
+TEST(PasswordUpdateRedactionTest, MaskSecretBoundaryDoesNotLoop) {
+    // secret 本身等于掩码（或含 `*`）时替换结果仍是掩码，不得递归替换/死循环。
+    EXPECT_EQ(redact_password_update_secrets("echo ****** done", "******", "NewPw1"),
+              "echo ****** done");
+    EXPECT_EQ(redact_password_update_secrets("echo ****** and ******", "******", "******"),
+              "echo ****** and ******");
+    EXPECT_EQ(redact_password_update_secrets("a*b a*b", "a*b", "x*y"), "****** ******");
+}
+
+TEST(PasswordUpdateRedactionTest, PrefersLongerSecretAtSamePosition) {
+    EXPECT_EQ(redact_password_update_secrets("abcd", "abc", "abcd"), "******");
+    EXPECT_EQ(redact_password_update_secrets("abcd", "abcd", "bc"), "******");
+}

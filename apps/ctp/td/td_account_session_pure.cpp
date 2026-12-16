@@ -596,6 +596,75 @@ std::string instruments_queried_message(const std::string& display_name, std::si
     return std::format("账户 {} 查询到 {} 个合约", display_name, count);
 }
 
+std::string password_update_failure_reason(const std::string& error_msg, int error_id) {
+    if (!error_msg.empty()) {
+        return error_msg;
+    }
+    return std::format("错误码 {}", error_id);
+}
+
+namespace {
+
+/// 改密类型的中文标签（通知正文用）。`"U"`=交易登录密码，其余按资金密码（解析层只放行 U/A）。
+const char* password_type_label(std::string_view password_type) {
+    return password_type == "U" ? "交易登录密码" : "资金密码";
+}
+
+}  // namespace
+
+std::string password_update_failed_message(const std::string& display_name,
+                                           std::string_view password_type,
+                                           const std::string& reason) {
+    return std::format("交易账户 {} {}修改失败：{}", display_name,
+                       password_type_label(password_type), reason);
+}
+
+std::string user_password_update_success_message(const std::string& display_name) {
+    return std::format(
+        "交易账户 {} 交易登录密码修改成功，当前会话保持在线，下次登录或重连将使用新密码",
+        display_name);
+}
+
+std::string trading_password_update_success_message(const std::string& display_name) {
+    return std::format("交易账户 {} 资金密码修改成功，登录会话不受影响", display_name);
+}
+
+std::string password_config_save_failed_message(const std::string& display_name) {
+    return std::format("交易账户 {} 登录密码已修改但本地配置未保存，请手工更新配置再重启",
+                       display_name);
+}
+
+std::string redact_password_update_secrets(std::string_view msg,
+                                           std::string_view old_password,
+                                           std::string_view new_password) {
+    // 单次自左向右扫描原文：匹配到旧/新密码（同位置取较长者）即输出掩码并跳过原文 secret
+    // 长度；掩码不再参与后续匹配，因此 secret 等于/包含 "*" 或 "******" 时也不会死循环。
+    constexpr std::string_view kMask = "******";
+    std::string out;
+    out.reserve(msg.size());
+    std::size_t pos = 0;
+    while (pos < msg.size()) {
+        std::size_t matched_len = 0;
+        for (const std::string_view secret : {old_password, new_password}) {
+            if (secret.empty() || secret.size() <= matched_len ||
+                pos + secret.size() > msg.size()) {
+                continue;
+            }
+            if (msg.compare(pos, secret.size(), secret) == 0) {
+                matched_len = secret.size();
+            }
+        }
+        if (matched_len > 0) {
+            out.append(kMask);
+            pos += matched_len;
+        } else {
+            out.push_back(msg[pos]);
+            ++pos;
+        }
+    }
+    return out;
+}
+
 bool is_insufficient_funds_reject(int error_id, std::string_view error_msg) noexcept {
     // ADR 0080 决策 3 toast 白名单: CTP 错误码 31 (INSUFFICIENT_MONEY) 或原因文本命中。
     // 交易所拒单可能不复用 CTP 码、只给文本, 因此两条判据是「或」不是「且」。

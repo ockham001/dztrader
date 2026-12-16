@@ -18,12 +18,14 @@ import {
  * 口径与 loginErrors 一致：`code` 是唯一分支依据，`error`（英文人类可读消息）不回显。
  * 这里固定三件事：全部预检码有映射、码间文案互不重复、未知码/无码回落且绝不回显 snake_case。
  */
-describe('tdAccountErrors（契约 rest §2.9.7 预检 code 全集）', () => {
+describe('tdAccountErrors（契约 rest §2.9.7/§2.9.18 预检 code 全集）', () => {
   it('全部预检码有中文文案，且文案互不相同', () => {
     const codes = [
       'admin_required', 'invalid_gateway', 'gateway_not_running',
       'invalid_account_id', 'invalid_account_name',
       'account_exists', 'account_name_exists', 'account_not_found',
+      // 账户在线守卫（契约 rest §2.9.11–§2.9.13/§2.9.18；#931 改密端点复用）
+      'account_offline',
     ] as const
     const texts = codes.map(code => TD_ACCOUNT_ERROR_TEXT[code])
     for (const [index, text] of texts.entries()) {
@@ -40,6 +42,7 @@ describe('tdAccountErrors（契约 rest §2.9.7 预检 code 全集）', () => {
     expect(tdAccountErrorText('gateway_not_running')).toContain('未运行')
     expect(tdAccountErrorText('invalid_gateway')).toContain('交易接口')
     expect(tdAccountErrorText('admin_required')).toContain('管理员')
+    expect(tdAccountErrorText('account_offline')).toContain('未就绪')
   })
 
   it('account_name 两码文案指向「名称」而不是「ID」（用户才知道该改哪个字段，#470 AC5）', () => {

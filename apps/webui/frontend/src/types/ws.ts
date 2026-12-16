@@ -6,7 +6,7 @@ import type {
   MdRtnConfigPayload, MdRtnStatusPayload, ShmConfigView, LogLine,
   SysmonSnapshotPayload, SysmonConfigPayload,
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
-  TdConfigPayload, TdStatusPayload,
+  TdConfigPayload, TdStatusPayload, TdPasswordUpdateRsp,
 } from './generated'
 
 // 服务端 → 客户端每类消息的 data 载荷类型（判别联合核心）
@@ -50,6 +50,9 @@ export interface WsDataByType {
   // 二者与 md_rtn_config / md_rtn_status 同型，不进 td_recent 补发环。
   td_rtn_config: TdConfigPayload
   td_rtn_status: TdStatusPayload
+  // 契约 webui-ws §2.2/§5 第 21 条 / 契约 td-account-ops：改密响应（单次定音帧，帧转发非镜像域；
+  // 不进 snapshot / td_recent，按 account_id + request_id 归属调用方）
+  td_password_update_rsp: TdPasswordUpdateRsp
   // 契约 webui-ws §2.4 控制消息 ACK（payload 键）
   md_connect_ack: { source: string; ok: boolean }
   md_disconnect_ack: { source: string; ok: boolean }

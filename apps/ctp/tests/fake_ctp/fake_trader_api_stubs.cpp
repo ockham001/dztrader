@@ -25,13 +25,6 @@ int FakeTraderApi::SubmitWechatUserSystemInfo(CThostFtdcWechatUserSystemInfoFiel
 
 int FakeTraderApi::ReqUserLogout(CThostFtdcUserLogoutField*, int) { return 0; }
 
-int FakeTraderApi::ReqUserPasswordUpdate(CThostFtdcUserPasswordUpdateField*, int) { return 0; }
-
-int FakeTraderApi::ReqTradingAccountPasswordUpdate(CThostFtdcTradingAccountPasswordUpdateField*,
-                                                   int) {
-    return 0;
-}
-
 int FakeTraderApi::ReqUserAuthMethod(CThostFtdcReqUserAuthMethodField*, int) { return 0; }
 
 int FakeTraderApi::ReqGenUserCaptcha(CThostFtdcReqGenUserCaptchaField*, int) { return 0; }

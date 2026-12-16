@@ -238,6 +238,14 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &cancel_return_codes;
             scalar = &cancel_return_code;
             break;
+        case FakeRequestKind::kUserPasswordUpdate:
+            queue = &user_password_update_return_codes;
+            scalar = &user_password_update_return_code;
+            break;
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            queue = &trading_account_password_update_return_codes;
+            scalar = &trading_account_password_update_return_code;
+            break;
     }
     if (queue != nullptr && !queue->empty()) {
         const int code = queue->front();
@@ -310,7 +318,9 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                 case FakeRequestKind::kQryInvestorPosition:
                 case FakeRequestKind::kQryTradingAccount:
                 case FakeRequestKind::kQrySettlementInfo:
-                    // 防御性回落：kErrRtn 只对报单录入/撤单有异步错误回报语义，其它 7 类
+                case FakeRequestKind::kUserPasswordUpdate:
+                case FakeRequestKind::kTradingAccountPasswordUpdate:
+                    // 防御性回落：kErrRtn 只对报单录入/撤单有异步错误回报语义，其它 9 类
                     // 按 kReject 路径处理。
                     push_callback(reject_callback(kind, request_id, step), due);
                     return;
@@ -535,6 +545,35 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
             // 报单录入 / 撤单受理成功无同步应答回调；成交与委托流回报由交易所异步推送，
             // 测试用 inject_rtn_order / inject_rtn_trade 或 inject_callback 注入。
             return callbacks;
+        case FakeRequestKind::kUserPasswordUpdate: {
+            // #931：happy path 回显请求字段 + 成功 rsp_info + nRequestID + is_last=true。
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspUserPasswordUpdate;
+            callback.request_id = request_id;
+            callback.is_last = true;
+            callback.rsp_info = ok_info();
+            CThostFtdcUserPasswordUpdateField field{};
+            if (!user_password_update_requests.empty()) {
+                field = user_password_update_requests.back().field;
+            }
+            callback.user_password_update = field;
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
+        case FakeRequestKind::kTradingAccountPasswordUpdate: {
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspTradingAccountPasswordUpdate;
+            callback.request_id = request_id;
+            callback.is_last = true;
+            callback.rsp_info = ok_info();
+            CThostFtdcTradingAccountPasswordUpdateField field{};
+            if (!trading_account_password_update_requests.empty()) {
+                field = trading_account_password_update_requests.back().field;
+            }
+            callback.trading_account_password_update = field;
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
     }
     return callbacks;
 }
@@ -580,6 +619,12 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
             callback.input_order_action = cancel_requests.empty()
                                               ? CThostFtdcInputOrderActionField{}
                                               : cancel_requests.back().field;
+            break;
+        case FakeRequestKind::kUserPasswordUpdate:
+            callback.kind = FakeCallbackKind::kRspUserPasswordUpdate;
+            break;
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            callback.kind = FakeCallbackKind::kRspTradingAccountPasswordUpdate;
             break;
     }
     return callback;
@@ -629,6 +674,8 @@ void FakeCtpBackend::reset() {
     settlement_confirm_requests.clear();
     settlement_info_query_requests.clear();
     trading_account_query_requests.clear();
+    user_password_update_requests.clear();
+    trading_account_password_update_requests.clear();
 
     cancel_return_code = 0;
     cancel_return_codes.clear();
@@ -649,6 +696,10 @@ void FakeCtpBackend::reset() {
     settlement_info_query_throw = false;
     trading_account_query_return_code = 0;
     trading_account_query_return_codes.clear();
+    user_password_update_return_code = 0;
+    user_password_update_return_codes.clear();
+    trading_account_password_update_return_code = 0;
+    trading_account_password_update_return_codes.clear();
 
     init_called = false;
     released = false;

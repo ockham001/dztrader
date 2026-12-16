@@ -50,11 +50,17 @@ constexpr std::int64_t kDefaultReplyDelayMs = FakeCtpBackend::kDefaultReplyDelay
 
 const std::vector<FakeRequestKind>& all_request_kinds() {
     static const std::vector<FakeRequestKind> kinds = {
-        FakeRequestKind::kAuthenticate,        FakeRequestKind::kUserLogin,
-        FakeRequestKind::kSettlementConfirm,   FakeRequestKind::kQryInstrument,
-        FakeRequestKind::kQryInvestorPosition, FakeRequestKind::kQryTradingAccount,
-        FakeRequestKind::kQrySettlementInfo,   FakeRequestKind::kOrderInsert,
+        FakeRequestKind::kAuthenticate,
+        FakeRequestKind::kUserLogin,
+        FakeRequestKind::kSettlementConfirm,
+        FakeRequestKind::kQryInstrument,
+        FakeRequestKind::kQryInvestorPosition,
+        FakeRequestKind::kQryTradingAccount,
+        FakeRequestKind::kQrySettlementInfo,
+        FakeRequestKind::kOrderInsert,
         FakeRequestKind::kOrderAction,
+        FakeRequestKind::kUserPasswordUpdate,
+        FakeRequestKind::kTradingAccountPasswordUpdate,
     };
     return kinds;
 }
@@ -91,6 +97,12 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
             return {&backend.order_insert_return_code, &backend.order_insert_return_codes};
         case FakeRequestKind::kOrderAction:
             return {&backend.cancel_return_code, &backend.cancel_return_codes};
+        case FakeRequestKind::kUserPasswordUpdate:
+            return {&backend.user_password_update_return_code,
+                    &backend.user_password_update_return_codes};
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            return {&backend.trading_account_password_update_return_code,
+                    &backend.trading_account_password_update_return_codes};
     }
     return {};
 }
@@ -115,6 +127,10 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspOrderInsert;
         case FakeRequestKind::kOrderAction:
             return FakeCallbackKind::kRspOrderAction;
+        case FakeRequestKind::kUserPasswordUpdate:
+            return FakeCallbackKind::kRspUserPasswordUpdate;
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            return FakeCallbackKind::kRspTradingAccountPasswordUpdate;
     }
     return FakeCallbackKind::kRspError;
 }
@@ -206,6 +222,23 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             field.VolumeChange = 2;
             return api.ReqOrderAction(&field, request_id);
         }
+        case FakeRequestKind::kUserPasswordUpdate: {
+            CThostFtdcUserPasswordUpdateField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.UserID, "acc1");
+            std::strcpy(field.OldPassword, "old-secret");
+            std::strcpy(field.NewPassword, "new-secret");
+            return api.ReqUserPasswordUpdate(&field, request_id);
+        }
+        case FakeRequestKind::kTradingAccountPasswordUpdate: {
+            CThostFtdcTradingAccountPasswordUpdateField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.AccountID, "acc1");
+            std::strcpy(field.OldPassword, "old-secret");
+            std::strcpy(field.NewPassword, "new-secret");
+            std::strcpy(field.CurrencyID, "CNY");
+            return api.ReqTradingAccountPasswordUpdate(&field, request_id);
+        }
     }
     return -999;
 }
@@ -230,6 +263,10 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqOrderInsert(nullptr, request_id);
         case FakeRequestKind::kOrderAction:
             return api.ReqOrderAction(nullptr, request_id);
+        case FakeRequestKind::kUserPasswordUpdate:
+            return api.ReqUserPasswordUpdate(nullptr, request_id);
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            return api.ReqTradingAccountPasswordUpdate(nullptr, request_id);
     }
     return -999;
 }
@@ -254,6 +291,10 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.order_insert_requests.size();
         case FakeRequestKind::kOrderAction:
             return backend.cancel_requests.size();
+        case FakeRequestKind::kUserPasswordUpdate:
+            return backend.user_password_update_requests.size();
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            return backend.trading_account_password_update_requests.size();
     }
     return 0u;
 }
@@ -278,6 +319,10 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.order_insert_requests.back().clock_ms;
         case FakeRequestKind::kOrderAction:
             return backend.cancel_requests.back().clock_ms;
+        case FakeRequestKind::kUserPasswordUpdate:
+            return backend.user_password_update_requests.back().clock_ms;
+        case FakeRequestKind::kTradingAccountPasswordUpdate:
+            return backend.trading_account_password_update_requests.back().clock_ms;
     }
     return -1;
 }
@@ -599,6 +644,41 @@ TEST(FakeCtpLibTest, FakeApiRecordsHandshakeAndQueriesWithReturnCodes) {
     EXPECT_EQ(api.ReqQryTradingAccount(nullptr, 52), -6);
     EXPECT_EQ(backend.trading_account_query_requests.size(), 1u);
 
+    // #931：改密请求记录与返回码配置（空指针不记录）。
+    CThostFtdcUserPasswordUpdateField user_password{};
+    std::strcpy(user_password.BrokerID, "9999");
+    std::strcpy(user_password.UserID, "acc1");
+    std::strcpy(user_password.OldPassword, "old-pw");
+    std::strcpy(user_password.NewPassword, "new-pw");
+    backend.user_password_update_return_code = -7;
+    EXPECT_EQ(api.ReqUserPasswordUpdate(&user_password, 61), -7);
+    ASSERT_EQ(backend.user_password_update_requests.size(), 1u);
+    EXPECT_EQ(backend.user_password_update_requests[0].request_id, 61);
+    EXPECT_STREQ(backend.user_password_update_requests[0].field.BrokerID, "9999");
+    EXPECT_STREQ(backend.user_password_update_requests[0].field.UserID, "acc1");
+    EXPECT_STREQ(backend.user_password_update_requests[0].field.OldPassword, "old-pw");
+    EXPECT_STREQ(backend.user_password_update_requests[0].field.NewPassword, "new-pw");
+    EXPECT_EQ(api.ReqUserPasswordUpdate(nullptr, 62), -7);
+    EXPECT_EQ(backend.user_password_update_requests.size(), 1u);
+
+    CThostFtdcTradingAccountPasswordUpdateField trading_password{};
+    std::strcpy(trading_password.BrokerID, "9999");
+    std::strcpy(trading_password.AccountID, "acc1");
+    std::strcpy(trading_password.OldPassword, "old-pw");
+    std::strcpy(trading_password.NewPassword, "new-pw");
+    std::strcpy(trading_password.CurrencyID, "CNY");
+    backend.trading_account_password_update_return_code = -8;
+    EXPECT_EQ(api.ReqTradingAccountPasswordUpdate(&trading_password, 71), -8);
+    ASSERT_EQ(backend.trading_account_password_update_requests.size(), 1u);
+    EXPECT_EQ(backend.trading_account_password_update_requests[0].request_id, 71);
+    EXPECT_STREQ(backend.trading_account_password_update_requests[0].field.BrokerID, "9999");
+    EXPECT_STREQ(backend.trading_account_password_update_requests[0].field.AccountID, "acc1");
+    EXPECT_STREQ(backend.trading_account_password_update_requests[0].field.OldPassword, "old-pw");
+    EXPECT_STREQ(backend.trading_account_password_update_requests[0].field.NewPassword, "new-pw");
+    EXPECT_STREQ(backend.trading_account_password_update_requests[0].field.CurrencyID, "CNY");
+    EXPECT_EQ(api.ReqTradingAccountPasswordUpdate(nullptr, 72), -8);
+    EXPECT_EQ(backend.trading_account_password_update_requests.size(), 1u);
+
     // reset() 一并清空新增的请求记录、返回码配置与异常开关。
     backend.reset();
     EXPECT_TRUE(backend.authenticate_requests.empty());
@@ -612,6 +692,12 @@ TEST(FakeCtpLibTest, FakeApiRecordsHandshakeAndQueriesWithReturnCodes) {
     EXPECT_FALSE(backend.settlement_info_query_throw);
     EXPECT_TRUE(backend.trading_account_query_requests.empty());
     EXPECT_EQ(backend.trading_account_query_return_code, 0);
+    EXPECT_TRUE(backend.user_password_update_requests.empty());
+    EXPECT_EQ(backend.user_password_update_return_code, 0);
+    EXPECT_TRUE(backend.user_password_update_return_codes.empty());
+    EXPECT_TRUE(backend.trading_account_password_update_requests.empty());
+    EXPECT_EQ(backend.trading_account_password_update_return_code, 0);
+    EXPECT_TRUE(backend.trading_account_password_update_return_codes.empty());
 }
 
 TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
@@ -621,7 +707,7 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
     backend.set_clock([&now] { return now; });
 
     const std::vector<FakeRequestKind>& kinds = all_request_kinds();
-    ASSERT_EQ(kinds.size(), 9u);
+    ASSERT_EQ(kinds.size(), 11u);
 
     for (std::size_t i = 0; i < kinds.size(); ++i) {
         const FakeRequestKind kind = kinds[i];
@@ -731,6 +817,21 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
             case FakeRequestKind::kOrderInsert:
             case FakeRequestKind::kOrderAction:
                 ADD_FAILURE() << "order request happy path must not enqueue callbacks";
+                break;
+            case FakeRequestKind::kUserPasswordUpdate:
+                ASSERT_TRUE(callback.user_password_update.has_value());
+                EXPECT_STREQ(callback.user_password_update->BrokerID, "9999");
+                EXPECT_STREQ(callback.user_password_update->UserID, "acc1");
+                EXPECT_STREQ(callback.user_password_update->OldPassword, "old-secret");
+                EXPECT_STREQ(callback.user_password_update->NewPassword, "new-secret");
+                break;
+            case FakeRequestKind::kTradingAccountPasswordUpdate:
+                ASSERT_TRUE(callback.trading_account_password_update.has_value());
+                EXPECT_STREQ(callback.trading_account_password_update->BrokerID, "9999");
+                EXPECT_STREQ(callback.trading_account_password_update->AccountID, "acc1");
+                EXPECT_STREQ(callback.trading_account_password_update->OldPassword, "old-secret");
+                EXPECT_STREQ(callback.trading_account_password_update->NewPassword, "new-secret");
+                EXPECT_STREQ(callback.trading_account_password_update->CurrencyID, "CNY");
                 break;
         }
 
@@ -1153,6 +1254,8 @@ TEST(FakeCtpLibTest, PushStepRejectProducesErrorCallbackWithoutDataRows) {
         EXPECT_FALSE(callback.order_action.has_value());
         EXPECT_FALSE(callback.rtn_order.has_value());
         EXPECT_FALSE(callback.rtn_trade.has_value());
+        EXPECT_FALSE(callback.user_password_update.has_value());
+        EXPECT_FALSE(callback.trading_account_password_update.has_value());
         if (kind == FakeRequestKind::kOrderInsert) {
             ASSERT_TRUE(callback.input_order.has_value());
             EXPECT_STREQ(callback.input_order->InstrumentID, "IF2506");
@@ -1846,6 +1949,8 @@ TEST(FakeCtpLibTest, ResetClearsNewStateRestoresDefaultsAndKeepsClock) {
     EXPECT_TRUE(backend.settlement_confirm_requests.empty());
     EXPECT_TRUE(backend.settlement_info_query_requests.empty());
     EXPECT_TRUE(backend.trading_account_query_requests.empty());
+    EXPECT_TRUE(backend.user_password_update_requests.empty());
+    EXPECT_TRUE(backend.trading_account_password_update_requests.empty());
 
     // 返回码标量与 FIFO 队列清空、异常开关复位。
     for (const FakeRequestKind kind : kinds) {
@@ -2224,7 +2329,7 @@ TEST(FakeCtpLibTest, ErrRtnFallsBackToRejectForNonOrderKindsAndOrderKindsHonorCo
     std::int64_t now = 100;
     backend.set_clock([&now] { return now; });
 
-    // 对其它 7 类：kErrRtn 防御性回落为 kReject 路径（kRspQryInstrument + rsp_info）。
+    // 对其它 9 类：kErrRtn 防御性回落为 kReject 路径（kRspQryInstrument / 改密 OnRsp + rsp_info）。
     backend.push_step(FakeRequestKind::kQryInstrument, FakeStep::err_rtn(42, "err_rtn fallback"));
     ASSERT_EQ(send_request(api, FakeRequestKind::kQryInstrument, 51), 0);
     auto callbacks = deliver_due_callbacks(backend);
@@ -2236,6 +2341,24 @@ TEST(FakeCtpLibTest, ErrRtnFallsBackToRejectForNonOrderKindsAndOrderKindsHonorCo
     EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 42);
     EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "err_rtn fallback");
     EXPECT_FALSE(callbacks[0].instrument.has_value());
+
+    // #931：改密两类同样按 kReject 路径回落（生成对应 OnRsp* + rsp_info），无回显字段。
+    for (const FakeRequestKind kind :
+         {FakeRequestKind::kUserPasswordUpdate, FakeRequestKind::kTradingAccountPasswordUpdate}) {
+        now += 100;
+        backend.push_step(kind, FakeStep::err_rtn(43, "err_rtn fallback password"));
+        ASSERT_EQ(send_request(api, kind, 55), 0);
+        callbacks = deliver_due_callbacks(backend);
+        ASSERT_EQ(callbacks.size(), 1u);
+        EXPECT_EQ(callbacks[0].kind, expected_rsp_kind(kind));
+        EXPECT_EQ(callbacks[0].request_id, 55);
+        EXPECT_TRUE(callbacks[0].is_last);
+        ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+        EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 43);
+        EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "err_rtn fallback password");
+        EXPECT_FALSE(callbacks[0].user_password_update.has_value());
+        EXPECT_FALSE(callbacks[0].trading_account_password_update.has_value());
+    }
 
     // kRspError：报单/撤单同样生成 OnRspError。
     for (const FakeRequestKind kind :

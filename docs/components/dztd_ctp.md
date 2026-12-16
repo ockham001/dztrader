@@ -65,6 +65,16 @@
 - 本进程不发起柜台登出请求：用户的「登出」（任意非未登录状态可发）即彻底释放 CTP SDK API（直接断开），回 Idle；不存在"已登出、连接保留"的稳定状态（契约 td-connection）。
 - 例外：若收到服务器主动登出的回调，状态已偏离预期，属异常情况，非本进程主动为之。此时保留前置连接，由自动调度重新登录恢复，并记录错误日志、上报告警，供排查。
 
+### 账户改密（#931 / ADR 0086）
+
+- **入口与帧**：dzweb `POST /api/td/accounts/{account_id}/password` 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`（JSON ext 帧、无 `instance_id`、按 payload `account_id` 路由；契约 td-account-ops）；td 结果写 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP`，dzweb 转发 WS `td_password_update_rsp`。仅改密两帧在 #931 接线；出入金三帧仍未接线。
+- **请求校验**（`parse_td_password_update_req`，`td_api_pure`）：显式校验 `account_id` 非空且 ≤ 12 字节、`password_type` ∈ {`"U"`,`"A"`}、旧/新密码非空且各 ≤ 40 字节（CTP `PasswordType[41]`，不静默截断）、`request_id` 为 JSON 整数且 1..INT32_MAX、`"A"` 时 `currency_id` 非空且 ≤ 3 字节（`"U"` 时忽略）；未知字段忽略。解析失败或账户不在本进程配置：只记日志丢弃（不写帧、不通知）。已配置但无会话 / 会话未 Ready / CTP 同步返回非 0：写失败 RSP（`error_id=1`、可读中文 `error_msg`）并发失败 `NOTIFY_UI`。
+- **CTP 调用与在途映射**：Ready 会话分配 `ctp_request_id = ++request_id_`，在会话在途表登记 `ctp_request_id → {平台 request_id, password_type, new_password, generation}`；`U` 调 `ReqUserPasswordUpdate`（`BrokerID`/`UserID=account_id_`/`OldPassword`/`NewPassword`），`A` 调 `ReqTradingAccountPasswordUpdate`（`BrokerID`/`AccountID=account_id_`/`OldPassword`/`NewPassword`/`CurrencyID`）。`OnRspUserPasswordUpdate` / `OnRspTradingAccountPasswordUpdate`（以及命中在途改密请求的 `OnRspError`）按 CTP `nRequestID` 查表回填平台 `request_id` 并清理项；成功 `error_id=0`、`error_msg=""`，失败 `error_id` 取 CTP `ErrorID`（或本地 1）、`error_msg` 转 UTF-8；未命中在途表（迟到/重复/非本会话）只记 WARN 丢弃，不写 RSP/不通知/不改状态。断线/重连生命周期清空在途表；带 `generation` 的项在响应对不上当前代际时同样按未命中处理。
+- **U 成功同步（`TdApi::sync_account_password`）**：先 `password_ = new_password`（后续同会话断线重连与同进程内登出的重登 `ReqUserLogin` 用新密码）；再以候选配置（仅改该账户 `ext.password`）→ `validate` → `TdConfig::save` 原子落盘 → `config_ = 候选`；**不经过外部 `UpdateAccount` 的 Idle 状态保护、不调用配置上报、不广播 `RTN_TD_CONFIG`**。落盘失败：保留会话内存与进程内 `config_` 新密码、磁盘保持旧值、发 `NOTIFY_UI` ERROR（`account_id`、`popup=false`）「交易账户 {展示名} 登录密码已修改但本地配置未保存，请手工更新配置再重启」，改密结果仍为成功。`A` 成功不改会话/配置/不写文件。
+- **结果与通知**：每次命中在途表的改密结果（成功/失败）写一条 RSP 并发一条 `NOTIFY_UI`（`account_id`、`popup=false`，进消息中心，不新增 toast 白名单）；文案含账户展示名与结果/原因（`error_msg` 优先，空则 `错误码 N`），不含任何密码。仅按 `request_id` 关联，`request_id=0` 不清前端 pending。
+- **安全与已知边界**：密码只经 SHM 帧明文传输，不进日志/RSP/通知/WS；会话日志只记 `account_id`/`password_type`/`request_id`/`error_id`/`ret`。改密成功响应到达前柜台断开时，重连仍用旧密码并停在既有登录失败态（ADR 0086 决策 5）；真实柜台改密/断线行为保留为 #930 的 `⏳` 真机验证项。
+- **测试接缝**：`td_api_pure_test` 覆盖请求校验表；`td_api_assembly_test`（真实 `TdApi` + 假 CTP 库）覆盖 U/A 成功与拒绝、`nRequestID` 回填和多请求关联、`OnRspError`、本地发送失败/未就绪、配置落盘失败（保留内存、磁盘旧值、错误通知、不广播 `RTN_TD_CONFIG`）、断线重连与同进程重登用新密码、未命中在途表丢弃；`FakeCtpBackend` 新增两类请求记录/返回码队列与两类 `OnRsp` 回调（仅测试端，不改生产接口）。
+
 ### 登录日装载（重放基准）
 
 登录成功（含盘中重连、删户重加、盘中换柜台）后、处理首条重放回报之前，从交易库装载**当前交易日**作为重放基准（`apps/ctp/td/td_day_load.{h,cpp}`；ADR 0045 决策 5；《帧契约：TD 数据同步》§3）：

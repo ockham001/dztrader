@@ -16,7 +16,7 @@ import type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 } from './generated'
@@ -32,7 +32,7 @@ export type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 }
@@ -227,6 +227,31 @@ export interface TdUpdateAccountBody {
 /** 写端点成功响应（契约 rest §2.9.7）：仅表示已写入事件通道，**不代表业务已生效** */
 export interface TdWriteOkResponse {
   ok: boolean
+}
+
+/**
+ * `POST /api/td/accounts/{account_id}/password` 请求体（契约 rest §2.9.18 / 契约 td-account-ops）：
+ * - `password_type='U'` 修改交易登录密码，成功后当前会话保持在线、下次登录/断线重连使用新密码；
+ * - `password_type='A'` 修改资金密码，必须带 `currency_id`（默认 CNY 由表单传入），不影响登录会话；
+ * - **不套用** WebUI 用户口令的 12 位最小长度策略（契约 rest §2.9.18 只要求非空且 ≤ 40 字节）。
+ */
+export interface TdChangeAccountPasswordBody {
+  password_type: TdPasswordType
+  old_password: string
+  new_password: string
+  /** `password_type='A'` 时必填（非空且 ≤ 3 字节）；`'U'` 时不发送（服务端忽略） */
+  currency_id?: string
+}
+
+/**
+ * `POST /api/td/accounts/{account_id}/password` 成功响应（契约 rest §2.9.18）：
+ * `200 {ok:true, request_id}` 只表示已写入事件通道，不代表柜台已受理；结果经 WS
+ * `td_password_update_rsp`（同 `account_id` + 同 `request_id`）异步到达（契约 webui-ws §5 第 21 条）。
+ */
+export interface TdChangeAccountPasswordResponse {
+  ok: boolean
+  /** dzweb 进程内唯一正整数；前端据此把随后到达的改密结果关联到本次请求 */
+  request_id: number
 }
 
 /**

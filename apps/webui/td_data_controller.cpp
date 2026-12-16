@@ -14,6 +14,7 @@
 #include <dztrader/core/core_struct.h>
 #include <dztrader/core/string_util.h>
 #include <dztrader/data_type.h>
+#include <dztrader/platform/td_account_ops.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 #include <sqlite3.h>
@@ -167,6 +168,64 @@ std::optional<DzOrderId> parse_order_id_path(std::string_view text) {
         return std::nullopt;
     }
     return value;
+}
+
+/// 契约 rest §2.9.18 请求体的解析结果：字段校验通过后的改密参数。
+/// 敏感字段（old_password / new_password）只存在于本结构体与待写帧中，不进日志/响应。
+struct TdPasswordUpdateInput {
+    std::string account_id;     ///< 路径参数（body 中的同名字段忽略）
+    std::string password_type;  ///< "U"=登录密码，"A"=资金密码
+    std::string old_password;   ///< 敏感
+    std::string new_password;   ///< 敏感
+    std::string currency_id;    ///< "A" 必填；"U" 恒为空串
+};
+
+/// 契约 rest §2.9.18 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
+/// 容量按 CTP 定长字段：密码非空且 ≤ 40 字节（`TThostFtdcPasswordType[41]`）、币种非空且
+/// ≤ 3 字节（`TThostFtdcCurrencyIDType[4]`）；超长一律拒绝，不静默截断。
+/// `currency_id` 仅在 `password_type="A"` 时校验并写入（必填 string 非空且 ≤ 3 字节）；
+/// `"U"` 时一律忽略（不校验类型/长度，帧内 `currency_id` 恒为空串）。
+/// `account_id` 以路径参数为准（body 中的同名字段忽略）；未知字段忽略。
+std::optional<TdPasswordUpdateInput> parse_password_update_body(const nlohmann::json& body,
+                                                                const std::string& account_id) {
+    if (!body.is_object()) {
+        return std::nullopt;
+    }
+    TdPasswordUpdateInput input;
+    input.account_id = account_id;
+
+    const auto type_it = body.find("password_type");
+    if (type_it == body.end() || !type_it->is_string()) {
+        return std::nullopt;
+    }
+    input.password_type = type_it->get<std::string>();
+    if (input.password_type != "U" && input.password_type != "A") {
+        return std::nullopt;
+    }
+
+    // CTP `TThostFtdcPasswordType[41]` → 非空且 ≤ 40 字节。注意不套用 WebUI 用户口令的
+    // 12 位最小长度策略（契约 rest §2.9.18 明确不适用）。
+    constexpr size_t kPasswordMaxBytes = 40;
+    const auto old_password = read_bounded_string(body, "old_password", kPasswordMaxBytes);
+    const auto new_password = read_bounded_string(body, "new_password", kPasswordMaxBytes);
+    if (!old_password.has_value() || !new_password.has_value()) {
+        return std::nullopt;
+    }
+    input.old_password = *old_password;
+    input.new_password = *new_password;
+
+    if (input.password_type == "A") {
+        // CTP `TThostFtdcCurrencyIDType[4]` → 非空且 ≤ 3 字节（资金密码改密必须传币种）。
+        constexpr size_t kCurrencyMaxBytes = 3;
+        const auto currency_id = read_bounded_string(body, "currency_id", kCurrencyMaxBytes);
+        if (!currency_id.has_value()) {
+            return std::nullopt;
+        }
+        input.currency_id = *currency_id;
+    } else {
+        input.currency_id.clear();
+    }
+    return input;
 }
 
 // ===== 结算单归档端点（#739）：只读 `settlement_statements` 的实现 =====
@@ -929,6 +988,69 @@ void TdCtrl::batch_cancel(const drogon::HttpRequestPtr& req,
     }
     SPDLOG_INFO("td batch cancel dispatched | account={} instrument={} request_id={}", *account_id,
                 instrument_id, request_id);
+}
+
+// 契约 rest §2.9.18：交易账户改密（写端点，fire-and-forget，仅 admin）。
+void TdCtrl::change_password(const drogon::HttpRequestPtr& req,
+                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                             const std::string& account_id) {
+    // 预检 1：admin（契约 rest §2.9.18；仅管理员）。code 用契约登记的 admin_required。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 预检 2：请求体形状与字段校验（契约 rest §2.9.18 字段表）。不合法 → 400 不带 code：
+    // 这是「请求无法解释」，不是业务预检拒绝。错误文案不回显字段值/密码。
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    const auto input = parse_password_update_body(body, account_id);
+    if (!input.has_value()) {
+        SPDLOG_WARN("td change password rejected: bad request body");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
+        SPDLOG_ERROR("td change password rejected: td domain not wired | account={}",
+                     input->account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 4：账户在线守卫（与其余交易写端点**同一实现** + 同一套错误映射）。
+    // 暂停交易（trading_paused）不阻止改密：守卫只看注册表/网关 Running/账户 Ready/写通道。
+    if (auto err = check_account_online(input->account_id, "td change password rejected");
+        err != nullptr) {
+        callback(err);
+        return;
+    }
+    // 预检 5：分配正整数 request_id（dzweb 侧唯一分配点）并写帧。request_id 只关联本次
+    // 请求-响应，不做全局持久化；写帧失败时不回收（空洞无害）。
+    const int32_t request_id = domain_->allocate_request_id();
+    platform::DzPasswordUpdateReq password_req;
+    password_req.account_id = input->account_id;
+    password_req.password_type = input->password_type;
+    password_req.old_password = input->old_password;
+    password_req.new_password = input->new_password;
+    password_req.currency_id = input->currency_id;
+    password_req.request_id = request_id;
+    if (!shm_writer_->write_td_password_update_req(password_req)) {
+        // 写帧失败 → 503（不带 code）。日志只记非敏感字段，绝不记密码值或整 payload。
+        SPDLOG_ERROR(
+            "td change password dispatch failed | account={} password_type={} request_id={}",
+            input->account_id, input->password_type, request_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    // 日志只记 account_id / password_type / request_id（契约安全约束：密码值永不落日志）。
+    SPDLOG_INFO("td change password dispatched | account={} password_type={} request_id={}",
+                input->account_id, input->password_type, request_id);
+    callback(
+        json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"request_id", request_id}}));
 }
 
 }  // namespace dztrader::webui

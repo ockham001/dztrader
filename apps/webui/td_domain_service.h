@@ -33,6 +33,7 @@
 #include "td_stats_query.h"
 #include "ws_broadcaster.h"
 
+#include <dztrader/platform/td_account_ops.h>
 #include <dztrader/platform/td_batch_cancel.h>
 #include <dztrader/struct.h>
 #include <nlohmann/json.hpp>
@@ -58,7 +59,8 @@ inline constexpr const char* kTdDataChangedScope = "td";
 class TdDomainService {
 public:
     /// @param router 帧路由（ctor 内 register_raw 注册 1002 ORDER_REPORT + 1003 TRADE_REPORT
-    ///        + 1004 POSITION_INFO + 1005 TRADING_ACCOUNT + 1012 ACCOUNT_STATUS）
+    ///        + 1004 POSITION_INFO + 1005 TRADING_ACCOUNT + 1012 ACCOUNT_STATUS；
+    ///        register_json 注册 1042 PASSWORD_UPDATE_RSP + 1045 BATCH_CANCEL_RSP）
     /// @param ws 广播薄接口（WsController 实现）
     /// @param notifier 数据变更通知薄接口（WsController 实现）
     TdDomainService(FrameRouter& router, WsBroadcaster& ws, DataChangeNotifier& notifier);
@@ -118,8 +120,26 @@ public:
     /// 返回引用而不是 shared_ptr：两者都由 `main` 装配且同生命周期，所有权在装配处。
     BatchCancelService& batch_cancel_service() noexcept { return batch_cancel_; }
 
+    /// 改密 RSP（`DZ_FRAME_TD_PASSWORD_UPDATE_RSP`，契约 td-account-ops / rest §2.9.18）：
+    /// 原样转发 WS `td_password_update_rsp`（payload = PasswordUpdateRsp 对象）。
+    /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot、不触发 `data_changed`、不碰在线
+    /// 集合与统计计数器，也**不做在线账户过滤**（账户离线时结果同样应送达发起改密的前端，
+    /// 由前端按 `request_id` 关联）。
+    void on_password_update_rsp(const dztrader::platform::DzPasswordUpdateRsp& rsp);
+
+    /// 分配改密等 fire-and-forget 写请求的 `request_id`（dzweb 侧唯一分配点）。
+    ///
+    /// 返回 1..INT32_MAX 的正整数：单调递增，到上界后回绕到 1（**跳过 0**）；用 `int64_t`
+    /// 计数避免有符号溢出 UB，不依赖时间/随机。**仅在 IO 线程调用**（与 REST 回调同线程，
+    /// 无锁）。
+    ///
+    /// 与 `BatchCancelService::allocate_request_id()` 互不干扰：两者服务于不同帧类型的
+    /// 请求-响应关联（`TD_PASSWORD_UPDATE_RSP` vs `TD_BATCH_CANCEL_RSP`），响应帧类型本身
+    /// 就区分了命名空间，跨帧类型不共享编号空间、不需要互相避让。
+    int32_t allocate_request_id();
+
 private:
-    /// 注册 1002 / 1003 / 1004 / 1005 / 1012（ctor 调用）。
+    /// 注册 1002 / 1003 / 1004 / 1005 / 1012 / 1042 / 1045（ctor 调用）。
     void register_handlers(FrameRouter& router);
 
     /// 该合约的价格小数位（契约 rest §2.9.6）：按 instrument_id 缓存 price_tick 查询结果；
@@ -156,6 +176,9 @@ private:
     /// 批量撤单在途表（`request_id → 回调`）。见 `batch_cancel_service.h` 的线程语义说明：
     /// 全部访问都在 IO 线程，无锁。
     BatchCancelService batch_cancel_;
+
+    /// 改密等写请求的 `request_id` 计数器（1..INT32_MAX 回绕；仅 IO 线程访问，无锁）。
+    int64_t next_request_id_ = 1;
 };
 
 }  // namespace dztrader::webui

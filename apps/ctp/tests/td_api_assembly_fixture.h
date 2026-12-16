@@ -33,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -50,6 +51,7 @@
 #include <dztrader/core/path.h>
 #include <dztrader/marketstore/market_db.h>
 #include <dztrader/platform/frame_codec.h>
+#include <dztrader/platform/td_account_ops.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/named_semaphore.h>
@@ -141,6 +143,9 @@ protected:
     bool write_disconnect_frame(const std::string& account_id = kAccountId);
     bool write_shutdown_frame();
     bool write_order_req(const DzOrderReq& req);
+    /// 写真实 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` JSON ext 帧（无 instance_id，契约
+    /// td-account-ops）。
+    bool write_password_update_req(const platform::DzPasswordUpdateReq& req);
 
     /// 把测试后端当前待交付回调全部按 CTP SPI 虚方法交给真实 `TdSpi`（按虚拟到期顺序）。
     /// 需在 `spi() != nullptr` 后调用；返回交付条数。
@@ -172,6 +177,29 @@ protected:
     /// 写真实 `TD_CONNECT` 帧并经真实 `TdSpi` 回调把默认 happy 登录链推进到 Ready。
     /// 成功时 `latest_td_state() == "Ready"`；失败（超时/状态异常）返回 false。
     bool connect_and_login_to_ready(std::chrono::milliseconds timeout = std::chrono::seconds(20));
+    /// 交付待泵回调直至 `latest_td_state() == "Ready"`（断线重连后重走登录链的等待循环；
+    /// 与 `connect_and_login_to_ready` 共用同一条有界条件等待口径）。
+    bool pump_callbacks_until_ready(std::chrono::milliseconds timeout = std::chrono::seconds(20));
+
+    /// 解析 `frames_` 中指定类型的无 instance_id JSON ext 帧（`ext_payload()`）。
+    [[nodiscard]] std::vector<nlohmann::json> ext_json_frames(DzFrameType type);
+    /// 全部 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> password_update_rsp_frames() {
+        return ext_json_frames(DZ_FRAME_TD_PASSWORD_UPDATE_RSP);
+    }
+    /// 全部 `DZ_FRAME_NOTIFY_UI` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> notify_ui_frames() {
+        return ext_json_frames(DZ_FRAME_NOTIFY_UI);
+    }
+    /// 读磁盘 `dztd_ctp.json` 中指定账户的 `td.accounts[].ext.password`（文件缺失/非法 → 空串）。
+    [[nodiscard]] std::string configured_password(const std::string& account_id = kAccountId);
+    /// 读磁盘 `dztd_ctp.json` 原始文本（断言「A 改密不改文件内容」用）。
+    [[nodiscard]] std::string config_file_raw();
+    /// 测试内可靠构造「配置落盘失败」（#931）：把 configs 目录改名并在原路径放普通文件，
+    /// 使 `cfg_path_` 无法写入；`restore_config_write()` / TearDown 恢复。
+    bool disable_config_write();
+    /// 恢复 `disable_config_write()` 改动的目录（幂等）。
+    void restore_config_write();
 
     /// 最新一条 `RTN_TD_STATUS`（按事件通道顺序）解析后的 JSON；无则 nullopt。
     std::optional<nlohmann::json> latest_td_status(const std::string& account_id = kAccountId);
@@ -218,6 +246,8 @@ protected:
     std::atomic<bool> shutdown_flag_{false};
     std::atomic<bool> run_exception_{false};
     std::vector<std::unique_ptr<std::byte[]>> frames_;
+    bool config_write_disabled_ = false;
+    std::filesystem::path configs_backup_path_;
 };
 
 // ============================================================================
@@ -388,6 +418,27 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
                 ptr = &field;
             }
             spi.OnRtnTrade(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRspUserPasswordUpdate: {
+            CThostFtdcUserPasswordUpdateField field{};
+            CThostFtdcUserPasswordUpdateField* ptr = nullptr;
+            if (callback.user_password_update.has_value()) {
+                field = *callback.user_password_update;
+                ptr = &field;
+            }
+            spi.OnRspUserPasswordUpdate(ptr, rsp_info_ptr, callback.request_id, callback.is_last);
+            return;
+        }
+        case FakeCallbackKind::kRspTradingAccountPasswordUpdate: {
+            CThostFtdcTradingAccountPasswordUpdateField field{};
+            CThostFtdcTradingAccountPasswordUpdateField* ptr = nullptr;
+            if (callback.trading_account_password_update.has_value()) {
+                field = *callback.trading_account_password_update;
+                ptr = &field;
+            }
+            spi.OnRspTradingAccountPasswordUpdate(ptr, rsp_info_ptr, callback.request_id,
+                                                  callback.is_last);
             return;
         }
     }
@@ -577,6 +628,7 @@ inline void TdApiAssemblyFixture::SetUp() {
 inline void TdApiAssemblyFixture::TearDown() {
     stop_run_thread();
     api_.reset();
+    restore_config_write();
     reset_factory_api_version();
     factory_backend().reset();
     observer_reader_.reset();
@@ -636,6 +688,15 @@ inline bool TdApiAssemblyFixture::write_order_req(const DzOrderReq& req) {
     return platform::write_struct(*writer_, DZ_FRAME_TD_ORDER_REQ, req);
 }
 
+inline bool TdApiAssemblyFixture::write_password_update_req(
+    const platform::DzPasswordUpdateReq& req) {
+    if (writer_ == nullptr) {
+        return false;
+    }
+    (void)writer_->refresh_subscribers();
+    return platform::write_ext_json(*writer_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req);
+}
+
 inline std::size_t TdApiAssemblyFixture::deliver_pending_callbacks() {
     CThostFtdcTraderSpi* spi_ptr = spi();
     if (spi_ptr == nullptr) {
@@ -679,7 +740,6 @@ inline std::string TdApiAssemblyFixture::latest_td_state(const std::string& acco
 }
 
 inline bool TdApiAssemblyFixture::connect_and_login_to_ready(std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
     if (!write_connect_frame()) {
         return false;
     }
@@ -692,6 +752,11 @@ inline bool TdApiAssemblyFixture::connect_and_login_to_ready(std::chrono::millis
         return false;
     }
     spi_ptr->OnFrontConnected();
+    return pump_callbacks_until_ready(timeout);
+}
+
+inline bool TdApiAssemblyFixture::pump_callbacks_until_ready(std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         drain_frames();
         if (latest_td_state() == "Ready") {
@@ -714,6 +779,103 @@ inline bool TdApiAssemblyFixture::connect_and_login_to_ready(std::chrono::millis
             observer_sem_->wait_for(slice);
         }
     }
+}
+
+inline std::vector<nlohmann::json> TdApiAssemblyFixture::ext_json_frames(DzFrameType type) {
+    drain_frames();
+    std::vector<nlohmann::json> out;
+    for (const auto& frame : frames_) {
+        const shm::FrameView view{frame.get()};
+        if (view.type() != type) {
+            continue;
+        }
+        const auto* data = view.ext_payload();
+        const auto size = view.ext_payload_size();
+        try {
+            out.push_back(nlohmann::json::parse(reinterpret_cast<const char*>(data),
+                                                reinterpret_cast<const char*>(data) + size));
+        } catch (...) {
+            // 非 JSON ext 帧不匹配本 helper 的用途；跳过不掩盖其它帧。
+        }
+    }
+    return out;
+}
+
+inline std::string TdApiAssemblyFixture::configured_password(const std::string& account_id) {
+    std::ifstream ifs(cfg_path_);
+    if (!ifs) {
+        return {};
+    }
+    try {
+        nlohmann::json full;
+        ifs >> full;
+        const auto td = full.find("td");
+        if (td == full.end() || !td->is_object()) {
+            return {};
+        }
+        const auto accounts = td->find("accounts");
+        if (accounts == td->end() || !accounts->is_array()) {
+            return {};
+        }
+        for (const auto& acct : *accounts) {
+            if (acct.value("account_id", std::string()) != account_id) {
+                continue;
+            }
+            const auto ext = acct.find("ext");
+            if (ext == acct.end() || !ext->is_object()) {
+                return {};
+            }
+            return ext->value("password", std::string());
+        }
+    } catch (...) {
+        return {};
+    }
+    return {};
+}
+
+inline std::string TdApiAssemblyFixture::config_file_raw() {
+    std::ifstream ifs(cfg_path_, std::ios::binary);
+    if (!ifs) {
+        return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+inline bool TdApiAssemblyFixture::disable_config_write() {
+    if (config_write_disabled_) {
+        return true;
+    }
+    const std::filesystem::path configs_dir = cfg_path_.parent_path();
+    const std::filesystem::path backup =
+        configs_dir.parent_path() / (configs_dir.filename().string() + ".disabled_bak");
+    std::error_code ec;
+    std::filesystem::rename(configs_dir, backup, ec);
+    if (ec) {
+        return false;
+    }
+    {
+        std::ofstream ofs(configs_dir, std::ios::binary | std::ios::trunc);
+        if (!ofs.good()) {
+            std::filesystem::rename(backup, configs_dir, ec);
+            return false;
+        }
+        ofs << "config dir disabled for #931 save-failure test\n";
+    }
+    configs_backup_path_ = backup;
+    config_write_disabled_ = true;
+    return true;
+}
+
+inline void TdApiAssemblyFixture::restore_config_write() {
+    if (!config_write_disabled_) {
+        return;
+    }
+    const std::filesystem::path configs_dir = cfg_path_.parent_path();
+    std::error_code ec;
+    std::filesystem::remove(configs_dir, ec);
+    std::filesystem::rename(configs_backup_path_, configs_dir, ec);
+    config_write_disabled_ = false;
+    configs_backup_path_.clear();
 }
 
 inline std::vector<DzAccountStatus> TdApiAssemblyFixture::account_status_frames() {

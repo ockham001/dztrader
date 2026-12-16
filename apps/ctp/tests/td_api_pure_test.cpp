@@ -952,6 +952,222 @@ TEST(ParseTdRefreshReqTest, RejectsNonIntegerRequestId) {
 }
 
 // ============================================================================
+// parse_td_password_update_req（契约 td-account-ops「修改密码」/ #931）
+// ============================================================================
+
+namespace {
+
+nlohmann::json make_password_update_json() {
+    return nlohmann::json{{"account_id", "acc1"},
+                          {"password_type", "U"},
+                          {"old_password", "old-secret"},
+                          {"new_password", "new-secret"},
+                          {"request_id", 7}};
+}
+
+std::string dump_password_update(const nlohmann::json& j) { return j.dump(); }
+
+}  // namespace
+
+TEST(ParseTdPasswordUpdateReqTest, ValidUserPasswordPayload) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    ASSERT_TRUE(parse_td_password_update_req(
+        R"({"account_id":"acc1","password_type":"U","old_password":"old","new_password":"new","request_id":42})",
+        &req, &error))
+        << error;
+    EXPECT_EQ(req.account_id, "acc1");
+    EXPECT_EQ(req.password_type, "U");
+    EXPECT_EQ(req.old_password, "old");
+    EXPECT_EQ(req.new_password, "new");
+    EXPECT_EQ(req.currency_id, "");
+    EXPECT_EQ(req.request_id, 42);
+}
+
+TEST(ParseTdPasswordUpdateReqTest, ValidTradingPasswordWithCurrency) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    ASSERT_TRUE(parse_td_password_update_req(
+        R"({"account_id":"acc1","password_type":"A","old_password":"old","new_password":"new","currency_id":"CNY","request_id":2147483647})",
+        &req, &error))
+        << error;
+    EXPECT_EQ(req.password_type, "A");
+    EXPECT_EQ(req.currency_id, "CNY");
+    EXPECT_EQ(req.request_id, 2147483647);
+}
+
+TEST(ParseTdPasswordUpdateReqTest, UserPasswordIgnoresCurrencyField) {
+    // 契约 td-account-ops：currency_id 在 U 时忽略（缺省 / 字符串 / 非字符串均不影响解析）。
+    for (const auto& currency : {nlohmann::json("USD"), nlohmann::json(""), nlohmann::json(123),
+                                 nlohmann::json(nullptr), nlohmann::json::object()}) {
+        auto j = make_password_update_json();
+        j["currency_id"] = currency;
+        TdPasswordUpdateReq req;
+        std::string error;
+        ASSERT_TRUE(parse_td_password_update_req(dump_password_update(j), &req, &error))
+            << "currency=" << currency.dump() << " error=" << error;
+        EXPECT_EQ(req.currency_id, "");
+    }
+}
+
+TEST(ParseTdPasswordUpdateReqTest, AccountIdBoundsAndTypes) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    // 12 字节接受（InvestorID[13] 上限），13 字节拒绝且不截断。
+    auto ok = make_password_update_json();
+    ok["account_id"] = "123456789012";
+    ASSERT_TRUE(parse_td_password_update_req(dump_password_update(ok), &req, &error)) << error;
+    EXPECT_EQ(req.account_id, "123456789012");
+
+    auto too_long = make_password_update_json();
+    too_long["account_id"] = "1234567890123";
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(too_long), &req, &error));
+    EXPECT_EQ(error, "invalid_account_id");
+
+    for (const auto& bad :
+         {nlohmann::json(""), nlohmann::json(123), nlohmann::json(nullptr), nlohmann::json(true)}) {
+        auto j = make_password_update_json();
+        j["account_id"] = bad;
+        EXPECT_FALSE(parse_td_password_update_req(dump_password_update(j), &req, &error));
+        EXPECT_EQ(error, "invalid_account_id");
+    }
+    auto missing = make_password_update_json();
+    missing.erase("account_id");
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_account_id");
+}
+
+TEST(ParseTdPasswordUpdateReqTest, PasswordTypeValidation) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    for (const auto& bad :
+         {nlohmann::json(""), nlohmann::json("X"), nlohmann::json("u"), nlohmann::json("a"),
+          nlohmann::json(1), nlohmann::json(nullptr), nlohmann::json(true)}) {
+        auto j = make_password_update_json();
+        j["password_type"] = bad;
+        EXPECT_FALSE(parse_td_password_update_req(dump_password_update(j), &req, &error));
+        EXPECT_EQ(error, "invalid_password_type");
+    }
+    auto missing = make_password_update_json();
+    missing.erase("password_type");
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_password_type");
+}
+
+TEST(ParseTdPasswordUpdateReqTest, OldAndNewPasswordLengthAndTypeRejection) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    // 40 字节接受（PasswordType[41] 上限），41 字节拒绝（不静默截断）。
+    const std::string max40(40, 'P');
+    auto ok = make_password_update_json();
+    ok["old_password"] = max40;
+    ok["new_password"] = max40;
+    ASSERT_TRUE(parse_td_password_update_req(dump_password_update(ok), &req, &error)) << error;
+    EXPECT_EQ(req.old_password, max40);
+    EXPECT_EQ(req.new_password, max40);
+
+    const std::string len41(41, 'Q');
+    auto long_old = make_password_update_json();
+    long_old["old_password"] = len41;
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(long_old), &req, &error));
+    EXPECT_EQ(error, "invalid_old_password");
+    EXPECT_EQ(error.find("QQQQ"), std::string::npos) << "error must not echo password value";
+
+    auto long_new = make_password_update_json();
+    long_new["new_password"] = len41;
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(long_new), &req, &error));
+    EXPECT_EQ(error, "invalid_new_password");
+    EXPECT_EQ(error.find("QQQQ"), std::string::npos) << "error must not echo password value";
+
+    for (const char* key : {"old_password", "new_password"}) {
+        const bool is_old = std::string_view(key) == "old_password";
+        const std::string expected = is_old ? "invalid_old_password" : "invalid_new_password";
+        for (const auto& bad : {nlohmann::json(""), nlohmann::json(123), nlohmann::json(nullptr),
+                                nlohmann::json(false)}) {
+            auto j = make_password_update_json();
+            j[key] = bad;
+            EXPECT_FALSE(parse_td_password_update_req(dump_password_update(j), &req, &error));
+            EXPECT_EQ(error, expected);
+        }
+        auto missing = make_password_update_json();
+        missing.erase(key);
+        EXPECT_FALSE(parse_td_password_update_req(dump_password_update(missing), &req, &error));
+        EXPECT_EQ(error, expected);
+    }
+}
+
+TEST(ParseTdPasswordUpdateReqTest, RequestIdMustBePositiveJsonInteger) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    for (const auto& bad : {nlohmann::json(0), nlohmann::json(-1), nlohmann::json(-2147483648),
+                            nlohmann::json(2147483648LL), nlohmann::json(42.0), nlohmann::json(1.5),
+                            nlohmann::json("42"), nlohmann::json(true), nlohmann::json(false),
+                            nlohmann::json(nullptr)}) {
+        auto j = make_password_update_json();
+        j["request_id"] = bad;
+        EXPECT_FALSE(parse_td_password_update_req(dump_password_update(j), &req, &error))
+            << "request_id=" << bad.dump();
+        EXPECT_EQ(error, "invalid_request_id");
+    }
+    auto missing = make_password_update_json();
+    missing.erase("request_id");
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_request_id");
+    // 巨大无符号整数（> INT64_MAX）不得触发 get<int64_t> 异常，按非法 request_id 拒绝。
+    const std::string huge =
+        R"({"account_id":"acc1","password_type":"U","old_password":"o","new_password":"n","request_id":18446744073709551615})";
+    EXPECT_FALSE(parse_td_password_update_req(huge, &req, &error));
+    EXPECT_EQ(error, "invalid_request_id");
+
+    auto one = make_password_update_json();
+    one["request_id"] = 1;
+    ASSERT_TRUE(parse_td_password_update_req(dump_password_update(one), &req, &error)) << error;
+    EXPECT_EQ(req.request_id, 1);
+}
+
+TEST(ParseTdPasswordUpdateReqTest, TradingPasswordRequiresCurrency) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    auto base = make_password_update_json();
+    base["password_type"] = "A";
+    for (const auto& bad : {nlohmann::json(""), nlohmann::json("CNYY"), nlohmann::json(123),
+                            nlohmann::json(nullptr), nlohmann::json(true)}) {
+        auto j = base;
+        j["currency_id"] = bad;
+        EXPECT_FALSE(parse_td_password_update_req(dump_password_update(j), &req, &error))
+            << "currency=" << bad.dump();
+        EXPECT_EQ(error, "invalid_currency_id");
+    }
+    auto missing = base;
+    EXPECT_FALSE(parse_td_password_update_req(dump_password_update(missing), &req, &error));
+    EXPECT_EQ(error, "invalid_currency_id");
+    auto usd = base;
+    usd["currency_id"] = "USD";
+    ASSERT_TRUE(parse_td_password_update_req(dump_password_update(usd), &req, &error)) << error;
+    EXPECT_EQ(req.currency_id, "USD");
+}
+
+TEST(ParseTdPasswordUpdateReqTest, UnknownFieldsIgnoredAndInvalidShapesRejected) {
+    TdPasswordUpdateReq req;
+    std::string error;
+    auto with_extra = make_password_update_json();
+    with_extra["extra"] = nlohmann::json::object({{"nested", true}});
+    ASSERT_TRUE(parse_td_password_update_req(dump_password_update(with_extra), &req, &error))
+        << error;
+
+    EXPECT_FALSE(parse_td_password_update_req("{not-json", &req, &error));
+    EXPECT_EQ(error, "invalid_json");
+    for (const char* payload : {"null", "[]", "\"text\"", "123", "true"}) {
+        EXPECT_FALSE(parse_td_password_update_req(payload, &req, &error)) << payload;
+        EXPECT_EQ(error, "payload_not_object") << payload;
+    }
+    EXPECT_FALSE(parse_td_password_update_req(
+        R"({"account_id":"acc1","password_type":"U","old_password":"o","new_password":"n","request_id":9})",
+        nullptr, &error));
+    EXPECT_EQ(error, "null_output");
+}
+
+// ============================================================================
 // session_should_be_reaped: 连接超时后会话是否应被拆除 (#495 / ADR 0059 决策 7)
 //
 // 这条判据决定一个**不可逆**动作 (销毁会话), 且它的反面是账户死锁 —— 必须有可失败的

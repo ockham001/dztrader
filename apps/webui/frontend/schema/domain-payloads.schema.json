@@ -1047,6 +1047,25 @@
         "ext": { "$ref": "#/$defs/TdCtpStatusExt", "description": "柜台特有字段" }
       }
     },
+    "TdPasswordType": {
+      "type": "string",
+      "enum": ["U", "A"],
+      "description": "交易账户密码类型：U=交易登录密码，A=资金密码（契约 td-account-ops PasswordUpdateReq/Rsp）"
+    },
+    "TdPasswordUpdateRsp": {
+      "type": "object",
+      "required": ["account_id", "password_type", "error_id", "error_msg", "time", "request_id"],
+      "additionalProperties": false,
+      "description": "交易账户改密响应（契约 td-account-ops PasswordUpdateRsp / 契约 webui-ws §2.2：WS td_password_update_rsp 的 data；单次定音、不含任何密码字段）",
+      "properties": {
+        "account_id": { "type": "string", "description": "目标交易账户 ID（柜台真实投资者代码）" },
+        "password_type": { "$ref": "#/$defs/TdPasswordType", "description": "原样回传：U=交易登录密码，A=资金密码" },
+        "error_id": { "type": "integer", "description": "0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）" },
+        "error_msg": { "type": "string", "description": "错误描述（UTF-8；成功为空串；失败时优先展示，空串时前端用带错误码的中文兜底）" },
+        "time": { "type": "integer", "description": "CTP 无时间字段，恒 0" },
+        "request_id": { "type": "integer", "description": "原样回填请求的 request_id（正整数）；无法关联时为 0（不清前端 pending）" }
+      }
+    },
     "TdHistoryDaysAvailable": {
       "type": "object",
       "required": ["available", "trading_day", "days"],

@@ -6,7 +6,8 @@
 #include <string_view>
 #include <vector>
 
-#include <dztrader/data_type.h>  // DzAccountState
+#include <dztrader/data_type.h>                // DzAccountState
+#include <dztrader/platform/td_account_ops.h>  // DzPasswordUpdateReq（契约唯一类型源）
 
 #include "common/trading_calendar.h"  // AutoLoginSchedView (自动调度决策入参)
 #include "td/td_config.h"
@@ -101,6 +102,26 @@ struct TdRefreshReq {
 /// 成功返回 true；失败返回 false 并写 `error` 原因（invalid_json / payload_not_object /
 /// invalid_account_id / invalid_request_id），调用方整帧忽略并记 WARN。
 bool parse_td_refresh_req(std::string_view payload, TdRefreshReq* out, std::string* error);
+
+/// DZ_FRAME_TD_PASSWORD_UPDATE_REQ payload（契约 td-account-ops「修改密码」/ #931）。
+///
+/// 字段与 JSON 键集合的**唯一真相源**是平台头 `platform::DzPasswordUpdateReq`（与批量撤单
+/// 直接复用平台类型的口径一致）；本别名仅保留 td 侧既有符号名，不重复定义字段。
+/// 密码字段为敏感值，只供 CTP 请求构造、会话内存回写与失败原因脱敏，不得出现在日志 /
+/// 通知 / RSP / 错误原因中。解析校验见 `parse_td_password_update_req`。
+using TdPasswordUpdateReq = platform::DzPasswordUpdateReq;
+
+/// 解析并校验 TD_PASSWORD_UPDATE_REQ JSON payload（契约 td-account-ops「校验」）。
+///
+/// 显式校验全部必填字段，不依赖 `WITH_DEFAULT` 宽松解码；未知字段按总则 §8 忽略。
+/// 失败返回 false 并写 `error` 原因码（不含任何密码值）：
+/// `invalid_json` / `payload_not_object` / `invalid_account_id` / `invalid_password_type` /
+/// `invalid_old_password` / `invalid_new_password` / `invalid_request_id` /
+/// `invalid_currency_id`（`out == nullptr` 为 `null_output`）。
+/// 成功时把规范化结果写入 `*out`（失败时不修改 `*out`）。
+bool parse_td_password_update_req(std::string_view payload,
+                                  TdPasswordUpdateReq* out,
+                                  std::string* error);
 
 /// 账户上次推送的状态缓存 (三态去重口径: 状态 + 帧内交易日)。
 /// 同态但交易日变化 (日切) 必须重推 (契约场景 3), 故缓存不能只存状态。

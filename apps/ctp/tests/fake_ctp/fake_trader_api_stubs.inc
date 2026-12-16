@@ -11,8 +11,6 @@ int SubmitUserSystemInfo(CThostFtdcUserSystemInfoField* pUserSystemInfo) overrid
 int RegisterWechatUserSystemInfo(CThostFtdcWechatUserSystemInfoField* pUserSystemInfo) override;
 int SubmitWechatUserSystemInfo(CThostFtdcWechatUserSystemInfoField* pUserSystemInfo) override;
 int ReqUserLogout(CThostFtdcUserLogoutField* pUserLogout, int nRequestID) override;
-int ReqUserPasswordUpdate(CThostFtdcUserPasswordUpdateField* pUserPasswordUpdate, int nRequestID) override;
-int ReqTradingAccountPasswordUpdate(CThostFtdcTradingAccountPasswordUpdateField* pTradingAccountPasswordUpdate, int nRequestID) override;
 int ReqUserAuthMethod(CThostFtdcReqUserAuthMethodField* pReqUserAuthMethod, int nRequestID) override;
 int ReqGenUserCaptcha(CThostFtdcReqGenUserCaptchaField* pReqGenUserCaptcha, int nRequestID) override;
 int ReqGenUserText(CThostFtdcReqGenUserTextField* pReqGenUserText, int nRequestID) override;

@@ -157,6 +157,35 @@ bool ShmWriter::write_td_batch_cancel_req(const platform::DzBatchCancelReq& req)
     return ok;
 }
 
+bool ShmWriter::write_td_password_update_req(const platform::DzPasswordUpdateReq& req) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 契约 td-account-ops：JSON ext 帧（无 instance_id，事件通道广播），td 网关按 payload
+    // account_id 归属过滤。敏感字段（old_password / new_password）只经 SHM 明文传输——
+    // 日志只记 account_id / password_type / request_id，绝不记密码值或整 payload。
+    try {
+        const bool ok =
+            platform::write_ext_json(*event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, req);
+        if (ok) {
+            spdlog::debug(
+                "td password update req written | account={} password_type={} request_id={}",
+                req.account_id, req.password_type, req.request_id);
+        } else {
+            spdlog::error(
+                "write td password update req failed | account={} password_type={} request_id={}",
+                req.account_id, req.password_type, req.request_id);
+        }
+        return ok;
+    } catch (const std::exception& e) {
+        spdlog::error(
+            "write td password update req failed | account={} password_type={} request_id={} "
+            "error=\"{}\"",
+            req.account_id, req.password_type, req.request_id, e.what());
+        return false;
+    }
+}
+
 bool ShmWriter::write_process_control(platform::ProcessAction action,
                                       const std::string& target,
                                       std::optional<nlohmann::json> config) {

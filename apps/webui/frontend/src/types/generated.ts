@@ -1037,6 +1037,25 @@ export interface TdStatusPayload {
     ext: TdCtpStatusExt
 }
 
+// 交易账户密码类型：U=交易登录密码，A=资金密码（契约 td-account-ops PasswordUpdateReq/Rsp）
+export type TdPasswordType = 'U' | 'A'
+
+// 交易账户改密响应（契约 td-account-ops PasswordUpdateRsp / 契约 webui-ws §2.2：WS td_password_update_rsp 的 data；单次定音、不含任何密码字段）
+export interface TdPasswordUpdateRsp {
+    /** 目标交易账户 ID（柜台真实投资者代码） */
+    account_id: string
+    /** 原样回传：U=交易登录密码，A=资金密码 */
+    password_type: TdPasswordType
+    /** 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1） */
+    error_id: number
+    /** 错误描述（UTF-8；成功为空串；失败时优先展示，空串时前端用带错误码的中文兜底） */
+    error_msg: string
+    /** CTP 无时间字段，恒 0 */
+    time: number
+    /** 原样回填请求的 request_id（正整数）；无法关联时为 0（不清前端 pending） */
+    request_id: number
+}
+
 // GET /api/td/history/days 可用响应（契约 rest §2.9.16；降级形状见 TdHistoryDaysDegraded；不是列表，无 items/next_cursor）
 export interface TdHistoryDaysAvailable {
     /** true = 交易库可读 */

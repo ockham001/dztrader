@@ -22,6 +22,7 @@
 #include <dztrader/date_time/date_time.h>  // Date::from_string ("YYYYMMDD" -> DzDate)
 #include <dztrader/platform/frame_codec.h>
 #include <dztrader/platform/td_batch_cancel.h>  // DzBatchCancelReq / DzBatchCancelRsp
+#include <dztrader/platform/td_account_ops.h>   // DzPasswordUpdateRsp (#931)
 #include <dztrader/shm/frame_codec.h>           // decode_ext_inst_json, decode_ext_json
 #include <dztrader/struct.h>
 #include <dztrader/tdstore/trade_db.h>
@@ -373,6 +374,12 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             // 契约 td-order「批量撤单」：JSON ext 帧（无 instance_id），按 payload account_id
             // 归属路由
             handle_batch_cancel_req(view);
+            return;
+        }
+        case DZ_FRAME_TD_PASSWORD_UPDATE_REQ: {
+            // 契约 td-account-ops「修改密码」：JSON ext 帧（无 instance_id），按 payload
+            // account_id 归属路由（#931）
+            handle_password_update_req(view);
             return;
         }
         default:
@@ -753,6 +760,11 @@ void TdApi::connect_account_by_id(const std::string& account_id, bool user_initi
         // 默认 false（配置缺失即不落库），因此这里不再有 fail-closed 保护：漏下发只会让
         // 合约表不更新，不会产生错误数据。
         session->set_sync_instruments(cfg->sync_instruments);
+        // #931: U 改密成功后会话回写内存密码并调本回调同步进程内配置与磁盘（契约
+        // td-account-ops）；必须在 open() 之前注入。
+        session->set_login_password_sync([this, account_id](const std::string& new_password) {
+            sync_account_password(account_id, new_password);
+        });
         session->open(session_flow_dir.string(), front_addrs, cfg->ext.broker_id, cfg->ext.password,
                       cfg->ext.auth_code, cfg->ext.app_id);
         // 注入独立只读连接提供器: 登录日装载当日订单/成交基准 (契约 td-data-sync §3).
@@ -1059,6 +1071,59 @@ void TdApi::handle_refresh_req(const shm::FrameView& view) {
         return;
     }
     SPDLOG_INFO("td refresh req accepted | account={} request_id={}", account_id, req.request_id);
+}
+
+void TdApi::handle_password_update_req(const shm::FrameView& view) {
+    // 契约 td-account-ops「修改密码」/ #931：JSON ext 帧（无 instance_id），payload schema
+    // 见 platform::DzPasswordUpdateReq（校验规则在 parse_td_password_update_req）。
+    const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+    const std::string_view payload_text(payload, view.ext_payload_size());
+    TdPasswordUpdateReq req;
+    std::string parse_error;
+    if (!parse_td_password_update_req(payload_text, &req, &parse_error)) {
+        // 非法请求：只记 WARN 丢弃，不写帧、不通知；原因码不含任何密码值。
+        SPDLOG_WARN("td password update req rejected | reason={}", parse_error);
+        return;
+    }
+    const AccountConfig* cfg = find_account_in(config_, req.account_id);
+    if (cfg == nullptr) {
+        // 未配置账户（属于另一个网关）：只记日志丢弃，不写帧、不通知。
+        SPDLOG_DEBUG(
+            "td password update req ignored | reason=account_not_in_config account={} "
+            "password_type={} request_id={}",
+            req.account_id, req.password_type, req.request_id);
+        return;
+    }
+
+    AccountSession* session = find_session(req.account_id);
+    // 无会话 / 会话未就绪 / CTP 同步发送失败统一为本地失败：error_id=1 + 可读原因，
+    // 不等待异步响应（无归属回调）。无会话 / 未就绪时不会调用 CTP。
+    const std::string failure_reason =
+        session == nullptr ? std::string("账户未就绪") : session->request_password_update(req);
+    if (failure_reason.empty()) {
+        return;  // 已发出，由会话的 OnRsp / OnRspError 收口 RSP 与通知
+    }
+
+    platform::DzPasswordUpdateRsp rsp;
+    rsp.account_id = req.account_id;
+    rsp.password_type = req.password_type;
+    rsp.error_id = 1;
+    rsp.error_msg = failure_reason;
+    rsp.time = 0;
+    rsp.request_id = req.request_id;
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP, rsp)) {
+        SPDLOG_ERROR(
+            "td password update rsp write failed | account={} password_type={} request_id={}",
+            req.account_id, req.password_type, req.request_id);
+    }
+    notify_ui_.error(
+        password_update_failed_message(account_display_name(req.account_id, cfg->account_name),
+                                       req.password_type, failure_reason),
+        /*popup=*/false, req.account_id);
+    SPDLOG_WARN(
+        "td password update rejected | reason=local_failure account={} password_type={} "
+        "request_id={} error_id=1",
+        req.account_id, req.password_type, req.request_id);
 }
 
 void TdApi::update_status(const std::string& account_id, bool publish_progress) {
