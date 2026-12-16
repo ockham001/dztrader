@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -180,6 +181,38 @@ protected:
         cb.is_last = true;
         cb.req_transfer = sent.field;
         backend().inject_callback(cb, milliseconds(0));
+    }
+
+    /// 已发往假 CTP 后端的在途出入金登记（平台 request_id + CTP nRequestID + 请求字段）。
+    struct SentTransfer {
+        int32_t platform_request_id = 0;
+        int ctp_request_id = 0;
+        CThostFtdcReqTransferField field{};
+    };
+
+    /// 经生产入口登记一笔在途出入金（不注入回调；由用例注入失败 RSP / OnErrRtn）。
+    SentTransfer send_transfer_in_flight(int32_t platform_request_id,
+                                         const char* trade_code,
+                                         double amount) {
+        platform::DzTransferReq req;
+        req.account_id = "acc1";
+        req.trade_code = trade_code;
+        req.bank_id = "1";
+        req.bank_account = "6222020200112233";
+        req.bank_password = "bank-secret";
+        req.future_password = "future-secret";
+        req.currency_id = "CNY";
+        req.trade_amount = amount;
+        req.cust_type = 0;
+        req.request_id = platform_request_id;
+        EXPECT_TRUE(session_->request_transfer(req).empty());
+        const auto& requests = std::string(trade_code) == "202002"
+                                   ? backend().from_future_to_bank_requests
+                                   : backend().from_bank_to_future_requests;
+        if (requests.empty()) {
+            return {};
+        }
+        return SentTransfer{platform_request_id, requests.back().request_id, requests.back().field};
     }
 };
 
@@ -1558,6 +1591,121 @@ TEST_F(TdQueryChannelTest, TransferSerialAndFundRefreshShareChannelInEnumOrder) 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
     EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, TransferFailureRspAndErrRtnEventsTriggerCoalescedRequery) {
+    backend().transfer_serials.clear();
+    login_to_ready_production();
+    // 先让 Ready 首查的转账流水空结果收口。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    ASSERT_EQ(backend().pending_callback_count(), 0u);
+
+    // 1) 失败 RSP（ErrorID != 0，命中在途 nRequestID）：失败结果被接受后置脏资金刷新 +
+    //    转账流水（枚举序：资金刷新先发、转账流水后发），不内联发查询。
+    const std::size_t notify_after_ready = notifications_.size();
+    const SentTransfer deposit = send_transfer_in_flight(1, "202001", 1000.0);
+    ASSERT_GT(deposit.ctp_request_id, 0);
+    FakeCallback rsp_failure;
+    rsp_failure.kind = FakeCallbackKind::kRspFromBankToFuture;
+    rsp_failure.request_id = deposit.ctp_request_id;
+    rsp_failure.is_last = true;
+    rsp_failure.req_transfer = deposit.field;
+    rsp_failure.rsp_info = rsp_error_info(51, "transfer rejected");
+    backend().inject_callback(rsp_failure, milliseconds(0));
+    ASSERT_TRUE(pump_one());  // OnRsp 失败结果被接受
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u)
+        << "failure RSP must only mark dirty, not send inline";
+    EXPECT_EQ(notifications_.size(), notify_after_ready + 1u)
+        << "failure RSP emits one popup=false error notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u)
+        << "enum order: fund refresh (0) goes before transfer serial (1)";
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());  // 资金查询收口
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "failure RSP acceptance must trigger a transfer serial re-query";
+    ASSERT_TRUE(pump_one());  // 转账流水空结果收口
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    flush_persist();
+
+    // 2) OnErrRtn（异步错误回报，回显请求字段命中在途）：同样置脏资金刷新 + 转账流水。
+    const SentTransfer err_deposit = send_transfer_in_flight(2, "202001", 500.0);
+    ASSERT_GT(err_deposit.ctp_request_id, 0);
+    backend().inject_err_rtn_bank_to_future(err_deposit.field,
+                                            rsp_error_info(52, "err rtn rejected"));
+    ASSERT_TRUE(pump_one());  // OnErrRtn 被接受
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "error RTN must only mark dirty, not send inline";
+    EXPECT_EQ(notifications_.size(), notify_after_ready + 2u)
+        << "error RTN emits one popup=false error notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    const std::size_t account_before_err = backend().trading_account_query_requests.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before_err + 1u);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    ASSERT_TRUE(pump_one());  // 资金查询收口
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 3u)
+        << "error RTN acceptance must trigger a transfer serial re-query";
+    ASSERT_TRUE(pump_one());  // 转账流水空结果收口
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    flush_persist();
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialInvalidRowsAreSkippedWhileQuerySucceeds) {
+    backend().transfer_serials = {serial_seed(21, "202001", "BS21", 121, 1000.0, "09:30:00", '1'),
+                                  serial_seed(22, "202001", "BS22", 122, 200.0, "09:31:00", '1'),
+                                  serial_seed(23, "202002", "BS23", 123, 300.0, "09:32:00", '2')};
+    // 第 2 行坏日期（TradingDay / TradeDate 均空）→ to_transfer_serial_record 返回 nullopt。
+    backend().transfer_serials[1].trading_day.clear();
+    backend().transfer_serials[1].trade_date.clear();
+    // 第 3 行非有限金额（NaN）→ nullopt。
+    backend().transfer_serials[2].trade_amount = std::numeric_limits<double>::quiet_NaN();
+
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_EQ(backend().pending_callback_count(), 3u) << "one callback per seeded row";
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+
+    // 仅有效行落库（坏日期 / 非有限金额行跳过），查询整体成功、无通知、无失败态。
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_EQ(scalar_text("SELECT serial_key FROM transfer_serials"), "202001|21|BS21|121");
+    EXPECT_EQ(scalar_text("SELECT account_id FROM transfer_serials"), "acc1");
+    EXPECT_EQ(scalar_text("SELECT date FROM transfer_serials"), "20261009");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"), 9 * 3600 + 30 * 60);
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"), "in");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"), 1000.0);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"), "valid");
+    EXPECT_EQ(notifications_.size(), notify_baseline)
+        << "skipping bad rows must not raise any user-visible notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(backend().pending_callback_count(), 0u);
+    EXPECT_TRUE(timer_queue_.empty())
+        << "successful query must not leave retry/backoff timers armed";
+
+    // 跳过坏行不触发重试/退避/重查：推进时钟并再次驱动 lane 仍只有首查这一笔。
+    advance_clock(5000);
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_TRUE(timer_queue_.empty());
 }
 
 }  // namespace

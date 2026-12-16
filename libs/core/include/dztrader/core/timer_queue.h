@@ -12,6 +12,7 @@
 #define DZTRADER_CORE_TIMER_QUEUE_H_
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -59,6 +60,9 @@ public:
     /// 队列是否为空。与 next_timeout() 共享同一数据源 (deadlines_),
     /// 保证 empty() 返回 false 时 next_timeout() 可安全调用。
     [[nodiscard]] bool empty() const;
+
+    /// 当前排队中的定时器数量（只读；`empty()` 与 `pending_count() == 0` 等价）。
+    [[nodiscard]] std::size_t pending_count() const;
 
 private:
     struct Entry {

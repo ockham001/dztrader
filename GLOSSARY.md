@@ -137,7 +137,7 @@ _避免_：校时程序、NTP 客户端、对时服务
 _避免_：监控数据库、指标库、时序库
 
 **交易库**：
-td 网关写入、`dzweb` 与策略 SDK 只读的本地 SQLite 文件（`$DZTRADER_HOME/db/trade.db`），保存委托、成交、持仓、资金四类账户交易数据，另有柜台结算单原文归档表 `settlement_statements`（schema v4，五张表；表清单与版本见 ADR 0041 与 ADR 0073 决策 8 的 `## Amend (#739)`）；它与「行情库」是**两个独立文件、两条独立故障域**，与 `dzsysmon` 的「历史库」也是不同文件、不同职责。
+td 网关写入、`dzweb` 与策略 SDK 只读的本地 SQLite 文件（`$DZTRADER_HOME/db/trade.db`），保存委托、成交、持仓、资金四类账户交易数据，另有柜台结算单原文归档表 `settlement_statements` 与转账流水表 `transfer_serials`（schema v5，六张表；表清单与版本见 ADR 0041 与 ADR 0073 决策 8 的 `## Amend (#739)` 与 `## Amend (#933)`）；它与「行情库」是**两个独立文件、两条独立故障域**，与 `dzsysmon` 的「历史库」也是不同文件、不同职责。
 _避免_：td 库、交易数据库、订单库
 
 **行情库**：

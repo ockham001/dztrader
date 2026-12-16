@@ -235,8 +235,25 @@ protected:
     /// 模拟前置断线 → 自动重连并走真实 TdSpi 回调把登录链重新推进到 Ready。
     bool reconnect_after_front_disconnect() {
         backend().inject_front_disconnected(0);
-        // 不假定待泵队列恰好 1 条：Ready 首查的转账流水响应（#933）可能同时待泵。
-        (void)deliver_pending_callbacks();
+        CThostFtdcTraderSpi* spi_ptr = spi();
+        if (spi_ptr == nullptr) {
+            ADD_FAILURE() << "reconnect requires a registered real TdSpi";
+            return false;
+        }
+        // 流式取回并交付全部待泵回调（Ready 首查的转账流水空响应 #933 可能同时待泵）：
+        // 断线回调必须恰好交付 1 条、并确认队列全部排空，不静默丢弃任何回调。
+        std::size_t disconnect_callbacks = 0;
+        while (auto callback =
+                   backend().take_next_callback(std::numeric_limits<std::int64_t>::max())) {
+            if (callback->kind == test::FakeCallbackKind::kFrontDisconnected) {
+                ++disconnect_callbacks;
+            }
+            deliver_fake_callback_to_spi(*spi_ptr, *callback);
+        }
+        EXPECT_EQ(disconnect_callbacks, 1u)
+            << "the injected front-disconnected callback must be delivered exactly once";
+        EXPECT_EQ(backend().pending_callback_count(), 0u)
+            << "all pending callbacks must be drained before awaiting Disconnected";
         if (!wait_until([this] { return latest_td_state() == "Disconnected"; })) {
             return false;
         }

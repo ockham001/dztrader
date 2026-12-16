@@ -933,7 +933,12 @@ TEST_F(TdSessionLifecycleTest, TwoSessionsLoginIndependentlyAndIsolateStorage) {
 
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_EQ(second->session().state(), TdState::Ready);
-    expect_ready_transfer_serial_wake_armed();
+    // 两个会话共享同一 TimerQueue，各自 Ready 翻转各排定一条转账流水首查 lane 唤醒：
+    // pending_count()==2 证明只余这两条唤醒（全部登录链看门狗已撤掉）。
+    ASSERT_FALSE(timer_queue_.empty());
+    EXPECT_EQ(timer_queue_.pending_count(), 2u)
+        << "one transfer serial lane wake per Ready session, no leftover login watchdogs";
+    EXPECT_LE(timer_queue_.next_timeout(), milliseconds(1100));
 
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");

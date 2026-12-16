@@ -409,6 +409,8 @@ TEST_F(TdTransfersQueryTest, CrossAccountSameSecondAndSameSerialKeyIsStable) {
         seed.account_id = account;
         seed.serial_key = key;
         seed.time = 32400;
+        // serial_key 不对外返回，用 ext.bank_serial 作为可观测标识验证同账户两行的先后。
+        seed.ext = nlohmann::json{{"bank_serial", key}}.dump();
         insert_transfer(seed);
     };
     add("ACC1", "same-key");
@@ -416,7 +418,7 @@ TEST_F(TdTransfersQueryTest, CrossAccountSameSecondAndSameSerialKeyIsStable) {
     add("ACC1", "other-key");
     add("ACC2", "other-key");
 
-    std::vector<std::string> seen;
+    std::vector<std::pair<std::string, std::string>> seen;
     std::string cursor;
     for (int page = 0; page < 6; ++page) {
         std::map<std::string, std::string> raw;
@@ -429,15 +431,18 @@ TEST_F(TdTransfersQueryTest, CrossAccountSameSecondAndSameSerialKeyIsStable) {
         const auto& items = (*body)["items"];
         ASSERT_LE(items.size(), 1U);
         for (const auto& row : items) {
-            seen.push_back(row["account_id"].get<std::string>());
+            seen.emplace_back(row["account_id"].get<std::string>(),
+                              row["ext"]["bank_serial"].get<std::string>());
         }
         if ((*body)["next_cursor"].is_null()) {
             break;
         }
         cursor = (*body)["next_cursor"].get<std::string>();
     }
-    // 降序：ACC2/other-key, ACC2/same-key, ACC1/other-key, ACC1/same-key
-    const std::vector<std::string> expected = {"ACC2", "ACC2", "ACC1", "ACC1"};
+    // 排序 = anchor DESC → account_id DESC → serial_key DESC；"same-key" > "other-key"，
+    // 故顺序为 ACC2/same-key, ACC2/other-key, ACC1/same-key, ACC1/other-key。
+    const std::vector<std::pair<std::string, std::string>> expected = {
+        {"ACC2", "same-key"}, {"ACC2", "other-key"}, {"ACC1", "same-key"}, {"ACC1", "other-key"}};
     EXPECT_EQ(seen, expected);
 }
 

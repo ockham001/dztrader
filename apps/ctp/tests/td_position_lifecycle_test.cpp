@@ -3443,9 +3443,11 @@ TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWit
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
         << "the settlement query is not a login-chain failure stage: nothing may be written there";
     // #933：Ready 翻转会置脏转账流水首查并排定 lane 唤醒；登录链看门狗仍必须全部撤掉，
-    // 故队列中唯一可剩的定时器下次超时 <= pacer 最小间隔 1100ms。
+    // 故 pending_count()==1（只余该 lane 唤醒）且下次超时 <= pacer 最小间隔 1100ms。
     EXPECT_FALSE(timer_queue_.empty())
         << "Ready flip must arm the transfer serial first-query wake";
+    EXPECT_EQ(timer_queue_.pending_count(), 1u)
+        << "only the transfer serial lane wake may remain after Ready";
     EXPECT_LE(timer_queue_.next_timeout(), std::chrono::milliseconds(1100))
         << "the failed settlement send must not leave a watchdog armed";
 
@@ -3500,9 +3502,12 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
     EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_.back().popup);
     EXPECT_EQ(notifications_.back().message, "结算单查询失败，不影响登录");
-    // #933：Ready 翻转排定转账流水首查 wake；结算单看门狗自身必须已撤掉（只余 <= 1100ms 唤醒）。
+    // #933：Ready 翻转排定转账流水首查 wake；结算单看门狗自身必须已撤掉
+    // （pending_count()==1 只余该唤醒，且 <= 1100ms）。
     EXPECT_FALSE(timer_queue_.empty())
         << "Ready flip must arm the transfer serial first-query wake";
+    EXPECT_EQ(timer_queue_.pending_count(), 1u)
+        << "only the transfer serial lane wake may remain after Ready";
     EXPECT_LE(timer_queue_.next_timeout(), std::chrono::milliseconds(1100))
         << "the watchdog callback must clear its own timer id";
     flush_persist();

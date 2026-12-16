@@ -85,8 +85,8 @@ struct PersistTask {
 
     /// PositionRebuild / FlushSignal / SettlementStatement / TransferSerial 用: 目标账户.
     /// NSDMI 使其在位置初始化 {Kind, rec} 时默认空串; 仅需 account_id 的
-    /// Kind (TradingAccount/PositionRebuild/SettlementStatement) 走 designated 初始化显式填值
-    /// (见 td_account_session.cpp).
+    /// Kind (TradingAccount/PositionRebuild/SettlementStatement/TransferSerial) 走 designated
+    /// 初始化显式填值 (见 td_account_session.cpp).
     std::string account_id = {};
     /// Position / PositionRebuild / TradingAccount 用: 交易日 (DzDate 距纪元天数).
     int64_t trading_day = 0;
