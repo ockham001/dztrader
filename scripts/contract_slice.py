@@ -8,7 +8,11 @@
 用法:
   python3 scripts/contract_slice.py sysmon §2.9            # 切 §2.9 本节（不含子节）
   python3 scripts/contract_slice.py sysmon §2.9 --children # 含全部子节
+  python3 scripts/contract_slice.py sysmon '§2.9 时钟偏差域（clock）'  # --outline 原样行
+  python3 scripts/contract_slice.py sysmon '2.9 时钟偏差域（clock）'   # 同上（§ 可省略）
   python3 scripts/contract_slice.py md-config 数据结构     # 按标题名切（无编号契约）
+  python3 scripts/contract_slice.py md-config '# 数据结构' # --outline 无编号标题原样行
+  python3 scripts/contract_slice.py ticket-closeout §1 §2  # 多节：按顺序拼接单节输出
   python3 scripts/contract_slice.py --list                 # 全部契约的编号标题
   python3 scripts/contract_slice.py --outline sysmon       # 一份契约/文档的节大纲
   python3 scripts/contract_slice.py sysmon --outline       # 同上（值可省略，#480）
@@ -23,6 +27,21 @@
     常用同一层数；按层数切会把整章后面的节都带进来）
   - 代码围栏（``` / ~~~）里的假标题不算节——围栏里的行不参与标题索引
   - `§N` 参数接受 `2` / `2.5` / `2.9` / `7.9`，前导 `§` 可省略
+  - **`--outline` 原样行回灌**（#941）：编号标题行 `§N 标题`（`§` 可省略为 `N 标题`；
+    允许首尾空白/前导缩进）取首个 `§?N`（N 为 1–4 段数字）后若紧跟空白+任意标题文本，
+    即按编号 N 切节，标题文本不参与匹配；编号查找失败不回退标题匹配（`§999 不存在的标题`
+    → exit 1 `unknown section`）。`--outline` 对无编号标题输出的 `# <title>` 原样行
+    （可带前导缩进）剥掉行首 `#` 与空白后按标题名匹配；未知标题仍 exit 1 `unknown heading`。
+    `§` 显式节号语义不放宽：`§数据结构` / `§x` / `§7.x` / `§4x 标题` / `§1.2.3.4.5`
+    仍 exit 2 `invalid section number`；以数字开头但不是「数字+空白+标题」形态的参数
+    （如 `3D 渲染`）仍 exit 2
+  - **多节参数**（#941）：`<target> §1 §2 [--children]` 一次按顺序切出各节，每个参数可
+    独立为节号 / `§N 标题` / `N 标题` / `# 标题` / 裸标题；输出是各单节输出（`section + "\n"`）
+    的原样拼接（`multi.stdout == single1.stdout + single2.stdout`），单节输出逐字节不变。
+    **全部参数的语法校验先于目标解析**（`ghost §x` → exit 2）；**全有或全无**：任一参数
+    未知/重复等 → 按该参数既有口径 exit 1、stdout 为空、stderr 指明失败的参数，不输出
+    已切好的前几节。`--outline` / `--list` / `--selftest` 仍拒绝任何位置 section 参数
+    （含多个）；缺 section（只给 stem）仍 exit 2 `missing contract stem or section`
   - **按标题名切节**（#480）：`docs/frame_contracts/` 25 份契约里 17 份没有任何编号标题
     （`md-config` / `md-status` / `process` / `shm` …），`§N` 无从下手而 AGENTS 又禁止
     对契约用 `sed -n`。参数直接写标题名（`md-config 数据结构`），编号前缀自动剥除
@@ -38,7 +57,7 @@
     解析顺序：契约 stem 命中优先；否则在 `docs/agents/<stem>.md`、`docs/components/<stem>.md`
     里找，多个命中 → exit 1 并列出候选；未知 → exit 1 给候选（契约 stem + docs stem）。
     含 `/` 或以 `.md` 结尾的目标按**路径**解析（必须是仓库内已存在的 .md 文件）；
-    不存在 / 绝对路径 / 目录 → exit 2。`--outline` 与 `--list`、位置参数互斥 (#316 AC3)
+    不存在 / 绝对路径 / 目录 → exit 2。`--outline` 与 `--list`、位置 section 参数互斥 (#316 AC3)
   - `--outline [<target>]` 输出与 `--list` 单份块**同一形状**：首行 `<stem> (<相对路径>)`，
     随后缩进的大纲行；编号标题渲染为 `§N <title>`（按编号深度缩进），非编号标题渲染为
     `# <title>`（按 `#` 层数缩进）——无编号契约因此也能定位「按标题名切」的入口。
@@ -61,8 +80,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONTRACT_DIR = REPO_ROOT / "docs" / "frame_contracts"
 DEFAULT_DOCS_ROOT = REPO_ROOT / "docs"
 USAGE = (
-    "usage: contract_slice.py <target> <section|title> [--children] | --list | "
-    "--outline [<target>] | --selftest [--contract-dir <path>]"
+    "usage: contract_slice.py <target> <section|title> [<section|title> ...] "
+    "[--children] | --list | --outline [<target>] | "
+    "--selftest [--contract-dir <path>]"
 )
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
@@ -71,6 +91,9 @@ _HEADING_RE = re.compile(r"^(#{2,6})\s+(\d+(?:\.\d+){0,3})(?:\.)?(?:\s+(.*))?$")
 # 按 `§N` 切不了 (#480)。`--outline` 与按标题名切节都走这个正则。
 _PLAIN_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
 _SECTION_ARG_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+# `--outline` 编号标题原样行（`§2.2 领域消息（广播帧，data 键）` / `4 标题`）：
+# 首个 `§?N` 后紧跟空白+标题文本即按编号 N 切节，标题文本不参与匹配（#941）。
+_OUTLINE_NUMBERED_RE = re.compile(r"^§?\s*(\d+(?:\.\d+){0,3})\s+\S")
 
 
 @dataclass(frozen=True)
@@ -435,7 +458,12 @@ def build_parser() -> _Parser:
     parser = _Parser(prog="contract_slice.py", usage=USAGE, add_help=True)
     parser.add_argument("stem", nargs="?", help="契约 stem / docs stem / 仓库相对 .md 路径")
     parser.add_argument(
-        "section", nargs="?", help="节号（§2.9）或标题名（数据结构）；见 --outline"
+        "section",
+        nargs="*",
+        help=(
+            "节号（§2.9 / 2.9）、--outline 原样行（§2.9 标题 / 2.9 标题 / # 标题）"
+            "或标题名（数据结构）；可给多个，按顺序拼接各节输出；见 --outline"
+        ),
     )
     parser.add_argument("--children", action="store_true", help="含子节（默认只切本节）")
     parser.add_argument("--list", action="store_true", help="列出全部契约的编号标题")
@@ -463,8 +491,46 @@ def build_parser() -> _Parser:
     return parser
 
 
+@dataclass(frozen=True)
+class SectionRequest:
+    """一个 section 位置参数归一化后的结果：按编号（value=N）或按标题名（value=标题）。"""
+
+    raw: str
+    by_title: bool
+    value: str
+
+
+def parse_section_arg(raw: str) -> SectionRequest:
+    """把单个 section 位置参数归一化成「按编号」或「按标题名」请求（#941）。
+
+    分类顺序：
+      1. `# <title>`（`--outline` 无编号标题原样行，可带前导缩进）：剥掉行首 `#` 与空白，
+         按标题名匹配。
+      2. 裸标题（`_is_title_arg`：无 `§`、非纯数字点号、不以数字开头）：按标题名匹配。
+      3. 其余按编号：`2.9` / `§2.9` / `§N 标题` / `N 标题`（见 `normalize_section`）；
+         写法错误抛 UsageError（exit 2），**不回退**标题匹配。
+    """
+    value = raw.strip()
+    if value.startswith("#"):
+        return SectionRequest(raw=raw, by_title=True, value=value.lstrip("#").strip())
+    if _is_title_arg(raw):
+        return SectionRequest(raw=raw, by_title=True, value=value)
+    return SectionRequest(raw=raw, by_title=False, value=normalize_section(raw))
+
+
+def _section_arg_note(request: SectionRequest) -> str:
+    """多节报错里标明失败的是哪个原始参数；规范写法不加（既有单节消息不变）。"""
+    canonical = (f"§{request.value}", request.value)
+    if request.raw.strip() in canonical:
+        return ""
+    return f" argument={request.raw!r}"
+
+
 def normalize_section(raw: str) -> str:
     value = raw.strip()
+    outline_match = _OUTLINE_NUMBERED_RE.match(value)
+    if outline_match:
+        return outline_match.group(1)
     if value.startswith("§"):
         value = value[1:].strip()
     if not _SECTION_ARG_RE.match(value):
@@ -484,6 +550,10 @@ def _is_title_arg(raw: str) -> bool:
         开头的标题（如 `3D 渲染`）目前无法按标题名切**（会被当成写错的节号，exit 2）。
         这是有意的保守取舍：把 `7.x` 这类笔误当标题猜会掩盖真实错误；确需切这类标题时
         先用 `--outline` 确认编号，或改标题措辞。
+
+    `--outline` 原样行不走本判据：编号原样行（`§4 标题` / `4 标题`）由
+    `normalize_section` 按编号识别，无编号原样行（`# 标题`）由 `parse_section_arg`
+    先剥掉行首 `#` 与空白再按标题处理（#941）。
     """
     value = raw.strip()
     if not value or value.startswith("§"):
@@ -608,13 +678,13 @@ def run(
     if not args.stem or not args.section:
         return 2, "", f"error: missing contract stem or section\n{USAGE}"
 
-    # 参数形态校验**先于**目标解析：`ghost §x` 是「写法错误」（exit 2），不能因为契约名
-    # 恰好也不存在就降级成 exit 1 —— 两者修复动作不同（改参数 vs 改契约名）。
-    by_title = _is_title_arg(args.section)
-    number = ""
-    if not by_title:
+    # 全部 section 参数的形态校验**先于**目标解析：`ghost §x` 是「写法错误」（exit 2），
+    # 不能因为契约名恰好也不存在就降级成 exit 1 —— 两者修复动作不同（改参数 vs 改契约名）。
+    # 多节（#941）任一参数写法错误同样先 exit 2，且不产生部分输出。
+    requests: list[SectionRequest] = []
+    for raw in args.section:
         try:
-            number = normalize_section(args.section)
+            requests.append(parse_section_arg(raw))
         except UsageError as exc:
             return 2, "", f"error: {exc}\n{USAGE}"
 
@@ -629,37 +699,54 @@ def run(
     stem = target.stem
     text, headings = read_contract(target.path)
 
-    # 按标题名切节（#480）：17/25 份契约没有任何编号标题，`§数据结构` 这类参数原先直接
-    # 报 `invalid section number`。判据见 _is_title_arg：无 `§` 前缀、不是纯数字点号
-    # 形态、不以数字开头 —— `§N` 的语义不被放宽（`§x` 仍是参数错误）。
-    if by_title:
-        try:
-            section = slice_by_title(text, args.section, args.children)
-        except SliceError as exc:
-            return 1, "", f"error: {exc} | target={stem} section={args.section!r}"
-        if not section:
-            hints = title_candidates(text)
-            return 1, "", (
-                f"error: unknown heading | target={stem} section={args.section!r} {hints}"
-            )
-        return 0, section + "\n", ""
+    # 逐个参数切节；任一参数未知/重复 → 按该参数既有口径 exit 1、stdout 为空（全有或全无，
+    # 不输出已切好的前几节）。多节输出是各单节输出（`section + "\n"`）的原样拼接：
+    # `multi.stdout == single1.stdout + single2.stdout`，单节输出逐字节不变（#941）。
+    sections: list[str] = []
+    for request in requests:
+        # 按标题名切节（#480）：17/25 份契约没有任何编号标题，`§数据结构` 这类参数原先直接
+        # 报 `invalid section number`。判据见 _is_title_arg：无 `§` 前缀、不是纯数字点号
+        # 形态、不以数字开头 —— `§N` 的语义不被放宽（`§x` 仍是参数错误）。
+        # `--outline` 无编号标题原样行（`# 标题`）已在 parse_section_arg 剥掉行首 `#` 与空白。
+        # 编号原样行（`§4 标题` / `4 标题`）按编号处理，编号不存在不回退标题匹配（#941）。
+        if request.by_title:
+            try:
+                section = slice_by_title(text, request.value, args.children)
+            except SliceError as exc:
+                return 1, "", f"error: {exc} | target={stem} section={request.raw!r}"
+            if not section:
+                hints = title_candidates(text)
+                return 1, "", (
+                    f"error: unknown heading | target={stem} "
+                    f"section={request.raw!r} {hints}"
+                )
+            sections.append(section)
+            continue
 
-    try:
-        section = slice_text(text, headings, number, args.children)
-    except UnknownSectionError:
-        hints = candidates_for_section(headings, number)
-        if not headings:
-            # 无编号标题的目标（17/25 份契约即此形态）：先指路「按标题名切」，再**列出候选
-            # 标题**——只指路不给候选时，读者还得先去 --outline 再回来（R1 审查 finding 10）。
-            hints = (
-                "target declares no numbered headings; address it by title instead "
-                f"({args.stem} <标题名>) or run --outline {args.stem}; "
-                + title_candidates(text)
+        number = request.value
+        try:
+            section = slice_text(text, headings, number, args.children)
+        except UnknownSectionError:
+            hints = candidates_for_section(headings, number)
+            if not headings:
+                # 无编号标题的目标（17/25 份契约即此形态）：先指路「按标题名切」，再**列出候选
+                # 标题**——只指路不给候选时，读者还得先去 --outline 再回来（R1 审查 finding 10）。
+                hints = (
+                    "target declares no numbered headings; address it by title instead "
+                    f"({args.stem} <标题名>) or run --outline {args.stem}; "
+                    + title_candidates(text)
+                )
+            return 1, "", (
+                f"error: unknown section | target={stem} section=§{number}"
+                f"{_section_arg_note(request)} {hints}"
             )
-        return 1, "", f"error: unknown section | target={stem} section=§{number} {hints}"
-    except SliceError as exc:
-        return 1, "", f"error: {exc} | target={stem} section=§{number}"
-    return 0, section + "\n", ""
+        except SliceError as exc:
+            return 1, "", (
+                f"error: {exc} | target={stem} section=§{number}"
+                f"{_section_arg_note(request)}"
+            )
+        sections.append(section)
+    return 0, "".join(section + "\n" for section in sections), ""
 
 
 def title_candidates(text: str, limit: int = 12) -> str:
@@ -719,6 +806,10 @@ def selftest() -> tuple[int, str, str]:
             "## 3. 末尾",
             "",
             "tail body",
+            "",
+            "## 4. 领域消息（广播帧，`data` 键）",
+            "",
+            "domain message body",
             "",
         ]
     )
@@ -994,13 +1085,133 @@ def selftest() -> tuple[int, str, str]:
         check("missing docs path target exits 2", rc == 2 and "not found" in err,
               f"rc={rc} err={err!r}")
 
+        # ---- #941: --outline 原样行回灌 + 多节参数 ----
+        rc, out_four, err = run(["sample", "§4"], contract_dir, docs_dir)
+        check("§4 fixture slices", rc == 0 and "domain message body" in out_four,
+              f"rc={rc} out={out_four!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§4 领域消息（广播帧，`data` 键）"], contract_dir, docs_dir)
+        check("outline numbered row slices by number", rc == 0 and out == out_four,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "4 领域消息（广播帧，`data` 键）"], contract_dir, docs_dir)
+        check("outline numbered row without § slices by number", rc == 0 and out == out_four,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "    §4 领域消息（广播帧，`data` 键）"], contract_dir, docs_dir)
+        check("outline numbered row with leading indentation slices by number",
+              rc == 0 and out == out_four, f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§4 与之无关的标题"], contract_dir, docs_dir)
+        check("outline numbered row ignores title text", rc == 0 and out == out_four,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§999 不存在"], contract_dir, docs_dir)
+        check("unknown numbered outline row exits 1 without title fallback",
+              rc == 1 and out == "" and "unknown section" in err and "unknown heading" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        for bad_arg in ("§x 标题", "§4x 标题", "§1.2.3.4.5 标题", "3D 渲染", "§数据结构"):
+            rc, out, err = run(["sample", bad_arg], contract_dir, docs_dir)
+            check(f"invalid section form {bad_arg!r} exits 2",
+                  rc == 2 and out == "" and "invalid section number" in err,
+                  f"rc={rc} out={out!r} err={err!r}")
+
+        rc, outline_out, _err = run(["--outline", "plain"], contract_dir, docs_dir)
+        raw_plain_lines = [
+            line for line in outline_out.splitlines() if line.strip() == "# 标题没有编号"
+        ]
+        check("--outline renders the plain heading as a # raw line",
+              rc == 0 and len(raw_plain_lines) == 1, f"out={outline_out!r}")
+
+        rc_title, out_title, _err_title = run(["plain", "标题没有编号"], contract_dir, docs_dir)
+        raw_plain_line = raw_plain_lines[0] if raw_plain_lines else "# 标题没有编号"
+        rc, out, err = run(["plain", raw_plain_line], contract_dir, docs_dir)
+        check("outline # row round-trips by title (with indentation)",
+              rc == 0 and rc_title == 0 and out == out_title and "body" in out,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["plain", "# 标题没有编号"], contract_dir, docs_dir)
+        check("outline # row without indentation slices by title",
+              rc == 0 and out == out_title, f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["plain", "# 不存在的标题"], contract_dir, docs_dir)
+        check("unknown # title exits 1 with heading candidates",
+              rc == 1 and out == "" and "unknown heading" in err and "标题没有编号" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc1, out1, _err1 = run(["sample", "§1"], contract_dir, docs_dir)
+        rc29, out29, _err29 = run(["sample", "§2.9"], contract_dir, docs_dir)
+        rc, out, err = run(["sample", "§1", "§2.9"], contract_dir, docs_dir)
+        check("multi-section output concatenates single-section outputs",
+              rc == 0 and rc1 == 0 and rc29 == 0 and out == out1 + out29,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc1c, out1c, _err1c = run(["sample", "§1", "--children"], contract_dir, docs_dir)
+        rc29c, out29c, _err29c = run(["sample", "§2.9", "--children"], contract_dir, docs_dir)
+        rc, out, err = run(["sample", "§1", "§2.9", "--children"], contract_dir, docs_dir)
+        check("multi-section honours --children",
+              rc == 0 and rc1c == 0 and rc29c == 0 and out == out1c + out29c
+              and "child body" in out and "body nine one" in out,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(
+            ["sample", "§1", "§4 领域消息（广播帧，`data` 键）", "第九节"],
+            contract_dir,
+            docs_dir,
+        )
+        check("multi-section accepts mixed argument forms",
+              rc == 0 and out == out1 + out_four + out29,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§1", "§999"], contract_dir, docs_dir)
+        check("multi-section unknown second section exits 1 with empty stdout",
+              rc == 1 and out == "" and "unknown section" in err and "§999" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§1", "§999 不存在的标题"], contract_dir, docs_dir)
+        check("multi-section failure names the failing argument",
+              rc == 1 and out == "" and "unknown section" in err
+              and "argument='§999 不存在的标题'" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§1", "不存在的标题"], contract_dir, docs_dir)
+        check("multi-section unknown second title exits 1 with empty stdout",
+              rc == 1 and out == "" and "unknown heading" in err and "不存在的标题" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["ghost", "§x"], contract_dir, docs_dir)
+        check("syntax error exits 2 before target resolution",
+              rc == 2 and out == "" and "invalid section number" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["ghost", "§1", "§x"], contract_dir, docs_dir)
+        check("multi-section syntax error in second arg exits 2 before target resolution",
+              rc == 2 and out == "" and "invalid section number" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["--outline", "sample", "§1", "§2"], contract_dir, docs_dir)
+        check("--outline rejects multiple positional section args",
+              rc == 2 and out == "" and "positional" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["--list", "sample", "§1", "§2"], contract_dir, docs_dir)
+        check("--list rejects multiple positional section args",
+              rc == 2 and out == "" and "--outline <stem>" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["--selftest", "§1", "§2"], contract_dir, docs_dir)
+        check("--selftest rejects multiple positional section args",
+              rc == 2 and out == "" and "takes no other arguments" in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
         total = checks[0]
     if failures:
         return 1, "", "\n".join(f"FAIL {detail}" for detail in failures)
     return 0, (
         f"selftest OK: {total} cases "
         "(hit / children / unknown / duplicate / fence / list / outline / "
-        "outline-value-optional / title-slicing)"
+        "outline-value-optional / title-slicing / outline-row / multi-section)"
     ), ""
 
 

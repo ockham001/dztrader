@@ -16,6 +16,8 @@
   - `--outline` 单份大纲（契约 stem / docs stem / 仓库相对路径），与 `--list` 同一形状；
     未知目标 exit 1 给候选、与 `--list`/位置参数互斥为 exit 2（#316 AC3）
   - docs 目标（`docs/agents/*.md`）既能 `--outline` 也能按节切
+  - section 参数接受 `--outline` 原样行（`§N 标题` / `N 标题` / `# 标题`）与多节参数
+    （按顺序拼接单节输出、全有或全无；#941）
 
 真实契约取自 `docs/frame_contracts/`（只读）；边界用例在临时目录构造 mini 契约，
 经 `--contract-dir` 专用参数驱动，不碰工作区。
@@ -131,6 +133,8 @@ class RealContractTest(unittest.TestCase):
         result = run_cli("--selftest")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("selftest OK", result.stdout)
+        self.assertIn("outline-row", result.stdout)
+        self.assertIn("multi-section", result.stdout)
 
 
 class OutlineTest(unittest.TestCase):
@@ -213,6 +217,129 @@ class OutlineTest(unittest.TestCase):
         result = run_cli("dzsysmon", "§1")
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("no numbered headings", result.stderr)
+
+
+class SectionArgTest(unittest.TestCase):
+    """#941：section 参数接受 `--outline` 原样行与多节参数（真实契约存在性回灌）。
+
+    真实契约只用于「存在性回灌」：编号原样行的标题文本不参与匹配，标题改名不影响断言；
+    语义细节（编号失败不回退标题、全有或全无、语法先于目标解析）主要由夹具与 selftest 钉住。
+    """
+
+    def _assert_outline_row_equals_number(self, target: str, raw: str, number: str) -> None:
+        row = run_cli(target, raw)
+        self.assertEqual(row.returncode, 0, row.stderr)
+        bare = run_cli(target, number)
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertNotEqual(bare.stdout, "", f"{target} {number} sliced nothing")
+        self.assertEqual(row.stdout, bare.stdout)
+
+    def test_outline_row_verifier_prompt(self) -> None:
+        self._assert_outline_row_equals_number(
+            "docs/agents/verifier-prompt.md", "§4 实现类 teammate prompt 模板", "§4"
+        )
+
+    def test_outline_row_webui_ws_backticks_and_parens(self) -> None:
+        self._assert_outline_row_equals_number(
+            "docs/frame_contracts/webui-ws.md",
+            "§2.2 领域消息（广播帧，`data` 键）",
+            "§2.2",
+        )
+
+    def test_outline_row_rest(self) -> None:
+        self._assert_outline_row_equals_number(
+            "docs/frame_contracts/rest.md", "§2.9.11 资金刷新", "§2.9.11"
+        )
+
+    def test_outline_row_without_section_sign(self) -> None:
+        self._assert_outline_row_equals_number(
+            "docs/agents/verifier-prompt.md", "4 实现类 teammate prompt 模板", "§4"
+        )
+
+    def test_outline_row_ignores_title_text(self) -> None:
+        self._assert_outline_row_equals_number(
+            "docs/agents/verifier-prompt.md", "§4 与真实标题无关的文字", "§4"
+        )
+
+    def test_outline_number_without_target_section_is_unknown_not_title(self) -> None:
+        result = run_cli("docs/agents/verifier-prompt.md", "§999 实现类 teammate prompt 模板")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown section", result.stderr)
+        self.assertNotIn("unknown heading", result.stderr)
+
+    def test_plain_outline_row_for_unnumbered_doc(self) -> None:
+        raw = run_cli("dev-loop", "# 七步")
+        plain = run_cli("dev-loop", "七步")
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotEqual(plain.stdout, "")
+        self.assertEqual(raw.stdout, plain.stdout)
+        # `--outline` 打印的 `# 标题` 行带前导缩进，原样回灌也应命中。
+        outline = run_cli("--outline", "dev-loop")
+        self.assertEqual(outline.returncode, 0, outline.stderr)
+        lines = [line for line in outline.stdout.splitlines() if line.strip() == "# 七步"]
+        self.assertEqual(len(lines), 1, outline.stdout)
+        indented = run_cli("dev-loop", lines[0])
+        self.assertEqual(indented.returncode, 0, indented.stderr)
+        self.assertEqual(indented.stdout, plain.stdout)
+
+    def test_multi_section_concatenates_single_outputs(self) -> None:
+        first = run_cli("docs/agents/ticket-closeout.md", "§1")
+        second = run_cli("docs/agents/ticket-closeout.md", "§2")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotEqual(first.stdout, "")
+        self.assertNotEqual(second.stdout, "")
+        multi = run_cli("docs/agents/ticket-closeout.md", "§1", "§2")
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, first.stdout + second.stdout)
+
+    def test_multi_section_with_children(self) -> None:
+        first = run_cli("sysmon", "§3.1", "--children")
+        second = run_cli("sysmon", "§2.9", "--children")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        multi = run_cli("sysmon", "§3.1", "§2.9", "--children")
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertIn("### 3.1.1", multi.stdout)
+        self.assertEqual(multi.stdout, first.stdout + second.stdout)
+        default_multi = run_cli("sysmon", "§3.1", "§2.9")
+        self.assertEqual(default_multi.returncode, 0, default_multi.stderr)
+        self.assertNotIn("### 3.1.1", default_multi.stdout)
+
+    def test_multi_section_mixed_forms(self) -> None:
+        multi = run_cli(
+            "docs/agents/verifier-prompt.md",
+            "§4 实现类 teammate prompt 模板",
+            "§5 recon / 盘点类 teammate prompt 模板",
+        )
+        four = run_cli("docs/agents/verifier-prompt.md", "§4")
+        five = run_cli("docs/agents/verifier-prompt.md", "§5")
+        self.assertEqual(four.returncode, 0, four.stderr)
+        self.assertEqual(five.returncode, 0, five.stderr)
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, four.stdout + five.stdout)
+
+    def test_multi_section_second_unknown_leaves_stdout_empty(self) -> None:
+        result = run_cli("docs/agents/ticket-closeout.md", "§1", "§999 不存在")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "", "all-or-nothing: no partial slices on stdout")
+        self.assertIn("unknown section", result.stderr)
+        self.assertIn("§999", result.stderr)
+        self.assertIn("argument='§999 不存在'", result.stderr)
+
+    def test_invalid_section_sign_with_title_is_usage_error(self) -> None:
+        result = run_cli("docs/agents/verifier-prompt.md", "§x 标题")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("invalid section number", result.stderr)
+
+    def test_outline_rejects_multiple_positional_sections(self) -> None:
+        result = run_cli("--outline", "sysmon", "§1", "§2")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("positional", result.stderr)
 
 
 class MiniContractTest(unittest.TestCase):
@@ -352,6 +479,148 @@ class MiniContractTest(unittest.TestCase):
         self.assertEqual(self._run("ghost").returncode, 2)
         self.assertEqual(self._run("--list", "ghost").returncode, 2)
 
+    def _write_outline_fixture(self) -> None:
+        self._write(
+            "rules",
+            [
+                "# 帧契约：参数归一化",
+                "",
+                "## 1. 起点",
+                "",
+                "start body",
+                "",
+                "### 1.1 子起点",
+                "",
+                "sub body",
+                "",
+                "## 2. 领域消息（广播帧，`data` 键）",
+                "",
+                "domain body",
+                "",
+                "## 实现类 teammate prompt 模板",
+                "",
+                "plain title body",
+            ],
+        )
+
+    def test_outline_numbered_row_matches_bare_section(self) -> None:
+        self._write_outline_fixture()
+        row = self._run("rules", "§2 领域消息（广播帧，`data` 键）")
+        bare = self._run("rules", "§2")
+        self.assertEqual(row.returncode, 0, row.stderr)
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertEqual(row.stdout, bare.stdout)
+        self.assertIn("domain body", row.stdout)
+        no_sign = self._run("rules", "2 领域消息（广播帧，`data` 键）")
+        self.assertEqual(no_sign.returncode, 0, no_sign.stderr)
+        self.assertEqual(no_sign.stdout, bare.stdout)
+        indented = self._run("rules", "    §2 领域消息（广播帧，`data` 键）")
+        self.assertEqual(indented.returncode, 0, indented.stderr)
+        self.assertEqual(indented.stdout, bare.stdout)
+        other_title = self._run("rules", "§2 完全不同的标题")
+        self.assertEqual(other_title.returncode, 0, other_title.stderr)
+        self.assertEqual(other_title.stdout, bare.stdout)
+
+    def test_outline_numbered_row_without_section_does_not_fall_back_to_title(self) -> None:
+        self._write_outline_fixture()
+        # 文档没有 §4；标题文本恰好与无编号标题同名，仍必须报 unknown section（不猜标题）。
+        result = self._run("rules", "§4 实现类 teammate prompt 模板")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown section", result.stderr)
+        self.assertNotIn("unknown heading", result.stderr)
+
+    def test_outline_plain_row_with_hash_matches_by_title(self) -> None:
+        self._write_outline_fixture()
+        raw = self._run("rules", "# 实现类 teammate prompt 模板")
+        bare = self._run("rules", "实现类 teammate prompt 模板")
+        indented = self._run("rules", "  # 实现类 teammate prompt 模板")
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertIn("plain title body", bare.stdout)
+        self.assertEqual(raw.stdout, bare.stdout)
+        self.assertEqual(indented.returncode, 0, indented.stderr)
+        self.assertEqual(indented.stdout, bare.stdout)
+        unknown = self._run("rules", "# 不存在的标题")
+        self.assertEqual(unknown.returncode, 1)
+        self.assertEqual(unknown.stdout, "")
+        self.assertIn("unknown heading", unknown.stderr)
+
+    def test_invalid_section_forms_stay_usage_errors(self) -> None:
+        self._write_outline_fixture()
+        for raw in ("§x 标题", "§2x 标题", "§1.2.3.4.5 标题", "3D 渲染", "§数据结构"):
+            result = self._run("rules", raw)
+            self.assertEqual(result.returncode, 2, (raw, result.stdout, result.stderr))
+            self.assertEqual(result.stdout, "", raw)
+            self.assertIn("invalid section number", result.stderr, raw)
+
+    def test_multi_section_concatenates_outputs(self) -> None:
+        self._write_outline_fixture()
+        first = self._run("rules", "§1")
+        second = self._run("rules", "§2")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        multi = self._run("rules", "§1", "§2")
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, first.stdout + second.stdout)
+        self.assertNotIn("sub body", multi.stdout)
+        multi_children = self._run("rules", "§1", "§2", "--children")
+        first_children = self._run("rules", "§1", "--children")
+        self.assertEqual(multi_children.returncode, 0, multi_children.stderr)
+        self.assertEqual(multi_children.stdout, first_children.stdout + second.stdout)
+        self.assertIn("sub body", multi_children.stdout)
+
+    def test_multi_section_mixed_forms(self) -> None:
+        self._write_outline_fixture()
+        multi = self._run(
+            "rules",
+            "§1",
+            "# 实现类 teammate prompt 模板",
+            "2 领域消息（广播帧，`data` 键）",
+        )
+        first = self._run("rules", "§1")
+        title = self._run("rules", "实现类 teammate prompt 模板")
+        second = self._run("rules", "§2")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(title.returncode, 0, title.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, first.stdout + title.stdout + second.stdout)
+
+    def test_multi_section_all_or_nothing(self) -> None:
+        self._write_outline_fixture()
+        result = self._run("rules", "§1", "§999 不存在")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown section", result.stderr)
+        self.assertIn("argument='§999 不存在'", result.stderr)
+        result_title = self._run("rules", "§2", "不存在的标题")
+        self.assertEqual(result_title.returncode, 1)
+        self.assertEqual(result_title.stdout, "")
+        self.assertIn("unknown heading", result_title.stderr)
+        self.assertIn("不存在的标题", result_title.stderr)
+
+    def test_all_syntax_checked_before_target_resolution(self) -> None:
+        # 目标也不存在时，写法错误仍先报 exit 2（不是 unknown contract 的 exit 1）。
+        result = self._run("ghost", "§1", "§x 标题")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("invalid section number", result.stderr)
+
+    def test_outline_list_selftest_reject_multiple_positional_sections(self) -> None:
+        result = self._run("--outline", "rules", "§1", "§2")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("positional", result.stderr)
+        listed = self._run("--list", "rules", "§1", "§2")
+        self.assertEqual(listed.returncode, 2)
+        self.assertEqual(listed.stdout, "")
+        self.assertIn("--outline <stem>", listed.stderr)
+        selftest = self._run("--selftest", "§1", "§2")
+        self.assertEqual(selftest.returncode, 2)
+        self.assertEqual(selftest.stdout, "")
+        self.assertIn("takes no other arguments", selftest.stderr)
+
 
 class MiniDocsTargetTest(unittest.TestCase):
     """docs 目标寻址的边界：临时目录造 `docs/agents` + `docs/components`，经 `--docs-dir`。
@@ -442,6 +711,37 @@ class MiniDocsTargetTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("frame_contracts/sample.md", result.stdout)
         self.assertNotIn("docs/agents/sample.md", result.stdout)
+
+    def test_plain_outline_row_slices_by_title(self) -> None:
+        raw = self._run("plain", "# 标题没编号")
+        bare = self._run("plain", "标题没编号")
+        self.assertEqual(raw.returncode, 0, raw.stderr)
+        self.assertEqual(bare.returncode, 0, bare.stderr)
+        self.assertIn("body", bare.stdout)
+        self.assertEqual(raw.stdout, bare.stdout)
+        outline = self._run("--outline", "plain")
+        self.assertEqual(outline.returncode, 0, outline.stderr)
+        lines = [line for line in outline.stdout.splitlines() if line.strip() == "# 标题没编号"]
+        self.assertEqual(len(lines), 1, outline.stdout)
+        indented = self._run("plain", lines[0])
+        self.assertEqual(indented.returncode, 0, indented.stderr)
+        self.assertEqual(indented.stdout, bare.stdout)
+
+    def test_plain_outline_row_unknown_title_exits_1(self) -> None:
+        result = self._run("plain", "# 没有这个标题")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown heading", result.stderr)
+        self.assertIn("标题没编号", result.stderr)
+
+    def test_multi_section_from_docs_target(self) -> None:
+        first = self._run("numbered", "§1")
+        second = self._run("numbered", "§7")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        multi = self._run("numbered", "§1", "§7")
+        self.assertEqual(multi.returncode, 0, multi.stderr)
+        self.assertEqual(multi.stdout, first.stdout + second.stdout)
 
 
 if __name__ == "__main__":
