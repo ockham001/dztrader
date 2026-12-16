@@ -30,9 +30,10 @@
 //    `expire_connect_timeout_for_test()`。
 // 3. TimerQueue 使用真实 `steady_clock`：本文件只对 0 秒缩时定时器调用 `tick()`；
 //    非 0 定时器（30s / 10s / 5min / 3s）只断言排定与取消，不等待。
-// 4. 真正的 TdApi 拆除 / 事件路由 / 三态推送 / 自动重登排程属于 #911（TestHarness 直调
-//    `AccountSession::on_*`，不经过 TdSpi → 事件队列 → TdApi）。本文件验证跨日回报置位 +
-//    一次性消费 + 会话可观察面，不覆盖 TdApi 取走标志后的 `disconnect_account_by_id`。
+// 4. 真正的 TdApi 装配 / 事件路由 / 三态推送 / 断开由 #911 的 `td_api_assembly_test` 覆盖
+//    （真实 TdSpi → 事件队列 → TdApi）；`TdApi` 自动重登排程（依赖真实墙钟登录时刻表）与
+//    跨日登出标志消费后的 `disconnect_account_by_id` 仍未覆盖。本文件经 TestHarness 直调
+//    `AccountSession::on_*`，验证跨日回报置位 + 一次性消费 + 会话可观察面。
 // 5. 断线重连时生产 `on_front_disconnected` 会清空 `holdings_`，因此「重登新交易日」路径上
 //    `set_trading_day` 的持仓 `on_day_switch` 迭代的是空表；新日行数值来自新日基准查询快照。
 //    活持仓 today→yd 的 `on_day_switch` 语义由直接调用公开 `set_trading_day` 的用例单独锁定

@@ -1,6 +1,8 @@
 #ifndef DZTRADER_CTP_TESTS_FAKE_CTP_FAKE_TRADER_API_H_
 #define DZTRADER_CTP_TESTS_FAKE_CTP_FAKE_TRADER_API_H_
 
+#include <string>
+
 #include <ThostFtdcTraderApi.h>
 
 #include "fake_ctp_backend.h"
@@ -46,6 +48,18 @@ public:
 private:
     FakeCtpBackend& backend_;
 };
+
+/// 链接期静态工厂 `CThostFtdcTraderApi::CreateFtdcTraderApi` 使用的进程级测试后端
+/// （#911 装配/L3 用例：`TdApi` 走生产无工厂路径，经静态工厂创建假 API；用例由此读取
+/// 控制面/请求记录，并经 `registered_spi` 拿到真实 `TdSpi*`）。用例 TearDown 调 `reset()`。
+FakeCtpBackend& factory_backend();
+
+/// 链接期 `CThostFtdcTraderApi::GetApiVersion()` 返回的版本串（默认 "6.7.13"）。
+/// 测试可覆盖以验证 `AccountSession::open()` 把版本写入状态机（#911）。
+void set_factory_api_version(std::string version);
+
+/// 恢复默认版本串 "6.7.13"。
+void reset_factory_api_version();
 
 }  // namespace dztrader::ctp::test
 

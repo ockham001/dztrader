@@ -1,7 +1,9 @@
 #include "fake_trader_api.h"
 
 #include <stdexcept>
+#include <string>
 #include <type_traits>
+#include <utility>
 
 namespace dztrader::ctp::test {
 
@@ -167,16 +169,27 @@ int FakeTraderApi::ReqOrderAction(CThostFtdcInputOrderActionField* pInputOrderAc
 
 namespace {
 
-/// 工厂创建的 API 共用的默认测试后端（函数内静态，避免静态初始化顺序问题）。
-dztrader::ctp::test::FakeCtpBackend& factory_backend() {
-    static dztrader::ctp::test::FakeCtpBackend backend;
-    return backend;
+/// 链接期 `GetApiVersion()` 的版本串存储（函数内静态，避免静态初始化顺序问题）。
+std::string& factory_api_version_storage() {
+    static std::string version = "6.7.13";
+    return version;
 }
 
 }  // namespace
 
-CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
-    return new dztrader::ctp::test::FakeTraderApi(factory_backend());
+dztrader::ctp::test::FakeCtpBackend& dztrader::ctp::test::factory_backend() {
+    static FakeCtpBackend backend;
+    return backend;
 }
 
-const char* CThostFtdcTraderApi::GetApiVersion() { return "6.7.13"; }
+void dztrader::ctp::test::set_factory_api_version(std::string version) {
+    factory_api_version_storage() = std::move(version);
+}
+
+void dztrader::ctp::test::reset_factory_api_version() { factory_api_version_storage() = "6.7.13"; }
+
+CThostFtdcTraderApi* CThostFtdcTraderApi::CreateFtdcTraderApi(const char*, bool) {
+    return new dztrader::ctp::test::FakeTraderApi(dztrader::ctp::test::factory_backend());
+}
+
+const char* CThostFtdcTraderApi::GetApiVersion() { return factory_api_version_storage().c_str(); }
