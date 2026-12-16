@@ -48,10 +48,11 @@ void FakeTraderApi::RegisterFront(char* pszFrontAddress) {
     }
 }
 
-// 11 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
+// 13 个业务 Req 方法（Authenticate / UserLogin / SettlementInfoConfirm / QryInstrument /
 // QryInvestorPosition / QryTradingAccount / QrySettlementInfo / OrderInsert / OrderAction /
-// UserPasswordUpdate / TradingAccountPasswordUpdate）统一口径（ADR 0085 决策 3 / #909 / #910 /
-// #931；其余手写方法是控制面，见上）：
+// UserPasswordUpdate / TradingAccountPasswordUpdate / FromBankToFutureByFuture /
+// FromFutureToBankByFuture）统一口径（ADR 0085 决策 3 / #909 / #910 / #931 / #932；其余手写
+// 方法是控制面，见上）：
 // - 同步返回码按 `FakeRequestKind` 的 FIFO 队列优先、标量回落；
 // - 非空指针记录请求字段 / nRequestID / 虚拟时钟；
 // - 发送成功（返回码 0）时由后端消费故障注入/脚本步骤并生成柜台侧待泵回调；
@@ -212,6 +213,34 @@ int FakeTraderApi::ReqTradingAccountPasswordUpdate(
                                                     backend_.now_ms()});
         if (ret == 0) {
             backend_.on_request(FakeRequestKind::kTradingAccountPasswordUpdate, nRequestID);
+        }
+    }
+    return ret;
+}
+
+int FakeTraderApi::ReqFromBankToFutureByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                               int nRequestID) {
+    auto guard = backend_.lock();
+    const int ret = backend_.consume_return_code(FakeRequestKind::kFromBankToFuture);
+    if (pReqTransfer != nullptr) {
+        backend_.from_bank_to_future_requests.push_back(
+            FakeTransferRequest{*pReqTransfer, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kFromBankToFuture, nRequestID);
+        }
+    }
+    return ret;
+}
+
+int FakeTraderApi::ReqFromFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
+                                               int nRequestID) {
+    auto guard = backend_.lock();
+    const int ret = backend_.consume_return_code(FakeRequestKind::kFromFutureToBank);
+    if (pReqTransfer != nullptr) {
+        backend_.from_future_to_bank_requests.push_back(
+            FakeTransferRequest{*pReqTransfer, nRequestID, backend_.now_ms()});
+        if (ret == 0) {
+            backend_.on_request(FakeRequestKind::kFromFutureToBank, nRequestID);
         }
     }
     return ret;

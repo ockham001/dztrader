@@ -25,6 +25,7 @@ import type { MoreMenuItem } from '@/components/shared/MoreMenu.vue'
 import StatusIndicator from '@/components/shared/StatusIndicator.vue'
 import TdAccountFormModal from '@/components/trading/TdAccountFormModal.vue'
 import TdAccountPasswordDialog from '@/components/trading/TdAccountPasswordDialog.vue'
+import TdAccountTransferDialog from '@/components/trading/TdAccountTransferDialog.vue'
 import TdAutoLoginPanel from '@/components/trading/TdAutoLoginPanel.vue'
 import type { TdAccountFormValue } from '@/components/trading/TdAccountFormModal.vue'
 import {
@@ -577,35 +578,55 @@ function loginTimeText(row: TdAccountRow): string {
   return text === '' ? TD_UNAVAILABLE_TEXT : text
 }
 
-// ===== 修改密码（#931；契约 rest §2.9.18 / 契约 webui-ws §5 第 21 条）=====
+// ===== 修改密码（#931；契约 rest §2.9.18）与出入金（#932；契约 rest §2.9.19）=====
 
 /**
- * 「修改密码」不可用原因（空串 = 可用）：仅 admin、目标网关 Running、账户 Ready 可用。
+ * 账户级操作（改密 / 出入金）不可用原因（空串 = 可用；`actionText` 拼进「账户未就绪」句尾）：
+ * 仅 admin、目标网关 Running、账户 Ready 可用。
  * 账户在线判据复用唯一实现 `isTdAccountReady`（#792 / ADR 0079 Amend）：状态镜像优先，
  * 镜像缺失时回落 REST 信封 `online_accounts`——交易账户页不加载委托/资金 REST 信封，
  * 无信封可回落（传空集合），状态帧未到达时保守判为未就绪（不用进度端点猜测在线）。
- * 暂停交易（`tradingPaused`）**不阻止**改密——暂停只拦报单，不改变账户在线判定；
- * 不可用项仍展示，`title` 承载可读原因。
+ * 暂停交易（`tradingPaused`）**不阻止**改密与出入金（契约 rest §2.9.18/§2.9.19）——暂停只拦报单，
+ * 不改变账户在线判定；不可用项仍展示，`title` 承载可读原因。
  */
-function passwordBlockedText(row: TdAccountRow): string {
+function accountOpsBlockedText(row: TdAccountRow, actionText: string): string {
   if (!auth.isAdmin) return READ_ONLY_HINT
   if (removePending.value) return REMOVING_HINT
   if (!row.gatewayRunning) return GATEWAY_NOT_RUNNING_HINT
   if (!isTdAccountReady(row.account_id, store.statuses, [])) {
-    return '账户未就绪（未登录或离线），无法修改密码'
+    return `账户未就绪（未登录或离线），无法${actionText}`
   }
   return ''
 }
 
-/** 行级「更多」菜单项（当前仅有「修改密码」；共享 MoreMenu 为后续出入金等项预留） */
+function passwordBlockedText(row: TdAccountRow): string {
+  return accountOpsBlockedText(row, '修改密码')
+}
+
+function transferBlockedText(row: TdAccountRow): string {
+  return accountOpsBlockedText(row, '出入金')
+}
+
+/** 行级「更多」菜单项（「出入金」「修改密码」；顺序按契约文字，出入金在前） */
 function rowMenuItems(row: TdAccountRow): MoreMenuItem[] {
-  const blocked = passwordBlockedText(row)
+  const transferBlocked = transferBlockedText(row)
+  const passwordBlocked = passwordBlockedText(row)
   return [
+    {
+      key: 'transfer',
+      label: '出入金',
+      disabled: transferBlocked !== '',
+      title: transferBlocked !== ''
+        ? transferBlocked
+        : '办理银行账户与期货账户之间的入金/出金',
+    },
     {
       key: 'change_password',
       label: '修改密码',
-      disabled: blocked !== '',
-      title: blocked !== '' ? blocked : '修改该账户的交易登录密码或资金密码',
+      disabled: passwordBlocked !== '',
+      title: passwordBlocked !== ''
+        ? passwordBlocked
+        : '修改该账户的交易登录密码或资金密码',
     },
   ]
 }
@@ -614,15 +635,29 @@ const passwordRow = ref<TdAccountRow | null>(null)
 const passwordAccountName = computed<string>(() => (
   passwordRow.value === null ? '' : store.displayName(passwordRow.value.account_id)
 ))
+const transferRow = ref<TdAccountRow | null>(null)
+const transferAccountName = computed<string>(() => (
+  transferRow.value === null ? '' : store.displayName(transferRow.value.account_id)
+))
 
 function onRowMenuSelect(row: TdAccountRow, key: string): void {
-  if (key !== 'change_password') return
-  if (passwordBlockedText(row) !== '') return
-  passwordRow.value = row
+  if (key === 'change_password') {
+    if (passwordBlockedText(row) !== '') return
+    passwordRow.value = row
+    return
+  }
+  if (key === 'transfer') {
+    if (transferBlockedText(row) !== '') return
+    transferRow.value = row
+  }
 }
 
 function closePasswordDialog(): void {
   passwordRow.value = null
+}
+
+function closeTransferDialog(): void {
+  transferRow.value = null
 }
 </script>
 
@@ -864,8 +899,8 @@ function closePasswordDialog(): void {
                   >
                     <Icon name="Delete" :size="14" />
                   </button>
-                  <!-- 共享「更多」菜单（#931）：仅 admin + 目标网关 Running + 账户 Ready 可用；
-                       暂停交易不阻止改密。不可用项仍展示并给出原因（title）。 -->
+                  <!-- 共享「更多」菜单（#931/#932）：仅 admin + 目标网关 Running + 账户 Ready 可用；
+                       暂停交易不阻止改密与出入金。不可用项仍展示并给出原因（title）。 -->
                   <MoreMenu
                     :items="rowMenuItems(row)"
                     :aria-label="`更多操作：${store.displayName(row.account_id)}`"
@@ -1029,6 +1064,14 @@ function closePasswordDialog(): void {
       :account-id="passwordRow?.account_id ?? ''"
       :account-name="passwordAccountName"
       @close="closePasswordDialog"
+    />
+
+    <!-- 交易账户出入金弹窗（#932）：入口 = 行操作列「更多」→「出入金」 -->
+    <TdAccountTransferDialog
+      :open="transferRow !== null"
+      :account-id="transferRow?.account_id ?? ''"
+      :account-name="transferAccountName"
+      @close="closeTransferDialog"
     />
   </article>
 </template>

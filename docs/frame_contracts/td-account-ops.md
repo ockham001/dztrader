@@ -11,7 +11,7 @@
 **实现状态**：
 
 - **改密两帧已接线**（#931）：`PASSWORD_UPDATE_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/password` 写入（rest §2.9.18），td 消费并调用 CTP `ReqUserPasswordUpdate` / `ReqTradingAccountPasswordUpdate`；`PASSWORD_UPDATE_RSP` 由 td 写出、dzweb 转发 WS `td_password_update_rsp`（webui-ws §2.2）。登录密码成功同步配置的语义见契约 td-config §2.5；密码永不出现在 WS/通知/日志/REST 响应。
-- **出入金三帧仍未接线**：td 仅产出 `TRANSFER_RSP`/`TRANSFER_RTN`，`TRANSFER_REQ` 无生产者（td 未实现对应 CTP 请求调用）；且 td 当前仅接线银行→期货方向（`OnRsp`/`OnRtnFromBankToFutureByFuture`），`trade_code="202002"`（期货→银行）无响应处理，接线时需补对应 SPI 回调。dzweb 无消费、无镜像 domain、无 WS 消息、无 REST 端点、前端无入口。本契约先定义语义，实现滞后按总则 §11.3 checklist 跟踪。
+- **出入金三帧已接线**（#932）：`TRANSFER_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/transfer` 写入（rest §2.9.19），td 消费并调用 CTP `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`；两方向 `OnRsp*`/`OnRtn*`/`OnErrRtn*` 全部接线；RSP 仅作即时失败/拒绝通道、RTN 为银行最终结果；结果均带 `request_id`；`TRANSFER_RSP`/`TRANSFER_RTN` 由 dzweb 转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2）。银行余额查询独立帧（1046/1047）在 #934、流水/回调事件在 #933/#935/#936，仍未接线。
 
 ---
 
@@ -21,16 +21,16 @@
 
 | 字段 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `account_id` | string | 是 | 目标交易账户 ID（柜台真实投资者代码） |
-| `trade_code` | string | 是 | CTP 交易代码：`"202001"`=银行→期货，`"202002"`=期货→银行，`"204002"`=查询 |
-| `bank_id` | string | 否 | 银行代码 |
-| `bank_account` | string | 否 | 银行账号 |
-| `bank_password` | string | 否 | 银行密码（敏感，见"安全约束"） |
-| `future_password` | string | 否 | 期货资金密码（敏感，见"安全约束"） |
-| `currency_id` | string | 否 | 币种，如 `"CNY"` |
-| `trade_amount` | number | 是 | 金额 |
-| `cust_type` | int | 否 | 0=个人，1=机构 |
-| `request_id` | int | 否 | 请求追踪 ID |
+| `account_id` | string | 是 | 目标交易账户 ID（柜台真实投资者代码）；非空且 ≤ 12 字节（CTP `InvestorIDType[13]`） |
+| `trade_code` | string | 是 | CTP 交易代码：只允许 `"202001"`=入金（银行→期货）、`"202002"`=出金（期货→银行）；`"204002"` 已删除 |
+| `bank_id` | string | 是 | 银行代码；非空且 ≤ 3 字节（CTP `BankIDType[4]`） |
+| `bank_account` | string | 是 | 银行账号；非空且 ≤ 40 字节（CTP `BankAccountType[41]`） |
+| `bank_password` | string | 是 | 银行密码（敏感，见"安全约束"）；非空且 ≤ 40 字节（CTP `PasswordType[41]`） |
+| `future_password` | string | 是 | 期货资金密码（敏感，见"安全约束"）；非空且 ≤ 40 字节（CTP `PasswordType[41]`） |
+| `currency_id` | string | 否 | 币种；可缺省，缺省/空串按 `"CNY"`；非空时 ≤ 3 字节（CTP `CurrencyIDType[4]`） |
+| `trade_amount` | number | 是 | 金额；有限 number 且 > 0 |
+| `cust_type` | int | 否 | 0=个人（缺省），1=机构；其它值非法 |
+| `request_id` | int | 是 | 请求追踪 ID（正整数 1..INT32_MAX）；RSP/RTN 原样回填 |
 
 ```json
 {
@@ -49,31 +49,38 @@
 
 ### TransferRsp
 
-`TRANSFER_RSP`（`OnRsp` 即时响应）与 `TRANSFER_RTN`（`OnRtn` 银行权威结果）共用本 schema。
+`TRANSFER_RSP`（即时失败/拒绝通道）与 `TRANSFER_RTN`（银行权威最终结果）共用本 schema；语义见下节。
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `account_id` | string | 目标交易账户 ID（柜台真实投资者代码） |
+| `request_id` | int | 原样回填请求的平台追踪 ID（正整数）；`RequestID` 回显 > 0 时直接回填，回显为 0/缺失且无法唯一关联时为 0（不误清前端 pending） |
 | `trade_code` | string | 原样回传请求的交易代码 |
-| `error_id` | int | 0=成功；非 0 为 CTP 错误码 |
+| `error_id` | int | 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1） |
 | `error_msg` | string | 错误描述（UTF-8；成功为空串） |
-| `bank_balance` | number | CTP 出入金字段无银行余额，恒 0 |
 | `trade_amount` | number | 金额 |
-| `transfer_status` | string | CTP `TransferStatus` 原始单字符，值语义以 CTP 官方文档为准；空串=CTP 未返回（`'\0'`） |
+| `transfer_status` | string | CTP `TransferStatus` 原始单字符，值语义以 CTP 官方文档为准（`"1"`=CTP `THOST_FTDC_TRFS_Repealed` 被冲正）；空串=CTP 未返回（`'\0'`） |
 | `time` | int | 距午夜秒数；-1=CTP `TradeTime` 缺失/非法，0=午夜 |
 
 ```json
 {
   "account_id": "00001",
+  "request_id": 42,
   "trade_code": "202001",
   "error_id": 0,
   "error_msg": "",
-  "bank_balance": 0.0,
   "trade_amount": 10000.0,
   "transfer_status": "0",
   "time": 34200
 }
 ```
+
+### TransferRsp / TransferRtn 语义
+
+- **RSP 是即时失败/拒绝通道**：只有失败才写——CTP `OnRspFromBankToFutureByFuture` / `OnRspFromFutureToBankByFuture` 的 `ErrorID != 0`、`OnErrRtnBankToFutureByFuture` / `OnErrRtnFutureToBankByFuture`、命中在途的 `OnRspError`、td 本地失败/拒绝（已配置账户但无会话 / 会话未 Ready / CTP `Req*` 同步返回非 0：`error_id=1` + 可读中文 `error_msg`）。CTP `OnRsp*` 的 `ErrorID == 0` 或响应缺失**不写 RSP**，继续等 RTN；成功结果只由 RTN 表达。
+- **RTN 是银行权威最终结果**：`OnRtnFromBankToFutureByFuture` / `OnRtnFromFutureToBankByFuture` 写 RTN；`error_id != 0` 或 `transfer_status == "1"`（CTP `THOST_FTDC_TRFS_Repealed`，被冲正）为失败/被冲正，其余 `error_id == 0` 视为成功。
+- **`request_id` 关联**：dzweb 为每笔请求分配唯一正整数 `request_id` 并写入 REQ；td 在账户级短时在途表维护平台 `request_id` 与 CTP `nRequestID`/请求字段（交易代码、金额、银行代码/账号、币种、客户类型）的映射，构造请求时把平台 `request_id` 写入 CTP `CThostFtdcReqTransferField.RequestID` 回显字段。`OnRsp*`/`OnRspError` 按 CTP `nRequestID` 查表回填；`OnRtn*`/`OnErrRtn*` 无 `nRequestID`：`RequestID` 回显值 > 0 时**直接作为 `request_id`**（在途表有唯一条目则一并清理；无在途项时按迟到结果处理，仍走重复终态去重、不影响任何 pending）；只有回显为 0/缺失时才按账户 + 业务键（`trade_code`/`trade_amount`/`bank_id`/`bank_account`/`currency_id`/`cust_type`）唯一匹配；仍无法唯一关联时仍写结果帧但 `request_id=0`、照常发通知、且不清任何在途/前端 pending。在途项在终态结果（RSP 失败 / RTN / `OnErrRtn` 命中）后清理；断线/重连按会话生命周期清理。
+- **幂等**：同一终态结果重复到达（重复 `OnRtn`/`OnErrRtn`/`OnRsp`）td 只记日志丢弃，不重复写帧、不重复通知；迟到且能匹配 `request_id` 的 RTN 仍写帧，前端按 `request_id` 幂等（已在终态不重复改状态；30 秒未确认后迟到的匹配结果仍可更新当前弹窗终态）。
 
 ### PasswordUpdateReq
 
@@ -126,21 +133,24 @@
 ## DZ_FRAME_TD_TRANSFER_REQ
 
 **语义**：发起出入金请求
-**数据流**：形态 1（总则 §4.2）——dzweb → td（payload `account_id` 路由）；前端入口与 dzweb 发送均**未接线**
+**数据流**：形态 1（总则 §4.2）——dzweb → td（payload `account_id` 路由）；dzweb 生产者为 `POST /api/td/accounts/{account_id}/transfer`（rest §2.9.19）；前端入口 = 交易账户行「更多」菜单 →「出入金」弹窗
 **Payload**：JSON（TransferReq）
-**时序与触发**：用户发起 → td 调用 CTP 请求；响应分两段：`TRANSFER_RSP` 即时返回受理/拒绝结果，`TRANSFER_RTN` 在银行异步结果到达后返回（可能缺失）
+**时序与触发**：用户发起 → dzweb 校验、分配正整数 `request_id` 并写本帧（响应只表示已写入事件通道）→ td 校验后立即调用对应的 CTP 请求（`trade_code="202001"` → `ReqFromBankToFutureByFuture`，`"202002"` → `ReqFromFutureToBankByFuture`；非法请求/非本网关账户只记日志丢弃，不写帧、不通知；已配置账户但无会话/未 Ready/同步发送失败写失败 RSP + 失败通知）。`TRANSFER_RSP` 是即时失败/拒绝通道（成功不写），`TRANSFER_RTN` 在银行异步结果到达后写（可能缺失）。
 
 ---
 
 ## DZ_FRAME_TD_TRANSFER_RSP / DZ_FRAME_TD_TRANSFER_RTN
 
-**语义**：出入金即时响应（RSP）/ 银行权威结果（RTN）
-**数据流**：形态 4（总则 §4.2）——td → dzweb；消费、镜像 domain、WS 消息均**未接线**
+**语义**：出入金即时失败/拒绝（RSP）/ 银行权威最终结果（RTN）
+**数据流**：形态 4（总则 §4.2）——td → dzweb → 前端；dzweb 原样转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2），帧转发、非镜像域、不进 snapshot/`td_recent`、不触发 `data_changed`、不按在线账户过滤
 **Payload**：JSON（TransferRsp）
 **时序与触发**：
-- RSP：td 收到 CTP `OnRsp` 时写，每个被受理的 REQ 必回一条；仅表示"已受理"，不代表银行处理成功
-- RTN：td 收到 CTP `OnRtn` 时写，携带银行权威结果；同一笔请求可能缺失
-- 最终状态以 RTN 的 `error_id`/`transfer_status` 为准；前端 pending 清除与 RTN 修正语义在接线时按此实现
+- RSP：仅失败时写（`OnRsp*` 的 `ErrorID != 0`、`OnErrRtn*`、命中在途的 `OnRspError`、td 本地失败/拒绝）；CTP `OnRsp*` 成功或缺失不写 RSP，继续等 RTN。
+- RTN：`OnRtn*` 到达时写，携带银行权威最终结果；`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，其余 `error_id == 0` 视为成功。
+- **在途与幂等**：按「TransferRsp / TransferRtn 语义」的 `request_id` 关联顺序回填；在途项在终态结果（RSP 失败 / RTN / `OnErrRtn` 命中）后清理，断线/重连按会话生命周期清理；重复终态结果 td 只记日志丢弃，不重复写帧、不重复通知；迟到且能匹配 `request_id` 的 RTN 仍写帧。
+- **每次最终结果通知**：每次最终结果（RSP 拒绝、RTN 成功/失败/被冲正、td 本地失败）由 td 发一条 `NOTIFY_UI`（带 `account_id`、`popup=false`，仅进消息中心；不新增 toast 白名单，契约 notify-ui）；正文含账户展示名、方向（入金/出金）、金额、结果与可读原因（`error_msg` 优先，空时用 `错误码 N` 中文兜底），不含任何密码。
+- **置脏资金刷新**：出入金响应 / RTN / `OnErrRtn*` 置脏资金刷新（ADR 0055 保留），两方向均触发。
+- **镜像与前端义务**：无镜像域；前端按 `account_id + request_id` 关联当前弹窗请求——`request_id=0` 或未匹配到当前在途请求的结果不修改弹窗 pending/终态；重复/迟到结果幂等，已在终态不重复改状态；30 秒未收到 RTN 只显示「结果未确认，请到转账流水/资金面板核对」、不自动重试、不自动关闭；30 秒未确认后迟到的匹配结果（RTN 或 RSP 失败）仍可更新当前弹窗终态一次；`notify_ui` 永不作为 pending 清除信号；密码不入本地存储/日志/通知/WS/REST（webui-ws §5 第 22 条）。
 
 ---
 
@@ -174,12 +184,12 @@
 
 - `null` 出现在任何位置均非法；未知字段忽略（总则 §8）
 - 解码行为提示：`NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT` 对缺失字段回退默认值、对整体 payload 为 `null` 解码为全默认结构（不抛错）；接线时的 handler 必须按本节显式校验（`account_id` 非空、`password_type` 取值等），不得依赖解码错误
-- TransferReq：`account_id`/`trade_code`/`trade_amount` 必填；`trade_code` 取值为 `"202001"`/`"202002"`/`"204002"`
+- TransferReq：`account_id` 必填、非空且 ≤ 12 字节（CTP `InvestorIDType[13]`）；`trade_code` 必填、只允许 `"202001"`（入金/银行→期货）与 `"202002"`（出金/期货→银行），`"204002"` 已删除；`bank_id` 必填、非空且 ≤ 3 字节（`BankIDType[4]`）；`bank_account` 必填、非空且 ≤ 40 字节（`BankAccountType[41]`）；`bank_password`/`future_password` 必填、非空且各 ≤ 40 字节（`PasswordType[41]`）；`currency_id` 可缺省，缺省/空串按 `"CNY"`，非空时 ≤ 3 字节（`CurrencyIDType[4]`）；`trade_amount` 必填、有限 number 且 > 0；`cust_type` 可选，取 0/1（缺省 0）；`request_id` 必填、JSON 整数且 1..INT32_MAX；超长/非法字段一律拒绝，不静默截断
 - PasswordUpdateReq：`account_id`/`password_type`/`old_password`/`new_password`/`request_id` 必填；`password_type` ∈ {`"U"`, `"A"`}；`request_id` 为 JSON 整数且 1..INT32_MAX；`account_id` 非空且 ≤ 12 字节；`old_password`/`new_password` 非空且各 ≤ 40 字节；`currency_id` 在 `"A"` 时必填、string、非空且 ≤ 3 字节，在 `"U"` 时忽略（不校验）；超长字段一律拒绝，不静默截断
-- td 的帧处理校验：解析失败/字段非法/`request_id` 非正整数或账户不在本进程配置 → 只记日志丢弃，不写帧、不通知；已配置但无会话/未就绪/CTP 同步发送失败 → 写失败 RSP（`error_id=1`、可读 `error_msg`）并发失败通知；不等待、不自动重试
+- td 的帧处理校验：解析失败/字段非法/`request_id` 非正整数或账户不在本进程配置 → 只记日志丢弃，不写帧、不通知；已配置但无会话/未就绪/CTP 同步发送失败 → 写失败 RSP（`error_id=1`、可读 `error_msg`）并发失败通知；`trade_code` 仅 `202001`/`202002`（`204002` 已删除）；不等待、不自动重试
 - 本组帧非设置类可回滚请求，不适用总则 §8 四件套；失败经对应 RSP/RTN 的 `error_id`/`error_msg` 传达
 
 ## 安全约束
 
-- `bank_password`/`future_password`/`old_password`/`new_password` 在事件通道 SHM 内明文传输（与本地 IPC 现状一致）；各进程禁止将 payload 原文落日志，禁止 WS/REST 回显
+- `bank_password`/`future_password`/`old_password`/`new_password` 在事件通道 SHM 内明文传输（与本地 IPC 现状一致）；各进程禁止将 payload 原文落日志，禁止 WS/REST 回显；td 日志只记 `account_id`/`trade_code`/`request_id`/`amount`/`error_id`/`ret` 等非敏感字段，禁止打印整 payload
 - RSP/RTN 不含任何密码字段；错误响应体与 `NOTIFY_UI` 通知正文不得回显密码；td 只在内存中保留改密过程中的新密码用于成功后写回配置，日志只记 `account_id`/`password_type`/`request_id`/`error_id` 等非敏感字段；前端密码输入框不回显、不写 localStorage/日志

@@ -163,6 +163,70 @@ void FakeCtpBackend::inject_rtn_trade(CThostFtdcTradeField trade, std::chrono::m
     inject_callback(std::move(callback), delay);
 }
 
+void FakeCtpBackend::inject_rsp_from_bank_to_future(int request_id,
+                                                    CThostFtdcReqTransferField field,
+                                                    std::optional<CThostFtdcRspInfoField> rsp_info,
+                                                    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRspFromBankToFuture;
+    callback.request_id = request_id;
+    callback.is_last = true;
+    callback.req_transfer = field;
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rsp_from_future_to_bank(int request_id,
+                                                    CThostFtdcReqTransferField field,
+                                                    std::optional<CThostFtdcRspInfoField> rsp_info,
+                                                    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRspFromFutureToBank;
+    callback.request_id = request_id;
+    callback.is_last = true;
+    callback.req_transfer = field;
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_from_bank_to_future(CThostFtdcRspTransferField rsp_transfer,
+                                                    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnFromBankToFuture;
+    callback.rsp_transfer = rsp_transfer;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_from_future_to_bank(CThostFtdcRspTransferField rsp_transfer,
+                                                    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnFromFutureToBank;
+    callback.rsp_transfer = rsp_transfer;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_err_rtn_bank_to_future(
+    std::optional<CThostFtdcReqTransferField> req_transfer,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kErrRtnBankToFuture;
+    callback.req_transfer = std::move(req_transfer);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_err_rtn_future_to_bank(
+    std::optional<CThostFtdcReqTransferField> req_transfer,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kErrRtnFutureToBank;
+    callback.req_transfer = std::move(req_transfer);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
     auto guard = lock();
     clock_ = std::move(clock_ms);
@@ -246,6 +310,14 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &trading_account_password_update_return_codes;
             scalar = &trading_account_password_update_return_code;
             break;
+        case FakeRequestKind::kFromBankToFuture:
+            queue = &from_bank_to_future_return_codes;
+            scalar = &from_bank_to_future_return_code;
+            break;
+        case FakeRequestKind::kFromFutureToBank:
+            queue = &from_future_to_bank_return_codes;
+            scalar = &from_future_to_bank_return_code;
+            break;
     }
     if (queue != nullptr && !queue->empty()) {
         const int code = queue->front();
@@ -311,6 +383,18 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                             ? CThostFtdcOrderActionField{}
                             : to_order_action_field(cancel_requests.back().field);
                     break;
+                case FakeRequestKind::kFromBankToFuture:
+                    callback.kind = FakeCallbackKind::kErrRtnBankToFuture;
+                    callback.req_transfer = from_bank_to_future_requests.empty()
+                                                ? CThostFtdcReqTransferField{}
+                                                : from_bank_to_future_requests.back().field;
+                    break;
+                case FakeRequestKind::kFromFutureToBank:
+                    callback.kind = FakeCallbackKind::kErrRtnFutureToBank;
+                    callback.req_transfer = from_future_to_bank_requests.empty()
+                                                ? CThostFtdcReqTransferField{}
+                                                : from_future_to_bank_requests.back().field;
+                    break;
                 case FakeRequestKind::kAuthenticate:
                 case FakeRequestKind::kUserLogin:
                 case FakeRequestKind::kSettlementConfirm:
@@ -320,7 +404,7 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                 case FakeRequestKind::kQrySettlementInfo:
                 case FakeRequestKind::kUserPasswordUpdate:
                 case FakeRequestKind::kTradingAccountPasswordUpdate:
-                    // 防御性回落：kErrRtn 只对报单录入/撤单有异步错误回报语义，其它 9 类
+                    // 防御性回落：kErrRtn 只对报单录入/撤单/出入金有异步错误回报语义，其它类
                     // 按 kReject 路径处理。
                     push_callback(reject_callback(kind, request_id, step), due);
                     return;
@@ -574,6 +658,10 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
             callbacks.push_back(std::move(callback));
             return callbacks;
         }
+        case FakeRequestKind::kFromBankToFuture:
+        case FakeRequestKind::kFromFutureToBank:
+            // #932：与报单录入同型——受理成功不产生即时回调，结果由用例注入。
+            return callbacks;
     }
     return callbacks;
 }
@@ -626,6 +714,18 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             callback.kind = FakeCallbackKind::kRspTradingAccountPasswordUpdate;
             break;
+        case FakeRequestKind::kFromBankToFuture:
+            callback.kind = FakeCallbackKind::kRspFromBankToFuture;
+            callback.req_transfer = from_bank_to_future_requests.empty()
+                                        ? CThostFtdcReqTransferField{}
+                                        : from_bank_to_future_requests.back().field;
+            break;
+        case FakeRequestKind::kFromFutureToBank:
+            callback.kind = FakeCallbackKind::kRspFromFutureToBank;
+            callback.req_transfer = from_future_to_bank_requests.empty()
+                                        ? CThostFtdcReqTransferField{}
+                                        : from_future_to_bank_requests.back().field;
+            break;
     }
     return callback;
 }
@@ -676,6 +776,8 @@ void FakeCtpBackend::reset() {
     trading_account_query_requests.clear();
     user_password_update_requests.clear();
     trading_account_password_update_requests.clear();
+    from_bank_to_future_requests.clear();
+    from_future_to_bank_requests.clear();
 
     cancel_return_code = 0;
     cancel_return_codes.clear();
@@ -700,6 +802,10 @@ void FakeCtpBackend::reset() {
     user_password_update_return_codes.clear();
     trading_account_password_update_return_code = 0;
     trading_account_password_update_return_codes.clear();
+    from_bank_to_future_return_code = 0;
+    from_bank_to_future_return_codes.clear();
+    from_future_to_bank_return_code = 0;
+    from_future_to_bank_return_codes.clear();
 
     init_called = false;
     released = false;

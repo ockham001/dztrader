@@ -103,6 +103,12 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             return {&backend.trading_account_password_update_return_code,
                     &backend.trading_account_password_update_return_codes};
+        case FakeRequestKind::kFromBankToFuture:
+            return {&backend.from_bank_to_future_return_code,
+                    &backend.from_bank_to_future_return_codes};
+        case FakeRequestKind::kFromFutureToBank:
+            return {&backend.from_future_to_bank_return_code,
+                    &backend.from_future_to_bank_return_codes};
     }
     return {};
 }
@@ -131,6 +137,10 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspUserPasswordUpdate;
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             return FakeCallbackKind::kRspTradingAccountPasswordUpdate;
+        case FakeRequestKind::kFromBankToFuture:
+            return FakeCallbackKind::kRspFromBankToFuture;
+        case FakeRequestKind::kFromFutureToBank:
+            return FakeCallbackKind::kRspFromFutureToBank;
     }
     return FakeCallbackKind::kRspError;
 }
@@ -239,6 +249,26 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             std::strcpy(field.CurrencyID, "CNY");
             return api.ReqTradingAccountPasswordUpdate(&field, request_id);
         }
+        case FakeRequestKind::kFromBankToFuture: {
+            CThostFtdcReqTransferField field{};
+            std::strcpy(field.TradeCode, "202001");
+            std::strcpy(field.BankID, "1");
+            std::strcpy(field.BankAccount, "6222020200112233");
+            std::strcpy(field.AccountID, "acc1");
+            field.TradeAmount = 10000.0;
+            field.RequestID = 42;
+            return api.ReqFromBankToFutureByFuture(&field, request_id);
+        }
+        case FakeRequestKind::kFromFutureToBank: {
+            CThostFtdcReqTransferField field{};
+            std::strcpy(field.TradeCode, "202002");
+            std::strcpy(field.BankID, "1");
+            std::strcpy(field.BankAccount, "6222020200112233");
+            std::strcpy(field.AccountID, "acc1");
+            field.TradeAmount = 500.0;
+            field.RequestID = 43;
+            return api.ReqFromFutureToBankByFuture(&field, request_id);
+        }
     }
     return -999;
 }
@@ -267,6 +297,10 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqUserPasswordUpdate(nullptr, request_id);
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             return api.ReqTradingAccountPasswordUpdate(nullptr, request_id);
+        case FakeRequestKind::kFromBankToFuture:
+            return api.ReqFromBankToFutureByFuture(nullptr, request_id);
+        case FakeRequestKind::kFromFutureToBank:
+            return api.ReqFromFutureToBankByFuture(nullptr, request_id);
     }
     return -999;
 }
@@ -295,6 +329,10 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.user_password_update_requests.size();
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             return backend.trading_account_password_update_requests.size();
+        case FakeRequestKind::kFromBankToFuture:
+            return backend.from_bank_to_future_requests.size();
+        case FakeRequestKind::kFromFutureToBank:
+            return backend.from_future_to_bank_requests.size();
     }
     return 0u;
 }
@@ -323,6 +361,10 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.user_password_update_requests.back().clock_ms;
         case FakeRequestKind::kTradingAccountPasswordUpdate:
             return backend.trading_account_password_update_requests.back().clock_ms;
+        case FakeRequestKind::kFromBankToFuture:
+            return backend.from_bank_to_future_requests.back().clock_ms;
+        case FakeRequestKind::kFromFutureToBank:
+            return backend.from_future_to_bank_requests.back().clock_ms;
     }
     return -1;
 }
@@ -832,6 +874,10 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
                 EXPECT_STREQ(callback.trading_account_password_update->OldPassword, "old-secret");
                 EXPECT_STREQ(callback.trading_account_password_update->NewPassword, "new-secret");
                 EXPECT_STREQ(callback.trading_account_password_update->CurrencyID, "CNY");
+                break;
+            case FakeRequestKind::kFromBankToFuture:
+            case FakeRequestKind::kFromFutureToBank:
+                ADD_FAILURE() << "transfer request happy path must not enqueue callbacks";
                 break;
         }
 
@@ -2809,4 +2855,152 @@ TEST(FakeCtpLibTest, OrderNullPointerAndNonZeroReturnKeepStepsUnconsumed) {
     backend.cancel_return_code = 0;
     EXPECT_EQ(api.ReqOrderAction(&action, 14), 0);
     EXPECT_EQ(backend.pending_callback_count(), 0u);
+}
+
+// ============================================================================
+// #932 出入金：请求记录、返回码/FIFO、kReject / kErrRtn 回显与注入
+// ============================================================================
+
+TEST(FakeCtpLibTest, TransferRequestsRecordFieldsAndDefaultHappyHasNoCallback) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 300;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcReqTransferField deposit{};
+    std::strcpy(deposit.TradeCode, "202001");
+    std::strcpy(deposit.BankID, "1");
+    std::strcpy(deposit.BankAccount, "6222020200112233");
+    std::strcpy(deposit.AccountID, "acc1");
+    deposit.TradeAmount = 10000.0;
+    deposit.RequestID = 901;
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(&deposit, 11), 0);
+    ASSERT_EQ(backend.from_bank_to_future_requests.size(), 1u);
+    EXPECT_TRUE(backend.from_future_to_bank_requests.empty());
+    const FakeTransferRequest& deposit_rec = backend.from_bank_to_future_requests.back();
+    EXPECT_EQ(deposit_rec.request_id, 11);
+    EXPECT_EQ(deposit_rec.clock_ms, 300);
+    EXPECT_STREQ(deposit_rec.field.TradeCode, "202001");
+    EXPECT_STREQ(deposit_rec.field.AccountID, "acc1");
+    EXPECT_EQ(deposit_rec.field.RequestID, 901);
+    EXPECT_DOUBLE_EQ(deposit_rec.field.TradeAmount, 10000.0);
+    // 与报单录入同型：受理成功不产生即时回调，结果由用例注入。
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    CThostFtdcReqTransferField withdraw{};
+    std::strcpy(withdraw.TradeCode, "202002");
+    std::strcpy(withdraw.AccountID, "acc1");
+    withdraw.TradeAmount = 500.0;
+    withdraw.RequestID = 902;
+    EXPECT_EQ(api.ReqFromFutureToBankByFuture(&withdraw, 12), 0);
+    ASSERT_EQ(backend.from_future_to_bank_requests.size(), 1u);
+    EXPECT_EQ(backend.from_future_to_bank_requests.back().request_id, 12);
+    EXPECT_STREQ(backend.from_future_to_bank_requests.back().field.TradeCode, "202002");
+
+    // 空指针：消费返回码但不记录、不入队。
+    backend.from_bank_to_future_return_codes = {-2, 0};
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(nullptr, 13), -2);
+    EXPECT_EQ(backend.from_bank_to_future_requests.size(), 1u);
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(nullptr, 14), 0);
+    EXPECT_EQ(backend.from_bank_to_future_requests.size(), 1u);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    // reset 清空记录与返回码队列。
+    backend.reset();
+    EXPECT_TRUE(backend.from_bank_to_future_requests.empty());
+    EXPECT_TRUE(backend.from_future_to_bank_requests.empty());
+    EXPECT_TRUE(backend.from_bank_to_future_return_codes.empty());
+    EXPECT_EQ(backend.from_future_to_bank_return_code, 0);
+}
+
+TEST(FakeCtpLibTest, TransferRejectAndErrRtnStepsEchoRequestFields) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 0;
+
+    CThostFtdcReqTransferField deposit{};
+    std::strcpy(deposit.TradeCode, "202001");
+    std::strcpy(deposit.AccountID, "acc1");
+    deposit.TradeAmount = 10000.0;
+    deposit.RequestID = 931;
+    backend.push_step(FakeRequestKind::kFromBankToFuture, FakeStep::reject(50, "bank reject"));
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(&deposit, 21), 0);
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    now = kDefaultReplyDelayMs;
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspFromBankToFuture);
+    EXPECT_EQ(callbacks[0].request_id, 21);
+    EXPECT_TRUE(callbacks[0].is_last);
+    ASSERT_TRUE(callbacks[0].req_transfer.has_value());
+    EXPECT_STREQ(callbacks[0].req_transfer->TradeCode, "202001");
+    EXPECT_EQ(callbacks[0].req_transfer->RequestID, 931);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 50);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "bank reject");
+
+    CThostFtdcReqTransferField withdraw{};
+    std::strcpy(withdraw.TradeCode, "202002");
+    std::strcpy(withdraw.AccountID, "acc1");
+    withdraw.TradeAmount = 500.0;
+    withdraw.RequestID = 932;
+    backend.push_step(FakeRequestKind::kFromFutureToBank, FakeStep::err_rtn(61, "bank err rtn"));
+    EXPECT_EQ(api.ReqFromFutureToBankByFuture(&withdraw, 22), 0);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kErrRtnFutureToBank);
+    ASSERT_TRUE(callbacks[0].req_transfer.has_value());
+    EXPECT_STREQ(callbacks[0].req_transfer->TradeCode, "202002");
+    EXPECT_EQ(callbacks[0].req_transfer->RequestID, 932);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 61);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "bank err rtn");
+
+    // 非零同步返回码不消费步骤、不入队、不记录。
+    backend.push_step(FakeRequestKind::kFromBankToFuture, FakeStep::reject(70, "kept"));
+    backend.from_bank_to_future_return_code = -3;
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(&deposit, 23), -3);
+    EXPECT_EQ(backend.from_bank_to_future_requests.size(), 2u);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    backend.from_bank_to_future_return_code = 0;
+    EXPECT_EQ(api.ReqFromBankToFutureByFuture(&deposit, 24), 0);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].request_id, 24);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 70);
+}
+
+TEST(FakeCtpLibTest, TransferInjectHelpersSetCallbackKindsAndPayloads) {
+    FakeCtpBackend backend;
+    CThostFtdcReqTransferField req_field{};
+    std::strcpy(req_field.TradeCode, "202002");
+    req_field.RequestID = 42;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 9;
+    backend.inject_rsp_from_future_to_bank(7, req_field, info);
+    CThostFtdcRspTransferField rtn{};
+    rtn.TradeAmount = 123.0;
+    rtn.RequestID = 42;
+    backend.inject_rtn_from_bank_to_future(rtn);
+    backend.inject_rtn_from_future_to_bank(rtn);
+    backend.inject_err_rtn_bank_to_future(req_field, info);
+    backend.inject_err_rtn_future_to_bank(req_field, info);
+
+    auto callbacks = take_all_due(backend, 0);
+    ASSERT_EQ(callbacks.size(), 5u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspFromFutureToBank);
+    EXPECT_EQ(callbacks[0].request_id, 7);
+    ASSERT_TRUE(callbacks[0].req_transfer.has_value());
+    EXPECT_EQ(callbacks[0].req_transfer->RequestID, 42);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 9);
+    EXPECT_EQ(callbacks[1].kind, FakeCallbackKind::kRtnFromBankToFuture);
+    ASSERT_TRUE(callbacks[1].rsp_transfer.has_value());
+    EXPECT_DOUBLE_EQ(callbacks[1].rsp_transfer->TradeAmount, 123.0);
+    EXPECT_EQ(callbacks[2].kind, FakeCallbackKind::kRtnFromFutureToBank);
+    EXPECT_EQ(callbacks[3].kind, FakeCallbackKind::kErrRtnBankToFuture);
+    EXPECT_EQ(callbacks[4].kind, FakeCallbackKind::kErrRtnFutureToBank);
 }

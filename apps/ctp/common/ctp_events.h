@@ -61,6 +61,11 @@ enum class EventType : int16_t {
     OnRspTradingAccountPasswordUpdate = 120,  ///< 修改资金密码响应
     OnRspErrorTd = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
     OnRspQrySettlementInfo = 122,             ///< 结算单查询响应 (多次回调, #739)
+    // 出入金两方向回调 (#932): 202001=银行→期货, 202002=期货→银行
+    OnRspFromFutureToBankByFuture = 123,  ///< 出金响应 (OnRsp)
+    OnRtnFromFutureToBankByFuture = 124,  ///< 出金实时通知 (OnRtn, 权威)
+    OnErrRtnBankToFutureByFuture = 125,   ///< 入金错误回报 (OnErrRtn)
+    OnErrRtnFutureToBankByFuture = 126,   ///< 出金错误回报 (OnErrRtn)
 };
 
 /// SPI 线程到主线程的事件载体。

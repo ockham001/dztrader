@@ -2,6 +2,8 @@
 #include "td/td_config.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -407,6 +409,174 @@ bool parse_td_password_update_req(std::string_view payload,
         }
     } else {
         req.currency_id.clear();
+    }
+    *out = std::move(req);
+    return true;
+}
+
+namespace {
+
+/// 递归判断 JSON 树中是否出现 null（契约 td-account-ops「出入金请求」：任意位置 null 拒绝）。
+bool json_contains_null(const nlohmann::json& j) {
+    if (j.is_null()) {
+        return true;
+    }
+    if (j.is_object()) {
+        for (auto it = j.begin(); it != j.end(); ++it) {
+            if (json_contains_null(*it)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (j.is_array()) {
+        for (const auto& item : j) {
+            if (json_contains_null(item)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+constexpr std::size_t kTransferAccountIdMaxBytes = 12;    // TThostFtdcAccountIDType[13]
+constexpr std::size_t kTransferBankIdMaxBytes = 3;        // TThostFtdcBankIDType[4]
+constexpr std::size_t kTransferBankAccountMaxBytes = 40;  // TThostFtdcBankAccountType[41]
+constexpr std::size_t kTransferPasswordMaxBytes = 40;     // TThostFtdcPasswordType[41]
+constexpr std::size_t kTransferCurrencyIdMaxBytes = 3;    // TThostFtdcCurrencyIDType[4]
+
+}  // namespace
+
+bool parse_td_transfer_req(std::string_view payload, TdTransferReq* out, std::string* error) {
+    const auto fail = [error](const char* reason) {
+        if (error != nullptr) *error = reason;
+        return false;
+    };
+    if (out == nullptr) {
+        return fail("null_output");
+    }
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(payload.begin(), payload.end());
+    } catch (const std::exception&) {
+        return fail("invalid_json");
+    }
+    if (!j.is_object()) {
+        return fail("payload_not_object");
+    }
+
+    // 显式检查必填键存在性与 JSON 类型（不依赖平台 from_json 的 WITH_DEFAULT 宽松解码）。
+    const auto find_string = [&j](const char* key) -> const nlohmann::json* {
+        const auto it = j.find(key);
+        return it != j.end() && it->is_string() ? &*it : nullptr;
+    };
+    if (find_string("account_id") == nullptr) {
+        return fail("invalid_account_id");
+    }
+    const nlohmann::json* trade_code_json = find_string("trade_code");
+    if (trade_code_json == nullptr) {
+        return fail("invalid_trade_code");
+    }
+    const std::string trade_code = trade_code_json->get<std::string>();
+    if (trade_code != "202001" && trade_code != "202002") {
+        return fail("invalid_trade_code");
+    }
+    if (find_string("bank_id") == nullptr) {
+        return fail("invalid_bank_id");
+    }
+    if (find_string("bank_account") == nullptr) {
+        return fail("invalid_bank_account");
+    }
+    if (find_string("bank_password") == nullptr) {
+        return fail("invalid_bank_password");
+    }
+    if (find_string("future_password") == nullptr) {
+        return fail("invalid_future_password");
+    }
+    if (const auto it = j.find("currency_id"); it != j.end() && !it->is_string()) {
+        return fail("invalid_currency_id");
+    }
+    const auto trade_amount = j.find("trade_amount");
+    if (trade_amount == j.end() || !trade_amount->is_number()) {
+        return fail("invalid_trade_amount");
+    }
+    const double amount_value = trade_amount->get<double>();
+    if (!std::isfinite(amount_value) || amount_value <= 0.0) {
+        return fail("invalid_trade_amount");
+    }
+    if (const auto it = j.find("cust_type"); it != j.end()) {
+        if (!it->is_number_integer()) {
+            return fail("invalid_cust_type");
+        }
+        if (it->is_number_unsigned()) {
+            const uint64_t value = it->get<uint64_t>();
+            if (value > 1) {
+                return fail("invalid_cust_type");
+            }
+        } else {
+            const int64_t value = it->get<int64_t>();
+            if (value < 0 || value > 1) {
+                return fail("invalid_cust_type");
+            }
+        }
+    }
+    const auto request_id = j.find("request_id");
+    if (request_id == j.end() || !request_id->is_number_integer()) {
+        return fail("invalid_request_id");
+    }
+    if (request_id->is_number_unsigned()) {
+        const uint64_t value = request_id->get<uint64_t>();
+        if (value == 0 || value > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return fail("invalid_request_id");
+        }
+    } else {
+        const int64_t value = request_id->get<int64_t>();
+        if (value < 1 || value > std::numeric_limits<int32_t>::max()) {
+            return fail("invalid_request_id");
+        }
+    }
+
+    // 任意位置 null 一律拒绝（含未知字段/嵌套数组）；已知字段的 null 已由上方类型检查按
+    // 字段专属原因码拒绝。
+    if (json_contains_null(j)) {
+        return fail("invalid_json");
+    }
+
+    platform::DzTransferReq req;
+    try {
+        req = j.get<platform::DzTransferReq>();
+    } catch (const std::exception&) {
+        // 必填字段类型已逐一预检；此分支仅作防御，不回显字段值。
+        return fail("invalid_json");
+    }
+    if (req.account_id.empty() || req.account_id.size() > kTransferAccountIdMaxBytes) {
+        return fail("invalid_account_id");
+    }
+    if (req.trade_code != "202001" && req.trade_code != "202002") {
+        return fail("invalid_trade_code");
+    }
+    if (req.bank_id.empty() || req.bank_id.size() > kTransferBankIdMaxBytes) {
+        return fail("invalid_bank_id");
+    }
+    if (req.bank_account.empty() || req.bank_account.size() > kTransferBankAccountMaxBytes) {
+        return fail("invalid_bank_account");
+    }
+    if (req.bank_password.empty() || req.bank_password.size() > kTransferPasswordMaxBytes) {
+        return fail("invalid_bank_password");
+    }
+    if (req.future_password.empty() || req.future_password.size() > kTransferPasswordMaxBytes) {
+        return fail("invalid_future_password");
+    }
+    if (req.currency_id.empty()) {
+        req.currency_id = "CNY";
+    } else if (req.currency_id.size() > kTransferCurrencyIdMaxBytes) {
+        return fail("invalid_currency_id");
+    }
+    if (req.cust_type != 0 && req.cust_type != 1) {
+        return fail("invalid_cust_type");
+    }
+    if (req.request_id < 1) {
+        return fail("invalid_request_id");
     }
     *out = std::move(req);
     return true;

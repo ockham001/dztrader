@@ -657,6 +657,35 @@ private:
 /// 登录密码（U）已修改但本地配置未保存的 ERROR 通知正文。
 [[nodiscard]] std::string password_config_save_failed_message(const std::string& display_name);
 
+// ============================================================================
+// 出入金结果通知（契约 td-account-ops「出入金」/ #932）
+// ============================================================================
+// 每次最终结果恰好一条 `NOTIFY_UI`（消息中心，`popup=false`），正文构造放纯函数：会话内
+// 各回调收口与 `TdApi` 本地失败路径必须逐字一致，且「失败原因为空时用错误码兜底」的规则
+// 只应有一份实现。
+
+/// 出入金失败原因文案：`error_msg` 非空用原文，否则「错误码 {error_id}」。
+[[nodiscard]] std::string transfer_failure_reason(const std::string& error_msg, int error_id);
+
+/// 出入金方向中文标签：`"202001"`→入金、`"202002"`→出金，其它→转账。
+[[nodiscard]] const char* transfer_direction_label(std::string_view trade_code) noexcept;
+
+/// 出入金失败通知正文：`交易账户 {展示名} {入金|出金|转账} {amount:.2f} 元失败：{reason}`。
+[[nodiscard]] std::string transfer_failed_message(const std::string& display_name,
+                                                  std::string_view trade_code,
+                                                  double amount,
+                                                  const std::string& reason);
+
+/// 出入金成功通知正文：`交易账户 {展示名} {入金|出金|转账} {amount:.2f} 元成功`。
+[[nodiscard]] std::string transfer_success_message(const std::string& display_name,
+                                                   std::string_view trade_code,
+                                                   double amount);
+
+/// 出入金被冲正通知正文：`交易账户 {展示名} {入金|出金|转账} {amount:.2f} 元已被冲正`。
+[[nodiscard]] std::string transfer_reversed_message(const std::string& display_name,
+                                                    std::string_view trade_code,
+                                                    double amount);
+
 /// 改密失败原因脱敏（契约 td-account-ops 安全约束 / #931）：把 `msg` 中出现的本次请求
 /// `old_password` / `new_password` 原文子串替换为 `"******"`，仅用于改密失败 RSP 的
 /// `error_msg` 与失败通知正文（防止柜台 `ErrorMsg` 回显密码）。

@@ -206,6 +206,35 @@ struct OnRtnFromBankToFutureByFutureField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 与 OnRtnOrderField 一致)
 };
 
+/// OnRspFromFutureToBankByFuture 回调数据 (出金响应, #932)
+struct OnRspFromFutureToBankByFutureField {
+    std::optional<CThostFtdcReqTransferField> req_transfer;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    int request_id = -1;
+    bool is_last = true;
+    std::string account_id;
+};
+
+/// OnRtnFromFutureToBankByFuture 回调数据 (出金实时通知, 银行权威, #932)
+struct OnRtnFromFutureToBankByFutureField {
+    CThostFtdcRspTransferField rsp_transfer{};
+    std::string account_id;
+};
+
+/// OnErrRtnBankToFutureByFuture 回调数据 (入金错误回报, #932)
+struct OnErrRtnBankToFutureByFutureField {
+    std::optional<CThostFtdcReqTransferField> req_transfer;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::string account_id;
+};
+
+/// OnErrRtnFutureToBankByFuture 回调数据 (出金错误回报, #932)
+struct OnErrRtnFutureToBankByFutureField {
+    std::optional<CThostFtdcReqTransferField> req_transfer;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::string account_id;
+};
+
 /// OnRspUserPasswordUpdate 回调数据 (修改登录密码响应)
 struct OnRspUserPasswordUpdateField {
     std::optional<CThostFtdcUserPasswordUpdateField> password_update;
@@ -297,6 +326,18 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnRtnFromBankToFutureByFuture:
             delete static_cast<OnRtnFromBankToFutureByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRspFromFutureToBankByFuture:
+            delete static_cast<OnRspFromFutureToBankByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnFromFutureToBankByFuture:
+            delete static_cast<OnRtnFromFutureToBankByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnErrRtnBankToFutureByFuture:
+            delete static_cast<OnErrRtnBankToFutureByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnErrRtnFutureToBankByFuture:
+            delete static_cast<OnErrRtnFutureToBankByFutureField*>(event.data);  // NOLINT
             break;
         case EventType::OnRspUserPasswordUpdate:
             delete static_cast<OnRspUserPasswordUpdateField*>(event.data);  // NOLINT

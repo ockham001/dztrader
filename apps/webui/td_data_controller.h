@@ -72,6 +72,10 @@ namespace dztrader::webui {
 /// `POST /api/td/accounts/{account_id}/password`（§2.9.18，仅 admin）同一套账户在线预检，
 /// 分配正整数 `request_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_PASSWORD_UPDATE_REQ`
 /// （JSON ext 帧，契约 td-account-ops；结果经 WS `td_password_update_rsp` 异步到达）。
+/// `POST /api/td/accounts/{account_id}/transfer`（§2.9.19，仅 admin）同一套账户在线预检，
+/// 分配正整数 `request_id` 并经 `ShmWriter` 写 `DZ_FRAME_TD_TRANSFER_REQ`
+/// （JSON ext 帧，契约 td-account-ops；结果经 WS `td_transfer_rsp` / `td_transfer_rtn`
+/// 异步到达）。
 ///
 /// 线程：drogon 固定单 IO 线程且查询为同步只读 + 200ms busy_timeout（§2.9），
 /// 与 SysmonCtrl 的历史查询同型；无共享可变状态。
@@ -92,8 +96,8 @@ public:
     ///        {@link dashboard_account_scope}）。nullptr = 未装配 → 写端点预检降级
     /// @param shm_writer 事件通道写入（刷新端点写 `TD_REFRESH_REQ`、下单端点写
     ///        `TD_ORDER_REQ`、撤单端点写 `TD_ORDER_CANCEL_REQ`、批量撤单写
-    ///        `TD_BATCH_CANCEL_REQ`、改密端点写 `TD_PASSWORD_UPDATE_REQ`；nullptr = 未装配
-    ///        → 503）
+    ///        `TD_BATCH_CANCEL_REQ`、改密端点写 `TD_PASSWORD_UPDATE_REQ`、转账端点写
+    ///        `TD_TRANSFER_REQ`；nullptr = 未装配 → 503）
     /// @param order_id_meta 跨进程共享委托编号计数器（下单端点分配 `order_id`；nullptr =
     ///        未装配/打开失败 → 下单端点 503 `shm writer not available`，**不降级本地分配**）
     /// @param status_domain 交易网关细状态领域服务（合规统计端点读 `td_status` 镜像里的
@@ -142,6 +146,7 @@ public:
     ADD_METHOD_TO(TdCtrl::cancel_order, "/api/td/orders/{1}/cancel", drogon::Post);
     ADD_METHOD_TO(TdCtrl::batch_cancel, "/api/td/orders/batch_cancel", drogon::Post);
     ADD_METHOD_TO(TdCtrl::change_password, "/api/td/accounts/{1}/password", drogon::Post);
+    ADD_METHOD_TO(TdCtrl::transfer, "/api/td/accounts/{1}/transfer", drogon::Post);
     METHOD_LIST_END
 
     /// GET `/api/td/orders`：参数 `limit`（默认 200，1..1000）、`cursor`、`accounts`（逗号）。
@@ -309,6 +314,30 @@ public:
                          std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                          const std::string& account_id);
 
+    /// POST `/api/td/accounts/{account_id}/transfer`（契约 rest §2.9.19）：交易账户出入金
+    /// （**仅 admin**），写 `DZ_FRAME_TD_TRANSFER_REQ`（契约 td-account-ops）。
+    ///
+    /// 请求体 `{direction, amount, bank_id, bank_account, bank_password, future_password,
+    /// currency_id?, cust_type?}`：
+    /// - `direction` ∈ {`"in"`(入金), `"out"`(出金)} → 帧 `trade_code` = `"202001"` / `"202002"`；
+    /// - `amount` 必须为有限数字且 > 0、最多两位小数（不静默截断/舍入）；
+    /// - `bank_id` 非空且 ≤ 3 字节（`TThostFtdcBankIDType[4]`）；`bank_account` /
+    ///   `bank_password` / `future_password` 非空且 ≤ 40 字节；
+    /// - `currency_id` 可选，缺省 `"CNY"`，给出时必须非空且 ≤ 3 字节
+    ///   （`TThostFtdcCurrencyIDType[4]`）；`cust_type` 可选，缺省 0，仅 0（个人）/ 1（机构），
+    ///   必须为 JSON 整数。未知字段忽略；路径 `account_id` 为准（body 同名忽略）；超长一律
+    ///   400，不静默截断。
+    /// - 密码值不进日志、响应体与错误文案。
+    ///
+    /// 预检（失败不写帧）：admin(403 `admin_required`) → 请求体(400 `bad request` 不带
+    /// code) → 装配(503 `td domain unavailable`) → 账户在线守卫（404/409/503，与其余写端点
+    /// 同一实现；`trading_paused` 不阻止转账）→ 分配正整数 `request_id` → 写帧(503
+    /// `shm write failed`)。成功 200 `{"ok":true,"request_id":N}` 只表示已写入事件通道；
+    /// 银行结果经 WS `td_transfer_rsp`（失败通道）/ `td_transfer_rtn`（银行最终结果）异步到达。
+    void transfer(const drogon::HttpRequestPtr& req,
+                  std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                  const std::string& account_id);
+
 private:
     /// **持仓/资金实时列表账户范围的唯一决定点**（#792 / ADR 0079 Amend：与交易账户页
     /// 完全同源）。
@@ -334,7 +363,7 @@ private:
     [[nodiscard]] bool write_channel_ready() const;
 
     /// 账户在线守卫失败 → 记日志 + 构造错误响应（状态码 / `error` / 可选 `code`）。
-    /// **唯一实现**：各交易写端点（§2.9.11–§2.9.13 / §2.9.15 / §2.9.18）共用，
+    /// **唯一实现**：各交易写端点（§2.9.11–§2.9.13 / §2.9.15 / §2.9.18 / §2.9.19）共用，
     /// 各写一份会让日志级别与错误体迟早分叉（守卫本身共用还不够，回应也要共用）。
     /// @param action 日志 prose 前缀（如 `td place order rejected`），保持各端点可辨识
     /// @param account_id 日志上下文

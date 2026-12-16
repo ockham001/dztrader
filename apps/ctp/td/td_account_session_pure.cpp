@@ -634,6 +634,45 @@ std::string password_config_save_failed_message(const std::string& display_name)
                        display_name);
 }
 
+std::string transfer_failure_reason(const std::string& error_msg, int error_id) {
+    if (!error_msg.empty()) {
+        return error_msg;
+    }
+    return std::format("错误码 {}", error_id);
+}
+
+const char* transfer_direction_label(std::string_view trade_code) noexcept {
+    if (trade_code == "202001") {
+        return "入金";
+    }
+    if (trade_code == "202002") {
+        return "出金";
+    }
+    return "转账";
+}
+
+std::string transfer_failed_message(const std::string& display_name,
+                                    std::string_view trade_code,
+                                    double amount,
+                                    const std::string& reason) {
+    return std::format("交易账户 {} {} {:.2f} 元失败：{}", display_name,
+                       transfer_direction_label(trade_code), amount, reason);
+}
+
+std::string transfer_success_message(const std::string& display_name,
+                                     std::string_view trade_code,
+                                     double amount) {
+    return std::format("交易账户 {} {} {:.2f} 元成功", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
+std::string transfer_reversed_message(const std::string& display_name,
+                                      std::string_view trade_code,
+                                      double amount) {
+    return std::format("交易账户 {} {} {:.2f} 元已被冲正", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
 std::string redact_password_update_secrets(std::string_view msg,
                                            std::string_view old_password,
                                            std::string_view new_password) {

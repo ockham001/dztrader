@@ -349,6 +349,56 @@ private:
                 session_->on_rsp_trading_account_password_update(field);
                 return;
             }
+            case FakeCallbackKind::kRspFromBankToFuture: {
+                OnRspFromBankToFutureByFutureField field{};
+                field.req_transfer = callback.req_transfer;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_transfer(field);
+                return;
+            }
+            case FakeCallbackKind::kRspFromFutureToBank: {
+                OnRspFromFutureToBankByFutureField field{};
+                field.req_transfer = callback.req_transfer;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_future_to_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnFromBankToFuture: {
+                OnRtnFromBankToFutureByFutureField field{};
+                field.rsp_transfer = callback.rsp_transfer.value_or(CThostFtdcRspTransferField{});
+                field.account_id = account_id;
+                session_->on_rtn_transfer(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnFromFutureToBank: {
+                OnRtnFromFutureToBankByFutureField field{};
+                field.rsp_transfer = callback.rsp_transfer.value_or(CThostFtdcRspTransferField{});
+                field.account_id = account_id;
+                session_->on_rtn_future_to_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnBankToFuture: {
+                OnErrRtnBankToFutureByFutureField field{};
+                field.req_transfer = callback.req_transfer;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_bank_to_future(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnFutureToBank: {
+                OnErrRtnFutureToBankByFutureField field{};
+                field.req_transfer = callback.req_transfer;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_future_to_bank(field);
+                return;
+            }
         }
     }
 

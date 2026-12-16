@@ -94,24 +94,55 @@ TEST_F(TdAccountOpsTest, TransferReqGoldenJson) {
 TEST_F(TdAccountOpsTest, TransferRspGoldenJson) {
     DzTransferRsp rsp;
     rsp.account_id = "account_001";
+    rsp.request_id = 42;
     rsp.trade_code = "202001";
     rsp.error_id = 0;
     rsp.error_msg = "";
-    rsp.bank_balance = 0.0;
     rsp.trade_amount = 10000.5;
     rsp.transfer_status = "0";
     rsp.time = 34200;
 
     EXPECT_EQ(nlohmann::json(rsp), nlohmann::json::parse(R"({
         "account_id": "account_001",
+        "request_id": 42,
         "trade_code": "202001",
         "error_id": 0,
         "error_msg": "",
-        "bank_balance": 0.0,
         "trade_amount": 10000.5,
         "transfer_status": "0",
         "time": 34200
     })"));
+    // ADR 0087 决策 3：转账协议删除 bank_balance；RSP/RTN 不含任何密码字段。
+    const auto j = nlohmann::json(rsp);
+    EXPECT_FALSE(j.contains("bank_balance"));
+    EXPECT_FALSE(j.contains("bank_password"));
+    EXPECT_FALSE(j.contains("future_password"));
+}
+
+// RSP/RTN 共用 schema 的往返：request_id 保留（含 0 = 无法关联）。
+TEST_F(TdAccountOpsTest, TransferRspRoundTrip) {
+    DzTransferRsp rsp;
+    rsp.account_id = "account_001";
+    rsp.request_id = 7;
+    rsp.trade_code = "202002";
+    rsp.error_id = 3;
+    rsp.error_msg = "insufficient balance";
+    rsp.trade_amount = 1234.5;
+    rsp.transfer_status = "1";
+    rsp.time = 34200;
+
+    const auto out = nlohmann::json(rsp).get<DzTransferRsp>();
+    EXPECT_EQ(out.account_id, rsp.account_id);
+    EXPECT_EQ(out.request_id, rsp.request_id);
+    EXPECT_EQ(out.trade_code, rsp.trade_code);
+    EXPECT_EQ(out.error_id, rsp.error_id);
+    EXPECT_EQ(out.error_msg, rsp.error_msg);
+    EXPECT_EQ(out.trade_amount, rsp.trade_amount);
+    EXPECT_EQ(out.transfer_status, rsp.transfer_status);
+    EXPECT_EQ(out.time, rsp.time);
+
+    const auto unmatched = nlohmann::json::parse(R"({"account_id":"a1"})").get<DzTransferRsp>();
+    EXPECT_EQ(unmatched.request_id, 0);
 }
 
 TEST_F(TdAccountOpsTest, PasswordUpdateReqGoldenJson) {

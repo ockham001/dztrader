@@ -105,3 +105,21 @@ export function tdAccountErrorStatusOf(error: unknown): number | undefined {
   const status = (error as { status?: unknown } | null | undefined)?.status
   return typeof status === 'number' && Number.isFinite(status) ? status : undefined
 }
+
+/**
+ * 出入金失败文案（契约 webui-ws §5 第 22 条）：优先非空 `error_msg`，为空时用带错误码的中文兜底。
+ * 调用方须先做敏感值过滤（`error_msg` 不得携带本次提交的密码值；命中时传空串回落兜底）。
+ */
+export function tdTransferErrorText(errorMsg: string, errorId: number): string {
+  const msg = errorMsg.trim()
+  return msg !== '' ? msg : `转账失败（错误码 ${errorId}）`
+}
+
+/**
+ * 出入金被冲正文案（契约 webui-ws §5 第 22 条：`transfer_status == "1"` 为被冲正）：
+ * 原因取 `error_msg` 或带错误码的中文兜底，并明确标注「被冲正」。
+ */
+export function tdTransferReversalText(errorMsg: string, errorId: number): string {
+  const msg = errorMsg.trim()
+  return msg !== '' ? `转账被冲正：${msg}` : `转账被冲正（错误码 ${errorId}）`
+}

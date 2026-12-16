@@ -382,6 +382,12 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             handle_password_update_req(view);
             return;
         }
+        case DZ_FRAME_TD_TRANSFER_REQ: {
+            // 契约 td-account-ops「出入金」：JSON ext 帧（无 instance_id），按 payload
+            // account_id 归属路由（#932）
+            handle_transfer_req(view);
+            return;
+        }
         default:
             break;
     }
@@ -528,6 +534,22 @@ void TdApi::process_event(Event& event) {
             return;
         case EventType::OnRtnFromBankToFutureByFuture:
             dispatch<OnRtnFromBankToFutureByFutureField>(event, &AccountSession::on_rtn_transfer);
+            return;
+        case EventType::OnRspFromFutureToBankByFuture:
+            dispatch<OnRspFromFutureToBankByFutureField>(event,
+                                                         &AccountSession::on_rsp_future_to_bank);
+            return;
+        case EventType::OnRtnFromFutureToBankByFuture:
+            dispatch<OnRtnFromFutureToBankByFutureField>(event,
+                                                         &AccountSession::on_rtn_future_to_bank);
+            return;
+        case EventType::OnErrRtnBankToFutureByFuture:
+            dispatch<OnErrRtnBankToFutureByFutureField>(event,
+                                                        &AccountSession::on_err_rtn_bank_to_future);
+            return;
+        case EventType::OnErrRtnFutureToBankByFuture:
+            dispatch<OnErrRtnFutureToBankByFutureField>(event,
+                                                        &AccountSession::on_err_rtn_future_to_bank);
             return;
         case EventType::OnRspUserPasswordUpdate:
             dispatch<OnRspUserPasswordUpdateField>(event,
@@ -1124,6 +1146,60 @@ void TdApi::handle_password_update_req(const shm::FrameView& view) {
         "td password update rejected | reason=local_failure account={} password_type={} "
         "request_id={} error_id=1",
         req.account_id, req.password_type, req.request_id);
+}
+
+void TdApi::handle_transfer_req(const shm::FrameView& view) {
+    // 契约 td-account-ops「出入金」/ #932：JSON ext 帧（无 instance_id），payload schema
+    // 见 platform::DzTransferReq（校验规则在 parse_td_transfer_req）。
+    const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+    const std::string_view payload_text(payload, view.ext_payload_size());
+    TdTransferReq req;
+    std::string parse_error;
+    if (!parse_td_transfer_req(payload_text, &req, &parse_error)) {
+        // 非法请求：只记 WARN 丢弃，不写帧、不通知；原因码不含任何密码值。
+        SPDLOG_WARN("td transfer req rejected | reason={}", parse_error);
+        return;
+    }
+    const AccountConfig* cfg = find_account_in(config_, req.account_id);
+    if (cfg == nullptr) {
+        // 未配置账户（属于另一个网关）：只记日志丢弃，不写帧、不通知。
+        SPDLOG_DEBUG(
+            "td transfer req ignored | reason=account_not_in_config account={} trade_code={} "
+            "request_id={}",
+            req.account_id, req.trade_code, req.request_id);
+        return;
+    }
+
+    AccountSession* session = find_session(req.account_id);
+    // 无会话 / 会话未就绪 / CTP 同步发送失败统一为本地失败：error_id=1 + 可读原因，
+    // 不等待异步响应（无归属回调）。无会话 / 未就绪时不会调用 CTP。
+    const std::string failure_reason =
+        session == nullptr ? std::string("账户未就绪") : session->request_transfer(req);
+    if (failure_reason.empty()) {
+        return;  // 已发出，由会话的 OnRsp / OnRtn / OnErrRtn 收口帧与通知
+    }
+
+    platform::DzTransferRsp rsp;
+    rsp.account_id = req.account_id;
+    rsp.request_id = req.request_id;
+    rsp.trade_code = req.trade_code;
+    rsp.error_id = 1;
+    rsp.error_msg = failure_reason;
+    rsp.trade_amount = req.trade_amount;
+    rsp.transfer_status.clear();
+    rsp.time = 0;
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RSP, rsp)) {
+        SPDLOG_ERROR("td transfer rsp write failed | account={} trade_code={} request_id={}",
+                     req.account_id, req.trade_code, req.request_id);
+    }
+    notify_ui_.error(
+        transfer_failed_message(account_display_name(req.account_id, cfg->account_name),
+                                req.trade_code, req.trade_amount, failure_reason),
+        /*popup=*/false, req.account_id);
+    SPDLOG_WARN(
+        "td transfer rejected | reason=local_failure account={} trade_code={} request_id={} "
+        "error_id=1",
+        req.account_id, req.trade_code, req.request_id);
 }
 
 void TdApi::update_status(const std::string& account_id, bool publish_progress) {

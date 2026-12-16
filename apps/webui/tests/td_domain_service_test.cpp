@@ -1274,6 +1274,120 @@ TEST_F(TdDomainServiceTest, PasswordUpdateReqFrameIsIgnoredByDomainService) {
     EXPECT_EQ(service_->online_accounts(), online_before);
 }
 
+// ============================================================================
+// 转账 RSP/RTN 的帧路由与 WS 转发（#932 / 契约 td-account-ops / rest §2.9.19）
+//
+// 为什么需要这类用例：controller 级用例只经过 REST 写入侧，若 `register_json` 的
+// `has_instance_id` 传错、帧类型没注册或广播了错误的事件名，前端将永远收不到转账结果。
+// 这条用真 JSON ext 帧走一遍「构造帧 → dispatch → 解码 → 广播」。
+// ============================================================================
+
+TEST_F(TdDomainServiceTest, TransferRspFrameIsForwardedAsWsBroadcast) {
+    // 在线集合里只有 ACC2；RSP 的 account_id 是 ACC1（不在线）——转账结果是帧转发而非
+    // 镜像域，**不做在线账户过滤**，离线账户的结果也必须送达发起转账的前端。
+    ready("ACC2", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzTransferRsp rsp;
+    rsp.account_id = "ACC1";
+    rsp.request_id = 42;
+    rsp.trade_code = "202002";
+    rsp.error_id = 3;
+    rsp.error_msg = "bank rejected";
+    rsp.trade_amount = 500.25;
+    rsp.transfer_status = "1";
+    rsp.time = 3600;
+
+    feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_RSP, rsp);
+
+    ASSERT_EQ(ws_.messages.size(), 1U);
+    const auto& msg = ws_.messages[0];
+    EXPECT_EQ(msg.type, "td_transfer_rsp");
+    EXPECT_EQ(msg.instance_id, "");
+    // payload = TransferRsp 原对象（八字段，含 request_id、无 bank_balance）。
+    EXPECT_EQ(msg.data, nlohmann::json(rsp));
+    EXPECT_EQ(msg.data.at("account_id"), "ACC1");
+    EXPECT_EQ(msg.data.at("request_id"), 42);
+    EXPECT_EQ(msg.data.at("trade_code"), "202002");
+    EXPECT_EQ(msg.data.at("error_id"), 3);
+    EXPECT_EQ(msg.data.at("error_msg"), "bank rejected");
+    EXPECT_DOUBLE_EQ(msg.data.at("trade_amount").get<double>(), 500.25);
+    EXPECT_EQ(msg.data.at("transfer_status"), "1");
+    EXPECT_EQ(msg.data.at("time"), 3600);
+    EXPECT_EQ(msg.data.size(), 8U);
+    EXPECT_FALSE(msg.data.contains("bank_balance"));
+    EXPECT_FALSE(msg.data.contains("bank_password"));
+    EXPECT_FALSE(msg.data.contains("future_password"));
+
+    // 不进 td_recent、不触发 data_changed、不改变在线集合。
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, TransferRtnFrameIsForwardedAsWsBroadcastIncludingRequestIdZero) {
+    // RTN 是银行权威最终结果：离线/未知账户同样广播；`request_id=0` 原样转发（前端按 0
+    // 忽略、不改 pending）。
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzTransferRsp rtn;
+    rtn.account_id = "UNKNOWN";
+    rtn.request_id = 0;
+    rtn.trade_code = "202001";
+    rtn.error_id = 0;
+    rtn.error_msg = "";
+    rtn.trade_amount = 1000.0;
+    rtn.transfer_status = "0";
+    rtn.time = -1;
+
+    feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_RTN, rtn);
+
+    ASSERT_EQ(ws_.messages.size(), 1U);
+    const auto& msg = ws_.messages[0];
+    EXPECT_EQ(msg.type, "td_transfer_rtn");
+    EXPECT_EQ(msg.instance_id, "");
+    EXPECT_EQ(msg.data, nlohmann::json(rtn));
+    EXPECT_EQ(msg.data.at("request_id"), 0);
+    EXPECT_EQ(msg.data.at("time"), -1);
+    EXPECT_EQ(msg.data.size(), 8U);
+    EXPECT_FALSE(msg.data.contains("bank_balance"));
+
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, TransferReqFrameIsIgnoredByDomainService) {
+    // REQ 帧是 dzweb **发出**的，域服务只消费 RSP/RTN；误注册 REQ 会让自己写的请求触发广播。
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzTransferReq req;
+    req.account_id = "ACC1";
+    req.trade_code = "202001";
+    req.bank_id = "001";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank-secret-value";
+    req.future_password = "future-secret-value";
+    req.currency_id = "CNY";
+    req.trade_amount = 1000.0;
+    req.cust_type = 0;
+    req.request_id = 7;
+
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_TRANSFER_REQ, req));
+
+    EXPECT_TRUE(ws_.messages.empty());
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
 TEST_F(TdDomainServiceTest, AllocateRequestIdReturnsPositiveIncreasingValues) {
     // dzweb 侧唯一分配点：返回 1..INT32_MAX 的正整数，单调递增，绝不返回 0。
     int32_t previous = 0;

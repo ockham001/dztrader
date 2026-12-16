@@ -92,12 +92,15 @@ domain 清单与挂载实例：
 | `td_rtn_config` | `RTN_TD_CONFIG` | 原 payload 整体透传（脱敏配置，契约 td-config §2.4） | **网关进程名**（如 `dztd_ctp`；镜像 domain `td_config` 的 key） | td-config |
 | `td_rtn_status` | `RTN_TD_STATUS` | 原 payload 整体透传（账户级细状态，契约 td-status §2.1） | **账户 ID**（如 `00001`；镜像 domain `td_status` 的 key） | td-status |
 | `td_password_update_rsp` | `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` | 契约 td-account-ops 的 `PasswordUpdateRsp` 对象原样透传（`account_id`/`password_type`/`error_id`/`error_msg`/`time`/`request_id`；**不含任何密码字段**）；仅按 `request_id` 关联改密请求，不进 `td_recent`、不触发 `data_changed` | 空（`account_id` 在 payload 内） | td-account-ops |
+| `td_transfer_rsp` | `DZ_FRAME_TD_TRANSFER_RSP` | 契约 td-account-ops 的 `TransferRsp` 对象原样透传（`account_id`/`request_id`/`trade_code`/`error_id`/`error_msg`/`trade_amount`/`transfer_status`/`time`；无 `bank_balance`、无任何密码字段）；只在 `error_id != 0` 时到达（即时失败/拒绝） | 空（`account_id` 在 payload 内） | td-account-ops |
+| `td_transfer_rtn` | `DZ_FRAME_TD_TRANSFER_RTN` | 同上 `TransferRsp` 对象原样透传；银行最终结果（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正），`request_id` 无法唯一关联时为 0 | 空 | td-account-ops |
 
 - 未被 `process_config` 注册的进程：`process_status` 镜像不写入，但广播仍无条件发出（前端可感知未知进程状态）。
 - `md_shm_config` 前端已有消费（展示与编辑，pending 由本消息清除）；`event_shm_config` 前端已消费（系统设置页展示，编辑 pending 由本消息清除，入口契约 rest §2.7 `PUT /api/settings/event-shm-config`）。
 - 四类交易事件（td_*）是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`；payload 与 REST 行同 schema（唯一真相源：契约 rest §2.9.3 与契约 rest §2.9.4）。转发条件与补发容量见《帧契约：TD 数据同步》§8；WS 时序与合并语义见 §2.5、§5。
 - 账户配置与细状态（`td_rtn_config` / `td_rtn_status`）**是镜像域**（`td_config` / `td_status`，进 `snapshot`）：它们与 md 侧的 `md_rtn_config` / `md_rtn_status` 同型——全量覆盖、后到覆盖先到、不进 `td_recent` 补发环。前端基线由 `snapshot` + 增量推送构成，不需要额外的 REST 基线拉取（与交易记录相反：记录不进镜像，配置/状态进镜像）。
 - `td_password_update_rsp` 是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；改密结果不依赖 `td_rtn_config`（内部配置回写不广播 `RTN_TD_CONFIG`，契约 td-config §2.5）。
+- `td_transfer_rsp` / `td_transfer_rtn` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）。
 
 ### 2.3 控制消息（`payload` 键）
 
@@ -232,6 +235,13 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - 超时：发出后 10 秒未收到 `td_password_update_rsp` 只显示「结果未确认」，**不自动重试**、不自动关闭弹窗；客户端 HTTP 超时同样只说「结果不明/未确认」，不得说成失败或自动重试（契约 rest §1 客户端超时规则）。未确认后迟到的匹配结果仍可更新弹窗终态。
     - 成功：`error_id==0`；清空旧密码/新密码/确认新密码等敏感字段并展示常驻结果（交易登录密码成功提示当前会话保持在线、下次登录/重连使用新密码；资金密码成功提示不影响登录会话）。失败：`error_id!=0`，优先展示非空 `error_msg`，空时用带错误码的中文兜底；不展示机器码原文或任何密码值。
     - 安全：密码类字段（`old_password`/`new_password`）永不回显、不写入 localStorage/sessionStorage、URL、日志、通知、WS 或 aria 错误文本；弹窗不套用 WebUI 用户口令的 12 位最小长度策略。
+
+22. **交易账户出入金**（#932；契约 rest §2.9.19、契约 td-account-ops、契约 notify-ui）：
+    - 入口：交易账户行「更多」菜单 →「出入金」弹窗；仅 admin 且目标网关 Running、账户 Ready 时可用，不可用项给可读原因；暂停交易不阻止出入金。
+    - 关联：`POST /api/td/accounts/{account_id}/transfer` 返回 `request_id`（正整数），结果只认同 `account_id` + 同 `request_id` 的 `td_transfer_rsp` / `td_transfer_rtn`；**`request_id=0` 或未匹配到当前在途请求的结果不修改弹窗 pending/终态**（不误清、不误报）；重复/迟到结果幂等，不重复改终态；`notify_ui` 永不作为 pending 清除信号。
+    - 时序：HTTP 200 只表示已写入事件通道 → 显示「已提交，等待柜台/银行结果」；`td_transfer_rsp`（`error_id != 0`）立即显示失败；`td_transfer_rtn` 更新终态（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，否则成功）；发出后 30 秒未收到 RTN 显示「结果未确认，请到转账流水/资金面板核对」，**不自动重试**、不自动关闭；未确认后迟到的匹配结果（RTN 或 RSP 失败）仍可更新弹窗终态一次；客户端 HTTP 超时同样只说「结果未确认」，不得说成失败或自动重试（契约 rest §1 客户端超时规则）。
+    - 错误：优先展示非空 `error_msg`，空时用带错误码的中文兜底；不展示机器码原文或任何密码值。
+    - 安全：`bank_password`/`future_password` 永不回显、不写入 localStorage/sessionStorage、URL、日志、通知、WS 或 aria 错误文本；弹窗关闭/成功后清空敏感字段；非敏感字段（银行代码、银行账号、币种、客户类型）按当前用户 + 账户写 localStorage（用户隔离键）、重开回填、切换账户不串数据。
 
 ---
 

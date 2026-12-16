@@ -213,10 +213,6 @@ int FakeTraderApi::ReqQueryCFMMCTradingAccountToken(CThostFtdcQueryCFMMCTradingA
     return 0;
 }
 
-int FakeTraderApi::ReqFromBankToFutureByFuture(CThostFtdcReqTransferField*, int) { return 0; }
-
-int FakeTraderApi::ReqFromFutureToBankByFuture(CThostFtdcReqTransferField*, int) { return 0; }
-
 int FakeTraderApi::ReqQueryBankAccountMoneyByFuture(CThostFtdcReqQueryAccountField*, int) {
     return 0;
 }
