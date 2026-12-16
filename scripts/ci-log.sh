@@ -585,7 +585,8 @@ EOF
     _want_no_out ".stamp"
     _want_no_out "notes.json"
     _want_no_out "error C9999"
-    _want_max_lines 60
+    # 新实现 stdout 约 21 行；旧实现 30 个 .stamp 各 1 行标题即 >50 行，故 ≤30 有判别力。
+    _want_max_lines 30
     _want_err "scanned 2 log file(s), skipped 31 empty/.stamp/non-log file(s)"
     _want_no_call "actions/jobs/153538228965/logs"
     _end

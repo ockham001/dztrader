@@ -1376,6 +1376,30 @@ EOF
     _want_no_call "run rerun"
     _end
 
+    # 探测 run 失败（gh 返回非数字/空）：跳过该候选继续看下一个（不能误把它当失败 run）。
+    _begin "--rerun-failed skips a candidate when the failed-job probe fails"
+    _resp runlist 001 <<'EOF'
+777	in_progress
+666	completed	failure
+EOF
+    _resp runfailed 001 <<'EOF'
+not-a-number
+EOF
+    _resp runview 001 <<'EOF'
+completed	failure	Windows (ctp-master)=failure
+EOF
+    _resp runview 002 <<'EOF'
+completed	success	Windows (ctp-master)=success
+EOF
+    _wrun --rerun-failed --pr 937
+    _want_rc 0
+    _want_out "waiting for run 666 to finish before rerunning failed jobs..."
+    _want_call "run view 777 --json jobs"
+    _want_call "run rerun 666 --failed"
+    _want_no_call "run rerun 777"
+    _want_no_call "run view 777 --json status,conclusion,jobs"
+    _end
+
     # 最新 run 已绿、但更早有一个失败 run：仍选失败 run（不误选已绿 run）。
     _begin "--rerun-failed picks the older failed run over a newer green run"
     _resp runlist 001 <<'EOF'
