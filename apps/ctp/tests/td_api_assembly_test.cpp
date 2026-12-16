@@ -718,10 +718,12 @@ TEST_F(TdApiAssemblyTest, PasswordUpdatesBackfillOwnRequestIdsWhenOverlapping) {
         auto guard = backend().lock();
         return backend().trading_account_password_update_requests.size() == 1;
     })) << "both U and A requests must be sent before any response is delivered";
+    // 注意：谓词只等可观察帧/通知（成功的 NOTIFY_UI 在 td 同步配置落盘之后才发出），
+    // 不在 pump 循环里读配置文件——Windows 上读句柄没有 FILE_SHARE_DELETE，会与
+    // TdConfig::save 的原子替换竞态成 sharing violation，让保存失败（#931 CI ctp-master 红）。
     ASSERT_TRUE(pump_until([this] {
         return password_update_rsp_frames().size() >= 2 &&
-               !notify_ui_with_message("交易登录密码修改成功").empty() &&
-               configured_password() == "NewPassU931b";
+               !notify_ui_with_message("交易登录密码修改成功").empty();
     }));
 
     auto rsps = password_update_rsp_frames();
@@ -739,8 +741,11 @@ TEST_F(TdApiAssemblyTest, PasswordUpdatesBackfillOwnRequestIdsWhenOverlapping) {
     ASSERT_TRUE(
         write_password_update_req(make_password_req("U", "NewPassU931b", "NewPassU931c", 712)));
     ASSERT_TRUE(pump_until([this] {
-        return password_update_rsp_frames().size() >= 3 && configured_password() == "NewPassU931c";
+        return password_update_rsp_frames().size() >= 3 &&
+               notify_ui_with_message("交易登录密码修改成功").size() >= 2;
     }));
+    // 第二条成功通知在同步完成之后发出，此时读盘不存在与保存并发（见上一条注释）。
+    EXPECT_EQ(configured_password(), "NewPassU931c");
     ASSERT_TRUE(write_password_update_req(make_password_req("A", "a-old", "a-new-2", 713, "USD")));
     ASSERT_TRUE(pump_until([this] {
         return password_update_rsp_frames().size() >= 4 &&
