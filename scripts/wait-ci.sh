@@ -21,6 +21,10 @@
 #                                             # ——用 merge commit 查一次 main 的 ci.yml
 #                                             # run，**只回执、不等待**，查不到降级成
 #                                             # 明确提示，exit 0 语义不变（下面详述）
+#                                             # 仍在跑时只提示之后用 `--status --sha`
+#                                             # 复核 / 交 Lead，不引导 `--run` 等待；
+#                                             # docs-only merge 无 run 时提示属预期，
+#                                             # `--branch main` 的 run 不代表本票（#928）
 #   ./scripts/wait-ci.sh --pr <n> --json      # 合并回执改输出一行 JSON（#894，agent 消费）：
 #                                             # {pr, state, merged_at, merge_commit,
 #                                             #  main_run:{id,status,conclusion,url}|null}
@@ -898,7 +902,8 @@ EOF
     _end
 
     # 合并刚发生时常读到 in_progress/queued：回执必须把这个状态说清楚，且**不等待**
-    # （不查 job 明细、不再进等待循环）。
+    # （不查 job 明细、不再进等待循环）；提示只给 `--status --sha` 复核 / 交 Lead，
+    # 不给 `--run`（#928）。
     _begin "main run receipt: a still-running main run is reported, not awaited"
     _resp prchecks 001 <<'EOF'
 CI gate (required)	pass	https://github.com/o/r/actions/runs/555/job/1
@@ -915,11 +920,15 @@ EOF
     _want_rc 0
     _want_out "main run 49320000099 in_progress/- https://github.com/o/r/actions/runs/49320000099"
     _want_out "is still in_progress"
+    _want_out "status --sha 762715dafb0f1e2d3c4b5a69788796a5b4c3d2e1"
+    _want_out "hand the snapshot to Lead"
+    _want_no_out "wait-ci.sh --run"
     _want_no_call "run view 49320000099"
     _end
 
     # Actions 还没把 run 建出来（合并后几秒内很常见）：降级成明确一行 + 自查命令，
     # 不报错、不改 exit 0——回执是附加信息，读不到不该把「CI 绿 + 已合并」判成失败。
+    # #928：docs-only merge 本就没有 run，提示须说明属预期且 `--branch main` 不代表本票。
     # 夹具必须是 gh `@tsv` 的**真实形态**（四个 "-" 哨兵列）：早先这条用「gh 输出空串」覆盖，
     # 而真实输出是 `-\t-\t-\t-`，`IFS=$'\t' read` 按 IFS 空白规则吃掉前导制表符后判据失效
     # （#894 双轴审 BLOCKING：人类回执打成 `main run - -/ `、--json 输出 `"id":-`）。
@@ -939,7 +948,8 @@ EOF
     _want_rc 0
     _want_out "PR #886 MERGED"
     _want_out "no main run found for merge commit 762715dafb0f"
-    _want_out "wait-ci.sh --status --branch main"
+    _want_out "docs-only merge may have no run for this commit"
+    _want_out "wait-ci.sh --status --branch main returns the latest main run, which does not represent this ticket"
     _end
 
     # 取数失败（gh 非 0）与「查不到 run」是两种降级：前者说明 gh 读不到，后者说明 Actions
@@ -957,6 +967,7 @@ EOF
     unset FAKE_GH_MERGE_COMMIT FAKE_GH_RUNLIST_ERR
     _want_rc 0
     _want_out "cannot read the main runs for merge commit 762715dafb0f"
+    _want_out "latest main run only; it is not this ticket's main run"
     _end
 
     _begin "main run receipt: unreadable merge commit degrades to unknown"
@@ -971,6 +982,7 @@ EOF
     unset FAKE_GH_MERGECOMMIT_ERR
     _want_rc 0
     _want_out "merge_commit=unknown"
+    _want_out "latest main run only; it is not this ticket's main run"
     _end
 
     # --json（#894 AC2）：回执行改成一行 JSON，供 agent 用 jq 消费；人类回执行不再打，
@@ -1719,12 +1731,14 @@ print_pr_merge_state() { # <pr>
 # `main run <id> <status>/<conclusion> <url>`。**不等待、不改变 exit 0**——main run 常要
 # 15 分钟左右才结束，wait-ci 的收尾语义是「CI 绿 + 合并已发生」，把它变成阻塞会把整张
 # 票的等待预算吃在收尾之后（与 #633 C3 把「等合并」从 CI 等待里拆出来同一取舍）。
-# 要不要跟进（--run <id> / --rerun-failed / 按红修复）由读回执的人决定。
+# 要不要跟进（--rerun-failed / 按红修复）由读回执的人 / Lead 决定；仍在跑时只提示之后用
+# `--status --sha <squash sha>` 复核 / 交 Lead，不再引导 `--run` 等待（#928）。
 #
 # 取数降级（三种都**不报错、不改退出码**）：
 #   * merge commit 读不到（gh 出错 / 字段为空）→ 打印 merge_commit=unknown
-#   * merge commit 没有 run（Actions 还没建出来，或 ci.yml 没在这条 push 上跑）
-#     → 打印 no main run found + 自查命令
+#   * merge commit 没有 run（Actions 还没建出来，或 ci.yml 没在这条 push 上跑——
+#     docs-only merge 命中 ci.yml push 侧 paths-ignore 时本就没有 main run）
+#     → 打印 no main run found + 说明 docs-only 可能无 run、`--branch main` 不代表本票
 #   * 这两种都与「回执是红」区分开：红是结论，取不到只是没拿到信息。
 #
 # 为什么按 commit 而不是 `--branch main`：squash 合并后 main 的 head 就是 merge commit；
@@ -1762,7 +1776,7 @@ print_main_run_receipt() { # <pr>
                 "$pr" "$PR_STATE" "$PR_MERGED_AT"
         else
             printf 'wait-ci: PR #%s merge_commit=unknown (cannot read the merge commit); main run receipt skipped\n' "$pr"
-            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # latest main run only; it is not this ticket'\''s main run\n'
         fi
         return 0
     fi
@@ -1772,7 +1786,7 @@ print_main_run_receipt() { # <pr>
                 "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
         else
             printf 'wait-ci: cannot read the main runs for merge commit %s; main run receipt skipped\n' "${sha:0:12}"
-            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # latest main run only; it is not this ticket'\''s main run\n'
         fi
         return 0
     fi
@@ -1783,8 +1797,8 @@ print_main_run_receipt() { # <pr>
             printf '{"pr":%s,"state":"%s","merged_at":"%s","merge_commit":"%s","main_run":null}\n' \
                 "$pr" "$PR_STATE" "$PR_MERGED_AT" "$sha"
         else
-            printf 'wait-ci: no main run found for merge commit %s (ci.yml on main; Actions may not have created it yet)\n' "${sha:0:12}"
-            printf 'hint: ./scripts/wait-ci.sh --status --branch main  # check the latest main run instead\n'
+            printf 'wait-ci: no main run found for merge commit %s (ci.yml on main; Actions may not have created it yet, or a docs-only merge has no main run at all)\n' "${sha:0:12}"
+            printf 'hint: a docs-only merge may have no run for this commit (expected); ./scripts/wait-ci.sh --status --branch main returns the latest main run, which does not represent this ticket\n'
         fi
         return 0
     fi
@@ -1795,8 +1809,8 @@ print_main_run_receipt() { # <pr>
     fi
     printf 'main run %s %s/%s %s\n' "$id" "$status" "$conclusion" "$url"
     if [ "$status" != "completed" ]; then
-        printf 'wait-ci: main run %s is still %s; not waiting (follow it with ./scripts/wait-ci.sh --run %s)\n' \
-            "$id" "$status" "$id"
+        printf 'wait-ci: main run %s is still %s; not waiting (main CI is not awaited: re-check the squash commit later with ./scripts/wait-ci.sh --status --sha %s, or hand the snapshot to Lead)\n' \
+            "$id" "$status" "$sha"
     fi
     return 0
 }

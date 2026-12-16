@@ -179,8 +179,8 @@ git merge-base --is-ancestor <merge-commit> main && echo merged
 - **PR 未 MERGED 前不得关闭 issue**。CI 绿 ≠ 已落地（#91 关单 40 分钟后才合、#92 关单 5 小时后才合，期间 #93 合入造成冲突，收尾多解一次冲突 + 多跑两轮 CI）。
 - `--delete-branch` 在 worktree 里会跳过本地删除（分支被 checkout）：先 `git worktree remove`，再 `git branch -d`（先 `git branch --list` 确认分支还在，见 §7）；远端分支用 `git ls-remote --heads origin <branch>` 确认为空。
 - 合并会触发 main 的 CI（约 15 分钟；Windows job 只在 PR 跑）；共享工作区切回 main 后不要停在旧 feature 分支。
-- **默认不等 main CI，但合并后必须做一次 main run 单次快照**：squash 合并后 main 上的 tree 与 PR head tree 完全相同，main run 重测同一份内容、拿不到新信息，所以**不等待** main run；但合并后必须按 [orchestration.md](orchestration.md) §1「合并后验收独立核对」对该票 squash 提交跑一次 `./scripts/wait-ci.sh --status --sha <squash-sha>`（**单次快照、0 等待**；0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑），红按 [orchestration.md](orchestration.md) §1「合并后 main 要有人看」/ §6 checklist 第 2 条处置（rerun / 修复 / 开票）。落地确认另用秒级命令：`git merge-base --is-ancestor <merge-commit> main`；想验 tree 相同用 `git diff --quiet <pr-head-commit> <merge-commit>`（静默即相同）。实测代价：五票里四票选择等，合计约 113 分钟（#246 4286s / #260 1633s / #248 620s / #258 251s）。
-- 只有本次 PR 的 CI 曾红过、或改动了 `ci.yml` / ruleset / 构建缓存配置时，才需要进一步等 main run 或排障；波末逐票核对按 [orchestration.md](orchestration.md) §6 checklist **按各票 squash commit** 逐个 `--status --sha`（`--branch main` 只看最新一个 run，不替代逐票快照）。
+- **默认不等 main CI，但合并后必须做一次 main run 单次快照**：squash 合并后 main 上的 tree 与 PR head tree 完全相同，main run 重测同一份内容、拿不到新信息，所以**不等待** main run；但合并后必须按 [orchestration.md](orchestration.md) §1「合并后验收独立核对」对该票 squash 提交跑一次 `./scripts/wait-ci.sh --status --sha <squash-sha>`（**单次快照、0 等待**；0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑）。**exit 3（`in_progress`）或 exit 2（无 run / 取数错误）按实记录并交 Lead 复核，不等待 main CI、不要跑 `./scripts/wait-ci.sh --run <main-run>` 等绿**（#875 L1 曾因此白等 1130s，占其墙钟 44%；#928 固化口径）。红按 [orchestration.md](orchestration.md) §1「合并后 main 要有人看」/ §6 checklist 第 2 条处置（rerun / 修复 / 开票）。**docs-only 无 run 口径（#928）**：PR 只改 `docs/**`、根目录文档等命中 `ci.yml` push 侧 `paths-ignore` 的路径时，main 上不会有本票的 `ci.yml` run——`--status --sha` 的 exit 2 是预期，关闭评论与 handoff 写「**无 run（docs-only 预期）**」；**不得**把 `./scripts/wait-ci.sh --status --branch main` 返回的其它 commit 的 run 当作本票 main run（#904 曾把 #911 的 run `49708967707` 写成本票 main run）。落地确认另用秒级命令：`git merge-base --is-ancestor <merge-commit> main`；想验 tree 相同用 `git diff --quiet <pr-head-commit> <merge-commit>`（静默即相同）。实测代价：五票里四票选择等，合计约 113 分钟（#246 4286s / #260 1633s / #248 620s / #258 251s）。
+- 只有本次 PR 的 CI 曾红过、或改动了 `ci.yml` / ruleset / 构建缓存配置时，才需要进一步跟进 main run 或排障——由 Lead 按 [orchestration.md](orchestration.md) §1「合并后 main 要有人看」/ §6 checklist 第 2 条处置（rerun / 修复 / 开票），L1 仍只做单次快照并交 Lead、**不等绿**；波末逐票核对按 [orchestration.md](orchestration.md) §6 checklist **按各票 squash commit** 逐个 `--status --sha`（`--branch main` 只看最新一个 run，不替代逐票快照，其 run 也可能属于别的票）。
 
 ## 6. 关闭 issue（PR 已合并后）
 
@@ -230,12 +230,14 @@ GitHub 的 closing keyword 要求关键字后紧跟空白/冒号再接 `#N`，�
 交付：<1-2 句，对应用户可感知的行为>
 已知限制：<无则写"无"；后续票范围注明票号；不跟踪的写明不跟踪理由>
 提交：<hash...>（<一句话范围>）
-CI：<run link> Windows + Linux 绿
+CI：PR run <link> 绿；main run <id> 绿 / 无 run（docs-only 预期） / 快照 <status> 交 Lead 复核
 PR：#<n>（merged <merge-commit>）
 验证：ctest <x>/<y>、preflight 全绿、<E2E/真机验证（如适用）>
 审查：<n> 轮双轴收敛 / 剩余 <m> 条 non-blocking（列票）/ 验证标记 <issue>-standards@<sha7>、<issue>-spec@<sha7>
 Refs: <contract/component/docs 路径>
 ```
+
+**CI 行按实写（#928）**：关闭评论与 handoff 的 `CI：` 行只写本票证据——PR run 链接 + 本票 squash commit 的 main run 单次快照（`./scripts/wait-ci.sh --status --sha <squash-sha>`，口径见 §5）。docs-only 票（PR 只改 `docs/**`、根目录文档等命中 `ci.yml` push 侧 `paths-ignore` 的路径）合并后**没有本票 main run**，写「**无 run（docs-only 预期）**」；**不得**把 `./scripts/wait-ci.sh --status --branch main` 返回的其它 commit 的 run 当作本票 main run（#904 曾把 #911 的 run `49708967707` 写进关闭评论与 handoff）。exit 3（`in_progress`）或 exit 2（无 run / 取数错误）按实记录并交 Lead 复核，**不等待** main CI（§5）。
 
 > **「验证标记」必填（#289 AC6 / #617）**：收尾时 `./scripts/closeout.sh <n> --review-axes standards,spec`
 > 在**最终 HEAD** 写 `.cache/review/<issue>-<axis>.done`（内容是被验证的 commit sha），

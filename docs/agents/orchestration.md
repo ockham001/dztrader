@@ -60,6 +60,8 @@
   ./scripts/wait-ci.sh --status --sha "$sha"   # 0 绿 / 1 红 / 2 无 run 或错误 / 3 仍在跑
   ```
 
+  `./scripts/wait-ci.sh --status --sha <squash-sha>` 是**单次快照**（0 等待）：exit 3（`in_progress`）或 exit 2（无 run / 取数错误）**按实记录并交 Lead 复核**，**不等待** main CI——不要跑 `./scripts/wait-ci.sh --run <main-run>` 等绿（main 重测同一 tree 拿不到新信息；规则与代价见 [ticket-closeout.md](ticket-closeout.md) §5）。docs-only 票（PR 只改 `docs/**`、根目录文档等命中 `ci.yml` push 侧 `paths-ignore` 的路径）合并后没有本票 main run：exit 2 记「**无 run（docs-only 预期）**」，**不得**把 `./scripts/wait-ci.sh --status --branch main` 返回的其它 commit 的 run 当作本票 main run（#904 曾误把 #911 的 run 写成本票 main run）。L1 侧同一口径见 [ticket-closeout.md](ticket-closeout.md) §5 / §6 与本文件 §3 step 8。
+
 ## 2. 派发前 checklist（任一条未定就不派）
 
 1. **台账与授权**：`python3 scripts/check_ledger.py --issue <n>`（R4/R6：`## 拍板记录` + AC 项）+ `python3 scripts/check_ledger.py --issue <n> --authorization`（输出 `auto` / `manual`）——缺授权或 AC 则在派发前问一次或补写（[ticket-closeout.md](ticket-closeout.md)「开工前置」）。
@@ -112,7 +114,7 @@
    **给 L2 的材料与消息（#806，#790/#792 实测）**：① `send_message` 给 L2 必须用**完整名 `ticket-<n>/<你给它的 name>`**——短名（`impl-frontend-790`）返回 `subagent ... is unavailable`，#790 为此白付 4 次调用；② 交给 L2 审的 diff / 上下文材料落仓内 **`.cache/`**（如 `.cache/r<票>_full.diff`），**不要写 `/tmp`**：每次 bash 调用是独立 namespace，下一调用的 `read` 报 `not found`（#792 实测），AGENTS §五已有同一条通则。
 6. **门禁**：<门禁档二选一——代码票：收尾整轮 `./scripts/gate.sh closing`（build→test→preflight，首败即停）；纯文档/脚本票：`./scripts/gate.sh preflight --c-only`>——判绿看 `gate: OK` 行或分命令槽，**禁止 `| tail` 吞退出码**。
 7. **收尾前先勾 AC（有证据的）**：按 `ticket-closeout.md` §6「关闭前勾选验收标准」回 issue 正文把已有证据的 AC 逐条勾成 `- [x]`；需 CI/合并证据的项保持 `- [ ] ⏳`（R6 跳过带 `⏳` 的未勾项）——**不要留未勾且未标 `⏳` 的 AC**。派过并行写者的票，**closeout 之前**先跑 `team_task_list` 确认本票任务无 `pending` / `in_progress`（L1 自身任务先自行 `complete`；成员任务由成员自己收尾，L1 不能代改——先催齐成员，不带进 closeout；`ticket-closeout.md` §1 第 7 条）。然后跑 `python3 scripts/check_ledger.py --issue <n> --strict` 确认票级台账通过（R4/R6；`closeout.sh` 第 1 步跑同一检查，未通过会拒绝 push/PR）。通过后走收尾唯一入口：`./scripts/closeout.sh <n> --review-axes standards,spec --pr-body-file .cache/pr-<n>.md`（`--pr-body-file` 新建 PR 时必需；可重入；失败按错误文案补救，不手工串 push / PR / merge）。**PR 号取 closeout 输出**（输出末尾的 `PR:` 行，含 `#<PR号>` 与 PR 链接；不是 issue 号）；等 CI 用 `./scripts/wait-ci.sh --pr <PR号>` **后台作业**；取结果用 **`job_output(wait: true, timeout_ms=120000–180000)`** 分段等——`wait` 必须显式给（默认 `false` = 立即返回 = 轮询）；CI 红用 `./scripts/ci-log.sh <run-id>`。
-8. **合并后**：确认 PR MERGED（按 §1「合并后验收独立核对」的命令块：`gh issue view <n> --json state,body` + AC 勾选计数 + `gh pr view <PR#>` MERGED + `./scripts/wait-ci.sh --status --sha <squash sha>`）→ **只回正文补勾需要 CI/合并证据的 AC 项**（无证据的不勾；真机/人工项保持 `- [ ] ⏳`）→ 按 `ticket-closeout.md` §6 **先评论后关单**。**PR 号取 closeout 输出，禁止用 issue 号查 PR**。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
+8. **合并后**：确认 PR MERGED（按 §1「合并后验收独立核对」的命令块：`gh issue view <n> --json state,body` + AC 勾选计数 + `gh pr view <PR#>` MERGED + `./scripts/wait-ci.sh --status --sha <squash sha>` **单次快照**）→ **exit 3（`in_progress`）或 exit 2（无 run / 取数错误）按实记录**（docs-only 写「无 run（docs-only 预期）」，不得用 `--status --branch main` 的其它 commit run 顶替）**并交 Lead 复核，不等待 main CI（不要跑 `wait-ci.sh --run <main-run>` 等绿；见 `ticket-closeout.md` §5）** → **只回正文补勾需要 CI/合并证据的 AC 项**（无证据的不勾；真机/人工项保持 `- [ ] ⏳`）→ 按 `ticket-closeout.md` §6 **先评论后关单**。**PR 号取 closeout 输出，禁止用 issue 号查 PR**。提交信息 `<type>(#<n>): ...`（`<type>` 取分支名的第一段）、标题 ≤72 字符。
 9. **收尾工作区**：`git switch main && git pull --ff-only`，`git status` 干净；写 `.cache/handoff/$(date +%F)-<n>-close.md` 交接（日期执行时现取；给下一票：接缝 + 验证 recipe + 环境断言取证）。
 
 ## 上下文纪律
@@ -256,6 +258,8 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
        ./scripts/wait-ci.sh --status --sha "$sha" || printf '  ^ #%s run not green (exit %s)\n' "$n" "$?"
    done
    ```
+
+   docs-only 票（PR 只改 `docs/**` 等命中 `ci.yml` push 侧 `paths-ignore` 的路径）没有本票 main run：exit 2 按实记「无 run（docs-only 预期）」，不算红，**不要**用 `--status --branch main` 的最新 run 顶替（#904 误引 #911 的 run）；exit 3（`in_progress`）按实记录、需要时再取一次 `--status --sha`，不等待 main CI（[ticket-closeout.md](ticket-closeout.md) §5）。
 
    红不是收口的终点，三选一并在报告里逐条写「票号 + run id + 结论」：`--rerun-failed --run <id>`
    （flake，绿了按规则 1/2 登记）/ 按红修复 / 开 `bug` 票。commit-subject 类红（#874 → #881）无法
