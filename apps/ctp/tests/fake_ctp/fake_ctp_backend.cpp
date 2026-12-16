@@ -43,11 +43,45 @@ CThostFtdcRspInfoField error_info(int error_id, const std::string& message) {
     return info;
 }
 
+/// 把撤单请求字段转换为 `OnErrRtnOrderAction` 回显的 `CThostFtdcOrderActionField`：
+/// 拷贝两类结构共有的定位/请求字段（不含仅请求侧或仅回报侧的时间/本地编号字段）。
+CThostFtdcOrderActionField to_order_action_field(const CThostFtdcInputOrderActionField& input) {
+    CThostFtdcOrderActionField action{};
+    copy_text(action.BrokerID, input.BrokerID);
+    copy_text(action.InvestorID, input.InvestorID);
+    action.OrderActionRef = input.OrderActionRef;
+    copy_text(action.OrderRef, input.OrderRef);
+    action.RequestID = input.RequestID;
+    action.FrontID = input.FrontID;
+    action.SessionID = input.SessionID;
+    copy_text(action.ExchangeID, input.ExchangeID);
+    copy_text(action.OrderSysID, input.OrderSysID);
+    action.ActionFlag = input.ActionFlag;
+    action.LimitPrice = input.LimitPrice;
+    action.VolumeChange = input.VolumeChange;
+    copy_text(action.UserID, input.UserID);
+    copy_text(action.InvestUnitID, input.InvestUnitID);
+    copy_text(action.MacAddress, input.MacAddress);
+    copy_text(action.InstrumentID, input.InstrumentID);
+    copy_text(action.IPAddress, input.IPAddress);
+    copy_text(action.OrderMemo, input.OrderMemo);
+    action.SessionReqSeq = input.SessionReqSeq;
+    return action;
+}
+
 }  // namespace
 
 FakeStep FakeStep::reject(int error_id, std::string error_msg) {
     FakeStep step;
     step.kind = Kind::kReject;
+    step.error_id = error_id;
+    step.error_msg = std::move(error_msg);
+    return step;
+}
+
+FakeStep FakeStep::err_rtn(int error_id, std::string error_msg) {
+    FakeStep step;
+    step.kind = Kind::kErrRtn;
     step.error_id = error_id;
     step.error_msg = std::move(error_msg);
     return step;
@@ -112,6 +146,20 @@ void FakeCtpBackend::inject_callback(FakeCallback callback, std::chrono::millise
     push_callback(std::move(callback), now_ms() + delay.count());
 }
 
+void FakeCtpBackend::inject_rtn_order(CThostFtdcOrderField order, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnOrder;
+    callback.rtn_order = order;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_trade(CThostFtdcTradeField trade, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnTrade;
+    callback.rtn_trade = trade;
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
     clock_ = std::move(clock_ms);
 }
@@ -171,6 +219,14 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &settlement_info_query_return_codes;
             scalar = &settlement_info_query_return_code;
             break;
+        case FakeRequestKind::kOrderInsert:
+            queue = &order_insert_return_codes;
+            scalar = &order_insert_return_code;
+            break;
+        case FakeRequestKind::kOrderAction:
+            queue = &cancel_return_codes;
+            scalar = &cancel_return_code;
+            break;
     }
     if (queue != nullptr && !queue->empty()) {
         const int code = queue->front();
@@ -216,6 +272,38 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
         case FakeStep::Kind::kReject:
             push_callback(reject_callback(kind, request_id, step), due);
             return;
+        case FakeStep::Kind::kErrRtn: {
+            FakeCallback callback;
+            callback.rsp_info = error_info(step.error_id, step.error_msg);
+            switch (kind) {
+                case FakeRequestKind::kOrderInsert:
+                    callback.kind = FakeCallbackKind::kErrRtnOrderInsert;
+                    callback.input_order = order_insert_requests.empty()
+                                               ? CThostFtdcInputOrderField{}
+                                               : order_insert_requests.back().field;
+                    break;
+                case FakeRequestKind::kOrderAction:
+                    callback.kind = FakeCallbackKind::kErrRtnOrderAction;
+                    callback.order_action =
+                        cancel_requests.empty()
+                            ? CThostFtdcOrderActionField{}
+                            : to_order_action_field(cancel_requests.back().field);
+                    break;
+                case FakeRequestKind::kAuthenticate:
+                case FakeRequestKind::kUserLogin:
+                case FakeRequestKind::kSettlementConfirm:
+                case FakeRequestKind::kQryInstrument:
+                case FakeRequestKind::kQryInvestorPosition:
+                case FakeRequestKind::kQryTradingAccount:
+                case FakeRequestKind::kQrySettlementInfo:
+                    // 防御性回落：kErrRtn 只对报单录入/撤单有异步错误回报语义，其它 7 类
+                    // 按 kReject 路径处理。
+                    push_callback(reject_callback(kind, request_id, step), due);
+                    return;
+            }
+            push_callback(std::move(callback), due);
+            return;
+        }
         case FakeStep::Kind::kRspError: {
             FakeCallback callback;
             callback.kind = FakeCallbackKind::kRspError;
@@ -427,6 +515,11 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
             }
             return callbacks;
         }
+        case FakeRequestKind::kOrderInsert:
+        case FakeRequestKind::kOrderAction:
+            // 报单录入 / 撤单受理成功无同步应答回调；成交与委托流回报由交易所异步推送，
+            // 测试用 inject_rtn_order / inject_rtn_trade 或 inject_callback 注入。
+            return callbacks;
     }
     return callbacks;
 }
@@ -459,6 +552,18 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
             break;
         case FakeRequestKind::kQrySettlementInfo:
             callback.kind = FakeCallbackKind::kRspQrySettlementInfo;
+            break;
+        case FakeRequestKind::kOrderInsert:
+            callback.kind = FakeCallbackKind::kRspOrderInsert;
+            callback.input_order = order_insert_requests.empty()
+                                       ? CThostFtdcInputOrderField{}
+                                       : order_insert_requests.back().field;
+            break;
+        case FakeRequestKind::kOrderAction:
+            callback.kind = FakeCallbackKind::kRspOrderAction;
+            callback.input_order_action = cancel_requests.empty()
+                                              ? CThostFtdcInputOrderActionField{}
+                                              : cancel_requests.back().field;
             break;
     }
     return callback;

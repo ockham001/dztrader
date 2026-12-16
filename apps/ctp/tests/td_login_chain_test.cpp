@@ -44,24 +44,6 @@ CThostFtdcRspInfoField rsp_error_info(int error_id, const char* message) {
 
 class TdLoginChainTest : public TdScenarioFixture {
 protected:
-    /// 从 Connected 走生产 `req_authenticate()`（认证超时定时器随之武装）。
-    void begin_login_from_connected() {
-        session_->advance_login_chain_for_test(TdState::Connected);
-        ASSERT_EQ(session_->state(), TdState::Connected);
-        session_->request_authenticate_for_test();
-        ASSERT_EQ(session_->state(), TdState::Authenticating);
-    }
-
-    void pump_until_state(TdState target) {
-        ASSERT_TRUE(pump_until([this, target] { return session_->state() == target; }))
-            << "expected state " << static_cast<int>(target) << " but got "
-            << static_cast<int>(session_->state());
-    }
-
-    bool pump_to_ready() {
-        return pump_until([this] { return session_->is_ready(); });
-    }
-
     /// 柜台侧错误 is_last 回调（用于在不触发重试定时器的情况下驱动尝试序列）。
     FakeCallback position_error_callback(int request_id, int error_id, const char* message) {
         FakeCallback callback;

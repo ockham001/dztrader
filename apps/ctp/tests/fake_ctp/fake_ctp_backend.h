@@ -81,9 +81,10 @@ struct FakeTradingAccountQueryRequest {
     std::int64_t clock_ms = 0;
 };
 
-/// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道；#909）。
-/// 报单录入 / 撤单不在此列：它们的发送返回码沿用既有 `order_insert_return_codes` /
-/// `cancel_return_code` 配置，回报场景由 #910 补齐。
+/// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道 + 报单录入/撤单；
+/// #909 / #910）。
+/// 每种请求的发送返回码沿用既有配置：登录/查询用各自的 `*_return_code[s]`；报单录入用
+/// `order_insert_return_code[s]`；撤单用 `cancel_return_code[s]`（FIFO 队列优先、标量回落）。
 enum class FakeRequestKind : std::uint8_t {
     kAuthenticate,
     kUserLogin,
@@ -92,17 +93,28 @@ enum class FakeRequestKind : std::uint8_t {
     kQryInvestorPosition,
     kQryTradingAccount,
     kQrySettlementInfo,
+    kOrderInsert,
+    kOrderAction,
 };
 
 /// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
 ///
 /// 语义：
 /// - `kHappy`：按后端 payload 配置生成默认 happy path 应答（分页/分片一次全部入队）。
+///   报单录入 / 撤单受理成功不产生任何即时回调（CTP 的成交/委托流回报由交易所异步推送，
+///   由 `inject_rtn_order` / `inject_rtn_trade` 或 `inject_callback` 注入）。
 /// - `kReject`：柜台拒绝 —— 对应 `OnRsp*` 携带 `ErrorID = error_id`（认证/登录/结算确认
-///   此类回调即 CTP 的拒绝语义；查询类为带错误码的 `OnRspQry*`）；不产生数据行。
-/// - `kRspError`：通用错误响应 `OnRspError`（按 `nRequestID` 路由）。仅对会话有路由的
-///   请求有意义（查询 / 结算确认）；认证/登录没有 `OnRspError` 路由，拒绝请用 `kReject`。
-/// - `kTimeout`：不应答（由会话超时 / 看门狗收口）。
+///   此类回调即 CTP 的拒绝语义；查询类为带错误码的 `OnRspQry*`；报单录入生成
+///   `OnRspOrderInsert` 并回显最近报单请求的 `input_order`；撤单生成 `OnRspOrderAction` 并
+///   回显最近撤单请求的 `input_order_action`）；不产生数据行。
+/// - `kErrRtn`：异步错误回报（无 `request_id` / `is_last` 语义）：报单录入生成
+///   `OnErrRtnOrderInsert`（回显最近报单请求的 `input_order` + `rsp_info`）；撤单生成
+///   `OnErrRtnOrderAction`（由最近撤单请求转换的 `order_action` + `rsp_info`）；对其它 7 类
+///   按 `kReject` 路径处理（防御性回落）。
+/// - `kRspError`：通用错误响应 `OnRspError`（按 `nRequestID` 路由，对所有请求种类生效）。
+///   仅对会话有路由的请求有意义（查询 / 结算确认）；认证/登录没有 `OnRspError` 路由，
+///   拒绝请用 `kReject`。
+/// - `kTimeout`：不应答（由会话超时 / 看门狗收口）；所有请求种类均不产生回调。
 /// - `kDisconnect`：不回应答，改为交付 `OnFrontDisconnected(disconnect_reason)`。
 ///
 /// `delay` 覆盖默认应答延迟（`FakeCtpBackend::reply_delay`）；未给时回落到该默认值。
@@ -111,6 +123,7 @@ struct FakeStep {
     enum class Kind : std::uint8_t {
         kHappy,
         kReject,
+        kErrRtn,
         kRspError,
         kTimeout,
         kDisconnect,
@@ -125,6 +138,7 @@ struct FakeStep {
 
     [[nodiscard]] static FakeStep happy() { return FakeStep{}; }
     [[nodiscard]] static FakeStep reject(int error_id, std::string error_msg = {});
+    [[nodiscard]] static FakeStep err_rtn(int error_id, std::string error_msg = {});
     [[nodiscard]] static FakeStep rsp_error(int error_id, std::string error_msg = {});
     [[nodiscard]] static FakeStep timeout();
     [[nodiscard]] static FakeStep disconnect(int reason = 0);
@@ -152,6 +166,13 @@ enum class FakeCallbackKind : std::uint8_t {
     kRspQryTradingAccount,
     kRspQrySettlementInfo,
     kRspError,
+    /// #910 报单/撤单回报：同步拒绝 / 异步错误回报 / 实时委托与成交
+    kRspOrderInsert,
+    kRspOrderAction,
+    kErrRtnOrderInsert,
+    kErrRtnOrderAction,
+    kRtnOrder,
+    kRtnTrade,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -171,6 +192,11 @@ struct FakeCallback {
     std::optional<CThostFtdcInvestorPositionField> investor_position;
     std::optional<CThostFtdcTradingAccountField> trading_account;
     std::optional<CThostFtdcSettlementInfoField> settlement_info;
+    std::optional<CThostFtdcInputOrderField> input_order;
+    std::optional<CThostFtdcInputOrderActionField> input_order_action;
+    std::optional<CThostFtdcOrderActionField> order_action;
+    std::optional<CThostFtdcOrderField> rtn_order;
+    std::optional<CThostFtdcTradeField> rtn_trade;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -224,14 +250,16 @@ struct FakeSettlementFragmentSeed {
 ///
 /// 两层能力（#909）：
 /// 1. **默认 happy path 自动应答**：请求发送成功（返回码 0）后，按 payload 配置为登录链与
-///    查询通道生成柜台侧回调，进入待泵队列；每条回调带虚拟时钟到期时刻。
+///    查询通道生成柜台侧回调，进入待泵队列；每条回调带虚拟时钟到期时刻。报单录入 / 撤单
+///    受理成功不生成即时回调，回报由 `inject_rtn_order` / `inject_rtn_trade` 或
+///    `inject_callback` 注入。
 ///    `reply_delay` 默认 1100ms（= QueryPacer 最小发送间隔），因此虚拟时钟随回调到期推进时，
 ///    默认链路上的下一笔查询天然满足最小发送间隔（不会被延迟到真实 TimerQueue 定时器）。
 /// 2. **故障注入与显式脚本**：`push_step` 按请求种类排队覆盖（拒绝/OnRspError/超时/迟到/
 ///    断线/乱序，可一次或多次）；`set_flow_script` 按请求到达顺序编排整段流程；各请求的
 ///    `*_return_codes` FIFO 队列覆盖同步返回码（-1 网络 / -2 未登录 / -3 流控）；
-///    `inject_front_connected` / `inject_front_disconnected` / `inject_callback` 可直接向
-///    泵队列注入任意柜台侧回调。
+///    `inject_front_connected` / `inject_front_disconnected` / `inject_callback` /
+///    `inject_rtn_order` / `inject_rtn_trade` 可直接向泵队列注入任意柜台侧回调。
 ///
 /// 响应不会自动送达会话：测试端必须经 `TestHarness` 的泵（`pump_one` / `pump_all` /
 /// `pump_until`）推进，不使用真实线程与 sleep。
@@ -315,6 +343,12 @@ public:
     /// 显式注入一条任意柜台侧回调（脚本覆盖某条响应的内容/乱序/自定义 request_id 等）。
     void inject_callback(FakeCallback callback,
                          std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// 注入一条实时委托回报 `OnRtnOrder`（按虚拟时钟到期交付，同 `inject_callback` 语义）。
+    void inject_rtn_order(CThostFtdcOrderField order,
+                          std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// 注入一条实时成交回报 `OnRtnTrade`（按虚拟时钟到期交付，同 `inject_callback` 语义）。
+    void inject_rtn_trade(CThostFtdcTradeField trade,
+                          std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
     // === 虚拟时钟与泵接口（由 TestHarness 驱动）===
     /// 注入测试虚拟时钟（返回毫秒）；未注入时恒为 0。

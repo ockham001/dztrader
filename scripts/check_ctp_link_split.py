@@ -5,13 +5,14 @@
 
 ADR 0085 决策 1 把 td-ctp 单测的 CTP 替身做成「链接期假 CTP 库」（`dztd_ctp_fake`，
 实现 `CThostFtdcTraderApi` 全部纯虚方法与静态创建/版本函数），撤单（#906）、报单校验
-（#907）、生命周期（#908）与登录链/查询通道场景（#909）五个 AccountSession 测试目标
-改链它、不再链真实 `thosttraderapi_se`（`dztd_ctp_api` / `dztd_ctp_tts_api`）。
+（#907）、生命周期（#908）、登录链/查询通道场景（#909）与报单回报/会话生命周期场景
+（#910）七个 AccountSession 测试目标改链它、不再链真实 `thosttraderapi_se`
+（`dztd_ctp_api` / `dztd_ctp_tts_api`）。
 如果某个目标同时链了真实 CTP 运行库与假 CTP 库（例如切换目标时忘了删旧链路、或公共
 `target_link_libraries` 分支里两边都留着），链接器会静默选中一方：
 
 - 符号重复时不一定报错（静态库对象按需拉取），测试可能实际跑在真实库路径上或反过来；
-- Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已随 #906–#909 五个
+- Windows 上还会把 `thosttraderapi_se.dll` 重新带进导入表（DLL 复制已随 #906–#910 七个
   目标迁移而移除）。
 
 所以「同一目标不得混链」必须是机械检查，不靠人眼读 CMake。本脚本静态解析仓库内
@@ -474,7 +475,7 @@ add_executable(bad_mid test.cpp)
 target_link_libraries(bad_mid PRIVATE mid_real mid_fake)
 """,
         }, 1),
-        ("five account session test targets on fake", {
+        ("seven account session test targets on fake", {
             "CMakeLists.txt": """
 add_library(dztd_ctp_api INTERFACE)
 target_link_libraries(dztd_ctp_api INTERFACE "-l:thosttraderapi_se.so")
@@ -489,6 +490,10 @@ add_executable(dztd_ctp_td_login_chain_test test.cpp)
 target_link_libraries(dztd_ctp_td_login_chain_test PRIVATE dztd_ctp_fake)
 add_executable(dztd_ctp_td_query_channel_test test.cpp)
 target_link_libraries(dztd_ctp_td_query_channel_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_order_report_test test.cpp)
+target_link_libraries(dztd_ctp_td_order_report_test PRIVATE dztd_ctp_fake)
+add_executable(dztd_ctp_td_session_lifecycle_test test.cpp)
+target_link_libraries(dztd_ctp_td_session_lifecycle_test PRIVATE dztd_ctp_fake)
 add_executable(dztd_ctp main.cpp)
 target_link_libraries(dztd_ctp PRIVATE dztd_ctp_api)
 """,
