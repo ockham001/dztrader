@@ -1259,7 +1259,7 @@ TEST_F(TdApiAssemblyTest, TransferRspErrorWritesRspAndNotify) {
     EXPECT_EQ(rsps[0].value("error_msg", std::string()), "bank reject 932");
     EXPECT_EQ(rsps[0].value("trade_amount", 0.0), 10000.0);
     EXPECT_EQ(rsps[0].value("transfer_status", std::string("x")), "");
-    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("time", -1), -1);
     const auto notifies = notify_ui_frames();
     const auto& n = notifies.back();
     EXPECT_EQ(n.value("level", std::string()), "error");
@@ -1398,7 +1398,7 @@ TEST_F(TdApiAssemblyTest, TransferErrRtnBothDirectionsWriteFailureRspAndNotify) 
     EXPECT_EQ(rsps[0].value("error_msg", std::string()), "err rtn deposit");
     EXPECT_EQ(rsps[0].value("trade_amount", 0.0), 10000.0);
     EXPECT_EQ(rsps[0].value("transfer_status", std::string("x")), "");
-    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("time", -1), -1);
     EXPECT_EQ(notify_ui_frames().back().value("level", std::string()), "error");
     EXPECT_EQ(notify_ui_frames().back().value("message", std::string()),
               "交易账户 acc1 入金 10000.00 元失败：err rtn deposit");
@@ -1608,7 +1608,7 @@ TEST_F(TdApiAssemblyTest, TransferLocalFailuresAndInvalidRequests) {
     EXPECT_EQ(rsps[0].value("error_msg", std::string()), "账户未就绪");
     EXPECT_EQ(rsps[0].value("trade_amount", 0.0), 10000.0);
     EXPECT_EQ(rsps[0].value("transfer_status", std::string("x")), "");
-    EXPECT_EQ(rsps[0].value("time", -1), 0);
+    EXPECT_EQ(rsps[0].value("time", -1), -1);
     const auto local_notify = notify_ui_frames().back();
     EXPECT_EQ(local_notify.value("level", std::string()), "error");
     EXPECT_EQ(local_notify.value("popup", true), false);
@@ -1842,6 +1842,173 @@ TEST_F(TdApiAssemblyTest, TransferSyncSendFailureWritesLocalFailureRsp) {
         return transfer_rtn_frames().size() == 1 && notify_ui_frames().size() == notify_before + 2;
     }));
     EXPECT_EQ(transfer_rtn_frames()[0].value("request_id", -1), 0);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, TransferErrRtnEchoZeroDedupKeyUsesResolvedRequestId) {
+    ASSERT_TRUE(connect_and_login_to_ready());
+    const auto notify_before = notify_ui_frames().size();
+    // 请求 A（平台 11）：ErrRtn 回显 0，业务键唯一命中 A → request_id=11。
+    ASSERT_TRUE(write_transfer_req(make_transfer_req("202001", 321.0, 11)));
+    ASSERT_GT(wait_transfer_ctp_id(true, 0), 0);
+    backend().inject_err_rtn_bank_to_future(make_req_transfer_field("202001", 321.0, 0),
+                                            make_rsp_info(50, "same err"));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rsp_frames().size() == 1 && notify_ui_frames().size() == notify_before + 1;
+    }));
+    auto rsps = transfer_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 11);
+
+    // 请求 B（平台 12，同 trade_code/金额/银行字段）：ErrRtn 回显 0 唯一命中 B → request_id=12。
+    // 旧实现去重键用原始回显 0 → 与 A 撞键被误判重复丢弃；新实现用解析出的 12 不撞键。
+    ASSERT_TRUE(write_transfer_req(make_transfer_req("202001", 321.0, 12)));
+    ASSERT_GT(wait_transfer_ctp_id(true, 1), 0);
+    backend().inject_err_rtn_bank_to_future(make_req_transfer_field("202001", 321.0, 0),
+                                            make_rsp_info(50, "same err"));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rsp_frames().size() == 2 && notify_ui_frames().size() == notify_before + 2;
+    }));
+    rsps = transfer_rsp_frames();
+    ASSERT_EQ(rsps.size(), 2u);
+    EXPECT_EQ(rsps[1].value("request_id", 0), 12);
+    EXPECT_EQ(rsps[1].value("error_id", 0), 50);
+    EXPECT_EQ(rsps[1].value("error_msg", std::string()), "same err");
+
+    // B 的在途项已被清掉：随后同业务键的 RTN（回显 0）无法关联 → request_id=0。
+    backend().inject_rtn_from_bank_to_future(
+        make_rtn_transfer_field("202001", 321.0, 0, 0, THOST_FTDC_TRFS_Normal, {}, "10:40:00"));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rtn_frames().size() == 1 && notify_ui_frames().size() == notify_before + 3;
+    }));
+    EXPECT_EQ(transfer_rtn_frames()[0].value("request_id", -1), 0);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, TransferRtnEchoZeroDedupKeyUsesResolvedRequestId) {
+    ASSERT_TRUE(connect_and_login_to_ready());
+    const auto notify_before = notify_ui_frames().size();
+    const auto rtn =
+        make_rtn_transfer_field("202001", 654.0, 0, 0, THOST_FTDC_TRFS_Normal, {}, "10:41:00");
+    // 请求 A（平台 13）：RTN 回显 0 唯一命中 A → request_id=13。
+    ASSERT_TRUE(write_transfer_req(make_transfer_req("202001", 654.0, 13)));
+    ASSERT_GT(wait_transfer_ctp_id(true, 0), 0);
+    backend().inject_rtn_from_bank_to_future(rtn);
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rtn_frames().size() == 1 && notify_ui_frames().size() == notify_before + 1;
+    }));
+    auto rtns = transfer_rtn_frames();
+    ASSERT_EQ(rtns.size(), 1u);
+    EXPECT_EQ(rtns[0].value("request_id", 0), 13);
+
+    // 请求 B（平台 14，同 trade_code/金额/银行字段）：同内容 RTN 回显 0 唯一命中 B →
+    // request_id=14 且必须写帧+通知。旧实现用原始回显 0 去重会误判重复丢弃（且不清在途）。
+    ASSERT_TRUE(write_transfer_req(make_transfer_req("202001", 654.0, 14)));
+    ASSERT_GT(wait_transfer_ctp_id(true, 1), 0);
+    backend().inject_rtn_from_bank_to_future(rtn);
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rtn_frames().size() == 2 && notify_ui_frames().size() == notify_before + 2;
+    }));
+    rtns = transfer_rtn_frames();
+    ASSERT_EQ(rtns.size(), 2u);
+    EXPECT_EQ(rtns[1].value("request_id", 0), 14);
+    EXPECT_EQ(rtns[1].value("trade_amount", 0.0), 654.0);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, TransferErrorMsgRedactsPasswordsAcrossCallbacks) {
+    ASSERT_TRUE(connect_and_login_to_ready());
+    ScopedDefaultLoggerSink log_sink;
+    const std::string bank_pw = "bank-secret-pw";
+    const std::string future_pw = "future-secret-pw";
+    const std::string raw_msg = "bank=" + bank_pw + " future=" + future_pw + " rejected";
+    const std::string masked = "bank=****** future=****** rejected";
+    auto make_req = [this, &bank_pw, &future_pw](const std::string& trade_code, double amount,
+                                                 int32_t request_id) {
+        auto req = make_transfer_req(trade_code, amount, request_id);
+        req.bank_password = bank_pw;
+        req.future_password = future_pw;
+        return req;
+    };
+    const auto notify_before = notify_ui_frames().size();
+
+    // 1) OnRsp 失败：用命中在途项的密码脱敏。
+    ASSERT_TRUE(write_transfer_req(make_req("202001", 111.0, 1101)));
+    int ctp_id = wait_transfer_ctp_id(true, 0);
+    ASSERT_GT(ctp_id, 0);
+    backend().inject_rsp_from_bank_to_future(ctp_id, make_req_transfer_field("202001", 111.0, 1101),
+                                             make_rsp_info(50, raw_msg));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rsp_frames().size() == 1 && notify_ui_frames().size() == notify_before + 1;
+    }));
+    auto rsps = transfer_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 1101);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string()), masked);
+    EXPECT_EQ(notify_ui_frames().back().value("message", std::string()),
+              "交易账户 acc1 入金 111.00 元失败：" + masked);
+
+    // 2) OnRtn 失败：RTN 密码字段为空 → 回退命中在途项的密码脱敏。
+    ASSERT_TRUE(write_transfer_req(make_req("202001", 222.0, 1102)));
+    ctp_id = wait_transfer_ctp_id(true, 1);
+    ASSERT_GT(ctp_id, 0);
+    backend().inject_rtn_from_bank_to_future(make_rtn_transfer_field(
+        "202001", 222.0, 1102, 55, THOST_FTDC_TRFS_Normal, raw_msg, "10:50:00"));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rtn_frames().size() == 1 && notify_ui_frames().size() == notify_before + 2;
+    }));
+    auto rtns = transfer_rtn_frames();
+    ASSERT_EQ(rtns.size(), 1u);
+    EXPECT_EQ(rtns[0].value("request_id", 0), 1102);
+    EXPECT_EQ(rtns[0].value("error_msg", std::string()), masked);
+
+    // 3) OnErrRtn：回显请求自带两密码 → 脱敏。
+    ASSERT_TRUE(write_transfer_req(make_req("202002", 333.0, 1103)));
+    ctp_id = wait_transfer_ctp_id(false, 0);
+    ASSERT_GT(ctp_id, 0);
+    auto echo = make_req_transfer_field("202002", 333.0, 1103);
+    test::td_api_assembly_fixture_internal::copy_fixed_text(echo.BankPassWord, bank_pw);
+    test::td_api_assembly_fixture_internal::copy_fixed_text(echo.Password, future_pw);
+    backend().inject_err_rtn_future_to_bank(echo, make_rsp_info(60, raw_msg));
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rsp_frames().size() == 2 && notify_ui_frames().size() == notify_before + 3;
+    }));
+    rsps = transfer_rsp_frames();
+    ASSERT_EQ(rsps.size(), 2u);
+    EXPECT_EQ(rsps[1].value("request_id", 0), 1103);
+    EXPECT_EQ(rsps[1].value("error_msg", std::string()), masked);
+
+    // 4) OnRspError：命中在途项 → 用 pending 密码脱敏。
+    ASSERT_TRUE(write_transfer_req(make_req("202001", 444.0, 1104)));
+    ctp_id = wait_transfer_ctp_id(true, 2);
+    ASSERT_GT(ctp_id, 0);
+    test::FakeCallback cb;
+    cb.kind = test::FakeCallbackKind::kRspError;
+    cb.request_id = ctp_id;
+    cb.is_last = true;
+    cb.rsp_info = make_rsp_info(71, raw_msg);
+    backend().inject_callback(cb);
+    ASSERT_TRUE(pump_until([this, notify_before] {
+        return transfer_rsp_frames().size() == 3 && notify_ui_frames().size() == notify_before + 4;
+    }));
+    rsps = transfer_rsp_frames();
+    ASSERT_EQ(rsps.size(), 3u);
+    EXPECT_EQ(rsps[2].value("request_id", 0), 1104);
+    EXPECT_EQ(rsps[2].value("error_msg", std::string()), masked);
+
+    // RSP/RTN 帧、通知正文与日志均不含两密码，且含 ******。
+    const std::string notify_dump = nlohmann::json(notify_ui_frames()).dump();
+    EXPECT_EQ(notify_dump.find(bank_pw), std::string::npos);
+    EXPECT_EQ(notify_dump.find(future_pw), std::string::npos);
+    EXPECT_NE(notify_dump.find("******"), std::string::npos);
+    const std::string frame_dump = nlohmann::json(rsps).dump() + nlohmann::json(rtns).dump();
+    EXPECT_EQ(frame_dump.find(bank_pw), std::string::npos);
+    EXPECT_EQ(frame_dump.find(future_pw), std::string::npos);
+    EXPECT_NE(frame_dump.find("******"), std::string::npos);
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find(bank_pw), std::string::npos);
+    EXPECT_EQ(logs.find(future_pw), std::string::npos);
+    EXPECT_NE(logs.find("******"), std::string::npos);
     shutdown_via_frame_and_join();
 }
 

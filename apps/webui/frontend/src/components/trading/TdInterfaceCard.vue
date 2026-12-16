@@ -607,7 +607,7 @@ function transferBlockedText(row: TdAccountRow): string {
   return accountOpsBlockedText(row, '出入金')
 }
 
-/** 行级「更多」菜单项（「出入金」「修改密码」；顺序按契约文字，出入金在前） */
+/** 行级「更多」菜单项（界面顺序为产品选择：出入金在前、修改密码在后；契约只列菜单项，不规定顺序） */
 function rowMenuItems(row: TdAccountRow): MoreMenuItem[] {
   const transferBlocked = transferBlockedText(row)
   const passwordBlocked = passwordBlockedText(row)

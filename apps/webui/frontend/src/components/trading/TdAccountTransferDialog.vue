@@ -73,6 +73,8 @@ const PASSWORD_MAX_BYTES = 40
 const CURRENCY_MAX_BYTES = 3
 /** 金额：整数或最多两位小数（正负/非数字/三位小数在本地拦下） */
 const AMOUNT_PATTERN = /^\d+(\.\d{1,2})?$/
+/** 等待柜台/银行结果的上限（秒，由 TD_TRANSFER_RTN_TIMEOUT_MS 派生，避免文案与超时常量漂移） */
+const TIMEOUT_SECONDS = Math.round(TD_TRANSFER_RTN_TIMEOUT_MS / 1000)
 
 type Step = 'form' | 'confirm' | 'waiting' | 'unconfirmed' | 'success' | 'failed'
 
@@ -323,7 +325,7 @@ function armResultTimeout(id: number): void {
     if (requestId.value !== id || step.value !== 'waiting') return
     awaitingResult.value = false
     clearSensitiveFields()
-    unconfirmedText.value = '结果未确认：30 秒内未收到柜台/银行转账结果，请到转账流水/资金面板核对；不会自动重试。'
+    unconfirmedText.value = `结果未确认：${TIMEOUT_SECONDS} 秒内未收到柜台/银行转账结果，请到转账流水/资金面板核对；不会自动重试。`
     step.value = 'unconfirmed'
   }, TD_TRANSFER_RTN_TIMEOUT_MS)
 }
@@ -703,7 +705,7 @@ onBeforeUnmount(() => {
           转账请求已提交，等待柜台/银行结果…
         </p>
         <p class="td-transfer__hint">
-          30 秒内未收到结果会提示「结果未确认」，不会自动重试；HTTP 200 仅表示请求已提交，不代表已到账。
+          {{ TIMEOUT_SECONDS }} 秒内未收到结果会提示「结果未确认」，不会自动重试；HTTP 200 仅表示请求已提交，不代表已到账。
         </p>
       </template>
 

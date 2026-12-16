@@ -57,10 +57,10 @@
 | `request_id` | int | 原样回填请求的平台追踪 ID（正整数）；`RequestID` 回显 > 0 时直接回填，回显为 0/缺失且无法唯一关联时为 0（不误清前端 pending） |
 | `trade_code` | string | 原样回传请求的交易代码 |
 | `error_id` | int | 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1） |
-| `error_msg` | string | 错误描述（UTF-8；成功为空串） |
+| `error_msg` | string | 错误描述（UTF-8；成功为空串；写帧前对 CTP `ErrorMsg` 中出现的本次密码脱敏为 `******`） |
 | `trade_amount` | number | 金额 |
 | `transfer_status` | string | CTP `TransferStatus` 原始单字符，值语义以 CTP 官方文档为准（`"1"`=CTP `THOST_FTDC_TRFS_Repealed` 被冲正）；空串=CTP 未返回（`'\0'`） |
-| `time` | int | 距午夜秒数；-1=CTP `TradeTime` 缺失/非法，0=午夜 |
+| `time` | int | 距午夜秒数；RTN 取 CTP `TradeTime`，-1=缺失/非法、0=午夜；RSP/本地失败无 CTP 时间字段，恒 -1 |
 
 ```json
 {
@@ -80,6 +80,7 @@
 - **RSP 是即时失败/拒绝通道**：只有失败才写——CTP `OnRspFromBankToFutureByFuture` / `OnRspFromFutureToBankByFuture` 的 `ErrorID != 0`、`OnErrRtnBankToFutureByFuture` / `OnErrRtnFutureToBankByFuture`、命中在途的 `OnRspError`、td 本地失败/拒绝（已配置账户但无会话 / 会话未 Ready / CTP `Req*` 同步返回非 0：`error_id=1` + 可读中文 `error_msg`）。CTP `OnRsp*` 的 `ErrorID == 0` 或响应缺失**不写 RSP**，继续等 RTN；成功结果只由 RTN 表达。
 - **RTN 是银行权威最终结果**：`OnRtnFromBankToFutureByFuture` / `OnRtnFromFutureToBankByFuture` 写 RTN；`error_id != 0` 或 `transfer_status == "1"`（CTP `THOST_FTDC_TRFS_Repealed`，被冲正）为失败/被冲正，其余 `error_id == 0` 视为成功。
 - **`request_id` 关联**：dzweb 为每笔请求分配唯一正整数 `request_id` 并写入 REQ；td 在账户级短时在途表维护平台 `request_id` 与 CTP `nRequestID`/请求字段（交易代码、金额、银行代码/账号、币种、客户类型）的映射，构造请求时把平台 `request_id` 写入 CTP `CThostFtdcReqTransferField.RequestID` 回显字段。`OnRsp*`/`OnRspError` 按 CTP `nRequestID` 查表回填；`OnRtn*`/`OnErrRtn*` 无 `nRequestID`：`RequestID` 回显值 > 0 时**直接作为 `request_id`**（在途表有唯一条目则一并清理；无在途项时按迟到结果处理，仍走重复终态去重、不影响任何 pending）；只有回显为 0/缺失时才按账户 + 业务键（`trade_code`/`trade_amount`/`bank_id`/`bank_account`/`currency_id`/`cust_type`）唯一匹配；仍无法唯一关联时仍写结果帧但 `request_id=0`、照常发通知、且不清任何在途/前端 pending。在途项在终态结果（RSP 失败 / RTN / `OnErrRtn` 命中）后清理；断线/重连按会话生命周期清理。
+- **错误信息脱敏**：CTP `ErrorMsg` 可能回显本次请求的 `bank_password`/`future_password`。td 在写 RSP/RTN 与发 `NOTIFY_UI` 前，把 `ErrorMsg` 中出现的本次两份密码原文子串替换为 `******`；`OnRsp*`/`OnRtn*`/`OnErrRtn*`/`OnRspError` 均覆盖；消费的密码只用于脱敏、不落日志；脱敏后的 `error_msg`（含 `******`）仍优先于空错误码兜底（非空即用，空时才用 `错误码 N`）。
 - **幂等**：同一终态结果重复到达（重复 `OnRtn`/`OnErrRtn`/`OnRsp`）td 只记日志丢弃，不重复写帧、不重复通知；迟到且能匹配 `request_id` 的 RTN 仍写帧，前端按 `request_id` 幂等（已在终态不重复改状态；30 秒未确认后迟到的匹配结果仍可更新当前弹窗终态）。
 
 ### PasswordUpdateReq
@@ -145,8 +146,8 @@
 **数据流**：形态 4（总则 §4.2）——td → dzweb → 前端；dzweb 原样转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2），帧转发、非镜像域、不进 snapshot/`td_recent`、不触发 `data_changed`、不按在线账户过滤
 **Payload**：JSON（TransferRsp）
 **时序与触发**：
-- RSP：仅失败时写（`OnRsp*` 的 `ErrorID != 0`、`OnErrRtn*`、命中在途的 `OnRspError`、td 本地失败/拒绝）；CTP `OnRsp*` 成功或缺失不写 RSP，继续等 RTN。
-- RTN：`OnRtn*` 到达时写，携带银行权威最终结果；`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，其余 `error_id == 0` 视为成功。
+- RSP：仅失败时写（`OnRsp*` 的 `ErrorID != 0`、`OnErrRtn*`、命中在途的 `OnRspError`、td 本地失败/拒绝）；CTP `OnRsp*` 成功或缺失不写 RSP，继续等 RTN；RSP 无 CTP 时间字段，`time` 恒 -1（本地失败 RSP 同样 `time=-1`）。
+- RTN：`OnRtn*` 到达时写，携带银行权威最终结果（`time` 取 `parse_ctp_time(TradeTime)`，-1=缺失/非法、0=午夜）；`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，其余 `error_id == 0` 视为成功。
 - **在途与幂等**：按「TransferRsp / TransferRtn 语义」的 `request_id` 关联顺序回填；在途项在终态结果（RSP 失败 / RTN / `OnErrRtn` 命中）后清理，断线/重连按会话生命周期清理；重复终态结果 td 只记日志丢弃，不重复写帧、不重复通知；迟到且能匹配 `request_id` 的 RTN 仍写帧。
 - **每次最终结果通知**：每次最终结果（RSP 拒绝、RTN 成功/失败/被冲正、td 本地失败）由 td 发一条 `NOTIFY_UI`（带 `account_id`、`popup=false`，仅进消息中心；不新增 toast 白名单，契约 notify-ui）；正文含账户展示名、方向（入金/出金）、金额、结果与可读原因（`error_msg` 优先，空时用 `错误码 N` 中文兜底），不含任何密码。
 - **置脏资金刷新**：出入金响应 / RTN / `OnErrRtn*` 置脏资金刷新（ADR 0055 保留），两方向均触发。
@@ -192,4 +193,4 @@
 ## 安全约束
 
 - `bank_password`/`future_password`/`old_password`/`new_password` 在事件通道 SHM 内明文传输（与本地 IPC 现状一致）；各进程禁止将 payload 原文落日志，禁止 WS/REST 回显；td 日志只记 `account_id`/`trade_code`/`request_id`/`amount`/`error_id`/`ret` 等非敏感字段，禁止打印整 payload
-- RSP/RTN 不含任何密码字段；错误响应体与 `NOTIFY_UI` 通知正文不得回显密码；td 只在内存中保留改密过程中的新密码用于成功后写回配置，日志只记 `account_id`/`password_type`/`request_id`/`error_id` 等非敏感字段；前端密码输入框不回显、不写 localStorage/日志
+- RSP/RTN 不含任何密码字段；错误响应体与 `NOTIFY_UI` 通知正文不得回显密码：td 在写 RSP/RTN/通知前把 CTP `ErrorMsg` 中出现的本次 `bank_password`/`future_password` 脱敏为 `******`（消费的密码只用于脱敏、不落日志；`OnRsp*`/`OnRtn*`/`OnErrRtn*`/`OnRspError` 均覆盖）；td 只在内存中保留改密过程中的新密码用于成功后写回配置，日志只记 `account_id`/`password_type`/`request_id`/`error_id` 等非敏感字段；前端密码输入框不回显、不写 localStorage/日志

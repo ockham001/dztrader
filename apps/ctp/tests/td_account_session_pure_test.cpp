@@ -1416,9 +1416,20 @@ TEST(PasswordUpdateRedactionTest, PrefersLongerSecretAtSamePosition) {
 // ============================================================================
 
 TEST(TransferNotificationTest, FailureReasonFallsBackToErrorCode) {
-    EXPECT_EQ(transfer_failure_reason("bank rejected", 55), "bank rejected");
-    EXPECT_EQ(transfer_failure_reason("", 55), "错误码 55");
-    EXPECT_EQ(transfer_failure_reason("", 1), "错误码 1");
+    // 改密与出入金共用同一失败原因兜底 helper（#932 R1）。
+    EXPECT_EQ(result_failure_reason("bank rejected", 55), "bank rejected");
+    EXPECT_EQ(result_failure_reason("", 55), "错误码 55");
+    EXPECT_EQ(result_failure_reason("", 1), "错误码 1");
+}
+
+TEST(TransferNotificationTest, RedactTransferSecretsMasksBothPasswords) {
+    EXPECT_EQ(redact_transfer_secrets("bad pw1 and pw2 rejected", "pw1", "pw2"),
+              "bad ****** and ****** rejected");
+    EXPECT_EQ(redact_transfer_secrets("bad bank-secret-pw", "bank-secret-pw", "future-secret-pw"),
+              "bad ******");
+    EXPECT_EQ(redact_transfer_secrets("no secrets here", "pw1", "pw2"), "no secrets here");
+    EXPECT_EQ(redact_transfer_secrets("pw1 pw1", "pw1", ""), "****** ******");
+    EXPECT_EQ(redact_transfer_secrets("", "", ""), "");
 }
 
 TEST(TransferNotificationTest, DirectionLabels) {

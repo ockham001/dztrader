@@ -1079,7 +1079,7 @@
         "error_msg": { "type": "string", "description": "错误描述（UTF-8；成功为空串）" },
         "trade_amount": { "type": "number", "description": "转账金额" },
         "transfer_status": { "type": "string", "description": "CTP TransferStatus 原始单字符（1=被冲正）；空串=CTP 未返回（'\\0'）" },
-        "time": { "type": "integer", "description": "距午夜秒数；-1=CTP TradeTime 缺失/非法，0=午夜" }
+        "time": { "type": "integer", "description": "距午夜秒数；RTN 取 CTP TradeTime（-1=缺失/非法，0=午夜）；RSP/本地失败无 CTP 时间字段，恒 -1" }
       }
     },
     "TdHistoryDaysAvailable": {

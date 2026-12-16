@@ -631,16 +631,16 @@ private:
 [[nodiscard]] std::string instruments_queried_message(const std::string& display_name,
                                                       std::size_t count);
 
+/// 失败原因文案（改密 / 出入金共用）：`error_msg` 非空用原文，否则「错误码 {error_id}」。
+/// 唯一实现——两条业务线的失败兜底规则必须一致，不得各自复制一份。
+[[nodiscard]] std::string result_failure_reason(const std::string& error_msg, int error_id);
+
 // ============================================================================
 // 修改密码结果通知（契约 td-account-ops「修改密码」/ #931）
 // ============================================================================
 // 每次改密结果（成功 / 失败）都发一条 `NOTIFY_UI`（消息中心，`popup=false`），正文的
 // 构造放纯函数：会话与 `TdApi` 两条路径（会话内 OnRsp 收口 / 本地无会话或未就绪/发送
-// 失败）必须逐字一致，且「失败原因为空时用错误码兜底」的规则只应有一份实现。
-
-/// 改密失败原因文案：`error_msg` 非空用原文，否则「错误码 {error_id}」。
-[[nodiscard]] std::string password_update_failure_reason(const std::string& error_msg,
-                                                         int error_id);
+// 失败）必须逐字一致。
 
 /// 改密失败通知正文：`交易账户 {展示名} {交易登录密码|资金密码}修改失败：{reason}`。
 /// @param password_type "U"=交易登录密码；"A"=资金密码（其它值按资金密码标签兜底不参与）
@@ -661,11 +661,7 @@ private:
 // 出入金结果通知（契约 td-account-ops「出入金」/ #932）
 // ============================================================================
 // 每次最终结果恰好一条 `NOTIFY_UI`（消息中心，`popup=false`），正文构造放纯函数：会话内
-// 各回调收口与 `TdApi` 本地失败路径必须逐字一致，且「失败原因为空时用错误码兜底」的规则
-// 只应有一份实现。
-
-/// 出入金失败原因文案：`error_msg` 非空用原文，否则「错误码 {error_id}」。
-[[nodiscard]] std::string transfer_failure_reason(const std::string& error_msg, int error_id);
+// 各回调收口与 `TdApi` 本地失败路径必须逐字一致；失败原因兜底共用 `result_failure_reason`。
 
 /// 出入金方向中文标签：`"202001"`→入金、`"202002"`→出金，其它→转账。
 [[nodiscard]] const char* transfer_direction_label(std::string_view trade_code) noexcept;
@@ -695,6 +691,16 @@ private:
 [[nodiscard]] std::string redact_password_update_secrets(std::string_view msg,
                                                          std::string_view old_password,
                                                          std::string_view new_password);
+
+/// 出入金失败原因脱敏（契约 td-account-ops 安全约束 / #932）：把 `msg` 中出现的本次请求
+/// `bank_password` / `future_password` 原文子串替换为 `"******"`，用于写入 RSP/RTN 的
+/// `error_msg`、失败通知正文与日志（防止柜台 `ErrorMsg` 回显密码）。
+///
+/// 与 `redact_password_update_secrets` 共用同一算法（空 secret 不参与、同位置取更长者、
+/// 掩码不参与后续匹配）。[#932 R1]
+[[nodiscard]] std::string redact_transfer_secrets(std::string_view msg,
+                                                  std::string_view bank_password,
+                                                  std::string_view future_password);
 
 /// CTP 错误码 `INSUFFICIENT_MONEY`（「CTP:资金不足」）的数值。
 ///

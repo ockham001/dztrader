@@ -1187,7 +1187,8 @@ void TdApi::handle_transfer_req(const shm::FrameView& view) {
     rsp.error_msg = failure_reason;
     rsp.trade_amount = req.trade_amount;
     rsp.transfer_status.clear();
-    rsp.time = 0;
+    // 本地失败无 CTP TradeTime：契约 time=-1 表示缺失/非法（0 会被误读为午夜）。
+    rsp.time = -1;
     if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RSP, rsp)) {
         SPDLOG_ERROR("td transfer rsp write failed | account={} trade_code={} request_id={}",
                      req.account_id, req.trade_code, req.request_id);

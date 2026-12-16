@@ -4242,6 +4242,9 @@ std::string AccountSession::request_transfer(const platform::DzTransferReq& req)
         .bank_account = req.bank_account,
         .currency_id = req.currency_id,
         .cust_type = req.cust_type,
+        // 仅用于对柜台 ErrorMsg 做失败原因脱敏；不得落日志 / 帧。
+        .bank_password = req.bank_password,
+        .future_password = req.future_password,
         .generation = generation_,
     };
     SPDLOG_INFO("td transfer sent | account={} trade_code={} request_id={} ctp_request_id={}",
@@ -4249,14 +4252,14 @@ std::string AccountSession::request_transfer(const platform::DzTransferReq& req)
     return {};
 }
 
-bool AccountSession::transfer_result_is_duplicate(int32_t raw_echo_request_id,
+bool AccountSession::transfer_result_is_duplicate(int32_t dedup_request_id,
                                                   std::string_view trade_code,
                                                   double trade_amount,
                                                   int error_id,
                                                   std::string_view transfer_status,
                                                   int32_t time) {
     const std::string key =
-        std::format("{}|{}|{:016x}|{}|{}|{}", raw_echo_request_id, trade_code,
+        std::format("{}|{}|{:016x}|{}|{}|{}", dedup_request_id, trade_code,
                     std::bit_cast<uint64_t>(trade_amount), error_id, transfer_status, time);
     if (transfer_settled_keys_.contains(key)) {
         return true;
@@ -4349,7 +4352,8 @@ void AccountSession::emit_transfer_failure(int32_t platform_request_id,
     rec.error_msg = error_msg;
     rec.trade_amount = trade_amount;
     rec.transfer_status.clear();
-    rec.time = 0;
+    // RSP 无 CTP TradeTime：契约 time=-1 表示缺失/非法（0 会被误读为午夜）。
+    rec.time = -1;
     if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_TRANSFER_RSP, rec)) {
         SPDLOG_ERROR("td transfer rsp write failed | account={} trade_code={} request_id={}",
                      account_id_, trade_code, platform_request_id);
@@ -4357,7 +4361,7 @@ void AccountSession::emit_transfer_failure(int32_t platform_request_id,
     mark_fund_refresh_dirty();
     if (notify_) {
         try {
-            const std::string reason = transfer_failure_reason(error_msg, error_id);
+            const std::string reason = result_failure_reason(error_msg, error_id);
             notify_(DZ_NOTIFY_ERROR,
                     transfer_failed_message(display_name(), trade_code, trade_amount, reason),
                     /*popup=*/false);
@@ -4369,8 +4373,10 @@ void AccountSession::emit_transfer_failure(int32_t platform_request_id,
                          account_id_);
         }
     }
-    SPDLOG_WARN("td transfer failed | account={} trade_code={} request_id={} error_id={} amount={}",
-                account_id_, trade_code, platform_request_id, error_id, trade_amount);
+    SPDLOG_WARN(
+        "td transfer failed | account={} trade_code={} request_id={} error_id={} amount={} "
+        "error=\"{}\"",
+        account_id_, trade_code, platform_request_id, error_id, trade_amount, error_msg);
 }
 
 void AccountSession::on_transfer_rsp(std::string_view expected_trade_code,
@@ -4412,8 +4418,10 @@ void AccountSession::on_transfer_rsp(std::string_view expected_trade_code,
     }
     PendingTransfer pending = std::move(it->second);
     transfer_pending_.erase(it);
-    const std::string error_msg =
-        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
+    // 柜台 ErrorMsg 可能回显本次请求的银行/期货密码：写入 RSP/通知前先脱敏（#932 R1）。
+    const std::string error_msg = redact_transfer_secrets(
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string(),
+        pending.bank_password, pending.future_password);
     if (transfer_result_is_duplicate(pending.platform_request_id, pending.trade_code,
                                      pending.trade_amount, error_id, "", 0)) {
         SPDLOG_INFO(
@@ -4447,9 +4455,29 @@ void AccountSession::on_transfer_err_rtn(
         keys.trade_code.empty() ? std::string(expected_trade_code) : keys.trade_code;
     const double trade_amount = keys.trade_amount;
     const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
-    const std::string error_msg =
+    std::string error_msg =
         rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
-    if (transfer_result_is_duplicate(echoed, trade_code, trade_amount, error_id, "", 0)) {
+    // 柜台 ErrorMsg 可能回显本次请求的银行/期货密码：优先取回显请求自带的密码，缺省回退到
+    // 命中在途项登记的两份密码；写入 RSP/通知前先脱敏（#932 R1）。
+    std::string bank_password;
+    std::string future_password;
+    if (req_transfer) {
+        bank_password = req_transfer->BankPassWord;
+        future_password = req_transfer->Password;
+    }
+    if (matched_ctp_id > 0) {
+        const auto& matched = transfer_pending_.at(matched_ctp_id);
+        if (bank_password.empty()) {
+            bank_password = matched.bank_password;
+        }
+        if (future_password.empty()) {
+            future_password = matched.future_password;
+        }
+    }
+    error_msg = redact_transfer_secrets(error_msg, bank_password, future_password);
+    // 去重键的 request_id 分量用解析出的平台编号（未关联/歧义时为 0），不得用 CTP 原始回显。
+    if (transfer_result_is_duplicate(platform_request_id, trade_code, trade_amount, error_id, "",
+                                     0)) {
         SPDLOG_INFO(
             "td transfer err rtn duplicated | account={} trade_code={} request_id={} error_id={}",
             account_id_, trade_code, platform_request_id, error_id);
@@ -4473,12 +4501,21 @@ void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     const std::string trade_code = rt.TradeCode;
     const double trade_amount = rt.TradeAmount;
     const int error_id = rt.ErrorID;
-    const std::string error_msg = dztrader::to_utf8_from_gbk(rt.ErrorMsg);
+    // 柜台 ErrorMsg 可能回显银行/期货密码：RTN 自带的与命中在途项的两组密码都脱敏
+    // （#932 R1；在途项在去重登记之后才 erase，此处仍可取到）。
+    std::string error_msg = dztrader::to_utf8_from_gbk(rt.ErrorMsg);
+    error_msg = redact_transfer_secrets(error_msg, rt.BankPassWord, rt.Password);
+    if (matched_ctp_id > 0) {
+        const auto& matched = transfer_pending_.at(matched_ctp_id);
+        error_msg =
+            redact_transfer_secrets(error_msg, matched.bank_password, matched.future_password);
+    }
     const std::string transfer_status =
         rt.TransferStatus == '\0' ? std::string() : std::string(1, rt.TransferStatus);
     const int32_t time = parse_ctp_time(rt.TradeTime);
-    if (transfer_result_is_duplicate(echoed, trade_code, trade_amount, error_id, transfer_status,
-                                     time)) {
+    // 去重键的 request_id 分量用解析出的平台编号（未关联/歧义时为 0），不得用 CTP 原始回显。
+    if (transfer_result_is_duplicate(platform_request_id, trade_code, trade_amount, error_id,
+                                     transfer_status, time)) {
         SPDLOG_INFO(
             "td transfer rtn duplicated | account={} trade_code={} request_id={} error_id={}",
             account_id_, trade_code, platform_request_id, error_id);
@@ -4505,7 +4542,7 @@ void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     if (notify_) {
         try {
             if (error_id != 0) {
-                const std::string reason = transfer_failure_reason(error_msg, error_id);
+                const std::string reason = result_failure_reason(error_msg, error_id);
                 notify_(DZ_NOTIFY_ERROR,
                         transfer_failed_message(display_name(), trade_code, trade_amount, reason),
                         /*popup=*/false);
@@ -4528,8 +4565,9 @@ void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     }
     SPDLOG_INFO(
         "td rtn transfer | account={} trade_code={} request_id={} amount={} error_id={} "
-        "transfer_status={}",
-        account_id_, trade_code, platform_request_id, trade_amount, error_id, transfer_status);
+        "transfer_status={} error=\"{}\"",
+        account_id_, trade_code, platform_request_id, trade_amount, error_id, transfer_status,
+        error_msg);
 }
 
 // === on_rsp_transfer: 出入金响应（银行→期货） ===
@@ -4692,7 +4730,7 @@ void AccountSession::handle_password_update_result(const PendingPasswordUpdate& 
     if (notify_) {
         try {
             if (!success) {
-                const std::string reason = password_update_failure_reason(rec.error_msg, error_id);
+                const std::string reason = result_failure_reason(rec.error_msg, error_id);
                 notify_(
                     DZ_NOTIFY_ERROR,
                     password_update_failed_message(display_name(), pending.password_type, reason),
@@ -4791,8 +4829,9 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
                 return;
             }
             const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
-            const std::string error_msg =
-                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string();
+            const std::string error_msg = redact_transfer_secrets(
+                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string(),
+                pending.bank_password, pending.future_password);
             if (transfer_result_is_duplicate(pending.platform_request_id, pending.trade_code,
                                              pending.trade_amount, error_id, "", 0)) {
                 SPDLOG_INFO(

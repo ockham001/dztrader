@@ -1072,7 +1072,7 @@ export interface TdTransferRsp {
     trade_amount: number
     /** CTP TransferStatus 原始单字符（1=被冲正）；空串=CTP 未返回（'\0'） */
     transfer_status: string
-    /** 距午夜秒数；-1=CTP TradeTime 缺失/非法，0=午夜 */
+    /** 距午夜秒数；RTN 取 CTP TradeTime（-1=缺失/非法，0=午夜）；RSP/本地失败无 CTP 时间字段，恒 -1 */
     time: number
 }
 

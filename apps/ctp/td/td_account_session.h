@@ -754,7 +754,10 @@ private:
         std::string bank_account;         ///< 业务键回退用
         std::string currency_id;          ///< 业务键回退用
         int32_t cust_type = 0;            ///< 业务键回退用（0 个人 / 1 机构）
-        uint64_t generation = 0;          ///< 发起时的 `generation_`
+        /// 仅用于对柜台 ErrorMsg 做失败原因脱敏（#932 R1）；不得落日志 / 帧。
+        std::string bank_password;
+        std::string future_password;
+        uint64_t generation = 0;  ///< 发起时的 `generation_`
     };
 
     /// 出入金业务键（#932）：RTN / ErrRtn 无 `RequestID` 回显时的关联回退维度。
@@ -768,8 +771,10 @@ private:
     };
 
     /// 终态去重（#932）：键已见过返回 true 并丢弃（不写帧/不通知/不改在途）；否则登记并
-    /// 保留最近 64 条已结算键。
-    [[nodiscard]] bool transfer_result_is_duplicate(int32_t raw_echo_request_id,
+    /// 保留最近 64 条已结算键。`dedup_request_id` 传 `resolve_transfer_pending` 解析出的
+    /// `platform_request_id`（唯一命中在途时 = 平台编号；未解析到/歧义时为 0），不得传 CTP
+    /// 原始回显（回显 0 的连续两笔合法请求会被误判重复）。
+    [[nodiscard]] bool transfer_result_is_duplicate(int32_t dedup_request_id,
                                                     std::string_view trade_code,
                                                     double trade_amount,
                                                     int error_id,

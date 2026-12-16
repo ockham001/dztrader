@@ -348,6 +348,7 @@ describe('TdAccountTransferDialog · 二次确认与提交', () => {
     expect(waiting.exists()).toBe(true)
     expect(waiting.attributes('role')).toBe('status')
     expect(waiting.text()).toContain('已提交，等待柜台/银行结果')
+    expect(w.text()).toContain('30 秒内未收到结果会提示')
     // HTTP 200 不当作到账：不出现成功终态
     expect(w.find('[data-test="td-transfer-result"]').exists()).toBe(false)
     expect(w.find('[data-test="td-transfer-dialog"]').text()).not.toContain('转账成功')
@@ -574,6 +575,7 @@ describe('TdAccountTransferDialog · WS 结果与终态', () => {
     expect(unconfirmed.exists()).toBe(true)
     expect(unconfirmed.attributes('role')).toBe('status')
     expect(unconfirmed.text()).toContain('结果未确认')
+    expect(unconfirmed.text()).toContain('30 秒内未收到柜台/银行转账结果')
     expect(unconfirmed.text()).toContain('请到转账流水/资金面板核对')
     expect(unconfirmed.text()).toContain('不会自动重试')
     expect(w.find('.ds-dialog').exists()).toBe(true)

@@ -238,6 +238,31 @@ describe('tdTransfer · 早到暂存与归一（WS 先于 HTTP 响应）', () =>
     expect(listener).toHaveBeenCalledTimes(1)
   })
 
+  it('reset 后两个 hub 的稳定 bridge 重新挂回：重新订阅仍可收到 rsp/rtn 分发与早到认领', () => {
+    resetTdTransferForTest()
+    const listener = vi.fn()
+    subscribeTdTransfer(listener)
+
+    dispatch('td_transfer_rsp', rsp({ request_id: 91, error_id: 2, error_msg: 'x' }))
+    dispatch('td_transfer_rtn', rsp({ request_id: 92, error_id: 0, transfer_status: '0' }))
+
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(listener).toHaveBeenNthCalledWith(1, {
+      kind: 'rsp',
+      rsp: rsp({ request_id: 91, error_id: 2, error_msg: 'x' }),
+    })
+    expect(listener).toHaveBeenNthCalledWith(2, {
+      kind: 'rtn',
+      rsp: rsp({ request_id: 92, error_id: 0, transfer_status: '0' }),
+    })
+    expect(takeEarlyTdTransferResult(91)).toEqual({
+      rsp: rsp({ request_id: 91, error_id: 2, error_msg: 'x' }),
+    })
+    expect(takeEarlyTdTransferResult(92)).toEqual({
+      rtn: rsp({ request_id: 92, error_id: 0, transfer_status: '0' }),
+    })
+  })
+
   it('非敏感记忆键按用户命名空间：已识别用户带后缀，身份未知回退无后缀', () => {
     expect(tdTransferBankStorageKey(7)).toBe('dztrader:td-transfer-bank:v1:7')
     expect(tdTransferBankStorageKey(0)).toBe('dztrader:td-transfer-bank:v1:0')

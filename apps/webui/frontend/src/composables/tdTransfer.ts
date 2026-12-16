@@ -1,7 +1,8 @@
 /**
  * 交易账户出入金响应（WS `td_transfer_rsp` / `td_transfer_rtn`）的模块级分发与早到暂存（#932）。
  *
- * 模式与改密分发（`tdPasswordUpdate.ts`）同型：`wsHandlers.ts` 是唯一注册点，收到
+ * 分发/早到暂存骨架复用共享 {@link createWsResultHub}（`wsResultHub.ts`；与改密
+ * `tdPasswordUpdate.ts` 同一实现）：`wsHandlers.ts` 是唯一注册点，收到
  * `td_transfer_rsp` / `td_transfer_rtn` 后分别调用 {@link notifyTdTransferRsp} /
  * {@link notifyTdTransferRtn}；出入金弹窗挂载时 {@link subscribeTdTransfer}、关闭/卸载时退订，
  * 自己按 `account_id + request_id` 认领属于本次请求的结果（契约 webui-ws §5 第 22 条）。
@@ -12,20 +13,18 @@
  * 柜台/银行结果随后经 WS 到达。但 WS 帧先于 HTTP 响应到达是可能发生的竞态——此时弹窗还不知道
  * `request_id`，无法按它认领。这里先按 `request_id` 暂存（有界），HTTP 响应回来后由弹窗
  * `takeEarlyTdTransferResult(request_id)` 认领。同一 `request_id` 的 rsp 与 rtn 分槽保存
- * （RTN 是最终结果，RSP 只承载即时失败）。
+ * （两个 hub；RTN 是最终结果，RSP 只承载即时失败）。
  *
  * `request_id=0` 表示服务端无法关联（迟到/重复/非本请求），不进入早到暂存；是否匹配
  * 当前请求由调用方按 `account_id + request_id` 判定。`notify_ui` 是纯通知帧，永不接入
  * 本模块，也不作为 pending 清除信号（契约 webui-ws §5 第 22 条）。
  */
+import { createWsResultHub } from './wsResultHub'
 import { useAuthStore } from '@/stores/auth'
 import type { TdTransferRsp } from '@/types/api'
 
 /** 发出请求后等待柜台/银行最终结果（RTN）的上限（契约 webui-ws §5 第 22 条：30 秒未收到只显示未确认，不自动重试） */
 export const TD_TRANSFER_RTN_TIMEOUT_MS = 30_000
-
-/** 早到暂存上限：每条约 8 个短字段，仅防异常流量下无界增长（正常同时最多一条在途请求） */
-const EARLY_RESULTS_LIMIT = 16
 
 export type TdTransferResultKind = 'rsp' | 'rtn'
 
@@ -44,7 +43,6 @@ export interface TdEarlyTransferResult {
 type TdTransferListener = (result: TdTransferResult) => void
 
 const listeners = new Set<TdTransferListener>()
-const earlyResults = new Map<number, TdEarlyTransferResult>()
 
 /** 订阅出入金结果（弹窗打开时调用；返回退订函数，关闭/卸载时调用） */
 export function subscribeTdTransfer(listener: TdTransferListener): () => void {
@@ -84,56 +82,54 @@ export function normalizeTdTransferRsp(raw: unknown): TdTransferRsp | null {
   }
 }
 
-/** 记入早到暂存（有界 FIFO；request_id=0/负数不入暂存） */
-function storeEarly(kind: TdTransferResultKind, rsp: TdTransferRsp): void {
-  if (rsp.request_id <= 0) return
-  const existing = earlyResults.get(rsp.request_id)
-  if (existing !== undefined) {
-    if (kind === 'rsp') existing.rsp = rsp
-    else existing.rtn = rsp
-    return
-  }
-  while (earlyResults.size >= EARLY_RESULTS_LIMIT) {
-    const oldest = earlyResults.keys().next().value
-    if (oldest === undefined) break
-    earlyResults.delete(oldest)
-  }
-  const entry: TdEarlyTransferResult = {}
-  if (kind === 'rsp') entry.rsp = rsp
-  else entry.rtn = rsp
-  earlyResults.set(rsp.request_id, entry)
+// rsp / rtn 各一个 hub：早到暂存按通道分槽（各有界 16），由模块级稳定 bridge 转发带 kind 的结果。
+const rspHub = createWsResultHub<TdTransferRsp>(normalizeTdTransferRsp, rsp => rsp.request_id)
+const rtnHub = createWsResultHub<TdTransferRsp>(normalizeTdTransferRsp, rsp => rsp.request_id)
+
+const rspBridge = (rsp: TdTransferRsp): void => {
+  for (const listener of listeners) listener({ kind: 'rsp', rsp })
 }
 
-function notify(kind: TdTransferResultKind, raw: unknown): void {
-  const rsp = normalizeTdTransferRsp(raw)
-  if (rsp === null) return
-  storeEarly(kind, rsp)
-  for (const listener of listeners) listener({ kind, rsp })
+const rtnBridge = (rsp: TdTransferRsp): void => {
+  for (const listener of listeners) listener({ kind: 'rtn', rsp })
 }
+
+/** hub 监听器可被 `resetForTest()` 清空：每次 reset 后必须把同一组稳定 bridge 重新挂回 */
+function attachBridges(): void {
+  rspHub.subscribe(rspBridge)
+  rtnHub.subscribe(rtnBridge)
+}
+
+attachBridges()
 
 /** 分发一条 `td_transfer_rsp`（即时失败/拒绝通道；`wsHandlers.ts` 的 handler 调用） */
 export function notifyTdTransferRsp(raw: unknown): void {
-  notify('rsp', raw)
+  rspHub.notify(raw)
 }
 
 /** 分发一条 `td_transfer_rtn`（银行权威最终结果；`wsHandlers.ts` 的 handler 调用） */
 export function notifyTdTransferRtn(raw: unknown): void {
-  notify('rtn', raw)
+  rtnHub.notify(raw)
 }
 
-/** 认领并删除 `request_id` 对应的早到结果；未命中返回 `null`（仅正整数可查询） */
+/** 认领并删除 `request_id` 对应的早到结果（合并 rsp/rtn 两槽）；两者皆无返回 `null`（仅正整数可查询） */
 export function takeEarlyTdTransferResult(requestId: number): TdEarlyTransferResult | null {
   if (!Number.isInteger(requestId) || requestId <= 0) return null
-  const entry = earlyResults.get(requestId)
-  if (entry === undefined) return null
-  earlyResults.delete(requestId)
+  const rsp = rspHub.takeEarly(requestId)
+  const rtn = rtnHub.takeEarly(requestId)
+  if (rsp === null && rtn === null) return null
+  const entry: TdEarlyTransferResult = {}
+  if (rsp !== null) entry.rsp = rsp
+  if (rtn !== null) entry.rtn = rtn
   return entry
 }
 
-/** 测试专用：清空监听器与早到暂存（模块级单例会跨用例泄漏） */
+/** 测试专用：清空监听器与早到暂存，并重新挂回两个 hub 的稳定 bridge（否则 reset 后分发失效） */
 export function resetTdTransferForTest(): void {
   listeners.clear()
-  earlyResults.clear()
+  rspHub.resetForTest()
+  rtnHub.resetForTest()
+  attachBridges()
 }
 
 // ===== 非敏感记忆（localStorage，按用户 + 账户隔离）=====
