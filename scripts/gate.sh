@@ -16,13 +16,14 @@
 #   ./scripts/gate.sh test  [--tail N] [test.sh 参数...]
 #   ./scripts/gate.sh test --list                    # 直通 ctest -N，一行一个用例名
 #   ./scripts/gate.sh frontend       # 前端五件套（纯前端票的内循环入口，~55s；不收 --tail）
+#   ./scripts/gate.sh closing [--tail N]             # 代码票收尾整轮：build → test → preflight（首败即停）
 #   ./scripts/gate.sh preflight [--tail N] [preflight.sh 参数...]
 #                                   # 带 --only/--from 时是部分运行：不写放行槽位（见下）
 #   ./scripts/gate.sh ledger [check_ledger.py 参数...]  # 台账体检（只读；spec 母票/悬空承诺/triage/拍板记录）
 #   ./scripts/gate.sh wait-ci [wait-ci.sh 参数...]   # 透传，前台阻塞，退出码真实
 #   ./scripts/gate.sh smoke-live                     # 真柜台冒烟（需真栈+凭据；前置不满足 SKIP）
 #   ./scripts/gate.sh smoke-ui                       # 布局/响应式冒烟（需 Chromium+栈+凭据；前置不满足 SKIP）
-#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定 + smoke verdict 自测（不碰工作区）
+#   ./scripts/gate.sh --selftest                     # 分槽写入 + 票型放行判定 + smoke verdict + closing 自测（不碰工作区）
 #
 # 行为:
 #   - 输出落 `.cache/gate/<cmd>-<时间戳>.log`（gitignored）；真实命名见下方 LOG= 行：
@@ -51,7 +52,8 @@
 #     部分运行不落槽（preflight --only / --help、build --target、test --test-name）
 #     与整轮落槽（preflight / build / test）两侧。#633 C7 / #712。另含 smoke 命令的
 #     rc=3 -> `gate: SKIPPED` 映射（#864，假叶子脚本）与 `scripts/smoke-ui.sh --selftest`
-#     （它覆盖 SKIP/STRICT/rc 透传契约，随本步进入 CI）。
+#     （它覆盖 SKIP/STRICT/rc 透传契约，随本步进入 CI），以及 closing 聚合子命令用例
+#     （#875：三步全绿 / 首败即停 / 参数拒绝 / 未跑槽位写 rc=1）。
 #   - preflight 不取构建锁（只读检查 + 前端 lint），其前端阶段与构建里的 npm 安装
 #     可能重叠 —— 由 preflight.sh 自身的 npm 门控脚本处理。
 #   - **preflight 的部分运行不写放行槽位（#633 C7）**：`gate.sh preflight --only <step>` /
@@ -65,6 +67,14 @@
 #     ——实测有「红记录被绿过滤用例覆盖」与「从未跑全量却有 rc=0 记录」两种形态。
 #     检测到这些参数时置 `RECORD_SLOT=0`，分命令槽与兼容视图都不写，首尾各打一行说明；
 #     退出码仍是被包装命令的真实退出码。推送前必须跑无局部参数的整轮。
+#   - **closing（#875）是代码票收尾整轮的聚合入口**：依次以子进程跑整轮 `build` → `test` →
+#     `preflight`（各自写 `<cmd>-<ts8>-<ts6>-<pid>.log` 日志、分命令槽与 `gate: OK/FAILED` 行），
+#     任一非 0 立即停并原样返回该失败命令的真实退出码；首败后对尚未执行的步骤按当前
+#     HEAD/tree 写 `last-status-<cmd>` rc=1，使 `gate_status.py check` 在该 HEAD **拒绝**而不
+#     只是警告。只接受 `--tail N`（透传给每步）；带 `--target` / `--test-name` / `--only` /
+#     `--from` / `--config` 等参数一律 exit 2 并提示改用对应分命令（内循环仍用分命令局部
+#     参数，不落槽）。它固定跑默认 Release 整轮，不写 `last-status-closing` 槽位（不是
+#     gate_status 的放行槽位，与 frontend 同类）。纯文档/脚本票收尾仍用 `preflight --c-only`。
 #   - ledger 透传给 `scripts/check_ledger.py`（需要 `gh` 登录态与网络）。它是 spec 母票
 #     收口前的必跑体检（issue #213）：子票全关后母票必须单独收口，靠记忆发现不了。
 #     R4（#309 AC1）另报「open + ready-for-agent 但正文缺非空 `## 拍板记录` 段」的票
@@ -139,11 +149,18 @@ SEL_FAKE_LEDGER
 #!/usr/bin/env bash
 set -u
 echo "fake preflight: args=$*"
+echo "fake preflight: tail-probe"
 for arg in "$@"; do
     if [ "$arg" = "--syntax-error" ]; then
         exit 1
     fi
 done
+if [ -n "${FAKE_MARKER_DIR:-}" ]; then
+    : >"$FAKE_MARKER_DIR/preflight.ran"
+fi
+if [ -n "${FAKE_PREFLIGHT_RC:-}" ]; then
+    exit "$FAKE_PREFLIGHT_RC"
+fi
 exit 0
 SEL_FAKE_PREFLIGHT
     chmod +x "$sel_tmp/scripts/preflight.sh"
@@ -158,18 +175,32 @@ SEL_FAKE_PREFLIGHT
     cat >"$sel_tmp/scripts/build.sh" <<'SEL_FAKE_BUILD'
 #!/usr/bin/env bash
 echo "fake build: args=$*"
+echo "fake build: tail-probe"
 for arg in "$@"; do
     case "$arg" in --bogus) exit 2 ;; esac
 done
+if [ -n "${FAKE_MARKER_DIR:-}" ]; then
+    : >"$FAKE_MARKER_DIR/build.ran"
+fi
+if [ -n "${FAKE_BUILD_RC:-}" ]; then
+    exit "$FAKE_BUILD_RC"
+fi
 exit 0
 SEL_FAKE_BUILD
     chmod +x "$sel_tmp/scripts/build.sh"
     cat >"$sel_tmp/scripts/test.sh" <<'SEL_FAKE_TEST'
 #!/usr/bin/env bash
 echo "fake test: args=$*"
+echo "fake test: tail-probe"
 for arg in "$@"; do
     case "$arg" in --bogus) exit 2 ;; esac
 done
+if [ -n "${FAKE_MARKER_DIR:-}" ]; then
+    : >"$FAKE_MARKER_DIR/test.ran"
+fi
+if [ -n "${FAKE_TEST_RC:-}" ]; then
+    exit "$FAKE_TEST_RC"
+fi
 exit 0
 SEL_FAKE_TEST
     chmod +x "$sel_tmp/scripts/test.sh"
@@ -509,12 +540,319 @@ SEL_FAKE_SMOKE_UI
         sel_fails=$((sel_fails + 1))
     fi
 
+    # e) closing 子命令（#875）：代码票收尾整轮 build → test → preflight，首败即停、返回真实
+    #    退出码；首败后未跑步骤按当前 HEAD 写 rc=1，使 gate_status.py check 在该 HEAD 拒绝。
+    #    假叶子用 FAKE_<CMD>_RC 注入失败、FAKE_MARKER_DIR 写 .ran 证明步骤是否执行。marker
+    #    目录建在仓库外（mktemp -d），不污染内容树；每例前清槽位与日志，使「未执行」的判据
+    #    是本次没写而不是历史遗留。check 的 --base 用 baseline commit（$sel_tmp_head）：diff
+    #    含 selftest_dirty.cpp → 票型 full（要求 build+test），拒绝可被精确断言。
+    sel_closing_markers="$(mktemp -d)"
+    sel_closing_reset() {
+        rm -f "$sel_tmp"/.cache/gate/last-status* "$sel_tmp"/.cache/gate/*.log
+        rm -f "$sel_closing_markers"/*.ran
+    }
+    sel_closing_log_count() {
+        local n=0 f
+        for f in "$sel_tmp"/.cache/gate/"$1"-*.log; do
+            [ -e "$f" ] && n=$((n + 1))
+        done
+        printf '%s\n' "$n"
+    }
+    sel_closing_marker_count() {
+        local n=0 f
+        for f in "$sel_closing_markers"/*.ran; do
+            [ -e "$f" ] && n=$((n + 1))
+        done
+        printf '%s\n' "$n"
+    }
+    sel_closing_slot_field() {
+        sed -n "s/^$2=//p" "$1" 2>/dev/null | head -1
+    }
+    # 槽位断言：通过时输出空串，失败时输出失败片段供调用方汇总。
+    sel_closing_expect_slot() {
+        local step="$1" want_rc="$2" slot
+        slot="$sel_tmp/.cache/gate/last-status-$step"
+        if [ ! -f "$slot" ]; then
+            printf ' slot:%s=missing' "$step"
+            return
+        fi
+        [ "$(sel_closing_slot_field "$slot" cmd)" = "$step" ] ||
+            printf ' slot:%s:cmd=%s' "$step" "$(sel_closing_slot_field "$slot" cmd)"
+        [ "$(sel_closing_slot_field "$slot" rc)" = "$want_rc" ] ||
+            printf ' slot:%s:rc=%s(want=%s)' "$step" "$(sel_closing_slot_field "$slot" rc)" "$want_rc"
+        [ "$(sel_closing_slot_field "$slot" head)" = "$sel_closing_head" ] ||
+            printf ' slot:%s:head=%s' "$step" "$(sel_closing_slot_field "$slot" head)"
+    }
+    sel_closing_check() {
+        # 在临时仓库里跑 gate_status.py check（cwd=$sel_tmp；base=baseline commit）。
+        cd "$sel_tmp" || return 1
+        "$sel_py" "$ROOT/scripts/gate_status.py" check \
+            --head "$sel_closing_head" --base "$sel_tmp_head" 2>&1
+    }
+    sel_closing_head="$(git -C "$sel_tmp" rev-parse HEAD)"
+
+    # e1) 三步全绿：rc=0、三个 marker、三份日志各恰好 1 份、三槽 rc=0 且 cmd/head 正确、
+    #     gate_status.py check 退出 0（gate-status: ok）。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_check_out="$(sel_closing_check)"
+    sel_closing_check_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "0" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=0)"
+    for sel_closing_step in build test preflight; do
+        [ -f "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-missing:$sel_closing_step"
+        sel_closing_n="$(sel_closing_log_count "$sel_closing_step")"
+        [ "$sel_closing_n" = "1" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$sel_closing_n(want=1)"
+        sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot "$sel_closing_step" 0)"
+    done
+    [ ! -e "$sel_tmp/.cache/gate/last-status-closing" ] ||
+        sel_closing_bad="$sel_closing_bad unexpected-slot:last-status-closing"
+    [ "$sel_closing_check_rc" = "0" ] ||
+        sel_closing_bad="$sel_closing_bad check-rc=$sel_closing_check_rc(want=0)"
+    case "$sel_closing_check_out" in
+        *"gate-status: ok"*) ;;
+        *) sel_closing_bad="$sel_closing_bad check-output-lacks:gate-status: ok" ;;
+    esac
+    case "$sel_closing_out" in
+        *"gate: OK closing"*) ;;
+        *) sel_closing_bad="$sel_closing_bad output-lacks:gate: OK closing" ;;
+    esac
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing full green (build→test→preflight rc=0, 3 logs, 3 slots rc=0, check ok)"
+    else
+        echo "selftest FAIL closing full green:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" "$sel_closing_check_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # e2) build 假红：退出码 = build 的真实码 7（非 1，钉住透传）；test/preflight 不执行
+    #     （marker 与日志均无）；未跑两槽按当前 HEAD 写 rc=1；check 硬拒绝（BLOCKED 两条，
+    #     不是「no ... gate record」缺失警告）。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_BUILD_RC=7 FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_check_out="$(sel_closing_check)"
+    sel_closing_check_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "7" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=7)"
+    [ -f "$sel_closing_markers/build.ran" ] ||
+        sel_closing_bad="$sel_closing_bad marker-missing:build"
+    for sel_closing_step in test preflight; do
+        [ ! -e "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-unexpected:$sel_closing_step"
+        [ "$(sel_closing_log_count "$sel_closing_step")" = "0" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=0)"
+    done
+    [ "$(sel_closing_log_count build)" = "1" ] ||
+        sel_closing_bad="$sel_closing_bad logs:build=$(sel_closing_log_count build)(want=1)"
+    [ ! -e "$sel_tmp/.cache/gate/last-status-closing" ] ||
+        sel_closing_bad="$sel_closing_bad unexpected-slot:last-status-closing"
+    sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot build 7)$(sel_closing_expect_slot test 1)$(sel_closing_expect_slot preflight 1)"
+    [ "$sel_closing_check_rc" = "1" ] ||
+        sel_closing_bad="$sel_closing_bad check-rc=$sel_closing_check_rc(want=1)"
+    for sel_closing_need in "BLOCKED" "BLOCKED build gate FAILED" "BLOCKED test gate FAILED"; do
+        case "$sel_closing_check_out" in
+            *"$sel_closing_need"*) ;;
+            *) sel_closing_bad="$sel_closing_bad check-lacks:$sel_closing_need" ;;
+        esac
+    done
+    for sel_closing_forbid in "no test gate record" "no build gate record"; do
+        case "$sel_closing_check_out" in
+            *"$sel_closing_forbid"*) sel_closing_bad="$sel_closing_bad check-has:$sel_closing_forbid" ;;
+        esac
+    done
+    case "$sel_closing_out" in
+        *"closing stopped at build"*) ;;
+        *) sel_closing_bad="$sel_closing_bad output-lacks:closing stopped at build" ;;
+    esac
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing stops at build (rc=7, test/preflight not run, unrun slots rc=1, check BLOCKED)"
+    else
+        echo "selftest FAIL closing stops at build:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" "$sel_closing_check_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # e3) test 假红：退出码 = 9；build/test 执行、preflight 不执行（无 marker/日志）；
+    #     槽位 build rc=0 / test rc=9 / preflight rc=1；check 拒绝且点名 test。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_TEST_RC=9 FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_check_out="$(sel_closing_check)"
+    sel_closing_check_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "9" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=9)"
+    for sel_closing_step in build test; do
+        [ -f "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-missing:$sel_closing_step"
+        [ "$(sel_closing_log_count "$sel_closing_step")" = "1" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=1)"
+    done
+    [ ! -e "$sel_closing_markers/preflight.ran" ] ||
+        sel_closing_bad="$sel_closing_bad marker-unexpected:preflight"
+    [ "$(sel_closing_log_count preflight)" = "0" ] ||
+        sel_closing_bad="$sel_closing_bad logs:preflight=$(sel_closing_log_count preflight)(want=0)"
+    sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot build 0)$(sel_closing_expect_slot test 9)$(sel_closing_expect_slot preflight 1)"
+    [ "$sel_closing_check_rc" = "1" ] ||
+        sel_closing_bad="$sel_closing_bad check-rc=$sel_closing_check_rc(want=1)"
+    case "$sel_closing_check_out" in
+        *"BLOCKED test gate FAILED"*) ;;
+        *) sel_closing_bad="$sel_closing_bad check-lacks:BLOCKED test gate FAILED" ;;
+    esac
+    case "$sel_closing_out" in
+        *"closing stopped at test"*) ;;
+        *) sel_closing_bad="$sel_closing_bad output-lacks:closing stopped at test" ;;
+    esac
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing stops at test (rc=9, preflight not run, preflight slot rc=1, check BLOCKED test)"
+    else
+        echo "selftest FAIL closing stops at test:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" "$sel_closing_check_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # e4) preflight 假红：三步都已执行（无未跑步骤），closing 返回 preflight 真实码 5；
+    #     三槽 build=0/test=0/preflight=5；无 last-status-closing。full 票的
+    #     gate_status.py check 只要求 build+test（放行矩阵未改），因此 check 仍 ok，
+    #     但 closing 自身返回真实失败码——这里把「无后续步骤」分支与矩阵现状一起钉住。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_PREFLIGHT_RC=5 FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_check_out="$(sel_closing_check)"
+    sel_closing_check_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "5" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=5)"
+    for sel_closing_step in build test preflight; do
+        [ -f "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-missing:$sel_closing_step"
+        [ "$(sel_closing_log_count "$sel_closing_step")" = "1" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=1)"
+    done
+    [ ! -e "$sel_tmp/.cache/gate/last-status-closing" ] ||
+        sel_closing_bad="$sel_closing_bad unexpected-slot:last-status-closing"
+    sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot build 0)$(sel_closing_expect_slot test 0)$(sel_closing_expect_slot preflight 5)"
+    [ "$sel_closing_check_rc" = "0" ] ||
+        sel_closing_bad="$sel_closing_bad check-rc=$sel_closing_check_rc(want=0)"
+    for sel_closing_need in "closing stopped at preflight" "no later steps to run"; do
+        case "$sel_closing_out" in
+            *"$sel_closing_need"*) ;;
+            *) sel_closing_bad="$sel_closing_bad output-lacks:$sel_closing_need" ;;
+        esac
+    done
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing stops at preflight (rc=5, all 3 steps ran, preflight slot rc=5, no later steps)"
+    else
+        echo "selftest FAIL closing stops at preflight:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" "$sel_closing_check_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    # e5) 参数拒绝：--target / --test-name / --only / --config 一律 exit 2、stderr 以
+    #     `error:` 开头并给出对应分命令提示；没有任何 marker、日志或槽位产生（没静默忽略、
+    #     也没执行任何一步）。
+    sel_closing_reject() {
+        local label="$1" want_re="$2" out rc bad mcount lcount slots f
+        shift 2
+        sel_closing_reset
+        out="$(
+            cd "$sel_tmp" || exit 1
+            FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing "$@" 2>&1
+        )"
+        rc=$?
+        bad=""
+        [ "$rc" = "2" ] || bad="$bad rc=$rc(want=2)"
+        case "$out" in
+            error:*) ;;
+            *) bad="$bad output-not-error-prefixed" ;;
+        esac
+        case "$out" in
+            *"$want_re"*) ;;
+            *) bad="$bad output-lacks:$want_re" ;;
+        esac
+        case "$out" in
+            *"$1"*) ;;
+            *) bad="$bad output-lacks-arg:$1" ;;
+        esac
+        mcount="$(sel_closing_marker_count)"
+        [ "$mcount" = "0" ] || bad="$bad markers=$mcount"
+        lcount=$(( $(sel_closing_log_count build) + $(sel_closing_log_count test) +
+            $(sel_closing_log_count preflight) ))
+        [ "$lcount" = "0" ] || bad="$bad logs=$lcount"
+        slots=""
+        for f in "$sel_tmp"/.cache/gate/last-status*; do
+            [ -e "$f" ] && slots="$slots $(basename "$f")"
+        done
+        [ -z "$slots" ] || bad="$bad slots:$slots"
+        if [ -z "$bad" ]; then
+            echo "selftest ok closing rejects $label (rc=2, hint '$want_re', no step/log/slot)"
+        else
+            echo "selftest FAIL closing rejects $label:$bad" >&2
+            printf '%s\n' "$out" >&2
+            sel_fails=$((sel_fails + 1))
+        fi
+    }
+    sel_closing_reject "--target dzcore" "build --target" --target dzcore
+    sel_closing_reject "--test-name TimeTest" "test --test-name" --test-name TimeTest
+    sel_closing_reject "--only docs links" "preflight --only" --only "docs links"
+    sel_closing_reject "--config release" "build --config" --config release
+
+    # e6) `--tail N` 是 closing 唯一接受的参数（由 gate.sh 全局解析剥离并透传给三步）：
+    #     用 `--tail 1` 断言逐行裁剪确实生效（假叶子输出两行 args= 与 tail-probe；只有
+    #     透传了 --tail 1 才会只剩最后一行 tail-probe）。整轮 rc=0、三槽 rc=0。
+    sel_closing_reset
+    sel_closing_out="$(
+        cd "$sel_tmp" || exit 1
+        FAKE_MARKER_DIR="$sel_closing_markers" ./scripts/gate.sh closing --tail 1 2>&1
+    )"
+    sel_closing_rc=$?
+    sel_closing_bad=""
+    [ "$sel_closing_rc" = "0" ] || sel_closing_bad="$sel_closing_bad rc=$sel_closing_rc(want=0)"
+    for sel_closing_step in build test preflight; do
+        [ -f "$sel_closing_markers/$sel_closing_step.ran" ] ||
+            sel_closing_bad="$sel_closing_bad marker-missing:$sel_closing_step"
+        [ "$(sel_closing_log_count "$sel_closing_step")" = "1" ] ||
+            sel_closing_bad="$sel_closing_bad logs:$sel_closing_step=$(sel_closing_log_count "$sel_closing_step")(want=1)"
+        sel_closing_bad="$sel_closing_bad$(sel_closing_expect_slot "$sel_closing_step" 0)"
+        case "$sel_closing_out" in
+            *"fake $sel_closing_step: tail-probe"*) ;;
+            *) sel_closing_bad="$sel_closing_bad output-lacks:tail-probe-$sel_closing_step" ;;
+        esac
+        case "$sel_closing_out" in
+            *"fake $sel_closing_step: args="*)
+                sel_closing_bad="$sel_closing_bad output-has-untrimmed-args-$sel_closing_step"
+                ;;
+        esac
+    done
+    if [ -z "$sel_closing_bad" ]; then
+        echo "selftest ok closing accepts --tail N (full round rc=0, --tail 1 trimmed each step)"
+    else
+        echo "selftest FAIL closing --tail N:$sel_closing_bad" >&2
+        printf '%s\n' "$sel_closing_out" >&2
+        sel_fails=$((sel_fails + 1))
+    fi
+
+    rm -rf "$sel_closing_markers"
     rm -rf "$sel_tmp"
     if [ "$sel_fails" -ne 0 ]; then
         echo "selftest FAILED: $sel_fails case(s)" >&2
         exit 1
     fi
-    echo "selftest: gate status slots + push admission + smoke verdicts behave as expected"
+    echo "selftest: gate status slots + push admission + smoke verdicts + closing behave as expected"
     exit 0
 fi
 
@@ -842,6 +1180,97 @@ case "$CMD" in
         fi
         run_and_report_frontend
         ;;
+    closing)
+        # 代码票收尾整轮（#875）：依次以子进程跑 build → test → preflight。
+        #
+        # **为什么需要**：复盘 #842–#859 波 10/10 票手工把收尾三件套串成一条命令（17 次），
+        # 其中 7 次接 `| tail`，#855 甚至 `{ ...; } 2>&1 | tail -200; echo "CHAIN_EXIT=$?"`
+        # 把退出码换成 `tail` 的——安全路径比手串更啰嗦，所以每个 L1 都选择手串。本子命令
+        # 只做聚合：每步仍是 `gate.sh <cmd>` 子进程，各自写 `<cmd>-<ts8>-<ts6>-<pid>.log`、
+        # 各自写 `last-status-<cmd>` 槽、各自打 `gate: OK/FAILED <cmd>` verdict；不接管道。
+        #
+        # **固定整轮、拒绝局部参数**：`--target` / `--test-name` / `--only` / `--from` /
+        # `--config` 等一律 exit 2 并提示用对应分命令——静默忽略会让误用"看起来生效了"。
+        # 只接收 `--tail N`（全局解析已剥离进 TAIL_LINES），透传给三步。
+        #
+        # **首败即停 + 未跑步骤写 rc=1**：任一非 0 原样返回该失败命令的真实退出码；对尚未
+        # 执行的步骤按当前 HEAD/tree 写 `last-status-<cmd>` rc=1，使 gate_status.py check 在
+        # 该 HEAD 直接 BLOCKED（缺失/旧槽位只会警告，清槽位满足不了「拒绝」）。写失败只
+        # 警告、不掩盖真实退出码。
+        #
+        # **不写 last-status-closing 槽位**：它不是 gate_status.py 的放行槽位（与 frontend
+        # 同类）；真正决定放行的是每步子进程写的 build/test/preflight 槽。
+        if [ ${#ARGS[@]} -gt 0 ]; then
+            closing_hint=""
+            for closing_arg in ${ARGS[@]+"${ARGS[@]}"}; do
+                case "$closing_arg" in
+                    --target|--target=*)
+                        closing_hint="run the subcommand instead: ./scripts/gate.sh build --target <target>"
+                        ;;
+                    -t)
+                        closing_hint="run a subcommand instead: ./scripts/gate.sh build --target <target> or ./scripts/gate.sh test --test-name <regex>"
+                        ;;
+                    --test-name|--test-name=*)
+                        closing_hint="run the subcommand instead: ./scripts/gate.sh test --test-name <regex>"
+                        ;;
+                    --only|--only=*|--from|--from=*)
+                        closing_hint="run the subcommand instead: ./scripts/gate.sh preflight --only <step>"
+                        ;;
+                    --config|--config=*)
+                        closing_hint="closing runs the fixed default Release full round; use a subcommand for other configs: ./scripts/gate.sh build --config <config> or ./scripts/gate.sh test --config <config>"
+                        ;;
+                esac
+                if [ -n "$closing_hint" ]; then
+                    break
+                fi
+            done
+            if [ -z "$closing_hint" ]; then
+                closing_hint="use the subcommands directly: ./scripts/gate.sh build <args> / ./scripts/gate.sh test <args> / ./scripts/gate.sh preflight <args>"
+            fi
+            echo "error: closing takes no arguments other than --tail N (got: ${ARGS[*]}); $closing_hint" >&2
+            exit 2
+        fi
+        closing_steps=(build test preflight)
+        closing_step_idx=0
+        closing_failed_step=""
+        closing_failed_rc=0
+        while [ "$closing_step_idx" -lt "${#closing_steps[@]}" ]; do
+            closing_step="${closing_steps[$closing_step_idx]}"
+            if [ -n "$TAIL_LINES" ]; then
+                "$ROOT/scripts/gate.sh" "$closing_step" --tail "$TAIL_LINES"
+            else
+                "$ROOT/scripts/gate.sh" "$closing_step"
+            fi
+            closing_rc=$?
+            if [ "$closing_rc" -ne 0 ]; then
+                closing_failed_step="$closing_step"
+                closing_failed_rc="$closing_rc"
+                break
+            fi
+            closing_step_idx=$((closing_step_idx + 1))
+        done
+        if [ -n "$closing_failed_step" ]; then
+            closing_unrun=""
+            closing_ui=$((closing_step_idx + 1))
+            while [ "$closing_ui" -lt "${#closing_steps[@]}" ]; do
+                closing_unrun_step="${closing_steps[$closing_ui]}"
+                closing_unrun="${closing_unrun:+$closing_unrun }$closing_unrun_step"
+                if ! record_last_status "$closing_unrun_step" 1; then
+                    echo "gate: warning: failed to record rc=1 for unrun step $closing_unrun_step; gate_status.py check may only warn for this HEAD" >&2
+                fi
+                closing_ui=$((closing_ui + 1))
+            done
+            if [ -n "$closing_unrun" ]; then
+                echo "gate: closing stopped at $closing_failed_step (rc=$closing_failed_rc); $closing_unrun not run — recorded rc=1 so gate_status.py check refuses this HEAD" >&2
+            else
+                echo "gate: closing stopped at $closing_failed_step (rc=$closing_failed_rc); no later steps to run" >&2
+            fi
+            echo "gate: FAILED closing rc=$closing_failed_rc (stopped at $closing_failed_step)" >&2
+            exit "$closing_failed_rc"
+        fi
+        echo "gate: OK closing (build → test → preflight)"
+        exit 0
+        ;;
     build|test)
         # 不在此处持锁：build.sh / test.sh 自己会取 .cache/build.lock。
         # 若这里先 flock 再调它们，子进程打开同一文件是另一个 open file description，
@@ -914,7 +1343,7 @@ case "$CMD" in
         exit "$pf_rc"
         ;;
     *)
-        echo "error: unknown gate command: $CMD (build|test|preflight|frontend|ledger|wait-ci|smoke-live|smoke-ui)" >&2
+        echo "error: unknown gate command: $CMD (build|test|preflight|frontend|closing|ledger|wait-ci|smoke-live|smoke-ui)" >&2
         exit 2
         ;;
 esac
