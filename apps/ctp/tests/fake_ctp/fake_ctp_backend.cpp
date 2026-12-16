@@ -227,6 +227,21 @@ void FakeCtpBackend::inject_err_rtn_future_to_bank(
     inject_callback(std::move(callback), delay);
 }
 
+void FakeCtpBackend::inject_rsp_qry_transfer_serial(
+    int request_id,
+    std::optional<CThostFtdcTransferSerialField> field,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    bool is_last,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRspQryTransferSerial;
+    callback.request_id = request_id;
+    callback.is_last = is_last;
+    callback.transfer_serial = std::move(field);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
     auto guard = lock();
     clock_ = std::move(clock_ms);
@@ -318,6 +333,10 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &from_future_to_bank_return_codes;
             scalar = &from_future_to_bank_return_code;
             break;
+        case FakeRequestKind::kQryTransferSerial:
+            queue = &transfer_serial_query_return_codes;
+            scalar = &transfer_serial_query_return_code;
+            break;
     }
     if (queue != nullptr && !queue->empty()) {
         const int code = queue->front();
@@ -401,6 +420,7 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                 case FakeRequestKind::kQryInstrument:
                 case FakeRequestKind::kQryInvestorPosition:
                 case FakeRequestKind::kQryTradingAccount:
+                case FakeRequestKind::kQryTransferSerial:
                 case FakeRequestKind::kQrySettlementInfo:
                 case FakeRequestKind::kUserPasswordUpdate:
                 case FakeRequestKind::kTradingAccountPasswordUpdate:
@@ -624,6 +644,58 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
             }
             return callbacks;
         }
+        case FakeRequestKind::kQryTransferSerial: {
+            // #933：空种子 = 单个无数据行 + is_last=true 成功回调；非空 = 每行一片，
+            // 最后一片 is_last=true。rsp_info 与其它查询 happy path 同口径（ErrorID=0）。
+            if (transfer_serials.empty()) {
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryTransferSerial;
+                callback.request_id = request_id;
+                callback.is_last = true;
+                callback.rsp_info = ok_info();
+                callbacks.push_back(std::move(callback));
+                return callbacks;
+            }
+            for (std::size_t i = 0; i < transfer_serials.size(); ++i) {
+                const FakeTransferSerialSeed& seed = transfer_serials[i];
+                CThostFtdcTransferSerialField field{};
+                field.PlateSerial = seed.plate_serial;
+                copy_text(field.TradeDate, seed.trade_date);
+                copy_text(field.TradingDay, seed.trading_day);
+                copy_text(field.TradeTime, seed.trade_time);
+                copy_text(field.TradeCode, seed.trade_code);
+                field.SessionID = seed.session_id;
+                copy_text(field.BankID, seed.bank_id);
+                copy_text(field.BankBranchID, seed.bank_branch_id);
+                field.BankAccType = seed.bank_acc_type;
+                copy_text(field.BankAccount, seed.bank_account);
+                copy_text(field.BankSerial, seed.bank_serial);
+                copy_text(field.BrokerID, seed.broker_id);
+                copy_text(field.BrokerBranchID, seed.broker_branch_id);
+                field.FutureAccType = seed.future_acc_type;
+                copy_text(field.InvestorID, seed.investor_id);
+                field.FutureSerial = seed.future_serial;
+                field.IdCardType = seed.id_card_type;
+                copy_text(field.IdentifiedCardNo, seed.identified_card_no);
+                copy_text(field.CurrencyID, seed.currency_id);
+                field.TradeAmount = seed.trade_amount;
+                field.CustFee = seed.cust_fee;
+                field.BrokerFee = seed.broker_fee;
+                field.AvailabilityFlag = seed.availability_flag;
+                copy_text(field.OperatorCode, seed.operator_code);
+                copy_text(field.BankNewAccount, seed.bank_new_account);
+                field.ErrorID = seed.error_id;
+                copy_text(field.ErrorMsg, seed.error_msg);
+                FakeCallback callback;
+                callback.kind = FakeCallbackKind::kRspQryTransferSerial;
+                callback.request_id = request_id;
+                callback.is_last = (i + 1 == transfer_serials.size());
+                callback.rsp_info = ok_info();
+                callback.transfer_serial = field;
+                callbacks.push_back(std::move(callback));
+            }
+            return callbacks;
+        }
         case FakeRequestKind::kOrderInsert:
         case FakeRequestKind::kOrderAction:
             // 报单录入 / 撤单受理成功无同步应答回调；成交与委托流回报由交易所异步推送，
@@ -693,6 +765,9 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
         case FakeRequestKind::kQryTradingAccount:
             callback.kind = FakeCallbackKind::kRspQryTradingAccount;
             break;
+        case FakeRequestKind::kQryTransferSerial:
+            callback.kind = FakeCallbackKind::kRspQryTransferSerial;
+            break;
         case FakeRequestKind::kQrySettlementInfo:
             callback.kind = FakeCallbackKind::kRspQrySettlementInfo;
             break;
@@ -761,6 +836,7 @@ void FakeCtpBackend::reset_payload_defaults() {
     positions = defaults.positions;
     trading_accounts = defaults.trading_accounts;
     settlement_fragments = defaults.settlement_fragments;
+    transfer_serials = defaults.transfer_serials;
 }
 
 void FakeCtpBackend::reset() {
@@ -774,6 +850,7 @@ void FakeCtpBackend::reset() {
     settlement_confirm_requests.clear();
     settlement_info_query_requests.clear();
     trading_account_query_requests.clear();
+    transfer_serial_query_requests.clear();
     user_password_update_requests.clear();
     trading_account_password_update_requests.clear();
     from_bank_to_future_requests.clear();
@@ -798,6 +875,8 @@ void FakeCtpBackend::reset() {
     settlement_info_query_throw = false;
     trading_account_query_return_code = 0;
     trading_account_query_return_codes.clear();
+    transfer_serial_query_return_code = 0;
+    transfer_serial_query_return_codes.clear();
     user_password_update_return_code = 0;
     user_password_update_return_codes.clear();
     trading_account_password_update_return_code = 0;

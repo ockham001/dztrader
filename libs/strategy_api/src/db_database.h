@@ -94,8 +94,8 @@ std::unique_ptr<DzDatabase> db_open_handle();
 /**
  * @brief 取该句柄的**交易域**只读 Session（懒打开）
  *
- * 首次调用才打开 `<DZTRADER_HOME>/db/trade.db`，白名单只注册交易域四张表
- * （`db::td_schemas()`，ADR 0074 决策 2）。
+ * 首次调用才打开 `<DZTRADER_HOME>/db/trade.db`，白名单只注册交易域表
+ * （`db::td_schemas()`，ADR 0074 决策 2；当前六张，含 #933 的 `transfer_serials`）。
  *
  * 打开失败按其错误码抛异常（典型 `DZ_EC_DB_OPEN_FAILED`），并**逐句柄记住失败**：同一句柄
  * 对交易域的后续访问不再重试（见 `DzDatabase::Domain::Failure`）。

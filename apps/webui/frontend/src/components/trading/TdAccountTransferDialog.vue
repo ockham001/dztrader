@@ -2,10 +2,14 @@
 /**
  * 交易账户出入金弹窗（#932；契约 rest §2.9.19 / 契约 td-account-ops / 契约 webui-ws §5 第 22 条）。
  *
- * - 顶部切换「入金」（银行→期货）/「出金」（期货→银行），默认入金；方向选中态用中性
- *   `ds-btn--primary`（**不使用红涨绿跌色**）。字段：金额（`inputmode=decimal`，> 0 且最多
- *   两位小数）、银行代码、银行账号、银行密码、资金密码、币种（默认 CNY 可编辑）、客户类型
- *   （个人默认 / 机构）；label↔input 经 `useFieldId` 配对，两个密码字段 `type="password"`。
+ * - 顶部切换「入金」（银行→期货）/「出金」（期货→银行）/「当日流水」（#933 只读面板），
+ *   默认入金；选中态用中性 `ds-btn--primary`（**不使用红涨绿跌色**）。字段：金额
+ *   （`inputmode=decimal`，> 0 且最多两位小数）、银行代码、银行账号、银行密码、资金密码、
+ *   币种（默认 CNY 可编辑）、客户类型（个人默认 / 机构）；label↔input 经 `useFieldId` 配对，
+ *   两个密码字段 `type="password"`。
+ * - 「当日流水」挂载 `TdTransferSerialTab`（纯 REST 直查、不注册新 WS），不显示入金/出金
+ *   表单与提交/取消按钮（footer 仅「关闭」）；切回入金/出金保留表单状态，重新打开/切账户
+ *   回到默认入金。
  * - 提交前进入二次确认步骤：摘要展示方向/金额/银行代码/银行账号/客户类型/币种，
  *   **不展示任何密码值**；只有点「确认提交」才发请求。
  * - 状态机：form → confirm →（submitting）→ waiting → 终态 success / failed / unconfirmed。
@@ -27,6 +31,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
 import Icon from '@/components/shared/Icon.vue'
+import TdTransferSerialTab from '@/components/trading/TdTransferSerialTab.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { tdApi } from '@/api/td'
 import { ApiTimeoutError } from '@/api/client'
@@ -78,6 +83,9 @@ const TIMEOUT_SECONDS = Math.round(TD_TRANSFER_RTN_TIMEOUT_MS / 1000)
 
 type Step = 'form' | 'confirm' | 'waiting' | 'unconfirmed' | 'success' | 'failed'
 
+/** 顶部操作切换：入金 / 出金沿用既有方向语义；当日流水是独立只读面板（不参与提交流程） */
+type TransferTab = 'in' | 'out' | 'serials'
+
 const DIRECTION_OPTIONS: ReadonlyArray<{ value: TdTransferDirection; label: string }> = [
   { value: 'in', label: '入金' },
   { value: 'out', label: '出金' },
@@ -97,6 +105,7 @@ const fieldId = useFieldId()
 
 const step = ref<Step>('form')
 const direction = ref<TdTransferDirection>('in')
+const activeTab = ref<TransferTab>('in')
 const amount = ref('')
 const bankId = ref('')
 const bankAccount = ref('')
@@ -169,6 +178,7 @@ function resetState(): void {
   clearSubmittedSecrets()
   step.value = 'form'
   direction.value = 'in'
+  activeTab.value = 'in'
   amount.value = ''
   bankId.value = ''
   bankAccount.value = ''
@@ -228,9 +238,16 @@ watch(() => props.accountId, () => {
 })
 
 function selectDirection(next: TdTransferDirection): void {
-  if (pending.value || next === direction.value) return
+  if (pending.value || activeTab.value === next) return
   direction.value = next
+  activeTab.value = next
   errorText.value = ''
+}
+
+/** 切到「当日流水」只读面板：不改方向/表单值，切回入金/出金时表单状态保留 */
+function selectSerialsTab(): void {
+  if (pending.value || activeTab.value === 'serials') return
+  activeTab.value = 'serials'
 }
 
 function selectCustType(next: 0 | 1): void {
@@ -507,25 +524,40 @@ onBeforeUnmount(() => {
           <span v-if="accountDisplay !== accountId">（{{ accountId }}）</span>
         </p>
         <div class="dialog-field">
-          <span :id="fieldId('direction-label')" class="dialog-field__label">资金方向</span>
+          <span :id="fieldId('action-label')" class="dialog-field__label">操作类型</span>
           <div
             class="td-transfer__types"
             role="group"
-            :aria-labelledby="fieldId('direction-label')"
+            :aria-labelledby="fieldId('action-label')"
           >
             <button
               v-for="option in DIRECTION_OPTIONS"
               :key="option.value"
               type="button"
               class="ds-btn ds-btn--sm"
-              :class="direction === option.value ? 'ds-btn--primary' : 'ds-btn--secondary'"
-              :aria-pressed="direction === option.value"
+              :class="activeTab === option.value ? 'ds-btn--primary' : 'ds-btn--secondary'"
+              :aria-pressed="activeTab === option.value"
               :disabled="pending"
               :data-test="`td-transfer-direction-${option.value}`"
               @click="selectDirection(option.value)"
             >{{ option.label }}</button>
+            <button
+              type="button"
+              class="ds-btn ds-btn--sm"
+              :class="activeTab === 'serials' ? 'ds-btn--primary' : 'ds-btn--secondary'"
+              :aria-pressed="activeTab === 'serials'"
+              :disabled="pending"
+              data-test="td-transfer-tab-serials"
+              @click="selectSerialsTab"
+            >当日流水</button>
           </div>
         </div>
+        <TdTransferSerialTab
+          v-if="activeTab === 'serials'"
+          :account-id="accountId"
+          :account-name="accountName"
+        />
+        <template v-else>
         <p class="td-transfer__hint" data-test="td-transfer-direction-hint">{{ directionHint }}</p>
 
         <div class="dialog-field">
@@ -644,6 +676,7 @@ onBeforeUnmount(() => {
           <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
           <span>{{ errorText }}</span>
         </div>
+        </template>
       </template>
 
       <template v-else-if="step === 'confirm'">
@@ -735,7 +768,7 @@ onBeforeUnmount(() => {
     </div>
 
     <template #footer>
-      <template v-if="step === 'form'">
+      <template v-if="step === 'form' && activeTab !== 'serials'">
         <button
           type="button"
           class="ds-btn ds-btn--secondary"

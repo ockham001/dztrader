@@ -133,6 +133,15 @@ struct OnRspQryOrderField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
 };
 
+/// OnRspQryTransferSerial 回调数据（转账流水查询，#933）
+struct OnRspQryTransferSerialField {
+    std::optional<CThostFtdcTransferSerialField> transfer_serial;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    int request_id = -1;
+    bool is_last = true;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
 // ============================================================================
 // 实时回报 (核心路径)
 // ============================================================================
@@ -302,6 +311,9 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnRspQryOrder:
             delete static_cast<OnRspQryOrderField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRspQryTransferSerial:
+            delete static_cast<OnRspQryTransferSerialField*>(event.data);  // NOLINT
             break;
         case EventType::OnRtnOrder:
             delete static_cast<OnRtnOrderField*>(event.data);  // NOLINT

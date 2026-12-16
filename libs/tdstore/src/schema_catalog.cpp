@@ -15,7 +15,7 @@ using dbschema::IndexSchema;
 using dbschema::TableSchema;
 
 // ============================================================================
-// 五张交易表（ADR 0041 §1）：业务列 = 帧业务字段 + seq + gateway + ext
+// 六张交易表（ADR 0041 §1）：业务列 = 帧业务字段 + seq + gateway + ext
 // 列序 = 建表列序 = 端口侧 `db::Row` 的位置序（SDK 层机械投影本声明）。
 // ============================================================================
 
@@ -142,7 +142,8 @@ constexpr IndexSchema kTradingAccountsIndexes[] = {
 };
 
 // 游标分页排序用表达式索引（18:00 锚点只出现在排序表达式，不改写真实 time；ADR 0041 §1）。
-// 破同秒并列：orders 用 order_id、trades 用 trade_id。positions/trading_accounts 无 time 列。
+// 破同秒并列：orders 用 order_id、trades 用 trade_id、transfer_serials 用 serial_key。
+// positions/trading_accounts/settlement_statements 无 time 列。
 constexpr ExpressionIndexSchema kOrdersExpressionIndexes[] = {
     {"idx_orders_sort",
      "CREATE INDEX IF NOT EXISTS idx_orders_sort ON orders("
@@ -202,6 +203,41 @@ constexpr TableSchema kSettlementStatements = {
     .expression_indexes = {},
 };
 
+// transfer_serials：转账流水（#933；UNIQUE(account_id, date, serial_key)，不参与 seq 水位）。
+// 策略可见列 = 前 6 列（account_id/date/time/direction/amount/status）；`serial_key`/`gateway`/
+// `ext` 为平台内部列（声明在表尾；`serial_key` 是派生业务键，不对外返回）。
+constexpr ColumnSchema kTransferSerialsColumns[] = {
+    {"account_id", ColumnType::Text, true, false, ""},
+    {"date", ColumnType::Text, true, false, ""},
+    {"time", ColumnType::Integer, true, false, ""},
+    {"direction", ColumnType::Text, true, false, ""},
+    {"amount", ColumnType::Real, true, false, ""},
+    {"status", ColumnType::Text, true, false, ""},
+    {"serial_key", ColumnType::Text, true, false, "", true},
+    {"gateway", ColumnType::Text, true, false, "", true},
+    {"ext", ColumnType::Text, false, false, "'{}'", true},
+};
+
+constexpr std::string_view kTransferSerialsUniqueKey[] = {"account_id", "date", "serial_key"};
+
+constexpr IndexSchema kTransferSerialsIndexes[] = {
+    {"uq_transfer_serials_key", std::span<const std::string_view>(kTransferSerialsUniqueKey), true},
+};
+
+// 游标分页排序用表达式索引（18:00 锚点同 orders/trades；`serial_key` 破同秒并列）。
+constexpr ExpressionIndexSchema kTransferSerialsExpressionIndexes[] = {
+    {"idx_transfer_serials_sort",
+     "CREATE INDEX IF NOT EXISTS idx_transfer_serials_sort ON transfer_serials("
+     "account_id, date, ((time + 21600) % 86400) DESC, serial_key)"},
+};
+
+constexpr TableSchema kTransferSerials = {
+    .name = "transfer_serials",
+    .columns = std::span<const ColumnSchema>(kTransferSerialsColumns),
+    .indexes = std::span<const IndexSchema>(kTransferSerialsIndexes),
+    .expression_indexes = std::span<const ExpressionIndexSchema>(kTransferSerialsExpressionIndexes),
+};
+
 }  // namespace
 
 const dbschema::TableSchema& orders_schema() { return kOrders; }
@@ -209,11 +245,13 @@ const dbschema::TableSchema& trades_schema() { return kTrades; }
 const dbschema::TableSchema& positions_schema() { return kPositions; }
 const dbschema::TableSchema& trading_accounts_schema() { return kTradingAccounts; }
 const dbschema::TableSchema& settlement_statements_schema() { return kSettlementStatements; }
+const dbschema::TableSchema& transfer_serials_schema() { return kTransferSerials; }
 
 std::span<const dbschema::TableSchema> tables() {
-    // 五张交易表（ADR 0073 决策 8 / #645；#739 追加 settlement_statements）。
-    static const std::array<dbschema::TableSchema, 5> kAll = {
-        kOrders, kTrades, kPositions, kTradingAccounts, kSettlementStatements};
+    // 六张交易表（ADR 0073 决策 8 / #645；#739 追加 settlement_statements；#933 追加
+    // transfer_serials）。
+    static const std::array<dbschema::TableSchema, 6> kAll = {
+        kOrders, kTrades, kPositions, kTradingAccounts, kSettlementStatements, kTransferSerials};
     return kAll;
 }
 

@@ -193,6 +193,21 @@ TEST(TimerQueue, EmptyAfterCancel) {
     EXPECT_TRUE(tq.empty());
 }
 
+TEST(TimerQueue, PendingCountTracksScheduledCancelledAndFiredTimers) {
+    TimerQueue tq;
+    EXPECT_EQ(tq.pending_count(), 0u);
+    auto id1 = tq.schedule_after(1s, [] {});
+    auto id2 = tq.schedule_after(1s, [] {});
+    EXPECT_EQ(tq.pending_count(), 2u);
+    tq.cancel(id1);
+    EXPECT_EQ(tq.pending_count(), 1u);
+    tq.schedule_after(0ms, [] {});
+    tq.tick();
+    EXPECT_EQ(tq.pending_count(), 1u);
+    tq.cancel(id2);
+    EXPECT_EQ(tq.pending_count(), 0u);
+}
+
 // ── TimerId 唯一性 ──
 
 TEST(TimerQueue, TimerIdsAreUnique) {

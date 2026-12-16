@@ -37,6 +37,7 @@ import type {
   TdTradingAccountsResponse,
   TdTransferBody,
   TdTransferResponse,
+  TdTransfersResponse,
   TdUpdateAccountBody,
   TdWriteOkResponse,
 } from '@/types/api'
@@ -174,6 +175,18 @@ export const tdApi = {
    */
   getTrades: (query: TdListQuery = {}) =>
     api.get<TdTradesResponse>(`/api/td/trades${toQueryString(query)}`),
+  /**
+   * 转账流水（#933，契约 rest §2.9.20）：`GET /api/td/transfers`，任意已登录用户可读。
+   * 与委托/成交**同信封同分页语义**，query string 编码共用 `toQueryString`（不另写一份）。
+   *
+   * - `date` 缺省 = 服务端当前交易日（在线 Ready 账户会话交易日最大值；无在线账户时
+   *   `trading_day:null`、`items:[]`、`available:true`）；组件缺省不传 `date`；
+   * - `accounts` 过滤可含已删除账户，缺省 = 全部账户；
+   * - 降级同其它读端点：交易库不可读回 200 + `available:false` + `reason`（§2.9.8 五码，
+   *   不读行情库故没有 `market_reason`）。
+   */
+  getTransfers: (query: TdListQuery = {}) =>
+    api.get<TdTransfersResponse>(`/api/td/transfers${toQueryString(query)}`),
   /**
    * 持仓列表（契约 rest §2.9.1/§2.9.2/§2.9.4）：信封与委托/成交**同形**，分页参数编码也与
    * 它们同源（共用 `toQueryString`）。差异在口径（不是签名）：

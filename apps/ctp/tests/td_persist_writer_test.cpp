@@ -342,11 +342,12 @@ protected:
 TEST_F(TdPersistWriterTest, OpenCreatesAllTables) {
     PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
     writer.open();
-    // #645：trade.db 降为四张交易表（`instruments` 迁 market.db）；#739 起加结算单归档表
+    // #645：trade.db 降为四张交易表（`instruments` 迁 market.db）；#739 起加结算单归档表；
+    // #933 起加转账流水表 transfer_serials（六表）。
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name IN ('orders','trades','positions','trading_accounts',"
-                         "'settlement_statements')"),
-              5);
+                         "'settlement_statements','transfer_serials')"),
+              6);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name = 'instruments'"),
               0);
@@ -720,6 +721,44 @@ TEST_F(TdPersistWriterTest, SettlementStatementPersistedColumnsExact) {
                         "SELECT ext FROM settlement_statements WHERE date='20260901'")));
     EXPECT_EQ(ext, nlohmann::json::parse(record.ext));
     EXPECT_EQ(scalar_text("SELECT ext FROM settlement_statements WHERE date='20260902'"), "{}");
+}
+
+// #933 转账流水（schema v5）：9 列逐列回读——serial_key/ext 为平台内部列，gateway 取写入者，
+// time=-1 保留（缺失/非法哨兵），direction/status 为规范化枚举文本。
+TEST_F(TdPersistWriterTest, TransferSerialPersistedColumnsExact) {
+    PersistWriter writer(db_path_, "gateway_serial", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    TransferSerialRecord record{};
+    std::strcpy(record.date, "20260901");
+    record.time = -1;
+    record.direction = "in";
+    record.amount = 12345.67;
+    record.status = "valid";
+    record.serial_key = "202001|123|BS0001|456";
+    record.ext =
+        R"({"plate_serial":123,"trade_code":"202001","availability_flag":"1","bank_account":"6222000011112222"})";
+    writer.enqueue(PersistTask{
+        .kind = PersistTask::Kind::TransferSerial, .data = record, .account_id = "acc1"});
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_EQ(scalar_text("SELECT account_id FROM transfer_serials"), "acc1");
+    EXPECT_EQ(scalar_text("SELECT date FROM transfer_serials"), "20260901");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"), -1);
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"), "in");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"), 12345.67);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"), "valid");
+    EXPECT_EQ(scalar_text("SELECT serial_key FROM transfer_serials"), "202001|123|BS0001|456");
+    EXPECT_EQ(scalar_text("SELECT gateway FROM transfer_serials"), "gateway_serial");
+    nlohmann::json ext;
+    ASSERT_NO_THROW(ext = nlohmann::json::parse(scalar_text("SELECT ext FROM transfer_serials")));
+    EXPECT_EQ(ext.at("plate_serial").get<int>(), 123);
+    EXPECT_EQ(ext.at("trade_code").get<std::string>(), "202001");
+    EXPECT_EQ(ext.at("availability_flag").get<std::string>(), "1");
+    EXPECT_EQ(ext.at("bank_account").get<std::string>(), "6222000011112222");
 }
 
 // instruments（schema v2 / ADR 0071）：15 列、零 ext；逐列回读 A/B/C 三类表示层约定。
@@ -1285,11 +1324,11 @@ TEST_F(TdPersistWriterTest, CorruptDbQuarantinedAndRebuilt) {
         << "rebuilt notification body must be prose: "
         << recorder_.notifications_at(DZ_NOTIFY_ERROR).front().message;
     // 新库 schema 完整（#645：trade.db 降为四张交易表，`instruments` 迁 market.db；
-    // #739 起加 settlement_statements）.
+    // #739 起加 settlement_statements；#933 起加 transfer_serials，六表）.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name IN ('orders','trades','positions','trading_accounts',"
-                         "'settlement_statements')"),
-              5);
+                         "'settlement_statements','transfer_serials')"),
+              6);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                          "name = 'instruments'"),
               0);
@@ -1948,6 +1987,93 @@ TEST_F(TdPersistWriterTest, SettlementStatementRowsAreScopedToAccountAndDate) {
     EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc2' "
                           "AND date='20260901'"),
               "acc2 d1");
+}
+
+// ============================================================================
+// #933：转账流水——唯一键 (account_id, date, serial_key) 的 upsert / 多行语义
+// ============================================================================
+
+// 同账户+日期+serial_key 两次写入 → 1 行；第二次冲正（AvailabilityFlag '2' → reversed）
+// 覆盖 status/ext/amount/time。
+TEST_F(TdPersistWriterTest, TransferSerialUpsertUpdatesStatusAndExtOnSameKey) {
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    const auto enqueue = [&writer](const char* status, int32_t time, double amount,
+                                   const char* ext) {
+        TransferSerialRecord record{};
+        std::strcpy(record.date, "20261009");
+        record.time = time;
+        record.direction = "in";
+        record.amount = amount;
+        record.status = status;
+        record.serial_key = "202001|123|BS0001|456";
+        record.ext = ext;
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::TransferSerial,
+                                   .data = std::move(record),
+                                   .account_id = "acc1"});
+    };
+
+    enqueue("valid", 34245, 1000.0, R"({"availability_flag":"1","plate_serial":123})");
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    // premise：第一笔真的落成了一行（否则下面的「只有一行」断言不成立）。
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    ASSERT_EQ(scalar_text("SELECT status FROM transfer_serials"), "valid");
+
+    enqueue("reversed", 34246, 2000.5, R"({"availability_flag":"2","plate_serial":123})");
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1)
+        << "same (account_id, date, serial_key) must upsert, not append";
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"), "reversed");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"), 34246);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"), 2000.5);
+    nlohmann::json ext;
+    ASSERT_NO_THROW(ext = nlohmann::json::parse(scalar_text("SELECT ext FROM transfer_serials")));
+    EXPECT_EQ(ext.at("availability_flag").get<std::string>(), "2");
+}
+
+// 不同 serial_key / 不同账户 / 不同日期 → 各自成行，互不覆盖。
+TEST_F(TdPersistWriterTest, TransferSerialRowsAreScopedToAccountDateAndSerialKey) {
+    PersistWriter writer(db_path_, "dztd_test", PersistRole::Trade);
+    writer.open();
+    writer.start_writer();
+
+    const auto enqueue = [&writer](const char* account_id, const char* date, const char* serial_key,
+                                   double amount) {
+        TransferSerialRecord record{};
+        std::strcpy(record.date, date);
+        record.time = 3600;
+        record.direction = "in";
+        record.amount = amount;
+        record.status = "valid";
+        record.serial_key = serial_key;
+        writer.enqueue(PersistTask{.kind = PersistTask::Kind::TransferSerial,
+                                   .data = std::move(record),
+                                   .account_id = account_id});
+    };
+    enqueue("acc1", "20261009", "202001|1|BS1|1", 100.0);
+    enqueue("acc1", "20261009", "202001|2|BS2|2", 200.0);  // 不同 serial_key
+    enqueue("acc1", "20261008", "202001|1|BS1|1", 300.0);  // 不同日期
+    enqueue("acc2", "20261009", "202001|1|BS1|1", 400.0);  // 不同账户
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    writer.stop();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 4);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials WHERE account_id='acc1' "
+                                   "AND date='20261009' AND serial_key='202001|1|BS1|1'"),
+                     100.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials WHERE account_id='acc1' "
+                                   "AND date='20261009' AND serial_key='202001|2|BS2|2'"),
+                     200.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials WHERE account_id='acc1' "
+                                   "AND date='20261008' AND serial_key='202001|1|BS1|1'"),
+                     300.0);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials WHERE account_id='acc2' "
+                                   "AND date='20261009' AND serial_key='202001|1|BS1|1'"),
+                     400.0);
 }
 
 // ============================================================================

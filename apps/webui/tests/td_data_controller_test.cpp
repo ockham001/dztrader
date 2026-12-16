@@ -18,6 +18,8 @@
 #include "td_stats_query.h"
 #include "td_trade_row_writer.h"
 #include "td_trades_query.h"
+#include "td_transfer_serial_row_writer.h"
+#include "td_transfers_query.h"
 #include "test_temp_dir.h"
 #include "td_order_row_writer.h"
 
@@ -66,6 +68,7 @@ protected:
     std::shared_ptr<TdDomainService> domain_;
     std::shared_ptr<TdOrdersQuery> query_;
     std::shared_ptr<TdTradesQuery> trades_query_;
+    std::shared_ptr<TdTransfersQuery> transfers_query_;
     std::shared_ptr<TdPositionsQuery> positions_query_;
     std::shared_ptr<TdTradingAccountsQuery> trading_accounts_query_;
     /// 账户注册表（历史 accounts 端点的 `deleted` / `account_name` 来源；#792 起同时是
@@ -88,15 +91,17 @@ protected:
                               .market = [this]() { return market_db_path_; }};
         query_ = std::make_shared<TdOrdersQuery>(paths, 200);
         trades_query_ = std::make_shared<TdTradesQuery>(paths, 200);
+        transfers_query_ = std::make_shared<TdTransfersQuery>(paths, 200);
         positions_query_ = std::make_shared<TdPositionsQuery>(paths, 200);
         trading_accounts_query_ =
             std::make_shared<TdTradingAccountsQuery>([this]() { return db_path_; }, 200);
         // 读端点不需要 Repository（认证在 JWT advice 层）；nullptr 与生产许可一致。
         status_domain_ = std::make_shared<TdStatusDomainService>(mirror_, ws_);
-        ctrl_ = std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
-                                         trading_accounts_query_, /*registry=*/nullptr,
-                                         /*process_mirror=*/nullptr, /*shm_writer=*/nullptr,
-                                         /*order_id_meta=*/nullptr, status_domain_);
+        ctrl_ =
+            std::make_shared<TdCtrl>(nullptr, domain_, query_, trades_query_, positions_query_,
+                                     trading_accounts_query_, /*registry=*/nullptr,
+                                     /*process_mirror=*/nullptr, /*shm_writer=*/nullptr,
+                                     /*order_id_meta=*/nullptr, status_domain_, transfers_query_);
     }
 
     void TearDown() override {
@@ -105,6 +110,7 @@ protected:
         status_domain_.reset();
         trading_accounts_query_.reset();
         positions_query_.reset();
+        transfers_query_.reset();
         trades_query_.reset();
         query_.reset();
         domain_.reset();
@@ -181,6 +187,28 @@ protected:
         seed.order_id = order_id;
         seed.time = time_sec;
         const std::string error = dztrader::test::insert_td_trade_row(db_path_, seed);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
+    /// 一条转账流水（真 schema；列清单来自共享夹具 `td_transfer_serial_row_writer.h`）。
+    void insert_transfer(const std::string& account_id,
+                         const std::string& serial_key,
+                         int32_t time_sec,
+                         double amount = 10000.0,
+                         const std::string& direction = "in",
+                         const std::string& status = "valid",
+                         const std::string& date = "20261009",
+                         const std::string& ext = "{}") {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.account_id = account_id;
+        seed.date = date;
+        seed.time = time_sec;
+        seed.direction = direction;
+        seed.amount = amount;
+        seed.status = status;
+        seed.serial_key = serial_key;
+        seed.ext = ext;
+        const std::string error = dztrader::test::insert_td_transfer_serial_row(db_path_, seed);
         ASSERT_TRUE(error.empty()) << error;
     }
 
@@ -337,6 +365,21 @@ protected:
         drogon::HttpResponsePtr captured;
         ctrl_->get_trades(req,
                           [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+        return captured;
+    }
+
+    /// `GET /api/td/transfers`（真 handler 直调，与 invoke_trades 同型）。
+    drogon::HttpResponsePtr invoke_transfers(const std::map<std::string, std::string>& query = {}) {
+        auto req = drogon::HttpRequest::newHttpRequest();
+        req->setMethod(drogon::Get);
+        req->setPath("/api/td/transfers");
+        for (const auto& [key, value] : query) {
+            req->setParameter(key, value);
+        }
+        req->getAttributes()->insert("user_id", std::string("admin"));
+        drogon::HttpResponsePtr captured;
+        ctrl_->get_transfers(req,
+                             [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
         return captured;
     }
 
@@ -1486,6 +1529,170 @@ TEST_F(TdDataControllerTest, SettlementStatementsWithoutWiredQueryDegradesInstea
     ASSERT_EQ(body.size(), 2U);
     EXPECT_FALSE(body["available"].get<bool>());
     EXPECT_EQ(body["reason"].get<std::string>(), "query_failed");
+}
+
+// ===== GET /api/td/transfers（契约 rest §2.9.20）=====
+
+TEST_F(TdDataControllerTest, TransfersReturnsEnvelopeWithRowSchema) {
+    create_db();
+    insert_transfer("ACC1", "K1", 34200, /*amount=*/12345.67, /*direction=*/"out",
+                    /*status=*/"reversed", /*date=*/"20261009",
+                    /*ext=*/R"({"bank_account":"6222","bank_password":"secret"})");
+    ready("ACC1", day_epoch(2026, 10, 9));
+
+    const auto resp = invoke_transfers();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
+    EXPECT_EQ(body["online_accounts"], nlohmann::json::array({"ACC1"}));
+    ASSERT_EQ(body["items"].size(), 1U);
+    const auto& row = body["items"][0];
+    EXPECT_EQ(row["account_id"].get<std::string>(), "ACC1");
+    EXPECT_EQ(row["date"].get<std::string>(), "20261009");
+    EXPECT_EQ(row["time"].get<int>(), 34200);
+    EXPECT_EQ(row["direction"].get<std::string>(), "out");
+    EXPECT_DOUBLE_EQ(row["amount"].get<double>(), 12345.67);
+    EXPECT_EQ(row["status"].get<std::string>(), "reversed");
+    EXPECT_EQ(row["ext"]["bank_account"].get<std::string>(), "6222");
+    EXPECT_FALSE(row["ext"].contains("bank_password"));
+    for (const char* key : {"gateway", "serial_key", "sort_key", "seq"}) {
+        EXPECT_FALSE(row.contains(key)) << key;
+    }
+    EXPECT_TRUE(body["next_cursor"].is_null());
+    EXPECT_FALSE(body.contains("market_reason"));
+    EXPECT_EQ(body.dump().find("password"), std::string::npos);
+    EXPECT_EQ(body.dump().find("secret"), std::string::npos);
+}
+
+TEST_F(TdDataControllerTest, TransfersDefaultDateComesFromDomainCurrentTradingDay) {
+    create_db();
+    insert_transfer("ACC1", "K1", 32400, 100.0, "in", "valid", "20261008");
+    insert_transfer("ACC1", "K2", 32401, 200.0, "in", "valid", "20261009");
+    ready("ACC1", day_epoch(2026, 10, 9));
+
+    const auto current = body_of(invoke_transfers());
+    EXPECT_EQ(current["trading_day"].get<std::string>(), "20261009");
+    ASSERT_EQ(current["items"].size(), 1U);
+    EXPECT_EQ(current["items"][0]["date"].get<std::string>(), "20261009");
+
+    const auto historical = body_of(invoke_transfers({{"date", "20261008"}}));
+    EXPECT_EQ(historical["trading_day"].get<std::string>(), "20261008");
+    ASSERT_EQ(historical["items"].size(), 1U);
+    EXPECT_EQ(historical["items"][0]["date"].get<std::string>(), "20261008");
+    EXPECT_EQ(historical["online_accounts"], nlohmann::json::array({"ACC1"}));
+}
+
+TEST_F(TdDataControllerTest, TransfersHistoricalDateWorksWithoutOnlineAccounts) {
+    create_db();
+    insert_transfer("ACC_GONE", "K1", 32400, 100.0, "in", "valid", "20261008");
+    // 无 ACCOUNT_STATUS → 无在线账户：历史直查仍查库
+    const auto resp = invoke_transfers({{"date", "20261008"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(body["trading_day"].get<std::string>(), "20261008");
+    EXPECT_TRUE(body["online_accounts"].empty());
+    ASSERT_EQ(body["items"].size(), 1U);
+    EXPECT_EQ(body["items"][0]["account_id"].get<std::string>(), "ACC_GONE");
+}
+
+TEST_F(TdDataControllerTest, TransfersReturns400OnInvalidParameters) {
+    create_db();
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const std::map<std::string, std::map<std::string, std::string>> bad_cases = {
+        {"limit zero", {{"limit", "0"}}},
+        {"limit too large", {{"limit", "1001"}}},
+        {"limit non numeric", {{"limit", "abc"}}},
+        {"malformed cursor", {{"cursor", "not-a-cursor"}}},
+        {"invalid date", {{"date", "20261301"}}},
+    };
+    for (const auto& [label, query] : bad_cases) {
+        const auto resp = invoke_transfers(query);
+        ASSERT_NE(resp, nullptr) << label;
+        EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest) << label;
+        EXPECT_EQ(body_of(resp).value("error", ""), "bad request") << label;
+    }
+}
+
+TEST_F(TdDataControllerTest, TransfersReturns400WhenCursorScopeChanged) {
+    create_db();
+    for (int i = 0; i < 3; ++i) {
+        insert_transfer("ACC1", std::format("K{}", i), 32400 + i);
+    }
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto first = invoke_transfers({{"limit", "1"}});
+    ASSERT_NE(first, nullptr);
+    ASSERT_EQ(first->getStatusCode(), drogon::k200OK);
+    const auto cursor = body_of(first)["next_cursor"].get<std::string>();
+
+    // accounts 作用域变化：游标作废（契约 rest §2.9.20）
+    const auto resp = invoke_transfers({{"limit", "1"}, {"cursor", cursor}, {"accounts", "OTHER"}});
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k400BadRequest);
+    EXPECT_EQ(body_of(resp).value("error", ""), "bad request");
+
+    // 同一作用域 → 续页正常
+    const auto second = invoke_transfers({{"limit", "1"}, {"cursor", cursor}});
+    ASSERT_NE(second, nullptr);
+    EXPECT_EQ(second->getStatusCode(), drogon::k200OK);
+
+    // 历史模式游标拿到缺省模式 → 400（日期口径不同）
+    insert_transfer("ACC1", "H0", 32400, 100.0, "in", "valid", "20261008");
+    insert_transfer("ACC1", "H1", 32401, 100.0, "in", "valid", "20261008");
+    const auto hist = invoke_transfers({{"date", "20261008"}, {"limit", "1"}});
+    ASSERT_NE(hist, nullptr);
+    ASSERT_EQ(hist->getStatusCode(), drogon::k200OK);
+    const auto hist_cursor = body_of(hist)["next_cursor"].get<std::string>();
+    const auto cross = invoke_transfers({{"limit", "1"}, {"cursor", hist_cursor}});
+    ASSERT_NE(cross, nullptr);
+    EXPECT_EQ(cross->getStatusCode(), drogon::k400BadRequest);
+}
+
+TEST_F(TdDataControllerTest, TransfersDegradesTo200WithReasonWhenDatabaseMissing) {
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto resp = invoke_transfers();
+    ASSERT_NE(resp, nullptr);
+    EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(resp);
+    EXPECT_FALSE(body.value("available", true));
+    EXPECT_EQ(body.value("reason", ""), "not_found");
+    EXPECT_FALSE(body.contains("items"));
+    EXPECT_FALSE(body.contains("market_reason"));
+}
+
+TEST_F(TdDataControllerTest, TransfersDegradesInsteadOf5xxWhenNotWired) {
+    // 装配缺失（transfers 未注入）→ 200 降级 query_failed，不 5xx。
+    auto ctrl = std::make_shared<TdCtrl>(nullptr, domain_, query_, nullptr, nullptr, nullptr);
+    auto req = drogon::HttpRequest::newHttpRequest();
+    req->setMethod(drogon::Get);
+    req->setPath("/api/td/transfers");
+    drogon::HttpResponsePtr captured;
+    ctrl->get_transfers(req, [&captured](const drogon::HttpResponsePtr& resp) { captured = resp; });
+    ASSERT_NE(captured, nullptr);
+    EXPECT_EQ(captured->getStatusCode(), drogon::k200OK);
+    const auto body = body_of(captured);
+    ASSERT_EQ(body.size(), 2U);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "query_failed");
+}
+
+TEST_F(TdDataControllerTest, TransfersAccountsFilterSupportsDeletedAccount) {
+    create_db();
+    insert_transfer("ACC1", "K1", 32400, 100.0);
+    insert_transfer("ACC_DELETED", "K2", 32401, 200.0);
+    ready("ACC1", day_epoch(2026, 10, 9));
+
+    // 显式 accounts 过滤已删除（不在线、不在注册表）账户 → 照常返回
+    const auto selected = body_of(invoke_transfers({{"accounts", "ACC_DELETED"}}));
+    ASSERT_EQ(selected["items"].size(), 1U);
+    EXPECT_EQ(selected["items"][0]["account_id"].get<std::string>(), "ACC_DELETED");
+
+    // 缺省 accounts = 全部账户（含已删除，不与在线集合求交）
+    const auto all = body_of(invoke_transfers());
+    EXPECT_EQ(all["items"].size(), 2U);
 }
 
 }  // namespace

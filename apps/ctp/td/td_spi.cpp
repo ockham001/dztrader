@@ -304,6 +304,26 @@ void TdSpi::OnRspQryTradingAccount(CThostFtdcTradingAccountField* pTradingAccoun
     }
 }
 
+void TdSpi::OnRspQryTransferSerial(CThostFtdcTransferSerialField* pTransferSerial,
+                                   CThostFtdcRspInfoField* pRspInfo,
+                                   int nRequestID,
+                                   bool bIsLast) {
+    try {
+        event_queue_->push(
+            EventType::OnRspQryTransferSerial,
+            new OnRspQryTransferSerialField{
+                .transfer_serial =
+                    pTransferSerial ? std::make_optional(*pTransferSerial) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .request_id = nRequestID,
+                .is_last = bIsLast,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td qry transfer serial push failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
 void TdSpi::OnRspQryInstrument(CThostFtdcInstrumentField* pInstrument,
                                CThostFtdcRspInfoField* pRspInfo,
                                int nRequestID,

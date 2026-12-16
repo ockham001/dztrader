@@ -6,15 +6,24 @@
  * @brief 交易数据列表端点的通用请求参数 / 账户范围 / 游标 / 排序时间锚
  *        （契约 rest §2.9.2/§2.9.6）的**唯一实现**。
  *
- * 委托列表（`TdOrdersQuery`）与成交列表（`TdTradesQuery`）共用本文件：参数校验、
- * 在线集合求交、游标编解码与 18:00 时间锚如果各写一份，两份会随契约修订漂移，
- * 让前端在委托与成交上看到不一致的分页/排序语义（禁 OFFSET、游标绑定作用域）。
+ * 共用范围：委托列表（`TdOrdersQuery`）、成交列表（`TdTradesQuery`）、持仓列表
+ * （`TdPositionsQuery`）、资金列表（`TdTradingAccountsQuery`）与转账流水列表
+ * （`TdTransfersQuery`）共用本文件：参数校验、游标编解码、18:00 时间锚、响应信封与
+ * 「空列表仍探测库可用性」如果各写一份，会随契约修订漂移，让前端在不同列表上看到
+ * 不一致的分页/排序语义（禁 OFFSET、游标绑定作用域）。
+ *
+ * 账户范围口径因端点而异：**在线集合求交**（`td_scope_accounts`）只属于委托/成交实时
+ * 路径；持仓/资金的实时范围是仪表盘账户范围（`dashboard_account_scope`，由 controller
+ * 决定）；转账流水与**指定 `date` 的历史直查**不与在线集合求交，`accounts` 空 = 全部账户
+ * （含离线 / 已删除账户，契约 rest §2.9.20）。
  *
  * 游标形态（不透明串）：`hex("1|<16 hex 作用域指纹>|<端点自定义坐标文本>")`。
- * 坐标文本由端点自己定义（委托 = 时间锚 + order_id；成交 = 时间锚 + 业务键），
- * 本文件只负责外层编码、作用域校验与坐标文本透传。
+ * 坐标文本由端点自己定义（委托 = 时间锚 + order_id；成交 = 时间锚 + 业务键；
+ * 转账流水 = 时间锚 + account_id + serial_key），本文件只负责外层编码、作用域校验与
+ * 坐标文本透传。
  *
- * 响应信封与「空列表仍探测库可用性」也是委托/成交共用的同一份（契约 rest §2.9.2/§2.9.8）。
+ * 响应信封与「空列表仍探测库可用性」是上述各列表端点共用的同一份（契约 rest
+ * §2.9.2/§2.9.8）。
  */
 
 #include <cstdint>
@@ -36,8 +45,11 @@ inline constexpr int kTdListMaxLimit = 1000;
 /// 已校验的列表请求参数（契约 rest §2.9.2）。
 struct TdListParams {
     int limit = kTdListDefaultLimit;
-    std::string cursor;                 ///< 空 = 首页
-    std::vector<std::string> accounts;  ///< 已去空白/去空项/去重排序；空 = 全部在线
+    std::string cursor;  ///< 空 = 首页
+    /// 已去空白/去空项/去重排序；空 = 端点缺省语义（契约 rest §2.9.2/§2.9.20）：
+    /// 委托/成交实时 = 在线（Ready）集合；持仓/资金 = 仪表盘账户范围；
+    /// 转账流水与指定 `date` 的历史直查 = 全部账户（含离线 / 已删除）。
+    std::vector<std::string> accounts;
     /// 可选历史交易日 "YYYYMMDD"（契约 rest §2.9.2）；`nullopt` = 缺省（当前交易日 /
     /// 各账户锚点日），给定时进入历史直查模式（不与在线集合求交、可查已删除账户）。
     std::optional<std::string> date;
@@ -63,12 +75,18 @@ std::optional<TdListParams> td_parse_list_params(
 
 /// `accounts` 逗号参数解码（契约 rest §2.9.2）：每项去首尾空白、空项跳过、排序去重。
 ///
-/// 唯一实现：委托/成交列表（`td_parse_list_params`）与**不分页**的资金端点共用同一份
-/// 解码口径——两处各写一份会在「空串等价缺省 / 重复忽略 / 归一化顺序」上漂移。
-/// 该解码本身不会失败（未知账户由 `td_scope_accounts` 求交时忽略）。
+/// 唯一实现：委托/成交/持仓/转账流水列表（`td_parse_list_params`）与**不分页**的资金
+/// 端点共用同一份解码口径——各处各写一份会在「空串等价缺省 / 重复忽略 / 归一化顺序」
+/// 上漂移。解码本身只做归一化、不做账户范围求交（转账流水与历史直查直接把它当过滤
+/// 集合用）；委托/成交实时路径的未知账户由 `td_scope_accounts` 求交时忽略。
 std::vector<std::string> td_parse_accounts(std::string_view text);
 
 /// 账户范围 = 请求过滤 ∩ 在线集合（排序去重；请求为空 = 全部在线；未知账户忽略）。
+///
+/// 适用端点：委托/成交的实时路径（入参 `online_accounts` = 在线 Ready 集合）与持仓/资金
+/// 的实时路径（入参为仪表盘账户范围，由 controller 传入）。**转账流水与指定 `date` 的
+/// 历史直查不调用本函数**——它们不与任何集合求交，`accounts` 空 = 全部账户（契约 rest
+/// §2.9.20）。
 std::vector<std::string> td_scope_accounts(const std::vector<std::string>& requested,
                                            const std::vector<std::string>& online_accounts);
 
@@ -107,7 +125,7 @@ int32_t td_time_anchor(int32_t time);
 std::string td_time_anchor_sql(std::string_view alias);
 
 /// 列表响应信封（契约 rest §2.9.2）：`available/trading_day/online_accounts/items/next_cursor`。
-/// 委托与成交共用同一形状，唯一真相源是契约 §2.9.2。
+/// 委托/成交/持仓/资金/转账流水共用同一形状，唯一真相源是契约 §2.9.2。
 nlohmann::json td_list_envelope(const std::optional<std::string>& trading_day,
                                 const std::vector<std::string>& online_accounts);
 

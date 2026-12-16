@@ -357,6 +357,16 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
             spi.OnRspQryTradingAccount(ptr, rsp_info_ptr, callback.request_id, callback.is_last);
             return;
         }
+        case FakeCallbackKind::kRspQryTransferSerial: {
+            CThostFtdcTransferSerialField field{};
+            CThostFtdcTransferSerialField* ptr = nullptr;
+            if (callback.transfer_serial.has_value()) {
+                field = *callback.transfer_serial;
+                ptr = &field;
+            }
+            spi.OnRspQryTransferSerial(ptr, rsp_info_ptr, callback.request_id, callback.is_last);
+            return;
+        }
         case FakeCallbackKind::kRspQrySettlementInfo: {
             CThostFtdcSettlementInfoField field{};
             CThostFtdcSettlementInfoField* ptr = nullptr;

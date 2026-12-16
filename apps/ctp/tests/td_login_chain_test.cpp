@@ -72,7 +72,7 @@ TEST_F(TdLoginChainTest, HappyPathDrivenByBackendPumpReachesReady) {
     EXPECT_EQ(session_->state_machine().status().progress_current, 10);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
@@ -130,7 +130,7 @@ TEST_F(TdLoginChainTest, ConnectEventWithoutAuthCodeGoesDirectlyToLoginAndReache
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     EXPECT_TRUE(backend().authenticate_requests.empty())
         << "empty auth_code must skip authentication and call req_login directly";
@@ -337,7 +337,7 @@ TEST_F(TdLoginChainTest, TradingAccountRejectedDegradesAndStillReachesReady) {
         << "the settlement query must still run after fund degradation";
     ASSERT_EQ(notifications_.size(), 1u) << "degradation must not raise a failure notification";
     EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -398,7 +398,7 @@ TEST_F(TdLoginChainTest, SettlementInfoRejectedIsNonFatalWarnAndReachesReady) {
     EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message, "结算单查询失败，不影响登录");
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -520,7 +520,7 @@ TEST_F(TdLoginChainTest, SettlementConfirmTimeoutTwiceContinuesUnconfirmedToRead
     EXPECT_TRUE(session_->state_machine().status().settlement_unconfirmed)
         << "the Ready transition must keep the unconfirmed flag for this session";
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     EXPECT_EQ(backend().settlement_confirm_requests.size(), 2u);
     ASSERT_EQ(backend().instrument_query_requests.size(), 1u);
     ASSERT_EQ(backend().position_query_requests.size(), 1u);
@@ -628,7 +628,7 @@ TEST_F(TdLoginChainTest, TradingAccountQueryTimeoutDegradesAndReachesReady) {
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
     ASSERT_EQ(notifications_.size(), 1u) << "fund query timeout degradation is silent";
     EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_INFO);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -657,7 +657,7 @@ TEST_F(TdLoginChainTest, SettlementQueryTimeoutIsNonFatalWarnAndReachesReady) {
     EXPECT_EQ(notifications_[1].level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_[1].popup);
     EXPECT_EQ(notifications_[1].message, "结算单查询失败，不影响登录");
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -890,7 +890,7 @@ TEST_F(TdLoginChainTest, DisconnectDuringInstrumentQueryThenReconnectReachesRead
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     // 首次链：认证/登录/确认/合约查询（断线于合约响应）；重连链：直接登录 → 确认 → 查询链。
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
@@ -930,7 +930,7 @@ TEST_F(TdLoginChainTest, SingleStepOverrideDelaysOnlyLoginWhileOthersUseDefaultH
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
@@ -979,7 +979,7 @@ TEST_F(TdLoginChainTest, FlowScriptDrivesFullHappyPathWithDefaultsForUnlistedSte
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);

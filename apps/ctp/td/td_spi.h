@@ -79,6 +79,10 @@ public:
                                 CThostFtdcRspInfoField* pRspInfo,
                                 int nRequestID,
                                 bool bIsLast) override;
+    void OnRspQryTransferSerial(CThostFtdcTransferSerialField* pTransferSerial,
+                                CThostFtdcRspInfoField* pRspInfo,
+                                int nRequestID,
+                                bool bIsLast) override;
     void OnRspQryInstrument(CThostFtdcInstrumentField* pInstrument,
                             CThostFtdcRspInfoField* pRspInfo,
                             int nRequestID,

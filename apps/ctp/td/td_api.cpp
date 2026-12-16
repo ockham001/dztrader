@@ -510,6 +510,10 @@ void TdApi::process_event(Event& event) {
             dispatch<OnRspQryTradingAccountField>(event,
                                                   &AccountSession::on_rsp_qry_trading_account);
             return;
+        case EventType::OnRspQryTransferSerial:
+            dispatch<OnRspQryTransferSerialField>(event,
+                                                  &AccountSession::on_rsp_qry_transfer_serial);
+            return;
         case EventType::OnRspQryInvestorPosition:
             dispatch<OnRspQryInvestorPositionField>(event,
                                                     &AccountSession::on_rsp_qry_investor_position);

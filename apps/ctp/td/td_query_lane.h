@@ -9,14 +9,17 @@
 
 namespace dztrader::ctp {
 
-/// 运行期按需查询种类（ADR 0055）。当前只有资金刷新；新增种类时在此追加并**同步**
-/// `kQueryKindCount`（越界下标会防御性归 0，不会编译失败，故须人工同步）。
+/// 运行期按需查询种类（ADR 0055 / #933）。当前两种：资金刷新（0）与转账流水（1），
+/// `take_ready` 按枚举序取第一个可发种类（资金刷新先于转账流水）。新增种类时在此追加并
+/// **同步** `kQueryKindCount`（越界下标会防御性归 0，不会编译失败，故须人工同步）。
 enum class QueryKind : uint8_t {
     TradingAccount = 0,  ///< 资金快照（ReqQryTradingAccount）
+    TransferSerial = 1,  ///< 转账流水（ReqQryTransferSerial，#933）
 };
 
 /// QueryKind 的个数（数组维度）。
-constexpr std::size_t kQueryKindCount = 1;
+constexpr std::size_t kQueryKindCount = 2;
+static_assert(kQueryKindCount == 2, "QueryKind count must match enum values");
 
 /// 把 QueryKind 转成数组下标（越界返回 0，仅供日志/防御；合法值恒在范围内）。
 [[nodiscard]] constexpr std::size_t query_kind_index(QueryKind kind) noexcept {

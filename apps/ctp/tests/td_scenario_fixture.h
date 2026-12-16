@@ -207,6 +207,22 @@ protected:
         return pump_until([this] { return session_->is_ready(); });
     }
 
+    /// #933：账户进入 Ready 会置脏转账流水首查并排定 lane 唤醒定时器（无轮询）。
+    /// 登录链看门狗（10s / 60s / 5min）在 Ready 时必须全部撤掉：`pending_count() == 1`
+    /// 证明队列里只余这一个 lane 唤醒、无残留看门狗；其下次超时必 <= QueryPacer 默认
+    /// 最小发送间隔 1100ms（0 延迟或等 pacer 间隔）。
+    void expect_ready_transfer_serial_wake_armed() {
+        EXPECT_FALSE(timer_queue_.empty())
+            << "Ready flip must arm the transfer serial first-query wake";
+        EXPECT_EQ(timer_queue_.pending_count(), 1u)
+            << "only the transfer serial lane wake may remain after Ready "
+               "(all login-chain watchdogs must be cleared)";
+        if (!timer_queue_.empty()) {
+            EXPECT_LE(timer_queue_.next_timeout(), std::chrono::milliseconds(1100))
+                << "only the transfer serial lane wake may remain after Ready";
+        }
+    }
+
     // === 持久化 / 断言 ===
 
     /// 等两个 persist 队列都排空且末批已提交（确定性同步点，不用 sleep）。

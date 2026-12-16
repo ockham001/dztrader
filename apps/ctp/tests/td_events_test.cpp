@@ -86,6 +86,8 @@ TEST(TdEventsTest, EventTypeValues) {
     EXPECT_EQ(static_cast<int>(EventType::OnRtnFromFutureToBankByFuture), 124);
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnBankToFutureByFuture), 125);
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnFutureToBankByFuture), 126);
+    // #933 转账流水查询响应：127 追加，不改旧号。
+    EXPECT_EQ(static_cast<int>(EventType::OnRspQryTransferSerial), 127);
 }
 
 TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
@@ -178,6 +180,8 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
     expect_freed_exactly_once<OnRspQryTradingAccountField>(EventType::OnRspQryTradingAccount);
     expect_freed_exactly_once<OnRspQryInvestorPositionField>(EventType::OnRspQryInvestorPosition);
     expect_freed_exactly_once<OnRspQryOrderField>(EventType::OnRspQryOrder);
+    // #933 新事件类型：delete_data 必须恰好释放一次。
+    expect_freed_exactly_once<OnRspQryTransferSerialField>(EventType::OnRspQryTransferSerial);
     expect_freed_exactly_once<OnRtnOrderField>(EventType::OnRtnOrder);
     expect_freed_exactly_once<OnRtnTradeField>(EventType::OnRtnTrade);
     expect_freed_exactly_once<OnRspOrderInsertField>(EventType::OnRspOrderInsert);

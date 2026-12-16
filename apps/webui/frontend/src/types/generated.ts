@@ -647,6 +647,45 @@ export interface TdTradeDegradedResponse {
     reason: TdDegradedReason
 }
 
+// 转账流水行（#933，契约 rest §2.9.20；GET /api/td/transfers 的 items 元素；业务键 = account_id|date|serial_key，serial_key 不对外返回）
+export interface TdTransferSerialRow {
+    /** 账户 ID */
+    account_id: string
+    /** 交易日 YYYYMMDD */
+    date: string
+    /** 转账时间：距午夜秒数 0–86399；缺失/非法为 -1（前端显示 —） */
+    time: number
+    /** 方向：in=入金，out=出金，其余为 unknown（未知值前端显示「未知」） */
+    direction: string
+    /** 转账金额（double 全精度） */
+    amount: number
+    /** 状态：valid=有效，reversed=已冲正，unconfirmed=未确认，其余为 unknown（未知值前端显示「未知」） */
+    status: string
+    /** CTP TransferSerialField 原始扩展字段（27 键，含 bank_account/plate_serial/bank_serial/future_serial/error_msg 等；服务端已剔除任何密码键；非法 JSON/非对象时为空对象） */
+    ext: Record<string, unknown>
+}
+
+// GET /api/td/transfers 可用响应信封（#933，契约 rest §2.9.20；与委托/成交同形，不读行情库故无 market_reason）
+export interface TdTransferListResponse {
+    /** true = 交易库可读 */
+    available: boolean
+    /** 当前交易日 YYYYMMDD；无在线账户时 null */
+    trading_day: string | null
+    /** 在线（Ready）账户集合；顺序不承诺 */
+    online_accounts: string[]
+    /** 转账流水行；空数组 = 无数据（不是错误） */
+    items: TdTransferSerialRow[]
+    /** 下一页游标；null = 没有更多 */
+    next_cursor: string | null
+}
+
+// GET /api/td/transfers 降级响应（200 + available=false，契约 rest §2.9.20/§2.9.8；只有 available 与 reason）
+export interface TdTransferDegradedResponse {
+    /** false = 降级（响应只有 available 与 reason） */
+    available: boolean
+    reason: TdDegradedReason
+}
+
 // 持仓行（契约 rest §2.9.4；WS td_position_info 与 REST items 同一 schema；业务键 = account_id|instrument_id|direction；**没有 sort_key**，列表顺序 = 服务端 (account_id, instrument_id, direction) 升序）
 export interface TdPositionRow {
     /** 账户 ID */

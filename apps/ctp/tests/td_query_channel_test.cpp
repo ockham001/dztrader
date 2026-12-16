@@ -14,11 +14,14 @@
 
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include <dztrader/platform/td_account_ops.h>
 
 #include "td_scenario_fixture.h"
 
@@ -36,6 +39,7 @@ using test::FakeRequestKind;
 using test::FakeSettlementFragmentSeed;
 using test::FakeStep;
 using test::FakeTradingAccountSeed;
+using test::FakeTransferSerialSeed;
 using test::TdScenarioFixture;
 
 /// 合约 payload 种子（字段缺省值由 FakeCtpBackend 补齐）。
@@ -86,6 +90,25 @@ FakeSettlementFragmentSeed settlement_fragment_seed(int sequence_no, std::string
     return seed;
 }
 
+/// 转账流水 payload 种子（#933；一行 = 一次 OnRspQryTransferSerial 回调）。
+FakeTransferSerialSeed serial_seed(int plate_serial,
+                                   const char* trade_code,
+                                   const char* bank_serial,
+                                   int future_serial,
+                                   double amount,
+                                   const char* trade_time = "09:30:00",
+                                   char availability_flag = '1') {
+    FakeTransferSerialSeed seed;
+    seed.plate_serial = plate_serial;
+    seed.trade_code = trade_code;
+    seed.bank_serial = bank_serial;
+    seed.future_serial = future_serial;
+    seed.trade_amount = amount;
+    seed.trade_time = trade_time;
+    seed.availability_flag = availability_flag;
+    return seed;
+}
+
 /// CTP 错误响应结构（ASCII 正文：CTP ErrorMsg 按 GBK 解码，非 ASCII 字面量会让期望值
 /// 依赖平台字节；编码转换本身由 libs/core 的 encoding_test 覆盖）。
 CThostFtdcRspInfoField rsp_error_info(int error_id, const char* message) {
@@ -127,6 +150,69 @@ protected:
         callback.is_last = true;
         callback.rsp_info = rsp_error_info(error_id, message);
         return callback;
+    }
+
+    /// 生产登录链到 Ready（经真实回调推进；Ready 翻转会武装转账流水首查 wake）。
+    void login_to_ready_production() {
+        begin_login_from_connected();
+        ASSERT_TRUE(pump_to_ready()) << "expected production login chain to reach Ready";
+        ASSERT_EQ(session_->state(), TdState::Ready);
+    }
+
+    /// 经生产入口发一笔入金请求并注入成功 RSP（ErrorID=0 路径：只置脏转账流水，不置脏资金）。
+    void send_transfer_rsp_success(int32_t platform_request_id, double amount = 1000.0) {
+        platform::DzTransferReq req;
+        req.account_id = "acc1";
+        req.trade_code = "202001";
+        req.bank_id = "1";
+        req.bank_account = "6222020200112233";
+        req.bank_password = "bank-secret";
+        req.future_password = "future-secret";
+        req.currency_id = "CNY";
+        req.trade_amount = amount;
+        req.cust_type = 0;
+        req.request_id = platform_request_id;
+        ASSERT_TRUE(session_->request_transfer(req).empty());
+        ASSERT_FALSE(backend().from_bank_to_future_requests.empty());
+        const auto& sent = backend().from_bank_to_future_requests.back();
+        FakeCallback cb;
+        cb.kind = FakeCallbackKind::kRspFromBankToFuture;
+        cb.request_id = sent.request_id;
+        cb.is_last = true;
+        cb.req_transfer = sent.field;
+        backend().inject_callback(cb, milliseconds(0));
+    }
+
+    /// 已发往假 CTP 后端的在途出入金登记（平台 request_id + CTP nRequestID + 请求字段）。
+    struct SentTransfer {
+        int32_t platform_request_id = 0;
+        int ctp_request_id = 0;
+        CThostFtdcReqTransferField field{};
+    };
+
+    /// 经生产入口登记一笔在途出入金（不注入回调；由用例注入失败 RSP / OnErrRtn）。
+    SentTransfer send_transfer_in_flight(int32_t platform_request_id,
+                                         const char* trade_code,
+                                         double amount) {
+        platform::DzTransferReq req;
+        req.account_id = "acc1";
+        req.trade_code = trade_code;
+        req.bank_id = "1";
+        req.bank_account = "6222020200112233";
+        req.bank_password = "bank-secret";
+        req.future_password = "future-secret";
+        req.currency_id = "CNY";
+        req.trade_amount = amount;
+        req.cust_type = 0;
+        req.request_id = platform_request_id;
+        EXPECT_TRUE(session_->request_transfer(req).empty());
+        const auto& requests = std::string(trade_code) == "202002"
+                                   ? backend().from_future_to_bank_requests
+                                   : backend().from_bank_to_future_requests;
+        if (requests.empty()) {
+            return {};
+        }
+        return SentTransfer{platform_request_id, requests.back().request_id, requests.back().field};
     }
 };
 
@@ -1010,7 +1096,7 @@ TEST_F(TdQueryChannelTest, SettlementQueryWatchdogTimeoutAndLateResponseIgnored)
     EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     EXPECT_EQ(backend().pending_callback_count(), 1u);
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
@@ -1048,7 +1134,7 @@ TEST_F(TdQueryChannelTest, SettlementQueryWatchdogTimeoutNotifiesWarnAndReadies)
     EXPECT_EQ(notifications_[0].level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_[0].popup);
     EXPECT_EQ(notifications_[0].message, "结算单查询失败，不影响登录");
-    EXPECT_TRUE(timer_queue_.empty()) << "the watchdog callback must clear its own timer id";
+    expect_ready_transfer_serial_wake_armed();
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
@@ -1118,6 +1204,508 @@ TEST_F(TdQueryChannelTest, TradingAccountQueryWatchdogTimeoutDegradesToSettlemen
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     EXPECT_EQ(scalar_text("SELECT content FROM settlement_statements WHERE account_id='acc1'"),
               "settlement\n");
+}
+
+// ============================================================================
+// 6. 转账流水查询通道（#933）
+// ============================================================================
+
+TEST_F(TdQueryChannelTest, ReadyFirstQuerySendsTransferSerialOnceAndEmptyResultSucceeds) {
+    backend().transfer_serials.clear();  // 空种子 = 空结果成功
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+    EXPECT_TRUE(backend().transfer_serial_query_requests.empty())
+        << "Ready flip only marks dirty and arms the lane wake";
+    ASSERT_FALSE(timer_queue_.empty()) << "Ready flip must arm the transfer serial lane wake";
+
+    // 经真 TimerQueue::tick 触发 Ready 首查（生产由主循环 tick 驱动）。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    const auto& req = backend().transfer_serial_query_requests[0];
+    EXPECT_STREQ(req.field.AccountID, "acc1");
+    EXPECT_STREQ(req.field.BrokerID, "")
+        << "broker_id_ is only assigned by open(); TestHarness never opens";
+    EXPECT_STREQ(req.field.BankID, "") << "no bank filter";
+    EXPECT_STREQ(req.field.CurrencyID, "") << "no currency filter";
+    EXPECT_EQ(req.clock_ms, 7700);
+    ASSERT_EQ(backend().pending_callback_count(), 1u)
+        << "empty seed yields one null+is_last callback";
+
+    // 空结果成功：不写行、不通知、状态仍 Ready。
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+    EXPECT_EQ(backend().pending_callback_count(), 0u);
+
+    // 不轮询：推进时钟并 tick 不再额外查询。
+    advance_clock(30000);
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u)
+        << "transfer serial query must not poll periodically";
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialFragmentsUpsertRowsAndRequeryUpdatesStatus) {
+    backend().transfer_serials = {serial_seed(11, "202001", "BS11", 101, 1000.0, "09:30:00", '1'),
+                                  serial_seed(12, "202002", "BS12", 102, 2000.5, "09:30:00", '1')};
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_EQ(backend().pending_callback_count(), 2u) << "one callback per seeded row";
+
+    // 第 1 片（非末片）：该行已入队落库，但通道不提前收口（第二片仍挂起）。
+    ASSERT_TRUE(pump_one());
+    EXPECT_EQ(backend().pending_callback_count(), 1u);
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+
+    // 第 2 片（is_last）：收口，两行齐。
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 2);
+    EXPECT_EQ(scalar_text("SELECT account_id FROM transfer_serials ORDER BY serial_key LIMIT 1"),
+              "acc1");
+    EXPECT_EQ(scalar_text("SELECT date FROM transfer_serials ORDER BY serial_key LIMIT 1"),
+              "20261009");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"
+                         " WHERE serial_key='202001|11|BS11|101'"),
+              9 * 3600 + 30 * 60);
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "in");
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"
+                          " WHERE serial_key='202002|12|BS12|102'"),
+              "out");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"
+                                   " WHERE serial_key='202001|11|BS11|101'"),
+                     1000.0);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "valid");
+    EXPECT_EQ(scalar_text("SELECT gateway FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "dztd_test");
+    const nlohmann::json ext = nlohmann::json::parse(
+        scalar_text("SELECT ext FROM transfer_serials WHERE serial_key='202001|11|BS11|101'"));
+    EXPECT_EQ(ext.at("plate_serial").get<int>(), 11);
+    EXPECT_EQ(ext.at("bank_serial").get<std::string>(), "BS11");
+    EXPECT_EQ(ext.at("availability_flag").get<std::string>(), "1");
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+
+    // 冲正/状态变化：改种子（AvailabilityFlag='2'、金额与时间变化），经本端出入金成功 RSP 置脏。
+    backend().transfer_serials[0].availability_flag = '2';
+    backend().transfer_serials[0].trade_amount = 1500.0;
+    backend().transfer_serials[0].trade_time = "09:31:00";
+    send_transfer_rsp_success(1);
+    ASSERT_TRUE(pump_one());  // OnRsp success -> mark TransferSerial dirty
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u)
+        << "dirty is scheduled on the lane wake, not sent inline";
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 8800);
+    ASSERT_EQ(backend().pending_callback_count(), 2u);
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 2)
+        << "re-query must upsert, not append";
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "reversed");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"
+                                   " WHERE serial_key='202001|11|BS11|101'"),
+                     1500.0);
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"
+                         " WHERE serial_key='202001|11|BS11|101'"),
+              9 * 3600 + 31 * 60);
+    const nlohmann::json ext2 = nlohmann::json::parse(
+        scalar_text("SELECT ext FROM transfer_serials WHERE serial_key='202001|11|BS11|101'"));
+    EXPECT_EQ(ext2.at("availability_flag").get<std::string>(), "2");
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, TransferEventsCoalesceDirtyAndDuplicateOrLateEventsDoNotRequery) {
+    backend().transfer_serials.clear();
+    login_to_ready_production();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());  // 空结果收口
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+
+    // 同窗口两个已接受 RSP 事件：合并为一次转账流水查询（不逐事件发）。
+    send_transfer_rsp_success(1, 100.0);
+    send_transfer_rsp_success(2, 200.0);
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u)
+        << "two events before the lane wake must coalesce";
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    EXPECT_EQ(backend().transfer_serial_query_requests[1].clock_ms, 8800);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+
+    // 在途期间再来一个已接受事件：只置脏不并发发送；响应收口后补一笔。
+    send_transfer_rsp_success(3, 300.0);
+    ASSERT_TRUE(pump_one());  // RSP -> dirty while in-flight
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "in-flight transfer serial query must block a second send";
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    ASSERT_TRUE(pump_one());  // 转账流水响应收口
+    ASSERT_FALSE(timer_queue_.empty()) << "pending dirty must arm the follow-up wake";
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 3u);
+    ASSERT_TRUE(pump_one());  // 补查响应收口
+    flush_persist();
+
+    // 迟到/未匹配 RSP（request_id 不在在途表）不置脏、不触发查询。
+    FakeCallback late_rsp;
+    late_rsp.kind = FakeCallbackKind::kRspFromBankToFuture;
+    late_rsp.request_id = 99999;
+    late_rsp.is_last = true;
+    late_rsp.req_transfer = CThostFtdcReqTransferField{};
+    std::strcpy(late_rsp.req_transfer->TradeCode, "202001");
+    backend().inject_callback(late_rsp, milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 3u)
+        << "unmatched/late RSP must not mark dirty";
+
+    // 重复 RTN（同业务键第二次）：第一次接受置脏，第二次去重丢弃；各自只触发一次补查。
+    CThostFtdcRspTransferField rtn{};
+    std::strcpy(rtn.TradeCode, "202001");
+    std::strcpy(rtn.BankID, "1");
+    std::strcpy(rtn.BankAccount, "6222020200112233");
+    std::strcpy(rtn.AccountID, "acc1");
+    std::strcpy(rtn.CurrencyID, "CNY");
+    rtn.CustType = THOST_FTDC_CT_Person;
+    rtn.TradeAmount = 1000.0;
+    rtn.RequestID = 0;
+    rtn.ErrorID = 0;
+    rtn.TransferStatus = '\0';
+    std::strcpy(rtn.TradeTime, "09:30:00");
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    const std::size_t serial_before = backend().transfer_serial_query_requests.size();
+    backend().inject_rtn_from_bank_to_future(rtn, milliseconds(0));
+    backend().inject_rtn_from_bank_to_future(rtn, milliseconds(0));
+    ASSERT_TRUE(pump_one());  // RTN #1 接受：置脏资金刷新 + 转账流水
+    ASSERT_TRUE(pump_one());  // RTN #2 去重丢弃
+    // 资金刷新（枚举序 0）先发，响应收口后再发转账流水（枚举序 1）。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1);
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), serial_before);
+    ASSERT_TRUE(pump_one());  // 资金响应收口
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), serial_before + 1);
+    ASSERT_TRUE(pump_one());  // 转账流水响应收口
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().trading_account_query_requests.size(), account_before + 1)
+        << "duplicate RTN must not cause a second fund refresh";
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_before + 1)
+        << "duplicate RTN must not cause a second transfer serial query";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialFailureBackoffExhaustsAndNotifiesRateLimited) {
+    // 两轮耗尽共 8 次发送失败（每轮 4 次：初始 + 3 次重试）。
+    backend().transfer_serial_query_return_codes = {-2, -2, -2, -2, -2, -2, -2, -2};
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+
+    // 第 n 次失败退避 = min_gap * 2^(n-1)：1100 / 2200 / 4400ms；第 4 次失败耗尽预算。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+    const std::vector<int64_t> backoffs{1100, 2200, 4400};
+    for (std::size_t i = 0; i < backoffs.size(); ++i) {
+        advance_clock(backoffs[i]);
+        session_->pump_query_lane();
+        ASSERT_EQ(backend().transfer_serial_query_requests.size(), i + 2)
+            << "attempt " << (i + 2) << " must be sent after backoff";
+        if (i < backoffs.size() - 1) {
+            EXPECT_EQ(notifications_.size(), notify_baseline);
+        }
+    }
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 4u);
+    ASSERT_EQ(notifications_.size(), notify_baseline + 1);
+    const auto& note = notifications_.back();
+    EXPECT_EQ(note.level, DZ_NOTIFY_ERROR);
+    EXPECT_FALSE(note.popup);
+    EXPECT_EQ(note.message,
+              "转账流水查询失败：柜台查询连续失败，本轮查询暂停；下一笔出入金事件会再次触发，"
+              "持续失败请检查柜台连接。");
+    EXPECT_EQ(session_->state(), TdState::Ready) << "exhaustion must not change account state";
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+
+    // 耗尽后不再自动重查。
+    advance_clock(10000);
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 4u)
+        << "exhausted budget must stop automatic retries";
+
+    // 下一笔出入金事件重新置脏（重新武装）：再次 4 次失败耗尽，5 分钟限频窗口内不重复通知。
+    send_transfer_rsp_success(9, 500.0);
+    ASSERT_TRUE(pump_one());
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 5u);
+    for (const int64_t backoff : backoffs) {
+        advance_clock(backoff);
+        session_->pump_query_lane();
+    }
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 8u);
+    EXPECT_EQ(notifications_.size(), notify_baseline + 1)
+        << "second exhaustion inside the 300s window must be rate limited";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialQueryTimeoutEntersBackoffAndRetries) {
+    backend().push_step(FakeRequestKind::kQryTransferSerial, FakeStep::timeout());
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_EQ(backend().pending_callback_count(), 0u) << "timeout step yields no response";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+
+    // 响应丢失 -> 10s 超时收口（测试注入同一收口逻辑，不 sleep）：进入退避，不改状态。
+    session_->expire_transfer_serial_query_timeout_for_test();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+
+    advance_clock(1100);
+    session_->pump_query_lane();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "timeout must not stop the transfer serial query channel";
+    const auto& requests = backend().transfer_serial_query_requests;
+    EXPECT_EQ(requests[1].clock_ms, 8800);
+    EXPECT_GE(requests[1].clock_ms - requests[0].clock_ms, 1100);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialBusinessErrorBacksOffThenRetries) {
+    backend().push_step(FakeRequestKind::kQryTransferSerial,
+                        FakeStep::reject(41, "serial query rejected"));
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    // 业务错误（OnRspQryTransferSerial 携带 ErrorID != 0）：不写行、进入退避、不改状态。
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+
+    advance_clock(1100);
+    session_->pump_query_lane();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+}
+
+TEST_F(TdQueryChannelTest, OnRspErrorRoutesRuntimeTransferSerialToBackoff) {
+    backend().push_step(FakeRequestKind::kQryTransferSerial,
+                        FakeStep::rsp_error(31, "serial query rejected"));
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    // OnRspError 按在途 request_id 路由到 TransferSerial：释放通道、进入退避、不改状态。
+    ASSERT_TRUE(pump_one());
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+
+    advance_clock(1100);
+    session_->pump_query_lane();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "OnRspError must have released the in-flight transfer serial query";
+    const auto& requests = backend().transfer_serial_query_requests;
+    EXPECT_EQ(requests[1].clock_ms, 9900);
+    EXPECT_GE(requests[1].clock_ms - requests[0].clock_ms, 1100);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_EQ(notifications_.size(), notify_baseline);
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialAndFundRefreshShareChannelInEnumOrder) {
+    backend().transfer_serials.clear();
+    login_to_ready_production();
+    // Ready 首查已置脏转账流水；再置脏运行期资金刷新 → 两种同时待查。
+    ASSERT_TRUE(session_->request_fund_refresh());
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    timer_queue_.tick();
+    // 枚举序：TradingAccount(0) 先于 TransferSerial(1)，且同一时刻只发 1 笔。
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u);
+    EXPECT_EQ(backend().trading_account_query_requests.back().clock_ms, 7700);
+    EXPECT_TRUE(backend().transfer_serial_query_requests.empty())
+        << "an in-flight fund query must block the transfer serial send";
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+
+    // 资金响应收口 -> lane 唤醒 -> 才发转账流水查询。
+    ASSERT_TRUE(pump_one());
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_EQ(backend().transfer_serial_query_requests[0].clock_ms, 8800);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, TransferFailureRspAndErrRtnEventsTriggerCoalescedRequery) {
+    backend().transfer_serials.clear();
+    login_to_ready_production();
+    // 先让 Ready 首查的转账流水空结果收口。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 0);
+    ASSERT_EQ(backend().pending_callback_count(), 0u);
+
+    // 1) 失败 RSP（ErrorID != 0，命中在途 nRequestID）：失败结果被接受后置脏资金刷新 +
+    //    转账流水（枚举序：资金刷新先发、转账流水后发），不内联发查询。
+    const std::size_t notify_after_ready = notifications_.size();
+    const SentTransfer deposit = send_transfer_in_flight(1, "202001", 1000.0);
+    ASSERT_GT(deposit.ctp_request_id, 0);
+    FakeCallback rsp_failure;
+    rsp_failure.kind = FakeCallbackKind::kRspFromBankToFuture;
+    rsp_failure.request_id = deposit.ctp_request_id;
+    rsp_failure.is_last = true;
+    rsp_failure.req_transfer = deposit.field;
+    rsp_failure.rsp_info = rsp_error_info(51, "transfer rejected");
+    backend().inject_callback(rsp_failure, milliseconds(0));
+    ASSERT_TRUE(pump_one());  // OnRsp 失败结果被接受
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u)
+        << "failure RSP must only mark dirty, not send inline";
+    EXPECT_EQ(notifications_.size(), notify_after_ready + 1u)
+        << "failure RSP emits one popup=false error notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u)
+        << "enum order: fund refresh (0) goes before transfer serial (1)";
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());  // 资金查询收口
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "failure RSP acceptance must trigger a transfer serial re-query";
+    ASSERT_TRUE(pump_one());  // 转账流水空结果收口
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    flush_persist();
+
+    // 2) OnErrRtn（异步错误回报，回显请求字段命中在途）：同样置脏资金刷新 + 转账流水。
+    const SentTransfer err_deposit = send_transfer_in_flight(2, "202001", 500.0);
+    ASSERT_GT(err_deposit.ctp_request_id, 0);
+    backend().inject_err_rtn_bank_to_future(err_deposit.field,
+                                            rsp_error_info(52, "err rtn rejected"));
+    ASSERT_TRUE(pump_one());  // OnErrRtn 被接受
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u)
+        << "error RTN must only mark dirty, not send inline";
+    EXPECT_EQ(notifications_.size(), notify_after_ready + 2u)
+        << "error RTN emits one popup=false error notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    const std::size_t account_before_err = backend().trading_account_query_requests.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before_err + 1u);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 2u);
+    ASSERT_TRUE(pump_one());  // 资金查询收口
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 3u)
+        << "error RTN acceptance must trigger a transfer serial re-query";
+    ASSERT_TRUE(pump_one());  // 转账流水空结果收口
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    flush_persist();
+}
+
+TEST_F(TdQueryChannelTest, TransferSerialInvalidRowsAreSkippedWhileQuerySucceeds) {
+    backend().transfer_serials = {serial_seed(21, "202001", "BS21", 121, 1000.0, "09:30:00", '1'),
+                                  serial_seed(22, "202001", "BS22", 122, 200.0, "09:31:00", '1'),
+                                  serial_seed(23, "202002", "BS23", 123, 300.0, "09:32:00", '2')};
+    // 第 2 行坏日期（TradingDay / TradeDate 均空）→ to_transfer_serial_record 返回 nullopt。
+    backend().transfer_serials[1].trading_day.clear();
+    backend().transfer_serials[1].trade_date.clear();
+    // 第 3 行非有限金额（NaN）→ nullopt。
+    backend().transfer_serials[2].trade_amount = std::numeric_limits<double>::quiet_NaN();
+
+    login_to_ready_production();
+    const std::size_t notify_baseline = notifications_.size();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_EQ(backend().pending_callback_count(), 3u) << "one callback per seeded row";
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+
+    // 仅有效行落库（坏日期 / 非有限金额行跳过），查询整体成功、无通知、无失败态。
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_EQ(scalar_text("SELECT serial_key FROM transfer_serials"), "202001|21|BS21|121");
+    EXPECT_EQ(scalar_text("SELECT account_id FROM transfer_serials"), "acc1");
+    EXPECT_EQ(scalar_text("SELECT date FROM transfer_serials"), "20261009");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"), 9 * 3600 + 30 * 60);
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"), "in");
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"), 1000.0);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"), "valid");
+    EXPECT_EQ(notifications_.size(), notify_baseline)
+        << "skipping bad rows must not raise any user-visible notification";
+    EXPECT_EQ(session_->state(), TdState::Ready);
+    EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
+    EXPECT_EQ(backend().pending_callback_count(), 0u);
+    EXPECT_TRUE(timer_queue_.empty())
+        << "successful query must not leave retry/backoff timers armed";
+
+    // 跳过坏行不触发重试/退避/重查：推进时钟并再次驱动 lane 仍只有首查这一笔。
+    advance_clock(5000);
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    EXPECT_TRUE(timer_queue_.empty());
 }
 
 }  // namespace

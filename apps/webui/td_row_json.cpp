@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace dztrader::webui {
 
@@ -160,6 +162,45 @@ std::optional<int> shortest_decimals(double value) {
     return decimals;
 }
 
+/// 递归删除对象中任何键名（ASCII 小写化）含 `password` 的键（契约 rest §2.9.20 的
+/// 纵深防御：ext 永不返回密码，嵌套对象/数组同样处理）。
+void strip_password_keys(nlohmann::json& value) {
+    if (value.is_object()) {
+        std::vector<std::string> keys_to_remove;
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            std::string lowered = it.key();
+            for (char& ch : lowered) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (lowered.find("password") != std::string::npos) {
+                keys_to_remove.push_back(it.key());
+            }
+        }
+        for (const auto& key : keys_to_remove) {
+            value.erase(key);
+        }
+        for (auto& [unused_key, child] : value.items()) {
+            (void)unused_key;
+            strip_password_keys(child);
+        }
+    } else if (value.is_array()) {
+        for (auto& child : value) {
+            strip_password_keys(child);
+        }
+    }
+}
+
+/// `ext` 列文本 → 可返回的 JSON 对象（契约 rest §2.9.20）：非法 JSON 或非对象 → `{}`；
+/// 解析后删除任何键名 lower 含 `password` 的键。
+nlohmann::json transfer_ext_json(const std::string& raw) {
+    nlohmann::json parsed = nlohmann::json::parse(raw, /*cb=*/nullptr, /*allow_exceptions=*/false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        return nlohmann::json::object();
+    }
+    strip_password_keys(parsed);
+    return parsed;
+}
+
 }  // namespace
 
 nlohmann::json td_order_row_json(const TdOrderRecord& row, int price_decimals) {
@@ -240,6 +281,16 @@ nlohmann::json td_trading_account_row_json(const TdTradingAccountRecord& row) {
         {"deposit", row.deposit},
         {"withdraw", row.withdraw},
         {"seq", row.seq},
+    };
+}
+
+nlohmann::json td_transfer_serial_row_json(const TdTransferSerialRecord& row) {
+    // 契约 rest §2.9.20 行字段表：只有这 7 个字段；内部列（gateway/serial_key/seq/
+    // 排序键）一律不返回。
+    return {
+        {"account_id", row.account_id},      {"date", row.date},     {"time", row.time},
+        {"direction", row.direction},        {"amount", row.amount}, {"status", row.status},
+        {"ext", transfer_ext_json(row.ext)},
     };
 }
 

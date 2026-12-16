@@ -323,6 +323,7 @@ void AccountSession::enter_ready_for_test(bool position_ok) {
 
 void AccountSession::reset_query_channel() {
     cancel_runtime_query_timeout();
+    cancel_runtime_transfer_serial_query_timeout();
     if (query_lane_timer_id_ != 0) {
         timer_queue_.cancel(query_lane_timer_id_);
         query_lane_timer_id_ = 0;
@@ -333,6 +334,7 @@ void AccountSession::reset_query_channel() {
     instrument_query_request_id_ = 0;
     account_query_request_id_ = 0;
     runtime_account_request_id_ = 0;
+    runtime_transfer_serial_request_id_ = 0;
     // #739: 结算单查询属于同一条查询通道, 复位时一并作废在途 id 与已收分片。
     settlement_query_request_id_ = 0;
     settlement_query_retries_ = 0;
@@ -348,6 +350,16 @@ bool AccountSession::mark_fund_refresh_dirty() {
         return false;
     }
     query_lane_.mark_dirty(QueryKind::TradingAccount);
+    schedule_query_lane_pump();
+    return true;
+}
+
+bool AccountSession::mark_transfer_serials_dirty() {
+    // 与资金刷新同构：仅 Ready 后的事件/首查触发；未就绪阶段不置脏。
+    if (state_machine_.state() != TdState::Ready) {
+        return false;
+    }
+    query_lane_.mark_dirty(QueryKind::TransferSerial);
     schedule_query_lane_pump();
     return true;
 }
@@ -394,7 +406,14 @@ void AccountSession::pump_query_lane() {
         schedule_query_lane_pump();  // 退避/间隔未到：按下次合法时刻唤醒
         return;
     }
-    send_runtime_trading_account(*kind, now);
+    switch (*kind) {
+        case QueryKind::TradingAccount:
+            send_runtime_trading_account(*kind, now);
+            return;
+        case QueryKind::TransferSerial:
+            send_runtime_transfer_serial(*kind, now);
+            return;
+    }
 }
 
 void AccountSession::send_runtime_trading_account(QueryKind kind, QueryPacer::TimePoint now) {
@@ -427,10 +446,49 @@ void AccountSession::send_runtime_trading_account(QueryKind kind, QueryPacer::Ti
         });
 }
 
+void AccountSession::send_runtime_transfer_serial(QueryKind kind, QueryPacer::TimePoint now) {
+    // 不按日期/银行/币种过滤：整账户转账流水（设计 §2）。
+    CThostFtdcQryTransferSerialField qry{};
+    copy_string(qry.BrokerID, broker_id_.c_str(), true);
+    copy_string(qry.AccountID, account_id_.c_str(), true);
+    const int request_id = ++request_id_;
+    int ret = 0;
+    if (api_ != nullptr) {
+        ret = api_->ReqQryTransferSerial(&qry, request_id);
+    } else {
+        ret = -1;
+    }
+    if (ret != 0) {
+        SPDLOG_WARN(
+            "td runtime transfer serial query send failed | account={} request_id={} ret={}",
+            account_id_, request_id, ret);
+        query_lane_.note_send_failure(now, kind);
+        handle_runtime_query_failure(kind);
+        return;
+    }
+    runtime_transfer_serial_request_id_ = request_id;
+    query_lane_.note_sent(now, kind);
+    cancel_runtime_transfer_serial_query_timeout();
+    // 超时兜底（10s）：响应丢失时结束在途并进入退避，不悬挂到下一个事件。
+    constexpr auto kTimeout = std::chrono::seconds(10);
+    const uint64_t gen = generation_;
+    std::weak_ptr<void> weak = alive_token_;
+    runtime_transfer_serial_timeout_timer_id_ =
+        timer_queue_.schedule_after(kTimeout, [this, weak, gen, request_id, kind]() {
+            if (weak.expired() || gen != generation_) return;
+            on_runtime_query_timeout(request_id, kind);
+        });
+}
+
 void AccountSession::expire_runtime_query_timeout_for_test() {
     // 生产路径由 TimerQueue 在 10s 后回调；测试直接注入同一收口逻辑（不 sleep）。
     if (runtime_account_request_id_ == 0) return;
     on_runtime_query_timeout(runtime_account_request_id_, QueryKind::TradingAccount);
+}
+
+void AccountSession::expire_transfer_serial_query_timeout_for_test() {
+    if (runtime_transfer_serial_request_id_ == 0) return;
+    on_runtime_query_timeout(runtime_transfer_serial_request_id_, QueryKind::TransferSerial);
 }
 
 void AccountSession::expire_settlement_confirm_timeout_for_test() {
@@ -463,6 +521,16 @@ void AccountSession::set_trading_account_query_timeout_for_test(std::chrono::sec
 }
 
 void AccountSession::on_runtime_query_timeout(int request_id, QueryKind kind) {
+    if (kind == QueryKind::TransferSerial) {
+        if (runtime_transfer_serial_request_id_ != request_id) return;  // 迟到超时
+        SPDLOG_WARN("td runtime transfer serial query timeout | account={} request_id={}",
+                    account_id_, request_id);
+        cancel_runtime_transfer_serial_query_timeout();
+        runtime_transfer_serial_request_id_ = 0;
+        query_lane_.note_failure(query_now(), kind);
+        handle_runtime_query_failure(kind);
+        return;
+    }
     if (runtime_account_request_id_ != request_id) return;  // 迟到超时（已收口/已复位）
     SPDLOG_WARN("td runtime fund query timeout | account={} request_id={}", account_id_,
                 request_id);
@@ -473,6 +541,19 @@ void AccountSession::on_runtime_query_timeout(int request_id, QueryKind kind) {
 }
 
 void AccountSession::handle_runtime_query_failure(QueryKind kind) {
+    if (kind == QueryKind::TransferSerial) {
+        if (query_lane_.exhausted(kind)) {
+            query_lane_.clear_exhausted(kind);
+            SPDLOG_WARN("td runtime transfer serial query retries exhausted | account={}",
+                        account_id_);
+            // 先排定时器再通知：通知回调异常不得让通道停在「有退避但无唤醒」的半状态。
+            schedule_query_lane_pump();
+            notify_runtime_transfer_serial_failure();
+            return;
+        }
+        schedule_query_lane_pump();
+        return;
+    }
     if (query_lane_.exhausted(kind)) {
         query_lane_.clear_exhausted(kind);
         SPDLOG_WARN("td runtime fund refresh retries exhausted | account={}", account_id_);
@@ -514,6 +595,40 @@ void AccountSession::cancel_runtime_query_timeout() {
     if (runtime_account_timeout_timer_id_ != 0) {
         timer_queue_.cancel(runtime_account_timeout_timer_id_);
         runtime_account_timeout_timer_id_ = 0;
+    }
+}
+
+void AccountSession::notify_runtime_transfer_serial_failure() {
+    const int64_t now_s =
+        std::chrono::duration_cast<std::chrono::seconds>(query_now().time_since_epoch()).count();
+    constexpr int64_t kNotifyWindowS = 300;
+    if (runtime_transfer_serial_failure_notify_last_s_ >= 0 &&
+        now_s - runtime_transfer_serial_failure_notify_last_s_ < kNotifyWindowS) {
+        SPDLOG_DEBUG("td runtime transfer serial notify rate limited | account={}", account_id_);
+        return;
+    }
+    runtime_transfer_serial_failure_notify_last_s_ = now_s;
+    if (!notify_) return;
+    try {
+        notify_(DZ_NOTIFY_ERROR,
+                "转账流水查询失败：柜台查询连续失败，本轮查询暂停；下一笔出入金事件会再次触发，"
+                "持续失败请检查柜台连接。",
+                /*popup=*/false);
+    } catch (const std::exception& e) {
+        // 通知是辅助通道：失败只记日志，不得让主循环 / 定时器回调抛出。
+        SPDLOG_ERROR("td runtime transfer serial failure notify failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td runtime transfer serial failure notify failed | account={} error=\"unknown\"",
+            account_id_);
+    }
+}
+
+void AccountSession::cancel_runtime_transfer_serial_query_timeout() {
+    if (runtime_transfer_serial_timeout_timer_id_ != 0) {
+        timer_queue_.cancel(runtime_transfer_serial_timeout_timer_id_);
+        runtime_transfer_serial_timeout_timer_id_ = 0;
     }
 }
 
@@ -3036,6 +3151,11 @@ void AccountSession::drive_finalizer() {
                     // 返回值刻意丢弃（ADR 0080 决策 5）：「交易就绪」与「登录成功」合并为
                     // 一条，登录成功时已推送；这里再发一条高度重复的 INFO 只是刷屏。
                     (void)state_machine_.on_settlement_query_done();
+                    // #933：进入 Ready 时首查一次转账流水（不加入登录状态机/收尾链；
+                    // 失败非致命，不改账户状态）。
+                    if (state_machine_.state() == TdState::Ready) {
+                        mark_transfer_serials_dirty();
+                    }
                 }
                 break;
             case Phase::kDone:
@@ -3748,6 +3868,80 @@ void AccountSession::on_rsp_qry_trading_account(const OnRspQryTradingAccountFiel
     }
 }
 
+// === on_rsp_qry_transfer_serial: 转账流水查询响应（运行期，#933） ===
+void AccountSession::on_rsp_qry_transfer_serial(const OnRspQryTransferSerialField& f) {
+    // 陈旧响应防护：旧会话迟到的转账流水响应一律丢弃。
+    if (query_gen_ != generation_) {
+        return;
+    }
+    // 仅接受本链在途 request_id；迟到 / 重复 / 非本链响应丢弃。
+    if (runtime_transfer_serial_request_id_ == 0 ||
+        f.request_id != runtime_transfer_serial_request_id_) {
+        return;
+    }
+    // 与运行期资金分支同型：自带异常边界，异常时不悬挂在途 lane。
+    try {
+        if (state_machine_.state() != TdState::Ready) {
+            // 离开 Ready（登出 / 日切）后的迟到响应：复位通道，不写表。
+            cancel_runtime_transfer_serial_query_timeout();
+            if (query_lane_timer_id_ != 0) {
+                timer_queue_.cancel(query_lane_timer_id_);
+                query_lane_timer_id_ = 0;
+                query_lane_timer_deadline_ = QueryPacer::TimePoint{};
+            }
+            runtime_transfer_serial_request_id_ = 0;
+            query_lane_.reset();
+            return;
+        }
+        if (f.rsp_info && f.rsp_info->ErrorID != 0) {
+            SPDLOG_WARN(
+                "td runtime transfer serial query failed | account={} error_id={} error=\"{}\"",
+                account_id_, f.rsp_info->ErrorID, dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg));
+            cancel_runtime_transfer_serial_query_timeout();
+            runtime_transfer_serial_request_id_ = 0;
+            query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
+            handle_runtime_query_failure(QueryKind::TransferSerial);
+            return;
+        }
+        if (f.transfer_serial) {
+            // 分片逐行 upsert：每行一条 PersistTask（坏日期/非有限金额跳过 + WARN，不失败）。
+            const std::optional<TransferSerialRecord> rec =
+                to_transfer_serial_record(*f.transfer_serial);
+            if (rec.has_value()) {
+                persist_writers_.trade.enqueue(
+                    PersistTask{.kind = PersistTask::Kind::TransferSerial,
+                                .data = *rec,
+                                .account_id = account_id_});
+            } else {
+                SPDLOG_WARN(
+                    "td transfer serial row skipped | account={} reason=invalid_date_or_amount",
+                    account_id_);
+            }
+        }
+        if (f.is_last) {
+            cancel_runtime_transfer_serial_query_timeout();
+            runtime_transfer_serial_request_id_ = 0;
+            query_lane_.note_response(query_now(), QueryKind::TransferSerial);
+            // 发送后到达的事件（pending）在收口后补一笔（不丢）。
+            schedule_query_lane_pump();
+        }
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rsp_qry_transfer_serial failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+        cancel_runtime_transfer_serial_query_timeout();
+        runtime_transfer_serial_request_id_ = 0;
+        query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
+        handle_runtime_query_failure(QueryKind::TransferSerial);
+    } catch (...) {
+        SPDLOG_ERROR("td on_rsp_qry_transfer_serial failed | account={} error=\"unknown\"",
+                     account_id_);
+        cancel_runtime_transfer_serial_query_timeout();
+        runtime_transfer_serial_request_id_ = 0;
+        query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
+        handle_runtime_query_failure(QueryKind::TransferSerial);
+    }
+}
+
 // === on_rsp_qry_investor_position: 持仓查询响应 ===
 // 登录收尾阶段一 (spec §4.2 查询链路响应侧): 逐行累加 (同 key 多行合并), is_last 收口应用 —
 // 聚合模型 diff 推帧 / 全平零帧 / 活动委托重灌 / PositionRebuild 全量重灌落库.
@@ -4359,6 +4553,8 @@ void AccountSession::emit_transfer_failure(int32_t platform_request_id,
                      account_id_, trade_code, platform_request_id);
     }
     mark_fund_refresh_dirty();
+    // #933：本端出入金失败结果被接受 -> 合并置脏转账流水查询（下一笔事件触发重查）。
+    mark_transfer_serials_dirty();
     if (notify_) {
         try {
             const std::string reason = result_failure_reason(error_msg, error_id);
@@ -4414,6 +4610,8 @@ void AccountSession::on_transfer_rsp(std::string_view expected_trade_code,
         SPDLOG_INFO(
             "td transfer rsp accepted | account={} trade_code={} request_id={} ctp_request_id={}",
             account_id_, it->second.trade_code, it->second.platform_request_id, ctp_request_id);
+        // #933：本端出入金结果被接受 -> 合并置脏转账流水查询。
+        mark_transfer_serials_dirty();
         return;
     }
     PendingTransfer pending = std::move(it->second);
@@ -4538,6 +4736,8 @@ void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     }
     // ADR 0055 决策 2：出入金实时通知（银行权威）置脏资金刷新。
     mark_fund_refresh_dirty();
+    // #933：银行权威出入金结果被接受 -> 合并置脏转账流水查询。
+    mark_transfer_serials_dirty();
 
     if (notify_) {
         try {
@@ -4878,10 +5078,10 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
         const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
         const std::string error_msg = f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg)
                                                  : std::string("rsp_info is null");
-        switch (route_query_error(f.request_id, instrument_query_request_id_,
-                                  position_query_request_id_, account_query_request_id_,
-                                  runtime_account_request_id_, settlement_query_request_id_,
-                                  settlement_confirm_request_id_)) {
+        switch (route_query_error(
+            f.request_id, instrument_query_request_id_, position_query_request_id_,
+            account_query_request_id_, runtime_account_request_id_, settlement_query_request_id_,
+            settlement_confirm_request_id_, runtime_transfer_serial_request_id_)) {
             case QueryErrorTarget::Instrument:
                 if (state_machine_.state() != TdState::LoadingInstruments ||
                     instrument_query_request_id_ == 0) {
@@ -4942,6 +5142,27 @@ void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
                 account_query_request_id_ = 0;
                 finalizer_.on_account_failed();
                 finalize_login();
+                return;
+            case QueryErrorTarget::TransferSerial:
+                // #933: 运行期转账流水查询被 OnRspError 拒绝。仅在 Ready 且回显号匹配在途号
+                // 时收口（否则视为迟到错误忽略），进入通道退避/耗尽，不改变账户状态。
+                if (state_machine_.state() != TdState::Ready ||
+                    runtime_transfer_serial_request_id_ == 0 ||
+                    f.request_id != runtime_transfer_serial_request_id_) {
+                    SPDLOG_WARN(
+                        "td stale transfer serial query error ignored | account={} request_id={} "
+                        "state={}",
+                        account_id_, f.request_id, static_cast<int>(state_machine_.state()));
+                    return;
+                }
+                SPDLOG_WARN(
+                    "td runtime transfer serial query error response | account={} error_id={} "
+                    "error=\"{}\"",
+                    account_id_, error_id, error_msg);
+                cancel_runtime_transfer_serial_query_timeout();
+                runtime_transfer_serial_request_id_ = 0;
+                query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
+                handle_runtime_query_failure(QueryKind::TransferSerial);
                 return;
             case QueryErrorTarget::Settlement:
                 // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——

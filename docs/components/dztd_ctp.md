@@ -80,7 +80,7 @@
 - **入口与帧**：dzweb `POST /api/td/accounts/{account_id}/transfer` 写 `DZ_FRAME_TD_TRANSFER_REQ`（JSON ext 帧、无 `instance_id`、按 payload `account_id` 路由；契约 td-account-ops）；td 结果写 `DZ_FRAME_TD_TRANSFER_RSP`（即时失败/拒绝）与 `DZ_FRAME_TD_TRANSFER_RTN`（银行最终结果），dzweb 原样转发 WS `td_transfer_rsp` / `td_transfer_rtn`（帧转发、非镜像域、不进 snapshot/`td_recent`/`data_changed`）。
 - **请求校验**（`parse_td_transfer_req`，`td_api_pure`）：显式校验 `account_id` 非空且 ≤ 12 字节（`InvestorIDType[13]`）、`trade_code` 仅 `"202001"`（入金/银行→期货）与 `"202002"`（出金/期货→银行）（`"204002"` 已删除）、`bank_id` 非空且 ≤ 3 字节（`BankIDType[4]`）、`bank_account` 非空且 ≤ 40 字节（`BankAccountType[41]`）、`bank_password`/`future_password` 非空且各 ≤ 40 字节（`PasswordType[41]`）、`currency_id` 可缺省（缺省/空串按 `"CNY"`，非空时 ≤ 3 字节 `CurrencyIDType[4]`）、`trade_amount` 有限且 > 0、`cust_type` ∈ {0,1}（缺省 0）、`request_id` 为 JSON 整数且 1..INT32_MAX；不静默截断，未知字段忽略。解析失败/字段非法/`request_id` 非正整数或账户不在本进程配置：只记日志丢弃（不写帧、不通知）。已配置但无会话 / 会话未 Ready / CTP 同步返回非 0：写失败 RSP（`error_id=1`、可读中文 `error_msg`，1 为 td 本地失败固定码）并发失败 `NOTIFY_UI`。
 - **CTP 请求字段与在途映射**：Ready 会话分配 `ctp_request_id = ++request_id_`，在账户级短时在途表登记 `ctp_request_id → {平台 request_id, trade_code, trade_amount, bank_id, bank_account, currency_id, cust_type}`；`"202001"` 调 `ReqFromBankToFutureByFuture`，`"202002"` 调 `ReqFromFutureToBankByFuture`，请求字段填充 `TradeCode`/`BankID`/`BankBranchID`/`BrokerID`/`BrokerBranchID`/`TradeDate`/`TradeTime`/`TradingDay`/`LastFragment`/`SessionID`/`BankAccount`/`BankPassWord`/`AccountID`/`Password`/`UserID`/`CustType`/`CurrencyID`/`TradeAmount`/`RequestID=平台 request_id` 等；`BankBranchID`/`BrokerBranchID` 缺省 `"0000"`，`LastFragment=THOST_FTDC_LF_Yes`、`VerifyCertNoFlag=THOST_FTDC_YNI_No`、`BankPwdFlag`/`SecuPwdFlag=THOST_FTDC_BPWDF_NoCheck`，这些固定/默认字段与标志位的真机取值确认归 #930（`⏳`）。两方向 `OnRspFromBankToFutureByFuture` / `OnRspFromFutureToBankByFuture`（及命中在途出入金请求的 `OnRspError`）按 CTP `nRequestID` 查表回填；两方向 `OnRtnFromBankToFutureByFuture` / `OnRtnFromFutureToBankByFuture` 与 `OnErrRtnBankToFutureByFuture` / `OnErrRtnFutureToBankByFuture` 无 `nRequestID`：`RequestID` 回显值 > 0 时直接作为 `request_id`（在途表有唯一条目则一并清理；无在途项时按迟到结果处理，仍走重复终态去重、不影响任何 pending）；只有回显为 0/缺失时才按账户 + 业务键（`trade_code`/`trade_amount`/`bank_id`/`bank_account`/`currency_id`/`cust_type`）唯一匹配；仍无法唯一关联时写帧但 `request_id=0`（照常通知、不清任何在途/前端 pending）。在途项在终态结果（RSP 失败 / RTN / `OnErrRtn` 命中）后清理；断线/重连按会话生命周期清理。
-- **RSP 仅失败、RTN 终态**：`OnRsp*` 的 `ErrorID == 0` 或响应缺失不写 RSP，继续等 RTN；`OnRsp*` 的 `ErrorID != 0`、`OnErrRtn*`、命中在途的 `OnRspError`、td 本地失败/拒绝才写 RSP；RSP/本地失败无 CTP 时间字段，`time` 恒 -1，RTN 的 `time` 取 `parse_ctp_time(TradeTime)`（-1=缺失/非法，0=午夜）。RTN 是银行权威最终结果：`error_id != 0` 或 `transfer_status == "1"`（`THOST_FTDC_TRFS_Repealed`，被冲正）为失败/被冲正，其余 `error_id == 0` 视为成功。每次最终结果（RSP 拒绝、RTN 成功/失败/被冲正、本地失败）由 td 发一条 `NOTIFY_UI`（`account_id`、`popup=false`，进消息中心，不新增 toast 白名单）；正文含账户展示名、方向（入金/出金）、金额、结果与可读原因（`error_msg` 优先，空则 `错误码 N`），不含任何密码。出入金响应/RTN/`OnErrRtn*` 置脏资金刷新（ADR 0055 保留），两方向均触发。
+- **RSP 仅失败、RTN 终态**：`OnRsp*` 的 `ErrorID == 0` 或响应缺失不写 RSP，继续等 RTN；`OnRsp*` 的 `ErrorID != 0`、`OnErrRtn*`、命中在途的 `OnRspError`、td 本地失败/拒绝才写 RSP；RSP/本地失败无 CTP 时间字段，`time` 恒 -1，RTN 的 `time` 取 `parse_ctp_time(TradeTime)`（-1=缺失/非法，0=午夜）。RTN 是银行权威最终结果：`error_id != 0` 或 `transfer_status == "1"`（`THOST_FTDC_TRFS_Repealed`，被冲正）为失败/被冲正，其余 `error_id == 0` 视为成功。每次最终结果（RSP 拒绝、RTN 成功/失败/被冲正、本地失败）由 td 发一条 `NOTIFY_UI`（`account_id`、`popup=false`，进消息中心，不新增 toast 白名单）；正文含账户展示名、方向（入金/出金）、金额、结果与可读原因（`error_msg` 优先，空则 `错误码 N`），不含任何密码。出入金响应/RTN/`OnErrRtn*` 置脏资金刷新（ADR 0055 保留），两方向均触发；本端出入金 RSP/RTN 结果被会话接受时同时置脏转账流水查询（#933，ADR 0088 决策 3，见《帧契约：TD 数据同步》§4.2）。
 - **幂等与安全**：同一终态结果重复到达（重复 `OnRtn`/`OnErrRtn`/`OnRsp`）只记日志丢弃，不重复写帧、不重复通知；迟到且能匹配 `request_id` 的 RTN 仍写帧。td 在写 RSP/RTN 与通知前，把 CTP `ErrorMsg` 中出现的本次 `bank_password`/`future_password` 脱敏为 `******`（消费的密码只用于脱敏、不落日志；`OnRsp*`/`OnRtn*`/`OnErrRtn*`/`OnRspError` 均覆盖；脱敏后的 `******` 仍优先于空错误码兜底）。`bank_password`/`future_password` 只经 SHM 帧明文传输，不进日志/RSP/通知/WS/REST；日志只记 `account_id`/`trade_code`/`request_id`/`amount`/`error_id`/`ret`，禁止打印整 payload。真实柜台出入金与回调时序（含银行发起/冲正）保留为 #930 的 `⏳` 真机验证项。
 - **测试接缝**：`td_api_pure_test` 覆盖 `parse_td_transfer_req` 校验表；`td_api_assembly_test`（真实 `TdApi` + 假 CTP 库）覆盖两方向发送、`nRequestID` 与 `RequestID` 回显/业务键关联、RSP 仅失败 / RTN 终态、`OnErrRtn*`、`OnRspError`、本地失败/未就绪、幂等与迟到、每次最终结果通知；`FakeCtpBackend` 补齐两类请求记录/返回码队列与两方向 `OnRsp`/`OnRtn`/`OnErrRtn` 回调（仅测试端，不改生产接口）。
 
@@ -108,14 +108,15 @@
 - **跨日 GFD 委托的已知限制**：累计只含当前会话交易日的成交——登录日装载只装当日（契约 §3 明文），日切时累计基准清空重建，昨日成交部分不回填——跨日未成交完的委托在日切后只反映当日段的均价，直到该单再次成交。历史回看页（后续）按 `trades` 重算不受此限。
 - **对统计计数器的影响（已消除）**：均价变化时产生的刷新 `ORDER_REPORT` 在委托已终态后仍会到达；dzweb 统计计数器按每账户 `order_id` 单调水位判首见，该帧是「见过的委托」，不会重复计 total / volume（ADR 0050，契约 rest §2.9.5）。刷新帧形态本身不变。
 
-### 查询通道（登录 + 运行期资金刷新，ADR 0055）
+### 查询通道（登录 + 运行期资金刷新 / 转账流水查询，ADR 0055 / ADR 0088）
 
-> **实现状态**：全部落地——查询闸门（QueryPacer，#457）、运行期资金刷新（四类触发源 / 合并 / 写路径 / 失败退避，#458）、UI 手动刷新帧（#459）。
+> **实现状态**：全部落地——查询闸门（QueryPacer，#457）、运行期资金刷新（四类触发源 / 合并 / 写路径 / 失败退避，#458）、UI 手动刷新帧（#459）、运行期转账流水查询（#933，ADR 0088 决策 3）。
 
 CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔在途、前置按每秒限额。td 因此给**每个账户一条查询通道**（`QueryPacer` + 运行期 `QueryLane`）：
 
 - **登录链（#457 / #739）**：结算确认后查合约、合约加载后查持仓、持仓收口后查资金、资金收口后查结算单原文（`ReqQrySettlementInfo`，状态转 `QueryingSettlement`（9/10「查询结算单...」））；四笔共享同一闸门（`QueryPacer`：发送间隔 ≥ 查询通道最小间隔，配置项见契约 td-config），不足间隔用 `TimerQueue` 延后发送。结算单查询同样走 `defer_query_if_pacer_busy(..., "settlement")` / `note_query_sent` / `note_query_done` + 独立 `request_id` + 10s 看门狗、不接运行期 `QueryLane`；发送返回 `-3`（流控）时 WARN + 1.5s 重试（最多 2 次），其它非 0 视为失败。**结算单查询失败不阻塞登录**：失败 / 超时只记 WARN + 一条 `popup=false` 通知（「结算单查询失败，不影响登录」），随后照常转 `Ready`；不写 `last_error`（契约 td-status §2.2/§2.5）。持仓基准建立与盘中增量见《持仓维护与偏移转换》——**无周期重查**（ADR 0049）。
 - **运行期资金刷新（#458，已落地）**：账户 Ready 后，`OnRtnOrder`（任意状态）/ `OnRtnTrade` / 出入金 `RSP`/`RTN` 置脏；窗口内事件合并，空闲且满足间隔时发一笔，发送后到达的事件在收口后补一笔（不丢）。**无周期查询、无轮询**——只有事件与绝对时间定时器（`TimerQueue`，主循环 `next_timeout` 驱动）。UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样走该置脏入口（#459 已落地：dzweb 端点 + 前端每行刷新）。
+- **运行期转账流水查询（#933，ADR 0088 决策 3）**：账户进入 Ready 后置脏一次（不加入登录状态机 / 登录收尾链，不新增登录进度或失败态）；运行期本端出入金 `RSP`/`RTN` 等被会话接受的结果合并置脏（去重 / 迟到 / 不匹配事件不置脏）。`QueryKind::TransferSerial` 排在资金刷新之后，共用账户级「1 笔在途 + 最小间隔」查询通道，独立 `request_id` 与超时；`ReqQryTransferSerial` 仅带账户身份（`BrokerID`/`AccountID`），无日期过滤；成功响应分片逐行 upsert 到 `transfer_serials`（无 `seq`、不推帧、不进登录日装载、不参与 `MAX(seq)` 水位），空结果（`nullptr` + `is_last`）视为成功；失败 10s 超时 / 有界退避 ≤3 次，耗尽后丢弃本次待查（下一事件重触发，无周期轮询），WARN + 每账户 5 分钟限频 ERROR 通知（`popup=false`），**不改变账户状态 / 就绪**。详见《帧契约：TD 数据同步》§4.2。
 - **失败**：有界退避（≤3 次，10s 超时；#458 已落地），失败不改变账户状态、不阻塞交易；`OnRspError` 入队并按在途 `nRequestID` 路由（#457 已落地，查询被流控拒绝不再悬挂到超时）。
 
 ## 交易委托与回报
@@ -231,7 +232,7 @@ CTP 的 `ReqQry*` 在同一 API 实例上共用查询流控：同时至多 1 笔
 
 | 写入者 | 库 | 写什么 |
 |---|---|---|
-| 交易写入者 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` / `settlement_statements` 五张账户交易表（schema v4；#739 新增结算单归档表） |
+| 交易写入者 | `$DZTRADER_HOME/db/trade.db` | `orders` / `trades` / `positions` / `trading_accounts` / `settlement_statements` / `transfer_serials` 六张账户交易表（schema v5；#739 新增结算单归档表、#933 新增转账流水表） |
 | 行情写入者 | `$DZTRADER_HOME/db/market.db` | 合约字典 `instruments`（schema v2） |
 
 **`trade.db` 不是交易真相源**（真相在柜台回报与 td 内存态）：持久化失败只降级，不阻塞交易、帧推送与 WebSocket。
@@ -251,7 +252,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
   与 `busy_timeout` 状态，互不共享——任一库的卡顿、损坏、重建都不影响另一个库的写入。本进程全部账户共用同一对
   写入者；主线程只做内存入队，Writer 线程独占各自连接与预编译语句并串行提交——单写者按序提交是账户级 `seq`
   前缀不变量的前提（《帧契约：TD 数据同步》§2）。
-- **任务类型**：交易写入者认委托 / 成交 / 持仓单行 upsert / 资金单行 upsert / **结算单单行 upsert（`SettlementStatement`，PK `(account_id, date)`，登录链写入，同账户同日覆盖）** / 持仓整组重建；行情写入者只认
+- **任务类型**：交易写入者认委托 / 成交 / 持仓单行 upsert / 资金单行 upsert / **结算单单行 upsert（`SettlementStatement`，PK `(account_id, date)`，登录链写入，同账户同日覆盖）** / **转账流水单行 upsert（`TransferSerial`，#933，按 `(account_id, date, serial_key)` 业务键逐行 upsert，`status` 随 `AvailabilityFlag` 覆盖最新态）** / 持仓整组重建；行情写入者只认
   **合约字典整批**。两个角色的写种类**互不相交**（只有 `FlushSignal` 屏障哨兵共用）；入队不属于本角色的写种类
   时记 ERROR 后丢弃——路由错误不得让数据写进错误的库。行的 upsert 由对应存储层的表声明单源生成幂等 SQL
   （同键覆盖最新态）；`PositionRebuild` 在批内**原位**先 `DELETE` 该账户当日持仓行再写入本组，单事务原子替换
@@ -266,7 +267,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
   由 Writer 线程按退避重连（ADR 0042 决策 3）。
 - **两个库都无迁移链**：DDL 由各自存储层（`tdstore` / `marketstore`）的表声明单源生成，`user_version` 不符或库
   损坏即旧库改名保留 + 新建空库（旧 dev 库、旧 `td.db` 直接丢弃，ADR 0041 决策 5 / ADR 0073 决策 4）。**当前版本：
-  交易库 v4（五张交易表，新增 `settlement_statements`；`instruments` 自 #645 起不在其中）、行情库 v2（三张交易小节表 + `instruments`）**。
+  交易库 v5（六张交易表，新增 `settlement_statements`、`transfer_serials`；`instruments` 自 #645 起不在其中）、行情库 v2（三张交易小节表 + `instruments`）**。
   行内容 = 帧业务字段 + `seq` + `gateway`（写入来源 td 实例名，仅审计，不进唯一键）+ `ext`（柜台差异 JSON）；
   `date` 存 `YYYYMMDD`、时间为交易所真实时钟秒。
 
@@ -274,7 +275,13 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
 
 - **键集**：`settlement_id` / `broker_order_seq` / `sequence_no`（常量单一来源 `td_persist_records.h` 的 `kTradeExtSettlementId` / `kTradeExtBrokerOrderSeq` / `kTradeExtSequenceNo`，写端 `build_trade_ext` 在 `td_persist_rows.cpp`）。值 = CTP `CThostFtdcTradeField` 的 `SettlementID`（结算编号）/ `BrokerOrderSeq`（经纪公司报单编号）/ `SequenceNo`（序号）原值，三者均为 `int`（来源 `third_party/ctp/.../ThostFtdcUserApiStruct.h`，linux / windows 两份一致）。
 - **用途**：`TradeID` 单独不足以定位一笔成交——柜台侧结算要与交易所组合（#786 Out of Scope 明示的后续票）。本票**只做持久化**，成交明细查询与读端另票。
-- **空值口径**：`0` = 柜台未给 → **不写键**（与 `orders.ext` 的缺省值不写键同惯例；读端缺键取 0）。不新增列、**不升 schema 版本**（交易库 v4 不变）。
+- **空值口径**：`0` = 柜台未给 → **不写键**（与 `orders.ext` 的缺省值不写键同惯例；读端缺键取 0）。不新增列、**不升 schema 版本**（#802 当时交易库 v4 不变；后续表数与版本升位见 #739 / #933 的 schema 变更）。
+
+### transfer_serials.ext（转账流水 27 键，#933）
+
+- **键集（27 个）**：`plate_serial`（int）、`trade_date`（str）、`trading_day`（str）、`trade_time`（str）、`trade_code`（str）、`session_id`（int）、`bank_id`（str）、`bank_branch_id`（str）、`bank_acc_type`（str）、`bank_account`（str）、`bank_serial`（str）、`broker_id`（str）、`broker_branch_id`（str）、`future_acc_type`（str）、`investor_id`（str）、`future_serial`（int）、`id_card_type`（str）、`identified_card_no`（str）、`currency_id`（str）、`trade_amount`（double）、`cust_fee`（double）、`broker_fee`（double）、`availability_flag`（str 单字符）、`operator_code`（str）、`bank_new_account`（str）、`error_id`（int）、`error_msg`（str）。值为 CTP `CThostFtdcTransferSerialField` 原文（CTP 6.7.13 无 `LongCustomerName` 字段，不写 long_customer_name；`AccountID` 由公共列 `account_id` 承载，不重复进 `ext`）；**绝不含任何密码字段**。
+- **公共列映射与原始值保留**：`date` = `TradingDay`（无效回退 `TradeDate`，两者都无效跳过该行并 WARN）；`time` = `TradeTime` 墙钟秒 0..86399（缺失 / 非法 = -1）；`direction` = `TradeCode` 映射（`202001`/`102001`→`in`，`202002`/`102002`→`out`，其余→`unknown`）；`amount` = `TradeAmount`（double 全精度，非有限值跳过该行并 WARN）；`status` = `AvailabilityFlag` 映射（`'1'`→`valid`，`'2'`→`reversed`，`'0'`→`unconfirmed`，其余→`unknown`）。映射列的 CTP 原文（`trading_day` / `trade_date` / `trade_time` / `trade_code` / `trade_amount` / `availability_flag`）同样保留在 `ext` 中。
+- **内部列与写入**：`serial_key` = `trade_code + "|" + plate_serial + "|" + bank_serial + "|" + future_serial` 的派生业务键（唯一索引 `(account_id, date, serial_key)` 与全序游标用；**不对外返回**）；`gateway` 为写入来源 td 实例名（审计列，不进唯一键）。每行经 `PersistTask::Kind::TransferSerial` 逐行 upsert；该表无共享 `seq`、不推帧、不进登录日装载、不参与 `MAX(seq)` 水位。
 
 ### 提交、积压与重试
 
@@ -285,7 +292,7 @@ schema 与业务键见 [ADR 0041](../adr/0041-sqlite-only-trade-store-schema-v1.
 ### 坏库重建
 
 - **按库隔离**：建库/写事务命中主 result code `SQLITE_CORRUPT`（11）/ `SQLITE_NOTADB`（26）（覆盖文件头非法、非 SQLite 文件）→ 关闭连接，由下一轮建连按角色处理。
-  - **交易写入者**：经 `ensure_trade_db` 重建——旧库（含 `-wal` / `-shm` 伴生文件）改名 `.old-<timestamp>` 保留 + 新建空库，记 ERROR 并通知。
+  - **交易写入者**：经 `ensure_trade_db` 重建——旧库（含 `-wal` / `-shm` 伴生文件）改名 `.old-<timestamp>` 保留 + 新建空库，记 ERROR 并通知。**schema 版本不符（含升到 v5 的旧 v4 库）走同一路径**：旧库改名保留、新建空库、不做迁移（ADR 0041 决策 5 / ADR 0073 Amend (#933)）。
   - **行情写入者**：**只降级、不重建**——`market.db` 是多写入者文件（td 写合约、master 建库并播种小节、第三方导入子进程 `dzdp_*` 也写——ADR 0082），改名重建只能由 master 执行（ADR 0073 决策 4）。写入者关闭连接、退避重连；master 建好/重建后按路径重新打开并追平积压。
   - 两者都**不在同一坏文件上无限重试**（ADR 0042 决策 3），且**一个库的损坏不触发另一个库的重建**（#643 AC）。
 - `SQLITE_BUSY` / `SQLITE_LOCKED` 属锁竞争（可重试），**不**判定为损坏库——避免并发读者持锁时把健康库改名；建库门面探测遇 busy / locked 抛可重试错误。
@@ -317,7 +324,7 @@ ERROR + 常驻 toast 通知（ADR 0042 决策 5）。因此 **Ready 的语义是
 - `stop()`：**两个写入者各自**通知 Writer 停止，对失败批做最后一次立即重试；成功则继续排空队列后退出；仍失败只记 ERROR 并退出——未提交的内存积压丢弃，登记为已知限制（ADR 0042 决策 6）。等待 Writer 退出设 30s 上限（大事务 fsync 兜底；超时则快速退出进程、跳过析构）；正常路径必须显式 `stop()`，析构仅作 best-effort 兜底。
 - **关停时必须先析构 `TdApi` 再 `spdlog::shutdown()`**（`td_main.cpp` 显式 `api.reset()`）：`~TdApi` → `PersistWriter::stop()` 在"已经停止"的确认路径上会打 info 日志，而 shutdown 之后 default logger 为 null → SIGSEGV（退出码 11）。后果是 master 把正常关停上报成 `Crashed` 并弹「child crashed」错误通知（#440 E2E 实测；`SmokeTest` 已加 Crashed 回归断言：逐轮 drain 记录 Crashed、不依赖与快照兜底 Stopped 的先后，并在收尾留 1s 晚到观察窗）。md 侧同型风险已在 #449 对齐修复（`md_main.cpp` 同样先析构 `MdApi`；`~MdApi` 入口的关停日志让该守卫对 md 同样可红），删掉任一侧的 `api.reset()` 都会使守卫变红。
 - 坏库重建后历史查询缺口由备份 / 归档兜底（本轮不实现，ADR 0042）。
-- **行情库不可用不阻塞交易**：`market.db` 缺失 / 版本不符 / 损坏时，行情写入者退避重连（只降级、不重建），五张交易表照常写入、交易与帧推送不受影响；合约数据在内存里仍可用于下单，只是暂不落盘（ADR 0073 决策 4/6）。
+- **行情库不可用不阻塞交易**：`market.db` 缺失 / 版本不符 / 损坏时，行情写入者退避重连（只降级、不重建），六张交易表照常写入、交易与帧推送不受影响；合约数据在内存里仍可用于下单，只是暂不落盘（ADR 0073 决策 4/6）。
 - 跨进程旧会话已入队未提交的任务可能晚于新会话的整组替换落地：当日持仓回到旧值后**无自愈路径**，需等下一次完整成功查询（下一次登录 / 重连）替换，不丢行、不产生键冲突（《帧契约：TD 数据同步》§7；ADR 0049）。
 
 ### order_id 与外部标识

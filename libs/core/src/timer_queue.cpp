@@ -77,6 +77,8 @@ bool TimerQueue::empty() const {
     return deadlines_.empty();
 }
 
+std::size_t TimerQueue::pending_count() const { return entries_.size(); }
+
 TimerQueue::TimerId TimerQueue::schedule_at_internal(TimePoint deadline,
                                                      std::string tag,
                                                      Callback cb) {

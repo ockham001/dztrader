@@ -82,6 +82,13 @@ struct FakeTradingAccountQueryRequest {
     std::int64_t clock_ms = 0;
 };
 
+/// 一条被假 CTP API 记录的转账流水查询请求（#933）。
+struct FakeTransferSerialQueryRequest {
+    CThostFtdcQryTransferSerialField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
 /// 一条被假 CTP API 记录的登录密码修改请求（#931）。
 struct FakeUserPasswordUpdateRequest {
     CThostFtdcUserPasswordUpdateField field{};
@@ -123,6 +130,7 @@ enum class FakeRequestKind : std::uint8_t {
     kTradingAccountPasswordUpdate,
     kFromBankToFuture,
     kFromFutureToBank,
+    kQryTransferSerial,
 };
 
 /// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
@@ -210,6 +218,8 @@ enum class FakeCallbackKind : std::uint8_t {
     kRtnFromFutureToBank,
     kErrRtnBankToFuture,
     kErrRtnFutureToBank,
+    /// #933 转账流水查询响应
+    kRspQryTransferSerial,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -240,6 +250,8 @@ struct FakeCallback {
     /// #932：出入金回调回显字段（OnRsp / OnErrRtn 回显 ReqTransfer，OnRtn 携带 RspTransfer）。
     std::optional<CThostFtdcReqTransferField> req_transfer;
     std::optional<CThostFtdcRspTransferField> rsp_transfer;
+    /// #933：转账流水查询响应行（空 = 无数据行的空结果回调）。
+    std::optional<CThostFtdcTransferSerialField> transfer_serial;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -281,6 +293,39 @@ struct FakeTradingAccountSeed {
     double curr_margin = 15000.0;
 };
 
+/// 默认 happy path 的转账流水行种子（#933；一条流水 = 一次 `OnRspQryTransferSerial` 回调）。
+/// 默认值构成一条可落库的入金流水（TradingDay 合法 / TradeCode=202001 / AvailabilityFlag='1'）；
+/// 用例按需覆盖字段构造冲正/出金/坏日期等场景。
+struct FakeTransferSerialSeed {
+    int plate_serial = 1;
+    std::string trade_date = "20261009";
+    std::string trading_day = "20261009";
+    std::string trade_time = "09:30:00";
+    std::string trade_code = "202001";
+    int session_id = 1;
+    std::string bank_id = "0001";
+    std::string bank_branch_id = "0000";
+    char bank_acc_type = '1';
+    std::string bank_account = "6222000011112222";
+    std::string bank_serial = "BS0001";
+    std::string broker_id = "9999";
+    std::string broker_branch_id = "0000";
+    char future_acc_type = '1';
+    std::string investor_id = "acc1";
+    int future_serial = 1;
+    char id_card_type = '0';
+    std::string identified_card_no;
+    std::string currency_id = "CNY";
+    double trade_amount = 1000.0;
+    double cust_fee = 0.0;
+    double broker_fee = 0.0;
+    char availability_flag = '1';
+    std::string operator_code;
+    std::string bank_new_account;
+    int error_id = 0;
+    std::string error_msg;
+};
+
 /// 默认 happy path 的结算单分片种子（一片 = 一次 `OnRspQrySettlementInfo` 回调）。
 /// 向量顺序即交付顺序（可用来构造乱序分片）；最后一片带 `bIsLast=true`。
 struct FakeSettlementFragmentSeed {
@@ -320,6 +365,8 @@ public:
     std::vector<FakeSettlementConfirmRequest> settlement_confirm_requests;
     std::vector<FakeSettlementInfoQueryRequest> settlement_info_query_requests;
     std::vector<FakeTradingAccountQueryRequest> trading_account_query_requests;
+    /// #933：转账流水查询请求记录。
+    std::vector<FakeTransferSerialQueryRequest> transfer_serial_query_requests;
     std::vector<FakeUserPasswordUpdateRequest> user_password_update_requests;
     std::vector<FakeTradingAccountPasswordUpdateRequest> trading_account_password_update_requests;
     /// #932：入金（202001 / ReqFromBankToFutureByFuture）请求记录。
@@ -350,6 +397,8 @@ public:
     bool settlement_info_query_throw = false;
     int trading_account_query_return_code = 0;  ///< ReqQryTradingAccount 返回码配置（默认 0）
     std::deque<int> trading_account_query_return_codes;
+    int transfer_serial_query_return_code = 0;  ///< ReqQryTransferSerial 返回码配置（默认 0）
+    std::deque<int> transfer_serial_query_return_codes;
     int user_password_update_return_code = 0;  ///< ReqUserPasswordUpdate 返回码配置（默认 0）
     std::deque<int> user_password_update_return_codes;
     int trading_account_password_update_return_code =
@@ -388,6 +437,8 @@ public:
     std::vector<FakeTradingAccountSeed> trading_accounts{FakeTradingAccountSeed{}};
     /// 结算单响应分片（默认单片 `settlement\n`；清空 = 空正文成功应答）。
     std::vector<FakeSettlementFragmentSeed> settlement_fragments{FakeSettlementFragmentSeed{}};
+    /// 转账流水响应行（#933；默认空 = 单个无数据行 + is_last=true 成功回调）。
+    std::vector<FakeTransferSerialSeed> transfer_serials{};
 
     // === 故障注入 / 显式脚本接口 ===
     /// 为 `kind` 请求排队一步柜台行为（FIFO；队列耗尽后回落整段流程脚本/默认 happy path）。
@@ -438,6 +489,13 @@ public:
     void inject_err_rtn_future_to_bank(
         std::optional<CThostFtdcReqTransferField> req_transfer,
         std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #933：注入一条转账流水查询响应 `OnRspQryTransferSerial`（多分片 / 乱序 / 错误注入）。
+    void inject_rsp_qry_transfer_serial(
+        int request_id,
+        std::optional<CThostFtdcTransferSerialField> field,
+        std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
+        bool is_last = true,
         std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
     // === 虚拟时钟与泵接口（由 TestHarness 驱动）===

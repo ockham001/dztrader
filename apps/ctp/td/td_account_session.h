@@ -191,6 +191,9 @@ public:
     void on_rsp_qry_order(const OnRspQryOrderField& f);
     /// 资金查询响应 (重连后主动查询重建)
     void on_rsp_qry_trading_account(const OnRspQryTradingAccountField& f);
+    /// 转账流水查询响应 (#933)：运行期 `ReqQryTransferSerial` 的分片逐行入队落库，
+    /// `is_last` 收口；业务错误 / 超时 / OnRspError 走通道失败退避（不改账户状态）。
+    void on_rsp_qry_transfer_serial(const OnRspQryTransferSerialField& f);
     /// 持仓查询响应 (重连后主动查询重建)
     void on_rsp_qry_investor_position(const OnRspQryInvestorPositionField& f);
     /// 报单录入响应 (CTP 同步拒单, 设计 §11.1)
@@ -394,6 +397,8 @@ public:
     void pump_query_lane();
     /// 测试夹具专用：立即触发运行期资金查询的 10s 超时路径（生产由 TimerQueue 触发）。
     void expire_runtime_query_timeout_for_test();
+    /// 测试夹具专用：立即触发运行期转账流水查询的 10s 超时路径（生产由 TimerQueue 触发）。
+    void expire_transfer_serial_query_timeout_for_test();
     /// 测试夹具专用：立即触发结算单确认看门狗的超时收口（生产由 TimerQueue 触发）。
     void expire_settlement_confirm_timeout_for_test();
     /// 测试夹具专用：缩短结算单确认看门狗时长（默认 `kSettlementConfirmTimeout`）。
@@ -1212,17 +1217,24 @@ private:
     /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
     /// @return true = 已置脏；false = 非 Ready 忽略
     bool mark_fund_refresh_dirty();
+    /// 运行期转账流水查询：事件置脏（仅 Ready；与资金刷新同构、共用 lane 脏序号合并）。
+    /// @return true = 已置脏；false = 非 Ready 忽略
+    bool mark_transfer_serials_dirty();
     /// 按 lane 的 next_wake 排绝对时间定时器（无轮询；无待查则取消）。
     void schedule_query_lane_pump();
     /// 发送一笔运行期资金查询（经 lane 闸门；成功 note_sent + 10s 超时）。
     void send_runtime_trading_account(QueryKind kind, QueryPacer::TimePoint now);
+    /// 发送一笔运行期转账流水查询（经 lane 闸门；成功 note_sent + 10s 超时）。
+    void send_runtime_transfer_serial(QueryKind kind, QueryPacer::TimePoint now);
     /// 运行期查询失败收口：耗尽通知（限频 ERROR, popup=false）+ 安排下次退避。
     void handle_runtime_query_failure(QueryKind kind);
     /// 失败通知限频（每账户 5 分钟，单调时钟）。
     void notify_runtime_fund_failure();
+    void notify_runtime_transfer_serial_failure();
     /// 10s 超时收口（生产由 TimerQueue 回调；测试经 `expire_runtime_query_timeout_for_test`）。
     void on_runtime_query_timeout(int request_id, QueryKind kind);
     void cancel_runtime_query_timeout();
+    void cancel_runtime_transfer_serial_query_timeout();
     [[nodiscard]] QueryPacer::TimePoint query_now() const;
 
     /// 查询发送闸门（ADR 0055 决策 1）：pacer 不允许立即发送时，把 retry 用 TimerQueue
@@ -1506,12 +1518,18 @@ private:
     int runtime_account_request_id_ = 0;
     /// 运行期资金查询 10s 超时定时器 id。
     dztrader::core::TimerQueue::TimerId runtime_account_timeout_timer_id_ = 0;
+    /// 运行期转账流水查询在途 request id（0 = 未在途；与资金刷新共享 pacer/lane）。
+    int runtime_transfer_serial_request_id_ = 0;
+    /// 运行期转账流水查询 10s 超时定时器 id。
+    dztrader::core::TimerQueue::TimerId runtime_transfer_serial_timeout_timer_id_ = 0;
     /// lane 唤醒定时器 id（tag 去重，绝对时间）。
     dztrader::core::TimerQueue::TimerId query_lane_timer_id_ = 0;
     /// 已排 lane 定时器的目标时刻（用于热路径避免每笔回报重排同一定时器）。
     QueryPacer::TimePoint query_lane_timer_deadline_{};
     /// 运行期失败通知上次发出时刻（单调秒；-1 = 尚未发过）。
     int64_t runtime_failure_notify_last_s_ = -1;
+    /// 运行期转账流水失败通知上次发出时刻（独立 5 分钟窗口；-1 = 尚未发过）。
+    int64_t runtime_transfer_serial_failure_notify_last_s_ = -1;
     /// 测试注入的查询时钟（空 = 生产 `steady_clock`）。
     QueryClockFn query_clock_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。

@@ -109,6 +109,9 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
         case FakeRequestKind::kFromFutureToBank:
             return {&backend.from_future_to_bank_return_code,
                     &backend.from_future_to_bank_return_codes};
+        case FakeRequestKind::kQryTransferSerial:
+            return {&backend.transfer_serial_query_return_code,
+                    &backend.transfer_serial_query_return_codes};
     }
     return {};
 }
@@ -141,6 +144,8 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspFromBankToFuture;
         case FakeRequestKind::kFromFutureToBank:
             return FakeCallbackKind::kRspFromFutureToBank;
+        case FakeRequestKind::kQryTransferSerial:
+            return FakeCallbackKind::kRspQryTransferSerial;
     }
     return FakeCallbackKind::kRspError;
 }
@@ -269,6 +274,12 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             field.RequestID = 43;
             return api.ReqFromFutureToBankByFuture(&field, request_id);
         }
+        case FakeRequestKind::kQryTransferSerial: {
+            CThostFtdcQryTransferSerialField field{};
+            std::strcpy(field.BrokerID, "9999");
+            std::strcpy(field.AccountID, "acc1");
+            return api.ReqQryTransferSerial(&field, request_id);
+        }
     }
     return -999;
 }
@@ -301,6 +312,8 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqFromBankToFutureByFuture(nullptr, request_id);
         case FakeRequestKind::kFromFutureToBank:
             return api.ReqFromFutureToBankByFuture(nullptr, request_id);
+        case FakeRequestKind::kQryTransferSerial:
+            return api.ReqQryTransferSerial(nullptr, request_id);
     }
     return -999;
 }
@@ -333,6 +346,8 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.from_bank_to_future_requests.size();
         case FakeRequestKind::kFromFutureToBank:
             return backend.from_future_to_bank_requests.size();
+        case FakeRequestKind::kQryTransferSerial:
+            return backend.transfer_serial_query_requests.size();
     }
     return 0u;
 }
@@ -365,6 +380,8 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.from_bank_to_future_requests.back().clock_ms;
         case FakeRequestKind::kFromFutureToBank:
             return backend.from_future_to_bank_requests.back().clock_ms;
+        case FakeRequestKind::kQryTransferSerial:
+            return backend.transfer_serial_query_requests.back().clock_ms;
     }
     return -1;
 }
@@ -878,6 +895,10 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
             case FakeRequestKind::kFromBankToFuture:
             case FakeRequestKind::kFromFutureToBank:
                 ADD_FAILURE() << "transfer request happy path must not enqueue callbacks";
+                break;
+            case FakeRequestKind::kQryTransferSerial:
+                // #933：默认空种子 = 单个无数据行 + is_last=true 成功回调。
+                EXPECT_FALSE(callback.transfer_serial.has_value());
                 break;
         }
 
@@ -3003,4 +3024,198 @@ TEST(FakeCtpLibTest, TransferInjectHelpersSetCallbackKindsAndPayloads) {
     EXPECT_EQ(callbacks[2].kind, FakeCallbackKind::kRtnFromFutureToBank);
     EXPECT_EQ(callbacks[3].kind, FakeCallbackKind::kErrRtnBankToFuture);
     EXPECT_EQ(callbacks[4].kind, FakeCallbackKind::kErrRtnFutureToBank);
+}
+
+// ============================================================================
+// #933 转账流水查询：请求记录 / 返回码 / 空种子与分片 happy path / reject / 注入
+// ============================================================================
+
+TEST(FakeCtpLibTest, TransferSerialQueryRecordsFieldsAndDefaultHappyIsEmptyResult) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 420;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcQryTransferSerialField qry{};
+    std::strcpy(qry.BrokerID, "9999");
+    std::strcpy(qry.AccountID, "acc1");
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 31), 0);
+    ASSERT_EQ(backend.transfer_serial_query_requests.size(), 1u);
+    const FakeTransferSerialQueryRequest& rec = backend.transfer_serial_query_requests.back();
+    EXPECT_EQ(rec.request_id, 31);
+    EXPECT_EQ(rec.clock_ms, 420);
+    EXPECT_STREQ(rec.field.BrokerID, "9999");
+    EXPECT_STREQ(rec.field.AccountID, "acc1");
+    EXPECT_STREQ(rec.field.BankID, "") << "BankID must stay empty (no bank filter)";
+    EXPECT_STREQ(rec.field.CurrencyID, "") << "CurrencyID must stay empty (no currency filter)";
+
+    // 默认空种子 → 单个无数据行 + is_last=true 成功回调（rsp_info 非错，与其它查询同口径）。
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    now = kDefaultReplyDelayMs;
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQryTransferSerial);
+    EXPECT_EQ(callbacks[0].request_id, 31);
+    EXPECT_TRUE(callbacks[0].is_last);
+    EXPECT_FALSE(callbacks[0].transfer_serial.has_value());
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 0);
+
+    // 返回码 FIFO 优先、标量回落；非零仍记录请求（发送已调 Req*）但不消费步骤、不入队。
+    backend.transfer_serial_query_return_codes = {-2, 0};
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 32), -2);
+    ASSERT_EQ(backend.transfer_serial_query_requests.size(), 2u);
+    EXPECT_EQ(backend.transfer_serial_query_requests.back().request_id, 32);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 33), 0);
+    ASSERT_EQ(backend.transfer_serial_query_requests.size(), 3u);
+    EXPECT_EQ(backend.transfer_serial_query_requests.back().request_id, 33);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].request_id, 33);
+
+    // 空指针：消费返回码但不记录、不入队。
+    backend.transfer_serial_query_return_codes = {-3, 0};
+    EXPECT_EQ(api.ReqQryTransferSerial(nullptr, 34), -3);
+    EXPECT_EQ(api.ReqQryTransferSerial(nullptr, 35), 0);
+    EXPECT_EQ(backend.transfer_serial_query_requests.size(), 3u);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    backend.reset();
+    EXPECT_TRUE(backend.transfer_serial_query_requests.empty());
+    EXPECT_TRUE(backend.transfer_serial_query_return_codes.empty());
+    EXPECT_EQ(backend.transfer_serial_query_return_code, 0);
+    EXPECT_TRUE(backend.transfer_serials.empty());
+}
+
+TEST(FakeCtpLibTest, TransferSerialSeedsProducePerRowCallbacksWithIsLast) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+
+    FakeTransferSerialSeed first;
+    first.plate_serial = 11;
+    first.trade_code = "202001";
+    first.bank_serial = "BS11";
+    first.future_serial = 101;
+    first.trade_amount = 1000.0;
+    first.availability_flag = '1';
+    FakeTransferSerialSeed second;
+    second.plate_serial = 12;
+    second.trade_code = "202002";
+    second.bank_serial = "BS12";
+    second.future_serial = 102;
+    second.trade_amount = 2000.5;
+    second.availability_flag = '2';
+    second.trade_time = "10:00:00";
+    second.bank_account = "6222000099998888";
+    backend.transfer_serials = {first, second};
+
+    CThostFtdcQryTransferSerialField qry{};
+    std::strcpy(qry.BrokerID, "9999");
+    std::strcpy(qry.AccountID, "acc1");
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 41), 0);
+    ASSERT_EQ(backend.pending_callback_count(), 2u);
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 2u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQryTransferSerial);
+    EXPECT_EQ(callbacks[0].request_id, 41);
+    EXPECT_FALSE(callbacks[0].is_last) << "first of two rows is not the last fragment";
+    ASSERT_TRUE(callbacks[0].transfer_serial.has_value());
+    EXPECT_EQ(callbacks[0].transfer_serial->PlateSerial, 11);
+    EXPECT_STREQ(callbacks[0].transfer_serial->TradeCode, "202001");
+    EXPECT_STREQ(callbacks[0].transfer_serial->BankSerial, "BS11");
+    EXPECT_EQ(callbacks[0].transfer_serial->FutureSerial, 101);
+    EXPECT_DOUBLE_EQ(callbacks[0].transfer_serial->TradeAmount, 1000.0);
+    EXPECT_EQ(callbacks[0].transfer_serial->AvailabilityFlag, '1');
+    EXPECT_EQ(callbacks[1].kind, FakeCallbackKind::kRspQryTransferSerial);
+    EXPECT_TRUE(callbacks[1].is_last);
+    ASSERT_TRUE(callbacks[1].transfer_serial.has_value());
+    EXPECT_EQ(callbacks[1].transfer_serial->PlateSerial, 12);
+    EXPECT_STREQ(callbacks[1].transfer_serial->TradeCode, "202002");
+    EXPECT_DOUBLE_EQ(callbacks[1].transfer_serial->TradeAmount, 2000.5);
+    EXPECT_EQ(callbacks[1].transfer_serial->AvailabilityFlag, '2');
+    EXPECT_STREQ(callbacks[1].transfer_serial->TradeTime, "10:00:00");
+    EXPECT_STREQ(callbacks[1].transfer_serial->BankAccount, "6222000099998888");
+}
+
+TEST(FakeCtpLibTest, TransferSerialRejectRspErrorTimeoutSteps) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 0;
+
+    CThostFtdcQryTransferSerialField qry{};
+    std::strcpy(qry.BrokerID, "9999");
+    std::strcpy(qry.AccountID, "acc1");
+
+    // reject → 一条带 rsp_info 的查询回调（无行，is_last=true）。
+    backend.push_step(FakeRequestKind::kQryTransferSerial,
+                      FakeStep::reject(42, "serial query rejected"));
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 51), 0);
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    now = kDefaultReplyDelayMs;
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQryTransferSerial);
+    EXPECT_EQ(callbacks[0].request_id, 51);
+    EXPECT_TRUE(callbacks[0].is_last);
+    EXPECT_FALSE(callbacks[0].transfer_serial.has_value());
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 42);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "serial query rejected");
+
+    // rsp_error → 通用 OnRspError（按 request_id 路由，走既有路径）。
+    backend.push_step(FakeRequestKind::kQryTransferSerial,
+                      FakeStep::rsp_error(43, "serial rsp error"));
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 52), 0);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspError);
+    EXPECT_EQ(callbacks[0].request_id, 52);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 43);
+
+    // timeout → 不应答（由会话超时收口）。
+    backend.push_step(FakeRequestKind::kQryTransferSerial, FakeStep::timeout());
+    EXPECT_EQ(api.ReqQryTransferSerial(&qry, 53), 0);
+    now += kDefaultReplyDelayMs;
+    EXPECT_TRUE(take_all_due(backend, now).empty());
+    EXPECT_EQ(backend.transfer_serial_query_requests.size(), 3u);
+}
+
+TEST(FakeCtpLibTest, TransferSerialInjectHelperSetsCallbackFields) {
+    FakeCtpBackend backend;
+    CThostFtdcTransferSerialField row{};
+    row.PlateSerial = 77;
+    std::strcpy(row.TradeCode, "202001");
+    row.TradeAmount = 88.5;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 5;
+    std::strcpy(info.ErrorMsg, "injected error");
+
+    backend.inject_rsp_qry_transfer_serial(61, row, std::nullopt, /*is_last=*/false,
+                                           std::chrono::milliseconds(kDefaultReplyDelayMs));
+    backend.inject_rsp_qry_transfer_serial(61, std::nullopt, info, /*is_last=*/true);
+
+    // 第一条延迟 1100ms，第二条 0ms：虚拟时钟推进后按到期时刻交付。
+    auto immediate = take_all_due(backend, 0);
+    ASSERT_EQ(immediate.size(), 1u);
+    EXPECT_EQ(immediate[0].kind, FakeCallbackKind::kRspQryTransferSerial);
+    EXPECT_EQ(immediate[0].request_id, 61);
+    EXPECT_TRUE(immediate[0].is_last);
+    EXPECT_FALSE(immediate[0].transfer_serial.has_value());
+    ASSERT_TRUE(immediate[0].rsp_info.has_value());
+    EXPECT_EQ(immediate[0].rsp_info->ErrorID, 5);
+    EXPECT_STREQ(immediate[0].rsp_info->ErrorMsg, "injected error");
+
+    auto delayed = take_all_due(backend, kDefaultReplyDelayMs);
+    ASSERT_EQ(delayed.size(), 1u);
+    EXPECT_EQ(delayed[0].request_id, 61);
+    EXPECT_FALSE(delayed[0].is_last);
+    ASSERT_TRUE(delayed[0].transfer_serial.has_value());
+    EXPECT_EQ(delayed[0].transfer_serial->PlateSerial, 77);
+    EXPECT_STREQ(delayed[0].transfer_serial->TradeCode, "202001");
+    EXPECT_DOUBLE_EQ(delayed[0].transfer_serial->TradeAmount, 88.5);
 }

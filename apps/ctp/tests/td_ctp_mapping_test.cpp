@@ -1,10 +1,14 @@
 #include "td/td_ctp_mapping.h"
 #include "td/td_config.h"
 
+#include <cmath>
+#include <cctype>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/instruments.h>  // is_known_product_class（写端字典漂移守卫）
@@ -1450,4 +1454,211 @@ TEST(ToInputOrderActionFieldTest, FailsWhenCommonRequiredFieldsMissing) {
     CancelContext no_instrument = cancel_ctx_with_sys_id();
     no_instrument.instrument_id.clear();
     EXPECT_FALSE(to_input_order_action_field(no_instrument, cancel_build_ctx()).has_value());
+}
+
+// ============================================================================
+// to_transfer_serial_record (#933): CTP TransferSerialField -> 转账流水记录
+// ============================================================================
+
+namespace {
+
+template <std::size_t N>
+void copy_ts_text(char (&dst)[N], const char* src) {
+    std::memset(dst, 0, N);
+    const std::size_t len = std::strlen(src);
+    const std::size_t count = len < (N - 1) ? len : (N - 1);
+    std::memcpy(dst, src, count);
+    dst[count] = '\0';
+}
+
+CThostFtdcTransferSerialField make_transfer_serial_field() {
+    CThostFtdcTransferSerialField f{};
+    f.PlateSerial = 123;
+    copy_ts_text(f.TradeDate, "20261009");
+    copy_ts_text(f.TradingDay, "20261009");
+    copy_ts_text(f.TradeTime, "09:30:45");
+    copy_ts_text(f.TradeCode, "202001");
+    f.SessionID = 7;
+    copy_ts_text(f.BankID, "0001");
+    copy_ts_text(f.BankBranchID, "0000");
+    f.BankAccType = '1';
+    copy_ts_text(f.BankAccount, "6222000011112222");
+    copy_ts_text(f.BankSerial, "BS0001");
+    copy_ts_text(f.BrokerID, "9999");
+    copy_ts_text(f.BrokerBranchID, "0000");
+    f.FutureAccType = '1';
+    copy_ts_text(f.InvestorID, "acc1");
+    f.FutureSerial = 456;
+    f.IdCardType = '0';
+    copy_ts_text(f.IdentifiedCardNo, "ID123");
+    copy_ts_text(f.CurrencyID, "CNY");
+    f.TradeAmount = 12345.67;
+    f.CustFee = 1.5;
+    f.BrokerFee = 2.5;
+    f.AvailabilityFlag = '1';
+    copy_ts_text(f.OperatorCode, "OP01");
+    copy_ts_text(f.BankNewAccount, "6222000033334444");
+    f.ErrorID = 0;
+    copy_ts_text(f.ErrorMsg, "ok");
+    return f;
+}
+
+}  // namespace
+
+TEST(ToTransferSerialRecordTest, MapsDirectionFromTradeCode) {
+    auto f = make_transfer_serial_field();
+    copy_ts_text(f.TradeCode, "202001");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "in");
+    copy_ts_text(f.TradeCode, "102001");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "in");
+    copy_ts_text(f.TradeCode, "202002");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "out");
+    copy_ts_text(f.TradeCode, "102002");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "out");
+    copy_ts_text(f.TradeCode, "202003");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "unknown");
+    copy_ts_text(f.TradeCode, "");
+    EXPECT_EQ(to_transfer_serial_record(f)->direction, "unknown");
+}
+
+TEST(ToTransferSerialRecordTest, MapsStatusFromAvailabilityFlag) {
+    auto f = make_transfer_serial_field();
+    f.AvailabilityFlag = '1';
+    EXPECT_EQ(to_transfer_serial_record(f)->status, "valid");
+    f.AvailabilityFlag = '2';
+    EXPECT_EQ(to_transfer_serial_record(f)->status, "reversed");
+    f.AvailabilityFlag = '0';
+    EXPECT_EQ(to_transfer_serial_record(f)->status, "unconfirmed");
+    f.AvailabilityFlag = '9';
+    EXPECT_EQ(to_transfer_serial_record(f)->status, "unknown");
+    f.AvailabilityFlag = '\0';
+    EXPECT_EQ(to_transfer_serial_record(f)->status, "unknown");
+}
+
+TEST(ToTransferSerialRecordTest, ParsesTimeAndKeepsMinusOneForInvalid) {
+    auto f = make_transfer_serial_field();
+    copy_ts_text(f.TradeTime, "09:30:45");
+    EXPECT_EQ(to_transfer_serial_record(f)->time, 9 * 3600 + 30 * 60 + 45);
+    copy_ts_text(f.TradeTime, "00:00:00");
+    EXPECT_EQ(to_transfer_serial_record(f)->time, 0);
+    copy_ts_text(f.TradeTime, "99:99:99");
+    EXPECT_EQ(to_transfer_serial_record(f)->time, -1);
+    copy_ts_text(f.TradeTime, "");
+    EXPECT_EQ(to_transfer_serial_record(f)->time, -1);
+}
+
+TEST(ToTransferSerialRecordTest, DateFallsBackToTradeDateThenRejects) {
+    auto f = make_transfer_serial_field();
+    copy_ts_text(f.TradingDay, "20261009");
+    copy_ts_text(f.TradeDate, "20261008");
+    auto rec = to_transfer_serial_record(f);
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_STREQ(rec->date, "20261009");
+
+    // TradingDay 非日历日（20260231）→ 回退 TradeDate。
+    copy_ts_text(f.TradingDay, "20260231");
+    copy_ts_text(f.TradeDate, "20261008");
+    rec = to_transfer_serial_record(f);
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_STREQ(rec->date, "20261008");
+
+    // TradingDay 空 → 回退 TradeDate。
+    copy_ts_text(f.TradingDay, "");
+    copy_ts_text(f.TradeDate, "20261009");
+    rec = to_transfer_serial_record(f);
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_STREQ(rec->date, "20261009");
+
+    // 两者都非法 → nullopt（调用方 WARN 跳过该行）。
+    copy_ts_text(f.TradingDay, "bad");
+    copy_ts_text(f.TradeDate, "20261340");
+    EXPECT_FALSE(to_transfer_serial_record(f).has_value());
+}
+
+TEST(ToTransferSerialRecordTest, NonFiniteAmountRejected) {
+    auto f = make_transfer_serial_field();
+    f.TradeAmount = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(to_transfer_serial_record(f).has_value());
+    f.TradeAmount = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(to_transfer_serial_record(f).has_value());
+}
+
+TEST(ToTransferSerialRecordTest, BuildsSerialKeyFromRawFields) {
+    auto f = make_transfer_serial_field();
+    f.PlateSerial = 123;
+    f.FutureSerial = 456;
+    copy_ts_text(f.TradeCode, "202001");
+    copy_ts_text(f.BankSerial, "BS0001");
+    EXPECT_EQ(to_transfer_serial_record(f)->serial_key, "202001|123|BS0001|456");
+
+    // 首尾空白被 trim（CTP 定长数组可能带尾随空格）。
+    copy_ts_text(f.TradeCode, "202002");
+    copy_ts_text(f.BankSerial, " BS0099 ");
+    EXPECT_EQ(to_transfer_serial_record(f)->serial_key, "202002|123|BS0099|456");
+}
+
+TEST(ToTransferSerialRecordTest, ExtHasAll27LiteralKeysAndNoPassword) {
+    auto f = make_transfer_serial_field();
+    copy_ts_text(f.TradeCode, "202001");
+    copy_ts_text(f.TradingDay, "20261009");
+    copy_ts_text(f.TradeTime, "09:30:45");
+    copy_ts_text(f.TradeDate, "20261008");
+    f.AvailabilityFlag = '2';
+    f.TradeAmount = 1000.25;
+    f.PlateSerial = 9;
+    f.SessionID = 8;
+    f.FutureSerial = 7;
+    f.ErrorID = 0;
+    copy_ts_text(f.ErrorMsg, "");
+    const auto rec = to_transfer_serial_record(f);
+    ASSERT_TRUE(rec.has_value());
+    const nlohmann::json ext = nlohmann::json::parse(rec->ext);
+
+    const std::vector<std::string> keys{
+        "plate_serial",     "trade_date",         "trading_day",       "trade_time",
+        "trade_code",       "session_id",         "bank_id",           "bank_branch_id",
+        "bank_acc_type",    "bank_account",       "bank_serial",       "broker_id",
+        "broker_branch_id", "future_acc_type",    "investor_id",       "future_serial",
+        "id_card_type",     "identified_card_no", "currency_id",       "trade_amount",
+        "cust_fee",         "broker_fee",         "availability_flag", "operator_code",
+        "bank_new_account", "error_id",           "error_msg"};
+    ASSERT_EQ(keys.size(), 27u);
+    for (const auto& key : keys) {
+        EXPECT_TRUE(ext.contains(key)) << "missing ext key " << key;
+    }
+    EXPECT_EQ(ext.size(), 27u) << "ext must contain exactly the 27 documented keys";
+    for (const auto& [key, value] : ext.items()) {
+        const std::string lower = [&key] {
+            std::string s = key;
+            for (auto& c : s) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return s;
+        }();
+        EXPECT_EQ(lower.find("password"), std::string::npos) << "password key leaked: " << key;
+    }
+
+    // 数值字段为 JSON number，映射列原文保留。
+    EXPECT_TRUE(ext.at("plate_serial").is_number_integer());
+    EXPECT_EQ(ext.at("plate_serial").get<int>(), 9);
+    EXPECT_TRUE(ext.at("session_id").is_number_integer());
+    EXPECT_EQ(ext.at("session_id").get<int>(), 8);
+    EXPECT_TRUE(ext.at("future_serial").is_number_integer());
+    EXPECT_EQ(ext.at("future_serial").get<int>(), 7);
+    EXPECT_TRUE(ext.at("error_id").is_number_integer());
+    EXPECT_TRUE(ext.at("trade_amount").is_number_float());
+    EXPECT_DOUBLE_EQ(ext.at("trade_amount").get<double>(), 1000.25);
+    EXPECT_TRUE(ext.at("cust_fee").is_number_float());
+    EXPECT_DOUBLE_EQ(ext.at("cust_fee").get<double>(), 1.5);
+    EXPECT_TRUE(ext.at("broker_fee").is_number_float());
+
+    // 原始值保留（trade_code / availability_flag / trading_day / trade_time）。
+    EXPECT_EQ(ext.at("trade_code").get<std::string>(), "202001");
+    EXPECT_EQ(ext.at("availability_flag").get<std::string>(), "2");
+    EXPECT_EQ(ext.at("trading_day").get<std::string>(), "20261009");
+    EXPECT_EQ(ext.at("trade_time").get<std::string>(), "09:30:45");
+    EXPECT_EQ(ext.at("trade_date").get<std::string>(), "20261008");
+    EXPECT_EQ(ext.at("error_msg").get<std::string>(), "");
+    EXPECT_FALSE(ext.contains("account_id")) << "AccountID is carried by the public column";
+    EXPECT_FALSE(ext.contains("long_customer_name"));
 }

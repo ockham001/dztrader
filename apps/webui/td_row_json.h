@@ -93,6 +93,18 @@ struct TdTradingAccountRecord {
     uint64_t seq = 0;
 };
 
+/// 转账流水行（契约 rest §2.9.20）在后的内部形态。`ext` 保留库内原始 JSON 文本，
+/// 行 JSON 负责容错解析与密码键过滤；`serial_key` / `gateway` 是平台内部列，不在本结构内。
+struct TdTransferSerialRecord {
+    std::string account_id;
+    std::string date;       ///< 交易日 "YYYYMMDD"
+    int time = -1;          ///< 墙钟秒 0..86399；缺失/非法 = -1
+    std::string direction;  ///< "in" / "out" / "unknown"
+    double amount = 0.0;    ///< double 全精度
+    std::string status;     ///< "valid" / "reversed" / "unconfirmed" / "unknown"
+    std::string ext;        ///< 库内 ext 原始文本
+};
+
 /// 委托行 JSON（契约 rest §2.9.3）：枚举为 PascalCase 字符串，`avg_price` 在
 /// `volume_traded == 0` 时为 null，`sort_key` 由 `td_order_sort_key` 生成。
 nlohmann::json td_order_row_json(const TdOrderRecord& row, int price_decimals);
@@ -108,6 +120,11 @@ nlohmann::json td_position_row_json(const TdPositionRecord& row, int price_decim
 /// 资金行 JSON（契约 rest §2.9.4）：`has_data:true` 的数据行（REST `items` 与 WS
 /// `td_trading_account` 的 payload 是同一份 schema，契约 webui-ws §2.5）。
 nlohmann::json td_trading_account_row_json(const TdTradingAccountRecord& row);
+
+/// 转账流水行 JSON（契约 rest §2.9.20）：`account_id`/`date`/`time`/`direction`/`amount`/
+/// `status`/`ext` 七字段。不返回 `gateway`/`serial_key`/`sort_key`/`seq`；`ext` 非法 JSON
+/// 或非对象 → `{}`，解析后删除任何键名（ASCII 小写）含 `password` 的键。
+nlohmann::json td_transfer_serial_row_json(const TdTransferSerialRecord& row);
 
 /// 无资金记录账户的占位行（契约 rest §2.9.4「无记录账户仍返回一行」）：`has_data:false`、
 /// `date` / `seq` 与全部资金字段为 `null`，使前端能按账户全集展示「无数据」而不是缺行。

@@ -227,5 +227,63 @@ TEST_F(QueryLaneTest, TakeReadyDoesNotMutateInFlight) {
     EXPECT_FALSE(lane_.in_flight());
 }
 
+TEST_F(QueryLaneTest, TransferSerialComesAfterTradingAccountByEnumOrder) {
+    static_assert(static_cast<std::size_t>(QueryKind::TradingAccount) == 0);
+    static_assert(static_cast<std::size_t>(QueryKind::TransferSerial) == 1);
+    static_assert(kQueryKindCount == 2);
+    constexpr QueryKind kSerials = QueryKind::TransferSerial;
+
+    // 两种同时置脏：先发资金刷新（枚举序 0），资金收口后再发转账流水。
+    lane_.mark_dirty(kSerials);
+    lane_.mark_dirty(kFunds);
+    ASSERT_TRUE(lane_.take_ready(at(0)).has_value());
+    EXPECT_EQ(*lane_.take_ready(at(0)), kFunds);
+    lane_.note_sent(at(0), kFunds);
+    EXPECT_EQ(lane_.take_ready(at(1200)), std::nullopt) << "in-flight blocks the second kind";
+    lane_.note_response(at(1100), kFunds);
+
+    // 资金收口后，转账流水仍待查（发送后置脏/未发送置脏都不丢）。
+    ASSERT_TRUE(lane_.take_ready(at(1100)).has_value());
+    EXPECT_EQ(*lane_.take_ready(at(1100)), kSerials);
+    lane_.note_sent(at(1100), kSerials);
+    lane_.note_response(at(2200), kSerials);
+    EXPECT_FALSE(lane_.pending(kFunds));
+    EXPECT_FALSE(lane_.pending(kSerials));
+}
+
+TEST_F(QueryLaneTest, TransferSerialFailureBackoffIsIndependentOfTradingAccount) {
+    constexpr QueryKind kSerials = QueryKind::TransferSerial;
+
+    // 仅转账流水连续失败耗尽：资金刷新的待查不受影响。
+    lane_.mark_dirty(kSerials);
+    for (int i = 0; i <= QueryLane::kDefaultMaxRetries; ++i) {
+        const auto step = at(static_cast<int64_t>(i) * 10000);
+        ASSERT_TRUE(lane_.take_ready(step).has_value()) << "attempt " << i;
+        EXPECT_EQ(*lane_.take_ready(step), kSerials);
+        lane_.note_sent(step, kSerials);
+        lane_.note_failure(step, kSerials);
+    }
+    EXPECT_TRUE(lane_.exhausted(kSerials));
+    EXPECT_FALSE(lane_.exhausted(kFunds));
+    EXPECT_EQ(lane_.attempts(kFunds), 0);
+    EXPECT_EQ(lane_.take_ready(at(60000)), std::nullopt);
+
+    // 资金刷新在转账流水耗尽后照常可发（不被其耗尽/退避拖住）。
+    lane_.mark_dirty(kFunds);
+    ASSERT_TRUE(lane_.take_ready(at(60000)).has_value());
+    EXPECT_EQ(*lane_.take_ready(at(60000)), kFunds);
+    lane_.note_sent(at(60000), kFunds);
+    lane_.note_response(at(61000), kFunds);
+
+    // 转账流水退避期间新事件不重置其预算，但资金刷新可立即发（枚举序优先且无退避）。
+    lane_.mark_dirty(kSerials);
+    ASSERT_TRUE(lane_.take_ready(at(70000)).has_value());
+    lane_.note_sent(at(70000), kSerials);
+    lane_.note_failure(at(70000), kSerials);  // 退避到 71100
+    lane_.mark_dirty(kFunds);
+    ASSERT_TRUE(lane_.take_ready(at(71100)).has_value());
+    EXPECT_EQ(*lane_.take_ready(at(71100)), kFunds);
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

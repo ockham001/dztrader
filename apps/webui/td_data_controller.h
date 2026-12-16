@@ -17,6 +17,7 @@
 #include "td_orders_query.h"
 #include "td_positions_query.h"
 #include "td_trading_accounts_query.h"
+#include "td_transfers_query.h"
 
 #include "process_mirror.h"
 #include "shm_writer.h"
@@ -103,6 +104,9 @@ public:
     /// @param status_domain 交易网关细状态领域服务（合规统计端点读 `td_status` 镜像里的
     ///        `ext.compliance`，契约 td-status §2.3 / rest §2.9.14；nullptr = 未装配 →
     ///        该端点返回 200 `not_ready` 降级，与 `/api/td/stats` 同语义）
+    /// @param transfers 转账流水只读查询（`GET /api/td/transfers`，契约 rest §2.9.20；
+    ///        nullptr = 未装配 → 该端点返回 200 `{"available":false,"reason":"query_failed"}`
+    ///        降级，与 `get_trades` 同口径）
     TdCtrl(std::shared_ptr<Repository> repo,
            std::shared_ptr<TdDomainService> domain,
            std::shared_ptr<TdOrdersQuery> orders,
@@ -113,7 +117,8 @@ public:
            std::shared_ptr<ProcessMirror> process_mirror = nullptr,
            std::shared_ptr<ShmWriter> shm_writer = nullptr,
            std::shared_ptr<shm::OrderIdMeta> order_id_meta = nullptr,
-           std::shared_ptr<TdStatusDomainService> status_domain = nullptr)
+           std::shared_ptr<TdStatusDomainService> status_domain = nullptr,
+           std::shared_ptr<TdTransfersQuery> transfers = nullptr)
         : ControllerBase(std::move(repo)),
           domain_(std::move(domain)),
           orders_(std::move(orders)),
@@ -124,11 +129,13 @@ public:
           process_mirror_(std::move(process_mirror)),
           shm_writer_(std::move(shm_writer)),
           order_id_meta_(std::move(order_id_meta)),
-          status_domain_(std::move(status_domain)) {}
+          status_domain_(std::move(status_domain)),
+          transfers_(std::move(transfers)) {}
 
     METHOD_LIST_BEGIN
     ADD_METHOD_TO(TdCtrl::get_orders, "/api/td/orders", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_trades, "/api/td/trades", drogon::Get);
+    ADD_METHOD_TO(TdCtrl::get_transfers, "/api/td/transfers", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_positions, "/api/td/positions", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_trading_accounts, "/api/td/trading_accounts", drogon::Get);
     ADD_METHOD_TO(TdCtrl::get_stats, "/api/td/stats", drogon::Get);
@@ -160,6 +167,15 @@ public:
     /// 列表可用/降级 → 200（降级体 `{"available":false,"reason":<code>}`，契约 §2.9.8）。
     void get_trades(const drogon::HttpRequestPtr& req,
                     std::function<void(const drogon::HttpResponsePtr&)>&& callback);
+
+    /// GET `/api/td/transfers`（契约 rest §2.9.20）：转账流水列表。
+    /// 参数 `limit`/`cursor`/`accounts`/`date` 与 `get_trades` 同构；`accounts` 缺省 =
+    /// 全部账户（含离线/已删除），不与在线集合求交；缺省 `date` = 当前交易日（无在线账户
+    /// 时 `trading_day:null` + 空 items，仍探测交易库可用性）；指定 `date` = 该日历史直查。
+    /// 参数非法 / 游标非法或作用域不符 → 400 `{"error":"bad request"}`；
+    /// 列表可用/降级 → 200（降级体契约 §2.9.8，无 `market_reason`——不读行情库）。
+    void get_transfers(const drogon::HttpRequestPtr& req,
+                       std::function<void(const drogon::HttpResponsePtr&)>&& callback);
 
     /// GET `/api/td/positions`：参数与 `get_orders` 同构（`limit`/`cursor`/`accounts`）、
     /// 缺省 `date` 时账户范围 = **仪表盘账户范围**（#792：与交易账户页同源，见
@@ -392,6 +408,8 @@ private:
     std::shared_ptr<shm::OrderIdMeta> order_id_meta_;
     /// 细状态领域服务（合规统计端点读 td_status 镜像；见 ctor 注释）。
     std::shared_ptr<TdStatusDomainService> status_domain_;
+    /// 转账流水只读查询（`GET /api/td/transfers`，契约 rest §2.9.20）。
+    std::shared_ptr<TdTransfersQuery> transfers_;
 };
 
 }  // namespace dztrader::webui
