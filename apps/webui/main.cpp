@@ -490,6 +490,9 @@ int main(int argc, char* argv[]) {
                                                  .market = market_db_path_cb};
     auto td_query = std::make_shared<dztrader::webui::TdOrdersQuery>(td_db_paths);
     auto td_trades_query = std::make_shared<dztrader::webui::TdTradesQuery>(td_db_paths);
+    // 转账流水（#933 / 契约 rest §2.9.20）：只读交易库，不读行情库；`accounts` 缺省 =
+    // 全部账户（含离线/已删除），游标坐标与委托/成交同源（时间锚 + 业务键降序）。
+    auto td_transfers_query = std::make_shared<dztrader::webui::TdTransfersQuery>(td_db_paths);
     // 持仓：账户范围与委托/成交同为在线（Ready）账户（ADR 0079 决策 2 / 契约 rest §2.9.1），
     // 时间锚换成各账户锚点日（ADR 0046）；锚点日由查询自己从库里取。
     auto td_positions_query = std::make_shared<dztrader::webui::TdPositionsQuery>(td_db_paths);
@@ -524,7 +527,9 @@ int main(int argc, char* argv[]) {
         repo, td_domain, td_query, td_trades_query, td_positions_query, td_trading_accounts_query,
         td_account_registry, process_mirror, shm_writer, order_id_meta,
         // 合规统计端点（§2.9.14）读 td_status 镜像里的 ext.compliance（#585）。
-        td_status_domain));
+        td_status_domain,
+        // 转账流水只读端点（§2.9.20，#933）。
+        td_transfers_query));
     // 账户注册表读端点 + 账户配置写端点（契约 rest §2.9.7/§2.9.9）
     drogon::app().registerController(std::make_shared<dztrader::webui::TdAccountCtrl>(
         repo, td_account_registry, process_mirror, shm_writer));

@@ -235,9 +235,8 @@ protected:
     /// 模拟前置断线 → 自动重连并走真实 TdSpi 回调把登录链重新推进到 Ready。
     bool reconnect_after_front_disconnect() {
         backend().inject_front_disconnected(0);
-        if (deliver_pending_callbacks() != 1) {
-            return false;
-        }
+        // 不假定待泵队列恰好 1 条：Ready 首查的转账流水响应（#933）可能同时待泵。
+        (void)deliver_pending_callbacks();
         if (!wait_until([this] { return latest_td_state() == "Disconnected"; })) {
             return false;
         }
@@ -2009,6 +2008,92 @@ TEST_F(TdApiAssemblyTest, TransferErrorMsgRedactsPasswordsAcrossCallbacks) {
     EXPECT_EQ(logs.find(bank_pw), std::string::npos);
     EXPECT_EQ(logs.find(future_pw), std::string::npos);
     EXPECT_NE(logs.find("******"), std::string::npos);
+    shutdown_via_frame_and_join();
+}
+
+// ============================================================================
+// #933 转账流水查询（真实 TdApi/TdSpi 装配链路：Ready 首查 + 回调交付 + 落库）
+// ============================================================================
+
+TEST_F(TdApiAssemblyTest, TransferSerialQueryOnReadyThroughRealTdSpiPersistsRows) {
+    // 种子行在登录前设定：Ready 翻转后生产主循环经 TimerQueue 驱动 ReqQryTransferSerial。
+    test::FakeTransferSerialSeed first;
+    first.plate_serial = 11;
+    first.trade_code = "202001";
+    first.bank_serial = "BS11";
+    first.future_serial = 101;
+    first.trade_amount = 1000.0;
+    first.trade_time = "09:30:00";
+    first.availability_flag = '1';
+    test::FakeTransferSerialSeed second;
+    second.plate_serial = 12;
+    second.trade_code = "202002";
+    second.bank_serial = "BS12";
+    second.future_serial = 102;
+    second.trade_amount = 2000.5;
+    second.trade_time = "09:31:00";
+    second.availability_flag = '2';
+    backend().transfer_serials = {first, second};
+
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+
+    // Ready 首查（1 笔）：经生产 TdApi 主循环 / TimerQueue 发出，字段来自 open() 的 broker_id。
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().transfer_serial_query_requests.size() == 1u;
+    })) << "Ready flip must trigger exactly one transfer serial query";
+    {
+        auto guard = backend().lock();
+        ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+        const auto& req = backend().transfer_serial_query_requests[0];
+        EXPECT_EQ(std::string(req.field.BrokerID), kBrokerId);
+        EXPECT_EQ(std::string(req.field.AccountID), kAccountId);
+        EXPECT_EQ(std::string(req.field.BankID), "");
+        EXPECT_EQ(std::string(req.field.CurrencyID), "");
+    }
+
+    // 真实 TdSpi::OnRspQryTransferSerial → 事件队列 → TdApi dispatch → 会话逐行入队落库。
+    ASSERT_TRUE(pump_until([this] {
+        return scalar_int("SELECT COUNT(*) FROM transfer_serials WHERE account_id='acc1'") == 2;
+    })) << "seeded transfer serial rows must be persisted after SPI callback delivery";
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "in");
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "valid");
+    EXPECT_EQ(scalar_text("SELECT direction FROM transfer_serials"
+                          " WHERE serial_key='202002|12|BS12|102'"),
+              "out");
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202002|12|BS12|102'"),
+              "reversed");
+    EXPECT_EQ(scalar_int("SELECT time FROM transfer_serials"
+                         " WHERE serial_key='202001|11|BS11|101'"),
+              9 * 3600 + 30 * 60);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"
+                                   " WHERE serial_key='202002|12|BS12|102'"),
+                     2000.5);
+    EXPECT_EQ(scalar_text("SELECT gateway FROM transfer_serials LIMIT 1"), kGatewayName);
+    const nlohmann::json ext = nlohmann::json::parse(
+        scalar_text("SELECT ext FROM transfer_serials WHERE serial_key='202001|11|BS11|101'"));
+    EXPECT_EQ(ext.at("plate_serial").get<int>(), 11);
+    EXPECT_EQ(ext.at("bank_serial").get<std::string>(), "BS11");
+    EXPECT_EQ(ext.at("availability_flag").get<std::string>(), "1");
+    EXPECT_EQ(latest_td_state(), "Ready");
+
+    // 不轮询：空等一段时间后仍只有这一笔转账流水查询。
+    const bool extra_query = wait_until(
+        [this] {
+            auto guard = backend().lock();
+            return backend().transfer_serial_query_requests.size() > 1u;
+        },
+        std::chrono::milliseconds(200));
+    EXPECT_FALSE(extra_query);
+    {
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    }
     shutdown_via_frame_and_join();
 }
 

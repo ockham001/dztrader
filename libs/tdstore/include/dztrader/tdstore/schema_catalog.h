@@ -7,6 +7,9 @@
  * 版本号即 SQLite `PRAGMA user_version`。无迁移链——版本不符/旧库由 master 启动时改名
  * 重建（ADR 0041）。
  *
+ * 版本 5（#933）：新增 `transfer_serials`（转账流水，UNIQUE `(account_id, date, serial_key)`），
+ * `kTdSchemaVersion` 4 → 5。版本升位触发一次整体重建（旧库按「改名保留 + 新建」处理）。
+ *
  * 版本 4（#739）：新增 `settlement_statements`（结算单归档，PK `(account_id, date)`），
  * `kTdSchemaVersion` 3 → 4。版本升位触发一次整体重建（旧库按「改名保留 + 新建」处理）。
  *
@@ -36,20 +39,22 @@ namespace dztrader::tdstore {
 
 /// 交易库 schema 版本（写入 SQLite `PRAGMA user_version`；只增不改，无迁移链）。
 /// v2 = `instruments` 15 列重建（ADR 0071）；v3 = 降为四张交易表、`instruments` 迁出
-/// （ADR 0073 决策 8）；v4 = 新增 `settlement_statements`（#739）。
+/// （ADR 0073 决策 8）；v4 = 新增 `settlement_statements`（#739）；v5 = 新增
+/// `transfer_serials`（#933）。
 /// 版本不符即改名重建（1.0.0 前无迁移链）。
-inline constexpr int kTdSchemaVersion = 4;
+inline constexpr int kTdSchemaVersion = 5;
 
-/// @name 五张交易表（trade.db 的全部表；ADR 0041 / ADR 0073 决策 8 / #739）
+/// @name 六张交易表（trade.db 的全部表；ADR 0041 / ADR 0073 决策 8 / #739 / #933）
 /// @{
 const dbschema::TableSchema& orders_schema();
 const dbschema::TableSchema& trades_schema();
 const dbschema::TableSchema& positions_schema();
 const dbschema::TableSchema& trading_accounts_schema();
 const dbschema::TableSchema& settlement_statements_schema();
+const dbschema::TableSchema& transfer_serials_schema();
 /// @}
 
-/// 交易库全部表声明（序 = 建表序；五张交易表）
+/// 交易库全部表声明（序 = 建表序；六张交易表）
 std::span<const dbschema::TableSchema> tables();
 
 /// 交易库全部建表 + 建索引 + 表达式索引 DDL（幂等 `IF NOT EXISTS`；建库唯一入口）

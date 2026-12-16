@@ -303,7 +303,8 @@ QueryErrorTarget route_query_error(int request_id,
                                    int account_request_id,
                                    int runtime_account_request_id,
                                    int settlement_request_id,
-                                   int settlement_confirm_request_id) noexcept {
+                                   int settlement_confirm_request_id,
+                                   int runtime_transfer_serial_request_id) noexcept {
     if (request_id <= 0) {
         return QueryErrorTarget::None;
     }
@@ -315,6 +316,10 @@ QueryErrorTarget route_query_error(int request_id,
     }
     if (request_id == account_request_id || request_id == runtime_account_request_id) {
         return QueryErrorTarget::TradingAccount;
+    }
+    // #933: 运行期转账流水查询与资金刷新共用通道、各自独立在途 id。
+    if (request_id == runtime_transfer_serial_request_id) {
+        return QueryErrorTarget::TransferSerial;
     }
     if (request_id == settlement_request_id) {
         return QueryErrorTarget::Settlement;

@@ -90,14 +90,15 @@ TEST_F(TradeDbStartupTest, SeedsCounterFromMaxOrderIdInExistingDb) {
 }
 
 TEST_F(TradeDbStartupTest, OldVersionDbIsRenamedAndRebuilt) {
+    // 版本字面量取非当前值（当前 kTdSchemaVersion=5），确保走「版本不符 → 改名重建」分支。
     {
         SQLite::Database db(path_.string(), SQLite::OPEN_READWRITE | SQLite::OPEN_CREATE);
         db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, trading_day TEXT)");
-        db.exec("PRAGMA user_version=5");
+        db.exec("PRAGMA user_version=6");
     }
     const TradeDbStartupResult result = initialize_trade_db();
     EXPECT_EQ(result.init.status, tdstore::TradeDbInitReport::Status::Rebuilt);
-    EXPECT_EQ(result.init.previous_version, 5);
+    EXPECT_EQ(result.init.previous_version, 6);
     ASSERT_FALSE(result.init.backup_path.empty());
     EXPECT_TRUE(std::filesystem::exists(result.init.backup_path));
     EXPECT_EQ(user_version(), tdstore::kTdSchemaVersion);

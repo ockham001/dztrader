@@ -209,4 +209,19 @@ void bind_settlement_statement(SQLite::Statement& stmt,
     stmt.bind(":ext", r.ext);
 }
 
+void bind_transfer_serial(SQLite::Statement& stmt,
+                          const TransferSerialRecord& r,
+                          std::string_view account_id,
+                          std::string_view gateway) {
+    stmt.bind(":account_id", std::string(account_id));
+    stmt.bind(":date", std::string(r.date));
+    stmt.bind(":time", static_cast<int64_t>(r.time));
+    stmt.bind(":direction", r.direction);
+    stmt.bind(":amount", r.amount);
+    stmt.bind(":status", r.status);
+    stmt.bind(":serial_key", r.serial_key);
+    stmt.bind(":gateway", std::string(gateway));
+    stmt.bind(":ext", r.ext);
+}
+
 }  // namespace dztrader::ctp

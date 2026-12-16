@@ -44,6 +44,13 @@ void bind_settlement_statement(SQLite::Statement& stmt,
                                std::string_view account_id,
                                std::string_view gateway);
 
+/// TransferSerialRecord -> transfer_serials upsert 参数（唯一键 account_id + date +
+/// serial_key；account_id 取会话账户、gateway 取写入来源 td 实例名）。
+void bind_transfer_serial(SQLite::Statement& stmt,
+                          const TransferSerialRecord& record,
+                          std::string_view account_id,
+                          std::string_view gateway);
+
 }  // namespace dztrader::ctp
 
 #endif  // DZTRADER_CTP_TD_PERSIST_ROWS_H_

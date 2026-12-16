@@ -241,7 +241,7 @@ TEST_F(TdSessionLifecycleTest, ReadyDisconnectThenReconnectRebuildsLoginChain) {
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
-    ASSERT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1);
     ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM trading_accounts WHERE date='20261009'"), 1);
 
@@ -259,7 +259,7 @@ TEST_F(TdSessionLifecycleTest, ReadyDisconnectThenReconnectRebuildsLoginChain) {
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
     EXPECT_FALSE(session_->state_machine().status().settlement_unconfirmed);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     // 两条链各发一次登录链请求（认证未经过：auth_code 为空）。
     EXPECT_TRUE(backend().authenticate_requests.empty());
@@ -339,7 +339,7 @@ TEST_F(TdSessionLifecycleTest, LateQueryResponseFromBeforeDisconnectIsDroppedAft
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_EQ(notifications_.size(), notifications_at_ready);
     EXPECT_FALSE(session_->take_cross_day_logout_request());
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     EXPECT_EQ(backend().pending_callback_count(), 0u);
 
     flush_persist();
@@ -352,7 +352,7 @@ TEST_F(TdSessionLifecycleTest, LateQueryResponseFromBeforeDisconnectIsDroppedAft
 TEST_F(TdSessionLifecycleTest, RepeatedDisconnectIgnoredAndIdleDisconnectIsNoop) {
     login_main_to_ready();
     ASSERT_EQ(notifications_.size(), 1u);
-    ASSERT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     deliver_front_disconnected(3);
     ASSERT_EQ(session_->state(), TdState::Disconnected);
@@ -381,7 +381,7 @@ TEST_F(TdSessionLifecycleTest, RepeatedDisconnectIgnoredAndIdleDisconnectIsNoop)
 TEST_F(TdSessionLifecycleTest, DisconnectNotifiesLogoutAndReleasesApi) {
     login_main_to_ready();
     ASSERT_EQ(notifications_.size(), 1u);
-    ASSERT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_FALSE(backend().released);
 
     session_->disconnect();  // notify_user 默认 true：用户主动登出
@@ -446,7 +446,7 @@ TEST_F(TdSessionLifecycleTest, LoginFailedDisconnectThenReconnectReachesReady) {
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
         << "reaching Ready must clear the previous login failure";
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().authenticate_requests.size(), 0u);
     ASSERT_EQ(backend().user_login_requests.size(), 2u);
     ASSERT_EQ(backend().settlement_confirm_requests.size(), 1u);
@@ -488,7 +488,7 @@ TEST_F(TdSessionLifecycleTest, AuthFailedDisconnectThenReconnectReachesReady) {
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value());
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_confirm_requests.size(), 1u);
@@ -531,7 +531,7 @@ TEST_F(TdSessionLifecycleTest, OpenWithAuthCodeReauthenticatesOnReconnect) {
 
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     EXPECT_EQ(std::string(backend().user_login_requests[0].field.Password), "secret");
     EXPECT_EQ(std::string(backend().user_login_requests[0].field.BrokerID), "9999");
@@ -557,7 +557,7 @@ TEST_F(TdSessionLifecycleTest, OpenWithAuthCodeReauthenticatesOnReconnect) {
     EXPECT_EQ(std::string(backend().authenticate_requests[1].field.AppID), "appid1");
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().user_login_requests.size(), 2u);
     ASSERT_EQ(backend().settlement_confirm_requests.size(), 2u);
     ASSERT_EQ(backend().instrument_query_requests.size(), 2u);
@@ -621,7 +621,7 @@ TEST_F(TdSessionLifecycleTest, NewTradingDayReloginRebuildsNewDayRowsAndResetsCo
     EXPECT_EQ(session_->state_machine().status().login_time, "09:00:00");
     EXPECT_EQ(session_->compliance_counters().order_count, 0)
         << "a trading-day rollover through re-login must reset compliance counters";
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE date='20261009'"), 1)
@@ -933,7 +933,7 @@ TEST_F(TdSessionLifecycleTest, TwoSessionsLoginIndependentlyAndIsolateStorage) {
 
     EXPECT_EQ(session_->state(), TdState::Ready);
     EXPECT_EQ(second->session().state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     ASSERT_EQ(notifications_.size(), 1u);
     EXPECT_EQ(notifications_[0].message, "账户 acc1 登录成功");
@@ -1026,7 +1026,7 @@ TEST_F(TdSessionLifecycleTest, FailedSessionDoesNotAffectReadySession) {
     ASSERT_EQ(backend().trading_account_query_requests.size(), 1u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     EXPECT_TRUE(backend().authenticate_requests.empty());
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc1'"), 1);
@@ -1082,7 +1082,7 @@ TEST_F(TdSessionLifecycleTest, SharedTimerQueueAuthTimeoutIsolation) {
     // acc1 继续泵到 Ready（登录响应取消其 10 秒登录定时器）。
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 1u);
@@ -1124,7 +1124,7 @@ TEST_F(TdSessionLifecycleTest, ReconnectWithNewSessionCoordinatesKeepsOldOrderAn
     deliver_front_connected();
     ASSERT_TRUE(pump_to_ready());
     ASSERT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     // 新会话 (2,2) 下注入同一 OrderRef 文本：不得命中旧会话 (1,1) 的本地单，按外部单新建行。
     backend().inject_rtn_order(make_order_field(kTradingDayText, order_ref, /*front_id=*/2,
@@ -1257,7 +1257,7 @@ TEST_F(TdSessionLifecycleTest, IndependentVirtualClocksAndReturnCodes) {
     EXPECT_LT(second->backend().instrument_query_requests[0].clock_ms, 5000);
     EXPECT_EQ(session_->state(), TdState::InstrumentsLoadFailed)
         << "acc2's login chain must not change acc1's state";
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
 
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM positions WHERE account_id='acc2'"), 1);
@@ -1354,7 +1354,7 @@ TEST_F(TdSessionLifecycleTest, TradingAccountWatchdogCancelledByDisconnectAndRec
     deliver_front_connected();
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().trading_account_query_requests.size(), 2u);
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 2u);
@@ -1398,7 +1398,7 @@ TEST_F(TdSessionLifecycleTest, SettlementQueryWatchdogCancelledByDisconnect) {
     deliver_front_connected();
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().settlement_info_query_requests.size(), 2u);
     ASSERT_EQ(notifications_.size(), 2u);
     expect_notification(notifications_[1], DZ_NOTIFY_INFO, false, "账户 acc1 登录成功");
@@ -1499,7 +1499,7 @@ TEST_F(TdSessionLifecycleTest, DisconnectCancelsAuthTimeoutAndStaleTimerDoesNotF
     deliver_front_connected();
     ASSERT_TRUE(pump_to_ready());
     EXPECT_EQ(session_->state(), TdState::Ready);
-    EXPECT_TRUE(timer_queue_.empty());
+    expect_ready_transfer_serial_wake_armed();
     ASSERT_EQ(backend().authenticate_requests.size(), 1u);
     ASSERT_EQ(backend().user_login_requests.size(), 1u);
     ASSERT_EQ(notifications_.size(), 1u);

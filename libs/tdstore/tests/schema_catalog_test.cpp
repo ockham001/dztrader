@@ -508,8 +508,12 @@ protected:
 };
 
 TEST_F(SchemaCatalogTest, DeclaredColumnsMatchCreatedTables) {
-    const TableSchema* cases[] = {&orders_schema(), &trades_schema(), &positions_schema(),
-                                  &trading_accounts_schema(), &settlement_statements_schema()};
+    const TableSchema* cases[] = {&orders_schema(),
+                                  &trades_schema(),
+                                  &positions_schema(),
+                                  &trading_accounts_schema(),
+                                  &settlement_statements_schema(),
+                                  &transfer_serials_schema()};
     for (const TableSchema* schema : cases) {
         EXPECT_EQ(declared_columns(*schema), table_columns(path_, std::string(schema->name)))
             << "schema drift: table=" << schema->name;
@@ -522,9 +526,9 @@ TEST_F(SchemaCatalogTest, SchemaVersionAndTables) {
     SQLite::Statement query(db,
                             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
                             "('orders','trades','positions','trading_accounts',"
-                            "'settlement_statements')");
+                            "'settlement_statements','transfer_serials')");
     ASSERT_TRUE(query.executeStep());
-    EXPECT_EQ(query.getColumn(0).getInt(), 5);
+    EXPECT_EQ(query.getColumn(0).getInt(), 6);
     // AC（#645）：trade.db 中不存在 `instruments` 表（版本升位触发重建后也如此）
     EXPECT_EQ(db.execAndGet("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND "
                             "name='instruments'")
@@ -589,6 +593,19 @@ TEST_F(SchemaCatalogTest, SettlementStatementsColumnsAndKeys) {
     EXPECT_TRUE(unique_key_signatures(path_, "settlement_statements").empty());
 }
 
+// #933：转账流水（可见列 6 列 + 平台内部列 serial_key/gateway/ext）；业务唯一键
+// (account_id, date, serial_key) 表达「同账户同日同笔流水只留一行」，不设主键。
+TEST_F(SchemaCatalogTest, TransferSerialsColumnsAndKeys) {
+    const std::vector<std::string> expected = {"account_id", "date",    "time",
+                                               "direction",  "amount",  "status",
+                                               "serial_key", "gateway", "ext"};
+    EXPECT_EQ(table_columns(path_, "transfer_serials"), expected);
+    EXPECT_TRUE(primary_key_columns(path_, "transfer_serials").empty());
+    const std::vector<std::string> signed_keys = unique_key_signatures(path_, "transfer_serials");
+    ASSERT_EQ(signed_keys.size(), 1u);
+    EXPECT_EQ(signed_keys[0], "account_id, date, serial_key");
+}
+
 // 平台内部列（`gateway`/`ext`）必须声明在表尾：`strategy_visible_columns()` 以
 // "可见列是声明序的一段前缀"实现（span 直接指向声明本身，不复制），夹在中间的内部列
 // 会抛异常。这条不变量把"策略可见列"与声明序绑死（ADR 0044 决策 2/4）。
@@ -612,12 +629,14 @@ TEST_F(SchemaCatalogTest, PlatformInternalColumnsAreDeclaredLast) {
             EXPECT_FALSE(column.platform_internal) << table.name << ": " << column.name;
         }
     }
-    // 五张交易表各 2 个内部列（`gateway`/`ext`）
+    // 五张交易表各 2 个内部列（`gateway`/`ext`）；transfer_serials 3 个
+    // （`serial_key`/`gateway`/`ext`）
     EXPECT_EQ(strategy_visible_columns(orders_schema()).size(), 17u);
     EXPECT_EQ(strategy_visible_columns(trades_schema()).size(), 13u);
     EXPECT_EQ(strategy_visible_columns(positions_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(trading_accounts_schema()).size(), 11u);
     EXPECT_EQ(strategy_visible_columns(settlement_statements_schema()).size(), 4u);
+    EXPECT_EQ(strategy_visible_columns(transfer_serials_schema()).size(), 6u);
 }
 
 TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {
@@ -635,6 +654,9 @@ TEST_F(SchemaCatalogTest, IndexesDeclaredPerSpec) {
               (std::set<std::string>{"idx_taccount_acct_seq", "idx_taccount_account_date"}));
     // #739：主键 (account_id, date) 已承担唯一性，不另建索引。
     EXPECT_TRUE(index_names(path_, "settlement_statements").empty());
+    // #933：业务唯一索引 + 排序表达式索引。
+    EXPECT_EQ(index_names(path_, "transfer_serials"),
+              (std::set<std::string>{"uq_transfer_serials_key", "idx_transfer_serials_sort"}));
 }
 
 TEST_F(SchemaCatalogTest, SortIndexesUse18AnchorExpression) {
@@ -645,6 +667,11 @@ TEST_F(SchemaCatalogTest, SortIndexesUse18AnchorExpression) {
     const std::string trades_sort = index_sql(path_, "idx_trades_sort");
     EXPECT_NE(trades_sort.find("(time + 21600) % 86400"), std::string::npos) << trades_sort;
     EXPECT_NE(trades_sort.find("trade_id"), std::string::npos) << trades_sort;
+    const std::string transfer_serials_sort = index_sql(path_, "idx_transfer_serials_sort");
+    EXPECT_NE(transfer_serials_sort.find("(time + 21600) % 86400"), std::string::npos)
+        << transfer_serials_sort;
+    EXPECT_NE(transfer_serials_sort.find("DESC"), std::string::npos) << transfer_serials_sort;
+    EXPECT_NE(transfer_serials_sort.find("serial_key"), std::string::npos) << transfer_serials_sort;
 }
 
 TEST_F(SchemaCatalogTest, RemovedLegacyColumnsAbsent) {
@@ -683,6 +710,8 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDeclaredKeys) {
               (std::vector<std::string>{"account_id", "date"}));
     EXPECT_EQ(business_key_names(settlement_statements_schema()),
               (std::vector<std::string>{"account_id", "date"}));
+    EXPECT_EQ(business_key_names(transfer_serials_schema()),
+              (std::vector<std::string>{"account_id", "date", "serial_key"}));
 }
 
 TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
@@ -704,6 +733,12 @@ TEST_F(SchemaCatalogTest, BusinessKeyColumnsMatchDatabaseConstraints) {
 
     EXPECT_EQ(join_columns(business_key_names(settlement_statements_schema())),
               join_columns(primary_key_columns(path_, "settlement_statements")));
+
+    const std::vector<std::string> transfer_serials_keys =
+        unique_key_signatures(path_, "transfer_serials");
+    ASSERT_EQ(transfer_serials_keys.size(), 1u);
+    EXPECT_EQ(join_columns(business_key_names(transfer_serials_schema())),
+              transfer_serials_keys[0]);
 }
 
 // 每张表一条结构断言，覆盖四件事（INSERT 列序 / :param 对应 / 冲突目标 / SET 覆盖）。

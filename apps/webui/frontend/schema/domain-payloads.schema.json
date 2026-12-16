@@ -663,6 +663,51 @@
         "reason": { "$ref": "#/$defs/TdDegradedReason" }
       }
     },
+    "TdTransferSerialRow": {
+      "type": "object",
+      "required": ["account_id", "date", "time", "direction", "amount", "status", "ext"],
+      "description": "转账流水行（#933，契约 rest §2.9.20；GET /api/td/transfers 的 items 元素；业务键 = account_id|date|serial_key，serial_key 不对外返回）",
+      "properties": {
+        "account_id": { "type": "string", "description": "账户 ID" },
+        "date": { "type": "string", "description": "交易日 YYYYMMDD" },
+        "time": { "type": "integer", "description": "转账时间：距午夜秒数 0–86399；缺失/非法为 -1（前端显示 —）" },
+        "direction": { "type": "string", "description": "方向：in=入金，out=出金，其余为 unknown（未知值前端显示「未知」）" },
+        "amount": { "type": "number", "description": "转账金额（double 全精度）" },
+        "status": { "type": "string", "description": "状态：valid=有效，reversed=已冲正，unconfirmed=未确认，其余为 unknown（未知值前端显示「未知」）" },
+        "ext": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "CTP TransferSerialField 原始扩展字段（27 键，含 bank_account/plate_serial/bank_serial/future_serial/error_msg 等；服务端已剔除任何密码键；非法 JSON/非对象时为空对象）"
+        }
+      }
+    },
+    "TdTransferListResponse": {
+      "type": "object",
+      "required": ["available", "trading_day", "online_accounts", "items", "next_cursor"],
+      "description": "GET /api/td/transfers 可用响应信封（#933，契约 rest §2.9.20；与委托/成交同形，不读行情库故无 market_reason）",
+      "properties": {
+        "available": { "type": "boolean", "description": "true = 交易库可读" },
+        "trading_day": {
+          "description": "当前交易日 YYYYMMDD；无在线账户时 null",
+          "anyOf": [{ "type": "string" }, { "type": "null" }]
+        },
+        "online_accounts": { "type": "array", "items": { "type": "string" }, "description": "在线（Ready）账户集合；顺序不承诺" },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/TdTransferSerialRow" }, "description": "转账流水行；空数组 = 无数据（不是错误）" },
+        "next_cursor": {
+          "description": "下一页游标；null = 没有更多",
+          "anyOf": [{ "type": "string" }, { "type": "null" }]
+        }
+      }
+    },
+    "TdTransferDegradedResponse": {
+      "type": "object",
+      "required": ["available", "reason"],
+      "description": "GET /api/td/transfers 降级响应（200 + available=false，契约 rest §2.9.20/§2.9.8；只有 available 与 reason）",
+      "properties": {
+        "available": { "type": "boolean", "description": "false = 降级（响应只有 available 与 reason）" },
+        "reason": { "$ref": "#/$defs/TdDegradedReason" }
+      }
+    },
     "TdPositionRow": {
       "type": "object",
       "required": ["account_id", "date", "instrument_id", "exchange_id", "direction", "volume", "frozen_volume", "today_volume", "yd_volume", "price", "price_decimals", "seq"],

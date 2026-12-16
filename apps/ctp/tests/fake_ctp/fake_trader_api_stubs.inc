@@ -71,7 +71,6 @@ int ReqQryOptionSelfClose(CThostFtdcQryOptionSelfCloseField* pQryOptionSelfClose
 int ReqQryInvestUnit(CThostFtdcQryInvestUnitField* pQryInvestUnit, int nRequestID) override;
 int ReqQryCombInstrumentGuard(CThostFtdcQryCombInstrumentGuardField* pQryCombInstrumentGuard, int nRequestID) override;
 int ReqQryCombAction(CThostFtdcQryCombActionField* pQryCombAction, int nRequestID) override;
-int ReqQryTransferSerial(CThostFtdcQryTransferSerialField* pQryTransferSerial, int nRequestID) override;
 int ReqQryAccountregister(CThostFtdcQryAccountregisterField* pQryAccountregister, int nRequestID) override;
 int ReqQryContractBank(CThostFtdcQryContractBankField* pQryContractBank, int nRequestID) override;
 int ReqQryParkedOrder(CThostFtdcQryParkedOrderField* pQryParkedOrder, int nRequestID) override;

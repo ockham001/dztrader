@@ -353,3 +353,47 @@ describe('tdApi 交易账户改密端点（#931 契约 rest §2.9.18）', () => 
     expect((error as ApiError).body?.code).toBe('account_offline')
   })
 })
+
+// 转账流水端点（#933，契约 rest §2.9.20）：GET /api/td/transfers，query 编码与
+// getOrders/getTrades 共用 toQueryString（limit/cursor/date/accounts 同形同序）。
+describe('tdApi 转账流水端点（#933 契约 rest §2.9.20）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function stubFetch(): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response('{}', {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('getTransfers 打 /api/td/transfers；date/accounts/limit/cursor 编码与 getTrades 同形', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getTransfers({
+      limit: 200,
+      cursor: 'c1',
+      date: '20261217',
+      accounts: [' acc_b ', '', 'acc_a'],
+    })
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0])
+      .toBe('/api/td/transfers?limit=200&cursor=c1&date=20261217&accounts=acc_b%2Cacc_a')
+  })
+
+  it('缺省参数不拼 query string；只传 accounts 时只编码 accounts（不出现 date 键）', async () => {
+    const fetchMock = stubFetch()
+
+    await tdApi.getTransfers()
+    await tdApi.getTransfers({ accounts: [' acc_b ', '', 'acc_a'] })
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/td/transfers')
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/td/transfers?accounts=acc_b%2Cacc_a')
+    expect(fetchMock.mock.calls[1][0]).not.toContain('date=')
+  })
+})

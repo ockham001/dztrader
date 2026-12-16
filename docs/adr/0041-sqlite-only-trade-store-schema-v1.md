@@ -45,3 +45,13 @@ Accepted（2026-11-03，交易数据架构调整）
 **决策 2「四表统一带 `date`」在事实层面扩为五表**：`trade.db` 新增第五张交易表 `settlement_statements`（柜台结算单原文归档，schema 版本 4）——主键 `(account_id, date)`、`content` 为 TEXT 原文（登录收尾按柜台 `bIsLast` 拼接的 UTF-8 报文）、`seq` 为**柜台分片序号**（最后一片的 `SequenceNo`），**不是**决策 7 的账户级共享 `seq`。该表不推帧、不参与登录日装载与 `MAX(seq)` 水位，故决策 7 与《帧契约：TD 数据同步》§1 的共享 `seq` 口径**不受影响**；`date` 取柜台返回的结算单交易日（`YYYYMMDD`），同一 `(account_id, date)` 重登覆盖为最新一份（upsert）。
 
 本 ADR 其余决策全部不变：单库 `trade.db`（决策 1）、无迁移链——版本不符即旧库改名保留 + 新建空库（决策 5；schema 3 → 4 的后果与用户批准来源见 [ADR 0073](0073-market-db-split-and-version-policy.md) 的 Amend (#739)）、`gateway` 仅审计列不进唯一键、`date` 表示层 `YYYYMMDD` 等。决策 2 中「持仓 / 资金按四表 `MAX(date)`」已被 ADR 0046 修正为两张快照表，本 Amend 不改变该修正。
+
+## Amend (#933)
+
+**决策 2「四表统一带 `date`」在事实层面扩为六表**：`trade.db` 新增第六张交易表 `transfer_serials`（银期转账流水，schema 版本 4 → 5；ADR 0088 决策 1/2）——公共列取最小集（`account_id` / `date` / `time` / `direction` / `amount` / `status`），按决策 3 保留 `gateway` 审计列与 `ext` 柜台差异 JSON，另设**平台内部派生业务键列** `serial_key`（由 `trade_code`、`plate_serial`、`bank_serial`、`future_serial` 拼接；仅用于唯一约束与全序游标，**不对外返回**、不进 REST）。唯一索引 `(account_id, date, serial_key)`；排序表达式索引 `(account_id, date, ((time + 21600) % 86400) DESC, serial_key)`。`time` = CTP `TradeTime` 墙钟秒 0..86399（缺失 / 非法 = -1）；`direction` 映射 `202001`/`102001` → `in`、`202002`/`102002` → `out`、其余 → `unknown`；`status` 随 `AvailabilityFlag` 更新（`'1'` → `valid`、`'2'` → `reversed`、`'0'` → `unconfirmed`、其余 → `unknown`）。
+
+该表**不设共享 `seq`**（决策 7 不受影响）、不推帧、不进登录日装载、不参与 `MAX(seq)` 水位；按业务键**逐行 upsert**（`status` 随柜台 `AvailabilityFlag` 覆盖为最新态）。`ext` 保存 `CThostFtdcTransferSerialField` 除 `AccountID` 外的 27 个原文值（含映射列原始值，绝不含密码）；`date` 取柜台 `TradingDay` → `YYYYMMDD`，无效时回退 `TradeDate`，两者都无效则跳过该行并 WARN（不使查询失败）。
+
+本 ADR 其余决策全部不变：单库 `trade.db`（决策 1）、无迁移链——版本不符即旧库改名保留 + 新建空库（决策 5；schema 4 → 5 的后果与用户批准来源见 [ADR 0073](0073-market-db-split-and-version-policy.md) 的 Amend (#933)）、`gateway` 仅审计列不进唯一键、`date` 表示层 `YYYYMMDD` 等。
+
+**用户批准事实**：转账流水表结构与回调事件分层由 spec #930 于 2026-12-16 设计会话用户逐条拍板（[ADR 0088](0088-td-transfer-ledger-and-callback-events.md)）；issue [#933](https://github.com/ockham001/dztrader/issues/933) 拍板记录确认 schema v4 → v5、旧库隔离不迁移（同一决定亦记在 ADR 0073 的 Amend (#933)）。

@@ -1222,6 +1222,20 @@ TEST(RouteQueryErrorTest, RoutesSettlementConfirmRequestId) {
     EXPECT_EQ(route_query_error(15, 11, 12, 13, 0, 15, 16), QueryErrorTarget::Settlement);
 }
 
+TEST(RouteQueryErrorTest, RoutesRuntimeTransferSerialRequestId) {
+    // #933: 运行期转账流水查询有独立在途 id（第 8 参数），与资金刷新/结算单互不串位。
+    EXPECT_EQ(route_query_error(17, 11, 12, 13, 14, 15, 16, 17), QueryErrorTarget::TransferSerial);
+    EXPECT_EQ(route_query_error(17, 11, 12, 13, 0, 0, 0, 0), QueryErrorTarget::None);
+    // 0 = 未在途：回显 0 不算匹配（迟到/默认值不得路由）。
+    EXPECT_EQ(route_query_error(0, 11, 12, 13, 0, 0, 0, 0), QueryErrorTarget::None);
+    EXPECT_EQ(route_query_error(-1, 11, 12, 13, 0, 0, 0, -1), QueryErrorTarget::None);
+    // 与其余在途 id 同时在场时各归各的。
+    EXPECT_EQ(route_query_error(14, 11, 12, 13, 14, 15, 16, 17), QueryErrorTarget::TradingAccount);
+    EXPECT_EQ(route_query_error(16, 11, 12, 13, 14, 15, 16, 17),
+              QueryErrorTarget::SettlementConfirm);
+    EXPECT_EQ(route_query_error(15, 11, 12, 13, 14, 15, 16, 17), QueryErrorTarget::Settlement);
+}
+
 // ============================================================================
 // 结算单原文拼接 (#739): 分片按 SequenceNo 稳定排序后**逐字节**拼接, 空片不引入字符
 // ============================================================================

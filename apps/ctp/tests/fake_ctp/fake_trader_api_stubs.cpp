@@ -188,8 +188,6 @@ int FakeTraderApi::ReqQryCombInstrumentGuard(CThostFtdcQryCombInstrumentGuardFie
 
 int FakeTraderApi::ReqQryCombAction(CThostFtdcQryCombActionField*, int) { return 0; }
 
-int FakeTraderApi::ReqQryTransferSerial(CThostFtdcQryTransferSerialField*, int) { return 0; }
-
 int FakeTraderApi::ReqQryAccountregister(CThostFtdcQryAccountregisterField*, int) { return 0; }
 
 int FakeTraderApi::ReqQryContractBank(CThostFtdcQryContractBankField*, int) { return 0; }

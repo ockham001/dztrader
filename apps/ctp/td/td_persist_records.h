@@ -242,6 +242,22 @@ struct SettlementStatementRecord {
     std::string ext = "{}";  ///< 柜台扩展 JSON (settlement_id/broker_id/currency_id/fragments)
 };
 
+// ============================================================================
+// #933 转账流水（对应 transfer_serials 表, UNIQUE(account_id, date, serial_key)）：
+// td 运行期查询 `ReqQryTransferSerial` 逐行 upsert 的落库形态。
+// `date/time/direction/amount/status` 为策略可见列（前 5 个业务列，加 account_id）；
+// `serial_key`/`ext` 为平台内部列（gateway 由写入者传入）。
+// ============================================================================
+struct TransferSerialRecord {
+    char date[9]{};          ///< "YYYYMMDD"（CTP TradingDay；无效时回退 TradeDate，仍无效跳过行）
+    int32_t time = -1;       ///< CTP TradeTime 墙钟秒 0..86399；缺失/非法 = -1
+    std::string direction;   ///< TradeCode 映射：in / out / unknown
+    double amount = 0.0;     ///< CTP TradeAmount 全精度
+    std::string status;      ///< AvailabilityFlag 映射：valid / reversed / unconfirmed / unknown
+    std::string serial_key;  ///< platform_internal 派生业务键 trade_code|plate|bank|future
+    std::string ext = "{}";  ///< CTP 原文 27 键 JSON（绝不含密码）
+};
+
 }  // namespace dztrader::ctp
 
 #endif  // DZTRADER_CTP_TD_PERSIST_RECORDS_H_

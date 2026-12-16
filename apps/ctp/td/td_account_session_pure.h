@@ -277,6 +277,7 @@ enum class QueryErrorTarget : uint8_t {
     Instrument,
     Position,
     TradingAccount,
+    TransferSerial,     ///< 运行期转账流水查询 (#933): 失败非致命, 走通道退避/耗尽语义
     Settlement,         ///< 结算单查询 (#739): 失败非致命, 处理完照常推进登录收尾
     SettlementConfirm,  ///< 结算单确认 (#790): 柜台经错误响应拒绝时保留错误码, 走结算失败出口
 };
@@ -288,13 +289,15 @@ enum class QueryErrorTarget : uint8_t {
 /// @param settlement_request_id 登录收尾结算单查询的在途 id (#739)
 /// @param settlement_confirm_request_id 登录链结算单确认的在途 id (#790; 该请求不是查询,
 ///        但柜台也可能经 `OnRspError` 拒绝它 —— 不归位就会被误报成超时)
+/// @param runtime_transfer_serial_request_id 运行期转账流水查询的在途 id (#933)
 QueryErrorTarget route_query_error(int request_id,
                                    int instrument_request_id,
                                    int position_request_id,
                                    int account_request_id,
                                    int runtime_account_request_id = 0,
                                    int settlement_request_id = 0,
-                                   int settlement_confirm_request_id = 0) noexcept;
+                                   int settlement_confirm_request_id = 0,
+                                   int runtime_transfer_serial_request_id = 0) noexcept;
 
 /// 结算单确认响应的接受判据 (#790, 契约 td-status §2.2/§2.5)。
 ///

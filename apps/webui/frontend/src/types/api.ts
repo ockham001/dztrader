@@ -9,6 +9,7 @@ import type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdOrderListResponse, TdOrderDegradedResponse,
   TdRecentPayload, TdRecentEvent,
   TdTradeListResponse, TdTradeDegradedResponse,
+  TdTransferSerialRow, TdTransferListResponse, TdTransferDegradedResponse,
   TdPositionListResponse, TdPositionDegradedResponse,
   TdTradingAccountRow, TdTradingAccountListResponse, TdTradingAccountDegradedResponse,
   TdStatsDegradedReason, TdStatsValues, TdStatsAvailable, TdStatsDegraded,
@@ -25,6 +26,7 @@ export type {
   TdOrderRow, TdTradeRow, TdPositionRow, TdOrderListResponse, TdOrderDegradedResponse,
   TdRecentPayload, TdRecentEvent,
   TdTradeListResponse, TdTradeDegradedResponse,
+  TdTransferSerialRow, TdTransferListResponse, TdTransferDegradedResponse,
   TdPositionListResponse, TdPositionDegradedResponse,
   TdTradingAccountRow, TdTradingAccountListResponse, TdTradingAccountDegradedResponse,
   TdStatsDegradedReason, TdStatsValues, TdStatsAvailable, TdStatsDegraded,
@@ -64,6 +66,19 @@ export type TdOrdersResponse =
 export type TdTradesResponse =
   | (TdTradeListResponse & { available: true })
   | (TdTradeDegradedResponse & { available: false })
+
+/**
+ * `GET /api/td/transfers` 的响应（#933，契约 rest §2.9.20）：与 `TdOrdersResponse` /
+ * `TdTradesResponse` **同形同写法**——可用信封与降级信封共用 `available` 判别位，降级时
+ * 响应只有 available 与 reason（交易库 §2.9.8 五码；不读行情库，故没有 `market_reason`）。
+ *
+ * 生成物把 `available` 声明为 `boolean`（契约就是 bool），这里用交叉类型收窄成字面量，
+ * 从而得到真正的判别联合：`available === false` 后可读 `reason`，=== true 分支里
+ * `items` / `trading_day` / `next_cursor` 均可用，无需 as 断言。
+ */
+export type TdTransfersResponse =
+  | (TdTransferListResponse & { available: true })
+  | (TdTransferDegradedResponse & { available: false })
 
 /**
  * `GET /api/td/stats` 的响应：可用信封与降级信封共用 `available` 判别位（契约 rest §2.9.5）。

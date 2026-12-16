@@ -259,6 +259,16 @@ private:
                 session_->on_rsp_qry_trading_account(field);
                 return;
             }
+            case FakeCallbackKind::kRspQryTransferSerial: {
+                OnRspQryTransferSerialField field{};
+                field.transfer_serial = callback.transfer_serial;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_qry_transfer_serial(field);
+                return;
+            }
             case FakeCallbackKind::kRspQrySettlementInfo: {
                 OnRspQrySettlementInfoField field{};
                 field.settlement_info = callback.settlement_info;

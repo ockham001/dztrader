@@ -3442,7 +3442,12 @@ TEST_F(TdPositionLifecycleTest, SettlementQuerySendRejectionStillReachesReadyWit
     EXPECT_EQ(session_->state_machine().status().progress_desc, "就绪");
     EXPECT_FALSE(session_->state_machine().status().last_error.has_value())
         << "the settlement query is not a login-chain failure stage: nothing may be written there";
-    EXPECT_TRUE(timer_queue_.empty()) << "the failed send must not leave a watchdog armed";
+    // #933：Ready 翻转会置脏转账流水首查并排定 lane 唤醒；登录链看门狗仍必须全部撤掉，
+    // 故队列中唯一可剩的定时器下次超时 <= pacer 最小间隔 1100ms。
+    EXPECT_FALSE(timer_queue_.empty())
+        << "Ready flip must arm the transfer serial first-query wake";
+    EXPECT_LE(timer_queue_.next_timeout(), std::chrono::milliseconds(1100))
+        << "the failed settlement send must not leave a watchdog armed";
 
     // 通知 = 本次结算单 WARN（popup=false：归档是附加功能，不打扰盯盘）。#792 起合约查询
     // 收口 INFO 只在 `sync_instruments` 开启时推送，本链未开（默认 false）→ 只有这一条；
@@ -3495,7 +3500,11 @@ TEST_F(TdPositionLifecycleTest, SettlementQueryTimeoutStillReachesReadyWithWarn)
     EXPECT_EQ(notifications_.back().level, DZ_NOTIFY_WARN);
     EXPECT_FALSE(notifications_.back().popup);
     EXPECT_EQ(notifications_.back().message, "结算单查询失败，不影响登录");
-    EXPECT_TRUE(timer_queue_.empty()) << "the watchdog callback must clear its own timer id";
+    // #933：Ready 翻转排定转账流水首查 wake；结算单看门狗自身必须已撤掉（只余 <= 1100ms 唤醒）。
+    EXPECT_FALSE(timer_queue_.empty())
+        << "Ready flip must arm the transfer serial first-query wake";
+    EXPECT_LE(timer_queue_.next_timeout(), std::chrono::milliseconds(1100))
+        << "the watchdog callback must clear its own timer id";
     flush_persist();
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM settlement_statements"), 0);
 }

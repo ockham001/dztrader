@@ -287,6 +287,21 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
                                              double volume_multiple,
                                              UnknownEnumSink* unknown = nullptr) noexcept;
 
+/// CTP TransferSerialField -> TransferSerialRecord（#933 转账流水落库行）。
+///
+/// - `date`：取 `TradingDay`（去 NUL/空白）；非法 8 位日历日回退 `TradeDate`；两者都非法
+///   返回 nullopt（调用方 WARN 跳过该行，不使整次查询失败）。
+/// - `time`：`TradeTime` 经 `parse_ctp_time`（非法/缺失 = -1）。
+/// - `direction`：`TradeCode` `202001`/`102001` → `in`，`202002`/`102002` → `out`，
+///   其余 → `unknown`。
+/// - `amount`：`TradeAmount`；非有限值返回 nullopt（调用方 WARN 跳过该行）。
+/// - `status`：`AvailabilityFlag`（trim 取首字符）`'1'` → `valid`，`'2'` → `reversed`，
+///   `'0'` → `unconfirmed`，其余 → `unknown`。
+/// - `serial_key`：`trade_code|plate_serial|bank_serial|future_serial`（同设计 §1）。
+/// - `ext`：CTP 原文 27 键 JSON（`ErrorMsg` 按 GBK→UTF-8），不含 `AccountID`、不含密码。
+std::optional<TransferSerialRecord> to_transfer_serial_record(
+    const CThostFtdcTransferSerialField& f);
+
 }  // namespace dztrader::ctp
 
 #endif  // DZTRADER_CTP_TD_CTP_MAPPING_H_

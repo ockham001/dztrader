@@ -1,10 +1,13 @@
 #include "td/td_ctp_mapping.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <format>
 #include <string_view>
+
+#include <nlohmann/json.hpp>
 
 #include <dztrader/core/encoding.h>     // to_utf8_from_gbk
 #include <dztrader/core/exchange.h>     // is_cn_futures（instrument_id 命名空间判定）
@@ -753,6 +756,138 @@ std::optional<DzPositionInfo> to_dz_position(const CThostFtdcInvestorPositionFie
     r.date = trading_day;
 
     return r;
+}
+
+// ============================================================================
+// to_transfer_serial_record: CTP TransferSerialField -> TransferSerialRecord (#933)
+// ============================================================================
+
+namespace {
+
+/// CTP 定长字符数组 -> std::string（按 NUL 截断并去掉首尾空白，含 NUL/空白）。
+template <std::size_t N>
+std::string trim_ctp_string(const char (&field)[N]) {
+    std::size_t len = 0;
+    while (len < N && field[len] != '\0') {
+        ++len;
+    }
+    auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    std::size_t begin = 0;
+    while (begin < len && is_space(field[begin])) {
+        ++begin;
+    }
+    std::size_t end = len;
+    while (end > begin && is_space(field[end - 1])) {
+        --end;
+    }
+    return std::string(field + begin, end - begin);
+}
+
+/// 单个 CTP char 枚举字段（非数组，如 AvailabilityFlag/BankAccType）-> 去空白后的首字符。
+char single_ctp_char(char field) noexcept {
+    if (field == ' ' || field == '\t' || field == '\r' || field == '\n') {
+        return '\0';
+    }
+    return field;
+}
+
+/// 单字符字段 -> ext 字符串（空字符 = 空串）。
+std::string single_ctp_char_string(char field) {
+    const char c = single_ctp_char(field);
+    return c == '\0' ? std::string() : std::string(1, c);
+}
+
+/// 8 位日历日文本是否合法 YYYYMMDD（parse_ctp_date 非 DZ_DATE_NA 即合法）。
+bool is_valid_8digit_date(const std::string& text) noexcept {
+    return text.size() == 8 && parse_ctp_date(text.c_str()) != DZ_DATE_NA;
+}
+
+/// TradeCode -> direction（in / out / unknown；#933 设计 §1）。
+std::string transfer_direction_from_trade_code(const std::string& trade_code) {
+    if (trade_code == "202001" || trade_code == "102001") {
+        return "in";
+    }
+    if (trade_code == "202002" || trade_code == "102002") {
+        return "out";
+    }
+    return "unknown";
+}
+
+/// AvailabilityFlag（首字符）-> status（valid / reversed / unconfirmed / unknown；#933 设计 §1）。
+std::string transfer_status_from_availability(char flag) {
+    switch (single_ctp_char(flag)) {
+        case '1':
+            return "valid";
+        case '2':
+            return "reversed";
+        case '0':
+            return "unconfirmed";
+        default:
+            return "unknown";
+    }
+}
+
+}  // namespace
+
+std::optional<TransferSerialRecord> to_transfer_serial_record(
+    const CThostFtdcTransferSerialField& f) {
+    // date: TradingDay 优先，非法回退 TradeDate，两者都非法则跳过该行。
+    std::string date = trim_ctp_string(f.TradingDay);
+    if (!is_valid_8digit_date(date)) {
+        date = trim_ctp_string(f.TradeDate);
+    }
+    if (!is_valid_8digit_date(date)) {
+        return std::nullopt;
+    }
+    // amount: 非有限值（NaN/Inf）跳过该行（JSON number 与业务语义都不接受）。
+    if (!std::isfinite(f.TradeAmount)) {
+        return std::nullopt;
+    }
+
+    TransferSerialRecord rec{};
+    copy_string(rec.date, date.c_str(), /*truncate=*/true);
+    rec.time = parse_ctp_time(f.TradeTime);
+    rec.direction = transfer_direction_from_trade_code(trim_ctp_string(f.TradeCode));
+    rec.amount = f.TradeAmount;
+    rec.status = transfer_status_from_availability(f.AvailabilityFlag);
+
+    const std::string trade_code = trim_ctp_string(f.TradeCode);
+    const std::string bank_serial = trim_ctp_string(f.BankSerial);
+    rec.serial_key = trade_code + "|" + std::to_string(f.PlateSerial) + "|" + bank_serial + "|" +
+                     std::to_string(f.FutureSerial);
+
+    // ext: CTP 原文 27 键（设计 §1；`AccountID` 已由公共列承载，不进 ext；绝不含密码）。
+    // 键名逐字面写出：docs/frame_contracts/rest.md 的 ext 键表以代码字面为符号真相源。
+    nlohmann::json ext = nlohmann::json::object();
+    ext["plate_serial"] = f.PlateSerial;
+    ext["trade_date"] = trim_ctp_string(f.TradeDate);
+    ext["trading_day"] = trim_ctp_string(f.TradingDay);
+    ext["trade_time"] = trim_ctp_string(f.TradeTime);
+    ext["trade_code"] = trade_code;
+    ext["session_id"] = f.SessionID;
+    ext["bank_id"] = trim_ctp_string(f.BankID);
+    ext["bank_branch_id"] = trim_ctp_string(f.BankBranchID);
+    ext["bank_acc_type"] = single_ctp_char_string(f.BankAccType);
+    ext["bank_account"] = trim_ctp_string(f.BankAccount);
+    ext["bank_serial"] = bank_serial;
+    ext["broker_id"] = trim_ctp_string(f.BrokerID);
+    ext["broker_branch_id"] = trim_ctp_string(f.BrokerBranchID);
+    ext["future_acc_type"] = single_ctp_char_string(f.FutureAccType);
+    ext["investor_id"] = trim_ctp_string(f.InvestorID);
+    ext["future_serial"] = f.FutureSerial;
+    ext["id_card_type"] = single_ctp_char_string(f.IdCardType);
+    ext["identified_card_no"] = trim_ctp_string(f.IdentifiedCardNo);
+    ext["currency_id"] = trim_ctp_string(f.CurrencyID);
+    ext["trade_amount"] = f.TradeAmount;
+    ext["cust_fee"] = f.CustFee;
+    ext["broker_fee"] = f.BrokerFee;
+    ext["availability_flag"] = single_ctp_char_string(f.AvailabilityFlag);
+    ext["operator_code"] = trim_ctp_string(f.OperatorCode);
+    ext["bank_new_account"] = trim_ctp_string(f.BankNewAccount);
+    ext["error_id"] = f.ErrorID;
+    ext["error_msg"] = dztrader::to_utf8_from_gbk(trim_ctp_string(f.ErrorMsg));
+    rec.ext = ext.dump();
+    return rec;
 }
 
 }  // namespace dztrader::ctp

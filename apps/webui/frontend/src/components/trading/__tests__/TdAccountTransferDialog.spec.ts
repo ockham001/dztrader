@@ -13,7 +13,7 @@ import {
   resetTdTransferForTest,
   TD_TRANSFER_RTN_TIMEOUT_MS,
 } from '@/composables/tdTransfer'
-import type { TdTransferDirection, TdTransferRsp } from '@/types/api'
+import type { TdTransferDirection, TdTransferRsp, TdTransferSerialRow, TdTransfersResponse } from '@/types/api'
 
 // 交易账户出入金弹窗（#932；契约 rest §2.9.19 / 契约 webui-ws §5 第 22 条）。
 // 覆盖：入金/出金切换与默认值、label 配对、基本校验（金额/必填/字节上限）、二次确认与摘要、
@@ -22,7 +22,7 @@ import type { TdTransferDirection, TdTransferRsp } from '@/types/api'
 // 非敏感 localStorage（用户+账户隔离、回填、不串、密码不落盘/不回显/成功关闭清空）、无障碍。
 
 vi.mock('@/api/td', () => ({
-  tdApi: { submitTransfer: vi.fn() },
+  tdApi: { submitTransfer: vi.fn(), getTransfers: vi.fn() },
 }))
 
 let wrapper: VueWrapper | null = null
@@ -209,7 +209,8 @@ describe('TdAccountTransferDialog · 表单语义与基本校验', () => {
       expect(labelEl.exists(), `aria-labelledby=${labelledby} 未指向元素`).toBe(true)
       return labelEl.text()
     })
-    expect(groupLabels).toEqual(['资金方向', '客户类型'])
+    // #933：顶部由「资金方向」两项扩为「入金/出金/当日流水」三项，组标签相应改为「操作类型」
+    expect(groupLabels).toEqual(['操作类型', '客户类型'])
   })
 
   it('切换出金与客户类型：选中态与提示更新，表单值保留', async () => {
@@ -1027,5 +1028,173 @@ describe('TdAccountTransferDialog · 无障碍', () => {
     await vi.advanceTimersByTimeAsync(TD_TRANSFER_RTN_TIMEOUT_MS)
     await nextTick()
     expect(w.find('[data-test="td-transfer-unconfirmed"]').attributes('role')).toBe('status')
+  })
+})
+
+// #933：顶部切换扩为三项「入金 / 出金 / 当日流水」；当日流水为只读面板（纯 REST、不注册新 WS），
+// 不出现入金/出金表单与提交/取消按钮，切回保留表单状态，关闭重开回到默认入金。
+describe('TdAccountTransferDialog · 当日流水 tab（#933）', () => {
+  function serialRow(overrides: Partial<TdTransferSerialRow> = {}): TdTransferSerialRow {
+    return {
+      account_id: 'account_001',
+      date: '20261217',
+      time: 34200,
+      direction: 'in',
+      amount: 1000,
+      status: 'valid',
+      ext: {
+        trade_code: '202001',
+        bank_account: '6222020200112233',
+        plate_serial: 1001,
+        bank_serial: 'B-1001',
+        future_serial: 2002,
+        error_msg: '',
+      },
+      ...overrides,
+    }
+  }
+
+  function transfersResponse(
+    items: TdTransferSerialRow[],
+    overrides: Partial<TdTransfersResponse> = {},
+  ): TdTransfersResponse {
+    return {
+      available: true,
+      trading_day: '20261217',
+      online_accounts: ['account_001'],
+      items,
+      next_cursor: null,
+      ...overrides,
+    } as TdTransfersResponse
+  }
+
+  it('三项切换：默认入金；切到当日流水加载流水、不调用 submitTransfer、不显示表单与提交/取消按钮', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([serialRow()]))
+    const w = mountDialog()
+
+    const inBtn = w.find('[data-test="td-transfer-direction-in"]')
+    const outBtn = w.find('[data-test="td-transfer-direction-out"]')
+    const serialsBtn = w.find('[data-test="td-transfer-tab-serials"]')
+    expect(inBtn.attributes('aria-pressed')).toBe('true')
+    expect(outBtn.attributes('aria-pressed')).toBe('false')
+    expect(serialsBtn.attributes('aria-pressed')).toBe('false')
+    expect(serialsBtn.classes()).toContain('ds-btn--secondary')
+    expect(tdApi.getTransfers).not.toHaveBeenCalled()
+
+    await serialsBtn.trigger('click')
+    await flushPromises()
+
+    expect(serialsBtn.attributes('aria-pressed')).toBe('true')
+    expect(serialsBtn.classes()).toContain('ds-btn--primary')
+    expect(inBtn.attributes('aria-pressed')).toBe('false')
+    expect(outBtn.attributes('aria-pressed')).toBe('false')
+    // 只带 accounts:[accountId]；缺省 date 由服务端解释为当前交易日
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+    expect(tdApi.getTransfers).toHaveBeenCalledWith({ accounts: ['account_001'] })
+    expect(vi.mocked(tdApi.getTransfers).mock.calls[0][0]).not.toHaveProperty('date')
+    expect(tdApi.submitTransfer).not.toHaveBeenCalled()
+
+    // 流水面板可见；入金/出金表单与 footer 提交/取消逻辑隐藏，仅保留关闭
+    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(true)
+    expect(w.findAll('[data-test="td-transfer-serial-row"]')).toHaveLength(1)
+    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-direction-hint"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-next"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-cancel"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-submit"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-close"]').exists()).toBe(true)
+  })
+
+  it('切回入金/出金：保留表单状态与提示；既有出金提交与等待态行为不回归', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([]))
+    const w = mountDialog()
+    await fill(w, { toConfirm: false, amount: '88.5', bankAccount: '6222000000000009' })
+
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(true)
+    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(false)
+
+    // 直接点「出金」：切回表单并保留已填值
+    await w.find('[data-test="td-transfer-direction-out"]').trigger('click')
+    expect(w.find('[data-test="td-transfer-direction-out"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-direction-hint"]').text()).toContain('202002')
+    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('88.5')
+    expect((w.find('[data-test="td-transfer-bank-account"]').element as HTMLInputElement).value)
+      .toBe('6222000000000009')
+
+    // 既有提交流程照常工作（确认 → 提交 → 等待态）
+    await w.find('[data-test="td-transfer-next"]').trigger('click')
+    await nextTick()
+    expect(w.find('[data-test="td-transfer-confirm-summary"]').text()).toContain('出金')
+    vi.mocked(tdApi.submitTransfer).mockResolvedValue({ ok: true, request_id: 42 })
+    await w.find('[data-test="td-transfer-submit"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.submitTransfer).toHaveBeenCalledTimes(1)
+    expect(tdApi.submitTransfer).toHaveBeenCalledWith('account_001', expect.objectContaining({
+      direction: 'out',
+      amount: 88.5,
+      bank_account: '6222000000000009',
+    }))
+    expect(w.find('[data-test="td-transfer-waiting"]').exists()).toBe(true)
+  })
+
+  it('降级集成：available:false 展示降级文案、不显示行、不当作空；仍可关闭并回到默认入金', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue({ available: false, reason: 'schema_mismatch' })
+    const w = mountDialog()
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+
+    const degraded = w.find('[data-test="td-transfer-serials-degraded"]')
+    expect(degraded.exists()).toBe(true)
+    expect(degraded.text()).toContain('交易库版本与当前程序不符')
+    expect(w.find('[data-test="td-transfer-serials-empty"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-serials-error"]').exists()).toBe(false)
+    expect(w.find('[data-test="td-transfer-serial-row"]').exists()).toBe(false)
+
+    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    expect(w.emitted('close')).toBeTruthy()
+    expect(tdApi.submitTransfer).not.toHaveBeenCalled()
+  })
+
+  it('关闭并重新打开：回到默认入金（表单可见、流水卸载），再次切到当日流水会重新加载', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([serialRow()]))
+    const w = mountDialog()
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    await w.find('[data-test="td-transfer-close"]').trigger('click')
+    await w.setProps({ open: false })
+    await nextTick()
+    await w.setProps({ open: true })
+    await nextTick()
+
+    expect(w.find('[data-test="td-transfer-direction-in"]').attributes('aria-pressed')).toBe('true')
+    expect(w.find('[data-test="td-transfer-tab-serials"]').attributes('aria-pressed')).toBe('false')
+    expect(w.find('[data-test="td-transfer-amount"]').exists()).toBe(true)
+    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({ accounts: ['account_001'] })
+  })
+
+  it('从当日流水切到出金再切回当日流水：再次挂载触发新的加载（表单值仍保留）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(transfersResponse([]))
+    const w = mountDialog()
+    await fill(w, { toConfirm: false, amount: '66' })
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="td-transfer-direction-in"]').trigger('click')
+    expect(w.find('[data-test="td-transfer-serials"]').exists()).toBe(false)
+    expect((w.find('[data-test="td-transfer-amount"]').element as HTMLInputElement).value).toBe('66')
+    await w.find('[data-test="td-transfer-tab-serials"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
   })
 })
