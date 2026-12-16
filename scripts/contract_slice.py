@@ -86,14 +86,18 @@ USAGE = (
 )
 
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^(#{2,6})\s+(\d+(?:\.\d+){0,3})(?:\.)?(?:\s+(.*))?$")
+# 节号文法（1–4 段数字点号）的唯一模式：编号标题 / section 参数 / outline 原样行共用（#941）。
+_SECTION_NUMBER_PATTERN = r"\d+(?:\.\d+){0,3}"
+_HEADING_RE = re.compile(
+    r"^(#{2,6})\s+(" + _SECTION_NUMBER_PATTERN + r")(?:\.)?(?:\s+(.*))?$"
+)
 # 非编号标题（`### 数据结构`）：`docs/frame_contracts/` 25 份契约里 17 份只有这种形态，
 # 按 `§N` 切不了 (#480)。`--outline` 与按标题名切节都走这个正则。
 _PLAIN_HEADING_RE = re.compile(r"^(#{2,6})\s+(.+?)\s*#*\s*$")
-_SECTION_ARG_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+_SECTION_ARG_RE = re.compile(r"^" + _SECTION_NUMBER_PATTERN + r"$")
 # `--outline` 编号标题原样行（`§2.2 领域消息（广播帧，data 键）` / `4 标题`）：
 # 首个 `§?N` 后紧跟空白+标题文本即按编号 N 切节，标题文本不参与匹配（#941）。
-_OUTLINE_NUMBERED_RE = re.compile(r"^§?\s*(\d+(?:\.\d+){0,3})\s+\S")
+_OUTLINE_NUMBERED_RE = re.compile(r"^§?\s*(" + _SECTION_NUMBER_PATTERN + r")\s+\S")
 
 
 @dataclass(frozen=True)
@@ -182,7 +186,9 @@ def title_of_heading(title: str) -> str:
     return _HEADING_NUMBER_PREFIX_RE.sub("", title).strip()
 
 
-_HEADING_NUMBER_PREFIX_RE = re.compile(r"^\d+(?:\.\d+){0,3}\.?[\s\u3000]*")
+_HEADING_NUMBER_PREFIX_RE = re.compile(
+    r"^" + _SECTION_NUMBER_PATTERN + r"\.?[\s\u3000]*"
+)
 
 
 def contract_paths(contract_dir: Path) -> dict[str, Path]:
@@ -1109,6 +1115,11 @@ def selftest() -> tuple[int, str, str]:
         rc, out, err = run(["sample", "§999 不存在"], contract_dir, docs_dir)
         check("unknown numbered outline row exits 1 without title fallback",
               rc == 1 and out == "" and "unknown section" in err and "unknown heading" not in err,
+              f"rc={rc} out={out!r} err={err!r}")
+
+        rc, out, err = run(["sample", "§999"], contract_dir, docs_dir)
+        check("canonical single-section error keeps legacy message without argument=",
+              rc == 1 and out == "" and "section=§999" in err and "argument=" not in err,
               f"rc={rc} out={out!r} err={err!r}")
 
         for bad_arg in ("§x 标题", "§4x 标题", "§1.2.3.4.5 标题", "3D 渲染", "§数据结构"):

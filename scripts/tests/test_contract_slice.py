@@ -600,6 +600,14 @@ class MiniContractTest(unittest.TestCase):
         self.assertIn("unknown heading", result_title.stderr)
         self.assertIn("不存在的标题", result_title.stderr)
 
+    def test_canonical_single_section_error_keeps_legacy_message(self) -> None:
+        self._write_outline_fixture()
+        result = self._run("rules", "§999")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("section=§999", result.stderr)
+        self.assertNotIn("argument=", result.stderr)
+
     def test_all_syntax_checked_before_target_resolution(self) -> None:
         # 目标也不存在时，写法错误仍先报 exit 2（不是 unknown contract 的 exit 1）。
         result = self._run("ghost", "§1", "§x 标题")
