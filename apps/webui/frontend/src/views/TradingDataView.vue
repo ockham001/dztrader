@@ -2,7 +2,8 @@
 /**
  * 交易数据页（#246/#247/#248；#737 起为**历史直查入口**）。
  *
- * ## 页面口径（#737，ADR 0079 决策 3/4/6；#738 追加持仓/资金 tab；#739 追加结算单 tab）
+ * ## 页面口径（#737，ADR 0079 决策 3/4/6；#738 追加持仓/资金 tab；#739 追加结算单 tab；
+ * #935 追加转账流水 tab）
  *
  * 先并行拉「有数据的交易日」与「交易库中出现过的账户」，默认选中最近一个有数据的交易日；
  * 各 tab 按选中交易日 + 账户集走 REST 直查（tab 内是组件局部历史查询状态，不接 WS）。
@@ -37,6 +38,7 @@ import PositionsTab from '@/components/trading/PositionsTab.vue'
 import SettlementTab from '@/components/trading/SettlementTab.vue'
 import StatsBar from '@/components/trading/StatsBar.vue'
 import TradesTab from '@/components/trading/TradesTab.vue'
+import TransfersTab from '@/components/trading/TransfersTab.vue'
 import TradingDaySelect from '@/components/trading/TradingDaySelect.vue'
 import { tdApi } from '@/api/td'
 import type { TdHistoryAccountEntry } from '@/api/td'
@@ -199,6 +201,14 @@ const TAB_DEFS = computed<TradingDataTabDef[]>(() => [
     label: '结算单',
     dataTest: 'td-tab-settlements',
     component: SettlementTab,
+    props: tabProps.value,
+  },
+  // #935：转账流水（第 6 个 tab，追加在最后；纯 REST 直查 + 游标分页，不注册 WS）
+  {
+    key: 'transfers',
+    label: '转账流水',
+    dataTest: 'td-tab-transfers',
+    component: TransfersTab,
     props: tabProps.value,
   },
 ])

@@ -5,7 +5,8 @@
  *
  * 断言外部可观察行为：响应形状 / 排序 / 去重 / 降级原因码，不断言 SQL 文本与私有实现。
  * 库形态用真 schema（`tdstore::ensure_trade_db`），行写入统一走共享夹具
- * （`td_order_row_writer.h` / `td_trade_row_writer.h` / `td_position_row_writer.h`）。
+ * （`td_order_row_writer.h` / `td_trade_row_writer.h` / `td_position_row_writer.h` /
+ * `td_transfer_serial_row_writer.h`）。
  * 账户注册表用纯内存 `TdAccountRegistry`（无持久层）：`note_config_frame_received()` 置
  * 「已收到配置帧」，`reconcile_gateway()` 造条目——与 §2.9.9 的可用性判定同源。
  */
@@ -17,6 +18,7 @@
 #include "td_orders_query.h"
 #include "td_position_row_writer.h"
 #include "td_trade_row_writer.h"
+#include "td_transfer_serial_row_writer.h"
 #include "test_temp_dir.h"
 
 #include <dztrader/tdstore/schema_catalog.h>
@@ -103,6 +105,14 @@ protected:
         ASSERT_TRUE(error.empty()) << error;
     }
 
+    void insert_transfer(const std::string& account_id, const std::string& date) {
+        dztrader::test::TdTransferSerialRowSeed seed;
+        seed.account_id = account_id;
+        seed.date = date;
+        const std::string error = dztrader::test::insert_td_transfer_serial_row(db_path_, seed);
+        ASSERT_TRUE(error.empty()) << error;
+    }
+
     std::function<std::string()> db_path() {
         return [this]() { return db_path_; };
     }
@@ -126,19 +136,31 @@ protected:
 
 // ===== GET /api/td/history/days =====
 
-TEST_F(TdHistoryQueryTest, DaysAreUnionOfFourTablesDistinctAndDescending) {
+TEST_F(TdHistoryQueryTest, DaysAreUnionOfFiveTablesDistinctAndDescending) {
     create_db();
-    // 四表各放不同日期 + 一笔重复（orders 与 trading_accounts 都有 20261009）。
+    // 五表各放不同日期 + 一笔重复（orders 与 trading_accounts 都有 20261009）。
     insert_order("ACC1", "20261009");
     insert_trade("ACC1", "20261008");
     insert_position("ACC1", "20261007");
     insert_account("ACC1", "20261009");
+    insert_transfer("ACC1", "20261006");
 
     const auto body = days();
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
     EXPECT_EQ(strings_of(body["days"]),
-              (std::vector<std::string>{"20261009", "20261008", "20261007"}));
+              (std::vector<std::string>{"20261009", "20261008", "20261007", "20261006"}));
+}
+
+TEST_F(TdHistoryQueryTest, DaysIncludeTradingDayWithOnlyTransferRows) {
+    create_db();
+    // 该交易日只有转账流水（orders / trades / positions / trading_accounts 均无该日）。
+    insert_order("ACC1", "20261009");
+    insert_transfer("ACC1", "20261005");
+
+    const auto body = days();
+    EXPECT_TRUE(body["available"].get<bool>());
+    EXPECT_EQ(strings_of(body["days"]), (std::vector<std::string>{"20261009", "20261005"}));
 }
 
 TEST_F(TdHistoryQueryTest, DaysOfEmptyDatabaseAreAvailableAndEmpty) {
@@ -169,12 +191,13 @@ TEST_F(TdHistoryQueryTest, DaysDegradeOnSchemaVersionMismatch) {
 
 // ===== GET /api/td/history/accounts =====
 
-TEST_F(TdHistoryQueryTest, AccountsAreUnionOfFourTablesDistinctAndAscending) {
+TEST_F(TdHistoryQueryTest, AccountsAreUnionOfFiveTablesDistinctAndAscending) {
     create_db();
     insert_order("ACC2", "20261009");
     insert_trade("ACC1", "20261008");
     insert_position("ACC3", "20261007");
     insert_account("ACC1", "20261009");
+    insert_transfer("ACC4", "20261006");
 
     // registry 已就绪但为空：全部账户都算「不在注册表」→ deleted:true（可用性判定见下）。
     TdAccountRegistry registry;
@@ -188,7 +211,40 @@ TEST_F(TdHistoryQueryTest, AccountsAreUnionOfFourTablesDistinctAndAscending) {
         }
         return out;
     });
-    EXPECT_EQ(ids, (std::vector<std::string>{"ACC1", "ACC2", "ACC3"}));
+    EXPECT_EQ(ids, (std::vector<std::string>{"ACC1", "ACC2", "ACC3", "ACC4"}));
+}
+
+TEST_F(TdHistoryQueryTest, AccountsIncludeDeletedAccountSeenOnlyInTransfers) {
+    create_db();
+    insert_order("ACC1", "20261009");
+    // 只在转账流水表出现的已删除账户（注册表已就绪但无该条目）→ 仍须被列出且 deleted:true。
+    insert_transfer("ACC_GONE", "20261005");
+
+    TdAccountRegistry registry;
+    registry.note_config_frame_received();
+    ASSERT_TRUE(registry.reconcile_gateway("dztd_ctp", {{.account_id = "ACC1",
+                                                         .gateway = "dztd_ctp",
+                                                         .account_name = "主账户",
+                                                         .enabled = true}}));
+
+    const auto body = accounts(&registry);
+    EXPECT_TRUE(body["available"].get<bool>());
+    ASSERT_EQ(body["accounts"].size(), 2U);
+    EXPECT_EQ(body["accounts"][0]["account_id"].get<std::string>(), "ACC1");
+    EXPECT_FALSE(body["accounts"][0]["deleted"].get<bool>());
+    EXPECT_EQ(body["accounts"][1]["account_id"].get<std::string>(), "ACC_GONE");
+    EXPECT_EQ(body["accounts"][1]["account_name"].get<std::string>(), "");
+    EXPECT_TRUE(body["accounts"][1]["deleted"].get<bool>());
+}
+
+TEST_F(TdHistoryQueryTest, AccountsWithOnlyTransferRowsStillDegradeWithoutRegistry) {
+    create_db();
+    insert_transfer("ACC_GONE", "20261005");
+    // 注册表未装配：不得把只有转账流水的账户伪造为 deleted:false，整体降级。
+    const auto body = accounts(/*registry=*/nullptr);
+    EXPECT_FALSE(body["available"].get<bool>());
+    EXPECT_EQ(body["reason"].get<std::string>(), "no_gateway_snapshot");
+    EXPECT_FALSE(body.contains("accounts"));
 }
 
 TEST_F(TdHistoryQueryTest, AccountsCarryRegistryNameAndDeletedFlag) {
