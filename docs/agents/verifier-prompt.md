@@ -55,7 +55,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 实测（#541）：两个 verifier 各 135 次工具调用，其中 standards 轴把「全量 diff 只跑一次」跑成了 **8 次**、sed/grep 逐文件翻读 30/62 次——它要的信息一次复合 bash 就能拿全。**先一条命令拿全，再按条定向验证**，是这类只读审查的最省形态；不要用「一条命令做一件事」的方式逐文件推进。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`git diff` / `git show` / `git log` / `git status` / `git grep` / `gh issue view` / `ls` /
   `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -111,7 +111,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -148,7 +148,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -303,7 +303,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 1. 先一次 `git diff <base>...HEAD` 取全量，**禁止**逐文件/逐目录 diff；全量被宿主截断时按 §1 的处置走（`--stat` → 只对截断的文件单独取）。
 2. 默认不跑构建/测试（门禁由派发你的 agent 跑）。
-3. **临时改仓库文件是硬边界，但 `mutation_probe.py` 是唯一例外**：手写变异实验只在 `mktemp -d` 副本上做、**禁止**改仓库文件；用 `scripts/mutation_probe.py` 时按 §1 那条走——C++ 侧它自己走副本（不碰工作区），**JS/TS 侧它必然就地改再还原**（复制到副本上跑会崩或给出「全存活」假读数，见 §1），所以 JS 探针**只能在冻结期之外、或确认后跑，且跑完必须断言 `git status --porcelain` 为空**。别为了守这条边界去把 JS 源文件复制到别处跑——那会得到一个错误的绿。
+3. **临时改仓库文件是硬边界，但 `mutation_probe.py` 是唯一例外**：手写变异实验只在仓内 `.cache/` 下的副本（如 `mktemp -d .cache/tmp.XXXXXX`，不落 `/tmp`）上做、**禁止**改仓库文件；用 `scripts/mutation_probe.py` 时按 §1 那条走——C++ 侧它自己走副本（不碰工作区），**JS/TS 侧它必然就地改再还原**（复制到副本上跑会崩或给出「全存活」假读数，见 §1），所以 JS 探针**只能在冻结期之外、或确认后跑，且跑完必须断言 `git status --porcelain` 为空**。别为了守这条边界去把 JS 源文件复制到别处跑——那会得到一个错误的绿。
 4. 报告有词数上限——没有上限的报告会变成第二份代码库。
 5. **后台作业必须显式 `wait: true` 分段等**：`job_output` 的 `wait` 默认 `false` = 立即返回 = 轮询。`mutation_probe` / 探针 / 测试这类后台作业，拿到 job id 后的第一段就用 `job_output(job_id, wait: true, timeout_ms: 120000–180000)` 等，结果拿到再判断下一步；**不要**反复用 `{job_id}` 瞬时探测 `(no new output) [status: running]`。证据（#806）：2026-12-12 #786 波 3 个 L2 共 11 次无 `wait` 轮询；#763 波一个 L1 就有 110 次。
 6. **临时材料写 `.cache/`，不写 `/tmp`**：bash 每次调用是独立 namespace，上一调用的 `/tmp/x` 下一调用 `read` 读不到（`/tmp` 只在同一调用内有效）。

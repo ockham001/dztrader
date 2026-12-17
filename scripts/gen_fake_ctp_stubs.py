@@ -2,10 +2,10 @@
 """gen_fake_ctp_stubs.py — 从真实 CTP 厂商头生成 FakeTraderApi 纯虚方法 stub（#906 / ADR 0085）
 
 背景：测试用假 CTP 库以真实厂商头为编译契约，`FakeTraderApi` 必须实现
-`CThostFtdcTraderApi` 的全部纯虚方法。实际用到的手写方法（当前 21 个，真相源是
-`--check` 输出与 `apps/ctp/tests/fake_ctp/fake_trader_api.h` 的 `override;` 声明）
-写在 `apps/ctp/tests/fake_ctp/fake_trader_api.cpp`，其余方法由本脚本从厂商头生成
-stub，避免每次厂商头升级靠人肉抄 125+ 个签名。
+`CThostFtdcTraderApi` 的全部纯虚方法。实际用到的手写方法（计数以 `--check` 输出
+与 `apps/ctp/tests/fake_ctp/fake_trader_api.h` 的 `override;` 声明为准，不在本注释
+写死数字）写在 `apps/ctp/tests/fake_ctp/fake_trader_api.cpp`，其余方法由本脚本从
+厂商头生成 stub，避免每次厂商头升级靠人肉抄 125+ 个签名。
 
 契约（唯一真相源是厂商头，脚本里不抄方法名单）：
   1. 厂商头 `class [TRADER_API_EXPORT] CThostFtdcTraderApi` 类段内的全部纯虚方法
