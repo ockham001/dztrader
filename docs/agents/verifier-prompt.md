@@ -55,7 +55,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 实测（#541）：两个 verifier 各 135 次工具调用，其中 standards 轴把「全量 diff 只跑一次」跑成了 **8 次**、sed/grep 逐文件翻读 30/62 次——它要的信息一次复合 bash 就能拿全。**先一条命令拿全，再按条定向验证**，是这类只读审查的最省形态；不要用「一条命令做一件事」的方式逐文件推进。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`git diff` / `git show` / `git log` / `git status` / `git grep` / `gh issue view` / `ls` /
   `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -88,8 +88,9 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 2. 读上面**标准源清单**（缺的一并读）+ 本票 touched 的契约节；对每条 finding 只做定向查询（**不通读未改动文件**，每条 finding 的验证命令 ≤2 条）
 3. 直接输出报告
 
-禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件，不探索代码库其它部分。
+禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
+`sed -i` / heredoc 写文件，不探索代码库其它部分。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**
+（bash 每次调用独立 namespace，临时文件一律写仓内 `.cache/`、不写 `/tmp`，见文末「成本封套」）。
 
 上一轮 findings（逐条确认已修 / 未修并说明理由）：
 <把上一轮 findings 原文贴全>
@@ -110,7 +111,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -126,8 +127,8 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 4. **逐条复算 AC 里的可数 / 可验证机械事实**：文件数（`ls` / `wc -l`）、编码与类型（`file` / `iconv`）、SHA（`sha256sum`）、版本号、命令输出——报告里写**实际值**；AC 自身矛盾也列为 finding（实例 #763：issue 写「7 个 vendored 文件」实际 11），**不接受「原文如此」**
 5. 按 AC 逐条判定，直接输出报告
 
-禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。不要通读旧版全文（只在怀疑某条真相丢失时 `git show <base>:<file>` 看对应段落，一次性例外）。
+禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。不要通读旧版全文（只在怀疑某条真相丢失时 `git show <base>:<file>` 看对应段落，一次性例外）。
 
 报告按 AC 逐条 PASS / FAIL / 可接受偏差，每条附证据（行号或命令输出）。
 最后一行给 `AC 通过 X/Y`。
@@ -147,7 +148,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
 
-只读命令白名单（只用这些；需要实测时只改 `mktemp -d` 副本）：
+只读命令白名单（只用这些；需要实测时只在仓内 `.cache/` 下建副本，如 `mktemp -d .cache/tmp.XXXXXX`——`mktemp -d` 默认落 `/tmp`，跨调用读不到）：
 - 允许：`gh issue view <N> --json title,body` / `git diff` / `git show` / `git log` / `git grep` /
   `ls` / `python3 scripts/contract_slice.py`（按节取契约 / `--outline <stem>` 列单份大纲）
 - 允许（只读 CI 取证，核 AC 里的 CI 证据用）：`./scripts/wait-ci.sh --evidence <pr|run> [--attempt N] [--json]`
@@ -165,8 +166,8 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
    `python3 scripts/review_marker.py write <issue> spec`
    （默认把当前 HEAD 写入 `.cache/review/<issue>-<axis>.done`；验证的是更早的 commit 才用第三个参数显式传 sha）
 
-禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。本波实测 14 个审查子会话里 2 个跑 `npm run gen:types`、1 个跑
+禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。本波实测 14 个审查子会话里 2 个跑 `npm run gen:types`、1 个跑
 `preflight --c-only`（幂等、事后工作区干净，但冻结期工作区本就该只读）。
 
 报告 ≤200 词，末尾一行：`<N> 条 finding：X PASS / Y FAIL`。
@@ -245,7 +246,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
 
 硬纪律：
-- **禁止写工作区**：不 commit、不 push、不 `sed -i` / heredoc、不碰任何文件（这一类 L2 的产出是报告本身）。
+- **禁止改受版本控制文件**：不 commit、不 push、不 `sed -i` / heredoc；**只读 = 不改受版本控制文件，`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）；这一类 L2 的产出是报告本身。
 - 结论必须**可复核**：每条都附 `文件:行号` 或「命令 + 真实输出」；查不到就写「查不到 + 查过哪些地方」，不要用「大概」「应该是」凑满清单。
 - 盘不出结论比编一个结论好：清单外的发现单独列一节「附带发现（未验证）」，不要混进主结论。
 
@@ -256,8 +257,8 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 3. 每条结论成稿后立刻在报告草稿里落一行（`文件:行号` + 结论），交付时按编号输出
 4. 直接输出报告
 
-禁止写工作区：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
-`sed -i` / heredoc 写文件。**不要通读未改动文件**——盘点类最常见的失控就是把「查 3 个问题」做成「读 60 个文件」。
+禁止改受版本控制文件：不跑构建 / 测试 / `npm run gen:types` / `preflight.sh`（门禁由派发你的 agent 跑），不用
+`sed -i` / heredoc 写文件。**只读 = 不改受版本控制文件；`.cache/` 临时材料允许**（不写 `/tmp`，见文末「成本封套」）。**不要通读未改动文件**——盘点类最常见的失控就是把「查 3 个问题」做成「读 60 个文件」。
 - 进度 interim 与最终报告都发给**派发你的 agent**（用它派你时给的完整名）；预计 >8min 才收尾时发一条简短进度，否则直接交付。
 
 报告格式（`send_message` 给**派发你的 agent**——用它的**完整 agent 名**，短名不可解析；**不要发给 root**，树里 root 名就是 `lead`。**这一行也是写给派发者的说明**：派发时把「派发你的 agent」换成你自己的完整名，别让这句相对说法原样进 L2 prompt。按下面四段，不写散文）：
@@ -302,7 +303,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 1. 先一次 `git diff <base>...HEAD` 取全量，**禁止**逐文件/逐目录 diff；全量被宿主截断时按 §1 的处置走（`--stat` → 只对截断的文件单独取）。
 2. 默认不跑构建/测试（门禁由派发你的 agent 跑）。
-3. **临时改仓库文件是硬边界，但 `mutation_probe.py` 是唯一例外**：手写变异实验只在 `mktemp -d` 副本上做、**禁止**改仓库文件；用 `scripts/mutation_probe.py` 时按 §1 那条走——C++ 侧它自己走副本（不碰工作区），**JS/TS 侧它必然就地改再还原**（复制到副本上跑会崩或给出「全存活」假读数，见 §1），所以 JS 探针**只能在冻结期之外、或确认后跑，且跑完必须断言 `git status --porcelain` 为空**。别为了守这条边界去把 JS 源文件复制到别处跑——那会得到一个错误的绿。
+3. **临时改仓库文件是硬边界，但 `mutation_probe.py` 是唯一例外**：手写变异实验只在仓内 `.cache/` 下的副本（如 `mktemp -d .cache/tmp.XXXXXX`，不落 `/tmp`）上做、**禁止**改仓库文件；用 `scripts/mutation_probe.py` 时按 §1 那条走——C++ 侧它自己走副本（不碰工作区），**JS/TS 侧它必然就地改再还原**（复制到副本上跑会崩或给出「全存活」假读数，见 §1），所以 JS 探针**只能在冻结期之外、或确认后跑，且跑完必须断言 `git status --porcelain` 为空**。别为了守这条边界去把 JS 源文件复制到别处跑——那会得到一个错误的绿。
 4. 报告有词数上限——没有上限的报告会变成第二份代码库。
 5. **后台作业必须显式 `wait: true` 分段等**：`job_output` 的 `wait` 默认 `false` = 立即返回 = 轮询。`mutation_probe` / 探针 / 测试这类后台作业，拿到 job id 后的第一段就用 `job_output(job_id, wait: true, timeout_ms: 120000–180000)` 等，结果拿到再判断下一步；**不要**反复用 `{job_id}` 瞬时探测 `(no new output) [status: running]`。证据（#806）：2026-12-12 #786 波 3 个 L2 共 11 次无 `wait` 轮询；#763 波一个 L1 就有 110 次。
 6. **临时材料写 `.cache/`，不写 `/tmp`**：bash 每次调用是独立 namespace，上一调用的 `/tmp/x` 下一调用 `read` 读不到（`/tmp` 只在同一调用内有效）。
