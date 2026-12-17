@@ -26,7 +26,8 @@
 #       默认拒绝的路径）/ 开票守卫（#617，issue-create.sh 在 gh issue create 前校验
 #       「## 拍板记录」+ AC）/ ADR 不可变性（#687 起，判据于 #951 收紧，check_adr_immutable.py：
 #       ADR 只许在文末新增段，正文段不可增删改，仅 Status 段豁免）/ GLOSSARY 避免词显式词表机械
-#       检查（#915，scripts/check_glossary_avoid_terms.py）/ 前端五件套。
+#       检查（#915，scripts/check_glossary_avoid_terms.py）/ 交易库 schema 版本/表数文档
+#       漂移检查（#952，scripts/check_td_schema_docs.py：真相源 libs/tdstore）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
 #       conanfile.py 与内置 JSON 单头的版本漂移由 scripts/check_json_vendor_version.py 拦住。
@@ -334,6 +335,18 @@ check_glossary_avoid_terms() {
     # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
     "$PYTHON" scripts/check_glossary_avoid_terms.py --selftest || return $?
     "$PYTHON" scripts/check_glossary_avoid_terms.py
+}
+
+check_td_schema_docs() {
+    # 交易库 schema 版本/表数文档漂移检查（#952）：#933 把 trade.db 升到新版本/表数却漏改
+    # GLOSSARY 的「交易库」词条，Standards BLOCKING + Spec AC8 FAIL 同时命中。真相源从
+    # libs/tdstore（kTdSchemaVersion 与 tables()）机械读取、不硬编码；扫描当前态文档
+    # （GLOSSARY.md / README.md / docs/**，排除 ADR/归档目录），豁免判据与 allowlist 只
+    # 维护在脚本头 docstring。
+    # 先跑自测（正/反样本、历史/allowlist 豁免、真相源跟随），再扫真实文档。
+    # 显式串联：`set -u -o pipefail` 没有 `-e`，自测失败会被后一条的 0 覆盖。
+    "$PYTHON" scripts/check_td_schema_docs.py --selftest || return $?
+    "$PYTHON" scripts/check_td_schema_docs.py
 }
 
 check_test_portability() {
@@ -752,6 +765,7 @@ run_step "log format (apps/ libs/ strategies/)" check_log_format
 run_step "clang-format 21.x dry-run (libs apps)" check_clang_format
 run_step "docs links" check_docs_links
 run_step "GLOSSARY avoided terms" check_glossary_avoid_terms
+run_step "td schema docs drift (#952)" check_td_schema_docs
 run_step "test portability + temp-dir isolation" check_test_portability
 run_step "shared test headers (#284)" check_shared_test_headers
 run_step "msvc hazard lint" check_msvc_hazards

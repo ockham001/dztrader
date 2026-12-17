@@ -73,7 +73,7 @@ master 建库、td 侧有幂等兜底（见不变量 1）。dzweb 只读直查�
 策略 SDK 内部保留端口-适配器 DB 层（`sqlite` + `mysql`，ADR 0016/0019/0020），自 #252 起**私有化**
 在 `libs/strategy_api/src/db/`（target `dzsdkdb`，不安装、不导出符号，头文件不在公开 include 面内）：
 平台进程（td / tdstore / dzweb）不再链接它；MySQL 仅为将来行情/归档用途保留，不承载账户交易数据。
-schema 白名单**按域拆两份**（`td_schemas()` 4 张交易表 / `market_schemas()` 行情元数据表），每个打开的库
+schema 白名单**按域拆两份**（`td_schemas()` 六张交易表 / `market_schemas()` 行情元数据表），每个打开的库
 只注册自己那份——合并成一份等于放弃「这个库有哪些表」的约束（ADR 0074 决策 2）。
 
 不变量：**同一部署内每个库只有一个文件**，写端与读端必须指向同一路径——路径只由 `DZTRADER_HOME` 决定，
