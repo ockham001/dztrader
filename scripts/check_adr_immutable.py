@@ -8,7 +8,7 @@
 审查才发现，之后按仓内先例（ADR 0006 / 0051 的 `## Amend` 段、ADR 0010 的 `## 修订` 段）
 还原原文、变更移入文末 `## Amend (#682)`。
 
-#934 实测暴露了旧判据（#687 只拦删除、段内追加放行）的漏检：PR #949 在已 Accepted 的
+#934 实测暴露了旧判据（#687 只看删除行、不看段内新增）的漏检：PR #949 在已 Accepted 的
 ADR 0009 的 Decision 表格段内追加了 4 行（`DZ_FRAME_TD_BANK_BALANCE_*` 映射行 + 一段说明），
 `git diff 6cd00149 b3c22076 -- docs/adr/0009-*.md` 里没有删除行，旧检查器因此放绿；直到
 Standards 轴审查才被发现。段内任何追加都可能改变决策正文，所以 #951 把判据收紧到
@@ -20,11 +20,13 @@ Standards 轴审查才被发现。段内任何追加都可能改变决策正文�
 
 | 段 | 允许的改动 |
 |---|---|
-| `## Status` | **不检查**（增/删/改/位置都不查；Supersedes 引用写在这里，是 ADR 规则的显式要求） |
+| `## Status`（标题键恰为 `status`） | **不检查**（增/删/改都不查；Supersedes 引用写在这里，是 ADR 规则的显式要求）；其他以 `status` 开头的标题（如 `## Status transitions`）不豁免；在已有 Status 之外再插第二个 Status 段按重复标题报错 |
 | 其他已存在于 base 的段（含文首 `# 标题`、已存在的 `## Amend` / `## 修订`，以及 Decision / Context / Alternatives / Consequences / References） | 必须与 base **逐行一致**：段内新增行、删除行、改写行都报错；段缺失也报错（`added_lines=0 removed_lines=<trimmed base 行数>`） |
-| base 上不存在的新段（含 `## Amend (#<issue>)`、`## 修订` 等） | 只允许出现在所有已存在非 Status 段之后（文末）；插在正文中间报错；新 `## Status` 段豁免 |
+| base 上不存在的新段（含 `## Amend (#<issue>)`、`## 修订` 等） | 只允许出现在所有已存在非 Status 段之后（文末）；插在正文中间报错；在 base 已有同名段之外再插同名段（重复标题）报错 |
 
 已存在非 Status 段的**相对顺序**不能变（重排报错，section 用第一个错位的 base 段标题）。
+同名标题按出现次序配对；在已有同名段之外**再插一个同名段**（重复标题）同样报错——否则
+中间插入一个内容相同的副本会让 base 段配到副本、原件被当成文末新段而绕过判据。
 
 **不保留 Consequences 段内追加入口**：段内任何追加都可能改变决策正文（#934 实测正是
 Decision 表格段内追加 4 行），所以 Consequences 与 Decision / Context 同等对待——要补后果
@@ -79,7 +81,7 @@ Amend + 保留原文。所以这个比例是「历史上有多少 PR 需要按�
 疏忽：#687 的 AC1 要求 `--help` 自己说明规则、豁免与离线降级（`--help` 是失败现场唯一会被
 读到的地方，指向模块注释等于让人去翻源码）。代价是两处会漂移，所以 `--selftest` 钉住了
 `--help` 必须出现的关键词（规则表、豁免标记、离线 SKIP、退出码），并断言旧口径短语
-（「纯追加」+「放行」拼接构造）不出现在 `--help` 与脚本源码中——**改规则时两处一起改**。
+（拼接构造的元组，见 selftest ⑰b）不出现在 `--help` 与脚本源码中——**改规则时两处一起改**。
 """
 
 from __future__ import annotations
@@ -102,9 +104,10 @@ ADR_NAME_RE = re.compile(r"^\d{4}-[^/]+\.md$")
 HEADING_RE = re.compile(r"^##[ \t]+(.*?)[ \t]*$")
 FENCE_RE = re.compile(r"^[ \t]*(```|~~~)")
 EXEMPT_RE = re.compile(r"<!--[ \t]*adr-immutable-exempt[ \t]*:[ \t]*(?P<reason>.*?)[ \t]*-->")
-# 只有 `## Status` 段不参与判定（见模块注释的判据表）。Amend/修订 段**没有**特殊待遇：
+# 只有标题键恰为 `status` 的 `## Status` 段不参与判定（见模块注释的判据表；`^status$`
+# 而非前缀，避免 `## Status transitions` 整段免检）。Amend/修订 段**没有**特殊待遇：
 # 新增的 Amend 段属于文末新段所以放行；但已存在的 Amend 段同样必须逐行一致。
-STATUS_HEADING_RE = re.compile(r"^status\b", re.IGNORECASE)
+STATUS_HEADING_RE = re.compile(r"^status$", re.IGNORECASE)
 
 BASE_CANDIDATES = ("origin/main", "main")
 
@@ -132,7 +135,7 @@ class Section:
         return self.heading if self.heading is not None else "preamble"
 
     def exempt(self) -> bool:
-        """只有 `## Status` 段不参与判定（Supersedes 引用写在这里）。"""
+        """只有标题键恰为 `status` 的 `## Status` 段不参与判定（Supersedes 引用写在这里）。"""
         if self.heading is None:
             return False
         return bool(STATUS_HEADING_RE.match(self.key))
@@ -155,6 +158,11 @@ class Violation:
         if self.kind == "new-section":
             return (
                 f'error: accepted ADR new section not at end | path={self.path} '
+                f'section="{self.section}"'
+            )
+        if self.kind == "duplicate":
+            return (
+                f'error: accepted ADR duplicate section heading | path={self.path} '
                 f'section="{self.section}"'
             )
         return (
@@ -232,17 +240,6 @@ def split_sections(text: str) -> list[Section]:
     return sections
 
 
-def _keyed(sections: list[Section]) -> dict[tuple[str, int], Section]:
-    """`(标题键, 第几次出现)` → 段。同名标题（如两次 `## Amend`）按次序配对。"""
-    seen: dict[str, int] = {}
-    keyed: dict[tuple[str, int], Section] = {}
-    for section in sections:
-        occurrence = seen.get(section.key, 0)
-        seen[section.key] = occurrence + 1
-        keyed[(section.key, occurrence)] = section
-    return keyed
-
-
 def _keyed_with_index(
     sections: list[Section],
 ) -> dict[tuple[str, int], tuple[int, Section]]:
@@ -301,20 +298,24 @@ def find_exempt_reason(text: str) -> tuple[bool, str]:
 def check_adr(
     path: str, base_text: str, new_text: str, allow_text_only: bool
 ) -> list[Violation]:
-    """比对同一份 ADR 的 base 与现状，返回内容变化 / 顺序变化 / 新段位置违规。"""
+    """比对同一份 ADR 的 base 与现状，返回内容变化 / 顺序变化 / 新段位置 / 重复标题违规。"""
     base_sections = split_sections(base_text)
     new_sections = split_sections(new_text)
     new_by_key = _keyed_with_index(new_sections)
     violations: list[Violation] = []
     seen: dict[str, int] = {}
-    base_order: list[tuple[str, int, Section]] = []
-    matched_new_indices: list[int] = []
+    base_keys: set[tuple[str, int]] = set()
+    base_all_keys: set[tuple[str, int]] = set()
+    base_key_counts: dict[str, int] = {}
+    matched: list[tuple[int, Section]] = []
     for base_section in base_sections:
         occurrence = seen.get(base_section.key, 0)
         seen[base_section.key] = occurrence + 1
+        base_key_counts[base_section.key] = occurrence + 1
+        base_all_keys.add((base_section.key, occurrence))
         if base_section.exempt():
             continue
-        base_order.append((base_section.key, occurrence, base_section))
+        base_keys.add((base_section.key, occurrence))
         found = new_by_key.get((base_section.key, occurrence))
         if found is None:
             violations.append(
@@ -327,7 +328,7 @@ def check_adr(
             )
             continue
         new_idx, new_section = found
-        matched_new_indices.append(new_idx)
+        matched.append((new_idx, base_section))
         base_lines = _trimmed(base_section.lines)
         new_lines = _trimmed(new_section.lines)
         if allow_text_only:
@@ -346,31 +347,36 @@ def check_adr(
 
     # 已存在非 Status 段的相对顺序：按 base 顺序取出它们在 new 中的位置，必须递增。
     # 报告的 section 取「第一个错位的 base 段标题」——即第一个相对前一个已匹配段
-    # 出现回退的 base 段（上面的夹具里重排 Consequences/References 时报 References）。
-    if len(matched_new_indices) > 1:
-        for idx in range(1, len(matched_new_indices)):
-            if matched_new_indices[idx] < matched_new_indices[idx - 1]:
-                violations.append(
-                    Violation(
-                        path=path,
-                        section=base_order[idx][2].display,
-                        added_lines=0,
-                        removed_lines=0,
-                        kind="order",
-                    )
+    # 出现回退的 base 段（用 (new_idx, base_section) 配对列表，缺段时也不会错位）。
+    for idx in range(1, len(matched)):
+        if matched[idx][0] < matched[idx - 1][0]:
+            violations.append(
+                Violation(
+                    path=path,
+                    section=matched[idx][1].display,
+                    added_lines=0,
+                    removed_lines=0,
+                    kind="order",
                 )
-                break
+            )
+            break
 
-    # base 上不存在的新段（新 Status 段豁免）只允许出现在所有已存在非 Status 段之后。
-    base_keys = {(key, occurrence) for key, occurrence, _ in base_order}
-    existing_non_status = [
-        idx
-        for (key, occurrence), (idx, _section) in new_by_key.items()
-        if (key, occurrence) in base_keys
-    ]
-    last_existing = max(existing_non_status) if existing_non_status else -1
+    # base 上不存在的新段（新 Status 段豁免）只允许出现在所有已存在非 Status 段之后；
+    # 在已有同名段之外再插同名段（重复标题）一律报错，避免同名配对被副本顶替。
+    last_existing = max((idx for idx, _section in matched), default=-1)
     for (key, occurrence), (idx, section) in new_by_key.items():
-        if section.exempt() or (key, occurrence) in base_keys:
+        if (key, occurrence) in base_all_keys:
+            continue
+        if key in base_key_counts and occurrence >= base_key_counts[key]:
+            violations.append(
+                Violation(
+                    path=path,
+                    section=section.display,
+                    added_lines=0,
+                    removed_lines=0,
+                    kind="duplicate",
+                )
+            )
             continue
         if idx < last_existing:
             violations.append(
@@ -579,7 +585,7 @@ Accepted
 
 
 def run_selftest() -> int:
-    """临时 git 仓库夹具：先红后绿，锁住「删行报错 / 追加放行 / 豁免 / 离线降级」形态。"""
+    """临时 git 仓库夹具：先红后绿，锁住「段内增删改报错 / 文末新段放行 / 豁免 / 离线降级」形态。"""
     script = Path(__file__).resolve()
     with tempfile.TemporaryDirectory(prefix="dz_adr_immutable_") as tmp:
         repo = Path(tmp) / "repo"
@@ -744,6 +750,64 @@ def run_selftest() -> int:
         # ④f Status 段删行 → 放行（Status 完全豁免）
         rewrite(lambda text: text.replace("Accepted\n", ""))
         case("status-removal-passes", 0)
+        restore()
+
+        # ④f2 缺段 + 其余段重排 → 顺序报错指向真正回退的 base 段（不是错位后的段）
+        rewrite(
+            lambda text: text.replace(
+                "## Context\n\n- context line one\n- context line two\n\n", ""
+            ).replace(
+                "## Consequences\n\n- consequence line one\n\n## References\n\n"
+                "- reference line one\n",
+                "## References\n\n- reference line one\n\n## Consequences\n\n"
+                "- consequence line one\n",
+            )
+        )
+        case(
+            "reorder-with-missing-section-attributes-correctly",
+            1,
+            'accepted ADR section order changed | path=docs/adr/0001-selftest-fixture.md '
+            'section="## References"',
+        )
+        restore()
+
+        # ④f3 非 `## Status` 的 status 前缀标题不豁免；正文中间新增第二个 Status 段也报错
+        #     （重复标题，不能被 base 的 Status 豁免吞掉）
+        rewrite(lambda text: text.replace("## Status\n", "## Status transitions\n"))
+        case(
+            "status-prefix-heading-not-exempt",
+            1,
+            'accepted ADR new section not at end | path=docs/adr/0001-selftest-fixture.md '
+            'section="## Status transitions"',
+        )
+        restore()
+        rewrite(
+            lambda text: text.replace(
+                "## Decision\n",
+                "## Status\n\ninjected in the middle\n\n## Decision\n",
+            )
+        )
+        case(
+            "new-status-section-in-middle-flagged",
+            1,
+            'accepted ADR duplicate section heading | path=docs/adr/0001-selftest-fixture.md '
+            'section="## Status"',
+        )
+        restore()
+
+        # ④f4 在已有同名段之外再插同名段（重复标题）→ 报错
+        rewrite(
+            lambda text: text.replace(
+                "## Decision\n",
+                "## Context\n\n- context line one\n- context line two\n\n## Decision\n",
+            )
+        )
+        case(
+            "duplicate-section-heading-flagged",
+            1,
+            'accepted ADR duplicate section heading | path=docs/adr/0001-selftest-fixture.md '
+            'section="## Context"',
+        )
         restore()
 
         # ④g 豁免标记 + Decision 追加 → 放行；空理由豁免标记 + 追加 → 报错
@@ -1081,12 +1145,17 @@ def run_selftest() -> int:
                 failures.append(f"help: missing {needle!r} (rules/exemptions/offline must be documented)")
 
         # ⑰b 旧口径短语不得出现在 --help 或脚本源码中（拼接构造，避免自爆）。
-        stale_phrase = "纯追加" + "放行"
-        if stale_phrase in help_text:
-            failures.append(f"help: stale rule phrase {stale_phrase!r} still present")
+        stale_phrases = (
+            "纯追加" + "放行",
+            "只拦删除" + "行",
+            "删行报错" + " / 追加放行",
+        )
         source_text = script.read_text(encoding="utf-8")
-        if stale_phrase in source_text:
-            failures.append(f"source: stale rule phrase {stale_phrase!r} still present")
+        for stale_phrase in stale_phrases:
+            if stale_phrase in help_text:
+                failures.append(f"help: stale rule phrase {stale_phrase!r} still present")
+            if stale_phrase in source_text:
+                failures.append(f"source: stale rule phrase {stale_phrase!r} still present")
 
     if failures:
         for failure in failures:
@@ -1114,7 +1183,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  其他已存在于 base 的段必须逐行一致：段内新增/删除/改写行都报错（含已存在的\n"
             "  Amend/修订 段）；已存在非 Status 段的相对顺序不可变；\n"
             "  只允许在所有已存在非 Status 段之后（文末）新增段（含 `## Amend (#<issue>)` /\n"
-            "  `## 修订`）；插在正文中间的新段报错。\n"
+            "  `## 修订`）；插在正文中间的新段、在已有同名段之外再插同名段（重复标题）报错。\n"
             "豁免：\n"
             "  ADR 文件内写 <!-- adr-immutable-exempt: <理由> -->（理由不得为空，"
             "代码围栏里的标记不算）；\n"
