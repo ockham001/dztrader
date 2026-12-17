@@ -16,9 +16,10 @@
  * 抽成基类只会把 `OrderIdMeta` 耦合进撤单用例。`NullBroadcaster` / `capture_*_frame` 沿用
  * 本目录既有 controller 测试的 TU 内局部写法。
  *
- * 未覆盖分支：写帧失败 503（`{"error":"shm write failed"}`）无用例——定长 struct 帧无法像
- * JSON 帧那样用超大 payload 撑爆 page_size 构造失败；写通道不可用的 503 由
- * `ShmWriterNotReadyReturns503` 覆盖。与下单端点同一已知缺口。
+ * 写帧失败 503（`{"error":"shm write failed"}`）由 `WriteFailureReturns503WithoutFrame`
+ * 覆盖：经 `ReadyShmFixture::block_next_write_page` 占满当前页并阻塞下一页的页文件（确定性
+ * 构造，定长 struct 帧不依赖超大 payload）；写通道不可用的 503 由
+ * `ShmWriterNotReadyReturns503` 覆盖。
  */
 
 #include "td_data_controller.h"
@@ -41,6 +42,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -377,6 +379,37 @@ TEST_F(TdCancelOrderControllerTest, ShmWriterNotReadyReturns503) {
     EXPECT_EQ(body.at("error").get<std::string>(), "shm writer not available");
     EXPECT_FALSE(body.contains("code"));
     EXPECT_FALSE(shm_.has_any_frame());
+}
+
+TEST_F(TdCancelOrderControllerTest, WriteFailureReturns503WithoutFrame) {
+    // 确定性写帧失败：占满当前页 + 阻塞下一页（见 ready_shm_fixture.h）。
+    prime_ready_account();
+    auto blocked = shm_.block_next_write_page();
+    ASSERT_TRUE(blocked.has_value());
+    const uint64_t blocked_pos = shm_.writer->write_position();
+
+    auto failed_resp = invoke_admin("4242");
+
+    ASSERT_NE(failed_resp, nullptr);
+    EXPECT_EQ(failed_resp->getStatusCode(), drogon::k503ServiceUnavailable);
+    const auto failed_body = parse_body(failed_resp);
+    EXPECT_EQ(failed_body.at("error").get<std::string>(), "shm write failed");
+    EXPECT_FALSE(failed_body.contains("code"));
+    EXPECT_EQ(shm_.writer->write_position(), blocked_pos);
+
+    // 解除阻塞：reader 会跳过 fill 帧，若失败请求真写了帧会被发现。
+    ASSERT_TRUE(std::filesystem::remove(*blocked));
+    EXPECT_FALSE(shm_.has_any_frame()) << "a failed write must not produce a frame";
+
+    auto retry_resp = invoke_admin("4242");
+    ASSERT_NE(retry_resp, nullptr);
+    EXPECT_EQ(retry_resp->getStatusCode(), drogon::k200OK);
+    EXPECT_TRUE(parse_body(retry_resp).at("ok").get<bool>());
+    const auto frame = capture_cancel_frame();
+    ASSERT_TRUE(frame.found);
+    EXPECT_EQ(frame.payload.order_id, 4242);
+    EXPECT_STREQ(frame.payload.account_id, "acc_a");
+    EXPECT_FALSE(shm_.has_any_frame()) << "the retry must produce exactly one frame";
 }
 
 TEST_F(TdCancelOrderControllerTest, TdDomainNotWiredReturns503) {
