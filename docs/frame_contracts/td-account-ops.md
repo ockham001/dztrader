@@ -11,7 +11,7 @@
 **实现状态**：
 
 - **改密两帧已接线**（#931）：`PASSWORD_UPDATE_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/password` 写入（rest §2.9.18），td 消费并调用 CTP `ReqUserPasswordUpdate` / `ReqTradingAccountPasswordUpdate`；`PASSWORD_UPDATE_RSP` 由 td 写出、dzweb 转发 WS `td_password_update_rsp`（webui-ws §2.2）。登录密码成功同步配置的语义见契约 td-config §2.5；密码永不出现在 WS/通知/日志/REST 响应。
-- **出入金三帧已接线**（#932）：`TRANSFER_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/transfer` 写入（rest §2.9.19），td 消费并调用 CTP `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`；两方向 `OnRsp*`/`OnRtn*`/`OnErrRtn*` 全部接线；RSP 仅作即时失败/拒绝通道、RTN 为银行最终结果；结果均带 `request_id`；`TRANSFER_RSP`/`TRANSFER_RTN` 由 dzweb 转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2）。流水/回调事件在 #935/#936，仍未接线。
+- **出入金三帧已接线**（#932）：`TRANSFER_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/transfer` 写入（rest §2.9.19），td 消费并调用 CTP `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`；两方向 `OnRsp*`/`OnRtn*`/`OnErrRtn*` 全部接线；RSP 仅作即时失败/拒绝通道、RTN 为银行最终结果；结果均带 `request_id`；`TRANSFER_RSP`/`TRANSFER_RTN` 由 dzweb 转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2）。转账流水落库 / 运行期查询与历史视图已由 #933 / #935 交付（契约 td-data-sync §4.2、rest §2.9.20）；银行发起 / 冲正回调事件（10 回调）由 #936 交付中。
 - **银行余额查询两帧已接线**（#934）：`BANK_BALANCE_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/bank-balance` 写入（rest §2.9.21），td 消费并调用 CTP `ReqQueryBankAccountMoneyByFuture`（属 `ReqQuery*`，不进入 `ReqQry*` 查询通道 / QueryLane、不占资金刷新槽位）；接通 `OnRspQueryBankAccountMoneyByFuture` / `OnRtnQueryBankBalanceByFuture` / `OnErrRtnQueryBankBalanceByFuture`（+ 命中在途的 `OnRspError`）；单次定音（成功来自 OnRtn 的银行可用/可取金额）；`BANK_BALANCE_RSP` 由 td 写出、dzweb 转发 WS `td_bank_balance_rsp`（webui-ws §2.2）。结果不落库、不进消息中心、不触发资金刷新；前端入口在出入金弹窗入金/出金表单内；密码不出现在 WS/通知/日志/REST 响应。
 
 ---
