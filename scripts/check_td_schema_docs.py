@@ -41,8 +41,9 @@
    `docs/superpowers/` 整目录不扫。
 2. **历史语境行**：行内明确出现 `当时` / `此前` / `历史上` / `曾经` / `原先` 等历史限定词
    时豁免（如「#802 当时交易库 v4 不变」）。
-3. **版本迁移箭头**：形如 `schema v1 → v2` / `交易库 v2 → v3` 的迁移叙述豁免（`→` 或 `->`
-   紧跟版本，表示历史变迁而非当前态）。
+3. **版本迁移箭头**：形如 `schema v1 → v2` / `交易库 v2 → v3` 的迁移叙述豁免——箭头必须
+   **紧跟在该版本号之后**（只允许空白），表示历史变迁而非当前态；行内其它位置的箭头
+   （如「降级 → 200」）不豁免本行的版本声明。
 4. **显式 allowlist（带理由）**：`ALLOWLIST` 逐条登记 `(相对路径, 行内特征子串, 理由)`——
    用于语义上确实指别的库/表（如 `instruments` 表的 `schema v2`）或无法稳定机械区分的
    历史表述。参照 `scripts/check_docs_links.py` 的 `SYMBOL_ALLOWLIST` 先例：宁可显式
@@ -92,7 +93,7 @@ TRADE_CONTEXT_RE = re.compile(r"交易库|trade\.db|tdstore|td_schemas")
 # 语境——否则 GLOSSARY 交易库词条里「与 dzsysmon 的『历史库』也是不同文件」会把当前态
 # 声明误豁免。因此只认「历史上」/「历史性」等明确的历史限定，以及当时/此前/曾经/原先。
 HISTORICAL_RE = re.compile(r"当时|此前|历史上|历史性|曾经|原先|早先")
-TRANSITION_RE = re.compile(r"(?:→|->)\s*v?\d")
+TRANSITION_RE = re.compile(r"^\s*(?:→|->)\s*v?\d")
 
 VERSION_RE = re.compile(r"kTdSchemaVersion\s*=\s*(\d+)")
 TABLES_ARRAY_RE = re.compile(
@@ -250,6 +251,28 @@ def allowlisted(rel: str, line: str, allowlist: tuple[tuple[str, str, str], ...]
     return any(path == rel and needle in line for path, needle, _reason in allowlist)
 
 
+def allowlist_hit_indices(
+    rel: str, line: str, allowlist: tuple[tuple[str, str, str], ...]
+) -> set[int]:
+    """该行命中的 allowlist 条目下标（stale 检测按实际进入匹配的行登记）。"""
+    return {
+        index
+        for index, (path, needle, _reason) in enumerate(allowlist)
+        if path == rel and needle in line
+    }
+
+
+def line_reaches_matching(line: str) -> bool:
+    """该行是否会进入版本/表数匹配（交易库语境、非历史语境、至少一个候选形态）。"""
+    if not TRADE_CONTEXT_RE.search(line) or HISTORICAL_RE.search(line):
+        return False
+    for regex in (SCHEMA_VERSION_RE, TRADE_VERSION_RE, TRADE_EQUALS_RE, TABLE_VERSION_CELL_RE):
+        for match in regex.finditer(line):
+            if not TRANSITION_RE.search(line[match.end():]):
+                return True
+    return bool(COUNT_TRADE_RE.search(line) or COUNT_GENERIC_RE.search(line))
+
+
 def scan_text(
     rel: str,
     text: str,
@@ -267,7 +290,7 @@ def scan_text(
         if allowlisted(rel, line, allowlist):
             continue
 
-        # 版本形态（箭头表示迁移叙述，属历史，不报）。
+        # 版本形态（紧跟版本号的箭头表示迁移叙述，属历史，不报）。
         for kind, regex in (
             ("version", SCHEMA_VERSION_RE),
             ("version", TRADE_VERSION_RE),
@@ -275,7 +298,7 @@ def scan_text(
             ("version", TABLE_VERSION_CELL_RE),
         ):
             for match in regex.finditer(line):
-                if TRANSITION_RE.search(line, match.end()):
+                if TRANSITION_RE.search(line[match.end():]):
                     continue
                 doc_value = match.group(1)
                 if int(doc_value) != truth.version:
@@ -323,9 +346,10 @@ def scan(
         if text is None:
             continue
         scanned += 1
-        for index, (path, needle, _reason) in enumerate(allowlist):
-            if path == rel and needle in text:
-                seen_allowlist.add(index)
+        for line in text.splitlines():
+            if not line_reaches_matching(line):
+                continue
+            seen_allowlist |= allowlist_hit_indices(rel, line, allowlist)
         hits.extend(scan_text(rel, text, truth, allowlist))
     hits.sort(key=lambda hit: (hit.path, hit.line, hit.kind, hit.doc_value))
     stale = [
@@ -509,7 +533,7 @@ def selftest() -> int:
         expected_rc=0,
     )
 
-    # ⑥ 迁移箭头忽略。
+    # ⑥ 迁移箭头忽略；但行内其它位置的箭头不豁免版本声明（防假绿）。
     check(
         "transition arrow ignored",
         {
@@ -521,10 +545,19 @@ def selftest() -> int:
         },
         expected_rc=0,
     )
+    check(
+        "unrelated arrow later in line does not exempt drift",
+        {
+            **_truth_files(),
+            "GLOSSARY.md": "交易库 schema v4；库不可用 → 200 降级。\n",
+        },
+        expected_rc=1,
+        expect_contains=["GLOSSARY.md:1: version doc=4 actual=5"],
+    )
 
     # ⑦ 真相源变更自动跟随：夹具升到 v6/七表后旧 v5/六表红、新 v6/七表绿。
     check(
-        "truth source follows version/table change",
+        "truth source follows version/table change (old red)",
         {
             **_truth_files(
                 version=6,
@@ -545,6 +578,26 @@ def selftest() -> int:
             "GLOSSARY.md:1: version doc=5 actual=6",
             "GLOSSARY.md:1: table-count doc=6 actual=7",
         ],
+    )
+    check(
+        "truth source follows version/table change (new green)",
+        {
+            **_truth_files(
+                version=6,
+                tables=(
+                    "orders",
+                    "trades",
+                    "positions",
+                    "trading_accounts",
+                    "settlement_statements",
+                    "transfer_serials",
+                    "audit_log",
+                ),
+            ),
+            "GLOSSARY.md": "交易库（schema v6，七张表）。\n",
+        },
+        expected_rc=0,
+        expect_contains=["OK: 1 current-state doc file(s) scanned, 0 td schema drift hits"],
     )
 
     # ⑧ 排除目录（specs/plans/superpowers）忽略。
@@ -611,8 +664,9 @@ def selftest() -> int:
     print(
         f"selftest OK: {case_count} cases (current v5/six green / old v4/five red with "
         "file:line+doc vs actual / ADR ignored / allowlist ignored / historical context "
-        "ignored / transition arrow ignored / truth-source follows change / archives "
-        "ignored / market schema + UI five-table wording clean / stale allowlist reported)"
+        "ignored / transition arrow ignored / unrelated arrow still red / truth-source "
+        "follows change both ways / archives ignored / market schema + UI five-table "
+        "wording clean / stale allowlist reported)"
     )
     return 0
 
