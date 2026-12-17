@@ -15,6 +15,8 @@
 
 机械词表内的避免词由 `preflight` 的 `GLOSSARY avoided terms` 步（`scripts/check_glossary_avoid_terms.py`）拦截，其余 _避免_ 词仍人工核对；词表唯一维护处在脚本。
 
+当前态文档里的**交易库 schema 版本/表数**由 `preflight` 的 `td schema docs drift (#952)` 步（`scripts/check_td_schema_docs.py`）与 `libs/tdstore` 真相源机械对齐——规则、豁免与 allowlist 唯一维护在脚本头 docstring；升 schema 版本或增删交易表时，当前态文档（`GLOSSARY.md` / `README.md` / `docs/**`，不含 ADR 与归档目录）需同步，历史语境行按脚本判据豁免或显式登记。
+
 概念不在表里是信号：要么你在发明项目不用的语言（重新考虑），要么确有缺口（留给 `domain-modeling` 补）。
 
 ## 本仓 ADR 规则（覆盖技能默认格式）
