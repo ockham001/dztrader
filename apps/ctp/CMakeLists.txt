@@ -494,8 +494,8 @@ endforeach()
 # td 测试目标的 CTP 链接面（按字面目标名显式声明，#906 / ADR 0085）
 # - 只用到厂商头结构体定义的目标 → dztd_ctp_headers（不链任何运行库）；
 # - 撤单（#906 首个试点）、报单校验（#907）、生命周期（#908）、登录链与查询通道新场景
-#   （#909）、报单回报与会话生命周期新场景（#910）这七个 AccountSession 测试目标，以及
-#   TdApi 装配/L3 专项（#911）两个目标 → 假 CTP 库 dztd_ctp_fake（不链真实库）；
+#   （#909）、报单回报与会话生命周期新场景（#910）、银行余额查询（#934）这八个 AccountSession
+#   测试目标，以及 TdApi 装配/L3 专项（#911）两个目标 → 假 CTP 库 dztd_ctp_fake（不链真实库）；
 # - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
 # 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
 # ============================================================

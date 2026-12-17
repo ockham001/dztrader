@@ -185,7 +185,6 @@ TEST_F(TdBankBalanceTest, RspZeroKeepsPendingRspErrorClearsIt) {
 TEST_F(TdBankBalanceTest, LateRtnAfterTimeoutWritesOnceAndZeroContentKeyDedups) {
     session_->enter_ready_for_test();
     ASSERT_TRUE(session_->request_bank_balance(make_req(301)).empty());
-    const int ctp_id_301 = last_ctp_request_id();
     session_->expire_bank_balance_timeout_for_test();
     EXPECT_TRUE(bank_balance_rsp_frames().empty());
 
@@ -204,7 +203,6 @@ TEST_F(TdBankBalanceTest, LateRtnAfterTimeoutWritesOnceAndZeroContentKeyDedups) 
     ASSERT_TRUE(pump_one());
     rsps = bank_balance_rsp_frames();
     ASSERT_EQ(rsps.size(), 1u) << "duplicate OnRtn must not write a second frame";
-    (void)ctp_id_301;
 
     // request_id=0 且无在途匹配：按内容键去重。
     ASSERT_TRUE(session_->request_bank_balance(make_req(302)).empty());
@@ -226,7 +224,6 @@ TEST_F(TdBankBalanceTest, LateRtnAfterTimeoutWritesOnceAndZeroContentKeyDedups) 
 
     // 业务键唯一匹配（回显 0 但在途存在）：取平台号并清理在途。
     ASSERT_TRUE(session_->request_bank_balance(make_req(303)).empty());
-    const int ctp_id_303 = last_ctp_request_id();
     backend().inject_rtn_query_bank_balance_by_future(make_rtn(0, 333.0, 222.0, 0, "", "12:01:00"));
     ASSERT_TRUE(pump_one());
     rsps = bank_balance_rsp_frames();
@@ -237,7 +234,6 @@ TEST_F(TdBankBalanceTest, LateRtnAfterTimeoutWritesOnceAndZeroContentKeyDedups) 
     ASSERT_TRUE(session_->request_bank_balance(make_req(304)).empty());
     EXPECT_EQ(backend().query_bank_balance_requests.size(), 4u);
     session_->expire_bank_balance_timeout_for_test();
-    (void)ctp_id_303;
 }
 
 TEST_F(TdBankBalanceTest, QueryLaneBusyAllowsBankBalanceAndResultTouchesNoFunds) {

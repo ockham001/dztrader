@@ -133,3 +133,25 @@ export function tdBankBalanceErrorText(errorMsg: string, errorId: number): strin
   const msg = errorMsg.trim()
   return msg !== '' ? msg : `银行余额查询失败（错误码 ${errorId}）`
 }
+
+/**
+ * 银行余额查询 REST 预检/传输失败 → 中文原因（#934，契约 rest §2.9.21）：
+ * `code` 优先（`bank_balance_busy` / `admin_required` 等，不展示机器码原文），其次按 HTTP
+ * 状态给文案；无响应体/网络失败回落 {@link TD_ACCOUNT_NETWORK_ERROR_TEXT}。
+ * 调用方遇到请求超时/无状态无 code 的网络错误须走「结果未确认」分支，不走本映射。
+ */
+export function tdBankBalanceRestErrorText(error: unknown): string {
+  const code = tdAccountErrorCodeOf(error)
+  if (code !== undefined) {
+    if (code === 'bank_balance_busy') return '已有银行余额查询在途，请稍后重试'
+    if (code === 'admin_required') return '需要管理员权限才能查询银行余额'
+    return tdAccountErrorText(code)
+  }
+  const status = tdAccountErrorStatusOf(error)
+  if (status === 400) return '银行余额查询请求不合法，请检查输入'
+  if (status === 401) return '登录已失效，请重新登录'
+  if (status === 403) return '需要管理员权限才能查询银行余额'
+  if (status === 503) return tdAccountServerErrorText(503)
+  if (status !== undefined) return tdAccountServerErrorText(status)
+  return TD_ACCOUNT_NETWORK_ERROR_TEXT
+}

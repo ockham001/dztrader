@@ -51,6 +51,7 @@ import {
   tdAccountErrorText,
   tdAccountServerErrorText,
   tdBankBalanceErrorText,
+  tdBankBalanceRestErrorText,
   tdTransferErrorText,
   tdTransferReversalText,
 } from '@/composables/tdAccountErrors'
@@ -64,11 +65,11 @@ import {
 import type { TdTransferResult } from '@/composables/tdTransfer'
 import {
   TD_BANK_BALANCE_TIMEOUT_MS,
-  formatTdBankBalanceTime,
   subscribeTdBankBalance,
   takeEarlyTdBankBalanceResult,
 } from '@/composables/tdBankBalance'
 import { formatTdMoney } from '@/composables/tdFundView'
+import { formatTdTime } from '@/composables/tdOrderView'
 import type {
   TdBankBalanceBody,
   TdBankBalanceRsp,
@@ -403,23 +404,6 @@ function restErrorText(error: unknown): string {
   return TD_ACCOUNT_NETWORK_ERROR_TEXT
 }
 
-/** 银行余额查询 REST 预检/传输失败 → 中文原因（code 优先；不展示英文 error 或机器码原文） */
-function bankBalanceRestErrorText(error: unknown): string {
-  const code = tdAccountErrorCodeOf(error)
-  if (code !== undefined) {
-    if (code === 'bank_balance_busy') return '已有银行余额查询在途，请稍后重试'
-    if (code === 'admin_required') return '需要管理员权限才能查询银行余额'
-    return tdAccountErrorText(code)
-  }
-  const status = tdAccountErrorStatusOf(error)
-  if (status === 400) return '银行余额查询请求不合法，请检查输入'
-  if (status === 401) return '登录已失效，请重新登录'
-  if (status === 403) return '需要管理员权限才能查询银行余额'
-  if (status === 503) return tdAccountServerErrorText(503)
-  if (status !== undefined) return tdAccountServerErrorText(status)
-  return TD_ACCOUNT_NETWORK_ERROR_TEXT
-}
-
 /** 过滤会回显本次密码值的 error_msg（命中则回落错误码兜底，绝不展示密码） */
 function sanitizeErrorMsg(message: string): string {
   const msg = message.trim()
@@ -504,7 +488,7 @@ function applyBankBalanceSuccess(rsp: TdBankBalanceRsp): void {
   bankBalanceResult.value = {
     useText: formatTdMoney(rsp.bank_use_amount),
     fetchText: formatTdMoney(rsp.bank_fetch_amount),
-    timeText: formatTdBankBalanceTime(rsp.time),
+    timeText: formatTdTime(rsp.time),
   }
   bankBalanceStatus.value = 'success'
 }
@@ -610,7 +594,7 @@ async function queryBankBalance(): Promise<void> {
       bankBalanceStatus.value = 'unconfirmed'
       return
     }
-    applyBankBalanceFailure(bankBalanceRestErrorText(error))
+    applyBankBalanceFailure(tdBankBalanceRestErrorText(error))
   }
 }
 

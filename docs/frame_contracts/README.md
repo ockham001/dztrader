@@ -25,7 +25,7 @@
 | [td-config](td-config.md) | 交易网关配置 | `TD_REQ_MODIFY_CONFIG`/`TD_RTN_CONFIG` | `apps/ctp/td/td_config.h` |
 | [td-connection](td-connection.md) | 交易账户连接控制（登录/登出） | `TD_CONNECT`/`TD_DISCONNECT` | 本契约（JSON schema） |
 | [td-status](td-status.md) | 交易网关状态 | `TD_RTN_STATUS` | `apps/ctp/td/td_state.h` |
-| [td-account-ops](td-account-ops.md) | 出入金与改密 | `TD_TRANSFER_REQ`/`TD_TRANSFER_RSP`/`TD_TRANSFER_RTN`、`TD_PASSWORD_UPDATE_REQ`/`TD_PASSWORD_UPDATE_RSP` | `libs/platform/.../td_account_ops.h` |
+| [td-account-ops](td-account-ops.md) | 出入金、改密与银行余额查询 | `TD_TRANSFER_REQ`/`TD_TRANSFER_RSP`/`TD_TRANSFER_RTN`、`TD_PASSWORD_UPDATE_REQ`/`TD_PASSWORD_UPDATE_RSP`、`TD_BANK_BALANCE_REQ`/`TD_BANK_BALANCE_RSP` | `libs/platform/.../td_account_ops.h` |
 | [td-refresh](td-refresh.md) | 交易数据刷新请求 | `TD_REFRESH_REQ` | 本契约（JSON schema） |
 | [td-risk-reject](td-risk-reject.md) | 风控拒绝通知 | `TD_RISK_REJECT` | `libs/platform/.../risk_reject.h` |
 | [instrument](instrument.md) | 合约信息 | （无帧，DB 查询） | `libs/marketstore/.../instruments.h` |

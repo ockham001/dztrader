@@ -16,7 +16,6 @@ vi.mock('@/composables/wsClient', () => ({
 await import('@/composables/wsHandlers')
 import {
   TD_BANK_BALANCE_TIMEOUT_MS,
-  formatTdBankBalanceTime,
   normalizeTdBankBalanceRsp,
   notifyTdBankBalanceRsp,
   resetTdBankBalanceForTest,
@@ -223,11 +222,4 @@ describe('tdBankBalance · 早到暂存与归一（WS 先于 HTTP 响应）', ()
     expect(normalizeTdBankBalanceRsp({ ...rsp(), bank_use_amount: undefined })).toBeNull()
   })
 
-  it('查询时间格式：秒数 → HH:MM:SS，负值/非有限显示占位 —，0 为 00:00:00', () => {
-    expect(formatTdBankBalanceTime(34200)).toBe('09:30:00')
-    expect(formatTdBankBalanceTime(0)).toBe('00:00:00')
-    expect(formatTdBankBalanceTime(86399)).toBe('23:59:59')
-    expect(formatTdBankBalanceTime(-1)).toBe('—')
-    expect(formatTdBankBalanceTime(Number.NaN)).toBe('—')
-  })
 })

@@ -17,7 +17,6 @@
  * 当前查询由调用方按 `account_id + request_id` 判定。回包不含、也不读取/要求任何密码字段。
  */
 import { createWsResultHub } from './wsResultHub'
-import { TD_UNAVAILABLE_TEXT } from './tdOrderView'
 import type { TdBankBalanceRsp } from '@/types/api'
 
 /** 发出查询后等待柜台/银行结果的上限（契约 webui-ws §5：10 秒未收到只显示未确认，不自动重试） */
@@ -99,18 +98,4 @@ export function resetTdBankBalanceForTest(): void {
   listeners.clear()
   hub.resetForTest()
   attachBridge()
-}
-
-/**
- * 查询时间格式：`time` 为距午夜秒数（-1=缺失/非法）→ `HH:MM:SS`；负值/非有限值显示占位 `—`。
- * 超过 24 小时的秒数照常按小时展开（不静默回绕成当天时刻）。
- */
-export function formatTdBankBalanceTime(time: number): string {
-  if (!Number.isFinite(time) || time < 0) return TD_UNAVAILABLE_TEXT
-  const total = Math.floor(time)
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.floor((total % 3600) / 60)
-  const seconds = total % 60
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`
 }

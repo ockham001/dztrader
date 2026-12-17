@@ -379,8 +379,8 @@ public:
     /// `{"error":"bank balance query in progress","code":"bank_balance_busy"}`）→ 分配正整数
     /// `request_id` → 写帧（失败释放在途占用并 503 `shm write failed`）。成功 200
     /// `{"ok":true,"request_id":N}` 只表示已写入事件通道；柜台结果经 WS `td_bank_balance_rsp`
-    /// 异步到达（按 `request_id` 关联）。在途占用由该账户的 RSP（`request_id` 匹配或为 0）
-    /// 或 10 秒超时清除。
+    /// 异步到达（按 `request_id` 关联）。在途占用仅由该账户的 RSP（`request_id` 与在途值匹配；
+    /// `request_id=0` 的无法关联结果不清占用）或 10 秒超时清除。
     void bank_balance(const drogon::HttpRequestPtr& req,
                       std::function<void(const drogon::HttpResponsePtr&)>&& callback,
                       const std::string& account_id);
