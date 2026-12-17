@@ -33,7 +33,6 @@
 #include <dztrader/shm/frame_view.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <cstddef>

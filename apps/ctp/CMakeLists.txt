@@ -317,10 +317,10 @@ file(GLOB TD_CTP_TESTS CONFIGURE_DEPENDS
 )
 foreach(testfile ${TD_CTP_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
-    # 七个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
+    # 八个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
     # #907 / td_position_lifecycle_test #908 / td_login_chain_test #909 /
     # td_query_channel_test #909 / td_order_report_test #910 /
-    # td_session_lifecycle_test #910）与 #911 新增的装配/L3 专项目标
+    # td_session_lifecycle_test #910 / td_bank_balance_test #934）与 #911 新增的装配/L3 专项目标
     # （td_api_assembly_test / td_l3_concurrency_test）均已改链假 CTP 库（ADR 0085）：
     # 导入表不含 thosttraderapi_se.dll，Windows 上不再需要在测试发现之前把真实 CTP DLL
     # 拷到 exe 旁边（否则 gtest_discover_tests 会报 STATUS_DLL_NOT_FOUND 0xc0000135）。
