@@ -185,7 +185,9 @@ protected:
         int error_id = 0,
         const std::string& error_msg = {},
         char transfer_status = THOST_FTDC_TRFS_Normal,
-        const char* trade_time = "10:10:00") {
+        const char* trade_time = "10:10:00",
+        const std::string& bank_password = {},
+        const std::string& future_password = {}) {
         CThostFtdcRspTransferField f{};
         const std::string serial = std::to_string(plate_serial);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.TradeCode, trade_code);
@@ -193,6 +195,8 @@ protected:
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.TradeTime, trade_time);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankSerial, "BS" + serial);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.ErrorMsg, error_msg);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankPassWord, bank_password);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.Password, future_password);
         f.PlateSerial = plate_serial;
         f.FutureSerial = plate_serial + 100;
         f.TradeAmount = amount;
@@ -209,7 +213,9 @@ protected:
         int error_id = 0,
         const std::string& error_msg = {},
         char transfer_status = THOST_FTDC_TRFS_Normal,
-        const char* trade_time = "10:20:00") {
+        const char* trade_time = "10:20:00",
+        const std::string& bank_password = {},
+        const std::string& future_password = {}) {
         CThostFtdcRspRepealField f{};
         const std::string serial = std::to_string(plate_repeal_serial);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.TradeCode, trade_code);
@@ -218,6 +224,8 @@ protected:
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankRepealSerial, "BR" + serial);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankSerial, "BS" + serial);
         test::td_api_assembly_fixture_internal::copy_fixed_text(f.ErrorMsg, error_msg);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankPassWord, bank_password);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.Password, future_password);
         f.PlateRepealSerial = plate_repeal_serial;
         f.FutureRepealSerial = plate_repeal_serial + 100;
         f.PlateSerial = plate_repeal_serial + 200;
@@ -2763,6 +2771,7 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     drain_frames();
     const auto frames_before = frames_.size();
     const auto serials_before = scalar_int("SELECT COUNT(*) FROM transfer_serials");
+    ScopedDefaultLoggerSink log_sink;
 
     // 银行发起入金（202001）成功 → INFO。
     backend().inject_rtn_from_bank_to_future_by_bank(
@@ -2778,9 +2787,10 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     ASSERT_TRUE(wait_until(
         [this, notify_before] { return notify_ui_frames().size() == notify_before + 2u; }));
 
-    // 银行发起入金失败（ErrorID != 0）→ ERROR。
-    backend().inject_rtn_from_bank_to_future_by_bank(
-        make_bank_event_transfer_field("202001", 700.0, 803, 45, "rejected"));
+    // 银行发起入金失败（ErrorID != 0）→ ERROR；ErrorMsg 回显两密码需脱敏。
+    backend().inject_rtn_from_bank_to_future_by_bank(make_bank_event_transfer_field(
+        "202001", 700.0, 803, 45, "bankpass futurepass rejected", THOST_FTDC_TRFS_Normal,
+        "10:10:02", "bankpass", "futurepass"));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
     ASSERT_TRUE(wait_until(
         [this, notify_before] { return notify_ui_frames().size() == notify_before + 3u; }));
@@ -2805,8 +2815,20 @@ TEST_F(TdApiAssemblyTest, BankInitiatedCallbacksNotifyWithInfoAndNoBusinessFrame
     };
     check_notify(0, "info", "交易账户 acc1 银行发起入金 1000.00 元成功");
     check_notify(1, "info", "交易账户 acc1 银行发起出金 250.50 元成功");
-    check_notify(2, "error", "交易账户 acc1 银行发起入金 700.00 元失败：rejected");
+    check_notify(2, "error", "交易账户 acc1 银行发起入金 700.00 元失败：****** ****** rejected");
     check_notify(3, "warning", "交易账户 acc1 银行发起出金 800.00 元已被冲正");
+
+    const std::string notify_dump = nlohmann::json(notifies).dump();
+    EXPECT_EQ(notify_dump.find("bankpass"), std::string::npos);
+    EXPECT_EQ(notify_dump.find("futurepass"), std::string::npos);
+    EXPECT_NE(notify_dump.find("******"), std::string::npos);
+    ASSERT_TRUE(wait_until([&log_sink] {
+        return log_sink.text().find("****** ****** rejected") != std::string::npos;
+    }));
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find("bankpass"), std::string::npos);
+    EXPECT_EQ(logs.find("futurepass"), std::string::npos);
+    EXPECT_NE(logs.find("****** ****** rejected"), std::string::npos);
 
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 4u)
@@ -2828,13 +2850,16 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
     drain_frames();
     const auto frames_before = frames_.size();
     const auto serials_before = scalar_int("SELECT COUNT(*) FROM transfer_serials");
+    ScopedDefaultLoggerSink log_sink;
 
     // 6 个冲正结果回调：每类一排（成功 ErrorID==0 → WARNING「已被冲正」；
     // 失败 ErrorID!=0 → ERROR「冲正失败：原因」）。
     backend().inject_rtn_repeal_from_bank_to_future_by_bank(make_bank_event_repeal_field(
         "202001", 1000.0, 201, 0, {}, THOST_FTDC_TRFS_Normal, "10:20:00"));
+    // 失败分支 ErrorMsg 回显两密码需脱敏。
     backend().inject_rtn_repeal_from_future_to_bank_by_bank(
-        make_bank_event_repeal_field("202002", 200.0, 202, 41, "rejected"));
+        make_bank_event_repeal_field("202002", 200.0, 202, 41, "bankpass futurepass rejected",
+                                     THOST_FTDC_TRFS_Normal, "10:20:01", "bankpass", "futurepass"));
     backend().inject_rtn_repeal_from_bank_to_future_by_future(make_bank_event_repeal_field(
         "202001", 300.0, 203, 0, {}, THOST_FTDC_TRFS_Normal, "10:20:02"));
     backend().inject_rtn_repeal_from_future_to_bank_by_future(
@@ -2851,7 +2876,7 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
     ASSERT_EQ(notifies.size(), notify_before + 6u);
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"warning", "交易账户 acc1 入金 1000.00 元已被冲正"},
-        {"error", "交易账户 acc1 出金 200.00 元冲正失败：rejected"},
+        {"error", "交易账户 acc1 出金 200.00 元冲正失败：****** ****** rejected"},
         {"warning", "交易账户 acc1 入金 300.00 元已被冲正"},
         {"error", "交易账户 acc1 出金 400.00 元冲正失败：rejected"},
         {"warning", "交易账户 acc1 入金 500.00 元已被冲正"},
@@ -2864,6 +2889,18 @@ TEST_F(TdApiAssemblyTest, BankRepealResultCallbacksNotifyWithWarnOrErrorAndNoFra
         EXPECT_EQ(n.value("popup", true), false) << "index=" << i;
         EXPECT_EQ(n.value("message", std::string()), expected[i].second) << "index=" << i;
     }
+
+    const std::string notify_dump = nlohmann::json(notifies).dump();
+    EXPECT_EQ(notify_dump.find("bankpass"), std::string::npos);
+    EXPECT_EQ(notify_dump.find("futurepass"), std::string::npos);
+    EXPECT_NE(notify_dump.find("******"), std::string::npos);
+    ASSERT_TRUE(wait_until([&log_sink] {
+        return log_sink.text().find("****** ****** rejected") != std::string::npos;
+    }));
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find("bankpass"), std::string::npos);
+    EXPECT_EQ(logs.find("futurepass"), std::string::npos);
+    EXPECT_NE(logs.find("****** ****** rejected"), std::string::npos);
 
     drain_frames();
     EXPECT_EQ(frames_.size(), frames_before + 6u)
@@ -3031,8 +3068,10 @@ TEST_F(TdApiAssemblyTest, BankCallbacksDoNotClearPendingTransfer) {
     EXPECT_EQ(latest_td_state(), "Ready");
 
     // 本地 RTN 仍能命中在途请求并回填 platform request_id（银行事件未清/未动 pending）。
+    // 判别机理：回显 RequestID 故意传 0，强制走业务键唯一匹配；若银行事件误清
+    // transfer_pending_，则业务键无匹配 → request_id 回落 0，下方断言 900 会红。
     backend().inject_rtn_from_bank_to_future(
-        make_rtn_transfer_field("202001", 10000.0, 900, 0, THOST_FTDC_TRFS_Normal, {}, "10:11:12"));
+        make_rtn_transfer_field("202001", 10000.0, 0, 0, THOST_FTDC_TRFS_Normal, {}, "10:11:12"));
     ASSERT_TRUE(deliver_pending_callbacks() >= 1u);
     ASSERT_TRUE(wait_until([this, notify_before] {
         return transfer_rtn_frames().size() == 1u &&

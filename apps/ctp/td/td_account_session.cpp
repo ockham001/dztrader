@@ -809,16 +809,13 @@ void AccountSession::disconnect(bool notify_user) {
     password_pending_.clear();  // #931: 断线/登出后迟到的改密响应不得回写会话或配置
     // #932: 在途出入金与去重状态随断线/登出作废
     transfer_pending_.clear();
-    transfer_settled_order_.clear();
-    transfer_settled_keys_.clear();
+    transfer_settled_.clear();
     // #934: 在途银行余额查询与去重状态随断线/登出作废
     cancel_bank_balance_timer();
     bank_balance_pending_.clear();
-    bank_balance_settled_order_.clear();
-    bank_balance_settled_keys_.clear();
+    bank_balance_settled_.clear();
     // #936: 银行发起/冲正事件去重状态随断线/登出作废
-    bank_event_settled_order_.clear();
-    bank_event_settled_keys_.clear();
+    bank_event_settled_.clear();
     api_->RegisterSpi(nullptr);
     api_->Release();
     api_ = nullptr;
@@ -894,16 +891,13 @@ void AccountSession::on_front_disconnected(int reason) {
     password_pending_.clear();  // #931: 在途改密随断线作废（迟到响应按未命中丢弃）
     // #932: 在途出入金与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
     transfer_pending_.clear();
-    transfer_settled_order_.clear();
-    transfer_settled_keys_.clear();
+    transfer_settled_.clear();
     // #934: 在途银行余额查询与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
     cancel_bank_balance_timer();
     bank_balance_pending_.clear();
-    bank_balance_settled_order_.clear();
-    bank_balance_settled_keys_.clear();
+    bank_balance_settled_.clear();
     // #936: 银行发起/冲正事件去重状态随断线/登出作废
-    bank_event_settled_order_.clear();
-    bank_event_settled_keys_.clear();
+    bank_event_settled_.clear();
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
     // phase()==kQueryPosition 门挡住不推进不发资金查询, 5min 兜底同门被挡
@@ -4543,17 +4537,7 @@ bool AccountSession::transfer_result_is_duplicate(int32_t dedup_request_id,
     const std::string key =
         std::format("{}|{}|{:016x}|{}|{}|{}", dedup_request_id, trade_code,
                     std::bit_cast<uint64_t>(trade_amount), error_id, transfer_status, time);
-    if (transfer_settled_keys_.contains(key)) {
-        return true;
-    }
-    constexpr std::size_t kMaxSettledKeys = 64;
-    transfer_settled_order_.push_back(key);
-    transfer_settled_keys_.insert(key);
-    while (transfer_settled_order_.size() > kMaxSettledKeys) {
-        transfer_settled_keys_.erase(transfer_settled_order_.front());
-        transfer_settled_order_.pop_front();
-    }
-    return false;
+    return !transfer_settled_.insert(key);
 }
 
 int AccountSession::resolve_transfer_pending(const TransferBusinessKey& keys,
@@ -4975,17 +4959,7 @@ std::string bank_repeal_req_key_fields(const CThostFtdcReqRepealField* req) {
 }  // namespace
 
 bool AccountSession::bank_event_is_duplicate(const std::string& key) {
-    if (bank_event_settled_keys_.contains(key)) {
-        return true;
-    }
-    constexpr std::size_t kMaxSettledKeys = 64;
-    bank_event_settled_order_.push_back(key);
-    bank_event_settled_keys_.insert(key);
-    while (bank_event_settled_order_.size() > kMaxSettledKeys) {
-        bank_event_settled_keys_.erase(bank_event_settled_order_.front());
-        bank_event_settled_order_.pop_front();
-    }
-    return false;
+    return !bank_event_settled_.insert(key);
 }
 
 void AccountSession::notify_bank_event(DzNotifyLevel level,
@@ -5323,17 +5297,7 @@ bool AccountSession::bank_balance_result_is_duplicate(int32_t dedup_request_id,
             ? std::format("id|{}", dedup_request_id)
             : std::format("key|{}|{}|{}|{}|{}|{}", bank_id, bank_account, error_id,
                           amount_pattern(bank_use_amount), amount_pattern(bank_fetch_amount), time);
-    if (bank_balance_settled_keys_.contains(key)) {
-        return true;
-    }
-    constexpr std::size_t kMaxSettledKeys = 64;
-    bank_balance_settled_order_.push_back(key);
-    bank_balance_settled_keys_.insert(key);
-    while (bank_balance_settled_order_.size() > kMaxSettledKeys) {
-        bank_balance_settled_keys_.erase(bank_balance_settled_order_.front());
-        bank_balance_settled_order_.pop_front();
-    }
-    return false;
+    return !bank_balance_settled_.insert(key);
 }
 
 int AccountSession::resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,

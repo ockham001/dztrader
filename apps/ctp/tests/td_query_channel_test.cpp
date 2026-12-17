@@ -1935,5 +1935,48 @@ TEST_F(TdQueryChannelTest, BankEventsBeforeReadyNotifyButDoNotMarkDirty) {
     EXPECT_EQ(session_->state(), TdState::Connected);
 }
 
+TEST_F(TdQueryChannelTest, BankEventDedupResetsOnFrontDisconnectAndDisconnect) {
+    session_->advance_login_chain_for_test(TdState::Connected);
+    ASSERT_EQ(session_->state(), TdState::Connected);
+    const auto event = bank_transfer_event_field(81, "202001", 1000.0);
+    const std::size_t notify_before = notifications_.size();
+
+    // 首次注入 → 1 条通知；重复同一事件 → 去重丢弃，通知不增。
+    backend().inject_rtn_from_bank_to_future_by_bank(event, milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(notifications_.size(), notify_before + 1u);
+    backend().inject_rtn_from_bank_to_future_by_bank(event, milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    EXPECT_EQ(notifications_.size(), notify_before + 1u);
+
+    // on_front_disconnected 清空去重集合 → 同一事件再次通知（+1）。
+    session_->on_front_disconnected(0);
+    EXPECT_EQ(session_->state(), TdState::Disconnected);
+    ASSERT_EQ(notifications_.size(), notify_before + 1u);
+    backend().inject_rtn_from_bank_to_future_by_bank(event, milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(notifications_.size(), notify_before + 2u);
+
+    // disconnect(false) 同样清空去重集合 → 同一事件再次通知（+1）。
+    session_->disconnect(/*notify_user=*/false);
+    EXPECT_EQ(session_->state(), TdState::Idle);
+    ASSERT_EQ(notifications_.size(), notify_before + 2u);
+    backend().inject_rtn_from_bank_to_future_by_bank(event, milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(notifications_.size(), notify_before + 3u);
+
+    // 断线后状态非 Ready：每次重置后的通知都仍是该事件，且不置脏/不发查询。
+    for (std::size_t i = notify_before; i < notifications_.size(); ++i) {
+        EXPECT_EQ(notifications_[i].level, DZ_NOTIFY_INFO);
+        EXPECT_FALSE(notifications_[i].popup);
+        EXPECT_EQ(notifications_[i].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
+    }
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_TRUE(backend().trading_account_query_requests.empty());
+    EXPECT_TRUE(backend().transfer_serial_query_requests.empty());
+    EXPECT_TRUE(timer_queue_.empty());
+}
+
 }  // namespace
 }  // namespace dztrader::ctp

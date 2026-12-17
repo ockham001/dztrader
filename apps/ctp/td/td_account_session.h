@@ -779,6 +779,35 @@ private:
                            const std::string& message,
                            std::string_view prose);
 
+    /// 有界终态去重键集合（#932 / #934 / #936 共用）：保留最近 `kMaxKeys`（64）条键及其
+    /// FIFO 顺序；重复键返回 false 且不改动集合，新键登记并在超出上限时驱逐最旧键。
+    struct BoundedKeySet {
+        static constexpr std::size_t kMaxKeys = 64;
+
+        /// 尝试登记 key：已存在返回 false（重复）；新键登记并驱逐超出上限的最旧键，返回 true。
+        [[nodiscard]] bool insert(const std::string& key) {
+            if (keys.contains(key)) {
+                return false;
+            }
+            order.push_back(key);
+            keys.insert(key);
+            while (order.size() > kMaxKeys) {
+                keys.erase(order.front());
+                order.pop_front();
+            }
+            return true;
+        }
+
+        /// 清空全部已登记键（断线/登出）。
+        void clear() {
+            order.clear();
+            keys.clear();
+        }
+
+        std::deque<std::string> order;
+        std::unordered_set<std::string> keys;
+    };
+
     /// 改密在途项（#931）：按键 = CTP `nRequestID`。`generation` 用于兜底拒绝跨会话代际的
     /// 迟到响应（断线/重连时在途表已清空，此字段是纵深防御）。
     struct PendingPasswordUpdate {
@@ -1448,16 +1477,13 @@ private:
     /// 出入金在途表（#932）：key = CTP `nRequestID`；断线/重连与改密同在途清理处清空。
     std::unordered_map<int, PendingTransfer> transfer_pending_;
     /// 出入金终态去重（#932）：保留最近 64 条已结算键及其 FIFO 顺序。
-    std::deque<std::string> transfer_settled_order_;
-    std::unordered_set<std::string> transfer_settled_keys_;
+    BoundedKeySet transfer_settled_;
     /// 银行余额查询在途表（#934）：key = CTP `nRequestID`；每账户同时在途至多一笔。
     std::unordered_map<int, PendingBankBalance> bank_balance_pending_;
     /// 银行余额查询终态去重（#934）：保留最近 64 条已结算键及其 FIFO 顺序。
-    std::deque<std::string> bank_balance_settled_order_;
-    std::unordered_set<std::string> bank_balance_settled_keys_;
+    BoundedKeySet bank_balance_settled_;
     /// 银行发起/冲正事件去重（#936）：保留最近 64 条业务键及其 FIFO 顺序。
-    std::deque<std::string> bank_event_settled_order_;
-    std::unordered_set<std::string> bank_event_settled_keys_;
+    BoundedKeySet bank_event_settled_;
     /// 银行余额查询 10 秒超时定时器 id（0 = 无挂起）。
     dztrader::core::TimerQueue::TimerId bank_balance_timer_id_ = 0;
     /// 登录密码回写回调（#931；空 = 不回调）：
