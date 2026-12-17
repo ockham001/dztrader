@@ -89,12 +89,11 @@ SYMBOL_ALLOWLIST = {
     "bench_relocate", "bench_series_read", "bench_tick_update", "bench_warmup_replay",
     # 示例数据/平台遥测字段（文档示例，不是本仓符号）
     "bip_buffer", "ios_in_progress", "iwlwifi_1",
-    # GitHub / DSH / issue 字段与工具名（含 MCP 外部工具名：AGENTS 开头「查一个符号的调用方」
-    # 那段引用的 codegraph_explore，是宿主提供的工具而非本仓符号）。spawn_teammate /
+    # GitHub / DSH / issue 字段与宿主工具名（宿主提供的工具而非本仓符号）。spawn_teammate /
     # send_message / job_output 同理：
     # ticket-closeout §1 的审查派工流程必须按名字引用它们（#213）。
     "node_id", "package_id", "run_in_background", "wait_agent",
-    "codegraph_explore", "spawn_teammate", "send_message", "job_output", "interrupt_agent",
+    "spawn_teammate", "send_message", "job_output", "interrupt_agent",
     "team_task_create", "team_task_update", "list_agents",
     # #289 新引用的宿主工具名（同一类）：closeout §1.10 的 teammate 恢复协议要查共享任务
     # 状态（team_task_list），§5 合并授权用 ask_user_question 提问——都不是本仓符号。

@@ -95,7 +95,12 @@
 定向迭代的两个高频踩坑（#249–#251 合计浪费 10 次 gate 调用）：
 
 - **`--test-name` 的 regex 匹配 `<Fixture>.<Case>`（gtest 用例全名），不是源文件名**：`--test-name td_config_test` 匹配不到任何用例，`ctest -R` 零匹配退出码 **8**（`No tests were found!!!`）——那**不是**测试失败，与「用例红了」要分开判断。查用例名用 `./scripts/gate.sh test --list`（直通 `ctest -N`，一行一个用例名，一次调用查全量）。
-- **`--target` 的命名规则 = 模块前缀 + 测试源文件名去 `.cpp`（保留 `_test`）**：`apps/webui/tests/<name>.cpp` → `dzweb_<name>`、`apps/ctp/tests/td_<name>.cpp` → `dztd_ctp_td_<name>`、`apps/master/tests/<name>.cpp` → `dztraderd_<name>`、`libs/<mod>/tests/<name>.cpp` → `dz<mod>_<name>`；冒烟测试是例外 `dz_smoke_test`（#251 曾按源文件名猜 target、连错 3 次：前缀不是 `dztd_` 而是 `dztd_ctp_`）。
+- **`--target` 的命名规则 = 模块前缀 + 测试源文件名去 `.cpp`（保留 `_test`），但前缀不统一是 `dz<mod>_`——唯一真相源是各 `CMakeLists.txt` 里 `dz_add_test(<target> ...)` 的实参**（`git grep -n 'dz_add_test' -- '*CMakeLists.txt'`）：
+  - `apps/webui/tests/<name>.cpp` → `dzweb_<name>`、`apps/dp/tests/<name>.cpp` → `dzdp_gm_<name>`、`apps/master/tests/<name>.cpp` → `dztraderd_<name>`、`apps/sysmon/tests/<name>.cpp` → `dzsysmon_<name>`；
+  - `apps/ctp/tests/md_*_test.cpp`（含 `auto_sched_test` / `frame_types_test`）→ `dzmd_ctp_<name>`、`td_*_test.cpp` → `dztd_ctp_<name>`、`live_frame_build_test.cpp` 是显式目标 `dzctp_td_live_frame_build_test`；
+  - `libs/core` → `dzcore_`、`libs/dbschema` → `dzdbschema_`、`libs/log` → `dzlog_`、`libs/marketstore` → `dzmarketstore_`、`libs/platform` → `dzplatform_`、`libs/process` → `dzprocess_`、`libs/shm` → `dzshm_`、`libs/sysmonstore` → `dzsysmonstore_`、`libs/tdstore` → `dztdstore_`（`libs/<mod>/tests/<name>.cpp` → `dz<mod>_<name>` 只对这批模块成立）；
+  - `libs/strategy_api/tests/<name>.cpp` → `dztrader_sdk_<name>`（前缀取库产物名 `dztrader_sdk`，不是目录名；#934 按旧规则猜目录名前缀报 unknown target，实际带 `dztrader_sdk_` 前缀才可编）；`libs/strategy_api/src/db/tests/<name>.cpp` → `dzsdkdb_<name>`；
+  - 例外：`apps/master/tests/smoke/smoke_test.cpp` → `dz_smoke_test`、`strategies/demo/tests/stg_demo_test.cpp` → `stg_demo_test`（#251 曾按源文件名猜 target、连错 3 次：前缀不是 `dztd_` 而是 `dztd_ctp_`）。
 
 `./scripts/preflight.sh` 的**检查清单只有一个真相源：脚本自身的 `run_step` 行**（`./scripts/preflight.sh --help` 直接打印全部步骤名与数量；#289 AC7——此前 AGENTS / 本文 / development-checklist 三处手抄，`AGENTS.md` 漏了「gtest 发现超时」让 #284 终轮验证判 FAIL，白跑 229s + 作废 150s 机时）。每项检查的细节（为什么需要 / 规则 / `--selftest`）写在各检查脚本的文件头。任一项红就停，**先修红，不叠加新改动**。CI linux job 复用同一脚本的 C 段（`--c-only`）。
 
