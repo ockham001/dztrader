@@ -24,6 +24,8 @@ import type {
   TdCancelOrderBody,
   TdChangeAccountPasswordBody,
   TdChangeAccountPasswordResponse,
+  TdBankBalanceBody,
+  TdBankBalanceResponse,
   TdHistoryAccountsResponse,
   TdHistoryDaysResponse,
   TdOrdersResponse,
@@ -414,6 +416,20 @@ export const tdApi = {
   submitTransfer: (accountId: string, body: TdTransferBody) =>
     api.post<TdTransferResponse>(
       `/api/td/accounts/${encodeURIComponent(accountId)}/transfer`, body),
+
+  /**
+   * 查询银行余额（#934，契约 rest §2.9.21，admin）：写 `DZ_FRAME_TD_BANK_BALANCE_REQ`，
+   * 200 `{ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
+   * `td_bank_balance_rsp` 按 `account_id + request_id` 异步到达（契约 webui-ws §5）。
+   * 每账户同时仅允许一笔在途，已有在途返回 409 `bank_balance_busy`。
+   *
+   * 预检失败面（失败保证未写帧）：403 `admin_required`；400（请求体非法，不带 `code`）；
+   * 503（装配/注册表/写通道不可用，不带 `code`）；404 `account_not_found`、409
+   * `gateway_not_running` / `account_offline` / `bank_balance_busy`（带 `code`）。
+   */
+  queryBankBalance: (accountId: string, body: TdBankBalanceBody) =>
+    api.post<TdBankBalanceResponse>(
+      `/api/td/accounts/${encodeURIComponent(accountId)}/bank-balance`, body),
 
   // ===== 账户会话控制（契约 rest §2.9.10 / 契约 td-connection）=====
 

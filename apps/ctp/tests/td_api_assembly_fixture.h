@@ -148,6 +148,8 @@ protected:
     bool write_password_update_req(const platform::DzPasswordUpdateReq& req);
     /// 写真实 `DZ_FRAME_TD_TRANSFER_REQ` JSON ext 帧（无 instance_id，契约 td-account-ops）。
     bool write_transfer_req(const platform::DzTransferReq& req);
+    /// 写真实 `DZ_FRAME_TD_BANK_BALANCE_REQ` JSON ext 帧（无 instance_id，契约 td-account-ops）。
+    bool write_bank_balance_req(const platform::DzBankBalanceReq& req);
 
     /// 把测试后端当前待交付回调全部按 CTP SPI 虚方法交给真实 `TdSpi`（按虚拟到期顺序）。
     /// 需在 `spi() != nullptr` 后调用；返回交付条数。
@@ -196,6 +198,10 @@ protected:
     /// 全部 `DZ_FRAME_TD_TRANSFER_RTN` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> transfer_rtn_frames() {
         return ext_json_frames(DZ_FRAME_TD_TRANSFER_RTN);
+    }
+    /// 全部 `DZ_FRAME_TD_BANK_BALANCE_RSP` 帧（按通道顺序解析）。
+    [[nodiscard]] std::vector<nlohmann::json> bank_balance_rsp_frames() {
+        return ext_json_frames(DZ_FRAME_TD_BANK_BALANCE_RSP);
     }
     /// 全部 `DZ_FRAME_NOTIFY_UI` 帧（按通道顺序解析）。
     [[nodiscard]] std::vector<nlohmann::json> notify_ui_frames() {
@@ -523,6 +529,37 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
             spi.OnErrRtnFutureToBankByFuture(ptr, rsp_info_ptr);
             return;
         }
+        case FakeCallbackKind::kRspQueryBankAccountMoneyByFuture: {
+            CThostFtdcReqQueryAccountField field{};
+            CThostFtdcReqQueryAccountField* ptr = nullptr;
+            if (callback.req_query_account.has_value()) {
+                field = *callback.req_query_account;
+                ptr = &field;
+            }
+            spi.OnRspQueryBankAccountMoneyByFuture(ptr, rsp_info_ptr, callback.request_id,
+                                                   callback.is_last);
+            return;
+        }
+        case FakeCallbackKind::kRtnQueryBankBalanceByFuture: {
+            CThostFtdcNotifyQueryAccountField field{};
+            CThostFtdcNotifyQueryAccountField* ptr = nullptr;
+            if (callback.notify_query_account.has_value()) {
+                field = *callback.notify_query_account;
+                ptr = &field;
+            }
+            spi.OnRtnQueryBankBalanceByFuture(ptr);
+            return;
+        }
+        case FakeCallbackKind::kErrRtnQueryBankBalanceByFuture: {
+            CThostFtdcReqQueryAccountField field{};
+            CThostFtdcReqQueryAccountField* ptr = nullptr;
+            if (callback.req_query_account.has_value()) {
+                field = *callback.req_query_account;
+                ptr = &field;
+            }
+            spi.OnErrRtnQueryBankBalanceByFuture(ptr, rsp_info_ptr);
+            return;
+        }
     }
 }
 
@@ -785,6 +822,14 @@ inline bool TdApiAssemblyFixture::write_transfer_req(const platform::DzTransferR
     }
     (void)writer_->refresh_subscribers();
     return platform::write_ext_json(*writer_, DZ_FRAME_TD_TRANSFER_REQ, req);
+}
+
+inline bool TdApiAssemblyFixture::write_bank_balance_req(const platform::DzBankBalanceReq& req) {
+    if (writer_ == nullptr) {
+        return false;
+    }
+    (void)writer_->refresh_subscribers();
+    return platform::write_ext_json(*writer_, DZ_FRAME_TD_BANK_BALANCE_REQ, req);
 }
 
 inline std::size_t TdApiAssemblyFixture::deliver_pending_callbacks() {

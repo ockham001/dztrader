@@ -388,6 +388,12 @@ void TdApi::handle_frame_inner(const std::byte* frame) {
             handle_transfer_req(view);
             return;
         }
+        case DZ_FRAME_TD_BANK_BALANCE_REQ: {
+            // 契约 td-account-ops「银行余额查询」：JSON ext 帧（无 instance_id），按 payload
+            // account_id 归属路由（#934）
+            handle_bank_balance_req(view);
+            return;
+        }
         default:
             break;
     }
@@ -554,6 +560,18 @@ void TdApi::process_event(Event& event) {
         case EventType::OnErrRtnFutureToBankByFuture:
             dispatch<OnErrRtnFutureToBankByFutureField>(event,
                                                         &AccountSession::on_err_rtn_future_to_bank);
+            return;
+        case EventType::OnRspQueryBankAccountMoneyByFuture:
+            dispatch<OnRspQueryBankAccountMoneyByFutureField>(event,
+                                                              &AccountSession::on_rsp_bank_balance);
+            return;
+        case EventType::OnRtnQueryBankBalanceByFuture:
+            dispatch<OnRtnQueryBankBalanceByFutureField>(event,
+                                                         &AccountSession::on_rtn_bank_balance);
+            return;
+        case EventType::OnErrRtnQueryBankBalanceByFuture:
+            dispatch<OnErrRtnQueryBankBalanceByFutureField>(
+                event, &AccountSession::on_err_rtn_bank_balance);
             return;
         case EventType::OnRspUserPasswordUpdate:
             dispatch<OnRspUserPasswordUpdateField>(event,
@@ -1205,6 +1223,55 @@ void TdApi::handle_transfer_req(const shm::FrameView& view) {
         "td transfer rejected | reason=local_failure account={} trade_code={} request_id={} "
         "error_id=1",
         req.account_id, req.trade_code, req.request_id);
+}
+
+void TdApi::handle_bank_balance_req(const shm::FrameView& view) {
+    // 契约 td-account-ops「银行余额查询」/ #934：JSON ext 帧（无 instance_id），payload schema
+    // 见 platform::DzBankBalanceReq（校验规则在 parse_td_bank_balance_req）。
+    const auto* payload = reinterpret_cast<const char*>(view.ext_payload());
+    const std::string_view payload_text(payload, view.ext_payload_size());
+    TdBankBalanceReq req;
+    std::string parse_error;
+    if (!parse_td_bank_balance_req(payload_text, &req, &parse_error)) {
+        // 非法请求：只记 WARN 丢弃，不写帧、不通知；原因码不含任何密码值。
+        SPDLOG_WARN("td bank balance req rejected | reason={}", parse_error);
+        return;
+    }
+    if (find_account_in(config_, req.account_id) == nullptr) {
+        // 未配置账户（属于另一个网关）：只记日志丢弃，不写帧、不通知。
+        SPDLOG_DEBUG(
+            "td bank balance req ignored | reason=account_not_in_config account={} request_id={}",
+            req.account_id, req.request_id);
+        return;
+    }
+
+    AccountSession* session = find_session(req.account_id);
+    // 无会话 / 会话未就绪 / 已有在途 / CTP 同步发送失败统一为本地失败：error_id=1 + 可读原因，
+    // 不等待异步响应（无归属回调）。不写 NOTIFY_UI，不进消息中心。
+    const std::string failure_reason =
+        session == nullptr ? std::string("账户未就绪") : session->request_bank_balance(req);
+    if (failure_reason.empty()) {
+        return;  // 已发出，由会话的 OnRsp / OnRtn / OnErrRtn 收口帧
+    }
+
+    platform::DzBankBalanceRsp rsp;
+    rsp.request_id = req.request_id;
+    rsp.account_id = req.account_id;
+    rsp.bank_id = req.bank_id;
+    rsp.bank_account = req.bank_account;
+    rsp.currency_id = req.currency_id;
+    rsp.bank_use_amount = std::nullopt;
+    rsp.bank_fetch_amount = std::nullopt;
+    rsp.error_id = 1;
+    rsp.error_msg = failure_reason;
+    rsp.time = -1;
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp)) {
+        SPDLOG_ERROR("td bank balance rsp write failed | account={} request_id={}", req.account_id,
+                     req.request_id);
+    }
+    SPDLOG_WARN(
+        "td bank balance rejected | reason=local_failure account={} request_id={} error_id=1",
+        req.account_id, req.request_id);
 }
 
 void TdApi::update_status(const std::string& account_id, bool publish_progress) {

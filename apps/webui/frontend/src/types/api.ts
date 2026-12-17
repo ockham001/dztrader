@@ -17,7 +17,7 @@ import type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp, TdBankBalanceRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 } from './generated'
@@ -34,7 +34,7 @@ export type {
   TdComplianceThresholds,
   TdCtpFrontend, TdCtpAccountExt, TdAccountConfig, TdConfigPayload,
   TdConfigAccountList, TdAccountsDegradedReason, TdAccountsListResponse, TdAccountsDegradedResponse,
-  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
+  TdState, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp, TdBankBalanceRsp,
   TdHistoryDaysAvailable, TdHistoryDaysDegraded, TdHistoryAccountEntry,
   TdHistoryAccountsAvailable, TdHistoryAccountsDegraded, TdRefreshAllResponse,
 }
@@ -303,6 +303,35 @@ export interface TdTransferBody {
 export interface TdTransferResponse {
   ok: true
   /** dzweb 进程内唯一正整数；前端据此把随后到达的出入金结果关联到本次请求 */
+  request_id: number
+}
+
+/**
+ * `POST /api/td/accounts/{account_id}/bank-balance` 请求体（#934，契约 rest §2.9.21 /
+ * 契约 td-account-ops BankBalanceReq）：使用当前表单银行字段发起，无金额/方向字段。
+ * - 字符串字段按协议字节上限校验（bank_id ≤ 3、bank_account ≤ 40、bank_password/future_password
+ *   ≤ 40、currency_id ≤ 3），服务端不截断；
+ * - 密码字段（`bank_password`/`future_password`）只在 SHM 帧内传输，不得落日志/响应/本地存储。
+ */
+export interface TdBankBalanceBody {
+  bank_id: string
+  bank_account: string
+  bank_password: string
+  future_password: string
+  /** 币种；缺省 CNY；给出时须非空且 ≤ 3 字节 */
+  currency_id?: string
+  /** 0=个人（缺省），1=机构 */
+  cust_type?: 0 | 1
+}
+
+/**
+ * `POST /api/td/accounts/{account_id}/bank-balance` 成功响应（#934，契约 rest §2.9.21）：
+ * `200 {ok:true, request_id}` 只表示已写入事件通道，不等待柜台/银行结果；结果经 WS
+ * `td_bank_balance_rsp`（同 `account_id` + 同 `request_id`，契约 webui-ws §5）异步到达。
+ */
+export interface TdBankBalanceResponse {
+  ok: true
+  /** dzweb 进程内唯一正整数；前端据此把随后到达的银行余额结果关联到本次查询 */
   request_id: number
 }
 

@@ -397,3 +397,80 @@ describe('tdApi 转账流水端点（#933 契约 rest §2.9.20）', () => {
     expect(fetchMock.mock.calls[1][0]).not.toContain('date=')
   })
 })
+
+// 银行余额查询端点（#934，契约 rest §2.9.21）：POST /api/td/accounts/{account_id}/bank-balance，
+// admin 写端点，200 {ok:true, request_id} 只表示已写帧；密码只在 POST body。
+describe('tdApi 银行余额查询端点（#934 契约 rest §2.9.21）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    localStorage.clear()
+    sessionStorage.clear()
+  })
+
+  function stubJson(body: unknown, status = 200): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    return fetchMock
+  }
+
+  it('queryBankBalance：POST 路径编码 account_id，密码只在 body，返回 ok+request_id', async () => {
+    const fetchMock = stubJson({ ok: true, request_id: 91 })
+    const body = {
+      bank_id: '1',
+      bank_account: '6222020200112233',
+      bank_password: 'bank-secret',
+      future_password: 'fund-secret',
+      currency_id: 'CNY',
+      cust_type: 0 as const,
+    }
+
+    const result = await tdApi.queryBankBalance('acc/001', body)
+
+    expect(result).toEqual({ ok: true, request_id: 91 })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const url = fetchMock.mock.calls[0][0] as string
+    expect(url).toBe('/api/td/accounts/acc%2F001/bank-balance')
+    // 密码永不出现在 URL / query string
+    expect(url).not.toContain('secret')
+    const init = fetchMock.mock.calls[0][1] as RequestInit
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual(body)
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('queryBankBalance：可选 currency_id/cust_type 可缺省；HTTP 409 bank_balance_busy 原样抛 ApiError', async () => {
+    const fetchMock = stubJson({ ok: true, request_id: 92 })
+    await tdApi.queryBankBalance('account_001', {
+      bank_id: '1',
+      bank_account: '6222020200112233',
+      bank_password: 'p1',
+      future_password: 'p2',
+    })
+    const sent = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body)) as Record<string, unknown>
+    expect(sent).toEqual({
+      bank_id: '1',
+      bank_account: '6222020200112233',
+      bank_password: 'p1',
+      future_password: 'p2',
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'bank balance query in progress', code: 'bank_balance_busy' }),
+      { status: 409, headers: { 'Content-Type': 'application/json' } },
+    )))
+    const error = await tdApi.queryBankBalance('account_001', {
+      bank_id: '1',
+      bank_account: '6222020200112233',
+      bank_password: 'p1',
+      future_password: 'p2',
+    }).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(409)
+    expect((error as ApiError).body?.code).toBe('bank_balance_busy')
+  })
+})

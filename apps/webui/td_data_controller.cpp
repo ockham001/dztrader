@@ -335,6 +335,84 @@ std::optional<TdTransferInput> parse_transfer_body(const nlohmann::json& body,
     return input;
 }
 
+/// 契约 rest §2.9.21 请求体的解析结果：字段校验通过后的银行余额查询参数。
+/// 敏感字段（bank_password / future_password）只存在于本结构体与待写帧中，不进日志/响应。
+struct TdBankBalanceInput {
+    std::string account_id;       ///< 路径参数（body 中的同名字段忽略）
+    std::string bank_id;          ///< 非空且 ≤ 3 字节
+    std::string bank_account;     ///< 非空且 ≤ 40 字节
+    std::string bank_password;    ///< 敏感，非空且 ≤ 40 字节
+    std::string future_password;  ///< 敏感，非空且 ≤ 40 字节
+    std::string currency_id;      ///< 缺省 "CNY"，给出时非空且 ≤ 3 字节
+    int32_t cust_type = 0;        ///< 0=个人，1=机构（缺省 0）
+};
+
+/// 契约 rest §2.9.21 请求体解析（纯函数，单测直接覆盖）：形状/字段不合法 → nullopt（400）。
+/// 容量按 CTP 定长字段：bank_id ≤ 3（`TThostFtdcBankIDType[4]`）、bank_account /
+/// bank_password / future_password ≤ 40、currency_id ≤ 3（`TThostFtdcCurrencyIDType[4]`）；
+/// 超长一律拒绝，不静默截断。`account_id` 以路径参数为准（body 中的同名字段忽略）；
+/// 未知字段（含 request_id / 金额 / 方向）忽略；`currency_id` 缺省 "CNY"、`cust_type`
+/// 缺省 0（仅 0/1 的 JSON 整数）。错误文案与日志不回显字段值/密码。
+std::optional<TdBankBalanceInput> parse_bank_balance_body(const nlohmann::json& body,
+                                                          const std::string& account_id) {
+    if (!body.is_object()) {
+        return std::nullopt;
+    }
+    TdBankBalanceInput input;
+    input.account_id = account_id;
+
+    constexpr size_t kBankIdMaxBytes = 3;
+    constexpr size_t kBankAccountMaxBytes = 40;
+    constexpr size_t kPasswordMaxBytes = 40;
+    constexpr size_t kCurrencyMaxBytes = 3;
+    const auto bank_id = read_bounded_string(body, "bank_id", kBankIdMaxBytes);
+    const auto bank_account = read_bounded_string(body, "bank_account", kBankAccountMaxBytes);
+    const auto bank_password = read_bounded_string(body, "bank_password", kPasswordMaxBytes);
+    const auto future_password = read_bounded_string(body, "future_password", kPasswordMaxBytes);
+    if (!bank_id.has_value() || !bank_account.has_value() || !bank_password.has_value() ||
+        !future_password.has_value()) {
+        return std::nullopt;
+    }
+    input.bank_id = *bank_id;
+    input.bank_account = *bank_account;
+    input.bank_password = *bank_password;
+    input.future_password = *future_password;
+
+    // currency_id：可选，缺省 "CNY"；给出时必须非空 string 且 ≤ 3 字节。
+    const auto currency_it = body.find("currency_id");
+    if (currency_it == body.end()) {
+        input.currency_id = "CNY";
+    } else {
+        const auto currency_id = read_bounded_string(body, "currency_id", kCurrencyMaxBytes);
+        if (!currency_id.has_value()) {
+            return std::nullopt;
+        }
+        input.currency_id = *currency_id;
+    }
+
+    // cust_type：可选 JSON 整数，缺省 0，仅 0（个人）/ 1（机构）。
+    const auto cust_type_it = body.find("cust_type");
+    if (cust_type_it != body.end()) {
+        if (!cust_type_it->is_number_integer()) {
+            return std::nullopt;
+        }
+        if (cust_type_it->is_number_unsigned()) {
+            const auto value = cust_type_it->get<uint64_t>();
+            if (value > 1U) {
+                return std::nullopt;
+            }
+            input.cust_type = static_cast<int32_t>(value);
+        } else {
+            const auto value = cust_type_it->get<int64_t>();
+            if (value != 0 && value != 1) {
+                return std::nullopt;
+            }
+            input.cust_type = static_cast<int32_t>(value);
+        }
+    }
+    return input;
+}
+
 // ===== 结算单归档端点（#739）：只读 `settlement_statements` 的实现 =====
 
 /// `GET /api/td/settlement_statements` 的读库结局（三态互斥）：命中 = `content` 有值；
@@ -1251,6 +1329,79 @@ void TdCtrl::transfer(const drogon::HttpRequestPtr& req,
     // 日志只记 account_id / trade_code / request_id / amount（契约安全约束：密码值永不落日志）。
     SPDLOG_INFO("td transfer dispatched | account={} trade_code={} request_id={} amount={}",
                 input->account_id, input->trade_code, request_id, input->amount);
+    callback(
+        json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"request_id", request_id}}));
+}
+
+// 契约 rest §2.9.21：交易账户银行余额查询（写端点，fire-and-forget，仅 admin）。
+void TdCtrl::bank_balance(const drogon::HttpRequestPtr& req,
+                          std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                          const std::string& account_id) {
+    // 预检 1：admin（契约 rest §2.9.21；仅管理员）。code 用契约登记的 admin_required。
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    // 预检 2：请求体形状与字段校验（契约 rest §2.9.21 字段表）。不合法 → 400 不带 code：
+    // 这是「请求无法解释」，不是业务预检拒绝。错误文案不回显字段值/密码。
+    nlohmann::json body;
+    try {
+        body = nlohmann::json::parse(req->getBody());
+    } catch (const std::exception&) {
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    const auto input = parse_bank_balance_body(body, account_id);
+    if (!input.has_value()) {
+        SPDLOG_WARN("td bank balance rejected: bad request body");
+        callback(error_response(drogon::k400BadRequest, "bad request"));
+        return;
+    }
+    if (!domain_) {
+        // 装配故障（非客户端可修正）：503，不冒充「账户离线」。
+        SPDLOG_ERROR("td bank balance rejected: td domain not wired | account={}",
+                     input->account_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "td domain unavailable"));
+        return;
+    }
+    // 预检 4：账户在线守卫（与其余交易写端点**同一实现** + 同一套错误映射）。
+    // 暂停交易（trading_paused）不阻止余额查询：守卫只看注册表/网关 Running/账户 Ready/写通道。
+    if (auto err = check_account_online(input->account_id, "td bank balance rejected");
+        err != nullptr) {
+        callback(err);
+        return;
+    }
+    // 预检 5：每账户单在途（契约 rest §2.9.21）。已有在途 → 409 bank_balance_busy，不写帧。
+    const int32_t request_id = domain_->allocate_request_id();
+    if (!domain_->begin_bank_balance_query(input->account_id, request_id)) {
+        SPDLOG_WARN("td bank balance rejected: query in progress | account={} request_id={}",
+                    input->account_id, request_id);
+        callback(error_with_code(drogon::k409Conflict, "bank balance query in progress",
+                                 "bank_balance_busy"));
+        return;
+    }
+    // 预检 6：写帧；失败立即释放该账户在途占用并 503（不带 code）。
+    platform::DzBankBalanceReq bank_req;
+    bank_req.request_id = request_id;
+    bank_req.account_id = input->account_id;
+    bank_req.bank_id = input->bank_id;
+    bank_req.bank_account = input->bank_account;
+    bank_req.bank_password = input->bank_password;
+    bank_req.future_password = input->future_password;
+    bank_req.currency_id = input->currency_id;
+    bank_req.cust_type = input->cust_type;
+    if (!shm_writer_->write_td_bank_balance_req(bank_req)) {
+        // 写帧失败 → 释放占用，避免该账户白等 10 秒超时；日志只记非敏感字段，绝不记密码值
+        // 或整 payload。
+        domain_->abandon_bank_balance_query(input->account_id);
+        SPDLOG_ERROR("td bank balance dispatch failed | account={} request_id={} bank_id={}",
+                     input->account_id, request_id, input->bank_id);
+        callback(error_response(drogon::k503ServiceUnavailable, "shm write failed"));
+        return;
+    }
+    // 日志只记 account_id / request_id / bank_id（契约安全约束：密码值永不落日志）。
+    SPDLOG_INFO("td bank balance dispatched | account={} request_id={} bank_id={}",
+                input->account_id, request_id, input->bank_id);
     callback(
         json_response(drogon::k200OK, nlohmann::json{{"ok", true}, {"request_id", request_id}}));
 }

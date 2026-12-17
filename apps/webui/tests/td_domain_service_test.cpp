@@ -1388,6 +1388,241 @@ TEST_F(TdDomainServiceTest, TransferReqFrameIsIgnoredByDomainService) {
     EXPECT_EQ(service_->online_accounts(), online_before);
 }
 
+// ============================================================================
+// 银行余额查询 RSP 的帧路由与 WS 转发（#934 / 契约 td-account-ops / rest §2.9.21）
+// ============================================================================
+
+TEST_F(TdDomainServiceTest, BankBalanceRspFrameIsForwardedAsWsBroadcast) {
+    // 在线集合里只有 ACC2；RSP 的 account_id 是 ACC1（不在线）——银行余额结果是帧转发而非
+    // 镜像域，**不做在线账户过滤**，离线账户的结果也必须送达发起查询的前端。
+    ready("ACC2", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 42));
+
+    platform::DzBankBalanceRsp rsp;
+    rsp.request_id = 42;
+    rsp.account_id = "ACC1";
+    rsp.bank_id = "001";
+    rsp.bank_account = "6222020200112233";
+    rsp.currency_id = "CNY";
+    rsp.bank_use_amount = 1234.56;
+    rsp.bank_fetch_amount = 1000.0;
+    rsp.error_id = 0;
+    rsp.error_msg = "";
+    rsp.time = 3600;
+
+    feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp);
+
+    // 收到匹配 request_id 的 RSP → 清除该账户在途占用。
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+    EXPECT_FALSE(service_->bank_balance_pending_request_id("ACC1").has_value());
+
+    ASSERT_EQ(ws_.messages.size(), 1U);
+    const auto& msg = ws_.messages[0];
+    EXPECT_EQ(msg.type, "td_bank_balance_rsp");
+    EXPECT_EQ(msg.instance_id, "");
+    // payload = BankBalanceRsp 原对象（十字段，含 request_id、无任何密码字段）。
+    EXPECT_EQ(msg.data, nlohmann::json(rsp));
+    EXPECT_EQ(msg.data.at("request_id"), 42);
+    EXPECT_EQ(msg.data.at("account_id"), "ACC1");
+    EXPECT_EQ(msg.data.at("bank_id"), "001");
+    EXPECT_EQ(msg.data.at("bank_account"), "6222020200112233");
+    EXPECT_EQ(msg.data.at("currency_id"), "CNY");
+    EXPECT_DOUBLE_EQ(msg.data.at("bank_use_amount").get<double>(), 1234.56);
+    EXPECT_DOUBLE_EQ(msg.data.at("bank_fetch_amount").get<double>(), 1000.0);
+    EXPECT_EQ(msg.data.at("error_id"), 0);
+    EXPECT_EQ(msg.data.at("error_msg"), "");
+    EXPECT_EQ(msg.data.at("time"), 3600);
+    EXPECT_EQ(msg.data.size(), 10U);
+    EXPECT_FALSE(msg.data.contains("bank_password"));
+    EXPECT_FALSE(msg.data.contains("future_password"));
+
+    // 不进 td_recent、不触发 data_changed、不改变在线集合。
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, BankBalanceRspFailureWithNullAmountsIsForwardedVerbatim) {
+    // 失败结果（两金额 null、error_id != 0、time=-1）与 request_id=0（无法唯一关联）原样转发；
+    // 前端按 request_id=0 忽略、不改 pending。
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzBankBalanceRsp rsp;
+    rsp.request_id = 0;
+    rsp.account_id = "UNKNOWN";
+    rsp.bank_id = "001";
+    rsp.bank_account = "6222020200112233";
+    rsp.currency_id = "USD";
+    rsp.bank_use_amount = std::nullopt;
+    rsp.bank_fetch_amount = std::nullopt;
+    rsp.error_id = 7;
+    rsp.error_msg = "ctp rejected";
+    rsp.time = -1;
+
+    feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_RSP, rsp);
+
+    ASSERT_EQ(ws_.messages.size(), 1U);
+    const auto& msg = ws_.messages[0];
+    EXPECT_EQ(msg.type, "td_bank_balance_rsp");
+    EXPECT_EQ(msg.instance_id, "");
+    EXPECT_EQ(msg.data, nlohmann::json(rsp));
+    EXPECT_EQ(msg.data.at("request_id"), 0);
+    EXPECT_TRUE(msg.data.at("bank_use_amount").is_null());
+    EXPECT_TRUE(msg.data.at("bank_fetch_amount").is_null());
+    EXPECT_EQ(msg.data.at("error_id"), 7);
+    EXPECT_EQ(msg.data.at("error_msg"), "ctp rejected");
+    EXPECT_EQ(msg.data.at("time"), -1);
+    EXPECT_EQ(msg.data.size(), 10U);
+    EXPECT_FALSE(msg.data.contains("bank_password"));
+    EXPECT_FALSE(msg.data.contains("future_password"));
+
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, BankBalanceReqFrameIsIgnoredByDomainService) {
+    // REQ 帧是 dzweb **发出**的，域服务只消费 RSP；误注册 REQ 会让自己写的请求触发广播。
+    ready("ACC1", day_epoch(2026, 10, 9));
+    const auto online_before = service_->online_accounts();
+    const std::size_t scopes_before = notifier_.scopes.size();
+    ws_.messages.clear();
+
+    platform::DzBankBalanceReq req;
+    req.request_id = 7;
+    req.account_id = "ACC1";
+    req.bank_id = "001";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank-secret-value";
+    req.future_password = "future-secret-value";
+    req.currency_id = "CNY";
+    req.cust_type = 0;
+
+    EXPECT_NO_THROW(feed_ext_json_frame(router_, DZ_FRAME_TD_BANK_BALANCE_REQ, req));
+
+    EXPECT_TRUE(ws_.messages.empty());
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+    EXPECT_EQ(notifier_.scopes.size(), scopes_before);
+    EXPECT_EQ(service_->online_accounts(), online_before);
+}
+
+TEST_F(TdDomainServiceTest, BankBalancePendingIsPerAccountAndClearedByMatchingRsp) {
+    // 每账户单在途：同账户第二笔被拒；RSP 只清 request_id 匹配的账户在途。
+    EXPECT_FALSE(service_->begin_bank_balance_query("ACC1", 0));
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 7));
+    EXPECT_FALSE(service_->begin_bank_balance_query("ACC1", 8));
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC2", 9));
+    EXPECT_EQ(service_->bank_balance_pending_count(), 2U);
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC1").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC1"), 7);
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC2").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC2"), 9);
+
+    // 不匹配的 request_id：仍广播，但不清在途。
+    platform::DzBankBalanceRsp mismatched;
+    mismatched.request_id = 99;
+    mismatched.account_id = "ACC1";
+    mismatched.error_id = 1;
+    mismatched.error_msg = "failed";
+    mismatched.time = -1;
+    service_->on_bank_balance_rsp(mismatched);
+    EXPECT_EQ(service_->bank_balance_pending_count(), 2U);
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC1").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC1"), 7);
+    ASSERT_EQ(ws_.messages.size(), 1U);
+
+    // 匹配的 request_id：只清 ACC1。
+    platform::DzBankBalanceRsp matched;
+    matched.request_id = 7;
+    matched.account_id = "ACC1";
+    matched.error_id = 0;
+    matched.time = 60;
+    service_->on_bank_balance_rsp(matched);
+    EXPECT_EQ(service_->bank_balance_pending_count(), 1U);
+    EXPECT_FALSE(service_->bank_balance_pending_request_id("ACC1").has_value());
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC2").has_value());
+
+    // request_id=0（td 无法唯一关联）：原样广播，但不按账户误清 ACC2 的在途占用。
+    platform::DzBankBalanceRsp zero_id;
+    zero_id.request_id = 0;
+    zero_id.account_id = "ACC2";
+    zero_id.error_id = 1;
+    zero_id.error_msg = "late";
+    zero_id.time = -1;
+    service_->on_bank_balance_rsp(zero_id);
+    EXPECT_EQ(service_->bank_balance_pending_count(), 1U);
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC2").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC2"), 9);
+    EXPECT_EQ(ws_.messages.size(), 3U);
+
+    // 随后匹配 ACC2 的 request_id：清 ACC2。
+    platform::DzBankBalanceRsp matched_acc2;
+    matched_acc2.request_id = 9;
+    matched_acc2.account_id = "ACC2";
+    matched_acc2.error_id = 0;
+    matched_acc2.time = 61;
+    service_->on_bank_balance_rsp(matched_acc2);
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+    EXPECT_FALSE(service_->bank_balance_pending_request_id("ACC2").has_value());
+    EXPECT_EQ(ws_.messages.size(), 4U);
+}
+
+TEST_F(TdDomainServiceTest, BankBalanceTimeoutClearsPendingAndStaleTimerIsIgnored) {
+    struct Scheduled {
+        int delay_ms = 0;
+        std::function<void()> on_timeout;
+    };
+    std::vector<Scheduled> scheduled;
+    service_->set_bank_balance_timeout_scheduler(
+        [&scheduled](int delay_ms, std::function<void()> on_timeout) {
+            scheduled.push_back({.delay_ms = delay_ms, .on_timeout = std::move(on_timeout)});
+        });
+
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 5));
+    ASSERT_EQ(scheduled.size(), 1U);
+    EXPECT_EQ(scheduled[0].delay_ms, kBankBalanceTimeoutMs);
+    EXPECT_EQ(kBankBalanceTimeoutMs, 10000);
+
+    // 超时清除在途，不广播、不写 recent。
+    scheduled[0].on_timeout();
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+    EXPECT_TRUE(ws_.messages.empty());
+    EXPECT_EQ(service_->recent_events(), (nlohmann::json{{"events", nlohmann::json::array()}}));
+
+    // 新请求登记后，旧定时器再次触发不得误清（代数不匹配）。
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 6));
+    ASSERT_EQ(scheduled.size(), 2U);
+    scheduled[0].on_timeout();
+    EXPECT_EQ(service_->bank_balance_pending_count(), 1U);
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC1").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC1"), 6);
+    scheduled[1].on_timeout();
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+
+    // RSP 已清后旧定时器触发不得误清后续新请求。
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 7));
+    ASSERT_EQ(scheduled.size(), 3U);
+    platform::DzBankBalanceRsp rsp;
+    rsp.request_id = 7;
+    rsp.account_id = "ACC1";
+    service_->on_bank_balance_rsp(rsp);
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+    ASSERT_TRUE(service_->begin_bank_balance_query("ACC1", 8));
+    scheduled[2].on_timeout();
+    ASSERT_TRUE(service_->bank_balance_pending_request_id("ACC1").has_value());
+    EXPECT_EQ(*service_->bank_balance_pending_request_id("ACC1"), 8);
+
+    // abandon 立即释放（不广播），随后可重新登记。
+    service_->abandon_bank_balance_query("ACC1");
+    EXPECT_EQ(service_->bank_balance_pending_count(), 0U);
+    EXPECT_TRUE(service_->begin_bank_balance_query("ACC1", 9));
+}
+
 TEST_F(TdDomainServiceTest, AllocateRequestIdReturnsPositiveIncreasingValues) {
     // dzweb 侧唯一分配点：返回 1..INT32_MAX 的正整数，单调递增，绝不返回 0。
     int32_t previous = 0;

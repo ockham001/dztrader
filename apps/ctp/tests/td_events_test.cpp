@@ -88,6 +88,10 @@ TEST(TdEventsTest, EventTypeValues) {
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnFutureToBankByFuture), 126);
     // #933 转账流水查询响应：127 追加，不改旧号。
     EXPECT_EQ(static_cast<int>(EventType::OnRspQryTransferSerial), 127);
+    // #934 银行余额查询三回调：128/129/130 追加，不改旧号。
+    EXPECT_EQ(static_cast<int>(EventType::OnRspQueryBankAccountMoneyByFuture), 128);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnQueryBankBalanceByFuture), 129);
+    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnQueryBankBalanceByFuture), 130);
 }
 
 TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
@@ -113,6 +117,32 @@ TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
     err2.account_id = "acc1";
     err2.rsp_info = CThostFtdcRspInfoField{};
     EXPECT_TRUE(err2.rsp_info.has_value());
+}
+
+TEST(TdEventsTest, BankBalanceEventFieldsHaveAccountIdAndOptionalPayload) {
+    using dztrader::ctp::OnErrRtnQueryBankBalanceByFutureField;
+    using dztrader::ctp::OnRspQueryBankAccountMoneyByFutureField;
+    using dztrader::ctp::OnRtnQueryBankBalanceByFutureField;
+    OnRspQueryBankAccountMoneyByFutureField rsp{};
+    rsp.account_id = "acc1";
+    rsp.request_id = 88;
+    rsp.is_last = true;
+    EXPECT_FALSE(rsp.req_query_account.has_value());
+    EXPECT_FALSE(rsp.rsp_info.has_value());
+    OnRtnQueryBankBalanceByFutureField rtn{};
+    rtn.account_id = "acc1";
+    EXPECT_FALSE(rtn.notify_query_account.has_value());
+    CThostFtdcNotifyQueryAccountField notify{};
+    notify.BankUseAmount = 100.5;
+    rtn.notify_query_account = notify;
+    EXPECT_TRUE(rtn.notify_query_account.has_value());
+    EXPECT_DOUBLE_EQ(rtn.notify_query_account->BankUseAmount, 100.5);
+    OnErrRtnQueryBankBalanceByFutureField err{};
+    err.account_id = "acc1";
+    err.req_query_account = CThostFtdcReqQueryAccountField{};
+    err.rsp_info = CThostFtdcRspInfoField{};
+    EXPECT_TRUE(err.req_query_account.has_value());
+    EXPECT_TRUE(err.rsp_info.has_value());
 }
 
 // --- Layout 测试: sizeof + offsetof 断言 (Plan 1 审查 Minor 修复) ---
@@ -200,6 +230,13 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
         EventType::OnErrRtnBankToFutureByFuture);
     expect_freed_exactly_once<OnErrRtnFutureToBankByFutureField>(
         EventType::OnErrRtnFutureToBankByFuture);
+    // #934 银行余额查询三事件：delete_data 必须恰好释放一次。
+    expect_freed_exactly_once<OnRspQueryBankAccountMoneyByFutureField>(
+        EventType::OnRspQueryBankAccountMoneyByFuture);
+    expect_freed_exactly_once<OnRtnQueryBankBalanceByFutureField>(
+        EventType::OnRtnQueryBankBalanceByFuture);
+    expect_freed_exactly_once<OnErrRtnQueryBankBalanceByFutureField>(
+        EventType::OnErrRtnQueryBankBalanceByFuture);
     expect_freed_exactly_once<OnRspUserPasswordUpdateField>(EventType::OnRspUserPasswordUpdate);
     expect_freed_exactly_once<OnRspTradingAccountPasswordUpdateField>(
         EventType::OnRspTradingAccountPasswordUpdate);

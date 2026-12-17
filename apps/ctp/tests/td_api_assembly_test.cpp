@@ -193,6 +193,95 @@ protected:
         return ok ? ctp_id : 0;
     }
 
+    platform::DzBankBalanceReq make_bank_balance_req(
+        int32_t request_id,
+        const std::string& bank_id = "1",
+        const std::string& bank_account = "6222020300112233",
+        const std::string& currency_id = "CNY",
+        int32_t cust_type = 0) const {
+        platform::DzBankBalanceReq req;
+        req.request_id = request_id;
+        req.account_id = kAccountId;
+        req.bank_id = bank_id;
+        req.bank_account = bank_account;
+        req.bank_password = "bank-secret-934";
+        req.future_password = "future-secret-934";
+        req.currency_id = currency_id;
+        req.cust_type = cust_type;
+        return req;
+    }
+
+    static CThostFtdcReqQueryAccountField make_req_query_account_field(
+        int32_t echoed_request_id,
+        const std::string& bank_id = "1",
+        const std::string& bank_account = "6222020300112233",
+        const std::string& currency_id = "CNY",
+        char cust_type = THOST_FTDC_CT_Person,
+        const std::string& bank_password = {},
+        const std::string& future_password = {}) {
+        CThostFtdcReqQueryAccountField f{};
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.TradeCode, "204002");
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankID, bank_id);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankAccount, bank_account);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.CurrencyID, currency_id);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankPassWord, bank_password);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.Password, future_password);
+        f.CustType = cust_type;
+        f.RequestID = echoed_request_id;
+        return f;
+    }
+
+    static CThostFtdcNotifyQueryAccountField make_rtn_query_account_field(
+        int32_t echoed_request_id,
+        double bank_use_amount,
+        double bank_fetch_amount,
+        int error_id = 0,
+        const std::string& error_msg = {},
+        const char* trade_time = "10:11:12",
+        const std::string& bank_id = "1",
+        const std::string& bank_account = "6222020300112233",
+        const std::string& currency_id = "CNY",
+        char cust_type = THOST_FTDC_CT_Person,
+        const std::string& bank_password = {},
+        const std::string& future_password = {}) {
+        CThostFtdcNotifyQueryAccountField f{};
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankID, bank_id);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankAccount, bank_account);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.CurrencyID, currency_id);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.BankPassWord, bank_password);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.Password, future_password);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.TradeTime, trade_time);
+        test::td_api_assembly_fixture_internal::copy_fixed_text(f.ErrorMsg, error_msg);
+        f.CustType = cust_type;
+        f.BankUseAmount = bank_use_amount;
+        f.BankFetchAmount = bank_fetch_amount;
+        f.RequestID = echoed_request_id;
+        f.ErrorID = error_id;
+        return f;
+    }
+
+    int wait_bank_balance_ctp_id(std::size_t index = 0) {
+        int ctp_id = 0;
+        const bool ok = wait_until([this, index, &ctp_id] {
+            auto guard = backend().lock();
+            if (backend().query_bank_balance_requests.size() <= index) {
+                return false;
+            }
+            ctp_id = backend().query_bank_balance_requests[index].request_id;
+            return true;
+        });
+        return ok ? ctp_id : 0;
+    }
+
+    /// 等待 Ready 首查（转账流水）完成并交付其回调，避免后续计数断言被首查干扰。
+    void settle_ready_first_queries() {
+        ASSERT_TRUE(wait_until([this] {
+            auto guard = backend().lock();
+            return backend().transfer_serial_query_requests.size() >= 1u;
+        }));
+        ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    }
+
     /// 有界泵：交替交付测试后端回调与检查谓词（直到谓词成立或超时）。
     template <typename Predicate>
     bool pump_until(Predicate&& predicate,
@@ -2111,6 +2200,472 @@ TEST_F(TdApiAssemblyTest, TransferSerialQueryOnReadyThroughRealTdSpiPersistsRows
         auto guard = backend().lock();
         EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
     }
+    shutdown_via_frame_and_join();
+}
+
+// ============================================================================
+// #934 银行余额查询：请求构造 / OnRsp / OnRtn / OnErrRtn / 关联 / 幂等 / 本地失败
+// ============================================================================
+
+TEST_F(TdApiAssemblyTest, BankBalanceRspAcceptsThenRtnSuccessWritesSingleRsp) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+    std::size_t account_queries_before = 0;
+    std::size_t serial_queries_before = 0;
+    {
+        auto guard = backend().lock();
+        account_queries_before = backend().trading_account_query_requests.size();
+        serial_queries_before = backend().transfer_serial_query_requests.size();
+    }
+    const auto accounts_before = scalar_int("SELECT COUNT(*) FROM trading_accounts");
+    const auto serials_before = scalar_int("SELECT COUNT(*) FROM transfer_serials");
+    ScopedDefaultLoggerSink log_sink;
+
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9341)));
+    test::FakeQueryBankBalanceRequest rec;
+    ASSERT_TRUE(wait_until([this] {
+        auto guard = backend().lock();
+        return backend().query_bank_balance_requests.size() == 1u;
+    }));
+    {
+        auto guard = backend().lock();
+        rec = backend().query_bank_balance_requests.front();
+    }
+    EXPECT_GT(rec.request_id, 0);
+    const auto& f = rec.field;
+    EXPECT_STREQ(f.TradeCode, "204002");
+    EXPECT_STREQ(f.BankID, "1");
+    EXPECT_STREQ(f.BankBranchID, "0000");
+    EXPECT_STREQ(f.BrokerID, kBrokerId);
+    EXPECT_STREQ(f.BrokerBranchID, "0000");
+    EXPECT_STREQ(f.TradeDate, kTradingDayText);
+    EXPECT_STREQ(f.TradingDay, kTradingDayText);
+    EXPECT_EQ(std::strlen(f.TradeTime), 8u);
+    EXPECT_EQ(f.TradeTime[2], ':');
+    EXPECT_EQ(f.TradeTime[5], ':');
+    EXPECT_EQ(f.LastFragment, THOST_FTDC_LF_Yes);
+    EXPECT_EQ(f.SessionID, 1);
+    EXPECT_STREQ(f.BankAccount, "6222020300112233");
+    EXPECT_STREQ(f.BankPassWord, "bank-secret-934");
+    EXPECT_STREQ(f.AccountID, "acc1");
+    EXPECT_STREQ(f.Password, "future-secret-934");
+    EXPECT_STREQ(f.UserID, "acc1");
+    EXPECT_EQ(f.CustType, THOST_FTDC_CT_Person);
+    EXPECT_STREQ(f.CurrencyID, "CNY");
+    EXPECT_EQ(f.VerifyCertNoFlag, THOST_FTDC_YNI_No);
+    EXPECT_EQ(f.RequestID, 9341);
+    EXPECT_EQ(f.BankPwdFlag, THOST_FTDC_BPWDF_NoCheck);
+    EXPECT_EQ(f.SecuPwdFlag, THOST_FTDC_BPWDF_NoCheck);
+
+    // 默认 happy path 先交付 OnRsp（ErrorID=0）：不得写帧，保留在途等 OnRtn。
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    ASSERT_TRUE(wait_until([&log_sink] {
+        return log_sink.text().find("td bank balance rsp accepted") != std::string::npos;
+    }));
+    EXPECT_TRUE(bank_balance_rsp_frames().empty())
+        << "OnRsp ErrorID==0 must not write the RSP frame";
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+
+    // OnRtn 银行权威结果：银行字段优先命中在途登记值（回调里故意给不同值）。
+    backend().inject_rtn_query_bank_balance_by_future(make_rtn_query_account_field(
+        9341, 12345.67, 12000.0, 0, {}, "10:11:12", "9", "other-bank-account", "USD"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    const auto rsps = bank_balance_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 9341);
+    EXPECT_EQ(rsps[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(rsps[0].value("bank_id", std::string()), "1");
+    EXPECT_EQ(rsps[0].value("bank_account", std::string()), "6222020300112233");
+    EXPECT_EQ(rsps[0].value("currency_id", std::string()), "CNY");
+    EXPECT_DOUBLE_EQ(rsps[0].value("bank_use_amount", 0.0), 12345.67);
+    EXPECT_DOUBLE_EQ(rsps[0].value("bank_fetch_amount", 0.0), 12000.0);
+    EXPECT_EQ(rsps[0].value("error_id", 0), 0);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string("x")), "");
+    EXPECT_EQ(rsps[0].value("time", -1), 10 * 3600 + 11 * 60 + 12);
+    const std::string serialized = nlohmann::json(rsps).dump();
+    EXPECT_EQ(serialized.find("bank-secret-934"), std::string::npos);
+    EXPECT_EQ(serialized.find("future-secret-934"), std::string::npos);
+    EXPECT_EQ(serialized.find("password"), std::string::npos);
+
+    // 不写库 / 不刷新资金 / 不进 QueryLane / 不发 NOTIFY_UI。
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    {
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().trading_account_query_requests.size(), account_queries_before);
+        EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_queries_before);
+    }
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM trading_accounts"), accounts_before);
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), serials_before);
+    const std::string logs = log_sink.text();
+    EXPECT_NE(logs.find("td bank balance sent"), std::string::npos);
+    EXPECT_NE(logs.find("td bank balance rtn"), std::string::npos);
+    EXPECT_EQ(logs.find("bank-secret-934"), std::string::npos);
+    EXPECT_EQ(logs.find("future-secret-934"), std::string::npos);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceRspErrorWritesFailureRspAndDuplicateIgnored) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+    backend().push_step(test::FakeRequestKind::kQueryBankBalance,
+                        test::FakeStep::reject(55, "bank balance rejected"));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9342)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    const auto rsps = bank_balance_rsp_frames();
+    ASSERT_EQ(rsps.size(), 1u);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 9342);
+    EXPECT_EQ(rsps[0].value("account_id", std::string()), kAccountId);
+    EXPECT_EQ(rsps[0].value("bank_id", std::string()), "1");
+    EXPECT_EQ(rsps[0].value("bank_account", std::string()), "6222020300112233");
+    EXPECT_EQ(rsps[0].value("currency_id", std::string()), "CNY");
+    EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
+    EXPECT_TRUE(rsps[0].at("bank_fetch_amount").is_null());
+    EXPECT_EQ(rsps[0].value("error_id", 0), 55);
+    EXPECT_EQ(rsps[0].value("error_msg", std::string()), "bank balance rejected");
+    EXPECT_EQ(rsps[0].value("time", 0), -1);
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+
+    // 重复 OnRsp（在途已清）不得写第二帧；用哨兵请求验证前一条已被处理完。
+    const int ctp_id = wait_bank_balance_ctp_id(0);
+    ASSERT_GT(ctp_id, 0);
+    backend().inject_rsp_query_bank_account_money_by_future(
+        ctp_id, make_req_query_account_field(9342), make_rsp_info(55, "bank balance rejected"));
+    backend().push_step(test::FakeRequestKind::kQueryBankBalance,
+                        test::FakeStep::reject(56, "sentinel reject"));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9343)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    const auto after = bank_balance_rsp_frames();
+    ASSERT_EQ(after.size(), 2u);
+    EXPECT_EQ(after[1].value("request_id", 0), 9343);
+    EXPECT_EQ(after[1].value("error_id", 0), 56);
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceErrRtnAssociatesByEchoKeyAndZeroFallback) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+
+    // ① 回显 RequestID 直接关联在途。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9344)));
+    ASSERT_GT(wait_bank_balance_ctp_id(0), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_err_rtn_query_bank_balance_by_future(make_req_query_account_field(9344),
+                                                          make_rsp_info(61, "echo err"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("request_id", 0), 9344);
+        EXPECT_EQ(rsps[0].value("error_id", 0), 61);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "echo err");
+        EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
+        EXPECT_TRUE(rsps[0].at("bank_fetch_amount").is_null());
+        EXPECT_EQ(rsps[0].value("time", 0), -1);
+    }
+
+    // ② 回显 RequestID=0：业务键唯一匹配取平台号并清理在途。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9345)));
+    ASSERT_GT(wait_bank_balance_ctp_id(1), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_err_rtn_query_bank_balance_by_future(make_req_query_account_field(0),
+                                                          make_rsp_info(62, "key err"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 2u);
+        EXPECT_EQ(rsps[1].value("request_id", 0), 9345);
+        EXPECT_EQ(rsps[1].value("error_id", 0), 62);
+        EXPECT_EQ(rsps[1].value("error_msg", std::string()), "key err");
+    }
+
+    // ③ 无法关联：写 request_id=0 的失败帧，且不误清在途。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9346)));
+    ASSERT_GT(wait_bank_balance_ctp_id(2), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_err_rtn_query_bank_balance_by_future(
+        make_req_query_account_field(0, "7", "other-account"), make_rsp_info(63, "orphan err"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 3u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 3u);
+        EXPECT_EQ(rsps[2].value("request_id", 0), 0);
+        EXPECT_EQ(rsps[2].value("bank_id", std::string()), "7");
+        EXPECT_EQ(rsps[2].value("bank_account", std::string()), "other-account");
+        EXPECT_EQ(rsps[2].value("error_id", 0), 63);
+        EXPECT_EQ(rsps[2].value("error_msg", std::string()), "orphan err");
+        EXPECT_TRUE(rsps[2].at("bank_use_amount").is_null());
+        EXPECT_EQ(rsps[2].value("time", 0), -1);
+    }
+    // 在途仍在：新请求被本地拒绝且不调 CTP。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9347)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 4u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 4u);
+        EXPECT_EQ(rsps[3].value("request_id", 0), 9347);
+        EXPECT_EQ(rsps[3].value("error_id", 0), 1);
+        EXPECT_EQ(rsps[3].value("error_msg", std::string()), "银行余额查询进行中");
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().query_bank_balance_requests.size(), 3u);
+    }
+    // 原在途仍可被 OnRtn 收口（回显平台号 9346）。
+    backend().inject_rtn_query_bank_balance_by_future(
+        make_rtn_query_account_field(9346, 500.0, 400.0, 0, {}, "10:30:00"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 5u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 5u);
+        EXPECT_EQ(rsps[4].value("request_id", 0), 9346);
+        EXPECT_EQ(rsps[4].value("error_id", 0), 0);
+        EXPECT_DOUBLE_EQ(rsps[4].value("bank_use_amount", 0.0), 500.0);
+        EXPECT_DOUBLE_EQ(rsps[4].value("bank_fetch_amount", 0.0), 400.0);
+        EXPECT_EQ(rsps[4].value("time", -1), 10 * 3600 + 30 * 60);
+    }
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceLocalFailuresWriteErrorOneWithoutNotify) {
+    // 未连接（账户已配置但无会话）：失败 RSP error_id=1、time=-1、两金额 null、不发通知。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9350)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    const auto notify_before = notify_ui_frames().size();
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("request_id", 0), 9350);
+        EXPECT_EQ(rsps[0].value("account_id", std::string()), kAccountId);
+        EXPECT_EQ(rsps[0].value("bank_id", std::string()), "1");
+        EXPECT_EQ(rsps[0].value("bank_account", std::string()), "6222020300112233");
+        EXPECT_EQ(rsps[0].value("currency_id", std::string()), "CNY");
+        EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
+        EXPECT_TRUE(rsps[0].at("bank_fetch_amount").is_null());
+        EXPECT_EQ(rsps[0].value("error_id", 0), 1);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "账户未就绪");
+        EXPECT_EQ(rsps[0].value("time", 0), -1);
+    }
+    // 未配置账户 + 非法 payload：只记日志丢弃（无帧、无 CTP 请求）。
+    auto unknown = make_bank_balance_req(9351);
+    unknown.account_id = "ghost_acc";
+    ASSERT_TRUE(write_bank_balance_req(unknown));
+    const std::string invalid_payload =
+        R"({"request_id":9352,"account_id":"acc1","bank_id":"1","bank_account":"6222020300112233","bank_password":"b","future_password":"f","cust_type":9})";
+    ASSERT_TRUE(writer_->refresh_subscribers());
+    ASSERT_TRUE(writer_->write_ext_frame(DZ_FRAME_TD_BANK_BALANCE_REQ,
+                                         reinterpret_cast<const std::byte*>(invalid_payload.data()),
+                                         static_cast<uint32_t>(invalid_payload.size())));
+    writer_->notify_subscribers();
+    // 哨兵（仍无会话）：只有它写第二帧。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9353)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    EXPECT_EQ(bank_balance_rsp_frames()[1].value("request_id", 0), 9353);
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    {
+        auto guard = backend().lock();
+        EXPECT_TRUE(backend().query_bank_balance_requests.empty());
+    }
+
+    // 已配置账户但会话存在且未 Ready：仍不得调用 CTP。
+    ASSERT_TRUE(write_connect_frame());
+    ASSERT_TRUE(pump_until([this] { return spi() != nullptr && latest_td_state() == "Connecting"; },
+                           std::chrono::seconds(10)));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9354)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 3u; }));
+    const auto rsps = bank_balance_rsp_frames();
+    ASSERT_EQ(rsps.size(), 3u);
+    EXPECT_EQ(rsps[2].value("request_id", 0), 9354);
+    EXPECT_EQ(rsps[2].value("error_id", 0), 1);
+    EXPECT_EQ(rsps[2].value("error_msg", std::string()), "账户未就绪");
+    EXPECT_EQ(rsps[2].value("time", 0), -1);
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    {
+        auto guard = backend().lock();
+        EXPECT_TRUE(backend().query_bank_balance_requests.empty());
+    }
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceSyncSendFailureWritesErrorOneAndAllowsRetry) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+    {
+        auto guard = backend().lock();
+        backend().query_bank_balance_return_code = -1;
+    }
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9355)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("request_id", 0), 9355);
+        EXPECT_EQ(rsps[0].value("bank_id", std::string()), "1");
+        EXPECT_EQ(rsps[0].value("bank_account", std::string()), "6222020300112233");
+        EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
+        EXPECT_TRUE(rsps[0].at("bank_fetch_amount").is_null());
+        EXPECT_EQ(rsps[0].value("error_id", 0), 1);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "发送银行余额查询请求失败（ret=-1）");
+        EXPECT_EQ(rsps[0].value("time", 0), -1);
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().query_bank_balance_requests.size(), 1u);
+    }
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+
+    // 恢复返回码后可重新查询并成功。
+    {
+        auto guard = backend().lock();
+        backend().query_bank_balance_return_code = 0;
+    }
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9356)));
+    ASSERT_GT(wait_bank_balance_ctp_id(1), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_rtn_query_bank_balance_by_future(
+        make_rtn_query_account_field(9356, 777.0, 666.0, 0, {}, "10:40:00"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 2u);
+        EXPECT_EQ(rsps[1].value("request_id", 0), 9356);
+        EXPECT_EQ(rsps[1].value("error_id", 0), 0);
+        EXPECT_DOUBLE_EQ(rsps[1].value("bank_use_amount", 0.0), 777.0);
+        EXPECT_DOUBLE_EQ(rsps[1].value("bank_fetch_amount", 0.0), 666.0);
+        EXPECT_EQ(rsps[1].value("time", -1), 10 * 3600 + 40 * 60);
+    }
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceSingleInFlightRejectsSecondWithoutCallingCtp) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9360)));
+    ASSERT_GT(wait_bank_balance_ctp_id(0), 0);
+    // 在途时再发：失败 RSP 且不调 CTP。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9361)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("request_id", 0), 9361);
+        EXPECT_EQ(rsps[0].value("error_id", 0), 1);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "银行余额查询进行中");
+        EXPECT_TRUE(rsps[0].at("bank_use_amount").is_null());
+        EXPECT_EQ(rsps[0].value("time", 0), -1);
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().query_bank_balance_requests.size(), 1u);
+    }
+    // 收到结果后清理在途，可再次查询。
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_rtn_query_bank_balance_by_future(
+        make_rtn_query_account_field(9360, 100.0, 90.0, 0, {}, "10:50:00"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9362)));
+    ASSERT_GT(wait_bank_balance_ctp_id(1), 0);
+    {
+        auto guard = backend().lock();
+        EXPECT_EQ(backend().query_bank_balance_requests.size(), 2u);
+        EXPECT_EQ(backend().query_bank_balance_requests[1].field.RequestID, 9362);
+    }
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceDuplicateCallbacksWriteOnlyOnce) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9370)));
+    const int ctp_id = wait_bank_balance_ctp_id(0);
+    ASSERT_GT(ctp_id, 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    const auto rtn = make_rtn_query_account_field(9370, 222.0, 111.0, 0, {}, "11:00:00");
+    backend().inject_rtn_query_bank_balance_by_future(rtn);
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+
+    // 重复 OnRtn / 重复 OnRsp（在途已清）/ 相同内容 OnErrRtn：都不得写第二帧。
+    backend().inject_rtn_query_bank_balance_by_future(rtn);
+    backend().inject_rsp_query_bank_account_money_by_future(
+        ctp_id, make_req_query_account_field(9370), make_rsp_info(0, "accepted"));
+    backend().inject_err_rtn_query_bank_balance_by_future(make_req_query_account_field(9370),
+                                                          make_rsp_info(70, "late err"));
+    // 哨兵：第三请求失败，看到它说明前面的重复回调均未写帧。
+    backend().push_step(test::FakeRequestKind::kQueryBankBalance,
+                        test::FakeStep::reject(71, "sentinel after duplicates"));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9371)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    const auto rsps = bank_balance_rsp_frames();
+    ASSERT_EQ(rsps.size(), 2u);
+    EXPECT_EQ(rsps[0].value("request_id", 0), 9370);
+    EXPECT_EQ(rsps[1].value("request_id", 0), 9371);
+    EXPECT_EQ(rsps[1].value("error_id", 0), 71);
+    shutdown_via_frame_and_join();
+}
+
+TEST_F(TdApiAssemblyTest, BankBalanceErrorsRedactPasswords) {
+    ASSERT_TRUE(connect_and_login_to_ready()) << latest_td_state();
+    settle_ready_first_queries();
+    const auto notify_before = notify_ui_frames().size();
+    ScopedDefaultLoggerSink log_sink;
+
+    // OnRsp 错误：ErrorMsg 回显两密码 → 替换为 ******。
+    backend().push_step(test::FakeRequestKind::kQueryBankBalance,
+                        test::FakeStep::reject(88, "bad bank-secret-934 / future-secret-934"));
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9380)));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 1u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 1u);
+        EXPECT_EQ(rsps[0].value("error_id", 0), 88);
+        EXPECT_EQ(rsps[0].value("error_msg", std::string()), "bad ****** / ******");
+        const std::string serialized = nlohmann::json(rsps).dump();
+        EXPECT_EQ(serialized.find("bank-secret-934"), std::string::npos);
+        EXPECT_EQ(serialized.find("future-secret-934"), std::string::npos);
+    }
+
+    // OnRtn 失败：ErrorMsg 回显两密码 → 同样脱敏，时间取 TradeTime。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9381)));
+    ASSERT_GT(wait_bank_balance_ctp_id(1), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_rtn_query_bank_balance_by_future(make_rtn_query_account_field(
+        9381, 0.0, 0.0, 89, "rtn bank-secret-934 future-secret-934", "10:05:06"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 2u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 2u);
+        EXPECT_EQ(rsps[1].value("request_id", 0), 9381);
+        EXPECT_EQ(rsps[1].value("error_id", 0), 89);
+        EXPECT_EQ(rsps[1].value("error_msg", std::string()), "rtn ****** ******");
+        EXPECT_TRUE(rsps[1].at("bank_use_amount").is_null());
+        EXPECT_TRUE(rsps[1].at("bank_fetch_amount").is_null());
+        EXPECT_EQ(rsps[1].value("time", -1), 10 * 3600 + 5 * 60 + 6);
+    }
+
+    // OnErrRtn 失败：请求回显与 rsp_info 里的密码都脱敏。
+    ASSERT_TRUE(write_bank_balance_req(make_bank_balance_req(9382)));
+    ASSERT_GT(wait_bank_balance_ctp_id(2), 0);
+    ASSERT_TRUE(pump_until([this] { return backend().pending_callback_count() == 0; }));
+    backend().inject_err_rtn_query_bank_balance_by_future(
+        make_req_query_account_field(9382, "1", "6222020300112233", "CNY", THOST_FTDC_CT_Person,
+                                     "bank-secret-934", "future-secret-934"),
+        make_rsp_info(90, "err bank-secret-934 future-secret-934"));
+    ASSERT_TRUE(pump_until([this] { return bank_balance_rsp_frames().size() == 3u; }));
+    {
+        const auto rsps = bank_balance_rsp_frames();
+        ASSERT_EQ(rsps.size(), 3u);
+        EXPECT_EQ(rsps[2].value("request_id", 0), 9382);
+        EXPECT_EQ(rsps[2].value("error_id", 0), 90);
+        EXPECT_EQ(rsps[2].value("error_msg", std::string()), "err ****** ******");
+        EXPECT_TRUE(rsps[2].at("bank_use_amount").is_null());
+        EXPECT_EQ(rsps[2].value("time", 0), -1);
+    }
+    const std::string logs = log_sink.text();
+    EXPECT_EQ(logs.find("bank-secret-934"), std::string::npos);
+    EXPECT_EQ(logs.find("future-secret-934"), std::string::npos);
+    EXPECT_EQ(notify_ui_frames().size(), notify_before);
     shutdown_via_frame_and_join();
 }
 

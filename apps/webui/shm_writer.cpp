@@ -214,6 +214,31 @@ bool ShmWriter::write_td_transfer_req(const platform::DzTransferReq& req) {
     }
 }
 
+bool ShmWriter::write_td_bank_balance_req(const platform::DzBankBalanceReq& req) {
+    if (!event_writer_) {
+        return false;
+    }
+    // 契约 td-account-ops / rest §2.9.21：JSON ext 帧（无 instance_id，事件通道广播），td
+    // 网关按 payload account_id 归属过滤。敏感字段（bank_password / future_password）只经
+    // SHM 明文传输——日志只记 account_id / request_id / bank_id，绝不记密码或整 payload。
+    try {
+        const bool ok = platform::write_ext_json(*event_writer_, DZ_FRAME_TD_BANK_BALANCE_REQ, req);
+        if (ok) {
+            spdlog::debug("td bank balance req written | account={} request_id={} bank_id={}",
+                          req.account_id, req.request_id, req.bank_id);
+        } else {
+            spdlog::error("write td bank balance req failed | account={} request_id={} bank_id={}",
+                          req.account_id, req.request_id, req.bank_id);
+        }
+        return ok;
+    } catch (const std::exception& e) {
+        spdlog::error(
+            "write td bank balance req failed | account={} request_id={} bank_id={} error=\"{}\"",
+            req.account_id, req.request_id, req.bank_id, e.what());
+        return false;
+    }
+}
+
 bool ShmWriter::write_process_control(platform::ProcessAction action,
                                       const std::string& target,
                                       std::optional<nlohmann::json> config) {

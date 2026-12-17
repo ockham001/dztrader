@@ -94,6 +94,7 @@ domain 清单与挂载实例：
 | `td_password_update_rsp` | `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` | 契约 td-account-ops 的 `PasswordUpdateRsp` 对象原样透传（`account_id`/`password_type`/`error_id`/`error_msg`/`time`/`request_id`；**不含任何密码字段**）；仅按 `request_id` 关联改密请求，不进 `td_recent`、不触发 `data_changed` | 空（`account_id` 在 payload 内） | td-account-ops |
 | `td_transfer_rsp` | `DZ_FRAME_TD_TRANSFER_RSP` | 契约 td-account-ops 的 `TransferRsp` 对象原样透传（`account_id`/`request_id`/`trade_code`/`error_id`/`error_msg`/`trade_amount`/`transfer_status`/`time`；无 `bank_balance`、无任何密码字段）；只在 `error_id != 0` 时到达（即时失败/拒绝） | 空（`account_id` 在 payload 内） | td-account-ops |
 | `td_transfer_rtn` | `DZ_FRAME_TD_TRANSFER_RTN` | 同上 `TransferRsp` 对象原样透传；银行最终结果（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正），`request_id` 无法唯一关联时为 0 | 空 | td-account-ops |
+| `td_bank_balance_rsp` | `DZ_FRAME_TD_BANK_BALANCE_RSP` | 契约 td-account-ops 的 `DzBankBalanceRsp` 对象原样透传（10 字段：`request_id`/`account_id`/`bank_id`/`bank_account`/`currency_id`/`bank_use_amount`/`bank_fetch_amount`/`error_id`/`error_msg`/`time`；两金额 number 或 null；**不含任何密码字段**）；单次定音（成功来自 OnRtn 金额，失败 `error_id != 0`）；`request_id` 无法唯一关联时为 0 | 空（`account_id` 在 payload 内） | td-account-ops |
 
 - 未被 `process_config` 注册的进程：`process_status` 镜像不写入，但广播仍无条件发出（前端可感知未知进程状态）。
 - `md_shm_config` 前端已有消费（展示与编辑，pending 由本消息清除）；`event_shm_config` 前端已消费（系统设置页展示，编辑 pending 由本消息清除，入口契约 rest §2.7 `PUT /api/settings/event-shm-config`）。
@@ -101,6 +102,7 @@ domain 清单与挂载实例：
 - 账户配置与细状态（`td_rtn_config` / `td_rtn_status`）**是镜像域**（`td_config` / `td_status`，进 `snapshot`）：它们与 md 侧的 `md_rtn_config` / `md_rtn_status` 同型——全量覆盖、后到覆盖先到、不进 `td_recent` 补发环。前端基线由 `snapshot` + 增量推送构成，不需要额外的 REST 基线拉取（与交易记录相反：记录不进镜像，配置/状态进镜像）。
 - `td_password_update_rsp` 是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；改密结果不依赖 `td_rtn_config`（内部配置回写不广播 `RTN_TD_CONFIG`，契约 td-config §2.5）。
 - `td_transfer_rsp` / `td_transfer_rtn` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）。
+- `td_bank_balance_rsp` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；银行余额查询结果不落库、不进消息中心、不触发资金刷新。
 
 ### 2.3 控制消息（`payload` 键）
 
@@ -242,6 +244,12 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - 时序：HTTP 200 只表示已写入事件通道 → 显示「已提交，等待柜台/银行结果」；`td_transfer_rsp`（`error_id != 0`）立即显示失败；`td_transfer_rtn` 更新终态（`error_id != 0` 或 `transfer_status == "1"` 为失败/被冲正，否则成功）；发出后 30 秒未收到 RTN 显示「结果未确认，请到转账流水/资金面板核对」，**不自动重试**、不自动关闭；未确认后迟到的匹配结果（RTN 或 RSP 失败）仍可更新弹窗终态一次；客户端 HTTP 超时同样只说「结果未确认」，不得说成失败或自动重试（契约 rest §1 客户端超时规则）。
     - 错误：优先展示非空 `error_msg`，空时用带错误码的中文兜底；不展示机器码原文或任何密码值。
     - 安全：`bank_password`/`future_password` 永不回显、不写入 localStorage/sessionStorage、URL、日志、通知、WS 或 aria 错误文本；弹窗关闭/成功后清空敏感字段；非敏感字段（银行代码、银行账号、币种、客户类型）按当前用户 + 账户写 localStorage（用户隔离键）、重开回填、切换账户不串数据。
+
+23. **银行余额查询**（#934；契约 rest §2.9.21、契约 td-account-ops）：
+    - 入口：出入金弹窗的入金 / 出金表单内新增「查询银行余额」按钮（**不新增独立 tab / 页面 / 路由 / 面板 / 持久化**）；入口随出入金弹窗同一门禁（仅 admin 且目标网关 Running、账户 Ready 时可用；暂停交易不阻止银行余额查询）。使用当前表单银行字段（银行代码、银行账号、银行密码、资金密码、币种、客户类型）发起，字段校验与转账一致。
+    - 关联：`POST /api/td/accounts/{account_id}/bank-balance` 返回 `request_id`（正整数），结果只认同 `account_id` + 同 `request_id` 的 `td_bank_balance_rsp`；**`request_id=0` 或未匹配到当前在途查询的结果不修改当前状态**（不误清、不误报）；重复 / 迟到结果幂等，已终态不重复更新；未确认后迟到的匹配结果可更新当前查询终态一次；任一银行字段变化 / 重新查询后旧请求结果作废并清空。
+    - 状态与超时：查询中按钮禁用并显示状态文本（`role=status`）；成功（`error_id==0`）展示银行可用金额、银行可取金额与查询时间（`time` 为距午夜秒数，`-1` 显示 `—`）；失败（`error_id!=0`）优先展示非空 `error_msg`，空时用带错误码的中文兜底（`role=alert`）；发出后 10 秒未收到 `td_bank_balance_rsp` 只显示「结果未确认」、**不自动重试**、按钮恢复可重新查询；客户端 HTTP 超时同样只说「结果未确认」，不得说成失败或自动重试（契约 rest §1 客户端超时规则）；409 `bank_balance_busy` 按失败展示原因并可重试。
+    - 安全与无障碍：`bank_password` / `future_password` 永不回显、不写入 localStorage/sessionStorage、URL、日志、通知、WS、REST 响应或 aria 错误文本；非敏感银行字段沿用现有用户隔离键（如 `dztrader:td-transfer-bank:v1:<user_id>`），不新增密码存储；按钮可访问名称「查询银行余额」、状态 `role=status`、错误 `role=alert`、键盘可操作、focus-visible。
 
 ---
 

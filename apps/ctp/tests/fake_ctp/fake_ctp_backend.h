@@ -110,12 +110,20 @@ struct FakeTransferRequest {
     std::int64_t clock_ms = 0;
 };
 
+/// 一条被假 CTP API 记录的银行余额查询请求（#934）。
+struct FakeQueryBankBalanceRequest {
+    CThostFtdcReqQueryAccountField field{};
+    int request_id = -1;
+    std::int64_t clock_ms = 0;
+};
+
 /// 测试后端支持故障注入与显式脚本编排的请求种类（登录链 + 查询通道 + 报单录入/撤单；
-/// #909 / #910；#931 追加修改登录/资金密码；#932 追加出入金两方向）。
+/// #909 / #910；#931 追加修改登录/资金密码；#932 追加出入金两方向；#934 追加银行余额查询）。
 /// 每种请求的发送返回码沿用既有配置：登录/查询用各自的 `*_return_code[s]`；报单录入用
 /// `order_insert_return_code[s]`；撤单用 `cancel_return_code[s]`；改密用
-/// `user_password_update_return_code[s]` / `trading_account_password_update_return_code[s]`
-/// （FIFO 队列优先、标量回落）。
+/// `user_password_update_return_code[s]` / `trading_account_password_update_return_code[s]`；
+/// 出入金用 `from_bank_to_future_return_code[s]` / `from_future_to_bank_return_code[s]`；
+/// 银行余额查询用 `query_bank_balance_return_code[s]`（FIFO 队列优先、标量回落）。
 enum class FakeRequestKind : std::uint8_t {
     kAuthenticate,
     kUserLogin,
@@ -131,6 +139,7 @@ enum class FakeRequestKind : std::uint8_t {
     kFromBankToFuture,
     kFromFutureToBank,
     kQryTransferSerial,
+    kQueryBankBalance,
 };
 
 /// 单次请求的柜台侧处理结果（故障注入 / 显式脚本步骤）。
@@ -220,6 +229,10 @@ enum class FakeCallbackKind : std::uint8_t {
     kErrRtnFutureToBank,
     /// #933 转账流水查询响应
     kRspQryTransferSerial,
+    /// #934 银行余额查询回调
+    kRspQueryBankAccountMoneyByFuture,
+    kRtnQueryBankBalanceByFuture,
+    kErrRtnQueryBankBalanceByFuture,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -252,6 +265,9 @@ struct FakeCallback {
     std::optional<CThostFtdcRspTransferField> rsp_transfer;
     /// #933：转账流水查询响应行（空 = 无数据行的空结果回调）。
     std::optional<CThostFtdcTransferSerialField> transfer_serial;
+    /// #934：银行余额查询回调字段（OnRsp / OnErrRtn 回显请求，OnRtn 携带结果）。
+    std::optional<CThostFtdcReqQueryAccountField> req_query_account;
+    std::optional<CThostFtdcNotifyQueryAccountField> notify_query_account;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -373,6 +389,8 @@ public:
     std::vector<FakeTransferRequest> from_bank_to_future_requests;
     /// #932：出金（202002 / ReqFromFutureToBankByFuture）请求记录。
     std::vector<FakeTransferRequest> from_future_to_bank_requests;
+    /// #934：银行余额查询（ReqQueryBankAccountMoneyByFuture）请求记录。
+    std::vector<FakeQueryBankBalanceRequest> query_bank_balance_requests;
 
     // === 同步返回码配置 ===
     int cancel_return_code = 0;           ///< ReqOrderAction 返回码配置（默认 0）
@@ -408,6 +426,8 @@ public:
     std::deque<int> from_bank_to_future_return_codes;
     int from_future_to_bank_return_code = 0;  ///< ReqFromFutureToBankByFuture 返回码
     std::deque<int> from_future_to_bank_return_codes;
+    int query_bank_balance_return_code = 0;  ///< ReqQueryBankAccountMoneyByFuture 返回码
+    std::deque<int> query_bank_balance_return_codes;
 
     // === 控制面记录 ===
     bool init_called = false;                       ///< Init() 是否被调用
@@ -496,6 +516,22 @@ public:
         std::optional<CThostFtdcTransferSerialField> field,
         std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
         bool is_last = true,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #934：注入银行余额查询响应 `OnRspQueryBankAccountMoneyByFuture`。
+    void inject_rsp_query_bank_account_money_by_future(
+        int request_id,
+        std::optional<CThostFtdcReqQueryAccountField> req_query_account,
+        std::optional<CThostFtdcRspInfoField> rsp_info = std::nullopt,
+        bool is_last = true,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #934：注入银行余额查询结果 `OnRtnQueryBankBalanceByFuture`。
+    void inject_rtn_query_bank_balance_by_future(
+        CThostFtdcNotifyQueryAccountField notify_query_account,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #934：注入银行余额查询错误回报 `OnErrRtnQueryBankBalanceByFuture`。
+    void inject_err_rtn_query_bank_balance_by_future(
+        std::optional<CThostFtdcReqQueryAccountField> req_query_account,
+        std::optional<CThostFtdcRspInfoField> rsp_info,
         std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 
     // === 虚拟时钟与泵接口（由 TestHarness 驱动）===

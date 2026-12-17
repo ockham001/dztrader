@@ -242,6 +242,40 @@ void FakeCtpBackend::inject_rsp_qry_transfer_serial(
     inject_callback(std::move(callback), delay);
 }
 
+void FakeCtpBackend::inject_rsp_query_bank_account_money_by_future(
+    int request_id,
+    std::optional<CThostFtdcReqQueryAccountField> req_query_account,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    bool is_last,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRspQueryBankAccountMoneyByFuture;
+    callback.request_id = request_id;
+    callback.is_last = is_last;
+    callback.req_query_account = std::move(req_query_account);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_query_bank_balance_by_future(
+    CThostFtdcNotifyQueryAccountField notify_query_account, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnQueryBankBalanceByFuture;
+    callback.notify_query_account = notify_query_account;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_err_rtn_query_bank_balance_by_future(
+    std::optional<CThostFtdcReqQueryAccountField> req_query_account,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kErrRtnQueryBankBalanceByFuture;
+    callback.req_query_account = std::move(req_query_account);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
     auto guard = lock();
     clock_ = std::move(clock_ms);
@@ -337,6 +371,10 @@ int FakeCtpBackend::consume_return_code(FakeRequestKind kind) {
             queue = &transfer_serial_query_return_codes;
             scalar = &transfer_serial_query_return_code;
             break;
+        case FakeRequestKind::kQueryBankBalance:
+            queue = &query_bank_balance_return_codes;
+            scalar = &query_bank_balance_return_code;
+            break;
     }
     if (queue != nullptr && !queue->empty()) {
         const int code = queue->front();
@@ -413,6 +451,12 @@ void FakeCtpBackend::schedule_step(FakeRequestKind kind, int request_id, const F
                     callback.req_transfer = from_future_to_bank_requests.empty()
                                                 ? CThostFtdcReqTransferField{}
                                                 : from_future_to_bank_requests.back().field;
+                    break;
+                case FakeRequestKind::kQueryBankBalance:
+                    callback.kind = FakeCallbackKind::kErrRtnQueryBankBalanceByFuture;
+                    callback.req_query_account = query_bank_balance_requests.empty()
+                                                     ? CThostFtdcReqQueryAccountField{}
+                                                     : query_bank_balance_requests.back().field;
                     break;
                 case FakeRequestKind::kAuthenticate:
                 case FakeRequestKind::kUserLogin:
@@ -734,6 +778,22 @@ std::vector<FakeCallback> FakeCtpBackend::happy_callbacks(FakeRequestKind kind,
         case FakeRequestKind::kFromFutureToBank:
             // #932：与报单录入同型——受理成功不产生即时回调，结果由用例注入。
             return callbacks;
+        case FakeRequestKind::kQueryBankBalance: {
+            // #934：受理成功 → OnRsp 成功（ErrorID=0, is_last=true）回显请求字段；
+            // 银行权威结果由用例经 inject_rtn_query_bank_balance_by_future 注入。
+            FakeCallback callback;
+            callback.kind = FakeCallbackKind::kRspQueryBankAccountMoneyByFuture;
+            callback.request_id = request_id;
+            callback.is_last = true;
+            callback.rsp_info = ok_info();
+            CThostFtdcReqQueryAccountField field{};
+            if (!query_bank_balance_requests.empty()) {
+                field = query_bank_balance_requests.back().field;
+            }
+            callback.req_query_account = field;
+            callbacks.push_back(std::move(callback));
+            return callbacks;
+        }
     }
     return callbacks;
 }
@@ -801,6 +861,12 @@ FakeCallback FakeCtpBackend::reject_callback(FakeRequestKind kind,
                                         ? CThostFtdcReqTransferField{}
                                         : from_future_to_bank_requests.back().field;
             break;
+        case FakeRequestKind::kQueryBankBalance:
+            callback.kind = FakeCallbackKind::kRspQueryBankAccountMoneyByFuture;
+            callback.req_query_account = query_bank_balance_requests.empty()
+                                             ? CThostFtdcReqQueryAccountField{}
+                                             : query_bank_balance_requests.back().field;
+            break;
     }
     return callback;
 }
@@ -855,6 +921,7 @@ void FakeCtpBackend::reset() {
     trading_account_password_update_requests.clear();
     from_bank_to_future_requests.clear();
     from_future_to_bank_requests.clear();
+    query_bank_balance_requests.clear();
 
     cancel_return_code = 0;
     cancel_return_codes.clear();
@@ -885,6 +952,8 @@ void FakeCtpBackend::reset() {
     from_bank_to_future_return_codes.clear();
     from_future_to_bank_return_code = 0;
     from_future_to_bank_return_codes.clear();
+    query_bank_balance_return_code = 0;
+    query_bank_balance_return_codes.clear();
 
     init_called = false;
     released = false;

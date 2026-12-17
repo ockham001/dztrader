@@ -216,6 +216,22 @@ public:
     void on_err_rtn_bank_to_future(const OnErrRtnBankToFutureByFutureField& f);
     /// 出金错误回报（#932）
     void on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutureField& f);
+    /// 银行余额查询响应（#934）：`error_id==0` 不定音（保留在途等 OnRtn）；
+    /// `error_id!=0` 写失败 RSP 并清理在途。
+    void on_rsp_bank_balance(const OnRspQueryBankAccountMoneyByFutureField& f);
+    /// 银行余额查询结果（权威，#934）：成功/失败均写一次 `DZ_FRAME_TD_BANK_BALANCE_RSP`。
+    void on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureField& f);
+    /// 银行余额查询错误回报（#934）：无 `nRequestID`，按回显 `RequestID` / 业务键关联。
+    void on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f);
+    /// 银行余额查询响应直接收口入口（#934）：事件包装与单测调用。
+    void on_rsp_bank_balance(int ctp_request_id,
+                             const std::optional<CThostFtdcReqQueryAccountField>& req,
+                             const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// 银行余额查询结果直接收口入口（#934）。
+    void on_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify);
+    /// 银行余额查询错误回报直接收口入口（#934）。
+    void on_err_rtn_bank_balance(const std::optional<CThostFtdcReqQueryAccountField>& req,
+                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
     /// 修改登录密码响应
     void on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f);
     /// 修改资金密码响应
@@ -341,6 +357,17 @@ public:
     /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg` 与通知正文）
     [[nodiscard]] std::string request_transfer(const platform::DzTransferReq& req);
 
+    // === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
+    /// 发送一次银行余额查询请求（`ReqQueryBankAccountMoneyByFuture`）。
+    ///
+    /// 仅 `Ready` 会话可发送；每账户同时在途至多一笔（未就绪 / 无 API / 已有在途时
+    /// **不调用 CTP**）。同步返回 0 时把平台 `request_id`、银行业务键、两密码（仅脱敏用）
+    /// 与当前会话代际登记进在途表并排 10 秒超时定时器；结果由 OnRsp / OnRtn / OnErrRtn /
+    /// OnRspError 收口。不占 QueryLane、不置脏资金刷新、不发通知。
+    ///
+    /// @return 空串 = 已发送；非空 = 本地失败原因（中文，可直接进 RSP `error_msg`）
+    [[nodiscard]] std::string request_bank_balance(const platform::DzBankBalanceReq& req);
+
     // === 状态 ===
     TdState state() const noexcept { return state_machine_.state(); }
     bool is_ready() const noexcept { return state() == TdState::Ready; }
@@ -399,6 +426,8 @@ public:
     void expire_runtime_query_timeout_for_test();
     /// 测试夹具专用：立即触发运行期转账流水查询的 10s 超时路径（生产由 TimerQueue 触发）。
     void expire_transfer_serial_query_timeout_for_test();
+    /// 测试夹具专用：立即触发银行余额查询的 10s 超时收口（生产由 TimerQueue 触发）。
+    void expire_bank_balance_timeout_for_test();
     /// 测试夹具专用：立即触发结算单确认看门狗的超时收口（生产由 TimerQueue 触发）。
     void expire_settlement_confirm_timeout_for_test();
     /// 测试夹具专用：缩短结算单确认看门狗时长（默认 `kSettlementConfirmTimeout`）。
@@ -794,6 +823,60 @@ private:
                                                int32_t* platform_request_id);
     /// 从在途表删除指定键（幂等）。
     void erase_transfer_pending(int ctp_request_id);
+
+    /// 银行余额查询在途项（#934）：键 = CTP `nRequestID`。`generation` 用于拒绝跨会话
+    /// 代际的迟到响应（断线/重连时在途表已清空，此字段是纵深防御）。
+    struct PendingBankBalance {
+        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP 原样回填）
+        std::string bank_id;              ///< 业务键 / RSP 回填
+        std::string bank_account;         ///< 业务键 / RSP 回填
+        std::string currency_id;          ///< 业务键 / RSP 回填（归一后的币种）
+        int32_t cust_type = 0;            ///< 业务键（0 个人 / 1 机构）
+        /// 仅用于对柜台 ErrorMsg 做失败原因脱敏（#934）；不得落日志 / 帧。
+        std::string bank_password;
+        std::string future_password;
+        uint64_t generation = 0;  ///< 发起时的 `generation_`
+    };
+
+    /// 银行余额查询业务键（#934）：OnRtn / OnErrRtn 无 `RequestID` 回显时的关联回退维度。
+    struct BankBalanceBusinessKey {
+        std::string bank_id;
+        std::string bank_account;
+        std::string currency_id;
+        int32_t cust_type = -1;
+    };
+
+    /// 银行余额查询结果去重（#934）：已见过返回 true；否则登记并保留最近 64 条。
+    /// `request_id > 0` 以平台编号为键；`request_id == 0` 用内容键。
+    [[nodiscard]] bool bank_balance_result_is_duplicate(int32_t dedup_request_id,
+                                                        std::string_view bank_id,
+                                                        std::string_view bank_account,
+                                                        int error_id,
+                                                        std::optional<double> bank_use_amount,
+                                                        std::optional<double> bank_fetch_amount,
+                                                        int32_t time);
+
+    /// 银行余额查询在途关联（#934）：回显 `RequestID > 0` 直接作为 request_id（在途命中
+    /// 平台号则一并返回清理键）；否则按业务键唯一匹配回退；歧义/无匹配 → 0（不清理在途）。
+    [[nodiscard]] int resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,
+                                                   int32_t echoed_request_id,
+                                                   int32_t* platform_request_id);
+
+    /// 银行余额查询统一写帧出口（#934）：写 `DZ_FRAME_TD_BANK_BALANCE_RSP` 一次。
+    /// 不落库、不刷新资金、不发通知。
+    void emit_bank_balance_rsp(int32_t platform_request_id,
+                               std::string_view bank_id,
+                               std::string_view bank_account,
+                               std::string_view currency_id,
+                               int error_id,
+                               const std::string& error_msg,
+                               std::optional<double> bank_use_amount,
+                               std::optional<double> bank_fetch_amount,
+                               int32_t time);
+    /// 10 秒超时收口（#934）：只清在途并记 WARN，不写帧。
+    void on_bank_balance_timeout(int ctp_request_id);
+    /// 取消银行余额查询超时定时器（幂等）。
+    void cancel_bank_balance_timer();
 
     /// 出入金统一失败出口（#932）：写 `DZ_FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
     /// ERROR `NOTIFY_UI`（popup=false）。异常不逃逸。
@@ -1314,6 +1397,13 @@ private:
     /// 出入金终态去重（#932）：保留最近 64 条已结算键及其 FIFO 顺序。
     std::deque<std::string> transfer_settled_order_;
     std::unordered_set<std::string> transfer_settled_keys_;
+    /// 银行余额查询在途表（#934）：key = CTP `nRequestID`；每账户同时在途至多一笔。
+    std::unordered_map<int, PendingBankBalance> bank_balance_pending_;
+    /// 银行余额查询终态去重（#934）：保留最近 64 条已结算键及其 FIFO 顺序。
+    std::deque<std::string> bank_balance_settled_order_;
+    std::unordered_set<std::string> bank_balance_settled_keys_;
+    /// 银行余额查询 10 秒超时定时器 id（0 = 无挂起）。
+    dztrader::core::TimerQueue::TimerId bank_balance_timer_id_ = 0;
     /// 登录密码回写回调（#931；空 = 不回调）：
     /// `TdApi::connect_account_by_id` 注入 `sync_account_password(account_id, new_password)`。
     std::function<void(const std::string&)> login_password_sync_;

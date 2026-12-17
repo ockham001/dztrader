@@ -1115,6 +1115,30 @@ export interface TdTransferRsp {
     time: number
 }
 
+// 交易账户银行余额查询响应（契约 td-account-ops BankBalanceRsp / 契约 webui-ws §2.2：WS td_bank_balance_rsp 的 data；单次定音、成功与失败都由本帧表达、不含任何密码字段）
+export interface TdBankBalanceRsp {
+    /** 原样回填请求的 request_id（正整数）；无法唯一关联时为 0（不误改前端当前状态） */
+    request_id: number
+    /** 目标交易账户 ID（柜台真实投资者代码） */
+    account_id: string
+    /** 银行代码（在途项登记值优先，其次 CTP 回调字段） */
+    bank_id: string
+    /** 银行账号（在途项登记值优先，其次 CTP 回调字段） */
+    bank_account: string
+    /** 币种（在途项登记值优先，其次 CTP 回调字段，缺省 CNY） */
+    currency_id: string
+    /** 银行可用金额（成功时来自 OnRtnQueryBankBalanceByFuture 的 BankUseAmount；失败/缺失为 null） */
+    bank_use_amount: number | null
+    /** 银行可取金额（成功时来自 OnRtnQueryBankBalanceByFuture 的 BankFetchAmount；失败/缺失为 null） */
+    bank_fetch_amount: number | null
+    /** 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）；失败时优先展示非空 error_msg，空时前端用带错误码的中文兜底 */
+    error_id: number
+    /** 错误描述（UTF-8；成功为空串；td 侧已对本次密码原文脱敏） */
+    error_msg: string
+    /** 距午夜秒数（成功取 CTP TradeTime；-1=缺失/非法/失败，0=午夜） */
+    time: number
+}
+
 // GET /api/td/history/days 可用响应（契约 rest §2.9.16；降级形状见 TdHistoryDaysDegraded；不是列表，无 items/next_cursor）
 export interface TdHistoryDaysAvailable {
     /** true = 交易库可读 */

@@ -112,6 +112,9 @@ ReturnCodeBinding return_code_binding(FakeCtpBackend& backend, FakeRequestKind k
         case FakeRequestKind::kQryTransferSerial:
             return {&backend.transfer_serial_query_return_code,
                     &backend.transfer_serial_query_return_codes};
+        case FakeRequestKind::kQueryBankBalance:
+            return {&backend.query_bank_balance_return_code,
+                    &backend.query_bank_balance_return_codes};
     }
     return {};
 }
@@ -146,6 +149,8 @@ FakeCallbackKind expected_rsp_kind(FakeRequestKind kind) {
             return FakeCallbackKind::kRspFromFutureToBank;
         case FakeRequestKind::kQryTransferSerial:
             return FakeCallbackKind::kRspQryTransferSerial;
+        case FakeRequestKind::kQueryBankBalance:
+            return FakeCallbackKind::kRspQueryBankAccountMoneyByFuture;
     }
     return FakeCallbackKind::kRspError;
 }
@@ -280,6 +285,15 @@ int send_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) {
             std::strcpy(field.AccountID, "acc1");
             return api.ReqQryTransferSerial(&field, request_id);
         }
+        case FakeRequestKind::kQueryBankBalance: {
+            CThostFtdcReqQueryAccountField field{};
+            std::strcpy(field.TradeCode, "204002");
+            std::strcpy(field.BankID, "1");
+            std::strcpy(field.BankAccount, "6222020200112233");
+            std::strcpy(field.AccountID, "acc1");
+            field.RequestID = 44;
+            return api.ReqQueryBankAccountMoneyByFuture(&field, request_id);
+        }
     }
     return -999;
 }
@@ -314,6 +328,8 @@ int send_null_request(FakeTraderApi& api, FakeRequestKind kind, int request_id) 
             return api.ReqFromFutureToBankByFuture(nullptr, request_id);
         case FakeRequestKind::kQryTransferSerial:
             return api.ReqQryTransferSerial(nullptr, request_id);
+        case FakeRequestKind::kQueryBankBalance:
+            return api.ReqQueryBankAccountMoneyByFuture(nullptr, request_id);
     }
     return -999;
 }
@@ -348,6 +364,8 @@ std::size_t request_count(const FakeCtpBackend& backend, FakeRequestKind kind) {
             return backend.from_future_to_bank_requests.size();
         case FakeRequestKind::kQryTransferSerial:
             return backend.transfer_serial_query_requests.size();
+        case FakeRequestKind::kQueryBankBalance:
+            return backend.query_bank_balance_requests.size();
     }
     return 0u;
 }
@@ -382,6 +400,8 @@ std::int64_t last_request_clock_ms(const FakeCtpBackend& backend, FakeRequestKin
             return backend.from_future_to_bank_requests.back().clock_ms;
         case FakeRequestKind::kQryTransferSerial:
             return backend.transfer_serial_query_requests.back().clock_ms;
+        case FakeRequestKind::kQueryBankBalance:
+            return backend.query_bank_balance_requests.back().clock_ms;
     }
     return -1;
 }
@@ -899,6 +919,11 @@ TEST(FakeCtpLibTest, DefaultHappyPathEnqueuesAndDeliversAtReplyDelay) {
             case FakeRequestKind::kQryTransferSerial:
                 // #933：默认空种子 = 单个无数据行 + is_last=true 成功回调。
                 EXPECT_FALSE(callback.transfer_serial.has_value());
+                break;
+            case FakeRequestKind::kQueryBankBalance:
+                ASSERT_TRUE(callback.req_query_account.has_value());
+                EXPECT_STREQ(callback.req_query_account->TradeCode, "204002");
+                EXPECT_EQ(callback.req_query_account->RequestID, 44);
                 break;
         }
 
@@ -3218,4 +3243,176 @@ TEST(FakeCtpLibTest, TransferSerialInjectHelperSetsCallbackFields) {
     EXPECT_EQ(delayed[0].transfer_serial->PlateSerial, 77);
     EXPECT_STREQ(delayed[0].transfer_serial->TradeCode, "202001");
     EXPECT_DOUBLE_EQ(delayed[0].transfer_serial->TradeAmount, 88.5);
+}
+
+// ============================================================================
+// #934 银行余额查询：请求记录 / 默认 happy OnRsp / reject / err_rtn / timeout / 注入
+// ============================================================================
+
+TEST(FakeCtpLibTest, BankBalanceQueryRecordsFieldsAndDefaultHappyRspCallback) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 430;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcReqQueryAccountField query{};
+    std::strcpy(query.TradeCode, "204002");
+    std::strcpy(query.BankID, "1");
+    std::strcpy(query.BankAccount, "6222020200112233");
+    std::strcpy(query.BankPassWord, "bank-secret-934");
+    std::strcpy(query.Password, "future-secret-934");
+    std::strcpy(query.AccountID, "acc1");
+    std::strcpy(query.CurrencyID, "CNY");
+    query.CustType = THOST_FTDC_CT_Person;
+    query.RequestID = 934;
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 51), 0);
+    ASSERT_EQ(backend.query_bank_balance_requests.size(), 1u);
+    const FakeQueryBankBalanceRequest& rec = backend.query_bank_balance_requests.back();
+    EXPECT_EQ(rec.request_id, 51);
+    EXPECT_EQ(rec.clock_ms, 430);
+    EXPECT_STREQ(rec.field.TradeCode, "204002");
+    EXPECT_STREQ(rec.field.BankID, "1");
+    EXPECT_STREQ(rec.field.BankAccount, "6222020200112233");
+    EXPECT_STREQ(rec.field.BankPassWord, "bank-secret-934");
+    EXPECT_STREQ(rec.field.Password, "future-secret-934");
+    EXPECT_STREQ(rec.field.AccountID, "acc1");
+    EXPECT_STREQ(rec.field.CurrencyID, "CNY");
+    EXPECT_EQ(rec.field.CustType, THOST_FTDC_CT_Person);
+    EXPECT_EQ(rec.field.RequestID, 934);
+
+    // 默认 happy path → 一条 OnRsp 成功回调（回显请求字段，ErrorID=0，is_last=true）；
+    // 银行权威 OnRtn 由用例注入。
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    now = kDefaultReplyDelayMs;
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQueryBankAccountMoneyByFuture);
+    EXPECT_EQ(callbacks[0].request_id, 51);
+    EXPECT_TRUE(callbacks[0].is_last);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 0);
+    ASSERT_TRUE(callbacks[0].req_query_account.has_value());
+    EXPECT_STREQ(callbacks[0].req_query_account->TradeCode, "204002");
+    EXPECT_EQ(callbacks[0].req_query_account->RequestID, 934);
+
+    // 返回码 FIFO 优先、标量回落；非零仍记录请求但不消费步骤、不入队。
+    backend.query_bank_balance_return_codes = {-2, 0};
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 52), -2);
+    ASSERT_EQ(backend.query_bank_balance_requests.size(), 2u);
+    EXPECT_EQ(backend.query_bank_balance_requests.back().request_id, 52);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 53), 0);
+    ASSERT_EQ(backend.query_bank_balance_requests.size(), 3u);
+    EXPECT_EQ(backend.query_bank_balance_requests.back().request_id, 53);
+    EXPECT_EQ(backend.pending_callback_count(), 1u);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].request_id, 53);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQueryBankAccountMoneyByFuture);
+
+    // 空指针：消费返回码但不记录、不入队。
+    backend.query_bank_balance_return_codes = {-3, 0};
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(nullptr, 54), -3);
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(nullptr, 55), 0);
+    EXPECT_EQ(backend.query_bank_balance_requests.size(), 3u);
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+
+    backend.reset();
+    EXPECT_TRUE(backend.query_bank_balance_requests.empty());
+    EXPECT_TRUE(backend.query_bank_balance_return_codes.empty());
+    EXPECT_EQ(backend.query_bank_balance_return_code, 0);
+}
+
+TEST(FakeCtpLibTest, BankBalanceRejectErrRtnTimeoutStepsAndInjectHelpers) {
+    FakeCtpBackend backend;
+    FakeTraderApi api(backend);
+    std::int64_t now = 0;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcReqQueryAccountField query{};
+    std::strcpy(query.TradeCode, "204002");
+    std::strcpy(query.BankID, "1");
+    std::strcpy(query.BankAccount, "6222020200112233");
+    std::strcpy(query.AccountID, "acc1");
+    query.RequestID = 940;
+
+    // reject → OnRsp 错误并回显请求字段（含 RequestID）。
+    backend.push_step(FakeRequestKind::kQueryBankBalance,
+                      FakeStep::reject(42, "bank balance rejected"));
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 61), 0);
+    ASSERT_EQ(backend.pending_callback_count(), 1u);
+    now = kDefaultReplyDelayMs;
+    auto callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRspQueryBankAccountMoneyByFuture);
+    EXPECT_EQ(callbacks[0].request_id, 61);
+    ASSERT_TRUE(callbacks[0].req_query_account.has_value());
+    EXPECT_EQ(callbacks[0].req_query_account->RequestID, 940);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 42);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "bank balance rejected");
+
+    // err_rtn → OnErrRtn 异步错误回报（回显请求字段 + rsp_info）。
+    backend.push_step(FakeRequestKind::kQueryBankBalance,
+                      FakeStep::err_rtn(61, "bank balance err rtn"));
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 62), 0);
+    now += kDefaultReplyDelayMs;
+    callbacks = deliver_due_callbacks(backend);
+    ASSERT_EQ(callbacks.size(), 1u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kErrRtnQueryBankBalanceByFuture);
+    ASSERT_TRUE(callbacks[0].req_query_account.has_value());
+    EXPECT_EQ(callbacks[0].req_query_account->RequestID, 940);
+    ASSERT_TRUE(callbacks[0].rsp_info.has_value());
+    EXPECT_EQ(callbacks[0].rsp_info->ErrorID, 61);
+    EXPECT_STREQ(callbacks[0].rsp_info->ErrorMsg, "bank balance err rtn");
+
+    // timeout → 不应答。
+    backend.push_step(FakeRequestKind::kQueryBankBalance, FakeStep::timeout());
+    EXPECT_EQ(api.ReqQueryBankAccountMoneyByFuture(&query, 63), 0);
+    now += kDefaultReplyDelayMs;
+    EXPECT_TRUE(take_all_due(backend, now).empty());
+    EXPECT_EQ(backend.query_bank_balance_requests.size(), 3u);
+
+    // 注入 helper：Rsp / OnRtn / OnErrRtn。
+    CThostFtdcReqQueryAccountField req_field{};
+    std::strcpy(req_field.BankID, "1");
+    req_field.RequestID = 77;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 9;
+    std::strcpy(info.ErrorMsg, "injected error");
+    backend.inject_rsp_query_bank_account_money_by_future(
+        71, req_field, info, /*is_last=*/false, std::chrono::milliseconds(kDefaultReplyDelayMs));
+    CThostFtdcNotifyQueryAccountField notify{};
+    notify.RequestID = 77;
+    notify.BankUseAmount = 1234.5;
+    notify.BankFetchAmount = 1200.25;
+    std::strcpy(notify.TradeTime, "10:11:12");
+    backend.inject_rtn_query_bank_balance_by_future(notify);
+    backend.inject_err_rtn_query_bank_balance_by_future(req_field, info);
+
+    auto immediate = take_all_due(backend, now);
+    ASSERT_EQ(immediate.size(), 2u);
+    EXPECT_EQ(immediate[0].kind, FakeCallbackKind::kRtnQueryBankBalanceByFuture);
+    ASSERT_TRUE(immediate[0].notify_query_account.has_value());
+    EXPECT_EQ(immediate[0].notify_query_account->RequestID, 77);
+    EXPECT_DOUBLE_EQ(immediate[0].notify_query_account->BankUseAmount, 1234.5);
+    EXPECT_DOUBLE_EQ(immediate[0].notify_query_account->BankFetchAmount, 1200.25);
+    EXPECT_STREQ(immediate[0].notify_query_account->TradeTime, "10:11:12");
+    EXPECT_EQ(immediate[1].kind, FakeCallbackKind::kErrRtnQueryBankBalanceByFuture);
+    ASSERT_TRUE(immediate[1].req_query_account.has_value());
+    EXPECT_EQ(immediate[1].req_query_account->RequestID, 77);
+    ASSERT_TRUE(immediate[1].rsp_info.has_value());
+    EXPECT_EQ(immediate[1].rsp_info->ErrorID, 9);
+
+    auto delayed = take_all_due(backend, now + kDefaultReplyDelayMs);
+    ASSERT_EQ(delayed.size(), 1u);
+    EXPECT_EQ(delayed[0].kind, FakeCallbackKind::kRspQueryBankAccountMoneyByFuture);
+    EXPECT_EQ(delayed[0].request_id, 71);
+    EXPECT_FALSE(delayed[0].is_last);
+    ASSERT_TRUE(delayed[0].req_query_account.has_value());
+    EXPECT_EQ(delayed[0].req_query_account->RequestID, 77);
+    ASSERT_TRUE(delayed[0].rsp_info.has_value());
+    EXPECT_EQ(delayed[0].rsp_info->ErrorID, 9);
+    EXPECT_STREQ(delayed[0].rsp_info->ErrorMsg, "injected error");
 }

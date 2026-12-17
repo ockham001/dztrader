@@ -123,3 +123,13 @@ export function tdTransferReversalText(errorMsg: string, errorId: number): strin
   const msg = errorMsg.trim()
   return msg !== '' ? `转账被冲正：${msg}` : `转账被冲正（错误码 ${errorId}）`
 }
+
+/**
+ * 银行余额查询失败文案（#934，契约 td-account-ops / webui-ws §5）：优先非空 `error_msg`，
+ * 为空时用带错误码的中文兜底。调用方须先做敏感值过滤（`error_msg` 不得携带本次密码值；
+ * 命中时传空串回落兜底）。
+ */
+export function tdBankBalanceErrorText(errorMsg: string, errorId: number): string {
+  const msg = errorMsg.trim()
+  return msg !== '' ? msg : `银行余额查询失败（错误码 ${errorId}）`
+}

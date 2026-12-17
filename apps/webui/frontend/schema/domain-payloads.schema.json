@@ -1127,6 +1127,30 @@
         "time": { "type": "integer", "description": "距午夜秒数；RTN 取 CTP TradeTime（-1=缺失/非法，0=午夜）；RSP/本地失败无 CTP 时间字段，恒 -1" }
       }
     },
+    "TdBankBalanceRsp": {
+      "type": "object",
+      "required": ["request_id", "account_id", "bank_id", "bank_account", "currency_id", "bank_use_amount", "bank_fetch_amount", "error_id", "error_msg", "time"],
+      "additionalProperties": false,
+      "description": "交易账户银行余额查询响应（契约 td-account-ops BankBalanceRsp / 契约 webui-ws §2.2：WS td_bank_balance_rsp 的 data；单次定音、成功与失败都由本帧表达、不含任何密码字段）",
+      "properties": {
+        "request_id": { "type": "integer", "description": "原样回填请求的 request_id（正整数）；无法唯一关联时为 0（不误改前端当前状态）" },
+        "account_id": { "type": "string", "description": "目标交易账户 ID（柜台真实投资者代码）" },
+        "bank_id": { "type": "string", "description": "银行代码（在途项登记值优先，其次 CTP 回调字段）" },
+        "bank_account": { "type": "string", "description": "银行账号（在途项登记值优先，其次 CTP 回调字段）" },
+        "currency_id": { "type": "string", "description": "币种（在途项登记值优先，其次 CTP 回调字段，缺省 CNY）" },
+        "bank_use_amount": {
+          "description": "银行可用金额（成功时来自 OnRtnQueryBankBalanceByFuture 的 BankUseAmount；失败/缺失为 null）",
+          "anyOf": [{ "type": "number" }, { "type": "null" }]
+        },
+        "bank_fetch_amount": {
+          "description": "银行可取金额（成功时来自 OnRtnQueryBankBalanceByFuture 的 BankFetchAmount；失败/缺失为 null）",
+          "anyOf": [{ "type": "number" }, { "type": "null" }]
+        },
+        "error_id": { "type": "integer", "description": "0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）；失败时优先展示非空 error_msg，空时前端用带错误码的中文兜底" },
+        "error_msg": { "type": "string", "description": "错误描述（UTF-8；成功为空串；td 侧已对本次密码原文脱敏）" },
+        "time": { "type": "integer", "description": "距午夜秒数（成功取 CTP TradeTime；-1=缺失/非法/失败，0=午夜）" }
+      }
+    },
     "TdHistoryDaysAvailable": {
       "type": "object",
       "required": ["available", "trading_day", "days"],

@@ -811,6 +811,11 @@ void AccountSession::disconnect(bool notify_user) {
     transfer_pending_.clear();
     transfer_settled_order_.clear();
     transfer_settled_keys_.clear();
+    // #934: 在途银行余额查询与去重状态随断线/登出作废
+    cancel_bank_balance_timer();
+    bank_balance_pending_.clear();
+    bank_balance_settled_order_.clear();
+    bank_balance_settled_keys_.clear();
     api_->RegisterSpi(nullptr);
     api_->Release();
     api_ = nullptr;
@@ -888,6 +893,11 @@ void AccountSession::on_front_disconnected(int reason) {
     transfer_pending_.clear();
     transfer_settled_order_.clear();
     transfer_settled_keys_.clear();
+    // #934: 在途银行余额查询与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
+    cancel_bank_balance_timer();
+    bank_balance_pending_.clear();
+    bank_balance_settled_order_.clear();
+    bank_balance_settled_keys_.clear();
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
     // phase()==kQueryPosition 门挡住不推进不发资金查询, 5min 兜底同门被挡
@@ -4446,6 +4456,78 @@ std::string AccountSession::request_transfer(const platform::DzTransferReq& req)
     return {};
 }
 
+std::string AccountSession::request_bank_balance(const platform::DzBankBalanceReq& req) {
+    if (state_machine_.state() != TdState::Ready || api_ == nullptr) {
+        // 无会话由 TdApi 拦截；此处覆盖「有会话但未就绪」——不得调用 CTP（无归属响应）。
+        SPDLOG_WARN("td bank balance rejected | reason=not_ready account={} request_id={}",
+                    account_id_, req.request_id);
+        return "账户未就绪";
+    }
+    if (!bank_balance_pending_.empty()) {
+        // 每账户同时在途至多一笔：已有在途时不调用 CTP。
+        SPDLOG_WARN("td bank balance rejected | reason=in_flight account={} request_id={}",
+                    account_id_, req.request_id);
+        return "银行余额查询进行中";
+    }
+    const int32_t ctp_request_id = ++request_id_;
+    CThostFtdcReqQueryAccountField f{};
+    copy_string(f.TradeCode, "204002", true);
+    copy_string(f.BankID, req.bank_id.c_str(), true);
+    copy_string(f.BankBranchID, "0000", true);
+    copy_string(f.BrokerID, broker_id_.c_str(), true);
+    copy_string(f.BrokerBranchID, "0000", true);
+    const std::string day_text = trading_day_ > 0 ? format_day_text(trading_day_) : std::string();
+    copy_string(f.TradeDate, day_text.c_str(), true);
+    copy_string(f.TradingDay, day_text.c_str(), true);
+    const std::string time_text = current_local_hh_mm_ss();
+    copy_string(f.TradeTime, time_text.c_str(), true);
+    f.LastFragment = THOST_FTDC_LF_Yes;
+    f.SessionID = session_session_id_;
+    copy_string(f.BankAccount, req.bank_account.c_str(), true);
+    copy_string(f.BankPassWord, req.bank_password.c_str(), true);
+    copy_string(f.AccountID, account_id_.c_str(), true);
+    copy_string(f.Password, req.future_password.c_str(), true);
+    copy_string(f.UserID, account_id_.c_str(), true);
+    f.CustType = req.cust_type == 1 ? THOST_FTDC_CT_Company : THOST_FTDC_CT_Person;
+    const std::string currency_id = req.currency_id.empty() ? std::string("CNY") : req.currency_id;
+    copy_string(f.CurrencyID, currency_id.c_str(), true);
+    f.VerifyCertNoFlag = THOST_FTDC_YNI_No;
+    f.RequestID = req.request_id;
+    // 银行/期货资金密码核对标志默认不核对；真机确认归 #930（⏳）。
+    f.BankPwdFlag = THOST_FTDC_BPWDF_NoCheck;
+    f.SecuPwdFlag = THOST_FTDC_BPWDF_NoCheck;
+
+    const int ret = api_->ReqQueryBankAccountMoneyByFuture(&f, ctp_request_id);
+    if (ret != 0) {
+        // 同步返回码（-1 网络 / -2 未登录 / -3 流控）不是柜台裁决：不登记在途、不定时。
+        SPDLOG_WARN("td bank balance send failed | account={} request_id={} ret={}", account_id_,
+                    req.request_id, ret);
+        return std::format("发送银行余额查询请求失败（ret={}）", ret);
+    }
+    bank_balance_pending_[ctp_request_id] = PendingBankBalance{
+        .platform_request_id = req.request_id,
+        .bank_id = req.bank_id,
+        .bank_account = req.bank_account,
+        .currency_id = currency_id,
+        .cust_type = req.cust_type,
+        // 仅用于对柜台 ErrorMsg 做失败原因脱敏；不得落日志 / 帧。
+        .bank_password = req.bank_password,
+        .future_password = req.future_password,
+        .generation = generation_,
+    };
+    SPDLOG_INFO("td bank balance sent | account={} request_id={} ctp_request_id={}", account_id_,
+                req.request_id, ctp_request_id);
+    constexpr auto kTimeout = std::chrono::seconds(10);
+    const uint64_t gen = generation_;
+    std::weak_ptr<void> weak = alive_token_;
+    bank_balance_timer_id_ =
+        timer_queue_.schedule_after(kTimeout, [this, weak, gen, ctp_request_id]() {
+            if (weak.expired() || gen != generation_) return;
+            on_bank_balance_timeout(ctp_request_id);
+        });
+    return {};
+}
+
 bool AccountSession::transfer_result_is_duplicate(int32_t dedup_request_id,
                                                   std::string_view trade_code,
                                                   double trade_amount,
@@ -4828,6 +4910,338 @@ void AccountSession::on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutur
     }
 }
 
+// === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
+
+void AccountSession::cancel_bank_balance_timer() {
+    if (bank_balance_timer_id_ != 0) {
+        timer_queue_.cancel(bank_balance_timer_id_);
+        bank_balance_timer_id_ = 0;
+    }
+}
+
+void AccountSession::on_bank_balance_timeout(int ctp_request_id) {
+    const auto it = bank_balance_pending_.find(ctp_request_id);
+    if (it == bank_balance_pending_.end()) {
+        return;
+    }
+    const int32_t platform_request_id = it->second.platform_request_id;
+    bank_balance_pending_.erase(it);
+    cancel_bank_balance_timer();
+    // 超时只清在途并记 WARN，不写帧（前端 10 秒未确认）。
+    SPDLOG_WARN("td bank balance timeout | account={} request_id={} ctp_request_id={}", account_id_,
+                platform_request_id, ctp_request_id);
+}
+
+void AccountSession::expire_bank_balance_timeout_for_test() {
+    if (bank_balance_pending_.empty()) {
+        return;
+    }
+    on_bank_balance_timeout(bank_balance_pending_.begin()->first);
+}
+
+bool AccountSession::bank_balance_result_is_duplicate(int32_t dedup_request_id,
+                                                      std::string_view bank_id,
+                                                      std::string_view bank_account,
+                                                      int error_id,
+                                                      std::optional<double> bank_use_amount,
+                                                      std::optional<double> bank_fetch_amount,
+                                                      int32_t time) {
+    const auto amount_pattern = [](std::optional<double> value) {
+        return value.has_value() ? std::format("{:016x}", std::bit_cast<uint64_t>(*value))
+                                 : std::string("null");
+    };
+    const std::string key =
+        dedup_request_id > 0
+            ? std::format("id|{}", dedup_request_id)
+            : std::format("key|{}|{}|{}|{}|{}|{}", bank_id, bank_account, error_id,
+                          amount_pattern(bank_use_amount), amount_pattern(bank_fetch_amount), time);
+    if (bank_balance_settled_keys_.contains(key)) {
+        return true;
+    }
+    constexpr std::size_t kMaxSettledKeys = 64;
+    bank_balance_settled_order_.push_back(key);
+    bank_balance_settled_keys_.insert(key);
+    while (bank_balance_settled_order_.size() > kMaxSettledKeys) {
+        bank_balance_settled_keys_.erase(bank_balance_settled_order_.front());
+        bank_balance_settled_order_.pop_front();
+    }
+    return false;
+}
+
+int AccountSession::resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,
+                                                 int32_t echoed_request_id,
+                                                 int32_t* platform_request_id) {
+    if (echoed_request_id > 0) {
+        // 回显 RequestID 优先：在途表中按 platform_request_id 取唯一命中。
+        int matches = 0;
+        int matched_key = 0;
+        for (const auto& [ctp_id, pending] : bank_balance_pending_) {
+            if (pending.generation != generation_ ||
+                pending.platform_request_id != echoed_request_id) {
+                continue;
+            }
+            matched_key = ctp_id;
+            ++matches;
+        }
+        if (platform_request_id != nullptr) {
+            *platform_request_id = echoed_request_id;
+        }
+        return matches == 1 ? matched_key : 0;
+    }
+    // 没有任何业务键信息（如 OnErrRtn 请求结构缺失）时无法关联，不得误命中在途项。
+    if (keys.bank_id.empty() && keys.bank_account.empty()) {
+        if (platform_request_id != nullptr) {
+            *platform_request_id = 0;
+        }
+        return 0;
+    }
+    // 业务键回退：bank_id / bank_account 必比，其余可选维度非空才参与比较；唯一命中才关联。
+    int matches = 0;
+    int matched_key = 0;
+    for (const auto& [ctp_id, pending] : bank_balance_pending_) {
+        if (pending.generation != generation_) {
+            continue;
+        }
+        if (!keys.bank_id.empty() && pending.bank_id != keys.bank_id) {
+            continue;
+        }
+        if (!keys.bank_account.empty() && pending.bank_account != keys.bank_account) {
+            continue;
+        }
+        if (!keys.currency_id.empty() && pending.currency_id != keys.currency_id) {
+            continue;
+        }
+        if (keys.cust_type >= 0 && pending.cust_type != keys.cust_type) {
+            continue;
+        }
+        matched_key = ctp_id;
+        ++matches;
+    }
+    int32_t resolved = 0;
+    if (matches == 1) {
+        resolved = bank_balance_pending_.at(matched_key).platform_request_id;
+    }
+    if (platform_request_id != nullptr) {
+        *platform_request_id = resolved;
+    }
+    return matches == 1 ? matched_key : 0;
+}
+
+void AccountSession::emit_bank_balance_rsp(int32_t platform_request_id,
+                                           std::string_view bank_id,
+                                           std::string_view bank_account,
+                                           std::string_view currency_id,
+                                           int error_id,
+                                           const std::string& error_msg,
+                                           std::optional<double> bank_use_amount,
+                                           std::optional<double> bank_fetch_amount,
+                                           int32_t time) {
+    platform::DzBankBalanceRsp rec;
+    rec.request_id = platform_request_id;
+    rec.account_id = account_id_;
+    rec.bank_id = std::string(bank_id);
+    rec.bank_account = std::string(bank_account);
+    rec.currency_id = std::string(currency_id);
+    rec.bank_use_amount = bank_use_amount;
+    rec.bank_fetch_amount = bank_fetch_amount;
+    rec.error_id = error_id;
+    rec.error_msg = error_msg;
+    rec.time = time;
+    if (!platform::write_ext_json(event_writer_, DZ_FRAME_TD_BANK_BALANCE_RSP, rec)) {
+        SPDLOG_ERROR("td bank balance rsp write failed | account={} request_id={} error_id={}",
+                     account_id_, platform_request_id, error_id);
+    }
+    SPDLOG_INFO("td bank balance rsp written | account={} request_id={} error_id={} time={}",
+                account_id_, platform_request_id, error_id, time);
+}
+
+void AccountSession::on_rsp_bank_balance(int ctp_request_id,
+                                         const std::optional<CThostFtdcReqQueryAccountField>& req,
+                                         const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    const auto it = bank_balance_pending_.find(ctp_request_id);
+    if (it == bank_balance_pending_.end()) {
+        // 未命中在途表（迟到 / 重复 / 非本会话）：不写 RSP、不通知、不改状态。
+        SPDLOG_WARN(
+            "td bank balance rsp ignored | reason=unmatched_in_flight account={} "
+            "ctp_request_id={}",
+            account_id_, ctp_request_id);
+        return;
+    }
+    if (it->second.generation != generation_) {
+        bank_balance_pending_.erase(it);
+        cancel_bank_balance_timer();
+        SPDLOG_WARN(
+            "td bank balance rsp ignored | reason=stale_generation account={} ctp_request_id={}",
+            account_id_, ctp_request_id);
+        return;
+    }
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 0;
+    if (error_id == 0) {
+        // 受理成功不是终态：保留在途项、不写帧，继续等 OnRtn 银行权威结果。
+        SPDLOG_INFO("td bank balance rsp accepted | account={} request_id={} ctp_request_id={}",
+                    account_id_, it->second.platform_request_id, ctp_request_id);
+        return;
+    }
+    PendingBankBalance pending = std::move(it->second);
+    bank_balance_pending_.erase(it);
+    cancel_bank_balance_timer();
+    // 柜台 ErrorMsg 可能回显本次请求的银行/期货密码：写入 RSP 前先脱敏。
+    std::string error_msg =
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
+    if (req) {
+        error_msg = redact_transfer_secrets(error_msg, req->BankPassWord, req->Password);
+    }
+    error_msg = redact_transfer_secrets(error_msg, pending.bank_password, pending.future_password);
+    if (bank_balance_result_is_duplicate(pending.platform_request_id, pending.bank_id,
+                                         pending.bank_account, error_id, std::nullopt, std::nullopt,
+                                         -1)) {
+        SPDLOG_INFO("td bank balance rsp duplicated | account={} request_id={} error_id={}",
+                    account_id_, pending.platform_request_id, error_id);
+        return;
+    }
+    SPDLOG_WARN(
+        "td bank balance rsp rejected | account={} request_id={} ctp_request_id={} error_id={}",
+        account_id_, pending.platform_request_id, ctp_request_id, error_id);
+    emit_bank_balance_rsp(pending.platform_request_id, pending.bank_id, pending.bank_account,
+                          pending.currency_id, error_id, error_msg, std::nullopt, std::nullopt, -1);
+}
+
+void AccountSession::on_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify) {
+    BankBalanceBusinessKey keys;
+    keys.bank_id = notify.BankID;
+    keys.bank_account = notify.BankAccount;
+    keys.currency_id = notify.CurrencyID;
+    keys.cust_type = cust_type_from_ctp(notify.CustType);
+    const int32_t echoed = static_cast<int32_t>(notify.RequestID);
+    int32_t platform_request_id = 0;
+    const int matched_ctp_id = resolve_bank_balance_pending(keys, echoed, &platform_request_id);
+    const int error_id = notify.ErrorID;
+    // 银行字段：优先命中在途项登记值，其次 CTP 回调结构体字段；无法关联时取回调字段。
+    std::string bank_id = notify.BankID;
+    std::string bank_account = notify.BankAccount;
+    std::string currency_id = notify.CurrencyID;
+    std::string error_msg;
+    if (error_id != 0) {
+        error_msg = dztrader::to_utf8_from_gbk(notify.ErrorMsg);
+        error_msg = redact_transfer_secrets(error_msg, notify.BankPassWord, notify.Password);
+    }
+    if (matched_ctp_id > 0) {
+        const auto& matched = bank_balance_pending_.at(matched_ctp_id);
+        bank_id = matched.bank_id;
+        bank_account = matched.bank_account;
+        currency_id = matched.currency_id;
+        if (error_id != 0) {
+            error_msg =
+                redact_transfer_secrets(error_msg, matched.bank_password, matched.future_password);
+        }
+    }
+    std::optional<double> bank_use_amount;
+    std::optional<double> bank_fetch_amount;
+    if (error_id == 0) {
+        bank_use_amount = notify.BankUseAmount;
+        bank_fetch_amount = notify.BankFetchAmount;
+    }
+    const int32_t time = parse_ctp_time(notify.TradeTime);
+    if (bank_balance_result_is_duplicate(platform_request_id, bank_id, bank_account, error_id,
+                                         bank_use_amount, bank_fetch_amount, time)) {
+        SPDLOG_INFO("td bank balance rtn duplicated | account={} request_id={} error_id={}",
+                    account_id_, platform_request_id, error_id);
+        return;
+    }
+    if (matched_ctp_id > 0) {
+        bank_balance_pending_.erase(matched_ctp_id);
+        cancel_bank_balance_timer();
+    }
+    SPDLOG_INFO("td bank balance rtn | account={} request_id={} error_id={} time={}", account_id_,
+                platform_request_id, error_id, time);
+    emit_bank_balance_rsp(platform_request_id, bank_id, bank_account, currency_id, error_id,
+                          error_msg, bank_use_amount, bank_fetch_amount, time);
+}
+
+void AccountSession::on_err_rtn_bank_balance(
+    const std::optional<CThostFtdcReqQueryAccountField>& req,
+    const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    BankBalanceBusinessKey keys;
+    keys.cust_type = -1;
+    int32_t echoed = 0;
+    if (req) {
+        keys.bank_id = req->BankID;
+        keys.bank_account = req->BankAccount;
+        keys.currency_id = req->CurrencyID;
+        keys.cust_type = cust_type_from_ctp(req->CustType);
+        echoed = static_cast<int32_t>(req->RequestID);
+    }
+    int32_t platform_request_id = 0;
+    const int matched_ctp_id = resolve_bank_balance_pending(keys, echoed, &platform_request_id);
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
+    std::string error_msg =
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
+    if (req) {
+        error_msg = redact_transfer_secrets(error_msg, req->BankPassWord, req->Password);
+    }
+    std::string bank_id;
+    std::string bank_account;
+    std::string currency_id;
+    if (req) {
+        bank_id = req->BankID;
+        bank_account = req->BankAccount;
+        currency_id = req->CurrencyID;
+    }
+    if (matched_ctp_id > 0) {
+        const auto& matched = bank_balance_pending_.at(matched_ctp_id);
+        error_msg =
+            redact_transfer_secrets(error_msg, matched.bank_password, matched.future_password);
+        bank_id = matched.bank_id;
+        bank_account = matched.bank_account;
+        currency_id = matched.currency_id;
+    }
+    if (bank_balance_result_is_duplicate(platform_request_id, bank_id, bank_account, error_id,
+                                         std::nullopt, std::nullopt, -1)) {
+        SPDLOG_INFO("td bank balance err rtn duplicated | account={} request_id={} error_id={}",
+                    account_id_, platform_request_id, error_id);
+        return;
+    }
+    if (matched_ctp_id > 0) {
+        bank_balance_pending_.erase(matched_ctp_id);
+        cancel_bank_balance_timer();
+    }
+    SPDLOG_WARN("td bank balance err rtn | account={} request_id={} error_id={}", account_id_,
+                platform_request_id, error_id);
+    emit_bank_balance_rsp(platform_request_id, bank_id, bank_account, currency_id, error_id,
+                          error_msg, std::nullopt, std::nullopt, -1);
+}
+
+void AccountSession::on_rsp_bank_balance(const OnRspQueryBankAccountMoneyByFutureField& f) {
+    try {
+        on_rsp_bank_balance(f.request_id, f.req_query_account, f.rsp_info);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rsp_bank_balance failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
+void AccountSession::on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureField& f) {
+    try {
+        if (!f.notify_query_account.has_value()) {
+            SPDLOG_WARN("td bank balance rtn ignored | reason=null_notify account={}", account_id_);
+            return;
+        }
+        on_rtn_bank_balance(*f.notify_query_account);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
+void AccountSession::on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f) {
+    try {
+        on_err_rtn_bank_balance(f.req_query_account, f.rsp_info);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_err_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
 // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
 
 std::string AccountSession::request_password_update(const platform::DzPasswordUpdateReq& req) {
@@ -5016,6 +5430,40 @@ void AccountSession::on_rsp_trading_account_password_update(
 // 按在途查询的 nRequestID 路由：结束该查询并走既有失败语义，避免悬挂到超时。
 void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
     try {
+        // #934: 银行余额查询在途错误收口（OnRspError 按 nRequestID 命中在途表）。
+        const auto bank_it = bank_balance_pending_.find(f.request_id);
+        if (bank_it != bank_balance_pending_.end()) {
+            PendingBankBalance pending = std::move(bank_it->second);
+            bank_balance_pending_.erase(bank_it);
+            cancel_bank_balance_timer();
+            if (pending.generation != generation_) {
+                SPDLOG_WARN(
+                    "td bank balance error ignored | reason=stale_generation account={} "
+                    "request_id={} ctp_request_id={}",
+                    account_id_, pending.platform_request_id, f.request_id);
+                return;
+            }
+            const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
+            const std::string error_msg = redact_transfer_secrets(
+                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string(),
+                pending.bank_password, pending.future_password);
+            if (bank_balance_result_is_duplicate(pending.platform_request_id, pending.bank_id,
+                                                 pending.bank_account, error_id, std::nullopt,
+                                                 std::nullopt, -1)) {
+                SPDLOG_INFO(
+                    "td bank balance error duplicated | account={} request_id={} error_id={}",
+                    account_id_, pending.platform_request_id, error_id);
+                return;
+            }
+            SPDLOG_WARN(
+                "td bank balance error response | account={} request_id={} ctp_request_id={} "
+                "error_id={}",
+                account_id_, pending.platform_request_id, f.request_id, error_id);
+            emit_bank_balance_rsp(pending.platform_request_id, pending.bank_id,
+                                  pending.bank_account, pending.currency_id, error_id, error_msg,
+                                  std::nullopt, std::nullopt, -1);
+            return;
+        }
         // #932: 出入金在途错误收口（OnRspError 按 nRequestID 命中在途表）。
         const auto transfer_it = transfer_pending_.find(f.request_id);
         if (transfer_it != transfer_pending_.end()) {

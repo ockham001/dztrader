@@ -25,10 +25,14 @@ Accepted
 |---|---|
 | `DZ_FRAME_TD_TRANSFER_REQ` / `_RSP` / `_RTN` | `libs/platform/include/dztrader/platform/td_account_ops.h` |
 | `DZ_FRAME_TD_PASSWORD_UPDATE_REQ` / `_RSP` | 同上 |
+| `DZ_FRAME_TD_BANK_BALANCE_REQ` / `_RSP` | 同上（#934 新增两帧） |
 | `DZ_FRAME_TD_RISK_REJECT` | `libs/platform/include/dztrader/platform/risk_reject.h` |
 
 - 类型命名由 `TdXxx` 改为 `DzXxx`（`DzTransferReq`/`DzTransferRsp`/`DzPasswordUpdateReq`/
   `DzPasswordUpdateRsp`/`DzRiskReject`），避免与 CTP 结构体同名混淆。
+- #934 银行余额查询的独立帧 `DZ_FRAME_TD_BANK_BALANCE_REQ` / `_RSP` 复用同一
+  `td_account_ops.h` 与同一 JSON ext 帧形态（`DzBankBalanceReq` / `DzBankBalanceRsp`），
+  不回退二进制结构体。
 - 五帧均为**无 `instance_id`** 的 `DzExtFrameHeader` ext 帧，写读用
   `platform::write_ext_json` + `nlohmann::json`，接收方按 payload `account_id` 过滤。
 - `struct.h` 中五个 `DZ_DECLARE_ALIGNED_STRUCT` 定义**删除**（含 `reserved` 补丁）；
