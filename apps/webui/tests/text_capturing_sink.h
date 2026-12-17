@@ -7,7 +7,7 @@
  *
  * 共享测试头：`td_transfer_controller_test` / `td_password_controller_test` /
  * `td_bank_balance_controller_test` 共用（`docs/unit-test-standard.md` §5.4 已登记）；单一实现
- * 避免两份捕获实现随 spdlog 形态漂移。
+ * 避免多份捕获实现随 spdlog 形态漂移。
  */
 
 #include <spdlog/details/log_msg.h>

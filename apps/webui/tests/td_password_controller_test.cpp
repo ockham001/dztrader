@@ -591,6 +591,7 @@ TEST_F(TdPasswordControllerTest, WriteFailureReturns503WithoutFrame) {
     expect_error(failed_resp, drogon::k503ServiceUnavailable, "shm write failed");
     EXPECT_EQ(failed_resp->getBody().find(kOldPassword), std::string::npos);
     EXPECT_EQ(failed_resp->getBody().find(kNewPassword), std::string::npos);
+    ASSERT_FALSE(log_sink_->lines.empty());
     for (const auto& line : log_sink_->lines) {
         EXPECT_EQ(line.find(kOldPassword), std::string::npos);
         EXPECT_EQ(line.find(kNewPassword), std::string::npos);

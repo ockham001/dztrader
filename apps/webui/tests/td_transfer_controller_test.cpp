@@ -614,6 +614,7 @@ TEST_F(TdTransferControllerTest, WriteFailureReturns503WithoutFrame) {
     expect_error(failed_resp, drogon::k503ServiceUnavailable, "shm write failed");
     EXPECT_EQ(failed_resp->getBody().find(kBankPassword), std::string::npos);
     EXPECT_EQ(failed_resp->getBody().find(kFuturePassword), std::string::npos);
+    ASSERT_FALSE(log_sink_->lines.empty());
     for (const auto& line : log_sink_->lines) {
         EXPECT_EQ(line.find(kBankPassword), std::string::npos);
         EXPECT_EQ(line.find(kFuturePassword), std::string::npos);

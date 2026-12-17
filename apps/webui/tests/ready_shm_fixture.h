@@ -131,8 +131,11 @@ struct ReadyShmFixture {
         const uint64_t write_pos = writer->write_position();
         const uint64_t page_id = write_pos / page_size;
         const uint64_t remaining = page_size - (write_pos % page_size);
-        const auto fill_size =
-            static_cast<uint32_t>(remaining - sizeof(DzFrameHeader) - sizeof(DzExtFrameHeader));
+        constexpr uint64_t kHeaderSize = sizeof(DzFrameHeader) + sizeof(DzExtFrameHeader);
+        if (remaining <= kHeaderSize) {
+            return std::nullopt;
+        }
+        const auto fill_size = static_cast<uint32_t>(remaining - kHeaderSize);
         std::vector<std::byte> fill(fill_size);
         if (!writer->write_ext_frame(DZ_FRAME_INVALID_FILL, fill.data(), fill_size)) {
             return std::nullopt;
