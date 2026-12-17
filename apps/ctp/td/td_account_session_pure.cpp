@@ -671,6 +671,48 @@ std::string transfer_reversed_message(const std::string& display_name,
                        transfer_direction_label(trade_code), amount);
 }
 
+std::string bank_transfer_initiated_message(const std::string& display_name,
+                                            std::string_view trade_code,
+                                            double amount) {
+    return std::format("交易账户 {} 银行发起{} {:.2f} 元成功", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
+std::string bank_transfer_initiated_failed_message(const std::string& display_name,
+                                                   std::string_view trade_code,
+                                                   double amount,
+                                                   const std::string& reason) {
+    return std::format("交易账户 {} 银行发起{} {:.2f} 元失败：{}", display_name,
+                       transfer_direction_label(trade_code), amount, reason);
+}
+
+std::string bank_transfer_initiated_reversed_message(const std::string& display_name,
+                                                     std::string_view trade_code,
+                                                     double amount) {
+    return std::format("交易账户 {} 银行发起{} {:.2f} 元已被冲正", display_name,
+                       transfer_direction_label(trade_code), amount);
+}
+
+std::string transfer_repeal_failed_message(const std::string& display_name,
+                                           std::string_view trade_code,
+                                           double amount,
+                                           const std::string& reason) {
+    return std::format("交易账户 {} {} {:.2f} 元冲正失败：{}", display_name,
+                       transfer_direction_label(trade_code), amount, reason);
+}
+
+std::string transfer_manual_repeal_failed_message(const std::string& display_name,
+                                                  std::string_view trade_code,
+                                                  std::optional<double> amount,
+                                                  const std::string& reason) {
+    if (amount.has_value()) {
+        return std::format("交易账户 {} {} {:.2f} 元手工冲正失败：{}", display_name,
+                           transfer_direction_label(trade_code), *amount, reason);
+    }
+    return std::format("交易账户 {} {} 手工冲正失败：{}", display_name,
+                       transfer_direction_label(trade_code), reason);
+}
+
 namespace {
 
 /// 失败原因脱敏的唯一实现（改密 / 出入金共用）：把 `msg` 中出现的两个 secret 原文子串

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <format>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1466,4 +1467,36 @@ TEST(TransferNotificationTest, MessagesMatchContractWording) {
               "交易账户 acc1 入金 10000.00 元已被冲正");
     EXPECT_EQ(transfer_reversed_message("acc1", "202002", 500.0),
               "交易账户 acc1 出金 500.00 元已被冲正");
+}
+
+TEST(TransferNotificationTest, BankInitiatedMessagesMatchContractWording) {
+    EXPECT_EQ(bank_transfer_initiated_message("acc1", "202001", 10000.0),
+              "交易账户 acc1 银行发起入金 10000.00 元成功");
+    EXPECT_EQ(bank_transfer_initiated_message("主账户", "202002", 1234.5),
+              "交易账户 主账户 银行发起出金 1234.50 元成功");
+    EXPECT_EQ(bank_transfer_initiated_failed_message("acc1", "202001", 10000.0, "bank rejected"),
+              "交易账户 acc1 银行发起入金 10000.00 元失败：bank rejected");
+    EXPECT_EQ(bank_transfer_initiated_failed_message("acc1", "202002", 0.5, "错误码 55"),
+              "交易账户 acc1 银行发起出金 0.50 元失败：错误码 55");
+    EXPECT_EQ(bank_transfer_initiated_reversed_message("acc1", "202001", 10000.0),
+              "交易账户 acc1 银行发起入金 10000.00 元已被冲正");
+    EXPECT_EQ(bank_transfer_initiated_reversed_message("主账户", "202002", 1234.5),
+              "交易账户 主账户 银行发起出金 1234.50 元已被冲正");
+}
+
+TEST(TransferNotificationTest, RepealAndManualRepealMessagesMatchContractWording) {
+    EXPECT_EQ(transfer_repeal_failed_message("acc1", "202001", 10000.0, "bank rejected"),
+              "交易账户 acc1 入金 10000.00 元冲正失败：bank rejected");
+    EXPECT_EQ(transfer_repeal_failed_message("主账户", "202002", 1234.5, "错误码 55"),
+              "交易账户 主账户 出金 1234.50 元冲正失败：错误码 55");
+    EXPECT_EQ(transfer_repeal_failed_message("acc1", "202003", 10.0, "other"),
+              "交易账户 acc1 转账 10.00 元冲正失败：other");
+    EXPECT_EQ(transfer_manual_repeal_failed_message("acc1", "202001", 500.0, "bank rejected"),
+              "交易账户 acc1 入金 500.00 元手工冲正失败：bank rejected");
+    EXPECT_EQ(transfer_manual_repeal_failed_message("主账户", "202002", 12.5, "错误码 1"),
+              "交易账户 主账户 出金 12.50 元手工冲正失败：错误码 1");
+    EXPECT_EQ(transfer_manual_repeal_failed_message("acc1", "202001", std::nullopt, "错误码 1"),
+              "交易账户 acc1 入金 手工冲正失败：错误码 1");
+    EXPECT_EQ(transfer_manual_repeal_failed_message("主账户", "202002", std::nullopt, "rejected"),
+              "交易账户 主账户 出金 手工冲正失败：rejected");
 }

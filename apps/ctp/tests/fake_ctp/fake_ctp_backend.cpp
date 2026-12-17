@@ -276,6 +276,92 @@ void FakeCtpBackend::inject_err_rtn_query_bank_balance_by_future(
     inject_callback(std::move(callback), delay);
 }
 
+void FakeCtpBackend::inject_rtn_from_bank_to_future_by_bank(CThostFtdcRspTransferField rsp_transfer,
+                                                            std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnFromBankToFutureByBank;
+    callback.rsp_transfer = rsp_transfer;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_from_future_to_bank_by_bank(CThostFtdcRspTransferField rsp_transfer,
+                                                            std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnFromFutureToBankByBank;
+    callback.rsp_transfer = rsp_transfer;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_bank_to_future_by_bank(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromBankToFutureByBank;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_future_to_bank_by_bank(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromFutureToBankByBank;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_bank_to_future_by_future(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromBankToFutureByFuture;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_future_to_bank_by_future(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromFutureToBankByFuture;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_bank_to_future_by_future_manual(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromBankToFutureByFutureManual;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_rtn_repeal_from_future_to_bank_by_future_manual(
+    CThostFtdcRspRepealField rsp_repeal, std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kRtnRepealFromFutureToBankByFutureManual;
+    callback.rsp_repeal = rsp_repeal;
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_err_rtn_repeal_bank_to_future_by_future_manual(
+    std::optional<CThostFtdcReqRepealField> req_repeal,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kErrRtnRepealBankToFutureByFutureManual;
+    callback.req_repeal = std::move(req_repeal);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
+void FakeCtpBackend::inject_err_rtn_repeal_future_to_bank_by_future_manual(
+    std::optional<CThostFtdcReqRepealField> req_repeal,
+    std::optional<CThostFtdcRspInfoField> rsp_info,
+    std::chrono::milliseconds delay) {
+    FakeCallback callback;
+    callback.kind = FakeCallbackKind::kErrRtnRepealFutureToBankByFutureManual;
+    callback.req_repeal = std::move(req_repeal);
+    callback.rsp_info = std::move(rsp_info);
+    inject_callback(std::move(callback), delay);
+}
+
 void FakeCtpBackend::set_clock(std::function<std::int64_t()> clock_ms) {
     auto guard = lock();
     clock_ = std::move(clock_ms);

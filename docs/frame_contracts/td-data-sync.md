@@ -136,18 +136,18 @@
 
 登录收尾完成后，资金快照不再只在登录时更新：交易接口在**账户级查询通道**上按需发起 `ReqQryTradingAccount`（无周期查询、无轮询）。
 
-- **触发**：账户 Ready 后，`OnRtnOrder`（任意状态，含外部终端单）、`OnRtnTrade`、出入金 `OnRsp`/`OnRtnFromBankToFutureByFuture` 变化置脏；UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样置脏；同一间隔窗口内多事件合并为一笔查询。
+- **触发**：账户 Ready 后，`OnRtnOrder`（任意状态，含外部终端单）、`OnRtnTrade`、出入金 `OnRsp`/`OnRtnFromBankToFutureByFuture` 变化置脏；银行发起 / 冲正回调（10 回调，#936，ADR 0088 决策 4）同样置脏（仅 Ready 有效，重复事件丢弃不置脏）；UI 手动刷新帧 `DZ_FRAME_TD_REFRESH_REQ`（契约 td-refresh）同样置脏；同一间隔窗口内多事件合并为一笔查询。
 - **通道**：与登录链共用同一闸门——同一时刻至多 1 笔 `ReqQry*` 在途、任意两笔发送间隔 ≥ `qry_min_interval_ms`（默认值见契约 td-config）；发送之后到达的事件在本次响应收口后再补查一次（不丢）；登录重放 / `LoadingInstruments` 缓冲期回报不置脏；断线 / 离开 Ready 时清空待查与在途（迟到响应按 generation + `nRequestID` 丢弃）。
 - **写入**：仍走 `on_rsp_qry_trading_account` 唯一写入点——持仓基准就绪后才写；运行期成功响应为**当日行 upsert + 新 `seq` + 推 `TRADING_ACCOUNT` 帧**，锚点日不前进。
 - **失败**：`-1/-2/-3`、`OnRspError`、业务 `ErrorID != 0`、查询超时（10s）→ 有界退避（≤3 次）；耗尽后丢弃本次待查（下一事件 / 手动刷新可再试），**不改变账户状态**；WARN + 每账户 5 分钟限频 ERROR 通知（`popup=false`）。登录窗口内失败语义不变（持仓失败 = 登录失败；资金失败降级收尾）。
 
 ### 4.2 运行期转账流水查询（#933，ADR 0088 决策 3）
 
-> **实现状态**：本票（#933）落地 `transfer_serials` 表与运行期 `ReqQryTransferSerial` 查询通道（REST 出口见契约 rest §2.9.20）；完整历史视图已由 #935 交付（交易数据页转账流水 tab 与历史 days / accounts 并集；契约 rest §2.9.20，days / accounts 历史口径见 rest §2.9.16）；银行发起 / 冲正回调接入同一置脏入口（由 #936 交付中）。
+> **实现状态**：本票（#933）落地 `transfer_serials` 表与运行期 `ReqQryTransferSerial` 查询通道（REST 出口见契约 rest §2.9.20）；完整历史视图已由 #935 交付（交易数据页转账流水 tab 与历史 days / accounts 并集；契约 rest §2.9.20，days / accounts 历史口径见 rest §2.9.16）；银行发起 / 冲正回调（10 回调）已由 #936 接入同一置脏入口（ADR 0088 决策 4）。
 
 转账流水在**账户级查询通道**上以独立的 `TransferSerial` 查询种类按需查询（**无周期查询、无轮询**）；与四类交易记录不同，它**不参与账户级共享 `seq`**（无 `seq` 列、不推帧、不进登录日装载、不参与 `MAX(seq)` 水位）。
 
-- **触发**：账户进入 **Ready** 时置脏一次（生产路径为 `Phase::kReady` 翻转 Ready 之后直接置脏；**不加入登录状态机 / 登录收尾链，不新增登录进度或失败态**）；运行期本端出入金结果被本会话接受时合并置脏——`OnRsp*`（成功路径与经失败通路的结果）、`OnRtn*`（接受且未去重）、`OnErrRtn*`、命中在途转账请求的 `OnRspError`；去重 / 迟到 / 不匹配事件不置脏。银行发起 / 冲正回调（10 回调）接入同一置脏入口（由 #936 交付中）。同一间隔窗口内多事件合并为一笔查询。
+- **触发**：账户进入 **Ready** 时置脏一次（生产路径为 `Phase::kReady` 翻转 Ready 之后直接置脏；**不加入登录状态机 / 登录收尾链，不新增登录进度或失败态**）；运行期本端出入金结果被本会话接受时合并置脏——`OnRsp*`（成功路径与经失败通路的结果）、`OnRtn*`（接受且未去重）、`OnErrRtn*`、命中在途转账请求的 `OnRspError`；去重 / 迟到 / 不匹配事件不置脏。银行发起 / 冲正回调（10 回调）已由 #936 接入同一置脏入口（ADR 0088 决策 4）：置脏仅账户 Ready 有效；10 回调中重复事件按业务键去重后只记日志丢弃，**不置脏、不通知**；回调事件**不直接写 `transfer_serials` 行**，流水以 `ReqQryTransferSerial` 查询结果为唯一口径（冲正不当作新的入金 / 出金，流水状态随查询结果 `AvailabilityFlag` 更新）。若银行发起 / 冲正实际不进入流水查询，当前行为只体现在资金刷新与消息中心通知，真机验证归 #930 的 `⏳` 项。同一间隔窗口内多事件合并为一笔查询。
 - **通道**：`QueryKind` 的 `TransferSerial` 排在资金刷新之后；与资金刷新**共用**账户级查询通道的「同一时刻至多 1 笔在途 + 任意两笔发送间隔 ≥ `qry_min_interval_ms`」（§4.1），并使用独立的 `request_id` 与超时定时器。请求字段仅带账户身份（`BrokerID` / `AccountID`，`BankID` / `CurrencyID` 为空），**无日期过滤**（柜台可能返回全量，按业务键 upsert）。断线 / 离开 Ready 时随既有查询通道一并清理（取消超时、清在途）。
 - **写入**：`OnRspQryTransferSerial` 按 generation + `request_id` 匹配（迟到 / 重复丢弃）。业务 `ErrorID != 0` 走失败处理（不写行）；有数据行时逐行构造记录并入队 `PersistTask::Kind::TransferSerial`（每行一条，**分片逐行 upsert** 到 `transfer_serials`；同业务键 `status` 随柜台 `AvailabilityFlag` 覆盖为最新态）；`date` 取 `TradingDay`（无效回退 `TradeDate`，两者都无效跳过该行并 WARN），非有限金额跳过该行并 WARN——跳过行不使查询失败；`is_last` 收口，空结果（`pTransferSerial == nullptr && bIsLast`）同样视为**成功**。该表无 `seq`、不推帧、不进登录日装载、不参与 `MAX(seq)` 水位；公共列映射与 `ext` 键清单见契约 rest §2.9.20。
 - **失败**：发送失败 / 业务 `ErrorID != 0` / `OnRspError` / 查询超时（10s）→ 复用查询通道有界退避（≤3 次）；耗尽后丢弃本次待查（**下一事件会再次触发**，仍无周期轮询），记 WARN + 每账户 5 分钟限频一条 `popup=false` 的 ERROR 通知（「转账流水查询失败：柜台查询连续失败，本轮查询暂停；下一笔出入金事件会再次触发，持续失败请检查柜台连接。」）；**不改变账户状态 / 就绪**，不影响登录。失败 / 超时不写行。

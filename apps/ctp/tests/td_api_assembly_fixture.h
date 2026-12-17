@@ -560,6 +560,107 @@ inline void deliver_fake_callback_to_spi(CThostFtdcTraderSpi& spi, const FakeCal
             spi.OnErrRtnQueryBankBalanceByFuture(ptr, rsp_info_ptr);
             return;
         }
+        // #936 银行发起 / 冲正 10 回调（optional 缺失按 nullptr 传）
+        case FakeCallbackKind::kRtnFromBankToFutureByBank: {
+            CThostFtdcRspTransferField field{};
+            CThostFtdcRspTransferField* ptr = nullptr;
+            if (callback.rsp_transfer.has_value()) {
+                field = *callback.rsp_transfer;
+                ptr = &field;
+            }
+            spi.OnRtnFromBankToFutureByBank(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnFromFutureToBankByBank: {
+            CThostFtdcRspTransferField field{};
+            CThostFtdcRspTransferField* ptr = nullptr;
+            if (callback.rsp_transfer.has_value()) {
+                field = *callback.rsp_transfer;
+                ptr = &field;
+            }
+            spi.OnRtnFromFutureToBankByBank(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromBankToFutureByBank: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromBankToFutureByBank(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromFutureToBankByBank: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromFutureToBankByBank(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromBankToFutureByFuture: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromBankToFutureByFuture(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromFutureToBankByFuture: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromFutureToBankByFuture(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromBankToFutureByFutureManual: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromBankToFutureByFutureManual(ptr);
+            return;
+        }
+        case FakeCallbackKind::kRtnRepealFromFutureToBankByFutureManual: {
+            CThostFtdcRspRepealField field{};
+            CThostFtdcRspRepealField* ptr = nullptr;
+            if (callback.rsp_repeal.has_value()) {
+                field = *callback.rsp_repeal;
+                ptr = &field;
+            }
+            spi.OnRtnRepealFromFutureToBankByFutureManual(ptr);
+            return;
+        }
+        case FakeCallbackKind::kErrRtnRepealBankToFutureByFutureManual: {
+            CThostFtdcReqRepealField field{};
+            CThostFtdcReqRepealField* ptr = nullptr;
+            if (callback.req_repeal.has_value()) {
+                field = *callback.req_repeal;
+                ptr = &field;
+            }
+            spi.OnErrRtnRepealBankToFutureByFutureManual(ptr, rsp_info_ptr);
+            return;
+        }
+        case FakeCallbackKind::kErrRtnRepealFutureToBankByFutureManual: {
+            CThostFtdcReqRepealField field{};
+            CThostFtdcReqRepealField* ptr = nullptr;
+            if (callback.req_repeal.has_value()) {
+                field = *callback.req_repeal;
+                ptr = &field;
+            }
+            spi.OnErrRtnRepealFutureToBankByFutureManual(ptr, rsp_info_ptr);
+            return;
+        }
     }
 }
 

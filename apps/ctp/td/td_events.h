@@ -266,6 +266,77 @@ struct OnErrRtnQueryBankBalanceByFutureField {
     std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
 };
 
+// ============================================================================
+// 银行发起 / 冲正回调 (#936, 无本地请求, 只作外部资金变化事件源)
+// ============================================================================
+//
+// 10 个回调只触发资金刷新置脏/转账流水重查置脏/消息中心通知, 不写转账流水行、
+// 不写任何 SHM 帧、不当作本端请求的 RSP/RTN。银行账户管理 3 个回调
+// (OnRtnOpenAccountByBank / OnRtnCancelAccountByBank / OnRtnChangeAccountByBank)
+// 明确不接入。
+
+/// OnRtnFromBankToFutureByBank 回调数据（银行发起入金通知，#936）
+struct OnRtnFromBankToFutureByBankField {
+    CThostFtdcRspTransferField rsp_transfer{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnFromFutureToBankByBank 回调数据（银行发起出金通知，#936）
+struct OnRtnFromFutureToBankByBankField {
+    CThostFtdcRspTransferField rsp_transfer{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromBankToFutureByBank 回调数据（银行发起入金冲正结果，#936）
+struct OnRtnRepealFromBankToFutureByBankField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromFutureToBankByBank 回调数据（银行发起出金冲正结果，#936）
+struct OnRtnRepealFromFutureToBankByBankField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromBankToFutureByFuture 回调数据（期货发起入金冲正结果，#936）
+struct OnRtnRepealFromBankToFutureByFutureField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromFutureToBankByFuture 回调数据（期货发起出金冲正结果，#936）
+struct OnRtnRepealFromFutureToBankByFutureField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromBankToFutureByFutureManual 回调数据（手工冲正入金结果，#936）
+struct OnRtnRepealFromBankToFutureByFutureManualField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnRtnRepealFromFutureToBankByFutureManual 回调数据（手工冲正出金结果，#936）
+struct OnRtnRepealFromFutureToBankByFutureManualField {
+    CThostFtdcRspRepealField rsp_repeal{};
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnErrRtnRepealBankToFutureByFutureManual 回调数据（手工冲正入金错误回报，#936）
+struct OnErrRtnRepealBankToFutureByFutureManualField {
+    std::optional<CThostFtdcReqRepealField> req_repeal;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
+/// OnErrRtnRepealFutureToBankByFutureManual 回调数据（手工冲正出金错误回报，#936）
+struct OnErrRtnRepealFutureToBankByFutureManualField {
+    std::optional<CThostFtdcReqRepealField> req_repeal;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾)
+};
+
 /// OnRspUserPasswordUpdate 回调数据 (修改登录密码响应)
 struct OnRspUserPasswordUpdateField {
     std::optional<CThostFtdcUserPasswordUpdateField> password_update;
@@ -381,6 +452,40 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnErrRtnQueryBankBalanceByFuture:
             delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnFromBankToFutureByBank:
+            delete static_cast<OnRtnFromBankToFutureByBankField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnFromFutureToBankByBank:
+            delete static_cast<OnRtnFromFutureToBankByBankField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromBankToFutureByBank:
+            delete static_cast<OnRtnRepealFromBankToFutureByBankField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromFutureToBankByBank:
+            delete static_cast<OnRtnRepealFromFutureToBankByBankField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromBankToFutureByFuture:
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromFutureToBankByFuture:
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromBankToFutureByFutureManual:
+            delete static_cast<OnRtnRepealFromBankToFutureByFutureManualField*>(
+                event.data);  // NOLINT
+            break;
+        case EventType::OnRtnRepealFromFutureToBankByFutureManual:
+            delete static_cast<OnRtnRepealFromFutureToBankByFutureManualField*>(
+                event.data);  // NOLINT
+            break;
+        case EventType::OnErrRtnRepealBankToFutureByFutureManual:
+            delete static_cast<OnErrRtnRepealBankToFutureByFutureManualField*>(
+                event.data);  // NOLINT
+            break;
+        case EventType::OnErrRtnRepealFutureToBankByFutureManual:
+            delete static_cast<OnErrRtnRepealFutureToBankByFutureManualField*>(
+                event.data);  // NOLINT
             break;
         case EventType::OnRspUserPasswordUpdate:
             delete static_cast<OnRspUserPasswordUpdateField*>(event.data);  // NOLINT

@@ -109,6 +109,73 @@ FakeTransferSerialSeed serial_seed(int plate_serial,
     return seed;
 }
 
+/// #936 银行发起转账回调字段（流水号/日期/时间由 plate_serial 派生，事件键稳定可区分）。
+CThostFtdcRspTransferField bank_transfer_event_field(int plate_serial,
+                                                     const char* trade_code,
+                                                     double amount,
+                                                     char transfer_status = THOST_FTDC_TRFS_Normal,
+                                                     const char* trade_time = "10:10:00") {
+    CThostFtdcRspTransferField f{};
+    const std::string serial = std::to_string(plate_serial);
+    std::strcpy(f.TradeCode, trade_code);
+    std::strcpy(f.TradeDate, "20261009");
+    std::strcpy(f.TradeTime, trade_time);
+    std::strcpy(f.BankSerial, ("BS" + serial).c_str());
+    f.PlateSerial = plate_serial;
+    f.FutureSerial = plate_serial + 100;
+    f.TradeAmount = amount;
+    f.TransferStatus = transfer_status;
+    f.ErrorID = 0;
+    return f;
+}
+
+/// #936 冲正结果回调字段（被冲正/冲正流水号由 plate_repeal_serial 派生）。
+CThostFtdcRspRepealField bank_repeal_event_field(int plate_repeal_serial,
+                                                 const char* trade_code,
+                                                 double amount,
+                                                 int error_id = 0,
+                                                 const char* trade_time = "10:20:00") {
+    CThostFtdcRspRepealField f{};
+    const std::string serial = std::to_string(plate_repeal_serial);
+    std::strcpy(f.TradeCode, trade_code);
+    std::strcpy(f.TradeDate, "20261009");
+    std::strcpy(f.TradeTime, trade_time);
+    std::strcpy(f.BankRepealSerial, ("BR" + serial).c_str());
+    std::strcpy(f.BankSerial, ("BS" + serial).c_str());
+    f.PlateRepealSerial = plate_repeal_serial;
+    f.FutureRepealSerial = plate_repeal_serial + 100;
+    f.PlateSerial = plate_repeal_serial + 200;
+    f.FutureSerial = plate_repeal_serial + 300;
+    f.RepealTimeInterval = 10;
+    f.RepealedTimes = 1;
+    f.TradeAmount = amount;
+    f.TransferStatus = THOST_FTDC_TRFS_Normal;
+    f.ErrorID = error_id;
+    return f;
+}
+
+/// #936 手工冲正错误回报回显请求字段。
+CThostFtdcReqRepealField bank_manual_repeal_req_field(int plate_repeal_serial,
+                                                      const char* trade_code,
+                                                      double amount) {
+    CThostFtdcReqRepealField f{};
+    const std::string serial = std::to_string(plate_repeal_serial);
+    std::strcpy(f.TradeCode, trade_code);
+    std::strcpy(f.TradeDate, "20261009");
+    std::strcpy(f.TradeTime, "10:30:00");
+    std::strcpy(f.BankRepealSerial, ("BR" + serial).c_str());
+    std::strcpy(f.BankSerial, ("BS" + serial).c_str());
+    f.PlateRepealSerial = plate_repeal_serial;
+    f.FutureRepealSerial = plate_repeal_serial + 100;
+    f.PlateSerial = plate_repeal_serial + 200;
+    f.FutureSerial = plate_repeal_serial + 300;
+    f.RepealTimeInterval = 10;
+    f.RepealedTimes = 1;
+    f.TradeAmount = amount;
+    f.TransferStatus = THOST_FTDC_TRFS_Normal;
+    return f;
+}
+
 /// CTP 错误响应结构（ASCII 正文：CTP ErrorMsg 按 GBK 解码，非 ASCII 字面量会让期望值
 /// 依赖平台字节；编码转换本身由 libs/core 的 encoding_test 覆盖）。
 CThostFtdcRspInfoField rsp_error_info(int error_id, const char* message) {
@@ -1706,6 +1773,166 @@ TEST_F(TdQueryChannelTest, TransferSerialInvalidRowsAreSkippedWhileQuerySucceeds
     session_->pump_query_lane();
     EXPECT_EQ(backend().transfer_serial_query_requests.size(), 1u);
     EXPECT_TRUE(timer_queue_.empty());
+}
+
+// ============================================================================
+// 7. 银行发起/冲正 10 回调事件源（#936）
+// ============================================================================
+
+TEST_F(TdQueryChannelTest, BankEventsCoalesceFundRefreshAndTransferRequery) {
+    backend().transfer_serials = {serial_seed(31, "202001", "BS31", 131, 1000.0, "09:30:00", '1')};
+    login_to_ready_production();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    ASSERT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|31|BS31|131'"),
+              "valid");
+    const std::size_t notify_baseline = notifications_.size();
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    const std::size_t serial_before = backend().transfer_serial_query_requests.size();
+    ASSERT_EQ(serial_before, 1u);
+
+    // 同一窗口 4 类事件：银行发起两方向 + 冲正结果 + 手工冲正错误。
+    backend().inject_rtn_from_bank_to_future_by_bank(
+        bank_transfer_event_field(41, "202001", 1000.0), milliseconds(0));
+    backend().inject_rtn_from_future_to_bank_by_bank(
+        bank_transfer_event_field(42, "202002", 200.0, THOST_FTDC_TRFS_Normal, "10:10:01"),
+        milliseconds(0));
+    backend().inject_rtn_repeal_from_bank_to_future_by_bank(
+        bank_repeal_event_field(51, "202001", 50.0), milliseconds(0));
+    backend().inject_err_rtn_repeal_future_to_bank_by_future_manual(
+        bank_manual_repeal_req_field(61, "202002", 60.0), rsp_error_info(33, "manual rejected"),
+        milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(notifications_.size(), notify_baseline + 4u);
+    EXPECT_EQ(notifications_[notify_baseline].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[notify_baseline].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
+    EXPECT_EQ(notifications_[notify_baseline + 1u].level, DZ_NOTIFY_INFO);
+    EXPECT_EQ(notifications_[notify_baseline + 1u].message,
+              "交易账户 acc1 银行发起出金 200.00 元成功");
+    EXPECT_EQ(notifications_[notify_baseline + 2u].level, DZ_NOTIFY_WARN);
+    EXPECT_EQ(notifications_[notify_baseline + 2u].message, "交易账户 acc1 入金 50.00 元已被冲正");
+    EXPECT_EQ(notifications_[notify_baseline + 3u].level, DZ_NOTIFY_ERROR);
+    EXPECT_EQ(notifications_[notify_baseline + 3u].message,
+              "交易账户 acc1 出金 60.00 元手工冲正失败：manual rejected");
+    for (std::size_t i = notify_baseline; i < notifications_.size(); ++i) {
+        EXPECT_FALSE(notifications_[i].popup);
+    }
+    // 事件只置脏，不内联发查询；同一窗口多事件合并。
+    EXPECT_EQ(backend().trading_account_query_requests.size(), account_before);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_before);
+
+    // 枚举序 0：先发资金刷新；资金响应收口前不发转账流水重查。
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_before);
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());  // 资金刷新响应收口
+    ASSERT_FALSE(timer_queue_.empty());
+    // 修改后端种子：重查落库必须来自查询结果（而非回调/旧数据直写）。
+    backend().transfer_serials[0].trade_amount = 1500.0;
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), serial_before + 1u)
+        << "all events in one window must coalesce into a single transfer serial re-query";
+    ASSERT_EQ(backend().pending_callback_count(), 1u);
+    ASSERT_TRUE(pump_one());  // 转账流水响应收口
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_DOUBLE_EQ(scalar_double("SELECT amount FROM transfer_serials"
+                                   " WHERE serial_key='202001|31|BS31|131'"),
+                     1500.0);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|31|BS31|131'"),
+              "valid");
+
+    // 重复同一事件：去重丢弃 → 0 通知、0 额外查询。
+    const std::size_t notify_after_events = notifications_.size();
+    const std::size_t account_after = backend().trading_account_query_requests.size();
+    const std::size_t serial_after = backend().transfer_serial_query_requests.size();
+    backend().inject_rtn_from_bank_to_future_by_bank(
+        bank_transfer_event_field(41, "202001", 1000.0), milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    EXPECT_EQ(notifications_.size(), notify_after_events);
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_EQ(backend().trading_account_query_requests.size(), account_after);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_after);
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, BankRepealEventDoesNotWriteLedgerAndStatusFollowsAvailabilityFlag) {
+    backend().transfer_serials = {serial_seed(11, "202001", "BS11", 101, 1000.0, "09:30:00", '1')};
+    login_to_ready_production();
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), 1u);
+    ASSERT_TRUE(pump_one());
+    flush_persist();
+    ASSERT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    ASSERT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "valid");
+    const std::size_t notify_before = notifications_.size();
+    const std::size_t account_before = backend().trading_account_query_requests.size();
+    const std::size_t serial_before = backend().transfer_serial_query_requests.size();
+
+    backend().inject_rtn_repeal_from_bank_to_future_by_bank(
+        bank_repeal_event_field(11, "202001", 1000.0), milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    // 回调只通知 + 置脏：不直接改写流水表，也不内联发查询。
+    ASSERT_EQ(notifications_.size(), notify_before + 1u);
+    EXPECT_EQ(notifications_[notify_before].level, DZ_NOTIFY_WARN);
+    EXPECT_FALSE(notifications_[notify_before].popup);
+    EXPECT_EQ(notifications_[notify_before].message, "交易账户 acc1 入金 1000.00 元已被冲正");
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1);
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "valid")
+        << "repeal callback must not directly rewrite ledger status";
+    EXPECT_EQ(backend().trading_account_query_requests.size(), account_before);
+    EXPECT_EQ(backend().transfer_serial_query_requests.size(), serial_before);
+
+    // AvailabilityFlag 变 '2'：完成置脏重查窗口后状态随查询结果更新（upsert 不新增行）。
+    backend().transfer_serials[0].availability_flag = '2';
+    timer_queue_.tick();
+    ASSERT_EQ(backend().trading_account_query_requests.size(), account_before + 1u);
+    ASSERT_TRUE(pump_one());  // 资金刷新响应收口
+    ASSERT_FALSE(timer_queue_.empty());
+    timer_queue_.tick();
+    ASSERT_EQ(backend().transfer_serial_query_requests.size(), serial_before + 1u);
+    ASSERT_TRUE(pump_one());  // 转账流水响应收口
+    flush_persist();
+    EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM transfer_serials"), 1)
+        << "re-query must upsert, not append";
+    EXPECT_EQ(scalar_text("SELECT status FROM transfer_serials"
+                          " WHERE serial_key='202001|11|BS11|101'"),
+              "reversed");
+    EXPECT_EQ(session_->state(), TdState::Ready);
+}
+
+TEST_F(TdQueryChannelTest, BankEventsBeforeReadyNotifyButDoNotMarkDirty) {
+    session_->advance_login_chain_for_test(TdState::Connected);
+    ASSERT_EQ(session_->state(), TdState::Connected);
+    const std::size_t notify_before = notifications_.size();
+    backend().inject_rtn_from_bank_to_future_by_bank(
+        bank_transfer_event_field(71, "202001", 1000.0), milliseconds(0));
+    ASSERT_TRUE(pump_one());
+    ASSERT_EQ(notifications_.size(), notify_before + 1u);
+    EXPECT_EQ(notifications_[notify_before].level, DZ_NOTIFY_INFO);
+    EXPECT_FALSE(notifications_[notify_before].popup);
+    EXPECT_EQ(notifications_[notify_before].message, "交易账户 acc1 银行发起入金 1000.00 元成功");
+    timer_queue_.tick();
+    session_->pump_query_lane();
+    EXPECT_TRUE(backend().trading_account_query_requests.empty());
+    EXPECT_TRUE(backend().transfer_serial_query_requests.empty());
+    EXPECT_TRUE(timer_queue_.empty());
+    EXPECT_EQ(session_->state(), TdState::Connected);
 }
 
 }  // namespace

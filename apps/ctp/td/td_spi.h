@@ -137,6 +137,20 @@ public:
     void OnErrRtnQueryBankBalanceByFuture(CThostFtdcReqQueryAccountField* pReqQueryAccount,
                                           CThostFtdcRspInfoField* pRspInfo) override;
 
+    // === 银行发起 / 冲正回调（#936，只作外部资金变化事件源） ===
+    void OnRtnFromBankToFutureByBank(CThostFtdcRspTransferField* pRspTransfer) override;
+    void OnRtnFromFutureToBankByBank(CThostFtdcRspTransferField* pRspTransfer) override;
+    void OnRtnRepealFromBankToFutureByBank(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnRtnRepealFromFutureToBankByBank(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnRtnRepealFromBankToFutureByFuture(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnRtnRepealFromFutureToBankByFuture(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnRtnRepealFromBankToFutureByFutureManual(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnRtnRepealFromFutureToBankByFutureManual(CThostFtdcRspRepealField* pRspRepeal) override;
+    void OnErrRtnRepealBankToFutureByFutureManual(CThostFtdcReqRepealField* pReqRepeal,
+                                                  CThostFtdcRspInfoField* pRspInfo) override;
+    void OnErrRtnRepealFutureToBankByFutureManual(CThostFtdcReqRepealField* pReqRepeal,
+                                                  CThostFtdcRspInfoField* pRspInfo) override;
+
 private:
     std::string account_id_;
     MpmcQueuePtr event_queue_;

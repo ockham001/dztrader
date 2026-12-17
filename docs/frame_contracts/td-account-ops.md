@@ -11,7 +11,7 @@
 **实现状态**：
 
 - **改密两帧已接线**（#931）：`PASSWORD_UPDATE_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/password` 写入（rest §2.9.18），td 消费并调用 CTP `ReqUserPasswordUpdate` / `ReqTradingAccountPasswordUpdate`；`PASSWORD_UPDATE_RSP` 由 td 写出、dzweb 转发 WS `td_password_update_rsp`（webui-ws §2.2）。登录密码成功同步配置的语义见契约 td-config §2.5；密码永不出现在 WS/通知/日志/REST 响应。
-- **出入金三帧已接线**（#932）：`TRANSFER_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/transfer` 写入（rest §2.9.19），td 消费并调用 CTP `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`；两方向 `OnRsp*`/`OnRtn*`/`OnErrRtn*` 全部接线；RSP 仅作即时失败/拒绝通道、RTN 为银行最终结果；结果均带 `request_id`；`TRANSFER_RSP`/`TRANSFER_RTN` 由 dzweb 转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2）。转账流水落库 / 运行期查询与历史视图已由 #933 / #935 交付（契约 td-data-sync §4.2、rest §2.9.20）；银行发起 / 冲正回调事件（10 回调）由 #936 交付中。
+- **出入金三帧已接线**（#932）：`TRANSFER_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/transfer` 写入（rest §2.9.19），td 消费并调用 CTP `ReqFromBankToFutureByFuture` / `ReqFromFutureToBankByFuture`；两方向 `OnRsp*`/`OnRtn*`/`OnErrRtn*` 全部接线；RSP 仅作即时失败/拒绝通道、RTN 为银行最终结果；结果均带 `request_id`；`TRANSFER_RSP`/`TRANSFER_RTN` 由 dzweb 转发 WS `td_transfer_rsp` / `td_transfer_rtn`（webui-ws §2.2）。转账流水落库 / 运行期查询与历史视图已由 #933 / #935 交付（契约 td-data-sync §4.2、rest §2.9.20）；银行发起 / 冲正回调事件（10 回调）已由 #936 交付（见「银行发起与冲正回调（#936 / ADR 0088 决策 4）」）。
 - **银行余额查询两帧已接线**（#934）：`BANK_BALANCE_REQ` 由 dzweb `POST /api/td/accounts/{account_id}/bank-balance` 写入（rest §2.9.21），td 消费并调用 CTP `ReqQueryBankAccountMoneyByFuture`（属 `ReqQuery*`，不进入 `ReqQry*` 查询通道 / QueryLane、不占资金刷新槽位）；接通 `OnRspQueryBankAccountMoneyByFuture` / `OnRtnQueryBankBalanceByFuture` / `OnErrRtnQueryBankBalanceByFuture`（+ 命中在途的 `OnRspError`）；单次定音（成功来自 OnRtn 的银行可用/可取金额）；`BANK_BALANCE_RSP` 由 td 写出、dzweb 转发 WS `td_bank_balance_rsp`（webui-ws §2.2）。结果不落库、不进消息中心、不触发资金刷新；前端入口在出入金弹窗入金/出金表单内；密码不出现在 WS/通知/日志/REST 响应。
 
 ---
@@ -283,3 +283,29 @@
 
 - `bank_password`/`future_password`/`old_password`/`new_password` 在事件通道 SHM 内明文传输（与本地 IPC 现状一致）；各进程禁止将 payload 原文落日志，禁止 WS/REST 回显；td 日志只记 `account_id`/`trade_code`/`request_id`/`amount`/`error_id`/`ret` 等非敏感字段，禁止打印整 payload。银行余额查询的两密码同样禁止落日志/WS/REST/通知/存储（前端只存非敏感银行字段）；td 写 RSP 前把 CTP `ErrorMsg` 中出现的本次两密码脱敏为 `******`；`BankBalanceRsp` 无任何密码字段
 - RSP/RTN 不含任何密码字段；错误响应体与 `NOTIFY_UI` 通知正文不得回显密码：td 在写 RSP/RTN/通知前把 CTP `ErrorMsg` 中出现的本次 `bank_password`/`future_password` 脱敏为 `******`（消费的密码只用于脱敏、不落日志；`OnRsp*`/`OnRtn*`/`OnErrRtn*`/`OnRspError` 均覆盖）；td 只在内存中保留改密过程中的新密码用于成功后写回配置，日志只记 `account_id`/`password_type`/`request_id`/`error_id` 等非敏感字段；前端密码输入框不回显、不写 localStorage/日志
+
+---
+
+## 银行发起与冲正回调（#936 / ADR 0088 决策 4）
+
+> **实现状态**：已由 #936 交付。10 个无本地请求的 CTP 回调作为外部资金变化事件源全量接入；不新增帧，不改本契约既有七帧语义。
+
+- **接入清单（`EventType` 131–140 追加编号；SPI 接线 → 事件队列 → td 会话收口）**：
+  - 2 个银行发起转账：`OnRtnFromBankToFutureByBank`（131）、`OnRtnFromFutureToBankByBank`（132）；
+  - 6 个冲正结果：`OnRtnRepealFromBankToFutureByBank`（133）、`OnRtnRepealFromFutureToBankByBank`（134）、`OnRtnRepealFromBankToFutureByFuture`（135）、`OnRtnRepealFromFutureToBankByFuture`（136）、`OnRtnRepealFromBankToFutureByFutureManual`（137）、`OnRtnRepealFromFutureToBankByFutureManual`（138）；
+  - 2 个手工冲正错误：`OnErrRtnRepealBankToFutureByFutureManual`（139）、`OnErrRtnRepealFutureToBankByFutureManual`（140）。
+  - 事件字段：银行发起两方向带 `CThostFtdcRspTransferField`，6 个冲正结果带 `CThostFtdcRspRepealField`，2 个手工冲正错误带可空 `CThostFtdcReqRepealField` 与可空 `CThostFtdcRspInfoField`，均带 `account_id`。
+- **空指针安全**：8 个 `OnRtn*` 回调（银行发起 2 + 冲正结果 6）的字段指针为空时只记日志丢弃、不入队；2 个 `OnErrRtn*` 允许 `std::optional<CThostFtdcReqRepealField> req_repeal` / `rsp_info` 为空仍入队并按可得信息处理（`rsp_info` 缺失或 `ErrorID == 0` 时按 `error_id=1` 兜底）。
+- **每个事件只做三件事**：① 账户处于 **Ready** 时置脏资金刷新（仅 Ready 有效；资金刷新入口见《帧契约：TD 数据同步》§4.1）；② 置脏转账流水查询（合并重查，见《帧契约：TD 数据同步》§4.2）；③ 向消息中心发一条 `NOTIFY_UI`（带 `account_id`、`popup=false`，进消息中心，不新增 toast 白名单，契约 notify-ui）。**不写任何帧**（无 RSP/RTN、不广播 WS 结果消息）、**不碰任何 pending**（不改转账 / 改密请求的在途与前端 pending）、**不改账户状态 / Ready 与登录状态机**（不新增登录步骤或失败态）。
+- **去重与会话清理**：同一事件按业务键（事件种类 + 回调业务字段）去重，重复事件只记日志丢弃，**不置脏、不通知**；去重集合随断线 / 重登（会话 generation 变化）清空。
+- **冲正与流水口径**：冲正不当作新的入金 / 出金、**不直接写 `transfer_serials` 行**；流水状态以随后 `ReqQryTransferSerial` 查询结果中的 `AvailabilityFlag` 为准（按流水票规则更新）。回调事件本身不直接插入或更新流水表。
+- **通知级别与文案**（纯函数构造；`{展示名}` 为账户展示名，`{入金|出金}` 按交易代码方向取「入金」或「出金」，`{amount:.2f}` 为两位小数金额，`{原因}` = `error_msg` 优先、空则 `错误码 N`；`ErrorMsg` 写通知前按回调自带 `BankPassWord`/`Password` 脱敏为 `******`，通知与日志不含密码）：
+  - 银行发起成功 **INFO**：`交易账户 {展示名} 银行发起{入金|出金} {amount:.2f} 元成功`
+  - 银行发起失败 **ERROR**：`交易账户 {展示名} 银行发起{入金|出金} {amount:.2f} 元失败：{原因}`
+  - 银行发起被冲正 **WARN**：`交易账户 {展示名} 银行发起{入金|出金} {amount:.2f} 元已被冲正`
+  - 冲正结果成功 **WARN**：`交易账户 {展示名} {入金|出金} {amount:.2f} 元已被冲正`
+  - 冲正结果失败 **ERROR**：`交易账户 {展示名} {入金|出金} {amount:.2f} 元冲正失败：{原因}`
+  - 手工冲正错误 **ERROR**：`交易账户 {展示名} {入金|出金} {amount:.2f} 元手工冲正失败：{原因}`；`std::optional<CThostFtdcReqRepealField> req_repeal` 缺失无金额时省略金额：`交易账户 {展示名} {入金|出金} 手工冲正失败：{原因}`（`rsp_info` 缺失 / `ErrorID == 0` 时按 `error_id=1`）。
+- **未接入的 3 个银行账户管理回调**：`OnRtnOpenAccountByBank`、`OnRtnCancelAccountByBank`、`OnRtnChangeAccountByBank` 本轮不接入（不注册、不入队、不置脏、不通知）。
+- **已知限制与真机项**：银行发起 / 冲正回调是否进入 `ReqQryTransferSerial` 流水查询、真实柜台回调时序与字段取值，保留为 #930 的 `⏳` 真机验证项；当前行为只体现为资金刷新 + 流水重查 + 消息中心通知。
+- **测试接缝**：`td_events_test` 覆盖 10 个事件类型（131–140）`Field` 映射与释放；`td_api_assembly_test` / 会话场景用例（`TdScenarioFixture` + 假 CTP 库）覆盖 10 回调代表性事件（银行发起两方向、冲正成功 / 失败、手工冲正错误）、空指针、去重、置脏重查、通知、无直接流水落库、无额外帧与不误清 pending；`FakeCtpBackend` 补齐 10 回调注入（仅测试端，不改生产接口）。

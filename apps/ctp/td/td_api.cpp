@@ -573,6 +573,47 @@ void TdApi::process_event(Event& event) {
             dispatch<OnErrRtnQueryBankBalanceByFutureField>(
                 event, &AccountSession::on_err_rtn_bank_balance);
             return;
+        // #936 银行发起/冲正 10 回调（只作外部资金变化事件源：置脏 + 通知）
+        case EventType::OnRtnFromBankToFutureByBank:
+            dispatch<OnRtnFromBankToFutureByBankField>(
+                event, &AccountSession::on_rtn_bank_to_future_by_bank);
+            return;
+        case EventType::OnRtnFromFutureToBankByBank:
+            dispatch<OnRtnFromFutureToBankByBankField>(
+                event, &AccountSession::on_rtn_future_to_bank_by_bank);
+            return;
+        case EventType::OnRtnRepealFromBankToFutureByBank:
+            dispatch<OnRtnRepealFromBankToFutureByBankField>(
+                event, &AccountSession::on_rtn_repeal_bank_to_future_by_bank);
+            return;
+        case EventType::OnRtnRepealFromFutureToBankByBank:
+            dispatch<OnRtnRepealFromFutureToBankByBankField>(
+                event, &AccountSession::on_rtn_repeal_future_to_bank_by_bank);
+            return;
+        case EventType::OnRtnRepealFromBankToFutureByFuture:
+            dispatch<OnRtnRepealFromBankToFutureByFutureField>(
+                event, &AccountSession::on_rtn_repeal_bank_to_future_by_future);
+            return;
+        case EventType::OnRtnRepealFromFutureToBankByFuture:
+            dispatch<OnRtnRepealFromFutureToBankByFutureField>(
+                event, &AccountSession::on_rtn_repeal_future_to_bank_by_future);
+            return;
+        case EventType::OnRtnRepealFromBankToFutureByFutureManual:
+            dispatch<OnRtnRepealFromBankToFutureByFutureManualField>(
+                event, &AccountSession::on_rtn_repeal_bank_to_future_by_future_manual);
+            return;
+        case EventType::OnRtnRepealFromFutureToBankByFutureManual:
+            dispatch<OnRtnRepealFromFutureToBankByFutureManualField>(
+                event, &AccountSession::on_rtn_repeal_future_to_bank_by_future_manual);
+            return;
+        case EventType::OnErrRtnRepealBankToFutureByFutureManual:
+            dispatch<OnErrRtnRepealBankToFutureByFutureManualField>(
+                event, &AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual);
+            return;
+        case EventType::OnErrRtnRepealFutureToBankByFutureManual:
+            dispatch<OnErrRtnRepealFutureToBankByFutureManualField>(
+                event, &AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual);
+            return;
         case EventType::OnRspUserPasswordUpdate:
             dispatch<OnRspUserPasswordUpdateField>(event,
                                                    &AccountSession::on_rsp_user_password_update);

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -684,6 +685,47 @@ private:
 [[nodiscard]] std::string transfer_reversed_message(const std::string& display_name,
                                                     std::string_view trade_code,
                                                     double amount);
+
+// ============================================================================
+// 银行发起 / 冲正事件通知（契约 td-account-ops「出入金」/ #936）
+// ============================================================================
+// 这 10 个回调只作外部资金变化事件源，每个事件恰好一条 `NOTIFY_UI`（消息中心，
+// `popup=false`）。方向由回调名决定（调用方传 `transfer_direction_label` 认可的
+// 业务码），不以回报字段 `TradeCode` 决定展示方向；失败原因兜底共用
+// `result_failure_reason`。
+
+/// 银行发起成功通知正文：`交易账户 {展示名} 银行发起{方向} {amount:.2f} 元成功`。
+/// @param trade_code "202001"=入金 → "银行发起入金"；"202002"=出金 → "银行发起出金"
+[[nodiscard]] std::string bank_transfer_initiated_message(const std::string& display_name,
+                                                          std::string_view trade_code,
+                                                          double amount);
+
+/// 银行发起失败通知正文：`交易账户 {展示名} 银行发起{方向} {amount:.2f} 元失败：{reason}`。
+[[nodiscard]] std::string bank_transfer_initiated_failed_message(const std::string& display_name,
+                                                                 std::string_view trade_code,
+                                                                 double amount,
+                                                                 const std::string& reason);
+
+/// 银行发起已被冲正通知正文：
+/// `交易账户 {展示名} 银行发起{方向} {amount:.2f} 元已被冲正`。
+[[nodiscard]] std::string bank_transfer_initiated_reversed_message(const std::string& display_name,
+                                                                   std::string_view trade_code,
+                                                                   double amount);
+
+/// 冲正结果失败通知正文：`交易账户 {展示名} {入金|出金|转账} {amount:.2f} 元冲正失败：{reason}`。
+[[nodiscard]] std::string transfer_repeal_failed_message(const std::string& display_name,
+                                                         std::string_view trade_code,
+                                                         double amount,
+                                                         const std::string& reason);
+
+/// 手工冲正错误通知正文：
+/// - 有金额：`交易账户 {展示名} {方向} {amount:.2f} 元手工冲正失败：{reason}`
+/// - 无金额：`交易账户 {展示名} {方向} 手工冲正失败：{reason}`
+/// @param amount nullopt = 错误回报未携带 `ReqRepeal`（无金额可展示）
+[[nodiscard]] std::string transfer_manual_repeal_failed_message(const std::string& display_name,
+                                                                std::string_view trade_code,
+                                                                std::optional<double> amount,
+                                                                const std::string& reason);
 
 /// 改密失败原因脱敏（契约 td-account-ops 安全约束 / #931）：把 `msg` 中出现的本次请求
 /// `old_password` / `new_password` 原文子串替换为 `"******"`，仅用于改密失败 RSP 的

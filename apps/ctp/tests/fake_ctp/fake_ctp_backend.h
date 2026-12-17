@@ -233,6 +233,17 @@ enum class FakeCallbackKind : std::uint8_t {
     kRspQueryBankAccountMoneyByFuture,
     kRtnQueryBankBalanceByFuture,
     kErrRtnQueryBankBalanceByFuture,
+    /// #936 银行发起 / 冲正回调（2 银行发起 + 6 冲正结果 + 2 手工冲正错误）
+    kRtnFromBankToFutureByBank,
+    kRtnFromFutureToBankByBank,
+    kRtnRepealFromBankToFutureByBank,
+    kRtnRepealFromFutureToBankByBank,
+    kRtnRepealFromBankToFutureByFuture,
+    kRtnRepealFromFutureToBankByFuture,
+    kRtnRepealFromBankToFutureByFutureManual,
+    kRtnRepealFromFutureToBankByFutureManual,
+    kErrRtnRepealBankToFutureByFutureManual,
+    kErrRtnRepealFutureToBankByFutureManual,
 };
 
 /// 一条待测试端泵交付的柜台侧回调（与一次 CTP SPI 回调一一对应）。
@@ -268,6 +279,10 @@ struct FakeCallback {
     /// #934：银行余额查询回调字段（OnRsp / OnErrRtn 回显请求，OnRtn 携带结果）。
     std::optional<CThostFtdcReqQueryAccountField> req_query_account;
     std::optional<CThostFtdcNotifyQueryAccountField> notify_query_account;
+    /// #936：银行发起 / 冲正回调字段（RspTransfer 复用 `rsp_transfer`，RspInfo 复用 `rsp_info`；
+    /// 冲正结果携带 RspRepeal，手工冲正错误回显 ReqRepeal）。
+    std::optional<CThostFtdcRspRepealField> rsp_repeal;
+    std::optional<CThostFtdcReqRepealField> req_repeal;
 };
 
 /// 默认 happy path 的合约行种子（一条合约 = 一次 `OnRspQryInstrument` 回调）。
@@ -531,6 +546,50 @@ public:
     /// #934：注入银行余额查询错误回报 `OnErrRtnQueryBankBalanceByFuture`。
     void inject_err_rtn_query_bank_balance_by_future(
         std::optional<CThostFtdcReqQueryAccountField> req_query_account,
+        std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入银行发起入金通知 `OnRtnFromBankToFutureByBank`。
+    void inject_rtn_from_bank_to_future_by_bank(
+        CThostFtdcRspTransferField rsp_transfer,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入银行发起出金通知 `OnRtnFromFutureToBankByBank`。
+    void inject_rtn_from_future_to_bank_by_bank(
+        CThostFtdcRspTransferField rsp_transfer,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入银行发起入金冲正结果 `OnRtnRepealFromBankToFutureByBank`。
+    void inject_rtn_repeal_from_bank_to_future_by_bank(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入银行发起出金冲正结果 `OnRtnRepealFromFutureToBankByBank`。
+    void inject_rtn_repeal_from_future_to_bank_by_bank(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入期货发起入金冲正结果 `OnRtnRepealFromBankToFutureByFuture`。
+    void inject_rtn_repeal_from_bank_to_future_by_future(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入期货发起出金冲正结果 `OnRtnRepealFromFutureToBankByFuture`。
+    void inject_rtn_repeal_from_future_to_bank_by_future(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入手工冲正入金结果 `OnRtnRepealFromBankToFutureByFutureManual`。
+    void inject_rtn_repeal_from_bank_to_future_by_future_manual(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入手工冲正出金结果 `OnRtnRepealFromFutureToBankByFutureManual`。
+    void inject_rtn_repeal_from_future_to_bank_by_future_manual(
+        CThostFtdcRspRepealField rsp_repeal,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入手工冲正入金错误回报 `OnErrRtnRepealBankToFutureByFutureManual`
+    /// （两指针均可空）。
+    void inject_err_rtn_repeal_bank_to_future_by_future_manual(
+        std::optional<CThostFtdcReqRepealField> req_repeal,
+        std::optional<CThostFtdcRspInfoField> rsp_info,
+        std::chrono::milliseconds delay = std::chrono::milliseconds(0));
+    /// #936：注入手工冲正出金错误回报 `OnErrRtnRepealFutureToBankByFutureManual`
+    /// （两指针均可空）。
+    void inject_err_rtn_repeal_future_to_bank_by_future_manual(
+        std::optional<CThostFtdcReqRepealField> req_repeal,
         std::optional<CThostFtdcRspInfoField> rsp_info,
         std::chrono::milliseconds delay = std::chrono::milliseconds(0));
 

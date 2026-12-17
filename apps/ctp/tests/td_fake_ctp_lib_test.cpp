@@ -20,7 +20,8 @@
  * 顺序，以及新回调种类经 `inject_callback` 注入与 `reset()` 清空；#911 起还覆盖静态
  * 工厂后端可达（`factory_backend()`）与 `GetApiVersion()` 版本串可配置/可恢复
  * （`set_factory_api_version()` / `reset_factory_api_version()`，供装配/L3 用例验证生产
- * `open()` 的版本传播）。
+ * `open()` 的版本传播）；#936 起还覆盖银行发起/冲正 10 回调的 `inject_*` helper
+ * （种类 / 载荷 / 虚拟时钟延迟 / 同刻顺序 / reset 清空）。
  * 撤单与报单校验测试的业务断言分别在 td_cancel_order_test.cpp /
  * td_place_order_validation_test.cpp； 生成 stub 与厂商头的一致性由 `python3
  * scripts/gen_fake_ctp_stubs.py --check` 机械校验——
@@ -3415,4 +3416,117 @@ TEST(FakeCtpLibTest, BankBalanceRejectErrRtnTimeoutStepsAndInjectHelpers) {
     ASSERT_TRUE(delayed[0].rsp_info.has_value());
     EXPECT_EQ(delayed[0].rsp_info->ErrorID, 9);
     EXPECT_STREQ(delayed[0].rsp_info->ErrorMsg, "injected error");
+}
+
+// ============================================================================
+// #936 银行发起/冲正 10 回调：inject helper 种类 / 载荷 / 虚拟时钟延迟 / 同刻顺序 / reset
+// ============================================================================
+
+TEST(FakeCtpLibTest, BankInitiatedAndRepealInjectHelpersSetKindsPayloadsAndOrdering) {
+    FakeCtpBackend backend;
+    std::int64_t now = 1000;
+    backend.set_clock([&now] { return now; });
+
+    CThostFtdcRspTransferField transfer{};
+    std::strcpy(transfer.TradeCode, "202001");
+    transfer.TradeAmount = 66.5;
+    transfer.PlateSerial = 501;
+    CThostFtdcRspRepealField repeal{};
+    std::strcpy(repeal.TradeCode, "202002");
+    repeal.TradeAmount = 77.5;
+    repeal.PlateRepealSerial = 601;
+    repeal.RepealTimeInterval = 30;
+    repeal.RepealedTimes = 1;
+    CThostFtdcReqRepealField req{};
+    std::strcpy(req.TradeCode, "202001");
+    req.TradeAmount = 88.5;
+    req.RequestID = 936;
+    req.RepealTimeInterval = 45;
+    CThostFtdcRspInfoField info{};
+    info.ErrorID = 31;
+    std::strcpy(info.ErrorMsg, "manual repeal rejected");
+
+    // 10 个 helper 均默认 0 延迟：同刻按入队顺序交付。
+    backend.inject_rtn_from_bank_to_future_by_bank(transfer);
+    backend.inject_rtn_from_future_to_bank_by_bank(transfer);
+    backend.inject_rtn_repeal_from_bank_to_future_by_bank(repeal);
+    backend.inject_rtn_repeal_from_future_to_bank_by_bank(repeal);
+    backend.inject_rtn_repeal_from_bank_to_future_by_future(repeal);
+    backend.inject_rtn_repeal_from_future_to_bank_by_future(repeal);
+    backend.inject_rtn_repeal_from_bank_to_future_by_future_manual(repeal);
+    backend.inject_rtn_repeal_from_future_to_bank_by_future_manual(repeal);
+    backend.inject_err_rtn_repeal_bank_to_future_by_future_manual(req, info);
+    backend.inject_err_rtn_repeal_future_to_bank_by_future_manual(std::nullopt, info);
+
+    auto callbacks = take_all_due(backend, now);
+    ASSERT_EQ(callbacks.size(), 10u);
+    EXPECT_EQ(callbacks[0].kind, FakeCallbackKind::kRtnFromBankToFutureByBank);
+    EXPECT_EQ(callbacks[1].kind, FakeCallbackKind::kRtnFromFutureToBankByBank);
+    EXPECT_EQ(callbacks[2].kind, FakeCallbackKind::kRtnRepealFromBankToFutureByBank);
+    EXPECT_EQ(callbacks[3].kind, FakeCallbackKind::kRtnRepealFromFutureToBankByBank);
+    EXPECT_EQ(callbacks[4].kind, FakeCallbackKind::kRtnRepealFromBankToFutureByFuture);
+    EXPECT_EQ(callbacks[5].kind, FakeCallbackKind::kRtnRepealFromFutureToBankByFuture);
+    EXPECT_EQ(callbacks[6].kind, FakeCallbackKind::kRtnRepealFromBankToFutureByFutureManual);
+    EXPECT_EQ(callbacks[7].kind, FakeCallbackKind::kRtnRepealFromFutureToBankByFutureManual);
+    EXPECT_EQ(callbacks[8].kind, FakeCallbackKind::kErrRtnRepealBankToFutureByFutureManual);
+    EXPECT_EQ(callbacks[9].kind, FakeCallbackKind::kErrRtnRepealFutureToBankByFutureManual);
+
+    ASSERT_TRUE(callbacks[0].rsp_transfer.has_value());
+    EXPECT_DOUBLE_EQ(callbacks[0].rsp_transfer->TradeAmount, 66.5);
+    EXPECT_STREQ(callbacks[0].rsp_transfer->TradeCode, "202001");
+    EXPECT_EQ(callbacks[0].rsp_transfer->PlateSerial, 501);
+    ASSERT_TRUE(callbacks[1].rsp_transfer.has_value());
+    EXPECT_DOUBLE_EQ(callbacks[1].rsp_transfer->TradeAmount, 66.5);
+    for (std::size_t i = 2; i <= 7; ++i) {
+        ASSERT_TRUE(callbacks[i].rsp_repeal.has_value()) << "index=" << i;
+        EXPECT_DOUBLE_EQ(callbacks[i].rsp_repeal->TradeAmount, 77.5) << "index=" << i;
+        EXPECT_STREQ(callbacks[i].rsp_repeal->TradeCode, "202002") << "index=" << i;
+        EXPECT_EQ(callbacks[i].rsp_repeal->PlateRepealSerial, 601) << "index=" << i;
+        EXPECT_EQ(callbacks[i].rsp_repeal->RepealTimeInterval, 30) << "index=" << i;
+        EXPECT_EQ(callbacks[i].rsp_repeal->RepealedTimes, 1) << "index=" << i;
+    }
+    ASSERT_TRUE(callbacks[8].req_repeal.has_value());
+    EXPECT_STREQ(callbacks[8].req_repeal->TradeCode, "202001");
+    EXPECT_DOUBLE_EQ(callbacks[8].req_repeal->TradeAmount, 88.5);
+    EXPECT_EQ(callbacks[8].req_repeal->RequestID, 936);
+    EXPECT_EQ(callbacks[8].req_repeal->RepealTimeInterval, 45);
+    ASSERT_TRUE(callbacks[8].rsp_info.has_value());
+    EXPECT_EQ(callbacks[8].rsp_info->ErrorID, 31);
+    EXPECT_STREQ(callbacks[8].rsp_info->ErrorMsg, "manual repeal rejected");
+    EXPECT_FALSE(callbacks[9].req_repeal.has_value());
+    ASSERT_TRUE(callbacks[9].rsp_info.has_value());
+    EXPECT_EQ(callbacks[9].rsp_info->ErrorID, 31);
+
+    // 虚拟时钟延迟：按到期时刻交付，未到期不交付；不同到期时刻互不越序。
+    CThostFtdcRspTransferField delayed_transfer{};
+    delayed_transfer.TradeCode[0] = 'X';
+    delayed_transfer.TradeAmount = 12.25;
+    backend.inject_rtn_from_future_to_bank_by_bank(delayed_transfer,
+                                                   std::chrono::milliseconds(300));
+    CThostFtdcRspRepealField delayed_repeal{};
+    delayed_repeal.TradeAmount = 34.5;
+    backend.inject_rtn_repeal_from_bank_to_future_by_future(delayed_repeal,
+                                                            std::chrono::milliseconds(150));
+    EXPECT_TRUE(take_all_due(backend, now).empty());
+    EXPECT_EQ(backend.next_callback_due_ms(), now + 150);
+    auto early = take_all_due(backend, now + 150);
+    ASSERT_EQ(early.size(), 1u);
+    EXPECT_EQ(early[0].kind, FakeCallbackKind::kRtnRepealFromBankToFutureByFuture);
+    ASSERT_TRUE(early[0].rsp_repeal.has_value());
+    EXPECT_DOUBLE_EQ(early[0].rsp_repeal->TradeAmount, 34.5);
+    EXPECT_TRUE(take_all_due(backend, now + 299).empty());
+    auto late = take_all_due(backend, now + 300);
+    ASSERT_EQ(late.size(), 1u);
+    EXPECT_EQ(late[0].kind, FakeCallbackKind::kRtnFromFutureToBankByBank);
+    ASSERT_TRUE(late[0].rsp_transfer.has_value());
+    EXPECT_DOUBLE_EQ(late[0].rsp_transfer->TradeAmount, 12.25);
+    EXPECT_EQ(late[0].rsp_transfer->TradeCode[0], 'X');
+
+    // reset 清空待交付回调（含新 optional 字段承载的回调）。
+    backend.inject_rtn_repeal_from_bank_to_future_by_future_manual(repeal);
+    backend.inject_err_rtn_repeal_future_to_bank_by_future_manual(req, info);
+    ASSERT_EQ(backend.pending_callback_count(), 2u);
+    backend.reset();
+    EXPECT_EQ(backend.pending_callback_count(), 0u);
+    EXPECT_TRUE(take_all_due(backend, now + 10000).empty());
 }

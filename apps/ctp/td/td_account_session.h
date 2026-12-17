@@ -232,6 +232,33 @@ public:
     /// 银行余额查询错误回报直接收口入口（#934）。
     void on_err_rtn_bank_balance(const std::optional<CThostFtdcReqQueryAccountField>& req,
                                  const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    // === 银行发起 / 冲正回调（#936，只作外部资金变化事件源：置脏刷新/重查 + 通知） ===
+    // 这 10 个回调无本地请求：只做「去重 → 置脏资金刷新 + 转账流水重查 → 一条通知 → 日志」，
+    // 不写任何帧、不写转账流水表、不碰任何 pending、不改状态机。
+    /// 银行发起入金通知（202001）。
+    void on_rtn_bank_to_future_by_bank(const OnRtnFromBankToFutureByBankField& f);
+    /// 银行发起出金通知（202002）。
+    void on_rtn_future_to_bank_by_bank(const OnRtnFromFutureToBankByBankField& f);
+    /// 银行发起入金冲正结果（202001）。
+    void on_rtn_repeal_bank_to_future_by_bank(const OnRtnRepealFromBankToFutureByBankField& f);
+    /// 银行发起出金冲正结果（202002）。
+    void on_rtn_repeal_future_to_bank_by_bank(const OnRtnRepealFromFutureToBankByBankField& f);
+    /// 期货发起入金冲正结果（202001）。
+    void on_rtn_repeal_bank_to_future_by_future(const OnRtnRepealFromBankToFutureByFutureField& f);
+    /// 期货发起出金冲正结果（202002）。
+    void on_rtn_repeal_future_to_bank_by_future(const OnRtnRepealFromFutureToBankByFutureField& f);
+    /// 手工冲正入金结果（202001）。
+    void on_rtn_repeal_bank_to_future_by_future_manual(
+        const OnRtnRepealFromBankToFutureByFutureManualField& f);
+    /// 手工冲正出金结果（202002）。
+    void on_rtn_repeal_future_to_bank_by_future_manual(
+        const OnRtnRepealFromFutureToBankByFutureManualField& f);
+    /// 手工冲正入金错误回报（202001）。
+    void on_err_rtn_repeal_bank_to_future_by_future_manual(
+        const OnErrRtnRepealBankToFutureByFutureManualField& f);
+    /// 手工冲正出金错误回报（202002）。
+    void on_err_rtn_repeal_future_to_bank_by_future_manual(
+        const OnErrRtnRepealFutureToBankByFutureManualField& f);
     /// 修改登录密码响应
     void on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f);
     /// 修改资金密码响应
@@ -897,6 +924,32 @@ private:
     /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
     void on_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
 
+    /// 银行发起/冲正事件去重（#936）：键已见过返回 true（重复只记日志丢弃，不置脏/不通知）；
+    /// 否则登记并保留最近 64 条业务键（FIFO）。
+    [[nodiscard]] bool bank_event_is_duplicate(const std::string& key);
+    /// 银行发起/冲正公共通知出口（#936）：`notify_` 非空时调用一次（popup=false），
+    /// 异常不逃逸；通知与去重不依赖 Ready。
+    void notify_bank_event(DzNotifyLevel level,
+                           const std::string& message,
+                           std::string_view event_name);
+    /// 银行发起转账回调公用收口（#936，2 个回调共用）：去重 → 置脏资金刷新 + 转账流水重查 →
+    /// 一条通知（成功 INFO / 失败 ERROR / 已被冲正 WARN）→ 日志。
+    /// @param event_name 回调名（去重键与日志用）
+    /// @param direction_trade_code 回调名决定的方向业务码（"202001" 入金 / "202002" 出金）
+    void on_bank_transfer_rtn(std::string_view event_name,
+                              std::string_view direction_trade_code,
+                              const CThostFtdcRspTransferField& rsp_transfer);
+    /// 冲正结果回调公用收口（#936，6 个回调共用）：去重 → 置脏 → 一条通知（成功 WARN /
+    /// 失败 ERROR）→ 日志。
+    void on_bank_repeal_rtn(std::string_view event_name,
+                            std::string_view direction_trade_code,
+                            const CThostFtdcRspRepealField& rsp_repeal);
+    /// 手工冲正错误回报公用收口（#936，2 个回调共用）：去重 → 置脏 → 一条 ERROR 通知 → 日志。
+    void on_bank_manual_repeal_err(std::string_view event_name,
+                                   std::string_view direction_trade_code,
+                                   const std::optional<CThostFtdcReqRepealField>& req_repeal,
+                                   const std::optional<CThostFtdcRspInfoField>& rsp_info);
+
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
     ///
     /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
@@ -1402,6 +1455,9 @@ private:
     /// 银行余额查询终态去重（#934）：保留最近 64 条已结算键及其 FIFO 顺序。
     std::deque<std::string> bank_balance_settled_order_;
     std::unordered_set<std::string> bank_balance_settled_keys_;
+    /// 银行发起/冲正事件去重（#936）：保留最近 64 条业务键及其 FIFO 顺序。
+    std::deque<std::string> bank_event_settled_order_;
+    std::unordered_set<std::string> bank_event_settled_keys_;
     /// 银行余额查询 10 秒超时定时器 id（0 = 无挂起）。
     dztrader::core::TimerQueue::TimerId bank_balance_timer_id_ = 0;
     /// 登录密码回写回调（#931；空 = 不回调）：
