@@ -24,8 +24,8 @@
 #       生产二进制 ELF 动态段形态（#765，NEEDED 裸文件名 + RPATH + 无 RUNPATH）/
 #       收尾唯一入口（#617，closeout.sh 把台账/授权/验证标记/push/PR/auto-merge 串成一条
 #       默认拒绝的路径）/ 开票守卫（#617，issue-create.sh 在 gh issue create 前校验
-#       「## 拍板记录」+ AC）/ ADR 不可变性（#687，check_adr_immutable.py：已 Accepted 的
-#       ADR 只许追加、不许删改，Status 与 Amend 段豁免）/ GLOSSARY 避免词显式词表机械
+#       「## 拍板记录」+ AC）/ ADR 不可变性（#687 起，判据于 #951 收紧，check_adr_immutable.py：
+#       ADR 只许在文末新增段，正文段不可增删改，仅 Status 段豁免）/ GLOSSARY 避免词显式词表机械
 #       检查（#915，scripts/check_glossary_avoid_terms.py）/ 前端五件套。
 #       MSVC 侧失败（Windows 头顺序、C4101、公开 SDK 头里的弃用 CRT 调用等）
 #       Linux 编译器拦不到，由 scripts/check_msvc_hazards.py 做源码级 lint；
@@ -719,11 +719,13 @@ check_adr_immutable() {
     # #687 之前没有任何机械守卫——#682 实测把 ADR 0077 的 Decision 3 正文从「7 处未接入」
     # 改写成「8 处已接入」，靠 Standards 轴审查才发现，之后才按仓内先例还原原文、把变更
     # 移入文末 `## Amend (#682)`。
-    # 判据是机械的：按二级标题切段，只有 Status 段不检查（ADR 规则要求 Supersedes 引用写在
-    # 那里），其余段（含已存在的 Amend/修订 段）**只拦删除行**，纯追加放行——文末新增
-    # `## Amend (#<issue>)` 因此天然放行，但改旧的 Amend 同样会红。不判「是不是错别字」——
-    # 那需要语义理解，必然误判（#535 的 check_flow.py 误拦 79% 后撤回）。错别字修正走
-    # 文件内豁免标记；纯空白重排走 --allow-text-only（脚本会单独提示这条）。
+    # 判据是机械的（#951 收紧）：按二级标题切段，只有 Status 段不检查（ADR 规则要求
+    # Supersedes 引用写在那里）；其余已存在于 base 的段（含已存在的 Amend/修订 段）必须与
+    # base 逐行一致——段内新增/删除/改写行一律报错，已存在非 Status 段的相对顺序不可变；
+    # 只允许在所有已存在非 Status 段之后（文末）新增段（含 `## Amend (#<issue>)`），插在
+    # 正文中间的新段报错。不判「是不是错别字」——那需要语义理解，必然误判（#535 的
+    # check_flow.py 误拦 79% 后撤回）。错别字修正走文件内豁免标记；纯空白重排走
+    # --allow-text-only（脚本会单独提示这条）。
     # 先跑夹具自测（临时仓库，不碰工作区），再把真实仓库与 base 比：**没有 base 就 exit 0**
     # （浅克隆 / 离线），与 check-push-scope.sh 的降级同口径。
     "$PYTHON" scripts/check_adr_immutable.py --selftest || return $?

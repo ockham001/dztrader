@@ -25,7 +25,7 @@
 
 **约束**：一经 **Accepted 不修改** —— 推翻写新 ADR，旧 ADR 加 Supersedes 引用；契约重编号的 old→new 映射见 ADR 0003。历史文档（`docs/specs/`、`docs/plans/`）不改。**唯一例外**：修正失效链接指向与错别字（随提交说明，不改决策内容）。
 
-**机械守卫（#687）**：`preflight` 的 `adr immutability` 步（`scripts/check_adr_immutable.py`）对 base 上已存在的 `docs/adr/NNNN-*.md` 按二级标题切段——只有 `Status` 段不检查（Supersedes 引用写在那里），其余段**只拦删除行**，纯追加放行；文末**新增** `## Amend (#<issue>)` 属纯追加故放行，改**已存在的** Amend 段中的行同样会红。判据与豁免（文件内 `<!-- adr-immutable-exempt: <理由> -->` / `--allow-text-only`）只维护在脚本的模块注释里，本文件不抄副本。变更一律写进文末新的 `## Amend (#<issue>)` 段（先例：ADR 0006 / 0051 / 0077 用 `## Amend`，0010 用 `## 修订`，两种形态都按「文末新段」处理）。
+**机械守卫（#687，判据于 #951 收紧）**：`preflight` 的 `adr immutability` 步（`scripts/check_adr_immutable.py`）对 base 上已存在的 `docs/adr/NNNN-*.md` 按二级标题切段——只有 `Status` 段不检查（Supersedes 引用写在那里）；其余已存在段（含已存在的 `## Amend` / `## 修订`）必须与 base 逐行一致，段内新增行、删除行、改写行一律报错，且已存在非 `Status` 段的相对顺序不可变；只允许在所有已存在非 `Status` 段之后（文末）新增段（含 `## Amend (#<issue>)`）。判据与豁免（文件内 `<!-- adr-immutable-exempt: <理由> -->` / `--allow-text-only`）只维护在脚本的模块注释里，本文件不抄副本。变更一律写进文末新的 `## Amend (#<issue>)` 段（先例：ADR 0006 / 0051 / 0077 用 `## Amend`，0010 用 `## 修订`，两种形态都按「文末新段」处理）。
 
 **不引用本地归档路径**：`docs/plans/`、`docs/specs/`、`docs/superpowers/` 不在版本控制内（公开仓库不可见），新 ADR 引用它们等于制造悬空链接。
 
