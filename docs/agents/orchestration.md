@@ -100,13 +100,13 @@
 
 **例外：最小正确落点 / 直接后果文档在清单外时，可以改，但要登记**（#806）。上面的清单是 Lead 的**预判**，不是穷举——定位之后若发现改动必须落在清单外（本波 #801 的最小正确落点是 `apps/webui/td_data_controller.cpp` 而非预判的 `apps/ctp/td/*`；#802 需补 `docs/components/dztd_ctp.md` 的 ext 键登记），按下面三条做：
 1. **改**：最小正确落点优先于清单字面；不要为了守清单把修复塞进错误的位置，也不要停下等 Lead 往返（串行波里 Lead 可能不在线）。
-2. **登记**：在 issue 里留一条评论写清「预判落点 → 实际落点 + 依据（grep / codegraph / 审查 finding）」；最终报告「风险与现场」段逐条列偏差。
+2. **登记**：在 issue 里留一条评论写清「预判落点 → 实际落点 + 依据（grep / 审查 finding）」；最终报告「风险与现场」段逐条列偏差。
 3. **不扩到两跳以外**：例外的边界是本票交付 + 它的直接后果文档/测试；相邻功能、无关注释、他人并行线文件仍然不碰。`apps/ctp/md/` 仍需用户确认（AGENTS §一 硬门禁 1），没有例外。
 
 **第二个例外：flake 登记行**。撞到 flake 时 `docs/agents/flaky-tests.md` 的登记行是 **flaky-tests 规则 2 的强制义务**，与本票改动是否相关无关、不受本写作用域清单限制（见该文件「登记载体」段）；不要因为「不在清单里」而跳过登记。
 
 ## 硬性流程（仓库文档是唯一真相源，必须自己读）
-1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/review-checklist.md`；**两份长文档按节取、不要整份 read**——先用 `python3 scripts/contract_slice.py <stem> --outline` 看节号，再按本票需要取：`python3 scripts/contract_slice.py docs/agents/ticket-closeout.md §2`（门禁）/ 同命令 `§8`（沙箱与等待）/ `§1`（冻结与审查）、`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§4`（实现类）/ `§5`（盘点类）。**整读的代价（口径：本票开工时的 base commit `0af8ada8`，复现方式：整读用 `git show 0af8ada8:<path> | wc -c`；按节用 `python3 scripts/contract_slice.py <stem> §N | wc -c`，但该工具**只收仓内相对路径**（绝对路径直接报 `target must be a repo-relative path`），要量历史版本就先落一份仓内副本：`git show 0af8ada8:<path> > .cache/x-base.md && python3 scripts/contract_slice.py .cache/x-base.md §N | wc -c`（用完删）**；**本段的数字是全仓唯一维护处**，vp §5 与 §5 反模式表只留指针）**：`ticket-closeout.md` 整读 **68,242B**、`verifier-prompt.md` 整读 **23,328B**；按节是 **1–14KB**（tc §0 1,049B / §1 12,122B / §2 10,100B / §8 14,028B；vp §1 5,284B / §2 2,761B / §3 4,637B / §4 4,803B）——retro #731 实测 `ticket-closeout.md` 整份 read **11 次 = 215KB**、`verifier-prompt.md` 整读 **6 次 = 86KB**，而两份**都有编号节、都能切**。（retro §2 P1-4 引的「整读 31KB + 9KB」是 12-09 版本文档的旧值，别再用；retro 取证界 `f771c288` 上 tc 是 67,222B，之后 #753 又加了 ~1KB——**引字节数前先重量，别引二手值**。）量级关系（按节是整读的 1/2–1/6）比具体字节数稳定。读契约用同一工具（`python3 scripts/contract_slice.py <stem> §N`，**禁止按行号读契约**）；查符号/调用方/影响面用 `codegraph_explore`，查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
+1. **开工前置**：完整读 `gh issue view <n>`（正文 + 评论）、`AGENTS.md`、`docs/agents/dev-loop.md`、`docs/agents/review-checklist.md`；**两份长文档按节取、不要整份 read**——先用 `python3 scripts/contract_slice.py <stem> --outline` 看节号，再按本票需要取：`python3 scripts/contract_slice.py docs/agents/ticket-closeout.md §2`（门禁）/ 同命令 `§8`（沙箱与等待）/ `§1`（冻结与审查）、`python3 scripts/contract_slice.py docs/agents/verifier-prompt.md §1`（Standards）/ `§2`（Spec）/ `§4`（实现类）/ `§5`（盘点类）。**整读的代价（口径：本票开工时的 base commit `0af8ada8`，复现方式：整读用 `git show 0af8ada8:<path> | wc -c`；按节用 `python3 scripts/contract_slice.py <stem> §N | wc -c`，但该工具**只收仓内相对路径**（绝对路径直接报 `target must be a repo-relative path`），要量历史版本就先落一份仓内副本：`git show 0af8ada8:<path> > .cache/x-base.md && python3 scripts/contract_slice.py .cache/x-base.md §N | wc -c`（用完删）**；**本段的数字是全仓唯一维护处**，vp §5 与 §5 反模式表只留指针）**：`ticket-closeout.md` 整读 **68,242B**、`verifier-prompt.md` 整读 **23,328B**；按节是 **1–14KB**（tc §0 1,049B / §1 12,122B / §2 10,100B / §8 14,028B；vp §1 5,284B / §2 2,761B / §3 4,637B / §4 4,803B）——retro #731 实测 `ticket-closeout.md` 整份 read **11 次 = 215KB**、`verifier-prompt.md` 整读 **6 次 = 86KB**，而两份**都有编号节、都能切**。（retro §2 P1-4 引的「整读 31KB + 9KB」是 12-09 版本文档的旧值，别再用；retro 取证界 `f771c288` 上 tc 是 67,222B，之后 #753 又加了 ~1KB——**引字节数前先重量，别引二手值**。）量级关系（按节是整读的 1/2–1/6）比具体字节数稳定。读契约用同一工具（`python3 scripts/contract_slice.py <stem> §N`，**禁止按行号读契约**）；查字面串用 `git grep`。**再看一眼本票写作用域是否触及 `apps/ctp/md/`——触及就先把改动内容问用户、拿到确认再动手**（AGENTS §一 硬门禁 1，带电；#735 写完才发现、回退、HEAD 变，2,116s 全链里 1,382s 白跑——口径与取证见 retro #731 §2 P2-4，`.cache/retro/2026-12-10-wave-731-retro.md`）。
 2. **同步与分支**：`git switch main && git pull --ff-only`；确认干净；建分支 `<branch>`。
 3. **实现 / 写作**：外科手术式，只改写作用域内的路径。
 4. **反向验证（TDD 可核项）**：本票有可测 seam 时，报告里给一条**反向验证（旧红 → 新绿）**——先让旧实现 / 旧规则在测试或探针上复现红，再让本票改动转绿（`python3 scripts/mutation_probe.py` 变异探针、`--selftest` 复现历史红、注入确定性失败都算）。没有可测 seam（纯文档 / 纯配置）就写「**tdd 不适用**」+ 一句理由。**不要求加载 `tdd` 技能**：2026-12-15 波字面加载 1/13，而反向验证证据 6/13（#849 / #857 / #845 / #859 / #874 / #879）——验收看的是这条可核产物，不是技能调用。
@@ -145,7 +145,7 @@
 - 路径：**所有 `write` / `edit` / `apply_patch` 用 worktree 绝对路径**
   （`/data/projects/dztrader/.agents/worktrees/<branch>/...`）——相对路径按**会话工作区（主仓）**解析，#850 的 L1
   因此把 `SyncSwitch.vue` 写进主工作区（2 次还原 + 1 次改回绝对路径，共 3 次 bash）。`read` / `grep` 与 bash 的 `workdir` 同样指向 worktree，
-  否则读到 / 改到主仓；worktree 内不走 `codegraph_explore`（索引按主工作区建，AGENTS 文件头）。
+  否则读到 / 改到主仓。
 - git / 门禁 / closeout 全在 worktree 里跑（bash 的 `workdir` 指 worktree）：`./scripts/gate.sh ...`、`./scripts/closeout.sh ...`。
 - handoff 写**主仓**绝对路径：`/data/projects/dztrader/.cache/handoff/$(date +%F)-<n>-close.md`——worktree 的 `.cache/`
   随目录删除，下一票从主仓找不到。
@@ -200,7 +200,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 - **L1 自身任务在 closeout 前 complete（#919）**：L1 若认领了自己的 team_task（如编排 / 收尾任务），在跑 `closeout.sh` **之前**自行 `team_task_update`（`action: complete`）；`team_task_list` 检查同样在 closeout 之前——发现本票 `pending` / `in_progress` 先催成员补标，不带进 closeout（[ticket-closeout.md](ticket-closeout.md) §1 第 7 条）。
 - **所有 L2 prompt 必带工具路由块**（不只是审查类——本波按角色实测的覆盖率分裂得很干净：review **20/20** 带 `contract_slice`、recon **9/15**、impl **5/17** 且 `codegraph` 指针 **0/17**；原因是 `verifier-prompt.md` 过去只有审查模板，L1 给实现/盘点类只能临场手写）。三类按角色取骨架：
   - **审查类**（standards / spec / 只读验证）→ [verifier-prompt.md](verifier-prompt.md) §1 / §2 / §3。
-  - **实现类**（写代码 / 写脚本 / 写文档）→ [verifier-prompt.md](verifier-prompt.md) §4，并且**必须补两样**：`codegraph_explore <符号>`（一次拿源码 + 调用方 + 影响面，别让 L2 靠整读大文件自学接线）与**参考实现路径**（「照 `libs/x/y.cpp:42` 的写法」这种一句定位——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）**10 次 / 202KB**，就是因为 prompt 里只写了「实现这个」）。
+  - **实现类**（写代码 / 写脚本 / 写文档）→ [verifier-prompt.md](verifier-prompt.md) §4，并且**必须补参考实现路径**（「照 `libs/x/y.cpp:42` 的写法」这种一句定位——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）**10 次 / 202KB**，就是因为 prompt 里只写了「实现这个」）。
   - **盘点类**（recon / 影响面 / 文档漂移）→ [verifier-prompt.md](verifier-prompt.md) §5。
 - **`wait_agent` 超时后先 `list_agents`**：L1 等 L2 与 Lead 等 L1 同一条口径——超时只表示这一段没新输入；先 `list_agents` 确认子代理还在树上（`running` / `inactive` 都在），活着就继续做只读准备，**不要立刻原样重等**（retro #731：8/9 次超时后立刻重等，多付 1,013s）。
 

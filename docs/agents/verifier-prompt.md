@@ -42,7 +42,7 @@
 工具路由（本仓读取约定对子代理同样生效）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；搜内容用 `grep` 工具（或一条 `git grep -n` 扫全仓）；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效（AGENTS 开头的读文件规则同此口径；本波 L2 仍有 5 条 `sed -n` 直打契约、17 条打 >200 行 docs，全部出自「临场手写、没带本模板」的 prompt）；
-- **符号 / 调用方 / 影响面 → `codegraph_explore <符号>`**（一次返回源码 + 调用方 + 影响面；仓库无 `.codegraph/` 索引时跳过，改 `git grep -n '<symbol>'`）；**字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」）——codegraph 按符号名检索，这类它给不出结果。两者都不扫 `.cache/` / `build/` 等版本控制外的东西；
+- **字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」；按符号/文件名找调用点也用 `git grep -n '<symbol>'`）——不扫 `.cache/` / `build/` 等版本控制外的东西；
 - bash 只用于 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令，见白名单）；
 - **全量 `git diff <base>...<HEAD>` 只跑一次**（禁止逐文件 `git diff <base> -- <file>`，会成倍放大调用数）；`git diff --stat` 允许一次（确认范围）；
 - **全量 diff 超过宿主单条输出上限（≈50KB）时被截断是正常的，不要用 `head` / `tail` 对同一 diff 反复切片**（本波 ff6c3483 就这样把「只跑一次」跑成 9 条，属被动违规）：先跑 `git diff --stat <base>...<HEAD>` 拿文件清单，再对**被截断的那几个文件**各 `git diff <base>...<HEAD> -- <file>` 或 `read` 一次；`git show <sha>:<path>` 只用于怀疑某个 blob 被截断时的一次兜底。
@@ -105,7 +105,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 审查对象：**已冻结的 commit**，固定点 <base>，HEAD = `<HEAD>`。
 
-工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
+工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；全量 `git diff <base>...<HEAD>` 只跑一次（`--stat` 允许一次；>50KB 被宿主截断时按 §1 的处置走，不要对同一 diff 反复切片）。
 **先一条复合 bash 拿全（`git diff --stat` + 全量 diff + `gh issue view <N> --json title,body`），再按 AC 逐条定向验证**（§1 有可复制的正例；#541 实测有审查员把「只跑一次」跑成 8 次）。
 不要通读未改动文件。
@@ -142,7 +142,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 **不要提出新 finding**（只验证这 N 条）。**你一个人覆盖两轴的 findings**——不要按轴分派第二个 verifier
 （#496 为 1 个修复 commit 派了 3 个验证成员、其中 2 个 failed；#497 单验证器 1.4min 完成），交付时两个轴的标记都写。
 
-工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；符号/调用方/影响面 → `codegraph_explore`，字面串 → `git grep`；bash 只跑
+工具路由（与 §1 同一份硬要素块，必须整块保留）：文件用 `read` 工具、搜内容用 `grep` 工具；**契约与 >200 行 docs 用 `contract_slice.py`，禁 `sed -n`/`head`/`tail` 按行号读**；字面串 → `git grep`；bash 只跑
 `git` / `gh` / `ls` / `python3 scripts/...` / `./scripts/wait-ci.sh`（只读子命令）；`git diff <fixbase>...<fixhead>` 只跑一次。
 **先一条复合 bash 拿全，再按 N 条 finding 逐条定向验证**（§1 有可复制的正例）。
 不通读未改动文件——只验证上一轮这 N 条 finding。
@@ -193,9 +193,9 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - <path 1>（<改动性质>）
 - <path 2>（<改动性质>）
 
-工具路由（本仓读取约定对子代理同样生效；**不带这段的 L2 会靠整读大文件自学接线**——本波 impl 类 17 条 prompt 里带 `codegraph` 指针的 **0/17**，两个 L2 于是各自整读了同一份 `OrdersTab.vue`（1,000+ 行）10 次 / 202KB）：
+工具路由（本仓读取约定对子代理同样生效；**不带这段的 L2 会靠整读大文件自学接线**——本波两个 L2 各自整读了同一份 `OrdersTab.vue`（1,000+ 行）10 次 / 202KB）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；搜内容用 `grep` 工具（或一条 `git grep -n` 扫全仓）；
-- **符号 / 调用方 / 影响面 → `codegraph_explore <符号>`**：一次返回源码 + 调用方 + 影响面，比逐文件翻读快得多（仓库无 `.codegraph/` 索引时跳过，改 `git grep -n '<symbol>'`）；**字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」）——codegraph 按符号名检索，这类它给不出结果；
+- **字面串扫描 → `git grep`**（如「哪些文件含 `std::ofstream`」；按符号/文件名找调用点也用 `git grep -n '<symbol>'`）；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效；
 - **参考实现路径**（派发者填）：<照抄哪个文件的哪一段——如 `libs/x/y.cpp:42` 的写法 / 哪个测试是同类型的最佳样例>。**先读这一处，再动手**；不要通读整份大文件来「找感觉」。
 - 需要确认某处的现状时一条 `git grep -n '<字面串>'` 拿全，不要逐个文件翻。
@@ -240,7 +240,6 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 
 工具路由（本仓读取约定对子代理同样生效）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；**搜字面串用一条 `git grep -n '<pattern>'` 扫全仓**（不要 grep -rn 全仓——会扫到 build/ 与 .cache/，#253 实测单次 131.8s）；
-- **符号 / 调用方 / 影响面 → `codegraph_explore <符号>`**：一次返回源码 + 调用方 + 影响面，这是盘点的主力工具；仓库无 `.codegraph/` 索引时跳过，改 `git grep -n '<symbol>'`；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--outline` 先看节号）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效，盘点结论会因为一个过期的行号整条作废；
 - **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**字节数、量级与逐节明细只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
@@ -253,7 +252,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 步骤（模板可整块套用，步骤可按本票裁剪；硬要素清单见 orchestration.md §4，不可丢——**这一类最容易变成自由探索**，所以步骤序同样保留）：
 0. 若预计**超过 8 分钟**才收尾，先发一条简短进度 interim：**已完成哪几条 / 正在查什么**（收件人 = **派发你的 agent**，用它派你时给的完整名；**不要发给 root**——DSH 树里 root 名就是 `lead`。**注意本句是写给「派发者 / L1」的说明，不是给 L2 的正文**：复制本块时把收件人替换成你自己的完整名）；否则直接交付，不必发
 1. 跑**一次**复合只读命令取机械上下文（不要逐文件翻）：`git diff --stat <base>...<HEAD>`（需要时加全量 diff）+ `gh issue view <N> --json title,body`
-2. 按**问题清单的编号顺序**逐条查，一条只用一个主力手段（`git grep -l` 取全集 / `codegraph_explore` 拿影响面 / `contract_slice.py §N` 读文档节）；查完一条再下一条，**不要先把整个仓库读一遍再回头对应问题**
+2. 按**问题清单的编号顺序**逐条查，一条只用一个主力手段（`git grep -l` 取全集 / `git grep -n` 取调用点 / `contract_slice.py §N` 读文档节）；查完一条再下一条，**不要先把整个仓库读一遍再回头对应问题**
 3. 每条结论成稿后立刻在报告草稿里落一行（`文件:行号` + 结论），交付时按编号输出
 4. 直接输出报告
 

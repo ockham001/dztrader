@@ -3,11 +3,9 @@
 量化交易系统（CMake + Conan 2 + Ninja + GTest / C++20，Windows MSVC + Linux GCC 13）。
 单人 + AI 协作。**项目简介、特性、4 命令工作流、命令详解、部署流程见 [README.md](README.md)** —— 本文只写 README 不会写、且写错代价很高的部分。
 
-**`write`/`edit` 已有文件之前必须自己先 `read` 打开它一次**——本宿主**没有写守卫**（`fs-observation-policy` 在本 profile 是 `disabled: true`）：不读直接改会静默成功，没有任何报错替你兜底，**这是纪律不是机制**。`read` 的目的是拿**当前字节**：codegraph 的返回、本轮更早读过的内容都可能已过期，都不代替改前这一次 `read`。**批量重写（python/sed）之后必须重读再改**——这条独立成立、与守卫开不开无关：真实的失败面是**读过之后内容变了**（路径被并发改过），只有重读才拿得到当前字节。
+**`write`/`edit` 已有文件之前必须自己先 `read` 打开它一次**——本宿主**没有写守卫**（`fs-observation-policy` 在本 profile 是 `disabled: true`）：不读直接改会静默成功，没有任何报错替你兜底，**这是纪律不是机制**。`read` 的目的是拿**当前字节**：此前任何一次读取（含本轮更早的 `read`）都可能已过期，都不代替改前这一次 `read`。**批量重写（python/sed）之后必须重读再改**——这条独立成立、与守卫开不开无关：真实的失败面是**读过之后内容变了**（路径被并发改过），只有重读才拿得到当前字节。
 
-**查一个符号的调用方 / 影响面 / 跨文件调用链 → `codegraph_explore <符号>`**（MCP；shell 兜底 `codegraph explore "<符号>"`；单次只问一个符号族，不堆长 query）：一次返回源码 + 调用方 + 影响面，比 grep 反复追快；概念级的——找 `strategy_id` 的语义归属、找某状态在哪定义，也走这条。仓库根存在 `.codegraph/` 才可用，**是否建索引由我决定，不要自行 `codegraph init`**；**`.agents/worktrees/` 内不要走 codegraph**（索引按主工作区建，worktree 下提示 stale、查不到本分支），改用 read/grep。
-
-**按字面特征全仓扫描 → `git grep`**：如「哪些文件含 `std::ofstream`」「哪里有 `.corrupt.`」「谁 include 了这个头」。codegraph 按**符号名**检索，这类按**字面串**找的它给不出结果。版本控制外的东西（`.cache/`、`build/`、运行产物）它扫不到，用 `read` 或显式指定路径的 `grep`；配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 词法噪声大）同样走 `git grep` 或 `read`。（#678–#683 三票会话复盘：1 次 codegraph vs 60+ 次 `git grep`，绝大多数是字面特征扫描。）
+**按字面特征全仓扫描 → `git grep`**：如「哪些文件含 `std::ofstream`」「哪里有 `.corrupt.`」「谁 include 了这个头」。版本控制外的东西（`.cache/`、`build/`、运行产物）它扫不到，用 `read` 或显式指定路径的 `grep`；配置、JSON schema、宏、第三方头（`json.hpp` / `third_party/ctp` 词法噪声大）同样走 `git grep` 或 `read`。（#678–#683 三票会话复盘：60+ 次 `git grep` 绝大多数是字面特征扫描。）
 
 **读契约/大文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--children` 含子节、`--outline` 列大纲）——**不要 `sed -n '<行号>p' docs/frame_contracts/*.md`**：契约已百 KB 级，行号每改一次就失效。同一规则**覆盖所有 >200 行的 `docs/` 文档**（`contract_slice.py docs/agents/ticket-closeout.md §8` 也成立）。两条 `--help` 不讲的 gotcha：**无编号小节按标题名切**（工具会剥编号前缀并给候选标题）、**`--list` 只列全部契约的编号标题且不接受 stem**。（#640–#651 复盘实测：12 票共 637 次 `sed -n`、其中 20 次直接打在契约上，而 `contract_slice.py` 只有 35 次。）
 
