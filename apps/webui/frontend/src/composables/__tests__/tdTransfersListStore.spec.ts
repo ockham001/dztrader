@@ -158,7 +158,8 @@ describe('tdTransfersListStore · 首屏与游标分页（契约 rest §2.9.20�
     await store.init()
     expect(store.nextCursor.value).toBe('c1')
 
-    fetch.mockResolvedValueOnce(listResponse([row({ date: '20261008', time: 9 })]))
+    fetch.mockResolvedValueOnce(
+      listResponse([row({ date: '20261008', time: 9 })], { trading_day: '20261008' }))
     await store.setScope({ date: '20261008', accounts: ['acc_a', 'acc_b'] })
 
     const lastQuery = fetch.mock.calls[fetch.mock.calls.length - 1]![0]
@@ -166,7 +167,7 @@ describe('tdTransfersListStore · 首屏与游标分页（契约 rest §2.9.20�
     expect('cursor' in lastQuery).toBe(false)
     expect(store.nextCursor.value).toBeNull()
     expect(store.rows.value.map(item => item.time)).toEqual([9])
-    expect(store.tradingDay.value).toBe('20261009')
+    expect(store.tradingDay.value).toBe('20261008')
     store.dispose()
   })
 
@@ -226,13 +227,12 @@ describe('tdTransfersListStore · 状态互斥与退避重试', () => {
     vi.useRealTimers()
   })
 
-  it('空态：items=[] 且 available 时 isEmpty=true；加载中不算空态', async () => {
+  it('空态：items=[] 且 available 时 isEmpty=true；首屏在途由 loading 标记（组件优先展示加载中）', async () => {
     const { store, fetch } = makeStore()
     const pending = deferred<TdListResponse<TdTransferSerialRow>>()
     fetch.mockReturnValueOnce(pending.promise)
     const loading = store.init()
     expect(store.loading.value).toBe(true)
-    expect(store.isEmpty.value).toBe(false)
 
     pending.resolve(listResponse([]))
     await loading
@@ -277,6 +277,51 @@ describe('tdTransfersListStore · 状态互斥与退避重试', () => {
     fetch.mockResolvedValueOnce(listResponse([row()]))
     await vi.advanceTimersByTimeAsync(TD_RETRY_BASE_DELAY_MS)
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    expect(store.error.value).toBeNull()
+    expect(store.rows.value).toHaveLength(1)
+    store.dispose()
+  })
+
+  it('翻页降级（第二页 available:false）：进降级态、不用空态冒充，并自动退避重试首页', async () => {
+    const { store, fetch } = makeStore()
+    fetch.mockResolvedValueOnce(listResponse([row()], { next_cursor: 'c1' }))
+    await store.init()
+
+    fetch.mockResolvedValueOnce({ available: false, reason: 'open_failed' })
+    await store.loadMore()
+    expect(store.available.value).toBe(false)
+    expect(store.degradedReason.value).toBe('open_failed')
+    expect(store.error.value).toBeNull()
+    expect(store.isEmpty.value).toBe(false)
+    expect(store.nextCursor.value).toBeNull()
+    expect(store.rows.value).toHaveLength(1)
+    expect(store.loadingMore.value).toBe(false)
+
+    fetch.mockResolvedValueOnce(listResponse([row()]))
+    await vi.advanceTimersByTimeAsync(TD_RETRY_BASE_DELAY_MS)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3))
+    expect(store.available.value).toBe(true)
+    expect(store.degradedText.value).toBe('')
+    expect(store.rows.value).toHaveLength(1)
+    store.dispose()
+  })
+
+  it('翻页失败（HTTP/网络错误）：error 非空、保留已加载行、isEmpty=false，并自动退避重试', async () => {
+    const { store, fetch } = makeStore()
+    fetch.mockResolvedValueOnce(listResponse([row()], { next_cursor: 'c1' }))
+    await store.init()
+
+    fetch.mockRejectedValueOnce(new Error('network down'))
+    await store.loadMore()
+    expect(store.error.value).toBe('network down')
+    expect(store.available.value).toBe(true)
+    expect(store.isEmpty.value).toBe(false)
+    expect(store.rows.value).toHaveLength(1)
+    expect(store.loadingMore.value).toBe(false)
+
+    fetch.mockResolvedValueOnce(listResponse([row()]))
+    await vi.advanceTimersByTimeAsync(TD_RETRY_BASE_DELAY_MS)
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(3))
     expect(store.error.value).toBeNull()
     expect(store.rows.value).toHaveLength(1)
     store.dispose()

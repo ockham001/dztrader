@@ -79,12 +79,6 @@ export interface TdTransfersListStoreApi {
   dispose: () => void
 }
 
-/** store 在组件模板里看到的形态（`reactive()` 把 ref 解包成普通值） */
-export type TdTransfersListStoreView = {
-  [K in keyof TdTransfersListStoreApi]:
-    TdTransfersListStoreApi[K] extends Ref<infer V> ? V : TdTransfersListStoreApi[K]
-}
-
 /**
  * 创建一份转账流水历史列表 store（组件局部实例，不注册 Pinia 单例、不消费 WS）。
  */
@@ -136,11 +130,12 @@ export function createTdTransfersListStore(
     () => tdListAllAccountsSelected(accountOptions.value, effectiveAccounts.value))
 
   /**
-   * 空态：**成功**读到数据、不在加载中、无错误且没有行。
-   * 加载中、降级（`available:false`）与请求失败都不是「无数据」，不得互相冒充。
+   * 空态：**成功**读到数据、无错误且没有行（与 `createTdListStore` / `tdPositions` 的判据一致）。
+   * 降级（`available:false`）与请求失败都不是「无数据」；加载中由 `loading` 单独表达，
+   * 组件模板先判 loading 再判 isEmpty，不展示空态。
    */
   const isEmpty = computed<boolean>(() => (
-    available.value && error.value === null && !loading.value && rows.value.length === 0))
+    available.value && error.value === null && rows.value.length === 0))
 
   /** 降级提示文案（可用时为空串；统一降级提示条的唯一文案来源，本 tab 会自动退避重试） */
   const degradedText = computed<string>(() => {

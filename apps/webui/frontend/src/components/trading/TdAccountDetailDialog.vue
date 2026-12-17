@@ -3,8 +3,8 @@
  * 账户详情弹窗（#889）：窄屏账户 ID 列隐藏后，由账户名称单元格的详情入口打开。
  *
  * 只承载两行事实（账户名称 + 本行 account_id），复用共用 `Modal`：焦点陷阱 / 滚动锁 /
- * Esc 关最上层全部现成，不新造对话框。开合状态由四张表各自持有（`TradingDataView` 用
- * v-show 同时挂载四个 tab，共享单例会四开），本组件无状态、只发 `close`。
+ * Esc 关最上层全部现成，不新造对话框。开合状态由五张表各自持有（`TradingDataView` 用
+ * v-show 同时挂载各 tab，共享单例会四开），本组件无状态、只发 `close`。
  */
 import Modal from '@/components/shared/Modal.vue'
 

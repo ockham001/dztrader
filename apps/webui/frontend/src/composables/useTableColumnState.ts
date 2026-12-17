@@ -152,7 +152,7 @@ function loadStateMap(storage: TableColumnStateStorage): Record<string, unknown>
 /**
  * 生产适配器：单个 localStorage 键下按页面标识分条，**写前重读、只替换当前页面**。
  *
- * 写前重读是必须的：交易数据页用 `v-show` 同时挂载四个 tab（四张表各有自己的列状态），
+ * 写前重读是必须的：交易数据页用 `v-show` 同时挂载各 tab（五张列定制表各有自己的列状态），
  * 每个实例都持有载入时的快照；若直接把内存快照整份写回，后保存的实例会覆盖另一个 tab 刚
  * 写入的列状态——表现为「改了委托表的顺序，持仓表的状态被清空」（列宽模块 #793 踩过同型）。
  */
@@ -343,7 +343,7 @@ interface ResizeSession {
 
 /** 组合式函数的输入 */
 export interface UseTableColumnStateOptions<T extends TableColumnLike> {
-  /** 页面标识（页面 + tab）：持久化分条的第一级键，四个 tab 互不串台 */
+  /** 页面标识（页面 + tab）：持久化分条的第一级键，五个列定制 tab 互不串台 */
   pageId: string
   /** 当前表的列数组（声明顺序 = 默认顺序；数组本身视为常量） */
   columns: readonly T[]

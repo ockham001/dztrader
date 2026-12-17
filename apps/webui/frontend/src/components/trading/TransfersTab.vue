@@ -209,7 +209,7 @@ const {
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
-// 对话框开合 +「恢复默认」的 toast 撤销：与四张表共用同一份胶水
+// 对话框开合 +「恢复默认」的 toast 撤销：与其余四张表共用同一份胶水
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // 账户名称单元格的「详情」入口目标（状态按 tab 隔离，弹窗挂在虚拟滚动行外）
@@ -506,7 +506,8 @@ watch(filterAccountOptions, options => {
 
       <!-- 空态 / 加载态在横滚容器之外：文案按视口居中，不被超宽列带出视野 -->
       <div v-if="store.loading && store.rows.length === 0" class="td-transfers__empty">
-        <p class="ds-empty__desc" role="status">加载中...</p>
+        <!-- 进度由工具条的单一 role="status" 播报，这里不重复声明 status，避免读屏双播 -->
+        <p class="ds-empty__desc">加载中...</p>
       </div>
       <div
         v-else-if="store.isEmpty"

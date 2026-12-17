@@ -283,7 +283,7 @@ watch(
     <div class="td-settlement__toolbar">
       <div class="td-settlement__toolbar-left">
         <!-- #848：区块内不再重复显示「交易日 YYYY-MM-DD」——交易日由页面顶部选择器兼作显示
-             （与委托 / 成交 / 持仓 / 资金四个 tab 同一惯例） -->
+             （与委托 / 成交 / 持仓 / 资金 / 转账流水 tab 同一惯例） -->
         <div v-if="hasAccounts" class="td-settlement__account">
           <label class="td-settlement__account-label" for="td-settlement-account">账户</label>
           <select

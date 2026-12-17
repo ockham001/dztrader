@@ -10,7 +10,7 @@
 // - 数据查询页（`views/DataView.vue`，#734）：页面标识 = 当前表名，列元数据 = DB 列名 / 列类型
 //   （契约 rest §2.11.2 的 `type`）/ 主键徽标；**本模块的 `useTableColumnWidths` 持久化入口
 //   只剩这一个消费方**；
-// - 交易数据页列表 tab（`components/trading/*Tab.vue`）：四张表自 #858 起全部走
+// - 交易数据页列表 tab（`components/trading/*Tab.vue`）：五张表（#935 起含转账流水）全部走
 //   `useTableColumnState` 的统一列状态对象（顺序 / 显隐 / 宽度同一份持久化），**不再使用
 //   `useTableColumnWidths` 持久化**（旧列宽入口 `useTdListColumnWidths` 与交易数据页的键读取已
 //   随 #858 退役）；它们经 `useTableColumnState` 间接消费本模块的 `autoColumnWidth` /
@@ -250,7 +250,7 @@ export function useTableColumnWidths(options: TableColumnWidthsOptions) {
    * 同一个键下按页面标识分条，单个实例也可能为多个页面写（`DataView` 切换表名时 `pageId`
    * 是个 ref，前后是不同的页面标识）：如果直接把内存快照整份写回，后一次写入会用它载入时的
    * 旧快照覆盖别的页面刚写的列宽——表现为「拖了两个表的列宽，刷新后只剩最后一个」。因此这里以
-   * storage 的最新内容为基底做单页合并。（#793 时同型问题的消费方是交易数据页四个 tab 同时
+   * storage 的最新内容为基底做单页合并。（#793 时同型问题的消费方是交易数据页各 tab 同时
    * 挂载；那些消费方自 #858 起改走 `useTableColumnState`，机制本身仍是必需的。）
    */
   function persist(): void {

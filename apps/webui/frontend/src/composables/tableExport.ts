@@ -1,5 +1,5 @@
 /**
- * 交易数据列表的**通用导出/复制**（#740）：五个 tab 共用这一份实现，不各写一套转义。
+ * 交易数据列表的**通用导出/复制**（#740）：六个 tab 共用这一份实现，不各写一套转义。
  *
  * ## 分工
  *
@@ -209,7 +209,7 @@ export function exportFilename(tabLabel: string, tradingDay: string, now: Date):
 }
 
 /**
- * 降级原因（契约 rest §2.9.8 五码）→ 可读文案：五个 tab 的导出收集器共用这一份映射。
+ * 降级原因（契约 rest §2.9.8 五码）→ 可读文案：六个 tab 的导出收集器共用这一份映射。
  *
  * 未识别的码回落「未知原因」，不把机器码直接丢给用户。注意与 `tdListStore.tdDegradedText`
  * 的区别：后者的文案带「正在自动重试」，而导出失败后不会自动重试，不能直接复用。
@@ -335,7 +335,7 @@ export interface TableExportController<Row> {
 }
 
 /**
- * 通用导出/复制 composable（#740）：五个 tab 各建一个实例，行为只有这一份实现。
+ * 通用导出/复制 composable（#740）：六个 tab 各建一个实例，行为只有这一份实现。
  *
  * 状态机：idle → exporting（可 cancel）→ idle（成功 → 下载 + `resultText`；失败 →
  * `errorText` + error toast；取消 → `resultText`，不下载、不写错误态）。

@@ -1,11 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { nextTick } from 'vue'
-import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import TransfersTab from '../TransfersTab.vue'
+import { registerHandler } from '@/composables/wsClient'
 import { TD_BATCH_INTERVAL_MS } from '@/stores/tdTrades'
 import { useTdOrdersStore } from '@/stores/tdOrders'
 import { useTdTradesStore } from '@/stores/tdTrades'
@@ -33,6 +31,11 @@ import type {
 vi.mock('@/api/td', () => ({
   tdApi: { getTransfers: vi.fn(), getOrders: vi.fn(), getTrades: vi.fn() },
 }))
+// 「不注册任何 WS handler」：mock 掉 WS 注册入口（挂载/交互全程若调用即被捕获）
+vi.mock('@/composables/wsClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/composables/wsClient')>()
+  return { ...actual, registerHandler: vi.fn() }
+})
 
 // 虚拟滚动容器：与 TradesTab.spec.ts 同一口径（全量渲染 + 暴露 scrollToItem + update 事件触发按钮）
 const scrollToItem = vi.fn()
@@ -151,15 +154,6 @@ async function mountLoaded(): Promise<ReturnType<typeof mount>> {
   await flushPromises()
   return wrapper
 }
-
-const transfersTabSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '..', 'TransfersTab.vue'),
-  'utf8',
-)
-const wsHandlersSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'composables', 'wsHandlers.ts'),
-  'utf8',
-)
 
 describe('TransfersTab 历史直查渲染与交互（#935，契约 rest §2.9.20）', () => {
   beforeEach(() => {
@@ -513,9 +507,10 @@ describe('TransfersTab · WS 隔离（#935：不注册/不消费 WS，纯 REST �
     localStorage.clear()
   })
 
-  it('不实例化任何实时 store；组件源码不引用 WS/实时 store', async () => {
+  it('不实例化任何实时 store；挂载、刷新与筛选全程不调用 registerHandler', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
+    vi.mocked(registerHandler).mockClear()
     vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
     const wrapper = mount(TransfersTab, { props: LIST_PROPS })
     await flushPromises()
@@ -523,26 +518,16 @@ describe('TransfersTab · WS 隔离（#935：不注册/不消费 WS，纯 REST �
     // 实时 store（委托/成交）未被实例化（setup store 创建后会登记进 pinia.state）
     expect(pinia.state.value).not.toHaveProperty('tdOrders')
     expect(pinia.state.value).not.toHaveProperty('tdTrades')
-    expect(transfersTabSource).not.toContain('wsClient')
-    expect(transfersTabSource).not.toContain('wsHandlers')
-    expect(transfersTabSource).not.toContain('useTdOrdersStore')
-    expect(transfersTabSource).not.toContain('useTdTradesStore')
-    expect(transfersTabSource).not.toContain('applyRowEvent')
+    // 挂载、刷新、账户筛选均不得注册任何 WS handler（纯 REST 直查）
+    await wrapper.get('[data-test="td-transfers-refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="td-transfers-filter-toggle"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-transfers-account-filter"] input[type="checkbox"]')
+    expect(boxes.length).toBeGreaterThan(1)
+    await boxes[0]!.trigger('change')
+    await flushPromises()
+    expect(registerHandler).not.toHaveBeenCalled()
     wrapper.unmount()
-  })
-
-  it('wsHandlers 没有为转账流水注册 handler（注册表不含 transfer-serial 类事件）', () => {
-    const registered = Array.from(wsHandlersSource.matchAll(/registerHandler\('([^']+)'/g))
-      .map(match => match[1]!)
-    expect(registered.length).toBeGreaterThan(0)
-    for (const type of registered) {
-      expect(type).not.toMatch(/transfer.*serial|serial.*transfer|transfers/i)
-    }
-    expect(registered).not.toContain('td_transfer_serial')
-    expect(registered).not.toContain('td_transfer_report')
-    expect(wsHandlersSource).not.toContain('getTransfers')
-    expect(wsHandlersSource).not.toContain('tdTransfersListStore')
-    expect(wsHandlersSource).not.toContain('TdTransferSerialRow')
   })
 
   it('实时 store 收到 td_order_report / td_trade_report 不影响本 tab 行与请求数', async () => {

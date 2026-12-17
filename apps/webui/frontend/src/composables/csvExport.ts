@@ -6,7 +6,7 @@
  * #740 给交易数据页加导出时，`tableExport.ts` 与 #327 的 `sysmonHistoryCsv.ts` /
  * `SysmonHistoryTab.vue` 各写了一份 CSV 字段转义与「Blob + 临时 `<a download>`」下载动作
  * ——违反 AGENTS §三.1「同一能力不允许两套实现并存超过一个提交周期」。本模块是收敛出口：
- * - 交易数据（五个 tab）与资源监控历史导出都从这里取 {@link escapeCsvField}；
+ * - 交易数据（六个 tab）与资源监控历史导出都从这里取 {@link escapeCsvField}；
  * - 两个页面的导出按钮都调 {@link downloadTextFile}；
  * - 行为按 #327 先例原样保留（RFC 4180 转义、CRLF 行尾、Excel BOM、临时 `<a>` 需挂 DOM
  *   再点击、revoke 延后一拍），sysmon 侧输出字节与 UI 行为不变。
