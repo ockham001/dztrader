@@ -29,8 +29,9 @@ CI 偶发红的处置记录。#656–#659 复盘（#676）发现的机制缺口�
    - 证据（#790/#801，2026-12-12 retro）：#790 的 CI attempt 1 撞 `ClockE2ETest.StartupProbeFillsClockDomainAndPushesSnapshot`、rerun 绿=确认，但 L1 判定「本票收尾后无票据载体」未登记，直到下一波 #801 才补一行——多一张票 + 一个 PR 周期，只为一行登记。
 3. **二次复发**（登记后再次出现）→ 开 `bug` 票修；修复前若要保交付，可让该用例
    `GTEST_SKIP()` 并写明票号。这是 [unit-test-standard](../unit-test-standard.md) §1.6「SKIP 只用于环境不满足」的**显式例外**：quarantine 必须带票号并登记在本表，不得用它掩盖未实现功能——**不要**静默删断言、也不要只把固定 `sleep` 放大。
+   - **先查同文件既有登记（同族定位）**：诊断 / 修复一个 flake 前先读同测试文件已有的登记行：`git grep -n '<测试文件>' docs/agents/flaky-tests.md`；若是同族根因，按同一 helper / 修复方向处理，并在新登记行与 issue 正文注明「同族（#N）」；**issue 标题与登记行写根因类别，不写猜测症状**（#938 按 #900 登记行的症状写成「stderr 捕获时序」，实际是 #879 同族启动窗口缺口）。
 4. **修复形态**：优先「poll 到判据成立即早退」的等待（参照
-   `apps/master/tests/io_context_wait.h` 的 `run_io_until`），避免拿绝对时间赌 CI 机器负载。
+   `apps/master/tests/io_context_wait.h` 的 `run_io_until`），避免拿绝对时间赌 CI 机器负载；同文件已有同族登记时沿用同一 helper / 修复方向（见规则 3 同族定位）。
 5. 本表是**复盘与排障的索引**，不是门禁：不要求每次 CI 红都来登记（只有 rerun 绿才登记）；
    `gate preflight` 不检查本表格式。
 

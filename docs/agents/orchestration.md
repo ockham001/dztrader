@@ -29,6 +29,7 @@
 - **AC 现取，禁复制**：`gh issue view <n> --json body -q .body | grep -c '^- \[ \]'` 取条数，正文交给 L1 自己读。**派发 prompt 与 spec 母票收口 prompt 里都不写「X 条 AC」、不复制清单**——#696 的派发 prompt 写「14 条 AC」而 issue 实为 12 条，spec 审查者为此花调用核对；#842 的收口 prompt 写死条数（数字恰好正确）仍是同一禁止形态，收口模板见 §3。
 - **L2 的 prompt 必含硬要素（§4）**：按票裁剪步骤可以，但 §4 列出的硬要素一个都不能丢（清单只在 §4 维护）——L1 临场手写 L2 prompt（尤其母票收口时的一次性只读审计员）时会整段丢掉工具路由——本波 L2 的 5 条 `sed -n` 直打契约、17 条打 >200 行 docs 集中在这些 prompt 上（母票收口的 3 个只读审计员最集中）。派 L2 前读 [verifier-prompt.md](verifier-prompt.md) 是**触发型动作**，不是按需。
 - **等，不轮询**：L1 完成会自动通知；串行波 `wait_agent` 的 `timeout_ms` 取 `900000`–`1800000`（900–1800 秒，完成 / 消息会**立即唤醒**，长超时不多等），**不要用 300s 步长轮询**——波 763 实测 root 88 次 wait / 77 次超时，根因是把 `job_output` 的 120–180s 分段口径外推到了 `wait_agent`（两工具语义的详述处是 [ticket-closeout.md](ticket-closeout.md) §8）；等待期做只读准备（下一票 issue 摘要、台账），不要 `sleep`。**`wait_agent` 超时返回 ≠ 子代理没在干活**——超时只表示「这一段没有新输入」，不是失败信号：先 `list_agents` 看子代理还在不在树上（`running` / `inactive` 都说明它还在），活着就接着做只读准备，**不要立刻原样重等**。retro #731 实测 9 次 `wait_agent` 超时里 **8 次是超时后立刻重等同一批还在跑的子代理，多付 1,013s**；#737 一票 4 次超时、`timeout_ms` 240→300→420→480 逐次加码共 1,440s，而加码本身不产生任何信息——子代理不会因为等得久就更快交付，交付时会有通知。
+- **子代理静默结束 / `TOOL_ARGUMENTS_INVALID` 先核现场再 nudge，不重派**（#965，派发者 = Lead / L1）：子代理 turn 以无 tool-call / 无文本的静默状态结束（`outputTokens` 触顶后 reasoning-only，`turn/end reason=completed`），或报 `TOOL_ARGUMENTS_INVALID` 时，**不把它当失败重派**——先 `list_agents` + 核工作区 / issue / 产物现场（`git status --porcelain`、`gh issue view`、`.cache/` 产物是否已落盘），再用 `send_message` 给完整名 nudge，nudge 里写明「从现场继续 + **分段落盘**」（收口评论按 §3 收口模板分 3–5 段写 `.cache/<spec>-close-part-*.md`，每段约 ≤4 KB，再 `cat` 合并成 `<spec>-close.md`；禁止单次 `write` / `edit` 组装整份 30 KB 级评论，宿主会以 `TOOL_ARGUMENTS_INVALID` 终止且不落盘）。2026-12-17 波实测 5 例 reasoning-only 静默结束、4 例靠 nudge 恢复（见 §5）。
 
 - **合并后 main 要有人看（#894）**：`wait-ci.sh --pr` 在 PR MERGED 后只多打回执行
   （`main run <id> <status>/<conclusion> <url>`；仍在跑时再跟一行「不等待」提示——**只回执、不等待**）
@@ -177,11 +178,13 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
    | 决策 / 声称行为 | 来源 | 落地（子票 / 提交 / 测试） | 差异或后续票 |
    差异列**每一行都要有后续票号，或按 ticket-closeout §0 写「不跟踪 + 理由」**；不允许留空，也不允许只写自然段。
 2. 勾 AC：只勾有证据的（票号 / 提交 sha / 测试名 / CI run）；真机或当前环境不可达的保留 `- [ ] ⏳`。
-3. 关闭：**两步走**——先 `gh issue comment <spec> --body-file .cache/<spec>-close.md`，再 `gh issue close <spec> --reason completed`（不要用 `close --comment`：issue 已被 auto-close 时评论会静默丢失）。
+3. **写收口评论（分段落盘）**：收口评论与逐条符合性表按 3–5 段写进 `.cache/<spec>-close-part-*.md`（每段约 ≤4 KB），再 `cat .cache/<spec>-close-part-*.md > .cache/<spec>-close.md` 合并成 `<spec>-close.md` 后 `gh issue comment <spec> --body-file .cache/<spec>-close.md`；**禁止在单次 `write` / `edit` 里组装整份 30 KB 级评论**——宿主会以 `TOOL_ARGUMENTS_INVALID` 终止且不落盘（close-930 实测，见 orchestration §5）。
+4. 关闭：**两步走**——先按第 3 条 `gh issue comment <spec> --body-file .cache/<spec>-close.md`，再 `gh issue close <spec> --reason completed`（不要用 `close --comment`：issue 已被 auto-close 时评论会静默丢失）。
 
 ## 硬约束
 - **先有票再关**：任何「应收未收」的差异先 `./scripts/issue-create.sh --title ... --body-file .cache/issue-<n>.md` 开票（#842 → #889 先例），再关母票；无票且无 §0 理由的缺口不许关。
 - **不写验证标记**：母票没有 PR，`.cache/review/<spec>-*.done` 不适用——不写、也不在评论 / 报告里声称有（ticket-closeout §6）。
+- **收口评论分段落盘**：按交付物第 3 条，禁止在单次 `write` / `edit` 里组装整份 30 KB 级评论（宿主会以 `TOOL_ARGUMENTS_INVALID` 终止且不落盘，close-930 实测）；分 3–5 段写 `.cache/<spec>-close-part-*.md`（每段约 ≤4 KB）再 `cat` 合并成 `<spec>-close.md`。
 - 不出现 AC 数字：评论与报告都不写「共 X 条」，条数一律现取（反例见 orchestration §5）。
 - `apps/ctp/md/` 仍需用户确认；发现代码漂移只记录 / 开票，不顺手改。
 ```
@@ -223,6 +226,8 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
 | `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
 | 整份 `read` 长文档 | 整读代价（次数 / 字节 / 逐节明细）见 §3 开工前置第 1 条 | `contract_slice.py <stem> §N` 按节取（**数字只在 §3 开工前置第 1 条维护**） |
+| 单次 `write` / `edit` 组装整份 30 KB 级收口评论 | 宿主以 `TOOL_ARGUMENTS_INVALID` 终止且不落盘（close-930 实测：issue #930 仍 OPEN、comments=0、AC 未勾） | 按 3–5 段写 `.cache/<spec>-close-part-*.md`（每段约 ≤4 KB）再 `cat` 合并成 `<spec>-close.md` 后 `gh issue comment --body-file`（§3 收口模板） |
+| 子代理 turn 以无 tool-call / 无文本的静默状态结束，或报 `TOOL_ARGUMENTS_INVALID` | 派发者把它当失败重派 / 丢掉现场：close-930 turn 2 用单次 `write` 组装整份评论被终止且不落盘；本波 5 例 reasoning-only 静默结束，4 例靠 nudge 恢复 | 先 `list_agents` + 核工作区 / issue / 产物现场（**不重派**），再 `send_message` 给完整名 nudge，写明「从现场继续 + 分 3–5 段写 `.cache/<spec>-close-part-*.md` 再 `cat` 合并」；见 §3 收口模板 |
 | Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
 | L1 每轮跑整轮门禁 | 审查修复提交让整轮作废（本波 1,208s 算力白花） | 整轮只在最终 HEAD 跑一次（[ticket-closeout.md](ticket-closeout.md) §2） |
 
