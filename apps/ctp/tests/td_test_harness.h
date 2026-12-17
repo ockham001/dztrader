@@ -436,6 +436,79 @@ private:
                 session_->on_err_rtn_bank_balance(field);
                 return;
             }
+            // #936 银行发起 / 冲正 10 回调
+            case FakeCallbackKind::kRtnFromBankToFutureByBank: {
+                OnRtnFromBankToFutureByBankField field{};
+                field.rsp_transfer = callback.rsp_transfer.value_or(CThostFtdcRspTransferField{});
+                field.account_id = account_id;
+                session_->on_rtn_bank_to_future_by_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnFromFutureToBankByBank: {
+                OnRtnFromFutureToBankByBankField field{};
+                field.rsp_transfer = callback.rsp_transfer.value_or(CThostFtdcRspTransferField{});
+                field.account_id = account_id;
+                session_->on_rtn_future_to_bank_by_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromBankToFutureByBank: {
+                OnRtnRepealFromBankToFutureByBankField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_bank_to_future_by_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromFutureToBankByBank: {
+                OnRtnRepealFromFutureToBankByBankField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_future_to_bank_by_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromBankToFutureByFuture: {
+                OnRtnRepealFromBankToFutureByFutureField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_bank_to_future_by_future(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromFutureToBankByFuture: {
+                OnRtnRepealFromFutureToBankByFutureField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_future_to_bank_by_future(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromBankToFutureByFutureManual: {
+                OnRtnRepealFromBankToFutureByFutureManualField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_bank_to_future_by_future_manual(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnRepealFromFutureToBankByFutureManual: {
+                OnRtnRepealFromFutureToBankByFutureManualField field{};
+                field.rsp_repeal = callback.rsp_repeal.value_or(CThostFtdcRspRepealField{});
+                field.account_id = account_id;
+                session_->on_rtn_repeal_future_to_bank_by_future_manual(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnRepealBankToFutureByFutureManual: {
+                OnErrRtnRepealBankToFutureByFutureManualField field{};
+                field.req_repeal = callback.req_repeal;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_repeal_bank_to_future_by_future_manual(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnRepealFutureToBankByFutureManual: {
+                OnErrRtnRepealFutureToBankByFutureManualField field{};
+                field.req_repeal = callback.req_repeal;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_repeal_future_to_bank_by_future_manual(field);
+                return;
+            }
         }
     }
 

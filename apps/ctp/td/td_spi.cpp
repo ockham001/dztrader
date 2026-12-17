@@ -664,6 +664,174 @@ void TdSpi::OnErrRtnQueryBankBalanceByFuture(CThostFtdcReqQueryAccountField* pRe
     }
 }
 
+// ============================================================================
+// 银行发起 / 冲正回调（#936）
+// ============================================================================
+
+void TdSpi::OnRtnFromBankToFutureByBank(CThostFtdcRspTransferField* pRspTransfer) {
+    if (pRspTransfer == nullptr) {
+        SPDLOG_WARN("td rtn from bank to future by bank null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnFromBankToFutureByBank,
+                           new OnRtnFromBankToFutureByBankField{.rsp_transfer = *pRspTransfer,
+                                                                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td rtn from bank to future by bank push failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnFromFutureToBankByBank(CThostFtdcRspTransferField* pRspTransfer) {
+    if (pRspTransfer == nullptr) {
+        SPDLOG_WARN("td rtn from future to bank by bank null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnFromFutureToBankByBank,
+                           new OnRtnFromFutureToBankByBankField{.rsp_transfer = *pRspTransfer,
+                                                                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td rtn from future to bank by bank push failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromBankToFutureByBank(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from bank to future by bank null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByBank,
+                           new OnRtnRepealFromBankToFutureByBankField{.rsp_repeal = *pRspRepeal,
+                                                                      .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from bank to future by bank push failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromFutureToBankByBank(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from future to bank by bank null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByBank,
+                           new OnRtnRepealFromFutureToBankByBankField{.rsp_repeal = *pRspRepeal,
+                                                                      .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from future to bank by bank push failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromBankToFutureByFuture(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from bank to future by future null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByFuture,
+                           new OnRtnRepealFromBankToFutureByFutureField{.rsp_repeal = *pRspRepeal,
+                                                                        .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from bank to future by future push failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromFutureToBankByFuture(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from future to bank by future null | account={}", account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByFuture,
+                           new OnRtnRepealFromFutureToBankByFutureField{.rsp_repeal = *pRspRepeal,
+                                                                        .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from future to bank by future push failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromBankToFutureByFutureManual(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from bank to future by future manual null | account={}",
+                    account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromBankToFutureByFutureManual,
+                           new OnRtnRepealFromBankToFutureByFutureManualField{
+                               .rsp_repeal = *pRspRepeal, .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from bank to future by future manual push failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnRtnRepealFromFutureToBankByFutureManual(CThostFtdcRspRepealField* pRspRepeal) {
+    if (pRspRepeal == nullptr) {
+        SPDLOG_WARN("td rtn repeal from future to bank by future manual null | account={}",
+                    account_id_);
+        return;
+    }
+    try {
+        event_queue_->push(EventType::OnRtnRepealFromFutureToBankByFutureManual,
+                           new OnRtnRepealFromFutureToBankByFutureManualField{
+                               .rsp_repeal = *pRspRepeal, .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td rtn repeal from future to bank by future manual push failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnErrRtnRepealBankToFutureByFutureManual(CThostFtdcReqRepealField* pReqRepeal,
+                                                     CThostFtdcRspInfoField* pRspInfo) {
+    try {
+        event_queue_->push(
+            EventType::OnErrRtnRepealBankToFutureByFutureManual,
+            new OnErrRtnRepealBankToFutureByFutureManualField{
+                .req_repeal = pReqRepeal ? std::make_optional(*pReqRepeal) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td err rtn repeal bank to future by future manual push failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
+void TdSpi::OnErrRtnRepealFutureToBankByFutureManual(CThostFtdcReqRepealField* pReqRepeal,
+                                                     CThostFtdcRspInfoField* pRspInfo) {
+    try {
+        event_queue_->push(
+            EventType::OnErrRtnRepealFutureToBankByFutureManual,
+            new OnErrRtnRepealFutureToBankByFutureManualField{
+                .req_repeal = pReqRepeal ? std::make_optional(*pReqRepeal) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td err rtn repeal future to bank by future manual push failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    }
+}
+
 // NOLINTEND
 
 }  // namespace dztrader::ctp

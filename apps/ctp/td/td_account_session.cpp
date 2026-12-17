@@ -809,13 +809,13 @@ void AccountSession::disconnect(bool notify_user) {
     password_pending_.clear();  // #931: 断线/登出后迟到的改密响应不得回写会话或配置
     // #932: 在途出入金与去重状态随断线/登出作废
     transfer_pending_.clear();
-    transfer_settled_order_.clear();
-    transfer_settled_keys_.clear();
+    transfer_settled_.clear();
     // #934: 在途银行余额查询与去重状态随断线/登出作废
     cancel_bank_balance_timer();
     bank_balance_pending_.clear();
-    bank_balance_settled_order_.clear();
-    bank_balance_settled_keys_.clear();
+    bank_balance_settled_.clear();
+    // #936: 银行发起/冲正事件去重状态随断线/登出作废
+    bank_event_settled_.clear();
     api_->RegisterSpi(nullptr);
     api_->Release();
     api_ = nullptr;
@@ -891,13 +891,13 @@ void AccountSession::on_front_disconnected(int reason) {
     password_pending_.clear();  // #931: 在途改密随断线作废（迟到响应按未命中丢弃）
     // #932: 在途出入金与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
     transfer_pending_.clear();
-    transfer_settled_order_.clear();
-    transfer_settled_keys_.clear();
+    transfer_settled_.clear();
     // #934: 在途银行余额查询与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
     cancel_bank_balance_timer();
     bank_balance_pending_.clear();
-    bank_balance_settled_order_.clear();
-    bank_balance_settled_keys_.clear();
+    bank_balance_settled_.clear();
+    // #936: 银行发起/冲正事件去重状态随断线/登出作废
+    bank_event_settled_.clear();
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
     // phase()==kQueryPosition 门挡住不推进不发资金查询, 5min 兜底同门被挡
@@ -4537,17 +4537,7 @@ bool AccountSession::transfer_result_is_duplicate(int32_t dedup_request_id,
     const std::string key =
         std::format("{}|{}|{:016x}|{}|{}|{}", dedup_request_id, trade_code,
                     std::bit_cast<uint64_t>(trade_amount), error_id, transfer_status, time);
-    if (transfer_settled_keys_.contains(key)) {
-        return true;
-    }
-    constexpr std::size_t kMaxSettledKeys = 64;
-    transfer_settled_order_.push_back(key);
-    transfer_settled_keys_.insert(key);
-    while (transfer_settled_order_.size() > kMaxSettledKeys) {
-        transfer_settled_keys_.erase(transfer_settled_order_.front());
-        transfer_settled_order_.pop_front();
-    }
-    return false;
+    return !transfer_settled_.insert(key);
 }
 
 int AccountSession::resolve_transfer_pending(const TransferBusinessKey& keys,
@@ -4910,6 +4900,358 @@ void AccountSession::on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutur
     }
 }
 
+// === 银行发起 / 冲正回调（外部资金变化事件源 / #936） ===
+// 这 10 个回调无本地请求：只做「去重 → 置脏资金刷新 + 转账流水重查 → 一条 NOTIFY_UI
+// (popup=false) → 日志」。不写任何帧、不写转账流水表、不碰任何 pending、不改状态机。
+
+namespace {
+
+/// 读取 CTP 定长字段为字符串 (按数组长度截断, 不假定 NUL 终止).
+template <std::size_t N>
+std::string ctp_field_text(const char (&text)[N]) {
+    std::size_t len = 0;
+    while (len < N && text[len] != '\0') {
+        ++len;
+    }
+    return std::string(text, len);
+}
+
+/// 银行发起转账事件去重键 (#936)：事件种类 + 流水号/金额位模式/状态/时间。
+std::string bank_transfer_event_key(std::string_view event_name,
+                                    const CThostFtdcRspTransferField& rt) {
+    return std::format(
+        "{}|trade_code={}|trade_amount={:016x}|plate_serial={}|bank_serial={}|future_serial={}|"
+        "error_id={}|transfer_status={}|trade_date={}|trade_time={}",
+        event_name, ctp_field_text(rt.TradeCode), std::bit_cast<uint64_t>(rt.TradeAmount),
+        rt.PlateSerial, ctp_field_text(rt.BankSerial), rt.FutureSerial, rt.ErrorID,
+        rt.TransferStatus, ctp_field_text(rt.TradeDate), ctp_field_text(rt.TradeTime));
+}
+
+/// 冲正结果事件去重键 (#936)：事件种类 + 被冲正/冲正流水号/金额位模式/状态/时间/次数。
+std::string bank_repeal_event_key(std::string_view event_name, const CThostFtdcRspRepealField& rp) {
+    return std::format(
+        "{}|trade_code={}|trade_amount={:016x}|plate_repeal={}|bank_repeal={}|future_repeal={}|"
+        "bank_serial={}|plate_serial={}|future_serial={}|error_id={}|transfer_status={}|"
+        "trade_date={}|trade_time={}|repeal_interval={}|repealed_times={}",
+        event_name, ctp_field_text(rp.TradeCode), std::bit_cast<uint64_t>(rp.TradeAmount),
+        rp.PlateRepealSerial, ctp_field_text(rp.BankRepealSerial), rp.FutureRepealSerial,
+        ctp_field_text(rp.BankSerial), rp.PlateSerial, rp.FutureSerial, rp.ErrorID,
+        rp.TransferStatus, ctp_field_text(rp.TradeDate), ctp_field_text(rp.TradeTime),
+        rp.RepealTimeInterval, rp.RepealedTimes);
+}
+
+/// 手工冲正错误键的可选 req 分组 (#936)：req 为空时也给出稳定占位。
+std::string bank_repeal_req_key_fields(const CThostFtdcReqRepealField* req) {
+    if (req == nullptr) {
+        return "req=null";
+    }
+    return std::format(
+        "req=present|trade_code={}|trade_amount={:016x}|plate_repeal={}|bank_repeal={}|"
+        "future_repeal={}|bank_serial={}|plate_serial={}|future_serial={}|transfer_status={}|"
+        "trade_date={}|trade_time={}|repeal_interval={}|repealed_times={}",
+        ctp_field_text(req->TradeCode), std::bit_cast<uint64_t>(req->TradeAmount),
+        req->PlateRepealSerial, ctp_field_text(req->BankRepealSerial), req->FutureRepealSerial,
+        ctp_field_text(req->BankSerial), req->PlateSerial, req->FutureSerial, req->TransferStatus,
+        ctp_field_text(req->TradeDate), ctp_field_text(req->TradeTime), req->RepealTimeInterval,
+        req->RepealedTimes);
+}
+
+}  // namespace
+
+bool AccountSession::bank_event_is_duplicate(const std::string& key) {
+    return !bank_event_settled_.insert(key);
+}
+
+void AccountSession::notify_bank_event(DzNotifyLevel level,
+                                       const std::string& message,
+                                       std::string_view event_name) {
+    if (!notify_) {
+        return;
+    }
+    try {
+        notify_(level, message, /*popup=*/false);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td bank event notify failed | account={} event={} error=\"{}\"", account_id_,
+                     event_name, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("td bank event notify failed | account={} event={} error=unknown_exception",
+                     account_id_, event_name);
+    }
+}
+
+void AccountSession::on_bank_transfer_rtn(std::string_view event_name,
+                                          std::string_view direction_trade_code,
+                                          const CThostFtdcRspTransferField& rt) {
+    const std::string trade_code = ctp_field_text(rt.TradeCode);
+    const double trade_amount = rt.TradeAmount;
+    const int error_id = rt.ErrorID;
+    const std::string transfer_status =
+        rt.TransferStatus == '\0' ? std::string() : std::string(1, rt.TransferStatus);
+    // 柜台 ErrorMsg 可能回显银行/期货密码：先解码再脱敏，日志与通知只用脱敏结果。
+    const std::string error_msg = redact_transfer_secrets(dztrader::to_utf8_from_gbk(rt.ErrorMsg),
+                                                          rt.BankPassWord, rt.Password);
+    if (bank_event_is_duplicate(bank_transfer_event_key(event_name, rt))) {
+        SPDLOG_INFO(
+            "td bank transfer rtn duplicated | account={} event={} trade_code={} error_id={}",
+            account_id_, event_name, trade_code, error_id);
+        return;
+    }
+    mark_fund_refresh_dirty();
+    mark_transfer_serials_dirty();
+    if (error_id != 0) {
+        const std::string reason = result_failure_reason(error_msg, error_id);
+        notify_bank_event(DZ_NOTIFY_ERROR,
+                          bank_transfer_initiated_failed_message(
+                              display_name(), direction_trade_code, trade_amount, reason),
+                          event_name);
+        SPDLOG_WARN(
+            "td bank transfer rtn | account={} event={} trade_code={} amount={} error_id={} "
+            "transfer_status={} error=\"{}\"",
+            account_id_, event_name, trade_code, trade_amount, error_id, transfer_status,
+            error_msg);
+        return;
+    }
+    if (transfer_status == "1") {
+        notify_bank_event(DZ_NOTIFY_WARN,
+                          bank_transfer_initiated_reversed_message(
+                              display_name(), direction_trade_code, trade_amount),
+                          event_name);
+        SPDLOG_WARN(
+            "td bank transfer rtn | account={} event={} trade_code={} amount={} error_id={} "
+            "transfer_status={}",
+            account_id_, event_name, trade_code, trade_amount, error_id, transfer_status);
+        return;
+    }
+    notify_bank_event(
+        DZ_NOTIFY_INFO,
+        bank_transfer_initiated_message(display_name(), direction_trade_code, trade_amount),
+        event_name);
+    SPDLOG_INFO(
+        "td bank transfer rtn | account={} event={} trade_code={} amount={} error_id={} "
+        "transfer_status={}",
+        account_id_, event_name, trade_code, trade_amount, error_id, transfer_status);
+}
+
+void AccountSession::on_bank_repeal_rtn(std::string_view event_name,
+                                        std::string_view direction_trade_code,
+                                        const CThostFtdcRspRepealField& rp) {
+    const std::string trade_code = ctp_field_text(rp.TradeCode);
+    const double trade_amount = rp.TradeAmount;
+    const int error_id = rp.ErrorID;
+    const std::string error_msg = redact_transfer_secrets(dztrader::to_utf8_from_gbk(rp.ErrorMsg),
+                                                          rp.BankPassWord, rp.Password);
+    if (bank_event_is_duplicate(bank_repeal_event_key(event_name, rp))) {
+        SPDLOG_INFO("td bank repeal rtn duplicated | account={} event={} trade_code={} error_id={}",
+                    account_id_, event_name, trade_code, error_id);
+        return;
+    }
+    mark_fund_refresh_dirty();
+    mark_transfer_serials_dirty();
+    if (error_id != 0) {
+        const std::string reason = result_failure_reason(error_msg, error_id);
+        notify_bank_event(DZ_NOTIFY_ERROR,
+                          transfer_repeal_failed_message(display_name(), direction_trade_code,
+                                                         trade_amount, reason),
+                          event_name);
+        SPDLOG_WARN(
+            "td bank repeal rtn | account={} event={} trade_code={} amount={} error_id={} "
+            "error=\"{}\"",
+            account_id_, event_name, trade_code, trade_amount, error_id, error_msg);
+        return;
+    }
+    notify_bank_event(DZ_NOTIFY_WARN,
+                      transfer_reversed_message(display_name(), direction_trade_code, trade_amount),
+                      event_name);
+    SPDLOG_INFO("td bank repeal rtn | account={} event={} trade_code={} amount={} error_id={}",
+                account_id_, event_name, trade_code, trade_amount, error_id);
+}
+
+void AccountSession::on_bank_manual_repeal_err(
+    std::string_view event_name,
+    std::string_view direction_trade_code,
+    const std::optional<CThostFtdcReqRepealField>& req_repeal,
+    const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
+    std::string error_msg =
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
+    const char* bank_password = req_repeal ? req_repeal->BankPassWord : "";
+    const char* future_password = req_repeal ? req_repeal->Password : "";
+    error_msg = redact_transfer_secrets(error_msg, bank_password, future_password);
+    const std::string trade_code =
+        req_repeal ? ctp_field_text(req_repeal->TradeCode) : std::string();
+    const std::optional<double> amount =
+        req_repeal ? std::make_optional(req_repeal->TradeAmount) : std::nullopt;
+    const std::string key = std::format(
+        "{}|{}|error_id={}|error_msg={}", event_name,
+        bank_repeal_req_key_fields(req_repeal ? &*req_repeal : nullptr), error_id, error_msg);
+    if (bank_event_is_duplicate(key)) {
+        SPDLOG_INFO(
+            "td bank manual repeal err duplicated | account={} event={} trade_code={} error_id={}",
+            account_id_, event_name, trade_code, error_id);
+        return;
+    }
+    mark_fund_refresh_dirty();
+    mark_transfer_serials_dirty();
+    const std::string reason = result_failure_reason(error_msg, error_id);
+    notify_bank_event(
+        DZ_NOTIFY_ERROR,
+        transfer_manual_repeal_failed_message(display_name(), direction_trade_code, amount, reason),
+        event_name);
+    SPDLOG_WARN(
+        "td bank manual repeal err | account={} event={} trade_code={} error_id={} error=\"{}\"",
+        account_id_, event_name, trade_code, error_id, error_msg);
+}
+
+void AccountSession::on_rtn_bank_to_future_by_bank(const OnRtnFromBankToFutureByBankField& f) {
+    try {
+        on_bank_transfer_rtn("OnRtnFromBankToFutureByBank", "202001", f.rsp_transfer);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_bank_to_future_by_bank failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("td on_rtn_bank_to_future_by_bank failed | account={} error=unknown_exception",
+                     account_id_);
+    }
+}
+
+void AccountSession::on_rtn_future_to_bank_by_bank(const OnRtnFromFutureToBankByBankField& f) {
+    try {
+        on_bank_transfer_rtn("OnRtnFromFutureToBankByBank", "202002", f.rsp_transfer);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_future_to_bank_by_bank failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("td on_rtn_future_to_bank_by_bank failed | account={} error=unknown_exception",
+                     account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_bank_to_future_by_bank(
+    const OnRtnRepealFromBankToFutureByBankField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByBank", "202001", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_repeal_bank_to_future_by_bank failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_bank_to_future_by_bank failed | account={} error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_future_to_bank_by_bank(
+    const OnRtnRepealFromFutureToBankByBankField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByBank", "202002", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_repeal_future_to_bank_by_bank failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_future_to_bank_by_bank failed | account={} error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_bank_to_future_by_future(
+    const OnRtnRepealFromBankToFutureByFutureField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByFuture", "202001", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_repeal_bank_to_future_by_future failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_bank_to_future_by_future failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_future_to_bank_by_future(
+    const OnRtnRepealFromFutureToBankByFutureField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByFuture", "202002", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td on_rtn_repeal_future_to_bank_by_future failed | account={} error=\"{}\"",
+                     account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_future_to_bank_by_future failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_bank_to_future_by_future_manual(
+    const OnRtnRepealFromBankToFutureByFutureManualField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByFutureManual", "202001", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_bank_to_future_by_future_manual failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_bank_to_future_by_future_manual failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_rtn_repeal_future_to_bank_by_future_manual(
+    const OnRtnRepealFromFutureToBankByFutureManualField& f) {
+    try {
+        on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByFutureManual", "202002", f.rsp_repeal);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_future_to_bank_by_future_manual failed | account={} error=\"{}\"",
+            account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_rtn_repeal_future_to_bank_by_future_manual failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual(
+    const OnErrRtnRepealBankToFutureByFutureManualField& f) {
+    try {
+        on_bank_manual_repeal_err("OnErrRtnRepealBankToFutureByFutureManual", "202001",
+                                  f.req_repeal, f.rsp_info);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td on_err_rtn_repeal_bank_to_future_by_future_manual failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_err_rtn_repeal_bank_to_future_by_future_manual failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
+void AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual(
+    const OnErrRtnRepealFutureToBankByFutureManualField& f) {
+    try {
+        on_bank_manual_repeal_err("OnErrRtnRepealFutureToBankByFutureManual", "202002",
+                                  f.req_repeal, f.rsp_info);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR(
+            "td on_err_rtn_repeal_future_to_bank_by_future_manual failed | account={} "
+            "error=\"{}\"",
+            account_id_, e.what());
+    } catch (...) {
+        SPDLOG_ERROR(
+            "td on_err_rtn_repeal_future_to_bank_by_future_manual failed | account={} "
+            "error=unknown_exception",
+            account_id_);
+    }
+}
+
 // === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
 
 void AccountSession::cancel_bank_balance_timer() {
@@ -4955,17 +5297,7 @@ bool AccountSession::bank_balance_result_is_duplicate(int32_t dedup_request_id,
             ? std::format("id|{}", dedup_request_id)
             : std::format("key|{}|{}|{}|{}|{}|{}", bank_id, bank_account, error_id,
                           amount_pattern(bank_use_amount), amount_pattern(bank_fetch_amount), time);
-    if (bank_balance_settled_keys_.contains(key)) {
-        return true;
-    }
-    constexpr std::size_t kMaxSettledKeys = 64;
-    bank_balance_settled_order_.push_back(key);
-    bank_balance_settled_keys_.insert(key);
-    while (bank_balance_settled_order_.size() > kMaxSettledKeys) {
-        bank_balance_settled_keys_.erase(bank_balance_settled_order_.front());
-        bank_balance_settled_order_.pop_front();
-    }
-    return false;
+    return !bank_balance_settled_.insert(key);
 }
 
 int AccountSession::resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,

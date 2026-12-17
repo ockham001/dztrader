@@ -92,6 +92,17 @@ TEST(TdEventsTest, EventTypeValues) {
     EXPECT_EQ(static_cast<int>(EventType::OnRspQueryBankAccountMoneyByFuture), 128);
     EXPECT_EQ(static_cast<int>(EventType::OnRtnQueryBankBalanceByFuture), 129);
     EXPECT_EQ(static_cast<int>(EventType::OnErrRtnQueryBankBalanceByFuture), 130);
+    // #936 银行发起/冲正 10 回调：131-140 追加，不改旧号。
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromBankToFutureByBank), 131);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnFromFutureToBankByBank), 132);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByBank), 133);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByBank), 134);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByFuture), 135);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByFuture), 136);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromBankToFutureByFutureManual), 137);
+    EXPECT_EQ(static_cast<int>(EventType::OnRtnRepealFromFutureToBankByFutureManual), 138);
+    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealBankToFutureByFutureManual), 139);
+    EXPECT_EQ(static_cast<int>(EventType::OnErrRtnRepealFutureToBankByFutureManual), 140);
 }
 
 TEST(TdEventsTest, TransferEventFieldsHaveAccountIdAndOptionalPayload) {
@@ -143,6 +154,64 @@ TEST(TdEventsTest, BankBalanceEventFieldsHaveAccountIdAndOptionalPayload) {
     err.rsp_info = CThostFtdcRspInfoField{};
     EXPECT_TRUE(err.req_query_account.has_value());
     EXPECT_TRUE(err.rsp_info.has_value());
+}
+
+TEST(TdEventsTest, BankInitiatedAndRepealEventFieldsHaveAccountIdAndPayload) {
+    // 2 个银行发起：RspTransfer + account_id；6 个冲正结果：RspRepeal + account_id。
+    OnRtnFromBankToFutureByBankField bank_in{};
+    bank_in.account_id = "acc1";
+    bank_in.rsp_transfer.TradeAmount = 100.0;
+    EXPECT_EQ(bank_in.account_id, "acc1");
+    EXPECT_DOUBLE_EQ(bank_in.rsp_transfer.TradeAmount, 100.0);
+    OnRtnFromFutureToBankByBankField bank_out{};
+    bank_out.account_id = "acc1";
+    bank_out.rsp_transfer.TradeCode[0] = '2';
+    EXPECT_EQ(bank_out.account_id, "acc1");
+    EXPECT_EQ(bank_out.rsp_transfer.TradeCode[0], '2');
+
+    OnRtnRepealFromBankToFutureByBankField repeal1{};
+    repeal1.account_id = "acc1";
+    repeal1.rsp_repeal.TradeAmount = 55.0;
+    EXPECT_EQ(repeal1.account_id, "acc1");
+    EXPECT_DOUBLE_EQ(repeal1.rsp_repeal.TradeAmount, 55.0);
+    OnRtnRepealFromFutureToBankByBankField repeal2{};
+    repeal2.account_id = "acc1";
+    repeal2.rsp_repeal.ErrorID = 3;
+    EXPECT_EQ(repeal2.rsp_repeal.ErrorID, 3);
+    OnRtnRepealFromBankToFutureByFutureField repeal3{};
+    repeal3.account_id = "acc1";
+    repeal3.rsp_repeal.RepealedTimes = 2;
+    EXPECT_EQ(repeal3.rsp_repeal.RepealedTimes, 2);
+    OnRtnRepealFromFutureToBankByFutureField repeal4{};
+    repeal4.account_id = "acc1";
+    repeal4.rsp_repeal.TransferStatus = '1';
+    EXPECT_EQ(repeal4.rsp_repeal.TransferStatus, '1');
+    OnRtnRepealFromBankToFutureByFutureManualField repeal5{};
+    repeal5.account_id = "acc1";
+    repeal5.rsp_repeal.PlateRepealSerial = 9;
+    EXPECT_EQ(repeal5.rsp_repeal.PlateRepealSerial, 9);
+    OnRtnRepealFromFutureToBankByFutureManualField repeal6{};
+    repeal6.account_id = "acc1";
+    repeal6.rsp_repeal.BankSerial[0] = 'B';
+    EXPECT_EQ(repeal6.account_id, "acc1");
+    EXPECT_EQ(repeal6.rsp_repeal.BankSerial[0], 'B');
+
+    // 2 个手工冲正错误：req_repeal / rsp_info 均可空承载，account_id 在末尾。
+    OnErrRtnRepealBankToFutureByFutureManualField manual_in{};
+    manual_in.account_id = "acc1";
+    EXPECT_FALSE(manual_in.req_repeal.has_value());
+    EXPECT_FALSE(manual_in.rsp_info.has_value());
+    manual_in.req_repeal = CThostFtdcReqRepealField{};
+    manual_in.rsp_info = CThostFtdcRspInfoField{};
+    EXPECT_TRUE(manual_in.req_repeal.has_value());
+    EXPECT_TRUE(manual_in.rsp_info.has_value());
+    OnErrRtnRepealFutureToBankByFutureManualField manual_out{};
+    manual_out.account_id = "acc1";
+    manual_out.rsp_info = CThostFtdcRspInfoField{};
+    manual_out.rsp_info->ErrorID = 17;
+    EXPECT_FALSE(manual_out.req_repeal.has_value());
+    ASSERT_TRUE(manual_out.rsp_info.has_value());
+    EXPECT_EQ(manual_out.rsp_info->ErrorID, 17);
 }
 
 // --- Layout 测试: sizeof + offsetof 断言 (Plan 1 审查 Minor 修复) ---
@@ -237,6 +306,27 @@ TEST(TdEventsTest, TdDeleteEventDataAllTdTypes) {
         EventType::OnRtnQueryBankBalanceByFuture);
     expect_freed_exactly_once<OnErrRtnQueryBankBalanceByFutureField>(
         EventType::OnErrRtnQueryBankBalanceByFuture);
+    // #936 银行发起/冲正 10 事件：delete_data 必须恰好释放一次。
+    expect_freed_exactly_once<OnRtnFromBankToFutureByBankField>(
+        EventType::OnRtnFromBankToFutureByBank);
+    expect_freed_exactly_once<OnRtnFromFutureToBankByBankField>(
+        EventType::OnRtnFromFutureToBankByBank);
+    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByBankField>(
+        EventType::OnRtnRepealFromBankToFutureByBank);
+    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByBankField>(
+        EventType::OnRtnRepealFromFutureToBankByBank);
+    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureField>(
+        EventType::OnRtnRepealFromBankToFutureByFuture);
+    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureField>(
+        EventType::OnRtnRepealFromFutureToBankByFuture);
+    expect_freed_exactly_once<OnRtnRepealFromBankToFutureByFutureManualField>(
+        EventType::OnRtnRepealFromBankToFutureByFutureManual);
+    expect_freed_exactly_once<OnRtnRepealFromFutureToBankByFutureManualField>(
+        EventType::OnRtnRepealFromFutureToBankByFutureManual);
+    expect_freed_exactly_once<OnErrRtnRepealBankToFutureByFutureManualField>(
+        EventType::OnErrRtnRepealBankToFutureByFutureManual);
+    expect_freed_exactly_once<OnErrRtnRepealFutureToBankByFutureManualField>(
+        EventType::OnErrRtnRepealFutureToBankByFutureManual);
     expect_freed_exactly_once<OnRspUserPasswordUpdateField>(EventType::OnRspUserPasswordUpdate);
     expect_freed_exactly_once<OnRspTradingAccountPasswordUpdateField>(
         EventType::OnRspTradingAccountPasswordUpdate);

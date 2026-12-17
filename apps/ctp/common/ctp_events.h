@@ -70,6 +70,19 @@ enum class EventType : int16_t {
     OnRspQueryBankAccountMoneyByFuture = 128,  ///< 银行余额查询响应 (OnRsp, #934)
     OnRtnQueryBankBalanceByFuture = 129,       ///< 银行余额查询结果通知 (OnRtn, #934)
     OnErrRtnQueryBankBalanceByFuture = 130,    ///< 银行余额查询错误回报 (OnErrRtn, #934)
+    // 银行发起/冲正 10 回调 (#936): 只作外部资金变化事件源 (置脏刷新/重查 + 通知).
+    OnRtnFromBankToFutureByBank = 131,                ///< 银行发起入金通知 (OnRtn)
+    OnRtnFromFutureToBankByBank = 132,                ///< 银行发起出金通知 (OnRtn)
+    OnRtnRepealFromBankToFutureByBank = 133,          ///< 银行发起入金冲正结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByBank = 134,          ///< 银行发起出金冲正结果 (OnRtn)
+    OnRtnRepealFromBankToFutureByFuture = 135,        ///< 期货发起入金冲正结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByFuture = 136,        ///< 期货发起出金冲正结果 (OnRtn)
+    OnRtnRepealFromBankToFutureByFutureManual = 137,  ///< 手工冲正入金结果 (OnRtn)
+    OnRtnRepealFromFutureToBankByFutureManual = 138,  ///< 手工冲正出金结果 (OnRtn)
+    OnErrRtnRepealBankToFutureByFutureManual = 139,   ///< 手工冲正入金错误回报 (OnErrRtn)
+    OnErrRtnRepealFutureToBankByFutureManual = 140,   ///< 手工冲正出金错误回报 (OnErrRtn)
+    // #936 明确不接入的 3 个银行账户管理回调 (非资金变化事件源, 不入队):
+    // OnRtnOpenAccountByBank / OnRtnCancelAccountByBank / OnRtnChangeAccountByBank
 };
 
 /// SPI 线程到主线程的事件载体。
