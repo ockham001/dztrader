@@ -317,10 +317,10 @@ file(GLOB TD_CTP_TESTS CONFIGURE_DEPENDS
 )
 foreach(testfile ${TD_CTP_TESTS})
     get_filename_component(testname ${testfile} NAME_WE)
-    # 七个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
+    # 八个 AccountSession 测试目标（td_cancel_order_test #906 / td_place_order_validation_test
     # #907 / td_position_lifecycle_test #908 / td_login_chain_test #909 /
     # td_query_channel_test #909 / td_order_report_test #910 /
-    # td_session_lifecycle_test #910）与 #911 新增的装配/L3 专项目标
+    # td_session_lifecycle_test #910 / td_bank_balance_test #934）与 #911 新增的装配/L3 专项目标
     # （td_api_assembly_test / td_l3_concurrency_test）均已改链假 CTP 库（ADR 0085）：
     # 导入表不含 thosttraderapi_se.dll，Windows 上不再需要在测试发现之前把真实 CTP DLL
     # 拷到 exe 旁边（否则 gtest_discover_tests 会报 STATUS_DLL_NOT_FOUND 0xc0000135）。
@@ -464,7 +464,8 @@ foreach(testfile ${TD_CTP_TESTS})
        testname STREQUAL "td_login_chain_test" OR
        testname STREQUAL "td_query_channel_test" OR
        testname STREQUAL "td_order_report_test" OR
-       testname STREQUAL "td_session_lifecycle_test")
+       testname STREQUAL "td_session_lifecycle_test" OR
+       testname STREQUAL "td_bank_balance_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
             td/td_ctp_mapping.cpp td/td_order_plan.cpp
@@ -493,8 +494,8 @@ endforeach()
 # td 测试目标的 CTP 链接面（按字面目标名显式声明，#906 / ADR 0085）
 # - 只用到厂商头结构体定义的目标 → dztd_ctp_headers（不链任何运行库）；
 # - 撤单（#906 首个试点）、报单校验（#907）、生命周期（#908）、登录链与查询通道新场景
-#   （#909）、报单回报与会话生命周期新场景（#910）这七个 AccountSession 测试目标，以及
-#   TdApi 装配/L3 专项（#911）两个目标 → 假 CTP 库 dztd_ctp_fake（不链真实库）；
+#   （#909）、报单回报与会话生命周期新场景（#910）、银行余额查询（#934）这八个 AccountSession
+#   测试目标，以及 TdApi 装配/L3 专项（#911）两个目标 → 假 CTP 库 dztd_ctp_fake（不链真实库）；
 # - 生产目标链接不变（dzmd_ctp / dztd_ctp / dztd_ctp_tts / dz_live_cli 各自声明）。
 # 同一目标同时链真实 CTP 库与假 CTP 库会被 scripts/check_ctp_link_split.py 在 preflight 拦下。
 # ============================================================
@@ -517,6 +518,8 @@ target_link_libraries(dztd_ctp_td_query_channel_test PRIVATE
 target_link_libraries(dztd_ctp_td_order_report_test PRIVATE
     dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 target_link_libraries(dztd_ctp_td_session_lifecycle_test PRIVATE
+    dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
+target_link_libraries(dztd_ctp_td_bank_balance_test PRIVATE
     dztdstore dzmarketstore dzshm dzshm_test_support dztd_ctp_fake)
 # #911：真实 TdApi 编排（自身创建 PersistWriter/OrderIdMeta/事件通道 reader+writer）+
 # 夹具的 SHM 帧读取/清理工具；只链假 CTP 库（生产 open() 经静态 CreateFtdcTraderApi 创建假 API）。

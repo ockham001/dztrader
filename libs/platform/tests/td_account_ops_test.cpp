@@ -16,6 +16,8 @@
 #include <optional>
 #include <string>
 
+using dztrader::platform::DzBankBalanceReq;
+using dztrader::platform::DzBankBalanceRsp;
 using dztrader::platform::DzPasswordUpdateReq;
 using dztrader::platform::DzPasswordUpdateRsp;
 using dztrader::platform::DzTransferReq;
@@ -216,6 +218,189 @@ TEST_F(TdAccountOpsTest, PasswordUpdateDecodeMissingFieldsIsLenient) {
     EXPECT_EQ(rsp.request_id, 0);
 }
 
+TEST_F(TdAccountOpsTest, BankBalanceReqGoldenJson) {
+    DzBankBalanceReq req;
+    req.request_id = 42;
+    req.account_id = "account_001";
+    req.bank_id = "1";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank_pw";
+    req.future_password = "future_pw";
+    req.currency_id = "CNY";
+    req.cust_type = 0;
+
+    EXPECT_EQ(nlohmann::json(req), nlohmann::json::parse(R"({
+        "request_id": 42,
+        "account_id": "account_001",
+        "bank_id": "1",
+        "bank_account": "6222020200112233",
+        "bank_password": "bank_pw",
+        "future_password": "future_pw",
+        "currency_id": "CNY",
+        "cust_type": 0
+    })"));
+}
+
+TEST_F(TdAccountOpsTest, BankBalanceRspGoldenJson) {
+    DzBankBalanceRsp rsp;
+    rsp.request_id = 42;
+    rsp.account_id = "account_001";
+    rsp.bank_id = "1";
+    rsp.bank_account = "6222020200112233";
+    rsp.currency_id = "CNY";
+    rsp.bank_use_amount = 1234.5;
+    rsp.bank_fetch_amount = 1000.0;
+    rsp.error_id = 0;
+    rsp.error_msg = "";
+    rsp.time = 34200;
+
+    EXPECT_EQ(nlohmann::json(rsp), nlohmann::json::parse(R"({
+        "request_id": 42,
+        "account_id": "account_001",
+        "bank_id": "1",
+        "bank_account": "6222020200112233",
+        "currency_id": "CNY",
+        "bank_use_amount": 1234.5,
+        "bank_fetch_amount": 1000.0,
+        "error_id": 0,
+        "error_msg": "",
+        "time": 34200
+    })"));
+    // 契约安全约束：余额查询响应不含任何密码字段（请求携带的两密码不得出现在 RSP schema）。
+    const auto j = nlohmann::json(rsp);
+    EXPECT_FALSE(j.contains("bank_password"));
+    EXPECT_FALSE(j.contains("future_password"));
+    EXPECT_FALSE(j.contains("old_password"));
+    EXPECT_FALSE(j.contains("new_password"));
+}
+
+TEST_F(TdAccountOpsTest, BankBalanceRspFailureUsesNullAmounts) {
+    DzBankBalanceRsp rsp;
+    rsp.request_id = 0;
+    rsp.account_id = "account_001";
+    rsp.bank_id = "1";
+    rsp.bank_account = "6222020200112233";
+    rsp.currency_id = "CNY";
+    rsp.error_id = 3;
+    rsp.error_msg = "invalid password";
+    rsp.time = -1;
+
+    const auto j = nlohmann::json(rsp);
+    ASSERT_TRUE(j.contains("bank_use_amount"));
+    ASSERT_TRUE(j.contains("bank_fetch_amount"));
+    EXPECT_TRUE(j["bank_use_amount"].is_null());
+    EXPECT_TRUE(j["bank_fetch_amount"].is_null());
+
+    const auto out = j.get<DzBankBalanceRsp>();
+    EXPECT_EQ(out.request_id, 0);
+    EXPECT_EQ(out.error_id, 3);
+    EXPECT_EQ(out.error_msg, "invalid password");
+    EXPECT_EQ(out.time, -1);
+    EXPECT_FALSE(out.bank_use_amount.has_value());
+    EXPECT_FALSE(out.bank_fetch_amount.has_value());
+}
+
+TEST_F(TdAccountOpsTest, BankBalanceRoundTrip) {
+    DzBankBalanceReq req;
+    req.request_id = 7;
+    req.account_id = "account_001";
+    req.bank_id = "1";
+    req.bank_account = "6222020200112233";
+    req.bank_password = "bank_pw";
+    req.future_password = "future_pw";
+    req.currency_id = "USD";
+    req.cust_type = 1;
+
+    const auto req_out = nlohmann::json(req).get<DzBankBalanceReq>();
+    EXPECT_EQ(req_out.request_id, req.request_id);
+    EXPECT_EQ(req_out.account_id, req.account_id);
+    EXPECT_EQ(req_out.bank_id, req.bank_id);
+    EXPECT_EQ(req_out.bank_account, req.bank_account);
+    EXPECT_EQ(req_out.bank_password, req.bank_password);
+    EXPECT_EQ(req_out.future_password, req.future_password);
+    EXPECT_EQ(req_out.currency_id, req.currency_id);
+    EXPECT_EQ(req_out.cust_type, req.cust_type);
+
+    DzBankBalanceRsp rsp;
+    rsp.request_id = 7;
+    rsp.account_id = "account_001";
+    rsp.bank_id = "1";
+    rsp.bank_account = "6222020200112233";
+    rsp.currency_id = "USD";
+    rsp.bank_use_amount = 5000.25;
+    rsp.bank_fetch_amount = 4000.0;
+    rsp.error_id = 0;
+    rsp.error_msg = "";
+    rsp.time = 0;
+
+    const auto rsp_out = nlohmann::json(rsp).get<DzBankBalanceRsp>();
+    EXPECT_EQ(rsp_out.request_id, rsp.request_id);
+    EXPECT_EQ(rsp_out.account_id, rsp.account_id);
+    EXPECT_EQ(rsp_out.bank_id, rsp.bank_id);
+    EXPECT_EQ(rsp_out.bank_account, rsp.bank_account);
+    EXPECT_EQ(rsp_out.currency_id, rsp.currency_id);
+    ASSERT_TRUE(rsp_out.bank_use_amount.has_value());
+    ASSERT_TRUE(rsp_out.bank_fetch_amount.has_value());
+    EXPECT_DOUBLE_EQ(*rsp_out.bank_use_amount, 5000.25);
+    EXPECT_DOUBLE_EQ(*rsp_out.bank_fetch_amount, 4000.0);
+    EXPECT_EQ(rsp_out.error_id, 0);
+    EXPECT_EQ(rsp_out.error_msg, "");
+    EXPECT_EQ(rsp_out.time, 0);
+}
+
+// 非法值：null 字段/类型不符按严格解码拒绝；缺失字段则按 WITH_DEFAULT 回退默认值，
+// handler 接线时必须显式校验必填字段（契约 td-account-ops「校验」节）。
+TEST_F(TdAccountOpsTest, BankBalanceDecodeMissingFieldsIsLenientAndRejectsBadTypes) {
+    const auto missing = nlohmann::json::parse("{}").get<DzBankBalanceReq>();
+    EXPECT_EQ(missing.request_id, 0);
+    EXPECT_EQ(missing.account_id, "");
+    EXPECT_EQ(missing.currency_id, "");
+    EXPECT_EQ(missing.cust_type, 0);
+
+    const auto null_payload = nlohmann::json::parse("null").get<DzBankBalanceReq>();
+    EXPECT_EQ(null_payload.account_id, "");
+    EXPECT_EQ(null_payload.request_id, 0);
+
+    for (const char* bad : {
+             R"({"account_id": null})",
+             R"({"bank_id": 1})",
+             R"({"bank_account": 6222020200112233})",
+             R"({"bank_password": 123})",
+             R"({"future_password": 123})",
+             R"({"currency_id": 1})",
+             R"({"cust_type": "0"})",
+             R"({"request_id": "42"})",
+         }) {
+        EXPECT_THROW(nlohmann::json::parse(bad).get<DzBankBalanceReq>(), nlohmann::json::type_error)
+            << bad;
+    }
+
+    const auto rsp = nlohmann::json::parse(R"({"account_id":"a1"})").get<DzBankBalanceRsp>();
+    EXPECT_EQ(rsp.request_id, 0);
+    EXPECT_EQ(rsp.error_id, 0);
+    EXPECT_FALSE(rsp.bank_use_amount.has_value());
+    EXPECT_FALSE(rsp.bank_fetch_amount.has_value());
+    for (const char* bad : {
+             R"({"bank_use_amount": "1.0"})",
+             R"({"bank_fetch_amount": "1.0"})",
+             R"({"error_id": "0"})",
+             R"({"time": "34200"})",
+         }) {
+        EXPECT_THROW(nlohmann::json::parse(bad).get<DzBankBalanceRsp>(), nlohmann::json::type_error)
+            << bad;
+    }
+    // 金额字段显式 null 合法（失败结果）：解码为 nullopt。
+    const auto explicit_null =
+        nlohmann::json::parse(R"({"bank_use_amount": null, "bank_fetch_amount": null})")
+            .get<DzBankBalanceRsp>();
+    EXPECT_FALSE(explicit_null.bank_use_amount.has_value());
+    EXPECT_FALSE(explicit_null.bank_fetch_amount.has_value());
+    // 宽松解码：number_float 被 value() 接受（1.5 不抛），非法 request_id（小数/0/负数）
+    // 由接线 handler 用 is_number_integer + 范围显式校验（契约 td-account-ops「校验」节）。
+    EXPECT_NO_THROW(nlohmann::json::parse(R"({"request_id": 1.5})").get<DzBankBalanceReq>());
+    EXPECT_NO_THROW(nlohmann::json::parse(R"({"request_id": 1.5})").get<DzBankBalanceRsp>());
+}
+
 // JSON 反序列化 round-trip (未来 dzweb -> td / td -> dzweb 双向使用)
 TEST_F(TdAccountOpsTest, RoundTrip) {
     DzTransferReq in;
@@ -237,7 +422,7 @@ TEST_F(TdAccountOpsTest, RoundTrip) {
     EXPECT_EQ(out.request_id, in.request_id);
 }
 
-// 五个帧号均为无 instance_id 的 JSON ext 帧, payload 可解析且 account_id 保留
+// 七个帧号均为无 instance_id 的 JSON ext 帧, payload 可解析且 account_id 保留
 TEST_F(TdAccountOpsTest, AllFramesAreJsonExtWithoutInstanceId) {
     DzTransferReq transfer_req;
     transfer_req.account_id = "a1";
@@ -247,6 +432,10 @@ TEST_F(TdAccountOpsTest, AllFramesAreJsonExtWithoutInstanceId) {
     password_req.account_id = "a3";
     DzPasswordUpdateRsp password_rsp;
     password_rsp.account_id = "a4";
+    DzBankBalanceReq bank_balance_req;
+    bank_balance_req.account_id = "a5";
+    DzBankBalanceRsp bank_balance_rsp;
+    bank_balance_rsp.account_id = "a6";
 
     ASSERT_TRUE(
         dztrader::platform::write_ext_json(*writer_, DZ_FRAME_TD_TRANSFER_REQ, transfer_req));
@@ -258,6 +447,10 @@ TEST_F(TdAccountOpsTest, AllFramesAreJsonExtWithoutInstanceId) {
                                                    password_req));
     ASSERT_TRUE(dztrader::platform::write_ext_json(*writer_, DZ_FRAME_TD_PASSWORD_UPDATE_RSP,
                                                    password_rsp));
+    ASSERT_TRUE(dztrader::platform::write_ext_json(*writer_, DZ_FRAME_TD_BANK_BALANCE_REQ,
+                                                   bank_balance_req));
+    ASSERT_TRUE(dztrader::platform::write_ext_json(*writer_, DZ_FRAME_TD_BANK_BALANCE_RSP,
+                                                   bank_balance_rsp));
 
     struct Expect {
         DzFrameType type;
@@ -266,7 +459,8 @@ TEST_F(TdAccountOpsTest, AllFramesAreJsonExtWithoutInstanceId) {
     const Expect expects[] = {
         {DZ_FRAME_TD_TRANSFER_REQ, "a1"},        {DZ_FRAME_TD_TRANSFER_RSP, "a2"},
         {DZ_FRAME_TD_TRANSFER_RTN, "a2"},        {DZ_FRAME_TD_PASSWORD_UPDATE_REQ, "a3"},
-        {DZ_FRAME_TD_PASSWORD_UPDATE_RSP, "a4"},
+        {DZ_FRAME_TD_PASSWORD_UPDATE_RSP, "a4"}, {DZ_FRAME_TD_BANK_BALANCE_REQ, "a5"},
+        {DZ_FRAME_TD_BANK_BALANCE_RSP, "a6"},
     };
     for (const auto& e : expects) {
         auto* frame = reader_->next_frame();

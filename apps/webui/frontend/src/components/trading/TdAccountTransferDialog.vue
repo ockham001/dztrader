@@ -27,6 +27,14 @@
  * - 失败文案：REST 预检按 `code`/HTTP 状态映射中文（不回显英文 error 或机器码）；WS 结果
  *   优先非空 `error_msg`（过滤本次密码值），空时用带错误码的中文兜底；HTTP 超时/网络错误
  *   只说「结果未确认」，不判失败、不自动重试。
+ * - 银行余额查询（#934，契约 td-account-ops BankBalanceReq/Rsp / 契约 webui-ws §5）：只在
+ *   入金/出金表单内提供「查询银行余额」按钮（当日流水 tab 不出现），复用当前表单银行字段；
+ *   点击先做与转账同口径的银行字段校验，失败在查询状态区以 `role=alert` 展示、不发请求。
+ *   HTTP 200 拿到 `request_id` 后起 10 秒定时器等待 WS `td_bank_balance_rsp`；只认
+ *   `account_id + request_id` 匹配的结果（`request_id=0`/未知/不匹配/重复不改状态，
+ *   未确认后匹配的迟到结果可更新终态一次）；10 秒未收到只显示「银行余额查询结果未确认」，
+ *   不自动重试、按钮恢复可点。六个银行字段任一变化清空旧结果并作废在途查询；查询结果
+ *   不持久化，两密码永不落盘/回显/进 aria 文本。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
@@ -42,6 +50,8 @@ import {
   tdAccountErrorStatusOf,
   tdAccountErrorText,
   tdAccountServerErrorText,
+  tdBankBalanceErrorText,
+  tdBankBalanceRestErrorText,
   tdTransferErrorText,
   tdTransferReversalText,
 } from '@/composables/tdAccountErrors'
@@ -53,7 +63,16 @@ import {
   writeTdTransferBankMemory,
 } from '@/composables/tdTransfer'
 import type { TdTransferResult } from '@/composables/tdTransfer'
+import {
+  TD_BANK_BALANCE_TIMEOUT_MS,
+  subscribeTdBankBalance,
+  takeEarlyTdBankBalanceResult,
+} from '@/composables/tdBankBalance'
+import { formatTdMoney } from '@/composables/tdFundView'
+import { formatTdTime } from '@/composables/tdOrderView'
 import type {
+  TdBankBalanceBody,
+  TdBankBalanceRsp,
   TdTransferBody,
   TdTransferDirection,
   TdTransferRsp,
@@ -123,6 +142,24 @@ const awaitingResult = ref(false)
 const requestId = ref<number | null>(null)
 const requestAccountId = ref<string | null>(null)
 
+/** 银行余额查询状态机（#934）：idle=未查询/已清空；success/failed/unconfirmed 为终态（迟到结果可更新一次） */
+type BankBalanceStatus = 'idle' | 'querying' | 'success' | 'failed' | 'unconfirmed'
+
+interface BankBalanceResult {
+  useText: string
+  fetchText: string
+  timeText: string
+}
+
+const bankBalanceStatus = ref<BankBalanceStatus>('idle')
+const bankBalanceError = ref('')
+const bankBalanceResult = ref<BankBalanceResult | null>(null)
+/** 未确认态文案：默认 10 秒未收到结果；HTTP 超时/网络未知时替换为「查询请求超时」说明 */
+const bankBalanceUnconfirmedText = ref('银行余额查询结果未确认')
+/** 当前查询的关联字段（超时未确认后仍保留，供迟到匹配结果收口终态一次） */
+const bankBalanceRequestId = ref<number | null>(null)
+const bankBalanceAccountId = ref<string | null>(null)
+
 /** 本次提交的摘要快照（成功文案用提交时的值，避免未确认/迟到结果时文案漂移） */
 const submittedDirection = ref<TdTransferDirection>('in')
 const submittedAmount = ref('')
@@ -130,10 +167,18 @@ const submittedCurrency = ref('CNY')
 
 let resultTimer: ReturnType<typeof setTimeout> | null = null
 let unsubscribeResult: (() => void) | null = null
+let bankBalanceTimer: ReturnType<typeof setTimeout> | null = null
+let unsubscribeBankBalance: (() => void) | null = null
+/** 银行余额查询的敏感值（仅用于过滤回显密码的 error_msg；终态/清空即丢，非响应式） */
+let bankBalanceSecrets: string[] = []
+/** 查询代次：字段变化/关闭/重新查询递增，用于作废在途 HTTP 响应 */
+let bankBalanceEpoch = 0
 /** 本次提交的敏感值（仅用于检查服务端 error_msg 不回显密码；终态/关闭即清空，非响应式） */
 let submittedSecrets: string[] = []
 
 const pending = computed<boolean>(() => submitting.value || awaitingResult.value)
+const bankBalanceQuerying = computed<boolean>(() => bankBalanceStatus.value === 'querying')
+const bankBalanceDisabled = computed<boolean>(() => bankBalanceQuerying.value || pending.value)
 const displayStep = computed<string>(() => (submitting.value ? 'submitting' : step.value))
 const accountDisplay = computed<string>(() => (
   props.accountName.trim() !== '' ? props.accountName.trim() : props.accountId
@@ -163,6 +208,30 @@ function clearResultTimer(): void {
   }
 }
 
+function clearBankBalanceTimer(): void {
+  if (bankBalanceTimer !== null) {
+    clearTimeout(bankBalanceTimer)
+    bankBalanceTimer = null
+  }
+}
+
+function clearBankBalanceSecrets(): void {
+  bankBalanceSecrets = []
+}
+
+/** 清空旧结果并作废当前/在途查询（字段变化、关闭弹窗、重置时调用） */
+function invalidateBankBalance(): void {
+  bankBalanceEpoch += 1
+  clearBankBalanceTimer()
+  clearBankBalanceSecrets()
+  bankBalanceStatus.value = 'idle'
+  bankBalanceError.value = ''
+  bankBalanceResult.value = null
+  bankBalanceUnconfirmedText.value = '银行余额查询结果未确认'
+  bankBalanceRequestId.value = null
+  bankBalanceAccountId.value = null
+}
+
 function clearSensitiveFields(): void {
   bankPassword.value = ''
   futurePassword.value = ''
@@ -174,6 +243,7 @@ function clearSubmittedSecrets(): void {
 
 function resetState(): void {
   clearResultTimer()
+  invalidateBankBalance()
   clearSensitiveFields()
   clearSubmittedSecrets()
   step.value = 'form'
@@ -210,12 +280,17 @@ function applyMemoryForAccount(accountId: string): void {
 function startResultSubscription(): void {
   if (unsubscribeResult !== null) return
   unsubscribeResult = subscribeTdTransfer(onTransferResult)
+  unsubscribeBankBalance = subscribeTdBankBalance(onBankBalanceResult)
 }
 
 function stopResultSubscription(): void {
   if (unsubscribeResult === null) return
   unsubscribeResult()
   unsubscribeResult = null
+  if (unsubscribeBankBalance !== null) {
+    unsubscribeBankBalance()
+    unsubscribeBankBalance = null
+  }
 }
 
 watch(() => props.open, (open) => {
@@ -237,6 +312,14 @@ watch(() => props.accountId, () => {
   applyMemoryForAccount(props.accountId)
 })
 
+// 银行字段任一变化：旧查询结果过期清空，在途查询作废（服务端若仍在途，新查询可能 409 busy）
+watch(
+  [bankId, bankAccount, bankPassword, futurePassword, currencyId, custType],
+  () => {
+    invalidateBankBalance()
+  },
+)
+
 function selectDirection(next: TdTransferDirection): void {
   if (pending.value || activeTab.value === next) return
   direction.value = next
@@ -256,14 +339,8 @@ function selectCustType(next: 0 | 1): void {
   errorText.value = ''
 }
 
-/** 基本校验（仅必填、金额格式、协议字节上限；不校验可取上限/柜台规则） */
-function validateForm(): string {
-  const amountText = normalizedAmount.value
-  if (amountText === '') return '请输入转账金额'
-  if (!AMOUNT_PATTERN.test(amountText)) return '金额格式不正确：请输入大于 0 且最多两位小数的数字'
-  const numericAmount = Number(amountText)
-  if (!Number.isFinite(numericAmount)) return '金额必须是有限数字'
-  if (numericAmount <= 0) return '金额必须大于 0'
+/** 银行字段校验（转账表单与银行余额查询共用同一口径：非空 + 协议字节上限） */
+function validateBankFields(): string {
   if (normalizedBankId.value === '') return '请输入银行代码'
   if (utf8Bytes(normalizedBankId.value) > BANK_ID_MAX_BYTES) {
     return `银行代码不能超过 ${BANK_ID_MAX_BYTES} 字节`
@@ -285,6 +362,17 @@ function validateForm(): string {
     return `币种不能超过 ${CURRENCY_MAX_BYTES} 字节`
   }
   return ''
+}
+
+/** 基本校验（仅必填、金额格式、协议字节上限；不校验可取上限/柜台规则） */
+function validateForm(): string {
+  const amountText = normalizedAmount.value
+  if (amountText === '') return '请输入转账金额'
+  if (!AMOUNT_PATTERN.test(amountText)) return '金额格式不正确：请输入大于 0 且最多两位小数的数字'
+  const numericAmount = Number(amountText)
+  if (!Number.isFinite(numericAmount)) return '金额必须是有限数字'
+  if (numericAmount <= 0) return '金额必须大于 0'
+  return validateBankFields()
 }
 
 function goConfirm(): void {
@@ -376,6 +464,138 @@ function applyRtn(rsp: TdTransferRsp): void {
     return
   }
   applyTerminal('success', successText.value)
+}
+
+/** 过滤会回显本次查询密码值的 error_msg（命中则回落错误码兜底，绝不展示密码） */
+function sanitizeBankBalanceErrorMsg(message: string): string {
+  const msg = message.trim()
+  if (msg === '') return ''
+  return bankBalanceSecrets.some(secret => secret !== '' && msg.includes(secret)) ? '' : msg
+}
+
+function applyBankBalanceFailure(message: string): void {
+  clearBankBalanceTimer()
+  clearBankBalanceSecrets()
+  bankBalanceResult.value = null
+  bankBalanceError.value = message
+  bankBalanceStatus.value = 'failed'
+}
+
+function applyBankBalanceSuccess(rsp: TdBankBalanceRsp): void {
+  clearBankBalanceTimer()
+  clearBankBalanceSecrets()
+  bankBalanceError.value = ''
+  bankBalanceResult.value = {
+    useText: formatTdMoney(rsp.bank_use_amount),
+    fetchText: formatTdMoney(rsp.bank_fetch_amount),
+    timeText: formatTdTime(rsp.time),
+  }
+  bankBalanceStatus.value = 'success'
+}
+
+function armBankBalanceTimeout(id: number): void {
+  clearBankBalanceTimer()
+  bankBalanceTimer = setTimeout(() => {
+    bankBalanceTimer = null
+    if (bankBalanceRequestId.value !== id || bankBalanceStatus.value !== 'querying') return
+    // 未确认：不自动重试，按钮恢复可点；保留关联字段供迟到的匹配结果收口一次
+    bankBalanceUnconfirmedText.value = '银行余额查询结果未确认'
+    bankBalanceStatus.value = 'unconfirmed'
+  }, TD_BANK_BALANCE_TIMEOUT_MS)
+}
+
+/** WS 分发入口：只认同一 account_id + 同 request_id；querying/unconfirmed 可接收，终态幂等 */
+function onBankBalanceResult(rsp: TdBankBalanceRsp): void {
+  if (rsp.request_id <= 0) return
+  if (bankBalanceRequestId.value === null || rsp.request_id !== bankBalanceRequestId.value) return
+  if (bankBalanceAccountId.value === null || rsp.account_id !== bankBalanceAccountId.value) return
+  if (bankBalanceStatus.value !== 'querying' && bankBalanceStatus.value !== 'unconfirmed') return
+  if (rsp.error_id !== 0) {
+    applyBankBalanceFailure(tdBankBalanceErrorText(sanitizeBankBalanceErrorMsg(rsp.error_msg), rsp.error_id))
+    return
+  }
+  applyBankBalanceSuccess(rsp)
+}
+
+/** 认领早到结果（WS 先于 HTTP 响应到达）：account 匹配则落终态并返回 true */
+function applyEarlyBankBalanceResult(id: number, accountId: string): boolean {
+  const early = takeEarlyTdBankBalanceResult(id)
+  if (early === null || early.account_id !== accountId) return false
+  if (early.error_id !== 0) {
+    applyBankBalanceFailure(tdBankBalanceErrorText(sanitizeBankBalanceErrorMsg(early.error_msg), early.error_id))
+    return true
+  }
+  applyBankBalanceSuccess(early)
+  return true
+}
+
+/**
+ * 查询银行余额（#934）：使用当前表单银行字段发起；校验失败在查询状态区以 alert 展示、不发请求。
+ * HTTP 200 后拿到 request_id，先认领早到结果，否则起 10 秒未确认定时器（不自动重试）。
+ */
+async function queryBankBalance(): Promise<void> {
+  if (bankBalanceDisabled.value) return
+  const validation = validateBankFields()
+  if (validation !== '') {
+    bankBalanceRequestId.value = null
+    bankBalanceAccountId.value = null
+    applyBankBalanceFailure(validation)
+    return
+  }
+  const accountId = props.accountId
+  if (accountId === '') {
+    bankBalanceRequestId.value = null
+    bankBalanceAccountId.value = null
+    applyBankBalanceFailure('缺少交易账户 ID，无法查询银行余额')
+    return
+  }
+  const epoch = ++bankBalanceEpoch
+  clearBankBalanceTimer()
+  bankBalanceRequestId.value = null
+  bankBalanceAccountId.value = accountId
+  bankBalanceResult.value = null
+  bankBalanceError.value = ''
+  bankBalanceUnconfirmedText.value = '银行余额查询结果未确认'
+  bankBalanceSecrets = [bankPassword.value, futurePassword.value].filter(secret => secret !== '')
+  bankBalanceStatus.value = 'querying'
+  const body: TdBankBalanceBody = {
+    bank_id: normalizedBankId.value,
+    bank_account: normalizedBankAccount.value,
+    bank_password: bankPassword.value,
+    future_password: futurePassword.value,
+    currency_id: normalizedCurrency.value,
+    cust_type: custType.value,
+  }
+  try {
+    const response = await tdApi.queryBankBalance(accountId, body)
+    // 字段变化/关闭/重新查询后旧响应作废（不登记 request_id、不起定时器）
+    if (epoch !== bankBalanceEpoch) return
+    const id = response?.request_id
+    if (!Number.isInteger(id) || id <= 0) {
+      applyBankBalanceFailure('银行余额查询失败：服务端未返回有效的请求编号')
+      return
+    }
+    bankBalanceRequestId.value = id
+    if (applyEarlyBankBalanceResult(id, accountId)) return
+    armBankBalanceTimeout(id)
+  } catch (error) {
+    if (epoch !== bankBalanceEpoch) return
+    const status = tdAccountErrorStatusOf(error)
+    const code = tdAccountErrorCodeOf(error)
+    // HTTP 超时/无状态码无 code 的网络错误：请求可能已到达服务端 → 只报未确认，不判失败、不自动重试
+    if (error instanceof ApiTimeoutError || (status === undefined && code === undefined)) {
+      clearBankBalanceTimer()
+      clearBankBalanceSecrets()
+      bankBalanceRequestId.value = null
+      bankBalanceAccountId.value = null
+      bankBalanceResult.value = null
+      bankBalanceError.value = ''
+      bankBalanceUnconfirmedText.value = '查询请求超时，结果未确认：请求可能已到达服务端，请稍后重新查询；不会自动重试'
+      bankBalanceStatus.value = 'unconfirmed'
+      return
+    }
+    applyBankBalanceFailure(tdBankBalanceRestErrorText(error))
+  }
 }
 
 /** WS 分发入口：只认同一 account_id + 同 request_id，且仅 waiting/unconfirmed 可接收 */
@@ -488,6 +708,7 @@ function requestClose(): void {
   // 提交中禁用关闭（防重入；HTTP 响应返回后才可离开）；等待/终态期间允许关闭
   if (submitting.value) return
   clearResultTimer()
+  invalidateBankBalance()
   stopResultSubscription()
   clearSensitiveFields()
   clearSubmittedSecrets()
@@ -505,6 +726,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopResultSubscription()
   clearResultTimer()
+  clearBankBalanceTimer()
+  clearBankBalanceSecrets()
   clearSensitiveFields()
   clearSubmittedSecrets()
 })
@@ -663,6 +886,61 @@ onBeforeUnmount(() => {
               @click="selectCustType(option.value)"
             >{{ option.label }}</button>
           </div>
+        </div>
+        <div class="td-transfer__bank-balance" data-test="td-bank-balance">
+          <button
+            type="button"
+            class="ds-btn ds-btn--secondary ds-btn--sm"
+            data-test="td-bank-balance-query"
+            :disabled="bankBalanceDisabled"
+            :aria-busy="bankBalanceQuerying ? 'true' : undefined"
+            @click="queryBankBalance"
+          >查询银行余额</button>
+          <p
+            v-if="bankBalanceStatus === 'querying'"
+            class="td-transfer__waiting"
+            role="status"
+            data-test="td-bank-balance-status"
+          >
+            <span class="ds-btn__spinner"></span>
+            正在查询银行余额…
+          </p>
+          <div
+            v-else-if="bankBalanceStatus === 'success' && bankBalanceResult"
+            class="ds-alert ds-alert--success"
+            role="status"
+            data-test="td-bank-balance-status"
+          >
+            <span class="ds-alert__icon"><Icon name="check" :size="16" /></span>
+            <span>
+              银行可用金额：<strong data-test="td-bank-balance-use">{{ bankBalanceResult.useText }}</strong>，
+              银行可取金额：<strong data-test="td-bank-balance-fetch">{{ bankBalanceResult.fetchText }}</strong>，
+              查询时间：<strong data-test="td-bank-balance-time">{{ bankBalanceResult.timeText }}</strong>
+            </span>
+          </div>
+          <div
+            v-else-if="bankBalanceStatus === 'failed'"
+            class="ds-alert ds-alert--danger"
+            role="alert"
+            data-test="td-bank-balance-error"
+          >
+            <span class="ds-alert__icon"><Icon name="Error" :size="16" /></span>
+            <span>{{ bankBalanceError }}</span>
+          </div>
+          <div
+            v-else-if="bankBalanceStatus === 'unconfirmed'"
+            class="ds-alert ds-alert--warning"
+            role="status"
+            data-test="td-bank-balance-status"
+          >
+            <span class="ds-alert__icon"><Icon name="Tips" :size="16" /></span>
+            <span>{{ bankBalanceUnconfirmedText }}</span>
+          </div>
+          <p
+            v-if="bankBalanceStatus === 'unconfirmed'"
+            class="td-transfer__hint"
+            data-test="td-bank-balance-unconfirmed-hint"
+          >不会自动重试；可重新点击「查询银行余额」再次查询。</p>
         </div>
         <p class="td-transfer__hint">
           密码字段不会回显或保存；提交前会再次确认转账内容。HTTP 200 只表示请求已提交，到账结果以推送为准。
@@ -831,6 +1109,13 @@ onBeforeUnmount(() => {
 .td-transfer__types {
   display: flex;
   flex-wrap: wrap;
+  gap: var(--spacer-8);
+}
+
+.td-transfer__bank-balance {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   gap: var(--spacer-8);
 }
 

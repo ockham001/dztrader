@@ -2,7 +2,7 @@
 #define DZTRADER_CTP_TESTS_TD_TEST_HARNESS_H_
 
 // AccountSession 测试装配（#906 / ADR 0085 决策 2/3；#909 增加测试端泵；#910 增加报单/撤单
-// 回报回调映射）。
+// 回报回调映射；#934 增加银行余额查询三回调映射）。
 //
 // 持有一份 AccountSession、构造工厂创建的假 CTP API、测试后端（FakeCtpBackend）与虚拟时钟
 // （VirtualClock）。测试不调用生产 `open()`：假 API 在构造期由工厂创建；测试后端的柜台侧
@@ -10,7 +10,9 @@
 // 时刻交付到公开的 `AccountSession::on_*` 入口（不 sleep、不依赖真实时间、不启真实线程）。
 // 报单/撤单回报回调（`OnRspOrderInsert` / `OnRspOrderAction` / `OnErrRtnOrderInsert` /
 // `OnErrRtnOrderAction` / `OnRtnOrder` / `OnRtnTrade`）同样按此口径映射；`OnRtnOrder` /
-// `OnRtnTrade` 的 `rsp_time` 置默认 `{}`（确定性，不读真实时钟）。
+// `OnRtnTrade` 的 `rsp_time` 置默认 `{}`（确定性，不读真实时钟）。银行余额查询回调
+// （`OnRspQueryBankAccountMoneyByFuture` / `OnRtnQueryBankBalanceByFuture` /
+// `OnErrRtnQueryBankBalanceByFuture`）经同一 `dispatch` 路由到会话对应公开入口。
 //
 // 泵接口：
 // - `pump_one()`：把虚拟时钟推进到最早到期回调的时刻并交付一条（保持同刻到期回调的入队顺序）；
@@ -407,6 +409,31 @@ private:
                 field.rsp_info = callback.rsp_info;
                 field.account_id = account_id;
                 session_->on_err_rtn_future_to_bank(field);
+                return;
+            }
+            case FakeCallbackKind::kRspQueryBankAccountMoneyByFuture: {
+                OnRspQueryBankAccountMoneyByFutureField field{};
+                field.req_query_account = callback.req_query_account;
+                field.rsp_info = callback.rsp_info;
+                field.request_id = callback.request_id;
+                field.is_last = callback.is_last;
+                field.account_id = account_id;
+                session_->on_rsp_bank_balance(field);
+                return;
+            }
+            case FakeCallbackKind::kRtnQueryBankBalanceByFuture: {
+                OnRtnQueryBankBalanceByFutureField field{};
+                field.notify_query_account = callback.notify_query_account;
+                field.account_id = account_id;
+                session_->on_rtn_bank_balance(field);
+                return;
+            }
+            case FakeCallbackKind::kErrRtnQueryBankBalanceByFuture: {
+                OnErrRtnQueryBankBalanceByFutureField field{};
+                field.req_query_account = callback.req_query_account;
+                field.rsp_info = callback.rsp_info;
+                field.account_id = account_id;
+                session_->on_err_rtn_bank_balance(field);
                 return;
             }
         }

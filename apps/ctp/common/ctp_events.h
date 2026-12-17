@@ -62,11 +62,14 @@ enum class EventType : int16_t {
     OnRspErrorTd = 121,                       ///< 通用错误响应 (td 入队版, 含 account_id; ADR 0055)
     OnRspQrySettlementInfo = 122,             ///< 结算单查询响应 (多次回调, #739)
     // 出入金两方向回调 (#932): 202001=银行→期货, 202002=期货→银行
-    OnRspFromFutureToBankByFuture = 123,  ///< 出金响应 (OnRsp)
-    OnRtnFromFutureToBankByFuture = 124,  ///< 出金实时通知 (OnRtn, 权威)
-    OnErrRtnBankToFutureByFuture = 125,   ///< 入金错误回报 (OnErrRtn)
-    OnErrRtnFutureToBankByFuture = 126,   ///< 出金错误回报 (OnErrRtn)
-    OnRspQryTransferSerial = 127,         ///< 转账流水查询响应 (多次回调, #933)
+    OnRspFromFutureToBankByFuture = 123,       ///< 出金响应 (OnRsp)
+    OnRtnFromFutureToBankByFuture = 124,       ///< 出金实时通知 (OnRtn, 权威)
+    OnErrRtnBankToFutureByFuture = 125,        ///< 入金错误回报 (OnErrRtn)
+    OnErrRtnFutureToBankByFuture = 126,        ///< 出金错误回报 (OnErrRtn)
+    OnRspQryTransferSerial = 127,              ///< 转账流水查询响应 (多次回调, #933)
+    OnRspQueryBankAccountMoneyByFuture = 128,  ///< 银行余额查询响应 (OnRsp, #934)
+    OnRtnQueryBankBalanceByFuture = 129,       ///< 银行余额查询结果通知 (OnRtn, #934)
+    OnErrRtnQueryBankBalanceByFuture = 130,    ///< 银行余额查询错误回报 (OnErrRtn, #934)
 };
 
 /// SPI 线程到主线程的事件载体。

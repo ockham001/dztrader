@@ -915,6 +915,9 @@ bool dispatch_frame(DzContext* ctx, const std::byte* frame, DzFrameType type) {
         // `dz_cancel_order` 写 TD_ORDER_CANCEL_REQ，结果由 ORDER_REPORT 表达）
         case DZ_FRAME_TD_BATCH_CANCEL_REQ:
         case DZ_FRAME_TD_BATCH_CANCEL_RSP:
+        // 契约 td-account-ops「银行余额查询」：dzweb↔td 内部帧，策略侧不可见
+        case DZ_FRAME_TD_BANK_BALANCE_REQ:
+        case DZ_FRAME_TD_BANK_BALANCE_RSP:
             return false;
         default:
             return false;  // 其余平台帧 (日志/SHM 配置/进程控制/TD 控制帧等) 丢弃

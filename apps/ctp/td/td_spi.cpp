@@ -606,6 +606,64 @@ void TdSpi::OnErrRtnFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfe
     }
 }
 
+// ============================================================================
+// 银行余额查询（#934）
+// ============================================================================
+
+void TdSpi::OnRspQueryBankAccountMoneyByFuture(CThostFtdcReqQueryAccountField* pReqQueryAccount,
+                                               CThostFtdcRspInfoField* pRspInfo,
+                                               int nRequestID,
+                                               bool bIsLast) {
+    try {
+        if (pRspInfo && pRspInfo->ErrorID != 0) {
+            SPDLOG_ERROR("td bank balance rsp error | account={} error_id={}", account_id_,
+                         pRspInfo->ErrorID);
+        }
+        event_queue_->push(
+            EventType::OnRspQueryBankAccountMoneyByFuture,
+            new OnRspQueryBankAccountMoneyByFutureField{
+                .req_query_account =
+                    pReqQueryAccount ? std::make_optional(*pReqQueryAccount) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .request_id = nRequestID,
+                .is_last = bIsLast,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td bank balance rsp push failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
+void TdSpi::OnRtnQueryBankBalanceByFuture(CThostFtdcNotifyQueryAccountField* pNotifyQueryAccount) {
+    try {
+        event_queue_->push(
+            EventType::OnRtnQueryBankBalanceByFuture,
+            new OnRtnQueryBankBalanceByFutureField{
+                .notify_query_account =
+                    pNotifyQueryAccount ? std::make_optional(*pNotifyQueryAccount) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td bank balance rtn push failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
+void TdSpi::OnErrRtnQueryBankBalanceByFuture(CThostFtdcReqQueryAccountField* pReqQueryAccount,
+                                             CThostFtdcRspInfoField* pRspInfo) {
+    try {
+        event_queue_->push(
+            EventType::OnErrRtnQueryBankBalanceByFuture,
+            new OnErrRtnQueryBankBalanceByFutureField{
+                .req_query_account =
+                    pReqQueryAccount ? std::make_optional(*pReqQueryAccount) : std::nullopt,
+                .rsp_info = pRspInfo ? std::make_optional(*pRspInfo) : std::nullopt,
+                .account_id = account_id_});
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("td bank balance err rtn push failed | account={} error=\"{}\"", account_id_,
+                     e.what());
+    }
+}
+
 // NOLINTEND
 
 }  // namespace dztrader::ctp

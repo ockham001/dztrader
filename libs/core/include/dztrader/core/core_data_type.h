@@ -144,6 +144,10 @@ DZ_BEGIN_C_DECLS
 #define DZ_FRAME_TD_BATCH_CANCEL_REQ ((DzFrameType)1044)
 /** @brief 批量撤单响应 (JSON ext 帧, 契约 td-order) */
 #define DZ_FRAME_TD_BATCH_CANCEL_RSP ((DzFrameType)1045)
+/** @brief 银行余额查询请求 (JSON ext 帧, 契约 td-account-ops) */
+#define DZ_FRAME_TD_BANK_BALANCE_REQ ((DzFrameType)1046)
+/** @brief 银行余额查询响应 (JSON ext 帧, 契约 td-account-ops) */
+#define DZ_FRAME_TD_BANK_BALANCE_RSP ((DzFrameType)1047)
 
 DZ_END_C_DECLS
 

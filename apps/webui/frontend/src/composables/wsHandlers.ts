@@ -7,6 +7,7 @@ import { clearByPrefix } from './marketSourcePending'
 import { notifyOrderTicketReport } from './useOrderTicket'
 import { notifyTdPasswordUpdate } from './tdPasswordUpdate'
 import { notifyTdTransferRsp, notifyTdTransferRtn } from './tdTransfer'
+import { notifyTdBankBalanceRsp } from './tdBankBalance'
 import { useUserManagementStore } from '@/stores/userManagement'
 import { useLogsStore } from '@/stores/logs'
 import { useAuthStore } from '@/stores/auth'
@@ -148,6 +149,13 @@ registerHandler('td_transfer_rtn', (payload) => {
   // 契约 webui-ws §2.2 / §5 第 22 条：出入金银行权威最终结果（帧转发非镜像域，不写 store 镜像）。
   // 只有弹窗按 `account_id + request_id` 认领自己的结果；`notify_ui` 永不作 pending 清除信号。
   notifyTdTransferRtn(payload)
+})
+
+registerHandler('td_bank_balance_rsp', (payload) => {
+  // 契约 webui-ws §2.2 / §5 / 契约 td-account-ops：银行余额查询响应（单次定音帧，帧转发非镜像域，
+  // 不写 store 镜像、不进 snapshot / td_recent、不触发 data_changed）。
+  // 只有弹窗按 `account_id + request_id` 认领自己的结果；`notify_ui` 永不作 pending 清除信号。
+  notifyTdBankBalanceRsp(payload)
 })
 
 registerHandler('log_line', (payload) => {

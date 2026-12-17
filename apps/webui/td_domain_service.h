@@ -53,6 +53,10 @@ namespace dztrader::webui {
 /// 每账户建连补发容量（契约 td-data-sync §8 / webui-ws §2.5：每账户最近 300 条）。
 inline constexpr size_t kTdRecentCapacityPerAccount = 300;
 
+/// 银行余额查询在途超时（毫秒；契约 rest §2.9.21 / td-account-ops）：到期只清 dzweb 侧
+/// 占用、不广播（前端 10 秒未确认），与 td 侧在途超时同值。
+inline constexpr int kBankBalanceTimeoutMs = 10000;
+
 /// 交易数据基线失效的 `data_changed` scope（契约 webui-ws §2.3）。
 inline constexpr const char* kTdDataChangedScope = "td";
 
@@ -61,7 +65,7 @@ public:
     /// @param router 帧路由（ctor 内 register_raw 注册 1002 ORDER_REPORT + 1003 TRADE_REPORT
     ///        + 1004 POSITION_INFO + 1005 TRADING_ACCOUNT + 1012 ACCOUNT_STATUS；
     ///        register_json 注册 1039 TRANSFER_RSP + 1040 TRANSFER_RTN + 1042 PASSWORD_UPDATE_RSP
-    ///        + 1045 BATCH_CANCEL_RSP）
+    ///        + 1045 BATCH_CANCEL_RSP + 1047 BANK_BALANCE_RSP）
     /// @param ws 广播薄接口（WsController 实现）
     /// @param notifier 数据变更通知薄接口（WsController 实现）
     TdDomainService(FrameRouter& router, WsBroadcaster& ws, DataChangeNotifier& notifier);
@@ -141,6 +145,40 @@ public:
     /// `request_id=0` 原样转发（前端按 0 忽略、不改 pending）。
     void on_transfer_rtn(const dztrader::platform::DzTransferRsp& rsp);
 
+    /// 银行余额查询 RSP（`DZ_FRAME_TD_BANK_BALANCE_RSP`，契约 td-account-ops / rest
+    /// §2.9.21）：先清理该账户在途占用（仅当 pending 存在且 `rsp.request_id` 与在途值匹配；
+    /// `request_id=0` 无法关联时不清占用），再原样转发 WS `td_bank_balance_rsp`
+    /// （payload = BankBalanceRsp 对象）。
+    /// **帧转发而非镜像域**：不写 `recent_`、不进 snapshot/`td_recent`、不触发
+    /// `data_changed`、不碰在线集合与统计；不做在线账户过滤。`request_id=0` 原样转发
+    /// （前端忽略；dzweb 在途占用只由匹配结果或 10 秒超时清除）。仅在 IO 线程调用（无锁）。
+    void on_bank_balance_rsp(const dztrader::platform::DzBankBalanceRsp& rsp);
+
+    /// 银行余额查询超时调度器：`(延迟毫秒, 回调)`。生产实现投到 IO 线程的
+    /// `trantor::EventLoop::runAfter`（见 `main.cpp` 装配），测试注入假实现。
+    /// 空 = 不安排超时（仅用于「RSP 必然到达」的测试；生产必须在装配处注入）。
+    using BankBalanceTimeoutScheduler =
+        std::function<void(int delay_ms, std::function<void()> on_timeout)>;
+    void set_bank_balance_timeout_scheduler(BankBalanceTimeoutScheduler scheduler);
+
+    /// 登记一次账户在途的银行余额查询（契约 rest §2.9.21 预检 5）：每账户同时至多一笔，
+    /// 该账户已有 pending → false（调用方回 409 `bank_balance_busy`）；否则登记并按
+    /// {@link kBankBalanceTimeoutMs} 调度超时清除。`request_id` 必须为正整数。
+    /// 仅在 IO 线程调用（与 REST 回调同线程，无锁）。
+    bool begin_bank_balance_query(const std::string& account_id, int32_t request_id);
+
+    /// 释放该账户的在途占用且不广播（写帧失败立即释放；超时清除同型）。仅 IO 线程调用。
+    void abandon_bank_balance_query(const std::string& account_id);
+
+    /// 在途银行余额查询数（测试与诊断用）。
+    [[nodiscard]] std::size_t bank_balance_pending_count() const noexcept {
+        return bank_balance_pending_.size();
+    }
+
+    /// 该账户当前在途的 `request_id`（无在途 → nullopt；测试与诊断用）。
+    [[nodiscard]] std::optional<int32_t> bank_balance_pending_request_id(
+        const std::string& account_id) const;
+
     /// 分配改密/转账等 fire-and-forget 写请求的 `request_id`（dzweb 侧唯一分配点）。
     ///
     /// 返回 1..INT32_MAX 的正整数：单调递增，到上界后回绕到 1（**跳过 0**）；用 `int64_t`
@@ -153,8 +191,14 @@ public:
     int32_t allocate_request_id();
 
 private:
-    /// 注册 1002 / 1003 / 1004 / 1005 / 1012 / 1039 / 1040 / 1042 / 1045（ctor 调用）。
+    /// 注册 1002 / 1003 / 1004 / 1005 / 1012 / 1039 / 1040 / 1042 / 1045 / 1047（ctor 调用）。
     void register_handlers(FrameRouter& router);
+
+    /// 银行余额查询在途项（每账户至多一笔）。`generation` 防止旧超时定时器误清后续新请求。
+    struct BankBalancePending {
+        int32_t request_id = 0;
+        uint64_t generation = 0;
+    };
 
     /// 该合约的价格小数位（契约 rest §2.9.6）：按 instrument_id 缓存 price_tick 查询结果；
     /// 查不到合约 / 库不可用 → 用该行委托价的小数位兜底。
@@ -190,6 +234,13 @@ private:
     /// 批量撤单在途表（`request_id → 回调`）。见 `batch_cancel_service.h` 的线程语义说明：
     /// 全部访问都在 IO 线程，无锁。
     BatchCancelService batch_cancel_;
+
+    /// 银行余额查询在途表（`account_id → 在途项`）：只在 IO 线程访问，无锁。
+    std::unordered_map<std::string, BankBalancePending> bank_balance_pending_;
+    /// 在途项代数（单调递增；超时回调只在代数仍匹配时清除）。
+    uint64_t next_bank_balance_generation_ = 1;
+    /// 超时调度器（main 装配；空 = 不安排超时）。
+    BankBalanceTimeoutScheduler bank_balance_timeout_scheduler_;
 
     /// 改密等写请求的 `request_id` 计数器（1..INT32_MAX 回绕；仅 IO 线程访问，无锁）。
     int64_t next_request_id_ = 1;

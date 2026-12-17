@@ -142,6 +142,24 @@ using TdTransferReq = platform::DzTransferReq;
 /// `*out`）。
 bool parse_td_transfer_req(std::string_view payload, TdTransferReq* out, std::string* error);
 
+/// DZ_FRAME_TD_BANK_BALANCE_REQ payload（契约 td-account-ops「银行余额查询」/ #934）。
+///
+/// 字段与 JSON 键集合的唯一真相源是平台头 `platform::DzBankBalanceReq`；本别名仅保留 td
+/// 侧既有符号名。`bank_password` / `future_password` 为敏感值，不得出现在日志 / RSP /
+/// 错误原因中。解析校验见 `parse_td_bank_balance_req`。
+using TdBankBalanceReq = platform::DzBankBalanceReq;
+
+/// 解析并校验 TD_BANK_BALANCE_REQ JSON payload（契约 td-account-ops「银行余额查询」）。
+///
+/// 显式校验必填键存在性与 JSON 类型，不依赖 `WITH_DEFAULT` 宽松解码；未知字段按总则 §8
+/// 忽略。失败返回 false 并写 `error` 原因码（不含任何密码值）：
+/// `invalid_json` / `payload_not_object` / `invalid_request_id` / `invalid_account_id` /
+/// `invalid_bank_id` / `invalid_bank_account` / `invalid_bank_password` /
+/// `invalid_future_password` / `invalid_currency_id` / `invalid_cust_type`
+/// （`out == nullptr` 为 `null_output`）。成功时把规范化结果写入 `*out`（`currency_id`
+/// 缺省/空串归一为 `"CNY"`；`cust_type` 缺省为 0；失败时不修改 `*out`）。
+bool parse_td_bank_balance_req(std::string_view payload, TdBankBalanceReq* out, std::string* error);
+
 /// 账户上次推送的状态缓存 (三态去重口径: 状态 + 帧内交易日)。
 /// 同态但交易日变化 (日切) 必须重推 (契约场景 3), 故缓存不能只存状态。
 struct AccountStatusCache {

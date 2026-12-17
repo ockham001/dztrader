@@ -25,6 +25,7 @@
 #include "td_domain_service.h"
 #include "td_write_endpoint_fixture.h"
 #include "test_temp_dir.h"
+#include "text_capturing_sink.h"
 
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
@@ -33,7 +34,6 @@
 #include <dztrader/platform/td_account_ops.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
-#include <spdlog/sinks/base_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
@@ -54,18 +54,6 @@ using test::ReadyShmFixture;
 class NullBroadcaster : public WsBroadcaster {
 public:
     void broadcast(const std::string&, const std::string&, const nlohmann::json&) override {}
-};
-
-/// 捕获全部日志文本的测试 sink：用于断言日志不回显密码值/整 body。
-class TextCapturingSink : public spdlog::sinks::base_sink<std::mutex> {
-public:
-    std::vector<std::string> lines;
-
-protected:
-    void sink_it_(const spdlog::details::log_msg& msg) override {
-        lines.emplace_back(msg.payload.data(), msg.payload.size());
-    }
-    void flush_() override {}
 };
 
 class TdTransferControllerTest : public ::testing::Test {

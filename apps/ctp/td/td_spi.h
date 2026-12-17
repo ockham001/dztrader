@@ -127,6 +127,16 @@ public:
     void OnErrRtnFutureToBankByFuture(CThostFtdcReqTransferField* pReqTransfer,
                                       CThostFtdcRspInfoField* pRspInfo) override;
 
+    // === 银行余额查询（#934） ===
+    void OnRspQueryBankAccountMoneyByFuture(CThostFtdcReqQueryAccountField* pReqQueryAccount,
+                                            CThostFtdcRspInfoField* pRspInfo,
+                                            int nRequestID,
+                                            bool bIsLast) override;
+    void OnRtnQueryBankBalanceByFuture(
+        CThostFtdcNotifyQueryAccountField* pNotifyQueryAccount) override;
+    void OnErrRtnQueryBankBalanceByFuture(CThostFtdcReqQueryAccountField* pReqQueryAccount,
+                                          CThostFtdcRspInfoField* pRspInfo) override;
+
 private:
     std::string account_id_;
     MpmcQueuePtr event_queue_;

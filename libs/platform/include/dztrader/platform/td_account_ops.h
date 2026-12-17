@@ -1,19 +1,21 @@
 #ifndef DZTRADER_PLATFORM_TD_ACCOUNT_OPS_H_
 #define DZTRADER_PLATFORM_TD_ACCOUNT_OPS_H_
 
-// 出入金与改密 payload（帧 DZ_FRAME_TD_TRANSFER_REQ / DZ_FRAME_TD_TRANSFER_RSP /
-// DZ_FRAME_TD_TRANSFER_RTN / DZ_FRAME_TD_PASSWORD_UPDATE_REQ / DZ_FRAME_TD_PASSWORD_UPDATE_RSP，
-// 契约 td-account-ops）: 五帧均为无 instance_id 的 DzExtFrameHeader JSON ext 帧，
-// 事件通道广播，接收方按 payload account_id 过滤。
+// 出入金、改密与银行余额查询 payload（帧 DZ_FRAME_TD_TRANSFER_REQ / DZ_FRAME_TD_TRANSFER_RSP /
+// DZ_FRAME_TD_TRANSFER_RTN / DZ_FRAME_TD_PASSWORD_UPDATE_REQ / DZ_FRAME_TD_PASSWORD_UPDATE_RSP /
+// DZ_FRAME_TD_BANK_BALANCE_REQ / DZ_FRAME_TD_BANK_BALANCE_RSP，契约 td-account-ops）:
+// 七帧均为无 instance_id 的 DzExtFrameHeader JSON ext 帧，事件通道广播，接收方按 payload
+// account_id 过滤。
 //
 // 字段 schema 的真相源是契约 td-account-ops；改动必须同步契约与
 // libs/platform/tests/td_account_ops_test.cpp 的 GoldenJson 断言。
 //
 // 安全约束（契约"安全约束"节）: bank_password / future_password / old_password / new_password
 // 在 SHM 内明文传输；各进程禁止将 payload 原文落日志，禁止 WS/REST 回显。
-// RSP/RTN 结构体不含任何密码字段。
+// RSP/RTN 结构体不含任何密码字段（银行余额查询响应同样不含任何密码字段）。
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include <nlohmann/json.hpp>
@@ -143,6 +145,108 @@ struct DzPasswordUpdateRsp {
     NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(
         DzPasswordUpdateRsp, account_id, password_type, error_id, error_msg, time, request_id)
 };
+
+/// 银行余额查询请求（dzweb → td；帧 `DZ_FRAME_TD_BANK_BALANCE_REQ` = 1046，契约 td-account-ops）。
+///
+/// JSON key 顺序 = 字段声明顺序（GoldenJson 锁定）。`bank_password` / `future_password`
+/// 为敏感字段，只在 SHM 帧内明文传输；各进程禁止落日志 / REST / WS 回显。
+/// `currency_id` 可缺省，缺省/空串按 `"CNY"`；`cust_type` 可选（0=个人缺省，1=机构）。
+struct DzBankBalanceReq {
+    /// 请求追踪 ID（必填，正整数 1..INT32_MAX；RSP 原样回填）
+    int32_t request_id = 0;
+    /// 目标交易账户 ID（必填）
+    std::string account_id;
+    /// 银行代码（必填）
+    std::string bank_id;
+    /// 银行账号（必填）
+    std::string bank_account;
+    /// 银行密码（敏感，必填）
+    std::string bank_password;
+    /// 期货资金密码（敏感，必填）
+    std::string future_password;
+    /// 币种（可选，缺省/空串按 "CNY"）
+    std::string currency_id;
+    /// 0=个人，1=机构
+    int32_t cust_type = 0;
+
+    NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(DzBankBalanceReq,
+                                                request_id,
+                                                account_id,
+                                                bank_id,
+                                                bank_account,
+                                                bank_password,
+                                                future_password,
+                                                currency_id,
+                                                cust_type)
+};
+
+/// 银行余额查询响应（td → dzweb；帧 `DZ_FRAME_TD_BANK_BALANCE_RSP` = 1047）。
+///
+/// 单次定音：同一请求只写一次本帧（成功来自 `OnRtnQueryBankBalanceByFuture` 的银行可用/可取
+/// 金额；`OnRsp*`/`OnErrRtn*` 错误与本地发送失败写非 0 `error_id` 的失败结果）。成功时
+/// `error_id == 0` 且两金额为数值；失败时两金额为 null 并给 `error_id`/`error_msg`。
+/// 任何密码字段都不出现在本结构中（契约安全约束）；`request_id` 无法唯一关联时为 0。
+struct DzBankBalanceRsp {
+    /// 原样回填请求的平台追踪 ID（正整数；无法关联时为 0，不误清前端 pending）
+    int32_t request_id = 0;
+    /// 目标交易账户 ID
+    std::string account_id;
+    /// 银行代码
+    std::string bank_id;
+    /// 银行账号
+    std::string bank_account;
+    /// 币种
+    std::string currency_id;
+    /// 银行可用金额（number 或 null：失败 / CTP 未给出时为 null）
+    std::optional<double> bank_use_amount;
+    /// 银行可取金额（number 或 null：失败 / CTP 未给出时为 null）
+    std::optional<double> bank_fetch_amount;
+    /// 0=成功；非 0 为 CTP 错误码（td 本地失败固定为 1）
+    int32_t error_id = 0;
+    /// 错误描述（UTF-8；成功为空串）
+    std::string error_msg;
+    /// 查询时间：距午夜秒数；-1=未知/无 CTP 时间字段，0=午夜
+    int32_t time = 0;
+};
+
+// 手写序列化（同 sysmon.h SysmonVolumeInfo 先例）：两金额字段为 number 或 null，
+// 不得省略；缺失字段/整体 null 解码回退默认值（与其它 WITH_DEFAULT 结构同口径），
+// 类型不符仍抛 type_error（handler 必须显式校验必填字段）。
+inline void to_json(nlohmann::json& j, const DzBankBalanceRsp& v) {
+    j = nlohmann::json{
+        {"request_id", v.request_id},
+        {"account_id", v.account_id},
+        {"bank_id", v.bank_id},
+        {"bank_account", v.bank_account},
+        {"currency_id", v.currency_id},
+        {"bank_use_amount", v.bank_use_amount.has_value() ? nlohmann::json(*v.bank_use_amount)
+                                                          : nlohmann::json(nullptr)},
+        {"bank_fetch_amount", v.bank_fetch_amount.has_value() ? nlohmann::json(*v.bank_fetch_amount)
+                                                              : nlohmann::json(nullptr)},
+        {"error_id", v.error_id},
+        {"error_msg", v.error_msg},
+        {"time", v.time},
+    };
+}
+
+inline void from_json(const nlohmann::json& j, DzBankBalanceRsp& v) {
+    const DzBankBalanceRsp d{};
+    v.request_id = j.value("request_id", d.request_id);
+    v.account_id = j.value("account_id", d.account_id);
+    v.bank_id = j.value("bank_id", d.bank_id);
+    v.bank_account = j.value("bank_account", d.bank_account);
+    v.currency_id = j.value("currency_id", d.currency_id);
+    const nlohmann::json null_value = nullptr;
+    const nlohmann::json use_raw = j.value("bank_use_amount", null_value);
+    v.bank_use_amount =
+        use_raw.is_null() ? std::nullopt : std::optional<double>(use_raw.get<double>());
+    const nlohmann::json fetch_raw = j.value("bank_fetch_amount", null_value);
+    v.bank_fetch_amount =
+        fetch_raw.is_null() ? std::nullopt : std::optional<double>(fetch_raw.get<double>());
+    v.error_id = j.value("error_id", d.error_id);
+    v.error_msg = j.value("error_msg", d.error_msg);
+    v.time = j.value("time", d.time);
+}
 
 // from_json 一律 WITH_DEFAULT（缺字段回退默认值、整体 null 解码为全默认结构，不抛错）；
 // 契约"校验"节要求接线时 handler 显式校验必填字段，不得依赖解码错误。宏在各结构体内。

@@ -464,20 +464,22 @@ int main(int argc, char* argv[]) {
     };
     // ws_ctrl 同时实现 WsBroadcaster 与 DataChangeNotifier，两个引用都传它。
     auto td_domain = std::make_shared<dztrader::webui::TdDomainService>(router, *ws_ctrl, *ws_ctrl);
-    // 批量撤单的 RSP 等待超时（契约 rest §2.9.15 / batch_cancel_service.h）：必须投到 IO
-    // 循环，因为「登记在途 → 超时兑现」与 RSP handler、REST 回调同线程（无锁前提）。
-    // 用 `getIOLoop(0)` 而不是主循环：监听线程投递 RSP 也走同一个 loop（FrameRouter::poster）。
-    td_domain->batch_cancel_service().set_timeout_scheduler(
-        [](int delay_ms, std::function<void()> on_timeout) {
-            auto* io_loop = drogon::app().getIOLoop(0);
-            if (io_loop == nullptr) {
-                // 启动窗口兜底（与 FrameRouter 的 poster 同款）：此时无连接、无在途请求。
-                drogon::app().getLoop()->runAfter(static_cast<double>(delay_ms) / 1000.0,
-                                                  std::move(on_timeout));
-                return;
-            }
-            io_loop->runAfter(static_cast<double>(delay_ms) / 1000.0, std::move(on_timeout));
-        });
+    // 批量撤单的 RSP 等待超时（契约 rest §2.9.15 / batch_cancel_service.h）与银行余额查询在途
+    // 超时（契约 rest §2.9.21 / TdDomainService）共用同一个调度器：必须投到 IO 循环，因为
+    // 「登记在途 → 超时清除」与 RSP handler、REST 回调同线程（无锁前提）。用
+    // `getIOLoop(0)` 而不是主循环：监听线程投递 RSP 也走同一个 loop（FrameRouter::poster）。
+    const auto io_timeout_scheduler = [](int delay_ms, std::function<void()> on_timeout) {
+        auto* io_loop = drogon::app().getIOLoop(0);
+        if (io_loop == nullptr) {
+            // 启动窗口兜底（与 FrameRouter 的 poster 同款）：此时无连接、无在途请求。
+            drogon::app().getLoop()->runAfter(static_cast<double>(delay_ms) / 1000.0,
+                                              std::move(on_timeout));
+            return;
+        }
+        io_loop->runAfter(static_cast<double>(delay_ms) / 1000.0, std::move(on_timeout));
+    };
+    td_domain->batch_cancel_service().set_timeout_scheduler(io_timeout_scheduler);
+    td_domain->set_bank_balance_timeout_scheduler(io_timeout_scheduler);
     // 精度派生要查行情库的 instruments.price_tick（契约 rest §2.9.6；库不可用时走价格
     // 小数位兜底）。WS 转发事件不在每请求路径上，单独走一次行情库只读查询（带负缓存）。
     td_domain->set_market_db_path_provider(market_db_path_cb);

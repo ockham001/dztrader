@@ -6,6 +6,7 @@ import type {
   SysmonSnapshotPayload, SysmonConfigPayload,
   TdOrderRow, TdTradeRow, TdPositionRow, TdTradingAccountRow, TdRecentPayload,
   TdConfigPayload, TdStatusPayload, TdPasswordType, TdPasswordUpdateRsp, TdTransferRsp,
+  TdBankBalanceRsp,
 } from '@/types/generated'
 
 // 判别联合编译期保障：WsDataByType 的 type→payload 映射必须与契约单源（generated）一致。
@@ -38,6 +39,7 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
       | 'td_password_update_rsp'
       | 'td_transfer_rsp'
       | 'td_transfer_rtn'
+      | 'td_bank_balance_rsp'
       | 'log_line'
       | 'log_tail_unsubscribed'
       | 'data_changed'
@@ -105,6 +107,10 @@ describe('WsDataByType 判别联合（契约单源一致性）', () => {
   it('td_transfer_rsp / td_transfer_rtn → TdTransferRsp（契约 td-account-ops / webui-ws §2.2/§5 第 22 条）', () => {
     expectTypeOf<WsDataByType['td_transfer_rsp']>().toEqualTypeOf<TdTransferRsp>()
     expectTypeOf<WsDataByType['td_transfer_rtn']>().toEqualTypeOf<TdTransferRsp>()
+  })
+
+  it('td_bank_balance_rsp → TdBankBalanceRsp（契约 td-account-ops / webui-ws §2.2/§5）', () => {
+    expectTypeOf<WsDataByType['td_bank_balance_rsp']>().toEqualTypeOf<TdBankBalanceRsp>()
   })
 
   it('md_rtn_status / auto_login 与 generated 同源', () => {

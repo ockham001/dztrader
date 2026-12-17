@@ -244,6 +244,28 @@ struct OnErrRtnFutureToBankByFutureField {
     std::string account_id;
 };
 
+/// OnRspQueryBankAccountMoneyByFuture 回调数据（银行余额查询响应，#934）
+struct OnRspQueryBankAccountMoneyByFutureField {
+    std::optional<CThostFtdcReqQueryAccountField> req_query_account;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    int request_id = -1;
+    bool is_last = true;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
+/// OnRtnQueryBankBalanceByFuture 回调数据（银行余额查询结果，权威，#934）
+struct OnRtnQueryBankBalanceByFutureField {
+    std::optional<CThostFtdcNotifyQueryAccountField> notify_query_account;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
+/// OnErrRtnQueryBankBalanceByFuture 回调数据（银行余额查询错误回报，#934）
+struct OnErrRtnQueryBankBalanceByFutureField {
+    std::optional<CThostFtdcReqQueryAccountField> req_query_account;
+    std::optional<CThostFtdcRspInfoField> rsp_info;
+    std::string account_id;  // 多账户路由用, TdSpi push 时填入 (放末尾, 不破坏已有 layout)
+};
+
 /// OnRspUserPasswordUpdate 回调数据 (修改登录密码响应)
 struct OnRspUserPasswordUpdateField {
     std::optional<CThostFtdcUserPasswordUpdateField> password_update;
@@ -350,6 +372,15 @@ inline void td_delete_event_data(Event& event) noexcept {
             break;
         case EventType::OnErrRtnFutureToBankByFuture:
             delete static_cast<OnErrRtnFutureToBankByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRspQueryBankAccountMoneyByFuture:
+            delete static_cast<OnRspQueryBankAccountMoneyByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnRtnQueryBankBalanceByFuture:
+            delete static_cast<OnRtnQueryBankBalanceByFutureField*>(event.data);  // NOLINT
+            break;
+        case EventType::OnErrRtnQueryBankBalanceByFuture:
+            delete static_cast<OnErrRtnQueryBankBalanceByFutureField*>(event.data);  // NOLINT
             break;
         case EventType::OnRspUserPasswordUpdate:
             delete static_cast<OnRspUserPasswordUpdateField*>(event.data);  // NOLINT

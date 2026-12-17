@@ -25,6 +25,7 @@ constexpr const char* kTradingAccountEvent = "td_trading_account";
 constexpr const char* kTransferRspEvent = "td_transfer_rsp";
 constexpr const char* kTransferRtnEvent = "td_transfer_rtn";
 constexpr const char* kPasswordUpdateRspEvent = "td_password_update_rsp";
+constexpr const char* kBankBalanceRspEvent = "td_bank_balance_rsp";
 
 /// `DzDate`（距纪元天数）→ "YYYYMMDD"；非法回落空串。
 std::string date_text(int32_t date) {
@@ -176,6 +177,13 @@ void TdDomainService::register_handlers(FrameRouter& router) {
         [this](const std::string&, const dztrader::platform::DzTransferRsp& rsp) {
             on_transfer_rtn(rsp);
         });
+    // 银行余额查询 RSP 同为 JSON ext 帧（无 instance_id）：register_json 在监听线程 decode、
+    // 投递到 IO 线程后在 on_bank_balance_rsp 里清理在途并转发 WS（帧转发而非镜像域）。
+    router.register_json<dztrader::platform::DzBankBalanceRsp>(
+        DZ_FRAME_TD_BANK_BALANCE_RSP, /*has_instance_id=*/false,
+        [this](const std::string&, const dztrader::platform::DzBankBalanceRsp& rsp) {
+            post([this, rsp]() { on_bank_balance_rsp(rsp); });
+        });
 }
 
 void TdDomainService::on_batch_cancel_rsp(const dztrader::platform::DzBatchCancelRsp& rsp) {
@@ -203,6 +211,67 @@ void TdDomainService::on_transfer_rtn(const dztrader::platform::DzTransferRsp& r
     // 契约 td-account-ops「DZ_FRAME_TD_TRANSFER_RTN」/ rest §2.9.19：帧转发而非镜像域，
     // 同 on_transfer_rsp。RTN 是银行权威最终结果；request_id=0 原样转发（前端忽略、不改 pending）。
     ws_.broadcast(kTransferRtnEvent, "", nlohmann::json(rsp));
+}
+
+void TdDomainService::on_bank_balance_rsp(const dztrader::platform::DzBankBalanceRsp& rsp) {
+    // 契约 td-account-ops「DZ_FRAME_TD_BANK_BALANCE_RSP」/ rest §2.9.21：先清该账户在途
+    // 占用（仅当 request_id 与在途值匹配；同账户单在途），再原样转发 WS。帧转发而非镜像域——
+    // 不写 recent_、不进 snapshot、不碰在线集合/统计、不广播 data_changed、不做在线账户过滤；
+    // payload = RSP 原对象（不含任何密码字段）。request_id=0（td 无法唯一关联）原样转发但
+    // **不清任何在途占用**（否则会提前放开 busy，而 td 侧在途仍保留到 10 秒超时）。
+    const auto it = bank_balance_pending_.find(rsp.account_id);
+    if (it != bank_balance_pending_.end() && rsp.request_id == it->second.request_id) {
+        bank_balance_pending_.erase(it);
+    }
+    SPDLOG_DEBUG("td bank balance rsp forwarded | account={} request_id={} error_id={}",
+                 rsp.account_id, rsp.request_id, rsp.error_id);
+    ws_.broadcast(kBankBalanceRspEvent, "", nlohmann::json(rsp));
+}
+
+void TdDomainService::set_bank_balance_timeout_scheduler(BankBalanceTimeoutScheduler scheduler) {
+    bank_balance_timeout_scheduler_ = std::move(scheduler);
+}
+
+bool TdDomainService::begin_bank_balance_query(const std::string& account_id, int32_t request_id) {
+    if (request_id <= 0) {
+        return false;
+    }
+    if (bank_balance_pending_.find(account_id) != bank_balance_pending_.end()) {
+        return false;
+    }
+    const uint64_t generation = next_bank_balance_generation_++;
+    bank_balance_pending_.emplace(
+        account_id, BankBalancePending{.request_id = request_id, .generation = generation});
+    if (bank_balance_timeout_scheduler_) {
+        // 超时只清除**同一代数**的在途项：RSP 已清或已换新请求时旧定时器不得误清。
+        bank_balance_timeout_scheduler_(
+            kBankBalanceTimeoutMs, [this, account_id, request_id, generation]() {
+                const auto it = bank_balance_pending_.find(account_id);
+                if (it == bank_balance_pending_.end() || it->second.generation != generation ||
+                    it->second.request_id != request_id) {
+                    return;
+                }
+                bank_balance_pending_.erase(it);
+                SPDLOG_WARN(
+                    "td bank balance query timeout | account={} "
+                    "request_id={} timeout_ms={}",
+                    account_id, request_id, kBankBalanceTimeoutMs);
+            });
+    }
+    return true;
+}
+
+void TdDomainService::abandon_bank_balance_query(const std::string& account_id) {
+    bank_balance_pending_.erase(account_id);
+}
+
+std::optional<int32_t> TdDomainService::bank_balance_pending_request_id(
+    const std::string& account_id) const {
+    const auto it = bank_balance_pending_.find(account_id);
+    if (it == bank_balance_pending_.end()) {
+        return std::nullopt;
+    }
+    return it->second.request_id;
 }
 
 int32_t TdDomainService::allocate_request_id() {
