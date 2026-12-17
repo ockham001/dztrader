@@ -1145,7 +1145,7 @@ export interface TdHistoryDaysAvailable {
     available: boolean
     /** 当前交易日 YYYYMMDD（与列表信封同口径：在线 Ready 账户会话交易日的最大值）；无在线账户时 null。历史查询本身不依赖它，供前端判断「今天」 */
     trading_day: string | null
-    /** 交易库四表（orders/trades/positions/trading_accounts）出现过的交易日并集，去重、降序；空数组 = 库可读但无任何数据（≠ 降级） */
+    /** 交易库五表（orders/trades/positions/trading_accounts/transfer_serials）出现过的交易日并集，去重、降序；空数组 = 库可读但无任何数据（≠ 降级） */
     days: string[]
 }
 
@@ -1170,7 +1170,7 @@ export interface TdHistoryAccountEntry {
 export interface TdHistoryAccountsAvailable {
     /** true = 交易库与账户注册表都可用 */
     available: boolean
-    /** 交易库四表出现的 account_id 并集，去重、按 account_id 升序；空数组 = 无数据（≠ 降级） */
+    /** 交易库五表（含 transfer_serials）出现的 account_id 并集，去重、按 account_id 升序；空数组 = 无数据（≠ 降级） */
     accounts: TdHistoryAccountEntry[]
 }
 

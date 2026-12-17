@@ -248,8 +248,8 @@ const COLUMNS: TdListColumn[] = [
 // ===== 列状态（#854：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
- * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。
- * #858 起四张表都走 `useTableColumnState`，旧列宽实现与它的迁移代码已退役（AGENTS §三.1）。
+ * 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台。
+ * #858 起五张表都走 `useTableColumnState`，旧列宽实现与它的迁移代码已退役（AGENTS §三.1）。
  */
 const COLUMN_STATE_PAGE_ID = 'trading-data:orders'
 
@@ -273,11 +273,11 @@ const {
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
-// 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
+// 对话框开合 +「恢复默认」的 toast 撤销：五张表共用同一份胶水（#858），本 tab 不另写一份
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // #889：账户名称单元格的「详情」入口目标——窄屏账户 ID 列隐藏后，表格内仍可查看该行账户 ID。
-// 状态按 tab 隔离（页面壳 v-show 同时挂载四表，共享单例会四开），弹窗挂在行外（虚拟滚动行会被回收）。
+// 状态按 tab 隔离（页面壳 v-show 同时挂载各 tab，共享单例会四开），弹窗挂在行外（虚拟滚动行会被回收）。
 const accountDetail = ref<TdAccountDetailTarget | null>(null)
 
 // ===== 行选择（#740：唯一实现在 tableExport.useRowSelection，本 tab 只给行源与业务键）=====
@@ -287,7 +287,7 @@ const {
   toggleRowSelection, toggleSelectAll, clearSelection,
 } = useRowSelection<TdOrderRow>(() => store.rows, row => String(row.order_id))
 
-// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+// ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断

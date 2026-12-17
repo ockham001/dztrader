@@ -313,21 +313,25 @@ std::optional<nlohmann::json> query_history_text_column(const std::string& trade
     return std::nullopt;  // 查询成功（rows 已填充）
 }
 
-/// 历史 days 端点的 SQL（契约 rest §2.9.16）：四表 date 并集去重、降序。
+/// 历史 days 端点的 SQL（契约 rest §2.9.16）：五表（orders / trades / positions /
+/// trading_accounts / transfer_serials，#935 纳入转账流水）date 并集去重、降序。
 /// `UNION` 隐含去重；`YYYYMMDD` 文本的字典序 = 时间序，故 ORDER BY 用文本比较即可。
 constexpr const char* kHistoryDaysSql =
     "SELECT date FROM orders"
     " UNION SELECT date FROM trades"
     " UNION SELECT date FROM positions"
     " UNION SELECT date FROM trading_accounts"
+    " UNION SELECT date FROM transfer_serials"
     " ORDER BY date DESC";
 
-/// 历史 accounts 端点的 SQL（契约 rest §2.9.16）：四表 account_id 并集去重、升序。
+/// 历史 accounts 端点的 SQL（契约 rest §2.9.16）：五表 account_id 并集去重、升序
+/// （含只出现在 transfer_serials 的账户，已删除账户照常返回由注册表标注）。
 constexpr const char* kHistoryAccountsSql =
     "SELECT account_id FROM orders"
     " UNION SELECT account_id FROM trades"
     " UNION SELECT account_id FROM positions"
     " UNION SELECT account_id FROM trading_accounts"
+    " UNION SELECT account_id FROM transfer_serials"
     " ORDER BY account_id ASC";
 
 /// 注册表不可用时历史 accounts 端点的降级原因码（契约 rest §2.9.9/§2.9.16：

@@ -312,7 +312,7 @@ const COLUMNS: TdListColumn[] = [
 
 // ===== 列状态（#858：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
-/** 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台 */
+/** 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台 */
 const COLUMN_STATE_PAGE_ID = 'trading-data:funds'
 
 /**
@@ -334,7 +334,7 @@ const {
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
-// 对话框开合与「恢复默认」的 toast 撤销入口：四张表共用的同一份胶水（#858），tab 里不另写。
+// 对话框开合与「恢复默认」的 toast 撤销入口：五张表共用的同一份胶水（#858），tab 里不另写。
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // #889：账户名称单元格的「详情」入口目标（状态按 tab 隔离；本表无虚拟滚动，仍与三表同构）
@@ -347,7 +347,7 @@ const {
   toggleRowSelection, toggleSelectAll, clearSelection,
 } = useRowSelection<TdTradingAccountRow>(() => rows.value, row => row.account_id)
 
-// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+// ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（`has_data:false` 整行占位、无记录行日期占位；

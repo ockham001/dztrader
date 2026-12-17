@@ -381,8 +381,8 @@ const COLUMNS: TdListColumn[] = [
 // ===== 列状态（机制 #854，本表 #858 接入：顺序 / 显隐 / 宽度 / 版本号收敛成一个对象，一次读写、一处版本号）=====
 
 /**
- * 列状态页面标识（页面 + tab）：持久化分条的第一级，四个 tab 与数据查询页互不串台。
- * #858 起四张表都走 `useTableColumnState`，旧列宽实现与它的迁移代码已退役（AGENTS §三.1）。
+ * 列状态页面标识（页面 + tab）：持久化分条的第一级，五个列定制 tab 与数据查询页互不串台。
+ * #858 起五张表都走 `useTableColumnState`，旧列宽实现与它的迁移代码已退役（AGENTS §三.1）。
  */
 const COLUMN_STATE_PAGE_ID = 'trading-data:positions'
 
@@ -406,7 +406,7 @@ const {
   moveColumnUp, moveColumnDown, toggleColumnVisible,
 } = columnState
 
-// 对话框开合 +「恢复默认」的 toast 撤销：四张表共用同一份胶水（#858），本 tab 不另写一份
+// 对话框开合 +「恢复默认」的 toast 撤销：五张表共用同一份胶水（#858），本 tab 不另写一份
 const { columnSettingsOpen, restoreColumnDefaults } = useTdColumnSettings(columnState)
 
 // #889：账户名称单元格的「详情」入口目标（状态按 tab 隔离，弹窗挂在虚拟滚动行外）
@@ -419,7 +419,7 @@ const {
   toggleRowSelection, toggleSelectAll, clearSelection,
 } = useRowSelection<TdPositionRow>(() => rows.value, row => positionKey(row))
 
-// ===== 导出 CSV（#740：通用 composable + 纯函数，五个 tab 共用唯一实现）=====
+// ===== 导出 CSV（#740：通用 composable + 纯函数，六个 tab 共用唯一实现）=====
 
 /**
  * 导出单元格取值：与行模板**同一组展示纯函数**（价格按行内 `price_decimals`，不自行推断
@@ -742,7 +742,7 @@ watch(filterAccountOptions, options => {
     </div>
 
     <!-- 列设置（#858）：面板行 = 复选框 + 列名 + 上移/下移；状态全部在 columnState，
-         本组件只转发事件（呈现与状态分离，四张表复用同一个面板组件） -->
+         本组件只转发事件（呈现与状态分离，五张表复用同一个面板组件） -->
     <TdColumnSettingsDialog
       :open="columnSettingsOpen"
       :columns="orderedColumns"

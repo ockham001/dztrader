@@ -1,0 +1,900 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { nextTick } from 'vue'
+import { mount, flushPromises } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import TransfersTab from '../TransfersTab.vue'
+import { registerHandler } from '@/composables/wsClient'
+import { TD_BATCH_INTERVAL_MS } from '@/stores/tdTrades'
+import { useTdOrdersStore } from '@/stores/tdOrders'
+import { useTdTradesStore } from '@/stores/tdTrades'
+import { useTdAccountsStore } from '@/stores/tdAccounts'
+import { useToastStore } from '@/stores/toast'
+import { installClipboardStub, restoreClipboard } from '@/test-utils/clipboard'
+import { installDownloadStub, readCsvBlob } from './exportTestHelpers'
+import type { DownloadStub } from './exportTestHelpers'
+import { installViewport } from '@/test-utils/viewportStub'
+import {
+  TABLE_COLUMN_STATE_STORAGE_KEY,
+  TABLE_COLUMN_STATE_VERSION,
+} from '@/composables/useTableColumnState'
+import { TD_RETRY_BASE_DELAY_MS } from '@/composables/tdListStore'
+import { tdTransferSerialRowKey } from '@/composables/tdTransferSerialView'
+import { tdApi } from '@/api/td'
+import type { TdHistoryAccountEntry } from '@/api/td'
+import type {
+  TdOrderRow,
+  TdTradeRow,
+  TdTransferSerialRow,
+  TdTransfersResponse,
+} from '@/types/api'
+
+vi.mock('@/api/td', () => ({
+  tdApi: { getTransfers: vi.fn(), getOrders: vi.fn(), getTrades: vi.fn() },
+}))
+// 「不注册任何 WS handler」：mock 掉 WS 注册入口（挂载/交互全程若调用即被捕获）
+vi.mock('@/composables/wsClient', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/composables/wsClient')>()
+  return { ...actual, registerHandler: vi.fn() }
+})
+
+// 虚拟滚动容器：与 TradesTab.spec.ts 同一口径（全量渲染 + 暴露 scrollToItem + update 事件触发按钮）
+const scrollToItem = vi.fn()
+vi.mock('vue-virtual-scroller', () => ({
+  RecycleScroller: {
+    name: 'RecycleScroller',
+    props: {
+      items: { type: Array, default: () => [] },
+      itemSize: { type: Number, default: 36 },
+      keyField: { type: [String, Function], default: 'order_id' },
+      emitUpdate: { type: Boolean, default: false },
+    },
+    emits: ['update'],
+    setup(_props: unknown, { expose }: { expose: (api: Record<string, unknown>) => void }) {
+      expose({ scrollToItem, scrollToPosition: vi.fn() })
+    },
+    template: `
+      <div class="stub-scroller">
+        <button
+          type="button"
+          data-test="stub-scroll-end"
+          @click="$emit('update', 0, items.length - 1, items.length - 1, items.length - 1)"
+        />
+        <button
+          type="button"
+          data-test="stub-scroll-top"
+          @click="$emit('update', 0, 9, 0, 9)"
+        />
+        <div v-for="(item, index) in items" :key="index" class="stub-row">
+          <slot :item="item" :index="index" />
+        </div>
+      </div>`,
+  },
+}))
+
+const SELECTED_DAY = '20261009'
+
+/** 页面下发的最小 props（与 TradingDataView 实际传入同形） */
+function meta(overrides: Partial<TdHistoryAccountEntry> = {}): TdHistoryAccountEntry {
+  return { account_id: 'acc_a', account_name: '', deleted: false, ...overrides }
+}
+
+function props(overrides: Record<string, unknown> = {}) {
+  return {
+    date: SELECTED_DAY,
+    accountOptions: ['acc_a', 'acc_b'],
+    accountMeta: [meta(), meta({ account_id: 'acc_b' })],
+    ...overrides,
+  }
+}
+
+function transfer(overrides: Partial<TdTransferSerialRow> = {}): TdTransferSerialRow {
+  const plateSerial = overrides.ext?.plate_serial ?? 1001
+  return {
+    account_id: 'acc_a',
+    date: SELECTED_DAY,
+    time: 34200,
+    direction: 'in',
+    amount: 1234567.89,
+    status: 'valid',
+    ext: {
+      trade_code: '202001',
+      bank_account: '6222020200112233',
+      plate_serial: plateSerial,
+      bank_serial: 'B-1001',
+      future_serial: 2002,
+      error_msg: '银行返回错误',
+      currency_id: 'CNY',
+    },
+    ...overrides,
+  }
+}
+
+function listResponse(
+  items: TdTransferSerialRow[],
+  overrides: Partial<TdTransfersResponse> = {},
+): TdTransfersResponse {
+  return {
+    available: true,
+    trading_day: SELECTED_DAY,
+    online_accounts: ['acc_a'],
+    items,
+    next_cursor: null,
+    ...overrides,
+  } as TdTransfersResponse
+}
+
+const LIST_PROPS = props()
+
+const HEADER_LABELS = [
+  '时间', '账户名称', '账户 ID', '方向', '金额', '状态',
+  '银行账号', '平台流水号', '银行流水号', '期货流水号', '错误信息', '交易码', '币种',
+]
+
+function headerLabels(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll('[data-test="td-transfers-header"] .td-transfer__col--head')
+    .map(cell => cell.text())
+}
+
+function headerColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll('.td-transfers__header [data-test^="td-transfers-resize-"]')
+    .map(handle => (handle.attributes('data-test') ?? '').replace('td-transfers-resize-', ''))
+}
+
+function dialogColumnKeys(wrapper: ReturnType<typeof mount>): string[] {
+  return wrapper.findAll('[data-test^="td-column-row-"]')
+    .map(rowEl => (rowEl.attributes('data-test') ?? '').replace('td-column-row-', ''))
+}
+
+async function mountLoaded(): Promise<ReturnType<typeof mount>> {
+  vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+    transfer({ ext: { ...transfer().ext, plate_serial: 1 } }),
+    transfer({ ext: { ...transfer().ext, plate_serial: 2 } }),
+  ]))
+  const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+  await flushPromises()
+  return wrapper
+}
+
+describe('TransfersTab 历史直查渲染与交互（#935，契约 rest §2.9.20）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    scrollToItem.mockClear()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('挂载时按历史作用域（date + 历史账户集）拉转账流水并渲染列；不显示交易日/日期列', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    expect(tdApi.getTransfers).toHaveBeenCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
+    expect(tdApi.getOrders).not.toHaveBeenCalled()
+    expect(tdApi.getTrades).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+
+    // 列：公共字段 + 常见 CTP 明细；不含交易日/日期列（交易日由页面顶部选择器表达）
+    expect(headerLabels(wrapper)).toEqual(HEADER_LABELS)
+    expect(headerLabels(wrapper)).not.toContain('日期')
+    expect(headerLabels(wrapper)).not.toContain('交易日')
+    expect(wrapper.find('.td-transfer__col--date').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('交易日 2026-10-09')
+
+    const text = wrapper.text()
+    expect(wrapper.find('.stub-row .td-transfer__col--time').text()).toBe('09:30:00')
+    expect(wrapper.find('.stub-row .td-transfer__col--account').text()).toBe('acc_a')
+    expect(wrapper.find('.stub-row .td-transfer__col--account-id').text()).toBe('acc_a')
+    expect(wrapper.find('.stub-row .td-transfer__col--direction').text()).toBe('入金')
+    expect(wrapper.find('.stub-row .td-transfer__col--amount').text()).toBe('1,234,567.89')
+    expect(wrapper.find('.stub-row .td-transfer__col--status').text()).toBe('有效')
+    expect(wrapper.find('.stub-row .td-transfer__col--bank-account').text()).toBe('6222020200112233')
+    expect(wrapper.find('.stub-row .td-transfer__col--plate-serial').text()).toBe('1001')
+    expect(wrapper.find('.stub-row .td-transfer__col--bank-serial').text()).toBe('B-1001')
+    expect(wrapper.find('.stub-row .td-transfer__col--future-serial').text()).toBe('2002')
+    expect(wrapper.find('.stub-row .td-transfer__col--error-msg').text()).toBe('银行返回错误')
+    expect(wrapper.find('.stub-row .td-transfer__col--trade-code').text()).toBe('202001')
+    expect(wrapper.find('.stub-row .td-transfer__col--currency').text()).toBe('CNY')
+    expect(text).toContain('6222020200112233')
+    wrapper.unmount()
+  })
+
+  it('行 key 用 tdTransferSerialRowKey（与弹窗当日流水同一展示 key）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const keyField = wrapper.findComponent({ name: 'RecycleScroller' }).props('keyField') as
+      (row: TdTransferSerialRow) => string
+    const sample = transfer({ account_id: 'acc_x', time: 1 })
+    expect(keyField(sample)).toBe(tdTransferSerialRowKey(sample))
+    expect(keyField(sample)).toBe('acc_x|20261009|202001|1001|B-1001|2002')
+    wrapper.unmount()
+  })
+
+  it('列渲染：时间 -1 → —、未知方向/状态、ext 缺失/0 值、金额与密码字段不外泄', async () => {
+    const withSecrets = transfer({
+      time: -1,
+      direction: 'unknown',
+      status: 'unconfirmed',
+      amount: 0,
+      ext: {
+        plate_serial: 0,
+        future_serial: 0,
+        bank_password: 'secret-bank-password',
+        future_password: 'secret-future-password',
+      },
+    })
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      withSecrets,
+      transfer({ direction: 'out', status: 'reversed', ext: {} }),
+    ]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const rows = wrapper.findAll('.stub-row')
+    expect(rows).toHaveLength(2)
+    const first = rows[0]!
+    expect(first.find('.td-transfer__col--time').text()).toBe('—')
+    expect(first.find('.td-transfer__col--direction').text()).toBe('未知')
+    expect(first.find('.td-transfer__col--status').text()).toBe('未确认')
+    expect(first.find('.td-transfer__col--amount').text()).toBe('0.00')
+    // 缺失键 → 占位；数字 0 是合法流水号，不显示占位
+    expect(first.find('.td-transfer__col--bank-account').text()).toBe('—')
+    expect(first.find('.td-transfer__col--plate-serial').text()).toBe('0')
+    expect(first.find('.td-transfer__col--bank-serial').text()).toBe('—')
+    expect(first.find('.td-transfer__col--future-serial').text()).toBe('0')
+    expect(first.find('.td-transfer__col--error-msg').text()).toBe('—')
+    expect(first.find('.td-transfer__col--trade-code').text()).toBe('—')
+    expect(first.find('.td-transfer__col--currency').text()).toBe('—')
+
+    const second = rows[1]!
+    expect(second.find('.td-transfer__col--direction').text()).toBe('出金')
+    expect(second.find('.td-transfer__col--status').text()).toBe('已冲正')
+    expect(second.find('.td-transfer__col--bank-account').text()).toBe('—')
+
+    // 界面绝不含任何密码字段
+    const html = wrapper.html()
+    expect(html).not.toContain('secret-bank-password')
+    expect(html).not.toContain('secret-future-password')
+    expect(html).not.toContain('password')
+    wrapper.unmount()
+  })
+
+  it('账户名称单元格复用共享详情入口（TdAccountCell + TdAccountDetailDialog）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const nameCell = wrapper.get('.stub-row .td-transfer__col--account')
+    expect(nameCell.element.tagName).toBe('BUTTON')
+    expect(nameCell.attributes('aria-label')).toBe('查看账户 acc_a 的账户 ID')
+    await nameCell.trigger('click')
+    expect(wrapper.get('[data-test="td-account-detail-name"]').text()).toBe('acc_a')
+    expect(wrapper.get('[data-test="td-account-detail-id"]').text()).toBe('acc_a')
+    wrapper.unmount()
+  })
+
+  it('账户名称按 tdAccounts.displayName 口径（注册表改名即时生效）', async () => {
+    useTdAccountsStore().applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
+      ext: {},
+    })
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    expect(wrapper.find('.stub-row .td-transfer__col--account').text()).toBe('主账户')
+    expect(wrapper.find('.stub-row .td-transfer__col--account-id').text()).toBe('acc_a')
+    wrapper.unmount()
+  })
+
+  it('首屏加载中显示加载态，不抢先显示空态；空响应后显示空态', async () => {
+    let resolveRequest: (value: TdTransfersResponse) => void = () => {}
+    vi.mocked(tdApi.getTransfers).mockReturnValue(new Promise((resolve) => {
+      resolveRequest = resolve
+    }))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await nextTick()
+
+    expect(wrapper.text()).toContain('加载中')
+    expect(wrapper.find('[data-test="td-transfers-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-degraded-banner"]').exists()).toBe(false)
+
+    resolveRequest(listResponse([]))
+    await flushPromises()
+    const empty = wrapper.find('[data-test="td-transfers-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('该交易日暂无转账流水')
+    expect(empty.attributes('role')).toBe('status')
+    wrapper.unmount()
+  })
+
+  it('无历史账户 → 「暂无历史账户」空态', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(
+      listResponse([], { trading_day: null, online_accounts: [] }))
+    const wrapper = mount(TransfersTab, { props: props({ accountOptions: [], accountMeta: [] }) })
+    await flushPromises()
+
+    const empty = wrapper.find('[data-test="td-transfers-empty"]')
+    expect(empty.text()).toContain('暂无历史账户')
+    wrapper.unmount()
+  })
+
+  it('请求失败：role=alert 错误条、不显示空态/降级；手动刷新重试成功', async () => {
+    vi.mocked(tdApi.getTransfers).mockRejectedValueOnce(new Error('network down'))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const error = wrapper.find('[data-test="td-transfers-error"]')
+    expect(error.exists()).toBe(true)
+    expect(error.attributes('role')).toBe('alert')
+    expect(error.text()).toContain('network down')
+    expect(wrapper.find('[data-test="td-transfers-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-degraded-banner"]').exists()).toBe(false)
+
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(listResponse([transfer()]))
+    await wrapper.find('[data-test="td-transfers-refresh"]').trigger('click')
+    await flushPromises()
+
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="td-transfers-error"]').exists()).toBe(false)
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('降级（available:false）：统一降级条、不显示空态/错误、不伪造空表；自动退避重试恢复', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce({ available: false, reason: 'busy' })
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const banner = wrapper.find('[data-test="td-degraded-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.attributes('role')).toBe('status')
+    expect(banner.text()).toContain('交易数据暂不可用')
+    expect(banner.text()).toContain('交易库繁忙')
+    expect(wrapper.findAll('.stub-row')).toHaveLength(0)
+    expect(wrapper.find('[data-test="td-transfers-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="td-transfers-error"]').exists()).toBe(false)
+
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(listResponse([transfer()]))
+    await vi.advanceTimersByTimeAsync(TD_RETRY_BASE_DELAY_MS)
+    await flushPromises()
+
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="td-degraded-banner"]').exists()).toBe(false)
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('滚动接近底部按游标预取下一页并追加行；翻页在途不重复请求', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(
+      listResponse([transfer({ ext: { ...transfer().ext, plate_serial: 1 } })], { next_cursor: 'c1' }))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    let resolveSecond: (value: TdTransfersResponse) => void = () => {}
+    vi.mocked(tdApi.getTransfers).mockReturnValueOnce(new Promise((resolve) => {
+      resolveSecond = resolve
+    }))
+    await wrapper.find('[data-test="stub-scroll-end"]').trigger('click')
+    await wrapper.find('[data-test="stub-scroll-end"]').trigger('click')
+    await nextTick()
+
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(2)
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({
+      limit: 200,
+      cursor: 'c1',
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
+
+    resolveSecond(listResponse([transfer({ ext: { ...transfer().ext, plate_serial: 2 } })]))
+    await flushPromises()
+    expect(wrapper.findAll('.stub-row')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('切换交易日（props.date 变化）→ 丢弃旧游标从首页重拉', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(
+      listResponse([transfer()], { next_cursor: 'c1' }))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(
+      listResponse([transfer({ date: '20261008', time: 32400 })]))
+    await wrapper.setProps({ date: '20261008' })
+    await flushPromises()
+
+    const calls = vi.mocked(tdApi.getTransfers).mock.calls
+    const lastQuery = calls[calls.length - 1]![0] as Record<string, unknown>
+    expect(lastQuery).toEqual({ limit: 200, date: '20261008', accounts: undefined })
+    expect('cursor' in lastQuery).toBe(false)
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('账户筛选：含已删除徽标，切换后丢弃游标重拉首页；全选恢复缺省参数', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(
+      listResponse([transfer()], { next_cursor: 'c1' }))
+    const wrapper = mount(TransfersTab, {
+      props: props({
+        accountOptions: ['acc_a', 'acc_gone'],
+        accountMeta: [
+          meta({ account_id: 'acc_a' }),
+          meta({ account_id: 'acc_gone', account_name: '', deleted: true }),
+        ],
+      }),
+    })
+    await flushPromises()
+
+    const toggle = wrapper.get('[aria-controls="td-transfers-account-filter"]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+
+    const labels = wrapper.findAll('.td-transfers__filter-label')
+    expect(labels).toHaveLength(2)
+    expect(labels[1]!.text()).toContain('acc_gone')
+    expect(labels[1]!.text()).toContain('已删除')
+    expect(labels[1]!.find('[data-test="td-account-deleted-badge"]').exists()).toBe(true)
+    expect(labels[0]!.find('[data-test="td-account-deleted-badge"]').exists()).toBe(false)
+    const boxes = wrapper.findAll('[data-test="td-transfers-account-filter"] input[type="checkbox"]')
+    expect(boxes[1]!.attributes('aria-label')).toBe('筛选账户 acc_gone（已删除）')
+
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(
+      listResponse([transfer({ account_id: 'acc_gone' })]))
+    await boxes[0]!.trigger('change')
+    await flushPromises()
+
+    const calls = vi.mocked(tdApi.getTransfers).mock.calls
+    const lastQuery = calls[calls.length - 1]![0] as Record<string, unknown>
+    expect(lastQuery).toEqual({ limit: 200, date: SELECTED_DAY, accounts: ['acc_gone'] })
+    expect('cursor' in lastQuery).toBe(false)
+    expect(wrapper.text()).toContain('账户 1/2')
+
+    // 「全选」恢复缺省语义（不传 accounts）
+    vi.mocked(tdApi.getTransfers).mockResolvedValueOnce(listResponse([transfer()]))
+    await wrapper.get('.td-transfers__filter-head button').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({
+      limit: 200,
+      date: SELECTED_DAY,
+      accounts: undefined,
+    })
+    wrapper.unmount()
+  })
+
+  it('不允许取消最后一个账户（唯一生效账户时复选框禁用且不触发重拉）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, {
+      props: props({ accountOptions: ['acc_a'], accountMeta: [meta()] }),
+    })
+    await flushPromises()
+    await wrapper.find('[aria-controls="td-transfers-account-filter"]').trigger('click')
+
+    const box = wrapper.find('[data-test="td-transfers-account-filter"] input[type="checkbox"]')
+    expect((box.element as HTMLInputElement).disabled).toBe(true)
+    await box.trigger('change')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})
+
+describe('TransfersTab · WS 隔离（#935：不注册/不消费 WS，纯 REST 直查）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('不实例化任何实时 store；挂载、刷新与筛选全程不调用 registerHandler', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    vi.mocked(registerHandler).mockClear()
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 实时 store（委托/成交）未被实例化（setup store 创建后会登记进 pinia.state）
+    expect(pinia.state.value).not.toHaveProperty('tdOrders')
+    expect(pinia.state.value).not.toHaveProperty('tdTrades')
+    // 挂载、刷新、账户筛选均不得注册任何 WS handler（纯 REST 直查）
+    await wrapper.get('[data-test="td-transfers-refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="td-transfers-filter-toggle"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-transfers-account-filter"] input[type="checkbox"]')
+    expect(boxes.length).toBeGreaterThan(1)
+    await boxes[0]!.trigger('change')
+    await flushPromises()
+    expect(registerHandler).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('实时 store 收到 td_order_report / td_trade_report 不影响本 tab 行与请求数', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([transfer()]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    // 模拟 wsHandlers 把实时事件投给实时 store（与仪表盘同一条链路）
+    const orders = useTdOrdersStore()
+    orders.applyOrderEvent(orderRow({ order_id: 2, seq: 2 }))
+    const trades = useTdTradesStore()
+    trades.applyTradeEvent(tradeRow({ trade_id: 't2', seq: 2, sort_key: 'k-t2' }))
+    await vi.advanceTimersByTimeAsync(TD_BATCH_INTERVAL_MS)
+    await nextTick()
+
+    // 实时 store（仪表盘口径）收到；本 tab 的行与请求数不变
+    expect(orders.rows).toHaveLength(1)
+    expect(trades.rows).toHaveLength(1)
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+    expect(wrapper.findAll('.stub-row')).toHaveLength(1)
+    expect(wrapper.find('[data-test="td-new-rows-bubble"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('卸载时清理重试定时器（离开页面后不再请求）', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue({ available: false, reason: 'busy' })
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(tdApi.getTransfers).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ===== 导出 / 复制（复用 tableExport 唯一实现）=====
+describe('TransfersTab · 导出与复制', () => {
+  let download: DownloadStub | null = null
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    download?.restore()
+    download = null
+    restoreClipboard()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  it('导出 CSV：按游标拉全量（limit=1000）、全列白名单表头/行、文件名正确、不含密码字段', async () => {
+    vi.useRealTimers()
+    download = installDownloadStub()
+    useTdAccountsStore().applyTdConfig('dztd_ctp', {
+      qry_min_interval_ms: 1100,
+      accounts: [{ account_id: 'acc_a', account_name: '主账户', enabled: true, ext: { broker_id: '9999', password: '****' } }],
+      ext: {},
+    })
+    const secretRow = transfer({
+      ext: {
+        ...transfer().ext,
+        password: 'secret-password',
+        bank_password: 'secret-bank-password',
+        future_password: 'secret-future-password',
+      },
+    })
+    vi.mocked(tdApi.getTransfers).mockImplementation(async (query = {}) => {
+      if (query.limit !== 1000) return listResponse([secretRow])
+      if (query.cursor === undefined) {
+        return listResponse(
+          [secretRow, transfer({ ext: { ...transfer().ext, plate_serial: 2 } })],
+          { next_cursor: 'c1' },
+        )
+      }
+      return listResponse([transfer({ ext: { ...transfer().ext, plate_serial: 3 } })])
+    })
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    const exportQueries = vi.mocked(tdApi.getTransfers).mock.calls
+      .map(call => call[0])
+      .filter(query => query?.limit === 1000)
+    expect(exportQueries).toEqual([
+      { limit: 1000, date: SELECTED_DAY, accounts: undefined },
+      { limit: 1000, cursor: 'c1', date: SELECTED_DAY, accounts: undefined },
+    ])
+    expect(download.blobs).toHaveLength(1)
+    expect(download.filename()).toMatch(/^转账流水-20261009-\d{8}-\d{6}\.csv$/)
+    const csv = await readCsvBlob(download.blobs[0]!)
+    const csvLabels = csv.replace(/^\uFEFF/, '').split('\r\n')[0]!.split(',')
+    expect(csvLabels).toEqual(headerLabels(wrapper))
+    expect(csvLabels).toEqual(HEADER_LABELS)
+    expect(csvLabels).toHaveLength(13)
+    expect(csvLabels).not.toContain('日期')
+    expect(csv.split('\r\n').filter(Boolean)).toHaveLength(4)
+    expect(csv).toContain('主账户,acc_a')
+    expect(csv).toContain('09:30:00')
+    expect(csv).toContain('入金')
+    expect(csv).toContain('1,234,567.89')
+    expect(csv).toContain('6222020200112233')
+    // 界面/导出绝不含任何密码字段（导出列为显式白名单，不整包导出 ext）
+    expect(csv).not.toContain('secret-password')
+    expect(csv).not.toContain('secret-bank-password')
+    expect(csv).not.toContain('secret-future-password')
+    expect(csv).not.toContain('password')
+    expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已导出 3 行')
+    wrapper.unmount()
+  })
+
+  it('导出范围跟随当前账户筛选（accounts 参数 = 生效筛选）', async () => {
+    vi.useRealTimers()
+    download = installDownloadStub()
+    vi.mocked(tdApi.getTransfers).mockImplementation(async (query = {}) => {
+      if (query.limit === 1000) return listResponse([transfer({ account_id: 'acc_b' })])
+      return listResponse([transfer()])
+    })
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    await wrapper.find('[aria-controls="td-transfers-account-filter"]').trigger('click')
+    const boxes = wrapper.findAll('[data-test="td-transfers-account-filter"] input[type="checkbox"]')
+    await boxes[0]!.trigger('change')
+    await flushPromises()
+
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+    expect(tdApi.getTransfers).toHaveBeenLastCalledWith({
+      limit: 1000,
+      date: SELECTED_DAY,
+      accounts: ['acc_b'],
+    })
+    wrapper.unmount()
+  })
+
+  it('导出失败可见且不说成成功（降级路径）', async () => {
+    vi.useRealTimers()
+    download = installDownloadStub()
+    vi.mocked(tdApi.getTransfers).mockImplementation(async (query = {}) => {
+      if (query.limit === 1000) return { available: false, reason: 'busy' }
+      return listResponse([transfer()])
+    })
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    await wrapper.find('[data-test="td-export-start"]').trigger('click')
+    await flushPromises()
+
+    const error = wrapper.get('[data-test="td-export-error"]')
+    expect(error.text()).toBe('导出失败：交易库繁忙')
+    expect(error.attributes('role')).toBe('alert')
+    expect(useToastStore().items.map(item => item.message)).toContain('导出失败：交易库繁忙')
+    expect(wrapper.find('[data-test="td-export-result"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('复制选中行：无选中禁用；选中后输出带中文表头的 TSV（不含密码字段）', async () => {
+    const writeText = vi.fn(async (_text: string) => true)
+    installClipboardStub({ writeText })
+    const secretRow = transfer({
+      ext: {
+        ...transfer().ext,
+        password: 'secret-password',
+        bank_password: 'secret-bank-password',
+      },
+    })
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([secretRow]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+
+    const copyButton = () => wrapper.get('[data-test="td-copy-selected"]')
+    expect(copyButton().attributes('disabled')).toBeDefined()
+    const boxes = wrapper.findAll('[data-test="td-transfer-select"]')
+    expect(boxes).toHaveLength(1)
+
+    await boxes[0]!.trigger('change')
+    expect(copyButton().attributes('disabled')).toBeUndefined()
+    expect(copyButton().text()).toContain('1')
+    await copyButton().trigger('click')
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledTimes(1)
+    const text = writeText.mock.calls[0]![0] as string
+    expect(text.split('\r\n')[0]).toBe(HEADER_LABELS.join('\t'))
+    expect(text.split('\r\n')).toHaveLength(2)
+    expect(text).toContain('acc_a')
+    expect(text).toContain('入金')
+    expect(text).not.toContain('secret-password')
+    expect(text).not.toContain('secret-bank-password')
+    expect(wrapper.get('[data-test="td-export-result"]').text()).toBe('已复制 1 行')
+    wrapper.unmount()
+  })
+
+  it('表头复选框全选已加载行 / 再点取消全选', async () => {
+    vi.mocked(tdApi.getTransfers).mockResolvedValue(listResponse([
+      transfer({ ext: { ...transfer().ext, plate_serial: 1 } }),
+      transfer({ ext: { ...transfer().ext, plate_serial: 2 } }),
+    ]))
+    const wrapper = mount(TransfersTab, { props: LIST_PROPS })
+    await flushPromises()
+    const selectAll = () => wrapper.get('[data-test="td-transfers-select-all"]')
+    const checkedCount = () => wrapper
+      .findAll('[data-test="td-transfer-select"]')
+      .filter(box => (box.element as HTMLInputElement).checked).length
+
+    await selectAll().trigger('change')
+    expect(checkedCount()).toBe(2)
+    expect(wrapper.get('[data-test="td-copy-selected"]').text()).toContain('2')
+    await selectAll().trigger('change')
+    expect(checkedCount()).toBe(0)
+    expect(wrapper.get('[data-test="td-copy-selected"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+})
+
+// ===== 列状态（复用 useTableColumnState + TdColumnSettingsDialog，页面标识 trading-data:transfers）=====
+describe('TransfersTab · 列设置与列宽持久化', () => {
+  const DEFAULT_KEYS = [
+    'time', 'account', 'accountId', 'direction', 'amount', 'status',
+    'bankAccount', 'plateSerial', 'bankSerial', 'futureSerial', 'errorMsg', 'tradeCode', 'currency',
+  ]
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    installViewport(1024)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    localStorage.clear()
+  })
+
+  function storedTransfersState(): Record<string, unknown> {
+    return JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}')['trading-data:transfers']
+  }
+
+  it('列设置打开：面板行 = 生效顺序的全部列；取消勾选一列立即隐藏，写入 trading-data:transfers', async () => {
+    const wrapper = await mountLoaded()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    expect(wrapper.get('.ds-dialog__title').text()).toBe('列设置')
+    expect(dialogColumnKeys(wrapper)).toEqual(DEFAULT_KEYS)
+    expect(wrapper.findAll('[data-test^="td-column-row-"]')).toHaveLength(13)
+    expect(dialogColumnKeys(wrapper)).toEqual(headerColumnKeys(wrapper))
+
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('.td-transfers__header .td-transfer__col--time').exists()).toBe(false)
+    const timeCell = wrapper.find('.stub-row .td-transfer__col--time').element as HTMLElement
+    expect(timeCell.style.display).toBe('none')
+    expect(wrapper.find('[data-test="td-column-row-time"]').exists()).toBe(true)
+    expect(storedTransfersState()).toMatchObject({
+      version: TABLE_COLUMN_STATE_VERSION,
+      order: DEFAULT_KEYS,
+    })
+    expect(storedTransfersState().visible as string[]).not.toContain('time')
+
+    await wrapper.get('[data-test="td-column-visible-time"]').trigger('change')
+    await nextTick()
+    expect(wrapper.find('.td-transfers__header .td-transfer__col--time').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('上移一列：表头顺序与面板顺序同步（隐藏列也参与排序）', async () => {
+    const wrapper = await mountLoaded()
+    await wrapper.get('[data-test="td-open-column-settings"]').trigger('click')
+    await wrapper.get('[data-test="td-column-up-amount"]').trigger('click')
+    await nextTick()
+
+    const expected = [
+      'time', 'account', 'accountId', 'amount', 'direction', 'status',
+      'bankAccount', 'plateSerial', 'bankSerial', 'futureSerial', 'errorMsg', 'tradeCode', 'currency',
+    ]
+    expect(dialogColumnKeys(wrapper)).toEqual(expected)
+    expect(headerColumnKeys(wrapper)).toEqual(expected)
+    wrapper.unmount()
+  })
+
+  it('列宽键盘微调（ArrowRight）持久化到 trading-data:transfers，重挂载后保持', async () => {
+    const wrapper = await mountLoaded()
+    const timeHeader = () => wrapper.find('.td-transfers__header .td-transfer__col--time')
+    const startWidth = Number.parseFloat((timeHeader().element as HTMLElement).style.width)
+
+    await wrapper.get('[data-test="td-transfers-resize-time"]').trigger('keydown', { key: 'ArrowRight' })
+    await nextTick()
+    const nextWidth = Number.parseFloat((timeHeader().element as HTMLElement).style.width)
+    expect(nextWidth).toBeGreaterThan(startWidth)
+    expect(JSON.parse(localStorage.getItem(TABLE_COLUMN_STATE_STORAGE_KEY) ?? '{}'))
+      .toMatchObject({ 'trading-data:transfers': { widths: { time: nextWidth } } })
+    wrapper.unmount()
+
+    const refreshed = await mountLoaded()
+    const restored = Number.parseFloat(
+      (refreshed.find('.td-transfers__header .td-transfer__col--time').element as HTMLElement).style.width)
+    expect(restored).toBe(nextWidth)
+    refreshed.unmount()
+  })
+
+  it('表头列宽分隔条具备 role=separator / tabindex / aria 属性', async () => {
+    const wrapper = await mountLoaded()
+    const resizer = wrapper.get('[data-test="td-transfers-resize-amount"]')
+    expect(resizer.attributes('role')).toBe('separator')
+    expect(resizer.attributes('tabindex')).toBe('0')
+    expect(resizer.attributes('aria-label')).toBe('调整 金额 列宽')
+    expect(resizer.attributes('aria-valuenow')).toBeTruthy()
+    expect(resizer.attributes('aria-valuemin')).toBeTruthy()
+    expect(resizer.attributes('aria-valuemax')).toBeTruthy()
+    wrapper.unmount()
+  })
+})
+
+// ===== 实时 store 事件行（只用于 WS 隔离用例，不参与本 tab 渲染）=====
+function orderRow(overrides: Partial<TdOrderRow> = {}): TdOrderRow {
+  const orderId = overrides.order_id ?? 1
+  return {
+    account_id: 'acc_a',
+    date: SELECTED_DAY,
+    order_id: orderId,
+    strategy_id: 'stg_demo',
+    instrument_id: 'rb2601',
+    exchange_id: 'SHFE',
+    direction: 'Long',
+    position_effect: 'Open',
+    price_type: 'Limit',
+    status: 'PartTraded',
+    price: 3512.5,
+    volume: 2,
+    volume_traded: 1,
+    remark: '',
+    time: 32400,
+    avg_price: 3512.3,
+    price_decimals: 1,
+    avg_price_decimals: 3,
+    seq: orderId,
+    sort_key: `k-${String(orderId).padStart(6, '0')}`,
+    ...overrides,
+  }
+}
+
+function tradeRow(overrides: Partial<TdTradeRow> = {}): TdTradeRow {
+  const tradeId = overrides.trade_id ?? 't1'
+  return {
+    account_id: 'acc_a',
+    date: SELECTED_DAY,
+    trade_id: tradeId,
+    order_id: 10231,
+    strategy_id: 'stg_demo',
+    instrument_id: 'rb2601',
+    exchange_id: 'SHFE',
+    direction: 'Long',
+    position_effect: 'Open',
+    price: 3512.3,
+    volume: 1,
+    time: 32405,
+    price_decimals: 1,
+    seq: 1,
+    sort_key: `k-${tradeId}`,
+    ...overrides,
+  }
+}

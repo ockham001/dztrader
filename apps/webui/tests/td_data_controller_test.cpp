@@ -1294,6 +1294,8 @@ TEST_F(TdDataControllerTest, HistoryDaysListsDistinctDaysDescendingWithCurrentTr
     insert_order_on_day("ACC1", "20261008", 1, 32400);
     insert_order_on_day("ACC1", "20261009", 2, 32400);
     insert_trade("ACC1", "T1", 32400, 1, "20261007");
+    // #935：只有转账流水的交易日也进入历史 days。
+    insert_transfer("ACC1", "K1", 32400, 100.0, "in", "valid", "20261006");
     ready("ACC1", day_epoch(2026, 10, 9));
 
     const auto resp = invoke_history_days();
@@ -1302,7 +1304,7 @@ TEST_F(TdDataControllerTest, HistoryDaysListsDistinctDaysDescendingWithCurrentTr
     const auto body = body_of(resp);
     EXPECT_TRUE(body["available"].get<bool>());
     EXPECT_EQ(body["trading_day"].get<std::string>(), "20261009");
-    EXPECT_EQ(body["days"], (nlohmann::json{"20261009", "20261008", "20261007"}));
+    EXPECT_EQ(body["days"], (nlohmann::json{"20261009", "20261008", "20261007", "20261006"}));
 }
 
 TEST_F(TdDataControllerTest, HistoryDaysDegradesWhenDatabaseMissing) {
@@ -1322,6 +1324,8 @@ TEST_F(TdDataControllerTest, HistoryAccountsMarksDeletedAndCarriesRegistryName) 
     create_db();
     insert_order_on_day("ACC1", "20261009", 1, 32400);
     insert_trade("ACC_GONE", "T1", 32400, 1, "20261008");
+    // #935：只在转账流水表出现的账户也进入历史 accounts，并按注册表标注已删除。
+    insert_transfer("ACC_T", "K1", 32400, 100.0, "in", "valid", "20261006");
     wire_registry(
         {{.account_id = "ACC1", .gateway = "dztd_ctp", .account_name = "主账户", .enabled = true}});
 
@@ -1330,14 +1334,17 @@ TEST_F(TdDataControllerTest, HistoryAccountsMarksDeletedAndCarriesRegistryName) 
     EXPECT_EQ(resp->getStatusCode(), drogon::k200OK);
     const auto body = body_of(resp);
     EXPECT_TRUE(body["available"].get<bool>());
-    ASSERT_EQ(body["accounts"].size(), 2U);
-    // 升序：ACC1 < ACC_GONE
+    ASSERT_EQ(body["accounts"].size(), 3U);
+    // 升序：ACC1 < ACC_GONE < ACC_T
     EXPECT_EQ(body["accounts"][0]["account_id"].get<std::string>(), "ACC1");
     EXPECT_EQ(body["accounts"][0]["account_name"].get<std::string>(), "主账户");
     EXPECT_FALSE(body["accounts"][0]["deleted"].get<bool>());
     EXPECT_EQ(body["accounts"][1]["account_id"].get<std::string>(), "ACC_GONE");
     EXPECT_EQ(body["accounts"][1]["account_name"].get<std::string>(), "");
     EXPECT_TRUE(body["accounts"][1]["deleted"].get<bool>());
+    EXPECT_EQ(body["accounts"][2]["account_id"].get<std::string>(), "ACC_T");
+    EXPECT_EQ(body["accounts"][2]["account_name"].get<std::string>(), "");
+    EXPECT_TRUE(body["accounts"][2]["deleted"].get<bool>());
 }
 
 TEST_F(TdDataControllerTest, HistoryAccountsDegradesWithoutRegistry) {

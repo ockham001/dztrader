@@ -6,7 +6,7 @@
  * 装一个可编程的桩才能让窄屏档**真的生效**，而不是像 2013 那代实现那样用 `@media` 规则文本做
  * 间接断言（CSS 是否生效无法验证）。
  *
- * 放在 `src/test-utils/` 而不是某个组件的 `__tests__/` 下：消费方既包括四个 tab 的 spec，也包括
+ * 放在 `src/test-utils/` 而不是某个组件的 `__tests__/` 下：消费方既包括各列表 tab 的 spec，也包括
  * 整页壳（`views/__tests__/TradingDataView.spec.ts`，它 `v-show` 挂载全部 tab）。多份逐字副本就是
  * 同一事实多处定义（与 `clipboard.ts` / `exportTestHelpers.ts` / `styleRuleBody.ts` 同一理由）。
  */

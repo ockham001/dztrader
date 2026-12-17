@@ -215,8 +215,8 @@ export const COLUMN_RESTORE_UNDO_MS = 8000
 /**
  * 列表 tab 的**列设置胶水**（#858）：对话框开合 +「恢复默认」的 toast 撤销入口。
  *
- * 四张表格的这段逻辑逐字相同（状态裁决在 `TableColumnStateController`、呈现与事件在
- * `TdColumnSettingsDialog`），复制四份就会出现「某张表的撤销时长 / 文案漂移」这类静默分裂，
+ * 五张表格的这段逻辑逐字相同（状态裁决在 `TableColumnStateController`、呈现与事件在
+ * `TdColumnSettingsDialog`），复制五份就会出现「某张表的撤销时长 / 文案漂移」这类静默分裂，
  * 因此只保留这一份。tab 里只需：
  *
  * ```ts

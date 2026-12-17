@@ -7,10 +7,10 @@
  *   不离开表格即可拿到该行 account_id 的路径；触摸设备没有 hover，title 只对鼠标可达，
  *   所以入口做成可聚焦、可键盘触发的控件，不把信息压在悬停上。
  * - 原生 button 自带 focus / Enter / Space / 读屏语义，不需要另造 role / tabindex。
- * - 点击只发 `open`，弹窗与开合状态由四张表各自持有（`TdAccountDetailDialog`）：行在
+ * - 点击只发 `open`，弹窗与开合状态由五张表各自持有（`TdAccountDetailDialog`）：行在
  *   RecycleScroller 里会被回收，模态必须挂在行外，否则滚动即卸载。
  *
- * 样式与列宽来自父级单元格约定：四表把原 `.td-*-col--account` 类与 `cellStyle('account')`
+ * 样式与列宽来自父级单元格约定：五表把原 `.td-*-col--account` 类与 `cellStyle('account')`
  * 透传到本组件根按钮上，列宽 / 排序 / 对齐与其它列同源，组件不复制四套列定义。
  */
 import { computed } from 'vue'

@@ -15,9 +15,10 @@
  * `{"available":false,"reason":<code>}`（契约 rest §2.9.8 的五码），库可读但无数据 =
  * `available:true` + 空数组（「库读不了」与「没有数据」必须可区分）。
  *
- * `days` 返回四张交易表的 `date` 并集去重、降序；`accounts` 返回四表 `account_id` 并集
- * 去重、升序，并用账户注册表标注 `deleted` / `account_name`（注册表未就绪 →
- * `no_gateway_snapshot` 降级，不伪造 `deleted:false`）。
+ * `days` 返回五张交易表（`orders` / `trades` / `positions` / `trading_accounts` /
+ * `transfer_serials`，#935 纳入转账流水）的 `date` 并集去重、降序；`accounts` 返回五表
+ * `account_id` 并集去重、升序，并用账户注册表标注 `deleted` / `account_name`（注册表
+ * 未就绪 → `no_gateway_snapshot` 降级，不伪造 `deleted:false`）。
  */
 
 #include <functional>
