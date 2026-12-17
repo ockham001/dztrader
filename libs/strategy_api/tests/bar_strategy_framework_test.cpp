@@ -1252,6 +1252,9 @@ protected:
      * 里 `on_start()` 返回之后才启动，`on_start()` 的最后一步恰是 `enter_live()`。因此
      * 「收到命令响应」⇔「live 已打开」；响应自带的 `live=1` 把这条推理变成可断言的证据。
      *
+     * 探测用的 `status` 响应读完后从 `ui_outputs_` 弹出：这是握手不是用例的命令，不能占用
+     * 调用方按序号（`ui_outputs_[0]`）断言的命令响应槽。
+     *
      * @return true = 已进 live（`status` 响应含 `live=1`）
      */
     bool wait_for_live() {
@@ -1259,7 +1262,8 @@ protected:
         if (!run_command("status", response_index)) {
             return false;
         }
-        const std::string& response = ui_outputs_[response_index];
+        const std::string response = ui_outputs_[response_index];
+        ui_outputs_.resize(response_index);
         return response.find("status | ") != std::string::npos &&
                response.find(" live=1") != std::string::npos;
     }
@@ -2834,6 +2838,8 @@ TEST_F(BarStrategyFrameworkTest, AttachedAccountsMirrorAndReverseWithSingleDelta
     open_probe();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
 
     // 回调期第一根 bar：close(fill) → open(bar0) → update(bar0，反手)
@@ -2996,6 +3002,8 @@ TEST_F(BarStrategyFrameworkTest, ScaleMinOneIsWiredThroughConfig) {
     open_probe();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -3052,6 +3060,8 @@ TEST_F(BarStrategyFrameworkTest, AccountsWithUnchangedLogicalPositionAreSkipped)
     open_probe();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     for (std::int32_t i = 0; i <= 1; ++i) {
         ASSERT_TRUE(
@@ -3848,6 +3858,8 @@ TEST_F(BarStrategyFrameworkTest, InjectedMetadataRecoversTier1AndPriceAlignment)
     // 触发 live bar：喂一根下一桶的 tick（量额继续累计）
     const dztrader::bar::Bar& anchor = history.back();
     ASSERT_TRUE(wait_for_count(kInstrumentA, EventKind::BarUpdate, 4 * 4));
+    // 回放跑完不代表已进 live（enter_live 在 on_start 末尾）：先等门禁打开再写 live tick。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_TRUE(write_tick(make_tick(
         kInstrumentA, dztrader::bar::TradingTime::to_clock(anchor.begin_sec + 60 + 30), 4500.3,
         static_cast<DzVolume>(anchor.cum_volume + 10), anchor.cum_turnover + 45003.0)));
@@ -4163,6 +4175,8 @@ TEST_F(BarStrategyFrameworkTest, RejectedWritebackLeavesMemoryAndDiskUnchanged) 
     open_probe();
     start_strategy_with_injected_dependencies();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -4222,6 +4236,8 @@ TEST_F(BarStrategyFrameworkTest, InstrumentDelSyncSubmitsClosingOrderThenDestroy
     open_probe();
     start_strategy_with_injected_dependencies();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     // 先喂一笔 tick 让 tick 快照有效（同步单要取对手价/最新价）。给一个明确的盘口。
     DzTick quoting = make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -4403,6 +4419,8 @@ TEST_F(BarStrategyFrameworkTest, MarketKeywordSwitchesSyncOrderToMarketPriceType
     open_probe();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -4686,6 +4704,8 @@ TEST_F(BarStrategyFrameworkTest, AccountSetWithUnchangedScaleIsIdempotent) {
     open_probe();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -4777,6 +4797,10 @@ TEST_F(BarStrategyFrameworkTest, RejectedOrderStillAdvancesTheLogicalLedger) {
     testing::internal::CaptureStderr();
     start_strategy();
     ASSERT_TRUE(wait_for_events(1));
+    // on_init 跑过不代表启动走完：先等执行门禁打开，否则下面 33 笔 tick 可能在 live 之前被
+    // drain_buffered_ticks 派发，意图只做虚拟成交、不打 `order rejected` 诊断（#938 的
+    // Windows flake 形态；与 #879 同族）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U);
     ASSERT_TRUE(
         write_tick(make_tick(kInstrumentA, warmed_up_clock(0), warmed_up_price(0),
@@ -4986,6 +5010,8 @@ TEST_F(BarStrategyFrameworkTest, AuctionWindowDrivesEventOrderAndPhaseWrites) {
     open_probe();
     start_strategy_with_injected_dependencies();
     ASSERT_TRUE(wait_for_events(1)) << "on_init not observed";
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA, kDaySessionWarmupClock), 1U)
         << "no callback may fire before the window is full";
 
@@ -5445,6 +5471,8 @@ TEST_F(BarStrategyFrameworkTest, E2eAcceptanceDualMaStop) {
     open_probe();
     start_strategy_as_with_injected_dependencies<DualMaStopStrategy>();
     ASSERT_TRUE(wait_for_events(1)) << "on_init not observed";
+    // on_init 跑过不代表启动走完：先等执行门禁打开再写回调期 tick（#879 / #938）。
+    ASSERT_TRUE(wait_for_live()) << "the framework never entered live";
     ASSERT_EQ(warm_up(kInstrumentA), 1U) << "no callback may fire before the window is full";
     EXPECT_EQ(recorder().count(kInstrumentA, EventKind::BarClose), 0U)
         << "the silent fill window must not deliver callbacks";
