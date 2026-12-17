@@ -10,11 +10,10 @@
  * （含服务端分配的 `request_id`）、预检失败时一帧不写，以及**响应体不回显任何密码值**。
  * 密码只在 SHM 帧内明文（契约安全约束），本文件的失败消息不展开密码值。
  *
- * 未覆盖分支：写帧失败 503（`{"error":"shm write failed"}`）无用例——所有字段都有 CTP
- * 容量上界（密码 ≤ 40 / 币种 ≤ 3 字节），帧远小于 page_size，无法确定性构造写失败；
- * 写通道不可用的 503 由 `ShmWriterNotWiredReturns503WithoutCode` /
- * `ShmWriterNotReadyReturns503WithoutCode` 覆盖。与 `td_cancel_order_controller_test`
- * 同一已知缺口。
+ * 写帧失败 503（`{"error":"shm write failed"}`）由 `WriteFailureReturns503WithoutFrame`
+ * 覆盖：经 `ReadyShmFixture::block_next_write_page` 占满当前页并阻塞下一页的页文件（确定性
+ * 构造，不依赖超大 payload）；写通道不可用的 503 由 `ShmWriterNotWiredReturns503WithoutCode`
+ * / `ShmWriterNotReadyReturns503WithoutCode` 覆盖。
  */
 
 #include "td_data_controller.h"
@@ -27,6 +26,7 @@
 #include "td_domain_service.h"
 #include "td_write_endpoint_fixture.h"
 #include "test_temp_dir.h"
+#include "text_capturing_sink.h"
 
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
@@ -35,6 +35,7 @@
 #include <dztrader/platform/td_account_ops.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +75,9 @@ protected:
     std::shared_ptr<ProcessMirror> process_mirror_;
     std::shared_ptr<ShmWriter> shm_writer_;
     std::shared_ptr<TdCtrl> ctrl_;
+    std::shared_ptr<TextCapturingSink> log_sink_;
+    std::shared_ptr<spdlog::logger> test_logger_;
+    std::shared_ptr<spdlog::logger> previous_logger_;
 
     void SetUp() override {
         dir_ = dztrader::test::unique_temp_dir("dz_webui_td_password_test");
@@ -82,6 +86,13 @@ protected:
         repo_ = std::make_shared<Repository>(dir_ / "platform.db");
         repo_->create_user("admin", "Administrator", "admin@test.com", "pass", "admin");
         repo_->create_user("regular", "Regular User", "reg@test.com", "pass", "user");
+
+        // 捕获日志文本：断言响应体与日志均不含密码值。
+        log_sink_ = std::make_shared<TextCapturingSink>();
+        test_logger_ = std::make_shared<spdlog::logger>("td_password_test_sink", log_sink_);
+        test_logger_->set_level(spdlog::level::trace);
+        previous_logger_ = spdlog::default_logger();
+        spdlog::set_default_logger(test_logger_);
 
         domain_ = std::make_shared<TdDomainService>(router_, ws_, notifier_);
         registry_ = std::make_shared<TdAccountRegistry>();
@@ -97,6 +108,9 @@ protected:
         registry_.reset();
         domain_.reset();
         repo_.reset();
+        spdlog::set_default_logger(previous_logger_);
+        test_logger_.reset();
+        log_sink_.reset();
         std::error_code ec;
         std::filesystem::remove_all(dir_, ec);
     }
@@ -563,6 +577,34 @@ TEST_F(TdPasswordControllerTest, ShmWriterNotReadyReturns503WithoutCode) {
 
     expect_error(resp, drogon::k503ServiceUnavailable, "shm writer not available");
     EXPECT_FALSE(shm_.has_any_frame());
+}
+
+TEST_F(TdPasswordControllerTest, WriteFailureReturns503WithoutFrame) {
+    // 确定性写帧失败：占满当前页 + 阻塞下一页（见 ready_shm_fixture.h）。
+    prime_ready_account();
+    auto blocked = shm_.block_next_write_page();
+    ASSERT_TRUE(blocked.has_value());
+    const uint64_t blocked_pos = shm_.writer->write_position();
+
+    auto failed_resp = invoke_admin(valid_body());
+
+    expect_error(failed_resp, drogon::k503ServiceUnavailable, "shm write failed");
+    EXPECT_EQ(failed_resp->getBody().find(kOldPassword), std::string::npos);
+    EXPECT_EQ(failed_resp->getBody().find(kNewPassword), std::string::npos);
+    for (const auto& line : log_sink_->lines) {
+        EXPECT_EQ(line.find(kOldPassword), std::string::npos);
+        EXPECT_EQ(line.find(kNewPassword), std::string::npos);
+    }
+    EXPECT_EQ(shm_.writer->write_position(), blocked_pos);
+
+    // 解除阻塞：reader 会跳过 fill 帧，若失败请求真写了帧会被发现。
+    ASSERT_TRUE(std::filesystem::remove(*blocked));
+    EXPECT_FALSE(shm_.has_any_frame()) << "a failed write must not produce a frame";
+
+    auto retry_resp = invoke_admin(valid_body());
+    const auto frame = capture_request_frame();
+    expect_dispatched(retry_resp, frame, "U", "");
+    EXPECT_FALSE(shm_.has_any_frame()) << "the retry must produce exactly one frame";
 }
 
 }  // namespace

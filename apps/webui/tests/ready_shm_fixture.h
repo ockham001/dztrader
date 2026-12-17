@@ -14,17 +14,24 @@
  *
  * 通道名按 pid + 随机 + 实例序号唯一化（ctest -j 下不同测试进程互不干扰）。
  */
+#include <dztrader/core/core_data_type.h>
 #include <dztrader/shm/channel_meta.h>
 #include <dztrader/shm/frame_view.h>
 #include <dztrader/shm/reader.h>
 #include <dztrader/shm/writer.h>
+#include <dztrader/struct.h>
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
+#include <vector>
 
 #include "test_temp_dir.h"
 #include "test_util.h"
@@ -112,6 +119,30 @@ struct ReadyShmFixture {
             break;
         }
         return out;
+    }
+
+    /// 确定性构造「下一次写帧失败」：先用一个刚好占满当前页的 `DZ_FRAME_INVALID_FILL` ext
+    /// 帧把 writer 推进到下一页，再在下一页的页文件路径放一个目录 → `get_page(next)` 失败 →
+    /// 后续写帧返回 false。这是 guard 通过（writer 就绪）后唯一能走到 `shm write failed` 的
+    /// 路径。成功返回被阻塞页的目录路径（解除方式：删除该目录，或由 fixture 析构清理整个
+    /// shm_dir）；任一步失败返回 std::nullopt。
+    std::optional<std::filesystem::path> block_next_write_page() {
+        const uint64_t page_size = meta->page_size();
+        const uint64_t write_pos = writer->write_position();
+        const uint64_t page_id = write_pos / page_size;
+        const uint64_t remaining = page_size - (write_pos % page_size);
+        const auto fill_size =
+            static_cast<uint32_t>(remaining - sizeof(DzFrameHeader) - sizeof(DzExtFrameHeader));
+        std::vector<std::byte> fill(fill_size);
+        if (!writer->write_ext_frame(DZ_FRAME_INVALID_FILL, fill.data(), fill_size)) {
+            return std::nullopt;
+        }
+        const auto blocked_page = meta->page_dir() / std::format("{:08d}.dat", page_id + 1);
+        std::error_code ec;
+        if (!std::filesystem::create_directories(blocked_page, ec) || ec) {
+            return std::nullopt;
+        }
+        return blocked_page;
     }
 
     /// 是否写入了任何帧（守卫失败路径必须一帧不写）；会排空 reader。

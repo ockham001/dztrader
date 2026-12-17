@@ -5,8 +5,9 @@
  * @file text_capturing_sink.h
  * @brief 捕获全部 spdlog 日志文本的测试 sink（#934）：controller 用例断言日志不回显密码值/整 body。
  *
- * 共享测试头：`td_transfer_controller_test` / `td_bank_balance_controller_test` 共用
- * （`docs/unit-test-standard.md` §5.4 已登记）；单一实现避免两份捕获实现随 spdlog 形态漂移。
+ * 共享测试头：`td_transfer_controller_test` / `td_password_controller_test` /
+ * `td_bank_balance_controller_test` 共用（`docs/unit-test-standard.md` §5.4 已登记）；单一实现
+ * 避免两份捕获实现随 spdlog 形态漂移。
  */
 
 #include <spdlog/details/log_msg.h>

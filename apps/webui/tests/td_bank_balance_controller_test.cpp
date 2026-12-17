@@ -724,21 +724,14 @@ TEST_F(TdBankBalanceControllerTest, TimeoutReleasesBusyAndStaleTimerDoesNotClear
 }
 
 TEST_F(TdBankBalanceControllerTest, WriteFailureReturns503AndReleasesBusy) {
-    // 构造确定性写帧失败：先用一个刚好占满 page 0 的帧把 writer 推进到 page 1，再在 page 1
-    // 的页文件路径放一个目录 → get_page(1) 失败 → write_ext_json 返回 false。这是 guard
-    // 通过（writer 就绪）后唯一能走到 `shm write failed` 的路径。
+    // 构造确定性写帧失败（共享实现见 ready_shm_fixture.h 的 block_next_write_page）：先用
+    // 刚好占满 page 0 的帧把 writer 推进到 page 1，再在 page 1 的页文件路径放一个目录 →
+    // get_page(1) 失败 → write_ext_json 返回 false。
     prime_ready_account();
     const uint64_t page_size = shm_.meta->page_size();
-    const uint64_t write_pos = shm_.writer->write_position();
-    const uint64_t remaining = page_size - (write_pos % page_size);
-    const auto fill_size =
-        static_cast<uint32_t>(remaining - sizeof(DzFrameHeader) - sizeof(DzExtFrameHeader));
-    std::vector<std::byte> fill(fill_size);
-    ASSERT_TRUE(shm_.writer->write_ext_frame(DZ_FRAME_INVALID_FILL, fill.data(), fill_size));
+    const auto blocked_page = shm_.block_next_write_page();
+    ASSERT_TRUE(blocked_page.has_value());
     ASSERT_EQ(shm_.writer->write_position(), page_size);
-    const auto page_dir = shm_.meta->page_dir();
-    const auto blocked_page = page_dir / "00000001.dat";
-    ASSERT_TRUE(std::filesystem::create_directories(blocked_page));
 
     auto failed_resp = invoke_admin(valid_body());
     expect_error(failed_resp, drogon::k503ServiceUnavailable, "shm write failed");
@@ -754,7 +747,7 @@ TEST_F(TdBankBalanceControllerTest, WriteFailureReturns503AndReleasesBusy) {
     EXPECT_EQ(scheduled_.size(), 1U);
 
     // 解除阻塞后再次请求成功（不是 409 busy），且只写出一帧查询（失败那次未写）。
-    ASSERT_TRUE(std::filesystem::remove(blocked_page));
+    ASSERT_TRUE(std::filesystem::remove(*blocked_page));
     auto retry_resp = invoke_admin(valid_body());
     const auto frame = capture_request_frame();
     expect_dispatched(retry_resp, frame);
