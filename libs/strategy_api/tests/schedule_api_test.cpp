@@ -512,7 +512,7 @@ TEST_F(ScheduleApiTest, UiDomainTdFramesIntercepted) {
     constexpr DzFrameType kIntercepted[] = {
         DZ_FRAME_TD_RISK_REJECT,  DZ_FRAME_TD_TRANSFER_REQ,        DZ_FRAME_TD_TRANSFER_RSP,
         DZ_FRAME_TD_TRANSFER_RTN, DZ_FRAME_TD_PASSWORD_UPDATE_REQ, DZ_FRAME_TD_PASSWORD_UPDATE_RSP,
-        DZ_FRAME_TD_REFRESH_REQ};
+        DZ_FRAME_TD_REFRESH_REQ,  DZ_FRAME_TD_BANK_BALANCE_REQ,    DZ_FRAME_TD_BANK_BALANCE_RSP};
     for (const DzFrameType type : kIntercepted) {
         DzShmPreload dummy{};
         emit_struct(type, dummy);
