@@ -111,6 +111,35 @@ void map_input_order_enums(const CThostFtdcInputOrderField& in,
     }
 }
 
+/// 构造 ORDER_REPORT / ReportFilter 的父单骨架种子（`place_order` 阶段辅助，#968）。
+/// 只写父单字段；`trading_day` 为 0 时交易日落空（与既有行为一致）。
+void fill_parent_seed_record(OrderRecord& out,
+                             const DzOrderReq& req,
+                             const std::string& exchange_id,
+                             int32_t trading_day) {
+    out.base.order_id = req.order_id;
+    copy_string(out.base.strategy_id, req.strategy_id, true);
+    copy_string(out.base.account_id, req.account_id, true);
+    copy_string(out.base.instrument_id, req.instrument_id, true);
+    copy_string(out.base.exchange_id, exchange_id.c_str(), true);
+    out.base.direction = req.direction;
+    out.base.position_effect = req.position_effect;
+    out.base.price_type = req.price_type;
+    out.base.price = req.price;
+    out.base.volume = req.volume;
+    out.base.volume_traded = 0;
+    out.base.status = DZ_ORDER_SUBMITTING;
+    out.base.date = trading_day;
+    out.base.time = 0;
+    if (trading_day > 0) {
+        dztrader::Date d{trading_day};
+        auto* end = std::format_to_n(out.trading_day, sizeof(out.trading_day) - 1,
+                                     "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
+                        .out;
+        *end = '\0';
+    }
+}
+
 }  // namespace
 
 AccountSession::AccountSession(std::string account_id,
@@ -792,11 +821,7 @@ CThostFtdcTraderApi* AccountSession::create_trader_api(const std::string& flow_d
     return api;
 }
 
-void AccountSession::disconnect(bool notify_user) {
-    if (api_ == nullptr) return;
-    // 未跟踪的查询链定时器回调经弱引用检查即刻失效 (TdApi 随后 sessions_.erase,
-    // 队列中按原始 this 排定的回调若不检查会 UAF).
-    alive_token_.reset();
+void AccountSession::cancel_session_timers() {
     cancel_connect_timer();
     cancel_login_timer();
     cancel_settlement_confirm_timer();
@@ -805,7 +830,9 @@ void AccountSession::disconnect(bool notify_user) {
     cancel_position_query_retry_timer();
     cancel_position_query_timeout_timer();
     cancel_settlement_query_watchdog();
-    ++generation_;              // 使已挂起定时器回调失效
+}
+
+void AccountSession::reset_account_op_state() {
     password_pending_.clear();  // #931: 断线/登出后迟到的改密响应不得回写会话或配置
     // #932: 在途出入金与去重状态随断线/登出作废
     transfer_pending_.clear();
@@ -816,6 +843,16 @@ void AccountSession::disconnect(bool notify_user) {
     bank_balance_settled_.clear();
     // #936: 银行发起/冲正事件去重状态随断线/登出作废
     bank_event_settled_.clear();
+}
+
+void AccountSession::disconnect(bool notify_user) {
+    if (api_ == nullptr) return;
+    // 未跟踪的查询链定时器回调经弱引用检查即刻失效 (TdApi 随后 sessions_.erase,
+    // 队列中按原始 this 排定的回调若不检查会 UAF).
+    alive_token_.reset();
+    cancel_session_timers();
+    ++generation_;  // 使已挂起定时器回调失效
+    reset_account_op_state();
     api_->RegisterSpi(nullptr);
     api_->Release();
     api_ = nullptr;
@@ -879,25 +916,9 @@ void AccountSession::on_connect_timeout() {
 
 void AccountSession::on_front_disconnected(int reason) {
     state_machine_.on_front_disconnected(reason);
-    cancel_connect_timer();
-    cancel_login_timer();
-    cancel_settlement_confirm_timer();
-    cancel_instruments_load_timer();
-    cancel_account_query_watchdog();
-    cancel_position_query_retry_timer();
-    cancel_position_query_timeout_timer();
-    cancel_settlement_query_watchdog();
-    ++generation_;              // 使已挂起定时器回调失效
-    password_pending_.clear();  // #931: 在途改密随断线作废（迟到响应按未命中丢弃）
-    // #932: 在途出入金与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
-    transfer_pending_.clear();
-    transfer_settled_.clear();
-    // #934: 在途银行余额查询与去重状态随断线作废（迟到回调按未命中/新代际丢弃）
-    cancel_bank_balance_timer();
-    bank_balance_pending_.clear();
-    bank_balance_settled_.clear();
-    // #936: 银行发起/冲正事件去重状态随断线/登出作废
-    bank_event_settled_.clear();
+    cancel_session_timers();
+    ++generation_;  // 使已挂起定时器回调失效
+    reset_account_op_state();
     // 终检发现 1: 作废在途登录收尾查询链 (CTP 断连后在途查询响应作废)。
     // 否则首次登录已收尾 (finalizer 停在 kDone), 重连重登的持仓 is_last 被
     // phase()==kQueryPosition 门挡住不推进不发资金查询, 5min 兜底同门被挡
@@ -1705,7 +1726,7 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
 // 业务接口
 // ============================================================================
 
-void AccountSession::place_order(const DzOrderReq& req) {
+bool AccountSession::reject_unsupported_order_enums(const DzOrderReq& req) {
     // AUTO 不再在这里硬拒（#580 / ADR 0069）：它由 `plan_order` 按三层配置拍平出的顺序表
     // 解析成实际开平。本层只保留「不认识的枚举」这条出账前防线。
     //
@@ -1720,7 +1741,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
             "price_type={}",
             account_id_, req.order_id, static_cast<int>(req.price_type));
         reject_order(req, std::format("不支持的价格类型: {}", static_cast<int>(req.price_type)));
-        return;
+        return true;
     }
     // AUTO 是合法出账值（#580 起由规划层解析成实际开平），所以它进允许集；UNKNOWN 与超界值
     // 仍然本地拒单——那两个不是「拆单」，是「读不懂的委托」。
@@ -1735,7 +1756,7 @@ void AccountSession::place_order(const DzOrderReq& req) {
             account_id_, req.order_id, static_cast<int>(req.position_effect));
         reject_order(req,
                      std::format("不支持的开平标志: {}", static_cast<int>(req.position_effect)));
-        return;
+        return true;
     }
     // `DzOrderReq.direction` 只允许 LONG/SHORT: 报单方向必须明确买或卖, 没有第三种可能.
     // 注意 NET(0) 不是合法的报单方向 —— 它是**内部持仓侧标签**(见 td_position.h 的
@@ -1748,6 +1769,48 @@ void AccountSession::place_order(const DzOrderReq& req) {
             "direction={}",
             account_id_, req.order_id, static_cast<int>(req.direction));
         reject_order(req, std::format("不支持的方向: {}", static_cast<int>(req.direction)));
+        return true;
+    }
+    return false;
+}
+
+void AccountSession::seed_order_plan(const DzOrderReq& req,
+                                     const std::string& exchange_id,
+                                     const OrderPlan& plan,
+                                     int64_t first_order_ref) {
+    // 父单骨架行：`base.volume` = 原始委托量（ADR 0067 决策 2，leg 量只进聚合），
+    // `base.position_effect` = 用户传入的开平（AUTO 保留，ADR 0069 Consequences）。
+    OrderRecord parent_seed{};
+    fill_parent_seed_record(parent_seed, req, exchange_id, trading_day_);
+    report_filter_->seed_parent(parent_seed);
+    for (std::size_t i = 0; i < plan.leg_count; ++i) {
+        // 计划槽的 ref 与发送循环实际分配的 `OrderRef` 必须一致（同一 `first_order_ref`
+        // 基数），否则键对不上、每条回报都走「未登记 leg」兜底，计划集失去意义。
+        report_filter_->add_planned_leg(
+            req.order_id, ReportFilter::PlannedLeg{.order_ref = std::to_string(
+                                                       first_order_ref + static_cast<int64_t>(i)),
+                                                   .position_effect = plan.legs[i].position_effect,
+                                                   .volume = plan.legs[i].volume});
+    }
+}
+
+void AccountSession::drop_planned_legs_from(DzOrderId order_id,
+                                            int64_t first_order_ref,
+                                            std::size_t from_index,
+                                            std::size_t leg_count) {
+    for (std::size_t pending = from_index; pending < leg_count; ++pending) {
+        report_filter_->drop_planned_leg(
+            order_id, std::to_string(first_order_ref + static_cast<int64_t>(pending)));
+    }
+}
+
+void AccountSession::rollback_parent_mappings(DzOrderId order_id) {
+    order_ref_map_.erase_strategy(order_id);
+    order_ref_map_.erase_parent_effect(order_id);
+}
+
+void AccountSession::place_order(const DzOrderReq& req) {
+    if (reject_unsupported_order_enums(req)) {
         return;
     }
     if (!is_ready()) {
@@ -1857,40 +1920,8 @@ void AccountSession::place_order(const DzOrderReq& req) {
     // 已成功发出的 leg 数（失败回滚时据此判断「整笔拒单」还是「部分发出」）。
     std::size_t sent_legs = 0;
 
-    // 这里同时定下父单骨架行：`base.volume` = 原始委托量（ADR 0067 决策 2，leg 量只进聚合），
-    // `base.position_effect` = 用户传入的开平（AUTO 保留，ADR 0069 Consequences）。
-    OrderRecord parent_seed{};
-    parent_seed.base.order_id = req.order_id;
-    copy_string(parent_seed.base.strategy_id, req.strategy_id, true);
-    copy_string(parent_seed.base.account_id, req.account_id, true);
-    copy_string(parent_seed.base.instrument_id, req.instrument_id, true);
-    copy_string(parent_seed.base.exchange_id, it->second.exchange_id.c_str(), true);
-    parent_seed.base.direction = req.direction;
-    parent_seed.base.position_effect = req.position_effect;
-    parent_seed.base.price_type = req.price_type;
-    parent_seed.base.price = req.price;
-    parent_seed.base.volume = req.volume;
-    parent_seed.base.volume_traded = 0;
-    parent_seed.base.status = DZ_ORDER_SUBMITTING;
-    parent_seed.base.date = trading_day_;
-    parent_seed.base.time = 0;
-    if (trading_day_ > 0) {
-        dztrader::Date d{trading_day_};
-        auto* end = std::format_to_n(parent_seed.trading_day, sizeof(parent_seed.trading_day) - 1,
-                                     "{:04d}{:02d}{:02d}", d.year(), d.month(), d.day())
-                        .out;
-        *end = '\0';
-    }
-    report_filter_->seed_parent(parent_seed);
-    for (std::size_t i = 0; i < plan.leg_count; ++i) {
-        // 计划槽的 ref 与下面发送循环实际分配的 `OrderRef` 必须一致（同一 `first_order_ref`
-        // 基数），否则键对不上、每条回报都走「未登记 leg」兜底，计划集失去意义。
-        report_filter_->add_planned_leg(
-            req.order_id, ReportFilter::PlannedLeg{.order_ref = std::to_string(
-                                                       first_order_ref + static_cast<int64_t>(i)),
-                                                   .position_effect = plan.legs[i].position_effect,
-                                                   .volume = plan.legs[i].volume});
-    }
+    // 父单骨架 + 全部计划 leg 预登记（`seed_order_plan`）：必须在任何一条 leg 发出前完成。
+    seed_order_plan(req, it->second.exchange_id, plan, first_order_ref);
     for (std::size_t i = 0; i < plan.leg_count; ++i) {
         const PlannedLeg& leg = plan.legs[i];
         // order_ref 递增 (设计 §9.4)
@@ -1921,15 +1952,9 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 与本 leg 的**发送失败**同一处置（见下方 `ret != 0` 分支的注释）：这条 leg 从未
             // 存在，从计划集移除；若前面已有 leg 发出，绝不整笔拒单（整笔写终态会让后续 leg
             // 的回报被终态吸收，成交静默丢失）。未发出的后续 leg 计划槽同样一并移除。
-            report_filter_->drop_planned_leg(
-                req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(i)));
-            for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
-                report_filter_->drop_planned_leg(
-                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(pending)));
-            }
+            drop_planned_legs_from(req.order_id, first_order_ref, i, plan.leg_count);
             if (sent_legs == 0) {
-                order_ref_map_.erase_strategy(req.order_id);
-                order_ref_map_.erase_parent_effect(req.order_id);
+                rollback_parent_mappings(req.order_id);
                 reject_order(req, "无法映射为柜台委托");
                 return;
             }
@@ -2004,14 +2029,10 @@ void AccountSession::place_order(const DzOrderReq& req) {
             // 继续逐笔试发只会把同一条错误刷 N 遍，并让「哪些 leg 真的发出去了」更难看懂。
             // 它们的计划槽必须一并移除——否则父单聚合会永远等着一批永不到达的 leg，
             // 停在非终态、冻结永不释放。
-            for (std::size_t pending = i + 1; pending < plan.leg_count; ++pending) {
-                report_filter_->drop_planned_leg(
-                    req.order_id, std::to_string(first_order_ref + static_cast<int64_t>(pending)));
-            }
+            drop_planned_legs_from(req.order_id, first_order_ref, i + 1, plan.leg_count);
             if (!any_leg_sent) {
                 // 一条都没发出去：父单级登记一并回滚，整笔拒单（与 #580 起的行为一致）。
-                order_ref_map_.erase_strategy(req.order_id);
-                order_ref_map_.erase_parent_effect(req.order_id);
+                rollback_parent_mappings(req.order_id);
                 reject_order(req, std::format("CTP 下单失败: ret={}", ret));
                 return;
             }
@@ -4385,6 +4406,59 @@ int32_t cust_type_from_ctp(char c) noexcept {
     return -1;
 }
 
+/// 在途请求关联解析（#968：#932 出入金 / #934 银行余额共用骨架）。
+///
+/// 回显 `RequestID > 0` 时按在途表的 `platform_request_id` 唯一匹配，平台 `request_id`
+/// 恒取回显值；回显为 0 时用 `matches` 给出的业务键规则唯一匹配，仅唯一命中时回填在途项
+/// 的平台 `request_id`。返回命中的 CTP 在途表键（未唯一命中为 0）。
+///
+/// 性能：单次 O(N) 遍历（N = 在途表大小，通常 1~数笔）；模板实例与调用点 lambda 在
+/// 编译期确定，无运行期类型擦除、不引入堆分配或额外哈希查找。
+template <typename Pending, typename MatchFn>
+int resolve_in_flight_pending(const std::unordered_map<int, Pending>& pending_map,
+                              uint64_t current_generation,
+                              int32_t echoed_request_id,
+                              MatchFn&& matches,
+                              int32_t* platform_request_id) {
+    int32_t resolved = 0;
+    int matched_ctp_id = 0;
+    if (echoed_request_id > 0) {
+        // 回显 RequestID 优先：在途表中按 platform_request_id 取唯一命中。
+        resolved = echoed_request_id;
+        int matches_count = 0;
+        int matched_key = 0;
+        for (const auto& [ctp_id, pending] : pending_map) {
+            if (pending.generation != current_generation ||
+                pending.platform_request_id != echoed_request_id) {
+                continue;
+            }
+            matched_key = ctp_id;
+            ++matches_count;
+        }
+        if (matches_count == 1) {
+            matched_ctp_id = matched_key;
+        }
+    } else {
+        int matches_count = 0;
+        int matched_key = 0;
+        for (const auto& [ctp_id, pending] : pending_map) {
+            if (pending.generation != current_generation || !matches(pending)) {
+                continue;
+            }
+            matched_key = ctp_id;
+            ++matches_count;
+        }
+        if (matches_count == 1) {
+            matched_ctp_id = matched_key;
+            resolved = pending_map.at(matched_key).platform_request_id;
+        }
+    }
+    if (platform_request_id != nullptr) {
+        *platform_request_id = resolved;
+    }
+    return matched_ctp_id;
+}
+
 }  // namespace
 
 std::string AccountSession::request_transfer(const platform::DzTransferReq& req) {
@@ -4543,60 +4617,29 @@ bool AccountSession::transfer_result_is_duplicate(int32_t dedup_request_id,
 int AccountSession::resolve_transfer_pending(const TransferBusinessKey& keys,
                                              int32_t echoed_request_id,
                                              int32_t* platform_request_id) {
-    int matched_ctp_id = 0;
-    int32_t resolved = 0;
-    if (echoed_request_id > 0) {
-        // 回显 RequestID 优先：在途表中按 platform_request_id 取唯一命中。
-        int matches = 0;
-        int matched_key = 0;
-        for (const auto& [ctp_id, pending] : transfer_pending_) {
-            if (pending.generation != generation_ ||
-                pending.platform_request_id != echoed_request_id) {
-                continue;
-            }
-            matched_key = ctp_id;
-            ++matches;
-        }
-        if (matches == 1) {
-            matched_ctp_id = matched_key;
-        }
-        resolved = echoed_request_id;
-    } else {
-        // 业务键回退：trade_code + amount 必比，其余可选维度非空才参与比较；唯一命中才关联。
-        int matches = 0;
-        int matched_key = 0;
-        for (const auto& [ctp_id, pending] : transfer_pending_) {
-            if (pending.generation != generation_) {
-                continue;
-            }
+    // 业务键回退：trade_code + amount 必比，其余可选维度非空才参与比较；唯一命中才关联。
+    return resolve_in_flight_pending(
+        transfer_pending_, generation_, echoed_request_id,
+        [&keys](const PendingTransfer& pending) {
             if (pending.trade_code != keys.trade_code ||
                 pending.trade_amount != keys.trade_amount) {
-                continue;
+                return false;
             }
             if (!keys.bank_id.empty() && pending.bank_id != keys.bank_id) {
-                continue;
+                return false;
             }
             if (!keys.bank_account.empty() && pending.bank_account != keys.bank_account) {
-                continue;
+                return false;
             }
             if (!keys.currency_id.empty() && pending.currency_id != keys.currency_id) {
-                continue;
+                return false;
             }
             if (keys.cust_type >= 0 && pending.cust_type != keys.cust_type) {
-                continue;
+                return false;
             }
-            matched_key = ctp_id;
-            ++matches;
-        }
-        if (matches == 1) {
-            matched_ctp_id = matched_key;
-            resolved = transfer_pending_.at(matched_key).platform_request_id;
-        }
-    }
-    if (platform_request_id != nullptr) {
-        *platform_request_id = resolved;
-    }
-    return matched_ctp_id;
+            return true;
+        },
+        platform_request_id);
 }
 
 void AccountSession::erase_transfer_pending(int ctp_request_id) {
@@ -4647,9 +4690,9 @@ void AccountSession::emit_transfer_failure(int32_t platform_request_id,
         account_id_, trade_code, platform_request_id, error_id, trade_amount, error_msg);
 }
 
-void AccountSession::on_transfer_rsp(std::string_view expected_trade_code,
-                                     int ctp_request_id,
-                                     const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+void AccountSession::handle_transfer_rsp(std::string_view expected_trade_code,
+                                         int ctp_request_id,
+                                         const std::optional<CThostFtdcRspInfoField>& rsp_info) {
     const auto it = transfer_pending_.find(ctp_request_id);
     if (it == transfer_pending_.end()) {
         // 未命中在途表（迟到 / 重复 / 非本会话）：不写 RSP、不通知、不改状态。
@@ -4703,7 +4746,7 @@ void AccountSession::on_transfer_rsp(std::string_view expected_trade_code,
                           error_id, error_msg);
 }
 
-void AccountSession::on_transfer_err_rtn(
+void AccountSession::handle_transfer_err_rtn(
     std::string_view expected_trade_code,
     const std::optional<CThostFtdcReqTransferField>& req_transfer,
     const std::optional<CThostFtdcRspInfoField>& rsp_info) {
@@ -4757,7 +4800,7 @@ void AccountSession::on_transfer_err_rtn(
     emit_transfer_failure(platform_request_id, trade_code, trade_amount, error_id, error_msg);
 }
 
-void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
+void AccountSession::handle_transfer_rtn(const CThostFtdcRspTransferField& rt) {
     TransferBusinessKey keys;
     keys.trade_code = rt.TradeCode;
     keys.trade_amount = rt.TradeAmount;
@@ -4845,7 +4888,7 @@ void AccountSession::on_transfer_rtn(const CThostFtdcRspTransferField& rt) {
 // === on_rsp_transfer: 出入金响应（银行→期货） ===
 void AccountSession::on_rsp_transfer(const OnRspFromBankToFutureByFutureField& f) {
     try {
-        on_transfer_rsp("202001", f.request_id, f.rsp_info);
+        handle_transfer_rsp("202001", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_transfer failed | account={} error=\"{}\"", account_id_, e.what());
     }
@@ -4854,7 +4897,7 @@ void AccountSession::on_rsp_transfer(const OnRspFromBankToFutureByFutureField& f
 // === on_rtn_transfer: 出入金实时通知（银行→期货，银行权威结果） ===
 void AccountSession::on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f) {
     try {
-        on_transfer_rtn(f.rsp_transfer);
+        handle_transfer_rtn(f.rsp_transfer);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_transfer failed | account={} error=\"{}\"", account_id_, e.what());
     }
@@ -4863,7 +4906,7 @@ void AccountSession::on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f
 // === on_rsp_future_to_bank: 出金响应（期货→银行） ===
 void AccountSession::on_rsp_future_to_bank(const OnRspFromFutureToBankByFutureField& f) {
     try {
-        on_transfer_rsp("202002", f.request_id, f.rsp_info);
+        handle_transfer_rsp("202002", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -4873,7 +4916,7 @@ void AccountSession::on_rsp_future_to_bank(const OnRspFromFutureToBankByFutureFi
 // === on_rtn_future_to_bank: 出金实时通知（期货→银行，银行权威结果） ===
 void AccountSession::on_rtn_future_to_bank(const OnRtnFromFutureToBankByFutureField& f) {
     try {
-        on_transfer_rtn(f.rsp_transfer);
+        handle_transfer_rtn(f.rsp_transfer);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -4883,7 +4926,7 @@ void AccountSession::on_rtn_future_to_bank(const OnRtnFromFutureToBankByFutureFi
 // === on_err_rtn_bank_to_future: 入金错误回报 ===
 void AccountSession::on_err_rtn_bank_to_future(const OnErrRtnBankToFutureByFutureField& f) {
     try {
-        on_transfer_err_rtn("202001", f.req_transfer, f.rsp_info);
+        handle_transfer_err_rtn("202001", f.req_transfer, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_bank_to_future failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -4893,7 +4936,7 @@ void AccountSession::on_err_rtn_bank_to_future(const OnErrRtnBankToFutureByFutur
 // === on_err_rtn_future_to_bank: 出金错误回报 ===
 void AccountSession::on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutureField& f) {
     try {
-        on_transfer_err_rtn("202002", f.req_transfer, f.rsp_info);
+        handle_transfer_err_rtn("202002", f.req_transfer, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -5303,60 +5346,34 @@ bool AccountSession::bank_balance_result_is_duplicate(int32_t dedup_request_id,
 int AccountSession::resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,
                                                  int32_t echoed_request_id,
                                                  int32_t* platform_request_id) {
-    if (echoed_request_id > 0) {
-        // 回显 RequestID 优先：在途表中按 platform_request_id 取唯一命中。
-        int matches = 0;
-        int matched_key = 0;
-        for (const auto& [ctp_id, pending] : bank_balance_pending_) {
-            if (pending.generation != generation_ ||
-                pending.platform_request_id != echoed_request_id) {
-                continue;
-            }
-            matched_key = ctp_id;
-            ++matches;
-        }
-        if (platform_request_id != nullptr) {
-            *platform_request_id = echoed_request_id;
-        }
-        return matches == 1 ? matched_key : 0;
-    }
     // 没有任何业务键信息（如 OnErrRtn 请求结构缺失）时无法关联，不得误命中在途项。
-    if (keys.bank_id.empty() && keys.bank_account.empty()) {
+    // 注意只在业务键回退分支早退；回显 RequestID > 0 时仍按回显匹配。
+    if (echoed_request_id <= 0 && keys.bank_id.empty() && keys.bank_account.empty()) {
         if (platform_request_id != nullptr) {
             *platform_request_id = 0;
         }
         return 0;
     }
-    // 业务键回退：bank_id / bank_account 必比，其余可选维度非空才参与比较；唯一命中才关联。
-    int matches = 0;
-    int matched_key = 0;
-    for (const auto& [ctp_id, pending] : bank_balance_pending_) {
-        if (pending.generation != generation_) {
-            continue;
-        }
-        if (!keys.bank_id.empty() && pending.bank_id != keys.bank_id) {
-            continue;
-        }
-        if (!keys.bank_account.empty() && pending.bank_account != keys.bank_account) {
-            continue;
-        }
-        if (!keys.currency_id.empty() && pending.currency_id != keys.currency_id) {
-            continue;
-        }
-        if (keys.cust_type >= 0 && pending.cust_type != keys.cust_type) {
-            continue;
-        }
-        matched_key = ctp_id;
-        ++matches;
-    }
-    int32_t resolved = 0;
-    if (matches == 1) {
-        resolved = bank_balance_pending_.at(matched_key).platform_request_id;
-    }
-    if (platform_request_id != nullptr) {
-        *platform_request_id = resolved;
-    }
-    return matches == 1 ? matched_key : 0;
+    // 业务键回退：bank_id / bank_account 至少一个非空（上方早退已保证），其余可选维度
+    // 非空才参与比较；唯一命中才关联。
+    return resolve_in_flight_pending(
+        bank_balance_pending_, generation_, echoed_request_id,
+        [&keys](const PendingBankBalance& pending) {
+            if (!keys.bank_id.empty() && pending.bank_id != keys.bank_id) {
+                return false;
+            }
+            if (!keys.bank_account.empty() && pending.bank_account != keys.bank_account) {
+                return false;
+            }
+            if (!keys.currency_id.empty() && pending.currency_id != keys.currency_id) {
+                return false;
+            }
+            if (keys.cust_type >= 0 && pending.cust_type != keys.cust_type) {
+                return false;
+            }
+            return true;
+        },
+        platform_request_id);
 }
 
 void AccountSession::emit_bank_balance_rsp(int32_t platform_request_id,
@@ -5387,9 +5404,10 @@ void AccountSession::emit_bank_balance_rsp(int32_t platform_request_id,
                 account_id_, platform_request_id, error_id, time);
 }
 
-void AccountSession::on_rsp_bank_balance(int ctp_request_id,
-                                         const std::optional<CThostFtdcReqQueryAccountField>& req,
-                                         const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+void AccountSession::handle_rsp_bank_balance(
+    int ctp_request_id,
+    const std::optional<CThostFtdcReqQueryAccountField>& req,
+    const std::optional<CThostFtdcRspInfoField>& rsp_info) {
     const auto it = bank_balance_pending_.find(ctp_request_id);
     if (it == bank_balance_pending_.end()) {
         // 未命中在途表（迟到 / 重复 / 非本会话）：不写 RSP、不通知、不改状态。
@@ -5438,7 +5456,7 @@ void AccountSession::on_rsp_bank_balance(int ctp_request_id,
                           pending.currency_id, error_id, error_msg, std::nullopt, std::nullopt, -1);
 }
 
-void AccountSession::on_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify) {
+void AccountSession::handle_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify) {
     BankBalanceBusinessKey keys;
     keys.bank_id = notify.BankID;
     keys.bank_account = notify.BankAccount;
@@ -5490,7 +5508,7 @@ void AccountSession::on_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField
                           error_msg, bank_use_amount, bank_fetch_amount, time);
 }
 
-void AccountSession::on_err_rtn_bank_balance(
+void AccountSession::handle_err_rtn_bank_balance(
     const std::optional<CThostFtdcReqQueryAccountField>& req,
     const std::optional<CThostFtdcRspInfoField>& rsp_info) {
     BankBalanceBusinessKey keys;
@@ -5545,7 +5563,7 @@ void AccountSession::on_err_rtn_bank_balance(
 
 void AccountSession::on_rsp_bank_balance(const OnRspQueryBankAccountMoneyByFutureField& f) {
     try {
-        on_rsp_bank_balance(f.request_id, f.req_query_account, f.rsp_info);
+        handle_rsp_bank_balance(f.request_id, f.req_query_account, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -5558,7 +5576,7 @@ void AccountSession::on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureFiel
             SPDLOG_WARN("td bank balance rtn ignored | reason=null_notify account={}", account_id_);
             return;
         }
-        on_rtn_bank_balance(*f.notify_query_account);
+        handle_rtn_bank_balance(*f.notify_query_account);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -5567,7 +5585,7 @@ void AccountSession::on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureFiel
 
 void AccountSession::on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f) {
     try {
-        on_err_rtn_bank_balance(f.req_query_account, f.rsp_info);
+        handle_err_rtn_bank_balance(f.req_query_account, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -5701,9 +5719,10 @@ void AccountSession::handle_password_update_result(const PendingPasswordUpdate& 
         account_id_, pending.password_type, pending.platform_request_id, error_id);
 }
 
-void AccountSession::on_password_update_rsp(std::string_view expected_password_type,
-                                            int ctp_request_id,
-                                            const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+void AccountSession::handle_password_update_rsp(
+    std::string_view expected_password_type,
+    int ctp_request_id,
+    const std::optional<CThostFtdcRspInfoField>& rsp_info) {
     const auto it = password_pending_.find(ctp_request_id);
     if (it == password_pending_.end()) {
         // 未命中在途表（迟到 / 重复 / 非本会话）：不写 RSP、不通知、不改会话/配置。
@@ -5739,7 +5758,7 @@ void AccountSession::on_password_update_rsp(std::string_view expected_password_t
 // === on_rsp_user_password_update: 修改登录密码响应 ===
 void AccountSession::on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f) {
     try {
-        on_password_update_rsp("U", f.request_id, f.rsp_info);
+        handle_password_update_rsp("U", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_user_password_update failed | account={} error=\"{}\"", account_id_,
                      e.what());
@@ -5750,7 +5769,7 @@ void AccountSession::on_rsp_user_password_update(const OnRspUserPasswordUpdateFi
 void AccountSession::on_rsp_trading_account_password_update(
     const OnRspTradingAccountPasswordUpdateField& f) {
     try {
-        on_password_update_rsp("A", f.request_id, f.rsp_info);
+        handle_password_update_rsp("A", f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_trading_account_password_update failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -5759,232 +5778,293 @@ void AccountSession::on_rsp_trading_account_password_update(
 
 // === on_rsp_error: 通用错误响应 (ADR 0055 / #457) ===
 // CTP 对查询流控拒绝等场景经 OnRspError 返回（可能没有对应的 OnRspQry* 应答）。
-// 按在途查询的 nRequestID 路由：结束该查询并走既有失败语义，避免悬挂到超时。
+// 按在途请求的 nRequestID 路由：先在途表（银行余额 / 出入金 / 改密）→ 查询代际守卫 →
+// route_query_error 分派；结束该查询并走既有失败语义，避免悬挂到超时。
+
+bool AccountSession::handle_bank_balance_rsp_error(
+    int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    // #934: 银行余额查询在途错误收口（OnRspError 按 nRequestID 命中在途表）。
+    const auto bank_it = bank_balance_pending_.find(ctp_request_id);
+    if (bank_it == bank_balance_pending_.end()) {
+        return false;
+    }
+    PendingBankBalance pending = std::move(bank_it->second);
+    bank_balance_pending_.erase(bank_it);
+    cancel_bank_balance_timer();
+    if (pending.generation != generation_) {
+        SPDLOG_WARN(
+            "td bank balance error ignored | reason=stale_generation account={} "
+            "request_id={} ctp_request_id={}",
+            account_id_, pending.platform_request_id, ctp_request_id);
+        return true;
+    }
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
+    const std::string error_msg = redact_transfer_secrets(
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string(),
+        pending.bank_password, pending.future_password);
+    if (bank_balance_result_is_duplicate(pending.platform_request_id, pending.bank_id,
+                                         pending.bank_account, error_id, std::nullopt, std::nullopt,
+                                         -1)) {
+        SPDLOG_INFO("td bank balance error duplicated | account={} request_id={} error_id={}",
+                    account_id_, pending.platform_request_id, error_id);
+        return true;
+    }
+    SPDLOG_WARN(
+        "td bank balance error response | account={} request_id={} ctp_request_id={} "
+        "error_id={}",
+        account_id_, pending.platform_request_id, ctp_request_id, error_id);
+    emit_bank_balance_rsp(pending.platform_request_id, pending.bank_id, pending.bank_account,
+                          pending.currency_id, error_id, error_msg, std::nullopt, std::nullopt, -1);
+    return true;
+}
+
+bool AccountSession::handle_transfer_rsp_error(
+    int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    // #932: 出入金在途错误收口（OnRspError 按 nRequestID 命中在途表）。
+    const auto transfer_it = transfer_pending_.find(ctp_request_id);
+    if (transfer_it == transfer_pending_.end()) {
+        return false;
+    }
+    PendingTransfer pending = std::move(transfer_it->second);
+    transfer_pending_.erase(transfer_it);
+    if (pending.generation != generation_) {
+        SPDLOG_WARN(
+            "td transfer error ignored | reason=stale_generation account={} trade_code={} "
+            "request_id={} ctp_request_id={}",
+            account_id_, pending.trade_code, pending.platform_request_id, ctp_request_id);
+        return true;
+    }
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
+    const std::string error_msg = redact_transfer_secrets(
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string(),
+        pending.bank_password, pending.future_password);
+    if (transfer_result_is_duplicate(pending.platform_request_id, pending.trade_code,
+                                     pending.trade_amount, error_id, "", 0)) {
+        SPDLOG_INFO(
+            "td transfer error duplicated | account={} trade_code={} request_id={} "
+            "error_id={}",
+            account_id_, pending.trade_code, pending.platform_request_id, error_id);
+        return true;
+    }
+    SPDLOG_WARN(
+        "td transfer error response | account={} trade_code={} request_id={} "
+        "ctp_request_id={} error_id={}",
+        account_id_, pending.trade_code, pending.platform_request_id, ctp_request_id, error_id);
+    emit_transfer_failure(pending.platform_request_id, pending.trade_code, pending.trade_amount,
+                          error_id, error_msg);
+    return true;
+}
+
+bool AccountSession::handle_password_update_rsp_error(
+    int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    // #931: 改密在途错误收口（不受查询代际守卫影响 —— 改密可在无查询在途的 Ready 态发起）。
+    const auto password_it = password_pending_.find(ctp_request_id);
+    if (password_it == password_pending_.end()) {
+        return false;
+    }
+    PendingPasswordUpdate pending = std::move(password_it->second);
+    password_pending_.erase(password_it);
+    if (pending.generation != generation_) {
+        SPDLOG_WARN(
+            "td password update error ignored | reason=stale_generation account={} "
+            "password_type={} request_id={} ctp_request_id={}",
+            account_id_, pending.password_type, pending.platform_request_id, ctp_request_id);
+        return true;
+    }
+    const int error_id = (rsp_info && rsp_info->ErrorID != 0) ? rsp_info->ErrorID : 1;
+    const std::string error_msg =
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string();
+    SPDLOG_WARN(
+        "td password update error response | account={} password_type={} request_id={} "
+        "ctp_request_id={} error_id={}",
+        account_id_, pending.password_type, pending.platform_request_id, ctp_request_id, error_id);
+    handle_password_update_result(pending, error_id, error_msg);
+    return true;
+}
+
+void AccountSession::handle_query_error_instrument(int ctp_request_id,
+                                                   int error_id,
+                                                   const std::string& error_msg) {
+    if (state_machine_.state() != TdState::LoadingInstruments ||
+        instrument_query_request_id_ == 0) {
+        SPDLOG_WARN(
+            "td stale instrument query error ignored | account={} request_id={} "
+            "state={}",
+            account_id_, ctp_request_id, static_cast<int>(state_machine_.state()));
+        return;
+    }
+    SPDLOG_ERROR("td qry instrument error response | account={} error_id={} error=\"{}\"",
+                 account_id_, error_id, error_msg);
+    note_query_done();
+    instrument_query_request_id_ = 0;
+    // #488: on_instruments_load_failed 的通知从 notify_instruments_load_failed
+    // 统一上浮; 原因用柜台原文 (中文弹窗)。 #496: instruments_rejected 的第二种来源 =
+    // OnRspError 错误响应 (契约 td-status §2.5)。
+    notify_instruments_load_failed(TdFailureCode::InstrumentsRejected,
+                                   std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg),
+                                   error_id);
+}
+
+void AccountSession::handle_query_error_position(int ctp_request_id,
+                                                 int error_id,
+                                                 const std::string& error_msg) {
+    if (!position_query_in_flight_ || finalizer_.phase() != Phase::kQueryPosition) {
+        SPDLOG_WARN("td stale position query error ignored | account={} request_id={}", account_id_,
+                    ctp_request_id);
+        return;
+    }
+    SPDLOG_ERROR("td qry position error response | account={} error_id={} error=\"{}\"",
+                 account_id_, error_id, error_msg);
+    on_position_query_attempt_failed(
+        TdFailureCode::PositionRejected,
+        error_id >= 0 ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
+                      : std::string("柜台未返回错误信息"),
+        std::format("OnRspError error_id={}", error_id), error_id);
+}
+
+void AccountSession::handle_query_error_trading_account(int ctp_request_id,
+                                                        int error_id,
+                                                        const std::string& error_msg) {
+    if (runtime_account_request_id_ != 0 && ctp_request_id == runtime_account_request_id_) {
+        SPDLOG_WARN(
+            "td runtime fund query error response | account={} error_id={} "
+            "error=\"{}\"",
+            account_id_, error_id, error_msg);
+        cancel_runtime_query_timeout();
+        runtime_account_request_id_ = 0;
+        query_lane_.note_failure(query_now(), QueryKind::TradingAccount);
+        handle_runtime_query_failure(QueryKind::TradingAccount);
+        return;
+    }
+    if (finalizer_.phase() != Phase::kQueryAccount || account_query_request_id_ == 0) {
+        SPDLOG_WARN("td stale account query error ignored | account={} request_id={}", account_id_,
+                    ctp_request_id);
+        return;
+    }
+    SPDLOG_ERROR("td qry account error response | account={} error_id={} error=\"{}\"", account_id_,
+                 error_id, error_msg);
+    note_query_done();
+    cancel_account_query_watchdog();
+    account_query_request_id_ = 0;
+    finalizer_.on_account_failed();
+    finalize_login();
+}
+
+void AccountSession::handle_query_error_transfer_serial(int ctp_request_id,
+                                                        int error_id,
+                                                        const std::string& error_msg) {
+    // #933: 运行期转账流水查询被 OnRspError 拒绝。仅在 Ready 且回显号匹配在途号
+    // 时收口（否则视为迟到错误忽略），进入通道退避/耗尽，不改变账户状态。
+    if (state_machine_.state() != TdState::Ready || runtime_transfer_serial_request_id_ == 0 ||
+        ctp_request_id != runtime_transfer_serial_request_id_) {
+        SPDLOG_WARN(
+            "td stale transfer serial query error ignored | account={} request_id={} "
+            "state={}",
+            account_id_, ctp_request_id, static_cast<int>(state_machine_.state()));
+        return;
+    }
+    SPDLOG_WARN(
+        "td runtime transfer serial query error response | account={} error_id={} "
+        "error=\"{}\"",
+        account_id_, error_id, error_msg);
+    cancel_runtime_transfer_serial_query_timeout();
+    runtime_transfer_serial_request_id_ = 0;
+    query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
+    handle_runtime_query_failure(QueryKind::TransferSerial);
+}
+
+void AccountSession::handle_query_error_settlement(int ctp_request_id,
+                                                   int error_id,
+                                                   const std::string& error_msg) {
+    // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——
+    // WARN + 通知后照常收尾；迟到错误（已收口 / 已断连）按 request_id + phase 忽略。
+    if (settlement_query_request_id_ == 0 || finalizer_.phase() != Phase::kQuerySettlement) {
+        SPDLOG_WARN("td stale settlement query error ignored | account={} request_id={}",
+                    account_id_, ctp_request_id);
+        return;
+    }
+    SPDLOG_WARN("td qry settlement info error response | account={} error_id={} error=\"{}\"",
+                account_id_, error_id, error_msg);
+    on_settlement_query_failed("counter_error_response");
+}
+
+void AccountSession::handle_query_error_settlement_confirm(int ctp_request_id,
+                                                           int error_id,
+                                                           const std::string& error_msg) {
+    // #790: 柜台经错误响应拒绝结算确认（如「未到结算确认时间」「流控」）。
+    // 此前本请求号不在路由表里 → 错误被整条丢弃, 只能等 60 秒看门狗报「超时」,
+    // 柜台给的真实错误码与原因全部丢失。现在按在途号归位, 走结算失败出口并保留错误码。
+    if (settlement_confirm_request_id_ == 0 || state_machine_.state() != TdState::Confirming) {
+        SPDLOG_WARN(
+            "td stale settlement confirm error ignored | account={} request_id={} "
+            "state={}",
+            account_id_, ctp_request_id, magic_enum::enum_name(state_machine_.state()));
+        return;
+    }
+    SPDLOG_ERROR("td settlement confirm error response | account={} error_id={} error=\"{}\"",
+                 account_id_, error_id, error_msg);
+    notify_settlement_confirm_failed(
+        TdFailureCode::SettlementRejected,
+        std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
+}
+
+void AccountSession::handle_query_error_unmatched(int ctp_request_id,
+                                                  int error_id,
+                                                  const std::string& error_msg) {
+    // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。
+    SPDLOG_WARN("td rsp error unmatched | account={} error_id={} request_id={} error=\"{}\"",
+                account_id_, error_id, ctp_request_id, error_msg);
+}
+
+void AccountSession::handle_query_rsp_error(int ctp_request_id,
+                                            const std::optional<CThostFtdcRspInfoField>& rsp_info) {
+    if (query_gen_ != generation_) {
+        return;  // 旧会话/旧代际的迟到错误
+    }
+    const int error_id = rsp_info ? rsp_info->ErrorID : -1;
+    const std::string error_msg =
+        rsp_info ? dztrader::to_utf8_from_gbk(rsp_info->ErrorMsg) : std::string("rsp_info is null");
+    switch (route_query_error(
+        ctp_request_id, instrument_query_request_id_, position_query_request_id_,
+        account_query_request_id_, runtime_account_request_id_, settlement_query_request_id_,
+        settlement_confirm_request_id_, runtime_transfer_serial_request_id_)) {
+        case QueryErrorTarget::Instrument:
+            handle_query_error_instrument(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::Position:
+            handle_query_error_position(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::TradingAccount:
+            handle_query_error_trading_account(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::TransferSerial:
+            handle_query_error_transfer_serial(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::Settlement:
+            handle_query_error_settlement(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::SettlementConfirm:
+            handle_query_error_settlement_confirm(ctp_request_id, error_id, error_msg);
+            return;
+        case QueryErrorTarget::None:
+            handle_query_error_unmatched(ctp_request_id, error_id, error_msg);
+            return;
+    }
+}
+
 void AccountSession::on_rsp_error(const OnRspErrorTdField& f) {
     try {
-        // #934: 银行余额查询在途错误收口（OnRspError 按 nRequestID 命中在途表）。
-        const auto bank_it = bank_balance_pending_.find(f.request_id);
-        if (bank_it != bank_balance_pending_.end()) {
-            PendingBankBalance pending = std::move(bank_it->second);
-            bank_balance_pending_.erase(bank_it);
-            cancel_bank_balance_timer();
-            if (pending.generation != generation_) {
-                SPDLOG_WARN(
-                    "td bank balance error ignored | reason=stale_generation account={} "
-                    "request_id={} ctp_request_id={}",
-                    account_id_, pending.platform_request_id, f.request_id);
-                return;
-            }
-            const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
-            const std::string error_msg = redact_transfer_secrets(
-                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string(),
-                pending.bank_password, pending.future_password);
-            if (bank_balance_result_is_duplicate(pending.platform_request_id, pending.bank_id,
-                                                 pending.bank_account, error_id, std::nullopt,
-                                                 std::nullopt, -1)) {
-                SPDLOG_INFO(
-                    "td bank balance error duplicated | account={} request_id={} error_id={}",
-                    account_id_, pending.platform_request_id, error_id);
-                return;
-            }
-            SPDLOG_WARN(
-                "td bank balance error response | account={} request_id={} ctp_request_id={} "
-                "error_id={}",
-                account_id_, pending.platform_request_id, f.request_id, error_id);
-            emit_bank_balance_rsp(pending.platform_request_id, pending.bank_id,
-                                  pending.bank_account, pending.currency_id, error_id, error_msg,
-                                  std::nullopt, std::nullopt, -1);
+        // 在途请求优先于查询代际守卫（#931/#932/#934：改密可在无查询在途的 Ready 态发起）。
+        if (handle_bank_balance_rsp_error(f.request_id, f.rsp_info)) {
             return;
         }
-        // #932: 出入金在途错误收口（OnRspError 按 nRequestID 命中在途表）。
-        const auto transfer_it = transfer_pending_.find(f.request_id);
-        if (transfer_it != transfer_pending_.end()) {
-            PendingTransfer pending = std::move(transfer_it->second);
-            transfer_pending_.erase(transfer_it);
-            if (pending.generation != generation_) {
-                SPDLOG_WARN(
-                    "td transfer error ignored | reason=stale_generation account={} trade_code={} "
-                    "request_id={} ctp_request_id={}",
-                    account_id_, pending.trade_code, pending.platform_request_id, f.request_id);
-                return;
-            }
-            const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
-            const std::string error_msg = redact_transfer_secrets(
-                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string(),
-                pending.bank_password, pending.future_password);
-            if (transfer_result_is_duplicate(pending.platform_request_id, pending.trade_code,
-                                             pending.trade_amount, error_id, "", 0)) {
-                SPDLOG_INFO(
-                    "td transfer error duplicated | account={} trade_code={} request_id={} "
-                    "error_id={}",
-                    account_id_, pending.trade_code, pending.platform_request_id, error_id);
-                return;
-            }
-            SPDLOG_WARN(
-                "td transfer error response | account={} trade_code={} request_id={} "
-                "ctp_request_id={} error_id={}",
-                account_id_, pending.trade_code, pending.platform_request_id, f.request_id,
-                error_id);
-            emit_transfer_failure(pending.platform_request_id, pending.trade_code,
-                                  pending.trade_amount, error_id, error_msg);
+        if (handle_transfer_rsp_error(f.request_id, f.rsp_info)) {
             return;
         }
-        // #931: 改密在途错误收口（不受查询代际守卫影响 —— 改密可在无查询在途的 Ready 态发起）。
-        const auto password_it = password_pending_.find(f.request_id);
-        if (password_it != password_pending_.end()) {
-            PendingPasswordUpdate pending = std::move(password_it->second);
-            password_pending_.erase(password_it);
-            if (pending.generation != generation_) {
-                SPDLOG_WARN(
-                    "td password update error ignored | reason=stale_generation account={} "
-                    "password_type={} request_id={} ctp_request_id={}",
-                    account_id_, pending.password_type, pending.platform_request_id, f.request_id);
-                return;
-            }
-            const int error_id = (f.rsp_info && f.rsp_info->ErrorID != 0) ? f.rsp_info->ErrorID : 1;
-            const std::string error_msg =
-                f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg) : std::string();
-            SPDLOG_WARN(
-                "td password update error response | account={} password_type={} request_id={} "
-                "ctp_request_id={} error_id={}",
-                account_id_, pending.password_type, pending.platform_request_id, f.request_id,
-                error_id);
-            handle_password_update_result(pending, error_id, error_msg);
+        if (handle_password_update_rsp_error(f.request_id, f.rsp_info)) {
             return;
         }
-        if (query_gen_ != generation_) {
-            return;  // 旧会话/旧代际的迟到错误
-        }
-        const int error_id = f.rsp_info ? f.rsp_info->ErrorID : -1;
-        const std::string error_msg = f.rsp_info ? dztrader::to_utf8_from_gbk(f.rsp_info->ErrorMsg)
-                                                 : std::string("rsp_info is null");
-        switch (route_query_error(
-            f.request_id, instrument_query_request_id_, position_query_request_id_,
-            account_query_request_id_, runtime_account_request_id_, settlement_query_request_id_,
-            settlement_confirm_request_id_, runtime_transfer_serial_request_id_)) {
-            case QueryErrorTarget::Instrument:
-                if (state_machine_.state() != TdState::LoadingInstruments ||
-                    instrument_query_request_id_ == 0) {
-                    SPDLOG_WARN(
-                        "td stale instrument query error ignored | account={} request_id={} "
-                        "state={}",
-                        account_id_, f.request_id, static_cast<int>(state_machine_.state()));
-                    return;
-                }
-                SPDLOG_ERROR(
-                    "td qry instrument error response | account={} error_id={} error=\"{}\"",
-                    account_id_, error_id, error_msg);
-                note_query_done();
-                instrument_query_request_id_ = 0;
-                // #488: on_instruments_load_failed 的通知从 notify_instruments_load_failed
-                // 统一上浮; 原因用柜台原文 (中文弹窗)。 #496: instruments_rejected 的第二种来源 =
-                // OnRspError 错误响应 (契约 td-status §2.5)。
-                notify_instruments_load_failed(
-                    TdFailureCode::InstrumentsRejected,
-                    std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
-                return;
-            case QueryErrorTarget::Position:
-                if (!position_query_in_flight_ || finalizer_.phase() != Phase::kQueryPosition) {
-                    SPDLOG_WARN("td stale position query error ignored | account={} request_id={}",
-                                account_id_, f.request_id);
-                    return;
-                }
-                SPDLOG_ERROR("td qry position error response | account={} error_id={} error=\"{}\"",
-                             account_id_, error_id, error_msg);
-                on_position_query_attempt_failed(
-                    TdFailureCode::PositionRejected,
-                    error_id >= 0 ? std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg)
-                                  : std::string("柜台未返回错误信息"),
-                    std::format("OnRspError error_id={}", error_id), error_id);
-                return;
-            case QueryErrorTarget::TradingAccount:
-                if (runtime_account_request_id_ != 0 &&
-                    f.request_id == runtime_account_request_id_) {
-                    SPDLOG_WARN(
-                        "td runtime fund query error response | account={} error_id={} "
-                        "error=\"{}\"",
-                        account_id_, error_id, error_msg);
-                    cancel_runtime_query_timeout();
-                    runtime_account_request_id_ = 0;
-                    query_lane_.note_failure(query_now(), QueryKind::TradingAccount);
-                    handle_runtime_query_failure(QueryKind::TradingAccount);
-                    return;
-                }
-                if (finalizer_.phase() != Phase::kQueryAccount || account_query_request_id_ == 0) {
-                    SPDLOG_WARN("td stale account query error ignored | account={} request_id={}",
-                                account_id_, f.request_id);
-                    return;
-                }
-                SPDLOG_ERROR("td qry account error response | account={} error_id={} error=\"{}\"",
-                             account_id_, error_id, error_msg);
-                note_query_done();
-                cancel_account_query_watchdog();
-                account_query_request_id_ = 0;
-                finalizer_.on_account_failed();
-                finalize_login();
-                return;
-            case QueryErrorTarget::TransferSerial:
-                // #933: 运行期转账流水查询被 OnRspError 拒绝。仅在 Ready 且回显号匹配在途号
-                // 时收口（否则视为迟到错误忽略），进入通道退避/耗尽，不改变账户状态。
-                if (state_machine_.state() != TdState::Ready ||
-                    runtime_transfer_serial_request_id_ == 0 ||
-                    f.request_id != runtime_transfer_serial_request_id_) {
-                    SPDLOG_WARN(
-                        "td stale transfer serial query error ignored | account={} request_id={} "
-                        "state={}",
-                        account_id_, f.request_id, static_cast<int>(state_machine_.state()));
-                    return;
-                }
-                SPDLOG_WARN(
-                    "td runtime transfer serial query error response | account={} error_id={} "
-                    "error=\"{}\"",
-                    account_id_, error_id, error_msg);
-                cancel_runtime_transfer_serial_query_timeout();
-                runtime_transfer_serial_request_id_ = 0;
-                query_lane_.note_failure(query_now(), QueryKind::TransferSerial);
-                handle_runtime_query_failure(QueryKind::TransferSerial);
-                return;
-            case QueryErrorTarget::Settlement:
-                // #739: 结算单查询被 OnRspError 拒绝（如「查询未就绪」）。该段非致命 ——
-                // WARN + 通知后照常收尾；迟到错误（已收口 / 已断连）按 request_id + phase 忽略。
-                if (settlement_query_request_id_ == 0 ||
-                    finalizer_.phase() != Phase::kQuerySettlement) {
-                    SPDLOG_WARN(
-                        "td stale settlement query error ignored | account={} request_id={}",
-                        account_id_, f.request_id);
-                    return;
-                }
-                SPDLOG_WARN(
-                    "td qry settlement info error response | account={} error_id={} error=\"{}\"",
-                    account_id_, error_id, error_msg);
-                on_settlement_query_failed("counter_error_response");
-                return;
-            case QueryErrorTarget::SettlementConfirm:
-                // #790: 柜台经错误响应拒绝结算确认（如「未到结算确认时间」「流控」）。
-                // 此前本请求号不在路由表里 → 错误被整条丢弃, 只能等 60 秒看门狗报「超时」,
-                // 柜台给的真实错误码与原因全部丢失。现在按在途号归位, 走结算失败出口并保留错误码。
-                if (settlement_confirm_request_id_ == 0 ||
-                    state_machine_.state() != TdState::Confirming) {
-                    SPDLOG_WARN(
-                        "td stale settlement confirm error ignored | account={} request_id={} "
-                        "state={}",
-                        account_id_, f.request_id, magic_enum::enum_name(state_machine_.state()));
-                    return;
-                }
-                SPDLOG_ERROR(
-                    "td settlement confirm error response | account={} error_id={} error=\"{}\"",
-                    account_id_, error_id, error_msg);
-                notify_settlement_confirm_failed(
-                    TdFailureCode::SettlementRejected,
-                    std::format("柜台返回错误，错误码 {}：{}", error_id, error_msg), error_id);
-                return;
-            case QueryErrorTarget::None:
-                // 非查询类请求的错误（下单/出入金等）沿用「仅日志」语义；Session 级 WARN 留证。
-                SPDLOG_WARN(
-                    "td rsp error unmatched | account={} error_id={} request_id={} error=\"{}\"",
-                    account_id_, error_id, f.request_id, error_msg);
-                return;
-        }
+        handle_query_rsp_error(f.request_id, f.rsp_info);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_error failed | account={} error=\"{}\"", account_id_, e.what());
     } catch (...) {

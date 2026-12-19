@@ -248,7 +248,7 @@ TEST_F(TdBankBalanceTest, QueryLaneBusyAllowsBankBalanceAndResultTouchesNoFunds)
     ASSERT_TRUE(session_->request_bank_balance(make_req(401)).empty());
     ASSERT_EQ(backend().query_bank_balance_requests.size(), 1u);
     // 直接经公开收口入口注入 OnRtn 成功结果（QueryLane 的资金查询响应仍未交付、仍在途）。
-    session_->on_rtn_bank_balance(make_rtn(401, 5000.0, 4500.0, 0, "", "13:00:00"));
+    session_->handle_rtn_bank_balance(make_rtn(401, 5000.0, 4500.0, 0, "", "13:00:00"));
 
     const auto rsps = bank_balance_rsp_frames();
     ASSERT_EQ(rsps.size(), 1u);
