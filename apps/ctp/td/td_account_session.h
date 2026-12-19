@@ -264,8 +264,9 @@ public:
     void on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f);
     /// 修改资金密码响应
     void on_rsp_trading_account_password_update(const OnRspTradingAccountPasswordUpdateField& f);
-    /// 通用错误响应（ADR 0055 / #457）：按在途查询 `nRequestID` 路由到对应失败路径，
-    /// 结束在途查询；未匹配（非查询类请求的错误）只记 WARN。
+    /// 通用错误响应（ADR 0055 / #457）：先把在途账户操作（银行余额 / 出入金 / 改密）的
+    /// `nRequestID` 匹配项收口；再按在途查询 `nRequestID` 路由到对应失败路径，结束在途查询；
+    /// 未匹配（非查询类请求的错误）只记 WARN。
     void on_rsp_error(const OnRspErrorTdField& f);
 
     // === 业务接口 ===
@@ -1436,8 +1437,8 @@ private:
     /// 取消本会话的查询 / 登录 / 看门狗定时器（`disconnect` 与 `on_front_disconnected` 共用）。
     /// 不含银行余额超时定时器：它在 `reset_account_op_state` 里按原顺序取消。
     void cancel_session_timers();
-    /// 作废在途账户操作状态（改密 / 出入金 / 银行余额及各自去重集合）：先取消银行余额
-    /// 超时定时器再清表；须在 `generation_` 递增之后调用。
+    /// 作废在途账户操作状态（改密 / 出入金 / 银行余额及各自去重集合）；清银行余额表前
+    /// 取消其超时定时器（保持既有顺序）；须在 `generation_` 递增之后调用。
     void reset_account_op_state();
     /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
     /// @return true = 已置脏；false = 非 Ready 忽略
