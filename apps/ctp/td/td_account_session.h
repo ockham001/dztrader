@@ -16,6 +16,9 @@
 // - 持仓与基准（持仓集合 / 预冻结与释放 / 冻结对账 / 持仓查询累加器 / 基准就绪与重建 /
 //   跨日迁移 / 查询重试与超时）已拆入 PositionBook（#976 / ADR 0089 决策 1/2/3）；本类保留
 //   公开入口、组合根转发与 CTP 回调适配器。
+// - 查询通道与运行期刷新（QueryPacer / QueryLane / 全部 ReqQry* 的发送与在途号 / 查询代际 /
+//   运行期资金刷新与转账流水查询调度）已拆入 QueryChannel（#977 / ADR 0089 决策 1/2/3）；
+//   本类保留公开入口、组合根转发、登录链查询发起与登录阶段看门狗 / 失败出口。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
@@ -63,6 +66,7 @@
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
 #include "td/td_position_book.h"
+#include "td/td_query_channel.h"
 #include "td/td_query_lane.h"
 #include "td/td_query_pacer.h"
 #include "td/td_report_filter.h"
@@ -1117,37 +1121,6 @@ private:
     /// 消费 FundOperations 记下的查询置脏意图并按既有顺序置脏查询通道
     /// （先资金刷新后转账流水，与拆分前调用顺序一致）。
     void apply_fund_dirty();
-    /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
-    /// @return true = 已置脏；false = 非 Ready 忽略
-    bool mark_fund_refresh_dirty();
-    /// 运行期转账流水查询：事件置脏（仅 Ready；与资金刷新同构、共用 lane 脏序号合并）。
-    /// @return true = 已置脏；false = 非 Ready 忽略
-    bool mark_transfer_serials_dirty();
-    /// 按 lane 的 next_wake 排绝对时间定时器（无轮询；无待查则取消）。
-    void schedule_query_lane_pump();
-    /// 发送一笔运行期资金查询（经 lane 闸门；成功 note_sent + 10s 超时）。
-    void send_runtime_trading_account(QueryKind kind, QueryPacer::TimePoint now);
-    /// 发送一笔运行期转账流水查询（经 lane 闸门；成功 note_sent + 10s 超时）。
-    void send_runtime_transfer_serial(QueryKind kind, QueryPacer::TimePoint now);
-    /// 运行期查询失败收口：耗尽通知（限频 ERROR, popup=false）+ 安排下次退避。
-    void handle_runtime_query_failure(QueryKind kind);
-    /// 失败通知限频（每账户 5 分钟，单调时钟）。
-    void notify_runtime_fund_failure();
-    void notify_runtime_transfer_serial_failure();
-    /// 10s 超时收口（生产由 TimerQueue 回调；测试经 `expire_runtime_query_timeout_for_test`）。
-    void on_runtime_query_timeout(int request_id, QueryKind kind);
-    void cancel_runtime_query_timeout();
-    void cancel_runtime_transfer_serial_query_timeout();
-    [[nodiscard]] QueryPacer::TimePoint query_now() const;
-
-    /// 查询发送闸门（ADR 0055 决策 1）：pacer 不允许立即发送时，把 retry 用 TimerQueue
-    /// 延后到最早合法时刻（绝对时间，无轮询），返回 true 表示已延后（调用方应 return）。
-    /// 回调带代际/存活检查，断线重登后自动失效。
-    bool defer_query_if_pacer_busy(const std::function<void()>& retry, std::string_view query_name);
-    /// 查询已被 CTP 接受后登记在途（与 `note_query_done` 配对）。
-    void note_query_sent();
-    /// 查询收口（响应 / 失败 / 超时）退出在途；幂等。
-    void note_query_done();
     /// 把当前规则快照重新解析到合约表的每个条目上（#579）。
     ///
     /// 只在 `set_trading_rules` 内调用：配置变更后整表重挂。指针来自快照内部的
@@ -1301,38 +1274,6 @@ private:
     std::shared_ptr<void> alive_token_ = std::make_shared<int>(0);
     /// 代际失效: 断线时自增, 使已挂起定时器回调失效 (避免陈旧回调误触发)
     uint64_t generation_ = 0;
-    /// 查询链代际 (终检发现 1): 每次查询发起时快照 generation_, 响应处理校验
-    /// query_gen_ == generation_ 才继续 — 断连重连后旧会话迟到的查询响应 (含
-    /// 数据行与 is_last) 一律丢弃, 防旧响应污染新链 (重灌错行/重复收尾/seq 污染),
-    /// 彻底覆盖 "查询在途断连重连" 交错。
-    uint64_t query_gen_ = 0;
-
-    /// CTP 查询闸门（ADR 0055 决策 1）：登录链查询与运行期资金刷新共用
-    /// 「同一时刻至多 1 笔在途 + 任意两笔发送间隔 >= 最小间隔」。
-    QueryPacer query_pacer_;
-    /// 运行期按需查询调度（ADR 0055 决策 2；#458 已接入运行期资金刷新触发源）。
-    QueryLane query_lane_;
-    /// 各查询链在途请求 id（OnRspError 路由 + 响应关联；0 = 未在途）。
-    int instrument_query_request_id_ = 0;
-    int account_query_request_id_ = 0;
-    /// 运行期资金查询在途 request id（0 = 未在途；与登录链共用请求计数器）。
-    int runtime_account_request_id_ = 0;
-    /// 运行期资金查询 10s 超时定时器 id。
-    dztrader::core::TimerQueue::TimerId runtime_account_timeout_timer_id_ = 0;
-    /// 运行期转账流水查询在途 request id（0 = 未在途；与资金刷新共享 pacer/lane）。
-    int runtime_transfer_serial_request_id_ = 0;
-    /// 运行期转账流水查询 10s 超时定时器 id。
-    dztrader::core::TimerQueue::TimerId runtime_transfer_serial_timeout_timer_id_ = 0;
-    /// lane 唤醒定时器 id（tag 去重，绝对时间）。
-    dztrader::core::TimerQueue::TimerId query_lane_timer_id_ = 0;
-    /// 已排 lane 定时器的目标时刻（用于热路径避免每笔回报重排同一定时器）。
-    QueryPacer::TimePoint query_lane_timer_deadline_{};
-    /// 运行期失败通知上次发出时刻（单调秒；-1 = 尚未发过）。
-    int64_t runtime_failure_notify_last_s_ = -1;
-    /// 运行期转账流水失败通知上次发出时刻（独立 5 分钟窗口；-1 = 尚未发过）。
-    int64_t runtime_transfer_serial_failure_notify_last_s_ = -1;
-    /// 测试注入的查询时钟（空 = 生产 `steady_clock`）。
-    QueryClockFn query_clock_;
     /// 认证超时时长（生产 = 10s；测试可缩短）。
     std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
     /// 登录超时时长（生产 = 10s；测试可缩短）。
@@ -1364,8 +1305,6 @@ private:
     // === 登录收尾：结算单查询 (#739) ===
     /// 结算单查询看门狗时长（生产 = kSettlementQueryTimeout；测试可缩短）。
     std::chrono::seconds settlement_query_timeout_ = kSettlementQueryTimeout;
-    /// 结算单查询在途 request id（0 = 未在途）。响应/OnRspError 侧校验它。
-    int settlement_query_request_id_ = 0;
     /// 结算单查询 `-3` 流控重试计数（本段最多 kSettlementQueryMaxFlowControlRetries 次）。
     int settlement_query_retries_ = 0;
     /// 结算单查询看门狗定时器 id（0 = 无挂起；本会话独占，理由同 account_query_timer_id_）。
@@ -1395,8 +1334,11 @@ private:
     /// 持久化编排组件（#975 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与两个外部
     /// 写入者引用（所有权不变）；同样声明在全部被注入成员之后，保证初始化/析构顺序。
     PersistCoordinator persist_;
+    /// 查询通道与运行期刷新组件（#977 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；
+    /// 声明在全部被注入成员之后、PositionBook 之前（PositionBook 依赖它）。
+    QueryChannel query_channel_;
     /// 持仓与基准组件（#976 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；声明在
-    /// 全部被注入成员与 persist_ 之后，保证初始化/析构顺序满足依赖。
+    /// 全部被注入成员与 persist_ / query_channel_ 之后，保证初始化/析构顺序满足依赖。
     PositionBook position_book_;
 };
 

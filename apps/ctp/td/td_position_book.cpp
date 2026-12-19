@@ -96,49 +96,6 @@ void report_unknown_enum_sink(const UnknownEnumSink& unknown,
     last_report_s = now_s;
 }
 
-bool defer_query_if_pacer_busy(QueryPacer& pacer,
-                               QueryPacer::TimePoint now,
-                               dztrader::core::TimerQueue& timer_queue,
-                               const std::string& account_id,
-                               const uint64_t* generation,
-                               const std::shared_ptr<void>& alive_token,
-                               const std::function<void()>& retry,
-                               std::string_view query_name) {
-    // ADR 0055 决策 1: 所有 ReqQry* 共用「在途 1 笔 + 最小发送间隔」。pacer 拒绝立即发送时
-    // 用绝对时间定时器延后到最早合法时刻（TimerQueue，无轮询 / 无 sleep）。
-    if (pacer.can_issue(now)) {
-        return false;
-    }
-    auto eligible = pacer.next_eligible(now);
-    if (eligible == QueryPacer::TimePoint::max()) {
-        // 登录链自身串行、理论上不会在在途时再次进入发送点；防御性按最小间隔重排，
-        // 重排次数受响应/超时收口约束（不会无限自旋）。
-        SPDLOG_WARN("td query send deferred while in flight | account={} query={}", account_id,
-                    query_name);
-        eligible = now + pacer.min_gap();
-    }
-    auto delay = std::chrono::duration_cast<std::chrono::milliseconds>(eligible - now);
-    if (delay <= std::chrono::milliseconds(0)) {
-        delay = std::chrono::milliseconds(1);
-    }
-    const uint64_t gen = *generation;
-    std::weak_ptr<void> weak = alive_token;
-    // TimerQueue 进程级共享（一进程多账户）且 tag 唯一：tag 必须包含 account_id，
-    // 否则双账户同名查询延后时后调度者会替换前调度者的定时器，前者可能永久卡住。
-    // 仍用可替换定时器：同账户同名查询重复进入发送点时重排替换而不是叠加（范围 4）。
-    timer_queue.schedule_after_replace(
-        "td_qry_defer_" + account_id + "_" + std::string(query_name), delay,
-        [account_id, generation, weak, gen, retry, name = std::string(query_name)]() {
-            if (weak.expired()) return;
-            if (gen != *generation) return;
-            SPDLOG_DEBUG("td query send deferred | account={} query={}", account_id, name);
-            retry();
-        });
-    SPDLOG_DEBUG("td query waiting for flow control gap | account={} query={} delay_ms={}",
-                 account_id, query_name, delay.count());
-    return true;
-}
-
 void push_session_notification(const std::optional<TdNotification>& notif,
                                const std::string& message,
                                std::string_view prose,
@@ -161,11 +118,6 @@ void push_session_notification(const std::optional<TdNotification>& notif,
     }
 }
 
-QueryPacer::TimePoint query_now_from_clock(
-    const std::function<QueryPacer::TimePoint()>& query_clock) {
-    return query_clock ? query_clock() : QueryPacer::Clock::now();
-}
-
 PositionBook::PositionBook(Dependencies deps)
     : account_id_(deps.account_id),
       trading_day_(deps.trading_day),
@@ -174,17 +126,14 @@ PositionBook::PositionBook(Dependencies deps)
       event_writer_(deps.event_writer),
       timer_queue_(deps.timer_queue),
       seq_counter_(deps.seq_counter),
-      request_id_(deps.request_id),
       generation_(deps.generation),
-      query_gen_(deps.query_gen),
       alive_token_(deps.alive_token),
       api_(deps.api),
       state_machine_(deps.state_machine),
       finalizer_(deps.finalizer),
       notify_(deps.notify),
       persist_(deps.persist),
-      query_pacer_(deps.query_pacer),
-      query_clock_(deps.query_clock),
+      query_channel_(deps.query_channel),
       unknown_enum_counts_(deps.unknown_enum_counts),
       unknown_enum_last_report_s_(deps.unknown_enum_last_report_s),
       unknown_enum_report_interval_s_(deps.unknown_enum_report_interval_s) {}
@@ -399,7 +348,10 @@ void PositionBook::apply_position_query() {
 }
 
 bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f) {
-    if (query_gen_ != generation_ || f.request_id != position_query_request_id_) return false;
+    if (!query_channel_.query_generation_current() ||
+        f.request_id != query_channel_.position_request_id()) {
+        return false;
+    }
     // 本次登录已判失败 (重试耗尽): 迟到/重复响应一律忽略, 不再触发任何查询.
     if (finalizer_.position_failed()) return false;
     // 只处理当前持仓 > 0 的行: CTP 会返回 Position=0 的「已全平」行 (其他字段可能非 0),
@@ -493,7 +445,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f)
     if (f.is_last) {
         position_query_in_flight_ = false;
         cancel_position_query_timeout_timer();
-        query_pacer_.note_done();
+        query_channel_.note_position_query_done();
         // 本分支负责的失败判据: 任一分片带错误 (粘滞), 或本轮出现读不懂的方向
         // (整轮快照不可信 → 等价「查询结果不可用」)。其余判据 (请求返回非 0 / 超时)
         // 在发起侧处理, 完整清单见 on_position_query_attempt_failed 注释。
@@ -534,9 +486,7 @@ void PositionBook::req_qry_investor_position() {
 
 void PositionBook::req_qry_investor_position_once() {
     // ADR 0055: 查询通道闸门（不足最小间隔时延后到合法时刻再发）。
-    if (defer_query_if_pacer_busy(
-            query_pacer_, query_now_from_clock(query_clock_), timer_queue_, account_id_,
-            &generation_, alive_token_,
+    if (query_channel_.defer_query_if_pacer_busy(
             [this]() {
                 if (state_machine_.state() == TdState::LoadingInstruments &&
                     finalizer_.phase() == Phase::kQueryPosition) {
@@ -547,7 +497,7 @@ void PositionBook::req_qry_investor_position_once() {
         return;
     }
     ++position_query_token_;
-    query_gen_ = generation_;
+    query_channel_.snapshot_query_generation();
     position_query_agg_.clear();
     position_query_group_.clear();
     position_rebuild_consumed_ = false;
@@ -563,9 +513,8 @@ void PositionBook::req_qry_investor_position_once() {
                                          "trader api is null");
         return;
     }
-    CThostFtdcQryInvestorPositionField qry{};
-    position_query_request_id_ = ++request_id_;
-    int ret = api_->ReqQryInvestorPosition(&qry, position_query_request_id_);
+    // 发送与流控 / 在途号经查询通道（#977）；重试与超时状态仍在本组件（#976）。
+    int ret = query_channel_.send_position_query();
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
         on_position_query_attempt_failed(TdFailureCode::PositionRejected,
@@ -573,7 +522,6 @@ void PositionBook::req_qry_investor_position_once() {
                                          std::format("ReqQryInvestorPosition ret={}", ret));
         return;
     }
-    query_pacer_.note_sent(query_now_from_clock(query_clock_));
     // 超时兜底: 登录阶段 5 分钟 (kPositionQueryTimeout; 查询只在登录收尾链发起,
     // 不存在 Ready 阶段的查询).
     cancel_position_query_timeout_timer();
@@ -613,7 +561,7 @@ void PositionBook::on_position_query_attempt_failed(TdFailureCode code,
     }
     position_query_in_flight_ = false;
     position_query_ok_ = false;
-    query_pacer_.note_done();
+    query_channel_.note_position_query_done();
     cancel_position_query_timeout_timer();
     if (position_query_retry_allowed(position_query_retries_)) {
         ++position_query_retries_;
