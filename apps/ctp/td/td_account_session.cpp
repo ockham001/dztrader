@@ -4382,64 +4382,64 @@ std::string AccountSession::request_transfer(const platform::DzTransferReq& req)
 void AccountSession::on_rsp_transfer(const OnRspFromBankToFutureByFutureField& f) {
     try {
         fund_ops_.handle_transfer_rsp("202001", f.request_id, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_transfer failed | account={} error=\"{}\"", account_id_, e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_rtn_transfer: 出入金实时通知（银行→期货，银行权威结果） ===
 void AccountSession::on_rtn_transfer(const OnRtnFromBankToFutureByFutureField& f) {
     try {
         fund_ops_.handle_transfer_rtn(f.rsp_transfer);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_transfer failed | account={} error=\"{}\"", account_id_, e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_rsp_future_to_bank: 出金响应（期货→银行） ===
 void AccountSession::on_rsp_future_to_bank(const OnRspFromFutureToBankByFutureField& f) {
     try {
         fund_ops_.handle_transfer_rsp("202002", f.request_id, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_rtn_future_to_bank: 出金实时通知（期货→银行，银行权威结果） ===
 void AccountSession::on_rtn_future_to_bank(const OnRtnFromFutureToBankByFutureField& f) {
     try {
         fund_ops_.handle_transfer_rtn(f.rsp_transfer);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_err_rtn_bank_to_future: 入金错误回报 ===
 void AccountSession::on_err_rtn_bank_to_future(const OnErrRtnBankToFutureByFutureField& f) {
     try {
         fund_ops_.handle_transfer_err_rtn("202001", f.req_transfer, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_bank_to_future failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_err_rtn_future_to_bank: 出金错误回报 ===
 void AccountSession::on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutureField& f) {
     try {
         fund_ops_.handle_transfer_err_rtn("202002", f.req_transfer, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_future_to_bank failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === 银行发起 / 冲正回调（外部资金变化事件源 / #936） ===
@@ -4449,6 +4449,7 @@ void AccountSession::on_err_rtn_future_to_bank(const OnErrRtnFutureToBankByFutur
 void AccountSession::on_rtn_bank_to_future_by_bank(const OnRtnFromBankToFutureByBankField& f) {
     try {
         fund_ops_.on_bank_transfer_rtn("OnRtnFromBankToFutureByBank", "202001", f.rsp_transfer);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_bank_to_future_by_bank failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4456,12 +4457,12 @@ void AccountSession::on_rtn_bank_to_future_by_bank(const OnRtnFromBankToFutureBy
         SPDLOG_ERROR("td on_rtn_bank_to_future_by_bank failed | account={} error=unknown_exception",
                      account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_future_to_bank_by_bank(const OnRtnFromFutureToBankByBankField& f) {
     try {
         fund_ops_.on_bank_transfer_rtn("OnRtnFromFutureToBankByBank", "202002", f.rsp_transfer);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_future_to_bank_by_bank failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4469,13 +4470,13 @@ void AccountSession::on_rtn_future_to_bank_by_bank(const OnRtnFromFutureToBankBy
         SPDLOG_ERROR("td on_rtn_future_to_bank_by_bank failed | account={} error=unknown_exception",
                      account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_bank_to_future_by_bank(
     const OnRtnRepealFromBankToFutureByBankField& f) {
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByBank", "202001", f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_repeal_bank_to_future_by_bank failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4484,13 +4485,13 @@ void AccountSession::on_rtn_repeal_bank_to_future_by_bank(
             "td on_rtn_repeal_bank_to_future_by_bank failed | account={} error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_future_to_bank_by_bank(
     const OnRtnRepealFromFutureToBankByBankField& f) {
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByBank", "202002", f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_repeal_future_to_bank_by_bank failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4499,13 +4500,13 @@ void AccountSession::on_rtn_repeal_future_to_bank_by_bank(
             "td on_rtn_repeal_future_to_bank_by_bank failed | account={} error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_bank_to_future_by_future(
     const OnRtnRepealFromBankToFutureByFutureField& f) {
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByFuture", "202001", f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_repeal_bank_to_future_by_future failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4515,13 +4516,13 @@ void AccountSession::on_rtn_repeal_bank_to_future_by_future(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_future_to_bank_by_future(
     const OnRtnRepealFromFutureToBankByFutureField& f) {
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByFuture", "202002", f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_repeal_future_to_bank_by_future failed | account={} error=\"{}\"",
                      account_id_, e.what());
@@ -4531,7 +4532,6 @@ void AccountSession::on_rtn_repeal_future_to_bank_by_future(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_bank_to_future_by_future_manual(
@@ -4539,6 +4539,7 @@ void AccountSession::on_rtn_repeal_bank_to_future_by_future_manual(
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromBankToFutureByFutureManual", "202001",
                                      f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR(
             "td on_rtn_repeal_bank_to_future_by_future_manual failed | account={} error=\"{}\"",
@@ -4549,7 +4550,6 @@ void AccountSession::on_rtn_repeal_bank_to_future_by_future_manual(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_repeal_future_to_bank_by_future_manual(
@@ -4557,6 +4557,7 @@ void AccountSession::on_rtn_repeal_future_to_bank_by_future_manual(
     try {
         fund_ops_.on_bank_repeal_rtn("OnRtnRepealFromFutureToBankByFutureManual", "202002",
                                      f.rsp_repeal);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR(
             "td on_rtn_repeal_future_to_bank_by_future_manual failed | account={} error=\"{}\"",
@@ -4567,7 +4568,6 @@ void AccountSession::on_rtn_repeal_future_to_bank_by_future_manual(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual(
@@ -4575,6 +4575,7 @@ void AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual(
     try {
         fund_ops_.on_bank_manual_repeal_err("OnErrRtnRepealBankToFutureByFutureManual", "202001",
                                             f.req_repeal, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR(
             "td on_err_rtn_repeal_bank_to_future_by_future_manual failed | account={} "
@@ -4586,7 +4587,6 @@ void AccountSession::on_err_rtn_repeal_bank_to_future_by_future_manual(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual(
@@ -4594,6 +4594,7 @@ void AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual(
     try {
         fund_ops_.on_bank_manual_repeal_err("OnErrRtnRepealFutureToBankByFutureManual", "202002",
                                             f.req_repeal, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR(
             "td on_err_rtn_repeal_future_to_bank_by_future_manual failed | account={} "
@@ -4605,7 +4606,6 @@ void AccountSession::on_err_rtn_repeal_future_to_bank_by_future_manual(
             "error=unknown_exception",
             account_id_);
     }
-    apply_fund_dirty();
 }
 
 // === 银行余额查询（契约 td-account-ops「银行余额查询」/ #934） ===
@@ -4642,11 +4642,11 @@ void AccountSession::expire_bank_balance_timeout_for_test() {
 void AccountSession::on_rsp_bank_balance(const OnRspQueryBankAccountMoneyByFutureField& f) {
     try {
         fund_ops_.handle_rsp_bank_balance(f.request_id, f.req_query_account, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureField& f) {
@@ -4656,21 +4656,21 @@ void AccountSession::on_rtn_bank_balance(const OnRtnQueryBankBalanceByFutureFiel
             return;
         }
         fund_ops_.handle_rtn_bank_balance(*f.notify_query_account);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 void AccountSession::on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f) {
     try {
         fund_ops_.handle_err_rtn_bank_balance(f.req_query_account, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_err_rtn_bank_balance failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
@@ -4683,11 +4683,11 @@ std::string AccountSession::request_password_update(const platform::DzPasswordUp
 void AccountSession::on_rsp_user_password_update(const OnRspUserPasswordUpdateField& f) {
     try {
         fund_ops_.handle_password_update_rsp("U", f.request_id, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_user_password_update failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_rsp_trading_account_password_update: 修改资金密码响应 ===
@@ -4695,11 +4695,11 @@ void AccountSession::on_rsp_trading_account_password_update(
     const OnRspTradingAccountPasswordUpdateField& f) {
     try {
         fund_ops_.handle_password_update_rsp("A", f.request_id, f.rsp_info);
+        apply_fund_dirty();
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td on_rsp_trading_account_password_update failed | account={} error=\"{}\"",
                      account_id_, e.what());
     }
-    apply_fund_dirty();
 }
 
 // === on_rsp_error: 通用错误响应 (ADR 0055 / #457) ===

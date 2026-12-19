@@ -69,13 +69,20 @@ public:
     [[nodiscard]] std::string request_transfer(const platform::DzTransferReq& req);
     [[nodiscard]] std::string request_bank_balance(const platform::DzBankBalanceReq& req);
     void set_login_password_sync(std::function<void(const std::string&)> cb);
+    /// OnRspFromBankToFuture / OnRspFromFutureToBank 共用收口（#932）。
     void handle_transfer_rsp(std::string_view expected_trade_code,
                              int ctp_request_id,
                              const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnErrRtnBankToFuture / OnErrRtnFutureToBank 共用收口（#932）。
     void handle_transfer_err_rtn(std::string_view expected_trade_code,
                                  const std::optional<CThostFtdcReqTransferField>& req_transfer,
                                  const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRtnFromBankToFuture / OnRtnFromFutureToBank 共用收口（#932）：
+    /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
     void handle_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
+    /// OnRspUserPasswordUpdate / OnRspTradingAccountPasswordUpdate 共用收口（#931）：
+    /// 按 `nRequestID` 查在途表；未命中（迟到 / 重复 / 非本会话）只记 WARN 并返回（不写
+    /// RSP、不通知、不改会话/配置）。命中则回填平台 `request_id` 与类型、erase 后交统一出口。
     void handle_password_update_rsp(std::string_view expected_password_type,
                                     int ctp_request_id,
                                     const std::optional<CThostFtdcRspInfoField>& rsp_info);
@@ -85,18 +92,29 @@ public:
     void handle_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify);
     void handle_err_rtn_bank_balance(const std::optional<CThostFtdcReqQueryAccountField>& req,
                                      const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    // === OnRspError 收口（#968：从 on_rsp_error 拆出的命名辅助） ===
+    /// OnRspError 命中在途银行余额项时收口；返回 true = 已消费（调用方 return）。
     [[nodiscard]] bool handle_bank_balance_rsp_error(
         int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRspError 命中在途出入金项时收口；返回 true = 已消费（调用方 return）。
     [[nodiscard]] bool handle_transfer_rsp_error(
         int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRspError 命中在途改密项时收口；返回 true = 已消费（调用方 return）。
     [[nodiscard]] bool handle_password_update_rsp_error(
         int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// 银行发起转账回调公用收口（#936，2 个回调共用）：去重 → 置脏资金刷新 + 转账流水重查 →
+    /// 一条通知（成功 INFO / 失败 ERROR / 已被冲正 WARN）→ 日志。
+    /// @param event_name 回调名（去重键与日志用）
+    /// @param direction_trade_code 回调名决定的方向业务码（"202001" 入金 / "202002" 出金）
     void on_bank_transfer_rtn(std::string_view event_name,
                               std::string_view direction_trade_code,
                               const CThostFtdcRspTransferField& rsp_transfer);
+    /// 冲正结果回调公用收口（#936，6 个回调共用）：去重 → 置脏 → 一条通知（成功 WARN /
+    /// 失败 ERROR）→ 日志。
     void on_bank_repeal_rtn(std::string_view event_name,
                             std::string_view direction_trade_code,
                             const CThostFtdcRspRepealField& rsp_repeal);
+    /// 手工冲正错误回报公用收口（#936，2 个回调共用）：去重 → 置脏 → 一条 ERROR 通知 → 日志。
     void on_bank_manual_repeal_err(std::string_view event_name,
                                    std::string_view direction_trade_code,
                                    const std::optional<CThostFtdcReqRepealField>& req_repeal,
