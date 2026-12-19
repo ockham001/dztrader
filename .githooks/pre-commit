@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # pre-commit — 提交前的快速机械检查（由 setup 安装：git config core.hooksPath .githooks）。
 #
-# 按 staged 文件触发（目标 <5 秒）：
+# 按 staged 文件触发（目标 <10 秒；实测纯代码提交约 5.5s，见下方 #988 段）：
 #   - C/C++：clang-format 21.x --dry-run --Werror（校验 index 内容，不看工作区）
 #   - apps/、libs/ 的 C/C++ 翻译单元：scripts/check_include_hygiene.py --files
 #     （只判 staged 的 TU；找不到 build/**/compile_commands.json 时打印一次提示后跳过，
 #      不阻断——全新 clone 没有构建树，见下方 #711 段）
 #   - apps/、libs/ 或 strategies/：scripts/check_log_format.py（工作区全仓扫描，未暂存的改动也会被看到）
-#   - docs/ 与根文档：scripts/check_docs_links.py（工作区全仓扫描）
+#   - docs/、根文档，或代码扫描根（apps/、libs/、strategies/、scripts/、cmake/、.github/
+#     与根构建/配置文件 CMakeLists.txt / CMakePresets.json / conanfile.py / package.json，
+#     以 scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES 为准；
+#     含 staged 删除的代码路径）：scripts/check_docs_links.py（工作区全仓扫描）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
 # COMMIT_EDITMSG，此处读不到本次标题（#265 实测踩坑）。
@@ -19,9 +22,24 @@
 # 其中 #698 的整轮门禁在 preflight 的 include hygiene 步（第 17 步）才红——3 处**本票
 # 新增文件**的孤儿 include，fix 只删 3 行、随后整轮重跑 439.8s。全仓 include hygiene
 # 单步 17–20s（实测口径：Linux x86_64 / g++-13 / Release 编译库，1,192 条编译命令，
-# `preflight --only "include hygiene"` 墙钟），进不了这个 <5s 的 hook；但 `--files`
+# `preflight --only "include hygiene"` 墙钟），进不了这个按 staged 触发的秒级 hook；但 `--files`
 # 只判 staged 的 TU，干净 staged 上脚本自身约 0.1s、hook 相对 HEAD 版本的增量实测
 # +0.1s 量级（同机、同一 staged 文件、5 次取中位），命中孤儿时 +1 次 -fsyntax-only。
+#
+# docs links 为什么在这里（#988）：2026-12-19 复盘取证——#977 的实现提交只改代码 8 文件
+# （apps/ctp/**，无 docs/ 暂存），删去 AccountSession 的 note_query_sent / note_query_done，
+# 而 docs/components/dztd_ctp.md:137 仍反引号引用它们。旧触发条件只在暂存 docs/ 或根文档时
+# 跑 docs links，该提交因此放行；收尾 `./scripts/gate.sh closing` 的 preflight `[3] docs
+# links`（4s）才红，首轮已白付 build+test 436s（首轮 closing 448s、修正后重跑 637s）。
+# docs links 本身是全仓扫描（活跃文档反引号符号 ↔ 代码 token 索引 + 源码注释契约引用），
+# 缺的只是把「代码改了」也当触发条件：现在 staged 代码扫描根（含删除整份代码文件）同样
+# 触发，判据仍是原脚本原样全跑、不裁口径。纯代码提交相对旧 hook 的增量 = docs links
+# 单跑耗时。实测（2026-12-19，Linux 7.0.0-48-generic x86_64 / 8 核，各 3 次取中位，同机；
+# 本机无 clang-format，staged 用 apps/ 下 .ts 文件、不含 C/C++ 段）：
+# `python3 scripts/check_docs_links.py` 3.78s、`check_log_format.py apps/ libs/ strategies/`
+# 1.71s；临时 index 暂存该 .ts 的纯代码提交：旧 hook 1.71s → 新 hook 5.50s（增量 3.79s）。
+# C/C++ 提交的 clang-format 与 include hygiene 耗时另计。头部目标因此从「<5 秒」按实改为
+# 「<10 秒」。
 #
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
 
@@ -37,7 +55,12 @@ while IFS= read -r -d '' f; do
     staged+=("$f")
 done < <(git diff --cached --name-only --diff-filter=ACMR -z)
 
-if [ "${#staged[@]}" -eq 0 ]; then
+deleted=()
+while IFS= read -r -d '' f; do
+    deleted+=("$f")
+done < <(git diff --cached --name-only --diff-filter=D -z)
+
+if [ "${#staged[@]}" -eq 0 ] && [ "${#deleted[@]}" -eq 0 ]; then
     exit 0
 fi
 
@@ -66,6 +89,22 @@ for f in "${staged[@]}"; do
     esac
     case "$f" in
         docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
+        # docs links 的符号索引覆盖这些代码根与根构建/配置文件（#988）：只改代码、删掉活跃
+        # 文档仍反引号引用的符号时必须同样触发。清单的唯一真相源是
+        # scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES；
+        # scripts/tests/test_check_docs_links_hook.py 逐根/逐文件断言 hook 会触发，脚本头
+        # 改根而这里漏同步会直接测试红。
+        apps/*|libs/*|strategies/*|scripts/*|cmake/*|.github/*|\
+        CMakeLists.txt|CMakePresets.json|conanfile.py|package.json) need_docs=1 ;;
+    esac
+done
+
+# 删除整份代码文件会一并删掉它贡献的符号（#988）：staged 删除的代码路径也触发 docs
+# links。只暂存 docs/ 删除时保持既有行为（不触发）。
+for f in "${deleted[@]}"; do
+    case "$f" in
+        apps/*|libs/*|strategies/*|scripts/*|cmake/*|.github/*|\
+        CMakeLists.txt|CMakePresets.json|conanfile.py|package.json) need_docs=1 ;;
     esac
 done
 
