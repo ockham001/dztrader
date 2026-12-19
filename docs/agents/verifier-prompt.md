@@ -208,6 +208,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 - **team_task 交付动作（#919）**：派发者创建 task 并把 task id 写进本 prompt 时，开工先 `claim`；**结束（完成或失败）时自己用 `team_task_update` 收尾名下任务**——成功 `action: complete`，失败 / 取消 `action: delete`（或 `release` 后再删），并在最终报告写明结果（无 task id 时跳过本条）。**不要等 L1 / Lead 代改**：`team_task_update` 只允许该 task 的 owner 或 Team Lead（root），派发你的 agent（L1）不是 owner，代改会被拒 `task mutation requires its owner or Team Lead`（`ticket-closeout.md` §1 第 7 条）。
 - 禁止事项：不 commit、不 push、不跑 build/test（门禁由派发你的 agent 跑）；不 `sed -i` / heredoc
   重写已有文件；不碰写作用域外的路径；不顺手重构相邻代码。
+- **成本封套**：临时材料只写仓内 `.cache/`、**不写 `/tmp`**；后台作业用 `job_output(wait: true, timeout_ms: 120000–180000)` 分段等（`wait` 默认 `false` = 轮询）；详见文末「成本封套」。
 - 自测命令（只跑这些；输出与退出码都要留在报告里）：
   `python3 scripts/<checker>.py --selftest`
   `<其它最小验证命令>`
