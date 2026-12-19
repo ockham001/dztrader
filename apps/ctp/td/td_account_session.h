@@ -224,14 +224,15 @@ public:
     /// 银行余额查询错误回报（#934）：无 `nRequestID`，按回显 `RequestID` / 业务键关联。
     void on_err_rtn_bank_balance(const OnErrRtnQueryBankBalanceByFutureField& f);
     /// 银行余额查询响应直接收口入口（#934）：事件包装与单测调用。
-    void on_rsp_bank_balance(int ctp_request_id,
-                             const std::optional<CThostFtdcReqQueryAccountField>& req,
-                             const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// 银行余额查询结果直接收口入口（#934）。
-    void on_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify);
-    /// 银行余额查询错误回报直接收口入口（#934）。
-    void on_err_rtn_bank_balance(const std::optional<CThostFtdcReqQueryAccountField>& req,
+    /// #968 起内部直调入口统一 `handle_*`，与上方 CTP 事件适配器 `on_*` 不再同名重载。
+    void handle_rsp_bank_balance(int ctp_request_id,
+                                 const std::optional<CThostFtdcReqQueryAccountField>& req,
                                  const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// 银行余额查询结果直接收口入口（#934）。
+    void handle_rtn_bank_balance(const CThostFtdcNotifyQueryAccountField& notify);
+    /// 银行余额查询错误回报直接收口入口（#934）。
+    void handle_err_rtn_bank_balance(const std::optional<CThostFtdcReqQueryAccountField>& req,
+                                     const std::optional<CThostFtdcRspInfoField>& rsp_info);
     // === 银行发起 / 冲正回调（#936，只作外部资金变化事件源：置脏刷新/重查 + 通知） ===
     // 这 10 个回调无本地请求：只做「去重 → 置脏资金刷新 + 转账流水重查 → 一条通知 → 日志」，
     // 不写任何帧、不写转账流水表、不碰任何 pending、不改状态机。
@@ -830,9 +831,9 @@ private:
     /// OnRspUserPasswordUpdate / OnRspTradingAccountPasswordUpdate 共用收口（#931）：
     /// 按 `nRequestID` 查在途表；未命中（迟到 / 重复 / 非本会话）只记 WARN 并返回（不写
     /// RSP、不通知、不改会话/配置）。命中则回填平台 `request_id` 与类型、erase 后交统一出口。
-    void on_password_update_rsp(std::string_view expected_password_type,
-                                int ctp_request_id,
-                                const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    void handle_password_update_rsp(std::string_view expected_password_type,
+                                    int ctp_request_id,
+                                    const std::optional<CThostFtdcRspInfoField>& rsp_info);
 
     /// 出入金在途项（#932）：键 = CTP `nRequestID`。`generation` 用于拒绝跨会话代际的迟到
     /// 响应（断线/重连时在途表已清空，此字段是纵深防御）。
@@ -934,6 +935,41 @@ private:
     /// 取消银行余额查询超时定时器（幂等）。
     void cancel_bank_balance_timer();
 
+    // === OnRspError 收口（#968：从 on_rsp_error 拆出的命名辅助） ===
+    /// OnRspError 命中在途银行余额项时收口；返回 true = 已消费（调用方 return）。
+    [[nodiscard]] bool handle_bank_balance_rsp_error(
+        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRspError 命中在途出入金项时收口；返回 true = 已消费（调用方 return）。
+    [[nodiscard]] bool handle_transfer_rsp_error(
+        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRspError 命中在途改密项时收口；返回 true = 已消费（调用方 return）。
+    [[nodiscard]] bool handle_password_update_rsp_error(
+        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnRspError 查询类错误统一入口：代际守卫 → error_id/error_msg 计算 → route_query_error。
+    void handle_query_rsp_error(int ctp_request_id,
+                                const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    void handle_query_error_instrument(int ctp_request_id,
+                                       int error_id,
+                                       const std::string& error_msg);
+    void handle_query_error_position(int ctp_request_id,
+                                     int error_id,
+                                     const std::string& error_msg);
+    void handle_query_error_trading_account(int ctp_request_id,
+                                            int error_id,
+                                            const std::string& error_msg);
+    void handle_query_error_transfer_serial(int ctp_request_id,
+                                            int error_id,
+                                            const std::string& error_msg);
+    void handle_query_error_settlement(int ctp_request_id,
+                                       int error_id,
+                                       const std::string& error_msg);
+    void handle_query_error_settlement_confirm(int ctp_request_id,
+                                               int error_id,
+                                               const std::string& error_msg);
+    void handle_query_error_unmatched(int ctp_request_id,
+                                      int error_id,
+                                      const std::string& error_msg);
+
     /// 出入金统一失败出口（#932）：写 `DZ_FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
     /// ERROR `NOTIFY_UI`（popup=false）。异常不逃逸。
     void emit_transfer_failure(int32_t platform_request_id,
@@ -942,16 +978,16 @@ private:
                                int error_id,
                                const std::string& error_msg);
     /// OnRspFromBankToFuture / OnRspFromFutureToBank 共用收口（#932）。
-    void on_transfer_rsp(std::string_view expected_trade_code,
-                         int ctp_request_id,
-                         const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// OnErrRtnBankToFuture / OnErrRtnFutureToBank 共用收口（#932）。
-    void on_transfer_err_rtn(std::string_view expected_trade_code,
-                             const std::optional<CThostFtdcReqTransferField>& req_transfer,
+    void handle_transfer_rsp(std::string_view expected_trade_code,
+                             int ctp_request_id,
                              const std::optional<CThostFtdcRspInfoField>& rsp_info);
+    /// OnErrRtnBankToFuture / OnErrRtnFutureToBank 共用收口（#932）。
+    void handle_transfer_err_rtn(std::string_view expected_trade_code,
+                                 const std::optional<CThostFtdcReqTransferField>& req_transfer,
+                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
     /// OnRtnFromBankToFuture / OnRtnFromFutureToBank 共用收口（#932）：
     /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
-    void on_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
+    void handle_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
 
     /// 银行发起/冲正事件去重（#936）：键已见过返回 true（重复只记日志丢弃，不置脏/不通知）；
     /// 否则登记并保留最近 64 条业务键（FIFO）。
@@ -1215,6 +1251,24 @@ private:
                            const std::string& rule_name,
                            const std::string& reason);
 
+    // === place_order 阶段辅助（#968：行为等价拆分，热路径不新增查找/拷贝/间接调用） ===
+    /// 出账前枚举闸门（价格类型 → 开平 → 方向）。不合法时按原顺序记 WARN + reject_order，
+    /// 返回 true = 已拒单（调用方 return）。必须排在就绪检查之前。
+    [[nodiscard]] bool reject_unsupported_order_enums(const DzOrderReq& req);
+    /// 父单骨架 + 全部计划 leg 的预登记（任何 `ReqOrderInsert` 之前完成）。
+    /// @param first_order_ref 首条 leg 使用的 order_ref 基数（`order_ref_ + 1`）
+    void seed_order_plan(const DzOrderReq& req,
+                         const std::string& exchange_id,
+                         const OrderPlan& plan,
+                         int64_t first_order_ref);
+    /// 冷路径：丢弃计划集中 [from_index, leg_count) 的 leg 槽（映射失败 / 发送失败共用）。
+    void drop_planned_legs_from(DzOrderId order_id,
+                                int64_t first_order_ref,
+                                std::size_t from_index,
+                                std::size_t leg_count);
+    /// 冷路径：父单级映射回滚（`strategy_id` 与父单开平语义的父单级登记）。
+    void rollback_parent_mappings(DzOrderId order_id);
+
     /// 持久化 OrderRecord (enqueue 到 PersistWriter, 含 CTP 扩展字段).
     void persist_order(const OrderRecord& r);
 
@@ -1379,6 +1433,12 @@ private:
                                    TradingAccountWriteSource source);
     /// 查询通道复位（断线 / 重连 / 登出共用一处）：取消运行期定时器、清在途与请求 id。
     void reset_query_channel();
+    /// 取消本会话的查询 / 登录 / 看门狗定时器（`disconnect` 与 `on_front_disconnected` 共用）。
+    /// 不含银行余额超时定时器：它在 `reset_account_op_state` 里按原顺序取消。
+    void cancel_session_timers();
+    /// 作废在途账户操作状态（改密 / 出入金 / 银行余额及各自去重集合）：先取消银行余额
+    /// 超时定时器再清表；须在 `generation_` 递增之后调用。
+    void reset_account_op_state();
     /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
     /// @return true = 已置脏；false = 非 Ready 忽略
     bool mark_fund_refresh_dirty();
