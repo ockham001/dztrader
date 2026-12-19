@@ -10,10 +10,11 @@
 // - 持仓基准就绪状态与断线/重连复位
 // - 持仓查询重试与超时状态（重试预算 / 退避定时 / 单次尝试看门狗 / 失败出口）
 //
-// 订单侧仍通过 AccountSession 公开入口发起预冻结/释放并消费持仓变更；本组件持有组合根注入的
-// 依赖引用/指针（ADR 0089 决策 3），无 AccountSession 回指、无跨组件私有成员访问、无虚接口、
-// 无事件总线、无新增每事件 std::function。持仓帧写出与持久化经注入的 event_writer / persist
-// 完成。
+// 订单侧（#979 起为 OrderManager）经组合根传入的方法参数发起预冻结/释放并消费持仓变更；
+// 持仓重建所需的活动委托由调用方传入只读 `ReportFilter`（本组件不持有过滤器引用）。本组件持有组合根
+// 注入的依赖引用/指针（ADR 0089 决策 3），无 AccountSession 回指、无跨组件私有成员访问、
+// 无虚接口、无事件总线、无新增每事件 std::function。持仓帧写出与持久化经注入的 event_writer /
+// persist 完成。
 
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +53,6 @@ public:
         const int32_t& trading_day;     ///< 会话交易日（持仓帧 date / 查询过滤值）
         /// 合约表只读视图（套利/组合判定、exchange 回退、合约乘数）
         const std::unordered_map<std::string, InstrumentBrief>& instruments;
-        const ReportFilter& report_filter;         ///< 重放过滤器（活动委托 / 冻结重建源）
         shm::MultiWriter& event_writer;            ///< 持仓帧写出
         dztrader::core::TimerQueue& timer_queue;   ///< 查询重试 / 超时定时器
         uint64_t& seq_counter;                     ///< 会话级 seq 递增计数器
@@ -150,8 +150,10 @@ public:
     /// 登录收尾阶段一 (spec §4.2 查询链路响应侧): 逐行累加 (同 key 多行合并), is_last 收口应用 —
     /// 聚合模型 diff 推帧 / 全平零帧 / 活动委托重灌 / PositionRebuild 全量重灌落库.
     /// 失败按有限重试处理 (ADR 0049 决策 3); 成功后才发起资金查询 (CTP 流控串行).
+    /// @param report_filter 重放过滤器只读视图（活动委托 / 冻结重建源，由调用方传入）
     /// @return true = 持仓阶段完成（已 `on_position_done`），调用方应发起资金查询；否则 false
-    bool handle_query_response(const OnRspQryInvestorPositionField& f);
+    bool handle_query_response(const OnRspQryInvestorPositionField& f,
+                               const ReportFilter& report_filter);
 
     /// 发起基准持仓查询链 (登录收尾阶段一, CTP 流控串行): 重置重试预算后开始首次尝试.
     void req_qry_investor_position();
@@ -208,7 +210,7 @@ private:
     void push_position(PositionHolding& h, DzDirection dir, bool persist = true);
 
     /// is_last 收口: 应用本轮查询累加器 (diff 推帧/零帧/活动委托重灌/PositionRebuild).
-    void apply_position_query();
+    void apply_position_query(const ReportFilter& report_filter);
 
     /// 把一次冻结变更按方向推 `POSITION_INFO`（`apply_pre_freeze` / `release_freeze` 共用）。
     /// 无变更时什么都不做 —— 契约 §3 要求「未变化不推不落」。
@@ -253,7 +255,6 @@ private:
     const std::string& account_id_;
     const int32_t& trading_day_;
     const std::unordered_map<std::string, InstrumentBrief>& instruments_;
-    const ReportFilter& report_filter_;
     shm::MultiWriter& event_writer_;
     dztrader::core::TimerQueue& timer_queue_;
     uint64_t& seq_counter_;

@@ -328,8 +328,8 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     OrderRecord r{};
 
     // ---- base (DzOrderReport) ----
-    r.base.order_id = 0;  // 留 0, AccountSession 查 OrderRefMap 后填
-    // strategy_id 留空, AccountSession 后填
+    r.base.order_id = 0;  // 留 0, OrderManager 查 OrderRefMap 后填
+    // strategy_id 留空, OrderManager 后填
     copy_to_dz(r.base.instrument_id, o.InstrumentID);
     copy_to_dz(r.base.account_id, account_id.c_str());
     copy_to_dz(r.base.exchange_id, o.ExchangeID);
@@ -404,7 +404,7 @@ OrderRecord to_order_record(const CThostFtdcOrderField& o,
     // 跨会话同号立刻退回互相覆盖。0 = 柜台未填（早期回报），按「会话未知」落库（不写键）。
     r.front_id = o.FrontID;
     r.session_id = o.SessionID;
-    r.volume_canceled = 0;  // 留 0, AccountSession 在 on_rtn_order 中推导
+    r.volume_canceled = 0;  // 留 0, OrderManager 在 on_rtn_order 中推导
     r.error_id = 0;         // OnRtnOrder 不带 ErrorID, 留 0; 拒单场景由 OnErrRtnOrderInsert 填
 
     // trading_day[9]: "YYYYMMDD" 文本 (SQL 列, 从 DzDate 距纪元天数转换)
@@ -442,7 +442,7 @@ TradeRecord to_trade_record(const CThostFtdcTradeField& t,
     TradeRecord r{};
 
     // ---- base (DzTradeReport) ----
-    r.base.order_id = 0;  // 留 0, AccountSession 后填
+    r.base.order_id = 0;  // 留 0, OrderManager 后填
     copy_to_dz(r.base.instrument_id, t.InstrumentID);
     copy_to_dz(r.base.account_id, account_id.c_str());
     copy_to_dz(r.base.exchange_id, t.ExchangeID);

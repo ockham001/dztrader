@@ -346,7 +346,7 @@ struct ResolvedRules {
     OrderPlanRules order_plan_rules;
     /// 风控开关的**有效值**（ADR 0068 决策 9）：账户级 `risk_control_enabled` 是「输入」，
     /// 这里是「拍平后的有效值」。本轮不引入品种级风控开关，因此它不参与三层合并。
-    /// 消费方是 `AccountSession::place_order`（填 `RiskContext::enabled`，#584）。
+    /// 消费方是 `OrderManager::place_order`（填 `RiskContext::enabled`，#584）。
     bool risk_enabled = false;
     /// 单笔手数上限，`0` = 不检查。消费方是 `check_order_risk`（#584）。
     std::int32_t max_order_volume = 0;

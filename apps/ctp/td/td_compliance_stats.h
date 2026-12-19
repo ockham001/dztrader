@@ -6,7 +6,7 @@
  * @brief 合规计数与阈值预警（`T/ZQX 0004—2025` §5.2.2 / §5.2.3 / §5.3.1，ADR 0070 决策 2/3/8）。
  *
  * **本类是纯逻辑**：无 I/O、无日志、无线程状态，可在无柜台环境下完整单测。发送方
- * （`AccountSession`）只负责在「报文真的发出去之后」调用 `on_order_sent` / `on_cancel_sent`，
+ * （`OrderManager`）只负责在「报文真的发出去之后」调用 `on_order_sent` / `on_cancel_sent`，
  * 并把返回的告警转成 `NOTIFY_UI` 弹窗（ADR 0070 决策 8：预警走通知通道，不复用风控拒绝帧）。
  *
  * ## 三个口径（ADR 0070 决策 3）
@@ -147,7 +147,7 @@ struct ComplianceOrderKey {
                                                      double price,
                                                      double price_tick);
 
-/// 一条**已发出**报单的输入（`AccountSession::place_order` 在每个 leg 发送成功后调用）。
+/// 一条**已发出**报单的输入（`OrderManager::place_order` 在每个 leg 发送成功后调用）。
 ///
 /// 字段口径 = **该 leg 的报文**（不是父单）：`is_open` 由该 leg 解析后的开平决定
 /// （AUTO 的父单开平保留 AUTO，不能用来分类重复开仓/平仓）。`price_tick` 取自合约表，
@@ -168,11 +168,12 @@ struct ComplianceOrderEvent {
     bool is_open = false;
 };
 
-/// 合规计数器与阈值状态机（**per-account**，由 `AccountSession` 持有）。
+/// 合规计数器与阈值状态机（**per-account**，由 `OrderManager` 持有）。
 ///
 /// 生命周期与线程：只在 td 主线程使用（帧处理 / SPI 事件同一事件循环），无锁；日切时由
-/// `AccountSession::set_trading_day` 调 {@link reset}——**注意「日切」在本仓的真实语义是
-/// 「重登时 `set_trading_day`」**（没有零点定时器）。
+/// `OrderManager::on_trading_day_update`（由组合根 `AccountSession::set_trading_day` 触发）调
+/// {@link reset}——**注意「日切」在本仓的真实语义是「重登时 `set_trading_day`」**（没有零点
+/// 定时器）。
 /// 计数是**会话级**内存状态：进程盘中重启、以及同交易日登出再登录（会话销毁重建）都会
 /// 从 0 起，与「日切清零」合起来构成已知限制（合规统计不跨进程/跨会话连续；`td-data-sync`
 /// 的登录日装载只重建订单/成交基准，不含本计数器）。
@@ -204,7 +205,7 @@ public:
     [[nodiscard]] std::vector<ComplianceAlert> on_cancel_sent(DzOrderId order_id,
                                                               std::int32_t legs_sent);
 
-    /// 登记一个父单的重复撤单判定键（下单首次发送成功后由 `AccountSession` 调用一次）。
+    /// 登记一个父单的重复撤单判定键（下单首次发送成功后由 `OrderManager` 调用一次）。
     ///
     /// 键 = 用户提交的**父单**四元组（合约 + 方向 + 委托数量 + 委托价格）：撤单请求本身
     /// 只带 `order_id`，四元组只能来自原委托。重复撤单 = 对四元组相同的委托再次撤单。

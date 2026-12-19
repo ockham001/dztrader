@@ -806,7 +806,7 @@ TEST_F(TdDataSyncIntegrationTest, StaleSessionWriteConvergesByNextRebuild) {
 // ============================================================================
 
 /// 生产端 (td 写端) 的进程内替身: 真实 ReportFilter + OrderTradeAvgTracker + PersistWriter.
-/// 次序与 AccountSession::on_rtn_trade / refresh_order_avg 一致 (见上方注释).
+/// 次序与 OrderManager::on_rtn_trade / refresh_order_avg 一致 (见上方注释).
 class TdTradeProducer {
 public:
     TdTradeProducer(std::string db_path,
@@ -866,7 +866,7 @@ public:
             return;
         }
         const std::optional<double> avg = tracker_.avg_price(order_id);
-        // 与 AccountSession::refresh_order_avg 同判据: 容差比较, 落库仍写 *avg 全精度值.
+        // 与 OrderManager::refresh_order_avg 同判据: 容差比较, 落库仍写 *avg 全精度值.
         if (!avg.has_value() || avg_price_unchanged(*avg, base->base.avg_price)) {
             return;
         }

@@ -14,24 +14,23 @@
 //   PositionBook，按 #976 / ADR 0089 决策 2）与 `last_error` / `settlement_unconfirmed`
 //   写入时机
 // - 代际管理（断线 / 登出时的 `generation_` 自增与存活令牌失效）
-// - 合约加载期间的回放缓冲（LoadingInstruments 缓冲；#979 OrderManager 将按 ADR 0089 决策 2
-//   接管回放缓冲，本批先随「登录收尾」迁入本组件）
 //
 // 边界（ADR 0089 决策 3 / spec #972）:
-// - 状态机、交易日、`generation_`、`request_id_` 计数器、订单映射/规则快照、与 PositionBook
-//   共享的收尾状态机（`LoginFinalizer`）等跨域共享会话事实由组合根 `AccountSession` 持有，
-//   按引用注入本组件（本组件不拥有所有权）。
+// - 状态机、交易日、`generation_`、`request_id_` 计数器、规则快照、与 PositionBook 共享的
+//   收尾状态机（`LoginFinalizer`）等跨域共享会话事实由组合根 `AccountSession` 持有，按引用
+//   注入本组件（本组件不拥有所有权）；订单映射 / 会话坐标 / 回放缓冲由注入的 `OrderManager`
+//   持有（本组件只调其公开窄接口）。
 // - 查询发送/流控/收口经 `QueryChannel`；持久化经 `PersistCoordinator`；持仓查询与复位经
 //   `PositionBook`；断线/登出清理按既有顺序调用 `FundOperations` / `QueryChannel` /
-//   `PositionBook` / `PersistCoordinator` 的公开复位入口。
-// - 登录收尾 kReplay 阶段的重放与待推委托 flush 属订单域（#979 前仍在组合根）：本组件持有
-//   构造期注入的一次性收尾步骤 `replay_reports`（非每事件路径、非每事件 `std::function`），
+//   `PositionBook` / `OrderManager`（`clear_buffered_reports`）/ `PersistCoordinator` 的公开
+//   复位入口。
+// - 登录收尾 kReplay 阶段的重放与待推委托 flush 属订单域（#979 起归 OrderManager）：本组件
+//   经注入的 `OrderManager&` 直接调用 `replay_buffered_reports` / `flush_pending_order_reports`，
 //   不持有 `AccountSession*` 回指、不访问其它组件私有成员。
 // - 无虚接口、无事件总线、无循环依赖。
 
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -53,6 +52,7 @@
 #include "td/td_fund_operations.h"
 #include "td/td_login_finalize.h"
 #include "td/td_notify_types.h"
+#include "td/td_order_manager.h"
 #include "td/td_persist_coordinator.h"
 #include "td/td_position_book.h"
 #include "td/td_query_channel.h"
@@ -87,9 +87,6 @@ public:
         std::string& broker_id;                   ///< 会话经纪商代码（open 写入，查询/资金共用）
         std::string& password;                    ///< 会话内存登录密码（U 改密成功会回写）
         int32_t& trading_day;                     ///< 会话交易日（DzDate）
-        int64_t& order_ref;                       ///< 发单 OrderRef 递增器（登录响应同步）
-        int32_t& session_front_id;                ///< 登录响应给出的 FrontID
-        int32_t& session_session_id;              ///< 登录响应给出的 SessionID
         int32_t& request_id;                      ///< 会话级 CTP nRequestID 递增计数器
         uint64_t& generation;                     ///< 会话代际（定时器回调失效 / 响应接受判据）
         std::shared_ptr<void>& alive_token;       ///< 存活令牌（logout erase 后回调失效）
@@ -106,10 +103,8 @@ public:
         FundOperations& fund_ops;     ///< 断线/登出复位（reset_state）
         PersistCoordinator& persist;  ///< 合约缓冲 / flush 屏障 / 结算单归档
         QueryChannel& query_channel;  ///< 查询发送 / 流控 / 在途收口
-        PositionBook& position_book;  ///< 持仓查询发起 / 复位
-        /// kReplay 阶段的一次性组合根步骤：重放缓冲回报 + flush 待推委托（订单域，#979 前
-        /// 仍在 AccountSession）。非每事件路径，不持有 AccountSession 对象/不访问其私有成员。
-        std::function<void()> replay_reports;
+        OrderManager& order_manager;  ///< 订单域（kReplay 重放与 flush / 会话坐标同步）
+        PositionBook& position_book;  ///< 持仓查询发起 / 收口（传入只读重放过滤器）
     };
 
     /// `on_rsp_user_login` 的结果：组合根据此编排「交易日切换 + 登录日基准装载」这一段。
@@ -167,7 +162,8 @@ public:
     void on_rsp_qry_instrument(const OnRspQryInstrumentField& f);
     /// 结算单查询响应 (#739)：`Content` 分片累加，`is_last` 时拼接落库并推进登录收尾。
     void on_rsp_qry_settlement_info(const OnRspQrySettlementInfoField& f);
-    /// 持仓查询响应（登录收尾阶段一）：交给 PositionBook 收口，持仓阶段完成时发起资金查询。
+    /// 持仓查询响应（登录收尾阶段一）：交给 PositionBook 收口（传入 OrderManager 的重放
+    /// 过滤器只读视图），持仓阶段完成时发起资金查询。
     void on_rsp_qry_investor_position(const OnRspQryInvestorPositionField& f);
     /// 登录收尾资金查询 `is_last` 收口（组合根在写完资金行之后调用）。
     void on_login_account_query_last();
@@ -193,34 +189,6 @@ public:
     [[nodiscard]] int settlement_confirm_request_id() const noexcept {
         return settlement_confirm_request_id_;
     }
-
-    // === 回放缓冲（LoadingInstruments 期间回报缓冲） ===
-    /// 回报是否应进入登录缓冲（状态为 `LoadingInstruments` 且不在重放中）。
-    [[nodiscard]] bool should_buffer_reports() const noexcept {
-        return state_machine_.state() == TdState::LoadingInstruments && !replaying_;
-    }
-    /// 重放进行中标志（`on_rtn_order` / `on_rtn_trade` 放行缓冲分支与实时流/持仓判定用）。
-    [[nodiscard]] bool replaying() const noexcept { return replaying_; }
-    void buffer_order_rpt(const OnRtnOrderField& f);
-    void buffer_trade_rpt(const OnRtnTradeField& f);
-    /// 开始一次缓冲重放（空缓冲返回 false 且不置标志；否则记日志并置 `replaying_`）。
-    [[nodiscard]] bool begin_report_replay();
-    /// 队首缓冲委托 / 成交；调用方处理后必须 `pop_buffered_*`（与拆分前先处理再弹出的顺序一致）。
-    [[nodiscard]] const OnRtnOrderField& buffered_order_front() const noexcept {
-        return buffered_orders_.front();
-    }
-    [[nodiscard]] const OnRtnTradeField& buffered_trade_front() const noexcept {
-        return buffered_trades_.front();
-    }
-    [[nodiscard]] std::size_t buffered_order_count() const noexcept {
-        return buffered_orders_.size();
-    }
-    [[nodiscard]] std::size_t buffered_trade_count() const noexcept {
-        return buffered_trades_.size();
-    }
-    void pop_buffered_order() noexcept { buffered_orders_.pop_front(); }
-    void pop_buffered_trade() noexcept { buffered_trades_.pop_front(); }
-    void end_report_replay() noexcept { replaying_ = false; }
 
     // === 配置与测试入口（组合根公开入口转发） ===
     /// 合约字典持久化开关（#624 / ADR 0071 决策 5 / 契约 td-config §2.2 的 `sync_instruments`）。
@@ -472,9 +440,6 @@ private:
     std::string& broker_id_;
     std::string& password_;
     int32_t& trading_day_;
-    int64_t& order_ref_;
-    int32_t& session_front_id_;
-    int32_t& session_session_id_;
     int32_t& request_id_;
     uint64_t& generation_;
     std::shared_ptr<void>& alive_token_;
@@ -491,8 +456,8 @@ private:
     FundOperations& fund_ops_;
     PersistCoordinator& persist_;
     QueryChannel& query_channel_;
+    OrderManager& order_manager_;
     PositionBook& position_book_;
-    std::function<void()> replay_reports_;
 
     // === 登录链自有状态（原 AccountSession 字段原样搬移） ===
     std::unique_ptr<TdSpi> spi_;
@@ -502,14 +467,6 @@ private:
     /// 本轮合约装载命中的「未识别交易所」统计（#578）。
     int32_t unknown_exchange_rows_ = 0;
     std::string unknown_exchange_first_;
-    /// 缓冲回报 (LoadingInstruments 期间, 设计 §5.3)
-    std::deque<OnRtnOrderField> buffered_orders_;
-    std::deque<OnRtnTradeField> buffered_trades_;
-    /// 重放进行中标志: 重放时状态仍是 LoadingInstruments, on_rtn_order/trade 的
-    /// 缓冲分支须跳过, 否则重放会把这些回报重新入缓冲 (无限循环). Task 6.
-    bool replaying_ = false;
-    static constexpr size_t kMaxBuffered = 100000;
-
     /// 定时器 id (0 = 无挂起)
     dztrader::core::TimerQueue::TimerId connect_timer_id_ = 0;
     dztrader::core::TimerQueue::TimerId login_timer_id_ = 0;

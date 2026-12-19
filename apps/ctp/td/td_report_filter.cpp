@@ -610,7 +610,7 @@ void ReportFilter::accept_trade(const TradeRecord& rec) {
 void ReportFilter::note_latest_parent(const OrderRecord& row) {
     // 只保留 **seq 最大**的一条（不是柜台时间最新），同 seq 后写覆盖。
     //
-    // 消费方是登录完成后的「最后一条重推」（`AccountSession::repush_last_records`）：它要在
+    // 消费方是登录完成后的「最后一条重推」（`OrderManager::repush_last_records`）：它要在
     // 委托帧与成交帧之间挑 seq 较大的一条推出去，让消费端的 `last_applied` 对齐（契约
     // td-data-sync §2 的 seq 前缀不变量）。因此这里必须保留**最大的 seq**。
     //
