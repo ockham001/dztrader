@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -253,9 +254,6 @@ private:
     /// 取消基准持仓查询单次尝试的超时定时器.
     void cancel_position_query_timeout_timer();
 
-    /// 查询时钟：测试注入经引用生效；空 = 生产 `steady_clock`.
-    [[nodiscard]] QueryPacer::TimePoint query_now() const;
-
     // === 注入依赖（成员名保持与原 AccountSession 字段一致以便逐字搬移函数体） ===
     const std::string& account_id_;
     const int32_t& trading_day_;
@@ -338,14 +336,30 @@ void report_unknown_enum_sink(const UnknownEnumSink& unknown,
 /// 查询发送闸门（ADR 0055 决策 1）：pacer 不允许立即发送时，把 retry 用 TimerQueue
 /// 延后到最早合法时刻（绝对时间，无轮询），返回 true 表示已延后（调用方应 return）。
 /// 回调带代际/存活检查，断线重登后自动失效。
+/// `account_id` 按值进入异步回调；`generation` 指向调用方会话代际成员（须在
+/// `alive_token` 存活期内有效，回调先查弱引用再读代际）。
 bool defer_query_if_pacer_busy(QueryPacer& pacer,
                                QueryPacer::TimePoint now,
                                dztrader::core::TimerQueue& timer_queue,
                                const std::string& account_id,
-                               const uint64_t& generation,
+                               const uint64_t* generation,
                                const std::shared_ptr<void>& alive_token,
                                const std::function<void()>& retry,
                                std::string_view query_name);
+
+/// 推送一条状态机通知（原 `AccountSession::push_notification` 的唯一实现）：
+/// `!notif` 或 notify 为空时早退；notify 抛异常只记日志（prose 由调用点给定）。
+/// 组合根与 PositionBook 的失败/事件通知共用本实现。
+void push_session_notification(const std::optional<TdNotification>& notif,
+                               const std::string& message,
+                               std::string_view prose,
+                               const std::string& account_id,
+                               const TdNotifyFn& notify);
+
+/// 查询时钟：测试注入的 `query_clock` 有效时取它，否则 `steady_clock::now()`
+/// （`AccountSession::query_now` 与 PositionBook 查询路径的单一实现）。
+[[nodiscard]] QueryPacer::TimePoint query_now_from_clock(
+    const std::function<QueryPacer::TimePoint()>& query_clock);
 
 }  // namespace dztrader::ctp
 

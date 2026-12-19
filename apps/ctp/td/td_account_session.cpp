@@ -218,7 +218,7 @@ void AccountSession::set_query_min_interval(std::chrono::milliseconds interval) 
 bool AccountSession::defer_query_if_pacer_busy(const std::function<void()>& retry,
                                                std::string_view query_name) {
     return dztrader::ctp::defer_query_if_pacer_busy(query_pacer_, query_now(), timer_queue_,
-                                                    account_id_, generation_, alive_token_, retry,
+                                                    account_id_, &generation_, alive_token_, retry,
                                                     query_name);
 }
 
@@ -237,7 +237,7 @@ void AccountSession::set_query_clock(QueryClockFn clock) { query_clock_ = std::m
 void AccountSession::request_settlement_confirm_for_test() { req_settlement_confirm(); }
 
 QueryPacer::TimePoint AccountSession::query_now() const {
-    return query_clock_ ? query_clock_() : QueryPacer::Clock::now();
+    return query_now_from_clock(query_clock_);
 }
 
 void AccountSession::advance_login_chain_for_test(
@@ -2353,21 +2353,7 @@ void AccountSession::set_auth_timeout_for_test(std::chrono::seconds timeout) {
 void AccountSession::push_notification(const std::optional<TdNotification>& notif,
                                        const std::string& message,
                                        std::string_view prose) {
-    // 状态机拒绝了这次转移 (此刻不在该出口对应的那一段状态, 已由状态机记 WARN): 此刻弹窗
-    // 对不上界面状态, 不推送 (具体哪一段见各调用点)。
-    if (!notif) {
-        return;
-    }
-    if (!notify_) {
-        return;  // 未注入 (测试 / 无 UI): 状态已转移, 仅少一条通知, 不产生日志噪音
-    }
-    try {
-        notify_(notif->level, message, notif->popup);
-    } catch (const std::exception& e) {
-        SPDLOG_ERROR("{} | account={} error=\"{}\"", prose, account_id_, e.what());
-    } catch (...) {
-        SPDLOG_ERROR("{} | account={} error=unknown_exception", prose, account_id_);
-    }
+    push_session_notification(notif, message, prose, account_id_, notify_);
 }
 
 void AccountSession::notify_order_rejected(const std::string& message, bool popup) {

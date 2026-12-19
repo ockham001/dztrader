@@ -100,7 +100,7 @@ bool defer_query_if_pacer_busy(QueryPacer& pacer,
                                QueryPacer::TimePoint now,
                                dztrader::core::TimerQueue& timer_queue,
                                const std::string& account_id,
-                               const uint64_t& generation,
+                               const uint64_t* generation,
                                const std::shared_ptr<void>& alive_token,
                                const std::function<void()>& retry,
                                std::string_view query_name) {
@@ -121,24 +121,49 @@ bool defer_query_if_pacer_busy(QueryPacer& pacer,
     if (delay <= std::chrono::milliseconds(0)) {
         delay = std::chrono::milliseconds(1);
     }
-    const uint64_t gen = generation;
+    const uint64_t gen = *generation;
     std::weak_ptr<void> weak = alive_token;
-    const std::string* account_id_ptr = &account_id;
-    const uint64_t* generation_ptr = &generation;
     // TimerQueue 进程级共享（一进程多账户）且 tag 唯一：tag 必须包含 account_id，
     // 否则双账户同名查询延后时后调度者会替换前调度者的定时器，前者可能永久卡住。
     // 仍用可替换定时器：同账户同名查询重复进入发送点时重排替换而不是叠加（范围 4）。
     timer_queue.schedule_after_replace(
         "td_qry_defer_" + account_id + "_" + std::string(query_name), delay,
-        [account_id_ptr, generation_ptr, weak, gen, retry, name = std::string(query_name)]() {
+        [account_id, generation, weak, gen, retry, name = std::string(query_name)]() {
             if (weak.expired()) return;
-            if (gen != *generation_ptr) return;
-            SPDLOG_DEBUG("td query send deferred | account={} query={}", *account_id_ptr, name);
+            if (gen != *generation) return;
+            SPDLOG_DEBUG("td query send deferred | account={} query={}", account_id, name);
             retry();
         });
     SPDLOG_DEBUG("td query waiting for flow control gap | account={} query={} delay_ms={}",
                  account_id, query_name, delay.count());
     return true;
+}
+
+void push_session_notification(const std::optional<TdNotification>& notif,
+                               const std::string& message,
+                               std::string_view prose,
+                               const std::string& account_id,
+                               const TdNotifyFn& notify) {
+    // 状态机拒绝了这次转移 (此刻不在该出口对应的那一段状态, 已由状态机记 WARN): 此刻弹窗
+    // 对不上界面状态, 不推送 (具体哪一段见各调用点)。
+    if (!notif) {
+        return;
+    }
+    if (!notify) {
+        return;  // 未注入 (测试 / 无 UI): 状态已转移, 仅少一条通知, 不产生日志噪音
+    }
+    try {
+        notify(notif->level, message, notif->popup);
+    } catch (const std::exception& e) {
+        SPDLOG_ERROR("{} | account={} error=\"{}\"", prose, account_id, e.what());
+    } catch (...) {
+        SPDLOG_ERROR("{} | account={} error=unknown_exception", prose, account_id);
+    }
+}
+
+QueryPacer::TimePoint query_now_from_clock(
+    const std::function<QueryPacer::TimePoint()>& query_clock) {
+    return query_clock ? query_clock() : QueryPacer::Clock::now();
 }
 
 PositionBook::PositionBook(Dependencies deps)
@@ -510,7 +535,8 @@ void PositionBook::req_qry_investor_position() {
 void PositionBook::req_qry_investor_position_once() {
     // ADR 0055: 查询通道闸门（不足最小间隔时延后到合法时刻再发）。
     if (defer_query_if_pacer_busy(
-            query_pacer_, query_now(), timer_queue_, account_id_, generation_, alive_token_,
+            query_pacer_, query_now_from_clock(query_clock_), timer_queue_, account_id_,
+            &generation_, alive_token_,
             [this]() {
                 if (state_machine_.state() == TdState::LoadingInstruments &&
                     finalizer_.phase() == Phase::kQueryPosition) {
@@ -547,7 +573,7 @@ void PositionBook::req_qry_investor_position_once() {
                                          std::format("ReqQryInvestorPosition ret={}", ret));
         return;
     }
-    query_pacer_.note_sent(query_now());
+    query_pacer_.note_sent(query_now_from_clock(query_clock_));
     // 超时兜底: 登录阶段 5 分钟 (kPositionQueryTimeout; 查询只在登录收尾链发起,
     // 不存在 Ready 阶段的查询).
     cancel_position_query_timeout_timer();
@@ -631,24 +657,10 @@ void PositionBook::notify_position_query_failed(TdFailureCode code,
     // #790: 与其余失败出口同形态 —— 状态机转失败态 (写 last_error) 返回通知, 再上浮 UI。
     // 卡片由 last_error 持久展示原因, 本通知只负责第一时间弹出。
     const auto notif = state_machine_.on_position_query_failed(code, reason, error_id);
-    if (!notif) {
-        return;
-    }
-    if (!notify_) {
-        return;  // 未注入 (测试 / 无 UI): 状态已转移, 仅少一条通知, 不产生日志噪音
-    }
     // #808: lockout 判定同 settlement / instruments 出口 (进程级标记按五个失败态观察, #791)。
-    const std::string message =
-        position_query_failed_message(code, reason, td_is_login_lockout_error(error_id));
-    try {
-        notify_(notif->level, message, notif->popup);
-    } catch (const std::exception& e) {
-        SPDLOG_ERROR("td position query failed notify failed | account={} error=\"{}\"",
-                     account_id_, e.what());
-    } catch (...) {
-        SPDLOG_ERROR("td position query failed notify failed | account={} error=unknown_exception",
-                     account_id_);
-    }
+    push_session_notification(
+        notif, position_query_failed_message(code, reason, td_is_login_lockout_error(error_id)),
+        "td position query failed notify failed", account_id_, notify_);
 }
 
 void PositionBook::cancel_position_query_retry_timer() {
@@ -663,10 +675,6 @@ void PositionBook::cancel_position_query_timeout_timer() {
         timer_queue_.cancel(position_query_timeout_timer_id_);
         position_query_timeout_timer_id_ = 0;
     }
-}
-
-QueryPacer::TimePoint PositionBook::query_now() const {
-    return query_clock_ ? query_clock_() : QueryPacer::Clock::now();
 }
 
 void PositionBook::handle_query_error(int ctp_request_id,

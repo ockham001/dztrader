@@ -62,7 +62,6 @@
 #include "td/td_persist_coordinator.h"
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
-#include "td/td_position.h"
 #include "td/td_position_book.h"
 #include "td/td_query_lane.h"
 #include "td/td_query_pacer.h"
@@ -1233,7 +1232,8 @@ private:
     /// 账户级状态变更 seq 计数器 (spec §2.2: 主线程分配, 无需原子).
     /// 跨日累积单调, 同一事件 shm 帧与 DB 行带同一 seq.
     uint64_t seq_counter_ = 0;
-    /// 未知枚举累计计数 (按种类; 见 UnknownEnumCounts). 由 report_unknown_enums 递增.
+    /// 未知枚举累计计数 (按种类; 见 UnknownEnumCounts). 由共享 `report_unknown_enum_sink`
+    /// 递增（AccountSession 回报路径与 PositionBook 持仓查询路径共用同一实现）.
     UnknownEnumCounts unknown_enum_counts_;
     /// 未知枚举「通知」的最小间隔 (5 分钟, 与 docs/components/dztd_ctp.md
     /// 通知分级的持续性异常限频同量级). 间隔内的未知枚举只计数与记日志.
