@@ -16,7 +16,7 @@ namespace dztrader::ctp {
 /// - 是否有查询在途（`note_sent` 置位，`note_done` / `reset` 清除）；
 /// - 上次发送时刻 + 最小间隔（`can_issue` / `next_eligible`）。
 ///
-/// 使用方（`AccountSession`）在每个 `ReqQry*` 发送点前调用 `can_issue(now)`，
+/// 使用方（`QueryChannel`）在每个 `ReqQry*` 发送点前调用 `can_issue(now)`，
 /// 不满足时用 `TimerQueue` 排到 `next_eligible(now)` 再试；发送返回 0 后 `note_sent`，
 /// 响应收口 / 发送失败 / 超时 / 断线时 `note_done` 或 `reset`。
 class QueryPacer {

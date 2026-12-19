@@ -330,7 +330,7 @@ protected:
 
     /// 把会话摆到 Ready 并登记 `IF2506`（CFFEX，tick 可指定）—— `place_order` 完整准入链的
     /// 前置（就绪 / 合约存在 / 风控从合约表取的字段）。注册合约必须先于 Ready：数据行只要求
-    /// `query_gen_` 与 `request_id` 匹配，与状态机状态无关。
+    /// `query_generation_current()` 与 `request_id` 匹配，与状态机状态无关。
     /// 风控是否拦截由 `set_trading_rules` 注入的**快照开关**决定，本夹具默认不注入（= 风控关）。
     void enter_ready_with_instrument(double price_tick = 0.2) {
         session_->on_rsp_qry_instrument(instrument_row("IF2506", "CFFEX", price_tick));
@@ -467,7 +467,8 @@ protected:
         CThostFtdcRspInfoField rsp{};
         rsp.ErrorID = 0;
         f.rsp_info = rsp;
-        // 未登录时会话的 position_query_request_id_ 为 0；不设 0 的响应会被整条丢弃，
+        // 未登录时查询通道的持仓在途号（`QueryChannel::position_request_id()`）为 0；
+        // 不设 0 的响应会被整条丢弃，
         // 断言就退化成恒真。
         f.request_id = 0;
         f.account_id = "acc1";
@@ -2120,7 +2121,8 @@ TEST_F(TdPlaceOrderValidationTest, AutoLegStillFreezesPositionDespiteParentAutoE
 
     // 第 2528 行（重建冻结）本身的会话级用例不放在这里：`apply_position_query` 由
     // `on_rsp_qry_investor_position` 的 is_last 分支驱动，而该响应要先过
-    // `query_gen_ == generation_ && request_id == position_query_request_id_` 两道门。
+    // 查询代际（`query_generation_current()`）与
+    // `request_id == position_request_id()` 两道门。
     // 本用例不在此重走登录链摆出这条链（`enter_ready_for_test` 只改状态机，不打开查询链）。
     // 强行构造会得到一条恒真断言（响应被丢弃、冻结恰好仍是 3）——
     // 正是 `docs/unit-test-standard.md` §1.1 的失效形态。
@@ -2720,7 +2722,7 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     // 1. `rebuild_active_orders` 重建时用的是 `o.leg_effect()`（leg 真实开平）而不是父单语义
     //    ——否则在飞平仓腿在重连后失效、冻结凭空消失；
     // 2. `on_front_disconnected` 清空 `holdings_` 之后，重连链的两道查询门
-    //    （`query_gen_` / `request_id`）真的走通，`apply_position_query` 真的执行了
+    //    （查询代际 / `request_id`）真的走通，`apply_position_query` 真的执行了
     //    ——而不是被门挡掉后留下一条恒真断言。
     //
     // 驱动方式：假 CTP 后端记录查询请求（拿到 request_id），再用同 id 喂响应；否则响应会被
@@ -2746,8 +2748,8 @@ TEST_F(TdPlaceOrderValidationTest, FreezeSurvivesReconnectViaReportFilter) {
     // 合约查询（发 `is_last` 才发起持仓查询）→ 持仓查询（拿本次 request_id）→ 响应。
     //
     // 为什么必须真的走 `req_qry_instrument`：`on_rsp_qry_instrument` 的入口有
-    // `query_gen_ == generation_` 与 `f.request_id == instrument_query_request_id_` 两道门，
-    // 而 `query_gen_` 只在**发起查询时**快照（断线会让 generation_ 前进）。直接喂一条
+    // 查询代际（`query_generation_current()`）与 `f.request_id == instrument_request_id()`
+    // 两道门，而查询代际只在**发起查询时**快照（断线会让 generation_ 前进）。直接喂一条
     // is_last 响应会被整条丢弃，持仓查询永远不会发起 → 下面的断言在「重建没发生」上
     // 退化成恒真（第一版就踩了这个陷阱，`sent_position_query_request_id` 恒为 -1）。
     // ADR 0055 的查询闸门要求「同一时刻至多 1 笔在途 + 任意两笔间隔 >= 最小间隔」。

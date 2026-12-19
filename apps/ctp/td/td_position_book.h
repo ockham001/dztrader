@@ -17,7 +17,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,7 +37,7 @@
 #include "td/td_order_plan.h"
 #include "td/td_persist_coordinator.h"
 #include "td/td_position.h"
-#include "td/td_query_pacer.h"
+#include "td/td_query_channel.h"
 #include "td/td_report_filter.h"
 #include "td/td_state.h"
 
@@ -55,20 +54,16 @@ public:
         const std::unordered_map<std::string, InstrumentBrief>& instruments;
         const ReportFilter& report_filter;         ///< 重放过滤器（活动委托 / 冻结重建源）
         shm::MultiWriter& event_writer;            ///< 持仓帧写出
-        dztrader::core::TimerQueue& timer_queue;   ///< 查询重试 / 超时 / pacer 延后定时器
+        dztrader::core::TimerQueue& timer_queue;   ///< 查询重试 / 超时定时器
         uint64_t& seq_counter;                     ///< 会话级 seq 递增计数器
-        int32_t& request_id;                       ///< 会话级 CTP nRequestID 递增计数器
         const uint64_t& generation;                ///< 会话代际（定时器回调失效检查）
-        uint64_t& query_gen;                       ///< 查询代际（发起时快照、响应侧校验）
         const std::shared_ptr<void>& alive_token;  ///< 存活令牌（定时器弱引用检查）
         CThostFtdcTraderApi*& api;                 ///< 会话当前 API（open/disconnect 会改）
         TdStateMachine& state_machine;             ///< 持仓查询失败出口（on_position_query_failed）
         LoginFinalizer& finalizer;                 ///< 登录收尾状态机（阶段判定 / 持仓完成与失败）
         const TdNotifyFn& notify;     ///< 既有通知缝沿用（td_notify_types.h），空 = 仅日志
         PersistCoordinator& persist;  ///< 持仓单行 upsert / 整组重灌落库
-        QueryPacer& query_pacer;      ///< 查询闸门（在途 1 笔 + 最小发送间隔）
-        /// 测试注入的查询时钟（经引用生效；空 = 生产 `steady_clock`）
-        const std::function<QueryPacer::TimePoint()>& query_clock;
+        QueryChannel& query_channel;  ///< 查询通道（发送闸门 / 在途号 / 查询代际）
         UnknownEnumCounts& unknown_enum_counts;  ///< 未知方向上报计数（共享事实）
         int64_t& unknown_enum_last_report_s;     ///< 未知枚举限频窗口（共享事实）
         int64_t unknown_enum_report_interval_s;  ///< 未知枚举通知最小间隔（秒）
@@ -170,7 +165,7 @@ public:
     /// 持仓基准是否就绪（首个成功查询应用后置位; 断线/重登清空）.
     bool baseline_ready() const noexcept { return position_baseline_ready_; }
     /// 当前持仓查询的 CTP request_id（0 = 无在途）.
-    int query_request_id() const noexcept { return position_query_request_id_; }
+    int query_request_id() const noexcept { return query_channel_.position_request_id(); }
     /// 测试夹具：同时置/清持仓查询成功与基准就绪标志（原 enter_ready_for_test 两行）.
     void set_ready_for_test(bool position_ok);
     /// 登录/重连/日切进入持仓查询前复位（原 on_rsp_qry_instrument is_last 的 position 复位）.
@@ -262,17 +257,14 @@ private:
     shm::MultiWriter& event_writer_;
     dztrader::core::TimerQueue& timer_queue_;
     uint64_t& seq_counter_;
-    int32_t& request_id_;
     const uint64_t& generation_;
-    uint64_t& query_gen_;
     const std::shared_ptr<void>& alive_token_;
     CThostFtdcTraderApi*& api_;
     TdStateMachine& state_machine_;
     LoginFinalizer& finalizer_;
     const TdNotifyFn& notify_;
     PersistCoordinator& persist_;
-    QueryPacer& query_pacer_;
-    const std::function<QueryPacer::TimePoint()>& query_clock_;
+    QueryChannel& query_channel_;
     UnknownEnumCounts& unknown_enum_counts_;
     int64_t& unknown_enum_last_report_s_;
     int64_t unknown_enum_report_interval_s_;
@@ -289,8 +281,6 @@ private:
     bool position_query_in_flight_ = false;
     /// 每请求 token: 超时定时器只对其对应的查询生效 (防误清新查询的 in_flight).
     uint64_t position_query_token_ = 0;
-    /// 当前持仓查询的 CTP request_id: 迟到响应 (超时后被下一轮取代) 据此丢弃.
-    int position_query_request_id_ = 0;
     /// 本轮持仓查询明细组 (is_last 时由累加器物化, 供 PositionRebuild 重灌, spec §3.2).
     std::vector<DzPositionInfo> position_query_group_;
     /// 本轮是否已 enqueue PositionRebuild (幂等防御: 迟到的重复 is_last 不得用已消费的
@@ -333,20 +323,6 @@ void report_unknown_enum_sink(const UnknownEnumSink& unknown,
                               const TdNotifyFn& notify,
                               int64_t interval_s);
 
-/// 查询发送闸门（ADR 0055 决策 1）：pacer 不允许立即发送时，把 retry 用 TimerQueue
-/// 延后到最早合法时刻（绝对时间，无轮询），返回 true 表示已延后（调用方应 return）。
-/// 回调带代际/存活检查，断线重登后自动失效。
-/// `account_id` 按值进入异步回调；`generation` 指向调用方会话代际成员（须在
-/// `alive_token` 存活期内有效，回调先查弱引用再读代际）。
-bool defer_query_if_pacer_busy(QueryPacer& pacer,
-                               QueryPacer::TimePoint now,
-                               dztrader::core::TimerQueue& timer_queue,
-                               const std::string& account_id,
-                               const uint64_t* generation,
-                               const std::shared_ptr<void>& alive_token,
-                               const std::function<void()>& retry,
-                               std::string_view query_name);
-
 /// 推送一条状态机通知（原 `AccountSession::push_notification` 的唯一实现）：
 /// `!notif` 或 notify 为空时早退；notify 抛异常只记日志（prose 由调用点给定）。
 /// 组合根与 PositionBook 的失败/事件通知共用本实现。
@@ -355,11 +331,6 @@ void push_session_notification(const std::optional<TdNotification>& notif,
                                std::string_view prose,
                                const std::string& account_id,
                                const TdNotifyFn& notify);
-
-/// 查询时钟：测试注入的 `query_clock` 有效时取它，否则 `steady_clock::now()`
-/// （`AccountSession::query_now` 与 PositionBook 查询路径的单一实现）。
-[[nodiscard]] QueryPacer::TimePoint query_now_from_clock(
-    const std::function<QueryPacer::TimePoint()>& query_clock);
 
 }  // namespace dztrader::ctp
 
