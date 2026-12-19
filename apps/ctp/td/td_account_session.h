@@ -10,6 +10,9 @@
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
 // - 资金操作（改密 / 出入金 / 银行余额 / 银行发起与冲正回调）已拆入 FundOperations
 //   （#974 / ADR 0089 决策 1/2/3）；本类保留公开入口与 CTP 回调适配器作组合根转发。
+// - 持久化编排（双写入者路由 / 登录 flush 屏障 / 合约装载批量缓冲 / 登录日装载读取）已拆入
+//   PersistCoordinator（#975 / ADR 0089 决策 1/2/3）；本类保留公开入口与组合根转发，
+//   登录日装载的业务基准（重放过滤 / 订单映射 / 成交均价 / seq）仍由本类应用。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
@@ -40,7 +43,6 @@
 #include <SQLiteCpp/Database.h>
 
 #include <dztrader/core/timer_queue.h>
-#include <dztrader/marketstore/instruments.h>  // InstrumentRecord（合约持久化缓冲）
 #include <dztrader/platform/td_account_ops.h>  // DzTransferReq (#932)
 #include <dztrader/shm/order_id_meta.h>
 #include <dztrader/shm/writer.h>
@@ -54,6 +56,7 @@
 #include "td/td_fund_operations.h"
 #include "td/td_login_finalize.h"
 #include "td/td_notify_types.h"
+#include "td/td_persist_coordinator.h"
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
 #include "td/td_position.h"
@@ -523,26 +526,16 @@ public:
     /// `tick()` 立即触发，验证的是真回调而不是「定时器排上了」。
     void set_settlement_query_timeout_for_test(std::chrono::seconds timeout);
 
-    /// 待写缓冲的**内存上限**（#624 / ADR 0071 决策 5）：10 万行，约 20MB。
-    ///
-    /// 达到上限时 `on_rsp_qry_instrument` 当场把已攒的行作为一个事务入队并清空缓冲，再继续
-    /// 攒下一批——**不是**无限增长。正常路径（国内最多约 3 万行）永不触发；设置它的理由是
-    /// 「异常大的响应不能把内存吃光」，触发时说明柜台返回量远超预期，值得一条 WARN。
-    ///
-    /// **公开**是因为它是生产默认值的**单一来源**：成员 `instrument_persist_batch_max_` 的
-    /// NSDMI 直接引用它，避免「常量 10 万 / 成员初值 8 万」这类两处定义漂移。用例不直接
-    /// 喂满这个量级（10 万次完整回调太慢），而是经
-    /// {@link set_instrument_persist_batch_max_for_test} 缩小上限来覆盖多轮 flush。
-    static constexpr size_t kInstrumentPersistBatchMax = 100000;
-
     /// 测试夹具专用：把待写缓冲上限缩到指定行数（#624）。
     ///
     /// 存在的唯一理由：默认上限是 10 万行，喂满一轮要走 10 万次完整的回调（`std::format`
     /// + 规则解析 + map 插入），单个用例数秒——而它要证明的只是「到上限就 flush」这个
     /// 分支判据。缩小上限让多轮 flush 也能廉价覆盖（`docs/unit-test-standard.md` §4.1：
     /// 用例耗时须与价值匹配；与 `set_instruments_load_timeout_for_test` 同一手法）。
+    /// 上限的状态与生产默认值归 `PersistCoordinator`（单一来源
+    /// `PersistCoordinator::kInstrumentPersistBatchMax`），本入口只做组合根转发。
     void set_instrument_persist_batch_max_for_test(size_t max) noexcept {
-        instrument_persist_batch_max_ = max;
+        persist_.set_instrument_persist_batch_max(max);
     }
 
     /// 测试夹具专用：当前待写合约缓冲的行数（#624）。
@@ -551,7 +544,7 @@ public:
     /// 只在「一次事务还是 N 次」）。本出口让用例能断言「数据行到达后缓冲在长、is_last 时
     /// 被一次性清空」，从而在不依赖墙钟时间的前提下钉住攒批行为。消费方接入后可回收。
     size_t instrument_persist_buffer_size_for_test() const noexcept {
-        return instrument_persist_buffer_.size();
+        return persist_.instrument_persist_buffer_size();
     }
 
     /// 测试夹具专用：读合约表的紧凑视图（#578）。
@@ -727,7 +720,7 @@ public:
     /// 注入独立只读连接提供器 (TdApi 注入, 供登录日装载用; 可空).
     /// 返回 nullptr 表示库不可用, 登录日装载失败按登录失败路径处理 (ADR 0045).
     void set_read_db_provider(std::function<SQLite::Database*()> provider) {
-        read_db_provider_ = std::move(provider);
+        persist_.set_read_db_provider(std::move(provider));
     }
 
     /// 释放 td 事件 (主线程 drain 队列时调用, type >= 100 走 td_delete_event_data).
@@ -1063,9 +1056,6 @@ private:
     /// 冷路径：父单级映射回滚（`strategy_id` 与父单开平语义的父单级登记）。
     void rollback_parent_mappings(DzOrderId order_id);
 
-    /// 持久化 OrderRecord (enqueue 到 PersistWriter, 含 CTP 扩展字段).
-    void persist_order(const OrderRecord& r);
-
     /// 上报一条回报里的未知枚举: 每个种类计一次数 + ERROR 日志 + notify_ui (popup=false)
     /// (issue #367 上报口径). 只计数与通知, **不触发任何查询** (ADR 0049: 持仓无周期查询,
     /// 未知枚举由运维可观测性承接, 不由"重查纠正"承接).
@@ -1073,9 +1063,6 @@ private:
     /// 逐条通知会刷爆前端通知环; 间隔内只计数与记日志.
     /// 只记日志不猜值; 调用方已把对应字段落成 UNKNOWN.
     void report_unknown_enums(const UnknownEnumSink& unknown);
-
-    /// 持久化 TradeRecord.
-    void persist_trade(const TradeRecord& r);
 
     /// 确保 holdings_ 中存在该合约的 PositionHolding (缺则创建).
     /// exchange_hint 为空时回退查 instrument_exchange_map_.
@@ -1162,7 +1149,8 @@ private:
 
     /// 登录日装载 (契约 td-data-sync §3 / ADR 0045 决策 5): 只装当前交易日的订单/成交,
     /// 初始化 seq 计数器（取 DB / 分配器 / 当前内存值三者最大，不回退）与重放过滤器基准.
-    /// 失败按登录失败路径处理 (返回 false).
+    /// 失败按登录失败路径处理 (返回 false). 只读连接读取由 `PersistCoordinator` 提供，
+    /// 本函数只应用业务基准（重放过滤 / 订单映射 / 成交均价 / seq），不把领域语义塞进持久化组件.
     bool load_trading_day_baseline();
 
     /// 成交后刷新委托记录（契约 §3：每笔成交且均价变化 → 新 seq + 推帧 + 落库，不依赖柜台顺序）。
@@ -1213,11 +1201,6 @@ private:
 
     /// 尝试推进登录收尾状态机并执行对应阶段动作; 未达前置时停留.
     void drive_finalizer();
-
-    /// 登录 flush 屏障的「两个写入者」等待（#643 / ADR 0073 决策 6）：先各自入队哨兵，
-    /// 再并行等待两者排空（总超时 timeout，不因串行翻倍）。返回 true = 两个库的此前任务
-    /// 都已提交。
-    [[nodiscard]] bool wait_persist_flush_both(std::chrono::milliseconds timeout);
 
     /// 资金行写入来源（只影响日志，不影响写入语义）。
     enum class TradingAccountWriteSource { kLogin, kRuntime };
@@ -1275,22 +1258,6 @@ private:
     /// 而「is_last 清零」漏一处会让计数跨登录累积、ERROR 日志报错数字。
     void reset_unknown_exchange_stats() noexcept;
 
-    /// 把待写合约缓冲**一次性**入队并清空（#624 / ADR 0071 决策 5）。
-    ///
-    /// 三个调用点共用（缓冲满 / `is_last` 收口 / 失败路径收口）：手写多遍必然漂移，而漏掉
-    /// 失败路径那处会让「柜台中途报错时已攒的有效数据行」静默丢失。
-    ///
-    /// 缓冲为空时 no-op（不产生空事务、不刷日志）。`sync_instruments_ == false` 时缓冲本就
-    /// 恒空，因此两个开关不会打架——判据只用「缓冲是否为空」，不再重复判开关（两处判据
-    /// 迟早分叉）。
-    void flush_instrument_persist_buffer();
-
-    /// 清空待写合约缓冲（#624 / ADR 0071 决策 5）。
-    ///
-    /// `generation_` 变化（断连重连）时调用：上一轮的合约行属于**旧会话**，重连后会重新
-    /// 全量查询，把陈旧数据落库只会污染 `updated_at` 并可能与新数据交错。
-    void clear_instrument_persist_buffer() noexcept { instrument_persist_buffer_.clear(); }
-
     // === 成员 ===
     std::string account_id_;
     /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置）。只供 `display_name()` 读取，
@@ -1298,7 +1265,6 @@ private:
     std::string account_display_name_;
     shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
-    PersistWriters persist_writers_;
     MpmcQueuePtr event_queue_;
     dztrader::core::TimerQueue& timer_queue_;
     /// 账户状态通知回调 (可空; 会话内直调状态机的路径经它推送 2018, 契约 account-status)
@@ -1357,19 +1323,6 @@ private:
     /// `market.db` 的 `instruments` 表（#643 起行情库）；false = 只填内存合约表（下单要用）。
     /// 默认 false —— 与契约 td-config §2.2 的字段默认值一致（多账户时避免同一行被写 N 遍）。
     bool sync_instruments_ = false;
-    /// **本轮合约装载的待写缓冲**（#624 / ADR 0071 决策 5）。
-    ///
-    /// 只有 `sync_instruments_ == true` 时才往里攒。数据行到达时只做内存 map 填充 + 攒这条
-    /// 缓冲，`is_last` 时**一次性**入队整批（`Kind::InstrumentBatch`）——替代此前逐行
-    /// `enqueue`。这是「107s → 0.4s」的全部来源：逐行入队时消费者比生产者快，批次永远只有
-    /// 约 10 行，`synchronous=FULL` 下每批一次 fsync（29811 行 ≈ 2981 次 fsync ≈ 107s）；
-    /// 攒成一批后同一份数据只提交一次事务、一次 fsync。
-    ///
-    /// **上限**见 {@link kInstrumentPersistBatchMax}：超限就分批 flush，正常路径（国内最多
-    /// 3 万行）永不触发。
-    std::vector<marketstore::InstrumentRecord> instrument_persist_buffer_;
-    /// 待写缓冲上限（生产恒为 {@link kInstrumentPersistBatchMax}；测试夹具可缩小）。
-    size_t instrument_persist_batch_max_ = kInstrumentPersistBatchMax;
 
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
@@ -1455,8 +1408,6 @@ private:
     bool position_query_ok_ = false;
     /// 基准查询已重试次数 (登录/重连链起点清零; 预算见 kPositionQueryMaxRetries).
     int position_query_retries_ = 0;
-    /// 独立只读连接提供器 (TdApi 注入; 登录日装载用, 可空则装载失败).
-    std::function<SQLite::Database*()> read_db_provider_;
     /// 无会话拒单 seq 分配器 (可空; 登录日装载据此抬高 seq 计数器).
     AccountSeqAllocator* seq_allocator_ = nullptr;
 
@@ -1599,6 +1550,9 @@ private:
     /// 资金操作组件（#974 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用/指针；
     /// 声明在全部被注入成员之后，保证初始化顺序满足依赖。
     FundOperations fund_ops_;
+    /// 持久化编排组件（#975 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与两个外部
+    /// 写入者引用（所有权不变）；同样声明在全部被注入成员之后，保证初始化/析构顺序。
+    PersistCoordinator persist_;
 };
 
 }  // namespace dztrader::ctp

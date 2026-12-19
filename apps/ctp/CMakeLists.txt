@@ -194,6 +194,7 @@ set(DZTD_CTP_SOURCES
     td/td_account_session_pure.cpp
     td/td_account_session.cpp
     td/td_fund_operations.cpp
+    td/td_persist_coordinator.cpp
     td/td_spi.cpp
     td/td_report_filter.cpp
     td/td_day_load.cpp
@@ -469,7 +470,7 @@ foreach(testfile ${TD_CTP_TESTS})
        testname STREQUAL "td_bank_balance_test")
         target_sources(dztd_ctp_${testname} PRIVATE
             td/td_account_session.cpp td/td_account_session_pure.cpp td/td_spi.cpp
-            td/td_fund_operations.cpp
+            td/td_fund_operations.cpp td/td_persist_coordinator.cpp
             td/td_ctp_mapping.cpp td/td_order_plan.cpp
             td/td_risk_gate.cpp td/td_compliance_stats.cpp
             td/td_position.cpp td/td_persist_writer.cpp td/td_persist_rows.cpp
@@ -487,7 +488,7 @@ foreach(testfile ${TD_CTP_TESTS})
             td/td_persist_writer.cpp td/td_persist_rows.cpp td/td_position.cpp
             td/td_ctp_mapping.cpp td/td_order_plan.cpp td/td_config_commit.cpp
             td/td_risk_gate.cpp td/td_account_session_pure.cpp td/td_account_session.cpp
-            td/td_fund_operations.cpp
+            td/td_fund_operations.cpp td/td_persist_coordinator.cpp
             td/td_spi.cpp td/td_report_filter.cpp td/td_day_load.cpp
             td/td_login_finalize.cpp td/td_query_pacer.cpp td/td_query_lane.cpp)
     endif()
