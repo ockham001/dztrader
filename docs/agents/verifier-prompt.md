@@ -242,7 +242,7 @@ git diff --stat <base>...<HEAD>; echo '===='; git diff <base>...<HEAD>; echo '==
 工具路由（本仓读取约定对子代理同样生效）：
 - 文件内容用 `read` 工具（大文件用 offset/limit 分段）；**搜字面串用一条 `git grep -n '<pattern>'` 扫全仓**（不要 grep -rn 全仓——会扫到 build/ 与 .cache/，#253 实测单次 131.8s）；
 - **契约与 >200 行的 `docs/` 文档用 `python3 scripts/contract_slice.py <stem> §N`**（`--outline` 先看节号）；**禁止 `sed -n '<行号>p'` / `head` / `tail` 按行号读契约或 >200 行 docs**——行号每次改动即失效，盘点结论会因为一个过期的行号整条作废；
-- **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**字节数、量级与逐节明细只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
+- **整份 read 长文档同样是错的**：`ticket-closeout.md` 与**本文件**都 >200 行、都有编号节，整读远贵于按节取。**整读 / 按节字数的现取口径只在 [orchestration.md](orchestration.md) §3 开工前置第 1 条维护**（含复现命令），此处不抄第二份；引字节数前先按那里当场重量，不要引二手值；
 - 只读白名单：`git` / `gh` / `ls` / `python3 scripts/...`；**不要**跑构建、测试、preflight（门禁由派发你的 agent 跑）。
 
 硬纪律：
