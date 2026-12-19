@@ -31,7 +31,7 @@ struct OrderTypeTriplet {
 };
 
 /// 下单时构建 CTP InputOrderField 所需的上下文.
-/// AccountSession 维护 order_ref 递增序列, 转换时通过此结构传入.
+/// OrderManager 维护 order_ref 递增序列, 转换时通过此结构传入.
 struct OrderBuildContext {
     std::string account_id;   ///< 账户 ID（柜台的 InvestorID 与 UserID 同值，ADR 0056）
     int64_t order_ref = 0;    ///< CTP OrderRef (12 位数字字符串)
@@ -170,8 +170,8 @@ std::optional<CThostFtdcInputOrderField> to_input_order_field(
 
 /// CTP OrderField -> OrderRecord (含 DzOrderReport base + CTP 扩展字段).
 /// trading_day 为 DzDate (距纪元天数), 由 AccountSession 传入.
-/// order_id 留 0, 由 AccountSession 查 OrderRefMap 后填到 base.order_id.
-/// volume_canceled 留 0 (CThostFtdcOrderField 无此字段), AccountSession 在
+/// order_id 留 0, 由 OrderManager 查 OrderRefMap 后填到 base.order_id.
+/// volume_canceled 留 0 (CThostFtdcOrderField 无此字段), OrderManager 在
 /// on_rtn_order 中根据 OrderStatus 推导: CANCELLED 状态时 = volume - volume_traded.
 /// 未知的方向/开平/价格类型/状态一律落成对应的 UNKNOWN 枚举, 原始字符登记到 `unknown`.
 OrderRecord to_order_record(const CThostFtdcOrderField& o,

@@ -314,17 +314,41 @@ private:
         return state_machine_.state() == TdState::Ready;
     }
 
-    /// 推送一条跨日登出状态机通知（`request_cross_day_logout` 唯一使用）。
-    /// `!notif`（状态机拒绝转移）或 `notify_` 为空时早退；`notify_` 抛异常只记日志。
+    /// 推送一条跨日登出状态机通知（`request_cross_day_logout` 唯一使用；登录链失败出口的
+    /// 推送实现已随登录链迁入 `LoginFlow::push_notification`）。
+    ///
+    /// `!notif`（状态机拒绝转移）或 `notify_` 为空时早退；`notify_` 抛异常只记日志，由共享
+    /// 实现 `push_session_notification` 兜底。异常不逃逸（通知是辅助通道）。
+    ///
+    /// **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
+    ///   prose 大小写与句号) 对第三实参生效; 提取口径是「实参表内首个字符串字面量」, 因此
+    ///   前两个实参须保持变量/表达式形态 (message 由 `*_failed_message` 构造), 不要在实参里
+    ///   直接写字面量。prose 与调用起始跨行也被覆盖。
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);
 
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
+    ///
+    /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
+    /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
+    /// `popup = true`：验收要求「对接警示」可截图（常驻 toast），非 toast 的通知只有消息
+    /// 中心可见——ADR 0070 / TZQX-0004 的验收形态依赖它，属 ADR 0080 白名单之外的既有强制项。
     /// 异常不逃逸（通知是辅助通道；与 `notify_order_rejected` 同口径）。
     void emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts);
 
     /// 柜台拒单统一出口（契约 notify-ui / ADR 0060 决策 1 白名单）：级别 WARN。
+    ///
+    /// 覆盖四条路径：`OnRspOrderInsert`（同步拒单）、`OnErrRtnOrderInsert`（交易所拒单）、
+    /// `OnRspOrderAction` / `OnErrRtnOrderAction`（撤单被拒）。此前这些路径**只写日志**，
+    /// 拒单原因（如「CTP:平今仓位不足」）到不了 UI——用户看不到策略为什么没成交。
+    ///
+    /// 是否出常驻 toast 由 {@link is_insufficient_funds_reject} 判据在调用点决定
+    /// （ADR 0080 决策 3 的 toast 白名单）：柜台「资金不足」类拒单需要操作员第一时间补资金，
+    /// 传 `popup = true`；其余拒单（策略试探、跨期套利的高频同类拒单）只进消息中心
+    /// （`popup = false`），常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），
+    /// 本函数不限频。异常不逃逸（通知是辅助通道）。
+    ///
     /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
     /// @param popup 是否出常驻 toast（false = 只进消息中心）
     void notify_order_rejected(const std::string& message, bool popup);

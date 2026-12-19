@@ -22,7 +22,8 @@
 //   持有（本组件只调其公开窄接口）。
 // - 查询发送/流控/收口经 `QueryChannel`；持久化经 `PersistCoordinator`；持仓查询与复位经
 //   `PositionBook`；断线/登出清理按既有顺序调用 `FundOperations` / `QueryChannel` /
-//   `PositionBook` / `PersistCoordinator` 的公开复位入口。
+//   `PositionBook` / `OrderManager`（`clear_buffered_reports`）/ `PersistCoordinator` 的公开
+//   复位入口。
 // - 登录收尾 kReplay 阶段的重放与待推委托 flush 属订单域（#979 起归 OrderManager）：本组件
 //   经注入的 `OrderManager&` 直接调用 `replay_buffered_reports` / `flush_pending_order_reports`，
 //   不持有 `AccountSession*` 回指、不访问其它组件私有成员。

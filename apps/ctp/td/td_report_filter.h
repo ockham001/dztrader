@@ -155,7 +155,7 @@ public:
     ///
     /// 生产路径先以 `seq=0` 占位调用 {@link accept_leg_report}（此时真实帧序号尚未分配；
     /// `update_parent_avg` 的即时路径直接传真实 seq、无需回写），真实 seq 由
-    /// `AccountSession::flush_pending_order_reports` 取号后通过本方法回写对应父单行并刷新
+    /// `OrderManager::flush_pending_order_reports` 取号后通过本方法回写对应父单行并刷新
     /// 最新帧，保证 `find_order(order_id)->base.seq` 与 `find_latest_order()->seq` 都是真实
     /// seq（登录末尾重推不拿 seq=0 的无效帧）。
     /// `order_id` 不在基准时 no-op；更低 seq 受单调规则保护，不会把最新帧拉回。

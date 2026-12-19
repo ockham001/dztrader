@@ -1332,7 +1332,8 @@ void OrderManager::queue_order_report(const OrderRecord& record) {
     // 合并键 = 父单 order_id（ADR 0067 决策 8）。同键折叠为一条：帧语义是「该父单当前态」，
     // 不是事件流，所以整行覆盖为最新。
     //
-    // **不在这里取 seq、也不落库**：两者都留到 flush（见头文件里那段为什么必须如此的说明）。
+    // **不在这里取 seq、也不落库**：两者都留到 flush（见公开入口
+    // `AccountSession::queue_order_report` 的说明）。
     if (PendingOrderReport* existing = find_pending_order_report(record.base.order_id);
         existing != nullptr) {
         existing->record = record;

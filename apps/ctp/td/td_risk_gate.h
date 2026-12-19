@@ -15,7 +15,7 @@
  * `[[likely]]` 分支返回——所有拦截规则一条分支跳过。
  *
  * **检查项 = 合规文档点名的三条**（§5.4.1）：
- * 1. 合约代码存在性——在 `AccountSession::place_order` 里（合约表未命中即拒），**不受本开关
+ * 1. 合约代码存在性——在 `OrderManager::place_order` 里（合约表未命中即拒），**不受本开关
  *    控制**：它是「不能发错单」的正确性防线，不是风控（ADR 0070 决策 9）。
  * 2. 价格是 `price_tick` 整数倍（规则名 `price_tick`；浮点容差判在价格空间，#577）。
  * 3. 单笔手数不超过上限（规则名 `max_order_volume`）：配置层 `max_order_volume` 与合约层
@@ -32,7 +32,7 @@
  * **只拦最大手数，不拦最小手数**：四个下单量字段存进合约表供策略查询，但最小手数是交易所
  * 会自己校验的合法委托约束，不是合规文档要求的指令检查项；本地拦它只会制造一类新的误拒。
  *
- * 消费方：`AccountSession::place_order`——它从**已查表的两处**（`InstrumentBrief` +
+ * 消费方：`OrderManager::place_order`——它从**已查表的两处**（`InstrumentBrief` +
  * `ResolvedRules`）填 {@link RiskContext}，本层不再查表。
  */
 

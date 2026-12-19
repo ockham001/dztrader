@@ -279,7 +279,7 @@ public:
     /// ReqUserLogin 发送时调用。Connected/Authenticated -> LoggingIn。
     std::optional<TdNotification> on_req_login();
 
-    /// 登录成功时调用, 同步 order_ref_ (由 AccountSession 处理, 状态机只更新状态)。
+    /// 登录成功时调用, 同步 order_ref_ (由 OrderManager 处理, 状态机只更新状态)。
     std::optional<TdNotification> on_login_success(const std::string& sys_version,
                                                    const std::string& date,
                                                    const std::string& login_time);

@@ -1,30 +1,20 @@
 #include "td/td_account_session.h"
 
-#include <algorithm>
 #include <chrono>
-#include <format>
 #include <optional>
 #include <utility>
 
-#include <magic_enum/magic_enum.hpp>
-#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <dztrader/core/core_data_type.h>
 #include <dztrader/core/encoding.h>
-#include <dztrader/core/string_util.h>
 #include <dztrader/data_type.h>
-#include <dztrader/date_time/date.h>
 #include <dztrader/marketstore/instruments.h>
-#include <dztrader/order_status.h>
 #include <dztrader/platform/frame_codec.h>
-#include <dztrader/platform/risk_reject.h>
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/struct.h>
 
-#include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
-#include "td/td_position.h"
 #include "td/td_query_lane.h"
 
 namespace dztrader::ctp {

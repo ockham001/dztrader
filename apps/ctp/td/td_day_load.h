@@ -123,7 +123,7 @@ void rebuild_order_mappings(OrderRefMap& map, const std::vector<OrderRecord>& or
 /// 无会话账户的账户级 seq 分配器（#13）：主循环线程独占，按账户从 DB MAX(seq) 播种。
 /// 已分配值只增不减（不因 DB 未提交回退），且每次分配取 max(已分配值, DB MAX(seq))：
 /// 同账户会话推进过的已提交 seq 会被吸收，避免会话断线后拒单撞号。
-/// 供 AccountSession 登录日装载时抬高 seq 计数器起点。
+/// 供 OrderManager::load_trading_day_baseline 登录日装载时抬高 seq 计数器起点。
 class AccountSeqAllocator {
 public:
     /// 只读连接提供器（返回 nullptr = 库不可用 → 播种失败，从 1 开始并记 WARN）。
