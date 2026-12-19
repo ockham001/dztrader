@@ -10,8 +10,9 @@
 //   （replay → flush → Ready）
 // - 登录链全部定时器（连接 / 认证 / 登录 / 结算确认 / 合约加载 / 资金查询 / 结算单查询看门狗、
 //   `-3` 流控重试 1.5s 定时器与 pacer 延后重发回调）
-// - 五段失败出口（认证 / 登录 / 结算确认 / 合约加载 / 持仓基准查询的重发与通知）与
-//   `last_error` / `settlement_unconfirmed` 写入时机
+// - 四段失败出口（认证 / 登录 / 结算确认 / 合约加载；持仓基准查询的重试与失败出口留在
+//   PositionBook，按 #976 / ADR 0089 决策 2）与 `last_error` / `settlement_unconfirmed`
+//   写入时机
 // - 代际管理（断线 / 登出时的 `generation_` 自增与存活令牌失效）
 // - 合约加载期间的回放缓冲（LoadingInstruments 缓冲；#979 OrderManager 将按 ADR 0089 决策 2
 //   接管回放缓冲，本批先随「登录收尾」迁入本组件）
@@ -231,67 +232,43 @@ public:
     /// 本轮合约装载统计到的「未识别交易所」行数（#578）。
     [[nodiscard]] int32_t unknown_exchange_rows() const noexcept { return unknown_exchange_rows_; }
 
-    /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（会话须先在 `LoggedIn`）。
-    /// 用它才能在真会话上验「看门狗被排定」与「发送被拒时停在失败态 + 弹窗」；
-    /// 发送请求由假 CTP 库记录在 `FakeCtpBackend::settlement_confirm_requests`。
+    // 测试夹具入口：契约与语义见 `AccountSession` 同名公开入口（组合根转发到本组件实现）。
+    /// 驱动生产结算确认发送（组合根 `request_settlement_confirm_for_test` 的落点）。
     void request_settlement_confirm_for_test();
-    /// 测试夹具专用：从 Idle 重放生产登录链的状态迁移，停在 target（生产由 CTP 回调驱动）。
-    /// 覆盖登录链各段（`Connected` / `Authenticating` / `Authenticated` / 认证后各段直到
-    /// `Ready`）的用例用它把会话摆到失败发生前一步；迁移失败当场抛，防止夹具与生产链漂移。
-    /// @note 停在 `Authenticating` 时 10 秒超时定时器**未**武装（武装在 `req_authenticate()`
-    ///   里）；需要验证超时收口的用例应从 `Connected` 走 `request_authenticate_for_test()`。
+    /// 从 Idle 逐条重放生产登录链的状态迁移，停在 target（夹具失败当场抛）。
     void advance_login_chain_for_test(TdState target);
-    /// 测试夹具专用：立即触发结算单确认看门狗的超时收口（生产由 TimerQueue 触发）。
+    /// 立即触发结算单确认看门狗超时收口。
     void expire_settlement_confirm_timeout_for_test();
-    /// 测试夹具专用：缩短结算单确认看门狗时长（默认 `kSettlementConfirmTimeout`）。
-    ///
-    /// 用途是让「真 TimerQueue 回调」可测：用 `std::chrono::milliseconds(0)` 武装后
-    /// `timer_queue_.tick()` 即触发——否则只能验证「定时器排上了」，而排上的回调是空壳
-    /// 也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
+    /// 缩短结算单确认看门狗时长（默认 `kSettlementConfirmTimeout`）。
     void set_settlement_confirm_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_authenticate()`（会话须已在 `Connected`）。
-    /// 与 `request_settlement_confirm_for_test` 配套：它才会**武装认证超时定时器**。
+    /// 驱动生产认证请求发送（`req_authenticate()`，武装认证超时定时器）。
     void request_authenticate_for_test();
-    /// 测试夹具专用：立即触发认证超时的收口（生产由 TimerQueue 回调）。
-    /// 与 `expire_settlement_confirm_timeout_for_test` 同用途：走同一收口逻辑，不 sleep。
+    /// 立即触发认证超时收口。
     void expire_auth_timeout_for_test();
-    /// 测试夹具专用：缩短认证超时时长（默认 10s）。
-    /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测——
-    /// 用 `0` 武装后 `timer_queue_.tick()` 即触发，否则只能验证「定时器排上了」，而排上的
-    /// lambda 是空壳也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
+    /// 缩短认证超时时长（默认 10s）。
     void set_auth_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_login()`（会话须已在 `Connected` / `Authenticated`）。
-    /// 它才会**武装登录超时定时器**。
+    /// 驱动生产登录请求发送（`req_login()`，武装登录超时定时器）。
     void request_login_for_test();
-    /// 测试夹具专用：立即触发登录超时的收口（生产由 TimerQueue 回调）。
-    /// 与 `expire_auth_timeout_for_test` 同用途：走同一收口逻辑，不 sleep。
+    /// 立即触发登录超时收口。
     void expire_login_timeout_for_test();
-    /// 测试夹具专用：缩短登录超时时长（默认 10s）。
-    /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
+    /// 缩短登录超时时长（默认 10s）。
     void set_login_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：立即触发 30 s 连接超时的收口（生产由 TimerQueue 回调）。
-    /// 与 `expire_login_timeout_for_test` 同用途：走同一收口逻辑，不 sleep。
+    /// 立即触发 30 s 连接超时收口。
     void expire_connect_timeout_for_test();
-    /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
+    /// 驱动生产合约查询发送（`req_qry_instrument()`）。
     void request_instrument_query_for_test();
-    /// 测试夹具专用：驱动生产结算单查询（会话须在 `QueryingSettlement`）。
+    /// 驱动生产结算单查询发送（`req_qry_settlement_info()`）。
     void request_settlement_query_for_test();
-    /// 测试夹具专用：缩短结算单查询看门狗（生产 = kSettlementQueryTimeout）。
-    /// 与 `set_settlement_confirm_timeout_for_test` 同一手法：用 0 时长让真 TimerQueue
-    /// `tick()` 立即触发，验证的是真回调而不是「定时器排上了」。
+    /// 缩短结算单查询看门狗时长（生产 = kSettlementQueryTimeout）。
     void set_settlement_query_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：缩短合约加载超时时长（默认 5 分钟）。
-    /// 与 `set_settlement_confirm_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测，
-    /// 而不是只验「定时器排上了」（排上的 lambda 是空壳也会绿）。
+    /// 缩短合约加载超时时长（默认 5 分钟）。
     void set_instruments_load_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：缩短资金查询看门狗时长（默认 5 分钟）。
-    /// 与 `set_instruments_load_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
+    /// 缩短资金查询看门狗时长（默认 5 分钟）。
     void set_trading_account_query_timeout_for_test(std::chrono::seconds timeout);
 
 private:
     // === 内部辅助 ===
     [[nodiscard]] std::string display_name() const;
-    // === 内部辅助 ===
     void req_authenticate();
     void req_login();
     void req_settlement_confirm();
@@ -310,6 +287,17 @@ private:
     /// 原本各自逐字重复「取状态机转移返回值 → 判空 → 判 notify_ → 拼消息 → 调 notify_ → 两层
     /// catch」; 每加一条失败路径就要再拷一份。收敛到这里后, 各出口只剩「转状态 (含收定时器)
     /// + 拼消息 + 调本函数」；本组件沿用组合根的 `push_session_notification` 共享实现。
+    ///
+    /// 两个早退对应原本各写一遍的两处判断:
+    /// - `!notif`: 状态机拒绝了这次转移 (此刻不在该出口对应的那一段状态, 具体是哪一段由各
+    ///   调用点说明; 典型为已断线 / 已登出, 状态机已记 WARN) —— 此刻弹窗对不上界面状态,
+    ///   不推送。注意这不等于「只有真实登录尝试才推送」: 该情形同样静默, 是有意取舍
+    ///   (断线场景由 Offline / 重连反馈兜底)。
+    /// - `!notify_`: 未注入 (测试 / 无 UI) —— 状态已转移, 仅少一条通知, 不产生日志噪音。
+    ///
+    /// 异常兜底: `notify_` 可能抛 (UI 通道故障), 必须在此吞掉 —— 调用点在 TdApi 主循环与
+    /// TimerQueue 回调上, 异常逃逸会中断状态机流程 / 打穿主循环。实现走共享自由函数
+    /// `push_session_notification`（与 PositionBook / 组合根共用同一份）。
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);

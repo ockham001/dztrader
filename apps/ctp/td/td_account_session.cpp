@@ -23,7 +23,6 @@
 #include <dztrader/platform/td_account_ops.h>
 #include <dztrader/struct.h>
 
-#include "td/td_api_pure.h"  // td_is_login_lockout_error (#808: 锁号三码命中时改「已停止自动重试」)
 #include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
 #include "td/td_position.h"

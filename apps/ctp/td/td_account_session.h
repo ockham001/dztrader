@@ -4,7 +4,7 @@
 // AccountSession: 单账户会话管理 (设计 §1.1 多账户路由)
 //
 // 职责:
-// - 持有 CThostFtdcTraderApi + TdSpi (per-account 实例)
+// - 共享 CThostFtdcTraderApi 指针（生命周期归 LoginFlow：per-account TdSpi 由其持有）
 // - 持有 OrderRefMap + TdStateMachine + PositionBook（持仓集合与基准）+ 交易规则快照
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
@@ -26,7 +26,8 @@
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
-// - SPI 线程 (CTP 工作线程): 仅 push 事件到 event_queue_, 不接触 AccountSession 状态
+// - SPI 线程 (CTP 工作线程): 仅 push 事件到事件队列（LoginFlow 持有的 event_queue_）,
+//   不接触 AccountSession 状态
 //   多账户同进程: 每账户 1 个 SPI 线程共享 event_queue (MPMC, 多生产者单消费者)
 //
 // 生命周期:
@@ -452,15 +453,17 @@ public:
     /// 查询时钟（测试注入；空 = `steady_clock`）。确定性用例用它消除 sleep。
     using QueryClockFn = std::function<QueryPacer::TimePoint()>;
     void set_query_clock(QueryClockFn clock);
-    /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（会话须先在 `LoggedIn`）。
+    /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（LoginFlow 实现；会话须先在
+    /// `LoggedIn`）。
     /// 用它才能在真会话上验「看门狗被排定」与「发送被拒时停在失败态 + 弹窗」；
     /// 发送请求由假 CTP 库记录在 `FakeCtpBackend::settlement_confirm_requests`。
     void request_settlement_confirm_for_test();
     /// 测试夹具专用：从 Idle 重放生产登录链的状态迁移，停在 target（生产由 CTP 回调驱动）。
     /// 覆盖登录链各段（`Connected` / `Authenticating` / `Authenticated` / 认证后各段直到
     /// `Ready`）的用例用它把会话摆到失败发生前一步；迁移失败当场抛，防止夹具与生产链漂移。
-    /// @note 停在 `Authenticating` 时 10 秒超时定时器**未**武装（武装在 `req_authenticate()`
-    ///   里）；需要验证超时收口的用例应从 `Connected` 走 `request_authenticate_for_test()`。
+    /// @note 停在 `Authenticating` 时 10 秒超时定时器**未**武装（武装在
+    ///   `LoginFlow::req_authenticate()` 里）；需要验证超时收口的用例应从 `Connected` 走
+    ///   `request_authenticate_for_test()`。
     void advance_login_chain_for_test(TdState target);
     /// 测试夹具专用：把会话推进到 Ready（生产由登录收尾链进入）。
     /// @param position_ok 同时置/清持仓基准就绪标志（覆盖写路径守卫用例）
@@ -481,7 +484,7 @@ public:
     /// `timer_queue_.tick()` 即触发——否则只能验证「定时器排上了」，而排上的回调是空壳
     /// 也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_settlement_confirm_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_authenticate()`（会话须已在 `Connected`）。
+    /// 测试夹具专用：驱动生产 `req_authenticate()`（LoginFlow 实现；会话须已在 `Connected`）。
     /// 与 `request_settlement_confirm_for_test` 配套：它才会**武装认证超时定时器**。
     void request_authenticate_for_test();
     /// 测试夹具专用：立即触发认证超时的收口（生产由 TimerQueue 回调）。
@@ -492,7 +495,8 @@ public:
     /// 用 `0` 武装后 `timer_queue_.tick()` 即触发，否则只能验证「定时器排上了」，而排上的
     /// lambda 是空壳也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_auth_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_login()`（会话须已在 `Connected` / `Authenticated`）。
+    /// 测试夹具专用：驱动生产 `req_login()`（LoginFlow 实现；会话须已在 `Connected` /
+    /// `Authenticated`）。
     /// 它才会**武装登录超时定时器**。
     void request_login_for_test();
     /// 测试夹具专用：立即触发登录超时的收口（生产由 TimerQueue 回调）。
@@ -527,7 +531,8 @@ public:
     /// 事件之后调用）。本夹具不跑 `TdApi::run`，因此「同一父单多 leg 变化只推一帧」必须显式
     /// 走到这个轮末收口点——否则读到的是「一帧都没有」，断言退化成空转。
     void flush_pending_order_reports_for_test() { flush_pending_order_reports(); }
-    /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
+    /// 测试夹具专用：驱动生产 `req_qry_instrument()`（LoginFlow 实现；会话须在
+    /// `LoadingInstruments`）。
     void request_instrument_query_for_test();
 
     /// 测试夹具专用：驱动生产结算单查询（会话须在 `QueryingSettlement`）。
@@ -742,37 +747,16 @@ public:
 
 private:
     // === 内部辅助 ===
-    /// 推送一条状态机通知 (td 登录链失败出口的**唯一**推送实现, #493).
+    /// 推送一条跨日登出状态机通知（`request_cross_day_logout` 唯一使用；登录链失败出口的
+    /// 推送实现已随登录链迁入 `LoginFlow::push_notification`）。
     ///
-    /// 五条登录链失败助手 (#407 登录 / #488 结算确认 / #488 合约加载 / #790 持仓查询等)
-    /// 原本各自逐字重复 「取状态机转移返回值 → 判空 → 判 notify_ → 拼消息 → 调 notify_ → 两层
-    /// catch」; 每加一条失败路径就要再拷一份。收敛到这里后, 各出口只剩「转状态 (含收定时器)
-    /// + 拼消息 + 调本函数」。
+    /// `!notif`（状态机拒绝转移）或 `notify_` 为空时早退；`notify_` 抛异常只记日志，由共享
+    /// 实现 `push_session_notification` 兜底。异常不逃逸（通知是辅助通道）。
     ///
-    /// 两个早退对应原本各写一遍的两处判断:
-    /// - `!notif`: 状态机拒绝了这次转移 (此刻不在该出口对应的那一段状态, 具体是哪一段由各
-    ///   调用点说明; 典型为已断线 / 已登出, 状态机已记 WARN) —— 此刻弹窗对不上界面状态,
-    ///   不推送。注意这不等于「只有真实登录尝试才推送」: 该情形同样静默, 是有意取舍
-    ///   (断线场景由 Offline / 重连反馈兜底)。
-    /// - `!notify_`: 未注入 (测试 / 无 UI) —— 状态已转移, 仅少一条通知, 不产生日志噪音。
-    ///
-    /// 异常兜底: `notify_` 可能抛 (UI 通道故障), 必须在此吞掉 —— 调用点在 TdApi 主循环与
-    /// TimerQueue 回调上, 异常逃逸会中断状态机流程 / 打穿主循环。
-    ///
-    /// **范围**: 覆盖「消费状态机转移返回值」的登录链失败出口，以及跨日登出通知
-    /// （`request_cross_day_logout` 构造 `TdNotification` 后经本出口推送，正常路径仍为
-    /// ERROR + popup）。本类另有若干直接 `notify_(字面量 level, ...)` 的通知 (合规告警 /
-    /// 运行期资金刷新失败 / 合约加载完成 / 结算单查询失败 / 拒单通知 / 未知枚举 /
-    /// 回放外部告警) —— 它们各自带异常兜底, 形态不同, 不在本 helper 范围。
-    ///
-    /// @param notif 状态机转移返回的通知 (level / popup 由状态机决定)
-    /// @param message 已拼好的中文通知正文 (各出口用对应的 `*_failed_message` 纯函数构造)
-    /// @param prose 异常兜底日志格式串的 prose 部分 (各出口沿用自己收敛前那句 lower-case
-    ///   English 措辞, 使日志行与收敛前逐字一致)。
-    ///   **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
+    /// **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
     ///   prose 大小写与句号) 对第三实参生效; 提取口径是「实参表内首个字符串字面量」, 因此
     ///   前两个实参须保持变量/表达式形态 (message 由 `*_failed_message` 构造), 不要在实参里
-    ///   直接写字面量。prose 与调用起始跨行 (本类三处) 也被覆盖。
+    ///   直接写字面量。prose 与调用起始跨行也被覆盖。
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);
