@@ -70,8 +70,8 @@ git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 | 5 | `apps/ctp/td/td_state.cpp:315` 合约加载失败 | 同上 |
 | 6 | `apps/ctp/td/td_state.cpp:336` 持仓基准查询失败 | ADR 0080 决策 3「持仓基准查询失败」；ADR 0049 决策 3。**#790 起该 `popup` 由状态机 `on_position_query_failed` 的 `TdNotification` 携带**（会话侧 `push_notification` 只拼正文），A 审的字面标记因此从 `td_account_session.cpp` 移到状态机——站点仍是同一个业务事件，`popup=true` 语义未变 |
 | 7 | `apps/ctp/td/td_login_finalize.cpp:25` 登录 flush 屏障超时 | ADR 0080 决策 3「持久化 flush 超时」；ADR 0042 决策 5 |
-| 8 | `apps/ctp/td/td_account_session.cpp:286` td 合规预警 | ADR 0070 决策 8（阈值告警复用 `NOTIFY_UI`）+ TZQX-0004 留证物（可截图）；ADR 0080 决策 3 的既有 ADR 类 |
-| 9 | `apps/ctp/td/td_account_session.cpp:2184` 跨交易日主动登出 | ADR 0049 决策 5（会话不得跨交易日 → 主动登出）；ADR 0080 决策 3 的既有 ADR 类理由：登出是破坏性事件，不立刻知道会误判账户状态 |
+| 8 | `apps/ctp/td/td_order_manager.cpp` `OrderManager::emit_compliance_alerts`（`notify_` 调用 `/*popup=*/true`） td 合规预警 | ADR 0070 决策 8（阈值告警复用 `NOTIFY_UI`）+ TZQX-0004 留证物（可截图）；ADR 0080 决策 3 的既有 ADR 类 |
+| 9 | `apps/ctp/td/td_order_manager.cpp` `OrderManager::request_cross_day_logout`（经 `push_notification` 推送 `/*popup=*/true`） 跨交易日主动登出 | ADR 0049 决策 5（会话不得跨交易日 → 主动登出）；ADR 0080 决策 3 的既有 ADR 类理由：登出是破坏性事件，不立刻知道会误判账户状态 |
 | 10 | `apps/ctp/td/td_persist_writer.cpp:658` 交易库损坏后重建（首次失败） | ADR 0042 决策 4（「首次失败 ERROR 弹窗 1 次」）；ADR 0080 决策 3 的既有 ADR 类 |
 | 11 | `apps/ctp/td/td_persist_writer.cpp:866` 持久化首次失败 | 同上 |
 | 12 | `apps/ctp/td/td_persist_writer.cpp:873` 持久化持续失败（每 5 分钟 1 次） | 同上（ADR 0042 决策 4 的「持续失败」档） |
@@ -84,7 +84,7 @@ git grep -nE '/\*popup=\*/true' -- apps libs ':!*test*' ':!*spec*'
 
 | 符号 | 调用点 | 为什么 grep 看不到 |
 |---|---|---|
-| `is_insufficient_funds_reject`（`apps/ctp/td/td_account_session_pure.cpp:508`） | `apps/ctp/td/td_account_session.cpp:3990`（`on_rsp_order_insert`）、`:4117`（`on_err_rtn_order_insert`） | `popup` 的值是**运行时判据**（CTP `ErrorID == 31` 或 `ErrorMsg` 含「资金不足」），不是字面 `true`。站点写的是 `notify_order_rejected(msg, is_insufficient_funds_reject(...))`——**任何按字面 `true` 的 grep 都永远看不到这一处**。 |
+| `is_insufficient_funds_reject`（定义：`apps/ctp/td/td_account_session_pure.cpp`） | `apps/ctp/td/td_order_manager.cpp` 的 `OrderManager::on_rsp_order_insert` / `on_err_rtn_order_insert`（`notify_order_rejected(msg, is_insufficient_funds_reject(...))`） | `popup` 的值是**运行时判据**（CTP `ErrorID == 31` 或 `ErrorMsg` 含「资金不足」），不是字面 `true`。站点写的是 `notify_order_rejected(msg, is_insufficient_funds_reject(...))`——**任何按字面 `true` 的 grep 都永远看不到这一处**。 |
 
 这是 US33 的**结构性成因**，不是漏写：白名单的完整答案是「16 处字面条目 + 1 处具名动态判据」，**grep 命令 + `is_insufficient_funds_reject` 这个符号名合起来才是完整白名单**。只做 grep 计数会得出「16 = 16 全对」的自欺结论。ADR 0080 决策 3 明写「柜台『资金不足』类拒单（其余拒单保持不 toast）」——判据必须看错误码与原因文本两条（交易所可能不复用 CTP 码），因此「是否打扰」由值决定，不是由站点决定。
 

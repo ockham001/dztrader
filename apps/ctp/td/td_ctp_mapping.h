@@ -209,7 +209,7 @@ marketstore::InstrumentRecord to_instrument_record(const CThostFtdcInstrumentFie
 /// 「下单决策真的会读」的**子集**, 由同一份 CTP 字段各自映射 (两处字段集合不同:
 /// `product_code`/四个下单量只在 brief 里, `instrument_name`/日期/期权列只在 record 里)。
 ///
-/// **尺寸预算**: `static_assert` 钉住 104B 上限 (本票实测 104B; 任何新字段都会变红)。ADR 0068 决策
+/// **尺寸预算**: `static_assert` 钉住 112B 上限 (当前实测 112B; 任何新字段都会变红)。ADR 0068 决策
 /// 5 的 64B 目标是「合约元数据 + 指向不可变规则块的指针」; 本票按 #578 显式要求在元数据里补
 /// `product_code` (32B)、四个下单量 (16B) 与两个 bool, 无法在不引入截断风险的前提下压成
 /// 定长 char[] —— `product_code` 是品种层配置的查找键, 静默截断会让配置查不到。**规则块
