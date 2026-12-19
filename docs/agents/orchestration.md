@@ -225,7 +225,7 @@ spec 母票不以 PR 落地，**不走 `closeout.sh`**；收口动作是「只�
 | L2 prompt 要求逐字照抄模板，L1 只能整段照发或临场手写 | 裁剪版 10/10 保住 ①–⑤ 硬要素（0 误投、双轴各 1 BLOCKING；⑥ 为 #919 新增尚无实测），照抄要求与实况不符 | 必含硬要素 + 步骤可按票裁剪（§4） |
 | `wait_agent` 超时后立刻重等 | 8/9 次超时后原样重等，多付 1,013s（子代理不会因为等得久就更快交付） | 先 `list_agents`，活着就做只读准备 |
 | `job_output(wait=true)` 取 600s 撞宿主上限 | 10 次打满 = 6,000s 纯空转，9/10 段的下一次等待只要 28–557s 就拿到结果 | 步长取 120,000–180,000ms（[ticket-closeout.md](ticket-closeout.md) §8） |
-| 整份 `read` 长文档 | 整读代价（次数 / 字节 / 逐节明细）见 §3 开工前置第 1 条 | `contract_slice.py <stem> §N` 按节取（**现取口径只在 §3 开工前置第 1 条维护**） |
+| 整份 `read` 长文档 | 整读代价（次数 / 字节）与现取口径见 §3 开工前置第 1 条 | `contract_slice.py <stem> §N` 按节取（**现取口径只在 §3 开工前置第 1 条维护**） |
 | 单次 `write` / `edit` 组装整份 30 KB 级收口评论 | 宿主以 `TOOL_ARGUMENTS_INVALID` 终止且不落盘（close-930 实测：issue #930 仍 OPEN、comments=0、AC 未勾） | 按 3–5 段写 `.cache/<spec>-close-part-*.md`（每段约 ≤4 KB）再 `cat` 合并成 `<spec>-close.md` 后 `gh issue comment --body-file`（§3 收口模板） |
 | 子代理 turn 以无 tool-call / 无文本的静默状态结束，或报 `TOOL_ARGUMENTS_INVALID` | 派发者把它当失败重派 / 丢掉现场：close-930 turn 2 用单次 `write` 组装整份评论被终止且不落盘；本波 5 例 reasoning-only 静默结束，4 例靠 nudge 恢复 | 先 `list_agents` + 核工作区 / issue / 产物现场（**不重派**），再 `send_message` 给完整名 nudge，写明「从现场继续 + 分 3–5 段写 `.cache/<spec>-close-part-*.md` 再 `cat` 合并」；见 §3 收口模板 |
 | Lead 顺手改一个文件 | 「唯一写者」被破坏，接口处双写 | 退回 L1 |
