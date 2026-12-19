@@ -319,7 +319,7 @@ class FilesModeTest(unittest.TestCase):
     为什么需要：2026-12-09 六票复盘实测 1,208s 算力被作废——3/6 票在审查前跑整轮门禁，
     被审查修复提交取代；其中 #698 的整轮在 preflight 第 17/31 步 `include hygiene` 才红
     （3 处**本票新增文件**的孤儿 include），fix 只删 3 行、随后整轮重跑 439.8s。全仓扫描
-    17–20s 没法进 pre-commit（目标 <5s），但按 staged 文件过滤后单次 <2s。
+    17–20s 没法进 pre-commit（目标 <10 秒），但按 staged 文件过滤后单次 <2s。
 
     本组用例锁四件事（票面 AC 前三条）：
 
