@@ -32,8 +32,6 @@ QueryPacer::TimePoint QueryChannel::query_now() const {
     return query_clock_ ? query_clock_() : QueryPacer::Clock::now();
 }
 
-QueryPacer::TimePoint QueryChannel::now() const { return query_now(); }
-
 bool QueryChannel::defer_query_if_pacer_busy(const std::function<void()>& retry,
                                              std::string_view query_name) {
     // ADR 0055 决策 1: 所有 ReqQry* 共用「在途 1 笔 + 最小发送间隔」。pacer 拒绝立即发送时
@@ -98,7 +96,6 @@ int QueryChannel::send_position_query() {
     if (ret != 0) {
         // -1 / -2 / -3 都算一次失败; -3 流控同样计入重试预算 (ADR 0049 决策 3).
         // 在途号保留到下一次发起 / 通道复位（与拆分前一致）。
-        pacer_.note_done();
         return ret;
     }
     pacer_.note_sent(query_now());

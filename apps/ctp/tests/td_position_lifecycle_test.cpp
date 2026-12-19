@@ -456,8 +456,8 @@ protected:
         p.PosiDirection = posi_direction;
         f.investor_position = p;
         f.is_last = is_last;
-        // 会话用 `request_id != position_query_request_id_` 丢弃迟到响应。未登录时
-        // `position_query_request_id_` 保持初值 0，故测试响应统一用 0——**不设成 0 的
+        // 会话用 `request_id != position_request_id()`（查询通道持仓在途号）丢弃迟到响应。
+        // 未登录时该在途号保持初值 0，故测试响应统一用 0——**不设成 0 的
         // 响应会被整条丢弃，断言就退化成恒真**（本文件第一版踩过）。
         f.request_id = 0;
         f.account_id = "acc1";
@@ -787,7 +787,8 @@ TEST_F(TdPositionLifecycleTest, FailedPositionQuerySuppressesFundRowSoAnchorDayS
     // 契约 ADR 0045 决策 4 / ADR 0046 的跨表不变量：**资金行只在持仓查询成功之后写入**。
     // 若持仓失败仍写资金当日行，锚点日（两快照表 MAX(date)）会被单独推进到当日，
     // 而 positions 当日无行 → 持仓 REST 返回空数组 = 假空仓（ADR 0045 决策 3 的最危险形态）。
-    // #898：登录资金响应要求 `account_query_request_id_ != 0`，未发起时 id=0 的响应在入口
+    // #898：登录资金响应要求登录资金查询在途号（`QueryChannel::login_account_request_id()`）
+    // 非 0，未发起时 id=0 的响应在入口
     // 即被丢弃、走不到 `apply_trading_account_row` 的守卫——原「失败查询 + id=0 资金响应」
     // 形态会退化成恒真断言。这里改走运行期分支：真实发起运行期资金查询拿到在途 id，再用
     // 该 id 回填响应，证明响应确实进入唯一写入点并命中 `position_query_ok_ == false` 守卫。
@@ -2233,11 +2234,12 @@ TEST_F(TdPositionLifecycleTest, SettlementLockoutRejectionSaysAutoRetryStopped) 
 }
 
 TEST_F(TdPositionLifecycleTest, SettlementConfirmErrorResponseAfterReconnectKeepsErrorCode) {
-    // #790 审查补洞: 断线自动重连后 generation_ 已自增, 而 query_gen_ 仍是上一代查询快照 ——
+    // #790 审查补洞: 断线自动重连后 generation_ 已自增, 而查询代际仍是上一代查询快照 ——
     // on_rsp_error 的「旧代际错误一律丢弃」守卫会把新链这条结算确认错误整条吞掉 (错误码
-    // 丢失, 只剩看门狗两次超时后的降级标记)。发送结算确认时同步 query_gen_, 让守卫对本次
+    // 丢失, 只剩看门狗两次超时后的降级标记)。发送结算确认时同步查询代际
+    // （`snapshot_query_generation()`）, 让守卫对本次
     // 尝试生效, 错误码在重连链上同样保留。
-    // 断线让 generation_ 自增 (query_gen_ 保持旧值), 再重放到 LoggedIn 重新发确认。
+    // 断线让 generation_ 自增 (查询代际保持旧值), 再重放到 LoggedIn 重新发确认。
     session_->advance_login_chain_for_test(TdState::Connected);
     ASSERT_EQ(session_->state(), TdState::Connected) << "premise: not Idle, so disconnect is real";
     session_->on_front_disconnected(0);

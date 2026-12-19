@@ -292,7 +292,7 @@ TEST_F(TdSessionLifecycleTest, ReadyDisconnectThenReconnectRebuildsLoginChain) {
 
 TEST_F(TdSessionLifecycleTest, LateQueryResponseFromBeforeDisconnectIsDroppedAfterReconnect) {
     // 结算单查询响应延后 20s：重连新链会在它到期前走完并 Ready，旧响应随后交付必须被丢弃
-    // （query_gen_ 失效 + 新链 request_id 不匹配）。
+    // （查询代际失效 + 新链 request_id 不匹配）。
     backend().push_step(FakeRequestKind::kQrySettlementInfo,
                         FakeStep::happy().with_delay(milliseconds(20000)));
     session_->advance_login_chain_for_test(TdState::Connecting);

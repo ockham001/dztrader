@@ -62,7 +62,6 @@ public:
     void set_min_interval(std::chrono::milliseconds interval);
     /// 测试注入查询时钟（空 = 生产 `steady_clock`）。
     void set_query_clock(QueryClockFn clock);
-    [[nodiscard]] QueryPacer::TimePoint now() const;
 
     // === 发送闸门（ADR 0055 决策 1） ===
     /// pacer 不允许立即发送时，把 retry 用 TimerQueue 延后到最早合法时刻（绝对时间，
@@ -73,7 +72,8 @@ public:
     // ===
     /// 发送合约查询；返回 CTP 返回码（0 = 已接受并登记在途，非 0 = 已清在途号）。
     [[nodiscard]] int send_instrument_query();
-    /// 发送持仓查询；返回 CTP 返回码（0 = 已接受并登记在途，非 0 = 退出在途；保留在途号）。
+    /// 发送持仓查询；返回 CTP 返回码（0 = 已接受并登记在途；非 0 = 保留在途号，在途退出由
+    /// PositionBook 的失败出口统一 `note_position_query_done()`）。
     [[nodiscard]] int send_position_query();
     /// 发送登录收尾资金查询；返回 CTP 返回码（0 = 已接受并登记在途，非 0 = 已清在途号）。
     [[nodiscard]] int send_login_trading_account_query();

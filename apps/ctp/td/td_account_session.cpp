@@ -27,6 +27,7 @@
 #include "td/td_order_plan.h"
 #include "td/td_persist_records.h"
 #include "td/td_position.h"
+#include "td/td_query_lane.h"
 
 namespace dztrader::ctp {
 
