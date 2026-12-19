@@ -8,6 +8,8 @@
 // - 持有 OrderRefMap + TdStateMachine + PositionHolding map + 交易规则快照
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
+// - 资金操作（改密 / 出入金 / 银行余额 / 银行发起与冲正回调）已拆入 FundOperations
+//   （#974 / ADR 0089 决策 1/2/3）；本类保留公开入口与 CTP 回调适配器作组合根转发。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
@@ -30,7 +32,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,7 @@
 #include "td/td_ctp_mapping.h"
 #include "td/td_day_load.h"
 #include "td/td_events.h"
+#include "td/td_fund_operations.h"
 #include "td/td_login_finalize.h"
 #include "td/td_notify_types.h"
 #include "td/td_persist_records.h"
@@ -420,7 +422,7 @@ public:
     /// 注入登录密码回写回调（#931）：U 改密成功且会话内存密码已更新为 `new_password` 后
     /// 同步调用；`TdApi` 用它把新密码同步进进程内配置并原子落盘。空 = 不回调。
     void set_login_password_sync(std::function<void(const std::string&)> cb) {
-        login_password_sync_ = std::move(cb);
+        fund_ops_.set_login_password_sync(std::move(cb));
     }
 
     /// 设置当前交易日 (DzDate, 距纪元天数). 日切/登录时由 TdApi 调用.
@@ -781,171 +783,7 @@ private:
                            const std::string& message,
                            std::string_view prose);
 
-    /// 有界终态去重键集合（#932 / #934 / #936 共用）：保留最近 `kMaxKeys`（64）条键及其
-    /// FIFO 顺序；重复键返回 false 且不改动集合，新键登记并在超出上限时驱逐最旧键。
-    struct BoundedKeySet {
-        static constexpr std::size_t kMaxKeys = 64;
-
-        /// 尝试登记 key：已存在返回 false（重复）；新键登记并驱逐超出上限的最旧键，返回 true。
-        [[nodiscard]] bool insert(const std::string& key) {
-            if (keys.contains(key)) {
-                return false;
-            }
-            order.push_back(key);
-            keys.insert(key);
-            while (order.size() > kMaxKeys) {
-                keys.erase(order.front());
-                order.pop_front();
-            }
-            return true;
-        }
-
-        /// 清空全部已登记键（断线/登出）。
-        void clear() {
-            order.clear();
-            keys.clear();
-        }
-
-        std::deque<std::string> order;
-        std::unordered_set<std::string> keys;
-    };
-
-    /// 改密在途项（#931）：按键 = CTP `nRequestID`。`generation` 用于兜底拒绝跨会话代际的
-    /// 迟到响应（断线/重连时在途表已清空，此字段是纵深防御）。
-    struct PendingPasswordUpdate {
-        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP 原样回填）
-        std::string password_type;        ///< "U" / "A"
-        std::string old_password;         ///< 旧密码（仅失败原因脱敏用，不得落日志）
-        /// 新密码（U 成功回写会话内存 + 失败原因脱敏用，不得落日志/通知/RSP 明文）
-        std::string new_password;
-        uint64_t generation = 0;  ///< 发起时的 `generation_`
-    };
-
-    /// 改密结果统一出口（#931）：写 `DZ_FRAME_TD_PASSWORD_UPDATE_RSP` → U 成功回写会话内存
-    /// 密码并同步配置 → 发一条结果 `NOTIFY_UI`（成功 INFO / 失败 ERROR，popup=false）。
-    /// @param pending 已从在途表取出的在途项
-    /// @param error_id 0 = 成功；非 0 = 失败（CTP ErrorID 或本地兜底 1）
-    /// @param error_msg 失败原因（UTF-8，可为空；成功时传空串）
-    void handle_password_update_result(const PendingPasswordUpdate& pending,
-                                       int error_id,
-                                       const std::string& error_msg);
-    /// OnRspUserPasswordUpdate / OnRspTradingAccountPasswordUpdate 共用收口（#931）：
-    /// 按 `nRequestID` 查在途表；未命中（迟到 / 重复 / 非本会话）只记 WARN 并返回（不写
-    /// RSP、不通知、不改会话/配置）。命中则回填平台 `request_id` 与类型、erase 后交统一出口。
-    void handle_password_update_rsp(std::string_view expected_password_type,
-                                    int ctp_request_id,
-                                    const std::optional<CThostFtdcRspInfoField>& rsp_info);
-
-    /// 出入金在途项（#932）：键 = CTP `nRequestID`。`generation` 用于拒绝跨会话代际的迟到
-    /// 响应（断线/重连时在途表已清空，此字段是纵深防御）。
-    struct PendingTransfer {
-        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP/RTN 原样回填）
-        std::string trade_code;           ///< "202001" 入金 / "202002" 出金
-        double trade_amount = 0.0;        ///< 金额
-        std::string bank_id;              ///< 业务键回退用
-        std::string bank_account;         ///< 业务键回退用
-        std::string currency_id;          ///< 业务键回退用
-        int32_t cust_type = 0;            ///< 业务键回退用（0 个人 / 1 机构）
-        /// 仅用于对柜台 ErrorMsg 做失败原因脱敏（#932 R1）；不得落日志 / 帧。
-        std::string bank_password;
-        std::string future_password;
-        uint64_t generation = 0;  ///< 发起时的 `generation_`
-    };
-
-    /// 出入金业务键（#932）：RTN / ErrRtn 无 `RequestID` 回显时的关联回退维度。
-    struct TransferBusinessKey {
-        std::string trade_code;
-        double trade_amount = 0.0;
-        std::string bank_id;
-        std::string bank_account;
-        std::string currency_id;
-        int32_t cust_type = 0;
-    };
-
-    /// 终态去重（#932）：键已见过返回 true 并丢弃（不写帧/不通知/不改在途）；否则登记并
-    /// 保留最近 64 条已结算键。`dedup_request_id` 传 `resolve_transfer_pending` 解析出的
-    /// `platform_request_id`（唯一命中在途时 = 平台编号；未解析到/歧义时为 0），不得传 CTP
-    /// 原始回显（回显 0 的连续两笔合法请求会被误判重复）。
-    [[nodiscard]] bool transfer_result_is_duplicate(int32_t dedup_request_id,
-                                                    std::string_view trade_code,
-                                                    double trade_amount,
-                                                    int error_id,
-                                                    std::string_view transfer_status,
-                                                    int32_t time);
-
-    /// 出入金在途关联（#932）：回显 `RequestID` 优先（在途表按 platform_request_id 唯一
-    /// 命中 → 回填并返回在途键；无在途项但回显 > 0 → 仍以回显为 request_id，返回 0），
-    /// 否则按业务键唯一匹配回退；歧义/无匹配 → request_id=0 且返回 0（不清理在途）。
-    [[nodiscard]] int resolve_transfer_pending(const TransferBusinessKey& keys,
-                                               int32_t echoed_request_id,
-                                               int32_t* platform_request_id);
-    /// 从在途表删除指定键（幂等）。
-    void erase_transfer_pending(int ctp_request_id);
-
-    /// 银行余额查询在途项（#934）：键 = CTP `nRequestID`。`generation` 用于拒绝跨会话
-    /// 代际的迟到响应（断线/重连时在途表已清空，此字段是纵深防御）。
-    struct PendingBankBalance {
-        int32_t platform_request_id = 0;  ///< 平台请求 `request_id`（RSP 原样回填）
-        std::string bank_id;              ///< 业务键 / RSP 回填
-        std::string bank_account;         ///< 业务键 / RSP 回填
-        std::string currency_id;          ///< 业务键 / RSP 回填（归一后的币种）
-        int32_t cust_type = 0;            ///< 业务键（0 个人 / 1 机构）
-        /// 仅用于对柜台 ErrorMsg 做失败原因脱敏（#934）；不得落日志 / 帧。
-        std::string bank_password;
-        std::string future_password;
-        uint64_t generation = 0;  ///< 发起时的 `generation_`
-    };
-
-    /// 银行余额查询业务键（#934）：OnRtn / OnErrRtn 无 `RequestID` 回显时的关联回退维度。
-    struct BankBalanceBusinessKey {
-        std::string bank_id;
-        std::string bank_account;
-        std::string currency_id;
-        int32_t cust_type = -1;
-    };
-
-    /// 银行余额查询结果去重（#934）：已见过返回 true；否则登记并保留最近 64 条。
-    /// `request_id > 0` 以平台编号为键；`request_id == 0` 用内容键。
-    [[nodiscard]] bool bank_balance_result_is_duplicate(int32_t dedup_request_id,
-                                                        std::string_view bank_id,
-                                                        std::string_view bank_account,
-                                                        int error_id,
-                                                        std::optional<double> bank_use_amount,
-                                                        std::optional<double> bank_fetch_amount,
-                                                        int32_t time);
-
-    /// 银行余额查询在途关联（#934）：回显 `RequestID > 0` 直接作为 request_id（在途命中
-    /// 平台号则一并返回清理键）；否则按业务键唯一匹配回退；歧义/无匹配 → 0（不清理在途）。
-    [[nodiscard]] int resolve_bank_balance_pending(const BankBalanceBusinessKey& keys,
-                                                   int32_t echoed_request_id,
-                                                   int32_t* platform_request_id);
-
-    /// 银行余额查询统一写帧出口（#934）：写 `DZ_FRAME_TD_BANK_BALANCE_RSP` 一次。
-    /// 不落库、不刷新资金、不发通知。
-    void emit_bank_balance_rsp(int32_t platform_request_id,
-                               std::string_view bank_id,
-                               std::string_view bank_account,
-                               std::string_view currency_id,
-                               int error_id,
-                               const std::string& error_msg,
-                               std::optional<double> bank_use_amount,
-                               std::optional<double> bank_fetch_amount,
-                               int32_t time);
-    /// 10 秒超时收口（#934）：只清在途并记 WARN，不写帧。
-    void on_bank_balance_timeout(int ctp_request_id);
-    /// 取消银行余额查询超时定时器（幂等）。
-    void cancel_bank_balance_timer();
-
     // === OnRspError 收口（#968：从 on_rsp_error 拆出的命名辅助） ===
-    /// OnRspError 命中在途银行余额项时收口；返回 true = 已消费（调用方 return）。
-    [[nodiscard]] bool handle_bank_balance_rsp_error(
-        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// OnRspError 命中在途出入金项时收口；返回 true = 已消费（调用方 return）。
-    [[nodiscard]] bool handle_transfer_rsp_error(
-        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// OnRspError 命中在途改密项时收口；返回 true = 已消费（调用方 return）。
-    [[nodiscard]] bool handle_password_update_rsp_error(
-        int ctp_request_id, const std::optional<CThostFtdcRspInfoField>& rsp_info);
     /// OnRspError 查询类错误统一入口：代际守卫 → error_id/error_msg 计算 → route_query_error。
     void handle_query_rsp_error(int ctp_request_id,
                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
@@ -970,51 +808,6 @@ private:
     void handle_query_error_unmatched(int ctp_request_id,
                                       int error_id,
                                       const std::string& error_msg);
-
-    /// 出入金统一失败出口（#932）：写 `DZ_FRAME_TD_TRANSFER_RSP` → 置脏资金刷新 → 发一条
-    /// ERROR `NOTIFY_UI`（popup=false）。异常不逃逸。
-    void emit_transfer_failure(int32_t platform_request_id,
-                               std::string_view trade_code,
-                               double trade_amount,
-                               int error_id,
-                               const std::string& error_msg);
-    /// OnRspFromBankToFuture / OnRspFromFutureToBank 共用收口（#932）。
-    void handle_transfer_rsp(std::string_view expected_trade_code,
-                             int ctp_request_id,
-                             const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// OnErrRtnBankToFuture / OnErrRtnFutureToBank 共用收口（#932）。
-    void handle_transfer_err_rtn(std::string_view expected_trade_code,
-                                 const std::optional<CThostFtdcReqTransferField>& req_transfer,
-                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    /// OnRtnFromBankToFuture / OnRtnFromFutureToBank 共用收口（#932）：
-    /// 关联 → 去重 → 写 `DZ_FRAME_TD_TRANSFER_RTN` + 置脏刷新 + 结果通知。
-    void handle_transfer_rtn(const CThostFtdcRspTransferField& rsp_transfer);
-
-    /// 银行发起/冲正事件去重（#936）：键已见过返回 true（重复只记日志丢弃，不置脏/不通知）；
-    /// 否则登记并保留最近 64 条业务键（FIFO）。
-    [[nodiscard]] bool bank_event_is_duplicate(const std::string& key);
-    /// 银行发起/冲正公共通知出口（#936）：`notify_` 非空时调用一次（popup=false），
-    /// 异常不逃逸；通知与去重不依赖 Ready。
-    void notify_bank_event(DzNotifyLevel level,
-                           const std::string& message,
-                           std::string_view event_name);
-    /// 银行发起转账回调公用收口（#936，2 个回调共用）：去重 → 置脏资金刷新 + 转账流水重查 →
-    /// 一条通知（成功 INFO / 失败 ERROR / 已被冲正 WARN）→ 日志。
-    /// @param event_name 回调名（去重键与日志用）
-    /// @param direction_trade_code 回调名决定的方向业务码（"202001" 入金 / "202002" 出金）
-    void on_bank_transfer_rtn(std::string_view event_name,
-                              std::string_view direction_trade_code,
-                              const CThostFtdcRspTransferField& rsp_transfer);
-    /// 冲正结果回调公用收口（#936，6 个回调共用）：去重 → 置脏 → 一条通知（成功 WARN /
-    /// 失败 ERROR）→ 日志。
-    void on_bank_repeal_rtn(std::string_view event_name,
-                            std::string_view direction_trade_code,
-                            const CThostFtdcRspRepealField& rsp_repeal);
-    /// 手工冲正错误回报公用收口（#936，2 个回调共用）：去重 → 置脏 → 一条 ERROR 通知 → 日志。
-    void on_bank_manual_repeal_err(std::string_view event_name,
-                                   std::string_view direction_trade_code,
-                                   const std::optional<CThostFtdcReqRepealField>& req_repeal,
-                                   const std::optional<CThostFtdcRspInfoField>& rsp_info);
 
     /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
     ///
@@ -1435,11 +1228,11 @@ private:
     /// 查询通道复位（断线 / 重连 / 登出共用一处）：取消运行期定时器、清在途与请求 id。
     void reset_query_channel();
     /// 取消本会话的查询 / 登录 / 看门狗定时器（`disconnect` 与 `on_front_disconnected` 共用）。
-    /// 不含银行余额超时定时器：它在 `reset_account_op_state` 里按原顺序取消。
+    /// 不含银行余额超时定时器：它在 `fund_ops_.reset_state()` 里按原顺序取消。
     void cancel_session_timers();
-    /// 作废在途账户操作状态（改密 / 出入金 / 银行余额及各自去重集合）；清银行余额表前
-    /// 取消其超时定时器（保持既有顺序）；须在 `generation_` 递增之后调用。
-    void reset_account_op_state();
+    /// 消费 FundOperations 记下的查询置脏意图并按既有顺序置脏查询通道
+    /// （先资金刷新后转账流水，与拆分前调用顺序一致）。
+    void apply_fund_dirty();
     /// 运行期资金刷新：事件置脏（仅 Ready；登录缓冲/重放/未就绪不置脏）。
     /// @return true = 已置脏；false = 非 Ready 忽略
     bool mark_fund_refresh_dirty();
@@ -1532,24 +1325,6 @@ private:
     OrderRefMap order_ref_map_;
     int64_t order_ref_ = 0;
     int32_t request_id_ = 0;
-    /// 改密在途表（#931）：key = CTP `nRequestID`。收到对应终态 OnRsp / OnRspError 后 erase；
-    /// `disconnect()` 与 `on_front_disconnected()` 清空（断线后迟到的响应不回写会话/配置）。
-    std::unordered_map<int, PendingPasswordUpdate> password_pending_;
-    /// 出入金在途表（#932）：key = CTP `nRequestID`；断线/重连与改密同在途清理处清空。
-    std::unordered_map<int, PendingTransfer> transfer_pending_;
-    /// 出入金终态去重（#932）：保留最近 64 条已结算键及其 FIFO 顺序。
-    BoundedKeySet transfer_settled_;
-    /// 银行余额查询在途表（#934）：key = CTP `nRequestID`；每账户同时在途至多一笔。
-    std::unordered_map<int, PendingBankBalance> bank_balance_pending_;
-    /// 银行余额查询终态去重（#934）：保留最近 64 条已结算键及其 FIFO 顺序。
-    BoundedKeySet bank_balance_settled_;
-    /// 银行发起/冲正事件去重（#936）：保留最近 64 条业务键及其 FIFO 顺序。
-    BoundedKeySet bank_event_settled_;
-    /// 银行余额查询 10 秒超时定时器 id（0 = 无挂起）。
-    dztrader::core::TimerQueue::TimerId bank_balance_timer_id_ = 0;
-    /// 登录密码回写回调（#931；空 = 不回调）：
-    /// `TdApi::connect_account_by_id` 注入 `sync_account_password(account_id, new_password)`。
-    std::function<void(const std::string&)> login_password_sync_;
     /// 登录响应给出的本会话 FrontID / SessionID（撤单方式 B 兜底定位用）.
     /// 二者是**会话级**字段（重连 / 进程重启后重新分配）, 因此只用于「本会话刚提交、
     /// 柜台回报未到」的委托; 已回报的委托优先走方式 A（OrderSysID + ExchangeID）.
@@ -1821,6 +1596,9 @@ private:
     std::string flow_dir_;
     /// CTP API 版本 (open 时保存, 用于 on_rsp_user_login 填充 sys_version)
     std::string api_version_;
+    /// 资金操作组件（#974 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用/指针；
+    /// 声明在全部被注入成员之后，保证初始化顺序满足依赖。
+    FundOperations fund_ops_;
 };
 
 }  // namespace dztrader::ctp
