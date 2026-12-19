@@ -45,7 +45,7 @@ enum class PersistRole : uint8_t { Trade, Market };
 /// 持久化任务 (队列元素). `data` 一律**值拷贝**入队（`OrderRecord` 自 #583 起带 leg 明细
 /// vector，深拷贝后与调用方解耦）；JSON 序列化仍在 Writer 线程做，避免 SPI/主线程 to_json
 /// 抛异常。
-/// 注意: data 必须是第二个成员 — td_account_session.cpp 用位置聚合初始化
+/// 注意: data 必须是第二个成员 — td_persist_coordinator.cpp / td_api.cpp 用位置聚合初始化
 /// PersistTask{Kind::X, rec}, 新增成员只能追加在尾部.
 struct PersistTask {
     enum class Kind : uint8_t {
@@ -86,7 +86,7 @@ struct PersistTask {
     /// PositionRebuild / FlushSignal / SettlementStatement / TransferSerial 用: 目标账户.
     /// NSDMI 使其在位置初始化 {Kind, rec} 时默认空串; 仅需 account_id 的
     /// Kind (TradingAccount/PositionRebuild/SettlementStatement/TransferSerial) 走 designated
-    /// 初始化显式填值 (见 td_account_session.cpp).
+    /// 初始化显式填值 (见 td_persist_coordinator.cpp).
     std::string account_id = {};
     /// Position / PositionRebuild / TradingAccount 用: 交易日 (DzDate 距纪元天数).
     int64_t trading_day = 0;

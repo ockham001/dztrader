@@ -27,11 +27,11 @@
 #include <dztrader/marketstore/instruments.h>  // marketstore::InstrumentRecord（合约持久化缓冲）
 #include <dztrader/struct.h>                   // DzPositionInfo / DzTradingAccount
 
-#include "td/td_day_load.h"        // DayLoadData / load_trading_day / format_day_text
-#include "td/td_login_finalize.h"  // FlushBarrierResult / run_flush_barrier
-#include "td/td_notify_types.h"    // TdNotifyFn（进程内唯一通知类型）
-#include "td/td_persist_records.h"  // OrderRecord / TradeRecord / SettlementStatementRecord / TransferSerialRecord
-#include "td/td_persist_writer.h"  // PersistWriters / PersistTask
+#include "td/td_day_load.h"         // DayLoadData / load_trading_day
+#include "td/td_login_finalize.h"   // FlushBarrierResult / run_flush_barrier
+#include "td/td_notify_types.h"     // TdNotifyFn
+#include "td/td_persist_records.h"  // OrderRecord / TradeRecord 等持久化记录
+#include "td/td_persist_writer.h"   // PersistWriters / PersistTask
 
 namespace dztrader::ctp {
 
