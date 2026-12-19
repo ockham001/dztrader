@@ -33,13 +33,6 @@ namespace dztrader::ctp {
 
 namespace {
 
-/// epoch 毫秒 (合约记录 updated_at 推进用).
-int64_t epoch_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::system_clock::now().time_since_epoch())
-        .count();
-}
-
 /// 合规阈值越限的用户可读文案（#585 / ADR 0070 决策 8）：只进 `NOTIFY_UI` 弹窗，
 /// 日志用机读 `metric=` 名另记一行（`check_log_format` 要求 prose 全英文）。
 std::string compliance_alert_message(const ComplianceAlert& alert) {
@@ -152,7 +145,6 @@ AccountSession::AccountSession(std::string account_id,
     : account_id_(std::move(account_id)),
       order_id_meta_(order_id_meta),
       event_writer_(event_writer),
-      persist_writers_(persist_writers),
       event_queue_(event_queue),
       timer_queue_(timer_queue),
       account_state_cb_(std::move(account_state_cb)),
@@ -160,10 +152,12 @@ AccountSession::AccountSession(std::string account_id,
       api_factory_(std::move(api_factory)),
       seq_allocator_(seq_allocator),
       query_lane_(query_pacer_),
-      fund_ops_(FundOperations::Dependencies{
-          account_id_, account_display_name_, broker_id_, password_, trading_day_,
-          session_session_id_, request_id_, generation_, alive_token_, api_, event_writer_,
-          timer_queue_, state_machine_, notify_}) {
+      fund_ops_(FundOperations::Dependencies{account_id_, account_display_name_, broker_id_,
+                                             password_, trading_day_, session_session_id_,
+                                             request_id_, generation_, alive_token_, api_,
+                                             event_writer_, timer_queue_, state_machine_, notify_}),
+      persist_(
+          PersistCoordinator::Dependencies{account_id_, trading_day_, persist_writers, notify_}) {
     if (!event_queue_) {
         throw std::runtime_error("account session init failed | reason=event_queue_null");
     }
@@ -666,27 +660,11 @@ bool AccountSession::load_trading_day_baseline() {
     // 契约 td-data-sync §3 / ADR 0045 决策 5: 每次登录成功 (含盘中重连) 后、
     // 处理首条重放回报前, 从交易库装载**当前交易日**的订单最新态与成交去重键.
     // 历史只在库中 (不做增量水位装载, 删除全史预扫).
-    if (!read_db_provider_) {
-        SPDLOG_ERROR("td login day load failed | account={} error=db_provider_missing",
-                     account_id_);
-        return false;
-    }
-    SQLite::Database* db = read_db_provider_();
-    if (db == nullptr) {
-        SPDLOG_ERROR("td login day load failed | account={} error=db_unavailable", account_id_);
-        return false;
-    }
-    if (trading_day_ <= 0) {
-        // #404 后不可达: 唯一调用点 (on_rsp_user_login) 已由 trading_day_usable 保证 > 0.
-        // 保留作防御 (本函数是被独立测试覆盖的装载入口, 不与该守卫耦合).
-        SPDLOG_WARN("td login day load degraded, trading day unknown | account={}", account_id_);
-    }
-    const std::string day_text = format_day_text(trading_day_);
-    DayLoadData day;
-    try {
-        day = load_trading_day(*db, account_id_, day_text);
-    } catch (const std::exception& e) {
-        SPDLOG_ERROR("td login day load failed | account={} error=\"{}\"", account_id_, e.what());
+    // 只读连接读取（含失败日志与异常边界）由 PersistCoordinator::read_day_load 提供；
+    // 本函数只应用业务基准（重放过滤 / 订单映射 / 成交均价 / seq），不把领域语义塞进
+    // 持久化组件.
+    const std::optional<PersistCoordinator::DayLoadRead> read = persist_.read_day_load();
+    if (!read.has_value()) {
         return false;
     }
     // seq 基准 = max(DB 四表 MAX(seq), 无会话拒单已分配值, 当前内存 seq_counter_):
@@ -694,22 +672,22 @@ bool AccountSession::load_trading_day_baseline() {
     // 保留当前内存值防盘中重连复用同一会话时, 异步 Writer 尚未落库导致重载把 seq 拉回.
     const uint64_t allocator_seq =
         (seq_allocator_ != nullptr) ? seq_allocator_->current(account_id_) : 0;
-    seq_counter_ = std::max({day.start_seq, allocator_seq, seq_counter_});
+    seq_counter_ = std::max({read->data.start_seq, allocator_seq, seq_counter_});
     // 重放过滤器基准 = 当日订单最新态 + 当日成交去重键 (历史行不装载).
-    auto filter = ReportFilter::load(day.orders, day.trades);
+    auto filter = ReportFilter::load(read->data.orders, read->data.trades);
     *report_filter_ = std::move(filter);
     // 每单成交累计基准 = 当日成交按 order_id 聚合 (契约 §3 重启后重建均价).
-    order_avgs_ = day.order_avgs;
+    order_avgs_ = read->data.order_avgs;
     // #553: 撤单定位与 order_ref 映射必须从当日委托行重建 —— 进程重启后内存映射为空,
     // 不重建则重启前的挂单撤不掉, 且 CTP 重放的旧委托会被当成外部单分到新 order_id.
     // 只在映射为空（进程重启）时重建: 盘中重连的映射被保留（设计 §9.4）且比库内行新 ——
     // 持久化是异步的, 库可能落后于刚收到的回报, 用旧行覆盖会把刚拿到的 OrderSysID 抹掉.
     // 次序在首条重放回报之前 (本函数由 on_rsp_user_login 在 Ready 前调用).
     if (order_ref_map_.size() == 0) {
-        rebuild_order_mappings(order_ref_map_, day.orders);
+        rebuild_order_mappings(order_ref_map_, read->data.orders);
     }
     SPDLOG_INFO("td login day loaded | account={} day={} orders={} trades={} seq={}", account_id_,
-                day_text, day.orders.size(), day.trades.size(), seq_counter_);
+                read->day_text, read->data.orders.size(), read->data.trades.size(), seq_counter_);
     return true;
 }
 
@@ -747,7 +725,7 @@ void AccountSession::refresh_order_avg(int64_t order_id) {
     }
     OrderRecord to_write = *refreshed;
     write_order_rpt(to_write.base);
-    persist_order(to_write);
+    persist_.persist_order(to_write);
     SPDLOG_DEBUG("td order avg refreshed | account={} order_id={} avg_price={} seq={}", account_id_,
                  order_id, *avg, to_write.base.seq);
 }
@@ -862,7 +840,7 @@ void AccountSession::disconnect(bool notify_user) {
     buffered_trades_.clear();
     // #624 / ADR 0071 决策 5: 代际已失效 (上方 ++generation_), 待写合约缓冲同属旧会话 ——
     // 清掉。留在缓冲里的行都是「本轮装载没走完」的残缺快照, 落库后无法与新会话的行区分。
-    clear_instrument_persist_buffer();
+    persist_.clear_instrument_persist_buffer();
     SPDLOG_INFO("td disconnected | account={}", account_id_);
 }
 
@@ -926,7 +904,7 @@ void AccountSession::on_front_disconnected(int reason) {
     instrument_exchange_map_.clear();
     // #624 / ADR 0071 决策 5: 清空待写缓冲 —— `generation_` 刚自增 (上一行), 残缺批次的
     // 数据行属于旧会话, 重连后会重新全量查询; 让陈旧行落库只会污染 `updated_at` 并与新行交错。
-    clear_instrument_persist_buffer();
+    persist_.clear_instrument_persist_buffer();
     // #578: 未识别交易所统计随本轮装载一起作废（重连后重新装载重新统计）。
     reset_unknown_exchange_stats();
     // I1: 清空缓冲回报, 防止重连后重放陈旧回报导致状态错乱
@@ -1142,30 +1120,13 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         }
         try {
             // #624 / ADR 0071 决策 5: 持久化合约信息 (供审计/复盘/策略查询) 改**攒批**——
-            // 数据行不再逐行 enqueue，只攒进待写缓冲，`is_last` 时一次性入队整批。
-            //
-            // 为什么必须攒：逐行 enqueue 时消费者比生产者快，Writer 每次 drain 只拿到约 10
-            // 行；`synchronous=FULL` 下一批 = 一次 fsync，29811 行 ≈ 2981 次 fsync ≈ 107s
-            // （实盘实测）。攒成一批后同一份数据只提交一次事务、一次 fsync（基准 0.4s）。
-            //
+            // 数据行不再逐行 enqueue，而是交 PersistCoordinator 的待写缓冲，
+            // `is_last` 时一次性入队整批（为什么必须攒、上限与分批 flush 见该组件）。
             // `sync_instruments_ == false`（默认）时**完全不攒**：合约照常查、照常进内存
             // 合约表（下单要用），只是不落库——避免多账户共享行情写入者时同一
             // `instrument_id` 被写 N 遍、`updated_at` 被反复刷新。
             if (sync_instruments_) {
-                auto rec = to_instrument_record(*f.instrument);
-                rec.updated_at = epoch_ms();
-                instrument_persist_buffer_.push_back(std::move(rec));
-                // 内存上限（约 20MB / 10 万行）：超限分批 flush，不无限增长。正常路径
-                // （国内最多 3 万行）永不触发；触发了说明柜台返回量远超预期，留一条 WARN。
-                // 阈值走成员而非常量：测试夹具可缩小它来廉价覆盖多轮 flush
-                // （`set_instrument_persist_batch_max_for_test`），生产恒为默认值。
-                if (instrument_persist_buffer_.size() >= instrument_persist_batch_max_) {
-                    SPDLOG_WARN(
-                        "td instrument persist buffer full, flushing partial batch | account={} "
-                        "rows={}",
-                        account_id_, instrument_persist_buffer_.size());
-                    flush_instrument_persist_buffer();
-                }
+                persist_.buffer_instrument(to_instrument_record(*f.instrument));
             }
         } catch (const std::exception& e) {
             SPDLOG_ERROR("td instrument persist failed | account={} instrument={} error=\"{}\"",
@@ -1183,7 +1144,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         // 这里与 `notify_instruments_load_failed` 两处都 flush：前者管「错误行不带 is_last、
         // 查询还在继续」，后者管「查询就此终止」的全部四条失败出口（见该函数）。
         // 两处幂等，先到的那次排空、后到的 no-op。
-        flush_instrument_persist_buffer();
+        persist_.flush_instrument_persist_buffer();
     }
     if (f.is_last) {
         note_query_done();  // 本查询收口（无论成功/失败）
@@ -1202,7 +1163,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
             // #624 / ADR 0071 决策 5: 迟到的 is_last **不得**把缓冲入队 —— 本轮装载早已结束
             // （成功转走或已失败），缓冲里若还有行就是残缺快照，落库只会污染 `updated_at`。
             // 必须先于下面的 flush 清掉（判据是「是不是本轮装载」，不是「有没有数据」）。
-            clear_instrument_persist_buffer();
+            persist_.clear_instrument_persist_buffer();
             SPDLOG_INFO(
                 "td qry instrument is_last ignored (not loading) | account={} instrument={}",
                 account_id_, f.instrument ? f.instrument->InstrumentID : "");
@@ -1218,7 +1179,7 @@ void AccountSession::on_rsp_qry_instrument(const OnRspQryInstrumentField& f) {
         // 在转 Ready 之前排空队列并等末批提交）。因此「`td instruments loaded` 瞬间查库」在
         // 极短窗口内可能仍读到旧行数——这是 ADR 0042「持久化降级不得阻塞交易」的既有取舍，
         // 本票不改变它；票面 AC 的「行数已完整」按「入队 + Ready 前屏障提交」口径满足。
-        flush_instrument_persist_buffer();
+        persist_.flush_instrument_persist_buffer();
         // Task 6 (spec §4.2 登录完成协议): 合约加载完成**不立即**转 Ready.
         // 留在 LoadingInstruments (缓冲分支继续生效, CTP 私有流重放期间回报继续进缓冲),
         // 进入登录收尾查询阶段: 发起持仓查询 (CTP 流控 1 次/秒, 串行 -> 资金).
@@ -1338,9 +1299,7 @@ void AccountSession::on_rsp_qry_settlement_info(const OnRspQrySettlementInfoFiel
                                  {"currency_id", settlement_currency_id_},
                                  {"fragments", settlement_content_.fragment_count()}}
                       .dump();
-        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::SettlementStatement,
-                                                   .data = std::move(rec),
-                                                   .account_id = account_id_});
+        persist_.persist_settlement_statement(std::move(rec));
         SPDLOG_INFO("td settlement statement archived | account={} date={} bytes={} fragments={}",
                     account_id_, statement_day, settlement_content_.text().size(),
                     settlement_content_.fragment_count());
@@ -1348,23 +1307,6 @@ void AccountSession::on_rsp_qry_settlement_info(const OnRspQrySettlementInfoFiel
     // 该段非致命: 成功也走同一条收尾推进 (重放 -> flush -> Ready)。
     finalizer_.on_settlement_done();
     finalize_login();
-}
-
-void AccountSession::flush_instrument_persist_buffer() {
-    if (instrument_persist_buffer_.empty()) {
-        return;  // 空缓冲 no-op: 不产生空事务、不刷日志、不碰队列
-    }
-    // 整批一次性入队（#624 / ADR 0071 决策 5）。**这里必须 move 走缓冲**：`Kind::InstrumentBatch`
-    // 的 data 是值语义的 vector，Writer 线程消费的是这一份副本；不搬空缓冲会让下一行数据
-    // 追加到已入队的同一批里（而那一批已经离开了本线程）。
-    // 计数在 move 之后取（size() 变成 0），因此先存下再入队。
-    const size_t rows = instrument_persist_buffer_.size();
-    persist_writers_.market.enqueue(PersistTask{.kind = PersistTask::Kind::InstrumentBatch,
-                                                .data = std::move(instrument_persist_buffer_)});
-    // move 后源 vector 处于有效但未指定状态，必须显式清空才能安全复用（等价于又重新回到
-    // 「空」的起点；标准只保证 valid，不保证 empty）。
-    instrument_persist_buffer_.clear();
-    SPDLOG_INFO("td instruments batch enqueued | account={} rows={}", account_id_, rows);
 }
 
 void AccountSession::on_rtn_order(const OnRtnOrderField& f) {
@@ -1669,7 +1611,7 @@ void AccountSession::on_rtn_trade(const OnRtnTradeField& f) {
         rpt.base.seq = ++seq_counter_;
         report_filter_->accept_trade(rpt);
         write_trade_rpt(rpt.base);
-        persist_trade(rpt);
+        persist_.persist_trade(rpt);
 
         // 每单成交累计 + 均价变化则刷新委托行 (契约 §3: 不依赖柜台回调顺序).
         // 放在成交自身推帧/落库之后: 成交帧先于其触发的委托刷新帧, seq 亦如此.
@@ -2543,7 +2485,7 @@ void AccountSession::notify_instruments_load_failed(TdFailureCode code,
     // 已攒的行最稳：写在一个出口，就不会有某条失败路径漏掉「数据本身有效」的那批行。
     // 幂等——成功路径的 is_last 与「中途错误行」已经排空时这里是 no-op。
     // 与状态转移无顺序耦合：flush 只碰持久化队列，不改状态机。
-    flush_instrument_persist_buffer();
+    persist_.flush_instrument_persist_buffer();
     const auto notif = state_machine_.on_instruments_load_failed(code, reason, error_id);
     push_notification(
         notif, instruments_load_failed_message(code, reason, td_is_login_lockout_error(error_id)),
@@ -2703,7 +2645,7 @@ void AccountSession::req_qry_instrument() {
     // 行**（`-3` 分支 1.5s 后重发），若上一轮残缺批次还留在缓冲里，重发会把同一批行再攒一遍，
     // 落库后同键 upsert 虽不产生重复行，但 `updated_at` 会被无谓推进、缓冲也会翻倍。
     // 这里只是**清空**，不 flush：残缺批次的行会在本次重发里重新攒齐后由 is_last 一次性入队。
-    clear_instrument_persist_buffer();
+    persist_.clear_instrument_persist_buffer();
     // 终检发现 1: 发起时快照代际, 响应侧校验 (陈旧响应丢弃)
     query_gen_ = generation_;
     CThostFtdcQryInstrumentField qry{};
@@ -3154,11 +3096,7 @@ void AccountSession::drive_finalizer() {
                 // 总超时仍是 5 s（串行最坏 2×5 s，登录速度直接翻倍）。
                 // 登录不在 30μs 热路径, 几 ms 可接受; 5s 超时兜底 (超时仍继续, 不阻塞
                 // Ready; ADR 0042 §5) —— 超时的 ERROR 通知由 run_flush_barrier 统一发出.
-                (void)run_flush_barrier(
-                    [this](std::chrono::milliseconds timeout) {
-                        return wait_persist_flush_both(timeout);
-                    },
-                    kLoginFlushTotalTimeout, notify_, account_id_);
+                (void)persist_.run_login_flush_barrier(kLoginFlushTotalTimeout);
                 break;
             case Phase::kReady:
                 // flush 屏障已放行 (成功提交或超时降级). Ready 语义 = 登录完成、可交易,
@@ -3181,36 +3119,6 @@ void AccountSession::drive_finalizer() {
                 return;
         }
         (void)finalizer_.next();
-    }
-}
-
-bool AccountSession::wait_persist_flush_both(std::chrono::milliseconds timeout) {
-    // 每个等待各自「入队自己的哨兵 + 等它被消费」：FIFO 保证返回时该库此前任务均已提交。
-    // 两个等待由 run_flush_barrier_pair 并发调度（一个在调用线程、一个在 async 线程）——
-    // 它们只碰各自的 PersistWriter（内部有锁），不共享会话状态，因此并发安全。
-    // 串行最坏 2×timeout（ADR 0073 决策 6）。
-    const FlushWaitFn wait_trade = [this](std::chrono::milliseconds wait_timeout) {
-        const uint64_t token = persist_writers_.trade.enqueue_flush_signal();
-        return persist_writers_.trade.wait_flush(token, wait_timeout);
-    };
-    const FlushWaitFn wait_market = [this](std::chrono::milliseconds wait_timeout) {
-        const uint64_t token = persist_writers_.market.enqueue_flush_signal();
-        return persist_writers_.market.wait_flush(token, wait_timeout);
-    };
-    try {
-        return run_flush_barrier_pair(wait_trade, wait_market, timeout);
-    } catch (const std::exception& e) {
-        // 极端情况（线程创建失败等）：退化为串行等待。语义不变（仍是「两个库都排空」），
-        // 只是最坏耗时回到 2×timeout——登录收尾不得因调度资源问题漏等行情库。
-        SPDLOG_ERROR(
-            "persist flush pair dispatch failed, falling back to serial | account={} "
-            "error=\"{}\"",
-            account_id_, e.what());
-        // 两个等待都**必须执行**（不能用 && 短路）：交易库超时也要把行情库的哨兵入队并等
-        // 到它自己的结果，否则行情库在本次登录里根本没有屏障。
-        const bool trade_ok = wait_trade(timeout);
-        const bool market_ok = wait_market(timeout);
-        return trade_ok && market_ok;
     }
 }
 
@@ -3309,7 +3217,7 @@ void AccountSession::flush_pending_order_reports() {
         pending.record.base.seq = ++seq_counter_;
         report_filter_->writeback_parent_seq(pending.order_id, pending.record.base.seq);
         write_order_rpt(pending.record.base);
-        persist_order(pending.record);
+        persist_.persist_order(pending.record);
     }
     if (!pending_order_reports_.empty()) {
         SPDLOG_DEBUG("td order reports flushed | account={} count={}", account_id_,
@@ -3442,7 +3350,7 @@ void AccountSession::reject_order(const DzOrderReq& req, const std::string& reas
         report_filter_->accept_local_reject(rec, seq);
 
         write_order_rpt(rec.base);
-        persist_order(rec);
+        persist_.persist_order(rec);
     } catch (const std::exception& e) {
         SPDLOG_ERROR("td reject_order failed | account={} order_id={} error=\"{}\"", account_id_,
                      req.order_id, e.what());
@@ -3467,14 +3375,6 @@ void AccountSession::write_risk_reject(const std::string& account_id,
         SPDLOG_ERROR("td write_risk_reject failed | account={} error=\"{}\"", account_id_,
                      e.what());
     }
-}
-
-void AccountSession::persist_order(const OrderRecord& r) {
-    persist_writers_.trade.enqueue(PersistTask{PersistTask::Kind::Order, r});
-}
-
-void AccountSession::persist_trade(const TradeRecord& r) {
-    persist_writers_.trade.enqueue(PersistTask{PersistTask::Kind::Trade, r});
 }
 
 PositionHolding* AccountSession::ensure_holding(const std::string& instrument_id,
@@ -3561,10 +3461,7 @@ void AccountSession::push_position(PositionHolding& h, DzDirection dir, bool per
     fill_position_info(pos, h, dir);
     platform::write_struct(event_writer_, DZ_FRAME_POSITION_INFO, pos);
     if (persist) {
-        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::Position,
-                                                   .data = std::vector<DzPositionInfo>{pos},
-                                                   .account_id = account_id_,
-                                                   .trading_day = trading_day_});
+        persist_.persist_position(pos);
     }
     SPDLOG_DEBUG("td position push | account={} instrument={} dir={} volume={} frozen={} seq={}",
                  account_id_, h.instrument_id(), static_cast<int>(dir), pos.volume,
@@ -3684,10 +3581,7 @@ void AccountSession::apply_position_query() {
             fill_position_info(pos, it->second, static_cast<DzDirection>(key.direction));
             position_query_group_.push_back(pos);
         }
-        persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::PositionRebuild,
-                                                   .data = std::move(position_query_group_),
-                                                   .account_id = account_id_,
-                                                   .trading_day = trading_day_});
+        persist_.persist_position_rebuild(std::move(position_query_group_));
         position_query_group_.clear();
     }
     position_baseline_ready_ = true;
@@ -3778,10 +3672,7 @@ void AccountSession::apply_trading_account_row(const CThostFtdcTradingAccountFie
     DzTradingAccount acct = to_dz_trading_account(row, account_id_, trading_day_);
     acct.seq = ++seq_counter_;
     platform::write_struct(event_writer_, DZ_FRAME_TRADING_ACCOUNT, acct);
-    persist_writers_.trade.enqueue(PersistTask{.kind = PersistTask::Kind::TradingAccount,
-                                               .data = acct,
-                                               .account_id = account_id_,
-                                               .trading_day = trading_day_});
+    persist_.persist_trading_account(acct);
     if (source == TradingAccountWriteSource::kRuntime) {
         SPDLOG_INFO("td runtime fund refresh | account={} balance={} available={} seq={}",
                     account_id_, acct.balance, acct.available, acct.seq);
@@ -3923,14 +3814,11 @@ void AccountSession::on_rsp_qry_transfer_serial(const OnRspQryTransferSerialFiel
             return;
         }
         if (f.transfer_serial) {
-            // 分片逐行 upsert：每行一条 PersistTask（坏日期/非有限金额跳过 + WARN，不失败）。
+            // 分片逐行 upsert：每行一条持久化任务（坏日期/非有限金额跳过 + WARN，不失败）。
             const std::optional<TransferSerialRecord> rec =
                 to_transfer_serial_record(*f.transfer_serial);
             if (rec.has_value()) {
-                persist_writers_.trade.enqueue(
-                    PersistTask{.kind = PersistTask::Kind::TransferSerial,
-                                .data = *rec,
-                                .account_id = account_id_});
+                persist_.persist_transfer_serial(*rec);
             } else {
                 SPDLOG_WARN(
                     "td transfer serial row skipped | account={} reason=invalid_date_or_amount",
