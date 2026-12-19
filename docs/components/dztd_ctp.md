@@ -38,7 +38,7 @@
 
 ## 会话组件拆分（#972 / ADR 0089）
 
-`AccountSession` 按 [ADR 0089](../adr/0089-td-account-session-responsibility-split.md) 拆为六个职责子组件，分六批行为等价迁移落地（#974 `FundOperations` → #975 `PersistCoordinator` → #976 `PositionBook` → #977 `QueryChannel` → #978 `LoginFlow` → #979 `OrderManager`）。六个组件都是普通具体类（无虚接口、无运行时多态、无事件总线），各自拥有状态与实现，构造时按需注入共享会话事实与兄弟组件引用；跨组件调用走公开窄接口或由组合根显式编排，新增的每事件路径不引入 `std::function`、堆分配或容器查找（既有 notify / 工厂回调缝沿用）。
+`AccountSession` 按 [ADR 0089](../adr/0089-td-account-session-responsibility-split.md) 拆为六个职责子组件，分六批行为等价迁移落地（#974 `FundOperations` → #975 `PersistCoordinator` → #976 `PositionBook` → #977 `QueryChannel` → #978 `LoginFlow` → #979 `OrderManager`）。六个组件都是普通具体类（无虚接口、无运行时多态、无事件总线），各自拥有状态与实现，构造时按需注入共享会话事实与兄弟组件引用；跨组件调用走公开窄接口或由组合根显式编排，新增的每事件路径不引入 `std::function`、堆分配或容器查找（既有 notify / 工厂回调缝沿用，ADR 0089 决策 3）。
 
 ### 组件职责边界
 
@@ -60,7 +60,7 @@
   - `OrderManager` → `PersistCoordinator`、`QueryChannel`（持引用）；`PositionBook&` 只作方法参数（`place_order` / `on_rtn_order` / `on_rtn_trade` / `on_rsp_order_insert` / `on_err_rtn_order_insert` / `replay_buffered_reports`），不存成员——头文件只前向声明 `PositionBook`，源文件才取完整定义。
   - `PositionBook` → `PersistCoordinator`、`QueryChannel`（持引用）；`ReportFilter` 只作只读方法参数（`handle_query_response` / `apply_position_query`），不持成员——由 `LoginFlow` 传入 `order_manager_.report_filter()`。
   - `FundOperations`、`QueryChannel`、`PersistCoordinator` 不持其它组件引用；`FundOperations` 的 `session_session_id` 是只读引用，由组合根绑定 `order_manager_.session_session_id()`（装配期绑定，不构成组件所有权边）。
-- 头文件 include 与依赖同向：只有 `td_login_flow.h` 包含其余五个组件头；`td_order_manager.h` 不包含 `td_position_book.h`；`td_position_book.h` 不包含 `td_order_manager.h`。
+- 头文件 include 与依赖同向：只有 `td_login_flow.h` 包含全部其余五个组件头；`OrderManager` / `PositionBook` 各自包含其依赖的 `PersistCoordinator` / `QueryChannel` 头；`td_order_manager.h` 不包含 `td_position_book.h`，`td_position_book.h` 不包含 `td_order_manager.h`。
 - 成员声明 / 初始化顺序为 `persist_` → `query_channel_` → `order_manager_` → `fund_ops_` → `position_book_` → `login_flow_`，析构逆序；`fund_ops_` 与 `login_flow_` 绑定的引用都在其前构造。
 
 **共享会话事实**仍由组合根持有（20 个 `_` 后缀成员），只以引用 / 指针注入需要的组件，不复制状态：`account_id_`、`account_display_name_`、`event_writer_`、`timer_queue_`、`notify_`、`api_`、`state_machine_`、`rules_snapshot_`、`retired_rules_snapshot_`、`request_id_`、`trading_day_`、`seq_counter_`、`unknown_enum_counts_`、`unknown_enum_last_report_s_`、`finalizer_`、`instrument_exchange_map_`、`alive_token_`、`generation_`、`broker_id_`、`password_`（共 20 项）。注入去向：
@@ -90,7 +90,7 @@
 - `set_trading_day`：`order_manager_.on_trading_day_update` → 写共享交易日 → `position_book_.on_day_switch`。
 - `on_rsp_error`：先让 `fund_ops_` 处理改密 / 出入金 / 银行余额三类在途错误并应用脏标记，未消费再按 `query_channel_` 在途 `request_id` 路由到 `LoginFlow` / `PositionBook` / 组合根的资金与流水处理。
 - `apply_fund_dirty`：消费 `fund_ops_.take_query_dirty()`，依次置脏 `query_channel_` 的资金刷新与转账流水查询。
-- `apply_trading_account_row`：资金行唯一写入点——以 `position_book_.query_ok()` 守卫，取 `seq_counter_`、写 `DZ_FRAME_TRADING_ACCOUNT` 帧、交 `persist_.persist_trading_account`；登录分支收口再交 `login_flow_.on_login_account_query_last`。
+- `on_rsp_qry_trading_account`：响应经 `apply_trading_account_row`（资金行唯一写入点——以 `position_book_.query_ok()` 守卫，取 `seq_counter_`、写 `DZ_FRAME_TRADING_ACCOUNT` 帧、交 `persist_.persist_trading_account`）写库 / 推帧；登录分支在 `is_last` 时再交 `login_flow_.on_login_account_query_last` 收口。
 - `place_order` / `on_rtn_order` / `on_rtn_trade` 等入口把组合根的 `position_book_` 作为参数传给 `OrderManager`；`on_rsp_qry_investor_position` 适配器转发 `LoginFlow`，由 `LoginFlow` 经 `PositionBook::handle_query_response(f, order_manager_.report_filter())` 收口并在成功后发起资金查询。
 
 ### `AccountSession` 的最终定位
@@ -107,9 +107,11 @@
 
 | 指标 | 拆分前（`98de6ef5`） | 拆分后（`e699f5ea`） | 变化 |
 |---|---|---|---|
-| `AccountSession` 成员数 | 111 | 26（6 组件成员 + 20 共享会话事实） | −85 |
+| `AccountSession` 成员数 | 116 | 26（6 组件成员 + 20 共享会话事实） | −90 |
 | `apps/ctp/td/td_account_session.h` 行数 | 1828 | 842 | −986 |
 | `apps/ctp/td/td_account_session.cpp` 行数 | 6075 | 1022 | −5053 |
+
+注：拆分前成员数以 `98de6ef5` 头文件顶层字段实数为准（116）；#972 各批交接记录里的 111 来自旧计数脚本，该脚本漏计 5 个顶层字段（`account_state_cb_`、`login_password_sync_`、`read_db_provider_`、`order_action_ref_`、`query_lane_timer_deadline_`），拆分后 26 不受影响（= 6 个组件实例 + 20 个共享会话事实）。
 
 拆分后六组件文件行数（`e699f5ea`，头文件 + 源文件）：`LoginFlow` 542 + 1435、`QueryChannel` 206 + 473、`OrderManager` 514 + 1824、`FundOperations` 340 + 1322、`PositionBook` 338 + 682、`PersistCoordinator` 174 + 181。
 
