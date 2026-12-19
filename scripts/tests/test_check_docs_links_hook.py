@@ -11,7 +11,8 @@
   - staged 代码扫描根（来自 `scripts/check_docs_links.py` 的 `SYMBOL_SCAN_ROOTS` /
     `SYMBOL_SCAN_ROOT_FILES`，逐根逐文件现取，不在这里手抄第二份）→ 调用检查器，
     且**不带任何参数**（原脚本原样全跑，不裁判定口径）；
-  - staged 删除的代码文件同样触发（整份文件删掉也删掉了它贡献的符号）；
+  - staged 删除的代码文件同样触发（整份文件删掉也删掉了它贡献的符号）；`git mv` 移出
+    扫描根按 `--no-renames` 拆成删除路径后也触发；只删 docs/ 保持既有行为（不触发）；
   - staged docs/ 与根文档仍触发（保持既有行为）；
   - 检查器报红（桩 rc=1）→ hook 阻断，提示含可操作命令
     `python3 scripts/check_docs_links.py`；rc=0 的普通代码提交正常放行；
@@ -76,29 +77,47 @@ class DocsLinksHookWiringTest(unittest.TestCase):
         return repo, record
 
     @staticmethod
-    def _stage_files(repo: Path, staged: list[str], deleted: list[str]) -> None:
-        if deleted:
-            for name in deleted:
+    def _content_for(name: str) -> str:
+        # C/C++ 文件会进 hook 的 clang-format 段（#711 先例同款内容）：必须是合法且已格式化
+        # 的 C++，否则装有 clang-format 的机器（CI linux）上用例会因格式失败而假红。
+        if name.endswith((".h", ".hpp", ".c", ".cc", ".cpp")):
+            return "int f() { return 1; }\n"
+        return "probe\n"
+
+    @staticmethod
+    def _stage_files(repo: Path, staged: list[str], deleted: list[str],
+                     moved: list[tuple[str, str]]) -> None:
+        base = list(deleted) + [src for src, _ in moved]
+        if base:
+            for name in base:
                 path = repo / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("base\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(repo), "add"] + deleted,
+                path.write_text(DocsLinksHookWiringTest._content_for(name),
+                                encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add"] + base,
                            capture_output=True, check=False)
             subprocess.run(
                 ["git", "-C", str(repo), "-c", "user.name=test",
                  "-c", "user.email=test@example.com", "commit", "-qm", "base"],
                 capture_output=True, check=False)
+        if deleted:
             subprocess.run(["git", "-C", str(repo), "rm", "-q"] + deleted,
+                           capture_output=True, check=False)
+        for src, dst in moved:
+            (repo / dst).parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo), "mv", src, dst],
                            capture_output=True, check=False)
         for name in staged:
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("probe\n", encoding="utf-8")
+            path.write_text(DocsLinksHookWiringTest._content_for(name),
+                            encoding="utf-8")
         if staged:
             subprocess.run(["git", "-C", str(repo), "add"] + staged,
                            capture_output=True, check=False)
 
     def _run_hook(self, staged: list[str], *, deleted: list[str] | None = None,
+                  moved: list[tuple[str, str]] | None = None,
                   create_stub: bool = True, stub_exit: int = 0,
                   stub_stderr: str = "",
                   env_extra: dict[str, str] | None = None
@@ -109,7 +128,7 @@ class DocsLinksHookWiringTest(unittest.TestCase):
                 stub_stderr=stub_stderr)
             subprocess.run(["git", "init", "-q", str(repo)],
                            capture_output=True, check=False)
-            self._stage_files(repo, staged, deleted or [])
+            self._stage_files(repo, staged, deleted or [], moved or [])
             env = dict(os.environ)
             env.update(env_extra or {})
             proc = subprocess.run(["bash", str(repo / ".githooks" / "pre-commit")],
@@ -168,9 +187,20 @@ class DocsLinksHookWiringTest(unittest.TestCase):
         self._assert_invoked_full(calls)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-    def test_deleted_code_file_triggers_checker(self) -> None:
-        """staged 删除代码文件会删掉它贡献的符号 → 同样触发 docs links。"""
-        proc, calls = self._run_hook([], deleted=["apps/ctp/probe988.py"])
+    def test_deleted_code_files_trigger_checker(self) -> None:
+        """staged 删除代码文件会删掉它贡献的符号 → 逐根/根文件都触发 docs links。"""
+        roots, root_files = load_checker_constants()
+        cases = [f"{root}/probe988.py" for root in roots] + list(root_files)
+        for path in cases:
+            with self.subTest(deleted=path):
+                proc, calls = self._run_hook([], deleted=[path])
+                self._assert_invoked_full(calls)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_renamed_code_file_out_of_scan_roots_triggers_checker(self) -> None:
+        """`git mv` 把代码移出扫描根（删除旧路径）→ 经 --no-renames 仍触发 docs links。"""
+        proc, calls = self._run_hook(
+            [], moved=[("scripts/probe988.py", "tools/probe988.py")])
         self._assert_invoked_full(calls)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -183,6 +213,12 @@ class DocsLinksHookWiringTest(unittest.TestCase):
     def test_deleted_non_code_file_does_not_trigger_checker(self) -> None:
         """反例：删除非代码路径（如 tools/）不触发 docs links。"""
         proc, calls = self._run_hook([], deleted=["tools/probe988.txt"])
+        self.assertEqual(calls, [])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_deleted_docs_file_does_not_trigger_checker(self) -> None:
+        """反例：只暂存 docs/ 删除保持既有行为（不触发；新触发面只加代码路径）。"""
+        proc, calls = self._run_hook([], deleted=["docs/agents/probe988.md"])
         self.assertEqual(calls, [])
         self.assertEqual(proc.returncode, 0, proc.stderr)
 

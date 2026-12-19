@@ -117,7 +117,7 @@ review-checklist §2.3 兜底，误报会让整个检查被禁掉（`check_flow.
 ## `--files`：只判给定 TU（#711）
 
 全仓扫描单步 17–20s（实测口径：Linux x86_64 / g++-13 / Release 编译库 / 1,192 条编译
-命令 / `preflight --only "include hygiene"` 墙钟），进不了 pre-commit（目标 <5s）。但 staged
+命令 / `preflight --only "include hygiene"` 墙钟），进不了 pre-commit（目标 <10 秒）。但 staged
 文件通常只有个位数，只判这些 TU 时绝大多数文件**零候选**（没有孤儿 include 的形态），
 真正要编译证伪的 probe 只在有候选时才发生——所以干净 staged 上新增开销 <1s（实测脚本
 自身约 0.1s），命中孤儿时 +1 个 TU 的 `-fsyntax-only`（约 1–3s）。

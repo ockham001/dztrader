@@ -10,7 +10,8 @@
 #   - docs/、根文档，或代码扫描根（apps/、libs/、strategies/、scripts/、cmake/、.github/
 #     与根构建/配置文件 CMakeLists.txt / CMakePresets.json / conanfile.py / package.json，
 #     以 scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES 为准；
-#     含 staged 删除的代码路径）：scripts/check_docs_links.py（工作区全仓扫描）
+#     含 staged 删除的代码路径；`git mv` 移出扫描根经 --no-renames 按删除路径触发）：
+#     scripts/check_docs_links.py（工作区全仓扫描）
 #
 # 提交标题的校验**不在**这里，见同目录的 commit-msg：git 到 pre-commit 阶段还没写
 # COMMIT_EDITMSG，此处读不到本次标题（#265 实测踩坑）。
@@ -35,10 +36,10 @@
 # 缺的只是把「代码改了」也当触发条件：现在 staged 代码扫描根（含删除整份代码文件）同样
 # 触发，判据仍是原脚本原样全跑、不裁口径。纯代码提交相对旧 hook 的增量 = docs links
 # 单跑耗时。实测（2026-12-19，Linux 7.0.0-48-generic x86_64 / 8 核，各 3 次取中位，同机；
-# 本机无 clang-format，staged 用 apps/ 下 .ts 文件、不含 C/C++ 段）：
-# `python3 scripts/check_docs_links.py` 3.78s、`check_log_format.py apps/ libs/ strategies/`
-# 1.71s；临时 index 暂存该 .ts 的纯代码提交：旧 hook 1.71s → 新 hook 5.50s（增量 3.79s）。
-# C/C++ 提交的 clang-format 与 include hygiene 耗时另计。头部目标因此从「<5 秒」按实改为
+# staged 用 apps/ 下 .ts 文件、不含 C/C++ 段）：`python3 scripts/check_docs_links.py` 3.78s、
+# `check_log_format.py apps/ libs/ strategies/` 1.71s；临时 index 暂存该 .ts 的纯代码提交：
+# 旧 hook 1.71s → 新 hook 5.50s（增量 3.79s）。C/C++ 提交另加 4 文件 clang-format 0.18s
+# （clang-format 21.1.8 现测 3 次中位）与 include hygiene。头部目标因此从「<5 秒」按实改为
 # 「<10 秒」。
 #
 # 逃生口：DZ_SKIP_HOOKS=1 git commit ...   （或 git commit --no-verify）
@@ -50,15 +51,17 @@ cd "$ROOT" || exit 0
 
 [ "${DZ_SKIP_HOOKS:-0}" = "1" ] && exit 0
 
+# --no-renames：`git mv` 默认按 R 报（只列新路径），移出代码扫描根时 D 为空、docs links
+# 不会触发（#988 审查实测的残余边界）。拆成 A+D 后，离开扫描根的旧路径走 deleted 触发。
 staged=()
 while IFS= read -r -d '' f; do
     staged+=("$f")
-done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+done < <(git diff --cached --no-renames --name-only --diff-filter=ACMR -z)
 
 deleted=()
 while IFS= read -r -d '' f; do
     deleted+=("$f")
-done < <(git diff --cached --name-only --diff-filter=D -z)
+done < <(git diff --cached --no-renames --name-only --diff-filter=D -z)
 
 if [ "${#staged[@]}" -eq 0 ] && [ "${#deleted[@]}" -eq 0 ]; then
     exit 0
@@ -66,6 +69,19 @@ fi
 
 fail=0
 detail() { printf 'pre-commit: %s\n' "$*" >&2; }
+
+# docs links 的符号索引覆盖这些代码根与根构建/配置文件（#988）：只改代码、删掉活跃
+# 文档仍反引号引用的符号时必须同样触发。清单的唯一真相源是
+# scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES；
+# scripts/tests/test_check_docs_links_hook.py 逐根/逐文件断言 hook 触发（staged 与
+# deleted 两条路径各验一次），脚本头改根而这里漏同步会直接测试红。
+is_docs_scan_path() {
+    case "$1" in
+        apps/*|libs/*|strategies/*|scripts/*|cmake/*|.github/*|\
+        CMakeLists.txt|CMakePresets.json|conanfile.py|package.json) return 0 ;;
+    esac
+    return 1
+}
 
 cpp=()
 tu=()
@@ -89,23 +105,14 @@ for f in "${staged[@]}"; do
     esac
     case "$f" in
         docs/*|AGENTS.md|README.md|GLOSSARY.md|CONTRIBUTING.md|THIRD_PARTY_NOTICES.md) need_docs=1 ;;
-        # docs links 的符号索引覆盖这些代码根与根构建/配置文件（#988）：只改代码、删掉活跃
-        # 文档仍反引号引用的符号时必须同样触发。清单的唯一真相源是
-        # scripts/check_docs_links.py 的 SYMBOL_SCAN_ROOTS / SYMBOL_SCAN_ROOT_FILES；
-        # scripts/tests/test_check_docs_links_hook.py 逐根/逐文件断言 hook 会触发，脚本头
-        # 改根而这里漏同步会直接测试红。
-        apps/*|libs/*|strategies/*|scripts/*|cmake/*|.github/*|\
-        CMakeLists.txt|CMakePresets.json|conanfile.py|package.json) need_docs=1 ;;
+        *) if is_docs_scan_path "$f"; then need_docs=1; fi ;;
     esac
 done
 
 # 删除整份代码文件会一并删掉它贡献的符号（#988）：staged 删除的代码路径也触发 docs
 # links。只暂存 docs/ 删除时保持既有行为（不触发）。
 for f in "${deleted[@]}"; do
-    case "$f" in
-        apps/*|libs/*|strategies/*|scripts/*|cmake/*|.github/*|\
-        CMakeLists.txt|CMakePresets.json|conanfile.py|package.json) need_docs=1 ;;
-    esac
+    if is_docs_scan_path "$f"; then need_docs=1; fi
 done
 
 PY=""
