@@ -17,6 +17,7 @@
 #include <SQLiteCpp/Transaction.h>
 
 #include <spdlog/spdlog.h>
+#include <sqlite3.h>
 
 #include <dztrader/date_time/date_time.h>            // Date (DzDate 距纪元天数 -> YYYYMMDD)
 #include <dztrader/dbschema/table_schema.h>          // build_upsert_sql（表声明 -> SQL）
@@ -331,6 +332,16 @@ bool PersistWriter::wait_flush(uint64_t token, std::chrono::milliseconds timeout
     return true;
 }
 
+uint64_t PersistWriter::committed_transaction_count() const noexcept {
+    return committed_transactions_.load(std::memory_order_relaxed);
+}
+
+int PersistWriter::on_commit_hook(void* context) {
+    static_cast<PersistWriter*>(context)->committed_transactions_.fetch_add(
+        1, std::memory_order_relaxed);
+    return 0;  // 0 = 允许提交（只观测，不否决提交）
+}
+
 // ============================================================================
 // Writer 线程主循环 (纯事件驱动, 无轮询)
 // ============================================================================
@@ -638,6 +649,9 @@ bool PersistWriter::try_open() {
         } else {
             open_trade_database();
         }
+        // #998 观测缝：每次建连挂 commit hook，统计写事务提交次数（跨重连累计）。
+        // 只计数、返回 0 放行提交，不改变任何写路径/提交语义。
+        (void)sqlite3_commit_hook(db_->getHandle(), &PersistWriter::on_commit_hook, this);
         connected_ = true;
         SPDLOG_INFO("{} db opened | path={}", db_label(), db_path_);
         return true;

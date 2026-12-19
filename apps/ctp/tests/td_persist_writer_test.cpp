@@ -392,9 +392,15 @@ TEST_F(TdPersistWriterTest, OpenConvergesToWalAfterReadLockClears) {
     ASSERT_TRUE(recorder_.wait_for_count(DZ_NOTIFY_ERROR, 1, std::chrono::seconds(2)));
 
     // 锁释放 → Writer 线程下一轮建连成功 → WAL 收敛 (flush 哨兵只会在提交成功后返回).
+    // 日志里的 `trade db schema ensure failed ... database is locked` 是本用例主动持
+    // SHARED 读锁触发的既定前置（验证锁释放后的自动收敛），不是外部锁争用。
+    // 60s 是防挂死的 liveness 上界（`wait_flush` 条件等待，提交完成即早退），不是性能
+    // 判据：#998 取证里 Windows runner 瞬时磁盘 stall 让同片并发 SQLite writer 测试单例
+    // 耗时 11–27s，原 10s 上界在健康机器上余量很大但会被该 stall 击穿；语义断言
+    // （WAL / 标记行保留 / 无改名副本）一条不松。
     reader.exec("COMMIT");
     writer.start_writer();
-    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(10)));
+    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(60)));
     EXPECT_EQ(scalar_text("PRAGMA journal_mode"), "wal");
     // 标记行保留 + 无备份副本: 健康库即使暂时不可读也不得被改名重建.
     EXPECT_EQ(scalar_int("SELECT COUNT(*) FROM orders WHERE order_id=7"), 1);
@@ -1010,13 +1016,18 @@ TEST_F(TdPersistWriterTest, InstrumentUnregisteredExchangeNamespacedRowPersists)
 // **同一个事务**里全部落库。这条用例是整个「107s → 0.4s」结论的可观察出口——
 // 逐行 enqueue 的旧实现下，`synchronous=FULL` 每条一次 fsync；攒批后一次提交。
 //
-// 断言的是**结果**（N 行都在、列值正确），不是「实现是不是一个事务」：批次大小是
-// PersistWriter 的内部机制，钉死它会让用例在合理的 drain 策略变化下变红。真正的
-// 性能判据在会话侧用例里（只发生一次批量入队）。
+// 判据（#998）：**语义判据** = 一个 30k 行批次恰好 1 次写事务提交 + 结果断言（N 行都在、
+// 首行/末行列值正确）。原墙钟判据 `EXPECT_LT(batch_elapsed, 3s)` 在 Windows ctp-master
+// runner 的瞬时磁盘/fsync stall 下假红：run 50520479024 同一单事务提交实得 26.24s（同片
+// 并发 SQLite writer 测试多例 11–27s），语义断言全过，代码仍是单事务。墙钟阈值赌的是
+// 机器负载，不是语义（flaky-tests 规则 4）。提交次数经写连接的 SQLite commit hook 观测
+// （`committed_transaction_count`）：逐行提交会变成 N 次提交 → 语义判据必红，与磁盘快慢
+// 无关；该观测缝不改变生产写路径/提交语义。
+// 批次与 flush 哨兵都在 `start_writer` 前入队 → 单个 drain 批次（同
+// BatchTransactionAtomicOnFailure），排除「数据批与哨兵分两批」的调度竞态干扰事务计数。
 TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
     PersistWriter writer(market_db_path_, "dztd_test", PersistRole::Market);
     writer.open();
-    writer.start_writer();
 
     std::vector<marketstore::InstrumentRecord> batch;
     // 3 万行 = 实盘 29811 行的量级（ADR 0071 实测：华鑫期货账户 29816 行）。
@@ -1038,19 +1049,22 @@ TEST_F(TdPersistWriterTest, InstrumentBatchPersistsEveryRow) {
         batch.push_back(std::move(record));
     }
     // 一批入队（等价于会话在 is_last 时的一次 flush）——不是 N 次 enqueue。
-    const auto batch_start = std::chrono::steady_clock::now();
     writer.enqueue(
         PersistTask{.kind = PersistTask::Kind::InstrumentBatch, .data = std::move(batch)});
-    ASSERT_TRUE(flush_writer(writer, std::chrono::seconds(30)));
-    const auto batch_elapsed = std::chrono::steady_clock::now() - batch_start;
+    const uint64_t flush_token = writer.enqueue_flush_signal();
+    const uint64_t commits_before = writer.committed_transaction_count();
+    writer.start_writer();
+    // 60s 只是防挂死的 liveness 上界（条件等待，提交完成即早退），不是性能判据：
+    // #998 取证里 Windows runner stall 下单批提交实得 26.24s。
+    ASSERT_TRUE(writer.wait_flush(flush_token, std::chrono::seconds(60)));
+    const uint64_t commits_after = writer.committed_transaction_count();
     writer.stop();
 
-    // AC1 的规模/耗时判据（#624）：3 万行一批落库必须远快于旧实现的 107s。
-    // **阈值故意取得极宽（3s）**：本仓惯例是 perf 档做无阈值基准，fast 档的耗时断言只抓
-    // 「退化成逐行 fsync」这个数量级回退（旧实现同数据量 ≈147s），不是把机器性能钉成
-    // 期望（`docs/unit-test-standard.md` §1.5 / §4.1）。实测本机 ≈0.15s，余量 20 倍。
-    EXPECT_LT(batch_elapsed, std::chrono::seconds(3))
-        << "a 30k-row batch must not degrade back to per-row fsync (old: ~147s)";
+    // AC1 的规模/语义判据（#624 / #998）：3 万行一批落库必须恰好一次事务提交，不得退回
+    // 逐行 fsync（旧实现同数据量 ≈147s；逐行提交会得到 N 次提交）。
+    EXPECT_EQ(commits_after - commits_before, 1u)
+        << "a 30k-row InstrumentBatch must commit in exactly one SQLite transaction "
+           "(per-row fsync regression would commit once per row)";
 
     EXPECT_EQ(scalar_market_int("SELECT COUNT(*) FROM instruments"), kRows)
         << "every row of one batch must be committed";
