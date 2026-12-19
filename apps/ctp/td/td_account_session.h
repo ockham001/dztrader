@@ -5,7 +5,7 @@
 //
 // 职责:
 // - 持有 CThostFtdcTraderApi + TdSpi (per-account 实例)
-// - 持有 OrderRefMap + TdStateMachine + PositionHolding map + 交易规则快照
+// - 持有 OrderRefMap + TdStateMachine + PositionBook（持仓集合与基准）+ 交易规则快照
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
 // - 资金操作（改密 / 出入金 / 银行余额 / 银行发起与冲正回调）已拆入 FundOperations
@@ -13,6 +13,9 @@
 // - 持久化编排（双写入者路由 / 登录 flush 屏障 / 合约装载批量缓冲 / 登录日装载读取）已拆入
 //   PersistCoordinator（#975 / ADR 0089 决策 1/2/3）；本类保留公开入口与组合根转发，
 //   登录日装载的业务基准（重放过滤 / 订单映射 / 成交均价 / seq）仍由本类应用。
+// - 持仓与基准（持仓集合 / 预冻结与释放 / 冻结对账 / 持仓查询累加器 / 基准就绪与重建 /
+//   跨日迁移 / 查询重试与超时）已拆入 PositionBook（#976 / ADR 0089 决策 1/2/3）；本类保留
+//   公开入口、组合根转发与 CTP 回调适配器。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
@@ -60,6 +63,7 @@
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
 #include "td/td_position.h"
+#include "td/td_position_book.h"
 #include "td/td_query_lane.h"
 #include "td/td_query_pacer.h"
 #include "td/td_report_filter.h"
@@ -698,7 +702,7 @@ public:
     /// 最近一轮持仓查询是否成功 (未知方向使整轮快照不可信时置 false).
     /// 与「登录收尾是否完成」分开暴露: 会话未登录 / 收尾未完成时本标志可能恒为 false,
     /// 拿它断言「未知方向按查询失败处置」会恒真 (issue #367 审查 F9).
-    bool position_query_ok() const noexcept { return position_query_ok_; }
+    bool position_query_ok() const noexcept { return position_book_.query_ok(); }
 
     /// 取走「跨交易日 → 主动登出」请求 (ADR 0049 决策 5 / 契约 td-data-sync §3 §7).
     /// 回报处理路径判定回报不能自证属于当前会话交易日时置位; TdApi::dispatch 在本事件处理完、
@@ -783,9 +787,6 @@ private:
     void handle_query_error_instrument(int ctp_request_id,
                                        int error_id,
                                        const std::string& error_msg);
-    void handle_query_error_position(int ctp_request_id,
-                                     int error_id,
-                                     const std::string& error_msg);
     void handle_query_error_trading_account(int ctp_request_id,
                                             int error_id,
                                             const std::string& error_msg);
@@ -960,10 +961,6 @@ private:
     void cancel_account_query_watchdog();
     /// 取消结算单确认看门狗定时器 (#488; 收到响应 / 断连 / 登出时清理).
     void cancel_settlement_confirm_timer();
-    /// 取消基准持仓查询的重试定时器 (查询成功 / 重试耗尽 / 断连时清理, 不留残留定时器).
-    void cancel_position_query_retry_timer();
-    /// 取消基准持仓查询单次尝试的超时定时器.
-    void cancel_position_query_timeout_timer();
 
     // === 登录收尾：结算单查询 (#739, 契约 td-status §2.2 / td-data-sync §4) ===
     /// 由登录收尾状态机进入 `kQuerySettlement` 时调用：状态机 LoadingInstruments ->
@@ -994,9 +991,10 @@ public:
     /// **seq 与落库都在 flush 时确定**（不在入队时）：
     /// - seq 必须是**写出那一刻**分配的，才能满足契约 td-data-sync §2 的两条不变量
     ///   「shm 帧序 = seq 序」与「同一事件帧与 DB 行同 seq」。若入队时就取号，同批次里
-    ///   紧跟着写的 `POSITION_INFO`（`push_position` 现场取号）或成交帧会拿到更大的 seq 抢先
-    ///   写出，随后 flush 出的这条父单帧 seq 更小 → 消费端 `admit` 按 `seq <= last_applied`
-    ///   直接吞掉（`libs/trading/src/td_ingest.cpp`），**这条带最新状态的帧静默丢失**。
+    ///   紧跟着写的 `POSITION_INFO`（`PositionBook::push_position` 现场取号）或成交帧会拿到
+    ///   更大的 seq 抢先写出，随后 flush 出的这条父单帧 seq 更小 → 消费端 `admit` 按
+    ///   `seq <= last_applied` 直接吞掉（`libs/trading/src/td_ingest.cpp`），**这条带最新
+    ///   状态的帧静默丢失**。
     /// - 落库也必须在 flush 时做同一件事，否则 DB 行的 seq 与帧 seq 分叉，回补覆盖区间算错。
     ///
     /// 由 `TdApi::run` 在每一批事件处理完之后调用 {@link flush_pending_order_reports}。
@@ -1064,26 +1062,6 @@ private:
     /// 只记日志不猜值; 调用方已把对应字段落成 UNKNOWN.
     void report_unknown_enums(const UnknownEnumSink& unknown);
 
-    /// 确保 holdings_ 中存在该合约的 PositionHolding (缺则创建).
-    /// exchange_hint 为空时回退查 instrument_exchange_map_.
-    PositionHolding* ensure_holding(const std::string& instrument_id,
-                                    const std::string& exchange_hint = {});
-
-    /// 查现有持仓, **不创建**（缺则返回 nullptr）。
-    ///
-    /// 与 `ensure_holding` 的区别在「没有该合约持仓」时的副作用：创建一条 `volume=0` 的
-    /// 空持仓会让 `push_position` 写出/落库一行**幽灵持仓**（`positions` 表按方向 upsert）。
-    /// 只读语义的路径（如「释放一个可能根本不存在的预冻结」）必须走本函数。
-    PositionHolding* find_holding(const std::string& instrument_id) noexcept {
-        const auto it = holdings_.find(instrument_id);
-        return it != holdings_.end() ? &it->second : nullptr;
-    }
-
-    /// 该合约是否为套利 / 组合合约 (product_class == DZ_PRODUCT_SPREAD).
-    /// 组合合约不参与持仓统计 (ADR 0049 决策 6): 持仓查询行 / 成交 / 委托冻结一律跳过;
-    /// 合约表未命中 (未加载) 返回 false —— 按普通合约处理, 不猜.
-    bool is_spread_instrument(const std::string& instrument_id) const;
-
     /// 回报交易日判死时的登出请求 (ADR 0049 决策 5): 首次判死置位 + 推 ERROR 通知并返回 true
     /// (调用方据此记 ERROR 日志并丢弃该回报); 已判死过返回 false (静默丢弃, 不重复通知).
     /// 判定本身在 judge_report_trading_day (纯函数, 可单测).
@@ -1100,53 +1078,6 @@ private:
     /// 必须在重放过滤器之后调用 (已在基准里的记录不构成假设失效证据).
     void check_replay_external_order(const OrderRecord& rpt);
 
-    /// 用 PositionHolding 单方向状态填充 DzPositionInfo (account/trading_day/seq).
-    void fill_position_info(DzPositionInfo& pos, const PositionHolding& h, DzDirection dir);
-
-    /// 推 DZ_FRAME_POSITION_INFO (2002): 分配 seq + 更新方向 seq + 可选持久化单行 upsert.
-    void push_position(PositionHolding& h, DzDirection dir, bool persist = true);
-
-    /// is_last 收口: 应用本轮查询累加器 (diff 推帧/零帧/活动委托重灌/PositionRebuild).
-    void apply_position_query();
-
-    /// **本地预冻结**（#582）：把一条即将发出的 leg 写进该合约的活动委托表。
-    ///
-    /// `place_order` 在 `ReqOrderInsert` **之前**逐 leg 调用它 —— 这一刻柜台可能已受理但
-    /// 回报还没到（可能几十毫秒）。这段窗口里如果不冻，第二个平仓请求查到的可用量还没扣掉
-    /// 第一笔，于是它按偏大的可用量算出 leg 并被柜台以「平仓不足」拒掉（本票要消除的竞态）。
-    /// 放在发送之前而不是 `ret == 0` 之后，是因为等待发送结果本身就在那个窗口里。
-    ///
-    /// 三个前置条件由调用方保证（都不在本函数里重复判断）：
-    /// - 会话 Ready（`place_order` 已门禁）；
-    /// - `position_baseline_ready_`（基准查询前没有可冻的持仓口径，与 `on_rtn_order` 同门）；
-    /// - 非套利/组合合约（持仓行本身不入账，冻结推导只对单腿合约有意义，同 `on_rtn_order`）。
-    ///
-    /// 开仓与未知开平不冻结（由 `PositionHolding::apply_pre_freeze` 决定），因此多笔开仓
-    /// 可以并发提交。
-    ///
-    /// @param holding 该合约的持仓对象（`nullptr` = 会话尚无该合约持仓，无可冻）
-    /// @param order_ref 该 leg 的柜台 `OrderRef`（内部按 CTP 12 位补零形态归一化）
-    /// @param leg 该 leg 的拆单决策（方向 / 真实开平 / 手数 —— 与发往柜台的报文同源）
-    void pre_freeze_leg(PositionHolding* holding,
-                        const std::string& order_ref,
-                        const PlannedLeg& leg);
-
-    /// **撤销预冻结**（#582）：按 `order_ref` 释放该 leg 的冻结。
-    ///
-    /// 两条调用路径，都是「这个 leg 不会有真实委托在柜台上」的情形：
-    /// 1. `ReqOrderInsert` 返回非 0（发送失败）；
-    /// 2. 柜台/交易所拒单（`on_rsp_order_insert` / `on_err_rtn_order_insert`）——
-    ///    拒单不走 `OrderStatus` 状态机（ADR 0067 决策 6），所以 `apply_order` 永远见不到它，
-    ///    必须在这里显式释放，否则冻结永久残留。
-    ///
-    /// 只删该 `order_ref` 一条 —— 同父单其它 leg 已真实发出，它们的冻结必须留着。
-    /// 未登记的 `order_ref` 是无操作（幂等），两条拒单路径先后到达同一条也不会重复释放。
-    void release_pre_freeze(PositionHolding* holding, const std::string& order_ref);
-
-    /// 把一次冻结变更按方向推 `POSITION_INFO`（`apply_pre_freeze` / `release_freeze` 共用）。
-    /// 无变更时什么都不做 —— 契约 §3 要求「未变化不推不落」。
-    void push_freeze_change(PositionHolding& h, const SideChange& change);
-
     /// 登录日装载 (契约 td-data-sync §3 / ADR 0045 决策 5): 只装当前交易日的订单/成交,
     /// 初始化 seq 计数器（取 DB / 分配器 / 当前内存值三者最大，不回退）与重放过滤器基准.
     /// 失败按登录失败路径处理 (返回 false). 只读连接读取由 `PersistCoordinator` 提供，
@@ -1162,35 +1093,6 @@ private:
     void buffer_order_rpt(const OnRtnOrderField& f);
     void buffer_trade_rpt(const OnRtnTradeField& f);
     void replay_buffered_reports();
-
-    /// 发起基准持仓查询链 (登录收尾阶段一, CTP 流控串行): 重置重试预算后开始首次尝试.
-    void req_qry_investor_position();
-    /// 发起一次基准持仓查询尝试 (首次或重试; 由 req_qry_investor_position 与重试定时器调用).
-    void req_qry_investor_position_once();
-    /// 一次基准持仓查询尝试失败: 预算内退避重试 (kPositionQueryMaxRetries /
-    /// kPositionQueryRetryInterval), 预算用尽则判本次登录失败 —— 停在
-    /// `PositionQueryFailed` (8/10「持仓查询失败」)、写 last_error、推 ERROR 通知,
-    /// 且不排任何定时器 (ADR 0049 决策 3; 失败态见 #790).
-    ///
-    /// 失败判据 (ADR 0049 决策 3; 判定分散在执行侧, 本函数只统一做计数/重试/停住):
-    /// - `ReqQryInvestorPosition` 返回非 0 (含 -3 流控, 同样计入预算);
-    /// - `is_last` 带错误 (`rsp_info` 存在且 `ErrorID != 0`; 缺少 `rsp_info` 不是错误, #885);
-    /// - 任一分片带错误 (粘滞标记, 不被后续干净分片覆盖);
-    /// - 单次尝试超时 (kPositionQueryTimeout);
-    /// - 未知方向使整轮快照不可信 (等价「查询结果不可用」).
-    /// 「查不到」不是失败: `is_last` 无错且零行 = 成功, 不经过本函数.
-    /// @param code 失败原因码 (position_rejected / position_timeout)
-    /// @param message 用户可读原因 (中文; 进 last_error.message 与失败通知)
-    /// @param log_reason 英文简短原因 (仅日志; 不是判据)
-    /// @param error_id CTP ErrorID (OnRspError 无 rsp_info 时为 -1; 超时 / 发送被拒 / 未知方向传 0)
-    void on_position_query_attempt_failed(TdFailureCode code,
-                                          std::string message,
-                                          std::string_view log_reason,
-                                          int error_id = 0);
-    /// 重试预算用尽的通知 (ERROR + popup=true; 文案见 position_query_failed_message).
-    void notify_position_query_failed(TdFailureCode code,
-                                      const std::string& reason,
-                                      int error_id = 0);
     /// 发起资金查询 (登录收尾阶段二; 只在持仓查询成功后发起).
     void req_qry_trading_account();
     /// 持仓查询成功 + 资金查询完结后的统一收尾:
@@ -1352,67 +1254,11 @@ private:
     std::unique_ptr<ReportFilter> report_filter_;
     /// 每单成交累计 (委托成交均价的唯一累源; 登录日装载时由当日成交重建, 契约 §3).
     OrderTradeAvgTracker order_avgs_;
-    /// 持仓查询累加器 (同一 (instrument, direction) 多行合并; 仅主线程).
-    struct PositionQueryKey {
-        std::string instrument_id;
-        int8_t direction = 0;
-        bool operator==(const PositionQueryKey&) const = default;
-    };
-    struct PositionQueryKeyHash {
-        size_t operator()(const PositionQueryKey& k) const noexcept {
-            size_t h = std::hash<std::string>{}(k.instrument_id);
-            h ^= static_cast<size_t>(static_cast<uint8_t>(k.direction)) + 0x9e3779b9u + (h << 6) +
-                 (h >> 2);
-            return h;
-        }
-    };
-    struct PositionQueryAgg {
-        std::string exchange_id;  // 查询行自带 (holding 交易所回退来源)
-        int64_t volume = 0;
-        int64_t yd = 0;
-        double cost = 0.0;
-        double volume_multiple = 0.0;  // 合约乘数 (均价换算: cost / (volume * multiple))
-        int64_t ctp_frozen = 0;        // LongFrozen+ShortFrozen, 仅冻结对账 WARN
-    };
-    std::unordered_map<PositionQueryKey, PositionQueryAgg, PositionQueryKeyHash>
-        position_query_agg_;
-    /// 基准就绪: 首个成功查询应用后置位; 断线清空. 无周期查询, 只在登录链重建.
-    bool position_baseline_ready_ = false;
-    /// 持仓查询在途 (同一时刻只允许一条查询链: CTP 在途查询流控只有 1 笔).
-    bool position_query_in_flight_ = false;
-    /// 每请求 token: 超时定时器只对其对应的查询生效 (防误清新查询的 in_flight).
-    uint64_t position_query_token_ = 0;
-    /// 当前持仓查询的 CTP request_id: 迟到响应 (超时后被下一轮取代) 据此丢弃.
-    int position_query_request_id_ = 0;
-    /// 本轮持仓查询明细组 (is_last 时由累加器物化, 供 PositionRebuild 重灌, spec §3.2).
-    std::vector<DzPositionInfo> position_query_group_;
-    /// 本轮是否已 enqueue PositionRebuild (幂等防御: 迟到的重复 is_last 不得用已消费的
-    /// 空组再次重灌清空 DB).
-    bool position_rebuild_consumed_ = false;
-    /// 本轮持仓查询出现过读不懂的方向: 整轮快照不可信, is_last 时按查询失败处置
-    /// (不改表、保留上次已知快照).
-    bool position_query_unknown_direction_ = false;
-    /// 本轮持仓查询收到过带 `rsp_info` 且 `ErrorID != 0` 的任意分片 (#790 / #885): 任一分片
-    /// 命中即置, 后续干净分片**不得覆盖** —— 错误已经发生, 整轮结果的可用性已不可信。
-    /// 空 `rsp_info` 不是错误信息, 不置本标记。
-    bool position_query_error_sticky_ = false;
-    /// 粘滞错误的 CTP ErrorID (仅来自带 `rsp_info` 且 `ErrorID != 0` 的分片;
-    /// 默认 0 不会被该路径置位).
-    int position_query_error_id_ = 0;
-    /// 粘滞错误的中文原因 (进 last_error.message 与失败通知; 英文日志原因另传)。
-    std::string position_query_error_message_;
     /// 登录收尾状态机 (spec §4.2): 持仓查询成功 + 资金查询完结才可收尾;
     /// 持仓查询重试耗尽 → 失败终态, 不转 Ready (ADR 0049 决策 3).
     LoginFinalizer finalizer_;
-    /// 最近一轮持仓查询是否成功 (未知方向使整轮快照不可信时置 false; 资金行守卫读它).
-    bool position_query_ok_ = false;
-    /// 基准查询已重试次数 (登录/重连链起点清零; 预算见 kPositionQueryMaxRetries).
-    int position_query_retries_ = 0;
     /// 无会话拒单 seq 分配器 (可空; 登录日装载据此抬高 seq 计数器).
     AccountSeqAllocator* seq_allocator_ = nullptr;
-
-    /// 持仓 map: instrument_id -> PositionHolding (设计 §6)
-    std::unordered_map<std::string, PositionHolding> holdings_;
 
     /// 合约表装载预留容量（#578）：实测生产库 17465 条（`.dztrader_dev/db/trade.db`，6 家
     /// 交易所），取整到 2 万 —— 同量级预留，一次性消除载入期反复 rehash。两条装载期 map
@@ -1451,10 +1297,6 @@ private:
     /// 必须是**本会话独占的 id**，不能用 `TimerQueue` 的 tag 去重：队列是进程级共享的
     /// （一进程多账户），tag 全局唯一会让第二个账户的武装被静默忽略（#508 审查发现）。
     dztrader::core::TimerQueue::TimerId account_query_timer_id_ = 0;
-    /// 基准持仓查询重试定时器 id (失败后 3s 重试; 0 = 无挂起)
-    dztrader::core::TimerQueue::TimerId position_query_retry_timer_id_ = 0;
-    /// 基准持仓查询单次尝试的超时定时器 id (5 分钟; 响应/失败后取消)
-    dztrader::core::TimerQueue::TimerId position_query_timeout_timer_id_ = 0;
     /// 会话存活令牌: 未跟踪的查询链定时器回调先检查它, 防 logout erase 后 UAF.
     std::shared_ptr<void> alive_token_ = std::make_shared<int>(0);
     /// 代际失效: 断线时自增, 使已挂起定时器回调失效 (避免陈旧回调误触发)
@@ -1553,6 +1395,9 @@ private:
     /// 持久化编排组件（#975 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与两个外部
     /// 写入者引用（所有权不变）；同样声明在全部被注入成员之后，保证初始化/析构顺序。
     PersistCoordinator persist_;
+    /// 持仓与基准组件（#976 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；声明在
+    /// 全部被注入成员与 persist_ 之后，保证初始化/析构顺序满足依赖。
+    PositionBook position_book_;
 };
 
 }  // namespace dztrader::ctp
