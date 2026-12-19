@@ -192,7 +192,14 @@ public:
     /// 提交成功返回 true; 超时 / 批最终失败 / 退出排空失败返回 false.
     bool wait_flush(uint64_t token, std::chrono::milliseconds timeout);
 
+    /// 已提交写事务计数（#998 观测缝）：经连接上的 SQLite commit hook 累计，跨重连递增，
+    /// 提交被拒绝/回滚不计数。只给测试作语义判据（断言一批合约在一笔事务里落库，不依赖
+    /// 墙钟）；生产路径不读，不参与任何决策，写路径行为不变。
+    [[nodiscard]] uint64_t committed_transaction_count() const noexcept;
+
 private:
+    /// SQLite commit hook（写事务提交前触发）：递增 committed_transactions_ 后返回 0 放行。
+    static int on_commit_hook(void* context);
     /// 建连尝试 (open()/Writer 线程): 按角色打开对应库 -> 连接级 PRAGMA -> 语句失效重建.
     /// 失败返回 false 并记录 last_error_.
     bool try_open();
@@ -289,6 +296,9 @@ private:
     /// flush 哨兵: token -> promise (Writer 线程 set_value/set_exception). 受 mtx_ 保护.
     uint64_t next_flush_token_ = 1;
     std::unordered_map<uint64_t, std::promise<void>> pending_flushes_;
+
+    /// 已提交写事务计数 (#998 观测缝): 仅 Writer 线程经连接 commit hook 递增, 跨重连累计.
+    std::atomic<uint64_t> committed_transactions_{0};
 
     /// 通知分级状态 (Writer 启动后仅 Writer 线程访问; open() 首次建连在主线程访问,
     /// 两者不并发).
