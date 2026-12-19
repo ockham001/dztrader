@@ -122,7 +122,6 @@ PositionBook::PositionBook(Dependencies deps)
     : account_id_(deps.account_id),
       trading_day_(deps.trading_day),
       instruments_(deps.instruments),
-      report_filter_(deps.report_filter),
       event_writer_(deps.event_writer),
       timer_queue_(deps.timer_queue),
       seq_counter_(deps.seq_counter),
@@ -270,7 +269,7 @@ void PositionBook::push_freeze_change(PositionHolding& h, const SideChange& chan
 // 持仓查询累加器 / 基准重建 / 查询重试与失败出口
 // ============================================================================
 
-void PositionBook::apply_position_query() {
+void PositionBook::apply_position_query(const ReportFilter& report_filter) {
     bool any_change = false;
     bool any_gone = false;
     std::unordered_set<PositionQueryKey, PositionQueryKeyHash> group;
@@ -305,7 +304,7 @@ void PositionBook::apply_position_query() {
         }
     }
     // 活动平仓挂单全量种入 (含外部单; rebuild 内部按合约过滤), 先于重灌组构建
-    auto orders = report_filter_.active_orders(trading_day_);
+    auto orders = report_filter.active_orders(trading_day_);
     std::vector<ActiveOrderUpdate> updates;
     updates.reserve(orders.size());
     for (const auto& o : orders) {
@@ -347,7 +346,8 @@ void PositionBook::apply_position_query() {
     position_baseline_ready_ = true;
 }
 
-bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f) {
+bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f,
+                                         const ReportFilter& report_filter) {
     if (!query_channel_.query_generation_current() ||
         f.request_id != query_channel_.position_request_id()) {
         return false;
@@ -466,7 +466,7 @@ bool PositionBook::handle_query_response(const OnRspQryInvestorPositionField& f)
         position_query_ok_ = true;
         if (!position_rebuild_consumed_) {
             position_rebuild_consumed_ = true;
-            apply_position_query();
+            apply_position_query(report_filter);
         }
         if (finalizer_.phase() == Phase::kQueryPosition) {
             finalizer_.on_position_done();

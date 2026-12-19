@@ -4,15 +4,16 @@
 // AccountSession: 单账户会话管理 (设计 §1.1 多账户路由)
 //
 // 职责:
-// - 共享 CThostFtdcTraderApi 指针（生命周期归 LoginFlow：per-account TdSpi 由其持有）
-// - 持有 OrderRefMap + TdStateMachine + PositionBook（持仓集合与基准）+ 交易规则快照
-// - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
-// - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
+// - 组合根与共享会话事实（TdStateMachine、交易日、seq/request 计数器、合约表与规则快照、
+//   代际与存活令牌、持久化/查询通道依赖）的持有者
+// - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)，作为 CTP 回调适配器
+// - 公开入口薄转发到六个职责组件；跨域流程按既有顺序显式编排（ADR 0089 决策 3）
+// - 组合根保留资金行帧（DZ_FRAME_TRADING_ACCOUNT）写出；订单回报帧与订单/成交落库已归 OrderManager
 // - 资金操作（改密 / 出入金 / 银行余额 / 银行发起与冲正回调）已拆入 FundOperations
 //   （#974 / ADR 0089 决策 1/2/3）；本类保留公开入口与 CTP 回调适配器作组合根转发。
 // - 持久化编排（双写入者路由 / 登录 flush 屏障 / 合约装载批量缓冲 / 登录日装载读取）已拆入
 //   PersistCoordinator（#975 / ADR 0089 决策 1/2/3）；本类保留公开入口与组合根转发，
-//   登录日装载的业务基准（重放过滤 / 订单映射 / 成交均价 / seq）仍由本类应用。
+//   登录日装载的业务基准（重放过滤 / 订单映射 / 成交均价 / seq）由 OrderManager 应用。
 // - 持仓与基准（持仓集合 / 预冻结与释放 / 冻结对账 / 持仓查询累加器 / 基准就绪与重建 /
 //   跨日迁移 / 查询重试与超时）已拆入 PositionBook（#976 / ADR 0089 决策 1/2/3）；本类保留
 //   公开入口、组合根转发与 CTP 回调适配器。
@@ -22,7 +23,10 @@
 // - 登录链（CTP API/SPI 生命周期与 open()/disconnect() 编排 / 认证 / 登录 / 结算确认 /
 //   合约加载 / 结算单查询 / 登录收尾 / 相关看门狗 / 失败出口 / 代际管理）已拆入 LoginFlow
 //   （#978 / ADR 0089 决策 1/2/3）；本类保留公开入口、CTP 回调适配器与组合根编排
-//   （登录日切换与基准装载、登录收尾 kReplay 的组合根步骤、OnRspError 路由）。
+//   （登录日切换与基准装载、OnRspError 路由）。
+// - 订单（下单校验 / 风控 / 拆单 / 撤单 / 委托与成交回报 / 重放过滤 / 父单聚合 / 成交均价 /
+//   待推回报队列 / 回放缓冲 / 合规计数与暂停 / 跨日登出请求）已拆入 OrderManager
+//   （#979 / ADR 0089 决策 1/2/3）；本类只保留公开入口转发、CTP 回调适配器与组合根编排。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
@@ -67,14 +71,13 @@
 #include "td/td_login_finalize.h"
 #include "td/td_login_flow.h"
 #include "td/td_notify_types.h"
+#include "td/td_order_manager.h"
 #include "td/td_persist_coordinator.h"
 #include "td/td_persist_records.h"
 #include "td/td_persist_writer.h"
 #include "td/td_position_book.h"
 #include "td/td_query_channel.h"
 #include "td/td_query_pacer.h"
-#include "td/td_report_filter.h"
-#include "td/td_risk_gate.h"
 #include "td/td_state.h"
 #include "td/td_trading_rules.h"
 
@@ -87,32 +90,6 @@ namespace dztrader::ctp {
 /// 账户会话 UI 通知回调 (登录 flush 屏障超时等; 在 TdApi 主循环线程同步调用).
 /// 别名到进程内唯一类型 TdNotifyFn (td_notify_types.h); 空 = 仅日志 (不通知 UI).
 using AccountNotifyFn = TdNotifyFn;
-
-/// 撤单处置结果（#583 / ADR 0067 决策 5）。
-///
-/// 语义是「td 对这笔撤单请求**做了什么**」，**不是**柜台的受理结果：柜台是否接受由随后的
-/// `ORDER_REPORT` 体现（正常转 `CANCELLED`，撤单在途被成交吃掉则落 `ALL_TRADED` 等，
-/// 契约 td-order「撤单定位语义」）。
-///
-/// 为什么必须是三态：AUTO 拆单后一个父单有 N 条 leg，撤单要对**每条未终态 leg** 各发一次
-/// 请求（ADR 0067 决策 3/5）。bool 把「全部发出」与「部分 leg 本地失败」混成同一个 false，
-/// 调用方无法区分「用户点了个已结束的单」（正常）和「有 leg 没撤出去」（要排查/告警）。
-///
-/// 公开 C API `dz_cancel_order` **不受影响**，仍是 bool —— 它表达「帧是否写入事件通道」，
-/// 与柜台受理和本枚举都无关（策略侧语义不变）。
-enum class CancelOutcome : uint8_t {
-    /// 该父单有未终态 leg，且全部撤单请求都已发出（柜台受理与否见 ORDER_REPORT）。
-    AllSent = 0,
-    /// 该父单有未终态 leg，但**不是全部**请求都发了出去：某条 leg 缺定位上下文 / 定位字段
-    /// 不可用 / `ReqOrderAction` 返回非 0 / 执行环境缺失（`api_` 为空）。含「一条都没发出去」
-    /// ——它同样表示「有可撤的 leg 但没能全部发出去」，需要的运维动作与部分发出相同（查日志），
-    /// 因此不单列第四态。**不要把这类环境故障归进 `NothingToCancel`**：那会把「该撤没撤成」
-    /// 记成「本来就没得撤」，调用方（TdApi）的日志级别与排查信号会一起丢失。
-    PartiallySent = 1,
-    /// 没有可撤的 leg：会话未就绪 / 订单未登记（没有任何撤单定位信息）/ 全部 leg 已终态 /
-    /// 基准里没有该父单且无任何定位上下文。属正常竞态（用户点撤单时单已成交/已撤）。
-    NothingToCancel = 2,
-};
 
 class AccountSession {
 public:
@@ -295,38 +272,17 @@ public:
     /// （默认 0）不产生任何拒单。
     /// 失败 (非 Ready / 未知合约 / 枚举非法 / 风控拒绝 / instrument 未就绪 / 规划失败 /
     /// CTP 返回非 0) 记日志, 不抛异常.
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发并传入组合根的 `position_book_`。
     void place_order(const DzOrderReq& req);
 
-    /// 撤单目标的内部统计（单笔撤单与批量撤单共用同一份发送实现）。
-    struct CancelSendResult {
-        std::size_t sent = 0;
-        std::size_t failed = 0;
-        /// 候选 leg 数（恒等于 sent + failed：执行环境缺失时全部计入 failed）
-        std::size_t candidates = 0;
-        /// 该父单**没有撤单定位上下文**，且无法从重放过滤器证明其已全部终态（`OrderRefMap`
-        /// 查不到：从未回报过，或登录日装载时没有任何定位字段可重建）。此时一条都没尝试——
-        /// **不是「已结束」**，批量撤单必须把它算 `failed` 而不是 `skipped`，否则用户会看到
-        /// 「已跳过（已结束）」，而实际那笔单还挂着。若父单已确认全部终态（典型：本地拒单从未
-        /// 发出、重启后无定位字段可重建），则不算本标记——确实没有可撤的东西，归 `skipped`。
-        bool context_missing = false;
-    };
+    /// 撤单目标的内部统计（定义位于 `OrderManager`；保留本别名保持源码兼容）。
+    using CancelSendResult = OrderManager::CancelSendResult;
 
-    /// **批量撤单**的父单粒度计数（`cancel_orders_batch` 的返回值；契约 td-order
-    /// 「批量撤单」的四个计数）。
-    struct BatchCancelCounts {
-        /// **是否真的执行了枚举与发送**。false = 未就绪（一条都没尝试），
-        /// 此时四个计数恒 0——调用方必须据本标志报错，**不得**把 0 当成「匹配到 0 笔」。
-        /// 这是契约 rest §2.9.8 的「不用 0 冒充数据」在写端点上的同一口径：`matched=0` 与
-        /// 「没执行」是两件事，混起来用户会以为「确实没有可撤的单」。
-        bool executed = false;
-        int32_t matched = 0;
-        int32_t accepted = 0;
-        int32_t skipped = 0;
-        int32_t failed = 0;
-        int32_t leg_failed = 0;
-    };
+    /// **批量撤单**的父单粒度计数（定义位于 `OrderManager`；保留本别名保持源码兼容）。
+    using BatchCancelCounts = OrderManager::BatchCancelCounts;
 
     /// **撤单发送的唯一实现**（`cancel_order` 与 `cancel_orders_batch` 共用）。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     ///
     /// 抽出本函数的唯一理由：批量撤单如果需要自己再走一遍「取候选 leg → 逐 leg 构造定位 →
     /// 发送 → 计数」，两份实现必然漂移（一处跳过终态、另一处忘了跳过，或一处用方式 A 优先、
@@ -340,6 +296,7 @@ public:
 
     /// 合规计数（#585 / ADR 0070 决策 3）：撤单笔数按**实际发出的报文**（leg）计，
     /// 重复撤单按父单判一次。抽出来因为两个撤单入口都要调它，且必须用同一个 `order_id`。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     void record_cancel_sent(DzOrderId order_id, const CancelSendResult& result);
 
     /// 撤单: 撤该父单**全部未终态 leg**（#583 / ADR 0067 决策 5），每条 leg 各构造一次
@@ -354,14 +311,15 @@ public:
     ///
     /// @return {@link CancelOutcome}：全部发出 / 部分发出 / 无可撤。调用方（TdApi）据此
     ///   分级日志；柜台的受理结果经 ORDER_REPORT 体现，不在返回值里。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     CancelOutcome cancel_order(DzOrderId order_id);
 
     /// **批量撤单**（#586 / 合规文档 5.5.2 条 / 契约 td-order「批量撤单」；UI 留证入口见
     /// ADR 0070 决策 4）：按条件（账户 + 可选合约）撤掉一批父单，并回报父单粒度的计数。
     ///
     /// 范围**按条件而非勾选**：`instrument_id` 空串 = 该账户全部可撤委托。范围按
-    /// `report_filter_` 的委托表取（leg 终态的唯一真相源），**不查库**——查库会把只读路径
-    /// 引入写端点，且库里只有父单聚合行、看不到「父单未终态但个别 leg 已终态」这个形态。
+    /// `OrderManager` 重放过滤器的委托表取（leg 终态的唯一真相源），**不查库**——查库会把
+    /// 只读路径引入写端点，且库里只有父单聚合行、看不到「父单未终态但个别 leg 已终态」这个形态。
     ///
     /// 每个范围内的父单走与 {@link cancel_order} **完全相同**的逐 leg 发送逻辑（同一份实现，
     /// 不复制），然后按结果归入三类之一：
@@ -377,6 +335,7 @@ public:
     ///   **不发送任何请求**，返回 `executed == false` 且计数全 0——调用方据此把 RSP 的
     ///   `error_id` 置非 0，而不是报「0 笔成功」（契约 rest §2.9.8 的「不用 0 冒充数据」
     ///   在写端点上的同一口径）。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     BatchCancelCounts cancel_orders_batch(const std::string& instrument_id);
 
     // === 修改密码（契约 td-account-ops「修改密码」/ #931） ===
@@ -512,7 +471,7 @@ public:
     /// 过滤器基准、order_ref），没有它们就没有可失败的断言——用「状态机没变」断言的话，
     /// 无论有没有守卫都会绿（docs/unit-test-standard.md §1.1 的失效测试形态）。
     int32_t trading_day_for_test() const noexcept { return trading_day_; }
-    /// 测试夹具专用：把一条 `order_ref → order_id` 登记进 `order_ref_map_`。
+    /// 测试夹具专用：把一条 `order_ref → order_id` 登记进订单映射（`OrderManager` 持有）。
     /// 存在的唯一理由：**下单被拒的两路**（`on_rsp_order_insert` /
     /// `on_err_rtn_order_insert`）先按 OrderRef 查本地单，查不到就直接返回、不写回报也不
     /// 通知。生产里这条映射由 `place_order()` 在 `ReqOrderInsert` 之前写入；#907 起测试经
@@ -525,12 +484,12 @@ public:
     /// `rsp_info->ErrorID`，因为撤单通知不构建委托回报、不需要 order_id），它们的用例
     /// 无需调用本函数。
     void seed_order_ref_for_test(const std::string& order_ref, DzOrderId order_id) {
-        order_ref_map_.insert_by_order_ref(order_ref, order_id);
+        order_manager_.seed_order_ref(order_ref, order_id);
     }
     /// 测试夹具专用：驱动生产 `flush_pending_order_reports()`（生产由 `TdApi::run` 每批
     /// 事件之后调用）。本夹具不跑 `TdApi::run`，因此「同一父单多 leg 变化只推一帧」必须显式
     /// 走到这个轮末收口点——否则读到的是「一帧都没有」，断言退化成空转。
-    void flush_pending_order_reports_for_test() { flush_pending_order_reports(); }
+    void flush_pending_order_reports_for_test() { order_manager_.flush_pending_order_reports(); }
     /// 测试夹具专用：驱动生产 `req_qry_instrument()`（LoginFlow 实现；会话须在
     /// `LoadingInstruments`）。
     void request_instrument_query_for_test();
@@ -623,10 +582,10 @@ public:
     /// account_id)`）。不参与三层拍平：它是账户级止损开关，不是每合约下单规则。
     ///
     /// @param paused true = 暂停；false = 恢复
-    void set_trading_paused(bool paused) noexcept { trading_paused_ = paused; }
+    void set_trading_paused(bool paused) noexcept { order_manager_.set_trading_paused(paused); }
 
     /// 当前暂停状态（`TdApi` 推状态帧时取；测试夹具直接断言）。
-    [[nodiscard]] bool trading_paused() const noexcept { return trading_paused_; }
+    [[nodiscard]] bool trading_paused() const noexcept { return order_manager_.trading_paused(); }
 
     /// 合约字典持久化开关（#624 / ADR 0071 决策 5 / 契约 td-config §2.2 的 `sync_instruments`）。
     ///
@@ -653,7 +612,7 @@ public:
 
     /// 当前合规计数器（契约 td-status §2.3 的 `ext.compliance`；`TdApi` 推送状态帧时取）。
     [[nodiscard]] const ComplianceCounters& compliance_counters() const noexcept {
-        return compliance_.counters();
+        return order_manager_.compliance_counters();
     }
 
     /// 测试夹具专用：缩短合约加载超时时长（默认 5 分钟）。
@@ -663,7 +622,7 @@ public:
     /// 测试夹具专用：缩短资金查询看门狗时长（默认 5 分钟）。
     /// 与 `set_instruments_load_timeout_for_test` 同用途：让「真 TimerQueue 回调」可测。
     void set_trading_account_query_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：把一条 leg 的撤单定位上下文登记进 `order_ref_map_`（可多次调用以模拟
+    /// 测试夹具专用：把一条 leg 的撤单定位上下文登记进订单映射（可多次调用以模拟
     /// 多 leg 父单 —— 每次登记一条 leg，互不覆盖）。
     ///
     /// 存在的唯一理由：生产里这条上下文由 `place_order()` 在每条 leg 发单成功后登记；撤单夹具
@@ -672,7 +631,7 @@ public:
     /// 「N 个 leg 各发一次」。
     /// 注入的结构与 `place_order()` 写入的完全一致（见 td_account_session_pure.h）。
     void seed_cancel_context_for_test(DzOrderId order_id, const CancelContext& ctx) {
-        order_ref_map_.insert_cancel_context(order_id, ctx);
+        order_manager_.seed_cancel_context(order_id, ctx);
     }
     /// 测试夹具专用：该父单已登记的 leg 撤单上下文 `OrderRef` 列表（登记顺序）。
     ///
@@ -681,15 +640,7 @@ public:
     /// AC 在线上报文层只能表现为「三条 `OrderSysID` 各不相同」。leg 身份的另一半（每条 leg
     /// 自己的 `OrderRef` 各占一条、互不覆盖）在这一层断言，两层合起来才等于 AC 的本意。
     std::vector<std::string> cancel_leg_refs_for_test(DzOrderId order_id) const {
-        const std::vector<CancelContext>* contexts = order_ref_map_.find_cancel_contexts(order_id);
-        std::vector<std::string> refs;
-        if (contexts != nullptr) {
-            refs.reserve(contexts->size());
-            for (const CancelContext& ctx : *contexts) {
-                refs.push_back(ctx.order_ref);
-            }
-        }
-        return refs;
+        return order_manager_.cancel_leg_refs(order_id);
     }
     /// 测试夹具专用：注入会话级 `FrontID` / `SessionID`（方式 B 撤单定位）。
     ///
@@ -697,8 +648,7 @@ public:
     /// 显式注入——否则 front/session 恒 0，方式 B 永远不可用，多 leg 撤单在**会话内**的
     /// 「逐 leg 各发一次」就没有可证伪的观察面（只能靠 seed 上下文的旁路）。
     void set_session_ids_for_test(int32_t front_id, int32_t session_id) {
-        session_front_id_ = front_id;
-        session_session_id_ = session_id;
+        order_manager_.set_session_ids(front_id, session_id);
     }
     /// 测试夹具专用：驱动生产 `load_trading_day_baseline()`（会话须先 `set_trading_day`）。
     ///
@@ -706,7 +656,7 @@ public:
     /// 只验「进程重启 → 登录日装载重建 → 重启前的挂单仍可撤」，不必驱动完整登录链
     /// （假 CTP 库 / TestHarness 已可在无柜台环境驱动登录链，见 #906/#908）。本函数直接走
     /// 装载入口且不碰 `api_`；装载失败返回 false（生产由 `on_rsp_user_login` 按登录失败处理）。
-    bool load_trading_day_baseline_for_test() { return load_trading_day_baseline(); }
+    bool load_trading_day_baseline_for_test() { return order_manager_.load_trading_day_baseline(); }
 
     /// 手动刷新请求（契约 td-refresh）：Ready 时置脏一次并返回 true；
     /// 非 Ready / 已离开会话返回 false（调用方记 WARN，不改变账户状态）。
@@ -723,9 +673,7 @@ public:
     /// 用完本会话之后取走并走既有 disconnect 路径登出 —— 登出会 erase 会话, handler 不能自毁.
     /// 取走即清零 (单次语义: 同一会话只请求一次登出).
     bool take_cross_day_logout_request() noexcept {
-        const bool requested = cross_day_logout_requested_;
-        cross_day_logout_requested_ = false;
-        return requested;
+        return order_manager_.take_cross_day_logout_request();
     }
 
     /// 未知枚举累计计数 (按种类). TdApi 在拼状态帧 ext 时读取.
@@ -733,6 +681,7 @@ public:
 
     /// 重推各追加流最后一条 (委托/成交, 原 seq 直接写帧, 不落库不过滤器,
     /// spec §4.2 "最后一条重推"). 由 TdApi 在 Ready 广播之后调用.
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     void repush_last_records();
 
     /// 注入独立只读连接提供器 (TdApi 注入, 供登录日装载用; 可空).
@@ -747,20 +696,6 @@ public:
 
 private:
     // === 内部辅助 ===
-    /// 推送一条跨日登出状态机通知（`request_cross_day_logout` 唯一使用；登录链失败出口的
-    /// 推送实现已随登录链迁入 `LoginFlow::push_notification`）。
-    ///
-    /// `!notif`（状态机拒绝转移）或 `notify_` 为空时早退；`notify_` 抛异常只记日志，由共享
-    /// 实现 `push_session_notification` 兜底。异常不逃逸（通知是辅助通道）。
-    ///
-    /// **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
-    ///   prose 大小写与句号) 对第三实参生效; 提取口径是「实参表内首个字符串字面量」, 因此
-    ///   前两个实参须保持变量/表达式形态 (message 由 `*_failed_message` 构造), 不要在实参里
-    ///   直接写字面量。prose 与调用起始跨行也被覆盖。
-    void push_notification(const std::optional<TdNotification>& notif,
-                           const std::string& message,
-                           std::string_view prose);
-
     // === OnRspError 收口（#968：从 on_rsp_error 拆出的命名辅助） ===
     /// OnRspError 查询类错误统一入口：代际守卫 → error_id/error_msg 计算 → route_query_error。
     void handle_query_rsp_error(int ctp_request_id,
@@ -775,34 +710,6 @@ private:
     void handle_query_error_unmatched(int ctp_request_id,
                                       int error_id,
                                       const std::string& error_msg);
-
-    /// 合规阈值越限统一出口（#585 / ADR 0070 决策 8）：逐条记 WARN 日志 + `NOTIFY_UI` 弹窗。
-    ///
-    /// **不复用风控拒绝帧**（ADR 0070 决策 8）：`DZ_FRAME_TD_RISK_REJECT` 承载「拦截」语义，
-    /// 预警是「没拦、只提醒」，混用会让下游把预警误读成单被拒。因此这里只有通知通道。
-    /// `popup = true`：验收要求「对接警示」可截图（常驻 toast），非 toast 的通知只有消息
-    /// 中心可见——ADR 0070 / TZQX-0004 的验收形态依赖它，属 ADR 0080 白名单之外的既有强制项。
-    /// 异常不逃逸（通知是辅助通道；与 `notify_order_rejected` 同口径）。
-    void emit_compliance_alerts(const std::vector<ComplianceAlert>& alerts);
-
-    /// 柜台拒单统一出口（契约 notify-ui / ADR 0060 决策 1 白名单）：级别 WARN。
-    ///
-    /// 覆盖四条路径：`OnRspOrderInsert`（同步拒单）、`OnErrRtnOrderInsert`（交易所拒单）、
-    /// `OnRspOrderAction` / `OnErrRtnOrderAction`（撤单被拒）。此前这些路径**只写日志**，
-    /// 拒单原因（如「CTP:平今仓位不足」）到不了 UI——用户看不到策略为什么没成交。
-    ///
-    /// 是否出常驻 toast 由 {@link is_insufficient_funds_reject} 判据在调用点决定
-    /// （ADR 0080 决策 3 的 toast 白名单）：柜台「资金不足」类拒单需要操作员第一时间补资金，
-    /// 传 `popup = true`；其余拒单（策略试探、跨期套利的高频同类拒单）只进消息中心
-    /// （`popup = false`），常驻会把界面堆满。去重折叠由 dzweb 统一做（ADR 0060 决策 4），
-    /// 本函数不限频。异常不逃逸（通知是辅助通道）。
-    ///
-    /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
-    /// @param popup 是否出常驻 toast（false = 只进消息中心）
-    void notify_order_rejected(const std::string& message, bool popup);
-
-    /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
-    void write_order_rpt(const DzOrderReport& rpt);
 
 public:
     /// 把一个**待推**的父单聚合行排入本处理轮次的合并队列（#581 / ADR 0067 决策 8）。
@@ -823,94 +730,17 @@ public:
     ///
     /// 由 `TdApi::run` 在每一批事件处理完之后调用 {@link flush_pending_order_reports}。
     /// 测试夹具必须显式调用它（见 `flush_pending_order_reports_for_test`）。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     void queue_order_report(const OrderRecord& record);
 
     /// 推空全部待推的父单聚合行（一轮处理结束）：逐条**分配 seq** → 写 SHM 帧 → 落库。
     /// 分配 seq 后同步回写 `ReportFilter` 父单行与最新帧（`writeback_parent_seq`），
     /// 保证 `find_order()` / `find_latest_order()` 拿到真实 seq。
     /// 生产由 `TdApi::run` 在每个事件批次之后调用；顺序 = 入队顺序（同键已折叠）。
+    /// 实现位于 `OrderManager`（#979）；本入口薄转发。
     void flush_pending_order_reports();
 
 private:
-    /// 待推的父单聚合行（同父单只保留最新一行）。
-    struct PendingOrderReport {
-        int64_t order_id = 0;
-        OrderRecord record{};
-    };
-    std::vector<PendingOrderReport> pending_order_reports_;
-
-    /// 该父单是否有待推行（`refresh_order_avg` 据此决定「更新待推行」还是「立即写出」）。
-    PendingOrderReport* find_pending_order_report(int64_t order_id) noexcept;
-
-    /// 推 DzTradeReport 到 SHM (DZ_FRAME_TRADE_REPORT, 通用字段).
-    void write_trade_rpt(const DzTradeReport& rpt);
-
-    /// C3: 推拒绝订单回报到 SHM (status=REJECTED), 让策略进程感知拒单.
-    /// @param req 原始下单请求 (含 order_id / instrument_id / direction 等)
-    /// @param reason 拒绝原因 (中文, 写入 remark 字段)
-    void reject_order(const DzOrderReq& req, const std::string& reason);
-
-    /// C3: 推风控拒绝帧到 SHM (DZ_FRAME_TD_RISK_REJECT, 设计 §8.2)
-    void write_risk_reject(const std::string& account_id,
-                           const std::string& rule_name,
-                           const std::string& reason);
-
-    // === place_order 阶段辅助（#968：行为等价拆分，热路径不新增查找/拷贝/间接调用） ===
-    /// 出账前枚举闸门（价格类型 → 开平 → 方向）。不合法时按原顺序记 WARN + reject_order，
-    /// 返回 true = 已拒单（调用方 return）。必须排在就绪检查之前。
-    [[nodiscard]] bool reject_unsupported_order_enums(const DzOrderReq& req);
-    /// 父单骨架 + 全部计划 leg 的预登记（任何 `ReqOrderInsert` 之前完成）。
-    /// @param first_order_ref 首条 leg 使用的 order_ref 基数（`order_ref_ + 1`）
-    void seed_order_plan(const DzOrderReq& req,
-                         const std::string& exchange_id,
-                         const OrderPlan& plan,
-                         int64_t first_order_ref);
-    /// 冷路径：丢弃计划集中 [from_index, leg_count) 的 leg 槽（映射失败 / 发送失败共用）。
-    void drop_planned_legs_from(DzOrderId order_id,
-                                int64_t first_order_ref,
-                                std::size_t from_index,
-                                std::size_t leg_count);
-    /// 冷路径：父单级映射回滚（`strategy_id` 与父单开平语义的父单级登记）。
-    void rollback_parent_mappings(DzOrderId order_id);
-
-    /// 上报一条回报里的未知枚举: 每个种类计一次数 + ERROR 日志 + notify_ui (popup=false)
-    /// (issue #367 上报口径). 只计数与通知, **不触发任何查询** (ADR 0049: 持仓无周期查询,
-    /// 未知枚举由运维可观测性承接, 不由"重查纠正"承接).
-    /// 通知按最小间隔限频 (kUnknownEnumReportIntervalS): 未知枚举可能每条回报都带,
-    /// 逐条通知会刷爆前端通知环; 间隔内只计数与记日志.
-    /// 只记日志不猜值; 调用方已把对应字段落成 UNKNOWN.
-    void report_unknown_enums(const UnknownEnumSink& unknown);
-
-    /// 回报交易日判死时的登出请求 (ADR 0049 决策 5): 首次判死置位 + 推 ERROR 通知并返回 true
-    /// (调用方据此记 ERROR 日志并丢弃该回报); 已判死过返回 false (静默丢弃, 不重复通知).
-    /// 判定本身在 judge_report_trading_day (纯函数, 可单测).
-    /// @param verdict judge_report_trading_day 的判定值 (调用方已确认 != Match)
-    /// @param report_day 回报自带的原始 TradingDay (仅用于通知文案与日志)
-    bool request_cross_day_logout(ReportTradingDayVerdict verdict, const char* report_day);
-
-    /// 记录一条**实时流**回报的柜台时间 (交易日 × 86400 + HH:MM:SS 秒; 0 = 未知不记).
-    /// 登录重放回报不调用. 供外部单「只在登录重放出现」告警比对 (ADR 0049 外部单假设).
-    void note_live_report_time(int64_t report_epoch_s);
-
-    /// 外部单「只在登录重放中出现」告警 (ADR 0049 外部单假设的运行期可观测性):
-    /// 重放到达、且柜台时间不晚于最后一条实时回报的外部委托 → ERROR + 限频通知.
-    /// 必须在重放过滤器之后调用 (已在基准里的记录不构成假设失效证据).
-    void check_replay_external_order(const OrderRecord& rpt);
-
-    /// 登录日装载 (契约 td-data-sync §3 / ADR 0045 决策 5): 只装当前交易日的订单/成交,
-    /// 初始化 seq 计数器（取 DB / 分配器 / 当前内存值三者最大，不回退）与重放过滤器基准.
-    /// 失败按登录失败路径处理 (返回 false). 只读连接读取由 `PersistCoordinator` 提供，
-    /// 本函数只应用业务基准（重放过滤 / 订单映射 / 成交均价 / seq），不把领域语义塞进持久化组件.
-    bool load_trading_day_baseline();
-
-    /// 成交后刷新委托记录（契约 §3：每笔成交且均价变化 → 新 seq + 推帧 + 落库，不依赖柜台顺序）。
-    /// 基准无该 order_id（外部单/委托回报尚未到达）→ 只保留累计，等委托回报带走均价。
-    /// 均价未变化 → 不推不落不分配 seq。
-    void refresh_order_avg(int64_t order_id);
-
-    /// 登录收尾 kReplay 阶段的组合根步骤：重放 LoginFlow 缓冲的回报并 flush 待推委托。
-    void replay_buffered_reports();
-
     /// 资金行写入来源（只影响日志，不影响写入语义）。
     enum class TradingAccountWriteSource { kLogin, kRuntime };
     /// 资金行唯一写入点（ADR 0045 决策 4）：持仓基准守卫 + 当日行 upsert + 新 seq +
@@ -931,7 +761,6 @@ private:
     /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置）。供 LoginFlow 的展示名计算读取
     /// （ADR 0056 决策 3/4 的展示回落口径）。
     std::string account_display_name_;
-    shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
     dztrader::core::TimerQueue& timer_queue_;
     /// 账户级 UI 通知回调 (可空; 登录失败原因 / 登录 flush 屏障超时 ERROR 经它转 UI,
@@ -942,7 +771,7 @@ private:
     CThostFtdcTraderApi* api_ = nullptr;
 
     /// 共享状态机（组合根持有；按引用注入 LoginFlow / FundOperations / QueryChannel /
-    /// PositionBook）。
+    /// PositionBook / OrderManager）。
     TdStateMachine state_machine_;
     /// 三层交易规则的拍平快照（#579）。可空 = 尚无规则（消费方 fail-closed）。由 `TdApi`
     /// 注入并在配置保存成功后整体替换。
@@ -953,77 +782,27 @@ private:
     /// 保留一代即可覆盖「一个处理轮次内」的读者；**消费方不得把指针缓存超过一个处理轮次**
     /// （下一轮替换后本字段也会被换掉）。
     std::shared_ptr<const TradingRulesSnapshot> retired_rules_snapshot_;
-    OrderRefMap order_ref_map_;
-    int64_t order_ref_ = 0;
     int32_t request_id_ = 0;
-    /// 登录响应给出的本会话 FrontID / SessionID（撤单方式 B 兜底定位用）.
-    /// 二者是**会话级**字段（重连 / 进程重启后重新分配）, 因此只用于「本会话刚提交、
-    /// 柜台回报未到」的委托; 已回报的委托优先走方式 A（OrderSysID + ExchangeID）.
-    int32_t session_front_id_ = 0;
-    int32_t session_session_id_ = 0;
-    /// 本会话坐标（#810）：`OrderRefMap` 的键必须带会话维度，否则跨会话同 `OrderRef`
-    /// 互相覆盖。登录响应到达前两维为 0（= 会话未知档），登记与旧行为等价。
-    /// 派生一次而不是每处各拼一遍，避免「发单登记用一套、回报查询用另一套」的漂移。
-    [[nodiscard]] OrderRefMap::SessionKey session_key() const noexcept {
-        return OrderRefMap::SessionKey{.front_id = session_front_id_,
-                                       .session_id = session_session_id_};
-    }
-    /// 撤单请求的报单操作引用 (`OrderActionRef`): 会话内递增, 与 order_ref_ / request_id_ 同形态.
-    /// CTP 必填且要求递增; 它标识「这一次撤单操作」, 与要撤的那笔委托的 OrderRef 无关.
-    int32_t order_action_ref_ = 0;
     int32_t trading_day_ = 0;  ///< 当前交易日 (DzDate, 距纪元天数)
-    /// 合规计数与阈值状态机（#585 / ADR 0070）：报撤单计数永远在跑、重复报单在开关后面、
-    /// 阈值穿越产 `NOTIFY_UI` 预警。日切由 `set_trading_day` 清零（唯一重置点）。
-    ComplianceStats compliance_;
-    /// 暂停交易（#586 / 合规 5.5.1 / ADR 0070 决策 7）：true = 新报单本地被拒，撤单不受影响。
-    /// 由 `TdApi` 在会话建立与配置保存成功后下发（`effective_trading_paused`）。
-    ///
-    /// 默认 `false`（与 `AccountConfig::trading_paused` 的默认一致）。**fail-closed 的保护
-    /// 不在这里，而在 `effective_trading_paused`**：那里「配置里找不到该账户 → 暂停」。放在
-    /// 配置层是因为配置是暂停开关的唯一真相源——会话成员只承载「已下发的有效值」，让它在
-    /// 构造时为真会与配置默认值不一致，且每个测试夹具都得先显式清一次才能正常下单（那反而
-    /// 让「这个用例是否关心暂停」变得不可读）。
-    bool trading_paused_ = false;
-
-    /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
-    /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
-    bool cross_day_logout_requested_ = false;
 
     /// 账户级状态变更 seq 计数器 (spec §2.2: 主线程分配, 无需原子).
     /// 跨日累积单调, 同一事件 shm 帧与 DB 行带同一 seq.
     uint64_t seq_counter_ = 0;
     /// 未知枚举累计计数 (按种类; 见 UnknownEnumCounts). 由共享 `report_unknown_enum_sink`
-    /// 递增（AccountSession 回报路径与 PositionBook 持仓查询路径共用同一实现）.
+    /// 递增（OrderManager 回报路径与 PositionBook 持仓查询路径共用同一实现）.
     UnknownEnumCounts unknown_enum_counts_;
     /// 未知枚举「通知」的最小间隔 (5 分钟, 与 docs/components/dztd_ctp.md
     /// 通知分级的持续性异常限频同量级). 间隔内的未知枚举只计数与记日志.
     static constexpr int64_t kUnknownEnumReportIntervalS = 300;
     /// 上次通知的时刻 (steady_clock 秒; 0 = 尚未发生过).
     int64_t unknown_enum_last_report_s_ = 0;
-    /// 最近一条**实时流**回报的柜台时间 (交易日 × 86400 + HH:MM:SS 秒; 0 = 尚未观测).
-    /// 跨登录重连保留 (会话对象不变); 登录重放回报不更新它. 外部单「只在登录重放出现」的
-    /// 判据基准 —— 晚于它的无法判定 (可能是断线窗口内别的终端下的单), 不告警 (ADR 0049).
-    int64_t last_live_report_epoch_s_ = 0;
-    /// 外部单「只在登录重放出现」告警的通知限频窗口 (steady_clock 秒; 0 = 尚未告警过).
-    int64_t replay_external_last_alert_s_ = 0;
-    /// 该告警命中的累计笔数 (日志/通知取证).
-    int64_t replay_external_missed_count_ = 0;
-    /// 告警通知最小间隔 (5 分钟, 与未知枚举同量级; 假设失效时重放会成批命中, 逐笔通知会刷屏).
-    static constexpr int64_t kReplayExternalAlertIntervalS = 300;
-    /// 重放过滤器基准 (登录/重连时 CTP 私有流去重, spec §4.1). 构造即建立，恒非空.
-    std::unique_ptr<ReportFilter> report_filter_;
-    /// 每单成交累计 (委托成交均价的唯一累源; 登录日装载时由当日成交重建, 契约 §3).
-    OrderTradeAvgTracker order_avgs_;
     /// 登录收尾状态机 (spec §4.2): 持仓查询成功 + 资金查询完结才可收尾;
     /// 持仓查询重试耗尽 → 失败终态, 不转 Ready (ADR 0049 决策 3).
     /// 与 PositionBook 共享（持仓查询阶段直接推进它）；由组合根持有并按引用注入 LoginFlow。
     LoginFinalizer finalizer_;
-    /// 无会话拒单 seq 分配器 (可空; 登录日装载据此抬高 seq 计数器).
-    AccountSeqAllocator* seq_allocator_ = nullptr;
-
     /// 合约 -> 静态交易规则视图（#578 / ADR 0068 决策 5）。由 `on_rsp_qry_instrument` 在
-    /// 装载时填充，`place_order` 一次查表拿全（交易所 / 最小变动价位 / 品种 / 下单量 /
-    /// `split_today_yd`），不再是只有交易所与 tick 的窄表。
+    /// 装载时填充，`OrderManager::place_order` 一次查表拿全（交易所 / 最小变动价位 / 品种 /
+    /// 下单量 / `split_today_yd`），不再是只有交易所与 tick 的窄表。
     /// `on_front_disconnected` 清空（重连后重新查询）。
     std::unordered_map<std::string, InstrumentBrief> instrument_exchange_map_;
 
@@ -1035,21 +814,27 @@ private:
     /// CTP 登录诊断字段 (open 时保存, 用于 ReqAuthenticate/ReqUserLogin)
     std::string broker_id_;
     std::string password_;
-    /// 资金操作组件（#974 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用/指针；
-    /// 声明在全部被注入成员之后，保证初始化顺序满足依赖。
-    FundOperations fund_ops_;
     /// 持久化编排组件（#975 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与两个外部
-    /// 写入者引用（所有权不变）；同样声明在全部被注入成员之后，保证初始化/析构顺序。
+    /// 写入者引用（所有权不变）；声明在全部被注入成员之后，保证初始化/析构顺序。
     PersistCoordinator persist_;
     /// 查询通道与运行期刷新组件（#977 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；
-    /// 声明在全部被注入成员之后、PositionBook 之前（PositionBook 依赖它）。
+    /// 声明在全部被注入成员之后、OrderManager / FundOperations 之前（二者依赖它）。
     QueryChannel query_channel_;
+    /// 订单组件（#979 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用、合约表与持久化/
+    /// 查询通道；声明在持久化/查询通道之后、FundOperations 之前（FundOperations 绑定
+    /// `order_manager_.session_session_id()` 引用，保证初始化顺序满足依赖）。
+    OrderManager order_manager_;
+    /// 资金操作组件（#974 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用/指针；
+    /// 声明在全部被注入成员与 persist_ / query_channel_ / order_manager_ 之后，保证初始化
+    /// 顺序满足依赖。
+    FundOperations fund_ops_;
     /// 持仓与基准组件（#976 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；声明在
-    /// 全部被注入成员与 persist_ / query_channel_ 之后，保证初始化/析构顺序满足依赖。
+    /// 全部被注入成员与 persist_ / query_channel_ / order_manager_ 之后，保证初始化/析构
+    /// 顺序满足依赖。
     PositionBook position_book_;
-    /// 登录链组件（#978 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与四个兄弟组件
-    /// （FundOperations / PersistCoordinator / QueryChannel / PositionBook）；声明在全部被
-    /// 注入成员与兄弟组件之后，保证初始化/析构顺序满足依赖。
+    /// 登录链组件（#978 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与兄弟组件
+    /// （FundOperations / PersistCoordinator / QueryChannel / OrderManager / PositionBook）；
+    /// 声明在全部被注入成员与兄弟组件之后，保证初始化/析构顺序满足依赖。
     LoginFlow login_flow_;
 };
 

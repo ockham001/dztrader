@@ -32,9 +32,6 @@ LoginFlow::LoginFlow(Dependencies deps)
       broker_id_(deps.broker_id),
       password_(deps.password),
       trading_day_(deps.trading_day),
-      order_ref_(deps.order_ref),
-      session_front_id_(deps.session_front_id),
-      session_session_id_(deps.session_session_id),
       request_id_(deps.request_id),
       generation_(deps.generation),
       alive_token_(deps.alive_token),
@@ -51,8 +48,8 @@ LoginFlow::LoginFlow(Dependencies deps)
       fund_ops_(deps.fund_ops),
       persist_(deps.persist),
       query_channel_(deps.query_channel),
-      position_book_(deps.position_book),
-      replay_reports_(std::move(deps.replay_reports)) {
+      order_manager_(deps.order_manager),
+      position_book_(deps.position_book) {
     if (!event_queue_) {
         throw std::runtime_error("account session init failed | reason=event_queue_null");
     }
@@ -268,8 +265,7 @@ void LoginFlow::disconnect(bool notify_user) {
     // ADR 0055: 查询通道复位（在途/上次发送清空，重登后立即允许查询）。
     reset_query_channel();
     // I1: 清空缓冲, 防止重连后重放陈旧回报
-    buffered_orders_.clear();
-    buffered_trades_.clear();
+    order_manager_.clear_buffered_reports();
     // #624 / ADR 0071 决策 5: 代际已失效 (上方 ++generation_), 待写合约缓冲同属旧会话 ——
     // 清掉。留在缓冲里的行都是「本轮装载没走完」的残缺快照, 落库后无法与新会话的行区分。
     persist_.clear_instrument_persist_buffer();
@@ -333,10 +329,9 @@ void LoginFlow::on_front_disconnected(int reason) {
     // #578: 未识别交易所统计随本轮装载一起作废（重连后重新装载重新统计）。
     reset_unknown_exchange_stats();
     // I1: 清空缓冲回报, 防止重连后重放陈旧回报导致状态错乱
-    buffered_orders_.clear();
-    buffered_trades_.clear();
-    // order_ref_ 故意保留: 重连后 sync_order_ref 重新同步 (设计 §9.4)
-    // order_ref_map_ 故意保留: RESTART 重传去重 (设计 §9.4)
+    order_manager_.clear_buffered_reports();
+    // OrderManager 的 order_ref 故意保留: 重连后 sync_order_ref 重新同步 (设计 §9.4)
+    // OrderManager 的订单映射故意保留: RESTART 重传去重 (设计 §9.4)
     SPDLOG_WARN("td front disconnected | account={} reason={}", account_id_, reason);
 }
 
@@ -400,13 +395,11 @@ LoginFlow::UserLoginOutcome LoginFlow::on_rsp_user_login(const OnRspTdUserLoginF
     }
     // 同步 order_ref (设计 §9.4): new = max(local+1, ctp_max+1)
     if (f.rsp_user_login) {
-        int64_t ctp_max = parse_max_order_ref(f.rsp_user_login->MaxOrderRef);
-        order_ref_ = sync_order_ref(order_ref_, ctp_max);
         // 撤单方式 B 的兜底定位字段: 本会话的 FrontID / SessionID 由登录响应给出.
         // 刚提交、柜台回报未到的委托只能靠 (FrontID, SessionID, OrderRef) 定位,
         // 这时回报还没到, 只能取登录响应的会话值 (契约 td-order「撤单定位语义」).
-        session_front_id_ = f.rsp_user_login->FrontID;
-        session_session_id_ = f.rsp_user_login->SessionID;
+        order_manager_.on_login_session(parse_max_order_ref(f.rsp_user_login->MaxOrderRef),
+                                        f.rsp_user_login->FrontID, f.rsp_user_login->SessionID);
     }
     // 同步 trading_day. 解析失败按登录失败处理, 不进 LoggedIn (对齐 md 的
     // LoginParseError 分支): 会话交易日是本会话全部业务数据的时间锚, 它缺失时若继续登录,
@@ -444,7 +437,7 @@ void LoginFlow::finish_login(const OnRspTdUserLoginField& f) {
     push_notification(login_notif, account_login_success_message(display_name()),
                       "td login success notify failed");
     SPDLOG_INFO("td login success | account={} order_ref={} trading_day={}", account_id_,
-                order_ref_, trading_day_str);
+                order_manager_.order_ref(), trading_day_str);
     req_settlement_confirm();
 }
 
@@ -734,7 +727,7 @@ void LoginFlow::on_rsp_qry_settlement_info(const OnRspQrySettlementInfoField& f)
 
 void LoginFlow::on_rsp_qry_investor_position(const OnRspQryInvestorPositionField& f) {
     try {
-        if (position_book_.handle_query_response(f)) {
+        if (position_book_.handle_query_response(f, order_manager_.report_filter())) {
             req_qry_trading_account();
         }
     } catch (const std::exception& e) {
@@ -752,34 +745,6 @@ void LoginFlow::on_login_account_query_last() {
         finalizer_.on_account_done();
         finalize_login();
     }
-}
-
-// === 回放缓冲（LoadingInstruments 期间缓冲回报） ===
-void LoginFlow::buffer_order_rpt(const OnRtnOrderField& f) {
-    if (buffered_orders_.size() >= kMaxBuffered) {
-        buffered_orders_.pop_front();
-        SPDLOG_ERROR("td buffer overflow, drop oldest order | account={}", account_id_);
-    }
-    buffered_orders_.push_back(f);
-}
-
-void LoginFlow::buffer_trade_rpt(const OnRtnTradeField& f) {
-    if (buffered_trades_.size() >= kMaxBuffered) {
-        buffered_trades_.pop_front();
-        SPDLOG_ERROR("td buffer overflow, drop oldest trade | account={}", account_id_);
-    }
-    buffered_trades_.push_back(f);
-}
-
-bool LoginFlow::begin_report_replay() {
-    if (buffered_orders_.empty() && buffered_trades_.empty()) return false;
-    SPDLOG_INFO("td replay buffered | account={} orders={} trades={}", account_id_,
-                buffered_orders_.size(), buffered_trades_.size());
-    // Task 6: 重放发生在状态机转 Ready 之前 (flush 屏障前), 状态仍是
-    // LoadingInstruments, on_rtn_order/on_rtn_trade 会走缓冲分支把回报重新入缓冲.
-    // 置 replaying_ 标志使缓冲分支放行, 重放完清除.
-    replaying_ = true;
-    return true;
 }
 
 // ============================================================================
@@ -1298,10 +1263,11 @@ void LoginFlow::drive_finalizer() {
                 begin_settlement_query();
                 return;
             case Phase::kReplay:
-                // 缓冲重放 + 待推委托 flush 属订单域（#979 前由组合根注入步骤执行）：
+                // 缓冲重放 + 待推委托 flush 属订单域（#979 起经 OrderManager 公开入口执行）：
                 // 重放转发的新委托只进了待推队列；在 flush 屏障与 Ready / 重推之前
                 // 完成取号、写帧、落库（契约 td-data-sync §4：persist flush → Ready → 重推）。
-                replay_reports_();
+                order_manager_.replay_buffered_reports(position_book_);
+                order_manager_.flush_pending_order_reports();
                 break;
             case Phase::kFlush:
                 // flush 屏障（#643 / ADR 0073 决策 6）：拆库后单个哨兵不再覆盖合约字典，
