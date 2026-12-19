@@ -21,7 +21,7 @@
 - **接收方**：每个交易网关进程（`dztd_*`）读所有这类帧，只处理 `account_id` 存在于本进程配置 `config_.accounts` 中的请求；其余忽略（DEBUG 日志），不产生任何响应。
 - **不使用** `DzExtInstFrameHeader`：网关对下单与单笔撤单两个帧一律按 basic 布局解析。批量撤单两帧用的是 `DzExtFrameHeader`（JSON ext），见「批量撤单」节。
 - 发送方无需知道网关进程名：网关重命名（如 `dztd_ctp_2`）不影响策略下单；多网关实例共存时各实例按自身配置独立过滤。
-- **实现注记**：`DzStrategyId` 保留值常量（`DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）已随 #243 落地；`/external` 的写入已随 #245 落地（外部单且策略标识为空时落 `/external`）。帧构造（`AccountSession::on_rtn_order` / `on_rtn_trade`）在判定为外部单时直接写保留值，落库原样保存该值（#787 起归一前移到帧构造；#789 删除来源布尔后这是唯一写入点），所以 `ORDER_REPORT`/`TRADE_REPORT` 帧与交易库第一次就取同一个值，读端直接用列值、不做反向推导。`/manual` 自 #551 起有真实生产者（dzweb 手工下单端点；此前只有实机验证工具 `dz_live_cli` 写出）；`/sync` 仍只是定义好的保留值、无生产者——一键同步操作接入时按本契约取值，不再为来源新增列（ADR 0041 决策 3）。
+- **实现注记**：`DzStrategyId` 保留值常量（`DZ_STRATEGY_ID_EXTERNAL` / `DZ_STRATEGY_ID_MANUAL` / `DZ_STRATEGY_ID_SYNC`）已随 #243 落地；`/external` 的写入已随 #245 落地（外部单且策略标识为空时落 `/external`）。帧构造（`OrderManager::on_rtn_order` / `on_rtn_trade`；`AccountSession::on_rtn_order` / `on_rtn_trade` 仅薄转发）在判定为外部单时直接写保留值，落库原样保存该值（#787 起归一前移到帧构造；#789 删除来源布尔后这是唯一写入点），所以 `ORDER_REPORT`/`TRADE_REPORT` 帧与交易库第一次就取同一个值，读端直接用列值、不做反向推导。`/manual` 自 #551 起有真实生产者（dzweb 手工下单端点；此前只有实机验证工具 `dz_live_cli` 写出）；`/sync` 仍只是定义好的保留值、无生产者——一键同步操作接入时按本契约取值，不再为来源新增列（ADR 0041 决策 3）。
 
 ## Payload
 
