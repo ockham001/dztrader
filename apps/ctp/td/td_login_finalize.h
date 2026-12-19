@@ -17,7 +17,7 @@
 // #739 起在两笔基准查询之后、重放/flush 之前多一段结算单查询 (kQuerySettlement): 它**不阻塞
 // Ready** —— 失败/超时由调用方按非致命处理 (WARN + popup=false 通知) 后照常调
 // on_settlement_done() 推进; 归档任务在 kFlush 之前入队, 因此仍被 flush 屏障覆盖。
-// kReady 前必经 kFlush —— 保证 AccountSession 在调 on_settlement_query_done()
+// kReady 前必经 kFlush —— 保证 LoginFlow（原 AccountSession）在调 on_settlement_query_done()
 // (转 Ready, 状态机 QueryingSettlement -> Ready) 之前先执行 persist flush 屏障. Ready 的
 // 语义是 "登录完成、可交易" (不承诺 DB 稳定): 屏障超时 5s 放行 Ready, 由 ERROR 通知表达
 // 持久化降级 (ADR 0042 §5).

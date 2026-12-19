@@ -4,7 +4,7 @@
 // AccountSession: 单账户会话管理 (设计 §1.1 多账户路由)
 //
 // 职责:
-// - 持有 CThostFtdcTraderApi + TdSpi (per-account 实例)
+// - 共享 CThostFtdcTraderApi 指针（生命周期归 LoginFlow：per-account TdSpi 由其持有）
 // - 持有 OrderRefMap + TdStateMachine + PositionBook（持仓集合与基准）+ 交易规则快照
 // - 处理 SPI 事件 (由 TdApi 主循环 pop 队列后调用 on_* 方法)
 // - 推 SHM 帧 (DzOrderReport/DzTradeReport 通用字段) + 持久化 (OrderRecord/TradeRecord 含 CTP 扩展)
@@ -18,11 +18,16 @@
 //   公开入口、组合根转发与 CTP 回调适配器。
 // - 查询通道与运行期刷新（QueryPacer / QueryLane / 全部 ReqQry* 的发送与在途号 / 查询代际 /
 //   运行期资金刷新与转账流水查询调度）已拆入 QueryChannel（#977 / ADR 0089 决策 1/2/3）；
-//   本类保留公开入口、组合根转发、登录链查询发起与登录阶段看门狗 / 失败出口。
+//   本类保留公开入口、组合根转发与运行期资金刷新入口。
+// - 登录链（CTP API/SPI 生命周期与 open()/disconnect() 编排 / 认证 / 登录 / 结算确认 /
+//   合约加载 / 结算单查询 / 登录收尾 / 相关看门狗 / 失败出口 / 代际管理）已拆入 LoginFlow
+//   （#978 / ADR 0089 决策 1/2/3）；本类保留公开入口、CTP 回调适配器与组合根编排
+//   （登录日切换与基准装载、登录收尾 kReplay 的组合根步骤、OnRspError 路由）。
 //
 // 线程模型 (设计 §1.2):
 // - 主线程: 处理 SPI 事件, 调用 on_* 方法, 推 SHM, 持久化
-// - SPI 线程 (CTP 工作线程): 仅 push 事件到 event_queue_, 不接触 AccountSession 状态
+// - SPI 线程 (CTP 工作线程): 仅 push 事件到事件队列（LoginFlow 持有的 event_queue_）,
+//   不接触 AccountSession 状态
 //   多账户同进程: 每账户 1 个 SPI 线程共享 event_queue (MPMC, 多生产者单消费者)
 //
 // 生命周期:
@@ -34,7 +39,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -61,6 +65,7 @@
 #include "td/td_events.h"
 #include "td/td_fund_operations.h"
 #include "td/td_login_finalize.h"
+#include "td/td_login_flow.h"
 #include "td/td_notify_types.h"
 #include "td/td_persist_coordinator.h"
 #include "td/td_persist_records.h"
@@ -70,7 +75,6 @@
 #include "td/td_query_pacer.h"
 #include "td/td_report_filter.h"
 #include "td/td_risk_gate.h"
-#include "td/td_spi.h"
 #include "td/td_state.h"
 #include "td/td_trading_rules.h"
 
@@ -115,7 +119,9 @@ public:
     /// 登录收尾 flush 屏障的**总**超时（#643 / ADR 0073 决策 6：两个写入者并行等待，
     /// 总超时 5 s 量级，不因拆库翻倍到 10 s）。超时只发 ERROR 通知并照常推进 Ready
     /// (ADR 0042 §5：持久化降级不得阻塞交易)。
-    static constexpr std::chrono::milliseconds kLoginFlushTotalTimeout{5000};
+    /// 单一来源为 {@link LoginFlow::kLoginFlushTotalTimeout}；本常量保留为公开契约别名。
+    static constexpr std::chrono::milliseconds kLoginFlushTotalTimeout =
+        LoginFlow::kLoginFlushTotalTimeout;
 
     /// CTP API 创建工厂（ADR 0085 决策 2）。
     ///
@@ -124,7 +130,7 @@ public:
     /// 非空 = 测试装配缝：构造期与 `open()` 创建 API 时都调用本工厂；返回的裸指针归会话
     /// 所有（`disconnect()` / 析构调 `api_->Release()`）；返回空指针按创建失败抛
     /// `std::runtime_error`，**不回退**真实库。
-    using TraderApiFactory = std::function<CThostFtdcTraderApi*()>;
+    using TraderApiFactory = LoginFlow::TraderApiFactory;
 
     /// 构造 (不连接 CTP).
     /// @param account_id 柜台真实投资者代码 (CTP InvestorID 与 UserID 同值, ADR 0056)
@@ -447,15 +453,17 @@ public:
     /// 查询时钟（测试注入；空 = `steady_clock`）。确定性用例用它消除 sleep。
     using QueryClockFn = std::function<QueryPacer::TimePoint()>;
     void set_query_clock(QueryClockFn clock);
-    /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（会话须先在 `LoggedIn`）。
+    /// 测试夹具专用：驱动生产 `req_settlement_confirm()`（LoginFlow 实现；会话须先在
+    /// `LoggedIn`）。
     /// 用它才能在真会话上验「看门狗被排定」与「发送被拒时停在失败态 + 弹窗」；
     /// 发送请求由假 CTP 库记录在 `FakeCtpBackend::settlement_confirm_requests`。
     void request_settlement_confirm_for_test();
     /// 测试夹具专用：从 Idle 重放生产登录链的状态迁移，停在 target（生产由 CTP 回调驱动）。
     /// 覆盖登录链各段（`Connected` / `Authenticating` / `Authenticated` / 认证后各段直到
     /// `Ready`）的用例用它把会话摆到失败发生前一步；迁移失败当场抛，防止夹具与生产链漂移。
-    /// @note 停在 `Authenticating` 时 10 秒超时定时器**未**武装（武装在 `req_authenticate()`
-    ///   里）；需要验证超时收口的用例应从 `Connected` 走 `request_authenticate_for_test()`。
+    /// @note 停在 `Authenticating` 时 10 秒超时定时器**未**武装（武装在
+    ///   `LoginFlow::req_authenticate()` 里）；需要验证超时收口的用例应从 `Connected` 走
+    ///   `request_authenticate_for_test()`。
     void advance_login_chain_for_test(TdState target);
     /// 测试夹具专用：把会话推进到 Ready（生产由登录收尾链进入）。
     /// @param position_ok 同时置/清持仓基准就绪标志（覆盖写路径守卫用例）
@@ -476,7 +484,7 @@ public:
     /// `timer_queue_.tick()` 即触发——否则只能验证「定时器排上了」，而排上的回调是空壳
     /// 也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_settlement_confirm_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_authenticate()`（会话须已在 `Connected`）。
+    /// 测试夹具专用：驱动生产 `req_authenticate()`（LoginFlow 实现；会话须已在 `Connected`）。
     /// 与 `request_settlement_confirm_for_test` 配套：它才会**武装认证超时定时器**。
     void request_authenticate_for_test();
     /// 测试夹具专用：立即触发认证超时的收口（生产由 TimerQueue 回调）。
@@ -487,7 +495,8 @@ public:
     /// 用 `0` 武装后 `timer_queue_.tick()` 即触发，否则只能验证「定时器排上了」，而排上的
     /// lambda 是空壳也会绿（`docs/unit-test-standard.md` §1.1 断言能失败）。
     void set_auth_timeout_for_test(std::chrono::seconds timeout);
-    /// 测试夹具专用：驱动生产 `req_login()`（会话须已在 `Connected` / `Authenticated`）。
+    /// 测试夹具专用：驱动生产 `req_login()`（LoginFlow 实现；会话须已在 `Connected` /
+    /// `Authenticated`）。
     /// 它才会**武装登录超时定时器**。
     void request_login_for_test();
     /// 测试夹具专用：立即触发登录超时的收口（生产由 TimerQueue 回调）。
@@ -522,7 +531,8 @@ public:
     /// 事件之后调用）。本夹具不跑 `TdApi::run`，因此「同一父单多 leg 变化只推一帧」必须显式
     /// 走到这个轮末收口点——否则读到的是「一帧都没有」，断言退化成空转。
     void flush_pending_order_reports_for_test() { flush_pending_order_reports(); }
-    /// 测试夹具专用：驱动生产 `req_qry_instrument()`（会话须在 `LoadingInstruments`）。
+    /// 测试夹具专用：驱动生产 `req_qry_instrument()`（LoginFlow 实现；会话须在
+    /// `LoadingInstruments`）。
     void request_instrument_query_for_test();
 
     /// 测试夹具专用：驱动生产结算单查询（会话须在 `QueryingSettlement`）。
@@ -571,8 +581,10 @@ public:
     /// 测试夹具专用：本轮合约装载统计到的「未识别交易所」行数（#578）。
     ///
     /// is_last 时据此记一条 ERROR（逐行记会把一次登录刷成上万行）；计数器是那条 ERROR
-    /// 唯一可断言的出口。装载开始 / 断连时清零。
-    int32_t unknown_exchange_rows_for_test() const noexcept { return unknown_exchange_rows_; }
+    /// 唯一可断言的出口。装载开始 / 断连时清零。状态归 LoginFlow，本入口为组合根转发。
+    int32_t unknown_exchange_rows_for_test() const noexcept {
+        return login_flow_.unknown_exchange_rows();
+    }
     /// 注入/替换三层交易规则的拍平快照（#579 / ADR 0068 决策 3-6）。
     ///
     /// 由 `TdApi` 在两处调用：会话创建时（装配本次登录要用的规则）、配置保存成功后
@@ -633,11 +645,11 @@ public:
     /// 查询到 N 个合约」；默认 `false` 的账户不落库、这条通知也没有信息量，因此不推送。文案本身
     /// 不承诺「已写入」（ADR 0071 决策 5），门控只决定推不推。
     ///
-    /// @param sync true = 落库；false = 只填内存
-    void set_sync_instruments(bool sync) noexcept { sync_instruments_ = sync; }
+    /// @param sync true = 落库；false = 只填内存（状态归 LoginFlow，本入口为组合根转发）
+    void set_sync_instruments(bool sync) noexcept { login_flow_.set_sync_instruments(sync); }
 
-    /// 当前合约持久化开关（测试夹具直接断言）。
-    [[nodiscard]] bool sync_instruments() const noexcept { return sync_instruments_; }
+    /// 当前合约持久化开关（测试夹具直接断言；组合根转发）。
+    [[nodiscard]] bool sync_instruments() const noexcept { return login_flow_.sync_instruments(); }
 
     /// 当前合规计数器（契约 td-status §2.3 的 `ext.compliance`；`TdApi` 推送状态帧时取）。
     [[nodiscard]] const ComplianceCounters& compliance_counters() const noexcept {
@@ -735,49 +747,16 @@ public:
 
 private:
     // === 内部辅助 ===
-    void req_authenticate();
-    void req_login();
-    void req_settlement_confirm();
-
-    /// 发出一次结算单确认请求 (首次 / 超时后重发, #790)。
+    /// 推送一条跨日登出状态机通知（`request_cross_day_logout` 唯一使用；登录链失败出口的
+    /// 推送实现已随登录链迁入 `LoginFlow::push_notification`）。
     ///
-    /// 与 `req_settlement_confirm()` 分开: 后者负责「进入 Confirming」的一次性收口,
-    /// 本函数只负责「第 N 次尝试」——超时重发要复用同一条发送 + 看门狗武装路径,
-    /// 否则重发路径会缺看门狗 (账户永久停在 Confirming) 或缺请求号 (响应无法归位)。
-    /// 失败出口仍唯一: 发送被拒与响应失败/超时都经 `notify_settlement_confirm_failed`。
-    void send_settlement_confirm_request();
-
-    /// 推送一条状态机通知 (td 登录链失败出口的**唯一**推送实现, #493).
+    /// `!notif`（状态机拒绝转移）或 `notify_` 为空时早退；`notify_` 抛异常只记日志，由共享
+    /// 实现 `push_session_notification` 兜底。异常不逃逸（通知是辅助通道）。
     ///
-    /// 五条登录链失败助手 (#407 登录 / #488 结算确认 / #488 合约加载 / #790 持仓查询等)
-    /// 原本各自逐字重复 「取状态机转移返回值 → 判空 → 判 notify_ → 拼消息 → 调 notify_ → 两层
-    /// catch」; 每加一条失败路径就要再拷一份。收敛到这里后, 各出口只剩「转状态 (含收定时器)
-    /// + 拼消息 + 调本函数」。
-    ///
-    /// 两个早退对应原本各写一遍的两处判断:
-    /// - `!notif`: 状态机拒绝了这次转移 (此刻不在该出口对应的那一段状态, 具体是哪一段由各
-    ///   调用点说明; 典型为已断线 / 已登出, 状态机已记 WARN) —— 此刻弹窗对不上界面状态,
-    ///   不推送。注意这不等于「只有真实登录尝试才推送」: 该情形同样静默, 是有意取舍
-    ///   (断线场景由 Offline / 重连反馈兜底)。
-    /// - `!notify_`: 未注入 (测试 / 无 UI) —— 状态已转移, 仅少一条通知, 不产生日志噪音。
-    ///
-    /// 异常兜底: `notify_` 可能抛 (UI 通道故障), 必须在此吞掉 —— 调用点在 TdApi 主循环与
-    /// TimerQueue 回调上, 异常逃逸会中断状态机流程 / 打穿主循环。
-    ///
-    /// **范围**: 覆盖「消费状态机转移返回值」的登录链失败出口，以及跨日登出通知
-    /// （`request_cross_day_logout` 构造 `TdNotification` 后经本出口推送，正常路径仍为
-    /// ERROR + popup）。本类另有若干直接 `notify_(字面量 level, ...)` 的通知 (合规告警 /
-    /// 运行期资金刷新失败 / 合约加载完成 / 结算单查询失败 / 拒单通知 / 未知枚举 /
-    /// 回放外部告警) —— 它们各自带异常兜底, 形态不同, 不在本 helper 范围。
-    ///
-    /// @param notif 状态机转移返回的通知 (level / popup 由状态机决定)
-    /// @param message 已拼好的中文通知正文 (各出口用对应的 `*_failed_message` 纯函数构造)
-    /// @param prose 异常兜底日志格式串的 prose 部分 (各出口沿用自己收敛前那句 lower-case
-    ///   English 措辞, 使日志行与收敛前逐字一致)。
-    ///   **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
+    /// **静态覆盖** (#506): `scripts/check_log_format.py` 把本调用纳入扫描, R3/R5 (非英文 /
     ///   prose 大小写与句号) 对第三实参生效; 提取口径是「实参表内首个字符串字面量」, 因此
     ///   前两个实参须保持变量/表达式形态 (message 由 `*_failed_message` 构造), 不要在实参里
-    ///   直接写字面量。prose 与调用起始跨行 (本类三处) 也被覆盖。
+    ///   直接写字面量。prose 与调用起始跨行也被覆盖。
     void push_notification(const std::optional<TdNotification>& notif,
                            const std::string& message,
                            std::string_view prose);
@@ -786,21 +765,13 @@ private:
     /// OnRspError 查询类错误统一入口：代际守卫 → error_id/error_msg 计算 → route_query_error。
     void handle_query_rsp_error(int ctp_request_id,
                                 const std::optional<CThostFtdcRspInfoField>& rsp_info);
-    void handle_query_error_instrument(int ctp_request_id,
-                                       int error_id,
-                                       const std::string& error_msg);
+    /// 资金查询错误响应：先判运行期在途，未命中时转发 LoginFlow 的登录收尾分支。
     void handle_query_error_trading_account(int ctp_request_id,
                                             int error_id,
                                             const std::string& error_msg);
     void handle_query_error_transfer_serial(int ctp_request_id,
                                             int error_id,
                                             const std::string& error_msg);
-    void handle_query_error_settlement(int ctp_request_id,
-                                       int error_id,
-                                       const std::string& error_msg);
-    void handle_query_error_settlement_confirm(int ctp_request_id,
-                                               int error_id,
-                                               const std::string& error_msg);
     void handle_query_error_unmatched(int ctp_request_id,
                                       int error_id,
                                       const std::string& error_msg);
@@ -829,155 +800,6 @@ private:
     /// @param message 已拼好的中文通知正文（纯 prose，不含 `| k=v`）
     /// @param popup 是否出常驻 toast（false = 只进消息中心）
     void notify_order_rejected(const std::string& message, bool popup);
-
-    /// 账户展示名（ADR 0056 决策 3/4）：`account_display_name_` trim 后非空则用它，
-    /// 空则回落 `account_id_`。只给通知正文用，不参与路由 / 交易库 / 状态机。
-    [[nodiscard]] std::string display_name() const;
-
-    /// 认证失败统一出口 (#489 并入 #494): 状态机转 AuthFailed + 写 last_error + 上浮 UI 通知.
-    ///
-    /// 与 notify_login_failed 同一问题形态: 两个调用点 (OnRspAuthenticate 被拒 / 10 秒超时)
-    /// 此前都丢弃了状态机返回值, 账户静默停在 2/10「已连接」——用户只看到连接成功, 不知道
-    /// 认证已经失败, 而这正是本该修复的缺陷。本票同时把失败位置改对: 停在 3/10「认证失败」
-    /// (ADR 0059 决策 1), 不再回退。
-    ///
-    /// 超时与柜台拒绝走同一出口 (ADR 0059 决策 5): 同一失败态、同一 last_error 写入,
-    /// 由 code 区分。
-    ///
-    /// @param code 段内原因码 (auth_rejected 带 CTP error_id / auth_timeout)
-    /// @param reason 失败场景 (中文, 供 last_error.message 与通知正文)。柜台拒绝时传 CTP
-    ///   `ErrorMsg` 原文 (如「CTP:用户认证失败」, 错误码走 error_id 字段不在正文重复);
-    ///   超时传固定文案「10 秒内未收到柜台的认证响应」; 无详情传空串 (前端按 code 兜底)。
-    ///   不复用状态机的通用文案「认证失败」——只说失败不说原因, 用户拿不到可用信息。
-    /// 时序: 必须先 on_authenticate_failed() 转状态再通知 (与 md 一致)。异常不逃逸
-    /// (push_notification 兜底)。状态机拒绝转移 (此刻不在 Authenticating, 如前置已断线或
-    /// 已登出) 时不推送, 见 push_notification 的 `!notif` 说明。
-    void notify_auth_failed(TdFailureCode code, const std::string& reason, int error_id = 0);
-
-    /// 登录失败统一出口 (#407 / #495): 状态机停在 `LoginFailed` + 写 last_error + 上浮 UI 通知.
-    ///
-    /// 失败后停在 5/10「登录失败」这个失败态 (ADR 0059 决策 1), 界面本身已显示异常;
-    /// 但状态帧的 `state` 只回答「停在哪一段」, 段内原因 (柜台拒绝 / 超时 / 交易日无效 /
-    /// 基准装载失败) 由 `last_error.code` 回答, 二者在同一次转移写出 (契约 td-status §2.5)。
-    /// 本进程不在同一登录链内重发登录 (#406; 下一个登录时刻由排程自动「先登出、再登录」,
-    /// #791), 所以失败也必须让用户看见, 否则账户会静默卡住。
-    ///
-    /// @param code 段内原因码 (login_rejected / login_timeout / login_parse_error /
-    ///   day_load_failed / login_send_failed)。它与 reason 一起写进 last_error,
-    ///   并决定通知前缀措辞。
-    /// @param reason 失败场景 (中文, 供 last_error.message 与通知正文)。柜台拒绝时传 CTP
-    ///   `ErrorMsg` 原文 (错误码走 error_id 字段, 不在正文重复); 超时 / 解析 / 装载失败传
-    ///   固定文案; 无详情传空串 (前端按 code 兜底)。不复用状态机的通用文案
-    ///   「交易登录失败」——只说失败不说原因, 用户拿不到可用信息。
-    /// @param error_id CTP ErrorID (仅 login_rejected 有意义, 无 rsp_info 时为 -1;
-    ///   其余传 0 —— 0 在契约里表示「无 CTP 错误码」)。
-    ///
-    /// 时序: 必须先 on_login_failed() 转状态再通知 (与 md 一致)。异常不逃逸 (push_notification
-    /// 兜底)。状态机拒绝转移 (此刻不在 LoggingIn, 如前置已断线或已登出) 时不推送, 见
-    /// push_notification 的 `!notif` 说明。
-    void notify_login_failed(TdFailureCode code, const std::string& reason, int error_id = 0);
-
-    /// 结算单确认失败统一出口 (#488 / #496): 取消看门狗 + 状态机转失败态 + 失败原因上浮 UI.
-    ///
-    /// 与 notify_login_failed 同一问题形态: on_settlement_confirm_failed() 停在
-    /// `SettlementConfirmFailed` (进度 7/10「结算单确认失败」, #496 起不再回退 LoggedIn)。
-    /// 本进程不在同一登录链内自动重试 (#406; 下一个登录时刻由排程自动恢复, #791),
-    /// 不上浮就是静默停下。调用方不再各自处置状态机返回值
-    /// (此前 5 个调用点全部丢弃了通知, 失败无痕)。
-    ///
-    /// @param code 段内原因码 (**只有** settlement_rejected; 超时不再进本出口, 见
-    ///   `on_settlement_confirm_timeout`)。它与 reason 一起写进 last_error。
-    /// @param reason 失败场景 (中文, 供 last_error.message 与通知正文; 如「柜台拒绝，错误码
-    ///   3：...」)。柜台拒绝以外的发送被拒也归 `settlement_rejected`
-    ///   (契约 td-status §2.5: 发送被拒不是柜台裁决, 但同属「被拒」)。
-    /// @param error_id CTP ErrorID (仅柜台拒绝响应有意义, 其余传 0)
-    /// 时序: 必须先 on_settlement_confirm_failed() 转状态再通知 (与 md 一致)。异常不逃逸。
-    /// 状态机拒绝转移 (此刻不在 Confirming: 已断线 / 已登出 / 看门狗已收口后又来了迟到失败)
-    /// 时不推送, 见 push_notification 的 `!notif` 说明。
-    void notify_settlement_confirm_failed(TdFailureCode code,
-                                          const std::string& reason,
-                                          int error_id = 0);
-
-    /// 合约加载失败统一出口 (#488 / #496): 取消加载定时器 + 状态机转失败态 + 失败原因上浮.
-    ///
-    /// 同上: 停在 `InstrumentsLoadFailed` (8/10「合约加载失败」), 且不会有下一次尝试 ——
-    /// 必须让用户看见。
-    /// @param code 段内原因码 (instruments_rejected / instruments_timeout)。其中
-    ///   `instruments_rejected` 覆盖三种来源 (查询发送被拒 / `OnRspError` 错误响应 /
-    ///   `is_last` 带错误) —— 三者对用户是同一件事: 柜台侧拒绝了这次加载。
-    /// @param reason 失败场景 (中文; 如「柜台拒绝，错误码 3：...」/「查询 5 分钟未收到最后一批
-    ///   响应」/「发送合约查询请求失败（ret=-2）」)。状态机拒绝转移 (此刻不在
-    ///   LoadingInstruments) 时不推送, 见 push_notification 的 `!notif` 说明。
-    /// @param error_id CTP ErrorID (仅柜台错误响应有意义, 其余传 0)
-    void notify_instruments_load_failed(TdFailureCode code,
-                                        const std::string& reason,
-                                        int error_id = 0);
-
-    /// 认证 10 s 超时收口 (#489 并入 #494): 生产由 TimerQueue 回调, 测试经
-    /// `expire_auth_timeout_for_test` 注入同一条路径 (不 sleep)。
-    /// 已离开 Authenticating (响应已到 / 已断线 / 已登出) 时忽略迟到超时。
-    void on_auth_timeout();
-
-    /// 登录 10 s 超时收口 (#495): 生产由 TimerQueue 回调, 测试经
-    /// `expire_login_timeout_for_test` 注入同一条路径 (不 sleep)。
-    /// 已离开 LoggingIn (响应已到 / 已断线 / 已登出) 时忽略迟到超时。
-    void on_login_timeout();
-
-    /// 连接 30 s 超时收口 (#495): 生产由 TimerQueue 回调, 测试经
-    /// `expire_connect_timeout_for_test` 注入同一条路径 (不 sleep)。
-    /// 例外路径 (ADR 0059 决策 7): 回 `Idle` 不进失败态, 只写 last_error + 通知。
-    /// 已离开 Connecting (前置已连上 / 已登出) 时忽略迟到超时。
-    void on_connect_timeout();
-
-    /// 结算单确认看门狗超时收口 (#488; #790 起重发一次): 生产由 TimerQueue 回调, 测试经
-    /// `expire_settlement_confirm_timeout_for_test` 注入同一条路径 (不 sleep)。
-    ///
-    /// 预算内 (kSettlementConfirmMaxAttempts) → 保持 `Confirming` 并重发一次 (迟到成功响应
-    /// 仍会被接受, 不再误判成失败); 预算用尽 → `on_settlement_unconfirmed()` 置「结算单
-    /// 未确认」标记并继续登录链 (Confirming -> LoadingInstruments)。
-    /// 已离开 Confirming (响应已到 / 已断线 / 已登出) 时忽略迟到超时。
-    void on_settlement_confirm_timeout();
-
-    /// 触发合约查询 (设计 §7.2), 进入 LoadingInstruments 状态.
-    /// 失败/超时调 notify_instruments_load_failed，停在 InstrumentsLoadFailed (8/10
-    /// 「合约加载失败」)，不回退 LoggedIn (#496)。
-    void req_qry_instrument();
-    void cancel_connect_timer();
-    void cancel_login_timer();
-    /// 取消合约加载超时定时器 (I2)
-    void cancel_instruments_load_timer();
-    /// 武装合约加载看门狗（幂等：已在计时则不动）。
-    ///
-    /// 看门狗计的是「**这一整段加载过程**的总时长」，不是单次请求——流控 `-3` 的 1.5s 重试
-    /// 属于这段过程内，不该无限续命。因此本函数只在**尚未武装**时排一次定时器，
-    /// 每条重试路径都调它不会把 deadline 往后推（#508：`-3` 分支此前完全不武装，
-    /// 持续流控会让账户永久停在 8/10）。
-    void arm_instruments_load_watchdog();
-    /// 武装资金查询看门狗（幂等：本次会话已在计时则不动）。
-    ///
-    /// 与 {@link arm_instruments_load_watchdog} 同型：量的是整段查询过程的 5 分钟上限，
-    /// 流控 `-3` 的 1.5s 重试不续命（#508）。用**本会话独占的 timer id**（见成员注释），
-    /// 清理点与合约看门狗一致：断连 / 前置断开 / 查询收口 / 失败收口。
-    void arm_account_query_watchdog();
-    /// 取消资金查询看门狗（查询收口、断连、登出时清理，不留残留定时器）
-    void cancel_account_query_watchdog();
-    /// 取消结算单确认看门狗定时器 (#488; 收到响应 / 断连 / 登出时清理).
-    void cancel_settlement_confirm_timer();
-
-    // === 登录收尾：结算单查询 (#739, 契约 td-status §2.2 / td-data-sync §4) ===
-    /// 由登录收尾状态机进入 `kQuerySettlement` 时调用：状态机 LoadingInstruments ->
-    /// QueryingSettlement (9/10) 并发起 `ReqQrySettlementInfo`。
-    void begin_settlement_query();
-    /// 发起结算单查询（与合约/持仓/资金查询共用 pacer 闸门 + request_id + 看门狗）。
-    /// `TradingDay` 留空 = 查柜台当前交易日的结算单；落库日期取响应里的 TradingDay。
-    void req_qry_settlement_info();
-    /// 结算单查询失败/超时收口（**非致命**）：WARN + 一条 popup=false 通知，随后照常
-    /// 推进登录收尾到 Ready（契约 td-status §2.2）。重复调用幂等。
-    void on_settlement_query_failed(std::string_view reason);
-    /// 武装结算单查询看门狗（幂等：已在计时则不动；流控 -3 重试不续命）。
-    void arm_settlement_query_watchdog();
-    /// 取消结算单查询看门狗（查询收口 / 断连 / 登出时清理）。
-    void cancel_settlement_query_watchdog();
 
     /// 推 DzOrderReport 到 SHM (DZ_FRAME_ORDER_REPORT, 通用字段, 不含 CTP 特有).
     void write_order_rpt(const DzOrderReport& rpt);
@@ -1010,11 +832,6 @@ public:
     void flush_pending_order_reports();
 
 private:
-    /// 按装配缝创建 CTP API（ADR 0085 决策 2）的唯一实现点。
-    /// 非空工厂调用工厂（返回空指针抛创建失败，不回退真实库）；空工厂调
-    /// `CreateFtdcTraderApi(flow_dir)`。构造期（仅非空工厂）与 `open()` 共用。
-    [[nodiscard]] CThostFtdcTraderApi* create_trader_api(const std::string& flow_dir);
-
     /// 待推的父单聚合行（同父单只保留最新一行）。
     struct PendingOrderReport {
         int64_t order_id = 0;
@@ -1091,20 +908,8 @@ private:
     /// 均价未变化 → 不推不落不分配 seq。
     void refresh_order_avg(int64_t order_id);
 
-    /// LoadingInstruments 期间缓冲回报 (设计 §5.3)
-    void buffer_order_rpt(const OnRtnOrderField& f);
-    void buffer_trade_rpt(const OnRtnTradeField& f);
+    /// 登录收尾 kReplay 阶段的组合根步骤：重放 LoginFlow 缓冲的回报并 flush 待推委托。
     void replay_buffered_reports();
-    /// 发起资金查询 (登录收尾阶段二; 只在持仓查询成功后发起).
-    void req_qry_trading_account();
-    /// 持仓查询成功 + 资金查询完结后的统一收尾:
-    /// 结算单查询 -> 缓冲重放并 flush 待推委托 -> flush 屏障 -> on_settlement_query_done
-    /// 转 Ready (#739)。
-    /// 查询阶段未完成时调用 no-op (防御: 持仓查询重试耗尽后不会走到这里).
-    void finalize_login();
-
-    /// 尝试推进登录收尾状态机并执行对应阶段动作; 未达前置时停留.
-    void drive_finalizer();
 
     /// 资金行写入来源（只影响日志，不影响写入语义）。
     enum class TradingAccountWriteSource { kLogin, kRuntime };
@@ -1112,11 +917,6 @@ private:
     /// 推帧 + persist；登录收尾与运行期刷新共用。
     void apply_trading_account_row(const CThostFtdcTradingAccountField& row,
                                    TradingAccountWriteSource source);
-    /// 查询通道复位（断线 / 重连 / 登出共用一处）：取消运行期定时器、清在途与请求 id。
-    void reset_query_channel();
-    /// 取消本会话的查询 / 登录 / 看门狗定时器（`disconnect` 与 `on_front_disconnected` 共用）。
-    /// 不含银行余额超时定时器：它在 `fund_ops_.reset_state()` 里按原顺序取消。
-    void cancel_session_timers();
     /// 消费 FundOperations 记下的查询置脏意图并按既有顺序置脏查询通道
     /// （先资金刷新后转账流水，与拆分前调用顺序一致）。
     void apply_fund_dirty();
@@ -1126,31 +926,23 @@ private:
     /// 按内容去重 arena，因此同一份规则在表中是**同一个指针**（换规则 = 换指针，不是改块）。
     void rebuild_instrument_rules();
 
-    /// 清零本轮「未识别交易所」装载统计（#578）。
-    /// 装载开始 / `is_last` 收口 / 断连三处共用 —— 两个成员字段手写三遍必然漂移，
-    /// 而「is_last 清零」漏一处会让计数跨登录累积、ERROR 日志报错数字。
-    void reset_unknown_exchange_stats() noexcept;
-
     // === 成员 ===
     std::string account_id_;
-    /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置）。只供 `display_name()` 读取，
-    /// 见 ADR 0056 决策 3/4 的展示回落口径。
+    /// 配置里的 `account_name` 原值（未 trim；空串 = 未设置）。供 LoginFlow 的展示名计算读取
+    /// （ADR 0056 决策 3/4 的展示回落口径）。
     std::string account_display_name_;
     shm::OrderIdMeta& order_id_meta_;
     shm::MultiWriter& event_writer_;
-    MpmcQueuePtr event_queue_;
     dztrader::core::TimerQueue& timer_queue_;
-    /// 账户状态通知回调 (可空; 会话内直调状态机的路径经它推送 2018, 契约 account-status)
-    std::function<void(DzAccountState)> account_state_cb_;
     /// 账户级 UI 通知回调 (可空; 登录失败原因 / 登录 flush 屏障超时 ERROR 经它转 UI,
     /// 空则仅日志)
     AccountNotifyFn notify_;
-    /// CTP API 创建工厂 (ADR 0085 决策 2; 空 = 生产走 CreateFtdcTraderApi, 非空 = 测试注入).
-    TraderApiFactory api_factory_;
 
+    /// 会话当前 CTP API（生命周期由 LoginFlow 拥有：open/disconnect 创建与释放）。
     CThostFtdcTraderApi* api_ = nullptr;
-    std::unique_ptr<TdSpi> spi_;
 
+    /// 共享状态机（组合根持有；按引用注入 LoginFlow / FundOperations / QueryChannel /
+    /// PositionBook）。
     TdStateMachine state_machine_;
     /// 三层交易规则的拍平快照（#579）。可空 = 尚无规则（消费方 fail-closed）。由 `TdApi`
     /// 注入并在配置保存成功后整体替换。
@@ -1192,10 +984,6 @@ private:
     /// 构造时为真会与配置默认值不一致，且每个测试夹具都得先显式清一次才能正常下单（那反而
     /// 让「这个用例是否关心暂停」变得不可读）。
     bool trading_paused_ = false;
-    /// 合约字典持久化开关（#624 / ADR 0071 决策 5）：true = 本轮装载的合约写进
-    /// `market.db` 的 `instruments` 表（#643 起行情库）；false = 只填内存合约表（下单要用）。
-    /// 默认 false —— 与契约 td-config §2.2 的字段默认值一致（多账户时避免同一行被写 N 遍）。
-    bool sync_instruments_ = false;
 
     /// 跨交易日登出请求 (ADR 0049 决策 5): 回报判死后置位, 由 TdApi::dispatch 在本次事件
     /// 处理完后取走并主动登出; 单次语义 + 首次通知 (见 take_cross_day_logout_request).
@@ -1228,14 +1016,10 @@ private:
     OrderTradeAvgTracker order_avgs_;
     /// 登录收尾状态机 (spec §4.2): 持仓查询成功 + 资金查询完结才可收尾;
     /// 持仓查询重试耗尽 → 失败终态, 不转 Ready (ADR 0049 决策 3).
+    /// 与 PositionBook 共享（持仓查询阶段直接推进它）；由组合根持有并按引用注入 LoginFlow。
     LoginFinalizer finalizer_;
     /// 无会话拒单 seq 分配器 (可空; 登录日装载据此抬高 seq 计数器).
     AccountSeqAllocator* seq_allocator_ = nullptr;
-
-    /// 合约表装载预留容量（#578）：实测生产库 17465 条（`.dztrader_dev/db/trade.db`，6 家
-    /// 交易所），取整到 2 万 —— 同量级预留，一次性消除载入期反复 rehash。两条装载期 map
-    /// （合约表 / 持仓表）同量级预留：`clear()` 不缩桶，重连后预留是 no-op。
-    static constexpr size_t kInstrumentReserve = 20000;
 
     /// 合约 -> 静态交易规则视图（#578 / ADR 0068 决策 5）。由 `on_rsp_qry_instrument` 在
     /// 装载时填充，`place_order` 一次查表拿全（交易所 / 最小变动价位 / 品种 / 下单量 /
@@ -1243,90 +1027,14 @@ private:
     /// `on_front_disconnected` 清空（重连后重新查询）。
     std::unordered_map<std::string, InstrumentBrief> instrument_exchange_map_;
 
-    /// 本轮合约装载命中的「未识别交易所」统计（#578）：CTP 新增交易所时整批合约都会命中，
-    /// 逐行记 ERROR 会把一次登录刷成上万行日志 —— 只计数，`on_rsp_qry_instrument` 的 is_last
-    /// 收口记一条。`unknown_exchange_first_` 留首个交易所代码作诊断线索。
-    int32_t unknown_exchange_rows_ = 0;
-    std::string unknown_exchange_first_;
-
-    /// 缓冲回报 (LoadingInstruments 期间, 设计 §5.3)
-    std::deque<OnRtnOrderField> buffered_orders_;
-    std::deque<OnRtnTradeField> buffered_trades_;
-    /// 重放进行中标志: 重放时状态仍是 LoadingInstruments, on_rtn_order/trade 的
-    /// 缓冲分支须跳过, 否则重放会把这些回报重新入缓冲 (无限循环). Task 6.
-    bool replaying_ = false;
-    static constexpr size_t kMaxBuffered = 100000;
-
-    /// 定时器 id (0 = 无挂起)
-    dztrader::core::TimerQueue::TimerId connect_timer_id_ = 0;
-    dztrader::core::TimerQueue::TimerId login_timer_id_ = 0;
-    /// 结算单确认看门狗定时器 id (#488; kSettlementConfirmTimeout, 收到响应后取消)
-    dztrader::core::TimerQueue::TimerId settlement_confirm_timer_id_ = 0;
-    /// I2: 合约加载超时定时器 id (5 分钟, 设计 §2.4.1 流控持续 -3 超时)
-    dztrader::core::TimerQueue::TimerId instruments_load_timer_id_ = 0;
-    /// 资金查询超时定时器 id (5 分钟, 登录收尾链; 0 = 无挂起)。
-    ///
-    /// 必须是**本会话独占的 id**，不能用 `TimerQueue` 的 tag 去重：队列是进程级共享的
-    /// （一进程多账户），tag 全局唯一会让第二个账户的武装被静默忽略（#508 审查发现）。
-    dztrader::core::TimerQueue::TimerId account_query_timer_id_ = 0;
     /// 会话存活令牌: 未跟踪的查询链定时器回调先检查它, 防 logout erase 后 UAF.
     std::shared_ptr<void> alive_token_ = std::make_shared<int>(0);
     /// 代际失效: 断线时自增, 使已挂起定时器回调失效 (避免陈旧回调误触发)
     uint64_t generation_ = 0;
-    /// 认证超时时长（生产 = 10s；测试可缩短）。
-    std::chrono::seconds auth_timeout_ = std::chrono::seconds(10);
-    /// 登录超时时长（生产 = 10s；测试可缩短）。
-    std::chrono::seconds login_timeout_ = std::chrono::seconds(10);
-    /// 结算单确认看门狗时长（生产 = kSettlementConfirmTimeout；测试可缩短）。
-    std::chrono::seconds settlement_confirm_timeout_ = kSettlementConfirmTimeout;
-    /// 合约加载超时时长（生产 = 5 分钟；测试可缩短）。
-    std::chrono::seconds instruments_load_timeout_ = std::chrono::minutes(5);
-    /// 资金查询看门狗时长（生产 = 5 分钟；测试可缩短）。
-    std::chrono::seconds trading_account_query_timeout_ = std::chrono::minutes(5);
-    /// 结算单确认在途 request id（0 = 未在途）。用途: OnRspError 归位 (#790) 与在途判定。
-    ///
-    /// **不再**用作响应接受判据 (#790): 超时重发会换号、失败出口会清零, 迟到成功响应
-    /// 必然对不上 —— 接受判据改为「会话代际 + 同一会话交易日」, 见
-    /// `judge_settlement_confirm_response`。
-    int settlement_confirm_request_id_ = 0;
-    /// 本次登录已发出的结算确认尝试次数 (#790; 0 = 尚未发送; 上限 kSettlementConfirmMaxAttempts)。
-    int settlement_confirm_attempts_ = 0;
-    /// 结算确认发送时的会话代际快照 (#790): 响应接受判据「同一会话」的一半 (纵深防御)。
-    ///
-    /// 生产上进入 `Confirming` 必经 `req_settlement_confirm()`, 它每次都刷新本快照 —— 因此在
-    /// 等待窗口内本判据恒成立; 响应接受判据是「会话代际 + 状态仍是 Confirming」，**不含
-    /// request_id / 在途号**（`ConfirmDate` 交易日不符只 WARN 并照常接受，#790 临时口径；
-    /// 见 `on_rsp_settlement_confirm` / `judge_settlement_confirm_response`）。
-    /// `settlement_confirm_request_id_` 仅用于 OnRspError 路由与在途判定。保留本字段让
-    /// 「同一会话代际」这一条件显式可断言, 并防止将来把快照刷新点挪走。
-    uint64_t settlement_confirm_generation_ = 0;
-
-    // === 登录收尾：结算单查询 (#739) ===
-    /// 结算单查询看门狗时长（生产 = kSettlementQueryTimeout；测试可缩短）。
-    std::chrono::seconds settlement_query_timeout_ = kSettlementQueryTimeout;
-    /// 结算单查询 `-3` 流控重试计数（本段最多 kSettlementQueryMaxFlowControlRetries 次）。
-    int settlement_query_retries_ = 0;
-    /// 结算单查询看门狗定时器 id（0 = 无挂起；本会话独占，理由同 account_query_timer_id_）。
-    dztrader::core::TimerQueue::TimerId settlement_query_timer_id_ = 0;
-    /// 结算单正文分片累积器：按**原始字节**累积（GBK 分片可能切在多字节字符中间，
-    /// 逐片转码会在边界产生替换符），`is_last` 时一次拼接再统一转 UTF-8（#739）。
-    SettlementStatementAccumulator settlement_content_;
-    /// 结算单查询响应携带的柜台元数据（最后一片为准；落 `settlement_statements.ext`）。
-    std::string settlement_trading_day_;  ///< 柜台返回的结算单交易日 "YYYYMMDD"（落库 date）
-    std::string settlement_broker_id_;    ///< 柜台 BrokerID（诊断）
-    std::string settlement_currency_id_;  ///< 柜台币种（诊断）
-    int64_t settlement_id_ = 0;           ///< 柜台 SettlementID（结算编号，诊断）
-    int64_t settlement_sequence_no_ = 0;  ///< 最后一片的柜台 SequenceNo（落库 seq）
 
     /// CTP 登录诊断字段 (open 时保存, 用于 ReqAuthenticate/ReqUserLogin)
     std::string broker_id_;
     std::string password_;
-    std::string auth_code_;
-    std::string app_id_;
-    std::vector<std::string> front_addrs_;
-    std::string flow_dir_;
-    /// CTP API 版本 (open 时保存, 用于 on_rsp_user_login 填充 sys_version)
-    std::string api_version_;
     /// 资金操作组件（#974 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用/指针；
     /// 声明在全部被注入成员之后，保证初始化顺序满足依赖。
     FundOperations fund_ops_;
@@ -1339,6 +1047,10 @@ private:
     /// 持仓与基准组件（#976 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用；声明在
     /// 全部被注入成员与 persist_ / query_channel_ 之后，保证初始化/析构顺序满足依赖。
     PositionBook position_book_;
+    /// 登录链组件（#978 / ADR 0089 决策 1/2/3）：构造期注入本会话依赖引用与四个兄弟组件
+    /// （FundOperations / PersistCoordinator / QueryChannel / PositionBook）；声明在全部被
+    /// 注入成员与兄弟组件之后，保证初始化/析构顺序满足依赖。
+    LoginFlow login_flow_;
 };
 
 }  // namespace dztrader::ctp
