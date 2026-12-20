@@ -1071,6 +1071,77 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatus
     EXPECT_TRUE(saw_alpha) << "expected RTN_PROCESS_STATUS for alpha";
 }
 
+// 策略可改可选字段 SET 空串清除：镜像/registry/磁盘/重新解析往返均不复活旧值
+TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyClearsOptionalFieldsOnDisk) {
+    ProcessEntry entry;
+    entry.name = "beta";
+    entry.category = Category::Strategy;
+    entry.exe = tmp_dir_ / "strategies" / "beta.py";
+    entry.work_dir = tmp_dir_ / "strategies";
+    entry.start_dir = entry.work_dir;
+    entry.kind = "python";
+    entry.md_source = "dzmd_ctp";
+    entry.python = "/usr/bin/python3";
+    entry.config_path = "config.json";
+    entry.readme_path = "README.md";
+    entry.logs_dir = "logs";
+    entry.restart = default_restart_policy(Category::Strategy);
+    entry.restart.enabled = false;
+    registry_.register_strategy(entry);
+    rebuild_manager_stack();
+    ASSERT_NE(shm_mgr_->process_config_store().find("beta"), nullptr);
+
+    auto reader = create_reader("clear_stg_fields_reader");
+    auto writer = create_writer("fake_ui");
+    const nlohmann::json clear_patch = {
+        {"python", ""}, {"config_path", ""}, {"readme_path", ""}, {"logs_dir", ""}};
+    write_set_process_config_frame(writer, "beta", clear_patch);
+    for (int i = 0; i < 10; ++i) {
+        shm_mgr_->drain_event_channel();
+    }
+
+    const auto* mirror = shm_mgr_->process_config_store().find("beta");
+    ASSERT_NE(mirror, nullptr);
+    for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
+        EXPECT_FALSE(mirror->contains(field)) << field;
+    }
+    const auto* reg = supervisor_->find_registry_entry("beta");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_TRUE(reg->python.empty());
+    EXPECT_TRUE(reg->config_path.empty());
+    EXPECT_TRUE(reg->readme_path.empty());
+    EXPECT_TRUE(reg->logs_dir.empty());
+
+    nlohmann::json cfg;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> cfg;
+    }
+    ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : cfg["strategy"]) {
+        if (item.value("name", "") != "beta") {
+            continue;
+        }
+        found = true;
+        for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
+            EXPECT_FALSE(item.contains(field)) << field;
+        }
+    }
+    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+
+    // 重启/重新解析往返：被清除的可选字段不得复活
+    auto reparsed = parse_master_json(cfg_path_);
+    const auto rebuilt = std::find_if(reparsed.entries.begin(), reparsed.entries.end(),
+                                      [](const ProcessEntry& e) { return e.name == "beta"; });
+    ASSERT_NE(rebuilt, reparsed.entries.end());
+    EXPECT_TRUE(rebuilt->python.empty());
+    EXPECT_TRUE(rebuilt->config_path.empty());
+    EXPECT_TRUE(rebuilt->readme_path.empty());
+    EXPECT_TRUE(rebuilt->logs_dir.empty());
+    drain_all(reader);
+}
+
 // 策略条目 SET_PROCESS_CONFIG：不可改字段逐个拒绝，无副作用（镜像/registry/文件不变）
 TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyRejectsImmutableFieldsNoSideEffects) {
     register_full_strategy();

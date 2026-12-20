@@ -228,6 +228,45 @@ inline void from_json(const nlohmann::json& j, SetProcessConfigReq& req) {
 
 // ===== 校验（契约 process 校验规则唯一真相源）=====
 
+/// 校验 md_source 字符串格式（契约 process：非空、≤63 字节、不含 `/`、`\`、控制字符）。
+/// 单一真相源：platform 校验（patch/full）与 config.cpp 解析共用。
+/// 注：md_source 是否已注册属于登记/修改的业务校验（#1006），本层只校验格式。
+/// 返回错误消息或 nullopt。
+inline std::optional<std::string> validate_md_source_string(
+    const std::string& value, const std::string& field = "md_source") {
+    if (value.empty()) {
+        return field + " must not be empty";
+    }
+    if (value.size() > 63) {
+        return field + " too long (max 63)";
+    }
+    for (const char c : value) {
+        if (c == '/' || c == '\\' || (static_cast<unsigned char>(c) < 0x20)) {
+            return field + " contains invalid character";
+        }
+    }
+    return std::nullopt;
+}
+
+/// 校验策略 python 字段（契约 process：string；仅 kind=python 可出现；allow_empty=false
+/// 时要求非空）。单一真相源：platform 校验与 config.cpp 解析共用。
+/// 注：显式解释器是否存在且可执行属于登记/修改的业务校验（#1006），本层只校验形态。
+/// 返回错误消息或 nullopt。
+inline std::optional<std::string> validate_strategy_python_value(const nlohmann::json& value,
+                                                                 const std::string& kind,
+                                                                 bool allow_empty) {
+    if (!value.is_string()) {
+        return "python must be a string";
+    }
+    if (!allow_empty && value.get<std::string>().empty()) {
+        return "python must not be empty";
+    }
+    if (kind != "python") {
+        return "python is only valid for python strategy entries";
+    }
+    return std::nullopt;
+}
+
 namespace detail {
 
 /// 整数或整数值的 double 均接受（02-shm 惯例，总则 §6"值在目标类型范围内即可"）。
@@ -335,19 +374,7 @@ inline std::optional<std::string> validate_md_source_value(const nlohmann::json&
     if (!v.is_string()) {
         return field + " must be a string";
     }
-    const std::string s = v.get<std::string>();
-    if (s.empty()) {
-        return field + " must not be empty";
-    }
-    if (s.size() > 63) {
-        return field + " too long (max 63)";
-    }
-    for (const char c : s) {
-        if (c == '/' || c == '\\' || (static_cast<unsigned char>(c) < 0x20)) {
-            return field + " contains invalid character";
-        }
-    }
-    return std::nullopt;
+    return validate_md_source_string(v.get<std::string>(), field);
 }
 
 }  // namespace detail
@@ -415,11 +442,9 @@ inline std::optional<std::string> validate_process_config_patch(
         }
         if (patch.contains("python")) {
             const auto& v = patch["python"];
-            if (!v.is_string()) {
-                return "python must be a string";
-            }
-            if (current_config.value("kind", std::string()) != "python") {
-                return "python is only valid for python strategy entries";
+            if (auto err = validate_strategy_python_value(
+                    v, current_config.value("kind", std::string()), /*allow_empty=*/true)) {
+                return err;
             }
         }
         for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
@@ -536,15 +561,8 @@ inline std::optional<std::string> validate_process_config_full(const nlohmann::j
         return "enabled must be a boolean";
     }
     if (cfg.contains("python")) {
-        const auto& v = cfg["python"];
-        if (!v.is_string()) {
-            return "python must be a string";
-        }
-        if (v.get<std::string>().empty()) {
-            return "python must not be empty";
-        }
-        if (kind != "python") {
-            return "python is only valid for python strategy entries";
+        if (auto err = validate_strategy_python_value(cfg["python"], kind, /*allow_empty=*/false)) {
+            return err;
         }
     }
     for (const char* field : {"config_path", "readme_path", "logs_dir"}) {

@@ -100,22 +100,16 @@ ProcessEntry parse_gateway_entry(const std::string& name, Category cat, const nl
 
 /// 解析并校验策略的 md_source 字段 (契约: 必填非空, 长度 ≤63, 不含 / \ 控制字符;
 /// 允许指向当前不存在的 md 源)。校验失败抛 std::runtime_error (配置错误)。
+/// 格式规则唯一真相源为 platform::validate_md_source_string（与 SET/全量校验共用）。
 std::string parse_strategy_md_source(const nlohmann::json& val) {
-    const std::string md_source = val.value("md_source", "");
-    if (md_source.empty()) {
+    const std::string name = val.value("name", "?");
+    if (!val.contains("md_source") || !val["md_source"].is_string()) {
         throw std::runtime_error(
-            "strategy md_source is required and must be non-empty | strategy=" +
-            val.value("name", "?"));
+            std::format("strategy md_source is required and must be a string | strategy={}", name));
     }
-    if (md_source.size() > 63) {
-        throw std::runtime_error("strategy md_source too long (max 63) | strategy=" +
-                                 val.value("name", "?"));
-    }
-    for (const char c : md_source) {
-        if (c == '/' || c == '\\' || (static_cast<unsigned char>(c) < 0x20)) {
-            throw std::runtime_error("strategy md_source contains invalid character | strategy=" +
-                                     val.value("name", "?"));
-        }
+    const std::string md_source = val["md_source"].get<std::string>();
+    if (auto err = platform::validate_md_source_string(md_source)) {
+        throw std::runtime_error(std::format("strategy {} | strategy={}", *err, name));
     }
     return md_source;
 }
@@ -181,20 +175,11 @@ ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
         entry.enabled = val["enabled"].get<bool>();
     }
     if (val.contains("python")) {
-        if (!val["python"].is_string()) {
-            throw std::runtime_error(
-                std::format("strategy python must be a string | strategy={}", entry.name));
+        if (auto err = platform::validate_strategy_python_value(val["python"], entry.kind,
+                                                                /*allow_empty=*/false)) {
+            throw std::runtime_error(std::format("strategy {} | strategy={}", *err, entry.name));
         }
-        const std::string python = val["python"].get<std::string>();
-        if (python.empty()) {
-            throw std::runtime_error(
-                std::format("strategy python must not be empty | strategy={}", entry.name));
-        }
-        if (entry.kind != "python") {
-            throw std::runtime_error(std::format(
-                "python is only valid for python strategy entries | strategy={}", entry.name));
-        }
-        entry.python = python;
+        entry.python = val["python"].get<std::string>();
     }
     for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
         if (!val.contains(field)) {
@@ -441,8 +426,10 @@ void remove_webui_section(const std::filesystem::path& config_path) {
 void write_strategy_section(const std::filesystem::path& config_path,
                             const nlohmann::json& strategy_entry) {
     // strategy section 为数组, 按 name 匹配替换; 不存在则追加。
-    // 保留策略条目的 exe/md_source/start_dir 等既有字段 (只覆盖 args/env/restart/
-    // display_name), 避免编辑运行配置时把 md_source 或整个条目写丢。
+    // 以新条目覆盖已知策略字段；新条目未携带的可选字段（python/config_path/readme_path/
+    // logs_dir）从旧条目清除（SET 空串=清除的落盘语义，避免重启后旧值复活），并清除
+    // 策略永不写/已废弃的 display_name/start_dir；旧条目中其余未声明字段保留。
+    // 生产调用方（persist_process_config）传全量策略条目；部分字段更新仅作兼容。
     nlohmann::json strategy_arr = nlohmann::json::array();
     if (std::filesystem::exists(config_path)) {
         std::ifstream ifs(config_path);
@@ -460,16 +447,23 @@ void write_strategy_section(const std::filesystem::path& config_path,
     }
 
     const std::string name = strategy_entry.value("name", "");
+    constexpr const char* kOptionalFields[] = {"python", "config_path", "readme_path", "logs_dir"};
     bool replaced = false;
     for (auto& item : strategy_arr) {
         if (item.value("name", "") == name) {
-            // merged = 旧条目 + 新条目覆盖; 保留旧条目中本次未提供的字段
+            // merged = 旧条目 + 新条目覆盖; 保留旧条目中本次未提供的必填字段
             nlohmann::json merged = item;
             for (auto it = strategy_entry.begin(); it != strategy_entry.end(); ++it) {
                 merged[it.key()] = it.value();
             }
             // 策略条目永不写 display_name（策略只有策略 ID，契约 process）
             merged.erase("display_name");
+            merged.erase("start_dir");  // v1 schema 无 start_dir（由 work_dir 承载）
+            for (const char* field : kOptionalFields) {
+                if (!strategy_entry.contains(field)) {
+                    merged.erase(field);  // 全量条目缺省即清除（SET 空串=清除）
+                }
+            }
             item = std::move(merged);
             replaced = true;
             break;
@@ -478,6 +472,7 @@ void write_strategy_section(const std::filesystem::path& config_path,
     if (!replaced) {
         nlohmann::json entry = strategy_entry;
         entry.erase("display_name");
+        entry.erase("start_dir");
         strategy_arr.push_back(std::move(entry));
     }
 

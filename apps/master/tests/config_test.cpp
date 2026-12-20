@@ -893,14 +893,15 @@ TEST_F(ConfigTest, WriteStrategySectionCreatesEntry) {
     EXPECT_EQ(cfg.entries[0].md_source, "dzmd_ctp");
 }
 
-// write_strategy_section 更新既有条目时保留 md_source/exe (不被 args 覆盖写丢)
+// write_strategy_section 部分字段更新（兼容路径）保留旧必填字段 md_source/exe；
+// 生产持久化传全量条目，未携带的可选字段按清除处理（见下方用例）
 TEST_F(ConfigTest, WriteStrategySectionPreservesMdSourceOnUpdate) {
     write_json(R"({
         "strategy": [
             {"name": "alpha", "exe": "/path/to/alpha", "md_source": "dzmd_ctp", "args": ["old"]}
         ]
     })");
-    // 模拟 SET_PROCESS_CONFIG 更新 args/env/restart (不含 md_source)
+    // 部分条目仅提供 args/restart（兼容路径，非生产持久化）
     nlohmann::json entry = {
         {"name", "alpha"},
         {"args", nlohmann::json::array({"new_arg"})},
@@ -1005,6 +1006,50 @@ TEST_F(ConfigTest, WriteStrategySectionNewEntryDropsDisplayName) {
     ASSERT_EQ(cfg.entries.size(), 1u);
     EXPECT_TRUE(cfg.entries[0].display_name.empty());
     EXPECT_EQ(cfg.entries[0].name, "beta");
+}
+
+// 全量条目未携带可选字段 = 清除（SET 空串清除的落盘语义）；同时清除 display_name/start_dir
+TEST_F(ConfigTest, WriteStrategySectionClearsAbsentOptionalFieldsAndLegacyKeys) {
+    write_json(R"({
+        "strategy": [
+            {"name": "alpha", "exe": "/path/to/alpha.py", "md_source": "dzmd_ctp",
+             "kind": "python", "work_dir": "/old", "python": "/usr/bin/python3",
+             "config_path": "c.json", "readme_path": "README.md", "logs_dir": "logs",
+             "display_name": "旧显示名", "start_dir": "/legacy", "args": ["old"]}
+        ]
+    })");
+    const nlohmann::json full = {
+        {"name", "alpha"},
+        {"category", "strategy"},
+        {"exe", "/path/to/alpha.py"},
+        {"kind", "python"},
+        {"work_dir", "/new"},
+        {"md_source", "dzmd_ctp"},
+        {"enabled", false},
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}},
+    };
+    write_strategy_section(config_path_, full);
+
+    const auto data = read_json();
+    ASSERT_TRUE(data.contains("strategy") && data["strategy"].is_array());
+    ASSERT_EQ(data["strategy"].size(), 1u);
+    const auto& item = data["strategy"][0];
+    for (const char* field :
+         {"python", "config_path", "readme_path", "logs_dir", "display_name", "start_dir"}) {
+        EXPECT_FALSE(item.contains(field)) << field;
+    }
+
+    auto cfg = parse_master_json(config_path_);
+    ASSERT_EQ(cfg.entries.size(), 1u);
+    const auto& e = cfg.entries[0];
+    EXPECT_EQ(e.work_dir, "/new");
+    EXPECT_TRUE(e.python.empty());
+    EXPECT_TRUE(e.config_path.empty());
+    EXPECT_TRUE(e.readme_path.empty());
+    EXPECT_TRUE(e.logs_dir.empty());
+    EXPECT_TRUE(e.display_name.empty());
 }
 
 // remove_strategy_section 删除指定策略条目, 其他条目保留
