@@ -404,6 +404,10 @@ inline bool strategy_kind_matches_exe(const std::string& exe, const std::string&
     return kind == infer_strategy_kind(exe);
 }
 
+/// 注：策略字段的业务存在性校验（exe 绝对路径存在且可执行、md_source 已注册、
+/// 显式 python 存在且可执行）属于登记/修改路径（#1006），本层与 config.cpp 解析只做
+/// 格式/类型/kind 一致性校验。
+
 /// 校验增量角色 patch（SET_PROCESS_CONFIG / Start 携带的 config，契约 process）。
 /// current_config 为该目标当前全量配置：category=="strategy" 按策略条目字段规则校验，
 /// 否则按非策略条目规则校验。RFC 7386 语义：出现字段覆盖，缺失字段保留。

@@ -115,6 +115,8 @@ std::string parse_strategy_md_source(const nlohmann::json& val) {
 }
 
 /// 解析 strategy section 单个条目（v1 新 schema，契约 process）。
+/// 只做 schema/kind/格式校验；exe 存在且可执行、md_source 已注册、显式 python 存在且
+/// 可执行属登记/修改路径的业务校验（#1006）。
 ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
     ProcessEntry entry;
     entry.name = val.at("name").get<std::string>();
