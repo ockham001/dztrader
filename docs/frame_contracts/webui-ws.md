@@ -115,7 +115,7 @@ domain 清单与挂载实例：
 |---|---|---|
 | `log_line` | 日志 tail 推送（客户端 `subscribe_log` 后逐行推送，单次上限 200 行） | `{ file, line: { n, ts, level, logger, func, file, line, pid, tid, msg, raw, parsed } }` |
 | `log_tail_unsubscribed` | 服务端主动退订日志 tail（连续失败 3 次 / 订阅自身日志被拒） | `{ file, reason }`；`reason ∈ self_logs_cannot_be_tailed \| send failures` |
-| `strategy_output` | 订阅该策略的连接收到 `OUTPUT_UI`（`direction:"out"`）或 dzweb 接受控制台输入后的回显（`direction:"in"`） | `{ strategy_id, direction, ts, content }`：`direction ∈ "in" \| "out"`；`ts` UTC epoch 毫秒（`out` 取主进程收到帧的时刻，口径见《帧契约：strategy》；`in` 取 dzweb 接受输入的时刻）；`content` 完整原文（可能已在 SDK 写侧按单页上限截断，最大约 1 MiB；落库/转发前非法 UTF-8 字节替换为 U+FFFD）。**只发订阅该策略的连接**，同一策略的多个订阅连接都收到；非订阅连接零输出，不使用广播 |
+| `strategy_output` | 订阅该策略的连接收到 `OUTPUT_UI`（`direction:"out"`）或 dzweb 接受控制台输入后的回显（`direction:"in"`） | `{ strategy_id, direction, ts, content }`：`direction ∈ "in" \| "out"`；`ts` UTC epoch 毫秒（`out` 取 dzweb 收到并转发 `OUTPUT_UI` 的时刻；`in` 取 dzweb 接受输入的时刻；与策略库落库 `ts`（主进程收到帧的时刻）可能毫秒级不同、不要求相等，口径见《帧契约：strategy》）；`content` 完整原文（可能已在 SDK 写侧按单页上限截断，最大约 1 MiB；落库/转发前非法 UTF-8 字节替换为 U+FFFD）。**只发订阅该策略的连接**，同一策略的多个订阅连接都收到；非订阅连接零输出，不使用广播 |
 | `strategy_output_unsubscribed` | 服务端主动退订策略输出（发送失败沿用 log tail 连续失败 3 次口径；策略被移除等） | `{ strategy_id, reason }`；`reason ∈ "send failures" \| "strategy_removed"`；发送后清除该连接对应的策略输出订阅 |
 | `strategy_register_result` | 主进程 `RTN_STRATEGY_REGISTER` 结果转推，发给发起 `POST /api/strategies` 的用户的已连接 WS 连接（同用户多连接都收到；按 `request_id` 关联，其他用户不收到） | `{ request_id, ok, code?, error? }`；`ok=true` 时 `code`/`error` 缺失；失败时 `code` 为《帧契约：rest》§1 形状的 snake_case 机器码（如 `invalid_strategy_id` / `strategy_exists` / `invalid_strategy_entry` / `entry_not_executable` / `md_source_not_registered` / `python_not_executable` / `config_persist_failed`），`error` 为人类可读消息；不广播给其他连接 |
 | `data_changed` | 后端数据变更（DB 写或交易数据基线事件，如在线账户集合变化/日切），通知前端按 `scope` 重新 REST 刷新 | `{ scope }`；scope 取值见下 |
@@ -276,7 +276,7 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 24. **策略控制台与策略管理（WS 协议侧）**（#1004；《帧契约：rest》§2.14、§4；《帧契约：process》；《帧契约：strategy》）。本节只写 WS 协议相关的行为义务，UI 视觉/权限/编辑条件见《帧契约：rest》§4：
     - **订阅生命周期**：打开控制台 = `subscribe_strategy_output{strategy_id}`；打开另一策略 = 退订旧目标并订阅新目标（单实例切换）；关闭/销毁控制台 = `unsubscribe_strategy_output`；重连后若控制台仍打开，须重新订阅并重拉历史（§6）；收到 `*_ack` 只表示订阅已受理，不代表已有数据。
     - **非管理员订阅被拒**：订阅被拒（`error`）时不建立订阅、不渲染实时输出。
-    - **输出归属、合并与退订**：`strategy_output` 只针对当前订阅策略；历史基线走 REST 游标分页（《帧契约：rest》§2.14），实时增量经 WS 合并，边界重复按 id/方向/内容去重；`strategy_output_unsubscribed` 表示订阅已被服务端撤销（发送失败/策略被移除），前端须清除订阅态并按 `reason` 提示；关闭控制台后不再接收该策略输出。
+    - **输出归属、合并与退订**：`strategy_output` 只针对当前订阅策略；历史基线走 REST 游标分页（《帧契约：rest》§2.14），实时增量经 WS 合并，边界重复按方向与内容去重（`strategy_output` 无 `id`，`id` 仅历史行字段）；`strategy_output_unsubscribed` 表示订阅已被服务端撤销（发送失败/策略被移除），前端须清除订阅态并按 `reason` 提示；关闭控制台后不再接收该策略输出。
     - **注册结果关联**：`strategy_register_result` 按 `request_id` 与我方 `POST /api/strategies` 的 202 响应关联：`ok=true` 清除 pending（界面刷新由随后 `process_config`/`process_status` 推送完成）；`ok=false` 立即清除 pending 并按 `code`/`error` 展示失败原因（不展示机器码原文）；`request_id` 不匹配或未知的结果忽略。
     - **保留配置与状态推导**：`strategy_console_config` 是设置保存 pending 的清除信号与镜像全量覆盖来源（后到覆盖先到）；`process_status.restart_pending` 与 `process_config` 策略字段是前端状态推导的权威输入（展示态映射表见《帧契约：rest》§4）。
     - **快照/重连**：`snapshot` 含 `strategy_console_config` 与含策略条目的 `process_config`/`process_status`；重连成功按 §6 恢复控制台订阅与历史。

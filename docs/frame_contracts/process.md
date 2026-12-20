@@ -2,7 +2,7 @@
 
 本文件覆盖 `DZ_FRAME_REQUEST_PROCESS_CONTROL`、`DZ_FRAME_RTN_PROCESS_STATUS`、`DZ_FRAME_SET_PROCESS_CONFIG`、`DZ_FRAME_RTN_PROCESS_CONFIG`、`DZ_FRAME_REQUEST_STRATEGY_REGISTER`、`DZ_FRAME_RTN_STRATEGY_REGISTER`、`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`、`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`、`DZ_FRAME_SHUTDOWN` 九个帧。总则见《帧契约：通用规则》。
 
-- 除优雅退出帧 `SHUTDOWN` 外，其余八个帧使用 `DzExtFrameHeader` 扩展头（无 `instance_id`），目标/来源均在 payload。
+- 除优雅退出帧 `SHUTDOWN` 外，其余八个帧使用 `DzExtFrameHeader` 扩展头（无 `instance_id`）：进程控制/配置帧的目标在 payload `target`；策略注册与策略控制台配置帧无目标/来源字段（payload 直接携带策略条目与 `request_id` 或配置值），RTN 帧来源由接收方固定。
 - 优雅退出帧 `SHUTDOWN` 为定向帧（`instance_id` = 目标进程名，策略条目为策略 ID）。
 - 策略注册帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER` / `DZ_FRAME_RTN_STRATEGY_REGISTER`）按总则 §3 段内追加规则归入 0–31 段；策略控制台配置帧（`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`）按总则 §3 段内追加规则归入 32–63 段。帧值只写在帧类型头文件，本契约只引用帧名。
 
@@ -158,7 +158,7 @@
 
 - 四字段均为正整数且全量出现；校验、持久化与帧交互见 `DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG` / `DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`；配置缺失时以默认值自愈。
 - **维护任务不是数据轮询**：清理由主进程低频后台维护任务按定时器触发，只投递到写线程执行（不在 io_context 线程执行 SQLite）：按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 删最旧 → 总量超 `max_total_rows` 删最旧（最旧优先）；每批 `LIMIT` 件、短事务、批间让出；`VACUUM` 不每轮执行，仅 freelist 占比高时尽力尝试。
-- 停机顺序：先取消维护定时器，再停写线程；策略库归属与策略 I/O 语义见《帧契约：策略》。
+- 停机顺序：最终排空与写队列 flush 后，先取消维护定时器，再停写线程/关闭策略库；策略库归属与策略 I/O 语义见《帧契约：策略》。
 
 ---
 

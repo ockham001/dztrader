@@ -16,14 +16,14 @@
 | 日志 | SET/FLUSH/RTN_LOG_CONFIG |
 | SHM 通道配置 | 事件/行情通道配置 + 预加载 + 订阅者刷新 + 行情通道读者注册 |
 | UI 通知 | NOTIFY_UI |
-| 进程 | 进程控制/状态/配置 + 优雅退出请求 |
+| 进程 | 进程控制/状态/配置 + 策略注册 + 策略控制台配置 + 优雅退出请求 |
 | 自动登录/登出排程 | SET/RTN_AUTO_LOGIN |
 | 进度推送 | RTN_PROGRESS |
 | 系统监控 | 实时快照 RTN_SYSMON_SNAPSHOT + 运行期配置 SET/RTN_SYSMON_CONFIG + 手动时钟查询 QUERY_SYSMON_CLOCK |
 | 行情连接与订阅 | 连接请求、订阅/退订、订阅查询、行情生命周期通知 |
 | 行情网关配置 | SET/RTN_MD_CONFIG |
 | 行情网关状态 | RTN_MD_STATUS |
-| 策略 | 策略用户输入/输出、逻辑持仓、本地调度 |
+| 策略 | 策略用户输入/输出（主进程持久化策略 I/O、控制台订阅）、逻辑持仓、本地调度 |
 | WebSocket 协议 | frontend ↔ dzweb 的 WS 信封与差异、前端行为义务 |
 | REST API | frontend ↔ dzweb 的 REST 端点 |
 | 交易委托请求 | TD_ORDER_REQ / TD_ORDER_CANCEL_REQ |
@@ -42,7 +42,7 @@
 - `DzFrameHeader`：所有帧共用固定头（`frame_size` 整帧大小、8 的倍数；`frame_type` 帧类型）。
 - 变长帧在固定头后紧跟一个扩展头，二选一：
   - `DzExtFrameHeader`：仅 `data_size`，无实例标识（广播/无路由帧）。
-  - `DzExtInstFrameHeader`：`instance_id`（`char[64]`）+ `data_size`，带实例路由（定向/来源标识）。策略帧的 `instance_id` 为裸策略名（§5 身份边界）。
+  - `DzExtInstFrameHeader`：`instance_id`（`char[64]`）+ `data_size`，带实例路由（定向/来源标识）。策略帧的 `instance_id` 为策略 ID（§5 身份边界）。
 - 定长 struct 帧无扩展头。
 
 **写入 API 真相源**：`libs/platform/include/dztrader/platform/frame_codec.h`（JSON 帧）与 `libs/shm/include/dztrader/shm/writer.h`（底层 `write_frame`/`write_ext_frame`）。
@@ -163,9 +163,9 @@
 - **账户 ID = 柜台真实投资者代码**（[ADR 0056](../adr/0056-td-account-identity-investor-code-and-display-name.md)），**全局唯一**（跨全部接口类型，如 CTP / XTP 不冲突），作为账户级实例的唯一标识，**不携带进程名**；账户归属进程由业务配置 / 路由推断，不由 `instance_id` 承载。
 - **账户级帧的 `instance_id` 就是账户 ID 本身**（如 `"00001"`），**不使用 `网关名:账户ID` 复合键**：网关名是运行期可变的进程实例名，不能作账户身份（ADR 0045）；账户级 `instance_id` 不随网关改名 / 换实例漂移。帧类型决定 `instance_id` 的级别——**一个帧类型要么是进程级、要么是账户级，不存在需要推断的情况**（消费方按帧类型静态确定，不做运行时猜测）。分级清单见各帧契约（`td-status`、`progress`、`td-config`、`td-connection`、`td-account-ops`、`td-data-sync`、`td-order`）。
 - **共享键空间约束**：账户级与进程级 `instance_id` 共用同一份镜像顶层键空间与同一份订阅者命名空间，因此账户 ID 不得等于任何已注册进程名（`dztraderd` / `dzsysmon` / `dzmd_*` / `dztd_*` / `stg.*`）；该约束由平台入口校验（契约 td-config §7）。
-- 策略实例 ID = `stg.<name>`（无 pid 后缀，重启复用同名；master 与策略 SDK 必须构造同名）。
+- 策略进程的内部实例 ID = `stg.<name>`（无 pid 后缀，重启复用同名；master 与策略 SDK 必须构造同名）；它只用于内部通道身份（订阅者/信号量/reader），不是策略身份——策略身份为**策略 ID**（裸策略 ID，见《帧契约：策略》「身份边界」）。
 - 订阅者（读者）身份 = 进程 instance_id（策略 `stg.<name>`，其余进程为进程名），与该进程的事件通道信号量名一致（见契约 shm）。
-- **身份边界**：`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（区分策略与系统组件，同一事件通道命名空间防冲突）。策略帧的帧头 `instance_id`、payload 内嵌 `strategy_id` 字段、展示层与 SDK 接口一律用**裸策略名**（策略名在全部策略中唯一，如 `stg_demo`；本目录《帧契约：策略》《帧契约：UI 通知》按此执行）。
+- **身份边界**：`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（区分策略与系统组件，同一事件通道命名空间防冲突）。策略帧的帧头 `instance_id`、payload 内嵌 `strategy_id` 字段、展示层与 SDK 接口一律用**策略 ID**（全局唯一、不含路径分隔符、≤63 字节，如 `stg_demo`；策略只有策略 ID，无「策略名」；`stg.<name>` 仅作内部实例 ID，不出现于策略帧、展示层与 SDK 接口；本目录《帧契约：策略》《帧契约：UI 通知》按此执行）。
 - 同一逻辑实例在全部契约中必须使用同一 `instance_id`（日志、SHM 配置、进度、镜像 key 对齐）。
 - 帧头无 `instance_id` 的帧不得依赖"帧来源"路由；来源/目标必须显式在 payload 中携带（如 `target`/`name`/`source` 字段）。
 
@@ -232,7 +232,7 @@
 ## 10. 本轮范围与遗留
 
 - 本目录当前覆盖事件通道的低频控制/配置/通知帧。
-- **已覆盖**：策略帧（`DZ_FRAME_UI_INPUT`/`DZ_FRAME_OUTPUT_UI`/`DZ_FRAME_SET_LOGICAL_POSITION`，见《帧契约：策略》）；TD 数据同步（TD 推送 `DZ_FRAME_ORDER_REPORT`/`DZ_FRAME_TRADE_REPORT`/`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`DZ_FRAME_TD_REQ_MODIFY_CONFIG`/`DZ_FRAME_TD_RTN_CONFIG`/`DZ_FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`DZ_FRAME_TD_CONNECT`/`DZ_FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
+- **已覆盖**：策略帧（`DZ_FRAME_UI_INPUT`/`DZ_FRAME_OUTPUT_UI`/`DZ_FRAME_SET_LOGICAL_POSITION`，见《帧契约：策略》；主进程持久化策略 I/O 与控制台订阅制）；策略注册与策略控制台配置帧（`DZ_FRAME_REQUEST_STRATEGY_REGISTER`/`DZ_FRAME_RTN_STRATEGY_REGISTER`/`DZ_FRAME_SET_STRATEGY_CONSOLE_CONFIG`/`DZ_FRAME_RTN_STRATEGY_CONSOLE_CONFIG`，见《帧契约：进程》）；TD 数据同步（TD 推送 `DZ_FRAME_ORDER_REPORT`/`DZ_FRAME_TRADE_REPORT`/`DZ_FRAME_POSITION_INFO`/`DZ_FRAME_TRADING_ACCOUNT` 的账户级 seq/登录日装载/回补/重置/登录完成协议，见《帧契约：TD 数据同步》）；交易网关配置与状态（`DZ_FRAME_TD_REQ_MODIFY_CONFIG`/`DZ_FRAME_TD_RTN_CONFIG`/`DZ_FRAME_TD_RTN_STATUS`，见《帧契约：交易网关配置》《帧契约：交易网关状态》）；交易账户连接控制（`DZ_FRAME_TD_CONNECT`/`DZ_FRAME_TD_DISCONNECT`，见《帧契约：交易账户连接控制》）。完整清单见 [README](README.md) 目录地图。
 - **未覆盖**（后续独立契约，本目录暂不收录）：生命周期通知 `DZ_FRAME_NOTIFY_TD_STARTED`/`DZ_FRAME_NOTIFY_TD_STOPPED`（进程级）与 `DZ_FRAME_NOTIFY_TD_CONNECTED`/`DZ_FRAME_NOTIFY_TD_DISCONNECTED`（**账户级**，`instance_id` = 账户 ID，空 payload——写端见 `apps/ctp/td/td_api.cpp`，当前无消费者）；行情/交易数据帧（`TICK`，struct payload）。
 - `DZ_FRAME_SYS_SCHED`：该帧与其 payload（`DzSysSched`）已于 2026-08 随"系统调度域废弃"**从公开头移除**（此前无任何进程消费，md 已于 2026-07 移除处理），定义行一并删除、不再占号。策略侧定时需求由 `dz_schedule_*` 定时器接口承担（见《帧契约：策略》）。
 

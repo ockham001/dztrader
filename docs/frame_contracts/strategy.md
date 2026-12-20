@@ -138,9 +138,9 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 
 **写入路径**：主进程在 io_context 线程解析 `UI_INPUT`/`OUTPUT_UI` 后只做纯内存入队（不执行 SQLite）；独立后台写线程消费有界队列（容量写死），溢出丢最旧、累计丢弃计数并限频 WARN，绝不阻塞 io_context；批量短事务写入。
 
-**保留与清理**：保留上限在 `dztraderd.json` 的 `strategy_console` 段（`max_rows_per_strategy` 默认 5000、`max_age_days` 默认 30、`max_total_rows` 默认 100000、`cleanup_interval_sec` 默认 3600 最小 60），由主进程校验并持久化（帧 `SET`/`RTN_STRATEGY_CONSOLE_CONFIG` 见契约 process）；后台维护任务按定时器触发（低频维护，不是数据轮询），顺序为按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 删最旧 → 总量超 `max_total_rows` 删最旧，每批短事务、批间让出；`VACUUM` 仅按 freelist 占比条件尝试。
+**保留与清理**：保留上限在 `dztraderd.json` 的 `strategy_console` 段（字段、默认值与校验约束见契约 process「strategy_console 配置段」），由主进程校验并持久化（帧 `SET`/`RTN_STRATEGY_CONSOLE_CONFIG` 见契约 process）；后台维护任务按定时器触发（低频维护，不是数据轮询），顺序为按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 删最旧 → 总量超 `max_total_rows` 删最旧，每批短事务、批间让出；`VACUUM` 仅按 freelist 占比条件尝试，配合 `wal_checkpoint(TRUNCATE)` 或等价。
 
-**停机与重启缺口**：主进程优雅停机先做最后一轮事件排空并把剩余 I/O 入队、限时 flush 写队列，再停止写线程/关闭策略库；主进程崩溃到重启期间落在事件通道中的策略 I/O 不会被读取（reader 从当前写位置起步），重启后不可补回——已接受限制，写入 ADR 0090，不做读取位置持久化/重放。
+**停机与重启缺口**：主进程优雅停机先做最后一轮事件排空并把剩余 I/O 入队、限时 flush 写队列，再取消清理定时器、停止写线程/关闭策略库；主进程崩溃到重启期间落在事件通道中的策略 I/O 不会被读取（reader 从当前写位置起步），重启后不可补回——已接受限制，写入 ADR 0090，不做读取位置持久化/重放。
 
 **控制台订阅制**：`OUTPUT_UI` 不再由 dzweb 广播给全部连接；实时输出只推给经 `subscribe_strategy_output` 订阅该策略的控制台连接（同一策略的多个订阅连接都收到），输入回显只发订阅连接，非订阅连接零输出（WS 消息与订阅语义见契约 webui-ws §2.3/§3/§5）。历史经 REST 游标分页读策略库（契约 rest §2.14）；控制台输入仅管理员、仅策略 `Running` 时受理；策略停止/崩溃时输入禁用并说明原因。策略 I/O 不是日志：主进程转发的策略标准输出/错误仍留在主进程日志作为兜底。
 
@@ -153,8 +153,6 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 <!-- pending-symbol: strategy_io (#1010) -->
 <!-- pending-symbol: strategy_console (#1011) -->
 <!-- pending-symbol: max_rows_per_strategy (#1011) -->
-<!-- pending-symbol: max_age_days (#1011) -->
 <!-- pending-symbol: max_total_rows (#1011) -->
-<!-- pending-symbol: cleanup_interval_sec (#1011) -->
 <!-- pending-symbol: subscribe_strategy_output (#1012) -->
 <!-- pending-symbol: strategy_output (#1012) -->

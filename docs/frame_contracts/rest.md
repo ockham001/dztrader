@@ -639,7 +639,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | position_effect | string | 是 | `Open` / `Close` / `CloseToday` / `CloseYesterday`（**本端点不接受** `Auto` / `Unknown`）：运维态手工单 v1 只出显式开平（ADR 0066）。**AUTO 在 td 网关侧已支持**——策略经 `TD_ORDER_REQ` 帧发 `Auto` 时由 td 按 AUTO 顺序表解析；**AUTO 特有**的本地拒单条件是合约被 fail-closed 覆盖（组合/套利、期权、TAS、未识别产品类型）或顺序表配置非法，未就绪 / 未知合约 / 未识别枚举 / 规划失败等**通用**本地拒单条件见同节「拒单的两条路径」（解析规则与代价见契约 td-order「AUTO 开平解析与父单拆单」、ADR 0069）；本端点不开放它属端点范围，不是 td 能力缺失 |
 | price | number | 是 | 委托价（限价单），有限数字。不做 tick / 涨跌停校验，由柜台裁决 |
 | volume | number | 是 | 手数，正整数（≤ `DzVolume` 上限） |
-| strategy_id | string | 否 | 策略标识 = 订单**归属**，≤ 63 字节（`DzStrategyId` 容量 − 1）；**缺省** → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`），**显式空串** → 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`）——空串只来自 #787 之前落库、无归属字段的历史行（改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单）。任意文本（含不存在的策略名），见「约束」 |
+| strategy_id | string | 否 | 策略标识 = 订单**归属**，≤ 63 字节（`DzStrategyId` 容量 − 1）；**缺省** → 保留值 `/manual`（`DZ_STRATEGY_ID_MANUAL`），**显式空串** → 保留值 `/external`（`DZ_STRATEGY_ID_EXTERNAL`）——空串只来自 #787 之前落库、无归属字段的历史行（改价重报原样透传原归属；#786/#801：服务端不得把空串回落成手工单）。任意文本（含不存在的策略 ID），见「约束」 |
 
 字段超长**一律 400，不静默截断**（截断会静默改掉订单归属或合约，属于把错误数据当正确数据）。
 
@@ -672,7 +672,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **不做 tick / 最小手数 / 涨跌停校验**（v1 明确不做，ADR 0066）：价格不在最小变动价位上由柜台裁决，被拒进消息中心；郑商所对价格按 tick 静默截取是已知限制。
 - **价格的服务端口径是「有限数字」，下单板（`#554`）在提交前额外要求 `price > 0` 且为十进制手输**：这是**客户端保持更严**的防呆（0/负价这类请求没有任何合法的限价单语义，柜台必然拒），不是协议差异——服务端校验不因此收紧，其它客户端按本节的「有限数字」口径仍合法。前端也不做 tick / 涨跌停校验（同上一条）。
 - **未知合约**由 td 网关在发单前本地拒单（`status=Rejected`，`remark` 含「未知合约」）——那是网关侧的业务拒单，不是平台预检失败，不进消息中心（见「拒单的两条路径」）。
-- **策略标识表达归属，不表达来源**：以某个运行中策略名下单时，该策略进程会收到这笔它没下的 `ORDER_REPORT`（SDK 按 `strategy_id` 精确匹配投递）。BarStrategy v1 忽略全部回报；自定义策略若把 `order_report` 当「我的单确认」处理会误判——已知限制，记录于 ADR 0066。
+- **策略标识表达归属，不表达来源**：以某个运行中策略的策略 ID 下单时，该策略进程会收到这笔它没下的 `ORDER_REPORT`（SDK 按 `strategy_id` 精确匹配投递）。BarStrategy v1 忽略全部回报；自定义策略若把 `order_report` 当「我的单确认」处理会误判——已知限制，记录于 ADR 0066。
 - **不写 `SET_LOGICAL_POSITION`、不调用任何策略接口**：手工单是真实柜台单，只改变账户实际持仓，不推进策略虚拟台账。
 - 本端点是**唯一**的手工报单入口；dzweb 是 `TD_ORDER_REQ` 的第二个合法发送方（此前只有策略进程），见契约 td-order。
 - 与 §2.9.8 降级无关（不读交易库）；重复提交产生两笔独立委托（平台不做幂等去重——`order_id` 每次新分配）。
@@ -1717,7 +1717,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 - 请求体 `{"content": <string>, "etag": <string>}`；非法 JSON → 400 `invalid_json`；非对象、缺字段或字段类型错 → 400 `invalid_body`。
 - 目标必须为已注册策略（否则 404 `strategy_not_found`）；未登记 `config_path` → 404 `file_not_registered`；登记路径在磁盘上不存在或不可读 → 404 `file_not_found`；路径边界、系统配置文件与入口文件保护同「文件读取」（403 `file_forbidden`）。
-- 可编辑条件**仅按后端权威字段**判定：仅当 `enabled=false && state=Stopped`，或 `state=Crashed && restart_pending=false` 才允许保存；否则 409：`restart_pending=true` → `code=restart_pending`；其它不可编辑（`enabled=true` 或 `state ∈ {Starting, Running, Stopping}`）→ `code=strategy_running`。
+- 可编辑条件**仅按后端权威字段**判定：仅当 `enabled=false && state=Stopped`，或 `state=Crashed && restart_pending=false` 才允许保存；否则 409：`restart_pending=true` → `code=restart_pending`（优先）；其余不可编辑（`state ∈ {Starting, Running, Stopping}`，或 `enabled=true && state=Stopped`）→ `code=strategy_running`。
 - `etag` 与当前配置 `etag` 不一致（乐观并发）→ 409 `etag_mismatch`；仅当可编辑条件满足才继续做 etag 与内容校验。
 - 保存前校验（失败不落盘）：大小上限 1 MiB，超出 → 413 `config_too_large`；按登记的 `config_path` 扩展名校验格式——`.json` / `.toml` / `.ini` / `.yaml` / `.yml` 做语法校验，`.txt` 只校验 UTF-8 / 非二进制 + 大小，XML 及未知扩展名 → 400 `unsupported_config_format`；语法错误 → 400 `invalid_config_syntax`，尽可能附加 `line` / `column`（1 起始）与可读原因（`error` 文本）。
 - 写盘用原子写（临时文件 + rename）；成功 200 `{"ok":true, "etag": <新 etag>}`；读取既有配置超过 1 MiB（无论 `GET .../file?kind=config` 还是保存前读取）→ 413 `config_too_large`（不得截断后编辑）。
@@ -1733,9 +1733,9 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **控制台历史**（`GET /api/strategies/{id}/console/io?before_id=&limit=`，admin）：
 
-- 读策略库 `$DZTRADER_HOME/db/strategy.db`（dzweb 只读查询、**不重建**；真相源见 §3）；只按策略 ID 查询，不提供按策略名查询。
+- 读策略库 `$DZTRADER_HOME/db/strategy.db`（dzweb 只读查询、**不重建**；真相源见 §3）；只按策略 ID 查询。
 - 游标分页按 `id`（**禁止 OFFSET 深翻页**）；`items` 按 `id` 倒序（最新在前），条件恒为 `id < before_id`（缺省最新），清理造成的 `id` 空洞天然容忍。
-- 请求参数：`before_id` 可选正整数（缺省最新一页）；`limit` 可选，默认 200，允许 1–1000；`before_id` / `limit` 越界或非整数 → 400 `{"error":"bad request","code":"invalid_body"}`。
+- 请求参数：`before_id` 可选正整数（十进制纯数字字符串按正整数解析；缺省最新一页）；`limit` 可选，默认 200，允许 1–1000；`before_id` / `limit` 越界或非整数（含非纯数字）→ 400 `{"error":"bad request","code":"invalid_body"}`。
 - 200 可用响应（仿 §2.9.2 风格）：
 
 ```json
@@ -1749,7 +1749,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 ```
 
 - 行字段：`id`（整数）、`strategy_id`（策略 ID）、`direction`（`in` / `out`）、`ts`（UTC epoch 毫秒）、`content`（完整原文，不截断；原文可能已在 SDK 写侧按单页上限截断，最大约 1 MiB）。
-- `next_cursor` 为下一页 `before_id`（字符串、不透明，客户端原样回传作为下一页 `before_id`）或 `null`（没有更多）。
+- `next_cursor` 为下一页 `before_id` 的十进制整数字符串（只含数字，按正整数解析；客户端原样回传作为下一页 `before_id`）或 `null`（没有更多）。
 - 策略不存在或非策略条目 → 404 `strategy_not_found`。策略库缺失 / 版本不符 / 损坏 / 读失败 → 200 `{"available": false, "reason": <code>}` 降级空态（仿 §2.9.8：响应只有 `available` 与 `reason` 两个键；`reason` 取 not_found / schema_mismatch / open_failed / busy / query_failed；不重建库、不返回 5xx）。
 
 **控制台输入**（`POST /api/strategies/{id}/console/input`，admin）：
@@ -1761,7 +1761,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **策略控制台保留配置**（`GET` 任意已认证 / `PUT` admin）：
 
-- 四字段（全量对象，四字段均必填且为正整数）：`max_rows_per_strategy`（默认 5000）、`max_age_days`（默认 30）、`max_total_rows`（默认 100000）、`cleanup_interval_sec`（默认 3600，主进程可钳最小 60）。对象形状：`{"max_rows_per_strategy": <int>, "max_age_days": <int>, "max_total_rows": <int>, "cleanup_interval_sec": <int>}`（GET 响应与 PUT 请求体同形）。字段类型 / 校验 / 默认值以契约 process 为准。
+- 四字段（全量对象，四字段均必填且为正整数）：`max_rows_per_strategy`、`max_age_days`、`max_total_rows`、`cleanup_interval_sec`。对象形状：`{"max_rows_per_strategy": <int>, "max_age_days": <int>, "max_total_rows": <int>, "cleanup_interval_sec": <int>}`（GET 响应与 PUT 请求体同形）。字段类型 / 校验 / 默认值 / 最小钳制以契约 process「strategy_console 配置段」为唯一真相源。
 - `GET /api/strategy-console/config`：读取 `strategy_console_config` 镜像（契约 process 的 `RTN_STRATEGY_CONSOLE_CONFIG` 镜像；启动快照后即有默认值）；200 返回全量四字段对象。镜像未就绪按 §2.8 既有 config 端点先例回 503 `{"error":"strategy console config not available"}`（无 `code`）。
 - `PUT /api/strategy-console/config`：body 为全量四字段对象；非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`；缺字段、非正整数或类型错误等明显非法 → 400 `invalid_console_config`；通过则写 `SET_STRATEGY_CONSOLE_CONFIG`，返回 200 `{"ok":true}`（**仅表示已写事件通道**）。生效信号 = WS `strategy_console_config`：主进程校验非法时旧值保留，经四件套回推全量旧值与 `NOTIFY_UI`（见契约 process）。
 
@@ -1783,7 +1783,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 | 确定失败 | 400 | `{"error":"invalid file kind","code":"invalid_file_kind"}` | `GET .../file` 的 `kind` 不是 entry_source / config / readme 三值之一 |
 | 确定失败 | 404 | `{"error":"file not registered","code":"file_not_registered"}` | 未登记对应的 `config_path` / `readme_path` / `logs_dir` / 入口路径 |
 | 确定失败 | 403 | `{"error":"file forbidden","code":"file_forbidden"}` | 路径逃逸（`..` / 符号链接）、系统配置文件（`dztraderd.json` / `webui.json` / 系统配置目录）、入口文件本身（含旧配置登记）、日志名规范化后逃出 `logs_dir` 或指向系统配置 |
-| 状态保护 | 409 | `{"error":"strategy running","code":"strategy_running"}` | 保存配置时 `enabled=true` 或 `state ∈ {Starting, Running, Stopping}` |
+| 状态保护 | 409 | `{"error":"strategy running","code":"strategy_running"}` | 保存配置时不满足可编辑条件且非挂起重启：`state ∈ {Starting, Running, Stopping}`，或 `enabled=true && state=Stopped` |
 | 状态保护 | 409 | `{"error":"restart pending","code":"restart_pending"}` | 保存配置时 `restart_pending=true`（崩溃后挂起重启不可编辑） |
 | 冲突 | 409 | `{"error":"etag mismatch","code":"etag_mismatch"}` | `PUT .../config` 的 `etag` 与当前配置不匹配（乐观并发） |
 | 确定失败 | 400 | `{"error":"invalid config syntax","code":"invalid_config_syntax"}` | 配置语法校验失败（可附 `line` / `column`，1 起始）；不落盘 |
@@ -1914,7 +1914,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **策略页**（替换占位页）：数据来自 `GET /api/strategies`（首次 / 刷新）+ `process_config` / `process_status` 实时镜像；列表含全部策略（含 `enabled=false`）；管理员操作：添加、修改元数据、启动、停止、移除、查看文件 / 日志 / 简介、打开控制台；非管理员只读列表与状态，内容入口与写操作隐藏或禁用并说明原因；添加表单提交后以 202 `request_id` 对应 WS `strategy_register_result` 清除 pending；Python 策略标注「Python SDK 未就绪」；状态展示以文本标签而非颜色单独指示，映射表由后端权威字段推导：`Running` → 运行中；`Starting` → 启动中（等待行情源）；`Stopping` → 停止中；`Crashed && restart_pending` → 等待重启（重启中）；`Crashed && !restart_pending` → 已崩溃；`Stopped && enabled=true` → 已退出；`Stopped && enabled=false` → 已停止。**同一事实的展示映射只在本节定义**，其它契约引用本节。
   - **配置编辑**：仅按后端可编辑条件（`enabled=false && state=Stopped` 或 `state=Crashed && !restart_pending`）开放编辑，运行中 / 挂起重启时禁编辑并说明原因；保存带 `etag`；按 `code` 分类展示 409（`strategy_running` / `restart_pending` / `etag_mismatch`），`etag_mismatch` 提示重新加载；语法错误展示 `line` / `column` / 原因；支持 JSON / TOML / INI / YAML / TXT，XML 拒绝；只展示已登记入口（`config_path` / `readme_path` / `logs_dir`），未登记不显示对应入口。
   - **简介与日志**：简介以 Markdown 安全渲染（`html:false`、禁止裸 `v-html`）；日志只来自登记 `logs_dir` 的 `*.log`，列表 + 内容 + 手动刷新，不做实时 tail，截断时提示。
-  - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 可用，停止 / 崩溃时禁用并显示可见原因；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（最新在前），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按 `id` / 方向 / 内容前端去重；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。
+  - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 且 `enabled=true` 可用（`state != Running` 或 `enabled=false` 时禁用并显示可见原因）；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（最新在前），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按方向与内容前端去重（历史行有 `id`，实时消息无 `id`）；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。
   - **仪表盘**：策略面板只用真实数据、只展示 `enabled=true` 的策略、崩溃显示原因；只读不启停；双击或 Enter 打开控制台（非管理员提示无权限）；移除演示数据 / 演示横幅 / 演示标签与 `strategyNames` 绑定；持仓面板「策略」列保留占位并明确说明当前无策略归属数据；策略标题显示策略 ID。
   - **保留配置设置**（登录用户可读、仅 admin 可改）：读 `GET /api/strategy-console/config`，保存以 WS `strategy_console_config` 清除 pending / 为生效信号；非法值被主进程拒绝时展示失败原因（`NOTIFY_UI` / 错误）并保持旧值。
   - **异常处理**：503 表示请求未到主进程（可直接重试）；409 按 `code` 分类；策略库降级 `available:false` 展示统一降级提示、不得用空数组冒充无历史、不重建库。
