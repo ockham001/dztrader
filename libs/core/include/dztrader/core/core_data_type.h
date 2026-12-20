@@ -62,6 +62,10 @@ DZ_BEGIN_C_DECLS
 #define DZ_FRAME_RTN_SYSMON_CONFIG ((DzFrameType)27)
 /** @brief 手动触发一次时钟探测 (dzweb→dzsysmon, 形态 3 无 RTN, 契约 sysmon §1.1) */
 #define DZ_FRAME_QUERY_SYSMON_CLOCK ((DzFrameType)28)
+/** @brief 请求注册策略条目 (dzweb→master, 无 instance_id, 契约 process) */
+#define DZ_FRAME_REQUEST_STRATEGY_REGISTER ((DzFrameType)29)
+/** @brief 回传策略注册结果 (master→dzweb, 无 instance_id, 契约 process) */
+#define DZ_FRAME_RTN_STRATEGY_REGISTER ((DzFrameType)30)
 
 /* ── UI 帧（32-63）: 逻辑持仓、策略上行输出 ── */
 /** @brief 设置逻辑持仓 (策略→平台, 契约 strategy) */

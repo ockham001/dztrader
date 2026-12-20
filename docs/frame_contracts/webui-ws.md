@@ -317,10 +317,5 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 <!-- pending-symbol: strategy_removed (#1012) -->
 <!-- pending-symbol: restart_pending (#1007) -->
 <!-- pending-symbol: strategy_register_result (#1006) -->
-<!-- pending-symbol: invalid_strategy_id (#1006) -->
 <!-- pending-symbol: strategy_exists (#1006) -->
-<!-- pending-symbol: invalid_strategy_entry (#1006) -->
-<!-- pending-symbol: entry_not_executable (#1006) -->
-<!-- pending-symbol: md_source_not_registered (#1006) -->
-<!-- pending-symbol: python_not_executable (#1006) -->
 <!-- pending-symbol: config_persist_failed (#1006) -->
