@@ -17,7 +17,7 @@
 - **凭证有效性随口令变化失效**（契约 rest §1「会话吊销」）：除验签 + `exp` 外，JWT 的 `ver` claim 必须等于该用户当前的 `token_version`；不等（改密 / 管理员重置 / 被禁用）或该用户 `must_change_password=1` 时一律按鉴权失败处理（回 `auth failed` 并断开）。已建立的连接不逐帧复核，由服务端在吊销时主动 `shutdown`（契约 rest §2.2 的重置/禁用路径）。
 - 建连成功：服务端立即推送**全量镜像快照** `snapshot`（连接/重连的初始基线），随后定向推送一次交易数据补发 td_recent（§2.5），之后以增量消息更新。
 - 心跳：客户端每 30s 发 `{"type":"ping"}`，服务端回 `{"type":"pong"}`（无载荷）。服务端不因心跳缺失而踢连接。
-- 多客户端：同用户可多连接；领域消息对所有已连接客户端广播；`snapshot`/td_recent/`default_password_warning`/`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`pong` 不广播（按连接/定向发送）；`data_changed` 对所有客户端广播。
+- 多客户端：同用户可多连接；领域消息对所有已连接客户端广播；`snapshot`/td_recent/`default_password_warning`/`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`strategy_output`/`strategy_output_unsubscribed`/`strategy_register_result`/`pong` 不广播（按连接定向发送；`strategy_register_result` 发给发起 `POST /api/strategies` 的用户的全部已连接 WS 连接；策略控制台订阅的两个 ack 属 `*_ack`）；`strategy_output` 只发给订阅了该策略的连接，非订阅连接零输出（不使用广播）；`strategy_console_config` 与 `data_changed` 对所有客户端广播。
 - 服务端**不仲裁并发请求**：多个客户端发出的请求按到达顺序由 dzweb 串行写帧，由目标进程串行应用（总则 §7）。
 
 ### 信封格式
@@ -26,7 +26,7 @@
 |---|---|
 | `type` | 消息类型（见 §2/§3） |
 | `data` | 领域消息载荷（广播帧专用） |
-| `payload` | 控制消息载荷（C2S 请求、`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`data_changed`/`default_password_warning`、td_recent） |
+| `payload` | 控制消息载荷（C2S 请求、`*_ack`/`error`/`log_line`/`log_tail_unsubscribed`/`data_changed`/`default_password_warning`/`strategy_output`/`strategy_output_unsubscribed`/`strategy_register_result`、td_recent） |
 | `instance_id` | 可选；领域消息的实例归属（`log_config`/`md_shm_config`/`auto_login`/`progress`）；为空时不携带该字段（`event_shm_config` 等挂 `dztraderd` 的消息为空，见 §2.2 表）。**级别由消息类型决定**：进程级消息为进程名，账户级消息（`progress` 的 TD 账户、`td_rtn_status`）为**账户 ID**（总则 §5；不出现 `网关名:账户ID` 复合键，ADR 0056） |
 | `seq` | 可选；C2S 消息携带时由 `*_ack`/`error` 回填 |
 
@@ -51,8 +51,9 @@ domain 清单与挂载实例：
 | `log_config` | 各进程（含 `dztraderd` 自身） | `{ level, flush_on }` | log |
 | `event_shm_config` | 固定 `dztraderd` | SHM 事件通道配置 | shm |
 | `md_shm_config` | 各行情进程 | SHM 行情通道配置 | shm |
-| `process_config` | 固定 `dztraderd` | `{ [进程名]: config }` 全量映射 | process |
-| `process_status` | 各进程 | `{ name, state, pid, ... }` | process |
+| `process_config` | 固定 `dztraderd` | `{ [进程名]: config }` 全量映射；含策略条目（带 `category` 与策略专用字段，详见《帧契约：process》） | process |
+| `process_status` | 各进程 | `{ name, state, pid, ... }`（含策略条目状态；`restart_pending` 可选、master 权威，详见《帧契约：process》） | process |
+| `strategy_console_config` | 固定 `dztraderd` | 全量 `{ max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec }` | process / rest §2.14 |
 | `auto_login` | 各行情进程 | `{ enabled, schedules }` | auto-login |
 | `progress` | 各进程（TD 账户级为**账户 ID**） | `{ min, max, current, desc }` | progress |
 | `md_config` | 各行情进程 | 脱敏行情配置 | md-config |
@@ -67,13 +68,15 @@ domain 清单与挂载实例：
 > - **交易记录（委托/成交/持仓/资金）不在快照中**：dzweb 不保留记录镜像（ADR 0043），记录基线一律由 REST 拉取（契约 rest §2.9）；WS 只推增量交易事件（§2.2）与有界建连补发（§2.5）。
 > - **快照不承诺完整性**：snapshot 始终是"建连时刻 dzweb 已知镜像"（总则 §7）；尚未上报的进程域由后续增量消息补齐。
 > - **快照与增量形状不同**：快照按 `instance_id`/`domain` 嵌套、domain 值为纯 payload；增量消息（§2.2-2.8）多数把 `source`/`name` 内嵌在 payload 中且 `instance_id` 为空。前端为快照与增量各自维护 apply 逻辑（见 §5）。
+> - **策略相关域**：`process_config` 域含策略条目（`category` 与策略专用字段），`process_status` 域含策略条目状态（`restart_pending` 为 master 权威的可选字段，详见《帧契约：process》）；`strategy_console_config` 为策略控制台配置镜像域（全量四字段、整体覆盖，对应 REST 映射见《帧契约：rest》§2.14），进 `snapshot`、不进 `td_recent`、广播给所有连接。
 
 ### 2.2 领域消息（广播帧，`data` 键）
 
 | type | 来源帧 | 载荷（`data`） | `instance_id` | 对应契约 |
 |---|---|---|---|---|
-| `process_status` | `RTN_PROCESS_STATUS` | `{ name, state, pid, message, display_name, event }`；`event` 恒出现，`null` = 自发状态变化；`state` PascalCase。**形状注**：快照（§2.1）中该域值按帧层 RTN 序列化（`event` 缺失、空 `message`/`display_name` 省略），与增量消息的 `event:null` 形状不同；前端对缺失与 null 均按自发状态处理 | 空（`name` 在 payload 内） | process |
-| `process_config` | `RTN_PROCESS_CONFIG` | `{ [进程名]: config }` 全量映射，整体覆盖（条目消失 = 进程已移除） | 空 | process |
+| `process_status` | `RTN_PROCESS_STATUS` | `{ name, state, pid, message, display_name, event, restart_pending? }`；`event` 恒出现，`null` = 自发状态变化；`state` PascalCase；`restart_pending` 可选 bool（master 权威：退避等待重启期间为 true，其余缺省/false）；策略条目的 `display_name` 为空；`state`/`message` 语义见《帧契约：process》。**形状注**：快照（§2.1）中该域值按帧层 RTN 序列化（`event` 缺失、空 `message`/`display_name` 省略），与增量消息的 `event:null` 形状不同；前端对缺失与 null 均按自发状态处理 | 空（`name` 在 payload 内） | process |
+| `process_config` | `RTN_PROCESS_CONFIG` | `{ [进程名]: config }` 全量映射，整体覆盖（条目消失 = 进程已移除）；策略条目含 `category` 与策略专用字段（`exe`/`kind`/`work_dir`/`md_source`/`enabled`/`python`/`config_path`/`readme_path`/`logs_dir`），非策略条目不含这些字段（详见《帧契约：process》） | 空 | process |
+| `strategy_console_config` | `RTN_STRATEGY_CONSOLE_CONFIG` | 全量 `{ max_rows_per_strategy, max_age_days, max_total_rows, cleanup_interval_sec }`，整体覆盖（后到覆盖先到） | 空 | process / rest §2.14 |
 | `md_rtn_config` | `RTN_MD_CONFIG` | `{ source: 进程名, config: 脱敏配置 }` | 空（`source` 在 payload 内） | md-config |
 | `md_rtn_status` | `RTN_MD_STATUS` | `{ source: 进程名, status: 网关状态 }` | 空（`source` 在 payload 内） | md-status |
 | `md_rtn_subscriptions` | `RTN_MD_SUBSCRIPTIONS` | 订阅查询结果，服务端注入 `source` 字段后整体透传 | 空 | md-subscription |
@@ -103,6 +106,8 @@ domain 清单与挂载实例：
 - `td_password_update_rsp` 是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；改密结果不依赖 `td_rtn_config`（内部配置回写不广播 `RTN_TD_CONFIG`，契约 td-config §2.5）。
 - `td_transfer_rsp` / `td_transfer_rtn` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）。
 - `td_bank_balance_rsp` 同样是**帧转发而非镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播 `data_changed`、不按在线账户过滤（结果按 `request_id` 归属调用方）；银行余额查询结果不落库、不进消息中心、不触发资金刷新。
+- `strategy_console_config` 是**镜像域**：进 `snapshot`、不进 `td_recent`、广播给所有已连接客户端（后到覆盖先到）；载荷为全量四字段对象，对应 REST `GET/PUT /api/strategy-console/config`（《帧契约：rest》§2.14）。
+- 策略输出与注册结果（`strategy_output` / `strategy_output_unsubscribed` / `strategy_register_result`，§2.3）是按连接定向发送的控制消息，**不是镜像域**：不写 `MirrorStore`、不进 `snapshot`、不进 `td_recent`、不广播。
 
 ### 2.3 控制消息（`payload` 键）
 
@@ -110,6 +115,9 @@ domain 清单与挂载实例：
 |---|---|---|
 | `log_line` | 日志 tail 推送（客户端 `subscribe_log` 后逐行推送，单次上限 200 行） | `{ file, line: { n, ts, level, logger, func, file, line, pid, tid, msg, raw, parsed } }` |
 | `log_tail_unsubscribed` | 服务端主动退订日志 tail（连续失败 3 次 / 订阅自身日志被拒） | `{ file, reason }`；`reason ∈ self_logs_cannot_be_tailed \| send failures` |
+| `strategy_output` | 订阅该策略的连接收到 `OUTPUT_UI`（`direction:"out"`）或 dzweb 接受控制台输入后的回显（`direction:"in"`） | `{ strategy_id, direction, ts, content }`：`direction ∈ "in" \| "out"`；`ts` UTC epoch 毫秒（`out` 取 dzweb 收到并转发 `OUTPUT_UI` 的时刻；`in` 取 dzweb 接受输入的时刻；与策略库落库 `ts`（主进程收到帧的时刻）可能毫秒级不同、不要求相等，口径见《帧契约：strategy》）；`content` 完整原文（可能已在 SDK 写侧按单页上限截断，最大约 1 MiB；落库/转发前非法 UTF-8 字节替换为 U+FFFD）。**只发订阅该策略的连接**，同一策略的多个订阅连接都收到；非订阅连接零输出，不使用广播 |
+| `strategy_output_unsubscribed` | 服务端主动退订策略输出（发送失败沿用 log tail 连续失败 3 次口径；策略被移除等） | `{ strategy_id, reason }`；`reason ∈ "send failures" \| "strategy_removed"`；发送后清除该连接对应的策略输出订阅 |
+| `strategy_register_result` | 主进程 `RTN_STRATEGY_REGISTER` 结果转推，发给发起 `POST /api/strategies` 的用户的已连接 WS 连接（同用户多连接都收到；按 `request_id` 关联，其他用户不收到） | `{ request_id, ok, code?, error? }`；`ok=true` 时 `code`/`error` 缺失；失败时 `code` 为《帧契约：rest》§1 形状的 snake_case 机器码（如 `invalid_strategy_id` / `strategy_exists` / `invalid_strategy_entry` / `entry_not_executable` / `md_source_not_registered` / `python_not_executable` / `config_persist_failed`），`error` 为人类可读消息；不广播给其他连接 |
 | `data_changed` | 后端数据变更（DB 写或交易数据基线事件，如在线账户集合变化/日切），通知前端按 `scope` 重新 REST 刷新 | `{ scope }`；scope 取值见下 |
 | td_recent | 鉴权成功建连后（snapshot 之后）定向发送一次（§2.5） | `{ events: [ { type, data } ] }`；`type` 为四类交易事件名之一，`data` 为对应行对象；无事件时 `events` 为空数组（仍发送） |
 | `default_password_warning` | admin 用户连接且仍为默认密码且未确认时，定向推送 | `{ message }`；**`message` 是后端给出的完整中文告警文案（唯一真相源 `apps/webui/config.h` 的 `kDefaultPasswordWarningMessage`），前端直接展示、不得自行拼接或硬编码** |
@@ -117,6 +125,8 @@ domain 清单与挂载实例：
 | `pong` | 响应客户端 `ping` | 无载荷 |
 
 - `data_changed` 的 scope 语义（前端只按 scope 重新拉取，不得用本地缓存回填）：`users` / `security_config` / `blacklist` / `whitelist` / `login_history` / `market_sources` / `td`。`td` = 交易数据基线失效——日切、在线账户集合变化、账户注册表集合增减，前端清空委托/成交/持仓/资金/统计并重拉（§5）。新增 scope 必须在本清单登记。
+- `strategy_output` / `strategy_output_unsubscribed` / `strategy_register_result` 按连接定向发送、不广播；`strategy_output` 只发订阅该策略的连接（每连接同时至多订阅一个策略，§3）；控制台历史不经 WS，走 REST 直读策略库（《帧契约：rest》§2.14）。
+- `strategy_output_unsubscribed` 的 `reason`：`send failures` = 连续发送失败（沿用 log tail 连续失败 3 次口径）；`strategy_removed` = 策略被移除等；发送后该连接的策略输出订阅已清除。
 
 ### 2.4 控制消息 ACK（多态 `*_ack`）
 
@@ -130,6 +140,8 @@ domain 清单与挂载实例：
 | `td_disconnect_ack` | `td_disconnect` | `{ account_id, ok }`（与 `td_connect_ack` 对称） | 同上 |
 | `subscribe_log_ack` | `subscribe_log` | `{ file }` | `log_line` 逐行推送 |
 | `unsubscribe_log_ack` | `unsubscribe_log` | `{}` | — |
+| `subscribe_strategy_output_ack` | `subscribe_strategy_output` | `{ strategy_id }` | `strategy_output`（`direction:"out"`）逐条推送 |
+| `unsubscribe_strategy_output_ack` | `unsubscribe_strategy_output` | `{}` | — |
 | `query_md_subscriptions_ack` | `query_md_subscriptions` | `{ source, ok }`；`ok=false` 时前端立即提示，不设 pending | `md_rtn_subscriptions`（`error=null` 为成功数据，非 null 为查询失败） |
 
 ### 2.5 交易数据事件与建连补发（td）
@@ -167,6 +179,8 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 | `td_disconnect` | `{ account_id }` | 同 `td_connect`（两动作守卫一致；登出不校验账户是否已登录） | 写 `TD_DISCONNECT` → 回 `td_disconnect_ack{account_id, ok:true}` |
 | `subscribe_log` | `{ file }` | `file` 非空；否则回 `error` | 拒绝订阅自身日志（回 `log_tail_unsubscribed{reason:self_logs_cannot_be_tailed}`，不建订阅）；建立本连接日志订阅 → 回 `subscribe_log_ack{file}` |
 | `unsubscribe_log` | — | — | 清除本连接订阅 → 回 `unsubscribe_log_ack{}` |
+| `subscribe_strategy_output` | `{ strategy_id }` | 当前连接为 **admin**；`strategy_id` 非空；该策略在进程配置镜像中存在（《帧契约：process》）；否则回 `error`（message 说明原因），不建立订阅 | 替换本连接之前的策略输出订阅（同一时刻每连接至多订阅一个策略；切换目标不推退订通知）→ 回 `subscribe_strategy_output_ack{strategy_id}` |
+| `unsubscribe_strategy_output` | — | — | 清除本连接的策略输出订阅 → 回 `unsubscribe_strategy_output_ack{}` |
 | `query_md_subscriptions` | `{ source, query }` 或 `{ source, instruments }` | `source` 非空；`query` 为字符串或 `instruments` 为数组（二选一，缺一或类型错回 `error`）；dzweb 不校验 `query` 取值与互斥（由目标 md 进程校验，经 `RTN.error` 表达） | 构造 SHM payload（不含 `source`，`source` 作为 `instance_id`）写 `QUERY_MD_SUBSCRIPTIONS` → 回 `query_md_subscriptions_ack{source, ok}` |
 
 未知 `type` / 非法 JSON：回 `error`（message 说明原因，`seq` 回填）。
@@ -178,6 +192,14 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 - WS 是**状态推送通道**（镜像增量 + 快照）；REST 是**请求入口与大数据查询**（见契约 rest）。
 - **交易记录**：REST 是唯一基线查询通路（契约 rest §2.9 直查交易库），WS 是增量推送（§2.5）；交易记录不进 `snapshot`、不落镜像。
 - 设置类请求统一走 REST：进程启停（`POST /api/market-sources/{id}/start|stop` → `REQUEST_PROCESS_CONTROL`）、行情连接（`POST /api/market-sources/{id}/login|logout` → `REQUEST_MD_CONNECT/DISCONNECT`）、交易账户会话控制（`POST /api/td/accounts/{id}/login|logout` → `TD_CONNECT/DISCONNECT`，契约 td-connection）、行情配置（brokers CRUD → `SET_MD_CONFIG`）、自动登录（`PUT .../auto-login` → `SET_AUTO_LOGIN`）、日志配置（`POST /api/logs/level|flush` → `SET_LOG_CONFIG`/`FLUSH_LOG`）。WS 的 `md_connect`/`md_disconnect`/`td_connect`/`td_disconnect`/`query_md_subscriptions` 为等效便捷通道，两路行为一致。
+- **策略管理与策略控制台**（《帧契约：rest》§2.14）：
+    - `POST /api/strategies` → `REQUEST_STRATEGY_REGISTER` → `RTN_STRATEGY_REGISTER` → WS `strategy_register_result`（202 + `request_id` 关联，结果发给发起用户的已连接 WS 连接）；
+    - `PATCH /api/strategies/{id}` → `SET_PROCESS_CONFIG` → `RTN_PROCESS_CONFIG` → WS `process_config`；
+    - 策略启停/移除 `POST /api/strategies/{id}/start|stop`、`DELETE /api/strategies/{id}` → `REQUEST_PROCESS_CONTROL` → `RTN_PROCESS_STATUS`/`RTN_PROCESS_CONFIG` → WS `process_status`/`process_config`；
+    - 控制台输入 `POST /api/strategies/{id}/console/input` → `UI_INPUT` + WS `strategy_output`（`direction:"in"`，回显只发订阅连接）；
+    - 控制台实时输出：C2S `subscribe_strategy_output` 订阅后，dzweb 只向订阅连接转发 `OUTPUT_UI`（WS `strategy_output`，`direction:"out"`）；未订阅连接不接收；
+    - 控制台历史：REST `GET /api/strategies/{id}/console/io` 直读策略库 `strategy.db`（不是 WS 镜像）；
+    - 保留配置：`GET/PUT /api/strategy-console/config` ↔ `SET/RTN_STRATEGY_CONSOLE_CONFIG` ↔ WS `strategy_console_config`。
 - `md_connect`/`md_disconnect` 与 REST `POST /api/market-sources/{id}/login|logout` 核心守卫一致：admin 角色 + 目标进程镜像 `Running` 预检。镜像未就绪（dzweb 启动初期快照未完成）时预检可能保守拒绝（回 `error`，前端不设 pending）；预检放行后目标进程失效的场景由 pending 超时/progress 推送兜底。
 - `td_connect`/`td_disconnect` 与 REST `POST /api/td/accounts/{id}/login|logout` 核心守卫一致：admin + 账户在注册表（解析出目标网关）+ 目标网关镜像 `Running`（契约 td-connection）。
 - 前端在 REST 请求成功后**不得假设已生效**：以 WS 领域消息（RTN 推送）为生效信号。
@@ -251,12 +273,21 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
     - 状态与超时：查询中按钮禁用并显示状态文本（`role=status`）；成功（`error_id==0`）展示银行可用金额、银行可取金额与查询时间（`time` 为距午夜秒数，`-1` 显示 `—`）；失败（`error_id!=0`）优先展示非空 `error_msg`，空时用带错误码的中文兜底（`role=alert`）；发出后 10 秒未收到 `td_bank_balance_rsp` 只显示「结果未确认」、**不自动重试**、按钮恢复可重新查询；客户端 HTTP 超时同样只说「结果未确认」，不得说成失败或自动重试（契约 rest §1 客户端超时规则）；409 `bank_balance_busy` 按失败展示原因并可重试。
     - 安全与无障碍：`bank_password` / `future_password` 永不回显、不写入 localStorage/sessionStorage、URL、日志、通知、WS、REST 响应或 aria 错误文本；非敏感银行字段沿用现有用户隔离键（如 `dztrader:td-transfer-bank:v1:<user_id>`），不新增密码存储；按钮可访问名称「查询银行余额」、状态 `role=status`、错误 `role=alert`、键盘可操作、focus-visible。
 
+24. **策略控制台与策略管理（WS 协议侧）**（#1004；《帧契约：rest》§2.14、§4；《帧契约：process》；《帧契约：strategy》）。本节只写 WS 协议相关的行为义务，UI 视觉/权限/编辑条件见《帧契约：rest》§4：
+    - **订阅生命周期**：打开控制台 = `subscribe_strategy_output{strategy_id}`；打开另一策略 = 退订旧目标并订阅新目标（单实例切换）；关闭/销毁控制台 = `unsubscribe_strategy_output`；重连后若控制台仍打开，须重新订阅并重拉历史（§6）；收到 `*_ack` 只表示订阅已受理，不代表已有数据。
+    - **非管理员订阅被拒**：订阅被拒（`error`）时不建立订阅、不渲染实时输出。
+    - **输出归属、合并与退订**：`strategy_output` 只针对当前订阅策略；历史基线走 REST 游标分页（《帧契约：rest》§2.14），实时增量经 WS 合并，边界重复按方向与内容去重（`strategy_output` 无 `id`，`id` 仅历史行字段）；`strategy_output_unsubscribed` 表示订阅已被服务端撤销（发送失败/策略被移除），前端须清除订阅态并按 `reason` 提示；关闭控制台后不再接收该策略输出。
+    - **注册结果关联**：`strategy_register_result` 按 `request_id` 与我方 `POST /api/strategies` 的 202 响应关联：`ok=true` 清除 pending（界面刷新由随后 `process_config`/`process_status` 推送完成）；`ok=false` 立即清除 pending 并按 `code`/`error` 展示失败原因（不展示机器码原文）；`request_id` 不匹配或未知的结果忽略。
+    - **保留配置与状态推导**：`strategy_console_config` 是设置保存 pending 的清除信号与镜像全量覆盖来源（后到覆盖先到）；`process_status.restart_pending` 与 `process_config` 策略字段是前端状态推导的权威输入（展示态映射表见《帧契约：rest》§4）。
+    - **快照/重连**：`snapshot` 含 `strategy_console_config` 与含策略条目的 `process_config`/`process_status`；重连成功按 §6 恢复控制台订阅与历史。
+
 ---
 
 ## 6. 重连语义
 
 - 客户端退避重连：3s×2ⁿ，最多 5 次；用尽进入 `failed`，30s 后归零重试（7×24 自愈）。重连参数为实现细节，非协议。
 - 重连成功（`onopen`）后：服务端重推 `snapshot` 与一次 td_recent；前端按快照领域分发到各 store（幂等覆盖，并清 pending），并 REST 重拉行情源列表（DB 为真相源，契约 rest）与交易数据基线（委托/成交/持仓/资金/统计，契约 rest §2.9）。
+- 重连成功收到 `snapshot` 后：若策略控制台仍打开，须重拉最新历史页并重新发送 `subscribe_strategy_output`（旧连接的策略输出订阅不延续）；`strategy_console_config` 由快照全量补齐。
 - 镜像不被前端本地缓存：断连期间错过的增量消息由重连后的 `snapshot` 全量补齐。交易记录不在镜像中：断连期间错过的交易事件由 td_recent 补发 + REST 基线重拉收敛（补发有界，基线是权威）。
 
 ---
@@ -268,3 +299,31 @@ C2S 消息格式：`{ "type": ..., "seq": 0, "payload": { ... } }`（`payload` �
 - 快照 `process_status` 域按帧层 RTN 序列化（`event` 缺失），与增量消息的 `event:null` 形状不同；前端对缺失与 null 均按自发状态处理（§2.2 形状注）。
 - 交易记录（委托/成交/持仓/资金）**不镜像、不进 snapshot**（ADR 0043）：WS 只推增量交易事件（§2.5）与有界建连补发，记录基线一律由 REST 直查交易库（契约 rest §2.9）。
 - 账户配置与细状态进镜像（`td_config` / `td_status`，§2.1/§2.2），随 #251 落地；账户配置页的账户注册表视角（跨网关账户全集 + 唯一性校验）经 REST 读端点提供（契约 rest §2.9），不走 WS。
+
+---
+
+<!-- #1004 计划符号（契约先行；符号落实现后删除对应标记） -->
+<!-- pending-symbol: strategy_console_config (#1011) -->
+<!-- pending-symbol: max_rows_per_strategy (#1011) -->
+<!-- pending-symbol: max_age_days (#1011) -->
+<!-- pending-symbol: max_total_rows (#1011) -->
+<!-- pending-symbol: cleanup_interval_sec (#1011) -->
+<!-- pending-symbol: strategy_output (#1012) -->
+<!-- pending-symbol: strategy_output_unsubscribed (#1012) -->
+<!-- pending-symbol: subscribe_strategy_output (#1012) -->
+<!-- pending-symbol: unsubscribe_strategy_output (#1012) -->
+<!-- pending-symbol: subscribe_strategy_output_ack (#1012) -->
+<!-- pending-symbol: unsubscribe_strategy_output_ack (#1012) -->
+<!-- pending-symbol: strategy_removed (#1012) -->
+<!-- pending-symbol: restart_pending (#1007) -->
+<!-- pending-symbol: work_dir (#1005) -->
+<!-- pending-symbol: readme_path (#1005) -->
+<!-- pending-symbol: logs_dir (#1005) -->
+<!-- pending-symbol: strategy_register_result (#1006) -->
+<!-- pending-symbol: invalid_strategy_id (#1006) -->
+<!-- pending-symbol: strategy_exists (#1006) -->
+<!-- pending-symbol: invalid_strategy_entry (#1006) -->
+<!-- pending-symbol: entry_not_executable (#1006) -->
+<!-- pending-symbol: md_source_not_registered (#1006) -->
+<!-- pending-symbol: python_not_executable (#1006) -->
+<!-- pending-symbol: config_persist_failed (#1006) -->
