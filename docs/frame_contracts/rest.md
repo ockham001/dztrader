@@ -16,7 +16,7 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - 认证：除 `POST /api/login`、`GET /health`、`GET /api/system/info` 外，全部 `/api/*` 需要 JWT（`Authorization: Bearer <jwt>`）；失败回 401 `{"error":"unauthorized"}`（token 缺失）或 `{"error":"invalid_token"}`（校验失败）。这两个值是**历史遗留的固定标识**（前端不据此分支——非登录接口的 401 一律按会话失效处理），属下条列出的已知例外，不适用 `code` 规则。
 - 响应：JSON（`application/json`）。
 - 错误：`{"error": message}` + 对应 HTTP 状态码；404 为 `{"error":"not found"}`。`error` 承载**人类可读消息**（小写英文开头、无句号），前端可直接兜底展示——**登录失败除外**（下条：其文案由 `code` 映射中文，不得展示 `error`）。
-- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；交易账户改密（§2.9.18）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户出入金（§2.9.19）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户银行余额查询（§2.9.21）复用 admin_required / account_not_found / gateway_not_running / account_offline，新增 `bank_balance_busy`（409，该账户已有在途查询）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
+- 需要**机器可判别**的失败额外携带 `code`（snake_case 机器码）：`{"error": <human message>, "code": <snake_case_code>}`。`code` 是机器判别的唯一手段——前端分支只认 `code`，不得解析 `error` 文本；未登记 `code` 的普通错误体按通用失败处理。**当前登记的 `code` 清单**：登录失败（`invalid_credentials` / `account_disabled` / `ip_banned` / `account_locked`，见下条与 §2.1）、口令强度（`password_too_weak`，400）、自助改密旧密码错误（`invalid_old_password`，400）、强制改密门禁（`password_change_required`，403）——后三者见 §1「密码策略」「自助改密 vs 管理员重置」「强制改密」；交易账户配置写（§2.9.7）新增 admin_required / invalid_gateway / gateway_not_running / account_exists / account_name_exists / account_not_found / invalid_account_id / invalid_account_name（状态码见该节）；资金刷新（§2.9.11）复用 account_not_found / gateway_not_running，新增 account_offline；手工下单（§2.9.12）与手工撤单（§2.9.13）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体字段校验与通道/装配失败都不带 `code`）；批量撤单（§2.9.15）复用同一套，同样**不新增** `code`（含 504 超时与 502 td 侧失败）；交易账户改密（§2.9.18）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户出入金（§2.9.19）复用 admin_required / account_not_found / gateway_not_running / account_offline，**不新增** `code`（请求体校验与通道/装配失败都不带 `code`）；交易账户银行余额查询（§2.9.21）复用 admin_required / account_not_found / gateway_not_running / account_offline，新增 `bank_balance_busy`（409，该账户已有在途查询）；第三方导入（§2.12）复用 admin_required / store_unavailable，新增 batch_not_found / invalid_import_request / invalid_provider / invalid_batch_state / batch_busy / preview_stale / staging_unavailable / provider_not_configured / provider_spawn_failed / commit_rolled_back / commit_unconfirmed / discard_failed / provider_config_failed（其中 commit_unconfirmed / preview_stale / batch_busy 分别承载「结果未确认」「预览过期」「正在处理中」三种判别；状态码见该节错误表）；用户偏好（§2.13）新增 invalid_preference_key / preference_store_failed（状态码见该节错误表）；策略与策略控制台（§2.14）复用 admin_required / invalid_body / invalid_json，新增 strategy_not_found / invalid_strategy_id / strategy_exists / invalid_strategy_entry / entry_not_executable / md_source_not_registered / python_not_executable / immutable_field / invalid_file_kind / file_not_registered / file_forbidden / invalid_config_syntax / unsupported_config_format / config_too_large / strategy_running / restart_pending / etag_mismatch / invalid_log_name / log_not_found / file_not_found / input_too_long / strategy_not_running / invalid_console_config / config_persist_failed（其中 config_persist_failed 仅经 WS strategy_register_result 回传，见契约 process；其余 HTTP 状态码见该节错误表）。将来需要机器判别时按本通用形状补 `code`。**已知的历史遗留例外**（不适用本形状、也不得再新增同类）：认证 401 的 `unauthorized`/`invalid_token`、以及若干端点把 `admin_only`/`no_user`/`update_failed` 之类的短标识放进 `error`——这些值是**既有实现**，清理需单独一票；新代码不得以它们为先例。
 - 登录失败错误体（`POST /api/login` 专用）：`{"error": <human message>, "code": <snake_case_code>}`，HTTP 状态码表达类别（401 凭据/状态/封禁类，423 锁定）。请求体必须为 JSON 对象且 `username`/`password` 均为 string；请求体缺失/非法 JSON/非对象/字段类型错/缺用户名或密码时回 400 `{"error":"bad request"}`（**无 `code`**，前端按通用失败处理）。`account_locked` 额外携带 `locked_until`（**绝对 Unix 秒级时间戳**，与 `GET /api/user*` 的 `locked_until` 同语义；前端按 `locked_until - now` 计算剩余分钟，不得按剩余秒数解释；`locked_until <= now` 表示无剩余时间信息，前端只显示锁定文案、不显示分钟）。前端把 `code` 映射中文文案（单一真相源 `composables/loginErrors.ts`），**绝不把 `code` 或英文 `error` 回显给用户**；未知/缺失 `code` 统一回落「登录失败」。
 - 权限：管理类端点需 admin 角色（服务端校验，非前端隐藏）。
 - **交易数据端点通用规则**（§2.9）：
@@ -1650,6 +1650,195 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **冲突与同步语义**：无版本前置条件（无 If-Match），**最后写入者赢**；同一 `(user_id, key)` 的写入按到达顺序串行落库（dzweb 单 IO 线程），不做冲突提示、不广播 `data_changed`、不新增帧。跨设备语义是「另一台设备改的，下次加载生效」，不承诺实时。成功响应是合并后的服务端值；客户端不据此做冲突裁决（最后写入赢，响应仅供核对 / 调试）。
 
+### 2.14 策略与策略控制台
+
+策略是可管理的独立对象：策略 ID 唯一并直接用于展示与帧身份（不写 `display_name`），术语见 `GLOSSARY.md`；策略条目字段、期望运行态 `enabled` 与生命周期语义见契约 process。本节定义 REST 入口、响应形状、校验与错误表；WS 消息语义见契约 webui-ws，真相源归属见 §3，前端义务（含状态文案映射）见 §4。
+
+**权限**：策略列表与状态（`GET /api/strategies`）对所有登录用户开放（读）；策略内容（入口源码、配置、简介、日志、控制台历史与实时输出）与输入、订阅、保留配置写操作全部仅 admin（服务端校验，非前端隐藏）；写操作仅 admin；`GET /api/strategy-console/config` 登录用户可读。非 admin 访问本节 admin 端点回 403 `{"error":"admin required","code":"admin_required"}`（§1）。所有带 `{id}` 的路径端点限定策略类别：目标不存在或不是策略条目（如网关 / 内部进程条目）一律 404 `{"error":"strategy not found","code":"strategy_not_found"}`。
+
+| 方法/路径 | 权限 | 语义 | 帧/生效信号 |
+|---|---|---|---|
+| GET `/api/strategies` | 任意已认证 | 全部已注册策略（含 `enabled=false`）的条目元数据（不含文件内容）+ 实时状态；200 `{"items":[...]}`，按 `name` 升序 | 读 `process_config` / `process_status` 镜像（不新建真相源）；由 `RTN_PROCESS_CONFIG` / `RTN_PROCESS_STATUS` 更新 |
+| POST `/api/strategies` | admin | 预校验后请求注册策略条目；202 `{"request_id": <int>}` | → `REQUEST_STRATEGY_REGISTER`（帧 payload 见契约 process）；结果经 `RTN_STRATEGY_REGISTER` → WS `strategy_register_result {request_id, ok, code?, error?}`（契约 webui-ws）；成功后 `process_config` / `process_status` 全量推送完成界面刷新 |
+| PATCH `/api/strategies/{id}` | admin | 修改策略条目可改元数据（ProcessConfig 增量 patch）；200 `{"ok":true}` | → `SET_PROCESS_CONFIG`（target=策略 ID）；生效信号 = WS `process_config` 全量 |
+| POST `/api/strategies/{id}/start` | admin | 启动策略（`Start`：置 `enabled=true` 并持久化，语义见契约 process） | → `REQUEST_PROCESS_CONTROL`（`Start`，target=策略 ID）；结果经 `RTN_PROCESS_STATUS` / `RTN_PROCESS_CONFIG` → WS `process_status` / `process_config` |
+| POST `/api/strategies/{id}/stop` | admin | 停止策略（`Stop`：置 `enabled=false` 并持久化，语义见契约 process） | → `REQUEST_PROCESS_CONTROL`（`Stop`，target=策略 ID）；结果经 `RTN_PROCESS_STATUS` / `RTN_PROCESS_CONFIG` → WS `process_status` / `process_config` |
+| DELETE `/api/strategies/{id}` | admin | 移除策略（停止运行中进程并只删配置条目，不删磁盘文件） | → `REQUEST_PROCESS_CONTROL`（`Remove`，target=策略 ID）；条目从 WS `process_config` 消失 = 移除完成的权威信号 |
+| GET `/api/strategies/{id}/file?kind=entry_source\|config\|readme` | admin | 只读查看策略条目登记的入口源码（`exe`）/ 配置（`config_path`）/ 简介（`readme_path`）；200 `{"content": <string>, "truncated": <bool>, "etag"?: <string>}` | 读登记路径（不走帧）；`kind=config` 带 `etag` |
+| PUT `/api/strategies/{id}/config` | admin | 受控保存策略配置文件（可编辑判定 + 语法校验 + etag 乐观并发 + 原子写）；200 `{"ok":true, "etag": <新 etag>}` | 读进程镜像的权威字段判定可编辑条件（不走帧） |
+| GET `/api/strategies/{id}/logs` | admin | 列出登记 `logs_dir` 下的 `*.log` 普通文件；200 `{"items":[{"name","size","mtime"}]}` | 读登记目录（不走帧） |
+| GET `/api/strategies/{id}/logs/content?name=<file>` | admin | 读取 `logs_dir` 下指定 `*.log` 内容；200 `{"content": <string>, "truncated": <bool>}` | 读登记目录（不走帧） |
+| GET `/api/strategies/{id}/console/io?before_id=&limit=` | admin | 按 `id` 游标分页读取策略库中的策略 I/O 历史（最新在前）；200 可用信封见下 | 只读查询 `$DZTRADER_HOME/db/strategy.db`（不走帧） |
+| POST `/api/strategies/{id}/console/input` | admin | 向 `state=Running` 的策略发送控制台输入；200 `{"ok":true}` | → `UI_INPUT`（帧头 `instance_id`=策略 ID，payload=content）；回显 = WS `strategy_output`（`direction="in"`，仅订阅连接，契约 webui-ws） |
+| GET `/api/strategy-console/config` | 任意已认证 | 读取策略控制台保留配置（全量四字段对象）；镜像未就绪按 §2.8 先例回 503 | 读镜像 `strategy_console_config`（契约 process）；由 `RTN_STRATEGY_CONSOLE_CONFIG` 更新 |
+| PUT `/api/strategy-console/config` | admin | 设置策略控制台保留配置（全量四字段对象）；200 `{"ok":true}` | → `SET_STRATEGY_CONSOLE_CONFIG`；生效信号 = WS `strategy_console_config`（契约 webui-ws） |
+
+**策略列表**（`GET /api/strategies`，任意已认证）：
+
+- 数据源 = 进程 `process_config` / `process_status` 镜像（不新建真相源）；响应不含任何文件内容（入口源码、配置、简介、日志分别走本节专门端点）。
+- 200 `{"items":[...]}`，按 `name` 升序；列表含全部已注册策略（含 `enabled=false`）。
+- item = ProcessConfig 策略字段 + 实时状态字段：
+  - 配置字段：`category`（恒为 `"strategy"`）/ `name` / `exe` / `kind` / `md_source` / `work_dir` / `args` / `env` / `restart` / `enabled`；可选 `python` / `config_path` / `readme_path` / `logs_dir`。
+  - 状态字段：`state` / `pid` / `restart_pending` / `message`（取 `process_status` 镜像；`restart_pending` 为 master 权威值）。
+- 不出现 `display_name`（策略条目不以展示名区分，策略 ID 即身份）。
+
+**注册策略**（`POST /api/strategies`，admin）：
+
+- 请求体为 JSON 对象；非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`。
+- 接受策略条目字段：`name` / `exe` / `kind` / `work_dir` / `args` / `env` / `restart` / `md_source` + 可选 `python` / `config_path` / `readme_path` / `logs_dir`（字段语义与缺省见契约 process）。**不接受** `enabled` / `category` / `display_name`，出现即 → 400 `invalid_strategy_entry`。
+- 预校验明显非法输入（失败时不写帧）：`name` 非法（空、含路径分隔符、超长、含不允许字符）→ 400 `invalid_strategy_id`；条目字段缺失 / 形状非法 → 400 `invalid_strategy_entry`；`exe` 不存在 / 不可执行或 `kind` 与扩展名不匹配 → 400 `entry_not_executable`；`md_source` 未注册 → 400 `md_source_not_registered`；显式 `python` 不存在 / 不可执行 → 400 `python_not_executable`；重名（对镜像预检）→ 409 `strategy_exists`。
+- 通过则生成正整数 `request_id`、写 `REQUEST_STRATEGY_REGISTER`，返回 **202** `{"request_id": <int>}`。校验权威在 master（镜像预检可能过期，并发注册在 master 侧拒绝）：最终结果经 `RTN_STRATEGY_REGISTER` 转 WS `strategy_register_result {request_id, ok, code?, error?}`（发给发起 `POST /api/strategies` 的用户的已连接 WS 连接，同用户多连接都收到；按 `request_id` 关联，契约 webui-ws）；失败时 `code` 取 `invalid_strategy_id` / `strategy_exists` / `invalid_strategy_entry` / `entry_not_executable` / `md_source_not_registered` / `python_not_executable` / `config_persist_failed`（见契约 process）；成功时同时以 `process_config` / `process_status` 全量推送完成界面刷新（不得把 202 当作注册成功）。
+- 写事件通道失败 → 503（无 `code`），请求未到主进程。
+
+**修改元数据**（`PATCH /api/strategies/{id}`，admin）：
+
+- 目标必须为已注册策略（否则 404 `strategy_not_found`）；请求体为 JSON 对象，非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`。
+- body 为 ProcessConfig 增量 patch（RFC 7386；语义与契约 process 的 `SET_PROCESS_CONFIG` 同源）。仅接受 `args` / `env` / `restart` / `md_source` / `work_dir` / `python` / `config_path` / `readme_path` / `logs_dir`；出现 `name` / `exe` / `kind` / `enabled` / `category` / `display_name` 任一 → 400 `immutable_field`。
+- 通过则写 `SET_PROCESS_CONFIG`（target=策略 ID），返回 200 `{"ok":true}`——**仅表示已写事件通道，不代表已生效**；生效以 WS `process_config` 全量为准。
+- 主进程侧校验失败 / 持久化失败按总则 §8 四件套（旧值回推 + `NOTIFY_UI`；失败语义见契约 process 的 `SET_PROCESS_CONFIG`），不以 HTTP 4xx 回传；客户端不得用 200 判定成功。
+- 写事件通道失败 → 503（无 `code`）。
+
+**启动 / 停止 / 移除**（`POST /api/strategies/{id}/start`、`POST /api/strategies/{id}/stop`、`DELETE /api/strategies/{id}`，admin）：
+
+- 限定策略类别：目标不存在或非策略条目 → 404 `strategy_not_found`。
+- 分别写 `REQUEST_PROCESS_CONTROL`（`Start` / `Stop` / `Remove`，target=策略 ID）；语义见契约 process：`Start` 置 `enabled=true` 并持久化、`Stop` 置 `enabled=false` 并持久化、`Remove` 停止运行中进程并只删配置条目不删磁盘文件。
+- 返回 200 `{"ok":true}`（**仅表示已写事件通道**）；结果走既有 `RTN_PROCESS_STATUS` / `RTN_PROCESS_CONFIG` → WS `process_status` / `process_config`（`Remove` 以 `process_config` 中条目消失为完成权威信号）。
+- 写通道不可用 → 503（无 `code`）。
+
+**文件读取**（`GET /api/strategies/{id}/file?kind=entry_source|config|readme`，admin）：
+
+- 仅读取策略条目登记的路径：入口源码 = `exe`、配置 = `config_path`、简介 = `readme_path`；前端只传策略 ID 与 `kind`，不传任意路径。
+- 校验：`kind` 非 `kind=entry_source|config|readme` 三值之一 → 400 `invalid_file_kind`；策略不存在或非策略条目 → 404 `strategy_not_found`；未登记对应路径 → 404 `file_not_registered`；登记路径在磁盘上不存在或不可读 → 404 `file_not_found`；路径规范化后越出登记路径（`..` 逃逸、符号链接逃逸）、指向系统配置文件（`dztraderd.json`、`webui.json`、系统配置目录）或入口文件本身（即使旧配置已登记）→ 403 `file_forbidden`；打开时校验目标未被替换（句柄 / fstat 或等价）。
+- 200 响应 `{"content": <string>, "truncated": <bool>, "etag"?: <string>}`。`kind=config` 带 `etag`（由 mtime+size 或等价派生）；其余 `kind` 可不带。
+- 单次读取上限 1 MiB：非 `config` 的 `kind` 超出返回前 1 MiB 并 `truncated:true`；`config` 例外——超出不得截断后供编辑，返回 413 `config_too_large`。
+- 简介（`readme_path`）返回原始 Markdown 文本；安全渲染是前端义务（§4）。
+
+**配置保存**（`PUT /api/strategies/{id}/config`，admin）：
+
+- 请求体 `{"content": <string>, "etag": <string>}`；非法 JSON → 400 `invalid_json`；非对象、缺字段或字段类型错 → 400 `invalid_body`。
+- 目标必须为已注册策略（否则 404 `strategy_not_found`）；未登记 `config_path` → 404 `file_not_registered`；登记路径在磁盘上不存在或不可读 → 404 `file_not_found`；路径边界、系统配置文件与入口文件保护同「文件读取」（403 `file_forbidden`）。
+- 可编辑条件**仅按后端权威字段**判定：仅当 `enabled=false && state=Stopped`，或 `state=Crashed && restart_pending=false` 才允许保存；否则 409：`restart_pending=true` → `code=restart_pending`；其它不可编辑（`enabled=true` 或 `state ∈ {Starting, Running, Stopping}`）→ `code=strategy_running`。
+- `etag` 与当前配置 `etag` 不一致（乐观并发）→ 409 `etag_mismatch`；仅当可编辑条件满足才继续做 etag 与内容校验。
+- 保存前校验（失败不落盘）：大小上限 1 MiB，超出 → 413 `config_too_large`；按登记的 `config_path` 扩展名校验格式——`.json` / `.toml` / `.ini` / `.yaml` / `.yml` 做语法校验，`.txt` 只校验 UTF-8 / 非二进制 + 大小，XML 及未知扩展名 → 400 `unsupported_config_format`；语法错误 → 400 `invalid_config_syntax`，尽可能附加 `line` / `column`（1 起始）与可读原因（`error` 文本）。
+- 写盘用原子写（临时文件 + rename）；成功 200 `{"ok":true, "etag": <新 etag>}`；读取既有配置超过 1 MiB（无论 `GET .../file?kind=config` 还是保存前读取）→ 413 `config_too_large`（不得截断后编辑）。
+
+**日志**（`GET /api/strategies/{id}/logs` 与 `GET /api/strategies/{id}/logs/content?name=<file>`，admin）：
+
+- 只展示并读取登记 `logs_dir` 下的 `*.log` 普通文件；未登记 `logs_dir` → 404 `file_not_registered`；策略不存在或非策略条目 → 404 `strategy_not_found`。
+- 列表 200 `{"items": [{"name": <file>, "size": <int>, "mtime": <string>}]}`（按 `name` 升序；`mtime` 与 `/api/logs/files` 同口径）；无 `.log` 文件时 `items` 为空数组。
+- 内容读取：`name` 必须是 `*.log` 单文件名（含路径分隔符、`..` 或非 `.log` 后缀 → 400 `invalid_log_name`）；不存在 → 404 `log_not_found`；规范化后越出 `logs_dir`（含符号链接逃逸）或指向系统配置 → 403 `file_forbidden`。
+- 内容响应 `{"content": <string>, "truncated": <bool>}`；单次读取上限 1 MiB，超出截断并 `truncated:true`。
+- 首期只做 REST 列表 + 内容读取 + 手动刷新，**不提供实时 tail**；主进程转发的策略标准输出 / 错误仍留在主进程日志作为兜底。
+- **策略 I/O 不是日志**：控制台历史来自策略库 `strategy_io` 表（策略 I/O 记录），不是策略 `logs_dir` 下的 `*.log`，也不是主进程日志；三者互不替代。
+
+**控制台历史**（`GET /api/strategies/{id}/console/io?before_id=&limit=`，admin）：
+
+- 读策略库 `$DZTRADER_HOME/db/strategy.db`（dzweb 只读查询、**不重建**；真相源见 §3）；只按策略 ID 查询，不提供按策略名查询。
+- 游标分页按 `id`（**禁止 OFFSET 深翻页**）；`items` 按 `id` 倒序（最新在前），条件恒为 `id < before_id`（缺省最新），清理造成的 `id` 空洞天然容忍。
+- 请求参数：`before_id` 可选正整数（缺省最新一页）；`limit` 可选，默认 200，允许 1–1000；`before_id` / `limit` 越界或非整数 → 400 `{"error":"bad request","code":"invalid_body"}`。
+- 200 可用响应（仿 §2.9.2 风格）：
+
+```json
+{
+  "available": true,
+  "items": [
+    { "id": 1, "strategy_id": "stg_demo", "direction": "in", "ts": 1700000000123, "content": "..." }
+  ],
+  "next_cursor": null
+}
+```
+
+- 行字段：`id`（整数）、`strategy_id`（策略 ID）、`direction`（`in` / `out`）、`ts`（UTC epoch 毫秒）、`content`（完整原文，不截断；原文可能已在 SDK 写侧按单页上限截断，最大约 1 MiB）。
+- `next_cursor` 为下一页 `before_id`（字符串、不透明，客户端原样回传作为下一页 `before_id`）或 `null`（没有更多）。
+- 策略不存在或非策略条目 → 404 `strategy_not_found`。策略库缺失 / 版本不符 / 损坏 / 读失败 → 200 `{"available": false, "reason": <code>}` 降级空态（仿 §2.9.8：响应只有 `available` 与 `reason` 两个键；`reason` 取 not_found / schema_mismatch / open_failed / busy / query_failed；不重建库、不返回 5xx）。
+
+**控制台输入**（`POST /api/strategies/{id}/console/input`，admin）：
+
+- 请求体 `{"content": <string>}`；非法 JSON → 400 `invalid_json`；非对象、缺 `content` 或 `content` 非 string → 400 `invalid_body`。
+- 目标必须为已注册策略（否则 404 `strategy_not_found`）；仅 `state=Running` 受理，否则 409 `strategy_not_running`；`content` 超过单页上限 1 MiB → 400 `input_too_long`（**不静默截断**）。
+- 通过则写 `UI_INPUT`（帧头 `instance_id`=策略 ID，payload=content），返回 200 `{"ok":true}`；dzweb 在接受输入时向订阅该策略的连接回显 WS `strategy_output`（`direction="in"`，仅订阅连接，契约 webui-ws），非订阅连接不收到。
+- 写通道失败 → 503（无 `code`）且不回显。
+
+**策略控制台保留配置**（`GET` 任意已认证 / `PUT` admin）：
+
+- 四字段（全量对象，四字段均必填且为正整数）：`max_rows_per_strategy`（默认 5000）、`max_age_days`（默认 30）、`max_total_rows`（默认 100000）、`cleanup_interval_sec`（默认 3600，主进程可钳最小 60）。对象形状：`{"max_rows_per_strategy": <int>, "max_age_days": <int>, "max_total_rows": <int>, "cleanup_interval_sec": <int>}`（GET 响应与 PUT 请求体同形）。字段类型 / 校验 / 默认值以契约 process 为准。
+- `GET /api/strategy-console/config`：读取 `strategy_console_config` 镜像（契约 process 的 `RTN_STRATEGY_CONSOLE_CONFIG` 镜像；启动快照后即有默认值）；200 返回全量四字段对象。镜像未就绪按 §2.8 既有 config 端点先例回 503 `{"error":"strategy console config not available"}`（无 `code`）。
+- `PUT /api/strategy-console/config`：body 为全量四字段对象；非法 JSON → 400 `invalid_json`，非对象 → 400 `invalid_body`；缺字段、非正整数或类型错误等明显非法 → 400 `invalid_console_config`；通过则写 `SET_STRATEGY_CONSOLE_CONFIG`，返回 200 `{"ok":true}`（**仅表示已写事件通道**）。生效信号 = WS `strategy_console_config`：主进程校验非法时旧值保留，经四件套回推全量旧值与 `NOTIFY_UI`（见契约 process）。
+
+**错误表**：
+
+| 语义 | 状态 | 响应 | 触发 |
+|---|---|---|---|
+| 确定失败 | 403 | `{"error":"admin required","code":"admin_required"}` | 非 admin 访问本节仅 admin 端点（§1） |
+| 确定失败 | 400 | `{"error":"invalid json","code":"invalid_json"}` | 写端点请求体不是合法 JSON |
+| 确定失败 | 400 | `{"error":"bad request","code":"invalid_body"}` | 请求体非对象、字段缺失 / 类型错，或 `console/io` 的 `before_id` / `limit` 越界 / 非整数 |
+| 确定失败 | 404 | `{"error":"strategy not found","code":"strategy_not_found"}` | `{id}` 不存在或不是策略条目（所有 `{id}` 端点） |
+| 确定失败 | 400 | `{"error":"invalid strategy id","code":"invalid_strategy_id"}` | `POST /api/strategies` 的 `name` 非法（空 / 含路径分隔符 / 超长 / 不允许字符） |
+| 确定失败 | 400 | `{"error":"invalid strategy entry","code":"invalid_strategy_entry"}` | `POST /api/strategies` 条目字段缺失 / 形状非法，或出现 `enabled` / `category` / `display_name` |
+| 确定失败 | 400 | `{"error":"entry not executable","code":"entry_not_executable"}` | `exe` 不存在 / 不可执行，或 `kind` 与扩展名不匹配 |
+| 确定失败 | 400 | `{"error":"md source not registered","code":"md_source_not_registered"}` | `md_source` 不是已注册行情源 |
+| 确定失败 | 400 | `{"error":"python not executable","code":"python_not_executable"}` | 显式 `python` 不存在 / 不可执行 |
+| 冲突 | 409 | `{"error":"strategy exists","code":"strategy_exists"}` | `POST /api/strategies` 重名（对镜像预检；最终以 master 结果为准） |
+| 确定失败 | 400 | `{"error":"immutable field","code":"immutable_field"}` | `PATCH /api/strategies/{id}` 出现不可改字段 `name` / `exe` / `kind` / `enabled` / `category` / `display_name` |
+| 确定失败 | 400 | `{"error":"invalid file kind","code":"invalid_file_kind"}` | `GET .../file` 的 `kind` 不是 entry_source / config / readme 三值之一 |
+| 确定失败 | 404 | `{"error":"file not registered","code":"file_not_registered"}` | 未登记对应的 `config_path` / `readme_path` / `logs_dir` / 入口路径 |
+| 确定失败 | 403 | `{"error":"file forbidden","code":"file_forbidden"}` | 路径逃逸（`..` / 符号链接）、系统配置文件（`dztraderd.json` / `webui.json` / 系统配置目录）、入口文件本身（含旧配置登记）、日志名规范化后逃出 `logs_dir` 或指向系统配置 |
+| 状态保护 | 409 | `{"error":"strategy running","code":"strategy_running"}` | 保存配置时 `enabled=true` 或 `state ∈ {Starting, Running, Stopping}` |
+| 状态保护 | 409 | `{"error":"restart pending","code":"restart_pending"}` | 保存配置时 `restart_pending=true`（崩溃后挂起重启不可编辑） |
+| 冲突 | 409 | `{"error":"etag mismatch","code":"etag_mismatch"}` | `PUT .../config` 的 `etag` 与当前配置不匹配（乐观并发） |
+| 确定失败 | 400 | `{"error":"invalid config syntax","code":"invalid_config_syntax"}` | 配置语法校验失败（可附 `line` / `column`，1 起始）；不落盘 |
+| 确定失败 | 400 | `{"error":"unsupported config format","code":"unsupported_config_format"}` | `config_path` 为 XML 或未支持扩展名（支持 `.json` / `.toml` / `.ini` / `.yaml` / `.yml` / `.txt`） |
+| 确定失败 | 413 | `{"error":"config too large","code":"config_too_large"}` | 保存内容超过 1 MiB，或 `kind=config` 读取超过 1 MiB（不得截断后编辑） |
+| 确定失败 | 400 | `{"error":"invalid log name","code":"invalid_log_name"}` | 日志名不是 `*.log` 单文件名（含路径分隔符 / `..` / 其它后缀） |
+| 确定失败 | 404 | `{"error":"log not found","code":"log_not_found"}` | 登记 `logs_dir` 下不存在该 `.log` 普通文件 |
+| 确定失败 | 404 | `{"error":"file not found","code":"file_not_found"}` | 登记的入口源码 / 配置 / 简介路径在磁盘上不存在或不可读（含保存时配置目标不可读） |
+| 确定失败 | 400 | `{"error":"input too long","code":"input_too_long"}` | 控制台输入 `content` 超过单页上限 1 MiB（不静默截断） |
+| 状态保护 | 409 | `{"error":"strategy not running","code":"strategy_not_running"}` | 控制台输入时策略 `state != Running` |
+| 确定失败 | 400 | `{"error":"invalid console config","code":"invalid_console_config"}` | 保留配置缺字段 / 非正整数 / 类型错误 |
+| 基础设施不可用 | 503 | `{"error":"shm writer not available"}` / `{"error":"shm write failed"}` | 写事件通道不可用或写入失败（本节写端点）；**无 `code`**，可重试 |
+| 读降级（非错误） | 200 | `{"available":false,"reason":<code>}` | 策略库缺失 / 版本不符 / 损坏 / 打开或查询失败；`reason` 取 §2.9.8 五码（not_found / schema_mismatch / open_failed / busy / query_failed）；不重建库、不返回 5xx |
+| 镜像未就绪 | 503 | `{"error":"strategy console config not available"}` | `GET /api/strategy-console/config` 读镜像时镜像尚未就绪（§2.8 先例，**无 `code`**） |
+
+**契约先行标注**（待实现符号；实现落地后移除对应标注）：
+
+<!-- pending-symbol: work_dir (#1005) -->
+<!-- pending-symbol: readme_path (#1005) -->
+<!-- pending-symbol: logs_dir (#1005) -->
+<!-- pending-symbol: strategy_not_found (#1006) -->
+<!-- pending-symbol: invalid_strategy_id (#1006) -->
+<!-- pending-symbol: strategy_exists (#1006) -->
+<!-- pending-symbol: invalid_strategy_entry (#1006) -->
+<!-- pending-symbol: entry_not_executable (#1006) -->
+<!-- pending-symbol: md_source_not_registered (#1006) -->
+<!-- pending-symbol: python_not_executable (#1006) -->
+<!-- pending-symbol: immutable_field (#1006) -->
+<!-- pending-symbol: strategy_register_result (#1006) -->
+<!-- pending-symbol: config_persist_failed (#1006) -->
+<!-- pending-symbol: restart_pending (#1007) -->
+<!-- pending-symbol: invalid_file_kind (#1008) -->
+<!-- pending-symbol: file_not_registered (#1008) -->
+<!-- pending-symbol: file_forbidden (#1008) -->
+<!-- pending-symbol: invalid_log_name (#1008) -->
+<!-- pending-symbol: log_not_found (#1008) -->
+<!-- pending-symbol: file_not_found (#1008) -->
+<!-- pending-symbol: invalid_config_syntax (#1009) -->
+<!-- pending-symbol: unsupported_config_format (#1009) -->
+<!-- pending-symbol: config_too_large (#1009) -->
+<!-- pending-symbol: etag_mismatch (#1009) -->
+<!-- pending-symbol: strategy_io (#1010) -->
+<!-- pending-symbol: before_id (#1010) -->
+<!-- pending-symbol: strategy_console (#1011) -->
+<!-- pending-symbol: max_rows_per_strategy (#1011) -->
+<!-- pending-symbol: max_age_days (#1011) -->
+<!-- pending-symbol: max_total_rows (#1011) -->
+<!-- pending-symbol: cleanup_interval_sec (#1011) -->
+<!-- pending-symbol: strategy_console_config (#1011) -->
+<!-- pending-symbol: invalid_console_config (#1011) -->
+<!-- pending-symbol: subscribe_strategy_output (#1012) -->
+<!-- pending-symbol: strategy_output (#1012) -->
+<!-- pending-symbol: input_too_long (#1013) -->
+<!-- pending-symbol: strategy_not_running (#1013) -->
+
 ---
 
 ## 3. 真相源声明
@@ -1665,6 +1854,10 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 - **第三方导入批次与暂存**：dzweb 的 `platform.db` 为真相源——批次头 + 暂存行（表定义归实现票 #818，库与表选择的理由见 ADR 0082 决策 2）；`market.db` 的 `instruments` 仍是合约数据的**唯一**真相源，导入只是它的第 4 个写入者（§2.12、契约 instrument §2.1）。
 - **数据提供商配置**：独立配置文件为真相源（与交易接口配置同构：明文存储、上报脱敏、仅 admin 可读写；§2.12.1）；REST 读取是投影。
 - **用户偏好**：`platform.db` 的 `user_preferences` 为真相源（按用户隔离，§2.13）；浏览器 `localStorage` 里的同一份列状态是**首帧兜底缓存**，不构成真相源——列宽只存在于浏览器本地。跨设备最终一致（最后写入赢），不承诺实时。
+
+- **策略列表与状态**：master 进程配置（`process_config` / `process_status`）为真相源（`dztraderd.json` 由 master 单写者持久化，契约 process）；dzweb 镜像与 §2.14 的 `GET /api/strategies` 是投影。
+- **策略库**：`$DZTRADER_HOME/db/strategy.db`（策略 I/O 记录，表 `strategy_io`）为唯一真相源；master 唯一写者，dzweb 只读查询、不重建；§2.14 控制台历史端点与 WS 控制台输出都从它派生。
+- **策略控制台保留配置**：master 的 `dztraderd.json` `strategy_console` 段为真相源；dzweb 镜像（`strategy_console_config` 域）与 §2.14 端点读为投影；写入仅经 `SET_STRATEGY_CONSOLE_CONFIG` 由 master 校验并持久化。
 
 ---
 
@@ -1717,4 +1910,12 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
   - **窄屏筛选形态**（<768，#853）：四个筛选条件（文件 logger / 日期、内容级别 / 关键字）收成一个带「已生效条件数」徽标的「筛选」按钮，点开在面板内修改；收起后以 chips **一行**显示已生效条件，每个 chip 可单独移除；桌面（≥768）形态不变。两处判定必须同宽：布局重排走 CSS `@media`、行为分支走 `useBreakpoint` 的 md=768，不新增断点。
   - **空列表口径**（#853）：列表为空时必须能区分「筛选过窄」与「本来就没有数据」——文件列表空态按 logger / 日期是否生效区分；日志行空态按内容筛选是否生效 + 该文件是否真的为空（文件大小 / 同一文件的未筛选统计）区分。不得把筛空说成无数据，也不得把空文件说成筛选所致。
   - **复制当前结果**（#853）：把当前查看器里的行复制为**制表符分隔**文本（粘贴即得一张表），复用前端既有剪贴板与 TSV 转义实现，不新写一套；成功不弹 toast（「已复制」是纯操作回执），失败必须可见。**不提供 CSV 导出**，也不做单行展开详情（会破坏定高虚拟滚动）。
+- **策略页与策略控制台**（§2.14）：
+  - **策略页**（替换占位页）：数据来自 `GET /api/strategies`（首次 / 刷新）+ `process_config` / `process_status` 实时镜像；列表含全部策略（含 `enabled=false`）；管理员操作：添加、修改元数据、启动、停止、移除、查看文件 / 日志 / 简介、打开控制台；非管理员只读列表与状态，内容入口与写操作隐藏或禁用并说明原因；添加表单提交后以 202 `request_id` 对应 WS `strategy_register_result` 清除 pending；Python 策略标注「Python SDK 未就绪」；状态展示以文本标签而非颜色单独指示，映射表由后端权威字段推导：`Running` → 运行中；`Starting` → 启动中（等待行情源）；`Stopping` → 停止中；`Crashed && restart_pending` → 等待重启（重启中）；`Crashed && !restart_pending` → 已崩溃；`Stopped && enabled=true` → 已退出；`Stopped && enabled=false` → 已停止。**同一事实的展示映射只在本节定义**，其它契约引用本节。
+  - **配置编辑**：仅按后端可编辑条件（`enabled=false && state=Stopped` 或 `state=Crashed && !restart_pending`）开放编辑，运行中 / 挂起重启时禁编辑并说明原因；保存带 `etag`；按 `code` 分类展示 409（`strategy_running` / `restart_pending` / `etag_mismatch`），`etag_mismatch` 提示重新加载；语法错误展示 `line` / `column` / 原因；支持 JSON / TOML / INI / YAML / TXT，XML 拒绝；只展示已登记入口（`config_path` / `readme_path` / `logs_dir`），未登记不显示对应入口。
+  - **简介与日志**：简介以 Markdown 安全渲染（`html:false`、禁止裸 `v-html`）；日志只来自登记 `logs_dir` 的 `*.log`，列表 + 内容 + 手动刷新，不做实时 tail，截断时提示。
+  - **策略控制台**：复用通用非模态浮窗组件（桌面自由拖动、平板贴边、手机底部面板），但使用独立状态与宿主，不与下单板共用单例；单实例，打开另一策略即切换并加载其历史（退订旧策略、订阅新策略）；标题显示策略 ID；不做策略切换下拉器；输入 / 输出每条记录一行（一帧一条，不按换行拆分），以文本标签「输入」/「输出」+ `>` 提示符 + 强调色与背景色共同区分（颜色不是唯一指示）；滚动区 `role="log"`、可访问名 / `aria-live` 等价、可键盘聚焦；输入仅管理员、仅 `state=Running` 可用，停止 / 崩溃时禁用并显示可见原因；输入发送经 `POST .../console/input`、回显经 WS `strategy_output`（`direction="in"`，仅订阅连接可见）；历史经 REST 游标分页加载（最新在前），实时输出经 WS 订阅（`subscribe_strategy_output`，见契约 webui-ws §3/§5）；订阅建立后加载最新一页历史，边界重复按 `id` / 方向 / 内容前端去重；断线重连后重拉历史并重新订阅；关闭控制台退订；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示；输入超单页上限返回 400 不静默截断；非管理员订阅被拒（WS `error`）不建立订阅。
+  - **仪表盘**：策略面板只用真实数据、只展示 `enabled=true` 的策略、崩溃显示原因；只读不启停；双击或 Enter 打开控制台（非管理员提示无权限）；移除演示数据 / 演示横幅 / 演示标签与 `strategyNames` 绑定；持仓面板「策略」列保留占位并明确说明当前无策略归属数据；策略标题显示策略 ID。
+  - **保留配置设置**（登录用户可读、仅 admin 可改）：读 `GET /api/strategy-console/config`，保存以 WS `strategy_console_config` 清除 pending / 为生效信号；非法值被主进程拒绝时展示失败原因（`NOTIFY_UI` / 错误）并保持旧值。
+  - **异常处理**：503 表示请求未到主进程（可直接重试）；409 按 `code` 分类；策略库降级 `available:false` 展示统一降级提示、不得用空数组冒充无历史、不重建库。
 - 为保护 dzweb 单 IO 线程：拖拽滚动条**松手才发**行查询（拖拽期间不打请求），过滤输入**回车或防抖 300 ms 后**才发请求；以最后一次查询为准丢弃过期响应。

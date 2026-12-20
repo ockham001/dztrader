@@ -2,13 +2,13 @@
 
 本文件覆盖 `DZ_FRAME_UI_INPUT`、`DZ_FRAME_OUTPUT_UI`、`DZ_FRAME_SET_LOGICAL_POSITION`、`DZ_FRAME_SCHEDULE` 四个帧，以及策略 SDK（`dz_next_event`）对平台帧的拦截/放行总则。其他帧总则见《帧契约：通用规则》；SDK 全量透传的 `DZ_FRAME_ACCOUNT_STATUS` 帧语义见《帧契约：账户登录状态》。
 
-- `UI_INPUT` / `OUTPUT_UI`：策略与 UI 之间的交互文本/数据帧，使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = **裸策略名**（如 `stg_demo`，策略间唯一）。
-- `SET_LOGICAL_POSITION`：**basic 帧**（仅 `DzFrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为裸策略名。
+- `UI_INPUT` / `OUTPUT_UI`：策略与 UI 之间的交互文本/数据帧，使用 `DzExtInstFrameHeader` 扩展头，`instance_id` = **策略 ID**（裸策略 ID，如 `stg_demo`，见契约 process 的 `ProcessConfig` 策略条目；策略间唯一）。
+- `SET_LOGICAL_POSITION`：**basic 帧**（仅 `DzFrameHeader`，无扩展头），策略身份在 payload `strategy_id` 字段，同样为策略 ID。
 - `SCHEDULE`：策略定时器触发帧（`dz_schedule_*`），**仅 SDK 本地合成、不写共享内存**，经 `dz_next_event` 返回；basic 布局 `DzFrameHeader` + `DzScheduleEvent{timer_id}`（16 字节），指针有效期至下一次 `dz_next_event`/`dz_release`。
 
-**身份边界**（总则 §5）：本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**裸策略名**——策略帧只属于策略域，不会与其他进程混淆，策略名在全部策略中唯一。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不出现于策略帧、展示层与 SDK 接口。
+**身份边界**（总则 §5）：策略身份只有**策略 ID**（无「策略名」/`display_name`）：全局唯一、不含路径分隔符、≤63 字节，默认取策略条目 `exe` 文件名去扩展名（契约 process）。本契约全部帧的身份字段（帧头 `instance_id`、payload `strategy_id`）一律用**策略 ID**——策略帧只属于策略域，不会与其他进程混淆。`stg.<name>` 前缀**仅用于内存中的订阅者/信号量/reader/md 订阅者身份**（与系统组件区分），不是策略判据，不出现于策略帧、展示层与 SDK 接口。C++ 策略不设置环境变量时 SDK 仍按可执行文件名（= 默认策略 ID）作为身份；Python 策略（`.py`）由主进程经 `DZTRADER_STRATEGY_ID`（策略 ID）与 `DZTRADER_STRATEGY_HOME`（工作目录/入口目录，带尾分隔符）环境变量注入身份，SDK 优先读环境变量、缺省回落可执行文件名。策略类自动重启改用环境变量 `DZTRADER_STRATEGY_RECOVER=1` 标记恢复，不向策略参数追加 `--recover`（非策略进程保持既有行为）。
 
-**页大小约束**：本契约两个变长帧（`UI_INPUT`/`OUTPUT_UI`）的总大小（帧头+扩展头+payload）不得超过通道单页大小；`OUTPUT_UI` 侧由策略 SDK 写侧（`dz_output_ui`）按 `min(1MB, 页大小−帧头开销)` 截断 payload，超出部分丢弃；`UI_INPUT` 侧 UI 投递方须遵循同一单页上限。
+**页大小约束与单页截断**：本契约两个变长帧（`UI_INPUT`/`OUTPUT_UI`）的总大小（帧头+扩展头+payload）不得超过通道单页大小；`OUTPUT_UI` 侧由策略 SDK 写侧（`dz_output_ui`）按 `min(1MB, 页大小−帧头开销)` 截断 payload，超出部分丢弃；`UI_INPUT` 侧 UI 投递方须遵循同一单页上限（超上限单条输入由 REST 拒绝，不静默截断，契约 rest §2.14）。读端一律按扩展头 `data_size` 取 payload 长度，不得用 `strlen` 等遇零截断方式。
 
 类型层真相源：`libs/strategy_api/include/dztrader/struct.h`、`libs/core/include/dztrader/core/core_struct.h`（`DzLogicalPosition`）。
 
@@ -17,32 +17,35 @@
 ## DZ_FRAME_UI_INPUT
 
 **语义**：向指定策略进程投递用户输入（UI → 策略）
-**数据流**：形态 3（总则 §4.2）——前端 → dzweb → 目标策略进程（帧头 `instance_id` = 目标裸策略名，如 `stg_demo`）；无 RTN，单向投递（fire-and-forget）
+**数据流**：形态 3（总则 §4.2）——前端 → dzweb → 目标策略进程（帧头 `instance_id` = 目标策略 ID，如 `stg_demo`）；主进程同时作为事件通道消费方把本帧持久化为策略 I/O（`direction="in"`，见下「策略 I/O 持久化与订阅」）；无 RTN，单向投递（fire-and-forget）
 **Payload**：变长 payload（内容与编码由策略自行约定，无固定 schema）；长度 = 扩展头 `data_size`
 
 **时序**：无同步响应、无 RTN；本契约不规定策略的响应义务，前端不设 pending
 
 **约束**：
-- 定向帧，仅 `instance_id` 匹配的策略进程处理（策略 SDK 按自身裸策略名匹配）
-- 策略侧接收 API 由 SDK 提供：`void on_ui_input(std::string_view data)`（见 `strategy_base.h`）；SDK 按 `instance_id` == 本策略名 定向过滤后再回调
-- 发送方（dzweb）未知策略是否存活时，帧可能无人认领被丢弃（总则 §4.1）
+- 定向帧，仅 `instance_id` 匹配的策略进程处理（策略 SDK 按自身策略 ID 匹配）
+- 策略侧接收 API 由 SDK 提供：`void on_ui_input(std::string_view data)`（见 `strategy_base.h`）；SDK 按 `instance_id` == 本策略策略 ID 定向过滤后再回调
+- 发送方（dzweb）未知策略是否存活时，策略进程侧可能无人认领被丢弃（总则 §4.1）；dzweb 仅在接受控制台输入（策略 `Running`）时写入本帧，并向订阅该策略的控制台连接回显（WS `strategy_output`，`direction="in"`，契约 webui-ws）
+- 主进程持久化不依赖策略进程是否处理本帧：主进程按 `instance_id` 记录策略 ID、按扩展头 `data_size` 取原文；非法 UTF-8 字节在落库前替换为 U+FFFD（保持长度上限内不截断）
 
-**镜像**：不进 dzweb 镜像
+**镜像**：不进 dzweb 镜像；主进程持久化为策略 I/O（见下）
 
 ---
 
 ## DZ_FRAME_OUTPUT_UI
 
 **语义**：策略向 UI 自主输出数据（策略 → UI，类似 stdout），对应 `dz_output_ui`
-**数据流**：形态 6 变体（总则 §4.2）——策略进程 → dzweb 转发 → 前端（帧头 `instance_id` = 来源裸策略名）；无前端入口；无 RTN
-**Payload**：变长 UTF-8 文本或 JSON（策略自行组织格式），无固定 schema
+**数据流**：形态 6 变体（总则 §4.2）——策略进程 → 事件通道；dzweb 消费并按控制台订阅转发到前端（帧头 `instance_id` = 来源策略 ID）；主进程同时消费并持久化为策略 I/O（`direction="out"`，见下「策略 I/O 持久化与订阅」）；无前端入口；无 RTN
+**Payload**：变长 UTF-8 文本或 JSON（策略自行组织格式），无固定 schema；长度 = 扩展头 `data_size`
 
 **约束**：
-- `instance_id` = 来源裸策略名（与 dzweb 进程镜像 key 一致，零转换关联）
+- `instance_id` = 来源策略 ID（与策略条目 `name` / `process_config` 的 key 一致，零转换关联）
 - 与 `NOTIFY_UI`（契约 notify-ui）的区别：`NOTIFY_UI` 是通知消息（有级别/弹窗/时间戳，进通知缓存）；`OUTPUT_UI` 是策略自主上行输出（无级别无弹窗，不进缓存）；是否响应 UI 输入由策略自行决定，本契约不定义配对关系
-- 接收方（dzweb）当前未消费本帧（`dz_output_ui` 写帧但 dzweb 无对应处理，见 [frame_contracts/README.md 范围与遗留](README.md)）；契约定义语义，实现滞后由 general §11.3 变更 checklist 跟踪
+- 接收方（dzweb）已消费本帧：只向订阅该策略的连接转发（WS `strategy_output`，`direction="out"`），非订阅连接零输出，不再广播给全部连接；订阅语义见下「策略 I/O 持久化与订阅」与契约 webui-ws
+- 主进程持久化保留完整原文（最大到 SDK 单页上限约 1 MiB），不再截断、不设字节上限；非法 UTF-8 字节在落库前替换为 U+FFFD；单条输出可能已在 SDK 写侧按单页上限截断，控制台须提示
+- 主进程写库不阻塞事件处理（独立后台写线程 + 有界队列，溢出丢最旧并计数、限频告警）；dzweb 只读查询策略库
 
-**镜像**：不进 dzweb 镜像
+**镜像**：不进 dzweb 镜像；主进程持久化为策略 I/O（非缓存，见下）
 
 ---
 
@@ -54,7 +57,7 @@
 
 **约束**：
 - basic 帧：仅 `DzFrameHeader` + struct payload，无扩展头；来源策略由 payload `strategy_id` 携带（总则 §5：帧头无 `instance_id` 的帧不得依赖帧头路由）
-- `strategy_id` = 裸策略名，与 `DzOrderReq.strategy_id`/`DzOrderReport.strategy_id`（TD 透传裸名）一致，供 dzweb 关联订单 ↔ 逻辑持仓
+- `strategy_id` = 策略 ID，与 `DzOrderReq.strategy_id`/`DzOrderReport.strategy_id`（TD 透传策略 ID）一致，供 dzweb 关联订单 ↔ 逻辑持仓
 - `account_id` / `instrument_id` 为空串表示通配（清空该维度全部逻辑持仓，`net_volume` 忽略固定为 0），语义与 SDK 侧 `dz_set_logical_position` 文档一致
 - 接收方（dzweb）当前未消费本帧，契约定义语义先行
 
@@ -89,11 +92,11 @@
 
 **白名单（返回给策略用户）**：
 
-- `ORDER_REPORT`(DZ_FRAME_ORDER_REPORT)/`TRADE_REPORT`(DZ_FRAME_TRADE_REPORT)：按 payload `strategy_id` 定向——仅 `strategy_id` == 本策略裸名的帧放行；其他策略的回报、**保留策略标识**（`/external` 外部单、`/manual` 手工单、`/sync` 同步单，非任何策略所下）与空 `strategy_id` 一律拦截丢弃（td 网关按下单 `DzOrderReq.strategy_id` 回填，见契约 td-order）。保留策略标识不参与策略过滤、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度
+- `ORDER_REPORT`(DZ_FRAME_ORDER_REPORT)/`TRADE_REPORT`(DZ_FRAME_TRADE_REPORT)：按 payload `strategy_id` 定向——仅 `strategy_id` == 本策略策略 ID 的帧放行；其他策略的回报、**保留策略标识**（`/external` 外部单、`/manual` 手工单、`/sync` 同步单，非任何策略所下）与空 `strategy_id` 一律拦截丢弃（td 网关按下单 `DzOrderReq.strategy_id` 回填，见契约 td-order）。保留策略标识不参与策略过滤、不投递给任何策略，也不作为策略身份出现在 SDK/UI 的策略维度
 - `POSITION_INFO`/`TRADING_ACCOUNT`：不按策略过滤，全量透传；引擎分发给策略 `on_position_info`/`on_trading_account` 回调（TD 网关查询链路已落地：登录完成协议在 Ready 前发起持仓/资金查询，响应经 SDK ingest seq 过滤后推送，见下"SDK ingest 过滤职责"）；盘中成交/活动平仓挂单变化触发的增量 `POSITION_INFO` 同样经 ingest seq 过滤推送（绝对态）
 - `ACCOUNT_STATUS`(DZ_FRAME_ACCOUNT_STATUS)：同上不按策略过滤，全量透传（payload 无 `strategy_id`，账户级广播帧）；SDK 引擎分发 `on_account_status` 回调（帧语义见《帧契约：账户登录状态》）
-- `UI_INPUT`（定向本策略）：SDK 按 `instance_id` == 裸策略名过滤
-- `SHUTDOWN`（DZ_FRAME_SHUTDOWN，`instance_id` == 裸策略名）：SDK 完成内部清理（取消内部预加载定时器、清定时器帧缓冲与推迟投递队列）后放行，策略用户可据此优雅退出（`REQUEST_SHUTDOWN_ALL` 已移除：全项目无写入/消费端）
+- `UI_INPUT`（定向本策略）：SDK 按 `instance_id` == 策略 ID 过滤
+- `SHUTDOWN`（DZ_FRAME_SHUTDOWN，`instance_id` == 策略 ID）：SDK 完成内部清理（取消内部预加载定时器、清定时器帧缓冲与推迟投递队列）后放行，策略用户可据此优雅退出（`REQUEST_SHUTDOWN_ALL` 已移除：全项目无写入/消费端）
 - 本地合成的 `SCHEDULE`（DZ_FRAME_SCHEDULE）
 
 **拦截（SDK 内部消费，不返回策略用户）**：
@@ -127,6 +130,31 @@ SDK 在 `dz_next_event` 派发 DZ_FRAME_ORDER_REPORT–DZ_FRAME_TRADING_ACCOUNT 
 
 ---
 
+## 策略 I/O 持久化与订阅
+
+**策略 I/O** 是策略控制台中用户输入与策略输出的持久化记录（不是日志）：`UI_INPUT` 每条输入与 `OUTPUT_UI` 每条输出各为一条记录，字段 = 策略 ID、方向（`in`/`out`）、UTC 毫秒时间戳（主进程收到帧的时刻）、完整原文（最大到 SDK 单页上限约 1 MiB，不截断、不设字节上限；非法 UTF-8 字节落库前替换为 U+FFFD）。
+
+**归属与路径**：主进程是策略库 `strategy.db`（`$DZTRADER_HOME/db/strategy.db`）的唯一写者，dzweb 只读查询；master 启动期先于 SHM 与子进程建库/迁移，损坏或版本不符时连同 `-wal`/`-shm` 改名保留后新建、不阻塞启动；dzweb 探测到库缺失/版本不符/损坏时返回降级空态、不重建（契约 rest §2.14）；不与其它库 `ATTACH`。首期表 `strategy_io`（决策与 schema 见 ADR 0090）。
+
+**写入路径**：主进程在 io_context 线程解析 `UI_INPUT`/`OUTPUT_UI` 后只做纯内存入队（不执行 SQLite）；独立后台写线程消费有界队列（容量写死），溢出丢最旧、累计丢弃计数并限频 WARN，绝不阻塞 io_context；批量短事务写入。
+
+**保留与清理**：保留上限在 `dztraderd.json` 的 `strategy_console` 段（`max_rows_per_strategy` 默认 5000、`max_age_days` 默认 30、`max_total_rows` 默认 100000、`cleanup_interval_sec` 默认 3600 最小 60），由主进程校验并持久化（帧 `SET`/`RTN_STRATEGY_CONSOLE_CONFIG` 见契约 process）；后台维护任务按定时器触发（低频维护，不是数据轮询），顺序为按 `ts` 删超龄行 → 每策略超 `max_rows_per_strategy` 删最旧 → 总量超 `max_total_rows` 删最旧，每批短事务、批间让出；`VACUUM` 仅按 freelist 占比条件尝试。
+
+**停机与重启缺口**：主进程优雅停机先做最后一轮事件排空并把剩余 I/O 入队、限时 flush 写队列，再停止写线程/关闭策略库；主进程崩溃到重启期间落在事件通道中的策略 I/O 不会被读取（reader 从当前写位置起步），重启后不可补回——已接受限制，写入 ADR 0090，不做读取位置持久化/重放。
+
+**控制台订阅制**：`OUTPUT_UI` 不再由 dzweb 广播给全部连接；实时输出只推给经 `subscribe_strategy_output` 订阅该策略的控制台连接（同一策略的多个订阅连接都收到），输入回显只发订阅连接，非订阅连接零输出（WS 消息与订阅语义见契约 webui-ws §2.3/§3/§5）。历史经 REST 游标分页读策略库（契约 rest §2.14）；控制台输入仅管理员、仅策略 `Running` 时受理；策略停止/崩溃时输入禁用并说明原因。策略 I/O 不是日志：主进程转发的策略标准输出/错误仍留在主进程日志作为兜底。
+
+---
+
 ## 变更流程
 
 本契约随策略帧实现演进；修改必须执行 general §11.3 变更 checklist。
+
+<!-- pending-symbol: strategy_io (#1010) -->
+<!-- pending-symbol: strategy_console (#1011) -->
+<!-- pending-symbol: max_rows_per_strategy (#1011) -->
+<!-- pending-symbol: max_age_days (#1011) -->
+<!-- pending-symbol: max_total_rows (#1011) -->
+<!-- pending-symbol: cleanup_interval_sec (#1011) -->
+<!-- pending-symbol: subscribe_strategy_output (#1012) -->
+<!-- pending-symbol: strategy_output (#1012) -->
