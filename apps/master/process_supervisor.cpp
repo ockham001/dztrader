@@ -691,13 +691,8 @@ void ProcessSupervisor::update_display_name(std::string_view name,
     }
 }
 
-void ProcessSupervisor::update_entry_config(const std::string& name,
-                                            const std::vector<std::string>& args,
-                                            const std::unordered_map<std::string, std::string>& env,
-                                            const platform::RestartPolicy& restart,
-                                            const std::string& display_name) {
-    // 类型统一: ProcessEntry.restart 与 platform::RestartPolicy 同类型, 直接透传
-    registry_.update_entry(name, args, env, restart, display_name);
+void ProcessSupervisor::update_entry_config(const std::string& name, const nlohmann::json& full) {
+    registry_.update_entry(name, full);
     SPDLOG_INFO("registry entry config updated | name={}", name);
 }
 
@@ -720,7 +715,13 @@ void ProcessSupervisor::send_process_status(const std::string& name,
     // display_name 从 store 读取 (契约 process, store 为配置真相源)
     // 这样所有 send_process_status 调用 (launch_child / on_child_exit / stop_single_child)
     // 都能自动携带 display_name, 无需在每个调用点显式传参
-    status.display_name = shm_mgr_.display_name_of(name);
+    // 策略条目无显示名（恒为空串，契约 process）：registry 条目为 Strategy 时防御置空
+    const ProcessEntry* reg_entry = registry_.find(name);
+    if (reg_entry != nullptr && reg_entry->category == Category::Strategy) {
+        status.display_name.clear();
+    } else {
+        status.display_name = shm_mgr_.display_name_of(name);
+    }
     status.event = event;
     shm_mgr_.write_process_status(status);
 }

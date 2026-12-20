@@ -506,9 +506,26 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     return wrapper.find(`#${id}`)
   }
 
-  /** 模拟 WS process_status 帧到达（与 wsHandlers 一样走 store 的 applyProcessStatus） */
-  function applyStatuses(entries: Array<{ name: string; state: ProcessState }>): void {
+  /**
+   * 模拟 WS process_status 帧到达（与 wsHandlers 一样走 store 的 applyProcessStatus）。
+   * 同步把本次条目合并进 process_config 镜像：策略条目由 `category == "strategy"` 判定
+   * （契约 process ProcessConfig，#1005），其余条目给空配置；process store 在 configs
+   * 初始化后会忽略未注册进程的 status，故必须同时维护 configs。默认把 `stg_demo` 当策略示例。
+   */
+  const DEFAULT_STRATEGY_NAMES = ['stg_demo']
+
+  function applyStatuses(
+    entries: Array<{ name: string; state: ProcessState }>,
+    strategyNames: readonly string[] = DEFAULT_STRATEGY_NAMES,
+  ): void {
     const store = useProcessStore()
+    const configs: Record<string, Record<string, unknown>> = { ...store.configs }
+    for (const entry of entries) {
+      if (configs[entry.name] === undefined) {
+        configs[entry.name] = strategyNames.includes(entry.name) ? { category: 'strategy' } : {}
+      }
+    }
+    store.applyProcessConfig(configs)
     for (const entry of entries) {
       store.applyProcessStatus({ ...entry, pid: entry.state === 'Running' ? 100 : 0 })
     }
@@ -585,10 +602,11 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     }
   })
 
-  it('dztd_* 归入 TD、stg_* 归入 STG（按进程名类别聚合）', async () => {
+  it('dztd_* 归入 TD、策略条目（process_config category == strategy）归入 STG', async () => {
     const wrapper = await mountTopbar()
     applyStatuses([
       { name: 'dztd_ctp', state: 'Running' },
+      // stg_demo 按 helper 默认配置为 { category: 'strategy' }
       { name: 'stg_demo', state: 'Stopped' },
     ])
     await wrapper.vm.$nextTick()
@@ -599,6 +617,40 @@ describe('Topbar 服务状态徽章（#199：聚合 process_status 镜像，永�
     expect(serviceBadge(wrapper, 'resStg').attributes('title')).toContain('stg_demo 已停止')
     // 同帧下 MD 无进程：中性未知
     expectNeutralUnknown(serviceBadge(wrapper, 'resMd'))
+  })
+
+  it('策略以 process_config category 判据：非 stg_ 名前缀的策略计入 STG 徽章', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([{ name: 'alpha', state: 'Running' }], ['alpha'])
+    await wrapper.vm.$nextTick()
+
+    expectLevel(serviceBadge(wrapper, 'resStg'), 'normal')
+    expect(serviceBadge(wrapper, 'resStg').attributes('title')).toContain('alpha 运行中')
+    expectNeutralUnknown(serviceBadge(wrapper, 'resMd'))
+    expectNeutralUnknown(serviceBadge(wrapper, 'resTd'))
+  })
+
+  it('stg_demo 无 category 不计入 STG（不按 stg_ 前缀猜测策略）', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([{ name: 'stg_demo', state: 'Running' }], [])
+    await wrapper.vm.$nextTick()
+
+    expectNeutralUnknown(serviceBadge(wrapper, 'resStg'))
+    expect(serviceBadge(wrapper, 'resStg').attributes('title')).toContain('无对应进程')
+  })
+
+  it('dzmd_* / dztd_* / dzsysmon 不被误判为策略：MD/TD 仍按命名规则聚合', async () => {
+    const wrapper = await mountTopbar()
+    applyStatuses([
+      { name: 'dzmd_ctp', state: 'Running' },
+      { name: 'dztd_ctp', state: 'Running' },
+      { name: 'dzsysmon', state: 'Running' },
+    ])
+    await wrapper.vm.$nextTick()
+
+    expectLevel(serviceBadge(wrapper, 'resMd'), 'normal')
+    expectLevel(serviceBadge(wrapper, 'resTd'), 'normal')
+    expectNeutralUnknown(serviceBadge(wrapper, 'resStg'))
   })
 
   it('多进程聚合取最差等级（danger > warn > normal）：Running + Stopped → danger；Starting + Running → warn', async () => {

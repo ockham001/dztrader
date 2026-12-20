@@ -35,6 +35,7 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace dztrader::master {
@@ -569,6 +570,80 @@ TEST_F(ShmManagerTest, SetSupervisorLoadsInitialProcessConfigMirror) {
     EXPECT_EQ((*entry)["display_name"], "CTP行情");
 }
 
+// 初始镜像策略条目全量字段（契约 process 全量角色），非策略条目不含策略专用字段
+TEST_F(ShmManagerTest, InitialConfigMirrorIncludesStrategyFields) {
+    const auto exe = tmp_dir_ / "strategies" / "alpha.py";
+    const auto work_dir = tmp_dir_ / "strategies" / "alpha";
+    nlohmann::json cfg = {
+        {"log", nlohmann::json::object()},
+        {"master", nlohmann::json::object()},
+        {"shm",
+         {{"meta_file_size", 1 * 1024 * 1024},
+          {"event",
+           {{"page_size_mb", 1},
+            {"preload_points", nlohmann::json::object()},
+            {"check_interval_min", 5},
+            {"check_pages", 1},
+            {"check_bytes", 0}}}}},
+        {"md",
+         {{"dzmd_ctp",
+           {{"args", nlohmann::json::array()},
+            {"env", nlohmann::json::object()},
+            {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}},
+            {"display_name", "CTP行情"}}}}},
+        {"strategy",
+         nlohmann::json::array(
+             {{{"name", "alpha"},
+               {"exe", exe.string()},
+               {"kind", "python"},
+               {"work_dir", work_dir.string()},
+               {"md_source", "dzmd_ctp"},
+               {"enabled", true},
+               {"python", "/usr/bin/python3"},
+               {"config_path", "/opt/alpha/config.json"},
+               {"readme_path", "/opt/alpha/README.md"},
+               {"logs_dir", "/opt/alpha/logs"},
+               {"args", {"--x"}},
+               {"env", {{"K", "V"}}},
+               {"restart", {{"enabled", true}, {"max_attempts", 3}, {"backoff_sec", 1}}}}})}};
+    std::ofstream(cfg_path_) << cfg.dump(2);
+
+    ProcessRegistry registry;
+    registry.load(cfg_path_);
+    ShmManager mgr(make_default_shm_global(), cfg_path_);
+    boost::asio::io_context ioc;
+    OrphanGuard orphan_guard;
+    ProcessSupervisor supervisor(ioc, registry, mgr, orphan_guard);
+    mgr.set_supervisor(&supervisor);
+
+    const auto* st = mgr.process_config_store().find("alpha");
+    ASSERT_NE(st, nullptr);
+    EXPECT_EQ((*st)["category"], "strategy");
+    EXPECT_EQ((*st)["exe"], exe.string());
+    EXPECT_EQ((*st)["kind"], "python");
+    EXPECT_EQ((*st)["work_dir"], work_dir.string());
+    EXPECT_EQ((*st)["md_source"], "dzmd_ctp");
+    EXPECT_EQ((*st)["enabled"], true);
+    EXPECT_EQ((*st)["python"], "/usr/bin/python3");
+    EXPECT_EQ((*st)["config_path"], "/opt/alpha/config.json");
+    EXPECT_EQ((*st)["readme_path"], "/opt/alpha/README.md");
+    EXPECT_EQ((*st)["logs_dir"], "/opt/alpha/logs");
+    EXPECT_EQ((*st)["args"], nlohmann::json::array({"--x"}));
+    EXPECT_EQ((*st)["env"]["K"], "V");
+    EXPECT_EQ((*st)["restart"]["max_attempts"], 3);
+    EXPECT_FALSE(st->contains("display_name"));  // 策略不写 display_name
+    EXPECT_FALSE(st->contains("name"));          // name 是 map key，不是 value 字段
+    EXPECT_EQ(mgr.display_name_of("alpha"), "");
+
+    const auto* md = mgr.process_config_store().find("dzmd_ctp");
+    ASSERT_NE(md, nullptr);
+    EXPECT_EQ((*md)["display_name"], "CTP行情");
+    for (const auto& field : dztrader::platform::strategy_only_fields()) {
+        EXPECT_FALSE(md->contains(field)) << field;  // 非策略条目不输出策略字段
+    }
+    EXPECT_EQ(mgr.display_name_of("dzmd_ctp"), "CTP行情");
+}
+
 // ============================================================================
 // 新协议 (DZ_FRAME_REQUEST_PROCESS_CONTROL-DZ_FRAME_RTN_PROCESS_CONFIG) 帧处理测试:
 // REQUEST_PROCESS_CONTROL / SET_PROCESS_CONFIG / 全量快照
@@ -666,6 +741,30 @@ protected:
     void write_query_full_snapshot(shm::MultiWriter& w) {
         ASSERT_TRUE(w.write_ext_frame(DZ_FRAME_QUERY_FULL_SNAPSHOT, nullptr, 0));
         w.notify_subscribers();
+    }
+    /// 重建 manager 栈（使 store 初始镜像重新从 registry 构建）
+    void rebuild_manager_stack() {
+        supervisor_.reset();
+        shm_mgr_.reset();
+        shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
+        supervisor_ =
+            std::make_unique<ProcessSupervisor>(ioc_, registry_, *shm_mgr_, orphan_guard_);
+        shm_mgr_->set_supervisor(supervisor_.get());
+    }
+    /// 注册带完整策略字段的 alpha 策略并重建 manager 栈（初始镜像含该策略）
+    void register_full_strategy() {
+        ProcessEntry entry;
+        entry.name = "alpha";
+        entry.category = Category::Strategy;
+        entry.exe = tmp_dir_ / "strategies" / "alpha";
+        entry.work_dir = tmp_dir_ / "strategies" / "alpha_work";
+        entry.start_dir = entry.work_dir;
+        entry.kind = "native";
+        entry.md_source = "dzmd_ctp";
+        entry.restart = default_restart_policy(Category::Strategy);
+        entry.restart.enabled = false;
+        registry_.register_strategy(entry);
+        rebuild_manager_stack();
     }
     // 排空 reader 并收集所有帧 (type -> payloads; 空 payload 帧记为空 json)
     // order 非空时按写入顺序追加帧类型 (断言跨类型顺序, map 会丢失顺序)
@@ -825,15 +924,13 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyPersistsToStrategySect
     ProcessEntry entry;
     entry.name = "stg_persist";
     entry.category = Category::Strategy;
+    entry.exe = tmp_dir_ / "strategies" / "stg_persist";
+    entry.work_dir = tmp_dir_ / "strategies";
     entry.md_source = "dzmd_ctp";
     entry.restart = default_restart_policy(Category::Strategy);
     entry.restart.enabled = false;
     registry_.register_strategy(entry);
-    supervisor_.reset();
-    shm_mgr_.reset();
-    shm_mgr_ = std::make_unique<ShmManager>(make_default_shm_global(), cfg_path_);
-    supervisor_ = std::make_unique<ProcessSupervisor>(ioc_, registry_, *shm_mgr_, orphan_guard_);
-    shm_mgr_->set_supervisor(supervisor_.get());
+    rebuild_manager_stack();
 
     auto reader = create_reader("set_stg_cfg_reader");
     auto writer = create_writer("fake_ui");
@@ -858,11 +955,240 @@ TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyPersistsToStrategySect
             found = true;
             EXPECT_EQ(item.value("md_source", ""), "dzmd_ctp");
             EXPECT_EQ(item["args"], nlohmann::json::array({"--x"}));
+            EXPECT_EQ(item.value("category", ""), "strategy");
+            EXPECT_EQ(item.value("exe", ""), (tmp_dir_ / "strategies" / "stg_persist").string());
+            EXPECT_EQ(item.value("kind", ""), "native");  // entry.kind 为空按 exe 扩展名推断
+            EXPECT_EQ(item.value("work_dir", ""), (tmp_dir_ / "strategies").string());
+            EXPECT_EQ(item.value("enabled", true), false);
+            EXPECT_FALSE(item.contains("display_name"));
         }
     }
     EXPECT_TRUE(found) << "strategy entry missing from strategy section";
     // 不得误写 md.stg_persist 段
     EXPECT_FALSE(cfg.contains("md") && cfg["md"].contains("stg_persist"));
+}
+
+// 策略条目 SET_PROCESS_CONFIG：可改字段更新镜像/registry/持久化；状态帧 display_name 为空
+TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyUpdatesRegistryAndStatusDisplayName) {
+    register_full_strategy();
+    const auto* initial = shm_mgr_->process_config_store().find("alpha");
+    ASSERT_NE(initial, nullptr);
+    EXPECT_FALSE(initial->contains("display_name"));
+    EXPECT_EQ(shm_mgr_->display_name_of("alpha"), "");
+
+    auto reader = create_reader("set_stg_fields_reader");
+    auto writer = create_writer("fake_ui");
+    const auto new_work = tmp_dir_ / "new_work";
+    const nlohmann::json patch = {
+        {"args", {"--fast"}},
+        {"env", {{"A", "1"}}},
+        {"restart", {{"enabled", true}, {"max_attempts", 2}, {"backoff_sec", 1}}},
+        {"md_source", "dzmd_other"},
+        {"work_dir", new_work.string()},
+        {"config_path", "/opt/alpha/config.json"},
+        {"readme_path", "/opt/alpha/README.md"},
+        {"logs_dir", "/opt/alpha/logs"},
+    };
+    write_set_process_config_frame(writer, "alpha", patch);
+    for (int i = 0; i < 10; ++i) {
+        shm_mgr_->drain_event_channel();
+    }
+    auto frames = drain_all(reader);
+    auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+    ASSERT_NE(cit, frames.end());
+    const auto& full = cit->second.back()["alpha"];
+    EXPECT_EQ(full["args"], nlohmann::json::array({"--fast"}));
+    EXPECT_EQ(full["env"]["A"], "1");
+    EXPECT_EQ(full["restart"]["max_attempts"], 2);
+    EXPECT_EQ(full["md_source"], "dzmd_other");
+    EXPECT_EQ(full["work_dir"], new_work.string());
+    EXPECT_EQ(full["config_path"], "/opt/alpha/config.json");
+    EXPECT_EQ(full["readme_path"], "/opt/alpha/README.md");
+    EXPECT_EQ(full["logs_dir"], "/opt/alpha/logs");
+    EXPECT_FALSE(full.contains("display_name"));
+    EXPECT_EQ(full["category"], "strategy");
+    EXPECT_EQ(full["exe"], (tmp_dir_ / "strategies" / "alpha").string());
+    EXPECT_EQ(full["kind"], "native");
+    EXPECT_EQ(full["enabled"], false);  // enabled 不经 SET 修改
+
+    const auto* reg = supervisor_->find_registry_entry("alpha");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->args, std::vector<std::string>({"--fast"}));
+    ASSERT_TRUE(reg->env.contains("A"));
+    EXPECT_EQ(reg->env.at("A"), "1");
+    EXPECT_EQ(reg->restart.max_attempts, 2);
+    EXPECT_EQ(reg->md_source, "dzmd_other");
+    EXPECT_EQ(reg->work_dir, new_work);
+    EXPECT_EQ(reg->start_dir, new_work);  // work_dir 同步 start_dir
+    EXPECT_EQ(reg->config_path, "/opt/alpha/config.json");
+    EXPECT_EQ(reg->readme_path, "/opt/alpha/README.md");
+    EXPECT_EQ(reg->logs_dir, "/opt/alpha/logs");
+    EXPECT_EQ(reg->exe, tmp_dir_ / "strategies" / "alpha");  // 身份字段不变
+    EXPECT_EQ(reg->kind, "native");
+    EXPECT_TRUE(reg->display_name.empty());
+    EXPECT_FALSE(reg->enabled);
+    EXPECT_EQ(shm_mgr_->display_name_of("alpha"), "");
+
+    // 持久化到 strategy section, 不写 display_name
+    nlohmann::json cfg;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> cfg;
+    }
+    ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : cfg["strategy"]) {
+        if (item.value("name", "") != "alpha") {
+            continue;
+        }
+        found = true;
+        EXPECT_EQ(item.value("md_source", ""), "dzmd_other");
+        EXPECT_EQ(item.value("work_dir", ""), new_work.string());
+        EXPECT_EQ(item.value("config_path", ""), "/opt/alpha/config.json");
+        EXPECT_EQ(item.value("readme_path", ""), "/opt/alpha/README.md");
+        EXPECT_EQ(item.value("logs_dir", ""), "/opt/alpha/logs");
+        EXPECT_EQ(item["args"], nlohmann::json::array({"--fast"}));
+        EXPECT_FALSE(item.contains("display_name"));
+    }
+    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+
+    // 状态帧（Stop 幂等受理）display_name 为空串/缺省（策略无显示名）
+    write_process_control_frame(writer, platform::ProcessAction::Stop, "alpha");
+    for (int i = 0; i < 10; ++i) {
+        shm_mgr_->drain_event_channel();
+    }
+    auto stop_frames = drain_all(reader);
+    auto sit = stop_frames.find(DZ_FRAME_RTN_PROCESS_STATUS);
+    ASSERT_NE(sit, stop_frames.end());
+    bool saw_alpha = false;
+    for (const auto& st : sit->second) {
+        if (st.value("name", "") != "alpha") {
+            continue;
+        }
+        saw_alpha = true;
+        EXPECT_TRUE(!st.contains("display_name") || st["display_name"] == "") << st.dump();
+    }
+    EXPECT_TRUE(saw_alpha) << "expected RTN_PROCESS_STATUS for alpha";
+}
+
+// 策略可改可选字段 SET 空串清除：镜像/registry/磁盘/重新解析往返均不复活旧值
+TEST_F(ProcessControlFrameTest, SetProcessConfigStrategyClearsOptionalFieldsOnDisk) {
+    ProcessEntry entry;
+    entry.name = "beta";
+    entry.category = Category::Strategy;
+    entry.exe = tmp_dir_ / "strategies" / "beta.py";
+    entry.work_dir = tmp_dir_ / "strategies";
+    entry.start_dir = entry.work_dir;
+    entry.kind = "python";
+    entry.md_source = "dzmd_ctp";
+    entry.python = "/usr/bin/python3";
+    entry.config_path = "config.json";
+    entry.readme_path = "README.md";
+    entry.logs_dir = "logs";
+    entry.restart = default_restart_policy(Category::Strategy);
+    entry.restart.enabled = false;
+    registry_.register_strategy(entry);
+    rebuild_manager_stack();
+    ASSERT_NE(shm_mgr_->process_config_store().find("beta"), nullptr);
+
+    auto reader = create_reader("clear_stg_fields_reader");
+    auto writer = create_writer("fake_ui");
+    const nlohmann::json clear_patch = {
+        {"python", ""}, {"config_path", ""}, {"readme_path", ""}, {"logs_dir", ""}};
+    write_set_process_config_frame(writer, "beta", clear_patch);
+    for (int i = 0; i < 10; ++i) {
+        shm_mgr_->drain_event_channel();
+    }
+
+    const auto* mirror = shm_mgr_->process_config_store().find("beta");
+    ASSERT_NE(mirror, nullptr);
+    for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
+        EXPECT_FALSE(mirror->contains(field)) << field;
+    }
+    const auto* reg = supervisor_->find_registry_entry("beta");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_TRUE(reg->python.empty());
+    EXPECT_TRUE(reg->config_path.empty());
+    EXPECT_TRUE(reg->readme_path.empty());
+    EXPECT_TRUE(reg->logs_dir.empty());
+
+    nlohmann::json cfg;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> cfg;
+    }
+    ASSERT_TRUE(cfg.contains("strategy") && cfg["strategy"].is_array());
+    bool found = false;
+    for (const auto& item : cfg["strategy"]) {
+        if (item.value("name", "") != "beta") {
+            continue;
+        }
+        found = true;
+        for (const char* field : {"python", "config_path", "readme_path", "logs_dir"}) {
+            EXPECT_FALSE(item.contains(field)) << field;
+        }
+    }
+    EXPECT_TRUE(found) << "strategy entry missing from strategy section";
+
+    // 重启/重新解析往返：被清除的可选字段不得复活
+    auto reparsed = parse_master_json(cfg_path_);
+    const auto rebuilt = std::find_if(reparsed.entries.begin(), reparsed.entries.end(),
+                                      [](const ProcessEntry& e) { return e.name == "beta"; });
+    ASSERT_NE(rebuilt, reparsed.entries.end());
+    EXPECT_TRUE(rebuilt->python.empty());
+    EXPECT_TRUE(rebuilt->config_path.empty());
+    EXPECT_TRUE(rebuilt->readme_path.empty());
+    EXPECT_TRUE(rebuilt->logs_dir.empty());
+    drain_all(reader);
+}
+
+// 策略条目 SET_PROCESS_CONFIG：不可改字段逐个拒绝，无副作用（镜像/registry/文件不变）
+TEST_F(ProcessControlFrameTest, SetProcessConfigOnStrategyRejectsImmutableFieldsNoSideEffects) {
+    register_full_strategy();
+    const auto* before = shm_mgr_->process_config_store().find("alpha");
+    ASSERT_NE(before, nullptr);
+    const std::string mirror_before = before->dump();
+    nlohmann::json file_before;
+    {
+        std::ifstream ifs(cfg_path_);
+        ifs >> file_before;
+    }
+    auto reader = create_reader("set_stg_immutable_reader");
+    auto writer = create_writer("fake_ui");
+    const std::vector<std::pair<std::string, nlohmann::json>> patches = {
+        {"name", "beta"},   {"category", "strategy"}, {"exe", "/opt/other"},
+        {"kind", "python"}, {"enabled", true},        {"display_name", "显示名"},
+    };
+    for (const auto& [field, value] : patches) {
+        write_set_process_config_frame(writer, "alpha", nlohmann::json{{field, value}});
+        for (int i = 0; i < 10; ++i) {
+            shm_mgr_->drain_event_channel();
+        }
+        const auto* after = shm_mgr_->process_config_store().find("alpha");
+        ASSERT_NE(after, nullptr);
+        EXPECT_EQ(after->dump(), mirror_before) << field;
+        nlohmann::json file_after;
+        {
+            std::ifstream ifs(cfg_path_);
+            ifs >> file_after;
+        }
+        EXPECT_EQ(file_after.dump(), file_before.dump()) << field;
+        auto frames = drain_all(reader);
+        auto cit = frames.find(DZ_FRAME_RTN_PROCESS_CONFIG);
+        ASSERT_NE(cit, frames.end()) << field;
+        EXPECT_FALSE(cit->second.back()["alpha"].contains("display_name")) << field;
+        auto nit = frames.find(DZ_FRAME_NOTIFY_UI);
+        ASSERT_NE(nit, frames.end()) << field;
+        EXPECT_EQ(nit->second.back()["level"], "error") << field;
+    }
+    const auto* reg = supervisor_->find_registry_entry("alpha");
+    ASSERT_NE(reg, nullptr);
+    EXPECT_EQ(reg->name, "alpha");
+    EXPECT_EQ(reg->kind, "native");
+    EXPECT_EQ(reg->exe, tmp_dir_ / "strategies" / "alpha");
+    EXPECT_EQ(reg->md_source, "dzmd_ctp");
+    EXPECT_FALSE(reg->enabled);
+    EXPECT_TRUE(reg->display_name.empty());
 }
 
 // 内部进程条目 SET_PROCESS_CONFIG: 持久化写 internal section (形制同网关段),
@@ -1185,6 +1511,10 @@ void register_strategy_for_test(ProcessRegistry& registry, const std::string& na
     ProcessEntry e;
     e.name = name;
     e.category = Category::Strategy;
+    e.exe = std::filesystem::path("/opt/strategies") / name;
+    e.kind = "native";
+    e.work_dir = std::filesystem::path("/opt/strategies");
+    e.md_source = "dzmd_ctp";
     e.restart = default_restart_policy(Category::Strategy);
     registry.register_strategy(std::move(e));
 }

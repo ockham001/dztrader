@@ -57,10 +57,11 @@ bool TdAccountCtrl::is_registered_process_name(const std::string& name) const {
         return true;
     }
     // 进程命名空间按**形态**预留（契约 td-config §7 的 `dzmd_*` / `dztd_*` / `stg.*`）：
-    // 网关与策略都可动态注册（master 的 Start 会扫描 App Root 注册新网关），今天的空闲名字
-    // 明天可能就是进程名，而两类 instance_id 共用同一个镜像键空间。
-    return name.starts_with("dztd_") || name.starts_with("dzmd_") || name.starts_with("stg.") ||
-           name.starts_with("stg_");
+    // 网关可动态注册（master 的 Start 会扫描 App Root 注册新网关），今天的空闲名字明天
+    // 可能就是进程名，而两类 instance_id 共用同一个镜像键空间。策略判据是 process_config
+    // 的 `category=="strategy"` 而非前缀（已注册策略名由上方镜像查询命中），故 `stg_` 前缀
+    // 预留已移除；`stg.` 仅作内部通道身份命名空间（`.` 已被字符集禁止）。
+    return name.starts_with("dztd_") || name.starts_with("dzmd_") || name.starts_with("stg.");
 }
 
 drogon::HttpResponsePtr TdAccountCtrl::check_account_id(const std::string& account_id) const {

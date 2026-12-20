@@ -362,8 +362,14 @@ describe('合约/交易所/策略候选（#554 AC）', () => {
   })
 
   it('策略标识可改写任意文本，候选来自运行中策略进程', async () => {
-    useProcessStore().statuses = {
-      ...useProcessStore().statuses,
+    const process = useProcessStore()
+    process.applyProcessConfig({
+      dztd_ctp: {},
+      stg_demo: { category: 'strategy' },
+      stg_stopped: { category: 'strategy' },
+    })
+    process.statuses = {
+      ...process.statuses,
       stg_demo: { name: 'stg_demo', state: 'Running', pid: 200 },
       stg_stopped: { name: 'stg_stopped', state: 'Stopped', pid: 0 },
     }

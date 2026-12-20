@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dztrader::master {
@@ -29,6 +30,20 @@ nlohmann::json make_full_cfg(const std::string& display_name = "") {
         cfg["display_name"] = display_name;
     }
     return cfg;
+}
+
+nlohmann::json make_strategy_cfg(const std::string& exe = "/opt/strategies/alpha",
+                                 const std::string& kind = "native") {
+    return nlohmann::json{
+        {"category", "strategy"},
+        {"exe", exe},
+        {"kind", kind},
+        {"work_dir", "/opt/strategies"},
+        {"md_source", "dzmd_ctp"},
+        {"enabled", false},
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
 }
 
 class ProcessConfigStoreTest : public ::testing::Test {
@@ -361,6 +376,112 @@ TEST_F(ProcessConfigStoreTest, RtnProcessConfigWritesFullMap) {
 TEST_F(ProcessConfigStoreTest, FindReturnsNullForUnknown) {
     store_->load({{"dzmd_ctp", make_full_cfg()}});
     EXPECT_EQ(store_->find("not_exist"), nullptr);
+}
+
+// load 按全量角色校验策略字段：非法策略条目跳过，合法策略条目入镜像
+TEST_F(ProcessConfigStoreTest, LoadSkipsInvalidStrategyConfig) {
+    nlohmann::json invalid_mismatch = make_strategy_cfg();  // native exe + kind native
+    invalid_mismatch["kind"] = "python";                    // kind 与 exe 扩展名不一致
+    nlohmann::json invalid_display = make_strategy_cfg();
+    invalid_display["display_name"] = "策略不得有显示名";
+    nlohmann::json initial = {{"alpha", make_strategy_cfg()},
+                              {"bad_kind", invalid_mismatch},
+                              {"bad_display", invalid_display}};
+    store_->load(initial);
+    ASSERT_NE(store_->find("alpha"), nullptr);
+    EXPECT_EQ((*store_->find("alpha"))["category"], "strategy");
+    EXPECT_EQ(store_->find("bad_kind"), nullptr);
+    EXPECT_EQ(store_->find("bad_display"), nullptr);
+}
+
+// register_process 按全量角色校验策略字段：非法策略全量拒绝且无回调
+TEST_F(ProcessConfigStoreTest, RegisterProcessRejectsInvalidStrategyConfig) {
+    nlohmann::json invalid = make_strategy_cfg();
+    invalid["exe"] = "/opt/strategies/alpha.py";  // kind=native 与 .py 不一致
+    EXPECT_THROW(store_->register_process("alpha", invalid), std::runtime_error);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ(store_->find("alpha"), nullptr);
+
+    nlohmann::json invalid_python = make_strategy_cfg();
+    invalid_python["python"] = "/usr/bin/python3";  // 非 python 策略不得出现 python
+    EXPECT_THROW(store_->register_process("alpha", invalid_python), std::runtime_error);
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_EQ(store_->find("alpha"), nullptr);
+}
+
+// 策略条目 SET_PROCESS_CONFIG：可改字段合并入全量并持久化/应用；可选字段空串清除
+TEST_F(ProcessConfigStoreTest, SetProcessConfigOnStrategyMergesFields) {
+    auto initial = make_strategy_cfg();
+    initial["python"] = "/usr/bin/python3";
+    initial["config_path"] = "/opt/strategies/alpha/config.json";
+    initial["readme_path"] = "/opt/strategies/alpha/README.md";
+    initial["logs_dir"] = "/opt/strategies/alpha/logs";
+    // 用 python 策略合法 fixture 覆盖（exe .py ↔ kind python）
+    initial["exe"] = "/opt/strategies/alpha.py";
+    initial["kind"] = "python";
+    store_->load({{"alpha", initial}});
+    ASSERT_NE(store_->find("alpha"), nullptr);
+
+    const nlohmann::json patch = {
+        {"args", {"--x"}},          {"md_source", "dzmd_other"},
+        {"work_dir", "/opt/other"}, {"python", "/usr/bin/python3.12"},
+        {"config_path", ""},        {"readme_path", ""},
+        {"logs_dir", ""},
+    };
+    EXPECT_NO_THROW(store_->set_process_config("alpha", patch));
+    ASSERT_EQ(persist_calls_.size(), 1u);
+    ASSERT_EQ(apply_calls_.size(), 1u);
+    const auto& full = persist_calls_[0].full;
+    EXPECT_EQ(full["args"], nlohmann::json::array({"--x"}));
+    EXPECT_EQ(full["md_source"], "dzmd_other");
+    EXPECT_EQ(full["work_dir"], "/opt/other");
+    EXPECT_EQ(full["python"], "/usr/bin/python3.12");
+    EXPECT_FALSE(full.contains("config_path"));
+    EXPECT_FALSE(full.contains("readme_path"));
+    EXPECT_FALSE(full.contains("logs_dir"));
+    // 身份字段与 enabled 保持不变
+    EXPECT_EQ(full["category"], "strategy");
+    EXPECT_EQ(full["exe"], "/opt/strategies/alpha.py");
+    EXPECT_EQ(full["kind"], "python");
+    EXPECT_EQ(full["enabled"], false);
+    EXPECT_FALSE(full.contains("display_name"));
+    // 镜像同步
+    EXPECT_EQ((*store_->find("alpha"))["md_source"], "dzmd_other");
+}
+
+// 策略条目 SET_PROCESS_CONFIG：不可改字段逐个拒绝，无副作用（镜像/回调不变）
+TEST_F(ProcessConfigStoreTest, SetProcessConfigOnStrategyRejectsImmutableFields) {
+    const nlohmann::json initial = make_strategy_cfg();
+    store_->load({{"alpha", initial}});
+    const std::vector<std::pair<std::string, nlohmann::json>> patches = {
+        {"name", "other"},  {"category", "strategy"}, {"exe", "/opt/other"},
+        {"kind", "python"}, {"enabled", true},        {"display_name", "显示名"},
+    };
+    for (const auto& [field, value] : patches) {
+        EXPECT_THROW(store_->set_process_config("alpha", nlohmann::json{{field, value}}),
+                     std::runtime_error)
+            << field;
+    }
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ((*store_->find("alpha")).dump(), initial.dump());
+}
+
+// 非策略条目 SET_PROCESS_CONFIG 出现策略专用字段 → 拒绝且无副作用
+TEST_F(ProcessConfigStoreTest, SetProcessConfigNonStrategyRejectsStrategyFields) {
+    const auto initial = make_full_cfg();
+    store_->load({{"dzmd_ctp", initial}});
+    for (const auto& field : dztrader::platform::strategy_only_fields()) {
+        const nlohmann::json value =
+            field == "enabled" ? nlohmann::json(false) : nlohmann::json("x");
+        EXPECT_THROW(store_->set_process_config("dzmd_ctp", nlohmann::json{{field, value}}),
+                     std::runtime_error)
+            << field;
+    }
+    EXPECT_TRUE(persist_calls_.empty());
+    EXPECT_TRUE(apply_calls_.empty());
+    EXPECT_EQ((*store_->find("dzmd_ctp")).dump(), initial.dump());
 }
 
 }  // namespace

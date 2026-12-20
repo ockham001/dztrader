@@ -44,7 +44,8 @@ void ProcessConfigStore::set_process_config(const std::string& target,
         throw std::runtime_error("target not registered | target=" + target);
     }
     // 增量角色校验（契约 process: SET / Start 携带的 config 同规则）
-    if (auto err = validate_process_config_patch(patch)) {
+    // 以当前条目全量配置判策略/非策略字段规则（category=="strategy" 唯一判据）
+    if (auto err = validate_process_config_patch(patch, it->second)) {
         throw std::runtime_error("invalid process config patch | target=" + target +
                                  " error=" + *err);
     }

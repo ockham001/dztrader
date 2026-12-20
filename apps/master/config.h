@@ -41,6 +41,21 @@ struct ProcessEntry {
     /// master 注入 DZTRADER_MD_SOURCE 并据其编排启动依赖 (md ready 后才 spawn)。
     /// 非 Strategy 条目携带 md_source 视为配置错误。
     std::string md_source;
+
+    /// 策略入口类型 (仅 Category::Strategy 有效): "native" / "python"。
+    /// 缺省按 exe 扩展名推断 (.py → python, 其余 → native)。
+    std::string kind;
+    /// 策略工作目录 (仅 Category::Strategy 有效); 缺省为 exe 所在目录。
+    /// 解析后 start_dir 同步为 work_dir (供 ChildProcess 工作目录沿用)。
+    std::filesystem::path work_dir;
+    /// 策略显式 Python 解释器路径 (仅 kind=python 可出现; 空 = 未设置)。
+    std::string python;
+    /// 策略可选显式路径 (空 = 未设置)。
+    std::string config_path;
+    std::string readme_path;
+    std::string logs_dir;
+    /// 策略期望运行态 (仅 Category::Strategy 有效; 缺省 false)。
+    bool enabled = false;
 };
 
 /// [master] 段配置 (单进程停止超时 + 旧页清理策略; 日志相关字段迁移到 LogConfig)。
@@ -122,7 +137,8 @@ void write_webui_section(const std::filesystem::path& config_path,
                          const std::string& display_name = "");
 
 /// 向 dztraderd.json 写入/更新单个 strategy 条目（strategy section 为数组,
-/// 按 name 匹配替换; 不存在则追加）。保留 exe/md_source/start_dir 字段。
+/// 按 name 匹配替换; 不存在则追加）。旧条目未提供的字段保留、新字段覆盖;
+/// 策略条目不写 display_name（合并结果与新增条目均清除该字段）。
 /// 由 ProcessConfigStore 策略条目的 persist 回调调用, 保证编辑 args/env 时
 /// 不把该条目或 md_source 写丢 (此前误写 md.<name> 段, BUG 修复)。
 void write_strategy_section(const std::filesystem::path& config_path,
