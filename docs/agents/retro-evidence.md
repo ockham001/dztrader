@@ -21,10 +21,11 @@
 
 ```bash
 BASE="$HOME/.dsh/sessions/--$(pwd -P | sed 's#^/##; s#/#-#g')--"
-# 等价于 ~/.dsh/sessions/--home-ockham-projects-dztrader--
+# 以 pwd -P 推导为准（主工作区示例：cwd=/data/projects/dztrader → ~/.dsh/sessions/--data-projects-dztrader--）
 ls "$BASE"        # 每个目录一个会话（含主会话与子代理会话）
 ```
 
+- **按 `pwd -P` 现场推导，不要手抄绝对路径**：仓库目录换过 cwd，旧 cwd 的会话目录（如 `--home-ockham-projects-dztrader--`）可能仍在磁盘上、与新目录并存；按旧绝对路径手抄不会报错，只会静默读到旧会话、漏掉当前目录的新会话。
 - 同一 cwd 的会话共享一个父目录，**目录名两种形态并存且前缀就是判据**（下表是 2026-11-01 的**时点快照**，数字会随会话增长而漂移——判据是「有无 `parentSession`」，不是数量）：
 
   | 目录名 | 数量 | `session` 首事件是否有 `parentSession` | 含义 |
