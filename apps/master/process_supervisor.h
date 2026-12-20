@@ -20,6 +20,7 @@
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <nlohmann/json.hpp>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -101,13 +102,9 @@ public:
     /// 内部调用 ProcessRegistry::update_display_name。未找到条目时无操作。
     void update_display_name(std::string_view name, const std::string& display_name);
 
-    /// 更新 registry 条目的运行配置（store apply 回调用；未找到无操作）。
-    /// restart 直接以 platform::RestartPolicy 存储（ProcessEntry.restart 同类型）。
-    void update_entry_config(const std::string& name,
-                             const std::vector<std::string>& args,
-                             const std::unordered_map<std::string, std::string>& env,
-                             const platform::RestartPolicy& restart,
-                             const std::string& display_name);
+    /// 以全量配置更新 registry 条目（store apply 回调用；未找到无操作）。
+    /// 字段更新规则集中实现在 ProcessRegistry::update_entry（策略/非策略分流）。
+    void update_entry_config(const std::string& name, const nlohmann::json& full);
 
     /// 移除 registry 条目（store remove 回调用）
     void unregister_entry(const std::string& name);

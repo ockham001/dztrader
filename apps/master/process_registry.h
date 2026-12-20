@@ -11,6 +11,8 @@
 
 #include "config.h"
 
+#include <nlohmann/json.hpp>
+
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -39,13 +41,12 @@ public:
     /// 未找到条目时无操作。返回是否实际更新。
     bool update_display_name(std::string_view name, const std::string& display_name);
 
-    /// 运行时更新条目的运行配置 (store apply 回调用; 未找到无操作)。
-    /// 更新 args/env/restart/display_name, 保留 name/category/exe/start_dir。
-    void update_entry(std::string_view name,
-                      const std::vector<std::string>& args,
-                      const std::unordered_map<std::string, std::string>& env,
-                      const platform::RestartPolicy& restart,
-                      const std::string& display_name);
+    /// 运行时以全量配置更新条目 (store apply 回调用; 未找到无操作)。
+    /// 非策略条目: 更新 args/env/restart/display_name；
+    /// 策略条目 (category=="strategy"): 更新 args/env/restart/md_source/work_dir
+    /// (并同步 start_dir)/python/config_path/readme_path/logs_dir/enabled,
+    /// 保持 display_name 为空, 不改 name/category/exe/kind。
+    void update_entry(std::string_view name, const nlohmann::json& full);
 
     /// 运行时动态注册（迭代 2）。
     void register_strategy(ProcessEntry entry);

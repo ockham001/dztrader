@@ -377,13 +377,46 @@ TEST_F(TdAccountControllerTest, CreateRejectsAccountIdEqualToProcessName) {
 }
 
 TEST_F(TdAccountControllerTest, CreateRejectsAccountIdInReservedProcessNamespace) {
-    // 契约 td-config §7 的进程名形态（`dzmd_*` / `dztd_*` / `stg.*`）：网关与策略都能动态
-    // 注册，未注册的空闲名字同样要预留（两类 instance_id 共用一个镜像键空间）。
+    // 契约 td-config §7 的进程名形态（`dzmd_*` / `dztd_*` / `stg.*`）：网关可动态注册，
+    // 未注册的空闲名字同样要预留（两类 instance_id 共用一个镜像键空间）。
+    // `stg_` 前缀预留已移除（#1005）：策略判据是 process_config 的 category=="strategy"，
+    // 已注册策略名由镜像命中，不再按名字前缀判定。
     prime_gateway("dztd_ctp");
-    for (const char* reserved : {"dztd_xtp", "dzmd_future", "stg.demo", "stg_demo"}) {
+    for (const char* reserved : {"dztd_xtp", "dzmd_future", "stg.demo"}) {
         auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", reserved)));
         expect_error(resp, drogon::k400BadRequest, "invalid_account_id");
     }
+}
+
+TEST_F(TdAccountControllerTest, CreateRejectsAccountIdEqualToRegisteredStrategyName) {
+    // #1005：策略判据 = process_config 条目的 category=="strategy"，名字不必带 stg_ 前缀；
+    // 已注册策略名（如 alpha）仍与账户级 instance_id 共用镜像键空间，必须拒绝。
+    prime_gateway("dztd_ctp");
+    primed_gateways_["alpha"] =
+        nlohmann::json{{"category", "strategy"},
+                       {"exe", "/opt/strategies/alpha"},
+                       {"kind", "native"},
+                       {"work_dir", "/opt/strategies"},
+                       {"md_source", "dzmd_ctp"},
+                       {"enabled", false},
+                       {"args", nlohmann::json::array()},
+                       {"env", nlohmann::json::object()},
+                       {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
+    process_mirror_->update_process_configs(primed_gateways_);
+    auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", "alpha")));
+    expect_error(resp, drogon::k400BadRequest, "invalid_account_id");
+}
+
+TEST_F(TdAccountControllerTest, CreateAcceptsUnregisteredStgDemoWithoutPrefixRejection) {
+    // #1005：未注册的 `stg_demo` 不再因前缀被拒（`stg_` 前缀预留已移除）→ 真实 create 200。
+    ReadyShmFixture shm;
+    prime_gateway("dztd_ctp");
+    use_ready_shm(shm);
+    auto resp = invoke(&TdAccountCtrl::create, admin_req(add_body("dztd_ctp", "stg_demo")));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto cap = shm.capture_inst_frame(DZ_FRAME_TD_REQ_MODIFY_CONFIG, "dztd_ctp");
+    ASSERT_TRUE(cap.found);
+    EXPECT_EQ(cap.payload.at("params").at("account_id").get<std::string>(), "stg_demo");
 }
 
 TEST_F(TdAccountControllerTest, CreateRejectsAccountNameTooLongOrWithControlChar) {

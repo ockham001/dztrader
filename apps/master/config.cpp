@@ -53,6 +53,17 @@ std::filesystem::path resolve_exe(const std::string& exe_str) {
     return exe_path;
 }
 
+/// 非策略条目（md/td/internal/webui）不得出现任何策略专用字段（契约 process）。
+/// 抛 std::runtime_error，消息格式与非策略拒绝风格一致（| entry=<name>）。
+void reject_strategy_fields(const nlohmann::json& val, const std::string& entry_label) {
+    for (const auto& field : platform::strategy_only_fields()) {
+        if (val.contains(field)) {
+            throw std::runtime_error(std::format("{} is only valid for strategy entries | entry={}",
+                                                 field, entry_label));
+        }
+    }
+}
+
 /// md/td 网关段与 internal 段同形制, 共用段名路由 (三者都是"网关形制"条目)。
 /// Strategy/WebUI 正常路径各有独立写入函数, 不走本函数。
 std::string gateway_section_name(Category category) {
@@ -77,11 +88,8 @@ ProcessEntry parse_gateway_entry(const std::string& name, Category cat, const nl
     ProcessEntry entry;
     entry.name = name;
     entry.category = cat;
-    // 契约 4.1 规则 6: 非 Strategy 条目出现 md_source 视为配置错误
-    if (val.contains("md_source")) {
-        throw std::runtime_error(
-            std::format("md_source is only valid for strategy entries | entry={}", name));
-    }
+    // 契约 process: 非 Strategy 条目出现任一策略专用字段视为配置错误
+    reject_strategy_fields(val, name);
     // exe 和 start_dir 留空, 由 launch_child 调 find_exe_by_stem 实时扫描填充 (契约 process)
     entry.args = parse_args(val);
     entry.env = parse_env(val);
@@ -110,6 +118,105 @@ std::string parse_strategy_md_source(const nlohmann::json& val) {
         }
     }
     return md_source;
+}
+
+/// 解析 strategy section 单个条目（v1 新 schema，契约 process）。
+ProcessEntry parse_strategy_entry(const nlohmann::json& val) {
+    ProcessEntry entry;
+    entry.name = val.at("name").get<std::string>();
+    entry.category = Category::Strategy;
+    entry.exe = resolve_exe(val.at("exe").get<std::string>());
+    if (val.contains("category")) {
+        if (!val["category"].is_string() || val["category"].get<std::string>() != "strategy") {
+            throw std::runtime_error(
+                std::format("strategy category must be \"strategy\" | strategy={}", entry.name));
+        }
+    }
+    if (val.contains("display_name")) {
+        throw std::runtime_error(std::format(
+            "display_name is not allowed for strategy entries | strategy={}", entry.name));
+    }
+    if (val.contains("kind")) {
+        if (!val["kind"].is_string()) {
+            throw std::runtime_error(
+                std::format("strategy kind must be a string | strategy={}", entry.name));
+        }
+        const std::string kind = val["kind"].get<std::string>();
+        if (kind != "native" && kind != "python") {
+            throw std::runtime_error(
+                std::format("invalid strategy kind | strategy={}", entry.name));
+        }
+        if (!platform::strategy_kind_matches_exe(entry.exe.string(), kind)) {
+            throw std::runtime_error(std::format(
+                "strategy kind does not match exe extension | strategy={}", entry.name));
+        }
+        entry.kind = kind;
+    } else {
+        entry.kind = platform::infer_strategy_kind(entry.exe.string());
+    }
+    std::filesystem::path work_dir;
+    if (val.contains("work_dir")) {
+        if (!val["work_dir"].is_string() || val["work_dir"].get<std::string>().empty()) {
+            throw std::runtime_error(std::format(
+                "strategy work_dir must be a non-empty string | strategy={}", entry.name));
+        }
+        work_dir = std::filesystem::path(val["work_dir"].get<std::string>());
+    } else if (val.contains("start_dir") && !val["start_dir"].get<std::string>().empty()) {
+        // 兼容旧字段: work_dir 缺省且旧 start_dir 非空时沿用 start_dir
+        work_dir = std::filesystem::path(val["start_dir"].get<std::string>());
+    } else {
+        work_dir = entry.exe.parent_path();
+    }
+    entry.work_dir = work_dir;
+    entry.start_dir = work_dir;
+    entry.args = parse_args(val);
+    entry.env = parse_env(val);
+    entry.restart = parse_restart(val, Category::Strategy);
+    entry.md_source = parse_strategy_md_source(val);
+    if (val.contains("enabled")) {
+        if (!val["enabled"].is_boolean()) {
+            throw std::runtime_error(
+                std::format("strategy enabled must be a boolean | strategy={}", entry.name));
+        }
+        entry.enabled = val["enabled"].get<bool>();
+    }
+    if (val.contains("python")) {
+        if (!val["python"].is_string()) {
+            throw std::runtime_error(
+                std::format("strategy python must be a string | strategy={}", entry.name));
+        }
+        const std::string python = val["python"].get<std::string>();
+        if (python.empty()) {
+            throw std::runtime_error(
+                std::format("strategy python must not be empty | strategy={}", entry.name));
+        }
+        if (entry.kind != "python") {
+            throw std::runtime_error(std::format(
+                "python is only valid for python strategy entries | strategy={}", entry.name));
+        }
+        entry.python = python;
+    }
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        if (!val.contains(field)) {
+            continue;
+        }
+        if (!val[field].is_string()) {
+            throw std::runtime_error(
+                std::format("strategy {} must be a string | strategy={}", field, entry.name));
+        }
+        const std::string value = val[field].get<std::string>();
+        if (value.empty()) {
+            continue;  // 空串视作缺省不存
+        }
+        if (std::string(field) == "config_path") {
+            entry.config_path = value;
+        } else if (std::string(field) == "readme_path") {
+            entry.readme_path = value;
+        } else {
+            entry.logs_dir = value;
+        }
+    }
+    return entry;
 }
 
 }  // namespace
@@ -207,10 +314,8 @@ Config parse_master_json(const std::filesystem::path& config_path) {
 
     // webui section (单例,与 master 同级)
     if (data.contains("webui") && data["webui"].is_object()) {
-        // 契约 4.1 规则 6: 非 Strategy 条目出现 md_source 视为配置错误
-        if (data["webui"].contains("md_source")) {
-            throw std::runtime_error("md_source is only valid for strategy entries | entry=webui");
-        }
+        // 契约 process: 非 Strategy 条目出现任一策略专用字段视为配置错误
+        reject_strategy_fields(data["webui"], "webui");
         ProcessEntry entry;
         entry.name = "dzweb";
         entry.category = Category::WebUI;
@@ -224,20 +329,7 @@ Config parse_master_json(const std::filesystem::path& config_path) {
     // strategy section (数组)
     if (data.contains("strategy") && data["strategy"].is_array()) {
         for (const auto& val : data["strategy"]) {
-            ProcessEntry entry;
-            entry.name = val.at("name").get<std::string>();
-            entry.category = Category::Strategy;
-            entry.exe = resolve_exe(val.at("exe").get<std::string>());
-            entry.args = parse_args(val);
-            entry.env = parse_env(val);
-            if (val.contains("start_dir") && !val["start_dir"].get<std::string>().empty()) {
-                entry.start_dir = val["start_dir"].get<std::filesystem::path>();
-            } else {
-                entry.start_dir = entry.exe.parent_path();
-            }
-            entry.restart = parse_restart(val, Category::Strategy);
-            entry.md_source = parse_strategy_md_source(val);
-            cfg.entries.push_back(std::move(entry));
+            cfg.entries.push_back(parse_strategy_entry(val));
         }
     }
 
@@ -376,13 +468,17 @@ void write_strategy_section(const std::filesystem::path& config_path,
             for (auto it = strategy_entry.begin(); it != strategy_entry.end(); ++it) {
                 merged[it.key()] = it.value();
             }
+            // 策略条目永不写 display_name（策略只有策略 ID，契约 process）
+            merged.erase("display_name");
             item = std::move(merged);
             replaced = true;
             break;
         }
     }
     if (!replaced) {
-        strategy_arr.push_back(strategy_entry);
+        nlohmann::json entry = strategy_entry;
+        entry.erase("display_name");
+        strategy_arr.push_back(std::move(entry));
     }
 
     dztrader::core::save_json_section<nlohmann::json>(config_path, "strategy", strategy_arr);

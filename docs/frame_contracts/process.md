@@ -460,9 +460,6 @@
 - 接收方必须在收到后发起退出流程；master 在 `Stopping` 等待超时后强制终止（见 RTN_PROCESS_STATUS 约束）
 
 <!-- #1004 计划符号（契约先行；符号落实现后删除对应标记） -->
-<!-- pending-symbol: work_dir (#1005) -->
-<!-- pending-symbol: readme_path (#1005) -->
-<!-- pending-symbol: logs_dir (#1005) -->
 <!-- pending-symbol: invalid_strategy_id (#1006) -->
 <!-- pending-symbol: strategy_exists (#1006) -->
 <!-- pending-symbol: invalid_strategy_entry (#1006) -->

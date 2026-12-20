@@ -42,7 +42,7 @@ public:
     void load(const nlohmann::json& initial_map);
 
     /// 接收处理 SET_PROCESS_CONFIG 的 config patch（增量角色）。
-    /// 流程：target 存在性检查 → validate_process_config_patch
+    /// 流程：target 存在性检查 → validate_process_config_patch(patch, 当前全量配置)
     ///       → apply_process_config_patch（副本）→ persist_fn → apply_fn → 更新镜像。
     /// 失败：target 未注册（契约 process）或校验失败或回调失败 → 抛 std::runtime_error，
     ///       内部镜像不变（强保证）。

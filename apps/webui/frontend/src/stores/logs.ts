@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { logsApi } from '@/api/logs'
 import { useSystemStore } from '@/stores/system'
+import { useProcessStore } from '@/stores/process'
 import { processCategory } from '@/composables/processNaming'
 import { usePending } from '@/composables/usePending'
 import type {
@@ -42,6 +43,9 @@ export const useLogsStore = defineStore('logs', () => {
   // 注意 system.init() 与 WS 快照存在竞态（contract：/api/system/info 未返回时快照先到），
   // 见下方 watch —— 进程名就绪后重算既有列表的 type。
   const system = useSystemStore()
+  // 进程配置镜像（process_config）：策略条目以 `category == "strategy"` 为唯一判据（契约
+  // process ProcessConfig，#1005），deriveType 据此推导「策略」；到达/变化时重算既有列表。
+  const processStore = useProcessStore()
 
   // === Tab state ===
   const browserTab = ref<'viewer' | 'analysis'>('viewer')
@@ -270,13 +274,14 @@ export const useLogsStore = defineStore('logs', () => {
     await Promise.all([loadStats(), loadAggregate(), loadTimeline()])
   }
 
-  /// 按进程名推导类型（与后端旧 GET /api/logs/processes 的 type 逻辑一致）：
+  /// 按进程名与 process_config 推导类型（与后端旧 GET /api/logs/processes 的 type 逻辑一致）：
   /// 类别判定唯一实现见 composables/processNaming.ts（顶栏服务徽章聚合 #199 共用同一规则）。
+  /// 策略条目以 process_config 的 `category == "strategy"` 为唯一判据（#1005），不按前缀判定。
   /// WebUI 进程名可重命名部署、无法按名字模式判定，故用 system.isSelf 单独识别
   /// （快照与 /api/system/info 的竞态修复见下方 watch）。
   function deriveType(name: string): string {
     if (system.isSelf(name)) return 'WebUI'
-    switch (processCategory(name)) {
+    switch (processCategory(name, processStore.configs[name])) {
       case 'master': return '主进程'
       case 'md': return '行情源'
       case 'td': return '交易'
@@ -324,6 +329,15 @@ export const useLogsStore = defineStore('logs', () => {
   /// 而后续增量只更新 level 不重算 type（要刷新/重连才恢复）。
   /// 进程名就绪（或变化）时对既有列表重跑 deriveType；推导是幂等的，重复执行无副作用。
   watch(() => system.processName, () => {
+    if (processes.value.length === 0) return
+    processes.value = processes.value.map(p => ({ ...p, type: deriveType(p.name) }))
+  })
+
+  /// 竞态修复：process_config 全量镜像与 WS 日志快照并行——快照先到时策略条目的 category
+  /// 尚未到达，策略行会落到「未知」，而后续增量只更新 level 不重算 type（要刷新/重连才恢复）。
+  /// process_config 到达/变化（applyProcessConfig 整体替换 configs）时对既有列表重跑
+  /// deriveType；推导是幂等的，重复执行无副作用。
+  watch(() => processStore.configs, () => {
     if (processes.value.length === 0) return
     processes.value = processes.value.map(p => ({ ...p, type: deriveType(p.name) }))
   })

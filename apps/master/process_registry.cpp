@@ -10,6 +10,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <unordered_set>
 
 namespace dztrader::master {
@@ -91,17 +92,28 @@ bool ProcessRegistry::update_display_name(std::string_view name, const std::stri
     return false;
 }
 
-void ProcessRegistry::update_entry(std::string_view name,
-                                   const std::vector<std::string>& args,
-                                   const std::unordered_map<std::string, std::string>& env,
-                                   const platform::RestartPolicy& restart,
-                                   const std::string& display_name) {
+void ProcessRegistry::update_entry(std::string_view name, const nlohmann::json& full) {
     for (auto& e : entries_) {
         if (e.name == name) {
-            e.args = args;
-            e.env = env;
-            e.restart = restart;
-            e.display_name = display_name;
+            e.args = full.at("args").get<std::vector<std::string>>();
+            e.env.clear();
+            for (auto it = full.at("env").begin(); it != full.at("env").end(); ++it) {
+                e.env[it.key()] = it.value().get<std::string>();
+            }
+            e.restart = full.at("restart").get<platform::RestartPolicy>();
+            if (platform::is_strategy_process_config(full)) {
+                e.md_source = full.value("md_source", std::string());
+                e.work_dir = std::filesystem::path(full.value("work_dir", std::string()));
+                e.start_dir = e.work_dir;
+                e.python = full.value("python", std::string());
+                e.config_path = full.value("config_path", std::string());
+                e.readme_path = full.value("readme_path", std::string());
+                e.logs_dir = full.value("logs_dir", std::string());
+                e.enabled = full.value("enabled", false);
+                e.display_name.clear();
+            } else {
+                e.display_name = full.value("display_name", std::string());
+            }
             return;
         }
     }

@@ -348,17 +348,20 @@ export interface TicketProcessStatusLike {
 /**
  * 运行中策略候选（#554 AC：策略标识输入框提供运行中策略作为候选）。
  *
- * 来源是进程状态镜像：策略进程启动时以**裸策略名**注册（`processNaming` 的 `stg_*` 类别，
- * 与 `dz_strategy_id` = 策略 exe stem 同源），因此进程名就是可填进策略标识的名字。
+ * 来源是进程状态镜像与 process_config 镜像：策略条目以 process_config 的
+ * `category == "strategy"` 为唯一判据（契约 process ProcessConfig，#1005；策略 ID = 进程条目
+ * name），不按进程名前缀判定（`stg.<name>` 只是内部通道身份），因此进程名就是可填进策略
+ * 标识的名字。
  * 只取 `Running`：未运行/崩溃的进程名填进去只会让一笔真实委托「归属」给一个不存在的策略。
  */
 export function orderTicketStrategyCandidates(
   statuses: Readonly<Record<string, TicketProcessStatusLike>>,
+  configs: Readonly<Record<string, unknown>>,
 ): string[] {
   const names: string[] = []
   for (const status of Object.values(statuses)) {
     if (status.state !== 'Running') continue
-    if (processCategory(status.name) !== 'strategy') continue
+    if (processCategory(status.name, configs[status.name]) !== 'strategy') continue
     names.push(status.name)
   }
   return names.sort()

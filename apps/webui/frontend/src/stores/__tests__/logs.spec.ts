@@ -3,6 +3,7 @@ import { nextTick } from 'vue'
 import { setActivePinia, createPinia } from 'pinia'
 import { useLogsStore, logPending } from '../logs'
 import { useSystemStore } from '@/stores/system'
+import { useProcessStore } from '@/stores/process'
 import { useToastStore } from '@/stores/toast'
 import * as logsApi from '@/api/logs'
 import type { LogFile, LogStats, LogAggregate, TimelineBucket } from '@/types/api'
@@ -237,6 +238,15 @@ describe('useLogsStore', () => {
     it('覆盖全部进程类别：主进程 / 行情源 / 交易 / 系统监控 / WebUI / 策略', () => {
       const system = useSystemStore()
       system.processName = 'dzweb'
+      useProcessStore().applyProcessConfig({
+        dztraderd: {},
+        dzmd_ctp: {},
+        dzmd_ctp_2: {},
+        dztd_ctp: {},
+        dzsysmon: {},
+        dzweb: {},
+        stg_demo: { category: 'strategy' },
+      })
       const store = useLogsStore()
       store.applySnapshot({
         dztraderd: { log_config: { level: 'info' } },
@@ -286,6 +296,54 @@ describe('useLogsStore', () => {
       // 增量推送只更新 level，不得把类型改坏
       store.applyLogConfig('dzweb', { level: 'debug' })
       expect(store.processes[0]).toEqual({ name: 'dzweb', type: 'WebUI', level: 'debug' })
+    })
+
+    it('日志页策略推导以 process_config category 为判据：非 stg_ 策略 ID 也识别为「策略」', () => {
+      useProcessStore().applyProcessConfig({ alpha: { category: 'strategy' } })
+      const store = useLogsStore()
+      store.applySnapshot({ alpha: { log_config: { level: 'info' } } })
+      expect(store.processes[0]).toEqual({ name: 'alpha', type: '策略', level: 'info' })
+    })
+
+    it('stg_demo 无 category（或仅非策略 config）在日志页为「未知」', () => {
+      useProcessStore().applyProcessConfig({ stg_demo: { display_name: 'demo' } })
+      const store = useLogsStore()
+      store.applySnapshot({ stg_demo: { log_config: { level: 'info' } } })
+      expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '未知', level: 'info' })
+    })
+
+    it('竞态：日志快照先到（process_config 未到）→ process_config 到达后重算为「策略」', async () => {
+      useProcessStore().applyProcessConfig({})
+      const store = useLogsStore()
+      store.applySnapshot({ stg_demo: { log_config: { level: 'info' } } })
+      expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '未知', level: 'info' })
+
+      // process_config 晚于日志快照到达：既有列表重算 type，无需刷新/重连
+      useProcessStore().applyProcessConfig({ stg_demo: { category: 'strategy' } })
+      await nextTick()
+      expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '策略', level: 'info' })
+      // 增量推送只更新 level，不得把类型改坏
+      store.applyLogConfig('stg_demo', { level: 'debug' })
+      expect(store.processes[0]).toEqual({ name: 'stg_demo', type: '策略', level: 'debug' })
+    })
+
+    it('非策略条目（dzmd_ctp / dztd_ctp / dzsysmon）仍按命名归类且不被误判为策略', () => {
+      useProcessStore().applyProcessConfig({
+        dzmd_ctp: { display_name: 'CTP 行情' },
+        dztd_ctp: {},
+        dzsysmon: {},
+      })
+      const store = useLogsStore()
+      store.applySnapshot({
+        dzmd_ctp: { log_config: { level: 'info' } },
+        dztd_ctp: { log_config: { level: 'info' } },
+        dzsysmon: { log_config: { level: 'info' } },
+      })
+      expect(store.processes.map(p => [p.name, p.type])).toEqual([
+        ['dzmd_ctp', '行情源'],
+        ['dztd_ctp', '交易'],
+        ['dzsysmon', '系统监控'],
+      ])
     })
   })
 

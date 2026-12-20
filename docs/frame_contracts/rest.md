@@ -1801,9 +1801,6 @@ REST 是**请求入口与大数据查询**；状态推送一律走 WS（契约 w
 
 **契约先行标注**（待实现符号；实现落地后移除对应标注）：
 
-<!-- pending-symbol: work_dir (#1005) -->
-<!-- pending-symbol: readme_path (#1005) -->
-<!-- pending-symbol: logs_dir (#1005) -->
 <!-- pending-symbol: strategy_not_found (#1006) -->
 <!-- pending-symbol: invalid_strategy_id (#1006) -->
 <!-- pending-symbol: strategy_exists (#1006) -->

@@ -390,20 +390,47 @@ describe('orderTicketInstrumentCandidates / orderTicketExchangeFor（候选与�
 })
 
 describe('orderTicketStrategyCandidates（运行中策略候选）', () => {
-  it('只取「运行中 + 策略类进程」，按名字排序', () => {
-    const candidates = orderTicketStrategyCandidates({
-      stg_demo: { name: 'stg_demo', state: 'Running' },
-      stg_alpha: { name: 'stg_alpha', state: 'Running' },
-      stg_stopped: { name: 'stg_stopped', state: 'Stopped' },
-      dztraderd: { name: 'dztraderd', state: 'Running' },
-      dztd_ctp: { name: 'dztd_ctp', state: 'Running' },
-      dzmd_ctp: { name: 'dzmd_ctp', state: 'Running' },
-    })
-    expect(candidates).toEqual(['stg_alpha', 'stg_demo'])
+  it('只取「运行中 + process_config category == strategy」条目，按名字排序', () => {
+    const candidates = orderTicketStrategyCandidates(
+      {
+        stg_demo: { name: 'stg_demo', state: 'Running' },
+        stg_alpha: { name: 'stg_alpha', state: 'Running' },
+        stg_stopped: { name: 'stg_stopped', state: 'Stopped' },
+        alpha: { name: 'alpha', state: 'Running' },
+        dztraderd: { name: 'dztraderd', state: 'Running' },
+        dztd_ctp: { name: 'dztd_ctp', state: 'Running' },
+        dzmd_ctp: { name: 'dzmd_ctp', state: 'Running' },
+      },
+      {
+        stg_demo: { category: 'strategy' },
+        stg_alpha: { category: 'strategy' },
+        stg_stopped: { category: 'strategy' },
+        alpha: { category: 'strategy' },
+        dztraderd: {},
+        dztd_ctp: { display_name: 'CTP 交易接口' },
+        dzmd_ctp: {},
+      },
+    )
+    expect(candidates).toEqual(['alpha', 'stg_alpha', 'stg_demo'])
+  })
+
+  it('缺少 config / category 的运行中进程不入选（不按进程名前缀猜策略）', () => {
+    const candidates = orderTicketStrategyCandidates(
+      {
+        stg_demo: { name: 'stg_demo', state: 'Running' },
+        stg_noconfig: { name: 'stg_noconfig', state: 'Running' },
+        other: { name: 'other', state: 'Running' },
+      },
+      {
+        stg_demo: { display_name: 'demo' },
+        other: { category: 'other' },
+      },
+    )
+    expect(candidates).toEqual([])
   })
 
   it('没有运行中策略 → 空数组（下拉不列任何候选）', () => {
-    expect(orderTicketStrategyCandidates({})).toEqual([])
+    expect(orderTicketStrategyCandidates({}, {})).toEqual([])
   })
 })
 

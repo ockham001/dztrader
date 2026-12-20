@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dztrader::test {
@@ -471,6 +472,346 @@ TEST(ProcessTest, ApplyPatchEmptyAndUnknownFields) {
               current);  // 空 {} 无操作
     auto m = apply_process_config_patch(current, nlohmann::json{{"unknown_field", 42}});
     EXPECT_FALSE(m.contains("unknown_field"));  // 未知字段忽略
+}
+
+// --- 策略条目字段（#1005，契约 process ProcessConfig / 参数可改性）---
+
+namespace {
+
+nlohmann::json make_strategy_full_config() {
+    return nlohmann::json{
+        {"category", "strategy"},
+        {"exe", "/opt/strategies/alpha"},
+        {"kind", "native"},
+        {"work_dir", "/opt/strategies"},
+        {"md_source", "dzmd_ctp"},
+        {"enabled", false},
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", false}, {"max_attempts", 0}, {"backoff_sec", 5}}}};
+}
+
+nlohmann::json make_python_strategy_full_config() {
+    auto cfg = make_strategy_full_config();
+    cfg["exe"] = "/opt/strategies/alpha.py";
+    cfg["kind"] = "python";
+    return cfg;
+}
+
+}  // namespace
+
+TEST(ProcessTest, ProcessConfigStrategyFieldsSerializeAndRoundTrip) {
+    ProcessConfig c;
+    c.args = {"--x"};
+    c.env = {{"K", "V"}};
+    c.restart = {.enabled = false, .max_attempts = 0, .backoff_sec = 5};
+    c.category = "strategy";
+    c.exe = "/opt/strategies/alpha.py";
+    c.kind = "python";
+    c.work_dir = "/opt/strategies";
+    c.md_source = "dzmd_ctp";
+    c.enabled = false;
+    c.python = "/usr/bin/python3";
+    c.config_path = "/opt/strategies/alpha/config.json";
+    c.readme_path = "/opt/strategies/alpha/README.md";
+    c.logs_dir = "/opt/strategies/alpha/logs";
+    const nlohmann::json j = c;
+    EXPECT_EQ(j["category"], "strategy");
+    EXPECT_EQ(j["exe"], "/opt/strategies/alpha.py");
+    EXPECT_EQ(j["kind"], "python");
+    EXPECT_EQ(j["work_dir"], "/opt/strategies");
+    EXPECT_EQ(j["md_source"], "dzmd_ctp");
+    ASSERT_TRUE(j.contains("enabled"));  // enabled=false 也必须输出
+    EXPECT_EQ(j["enabled"], false);
+    EXPECT_EQ(j["python"], "/usr/bin/python3");
+    EXPECT_EQ(j["config_path"], "/opt/strategies/alpha/config.json");
+    EXPECT_EQ(j["readme_path"], "/opt/strategies/alpha/README.md");
+    EXPECT_EQ(j["logs_dir"], "/opt/strategies/alpha/logs");
+    EXPECT_FALSE(j.contains("display_name"));
+
+    const auto loaded = j.get<ProcessConfig>();
+    EXPECT_EQ(loaded.category.value_or(""), "strategy");
+    EXPECT_EQ(loaded.exe.value_or(""), "/opt/strategies/alpha.py");
+    EXPECT_EQ(loaded.kind.value_or(""), "python");
+    EXPECT_EQ(loaded.work_dir.value_or(""), "/opt/strategies");
+    EXPECT_EQ(loaded.md_source.value_or(""), "dzmd_ctp");
+    ASSERT_TRUE(loaded.enabled.has_value());
+    EXPECT_FALSE(*loaded.enabled);
+    EXPECT_EQ(loaded.python.value_or(""), "/usr/bin/python3");
+    EXPECT_EQ(loaded.config_path.value_or(""), "/opt/strategies/alpha/config.json");
+    EXPECT_EQ(loaded.readme_path.value_or(""), "/opt/strategies/alpha/README.md");
+    EXPECT_EQ(loaded.logs_dir.value_or(""), "/opt/strategies/alpha/logs");
+}
+
+TEST(ProcessTest, ProcessConfigOmitsUnsetStrategyFields) {
+    ProcessConfig c;
+    const nlohmann::json j = c;
+    for (const char* field : {"category", "exe", "kind", "work_dir", "md_source", "enabled",
+                              "python", "config_path", "readme_path", "logs_dir"}) {
+        EXPECT_FALSE(j.contains(field)) << field;
+    }
+    const auto loaded = j.get<ProcessConfig>();
+    EXPECT_FALSE(loaded.category.has_value());
+    EXPECT_FALSE(loaded.enabled.has_value());
+}
+
+TEST(ProcessTest, ValidatePatchAcceptsStrategyModifiableFields) {
+    const auto current = make_strategy_full_config();
+    EXPECT_FALSE(validate_process_config_patch(nlohmann::json::object(), current).has_value());
+    EXPECT_FALSE(validate_process_config_patch(
+                     nlohmann::json{{"args", {"-x"}}, {"env", {{"K", "V"}}}}, current)
+                     .has_value());
+    EXPECT_FALSE(validate_process_config_patch(nlohmann::json{{"md_source", "dzmd_other"}}, current)
+                     .has_value());
+    EXPECT_FALSE(validate_process_config_patch(nlohmann::json{{"work_dir", "/tmp/work"}}, current)
+                     .has_value());
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        EXPECT_FALSE(validate_process_config_patch(nlohmann::json{{field, "/abs/path"}}, current)
+                         .has_value())
+            << field;
+        EXPECT_FALSE(
+            validate_process_config_patch(nlohmann::json{{field, ""}}, current).has_value())
+            << field;
+    }
+    // python 仅 kind=python 可出现（空串=清除，允许）
+    const auto py_current = make_python_strategy_full_config();
+    EXPECT_FALSE(
+        validate_process_config_patch(nlohmann::json{{"python", "/usr/bin/python3"}}, py_current)
+            .has_value());
+    EXPECT_FALSE(
+        validate_process_config_patch(nlohmann::json{{"python", ""}}, py_current).has_value());
+}
+
+TEST(ProcessTest, ValidatePatchRejectsStrategyImmutableFields) {
+    const auto current = make_strategy_full_config();
+    for (const auto& [field, value] : std::vector<std::pair<std::string, nlohmann::json>>{
+             {"name", "other"},
+             {"category", "strategy"},
+             {"exe", "/opt/strategies/beta"},
+             {"kind", "native"},
+             {"enabled", true},
+             {"display_name", "显示名"},
+         }) {
+        const auto patch = nlohmann::json{{field, value}};
+        EXPECT_TRUE(validate_process_config_patch(patch, current).has_value()) << field;
+    }
+    // 策略条目 patch 中 null 同样拒绝
+    for (const char* field : {"category", "exe", "kind", "enabled", "display_name"}) {
+        EXPECT_TRUE(
+            validate_process_config_patch(nlohmann::json{{field, nullptr}}, current).has_value())
+            << field;
+    }
+}
+
+TEST(ProcessTest, ValidatePatchNonStrategyRejectsStrategyFields) {
+    nlohmann::json current = {
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", true}, {"max_attempts", 5}, {"backoff_sec", 5}}}};
+    const std::vector<std::pair<std::string, nlohmann::json>> fields = {
+        {"category", "strategy"},
+        {"exe", "/opt/a"},
+        {"kind", "native"},
+        {"work_dir", "/opt"},
+        {"md_source", "dzmd_ctp"},
+        {"enabled", false},
+        {"python", "/usr/bin/python3"},
+        {"config_path", "/opt/a.json"},
+        {"readme_path", "/opt/README.md"},
+        {"logs_dir", "/opt/logs"},
+    };
+    for (const auto& [field, value] : fields) {
+        const auto patch = nlohmann::json{{field, value}};
+        EXPECT_TRUE(validate_process_config_patch(patch, current).has_value()) << field;
+        // 单参重载（当前视作非策略）同样逐个拒绝
+        EXPECT_TRUE(validate_process_config_patch(patch).has_value()) << field;
+    }
+    EXPECT_TRUE(
+        validate_process_config_patch(nlohmann::json{{"name", "other"}}, current).has_value());
+    EXPECT_TRUE(validate_process_config_patch(nlohmann::json{{"name", "other"}}).has_value());
+}
+
+TEST(ProcessTest, ValidatePatchStrategyRejectsBadValues) {
+    const auto current = make_strategy_full_config();
+    const auto py_current = make_python_strategy_full_config();
+    // md_source 格式规则与 config.cpp 同口径
+    for (const auto& bad :
+         {nlohmann::json(7), nlohmann::json(""), nlohmann::json("a/b"), nlohmann::json("a\\b"),
+          nlohmann::json("a\nb"), nlohmann::json(nullptr)}) {
+        EXPECT_TRUE(
+            validate_process_config_patch(nlohmann::json{{"md_source", bad}}, current).has_value());
+    }
+    EXPECT_TRUE(
+        validate_process_config_patch(nlohmann::json{{"md_source", std::string(64, 'a')}}, current)
+            .has_value());
+    // work_dir 必须非空 string
+    for (const auto& bad : {nlohmann::json(7), nlohmann::json(""), nlohmann::json(nullptr)}) {
+        EXPECT_TRUE(
+            validate_process_config_patch(nlohmann::json{{"work_dir", bad}}, current).has_value());
+    }
+    // python 必须 string；非 kind=python 一律拒绝（含空串）
+    for (const auto& bad : {nlohmann::json(7), nlohmann::json(nullptr)}) {
+        EXPECT_TRUE(
+            validate_process_config_patch(nlohmann::json{{"python", bad}}, py_current).has_value());
+    }
+    EXPECT_TRUE(
+        validate_process_config_patch(nlohmann::json{{"python", "/usr/bin/python3"}}, current)
+            .has_value());
+    EXPECT_TRUE(validate_process_config_patch(nlohmann::json{{"python", ""}}, current).has_value());
+    // 可选路径字段必须 string（非 null）
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        for (const auto& bad :
+             {nlohmann::json(1), nlohmann::json(nullptr), nlohmann::json::array()}) {
+            EXPECT_TRUE(
+                validate_process_config_patch(nlohmann::json{{field, bad}}, current).has_value())
+                << field;
+        }
+    }
+}
+
+TEST(ProcessTest, ValidateFullAcceptsLegalStrategyConfig) {
+    EXPECT_FALSE(validate_process_config_full(make_strategy_full_config()).has_value());
+    auto py = make_python_strategy_full_config();
+    py["python"] = "/usr/bin/python3";
+    py["config_path"] = "/opt/strategies/alpha/config.json";
+    py["readme_path"] = "/opt/strategies/alpha/README.md";
+    py["logs_dir"] = "/opt/strategies/alpha/logs";
+    py["enabled"] = true;
+    EXPECT_FALSE(validate_process_config_full(py).has_value());
+    // 合法策略 roundtrip
+    const auto loaded = py.get<ProcessConfig>();
+    EXPECT_TRUE(loaded.enabled.value_or(false));
+    EXPECT_EQ(loaded.exe.value_or(""), "/opt/strategies/alpha.py");
+    EXPECT_EQ(loaded.python.value_or(""), "/usr/bin/python3");
+}
+
+TEST(ProcessTest, ValidateFullStrategyRequiresAllRequiredFields) {
+    for (const char* field : {"category", "exe", "kind", "md_source", "work_dir", "enabled", "args",
+                              "env", "restart"}) {
+        auto cfg = make_strategy_full_config();
+        cfg.erase(field);
+        EXPECT_TRUE(validate_process_config_full(cfg).has_value()) << field;
+    }
+    auto cfg = make_strategy_full_config();
+    cfg["display_name"] = "策略显示名";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["category"] = "other";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["category"] = nullptr;
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+}
+
+TEST(ProcessTest, ValidateFullStrategyRejectsBadKindExeAndPython) {
+    auto cfg = make_strategy_full_config();
+    cfg["kind"] = "python";  // kind 与 exe 扩展名不一致
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_python_strategy_full_config();
+    cfg["kind"] = "native";  // kind 与 exe 扩展名不一致
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["kind"] = "ruby";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg["kind"] = 7;
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["exe"] = "";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["work_dir"] = "";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_strategy_full_config();
+    cfg["enabled"] = 1;  // 非 JSON bool
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    // python 仅 kind=python 可出现
+    cfg = make_strategy_full_config();
+    cfg["python"] = "/usr/bin/python3";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_python_strategy_full_config();
+    cfg["python"] = "";
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg["python"] = 7;
+    EXPECT_TRUE(validate_process_config_full(cfg).has_value());
+    cfg = make_python_strategy_full_config();
+    cfg["python"] = "/usr/bin/python3";
+    EXPECT_FALSE(validate_process_config_full(cfg).has_value());
+    // 可选路径字段全量角色出现时必须非空 string
+    for (const char* field : {"config_path", "readme_path", "logs_dir"}) {
+        auto c = make_strategy_full_config();
+        c[field] = "";
+        EXPECT_TRUE(validate_process_config_full(c).has_value()) << field;
+        c[field] = 7;
+        EXPECT_TRUE(validate_process_config_full(c).has_value()) << field;
+        c[field] = "/abs/path";
+        EXPECT_FALSE(validate_process_config_full(c).has_value()) << field;
+    }
+}
+
+TEST(ProcessTest, ValidateFullNonStrategyRejectsStrategyFields) {
+    nlohmann::json base = {
+        {"args", nlohmann::json::array()},
+        {"env", nlohmann::json::object()},
+        {"restart", {{"enabled", true}, {"max_attempts", 5}, {"backoff_sec", 5}}}};
+    for (const auto& field : strategy_only_fields()) {
+        auto cfg = base;
+        cfg[field] = (field == "enabled") ? nlohmann::json(false) : nlohmann::json("x");
+        if (field == "category") {
+            cfg[field] = "strategy";  // category=strategy 触发策略必填校验
+        }
+        EXPECT_TRUE(validate_process_config_full(cfg).has_value()) << field;
+    }
+    // display_name 可选 string，null/非 string 拒绝
+    auto with_display = base;
+    with_display["display_name"] = "网关";
+    EXPECT_FALSE(validate_process_config_full(with_display).has_value());
+    with_display["display_name"] = 7;
+    EXPECT_TRUE(validate_process_config_full(with_display).has_value());
+}
+
+TEST(ProcessTest, ApplyPatchStrategyMergesFields) {
+    auto current = make_python_strategy_full_config();
+    current["python"] = "/usr/bin/python3";
+    current["config_path"] = "/opt/strategies/alpha/config.json";
+    current["readme_path"] = "/opt/strategies/alpha/README.md";
+    current["logs_dir"] = "/opt/strategies/alpha/logs";
+    const auto patch = nlohmann::json{
+        {"args", {"--x"}},
+        {"env", {{"A", "1"}}},
+        {"restart", {{"enabled", true}, {"max_attempts", 2}, {"backoff_sec", 1}}},
+        {"md_source", "dzmd_other"},
+        {"work_dir", "/opt/other"},
+    };
+    auto merged = apply_process_config_patch(current, patch);
+    EXPECT_EQ(merged["args"], nlohmann::json::array({"--x"}));
+    EXPECT_EQ(merged["env"]["A"], "1");
+    EXPECT_EQ(merged["restart"]["max_attempts"], 2);
+    EXPECT_EQ(merged["md_source"], "dzmd_other");
+    EXPECT_EQ(merged["work_dir"], "/opt/other");
+    EXPECT_EQ(merged["python"], "/usr/bin/python3");  // 未出现保留
+    EXPECT_EQ(merged["category"], "strategy");
+    EXPECT_EQ(merged["exe"], "/opt/strategies/alpha.py");
+    EXPECT_EQ(merged["kind"], "python");
+    EXPECT_EQ(merged["enabled"], false);
+    // 空串 = 清除可选字段
+    const auto cleared = apply_process_config_patch(
+        merged,
+        nlohmann::json{{"python", ""}, {"config_path", ""}, {"readme_path", ""}, {"logs_dir", ""}});
+    EXPECT_FALSE(cleared.contains("python"));
+    EXPECT_FALSE(cleared.contains("config_path"));
+    EXPECT_FALSE(cleared.contains("readme_path"));
+    EXPECT_FALSE(cleared.contains("logs_dir"));
+    // 策略条目防御：即使 patch 含 display_name 也不写入 merged
+    auto defensive = apply_process_config_patch(make_strategy_full_config(),
+                                                nlohmann::json{{"display_name", "x"}});
+    EXPECT_FALSE(defensive.contains("display_name"));
+    auto dirty = make_strategy_full_config();
+    dirty["display_name"] = "旧名";
+    EXPECT_FALSE(
+        apply_process_config_patch(dirty, nlohmann::json::object()).contains("display_name"));
+    // current 不变（纯函数）
+    EXPECT_EQ(current["md_source"], "dzmd_ctp");
+    EXPECT_EQ(current["work_dir"], "/opt/strategies");
 }
 
 }  // namespace dztrader::test

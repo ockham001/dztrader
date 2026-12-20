@@ -37,9 +37,9 @@
  *
  * 这两类事实的**唯一真相源**就是 WS 镜像（契约 rest §4 前端义务：登录态只从 `td_rtn_status`
  * 与 progress 取，不从 REST 推导）。本组件只做**只读**消费（`tdAccounts.rows` /
- * `process.statuses`），不调用任何 store 的 `init()` / `dispose()`——因此不参与、也不会打断
- * 页面级 store 的生命周期；镜像由 WS 帧持续填充，WS 快照到达后即可用（未到达时下拉只有
- * 「请选择账户」占位，不把「还没收到」说成「没有账户」）。
+ * `process.statuses` / `process.configs`），不调用任何 store 的 `init()` / `dispose()`——
+ * 因此不参与、也不会打断页面级 store 的生命周期；镜像由 WS 帧持续填充，WS 快照到达后即可用
+ * （未到达时下拉只有「请选择账户」占位，不把「还没收到」说成「没有账户」）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Dropdown, { type DropdownItem } from '@/components/shared/Dropdown.vue'
@@ -146,9 +146,9 @@ const exchange = computed<string | null>(() => (
   orderTicketExchangeFor(draft.value.instrument_id, positions.value, orders.value)
 ))
 
-/** 策略候选 = 运行中策略进程的裸名（与 `dz_strategy_id` 同源） */
+/** 策略候选 = 运行中策略条目（process_config `category == "strategy"`）的 name（策略 ID） */
 const strategyCandidates = computed<string[]>(() => (
-  orderTicketStrategyCandidates(processStore.statuses)
+  orderTicketStrategyCandidates(processStore.statuses, processStore.configs)
 ))
 
 /**

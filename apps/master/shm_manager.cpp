@@ -461,24 +461,11 @@ void ShmManager::persist_process_config(const std::string& name, const nlohmann:
     if (category == Category::WebUI) {
         write_webui_section(config_path_, args, restart, display_name);
     } else if (category == Category::Strategy) {
-        // 策略条目持久化到 strategy section (数组), 保留既有 md_source/exe/start_dir
-        // (修复: 旧实现经 write_gateway_section 误写 md.<name> 段, 编辑运行配置会
-        //  把 md_source 或整个策略条目写丢)
-        nlohmann::json strategy_entry = {
-            {"name", name},
-            {"args", args},
-            {"env", full["env"]},
-            {"restart",
-             {{"enabled", restart.enabled},
-              {"max_attempts", restart.max_attempts},
-              {"backoff_sec", restart.backoff_sec}}},
-        };
-        if (!display_name.empty()) {
-            strategy_entry["display_name"] = display_name;
-        }
-        if (entry && !entry->md_source.empty()) {
-            strategy_entry["md_source"] = entry->md_source;
-        }
+        // 策略条目持久化到 strategy section (数组): 以 full 全量字段为基础
+        // (含 exe/kind/work_dir/md_source/enabled/可选路径); 策略永不写 display_name
+        nlohmann::json strategy_entry = full;
+        strategy_entry["name"] = name;
+        strategy_entry.erase("display_name");
         write_strategy_section(config_path_, strategy_entry);
     } else {
         write_gateway_section(config_path_, category, name, args, restart, display_name);
@@ -523,19 +510,8 @@ void ShmManager::apply_process_config(const std::string& name, const nlohmann::j
         SPDLOG_INFO("registry entry removed | name={}", name);
         return;
     }
-    std::vector<std::string> args = full["args"].get<std::vector<std::string>>();
-    std::unordered_map<std::string, std::string> env;
-    for (auto it = full["env"].begin(); it != full["env"].end(); ++it) {
-        env[it.key()] = it.value().get<std::string>();
-    }
-    platform::RestartPolicy restart;
-    const auto& rj = full["restart"];
-    restart.enabled = rj["enabled"].get<bool>();
-    restart.max_attempts = rj["max_attempts"].get<int>();
-    restart.backoff_sec = rj["backoff_sec"].get<int>();
-    const std::string display_name =
-        full.contains("display_name") ? full["display_name"].get<std::string>() : "";
-    supervisor_->update_entry_config(name, args, env, restart, display_name);
+    // 字段更新规则集中实现在 ProcessRegistry::update_entry (策略/非策略分流)
+    supervisor_->update_entry_config(name, full);
 }
 
 nlohmann::json ShmManager::build_initial_config_map() const {
@@ -552,13 +528,28 @@ nlohmann::json ShmManager::build_initial_config_map() const {
               {"max_attempts", e.restart.max_attempts},
               {"backoff_sec", e.restart.backoff_sec}}},
         };
-        if (!e.display_name.empty()) {
-            cfg["display_name"] = e.display_name;
-        }
-        // 策略条目镜像携带 md_source, 使 SET/RTN 全量往返不丢失绑定源
-        // (策略条目在 store 镜像中的配置真相源地位与 args/env 一致)
-        if (e.category == Category::Strategy && !e.md_source.empty()) {
+        if (e.category == Category::Strategy) {
+            // 策略条目全量角色（契约 process）：不输出 display_name
+            cfg["category"] = "strategy";
+            cfg["exe"] = e.exe.string();
+            const std::string kind =
+                e.kind.empty() ? platform::infer_strategy_kind(cfg["exe"].get<std::string>())
+                               : e.kind;
+            cfg["kind"] = kind;
+            std::string work_dir = e.work_dir.string();
+            if (work_dir.empty()) {
+                work_dir =
+                    e.start_dir.empty() ? e.exe.parent_path().string() : e.start_dir.string();
+            }
+            cfg["work_dir"] = work_dir;
             cfg["md_source"] = e.md_source;
+            cfg["enabled"] = e.enabled;
+            if (!e.python.empty()) cfg["python"] = e.python;
+            if (!e.config_path.empty()) cfg["config_path"] = e.config_path;
+            if (!e.readme_path.empty()) cfg["readme_path"] = e.readme_path;
+            if (!e.logs_dir.empty()) cfg["logs_dir"] = e.logs_dir;
+        } else if (!e.display_name.empty()) {
+            cfg["display_name"] = e.display_name;
         }
         map[e.name] = std::move(cfg);
     }
@@ -570,7 +561,7 @@ std::string ShmManager::display_name_of(const std::string& name) const {
         return "";
     }
     const nlohmann::json* cfg = process_config_store_->find(name);
-    if (!cfg || !cfg->contains("display_name")) {
+    if (!cfg || platform::is_strategy_process_config(*cfg) || !cfg->contains("display_name")) {
         return "";
     }
     return (*cfg)["display_name"].get<std::string>();

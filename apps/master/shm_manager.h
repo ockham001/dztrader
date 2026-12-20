@@ -349,9 +349,11 @@ private:
 
     /// 进程配置持久化回调：full 为 null 删除条目；否则按 category 写 dztraderd.json 段
     void persist_process_config(const std::string& name, const nlohmann::json& full);
-    /// 进程配置应用回调：full 为 null 移除 registry 条目；否则更新 ProcessEntry 内存
+    /// 进程配置应用回调：full 为 null 移除 registry 条目；否则以全量配置更新
+    /// ProcessEntry 内存（字段规则集中实现在 ProcessRegistry::update_entry）
     void apply_process_config(const std::string& name, const nlohmann::json& full);
-    /// 从 registry entries 构建全量配置 map（{name: {args,env,restart,display_name?}}）
+    /// 从 registry entries 构建全量配置 map：非策略 {args,env,restart,display_name?}；
+    /// 策略输出 category/exe/kind/work_dir/md_source/enabled 等全量字段，不输出 display_name
     [[nodiscard]] nlohmann::json build_initial_config_map() const;
     /// 动态注册网关进程（PROCESS_CONTROL start 未注册目标扫描命中, 契约 process 修订）:
     /// registry 注册（persist 依赖 find_registry_entry 取 category）→ store 注册

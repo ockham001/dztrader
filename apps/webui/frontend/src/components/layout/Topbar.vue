@@ -164,7 +164,9 @@ const ntpItem = computed<NtpBadgeModel | null>(() => {
 
 // 顶栏服务状态徽章（#199）：聚合 process_status 镜像，不再写死 MD / TD / STG 状态。
 // 数据源：WS process_status 增量 + 建连 snapshot 全量 → stores/process.ts 的 statuses 镜像；
-// 进程类别由 composables/processNaming.ts 唯一判定（日志页进程类型推导共用同一规则）。
+// 进程类别由 composables/processNaming.ts 唯一判定（日志页进程类型推导共用同一规则）；
+// 策略条目以 process_config 的 `category == "strategy"` 为唯一判据（#1005），
+// MD / TD 仍按契约命名规则，不按前缀猜测策略。
 // **服务徽章永不折叠**（ADR 0054 继承 ADR 0048 的这条约束）：它们是盯盘最关键的三个信号，
 // 且数量固定。镜像未到达 / 该类别无进程 = 中性「未知」，不得默认绿。
 const processStore = useProcessStore()
@@ -176,7 +178,7 @@ interface ServiceDefinition {
   /** DOM 锚点 id（#199 要求保留，供测试 / E2E 断言） */
   id: 'resMd' | 'resTd' | 'resStg'
   label: string
-  /** 进程类别（判定规则唯一实现见 composables/processNaming.ts） */
+  /** 进程类别（判定规则唯一实现见 composables/processNaming.ts；策略以 process_config category 判据） */
   category: ServiceCategory
   /** 中文服务名（GLOSSARY 术语：行情源 / 交易接口 / 策略） */
   name: string
@@ -207,7 +209,10 @@ function serviceStateClass(level: ProcessLevel): string {
 /** 单个服务类别 → 聚合等级 + title（多进程取最差；title 列出各进程状态，未知时说明原因） */
 function aggregateService(def: ServiceDefinition): ServiceBadge {
   const statuses = Object.values(processStore.statuses)
-  const matched = statuses.filter(status => processCategory(status.name) === def.category)
+  const matched = statuses.filter(status => processCategory(
+    status.name,
+    processStore.configs[status.name],
+  ) === def.category)
   // 多进程聚合取「最差等级」：与 worstResourceLevel 唯一实现同源；
   // unknown 不是进程状态等级，转 null 不参与取最差（全部不可判读时保持中性未知）
   const worst = worstResourceLevel(matched.map(status => {
