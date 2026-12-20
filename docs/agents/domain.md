@@ -15,7 +15,7 @@
 
 机械词表内的避免词由 `preflight` 的 `GLOSSARY avoided terms` 步（`scripts/check_glossary_avoid_terms.py`）拦截，其余 _避免_ 词仍人工核对；词表唯一维护处在脚本。
 
-`GLOSSARY.md` 属活跃文档：反引号里的 snake_case 标识符必须已在代码中存在（`preflight` 的 `docs links` 步，`scripts/check_docs_links.py`），而 `pending-symbol` 标记只在 `docs/frame_contracts/` 生效、GLOSSARY 不能放（规则见 [general.md](../frame_contracts/general.md) §11.4）。所以**尚未在代码实现的字段/符号在 GLOSSARY 里不要加反引号**，写成纯文本（如「工作目录 work_dir」）；字段表与 `pending-symbol` 由契约承载，等实现落地后再加反引号。
+`GLOSSARY.md` 属活跃文档：反引号里的 snake_case 标识符必须已在代码中存在（`preflight` 的 `docs links` 步，`scripts/check_docs_links.py`），而 `pending-symbol` 标记只在 `docs/frame_contracts/` 生效、GLOSSARY 不能放（规则见 [general.md](../frame_contracts/general.md) §11.4）。所以**尚未在代码实现的字段/符号在 GLOSSARY 里不要加反引号**，写成纯文本；字段表与 `pending-symbol` 由契约承载，等实现落地后再加反引号。
 
 当前态文档里的**交易库 schema 版本/表数**由 `preflight` 的 `td schema docs drift (#952)` 步（`scripts/check_td_schema_docs.py`）与 `libs/tdstore` 真相源机械对齐——规则、豁免与 allowlist 唯一维护在脚本头 docstring；升 schema 版本或增删交易表时，当前态文档（`GLOSSARY.md` / `README.md` / `docs/**`，不含 ADR 与归档目录）需同步，历史语境行按脚本判据豁免或显式登记。
 
