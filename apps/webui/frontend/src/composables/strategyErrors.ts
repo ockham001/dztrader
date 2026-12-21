@@ -21,6 +21,13 @@ const API_CODE_TEXT: Record<string, string> = {
   strategy_not_found: '策略不存在或已被移除',
   invalid_json: '请求体不是合法 JSON',
   invalid_body: '请求参数非法',
+  invalid_file_kind: '文件查看类型非法',
+  file_not_registered: '未登记对应文件路径',
+  file_forbidden: '无权读取该文件',
+  file_not_found: '文件不存在或不可读',
+  invalid_log_name: '日志文件名非法',
+  log_not_found: '日志文件不存在',
+  config_too_large: '配置文件过大（超过 1 MiB）',
 }
 
 /** 注册失败结果（WS strategy_register_result 或后端错误码）→ 可读中文 */

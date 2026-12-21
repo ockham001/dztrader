@@ -1,5 +1,7 @@
 #include "strategy_controller.h"
 
+#include "strategy_files.h"
+
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 #include <dztrader/core/path.h>
@@ -9,6 +11,8 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,18 +45,27 @@ std::string strategy_error_message(const std::string& code) {
     return "invalid strategy entry";
 }
 
-/// 目标是否为进程镜像中已注册的策略条目（category=="strategy" 唯一判据）。
-bool is_strategy_target(const ProcessMirror* mirror, const std::string& id) {
+/// 取目标策略条目的配置（category=="strategy" 唯一判据）；非策略或不存在返回 nullopt。
+std::optional<nlohmann::json> strategy_target_config(const ProcessMirror* mirror,
+                                                     const std::string& id) {
     if (mirror == nullptr) {
-        return false;
+        return std::nullopt;
     }
     const auto config = mirror->get_process_config(id);
     if (!config.has_value() || !config->is_object()) {
-        return false;
+        return std::nullopt;
     }
     const auto category = config->find("category");
-    return category != config->end() && category->is_string() &&
-           category->get<std::string>() == "strategy";
+    if (category == config->end() || !category->is_string() ||
+        category->get<std::string>() != "strategy") {
+        return std::nullopt;
+    }
+    return config;
+}
+
+/// 目标是否为进程镜像中已注册的策略条目（category=="strategy" 唯一判据）。
+bool is_strategy_target(const ProcessMirror* mirror, const std::string& id) {
+    return strategy_target_config(mirror, id).has_value();
 }
 
 /// 组装 GET /api/strategies 的单个 item：配置字段（不含 display_name）+ 实时状态字段。
@@ -329,6 +342,131 @@ void StrategyCtrl::dispatch_process_control(
     SPDLOG_INFO("strategy control dispatched | action={} strategy={}",
                 magic_enum::enum_name(action), id);
     callback(json_response(drogon::k200OK, nlohmann::json{{"ok", true}}));
+}
+
+void StrategyCtrl::read_file(const drogon::HttpRequestPtr& req,
+                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                             const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto kind = parse_strategy_file_kind(req->getParameter("kind"));
+    if (!kind.has_value()) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid file kind", "invalid_file_kind"));
+        return;
+    }
+    const auto resolved = resolve_strategy_file_path(*config, *kind, dztrader::paths::configs());
+    if (resolved.status == StrategyPathStatus::NotRegistered) {
+        callback(
+            error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
+        return;
+    }
+    if (resolved.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    const auto read = read_strategy_file(resolved.path, *kind);
+    if (read.status == StrategyFileReadStatus::TooLarge) {
+        callback(error_with_code(drogon::k413RequestEntityTooLarge, "config too large",
+                                 "config_too_large"));
+        return;
+    }
+    if (read.status != StrategyFileReadStatus::Ok) {
+        callback(error_with_code(drogon::k404NotFound, "file not found", "file_not_found"));
+        return;
+    }
+    nlohmann::json body = {{"content", read.content}, {"truncated", read.truncated}};
+    if (*kind == StrategyFileKind::Config) {
+        body["etag"] = read.etag;
+    }
+    callback(json_response(drogon::k200OK, body));
+}
+
+void StrategyCtrl::list_logs(const drogon::HttpRequestPtr& req,
+                             std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                             const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto logs_dir = resolve_strategy_logs_dir_path(*config, dztrader::paths::configs());
+    if (logs_dir.status == StrategyPathStatus::NotRegistered) {
+        callback(
+            error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
+        return;
+    }
+    if (logs_dir.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    nlohmann::json items = nlohmann::json::array();
+    for (const auto& entry : list_strategy_logs(logs_dir.path)) {
+        items.push_back(
+            nlohmann::json{{"name", entry.name}, {"size", entry.size}, {"mtime", entry.mtime}});
+    }
+    callback(json_response(drogon::k200OK, nlohmann::json{{"items", std::move(items)}}));
+}
+
+void StrategyCtrl::read_log_content(const drogon::HttpRequestPtr& req,
+                                    std::function<void(const drogon::HttpResponsePtr&)>&& callback,
+                                    const std::string& id) {
+    if (!is_admin(req)) {
+        callback(error_with_code(drogon::k403Forbidden, "admin required", "admin_required"));
+        return;
+    }
+    const auto config = strategy_target_config(process_mirror_.get(), id);
+    if (!config.has_value()) {
+        callback(error_with_code(drogon::k404NotFound, "strategy not found", "strategy_not_found"));
+        return;
+    }
+    const auto logs_dir = resolve_strategy_logs_dir_path(*config, dztrader::paths::configs());
+    // 顺序：logs_dir 未登记 404 → name 非法 400 → logs_dir 自身非法 403（契约 rest §2.14）。
+    if (logs_dir.status == StrategyPathStatus::NotRegistered) {
+        callback(
+            error_with_code(drogon::k404NotFound, "file not registered", "file_not_registered"));
+        return;
+    }
+    const std::string name = req->getParameter("name");
+    if (!is_valid_strategy_log_name(name)) {
+        callback(error_with_code(drogon::k400BadRequest, "invalid log name", "invalid_log_name"));
+        return;
+    }
+    if (logs_dir.status == StrategyPathStatus::Forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    const auto target_raw = logs_dir.path / std::filesystem::path(name);
+    const auto target_norm = normalize_strategy_boundary_path(target_raw);
+    const auto configs = dztrader::paths::configs();
+    bool forbidden = !strategy_log_target_within_dir(target_norm, logs_dir.path) ||
+                     is_system_config_path(target_norm, configs);
+    if (!forbidden) {
+        const std::string exe = string_field(*config, "exe");
+        forbidden =
+            !exe.empty() && same_normalized_strategy_path(target_norm, std::filesystem::path(exe));
+    }
+    if (forbidden) {
+        callback(error_with_code(drogon::k403Forbidden, "file forbidden", "file_forbidden"));
+        return;
+    }
+    const auto read = read_strategy_file(target_norm, StrategyFileKind::Readme);
+    if (read.status != StrategyFileReadStatus::Ok) {
+        callback(error_with_code(drogon::k404NotFound, "log not found", "log_not_found"));
+        return;
+    }
+    callback(json_response(
+        drogon::k200OK, nlohmann::json{{"content", read.content}, {"truncated", read.truncated}}));
 }
 
 }  // namespace dztrader::webui

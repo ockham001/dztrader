@@ -14,6 +14,7 @@
  */
 import { computed, onMounted, ref } from 'vue'
 import Modal from '@/components/shared/Modal.vue'
+import StrategyContentViewer from '@/components/strategy/StrategyContentViewer.vue'
 import { useFieldId } from '@/composables/useFieldId'
 import { strategyStateDisplay, strategyStateTagClass } from '@/composables/strategyState'
 import { useAuthStore } from '@/stores/auth'
@@ -422,6 +423,21 @@ async function submitEdit(): Promise<void> {
   }
   editOpen.value = false
 }
+
+// ===== 只读查看内容（#1008，契约 rest §2.14）=====
+const contentOpen = ref(false)
+const contentTarget = ref<StrategyItem | null>(null)
+
+function openContentModal(item: StrategyItem): void {
+  if (!isAdmin.value) return
+  contentTarget.value = item
+  contentOpen.value = true
+}
+
+function closeContentModal(): void {
+  contentOpen.value = false
+  contentTarget.value = null
+}
 </script>
 
 <template>
@@ -571,6 +587,14 @@ async function submitEdit(): Promise<void> {
                 @click="openEditModal(item)"
               >
                 编辑元数据
+              </button>
+              <button
+                type="button"
+                class="ds-btn ds-btn--secondary ds-btn--sm"
+                data-test="strategy-content-btn"
+                @click="openContentModal(item)"
+              >
+                查看内容
               </button>
               <span
                 v-if="store.editFeedback[item.name]"
@@ -1065,6 +1089,14 @@ async function submitEdit(): Promise<void> {
         </button>
       </template>
     </Modal>
+
+    <!-- ===== 策略只读内容查看 Modal（#1008）===== -->
+    <StrategyContentViewer
+      v-if="isAdmin"
+      :strategy="contentTarget"
+      :open="contentOpen"
+      @close="closeContentModal"
+    />
   </div>
 </template>
 

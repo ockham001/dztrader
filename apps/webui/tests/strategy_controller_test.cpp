@@ -22,6 +22,7 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/WebSocketConnection.h>
 #include <dztrader/core/core_data_type.h>
+#include <dztrader/core/path.h>
 #include <dztrader/platform/process.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -29,10 +30,12 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -197,6 +200,27 @@ protected:
     void prime_process_config(const std::string& name, nlohmann::json entry) {
         primed_configs_[name] = std::move(entry);
         process_mirror_->update_process_configs(primed_configs_);
+    }
+
+    /// 写入指定内容的普通文件（自动创建父目录）；返回路径字符串。
+    std::string make_file_with_content(const std::string& name, const std::string& content) {
+        const auto path = dir_ / name;
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+        ofs.close();
+        return path.string();
+    }
+
+    /// 以默认条目为底，覆盖字段后登记策略（绕过 master 预校验，用于构造旧配置/越界登记）。
+    void prime_strategy_with(const std::string& id,
+                             const std::string& exe,
+                             const nlohmann::json& fields = nlohmann::json::object()) {
+        auto entry = strategy_entry(exe, false);
+        for (auto it = fields.begin(); it != fields.end(); ++it) {
+            entry[it.key()] = it.value();
+        }
+        prime_process_config(id, std::move(entry));
     }
 
     void prime_md_source(const std::string& name = "dzmd_ctp") {
@@ -979,6 +1003,545 @@ TEST_F(StrategyControllerWsSendTest, SendToUserSingleConnectionFailureDoesNotBlo
     EXPECT_EQ(a2[0].at("payload"), payload);
     EXPECT_TRUE(messages_of_type(*bob, "strategy_register_result").empty());
 }
+
+// ============================================================================
+// 策略文件只读端点（GET .../file；契约 rest §2.14，issue #1008）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, FileReadAsNonAdminReturns403AdminRequiredBeforeTarget) {
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    for (const char* target : {"stg_demo", "dzmd_ctp", "stg_missing"}) {
+        auto file_req = user_req();
+        file_req->setParameter("kind", "bogus");
+        expect_code(invoke(&StrategyCtrl::read_file, file_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+
+        auto logs_resp = invoke(&StrategyCtrl::list_logs, user_req(), std::string(target));
+        expect_code(logs_resp, drogon::k403Forbidden, "admin required", "admin_required");
+
+        auto content_req = user_req();
+        content_req->setParameter("name", "../escape.log");
+        expect_code(invoke(&StrategyCtrl::read_log_content, content_req, std::string(target)),
+                    drogon::k403Forbidden, "admin required", "admin_required");
+    }
+}
+
+TEST_F(StrategyControllerTest, FileReadUnknownOrNonStrategyReturns404StrategyNotFound) {
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    for (const char* target : {"stg_missing", "dzmd_ctp"}) {
+        // 目标判定先于 kind / name 校验：缺 kind、非法 name 也回 strategy_not_found。
+        expect_code(invoke(&StrategyCtrl::read_file, admin_req(), std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+        expect_code(invoke(&StrategyCtrl::read_log_content, admin_req(), std::string(target)),
+                    drogon::k404NotFound, "strategy not found", "strategy_not_found");
+    }
+}
+
+TEST_F(StrategyControllerTest, FileReadMissingOrInvalidKindReturns400InvalidFileKind) {
+    const std::string exe = make_file("stg_demo", true);
+    prime_process_config("stg_demo", strategy_entry(exe, false));
+
+    // 缺 kind 参数
+    expect_code(invoke(&StrategyCtrl::read_file, admin_req(), std::string("stg_demo")),
+                drogon::k400BadRequest, "invalid file kind", "invalid_file_kind");
+
+    for (const char* kind : {"", "bogus", "entry-source", "config_path", "entrysource"}) {
+        auto req = admin_req();
+        req->setParameter("kind", kind);
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k400BadRequest, "invalid file kind", "invalid_file_kind");
+    }
+}
+
+TEST_F(StrategyControllerTest, FileReadSuccessAndConfigEtagStableAndChanges) {
+    const auto work = dir_ / "work";
+    const std::string exe = make_file_with_content("work/stg_demo", "#!/bin/sh\necho strategy\n");
+    const std::string cfg_path = make_file_with_content("work/cfg/app.json", "{\"a\": 1}\n");
+    const std::string readme_path =
+        make_file_with_content("docs/readme.md", "# Demo strategy\n\nraw markdown text\n");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()},
+                         {"config_path", "cfg/app.json"},
+                         {"readme_path", readme_path}});
+
+    // entry_source = exe（允许读自身）
+    auto req = admin_req();
+    req->setParameter("kind", "entry_source");
+    auto resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    EXPECT_EQ(body.at("content").get<std::string>(), "#!/bin/sh\necho strategy\n");
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_FALSE(body.contains("etag"));
+
+    // config 相对路径按 work_dir 解析；带 etag
+    req = admin_req();
+    req->setParameter("kind", "config");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_EQ(body.at("content").get<std::string>(), "{\"a\": 1}\n");
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    ASSERT_TRUE(body.contains("etag"));
+    ASSERT_TRUE(body.at("etag").is_string());
+    const std::string etag1 = body.at("etag").get<std::string>();
+    EXPECT_FALSE(etag1.empty());
+
+    // 同文件同 etag
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp).at("etag").get<std::string>(), etag1);
+
+    // 大小变化 → etag 变化
+    make_file_with_content("work/cfg/app.json", "{\"a\": 2, \"long\": true}\n");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_EQ(body.at("content").get<std::string>(), "{\"a\": 2, \"long\": true}\n");
+    const std::string etag2 = body.at("etag").get<std::string>();
+    EXPECT_NE(etag2, etag1);
+
+    // 同大小内容变化 → etag 仍须变化
+    make_file_with_content("work/cfg/app.json", "{\"a\": 3, \"long\": true}\n");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    const std::string etag3 = body.at("etag").get<std::string>();
+    EXPECT_NE(etag3, etag2);
+    (void)cfg_path;
+
+    // readme 绝对路径原文返回（原始 Markdown，不渲染）
+    req = admin_req();
+    req->setParameter("kind", "readme");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_EQ(body.at("content").get<std::string>(), "# Demo strategy\n\nraw markdown text\n");
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_FALSE(body.contains("etag"));
+
+    // 缺 work_dir：相对 config_path 按 exe 父目录解析
+    make_file_with_content("work/cfg2.json", "{\"fallback\": true}\n");
+    auto no_work_dir = strategy_entry(exe, false);
+    no_work_dir.erase("work_dir");
+    no_work_dir["config_path"] = "cfg2.json";
+    prime_process_config("stg_noworkdir", no_work_dir);
+    req = admin_req();
+    req->setParameter("kind", "config");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_noworkdir"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_EQ(parse_body(resp).at("content").get<std::string>(), "{\"fallback\": true}\n");
+}
+
+TEST_F(StrategyControllerTest, FileReadUnregisteredAndMissingReturn404) {
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+    prime_process_config("stg_demo", strategy_entry(exe, false));  // 未登记 config/readme/logs
+
+    for (const char* kind : {"config", "readme"}) {
+        auto req = admin_req();
+        req->setParameter("kind", kind);
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k404NotFound, "file not registered", "file_not_registered");
+    }
+    expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+    auto log_req = admin_req();
+    log_req->setParameter("name", "a.log");
+    expect_code(invoke(&StrategyCtrl::read_log_content, log_req, std::string("stg_demo")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+    // 未登记 logs_dir 先于非法 name 判定
+    auto bad_log_req = admin_req();
+    bad_log_req->setParameter("name", "bad");
+    expect_code(invoke(&StrategyCtrl::read_log_content, bad_log_req, std::string("stg_demo")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+
+    // null / 空串也算未登记
+    prime_strategy_with("stg_demo", exe,
+                        {{"config_path", nullptr}, {"readme_path", ""}, {"logs_dir", nullptr}});
+    for (const char* kind : {"config", "readme"}) {
+        auto req = admin_req();
+        req->setParameter("kind", kind);
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k404NotFound, "file not registered", "file_not_registered");
+    }
+    expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+
+    // 已登记但磁盘缺失 / 非普通文件
+    const auto dir_target = dir_ / "readme_dir";
+    std::filesystem::create_directories(dir_target);
+    prime_strategy_with("stg_demo", exe,
+                        {{"config_path", (dir_ / "missing.json").string()},
+                         {"readme_path", (dir_ / "missing.md").string()},
+                         {"logs_dir", (dir_ / "logs").string()}});
+    for (const char* kind : {"config", "readme"}) {
+        auto req = admin_req();
+        req->setParameter("kind", kind);
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k404NotFound, "file not found", "file_not_found");
+    }
+    prime_strategy_with("stg_demo", exe, {{"readme_path", dir_target.string()}});
+    auto readme_req = admin_req();
+    readme_req->setParameter("kind", "readme");
+    expect_code(invoke(&StrategyCtrl::read_file, readme_req, std::string("stg_demo")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+
+    // entry_source 缺失
+    auto missing_exe = strategy_entry(exe, false);
+    missing_exe["exe"] = (dir_ / "missing_exe").string();
+    prime_process_config("stg_missing_exe", missing_exe);
+    auto exe_req = admin_req();
+    exe_req->setParameter("kind", "entry_source");
+    expect_code(invoke(&StrategyCtrl::read_file, exe_req, std::string("stg_missing_exe")),
+                drogon::k404NotFound, "file not found", "file_not_found");
+
+    // entry_source 未登记（exe 字段为空串）→ file_not_registered
+    auto no_exe_entry = strategy_entry(exe, false);
+    no_exe_entry["exe"] = "";
+    prime_process_config("stg_no_exe", no_exe_entry);
+    exe_req = admin_req();
+    exe_req->setParameter("kind", "entry_source");
+    expect_code(invoke(&StrategyCtrl::read_file, exe_req, std::string("stg_no_exe")),
+                drogon::k404NotFound, "file not registered", "file_not_registered");
+
+    // 已登记 logs_dir：缺失 .log / 目录名伪装 .log → log_not_found
+    const auto logs = dir_ / "logs";
+    std::filesystem::create_directories(logs / "dir.log");
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", logs.string()}});
+    for (const char* name : {"absent.log", "dir.log"}) {
+        auto req = admin_req();
+        req->setParameter("name", name);
+        expect_code(invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo")),
+                    drogon::k404NotFound, "log not found", "log_not_found");
+    }
+}
+
+TEST_F(StrategyControllerTest, FileReadForbiddenForDotDotSystemConfigAndEntryAlias) {
+    const auto work = dir_ / "work";
+    std::filesystem::create_directories(work);
+    const std::string exe = make_file_with_content("work/stg_demo", "exe");
+    make_file_with_content("work/ok.json", "{}");
+    const auto configs = dztrader::paths::configs();
+    prime_md_source();
+
+    // 原始登记串含 .. 成分（即使规范化后仍在 work_dir 内）
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "sub/../ok.json"}});
+    auto req = admin_req();
+    req->setParameter("kind", "config");
+    expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"readme_path", "sub/../ok.json"}});
+    req = admin_req();
+    req->setParameter("kind", "readme");
+    expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    // 系统配置文件 / 系统配置目录内任意文件（不依赖存在性，也不创建文件）
+    for (const char* sys_file : {"dztraderd.json", "webui.json", "other_strategy.json"}) {
+        const std::string sys_path = (configs / sys_file).string();
+        prime_strategy_with("stg_demo", exe, {{"config_path", sys_path}});
+        req = admin_req();
+        req->setParameter("kind", "config");
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+        prime_strategy_with("stg_demo", exe, {{"readme_path", sys_path}});
+        req = admin_req();
+        req->setParameter("kind", "readme");
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+    // entry_source 的 exe 落在系统配置目录同样 403
+    prime_strategy_with("stg_sys_exe", (configs / "dztraderd.json").string());
+    req = admin_req();
+    req->setParameter("kind", "entry_source");
+    expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_sys_exe")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    // config/readme 规范化后等于入口文件 exe → 403
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"work_dir", work.string()}, {"config_path", exe}, {"readme_path", "stg_demo"}});
+    for (const char* kind : {"config", "readme"}) {
+        req = admin_req();
+        req->setParameter("kind", kind);
+        expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+
+    // logs_dir 指向系统配置目录 / 含 .. / 等于入口文件 → 403
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", configs.string()}});
+    expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    auto log_req = admin_req();
+    log_req->setParameter("name", "a.log");
+    expect_code(invoke(&StrategyCtrl::read_log_content, log_req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"work_dir", work.string()}, {"logs_dir", work.string() + "/sub/../logs"}});
+    expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", exe}});
+    expect_code(invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+#if !defined(_WIN32)
+    // 符号链接规范化后命中入口文件 / 系统配置文件 → 403
+    std::filesystem::create_symlink(exe, work / "alias_link.json");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "alias_link.json"}});
+    req = admin_req();
+    req->setParameter("kind", "config");
+    expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+
+    std::filesystem::create_symlink(configs / "webui.json", work / "sys_link.json");
+    prime_strategy_with("stg_demo", exe,
+                        {{"work_dir", work.string()}, {"config_path", "sys_link.json"}});
+    req = admin_req();
+    req->setParameter("kind", "config");
+    expect_code(invoke(&StrategyCtrl::read_file, req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+#endif
+}
+
+TEST_F(StrategyControllerTest, FileReadOneMiBlimitTruncatesOrRejectsConfig) {
+    constexpr std::size_t kLimit = 1024 * 1024;
+    const std::string exe = make_file("stg_demo", true);
+    prime_md_source();
+
+    // 恰好 1 MiB：不截断
+    const std::string exact(kLimit, 'R');
+    prime_strategy_with("stg_demo", exe,
+                        {{"readme_path", make_file_with_content("exact.md", exact)}});
+    auto req = admin_req();
+    req->setParameter("kind", "readme");
+    auto resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_EQ(body.at("content").get<std::string>().size(), kLimit);
+
+    const std::string exact_exe_path =
+        make_file_with_content("exact_exe", std::string(kLimit, 'E'));
+    prime_strategy_with("stg_demo", exact_exe_path);
+    req = admin_req();
+    req->setParameter("kind", "entry_source");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    EXPECT_FALSE(parse_body(resp).at("truncated").get<bool>());
+    EXPECT_EQ(parse_body(resp).at("content").get<std::string>().size(), kLimit);
+
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"config_path", make_file_with_content("exact.json", std::string(kLimit, 'C'))}});
+    req = admin_req();
+    req->setParameter("kind", "config");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_EQ(body.at("content").get<std::string>().size(), kLimit);
+    EXPECT_TRUE(body.contains("etag"));
+
+    // readme / entry_source 超过 1 MiB：截断为前 1 MiB，truncated=true
+    const std::string over_readme = std::string(kLimit + 17, 'T');
+    prime_strategy_with("stg_demo", exe,
+                        {{"readme_path", make_file_with_content("over.md", over_readme)}});
+    req = admin_req();
+    req->setParameter("kind", "readme");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_TRUE(body.at("truncated").get<bool>());
+    const std::string readme_content = body.at("content").get<std::string>();
+    ASSERT_EQ(readme_content.size(), kLimit);
+    EXPECT_EQ(std::memcmp(readme_content.data(), over_readme.data(), kLimit), 0);
+
+    const std::string over_exe = std::string(kLimit + 3, 'X');
+    prime_strategy_with("stg_demo", make_file_with_content("over_exe", over_exe));
+    req = admin_req();
+    req->setParameter("kind", "entry_source");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_TRUE(body.at("truncated").get<bool>());
+    const std::string exe_content = body.at("content").get<std::string>();
+    ASSERT_EQ(exe_content.size(), kLimit);
+    EXPECT_EQ(std::memcmp(exe_content.data(), over_exe.data(), kLimit), 0);
+
+    // kind=config 超 1 MiB：413 config_too_large，不得截断
+    prime_strategy_with(
+        "stg_demo", exe,
+        {{"config_path", make_file_with_content("over.json", std::string(kLimit + 1, 'D'))}});
+    req = admin_req();
+    req->setParameter("kind", "config");
+    resp = invoke(&StrategyCtrl::read_file, req, std::string("stg_demo"));
+    expect_code(resp, drogon::k413RequestEntityTooLarge, "config too large", "config_too_large");
+    EXPECT_FALSE(parse_body(resp).contains("content"));
+}
+
+// ============================================================================
+// 策略日志端点（GET .../logs 与 .../logs/content；契约 rest §2.14，issue #1008）
+// ============================================================================
+
+TEST_F(StrategyControllerTest, ListLogsReturnsOnlyRegularLogFilesSortedWithFields) {
+    const std::string exe = make_file("stg_demo", true);
+    const auto logs = dir_ / "logs";
+    std::filesystem::create_directories(logs);
+    make_file_with_content("logs/b.log", "bbb");
+    make_file_with_content("logs/a.log", "a");
+    make_file_with_content("logs/c.txt", "not a log");
+    make_file_with_content("logs/d.log.bak", "not a log");
+    std::filesystem::create_directories(logs / "sub.log");
+#if !defined(_WIN32)
+    make_file_with_content("outside.log", "outside");
+    std::filesystem::create_symlink(dir_ / "outside.log", logs / "link.log");
+#endif
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", logs.string()}});
+
+    auto resp = invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto body = parse_body(resp);
+    ASSERT_TRUE(body.contains("items"));
+    const auto& items = body.at("items");
+    ASSERT_TRUE(items.is_array());
+    ASSERT_EQ(items.size(), 2u);
+    EXPECT_EQ(items[0].at("name").get<std::string>(), "a.log");
+    EXPECT_EQ(items[1].at("name").get<std::string>(), "b.log");
+
+    const std::regex mtime_shape(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?)");
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const auto& item = items[i];
+        ASSERT_TRUE(item.contains("name"));
+        ASSERT_TRUE(item.contains("size"));
+        ASSERT_TRUE(item.contains("mtime"));
+        EXPECT_TRUE(item.at("size").is_number_integer());
+        ASSERT_TRUE(item.at("mtime").is_string());
+        EXPECT_TRUE(std::regex_match(item.at("mtime").get<std::string>(), mtime_shape));
+    }
+    EXPECT_EQ(items[0].at("size").get<std::size_t>(), 1u);
+    EXPECT_EQ(items[1].at("size").get<std::size_t>(), 3u);
+
+    // 空目录 → items: []
+    const auto empty = dir_ / "empty_logs";
+    std::filesystem::create_directories(empty);
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", empty.string()}});
+    resp = invoke(&StrategyCtrl::list_logs, admin_req(), std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    const auto empty_body = parse_body(resp);
+    ASSERT_TRUE(empty_body.contains("items"));
+    EXPECT_TRUE(empty_body.at("items").is_array());
+    EXPECT_TRUE(empty_body.at("items").empty());
+}
+
+TEST_F(StrategyControllerTest, ReadLogContentSuccessAndOneMiBTruncation) {
+    constexpr std::size_t kLimit = 1024 * 1024;
+    const std::string exe = make_file("stg_demo", true);
+    const auto logs = dir_ / "logs";
+    std::filesystem::create_directories(logs);
+    make_file_with_content("logs/a.log", "line1\nline2\n");
+    make_file_with_content("logs/exact.log", std::string(kLimit, 'E'));
+    const std::string over_log = std::string(kLimit + 5, 'B');
+    make_file_with_content("logs/big.log", over_log);
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", logs.string()}});
+
+    auto req = admin_req();
+    req->setParameter("name", "a.log");
+    auto resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    auto body = parse_body(resp);
+    EXPECT_EQ(body.at("content").get<std::string>(), "line1\nline2\n");
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_FALSE(body.contains("etag"));
+
+    req = admin_req();
+    req->setParameter("name", "exact.log");
+    resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_FALSE(body.at("truncated").get<bool>());
+    EXPECT_EQ(body.at("content").get<std::string>().size(), kLimit);
+
+    req = admin_req();
+    req->setParameter("name", "big.log");
+    resp = invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo"));
+    ASSERT_EQ(resp->getStatusCode(), drogon::k200OK);
+    body = parse_body(resp);
+    EXPECT_TRUE(body.at("truncated").get<bool>());
+    const std::string content = body.at("content").get<std::string>();
+    ASSERT_EQ(content.size(), kLimit);
+    EXPECT_EQ(std::memcmp(content.data(), over_log.data(), kLimit), 0);
+}
+
+TEST_F(StrategyControllerTest, ReadLogContentInvalidNamesReturn400InvalidLogName) {
+    const std::string exe = make_file("stg_demo", true);
+    const auto logs = dir_ / "logs";
+    std::filesystem::create_directories(logs);
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", logs.string()}});
+
+    // 缺 name 参数
+    expect_code(invoke(&StrategyCtrl::read_log_content, admin_req(), std::string("stg_demo")),
+                drogon::k400BadRequest, "invalid log name", "invalid_log_name");
+
+    const std::vector<std::string> bad_names = {
+        "", ".", "..", "a/b.log", "a\\b.log", "a.txt", "noext", std::string("n\0.log", 6)};
+    for (const std::string& name : bad_names) {
+        auto req = admin_req();
+        req->setParameter("name", name);
+        expect_code(invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo")),
+                    drogon::k400BadRequest, "invalid log name", "invalid_log_name");
+    }
+}
+
+#if !defined(_WIN32)
+TEST_F(StrategyControllerTest, ReadLogContentSymlinkEscapeReturns403FileForbidden) {
+    const std::string exe = make_file("stg_demo", true);
+    const auto logs = dir_ / "logs";
+    std::filesystem::create_directories(logs);
+    const std::string outside = make_file_with_content("outside/secret.log", "secret");
+    const auto configs = dztrader::paths::configs();
+    std::error_code ec;
+    std::filesystem::create_symlink(outside, logs / "escape.log", ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_symlink(dir_ / "outside" / "missing.log", logs / "dangling.log", ec);
+    ASSERT_FALSE(ec);
+    std::filesystem::create_symlink(configs / "dztraderd.json", logs / "sys.log", ec);
+    ASSERT_FALSE(ec);
+    prime_strategy_with("stg_demo", exe, {{"logs_dir", logs.string()}});
+
+    for (const char* name : {"escape.log", "dangling.log", "sys.log"}) {
+        auto req = admin_req();
+        req->setParameter("name", name);
+        expect_code(invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo")),
+                    drogon::k403Forbidden, "file forbidden", "file_forbidden");
+    }
+
+    // 即使目标仍在 logs_dir 内，规范化后等于入口文件 exe → 403
+    const std::string inner_exe = make_file_with_content("logs/stg_exe", "exe");
+    std::filesystem::create_symlink(inner_exe, logs / "exe_link.log", ec);
+    ASSERT_FALSE(ec);
+    prime_strategy_with("stg_demo", inner_exe, {{"logs_dir", logs.string()}});
+    auto req = admin_req();
+    req->setParameter("name", "exe_link.log");
+    expect_code(invoke(&StrategyCtrl::read_log_content, req, std::string("stg_demo")),
+                drogon::k403Forbidden, "file forbidden", "file_forbidden");
+}
+#endif
 
 }  // namespace
 }  // namespace dztrader::webui

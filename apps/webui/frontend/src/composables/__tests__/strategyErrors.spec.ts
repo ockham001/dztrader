@@ -49,6 +49,23 @@ describe('strategyApiErrorText（契约 rest §2.14 错误表）', () => {
       .toBe('已存在同名策略')
   })
 
+  it('文件 / 日志查看错误码映射为可读中文（#1008，契约 rest §2.14 错误表）', () => {
+    expect(strategyApiErrorText(new ApiError(400, { error: 'invalid file kind', code: 'invalid_file_kind' })))
+      .toBe('文件查看类型非法')
+    expect(strategyApiErrorText(new ApiError(404, { error: 'file not registered', code: 'file_not_registered' })))
+      .toBe('未登记对应文件路径')
+    expect(strategyApiErrorText(new ApiError(403, { error: 'file forbidden', code: 'file_forbidden' })))
+      .toBe('无权读取该文件')
+    expect(strategyApiErrorText(new ApiError(404, { error: 'file not found', code: 'file_not_found' })))
+      .toBe('文件不存在或不可读')
+    expect(strategyApiErrorText(new ApiError(400, { error: 'invalid log name', code: 'invalid_log_name' })))
+      .toBe('日志文件名非法')
+    expect(strategyApiErrorText(new ApiError(404, { error: 'log not found', code: 'log_not_found' })))
+      .toBe('日志文件不存在')
+    expect(strategyApiErrorText(new ApiError(413, { error: 'config too large', code: 'config_too_large' })))
+      .toBe('配置文件过大（超过 1 MiB）')
+  })
+
   it('未知 code 有后端 error 时展示 error 文本；都没有时回落带 HTTP 状态的中文', () => {
     expect(strategyApiErrorText(new ApiError(400, { error: 'some readable message', code: 'brand_new_code' })))
       .toBe('some readable message')

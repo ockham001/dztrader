@@ -428,6 +428,21 @@ UPDATE / 建表 / 改 schema / 改 PRAGMA；写连接走 **15 s 写档** `busy_t
 - **测试**：端点 / 预检顺序 / guard / available 扫描单测在 `apps/webui/tests/td_gateway_controller_test.cpp`；跨进程 E2E 在 `apps/master/tests/smoke/smoke_test.cpp` 的 `SmokeTdLifecycleTest`（动态 start → `process_config` 条目 + Running → 加账户 `RTN_TD_CONFIG` 与注册表可见 → 带账户 DELETE 回 409 → 删账户 → DELETE 移除 → master 重启不再拉起）。
 - **已知边界**：移除 guard 基于注册表**投影**判定，预检通过与 `Remove` 下发之间的并发 `AddAccount` 仍可能让账户复活（契约 rest §2.10「投影窗口」，ADR 0045 同源已知限制）；接口有账户且 exe 丢失时无法从 UI 删除（需修复部署或手工改配置）。
 
+## 策略文件、日志与简介只读（#1008，契约 rest §2.14）
+
+策略页为管理员提供源码 / 配置（只读）/ 简介 / 日志四个只读查看入口（非管理员不渲染入口，服务端仍按 admin 校验回 403 `admin_required`）；不做配置在线编辑（#1009）与实时 tail，主进程转发的策略标准输出 / 错误仍留在主进程日志作为兜底。
+
+| 端点 | 权限 | 语义 |
+|---|---|---|
+| `GET /api/strategies/{id}/file?kind=entry_source\|config\|readme` | admin | 只读登记路径：`exe` / `config_path` / `readme_path`（相对路径按 `work_dir` 解析，缺 `work_dir` 用 `exe` 父目录）；200 `{"content","truncated","etag"?}`，`kind=config` 带 etag（mtime+size+内容派生）；单次 1 MiB，非 config 超限截断 `truncated:true`，config 超限 413 `config_too_large` 不截断 |
+| `GET /api/strategies/{id}/logs` | admin | 列出登记 `logs_dir` 下 `*.log` 普通文件（`symlink_status` 排除符号链接），按 `name` 升序，200 `{"items":[{"name","size","mtime"}]}`（mtime 与 `/api/logs/files` 同口径） |
+| `GET /api/strategies/{id}/logs/content?name=<file>` | admin | 读取指定 `*.log`（单文件名；`name` 非 `*.log` / 含分隔符 / `.` / `..` → 400 `invalid_log_name`；缺失 404 `log_not_found`；1 MiB 截断 `truncated:true`） |
+
+- **实现**：`apps/webui/strategy_controller.{h,cpp}` + `apps/webui/strategy_files.{h,cpp}`（路径解析 / 禁止目标判定 / 安全读取 / etag 派生集中于此，供 #1009 保存复用）。预检顺序：admin 403 `admin_required` → 策略目标 404 `strategy_not_found` → `kind`/`name` 400 → 未登记 404 `file_not_registered` → 路径禁止 403 `file_forbidden` → 不存在 404 `file_not_found` / `log_not_found`。
+- **路径边界**：只接受策略条目登记的路径（前端只传策略 ID 与 kind，不传路径）；登记原始串含 `..` 成分 → 403；规范化（解析符号链接，含悬空链接链）后落在系统配置目录 `dztraderd.json` / `webui.json` / `paths::configs()` 内 → 403（即使旧配置已登记或缺文件）；`config` / `readme` / 日志目标指向入口文件本身 → 403；日志目标规范化后越出 `logs_dir`（含符号链接逃逸）→ 403。安全读取用 `open`+`fstat`（Windows `_wopen`+`_fstat64`）确认已打开句柄是普通文件且 POSIX 的 dev/ino 与打开前一致（目标未被替换）。
+- **前端**：`StrategyView.vue` 管理员行操作「查看内容」打开 `components/strategy/StrategyContentViewer.vue`（`Modal` 内四个标签页：源码 / 配置只读 `<pre>` / 简介 / 日志）；简介经 `composables/markdown.ts` 的 `markdown-it`（`html: false`、链接协议白名单 http/https/mailto 与相对链接、外链 `target="_blank" rel="noopener noreferrer"`、禁用 image 规则）渲染，`SafeMarkdown.vue` 通过 `ref` + `watchEffect` 写入已消毒 HTML，模板无 `v-html`（未改 eslint 豁免）。日志列表 / 点击内容 / 手动刷新（无定时轮询与实时 tail）；截断显示「内容过大，仅显示前 1 MiB」；`logs_dir` 未登记显示「未登记日志目录」空态。错误码中文映射在 `strategyErrors.ts`。
+- **测试**：`apps/webui/tests/strategy_controller_test.cpp`（三条端点预检顺序、登记路径 / `..` / 符号链接 / 系统配置 / 入口文件拒绝、1 MiB 截断与 config 413、etag 稳定与变化、日志列表排序与过滤、POSIX 符号链接逃逸）；前端 Vitest（`StrategyView.spec.ts`、`components/strategy/__tests__`、`composables/__tests__/markdown.spec.ts`、`strategyErrors.spec.ts`，含非管理员入口不可见、只读配置无编辑控件、Markdown 原始 HTML 转义与危险协议拒绝、手动刷新与截断提示）。
+
 ## 监听与暴露面（#201）
 
 | 项 | 现状 |
